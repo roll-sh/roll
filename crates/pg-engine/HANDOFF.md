@@ -49444,4 +49444,10 @@ deadlock through several databases' locks is looked for at deadlock_timeout, ove
 A database that can't be opened may have objects of the role: DROP ROLE fails (55000) and says which.
 GRANT role TO takes the role's own lock (one at a time), and refuses a role dropped meanwhile, where 18.6
 leaves a membership of no role. Collations count as owned objects (they weren't in pg_shdepend).
+Different from 18.6 on purpose: a right taken away while DROP ROLE or GRANT of a role waits counts (18.6 asked before the wait
+and goes on). Rare: from its third round on DROP ROLE keeps the lock in one database while it waits in another, and whoever
+refers to the role there and then drops it themselves is a deadlock (40P01).
+The references are locked after `prepare_save`: a new object's rights by default privileges are references too. What CREATE SCHEMA ..
+AUTHORIZATION makes is its owner's, and the owner's rights are asked (a364-61d; they were the caller's).
+OPEN: ALTER LANGUAGE plpgsql OWNER is refused (built-in languages have no record that could hold an owner).
 Tests: tests/role_locks.rs. Open: COMMENT ON ROLE and ALTER ROLE take no lock yet (-51b).

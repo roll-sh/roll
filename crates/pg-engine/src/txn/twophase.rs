@@ -854,26 +854,29 @@ pub(super) fn recover(db: &Arc<Database>, info: &Info, b: &[u8]) -> Result<Txn> 
         base.freeze();
         mine.bump();
         mine.freeze();
-        // (What it refers to a role by: locked by the build that prepared it, or by one without these locks.)
         if !old_build() {
             t.needs_roles = mine.roles_since(&base).into_iter().filter(|r| base.roles.contains_key(r) || !mine.roles.contains_key(r)).collect();
         }
-        for r in t.needs_roles.clone() {
-            let k = super::locks::object_key(0, crate::catalog::shdepend::ROLE, r, 0);
-            let k = super::LockKey::from_vec(k);
-            if !t.locks_held.contains_key(&(k.clone(), LockMode::AccessShare))
-                && db.locks.acquire(k.as_slice(), id, id, LockMode::AccessShare, &nowait, &String::new).is_ok_and(|got| got)
-            {
-                t.lock_journal.push((k.clone(), LockMode::AccessShare));
-                t.locks_held.insert((k, LockMode::AccessShare), 0);
-            }
-        }
-        db.locks.transfer(id, id);
         t.catalog_base = Some(base.version);
         t.catalog_base_cat = Some(Arc::new(base));
         t.catalog = Some(Arc::new(mine));
         t.record(super::CATALOG_KEY.to_vec(), Some(Bytes::new()), false);
     }
+    // (The roles it refers to: locked by the build that prepared it, or by one without these locks.)
+    if !old_build() {
+        let lo = crate::largeobj::roles_written(&t)?;
+        t.needs_roles.extend(lo.into_iter().filter(|r| *r >= crate::catalog::FIRST_USER_OID));
+    }
+    for r in t.needs_roles.clone() {
+        let k = super::LockKey::from_vec(super::locks::object_key(0, crate::catalog::shdepend::ROLE, r, 0));
+        if !t.locks_held.contains_key(&(k.clone(), LockMode::AccessShare))
+            && db.locks.acquire(k.as_slice(), id, id, LockMode::AccessShare, &nowait, &String::new).is_ok_and(|got| got)
+        {
+            t.lock_journal.push((k.clone(), LockMode::AccessShare));
+            t.locks_held.insert((k, LockMode::AccessShare), 0);
+        }
+    }
+    db.locks.transfer(id, id);
     Ok(t)
 }
 
@@ -909,7 +912,9 @@ mod tests {
     /// whose role that build dropped is refused.
     #[test]
     fn an_older_builds_references_to_roles_are_locked_or_refused() {
-        const REFS: [&str; 5] = [
+        const REFS: [&str; 7] = [
+            "SELECT lo_create(77); ALTER LARGE OBJECT 77 OWNER TO ",
+            "SELECT lo_create(77); GRANT SELECT ON LARGE OBJECT 77 TO ",
             "ALTER TABLE t OWNER TO ",
             "GRANT SELECT ON t TO ",
             "CREATE SCHEMA s1 AUTHORIZATION ",

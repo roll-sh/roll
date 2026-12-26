@@ -2551,6 +2551,13 @@ impl Ddl<'_, '_> {
         if owner != self.me() {
             self.check_new_owner(owner, None)?;
         }
+        if name.starts_with("pg_") {
+            return Err(Error::new(
+                code::RESERVED_NAME,
+                format!("unacceptable schema name \"{name}\""),
+            )
+            .detail("The prefix \"pg_\" is reserved for system schemas."));
+        }
         if self.cat.schema_by_name(&name).is_some() {
             if s.if_not_exists {
                 self.notice_code(
@@ -2564,13 +2571,6 @@ impl Ddl<'_, '_> {
                 format!("schema \"{name}\" already exists"),
             ));
         }
-        if name.starts_with("pg_") {
-            return Err(Error::new(
-                code::RESERVED_NAME,
-                format!("unacceptable schema name \"{name}\""),
-            )
-            .detail("The prefix \"pg_\" is reserved for system schemas."));
-        }
         let oid = self.cat.alloc_oid();
         self.cat.schemas.insert(
             oid,
@@ -2581,6 +2581,8 @@ impl Ddl<'_, '_> {
             },
         );
         self.save()?;
+        // (They are made by its owner, and what the owner may is asked: SECURITY_LOCAL_USERID_CHANGE.)
+        let _owner = (owner != self.me()).then(|| self.ctx.sess.acting(owner));
         // Elements are created in the new schema, and see it first in the search path; by
         // kind, as transformCreateSchemaStmtElements orders them.
         let rank = |e: &&pb::Node| match e.node.as_ref() {

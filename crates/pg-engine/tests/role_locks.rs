@@ -148,6 +148,16 @@ fn a_role_in_use_and_its_drop_wait_for_each_other() {
     user.q("COMMIT");
     assert_eq!(dropper.get(), "2BP01");
     admin.q("DROP ROLE third; DROP ROLE gone");
+    // Rights a new table has by default privileges.
+    user.q("CREATE ROLE gone; ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO gone; BEGIN; CREATE TABLE by_default(a int)");
+    let same = Client::new(&e, 7, "one");
+    assert_eq!(same.q("DROP OWNED BY gone"), "");
+    same.send("DROP ROLE gone");
+    same.waits("a role with rights by default privileges");
+    user.q("COMMIT");
+    assert_eq!(same.get(), "2BP01");
+    assert_eq!(same.q("DROP OWNED BY gone; DROP ROLE gone"), "");
+    drop(same);
     // A database made for a role.
     admin.q("CREATE ROLE gone");
     let dropper = Client::new(&e, 5, "two");

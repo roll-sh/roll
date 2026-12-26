@@ -786,8 +786,10 @@ impl<'c, 'a> Ddl<'c, 'a> {
     /// Store the edited catalog in the transaction.
     fn save(&mut self) -> Result<()> {
         self.reserve_names()?;
-        self.lock_references()?;
+        // (Before the references are locked: a new object gets rights by default privileges here, and those of
+        // one that is gone go.)
         self.prepare_save()?;
+        self.lock_references()?;
         self.cat.dodge_array_type_names_since(&self.synced);
         self.check_new_type_usage()?;
         self.store(TxnState::set_catalog_from)
