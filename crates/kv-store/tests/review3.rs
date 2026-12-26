@@ -54,7 +54,7 @@ async fn hung_uploads_hold_up_only_their_own_databases() {
     bucket.hold(Some("mysql/stuck"));
     for db in dbs {
         tokio::spawn(async move {
-            for n in 0.. {
+            for n in 0..u32::MAX {
                 load(&db, n * 100).await.unwrap();
             }
         });

@@ -569,7 +569,7 @@ fn check(txns: &[Txn], reads: &[Read], done: &BTreeSet<u64>, last: &[(u32, u64, 
 
 /// `first`: what happens to nodes, in any order, before it goes on with any of these.
 async fn storm(seed: u64, length: Duration, first: &[usize]) -> Vec<String> {
-    let flaky = if seed % 2 == 0 { 0.0 } else { 0.003 };
+    let flaky = if seed.is_multiple_of(2) { 0.0 } else { 0.003 };
     let w = World::new(&format!("mysql_nodes_{seed}"), seed, Faults { latency: MS * 12, jitter: MS * 9, slow: 0.02, refused: flaky, unanswered: flaky, ..Default::default() });
     let mut rng = StdRng::seed_from_u64(seed);
     let mut all = Vec::new();
@@ -578,8 +578,8 @@ async fn storm(seed: u64, length: Duration, first: &[usize]) -> Vec<String> {
     }
     let ports = Arc::new(Mutex::new(all.iter().map(|m| m.node.port).collect::<Vec<_>>()));
     let mut dbs = Vec::new();
-    for n in 0..3 {
-        let (id, url) = all[n].create(&format!("d{n}")).await;
+    for (n, m) in all.iter().enumerate() {
+        let (id, url) = m.create(&format!("d{n}")).await;
         let db = Arc::new(Database { id, url, ids: AtomicU64::new(1), txns: Mutex::default(), reads: Mutex::default(), slow: Mutex::default() });
         let mut c = Client { brief: false, db: db.clone(), ports: ports.clone(), rng: StdRng::seed_from_u64(0) }.connect().await;
         let rows: Vec<String> = (0..KEYS).map(|k| format!("({k}, 0, {EACH})")).collect();
