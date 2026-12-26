@@ -437,7 +437,10 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
                 break;
             }
             let old = w.read(&d.key).await?;
-            if mode == OnDuplicate::Replace && old == row {
+            // Only the last of the unique keys is changed in place: a row found by one before it goes and
+            // comes again, the same or not.
+            let last = d.index == table.indexes.iter().rposition(|i| i.is_unique()).unwrap_or(0);
+            if mode == OnDuplicate::Replace && last && old == row {
                 // The same row again: nothing is to be done, and it isn't called a duplicate.
                 out.duplicates -= 1;
                 out.affected += 1;

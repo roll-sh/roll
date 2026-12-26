@@ -88,6 +88,13 @@ What differs from MySQL:
 In a release build on the machine below, a trigger that sets a column adds about 10 µs to a row, a function call
 takes 17 µs, and a turn of a `WHILE` loop with one `SET` 17 µs.
 
+## Better on purpose
+
+Where MySQL's answer is a limit of how it is built, and nobody can rely on it:
+
+- `MATCH … AGAINST` finds the rows a transaction itself wrote. MySQL finds them after `COMMIT`.
+- A temporary table can be named twice in a query. MySQL answers 1137, "Can't reopen table".
+
 ## Transactions nobody uses
 
 An open transaction keeps its database loaded, and keeps others from changing its tables' definitions. MySQL lets
@@ -162,6 +169,23 @@ log could save uploads up. Real object storage adds its own time to write an obj
 
 Counting memory, the lease and the account's part of the node costs a point read nothing that shows here: 38 µs in the
 engine before, 33 to 38 after.
+
+### Why a prepared statement is planned each time
+
+It is parsed, bound and planned again with every run's values, which are constants to the planner. Of a prepared
+read by primary key about 36% of the engine's 38 µs is running it, 26% binding and planning, 12% parsing (a sampling
+profile of a release build, 465 samples, so roughly). Keeping the plan would save a third of the engine's time at most,
+and about 7% of what a client waited in the same run (190 µs).
+
+A kept plan has to be right for other values too, and a constant means something in many places here: a date in a
+string, `LIKE`, a list of `IN`, `LIMIT`, a JSON path. Each would be a way to a wrong answer. It would also be memory
+that a sleeping session keeps, or loses. So it isn't done.
+
+Wide statements don't change that. `EXPLAIN` of the 665 SELECTs that fourteen applications' recordings have (Django,
+Laravel, Metabase, WordPress, phpMyAdmin, Connector/J and others, on small tables, the best of five runs each) takes
+0.04 to 0.11 ms in the median of each application, and 1.4 ms at most: 5,900 characters of Connector/J's about
+`information_schema.COLUMNS`. (It was 9.3 ms before the rows of tables nobody asked about were left out.) What would
+reopen it: real statements whose planning alone takes over about 5 ms.
 
 ## Tests
 
