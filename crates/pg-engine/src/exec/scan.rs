@@ -8982,17 +8982,25 @@ impl Node for ScanNode {
             || self.sample.is_some()
             || self.only.is_some()
             || self.one_run
+            || self.par.is_some()
             || self.emitted > 0
         {
             return None;
         }
+        // (A column by its place in the rows the scan makes: once a projection above has asked for
+        // some columns only (`project_columns`), those, in their order. A key that isn't among them
+        // ends the order: what comes after it is sorted only within it.)
+        let place = |c: usize| match self.proj.as_deref() {
+            Some(p) => p.iter().position(|&x| x as usize == c),
+            None => Some(c),
+        };
         let cols: Vec<(usize, bool, bool)> = ix
             .columns
             .iter()
             .map_while(|c| match c.key {
                 // (A backward scan: each key the other way.)
                 IndexKey::Column(i) if c.opclass == 0 && c.collation.is_none() && p.table.columns.get(i).is_some_and(|c| c.ty.keyed_in_order()) => {
-                    Some((i, c.desc != p.reverse, c.nulls_first != p.reverse))
+                    Some((place(i)?, c.desc != p.reverse, c.nulls_first != p.reverse))
                 }
                 _ => None,
             })

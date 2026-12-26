@@ -49294,3 +49294,8 @@ Until format 5 such an index gives no merge join or grouping its order either (t
 or a sort instead. 1,239 queries over plain, partitioned and inherited tables in seven settings equal 18.6 (63 differed), but for ORDER BY of an
 array of enums (14; format 5's). Golden a370_index_order. Found beside it, open: a probe with an enum first through a partitioned
 table's index reads the whole partition (258 probes 2.9 s, with int 8 ms).
+
+**A scan asked for some columns only claimed its order in the table's numbers** (a370-6, 2026-12-26; found by 371's farm). A projection
+asks an index scan for the columns it reads (`project_columns`); `ScanNode::key_order` went on naming the key by its place in the table, so
+`SELECT created, qty FROM i ORDER BY id` claimed the order by qty. The mapping of a projection was right and got a wrong number. Old
+(2026-11); a plain build asks before it narrows, so no wrong row was found, and the checked build's claims stopped at it. Golden a370_projected_order.
