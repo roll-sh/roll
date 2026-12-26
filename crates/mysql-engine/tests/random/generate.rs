@@ -58,7 +58,9 @@ pub struct Schema {
     tables: Vec<Table>,
 }
 
-/// One statement to compare.
+/// One statement to compare. (REPLACE never makes a text longer: MySQL cuts such results where a
+/// temporary table holds them.)
+#[derive(Clone)]
 pub struct Query {
     pub sql: String,
     /// Which of several equal strings comes out is the plan's choice: compare them folded.
@@ -118,7 +120,7 @@ pub fn schema(r: &mut Rng) -> Schema {
             let null = !r.pct(20);
             parts.push(format!("c{c} {ty}{}", if null || ty.ends_with("NULL") { "" } else { " NOT NULL" }));
             columns.push(Column { name: format!("c{c}"), kind, ty });
-            nullable.push(null);
+            nullable.push(null || columns.last().unwrap().ty.ends_with("NULL"));
         }
         let key = |r: &mut Rng, c: &Column| {
             let prefix = if c.ty == "TEXT" { "(8)" } else { "" };
@@ -127,7 +129,7 @@ pub fn schema(r: &mut Rng) -> Schema {
         let second = columns.iter().zip(&nullable).position(|(c, null)| c.ty != "TEXT" && c.name != "id" && !null);
         match (r.below(4), second) {
             (0, _) => parts.push("UNIQUE KEY (id)".into()),
-            (1, Some(c)) => parts.push(format!("PRIMARY KEY ({}, id)", columns[c].name)),
+            (1, Some(c)) => parts.push(format!("PRIMARY KEY ({}, id), UNIQUE KEY (id)", columns[c].name)),
             _ => parts.push("PRIMARY KEY (id)".into()),
         }
         for _ in 0..r.below(4) {
@@ -143,7 +145,7 @@ pub fn schema(r: &mut Rng) -> Schema {
         let rows = *r.pick(&[0, 1, 5, 12, 12, 30]);
         for id in 1..=rows {
             let values: Vec<String> =
-                columns.iter().zip(&nullable).skip(1).map(|(c, null)| value(r, c, *null || c.ty.ends_with("NULL"))).collect();
+                columns.iter().zip(&nullable).skip(1).map(|(c, null)| value(r, c, *null)).collect();
             setup.push(format!("INSERT INTO {name} VALUES ({id}, {})", values.join(", ")));
         }
         tables.push(Table { name, columns });
@@ -220,7 +222,7 @@ impl Gen<'_> {
                 0..=1 => format!("CONCAT({}, {})", same(self), same(self)),
                 2 => format!("{}({})", self.r.word("UPPER|LOWER|TRIM|LTRIM|RTRIM|REVERSE|HEX"), same(self)),
                 3 => format!("{}({}, {})", self.r.word("LEFT|RIGHT|SUBSTRING"), same(self), self.r.word("1|2|3|0|-1")),
-                4 => format!("REPLACE({}, 'b', {})", same(self), same(self)),
+                4 => format!("REPLACE({}, 'b', {})", same(self), self.r.word("''|'x'|'é'")),
                 5 => format!("{}({}, {}, '*')", self.r.word("LPAD|RPAD"), same(self), self.r.word("0|2|5")),
                 6 => format!("DATE_FORMAT({}, '{}')", self.expr(Time, d), self.r.word("%Y-%m|%W %e|%H:%i:%s|%j %U")),
                 _ => format!("CONCAT_WS('-', {}, {})", same(self), self.expr(Num, d)),
