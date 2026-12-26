@@ -32,6 +32,9 @@ pub enum Error {
     /// The connection is gone, and with it the transaction it had open.
     #[error("{0}")]
     Lost(&'static str),
+    /// Object storage is slow, or away.
+    #[error("object storage didn't answer in time: whether the last changes are kept isn't known")]
+    Unsure,
     #[error("SQLite's process couldn't be started: {0}")]
     Start(#[source] io::Error),
     #[error(transparent)]
@@ -73,7 +76,8 @@ struct Link {
 }
 
 impl Db {
-    /// `store` is this database's alone: nothing else writes to it.
+    /// `store` is this database's alone: nothing else writes to it. Whoever opened it closes it, after this, and gives both up
+    /// once [`store::Db::lost`] says so: from then on every answer is an error.
     pub fn open(pool: &Arc<Pool>, store: store::Db) -> Result<Arc<Self>, Error> {
         let newest = store.snapshot()?;
         let state = In { worker: None, idle: vec![], snapshots: BTreeMap::from([(newest.version(), newest)]), next: 1, users: 0, last_used: Instant::now(), closed: false };
@@ -205,9 +209,13 @@ impl Db {
         Ok(Rewrite { writer, user, _one: one })
     }
 
-    /// The snapshot of the newest commit, durable or not.
+    async fn stored(&self, version: Version) -> Result<(), Error> {
+        Ok(tokio::time::timeout(self.pool.cfg.settle, self.store.durable(version)).await.map_err(|_| Error::Unsure)??)
+    }
+
+    /// The snapshot of the newest commit, durable or not. (It may have to wait for merges to catch up.)
     async fn newest(&self) -> Result<Snapshot, store::Error> {
-        Ok(self.store.write(None, self.pool.cfg.wait).await?.snapshot().clone())
+        Ok(self.store.write(None, Duration::from_secs(60)).await?.snapshot().clone())
     }
 }
 
@@ -260,7 +268,7 @@ impl Rewrite {
         let version = self.writer.commit(vec![], count).await?.version;
         let newest = db.newest().await?;
         db.state.lock().snapshots = BTreeMap::from([(newest.version(), newest)]);
-        Ok(db.store.durable(version).await?)
+        db.stored(version).await
     }
 }
 
@@ -357,7 +365,7 @@ impl Conn {
     pub async fn settle(&self) -> Result<(), Error> {
         let db = &self.user.0;
         let newest = db.state.lock().snapshots.last_key_value().map_or(0, |(v, _)| *v);
-        Ok(db.store.durable(self.state.version.min(newest)).await?)
+        db.stored(self.state.version.min(newest)).await
     }
 
     async fn request(&mut self, message: ToWorker, read_only: bool, time_ms: u64) -> Result<(), Error> {

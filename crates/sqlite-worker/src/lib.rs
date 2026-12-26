@@ -17,10 +17,12 @@ mod control;
 mod db;
 #[cfg(unix)]
 mod process;
-pub mod store;
 mod wire;
 #[cfg(unix)]
 mod worker;
+
+/// Where the pages are.
+pub use sqlite_store as store;
 
 pub use codes::{code_name, primary_code_name};
 #[cfg(unix)]
