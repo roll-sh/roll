@@ -298,7 +298,7 @@ pub struct Database {
     pub pgstat_pruned_at: AtomicU64,
     /// System catalogs' rows generated for its sessions' statements, for the next ones that
     /// read them under the same catalog, roles, path and settings (`catalog::system::rows`).
-    pub sys_rows: Mutex<crate::catalog::system::SysRowsCache>,
+    pub sys_rows: crate::catalog::system::SharedRows,
     /// When DETACH PARTITION ... CONCURRENTLY's first transaction committed, by partition
     /// (a marked partition missing here was marked before this process opened the
     /// database: every snapshot sees it). `u64::MAX` while that commit is under way.
@@ -484,7 +484,7 @@ impl Database {
             relfiles: Default::default(),
             pgstat: Mutex::new(Default::default()),
             pgstat_pruned_at: AtomicU64::new(0),
-            sys_rows: Mutex::new(Default::default()),
+            sys_rows: Default::default(),
             detach_marks: Mutex::new(HashMap::new()),
             spgist_roots: Mutex::new(HashMap::new()),
             detach_views: Mutex::new(Vec::new()),
