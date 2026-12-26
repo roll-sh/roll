@@ -8054,7 +8054,11 @@ impl Search<'_, '_, '_> {
                                 kind: JoinKind::Inner,
                                 left,
                                 nright: exprs.len(),
-                                right: Arc::new(Plan::Project { input: right, exprs }),
+                                // (Inside that join: the values of the queries around are one row further out.)
+                                right: Arc::new(Plan::Project {
+                                    input: right,
+                                    exprs: exprs.into_iter().map(super::deepen::expr).collect(),
+                                }),
                                 cond: None,
                                 hash: None,
                                 params,
@@ -8080,9 +8084,9 @@ impl Search<'_, '_, '_> {
                 self.lateral_supplied.set(*method == JoinMethod::NestLoop && !swapped && own > 0);
                 let (mut rp, rl) = self.build(rnode);
                 self.lateral_supplied.set(false);
+                let mut places: Vec<(usize, usize)> = Vec::new();
                 if *method == JoinMethod::NestLoop && !swapped {
                     let names = super::deepen::names(&rp);
-                    let mut places: Vec<(usize, usize)> = Vec::new();
                     for (g, t) in names {
                         let k = passed.iter().position(|e| matches!(e, Expr::Col(h, _) if *h == g)).unwrap_or_else(|| {
                             passed.push(Expr::Col(g, t.clone()));
@@ -8468,11 +8472,16 @@ impl Search<'_, '_, '_> {
                                 rescan,
                                 ..
                             } => Some(crate::sql::plan::Memo {
-                                // (With every value the inner side is passed by name: rows cached under fewer would be
-                                // another value's.)
+                                // (With every value the inner side reads by name: rows cached under fewer would be
+                                // another value's. A key that is an expression of it stands for it only where the
+                                // clause with that expression is all that reads it: `o.x / 3` doesn't tell apart
+                                // what a PlaceHolderVar makes of o.x.)
                                 keys: keys
                                     .iter()
-                                    .chain(passed[own..].iter().filter(|e| !e.columns().iter().all(|g| keys.iter().any(|k| k.columns().contains(g)))))
+                                    .chain(places.iter().map(|&(_, k)| &passed[k]).filter(|e| {
+                                        let in_phv = self.phv_outside(inner.memoized().set).iter().any(|x| x.same_as(e));
+                                        !keys.iter().any(|k| k.same_as(e) || !in_phv && e.columns().iter().all(|g| k.columns().contains(g)))
+                                    }))
                                     .map(|e| remap(e, &ll))
                                     .collect(),
                                 binary: *binary,

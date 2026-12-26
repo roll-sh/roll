@@ -49412,6 +49412,7 @@ that way. `self_joins` leaves such a pair now, and every item still LATERAL ther
 - **Where it is evaluated.** A PlaceHolderVar evaluated outside the node at hand is passed in as its column (`inline_phvs`): computed again it misses the NULL of an outer join that didn't match (`l2.id` read by the next LATERAL
   item). `phv_lateral` counts one it reads as where that is evaluated. A condition over one item is of the item its PlaceHolderVars are evaluated at, not of the one their values come from (`l.i IS NULL` was a filter on o); in an
   ON clause it is the outer join's own (`place_lateral_placeholders`).
-- A Memoize has every value passed by name as a key: `o.y` handed on was none, and rows of another outer row came back (default settings).
+- A Memoize has every value passed by name as a key: `o.y` handed on was none, and rows of another outer row came back (default settings). A key that is an expression of a value isn't enough where a PlaceHolderVar
+  reads the value itself. Golden `a368_memoize_passed`.
 - A scan without parameters checks no clause for a join (`lateral_param_rel`), and a condition moved into a LATERAL item reads the item's row as it comes, which is narrower where a PlaceHolderVar is computed over it.
 - `random-queries.py --areas outer` (from the review's generators), `deep` (sub-selects two to four levels deep reading every level). Golden `a368_outer_values`.
