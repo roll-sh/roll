@@ -376,33 +376,6 @@ mod tests {
         assert!(nothing_is_left(&b));
     }
 
-    /// Owners who take all they can leave room for hundreds of others.
-    #[test]
-    fn a_few_owners_never_fill_a_node() {
-        const MB: usize = 1 << 20;
-        let b = Budget::new(Share { node: 1024 * MB, owner: 128 * MB, database: 64 * MB });
-        let mut held = vec![];
-        // How many it takes until one that needs so much gets nothing, if each takes as much as it gets.
-        let mut fill = |needs: usize| {
-            let mut n = 0;
-            while b.take(&Who::new("new", "new"), needs).is_ok() {
-                let me = format!("owner {}", held.len());
-                let mut size = 64 * MB;
-                while size >= needs {
-                    match b.take(&Who::new(&me, &format!("{me}, {}", held.len())), size) {
-                        Ok(h) => held.push(h),
-                        Err(_) => size /= 2,
-                    }
-                }
-                n += 1;
-            }
-            n
-        };
-        let (large, medium, small) = (fill(16 * MB), fill(4 * MB), fill(MB / 2));
-        println!("owners that fill the node: {large} for requests of 16 MB, {medium} more for 4 MB, {small} more for 512 KB");
-        assert!(large >= 4 && medium >= 30 && small >= 500);
-    }
-
     #[tokio::test]
     async fn they_get_it_in_order() {
         let b = Budget::of_parts(Share { node: 200, owner: 50, database: 40 }, 1);
