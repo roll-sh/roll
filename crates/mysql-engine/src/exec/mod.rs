@@ -10,6 +10,7 @@ mod scan;
 mod window;
 
 use crate::api::Killer;
+use crate::kept::UserVars;
 use crate::plan::{self, HashKey, Join, Limit, Node, Op, Order, Query, SetOp};
 use aggregate::Groups;
 use crate::session::Session;
@@ -31,7 +32,7 @@ pub const BATCH: usize = 256;
 pub struct Cx<'a> {
     pub tx: &'a Tx,
     pub env: &'a mut Env,
-    pub user_vars: &'a mut HashMap<String, (Value, Type)>,
+    pub user_vars: &'a mut UserVars,
     pub killer: &'a Killer,
     /// The session's GET_LOCKs.
     pub locks: Option<&'a mut UserLocks>,
@@ -81,7 +82,7 @@ pub(crate) fn row_size(row: &[Value]) -> usize {
 }
 
 impl<'a> Cx<'a> {
-    pub fn new(tx: &'a Tx, env: &'a mut Env, user_vars: &'a mut HashMap<String, (Value, Type)>, killer: &'a Killer, limit: usize) -> Cx<'a> {
+    pub fn new(tx: &'a Tx, env: &'a mut Env, user_vars: &'a mut UserVars, killer: &'a Killer, limit: usize) -> Cx<'a> {
         Cx {
             tx, env, user_vars, killer, locks: None, inner: None, naps: false, lock_reads: false, memory: Memory { used: 0, limit }, max_recursion: 1000,
             outer: Vec::new(), results: HashMap::new(), working: HashMap::new(),

@@ -22,6 +22,8 @@ use tokio::sync::{Notify, Semaphore};
 
 /// Pieces of the log a wake-up would have to fetch, after which a database is written out.
 const BACKLOG_PIECES: usize = 512;
+/// A database closes without a flush while its log holds no more bytes than this.
+const ASLEEP: u64 = 64 << 10;
 /// Tables whose indexes are fetched while a database opens.
 const PREFETCH: usize = 64;
 /// Keys of the store's own: AUTO_INCREMENT counters.
@@ -356,7 +358,9 @@ impl Db {
             let _ = m.await;
         }
         let done = async {
-            {
+            // The next wake-up replays a little from the manifest, which has it: no write now, and
+            // one flush for many wake-ups.
+            if !db.rests().await? {
                 let _one = db.flushing.lock().await;
                 db.freeze()?;
                 db.write_out().await?;
@@ -699,6 +703,14 @@ impl DbInner {
         self.ahead.lock().retain(|a| a.0 > levels.covered);
         *done = levels.change;
         Ok(())
+    }
+
+    /// Whether everything is in the stored manifest, and little enough of it is still to be flushed.
+    async fn rests(&self) -> Result<bool> {
+        let tenant = self.tenant()?;
+        tenant.durable(self.committed.load(Acquire)).await.map_err(|e| self.fail(&e.to_string()))?;
+        // A counter that went on without a commit is only in memory.
+        Ok(tenant.rests() && tenant.backlog().0 <= ASLEEP && self.dirty.lock().is_empty() && self.tree().levels.change <= *self.published.lock().await)
     }
 
     /// Flush in the background if it's time to.

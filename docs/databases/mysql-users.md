@@ -93,8 +93,14 @@ column by column where the user has no more.
 - **A view** is read with its definer's rights (its account's grants and default roles), or the
   reader's with `SQL SECURITY INVOKER`. EXPLAIN of a view asks for SHOW VIEW and for all that is behind
   it.
-- **Stored programs** ask `Rights::routine` for a call, and run with `Rights::new` of the definer, as
-  `bind::Reader::inside` does for a view. A maker's `DEFINER =` goes through `Rights::definer`.
+- **A change through a view** is asked about twice: of the user, on the view and its columns, and of the
+  view's definer, on the table and the columns behind them (and so on for a view of a view).
+- **Stored programs** run with their definer's rights, or the caller's with `SQL SECURITY INVOKER`;
+  triggers always with their definer's. In a view it is the view's definer who calls a function. Who
+  makes a routine may call and change it, and what was granted on it goes when it is dropped.
+- `DEFINER = somebody else` asks for SET_ANY_DEFINER.
+- **A request that only reads** (`Access::ReadOnly`) writes nothing at all, through a view's function
+  either: `Session::may_write` says no whoever's rights are at work.
 - **Lists** (`SHOW`, information_schema, `mysql.*`) have what the user may see and no more.
 - **Nobody gives more than they have**: GRANT asks for the privilege WITH GRANT OPTION at that level, and
   a schema that is closed to the giver by a partial revoke stays closed to who receives it.

@@ -8,12 +8,18 @@ use std::time::Duration;
 use tenant_log::Log;
 use tokio::net::{TcpListener, TcpStream};
 
-/// A node with one database, `my-1`.
+/// A node with two databases, `my-1` and `my-2`.
 async fn node() -> (Arc<Node<Mysql>>, Arc<Log>, std::net::SocketAddr) {
+    node_with(Default::default()).await
+}
+
+async fn node_with(options: kv_store::StoreOptions) -> (Arc<Node<Mysql>>, Arc<Log>, std::net::SocketAddr) {
     let bucket = pg_storage::Objects::over(Arc::new(object_store::memory::InMemory::new()), "memory");
     let log = Log::start("node", bucket, Default::default()).await.unwrap();
-    let store = kv_store::Store::new(log.clone(), Default::default()).unwrap();
-    store.create("mysql/my-1", Duration::from_secs(3600)).await.unwrap();
+    let store = kv_store::Store::new(log.clone(), options).unwrap();
+    for db in ["mysql/my-1", "mysql/my-2"] {
+        store.create(db, Duration::from_secs(3600)).await.unwrap();
+    }
     let node = Node::new(quick(), Arc::new(Users::default()), Mysql { store });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -38,7 +44,7 @@ async fn a_database_opens_sleeps_and_wakes_under_its_connection() {
     assert_eq!(node.loaded(), 1);
 
     // One that the catalog knows and storage doesn't.
-    let e = Client::with(TcpStream::connect(addr).await.unwrap(), CAPS, "app.my-2", None).await.err().unwrap();
+    let e = Client::with(TcpStream::connect(addr).await.unwrap(), CAPS, "app.my-3", None).await.err().unwrap();
     assert_eq!(error(&e).0, 1105);
     node.shutdown().await;
     assert_eq!((c.recv().await, node.loaded()), (None, 0));
@@ -71,4 +77,132 @@ async fn sleeping_connections_are_listed_and_killed() {
     b.command(b"\x03SELECT GET_LOCK('deploy', 10)").await;
     drop(a);
     assert_eq!(b.result().await[2], b"\x011");
+}
+
+/// What a connection locked goes with it, however it ends; and no other database sees any of it.
+#[tokio::test]
+async fn locks_end_with_their_connection_and_stay_in_their_database() {
+    let (node, _log, addr) = node().await;
+    let mut a = Client::connect(addr, "app.my-1").await;
+    let mut other = Client::connect(addr, "app.my-2").await;
+    a.query("CREATE DATABASE d").await.unwrap();
+    a.query("CREATE TABLE d.t (a INT PRIMARY KEY)").await.unwrap();
+    other.query("CREATE DATABASE d").await.unwrap();
+    other.query("CREATE TABLE d.t (a INT PRIMARY KEY)").await.unwrap();
+    for how in ["drop", "kill", "disconnect", "reset", "change"] {
+        let mut l = Client::connect(addr, "app.my-1").await;
+        assert_eq!(l.query("SELECT GET_LOCK('l', 0)").await.unwrap(), ["1"], "{how}");
+        l.query("LOCK TABLES d.t WRITE").await.unwrap();
+        assert_eq!(a.query("SELECT GET_LOCK('l', 0)").await.unwrap(), ["0"], "{how}");
+        // The other database has locks of the same names of its own.
+        assert_eq!(other.query("SELECT GET_LOCK('l', 0)").await.unwrap(), ["1"], "{how}");
+        other.query("INSERT INTO d.t VALUES (1)").await.unwrap();
+        other.query("DELETE FROM d.t").await.unwrap();
+        assert_eq!(other.query("SELECT COUNT(*) FROM performance_schema.processlist").await.unwrap(), ["1"]);
+        assert_eq!(other.query(&format!("KILL {}", l.id)).await.unwrap_err().0, 1094);
+        other.query("SELECT RELEASE_ALL_LOCKS()").await.unwrap();
+        let mut keep = None;
+        match how {
+            "drop" => drop(l),
+            "kill" => {
+                a.query(&format!("KILL {}", l.id)).await.unwrap();
+                keep = Some(l);
+            }
+            "disconnect" => {
+                l.command(b"\x01").await;
+                keep = Some(l);
+            }
+            "reset" => {
+                assert_eq!(l.ask(b"\x1f").await[0], 0);
+                keep = Some(l);
+            }
+            _ => {
+                let ask = l.ask(b"\x11reader\0\0\0\xff\0caching_sha2_password\0\0").await;
+                l.send(&scramble(PASSWORD, &ask[ask.len() - 21..ask.len() - 1])).await;
+                assert_eq!((l.recv().await.unwrap()[0], l.recv().await.unwrap()[0]), (1, 0));
+                keep = Some(l);
+            }
+        }
+        assert_eq!(a.query("SELECT GET_LOCK('l', 5)").await.unwrap(), ["1"], "{how}");
+        a.query("SET lock_wait_timeout = 5").await.unwrap();
+        a.query("INSERT INTO d.t VALUES (1)").await.unwrap_or_else(|e| panic!("{how}: {e:?}"));
+        a.query("DELETE FROM d.t").await.unwrap();
+        a.query("SELECT RELEASE_ALL_LOCKS()").await.unwrap();
+        drop(keep);
+    }
+    // With nothing held, both sleep.
+    until("all is unloaded", || node.loaded() == 0).await;
+}
+
+/// KILL ends a connection at any moment: as it falls asleep, as it wakes, while it sends to a client
+/// that doesn't read.
+#[tokio::test]
+async fn a_kill_is_never_lost() {
+    let (node, _log, addr) = node().await;
+    let mut a = Client::connect(addr, "app.my-1").await;
+    let mut all = Vec::new();
+    for i in 0..40u64 {
+        let mut c = Client::connect(addr, "app.my-1").await;
+        let id = c.id;
+        c.query("SELECT 1 + 1").await.unwrap();
+        // It sleeps after 60 ms.
+        tokio::time::sleep(Duration::from_millis(50 + i / 2)).await;
+        if i % 4 == 3 {
+            c.command(b"\x03SELECT 1 + 2").await;
+        }
+        a.query(&format!("KILL {id}")).await.unwrap();
+        all.push(c);
+    }
+    until("all are closed", || node.connections("my-1") == 1).await;
+
+    // A cursor's fetch, and the last of a result.
+    for cursor in [true, false] {
+        let mut c = Client::connect(addr, "app.my-1").await;
+        if cursor {
+            c.command(b"\x16SELECT REPEAT('x', 30000000)").await;
+            for _ in 0..2 {
+                c.recv().await.unwrap();
+            }
+            c.command(&[0x17, 1, 0, 0, 0, 1, 1, 0, 0, 0]).await;
+            for _ in 0..3 {
+                let p = c.recv().await.unwrap();
+                assert_ne!(p[0], 0xff, "{:?}", error(&p));
+            }
+            c.command(&[0x1c, 1, 0, 0, 0, 2, 0, 0, 0]).await;
+        } else {
+            c.command(b"\x03SELECT REPEAT('x', 30000000)").await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(node.connections("my-1"), 2);
+        a.query(&format!("KILL {}", c.id)).await.unwrap();
+        until("it is closed", || node.connections("my-1") == 1).await;
+    }
+}
+
+/// "A transaction nobody uses for ten minutes is rolled back: it would keep the database awake."
+#[tokio::test]
+#[ignore = "the session still counts a transaction as open that the store ended: mysql-engine's transactions"]
+async fn a_forgotten_transaction_of_the_real_engine_lets_its_database_go() {
+    let (node, _log, addr) = node_with(kv_store::StoreOptions { tx_idle: Duration::from_millis(300), ..Default::default() }).await;
+    let mut c = Client::connect(addr, "app.my-1").await;
+    c.query("CREATE DATABASE d").await.unwrap();
+    c.query("CREATE TABLE d.t (a INT PRIMARY KEY)").await.unwrap();
+    c.query("SET autocommit = 0").await.unwrap();
+    c.query("SELECT * FROM d.t").await.ok();
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(node.loaded(), 0, "4 s later; the store ends it after 300 ms");
+}
+
+/// A user who may only read can't keep the others from writing.
+#[tokio::test]
+#[ignore = "FLUSH TABLES WITH READ LOCK asks for no privilege yet"]
+async fn a_reader_cant_stop_every_write() {
+    let (_node, _log, addr) = node().await;
+    let (mut a, mut r) = (Client::connect(addr, "app.my-1").await, Client::connect(addr, "reader.my-1").await);
+    a.query("CREATE DATABASE d").await.unwrap();
+    a.query("CREATE TABLE d.t (a INT PRIMARY KEY)").await.unwrap();
+    let got = r.query("FLUSH TABLES WITH READ LOCK").await;
+    a.query("SET lock_wait_timeout = 1").await.unwrap();
+    let w = a.query("INSERT INTO d.t VALUES (1)").await;
+    assert!(w.is_ok(), "the reader's lock: {got:?}; the writer: {w:?}");
 }

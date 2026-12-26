@@ -443,10 +443,93 @@ async fn run(seed: u64) -> Vec<&'static str> {
     wrong
 }
 
-/// `KV_SEEDS=from-to` runs others.
-#[test]
-fn every_answer_fits_the_history() {
-    let (from, to) = std::env::var("KV_SEEDS").ok().and_then(|s| s.split_once('-').map(|(a, b)| (a.parse().unwrap(), b.parse().unwrap()))).unwrap_or((0, 8));
+/// One short life of a database whose turn to merge comes late, as a neighbour has it: large
+/// transactions with tiny tables, small deletions, dropped ranges, and flushes nobody waits for.
+/// Changes come one after the other, so a map says what has to be there: here, and opened again.
+async fn life(seed: u64) -> Vec<&'static str> {
+    let (dir, mut rng, ms) = (tempfile::tempdir().unwrap(), StdRng::seed_from_u64(seed), Duration::from_millis);
+    let bucket = Bucket::new(seed, Faults::default());
+    let options = StoreOptions { tx_memory: 6 << 10, merges: 1, spill_dir: Some(dir.path().into()), inline_bytes: 2 << 10, ..Default::default() };
+    let (_, store) = node(&bucket, options.clone()).await;
+    let load = async |db: &Db, rows: Vec<(Bytes, Option<Bytes>)>| {
+        let tx = db.begin(TxOptions::default()).unwrap();
+        for (k, v) in rows {
+            tx.savepoint();
+            tx.load(k, v).await.unwrap();
+        }
+        tx.commit().await.unwrap();
+    };
+    let noise = |rng: &mut StdRng, n: usize| Bytes::from((0..n).map(|_| rng.r#gen()).collect::<Vec<u8>>());
+    store.create("mysql/neighbour", DAY).await.unwrap();
+    let neighbour = store.open("mysql/neighbour").await.unwrap();
+    for n in 0..4 {
+        for i in 0..20 {
+            load(&neighbour, vec![(row(n, i), Some(noise(&mut rng, 1000)))]).await;
+        }
+        if n == 3 {
+            bucket.faults.lock().speed = 20_000;
+        }
+        let flushes = neighbour.clone();
+        let flush = tokio::spawn(async move { flushes.flush().await.unwrap() });
+        if n < 3 {
+            flush.await.unwrap();
+        }
+    }
+    store.create("mysql/a", DAY).await.unwrap();
+    let db = store.open("mysql/a").await.unwrap();
+    let (mut want, mut dropped) = (Map::new(), Vec::new());
+    let flush = || {
+        let db = db.clone();
+        tokio::spawn(async move { db.flush().await.unwrap() })
+    };
+    for prefix in 1..=rng.gen_range(1..4u8) {
+        // What is done is always the same, how much of it and when isn't.
+        for n in 0..rng.gen_range(3..7) {
+            // The same row over and over: a large transaction with a tiny table.
+            let rows: Vec<_> = (0..40).map(|_| (row(prefix, n), Some(noise(&mut rng, 100)))).collect();
+            want.insert(row(prefix, n), rows[39].1.clone().unwrap());
+            load(&db, rows).await;
+        }
+        for n in 0..7 {
+            if rng.gen_bool(0.4) {
+                want.remove(&row(prefix, n));
+                load(&db, vec![(row(prefix, n), None)]).await;
+            }
+        }
+        for n in 0..rng.gen_range(0..40) {
+            let (k, v) = (row(200, n), noise(&mut rng, 900));
+            want.insert(k.clone(), v.clone());
+            load(&db, vec![(k, Some(v))]).await;
+        }
+        sleep(ms(rng.gen_range(0..4000))).await;
+        bucket.faults.lock().speed = [3_000, 10_000, 30_000][rng.gen_range(0..3)];
+        flush();
+        sleep(ms(rng.gen_range(0..3000))).await;
+        if rng.gen_bool(0.5) {
+            let gone = Span::prefix(vec![prefix]);
+            let tx = db.begin(TxOptions::default()).unwrap();
+            tx.drop_range(&gone).unwrap();
+            tx.commit().await.unwrap();
+            want.retain(|k, _| *k < gone.start || *k >= gone.end);
+            dropped.push(gone);
+            flush();
+        }
+    }
+    sleep(ms(60_000)).await;
+    bucket.faults.lock().speed = 0;
+    let mut wrong = Vec::new();
+    db.flush().await.unwrap();
+    sleep(ms(5000)).await;
+    compare(&db, &want, &dropped, &mut wrong).await;
+    db.close().await.unwrap();
+    compare(&store.open("mysql/a").await.unwrap(), &want, &dropped, &mut wrong).await;
+    wrong
+}
+
+/// Runs the seeds `from..to` on four threads, each with a clock of its own that stands still while
+/// anybody has something to do. `KV_SEEDS=from-to` runs others.
+fn over_seeds(from: u64, to: u64, one: impl AsyncFn(u64) -> Vec<&'static str> + Sync) {
+    let (from, to) = std::env::var("KV_SEEDS").ok().and_then(|s| s.split_once('-').map(|(a, b)| (a.parse().unwrap(), b.parse().unwrap()))).unwrap_or((from, to));
     let next = AtomicU64::new(from);
     let found: Mutex<BTreeMap<&str, Vec<u64>>> = Mutex::default();
     std::thread::scope(|s| {
@@ -459,8 +542,10 @@ fn every_answer_fits_the_history() {
                     }
                     let rt = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap();
                     let began = std::time::Instant::now();
-                    let wrong = rt.block_on(run(seed));
-                    eprintln!("seed {seed}: {:.1} s, {} wrong", began.elapsed().as_secs_f64(), wrong.len());
+                    let wrong = rt.block_on(one(seed));
+                    if !wrong.is_empty() || began.elapsed() > Duration::from_secs(1) {
+                        eprintln!("seed {seed}: {:.1} s, {} wrong", began.elapsed().as_secs_f64(), wrong.len());
+                    }
                     for what in wrong {
                         found.lock().unwrap().entry(what).or_default().push(seed);
                     }
@@ -471,4 +556,14 @@ fn every_answer_fits_the_history() {
     let found = found.into_inner().unwrap();
     let text: String = found.iter().map(|(what, seeds)| format!("{what}: {} times, seeds {:?}\n", seeds.len(), seeds.iter().collect::<std::collections::BTreeSet<_>>())).collect();
     assert!(found.is_empty(), "\n{text}");
+}
+
+#[test]
+fn every_answer_fits_the_history() {
+    over_seeds(0, 8, run);
+}
+
+#[test]
+fn jobs_on_the_same_tables_lose_and_bring_back_nothing() {
+    over_seeds(0, 200, life);
 }

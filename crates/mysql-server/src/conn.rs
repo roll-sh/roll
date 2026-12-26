@@ -42,6 +42,9 @@ const AGAIN: Duration = Duration::from_secs(1);
 /// `max_prepared_stmt_count`).
 const MAX_STATEMENTS: usize = 16_382;
 
+/// What a parameter sent ahead takes beside its bytes.
+const PARAM: usize = 80;
+
 struct Conn<E: Engine> {
     // Before `entry` and the lease in it: a session must go before its database.
     life: Life<E>,
@@ -106,6 +109,8 @@ impl Statement {
 struct Long {
     data: BTreeMap<u16, Vec<u8>>,
     bytes: usize,
+    /// What they take with their buffers and places in `data`.
+    held: usize,
     /// The next execute fails with this: nothing else is ever answered.
     failed: Option<SqlError>,
     share: Share,
@@ -224,6 +229,7 @@ impl<E: Engine> Conn<E> {
         }
         self.wire.compress(self.compression());
         let command = std::mem::take(&mut self.first);
+        self.wire.input.get_mut().taken = command.len();
         if command.is_empty() { Next::Go } else { self.run(command).await }
     }
 
@@ -303,7 +309,7 @@ impl<E: Engine> Conn<E> {
 
     /// Wait for the next command; the session goes to sleep if it takes long.
     async fn idle(&mut self) -> Next {
-        let until = Instant::now() + self.settings.wait_timeout;
+        let until = Instant::now() + self.settings.wait_timeout.min(self.node.cfg.max_wait);
         let input = self.wire.input.get_mut();
         input.restart();
         // For a frame that is refused before a packet is out of it.
@@ -434,7 +440,13 @@ impl<E: Engine> Conn<E> {
             return Err(Stop::Close(Some(denied(&self.user, self.peer, true))));
         };
         (self.read_only, self.max_connections) = (account.read_only, account.max_connections);
-        let lease = self.node.open(&self.db).await.map_err(|e| match e {
+        let closed = self.entry.handle.close.clone();
+        let opened = tokio::select! {
+            biased;
+            o = self.node.open(&self.db) => o,
+            _ = closed.cancelled() => return Err(Stop::Close(None)),
+        };
+        let lease = opened.map_err(|e| match e {
             OpenError::Elsewhere(node) => Stop::Elsewhere(node),
             e => {
                 tracing::warn!(db = self.db, error = %e, "mysql: the database couldn't be opened");
@@ -455,7 +467,8 @@ impl<E: Engine> Conn<E> {
         self.entry.handle.awake.store(true, Ordering::SeqCst);
         *self.entry.handle.asleep.lock() = None;
         self.life = Life::Awake { session: Box::new(session), lease };
-        Ok(())
+        // Whoever closed it meanwhile found no statement to interrupt, and none is to begin.
+        if closed.is_cancelled() { Err(Stop::Close(None)) } else { Ok(()) }
     }
 
     fn obey(&mut self, settings: Settings) {
@@ -484,6 +497,10 @@ impl<E: Engine> Conn<E> {
     }
 
     async fn run(&mut self, payload: Bytes) -> Next {
+        // It may have been sent before the connection was closed: while its database loaded, say.
+        if self.entry.handle.close.is_cancelled() {
+            return Next::Close(None);
+        }
         self.entry.of.questions.fetch_add(1, Ordering::Relaxed);
         let mut asks_nothing = false;
         let r = match Command::decode(&payload, self.capabilities) {
@@ -652,8 +669,11 @@ impl<E: Engine> Conn<E> {
             // The session ends its statement itself; here a client that takes no rows is let go of.
             // It hears nothing more, as from MySQL.
             never = async {
-                (&mut killed).await;
-                handle.shut(Why::Killed);
+                tokio::select! {
+                    _ = &mut killed => handle.shut(Why::Killed),
+                    // Once more: the first may have come just before the statement began.
+                    _ = handle.close.cancelled() => interrupt(),
+                }
                 std::future::pending::<Infallible>().await
             } => match never {},
         };
@@ -711,11 +731,17 @@ impl<E: Engine> Conn<E> {
             return Err(e.into());
         }
         let read = Execute::decode(body, capabilities, s.params as usize, &mut s.types, |i| sent.as_ref()?.data.get(&(i as u16)).map(|d| &d[..]));
+        // They stay with the statement whatever becomes of this.
+        let fits = s.count();
+        if !fits {
+            s.types = Vec::new();
+            let _ = s.count();
+        }
         let Execute { cursor, params } = read.map_err(|e| match e {
             BadExecute::Malformed => protocol(Error::Malformed),
             BadExecute::Arguments => SqlError::new(1210, "HY000", "Incorrect arguments to mysqld_stmt_execute"),
         })?;
-        if !s.count() {
+        if !fits {
             return Err(s.share.full().into());
         }
         self.statement(Work::Execute { statement: id, params, cursor }).await;
@@ -727,26 +753,33 @@ impl<E: Engine> Conn<E> {
         let max = self.settings.max_allowed_packet;
         let Some(params) = self.statements.get(&id).map(|s| s.params) else { return };
         let before: usize = self.long.values().map(|l| l.bytes).sum();
-        let long = self.long.entry(id).or_insert_with(|| Long { data: BTreeMap::new(), bytes: 0, failed: None, share: Share::new(&self.entry.of) });
+        let long = self.long.entry(id).or_insert_with(|| Long { data: BTreeMap::new(), bytes: 0, held: 0, failed: None, share: Share::new(&self.entry.of) });
         if long.failed.is_some() {
             return;
         }
+        // Its buffer grows as a Vec does, but only once there is room for that.
+        let has = long.data.get(&param).map(|d| (d.len(), d.capacity()));
+        let (len, capacity) = has.unwrap_or_default();
+        let wanted = if len + data.len() > capacity { (len + data.len()).max(2 * capacity).max(8) } else { capacity };
+        let held = long.held + wanted - capacity + if has.is_none() { PARAM } else { 0 };
         long.failed = if param >= params {
             Some(SqlError::new(1210, "HY000", "Incorrect arguments to mysql_stmt_precheck"))
         } else if before + data.len() > max {
             Some(SqlError::new(1105, "HY000", "Parameter of prepared statement which is set through mysql_send_long_data() is longer than 'max_allowed_packet' bytes"))
-        } else if !long.share.set(long.bytes + data.len()) {
+        } else if !long.share.set(held) {
             Some(long.share.full())
         } else {
             None
         };
         if long.failed.is_some() {
-            (long.bytes, long.data) = (0, BTreeMap::new());
+            (long.bytes, long.held, long.data) = (0, 0, BTreeMap::new());
             let _ = long.share.set(0);
             return;
         }
-        long.bytes += data.len();
-        long.data.entry(param).or_default().extend_from_slice(data);
+        (long.bytes, long.held) = (long.bytes + data.len(), held);
+        let buffer = long.data.entry(param).or_default();
+        buffer.reserve_exact(wanted - len);
+        buffer.extend_from_slice(data);
     }
 
     async fn fetch(&mut self, id: u32, rows: u32) -> Result<(), Stop> {
@@ -762,7 +795,7 @@ impl<E: Engine> Conn<E> {
                     break;
                 }
             }
-            if self.wire.output.packets.out.len() > 32 << 10 && self.wire.output.flush().await.is_err() {
+            if self.wire.output.packets.out.len() > 32 << 10 && (self.entry.handle.close.is_cancelled() || self.wire.output.flush().await.is_err()) {
                 return Err(Stop::Close(None));
             }
         }

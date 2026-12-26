@@ -109,6 +109,15 @@ async fn wait_timeout_ends_a_sleeping_connection_and_a_deleted_user_doesnt_wake(
 }
 
 #[tokio::test]
+async fn a_wait_timeout_of_a_year_still_ends() {
+    let s = server(Config { max_wait: Duration::from_millis(200), ..quick() }, None).await;
+    let mut c = Client::connect(s.addr, "app.my-1").await;
+    c.query("set wait=31536000000").await.unwrap();
+    c.seq = 0;
+    assert_eq!(error(&c.recv().await.unwrap()).0, 4031);
+}
+
+#[tokio::test]
 async fn a_node_that_stops_ends_what_must_end() {
     let s = server(quick(), None).await;
     let mut idle = Client::connect(s.addr, "app.my-1").await;

@@ -30,6 +30,9 @@ pub struct Config {
     pub sleep_after: Duration,
     /// A database unloads this long after its last session went to sleep.
     pub unload_after: Duration,
+    /// The longest a connection may stay without a command, whatever its `wait_timeout` says (Rails
+    /// asks for 25 days): one that holds a lock keeps its database loaded.
+    pub max_wait: Duration,
     /// For everything up to the password.
     pub handshake_timeout: Duration,
     /// Clients logging in at once; when one more comes, the oldest is turned away.
@@ -46,10 +49,12 @@ pub struct Config {
     /// What the sleeping sessions of one database may hold in this node's memory (variables, prepared
     /// statements); the connection of one that goes over it closes.
     pub asleep_bytes: u64,
-    /// What the connections of one database may hold in this node's memory: commands that aren't whole
-    /// yet, parameters sent ahead, cursors' buffers, sleeping sessions.
+    /// What the connections of one database may hold in this node's memory: commands until their
+    /// statement is over, parameters sent ahead, cursors' buffers, and what sessions keep (variables,
+    /// prepared statements, locks' names), awake or asleep.
     pub memory_bytes: u64,
-    /// The rows all cursors of the node may hold on its disk.
+    /// The rows all cursors of the node may hold on its disk. One database takes no more of it than
+    /// it leaves free.
     pub scratch_bytes: u64,
     /// Where the file they are in goes (it has no name, and ends with the process).
     pub scratch: PathBuf,
@@ -64,6 +69,7 @@ impl Default for Config {
             require_tls: false,
             sleep_after: Duration::from_secs(10),
             unload_after: Duration::from_secs(5),
+            max_wait: Duration::from_secs(86_400),
             handshake_timeout: Duration::from_secs(10),
             max_handshakes: 1024,
             max_handshakes_each: 64,
@@ -241,6 +247,7 @@ impl<E: Engine> Node<E> {
     /// the first connection.
     pub fn set_owner(&self, owner: Arc<dyn Owner>) {
         let _ = self.owner.set(owner);
+        self.peers.cluster.store(true, Ordering::Relaxed);
     }
 
     /// Hold the database `id` open, loading it if it isn't.
@@ -452,7 +459,7 @@ impl<E: Engine> Node<E> {
                 },
                 _ = self.stopping.cancelled() => return Ok(()),
             };
-            let _ = socket.set_nodelay(true);
+            prepare_socket(&socket);
             let (node, tls) = (self.clone(), tls.clone());
             tokio::spawn(async move {
                 let io: Io = Box::new(socket);
@@ -461,6 +468,17 @@ impl<E: Engine> Node<E> {
                 }
             });
         }
+    }
+}
+
+/// How a client's socket is set up: answers go out at once, and a client that vanished without a word
+/// (its machine or network gone) is noticed within two minutes, so that its locks and its transaction
+/// don't stay until `wait_timeout`.
+pub fn prepare_socket(socket: &tokio::net::TcpStream) {
+    let _ = socket.set_nodelay(true);
+    let keepalive = socket2::TcpKeepalive::new().with_time(Duration::from_secs(60)).with_interval(Duration::from_secs(15)).with_retries(4);
+    if let Err(e) = socket2::SockRef::from(socket).set_tcp_keepalive(&keepalive) {
+        tracing::warn!(error = %e, "mysql: a connection has no keepalive");
     }
 }
 
@@ -484,4 +502,17 @@ pub fn tls_acceptor(cert_pem: &[u8], key_pem: &[u8]) -> anyhow::Result<TlsAccept
     let provider = roll_tls::provider(tokio_rustls::rustls::crypto::ring::default_provider);
     let config = tokio_rustls::rustls::ServerConfig::builder_with_provider(provider).with_safe_default_protocol_versions()?.with_no_client_auth().with_single_cert(certs, key)?;
     Ok(TlsAcceptor::from(Arc::new(config)))
+}
+
+#[cfg(test)]
+mod tests {
+    #[tokio::test]
+    async fn a_silent_client_is_asked_whether_it_is_there() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _client = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (socket, _) = listener.accept().await.unwrap();
+        super::prepare_socket(&socket);
+        let s = socket2::SockRef::from(&socket);
+        assert!(s.keepalive().unwrap() && s.tcp_keepalive_time().unwrap().as_secs() == 60);
+    }
 }

@@ -20,6 +20,7 @@ use crate::access::account::Known;
 use crate::access::privilege::Privileges;
 use crate::access::rights::Rights;
 use crate::catalog::{Relation, View, same_name};
+use crate::kept::UserVars;
 use crate::names::Name;
 use crate::programs::{Frame, Functions};
 use crate::table_locks::TableLocks;
@@ -51,7 +52,7 @@ pub struct Settings<'a> {
     pub reader: &'a Reader,
     pub database: Option<&'a str>,
     pub only_full_group_by: bool,
-    pub user_vars: &'a HashMap<String, (Value, Type)>,
+    pub user_vars: &'a UserVars,
     /// A system variable's value now: 1193 for a name that is none.
     pub system: &'a (dyn Fn(Option<ast::Scope>, &str) -> Result<(Value, Type), Error> + Sync),
     /// LOCK TABLES'.

@@ -146,12 +146,39 @@ async fn a_database_taken_over_is_gone_here() {
     fill(&db, 10).await;
     let (_, there) = node(&bucket, StoreOptions::default()).await;
     let new = there.open("mysql/a").await.unwrap();
+    // Whoever writes first has it.
+    fill(&new, 11).await;
     let tx = begin(&db);
     insert(&tx, 100, "lost").await.unwrap();
     assert!(matches!(tx.commit().await, Err(Error::Gone(_))));
     tokio::time::timeout(Duration::from_secs(5), db.gone()).await.unwrap();
     assert!(matches!(db.begin(TxOptions::default()), Err(Error::Gone(_))));
-    assert_eq!(all(&begin(&new)).await.len(), 10);
+    assert_eq!(all(&begin(&new)).await.len(), 11);
+}
+
+/// What most databases do most of the time.
+#[tokio::test]
+async fn a_wake_writes_once_for_a_commit_and_never_for_reads() {
+    let (bucket, _store, db) = database(StoreOptions::default()).await;
+    db.close().await.unwrap();
+    let (log, store) = node(&bucket, StoreOptions::default()).await;
+    for i in 1..=5u32 {
+        let before = log.stats();
+        let db = store.open("mysql/a").await.unwrap();
+        assert_eq!(all(&begin(&db)).await.len(), i as usize - 1);
+        let tx = begin(&db);
+        insert(&tx, i, "a").await.unwrap();
+        tx.commit().await.unwrap();
+        db.close().await.unwrap();
+        let now = log.stats();
+        assert_eq!((now.puts - before.puts, now.gets - before.gets), (1, 1), "wake {i}");
+    }
+    let before = log.stats();
+    let db = store.open("mysql/a").await.unwrap();
+    assert_eq!(all(&begin(&db)).await.len(), 5);
+    db.close().await.unwrap();
+    let now = log.stats();
+    assert_eq!((now.puts - before.puts, now.gets - before.gets), (0, 1));
 }
 
 /// 5 MB of changes with 256 KB of memory: undone in part, seen by itself, locked for others, and
@@ -411,7 +438,7 @@ async fn table_locks_exclude_each_other_and_take_part_in_deadlocks() {
 #[tokio::test]
 async fn a_row_an_insert_failed_on_is_found() {
     let (bucket, _s, db) = database(StoreOptions::default()).await;
-    bucket.hold(Some("dblog/seg"));
+    bucket.hold(Some("dblog/"));
     let one = begin(&db);
     insert(&one, 1, "there").await.unwrap();
     let stores = tokio::spawn(one.commit());
