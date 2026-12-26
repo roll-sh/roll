@@ -257,7 +257,7 @@ GET    /v1/code/search?q=&kinds=&limit= → {results: [{id /* chg_… | wi_… *
        recently updated first (`limit` 1-50, default 20); a scoped token keeps only its repos' results.
        `kinds` (comma-separated `changes`, `work`, `files`; default `changes,work`): `files` adds files whose content
        holds `q` (3+ characters) from each repo's index on its owner (the 200 most recently changed repos, 5 matches
-       each, 1 s each, 3 s in all), interleaved by repo; every repo not searched is in `skipped`.
+       each, 1 s each, 3 s in all), interleaved by repo; a repo not searched, or out of time with nothing found, is in `skipped`.
        roll's `search` tool (ChatGPT's deep research); docs/code/search.md
 GET    /v1/code/documents/{id} → {id, title, text, url, metadata: {kind, repo, number, state, author?, branch?,
                                    work_item?, labels?, priority?, changes?, github_url?}, repo, outside}
@@ -1296,15 +1296,18 @@ GET   /v1/code/changes/{id}/ai-jobs → Job[]                                   
 GET   /v1/code/repos/{owner}/{repo}/learnings → Learning[]
 POST  /v1/code/repos/{owner}/{repo}/learnings {text, path?} → 201 Learning          writers
 DELETE /v1/code/repos/{owner}/{repo}/learnings/{id} → 204                           writers; 404 unknown
-GET   /v1/code/repos/{owner}/{repo}/search?q=&regex=&case=&path=&limit=&rev=&context= →
-      {matches: [{path, line, text, before?: string[], after?: string[] /* with context=1-3: the lines around it */}], files_scanned, truncated,
+GET   /v1/code/repos/{owner}/{repo}/search?q=&regex=&case=&path=&limit=&rev=&context=&after= →
+      {matches: [{path, line, text, before?: string[], after?: string[] /* with context=1-3: the lines around it */}], files_scanned,
+       truncated /* it stopped before it had looked at every file: there may be more */, next: string | null /* then: where it goes on */,
        head: string | null /* the indexed head (default branch) */,
        rev: string | null /* the changeset searched (cs_…): link results here */,
        overlay: null | {base /* the indexed head */, files /* files of `rev` that differ, searched directly */}}
       literal and case-insensitive by default; `path` is a glob; `limit` 1-500 (default 100); 400 bad regex;
       `rev` (a branch, change head, changeset or commit; 404 unknown) searches that revision: files that differ
       from the default head are searched at `rev` (deleted ones drop out), the index answers for the rest.
-      Matches are sorted by path, then line.
+      Matches are sorted by path, then line. A search answers after about two seconds with what it has: with
+      `truncated: true`, no matches doesn't mean there are none. `after` (an answer's `next`, with the same other
+      parameters) goes on from there; 400 for one that isn't. Files over 1 MB aren't searched.
 GET   /v1/code/repos/{owner}/{repo}/symbols/{name} →
       {name, head: string | null /* the indexed head (default branch) */, definitions: [{name, path, line, kind}],
        references: [{path, count, lines: number[] /* its first few */}], definitions_truncated, references_truncated}
