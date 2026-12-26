@@ -32,6 +32,10 @@
 --              that waited for another session's UPDATE of the row wrote back what it had read before: that
 --              UPDATE is lost, and its values are what the index still holds. Read them from it before REINDEX:
 --              SET enable_seqscan = off; SET enable_bitmapscan = off; SELECT col FROM t WHERE col IS NOT NULL.
+--              Or CREATE INDEX CONCURRENTLY or REINDEX CONCURRENTLY built it, before cand/a371-7, while others wrote the
+--              table: the rows are right then, and REINDEX is all it needs (`missing` and `entries` too). An index the
+--              planner has a cheaper one for is named as not looked at, and hash indexes never are: REINDEX those that
+--              were built so.
 --   outside    rows in a partition that its bounds don't let in: written by one that didn't know them.
 --   orphans    rows whose foreign key refers to no row. (Before cand/a370-5 a DELETE or UPDATE of the
 --              referenced row didn't find them through an index on a char(n) or an ICU collation's text.)
@@ -144,8 +148,11 @@ BEGIN
     EXECUTE cond INTO n, a;
     PERFORM set_config('enable_indexscan', 'on', true), set_config('enable_indexonlyscan', 'on', true), set_config('enable_seqscan', 'off', true);
     EXECUTE 'EXPLAIN (FORMAT JSON) ' || cond INTO plan;
-    -- (Another index may be the cheaper one for it: this one is then not looked at.)
-    CONTINUE WHEN position(format('"Index Name": "%s"', i.name) IN plan::text) = 0;
+    -- (Another index may be the cheaper one for it.)
+    IF position(format('"Index Name": "%s"', i.name) IN plan::text) = 0 THEN
+      RAISE NOTICE 'stale, missing: % of % not looked at: another index is cheaper for its first column', i.ix, i.t;
+      CONTINUE;
+    END IF;
     EXECUTE cond INTO m, b;
     IF m < n THEN
       RAISE WARNING 'missing: % of %: % rows of %', i.ix, i.t, m, n;
