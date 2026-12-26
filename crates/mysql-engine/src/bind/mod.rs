@@ -260,6 +260,13 @@ impl Binder<'_> {
         });
         let Some(item) = item.map(|(_, e)| e.clone()) else { return Ok(None) };
         let phase = b.phase;
+        // A view keeps the column that is meant.
+        if let (ast::ExprKind::Column(c), Some(r)) = (&item.kind, self.resolved.as_mut()) {
+            if let Some((t, c)) = find(self.blocks.last().unwrap(), c, clause)? {
+                let t = &self.blocks.last().unwrap().tables[t];
+                r.columns.insert(Resolved::key(name.name.span), (t.alias.clone(), t.columns[c].name.clone()));
+            }
+        }
         self.during("field list", phase, |s| s.expr(&item)).map(Some)
     }
 }

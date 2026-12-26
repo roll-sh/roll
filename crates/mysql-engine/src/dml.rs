@@ -255,6 +255,8 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
     let defaults = Defaults::new(&table, types, cx.env)?;
     let mut expressions = Expressions::new(i.subqueries.clone());
     let mut out = Changed::default();
+    // Numbers of rows that IGNORE left out: the next rows get them, and the last ones are lost.
+    let mut spare = std::collections::VecDeque::new();
     let auto = table.columns.iter().position(|c| c.auto_increment);
     let single = matches!(&i.source, Source::Values(rows) if rows.len() == 1);
     let fires = me.fires(true, RowEvent::Insert);
@@ -274,6 +276,8 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
         let mut row: Row = vec![Value::Null; table.columns.len()];
         let mut given = vec![false; table.columns.len()];
         let mut explicit_null = vec![false; table.columns.len()];
+        // A number that no row gets in the end is nobody's.
+        let mut ids = Changed::default();
         // What the statement gives the row, with its types.
         let mut values: Vec<(usize, Value, &Type)> = Vec::with_capacity(i.columns.len());
         match &i.source {
@@ -324,10 +328,15 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
             }
             generate(cx, &me.rows, &me.rules, &mut row).await?;
             cx.fire(me, true, RowEvent::Insert, None, Some(&mut row)).await?;
+            for at in 0..row.len() {
+                if !given[at] && Some(at) != auto && row[at].is_null() && table.columns[at].generated.is_none() {
+                    row[at] = defaults.of(at, &types[at], cx.env)?;
+                }
+            }
             required(&table, types, &mut row, single, cx.env)?;
         }
         if let (Some(at), Some(counter)) = (auto, &counter) {
-            row[at] = number(&row[at], &types[at], counter, step, &mut out)?;
+            row[at] = number(&row[at], &types[at], counter, step, &mut spare, &mut ids)?;
         }
 
         let mut derived = derive(cx, &me.rows, &me.rules, &mut row).await;
@@ -364,6 +373,8 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
                 }
                 out.affected += 1;
                 out.changed += 1;
+                out.made_id = out.made_id.or(ids.made_id);
+                out.given_id = ids.given_id.or(out.given_id);
                 cx.fire(me, false, RowEvent::Insert, None, Some(&mut row)).await?;
                 break;
             };
@@ -375,6 +386,7 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
             if mode == OnDuplicate::Ignore {
                 let e = w.duplicate(&d, &row, cx.env);
                 cx.env.warn(e.code, e.message);
+                ids.made_id.into_iter().for_each(|n| spare.push_front(n));
                 break;
             }
             let old = w.read(&d.key).await?;
@@ -406,6 +418,8 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
                 tell_children(family, me, &old, Some(&both), 0, cx).await?;
                 out.affected += 2;
                 out.changed += 1;
+                // The client is told the number of the row that was there.
+                out.given_id = auto.and_then(|at| cast::to_i64(&both[at], &types[at], cx.env).ok()).map(|n| n as u64).or(out.given_id);
             }
             cx.fire(me, false, RowEvent::Update, Some(&old), Some(&mut both)).await?;
             break;
@@ -415,7 +429,7 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
 }
 
 /// An AUTO_INCREMENT column's value: NULL and 0 ask for the next one.
-fn number(v: &Value, ty: &Type, counter: &Counter, (increment, offset): (u64, u64), out: &mut Changed) -> Result<Value> {
+fn number(v: &Value, ty: &Type, counter: &Counter, (increment, offset): (u64, u64), spare: &mut std::collections::VecDeque<u64>, out: &mut Changed) -> Result<Value> {
     let max = if ty.is_real() { 1 << 53 } else { ty.int_range().1 };
     let of = |n: u64| match () {
         _ if ty.is_real() => Value::Real(n as f64),
@@ -436,6 +450,8 @@ fn number(v: &Value, ty: &Type, counter: &Counter, (increment, offset): (u64, u6
         return Ok(of(given));
     }
     let n = counter.take(1, increment, offset, max).ok_or_else(|| Error::new(1467, "Failed to read auto-increment value from storage engine"))?;
+    spare.push_back(n);
+    let n = spare.pop_front().unwrap_or(n);
     out.made_id.get_or_insert(n);
     Ok(of(n))
 }
@@ -452,7 +468,7 @@ pub async fn fill_defaults(cx: &mut Cx<'_>, rows: &Rows, rules: &Rules, sources:
 
 /// A copied row's AUTO_INCREMENT value: its own, or the next.
 pub fn next_number(v: &Value, ty: &Type, counter: &Counter) -> Result<Value> {
-    number(v, ty, counter, (1, 1), &mut Changed::default())
+    number(v, ty, counter, (1, 1), &mut Default::default(), &mut Changed::default())
 }
 
 /// What BEFORE UPDATE makes of a row: [`change_row`] comes after it.

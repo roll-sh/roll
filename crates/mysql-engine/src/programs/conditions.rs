@@ -89,7 +89,8 @@ impl Session {
                 let mut w = self.programs.handling().expect("looked for above").cause.clone();
                 if !others.is_empty() || code.is_some() {
                     let state = w.sqlstate().as_bytes().try_into().unwrap_or(*b"HY000");
-                    let mut all = w.signal.as_ref().map_or(vec![], |s| s.items.clone());
+                    let origins = || vec![("CLASS_ORIGIN", item_of(&w, SignalItem::ClassOrigin)), ("SUBCLASS_ORIGIN", item_of(&w, SignalItem::SubclassOrigin))];
+                    let mut all = w.signal.as_ref().map_or_else(origins, |s| s.items.clone());
                     all.retain(|(n, _)| !others.iter().any(|(o, _)| o == n));
                     all.extend(others);
                     w.signal = Some(Arc::new(Signal { state, items: all }));
@@ -168,7 +169,9 @@ fn item_of(w: &Warning, i: SignalItem) -> String {
     }
     match i {
         SignalItem::MessageText => w.message.clone(),
-        // The standard's classes begin with 0 to 4 and A to H.
+        // Of what SIGNAL raised only what it said is known. The standard's classes begin with 0 to 4 and
+        // A to H.
+        _ if w.signal.is_some() => String::new(),
         SignalItem::ClassOrigin | SignalItem::SubclassOrigin => {
             let standard = w.sqlstate().bytes().next().is_some_and(|c| matches!(c, b'0'..=b'4' | b'A'..=b'H'));
             if standard { "ISO 9075" } else { "MySQL" }.into()

@@ -228,7 +228,11 @@ impl Binder<'_> {
         let mut columns = Vec::with_capacity(items.len());
         for (i, e) in items.iter().zip(&exprs) {
             let mut o = Output::plain(i.name.clone(), e);
-            if let ast::ExprKind::Column(name) = &i.ast.kind {
+            let local = matches!(&i.ast.kind, ast::ExprKind::Column(c) if self.is_local(c));
+            if local || matches!(e.kind, ExprKind::Stored(..)) {
+                o = Output { source: Some(Source::nobodys(&o)), nullable: true, ..o };
+            }
+            if let (ast::ExprKind::Column(name), false) = (&i.ast.kind, local) {
                 o.source = self.source(name);
                 // information_schema's columns are called what they are, however they're written.
                 if let Some(s) = o.source.as_ref().filter(|s| !i.aliased && s.view.is_none() && s.table.schema == INFORMATION) {
@@ -379,10 +383,12 @@ impl Binder<'_> {
         Ok(e.clone())
     }
 
+    /// A name is a program's variable.
+    fn is_local(&self, name: &ast::ColumnName) -> bool {
+        self.settings.locals.is_some_and(|f| matches!(f.value(name), Ok(Some(_))))
+    }
+
     pub(super) fn source(&self, name: &ast::ColumnName) -> Option<Source> {
-        if self.settings.locals.is_some_and(|f| matches!(f.value(name), Ok(Some(_)))) {
-            return None;
-        }
         let b = self.blocks.last()?;
         let (t, c) = find(b, name, "").ok()??;
         let s = b.tables[t].columns[c].source.clone()?;

@@ -303,7 +303,7 @@ impl Session {
         if columns.is_err_and(|e| GONE.contains(&e.code)) {
             self.warnings.warn(1356, invalid(v));
         }
-        let columns = [("View", 64), ("Create View", 1024), ("character_set_client", 32), ("collation_connection", 64)].map(|(n, w)| text_column(n, w));
+        let columns = [("View", 64), ("Create View", 1024), ("character_set_client", 32), ("collation_connection", 32)].map(|(n, w)| text_column(n, w));
         let row = vec![Value::str(&v.name), Value::str(&sql), Value::str(&v.client), Value::str(&v.connection)];
         self.table(&columns, vec![row], more, sink).await
     }

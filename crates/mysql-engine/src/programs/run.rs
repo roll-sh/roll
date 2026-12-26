@@ -161,10 +161,17 @@ impl Session {
         let entry = Entry { name: key, procedure: Some(&r.name), made: &r.made, schema: &r.schema, invoker: r.invoker, returns: None, held: Some(held) };
         self.enter(entry, program, Frame::with(given)?)?;
         self.row_count = 0;
+        // What the arguments warned of is the CALL's own, whatever its statements say after.
+        let mut warnings = self.warnings.clone();
         let mut answers = Answers { to: To::Client(sink), open: false, gone: false };
         let out = self.steps(&mut answers).await;
         let mut frame = self.leave();
         out?;
+        if warnings.count > 0 {
+            warnings.count += self.warnings.count - self.warnings.kept.len() as u64;
+            std::mem::take(&mut self.warnings).kept.into_iter().for_each(|w| warnings.add(w));
+            self.warnings = warnings;
+        }
         // What the last statement said of its rows is what CALL says.
         let affected = self.row_count.max(0);
         for (at, target) in back {

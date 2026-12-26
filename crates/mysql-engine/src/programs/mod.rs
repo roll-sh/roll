@@ -393,13 +393,15 @@ impl Session {
         let Some(side) = base else {
             let old = frame.variable(&name.name).ok_or_else(undeclared)?;
             let (ty, before) = (old.ty.clone(), old.value.heap_size());
-            let v = self.converted(v, from, &ty, &name.name)?;
+            let v = self.converted(v, from, &ty, &name.name);
             let frame = &mut self.programs.call().frame;
             frame.bytes = frame.bytes.saturating_sub(before);
+            // One that can't be is NULL from here on, for whoever handles the error.
+            let (v, out) = v.map_or_else(|e| (Value::Null, Err(e)), |v| (v, Ok(())));
             frame.charge(v.heap_size())?;
             let its = frame.scopes.iter_mut().rev().flat_map(|s| s.variables.iter_mut().rev()).find(|x| same_name(&x.name, &name.name));
             its.expect("it was there").value = v;
-            return Ok(());
+            return out;
         };
         let row = frame.row.as_ref().ok_or_else(undeclared)?;
         let Some((new, at)) = row.find(&side.name, &name.name)? else { return Err(undeclared()) };

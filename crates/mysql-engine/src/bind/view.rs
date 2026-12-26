@@ -244,7 +244,12 @@ impl Binder<'_> {
             if let ast::ExprKind::Column(c) = &i.ast.kind {
                 o.source = self.source(c);
             }
-            let column = Column { source: Some(through(v, &o)), ..Column::of(&o) };
+            // One that is made of others is nobody's.
+            let source = match o.source {
+                Some(_) => Some(through(v, &o)),
+                None => matches!(e.kind, ExprKind::Stored(..)).then(|| Source::nobodys(&o)),
+            };
+            let column = Column { source, ..Column::of(&o) };
             columns.push((column, e, std::mem::take(&mut self.block().used)));
         }
         if !self.missing.is_empty() {

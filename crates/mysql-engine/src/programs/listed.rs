@@ -6,25 +6,33 @@ use crate::catalog::{Event, Made, Relation, Routine, Schedule};
 use crate::error::from_parser;
 use crate::info::type_row;
 use crate::session::Session;
-use crate::show::{quoted, string};
+use crate::show::string;
 use crate::statement::{text_column, time_column};
 use mysql_parser::ast::{self, ExprKind, Literal, ShowFilter, StatementKind};
-use mysql_types::{Error, Result, Row, Type, Value};
+use mysql_parser::print::{self, Style};
+use mysql_types::{Error, Kind as TypeKind, Result, Row, Type, Value};
 use std::fmt::Write;
 
 fn s(v: impl AsRef<str>) -> Value {
     Value::str(v.as_ref())
 }
 
-/// ``DEFINER=`user`@`host` ``
-pub fn definer(of: &str) -> String {
-    let (user, host) = of.rsplit_once('@').unwrap_or((of, "%"));
-    format!("DEFINER={}@{}", quoted(user), quoted(host))
+impl Made {
+    /// A name as SHOW CREATE writes it: with the quotes of the `sql_mode` the text was made in.
+    fn quoted(&self, name: &str) -> String {
+        print::name(name, Style { ansi_quotes: self.sql_mode.split(',').any(|m| m == "ANSI_QUOTES"), ..Style::default() })
+    }
+
+    /// ``DEFINER=`user`@`host` ``
+    fn by(&self) -> String {
+        let (user, host) = self.definer.rsplit_once('@').unwrap_or((&self.definer, "%"));
+        format!("DEFINER={}@{}", self.quoted(user), self.quoted(host))
+    }
 }
 
 /// A type as SHOW CREATE FUNCTION writes what it returns: with its character set.
 fn returned(t: &Type) -> String {
-    if !t.is_string() || t.is_binary() {
+    if !t.is_string() && !matches!(t.kind, TypeKind::Enum | TypeKind::Set) || t.is_binary() {
         return t.sql();
     }
     let c = t.collation;
@@ -34,7 +42,7 @@ fn returned(t: &Type) -> String {
 
 impl Routine {
     fn create(&self) -> Result<String> {
-        let mut out = format!("CREATE {} {} {}({})", definer(&self.made.definer), self.kind().sql(), quoted(&self.name), self.params_text);
+        let mut out = format!("CREATE {} {} {}({})", self.made.by(), self.kind().sql(), self.made.quoted(&self.name), self.params_text);
         if let Some(t) = &self.returns {
             let _ = write!(out, " RETURNS {}", returned(&t.to_type()?));
         }
@@ -67,7 +75,7 @@ impl Event {
     }
 
     fn create(&self) -> String {
-        let mut out = format!("CREATE {} EVENT {} ON SCHEDULE ", definer(&self.made.definer), quoted(&self.name));
+        let mut out = format!("CREATE {} EVENT {} ON SCHEDULE ", self.made.by(), self.made.quoted(&self.name));
         match (&self.schedule, self.every()) {
             (Schedule::Every { starts, ends, .. }, Some((value, unit))) => {
                 let _ = write!(out, "EVERY {value} {unit}");
@@ -89,6 +97,15 @@ impl Event {
         let _ = write!(out, " DO {}", self.body);
         out
     }
+}
+
+/// [`type_row`] of a parameter: a BIT has 0 decimals here, and none as a column.
+fn typed(t: &Type) -> [Value; 9] {
+    let mut row = type_row(t);
+    if t.kind == TypeKind::Bit {
+        row[4] = Value::UInt(0);
+    }
+    row
 }
 
 /// `character_set_client`, `collation_connection`, the database's collation.
@@ -120,8 +137,8 @@ impl Session {
             let Relation::Table(table) = r else { continue };
             let Some(t) = table.triggers.iter().find(|t| crate::catalog::same_name(&t.name, &n.name)) else { continue };
             let sql = format!(
-                "CREATE {} TRIGGER {} {} {} ON {} FOR EACH ROW {}", definer(&t.made.definer), quoted(&t.name), if t.before { "BEFORE" } else { "AFTER" },
-                t.event.sql(), quoted(&table.name), t.body,
+                "CREATE {} TRIGGER {} {} {} ON {} FOR EACH ROW {}", t.made.by(), t.made.quoted(&t.name), if t.before { "BEFORE" } else { "AFTER" },
+                t.event.sql(), t.made.quoted(&table.name), t.body,
             );
             let mut columns = vec![text_column("Trigger", 192), text_column("sql_mode", 117), text_column("SQL Original Statement", 1024)];
             columns[2].flags.set(crate::api::ColumnFlags::NOT_NULL, false);
@@ -242,7 +259,7 @@ fn triggers(t: &crate::catalog::Table, out: &mut Vec<Row>) {
 fn routine(r: &Routine) -> Result<Row> {
     let mut row = vec![s(&r.name), s("def"), s(&r.schema), s(&r.name), s(r.kind().sql())];
     match &r.returns {
-        Some(t) => row.extend(type_row(&t.to_type()?)),
+        Some(t) => row.extend(typed(&t.to_type()?)),
         None => {
             row.push(s(""));
             row.resize(14, Value::Null);
@@ -259,7 +276,7 @@ fn routine(r: &Routine) -> Result<Row> {
 fn params(r: &Routine, out: &mut Vec<Row>) -> Result<()> {
     let mut one = |at: u64, mode: Value, name: Value, ty: &crate::catalog::StoredType| -> Result<()> {
         let mut row = vec![s("def"), s(&r.schema), s(&r.name), Value::UInt(at), mode, name];
-        row.extend(type_row(&ty.to_type()?));
+        row.extend(typed(&ty.to_type()?));
         row.push(s(r.kind().sql()));
         out.push(row);
         Ok(())

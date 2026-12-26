@@ -170,6 +170,15 @@ pub struct Source {
     pub view: Option<(String, String, String)>,
 }
 
+impl Source {
+    /// Of a program's variable and a function's answer: a client is told of them as of a table's column,
+    /// and of no table.
+    pub fn nobodys(o: &Output) -> Source {
+        let table = Table { columns: vec![crate::catalog::Column::plain(0, "", &o.ty)], ..Table::NONE };
+        Source { alias: String::new(), table: Arc::new(table), column: 0, view: None }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Node {
     pub op: Op,

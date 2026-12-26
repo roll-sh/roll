@@ -227,7 +227,8 @@ impl Session {
             }
             S::GetDiagnostics(g) => {
                 apart(|| self.get_diagnostics(g, params)).await?;
-                sink.done(&self.done(more)).await
+                // Those it asked about aren't its own.
+                sink.done(&Done { warnings: 0, ..self.done(more) }).await
             }
             // The parser takes these in a program's body alone, and there they are steps.
             S::Program(_) => Err(Error::unsupported("this statement outside a stored program")),
@@ -517,6 +518,8 @@ impl Session {
         let mut env = self.env();
         env.writing = true;
         let out = self.change_with(s, params, &mut env).await;
+        // `ON DUPLICATE KEY UPDATE id = LAST_INSERT_ID(id)`
+        let said = env.set_last_insert_id;
         self.keep_env(env);
         self.statement_ended(&out).await?;
         let c = out?;
@@ -534,7 +537,7 @@ impl Session {
             _ => String::new(),
         };
         let affected = if matches!(s.kind, S::Update(_)) && self.login.options.found_rows { c.found } else { c.affected };
-        Ok(Done { affected_rows: affected, last_insert_id: c.made_id.or(c.given_id).unwrap_or(0), info, ..self.done(more) })
+        Ok(Done { affected_rows: affected, last_insert_id: c.made_id.or(said).or(c.given_id).unwrap_or(0), info, ..self.done(more) })
     }
 
     /// Bind it and run it in the transaction; undo all of it when it fails.
@@ -1043,9 +1046,11 @@ pub(crate) fn text_column(name: &str, characters: u32) -> Column {
     column(&Output { name: name.into(), ty, nullable: false, source: None }, Some(Charset::Utf8mb4))
 }
 
-/// A time in whole seconds, as SHOW CREATE TRIGGER has one.
+/// A time as SHOW CREATE TRIGGER has one.
 pub(crate) fn time_column(name: &str) -> Column {
-    column(&Output { name: name.into(), ty: Type::new(Kind::Timestamp), nullable: false, source: None }, None)
+    let c = column(&Output { name: name.into(), ty: Type { scale: 2, ..Type::new(Kind::Timestamp) }, nullable: false, source: None }, None);
+    // It says it has none, and shows its hundredths.
+    Column { length: 0, decimals: 0, ..c }
 }
 
 pub(crate) fn int_column(name: &str) -> Column {

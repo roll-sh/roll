@@ -5,7 +5,7 @@ use crate::catalog::programs::Kind;
 use crate::catalog::{Event, Made, Schedule};
 use crate::ddl;
 use crate::names::Name;
-use crate::session::{Session, now_micros};
+use crate::session::Session;
 use mysql_parser::{ast, print};
 use mysql_types::error::Level;
 use mysql_types::{Error, Kind as TypeKind, Result, Type, Value, cast, value};
@@ -66,7 +66,7 @@ impl Session {
         if a.comment.is_some() {
             e.comment = text(a.comment.as_ref());
         }
-        e.altered = now_micros();
+        e.altered = self.env().now_utc;
         let Some(to) = a.rename.as_ref().map(|r| self.full_name(r)).transpose()? else { return self.put_event(key, Some(&e)).await };
         ddl::check_name(&to.name)?;
         let (new, _held) = self.lock_program(Kind::Event, &to).await?;

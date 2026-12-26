@@ -7,7 +7,7 @@ use crate::catalog::programs::Kind;
 use crate::catalog::{Made, Param, ParamMode, Relation, Routine, RowEvent, StoredType, Table, Trigger, same_name};
 use crate::ddl;
 use crate::names::{Mode, Name};
-use crate::session::{Session, now_micros};
+use crate::session::Session;
 use crate::walk::{self, Names};
 use mysql_parser::ast::{self, ColumnName, Ident, InsertSource, Join, NamedTable, SelectItem, SetItem, StatementKind as S, TriggerEvent, TriggerOrder, TriggerTime};
 use mysql_types::error::Level;
@@ -40,7 +40,7 @@ impl Session {
             client: text("character_set_client"),
             connection: text("collation_connection"),
             database: database.name().into(),
-            created: now_micros(),
+            created: self.env().now_utc,
         }
     }
 
@@ -232,7 +232,7 @@ impl Session {
         let r = self.engine.catalog.routine(&key).await?.ok_or_else(|| missing(kind, &n))?;
         let mut r = (*r).clone();
         describe(&mut r, c);
-        r.altered = now_micros();
+        r.altered = self.env().now_utc;
         self.put_routine(key, Some(&r)).await
     }
 

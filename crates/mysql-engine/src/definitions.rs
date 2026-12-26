@@ -363,7 +363,9 @@ impl Session {
     async fn truncate(&mut self, name: &ast::ObjectName) -> Result<u64> {
         let name = self.full_name(name)?;
         let _held = self.lock_names(std::slice::from_ref(&name)).await?;
-        let old = self.base_table(&name).await?;
+        // It doesn't see a view.
+        let gone = |e: Error| if e.code == 1347 { Error::new(1146, format!("Table '{}.{}' doesn't exist", name.schema, name.name)) } else { e };
+        let old = self.base_table(&name).await.map_err(gone)?;
         if self.vars.on("foreign_key_checks") {
             for child in self.engine.catalog.children(&name).await?.iter().filter(|c| **c != name) {
                 if let Some(f) = self.key_between(child, &name).await? {
