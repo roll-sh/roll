@@ -49813,6 +49813,7 @@ rollback ends them again, which changes nothing. pg_stat_activity shows no `back
 This cures the lasting wrong answers. A passing one stays (2 of 6 runs of rv-a371-5's hunt.py: right when asked again): the model of a GiST index a reader makes places a row by its newest version, not by the one its
 snapshot sees. cand/a371-5b has that (8 runs without one).
 - `pg_index.indislive` is stored (`Index::dead`): an index a canceled drop left unmaintained isn't live, and REINDEX TABLE / SCHEMA / DATABASE and LIKE INCLUDING INDEXES pass it by (REINDEX TABLE made it valid again).
+  So does a rewrite of the table (ALTER, VACUUM FULL, CLUSTER, TRUNCATE: cand/a371-9c; they made it valid, or failed with 23505 over a unique one's duplicates), and a partitioned parent's index doesn't take it.
 - A unique index's validation holds its keys' locks for 50 ms at most, then commits (`LOCKED` in `validate_entries`): a writer adding one of them waited for a batch of up to 131,072 rows. Its checks after the first never
   queue behind other writers either (`Dirty::Partial`), which could have ended in a deadlock.
 - ALTER TABLE .. REPLICA IDENTITY made an unmaintained index count as maintained when its mark changed.
