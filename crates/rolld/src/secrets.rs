@@ -2287,9 +2287,16 @@ impl roll_secrets::health::CodeRefs for CodeRefs {
         tokio::runtime::Handle::current().block_on(async {
             let mut found = std::collections::BTreeSet::new();
             for k in keys {
-                let v = self.code.search_code(&r, k, false, true, None, 1, None).await.ok()?;
-                if v["matches"].as_array().is_some_and(|m| !m.is_empty()) {
-                    found.insert(k.clone());
+                // Not found only once every file was looked at.
+                let mut after = None::<String>;
+                loop {
+                    let v = self.code.search_code_with(&r, k, false, true, None, 1, None, 0, after.as_deref()).await.ok()?;
+                    if v["matches"].as_array().is_some_and(|m| !m.is_empty()) {
+                        found.insert(k.clone());
+                        break;
+                    }
+                    let Some(next) = v["next"].as_str() else { break };
+                    after = Some(next.to_string());
                 }
             }
             Some(found)

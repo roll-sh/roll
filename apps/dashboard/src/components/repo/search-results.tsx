@@ -15,6 +15,7 @@ export function SearchResults({
   defaultBranch,
   what,
   more,
+  rest,
 }: {
   repo: string;
   result: SearchResult;
@@ -25,16 +26,30 @@ export function SearchResults({
   what?: string;
   /** Where the rest of a cut-off list is (more matches), if there's more to ask for. */
   more?: string;
+  /** Goes on where a search stopped before it had looked at every file: a link, or what a button does. */
+  rest?: string | (() => void);
 }) {
   const files = groupMatches(result.matches);
   const rev = searchLinkRev(result);
   const note = overlayNote(result, defaultBranch, what);
+  const go = "text-accent hover:underline";
+  const further =
+    typeof rest === "string" ? (
+      <Link href={rest} className={go}>
+        look further
+      </Link>
+    ) : rest ? (
+      <button type="button" onClick={rest} className={go}>
+        look further
+      </button>
+    ) : null;
   if (!files.length) {
     return (
       <div className="space-y-2">
         <p className="rounded-xl border border-line bg-panel px-5 py-6 text-[13px] text-subtle">
-          No matches for <span className="font-mono text-muted">{query.q}</span> in {result.files_scanned.toLocaleString()} file
-          {result.files_scanned === 1 ? "" : "s"}.
+          {result.truncated ? "Nothing yet" : "No matches"} for <span className="font-mono text-muted">{query.q}</span> in {result.files_scanned.toLocaleString()} file
+          {result.files_scanned === 1 ? "" : "s"}
+          {result.truncated ? <>, and there are more to look through{further && <> · {further}</>}</> : "."}
         </p>
         {note && <p className="text-[11px] text-subtle">{note}</p>}
       </div>
@@ -54,6 +69,8 @@ export function SearchResults({
               </Link>
               )
             </>
+          ) : further ? (
+            <> (there may be more · {further})</>
           ) : (
             " (showing the first ones; narrow the path to see more)"
           ))}

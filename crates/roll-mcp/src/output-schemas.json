@@ -5857,6 +5857,12 @@
      "null"
     ]
    },
+   "next": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
    "overlay": {},
    "rev": {
     "type": [

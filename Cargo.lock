@@ -2210,6 +2210,7 @@ dependencies = [
  "http-body-util",
  "hyper 1.12.0",
  "hyper-util",
+ "object_store",
  "parking_lot",
  "percent-encoding",
  "pg-storage",
@@ -2328,6 +2329,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "zstd 0.14.3",
 ]
 
 [[package]]

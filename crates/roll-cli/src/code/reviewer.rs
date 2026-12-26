@@ -230,7 +230,7 @@ pub async fn learnings(c: &Client<'_>, json_out: bool, cmd: LearningsCmd) -> any
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn search(c: &Client<'_>, json_out: bool, repo: &str, query: &str, regex: bool, case: bool, path: Option<&str>, limit: usize) -> anyhow::Result<()> {
+pub async fn search(c: &Client<'_>, json_out: bool, repo: &str, query: &str, regex: bool, case: bool, path: Option<&str>, limit: usize, after: Option<&str>) -> anyhow::Result<()> {
     let mut q = format!("?q={}&limit={limit}", enc(query));
     if regex {
         q.push_str("&regex=true");
@@ -240,6 +240,9 @@ pub async fn search(c: &Client<'_>, json_out: bool, repo: &str, query: &str, reg
     }
     if let Some(p) = path {
         q.push_str(&format!("&path={}", enc(p)));
+    }
+    if let Some(a) = after {
+        q.push_str(&format!("&after={}", enc(a)));
     }
     // `owner/repo@rev` searches that revision (a change's head, a branch).
     let spec = Spec::parse(repo)?;
@@ -253,8 +256,29 @@ pub async fn search(c: &Client<'_>, json_out: bool, repo: &str, query: &str, reg
     for m in v["matches"].as_array().into_iter().flatten() {
         println!("{}:{}: {}", s(&m["path"]), s(&m["line"]), clip(s(&m["text"]).trim(), 160));
     }
-    if v["truncated"] == true {
-        eprintln!("(more matches: raise --limit or narrow with --path)");
+    if let Some(next) = v["next"].as_str() {
+        if copyable(next) {
+            eprintln!("(not every file was looked at: go on with --after '{next}', or narrow with --path)");
+        } else {
+            eprintln!("(not every file was looked at: go on with --after and the `next` that --json shows, or narrow with --path)");
+        }
     }
     Ok(())
+}
+
+/// Whether a text can stand between single quotes in a command to copy, whatever the shell. A path can
+/// hold anything, a quote or what a terminal acts on too.
+fn copyable(text: &str) -> bool {
+    text.chars().all(|c| c.is_alphanumeric() || " -_./:@+,=~()[]{}$#".contains(c))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn only_a_plain_path_goes_in_a_command() {
+        assert!(super::copyable("12:src/routes/$owner/[id].tsx"));
+        for path in ["0:it's.rs", "0:it\u{2019}s.rs", "0:a\nb", "0:a\u{1b}[2J", "0:a\"b", "0:a&b", "0:a\\", "0:%PATH%"] {
+            assert!(!super::copyable(path), "{path:?}");
+        }
+    }
 }
