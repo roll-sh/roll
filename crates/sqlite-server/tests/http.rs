@@ -129,6 +129,38 @@ async fn nobody_reads_for_free() {
     }
 }
 
+/// A stream that is gone is an error only if a transaction or stored SQL went with it. A client that goes on after a pause with what
+/// it had, as Python's do, gets another.
+#[tokio::test]
+async fn a_client_that_pauses_goes_on() {
+    let (_node, at) = start(|c| c.stream_idle = Duration::from_millis(500)).await;
+    query(at, json!({ "sql": "CREATE TABLE t(n)" })).await;
+    let cursor = async |baton: &J, sql: &[&str]| {
+        let steps: Vec<J> = sql.iter().map(|sql| json!({ "stmt": { "sql": sql } })).collect();
+        let (status, body) = send(at, "POST", "/v3/cursor", "full", "", json!({ "baton": baton, "batch": { "steps": steps } }).to_string().into_bytes()).await;
+        let mut lines = body.split(|b| *b == b'\n').filter(|l| !l.is_empty()).map(|l| serde_json::from_slice::<J>(l).unwrap());
+        (status, lines.next().unwrap()["baton"].clone(), lines.last())
+    };
+    let long = "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 200) SELECT printf('%01000d', i) FROM s";
+    let read = pipeline(at, &J::Null, json!([execute("SELECT * FROM t")])).await["baton"].clone();
+    let (_, begun, _) = cursor(&J::Null, &["BEGIN", "SELECT 1"]).await;
+    let (_, done, _) = cursor(&pipeline(at, &J::Null, json!([execute("BEGIN"), execute("INSERT INTO t VALUES (1)")])).await["baton"], &["COMMIT", "SELECT 1"]).await;
+    let (_, both, _) = cursor(&J::Null, &[long, "SELECT 1"]).await;
+    // (Its name was said before its BEGIN ran.)
+    let (_, later, _) = cursor(&J::Null, &[long, "BEGIN"]).await;
+    let stored = pipeline(at, &J::Null, json!([{ "type": "store_sql", "sql_id": 1, "sql": "SELECT 1" }])).await["baton"].clone();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    for (i, baton) in [&read, &done, &both].into_iter().enumerate() {
+        let a = pipeline(at, baton, json!([execute("INSERT INTO t VALUES (2)")])).await;
+        assert_eq!(a["results"][0]["type"], "ok", "{i}: {a}");
+    }
+    for (i, baton) in [&begun, &later, &stored].into_iter().enumerate() {
+        let (status, e) = post(at, "/v3/pipeline", "full", json!({ "baton": baton, "requests": [execute("INSERT INTO t VALUES (3)")] })).await;
+        assert_eq!((status, &e["code"]), (400, &json!("STREAM_EXPIRED")), "{i}: {e}");
+    }
+    assert_eq!(query(at, json!({ "sql": "SELECT group_concat(n) FROM t" })).await[0]["rows"], json!([["1,2,2,2"]]));
+}
+
 #[tokio::test]
 async fn hrana_over_http() {
     let (node, at) = start(|c| {

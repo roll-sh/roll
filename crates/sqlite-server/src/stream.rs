@@ -144,6 +144,11 @@ impl Stream {
         self.conn.is_some()
     }
 
+    /// Whether it's as good as a new one: what it had open or stored isn't lost with it, for there is nothing.
+    pub fn renews(&self) -> bool {
+        self.dead.is_none() && self.autocommit() && self.stored.is_empty()
+    }
+
     /// When it's to be given up if its client says nothing until then.
     pub fn expires(&self, cfg: &Config) -> Instant {
         match self.writing {
@@ -356,6 +361,11 @@ impl Run {
     /// Its steps, before it runs.
     pub fn steps(&self) -> usize {
         self.steps.len()
+    }
+
+    /// Whether nothing that hasn't begun yet can open a transaction.
+    pub fn only_reads(&self) -> bool {
+        self.steps.iter().all(|s| s.asked.sql.trim_start().get(..6).is_some_and(|w| w.eq_ignore_ascii_case("select")))
     }
 
     /// The step that failed, if the batch ended before its last one.
