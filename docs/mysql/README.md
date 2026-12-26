@@ -44,6 +44,54 @@ What `mysql-control` decides:
   today's users.
 - Ids, the trash, restoring and usage are as [roll sqlite's](../sqlite/README.md#how-its-put-together).
 
+## Views and stored programs
+
+Views, triggers, procedures and functions are made and run as MySQL does it, and are kept as text beside the
+settings they were made with (`sql_mode`, character sets, their own database). They run with those, whoever
+uses them.
+
+- **A view** whose rows are its tables' rows becomes part of the query: an index serves a condition on it, and
+  rows are changed through it, `WITH CHECK OPTION` checked on each. Any other view is a query of its own.
+- **Triggers and functions** are part of the statement that runs them, and can't end its transaction. A
+  procedure's statements are the session's own.
+- `KILL QUERY` ends a program between any two steps, and no handler catches that. At most 300 programs run
+  inside each other.
+- **What a user may do doesn't change inside a program**: `SQL SECURITY DEFINER` only decides `CURRENT_USER()`.
+  A user who only reads writes nothing through one, and can't `CALL`.
+
+What differs from MySQL:
+
+- **Events are kept and shown, and never run.** `CREATE EVENT` needs `DISABLE`: a schedule would have to wake a
+  sleeping database, so an enabled one is an error that says so.
+- `:=` and a stored function in one expression are an error, as is `?` for an OUT parameter in a prepared
+  `CALL`; use `@variables` for both.
+- An INSERT through a join view `WITH CHECK OPTION` is an error.
+
+In a release build on the machine below, a trigger that sets a column adds about 10 µs to a row, a function call
+takes 17 µs, and a turn of a `WHILE` loop with one `SET` 17 µs.
+
+## What a statement costs
+
+`cargo run --release -p mysql-server --example bench`, on a shared 4 vCPU cloud machine with the client in the same
+process and object storage in memory (26 December 2026). The machine is noisy: a ping alone was 70 µs in one run and
+240 µs in another, so compare within a run, not between them.
+
+| Medians of one run | Through the socket | In the engine alone |
+| --- | --- | --- |
+| `COM_PING` | 70 µs | |
+| `SELECT 1 + 1` | 113 µs | 15 µs |
+| a row by its primary key, of 100,000 | 188 µs (3,400/s) | 38 µs, 3 of them the parser |
+| the same prepared | 193 µs | 39 µs: it is parsed and planned again each time |
+| an insert, one connection | 52 ms (20/s) | |
+| inserts, 64 connections | 52 ms (1,100/s) | |
+| an insert, the log without its gap | 0.5 ms | 0.2 ms |
+
+A point read's time goes mostly to the network: the server makes one read and one write per statement. Timed inside the
+server in a slower run (430 to 590 µs a read), the statement took 65 to 70 µs, more than alone because the task has just
+been woken, and the write of its answer 80 to 90 µs; the rest was the kernel and the client. An insert's time is the
+log's: at most one upload every 50 ms, which all connections of the node share. Real object storage adds its own time to
+write an object, which isn't in these numbers.
+
 ## Tests
 
 `pnpm test:mysql`. The control plane's are in `mysql-control/tests/api.rs`.

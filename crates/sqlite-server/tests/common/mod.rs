@@ -7,7 +7,7 @@ mod storage;
 use sqlite_server::*;
 use sqlite_worker::store::Db as Store;
 use storage::bucket::Bucket;
-use sqlite_worker::{Db, Pool, Program};
+use sqlite_worker::{Db, Pool, Program, Who};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -55,7 +55,7 @@ impl Database for One {
             read.fetch_add(u.rows_read, Relaxed);
             written.fetch_add(u.rows_written, Relaxed);
         };
-        let db = Db::open(&self.pool, self.store.clone(), meter)?;
+        let db = Db::open_of(&self.pool, Who::new(self.id, self.id), self.store.clone(), meter)?;
         *open = Some(db.clone());
         let (slot, it) = (self.open.clone(), db.clone());
         tokio::spawn(async move {
@@ -99,7 +99,7 @@ pub async fn start(change: impl FnOnce(&mut Config)) -> (Arc<Node>, SocketAddr) 
     let node = Arc::new(Node { a: one("a", first), b: one("b", second), bucket, pool: pool.clone(), asked: AtomicUsize::new(0), revoked: Default::default() });
     let mut cfg = Config::default();
     change(&mut cfg);
-    let router = Server::new(node.clone(), cfg).router();
+    let router = Server::new(node.clone(), &pool, cfg).router();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let at = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, router).await });

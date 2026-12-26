@@ -6,6 +6,7 @@ mod common;
 mod asleep;
 mod clients;
 mod commands;
+mod compressed;
 mod hostile;
 mod login;
 mod real;

@@ -4,11 +4,11 @@
 use crate::catalog::{DefaultValue, Index, IndexKind, Relation, Schema, Table, keys};
 use crate::ddl;
 use crate::error::from_store;
-use crate::names::Name;
+use crate::names::{Mode, Name};
+use crate::processes::Process;
 use crate::session::Session;
 use crate::show;
 use kv_store::{KeyRange, Span};
-use mysql_parser::Mode;
 use mysql_parser::ast::StatementKind;
 use mysql_types::{Charset, Collation, Env, Error, Kind, Result, Row, Type, Value, cast};
 use std::sync::{Arc, LazyLock};
@@ -20,7 +20,7 @@ static TABLES: LazyLock<Vec<Table>> = LazyLock::new(|| definitions(include_bytes
 static SYSTEM: LazyLock<Vec<Table>> = LazyLock::new(|| definitions(include_bytes!("system.sql")));
 
 fn definitions(sql: &[u8]) -> Vec<Table> {
-    let mode = Mode::default();
+    let mode = mysql_parser::Mode::default();
     let mut out = Vec::new();
     let mut at = 0;
     loop {
@@ -40,6 +40,11 @@ fn definitions(sql: &[u8]) -> Vec<Table> {
 /// A schema of the server's own, whose tables are made here.
 pub fn is_system(schema: &str) -> bool {
     ["information_schema", "mysql", "performance_schema"].iter().any(|s| s.eq_ignore_ascii_case(schema))
+}
+
+/// Whether there is such a table of the server's own.
+pub fn exists(name: &Name) -> bool {
+    TABLES.iter().chain(SYSTEM.iter()).any(|t| t.schema.eq_ignore_ascii_case(&name.schema) && t.name.eq_ignore_ascii_case(&name.name))
 }
 
 /// What a row is made of before its columns' types are known.
@@ -62,6 +67,18 @@ fn yes(b: bool) -> Value {
 /// 1970 for what has no time: `ms` in the session's zone.
 fn time(ms: i64) -> Value {
     Value::Timestamp(ms / 1000 * 1_000_000)
+}
+
+pub(crate) const OLD_PROCESSLIST: &str = "'INFORMATION_SCHEMA.PROCESSLIST' is deprecated and will be removed in a future release. Please use performance_schema.processlist instead";
+
+/// Id, user, host, database, command, time, state and statement (at most `chars` of it).
+pub(crate) fn process_row(p: &Process, chars: usize) -> Row {
+    let info = p.info.as_ref().map(|i| s(i.chars().take(chars).collect::<String>()));
+    vec![n(p.id as u64), s(&p.user), s(&p.host), opt(p.database.as_ref().map(s)), s(p.command), n(p.seconds), s(p.state), opt(info)]
+}
+
+pub(crate) fn process_rows(all: &[Process], chars: usize) -> Vec<Row> {
+    all.iter().map(|p| process_row(p, chars)).collect()
 }
 
 impl Session {
@@ -122,12 +139,53 @@ impl Session {
             }
             ("performance_schema", "session_variables") => pairs(self.vars.all(false)),
             ("performance_schema", "global_variables") => pairs(self.vars.all(true)),
-            ("performance_schema", "session_status" | "global_status") => pairs(self.status_values()),
-            ("performance_schema", "session_connect_attrs") => login.attributes.iter().enumerate()
-                .map(|(at, (name, v))| vec![n(login.connection_id as u64), s(name), s(v), n(at as u64)]).collect(),
+            ("performance_schema", "session_status") => self.status_values(false).iter().map(|(name, v)| vec![s(name), s(v)]).collect(),
+            ("performance_schema", "global_status") => self.status_values(true).iter().map(|(name, v)| vec![s(name), s(v)]).collect(),
+            ("performance_schema", name @ ("session_connect_attrs" | "session_account_connect_attrs")) => {
+                let mut all = self.engine.processes.seen_by(login);
+                if name == "session_account_connect_attrs" {
+                    all.retain(|p| p.user == login.user);
+                }
+                all.iter().flat_map(|p| p.attributes.iter().enumerate().map(|(at, (name, v))| vec![n(p.id as u64), s(name), s(v), n(at as u64)])).collect()
+            }
             ("performance_schema", "processlist") => {
-                let database = self.database().map_or(Value::Null, s);
-                vec![vec![n(login.connection_id as u64), s(&login.user), s(&login.host), database, s("Query"), n(0), s("executing"), Value::Null, s("PRIMARY")]]
+                let mut rows = process_rows(&self.engine.processes.seen_by(login), usize::MAX);
+                rows.iter_mut().for_each(|r| r.push(s("PRIMARY")));
+                rows
+            }
+            ("performance_schema", "threads") => self.engine.processes.seen_by(login).iter().map(|p| {
+                // A connection is its own thread here, by the same number.
+                let mut row = vec![n(p.id as u64), s("thread/sql/one_connection"), s("FOREGROUND")];
+                row.extend(process_row(p, usize::MAX));
+                let connection = if p.id == login.connection_id && login.tls.is_some() { s("SSL/TLS") } else { Value::Null };
+                row.extend([Value::Null, Value::Null, s("YES"), s("YES"), connection, Value::Null, s("USR_default"), s("PRIMARY"), n(0), n(0), n(0), n(0), s("NO")]);
+                row
+            }).collect(),
+            ("performance_schema", "metadata_locks") => {
+                let row = |kind: &str, schema: Value, name: Value, lock: &str, duration: &str, granted: bool, owner: u32| {
+                    let status = if granted { "GRANTED" } else { "PENDING" };
+                    vec![s(kind), schema, name, Value::Null, Value::Null, s(lock), s(duration), s(status), Value::Null, n(owner as u64), Value::Null]
+                };
+                let tables = self.engine.names.all().into_iter().map(|(name, owner, mode, granted)| {
+                    let lock = match mode {
+                        Mode::Use => "SHARED_READ",
+                        Mode::Read => "SHARED_READ_ONLY",
+                        Mode::Write => "SHARED_WRITE",
+                        Mode::Alone => "EXCLUSIVE",
+                    };
+                    let (kind, schema, table) = match (name.schema.is_empty(), name.name.is_empty()) {
+                        (true, _) => ("GLOBAL", Value::Null, Value::Null),
+                        (false, true) => ("SCHEMA", s(&name.schema), Value::Null),
+                        (false, false) => ("TABLE", s(&name.schema), s(&name.name)),
+                    };
+                    row(kind, schema, table, lock, "TRANSACTION", granted, owner)
+                });
+                let users = self.engine.user_locks.all().into_iter()
+                    .map(|(name, owner, _, granted)| row("USER LEVEL LOCK", Value::Null, s(&name.name), "EXCLUSIVE", "EXPLICIT", granted, owner));
+                let mut rows: Vec<Row> = tables.chain(users).collect();
+                // Where the lock is in memory, there: here just a number of its own.
+                rows.iter_mut().zip(1..).for_each(|(r, at)| r[4] = n(at));
+                rows
             }
             _ => vec![],
         }
@@ -266,10 +324,7 @@ impl Session {
                 for (_, relations) in self.everything().await? {
                     for r in &relations {
                         if let Relation::View(v) = r {
-                            out.push(vec![
-                                s("def"), s(&v.schema), s(&v.name), s(&v.query), s(v.check_option.as_deref().unwrap_or("NONE")), s("NO"), s(&v.definer),
-                                s(if v.invoker { "INVOKER" } else { "DEFINER" }), s("utf8mb4"), s("utf8mb4_0900_ai_ci"),
-                            ]);
+                            out.push(crate::views::row(v)?);
                         }
                     }
                 }
@@ -295,8 +350,6 @@ impl Session {
                     }
                 }
             }
-            // There are none of these: triggers, events and stored programs aren't supported, and
-            // statistics and files are roll's own matter.
             // A user's access is for all schemas alike.
             "SCHEMA_PRIVILEGES" | "TABLE_PRIVILEGES" | "COLUMN_PRIVILEGES" => {}
             "USER_PRIVILEGES" => {
@@ -310,10 +363,12 @@ impl Session {
                 out.extend(its.map(|p| vec![s(&grantee), s("def"), s(p), s("NO")]));
             }
             "PROCESSLIST" => {
-                let database = self.database().map_or(Value::Null, s);
-                out.push(vec![n(self.login().connection_id as u64), s(&self.login().user), s(&self.login().host), database, s("Query"), n(0), s("executing"), Value::Null]);
+                self.warnings.push(mysql_types::error::Level::Warning, 1287, OLD_PROCESSLIST);
+                out = process_rows(&self.engine.processes.seen_by(&self.login), usize::MAX);
             }
-            "ROUTINES" | "PARAMETERS" | "TRIGGERS" | "EVENTS" | "FILES" | "PLUGINS" | "COLUMN_STATISTICS" => {}
+            "ROUTINES" | "PARAMETERS" | "TRIGGERS" | "EVENTS" => out = self.program_rows(table).await?,
+            // Statistics and files are roll's own matter.
+            "FILES" | "PLUGINS" | "COLUMN_STATISTICS" => {}
             other => return Err(Error::unsupported(format!("information_schema.{other}"))),
         }
         Ok(out)
@@ -371,47 +426,54 @@ impl Session {
     }
 }
 
+/// What information_schema says of a type, from DATA_TYPE to COLUMN_TYPE: a column's, a parameter's.
+pub fn type_row(ty: &Type) -> [Value; 9] {
+    let textual = ty.is_string() && !ty.is_binary() || matches!(ty.kind, Kind::Enum | Kind::Set);
+    let sql = ty.sql();
+    let data_type = sql.split(['(', ' ']).next().unwrap_or_default().to_string();
+    let characters = (ty.is_string() || textual).then(|| match ty.is_blob() && textual {
+        // A TEXT is counted in bytes.
+        true => (ty.length / ty.charset().max_len()) as u64 * if ty.length == u32::MAX { ty.charset().max_len() as u64 } else { 1 },
+        false => ty.length as u64,
+    });
+    let characters = if ty.is_blob() { Some(ty.length as u64) } else { characters };
+    let bytes = characters.map(|n| if ty.is_blob() || !textual { n } else { n * ty.charset().max_len() as u64 });
+    let (precision, scale) = match ty.kind {
+        Kind::TinyInt => (Some(3), Some(0)),
+        Kind::SmallInt => (Some(5), Some(0)),
+        Kind::MediumInt => (Some(7), Some(0)),
+        Kind::Int => (Some(10), Some(0)),
+        Kind::BigInt => (Some(if ty.unsigned { 20 } else { 19 }), Some(0)),
+        Kind::Decimal => (Some(ty.length as u64), Some(ty.scale as u64)),
+        Kind::Float | Kind::Double => {
+            let fixed = ty.scale != mysql_types::types::NOT_FIXED;
+            (Some(ty.length as u64), fixed.then_some(ty.scale as u64))
+        }
+        Kind::Bit => (Some(ty.length as u64), None),
+        _ => (None, None),
+    };
+    let digits = matches!(ty.kind, Kind::Time | Kind::DateTime | Kind::Timestamp).then_some(ty.scale as u64);
+    [
+        s(data_type), opt(characters.map(n)), opt(bytes.map(n)), opt(precision.map(n)), opt(scale.map(n)), opt(digits.map(n)),
+        if textual { s(ty.charset().name()) } else { Value::Null }, if textual { s(ty.collation.name()) } else { Value::Null }, s(sql),
+    ]
+}
+
 /// `information_schema.columns`' rows of a table.
 fn columns(t: &Table, out: &mut Vec<Row>) -> Result<()> {
     for (at, c) in t.columns.iter().enumerate() {
         let ty = c.ty.to_type()?;
-        let textual = ty.is_string() && !ty.is_binary() || matches!(ty.kind, Kind::Enum | Kind::Set);
-        let sql = ty.sql();
-        let data_type = sql.split(['(', ' ']).next().unwrap_or_default().to_string();
-        let characters = (ty.is_string() || textual).then(|| match ty.is_blob() && textual {
-            // A TEXT is counted in bytes.
-            true => (ty.length / ty.charset().max_len()) as u64 * if ty.length == u32::MAX { ty.charset().max_len() as u64 } else { 1 },
-            false => ty.length as u64,
-        });
-        let characters = if ty.is_blob() { Some(ty.length as u64) } else { characters };
-        let bytes = characters.map(|n| if ty.is_blob() || !textual { n } else { n * ty.charset().max_len() as u64 });
-        let (precision, scale) = match ty.kind {
-            Kind::TinyInt => (Some(3), Some(0)),
-            Kind::SmallInt => (Some(5), Some(0)),
-            Kind::MediumInt => (Some(7), Some(0)),
-            Kind::Int => (Some(10), Some(0)),
-            Kind::BigInt => (Some(if ty.unsigned { 20 } else { 19 }), Some(0)),
-            Kind::Decimal => (Some(ty.length as u64), Some(ty.scale as u64)),
-            Kind::Float | Kind::Double => {
-                let fixed = ty.scale != mysql_types::types::NOT_FIXED;
-                (Some(ty.length as u64), fixed.then_some(ty.scale as u64))
-            }
-            Kind::Bit => (Some(ty.length as u64), None),
-            _ => (None, None),
-        };
-        let digits = matches!(ty.kind, Kind::Time | Kind::DateTime | Kind::Timestamp).then_some(ty.scale as u64);
         let (key, extra) = show::key_and_extra(t, c);
         let default = match &c.default {
             None | Some(DefaultValue::Null) => Value::Null,
             Some(d) => s(show::default_text(d)),
         };
-        out.push(vec![
-            s("def"), s(&t.schema), s(&t.name), s(&c.name), n(at as u64 + 1), default, yes(c.nullable), s(data_type),
-            opt(characters.map(n)), opt(bytes.map(n)), opt(precision.map(n)), opt(scale.map(n)), opt(digits.map(n)),
-            if textual { s(ty.charset().name()) } else { Value::Null }, if textual { s(ty.collation.name()) } else { Value::Null },
-            s(sql), s(key), s(extra), s("select,insert,update,references"), s(&c.comment),
-            s(c.generated.as_ref().map_or("", |g| &g.expr)), Value::Null,
+        let mut row = vec![s("def"), s(&t.schema), s(&t.name), s(&c.name), n(at as u64 + 1), default, yes(c.nullable)];
+        row.extend(type_row(&ty));
+        row.extend([
+            s(key), s(extra), s("select,insert,update,references"), s(&c.comment), s(c.generated.as_ref().map_or("", |g| &g.expr)), Value::Null,
         ]);
+        out.push(row);
     }
     Ok(())
 }

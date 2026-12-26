@@ -1,4 +1,5 @@
-2026-12-26, engine 93d85913c4, on the example `serve` with RUST_MIN_STACK=256M (with 2 MiB a deep query aborts the process)
+2026-12-26, engine at 635886a3ba, on the example `serve` with RUST_MIN_STACK=256M. With the usual 2 MiB (debug build) the process
+aborts on a duplicate key in EXECUTE, on phpMyAdmin's database list and on deep queries.
 
 TypeORM                 works
 knex, Sequelize         works
@@ -12,9 +13,10 @@ Django                  stops: HAVING with an aggregate of an unselected column 
 Drizzle                 stops: the same
 SQLAlchemy              stops: the same
 Prisma                  stops at `db push`: ORDER BY a select alias is 1052
-Metabase                not shown: its driver asks about TLS, which the example server doesn't have (it works on MySQL)
+Metabase                not run this time, not shown before: its driver asks about TLS, which the example server doesn't have (it works on MySQL)
 
 go-sql-driver           the same but for the metadata of `?`
 mysql2                  the same but for 1049 where MySQL has 1044
 PyMySQL                 stops at CREATE TEMPORARY TABLE; mysql-connector-python comes after it
-MySQL Connector/J       doesn't connect: @@license is unknown (every Java program)
+MySQL Connector/J       runs through, with and without server prepared statements and cursors: 10 of 340 lines differ
+                        (a TEXT is a MEDIUMTEXT to it, index cardinality is 0, localhost)

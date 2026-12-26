@@ -7,6 +7,7 @@ use crate::merge::{Dropped, Head, NEWEST, Run};
 use crate::table::{Table, TableRef};
 use crate::tree::*;
 use crate::tx::{Snapshot, Tx, TxInner};
+use crate::writes::OwnDrop;
 use crate::*;
 use anyhow::Context;
 use futures::StreamExt;
@@ -39,6 +40,8 @@ pub struct Store {
     merging: Semaphore,
     /// Unflushed bytes of all databases.
     unflushed: AtomicUsize,
+    /// It became less.
+    flushed: Notify,
     reaping: AtomicBool,
     started: Instant,
     spill_files: AtomicU64,
@@ -50,6 +53,8 @@ pub struct StoreStats {
     pub open_databases: usize,
     /// Commits in memory that aren't in tables yet.
     pub unflushed_bytes: usize,
+    /// Changes of open transactions on local disk.
+    pub spilled_bytes: u64,
 }
 
 impl Store {
@@ -67,10 +72,11 @@ impl Store {
         Ok(Arc::new(Store {
             cache: Cache::new(log.objects().clone(), options.cache_bytes, options.disk_cache.clone())?,
             log,
+            merging: Semaphore::new(options.merges.max(1)),
             options,
             dbs: Mutex::default(),
-            merging: Semaphore::new(2),
             unflushed: AtomicUsize::new(0),
+            flushed: Notify::new(),
             reaping: AtomicBool::new(false),
             started: Instant::now(),
             spill_files: AtomicU64::new(0),
@@ -107,7 +113,7 @@ impl Store {
             id: id.into(),
             store: self.clone(),
             tenant: Mutex::new(Some(Arc::new(tenant))),
-            tree: RwLock::new(Arc::new(Tree { mem: Arc::default(), frozen: Vec::new(), drops: Arc::new(levels.drops.clone()), levels: Arc::new(levels) })),
+            tree: RwLock::new(Arc::new(Tree { mem: Arc::default(), frozen: Vec::new(), drops: Arc::new(levels.drops.clone()), levels: Arc::new(levels), claimed: Arc::default() })),
             order: Mutex::default(),
             committed: AtomicU64::new(state.covered),
             visible: AtomicU64::new(state.covered),
@@ -121,7 +127,6 @@ impl Store {
             flush_running: AtomicBool::new(false),
             published: tokio::sync::Mutex::new(0),
             merging: Mutex::default(),
-            busy: Mutex::default(),
             ahead: Mutex::default(),
             is_gone: AtomicBool::new(false),
             gone: Mutex::default(),
@@ -145,7 +150,7 @@ impl Store {
     }
 
     pub fn stats(&self) -> StoreStats {
-        StoreStats { cache: self.cache.stats(), open_databases: self.dbs.lock().len(), unflushed_bytes: self.unflushed.load(Relaxed) }
+        StoreStats { cache: self.cache.stats(), open_databases: self.dbs.lock().len(), unflushed_bytes: self.unflushed.load(Relaxed), spilled_bytes: self.cache.spilled.load(Relaxed) }
     }
 
     pub(crate) fn now_ms(&self) -> u64 {
@@ -155,6 +160,17 @@ impl Store {
     pub(crate) fn spill_file(&self) -> Option<std::path::PathBuf> {
         let n = self.spill_files.fetch_add(1, Relaxed);
         Some(self.options.spill_dir.as_ref()?.join(format!("{n}.kvspill")))
+    }
+
+    /// `db` is no more. Opened again meanwhile, the name is another's.
+    fn unlist(&self, db: &DbInner) {
+        let mut dbs = self.dbs.lock();
+        if dbs.get(&db.id).is_some_and(|d| std::ptr::eq(d.as_ptr(), db)) {
+            dbs.remove(&db.id);
+        }
+        if dbs.is_empty() {
+            dbs.shrink_to_fit();
+        }
     }
 
     fn open_dbs(&self) -> Vec<Arc<DbInner>> {
@@ -202,7 +218,7 @@ pub(crate) struct DbInner {
     order: Mutex<()>,
     /// The last commit.
     committed: AtomicU64,
-    /// The last commit that is in object storage: what plain reads see.
+    /// The last commit that is in object storage: what plain reads see at least.
     visible: AtomicU64,
     /// Moments open snapshots read at, and how many do.
     snapshots: Mutex<BTreeMap<u64, usize>>,
@@ -218,8 +234,6 @@ pub(crate) struct DbInner {
     /// [`Levels::change`] of the manifest that was last stored.
     published: tokio::sync::Mutex<u64>,
     merging: Mutex<Merging>,
-    /// Tables being merged.
-    busy: Mutex<HashSet<u64>>,
     /// The objects that commits after [`Levels::covered`] name ([`DbInner::commit_tables`]), and
     /// those commits; [`NEWEST`] for one that is about to be.
     ahead: Mutex<Vec<(u64, Vec<String>)>>,
@@ -242,14 +256,7 @@ impl Drop for DbInner {
         let t = self.tree.get_mut();
         let left = t.mem.bytes() + t.frozen.iter().map(|f| f.mem.bytes()).sum::<usize>();
         self.store.unflushed.fetch_sub(left, Relaxed);
-        let mut dbs = self.store.dbs.lock();
-        // Opened again meanwhile, the name is another's.
-        if dbs.get(&self.id).is_some_and(|d| d.strong_count() == 0) {
-            dbs.remove(&self.id);
-        }
-        if dbs.is_empty() {
-            dbs.shrink_to_fit();
-        }
+        self.store.unlist(self);
     }
 }
 
@@ -305,7 +312,7 @@ impl Db {
     }
 
     /// Resolves once the database can't be used here any more (another node took it over, the
-    /// log failed, or it was closed).
+    /// log failed, or it is being closed).
     pub async fn gone(&self) {
         let told = self.0.gone_now.notified();
         tokio::pin!(told);
@@ -343,6 +350,8 @@ impl Db {
             db.is_gone.store(true, Release);
             *db.gone.lock() = Some("it was closed".into());
         }
+        // They have the tenant, which is needed whole.
+        db.gone_now.notify_waiters();
         let merge = db.merging.lock().task.take();
         if let Some(m) = merge {
             m.abort();
@@ -372,7 +381,7 @@ impl Db {
         }
         .await;
         db.fail("it was closed");
-        self.0.store.dbs.lock().remove(&db.id);
+        db.store.unlist(db);
         done
     }
 }
@@ -424,10 +433,12 @@ impl DbInner {
         self.txs.lock().get(&id)?.upgrade()
     }
 
-    /// What a plain read that begins now sees; nothing it needs goes until it's dropped.
-    pub fn snapshot(self: &Arc<Self>) -> Arc<Snapshot> {
+    /// What a plain read that begins now sees; nothing it needs goes until it's dropped. That is all
+    /// that is stored, and what the reader's transaction `saw` already: a lock it was given may
+    /// come from a commit that is still on its way.
+    pub fn snapshot(self: &Arc<Self>, saw: u64) -> Arc<Snapshot> {
         let mut s = self.snapshots.lock();
-        let version = self.visible();
+        let version = self.visible().max(saw);
         *s.entry(version).or_default() += 1;
         Arc::new(Snapshot { db: self.clone(), version })
     }
@@ -449,12 +460,30 @@ impl DbInner {
         std::iter::once(now).chain(s.keys().rev().copied().filter(|v| *v < now)).collect()
     }
 
+    /// Bytes that aren't in tables yet.
+    fn unflushed(&self) -> usize {
+        let t = self.tree();
+        t.frozen.iter().map(|f| f.mem.bytes()).sum::<usize>() + t.mem.bytes()
+    }
+
     /// Wait while the node or this database is behind with writing.
     pub async fn ready(self: &Arc<Self>) -> Result<()> {
-        let t = self.tree();
-        let behind = t.frozen.iter().map(|f| f.mem.bytes()).sum::<usize>() + t.mem.bytes();
-        if behind > self.store.options.memtable_bytes * 4 {
+        let (store, o) = (&self.store, &self.store.options);
+        if self.unflushed() > o.memtable_bytes * 4 {
             self.flush().await?;
+        }
+        while store.unflushed.load(Relaxed) > o.memtables_bytes * 2 {
+            let flushed = store.flushed.notified();
+            // What a cursor or a database that is gone keeps doesn't count: no flush frees it.
+            let dbs: Vec<_> = store.open_dbs().into_iter().filter(|d| !d.is_gone.load(Acquire)).map(|d| (d.unflushed(), d)).collect();
+            if dbs.iter().map(|d| d.0).sum::<usize>() <= o.memtables_bytes {
+                break;
+            }
+            if let Some((_, db)) = dbs.iter().max_by_key(|d| d.0) {
+                db.flush_in_background();
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(100), flushed).await;
+            self.check()?;
         }
         self.tenant()?.ready().await.map_err(|e| self.fail(&e.to_string()))
     }
@@ -580,50 +609,64 @@ impl DbInner {
         Ok(())
     }
 
+    /// Choose what a job works on, and its tables, which are its alone from then on: in one step, or
+    /// another job could choose them too. With the tree as it was then.
+    fn claim<T>(&self, choose: impl FnOnce(&Tree) -> Option<(T, Vec<Arc<Table>>)>) -> Option<(T, Arc<Tree>, Claim<'_>)> {
+        let mut tree = self.tree.write();
+        let (what, tables) = choose(&tree)?;
+        let was = tree.clone();
+        let ids = tables.iter().map(|t| t.id).collect();
+        Arc::make_mut(&mut Arc::make_mut(&mut tree).claimed).extend(tables.into_iter().map(|t| (t.id, t)));
+        Some((what, was, Claim { db: self, ids }))
+    }
+
     /// Write frozen memtables to tables, oldest first. With `flushing` held.
     async fn write_out(&self) -> Result<()> {
-        loop {
-            let tree = self.tree();
-            let Some(f) = tree.frozen.last() else { return Ok(()) };
-            // Small runs that came just before go along: they are in the manifest, in memory.
-            let small: Vec<Run> = {
-                let busy = self.busy.lock();
-                let goes = |r: &&Run| r.iter().all(|t| t.is_inline() && !busy.contains(&t.id));
-                tree.levels.level0.iter().take_while(goes).cloned().collect()
-            };
-            let last = small.len() == tree.levels.level0.len() && tree.levels.deep.iter().all(|r| r.is_empty());
-            let tenant = self.tenant()?;
+        // Small runs that came just before go along: they are in the manifest, in memory.
+        let next = |t: &Tree| {
+            let f = t.frozen.last()?.clone();
+            let goes = |r: &&Run| !f.mem.is_empty() && r.iter().all(|x| x.is_inline() && !t.claimed.contains_key(&x.id));
+            let small: Vec<Run> = t.levels.level0.iter().take_while(goes).cloned().collect();
+            // Nothing lies below, nor can come there: all of level 0 is claimed.
+            let last = small.len() == t.levels.level0.len() && t.levels.deep.iter().all(|r| r.is_empty());
+            let tables = small.iter().flat_map(|r| r.iter()).cloned().collect();
+            Some(((f, small, last), tables))
+        };
+        while let Some(((f, small, last), tree, claim)) = self.claim(next) {
             let run = if f.mem.is_empty() {
                 Vec::new()
             } else {
+                let tenant = self.tenant()?;
                 let keep = Keep { snapshots: self.moments(), drops: tree.drops.to_vec(), bottom: last };
                 let heads = std::iter::once(Head::whole_mem(&f.mem)).chain(small.iter().cloned().map(Head::whole_run)).collect();
                 write(heads, Some(&keep), &self.out(&tenant, small.iter().flat_map(|r| r.iter()), HashSet::new())).await?
             };
-            let merged = if f.mem.is_empty() { HashSet::new() } else { small.iter().flat_map(|r| r.iter()).map(|t| t.id).collect() };
-            let oldest = self.oldest();
-            self.change_tree(|t| {
+            self.done(claim, |t, l| {
                 t.frozen.pop();
-                let drops = t.drops.iter().filter(|d| d.version <= f.covered).cloned().collect();
-                Self::change_levels(t, oldest, |l| {
-                    l.remove(&merged);
-                    l.level0.splice(0..0, f.tables.iter().cloned().chain((!run.is_empty()).then(|| Arc::new(run))));
-                    l.covered = f.covered;
-                    l.drops = drops;
-                });
+                l.level0.splice(0..0, f.tables.iter().cloned().chain((!run.is_empty()).then(|| Arc::new(run))));
+                l.covered = f.covered;
+                l.drops = t.drops.iter().filter(|d| d.version <= f.covered).cloned().collect();
             });
             self.store.unflushed.fetch_sub(f.mem.bytes(), Relaxed);
+            self.store.flushed.notify_waiters();
         }
+        Ok(())
     }
 
-    fn change_levels(t: &mut Tree, oldest: u64, change: impl FnOnce(&mut Levels)) {
-        let mut l = Levels::clone(&t.levels);
-        change(&mut l);
-        l.tidy(oldest);
-        l.change += 1;
-        let later = t.drops.iter().filter(|d| d.version > l.covered);
-        t.drops = Arc::new(l.drops.iter().chain(later).cloned().collect());
-        t.levels = Arc::new(l);
+    /// A job has made something of the tables it claimed: they go, and `put` puts that in their place.
+    fn done(&self, claim: Claim<'_>, put: impl FnOnce(&mut Tree, &mut Levels)) {
+        let oldest = self.oldest();
+        self.change_tree(|t| {
+            let mut l = Levels::clone(&t.levels);
+            l.remove(&claim.ids);
+            put(t, &mut l);
+            Arc::make_mut(&mut t.claimed).retain(|id, _| !claim.ids.contains(id));
+            l.tidy(oldest, &t.claimed);
+            l.change += 1;
+            let later = t.drops.iter().filter(|d| d.version > l.covered);
+            t.drops = Arc::new(l.drops.iter().chain(later).cloned().collect());
+            t.levels = Arc::new(l);
+        });
     }
 
     fn oldest(&self) -> u64 {
@@ -631,13 +674,13 @@ impl DbInner {
     }
 
     fn out<'a>(&'a self, tenant: &'a Tenant, input: impl Iterator<Item = &'a Arc<Table>>, sparse: HashSet<String>) -> Out<'a> {
-        Out { cache: &self.store.cache, tenant, options: &self.store.options, sparse, sizes: large_sizes(input), unversioned: false }
+        Out { cache: &self.store.cache, tenant, options: &self.store.options, sparse, sizes: large_sizes(input), own: None }
     }
 
     /// A transaction's own changes as tables, without a version yet.
-    pub async fn write_unversioned(&self, heads: Vec<Head>) -> Result<Vec<Arc<Table>>> {
+    pub async fn write_unversioned(&self, heads: Vec<Head>, drops: &[OwnDrop]) -> Result<Vec<Arc<Table>>> {
         let tenant = self.tenant()?;
-        Ok(write(heads, None, &Out { unversioned: true, ..self.out(&tenant, std::iter::empty(), HashSet::new()) }).await?)
+        Ok(write(heads, None, &Out { own: Some(drops), ..self.out(&tenant, std::iter::empty(), HashSet::new()) }).await?)
     }
 
     /// Store the manifest, unless it has everything already (`again`: also then).
@@ -714,10 +757,10 @@ impl DbInner {
         m.task = Some(tokio::spawn(async move {
             loop {
                 db.merging.lock().again = false;
-                while let Some(job) = db.next_merge() {
+                while db.next_merge().is_some() {
+                    // First its turn, then what to merge: meanwhile a flush may take tables along.
                     let Ok(_turn) = db.store.merging.acquire().await else { return };
-                    if let Err(e) = db.merge(job).await {
-                        db.busy.lock().clear();
+                    if let Err(e) = db.merge().await {
                         if !db.is_gone.load(Acquire) {
                             // The next flush tries again.
                             tracing::warn!(id = db.id, error = %e, "couldn't merge a database's tables");
@@ -735,41 +778,46 @@ impl DbInner {
         }));
     }
 
+    /// (A flush that has claimed some of it looks for merges when it's through.)
     fn next_merge(&self) -> Option<Job> {
-        self.tree().levels.pick(self.oldest(), self.store.options.table_bytes)
+        self.tree().pick(self.oldest(), self.store.options.table_bytes)
     }
 
-    async fn merge(&self, job: Job) -> Result<()> {
-        let input: Vec<&Arc<Table>> = job.above.iter().flat_map(|r| r.iter()).chain(&job.under).collect();
-        let ids: HashSet<u64> = input.iter().map(|t| t.id).collect();
-        // Chosen before a flush took one of them along: look again.
-        {
-            let mut busy = self.busy.lock();
-            let levels = self.tree().levels.clone();
-            if levels.tables().filter(|t| ids.contains(&t.id)).count() != ids.len() {
-                return Ok(());
-            }
-            busy.extend(&ids);
-        }
-        let tree = self.tree();
+    async fn merge(&self) -> Result<()> {
+        let (oldest, table_bytes) = (self.oldest(), self.store.options.table_bytes);
+        let next = |t: &Tree| {
+            let job = t.pick(oldest, table_bytes)?;
+            let tables = job.tables().cloned().collect();
+            Some((job, tables))
+        };
+        let Some((job, tree, claim)) = self.claim(next) else { return Ok(()) };
         let made = if job.is_move(&tree.levels.drops) {
             job.above[0].to_vec()
         } else {
+            // Flushes only add on top, and there is one merge at a time: this stays true.
             let below = tree.levels.deep.iter().skip(job.level + 1).flat_map(|r| r.iter()).any(|t| t.overlaps(&job.from, &job.to));
             let keep = Keep { snapshots: self.moments(), drops: tree.levels.drops.clone(), bottom: !below };
             let heads = job.above.iter().cloned().chain((!job.under.is_empty()).then(|| Arc::new(job.under.clone()))).map(Head::whole_run).collect();
             let tenant = self.tenant()?;
-            write(heads, Some(&keep), &self.out(&tenant, input.iter().copied(), tree.levels.sparse())).await?
+            write(heads, Some(&keep), &self.out(&tenant, job.tables(), tree.levels.sparse())).await?
         };
-        let oldest = self.oldest();
-        self.change_tree(|t| {
-            Self::change_levels(t, oldest, |l| {
-                l.remove(&ids);
-                l.insert(job.level, made);
-            });
-        });
-        self.busy.lock().clear();
+        // What was dropped meanwhile is still in it; the drop is still known, as these were claimed.
+        self.done(claim, |_, l| l.insert(job.level, made));
         self.publish(false).await
+    }
+}
+
+/// Tables that are one job's until it's done, or gave up.
+struct Claim<'a> {
+    db: &'a DbInner,
+    ids: HashSet<u64>,
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        if self.db.tree().claimed.keys().any(|id| self.ids.contains(id)) {
+            self.db.change_tree(|t| Arc::make_mut(&mut t.claimed).retain(|id, _| !self.ids.contains(id)));
+        }
     }
 }
 

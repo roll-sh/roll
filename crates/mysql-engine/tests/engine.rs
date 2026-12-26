@@ -201,6 +201,21 @@ async fn locked_tables_and_names_are_waited_for() {
     assert_eq!(b.run("SELECT GET_LOCK('x', 0)").await, "1");
 }
 
+/// What a dump does: everybody waits while it begins its transaction, and it reads what was there then.
+#[tokio::test]
+async fn a_dump_reads_one_moment_while_others_go_on_writing() {
+    let s = Server::start().await;
+    let (mut a, mut b) = (s.connect(Some("test")).await, s.connect(Some("test")).await);
+    a.run("CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (1)").await;
+    b.run("SET lock_wait_timeout = 1").await;
+    assert_eq!(a.run("FLUSH TABLES WITH READ LOCK; START TRANSACTION WITH CONSISTENT SNAPSHOT").await, "ok 0\nok 0");
+    assert_eq!(b.run("INSERT INTO t VALUES (2)").await, "1205 Lock wait timeout exceeded; try restarting transaction");
+    assert_eq!(a.run("INSERT INTO t VALUES (3)").await, "1223 Can't execute the query because you have a conflicting read lock");
+    a.run("UNLOCK TABLES").await;
+    assert_eq!(b.run("INSERT INTO t VALUES (2)").await, "ok 1");
+    assert_eq!(a.run("SELECT * FROM t; COMMIT; SELECT * FROM t").await, "1\nok 0\n1\n2");
+}
+
 /// The same question by every index, by none, joined by loops and by hashing: one answer.
 #[tokio::test]
 async fn every_plan_gives_the_same_rows() {

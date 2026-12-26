@@ -26,7 +26,7 @@ impl Server {
         let log = Log::start("test", objects, LogConfig { min_gap: Duration::ZERO, ..LogConfig::default() }).await.unwrap();
         let store = Store::new(log, StoreOptions::default()).unwrap();
         store.create(TENANT, Duration::from_secs(3600)).await.unwrap();
-        let engine = Engine::open(Options { store: store.clone(), tenant: TENANT.into() }).await.unwrap();
+        let engine = Engine::open(Options { store: store.clone(), tenant: TENANT.into(), sleepers: None }).await.unwrap();
         let s = Server { engine, store, _dir: dir };
         s.connect(None).await.run("CREATE DATABASE test").await;
         s
@@ -35,7 +35,7 @@ impl Server {
     /// The database unloaded and loaded again.
     pub async fn restart(self) -> Server {
         self.engine.close().await.unwrap();
-        let engine = Engine::open(Options { store: self.store.clone(), tenant: TENANT.into() }).await.unwrap();
+        let engine = Engine::open(Options { store: self.store.clone(), tenant: TENANT.into(), sleepers: None }).await.unwrap();
         Server { engine, store: self.store, _dir: self._dir }
     }
 
@@ -53,7 +53,7 @@ impl Server {
             database: database.map(Into::into),
             collation: 255,
             options: ClientOptions { multi_statements: true, ..ClientOptions::default() },
-            attributes: Default::default(),
+            ..Login::default()
         };
         Client(self.engine.connect(login).await.unwrap())
     }

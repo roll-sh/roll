@@ -1,0 +1,81 @@
+>>> 593d6b91 s1 CREATE TABLE a (id INT PRIMARY KEY)
+  ok 0
+>>> 500e52c6 s1 CREATE TABLE b (id INT PRIMARY KEY)
+  ok 0
+>>> df4b0436 s1 INSERT INTO a VALUES (1)
+  ok 1
+>>> b87f623c s2 SET lock_wait_timeout = 1
+  ok 0
+>>> b139cbfe s1 FLUSH TABLES WITH READ LOCK
+  ok 0
+>>> 4e0d036c s1 START TRANSACTION WITH CONSISTENT SNAPSHOT
+  ok 0
+>>> 9c06c15e s2 INSERT INTO a VALUES (2)
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> c771d4b5 s2 CREATE TABLE c (id INT)
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> 5170328d s1 UNLOCK TABLES
+  ok 0
+>>> 9d06c2f1 s2 INSERT INTO a VALUES (2)
+  ok 1
+>>> 3fbea037 s1 SELECT * FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  rows 1
+>>> 083a63e9 s1 COMMIT
+  ok 0
+>>> 3ebe9ea4 s1 SELECT * FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  rows 2
+>>> b239cd91 s1 FLUSH TABLES WITH READ LOCK
+  ok 0
+>>> 88b80d99 s1 LOCK TABLES a READ
+  ok 0
+>>> 41bea35d s1 SELECT * FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  rows 2
+>>> e5365182 s2 INSERT INTO b VALUES (1)
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> 71ce49b8 s1 LOCK TABLES a WRITE
+  error 1223 HY000 Can't execute the query because you have a conflicting read lock
+>>> 2e0e5248 s1 INSERT INTO a VALUES (3)
+  error 1223 HY000 Can't execute the query because you have a conflicting read lock
+>>> d9a8106b s1 CREATE TABLE d (id INT)
+  error 1223 HY000 Can't execute the query because you have a conflicting read lock
+>>> a6597b8f s1 CREATE DATABASE dd
+  error 1223 HY000 Can't execute the query because you have a conflicting read lock
+>>> f130a113 s2 FLUSH TABLES WITH READ LOCK
+  ok 0
+>>> 507030fa s1 UNLOCK TABLES
+  ok 0
+>>> e2c32ee4 s2 UNLOCK TABLES
+  ok 0
+>>> 72ce4b4b s1 LOCK TABLES a WRITE
+  ok 0
+>>> a55979fc s1 CREATE DATABASE dd
+  error 1192 HY000 Can't execute the given command because you have active locked tables or an active transaction
+>>> b5cbdaa2 s1 DROP DATABASE dd
+  error 1192 HY000 Can't execute the given command because you have active locked tables or an active transaction
+>>> dcb6c1ad s1 RENAME TABLE a TO e
+  ok 0
+>>> 4f702f67 s1 UNLOCK TABLES
+  ok 0
+>>> 389f18f1 s1 BEGIN
+  ok 0
+>>> f751f045 s1 INSERT INTO b VALUES (5)
+  ok 1
+>>> 4e702dd4 s1 UNLOCK TABLES
+  ok 0
+>>> dd529370 s1 ROLLBACK
+  ok 0
+>>> d41c5a44 s1 SELECT * FROM b
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  rows 0

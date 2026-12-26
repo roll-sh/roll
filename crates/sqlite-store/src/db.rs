@@ -183,6 +183,15 @@ impl Db {
         Ok(Snapshot::new(core, &i.stack, i.durable, i.durable_count))
     }
 
+    /// The newest commit's state, durable or not: what the next writer starts from. Never waits. As with
+    /// [`Writer::read`], a client hears of it only after [`Db::durable`].
+    pub fn newest(&self) -> Result<Snapshot> {
+        let core = &self.0.core;
+        core.usable()?;
+        let i = core.inner.lock();
+        Ok(Snapshot::new(core, &i.stack, i.head, i.count))
+    }
+
     /// Become the one writer, after those who asked earlier. `base`: the version the transaction
     /// has read already ([`crate::Error::Stale`] if there is a newer one), `None` to start from
     /// the newest. [`crate::Error::Busy`] after `wait`.

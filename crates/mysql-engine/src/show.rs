@@ -5,8 +5,9 @@ use crate::catalog::{DefaultValue, IndexKind, Relation, Table};
 use crate::error::from_store;
 use crate::names::{Mode, Name};
 use crate::session::{Session, unknown_database};
-use crate::statement::{int_column, text_column};
+use crate::statement::{apart, int_column, text_column};
 use mysql_parser::ast::{self, DescribeColumn, Show, ShowFilter};
+use futures::future::BoxFuture;
 use mysql_types::collation::Like;
 use mysql_types::error::Level;
 use mysql_types::{Charset, Collation, Error, Kind, Result, Row, Value};
@@ -77,14 +78,14 @@ impl Session {
                         let row = vec![text(&t.name), text(&create_table(t, next)?)];
                         self.table(&[text_column("Table", 64), text_column("Create Table", 1024)], vec![row], more, sink).await
                     }
-                    Relation::View(v) => self.show_create_view(v, more, sink).await,
+                    Relation::View(v) => apart(|| self.show_create_view(v, more, sink)).await,
                     Relation::Made(..) => Err(Error::unsupported("SHOW CREATE TABLE of a system table")),
                 }
             }
             Show::CreateView(name) => {
                 let n = self.full_name(name)?;
                 match &*self.relation_named(&n).await? {
-                    Relation::View(v) => self.show_create_view(v, more, sink).await,
+                    Relation::View(v) => apart(|| self.show_create_view(v, more, sink)).await,
                     _ => Err(Error::new(1347, format!("'{}.{}' is not VIEW", n.schema, n.name))),
                 }
             }
@@ -105,10 +106,16 @@ impl Session {
                 nullable(&mut columns, &["Value"]);
                 self.filtered(&columns, rows, filter.as_ref(), more, sink).await
             }
-            Show::Status { filter, .. } => {
-                let rows = self.status_values().into_iter().map(|(n, v)| vec![text(n), text(&v)]).collect();
+            Show::Status { filter, scope } => {
+                let rows = self.status_values(*scope == Some(ast::Scope::Global)).into_iter().map(|(n, v)| vec![text(&n), text(&v)]).collect();
                 let mut columns = [text_column("Variable_name", 64), text_column("Value", 1024)];
                 nullable(&mut columns, &["Value"]);
+                columns[0].flags.set(crate::api::ColumnFlags::NO_DEFAULT_VALUE, true);
+                for c in &mut columns {
+                    // It is a query of that table.
+                    (c.schema, c.table, c.decimals) = ("performance_schema".into(), if *scope == Some(ast::Scope::Global) { "global_status" } else { "session_status" }.into(), 0);
+                    (c.org_table, c.org_name) = (c.table.clone(), c.name.clone());
+                }
                 self.filtered(&columns, rows, filter.as_ref(), more, sink).await
             }
             Show::Warnings(limit) | Show::Errors(limit) => {
@@ -188,40 +195,29 @@ impl Session {
                 let sql = format!("GRANT {what} ON *.* TO {}@`%`", quoted(&self.login().user));
                 self.table(&[text_column(&format!("Grants for {user}"), 1024)], vec![vec![text(&sql)]], more, sink).await
             }
-            Show::ProcessList { .. } => {
-                let database = self.database().map_or(Value::Null, text);
-                let row = vec![Value::UInt(self.login().connection_id as u64), text(&self.login().user), text(&self.login().host), database, text("Query"), Value::UInt(0), text("init"), text("SHOW PROCESSLIST")];
+            Show::ProcessList { full } => {
+                self.me.state("init");
+                let rows = crate::info::process_rows(&self.engine.processes.seen_by(&self.login), if *full { usize::MAX } else { 100 });
+                self.warnings.push(Level::Warning, 1287, crate::info::OLD_PROCESSLIST);
                 let mut columns = [("Id", 0), ("User", 32), ("Host", 261), ("db", 64), ("Command", 16), ("Time", 0), ("State", 64), ("Info", 1024)]
                     .map(|(n, w)| if w == 0 { int_column(n) } else { text_column(n, w) });
                 nullable(&mut columns, &["db", "State", "Info"]);
-                self.table(&columns, vec![row], more, sink).await
+                self.table(&columns, rows, more, sink).await
             }
-            // Nothing of these can be made here yet: a list of none is right.
-            Show::Triggers { schema, .. } => {
-                self.schema_of(schema.as_ref()).await?;
-                self.table(&["Trigger", "Event", "Table", "Statement", "Timing", "Created", "sql_mode", "Definer", "character_set_client", "collation_connection", "Database Collation"].map(|n| text_column(n, 64)), vec![], more, sink).await
+            Show::Triggers { schema, filter, .. } => {
+                let schema = self.schema_of(schema.as_ref()).await?;
+                apart(|| self.show_triggers(&schema, filter.as_ref(), more, sink)).await
             }
-            Show::Events { schema, .. } => {
-                self.schema_of(schema.as_ref()).await?;
-                self.table(&["Db", "Name", "Definer", "Time zone", "Type", "Execute at", "Interval value", "Interval field", "Starts", "Ends", "Status", "Originator", "character_set_client", "collation_connection", "Database Collation"].map(|n| text_column(n, 64)), vec![], more, sink).await
+            Show::Events { schema, filter } => {
+                let schema = self.schema_of(schema.as_ref()).await?;
+                apart(|| self.show_events(&schema, filter.as_ref(), more, sink)).await
             }
-            Show::RoutineStatus { .. } => {
-                self.table(&["Db", "Name", "Type", "Language", "Definer", "Modified", "Created", "Security_type", "Comment", "character_set_client", "collation_connection", "Database Collation"].map(|n| text_column(n, 64)), vec![], more, sink).await
-            }
+            Show::RoutineStatus { kind, filter } => apart(|| self.show_routines((*kind).into(), filter.as_ref(), more, sink)).await,
+            Show::CreateTrigger(name) => apart(|| self.show_create_trigger(name, more, sink)).await,
+            Show::CreateRoutine { kind, name } => apart(|| self.show_create_routine((*kind).into(), name, more, sink)).await,
+            Show::CreateEvent(name) => apart(|| self.show_create_event(name, more, sink)).await,
             _ => Err(Error::unsupported("this SHOW")),
         }
-    }
-
-    /// SHOW STATUS: what there is to say of a server that shares its node.
-    pub(crate) fn status_values(&self) -> Vec<(&'static str, String)> {
-        vec![
-            ("Threads_connected", self.engine.connections().to_string()),
-            ("Threads_running", "1".into()),
-            ("Max_used_connections", self.engine.connections().to_string()),
-            ("Uptime", self.engine.uptime().to_string()),
-            ("Ssl_cipher", String::new()),
-            ("Ssl_version", String::new()),
-        ]
     }
 
     pub(crate) async fn describe_table(&mut self, table: &ast::ObjectName, column: Option<&DescribeColumn>, more: bool, sink: &mut dyn Sink) -> Result<()> {
@@ -235,16 +231,18 @@ impl Session {
         self.filtered(&column_titles(false), column_rows(&t, false)?, filter.as_ref(), more, sink).await
     }
 
-    async fn filtered(&mut self, columns: &[Column], mut rows: Vec<Row>, f: Option<&ShowFilter>, more: bool, sink: &mut dyn Sink) -> Result<()> {
-        match f {
-            None => {}
-            Some(ShowFilter::Like(p)) => {
-                let like = Like::new(p, Some('\\'), Collation::by_name("utf8mb4_general_ci")?);
-                rows.retain(|r| r[0].as_bytes().is_some_and(|b| like.matches(b)));
+    fn filtered<'s>(&'s mut self, columns: &'s [Column], mut rows: Vec<Row>, f: Option<&'s ShowFilter>, more: bool, sink: &'s mut dyn Sink) -> BoxFuture<'s, Result<()>> {
+        Box::pin(async move {
+            match f {
+                None => {}
+                Some(ShowFilter::Like(p)) => {
+                    let like = Like::new(p, Some('\\'), Collation::by_name("utf8mb4_general_ci")?);
+                    rows.retain(|r| r[0].as_bytes().is_some_and(|b| like.matches(b)));
+                }
+                Some(ShowFilter::Where(e)) => rows = self.rows_where(columns, rows, e).await?,
             }
-            Some(ShowFilter::Where(e)) => rows = self.rows_where(columns, rows, e).await?,
-        }
-        self.table(columns, rows, more, sink).await
+            self.table(columns, rows, more, sink).await
+        })
     }
 
     /// `SHOW … WHERE`: its rows are a table for a moment, and the condition a query's.
@@ -320,7 +318,7 @@ pub fn quoted(name: &str) -> String {
 }
 
 /// A text in quotes, as SHOW CREATE writes comments and defaults.
-fn string(s: &str) -> String {
+pub fn string(s: &str) -> String {
     let mut out = String::from("'");
     for c in s.chars() {
         match c {

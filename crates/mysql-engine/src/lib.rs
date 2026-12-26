@@ -24,12 +24,16 @@ mod explain;
 mod family;
 mod info;
 mod names;
+mod processes;
 mod plan;
 mod planner;
+mod programs;
 mod rows;
 mod session;
 mod show;
 mod statement;
+mod status;
+mod table_locks;
 mod typing;
 mod upkeep;
 mod userlocks;
@@ -41,6 +45,7 @@ pub use api::{
     Access, Asleep, Awake, Change, ClientOptions, Column, ColumnFlags, Done, Killer, Login, Param, Prepared, Sink, Status,
 };
 pub use engine::{Engine, Options};
+pub use processes::{Process, Sleepers};
 pub use session::Session;
 
 /// What `SELECT VERSION()` and the handshake say.
