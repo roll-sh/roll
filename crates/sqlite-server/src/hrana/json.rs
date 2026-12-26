@@ -2,7 +2,8 @@
 
 use super::{BatchIn, Request, Response, Stmt, StmtResult};
 use crate::BASE64;
-use crate::stream::{Entry, Failure};
+use crate::room::{self, Counted};
+use crate::stream::{Condition, Entry, Failure};
 use base64::Engine;
 use serde::{Deserialize, Deserializer, de::Error as _};
 use sqlite_worker::{Column, Value};
@@ -14,59 +15,124 @@ const UNPADDED: base64::engine::GeneralPurpose = base64::engine::general_purpose
 #[derive(Debug)]
 pub struct In(pub Value);
 
-impl<'de> Deserialize<'de> for In {
+/// What `value` can be: the kinds of JSON that aren't made of others.
+enum Scalar {
+    Text(String),
+    Integer(i64),
+    Real(f64),
+    /// No integer of 64 bits.
+    Large,
+}
+
+impl<'de> Deserialize<'de> for Scalar {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(tag = "type", rename_all = "lowercase")]
-        enum Tagged {
-            Null {},
-            Integer { value: Int },
-            Float { value: f64 },
-            Text { value: String },
-            Blob { base64: String },
+        struct Visit;
+        impl serde::de::Visitor<'_> for Visit {
+            type Value = Scalar;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a text or a number")
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Scalar, E> {
+                Ok(Scalar::Text(v.into()))
+            }
+            fn visit_string<E>(self, v: String) -> Result<Scalar, E> {
+                Ok(Scalar::Text(v))
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<Scalar, E> {
+                Ok(Scalar::Integer(v))
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Scalar, E> {
+                Ok(v.try_into().map_or(Scalar::Large, Scalar::Integer))
+            }
+            fn visit_f64<E>(self, v: f64) -> Result<Scalar, E> {
+                Ok(Scalar::Real(v))
+            }
         }
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Int {
-            Text(String),
-            Number(i64),
-        }
-        Ok(In(match Tagged::deserialize(d)? {
-            Tagged::Null {} => Value::Null,
-            Tagged::Integer { value: Int::Number(n) } => Value::Integer(n),
-            Tagged::Integer { value: Int::Text(s) } => Value::Integer(s.parse().map_err(|_| D::Error::custom("an integer isn't one of 64 bits"))?),
-            Tagged::Float { value } => Value::Real(value),
-            Tagged::Text { value } => Value::Text(value),
-            Tagged::Blob { base64 } => Value::Blob(BASE64.decode(base64).map_err(|_| D::Error::custom("a blob isn't base64"))?),
-        }))
+        d.deserialize_any(Visit)
     }
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum StreamRequest {
-    Close {},
-    Execute { stmt: Stmt },
-    Batch { batch: BatchIn },
-    Sequence { sql: Option<String>, sql_id: Option<i32> },
-    Describe { sql: Option<String>, sql_id: Option<i32> },
-    StoreSql { sql_id: i32, sql: String },
-    CloseSql { sql_id: i32 },
-    GetAutocommit {},
+impl<'de> Deserialize<'de> for In {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        // (Never by serde's tagged enums: those build a tree of whatever is sent before they look at it.)
+        #[derive(Deserialize)]
+        struct Tagged {
+            r#type: String,
+            value: Option<Scalar>,
+            base64: Option<String>,
+        }
+        room::take::<Value>().map_err(D::Error::custom)?;
+        let t = Tagged::deserialize(d)?;
+        let value = match (t.r#type.as_str(), t.value, t.base64) {
+            ("null", ..) => Value::Null,
+            ("integer", Some(Scalar::Integer(n)), _) => Value::Integer(n),
+            ("integer", Some(Scalar::Text(n)), _) if let Ok(n) = n.parse() => Value::Integer(n),
+            ("integer", Some(_), _) => return Err(D::Error::custom("an integer isn't one of 64 bits")),
+            ("float", Some(Scalar::Real(n)), _) => Value::Real(n),
+            ("float", Some(Scalar::Integer(n)), _) => Value::Real(n as f64),
+            ("text", Some(Scalar::Text(s)), _) => Value::Text(s),
+            ("blob", _, Some(b)) => Value::Blob(BASE64.decode(b).map_err(|_| D::Error::custom("a blob isn't base64"))?),
+            (kind, ..) => return Err(D::Error::custom(format!("a value of the type {kind:.20} isn't whole, or there is no such type"))),
+        };
+        Ok(In(value))
+    }
 }
 
-impl From<StreamRequest> for Request {
-    fn from(r: StreamRequest) -> Self {
-        match r {
-            StreamRequest::Close {} => Request::Close,
-            StreamRequest::Execute { stmt } => Request::Execute(stmt),
-            StreamRequest::Batch { batch } => Request::Batch(batch),
-            StreamRequest::Sequence { sql, sql_id } => Request::Sequence { sql, sql_id },
-            StreamRequest::Describe { sql, sql_id } => Request::Describe { sql, sql_id },
-            StreamRequest::StoreSql { sql_id, sql } => Request::StoreSql { sql_id, sql },
-            StreamRequest::CloseSql { sql_id } => Request::CloseSql { sql_id },
-            StreamRequest::GetAutocommit {} => Request::GetAutocommit,
+impl<'de> Deserialize<'de> for Condition {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Tagged {
+            r#type: String,
+            step: Option<u32>,
+            cond: Option<Box<Condition>>,
+            conds: Option<Vec<Counted<Condition>>>,
         }
+        let t = Tagged::deserialize(d)?;
+        let all = |conds: Vec<Counted<Condition>>| conds.into_iter().map(|c| c.0).collect();
+        Ok(match (t.r#type.as_str(), t.step, t.cond, t.conds) {
+            ("ok", Some(step), ..) => Condition::Ok { step },
+            ("error", Some(step), ..) => Condition::Error { step },
+            ("not", _, Some(cond), _) => Condition::Not { cond },
+            ("and", .., Some(conds)) => Condition::And { conds: all(conds) },
+            ("or", .., Some(conds)) => Condition::Or { conds: all(conds) },
+            ("is_autocommit", ..) => Condition::IsAutocommit {},
+            _ => return Err(D::Error::custom("a condition isn't whole, or there is no such type")),
+        })
+    }
+}
+
+/// A request, with the fields of all their types.
+#[derive(Deserialize)]
+struct Any {
+    r#type: String,
+    stream_id: Option<i32>,
+    cursor_id: Option<i32>,
+    max_count: Option<u32>,
+    stmt: Option<Stmt>,
+    batch: Option<BatchIn>,
+    sql: Option<String>,
+    sql_id: Option<i32>,
+}
+
+fn need<T>(field: Option<T>, name: &str) -> Result<T, String> {
+    field.ok_or_else(|| format!("a request has no {name}"))
+}
+
+impl Any {
+    /// One for a stream; `close`: how the way it came calls closing it.
+    fn request(self, close: &str) -> Result<Request, String> {
+        let Any { sql, sql_id, .. } = self;
+        Ok(match self.r#type.as_str() {
+            "execute" => Request::Execute(need(self.stmt, "stmt")?),
+            "batch" => Request::Batch(need(self.batch, "batch")?),
+            "sequence" => Request::Sequence { sql, sql_id },
+            "describe" => Request::Describe { sql, sql_id },
+            "store_sql" => Request::StoreSql { sql_id: need(sql_id, "sql_id")?, sql: need(sql, "sql")? },
+            "close_sql" => Request::CloseSql { sql_id: need(sql_id, "sql_id")? },
+            "get_autocommit" => Request::GetAutocommit,
+            t if t == close => Request::Close,
+            t => return Err(format!("there is no request of the type {t:.40}")),
+        })
     }
 }
 
@@ -74,10 +140,10 @@ pub fn pipeline(body: &[u8]) -> Result<(Option<String>, Vec<Request>), String> {
     #[derive(Deserialize)]
     struct Body {
         baton: Option<String>,
-        requests: Vec<StreamRequest>,
+        requests: Vec<Counted<Any>>,
     }
     let b: Body = serde_json::from_slice(body).map_err(|e| e.to_string())?;
-    Ok((b.baton, b.requests.into_iter().map(Request::from).collect()))
+    Ok((b.baton, b.requests.into_iter().map(|r| r.0.request("close")).collect::<Result<_, _>>()?))
 }
 
 pub fn cursor(body: &[u8]) -> Result<(Option<String>, BatchIn), String> {
@@ -94,44 +160,32 @@ pub fn cursor(body: &[u8]) -> Result<(Option<String>, BatchIn), String> {
 pub fn message(body: &[u8]) -> Result<super::ws::Message, String> {
     use super::ws::{Job, Message};
     #[derive(Deserialize)]
-    #[serde(tag = "type", rename_all = "snake_case")]
-    enum Client {
-        Hello { jwt: Option<String> },
-        Request { request_id: i32, request: Socket },
+    struct Client {
+        r#type: String,
+        jwt: Option<String>,
+        request_id: Option<i32>,
+        request: Option<Any>,
     }
-    #[derive(Deserialize)]
-    #[serde(tag = "type", rename_all = "snake_case")]
-    enum Socket {
-        OpenStream { stream_id: i32 },
-        CloseStream { stream_id: i32 },
-        Execute { stream_id: i32, stmt: Stmt },
-        Batch { stream_id: i32, batch: BatchIn },
-        OpenCursor { stream_id: i32, cursor_id: i32, batch: BatchIn },
-        CloseCursor { cursor_id: i32 },
-        FetchCursor { cursor_id: i32, max_count: u32 },
-        Sequence { stream_id: i32, sql: Option<String>, sql_id: Option<i32> },
-        Describe { stream_id: i32, sql: Option<String>, sql_id: Option<i32> },
-        StoreSql { sql_id: i32, sql: String },
-        CloseSql { sql_id: i32 },
-        GetAutocommit { stream_id: i32 },
+    let c: Client = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+    match c.r#type.as_str() {
+        "hello" => return Ok(Message::Hello { token: c.jwt }),
+        "request" => {}
+        t => return Err(format!("there is no message of the type {t:.40}")),
     }
-    let (request_id, r) = match serde_json::from_slice(body).map_err(|e| e.to_string())? {
-        Client::Hello { jwt } => return Ok(Message::Hello { token: jwt }),
-        Client::Request { request_id, request } => (request_id, request),
-    };
-    let job = match r {
-        Socket::OpenStream { stream_id } => Job::OpenStream { stream_id },
-        Socket::CloseStream { stream_id } => Job::CloseStream { stream_id },
-        Socket::Execute { stream_id, stmt } => Job::Stream { stream_id, request: Request::Execute(stmt) },
-        Socket::Batch { stream_id, batch } => Job::Stream { stream_id, request: Request::Batch(batch) },
-        Socket::OpenCursor { stream_id, cursor_id, batch } => Job::OpenCursor { stream_id, cursor_id, batch },
-        Socket::CloseCursor { cursor_id } => Job::CloseCursor { cursor_id },
-        Socket::FetchCursor { cursor_id, max_count } => Job::FetchCursor { cursor_id, max_count },
-        Socket::Sequence { stream_id, sql, sql_id } => Job::Stream { stream_id, request: Request::Sequence { sql, sql_id } },
-        Socket::Describe { stream_id, sql, sql_id } => Job::Stream { stream_id, request: Request::Describe { sql, sql_id } },
-        Socket::StoreSql { sql_id, sql } => Job::StoreSql { sql_id, sql },
-        Socket::CloseSql { sql_id } => Job::CloseSql { sql_id },
-        Socket::GetAutocommit { stream_id } => Job::Stream { stream_id, request: Request::GetAutocommit },
+    let (request_id, r) = (need(c.request_id, "request_id")?, need(c.request, "request")?);
+    let (stream, cursor) = (r.stream_id, r.cursor_id);
+    let (stream, cursor) = (|| need(stream, "stream_id"), || need(cursor, "cursor_id"));
+    let job = match r.r#type.as_str() {
+        "open_stream" => Job::OpenStream { stream_id: stream()? },
+        "open_cursor" => Job::OpenCursor { stream_id: stream()?, cursor_id: cursor()?, batch: need(r.batch, "batch")? },
+        "close_cursor" => Job::CloseCursor { cursor_id: cursor()? },
+        "fetch_cursor" => Job::FetchCursor { cursor_id: cursor()?, max_count: need(r.max_count, "max_count")? },
+        _ => match r.request("close_stream")? {
+            Request::Close => Job::CloseStream { stream_id: stream()? },
+            Request::StoreSql { sql_id, sql } => Job::StoreSql { sql_id, sql },
+            Request::CloseSql { sql_id } => Job::CloseSql { sql_id },
+            request => Job::Stream { stream_id: stream()?, request },
+        },
     };
     Ok(Message::Request { request_id, job })
 }
@@ -256,26 +310,32 @@ pub fn response(out: &mut Vec<u8>, r: &Response, close: &str) {
     out.push(b'}');
 }
 
-pub fn pipeline_answer(baton: Option<&str>, results: &[Result<Response, Failure>]) -> Vec<u8> {
-    let mut out = vec![];
-    put(&mut out, r#"{"baton":"#);
-    json(&mut out, &baton);
-    put(&mut out, r#","base_url":null,"results":"#);
-    list(&mut out, results, |out, r| {
-        match r {
-            Ok(r) => {
-                put(out, r#"{"type":"ok","response":"#);
-                response(out, r, "close");
-            }
-            Err(e) => {
-                put(out, r#"{"type":"error","error":"#);
-                error(out, e);
-            }
+/// The answer to a pipeline, one result after the other.
+pub fn begin_results(out: &mut Vec<u8>) {
+    put(out, r#"{"results":["#);
+}
+
+pub fn put_result(out: &mut Vec<u8>, first: bool, r: &Result<Response, Failure>) {
+    if !first {
+        out.push(b',');
+    }
+    match r {
+        Ok(r) => {
+            put(out, r#"{"type":"ok","response":"#);
+            response(out, r, "close");
         }
-        out.push(b'}');
-    });
+        Err(e) => {
+            put(out, r#"{"type":"error","error":"#);
+            error(out, e);
+        }
+    }
     out.push(b'}');
-    out
+}
+
+pub fn end_results(out: &mut Vec<u8>, baton: Option<&str>) {
+    put(out, r#"],"baton":"#);
+    json(out, &baton);
+    put(out, r#","base_url":null}"#);
 }
 
 pub fn cursor_head(baton: Option<&str>) -> Vec<u8> {

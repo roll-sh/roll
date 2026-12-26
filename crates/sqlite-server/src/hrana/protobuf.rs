@@ -2,6 +2,7 @@
 
 use super::ws::{Answer, Job, Message, Reply};
 use super::{BatchIn, NamedArg, Request, Response, StepIn, Stmt, StmtResult, json::In};
+use crate::room;
 use crate::stream::{Condition, Entry, Failure};
 use sqlite_worker::{Column, Value};
 
@@ -79,6 +80,7 @@ fn fields<'a>(mut b: &'a [u8], mut each: impl FnMut(u64, Field<'a>) -> R<()>) ->
 }
 
 fn read_value(b: &[u8]) -> R<In> {
+    room::take::<Value>()?;
     let mut v = Value::Null;
     fields(b, |n, f| {
         v = match (n, f) {
@@ -102,6 +104,7 @@ fn read_stmt(b: &[u8]) -> R<Stmt> {
             2 => s.sql_id = Some(f.int()?),
             3 => s.args.push(read_value(f.bytes()?)?),
             4 => {
+                room::take::<NamedArg>()?;
                 let mut a = NamedArg { name: String::new(), value: In(Value::Null) };
                 fields(f.bytes()?, |n, f| {
                     match n {
@@ -111,7 +114,7 @@ fn read_stmt(b: &[u8]) -> R<Stmt> {
                     }
                     Ok(())
                 })?;
-                s.named_args.push(a);
+                s.named_args.push(room::Counted(a));
             }
             5 => s.want_rows = Some(f.int()? != 0),
             _ => {}
@@ -125,6 +128,7 @@ fn read_condition(b: &[u8], depth: usize) -> R<Condition> {
     if depth > DEPTH {
         return Err("conditions are nested too deep".into());
     }
+    room::take::<Condition>()?;
     let list = |b: &[u8]| {
         let mut conds = vec![];
         fields(b, |n, f| {
@@ -155,6 +159,7 @@ fn read_batch(b: &[u8]) -> R<BatchIn> {
     let mut batch = BatchIn::default();
     fields(b, |n, f| {
         if n == 1 {
+            room::take::<StepIn>()?;
             let mut step = StepIn { condition: None, stmt: Stmt::default() };
             fields(f.bytes()?, |n, f| {
                 match n {
@@ -164,7 +169,7 @@ fn read_batch(b: &[u8]) -> R<BatchIn> {
                 }
                 Ok(())
             })?;
-            batch.steps.push(step);
+            batch.steps.push(room::Counted(step));
         }
         Ok(())
     })?;
@@ -208,6 +213,7 @@ fn parts(b: &[u8], which: &[Part]) -> R<Parts> {
 
 /// `StreamRequest`.
 fn read_request(b: &[u8]) -> R<Request> {
+    room::take::<Request>()?;
     let mut r = None;
     fields(b, |n, f| {
         let b = f.bytes()?;
@@ -441,30 +447,34 @@ fn write_response(w: &mut W, r: &Response) {
     }
 }
 
-pub fn pipeline_answer(baton: Option<&str>, results: &[Result<Response, Failure>]) -> Vec<u8> {
-    let mut w = W::default();
+/// One result of the answer to a pipeline. (Its fields come in any order.)
+pub fn put_result(out: &mut Vec<u8>, r: &Result<Response, Failure>) {
+    let mut w = W(std::mem::take(out));
+    w.message(3, |w| match r {
+        Ok(r) => w.message(1, |w| {
+            let field = match r {
+                Response::Close => 1,
+                Response::Execute(_) => 2,
+                Response::Batch(_) => 3,
+                Response::Sequence => 4,
+                Response::Describe(_) => 5,
+                Response::StoreSql => 6,
+                Response::CloseSql => 7,
+                Response::GetAutocommit(_) => 8,
+            };
+            w.message(field, |w| write_response(w, r));
+        }),
+        Err(e) => w.message(2, |w| write_error(w, e)),
+    });
+    *out = w.0;
+}
+
+pub fn end_results(out: &mut Vec<u8>, baton: Option<&str>) {
+    let mut w = W(std::mem::take(out));
     if let Some(b) = baton {
         w.bytes(1, b.as_bytes());
     }
-    for r in results {
-        w.message(3, |w| match r {
-            Ok(r) => w.message(1, |w| {
-                let field = match r {
-                    Response::Close => 1,
-                    Response::Execute(_) => 2,
-                    Response::Batch(_) => 3,
-                    Response::Sequence => 4,
-                    Response::Describe(_) => 5,
-                    Response::StoreSql => 6,
-                    Response::CloseSql => 7,
-                    Response::GetAutocommit(_) => 8,
-                };
-                w.message(field, |w| write_response(w, r));
-            }),
-            Err(e) => w.message(2, |w| write_error(w, e)),
-        });
-    }
-    w.0
+    *out = w.0;
 }
 
 pub fn error(e: &Failure) -> Vec<u8> {

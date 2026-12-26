@@ -1,8 +1,9 @@
 //! A stream: what Hrana calls a connection. It has one of the database's while it needs it.
 
 use crate::{Caller, Config, Refused};
-use sqlite_worker::{Answer, Bounds, Conn, Error, Event, Ran, SqlError, Statement, Told};
+use sqlite_worker::{Answer, Bounds, Budget, Conn, Error, Event, Hold, Ran, SqlError, Statement, Told, columns_size};
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 use tokio::time::Instant;
 
 /// Why a request of a stream failed, for its client.
@@ -53,24 +54,43 @@ pub struct Stream {
     writing: Option<Instant>,
     /// It lost its connection, and maybe a transaction: nothing runs on it any more, for it would run outside of that transaction.
     dead: Option<Failure>,
-    /// How much the answers of the request being served may still take.
+    /// How much the answers of the request being served may still take, and until when it may run.
     room: usize,
+    until: Instant,
     pub last_used: Instant,
+    memory: Arc<Budget>,
+    /// Its place among the streams of its database.
+    _place: Option<Hold>,
 }
 
 impl Stream {
-    pub fn new(caller: Caller) -> Self {
-        Stream { caller, stored: HashMap::new(), conn: None, told: None, writing: None, dead: None, room: 0, last_used: Instant::now() }
+    pub fn new(caller: Caller, memory: Arc<Budget>, place: Option<Hold>) -> Self {
+        let now = Instant::now();
+        Stream { caller, stored: HashMap::new(), conn: None, told: None, writing: None, dead: None, room: 0, until: now, last_used: now, memory, _place: place }
     }
 
-    /// Before each request of a client.
-    pub fn begin(&mut self, cfg: &Config) {
-        self.room = cfg.answer_bytes;
+    /// Before each request of a client, whose answer may take so much.
+    pub fn begin(&mut self, room: usize, cfg: &Config) {
+        (self.room, self.until) = (room, Instant::now() + cfg.request_time);
     }
 
-    /// The same for a cursor, whose rows aren't gathered: time bounds it.
-    pub fn begin_cursor(&mut self) {
-        self.room = 1 << 40;
+    /// The next request of the same answer.
+    pub fn begin_next(&mut self, room: usize) {
+        self.room = room;
+    }
+
+    /// So much of the answer was written: the rest has what's left.
+    pub fn wrote(&mut self, n: usize) {
+        self.room = self.room.saturating_sub(n);
+    }
+
+    /// Something its answer takes of the node's memory.
+    pub fn hold(&self, n: usize) -> Result<Hold, Failure> {
+        Ok(self.memory.take(&self.caller.who(), n).map_err(Refused::from)?)
+    }
+
+    pub fn room(&self) -> usize {
+        self.room
     }
 
     pub fn autocommit(&self) -> bool {
@@ -99,17 +119,28 @@ impl Stream {
         if !self.autocommit() {
             self.dead = Some(Failure::new("TRANSACTION_CLOSED", "the transaction was rolled back: its client was away for too long, or it held the write lock for too long"));
         }
-        (self.conn, self.writing) = (None, None);
+        if let Some(c) = self.conn.take() {
+            self.told = Some(c.told());
+        }
+        self.writing = None;
     }
 
-    fn bounds(&self, cfg: &Config) -> Bounds {
-        let left = self.writing.map_or(cfg.statement_time, |since| cfg.statement_time.min((since + cfg.writer_time).saturating_duration_since(Instant::now())));
-        Bounds { read_only: self.caller.read_only, time_ms: left.as_millis() as u64, answer_bytes: self.room as u64, truncate: false }
-    }
-
-    async fn conn(&mut self) -> Result<&mut Conn, Failure> {
+    /// A connection to run something on now, and the bounds of that.
+    async fn ready(&mut self, cfg: &Config) -> Result<(&mut Conn, Bounds), Failure> {
+        let now = Instant::now();
+        let mut until = self.until.min(now + cfg.statement_time);
+        if let Some(since) = self.writing {
+            // (Also within one request: others wait for the lock.)
+            if now >= since + cfg.writer_time {
+                self.expire();
+            }
+            until = until.min(since + cfg.writer_time);
+        }
         if let Some(why) = &self.dead {
             return Err(why.clone());
+        }
+        if now >= self.until {
+            return Err(Failure::new("REQUEST_TIMEOUT", format!("the request ran for {} s: send less at once", cfg.request_time.as_secs())));
         }
         if self.conn.is_none() {
             match connect(&self.caller).await {
@@ -120,7 +151,10 @@ impl Stream {
                 }
             }
         }
-        Ok(self.conn.as_mut().expect("just set"))
+        let bounds = Bounds { read_only: self.caller.read_only, time_ms: until.saturating_duration_since(now).as_millis() as u64, answer_bytes: self.room as u64, truncate: false };
+        // (What it runs may take the write lock at once.)
+        self.last_used = now;
+        Ok((self.conn.as_mut().expect("just set"), bounds))
     }
 
     /// After each statement, however it ended.
@@ -132,29 +166,28 @@ impl Stream {
             self.dead = Some(Failure::new("STREAM_CLOSED", e.to_string()));
         }
         let writing = self.conn.as_ref().is_some_and(|c| c.state().writing);
-        self.writing = if writing { self.writing.or(Some(Instant::now())) } else { None };
+        self.writing = if writing { self.writing.or(Some(self.last_used)) } else { None };
         self.last_used = Instant::now();
     }
 
     pub async fn execute(&mut self, statement: Statement, cfg: &Config) -> Result<Answer, Failure> {
-        let bounds = self.bounds(cfg);
-        let r = self.conn().await?.execute(statement, bounds).await;
+        let (conn, bounds) = self.ready(cfg).await?;
+        let r = conn.execute(statement, bounds).await;
         self.after(r.as_ref().err());
-        let answer = r?;
-        self.room -= self.room.min(answer.rows.iter().flatten().map(|v| v.size()).sum());
-        Ok(answer)
+        Ok(r?)
     }
 
     pub async fn sequence(&mut self, sql: String, cfg: &Config) -> Result<(), Failure> {
-        let bounds = self.bounds(cfg);
-        let r = self.conn().await?.sequence(sql, bounds).await;
+        let (conn, bounds) = self.ready(cfg).await?;
+        let r = conn.sequence(sql, bounds).await;
         self.after(r.as_ref().err());
         r?;
         Ok(())
     }
 
-    pub async fn describe(&mut self, sql: String) -> Result<sqlite_worker::Description, Failure> {
-        let r = self.conn().await?.describe(sql).await;
+    pub async fn describe(&mut self, sql: String, cfg: &Config) -> Result<sqlite_worker::Description, Failure> {
+        let (conn, _) = self.ready(cfg).await?;
+        let r = conn.describe(sql).await;
         self.after(r.as_ref().err());
         Ok(r?)
     }
@@ -193,8 +226,7 @@ pub struct Step {
     pub statement: Statement,
 }
 
-#[derive(Clone, Debug, serde::Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[derive(Clone, Debug)]
 pub enum Condition {
     Ok { step: u32 },
     Error { step: u32 },
@@ -215,9 +247,14 @@ pub enum Entry {
     Error(Failure),
 }
 
+/// What the result of a step takes besides its rows.
+const STEP: usize = 256;
+
 /// A batch that runs as its entries are read.
 pub struct Run {
     steps: VecDeque<Step>,
+    /// What `ready` takes.
+    held: Option<Hold>,
     /// How each step so far ended; `None`: it was skipped.
     ended: Vec<Option<bool>>,
     /// The step that runs, and whether its `Begin` was said.
@@ -228,7 +265,7 @@ pub struct Run {
 
 impl Run {
     pub fn new(batch: Batch) -> Self {
-        Run { steps: batch.steps.into(), ended: vec![], running: None, ready: VecDeque::new(), failed: false }
+        Run { steps: batch.steps.into(), held: None, ended: vec![], running: None, ready: VecDeque::new(), failed: false }
     }
 
     /// Its steps, before it runs.
@@ -255,9 +292,8 @@ impl Run {
                 continue;
             }
             let at = self.ended.len() as u32;
-            let bounds = stream.bounds(cfg);
-            let started = match stream.conn().await {
-                Ok(c) => c.start(step.statement, bounds).await.map_err(|e| {
+            let started = match stream.ready(cfg).await {
+                Ok((c, bounds)) => c.start(step.statement, bounds).await.map_err(|e| {
                     stream.after(Some(&e));
                     Failure::from(e)
                 }),
@@ -289,14 +325,19 @@ impl Run {
             }
         };
         match event {
-            Ok(Event::Columns(columns)) => begin(&mut self.ready, columns),
-            Ok(Event::Rows(rows)) => {
-                stream.room -= stream.room.min(rows.iter().flatten().map(|v| v.size()).sum());
+            Ok(Event::Columns(columns, _)) => {
+                stream.wrote(columns_size(&columns));
+                begin(&mut self.ready, columns);
+            }
+            Ok(Event::Rows(rows, held)) => {
+                stream.wrote(held.size());
+                self.held = Some(held);
                 self.ready.extend(rows.into_iter().map(Entry::Row));
             }
             Ok(Event::End(Ok(ran))) => {
                 begin(&mut self.ready, vec![]);
                 stream.after(None);
+                stream.wrote(STEP);
                 self.ready.push_back(Entry::End(ran));
                 self.ended.push(Some(true));
                 self.running = None;
@@ -304,6 +345,7 @@ impl Run {
             }
             Ok(Event::End(Err(e))) => {
                 stream.after(None);
+                stream.wrote(STEP + e.message.len());
                 self.ready.push_back(Entry::StepError { step, error: e.into() });
                 self.ended.push(Some(false));
                 self.running = None;

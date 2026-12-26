@@ -89,6 +89,52 @@ dblog/t/<tenant>/b/<child>              a branch was made from it
 - **Branch and restore** copy a manifest at a position: no data is copied. History is kept for the
   tenant's retention.
 
+### What a node gives away
+
+roll sqlite's rule: **everything a client or a worker can make rolld hold is counted against one budget, by
+whoever holds it, until it's let go; every wait has one deadline that nothing extends.** A budget
+(`sqlite_worker::Budget`) has three bounds, so that neither one database nor one owner with many of
+them takes what others need. Over a bound the answer is 503 `busy` with `Retry-After`, before anything
+runs. Nothing is kept for a database that holds nothing.
+
+| Budget | Node | Owner | Database | Where |
+| --- | ---: | ---: | ---: | --- |
+| Bytes in rolld: bodies, values, queued messages, rows, answers not read yet | 1 GiB | 512 MiB | 256 MiB | `sqlite_worker::Config::memory` |
+| Workers: databases in use | 512 | 128 | 4 (1 and those just ending) | `sqlite_worker::Config::workers` |
+| Requests being served | 1,024 | 256 | 128 | `sqlite_server::Config::requests` |
+| Streams of Hrana over HTTP, those between two requests too | 8,192 | 2,048 | 1,024 | `streams` |
+| WebSockets | 50,000 | 10,000 | 5,000 | `sockets` |
+| WebSockets that haven't said who they are | 2,000 | | | `strangers`: 16 KB each |
+
+The owner is what `sqlite_server::Database::owner` and `Db::open_of` say, the same in both; without it each database is its
+own.
+
+| One of them | Bound |
+| --- | --- |
+| Request body, WebSocket message | 32 MiB, of which values take at most 64 MiB in memory |
+| Answer, its column names and errors counted | 32 MiB (`/query` cuts it short and says so); a row 48 MiB |
+| Queue of a WebSocket | 32 MiB and one message, then it isn't read |
+| Worker (`Limits`) | 32 connections, SQLite's heap 128 MiB, page cache 32 MiB, a statement 4 MiB, a value 16 MiB, a transaction 4 GiB |
+
+| Wait | Until |
+| --- | --- |
+| Hello on a WebSocket | 10 s after it opened |
+| A request's body | 30 s after its head |
+| A statement | 30 s; then it's told to stop, and 2 s later its worker is ended: a function that runs on in one step (a long LIKE) hears nothing else |
+| All statements of a request, or a cursor | 120 s |
+| The write lock in an interactive transaction | 5 s without a request, 30 s in all, within a request too |
+| A write that waits for the one before it | 5 s |
+| A piece of an answer that a client doesn't read | 30 s |
+| Object storage's acknowledgement | 30 s, then the answer is that it isn't known |
+| Import of SQL (it holds the write lock) | 5 min |
+| Import of a SQLite file, a dump | 1 h |
+
+A worker is never believed: rolld counts its rows as it decodes them and ends one that says more than
+the answer may take, that commits for a read-only request, or that doesn't stop. It can make no thread,
+process, file or connection, and when the node's memory ends the kernel picks a worker, not rolld.
+An imported SQLite file is looked at by SQLite in such a worker before it's committed (whole up to
+256 MiB, its schema beyond).
+
 ### kv-store
 
 One ordered map with versions for each mysql database: a memtable fed by the log, and immutable tables in

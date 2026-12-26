@@ -1,20 +1,36 @@
 //! Hrana over a WebSocket: many streams on one connection, each with a task of its own. A socket that says nothing keeps
 //! nothing but itself: its streams give their connections back after a while (`Config::stream_idle`), and the database sleeps.
+//!
+//! Every byte of a socket is counted as it's read ([`Counted`]), for its database, from the moment its client has said who it is.
+//! Before that it gets a few KB and a few seconds.
 
-use super::{BatchIn, Encoding, Request, Response, json, protobuf, serve, store};
+use super::{BatchIn, CURSOR, Encoding, Request, Response, json, protobuf, serve, store};
+use crate::room::Counted as Listed;
 use crate::stream::{Entry, Failure, Run, Stream};
-use crate::{Caller, Config, Kind, Refused, S, Server};
+use crate::{Caller, Config, Refused, S, Server};
 use axum::extract::State;
-use axum::extract::ws::{CloseFrame, Message as Frame, WebSocket, WebSocketUpgrade, rejection::WebSocketUpgradeRejection};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response as HttpResponse};
 use futures::stream::{SplitSink, SplitStream};
 use futures::{SinkExt, StreamExt};
+use hyper::upgrade::{OnUpgrade, Upgraded};
+use hyper_util::rt::TokioIo;
 use parking_lot::Mutex;
+use sqlite_worker::Hold;
 use std::collections::HashMap;
+use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::time::Instant;
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig};
+use tokio_tungstenite::tungstenite::{Bytes, Message as Frame};
 
 /// Streams of one socket.
 const STREAMS: usize = 128;
@@ -22,8 +38,10 @@ const STREAMS: usize = 128;
 const QUEUE: usize = 64;
 /// The most entries, and about the most bytes, that one fetch from a cursor answers.
 const FETCH: (usize, usize) = (4096, 1 << 20);
-/// How long a client may take to say hello, and to read what it's told.
-const PATIENCE: Duration = Duration::from_secs(30);
+/// How much a socket may send before its client has said who it is.
+const GREETING: usize = 16 << 10;
+/// A socket is read in pieces of this size.
+const READ: usize = 4 << 10;
 
 pub enum Message {
     Hello { token: Option<String> },
@@ -62,39 +80,138 @@ enum Task {
     FetchCursor { id: i32, max: usize },
 }
 
+/// One that waits for its stream, and what it holds meanwhile: its part of the node's memory, and of its socket's queue.
+struct Todo {
+    id: i32,
+    task: Task,
+    _held: Hold,
+    _queued: OwnedSemaphorePermit,
+}
+
+/// What a client is told, and what counts it until it's written.
+type Told = (Frame, Option<Hold>);
+
 /// Whose socket it is.
 struct Who {
     host: Option<String>,
     token: Mutex<Option<String>>,
 }
 
-pub async fn upgrade(State(s): S, headers: HeaderMap, ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>) -> HttpResponse {
-    let Ok(ws) = ws else {
+/// What a socket has sent that isn't a message yet.
+struct Reading(Mutex<Unread>);
+
+enum Unread {
+    /// Before hello: how much may still come.
+    Greeting(usize),
+    Counted(Hold),
+}
+
+impl Reading {
+    /// Something was read. False: it's more than there is room for.
+    fn more(&self, n: usize) -> bool {
+        match &mut *self.0.lock() {
+            Unread::Greeting(left) => left.checked_sub(n).map(|l| *left = l).is_some(),
+            Unread::Counted(held) => held.grow(n).is_ok(),
+        }
+    }
+
+    /// The client said who it is: what comes from now on is counted there.
+    fn count(&self, held: Hold) {
+        *self.0.lock() = Unread::Counted(held);
+    }
+
+    /// `n` of it was a message; what counts it goes with it. (A ping between two parts of one isn't: `whole` is false.)
+    fn message(&self, n: usize, whole: bool) -> Option<Hold> {
+        match &mut *self.0.lock() {
+            Unread::Greeting(_) => None,
+            Unread::Counted(held) => {
+                let its = held.split(n);
+                if whole {
+                    // (At most this is left of the next one. What is over was the frames' headers.)
+                    held.shrink_to(READ);
+                }
+                Some(its)
+            }
+        }
+    }
+}
+
+/// A connection whose bytes are counted as they come in.
+struct Counted {
+    io: TokioIo<Upgraded>,
+    reading: Arc<Reading>,
+}
+
+impl AsyncRead for Counted {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        ready!(Pin::new(&mut self.io).poll_read(cx, buf))?;
+        let n = buf.filled().len() - before;
+        Poll::Ready(if self.reading.more(n) { Ok(()) } else { Err(io::Error::other("too much at once")) })
+    }
+}
+
+impl AsyncWrite for Counted {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, b: &[u8]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write(cx, b)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+}
+
+type Socket = WebSocketStream<Counted>;
+
+pub async fn upgrade(State(s): S, mut request: axum::extract::Request) -> HttpResponse {
+    let says = |headers: &HeaderMap, name, what: &str| headers.get_all(name).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(',')).any(|v| v.trim().eq_ignore_ascii_case(what));
+    let headers = request.headers();
+    if !(says(headers, header::CONNECTION, "upgrade") && says(headers, header::UPGRADE, "websocket")) {
         return "roll sqlite: connect with a libSQL client, or POST {\"sql\": \"SELECT 1\"} to /query, with Authorization: Bearer <token>\n".into_response();
+    }
+    let protocol = ["hrana3-protobuf", "hrana3", "hrana2", "hrana1"].into_iter().find(|p| says(headers, header::SEC_WEBSOCKET_PROTOCOL, p));
+    let key = headers.get(header::SEC_WEBSOCKET_KEY).filter(|_| says(headers, header::SEC_WEBSOCKET_VERSION, "13")).map(|k| derive_accept_key(k.as_bytes()));
+    let who = Arc::new(Who { host: crate::host(headers).map(String::from), token: Mutex::new(crate::bearer(headers).map(String::from)) });
+    let (Some(accept), Some(upgrade)) = (key.and_then(|k| HeaderValue::from_str(&k).ok()), request.extensions_mut().remove::<OnUpgrade>()) else {
+        return Refused::invalid("that isn't a WebSocket's opening handshake (version 13)").into_response();
     };
-    let Ok(place) = s.sockets.clone().try_acquire_owned() else {
-        return Refused::new(StatusCode::SERVICE_UNAVAILABLE, "busy", "too many connections").into_response();
+    let Ok(place) = s.strangers.clone().try_acquire_owned() else {
+        return Refused::new(StatusCode::SERVICE_UNAVAILABLE, "busy", "too many connections at once").into_response();
     };
-    // (Small buffers: most sockets wait most of the time.)
-    let ws = ws.protocols(["hrana3-protobuf", "hrana3", "hrana2", "hrana1"]).max_message_size(s.cfg.body_bytes).max_frame_size(s.cfg.body_bytes).read_buffer_size(4 << 10).write_buffer_size(0);
-    let encoding = if ws.selected_protocol().is_some_and(|p| p == "hrana3-protobuf") { Encoding::Protobuf } else { Encoding::Json };
-    let who = Arc::new(Who { host: crate::host(&headers).map(String::from), token: Mutex::new(crate::bearer(&headers).map(String::from)) });
-    ws.on_upgrade(async move |socket| {
-        let _place = place;
+    let encoding = if protocol == Some("hrana3-protobuf") { Encoding::Protobuf } else { Encoding::Json };
+    tokio::spawn(async move {
+        // (It gets as long as for hello altogether.)
+        let until = Instant::now() + s.cfg.hello_time;
+        let Ok(Ok(io)) = tokio::time::timeout_at(until, upgrade).await else { return };
+        let reading = Arc::new(Reading(Mutex::new(Unread::Greeting(GREETING))));
+        // (Small buffers: most sockets wait most of the time.)
+        let config = WebSocketConfig::default().read_buffer_size(READ).write_buffer_size(0).max_message_size(Some(s.cfg.body_bytes)).max_frame_size(Some(s.cfg.body_bytes));
+        let socket = Socket::from_raw_socket(Counted { io: TokioIo::new(io), reading: reading.clone() }, Role::Server, Some(config)).await;
         let (to, from) = socket.split();
         let (answers, told) = mpsc::channel(QUEUE);
-        let writing = tokio::spawn(write(to, told));
-        let end = listen(&s, from, &who, encoding, &answers).await;
-        let _ = answers.send(end).await;
-        drop(answers);
+        let writing = tokio::spawn(write(to, told, s.cfg.read_time));
+        let mut client = Client { s, from, reading, who, encoding, answers };
+        let end = client.listen(until, place).await;
+        let _ = client.answers.send((end, None)).await;
+        drop(client);
         let _ = writing.await;
-    })
+    });
+    let mut r = StatusCode::SWITCHING_PROTOCOLS.into_response();
+    r.headers_mut().extend([(header::CONNECTION, HeaderValue::from_static("upgrade")), (header::UPGRADE, HeaderValue::from_static("websocket")), (header::SEC_WEBSOCKET_ACCEPT, accept)]);
+    if let Some(p) = protocol {
+        r.headers_mut().insert(header::SEC_WEBSOCKET_PROTOCOL, HeaderValue::from_static(p));
+    }
+    r
 }
 
 /// Send what the streams answer, until the last of them is gone or the client is.
-async fn write(mut to: SplitSink<WebSocket, Frame>, mut told: mpsc::Receiver<Frame>) {
-    while let Some(f) = told.recv().await {
-        if !matches!(tokio::time::timeout(PATIENCE, to.send(f)).await, Ok(Ok(()))) {
+async fn write(mut to: SplitSink<Socket, Frame>, mut told: mpsc::Receiver<Told>, pause: Duration) {
+    while let Some((f, _held)) = told.recv().await {
+        if !matches!(tokio::time::timeout(pause, to.send(f)).await, Ok(Ok(()))) {
             return;
         }
     }
@@ -106,13 +223,13 @@ fn close(code: u16, why: impl Into<String>) -> Frame {
     while why.len() > 120 {
         why.pop();
     }
-    Frame::Close(Some(CloseFrame { code, reason: why.into() }))
+    Frame::Close(Some(CloseFrame { code: CloseCode::from(code), reason: why.into() }))
 }
 
 fn frame(a: &Answer, encoding: Encoding) -> Frame {
     match encoding {
-        Encoding::Json => Frame::Text(String::from_utf8(json::server(a)).expect("JSON is UTF-8").into()),
-        Encoding::Protobuf => Frame::Binary(protobuf::server(a).into()),
+        Encoding::Json => Frame::text(String::from_utf8(json::server(a)).expect("JSON is UTF-8")),
+        Encoding::Protobuf => Frame::binary(protobuf::server(a)),
     }
 }
 
@@ -121,122 +238,175 @@ async fn find(s: &Server, who: &Who) -> Result<Caller, Refused> {
     s.databases.find(who.host.as_deref(), token.as_deref()).await
 }
 
-/// Read the socket and hand its requests to their streams; how to end it.
-async fn listen(s: &Arc<Server>, mut from: SplitStream<WebSocket>, who: &Arc<Who>, encoding: Encoding, answers: &mpsc::Sender<Frame>) -> Frame {
-    let mut streams: HashMap<i32, mpsc::Sender<(i32, Task)>> = HashMap::new();
-    let mut cursors: HashMap<i32, i32> = HashMap::new();
-    let mut stored: HashMap<i32, String> = HashMap::new();
-    let (mut greeted, mut _share) = (false, None);
-    loop {
-        let next = if greeted { from.next().await } else { tokio::time::timeout(PATIENCE, from.next()).await.unwrap_or(None) };
-        let message = match next {
-            Some(Ok(Frame::Text(t))) if encoding == Encoding::Json => json::message(t.as_bytes()),
-            Some(Ok(Frame::Binary(b))) if encoding == Encoding::Protobuf => protobuf::message(&b),
-            Some(Ok(Frame::Ping(_) | Frame::Pong(_))) => continue,
-            Some(Ok(Frame::Text(_) | Frame::Binary(_))) => return close(1003, "that kind of message isn't the chosen encoding's"),
-            Some(Ok(Frame::Close(_))) | Some(Err(_)) | None => return close(1000, ""),
-        };
-        let (request_id, job) = match message {
-            Err(e) => return close(1002, format!("the message can't be read: {e}")),
-            Ok(Message::Hello { token }) => {
-                if token.is_some() {
-                    *who.token.lock() = token;
-                }
-                let found = find(s, who).await;
-                // (The old share goes first: a client that greets again has one socket, not two.)
-                _share = None;
-                let found = found.and_then(|caller| {
-                    _share = Some(s.share(Kind::Socket, &caller)?);
-                    Ok(())
-                });
-                greeted = found.is_ok();
-                let told = found.map(|_| ()).map_err(Failure::from);
-                if answers.send(frame(&Answer::Hello(told), encoding)).await.is_err() || !greeted {
-                    return close(1008, "not authorized");
-                }
-                continue;
-            }
-            Ok(Message::Request { .. }) if !greeted => return close(1002, "the first message must be hello"),
-            Ok(Message::Request { request_id, job }) => (request_id, job),
-        };
-        let resolved = |r: Result<Request, Failure>| r.map(Task::Request);
-        // A request goes to its stream; what needs none is answered here.
-        let (stream_id, task) = match job {
-            Job::OpenStream { stream_id } => {
-                if streams.contains_key(&stream_id) {
-                    return close(1002, format!("the stream {stream_id} is open already"));
-                }
-                let answer = if streams.len() >= STREAMS {
-                    Err(Failure::new("TOO_MANY_STREAMS", format!("a connection has at most {STREAMS} streams")))
-                } else {
-                    let (tasks, todo) = mpsc::channel(QUEUE);
-                    tokio::spawn(run(s.clone(), who.clone(), todo, answers.clone(), encoding));
-                    streams.insert(stream_id, tasks);
-                    Ok(Reply::OpenStream)
-                };
-                if answers.send(frame(&Answer::Response(request_id, answer), encoding)).await.is_err() {
-                    return close(1000, "");
-                }
-                continue;
-            }
-            Job::StoreSql { sql_id, sql } => {
-                let answer = store(&mut stored, sql_id, sql).map(|()| Reply::Stream(Response::StoreSql));
-                if answers.send(frame(&Answer::Response(request_id, answer), encoding)).await.is_err() {
-                    return close(1000, "");
-                }
-                continue;
-            }
-            Job::CloseSql { sql_id } => {
-                stored.remove(&sql_id);
-                if answers.send(frame(&Answer::Response(request_id, Ok(Reply::Stream(Response::CloseSql))), encoding)).await.is_err() {
-                    return close(1000, "");
-                }
-                continue;
-            }
-            Job::CloseStream { stream_id } => (stream_id, Ok(Task::Request(Request::Close))),
-            Job::Stream { stream_id, request } => (stream_id, resolved(with_sql(request, &stored))),
-            Job::OpenCursor { stream_id, cursor_id, batch } => {
-                if cursors.contains_key(&cursor_id) {
-                    return close(1002, format!("the cursor {cursor_id} is open already"));
-                }
-                if cursors.len() < STREAMS {
-                    cursors.insert(cursor_id, stream_id);
-                }
-                (stream_id, batch.resolve(&stored).map(|b| Task::OpenCursor { id: cursor_id, run: Box::new(Run::new(b)) }))
-            }
-            Job::FetchCursor { cursor_id, max_count } => match cursors.get(&cursor_id) {
-                Some(stream) => (*stream, Ok(Task::FetchCursor { id: cursor_id, max: max_count as usize })),
-                None => return close(1002, format!("there is no cursor {cursor_id}")),
-            },
-            Job::CloseCursor { cursor_id } => match cursors.remove(&cursor_id) {
-                Some(stream) => (stream, Ok(Task::CloseCursor { id: cursor_id })),
-                None => return close(1002, format!("there is no cursor {cursor_id}")),
-            },
-        };
-        let closes = matches!(task, Ok(Task::Request(Request::Close)));
-        let failed = match (streams.get(&stream_id), task) {
-            (_, Err(e)) => e,
-            (Some(stream), Ok(task)) => match stream.send((request_id, task)).await {
-                Ok(()) => {
-                    if closes {
-                        streams.remove(&stream_id);
-                        cursors.retain(|_, s| *s != stream_id);
-                    }
+/// The reading end of a socket.
+struct Client {
+    s: Arc<Server>,
+    from: SplitStream<Socket>,
+    reading: Arc<Reading>,
+    who: Arc<Who>,
+    encoding: Encoding,
+    answers: mpsc::Sender<Told>,
+}
+
+/// How a socket ends.
+type End = Frame;
+
+impl Client {
+    async fn tell(&self, a: Answer) -> Result<(), End> {
+        self.answers.send((frame(&a, self.encoding), None)).await.map_err(|_| close(1000, ""))
+    }
+
+    /// The next message, whole; pings are answered on the way.
+    async fn message(&mut self) -> Result<(Bytes, Option<Hold>), End> {
+        loop {
+            let b: Bytes = match self.from.next().await {
+                Some(Ok(Frame::Text(t))) if self.encoding == Encoding::Json => t.into(),
+                Some(Ok(Frame::Binary(b))) if self.encoding == Encoding::Protobuf => b,
+                Some(Ok(Frame::Ping(b) | Frame::Pong(b))) => {
+                    self.reading.message(b.len() + 6, false);
                     continue;
                 }
-                Err(_) => Failure::new("STREAM_CLOSED", "the stream was closed"),
-            },
-            // (One that couldn't be opened is closed all the same.)
-            (None, Ok(_)) if closes => {
-                if answers.send(frame(&Answer::Response(request_id, Ok(Reply::Stream(Response::Close))), encoding)).await.is_err() {
-                    return close(1000, "");
-                }
-                continue;
-            }
-            (None, Ok(_)) => Failure::new("STREAM_NOT_FOUND", format!("there is no stream {stream_id}")),
+                Some(Ok(Frame::Text(_) | Frame::Binary(_))) => return Err(close(1003, "that kind of message isn't the chosen encoding's")),
+                Some(Ok(Frame::Close(_) | Frame::Frame(_))) | None => return Err(close(1000, "")),
+                Some(Err(_)) => return Err(close(1009, "the message is too large, or too much is in progress")),
+            };
+            let held = self.reading.message(b.len(), true);
+            return Ok((b, held));
+        }
+    }
+
+    /// The client says who it is. What the socket takes is counted for that database from now on.
+    async fn hello(&mut self, token: Option<String>) -> Result<Hold, End> {
+        if token.is_some() {
+            *self.who.token.lock() = token;
+        }
+        let place = async {
+            let who = find(&self.s, &self.who).await?.who();
+            let place = self.s.sockets.take(&who, 1)?;
+            self.reading.count(self.s.memory.take(&who, READ)?);
+            Ok::<_, Refused>(place)
         };
-        if answers.send(frame(&Answer::Response(request_id, Err(failed)), encoding)).await.is_err() {
-            return close(1000, "");
+        let place = place.await;
+        let told = place.as_ref().map(|_| ()).map_err(|e| Failure::from(e.clone()));
+        self.tell(Answer::Hello(told)).await?;
+        place.map_err(|_| close(1008, "not authorized"))
+    }
+
+    /// Read the socket and hand its requests to their streams; how to end it.
+    async fn listen(&mut self, until: Instant, stranger: OwnedSemaphorePermit) -> End {
+        let hello = async {
+            let (b, _) = self.message().await?;
+            let m = match self.encoding {
+                Encoding::Json => crate::room::within(GREETING, || json::message(&b)),
+                Encoding::Protobuf => crate::room::within(GREETING, || protobuf::message(&b)),
+            };
+            match m {
+                Ok((Message::Hello { token }, _)) => self.hello(token).await,
+                _ => Err(close(1002, "the first message must be hello")),
+            }
+        };
+        let place = match tokio::time::timeout_at(until, hello).await {
+            Ok(Ok(place)) => place,
+            Ok(Err(end)) => return end,
+            Err(_) => return close(1008, "nobody said hello in time"),
+        };
+        drop(stranger);
+        self.serve(place).await.unwrap_or_else(|end| end)
+    }
+
+    async fn serve(&mut self, mut _place: Hold) -> Result<End, End> {
+        let mut streams: HashMap<i32, mpsc::Sender<Todo>> = HashMap::new();
+        let mut cursors: HashMap<i32, i32> = HashMap::new();
+        let mut stored: HashMap<i32, String> = HashMap::new();
+        // How much of this socket's may wait for its streams. (In KB.) Beyond it nothing more is read.
+        let whole = (self.s.cfg.body_bytes >> 10).max(1) as u32;
+        let queue = Arc::new(Semaphore::new(whole as usize));
+        loop {
+            let (b, held) = self.message().await?;
+            let Some(held) = held else { return Err(close(1002, "the first message must be hello")) };
+            let size = ((b.len() >> 10) as u32 + 1).min(whole);
+            let queued = queue.clone().acquire_many_owned(size).await.map_err(|_| close(1000, ""))?;
+            let encoding = self.encoding;
+            let read = self.s.read((b, held), |b| match encoding {
+                Encoding::Json => json::message(b),
+                Encoding::Protobuf => protobuf::message(b),
+            });
+            let (message, held) = read.map_err(|e| close(if e.status == StatusCode::BAD_REQUEST { 1002 } else { 1013 }, e.message))?;
+            let (request_id, job) = match message {
+                Message::Hello { token } => {
+                    _place = self.hello(token).await?;
+                    continue;
+                }
+                Message::Request { request_id, job } => (request_id, job),
+            };
+            // A request goes to its stream; what needs none is answered here.
+            let (stream_id, task) = match job {
+                Job::OpenStream { stream_id } => {
+                    if streams.contains_key(&stream_id) {
+                        return Err(close(1002, format!("the stream {stream_id} is open already")));
+                    }
+                    let answer = if streams.len() >= STREAMS {
+                        Err(Failure::new("TOO_MANY_STREAMS", format!("a connection has at most {STREAMS} streams")))
+                    } else {
+                        let (tasks, todo) = mpsc::channel(QUEUE);
+                        tokio::spawn(run(self.s.clone(), self.who.clone(), todo, self.answers.clone(), self.encoding));
+                        streams.insert(stream_id, tasks);
+                        Ok(Reply::OpenStream)
+                    };
+                    self.tell(Answer::Response(request_id, answer)).await?;
+                    continue;
+                }
+                Job::StoreSql { sql_id, sql } => {
+                    let answer = store(&mut stored, sql_id, sql).map(|()| Reply::Stream(Response::StoreSql));
+                    self.tell(Answer::Response(request_id, answer)).await?;
+                    continue;
+                }
+                Job::CloseSql { sql_id } => {
+                    stored.remove(&sql_id);
+                    self.tell(Answer::Response(request_id, Ok(Reply::Stream(Response::CloseSql)))).await?;
+                    continue;
+                }
+                Job::CloseStream { stream_id } => (stream_id, Ok(Task::Request(Request::Close))),
+                Job::Stream { stream_id, request } => (stream_id, with_sql(request, &stored).map(Task::Request)),
+                Job::OpenCursor { stream_id, cursor_id, batch } => {
+                    if cursors.contains_key(&cursor_id) {
+                        return Err(close(1002, format!("the cursor {cursor_id} is open already")));
+                    }
+                    if cursors.len() < STREAMS {
+                        cursors.insert(cursor_id, stream_id);
+                    }
+                    (stream_id, batch.resolve(&stored).map(|b| Task::OpenCursor { id: cursor_id, run: Box::new(Run::new(b)) }))
+                }
+                Job::FetchCursor { cursor_id, max_count } => match cursors.get(&cursor_id) {
+                    Some(stream) => (*stream, Ok(Task::FetchCursor { id: cursor_id, max: max_count as usize })),
+                    None => return Err(close(1002, format!("there is no cursor {cursor_id}"))),
+                },
+                Job::CloseCursor { cursor_id } => match cursors.remove(&cursor_id) {
+                    Some(stream) => (stream, Ok(Task::CloseCursor { id: cursor_id })),
+                    None => return Err(close(1002, format!("there is no cursor {cursor_id}"))),
+                },
+            };
+            let closes = matches!(task, Ok(Task::Request(Request::Close)));
+            let failed = match (streams.get(&stream_id), task) {
+                (_, Err(e)) => e,
+                (Some(stream), Ok(task)) => match stream.send(Todo { id: request_id, task, _held: held, _queued: queued }).await {
+                    Ok(()) => {
+                        if closes {
+                            streams.remove(&stream_id);
+                            cursors.retain(|_, s| *s != stream_id);
+                        }
+                        continue;
+                    }
+                    Err(_) => Failure::new("STREAM_CLOSED", "the stream was closed"),
+                },
+                // (One that couldn't be opened is closed all the same.)
+                (None, Ok(_)) if closes => {
+                    self.tell(Answer::Response(request_id, Ok(Reply::Stream(Response::Close)))).await?;
+                    continue;
+                }
+                (None, Ok(_)) => Failure::new("STREAM_NOT_FOUND", format!("there is no stream {stream_id}")),
+            };
+            self.tell(Answer::Response(request_id, Err(failed))).await?;
         }
     }
 }
@@ -247,7 +417,7 @@ fn with_sql(r: Request, stored: &HashMap<i32, String>) -> Result<Request, Failur
     let fill = |s: super::Stmt| Ok::<_, Failure>(super::Stmt { sql: text(s.sql, s.sql_id)?, sql_id: None, ..s });
     Ok(match r {
         Request::Execute(s) => Request::Execute(fill(s)?),
-        Request::Batch(b) => Request::Batch(BatchIn { steps: b.steps.into_iter().map(|s| Ok(super::StepIn { condition: s.condition, stmt: fill(s.stmt)? })).collect::<Result<_, Failure>>()? }),
+        Request::Batch(b) => Request::Batch(BatchIn { steps: b.steps.into_iter().map(|Listed(s)| Ok(Listed(super::StepIn { condition: s.condition, stmt: fill(s.stmt)? }))).collect::<Result<_, Failure>>()? }),
         Request::Sequence { sql, sql_id } => Request::Sequence { sql: text(sql, sql_id)?, sql_id: None },
         Request::Describe { sql, sql_id } => Request::Describe { sql: text(sql, sql_id)?, sql_id: None },
         other => other,
@@ -255,7 +425,7 @@ fn with_sql(r: Request, stored: &HashMap<i32, String>) -> Result<Request, Failur
 }
 
 /// One stream's life. Answers wait until what they tell is stored, all that came together at once.
-async fn run(s: Arc<Server>, who: Arc<Who>, mut todo: mpsc::Receiver<(i32, Task)>, answers: mpsc::Sender<Frame>, encoding: Encoding) {
+async fn run(s: Arc<Server>, who: Arc<Who>, mut todo: mpsc::Receiver<Todo>, answers: mpsc::Sender<Told>, encoding: Encoding) {
     let mut stream: Option<Stream> = None;
     let mut cursors: HashMap<i32, Run> = HashMap::new();
     loop {
@@ -276,19 +446,26 @@ async fn run(s: Arc<Server>, who: Arc<Who>, mut todo: mpsc::Receiver<(i32, Task)
             None => todo.recv().await,
         };
         let Some(mut next) = next else { return };
-        let Ok(_place) = s.requests.acquire().await else { return };
-        let mut done: Vec<(i32, Result<Reply, Failure>)> = vec![];
+        // What was answered so far, written already: it's told once it's stored.
+        let mut done: Vec<(i32, Told)> = vec![];
         let mut closed = false;
-        match find(&s, &who).await.and_then(|caller| Ok((s.share(Kind::Request, &caller)?, caller))) {
+        let small = |id, e: Failure| (id, (frame(&Answer::Response(id, Err(e)), encoding), None));
+        let found = async {
+            let caller = find(&s, &who).await?;
+            let place = s.requests.wait(&caller.who(), 1, Instant::now() + s.cfg.body_time).await?;
+            Ok::<_, Refused>((caller, place))
+        };
+        match found.await {
             Err(e) => {
                 // (A transaction ends here: what the client sends next must not run outside of it.)
                 if let Some(st) = &mut stream {
                     st.expire();
                 }
                 cursors.clear();
-                done.push((next.0, Err(e.into())));
+                done.push(small(next.id, e.into()));
             }
-            Ok((_share, caller)) => {
+            Ok((caller, _place)) => {
+                let who = caller.who();
                 let st = match &mut stream {
                     // (Another token may have come since, even one of another database.)
                     Some(st) if st.caller.database.id() == caller.database.id() => {
@@ -302,20 +479,26 @@ async fn run(s: Arc<Server>, who: Arc<Who>, mut todo: mpsc::Receiver<(i32, Task)
                     }
                     other => {
                         cursors.clear();
-                        other.insert(Stream::new(caller))
+                        other.insert(Stream::new(caller, s.memory.clone(), None))
                     }
                 };
-                st.begin(&s.cfg);
+                let mut written = 0;
                 loop {
-                    let (id, task) = next;
+                    let Todo { id, task, _held, _queued } = next;
                     closed = matches!(task, Task::Request(Request::Close));
+                    st.begin(s.cfg.answer_bytes, &s.cfg);
                     let answer = tokio::select! {
                         // (The client is gone: so is what it asked for.)
                         _ = answers.closed() => return,
                         answer = one(st, &mut cursors, task, &s.cfg) => answer,
                     };
-                    done.push((id, answer));
-                    if closed || done.len() >= QUEUE {
+                    let told = frame(&Answer::Response(id, answer), encoding);
+                    written += told.len();
+                    done.push(match s.memory.take(&who, told.len()) {
+                        Ok(held) => (id, (told, Some(held))),
+                        Err(_) => small(id, super::untold()),
+                    });
+                    if closed || done.len() >= QUEUE || written > FETCH.1 {
                         break;
                     }
                     match todo.try_recv() {
@@ -324,13 +507,12 @@ async fn run(s: Arc<Server>, who: Arc<Who>, mut todo: mpsc::Receiver<(i32, Task)
                     }
                 }
                 if let Err(e) = st.settle().await {
-                    done.iter_mut().for_each(|(_, r)| *r = Err(e.clone()));
+                    done.iter_mut().for_each(|d| *d = small(d.0, e.clone()));
                 }
             }
         }
-        drop(_place);
-        for (id, r) in done {
-            if answers.send(frame(&Answer::Response(id, r), encoding)).await.is_err() {
+        for (_, told) in done {
+            if answers.send(told).await.is_err() {
                 return;
             }
         }
@@ -365,7 +547,7 @@ async fn one(st: &mut Stream, cursors: &mut HashMap<i32, Run>, task: Task, cfg: 
         }
         Task::FetchCursor { id, max } => {
             let run = cursors.get_mut(&id).ok_or_else(|| Failure::new("CURSOR_NOT_FOUND", "the cursor didn't open, or was closed because nobody read it"))?;
-            st.begin_cursor();
+            st.begin(CURSOR, cfg);
             let (mut entries, mut bytes, mut done) = (vec![], 0, false);
             while entries.len() < max.clamp(1, FETCH.0) && bytes < FETCH.1 {
                 match run.next(st, cfg).await {

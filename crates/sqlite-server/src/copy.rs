@@ -1,6 +1,7 @@
 //! The whole database, out and in: as a SQLite file or as SQL.
 
-use crate::split;
+use crate::out::{Out, PIECE};
+use crate::split::{self, Splitter};
 use crate::{Config, Refused, S};
 use axum::body::Body;
 use axum::extract::{Query, State};
@@ -10,19 +11,22 @@ use bytes::Bytes;
 use futures::StreamExt;
 use serde::Deserialize;
 use serde_json::json;
-use sqlite_worker::{Bounds, Conn, Db, Error, Event, PAGE, Statement, Value};
+use sqlite_worker::{Bounds, Conn, Db, Error, Event, PAGE, Rewrite, Statement, Value};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::time::Instant;
 
 /// Pages read at once, and pieces of about their size sent.
 const PAGES: u32 = 64;
-/// How long one table's rows, or a client that reads them, may take.
-const PATIENCE: Duration = Duration::from_secs(600);
-/// How long a client may leave a pause in what it sends.
-const PAUSE: Duration = Duration::from_secs(30);
+/// How long one table's rows may take to dump.
+const TABLE: Duration = Duration::from_secs(600);
 /// SQL is run in pieces of about this size.
-const PIECE: usize = 1 << 20;
+const LOAD: usize = 1 << 20;
+/// What an import of SQL holds at most: a statement, what came with its end, and a piece that is run.
+const LOADING: usize = 12 << 20;
+/// A file up to this size is looked at whole before it's imported. Of a larger one only the schema is: SQLite finds what is wrong
+/// with the rest when it's read, as it would have where the file is from.
+const CHECKED: usize = 256 << 20;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -35,14 +39,7 @@ pub enum DumpFormat {
 pub(crate) async fn dump_route(State(s): S, headers: HeaderMap, Query(q): Query<DumpQuery>) -> Response {
     let run = async {
         let (caller, place) = s.admit(&headers).await?;
-        let r = dump(&caller.database.open().await?, q.format).await?;
-        // (Its place is taken until the last byte is out.)
-        Ok::<_, Refused>(r.map(|b| {
-            Body::from_stream(b.into_data_stream().map(move |piece| {
-                let _place = &place;
-                piece
-            }))
-        }))
+        dump_while(&caller.database.open().await?, q.format, &s.cfg, place).await
     };
     run.await.unwrap_or_else(|e| e.into_response())
 }
@@ -70,47 +67,53 @@ pub(crate) async fn import_route(State(s): S, headers: HeaderMap, body: Body) ->
 
 /// The database as it is now, streamed.
 pub async fn dump(db: &Arc<Db>, format: DumpFormat) -> Result<Response, Refused> {
+    dump_while(db, format, &Config::default(), ()).await
+}
+
+/// `held` is kept until the client has all of it, or doesn't read on, or it has taken too long.
+async fn dump_while(db: &Arc<Db>, format: DumpFormat, cfg: &Config, held: impl Send + 'static) -> Result<Response, Refused> {
+    let (out, body) = Out::new(Instant::now() + cfg.copy_time, cfg.read_time);
+    let headers = |kind| [(header::CONTENT_TYPE, kind), (header::CACHE_CONTROL, "no-store")];
     match format {
         DumpFormat::Sqlite => {
             let snapshot = db.store().snapshot().map_err(Error::from)?;
             let count = snapshot.pages();
             let db = db.clone();
-            let pieces = futures::stream::try_unfold(1, move |from| {
-                let (db, snapshot) = (db.clone(), snapshot.clone());
-                async move {
-                    if from > count {
-                        return Ok(None);
-                    }
+            tokio::spawn(async move {
+                let _held = held;
+                for from in (1..=count).step_by(PAGES as usize) {
                     let pages: Vec<u32> = (from..=count).take(PAGES as usize).collect();
-                    let next = from + pages.len() as u32;
-                    let images = snapshot.read(&pages).await.map_err(std::io::Error::other)?;
-                    db.read_pages(pages.len());
-                    Ok::<_, std::io::Error>(Some((Bytes::from(images.concat()), next)))
+                    match snapshot.read(&pages).await {
+                        Ok(images) => {
+                            db.read_pages(pages.len());
+                            if !out.send(images.concat()).await {
+                                return;
+                            }
+                        }
+                        Err(e) => return out.fail(e).await,
+                    }
                 }
             });
-            let headers = [(header::CONTENT_TYPE, "application/vnd.sqlite3".to_string()), (header::CONTENT_LENGTH, (count as u64 * PAGE as u64).to_string()), (header::CACHE_CONTROL, "no-store".into())];
-            Ok((headers, Body::from_stream(pieces)).into_response())
+            Ok((headers("application/vnd.sqlite3"), [(header::CONTENT_LENGTH, (count as u64 * PAGE as u64).to_string())], body).into_response())
         }
         DumpFormat::Sql => {
             let mut c = db.connect().await?;
             // What can't be told in SQL is refused before the first byte.
             let plan = plan(&mut c).await?;
             c.settle().await?;
-            let (to, from) = mpsc::channel(2);
             tokio::spawn(async move {
-                let mut w = Writer { to, text: String::new() };
+                let _held = held;
+                let mut w = Writer { out, text: String::new() };
                 if let Err(Some(e)) = write_sql(&mut c, plan, &mut w).await {
-                    // (The body breaks off, which a client sees: half a dump must not look like one.)
-                    let _ = w.to.send(Err(std::io::Error::other(e.to_string()))).await;
+                    w.out.fail(e).await;
                 }
             });
-            let body = futures::stream::unfold(from, async |mut r| r.recv().await.map(|piece| (piece, r)));
-            Ok(([(header::CONTENT_TYPE, "application/sql; charset=utf-8"), (header::CACHE_CONTROL, "no-store")], Body::from_stream(body)).into_response())
+            Ok((headers("application/sql; charset=utf-8"), body).into_response())
         }
     }
 }
 
-const READ: Bounds = Bounds { read_only: true, time_ms: PATIENCE.as_millis() as u64, answer_bytes: 1 << 40, truncate: false };
+const READ: Bounds = Bounds { read_only: true, time_ms: TABLE.as_millis() as u64, answer_bytes: 1 << 40, truncate: false };
 
 async fn rows(c: &mut Conn, sql: &str) -> Result<Vec<Vec<Value>>, Error> {
     Ok(c.execute(Statement::new(sql, vec![]), READ).await?.rows)
@@ -176,7 +179,7 @@ async fn plan(c: &mut Conn) -> Result<Plan, Refused> {
 type Broken = Option<Error>;
 
 struct Writer {
-    to: mpsc::Sender<Result<Bytes, std::io::Error>>,
+    out: Out,
     text: String,
 }
 
@@ -185,11 +188,8 @@ impl Writer {
         if self.text.len() <= at {
             return Ok(());
         }
-        let piece = std::mem::take(&mut self.text);
-        match tokio::time::timeout(PAUSE, self.to.send(Ok(piece.into()))).await {
-            Ok(Ok(())) => Ok(()),
-            _ => Err(None),
-        }
+        let piece: Bytes = std::mem::take(&mut self.text).into();
+        if self.out.send(piece).await { Ok(()) } else { Err(None) }
     }
 }
 
@@ -220,8 +220,8 @@ async fn write_rows(c: &mut Conn, table: &str, columns: &[String], w: &mut Write
     c.start(Statement::new(format!("SELECT {columns} FROM {table}"), vec![]), READ).await.map_err(Some)?;
     loop {
         match c.next().await.map_err(Some)? {
-            Event::Columns(_) => {}
-            Event::Rows(rows) => {
+            Event::Columns(..) => {}
+            Event::Rows(rows, _held) => {
                 for row in rows {
                     w.text.push_str(&format!("INSERT INTO {table}({columns}) VALUES("));
                     for (i, v) in row.iter().enumerate() {
@@ -232,7 +232,7 @@ async fn write_rows(c: &mut Conn, table: &str, columns: &[String], w: &mut Write
                     }
                     w.text.push_str(");\n");
                 }
-                w.flush(64 << 10).await?;
+                w.flush(PIECE).await?;
             }
             Event::End(r) => return r.map(|_| ()).map_err(|e| Some(e.into())),
         }
@@ -278,23 +278,31 @@ fn literal(out: &mut String, v: &Value) {
 /// database's size after it.
 pub async fn import(db: &Arc<Db>, content_type: &str, body: Body, cfg: &Config) -> Result<u64, Refused> {
     let kind = content_type.split(';').next().unwrap_or_default().trim();
+    // One end for all of it, which nothing that the client does moves. (What is given up then has changed nothing.)
+    let late = |time: Duration| Refused::late(&format!("the import took longer than {} s, and nothing was imported. A SQLite file is imported faster than SQL", time.as_secs()));
     match kind {
-        "application/vnd.sqlite3" | "application/x-sqlite3" | "application/octet-stream" => import_file(db, body).await?,
-        "application/sql" | "text/plain" | "text/sql" => import_sql(db, body, cfg).await?,
+        "application/vnd.sqlite3" | "application/x-sqlite3" | "application/octet-stream" => {
+            let (to, count) = tokio::time::timeout(cfg.copy_time, read_file(db, body)).await.map_err(|_| late(cfg.copy_time))??;
+            to.finish(count).await?;
+        }
+        "application/sql" | "text/plain" | "text/sql" => {
+            let mut c = db.connect().await?;
+            let done = tokio::time::timeout(cfg.load_time, load_sql(db, &mut c, body, cfg)).await.map_err(|_| late(cfg.load_time))?;
+            // (Also before an error: it may tell of a row that another connection wrote just now.)
+            c.settle().await?;
+            done?;
+        }
         _ => return Err(Refused::invalid("Content-Type says what it is: application/vnd.sqlite3 for a SQLite file, application/sql for SQL")),
     }
     Ok(db.store().snapshot().map_err(Error::from)?.pages() as u64 * PAGE as u64)
 }
 
 async fn piece(body: &mut axum::body::BodyDataStream) -> Result<Option<Bytes>, Refused> {
-    match tokio::time::timeout(PAUSE, body.next()).await {
-        Ok(Some(Ok(b))) => Ok(Some(b)),
-        Ok(None) => Ok(None),
-        _ => Err(Refused::invalid("the body didn't arrive whole: nothing was imported")),
-    }
+    body.next().await.transpose().map_err(|_| Refused::invalid("the body didn't arrive whole: nothing was imported"))
 }
 
-async fn import_file(db: &Arc<Db>, body: Body) -> Result<(), Refused> {
+/// A SQLite file as it will be the database, and its size in pages.
+async fn read_file(db: &Arc<Db>, body: Body) -> Result<(Rewrite, u32), Refused> {
     let not_empty = || Refused::new(StatusCode::CONFLICT, "not_empty", "the database has tables already: import a SQLite file into a new one");
     let version = {
         let mut c = db.connect().await?;
@@ -320,7 +328,7 @@ async fn import_file(db: &Arc<Db>, body: Body) -> Result<(), Refused> {
             let mut pages = vec![];
             for _ in 0..whole {
                 let page = have.split_to(PAGE).freeze();
-                count = count.checked_add(1).filter(|n| *n <= sqlite_worker::store::MAX_PAGES).ok_or_else(|| Refused::new(StatusCode::PAYLOAD_TOO_LARGE, "too_large", "the file is larger than a database may be"))?;
+                count = count.checked_add(1).filter(|n| *n <= db.limits().max_pages).ok_or_else(|| Refused::new(StatusCode::PAYLOAD_TOO_LARGE, "too_large", "the file is larger than a database may be"))?;
                 if count == 1 {
                     // (Its header is made whole once the file's length is known.)
                     check_header(&page)?;
@@ -338,21 +346,16 @@ async fn import_file(db: &Arc<Db>, body: Body) -> Result<(), Refused> {
     let Some(first) = first.filter(|_| have.is_empty()) else { return Err(Refused::invalid("the body isn't a SQLite file, or not a whole one")) };
     let (first, count) = own_header(&first, count);
     to.put(vec![(1, first)]).await?;
-    to.finish(count).await?;
-    // SQLite looks at it, in its confined process. A file that's broken doesn't stay.
-    let mut c = db.connect().await?;
-    let check = rows(&mut c, "PRAGMA quick_check(1)").await;
-    drop(c);
-    let wrong = match check {
-        Ok(r) if r.first().is_some_and(|r| r[0] == Value::Text("ok".into())) => return Ok(()),
-        Ok(r) => r.first().map(|r| string(&r[0])).unwrap_or_default(),
-        Err(Error::Sql(e)) => e.message,
+    // SQLite looks at it, in its confined process, before it's the database: one that is broken never is.
+    let small = count as usize * PAGE <= CHECKED;
+    let damaged = |what: &str| Refused::invalid(format!("the SQLite file is damaged, and wasn't imported: {what}"));
+    match to.ask(count, if small { "PRAGMA quick_check(1)" } else { "SELECT count(*) FROM sqlite_schema" }, READ).await {
+        Ok(a) if !small || a.rows.first().is_some_and(|r| r[0] == Value::Text("ok".into())) => {}
+        Ok(a) => return Err(damaged(&a.rows.first().map(|r| string(&r[0])).unwrap_or_default())),
+        Err(Error::Sql(e)) => return Err(damaged(&e.message)),
         Err(e) => return Err(e.into()),
-    };
-    let mut to = db.rewrite().await?;
-    to.put(vec![(1, empty_page())]).await?;
-    to.finish(1).await?;
-    Err(Refused::invalid(format!("the SQLite file is damaged, and wasn't imported: {wrong}")))
+    }
+    Ok((to, count))
 }
 
 fn check_header(page: &[u8]) -> Result<(), Refused> {
@@ -381,35 +384,14 @@ fn own_header(page: &[u8], came: u32) -> (Bytes, u32) {
     (p.into(), count)
 }
 
-/// A database without tables.
-fn empty_page() -> Bytes {
-    let mut p = vec![0; PAGE];
-    p[..16].copy_from_slice(b"SQLite format 3\0");
-    p[16..18].copy_from_slice(&(PAGE as u16).to_be_bytes());
-    p[18..24].copy_from_slice(&[1, 1, 0, 64, 32, 32]);
-    for (at, n) in [(24, 1u32), (28, 1), (44, 4), (56, 1), (92, 1)] {
-        p[at..at + 4].copy_from_slice(&n.to_be_bytes());
-    }
-    // An empty table leaf: its content begins at the page's end.
-    p[100] = 13;
-    p[105..107].copy_from_slice(&(PAGE as u16).to_be_bytes());
-    p.into()
-}
-
-async fn import_sql(db: &Arc<Db>, body: Body, cfg: &Config) -> Result<(), Refused> {
-    let mut c = db.connect().await?;
-    let done = load_sql(db, &mut c, body, cfg).await;
-    // (Also before an error: it may tell of a row that another connection wrote just now.)
-    c.settle().await?;
-    done
-}
-
 async fn load_sql(db: &Arc<Db>, c: &mut Conn, body: Body, cfg: &Config) -> Result<(), Refused> {
-    let bounds = Bounds { read_only: false, time_ms: cfg.statement_time.as_millis() as u64, answer_bytes: 1 << 40, truncate: false };
+    let until = Instant::now() + cfg.load_time;
+    let bounds = || Bounds { read_only: false, time_ms: cfg.statement_time.min(until.saturating_duration_since(Instant::now())).as_millis() as u64, answer_bytes: 0, truncate: false };
+    let _held = db.memory().take(db.who(), LOADING)?;
     // (As SQLite's own shell loads a dump: its tables come in any order.)
-    c.sequence("PRAGMA foreign_keys = OFF; BEGIN IMMEDIATE;".into(), bounds).await?;
+    c.sequence("PRAGMA foreign_keys = OFF; BEGIN IMMEDIATE;".into(), bounds()).await?;
     let mut body = body.into_data_stream();
-    let (mut bytes, mut text, mut ready) = (vec![], String::new(), String::new());
+    let (mut bytes, mut text, mut ready) = (vec![], Splitter::new(), String::new());
     loop {
         let piece = piece(&mut body).await?;
         let over = piece.is_none();
@@ -420,34 +402,31 @@ async fn load_sql(db: &Arc<Db>, c: &mut Conn, body: Body, cfg: &Config) -> Resul
             Err(e) if e.error_len().is_none() && !over => e.valid_up_to(),
             Err(_) => return Err(Refused::invalid("the SQL isn't valid UTF-8: nothing was imported")),
         };
-        text.push_str(std::str::from_utf8(&bytes[..whole]).expect("just checked"));
+        text.push(std::str::from_utf8(&bytes[..whole]).expect("just checked"));
         bytes.drain(..whole);
-        if over && !split::blank(&text) {
+        if over && !split::blank(text.rest()) {
             // The last statement needs no semicolon.
-            text.push_str("\n;");
+            text.push("\n;");
         }
-        let mut from = 0;
-        while let Some(p) = split::first(&text[from..]) {
-            from += p.sql.len();
+        while let Some(p) = text.next() {
             match p.word.as_str() {
                 // It is one transaction, whatever the dump says of it.
                 "BEGIN" | "COMMIT" | "END" | "" => {}
                 "ROLLBACK" => return Err(Refused::invalid("the SQL says ROLLBACK: nothing was imported")),
-                _ => ready.push_str(p.sql),
+                _ => ready.push_str(&p.sql),
             }
-            if ready.len() >= PIECE {
-                c.sequence(std::mem::take(&mut ready), bounds).await?;
+            if ready.len() >= LOAD {
+                c.sequence(std::mem::take(&mut ready), bounds()).await?;
             }
         }
-        text.drain(..from);
-        if text.len() as u64 > db.limits().sql_bytes {
+        if text.rest().len() as u64 > db.limits().sql_bytes {
             return Err(Refused::too_large("a statement of the SQL", db.limits().sql_bytes as usize));
         }
         if over {
             break;
         }
     }
-    c.sequence(ready, bounds).await?;
-    c.sequence("COMMIT".into(), bounds).await?;
+    c.sequence(ready, bounds()).await?;
+    c.sequence("COMMIT".into(), bounds()).await?;
     Ok(())
 }
