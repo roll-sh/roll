@@ -73,7 +73,7 @@ impl Room {
 const MYSQL_LEAST: usize = 32 << 20;
 
 /// A node of 8 GB, as its kernel counts it: on less, the parts of a few accounts are most of what there is.
-const LEAST_MB: u64 = 7_400;
+const LEAST_MB: u64 = 7_000;
 
 fn large_enough(memory_mb: Option<u64>, anyway: bool) -> anyhow::Result<()> {
     match memory_mb {

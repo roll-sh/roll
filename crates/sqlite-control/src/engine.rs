@@ -74,7 +74,11 @@ pub struct Engine {
 impl Engine {
     pub fn start(store: Arc<Store>, worker: sqlite_worker::Config, usage: Arc<Usage>, catalog: Catalog, idle: Duration) -> Result<Arc<Self>> {
         let tokens = Tokens::open(catalog)?;
-        Ok(Arc::new_cyclic(|me| Self { me: me.clone(), store, pool: Pool::new(worker), usage, tokens, open: Mutex::default(), idle, cfg: Default::default(), control: OnceLock::new() }))
+        let pool = Pool::new(worker);
+        let mut cfg = sqlite_server::Config::default();
+        // (What a node of this size has room for.)
+        cfg.answer_bytes = cfg.answer_bytes.min(pool.limits().answer_bytes as usize);
+        Ok(Arc::new_cyclic(|me| Self { me: me.clone(), store, pool, usage, tokens, open: Mutex::default(), idle, cfg, control: OnceLock::new() }))
     }
 
     pub(crate) fn counts_for(&self, control: &Arc<Control>) {
