@@ -47,12 +47,16 @@ pub async fn all(tx: &Tx) -> Vec<(Bytes, Bytes)> {
 }
 
 pub async fn rows(tx: &Tx, range: KeyRange, options: ScanOptions) -> Vec<(Bytes, Bytes)> {
-    let mut cursor = tx.scan(range, options).unwrap();
+    try_rows(tx, range, options).await.unwrap()
+}
+
+pub async fn try_rows(tx: &Tx, range: KeyRange, options: ScanOptions) -> Result<Vec<(Bytes, Bytes)>> {
+    let mut cursor = tx.scan(range, options)?;
     let mut out = Vec::new();
     loop {
-        let b = cursor.next_batch().await.unwrap();
+        let b = cursor.next_batch().await?;
         if b.is_empty() {
-            return out;
+            return Ok(out);
         }
         out.extend(b.iter().map(|(k, v)| (Bytes::copy_from_slice(k), v.clone())));
     }

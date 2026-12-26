@@ -5,6 +5,7 @@ use common::*;
 use kv_store::*;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
+use tenant_log::{Log, LogConfig};
 use tokio::time::Instant;
 
 fn begin(db: &Db) -> Tx {
@@ -197,6 +198,50 @@ async fn a_transaction_larger_than_memory() {
     assert!(rows.iter().enumerate().all(|(i, r)| *r == (key(i as u32), noise(i as u32 + 1, 100))));
 }
 
+/// Its commit in the log only names its tables: they stay as long as a restore may need them, also
+/// when they were merged into others long ago and the garbage was collected.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_to_just_after_a_large_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let bucket = Bucket::new(1, Faults::default());
+    let log = Log::start("n", bucket.objects(), LogConfig { quarantine: Duration::ZERO, ..common::bucket::quick() }).await.unwrap();
+    let options = StoreOptions { tx_memory: 64 << 10, spill_dir: Some(dir.path().into()), table_bytes: 64 << 10, memtable_bytes: 128 << 10, large_value: 2000, ..Default::default() };
+    let store = Store::new(log.clone(), options).unwrap();
+    store.create("mysql/a", DAY).await.unwrap();
+    let db = store.open("mysql/a").await.unwrap();
+    fill(&db, 100).await;
+    db.flush().await.unwrap();
+    let small = begin(&db);
+    small.load(key(1), Some("small".into())).await.unwrap();
+    small.commit().await.unwrap();
+    let large = begin(&db);
+    for i in 0..3000 {
+        large.load(key(i), Some(noise(i + 7, if i % 500 == 0 { 3000 } else { 150 }))).await.unwrap();
+    }
+    let version = large.commit().await.unwrap();
+    let then = all(&begin(&db)).await;
+    assert_eq!(then.len(), 3000);
+    // Everything is written again, several times.
+    for _ in 0..6 {
+        fill(&db, 3000).await;
+        db.flush().await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    db.close().await.unwrap();
+    let mut gone = 0;
+    for _ in 0..3 {
+        gone += log.collect_garbage().await.unwrap();
+    }
+    assert!(gone > 0, "nothing was garbage");
+    log.branch("mysql/a", "mysql/then", tenant_log::At::Lsn(version), DAY).await.unwrap();
+    let was = store.open("mysql/then").await.unwrap();
+    assert_eq!(all(&begin(&was)).await, then);
+    // The branch goes on, and doesn't need the log's commit any more after its own flush.
+    fill(&was, 10).await;
+    was.close().await.unwrap();
+    assert_eq!(all(&begin(&store.open("mysql/then").await.unwrap())).await.len(), 3000);
+}
+
 #[tokio::test]
 async fn a_transaction_that_may_not_spill_is_refused() {
     let (_b, _s, db) = database(StoreOptions { tx_memory: 10 << 10, ..Default::default() }).await;
@@ -325,6 +370,41 @@ async fn a_flush_that_fails_is_done_later() {
     db.close().await.unwrap();
     drop(db);
     assert_eq!(all(&begin(&store.open("mysql/a").await.unwrap())).await.len(), 3000);
+}
+
+#[tokio::test]
+async fn table_locks_exclude_each_other_and_take_part_in_deadlocks() {
+    use TableLock::*;
+    let (_b, _s, db) = database(StoreOptions::default()).await;
+    fill(&db, 3).await;
+    // As in the manual's table: https://dev.mysql.com/doc/refman/8.4/en/innodb-locking.html
+    let together = [(IntentionShared, IntentionShared), (IntentionShared, IntentionExclusive), (IntentionExclusive, IntentionExclusive), (IntentionShared, Shared), (Shared, Shared)];
+    let modes = [IntentionShared, IntentionExclusive, Shared, Exclusive];
+    for a in modes {
+        for b in modes {
+            let (one, two) = (begin(&db), begin(&db));
+            one.lock_table(1, a, OnLocked::Wait).await.unwrap();
+            let got = two.lock_table(1, b, OnLocked::NoWait).await.is_ok();
+            assert_eq!(got, together.contains(&(a, b)) || together.contains(&(b, a)), "{a:?} and {b:?}");
+            two.lock_table(2, b, OnLocked::NoWait).await.unwrap();
+        }
+    }
+    let (one, two) = (begin(&db), begin(&db));
+    one.lock_table(1, IntentionExclusive, OnLocked::Wait).await.unwrap();
+    one.update(key(1), "one".into()).await.unwrap();
+    two.lock_table(2, Exclusive, OnLocked::Wait).await.unwrap();
+    let waits = async {
+        // It has changed a row, the other one nothing: the other one loses.
+        one.lock_table(2, IntentionExclusive, OnLocked::Wait).await.unwrap();
+        one.commit().await.unwrap();
+    };
+    let closes = async {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(matches!(two.update(key(1), "two".into()).await, Err(Error::Deadlock)));
+        assert!(matches!(two.get(&key(1)).await, Err(Error::Deadlock)));
+    };
+    tokio::join!(waits, closes);
+    assert_eq!(begin(&db).get(&key(1)).await.unwrap(), Some("one".into()));
 }
 
 /// KILL QUERY: a wait that is given up leaves the queue, and the transaction goes on.
