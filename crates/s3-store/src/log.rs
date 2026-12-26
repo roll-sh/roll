@@ -36,6 +36,11 @@ use tracing::{info, warn};
 
 const MAGIC: &[u8] = b"RS3LOG1\n";
 
+/// What this version knows that an older one, which may write the log again (a release under way,
+/// or one taken back), doesn't. Each entry says its writer's (`knows`; none: 0), so whoever takes
+/// over next can tell. 1: upload links have a key of their own ([`crate::Store::api_upload_keys`]).
+pub(crate) const KNOWS: u32 = 1;
+
 #[derive(Clone, Debug)]
 pub struct LogConfig {
     /// Key prefix in the backend (`s3/meta`).
@@ -118,6 +123,8 @@ fn trail(note: impl FnOnce(&Trail)) {
 
 pub(crate) struct MetaLog {
     pub(crate) db: Arc<Db>,
+    /// What the writer before this one knew ([`KNOWS`]).
+    pub(crate) before: u32,
     backend: Arc<dyn Backend>,
     cfg: LogConfig,
     durable: watch::Sender<Durable>,
@@ -154,7 +161,11 @@ fn now_ms() -> i64 {
 }
 
 fn encode(seq: u64, kind: &str, node: &str, patch: &[u8]) -> Vec<u8> {
-    let meta = serde_json::to_vec(&serde_json::json!({ "seq": seq, "kind": kind, "node": node, "at": now_ms(), "schema": schema::LATEST })).unwrap_or_default();
+    encode_knowing(KNOWS, seq, kind, node, patch)
+}
+
+fn encode_knowing(knows: u32, seq: u64, kind: &str, node: &str, patch: &[u8]) -> Vec<u8> {
+    let meta = serde_json::to_vec(&serde_json::json!({ "seq": seq, "kind": kind, "node": node, "at": now_ms(), "schema": schema::LATEST, "knows": knows })).unwrap_or_default();
     let mut out = Vec::with_capacity(MAGIC.len() + 8 + meta.len() + patch.len());
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&(meta.len() as u32).to_be_bytes());
@@ -168,6 +179,8 @@ fn encode(seq: u64, kind: &str, node: &str, patch: &[u8]) -> Vec<u8> {
 pub(crate) struct Entry {
     pub(crate) seq: u64,
     pub(crate) schema: u32,
+    /// Its writer's [`KNOWS`].
+    pub(crate) knows: u32,
     pub(crate) patch: Vec<u8>,
 }
 
@@ -189,6 +202,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Entry> {
     Ok(Entry {
         seq: meta["seq"].as_u64().ok_or_else(|| bad("no seq"))?,
         schema: meta["schema"].as_u64().unwrap_or(1) as u32,
+        knows: meta["knows"].as_u64().unwrap_or(0) as u32,
         patch: rest[4 + n..].to_vec(),
     })
 }
@@ -275,6 +289,8 @@ pub(crate) struct Recovered {
     wal: BTreeSet<u64>,
     /// Log bytes applied since the newest verified snapshot (paces the next snapshot).
     log_bytes: u64,
+    /// What entry `last` says its writer knows ([`KNOWS`]). `None`: it's in the snapshot, unread.
+    knows: Option<u32>,
 }
 
 impl Recovered {
@@ -294,6 +310,7 @@ impl Recovered {
         MetaLog::replay(&self.db, &entry).map_err(|e| StoreError::internal(format!("metadata log entry {seq} doesn't apply: {e}")))?;
         self.wal.insert(seq);
         self.last = seq;
+        self.knows = Some(entry.knows);
         self.log_bytes += bytes.len() as u64;
         Ok(())
     }
@@ -398,7 +415,7 @@ impl MetaLog {
                 return Err(StoreError::internal(format!("metadata log gap: expected entry {want}, found {s}")));
             }
         }
-        let mut rec = Recovered { db, last: base, pruned, snaps: (good, bad), wal: all_wal, log_bytes: 0 };
+        let mut rec = Recovered { db, last: base, pruned, snaps: (good, bad), wal: all_wal, log_bytes: 0, knows: None };
         Self::apply_entries(backend, &prefix, &mut rec, needed).await?;
         info!(snapshot = base, replayed = rec.last - base, "storage metadata recovered");
         Ok(rec)
@@ -465,13 +482,19 @@ impl MetaLog {
 
     /// Take over as the log's writer from `rec`: claim the next entry (anything a previous
     /// writer slipped in first is replayed, and from here on its commits fail), then start
-    /// committing.
+    /// committing. Until this one commits something, its entry says what the writer before knew
+    /// ([`KNOWS`]): should it stop before it did anything about that, the next one still can.
     pub(crate) async fn take_over(backend: Arc<dyn Backend>, cfg: LogConfig, mut rec: Recovered) -> Result<Arc<Self>> {
         probe_create_only(&*backend, &cfg.prefix).await?;
         let prefix = cfg.prefix.clone();
         let mut seq = rec.last + 1;
+        if rec.knows.is_none() && rec.last > 0 {
+            // Never pruned: the older of two snapshots is, and what's before it.
+            let last = get_retry(&*backend, &wal_key(&prefix, rec.last)).await?;
+            rec.knows = Some(last.and_then(|b| decode(&b).ok()).map_or(0, |e| e.knows));
+        }
         loop {
-            let marker = encode(seq, "takeover", &cfg.node, &[]);
+            let marker = encode_knowing(rec.knows.unwrap_or(KNOWS).min(KNOWS), seq, "takeover", &cfg.node, &[]);
             if backend.put_create_only(&wal_key(&prefix, seq), Bytes::from(marker)).await? {
                 break;
             }
@@ -500,6 +523,7 @@ impl MetaLog {
             wal: Mutex::new(rec.wal),
             stats: Mutex::new(LogStats { seq, pruned: rec.pruned, last_snapshot_seq: base, ..Default::default() }),
             cfg,
+            before: rec.knows.unwrap_or(KNOWS),
         });
         let watcher = log.clone();
         let since_entries = seq - base;

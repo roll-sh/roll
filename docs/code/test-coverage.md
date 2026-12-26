@@ -1687,6 +1687,7 @@ code, and a plain git remote through `code_forge::git`.
 | Prepared default heads, verified ranges and materialization, incremental size, Git indexes, forced rewinds, default-branch changes and corruption | `code-control/tests/checkout.rs::prepared_checkout_is_incremental_and_rewinds_without_unreachable_history` |
 | Prepared roots reject duplicate paths, traversal and Git administrative aliases | `code-control/tests/checkout.rs::hostile_git_trees_cannot_publish_checkout_roots` |
 | A stale lease or ref version cannot publish staged checkout objects | `code-store/tests/checkout.rs::checkout_publication_fences_the_lease_and_ref_in_one_write` |
+| roll code's unfinished uploads end a day after they began, under `code/` only: others in the bucket and young ones stay | `s3-server/tests/api.rs::old_uploads_end_only_in_their_folder` |
 | Prepared checkout reader and real-history measurements (opt in with `ROLL_CHECKOUT_BENCH`) | `code-control/tests/git.rs::clone_benchmark` |
 | `checkout_delta` equals a fresh `materialize` both ways across adds, deletes, emptied directories, file↔directory, exec bit, symlink retargets and symlink↔file; same changeset is a no-op | `code-store/tests/checkout.rs::delta_matches_a_fresh_materialize` |
 | a tampered tree (a directory swapped for a symlink, a missing file) fails instead of writing outside; a hostile target tree (duplicate names) never escapes | `checkout.rs::a_tampered_tree_fails_instead_of_writing_outside`, `checkout.rs::a_hostile_target_tree_never_escapes` |

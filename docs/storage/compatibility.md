@@ -616,7 +616,9 @@ permissions boundary. Through IAM they show their trust as the equivalent trust 
   `Action`/`NotAction` with `s3:` wildcards; `Resource`/`NotResource` with ARN wildcards (they
   must name the bucket); policy variables in `2012-10-17` policies.
 - Every IAM condition operator (`String*`, `Numeric*`, `Date*`, `Bool`, `IpAddress`,
-  `NotIpAddress`, `Arn*`, `Null`), with `…IfExists`, `ForAnyValue:` and `ForAllValues:`.
+  `NotIpAddress`, `Arn*`, `Null`), with `…IfExists`, `ForAnyValue:` and `ForAllValues:`. `ArnEquals`
+  and `ArnLike` are the same, as on AWS: both take `*` and `?`, and each of an ARN's six parts is
+  compared by itself.
 - Condition keys:
   - `aws:SourceIp` (the peer address), `aws:SecureTransport` (only `X-Forwarded-Proto: https`
     from an internal proxy counts; roll itself speaks HTTP), `aws:CurrentTime`, `aws:EpochTime`,

@@ -9,8 +9,10 @@
 //! DynamoDB with `ROLL_CLUSTER_BACKEND=dynamodb` (crate::cluster); code's data stays in Postgres.
 
 use clap::Args;
+use pg_storage::StorageConfig;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Args, Clone)]
@@ -105,6 +107,36 @@ impl CodeArgs {
     pub fn drain_timeout(&self) -> Duration {
         Duration::from_secs(self.cluster.drain_timeout_s.or(self.code_drain_timeout_s).unwrap_or(30))
     }
+}
+
+/// Ends roll code's own unfinished uploads (a clone pack, a release file, a run's bundle whose server
+/// went away in the middle), a day after they began: an hour after this node starts and then once a
+/// day, on one node. Only under `code/`; roll storage's are its customers' and its own to end.
+pub fn end_unfinished_uploads(code: &Arc<code_control::Code>, storage: &StorageConfig) {
+    const HOUR: Duration = Duration::from_secs(3600);
+    // A directory's unfinished files go by themselves.
+    let StorageConfig::S3 { bucket, region, endpoint, prefix } = storage.clone() else { return };
+    let weak = Arc::downgrade(code);
+    tokio::spawn(async move {
+        let mut wait = HOUR;
+        loop {
+            tokio::time::sleep(wait).await;
+            wait = 24 * HOUR;
+            let Some(code) = weak.upgrade() else { return };
+            if !code.singleton("code-unfinished-uploads") {
+                continue;
+            }
+            let ended = async {
+                let s3 = s3_store::S3Backend::new(&bucket, region.as_deref(), endpoint.as_deref(), prefix.as_deref(), None).await?;
+                s3.abort_uploads("code/", code_sql::now_ms() - 24 * HOUR.as_millis() as i64).await
+            };
+            match ended.await {
+                Ok(0) => {}
+                Ok(n) => tracing::info!(uploads = n, "ended roll code's unfinished uploads"),
+                Err(e) => tracing::warn!(error = format!("{e:#}"), "ending roll code's unfinished uploads"),
+            }
+        }
+    });
 }
 
 /// roll code's email to people (their inbox, as their settings choose): roll-accounts' mailer, to

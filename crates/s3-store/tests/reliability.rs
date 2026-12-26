@@ -271,7 +271,11 @@ async fn wal_seqs(backend: &Arc<dyn Backend>) -> Vec<u64> {
 
 /// A log entry as the store writes them: magic, header, patchset, CRC32C of all that.
 fn entry(seq: u64, schema: u32, patch: &[u8]) -> Bytes {
-    let meta = serde_json::to_vec(&serde_json::json!({ "seq": seq, "kind": "commit", "node": "test", "at": 0, "schema": schema })).unwrap();
+    sealed_entry(serde_json::json!({ "seq": seq, "kind": "commit", "node": "test", "at": 0, "schema": schema, "knows": 1 }), patch)
+}
+
+fn sealed_entry(meta: serde_json::Value, patch: &[u8]) -> Bytes {
+    let meta = serde_json::to_vec(&meta).unwrap();
     let mut out = b"RS3LOG1\n".to_vec();
     out.extend_from_slice(&(meta.len() as u32).to_be_bytes());
     out.extend_from_slice(&meta);
@@ -748,6 +752,44 @@ async fn a_committer_panic_fences_instead_of_hanging() {
     faulty.panic_wal.store(false, Ordering::SeqCst);
     let s2 = open(&backend, &clock).await;
     assert_eq!(keys(&s2, "pnc"), ["before"]);
+}
+
+/// The version before signs upload links with the key the CDN's Worker has. That key opens them for
+/// three hours from the first start of this one: not from every start, but again from the next one
+/// after the version before ran again, as when a release is taken back.
+#[tokio::test]
+async fn upload_links_have_their_own_key_three_hours_after_the_version_before() {
+    const HOUR: i64 = 3_600_000;
+    let (_faulty, backend, clock, s) = faulty_env("uploadkey").await;
+    let workers = s.api_url_key().await.unwrap();
+    // Whether links are signed with the Worker's key, and whether the other key that opens one is it.
+    let keys = async |s: &Store| {
+        let k = s.api_upload_keys().await.unwrap();
+        (k.signs == workers, k.also.map(|k| k == workers))
+    };
+    let (first, then, done) = ((true, Some(false)), (false, Some(true)), (false, None));
+    assert_eq!(keys(&s).await, first);
+    clock.advance(HOUR);
+    assert_eq!(keys(&s).await, then);
+    let s = open(&backend, &clock).await;
+    assert_eq!(keys(&s).await, then, "another start");
+    clock.advance(2 * HOUR);
+    assert_eq!(keys(&s).await, done);
+    // Another start, by the log and by a snapshot that has all of it.
+    let s = open(&backend, &clock).await;
+    assert_eq!(keys(&s).await, done);
+    s.snapshot_now().await.unwrap();
+    let s = open(&backend, &clock).await;
+    assert_eq!(keys(&s).await, done);
+    s.close().await;
+    // The version before takes over and says nothing about what it knows.
+    let seq = wal_seqs(&backend).await.last().unwrap() + 1;
+    assert!(backend.put_create_only(&format!("s3/meta/wal/{seq:020}"), sealed_entry(serde_json::json!({ "seq": seq, "kind": "takeover", "node": "before", "at": 0, "schema": 1 }), &[])).await.unwrap());
+    let s = open(&backend, &clock).await;
+    assert_eq!(keys(&s).await, first, "the links it made go on working");
+    clock.advance(3 * HOUR);
+    let s2 = open(&backend, &clock).await;
+    assert_eq!(keys(&s2).await, done, "once, not at every start");
 }
 
 #[tokio::test]
