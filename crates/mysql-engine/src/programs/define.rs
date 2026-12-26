@@ -195,7 +195,8 @@ impl Session {
             return Ok(());
         }
         let collation = self.collation_of(&n.schema).await?;
-        let typed = |ty: &ast::DataType, name: &str| ddl::data_type(ty, name, collation).map(|(t, own)| StoredType::of(&t, own));
+        let mut env = self.env();
+        let mut typed = |ty: &ast::DataType, name: &str| ddl::data_type(ty, name, collation, &mut env).map(|(t, own)| StoredType::of(&t, own));
         let mut params: Vec<Param> = Vec::with_capacity(c.params.len());
         for p in &c.params {
             let mode = match p.mode {

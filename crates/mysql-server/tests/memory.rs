@@ -152,7 +152,7 @@ async fn real(cfg: Config) -> std::net::SocketAddr {
     let log = tenant_log::Log::start("node", bucket, Default::default()).await.unwrap();
     let store = kv_store::Store::new(log, Default::default()).unwrap();
     store.create("mysql/my-1", Duration::from_secs(3600)).await.unwrap();
-    let node = Node::new(cfg, Arc::new(Users::default()), Mysql { store });
+    let node = Node::new(cfg, Arc::new(Users::default()), Mysql { store, work: mysql_engine::Work::new(Default::default()) });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(node.serve_listener(listener, None));
