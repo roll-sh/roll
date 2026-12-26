@@ -1,6 +1,10 @@
 //! What customers' queries are made of, at random: a shop's tables with NULLs and dangling
 //! references, joins of up to five of them, groups with HAVING, correlated subqueries, windows,
 //! MIN and MAX and ORDER BY … LIMIT that an index may answer. Every order is without ties.
+//!
+//! In half of the schemas the references are foreign keys, two of them of a table to itself, and
+//! triggers and cascades change other rows, also the one that is being changed. Constants round, or
+//! aren't a number or a date at all.
 
 use crate::generate::{Query, Rng};
 use std::fmt::Write;
@@ -41,24 +45,47 @@ const TABLES: &[Table] = &[
     Table {
         name: "prod",
         columns: &[("cat_id", Int, "INT"), ("name", Str, "VARCHAR(30)"), ("price", Dec, "DECIMAL(8,2)"), ("since", Date, "DATE")],
-        keys: &["cat_id", "name", "cat_id, price", "price", "since", "cat_id, since DESC"],
+        keys: &["cat_id", "name(3)", "cat_id, price", "price", "since", "cat_id, since DESC"],
     },
-    Table { name: "cat", columns: &[("name", Str, "VARCHAR(20) NOT NULL"), ("up", Int, "INT")], keys: &["name", "up", "up, name"] },
+    Table { name: "cat", columns: &[("name", Str, "VARCHAR(20) NOT NULL"), ("up", Int, "INT"), ("code", Int, "INT")], keys: &["name", "up", "up, name", "UNIQUE code"] },
 ];
 
 /// Which columns lead to which: child table, column, parent table.
 const EDGES: &[(usize, &str, usize)] = &[(1, "cust_id", 0), (2, "ord_id", 1), (2, "prod_id", 3), (3, "cat_id", 4), (0, "ref", 0), (4, "up", 4)];
 
+/// What changes more than the statement says. Where the references are foreign keys, the cascades of
+/// the last four reach the row that is being changed.
+const TRIGGERS: &[&str] = &[
+    "BEFORE UPDATE ON item FOR EACH ROW SET NEW.qty = COALESCE(OLD.qty, 0) + 1",
+    "BEFORE INSERT ON cust FOR EACH ROW SET NEW.credit = COALESCE(NEW.credit, 1.005)",
+    "AFTER INSERT ON item FOR EACH ROW UPDATE ord SET total = COALESCE(total, 0) + COALESCE(NEW.price, 0) WHERE id = NEW.ord_id",
+    "AFTER DELETE ON item FOR EACH ROW UPDATE ord SET state = 'back' WHERE id = OLD.ord_id",
+    "AFTER UPDATE ON prod FOR EACH ROW UPDATE item SET price = NEW.price WHERE prod_id = NEW.id AND NOT OLD.price <=> NEW.price",
+    "BEFORE UPDATE ON ord FOR EACH ROW DELETE FROM cust WHERE id = OLD.cust_id AND id % 3 = 0",
+    "BEFORE DELETE ON ord FOR EACH ROW DELETE FROM cust WHERE id = OLD.cust_id AND id % 3 = 1",
+    "BEFORE UPDATE ON prod FOR EACH ROW UPDATE cat SET id = id + 500 WHERE id = OLD.cat_id AND id < 500",
+    "BEFORE DELETE ON item FOR EACH ROW DELETE FROM prod WHERE id = OLD.prod_id AND id % 2 = 0",
+];
+
 pub struct World {
     pub setup: Vec<String>,
+    /// How many rows each table has at first.
+    rows: Vec<usize>,
+    /// The references are foreign keys.
+    linked: bool,
 }
 
-fn value(r: &mut Rng, table: usize, column: &str, kind: Kind, rows: &[usize]) -> String {
+/// A value for a column of the row `id`. References lead somewhere where they are foreign keys.
+fn value(r: &mut Rng, table: usize, id: usize, column: &str, kind: Kind, rows: &[usize], linked: bool) -> String {
     if let Some((_, _, parent)) = EDGES.iter().find(|(t, c, _)| *t == table && *c == column) {
-        // (Some lead nowhere.)
-        return (1 + r.below(rows[*parent] + 2)).to_string();
+        return match (linked, rows[*parent]) {
+            (true, 0) => "NULL".into(),
+            (true, n) => (1 + r.below(n)).to_string(),
+            (false, n) => (1 + r.below(n + 2)).to_string(),
+        };
     }
     match (kind, column) {
+        (Int, "code") => (id * 10).to_string(),
         (Int, _) => r.word("0|1|1|2|3|5|10|12"),
         (Dec, "off") => r.word("0|0|0.1|0.125|0.333|1"),
         (Dec, _) => r.word("0|1|9.99|9.99|10|19.95|100|0.01|-5.50|1234.56"),
@@ -71,38 +98,70 @@ fn value(r: &mut Rng, table: usize, column: &str, kind: Kind, rows: &[usize]) ->
     }
 }
 
+/// A row's values, the id first.
+fn row(r: &mut Rng, table: usize, id: usize, rows: &[usize], linked: bool) -> String {
+    let mut row = id.to_string();
+    for (name, kind, ty) in TABLES[table].columns {
+        let null = !ty.ends_with("NOT NULL") && r.pct(18);
+        let _ = write!(row, ", {}", if null { "NULL".into() } else { value(r, table, id, name, *kind, rows, linked) });
+    }
+    row
+}
+
 impl World {
     pub fn new(r: &mut Rng) -> World {
-        let rows: Vec<usize> = [25, 60, 120, 15, 6].iter().map(|most| if r.pct(6) { 0 } else { 1 + r.below(*most) }).collect();
+        let linked = r.pct(50);
+        let mut rows: Vec<usize> = [25, 60, 120, 15, 6].iter().map(|most| if r.pct(6) { 0 } else { 1 + r.below(*most) }).collect();
+        if linked && rows[1] == 0 {
+            rows[2] = 0;
+        }
         let collation = r.word("|||| COLLATE utf8mb4_general_ci| COLLATE utf8mb4_unicode_ci| COLLATE utf8mb4_bin");
-        let mut setup = Vec::new();
+        let mut setup = vec!["SET foreign_key_checks = 0".to_string()];
         for (n, t) in TABLES.iter().enumerate() {
             let mut parts = vec!["id INT NOT NULL PRIMARY KEY".to_string()];
             parts.extend(t.columns.iter().map(|(name, _, ty)| format!("{name} {ty}")));
-            parts.extend(t.keys.iter().filter(|_| r.pct(45)).map(|k| format!("KEY ({k})")).collect::<Vec<_>>());
+            for k in t.keys.iter().filter(|_| r.pct(45)) {
+                parts.push(k.strip_prefix("UNIQUE ").map_or_else(|| format!("KEY ({k})"), |k| format!("UNIQUE KEY ({k})")));
+            }
+            for (_, column, parent) in EDGES.iter().filter(|(child, _, _)| linked && *child == n) {
+                if r.pct(25) {
+                    continue;
+                }
+                let rule = |r: &mut Rng, on: &str| match r.below(4) {
+                    0 => String::new(),
+                    1 if *column != "ord_id" => format!(" ON {on} SET NULL"),
+                    2 => format!(" ON {on} RESTRICT"),
+                    _ => format!(" ON {on} CASCADE"),
+                };
+                let (delete, update) = (rule(r, "DELETE"), rule(r, "UPDATE"));
+                parts.push(format!("CONSTRAINT f_{column} FOREIGN KEY ({column}) REFERENCES {} (id){delete}{update}", TABLES[*parent].name));
+            }
             setup.push(format!("CREATE TABLE {} ({}){collation}", t.name, parts.join(", ")));
             for id in 1..=rows[n] {
-                let mut row = id.to_string();
-                for (name, kind, ty) in t.columns {
-                    let null = !ty.ends_with("NOT NULL") && r.pct(18);
-                    let _ = write!(row, ", {}", if null { "NULL".into() } else { value(r, n, name, *kind, &rows) });
-                }
-                setup.push(format!("INSERT INTO {} VALUES ({row})", t.name));
+                setup.push(format!("INSERT INTO {} VALUES ({})", t.name, row(r, n, id, &rows, linked)));
             }
         }
-        World { setup }
+        setup.push("SET foreign_key_checks = 1".into());
+        for (n, t) in TRIGGERS.iter().enumerate() {
+            if r.pct(if linked { 22 } else { 8 }) {
+                setup.push(format!("CREATE TRIGGER g{n} {t}"));
+            }
+        }
+        World { setup, rows, linked }
     }
 
     pub fn query(&self, r: &mut Rng) -> Query {
-        let mut g = Gen { r, from: Vec::new(), aliases: 0 };
-        match g.r.below(100) {
+        let mut g = Gen { r, world: self, from: Vec::new(), aliases: 0 };
+        if g.r.pct(if self.linked { 25 } else { 12 }) {
+            return g.write();
+        }
+        match g.r.below(93) {
             0..=29 => g.plain(),
             30..=49 => g.grouped(),
             50..=61 => g.ends(),
             62..=73 => g.windows(),
             74..=83 => g.derived(),
-            84..=92 => g.sets(),
-            _ => g.write(),
+            _ => g.sets(),
         }
     }
 }
@@ -124,6 +183,7 @@ pub fn bare(sql: &str) -> String {
 
 struct Gen<'a> {
     r: &'a mut Rng,
+    world: &'a World,
     /// The aliases in FROM, and their tables.
     from: Vec<(String, usize)>,
     aliases: usize,
@@ -141,6 +201,8 @@ impl Gen<'_> {
         let a = self.alias();
         let mut sql = format!("{} {a}", TABLES[first].name);
         self.from = vec![(a, first)];
+        // Once at most by columns of two types, also with an index: few of its values are different.
+        let mut mixed = self.r.pct(12);
         for _ in 1..1 + self.r.below(most) {
             let (old, table) = self.r.pick(&self.from).clone();
             let fit: Vec<_> = EDGES.iter().filter(|(c, _, p)| *c == table || *p == table).collect();
@@ -148,7 +210,13 @@ impl Gen<'_> {
             let new = self.alias();
             // (An edge from a table to itself goes either way.)
             let up = child == table && (parent != table || self.r.pct(50));
-            let (other, on) = if up { (parent, format!("{new}.id = {old}.{column}")) } else { (child, format!("{new}.{column} = {old}.id")) };
+            let (other, mut on) = if up { (parent, format!("{new}.id = {old}.{column}")) } else { (child, format!("{new}.{column} = {old}.id")) };
+            if mixed {
+                let (one, two) = *self.r.pick(&[(Dec, Int), (Int, Dec), (Date, Time), (Time, Date), (Str, Int), (Int, Str), (Dec, Str)]);
+                if let (Some((a, _)), Some((b, _))) = (self.column_of(other, &[one]), self.column_of(table, &[two])) {
+                    (on, mixed) = (format!("{new}.{a} = {old}.{b}"), false);
+                }
+            }
             let kind = self.r.word("JOIN|JOIN|JOIN|JOIN|LEFT JOIN|LEFT JOIN|LEFT JOIN|RIGHT JOIN");
             self.from.push((new.clone(), other));
             let more = if self.r.pct(20) { format!(" AND {}", self.simple(&new, other)) } else { String::new() };
@@ -177,14 +245,25 @@ impl Gen<'_> {
         (format!("{}.id", self.from[0].0), Int)
     }
 
+    /// A constant to compare a column with or to store in it. Some don't fit the column's type.
     fn literal(&mut self, kind: Kind) -> String {
-        match kind {
-            Int => self.r.word("1|2|3|5|10|0"),
-            Dec => self.r.word("9.99|10|0|100|19.95|5|1.5"),
-            Str => self.r.word("'Bob'|'ann'|'Rome'|'oslo'|'paid'|'new'|''|'M'"),
-            Date => self.r.word("'2024-01-01'|'2024-02-29'|DATE'2023-12-31'|'2024-03-01'"),
-            Time => self.r.word("'2024-01-01'|'2024-02-29 12:00:00'|TIMESTAMP'2024-01-15 10:20:30'|'2023-12-31 23:59:59'"),
-        }
+        let of = match (self.r.below(100), kind) {
+            (0..=3, Int) => "'2x'|'x'|''|NULL",
+            (0..=3, Dec) => "'abc'|'9.99x'|''|NULL",
+            (0..=3, Str) => "NULL|0|10",
+            (0..=3, Date | Time) => "'2024-02-30'|'garbage'|''|0|'0000-00-00'|'2024-13-01'|20240230|'2024-02-29x'|'2024-02-29 25:00:00'|NULL",
+            (4..=17, Int) => "1.5|2.5|'2.5'|0.5|1e0|'3'|99999999999|-1|'1 '|TRUE",
+            (4..=17, Dec) => "9.994|'9.994'|'9.995'|9.9949|'1.005'|0.1249|0.3334|1e1|'99999999'|'-99999999'|99999999999.5|x'61'|-5.505",
+            (4..=17, Str) => "'Bob '|'BOB'|x'426f62'",
+            (4..=17, Date) => "'2024-01-01 00:00:00.6'|'2023-12-31 23:59:59.6'|TIMESTAMP'2024-02-28 23:59:59.7'|20240101|20240229120000|'2024-1-1'|'24-02-29'|'2024-02-29 12:00'",
+            (4..=17, Time) => "'2024-02-28 23:59:59.6'|'2024-02-29 12:00:00.1234'|'2024-02-29 12:00:00.1226'|'2024-03-01 08:30:00.49999'|TIMESTAMP'2023-12-31 23:59:58.5'|'2024-01-01 00:00:00.0000001'|20240101000000.6|DATE'2024-02-29'|20240101",
+            (_, Int) => "1|2|3|5|10|0",
+            (_, Dec) => "9.99|10|0|100|19.95|5|1.5",
+            (_, Str) => "'Bob'|'ann'|'Rome'|'oslo'|'paid'|'new'|''|'M'",
+            (_, Date) => "'2024-01-01'|'2024-02-29'|DATE'2023-12-31'|'2024-03-01'",
+            (_, Time) => "'2024-01-01'|'2024-02-29 12:00:00'|TIMESTAMP'2024-01-15 10:20:30'|'2023-12-31 23:59:59'",
+        };
+        self.r.word(of)
     }
 
     /// A condition on one table's columns.
@@ -192,9 +271,10 @@ impl Gen<'_> {
         let (name, kind) = self.column_of(table, &[Int, Dec, Str, Date, Time]).unwrap();
         let c = format!("{alias}.{name}");
         match self.r.below(10) {
-            0..=3 => format!("{c} {} {}", self.r.word("=|=|<|>=|>|<=|<>"), self.literal(kind)),
-            4 => format!("{c} BETWEEN {} AND {}", self.literal(kind), self.literal(kind)),
-            5 => format!("{c} IN ({}, {}, {})", self.literal(kind), self.literal(kind), self.literal(kind)),
+            0..=3 => format!("{c} {} {}", self.r.word("=|=|<|>=|>|<=|<>|<=>"), self.literal(kind)),
+            4 => format!("{c} {}BETWEEN {} AND {}", self.r.word("|||NOT "), self.literal(kind), self.literal(kind)),
+            5 if self.r.pct(20) => format!("({c} = {} OR {c} IS NULL)", self.literal(kind)),
+            5 => format!("{c} {}IN ({}, {}, {})", self.r.word("|||NOT "), self.literal(kind), self.literal(kind), self.literal(kind)),
             6 => format!("{c} IS {}NULL", self.r.word("|NOT ")),
             7 if kind == Str => format!("{c} LIKE {}", self.r.word("'B%'|'%o%'|'a_%'|'%'")),
             7 if kind == Time => format!("{c} >= '2024-02-01' AND {c} < '2024-02-01' + INTERVAL 1 MONTH"),
@@ -453,24 +533,156 @@ impl Gen<'_> {
         Query { sql, fold: true, ordered: false, write: false }
     }
 
-    fn write(&mut self) -> Query {
+    /// A column to change and what to, without the column's table.
+    fn change(&mut self, table: usize, alias: &str) -> String {
+        let (c, kind) = self.column_of(table, &[Int, Dec, Str, Date, Time]).unwrap();
+        let world = self.world;
+        let to = match kind {
+            _ if EDGES.iter().any(|(t, e, _)| *t == table && *e == c) && self.r.pct(85) => value(self.r, table, 0, c, kind, &world.rows, world.linked),
+            Dec if c != "off" && self.r.pct(50) => format!("{alias}.{c} * 1.1"),
+            Int if self.r.pct(40) => format!("{alias}.{c} + 1"),
+            _ => self.literal(kind),
+        };
+        format!("{alias}.{c} = {to}")
+    }
+
+    /// `t (id, …)`, and a row for it: a new one, or one whose id or unique code is there already.
+    fn into(table: usize) -> String {
+        let t = &TABLES[table];
+        format!("{} (id, {})", t.name, t.columns.iter().map(|c| c.0).collect::<Vec<_>>().join(", "))
+    }
+
+    fn row(&mut self, table: usize) -> String {
+        let world = self.world;
+        let id = if self.r.pct(70) { 1 + self.r.below(world.rows[table] + 3) } else { 3000 + self.r.below(50) };
+        let row = row(self.r, table, id, &world.rows, world.linked);
+        match TABLES[table].name {
+            "cat" if self.r.pct(50) => format!("{}, {}", row.rsplit_once(", ").unwrap().0, 10 * (1 + self.r.below(8))),
+            _ => row,
+        }
+    }
+
+    /// One statement that changes rows. Its order is told where it can be: with foreign keys and
+    /// triggers it matters. Where it can't, the real server is asked twice (random.rs).
+    fn one_write(&mut self) -> String {
         let table = self.r.below(TABLES.len());
         let t = TABLES[table].name;
         self.from = vec![(t.to_string(), table)];
-        let sql = match self.r.below(5) {
-            0 | 1 => {
-                let (c, kind) = self.column_of(table, &[Int, Dec, Str, Date, Time]).unwrap();
-                let to = if kind == Dec && c != "off" { format!("{c} * 1.1") } else { self.literal(kind) };
-                format!("UPDATE {t} SET {c} = {to} WHERE {}", self.simple(t, table))
+        let limit = self.r.word("||| LIMIT 1| LIMIT 3");
+        match self.r.below(17) {
+            0..=2 => {
+                let mut sets = self.change(table, t);
+                if self.r.pct(40) {
+                    let _ = write!(sets, ", {}", self.change(table, t));
+                }
+                format!("UPDATE {}{t} SET {sets} WHERE {} ORDER BY id{limit}", self.r.word("||||IGNORE "), self.simple(t, table))
             }
-            2 => format!("DELETE FROM {t} WHERE {} AND {}", self.simple(t, table), self.simple(t, table)),
-            3 => {
+            3 | 4 => {
+                let more = if self.r.pct(50) { format!(" AND {}", self.simple(t, table)) } else { String::new() };
+                format!("DELETE {}FROM {t} WHERE {}{more} ORDER BY id{limit}", self.r.word("||||IGNORE "), self.simple(t, table))
+            }
+            5 => {
                 let (child, column, parent) = *self.r.pick(EDGES);
                 let filter = self.simple("p", parent);
-                format!("DELETE c FROM {} c JOIN {} p ON c.{column} = p.id WHERE {filter} AND c.id > 3", TABLES[child].name, TABLES[parent].name)
+                format!("DELETE {} FROM {} c JOIN {} p ON c.{column} = p.id WHERE {filter} AND c.id > 3", self.r.word("c|c|p|c, p"), TABLES[child].name, TABLES[parent].name)
             }
-            _ => format!("UPDATE {t} SET id = id + 1000 WHERE {} ORDER BY id DESC LIMIT 2", self.simple(t, table)),
+            6 | 7 => format!("UPDATE {t} SET id = id + 1000 WHERE {} ORDER BY id{}{limit}", self.simple(t, table), self.r.word("| DESC")),
+            // One table by two names, also one row by both.
+            8 | 9 => {
+                let to_itself = EDGES.iter().find(|(c, _, p)| *c == table && *p == table);
+                let on = match (self.r.below(5), to_itself) {
+                    (0..=1, Some((_, column, _))) => format!("b.id = a.{column}"),
+                    (2, _) => "b.id = a.id + 1".into(),
+                    _ => "a.id = b.id".into(),
+                };
+                let filter = self.simple("a", table);
+                if self.r.pct(35) {
+                    return format!("DELETE {} FROM {t} a JOIN {t} b ON {on} WHERE {filter}", self.r.word("a|b|a, b"));
+                }
+                let ids = if self.r.pct(12) { ", a.id = a.id + 1000" } else { "" };
+                format!("UPDATE {t} a JOIN {t} b ON {on} SET {}, {}{ids} WHERE {filter}", self.change(table, "a"), self.change(table, "b"))
+            }
+            // Whoever is referred to and who refers to it: the cascade changes a row of the statement's.
+            10 => {
+                let (child, column, parent) = *self.r.pick(EDGES);
+                let (change, filter) = (self.change(child, "c"), self.simple("p", parent));
+                format!("UPDATE {} p JOIN {} c ON c.{column} = p.id SET p.id = p.id + 1000, {change} WHERE {filter}", TABLES[parent].name, TABLES[child].name)
+            }
+            11 => format!("REPLACE INTO {} VALUES ({}), ({})", Self::into(table), self.row(table), self.row(table)),
+            // (Without INTO: random.rs joins INSERT INTO … VALUES that follow each other.)
+            12 | 13 => {
+                let c = self.column_of(table, &[Int, Dec, Str, Date, Time]).unwrap().0;
+                let update = if self.r.pct(12) { "id = id + 2000".into() } else if self.r.pct(50) { format!("{c} = VALUES({c})") } else { self.change(table, t) };
+                format!("INSERT {} VALUES ({}), ({}) ON DUPLICATE KEY UPDATE {update}", Self::into(table), self.row(table), self.row(table))
+            }
+            14 => self.copy(table),
+            _ => format!("UPDATE {t} SET {} WHERE {} ORDER BY id", self.change(table, t), self.condition()),
+        }
+    }
+
+    /// Some of a table's rows again, under other ids.
+    fn copy(&mut self, table: usize) -> String {
+        let columns: Vec<_> = TABLES[table].columns.iter().map(|c| if c.0 == "code" { "s.code + 1000".to_string() } else { format!("s.{}", c.0) }).collect();
+        format!("INSERT INTO {} SELECT s.id + 2000, {} FROM {} s WHERE {} ORDER BY s.id", Self::into(table), columns.join(", "), TABLES[table].name, self.simple("s", table))
+    }
+
+    fn write(&mut self) -> Query {
+        let table = self.r.below(TABLES.len());
+        let t = TABLES[table].name;
+        let sql = match self.r.below(20) {
+            0 => {
+                let (c, kind) = self.column_of(table, &[Dec, Time, Date, Str]).unwrap();
+                let key = self.r.pick(TABLES[table].keys).trim_start_matches("UNIQUE ");
+                let to = match kind {
+                    Dec => self.r.word("DECIMAL(9,1)|DECIMAL(14,4)|DOUBLE"),
+                    Str => self.r.word("VARCHAR(40)|TEXT|VARCHAR(40) COLLATE utf8mb4_bin"),
+                    _ => self.r.word("DATETIME|DATETIME(1)|DATETIME(6)|DATE"),
+                };
+                match self.r.below(4) {
+                    0 | 1 => format!("ALTER TABLE {t} ADD KEY ({key})"),
+                    2 => format!("ALTER TABLE {t} MODIFY {c} {to}"),
+                    _ => format!("ALTER TABLE {t} ENGINE = InnoDB"),
+                }
+            }
+            1 | 2 => self.first_read(table),
+            3 | 4 => {
+                let (one, two, three, end) = (self.one_write(), self.one_write(), self.one_write(), self.r.word("COMMIT|COMMIT|ROLLBACK"));
+                format!("BEGIN;\n{one};\nSAVEPOINT s;\n{two};\nROLLBACK TO s;\n{three};\nSELECT * FROM {t} ORDER BY id;\n{end}")
+            }
+            _ => self.one_write(),
         };
         Query { sql, fold: false, ordered: true, write: true }
+    }
+
+    /// A transaction that reads for the first time in one of many ways. Then another connection
+    /// (random.rs, `SECOND`) changes another table, and the transaction reads that one.
+    fn first_read(&mut self, table: usize) -> String {
+        let (t, other) = (TABLES[table].name, (table + 1 + self.r.below(TABLES.len() - 1)) % TABLES.len());
+        let u = TABLES[other].name;
+        let level = self.r.word("|||SET TRANSACTION ISOLATION LEVEL READ COMMITTED;\n|SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;\n");
+        let begin = self.r.word("BEGIN|BEGIN|BEGIN|START TRANSACTION WITH CONSISTENT SNAPSHOT");
+        let first = match self.r.below(9) {
+            0 | 1 => format!("SET @n = (SELECT COUNT(*) FROM {t} s WHERE {})", self.simple("s", table)),
+            2 => format!("SELECT MAX(id) INTO @n FROM {t}"),
+            3 | 4 => self.copy(table),
+            5 => format!("DO (SELECT COUNT(*) FROM {t})"),
+            6 => format!("UPDATE {t} SET {} WHERE id = (SELECT 1 + COUNT(*) FROM (SELECT 1 FROM {t} LIMIT 0) d)", self.change(table, t)),
+            7 => format!("SELECT COUNT(*) FROM {t}"),
+            _ => "SET @n = 1".into(),
+        };
+        let changed = match self.r.below(6) {
+            0 | 1 => format!("UPDATE {u} SET {} WHERE id <= 10 ORDER BY id", self.change(other, u)),
+            2 => format!("DELETE FROM {u} WHERE id <= 2 ORDER BY id"),
+            3 => {
+                let id = 4000 + self.r.below(900);
+                format!("INSERT {} VALUES ({})", Self::into(other), row(self.r, other, id, &self.world.rows, self.world.linked))
+            }
+            4 => format!("ALTER TABLE {u} ADD COLUMN z{} INT NOT NULL DEFAULT 7", self.r.below(100_000)),
+            _ => format!("ALTER TABLE {u} ENGINE = InnoDB"),
+        };
+        let read = format!("SELECT * FROM {u} ORDER BY id");
+        let own = if self.r.pct(40) { format!("UPDATE {u} SET {} WHERE id <= 12 ORDER BY id;\n{read};\n", self.change(other, u)) } else { String::new() };
+        let end = self.r.word("COMMIT|ROLLBACK");
+        format!("{level}{begin};\n{first};\n/*2*/ {changed};\n{read};\n{own}SELECT @n;\n{end}")
     }
 }
