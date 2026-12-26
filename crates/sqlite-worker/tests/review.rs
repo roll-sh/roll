@@ -1,92 +1,74 @@
-//! rv-worker's second review: each test says what should hold, and fails where it doesn't. (The first review's are in `bounds.rs`.)
+//! rv-worker's third look: each test says what should hold, and fails where it doesn't. (The earlier ones are in `bounds.rs`.)
 
 mod common;
 
 use sqlite_worker::*;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
-test_worker!(worker_main_with(probe));
+test_worker!();
 
-/// Code of a tenant's in the worker: it ends its request itself, and says what that cost.
-fn probe(_: &str) -> String {
-    let mut message = vec![6u8, 1, 2, 0, 1, 0, 0, 0];
-    for _ in 0..2 {
-        message.extend([0xff; 9]);
-        message.push(1);
-    }
-    let mut frame = (message.len() as u32).to_le_bytes().to_vec();
-    frame.extend(0u32.to_le_bytes());
-    frame.extend(message);
-    // (The first connection's socket is number 0.)
-    unsafe { libc::write(0, frame.as_ptr() as *const _, frame.len()) };
-    std::thread::sleep(Duration::from_millis(500));
-    String::new()
-}
+const BOUNDS: Bounds = Bounds { read_only: false, time_ms: 20_000, answer_bytes: 32 << 20, truncate: true };
 
-const BOUNDS: Bounds = Bounds { read_only: false, time_ms: 60_000, answer_bytes: 32 << 20, truncate: true };
-
-fn pool() -> Arc<Pool> {
+/// The fleet's 4 GB node, as rolld sizes it.
+fn small_node() -> Arc<Pool> {
     let mut cfg = Config::new(Program::test());
     cfg.warm = Duration::ZERO;
+    cfg.memory = Share { node: 316 << 20, owner: 158 << 20, database: 128 << 20 };
     Pool::new(cfg)
 }
 
-async fn run(c: &mut Conn, sql: &str) -> Result<Answer, Error> {
-    c.execute(Statement::new(sql, vec![]), BOUNDS).await
+async fn open(pool: &Arc<Pool>, owner: &str) -> Arc<Db> {
+    Db::open_of(pool, Who::new(owner, owner), common::database().await, |_| {}).unwrap()
 }
 
-/// A. A worker has the memory that `Limits` promise it. (Fails on Linux only: gVisor doesn't know RLIMIT_DATA, which the 36 stacks
-/// of 16 MB fill.)
-#[tokio::test(flavor = "multi_thread")]
-async fn a_worker_has_the_memory_it_is_promised() {
-    let db = Db::open(&pool(), common::database().await, |_| {}).unwrap();
-    let mut c = db.connect().await.unwrap();
-    let a = run(&mut c, "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 60) SELECT sum(length(b)) FROM (SELECT randomblob(1000000) AS b FROM s ORDER BY b)").await;
-    println!("memory: sorting 60 MB of 128: {:?}", a.as_ref().map(|a| a.rows.clone()));
-    assert!(a.is_ok());
+/// An answer of `rows` times 1 MB, as its client still reads it: its connection is given back.
+async fn answer(db: &Arc<Db>, rows: usize, time_ms: u64) -> Result<Answer, String> {
+    let mut c = db.connect().await.map_err(|e| e.to_string())?;
+    let sql = format!("WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < {rows}) SELECT zeroblob(750000) FROM s");
+    c.execute(Statement::new(sql, vec![]), Bounds { time_ms, ..BOUNDS }).await.map_err(|e| e.to_string())
 }
 
-/// B. Answers that are too many at once fail alone: a transaction beside them goes on.
+/// A. Two owners whose clients read slowly don't keep all the others from answers of 5 MB, nor of 1 MB.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_full_budget_costs_nobody_else_their_transaction() {
-    let db = Db::open(&pool(), common::database().await, |_| {}).unwrap();
-    let mut beside = db.connect().await.unwrap();
-    run(&mut beside, "CREATE TABLE t(n)").await.unwrap();
-    run(&mut beside, "BEGIN IMMEDIATE").await.unwrap();
-    run(&mut beside, "INSERT INTO t VALUES (1)").await.unwrap();
-    let mut all = tokio::task::JoinSet::new();
-    for _ in 0..16 {
-        let db = db.clone();
-        all.spawn(async move {
-            let mut c = db.connect().await.map_err(|e| e.to_string())?;
-            let a = run(&mut c, "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 7) SELECT zeroblob(3000000) FROM s").await;
-            a.map(|a| a.rows.len()).map_err(|e| e.to_string())
-        });
+async fn two_slow_readers_leave_room_for_other_answers() {
+    let pool = small_node();
+    let (x, y) = (open(&pool, "x").await, open(&pool, "y").await);
+    let held = (answer(&x, 28, 20_000).await.unwrap(), answer(&y, 28, 20_000).await.unwrap());
+    let z = open(&pool, "z").await;
+    let five = answer(&z, 5, 3000).await.map(|a| a.rows.len());
+    println!("answers: two owners hold 28 MB each; a third's of 5 MB: {five:?}");
+    // Others who want as much wait for it, and hold what is smaller meanwhile.
+    let mut others = tokio::task::JoinSet::new();
+    for i in 0..10 {
+        let db = open(&pool, &format!("o{i}")).await;
+        others.spawn(async move { answer(&db, 5, 12_000).await.map(|_| ()) });
     }
-    let mut said = std::collections::BTreeMap::<String, usize>::new();
-    while let Some(r) = all.join_next().await {
-        *said.entry(format!("{:?}", r.unwrap())).or_default() += 1;
-    }
-    println!("budget: 16 answers of 28 MB at once: {said:?}");
-    let end = run(&mut beside, "COMMIT").await.map(|_| ()).map_err(|e| e.to_string());
-    println!("budget: the transaction beside them: {end:?}");
-    assert!(end.is_ok());
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let one = answer(&z, 1, 3000).await.map(|a| a.rows.len());
+    println!("answers: with ten more owners waiting for 5 MB, one of 1 MB: {one:?}");
+    let small = z.connect().await.unwrap().execute(Statement::new("SELECT 1", vec![]), BOUNDS).await.map(|a| a.rows.len());
+    println!("answers: and SELECT 1: {small:?}");
+    others.abort_all();
+    drop(held);
+    assert!(five.is_ok() && one.is_ok() && small.is_ok());
 }
 
-/// C. What a worker says a request cost is bounded by what it can have done.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_worker_cannot_write_its_own_bill() {
-    let billed = Arc::new(AtomicU64::new(0));
-    let sum = billed.clone();
-    let db = Db::open(&pool(), common::database().await, move |u| {
-        sum.fetch_max(u.rows_read, Relaxed);
-    })
-    .unwrap();
-    let mut c = db.connect().await.unwrap();
-    let r = run(&mut c, "SELECT roll_probe('')").await.map(|_| ()).map_err(|e| e.to_string());
-    let billed = billed.load(Relaxed);
-    println!("bill: {r:?}; {billed} rows read, which sqlite-control counts as {}", billed as i64);
-    assert!(billed < 1 << 40);
+/// B. What one owner leaves of a 4 GB node for what others send. (Known: 16 MB isn't.)
+#[tokio::test]
+async fn what_one_owner_leaves_for_requests() {
+    let pool = small_node();
+    let mut held = vec![];
+    let mut size = 64 << 20;
+    while size >= 4 << 10 {
+        match pool.memory().take(&Who::new("x", "x"), size) {
+            Ok(h) => held.push(h),
+            Err(_) => size /= 2,
+        }
+    }
+    println!("requests: one owner holds {} MB", pool.memory().held() >> 20);
+    for mb in [32, 16, 8, 4, 2, 1] {
+        println!("requests: another's of {mb} MB: {:?}", pool.memory().take(&Who::new("y", "y"), mb << 20).map(|_| ()));
+    }
+    assert!(pool.memory().take(&Who::new("y", "y"), 1 << 20).is_ok());
 }
