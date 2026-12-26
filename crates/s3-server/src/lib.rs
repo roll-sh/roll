@@ -84,6 +84,12 @@ pub fn validate_identity_policy(doc: &str, max: usize) -> Result<String, String>
     serde_json::from_str::<serde_json::Value>(doc).map(|v| v.to_string()).map_err(|e| e.to_string())
 }
 
+/// [`validate_identity_policy`] for one about to be saved: roll must be able to decide all of it, too
+/// (a stored one is read as it is, and a session's is only ever as wide as what roll can decide).
+pub fn check_new_identity_policy(doc: &str, max: usize) -> Result<(), String> {
+    policy::Policy::parse_identity(doc.as_bytes(), max).and_then(|p| p.decidable_identity()).map_err(|e| e.message)
+}
+
 /// Check a bucket policy for `bucket` as PutBucketPolicy does. `Ok`: whether it's public (grants
 /// anonymous access); `Err` says what's wrong (`MalformedPolicy`'s message).
 pub fn validate_bucket_policy(doc: &str, bucket: &str) -> Result<bool, String> {

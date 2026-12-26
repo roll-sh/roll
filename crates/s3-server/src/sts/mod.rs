@@ -522,7 +522,7 @@ async fn get_federation_token(ctx: &Ctx, store: &Store, k: &AccessKey, id: &Iden
     let name = p.required("Name", "name")?;
     validate_federated_name(name)?;
     let acct = id.account.id.clone();
-    let cond = StsCond { ctx, id: Some(id), p, extra: Vec::new() };
+    let cond = StsCond { ctx, id: Some(id), p, extra: vec![("aws:resourceaccount".to_string(), acct.clone())] };
     if !id.verdict("sts:GetFederationToken", &format!("arn:aws:sts::{acct}:federated-user/{name}"), &cond, id.kind == Kind::Key).allowed() {
         return Err(access_denied(format!("User: {} is not authorized to perform: sts:GetFederationToken on resource: arn:aws:sts::{acct}:federated-user/{name}", id.caller_arn)));
     }
@@ -620,7 +620,7 @@ struct StsCond<'a> {
     id: Option<&'a Identity>,
     p: &'a Params,
     /// More keys (lowercase; a key may repeat for more values): web identity claims, SAML
-    /// attributes, MFA presented with the call.
+    /// attributes, MFA presented with the call, the account of what it's about.
     extra: Vec<(String, String)>,
 }
 
@@ -699,7 +699,7 @@ async fn assume_role(ctx: &Ctx, store: &Store, k: &AccessKey, id: &Identity, p: 
         Some((serial, code)) => Some(caller_mfa(store, id, serial, code).await?),
         None => id.session.as_ref().and_then(|s| s.mfa_at),
     };
-    let mut extra = Vec::new();
+    let mut extra = vec![("aws:resourceaccount".to_string(), role.account.clone())];
     if mfa_at.is_some() {
         extra.push(("aws:multifactorauthpresent".to_string(), "true".to_string()));
         extra.push(("aws:multifactorauthage".to_string(), ((store.now() - mfa_at.unwrap_or_default()).max(0) / 1000).to_string()));
@@ -831,6 +831,7 @@ async fn assume_role_with_web_identity(ctx: &Ctx, store: &Store, p: &Params) -> 
             (format!("{}:sub", pname.to_ascii_lowercase()), v.subject.clone()),
             (format!("{}:aud", pname.to_ascii_lowercase()), v.audience.clone()),
             ("aws:federatedprovider".to_string(), provider_arn),
+            ("aws:resourceaccount".to_string(), role.account.clone()),
         ];
         let cond = StsCond { ctx, id: None, p, extra };
         if trusted(store, &role, &who, None, "sts:AssumeRoleWithWebIdentity", &cond)?.is_none() {

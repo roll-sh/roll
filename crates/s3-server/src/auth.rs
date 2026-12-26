@@ -114,6 +114,9 @@ pub(crate) fn authenticate(ctx: &Ctx) -> Result<Option<Auth>, S3Error> {
     })?;
     Ok(match (verified, found) {
         (Some((scheme, verified)), Some(key)) => {
+            if key.id == crate::cdn::CDN_KEY_ID {
+                crate::cdn::check_key(ctx, scheme)?;
+            }
             // `Authorization` goes first (`s3_proto::auth::scheme`): with one, the query signs nothing.
             let signature = if ctx.headers.contains_key("authorization") {
                 Signature::new("REST-HEADER", scheme, None, ctx.now_s())

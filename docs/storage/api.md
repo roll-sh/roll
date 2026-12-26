@@ -376,8 +376,9 @@ are served from the edge at `<CDN>/storage/v1/...`:
   there and never reaches roll. The origin checks it again. Upload URLs have another key, which
   the Worker never gets.
 - **Keep the Worker's secrets like passwords.** Whoever has `ROLL_CDN_JWT_SECRET` can open any file
-  of every bucket, private ones and those without the CDN too. roll can't change them yet. Changing
-  that one will end every signed download URL there is.
+  of every bucket, private ones and those without the CDN too, and whoever has
+  `ROLL_CDN_PRESIGN_SECRET` any file of the buckets with the CDN on. roll can't change either one
+  yet. Changing the first will end every signed download URL there is.
 - **The origin** is this API, reached with `X-Roll-CDN-Auth` (the shared secret, or 403). Such a
   request is anonymous or token-only (an `apikey` or `Authorization` is dropped, so a copy never
   depends on who first asked), only for the routes above, only for buckets with the CDN on; its
