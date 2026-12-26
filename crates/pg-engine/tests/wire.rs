@@ -2206,6 +2206,7 @@ fn server_ends_a_session_with_input_unread() {
         c.send(b'Q', b"SELECT pg_sleep(5)\0");
         std::thread::sleep(Duration::from_millis(50));
         // (Sent while the server runs the sleep: still in its socket when the session ends.)
+        let asked = Instant::now();
         c.send(b'Q', b"SELECT 2\0");
         if set.is_empty() {
             assert_eq!(admin.query(&format!("SELECT pg_terminate_backend({})", c.key.0)), ["T pg_terminate_backend:16/-1", "D t", "C SELECT 1"]);
@@ -2215,8 +2216,9 @@ fn server_ends_a_session_with_input_unread() {
         // writes for `CLOSE_WAIT`, 500 ms from its FIN; this slept 450 ms from before the
         // session's end, and a loaded machine's sleep ran over the 50 ms left: the second
         // write failed with "Broken pipe" in a full suite, 2026-12-20.)
-        assert!(c.end_sent(Duration::from_secs(30)), "{end}: the server never ended the connection");
-        let fin = Instant::now();
+        // (The FIN's time is the earliest it can have come, not when this thread got to see it:
+        // starved, it wrote 83 µs after it saw a FIN that was over 500 ms old, 2026-12-26.)
+        let fin = c.end_sent(asked, Duration::from_secs(30)).unwrap_or_else(|| panic!("{end}: the server never ended the connection"));
         // (A RowDescription may come first: PostgreSQL sends it as the statement starts.)
         let (wrote, got) = c.finish();
         assert_eq!(got.last(), Some(&format!("E FATAL {end}")), "{end}: {got:?} (writes: {wrote:?})");
