@@ -1,0 +1,334 @@
+> create function tries(q text) returns text language plpgsql as $$ declare r text; begin execute q into r; return coalesce(r, 'null'); exception when others then return regexp_replace(sqlstate || ' ' || sqlerrm, '\m136\d\d\M', '(plpgsql)', 'g'); end $$
+-- CREATE FUNCTION
+
+> select f || '(' || a || ')', tries(format('select %s(%L::cstring[])', f, a)) from unnest(array['bpchartypmodin','varchartypmodin','bittypmodin','varbittypmodin','timetypmodin','timetztypmodin','timestamptypmodin','timestamptztypmodin','numerictypmodin','intervaltypmodin']) f, unnest(array['{10}','{0}','{-1}','{7}','{99999999}','{1,2}','{10,2}','{1001,2}','{10,-1200}','{a}','{}','{NULL}','{{1},{2}}','{4,3}','{32767}','{32767,2}','{1.5}']) a order by f collate "C", a collate "C"
+WARNING 22023: TIMESTAMP(10) precision reduced to maximum allowed, 6
+CONTEXT: SQL statement "select timestamptypmodin('{10}'::cstring[])"
+CONTEXT: PL/pgSQL function tries(text) line 1 at EXECUTE
+WARNING 22023: TIMESTAMP(32767) precision reduced to maximum allowed, 6
+CONTEXT: SQL statement "select timestamptypmodin('{32767}'::cstring[])"
+CONTEXT: PL/pgSQL function tries(text) line 1 at EXECUTE
+WARNING 22023: TIMESTAMP(7) precision reduced to maximum allowed, 6
+CONTEXT: SQL statement "select timestamptypmodin('{7}'::cstring[])"
+CONTEXT: PL/pgSQL function tries(text) line 1 at EXECUTE
+WARNING 22023: TIMESTAMP(99999999) precision reduced to maximum allowed, 6
+CONTEXT: SQL statement "select timestamptypmodin('{99999999}'::cstring[])"
+CONTEXT: PL/pgSQL function tries(text) line 1 at EXECUTE
+WARNING 22023: TIMESTAMP(10) WITH TIME ZONE precision reduced to maximum allowed, 6
+CONTEXT: SQL statement "select timestamptztypmodin('{10}'::cstring[])"
+CONTEXT: PL/pgSQL function tries(text) line 1 at EXECUTE
+WARNING 22023: TIMESTAMP(32767) WITH TIME ZONE precision reduced to maximum allowed, 6
+CONTEXT: SQL statement "select timestamptztypmodin('{32767}'::cstring[])"
+CONTEXT: PL/pgSQL function tries(text) line 1 at EXECUTE
+WARNING 22023: TIMESTAMP(7) WITH TIME ZONE precision reduced to maximum allowed, 6
+CONTEXT: SQL statement "select timestamptztypmodin('{7}'::cstring[])"
+CONTEXT: PL/pgSQL function tries(text) line 1 at EXECUTE
+WARNING 22023: TIMESTAMP(99999999) WITH TIME ZONE precision reduced to maximum allowed, 6
+CONTEXT: SQL statement "select timestamptztypmodin('{99999999}'::cstring[])"
+CONTEXT: PL/pgSQL function tries(text) line 1 at EXECUTE
+WARNING 22023: TIME(10) precision reduced to maximum allowed, 6
+CONTEXT: SQL statement "select timetypmodin('{10}'::cstring[])"
+CONTEXT: PL/pgSQL function tries(text) line 1 at EXECUTE
+WARNING 22023: TIME(32767) precision reduced to maximum allowed, 6
+CONTEXT: SQL statement "select timetypmodin('{32767}'::cstring[])"
+CONTEXT: PL/pgSQL function tries(text) line 1 at EXECUTE
+WARNING 22023: TIME(7) precision reduced to maximum allowed, 6
+CONTEXT: SQL statement "select timetypmodin('{7}'::cstring[])"
+CONTEXT: PL/pgSQL function tries(text) line 1 at EXECUTE
+WARNING 22023: TIME(99999999) precision reduced to maximum allowed, 6
+CONTEXT: SQL statement "select timetypmodin('{99999999}'::cstring[])"
+CONTEXT: PL/pgSQL function tries(text) line 1 at EXECUTE
+WARNING 22023: TIME(10) WITH TIME ZONE precision reduced to maximum allowed, 6
+CONTEXT: SQL statement "select timetztypmodin('{10}'::cstring[])"
+CONTEXT: PL/pgSQL function tries(text) line 1 at EXECUTE
+WARNING 22023: TIME(32767) WITH TIME ZONE precision reduced to maximum allowed, 6
+CONTEXT: SQL statement "select timetztypmodin('{32767}'::cstring[])"
+CONTEXT: PL/pgSQL function tries(text) line 1 at EXECUTE
+WARNING 22023: TIME(7) WITH TIME ZONE precision reduced to maximum allowed, 6
+CONTEXT: SQL statement "select timetztypmodin('{7}'::cstring[])"
+CONTEXT: PL/pgSQL function tries(text) line 1 at EXECUTE
+WARNING 22023: TIME(99999999) WITH TIME ZONE precision reduced to maximum allowed, 6
+CONTEXT: SQL statement "select timetztypmodin('{99999999}'::cstring[])"
+CONTEXT: PL/pgSQL function tries(text) line 1 at EXECUTE
+?column?:text | tries:text
+bittypmodin({-1}) | 22023 length for type bit must be at least 1
+bittypmodin({0}) | 22023 length for type bit must be at least 1
+bittypmodin({1,2}) | 22023 invalid type modifier
+bittypmodin({1.5}) | 22P02 invalid input syntax for type integer: "1.5"
+bittypmodin({10,-1200}) | 22023 invalid type modifier
+bittypmodin({10,2}) | 22023 invalid type modifier
+bittypmodin({1001,2}) | 22023 invalid type modifier
+bittypmodin({10}) | 10
+bittypmodin({32767,2}) | 22023 invalid type modifier
+bittypmodin({32767}) | 32767
+bittypmodin({4,3}) | 22023 invalid type modifier
+bittypmodin({7}) | 7
+bittypmodin({99999999}) | 22023 length for type bit cannot exceed 83886080
+bittypmodin({NULL}) | 22004 typmod array must not contain nulls
+bittypmodin({a}) | 22P02 invalid input syntax for type integer: "a"
+bittypmodin({{1},{2}}) | 2202E typmod array must be one-dimensional
+bittypmodin({}) | 2202E typmod array must be one-dimensional
+bpchartypmodin({-1}) | 22023 length for type char must be at least 1
+bpchartypmodin({0}) | 22023 length for type char must be at least 1
+bpchartypmodin({1,2}) | 22023 invalid type modifier
+bpchartypmodin({1.5}) | 22P02 invalid input syntax for type integer: "1.5"
+bpchartypmodin({10,-1200}) | 22023 invalid type modifier
+bpchartypmodin({10,2}) | 22023 invalid type modifier
+bpchartypmodin({1001,2}) | 22023 invalid type modifier
+bpchartypmodin({10}) | 14
+bpchartypmodin({32767,2}) | 22023 invalid type modifier
+bpchartypmodin({32767}) | 32771
+bpchartypmodin({4,3}) | 22023 invalid type modifier
+bpchartypmodin({7}) | 11
+bpchartypmodin({99999999}) | 22023 length for type char cannot exceed 10485760
+bpchartypmodin({NULL}) | 22004 typmod array must not contain nulls
+bpchartypmodin({a}) | 22P02 invalid input syntax for type integer: "a"
+bpchartypmodin({{1},{2}}) | 2202E typmod array must be one-dimensional
+bpchartypmodin({}) | 2202E typmod array must be one-dimensional
+intervaltypmodin({-1}) | 22023 invalid INTERVAL type modifier
+intervaltypmodin({0}) | 22023 invalid INTERVAL type modifier
+intervaltypmodin({1,2}) | 22023 invalid INTERVAL type modifier
+intervaltypmodin({1.5}) | 22P02 invalid input syntax for type integer: "1.5"
+intervaltypmodin({10,-1200}) | 22023 invalid INTERVAL type modifier
+intervaltypmodin({10,2}) | 22023 invalid INTERVAL type modifier
+intervaltypmodin({1001,2}) | 22023 invalid INTERVAL type modifier
+intervaltypmodin({10}) | 22023 invalid INTERVAL type modifier
+intervaltypmodin({32767,2}) | 2147418114
+intervaltypmodin({32767}) | -1
+intervaltypmodin({4,3}) | 262147
+intervaltypmodin({7}) | 22023 invalid INTERVAL type modifier
+intervaltypmodin({99999999}) | 22023 invalid INTERVAL type modifier
+intervaltypmodin({NULL}) | 22004 typmod array must not contain nulls
+intervaltypmodin({a}) | 22P02 invalid input syntax for type integer: "a"
+intervaltypmodin({{1},{2}}) | 2202E typmod array must be one-dimensional
+intervaltypmodin({}) | 2202E typmod array must be one-dimensional
+numerictypmodin({-1}) | 22023 NUMERIC precision -1 must be between 1 and 1000
+numerictypmodin({0}) | 22023 NUMERIC precision 0 must be between 1 and 1000
+numerictypmodin({1,2}) | 65542
+numerictypmodin({1.5}) | 22P02 invalid input syntax for type integer: "1.5"
+numerictypmodin({10,-1200}) | 22023 NUMERIC scale -1200 must be between -1000 and 1000
+numerictypmodin({10,2}) | 655366
+numerictypmodin({1001,2}) | 22023 NUMERIC precision 1001 must be between 1 and 1000
+numerictypmodin({10}) | 655364
+numerictypmodin({32767,2}) | 22023 NUMERIC precision 32767 must be between 1 and 1000
+numerictypmodin({32767}) | 22023 NUMERIC precision 32767 must be between 1 and 1000
+numerictypmodin({4,3}) | 262151
+numerictypmodin({7}) | 458756
+numerictypmodin({99999999}) | 22023 NUMERIC precision 99999999 must be between 1 and 1000
+numerictypmodin({NULL}) | 22004 typmod array must not contain nulls
+numerictypmodin({a}) | 22P02 invalid input syntax for type integer: "a"
+numerictypmodin({{1},{2}}) | 2202E typmod array must be one-dimensional
+numerictypmodin({}) | 2202E typmod array must be one-dimensional
+timestamptypmodin({-1}) | 22023 TIMESTAMP(-1) precision must not be negative
+timestamptypmodin({0}) | 0
+timestamptypmodin({1,2}) | 22023 invalid type modifier
+timestamptypmodin({1.5}) | 22P02 invalid input syntax for type integer: "1.5"
+timestamptypmodin({10,-1200}) | 22023 invalid type modifier
+timestamptypmodin({10,2}) | 22023 invalid type modifier
+timestamptypmodin({1001,2}) | 22023 invalid type modifier
+timestamptypmodin({10}) | 6
+timestamptypmodin({32767,2}) | 22023 invalid type modifier
+timestamptypmodin({32767}) | 6
+timestamptypmodin({4,3}) | 22023 invalid type modifier
+timestamptypmodin({7}) | 6
+timestamptypmodin({99999999}) | 6
+timestamptypmodin({NULL}) | 22004 typmod array must not contain nulls
+timestamptypmodin({a}) | 22P02 invalid input syntax for type integer: "a"
+timestamptypmodin({{1},{2}}) | 2202E typmod array must be one-dimensional
+timestamptypmodin({}) | 2202E typmod array must be one-dimensional
+timestamptztypmodin({-1}) | 22023 TIMESTAMP(-1) WITH TIME ZONE precision must not be negative
+timestamptztypmodin({0}) | 0
+timestamptztypmodin({1,2}) | 22023 invalid type modifier
+timestamptztypmodin({1.5}) | 22P02 invalid input syntax for type integer: "1.5"
+timestamptztypmodin({10,-1200}) | 22023 invalid type modifier
+timestamptztypmodin({10,2}) | 22023 invalid type modifier
+timestamptztypmodin({1001,2}) | 22023 invalid type modifier
+timestamptztypmodin({10}) | 6
+timestamptztypmodin({32767,2}) | 22023 invalid type modifier
+timestamptztypmodin({32767}) | 6
+timestamptztypmodin({4,3}) | 22023 invalid type modifier
+timestamptztypmodin({7}) | 6
+timestamptztypmodin({99999999}) | 6
+timestamptztypmodin({NULL}) | 22004 typmod array must not contain nulls
+timestamptztypmodin({a}) | 22P02 invalid input syntax for type integer: "a"
+timestamptztypmodin({{1},{2}}) | 2202E typmod array must be one-dimensional
+timestamptztypmodin({}) | 2202E typmod array must be one-dimensional
+timetypmodin({-1}) | 22023 TIME(-1) precision must not be negative
+timetypmodin({0}) | 0
+timetypmodin({1,2}) | 22023 invalid type modifier
+timetypmodin({1.5}) | 22P02 invalid input syntax for type integer: "1.5"
+timetypmodin({10,-1200}) | 22023 invalid type modifier
+timetypmodin({10,2}) | 22023 invalid type modifier
+timetypmodin({1001,2}) | 22023 invalid type modifier
+timetypmodin({10}) | 6
+timetypmodin({32767,2}) | 22023 invalid type modifier
+timetypmodin({32767}) | 6
+timetypmodin({4,3}) | 22023 invalid type modifier
+timetypmodin({7}) | 6
+timetypmodin({99999999}) | 6
+timetypmodin({NULL}) | 22004 typmod array must not contain nulls
+timetypmodin({a}) | 22P02 invalid input syntax for type integer: "a"
+timetypmodin({{1},{2}}) | 2202E typmod array must be one-dimensional
+timetypmodin({}) | 2202E typmod array must be one-dimensional
+timetztypmodin({-1}) | 22023 TIME(-1) WITH TIME ZONE precision must not be negative
+timetztypmodin({0}) | 0
+timetztypmodin({1,2}) | 22023 invalid type modifier
+timetztypmodin({1.5}) | 22P02 invalid input syntax for type integer: "1.5"
+timetztypmodin({10,-1200}) | 22023 invalid type modifier
+timetztypmodin({10,2}) | 22023 invalid type modifier
+timetztypmodin({1001,2}) | 22023 invalid type modifier
+timetztypmodin({10}) | 6
+timetztypmodin({32767,2}) | 22023 invalid type modifier
+timetztypmodin({32767}) | 6
+timetztypmodin({4,3}) | 22023 invalid type modifier
+timetztypmodin({7}) | 6
+timetztypmodin({99999999}) | 6
+timetztypmodin({NULL}) | 22004 typmod array must not contain nulls
+timetztypmodin({a}) | 22P02 invalid input syntax for type integer: "a"
+timetztypmodin({{1},{2}}) | 2202E typmod array must be one-dimensional
+timetztypmodin({}) | 2202E typmod array must be one-dimensional
+varbittypmodin({-1}) | 22023 length for type varbit must be at least 1
+varbittypmodin({0}) | 22023 length for type varbit must be at least 1
+varbittypmodin({1,2}) | 22023 invalid type modifier
+varbittypmodin({1.5}) | 22P02 invalid input syntax for type integer: "1.5"
+varbittypmodin({10,-1200}) | 22023 invalid type modifier
+varbittypmodin({10,2}) | 22023 invalid type modifier
+varbittypmodin({1001,2}) | 22023 invalid type modifier
+varbittypmodin({10}) | 10
+varbittypmodin({32767,2}) | 22023 invalid type modifier
+varbittypmodin({32767}) | 32767
+varbittypmodin({4,3}) | 22023 invalid type modifier
+varbittypmodin({7}) | 7
+varbittypmodin({99999999}) | 22023 length for type varbit cannot exceed 83886080
+varbittypmodin({NULL}) | 22004 typmod array must not contain nulls
+varbittypmodin({a}) | 22P02 invalid input syntax for type integer: "a"
+varbittypmodin({{1},{2}}) | 2202E typmod array must be one-dimensional
+varbittypmodin({}) | 2202E typmod array must be one-dimensional
+varchartypmodin({-1}) | 22023 length for type varchar must be at least 1
+varchartypmodin({0}) | 22023 length for type varchar must be at least 1
+varchartypmodin({1,2}) | 22023 invalid type modifier
+varchartypmodin({1.5}) | 22P02 invalid input syntax for type integer: "1.5"
+varchartypmodin({10,-1200}) | 22023 invalid type modifier
+varchartypmodin({10,2}) | 22023 invalid type modifier
+varchartypmodin({1001,2}) | 22023 invalid type modifier
+varchartypmodin({10}) | 14
+varchartypmodin({32767,2}) | 22023 invalid type modifier
+varchartypmodin({32767}) | 32771
+varchartypmodin({4,3}) | 22023 invalid type modifier
+varchartypmodin({7}) | 11
+varchartypmodin({99999999}) | 22023 length for type varchar cannot exceed 10485760
+varchartypmodin({NULL}) | 22004 typmod array must not contain nulls
+varchartypmodin({a}) | 22P02 invalid input syntax for type integer: "a"
+varchartypmodin({{1},{2}}) | 2202E typmod array must be one-dimensional
+varchartypmodin({}) | 2202E typmod array must be one-dimensional
+-- SELECT 170
+
+> create function sq() returns int language sql as 'select 1'
+-- CREATE FUNCTION
+
+> create function pl() returns int language plpgsql as 'begin return 1; end'
+-- CREATE FUNCTION
+
+> set check_function_bodies = off
+-- SET
+
+> create function bad() returns int language plpgsql as 'begin return 1; en'
+-- CREATE FUNCTION
+
+> create function badsql() returns int language sql as 'select nosuch'
+-- CREATE FUNCTION
+
+> reset check_function_bodies
+-- RESET
+
+> create aggregate ag (int) (sfunc = int4pl, stype = int)
+-- CREATE AGGREGATE
+
+> create role a370_nob
+-- CREATE ROLE
+
+> create schema hid
+-- CREATE SCHEMA
+
+> create function hid.f() returns int language plpgsql as 'begin return 1; end'
+-- CREATE FUNCTION
+
+> select tries('select plpgsql_validator(''' || f || '''::regproc::oid)'), tries('select fmgr_sql_validator(''' || f || '''::regproc::oid)'), tries('select fmgr_internal_validator(''' || f || '''::regproc::oid)'), tries('select fmgr_c_validator(''' || f || '''::regproc::oid)'), f from unnest(array['sq','pl','bad','badsql','ag','now','int4pl','hid.f']) f
+tries:text | tries:text | tries:text | tries:text | f:text
+ | 42501 language validation function 2248 called for language (plpgsql) instead of (plpgsql) | 42501 language validation function 2246 called for language (plpgsql) instead of (plpgsql) | 42501 language validation function 2247 called for language (plpgsql) instead of (plpgsql) | hid.f
+ | 42501 language validation function 2248 called for language (plpgsql) instead of (plpgsql) | 42501 language validation function 2246 called for language (plpgsql) instead of (plpgsql) | 42501 language validation function 2247 called for language (plpgsql) instead of (plpgsql) | pl
+42501 language validation function (plpgsql) called for language 12 instead of 2246 | 42501 language validation function 2248 called for language 12 instead of 2246 |  | 42501 language validation function 2247 called for language 12 instead of 2246 | int4pl
+42501 language validation function (plpgsql) called for language 12 instead of 2246 | 42501 language validation function 2248 called for language 12 instead of 2246 |  | 42501 language validation function 2247 called for language 12 instead of 2246 | now
+42501 language validation function (plpgsql) called for language 12 instead of 2246 | 42501 language validation function 2248 called for language 12 instead of 2246 | 42883 there is no built-in function named "aggregate_dummy" | 42501 language validation function 2247 called for language 12 instead of 2246 | ag
+42501 language validation function (plpgsql) called for language 14 instead of 2248 |  | 42501 language validation function 2246 called for language 14 instead of 2248 | 42501 language validation function 2247 called for language 14 instead of 2248 | sq
+42501 language validation function (plpgsql) called for language 14 instead of 2248 | 42703 column "nosuch" does not exist | 42501 language validation function 2246 called for language 14 instead of 2248 | 42501 language validation function 2247 called for language 14 instead of 2248 | badsql
+42601 unexpected end of function definition at end of input | 42501 language validation function 2248 called for language (plpgsql) instead of (plpgsql) | 42501 language validation function 2246 called for language (plpgsql) instead of (plpgsql) | 42501 language validation function 2247 called for language (plpgsql) instead of (plpgsql) | bad
+-- SELECT 8
+
+> select tries('select plpgsql_validator(0)'), tries('select fmgr_sql_validator(99999)'), tries('select plpgsql_validator(null)')
+tries:text | tries:text | tries:text
+42883 function with OID 0 does not exist | 42883 function with OID 99999 does not exist | null
+-- SELECT 1
+
+> set role a370_nob
+-- SET
+
+> select tries('select plpgsql_validator(' || oid || ')') from pg_proc where proname = 'f' and pronamespace = (select oid from pg_namespace where nspname = 'hid')
+tries:text
+
+-- SELECT 1
+
+> select tries('select plpgsql_validator(''pl''::regproc)')
+tries:text
+
+-- SELECT 1
+
+> reset role
+-- RESET
+
+> select varchartypmodin('{10}'), numerictypmodin('{10,2}'), timetypmodin('{9}'), numerictypmodin('{1,2,3}')
+WARNING 22023: TIME(9) precision reduced to maximum allowed, 6
+ERROR 22023: invalid NUMERIC type modifier
+
+> select varchartypmodin(null)
+varchartypmodin:int4
+NULL
+-- SELECT 1
+
+> select proname, proargtypes::regtype[]::text, prorettype::regtype, proisstrict, provolatile, proparallel from pg_proc where proname in ('plpgsql_validator','fmgr_sql_validator','fmgr_internal_validator','fmgr_c_validator','pg_nextoid','pg_extension_config_dump','varchartypmodin','intervaltypmodin') order by 1
+proname:name | proargtypes:text | prorettype:regtype | proisstrict:bool | provolatile:char | proparallel:char
+fmgr_c_validator | [0:0]={oid} | void | t | s | s
+fmgr_internal_validator | [0:0]={oid} | void | t | s | s
+fmgr_sql_validator | [0:0]={oid} | void | t | s | s
+intervaltypmodin | [0:0]={cstring[]} | integer | t | i | s
+pg_extension_config_dump | [0:1]={regclass,text} | void | t | v | u
+pg_nextoid | [0:2]={regclass,name,regclass} | oid | t | v | u
+plpgsql_validator | [0:0]={oid} | void | t | v | u
+varchartypmodin | [0:0]={cstring[]} | integer | t | i | s
+-- SELECT 8
+
+> select typname, typmodin, typmodout from pg_type where typmodin <> 0 and typname !~ '^_' order by 1
+typname:name | typmodin:regproc | typmodout:regproc
+bit | bittypmodin | bittypmodout
+bpchar | bpchartypmodin | bpchartypmodout
+interval | intervaltypmodin | intervaltypmodout
+numeric | numerictypmodin | numerictypmodout
+time | timetypmodin | timetypmodout
+timestamp | timestamptypmodin | timestamptypmodout
+timestamptz | timestamptztypmodin | timestamptztypmodout
+timetz | timetztypmodin | timetztypmodout
+varbit | varbittypmodin | varbittypmodout
+varchar | varchartypmodin | varchartypmodout
+-- SELECT 10
+
+> select tries('select plpgsql_validator(' || lanvalidator || ')'), lanname from pg_language order by 2
+tries:text | lanname:name
+42501 language validation function (plpgsql) called for language 12 instead of 2246 | c
+42501 language validation function (plpgsql) called for language 12 instead of 2246 | internal
+42501 language validation function (plpgsql) called for language 13 instead of 2247 | plpgsql
+42501 language validation function (plpgsql) called for language 12 instead of 2246 | sql
+-- SELECT 4
+
+> drop role a370_nob
+-- DROP ROLE
+

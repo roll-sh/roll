@@ -10,7 +10,7 @@ use super::scan::{
 use super::trigger::{self, AfterRow};
 use super::{BoxNode, ExecCtx, Node, Row, eval_all};
 use crate::catalog::trigger_type as tt;
-use crate::catalog::{ConstraintKind, FkAction, IndexKey, Table};
+use crate::catalog::{Catalog, ConstraintKind, FkAction, IndexKey, Table};
 use crate::error::{Error, Frame, Result, code};
 use crate::sql::expr::{Expr, eval, eval_bool};
 use crate::sql::plan::{
@@ -172,6 +172,22 @@ pub fn key_visible(t: &Table, ix: &BoundIndex, ctx: &ExecCtx) -> bool {
     })
 }
 
+/// The type a key's values are shown in: BuildIndexValueDescription calls the output function of the input type of
+/// the key's operator class, not of the column's (a regclass is shown as its oid, a cidr as an inet).
+fn shown_key_type(ix: &BoundIndex, i: usize, ty: DataType, cat: &Catalog) -> DataType {
+    use crate::catalog::system as sys;
+    let class = match ix.index.columns.get(i).map_or(0, |c| c.opclass) {
+        0 => cat.default_opclass(sys::access_method_oid(&ix.index.method), &ty),
+        class => class,
+    };
+    match (cat.opclass_info(class).map_or(0, |c| c.intype), &ty) {
+        (crate::types::oid::OID, _) => DataType::Oid,
+        (crate::types::oid::INET, _) => DataType::Inet,
+        (crate::types::oid::ANYARRAY, DataType::Int2Vector) => DataType::Array(Box::new(DataType::Int2)),
+        _ => ty,
+    }
+}
+
 pub fn key_detail(
     t: &Table,
     ix: &BoundIndex,
@@ -192,9 +208,12 @@ pub fn key_detail(
     let values: Vec<String> = vals
         .iter()
         .zip(&ix.keys)
-        .map(|(v, e)| match v {
-            Value::Null => "null".into(),
-            v => format_value(v, &e.ty(), ctx.fmt()),
+        .enumerate()
+        .map(|(i, (v, e))| match (v, shown_key_type(ix, i, e.ty(), &ctx.catalog())) {
+            (Value::Null, _) => "null".into(),
+            // (An int4 is binary coercible to oid.)
+            (Value::Int4(v), DataType::Oid) => (*v as u32).to_string(),
+            (v, ty) => format_value(v, &ty, ctx.fmt()),
         })
         .collect();
     format!(
@@ -3101,6 +3120,11 @@ fn moment(t: &DataType) -> bool {
     matches!(t, DataType::Date | DataType::Timestamp(_) | DataType::Timestamptz(_))
 }
 
+/// (cidr's equality is inet's.)
+fn net(t: &DataType) -> bool {
+    matches!(t, DataType::Inet | DataType::Cidr)
+}
+
 /// Whether a foreign key's `=` finds `p`, of a referenced column of type `pt`, and `c`, of a
 /// referencing one of type `ct`, equal (ATAddForeignKeyConstraint's pfeqop): integers, floats, and
 /// dates with timestamps have operators across their types, a value of another type is cast to
@@ -3119,6 +3143,7 @@ fn keys_equal(coll: Option<&crate::types::collation::Collation>, pt: &DataType, 
         _ if float(pt) && float(ct) => Some(DataType::Float8),
         _ if moment(pt) && moment(ct) && [pt, ct].iter().any(|t| matches!(t, DataType::Timestamptz(_))) => Some(DataType::Timestamptz(-1)),
         _ if moment(pt) && moment(ct) => Some(DataType::Timestamp(-1)),
+        _ if net(pt) && net(ct) => Some(DataType::Inet),
         _ => None,
     };
     let to = across.as_ref().unwrap_or(pt);
@@ -3153,6 +3178,7 @@ fn referencing(v: &Value, pt: &DataType, ct: &DataType, ctx: &ExecCtx) -> Result
     let one = pt.same_base(ct)
         || (whole(ct) && (whole(pt) || matches!(pt, T::Numeric(_))))
         || (float(pt) && float(ct))
+        || (net(pt) && net(ct))
         || (string(pt) && (string(ct) || matches!(ct, T::Bpchar(_))))
         || (moment(pt) && moment(ct) && !matches!((pt, ct), (T::Timestamptz(_), T::Timestamp(_))));
     if !one {
