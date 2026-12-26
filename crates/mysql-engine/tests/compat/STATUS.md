@@ -203,7 +203,8 @@ Applications: 2551 of 2870 answers right (611 of them with other column definiti
 ### The programs themselves, on roll mysql
 
 ```text
-2026-12-26, engine at cdd71c6985, on the example `serve` (debug build) with the normal stack: it lived through all of these
+2026-12-26, engine at 17b4e773d2, on the example `serve` (debug build) with the normal stack: it lived through all of these.
+Ten derived tables in each other still end the process.
 
 TypeORM                 works
 knex, Sequelize         works
