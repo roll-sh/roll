@@ -15,6 +15,7 @@ import {
   app,
   BrowserWindow,
   clipboard,
+  dialog,
   ipcMain,
   Menu,
   nativeImage,
@@ -42,6 +43,7 @@ import {
 } from "../shared/bridge.ts";
 import { contextMenu } from "./context-menu.ts";
 import { deepLinkFromArgv, parseDeepLink, SCHEME } from "./deeplink.ts";
+import { firstHolding, HOLDS, LEAVE, Leaving, QUESTION } from "./leave.ts";
 import { agentConfigPath, findRollBinary, loginShellPath, mergePath, readAgentLogin } from "./local.ts";
 import { lineReader, runLogin, type Login } from "./login.ts";
 import { appMenu, trayMenu, type MenuActions } from "./menu.ts";
@@ -131,8 +133,10 @@ async function main(): Promise<void> {
   );
   ses.setDevicePermissionHandler(() => false);
   ses.setDisplayMediaRequestHandler((_request, callback) => callback(null));
-  /** The windows of trips to a provider (GitHub's sign-in…), each with the window it left from. */
-  const trips = new Map<WebContents, BrowserWindow>();
+  /** The windows of trips to a provider (GitHub's sign-in…), each with the window it left from and whether Leave was said there. */
+  const trips = new Map<WebContents, { from: BrowserWindow; left: boolean }>();
+  /** Pages somebody said Leave on, until they've gone where they were going. */
+  const left = new Set<WebContents>();
   app.on("web-contents-created", (_event, contents) => {
     contents.on("context-menu", (_e, p) => {
       const items = contextMenu(p, {
@@ -144,6 +148,15 @@ async function main(): Promise<void> {
       if (items.length) Menu.buildFromTemplate(items).popup();
     });
     contents.on("will-attach-webview", (e) => e.preventDefault());
+    // Here "prevented" means that the page goes.
+    contents.on("will-prevent-unload", (e) => {
+      const w = BrowserWindow.fromWebContents(contents);
+      if (!w || !(left.has(contents) || leaving.unload(() => ask(w)))) return;
+      left.add(contents);
+      e.preventDefault();
+    });
+    contents.on("did-stop-loading", () => left.delete(contents));
+    contents.on("destroyed", () => left.delete(contents));
     contents.setWindowOpenHandler(({ url }) => {
       const d = decideNavigation(origins, url, true);
       // A change's link in the Agents window: roll's own page, in roll's window, signed in.
@@ -154,19 +167,20 @@ async function main(): Promise<void> {
     // Top-level navigations and redirects: in the app, to the system browser, or nowhere.
     const top = (e: Electron.Event<Electron.WebContentsWillNavigateEventParams>) => {
       if (!e.isMainFrame) return;
-      const from = trips.get(contents);
-      if (from) {
+      const trip = trips.get(contents);
+      if (trip) {
         const to = decideTrip(origins, e.url);
         if (to === "allow") return;
         e.preventDefault();
-        if (to === "back") endTrip(contents, from, e.url);
+        if (to === "back") endTrip(contents, trip, e.url);
         return;
       }
       const d = decideNavigation(origins, e.url, false);
       if (d.action === "allow") return;
       e.preventDefault();
       const window = BrowserWindow.fromWebContents(contents);
-      if (d.action === "trip" && window) startTrip(window, d.url);
+      const said = left.delete(contents);
+      if (d.action === "trip" && window) startTrip(window, d.url, said);
       else if (d.action === "external") void shell.openExternal(d.url);
     };
     // Subframes may only show the allowed origins and never open anything.
@@ -185,8 +199,8 @@ async function main(): Promise<void> {
    * ties the trip to it) and none of its bridge. Its title is always the site it shows, so nobody
    * types a password without seeing whose page it is.
    */
-  function startTrip(from: BrowserWindow, url: string): void {
-    const open = [...trips].find(([, w]) => w === from)?.[0];
+  function startTrip(from: BrowserWindow, url: string, left: boolean): void {
+    const open = [...trips].find(([, t]) => t.from === from)?.[0];
     if (open) BrowserWindow.fromWebContents(open)?.close();
     const w = new BrowserWindow({
       parent: from,
@@ -199,17 +213,19 @@ async function main(): Promise<void> {
       webPreferences: { contextIsolation: true, sandbox: true, nodeIntegration: false, webviewTag: false },
     });
     const contents = w.webContents;
-    trips.set(contents, from);
+    trips.set(contents, { from, left });
     w.on("closed", () => trips.delete(contents));
     w.on("page-title-updated", (e) => e.preventDefault());
     contents.on("did-navigate", (_e, at) => w.setTitle(httpOrigin(at) ? new URL(at).host : "roll"));
     void w.loadURL(url).catch((e: Error) => desktopLog.event(`trip: ${e.message}`));
   }
 
-  /** Back at roll: the window it left from goes where the trip came back to. */
-  function endTrip(contents: WebContents, from: BrowserWindow, url: string): void {
+  /** Back at roll: the window it left from goes where the trip came back to, without asking twice. */
+  function endTrip(contents: WebContents, trip: { from: BrowserWindow; left: boolean }, url: string): void {
+    const { from } = trip;
     BrowserWindow.fromWebContents(contents)?.close();
     if (from.isDestroyed()) return show(url);
+    if (trip.left) left.add(from.webContents);
     void from.loadURL(url);
     reveal(from);
   }
@@ -326,7 +342,31 @@ async function main(): Promise<void> {
   /** A target waiting for the loading Agents window's page to listen. */
   let agentsPending: AgentsTarget | null = null;
   let agentsPendingTimer: ReturnType<typeof setTimeout> | null = null;
-  let quitting = false;
+
+  // ── leaving a page that holds something, and quitting ──
+  /** The answer has to be there before the page goes on, so this one waits for it. */
+  function ask(w: BrowserWindow): boolean {
+    reveal(w);
+    return dialog.showMessageBoxSync(w, QUESTION) === LEAVE;
+  }
+  const leaving = new Leaving({
+    mayGo: async () => {
+      const w = await firstHolding(BrowserWindow.getAllWindows(), (w) => w.webContents.executeJavaScript(HOLDS));
+      if (!w || w.isDestroyed()) return "nothing";
+      reveal(w);
+      // A sign-in's window can close under its question, coming back to roll: that's no answer, so everything stays.
+      const closed = new Promise<null>((r) => w.once("closed", () => r(null)));
+      return (await Promise.race([dialog.showMessageBox(w, QUESTION), closed]))?.response === LEAVE ? "leave" : "stay";
+    },
+    stop: async () => {
+      login?.cancel();
+      await supervisor?.stop();
+      writeState(stateFile, state);
+      agentLog.close();
+      desktopLog.close();
+    },
+    quit: () => app.quit(),
+  });
 
   function createWindow(kind: DesktopWindow, url: string): BrowserWindow {
     // The main window's state is at the top of state.json, the Agents window's under `agents`.
@@ -374,7 +414,7 @@ async function main(): Promise<void> {
     w.on("close", (e) => {
       remember();
       // Closing the Agents window just closes it; the agents keep running either way.
-      if (kind === "main" && !quitting && settings.closeToTray && tray) {
+      if (kind === "main" && !leaving.going && settings.closeToTray && tray) {
         e.preventDefault();
         w.hide();
       }
@@ -433,6 +473,7 @@ async function main(): Promise<void> {
   }
 
   function focusMain(): void {
+    if (leaving.gone) return;
     reveal(ensureMain());
   }
 
@@ -442,6 +483,7 @@ async function main(): Promise<void> {
 
   /** Loads `url` in the main window and shows it. */
   function show(url: string): void {
+    if (leaving.gone) return;
     void ensureMain().loadURL(url);
     focusMain();
   }
@@ -479,6 +521,7 @@ async function main(): Promise<void> {
 
   /** Opens (or focuses) the one Agents window on `target`. */
   function openAgents(target: AgentsTarget): void {
+    if (leaving.gone) return;
     const w = alive(agentsWin) ? agentsWin : null;
     const how = delivery({
       open: !!w,
@@ -651,20 +694,9 @@ async function main(): Promise<void> {
   app.on("window-all-closed", () => {
     if (!tray) app.quit();
   });
-  let stopped = false;
-  app.on("before-quit", (e) => {
-    quitting = true;
-    if (stopped) return;
-    e.preventDefault();
-    login?.cancel();
-    void (supervisor?.stop() ?? Promise.resolve()).finally(() => {
-      stopped = true;
-      writeState(stateFile, state);
-      agentLog.close();
-      desktopLog.close();
-      app.quit();
-    });
-  });
+  app.on("before-quit", (e) => leaving.beforeQuit(e));
+  app.on("will-quit", (e) => leaving.willQuit(e));
+  for (const signal of ["SIGTERM", "SIGHUP", "SIGINT"] as const) process.on(signal, () => leaving.now());
 }
 
 /** The page's own background (`--bg`), so a window never flashes the other theme while it loads. */

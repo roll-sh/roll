@@ -2832,6 +2832,13 @@ web app: the backend stays the Rust daemon, and the UI stays the dashboard. It d
   (`isTrip` in `policy.ts`: a `state`, and a `redirect_uri` on roll's own origins or GitHub's App
   install) opens in a window over the one it left: the app's session, no bridge, its title always
   the site's host. Back at roll it closes, and the window it left goes where the trip came back to.
+- **Leaving with something unsaved.** A page holds its unload (`beforeunload`) while something in it
+  would be lost. Electron shows nothing for that and stays, so the app asks "Leave without saving?"
+  (`leave.ts`), with Stay as Enter's and Escape's answer: on a reload, a closing window and a page
+  that goes elsewhere. Quitting asks once for all windows, before the first one closes, and Stay
+  leaves everything running. The daemon stops after the last window has closed, and none opens
+  after that. An update installs once the app has quit, so it waits for the same answer. A signal
+  (Linux shutting down) ends the app without a question.
 - **Offline.** When roll can't be reached the window says so and loads the page once roll answers.
 - **This machine.** It ships the `roll` CLI (`<resources>/bin/roll`; in development
   `target/release/roll` or `ROLL_BIN`) and supervises `roll agent up`, which takes the API and
