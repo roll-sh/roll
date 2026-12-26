@@ -37,6 +37,10 @@ pub enum Host {
     Kafka(String),
     /// `<id>.nosql.<region>.roll.sh`
     Nosql(String),
+    /// `<id>.sqlite.<region>.roll.sh`: a roll sqlite database, over HTTPS.
+    Sqlite(String),
+    /// `<id>.mysql.<region>.roll.sh`: a roll mysql database, on 3306.
+    Mysql(String),
     /// `<id>.mq.<region>.roll.sh`
     Mq(String),
     /// `<cluster>.search.<region>.roll.sh`: a search cluster's Elasticsearch REST API.
@@ -72,7 +76,7 @@ impl Host {
     /// The tenant a tenant hostname names.
     pub fn tenant(&self) -> Option<&str> {
         match self {
-            Host::Pg(t) | Host::Redis(t) | Host::Kafka(t) | Host::Nosql(t) | Host::Mq(t) | Host::Search(t) => Some(t),
+            Host::Pg(t) | Host::Redis(t) | Host::Kafka(t) | Host::Nosql(t) | Host::Mq(t) | Host::Search(t) | Host::Sqlite(t) | Host::Mysql(t) => Some(t),
             _ => None,
         }
     }
@@ -149,6 +153,8 @@ impl Hostnames {
                         (Some(id), "nosql") => Host::Nosql(id),
                         (Some(id), "mq") => Host::Mq(id),
                         (Some(id), "search") => Host::Search(id),
+                        (Some(id), "sqlite") => Host::Sqlite(id),
+                        (Some(id), "mysql") => Host::Mysql(id),
                         _ => Host::Unknown,
                     },
                     None => Host::Unknown,
@@ -184,8 +190,8 @@ impl Hostnames {
     }
 
     /// The certificates the edge serves: one for the product's zone, one for the user-content
-    /// zone (so the two never share a certificate), and one for model gateways' addresses (a
-    /// wildcard of its own, so its renewal never holds the product's up). They cover every name in the Hostnames table
+    /// zone (so the two never share a certificate), one for model gateways' addresses and one for
+    /// roll sqlite's and roll mysql's databases (wildcards of their own, so their renewal never holds the product's up). They cover every name in the Hostnames table
     /// except bucket names with dots in them (as on S3, those use path style over HTTPS).
     pub fn cert_sets(&self) -> Vec<CertSet> {
         let d = &self.domain;
@@ -198,6 +204,7 @@ impl Hostnames {
             CertSet { name: "product".into(), names: product },
             CertSet { name: "site".into(), names: site },
             CertSet { name: "gateway".into(), names: vec![gateway.clone(), format!("*.{gateway}")] },
+            CertSet { name: "databases".into(), names: ["sqlite", "mysql"].map(|p| format!("*.{}", self.product_domain(p))).to_vec() },
         ]
     }
 
@@ -243,6 +250,8 @@ mod tests {
             ("n1.nosql.us-east-1.roll.sh", Host::Nosql("n1".into())),
             ("q1.mq.us-east-1.roll.sh", Host::Mq("q1".into())),
             ("shop.search.us-east-1.roll.sh", Host::Search("shop".into())),
+            ("sq-1.sqlite.us-east-1.roll.sh", Host::Sqlite("sq-1".into())),
+            ("my-1.mysql.us-east-1.roll.sh:3306", Host::Mysql("my-1".into())),
             ("tasks.us-east-1.roll.sh", Host::Tasks),
             ("oci.us-east-1.roll.sh", Host::Oci),
             ("oci.roll.sh", Host::Unknown),
@@ -268,7 +277,7 @@ mod tests {
             assert_eq!(h.classify(host), want, "{host}");
         }
         let names = h.all_cert_names();
-        for n in ["roll.sh", "api.roll.sh", "git.roll.sh", "tasks.us-east-1.roll.sh", "oci.us-east-1.roll.sh", "*.pg.us-east-1.roll.sh", "*.nosql.us-east-1.roll.sh", "*.mq.us-east-1.roll.sh", "*.search.us-east-1.roll.sh", "*.roll.site", "s3.us-east-1.roll.site", "*.s3.us-east-1.roll.site", "gateway.roll.sh", "*.gateway.roll.sh"] {
+        for n in ["roll.sh", "api.roll.sh", "git.roll.sh", "tasks.us-east-1.roll.sh", "oci.us-east-1.roll.sh", "*.pg.us-east-1.roll.sh", "*.nosql.us-east-1.roll.sh", "*.mq.us-east-1.roll.sh", "*.search.us-east-1.roll.sh", "*.sqlite.us-east-1.roll.sh", "*.mysql.us-east-1.roll.sh", "*.roll.site", "s3.us-east-1.roll.site", "*.s3.us-east-1.roll.site", "gateway.roll.sh", "*.gateway.roll.sh"] {
             assert!(names.contains(&n.to_string()), "{n}");
         }
         assert_eq!(h.tenant("kafka", "k1"), "k1.kafka.us-east-1.roll.sh");

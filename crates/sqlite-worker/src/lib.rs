@@ -26,7 +26,7 @@ pub use sqlite_store as store;
 
 pub use codes::{code_name, primary_code_name};
 #[cfg(unix)]
-pub use db::{Answer, Conn, Db, Error, Event, Rewrite};
+pub use db::{Answer, Conn, Db, Error, Event, Rewrite, Told, Used};
 #[cfg(unix)]
 pub use process::{Config, Pool, Program};
 pub use wire::{Bounds, Column, Description, Done, PAGE, Ran, SqlError, State, Statement, Value, Version};

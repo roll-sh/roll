@@ -115,7 +115,8 @@ pub(crate) enum FromWorker {
     Commit { base: Version, count: u32, pages: Vec<u32>, in_use: Vec<Version> },
     Columns(Vec<Column>),
     Rows { rows: Vec<Vec<Value>>, version: Version },
-    End { result: Result<Done, SqlError>, state: State },
+    /// `cost`: of all that ran, also of what failed.
+    End { result: Result<Done, SqlError>, state: State, cost: Cost },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -142,6 +143,13 @@ pub struct Ran {
     pub rows_written: u64,
     /// There were more rows than `answer_bytes` hold.
     pub truncated: bool,
+}
+
+/// What a request made SQLite do.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cost {
+    pub rows_read: u64,
+    pub rows_written: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -32,6 +32,7 @@ mod search_chat;
 mod search_crawler;
 mod search_migrate;
 mod storage;
+mod databases;
 mod redis;
 mod seal;
 mod mask;
@@ -131,6 +132,12 @@ enum Cmd {
     /// Serverless Redis.
     #[command(subcommand, alias = "kv")]
     Redis(redis::Redis),
+    /// Serverless SQLite: databases, branches, tokens and a shell.
+    #[command(subcommand)]
+    Sqlite(databases::Sqlite),
+    /// Serverless MySQL: databases, branches and users.
+    #[command(subcommand)]
+    Mysql(databases::Mysql),
     /// Messages, queues, schedules and workflows.
     #[command(subcommand)]
     Tasks(Box<tasks::Cmd>),
@@ -970,6 +977,8 @@ async fn run() -> anyhow::Result<()> {
             };
         }
         Cmd::Redis(cmd) => return redis::run(&api, cli.json, cmd).await,
+        Cmd::Sqlite(cmd) => return databases::sqlite(&api, cli.json, cmd).await,
+        Cmd::Mysql(cmd) => return databases::mysql(&api, cli.json, cmd).await,
         Cmd::Up(u) => return apps::hinted(apps::up(&api, cli.json, u).await),
         Cmd::Deploy(d) => return apps::hinted(apps::deploy(&api, cli.json, d).await),
         Cmd::Logs(l) => return apps::logs(&api, cli.json, l).await,
