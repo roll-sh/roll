@@ -11,7 +11,8 @@ code from their mail, or press Allow once.
 
 ## Connect
 
-1. **Get the command line.** If `roll --version` works, skip this.
+1. **Get the command line.** If `roll login --help` lists `--email`, skip this. An older `roll` is
+   replaced by the same command.
 
    ```sh
    curl -fsSL https://roll.sh/install.sh | sh
@@ -43,6 +44,9 @@ code from their mail, or press Allow once.
 
    `--wait` waits up to 90 seconds. Run it again if they need longer. The code and the link work for
    10 minutes: after that, start this step again.
+
+   **If `roll` doesn't know `--email`**, run `roll login https://api.roll.sh` instead: they sign up or
+   sign in in the browser it opens, or with the link and code it prints, and press Allow.
 
    **If it says roll is in beta and they're on the list**, that's all for now. Tell them roll emails
    them when they can come in, and that they can ask you again then. Don't try another address.
