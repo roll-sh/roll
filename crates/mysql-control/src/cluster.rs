@@ -241,13 +241,9 @@ impl Front {
                 return;
             };
             match Box::pin(m.hand_over(&rest, &node, hops + 1)).await {
-                Ok(mut owner) => {
+                Ok(owner) => {
                     drop(rest);
-                    // Both ways, for as long as both stay.
-                    if let Err(e) = Box::pin(tokio::io::copy_bidirectional(&mut client, &mut owner)).await {
-                        tracing::debug!(error = %e, "mysql: a connection to another node ended");
-                    }
-                    return;
+                    return Box::pin(between(client, owner)).await;
                 }
                 // It died, or left, or nodes don't agree yet on whose the database is now: that is
                 // over once a dead node's lease is.
@@ -269,6 +265,28 @@ impl Front {
     /// Before the process ends.
     pub async fn shutdown(&self) {
         self.node.shutdown().await
+    }
+}
+
+/// Carry a connection for as long as the owner has it. Its end is the client's: when the owner closes,
+/// or its node dies, an idle client has to see that at once, not when it next sends something. (When
+/// the client is gone the owner hears so, and ends what runs for it.)
+async fn between(client: impl AsyncRead + AsyncWrite, owner: impl AsyncRead + AsyncWrite) {
+    let (mut from_client, mut to_client) = tokio::io::split(client);
+    let (mut from_owner, mut to_owner) = tokio::io::split(owner);
+    let asks = async {
+        let _ = tokio::io::copy(&mut from_client, &mut to_owner).await;
+        let _ = to_owner.shutdown().await;
+        std::future::pending::<()>().await
+    };
+    tokio::select! {
+        r = tokio::io::copy(&mut from_owner, &mut to_client) => {
+            if let Err(e) = r {
+                tracing::debug!(error = %e, "mysql: a connection to another node ended");
+            }
+            let _ = to_client.shutdown().await;
+        }
+        () = asks => {}
     }
 }
 
