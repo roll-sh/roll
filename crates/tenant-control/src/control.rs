@@ -223,8 +223,16 @@ impl Control {
         d.protected = s.protected.unwrap_or(false);
         let (tenant, keep) = (d.tenant.clone(), history(d.history_days));
         let d = self.make(d, async { self.engine.create(&tenant, keep).await }).await?;
-        self.catalog.undelete(&d.id)?;
+        self.made(&d)?;
         Ok(d)
+    }
+
+    /// What was made is there from now on.
+    fn made(&self, d: &Database) -> Result<()> {
+        match self.catalog.undelete(&d.id)? {
+            true => Ok(()),
+            false => Err(Error::Busy(format!("making {} took too long, and it was given up: nothing is left of it; try again", d.name))),
+        }
     }
 
     /// A copy of `d` as it was at `at_ms` (now without one), still in the trash.
@@ -250,7 +258,7 @@ impl Control {
             self.purge(&b).await;
             return Err(Error::Internal(anyhow::anyhow!("the branch couldn't go in its parent's project, so it wasn't made: {e}")));
         }
-        self.catalog.undelete(&b.id)?;
+        self.made(&b)?;
         Ok(b)
     }
 
@@ -261,12 +269,14 @@ impl Control {
         let copy = self.copy(&d, suffixed(&d.name, "-before-restore"), Some(at_ms)).await?;
         // At home beside it, so that who may undelete it can.
         let placed = self.on_branch.get().map_or(Ok(()), |f| f(&d, &copy)).map_err(|e| Error::Internal(anyhow::anyhow!("nothing was restored: {e}")));
-        let swapped = placed.and_then(|()| self.catalog.swap(&d, &copy));
-        if !matches!(swapped, Ok(true)) {
+        if let Err(e) = placed {
             self.purge(&copy).await;
-            return swapped.and(Err(Error::Busy(format!("{} was changed by another restore just now; look at it, then try again", d.name))));
+            return Err(e);
         }
-        // It is done: from here on requests find the restored data. Whoever still has the old open
+        // (From here on the copy may be the database's data, also after an error: nothing is purged by what was read before. The
+        // copy's row says what it holds, and housekeeping deletes that.)
+        let swapped = self.catalog.swap(&d, &copy);
+        // Once it's done requests find the restored data. Whoever still has the old open
         // lets it go: this node now, and one that wrongly believes it owns the database when it
         // next writes, since opening the old data here refuses it.
         if let Err(e) = self.engine.close(&d.id).await {
@@ -276,6 +286,9 @@ impl Control {
             && let Err(e) = self.log.fence(&d.tenant).await
         {
             tracing::warn!(id, error = %e, "taking over what a database was before its restore failed");
+        }
+        if !swapped? {
+            return Err(Error::Busy(format!("{} was changed by another restore just now, or this one took too long: nothing was restored; look at it, then try again", d.name)));
         }
         Ok((self.catalog.live(id)?, copy.id))
     }

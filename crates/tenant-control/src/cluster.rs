@@ -60,7 +60,10 @@ where
         }
         send(&cluster, &key, req, local).await
     };
-    // The cluster's answer is for nodes; a client gets the contract's.
+    // The cluster's answers are for nodes; a client gets the contract's.
+    if resp.headers().contains_key(roll_cluster::FORWARD_FAILED) {
+        return crate::Error::Uncertain("the node that has the database didn't answer to the end: what was asked for may have been done or not, so look before you send it again".into()).into_response();
+    }
     if nothing_ran(&resp) {
         return crate::Error::Busy("the database is moving to another node; try again in a second".into()).into_response();
     }

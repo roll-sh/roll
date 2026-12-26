@@ -226,11 +226,13 @@ impl Catalog {
 
     /// Swap the data of `d` and `other` (a deleted database): what `d` held goes to the trash with
     /// `other`, for as long as a deletion does. False: `d` changed meanwhile (another restore was
-    /// first, or it was deleted), and nothing was done.
+    /// first, or it was deleted), or `other` is due to be purged, and nothing was done. An error:
+    /// it may have been done.
     pub fn swap(&self, d: &Database, other: &Database) -> Result<bool> {
         let now = now_ms();
         Ok(self.db.write(|c| {
-            if c.execute("UPDATE databases SET tenant = ?3 WHERE id = ?1 AND tenant = ?2 AND deleted_ms IS NULL", params![d.id, d.tenant, other.tenant])? == 0 {
+            let there = c.query_row("SELECT COUNT(*) FROM databases WHERE id = ?1 AND tenant = ?2 AND purge_ms > ?3", params![other.id, other.tenant, now], |r| r.get::<_, i64>(0))?;
+            if there == 0 || c.execute("UPDATE databases SET tenant = ?3 WHERE id = ?1 AND tenant = ?2 AND deleted_ms IS NULL", params![d.id, d.tenant, other.tenant])? == 0 {
                 return Ok(false);
             }
             c.execute(

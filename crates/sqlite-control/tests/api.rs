@@ -337,3 +337,39 @@ async fn a_wake_that_only_reads_stores_nothing() {
     n.sqlite.control.usage.flush().await;
     assert!(n.ok("GET", &format!("{one}/usage"), Value::Null).await["storage_bytes"].as_i64().unwrap() > 0);
 }
+
+/// A restore whose last step was done and not confirmed (the control plane's own database went away just then), and one that took
+/// so long that its copy is about to be purged: the database keeps its data, what was restored or what it had.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_nobody_can_tell_the_outcome_of_loses_nothing() {
+    for done in [true, false] {
+        let n = Node::start().await;
+        let d = n.ok("POST", "/v1/sqlite/databases", json!({ "name": "a" })).await;
+        let id = d["id"].as_str().unwrap();
+        let one = format!("/v1/sqlite/databases/{id}");
+        n.ok("POST", &format!("{one}/query"), json!({ "statements": [{ "sql": "CREATE TABLE t (a)" }, { "sql": "INSERT INTO t VALUES (1)" }] })).await;
+        let then = now_ms();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        n.ok("POST", &format!("{one}/query"), json!({ "sql": "INSERT INTO t VALUES (2)" })).await;
+        let catalog = n.sqlite.control.catalog.clone();
+        n.sqlite.control.on_branch(Box::new(move |d, copy| {
+            if done {
+                assert!(catalog.swap(d, copy).unwrap());
+            } else {
+                catalog.sql().execute("UPDATE databases SET purge_ms = 1 WHERE id = ?1", code_sql::params![copy.id]).unwrap();
+            }
+            Ok(())
+        }));
+        let (status, e) = n.call("POST", &format!("{one}/restore"), json!({ "at_ms": then })).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{e}");
+        n.sqlite.control.housekeeping().await.unwrap();
+        assert_eq!(count(&n, id).await, json!(if done { 1 } else { 2 }));
+        let left = n.ok("GET", "/v1/sqlite/databases?deleted=true", Value::Null).await;
+        assert_eq!(left.as_array().unwrap().len(), done as usize, "{left}");
+        if done {
+            let was = left[0]["id"].as_str().unwrap();
+            n.ok("POST", &format!("/v1/sqlite/databases/{was}/undelete"), Value::Null).await;
+            assert_eq!(count(&n, was).await, json!(2));
+        }
+    }
+}
