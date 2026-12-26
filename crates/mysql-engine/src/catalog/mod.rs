@@ -4,7 +4,10 @@
 //! database reads those a statement names and no others. Rows find their columns by [`Column::id`],
 //! never by position: adding, dropping and moving a column changes the definition alone.
 
+pub mod programs;
 pub mod store;
+
+pub use programs::{Event, Kind as ProgramKind, Made, Param, ParamMode, Routine, RowEvent, Schedule, Trigger};
 
 use mysql_types::{Collation, Error, Kind, Type};
 use serde::{Deserialize, Serialize};
@@ -50,6 +53,8 @@ pub struct Table {
     /// Moves with every change of the definition: a prepared plan made for another is made again.
     pub version: u64,
     pub created_ms: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub triggers: Vec<Trigger>,
     /// Types of the columns that were dropped, by id: rows written before still have them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dropped: Vec<(u32, StoredType)>,
@@ -219,9 +224,12 @@ pub struct Check {
 pub struct View {
     pub schema: String,
     pub name: String,
-    /// As SHOW CREATE VIEW prints it: every name in full.
+    /// Every table's name in full, as `print::query` writes it.
     pub query: String,
+    /// Its columns' names; and whether they were given beside the query (`v (a, b)`).
     pub columns: Vec<String>,
+    #[serde(default)]
+    pub named: bool,
     /// `UNDEFINED`, `MERGE`, `TEMPTABLE`
     pub algorithm: String,
     /// `user@host`
@@ -230,6 +238,23 @@ pub struct View {
     /// `CASCADED` or `LOCAL`.
     pub check_option: Option<String>,
     pub version: u64,
+    /// Rows could be changed through it when it was made.
+    #[serde(default)]
+    pub updatable: bool,
+    /// `character_set_client` and `collation_connection` when it was made: its strings are read with
+    /// them. (Of `sql_mode` nothing is left to know: `query` means the same in any.)
+    #[serde(default = "utf8mb4")]
+    pub client: String,
+    #[serde(default = "default_collation")]
+    pub connection: String,
+}
+
+fn utf8mb4() -> String {
+    "utf8mb4".into()
+}
+
+fn default_collation() -> String {
+    Collation::DEFAULT.name().into()
 }
 
 /// What a name in FROM means. Tables and views share their names.
@@ -303,7 +328,7 @@ impl Table {
     pub const NONE: Table = Table {
         id: 0, schema: String::new(), name: String::new(), columns: Vec::new(), indexes: Vec::new(), foreign_keys: Vec::new(), checks: Vec::new(),
         collation: 255, comment: String::new(), options: Vec::new(), next_column: 0, next_index: 0, version: 0, created_ms: 0,
-        dropped: Vec::new(), stats: None,
+        triggers: Vec::new(), dropped: Vec::new(), stats: None,
     };
 }
 
@@ -373,7 +398,7 @@ pub mod keys {
     const COUNTER: u8 = 3;
     const STATS: u8 = 4;
     const CHILD: u8 = 5;
-    /// (6 is stored programs'.)
+    const PROGRAM: u8 = 6;
     const TEMPORARY: u8 = 7;
     const ROWS: u8 = 16;
 
@@ -420,6 +445,16 @@ pub mod keys {
     /// All indexes of a table.
     pub fn table(table: u32) -> Vec<u8> {
         [&[ROWS][..], &table.to_be_bytes()].concat()
+    }
+
+    /// A routine or an event, by the name `programs::Kind::name` gives it.
+    pub fn program(n: &crate::names::Name) -> Vec<u8> {
+        [&programs(&n.schema)[..], n.name.as_bytes()].concat()
+    }
+
+    /// All of a schema's.
+    pub fn programs(schema: &str) -> Vec<u8> {
+        [&[PROGRAM], schema.as_bytes(), &[0]].concat()
     }
 
     pub fn stats(table: u32) -> Vec<u8> {

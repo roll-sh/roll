@@ -6,7 +6,6 @@
 
 use crate::catalog::{IndexKind, Table};
 use crate::plan::{Access, Aggregate, Compare, Expr, ExprKind, HashKey, Join, KeyRange, Limit, Lock, Node, Op, Order, Query, Scan, Window};
-use crate::rows::Rows;
 use mysql_parser::ast::{IndexHint, IndexHintKind};
 use mysql_types::compare::As;
 use mysql_types::{Kind, Value};
@@ -586,6 +585,7 @@ fn hash_key(c: &Expr, known: &BTreeSet<usize>, right: &BTreeSet<usize>) -> Optio
 fn movable(e: &Expr) -> bool {
     !e.any(&mut |e| match &e.kind {
         ExprKind::AssignUserVar(..) | ExprKind::UserVar(_) | ExprKind::UserLock(..) => true,
+        ExprKind::Stored(call, _) => !call.routine.deterministic,
         ExprKind::Call { function, .. } => function.0.volatility() == mysql_types::func::Volatility::Volatile,
         // It reads this block's row, by slots that aren't seen here.
         ExprKind::Scalar(_) | ExprKind::Exists(_) | ExprKind::Quantified { .. } => true,

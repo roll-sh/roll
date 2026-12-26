@@ -110,7 +110,7 @@ async fn a_session_sleeps_and_wakes_as_it_was() {
     let mut c = s.connect(Some("test")).await;
     c.run("CREATE TABLE t (id INT PRIMARY KEY); SET @a = 'x', sql_mode = 'ANSI_QUOTES'").await;
     let p = c.0.prepare(b"SELECT id, ? FROM t").await.unwrap();
-    c.run("BEGIN").await;
+    c.run("BEGIN; SELECT * FROM t").await;
     let (why, session) = *c.0.sleep().err().unwrap();
     assert_eq!(why, Awake::Transaction);
     c.0 = session;

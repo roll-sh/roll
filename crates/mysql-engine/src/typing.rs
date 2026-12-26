@@ -87,14 +87,11 @@ impl Typing<'_> {
         Ok(Expr { kind: ExprKind::Call { function: Function(Arc::new(bound)), args }, ty, nullable, strength })
     }
 
-    /// A built-in by the name it was called by; `None` when there is none.
-    pub fn builtin(self, name: &str, args: Vec<Expr>) -> Result<Option<Expr>> {
+    /// Whether a name is a built-in's, as a call may have it.
+    pub fn is_builtin(name: &str) -> bool {
         // Operators have names in the registry that no call can have.
         let word = name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-        if !word || !func::exists(name) || matches!(name, "and" | "or" | "xor" | "not" | "in" | "between" | "like" | "div" | "neg") {
-            return Ok(None);
-        }
-        self.call(name, args).map(Some)
+        word && func::exists(name) && !matches!(name, "and" | "or" | "xor" | "not" | "in" | "between" | "like" | "div" | "neg")
     }
 
     fn by(self, a: &Expr, b: &Expr, what: &str) -> Result<By> {

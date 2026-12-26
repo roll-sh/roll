@@ -12,10 +12,14 @@ mod expr;
 mod json;
 mod query;
 pub mod rules;
+mod view;
 mod window;
+pub use view::{ViewCheck, mergeable};
+pub use expr::wrong_arguments;
 
 use crate::catalog::{Relation, same_name};
 use crate::names::Name;
+use crate::programs::{Frame, Functions};
 use crate::table_locks::TableLocks;
 use crate::plan::{Aggregate, Expr, ExprKind, Output, Query, Source, Subquery, Window};
 use crate::typing::{self, Typing};
@@ -54,6 +58,12 @@ pub struct Settings<'a> {
     pub locked: &'a TableLocks,
     /// Its temporary tables, which LOCK TABLES says nothing of.
     pub temporary: &'a crate::temporary::Temporary,
+    /// The variables of the stored program whose statement this is, bound as constants: each run
+    /// binds anew.
+    pub locals: Option<&'a Frame>,
+    pub functions: &'a Functions,
+    /// `CURRENT_USER()`, where it isn't the session's.
+    pub user: Option<&'a str>,
 }
 
 /// The relations read so far. `None`: there is none of that name.
@@ -96,7 +106,11 @@ pub struct Binder<'a> {
     /// Warnings of what is old in the text, by where it stands: an expression may be bound more than once.
     pub notes: BTreeMap<u32, (u16, &'static str)>,
     /// UPDATE or DELETE: a derived table is read whole before a row changes, so it may read the target.
+    rereads: bool,
+    /// The tables bound now are those a statement changes, or what it finds their rows by.
     changing: bool,
+    /// They are of the side of an outer join that may be missing.
+    optional_side: bool,
     /// Kept for a view, which is stored with its names in full.
     pub resolved: Option<Resolved>,
 }
@@ -142,6 +156,9 @@ struct Block {
     searches: Vec<Arc<crate::fulltext::Search>>,
     /// Blocks further out that something in this one reads.
     reads: BTreeSet<usize>,
+    /// The conditions of the views whose tables are its own now, and the join of the last one's.
+    filter: Vec<Expr>,
+    merged_tree: Option<crate::planner::Tree>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -159,6 +176,10 @@ struct Table {
     first_slot: usize,
     /// It is the side of an outer join that may be missing: all its columns can be NULL.
     optional: bool,
+    /// A view's, which only the view's columns name.
+    hidden: bool,
+    /// A view whose tables are the block's own. It has no slots.
+    merged: Option<view::Merged>,
 }
 
 #[derive(Clone)]
@@ -181,7 +202,7 @@ impl<'a> Binder<'a> {
     }
 
     pub fn new(settings: Settings<'a>, relations: &'a Relations, params: &'a [(Value, Type)]) -> Binder<'a> {
-        Binder { settings, types: Typing { env: settings.env }, relations, params, blocks: Vec::new(), ctes: Vec::new(), missing: Vec::new(), views: 0, varying: 0, notes: BTreeMap::new(), changing: false, resolved: None }
+        Binder { settings, types: Typing { env: settings.env }, relations, params, blocks: Vec::new(), ctes: Vec::new(), missing: Vec::new(), views: 0, varying: 0, notes: BTreeMap::new(), rereads: false, changing: false, optional_side: false, resolved: None }
     }
 
     fn block(&mut self) -> &mut Block {
@@ -220,6 +241,10 @@ impl<'a> Binder<'a> {
 
     /// The slot of a column, looked for from the innermost block out.
     fn column(&mut self, name: &ast::ColumnName) -> Bound<Expr> {
+        // A program's variable goes before a column of its name.
+        if let Some((v, ty)) = self.settings.locals.map(|f| f.value(name)).transpose()?.flatten() {
+            return Ok(typing::constant(v, ty));
+        }
         let clause = self.block().clause;
         for at in (0..self.blocks.len()).rev() {
             let own = at + 1 == self.blocks.len();
@@ -234,7 +259,6 @@ impl<'a> Binder<'a> {
             let Some((table, column)) = find(&self.blocks[at], name, clause)? else { continue };
             let t = &self.blocks[at].tables[table];
             let c = &t.columns[column];
-            let (slot, ty, nullable) = (t.first_slot + column, c.ty.clone(), c.nullable || t.optional);
             // What `*` became stands nowhere in the text: it is in full already.
             if let Some(r) = self.resolved.as_mut().filter(|_| name.name.span.end > 0) {
                 r.columns.insert(Resolved::key(name.name.span), (t.alias.clone(), c.name.clone()));
@@ -244,16 +268,12 @@ impl<'a> Binder<'a> {
                 inner.reads.insert(at);
             }
             let b = &mut self.blocks[at];
+            let input = b.input(table, column);
             if up > 0 && b.phase == Phase::Input {
-                b.lent.insert(slot);
+                b.lent.extend(input.slots());
             }
-            let input = typing::column(slot, ty, nullable);
             let found = if b.phase == Phase::Group { b.of_group(input, self.settings.only_full_group_by, name)? } else { input };
-            return Ok(match (up, found.kind) {
-                (0, kind) => Expr { kind, ..found },
-                (up, ExprKind::Slot(n)) => Expr { kind: ExprKind::Outer(up, n), ..found },
-                _ => unreachable!("a column is a slot"),
-            });
+            return Ok(if up == 0 { found } else { found.outer(up)? });
         }
         Err(unknown_column(name, clause).into())
     }
@@ -268,8 +288,10 @@ impl Binder<'_> {
         let mut item = if clause == "order clause" { b.aliases.iter().find(named) } else { None };
         if item.is_none() {
             let place = find(b, name, clause)?;
-            let slot = |(t, c): (usize, usize)| b.tables[t].first_slot + c;
-            let is_key = place.is_some_and(|p| b.keys.iter().any(|k| k.kind == ExprKind::Slot(slot(p))));
+            let is_key = place.is_some_and(|(t, c)| {
+                let input = b.input(t, c).kind;
+                b.keys.iter().any(|k| k.kind == input)
+            });
             if clause == "having clause" && is_key {
                 let phase = b.phase;
                 return self.during("field list", phase, |s| s.column(name)).map(Some);
@@ -280,6 +302,13 @@ impl Binder<'_> {
         }
         let Some(item) = item.map(|(_, e)| e.clone()) else { return Ok(None) };
         let phase = b.phase;
+        // A view keeps the column that is meant.
+        if let (ast::ExprKind::Column(c), Some(r)) = (&item.kind, self.resolved.as_mut()) {
+            if let Some((t, c)) = find(self.blocks.last().unwrap(), c, clause)? {
+                let t = &self.blocks.last().unwrap().tables[t];
+                r.columns.insert(Resolved::key(name.name.span), (t.alias.clone(), t.columns[c].name.clone()));
+            }
+        }
         self.during("field list", phase, |s| s.expr(&item)).map(Some)
     }
 }
@@ -308,14 +337,18 @@ impl Block {
 
     /// The table a slot is of.
     fn table_of(&self, slot: usize) -> &Table {
-        self.tables.iter().rfind(|t| t.first_slot <= slot).expect("a slot is a table's")
+        self.tables.iter().filter(|t| t.merged.is_none()).rfind(|t| t.first_slot <= slot).expect("a slot is a table's")
     }
 
     /// The groups' keys decide the column: they have a whole unique key, without NULLs, of its table.
     fn depends_on_keys(&self, e: &Expr) -> bool {
-        let ExprKind::Slot(slot) = e.kind else { return false };
+        e.slots().into_iter().all(|slot| self.slot_depends(slot))
+    }
+
+    fn slot_depends(&self, slot: usize) -> bool {
         let t = self.table_of(slot);
-        let Some(source) = t.columns[slot - t.first_slot].source.as_ref() else { return false };
+        // A view's own answer isn't laid out as its table is.
+        let Some(source) = t.columns[slot - t.first_slot].source.as_ref().filter(|s| s.view.is_none()) else { return false };
         let table = &source.table;
         table.indexes.iter().any(|i| {
             i.is_unique() && i.parts.iter().all(|p| {
@@ -351,7 +384,7 @@ const NTH: &str = "{nth}";
 /// The table and the column of a name in one block.
 fn find(b: &Block, name: &ast::ColumnName, clause: &str) -> Result<Option<(usize, usize)>, Error> {
     let mut found = None;
-    for (i, t) in b.tables.iter().enumerate() {
+    for (i, t) in b.tables.iter().enumerate().filter(|(_, t)| !t.hidden) {
         let its = match (&name.table, &name.schema) {
             (Some(n), None) => n.name == t.alias,
             (Some(n), Some(s)) => n.name == t.alias && t.schema.as_ref() == Some(&s.name),

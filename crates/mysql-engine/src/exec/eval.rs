@@ -3,7 +3,7 @@
 use super::work::Charge;
 use super::{hashes, key_part};
 use crate::fulltext::{Found, Search};
-use crate::plan::{By, Compare, Expr, ExprKind, Subquery};
+use crate::plan::{By, Compare, Expr, ExprKind, StoredCall, Subquery};
 use crate::userlocks::LockCall;
 use mysql_types::{Env, Error, Row, Type, Value, value};
 use std::cmp::Ordering;
@@ -17,8 +17,10 @@ pub enum Stop {
     Needs(usize, Want),
     /// What this MATCH finds isn't known yet.
     Search(Arc<Search>),
-    /// A lock is to be taken or let go of: its answer is added to [`Scope::locks`].
+    /// A lock is to be taken or let go of: its answer is added to [`Scope::called`].
     Lock(LockCall, Option<String>, f64),
+    /// A stored function is to be called; as with a lock.
+    Call(Arc<StoredCall>, Vec<(Value, Type)>),
     Failed(Error),
 }
 
@@ -59,10 +61,11 @@ pub struct Scope<'a> {
     /// By subquery. The executor empties those that aren't `once` at each row.
     pub answers: &'a [Option<Answer>],
     pub subqueries: &'a [Subquery],
-    /// What the lock calls of this evaluation answered so far, in order, and how many were met again.
-    pub locks: &'a [Value],
-    pub locks_met: usize,
     pub searches: &'a HashMap<usize, Arc<Found>>,
+    /// What the calls that had to wait answered so far, in order, and how many of them this
+    /// evaluation met again: it begins anew after each.
+    pub called: &'a [Value],
+    pub met: usize,
 }
 
 type Out<T = Value> = Result<T, Stop>;
@@ -158,10 +161,8 @@ impl Scope<'_> {
                 }
             }
             ExprKind::UserLock(call, args) => {
-                let met = self.locks_met;
-                self.locks_met += 1;
-                if let Some(v) = self.locks.get(met) {
-                    return Ok(v.clone());
+                if let Some(v) = self.answered() {
+                    return Ok(v);
                 }
                 let mut name = None;
                 let mut seconds = 0.0;
@@ -186,6 +187,16 @@ impl Scope<'_> {
                     seconds = if v.is_null() { 0.0 } else { mysql_types::cast::to_i64(&v, &a.ty, self.env)? as f64 };
                 }
                 return Err(Stop::Lock(*call, name, seconds));
+            }
+            ExprKind::Stored(call, args) => {
+                if let Some(v) = self.answered() {
+                    return Ok(v);
+                }
+                let mut given = Vec::with_capacity(args.len());
+                for a in args {
+                    given.push((self.eval(a, row)?, a.ty.clone()));
+                }
+                return Err(Stop::Call(call.clone(), given));
             }
             ExprKind::Scalar(n) => {
                 let rows = self.answer(*n, 2)?;
@@ -303,6 +314,12 @@ impl Scope<'_> {
             }
         }
         Ok(if null { None } else { Some(op.holds(Ordering::Equal)) })
+    }
+
+    /// The answer of the call that is met now, if it was made already.
+    fn answered(&mut self) -> Option<Value> {
+        self.met += 1;
+        self.called.get(self.met - 1).cloned()
     }
 
     fn answer(&self, n: usize, rows: usize) -> Out<Arc<[Row]>> {

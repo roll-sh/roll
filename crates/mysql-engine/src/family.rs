@@ -26,6 +26,8 @@ pub struct Member {
     pub rules: Rules,
     /// The tables whose foreign keys name this one.
     pub children: Vec<Name>,
+    /// The statement changes it itself, and it has triggers.
+    pub has_triggers: bool,
 }
 
 /// By name. The table a statement changes is always one; with `foreign_key_checks = 0` alone.

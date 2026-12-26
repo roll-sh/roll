@@ -19,6 +19,7 @@ use crate::fulltext::{Found, Search};
 use crate::plan::{self, By, Limit, Node, Op, Query, SetOp};
 use aggregate::Grouping;
 use dedup::Dedup;
+use crate::session::Session;
 use crate::userlocks::{LockCall, UserLocks};
 use eval::{Answer, Scope, Set, Stop, Want};
 use join::{Hash, Loop};
@@ -48,6 +49,8 @@ pub struct Cx<'a> {
     pub killer: &'a Killer,
     /// The session's GET_LOCKs.
     pub locks: Option<&'a mut UserLocks>,
+    /// Where the statement's stored functions and triggers run, when it has any.
+    pub inner: Option<&'a mut Session>,
     /// A SLEEP that is killed answers 1 and the statement goes on: one of no table, which has one row.
     pub naps: bool,
     /// Plain reads lock what they read (SERIALIZABLE in a transaction).
@@ -68,7 +71,7 @@ pub struct Cx<'a> {
 impl<'a> Cx<'a> {
     pub fn new(tx: &'a Tx, env: &'a mut Env, user_vars: &'a mut HashMap<String, (Value, Type)>, killer: &'a Killer, work: &Arc<Work>) -> Cx<'a> {
         Cx {
-            tx, env, user_vars, killer, locks: None, naps: false, lock_reads: false, budget: Budget::new(work.clone()), max_recursion: 1000,
+            tx, env, user_vars, killer, locks: None, inner: None, naps: false, lock_reads: false, budget: Budget::new(work.clone()), max_recursion: 1000,
             outer: Vec::new(), results: HashMap::new(), searches: HashMap::new(), working: HashMap::new(),
         }
     }
@@ -146,6 +149,16 @@ enum Ask<'a> {
     All(&'a [plan::Expr]),
 }
 
+impl Ask<'_> {
+    fn assigns(self) -> bool {
+        let mut is = |e: &plan::Expr| matches!(e.kind, plan::ExprKind::AssignUserVar(..));
+        match self {
+            Ask::Value(e) => e.any(&mut is),
+            Ask::All(on) => on.iter().any(|e| e.any(&mut is)),
+        }
+    }
+}
+
 impl Block {
     fn new(subqueries: Arc<[plan::Subquery]>) -> Block {
         Block { answers: subqueries.iter().map(|_| None).collect(), subqueries, derived: HashMap::new() }
@@ -158,9 +171,9 @@ impl Block {
                 *a = None;
             }
         }
-        let mut locks = Vec::new();
+        let mut called = Vec::new();
         loop {
-            let mut scope = Scope { env: &mut *cx.env, user_vars: &mut *cx.user_vars, outer: &cx.outer, answers: &self.answers, subqueries: &self.subqueries, locks: &locks, locks_met: 0, searches: &cx.searches };
+            let mut scope = Scope { env: &mut *cx.env, user_vars: &mut *cx.user_vars, outer: &cx.outer, answers: &self.answers, subqueries: &self.subqueries, searches: &cx.searches, called: &called, met: 0 };
             let out = match what {
                 Ask::Value(e) => scope.eval(e, row),
                 Ask::All(on) => scope.all(on, row).map(Value::bool),
@@ -170,13 +183,20 @@ impl Block {
                 Err(Stop::Failed(e)) => return Err(e),
                 Err(Stop::Lock(call, name, seconds)) => {
                     let Some(all) = &mut cx.locks else { return Err(Error::unsupported("a user lock here")) };
-                    locks.push(match all.call(call, name, seconds, cx.killer).await {
+                    called.push(match all.call(call, name, seconds, cx.killer).await {
                         Err(e) if e.code == 1317 && call == LockCall::Sleep && cx.naps && !cx.killer.connection_killed() => {
                             cx.killer.begin();
                             Value::Int(1)
                         }
                         answer => answer?,
                     });
+                }
+                Err(Stop::Call(call, args)) => {
+                    // Evaluation begins again after each call, and would assign again.
+                    if what.assigns() {
+                        return Err(Error::unsupported("a stored function and := in one expression"));
+                    }
+                    called.push(cx.call(&call, args).await?);
                 }
                 Err(Stop::Search(s)) => drop(self.search(cx, &s, row).await?),
                 Err(Stop::Needs(n, want)) => {

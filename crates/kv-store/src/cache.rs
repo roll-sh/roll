@@ -116,6 +116,8 @@ pub struct Cache {
     gets: AtomicU64,
     get_bytes: AtomicU64,
     disk_reads: AtomicU64,
+    /// Bytes of files of transactions under way.
+    pub spilled: AtomicU64,
 }
 
 impl Cache {
@@ -139,6 +141,7 @@ impl Cache {
             gets: AtomicU64::new(0),
             get_bytes: AtomicU64::new(0),
             disk_reads: AtomicU64::new(0),
+            spilled: AtomicU64::new(0),
         }))
     }
 

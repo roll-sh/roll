@@ -14,7 +14,7 @@ use mysql_types::Result;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Temporary(HashMap<Name, Arc<Relation>>);
 
 impl Temporary {
