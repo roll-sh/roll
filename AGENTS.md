@@ -117,6 +117,13 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     SHA-1 only through `roll_crypto::legacy`, naming the use (a test fails on any other; a FIPS
     build refuses the uses that protect something).
   - `crates/pg-proxy` is the Postgres wire proxy. The pooled URL (`<id>-pooler`) is PgBouncer in each compute (roll's image, `deploy/postgres`), which pg-proxy only routes to (`Path::Pooled`); it's roll apps' thread's (docs/postgres/pooled-url.md, "Decided", "Phase 2b"). `crates/pg-control` is the control plane. `rolld` is the daemon and `roll-cli` is the `roll` CLI.
+  - `crates/pg-engine` (with `pg-icu`, `pg-snowball` and `vendor/crossbeam-skiplist`) is a PostgreSQL-compatible
+    engine that no product uses and nothing may depend on yet. It is developed on the branch
+    `docs/postgres-architecture-strategy`. After a change to it here, run `cargo check -p pg-engine --all-targets` (it
+    builds ICU once, about a minute); its tests run on that branch. `crates/pg-engine/tools/sync-main.py` carries
+    changes both ways, so a fix made on main isn't lost. PostgreSQL's source is its model, but some of its files come from
+    elsewhere under licences that don't fit here: look at a file's own notice before porting it, and add it to
+    `THIRD_PARTY_NOTICES.md`.
   - Use one `target/` per checkout. A separate target per agent or test recompiles the
     dependency tree. Wait for Cargo's lock. For iteration use `cargo check -p <crate>`.
     `pnpm dev:test <crate or prefix>` runs just unit tests (e.g. `pg` or `redis-engine`).
