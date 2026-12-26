@@ -100,10 +100,19 @@
   error 1286 42000 Unknown storage engine 'NOPE'
 >>> a5a6e4aa s1 CREATE TABLE bad (a INT, CHECK (nope > 1))
   error 3820 HY000 Check constraint 'bad_chk_1' refers to non-existing column 'nope'.
->>> aaec8077 s1 CREATE TABLE types (a INTEGER(11), b INT(5) ZEROFILL, c REAL, d NUMERIC, e DOUBLE PRECISION, f BOOL,
-  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'VECTOR(3))' at line 1
+>>> 0d003e46 s1 CREATE TABLE types (a INTEGER(11), b INT(5) ZEROFILL, c REAL, d NUMERIC, e DOUBLE PRECISION, f BOOL,
+  ok 0
+  warning 1681 Integer display width is deprecated and will be removed in a future release.
+  warning 1681 The ZEROFILL attribute is deprecated and will be removed in a future release. Use the LPAD function to zero-pad numbers, or store the formatted numbers in a CHAR column.
+  warning 1681 Integer display width is deprecated and will be removed in a future release.
+  warning 3720 NATIONAL/NCHAR/NVARCHAR implies the character set UTF8MB3, which will be replaced by UTF8MB4 in a future release. Please consider using CHAR(x) CHARACTER SET UTF8MB4 in order to be unambiguous.
+  warning 1681 Specifying number of digits for floating point data types is deprecated and will be removed in a future release.
 >>> a218df4a s1 SHOW CREATE TABLE types
-  error 1146 42S02 Table 'test.types' doesn't exist
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  types | CREATE TABLE `types` (\n  `a` int DEFAULT NULL,\n  `b` int(5) unsigned zerofill DEFAULT NULL,\n  `c` double DEFAULT NULL,\n  `d` decimal(10,0) DEFAULT NULL,\n  `e` double DEFAULT NULL,\n  `f` tinyint(1) DEFAULT NULL,\n  `g` char(1) DEFAULT NULL,\n  `h` varchar(5) CHARACTER SET utf8mb3 COLLATE utf8mb3_general_ci DEFAULT NULL,\n  `i` mediumtext,\n  `j` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `k` float(10,2) DEFAULT NULL,\n  `l` double DEFAULT NULL,\n  `m` decimal(5,0) DEFAULT NULL,\n  `n` bit(1) DEFAULT NULL,\n  `o` binary(1) DEFAULT NULL,\n  `p` tinytext,\n  `q` varchar(3) DEFAULT NULL,\n  `r` text,\n  `s` mediumblob,\n  `t` mediumblob,\n  `u` datetime(6) DEFAULT NULL,\n  `v` geometry DEFAULT NULL,\n  `w` point NOT NULL /*!80003 SRID 4326 */,\n  UNIQUE KEY `j` (`j`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
 >>> 33d2fa5b s1 CREATE TEMPORARY TABLE tmp (a INT)
   ok 0
 >>> 069f8b8c s1 INSERT INTO tmp VALUES (1)
@@ -114,10 +123,11 @@
   1
   rows 1
 >>> 7d9a78fe s1 SHOW TABLES
-# Tables_in_test var_string(256) charset 255 not_null binary no_default_value from .TABLES (tables.Tables_in_test)
+# Tables_in_test var_string(256) charset 255 not_null binary no_default_value
   = Tables_in_test
   d
-  rows 1
+  types
+  rows 2
 >>> db21fcd1 s1 CREATE TEMPORARY TABLE d (z INT)
   ok 0
 >>> f5b08bce s1 SELECT * FROM d

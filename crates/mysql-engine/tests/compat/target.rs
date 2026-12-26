@@ -19,6 +19,8 @@ pub async fn connect(url: &str, database: &str) -> Result<Session, Error> {
     let mut conn = Conn::new(opts).await?;
     // As the mysql client and most drivers of 8.x: utf8mb4 with its default collation.
     conn.query_drop("SET NAMES utf8mb4").await?;
+    // NOW() is this moment in the whole session, so that records stay true.
+    let _ = conn.query_drop("SET timestamp = 1767225600.5").await;
     Ok(Session(conn))
 }
 
@@ -173,8 +175,13 @@ fn describe(c: &mysql_async::Column) -> String {
     if !matches!(c.column_type(), ColumnType::MYSQL_TYPE_NULL) {
         let _ = write!(s, " charset {}", c.character_set());
     }
-    for (name, _) in c.flags().iter_names() {
+    // (Which names and key flags the server gives its own views' columns changes with its caches.)
+    let own = c.schema_ref().is_empty() || c.schema_str().eq_ignore_ascii_case("information_schema");
+    for (name, _) in c.flags().iter_names().filter(|(name, _)| !(own && *name == "PART_KEY_FLAG")) {
         let _ = write!(s, " {}", name.trim_end_matches("_FLAG").to_lowercase());
+    }
+    if own {
+        return s;
     }
     if !c.org_table_ref().is_empty() || !c.table_ref().is_empty() {
         let _ = write!(s, " from {}.{}", c.schema_str(), c.table_str());

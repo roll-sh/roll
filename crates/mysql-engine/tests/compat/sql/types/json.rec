@@ -113,11 +113,11 @@
   {\n  "a": [\n    1,\n    {\n      "b": []\n    }\n  ],\n  "c": {}\n} | 13
   rows 1
 >>> bc621285 s1 SELECT * FROM JSON_TABLE('[{"a":1,"b":[1,2]},{"a":"x"},{"b":[]}]', '$[*]' COLUMNS (i FOR ORDINALITY,
-# i longlong(10) charset 63 from .t (json_table.i)
-# a var_string(20) charset 255 from .t (json_table.a)
-# n long(11) charset 63 from .t (json_table.n)
-# e long(11) charset 63 from .t (json_table.e)
-# b long(11) charset 63 from .t (json_table.b)
+# i longlong(10) charset 63
+# a var_string(20) charset 255
+# n long(11) charset 63
+# e long(11) charset 63
+# b long(11) charset 63
   = i | a | n | e | b
   1 | 1 | 1 | 1 | 1
   1 | 1 | 1 | 1 | 2

@@ -109,21 +109,21 @@
 >>> a90ffdd1 s1 DROP INDEX i ON k
   error 1091 42000 Can't DROP 'i'; check that column/key exists
 >>> 617cafee s1 SHOW INDEX FROM k
-# Table var_string(256) charset 255 not_null binary no_default_value from .SHOW_STATISTICS (tables.Table)
-# Non_unique long(2) charset 63 not_null from .SHOW_STATISTICS (.Non_unique)
-# Key_name var_string(256) charset 255 from .SHOW_STATISTICS (.Key_name)
-# Seq_in_index long(10) charset 63 not_null unsigned no_default_value from .SHOW_STATISTICS (index_column_usage.Seq_in_index)
-# Column_name var_string(256) charset 255 from .SHOW_STATISTICS (.Column_name)
-# Collation var_string(4) charset 255 from .SHOW_STATISTICS (.Collation)
-# Cardinality longlong(21) charset 63 from .SHOW_STATISTICS (.Cardinality)
-# Sub_part longlong(21) charset 63 from .SHOW_STATISTICS (.Sub_part)
+# Table var_string(256) charset 255 not_null binary no_default_value
+# Non_unique long(2) charset 63 not_null
+# Key_name var_string(256) charset 255
+# Seq_in_index long(10) charset 63 not_null unsigned no_default_value
+# Column_name var_string(256) charset 255
+# Collation var_string(4) charset 255
+# Cardinality longlong(21) charset 63
+# Sub_part longlong(21) charset 63
 # Packed null(0) binary
-# Null var_string(12) charset 255 not_null from .SHOW_STATISTICS (.Null)
-# Index_type var_string(44) charset 255 not_null binary from .SHOW_STATISTICS (.Index_type)
-# Comment var_string(32) charset 255 not_null from .SHOW_STATISTICS (.Comment)
-# Index_comment var_string(8192) charset 255 not_null binary no_default_value from .SHOW_STATISTICS (indexes.Index_comment)
-# Visible var_string(12) charset 255 not_null from .SHOW_STATISTICS (.Visible)
-# Expression blob(4294967295) charset 255 blob binary from .SHOW_STATISTICS (.Expression)
+# Null var_string(12) charset 255 not_null
+# Index_type var_string(44) charset 255 not_null binary
+# Comment var_string(32) charset 255 not_null
+# Index_comment var_string(8192) charset 255 not_null binary no_default_value
+# Visible var_string(12) charset 255 not_null
+# Expression blob(4294967295) charset 255 blob binary
   = Table | Non_unique | Key_name | Seq_in_index | Column_name | Collation | Cardinality | Sub_part | Packed | Null | Index_type | Comment | Index_comment | Visible | Expression
   k | 0 | PRIMARY | 1 | a | A | 3 | \N | \N |  | BTREE |  |  | YES | \N
   k | 0 | PRIMARY | 2 | b | A | 4 | \N | \N |  | BTREE |  |  | YES | \N

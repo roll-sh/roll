@@ -1,0 +1,597 @@
+>>> 6b9ad323 s1 CREATE DATABASE `prisma`
+  ok 1
+>>> 6f6d5e89 s1 USE `prisma`
+  ok 0
+>>> 9e987b3e s1 SELECT @@socket, @@max_allowed_packet, @@wait_timeout
+# @@socket var_string(87380,31) charset 255
+# @@max_allowed_packet longlong(21) charset 63 unsigned binary
+# @@wait_timeout longlong(21) charset 63 unsigned binary
+  = @@socket | @@max_allowed_packet | @@wait_timeout
+  /tmp/mysql-two/s | 67108864 | 28800
+  rows 1
+>>> 055812fe s2 USE `prisma`
+  ok 0
+>>> a987a57b s2 SELECT @@socket, @@max_allowed_packet, @@wait_timeout
+# @@socket var_string(87380,31) charset 255
+# @@max_allowed_packet longlong(21) charset 63 unsigned binary
+# @@wait_timeout longlong(21) charset 63 unsigned binary
+  = @@socket | @@max_allowed_packet | @@wait_timeout
+  /tmp/mysql-two/s | 67108864 | 28800
+  rows 1
+>>> 56ec9e5d s1 
+  left
+>>> 944d6ce6 s2 SELECT @@version, @@GLOBAL.version
+# @@version var_string(87380,31) charset 255
+# @@GLOBAL.version var_string(87380,31) charset 255
+  = @@version | @@GLOBAL.version
+  8.4.13 | 8.4.13
+  rows 1
+>>> 245c8b47 s2 SELECT @@lower_case_table_names
+# @@lower_case_table_names longlong(21) charset 63 unsigned binary
+  = @@lower_case_table_names
+  0
+  rows 1
+>>> 7a24b35b s3 USE `prisma`
+  ok 0
+>>> d17827f0 s4 USE `prisma`
+  ok 0
+>>> b8f5661f s3 
+  left
+>>> 63edda5c s4 SELECT @@version, @@GLOBAL.version
+# @@version var_string(87380,31) charset 255
+# @@GLOBAL.version var_string(87380,31) charset 255
+  = @@version | @@GLOBAL.version
+  8.4.13 | 8.4.13
+  rows 1
+>>> 6b793e75 s4 SELECT @@lower_case_table_names
+# @@lower_case_table_names longlong(21) charset 63 unsigned binary
+  = @@lower_case_table_names
+  0
+  rows 1
+>>> 97449031 s4 SELECT TABLE_NAME AS view_name, VIEW_DEFINITION AS view_sql FROM INFORMATION_SCHEMA.VIEWS WHERE TABL
+# view_name var_string(256) charset 255 not_null binary no_default_value
+# view_sql blob(4294967295,31) charset 255 binary
+  = view_name | view_sql
+  rows 0
+>>> 53558c0f s4 SELECT DISTINCT BINARY table_info.table_name AS table_name, table_info.create_options AS create_opti
+# table_name var_string(192) charset 63 binary
+# create_options var_string(1024) charset 255
+# table_comment blob(24576) charset 255 blob
+  = table_name | create_options | table_comment
+  rows 0
+  warning 1287 'BINARY expr' is deprecated and will be removed in a future release. Please use CAST instead
+  warning 1287 'BINARY expr' is deprecated and will be removed in a future release. Please use CAST instead
+  warning 1287 'BINARY expr' is deprecated and will be removed in a future release. Please use CAST instead
+  warning 1287 'BINARY expr' is deprecated and will be removed in a future release. Please use CAST instead
+>>> a5168efa s4 SELECT tc.table_schema AS namespace, tc.table_name AS table_name, tc.constraint_name AS constraint_n
+# namespace var_string(256) charset 255 not_null binary no_default_value
+# table_name var_string(256) charset 255 not_null binary no_default_value
+# constraint_name var_string(256) charset 255
+# constraint_type var_string(44) charset 255 binary
+# constraint_definition blob(4294967295) charset 255 blob binary no_default_value
+  = namespace | table_name | constraint_name | constraint_type | constraint_definition
+  rows 0
+>>> 78a3791e s4 SELECT column_name column_name, data_type data_type, column_type full_data_type, character_maximum_l
+# column_name var_string(256) charset 255
+# data_type blob(201326580) charset 255 blob binary
+# full_data_type blob(67108860) charset 255 not_null blob binary no_default_value
+# character_maximum_length longlong(21) charset 63
+# numeric_precision longlong(10) charset 63 unsigned
+# numeric_scale longlong(10) charset 63 unsigned
+# datetime_precision long(10) charset 63 unsigned
+# column_default blob(262140) charset 255 blob binary
+# is_nullable var_string(12) charset 255 not_null
+# extra var_string(1024) charset 255
+# table_name var_string(256) charset 255 not_null binary no_default_value
+# column_comment blob(24576) charset 255 blob binary
+  = column_name | data_type | full_data_type | character_maximum_length | numeric_precision | numeric_scale | datetime_precision | column_default | is_nullable | extra | table_name | column_comment
+  rows 0
+>>> c95cb9ca s4 SELECT kcu.constraint_name constraint_name, kcu.column_name column_name, kcu.referenced_table_name r
+# constraint_name var_string(256) charset 255
+# column_name var_string(256) charset 255
+# referenced_table_name var_string(256) charset 255 binary
+# referenced_column_name var_string(256) charset 255
+# ordinal_position long(10) charset 63 not_null unsigned
+# table_name var_string(256) charset 255 not_null binary no_default_value
+# delete_rule string(44) charset 255 not_null binary enum no_default_value
+# update_rule string(44) charset 255 not_null binary enum no_default_value
+  = constraint_name | column_name | referenced_table_name | referenced_column_name | ordinal_position | table_name | delete_rule | update_rule
+  rows 0
+  warning 1287 'BINARY expr' is deprecated and will be removed in a future release. Please use CAST instead
+  warning 1287 'BINARY expr' is deprecated and will be removed in a future release. Please use CAST instead
+  warning 1287 'BINARY expr' is deprecated and will be removed in a future release. Please use CAST instead
+  warning 1287 'BINARY expr' is deprecated and will be removed in a future release. Please use CAST instead
+  warning 1287 'BINARY expr' is deprecated and will be removed in a future release. Please use CAST instead
+  warning 1287 'BINARY expr' is deprecated and will be removed in a future release. Please use CAST instead
+  warning 1287 'BINARY expr' is deprecated and will be removed in a future release. Please use CAST instead
+>>> 3bc1a710 s4 SELECT table_name AS table_name, index_name AS index_name, column_name AS column_name, sub_part AS p
+# table_name var_string(256) charset 255 not_null binary no_default_value
+# index_name var_string(256) charset 255
+# column_name var_string(256) charset 255
+# partial longlong(21) charset 63
+# seq_in_index long(10) charset 63 not_null unsigned no_default_value
+# column_order var_string(4) charset 255
+# non_unique long(2) charset 63 not_null
+# index_type var_string(44) charset 255 not_null binary
+  = table_name | index_name | column_name | partial | seq_in_index | column_order | non_unique | index_type
+  rows 0
+  warning 1287 'BINARY expr' is deprecated and will be removed in a future release. Please use CAST instead
+  warning 1287 'BINARY expr' is deprecated and will be removed in a future release. Please use CAST instead
+>>> 02f79f0e s4 SELECT routine_name AS name, routine_definition AS definition FROM information_schema.routines WHERE
+# name var_string(256) charset 255 not_null no_default_value
+# definition blob(4294967295,31) charset 255 binary
+  = name | definition
+  rows 0
+>>> f6aad2fa s4 CREATE TABLE `User` ( `id` INTEGER NOT NULL AUTO_INCREMENT, `email` VARCHAR(191) NOT NULL, `name` VA
+  ok 0
+>>> 635cd93c s4 CREATE TABLE `Post` ( `id` VARCHAR(191) NOT NULL, `title` VARCHAR(191) NOT NULL, `body` TEXT NULL, `
+  ok 0
+>>> 22e4a5b3 s4 CREATE TABLE `Tag` ( `id` INTEGER NOT NULL AUTO_INCREMENT, `name` VARCHAR(191) NOT NULL, UNIQUE INDE
+  ok 0
+>>> e64b0141 s4 CREATE TABLE `_PostToTag` ( `A` VARCHAR(191) NOT NULL, `B` INTEGER NOT NULL, UNIQUE INDEX `_PostToTa
+  ok 0
+>>> d0324453 s4 ALTER TABLE `Post` ADD CONSTRAINT `Post_authorId_fkey` FOREIGN KEY (`authorId`) REFERENCES `User`(`i
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> d168a28a s4 ALTER TABLE `_PostToTag` ADD CONSTRAINT `_PostToTag_A_fkey` FOREIGN KEY (`A`) REFERENCES `Post`(`id`
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> c5e080a4 s4 ALTER TABLE `_PostToTag` ADD CONSTRAINT `_PostToTag_B_fkey` FOREIGN KEY (`B`) REFERENCES `Tag`(`id`)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> ada8e0f5 s5 USE `prisma`
+  ok 0
+>>> 0558bafa s6 USE `prisma`
+  ok 0
+>>> b4179ba9 s5 
+  left
+>>> 2783fa57 s7 USE `prisma`
+  ok 0
+>>> eb6b737c s8 USE `prisma`
+  ok 0
+>>> 094d9b4b s7 
+  left
+>>> a93a0b15 s8 SELECT GET_LOCK('prisma_migrate', 10)
+# GET_LOCK('prisma_migrate', 10) longlong(1) charset 63 binary
+  = GET_LOCK('prisma_migrate', 10)
+  1
+  rows 1
+>>> bb3517b0 s8 CREATE TABLE _prisma_migrations ( id VARCHAR(36) PRIMARY KEY NOT NULL, checksum VARCHAR(64) NOT NULL
+  ok 0
+>>> 08ed7c5b s8 INSERT INTO `_prisma_migrations` (`id`,`checksum`,`logs`,`started_at`,`finished_at`,`migration_name`
+  ok 1
+>>> 4f80e961 s9 USE `prisma`
+  ok 0
+>>> 0be7c773 s10 USE `prisma`
+  ok 0
+>>> 2d66f045 s9 
+  left
+>>> 9dc5a4b6 s11 USE `prisma`
+  ok 0
+>>> ee9ff5a1 s12 USE `prisma`
+  ok 0
+>>> da730ed4 s11 
+  left
+>>> ae1dcbc3 s12 SELECT `id`, `checksum`, `finished_at`, `migration_name`, `logs`, `rolled_back_at`, `started_at`, `a
+# id var_string(144) charset 255 not_null pri_key no_default_value part_key from prisma._prisma_migrations
+# checksum var_string(256) charset 255 not_null no_default_value from prisma._prisma_migrations
+# finished_at datetime(23,3) charset 63 binary from prisma._prisma_migrations
+# migration_name var_string(1020) charset 255 not_null no_default_value from prisma._prisma_migrations
+# logs blob(262140) charset 255 blob from prisma._prisma_migrations
+# rolled_back_at datetime(23,3) charset 63 binary from prisma._prisma_migrations
+# started_at datetime(23,3) charset 63 not_null binary from prisma._prisma_migrations
+# applied_steps_count long(10) charset 63 not_null unsigned from prisma._prisma_migrations
+  = id | checksum | finished_at | migration_name | logs | rolled_back_at | started_at | applied_steps_count
+  03284f76-e16a-42fb-b85b-759e50c6b247 | bebbff4b994614eed02508fe8bc684f6d0a666c53fc84ef14e905d0f42d93691 | 2026-12-26 08:42:45.504 | 1_init |  | \N | 2026-12-26 08:42:45.504 | 0
+  rows 1
+>>> 25db675b s12 CREATE DATABASE `prisma_migrate_shadow_db_848e5232-1afa-49c8-ae81-296af64d8d59`
+  ok 1
+>>> 4941609e s13 USE `prisma_migrate_shadow_db_848e5232-1afa-49c8-ae81-296af64d8d59`
+  ok 0
+>>> 368b6e4f s14 USE `prisma_migrate_shadow_db_848e5232-1afa-49c8-ae81-296af64d8d59`
+  ok 0
+>>> 5a783c42 s13 
+  left
+>>> d7016e07 s14 -- CreateTable CREATE TABLE `Post` ( `id` VARCHAR(191) NOT NULL, `title` VARCHAR(191) NOT NULL, `bod
+  ok 0
+>>> 585d86b0 s14 -- CreateTable CREATE TABLE `Tag` ( `id` INTEGER NOT NULL AUTO_INCREMENT, `name` VARCHAR(191) NOT NU
+  ok 0
+>>> 9f3db0c8 s14 -- CreateTable CREATE TABLE `_PostToTag` ( `A` VARCHAR(191) NOT NULL, `B` INTEGER NOT NULL, UNIQUE I
+  ok 0
+>>> e3ee391e s14 -- AddForeignKey ALTER TABLE `Post` ADD CONSTRAINT `Post_authorId_fkey` FOREIGN KEY (`authorId`) REF
+  error 1824 HY000 Failed to open the referenced table 'User'
+>>> eaec20df s14 -- AddForeignKey ALTER TABLE `_PostToTag` ADD CONSTRAINT `_PostToTag_A_fkey` FOREIGN KEY (`A`) REFER
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 417cb043 s14 -- AddForeignKey ALTER TABLE `_PostToTag` ADD CONSTRAINT `_PostToTag_B_fkey` FOREIGN KEY (`B`) REFER
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 9629fbb4 s14 SELECT TABLE_NAME AS view_name, VIEW_DEFINITION AS view_sql FROM INFORMATION_SCHEMA.VIEWS WHERE TABL
+# view_name var_string(256) charset 255 not_null binary no_default_value
+# view_sql blob(4294967295,31) charset 255 binary
+  = view_name | view_sql
+  rows 0
+>>> 51de866a s14 SELECT DISTINCT BINARY table_info.table_name AS table_name, table_info.create_options AS create_opti
+# table_name var_string(192) charset 63 binary
+# create_options var_string(1024) charset 255
+# table_comment blob(24576) charset 255 blob
+  = table_name | create_options | table_comment
+  Post |  | 
+  Tag |  | 
+  _PostToTag |  | 
+  rows 3
+  warning 1287 'BINARY expr' is deprecated and will be removed in a future release. Please use CAST instead
+  warning 1287 'BINARY expr' is deprecated and will be removed in a future release. Please use CAST instead
+  warning 1287 'BINARY expr' is deprecated and will be removed in a future release. Please use CAST instead
+  warning 1287 'BINARY expr' is deprecated and will be removed in a future release. Please use CAST instead
+>>> c7368fed s14 SELECT tc.table_schema AS namespace, tc.table_name AS table_name, tc.constraint_name AS constraint_n
+# namespace var_string(256) charset 255 not_null binary no_default_value
+# table_name var_string(256) charset 255 not_null binary no_default_value
+# constraint_name var_string(256) charset 255
+# constraint_type var_string(44) charset 255 binary
+# constraint_definition blob(4294967295) charset 255 blob binary no_default_value
+  = namespace | table_name | constraint_name | constraint_type | constraint_definition
+  rows 0
+>>> f501f753 s14 SELECT column_name column_name, data_type data_type, column_type full_data_type, character_maximum_l
+# column_name var_string(256) charset 255
+# data_type blob(201326580) charset 255 blob binary
+# full_data_type blob(67108860) charset 255 not_null blob binary no_default_value
+# character_maximum_length longlong(21) charset 63
+# numeric_precision longlong(10) charset 63 unsigned
+# numeric_scale longlong(10) charset 63 unsigned
+# datetime_precision long(10) charset 63 unsigned
+# column_default blob(262140) charset 255 blob binary
+# is_nullable var_string(12) charset 255 not_null
+# extra var_string(1024) charset 255
+# table_name var_string(256) charset 255 not_null binary no_default_value
+# column_comment blob(24576) charset 255 blob binary
+  = column_name | data_type | full_data_type | character_maximum_length | numeric_precision | numeric_scale | datetime_precision | column_default | is_nullable | extra | table_name | column_comment
+  id | varchar | varchar(191) | 191 | \N | \N | \N | \N | NO |  | Post | \N
+  id | int | int | \N | 10 | 0 | \N | \N | NO | auto_increment | Tag | \N
+  A | varchar | varchar(191) | 191 | \N | \N | \N | \N | NO |  | _PostToTag | \N
+  title | varchar | varchar(191) | 191 | \N | \N | \N | \N | NO |  | Post | \N
+  name | varchar | varchar(191) | 191 | \N | \N | \N | \N | NO |  | Tag | \N
+  B | int | int | \N | 10 | 0 | \N | \N | NO |  | _PostToTag | \N
+  body | text | text | 65535 | \N | \N | \N | \N | YES |  | Post | \N
+  published | tinyint | tinyint(1) | \N | 3 | 0 | \N | 0 | NO |  | Post | \N
+  authorId | int | int | \N | 10 | 0 | \N | \N | NO |  | Post | \N
+  rows 9
+>>> 760c0365 s14 SELECT kcu.constraint_name constraint_name, kcu.column_name column_name, kcu.referenced_table_name r
+# constraint_name var_string(256) charset 255
+# column_name var_string(256) charset 255
+# referenced_table_name var_string(256) charset 255 binary
+# referenced_column_name var_string(256) charset 255
+# ordinal_position long(10) charset 63 not_null unsigned
+# table_name var_string(256) charset 255 not_null binary no_default_value
+# delete_rule string(44) charset 255 not_null binary enum no_default_value
+# update_rule string(44) charset 255 not_null binary enum no_default_value
+  = constraint_name | column_name | referenced_table_name | referenced_column_name | ordinal_position | table_name | delete_rule | update_rule
+  _PostToTag_A_fkey | A | Post | id | 1 | _PostToTag | CASCADE | CASCADE
+  _PostToTag_B_fkey | B | Tag | id | 1 | _PostToTag | CASCADE | CASCADE
+  rows 2
+  warning 1287 'BINARY expr' is deprecated and will be removed in a future release. Please use CAST instead
+  warning 1287 'BINARY expr' is deprecated and will be removed in a future release. Please use CAST instead
+  warning 1287 'BINARY expr' is deprecated and will be removed in a future release. Please use CAST instead
+  warning 1287 'BINARY expr' is deprecated and will be removed in a future release. Please use CAST instead
+  warning 1287 'BINARY expr' is deprecated and will be removed in a future release. Please use CAST instead
+  warning 1287 'BINARY expr' is deprecated and will be removed in a future release. Please use CAST instead
+  warning 1287 'BINARY expr' is deprecated and will be removed in a future release. Please use CAST instead
+>>> 46eb8477 s14 SELECT table_name AS table_name, index_name AS index_name, column_name AS column_name, sub_part AS p
+# table_name var_string(256) charset 255 not_null binary no_default_value
+# index_name var_string(256) charset 255
+# column_name var_string(256) charset 255
+# partial longlong(21) charset 63
+# seq_in_index long(10) charset 63 not_null unsigned no_default_value
+# column_order var_string(4) charset 255
+# non_unique long(2) charset 63 not_null
+# index_type var_string(44) charset 255 not_null binary
+  = table_name | index_name | column_name | partial | seq_in_index | column_order | non_unique | index_type
+  Post | PRIMARY | id | \N | 1 | A | 0 | BTREE
+  Post | Post_authorId_published_idx | authorId | \N | 1 | A | 1 | BTREE
+  Post | Post_authorId_published_idx | published | \N | 2 | A | 1 | BTREE
+  Tag | PRIMARY | id | \N | 1 | A | 0 | BTREE
+  Tag | Tag_name_key | name | \N | 1 | A | 0 | BTREE
+  _PostToTag | _PostToTag_AB_unique | A | \N | 1 | A | 0 | BTREE
+  _PostToTag | _PostToTag_AB_unique | B | \N | 2 | A | 0 | BTREE
+  _PostToTag | _PostToTag_B_index | B | \N | 1 | A | 1 | BTREE
+  rows 8
+  warning 1287 'BINARY expr' is deprecated and will be removed in a future release. Please use CAST instead
+  warning 1287 'BINARY expr' is deprecated and will be removed in a future release. Please use CAST instead
+>>> 2b80d10d s14 SELECT routine_name AS name, routine_definition AS definition FROM information_schema.routines WHERE
+# name var_string(256) charset 255 not_null no_default_value
+# definition blob(4294967295,31) charset 255 binary
+  = name | definition
+  rows 0
+>>> cf5338b1 s12 DROP DATABASE IF EXISTS `prisma_migrate_shadow_db_848e5232-1afa-49c8-ae81-296af64d8d59`
+  ok 3
+>>> bc485afb s12 CREATE DATABASE `prisma_migrate_shadow_db_c2e2b28f-129e-445a-9ce0-dc14fa664121`
+  ok 1
+>>> 4d24354c s15 USE `prisma_migrate_shadow_db_c2e2b28f-129e-445a-9ce0-dc14fa664121`
+  ok 0
+>>> d84db2c5 s16 USE `prisma_migrate_shadow_db_c2e2b28f-129e-445a-9ce0-dc14fa664121`
+  ok 0
+>>> e8a44ee0 s15 
+  left
+>>> 9ae545b5 s16 -- CreateTable CREATE TABLE `Post` ( `id` VARCHAR(191) NOT NULL, `title` VARCHAR(191) NOT NULL, `bod
+  ok 0
+>>> b03c7f8a s16 -- CreateTable CREATE TABLE `Tag` ( `id` INTEGER NOT NULL AUTO_INCREMENT, `name` VARCHAR(191) NOT NU
+  ok 0
+>>> abd13336 s16 -- CreateTable CREATE TABLE `_PostToTag` ( `A` VARCHAR(191) NOT NULL, `B` INTEGER NOT NULL, UNIQUE I
+  ok 0
+>>> e64b0944 s16 -- AddForeignKey ALTER TABLE `Post` ADD CONSTRAINT `Post_authorId_fkey` FOREIGN KEY (`authorId`) REF
+  error 1824 HY000 Failed to open the referenced table 'User'
+>>> dec3f1f5 s16 -- AddForeignKey ALTER TABLE `_PostToTag` ADD CONSTRAINT `_PostToTag_A_fkey` FOREIGN KEY (`A`) REFER
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 43fbd7a9 s16 -- AddForeignKey ALTER TABLE `_PostToTag` ADD CONSTRAINT `_PostToTag_B_fkey` FOREIGN KEY (`B`) REFER
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 4421b939 s12 DROP DATABASE IF EXISTS `prisma_migrate_shadow_db_c2e2b28f-129e-445a-9ce0-dc14fa664121`
+  ok 3
+>>> 9a42f66e s12 SELECT GET_LOCK('prisma_migrate', 10)
+# GET_LOCK('prisma_migrate', 10) longlong(1) charset 63 binary
+  = GET_LOCK('prisma_migrate', 10)
+  0
+  rows 1
+>>> a36208a2 s12 SELECT DISTINCT BINARY table_info.table_name AS table_name FROM information_schema.tables AS table_i
+# table_name var_string(192) charset 63 binary
+  = table_name
+  Post
+  Tag
+  User
+  _PostToTag
+  _prisma_migrations
+  rows 5
+  warning 1287 'BINARY expr' is deprecated and will be removed in a future release. Please use CAST instead
+  warning 1287 'BINARY expr' is deprecated and will be removed in a future release. Please use CAST instead
+  warning 1287 'BINARY expr' is deprecated and will be removed in a future release. Please use CAST instead
+  warning 1287 'BINARY expr' is deprecated and will be removed in a future release. Please use CAST instead
+>>> ad1dca30 s12 SELECT `id`, `checksum`, `finished_at`, `migration_name`, `logs`, `rolled_back_at`, `started_at`, `a
+# id var_string(144) charset 255 not_null pri_key no_default_value part_key from prisma._prisma_migrations
+# checksum var_string(256) charset 255 not_null no_default_value from prisma._prisma_migrations
+# finished_at datetime(23,3) charset 63 binary from prisma._prisma_migrations
+# migration_name var_string(1020) charset 255 not_null no_default_value from prisma._prisma_migrations
+# logs blob(262140) charset 255 blob from prisma._prisma_migrations
+# rolled_back_at datetime(23,3) charset 63 binary from prisma._prisma_migrations
+# started_at datetime(23,3) charset 63 not_null binary from prisma._prisma_migrations
+# applied_steps_count long(10) charset 63 not_null unsigned from prisma._prisma_migrations
+  = id | checksum | finished_at | migration_name | logs | rolled_back_at | started_at | applied_steps_count
+  03284f76-e16a-42fb-b85b-759e50c6b247 | bebbff4b994614eed02508fe8bc684f6d0a666c53fc84ef14e905d0f42d93691 | 2026-12-26 08:42:45.504 | 1_init |  | \N | 2026-12-26 08:42:45.504 | 0
+  rows 1
+>>> 9b42f801 s12 SELECT GET_LOCK('prisma_migrate', 10)
+# GET_LOCK('prisma_migrate', 10) longlong(1) charset 63 binary
+  = GET_LOCK('prisma_migrate', 10)
+  0
+  rows 1
+>>> a4620a35 s12 SELECT DISTINCT BINARY table_info.table_name AS table_name FROM information_schema.tables AS table_i
+# table_name var_string(192) charset 63 binary
+  = table_name
+  Post
+  Tag
+  User
+  _PostToTag
+  _prisma_migrations
+  rows 5
+  warning 1287 'BINARY expr' is deprecated and will be removed in a future release. Please use CAST instead
+  warning 1287 'BINARY expr' is deprecated and will be removed in a future release. Please use CAST instead
+  warning 1287 'BINARY expr' is deprecated and will be removed in a future release. Please use CAST instead
+  warning 1287 'BINARY expr' is deprecated and will be removed in a future release. Please use CAST instead
+>>> 6a3c980b s12 INSERT INTO `_prisma_migrations` (`id`,`checksum`,`started_at`,`migration_name`) VALUES ('67344149-0
+  ok 1
+>>> 11ad389a s12 -- AlterTable ALTER TABLE `User` ADD COLUMN `nick` VARCHAR(191) NOT NULL DEFAULT 'n', MODIFY `name` 
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 020f1c41 s12 UPDATE `_prisma_migrations` SET `applied_steps_count` = (`applied_steps_count` + 1) WHERE `id` = '67
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 515fcc46 s12 UPDATE `_prisma_migrations` SET `finished_at` = '2026-12-26 08:42:57.723551' WHERE `id` = '67344149-
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 3fb40448 s17 USE `prisma`
+  ok 0
+>>> 01ad109b s18 USE `prisma`
+  ok 0
+>>> b5198d4e s17 
+  left
+>>> 476c2f3e s19 USE `prisma`
+  ok 0
+>>> 9f59772e s20 USE `prisma`
+  ok 0
+>>> 873dd56c s19 
+  left
+>>> 6cf2380b s21 USE `prisma`
+  ok 0
+>>> c6a34d14 s22 USE `prisma`
+  ok 0
+>>> 0f8f00cf s21 
+  left
+>>> a7c68479 s23 USE `prisma`
+  ok 0
+>>> f14a036a s24 USE `prisma`
+  ok 0
+>>> 65754b4d s23 
+  left
+>>> c98a5ac7 s25 USE `prisma`
+  ok 0
+>>> 6c84afe0 s26 USE `prisma`
+  ok 0
+>>> b339fafb s25 
+  left
+>>> 67e1fa77 s26 DROP DATABASE `prisma`
+  ok 5
+>>> b79b07f2 s26 CREATE DATABASE `prisma`
+  ok 1
+>>> 6d84b173 s26 USE `prisma`
+  ok 0
+>>> d87f96c1 s26 SELECT GET_LOCK('prisma_migrate', 10)
+# GET_LOCK('prisma_migrate', 10) longlong(1) charset 63 binary
+  = GET_LOCK('prisma_migrate', 10)
+  0
+  rows 1
+>>> acf70764 s26 CREATE TABLE _prisma_migrations ( id VARCHAR(36) PRIMARY KEY NOT NULL, checksum VARCHAR(64) NOT NULL
+  ok 0
+>>> 2c1d3422 s26 INSERT INTO `_prisma_migrations` (`id`,`checksum`,`started_at`,`migration_name`) VALUES ('f5501a92-5
+  ok 1
+>>> 84d7d466 s26 -- CreateTable CREATE TABLE `Post` ( `id` VARCHAR(191) NOT NULL, `title` VARCHAR(191) NOT NULL, `bod
+  ok 0
+>>> fe0b0b51 s26 -- CreateTable CREATE TABLE `Tag` ( `id` INTEGER NOT NULL AUTO_INCREMENT, `name` VARCHAR(191) NOT NU
+  ok 0
+>>> 7bcec81b s26 -- CreateTable CREATE TABLE `_PostToTag` ( `A` VARCHAR(191) NOT NULL, `B` INTEGER NOT NULL, UNIQUE I
+  ok 0
+>>> 0599829d s26 -- AddForeignKey ALTER TABLE `Post` ADD CONSTRAINT `Post_authorId_fkey` FOREIGN KEY (`authorId`) REF
+  error 1824 HY000 Failed to open the referenced table 'User'
+>>> 7b2b833c s26 -- AddForeignKey ALTER TABLE `_PostToTag` ADD CONSTRAINT `_PostToTag_A_fkey` FOREIGN KEY (`A`) REFER
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> bd6a3f56 s26 -- AddForeignKey ALTER TABLE `_PostToTag` ADD CONSTRAINT `_PostToTag_B_fkey` FOREIGN KEY (`B`) REFER
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> a1923733 s26 UPDATE `_prisma_migrations` SET `applied_steps_count` = (`applied_steps_count` + 1) WHERE `id` = 'f5
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 36dcb432 s26 UPDATE `_prisma_migrations` SET `finished_at` = '2026-12-26 08:43:33.174543' WHERE `id` = 'f5501a92-
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 76a06b68 s26 INSERT INTO `_prisma_migrations` (`id`,`checksum`,`started_at`,`migration_name`) VALUES ('dd16a287-c
+  ok 1
+>>> d956cadd s26 -- AlterTable ALTER TABLE `User` ADD COLUMN `nick` VARCHAR(191) NOT NULL DEFAULT 'n', MODIFY `name` 
+  error 1146 42S02 Table 'prisma.User' doesn't exist
+>>> a7065f13 s26 UPDATE `_prisma_migrations` SET `applied_steps_count` = (`applied_steps_count` + 1) WHERE `id` = 'dd
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 6b1f87aa s26 UPDATE `_prisma_migrations` SET `finished_at` = '2026-12-26 08:43:33.197463' WHERE `id` = 'dd16a287-
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 79578fa5 s27 USE `prisma`
+  ok 0
+>>> 125435e6 s28 USE `prisma`
+  ok 0
+>>> 508a3919 s27 
+  left
+>>> ad8886a3 s29 USE `prisma`
+  ok 0
+>>> 967a8ba9 s30 USE `prisma`
+  ok 0
+>>> 1ecf0bf7 s29 
+  left
+>>> 7a285336 s30 SELECT GET_LOCK('prisma_migrate', 10)
+# GET_LOCK('prisma_migrate', 10) longlong(1) charset 63 binary
+  = GET_LOCK('prisma_migrate', 10)
+  0
+  rows 1
+>>> 255cc804 s31 USE `prisma`
+  ok 0
+>>> 6edf35fb s32 USE `prisma`
+  ok 0
+>>> 17d535da s31 
+  left
+>>> e692c71f s32 BEGIN
+  ok 0
+>>> fb132fed s32 INSERT INTO `prisma`.`User` (`id`,`email`,`name`,`nick`,`role`,`score`,`balance`,`big`,`bin`,`meta`,
+  error 1146 42S02 Table 'prisma.User' doesn't exist
+>>> 2eb303dd s32 INSERT INTO `prisma`.`Post` (`id`,`title`,`published`,`authorId`) VALUES ('p1','t1',0,1)
+  ok 1
+>>> 143d90c2 s32 INSERT INTO `prisma`.`Tag` (`id`,`name`) VALUES (NULL,'x')
+  ok 1 id 1
+>>> ca1fb880 s32 INSERT IGNORE INTO `prisma`.`_PostToTag` (`A`,`B`) VALUES ('p1',1)
+  ok 1
+>>> 0574c805 s32 INSERT INTO `prisma`.`Tag` (`id`,`name`) VALUES (NULL,'y')
+  ok 1 id 2
+>>> 801f0393 s32 INSERT IGNORE INTO `prisma`.`_PostToTag` (`A`,`B`) VALUES ('p1',2)
+  ok 1
+>>> 4fd051aa s32 INSERT INTO `prisma`.`Post` (`id`,`title`,`published`,`authorId`) VALUES ('p2','t2',1,1)
+  ok 1
+>>> a237f289 s32 SELECT `prisma`.`User`.`id`, `prisma`.`User`.`email`, `prisma`.`User`.`name`, `prisma`.`User`.`nick`
+  error 1146 42S02 Table 'prisma.User' doesn't exist
+>>> 54ad3437 s32 COMMIT
+  ok 0
+>>> e592c58c s32 BEGIN
+  ok 0
+>>> 7f0e18a0 s32 INSERT IGNORE INTO `prisma`.`User` (`email`,`nick`,`role`,`score`,`balance`,`big`,`createdAt`,`updat
+  error 1146 42S02 Table 'prisma.User' doesn't exist
+>>> 53ad32a4 s32 COMMIT
+  ok 0
+>>> f2dc8f79 s32 SELECT `prisma`.`User`.`id`, `prisma`.`User`.`email`, `prisma`.`User`.`name`, `prisma`.`User`.`nick`
+  error 1146 42S02 Table 'prisma.User' doesn't exist
+>>> a2f72fec s32 SELECT `prisma`.`Post`.`id`, `prisma`.`Post`.`title`, `prisma`.`Post`.`body`, `prisma`.`Post`.`publi
+# id var_string(764) charset 255 not_null pri_key no_default_value part_key from prisma.Post
+# title var_string(764) charset 255 not_null no_default_value from prisma.Post
+# body blob(262140) charset 255 blob from prisma.Post
+# published tiny(1) charset 63 not_null part_key from prisma.Post
+# authorId long(11) charset 63 not_null multiple_key no_default_value part_key from prisma.Post
+  = id | title | body | published | authorId
+  p2 | t2 | \N | 1 | 1
+  p1 | t1 | \N | 0 | 1
+  rows 2
+>>> b9e5c356 s32 SELECT `prisma`.`_PostToTag`.`A`, `prisma`.`_PostToTag`.`B` FROM `prisma`.`_PostToTag` WHERE `prisma
+# A var_string(764) charset 255 not_null pri_key no_default_value part_key from prisma._PostToTag
+# B long(11) charset 63 not_null pri_key multiple_key no_default_value part_key from prisma._PostToTag
+  = A | B
+  p1 | 1
+  p1 | 2
+  rows 2
+>>> d6408a8f s32 SELECT `prisma`.`Tag`.`id`, `prisma`.`Tag`.`name` FROM `prisma`.`Tag` WHERE `prisma`.`Tag`.`id` IN (
+# id long(11) charset 63 not_null pri_key auto_increment part_key from prisma.Tag
+# name var_string(764) charset 255 not_null unique_key no_default_value part_key from prisma.Tag
+  = id | name
+  1 | x
+  2 | y
+  rows 2
+>>> 1b87a8a1 s32 SELECT `prisma`.`User`.`id`, `prisma`.`User`.`email`, `prisma`.`User`.`name`, `prisma`.`User`.`nick`
+  error 1146 42S02 Table 'prisma.User' doesn't exist
+>>> e892ca45 s32 BEGIN
+  ok 0
+>>> caf3a1ed s32 SELECT `prisma`.`User`.`id` FROM `prisma`.`User` WHERE (`prisma`.`User`.`email` = 'b@x.io' AND 1=1)
+  error 1146 42S02 Table 'prisma.User' doesn't exist
+>>> 24eb4e14 s32 UPDATE `prisma`.`User` SET `name` = 'B', `updatedAt` = '2026-12-26 08:43:37.173000' WHERE (`prisma`.
+  error 1146 42S02 Table 'prisma.User' doesn't exist
+>>> ca82fb72 s32 SELECT `prisma`.`User`.`id`, `prisma`.`User`.`email`, `prisma`.`User`.`name`, `prisma`.`User`.`nick`
+  error 1146 42S02 Table 'prisma.User' doesn't exist
+>>> 56ad375d s32 COMMIT
+  ok 0
+>>> e792c8b2 s32 BEGIN
+  ok 0
+>>> 42281cb8 s32 SELECT `prisma`.`User`.`id` FROM `prisma`.`User` WHERE (`prisma`.`User`.`id` = 1 AND 1=1) LIMIT 1 OF
+  error 1146 42S02 Table 'prisma.User' doesn't exist
+>>> 28fe5d91 s32 UPDATE `prisma`.`User` SET `score` = (`prisma`.`User`.`score` + '2'), `updatedAt` = '2026-12-26 08:4
+  error 1146 42S02 Table 'prisma.User' doesn't exist
+>>> 0280af5e s32 SELECT `prisma`.`Post`.`id`, `prisma`.`Post`.`authorId` FROM `prisma`.`Post` WHERE (1=1 AND `prisma`
+# id var_string(764) charset 255 not_null pri_key no_default_value part_key from prisma.Post
+# authorId long(11) charset 63 not_null multiple_key no_default_value part_key from prisma.Post
+  = id | authorId
+  p1 | 1
+  p2 | 1
+  rows 2
+>>> c02cd2d9 s32 UPDATE `prisma`.`Post` SET `published` = 1 WHERE (`prisma`.`Post`.`id` IN ('p1','p2') AND 1=1)
+  ok 1 Rows matched: 2  Changed: 1  Warnings: 0
+>>> 55ad35ca s32 COMMIT
+  ok 0
+>>> 20d2a66a s32 SELECT AVG(`score`) AS `_avg$score`, SUM(`balance`) AS `_sum$balance`, COUNT(*) AS `_count$_all`, MA
+  error 1146 42S02 Table 'prisma.User' doesn't exist
+>>> 10cb7a64 s32 SELECT COUNT(*) AS `_count$_all`, `prisma`.`User`.`role` FROM `prisma`.`User` WHERE 1=1 GROUP BY `pr
+  error 1146 42S02 Table 'prisma.User' doesn't exist
+>>> fbea3830 s32 SELECT `prisma`.`User`.`id`, `prisma`.`User`.`email`, `prisma`.`User`.`name`, `prisma`.`User`.`nick`
+  error 1146 42S02 Table 'prisma.User' doesn't exist
+>>> 6c713b13 s32 SELECT `prisma`.`User`.`id`, `prisma`.`User`.`email`, `prisma`.`User`.`name`, `prisma`.`User`.`nick`
+  error 1146 42S02 Table 'prisma.User' doesn't exist
+>>> f0ece808 s32 SELECT COUNT(*) AS `_count$_all` FROM (SELECT `prisma`.`Post`.`id` FROM `prisma`.`Post` LEFT JOIN `p
+  error 1146 42S02 Table 'prisma.User' doesn't exist
+>>> e292c0d3 s32 BEGIN
+  ok 0
+>>> 1a55fec8 s32 SELECT `prisma`.`Post`.`id`, `prisma`.`Post`.`title`, `prisma`.`Post`.`body`, `prisma`.`Post`.`publi
+# id var_string(764) charset 255 not_null pri_key no_default_value part_key from prisma.Post
+# title var_string(764) charset 255 not_null no_default_value from prisma.Post
+# body blob(262140) charset 255 blob from prisma.Post
+# published tiny(1) charset 63 not_null part_key from prisma.Post
+# authorId long(11) charset 63 not_null multiple_key no_default_value part_key from prisma.Post
+  = id | title | body | published | authorId
+  p2 | t2 | \N | 1 | 1
+  rows 1
+>>> 032961c9 s32 DELETE FROM `prisma`.`Post` WHERE (`prisma`.`Post`.`id` = 'p2' AND 1=1)
+  ok 1
+>>> ba6a3aa3 s32 DELETE FROM `prisma`.`Tag` WHERE NOT EXISTS(SELECT `t0`.`B` FROM `prisma`.`_PostToTag` AS `t0` INNER
+  ok 0
+>>> 50ad2deb s32 COMMIT
+  ok 0
+>>> 05c00b77 s32 SET TRANSACTION ISOLATION LEVEL SERIALIZABLE
+  ok 0
+>>> e192bf40 s32 BEGIN
+  ok 0
+>>> ded77afb s32 SELECT * FROM User WHERE id = 1 FOR UPDATE
+  error 1146 42S02 Table 'prisma.User' doesn't exist
+>>> 5c02c278 s32 SELECT `prisma`.`User`.`id`, `prisma`.`User`.`email`, `prisma`.`User`.`name`, `prisma`.`User`.`nick`
+  error 1146 42S02 Table 'prisma.User' doesn't exist
+>>> 4290b702 s32 DELETE FROM `prisma`.`User` WHERE (`prisma`.`User`.`id` = 1 AND 1=1)
+  error 1146 42S02 Table 'prisma.User' doesn't exist
+>>> 4fad2c58 s32 COMMIT
+  ok 0
+>>> e492c3f9 s32 BEGIN
+  ok 0
+>>> 5b4557b9 s32 INSERT INTO `prisma`.`User` (`id`,`email`,`nick`,`role`,`score`,`balance`,`big`,`createdAt`,`updated
+  error 1146 42S02 Table 'prisma.User' doesn't exist
+>>> b4433fea s32 ROLLBACK
+  ok 0

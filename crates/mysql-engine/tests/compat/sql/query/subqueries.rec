@@ -83,7 +83,7 @@
   rows 4
 >>> 04b5ecda s1 SELECT * FROM (SELECT u, MAX(t) AS m FROM o GROUP BY u) d JOIN u ON u.id = d.u
 # u long(11) charset 63 part_key from test.d (o.u)
-# m long(11) charset 63 from .d (.m)
+# m long(11) charset 63
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.u
 # n var_string(20) charset 255 from test.u
   = u | m | id | n
@@ -95,8 +95,8 @@
 >>> 02052808 s1 SELECT * FROM (SELECT 1 AS a, 2 AS a) d
   error 1060 42S21 Duplicate column name 'a'
 >>> 8ddc1f26 s1 SELECT * FROM (SELECT 1, 2) d (x, y)
-# x long(2) charset 63 not_null from .d (.x)
-# y long(2) charset 63 not_null from .d (.y)
+# x long(2) charset 63 not_null
+# y long(2) charset 63 not_null
   = x | y
   1 | 2
   rows 1
@@ -106,7 +106,7 @@
   3
   rows 1
 >>> 696976e0 s1 WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5) SELECT * FROM n
-# i longlong(2) charset 63 from .n (.i)
+# i longlong(2) charset 63
   = i
   1
   2

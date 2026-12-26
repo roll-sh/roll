@@ -80,7 +80,7 @@
 # Database Collation var_string(128,31) charset 255 not_null
 # Created timestamp(0) charset 63 not_null binary
   = Trigger | sql_mode | SQL Original Statement | character_set_client | collation_connection | Database Collation | Created
-  bi | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION | CREATE DEFINER=`root`@`localhost` TRIGGER `bi` BEFORE INSERT ON `t` FOR EACH ROW BEGIN IF NEW.a < 0 THEN SET NEW.a = 0; END IF; SET NEW.log = CONCAT('i', NEW.a); END | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci | 2026-12-26 08:33:29.66
+  bi | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION | CREATE DEFINER=`root`@`localhost` TRIGGER `bi` BEFORE INSERT ON `t` FOR EACH ROW BEGIN IF NEW.a < 0 THEN SET NEW.a = 0; END IF; SET NEW.log = CONCAT('i', NEW.a); END | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci | 2026-01-01 00:00:00.50
   rows 1
 >>> 3d0519eb s1 SHOW CREATE PROCEDURE c
 # Procedure var_string(256,31) charset 255 not_null
@@ -103,65 +103,65 @@
   f | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION | CREATE DEFINER=`root`@`localhost` FUNCTION `f`(a INT) RETURNS int\n    DETERMINISTIC\nRETURN a * 2 | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci
   rows 1
 >>> 854e81aa s1 SELECT * FROM information_schema.triggers WHERE trigger_schema = 'test' ORDER BY trigger_name
-# TRIGGER_CATALOG var_string(256) charset 255 not_null binary no_default_value from information_schema.triggers (catalogs.TRIGGER_CATALOG)
-# TRIGGER_SCHEMA var_string(256) charset 255 not_null binary no_default_value from information_schema.triggers (schemata.TRIGGER_SCHEMA)
-# TRIGGER_NAME var_string(256) charset 255 not_null no_default_value from information_schema.triggers
-# EVENT_MANIPULATION string(24) charset 255 not_null binary enum no_default_value from information_schema.triggers
-# EVENT_OBJECT_CATALOG var_string(256) charset 255 not_null binary no_default_value from information_schema.triggers (catalogs.EVENT_OBJECT_CATALOG)
-# EVENT_OBJECT_SCHEMA var_string(256) charset 255 not_null binary no_default_value from information_schema.triggers (schemata.EVENT_OBJECT_SCHEMA)
-# EVENT_OBJECT_TABLE var_string(256) charset 255 not_null binary no_default_value from information_schema.triggers (tables.EVENT_OBJECT_TABLE)
-# ACTION_ORDER long(10) charset 63 not_null unsigned no_default_value from information_schema.triggers
+# TRIGGER_CATALOG var_string(256) charset 255 not_null binary no_default_value
+# TRIGGER_SCHEMA var_string(256) charset 255 not_null binary no_default_value
+# TRIGGER_NAME var_string(256) charset 255 not_null no_default_value
+# EVENT_MANIPULATION string(24) charset 255 not_null binary enum no_default_value
+# EVENT_OBJECT_CATALOG var_string(256) charset 255 not_null binary no_default_value
+# EVENT_OBJECT_SCHEMA var_string(256) charset 255 not_null binary no_default_value
+# EVENT_OBJECT_TABLE var_string(256) charset 255 not_null binary no_default_value
+# ACTION_ORDER long(10) charset 63 not_null unsigned no_default_value
 # ACTION_CONDITION null(0) binary
-# ACTION_STATEMENT blob(4294967295) charset 255 not_null blob binary no_default_value from information_schema.triggers
+# ACTION_STATEMENT blob(4294967295) charset 255 not_null blob binary no_default_value
 # ACTION_ORIENTATION var_string(12,31) charset 255 not_null
-# ACTION_TIMING string(24) charset 255 not_null binary enum no_default_value from information_schema.triggers
+# ACTION_TIMING string(24) charset 255 not_null binary enum no_default_value
 # ACTION_REFERENCE_OLD_TABLE null(0) binary
 # ACTION_REFERENCE_NEW_TABLE null(0) binary
 # ACTION_REFERENCE_OLD_ROW var_string(12,31) charset 255 not_null
 # ACTION_REFERENCE_NEW_ROW var_string(12,31) charset 255 not_null
-# CREATED timestamp(22,2) charset 63 not_null binary no_default_value from information_schema.triggers
-# SQL_MODE string(2080) charset 255 not_null binary set no_default_value from information_schema.triggers
-# DEFINER var_string(1152) charset 255 not_null binary no_default_value from information_schema.triggers
-# CHARACTER_SET_CLIENT var_string(256) charset 255 not_null no_default_value from information_schema.triggers (character_sets.CHARACTER_SET_CLIENT)
-# COLLATION_CONNECTION var_string(256) charset 255 not_null no_default_value from information_schema.triggers (collations.COLLATION_CONNECTION)
-# DATABASE_COLLATION var_string(256) charset 255 not_null no_default_value from information_schema.triggers (collations.DATABASE_COLLATION)
+# CREATED timestamp(22,2) charset 63 not_null binary no_default_value
+# SQL_MODE string(2080) charset 255 not_null binary set no_default_value
+# DEFINER var_string(1152) charset 255 not_null binary no_default_value
+# CHARACTER_SET_CLIENT var_string(256) charset 255 not_null no_default_value
+# COLLATION_CONNECTION var_string(256) charset 255 not_null no_default_value
+# DATABASE_COLLATION var_string(256) charset 255 not_null no_default_value
   = TRIGGER_CATALOG | TRIGGER_SCHEMA | TRIGGER_NAME | EVENT_MANIPULATION | EVENT_OBJECT_CATALOG | EVENT_OBJECT_SCHEMA | EVENT_OBJECT_TABLE | ACTION_ORDER | ACTION_CONDITION | ACTION_STATEMENT | ACTION_ORIENTATION | ACTION_TIMING | ACTION_REFERENCE_OLD_TABLE | ACTION_REFERENCE_NEW_TABLE | ACTION_REFERENCE_OLD_ROW | ACTION_REFERENCE_NEW_ROW | CREATED | SQL_MODE | DEFINER | CHARACTER_SET_CLIENT | COLLATION_CONNECTION | DATABASE_COLLATION
   def | test | ad | DELETE | def | test | t | 1 | \N | INSERT INTO l VALUES (CONCAT('gone ', OLD.a)) | ROW | AFTER | \N | \N | OLD | NEW | * | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION | root@localhost | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci
   def | test | bi | INSERT | def | test | t | 1 | \N | BEGIN IF NEW.a < 0 THEN SET NEW.a = 0; END IF; SET NEW.log = CONCAT('i', NEW.a); END | ROW | BEFORE | \N | \N | OLD | NEW | * | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION | root@localhost | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci
   def | test | bu | UPDATE | def | test | t | 1 | \N | IF NEW.a > 100 THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'too much'; END IF | ROW | BEFORE | \N | \N | OLD | NEW | * | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION | root@localhost | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci
   rows 3
 >>> ea839302 s1 SELECT * FROM information_schema.routines WHERE routine_schema = 'test' ORDER BY routine_name
-# SPECIFIC_NAME var_string(256) charset 255 not_null no_default_value from information_schema.routines
-# ROUTINE_CATALOG var_string(256) charset 255 not_null binary no_default_value from information_schema.routines (catalogs.ROUTINE_CATALOG)
-# ROUTINE_SCHEMA var_string(256) charset 255 not_null binary no_default_value from information_schema.routines (schemata.ROUTINE_SCHEMA)
-# ROUTINE_NAME var_string(256) charset 255 not_null no_default_value from information_schema.routines
-# ROUTINE_TYPE string(36) charset 255 not_null binary enum no_default_value from information_schema.routines
-# DATA_TYPE blob(201326580) charset 255 blob binary from information_schema.routines (.DATA_TYPE)
-# CHARACTER_MAXIMUM_LENGTH longlong(21) charset 63 from information_schema.routines (.CHARACTER_MAXIMUM_LENGTH)
-# CHARACTER_OCTET_LENGTH longlong(21) charset 63 from information_schema.routines (.CHARACTER_OCTET_LENGTH)
-# NUMERIC_PRECISION long(10) charset 63 unsigned from information_schema.routines
-# NUMERIC_SCALE long(10) charset 63 unsigned from information_schema.routines
-# DATETIME_PRECISION long(10) charset 63 unsigned from information_schema.routines
-# CHARACTER_SET_NAME var_string(256) charset 255 from information_schema.routines (.CHARACTER_SET_NAME)
-# COLLATION_NAME var_string(256) charset 255 from information_schema.routines (.COLLATION_NAME)
-# DTD_IDENTIFIER blob(201326580) charset 255 blob binary from information_schema.routines (.DTD_IDENTIFIER)
-# ROUTINE_BODY var_string(32) charset 255 not_null from information_schema.routines (.ROUTINE_BODY)
-# ROUTINE_DEFINITION blob(4294967295) charset 255 blob binary from information_schema.routines (.ROUTINE_DEFINITION)
+# SPECIFIC_NAME var_string(256) charset 255 not_null no_default_value
+# ROUTINE_CATALOG var_string(256) charset 255 not_null binary no_default_value
+# ROUTINE_SCHEMA var_string(256) charset 255 not_null binary no_default_value
+# ROUTINE_NAME var_string(256) charset 255 not_null no_default_value
+# ROUTINE_TYPE string(36) charset 255 not_null binary enum no_default_value
+# DATA_TYPE blob(201326580) charset 255 blob binary
+# CHARACTER_MAXIMUM_LENGTH longlong(21) charset 63
+# CHARACTER_OCTET_LENGTH longlong(21) charset 63
+# NUMERIC_PRECISION long(10) charset 63 unsigned
+# NUMERIC_SCALE long(10) charset 63 unsigned
+# DATETIME_PRECISION long(10) charset 63 unsigned
+# CHARACTER_SET_NAME var_string(256) charset 255
+# COLLATION_NAME var_string(256) charset 255
+# DTD_IDENTIFIER blob(201326580) charset 255 blob binary
+# ROUTINE_BODY var_string(32) charset 255 not_null
+# ROUTINE_DEFINITION blob(4294967295) charset 255 blob binary
 # EXTERNAL_NAME null(0) binary
-# EXTERNAL_LANGUAGE var_string(256) charset 255 not_null binary from information_schema.routines
+# EXTERNAL_LANGUAGE var_string(256) charset 255 not_null binary
 # PARAMETER_STYLE var_string(12,31) charset 255 not_null
-# IS_DETERMINISTIC var_string(12) charset 255 not_null from information_schema.routines (.IS_DETERMINISTIC)
-# SQL_DATA_ACCESS string(68) charset 255 not_null binary enum no_default_value from information_schema.routines
+# IS_DETERMINISTIC var_string(12) charset 255 not_null
+# SQL_DATA_ACCESS string(68) charset 255 not_null binary enum no_default_value
 # SQL_PATH null(0) binary
-# SECURITY_TYPE string(28) charset 255 not_null binary enum no_default_value from information_schema.routines
-# CREATED timestamp(19) charset 63 not_null binary no_default_value from information_schema.routines
-# LAST_ALTERED timestamp(19) charset 63 not_null binary no_default_value from information_schema.routines
-# SQL_MODE string(2080) charset 255 not_null binary set no_default_value from information_schema.routines
-# ROUTINE_COMMENT blob(262140) charset 255 not_null blob binary no_default_value from information_schema.routines
-# DEFINER var_string(1152) charset 255 not_null binary no_default_value from information_schema.routines
-# CHARACTER_SET_CLIENT var_string(256) charset 255 not_null no_default_value from information_schema.routines (character_sets.CHARACTER_SET_CLIENT)
-# COLLATION_CONNECTION var_string(256) charset 255 not_null no_default_value from information_schema.routines (collations.COLLATION_CONNECTION)
-# DATABASE_COLLATION var_string(256) charset 255 not_null no_default_value from information_schema.routines (collations.DATABASE_COLLATION)
+# SECURITY_TYPE string(28) charset 255 not_null binary enum no_default_value
+# CREATED timestamp(19) charset 63 not_null binary no_default_value
+# LAST_ALTERED timestamp(19) charset 63 not_null binary no_default_value
+# SQL_MODE string(2080) charset 255 not_null binary set no_default_value
+# ROUTINE_COMMENT blob(262140) charset 255 not_null blob binary no_default_value
+# DEFINER var_string(1152) charset 255 not_null binary no_default_value
+# CHARACTER_SET_CLIENT var_string(256) charset 255 not_null no_default_value
+# COLLATION_CONNECTION var_string(256) charset 255 not_null no_default_value
+# DATABASE_COLLATION var_string(256) charset 255 not_null no_default_value
   = SPECIFIC_NAME | ROUTINE_CATALOG | ROUTINE_SCHEMA | ROUTINE_NAME | ROUTINE_TYPE | DATA_TYPE | CHARACTER_MAXIMUM_LENGTH | CHARACTER_OCTET_LENGTH | NUMERIC_PRECISION | NUMERIC_SCALE | DATETIME_PRECISION | CHARACTER_SET_NAME | COLLATION_NAME | DTD_IDENTIFIER | ROUTINE_BODY | ROUTINE_DEFINITION | EXTERNAL_NAME | EXTERNAL_LANGUAGE | PARAMETER_STYLE | IS_DETERMINISTIC | SQL_DATA_ACCESS | SQL_PATH | SECURITY_TYPE | CREATED | LAST_ALTERED | SQL_MODE | ROUTINE_COMMENT | DEFINER | CHARACTER_SET_CLIENT | COLLATION_CONNECTION | DATABASE_COLLATION
   c | def | test | c | PROCEDURE |  | \N | \N | \N | \N | \N | \N | \N | \N | SQL | BEGIN DECLARE done INT DEFAULT 0; DECLARE v INT; DECLARE cur CURSOR FOR SELECT a FROM t ORDER BY id; DECLARE CONTINUE HANDLER FOR NOT FOUND SET done = 1; OPEN cur; r: LOOP FETCH cur INTO v; IF done THEN LEAVE r; END IF; INSERT INTO l VALUES (v); END LOOP; CLOSE cur; END | \N | SQL | SQL | NO | CONTAINS SQL | \N | DEFINER | * | * | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION |  | root@localhost | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci
   f | def | test | f | FUNCTION | int | \N | \N | 10 | 0 | \N | \N | \N | int | SQL | RETURN a * 2 | \N | SQL | SQL | YES | CONTAINS SQL | \N | DEFINER | * | * | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION |  | root@localhost | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci
@@ -170,22 +170,22 @@
   p | def | test | p | PROCEDURE |  | \N | \N | \N | \N | \N | \N | \N | \N | SQL | BEGIN DECLARE i INT DEFAULT 0; SET s = 0; w: WHILE i < n DO SET i = i + 1; IF i = 3 THEN ITERATE w; END IF; SET s = s + i; END WHILE; SET x = x * 2; SELECT n, s; END | \N | SQL | SQL | NO | CONTAINS SQL | \N | DEFINER | * | * | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION |  | root@localhost | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci
   rows 5
 >>> d480377e s1 SELECT * FROM information_schema.parameters WHERE specific_schema = 'test' ORDER BY specific_name, o
-# SPECIFIC_CATALOG var_string(256) charset 255 not_null binary no_default_value from information_schema.parameters (catalogs.SPECIFIC_CATALOG)
-# SPECIFIC_SCHEMA var_string(256) charset 255 not_null binary no_default_value from information_schema.parameters (schemata.SPECIFIC_SCHEMA)
-# SPECIFIC_NAME var_string(256) charset 255 not_null no_default_value from information_schema.parameters (routines.SPECIFIC_NAME)
-# ORDINAL_POSITION longlong(11) charset 63 not_null unsigned from information_schema.parameters (.ORDINAL_POSITION)
-# PARAMETER_MODE var_string(20) charset 255 binary from information_schema.parameters (.PARAMETER_MODE)
-# PARAMETER_NAME var_string(256) charset 255 from information_schema.parameters (.PARAMETER_NAME)
-# DATA_TYPE blob(201326580) charset 255 blob binary from information_schema.parameters (.DATA_TYPE)
-# CHARACTER_MAXIMUM_LENGTH longlong(21) charset 63 from information_schema.parameters (.CHARACTER_MAXIMUM_LENGTH)
-# CHARACTER_OCTET_LENGTH longlong(21) charset 63 from information_schema.parameters (.CHARACTER_OCTET_LENGTH)
-# NUMERIC_PRECISION long(10) charset 63 unsigned from information_schema.parameters
-# NUMERIC_SCALE longlong(10) charset 63 from information_schema.parameters (.NUMERIC_SCALE)
-# DATETIME_PRECISION long(10) charset 63 unsigned from information_schema.parameters
-# CHARACTER_SET_NAME var_string(256) charset 255 from information_schema.parameters (.CHARACTER_SET_NAME)
-# COLLATION_NAME var_string(256) charset 255 from information_schema.parameters (.COLLATION_NAME)
-# DTD_IDENTIFIER blob(67108860) charset 255 not_null blob binary no_default_value from information_schema.parameters
-# ROUTINE_TYPE string(36) charset 255 not_null binary enum no_default_value from information_schema.parameters (routines.ROUTINE_TYPE)
+# SPECIFIC_CATALOG var_string(256) charset 255 not_null binary no_default_value
+# SPECIFIC_SCHEMA var_string(256) charset 255 not_null binary no_default_value
+# SPECIFIC_NAME var_string(256) charset 255 not_null no_default_value
+# ORDINAL_POSITION longlong(11) charset 63 not_null unsigned
+# PARAMETER_MODE var_string(20) charset 255 binary
+# PARAMETER_NAME var_string(256) charset 255
+# DATA_TYPE blob(201326580) charset 255 blob binary
+# CHARACTER_MAXIMUM_LENGTH longlong(21) charset 63
+# CHARACTER_OCTET_LENGTH longlong(21) charset 63
+# NUMERIC_PRECISION long(10) charset 63 unsigned
+# NUMERIC_SCALE longlong(10) charset 63
+# DATETIME_PRECISION long(10) charset 63 unsigned
+# CHARACTER_SET_NAME var_string(256) charset 255
+# COLLATION_NAME var_string(256) charset 255
+# DTD_IDENTIFIER blob(67108860) charset 255 not_null blob binary no_default_value
+# ROUTINE_TYPE string(36) charset 255 not_null binary enum no_default_value
   = SPECIFIC_CATALOG | SPECIFIC_SCHEMA | SPECIFIC_NAME | ORDINAL_POSITION | PARAMETER_MODE | PARAMETER_NAME | DATA_TYPE | CHARACTER_MAXIMUM_LENGTH | CHARACTER_OCTET_LENGTH | NUMERIC_PRECISION | NUMERIC_SCALE | DATETIME_PRECISION | CHARACTER_SET_NAME | COLLATION_NAME | DTD_IDENTIFIER | ROUTINE_TYPE
   def | test | f | 0 | \N | \N | int | \N | \N | 10 | 0 | \N | \N | \N | int | FUNCTION
   def | test | f | 1 | IN | a | int | \N | \N | 10 | 0 | \N | \N | \N | int | FUNCTION

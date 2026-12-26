@@ -1,0 +1,1189 @@
+>>> e7e21636 s1 CREATE DATABASE `laravel`
+  ok 1
+>>> 7ed646d8 s1 USE `laravel`
+  ok 0
+>>> b572e738 s1 use `laravel`
+  ok 0
+>>> 234c301b s1 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_unicode_ci', SESSION sql_mode='ONLY_FULL_GROUP_BY,STRICT_TRANS_
+  ok 0
+>>> 5054ae25 s1 select exists (select 1 from information_schema.tables where table_schema = schema() and table_name 
+# exists longlong(1) charset 63 not_null binary
+  = exists
+  0
+  rows 1
+>>> 4f54ac92 s1 select exists (select 1 from information_schema.tables where table_schema = schema() and table_name 
+# exists longlong(1) charset 63 not_null binary
+  = exists
+  0
+  rows 1
+>>> 968360e1 s1 create table `migrations` (`id` int unsigned not null auto_increment primary key, `migration` varcha
+  ok 0
+>>> 2db2c9a2 s1 select `migration` from `migrations` order by `batch` asc, `migration` asc
+# migration var_string(1020) charset 224 not_null no_default_value from laravel.migrations
+  = migration
+  rows 0
+>>> 2eb2cb35 s1 select `migration` from `migrations` order by `batch` asc, `migration` asc
+# migration var_string(1020) charset 224 not_null no_default_value from laravel.migrations
+  = migration
+  rows 0
+>>> 4a356af1 s1 select max(`batch`) as `aggregate` from `migrations`
+# aggregate long(11) charset 63 binary
+  = aggregate
+  \N
+  rows 1
+>>> 75aa64fb s1 create table `users` (`id` bigint unsigned not null auto_increment primary key, `name` varchar(255) 
+  ok 0
+>>> da737fe6 s1 alter table `users` add unique `users_email_unique`(`email`)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> f8d4dd42 s1 create table `password_reset_tokens` (`email` varchar(255) not null, `token` varchar(255) not null, 
+  ok 0
+>>> fa096170 s1 create table `sessions` (`id` varchar(255) not null, `user_id` bigint unsigned null, `ip_address` va
+  ok 0
+>>> ddaa901a s1 alter table `sessions` add index `sessions_user_id_index`(`user_id`)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> d0411aae s1 alter table `sessions` add index `sessions_last_activity_index`(`last_activity`)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 96ec5ec8 s1 insert into `migrations` (`migration`, `batch`) values ('0001_01_01_000000_create_users_table', 1)
+  ok 1 id 1
+>>> 83cd757b s1 create table `cache` (`key` varchar(255) not null, `value` mediumtext not null, `expiration` bigint 
+  ok 0
+>>> b8dbbe42 s1 alter table `cache` add index `cache_expiration_index`(`expiration`)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 8e676ed2 s1 create table `cache_locks` (`key` varchar(255) not null, `owner` varchar(255) not null, `expiration`
+  ok 0
+>>> c91601fe s1 alter table `cache_locks` add index `cache_locks_expiration_index`(`expiration`)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> cffc258d s1 insert into `migrations` (`migration`, `batch`) values ('0001_01_01_000001_create_cache_table', 1)
+  ok 1 id 2
+>>> 317c8800 s1 create table `jobs` (`id` bigint unsigned not null auto_increment primary key, `queue` varchar(255) 
+  ok 0
+>>> 06ee81e0 s1 alter table `jobs` add index `jobs_queue_index`(`queue`)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 34128e37 s1 create table `job_batches` (`id` varchar(255) not null, `name` varchar(255) not null, `total_jobs` i
+  ok 0
+>>> 4240cf96 s1 create table `failed_jobs` (`id` bigint unsigned not null auto_increment primary key, `uuid` varchar
+  ok 0
+>>> c304396a s1 alter table `failed_jobs` add index `failed_jobs_connection_queue_failed_at_index`(`connection`, `qu
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 9309aae6 s1 alter table `failed_jobs` add unique `failed_jobs_uuid_unique`(`uuid`)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 4be19c5e s1 insert into `migrations` (`migration`, `batch`) values ('0001_01_01_000002_create_jobs_table', 1)
+  ok 1 id 3
+>>> 8b8922f4 s1 create table `products` (`id` bigint unsigned not null auto_increment primary key, `user_id` bigint 
+  ok 0
+  warning 1681 Integer display width is deprecated and will be removed in a future release.
+>>> 73e0d532 s1 alter table `products` add constraint `products_user_id_foreign` foreign key (`user_id`) references 
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> afdb7941 s1 alter table `products` add index `products_own_type_own_id_index`(`own_type`, `own_id`)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> e2226767 s1 alter table `products` add unique `products_name_kind_unique`(`name`, `kind`)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 5f1ba35c s1 alter table `products` add index `products_name_index`(`name`)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> de6dc354 s1 alter table `products` add unique `products_u_unique`(`u`)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 1336cd34 s1 alter table `products` add `sku` varchar(20) null after `name`
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> b8ff284f s1 alter table `products` rename column `n` to `num`
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 43a4eab7 s1 alter table `products` modify `name` varchar(150) not null
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 1eb0615d s1 alter table `products` drop `l`
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 6e067160 s1 alter table `products` rename index `products_name_index` to `pn`
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> f73ae3ca s1 insert into `migrations` (`migration`, `batch`) values ('2030_01_01_000000_shop', 1)
+  ok 1 id 4
+>>> 56ec9e5d s1 
+  left
+>>> ba2999a5 s2 USE `laravel`
+  ok 0
+>>> 38feba45 s2 use `laravel`
+  ok 0
+>>> 43546fa4 s2 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_unicode_ci', SESSION sql_mode='ONLY_FULL_GROUP_BY,STRICT_TRANS_
+  ok 0
+>>> 80a9abcf s2 insert into `users` (`name`, `email`, `password`, `updated_at`, `created_at`) values ('A', 'a@x.io',
+  ok 1 id 1
+>>> 05f98c0c s2 insert into `users` (`email`, `name`, `password`) values ('b@x.io', 'B', 'x'), ('c@x.io', 'C', 'y')
+  ok 2 id 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 3cce8f0c s2 insert into `products` (`user_id`, `name`, `price`, `meta`, `own_type`, `own_id`, `d`, `updated_at`,
+  ok 1 id 1
+>>> 63183f12 s2 insert into `products` (`user_id`, `name`, `price`, `meta`, `own_type`, `own_id`, `d`, `updated_at`,
+  ok 1 id 2
+>>> 0579f5c0 s2 insert into `products` (`user_id`, `name`, `price`, `meta`, `own_type`, `own_id`, `d`, `updated_at`,
+  ok 1 id 3
+>>> 3867c6db s2 select count(*) as `aggregate` from `products` where (`price` > '0.6' or `sku` is null) and `product
+# aggregate longlong(21) charset 63 not_null binary
+  = aggregate
+  3
+  rows 1
+>>> 6dccee91 s2 select * from `products` where (`price` > '0.6' or `sku` is null) and `products`.`deleted_at` is nul
+# id longlong(20) charset 63 not_null pri_key unsigned auto_increment part_key from laravel.products
+# user_id longlong(20) charset 63 not_null multiple_key unsigned no_default_value part_key from laravel.products
+# name var_string(600) charset 224 not_null multiple_key no_default_value part_key from laravel.products
+# sku var_string(80) charset 224 from laravel.products
+# price newdecimal(12,2) charset 63 not_null from laravel.products
+# kind string(4) charset 224 not_null enum part_key from laravel.products
+# meta json(4294967295) charset 63 blob binary from laravel.products
+# on tiny(1) charset 63 not_null from laravel.products
+# u string(144) charset 224 unique_key part_key from laravel.products
+# own_type var_string(1020) charset 224 not_null multiple_key no_default_value part_key from laravel.products
+# own_id longlong(20) charset 63 not_null unsigned no_default_value part_key from laravel.products
+# body blob(262140) charset 224 blob from laravel.products
+# d date(10) charset 63 binary from laravel.products
+# f double(22,31) charset 63 from laravel.products
+# num tiny(3) charset 63 not_null unsigned from laravel.products
+# deleted_at timestamp(19) charset 63 binary from laravel.products
+# created_at timestamp(19) charset 63 binary from laravel.products
+# updated_at timestamp(19) charset 63 binary from laravel.products
+# low var_string(1020) charset 224 from laravel.products
+  = id | user_id | name | sku | price | kind | meta | on | u | own_type | own_id | body | d | f | num | deleted_at | created_at | updated_at | low
+  3 | 1 | p3 | \N | 2.50 | a | {"c": ["red", 2]} | 1 | \N | U | 1 | \N | 2024-02-03 | \N | 3 | \N | 2026-12-26 09:08:39 | 2026-12-26 09:08:39 | p3
+  2 | 1 | p2 | \N | 1.50 | a | {"c": ["red", 1]} | 1 | \N | U | 1 | \N | 2024-02-02 | \N | 3 | \N | 2026-12-26 09:08:39 | 2026-12-26 09:08:39 | p2
+  rows 2
+>>> 698c11c2 s2 select * from `users` where `users`.`id` in (1)
+# id longlong(20) charset 63 not_null pri_key unsigned auto_increment part_key from laravel.users
+# name var_string(1020) charset 224 not_null no_default_value from laravel.users
+# email var_string(1020) charset 224 not_null unique_key no_default_value part_key from laravel.users
+# email_verified_at timestamp(19) charset 63 binary from laravel.users
+# password var_string(1020) charset 224 not_null no_default_value from laravel.users
+# remember_token var_string(400) charset 224 from laravel.users
+# created_at timestamp(19) charset 63 binary from laravel.users
+# updated_at timestamp(19) charset 63 binary from laravel.users
+  = id | name | email | email_verified_at | password | remember_token | created_at | updated_at
+  1 | A | a@x.io | \N | $2y$12$JUYQmYUFX1OErZ9dGoyL..pOB/fXtu8J/hMzG/L/o4JRLIkyVBvw6 | \N | 2026-12-26 09:08:39 | 2026-12-26 09:08:39
+  rows 1
+>>> f5448963 s2 select * from `products` where json_unquote(json_extract(`meta`, '$."c"[0]')) = 'red' and `products`
+# id longlong(20) charset 63 not_null pri_key unsigned auto_increment part_key from laravel.products
+# user_id longlong(20) charset 63 not_null multiple_key unsigned no_default_value part_key from laravel.products
+# name var_string(600) charset 224 not_null multiple_key no_default_value part_key from laravel.products
+# sku var_string(80) charset 224 from laravel.products
+# price newdecimal(12,2) charset 63 not_null from laravel.products
+# kind string(4) charset 224 not_null enum part_key from laravel.products
+# meta json(4294967295) charset 63 blob binary from laravel.products
+# on tiny(1) charset 63 not_null from laravel.products
+# u string(144) charset 224 unique_key part_key from laravel.products
+# own_type var_string(1020) charset 224 not_null multiple_key no_default_value part_key from laravel.products
+# own_id longlong(20) charset 63 not_null unsigned no_default_value part_key from laravel.products
+# body blob(262140) charset 224 blob from laravel.products
+# d date(10) charset 63 binary from laravel.products
+# f double(22,31) charset 63 from laravel.products
+# num tiny(3) charset 63 not_null unsigned from laravel.products
+# deleted_at timestamp(19) charset 63 binary from laravel.products
+# created_at timestamp(19) charset 63 binary from laravel.products
+# updated_at timestamp(19) charset 63 binary from laravel.products
+# low var_string(1020) charset 224 from laravel.products
+  = id | user_id | name | sku | price | kind | meta | on | u | own_type | own_id | body | d | f | num | deleted_at | created_at | updated_at | low
+  1 | 1 | p1 | \N | 0.50 | a | {"c": ["red", 0]} | 1 | \N | U | 1 | \N | 2024-02-01 | \N | 3 | \N | 2026-12-26 09:08:39 | 2026-12-26 09:08:39 | p1
+  2 | 1 | p2 | \N | 1.50 | a | {"c": ["red", 1]} | 1 | \N | U | 1 | \N | 2024-02-02 | \N | 3 | \N | 2026-12-26 09:08:39 | 2026-12-26 09:08:39 | p2
+  3 | 1 | p3 | \N | 2.50 | a | {"c": ["red", 2]} | 1 | \N | U | 1 | \N | 2024-02-03 | \N | 3 | \N | 2026-12-26 09:08:39 | 2026-12-26 09:08:39 | p3
+  rows 3
+>>> a08d896f s2 select * from `products` where json_contains(`meta`, '\"red\"', '$."c"') and json_length(`meta`, '$.
+# id longlong(20) charset 63 not_null pri_key unsigned auto_increment part_key from laravel.products
+# user_id longlong(20) charset 63 not_null multiple_key unsigned no_default_value part_key from laravel.products
+# name var_string(600) charset 224 not_null multiple_key no_default_value part_key from laravel.products
+# sku var_string(80) charset 224 from laravel.products
+# price newdecimal(12,2) charset 63 not_null from laravel.products
+# kind string(4) charset 224 not_null enum part_key from laravel.products
+# meta json(4294967295) charset 63 blob binary from laravel.products
+# on tiny(1) charset 63 not_null from laravel.products
+# u string(144) charset 224 unique_key part_key from laravel.products
+# own_type var_string(1020) charset 224 not_null multiple_key no_default_value part_key from laravel.products
+# own_id longlong(20) charset 63 not_null unsigned no_default_value part_key from laravel.products
+# body blob(262140) charset 224 blob from laravel.products
+# d date(10) charset 63 binary from laravel.products
+# f double(22,31) charset 63 from laravel.products
+# num tiny(3) charset 63 not_null unsigned from laravel.products
+# deleted_at timestamp(19) charset 63 binary from laravel.products
+# created_at timestamp(19) charset 63 binary from laravel.products
+# updated_at timestamp(19) charset 63 binary from laravel.products
+# low var_string(1020) charset 224 from laravel.products
+  = id | user_id | name | sku | price | kind | meta | on | u | own_type | own_id | body | d | f | num | deleted_at | created_at | updated_at | low
+  1 | 1 | p1 | \N | 0.50 | a | {"c": ["red", 0]} | 1 | \N | U | 1 | \N | 2024-02-01 | \N | 3 | \N | 2026-12-26 09:08:39 | 2026-12-26 09:08:39 | p1
+  2 | 1 | p2 | \N | 1.50 | a | {"c": ["red", 1]} | 1 | \N | U | 1 | \N | 2024-02-02 | \N | 3 | \N | 2026-12-26 09:08:39 | 2026-12-26 09:08:39 | p2
+  3 | 1 | p3 | \N | 2.50 | a | {"c": ["red", 2]} | 1 | \N | U | 1 | \N | 2024-02-03 | \N | 3 | \N | 2026-12-26 09:08:39 | 2026-12-26 09:08:39 | p3
+  rows 3
+>>> f7484666 s2 select * from `products` where date(`d`) = '2024-02-01' and year(`d`) = 2024 and `products`.`deleted
+# id longlong(20) charset 63 not_null pri_key unsigned auto_increment part_key from laravel.products
+# user_id longlong(20) charset 63 not_null multiple_key unsigned no_default_value part_key from laravel.products
+# name var_string(600) charset 224 not_null multiple_key no_default_value part_key from laravel.products
+# sku var_string(80) charset 224 from laravel.products
+# price newdecimal(12,2) charset 63 not_null from laravel.products
+# kind string(4) charset 224 not_null enum part_key from laravel.products
+# meta json(4294967295) charset 63 blob binary from laravel.products
+# on tiny(1) charset 63 not_null from laravel.products
+# u string(144) charset 224 unique_key part_key from laravel.products
+# own_type var_string(1020) charset 224 not_null multiple_key no_default_value part_key from laravel.products
+# own_id longlong(20) charset 63 not_null unsigned no_default_value part_key from laravel.products
+# body blob(262140) charset 224 blob from laravel.products
+# d date(10) charset 63 binary from laravel.products
+# f double(22,31) charset 63 from laravel.products
+# num tiny(3) charset 63 not_null unsigned from laravel.products
+# deleted_at timestamp(19) charset 63 binary from laravel.products
+# created_at timestamp(19) charset 63 binary from laravel.products
+# updated_at timestamp(19) charset 63 binary from laravel.products
+# low var_string(1020) charset 224 from laravel.products
+  = id | user_id | name | sku | price | kind | meta | on | u | own_type | own_id | body | d | f | num | deleted_at | created_at | updated_at | low
+  1 | 1 | p1 | \N | 0.50 | a | {"c": ["red", 0]} | 1 | \N | U | 1 | \N | 2024-02-01 | \N | 3 | \N | 2026-12-26 09:08:39 | 2026-12-26 09:08:39 | p1
+  rows 1
+>>> e377f912 s2 select count(*) as `aggregate` from `products` where exists (select * from `users` where `products`.
+# aggregate longlong(21) charset 63 not_null binary
+  = aggregate
+  3
+  rows 1
+>>> 7493ee5e s2 select kind, count(*) as n, avg(price) as a from `products` where `products`.`deleted_at` is null gr
+# kind string(4) charset 224 not_null enum from laravel.products
+# n longlong(21) charset 63 not_null
+# a newdecimal(16,6) charset 63 binary
+  = kind | n | a
+  a | 3 | 1.500000
+  rows 1
+>>> 52445720 s2 insert into `products` (`created_at`, `kind`, `name`, `own_id`, `own_type`, `price`, `updated_at`, `
+  ok 2 id 1
+  warning 1287 'VALUES function' is deprecated and will be removed in a future release. Please use an alias (INSERT INTO ... VALUES (...) AS alias) and replace VALUES(col) in the ON DUPLICATE KEY UPDATE clause with alias.col instead
+  warning 1287 'VALUES function' is deprecated and will be removed in a future release. Please use an alias (INSERT INTO ... VALUES (...) AS alias) and replace VALUES(col) in the ON DUPLICATE KEY UPDATE clause with alias.col instead
+>>> 67d12053 s2 select * from `products` where (`name` = 'p9' and `kind` = 'b') and `products`.`deleted_at` is null 
+# id longlong(20) charset 63 not_null pri_key unsigned auto_increment part_key from laravel.products
+# user_id longlong(20) charset 63 not_null multiple_key unsigned no_default_value part_key from laravel.products
+# name var_string(600) charset 224 not_null multiple_key no_default_value part_key from laravel.products
+# sku var_string(80) charset 224 from laravel.products
+# price newdecimal(12,2) charset 63 not_null from laravel.products
+# kind string(4) charset 224 not_null enum part_key from laravel.products
+# meta json(4294967295) charset 63 blob binary from laravel.products
+# on tiny(1) charset 63 not_null from laravel.products
+# u string(144) charset 224 unique_key part_key from laravel.products
+# own_type var_string(1020) charset 224 not_null multiple_key no_default_value part_key from laravel.products
+# own_id longlong(20) charset 63 not_null unsigned no_default_value part_key from laravel.products
+# body blob(262140) charset 224 blob from laravel.products
+# d date(10) charset 63 binary from laravel.products
+# f double(22,31) charset 63 from laravel.products
+# num tiny(3) charset 63 not_null unsigned from laravel.products
+# deleted_at timestamp(19) charset 63 binary from laravel.products
+# created_at timestamp(19) charset 63 binary from laravel.products
+# updated_at timestamp(19) charset 63 binary from laravel.products
+# low var_string(1020) charset 224 from laravel.products
+  = id | user_id | name | sku | price | kind | meta | on | u | own_type | own_id | body | d | f | num | deleted_at | created_at | updated_at | low
+  rows 0
+>>> 4cba4720 s2 insert into `products` (`name`, `kind`, `user_id`, `own_type`, `own_id`, `updated_at`, `created_at`)
+  ok 1 id 5
+>>> 66d11ec0 s2 select * from `products` where (`name` = 'p9' and `kind` = 'b') and `products`.`deleted_at` is null 
+# id longlong(20) charset 63 not_null pri_key unsigned auto_increment part_key from laravel.products
+# user_id longlong(20) charset 63 not_null multiple_key unsigned no_default_value part_key from laravel.products
+# name var_string(600) charset 224 not_null multiple_key no_default_value part_key from laravel.products
+# sku var_string(80) charset 224 from laravel.products
+# price newdecimal(12,2) charset 63 not_null from laravel.products
+# kind string(4) charset 224 not_null enum part_key from laravel.products
+# meta json(4294967295) charset 63 blob binary from laravel.products
+# on tiny(1) charset 63 not_null from laravel.products
+# u string(144) charset 224 unique_key part_key from laravel.products
+# own_type var_string(1020) charset 224 not_null multiple_key no_default_value part_key from laravel.products
+# own_id longlong(20) charset 63 not_null unsigned no_default_value part_key from laravel.products
+# body blob(262140) charset 224 blob from laravel.products
+# d date(10) charset 63 binary from laravel.products
+# f double(22,31) charset 63 from laravel.products
+# num tiny(3) charset 63 not_null unsigned from laravel.products
+# deleted_at timestamp(19) charset 63 binary from laravel.products
+# created_at timestamp(19) charset 63 binary from laravel.products
+# updated_at timestamp(19) charset 63 binary from laravel.products
+# low var_string(1020) charset 224 from laravel.products
+  = id | user_id | name | sku | price | kind | meta | on | u | own_type | own_id | body | d | f | num | deleted_at | created_at | updated_at | low
+  5 | 1 | p9 | \N | 0.00 | b | \N | 1 | \N | U | 3 | \N | \N | \N | 3 | \N | 2026-12-26 09:08:40 | 2026-12-26 09:08:40 | p9
+  rows 1
+>>> a874ff67 s2 update `products` set `price` = 3, `products`.`updated_at` = '2026-12-26 09:08:40' where `id` = 5
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 1d4df4c9 s2 update `products` set `price` = `price` + 2, `products`.`updated_at` = '2026-12-26 09:08:40' where `
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> d275db8d s2 update `products` set `meta` = json_set(`meta`, '$."c"', 'blue'), `products`.`updated_at` = '2026-12
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> fab31e81 s2 insert ignore into `products` (`kind`, `name`, `own_id`, `own_type`, `user_id`) values ('a', 'p1', 2
+  ok 0
+  warning 1062 Duplicate entry 'p1-a' for key 'products.products_name_kind_unique'
+>>> ab6a4ce1 s2 select * from `products` where `products`.`id` = 2 and `products`.`deleted_at` is null limit 1
+# id longlong(20) charset 63 not_null pri_key unsigned auto_increment part_key from laravel.products
+# user_id longlong(20) charset 63 not_null multiple_key unsigned no_default_value part_key from laravel.products
+# name var_string(600) charset 224 not_null multiple_key no_default_value part_key from laravel.products
+# sku var_string(80) charset 224 from laravel.products
+# price newdecimal(12,2) charset 63 not_null from laravel.products
+# kind string(4) charset 224 not_null enum part_key from laravel.products
+# meta json(4294967295) charset 63 blob binary from laravel.products
+# on tiny(1) charset 63 not_null from laravel.products
+# u string(144) charset 224 unique_key part_key from laravel.products
+# own_type var_string(1020) charset 224 not_null multiple_key no_default_value part_key from laravel.products
+# own_id longlong(20) charset 63 not_null unsigned no_default_value part_key from laravel.products
+# body blob(262140) charset 224 blob from laravel.products
+# d date(10) charset 63 binary from laravel.products
+# f double(22,31) charset 63 from laravel.products
+# num tiny(3) charset 63 not_null unsigned from laravel.products
+# deleted_at timestamp(19) charset 63 binary from laravel.products
+# created_at timestamp(19) charset 63 binary from laravel.products
+# updated_at timestamp(19) charset 63 binary from laravel.products
+# low var_string(1020) charset 224 from laravel.products
+  = id | user_id | name | sku | price | kind | meta | on | u | own_type | own_id | body | d | f | num | deleted_at | created_at | updated_at | low
+  2 | 1 | p2 | \N | 1.50 | a | {"c": ["red", 1]} | 1 | \N | U | 1 | \N | 2024-02-02 | \N | 3 | \N | 2026-12-26 09:08:39 | 2026-12-26 09:08:39 | p2
+  rows 1
+>>> 00d82a4d s2 update `products` set `deleted_at` = '2026-12-26 09:08:40', `products`.`updated_at` = '2026-12-26 09
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 9df139a1 s2 select * from `products`
+# id longlong(20) charset 63 not_null pri_key unsigned auto_increment part_key from laravel.products
+# user_id longlong(20) charset 63 not_null multiple_key unsigned no_default_value part_key from laravel.products
+# name var_string(600) charset 224 not_null multiple_key no_default_value part_key from laravel.products
+# sku var_string(80) charset 224 from laravel.products
+# price newdecimal(12,2) charset 63 not_null from laravel.products
+# kind string(4) charset 224 not_null enum part_key from laravel.products
+# meta json(4294967295) charset 63 blob binary from laravel.products
+# on tiny(1) charset 63 not_null from laravel.products
+# u string(144) charset 224 unique_key part_key from laravel.products
+# own_type var_string(1020) charset 224 not_null multiple_key no_default_value part_key from laravel.products
+# own_id longlong(20) charset 63 not_null unsigned no_default_value part_key from laravel.products
+# body blob(262140) charset 224 blob from laravel.products
+# d date(10) charset 63 binary from laravel.products
+# f double(22,31) charset 63 from laravel.products
+# num tiny(3) charset 63 not_null unsigned from laravel.products
+# deleted_at timestamp(19) charset 63 binary from laravel.products
+# created_at timestamp(19) charset 63 binary from laravel.products
+# updated_at timestamp(19) charset 63 binary from laravel.products
+# low var_string(1020) charset 224 from laravel.products
+  = id | user_id | name | sku | price | kind | meta | on | u | own_type | own_id | body | d | f | num | deleted_at | created_at | updated_at | low
+  1 | 1 | p1 | \N | 9.00 | a | {"c": "blue"} | 1 | \N | U | 1 | \N | 2024-02-01 | \N | 3 | \N | 2026-12-26 09:08:39 | 2026-12-26 09:08:40 | p1
+  2 | 1 | p2 | \N | 1.50 | a | {"c": ["red", 1]} | 1 | \N | U | 1 | \N | 2024-02-02 | \N | 3 | 2026-12-26 09:08:40 | 2026-12-26 09:08:39 | 2026-12-26 09:08:40 | p2
+  3 | 1 | p3 | \N | 2.50 | a | {"c": ["red", 2]} | 1 | \N | U | 1 | \N | 2024-02-03 | \N | 3 | \N | 2026-12-26 09:08:39 | 2026-12-26 09:08:39 | p3
+  5 | 1 | p9 | \N | 3.00 | b | \N | 1 | \N | U | 3 | \N | \N | \N | 3 | \N | 2026-12-26 09:08:40 | 2026-12-26 09:08:40 | p9
+  rows 4
+>>> 6b6bb9e7 s2 update `products` set `deleted_at` = NULL, `products`.`updated_at` = '2026-12-26 09:08:40' where `pr
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> e41a67e9 s2 START TRANSACTION
+  ok 0
+>>> b167ffb8 s2 select * from `products` where `products`.`id` = 1 and `products`.`deleted_at` is null limit 1 for u
+# id longlong(20) charset 63 not_null pri_key unsigned auto_increment part_key from laravel.products
+# user_id longlong(20) charset 63 not_null multiple_key unsigned no_default_value part_key from laravel.products
+# name var_string(600) charset 224 not_null multiple_key no_default_value part_key from laravel.products
+# sku var_string(80) charset 224 from laravel.products
+# price newdecimal(12,2) charset 63 not_null from laravel.products
+# kind string(4) charset 224 not_null enum part_key from laravel.products
+# meta json(4294967295) charset 63 blob binary from laravel.products
+# on tiny(1) charset 63 not_null from laravel.products
+# u string(144) charset 224 unique_key part_key from laravel.products
+# own_type var_string(1020) charset 224 not_null multiple_key no_default_value part_key from laravel.products
+# own_id longlong(20) charset 63 not_null unsigned no_default_value part_key from laravel.products
+# body blob(262140) charset 224 blob from laravel.products
+# d date(10) charset 63 binary from laravel.products
+# f double(22,31) charset 63 from laravel.products
+# num tiny(3) charset 63 not_null unsigned from laravel.products
+# deleted_at timestamp(19) charset 63 binary from laravel.products
+# created_at timestamp(19) charset 63 binary from laravel.products
+# updated_at timestamp(19) charset 63 binary from laravel.products
+# low var_string(1020) charset 224 from laravel.products
+  = id | user_id | name | sku | price | kind | meta | on | u | own_type | own_id | body | d | f | num | deleted_at | created_at | updated_at | low
+  1 | 1 | p1 | \N | 9.00 | a | {"c": "blue"} | 1 | \N | U | 1 | \N | 2024-02-01 | \N | 3 | \N | 2026-12-26 09:08:39 | 2026-12-26 09:08:40 | p1
+  rows 1
+>>> bdd69dff s2 select * from `products` where `products`.`id` = 2 and `products`.`deleted_at` is null limit 1 lock 
+# id longlong(20) charset 63 not_null pri_key unsigned auto_increment part_key from laravel.products
+# user_id longlong(20) charset 63 not_null multiple_key unsigned no_default_value part_key from laravel.products
+# name var_string(600) charset 224 not_null multiple_key no_default_value part_key from laravel.products
+# sku var_string(80) charset 224 from laravel.products
+# price newdecimal(12,2) charset 63 not_null from laravel.products
+# kind string(4) charset 224 not_null enum part_key from laravel.products
+# meta json(4294967295) charset 63 blob binary from laravel.products
+# on tiny(1) charset 63 not_null from laravel.products
+# u string(144) charset 224 unique_key part_key from laravel.products
+# own_type var_string(1020) charset 224 not_null multiple_key no_default_value part_key from laravel.products
+# own_id longlong(20) charset 63 not_null unsigned no_default_value part_key from laravel.products
+# body blob(262140) charset 224 blob from laravel.products
+# d date(10) charset 63 binary from laravel.products
+# f double(22,31) charset 63 from laravel.products
+# num tiny(3) charset 63 not_null unsigned from laravel.products
+# deleted_at timestamp(19) charset 63 binary from laravel.products
+# created_at timestamp(19) charset 63 binary from laravel.products
+# updated_at timestamp(19) charset 63 binary from laravel.products
+# low var_string(1020) charset 224 from laravel.products
+  = id | user_id | name | sku | price | kind | meta | on | u | own_type | own_id | body | d | f | num | deleted_at | created_at | updated_at | low
+  2 | 1 | p2 | \N | 1.50 | a | {"c": ["red", 1]} | 1 | \N | U | 1 | \N | 2024-02-02 | \N | 3 | \N | 2026-12-26 09:08:39 | 2026-12-26 09:08:40 | p2
+  rows 1
+>>> 7b7e935c s2 SAVEPOINT trans2
+  ok 0
+>>> b52c3e8e s2 select * from `products` where `products`.`id` = 3 and `products`.`deleted_at` is null limit 1
+# id longlong(20) charset 63 not_null pri_key unsigned auto_increment part_key from laravel.products
+# user_id longlong(20) charset 63 not_null multiple_key unsigned no_default_value part_key from laravel.products
+# name var_string(600) charset 224 not_null multiple_key no_default_value part_key from laravel.products
+# sku var_string(80) charset 224 from laravel.products
+# price newdecimal(12,2) charset 63 not_null from laravel.products
+# kind string(4) charset 224 not_null enum part_key from laravel.products
+# meta json(4294967295) charset 63 blob binary from laravel.products
+# on tiny(1) charset 63 not_null from laravel.products
+# u string(144) charset 224 unique_key part_key from laravel.products
+# own_type var_string(1020) charset 224 not_null multiple_key no_default_value part_key from laravel.products
+# own_id longlong(20) charset 63 not_null unsigned no_default_value part_key from laravel.products
+# body blob(262140) charset 224 blob from laravel.products
+# d date(10) charset 63 binary from laravel.products
+# f double(22,31) charset 63 from laravel.products
+# num tiny(3) charset 63 not_null unsigned from laravel.products
+# deleted_at timestamp(19) charset 63 binary from laravel.products
+# created_at timestamp(19) charset 63 binary from laravel.products
+# updated_at timestamp(19) charset 63 binary from laravel.products
+# low var_string(1020) charset 224 from laravel.products
+  = id | user_id | name | sku | price | kind | meta | on | u | own_type | own_id | body | d | f | num | deleted_at | created_at | updated_at | low
+  3 | 1 | p3 | \N | 2.50 | a | {"c": ["red", 2]} | 1 | \N | U | 1 | \N | 2024-02-03 | \N | 3 | \N | 2026-12-26 09:08:39 | 2026-12-26 09:08:39 | p3
+  rows 1
+>>> 8f2d9ab8 s2 delete from `products` where `id` = 3
+  ok 1
+>>> 80f318b6 s2 COMMIT
+  ok 0
+>>> 4b720341 s2 select * from `products` where `id` is not null and `products`.`deleted_at` is null order by `id` as
+# id longlong(20) charset 63 not_null pri_key unsigned auto_increment part_key from laravel.products
+# user_id longlong(20) charset 63 not_null multiple_key unsigned no_default_value part_key from laravel.products
+# name var_string(600) charset 224 not_null multiple_key no_default_value part_key from laravel.products
+# sku var_string(80) charset 224 from laravel.products
+# price newdecimal(12,2) charset 63 not_null from laravel.products
+# kind string(4) charset 224 not_null enum part_key from laravel.products
+# meta json(4294967295) charset 63 blob binary from laravel.products
+# on tiny(1) charset 63 not_null from laravel.products
+# u string(144) charset 224 unique_key part_key from laravel.products
+# own_type var_string(1020) charset 224 not_null multiple_key no_default_value part_key from laravel.products
+# own_id longlong(20) charset 63 not_null unsigned no_default_value part_key from laravel.products
+# body blob(262140) charset 224 blob from laravel.products
+# d date(10) charset 63 binary from laravel.products
+# f double(22,31) charset 63 from laravel.products
+# num tiny(3) charset 63 not_null unsigned from laravel.products
+# deleted_at timestamp(19) charset 63 binary from laravel.products
+# created_at timestamp(19) charset 63 binary from laravel.products
+# updated_at timestamp(19) charset 63 binary from laravel.products
+# low var_string(1020) charset 224 from laravel.products
+  = id | user_id | name | sku | price | kind | meta | on | u | own_type | own_id | body | d | f | num | deleted_at | created_at | updated_at | low
+  1 | 1 | p1 | \N | 9.00 | a | {"c": "blue"} | 1 | \N | U | 1 | \N | 2024-02-01 | \N | 3 | \N | 2026-12-26 09:08:39 | 2026-12-26 09:08:40 | p1
+  rows 1
+>>> 411650c2 s2 select * from `products` where `id` > 1 and `products`.`deleted_at` is null order by `id` asc limit 
+# id longlong(20) charset 63 not_null pri_key unsigned auto_increment part_key from laravel.products
+# user_id longlong(20) charset 63 not_null multiple_key unsigned no_default_value part_key from laravel.products
+# name var_string(600) charset 224 not_null multiple_key no_default_value part_key from laravel.products
+# sku var_string(80) charset 224 from laravel.products
+# price newdecimal(12,2) charset 63 not_null from laravel.products
+# kind string(4) charset 224 not_null enum part_key from laravel.products
+# meta json(4294967295) charset 63 blob binary from laravel.products
+# on tiny(1) charset 63 not_null from laravel.products
+# u string(144) charset 224 unique_key part_key from laravel.products
+# own_type var_string(1020) charset 224 not_null multiple_key no_default_value part_key from laravel.products
+# own_id longlong(20) charset 63 not_null unsigned no_default_value part_key from laravel.products
+# body blob(262140) charset 224 blob from laravel.products
+# d date(10) charset 63 binary from laravel.products
+# f double(22,31) charset 63 from laravel.products
+# num tiny(3) charset 63 not_null unsigned from laravel.products
+# deleted_at timestamp(19) charset 63 binary from laravel.products
+# created_at timestamp(19) charset 63 binary from laravel.products
+# updated_at timestamp(19) charset 63 binary from laravel.products
+# low var_string(1020) charset 224 from laravel.products
+  = id | user_id | name | sku | price | kind | meta | on | u | own_type | own_id | body | d | f | num | deleted_at | created_at | updated_at | low
+  2 | 1 | p2 | \N | 1.50 | a | {"c": ["red", 1]} | 1 | \N | U | 1 | \N | 2024-02-02 | \N | 3 | \N | 2026-12-26 09:08:39 | 2026-12-26 09:08:40 | p2
+  rows 1
+>>> b748a7c3 s2 select * from `products` where `id` > 2 and `products`.`deleted_at` is null order by `id` asc limit 
+# id longlong(20) charset 63 not_null pri_key unsigned auto_increment part_key from laravel.products
+# user_id longlong(20) charset 63 not_null multiple_key unsigned no_default_value part_key from laravel.products
+# name var_string(600) charset 224 not_null multiple_key no_default_value part_key from laravel.products
+# sku var_string(80) charset 224 from laravel.products
+# price newdecimal(12,2) charset 63 not_null from laravel.products
+# kind string(4) charset 224 not_null enum part_key from laravel.products
+# meta json(4294967295) charset 63 blob binary from laravel.products
+# on tiny(1) charset 63 not_null from laravel.products
+# u string(144) charset 224 unique_key part_key from laravel.products
+# own_type var_string(1020) charset 224 not_null multiple_key no_default_value part_key from laravel.products
+# own_id longlong(20) charset 63 not_null unsigned no_default_value part_key from laravel.products
+# body blob(262140) charset 224 blob from laravel.products
+# d date(10) charset 63 binary from laravel.products
+# f double(22,31) charset 63 from laravel.products
+# num tiny(3) charset 63 not_null unsigned from laravel.products
+# deleted_at timestamp(19) charset 63 binary from laravel.products
+# created_at timestamp(19) charset 63 binary from laravel.products
+# updated_at timestamp(19) charset 63 binary from laravel.products
+# low var_string(1020) charset 224 from laravel.products
+  = id | user_id | name | sku | price | kind | meta | on | u | own_type | own_id | body | d | f | num | deleted_at | created_at | updated_at | low
+  5 | 1 | p9 | \N | 3.00 | b | \N | 1 | \N | U | 3 | \N | \N | \N | 3 | \N | 2026-12-26 09:08:40 | 2026-12-26 09:08:40 | p9
+  rows 1
+>>> 0d33fd68 s2 select * from `products` where `products`.`deleted_at` is null
+# id longlong(20) charset 63 not_null pri_key unsigned auto_increment part_key from laravel.products
+# user_id longlong(20) charset 63 not_null multiple_key unsigned no_default_value part_key from laravel.products
+# name var_string(600) charset 224 not_null multiple_key no_default_value part_key from laravel.products
+# sku var_string(80) charset 224 from laravel.products
+# price newdecimal(12,2) charset 63 not_null from laravel.products
+# kind string(4) charset 224 not_null enum part_key from laravel.products
+# meta json(4294967295) charset 63 blob binary from laravel.products
+# on tiny(1) charset 63 not_null from laravel.products
+# u string(144) charset 224 unique_key part_key from laravel.products
+# own_type var_string(1020) charset 224 not_null multiple_key no_default_value part_key from laravel.products
+# own_id longlong(20) charset 63 not_null unsigned no_default_value part_key from laravel.products
+# body blob(262140) charset 224 blob from laravel.products
+# d date(10) charset 63 binary from laravel.products
+# f double(22,31) charset 63 from laravel.products
+# num tiny(3) charset 63 not_null unsigned from laravel.products
+# deleted_at timestamp(19) charset 63 binary from laravel.products
+# created_at timestamp(19) charset 63 binary from laravel.products
+# updated_at timestamp(19) charset 63 binary from laravel.products
+# low var_string(1020) charset 224 from laravel.products
+  = id | user_id | name | sku | price | kind | meta | on | u | own_type | own_id | body | d | f | num | deleted_at | created_at | updated_at | low
+  1 | 1 | p1 | \N | 9.00 | a | {"c": "blue"} | 1 | \N | U | 1 | \N | 2024-02-01 | \N | 3 | \N | 2026-12-26 09:08:39 | 2026-12-26 09:08:40 | p1
+  2 | 1 | p2 | \N | 1.50 | a | {"c": ["red", 1]} | 1 | \N | U | 1 | \N | 2024-02-02 | \N | 3 | \N | 2026-12-26 09:08:39 | 2026-12-26 09:08:40 | p2
+  5 | 1 | p9 | \N | 3.00 | b | \N | 1 | \N | U | 3 | \N | \N | \N | 3 | \N | 2026-12-26 09:08:40 | 2026-12-26 09:08:40 | p9
+  rows 3
+>>> b9c3abc2 s2 (select * from `users`) union (select * from `users` where `id` = 1)
+# id longlong(20) charset 63 not_null unsigned
+# name var_string(1020) charset 224 not_null
+# email var_string(1020) charset 224 not_null
+# email_verified_at timestamp(19) charset 63 binary
+# password var_string(1020) charset 224 not_null
+# remember_token var_string(400) charset 224
+# created_at timestamp(19) charset 63 binary
+# updated_at timestamp(19) charset 63 binary
+  = id | name | email | email_verified_at | password | remember_token | created_at | updated_at
+  1 | A | a@x.io | \N | $2y$12$JUYQmYUFX1OErZ9dGoyL..pOB/fXtu8J/hMzG/L/o4JRLIkyVBvw6 | \N | 2026-12-26 09:08:39 | 2026-12-26 09:08:39
+  2 | B | b@x.io | \N | x | \N | \N | \N
+  3 | C | c@x.io | \N | y | \N | \N | \N
+  rows 3
+>>> 01415a79 s2 select `products`.`id`, `uid` from `products` inner join (select `id` as `uid` from `users`) as `s` 
+# id longlong(20) charset 63 not_null pri_key unsigned auto_increment part_key from laravel.products
+# uid longlong(20) charset 63 not_null pri_key unsigned auto_increment part_key from laravel.s (users.uid)
+  = id | uid
+  1 | 1
+  2 | 1
+  5 | 1
+  rows 3
+>>> eb46aa47 s2 insert into `cache` (`expiration`, `key`, `value`) values (1798276180, 'laravel-cache-k', 's:1:\"v\"
+  ok 1
+  warning 1287 'VALUES function' is deprecated and will be removed in a future release. Please use an alias (INSERT INTO ... VALUES (...) AS alias) and replace VALUES(col) in the ON DUPLICATE KEY UPDATE clause with alias.col instead
+  warning 1287 'VALUES function' is deprecated and will be removed in a future release. Please use an alias (INSERT INTO ... VALUES (...) AS alias) and replace VALUES(col) in the ON DUPLICATE KEY UPDATE clause with alias.col instead
+  warning 1287 'VALUES function' is deprecated and will be removed in a future release. Please use an alias (INSERT INTO ... VALUES (...) AS alias) and replace VALUES(col) in the ON DUPLICATE KEY UPDATE clause with alias.col instead
+>>> c3e43a83 s2 select * from `cache` where `key` in ('laravel-cache-k')
+# key var_string(1020) charset 224 not_null pri_key no_default_value part_key from laravel.cache
+# value blob(67108860) charset 224 not_null blob no_default_value from laravel.cache
+# expiration longlong(20) charset 63 not_null multiple_key no_default_value part_key from laravel.cache
+  = key | value | expiration
+  laravel-cache-k | s:1:"v"; | 1798276180
+  rows 1
+>>> c2e438f0 s2 select * from `cache` where `key` in ('laravel-cache-k')
+# key var_string(1020) charset 224 not_null pri_key no_default_value part_key from laravel.cache
+# value blob(67108860) charset 224 not_null blob no_default_value from laravel.cache
+# expiration longlong(20) charset 63 not_null multiple_key no_default_value part_key from laravel.cache
+  = key | value | expiration
+  laravel-cache-k | s:1:"v"; | 1798276180
+  rows 1
+>>> e31a6656 s2 START TRANSACTION
+  ok 0
+>>> 9b515410 s2 select * from `cache` where `key` = 'laravel-cache-cnt' limit 1 for update
+# key var_string(1020) charset 224 not_null pri_key no_default_value part_key from laravel.cache
+# value blob(67108860) charset 224 not_null blob no_default_value from laravel.cache
+# expiration longlong(20) charset 63 not_null multiple_key no_default_value part_key from laravel.cache
+  = key | value | expiration
+  rows 0
+>>> 81f31a49 s2 COMMIT
+  ok 0
+>>> cce2a518 s2 insert ignore into `cache_locks` (`key`, `owner`, `expiration`) values ('laravel-cache-l', 'fgODSHpN
+  ok 1
+>>> 8416db6f s2 delete from `cache_locks` where `key` = 'laravel-cache-l' and `owner` = 'fgODSHpNC6UweaXS'
+  ok 1
+>>> b7562162 s2 delete from `cache`
+  ok 1
+>>> 714781b1 s2 insert into `jobs` (`queue`, `attempts`, `reserved_at`, `available_at`, `created_at`, `payload`) val
+  ok 1 id 1
+>>> 69cfef78 s2 select table_name as `name`, table_schema as `schema`, (data_length + index_length) as `size`, table
+# name var_string(256) charset 224 not_null binary no_default_value
+# schema var_string(256) charset 224 not_null binary no_default_value
+# size longlong(22) charset 63 unsigned
+# comment blob(24576) charset 224 blob
+# engine var_string(256) charset 224
+# collation var_string(256) charset 224 no_default_value
+  = name | schema | size | comment | engine | collation
+  cache | laravel | 16384 |  | InnoDB | utf8mb4_unicode_ci
+  cache_locks | laravel | 16384 |  | InnoDB | utf8mb4_unicode_ci
+  failed_jobs | laravel | 16384 |  | InnoDB | utf8mb4_unicode_ci
+  job_batches | laravel | 16384 |  | InnoDB | utf8mb4_unicode_ci
+  jobs | laravel | 16384 |  | InnoDB | utf8mb4_unicode_ci
+  migrations | laravel | 16384 |  | InnoDB | utf8mb4_unicode_ci
+  password_reset_tokens | laravel | 16384 |  | InnoDB | utf8mb4_unicode_ci
+  products | laravel | 98304 |  | InnoDB | utf8mb4_unicode_ci
+  sessions | laravel | 16384 |  | InnoDB | utf8mb4_unicode_ci
+  users | laravel | 32768 |  | InnoDB | utf8mb4_unicode_ci
+  rows 10
+>>> c7b8b0b0 s2 select column_name as `name`, data_type as `type_name`, column_type as `type`, collation_name as `co
+# name var_string(256) charset 224
+# type_name blob(201326580) charset 224 blob binary
+# type blob(67108860) charset 224 not_null blob binary no_default_value
+# collation var_string(256) charset 224
+# nullable var_string(12) charset 224 not_null
+# default blob(262140) charset 224 blob binary
+# comment blob(24576) charset 224 not_null blob binary
+# expression blob(4294967295) charset 224 not_null blob binary
+# extra var_string(1024) charset 224
+  = name | type_name | type | collation | nullable | default | comment | expression | extra
+  id | bigint | bigint unsigned | \N | NO | \N |  |  | auto_increment
+  user_id | bigint | bigint unsigned | \N | NO | \N |  |  | 
+  name | varchar | varchar(150) | utf8mb4_unicode_ci | NO | \N |  |  | 
+  sku | varchar | varchar(20) | utf8mb4_unicode_ci | YES | \N |  |  | 
+  price | decimal | decimal(10,2) | \N | NO | 0.00 |  |  | 
+  kind | enum | enum('a','b') | utf8mb4_unicode_ci | NO | a |  |  | 
+  meta | json | json | \N | YES | \N |  |  | 
+  on | tinyint | tinyint(1) | \N | NO | 1 |  |  | 
+  u | char | char(36) | utf8mb4_unicode_ci | YES | \N |  |  | 
+  own_type | varchar | varchar(255) | utf8mb4_unicode_ci | NO | \N |  |  | 
+  own_id | bigint | bigint unsigned | \N | NO | \N |  |  | 
+  body | text | text | utf8mb4_unicode_ci | YES | \N |  |  | 
+  d | date | date | \N | YES | \N |  |  | 
+  f | double | double | \N | YES | \N |  |  | 
+  num | tinyint | tinyint unsigned | \N | NO | 3 | num |  | 
+  deleted_at | timestamp | timestamp | \N | YES | \N |  |  | 
+  created_at | timestamp | timestamp | \N | YES | \N |  |  | 
+  updated_at | timestamp | timestamp | \N | YES | \N |  |  | 
+  low | varchar | varchar(255) | utf8mb4_unicode_ci | YES | \N |  | lower(`name`) | VIRTUAL GENERATED
+  rows 19
+>>> 64f17d76 s2 select index_name as `name`, group_concat(column_name order by seq_in_index) as `columns`, index_typ
+# name var_string(256) charset 224
+# columns long_blob(36864,31) charset 224
+# type var_string(44) charset 224 not_null binary
+# unique long(1) charset 63 not_null
+  = name | columns | type | unique
+  PRIMARY | id | BTREE | 1
+  pn | name | BTREE | 0
+  products_name_kind_unique | name,kind | BTREE | 1
+  products_own_type_own_id_index | own_type,own_id | BTREE | 0
+  products_u_unique | u | BTREE | 1
+  products_user_id_foreign | user_id | BTREE | 0
+  rows 6
+>>> 1cfe9f9f s2 select kc.constraint_name as `name`, group_concat(kc.column_name order by kc.ordinal_position) as `c
+# name var_string(256) charset 224
+# columns long_blob(36864,31) charset 224
+# foreign_schema var_string(256) charset 224 binary
+# foreign_table var_string(256) charset 224 binary
+# foreign_columns long_blob(36864,31) charset 224
+# on_update string(44) charset 224 not_null binary enum no_default_value
+# on_delete string(44) charset 224 not_null binary enum no_default_value
+  = name | columns | foreign_schema | foreign_table | foreign_columns | on_update | on_delete
+  products_user_id_foreign | user_id | laravel | users | id | NO ACTION | CASCADE
+  rows 1
+>>> 39cf5681 s2 select table_name as `name`, table_schema as `schema`, view_definition as `definition` from informat
+# name var_string(256) charset 224 not_null binary no_default_value
+# schema var_string(256) charset 224 not_null binary no_default_value
+# definition blob(4294967295) charset 224 blob binary
+  = name | schema | definition
+  rows 0
+>>> 8f576c64 s2 select column_name as `name`, data_type as `type_name`, column_type as `type`, collation_name as `co
+# name var_string(256) charset 224
+# type_name blob(201326580) charset 224 blob binary
+# type blob(67108860) charset 224 not_null blob binary no_default_value
+# collation var_string(256) charset 224
+# nullable var_string(12) charset 224 not_null
+# default blob(262140) charset 224 blob binary
+# comment blob(24576) charset 224 not_null blob binary
+# expression blob(4294967295) charset 224 not_null blob binary
+# extra var_string(1024) charset 224
+  = name | type_name | type | collation | nullable | default | comment | expression | extra
+  id | bigint | bigint unsigned | \N | NO | \N |  |  | auto_increment
+  name | varchar | varchar(255) | utf8mb4_unicode_ci | NO | \N |  |  | 
+  email | varchar | varchar(255) | utf8mb4_unicode_ci | NO | \N |  |  | 
+  email_verified_at | timestamp | timestamp | \N | YES | \N |  |  | 
+  password | varchar | varchar(255) | utf8mb4_unicode_ci | NO | \N |  |  | 
+  remember_token | varchar | varchar(100) | utf8mb4_unicode_ci | YES | \N |  |  | 
+  created_at | timestamp | timestamp | \N | YES | \N |  |  | 
+  updated_at | timestamp | timestamp | \N | YES | \N |  |  | 
+  rows 8
+>>> b30167d2 s2 SET FOREIGN_KEY_CHECKS=0
+  ok 0
+>>> 5de0b345 s2 truncate table `users`
+  ok 0
+>>> 3286509d s2 SET FOREIGN_KEY_CHECKS=1
+  ok 0
+>>> 66425cac s2 
+  left
+>>> 25c4541e s3 USE `laravel`
+  ok 0
+>>> 93eae2fe s3 use `laravel`
+  ok 0
+>>> d2d72cd1 s3 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_unicode_ci', SESSION sql_mode='ONLY_FULL_GROUP_BY,STRICT_TRANS_
+  ok 0
+>>> a4c98b4a s3 START TRANSACTION
+  ok 0
+>>> 726c4924 s3 select * from `jobs` where `queue` = 'default' and ((`reserved_at` is null and `available_at` <= 179
+# id longlong(20) charset 63 not_null pri_key unsigned auto_increment part_key from laravel.jobs
+# queue var_string(1020) charset 224 not_null multiple_key no_default_value part_key from laravel.jobs
+# payload blob(4294967295) charset 224 not_null blob no_default_value from laravel.jobs
+# attempts short(5) charset 63 not_null unsigned no_default_value from laravel.jobs
+# reserved_at long(10) charset 63 unsigned from laravel.jobs
+# available_at long(10) charset 63 not_null unsigned no_default_value from laravel.jobs
+# created_at long(10) charset 63 not_null unsigned no_default_value from laravel.jobs
+  = id | queue | payload | attempts | reserved_at | available_at | created_at
+  1 | default | {"uuid":"c15db735-9441-4dab-882e-8c8463785f66","displayName":"Closure (run.php:7)","job":"Illuminate\\\\Queue\\\\CallQueuedHandler@call","maxTries":null,"maxExceptions":null,"failOnTimeout":false,"countCrashesAsExceptions":false,"backoff":null,"timeout":null,"retryUntil":null,"deleteWhenMissingModels":true,"data":{"commandName":"Illuminate\\\\Queue\\\\CallQueuedClosure","command":"O:34:\\"Illuminate\\\\Queue\\\\CallQueuedClosure\\":1:{s:7:\\"closure\\";O:47:\\"Laravel\\\\SerializableClosure\\\\SerializableClosure\\":1:{s:12:\\"serializable\\";O:46:\\"Laravel\\\\SerializableClosure\\\\Serializers\\\\Signed\\":2:{s:12:\\"serializable\\";s:185:\\"O:46:\\"Laravel\\\\SerializableClosure\\\\Serializers\\\\Native\\":5:{s:3:\\"use\\";a:0:{}s:8:\\"function\\";s:10:\\"fn () => 1\\";s:5:\\"scope\\";N;s:4:\\"this\\";N;s:4:\\"self\\";s:32:\\"00000000000006430000000000000000\\";}\\";s:4:\\"hash\\";s:44:\\"2jm2yn7\\/8CVSeVJCCa\\/d3xxOI21\\/E\\/GkKOhMpngEv8Y=\\";}}}","batchId":null},"createdAt":1798276121,"delay":null} | 0 | \N | 1798276121 | 1798276121
+  rows 1
+>>> b2ed6b4e s3 update `jobs` set `reserved_at` = 1798276123, `attempts` = 1 where `id` = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 0451e657 s3 COMMIT
+  ok 0
+>>> a5c98cdd s3 START TRANSACTION
+  ok 0
+>>> 696a9756 s3 select * from `jobs` where `id` = 1 limit 1 for update
+# id longlong(20) charset 63 not_null pri_key unsigned auto_increment part_key from laravel.jobs
+# queue var_string(1020) charset 224 not_null multiple_key no_default_value part_key from laravel.jobs
+# payload blob(4294967295) charset 224 not_null blob no_default_value from laravel.jobs
+# attempts short(5) charset 63 not_null unsigned no_default_value from laravel.jobs
+# reserved_at long(10) charset 63 unsigned from laravel.jobs
+# available_at long(10) charset 63 not_null unsigned no_default_value from laravel.jobs
+# created_at long(10) charset 63 not_null unsigned no_default_value from laravel.jobs
+  = id | queue | payload | attempts | reserved_at | available_at | created_at
+  1 | default | {"uuid":"c15db735-9441-4dab-882e-8c8463785f66","displayName":"Closure (run.php:7)","job":"Illuminate\\\\Queue\\\\CallQueuedHandler@call","maxTries":null,"maxExceptions":null,"failOnTimeout":false,"countCrashesAsExceptions":false,"backoff":null,"timeout":null,"retryUntil":null,"deleteWhenMissingModels":true,"data":{"commandName":"Illuminate\\\\Queue\\\\CallQueuedClosure","command":"O:34:\\"Illuminate\\\\Queue\\\\CallQueuedClosure\\":1:{s:7:\\"closure\\";O:47:\\"Laravel\\\\SerializableClosure\\\\SerializableClosure\\":1:{s:12:\\"serializable\\";O:46:\\"Laravel\\\\SerializableClosure\\\\Serializers\\\\Signed\\":2:{s:12:\\"serializable\\";s:185:\\"O:46:\\"Laravel\\\\SerializableClosure\\\\Serializers\\\\Native\\":5:{s:3:\\"use\\";a:0:{}s:8:\\"function\\";s:10:\\"fn () => 1\\";s:5:\\"scope\\";N;s:4:\\"this\\";N;s:4:\\"self\\";s:32:\\"00000000000006430000000000000000\\";}\\";s:4:\\"hash\\";s:44:\\"2jm2yn7\\/8CVSeVJCCa\\/d3xxOI21\\/E\\/GkKOhMpngEv8Y=\\";}}}","batchId":null},"createdAt":1798276121,"delay":null} | 1 | 1798276123 | 1798276121 | 1798276121
+  rows 1
+>>> c52b8ed1 s3 delete from `jobs` where `id` = 1
+  ok 1
+>>> 0351e4c4 s3 COMMIT
+  ok 0
+>>> b8f5661f s3 
+  left
+>>> caedfa13 s4 USE `laravel`
+  ok 0
+>>> 8bfb73f3 s4 use `laravel`
+  ok 0
+>>> 1d584b22 s4 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_unicode_ci', SESSION sql_mode='ONLY_FULL_GROUP_BY,STRICT_TRANS_
+  ok 0
+>>> 141107d0 s4 select variable_value as `Value` from performance_schema.session_status where variable_name = 'threa
+# Value var_string(4096) charset 224 from performance_schema.session_status (session_status.VARIABLE_VALUE)
+  = Value
+  1
+  rows 1
+>>> 26868c5e s4 select table_name as `name`, table_schema as `schema`, (data_length + index_length) as `size`, table
+# name var_string(256) charset 224 not_null binary no_default_value
+# schema var_string(256) charset 224 not_null binary no_default_value
+# size longlong(22) charset 63 unsigned
+# comment blob(24576) charset 224 blob
+# engine var_string(256) charset 224
+# collation var_string(256) charset 224 no_default_value
+  = name | schema | size | comment | engine | collation
+  cache | laravel | 16384 |  | InnoDB | utf8mb4_unicode_ci
+  cache_locks | laravel | 16384 |  | InnoDB | utf8mb4_unicode_ci
+  failed_jobs | laravel | 16384 |  | InnoDB | utf8mb4_unicode_ci
+  job_batches | laravel | 16384 |  | InnoDB | utf8mb4_unicode_ci
+  jobs | laravel | 16384 |  | InnoDB | utf8mb4_unicode_ci
+  migrations | laravel | 16384 |  | InnoDB | utf8mb4_unicode_ci
+  password_reset_tokens | laravel | 16384 |  | InnoDB | utf8mb4_unicode_ci
+  products | laravel | 98304 |  | InnoDB | utf8mb4_unicode_ci
+  sessions | laravel | 16384 |  | InnoDB | utf8mb4_unicode_ci
+  users | laravel | 32768 |  | InnoDB | utf8mb4_unicode_ci
+  rows 10
+>>> b7bf9f9b s4 select count(*) as `aggregate` from `django`.`auth_group`
+  error 1049 42000 Unknown database 'django'
+>>> 0fb1389e s4 select count(*) as `aggregate` from `django`.`auth_group_permissions`
+  error 1049 42000 Unknown database 'django'
+>>> 38ffaafb s4 select count(*) as `aggregate` from `django`.`auth_permission`
+  error 1049 42000 Unknown database 'django'
+>>> f39384bb s4 select count(*) as `aggregate` from `django`.`auth_user`
+  error 1049 42000 Unknown database 'django'
+>>> ccf2a42e s4 select count(*) as `aggregate` from `django`.`auth_user_groups`
+  error 1049 42000 Unknown database 'django'
+>>> 92e53c2a s4 select count(*) as `aggregate` from `django`.`auth_user_user_permissions`
+  error 1049 42000 Unknown database 'django'
+>>> 22ebc1c3 s4 select count(*) as `aggregate` from `django`.`django_admin_log`
+  error 1049 42000 Unknown database 'django'
+>>> a8d683e1 s4 select count(*) as `aggregate` from `django`.`django_content_type`
+  error 1049 42000 Unknown database 'django'
+>>> 6251c4a4 s4 select count(*) as `aggregate` from `django`.`django_migrations`
+  error 1049 42000 Unknown database 'django'
+>>> d3722901 s4 select count(*) as `aggregate` from `django`.`django_session`
+  error 1049 42000 Unknown database 'django'
+>>> 54804a91 s4 select count(*) as `aggregate` from `drizzle`.`posts`
+  error 1049 42000 Unknown database 'drizzle'
+>>> 7688c6cb s4 select count(*) as `aggregate` from `drizzle`.`tags`
+  error 1049 42000 Unknown database 'drizzle'
+>>> 6d076dc8 s4 select count(*) as `aggregate` from `drizzle`.`users`
+  error 1049 42000 Unknown database 'drizzle'
+>>> ee5c8ed6 s4 select count(*) as `aggregate` from `gorm`.`orders`
+  error 1049 42000 Unknown database 'gorm'
+>>> adc84892 s4 select count(*) as `aggregate` from `gorm`.`tags`
+  error 1049 42000 Unknown database 'gorm'
+>>> f7f2d743 s4 select count(*) as `aggregate` from `gorm`.`users`
+  error 1049 42000 Unknown database 'gorm'
+>>> 0cd64087 s4 select count(*) as `aggregate` from `laravel`.`cache`
+# aggregate longlong(21) charset 63 not_null binary
+  = aggregate
+  0
+  rows 1
+>>> 1beeda4a s4 select count(*) as `aggregate` from `laravel`.`cache_locks`
+# aggregate longlong(21) charset 63 not_null binary
+  = aggregate
+  0
+  rows 1
+>>> c5969eeb s4 select count(*) as `aggregate` from `laravel`.`failed_jobs`
+# aggregate longlong(21) charset 63 not_null binary
+  = aggregate
+  0
+  rows 1
+>>> ff8373fd s4 select count(*) as `aggregate` from `laravel`.`job_batches`
+# aggregate longlong(21) charset 63 not_null binary
+  = aggregate
+  0
+  rows 1
+>>> 3e87690f s4 select count(*) as `aggregate` from `laravel`.`jobs`
+# aggregate longlong(21) charset 63 not_null binary
+  = aggregate
+  0
+  rows 1
+>>> bc88d288 s4 select count(*) as `aggregate` from `laravel`.`migrations`
+# aggregate longlong(21) charset 63 not_null binary
+  = aggregate
+  4
+  rows 1
+>>> 894e8b89 s4 select count(*) as `aggregate` from `laravel`.`password_reset_tokens`
+# aggregate longlong(21) charset 63 not_null binary
+  = aggregate
+  0
+  rows 1
+>>> ce27c55f s4 select count(*) as `aggregate` from `laravel`.`products`
+# aggregate longlong(21) charset 63 not_null binary
+  = aggregate
+  3
+  rows 1
+>>> f83b0074 s4 select count(*) as `aggregate` from `laravel`.`sessions`
+# aggregate longlong(21) charset 63 not_null binary
+  = aggregate
+  0
+  rows 1
+>>> 3eee3b81 s4 select count(*) as `aggregate` from `laravel`.`users`
+# aggregate longlong(21) charset 63 not_null binary
+  = aggregate
+  0
+  rows 1
+>>> 8fbd4e51 s4 select count(*) as `aggregate` from `metabase`.`orders`
+  error 1049 42000 Unknown database 'metabase'
+>>> a931cfd3 s4 select count(*) as `aggregate` from `metabase`.`people`
+  error 1049 42000 Unknown database 'metabase'
+>>> a6a621cd s4 select count(*) as `aggregate` from `nodeorms`.`Authors`
+  error 1049 42000 Unknown database 'nodeorms'
+>>> 70db9c83 s4 select count(*) as `aggregate` from `nodeorms`.`Books`
+  error 1049 42000 Unknown database 'nodeorms'
+>>> f236470f s4 select count(*) as `aggregate` from `pma`.`c`
+  error 1049 42000 Unknown database 'pma'
+>>> 0fcca3a8 s4 select count(*) as `aggregate` from `pma`.`t`
+  error 1049 42000 Unknown database 'pma'
+>>> 800d5c48 s4 select count(*) as `aggregate` from `prisma`.`Post`
+  error 1049 42000 Unknown database 'prisma'
+>>> 196285a2 s4 select count(*) as `aggregate` from `prisma`.`Tag`
+  error 1049 42000 Unknown database 'prisma'
+>>> 6ab005e3 s4 select count(*) as `aggregate` from `prisma`.`User`
+  error 1049 42000 Unknown database 'prisma'
+>>> 47575cec s4 select count(*) as `aggregate` from `prisma`.`_PostToTag`
+  error 1049 42000 Unknown database 'prisma'
+>>> 3c628f2f s4 select count(*) as `aggregate` from `prisma`.`_prisma_migrations`
+  error 1049 42000 Unknown database 'prisma'
+>>> be5c384e s4 select count(*) as `aggregate` from `rails`.`ar_internal_metadata`
+  error 1049 42000 Unknown database 'rails'
+>>> 34a96371 s4 select count(*) as `aggregate` from `rails`.`authors`
+  error 1049 42000 Unknown database 'rails'
+>>> b64e0dbf s4 select count(*) as `aggregate` from `rails`.`books`
+  error 1049 42000 Unknown database 'rails'
+>>> 0bf111e2 s4 select count(*) as `aggregate` from `rails`.`schema_migrations`
+  error 1049 42000 Unknown database 'rails'
+>>> fcb849ef s4 select count(*) as `aggregate` from `sqlalchemy`.`alembic_version`
+  error 1049 42000 Unknown database 'sqlalchemy'
+>>> c45d8b00 s4 select count(*) as `aggregate` from `sqlalchemy`.`frame`
+  error 1049 42000 Unknown database 'sqlalchemy'
+>>> 3d83b2fb s4 select count(*) as `aggregate` from `sqlalchemy`.`users`
+  error 1049 42000 Unknown database 'sqlalchemy'
+>>> c56c449d s4 select count(*) as `aggregate` from `test`.`s`
+  error 1146 42S02 Table 'test.s' doesn't exist
+>>> 75f9b252 s4 select count(*) as `aggregate` from `tools`.`a`
+  error 1049 42000 Unknown database 'tools'
+>>> 801912a1 s4 select count(*) as `aggregate` from `tools`.`b`
+  error 1049 42000 Unknown database 'tools'
+>>> e64c0508 s4 select count(*) as `aggregate` from `tools_copy`.`a`
+  error 1049 42000 Unknown database 'tools_copy'
+>>> a377817b s4 select count(*) as `aggregate` from `tools_copy`.`b`
+  error 1049 42000 Unknown database 'tools_copy'
+>>> ab41d2a7 s4 select count(*) as `aggregate` from `typeorm`.`group`
+  error 1049 42000 Unknown database 'typeorm'
+>>> deae42f1 s4 select count(*) as `aggregate` from `typeorm`.`migrations`
+  error 1049 42000 Unknown database 'typeorm'
+>>> 0a22a50e s4 select count(*) as `aggregate` from `typeorm`.`photo`
+  error 1049 42000 Unknown database 'typeorm'
+>>> 4ffcd917 s4 select count(*) as `aggregate` from `typeorm`.`user`
+  error 1049 42000 Unknown database 'typeorm'
+>>> e130d1b6 s4 select count(*) as `aggregate` from `typeorm`.`user_groups_group`
+  error 1049 42000 Unknown database 'typeorm'
+>>> 30127701 s4 select count(*) as `aggregate` from `wordpress`.`wp_commentmeta`
+  error 1049 42000 Unknown database 'wordpress'
+>>> 8809acfd s4 select count(*) as `aggregate` from `wordpress`.`wp_comments`
+  error 1049 42000 Unknown database 'wordpress'
+>>> bd078b1a s4 select count(*) as `aggregate` from `wordpress`.`wp_links`
+  error 1049 42000 Unknown database 'wordpress'
+>>> 1b703c57 s4 select count(*) as `aggregate` from `wordpress`.`wp_options`
+  error 1049 42000 Unknown database 'wordpress'
+>>> be2b00ee s4 select count(*) as `aggregate` from `wordpress`.`wp_postmeta`
+  error 1049 42000 Unknown database 'wordpress'
+>>> c6ad2434 s4 select count(*) as `aggregate` from `wordpress`.`wp_posts`
+  error 1049 42000 Unknown database 'wordpress'
+>>> 9a2561c5 s4 select count(*) as `aggregate` from `wordpress`.`wp_term_relationships`
+  error 1049 42000 Unknown database 'wordpress'
+>>> 589ff649 s4 select count(*) as `aggregate` from `wordpress`.`wp_term_taxonomy`
+  error 1049 42000 Unknown database 'wordpress'
+>>> ddc96c3e s4 select count(*) as `aggregate` from `wordpress`.`wp_termmeta`
+  error 1049 42000 Unknown database 'wordpress'
+>>> c1c03564 s4 select count(*) as `aggregate` from `wordpress`.`wp_terms`
+  error 1049 42000 Unknown database 'wordpress'
+>>> 936898b5 s4 select count(*) as `aggregate` from `wordpress`.`wp_usermeta`
+  error 1049 42000 Unknown database 'wordpress'
+>>> f8491731 s4 select count(*) as `aggregate` from `wordpress`.`wp_users`
+  error 1049 42000 Unknown database 'wordpress'
+>>> bd9d2206 s4 
+  left
+>>> c5d89ec4 s5 USE `laravel`
+  ok 0
+>>> 59f6d7a4 s5 use `laravel`
+  ok 0
+>>> cefb5007 s5 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_unicode_ci', SESSION sql_mode='ONLY_FULL_GROUP_BY,STRICT_TRANS_
+  ok 0
+>>> 4dd30a8c s5 select column_name as `name`, data_type as `type_name`, column_type as `type`, collation_name as `co
+# name var_string(256) charset 224
+# type_name blob(201326580) charset 224 blob binary
+# type blob(67108860) charset 224 not_null blob binary no_default_value
+# collation var_string(256) charset 224
+# nullable var_string(12) charset 224 not_null
+# default blob(262140) charset 224 blob binary
+# comment blob(24576) charset 224 not_null blob binary
+# expression blob(4294967295) charset 224 not_null blob binary
+# extra var_string(1024) charset 224
+  = name | type_name | type | collation | nullable | default | comment | expression | extra
+  id | bigint | bigint unsigned | \N | NO | \N |  |  | auto_increment
+  user_id | bigint | bigint unsigned | \N | NO | \N |  |  | 
+  name | varchar | varchar(150) | utf8mb4_unicode_ci | NO | \N |  |  | 
+  sku | varchar | varchar(20) | utf8mb4_unicode_ci | YES | \N |  |  | 
+  price | decimal | decimal(10,2) | \N | NO | 0.00 |  |  | 
+  kind | enum | enum('a','b') | utf8mb4_unicode_ci | NO | a |  |  | 
+  meta | json | json | \N | YES | \N |  |  | 
+  on | tinyint | tinyint(1) | \N | NO | 1 |  |  | 
+  u | char | char(36) | utf8mb4_unicode_ci | YES | \N |  |  | 
+  own_type | varchar | varchar(255) | utf8mb4_unicode_ci | NO | \N |  |  | 
+  own_id | bigint | bigint unsigned | \N | NO | \N |  |  | 
+  body | text | text | utf8mb4_unicode_ci | YES | \N |  |  | 
+  d | date | date | \N | YES | \N |  |  | 
+  f | double | double | \N | YES | \N |  |  | 
+  num | tinyint | tinyint unsigned | \N | NO | 3 | num |  | 
+  deleted_at | timestamp | timestamp | \N | YES | \N |  |  | 
+  created_at | timestamp | timestamp | \N | YES | \N |  |  | 
+  updated_at | timestamp | timestamp | \N | YES | \N |  |  | 
+  low | varchar | varchar(255) | utf8mb4_unicode_ci | YES | \N |  | lower(`name`) | VIRTUAL GENERATED
+  rows 19
+>>> ffc2d354 s5 select index_name as `name`, group_concat(column_name order by seq_in_index) as `columns`, index_typ
+# name var_string(256) charset 224
+# columns long_blob(36864,31) charset 224
+# type var_string(44) charset 224 not_null binary
+# unique long(1) charset 63 not_null
+  = name | columns | type | unique
+  PRIMARY | id | BTREE | 1
+  pn | name | BTREE | 0
+  products_name_kind_unique | name,kind | BTREE | 1
+  products_own_type_own_id_index | own_type,own_id | BTREE | 0
+  products_u_unique | u | BTREE | 1
+  products_user_id_foreign | user_id | BTREE | 0
+  rows 6
+>>> f69b6262 s5 select kc.constraint_name as `name`, group_concat(kc.column_name order by kc.ordinal_position) as `c
+# name var_string(256) charset 224
+# columns long_blob(36864,31) charset 224
+# foreign_schema var_string(256) charset 224 binary
+# foreign_table var_string(256) charset 224 binary
+# foreign_columns long_blob(36864,31) charset 224
+# on_update string(44) charset 224 not_null binary enum no_default_value
+# on_delete string(44) charset 224 not_null binary enum no_default_value
+  = name | columns | foreign_schema | foreign_table | foreign_columns | on_update | on_delete
+  products_user_id_foreign | user_id | laravel | users | id | NO ACTION | CASCADE
+  rows 1
+>>> b4179ba9 s5 
+  left
+>>> 9884e281 s6 USE `laravel`
+  ok 0
+>>> 1c4dc361 s6 use `laravel`
+  ok 0
+>>> 82726fc0 s6 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_unicode_ci', SESSION sql_mode='ONLY_FULL_GROUP_BY,STRICT_TRANS_
+  ok 0
+>>> c4dce46a s6 select index_name as `name`, group_concat(column_name order by seq_in_index) as `columns`, index_typ
+# name var_string(256) charset 224
+# columns long_blob(36864,31) charset 224
+# type var_string(44) charset 224 not_null binary
+# unique long(1) charset 63 not_null
+  = name | columns | type | unique
+  PRIMARY | id | BTREE | 1
+  pn | name | BTREE | 0
+  products_name_kind_unique | name,kind | BTREE | 1
+  products_own_type_own_id_index | own_type,own_id | BTREE | 0
+  products_u_unique | u | BTREE | 1
+  products_user_id_foreign | user_id | BTREE | 0
+  rows 6
+>>> 886c2918 s6 
+  left
+>>> ee24c13a s7 USE `laravel`
+  ok 0
+>>> 3d5b6cda s7 use `laravel`
+  ok 0
+>>> 3c8a89bd s7 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_unicode_ci', SESSION sql_mode='ONLY_FULL_GROUP_BY,STRICT_TRANS_
+  ok 0
+>>> 1506787c s7 select `batch`, `migration` from `migrations` order by `batch` asc, `migration` asc
+# batch long(11) charset 63 not_null no_default_value from laravel.migrations
+# migration var_string(1020) charset 224 not_null no_default_value from laravel.migrations
+  = batch | migration
+  1 | 0001_01_01_000000_create_users_table
+  1 | 0001_01_01_000001_create_cache_table
+  1 | 0001_01_01_000002_create_jobs_table
+  1 | 2030_01_01_000000_shop
+  rows 4
+>>> 094d9b4b s7 
+  left
+>>> 4cec362f s8 USE `laravel`
+  ok 0
+>>> 82739d4f s8 use `laravel`
+  ok 0
+>>> 2a7f307e s8 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_unicode_ci', SESSION sql_mode='ONLY_FULL_GROUP_BY,STRICT_TRANS_
+  ok 0
+>>> 94df48da s8 select * from `migrations` where `batch` >= '1' order by `batch` desc, `migration` desc limit 1
+# id long(10) charset 63 not_null pri_key unsigned auto_increment part_key from laravel.migrations
+# migration var_string(1020) charset 224 not_null no_default_value from laravel.migrations
+# batch long(11) charset 63 not_null no_default_value from laravel.migrations
+  = id | migration | batch
+  4 | 2030_01_01_000000_shop | 1
+  rows 1
+>>> 18e1f950 s8 alter table `products` drop foreign key `products_user_id_foreign`
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> ad0b378b s8 drop table if exists `products`
+  ok 0
+>>> e46cde98 s8 delete from `migrations` where `migration` = '2030_01_01_000000_shop'
+  ok 1
+>>> 71bdfa82 s8 
+  left
+>>> acb183c0 s9 USE `laravel`
+  ok 0
+>>> c44f2fa0 s9 use `laravel`
+  ok 0
+>>> 2930ba43 s9 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_unicode_ci', SESSION sql_mode='ONLY_FULL_GROUP_BY,STRICT_TRANS_
+  ok 0
+>>> 8fe68d54 s9 select table_name as `name`, table_schema as `schema`, (data_length + index_length) as `size`, table
+# name var_string(256) charset 224 not_null binary no_default_value
+# schema var_string(256) charset 224 not_null binary no_default_value
+# size longlong(22) charset 63 unsigned
+# comment blob(24576) charset 224 blob
+# engine var_string(256) charset 224
+# collation var_string(256) charset 224 no_default_value
+  = name | schema | size | comment | engine | collation
+  cache | laravel | 16384 |  | InnoDB | utf8mb4_unicode_ci
+  cache_locks | laravel | 16384 |  | InnoDB | utf8mb4_unicode_ci
+  failed_jobs | laravel | 16384 |  | InnoDB | utf8mb4_unicode_ci
+  job_batches | laravel | 16384 |  | InnoDB | utf8mb4_unicode_ci
+  jobs | laravel | 16384 |  | InnoDB | utf8mb4_unicode_ci
+  migrations | laravel | 16384 |  | InnoDB | utf8mb4_unicode_ci
+  password_reset_tokens | laravel | 16384 |  | InnoDB | utf8mb4_unicode_ci
+  sessions | laravel | 16384 |  | InnoDB | utf8mb4_unicode_ci
+  users | laravel | 32768 |  | InnoDB | utf8mb4_unicode_ci
+  rows 9
+>>> 6f920da1 s9 SET FOREIGN_KEY_CHECKS=0
+  ok 0
+>>> 40bdd5c1 s9 drop table `laravel`.`cache`, `laravel`.`cache_locks`, `laravel`.`failed_jobs`, `laravel`.`job_batch
+  ok 0
+>>> 700c5b56 s9 SET FOREIGN_KEY_CHECKS=1
+  ok 0
+>>> 2d66f045 s9 
+  left
+>>> 5e60c0c6 s10 USE `laravel`
+  ok 0
+>>> 6c8098e6 s10 use `laravel`
+  ok 0
+>>> 4aac4039 s10 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_unicode_ci', SESSION sql_mode='ONLY_FULL_GROUP_BY,STRICT_TRANS_
+  ok 0
+>>> 04d6d7c7 s10 create table `migrations` (`id` int unsigned not null auto_increment primary key, `migration` varcha
+  ok 0
+>>> e14645f3 s10 select max(`batch`) as `aggregate` from `migrations`
+# aggregate long(11) charset 63 binary
+  = aggregate
+  \N
+  rows 1
+>>> bf40219d s10 create table `users` (`id` bigint unsigned not null auto_increment primary key, `name` varchar(255) 
+  ok 0
+>>> 289e1ed4 s10 alter table `users` add unique `users_email_unique`(`email`)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> ec147e4c s10 create table `password_reset_tokens` (`email` varchar(255) not null, `token` varchar(255) not null, 
+  ok 0
+>>> 0ab1fe2e s10 create table `sessions` (`id` varchar(255) not null, `user_id` bigint unsigned null, `ip_address` va
+  ok 0
+>>> 601f6ae8 s10 alter table `sessions` add index `sessions_user_id_index`(`user_id`)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 06d6616c s10 alter table `sessions` add index `sessions_last_activity_index`(`last_activity`)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> f83e604e s10 insert into `migrations` (`migration`, `batch`) values ('0001_01_01_000000_create_users_table', 1)
+  ok 1 id 1
+>>> d993ee41 s10 create table `cache` (`key` varchar(255) not null, `value` mediumtext not null, `expiration` bigint 
+  ok 0
+>>> 9adf0380 s10 alter table `cache` add index `cache_expiration_index`(`expiration`)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 9636b2b4 s10 create table `cache_locks` (`key` varchar(255) not null, `owner` varchar(255) not null, `expiration`
+  ok 0
+>>> c7b8fd34 s10 alter table `cache_locks` add index `cache_locks_expiration_index`(`expiration`)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 04654ce7 s10 insert into `migrations` (`migration`, `batch`) values ('0001_01_01_000001_create_cache_table', 1)
+  ok 1 id 2
+>>> da9e2512 s10 create table `jobs` (`id` bigint unsigned not null auto_increment primary key, `queue` varchar(255) 
+  ok 0
+>>> bc10303e s10 alter table `jobs` add index `jobs_queue_index`(`queue`)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 5ec7480d s10 create table `job_batches` (`id` varchar(255) not null, `name` varchar(255) not null, `total_jobs` i
+  ok 0
+>>> 260d8a10 s10 create table `failed_jobs` (`id` bigint unsigned not null auto_increment primary key, `uuid` varchar
+  ok 0
+>>> 149dff28 s10 alter table `failed_jobs` add index `failed_jobs_connection_queue_failed_at_index`(`connection`, `qu
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> e3b23eb4 s10 alter table `failed_jobs` add unique `failed_jobs_uuid_unique`(`uuid`)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 601bebc8 s10 insert into `migrations` (`migration`, `batch`) values ('0001_01_01_000002_create_jobs_table', 1)
+  ok 1 id 3
+>>> 6872a446 s10 create table `products` (`id` bigint unsigned not null auto_increment primary key, `user_id` bigint 
+  ok 0
+  warning 1681 Integer display width is deprecated and will be removed in a future release.
+>>> b063c824 s10 alter table `products` add constraint `products_user_id_foreign` foreign key (`user_id`) references 
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 730e3637 s10 alter table `products` add index `products_own_type_own_id_index`(`own_type`, `own_id`)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 64676f3d s10 alter table `products` add unique `products_name_kind_unique`(`name`, `kind`)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 9df0a59a s10 alter table `products` add index `products_name_index`(`name`)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 293b7e12 s10 alter table `products` add unique `products_u_unique`(`u`)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 09d5a23e s10 alter table `products` add `sku` varchar(20) null after `name`
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> e74adf11 s10 alter table `products` rename column `n` to `num`
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 1ec92cfd s10 alter table `products` modify `name` varchar(150) not null
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 511cb9f7 s10 alter table `products` drop `l`
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> c83c0d16 s10 alter table `products` rename index `products_name_index` to `pn`
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> fe77a678 s10 insert into `migrations` (`migration`, `batch`) values ('2030_01_01_000000_shop', 1)
+  ok 1 id 4
+>>> 9fcad8cb s10 insert into `users` (`name`, `email`, `email_verified_at`, `password`, `remember_token`, `updated_at
+  ok 1 id 1
+>>> 685824c7 s10 
+  left
+>>> 37a27dad s11 USE `laravel`
+  ok 0
+>>> c2a3580d s11 use `laravel`
+  ok 0
+>>> 5e2afc6c s11 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_unicode_ci', SESSION sql_mode='ONLY_FULL_GROUP_BY,STRICT_TRANS_
+  ok 0
+>>> 9e4fa73d s11 select * from `sessions` where `id` = 'ACIIcNZheuUxD2lp81Tf8C3wy0zkIq8Hk1PwvLeb' limit 1
+# id var_string(1020) charset 224 not_null pri_key no_default_value part_key from laravel.sessions
+# user_id longlong(20) charset 63 multiple_key unsigned part_key from laravel.sessions
+# ip_address var_string(180) charset 224 from laravel.sessions
+# user_agent blob(262140) charset 224 blob from laravel.sessions
+# payload blob(4294967295) charset 224 not_null blob no_default_value from laravel.sessions
+# last_activity long(11) charset 63 not_null multiple_key no_default_value part_key from laravel.sessions
+  = id | user_id | ip_address | user_agent | payload | last_activity
+  rows 0
+>>> 9d4fa5aa s11 select * from `sessions` where `id` = 'ACIIcNZheuUxD2lp81Tf8C3wy0zkIq8Hk1PwvLeb' limit 1
+# id var_string(1020) charset 224 not_null pri_key no_default_value part_key from laravel.sessions
+# user_id longlong(20) charset 63 multiple_key unsigned part_key from laravel.sessions
+# ip_address var_string(180) charset 224 from laravel.sessions
+# user_agent blob(262140) charset 224 blob from laravel.sessions
+# payload blob(4294967295) charset 224 not_null blob no_default_value from laravel.sessions
+# last_activity long(11) charset 63 not_null multiple_key no_default_value part_key from laravel.sessions
+  = id | user_id | ip_address | user_agent | payload | last_activity
+  rows 0
+>>> b4bfd051 s11 insert into `sessions` (`payload`, `last_activity`, `user_id`, `ip_address`, `user_agent`, `id`) val
+  ok 1
+>>> da730ed4 s11 
+  left

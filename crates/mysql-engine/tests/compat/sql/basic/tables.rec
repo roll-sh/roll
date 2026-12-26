@@ -106,7 +106,7 @@
 >>> 58b76ae2 s1 DROP TABLE u, nope
   error 1051 42S02 Unknown table 'test.nope'
 >>> 7d9a78fe s1 SHOW TABLES
-# Tables_in_test var_string(256) charset 255 not_null binary no_default_value from .TABLES (tables.Tables_in_test)
+# Tables_in_test var_string(256) charset 255 not_null binary no_default_value
   = Tables_in_test
   u
   rows 1

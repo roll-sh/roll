@@ -105,6 +105,8 @@ fn value(r: &mut Rng, c: &Column, nullable: bool) -> String {
 
 pub fn schema(r: &mut Rng) -> Schema {
     let (mut setup, mut tables) = (Vec::new(), Vec::new());
+    // Strings of several collations often don't mix (1267), so half of the schemas have only one.
+    let one_collation = r.pct(50);
     for t in 0..2 + r.below(3) {
         let name = format!("t{t}");
         let mut columns = vec![Column { name: "id".into(), kind: Num, ty: "INT".into() }];
@@ -112,7 +114,7 @@ pub fn schema(r: &mut Rng) -> Schema {
         let mut nullable = vec![false];
         for c in 0..2 + r.below(5) {
             let (kind, types) = if c == 0 { TYPES[0] } else { *r.pick(TYPES) };
-            let ty = r.word(types);
+            let ty = r.word(if kind == Str && one_collation { "VARCHAR(20)|CHAR(10)|TEXT|ENUM('b','a','C')" } else { types });
             let null = !r.pct(20);
             parts.push(format!("c{c} {ty}{}", if null || ty.ends_with("NULL") { "" } else { " NOT NULL" }));
             columns.push(Column { name: format!("c{c}"), kind, ty });
@@ -278,7 +280,7 @@ impl Gen<'_> {
         self.scopes.push(scope);
         // (Which of several equal strings is the greatest is the plan's choice.)
         let of = self.leaf(kind);
-        let of = if kind == Str { format!("HEX({}(LOWER({of}) COLLATE utf8mb4_bin))", self.r.word("MIN|MAX")) } else { format!("{}({of})", self.r.word("MIN|MAX")) };
+        let of = if kind == Str { format!("HEX({}(CAST(LOWER({of}) AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_bin))", self.r.word("MIN|MAX")) } else { format!("{}({of})", self.r.word("MIN|MAX")) };
         let filter = self.truth(1);
         self.scopes.pop();
         format!("(SELECT {of} FROM {from} WHERE {filter})")
@@ -415,7 +417,7 @@ impl Gen<'_> {
             },
             Str if self.r.pct(40) => {
                 let of = self.leaf(Str);
-                format!("GROUP_CONCAT({}HEX({of}) ORDER BY HEX({of}){})", self.r.word("|DISTINCT "), self.r.word("| DESC| SEPARATOR '|'"))
+                format!("GROUP_CONCAT({}HEX({of}) ORDER BY HEX({of}){})", self.r.word("|DISTINCT "), self.r.word("| DESC| SEPARATOR ';'"))
             }
             _ => format!("{}({})", self.r.word("MIN|MAX"), self.leaf(kind)),
         }
@@ -423,8 +425,7 @@ impl Gen<'_> {
 
     /// `order` has no ties, so every frame is determined.
     fn window(&mut self, kind: Kind, order: &str) -> String {
-        let k = self.kind();
-        let by = if self.r.pct(50) { format!("PARTITION BY {} ", self.leaf(k)) } else { String::new() };
+        let by = if self.r.pct(50) { format!("PARTITION BY {} ", self.leaf_column()) } else { String::new() };
         let frame = self.r.word("|| ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING| ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING| ROWS 2 PRECEDING");
         match (kind, self.r.below(3)) {
             (Num, 0) => format!("{}() OVER ({by}ORDER BY {order})", self.r.word("ROW_NUMBER|RANK|DENSE_RANK|CUME_DIST")),

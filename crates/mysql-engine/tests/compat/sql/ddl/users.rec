@@ -61,19 +61,19 @@
   bob | % | caching_sha2_password | Y
   rows 1
 >>> 1e42d961 s1 SELECT * FROM information_schema.schema_privileges WHERE grantee LIKE '%bob%'
-# GRANTEE var_string(1168) charset 255 not_null from information_schema.schema_privileges (SCHEMA_PRIVILEGES.GRANTEE)
-# TABLE_CATALOG var_string(2048) charset 255 not_null from information_schema.schema_privileges (SCHEMA_PRIVILEGES.TABLE_CATALOG)
-# TABLE_SCHEMA var_string(256) charset 255 not_null from information_schema.schema_privileges (SCHEMA_PRIVILEGES.TABLE_SCHEMA)
-# PRIVILEGE_TYPE var_string(256) charset 255 not_null from information_schema.schema_privileges (SCHEMA_PRIVILEGES.PRIVILEGE_TYPE)
-# IS_GRANTABLE var_string(12) charset 255 not_null from information_schema.schema_privileges (SCHEMA_PRIVILEGES.IS_GRANTABLE)
+# GRANTEE var_string(1168) charset 255 not_null
+# TABLE_CATALOG var_string(2048) charset 255 not_null
+# TABLE_SCHEMA var_string(256) charset 255 not_null
+# PRIVILEGE_TYPE var_string(256) charset 255 not_null
+# IS_GRANTABLE var_string(12) charset 255 not_null
   = GRANTEE | TABLE_CATALOG | TABLE_SCHEMA | PRIVILEGE_TYPE | IS_GRANTABLE
   'bob'@'%' | def | test | SELECT | NO
   rows 1
 >>> cce14dc9 s1 SELECT * FROM information_schema.user_privileges WHERE grantee LIKE '%bob%'
-# GRANTEE var_string(1168) charset 255 not_null from information_schema.user_privileges (USER_PRIVILEGES.GRANTEE)
-# TABLE_CATALOG var_string(2048) charset 255 not_null from information_schema.user_privileges (USER_PRIVILEGES.TABLE_CATALOG)
-# PRIVILEGE_TYPE var_string(256) charset 255 not_null from information_schema.user_privileges (USER_PRIVILEGES.PRIVILEGE_TYPE)
-# IS_GRANTABLE var_string(12) charset 255 not_null from information_schema.user_privileges (USER_PRIVILEGES.IS_GRANTABLE)
+# GRANTEE var_string(1168) charset 255 not_null
+# TABLE_CATALOG var_string(2048) charset 255 not_null
+# PRIVILEGE_TYPE var_string(256) charset 255 not_null
+# IS_GRANTABLE var_string(12) charset 255 not_null
   = GRANTEE | TABLE_CATALOG | PRIVILEGE_TYPE | IS_GRANTABLE
   'bob'@'%' | def | USAGE | NO
   rows 1
