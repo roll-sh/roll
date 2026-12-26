@@ -1,0 +1,119 @@
+# Statements that name two objects, or one that the session has a table of its own of.
+root: create database app
+root: create database mine
+root: create table app.secret (id int primary key, note varchar(20))
+root: insert into app.secret values (1, 'hidden')
+root: create table app.open (id int primary key, note varchar(20))
+root: create view app.v as select note from app.secret
+root: create user own, two, part, ev, wr, mk
+root: grant create temporary tables on app.* to own
+root: grant all on mine.* to own
+root: grant select on app.v to own
+own: create temporary table app.secret (a int)
+own: select table_name from information_schema.tables where table_schema = 'app' order by 1
+  | v
+own: select column_name from information_schema.columns where table_schema = 'app' and table_name = 'secret'
+own: show tables from app
+  | v
+own: show columns from app.secret
+own: check table app.secret
+  | app.secret | check | status | OK
+own: analyze table app.secret
+  | app.secret | analyze | status | OK
+own: truncate table app.secret
+own: create table mine.copy like app.secret
+own: create table mine.filled select * from app.secret
+own: create view mine.w as select * from app.secret
+  ! 1142 42000 ANY command denied to user 'own'@'%' for table 'secret'
+own: create trigger app.g before insert on app.secret for each row set @a = 1
+  ! 1142 42000 TRIGGER command denied to user 'own'@'localhost' for table 'secret'
+own: create index i on app.secret (note)
+  ! 1072 42000 Key column 'note' doesn't exist in table
+own: alter table app.secret rename to mine.secret
+own: insert into app.v values ('new')
+  ! 1142 42000 INSERT command denied to user 'own'@'localhost' for table 'v'
+own: select note from app.v
+  | hidden
+own: create table mine.child (id int, foreign key (id) references app.secret (id))
+  ! 1142 42000 REFERENCES command denied to user 'own'@'localhost' for table 'app.secret'
+own: lock tables app.secret read
+  ! 1044 42000 Access denied for user 'own'@'%' to database 'app'
+own: flush tables app.secret with read lock
+  ! 1227 42000 Access denied; you need (at least one of) the RELOAD or FLUSH_TABLES privilege(s) for this operation
+own: drop table app.secret, app.secret
+  ! 1066 42000 Not unique table/alias: 'secret'
+own: drop table app.secret
+  ! 1142 42000 DROP command denied to user 'own'@'localhost' for table 'secret'
+own: drop table app.secret
+  ! 1142 42000 DROP command denied to user 'own'@'localhost' for table 'secret'
+root: select note from app.secret
+  | hidden
+root: create table mine.a (id int)
+root: grant alter, drop, create, insert on mine.* to two
+root: grant create, insert on app.* to two
+two: rename table mine.a to mine.b, mine.b to app.stolen
+two: rename table app.stolen to mine.a
+  ! 1142 42000 DROP, ALTER command denied to user 'two'@'localhost' for table 'stolen'
+two: rename table mine.nosuch to app.secret
+  ! 1050 42S01 Table 'secret' already exists
+two: create table app.liked like app.secret
+  ! 1142 42000 SELECT command denied to user 'two'@'localhost' for table 'secret'
+two: create table app.filled select * from app.secret
+  ! 1142 42000 SELECT command denied to user 'two'@'localhost' for table 'secret'
+two: insert into app.filled select * from app.secret
+  ! 1142 42000 SELECT command denied to user 'two'@'localhost' for table 'secret'
+root: create table mine.p (id int, note varchar(20)) partition by range (id) (partition p0 values less than (10), partition p1 values less than (100))
+root: create table mine.q (id int, note varchar(20))
+root: grant alter, insert, create on mine.p to part
+root: grant alter, insert, create on mine.q to part
+part: alter table mine.p drop partition p0
+  ! 1142 42000 DROP command denied to user 'part'@'localhost' for table 'p'
+part: alter table mine.p truncate partition p0
+  ! 1142 42000 DROP command denied to user 'part'@'localhost' for table 'p'
+part: alter table mine.p exchange partition p0 with table mine.q
+  ! 1142 42000 DROP command denied to user 'part'@'localhost' for table 'p'
+root: grant drop on mine.p to part
+part: alter table mine.p exchange partition p0 with table mine.q
+  ! 1142 42000 DROP command denied to user 'part'@'localhost' for table 'q'
+root: grant event on mine.* to ev
+ev: create event app.e on schedule every 1 day disable do select 1
+  ! 1044 42000 Access denied for user 'ev'@'%' to database 'app'
+ev: create event mine.e on schedule every 1 day disable do select 1
+ev: alter event mine.e rename to app.e
+  ! 1044 42000 Access denied for user 'ev'@'%' to database 'app'
+ev/app: create event e on schedule every 1 day disable do select 1
+  ! 1044 42000 Access denied for user 'ev'@'%' to database 'app'
+ev/mine: alter event e rename to app.e
+  ! 1044 42000 Access denied for user 'ev'@'%' to database 'app'
+root: create procedure app.out_one(out x int) set x = 5
+root: create table app.n (id int, v int)
+root: grant trigger, insert, select on app.n to mk
+root: grant execute on procedure app.out_one to mk
+root: grant insert on app.n to wr
+mk: create trigger app.t before insert on app.n for each row call app.out_one(new.v)
+wr: insert into app.n values (1, 1)
+  ! 1143 42000 UPDATE command denied to user 'mk'@'%' for column 'v' in table 'n'
+root: select * from app.n
+root: grant update (v) on app.n to mk
+wr: insert into app.n values (1, 1)
+root: select * from app.n
+  | 1 | 5
+root: create user base, head
+root: grant select on app.* to head with grant option
+root: create role sys
+root: grant system_user on *.* to sys
+root: grant role_admin, create user on *.* to head
+head: grant sys to base
+  ! 1227 42000 Access denied; you need (at least one of) the SYSTEM_USER privilege(s) for this operation
+root: grant sys to base
+head: alter user base account lock
+head: drop user base
+head: revoke sys from base
+  ! 3523 HY000 Unknown authorization ID `base`@`%`
+root: create user plain2 account lock
+root: create role r5
+root: create user keeper
+root: grant drop role on *.* to keeper
+keeper: drop role r5
+root: alter user own identified by 'correct horse battery' default role none
+  ! 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'default role none' at line 1

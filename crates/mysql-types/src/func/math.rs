@@ -178,8 +178,8 @@ fn round(c: &Call, a: &[Value], env: &mut Env, up: bool) -> Result<Value> {
     let r = if n < 0 {
         d.round_tens(n.unsigned_abs().min(100) as u32, up)
     } else {
-        let scale = n.min(crate::decimal::MAX_SCALE as i64) as u8;
-        // More digits than there are change nothing.
+        // More digits than there are change nothing, but a quotient loses those it doesn't show.
+        let scale = n.min(c.arg(0).scale as i64) as u8;
         if scale >= d.scale() { Ok(d) } else if up { d.round(scale) } else { d.truncate(scale) }
     };
     let r = r.map_err(|_| c.out_of_range("DECIMAL"))?;

@@ -551,10 +551,15 @@ fn lock_tables_of_many_names_doesnt_hold_the_thread() {
         for n in [5_000, 10_000, 20_000] {
             let list: Vec<String> = (0..n).map(|i| format!("d.t a{i} READ")).collect();
             let sql = format!("LOCK TABLES {}", list.join(", "));
-            let began = Instant::now();
-            c.query(&sql).await.unwrap();
-            took.push((n, sql.len(), began.elapsed()));
-            c.query("UNLOCK TABLES").await.unwrap();
+            // The least of a few: a busy machine makes any one of them long.
+            let mut least = Duration::MAX;
+            for _ in 0..4 {
+                let began = Instant::now();
+                c.query(&sql).await.unwrap();
+                least = least.min(began.elapsed());
+                c.query("UNLOCK TABLES").await.unwrap();
+            }
+            took.push((n, sql.len(), least));
         }
         println!("LOCK TABLES of n names: {took:?}");
         assert!(took[2].2 < 3 * took[1].2, "twice the names take over three times as long: {took:?}");

@@ -22,7 +22,9 @@ pub mod fire;
 mod listed;
 mod run;
 pub mod steps;
+pub(crate) use define::names_of;
 
+use crate::access::privilege::Privileges;
 use crate::access::rights::Rights;
 use crate::catalog::programs::Kind;
 use crate::catalog::{Made, Routine, Table, same_name};
@@ -50,6 +52,8 @@ pub struct Program {
     pub steps: Steps,
     /// The text its statements' spans are places in.
     pub source: Vec<u8>,
+    /// A trigger's: what it does with the columns of its row.
+    row: Vec<(String, Privileges)>,
 }
 
 /// What a session knows of the programs it runs.
@@ -61,6 +65,8 @@ pub struct State {
     pub nested: Option<Nested>,
     /// PREPARE's and EXECUTE's text is at work: it sees no variables.
     pub dynamic: bool,
+    /// The variables of `EXECUTE … USING`, for the OUT parameters of the CALL it runs.
+    pub using: Option<Vec<Ident>>,
     /// Relations of the statement that was bound last, when it may run programs.
     used: Vec<Name>,
     /// It calls stored functions.
@@ -277,7 +283,7 @@ impl State {
     pub fn bound(&mut self, relations: &crate::bind::Relations, functions: &Functions, changes: bool) {
         self.functions = !functions.is_empty();
         if self.functions || changes {
-            self.used = relations.keys().cloned().collect();
+            self.used = relations.keys().map(|c| c.name.clone()).collect();
         }
     }
 

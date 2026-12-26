@@ -329,6 +329,7 @@ fn stored(e: sqlite_store::Error) -> Error {
     use sqlite_store::Error as E;
     match e {
         E::OutOfHistory(why) => Error::OutOfHistory(why),
+        E::Unknown => Error::Uncertain(e.to_string()),
         E::Fenced | E::Closed | E::Busy => Error::Busy("the database is moving to another node; try again".into()),
         e => Error::Internal(e.into()),
     }

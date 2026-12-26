@@ -438,7 +438,7 @@ impl Binder<'_> {
                 out.extend(star.iter().map(|&(t, c)| b.tables[t].item(c)));
                 return Ok(());
             };
-            let its = |x: &&Table| !x.hidden && x.alias == t.name && schema.as_ref().is_none_or(|s| x.schema.as_ref() == Some(&s.name));
+            let its = |x: &&Table| !x.hidden && x.alias == t.name && schema.as_ref().is_none_or(|s| x.schema.as_deref() == Some(canonical(&s.name)));
             let Some(found) = b.tables.iter().find(its) else {
                 let full = schema.as_ref().map_or(String::new(), |s| format!("{}.", s.name));
                 return Err(Error::new(1051, format!("Unknown table '{full}{}'", t.name)).into());
@@ -690,21 +690,21 @@ impl Binder<'_> {
     }
 
     /// A column of the block by its place, as an input row has it.
-    fn at(&mut self, (t, c): (usize, usize)) -> Expr {
+    pub(super) fn at(&mut self, (t, c): (usize, usize)) -> Expr {
         let b = self.block();
         b.input(t, c)
     }
 
     fn named(&mut self, n: &ast::NamedTable, items: &mut Vec<Item>) -> Bound<(Tree, Vec<(usize, usize)>)> {
         let alias = n.alias.as_ref().map_or(&n.name.name.name, |a| &a.name).clone();
-        if !n.partitions.is_empty() {
-            return Err(Error::new(1747, "PARTITION () clause on non partitioned table").into());
-        }
         if n.name.schema.is_none() {
             if let Some(cte) = self.ctes.iter().rev().find(|c| same_name(&c.name, &n.name.name.name)) {
                 let what = cte.what.clone();
                 if let Some(r) = &mut self.resolved {
                     r.ctes.insert(Resolved::key(n.name.name.span));
+                }
+                if !n.partitions.is_empty() {
+                    return Err(super::partitions::not_partitioned());
                 }
                 return match what {
                     CteIs::Query(query) => {
@@ -722,18 +722,26 @@ impl Binder<'_> {
         let name = self.name(&n.name)?;
         self.may_name(&name)?;
         self.may_use(&name, &alias, false)?;
-        let relation = match self.relations.get(&name) {
+        let called = self.called(&name);
+        let relation = match self.relations.get(&called) {
             Some(Some(r)) => r.clone(),
             Some(None) => return Err(Error::new(1146, format!("Table '{}.{}' doesn't exist", name.schema, name.name)).into()),
             None => {
-                if !self.missing.contains(&name) {
-                    self.missing.push(name);
+                if !self.missing.contains(&called) {
+                    self.missing.push(called);
                 }
                 return Ok((Tree::Item(usize::MAX), vec![]));
             }
         };
+        if !n.partitions.is_empty() && !matches!(&*relation, Relation::Table(_)) {
+            return Err(super::partitions::not_partitioned());
+        }
         match &*relation {
             Relation::Table(t) => {
+                if self.rereads && self.apart == 0 && self.blocks.len() > 1 {
+                    self.reread.push((t.id, alias.clone()));
+                }
+                let partitions = self.chosen(t, &n.partitions)?;
                 for i in n.index_hints.iter().flat_map(|h| &h.indexes) {
                     if t.index(&i.name).is_none() {
                         return Err(Error::new(1176, format!("Key '{}' doesn't exist in table '{alias}'", i.name)).into());
@@ -745,7 +753,7 @@ impl Binder<'_> {
                 let t = self.block().tables.last_mut().unwrap();
                 (t.of, t.asks) = (Some(name.clone()), asks.then_some(name));
                 let hints = n.index_hints.clone();
-                Ok(self.item(items, Item::Table { table, alias, first_slot: slots.start, lock: None, hints, key_slot: None }))
+                Ok(self.item(items, Item::Table { table, alias, first_slot: slots.start, lock: None, hints, key_slot: None, partitions }))
             }
             Relation::Made(t, rows) => {
                 let asks = self.asks(&name);

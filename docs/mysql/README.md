@@ -81,12 +81,60 @@ What differs from MySQL:
 
 - **Events are kept and shown, and never run.** `CREATE EVENT` needs `DISABLE`: a schedule would have to wake a
   sleeping database, so an enabled one is an error that says so.
-- `:=` and a stored function in one expression are an error, as is `?` for an OUT parameter in a prepared
-  `CALL`; use `@variables` for both.
-- An INSERT through a join view `WITH CHECK OPTION` is an error.
+- `?` for an OUT parameter is an error in a prepared
+  `CALL`; use `@variables`.
 
 In a release build on the machine below, a trigger that sets a column adds about 10 µs to a row, a function call
 takes 17 µs, and a turn of a `WHILE` loop with one `SET` 17 µs.
+
+## Moving a database in and out
+
+A dump loads as it is, with the `mysql` client; nothing in it has to be edited:
+
+```sh
+mysqldump --single-transaction --routines --events --triggers --databases shop > shop.sql   # where it is now
+mysql "$DATABASE_URL" < shop.sql                                                             # here
+```
+
+`mysqldump` of 5.7, 8.0 and 8.4, MariaDB's `mariadb-dump`, phpMyAdmin's export and mydumper's files are loaded by
+`crates/mysql-engine/tests/dumps.rs`, and what is there then is compared with the real MySQL 8.4.13 after the same
+dump. What such files say that is a server's own matter is taken and changes nothing:
+
+- **`SET sql_log_bin`, `gtid_purged`, `gtid_next`**: there is no binary log. They keep their own values.
+- **`DEFINER=…`** is kept as it is written, with a warning when there is no such user. What runs with a definer's
+  rights (views, triggers, routines, unless they say `SQL SECURITY INVOKER`) is error 1449 until that user exists:
+  `CREATE USER 'app'@'%'`, with the rights it had, before or after the load.
+- **`ENGINE=MyISAM`**, `DISABLE KEYS` and the like: every table is the one kind there is.
+- **An enabled event** of a dump is kept as `DISABLED`, with a warning: see above.
+- **MariaDB's own**: its `uca1400` collations become MySQL's `0900` ones, and the values it writes for generated
+  columns are compared with what is computed. Its first line, about a sandbox mode, is for its own client: other
+  `mysql` clients may stop at it, so leave it out (`tail -n +2`).
+
+**A file of rows** (CSV, `mysqldump --tab`, `mysqlimport --local`) goes in with `LOAD DATA LOCAL INFILE`, in one
+transaction: `mysql --local-infile=1`, or the driver's own switch for it. As in MySQL, LOCAL takes a value that
+doesn't fit or a duplicate with a warning, as `INSERT IGNORE` does; read `SHOW WARNINGS`. There are no files on the
+server: `LOAD DATA` without LOCAL and `SELECT … INTO OUTFILE` are errors.
+
+**When the connection drops**, the client says at which line (`ERROR 2013 … at line 188`). Every statement before
+that line is there; the one on it is there whole or not at all. Loading the same file again from its start is always
+right, because a dump drops each table before it makes it.
+
+The other way, `mysqldump`, `mariadb-dump` and `mydumper` dump from here as from any server, and
+`crates/mysql-engine/tests/dumps/out.sh` loads what they made into the real MySQL and asks both the same questions.
+
+## Partitions
+
+`PARTITION BY` RANGE, LIST, HASH, KEY and their COLUMNS and LINEAR forms, partitions within partitions, and ALTER
+TABLE's changes of them work as MySQL's. A partition is the first part of every key of its table, so that:
+
+- a query reads only the partitions its conditions leave, in the table and in every index;
+- `DROP`, `TRUNCATE PARTITION` and dropping a table cost the same whatever is in them; `ADD` and `COALESCE PARTITION`
+  of a HASH or KEY table write all of its rows again, as does `REORGANIZE` those of its partitions, and `EXCHANGE
+  PARTITION` those of both sides;
+- a partitioned table has no foreign keys and no FULLTEXT index, as in MySQL.
+
+KEY has a hash of its own: which partition a row is in may be another than in MySQL. Answers
+don't depend on it, but `SELECT … PARTITION (p0)` of a KEY table does.
 
 ## Better on purpose
 
@@ -94,6 +142,8 @@ Where MySQL's answer is a limit of how it is built, and nobody can rely on it:
 
 - `MATCH … AGAINST` finds the rows a transaction itself wrote. MySQL finds them after `COMMIT`.
 - A temporary table can be named twice in a query. MySQL answers 1137, "Can't reopen table".
+- `REORGANIZE PARTITION` of a LIST table that leaves out a value some row has is an error. MySQL drops those rows and
+  says nothing.
 
 ## Transactions nobody uses
 

@@ -3,6 +3,7 @@
 
 mod wanted;
 
+use crate::access::named::canonical;
 use crate::access::rights::Rights;
 use crate::catalog::{DefaultValue, Index, IndexKind, Relation, Schema, Table, keys};
 use crate::ddl;
@@ -54,7 +55,19 @@ fn definitions(sql: &[u8]) -> Vec<Table> {
 
 /// A schema of the server's own, whose tables are made here.
 pub fn is_system(schema: &str) -> bool {
-    ["information_schema", "mysql", "performance_schema"].iter().any(|s| s.eq_ignore_ascii_case(schema))
+    ["information_schema", "mysql", "performance_schema"].contains(&canonical(schema))
+}
+
+/// Those that are among the databases a client is shown. `mysql` isn't: a dump of all databases would
+/// have the accounts, and what it is loaded into would lose its own.
+pub const LISTED: [&str; 2] = ["information_schema", "performance_schema"];
+
+/// The tables of a schema of the server's own and their kind, by name; none of any other.
+pub fn tables_of(schema: &str) -> Vec<(String, &'static str)> {
+    let kind = |t: &Table| if t.schema == "information_schema" { "SYSTEM VIEW" } else { "BASE TABLE" };
+    let mut all: Vec<_> = TABLES.iter().chain(SYSTEM.iter()).filter(|t| t.schema.eq_ignore_ascii_case(schema)).map(|t| (t.name.clone(), kind(t))).collect();
+    all.sort();
+    all
 }
 
 /// Whether there is such a table of the server's own.
@@ -227,6 +240,11 @@ impl Session {
             }
             let mut relations = self.engine.catalog.relations(&schema.name).await?;
             relations.retain(|r| wanted.has(&schema.name, r.name()) && self.rights.sees_table(&Name { schema: schema.name.clone(), name: r.name().into() }));
+            for r in &mut relations {
+                if let Relation::Table(t) = r && t.partitioning.is_some() {
+                    *t = Arc::new(t.as_written().into_owned());
+                }
+            }
             out.push((schema, relations));
         }
         Ok(out)
@@ -237,6 +255,7 @@ impl Session {
         match table {
             "SCHEMATA" => {
                 out.push(vec![s("def"), s("information_schema"), s("utf8mb3"), s("utf8mb3_general_ci"), Value::Null, s("NO")]);
+                out.push(vec![s("def"), s("performance_schema"), s("utf8mb4"), s("utf8mb4_0900_ai_ci"), Value::Null, s("NO")]);
                 for schema in self.engine.catalog.schemas().await?.into_iter().filter(|s| self.rights.sees_schema(&s.name)) {
                     let c = Collation::by_id(schema.collation).unwrap_or(Collation::DEFAULT);
                     out.push(vec![s("def"), s(&schema.name), s(c.charset().name()), s(c.name()), Value::Null, s("NO")]);
@@ -294,11 +313,15 @@ impl Session {
                 }
             }).await?,
             "KEY_COLUMN_USAGE" => {
+                let rights = self.rights.clone();
+                let shown = |t: &Table, c: Option<&crate::catalog::Column>| {
+                    c.is_some_and(|c| !rights.column_shown(&Name { schema: t.schema.clone(), name: t.name.clone() }, &c.name).is_empty())
+                };
                 self.each_index(wanted, &mut out, |t, i, out| {
                     if !i.is_unique() {
                         return;
                     }
-                    for (at, p) in i.parts.iter().enumerate() {
+                    for (at, p) in i.parts.iter().enumerate().filter(|(_, p)| shown(t, t.column_by_id(p.column))) {
                         let mut row = vec![s("def"), s(&t.schema), s(&i.name), s("def"), s(&t.schema), s(&t.name), opt(t.column_by_id(p.column).map(|c| s(&c.name))), n(at as u64 + 1)];
                         row.resize(12, Value::Null);
                         out.push(row);
@@ -306,7 +329,7 @@ impl Session {
                 }).await?;
                 self.each_table(&mut out, |t, out| {
                     for f in &t.foreign_keys {
-                        for (at, (c, parent)) in f.columns.iter().zip(&f.parent_columns).enumerate() {
+                        for (at, (c, parent)) in f.columns.iter().zip(&f.parent_columns).enumerate().filter(|(_, (c, _))| shown(t, t.column_by_id(**c))) {
                             let place = n(at as u64 + 1);
                             out.push(vec![
                                 s("def"), s(&t.schema), s(&f.name), s("def"), s(&t.schema), s(&t.name), opt(t.column_by_id(*c).map(|c| s(&c.name))),
@@ -374,6 +397,10 @@ impl Session {
                 for (_, relations) in self.everything(wanted).await? {
                     for r in &relations {
                         if let Relation::Table(t) = r {
+                            if let Some(p) = &t.partitioning {
+                                self.partition_rows(t, p, &mut out).await?;
+                                continue;
+                            }
                             let whole = self.table_row(t).await?;
                             let mut row = vec![s("def"), s(&t.schema), s(&t.name)];
                             row.resize(12, Value::Null);
@@ -396,7 +423,7 @@ impl Session {
         Ok(out)
     }
 
-    async fn each_table(&self, out: &mut Vec<Row>, f: fn(&Table, &mut Vec<Row>)) -> Result<()> {
+    async fn each_table(&self, out: &mut Vec<Row>, f: impl Fn(&Table, &mut Vec<Row>) + Send) -> Result<()> {
         for (_, relations) in self.everything(&Wanted::default()).await? {
             for r in &relations {
                 if let Relation::Table(t) = r {
@@ -407,12 +434,35 @@ impl Session {
         Ok(())
     }
 
-    async fn each_index(&self, wanted: &Wanted, out: &mut Vec<Row>, f: fn(&Table, &Index, &mut Vec<Row>)) -> Result<()> {
+    async fn each_index(&self, wanted: &Wanted, out: &mut Vec<Row>, f: impl Fn(&Table, &Index, &mut Vec<Row>) + Send) -> Result<()> {
         for (_, relations) in self.everything(wanted).await? {
             for r in &relations {
                 if let Relation::Table(t) = r {
                     t.indexes.iter().filter(|i| i.kind != IndexKind::Hidden).for_each(|i| f(t, i, out));
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// `information_schema.partitions`' rows of a partitioned table, one for each part of its rows.
+    async fn partition_rows(&self, t: &Table, p: &crate::partitions::Partitioning, out: &mut Vec<Row>) -> Result<()> {
+        for (at, whole) in p.partitions.iter().enumerate() {
+            for (within, part) in whole.parts.iter().enumerate() {
+                let sub = p.sub.as_ref();
+                let size = |index: &Index| KeyRange::from(Span::prefix(crate::partitions::prefix(t.id, index.id, part.id)));
+                let own = self.engine.db.estimate(&size(t.clustered())).await.map_err(from_store)?;
+                let mut others = 0;
+                for i in &t.indexes[1..] {
+                    others += pages(self.engine.db.estimate(&size(i)).await.map_err(from_store)?.bytes);
+                }
+                let comment = if sub.is_some() { &part.said.comment } else { &whole.said.comment };
+                out.push(vec![
+                    s("def"), s(&t.schema), s(&t.name), s(&whole.name), opt(sub.map(|_| s(&part.name))), n(at as u64 + 1), opt(sub.map(|_| n(within as u64 + 1))),
+                    s(p.by.method()), opt(sub.map(|b| s(b.method()))), opt(p.by.expression().map(s)), opt(sub.and_then(|b| b.expression()).map(s)),
+                    opt(whole.description(&p.by).map(s)), n(own.rows), n(own.bytes.checked_div(own.rows).unwrap_or(0)), n(pages(own.bytes)), n(0), n(others), n(0),
+                    time(t.created_ms), Value::Null, Value::Null, Value::Null, s(comment), s("default"), Value::Null,
+                ]);
             }
         }
         Ok(())
@@ -439,7 +489,7 @@ impl Session {
             c[..1].make_ascii_uppercase();
             c
         });
-        let options = t.options.iter().map(|(o, v)| format!("{}={v}", o.to_lowercase())).collect::<Vec<_>>().join(" ");
+        let options = t.options.iter().map(|(o, v)| format!("{}={v}", o.to_lowercase())).chain(t.partitioning.iter().map(|_| "partitioned".into())).collect::<Vec<_>>().join(" ");
         Ok(vec![
             s("def"), s(&t.schema), s(&t.name), s("BASE TABLE"), s("InnoDB"), n(10), s(format), n(own.rows),
             n(own.bytes.checked_div(own.rows).unwrap_or(0)), n(pages(own.bytes)), n(0), n(others), n(0), next, time(t.created_ms), Value::Null, Value::Null,

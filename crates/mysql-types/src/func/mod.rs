@@ -53,7 +53,7 @@ impl Arg {
     pub fn of(ty: Type) -> Arg {
         let coercibility = if ty.kind == Kind::Null {
             Coercibility::Ignorable
-        } else if ty.is_numeric() || ty.is_temporal() {
+        } else if ty.is_numeric() && ty.kind != Kind::Bit || ty.is_temporal() {
             Coercibility::Numeric
         } else {
             Coercibility::Implicit
@@ -249,7 +249,11 @@ impl Call {
         if self.def.null_in && args.iter().any(Value::is_null) {
             return Ok(Value::Null);
         }
-        (self.def.eval)(self, args, env)
+        Ok(match (self.def.eval)(self, args, env)? {
+            // Only what chooses hands a number on as it is, `1` of a DECIMAL(3, 2).
+            Value::Decimal(d) if !matches!(self.def.name, "if" | "case" | "nullif") => Value::Decimal(d.padded(self.ty.scale)),
+            v => v,
+        })
     }
 
     /// Evaluates `rows` rows given by column; a column of one value is a constant. Appends to `out`.
