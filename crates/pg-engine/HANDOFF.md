@@ -49948,3 +49948,8 @@ them the bare collation of a bpchar, and they compare by it alone: 'a' and 'a  '
 had faults of their own. Golden `a370_bpchar_keys`: 23 queries over 7 kinds of key. DISTINCT aggregates compared every value with every one before where equality isn't the bytes' (char(n), bpchar, a nondeterministic collation, arrays and composites of them): 33 s for
 20,000 values; `Distinct` keeps a set of grouping keys now. A comparison's collation and an index key's have different oids for a bpchar: ask `Collation::order_oid` (`paths::key_order`).
 Open: `costs::eq_const_coll` compares a most common value with its spaces (an estimate only); no merge join on a bpchar under an ICU collation (18.6 has one; with hash joins off ours loops).
+**What an error shows** (a370-14, 2026-12-26). A key's values are shown to who may read them: SELECT on the table or on each key column, no row-level security in force (`dml::key_visible`; a foreign key's:
+`dml::ri_key_visible`). An exclusion constraint's violation, "could not create unique index", "could not create exclusion constraint" and ADD or VALIDATE of a foreign key didn't ask: an INSERT showed the
+existing row's key to a user without SELECT. Golden `a370_hidden_values`: 38 statements by a user with nothing, with SELECT on some columns, on the table, and under a policy, and 19 of an owner's, with FORCE ROW LEVEL SECURITY and without SELECT.
+A partition's DETACH shows them always, as 18.6 does. Another message with a key goes through one of the two.
+Different on purpose: ADD FOREIGN KEY by an owner under a forced policy. 18.6's check reads through the policy, finds no row and calls the constraint valid; ours reads the table and refuses.

@@ -1420,7 +1420,7 @@ fn next_copied(
 /// pg_opclass oid of record_image_ops.
 const RECORD_IMAGE_OPS: u32 = 10036;
 
-fn unique_violation(t: &Table, bix: &BoundIndex, vals: &[Value], ctx: &ExecCtx) -> Error {
+pub(crate) fn unique_violation(t: &Table, bix: &BoundIndex, vals: &[Value], ctx: &ExecCtx) -> Error {
     let name = bix
         .constraint
         .as_ref()
@@ -1643,19 +1643,18 @@ fn exclusion_violation(
         .constraint
         .as_ref()
         .map_or(bix.index.name.as_str(), |c| c.name.as_str());
-    let existing = key_detail(t, bix, other, ctx, "");
-    let existing = existing.trim_end().trim_start_matches("Key ");
+    let detail = if key_visible(t, bix, ctx) {
+        let existing = key_detail(t, bix, other, ctx, "");
+        let existing = existing.trim_end().trim_start_matches("Key ");
+        key_detail(t, bix, vals, ctx, &format!("conflicts with existing key {existing}."))
+    } else {
+        "Key conflicts with existing key.".into()
+    };
     Error::new(
         code::EXCLUSION_VIOLATION,
         format!("conflicting key value violates exclusion constraint \"{name}\""),
     )
-    .detail(key_detail(
-        t,
-        bix,
-        vals,
-        ctx,
-        &format!("conflicts with existing key {existing}."),
-    ))
+    .detail(detail)
     .table(ctx.catalog().schema_name(t.schema), &t.name)
     .constraint(name)
 }
@@ -2343,7 +2342,7 @@ fn child_violation_of(
 
 /// ri_ReportViolation's check: the key's values are shown only to a user who may read them
 /// (not under row-level security; SELECT on the table or on each key column).
-fn ri_key_visible(t: &Table, columns: &[usize], ctx: &ExecCtx) -> bool {
+pub(crate) fn ri_key_visible(t: &Table, columns: &[usize], ctx: &ExecCtx) -> bool {
     let cat = ctx.catalog();
     if t.rls
         && crate::sql::binder::Binder::new(ctx, Vec::new())
