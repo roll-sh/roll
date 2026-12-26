@@ -157,6 +157,11 @@ thread_local! {
     static BUILD_UNCHECKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// `f`'s language validator, called by name.
+pub(crate) fn validate_body(ctx: &ExecCtx, f: &crate::catalog::Function) -> Result<()> {
+    Ddl::new(ctx, "").validate_by_name(f)
+}
+
 /// Run `f`, whose REINDEX of a unique index builds it with the duplicates its rows hold and leaves
 /// it INVALID but ready: no query reads it, but writers keep it up and new rows are checked
 /// against it (as a CREATE UNIQUE INDEX CONCURRENTLY has it before its validation).
@@ -235,6 +240,10 @@ pub fn execute(ctx: &ExecCtx, node: &NodeEnum, sql: &str) -> Result<String> {
         NodeEnum::VariableSetStmt(s) => {
             crate::session::routine_set(ctx, s)?;
             return Ok("SET".into());
+        }
+        NodeEnum::ConstraintsSetStmt(s) => {
+            crate::session::set_constraints(ctx, s)?;
+            return Ok("SET CONSTRAINTS".into());
         }
         _ => {}
     }

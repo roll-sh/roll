@@ -4314,6 +4314,19 @@ impl Ddl<'_, '_> {
         crate::plpgsql::with_config(self.ctx, f, |ctx, _| run(&Ddl::new(ctx, self.sql)))
     }
 
+    /// The language validator called by name on `f` (`func::support`): the body's checks, unless
+    /// check_function_bodies is off, under the caller's settings.
+    pub(super) fn validate_by_name(&self, f: &Function) -> Result<()> {
+        if !self.ctx.sess.settings.borrow().bool("check_function_bodies") {
+            return Ok(());
+        }
+        match f.language.as_str() {
+            "sql" => self.check_sql_function(f),
+            "plpgsql" => crate::plpgsql::validate_function(self.ctx, f, self.sql),
+            _ => Ok(()),
+        }
+    }
+
     /// `fmgr_sql_validator`: a new SQL function's statements parsed and analyzed (with
     /// polymorphic arguments, only parsed), and its final statement checked against what it
     /// returns (`check_sql_fn_retval`). A SQL-standard body is as written here, not yet stored.
