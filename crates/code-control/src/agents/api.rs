@@ -1121,6 +1121,9 @@ async fn command(
         _ => None,
     };
     let reply = code.machine_command_capped(&m, req.id, sender(&caller), req.command.clone(), grant, ceiling).await;
+    if let Some(a) = ext.get::<crate::cluster::Answered>() {
+        a.set();
+    }
     // A thread a turn made or forked is the turn's, as the relay knows it too.
     if let (Some(turn), Reply::Created { id }) = (&stamp, &reply)
         && matches!(kind.as_str(), "thread.create" | "thread.fork")

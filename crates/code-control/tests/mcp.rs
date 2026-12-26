@@ -2086,7 +2086,9 @@ async fn agent_tools_drive_a_machine_like_their_routes() {
     // The daemon's error is a result.
     let interrupted = c.tool("interrupt_agent_thread", json!({ "owner": "acme", "machine": "box", "thread": "thr_a" })).await;
     assert_eq!((interrupted["type"].as_str(), interrupted["code"].as_str()), (Some("error"), Some("conflict")), "{interrupted}");
-    assert!(matches!(seen.recv().await.unwrap().2, Command::RunInterrupt { .. }));
+    let (id, _, cmd) = seen.recv().await.unwrap();
+    assert!(matches!(cmd, Command::RunInterrupt { .. }));
+    assert_eq!(interrupted["command_id"], id.as_str(), "what to repeat it with, never to run it twice");
 
     // The routes' refusals are failures.
     assert!(c.tool_err("send_agent_message", json!({ "owner": "acme", "machine": "nope", "thread": "thr_a", "text": "x" })).await.starts_with("not found"));

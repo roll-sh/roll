@@ -2984,7 +2984,7 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
             let command = agent_command(name, args)?;
             let id = str_arg(args, "id").map(str::to_string).unwrap_or_else(|| crate::new_id("cmd"));
             let path = format!("/v1/code/agents/{}/machines/{}/commands", seg(owner), seg(&machine));
-            command_outcome(c.post(&path, json!({ "id": id, "command": command })).await)
+            command_outcome(&id, c.post(&path, json!({ "id": id, "command": command })).await)
         }
         "create_agent_project" => {
             let owner = c.owner(args)?;
@@ -2999,7 +2999,7 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
             }
             let id = str_arg(args, "id").map(str::to_string).unwrap_or_else(|| crate::new_id("cmd"));
             let body = json!({ "id": id, "repo": repo, "path": args.get("path"), "name": args.get("name") });
-            command_outcome(c.post(&format!("/v1/code/agents/{}/machines/{}/projects", seg(owner), seg(&machine)), body).await)
+            command_outcome(&id, c.post(&format!("/v1/code/agents/{}/machines/{}/projects", seg(owner), seg(&machine)), body).await)
         }
         "claim_agent_work" => {
             let owner = c.owner(args)?;
@@ -3212,15 +3212,27 @@ fn agent_command(tool: &str, args: &Value) -> std::result::Result<Value, Outcome
 /// A command's answer. Whatever the daemon replied, an error too (the thread is busy, the
 /// machine is offline or didn't answer), is an outcome the agent acts on: a result, not a
 /// failure. Only the route refusing (auth, an unknown machine, a malformed command) fails.
-fn command_outcome(r: Api) -> Outcome {
+/// An error names the command's id: it may have reached the machine, and only a repeat with the same
+/// id never runs it twice.
+fn command_outcome(id: &str, r: Api) -> Outcome {
     if r.body.get("type").and_then(Value::as_str).is_some() {
         let mut data = r.body;
         if let Some(o) = data.as_object_mut() {
             o.remove("error");
+            if o["type"] == "error" {
+                o.insert("command_id".into(), json!(id));
+            }
         }
         return Outcome { ok: true, text: None, data };
     }
-    r.error()
+    let mut out = r.error();
+    if r.status.is_server_error() {
+        let msg = format!("{}. The command may still run: to try again, pass \"id\": \"{id}\", which never runs it twice", out.text.unwrap_or_default());
+        out.data["error"] = json!(msg);
+        out.data["command_id"] = json!(id);
+        out.text = Some(msg);
+    }
+    out
 }
 
 /// Threads (with their machine and project name) and pending requests from an agents snapshot.

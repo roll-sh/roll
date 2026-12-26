@@ -1587,6 +1587,8 @@ async fn a_command_waiting_for_its_machine_moves_with_the_lease() {
     let sent = tokio::spawn(async move { req(&http, &url, "POST", &path, Some(cmd)).await });
     assert!(matches!(agent_recv(&mut ws).await, Ok(agent_proto::RelayFrame::Command { ref id, .. }) if id == "c1"));
 
+    // Longer than a request nobody can serve is tried for: that starts when the lease moves.
+    tokio::time::sleep(Duration::from_secs(4)).await;
     let failed = net.nodes[o].cluster().stats().handoff_failures;
     assert!(net.nodes[o].cluster().handoff(&key));
     assert_eq!(agent_recv(&mut ws).await, Err(Some(1012)), "the lease moved");

@@ -289,7 +289,8 @@ work through any node, and the cursor order the streams rely on is kept by one w
   guard for 2 s more at most (`handoff_timeout` / 15), so a machine that answers slowly never turns
   the owner's other requests away: past that the node the client reached sends it to the new holder
   with the same id (a daemon runs an id once), where a command waits up to 10 s after the move for
-  its machine to reconnect.
+  its machine to reconnect. One whose machine has answered is finished where it is, and one with a
+  body over 4 MiB, which that node doesn't keep, isn't sent again: the handoff waits for both.
 - The lease isn't released as idle while any of the owner's machines is connected to its holder,
   or while the owner has sandboxes: their reconciler (docs/code/agents.md, "Sandboxes") runs on
   the holder, starts when it takes the lease, and stops when the lease is gone.

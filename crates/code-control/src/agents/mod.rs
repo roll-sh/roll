@@ -413,20 +413,18 @@ impl Agents {
     }
 
     /// Close every link of an owner (its lease moved to another node; daemons reconnect there).
-    /// Commands nobody waits for here any more are the next holder's to send.
+    /// Commands nobody waits for here any more go: they're the next holder's to send.
     pub fn kick_owner(&self, owner_id: &str) {
         self.taken.lock().remove(owner_id);
-        let mut moved = std::collections::HashSet::new();
-        self.links.lock().retain(|m, l| {
+        self.links.lock().retain(|_, l| {
             if l.owner_id == owner_id {
                 l.close.kick(Kick::Moved);
-                moved.insert(m.clone());
                 false
             } else {
                 true
             }
         });
-        self.pending.lock().retain(|(m, _), p| !moved.contains(m) || p.waiters.iter().any(|w| !w.is_closed()));
+        self.pending.lock().retain(|_, p| p.waiters.iter().any(|w| !w.is_closed()));
     }
 
     /// A daemon's reply: to everyone waiting for that command.
