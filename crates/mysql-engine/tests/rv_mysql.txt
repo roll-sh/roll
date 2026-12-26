@@ -1,0 +1,142 @@
+What MySQL 8.4.13 answered to rv_mysql.sql, each statement by itself (26 December 2026).
+
+SET foreign_key_checks = 1
+    Query OK, 0 rows affected
+CREATE TABLE s1 (id INT PRIMARY KEY, parent INT, FOREIGN KEY (parent) REFERENCES s1 (id) ON DELETE SET NULL)
+    Query OK, 0 rows affected
+INSERT INTO s1 VALUES (1, NULL), (2, 1), (3, 2), (4, 3)
+    Query OK, 4 rows affected
+    Records: 4  Duplicates: 0  Warnings: 0
+DELETE FROM s1 WHERE id IN (1, 2)
+    Query OK, 2 rows affected
+SELECT * FROM s1
+    | id | parent |
+    |  3 |   NULL |
+    |  4 |      3 |
+CREATE TABLE s2 (id INT PRIMARY KEY, parent INT, FOREIGN KEY (parent) REFERENCES s2 (id) ON UPDATE CASCADE)
+    Query OK, 0 rows affected
+INSERT INTO s2 VALUES (1, NULL), (2, 1), (3, 2)
+    Query OK, 3 rows affected
+    Records: 3  Duplicates: 0  Warnings: 0
+UPDATE s2 SET id = id + 100
+    ERROR 1451 (23000) at line 1: Cannot delete or update a parent row: a foreign key constraint fails (`rv`.`s2`, CONSTRAINT `s2_ibfk_1` FOREIGN KEY (`parent`) REFERENCES `s2` (`id`) ON UPDATE CASCADE)
+SELECT * FROM s2
+    | id | parent |
+    |  1 |   NULL |
+    |  2 |      1 |
+    |  3 |      2 |
+CREATE TABLE p3 (id INT PRIMARY KEY)
+    Query OK, 0 rows affected
+CREATE TABLE c3 (id INT PRIMARY KEY, pid INT, v INT, FOREIGN KEY (pid) REFERENCES p3 (id) ON UPDATE CASCADE)
+    Query OK, 0 rows affected
+INSERT INTO p3 VALUES (1), (2)
+    Query OK, 2 rows affected
+    Records: 2  Duplicates: 0  Warnings: 0
+INSERT INTO c3 VALUES (10, 1, 0), (20, 2, 0)
+    Query OK, 2 rows affected
+    Records: 2  Duplicates: 0  Warnings: 0
+UPDATE p3 JOIN c3 ON c3.pid = p3.id SET p3.id = p3.id + 100, c3.v = c3.v + 1
+    Query OK, 4 rows affected
+    Rows matched: 4  Changed: 4  Warnings: 0
+SELECT * FROM c3
+    | id | pid  | v    |
+    | 10 |  101 |    1 |
+    | 20 |  102 |    1 |
+CREATE TABLE t4 (id INT PRIMARY KEY, x INT, y INT, KEY x (x), KEY y (y))
+    Query OK, 0 rows affected
+INSERT INTO t4 VALUES (1, 10, 10), (2, 20, 20)
+    Query OK, 2 rows affected
+    Records: 2  Duplicates: 0  Warnings: 0
+UPDATE t4 a JOIN t4 b ON a.id = b.id SET a.x = a.x + 1, b.y = b.y + 1
+    Query OK, 4 rows affected
+    Rows matched: 4  Changed: 4  Warnings: 0
+SELECT * FROM t4
+    | id | x    | y    |
+    |  1 |   11 |   11 |
+    |  2 |   21 |   21 |
+CREATE TABLE p5 (id INT PRIMARY KEY)
+    Query OK, 0 rows affected
+CREATE TABLE c5 (id INT PRIMARY KEY, pid INT, v INT, KEY v (v), FOREIGN KEY (pid) REFERENCES p5 (id) ON DELETE CASCADE)
+    Query OK, 0 rows affected
+INSERT INTO p5 VALUES (1), (2)
+    Query OK, 2 rows affected
+    Records: 2  Duplicates: 0  Warnings: 0
+INSERT INTO c5 VALUES (10, 1, 5), (20, 2, 6)
+    Query OK, 2 rows affected
+    Records: 2  Duplicates: 0  Warnings: 0
+CREATE TRIGGER g5 BEFORE UPDATE ON c5 FOR EACH ROW DELETE FROM p5 WHERE id = OLD.pid
+    Query OK, 0 rows affected
+UPDATE c5 SET pid = NULL WHERE id = 10
+    Query OK, 1 row affected
+    Rows matched: 1  Changed: 1  Warnings: 0
+SELECT * FROM c5
+    | id | pid  | v    |
+    | 10 | NULL |    5 |
+    | 20 |    2 |    6 |
+CREATE TABLE t7 (a INT NOT NULL, b INT, UNIQUE KEY a (a))
+    Query OK, 0 rows affected
+INSERT INTO t7 VALUES (1, 1)
+    Query OK, 1 row affected
+ALTER TABLE t7 MODIFY a INT NULL
+    Query OK, 1 row affected
+    Records: 1  Duplicates: 0  Warnings: 0
+INSERT INTO t7 VALUES (NULL, 2)
+    Query OK, 1 row affected
+INSERT INTO t7 VALUES (NULL, 3)
+    Query OK, 1 row affected
+REPLACE INTO t7 VALUES (NULL, 4)
+    Query OK, 1 row affected
+SELECT * FROM t7 ORDER BY b
+    | a    | b    |
+    |    1 |    1 |
+    | NULL |    2 |
+    | NULL |    3 |
+    | NULL |    4 |
+CREATE TABLE t8 (id DOUBLE AUTO_INCREMENT PRIMARY KEY, n INT)
+    ERROR 1063 (42000) at line 1: Incorrect column specifier for column 'id'
+INSERT INTO t8 VALUES (1.5, 1), (-3.5, 2)
+    ERROR 1146 (42S02) at line 1: Table 'rv.t8' doesn't exist
+SELECT * FROM t8 ORDER BY n
+    ERROR 1146 (42S02) at line 1: Table 'rv.t8' doesn't exist
+CREATE TABLE p9 (id INT PRIMARY KEY)
+    Query OK, 0 rows affected
+CREATE TABLE c9 (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES p9 (id))
+    Query OK, 0 rows affected
+INSERT INTO p9 VALUES (2147483647)
+    Query OK, 1 row affected
+ALTER TABLE c9 MODIFY pid BIGINT
+    ERROR 3780 (HY000) at line 1: Referencing column 'pid' and referenced column 'id' in foreign key constraint 'c9_ibfk_1' are incompatible.
+INSERT INTO c9 VALUES (1, 1099511627776)
+    ERROR 1264 (22003) at line 1: Out of range value for column 'pid' at row 1
+SELECT * FROM c9
+    Empty set
+CREATE TABLE j1 (j JSON)
+    Query OK, 0 rows affected
+INSERT INTO j1 VALUES ('1'), ('1.0'), ('[1]'), ('[1.0]')
+    Query OK, 4 rows affected
+    Records: 4  Duplicates: 0  Warnings: 0
+SELECT COUNT(DISTINCT j) FROM j1
+    | COUNT(DISTINCT j) |
+    |                 2 |
+CREATE TABLE d1 (id INT PRIMARY KEY, p DECIMAL(6,2), KEY p (p))
+    Query OK, 0 rows affected
+INSERT INTO d1 VALUES (1, 1.00), (2, 1.01), (3, 9.99)
+    Query OK, 3 rows affected
+    Records: 3  Duplicates: 0  Warnings: 0
+SELECT id FROM d1 WHERE p = '1.005'
+    Empty set
+SELECT id FROM d1 WHERE p < '9.994'
+    | id |
+    |  1 |
+    |  2 |
+    |  3 |
+SELECT id FROM d1 WHERE p > '9.986'
+    | id |
+    |  3 |
+CREATE TABLE a1 (id INT PRIMARY KEY, d DECIMAL(10,4))
+    Query OK, 0 rows affected
+INSERT INTO a1 VALUES (1, 0.3333)
+    Query OK, 1 row affected
+SELECT a1.id FROM a1 JOIN (SELECT AVG(n) AS a FROM (SELECT 1 AS n UNION ALL SELECT 0 UNION ALL SELECT 0) q) x ON a1.d = x.a
+    | id |
+    |  1 |

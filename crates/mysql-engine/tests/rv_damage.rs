@@ -130,6 +130,52 @@ async fn d9_no_child_without_its_parent() {
     assert_eq!(orphans, "0", "after UPDATE t SET id = id + 100 ({said})");
 }
 
+/// A child's column becomes wider than its parent's, and a key is made of the lower half of a number.
+#[tokio::test(flavor = "multi_thread")]
+async fn d10_a_child_wider_than_its_parent() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    all(&mut c, "CREATE TABLE p (id INT PRIMARY KEY); CREATE TABLE t (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES p (id)); INSERT INTO p VALUES (0), (5)").await;
+    let altered = c.run("ALTER TABLE t MODIFY pid BIGINT").await;
+    let said = c.run("INSERT INTO t VALUES (1, 1099511627776), (2, 1099511627781)").await;
+    let orphans = c.run("SELECT COUNT(*) FROM t LEFT JOIN p ON p.id = t.pid WHERE p.id IS NULL").await;
+    assert_eq!(orphans, "0", "MySQL refuses the ALTER (3780), here: {altered}; then the INSERT: {said}");
+}
+
+/// An ALTER that copies the table, ended half way: by KILL, by a value that doesn't fit, by a key that is there twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn d11_an_alter_that_breaks_off() {
+    let spill = tempfile::tempdir().unwrap();
+    let s = Server::on(|_| {}, kv_store::StoreOptions { spill_dir: Some(spill.path().into()), ..Default::default() }).await;
+    let mut c = s.connect(Some("test")).await;
+    all(&mut c, "SET cte_max_recursion_depth = 100000; CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, v INT, w VARCHAR(20), KEY v (v), KEY w (w));
+        INSERT INTO t (v, w) WITH RECURSIVE q AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM q WHERE n < 30000) SELECT n, CONCAT('w', n) FROM q; UPDATE t SET v = 29999 WHERE id = 30000").await;
+    let before = c.run("SELECT COUNT(*), SUM(id), SUM(v), MAX(w) FROM t FORCE INDEX (PRIMARY)").await;
+    let mut said = Vec::new();
+    for ms in [5, 50, 150, 300] {
+        let killer = c.0.killer();
+        let k = tokio::spawn(async move { tokio::time::sleep(std::time::Duration::from_millis(ms)).await; killer.kill_query() });
+        said.push(c.run("ALTER TABLE t MODIFY v BIGINT, ADD COLUMN x INT NOT NULL DEFAULT 5").await);
+        k.await.unwrap();
+        if said.last().unwrap().starts_with("ok") {
+            all(&mut c, "ALTER TABLE t DROP COLUMN x, MODIFY v INT").await;
+        }
+    }
+    for q in ["ALTER TABLE t MODIFY v TINYINT", "ALTER TABLE t ADD UNIQUE KEY u (v)", "ALTER TABLE t DROP PRIMARY KEY, ADD PRIMARY KEY (v), MODIFY id INT", "ALTER TABLE t ADD CHECK (v < 29999)"] {
+        said.push(c.run(q).await);
+    }
+    println!("{}", said.join("\n"));
+    assert!(said.iter().any(|s| s.starts_with("1317")), "none was killed at work");
+    assert_eq!(c.run("SELECT COUNT(*), SUM(id), SUM(v), MAX(w) FROM t FORCE INDEX (PRIMARY)").await, before);
+    assert_eq!(disagreements(&mut c, "t", "id", &[("v", "v"), ("w", "w")]).await, "");
+    assert_eq!(c.run("INSERT INTO t (v) VALUES (1)").await, "ok 1 id 30001");
+    // And after the database was loaded again.
+    c.0.end().await;
+    let s = s.restart().await;
+    let mut c = s.connect(Some("test")).await;
+    assert_eq!(c.run("DELETE FROM t WHERE id = 30001; SELECT COUNT(*), SUM(id), SUM(v), MAX(w) FROM t FORCE INDEX (PRIMARY)").await, format!("ok 1\n{before}"));
+}
+
 struct Rng(u64);
 
 impl Rng {
@@ -156,6 +202,12 @@ impl Rng {
 const INDEXES: &[(&str, &str)] = &[("u", "u"), ("pid", "pid"), ("s", "s"), ("fd", "f, d"), ("dt", "dt, s"), ("g", "g"), ("me", "me")];
 
 /// Writes at random; after each, every index is held against its table. `ROLL_RV_SEEDS=from..to`.
+static DID: std::sync::Mutex<std::collections::BTreeMap<String, usize>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn did(what: String, n: usize) {
+    *DID.lock().unwrap().entry(what).or_default() += n;
+}
+
 async fn random(seed: u64, steps: usize, triggers: bool, own: bool) -> Option<String> {
     let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let s = Server::start().await;
@@ -179,7 +231,8 @@ async fn random(seed: u64, steps: usize, triggers: bool, own: bool) -> Option<St
         assert!(said.starts_with("ok"), "{q}: {said}");
     }
     for _ in 0..steps {
-        let row = |r: &mut Rng| format!("({}, {}, {}, {}, {}, {}, '2024-01-0{} 00:00:00.{}', {})", r.n(12), r.id(), r.id(), r.text(), r.real(), r.real(), 1 + r.n(3), r.n(100), r.id());
+        let row = |r: &mut Rng, id: u64| format!("({}, {}, {}, {}, {}, {}, '2024-01-0{} 00:00:00.{}', {})", id, r.id(), r.id(), r.text(), r.real(), r.real(), 1 + r.n(3), r.n(100), match r.n(3) { 0 => "NULL".into(), 1 => id.to_string(), _ => r.id() });
+        let row = |r: &mut Rng| { let id = r.n(12); row(r, id) };
         let set = |r: &mut Rng| match r.n(9) {
             0 => format!("id = id + {}", r.n(5)),
             1 => format!("u = {}", r.id()),
@@ -224,6 +277,11 @@ async fn random(seed: u64, steps: usize, triggers: bool, own: bool) -> Option<St
         };
         let said = c.run(&q).await;
         script.push(format!("{q};  -- {}", said.lines().next().unwrap_or("")));
+        let verb: String = q.split(' ').take(2).collect::<Vec<_>>().join(" ");
+        did(format!("{verb}: {}", said.split(' ').next().unwrap_or("")), 1);
+        let rows = sorted(&mut c, "SELECT id FROM t FORCE INDEX (PRIMARY)").await;
+        assert!(!rows.iter().any(|r| r.contains(' ')), "the checker's own question fails: {rows:?}");
+        did("rows compared".into(), rows.len());
         let mut wrong = disagreements(&mut c, "t", "id", INDEXES).await;
         if said.contains("1712") || said.contains("1105") {
             wrong += &said;
@@ -251,7 +309,7 @@ async fn seeds(name: &str, triggers: bool, own: bool) {
         }
     }
     found.sort_by_key(|f| f.lines().count());
-    println!("{name}: {} of {} seeds disagree", found.len(), all.len());
+    println!("{name}: {} of {} seeds disagree. {:?}", found.len(), all.len(), std::mem::take(&mut *DID.lock().unwrap()));
     assert!(found.is_empty(), "the shortest:\n{}", found[0]);
 }
 

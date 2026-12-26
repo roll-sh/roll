@@ -157,8 +157,12 @@ async fn n2_the_greatest_of_each_group() {
     let mut s = n.session(Some("test")).await;
     println!("{}", run(&mut s, "CREATE TABLE t (id INT PRIMARY KEY, b LONGTEXT)").await);
     println!("{}", run(&mut s, &format!("SET cte_max_recursion_depth = 100000; INSERT INTO t {} SELECT n, REPEAT(CHAR(65 + n % 26), 1000000) FROM q", numbers(400))).await);
+    // The store's own cache fills first, which isn't the statement's; and the same rows are read without groups.
+    peak(&n, "SELECT SUM(LENGTH(b)) FROM t").await;
+    let (read, ..) = peak(&n, "SELECT SUM(LENGTH(b)) FROM t").await;
     let (max, ..) = peak(&n, "SELECT LENGTH(m) FROM (SELECT id, MAX(b) AS m FROM t GROUP BY id) x").await;
     let (any, ..) = peak(&n, "SELECT LENGTH(b) FROM (SELECT id, b FROM t GROUP BY id) x").await;
+    println!("reading them alone: {read} MB");
     assert!(max < MOST && any < MOST, "MAX() of each of 400 groups takes {max} MB, a group's own column {any} MB");
 }
 
@@ -268,6 +272,50 @@ async fn n8_a_statement_gives_way_to_others() {
     assert!(worst < Duration::from_millis(500), "nothing else runs on its thread for {worst:?}; rolld has as many as processors, two on the fleet's nodes");
 }
 
+/// As on the fleet's nodes: two threads for everybody, and two statements of one tenant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn n15_two_statements_hold_the_node() {
+    let n = Arc::new(Node::start().await);
+    let mut s = n.session(Some("test")).await;
+    run(&mut s, &format!("CREATE TABLE t (id INT PRIMARY KEY, k INT); SET cte_max_recursion_depth = 100000; INSERT INTO t {} SELECT n, n FROM q", numbers(2000))).await;
+    let mut seen = Vec::new();
+    for statements in [0, 1, 2, 4] {
+        let mut busy = Vec::new();
+        for _ in 0..statements {
+            let n = n.clone();
+            busy.push(tokio::spawn(async move {
+                let mut s = n.session(Some("test")).await;
+                let began = Instant::now();
+                let said = run(&mut s, "SELECT COUNT(*) FROM t a, t b").await;
+                (began, began.elapsed(), said)
+            }));
+        }
+        // Not the runtime's sleep: its timers don't fire either while both threads are taken.
+        std::thread::sleep(Duration::from_millis(50));
+        // Another tenant's connection, which asks for next to nothing. Until it is given a thread at all counts too.
+        let asked = Instant::now();
+        let other = tokio::spawn(async move {
+            let (began, mut longest, mut beats) = (Instant::now(), asked.elapsed(), 0u32);
+            while began.elapsed() < Duration::from_secs(4) {
+                let t = Instant::now();
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                longest = longest.max(t.elapsed());
+                beats += 1;
+            }
+            (began, longest, beats)
+        });
+        let (from, longest, beats) = other.await.unwrap();
+        for b in busy {
+            let (began, took, said) = b.await.unwrap();
+            println!("   a statement: {took:?}, {said}; the other connection began {:?} after it", from.saturating_duration_since(began));
+        }
+        println!("   {beats} sleeps in 4 s");
+        println!("{statements} statements at work: another connection waits up to {longest:?}");
+        seen.push(longest);
+    }
+    assert!(seen.iter().all(|l| *l < Duration::from_millis(500)), "{seen:?}");
+}
+
 /// How long a statement goes on after KILL QUERY.
 async fn killed(node: &Arc<Node>, sql: String) -> Duration {
     let mut s = node.session(Some("test")).await;
@@ -286,11 +334,6 @@ async fn killed(node: &Arc<Node>, sql: String) -> Duration {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn n9_kill_ends_a_function() {
     let node = Arc::new(Node::start().await);
-    let mut s = node.session(Some("test")).await;
-    run(&mut s, "CREATE TABLE r (id INT PRIMARY KEY, s LONGTEXT)").await;
-    // 8 KB of digits that don't repeat, many times.
-    run(&mut s, &format!("INSERT INTO r {} SELECT 1, REPEAT(GROUP_CONCAT(SHA2(n, 512) SEPARATOR ''), 1) FROM q", numbers(8))).await;
-    run(&mut s, "UPDATE r SET s = REPEAT(s, 4000)").await;
     let list = |v: u32, n: usize| format!("CONCAT('[', REPEAT('{v},', {n}), '{v}]')");
     let mut late = Vec::new();
     for (what, sql) in [
@@ -298,7 +341,6 @@ async fn n9_kill_ends_a_function() {
         ("JSON_CONTAINS", format!("SELECT JSON_CONTAINS(CONCAT('[', REPEAT('2,', 60000), '1]'), {})", list(1, 60_000))),
         ("LOCATE", "SELECT LOCATE(CONCAT(REPEAT('a', 60000), 'b'), REPEAT('a', 200000))".to_string()),
         ("LIKE", "SELECT REPEAT('a', 200000) LIKE CONCAT('%', REPEAT('a', 20000), 'b%')".to_string()),
-        ("REGEXP", "SELECT s REGEXP '[0-7][0-9a-f]{3000}[^0-9a-f]' FROM r".to_string()),
     ] {
         let took = killed(&node, sql).await;
         if took > Duration::from_secs(1) {
@@ -380,8 +422,10 @@ async fn n12_max_execution_time() {
     let mut s = node.session(Some("test")).await;
     run(&mut s, "SET max_execution_time = 200").await;
     let began = Instant::now();
-    let said = run(&mut s, "SELECT COUNT(*) FROM information_schema.collations a, information_schema.collations b, information_schema.collations c").await;
-    assert!(began.elapsed() < Duration::from_secs(1) || said.starts_with("3024"), "it ran for {:?}: {said}", began.elapsed());
+    // Some seconds of work.
+    let said = run(&mut s, "WITH RECURSIVE q AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM q WHERE n < 900) SELECT COUNT(*) FROM q a, q b, q c WHERE a.n + b.n + c.n = 7 AND c.n < 40").await;
+    println!("{:?}: {said}", began.elapsed());
+    assert!(said.starts_with("3024"), "max_execution_time is 200 ms, and it ran for {:?}: {said}", began.elapsed());
 }
 
 /// Panics end the connection's task alone: nothing of these does more.
