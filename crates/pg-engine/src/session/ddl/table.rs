@@ -3753,42 +3753,123 @@ impl Ddl<'_, '_> {
         Ok(())
     }
 
-    /// validate_index (a concurrent build's third transaction): every row the transaction's
-    /// snapshot sees gets its entry in index `ix` where it lacks one, a unique index checking
-    /// its key as an insertion does (`dml::validate_entry`). Those are the rows the build's
-    /// snapshot didn't see, written by transactions that began before the index was ready (so
-    /// didn't maintain it) and that `WaitForLockers` has seen end: rows with a version
-    /// committed after the build's snapshot, `changed` (`Store::keys_changed_since`). Only
-    /// they are read, where 18.6's table_index_validate_scan reads the table and merges it
-    /// with the index's sorted TIDs (pg_stat counts one scan, of those rows).
-    pub(super) fn validate_index(&mut self, t: &Table, ix: &Index, changed: &[Vec<u8>]) -> Result<()> {
-        self.qualify_index(ix.oid)?;
-        self.as_owner(t.owner, |d| d.validate_index_entries(t, ix, changed))
-    }
-
-    fn validate_index_entries(&mut self, t: &Table, ix: &Index, changed: &[Vec<u8>]) -> Result<()> {
-        let ta = Arc::new(t.clone());
-        // (Bound INVALID as it is, from this command's catalog: `build_index`'s way.)
-        let mut b = self.binder();
-        b.cat = Arc::new(self.cat.clone());
-        let Some(bix) = b.bound_index(&ta, ix.oid)? else {
-            return Err(crate::error::internal("index not found"));
-        };
-        if !crate::exec::scan::stores_entries(&bix) {
-            return Ok(());
-        }
-        crate::exec::pgstat::count_seqscan(self.ctx, t.oid);
-        for dkey in changed {
-            self.ctx.check()?;
-            // (As the transaction's snapshot sees it: a version newer than that, the one before.)
-            let Some(bytes) = self.ctx.txn.borrow().get(dkey)? else { continue };
-            let row = crate::exec::scan::decode_table_row(t, &bytes)?;
-            crate::exec::pgstat::count_returned(self.ctx, t.oid, 1);
-            if let Some(vals) = index_values(&bix, &row, self)? {
-                crate::exec::dml::validate_entry(t, &bix, &vals, dkey, self.ctx)?;
+    /// A concurrent build's validation (validate_index), of index `oid` of `table`, which was
+    /// built as `built` says: in a transaction that began when every writer that didn't maintain
+    /// the index had ended (`WaitForLockers`). The index's entries are made those of the rows its
+    /// snapshot sees. It has committed when this returns, in several transactions when the table
+    /// changed a lot (their writes stay in memory until the commit: `Txn::patch_entry`).
+    ///
+    /// Only what was written since the build's snapshot can differ (`Store::keys_changed_since`),
+    /// where 18.6's table_index_validate_scan reads the table and merges it with the index's
+    /// sorted TIDs. First the entries go that a row doesn't have any more (`Built`, `Since`): 18.6
+    /// leaves them, as their tuples are dead, and here an entry says what its row holds. Then
+    /// each changed row that lacks its entry gets it (`Lacking`).
+    pub(super) fn validate_built(&mut self, table: u32, oid: u32, built: &BuiltAt, relock: &[(u32, i32)]) -> Result<()> {
+        const ROWS: usize = 1 << 17;
+        let (t, ix) = self.phase_objects(table, oid)?;
+        // (An index whose entries are the rows, or whose entries aren't stored, lacks none.)
+        if ix.id != 0 && self.as_owner(t.owner, |d| d.concurrent_bound(&t, &ix).map(|b| crate::exec::scan::stores_entries(&b)))? {
+            use crate::storage::keys::{index_prefix, prefix_end};
+            let store = self.ctx.sess.db.store.clone();
+            let since = |id: u32, ts: u64| store.keys_changed_since(&index_prefix(table, id), &prefix_end(&index_prefix(table, id)), ts);
+            // The rows with a version committed after the build's snapshot, and the entries
+            // committed after the build's: a writer that didn't maintain the index can have
+            // changed a row after one that did.
+            let (rows, entries) = (since(0, built.read.ts)?, since(ix.id, built.committed)?);
+            let work = rows.chunks(ROWS).map(Validate::Built).chain(entries.chunks(ROWS).map(Validate::Since)).chain(rows.chunks(ROWS).map(Validate::Lacking));
+            let mut n = 0;
+            for w in work {
+                let k = match w {
+                    Validate::Built(k) | Validate::Since(k) | Validate::Lacking(k) => k.len(),
+                };
+                if n > 0 && n + k > 3 * ROWS {
+                    self.next_phase(relock)?;
+                    n = 0;
+                }
+                n += k;
+                let (t, ix) = self.phase_objects(table, oid)?;
+                self.validate_index(&t, &ix, w, built.read.ts)?;
             }
         }
+        self.next_phase(relock)?;
         Ok(())
+    }
+
+    /// Index `ix`, INVALID as it is, bound from this command's catalog (`build_index`'s way).
+    fn concurrent_bound(&mut self, t: &Table, ix: &Index) -> Result<BoundIndex> {
+        let mut b = self.binder();
+        b.cat = Arc::new(self.cat.clone());
+        b.bound_index(&Arc::new(t.clone()), ix.oid)?.ok_or_else(|| crate::error::internal("index not found"))
+    }
+
+    /// One step of `validate_built`; the build read the rows at `read`. As the table's owner, as the build is.
+    fn validate_index(&mut self, t: &Table, ix: &Index, w: Validate, read: u64) -> Result<()> {
+        self.qualify_index(ix.oid)?;
+        self.as_owner(t.owner, |d| d.validate_entries(t, ix, w, read))
+    }
+
+    fn validate_entries(&mut self, t: &Table, ix: &Index, w: Validate, read: u64) -> Result<()> {
+        let bix = self.concurrent_bound(t, ix)?;
+        let values = |row: Option<bytes::Bytes>| match row {
+            Some(b) => index_values(&bix, &crate::exec::scan::decode_table_row(t, &b)?, self),
+            None => Ok(None),
+        };
+        let entry = |row: Option<bytes::Bytes>, dkey: &[u8]| -> Result<Option<Vec<u8>>> {
+            Ok(values(row)?.map(|v| index_entry_key(t, ix, &v, dkey, &bix.colls)))
+        };
+        // (As the transaction's snapshot sees the row.)
+        let now = |dkey: &[u8]| self.ctx.txn.borrow().get(dkey);
+        let leave = |old: Vec<u8>, dkey: &[u8]| -> Result<()> {
+            if entry(now(dkey)?, dkey)?.is_none_or(|k| k != old) {
+                self.ctx.txn.borrow_mut().patch_entry(old, None);
+            }
+            Ok(())
+        };
+        match w {
+            Validate::Built(rows) => {
+                for dkey in rows {
+                    self.ctx.check()?;
+                    if let Some(old) = entry(self.ctx.sess.db.store.get(dkey, read)?, dkey)? {
+                        leave(old, dkey)?;
+                    }
+                }
+            }
+            Validate::Since(entries) => {
+                for k in entries {
+                    self.ctx.check()?;
+                    if let Some(dkey) = now(k)? {
+                        leave(k.clone(), &dkey)?;
+                    }
+                }
+            }
+            Validate::Lacking(rows) => {
+                crate::exec::pgstat::count_seqscan(self.ctx, t.oid);
+                for dkey in rows {
+                    self.ctx.check()?;
+                    let Some(row) = now(dkey)? else { continue };
+                    crate::exec::pgstat::count_returned(self.ctx, t.oid, 1);
+                    if let Some(vals) = values(Some(row))? {
+                        crate::exec::dml::validate_entry(t, &bix, &vals, dkey, self.ctx)?;
+                    }
+                }
+            }
+        }
+        // (A snapshot older than these changes plans without the index.)
+        self.ctx.txn.borrow_mut().note_index_built(ix.oid, true, false);
+        Ok(())
+    }
+
+    /// A concurrent build: `build_index`, the index made ready, and its transaction's commit.
+    pub(super) fn build_concurrently(&mut self, t: &Table, ix: &Index, relock: &[(u32, i32)]) -> Result<BuiltAt> {
+        let at = |d: &Self| d.ctx.txn.borrow().snapshot_ts();
+        let read = self.ctx.sess.db.store.pin(at(self));
+        self.build_index(t, ix)?;
+        if at(self) != read.ts {
+            return Err(crate::error::internal("a concurrent build's snapshot moved while it read the rows"));
+        }
+        self.cat.put_index(Index { not_ready: false, ..(*self.cat.indexes[&ix.oid]).clone() });
+        let committed = self.next_phase(relock)?.max(read.ts);
+        Ok(BuiltAt { read, committed })
     }
 
     /// Fill a new index from the table's rows, checking uniqueness.
@@ -11139,6 +11220,24 @@ pub(super) fn key_bytes_into(out: &mut Vec<u8>, vals: &[Value]) {
     for v in vals {
         crate::storage::keys::encode_value(out, v, false);
     }
+}
+
+/// The snapshot a concurrent build read the rows at, held until its validation has compared
+/// them with the rows then, and its commit's time.
+pub(super) struct BuiltAt {
+    read: crate::storage::SnapshotPin,
+    committed: u64,
+}
+
+/// What a step of a concurrent build's validation looks at (`Ddl::validate_built`).
+#[derive(Clone, Copy)]
+enum Validate<'a> {
+    /// The entries the build made of these rows, changed since.
+    Built(&'a [Vec<u8>]),
+    /// These entries, written since the build.
+    Since(&'a [Vec<u8>]),
+    /// The entries these rows should have.
+    Lacking(&'a [Vec<u8>]),
 }
 
 /// The unique keys an index build has seen, each with the data key of the row that had it

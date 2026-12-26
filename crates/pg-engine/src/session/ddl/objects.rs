@@ -576,9 +576,9 @@ impl Ddl<'_, '_> {
     /// 2. once the table's writers that may not know of it have ended (WaitForLockers,
     ///    ShareLock), it is built from the rows (`build_index`: the build is the check, a
     ///    unique one's too) and made ready, and commits: writers from here on maintain it;
-    /// 3. once the writers that began before it was ready have ended, the rows they wrote that
-    ///    the build's snapshot didn't see get their entries (`validate_index`, of the rows that
-    ///    changed since that snapshot); then every
+    /// 3. once the writers that began before it was ready have ended, a transaction whose snapshot
+    ///    is later makes the entries of the rows they changed since the build's snapshot what the
+    ///    rows are now (`validate_built`); then every
     ///    transaction whose snapshot is older than this one's has ended
     ///    (WaitForOlderSnapshots), so none can plan without the index's entries (they are
     ///    versions of the build's commit: `IndexSince`); and it is made valid.
@@ -615,29 +615,25 @@ impl Ddl<'_, '_> {
         super::idxprogress::report_phase(self, 1);
         self.ctx.txn.borrow_mut().wait_for_lockers(table, LockMode::Share)?;
         self.fold_index_predicate(&t, &ix)?;
-        // (No newer than the snapshot the build reads the rows at.)
-        let build_ts = self.ctx.txn.borrow().snapshot_ts();
-        self.build_index(&t, &ix)?;
-        self.cat.put_index(Index { not_ready: false, ..(*self.cat.indexes[&oid]).clone() });
+        let built = self.build_concurrently(&t, &ix, &relock)?;
         drop(ic);
-        self.next_phase(&relock)?;
         // (3) Validation, the older snapshots, valid.
-        let (t, ix) = self.phase_objects(table, oid)?;
+        self.phase_objects(table, oid)?;
         let ic = super::SafeIc::mark(self, safe);
         super::idxprogress::report_phase(self, 3);
         self.ctx.txn.borrow_mut().wait_for_lockers(table, LockMode::Share)?;
+        drop(ic);
+        // (A snapshot taken before the wait doesn't see what they did.)
+        self.next_phase(&relock)?;
+        let ic = super::SafeIc::mark(self, safe);
         super::idxprogress::report_phase(self, 6);
-        // (Only rows with a version committed after the build's snapshot can lack an entry:
-        // `Store::keys_changed_since` lists every such commit's, those of the writers just
-        // waited for among them.)
-        let rows = crate::storage::keys::index_prefix(table, 0);
-        let changed = self.ctx.sess.db.store.keys_changed_since(&rows, &crate::storage::keys::prefix_end(&rows), build_ts)?;
-        if !changed.is_empty() {
-            self.validate_index(&t, &ix, &changed)?;
-        }
+        self.validate_built(table, oid, &built, &relock)?;
+        drop(ic);
+        let ic = super::SafeIc::mark(self, safe);
         super::idxprogress::report_phase(self, 7);
         self.ctx.txn.borrow_mut().wait_for_older_snapshots()?;
         drop(ic);
+        let (_, ix) = self.phase_objects(table, oid)?;
         self.cat.put_index(Index { valid: true, ..ix });
         Ok(())
     }

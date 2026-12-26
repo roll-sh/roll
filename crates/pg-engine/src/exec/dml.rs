@@ -1275,6 +1275,9 @@ fn index_prefix_conflict(
     // record_image_ops columns (pg_opclass 10036) compare images: equal keys under the
     // encoding's record equality may still be distinct entries.
     let image = bix.index.columns.iter().any(|c| c.opclass == RECORD_IMAGE_OPS);
+    // An index being built concurrently still has entries of rows as its build read them,
+    // until its validation: the row found has to have the value now.
+    let unvalidated = !bix.index.valid;
     let end = prefix_end(prefix);
     // (A table a CLUSTER kept as our snapshot sees it: its rows gone since don't conflict,
     // the newer ones the commit puts in do, `RewriteView`.)
@@ -1285,6 +1288,14 @@ fn index_prefix_conflict(
             let (_, dkey) = e?;
             if own == Some(dkey.as_ref()) || (view && ctx.txn.borrow().rewrite_gone(&dkey).is_some()) {
                 continue;
+            }
+            if unvalidated {
+                let latest = ctx.txn.borrow().get_latest(&dkey)?;
+                let Some((_, Some(bytes))) = latest else { continue };
+                let other = index_values(bix, &decode_table_row(t, &bytes)?, ctx)?;
+                if other.is_none_or(|o| index_value_prefix(t, &bix.index, &o, &bix.colls) != prefix) {
+                    continue;
+                }
             }
             if image {
                 let latest = ctx.txn.borrow().get_latest(&dkey)?;
@@ -1321,7 +1332,7 @@ fn index_prefix_conflict(
     }
     // The first entry, read without a merging scan, when it answers: it isn't `own`'s, and
     // no image comparison could pass over it.
-    if !image {
+    if !image && !unvalidated {
         let first = ctx.txn.borrow().first_latest(prefix, &end)?;
         match first {
             Some(None) => return Ok(None),
@@ -1759,20 +1770,24 @@ pub fn check_statement_rechecks(ctx: &ExecCtx) -> Result<()> {
 /// validate_index's insertion of row `dkey`'s entry in index `bix` (its key values `vals`),
 /// when the index lacks it (`Ddl::validate_index`): a row the build's snapshot didn't see,
 /// written by a transaction that began before the index was ready. A unique index checks
-/// the key as an insertion does (_bt_check_unique). Whether an entry went in.
-pub(crate) fn validate_entry(t: &Table, bix: &BoundIndex, vals: &[Value], dkey: &[u8], ctx: &ExecCtx) -> Result<bool> {
+/// the key as an insertion does (_bt_check_unique).
+pub(crate) fn validate_entry(t: &Table, bix: &BoundIndex, vals: &[Value], dkey: &[u8], ctx: &ExecCtx) -> Result<()> {
     let k = index_entry_key(t, &bix.index, vals, dkey, &bix.colls);
     if ctx.txn.borrow().get(&k)?.is_some() {
-        return Ok(false);
+        return Ok(());
     }
     if bix.index.unique
         && (bix.index.nulls_not_distinct || !vals.iter().any(Value::is_null))
         && let Some((_, other)) = index_conflict(t, bix, vals, Some(dkey), None, Dirty::Wait, false, ctx)?
     {
+        // (The row gave the value up since: a writer that maintains the index took it out.)
+        if ctx.txn.borrow().changed_since_snapshot(&k)? {
+            return Ok(());
+        }
         return Err(index_violation(t, bix, vals, other.as_deref(), ctx));
     }
-    ctx.txn.borrow_mut().put(k, dkey.to_vec())?;
-    Ok(true)
+    ctx.txn.borrow_mut().patch_entry(k, Some(dkey.to_vec()));
+    Ok(())
 }
 
 /// Write a row's index entries.
