@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { ArrowLeft, Check, Clock, X } from "lucide-react";
 import { Link } from "@/components/link";
 import { Connecting } from "@/components/loading";
+import { useLeaveGuard } from "@/lib/drafts";
 import { useKnown } from "@/lib/known";
 import { showNotice } from "@/lib/notice";
 import { toDo } from "@/lib/reauth";
@@ -51,6 +52,7 @@ export function Everywhere({ name, of, project, back, close }: Pick<PageProps, "
   const known = useFolders(of, (found.value?.places ?? []).flatMap((p) => (p.project === project.id ? [p.path] : [])));
   const heard = useRound(name, found.value?.places, project.id);
   const [value, setValue] = useState("");
+  useLeaveGuard(!!value);
   const [turned, turn] = useState<readonly string[]>([]);
   const [went, setWent] = useState<Readonly<Record<string, Went>>>({});
   /** While it runs, what the list looked like before: nothing comes and goes under somebody's eyes. */

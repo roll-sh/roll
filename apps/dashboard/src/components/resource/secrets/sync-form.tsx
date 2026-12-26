@@ -1,5 +1,6 @@
 import { useDeferredValue, useEffect, useId, useState } from "react";
 import type { Repo } from "@/lib/code-api";
+import { useLeaveGuard } from "@/lib/drafts";
 import { useKnown } from "@/lib/known";
 import { showNotice } from "@/lib/notice";
 import { toDo } from "@/lib/reauth";
@@ -78,6 +79,8 @@ export function Sending({ room, kind, kinds, editing, from, back, done }: { room
   const target = Object.fromEntries(asks.filter(uses).map((a) => [a.id, a.key ? nameFor(a) : v[a.id].trim()]));
   const draft: NewSync = { environment: env, path, kind: kind.kind, target, ...(chosen && { keys: [...chosen] }), ...(!cert && { ...(prefix && { prefix }), ...(template && { template }), ...(keep && { keep_removed: true }) }) };
   const change = () => (setWrong(""), setWaits(""));
+  // What waits for somebody's yes is there already.
+  useLeaveGuard(!waits && asks.some((a) => a.key && holder(a) === NEW && !!fresh[a.id]));
   // The server shows a URL by its host only, and keeps its own as long as that isn't changed.
   const masked = !!editing && Object.values(v).some((x) => x.endsWith("/…"));
 

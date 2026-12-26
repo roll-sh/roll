@@ -116,9 +116,10 @@ const Do = ({ act: a, className, children }: { act: Act; className: string; chil
 
 /**
  * The first things a workspace does, ticked from what's there; the first one not done is the one to
- * do. `whole`: nothing else is on the page yet, so each says what it is. Else they're one line.
+ * do. `whole`: nothing else is on the page yet, so each says what it is. Else they're one line, `grey` until
+ * it's known which are done.
  */
-export function NextSteps({ steps, act, whole }: { steps: Step[]; act: Record<Step["key"], Act>; whole: boolean }) {
+export function NextSteps({ steps, act, whole, grey }: { steps: Step[]; act: Record<Step["key"], Act>; whole: boolean; grey?: boolean }) {
   const next = steps.find((s) => !s.done)?.key;
   const mark = (s: Step) => (
     <span aria-hidden className={`grid size-[18px] shrink-0 place-items-center rounded-full border ${s.done ? "border-transparent text-ok" : s.key === next ? "border-accent" : "border-line-3"}`}>
@@ -127,10 +128,18 @@ export function NextSteps({ steps, act, whole }: { steps: Step[]; act: Record<St
   );
   if (!whole)
     return (
-      <ol aria-label="Get set up" className="arrive flex flex-wrap items-center gap-x-7 gap-y-2 text-[13px]">
+      <ol aria-label="Get set up" aria-busy={grey} className="arrive flex flex-wrap items-center gap-x-7 gap-y-2 text-[13px]">
         {steps.map((s) => (
-          <li key={s.key} title={s.done ? undefined : s.detail}>
-            {s.done ? (
+          <li key={s.key} title={s.done || grey ? undefined : s.detail}>
+            {grey ? (
+              // As wide as it will be, so it breaks where it will.
+              <span className="grid h-8 items-center *:[grid-area:1/1]">
+                <span className="invisible flex items-center gap-2">
+                  {mark(s)} {s.title}
+                </span>
+                <Skeleton className="h-3" />
+              </span>
+            ) : s.done ? (
               <span className="flex h-8 items-center gap-1.5 text-subtle">
                 {mark(s)} {s.title}
                 <span className="sr-only">, done</span>
@@ -162,5 +171,22 @@ export function NextSteps({ steps, act, whole }: { steps: Step[]; act: Record<St
         </li>
       ))}
     </ol>
+  );
+}
+
+/**
+ * Those as one line, which has its place while it isn't known yet whether one of them is open (`waits`): where the last
+ * visit in this browser had it, or where one is whatever is still being read (`sure`). `lost`: what's missing couldn't
+ * be read, so the line goes by the rest.
+ */
+export function StepsLine({ part, waits, sure, lost, ...line }: { part: string; waits: boolean; sure: boolean; lost: boolean; steps: Step[]; act: Record<Step["key"], Act> }) {
+  const [before] = useState(() => lastOf(part) === "there");
+  const there = !waits || sure || before;
+  const place = usePlace<HTMLDivElement>(part, !waits ? "here" : there && !lost ? "grey" : "lost", "there");
+  if (!there) return null;
+  return (
+    <div ref={place}>
+      <NextSteps {...line} whole={false} grey={waits && !lost} />
+    </div>
   );
 }

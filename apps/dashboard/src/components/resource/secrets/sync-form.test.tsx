@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
 import type { NewSync, Sync, SyncKind } from "@/lib/secrets-api";
+import { unfinished } from "@/lib/whose-tab";
 import { Here, type Address } from "../address";
 import type { Project } from "./data";
 import type { Room } from "./several";
@@ -45,12 +46,14 @@ it.each([
   fireEvent.click(screen.getByText("Start sending"));
   expect(screen.getByRole("alert").textContent).toBe("There's one with that name already");
   expect(api.batch).not.toHaveBeenCalled();
+  expect(unfinished()).toBe(true);
 
   fireEvent.change(screen.getByLabelText("Kept here as"), { target: { value: "VERCEL_TOKEN_2" } });
   fireEvent.click(screen.getByText("Start sending"));
   await waitFor(() => expect(api.createSync).toHaveBeenCalled());
   expect(api.batch.mock.calls[0][1].ops).toEqual([{ op: "set", key: "VERCEL_TOKEN_2", value: "example-second", if_version: 0 }]);
   expect(api.createSync.mock.calls[0][0].target).toMatchObject({ project: "acme-docs", token_key: "VERCEL_TOKEN_2" });
+  await waitFor(() => expect(unfinished()).toBe(false));
 });
 
 it("changing one leaves it where it is, and keeps what wasn't touched", async () => {

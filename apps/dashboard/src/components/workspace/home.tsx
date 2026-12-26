@@ -20,7 +20,7 @@ import { fixPills, useFindings, useToFix } from "./to-fix";
 import { LoadFailed } from "../loading";
 import { threadsOf, useAgents } from "./agents";
 import { HomeActions, HomeCrumb } from "./home-bar";
-import { Later, NextSteps, NumbersComing } from "./home-parts";
+import { Later, NextSteps, NumbersComing, StepsLine } from "./home-parts";
 import { openNewProject } from "./new-project-open";
 import { ISSUE_TITLE, resetAt } from "@/lib/secrets-issues";
 import { MODELS, useBotDays, useNumbers } from "@/lib/home-numbers";
@@ -81,7 +81,9 @@ export function Home() {
   // Everyone whose agents and spend count here: the org, or the viewer and every org they're in.
   const owners = personal ? (orgs.status === "loading" ? [] : [...(me ? [me] : []), ...orgs.orgs.map((o) => o.name)]) : org ? [org] : [];
   const numbers = useNumbers(owners, me);
-  const models = numbers.value ? numbers.value.models : numbers.error ? null : numbers.value === null || (!owners.length && orgs.status !== "loading" && viewer.status !== "checking") ? [] : undefined;
+  /** An open daemon has no one whose agents ran. */
+  const nobody = !owners.length && orgs.status !== "loading" && viewer.status !== "checking";
+  const models = numbers.value ? numbers.value.models : numbers.error ? null : numbers.value === null || nobody ? [] : undefined;
   const money = useMoney({ ws, projects, scope: orgs.scope, account: viewer.status === "signed_in" ? (viewer.user?.id ?? null) : null, orgs: orgs.orgs, owners, me, billing });
   const roster = useRoster();
   const bots = useBotDays(personal ? roster.bots : roster.bots.filter((r) => r.bot.owner === org), roster.read, orgs.scope);
@@ -127,23 +129,18 @@ export function Home() {
   const counted = needed ? theirWants : wants;
   const steps = nextSteps(projects, inventory, worked || !!bots?.length || !!numbers.value?.days.some((d) => d.runs > 0), ws.kinds.has("service"));
   // Only once it's known what's there, so no step that's done stands there open for a moment.
-  const code = steps.some((s) => s.key === "repo" && s.done) || !(ws.coming?.has("repo") || ws.coming?.has("service"));
-  const setUp = useSetUp(orgs.scope, known && code && (numbers.value !== undefined || fresh || worked || !owners.length) ? steps.every((s) => s.done) : undefined);
+  const [code, ran] = [steps.some((s) => s.key === "repo" && s.done) || !(ws.coming?.has("repo") || ws.coming?.has("service")), numbers.value !== undefined || fresh || worked || nobody];
+  const done = known && code && ran ? steps.every((s) => s.done) : undefined;
+  const setUp = useSetUp(orgs.scope, done);
   // An empty project is where the next thing goes.
   const emptiest = theirs.find((p) => !p.resources.length) ?? theirs[0];
   // With nothing else on the page yet, each step says what it is, where the projects go.
   const whole = fresh && !numbers.value?.days.some((d) => d.runs > 0);
-  const first = !setUp && (
-    <NextSteps
-      steps={steps}
-      whole={whole}
-      act={{
-        project: { label: "New project", run: openNewProject },
-        repo: emptiest ? { label: `Add it to ${emptiest.name}`, href: `/dashboard/projects/${emptiest.id}?add=${ws.kinds.has("service") ? "service" : "repo"}` } : { label: "New project", run: openNewProject },
-        agent: { label: "Open agents", run: () => showAgents({ kind: "canvas" }) },
-      }}
-    />
-  );
+  const act = {
+    project: { label: "New project", run: openNewProject },
+    repo: emptiest ? { label: `Add it to ${emptiest.name}`, href: `/dashboard/projects/${emptiest.id}?add=${ws.kinds.has("service") ? "service" : "repo"}` } : { label: "New project", run: openNewProject },
+    agent: { label: "Open agents", run: () => showAgents({ kind: "canvas" }) },
+  };
 
   return (
     <AppShell wide crumb={<HomeCrumb />} actions={<HomeActions connected={!known || !projects.length || steps.some((s) => s.key === "agent" && s.done)} />}>
@@ -187,14 +184,16 @@ export function Home() {
           </Suspense>
         )}
 
-        {!whole && first}
+        {known && !whole && !setUp && (
+          <StepsLine key={orgs.scope} part={`${orgs.scope}/steps`} waits={done === undefined} sure={steps.some((s) => !s.done && { project: true, repo: code, agent: ran }[s.key])} lost={code && !!numbers.error && numbers.value === undefined} steps={steps} act={act} />
+        )}
 
         {ws.status === "error" && <LoadFailed what="Projects" error={ws.error ?? "unknown error"} onRetry={() => void loadWorkspace()} />}
         <Suspense>
           {/* In one column the month comes right after the projects. With nothing for the second one, there's one. */}
           <div data-read={(money.lost || money.value !== undefined) && (numbers.value !== undefined || numbers.error) && billing.status !== "loading" ? "" : undefined} className="grid gap-x-14 gap-y-10 border-t border-line pt-7 empty:hidden @4xl:grid-cols-[minmax(0,1fr)_minmax(0,340px)] @4xl:data-read:has-[>:last-child:empty]:grid-cols-1">
             <div className="contents min-w-0 flex-col gap-10 empty:hidden @4xl:@container @4xl:flex">
-              {whole && first}
+              {whole && done === false && !setUp && <NextSteps steps={steps} act={act} whole />}
               {known && <ProjectsPanel key={orgs.scope} listed={listed} needs={needs} ws={ws} spent={money.lost ? (money.value ?? null) : money.value} lost={money.lost} expects={money.expects} scope={orgs.scope} />}
               {ws.status !== "loading" && (
                 <Later key={`bots ${orgs.scope}`} part={`${orgs.scope}/bots`} title="Your bots" n={bots && bots.length} row="h-13 border-t border-line">
@@ -232,14 +231,14 @@ const SET_UP = "roll.home.set-up";
  * known). Kept in this browser, so deleting the only repository later doesn't start them again.
  */
 function useSetUp(scope: string, done: boolean | undefined): boolean {
-  const [over, set] = useState<string[]>([]);
-  useEffect(() => {
+  const [over, set] = useState<string[]>(() => {
     try {
-      set((localStorage.getItem(SET_UP) ?? "").split(" "));
+      return (localStorage.getItem(SET_UP) ?? "").split(" ");
     } catch {
-      // No storage (a private window): as what's there says.
+      // No storage (a private window, or the server): as what's there says.
+      return [];
     }
-  }, []);
+  });
   useEffect(() => {
     if (!done || over.includes(scope)) return;
     const all = [...over.filter(Boolean), scope];
@@ -248,7 +247,7 @@ function useSetUp(scope: string, done: boolean | undefined): boolean {
       localStorage.setItem(SET_UP, all.join(" "));
     } catch {}
   }, [done, over, scope]);
-  return done !== false || over.includes(scope);
+  return !!done || over.includes(scope);
 }
 
 /** Whether what's asked for once `all` is there has had its time too. */

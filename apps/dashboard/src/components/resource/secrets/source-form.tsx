@@ -1,4 +1,5 @@
 import { useRef, useState } from "react";
+import { useLeaveGuard } from "@/lib/drafts";
 import { showNotice } from "@/lib/notice";
 import { toDo } from "@/lib/reauth";
 import { send } from "@/lib/secrets-call";
@@ -29,6 +30,7 @@ export function SourceForm({ project, kind, all, editing, from, back, add, done,
   const asks = asksOf(kind, !!editing).filter((a) => !(editing && a.id === "ca" && kind.at !== "outside-databases"));
   const [v, setV] = useState<Values>(() => was ?? Object.fromEntries(asks.map((a) => [a.id, editing ? had(editing, a) : (a.start ?? "")])));
   const [start] = useState(v);
+  useLeaveGuard(asks.some((a) => a.secret && !!v[a.id]));
   const [more, setMore] = useState(false);
   const [tried, setTried] = useState(false);
   const [busy, setBusy] = useState(false);
