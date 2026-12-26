@@ -212,6 +212,11 @@ pub struct ScanPlan {
     /// The role privileges on the table are checked as (RTEPermissionInfo.checkAsUser: a
     /// view's owner for the tables the view reads); None: the current user.
     pub check_as: Option<u32>,
+    /// The scan is under row security (a policy, or a security barrier view a statement writes
+    /// through), which no clause that can leak may run ahead of (`optimize::promotable`): the quals
+    /// of the lowest security level as they stand in `filter`. A pass that rewrites one of them there
+    /// alone leaves it unknown here: it is used in no index then, never let before its time.
+    pub secured: Option<Arc<Vec<Expr>>>,
     /// The scan's place in the range table: a pulled-up subquery's relations after the
     /// query's own (by query level), then in the order bound; EXPLAIN's names of same-named
     /// relations of one level follow it (0: not known).

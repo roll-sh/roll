@@ -42207,6 +42207,22 @@ ask for an output with a sub-select that a SELECT doesn't read; we refuse the st
 - **DELETE .. USING a grouped sub-select (or any computed relation) .. RETURNING its columns gave NULLs**: `paths::returned`; the source wasn't told what RETURNING reads (an UPDATE's was, but
   not by a sub-select in it). Golden a365_delete_returning: 280 writes, 148 of them wrong before.
 
+## What may run, or be told, before a policy (agent 365, cand/a365-37, 2026-12-26)
+
+- **A leak past row security: an index condition ran ahead of the policy** although its function isn't leakproof: `tell(a) @> array['x2']` over an index on `tell(a)`, `l @> '{2}'`, `n = 5`
+  (numeric), `ctid`. 18.6's restriction_is_securely_promotable is `optimize::promotable`, asked in `match_quals` (every index path: plain, bitmap, OR arms, index only, a nested loop's
+  parameters), the TID and TID range clauses, and the binder's own `choose_index`. Conditions on integers, text, uuid, timestamps keep their indexes: their functions are leakproof.
+- **The scan knows that it is under a policy** (`ScanPlan::secured`: the quals of the lowest security level, as they stand in it), so a pass that rewrites a qual can cost an index, never
+  let a condition ahead. The statement's list of policy quals (`LEVEL0_QUALS`) can't say it: a user's own table may have a policy that reads like the condition.
+- **Several policies are asked in their order**: the restrictive ones, a level each, then the permissive ones together (`rls_using` gives the levels). They were sorted by cost. A policy for
+  two commands is asked once (an UPDATE's sub-select ran twice).
+- **An estimate told of hidden values**: EXPLAIN of `n = 7` gave its frequency in the whole table. Where the user may not see all rows a function that isn't leakproof gets no most common
+  values, histogram or list of an extended statistics object (`costs::readable`, `VALUES_HIDDEN` in `slot`; statistic_proc_security_check); equality, order and joins are asked by the
+  type (`compares_leakproof`). An index expression's statistics are there for leakproof functions, whoever asks.
+Golden a365_policy_indexes: 62 statements under nine policies, 100 estimates. `leaks` has indexes on a function that tells: 60 of 5,090 statements leaked before, none since.
+Left, plans only: a clause equal to a policy's qual shows once here, twice in 18.6; under a policy with a volatile function EXISTS stays a SubPlan. The engine builds a GIN index's structure in
+the first statement that reads it, and the index's function runs there (cand/a369-0g2).
+
 ## Which row-security policies a write is under (agent 365, cand/a365-31, 2026-12-25)
 
 `tests/sql/a365_row_security.sql` is the table of get_row_security_policies: every policy has a bit of a column for USING and one for

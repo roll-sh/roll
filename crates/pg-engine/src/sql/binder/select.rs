@@ -5078,6 +5078,7 @@ impl Binder<'_, '_> {
                     phv_quals: Vec::new(),
                     phv_proj: false,
                     check_as: self.check_as,
+                    secured: None,
                     rti: self.next_rti(),
                     useful: Default::default(),
                     params: Default::default(),
@@ -5119,17 +5120,8 @@ impl Binder<'_, '_> {
                     };
                 // Row-level security: SELECT policies (and UPDATE ones for FOR UPDATE / SHARE).
                 self.rls_sys = rel.sys_col;
-                if let Some(q) = self.rls_using(&t, super::rls::SELECT)? {
-                    let mut quals = vec![q];
-                    if mark.is_some() {
-                        // (list_append_unique: the same quals once.)
-                    if let Some(q) = self.rls_using(&t, super::rls::UPDATE)?
-                        && !quals.iter().any(|x| x.same_as(&q))
-                    {
-                        quals.push(q);
-                    }
-                    }
-                    plan = super::optimize::add_rls_filter(&self.cat, plan, Expr::And(quals));
+                if let Some(levels) = self.rls_using(&t, super::rls::SELECT, mark.is_some().then_some(super::rls::UPDATE))? {
+                    plan = super::optimize::add_rls_filter(&self.cat, plan, levels);
                 }
                 Ok((plan, rel))
             }
@@ -5201,6 +5193,7 @@ impl Binder<'_, '_> {
                             phv_quals: Vec::new(),
                             phv_proj: false,
                             check_as: self.check_as,
+                            secured: None,
                             rti: self.next_rti(),
                             useful: Default::default(),
                             params: Default::default(),

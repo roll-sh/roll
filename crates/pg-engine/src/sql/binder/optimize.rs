@@ -132,6 +132,8 @@ thread_local! {
     /// The statement's row-level security quals as placed in their scans (security level
     /// 0): the quals of a security barrier view above them sit at a higher level.
     static LEVEL0_QUALS: std::cell::RefCell<Vec<Expr>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The quals being added (`RLS_ADDING`), a security level each.
+    static LEVELS: std::cell::RefCell<Vec<Vec<Expr>>> = const { std::cell::RefCell::new(Vec::new()) };
     /// `add_rls_filter` is adding a scan's row-level security quals.
     static RLS_ADDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -143,6 +145,7 @@ pub(crate) fn reset_scratch() {
     QUERY_RLS.set(false);
     PHV_OUTPUTS.set(false);
     RLS_ADDING.set(false);
+    LEVELS.with_borrow_mut(Vec::clear);
     LEVEL0_QUALS.with(|l| l.borrow_mut().clear());
 }
 
@@ -154,6 +157,7 @@ pub(crate) fn unsettled(out: &mut Vec<&'static str>) {
         ("optimize::PHV_OUTPUTS", PHV_OUTPUTS.get()),
         ("optimize::PHV_PENDING", PHV_PENDING.with_borrow(|p| !p.is_empty())),
         ("optimize::RLS_ADDING", RLS_ADDING.get()),
+        ("optimize::LEVELS", LEVELS.with_borrow(|p| !p.is_empty())),
         ("optimize::LEVEL0_QUALS", LEVEL0_QUALS.with_borrow(|p| !p.is_empty())),
     ] {
         if set {
@@ -200,10 +204,67 @@ pub fn resume_statement_rls(s: &StatementRls) -> (crate::scoped::CellGuard<bool>
 }
 
 
-/// Add row-level security quals over `plan`: on a scan they go ahead of the quals already
+/// The conjuncts of each of `levels` (process_security_barrier_quals: a level each); one that is true asks
+/// nothing.
+fn security_levels(levels: &[Expr]) -> Vec<Vec<Expr>> {
+    levels
+        .iter()
+        .map(|l| {
+            let mut parts = Vec::new();
+            conjuncts(strip_free_domains(l.clone()), &mut parts);
+            parts.retain(|p| !matches!(p, Expr::Const(Value::Bool(true), _)));
+            parts
+        })
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+/// The scan of the relation a policy was put on, first in join tree `p`, is under row security wherever
+/// the policy's quals went.
+fn mark_secured(p: &mut Plan) {
+    match p {
+        Plan::Scan(s) => {
+            // (Its quals are above it: no index was chosen knowing of them.)
+            if s.secured.is_none() {
+                s.secured = Some(Default::default());
+                s.index = None;
+                s.access = crate::sql::plan::Access::Unplanned;
+            }
+        }
+        Plan::Join { left: input, .. } | Plan::Filter { input, .. } | Plan::Project { input, .. } => mark_secured(Arc::make_mut(input)),
+        Plan::Append { inputs, .. } => inputs.iter_mut().for_each(|i| mark_secured(Arc::make_mut(i))),
+        _ => {}
+    }
+}
+
+/// restriction_is_securely_promotable: whether `q` may find a scan's rows ahead of its other quals, the
+/// scan under row security with the quals `first` at the lowest level: one of those, or one that can't
+/// tell of a row (contain_leaked_vars; a value of the query around is a Param, nothing of the row's).
+pub(crate) fn promotable(cat: &Catalog, first: &[Expr], q: &Expr) -> bool {
+    let known = |x: &Expr| first.iter().any(|f| f.same_as(x));
+    let whole = match q {
+        Expr::And(l) | Expr::Or(l) => l.iter().all(known),
+        _ => false,
+    };
+    whole || known(q) || {
+        let own = q.clone().transform(&mut |x| {
+            Ok(match x {
+                Expr::Outer(_, i, t) => Expr::Param(i, t),
+                x => x,
+            })
+        });
+        own.is_ok_and(|e| !leaks(cat, &e))
+    }
+}
+
+/// Add row-level security quals over `plan`, a level each: on a scan they go ahead of the quals already
 /// there (the statement's own), as a SELECT's do (security level 0 vs 1).
-pub fn add_security_filter(cat: &Catalog, plan: Plan, pred: Expr) -> Plan {
+pub fn add_security_filter(cat: &Catalog, plan: Plan, levels: Vec<Expr>) -> Plan {
     QUERY_RLS.with(|f| f.set(true));
+    let by_level = security_levels(&levels);
+    let secures = !by_level.is_empty();
+    let _levels = crate::scoped::set_ref(&LEVELS, by_level, "optimize::LEVELS");
+    let pred = Expr::And(levels);
     let _sq = crate::scoped::set(&SECURITY_QUALS, true, "optimize::SECURITY_QUALS");
     let _rls = crate::scoped::set(&RLS_ADDING, true, "optimize::RLS_ADDING");
     // (A policy that reads no column, `USING (is_member())`, is the target's scan's all
@@ -215,10 +276,14 @@ pub fn add_security_filter(cat: &Catalog, plan: Plan, pred: Expr) -> Plan {
         Some(p) => add_at_target(cat, plan, p),
         None => plan,
     };
-    match and_all(rest) {
+    let mut plan = match and_all(rest) {
         Some(p) => add_filter(cat, plan, p),
         None => plan,
+    };
+    if secures {
+        mark_secured(&mut plan);
     }
+    plan
 }
 
 /// Add `pred` over the first relation of join tree `plan`, a changed table's scan.
@@ -241,16 +306,23 @@ fn add_at_target(cat: &Catalog, plan: Plan, pred: Expr) -> Plan {
 pub fn add_view_security(cat: &Catalog, mut plan: Plan, secure: Vec<Expr>) -> Plan {
     for (i, f) in secure.into_iter().enumerate() {
         mark_statement_rls();
-        plan = if i == 0 { add_rls_filter(cat, plan, f) } else { add_filter(cat, plan, f) };
+        plan = if i == 0 { add_rls_filter(cat, plan, vec![f]) } else { add_filter(cat, plan, f) };
     }
     plan
 }
 
 /// Add a relation's row-level security quals over its scan (security level 0), where they
 /// are the first quals.
-pub fn add_rls_filter(cat: &Catalog, plan: Plan, pred: Expr) -> Plan {
+pub fn add_rls_filter(cat: &Catalog, plan: Plan, levels: Vec<Expr>) -> Plan {
+    let by_level = security_levels(&levels);
+    let secures = !by_level.is_empty();
+    let _levels = crate::scoped::set_ref(&LEVELS, by_level, "optimize::LEVELS");
     let _rls = crate::scoped::set(&RLS_ADDING, true, "optimize::RLS_ADDING");
-    add_filter(cat, plan, pred)
+    let mut plan = add_filter(cat, plan, Expr::And(levels));
+    if secures {
+        mark_secured(&mut plan);
+    }
+    plan
 }
 
 /// The pg_proc functions marked LEAKPROOF.
@@ -265,6 +337,19 @@ pub(crate) fn leakproof_procs() -> &'static std::collections::HashSet<u32> {
             })
             .collect()
     })
+}
+
+fn is_leakproof(cat: &Catalog, func: u32) -> bool {
+    leakproof_procs().contains(&func) || cat.functions.get(&func).is_some_and(|f| f.leakproof)
+}
+
+/// Whether the function `d` called with `args` is leakproof. (A made type's operator over a built-in's
+/// implementation (`LANGUAGE internal AS 'int8eq'`) is its own function, not leakproof.)
+pub(crate) fn leakproof_call(cat: &Catalog, d: &crate::sql::func::FuncDef, args: &[&Expr]) -> bool {
+    match args.iter().any(|a| matches!(a.ty(), DataType::Base(_))) {
+        true => cat.functions.get(&d.oid).is_some_and(|f| f.leakproof),
+        false => is_leakproof(cat, d.oid),
+    }
 }
 
 /// contain_leaked_vars: whether a qual could reveal the values of the columns it reads, to a
@@ -288,14 +373,8 @@ fn leaks_itself(cat: &Catalog, e: &Expr) -> bool {
         }
         any
     };
-    let proof = |oid: u32| leakproof_procs().contains(&oid) || cat.functions.get(&oid).is_some_and(|f| f.leakproof);
-    // (A made type's operator over a built-in's implementation (`LANGUAGE internal AS 'int8eq'`)
-    // is its own function, not leakproof.)
-    let calls = |d: &crate::sql::func::FuncDef, args: &[&Expr]| {
-        let made = args.iter().any(|a| matches!(a.ty(), DataType::Base(_)));
-        let proof = if made { cat.functions.get(&d.oid).is_some_and(|f| f.leakproof) } else { proof(d.oid) };
-        !proof && reads(args)
-    };
+    let proof = |oid: u32| is_leakproof(cat, oid);
+    let calls = |d: &crate::sql::func::FuncDef, args: &[&Expr]| !leakproof_call(cat, d, args) && reads(args);
     match e {
         // Values, and what only passes on or tests the ones it is given.
         Expr::Const(..) | Expr::Col(..) | Expr::Outer(..) | Expr::Param(..) | Expr::CaseTest(..) => false,
@@ -455,12 +534,15 @@ fn full_qual_cost(cat: &Catalog, e: &Expr) -> f64 {
     c
 }
 
-fn order_security_quals(cat: &Catalog, first: Vec<Expr>, rest: Vec<Expr>) -> Vec<Expr> {
+fn order_security_quals(cat: &Catalog, first: Vec<Expr>, rest: Vec<Expr>, lowest: Option<&Vec<Expr>>) -> Vec<Expr> {
     let cost = |e: &Expr| full_qual_cost(cat, e);
     let cheap_proof = |e: &Expr, c: f64| c < 10.0 && !leaks(cat, e);
     // (Of `first`, the quals at security level 0: row-level security's, and cheap leakproof
     // ones, which order_qual_clauses moves there.)
-    let rls_qual = |e: &Expr| LEVEL0_QUALS.with(|l| l.borrow().iter().any(|q| q.same_as(e)));
+    let rls_qual = |e: &Expr| match lowest {
+        Some(l) if !l.is_empty() => l.iter().any(|q| q.same_as(e)),
+        _ => LEVEL0_QUALS.with_borrow(|l| l.iter().any(|q| q.same_as(e))),
+    };
     // (Without row-level security quals there, the first level's are the quals there.)
     let any_rls = first.iter().any(rls_qual);
     let level0 = |e: &Expr, c: f64| !any_rls || cheap_proof(e, c) || rls_qual(e);
@@ -612,6 +694,13 @@ fn add_filter_as(cat: &Catalog, plan: Plan, pred: Expr, index: bool) -> Plan {
             let parts: Vec<Expr> = parts.into_iter().map(|p| same_collation_dropped(p, &s.table.columns)).collect();
             if RLS_ADDING.with(|f| f.get()) {
                 LEVEL0_QUALS.with(|l| l.borrow_mut().extend(parts.iter().cloned()));
+                // (In front of what a view it is written through put there: a level above now.)
+                LEVELS.with_borrow(|levels| {
+                    let low = |e: &&Expr| levels.first().into_iter().flatten().any(|f| same_collation_dropped((*f).clone(), &s.table.columns).same_as(e));
+                    let had = s.secured.take();
+                    let kept = had.iter().flat_map(|h| h.iter()).filter(|e| low(e) || !SECURITY_QUALS.get());
+                    s.secured = Some(Arc::new(kept.chain(parts.iter().filter(low)).cloned().collect()));
+                });
             }
             let mut all = Vec::new();
             if let Some(f) = s.filter.take() {
@@ -665,15 +754,26 @@ fn add_filter_as(cat: &Catalog, plan: Plan, pred: Expr, index: bool) -> Plan {
                 keyed.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
                 keyed.into_iter().map(|(_, _, e)| e).collect::<Vec<Expr>>()
             };
-            let parts = by_cost(parts);
+            let mut parts = by_cost(parts);
+            // (A policy's behind those of a lower level, whatever they cost.)
+            if RLS_ADDING.get() {
+                LEVELS.with_borrow(|levels| {
+                    let level = |e: &Expr| {
+                        let at = |l: &Vec<Expr>| l.iter().any(|f| same_collation_dropped(f.clone(), &s.table.columns).same_as(e));
+                        let k = levels.iter().position(at).unwrap_or(levels.len());
+                        if k > 0 && full_qual_cost(cat, e) < 10.0 && !leaks(cat, e) { 0 } else { k }
+                    };
+                    parts.sort_by_cached_key(level);
+                });
+            }
             // Row-level security quals added under the statement's own; else the new quals
             // after those there (row security), cheap leakproof ones among them.
             let all = if SECURITY_QUALS.with(|f| f.get()) {
-                order_security_quals(cat, parts, all)
+                order_security_quals(cat, parts, all, s.secured.as_deref())
             } else if all.is_empty() {
                 parts
             } else if rls {
-                order_security_quals(cat, all, parts)
+                order_security_quals(cat, all, parts, s.secured.as_deref())
             } else {
                 // (No security barrier: one level, all of them by cost.)
                 let mut merged = all;
@@ -4641,6 +4741,10 @@ fn choose_index(cat: &Catalog, s: &mut ScanPlan) {
     }
     let mut parts = Vec::new();
     conjuncts(f.clone(), &mut parts);
+    if let Some(first) = &s.secured {
+        s.index = None;
+        parts.retain(|q| promotable(cat, first, q));
+    }
     let mut best: Option<(i32, Arc<Index>, IndexBounds)> = None;
     for ix in index_columns(cat, &s.table) {
         if LEFT_OUT.with_borrow(|out| out.contains(&ix.oid)) {

@@ -2497,6 +2497,7 @@ impl Binder<'_, '_> {
                     phv_quals: Vec::new(),
                     phv_proj: false,
                     check_as: self.check_as,
+                    secured: None,
                     rti: self.next_rti(),
                     useful: Default::default(),
                     params: Default::default(),
@@ -2889,6 +2890,7 @@ impl Binder<'_, '_> {
                     phv_quals: Vec::new(),
                     phv_proj: false,
                     check_as: self.check_as,
+                    secured: None,
                     rti: self.next_rti(),
                     useful: Default::default(),
                     params: Default::default(),
@@ -2920,7 +2922,7 @@ impl Binder<'_, '_> {
         }
         let rls = self.as_target_role(view, |b| b.rls_enabled(t))?;
         self.rls_sys = trel.sys_col;
-        if rls && reads && let Some(q) = self.as_target_role(view, |b| b.rls_using(t, super::rls::SELECT))? {
+        if rls && reads && let Some(q) = self.as_target_role(view, |b| b.rls_using(t, super::rls::SELECT, None))? {
             // Rows the user can't see never match. (Ahead of a view's quals.)
             tp = super::optimize::add_security_filter(&self.cat, tp, q);
         }
@@ -3411,20 +3413,12 @@ impl Binder<'_, '_> {
             let reads = self.target_read;
             source = self.as_target_role(view.as_ref(), |b| {
                 use super::rls::{SELECT, UPDATE};
-                let Some(q) = b.rls_using(&t, UPDATE)? else { return Ok(source) };
-                let mut quals = vec![q];
-                // (list_append_unique: the same quals once.)
-                if reads
-                    && let Some(q) = b.rls_using(&t, SELECT)?
-                    && !quals.iter().any(|x| x.same_as(&q))
-                {
-                    quals.push(q);
-                }
+                let Some(levels) = b.rls_using(&t, UPDATE, reads.then_some(SELECT))? else { return Ok(source) };
                 b.rls_checks(&t, UPDATE, false, false, &mut rules.rls_checks)?;
                 if reads {
                     b.rls_checks(&t, SELECT, true, false, &mut rules.rls_checks)?;
                 }
-                Ok(super::optimize::add_security_filter(&b.cat, source, Expr::And(quals)))
+                Ok(super::optimize::add_security_filter(&b.cat, source, levels))
             })?;
             let mut members = Vec::new();
             let mut route = None;
@@ -3548,16 +3542,8 @@ impl Binder<'_, '_> {
             self.rls_sys = self.want_sys.then_some(t.columns.len() + 1);
             let reads = self.target_read;
             source = self.as_target_role(view.as_ref(), |b| {
-                let Some(q) = b.rls_using(&t, super::rls::DELETE)? else { return Ok(source) };
-                let mut quals = vec![q];
-                // (list_append_unique: the same quals once.)
-                if reads
-                    && let Some(q) = b.rls_using(&t, super::rls::SELECT)?
-                    && !quals.iter().any(|x| x.same_as(&q))
-                {
-                    quals.push(q);
-                }
-                Ok(super::optimize::add_security_filter(&b.cat, source, Expr::And(quals)))
+                let Some(levels) = b.rls_using(&t, super::rls::DELETE, reads.then_some(super::rls::SELECT))? else { return Ok(source) };
+                Ok(super::optimize::add_security_filter(&b.cat, source, levels))
             })?;
             let indexes = self.bound_indexes(&t)?;
             let triggers = self.bound_triggers(&t)?;
