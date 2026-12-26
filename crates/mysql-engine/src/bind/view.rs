@@ -251,7 +251,7 @@ impl Binder<'_> {
         let mut columns = Vec::with_capacity(list.len());
         for (i, name) in list.iter().zip(&v.columns) {
             let e = self.during("field list", Phase::Input, |b| b.expr(&i.ast))?;
-            let mut o = Output { name: name.clone(), ty: e.ty.clone(), nullable: e.nullable, source: None };
+            let mut o = Output { name: name.clone(), ty: e.ty.clone(), strength: e.strength, nullable: e.nullable, source: None };
             if let ast::ExprKind::Column(c) = &i.ast.kind {
                 o.source = self.source(c);
             }
@@ -311,7 +311,7 @@ impl Block {
                 Expr { nullable: e.nullable || t.optional, ..e.clone() }
             }
             None => {
-                typing::column(t.first_slot + c, t.columns[c].ty.clone(), t.columns[c].nullable || t.optional)
+                Expr { strength: t.columns[c].strength, ..typing::column(t.first_slot + c, t.columns[c].ty.clone(), t.columns[c].nullable || t.optional) }
             }
         }
     }

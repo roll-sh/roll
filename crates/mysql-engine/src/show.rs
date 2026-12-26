@@ -318,7 +318,7 @@ impl Session {
     /// A relation to look at: its name is locked only while it's read.
     async fn relation_named(&mut self, n: &Name) -> Result<Arc<Relation>> {
         if crate::info::is_system(&n.schema) {
-            return self.information(n).await.map(Arc::new);
+            return self.information(n, None).await.map(Arc::new);
         }
         if let Some(t) = self.temporary.get(n) {
             return Ok(t.clone());

@@ -184,6 +184,8 @@ pub struct Subquery {
 pub struct Output {
     pub name: String,
     pub ty: Type,
+    /// How much its collation weighs beside another's.
+    pub strength: Coercibility,
     pub nullable: bool,
     /// The table column it is, unchanged: its alias, its table, and its position there.
     pub source: Option<Source>,
@@ -424,16 +426,6 @@ impl Query {
     pub fn measure(&mut self) {
         self.depth = 1 + self.subqueries.iter().map(|s| s.query.depth).max().unwrap_or(0).max(self.root.depth());
     }
-
-    /// A subquery of it reads such a table as it goes: one read into a table of its own first doesn't
-    /// count.
-    pub fn reads_in_subquery(&self, its: &impl Fn(&Scan) -> bool) -> bool {
-        self.subqueries.iter().any(|s| s.query.reads(its))
-    }
-
-    pub fn reads(&self, its: &impl Fn(&Scan) -> bool) -> bool {
-        self.root.reads(its) || self.reads_in_subquery(its)
-    }
 }
 
 impl Node {
@@ -446,17 +438,6 @@ impl Node {
             | Op::Distinct { input, .. } | Op::Sort { input, .. } | Op::Limit { input, .. } => input.depth(),
             Op::NestedLoop { left, right, .. } | Op::HashJoin { left, right, .. } => left.depth().max(right.depth()),
             Op::Set { first, rest } => rest.iter().map(|(_, _, q)| q.depth).max().unwrap_or(0).max(first.depth),
-        }
-    }
-
-    fn reads(&self, its: &impl Fn(&Scan) -> bool) -> bool {
-        match &self.op {
-            Op::Scan(s) => its(s),
-            Op::One | Op::Nothing | Op::Rows { .. } | Op::JsonTable { .. } | Op::Derived { .. } | Op::Working { .. } | Op::Recursive { .. } => false,
-            Op::Filter { input, .. } | Op::Project { input, .. } | Op::Aggregate { input, .. } | Op::Window { input, .. }
-            | Op::Distinct { input, .. } | Op::Sort { input, .. } | Op::Limit { input, .. } => input.reads(its),
-            Op::NestedLoop { left, right, .. } | Op::HashJoin { left, right, .. } => left.reads(its) || right.reads(its),
-            Op::Set { first, rest } => first.reads(its) || rest.iter().any(|(_, _, q)| q.reads(its)),
         }
     }
 }

@@ -173,7 +173,7 @@ impl Binder<'_> {
                 for of in beside.chunk_by(|a, b| from(a.0) == from(b.0)) {
                     let n = of[0].0;
                     let columns = of.iter().map(|(n, o)| Column {
-                        name: n.name.name.clone(), ty: o.ty.clone(), nullable: o.nullable, source: o.source.clone(), hidden: true, joined: n.table.is_some(),
+                        name: n.name.name.clone(), ty: o.ty.clone(), strength: o.strength, nullable: o.nullable, source: o.source.clone(), hidden: true, joined: n.table.is_some(),
                     }).collect();
                     let alias = n.table.as_ref().map_or(BESIDE, |t| &t.name).to_string();
                     self.add(n.schema.as_ref().map(|s| s.name.clone()), alias, columns)?;
@@ -193,7 +193,7 @@ impl Binder<'_> {
         debug_assert!(b.width == width || b.width >= 2 * width);
         self.all_found()?;
         // (By another name it may be read: `(SELECT MAX(id) FROM t AS x)`.)
-        if b.subqueries.iter().any(|s| s.query.reads(&|scan| scan.table.id == table.id && scan.alias == table.name)) {
+        if self.reread.iter().any(|(id, alias)| *id == table.id && *alias == table.name) {
             return Err(reads_target(&table).into());
         }
         let reads_row = match &source {
@@ -364,9 +364,9 @@ impl Binder<'_> {
         let (root, mut tables) = bound?;
         self.all_found()?;
         // Only how many there are counts here: each slot is a column.
-        let column = Output { name: String::new(), ty: Type::new(mysql_types::Kind::Null), nullable: true, source: None };
+        let column = Output { name: String::new(), ty: Type::new(mysql_types::Kind::Null), strength: mysql_types::Coercibility::Ignorable, nullable: true, source: None };
         let query = Query::new(root, b.width, vec![column; b.width], b.subqueries.into());
-        if let Some(t) = tables.iter().find(|t| query.reads_in_subquery(&|scan| scan.table.id == t.table.id)) {
+        if let Some(t) = tables.iter().find(|t| self.reread.iter().any(|(id, _)| *id == t.table.id)) {
             return Err(reads_target(&t.table).into());
         }
         tables.iter_mut().filter_map(|t| t.check.as_mut()).for_each(|c| c.subqueries = query.subqueries.clone());
