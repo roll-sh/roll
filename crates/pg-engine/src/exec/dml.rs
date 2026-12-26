@@ -1770,24 +1770,32 @@ pub fn check_statement_rechecks(ctx: &ExecCtx) -> Result<()> {
 /// validate_index's insertion of row `dkey`'s entry in index `bix` (its key values `vals`),
 /// when the index lacks it (`Ddl::validate_index`): a row the build's snapshot didn't see,
 /// written by a transaction that began before the index was ready. A unique index checks
-/// the key as an insertion does (_bt_check_unique).
-pub(crate) fn validate_entry(t: &Table, bix: &BoundIndex, vals: &[Value], dkey: &[u8], ctx: &ExecCtx) -> Result<()> {
+/// the key as an insertion does (_bt_check_unique), and takes its lock, which stands for the
+/// entry until the commit: a writer adding the same key either sees it or is seen. Without
+/// `wait` (this transaction holds such locks, which a writer may be waiting for), whatever
+/// would have to be waited for is false: nothing is done, try again.
+pub(crate) fn validate_entry(t: &Table, bix: &BoundIndex, vals: &[Value], dkey: &[u8], wait: bool, ctx: &ExecCtx) -> Result<bool> {
     let k = index_entry_key(t, &bix.index, vals, dkey, &bix.colls);
     if ctx.txn.borrow().get(&k)?.is_some() {
-        return Ok(());
+        return Ok(true);
     }
+    let entering = Entering { token: None, row: None, key: Some(dkey), fresh: None };
+    let dirty = if wait { Dirty::Wait } else { Dirty::Partial };
     if bix.index.unique
         && (bix.index.nulls_not_distinct || !vals.iter().any(Value::is_null))
-        && let Some((_, other)) = index_conflict(t, bix, vals, Some(dkey), None, Dirty::Wait, false, ctx)?
+        && let Some((_, other)) = index_conflict(t, bix, vals, Some(dkey), Some(&entering), dirty, false, ctx)?
     {
         // (The row gave the value up since: a writer that maintains the index took it out.)
         if ctx.txn.borrow().changed_since_snapshot(&k)? {
-            return Ok(());
+            return Ok(true);
+        }
+        if !wait {
+            return Ok(false);
         }
         return Err(index_violation(t, bix, vals, other.as_deref(), ctx));
     }
     ctx.txn.borrow_mut().patch_entry(k, Some(dkey.to_vec()));
-    Ok(())
+    Ok(true)
 }
 
 /// Write a row's index entries.
@@ -1987,7 +1995,7 @@ pub fn spgist_vacuumed(table: u32, db: &crate::txn::Database) {
 /// aminsert for an index of a native access method (`ext::index_am`): whether `bix` is one.
 /// Its entries are the method's own; a deleted row's stay until VACUUM, as in PostgreSQL.
 /// (`update`: an UPDATE gave the row's key a new value: its older entries no longer hold it.)
-fn am_insert(t: &Table, bix: &BoundIndex, vals: Option<&[Value]>, dkey: &[u8], update: bool, ctx: &ExecCtx) -> Result<bool> {
+pub(crate) fn am_insert(t: &Table, bix: &BoundIndex, vals: Option<&[Value]>, dkey: &[u8], update: bool, ctx: &ExecCtx) -> Result<bool> {
     quad_insert_check(t, bix, vals, ctx)?;
     if crate::ext::index_am::builtin_method(&bix.index.method) {
         return Ok(false);

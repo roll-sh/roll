@@ -610,10 +610,16 @@ impl Ddl<'_, '_> {
         self.cat.put_index(Index { valid: false, not_ready: true, ..ix });
         self.next_phase(&relock)?;
         // (2) The build.
-        let (t, ix) = self.phase_objects(table, oid)?;
+        self.phase_objects(table, oid)?;
         let ic = super::SafeIc::mark(self, safe);
         super::idxprogress::report_phase(self, 1);
         self.ctx.txn.borrow_mut().wait_for_lockers(table, LockMode::Share)?;
+        drop(ic);
+        // (A snapshot taken before the wait doesn't see what they did: two rows with one value that
+        // aren't there any more, say.)
+        self.next_phase(&relock)?;
+        let (t, ix) = self.phase_objects(table, oid)?;
+        let ic = super::SafeIc::mark(self, safe);
         self.fold_index_predicate(&t, &ix)?;
         let built = self.build_concurrently(&t, &ix, &relock)?;
         drop(ic);

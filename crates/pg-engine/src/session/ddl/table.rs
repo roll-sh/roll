@@ -3767,11 +3767,16 @@ impl Ddl<'_, '_> {
     pub(super) fn validate_built(&mut self, table: u32, oid: u32, built: &BuiltAt, relock: &[(u32, i32)]) -> Result<()> {
         const ROWS: usize = 1 << 17;
         let (t, ix) = self.phase_objects(table, oid)?;
+        use crate::storage::keys::{index_prefix, prefix_end};
+        let store = self.ctx.sess.db.store.clone();
+        let since = |id: u32, ts: u64| store.keys_changed_since(&index_prefix(table, id), &prefix_end(&index_prefix(table, id)), ts);
         // (An index whose entries are the rows, or whose entries aren't stored, lacks none.)
-        if ix.id != 0 && self.as_owner(t.owner, |d| d.concurrent_bound(&t, &ix).map(|b| crate::exec::scan::stores_entries(&b)))? {
-            use crate::storage::keys::{index_prefix, prefix_end};
-            let store = self.ctx.sess.db.store.clone();
-            let since = |id: u32, ts: u64| store.keys_changed_since(&index_prefix(table, id), &prefix_end(&index_prefix(table, id)), ts);
+        if crate::ext::index_am::is_native(&self.cat, &ix.method) {
+            for part in since(0, built.read.ts)?.chunks(ROWS) {
+                let (t, ix) = self.phase_objects(table, oid)?;
+                self.validate_index(&t, &ix, Validate::Native(part), built.read.ts)?;
+            }
+        } else if ix.id != 0 && self.as_owner(t.owner, |d| d.concurrent_bound(&t, &ix).map(|b| crate::exec::scan::stores_entries(&b)))? {
             // The rows with a version committed after the build's snapshot, and the entries
             // committed after the build's: a writer that didn't maintain the index can have
             // changed a row after one that did.
@@ -3789,18 +3794,28 @@ impl Ddl<'_, '_> {
                 entries = of_changed;
             }
             let work = rows.chunks(ROWS).map(Validate::Built).chain(entries.chunks(ROWS).map(Validate::Since)).chain(rows.chunks(ROWS).map(Validate::Lacking));
-            let mut n = 0;
+            // (How many looked at in this transaction; whether it holds keys' locks; the rows whose
+            // keys others held.)
+            let (mut n, mut locks, mut busy) = (0, false, Vec::new());
             for w in work {
-                let k = match w {
-                    Validate::Built(k) | Validate::Since(k) | Validate::Lacking(k) => k.len(),
+                let (k, lacking) = match w {
+                    Validate::Lacking(k) => (k.len(), true),
+                    Validate::Built(k) | Validate::Since(k) | Validate::Native(k) => (k.len(), false),
                 };
-                if n > 0 && n + k > 3 * ROWS {
+                if n > 0 && n + k > 3 * ROWS || lacking && locks {
                     self.next_phase(relock)?;
                     n = 0;
                 }
                 n += k;
+                locks = lacking && ix.unique;
                 let (t, ix) = self.phase_objects(table, oid)?;
-                self.validate_index(&t, &ix, w, built.read.ts)?;
+                busy.extend(self.validate_index(&t, &ix, w, built.read.ts)?);
+            }
+            // (Each round waits for its first row's key, holding none.)
+            while !busy.is_empty() {
+                self.next_phase(relock)?;
+                let (t, ix) = self.phase_objects(table, oid)?;
+                busy = self.validate_index(&t, &ix, Validate::Lacking(&busy), built.read.ts)?;
             }
         }
         self.next_phase(relock)?;
@@ -3815,12 +3830,14 @@ impl Ddl<'_, '_> {
     }
 
     /// One step of `validate_built`; the build read the rows at `read`. As the table's owner, as the build is.
-    fn validate_index(&mut self, t: &Table, ix: &Index, w: Validate, read: u64) -> Result<()> {
+    /// The rows it couldn't see to without waiting.
+    fn validate_index(&mut self, t: &Table, ix: &Index, w: Validate, read: u64) -> Result<Vec<Vec<u8>>> {
         self.qualify_index(ix.oid)?;
         self.as_owner(t.owner, |d| d.validate_entries(t, ix, w, read))
     }
 
-    fn validate_entries(&mut self, t: &Table, ix: &Index, w: Validate, read: u64) -> Result<()> {
+    fn validate_entries(&mut self, t: &Table, ix: &Index, w: Validate, read: u64) -> Result<Vec<Vec<u8>>> {
+        let mut busy = Vec::new();
         let bix = self.concurrent_bound(t, ix)?;
         let values = |row: Option<bytes::Bytes>| match row {
             Some(b) => index_values(&bix, &crate::exec::scan::decode_table_row(t, &b)?, self),
@@ -3856,19 +3873,30 @@ impl Ddl<'_, '_> {
             }
             Validate::Lacking(rows) => {
                 crate::exec::pgstat::count_seqscan(self.ctx, t.oid);
-                for dkey in rows {
+                for (i, dkey) in rows.iter().enumerate() {
                     self.ctx.check()?;
                     let Some(row) = now(dkey)? else { continue };
                     crate::exec::pgstat::count_returned(self.ctx, t.oid, 1);
                     if let Some(vals) = values(Some(row))? {
-                        crate::exec::dml::validate_entry(t, &bix, &vals, dkey, self.ctx)?;
+                        if !crate::exec::dml::validate_entry(t, &bix, &vals, dkey, i == 0, self.ctx)? {
+                            busy.push(dkey.clone());
+                        }
                     }
+                }
+            }
+            // (Such a method's scan checks a row marked updated against its value, and returns it once:
+            // an entry more, of a writer that maintains the index, does no harm.)
+            Validate::Native(rows) => {
+                for dkey in rows {
+                    self.ctx.check()?;
+                    let Some(row) = now(dkey)? else { continue };
+                    crate::exec::dml::am_insert(t, &bix, values(Some(row))?.as_deref(), dkey, true, self.ctx)?;
                 }
             }
         }
         // (A snapshot older than these changes plans without the index.)
         self.ctx.txn.borrow_mut().note_index_built(ix.oid, true, false);
-        Ok(())
+        Ok(busy)
     }
 
     /// A concurrent build: `build_index`, the index made ready, and its transaction's commit.
@@ -11251,6 +11279,8 @@ enum Validate<'a> {
     Since(&'a [Vec<u8>]),
     /// The entries these rows should have.
     Lacking(&'a [Vec<u8>]),
+    /// These rows in an index of a native access method (pgvector's).
+    Native(&'a [Vec<u8>]),
 }
 
 /// The unique keys an index build has seen, each with the data key of the row that had it
