@@ -1764,6 +1764,7 @@ otherwise. The module docs give the client retry policy and exactly what is asse
 | path index: floor for side-branch bases, reset on non-fast-forward moves | `lander.rs::side_branch_base_is_merged_not_overwritten`, `lander.rs::ref_compare_and_swap` |
 | refs CAS, resolve by ref, prefix and git commit, `NotFound` | `lander.rs::ref_compare_and_swap`, `store.rs::blobs_diffs_compare_and_ancestry` |
 | blobs (git ids, size, missing), `Edit::Blob`, diff, unified diff, compare, ancestry (all parents and first-parent only) | `store.rs::blobs_diffs_compare_and_ancestry` |
+| a large generated file's diff: a shortest one (its hunks make the new text of the old one) in bounded time, none past 20,000 lines apart | `store.rs::a_diff_of_many_files_reads_them_together`, `code-store/src/far.rs` tests |
 | where two histories meet (`Store::meet`): a branch that merged main meets it at what it merged, either way round, an ancestor, a criss-cross, no shared history, past the branch's own limit and past the visit limit | `store.rs::where_histories_meet` |
 | exact renames pair as git does: the same name first, the same kind only (never a symlink with a file), never empty files | `code-control/src/reads.rs::tests::renames_pair_as_git_does` |
 | stats, `land_daily`, `land_rate`, `queue_depth`, global feed, concurrent refs | `store.rs::stats_feeds_and_concurrent_refs` |
