@@ -49917,3 +49917,15 @@ Half of the queries with a sub-select in the areas everyday, classes, constructs
 18.6 answers first; of the queries without a row 18 % go on to the engine now (rows too many show there), each that is an error on 18.6 too (`run.py`, EMPTY), the generators and their seeds unchanged. `random-queries/empties.py <18.6's port> <seconds an area> [0]` measures it: rows at all, sub-selects never run, and sub-selects whose value differs between the
 rows outside (one that is the same for all hides a value read from the wrong place). Rows at all / none run / differs, before and now: everyday 36 / 54 / 13 -> 76 / 19 / 28 %, classes 37 / 49 / 15 -> 74 / 33 / 30,
 constructs 44 / 50 / 19 -> 83 / 26 / 35, passed 38 / 53 / 12 -> 71 / 25 / 21.
+
+## A semi join's clause without a column of its level gates the query, not the last join (agent 373, cand/a373-1, 2026-12-26)
+
+`g, (SELECT count(*) FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.c < a.x) AND EXISTS (SELECT 1 FROM d WHERE g.c > g.b AND d.x <= a.x))` counted every row of `a` the NOT EXISTS lets by where `g.c > g.b` is false (since 3c265d2431,
+2026-10-22; found by the area `deep`, 1798321340/115). `gather_group` made such a clause the semi join's own with no items; one without items is checked at the group's last join, and an ANTI join there took it for its own condition: a false one
+keeps rows. distribute_qual_to_rels has ojscope NULL for a semi join: the clause is placed as an inner join's is, a gating qual of the top join domain, or, inside an outer join's nullable side, of the join it was written at; one over a
+single item goes to that item. IN and = ANY too. The plan has 18.6's `Result / One-Time Filter` above the join now, so nothing below runs where it is false.
+- Only values of a query further out were affected: a `$1`, a PL/pgSQL variable or now() came out right.
+- Left: a semi join of two items alone (no other join in the group) still checks such a clause per pair, where 18.6 gates it (same rows); EXISTS and NOT EXISTS whose WHERE names no column of the query they are in
+  (`b.c = g.b`) are made joins, where 18.6 has an InitPlan (convert_EXISTS_sublink_to_join wants a Var of the parent), and one that has the parent's columns only inside a sub-select of its own stays a SubPlan where 18.6 makes a join. Same rows.
+- Left, plan text (as before): inside an outer join's nullable side EXPLAIN shows a gating qual over an outer or anti join as that join's `Filter`, and no Materialize above it; it runs gated (`GateNode`).
+Golden `a373_semi_outer_value`.

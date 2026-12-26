@@ -1,0 +1,42 @@
+-- EXISTS, IN and = ANY whose condition reads only values of a query further out, beside a NOT EXISTS, outer joins and other semi joins.
+CREATE TABLE q (id int, c int, b int, n int);
+INSERT INTO q VALUES (1, 1, 5, 0), (2, 5, 1, 0), (3, NULL, 1, 0);
+CREATE TABLE a (x int, y int);
+INSERT INTO a VALUES (1, 1), (2, NULL), (7, 3);
+CREATE TABLE d (x int);
+INSERT INTO d VALUES (0), (1);
+CREATE TABLE b (c int);
+INSERT INTO b VALUES (7), (2);
+CREATE TABLE e (c int, z int);
+INSERT INTO e VALUES (1, 1), (7, 0), (8, 2);
+ANALYZE q, a, d, b, e;
+SELECT id, (SELECT count(*) FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.c < a.x) AND EXISTS (SELECT 1 FROM d WHERE q.c > q.b AND d.x <= a.x)) n FROM q ORDER BY 1;
+SELECT id, (SELECT count(*) FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.c < a.x) AND a.x IN (SELECT d.x FROM d WHERE q.c > q.b)) n FROM q ORDER BY 1;
+SELECT id, (SELECT count(*) FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.c < a.x) AND a.x > ANY (SELECT d.x FROM d WHERE q.c > q.b)) n FROM q ORDER BY 1;
+SELECT id, (SELECT count(*) FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.c < a.x) AND EXISTS (SELECT 1 FROM d WHERE q.c IS NULL AND d.x <= a.x)) n FROM q ORDER BY 1;
+SELECT id, (SELECT count(*) FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.c < a.x) AND NOT EXISTS (SELECT 1 FROM e WHERE e.c < a.x AND e.z > 1) AND EXISTS (SELECT 1 FROM d WHERE q.c > q.b AND d.x <= a.x)) n FROM q ORDER BY 1;
+SELECT id, (SELECT count(*) FROM a LEFT JOIN b ON b.c < a.x WHERE b.c IS NULL AND EXISTS (SELECT 1 FROM d WHERE q.c > q.b AND d.x <= a.x)) n FROM q ORDER BY 1;
+SELECT id, (SELECT count(*) || '/' || count(z.c) FROM a LEFT JOIN (SELECT b.c FROM b WHERE NOT EXISTS (SELECT 1 FROM e WHERE e.c > b.c + 5) AND EXISTS (SELECT 1 FROM d WHERE q.c > q.b AND d.x <= b.c)) z ON z.c >= a.x) n FROM q ORDER BY 1;
+SELECT id, (SELECT count(*) || '/' || count(z.c) FROM e FULL JOIN (SELECT b.c FROM b WHERE NOT EXISTS (SELECT 1 FROM e WHERE e.c > b.c + 5) AND EXISTS (SELECT 1 FROM d WHERE q.c > q.b AND d.x <= b.c)) z ON z.c = e.c) n FROM q ORDER BY 1;
+-- One relation's clause in the EXISTS, of its left side, and of the nullable side of a join there
+SELECT id, (SELECT count(*) FROM a LEFT JOIN e ON e.c = a.x WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.c < a.x) AND EXISTS (SELECT 1 FROM d WHERE coalesce(e.z, q.c) > q.b AND d.x <= a.x)) n FROM q ORDER BY 1;
+SELECT count(*), sum(a.x) FROM a JOIN e ON e.c >= a.x WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.c < a.x) AND EXISTS (SELECT 1 FROM d WHERE e.z > 1 AND d.x <= a.x);
+-- What it decides: rows changed, and a policy's rows
+BEGIN;
+UPDATE q SET n = 9 WHERE (SELECT count(*) FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.c < a.x) AND EXISTS (SELECT 1 FROM d WHERE q.c > q.b AND d.x <= a.x)) > 0 RETURNING id;
+MERGE INTO q USING (VALUES (1), (2), (3)) s(i) ON s.i = q.id WHEN MATCHED AND EXISTS (SELECT 1 FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.c < a.x) AND EXISTS (SELECT 1 FROM d WHERE q.c > q.b AND d.x <= a.x)) THEN DELETE WHEN MATCHED THEN UPDATE SET n = 5;
+SELECT id, n FROM q ORDER BY 1;
+ROLLBACK;
+CREATE ROLE a373_u;
+GRANT ALL ON q, a, b, d TO a373_u;
+ALTER TABLE q ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON q USING (EXISTS (SELECT 1 FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.c < a.x) AND EXISTS (SELECT 1 FROM d WHERE q.c > q.b AND d.x <= a.x)));
+SET ROLE a373_u;
+SELECT id FROM q ORDER BY 1;
+INSERT INTO q VALUES (4, 1, 5, 0);
+RESET ROLE;
+ALTER TABLE q DISABLE ROW LEVEL SECURITY;
+DROP OWNED BY a373_u;
+DROP ROLE a373_u;
+EXPLAIN (COSTS OFF) SELECT id, (SELECT count(*) FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.c < a.x) AND EXISTS (SELECT 1 FROM d WHERE q.c > q.b AND d.x <= a.x)) n FROM q;
+EXPLAIN (COSTS OFF) SELECT id, (SELECT count(*) FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.c >= a.x) AND EXISTS (SELECT 1 FROM d WHERE q.c > q.b AND d.x = a.x)) n FROM q;

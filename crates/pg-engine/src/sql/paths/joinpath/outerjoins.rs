@@ -645,8 +645,23 @@ pub(super) fn gather_group(p: &Plan, extra: &[Expr], limit: Limits) -> Option<Gr
             let cols = e.columns();
             items(e).count_ones() == 1 && (0..phvs.len()).any(|k| lateral[k] & !phv_at[k].1 != 0 && cols.contains(&phvs[k].0))
         };
+        // (Inside an outer join's nullable side, as for an inner join above.)
+        let nested = joins[ji + 1..]
+            .iter()
+            .any(|o| matches!(o.kind, JoinKind::Left | JoinKind::Anti) && j.scope != 0 && j.scope & !o.r == 0);
         for (k, e) in j.conds.iter().enumerate() {
             let it = items(e);
+            // distribute_qual_to_rels: ojscope is NULL for a semi join, so its clause of no column
+            // of this level, or of one item, is placed as an inner join's is. (Taken as the semi
+            // join's own it was checked at the group's last join: an anti join there kept the rows
+            // a false one should have dropped.)
+            if j.kind == JoinKind::Semi && it.count_ones() <= 1 && !own(e) {
+                let it = if it == 0 && (nested || !crate::sql::binder::optimize::pseudo_constant(e)) { j.scope } else { it };
+                let (req, nullable) = delay(it, &sjs[..below]);
+                clauses.push((e.clone(), false));
+                meta.push((None, req, nullable));
+                continue;
+            }
             if it & j.l != 0 || it == 0 || e.is_volatile() || own(e) {
                 // The join's own condition: checked exactly where it joins (a volatile
                 // one too: the binder kept it out of the nullable side).

@@ -8192,12 +8192,15 @@ impl Search<'_, '_, '_> {
                 // (So is a clause moved into a parameterized join from above it: one needing
                 // relations outside the join, RINFO_IS_PUSHED_DOWN.)
                 // (A semi join's clauses are all join clauses: IS_OUTER_JOIN is false for it,
-                // create_nestloop_plan.)
+                // create_nestloop_plan. But a pseudoconstant one gates the join,
+                // get_gating_quals.)
                 let post_join = |c: usize| {
                     let cl = &self.clauses[c];
                     self.general
                         && *jt != Jt::Inner
-                        && !(self.semi_classes() && matches!(jt, Jt::Semi | Jt::RightSemi))
+                        && !(self.semi_classes()
+                            && matches!(jt, Jt::Semi | Jt::RightSemi)
+                            && !(cl.sj.is_none() && crate::sql::binder::optimize::pseudo_gate(&cl.expr)))
                         && (cl.sj.is_none() || self.others_semi(*jt, cl) || (cl.req | cl.leaves) & !p.set != 0)
                 };
                 // (What a clause checked here reads is a column its side returns, not one dropped
