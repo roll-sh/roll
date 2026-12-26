@@ -88,11 +88,9 @@ pub trait Cluster: Send + Sync {
     fn commit_in(&self, txn: &mut crate::txn::Txn) -> Result<u64> {
         txn.commit_in()
     }
-    /// The other databases, opened, for what refers to roles there: (oid, name, database; None: it
-    /// can't be opened).
-    fn other_databases(&self, _current: u32) -> Vec<(u32, String, Option<Arc<Database>>)> {
-        Vec::new()
-    }
+    /// Show `look` each other database, for what in its catalog refers to roles: its oid and name, and the
+    /// database, there only during the call (None: its catalog can't be read).
+    fn other_databases(&self, _current: u32, _look: &mut dyn FnMut(u32, &str, Option<&Arc<Database>>)) {}
     /// The databases open now (sessions' locks and statistics are in them; a closed one
     /// has no sessions).
     fn opened_databases(&self) -> Vec<Arc<Database>> {

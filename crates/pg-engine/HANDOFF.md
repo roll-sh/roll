@@ -49441,7 +49441,8 @@ where one is in the way it waits in that database holding it in no other, so who
 himself, ahead of the waiting one, as in 18.6's one queue (after 2 rounds it keeps what it has). A database opened
 meanwhile gets it before anyone connects; a prepared transaction's are held again after a restart. A
 deadlock through several databases' locks is looked for at deadlock_timeout, over all their tables at once.
-A database that can't be opened may have objects of the role: DROP ROLE fails (55000) and says which.
+A database whose catalog can't be read may have objects of the role: DROP ROLE fails (55000) and says which. One whose default
+collation doesn't open (ICU rules) has a catalog all the same: it is read from its store alone (`Engine::other_databases`).
 GRANT role TO takes the role's own lock (one at a time), and refuses a role dropped meanwhile, where 18.6
 leaves a membership of no role. Collations count as owned objects (they weren't in pg_shdepend).
 Different from 18.6 on purpose: a right taken away while DROP ROLE or GRANT of a role waits counts (18.6 asked before the wait

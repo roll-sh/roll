@@ -334,6 +334,12 @@ impl Drop for Opening<'_> {
     }
 }
 
+/// What `Engine::claim_open` found.
+enum Claim<'a> {
+    Open(Arc<Database>),
+    Mine(Opening<'a>),
+}
+
 /// A test's hold on one point of the engine ("open <database>": where a database's open
 /// starts; "shared catalog commit": a commit of the cluster-wide catalogs, `shared_lock`
 /// just taken; "relation lock <name> <mode>": a DDL command about to lock a relation in
@@ -919,20 +925,14 @@ impl Engine {
         }
     }
 
-    /// The open database for `entry`, opening (and on first use bootstrapping) it; once its
-    /// store has finished closing, if it is closing. The open itself (its files read, its
-    /// WAL replayed, its prepared transactions recovered) runs outside the lock, the
-    /// database marked as being opened: a connection to it waits for that one open, and a
-    /// connection to any other database doesn't. (PostgreSQL's backends start in their own
-    /// database, never waiting for another's. The lock held through the open made every
-    /// connection to the server wait for one database's recovery.)
-    fn open_db(&self, entry: &DbEntry) -> Result<Arc<Database>> {
+    /// Database `entry`, if it is open; else this thread's turn to open it.
+    fn claim_open(&self, entry: &DbEntry) -> Result<Claim<'_>> {
         {
             let mut open = self.open.lock();
             loop {
                 if let Some(db) = open.dbs.get(&entry.oid) {
                     if !db.store.fenced() {
-                        return Ok(db.clone());
+                        return Ok(Claim::Open(db.clone()));
                     }
                     // A fenced store must be replayed, even with idle closing
                     // disabled. Don't displace a session still winding down.
@@ -965,7 +965,21 @@ impl Engine {
             }
             open.opening.insert(entry.oid, None);
         }
-        let _opening = Opening { engine: self, oid: entry.oid };
+        Ok(Claim::Mine(Opening { engine: self, oid: entry.oid }))
+    }
+
+    /// The open database for `entry`, opening (and on first use bootstrapping) it; once its
+    /// store has finished closing, if it is closing. The open itself (its files read, its
+    /// WAL replayed, its prepared transactions recovered) runs outside the lock, the
+    /// database marked as being opened: a connection to it waits for that one open, and a
+    /// connection to any other database doesn't. (PostgreSQL's backends start in their own
+    /// database, never waiting for another's. The lock held through the open made every
+    /// connection to the server wait for one database's recovery.)
+    fn open_db(&self, entry: &DbEntry) -> Result<Arc<Database>> {
+        let _opening = match self.claim_open(entry)? {
+            Claim::Open(db) => return Ok(db),
+            Claim::Mine(o) => o,
+        };
         let db = self.open_closed(entry)?;
         self.settle_shared(&db)?;
         info!(database = %entry.name, "opened database");
@@ -1238,6 +1252,61 @@ impl Engine {
     /// `open_db`'s open of a database nobody has open (`OpenDbs::opening` says this thread
     /// opens it), without the open-databases lock.
     fn open_closed(&self, entry: &DbEntry) -> Result<Arc<Database>> {
+        // CheckMyDatabase: its default collation must open (ICU rules may not).
+        let locale = DbDefault::open(entry.locale()).map_err(Error::fatal)?;
+        let db = self.open_store(entry)?;
+        db.set_locale(Arc::new(locale));
+        db.set_oids(self.oids.clone());
+        db.set_xids(self.xids.clone());
+        db.set_twophase(self.twophase.clone());
+        // (Its counters go on from its last close's; from here `db_stats` reads them from
+        // the database being opened.)
+        {
+            let mut open = self.open.lock();
+            if let Some(kept) = open.kept.remove(&entry.oid) {
+                *db.pgstat.lock() = kept;
+            }
+            open.opening.insert(entry.oid, Some(db.clone()));
+        }
+        {
+            let mut s = db.pgstat.lock();
+            s.fixed = self.stats.clone();
+            s.av = Some(crate::autovacuum::Hook::new(&self.autovacuum, entry.oid));
+        }
+        db.set_repl(self.repl.clone());
+        self.repl.attach(&db);
+        // After a crash, unlogged relations come back empty (before prepared transactions
+        // take their locks again).
+        let mut reset = Vec::new();
+        // Opening serializes retries. Keep the marker until prepared
+        // recovery has also filtered its writes to the reset relations.
+        if self.unlogged_reset.lock().contains(&entry.oid) {
+            reset = db.reset_unlogged()?;
+            if !reset.is_empty() {
+                info!(database = %entry.name, relations = reset.len(), "reset unlogged relations");
+            }
+        }
+        // Its prepared transactions, with their locks, before any session can see it (less
+        // their writes to the relations just reset).
+        if db.recover_prepared(&reset)? == 0 {
+            let mut r = self.registry.lock();
+            if r.prepared_dbs.remove(&entry.oid) {
+                let _ = self.save(&r);
+            }
+        }
+        self.unlogged_reset.lock().remove(&entry.oid);
+        // (The change stream's floors hold back for the prepared ones' ids, running now.)
+        self.repl.opened(&db);
+        // The models its last clean close kept (valid until the next one; dropped now if
+        // there was none).
+        crate::exec::sizing::kept::open(&db, &reset)?;
+        crate::exec::sizing::kept::build_in_background(db.clone());
+        Ok(db)
+    }
+
+    /// The first of it: the database's store and its catalog. Enough to read that, and for a database whose
+    /// default collation doesn't open all there is.
+    fn open_store(&self, entry: &DbEntry) -> Result<Arc<Database>> {
         hold_at(|| format!("open {}", entry.name));
         let store = Store::open(&self.db_dir(entry.oid), self.store_options(entry.oid))?;
         // Commits without session settings use the server's command line
@@ -1288,54 +1357,6 @@ impl Engine {
                 warn!(error = %e, "could not signal sessions after a storage failure");
             }
         }));
-        // CheckMyDatabase: its default collation must open (ICU rules may not).
-        let locale = DbDefault::open(entry.locale()).map_err(Error::fatal)?;
-        db.set_locale(Arc::new(locale));
-        db.set_oids(self.oids.clone());
-        db.set_xids(self.xids.clone());
-        db.set_twophase(self.twophase.clone());
-        // (Its counters go on from its last close's; from here `db_stats` reads them from
-        // the database being opened.)
-        {
-            let mut open = self.open.lock();
-            if let Some(kept) = open.kept.remove(&entry.oid) {
-                *db.pgstat.lock() = kept;
-            }
-            open.opening.insert(entry.oid, Some(db.clone()));
-        }
-        {
-            let mut s = db.pgstat.lock();
-            s.fixed = self.stats.clone();
-            s.av = Some(crate::autovacuum::Hook::new(&self.autovacuum, entry.oid));
-        }
-        db.set_repl(self.repl.clone());
-        self.repl.attach(&db);
-        // After a crash, unlogged relations come back empty (before prepared transactions
-        // take their locks again).
-        let mut reset = Vec::new();
-        // Opening serializes retries. Keep the marker until prepared
-        // recovery has also filtered its writes to the reset relations.
-        if self.unlogged_reset.lock().contains(&entry.oid) {
-            reset = db.reset_unlogged()?;
-            if !reset.is_empty() {
-                info!(database = %entry.name, relations = reset.len(), "reset unlogged relations");
-            }
-        }
-        // Its prepared transactions, with their locks, before any session can see it (less
-        // their writes to the relations just reset).
-        if db.recover_prepared(&reset)? == 0 {
-            let mut r = self.registry.lock();
-            if r.prepared_dbs.remove(&entry.oid) {
-                let _ = self.save(&r);
-            }
-        }
-        self.unlogged_reset.lock().remove(&entry.oid);
-        // (The change stream's floors hold back for the prepared ones' ids, running now.)
-        self.repl.opened(&db);
-        // The models its last clean close kept (valid until the next one; dropped now if
-        // there was none).
-        crate::exec::sizing::kept::open(&db, &reset)?;
-        crate::exec::sizing::kept::build_in_background(db.clone());
         Ok(db)
     }
 
@@ -3285,33 +3306,36 @@ impl Cluster for Engine {
         db.map(|db| crate::exec::pgstat::db_entry(&db))
     }
 
-    fn other_databases(&self, current: u32) -> Vec<(u32, String, Option<Arc<Database>>)> {
+    fn other_databases(&self, current: u32, look: &mut dyn FnMut(u32, &str, Option<&Arc<Database>>)) {
         let entries = self.registry.lock().databases.clone();
-        let mut out = Vec::new();
         // (Not one that a DROP DATABASE didn't finish.)
         for mut e in entries.into_iter().filter(|e| e.oid != current && !e.options().is_invalid()) {
-            let db = loop {
+            loop {
                 let err = match self.open_db(&e) {
-                    Ok(db) => break Some(db),
+                    Ok(db) => break look(e.oid, &e.name, Some(&db)),
                     Err(err) => err,
                 };
+                // (Nobody can connect to one whose default collation doesn't open, but its catalog can be read.
+                // Open to nobody else, and closed after the look.)
+                match self.claim_open(&e) {
+                    Ok(Claim::Open(db)) => break look(e.oid, &e.name, Some(&db)),
+                    Ok(Claim::Mine(_opening)) => {
+                        if let Ok(db) = self.open_store(&e) {
+                            break look(e.oid, &e.name, Some(&db));
+                        }
+                    }
+                    Err(_) => {}
+                }
                 // (Dropped since the list was read, or being dropped: it has nothing. Renamed: again.)
                 match self.registry.lock().databases.iter().find(|d| d.oid == e.oid && !d.options().is_invalid()) {
                     Some(now) if now.name != e.name => e = now.clone(),
                     Some(_) => {
                         warn!(database = %e.name, error = %err, "opening database failed");
-                        break None;
+                        break look(e.oid, &e.name, None);
                     }
-                    None => {
-                        e.oid = 0;
-                        break None;
-                    }
+                    None => break,
                 }
-            };
-            if e.oid != 0 {
-                out.push((e.oid, e.name, db));
             }
         }
-        out
     }
 }

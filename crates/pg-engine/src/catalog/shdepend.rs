@@ -359,10 +359,10 @@ pub fn databases(sess: &crate::session::state::SessionState, cat: &super::Catalo
 }
 
 /// The pg_shdepend rows of every other database's own objects: (oid, name, rows; None: the
-/// database can't be opened).
+/// database's catalog can't be read).
 #[allow(clippy::type_complexity)]
 pub fn remote(sess: &crate::session::state::SessionState) -> Vec<(u32, String, Option<Vec<ShDep>>)> {
-    let rows = |db: std::sync::Arc<crate::txn::Database>| {
+    let rows = |db: &std::sync::Arc<crate::txn::Database>| {
         let txn = db.begin(
             crate::txn::Isolation::ReadCommitted,
             true,
@@ -372,8 +372,9 @@ pub fn remote(sess: &crate::session::state::SessionState) -> Vec<(u32, String, O
         let los: Vec<(u32, u32, Option<&super::acl::Acl>)> = los.iter().map(|(o, m)| (*o, m.owner, m.acl.as_ref())).collect();
         txn.catalog().shdepends(&[], &los).into_iter().filter(|d| d.local).collect()
     };
-    let me = sess.database_oid();
-    sess.cluster.other_databases(me).into_iter().map(|(oid, name, db)| (oid, name, db.map(rows))).collect()
+    let mut out = Vec::new();
+    sess.cluster.other_databases(sess.database_oid(), &mut |oid, name, db| out.push((oid, name.to_string(), db.map(rows))));
+    out
 }
 
 /// shared_dependency_comparator: object oid, then class, subid (unsigned) and deptype.
