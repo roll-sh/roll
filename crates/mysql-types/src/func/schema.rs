@@ -2,11 +2,11 @@
 //! manual says MySQL follows. References go to places in the schema itself and nowhere else.
 
 use super::json::{doc, json_type};
+use super::regexp::{TOO_LONG, states};
 use super::string::small_int;
 use super::{Call, Def, def};
 use crate::env::Env;
 use crate::error::{Error, Result};
-use super::regexp::{TOO_LONG, states};
 use crate::json::{Doc, Json, Number};
 use crate::value::Value;
 use regex::{Regex, RegexBuilder};

@@ -2,8 +2,8 @@
 
 use crate::charset::Charset;
 use crate::error::{Error, Result};
-use crate::work::{Held, Work};
 use crate::unicode::{BYTES, CaseVersion, Elements, Uca, Version, general};
+use crate::work::{Held, Work};
 use std::cmp::Ordering;
 use std::fmt;
 use std::hash::{BuildHasher, Hash, Hasher, RandomState};
