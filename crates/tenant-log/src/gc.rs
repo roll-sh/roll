@@ -508,9 +508,9 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<Collecte
     // Keys whose time is over, by whose they are: only it and its branches can need them.
     let mut manifests = Manifests { objects, read: HashMap::new(), needs: HashMap::new(), held };
     // Those of the last pass once more: it may not have got to them.
-    let again = std::mem::take(&mut book.doomed);
+    let repeated = std::mem::take(&mut book.doomed);
     let mut due: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for k in &again {
+    for k in &repeated {
         if let Some((id, ..)) = parse_key(k) {
             due.entry(id.into()).or_default().push(k.clone());
         }
@@ -654,7 +654,7 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<Collecte
     let held: Vec<String> = held.tenants.iter().chain(&held.logs).map(|(of, why)| format!("{of}: {why}")).take(100).collect();
 
     // First what is known, then what follows from it.
-    book.doomed = doomed.keys.difference(&again).cloned().collect();
+    book.doomed = doomed.keys.difference(&repeated).cloned().collect();
     let gone = book.doomed.len() as u64 + doomed.logs.values().map(|(s, i)| s.len() + i.len()).sum::<u64>() + removed.len() as u64;
     let next_ms = book.next(now, quarantine);
     if book != before && objects.put_if(BOOK, segment::pack_json(&book)?, version.as_ref()).await?.is_none() {
