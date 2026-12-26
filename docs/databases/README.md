@@ -120,18 +120,19 @@ node. The account's plan gives it a quarter of the owner's column (`free`), half
 than one database may have. A database that no account pays for, such as the operator's, is its own owner.
 
 **The first two rows are for a large node; rolld sizes them by its memory** (`rolld/src/databases.rs`, `Room`): both
-products together may hold about a quarter of it, whatever clients ask.
+products together may hold about a third of it, whatever clients ask.
 
-| Memory of the node | Bytes for clients: node, owner, database | Workers: node, owner | Each cache (pages, blocks, unflushed commits) |
-| --- | --- | --- | --- |
-| 4 GB (the fleet's `t4g.medium`, `c7g.large`) | 316, 158, 128 MB | 59, 14 | 79 MB |
-| 8 GB | 666, 333, 166 MB | 125, 31 | 166 MB |
-| 16 GB | 1,024, 512, 256 MB | 250, 62 | 256 MB |
+| Memory of the node | Bytes for clients: node, owner, database | Workers: node, owner | Each cache (pages, blocks, unflushed commits) | roll mysql's sorts |
+| --- | --- | --- | --- | --- |
+| 4 GB (the fleet's `t4g.medium`, `c7g.large`) | 316, 158, 128 MB | 59, 14 | 79 MB | 237 MB |
+| 8 GB | 666, 333, 166 MB | 125, 31 | 166 MB | 500 MB |
+| 16 GB | 1,024, 512, 256 MB | 250, 62 | 256 MB | 1,000 MB |
 
 A worker counts as 8 MB there, what one of a small database takes; it may take up to its `Limits`. If all that is on a
-4 GB node is in use at once, that is 1 GB beside the other products': before roll sqlite and roll mysql are turned on
+4 GB node is in use at once, that is 1.3 GB beside the other products': before roll sqlite and roll mysql are turned on
 for the fleet, its nodes should have 8 GB. The disk caches are 2 GB each (`ROLL_SQLITE_CACHE_MB`, `ROLL_MYSQL_CACHE_MB`)
-of a node's 30 GB.
+of a node's 30 GB; `ROLL_MYSQL_SCRATCH_MB` (4 GB) bounds large transactions, the same again sorts and temporary
+results, and half of it cursors.
 
 **Before a token is known**: rolld's own port of roll sqlite takes 64 connections from one network (an IPv4 address, an
 IPv6 /64) that haven't shown one, and waits 30 seconds for a request's headers. The edge has the same wait for headers

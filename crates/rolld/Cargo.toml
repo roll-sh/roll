@@ -42,6 +42,7 @@ mimalloc.workspace = true
 mq-amqp.workspace = true
 kv-store = { path = "../kv-store" }
 mysql-control = { path = "../mysql-control" }
+mysql-engine = { path = "../mysql-engine" }
 mysql-server = { path = "../mysql-server" }
 mysql_async.workspace = true
 hickory-resolver.workspace = true

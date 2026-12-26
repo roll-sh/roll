@@ -20,7 +20,7 @@ async fn node_with(options: kv_store::StoreOptions) -> (Arc<Node<Mysql>>, Arc<Lo
     for db in ["mysql/my-1", "mysql/my-2"] {
         store.create(db, Duration::from_secs(3600)).await.unwrap();
     }
-    let node = Node::new(quick(), Arc::new(Users::default()), Mysql { store });
+    let node = Node::new(quick(), Arc::new(Users::default()), Mysql { store, work: mysql_engine::Work::new(Default::default()) });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(node.clone().serve_listener(listener, None));
