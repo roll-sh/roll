@@ -111,10 +111,16 @@ impl Session {
                 nullable(&mut columns, &["Value"]);
                 self.filtered(&columns, rows, filter.as_ref(), more, sink).await
             }
-            Show::Status { filter, .. } => {
-                let rows = self.status_values().into_iter().map(|(n, v)| vec![text(n), text(&v)]).collect();
+            Show::Status { filter, scope } => {
+                let rows = self.status_values(*scope == Some(ast::Scope::Global)).into_iter().map(|(n, v)| vec![text(&n), text(&v)]).collect();
                 let mut columns = [text_column("Variable_name", 64), text_column("Value", 1024)];
                 nullable(&mut columns, &["Value"]);
+                columns[0].flags.set(crate::api::ColumnFlags::NO_DEFAULT_VALUE, true);
+                for c in &mut columns {
+                    // It is a query of that table.
+                    (c.schema, c.table, c.decimals) = ("performance_schema".into(), if *scope == Some(ast::Scope::Global) { "global_status" } else { "session_status" }.into(), 0);
+                    (c.org_table, c.org_name) = (c.table.clone(), c.name.clone());
+                }
                 self.filtered(&columns, rows, filter.as_ref(), more, sink).await
             }
             Show::Warnings(limit) | Show::Errors(limit) => {
@@ -194,13 +200,14 @@ impl Session {
                 let sql = format!("GRANT {what} ON *.* TO {}@`%`", quoted(&self.login().user));
                 self.table(&[text_column(&format!("Grants for {user}"), 1024)], vec![vec![text(&sql)]], more, sink).await
             }
-            Show::ProcessList { .. } => {
-                let database = self.database().map_or(Value::Null, text);
-                let row = vec![Value::UInt(self.login().connection_id as u64), text(&self.login().user), text(&self.login().host), database, text("Query"), Value::UInt(0), text("init"), text("SHOW PROCESSLIST")];
+            Show::ProcessList { full } => {
+                self.me.state("init");
+                let rows = crate::info::process_rows(&self.engine.processes.seen_by(&self.login), if *full { usize::MAX } else { 100 });
+                self.warnings.push(Level::Warning, 1287, crate::info::OLD_PROCESSLIST);
                 let mut columns = [("Id", 0), ("User", 32), ("Host", 261), ("db", 64), ("Command", 16), ("Time", 0), ("State", 64), ("Info", 1024)]
                     .map(|(n, w)| if w == 0 { int_column(n) } else { text_column(n, w) });
                 nullable(&mut columns, &["db", "State", "Info"]);
-                self.table(&columns, vec![row], more, sink).await
+                self.table(&columns, rows, more, sink).await
             }
             // Nothing of these can be made here yet: a list of none is right.
             Show::Triggers { schema, .. } => {
@@ -216,18 +223,6 @@ impl Session {
             }
             _ => Err(Error::unsupported("this SHOW")),
         }
-    }
-
-    /// SHOW STATUS: what there is to say of a server that shares its node.
-    pub(crate) fn status_values(&self) -> Vec<(&'static str, String)> {
-        vec![
-            ("Threads_connected", self.engine.connections().to_string()),
-            ("Threads_running", "1".into()),
-            ("Max_used_connections", self.engine.connections().to_string()),
-            ("Uptime", self.engine.uptime().to_string()),
-            ("Ssl_cipher", String::new()),
-            ("Ssl_version", String::new()),
-        ]
     }
 
     pub(crate) async fn describe_table(&mut self, table: &ast::ObjectName, column: Option<&DescribeColumn>, more: bool, sink: &mut dyn Sink) -> Result<()> {

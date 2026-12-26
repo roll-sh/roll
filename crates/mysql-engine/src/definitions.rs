@@ -3,6 +3,7 @@
 //! Names are locked before anything is looked at, in their order, so that two statements never
 //! wait for each other.
 
+use crate::walk::deep;
 use crate::api::Done;
 use crate::catalog::{IndexKind, Relation, Schema, Table, View};
 use crate::alter::{self, Altered};
@@ -31,7 +32,7 @@ impl Session {
             S::AlterDatabase { name, options } => self.alter_schema(name.as_ref(), options).await?,
             S::DropDatabase { if_exists, name } => self.drop_schema(&name.name, *if_exists).await?,
             S::CreateTable(c) => {
-                let rows = self.create_table(c).await?;
+                let rows = deep(self.create_table(c)).await?;
                 let info = if c.query.is_some() { format!("Records: {rows}  Duplicates: 0  Warnings: {}", self.warnings.count) } else { String::new() };
                 return Ok(Done { affected_rows: rows, info, ..self.done(more) });
             }
@@ -51,7 +52,7 @@ impl Session {
             S::CreateView(v) => self.create_view(v, false).await?,
             S::AlterView(v) => self.create_view(v, true).await?,
             S::AlterTable(a) => {
-                let copied = self.alter_table(a).await?;
+                let copied = deep(self.alter_table(a)).await?;
                 let info = format!("Records: {copied}  Duplicates: 0  Warnings: {}", self.warnings.count);
                 return Ok(Done { affected_rows: copied, info, ..self.done(more) });
             }
@@ -205,6 +206,7 @@ impl Session {
         c.commit().await?;
         if self.database.as_deref() == Some(name) {
             self.database = None;
+            self.me.database(None);
         }
         Ok(relations.len() as u64)
     }

@@ -452,7 +452,8 @@ impl Binder<'_> {
                     return Err(Error::new(1582, format!("Incorrect parameter count in the call to native function '{}'", name.name.name)).into());
                 }
                 self.varying += 1;
-                return Ok(typing::of(ExprKind::UserLock(call, args), typing::int_type(1), true));
+                let nullable = call.nullable(args.first().is_some_and(|a| a.nullable));
+                return Ok(typing::of(ExprKind::UserLock(call, args), call.ty(), nullable));
             }
             if let Some(found) = self.types.builtin(&name.name.name, args)? {
                 if let ExprKind::Call { function, .. } = &found.kind {

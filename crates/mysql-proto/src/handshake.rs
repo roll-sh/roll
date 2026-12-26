@@ -56,7 +56,26 @@ pub struct Login {
     pub auth: Vec<u8>,
     pub database: Option<String>,
     pub plugin: String,
+    /// What it says of itself, in its order: at most [`MAX_ATTRIBUTES`] bytes of it.
+    pub attributes: Vec<(String, String)>,
     pub zstd_level: u8,
+}
+
+/// As much of a client's attributes as MySQL keeps (`performance_schema_session_connect_attrs_size`).
+const MAX_ATTRIBUTES: usize = 512;
+
+/// Names and values, each with its length. What doesn't fit or isn't well formed is left out: no
+/// login fails for it.
+fn attributes(bytes: &[u8]) -> Vec<(String, String)> {
+    let (mut c, mut out, mut size) = (Cursor(bytes), Vec::new(), 0);
+    while let (Ok(name), Ok(value)) = (c.lenenc_bytes(), c.lenenc_bytes()) {
+        size += name.len() + value.len();
+        if size > MAX_ATTRIBUTES {
+            break;
+        }
+        out.push((text(name), text(value)));
+    }
+    out
 }
 
 fn text(s: &[u8]) -> String {
@@ -98,11 +117,9 @@ impl Answer {
         // From here on clients differ in what they leave off the end.
         let database = if capabilities & cap::CONNECT_WITH_DB != 0 && !c.is_empty() { some(c.nul()?) } else { None };
         let plugin = if c.is_empty() { String::new() } else { text(c.nul().unwrap_or_else(|_| c.rest())) };
-        if capabilities & cap::CONNECT_ATTRS != 0 && !c.is_empty() {
-            c.lenenc_bytes()?;
-        }
+        let attributes = if capabilities & cap::CONNECT_ATTRS != 0 && !c.is_empty() { attributes(c.lenenc_bytes()?) } else { Vec::new() };
         let zstd_level = if capabilities & cap::ZSTD != 0 { c.u8().unwrap_or(3) } else { 0 };
-        Ok(Answer::Login(Login { capabilities, max_packet, charset, user, auth, database, plugin, zstd_level }))
+        Ok(Answer::Login(Login { capabilities, max_packet, charset, user, auth, database, plugin, attributes, zstd_level }))
     }
 }
 
@@ -115,18 +132,21 @@ pub struct ChangeUser {
     pub database: Option<String>,
     /// Absent: as it was.
     pub charset: Option<u16>,
+    pub attributes: Vec<(String, String)>,
 }
 
 impl ChangeUser {
     /// The body after the command's byte.
-    pub fn decode(body: &[u8]) -> Result<ChangeUser, Malformed> {
+    pub fn decode(body: &[u8], capabilities: u32) -> Result<ChangeUser, Malformed> {
         let mut c = Cursor(body);
         let user = text(c.nul()?);
         let n = c.u8()?;
         c.take(n as usize)?;
         let database = some(c.nul()?);
         let charset = if c.is_empty() { None } else { Some(c.u16()?) };
-        Ok(ChangeUser { user, database, charset })
+        let _plugin = c.nul();
+        let attributes = if capabilities & cap::CONNECT_ATTRS != 0 { c.lenenc_bytes().map(attributes).unwrap_or_default() } else { Vec::new() };
+        Ok(ChangeUser { user, database, charset, attributes })
     }
 }
 
@@ -166,6 +186,7 @@ mod tests {
         let Ok(Answer::Login(got)) = Answer::decode(&packet, cap::SERVER) else { panic!() };
         assert_eq!((got.user.as_str(), &got.auth[..], got.database.as_deref(), got.plugin.as_str(), got.zstd_level, got.charset), ("app.my-1", &b"abc"[..], Some("shop"), auth::CACHING_SHA2, 9, 255));
         assert_eq!(got.capabilities, caps);
+        assert_eq!(got.attributes, [("_os".to_string(), "Linux".to_string())]);
         for cut in 0..packet.len() {
             let _ = Answer::decode(&packet[..cut], cap::SERVER);
         }
@@ -184,10 +205,22 @@ mod tests {
 
     #[test]
     fn a_change_of_user_may_leave_the_charset_out() {
-        let full = ChangeUser::decode(b"sh\0\x02xxw\0\xff\0caching_sha2_password\0\0").unwrap();
-        assert_eq!(full, ChangeUser { user: "sh".into(), database: Some("w".into()), charset: Some(255) });
-        assert_eq!(ChangeUser::decode(b"root\0\0\0").unwrap(), ChangeUser { user: "root".into(), database: None, charset: None });
-        assert_eq!(ChangeUser::decode(b"root\0"), Err(Malformed));
-        assert_eq!(ChangeUser::decode(b"root\0\xffab"), Err(Malformed));
+        let decode = |b: &[u8]| ChangeUser::decode(b, cap::CONNECT_ATTRS);
+        let full = decode(b"sh\0\x02xxw\0\xff\0caching_sha2_password\0\x04\x01a\x01b").unwrap();
+        assert_eq!(full, ChangeUser { user: "sh".into(), database: Some("w".into()), charset: Some(255), attributes: vec![("a".into(), "b".into())] });
+        assert_eq!(decode(b"root\0\0\0").unwrap(), ChangeUser { user: "root".into(), database: None, charset: None, attributes: vec![] });
+        assert_eq!(decode(b"root\0"), Err(Malformed));
+        assert_eq!(decode(b"root\0\xffab"), Err(Malformed));
+    }
+
+    #[test]
+    fn attributes_are_kept_up_to_a_size() {
+        let mut all = Vec::new();
+        for (name, len) in [("a", 100), ("b", 400), ("c", 50)] {
+            put_lenenc_bytes(&mut all, name.as_bytes());
+            put_lenenc_bytes(&mut all, &vec![b'x'; len]);
+        }
+        assert_eq!(attributes(&all).iter().map(|(n, v)| (n.as_str(), v.len())).collect::<Vec<_>>(), [("a", 100), ("b", 400)]);
+        assert_eq!(attributes(b"\x01a\xfe\xff\xff\xff\xff\xff\xff\xff\xff"), []);
     }
 }

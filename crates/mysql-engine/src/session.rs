@@ -4,6 +4,9 @@ use crate::api::{Access, Asleep, Awake, Column, Done, Killer, Login, Param, Prep
 use crate::engine::Engine;
 use crate::error::{from_parser, from_store};
 use crate::names::{Held, Mode, Name};
+use crate::processes::{Busy, Running};
+use crate::status::Counts;
+use crate::table_locks::TableLocks;
 use crate::temporary::Temporary;
 use crate::userlocks::UserLocks;
 use crate::vars::Vars;
@@ -22,11 +25,13 @@ pub struct Session {
     pub(crate) login: Login,
     pub(crate) database: Option<String>,
     pub(crate) killer: Killer,
+    /// Its place in the process list.
+    pub(crate) me: Arc<Running>,
+    pub(crate) counts: Counts,
     pub(crate) vars: Vars,
     pub(crate) user_vars: HashMap<String, (Value, Type)>,
     pub(crate) transaction: Transaction,
-    /// LOCK TABLES'.
-    pub(crate) locked: Vec<Held>,
+    pub(crate) locked: TableLocks,
     pub(crate) user_locks: UserLocks,
     pub(crate) temporary: Temporary,
     prepared: BTreeMap<u32, Statement>,
@@ -66,16 +71,15 @@ pub(crate) struct Statement {
 impl Session {
     pub(crate) async fn start(engine: Arc<Engine>, login: Login) -> Result<Session> {
         let database = login.database.clone();
-        let mut s = Session::fresh(engine, login);
+        let mut s = Session::fresh(engine, login, Killer::default());
         if let Some(name) = database {
             s.use_database(&name).await?;
         }
         Ok(s)
     }
 
-    fn fresh(engine: Arc<Engine>, login: Login) -> Session {
-        let killer = Killer::default();
-        engine.enter(login.connection_id, killer.clone());
+    fn fresh(engine: Arc<Engine>, login: Login, killer: Killer) -> Session {
+        let me = engine.processes.enter(&login, killer.clone());
         let mut vars = Vars::default();
         if let Some(c) = Collation::by_id(login.collation) {
             if c.charset().is_ascii_based() {
@@ -84,13 +88,15 @@ impl Session {
         }
         let user_locks = UserLocks::new(engine.user_locks.clone(), login.connection_id);
         Session {
-            engine, locked: Vec::new(), user_locks, temporary: Temporary::default(), login, database: None, killer, vars, user_vars: HashMap::new(), transaction: Transaction::default(),
+            engine, me, counts: Counts::default(), locked: TableLocks::default(), user_locks, temporary: Temporary::default(), login, database: None, killer, vars, user_vars: HashMap::new(), transaction: Transaction::default(),
             prepared: BTreeMap::new(), next_statement: 1, last_insert_id: 0, found_rows: 0, row_count: 0, warnings: Warnings::default(), text: Default::default(),
         }
     }
 
     pub(crate) async fn wake(engine: Arc<Engine>, asleep: Asleep) -> Result<Session> {
-        let mut s = Session::fresh(engine, asleep.login);
+        let mut s = Session::fresh(engine, asleep.login, Killer::default());
+        s.me.database(asleep.database.as_deref());
+        s.counts = asleep.counts;
         s.vars = Vars::from_stored(asleep.variables);
         s.database = asleep.database;
         s.user_vars = asleep.user_variables.into_iter().map(|(n, v)| (n, v.wake())).collect();
@@ -108,7 +114,7 @@ impl Session {
     /// client may send them; the first error ends the text and is returned (what ran before it
     /// stays done). Dropping the future cancels the statement and rolls it back.
     pub async fn execute(&mut self, sql: &[u8], sink: &mut dyn Sink) -> Result<()> {
-        self.begin_command()?;
+        let _busy = self.begin_command("Query", sql)?;
         let sql = self.statement_text(sql).into_owned();
         let mut at = 0;
         loop {
@@ -122,6 +128,9 @@ impl Session {
                 return Err(Error::new(1064, format!("You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '{near}' at line 1")));
             }
             let text = parsed.statement.span.of(&sql[at..]).to_vec();
+            if at > 0 || parsed.next.is_some() {
+                self.me.statement(&text);
+            }
             self.run(&parsed.statement, &text, &[], parsed.next.is_some(), sink).await?;
             match parsed.next {
                 Some(next) => at += next,
@@ -132,7 +141,8 @@ impl Session {
 
     /// `COM_STMT_PREPARE`.
     pub async fn prepare(&mut self, sql: &[u8]) -> Result<Prepared> {
-        self.begin_command()?;
+        let _busy = self.begin_command("Prepare", sql)?;
+        self.count("stmt_prepare");
         let text = self.statement_text(sql).into_owned();
         let (params, columns) = self.describe(&text).await?;
         let id = self.keep(None, text, params)?;
@@ -163,7 +173,9 @@ impl Session {
     /// `COM_STMT_EXECUTE`. 1243 for an id that isn't there, 1210 for a wrong number of parameters.
     /// A cursor is the server's: it keeps the rows or stops reading them.
     pub async fn execute_prepared(&mut self, id: u32, params: Vec<Param>, sink: &mut dyn Sink) -> Result<()> {
-        self.begin_command()?;
+        let text = self.prepared.get(&id).map(|s| s.text.clone()).unwrap_or_default();
+        let _busy = self.begin_command("Execute", text.as_bytes())?;
+        self.count("stmt_execute");
         self.run_prepared(id, params, "mysqld_stmt_execute", sink).await
     }
 
@@ -176,12 +188,14 @@ impl Session {
         let parsed = mysql_parser::parse(&text, &self.parser()).map_err(from_parser)?;
         let params: Vec<(Value, Type)> = params.into_iter().map(|p| (p.value, p.ty)).collect();
         // It can't PREPARE or EXECUTE itself again: the parser takes neither as a statement's text here.
-        Box::pin(self.run(&parsed.statement, &text, &params, false, sink)).await
+        self.run(&parsed.statement, &text, &params, false, sink).await
     }
 
     /// `COM_STMT_CLOSE`: no answer, and no error for an id that isn't there.
     pub fn close_prepared(&mut self, id: u32) {
-        self.prepared.remove(&id);
+        if self.prepared.remove(&id).is_some() {
+            self.count("stmt_close");
+        }
     }
 
     /// `COM_INIT_DB`, and `USE`.
@@ -197,6 +211,7 @@ impl Session {
         drop(held);
         self.vars.set_database(collation);
         self.database = Some(name.to_string());
+        self.me.database(Some(name));
         Ok(())
     }
 
@@ -213,10 +228,8 @@ impl Session {
         // The current database is the one thing that stays.
         let database = self.database.clone();
         let killer = self.killer.clone();
-        *self = Session::fresh(engine, login);
         // The connection is the same: who holds its killer still can.
-        self.killer = killer.clone();
-        self.engine.enter(self.login.connection_id, killer);
+        *self = Session::fresh(engine, login, killer);
         if let Some(name) = database {
             self.use_database(&name).await?;
         }
@@ -273,6 +286,7 @@ impl Session {
             user_variables: self.user_vars.iter().map(|(n, (v, ty))| (n.clone(), StoredVariable::of(v, ty))).collect(),
             prepared: self.prepared.iter().map(|(id, s)| (*id, s.name.clone(), s.text.clone())).collect(),
             next_statement: self.next_statement,
+            counts: self.counts.clone(),
             last_insert_id: self.last_insert_id,
             found_rows: self.found_rows,
             row_count: self.row_count,
@@ -298,12 +312,14 @@ impl Session {
 
     // -- a command's beginning
 
-    fn begin_command(&mut self) -> Result<()> {
+    /// Until what it returns is dropped, the process list says that this is done.
+    fn begin_command(&mut self, command: &'static str, text: &[u8]) -> Result<Busy> {
         if self.killer.connection_killed() {
             return Err(Error::new(1927, "Connection was killed"));
         }
         self.killer.begin();
-        Ok(())
+        self.count("questions");
+        Ok(self.me.command(command, text))
     }
 
     /// The statement's text in UTF-8, whatever the client's character set.
@@ -414,7 +430,7 @@ impl Session {
 impl Drop for Session {
     /// A dropped session is a dropped connection: nobody finds its killer any more.
     fn drop(&mut self) {
-        self.engine.leave(self.login.connection_id, &self.killer);
+        self.engine.processes.leave(&self.me);
     }
 }
 

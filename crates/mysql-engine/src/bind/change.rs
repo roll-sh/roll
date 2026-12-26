@@ -235,6 +235,7 @@ impl Binder<'_> {
             let b = self.block();
             let width = b.width;
             let mut tables = Vec::with_capacity(changed.len());
+            let mut written = Vec::with_capacity(changed.len());
             for (n, t) in changed.iter().enumerate() {
                 let t = &b.tables[*t];
                 let place = t.first_slot;
@@ -242,10 +243,15 @@ impl Binder<'_> {
                 let Some(Item::Table { table, key_slot, lock, .. }) = f.items.iter_mut().find(of) else {
                     return Err(Error::new(1288, format!("The target table {} of the UPDATE is not updatable", t.alias)).into());
                 };
+                written.push((Name { schema: table.schema.clone(), name: table.name.clone() }, t.alias.clone()));
                 let key = *key_slot.get_or_insert(width + n);
                 *lock = Some(Lock { exclusive: true, wait: Wait::Yes });
                 tables.push(Changing { table: table.clone(), first_slot: place, key_slot: key });
             }
+            for (name, alias) in &written {
+                self.may_use(name, alias, true)?;
+            }
+            let b = self.block();
             // Rows the change depends on stay as they are until it is stored.
             for i in &mut f.items {
                 if let Item::Table { lock: lock @ None, .. } = i {
@@ -309,6 +315,7 @@ impl Binder<'_> {
 
     fn table_to_change(&mut self, name: &ast::ObjectName) -> Bound<Arc<catalog::Table>> {
         let n = self.name(name)?;
+        self.may_use(&n, &n.name, true)?;
         match self.relations.get(&n) {
             None => Err(Fail::Missing(vec![n])),
             Some(None) => Err(Error::new(1146, format!("Table '{}.{}' doesn't exist", n.schema, n.name)).into()),

@@ -18,16 +18,21 @@ pub struct Login {
     pub connection_id: u32,
     /// The name the client gave.
     pub user: String,
-    /// Where the client connects from: an address.
+    /// Where the client connects from: an address, and its port (0: it has none).
     pub host: String,
+    #[serde(default)]
+    pub port: u16,
+    /// TLS's version and cipher suite, as OpenSSL names them: SHOW STATUS LIKE 'Ssl_cipher'.
+    #[serde(default)]
+    pub tls: Option<(String, String)>,
     /// Read again at every login and waking: [`Engine::wake`](crate::Engine::wake) takes it anew.
     pub access: Access,
     pub database: Option<String>,
     /// The collation id of the handshake. An id the engine doesn't know is the default's.
     pub collation: u16,
     pub options: ClientOptions,
-    /// `performance_schema.session_connect_attrs`.
-    pub attributes: BTreeMap<String, String>,
+    /// `performance_schema.session_connect_attrs`, in the client's order.
+    pub attributes: Vec<(String, String)>,
 }
 
 /// The client's capabilities that change what a statement does or answers.
@@ -199,6 +204,8 @@ struct KillState {
     query: Arc<AtomicBool>,
     connection: AtomicU8,
     wake: Notify,
+    /// What the statement waits for, as the process list says it.
+    waits_for: std::sync::Mutex<Option<&'static str>>,
 }
 
 impl Killer {
@@ -208,8 +215,8 @@ impl Killer {
         self.0.wake.notify_waiters();
     }
 
-    /// The running statement ends, and the server is to close the connection (1927 for a statement
-    /// sent later).
+    /// The running statement ends with 1927, as one sent later would, and the server is to close the
+    /// connection: its client hears nothing more.
     pub fn kill_connection(&self) {
         self.0.connection.store(1, Ordering::Release);
         self.kill_query();
@@ -232,11 +239,6 @@ impl Killer {
         }
     }
 
-    /// The same connection's.
-    pub(crate) fn is(&self, o: &Killer) -> bool {
-        Arc::ptr_eq(&self.0, &o.0)
-    }
-
     pub(crate) fn begin(&self) {
         self.0.query.store(false, Ordering::Release);
     }
@@ -246,7 +248,28 @@ impl Killer {
     }
 
     pub(crate) fn check(&self) -> Result<()> {
-        if self.0.query.load(Ordering::Acquire) { Err(interrupted()) } else { Ok(()) }
+        match self.0.query.load(Ordering::Acquire) {
+            true if self.connection_killed() => Err(Error::new(1927, "Connection was killed")),
+            true => Err(interrupted()),
+            false => Ok(()),
+        }
+    }
+
+    pub(crate) fn waits_for(&self) -> Option<&'static str> {
+        *self.0.waits_for.lock().unwrap()
+    }
+
+    /// [`Killer::guard`], and the process list says what for.
+    pub(crate) async fn wait<T>(&self, what: &'static str, f: Pin<&mut (dyn Future<Output = T> + Send + '_)>) -> Result<T> {
+        struct Waits<'a>(&'a Killer);
+        impl Drop for Waits<'_> {
+            fn drop(&mut self) {
+                *self.0.0.waits_for.lock().unwrap() = None;
+            }
+        }
+        *self.0.waits_for.lock().unwrap() = Some(what);
+        let _waits = Waits(self);
+        self.guard(f).await
     }
 
     /// `f`, or 1317 as soon as the statement is killed: for waits (locks, storage, the client).
@@ -281,7 +304,7 @@ impl<T> Future for Guarded<'_, '_, T> {
     }
 }
 
-fn interrupted() -> Error {
+pub(crate) fn interrupted() -> Error {
     Error::new(1317, "Query execution was interrupted")
 }
 
@@ -306,6 +329,8 @@ pub struct Asleep {
     /// By id: the text, and the name `PREPARE` gave.
     pub(crate) prepared: Vec<(u32, Option<String>, String)>,
     pub(crate) next_statement: u32,
+    #[serde(default)]
+    pub(crate) counts: crate::status::Counts,
     pub(crate) last_insert_id: u64,
     pub(crate) found_rows: u64,
     pub(crate) row_count: i64,
@@ -359,6 +384,6 @@ mod tests {
         assert_eq!(k.guard(std::pin::pin!(async { 7 })).await.unwrap(), 7);
         k.kill_connection();
         k.until_connection_killed().await;
-        assert_eq!(k.check().unwrap_err().code, 1317);
+        assert_eq!(k.check().unwrap_err().code, 1927);
     }
 }

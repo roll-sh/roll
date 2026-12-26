@@ -19,7 +19,7 @@ use crate::fulltext::{Found, Search};
 use crate::plan::{self, By, Limit, Node, Op, Query, SetOp};
 use aggregate::Grouping;
 use dedup::Dedup;
-use crate::userlocks::UserLocks;
+use crate::userlocks::{LockCall, UserLocks};
 use eval::{Answer, Scope, Set, Stop, Want};
 use join::{Hash, Loop};
 use sort::{Sorted, Sorter};
@@ -48,6 +48,8 @@ pub struct Cx<'a> {
     pub killer: &'a Killer,
     /// The session's GET_LOCKs.
     pub locks: Option<&'a mut UserLocks>,
+    /// A SLEEP that is killed answers 1 and the statement goes on: one of no table, which has one row.
+    pub naps: bool,
     /// Plain reads lock what they read (SERIALIZABLE in a transaction).
     pub lock_reads: bool,
     pub budget: Arc<Budget>,
@@ -66,7 +68,7 @@ pub struct Cx<'a> {
 impl<'a> Cx<'a> {
     pub fn new(tx: &'a Tx, env: &'a mut Env, user_vars: &'a mut HashMap<String, (Value, Type)>, killer: &'a Killer, work: &Arc<Work>) -> Cx<'a> {
         Cx {
-            tx, env, user_vars, killer, locks: None, lock_reads: false, budget: Budget::new(work.clone()), max_recursion: 1000,
+            tx, env, user_vars, killer, locks: None, naps: false, lock_reads: false, budget: Budget::new(work.clone()), max_recursion: 1000,
             outer: Vec::new(), results: HashMap::new(), searches: HashMap::new(), working: HashMap::new(),
         }
     }
@@ -168,7 +170,13 @@ impl Block {
                 Err(Stop::Failed(e)) => return Err(e),
                 Err(Stop::Lock(call, name, seconds)) => {
                     let Some(all) = &mut cx.locks else { return Err(Error::unsupported("a user lock here")) };
-                    locks.push(all.call(call, name, seconds, cx.killer).await?);
+                    locks.push(match all.call(call, name, seconds, cx.killer).await {
+                        Err(e) if e.code == 1317 && call == LockCall::Sleep && cx.naps && !cx.killer.connection_killed() => {
+                            cx.killer.begin();
+                            Value::Int(1)
+                        }
+                        answer => answer?,
+                    });
                 }
                 Err(Stop::Search(s)) => drop(self.search(cx, &s, row).await?),
                 Err(Stop::Needs(n, want)) => {

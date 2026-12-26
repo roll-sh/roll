@@ -26,12 +26,15 @@ mod fulltext;
 mod info;
 mod json;
 mod names;
+mod processes;
 mod plan;
 mod planner;
 mod rows;
 mod session;
 mod show;
 mod statement;
+mod status;
+mod table_locks;
 mod temporary;
 mod typing;
 mod upkeep;
@@ -45,6 +48,7 @@ pub use api::{
 };
 pub use engine::{Engine, Options};
 pub use exec::work::{Work, WorkOptions};
+pub use processes::{Process, Sleepers};
 pub use session::Session;
 
 /// What `SELECT VERSION()` and the handshake say.

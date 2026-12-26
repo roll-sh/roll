@@ -621,6 +621,7 @@ impl Binder<'_> {
             }
         }
         let name = self.name(&n.name)?;
+        self.may_use(&name, &alias, false)?;
         let relation = match self.relations.get(&name) {
             Some(Some(r)) => r.clone(),
             Some(None) => return Err(Error::new(1146, format!("Table '{}.{}' doesn't exist", name.schema, name.name)).into()),

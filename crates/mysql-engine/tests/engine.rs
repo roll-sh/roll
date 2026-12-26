@@ -321,6 +321,21 @@ async fn a_statement_that_needs_too_much_fails_alone() {
     assert_eq!(c.run(&format!("{rows} SELECT COUNT(*) FROM r")).await, "3000");
 }
 
+/// What a dump does: everybody waits while it begins its transaction, and it reads what was there then.
+#[tokio::test]
+async fn a_dump_reads_one_moment_while_others_go_on_writing() {
+    let s = Server::start().await;
+    let (mut a, mut b) = (s.connect(Some("test")).await, s.connect(Some("test")).await);
+    a.run("CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (1)").await;
+    b.run("SET lock_wait_timeout = 1").await;
+    assert_eq!(a.run("FLUSH TABLES WITH READ LOCK; START TRANSACTION WITH CONSISTENT SNAPSHOT").await, "ok 0\nok 0");
+    assert_eq!(b.run("INSERT INTO t VALUES (2)").await, "1205 Lock wait timeout exceeded; try restarting transaction");
+    assert_eq!(a.run("INSERT INTO t VALUES (3)").await, "1223 Can't execute the query because you have a conflicting read lock");
+    a.run("UNLOCK TABLES").await;
+    assert_eq!(b.run("INSERT INTO t VALUES (2)").await, "ok 1");
+    assert_eq!(a.run("SELECT * FROM t; COMMIT; SELECT * FROM t").await, "1\nok 0\n1\n2");
+}
+
 /// The same question by every index, by none, joined by loops and by hashing: one answer.
 #[tokio::test]
 async fn every_plan_gives_the_same_rows() {
@@ -465,4 +480,26 @@ async fn words_are_found_and_ranked_as_the_real_server_does() {
     // Made for rows that are there; two characters at a time.
     c.run("ALTER TABLE f ADD FULLTEXT INDEX n (t) WITH PARSER ngram").await;
     assert_eq!(c.run("SELECT id FROM f WHERE MATCH (t) AGAINST ('yourSQL' IN BOOLEAN MODE)").await, "5");
+}
+
+/// Statements that need no nesting run on less than half of the stack a worker has: before they moved to
+/// more, a duplicate key inside EXECUTE ended the process.
+#[test]
+fn ordinary_statements_need_little_stack() {
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_stack_size(900 << 10).enable_all().build().unwrap();
+    runtime.block_on(async {
+        let s = Server::start().await;
+        let mut c = s.connect(Some("test")).await;
+        let answers = tokio::spawn(async move {
+            c.run("CREATE TABLE t (id INT PRIMARY KEY, a VARCHAR(10), d DECIMAL(5,2)); PREPARE i FROM 'INSERT INTO t VALUES (?, ?, ?)'; SET @a = 1, @b = 'x', @c = 1.5; EXECUTE i USING @a, @b, @c").await;
+            let twice = c.run("EXECUTE i USING @a, @b, @c").await;
+            // phpMyAdmin's list of databases.
+            let list = c.run("SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA, (SELECT DB_first_level FROM (SELECT DISTINCT SUBSTRING_INDEX(SCHEMA_NAME, '_', 1) DB_first_level FROM INFORMATION_SCHEMA.SCHEMATA WHERE TRUE) t ORDER BY DB_first_level ASC LIMIT 0, 100) t2 WHERE TRUE AND 1 = LOCATE(CONCAT(DB_first_level, '_'), CONCAT(SCHEMA_NAME, '_')) ORDER BY SCHEMA_NAME ASC").await;
+            c.run("CREATE TABLE u (id INT PRIMARY KEY, t INT, FOREIGN KEY (t) REFERENCES t (id) ON DELETE CASCADE); INSERT INTO u VALUES (1, 1); ALTER TABLE u MODIFY t BIGINT, DROP FOREIGN KEY u_ibfk_1; DELETE FROM t").await;
+            (twice, list, c.run("SELECT COUNT(*) FROM u").await)
+        }).await.unwrap();
+        assert!(answers.0.starts_with("1062 "), "{}", answers.0);
+        assert!(answers.1.lines().any(|l| l == "test"), "{}", answers.1);
+        assert_eq!(answers.2, "1");
+    });
 }

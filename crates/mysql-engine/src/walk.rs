@@ -24,6 +24,11 @@ impl<T> Future for Deep<'_, T> {
     }
 }
 
+/// A future too large for what may be left of a stack: a statement, and each of its large steps.
+pub fn deep<'s, T>(f: impl Future<Output = T> + Send + 's) -> Deep<'s, T> {
+    Deep(Box::pin(f))
+}
+
 /// The expressions right under this one. A subquery is a world of its own: only what stands
 /// beside it counts.
 pub fn children(e: &Expr) -> Vec<&Expr> {

@@ -3,6 +3,7 @@
 //! The rows a statement changes are found first and changed after: it never meets its own changes.
 //! An error leaves the statement's savepoint to the session, which undoes all of it.
 
+use crate::walk::deep;
 use crate::bind::change::{Changing, Given, Insert, Source, Target};
 use crate::catalog::{DefaultValue, IndexKind, Table};
 use crate::error::from_store;
@@ -362,7 +363,7 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
         loop {
             let here = tx.savepoint();
             let key = w.rows.key(&row, hidden_key)?;
-            let Err(d) = w.insert(&row, key, lock).await? else {
+            let Err(d) = deep(w.insert(&row, key, lock)).await? else {
                 if let Err(e) = has_parents(family, me, &row, None, cx).await {
                     if mode == OnDuplicate::Ignore && e.code == 1452 {
                         tx.rollback_to(here).map_err(from_store)?;

@@ -284,6 +284,10 @@ fn find(name: &str) -> Result<&'static Var> {
     VARS.iter().find(|v| v.name == lower).ok_or_else(|| Error::new(1193, format!("Unknown system variable '{name}'")))
 }
 
+/// Kept among the variables, but none: the collation of `character_set_results`, when SET NAMES or the
+/// handshake gave it one.
+const RESULTS: &str = "\0results";
+
 /// A session's variables: those it changed.
 #[derive(Clone, Default)]
 pub struct Vars {
@@ -293,7 +297,7 @@ pub struct Vars {
 impl Vars {
     /// What went to sleep. Names a later release hasn't got are left out.
     pub fn from_stored(stored: BTreeMap<String, Option<String>>) -> Vars {
-        Vars { changed: stored.into_iter().filter_map(|(n, v)| Some((find(&n).ok()?.name, v))).collect() }
+        Vars { changed: stored.into_iter().filter_map(|(n, v)| Some((if n == RESULTS { RESULTS } else { find(&n).ok()?.name }, v))).collect() }
     }
 
     pub fn to_stored(&self) -> BTreeMap<String, Option<String>> {
@@ -359,6 +363,9 @@ impl Vars {
             }
         };
         self.changed.insert(v.name, text.clone());
+        if v.name == "character_set_results" {
+            self.changed.remove(RESULTS);
+        }
         // Each of these pairs says one thing twice.
         let pair = match v.name {
             "character_set_connection" => Some("collation_connection"),
@@ -387,6 +394,7 @@ impl Vars {
         for n in ["character_set_client", "character_set_connection", "character_set_results"] {
             self.changed.insert(n, Some(c.charset().name().into()));
         }
+        self.changed.insert(RESULTS, Some(c.name().into()));
         self.changed.insert("collation_connection", Some(c.name().into()));
     }
 
@@ -434,8 +442,8 @@ impl Vars {
     /// when it is of `character_set_results`. `None`: as it is stored.
     pub fn results(&self) -> Option<Collation> {
         let cs = self.charset("character_set_results")?;
-        let c = self.collation("collation_connection");
-        Some(if c.charset() == cs { c } else { Collation::default_of(cs) })
+        let said = self.changed.get(RESULTS).and_then(|c| Collation::by_name(c.as_deref()?).ok());
+        Some(said.unwrap_or(Collation::default_of(cs)))
     }
 
     /// The settings evaluation reads.

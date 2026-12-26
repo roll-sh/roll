@@ -4,11 +4,11 @@
 use crate::catalog::{DefaultValue, Index, IndexKind, Relation, Schema, Table, keys};
 use crate::ddl;
 use crate::error::from_store;
-use crate::names::Name;
+use crate::names::{Mode, Name};
+use crate::processes::Process;
 use crate::session::Session;
 use crate::show;
 use kv_store::{KeyRange, Span};
-use mysql_parser::Mode;
 use mysql_parser::ast::StatementKind;
 use mysql_types::{Charset, Collation, Env, Error, Kind, Result, Row, Type, Value, cast};
 use std::sync::{Arc, LazyLock};
@@ -20,7 +20,7 @@ static TABLES: LazyLock<Vec<Table>> = LazyLock::new(|| definitions(include_bytes
 static SYSTEM: LazyLock<Vec<Table>> = LazyLock::new(|| definitions(include_bytes!("system.sql")));
 
 fn definitions(sql: &[u8]) -> Vec<Table> {
-    let mode = Mode::default();
+    let mode = mysql_parser::Mode::default();
     let mut out = Vec::new();
     let mut at = 0;
     loop {
@@ -40,6 +40,17 @@ fn definitions(sql: &[u8]) -> Vec<Table> {
 /// A schema of the server's own, whose tables are made here.
 pub fn is_system(schema: &str) -> bool {
     ["information_schema", "mysql", "performance_schema"].iter().any(|s| s.eq_ignore_ascii_case(schema))
+}
+
+/// Whether there is such a table of the server's own.
+pub fn exists(name: &Name) -> bool {
+    TABLES.iter().chain(SYSTEM.iter()).any(|t| t.schema.eq_ignore_ascii_case(&name.schema) && t.name.eq_ignore_ascii_case(&name.name))
+}
+
+/// As much as pages of 16 KB hold, and one when there is nothing: tools take an index of 0 bytes for
+/// one that is missing.
+fn pages(bytes: u64) -> u64 {
+    bytes.div_ceil(16 << 10).max(1) * (16 << 10)
 }
 
 /// What a row is made of before its columns' types are known.
@@ -62,6 +73,18 @@ fn yes(b: bool) -> Value {
 /// 1970 for what has no time: `ms` in the session's zone.
 fn time(ms: i64) -> Value {
     Value::Timestamp(ms / 1000 * 1_000_000)
+}
+
+pub(crate) const OLD_PROCESSLIST: &str = "'INFORMATION_SCHEMA.PROCESSLIST' is deprecated and will be removed in a future release. Please use performance_schema.processlist instead";
+
+/// Id, user, host, database, command, time, state and statement (at most `chars` of it).
+pub(crate) fn process_row(p: &Process, chars: usize) -> Row {
+    let info = p.info.as_ref().map(|i| s(i.chars().take(chars).collect::<String>()));
+    vec![n(p.id as u64), s(&p.user), s(&p.host), opt(p.database.as_ref().map(s)), s(p.command), n(p.seconds), s(p.state), opt(info)]
+}
+
+pub(crate) fn process_rows(all: &[Process], chars: usize) -> Vec<Row> {
+    all.iter().map(|p| process_row(p, chars)).collect()
 }
 
 impl Session {
@@ -122,12 +145,53 @@ impl Session {
             }
             ("performance_schema", "session_variables") => pairs(self.vars.all(false)),
             ("performance_schema", "global_variables") => pairs(self.vars.all(true)),
-            ("performance_schema", "session_status" | "global_status") => pairs(self.status_values()),
-            ("performance_schema", "session_connect_attrs") => login.attributes.iter().enumerate()
-                .map(|(at, (name, v))| vec![n(login.connection_id as u64), s(name), s(v), n(at as u64)]).collect(),
+            ("performance_schema", "session_status") => self.status_values(false).iter().map(|(name, v)| vec![s(name), s(v)]).collect(),
+            ("performance_schema", "global_status") => self.status_values(true).iter().map(|(name, v)| vec![s(name), s(v)]).collect(),
+            ("performance_schema", name @ ("session_connect_attrs" | "session_account_connect_attrs")) => {
+                let mut all = self.engine.processes.seen_by(login);
+                if name == "session_account_connect_attrs" {
+                    all.retain(|p| p.user == login.user);
+                }
+                all.iter().flat_map(|p| p.attributes.iter().enumerate().map(|(at, (name, v))| vec![n(p.id as u64), s(name), s(v), n(at as u64)])).collect()
+            }
             ("performance_schema", "processlist") => {
-                let database = self.database().map_or(Value::Null, s);
-                vec![vec![n(login.connection_id as u64), s(&login.user), s(&login.host), database, s("Query"), n(0), s("executing"), Value::Null, s("PRIMARY")]]
+                let mut rows = process_rows(&self.engine.processes.seen_by(login), usize::MAX);
+                rows.iter_mut().for_each(|r| r.push(s("PRIMARY")));
+                rows
+            }
+            ("performance_schema", "threads") => self.engine.processes.seen_by(login).iter().map(|p| {
+                // A connection is its own thread here, by the same number.
+                let mut row = vec![n(p.id as u64), s("thread/sql/one_connection"), s("FOREGROUND")];
+                row.extend(process_row(p, usize::MAX));
+                let connection = if p.id == login.connection_id && login.tls.is_some() { s("SSL/TLS") } else { Value::Null };
+                row.extend([Value::Null, Value::Null, s("YES"), s("YES"), connection, Value::Null, s("USR_default"), s("PRIMARY"), n(0), n(0), n(0), n(0), s("NO")]);
+                row
+            }).collect(),
+            ("performance_schema", "metadata_locks") => {
+                let row = |kind: &str, schema: Value, name: Value, lock: &str, duration: &str, granted: bool, owner: u32| {
+                    let status = if granted { "GRANTED" } else { "PENDING" };
+                    vec![s(kind), schema, name, Value::Null, Value::Null, s(lock), s(duration), s(status), Value::Null, n(owner as u64), Value::Null]
+                };
+                let tables = self.engine.names.all().into_iter().map(|(name, owner, mode, granted)| {
+                    let lock = match mode {
+                        Mode::Use => "SHARED_READ",
+                        Mode::Read => "SHARED_READ_ONLY",
+                        Mode::Write => "SHARED_WRITE",
+                        Mode::Alone => "EXCLUSIVE",
+                    };
+                    let (kind, schema, table) = match (name.schema.is_empty(), name.name.is_empty()) {
+                        (true, _) => ("GLOBAL", Value::Null, Value::Null),
+                        (false, true) => ("SCHEMA", s(&name.schema), Value::Null),
+                        (false, false) => ("TABLE", s(&name.schema), s(&name.name)),
+                    };
+                    row(kind, schema, table, lock, "TRANSACTION", granted, owner)
+                });
+                let users = self.engine.user_locks.all().into_iter()
+                    .map(|(name, owner, _, granted)| row("USER LEVEL LOCK", Value::Null, s(&name.name), "EXCLUSIVE", "EXPLICIT", granted, owner));
+                let mut rows: Vec<Row> = tables.chain(users).collect();
+                // Where the lock is in memory, there: here just a number of its own.
+                rows.iter_mut().zip(1..).for_each(|(r, at)| r[4] = n(at));
+                rows
             }
             _ => vec![],
         }
@@ -311,8 +375,8 @@ impl Session {
                 out.extend(its.map(|p| vec![s(&grantee), s("def"), s(p), s("NO")]));
             }
             "PROCESSLIST" => {
-                let database = self.database().map_or(Value::Null, s);
-                out.push(vec![n(self.login().connection_id as u64), s(&self.login().user), s(&self.login().host), database, s("Query"), n(0), s("executing"), Value::Null]);
+                self.warnings.push(mysql_types::error::Level::Warning, 1287, OLD_PROCESSLIST);
+                out = process_rows(&self.engine.processes.seen_by(&self.login), usize::MAX);
             }
             "ROUTINES" | "PARAMETERS" | "TRIGGERS" | "EVENTS" | "FILES" | "PLUGINS" | "COLUMN_STATISTICS" => {}
             other => return Err(Error::unsupported(format!("information_schema.{other}"))),
@@ -348,7 +412,7 @@ impl Session {
         let own = self.engine.db.estimate(&size(t.clustered())).await.map_err(from_store)?;
         let mut others = 0;
         for i in &t.indexes[1..] {
-            others += self.engine.db.estimate(&size(i)).await.map_err(from_store)?.bytes;
+            others += pages(self.engine.db.estimate(&size(i)).await.map_err(from_store)?.bytes);
         }
         let next = match t.auto_increment() {
             Some(_) => {
@@ -366,7 +430,7 @@ impl Session {
         let options = t.options.iter().map(|(o, v)| format!("{}={v}", o.to_lowercase())).collect::<Vec<_>>().join(" ");
         Ok(vec![
             s("def"), s(&t.schema), s(&t.name), s("BASE TABLE"), s("InnoDB"), n(10), s(format), n(own.rows),
-            n(own.bytes.checked_div(own.rows).unwrap_or(0)), n(own.bytes), n(0), n(others), n(0), next, time(t.created_ms), Value::Null, Value::Null,
+            n(own.bytes.checked_div(own.rows).unwrap_or(0)), n(pages(own.bytes)), n(0), n(others), n(0), next, time(t.created_ms), Value::Null, Value::Null,
             s(Collation::by_id(t.collation).unwrap_or(Collation::DEFAULT).name()), Value::Null, s(options), s(&t.comment),
         ])
     }
