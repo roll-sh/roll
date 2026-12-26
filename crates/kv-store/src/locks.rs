@@ -18,7 +18,9 @@
 //!   who wait for whom at that moment.
 //!
 //! A scan reads rows, which takes time, and then locks. What it relies on is checked again in the
-//! step that gives the lock: that nobody else has written a key it believes is free ([`Free`]).
+//! step that gives the lock: that nobody else has written a key it believes is free ([`Free`]), and
+//! that nothing was committed there since it read ([`Ask::relies_on`]; a transaction's rows are
+//! committed before its locks go, so one of the two sees it).
 
 use crate::{LockMode, TableLock};
 use bytes::Bytes;
@@ -52,6 +54,20 @@ pub enum Ask {
     Gap { free: Free, from: Option<Cut>, to: Bytes, mode: LockMode },
     Insert { key: Bytes },
     Table { id: u64, mode: TableLock },
+}
+
+impl Ask {
+    /// The keys (from, to) that were read, and found empty.
+    pub fn relies_on(&self) -> [Option<(Bytes, Bytes)>; 2] {
+        let start = |(key, past): &Cut| if *past { crate::after(key) } else { key.clone() };
+        let whole = |f: &Free| (f.from.clone(), f.to.clone());
+        match self {
+            Ask::Row { key, gap, free, .. } => [gap.as_ref().map(|g| (start(g), key.clone())), free.as_ref().map(whole)],
+            Ask::Gap { from: Some(from), to, .. } => [Some((start(from), to.clone())), None],
+            Ask::Gap { free, .. } => [Some(whole(free)), None],
+            _ => [None, None],
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -370,6 +386,7 @@ impl Locks {
             Ask::Gap { .. } => false,
             Ask::Insert { key } => self.hold(tx, key, LockMode::Exclusive, true),
             Ask::Row { key, mode, gap, write, .. } => {
+                debug_assert!(self.holders(tx, key, *mode).is_empty(), "somebody else holds what is given");
                 let before = self.rows.get(key).and_then(|r| r.holders.iter().find(|h| h.0 == tx)).map(|h| h.1);
                 let own = before.max(self.owners.get(&tx).and_then(|o| o.range_mode(key)));
                 if let Some(from) = gap {

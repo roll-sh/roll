@@ -67,6 +67,8 @@ enum Got {
     Skipped,
     /// Another transaction has written this key, where there was thought to be none.
     Theirs(Bytes),
+    /// Something was committed there since it was read.
+    Changed,
 }
 
 struct Call<'a>(&'a TxInner);
@@ -158,11 +160,25 @@ impl TxInner {
     }
 
     async fn lock(&self, ask: Ask, on_locked: OnLocked) -> Result<Got> {
+        self.lock_as_read(ask, on_locked, NEWEST).await
+    }
+
+    /// `read_at`: the last commit when the rows were read that `ask` relies on.
+    async fn lock_as_read(&self, ask: Ask, on_locked: OnLocked, read_at: u64) -> Result<Got> {
         let mut spills = None;
         let answer = loop {
-            match self.db.locks.lock().ask(self.id, ask.clone(), on_locked == OnLocked::Wait, spills) {
-                Answer::Again => {}
-                a => break a,
+            {
+                let mut locks = self.db.locks.lock();
+                if self.db.committed() > read_at {
+                    let tree = self.db.tree();
+                    if ask.relies_on().iter().flatten().any(|(from, to)| tree.changed_since(from, to, read_at)) {
+                        return Ok(Got::Changed);
+                    }
+                }
+                match locks.ask(self.id, ask.clone(), on_locked == OnLocked::Wait, spills) {
+                    Answer::Again => {}
+                    a => break a,
+                }
             }
             let (n, spillers) = self.db.locks.lock().spillers(self.id);
             spills = Some(n);
@@ -563,7 +579,10 @@ impl Tx {
                 let theirs = tx.db.locks.lock().held_by_other(tx.id, &key);
                 if theirs || tx.db.tree().get(&key, NEWEST).await?.is_some() {
                     let gap = if duplicate.gap { Some(tx.gap_before(index, &key).await?) } else { None };
-                    tx.lock(Ask::Row { key: key.clone(), mode: duplicate.mode, gap, write: false, free: None }, OnLocked::Wait).await?;
+                    let ask = Ask::Row { key: key.clone(), mode: duplicate.mode, gap, write: false, free: None };
+                    if let Got::Changed = tx.lock_as_read(ask, OnLocked::Wait, before).await? {
+                        continue;
+                    }
                     if let Some(row) = tx.newest(&key).await? {
                         return Ok(Inserted::Duplicate(row));
                     }
@@ -773,7 +792,7 @@ pub struct LockCursor {
     scan: LockScan,
     /// Forward: the first key not passed. Backward: the key after the last one not passed.
     at: Bytes,
-    /// Where the gap before the next row begins, once that's known (forward).
+    /// The row passed last, where the gap before the next one begins (forward).
     gap: Option<Cut>,
     /// Rows to come, as of commit `read_at` and the transaction's change `own_at`.
     rows: VecDeque<(Bytes, Value)>,
@@ -847,13 +866,13 @@ impl LockCursor {
         }
         // Others keep committing: read less ahead.
         self.want = if self.read_at == now { (self.want * 4).min(256) } else { n };
-        self.read_at = now;
-        self.own_at = self.tx.state.lock().writes.n;
+        let own_at = self.tx.state.lock().writes.n;
         let i = &self.scan.index;
         self.rows = match self.scan.direction {
             Direction::Forward => self.tx.newest_rows(&self.at, &i.end, false, self.want.max(n)).await?,
             Direction::Backward => self.tx.newest_rows(&i.start, &self.at, true, self.want.max(n)).await?,
         };
+        (self.read_at, self.own_at) = (now, own_at);
         Ok(())
     }
 
@@ -923,7 +942,12 @@ impl LockCursor {
     /// `free` before it. `None`: look again, or go on with the next.
     async fn take(&mut self, key: Bytes, gap: Option<Cut>, free: Free) -> Result<Option<LockedRow>> {
         let on = if self.scan.semi_consistent { OnLocked::SkipLocked } else { self.scan.on_locked };
-        match self.tx.lock(Ask::Row { key: key.clone(), mode: self.scan.mode, gap, write: false, free: Some(free) }, on).await? {
+        let ask = Ask::Row { key: key.clone(), mode: self.scan.mode, gap, write: false, free: Some(free) };
+        match self.tx.lock_as_read(ask, on, self.read_at).await? {
+            Got::Changed => {
+                self.read_at = u64::MAX;
+                Ok(None)
+            }
             Got::Theirs(theirs) => self.wait_for(theirs).await.map(|()| None),
             Got::Lock { new } => self.give(key, new).await,
             Got::Skipped => {
@@ -941,16 +965,14 @@ impl LockCursor {
     /// There is no row in `free`: lock the gap around it, `from` there `to` the next row (without
     /// `from` none). False: there may be one now, look again.
     async fn nothing(&mut self, free: Free, from: Option<Cut>, to: Bytes) -> Result<bool> {
-        let next = self.rows.front().map(|r| r.0.clone());
-        if let Got::Theirs(theirs) = self.tx.lock(Ask::Gap { free, from, to, mode: self.scan.mode }, self.scan.on_locked).await? {
-            self.wait_for(theirs).await?;
-            return Ok(false);
+        match self.tx.lock_as_read(Ask::Gap { free, from, to, mode: self.scan.mode }, self.scan.on_locked, self.read_at).await? {
+            Got::Theirs(theirs) => self.wait_for(theirs).await.map(|()| false),
+            Got::Changed => {
+                self.read_at = u64::MAX;
+                Ok(false)
+            }
+            _ => Ok(true),
         }
-        // Nobody can insert there now; somebody may have just before.
-        if self.read_at != self.tx.db.committed() {
-            self.look(1).await?;
-        }
-        Ok(self.rows.front().map(|r| &r.0) == next.as_ref())
     }
 
     async fn forward(&mut self) -> Result<Option<LockedRow>> {
@@ -961,12 +983,14 @@ impl LockCursor {
             let row = next.clone().filter(|k| *k < self.scan.range.to);
             // Nothing fits between the start and a row that is there.
             let first = !self.began && row.as_ref() == Some(&self.scan.range.from);
-            if gaps && self.gap.is_none() && !first {
-                self.gap = Some(self.tx.gap_before(&self.scan.index, &self.scan.range.from).await?);
-            }
+            let gap = match &self.gap {
+                _ if !gaps || first => None,
+                Some(gap) => Some(gap.clone()),
+                // Each time: it has to be as new as the rows.
+                None => Some(self.tx.gap_before(&self.scan.index, &self.scan.range.from).await?),
+            };
             let free = Free { from: self.at.clone(), to: row.clone().unwrap_or_else(|| self.scan.range.to.clone()), last: false };
             if let Some(key) = row {
-                let gap = self.gap.clone().filter(|_| gaps && !first);
                 if let Some(row) = self.take(key, gap, free).await? {
                     return Ok(Some(row));
                 }
@@ -974,8 +998,7 @@ impl LockCursor {
             }
             // The gap after the last row, if the range goes on after it.
             let whole = matches!(&self.gap, Some((k, true)) if self.at == self.scan.range.to && after(k) == self.at);
-            let from = self.gap.clone().filter(|_| gaps && !whole);
-            if self.nothing(free, from, next.unwrap_or_else(|| self.scan.index.end.clone())).await? {
+            if self.nothing(free, gap.filter(|_| !whole), next.unwrap_or_else(|| self.scan.index.end.clone())).await? {
                 self.done = true;
                 return Ok(None);
             }

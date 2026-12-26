@@ -250,6 +250,14 @@ impl Tree {
         out
     }
 
+    /// Whether a commit after `since` changed a key in `from..to`; also true if that isn't known in
+    /// memory any more.
+    pub fn changed_since(&self, from: &Bytes, to: &Bytes, since: u64) -> bool {
+        self.levels.covered > since
+            || self.frozen.iter().any(|f| f.covered > since && (f.tables.is_some() || f.mem.changed_since(from, to, since)))
+            || self.mem.changed_since(from, to, since)
+    }
+
     /// The version of `key` that `snapshot` sees.
     pub async fn get(&self, key: &[u8], snapshot: u64) -> Result<Option<Value>> {
         let seen = |hit: Option<(u64, Value)>| hit.filter(|(v, x)| *x != Value::Delete && !hidden(&self.drops, key, *v, snapshot)).map(|h| h.1);
