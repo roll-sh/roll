@@ -65,17 +65,25 @@ fn never_null(c: &mut Call, _: &Env) -> Result<()> {
 }
 
 /// What arithmetic makes of an operand: dates and times are numbers.
-fn numeric(t: &Type) -> Type {
+pub(crate) fn numeric(t: &Type) -> Type {
     match t.kind {
-        Kind::Null => Type::int(Kind::BigInt, false),
+        Kind::Null => Type { length: 23, scale: 0, ..Type::double() },
+        _ if t.literal_bits => Type { length: (t.length * 2).clamp(3, 20), ..Type::int(Kind::BigInt, t.unsigned) },
         Kind::Date => Type { length: 8, ..Type::new(Kind::BigInt) },
         Kind::DateTime | Kind::Timestamp if t.scale > 0 => Type::decimal(14 + t.scale as u32, t.scale),
         Kind::Time if t.scale > 0 => Type::decimal(7 + t.scale as u32, t.scale),
         Kind::DateTime | Kind::Timestamp => Type { length: 14, ..Type::new(Kind::BigInt) },
         Kind::Time => Type { length: 7, ..Type::new(Kind::BigInt) },
         _ if t.is_integer() || t.kind == Kind::Decimal => t.clone(),
-        _ => Type::double(),
+        // A number of decimals that was asked for goes on.
+        _ if t.is_real() => Type { length: 23, scale: t.scale, ..Type::double() },
+        _ => real_type(),
     }
+}
+
+/// A computed DOUBLE.
+pub(super) fn real_type() -> Type {
+    Type { length: 23, ..Type::double() }
 }
 
 /// Digits before the point an exact operand has at most.
@@ -88,11 +96,14 @@ fn arithmetic(c: &mut Call, env: &Env) -> Result<()> {
     let op = c.def.name;
     let unsigned = a.unsigned || b.unsigned;
     if a.is_real() || b.is_real() {
-        let mut t = Type::double();
-        let known = a.scale != NOT_FIXED && b.scale != NOT_FIXED && op != "/";
-        if known {
-            t.scale = if op == "*" { (a.scale + b.scale).min(NOT_FIXED) } else { a.scale.max(b.scale) };
+        let mut t = real_type();
+        if a.scale != NOT_FIXED && b.scale != NOT_FIXED {
+            t.scale = match op {
+                "/" => a.scale + env.div_precision_increment,
+                _ => a.scale.max(b.scale),
+            }.min(NOT_FIXED);
         }
+        t.unsigned = matches!(op, "%" | "mod") && a.unsigned;
         c.ty = t;
         return Ok(());
     }
@@ -122,7 +133,7 @@ fn arithmetic(c: &mut Call, env: &Env) -> Result<()> {
         _ => wa.max(wb) + 1,
     };
     c.ty = Type::decimal((whole + scale as u32).min(MAX_PRECISION), scale);
-    c.ty.unsigned = a.unsigned && b.unsigned;
+    c.ty.unsigned = a.unsigned && (b.unsigned || matches!(op, "%" | "mod"));
     Ok(())
 }
 
@@ -146,6 +157,9 @@ fn compute(c: &Call, a: &[Value], env: &mut Env, ints: Ints, reals: Reals, decim
     if c.ty.is_real() {
         let (x, y) = (cast::to_f64(&a[0], c.arg(0), env)?, cast::to_f64(&a[1], c.arg(1), env)?);
         return real(c, reals(x, y));
+    }
+    if let (Value::Int(x), Value::Int(y), true) = (&a[0], &a[1], c.ty.is_integer()) {
+        return integer(c, ints(*x as i128, *y as i128));
     }
     let (x, y) = (cast::to_decimal(&a[0], c.arg(0), env)?, cast::to_decimal(&a[1], c.arg(1), env)?);
     if c.ty.is_integer() {
@@ -218,13 +232,14 @@ fn rem(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
 }
 
 fn neg_type(c: &mut Call, _: &Env) -> Result<()> {
-    let a = numeric(c.arg(0));
+    let t = c.arg(0);
+    let a = if t.literal_bits || t.is_temporal() { Type { length: 17 + t.scale as u32, scale: t.scale, ..Type::double() } } else { numeric(t) };
     c.ty = match a.kind {
         Kind::Decimal => Type { unsigned: false, zerofill: false, ..a },
-        _ if a.is_real() => Type { unsigned: false, ..Type { scale: a.scale, ..Type::double() } },
+        _ if a.is_real() => Type { unsigned: false, ..a },
         // -9223372036854775808 is a BIGINT though its digits alone are not.
         _ => {
-            let big = matches!(&c.args[0].value, Some(Value::UInt(n)) if *n > 1 << 63) || matches!(&c.args[0].value, Some(Value::Int(i64::MIN)));
+            let big = matches!(&c.args[0].value, Some(Value::UInt(n)) if *n >= 1 << 63) || matches!(&c.args[0].value, Some(Value::Int(i64::MIN)));
             if big { Type::decimal(a.length.max(20), 0) } else { Type { length: a.length + 1, ..Type::new(Kind::BigInt) } }
         }
     };
@@ -235,7 +250,7 @@ fn neg(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
     if c.ty.is_real() {
         return Ok(Value::Real(-cast::to_f64(&a[0], c.arg(0), env)?));
     }
-    let d = cast::to_decimal(&a[0], c.arg(0), env)?.neg();
+    let d = -cast::to_decimal(&a[0], c.arg(0), env)?;
     if c.ty.is_integer() { integer(c, d.to_i128().unwrap_or(i128::MAX)) } else { Ok(Value::Decimal(d)) }
 }
 
@@ -243,8 +258,10 @@ fn neg(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
 fn bits_type(c: &mut Call, _: &Env) -> Result<()> {
     let binary = |i: usize| c.args.get(i).is_some_and(|a| a.ty.is_binary());
     let shift = matches!(c.def.name, "<<" | ">>");
-    c.ty = if binary(0) && (shift || c.args.len() == 1 || binary(1)) {
-        Type { ..c.args[0].ty.clone() }
+    let one = shift || c.args.len() == 1;
+    let literals = c.args.iter().take(if one { 1 } else { 2 }).all(|a| a.ty.literal_bits);
+    c.ty = if !literals && binary(0) && (one || binary(1)) {
+        Type { literal_bits: false, unsigned: false, ..c.args[0].ty.clone() }
     } else {
         Type { length: 21, ..Type::int(Kind::BigInt, true) }
     };
@@ -252,7 +269,7 @@ fn bits_type(c: &mut Call, _: &Env) -> Result<()> {
 }
 
 fn bits(c: &Call, a: &[Value], i: usize, env: &mut Env) -> Result<u64> {
-    Ok(cast::to_i128(&a[i], c.arg(i), env)? as u64)
+    cast::to_bits(&a[i], c.arg(i), env)
 }
 
 fn bitwise(c: &Call, a: &[Value], env: &mut Env, f: fn(u64, u64) -> u64) -> Result<Value> {
@@ -324,7 +341,7 @@ fn comparison(c: &mut Call, env: &Env) -> Result<()> {
 
 /// Compares argument `i` with argument `j`.
 fn comparator(c: &Call, i: usize, j: usize) -> Comparator {
-    Comparator::new(c.arg(i), c.arg(j), c.collation)
+    Comparator::new(&c.args[i], &c.args[j], c.collation)
 }
 
 fn compared(c: &Call, a: &[Value], env: &mut Env, test: fn(Ordering) -> bool) -> Result<Value> {
@@ -342,7 +359,7 @@ fn null_safe(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
 fn between_type(c: &mut Call, env: &Env) -> Result<()> {
     c.ty = boolean();
     c.mix_args(&[0, 1, 2], env)?;
-    c.data = Some(Arc::new([comparator(c, 0, 1), comparator(c, 0, 2)]));
+    c.data = Some(Arc::new(Comparator::between(&c.args[0], &c.args[1], &c.args[2], c.collation)));
     Ok(())
 }
 
@@ -360,7 +377,7 @@ fn between(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
 fn in_type(c: &mut Call, env: &Env) -> Result<()> {
     c.ty = boolean();
     c.mix_args(&(0..c.args.len()).collect::<Vec<_>>(), env)?;
-    c.data = Some(Arc::new((1..c.args.len()).map(|i| comparator(c, 0, i)).collect::<Vec<_>>()));
+    c.data = Some(Arc::new((1..c.args.len()).map(|i| if c.args.len() > 2 { comparator(c, 0, i).lenient() } else { comparator(c, 0, i) }).collect::<Vec<_>>()));
     Ok(())
 }
 
@@ -409,6 +426,10 @@ fn xor(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
 }
 
 fn not(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
+    if let Value::Json(j) = &a[0] {
+        env.warn(3986, "Evaluating a JSON value in SQL boolean context does an implicit comparison against JSON integer 0; if this is not what you want, consider converting JSON to a SQL numeric type with JSON_VALUE RETURNING");
+        return Ok(Value::bool(**j == crate::json::Json::Int(0)));
+    }
     Ok(Value::bool(cast::to_bool(&a[0], c.arg(0), env)? == Some(false)))
 }
 

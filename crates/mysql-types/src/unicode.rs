@@ -135,7 +135,9 @@ impl Uca {
 
     pub fn elements(&self, c: u32) -> Elements<'_> {
         // The oldest table's collations know only the first plane.
-        let c = if self.version == Version::V400 && c > 0xffff { 0xfffd } else { c };
+        if self.version == Version::V400 && c > 0xffff {
+            return Elements::Made([[0xfffd, 0, 0], [0; 3], [0; 3]], 1);
+        }
         match self.single.get(c) {
             // MySQL's collations know no contractions: a character's elements are its own.
             NONE if self.version == Version::V900 && (0xac00..=0xd7a3).contains(&c) => self.hangul(c),
@@ -147,11 +149,14 @@ impl Uca {
     fn hangul(&self, c: u32) -> Elements<'_> {
         let s = c - 0xac00;
         let jamo = [0x1100 + s / 588, 0x1161 + s % 588 / 28, 0x11a7 + s % 28];
-        let n = if s % 28 == 0 { 2 } else { 3 };
+        let n = if s.is_multiple_of(28) { 2 } else { 3 };
         let mut out = [[0; 3]; 3];
         for (o, j) in out.iter_mut().zip(jamo).take(n) {
             *o = self.elements(j).first().copied().unwrap_or_default();
-            o[2] = 3;
+            // What the server has; the others keep their jamos' weight.
+            if c >= 0xd700 {
+                o[2] = 3;
+            }
         }
         Elements::Made(out, n)
     }
@@ -160,7 +165,7 @@ impl Uca {
         let v9 = self.version == Version::V900;
         let compat = matches!(c, 0xfa0e | 0xfa0f | 0xfa11 | 0xfa13 | 0xfa14 | 0xfa1f | 0xfa21 | 0xfa23 | 0xfa24 | 0xfa27..=0xfa29);
         let extended = matches!(c, 0x3400..=0x4db5) || v9 && matches!(c, 0x20000..=0x2a6d6 | 0x2a700..=0x2b734 | 0x2b740..=0x2b81d | 0x2b820..=0x2cea1);
-        let (first, second) = if v9 && matches!(c, 0x17000..=0x187ff | 0x18800..=0x18aff) {
+        let (first, second) = if v9 && matches!(c, 0x17000..=0x18aff) {
             (0xfb00, c - 0x17000)
         } else {
             let base = if (0x4e00..=if v9 { 0x9fd5 } else { 0x9fa5 }).contains(&c) || compat && self.version != Version::V400 {
