@@ -94,7 +94,7 @@ impl Session {
                 self.completed(c, more, sink).await
             }
             S::Rollback(c) => {
-                self.roll_back();
+                self.roll_back().await;
                 self.completed(c, more, sink).await
             }
             S::Savepoint(name) => {
@@ -687,7 +687,7 @@ impl Session {
         let alone = !self.transaction.begun && self.vars.on("autocommit");
         match out {
             Ok(_) if alone => return self.commit().await,
-            Err(e) if alone || matches!(e.code, 1213 | 1053) => self.roll_back(),
+            Err(e) if alone || matches!(e.code, 1213 | 1053) => self.roll_back().await,
             _ => {}
         }
         Ok(())
