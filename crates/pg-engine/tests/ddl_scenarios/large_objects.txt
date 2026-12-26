@@ -167,3 +167,46 @@ s1: BEGIN
 s1: SELECT lo_put(4243, 0, 'one')
 s2: SELECT lo_truncate(lo_open(4243, 393216), 10)
 s1: COMMIT
+== GRANT by the owner that was, beside ALTER OWNER
+s0: SELECT lo_create(7001); ALTER LARGE OBJECT 7001 OWNER TO rvo; GRANT SELECT ON LARGE OBJECT 7001 TO rvp
+s1: BEGIN
+s1: ALTER LARGE OBJECT 7001 OWNER TO rvp
+s2@rvo: GRANT SELECT ON LARGE OBJECT 7001 TO PUBLIC
+s1: COMMIT
+F: SELECT oid, lomowner::regrole, lomacl, obj_description(oid, 'pg_largeobject') FROM pg_largeobject_metadata ORDER BY 1
+== REVOKE by the owner that was, beside ALTER OWNER
+s0: SELECT lo_create(7001); ALTER LARGE OBJECT 7001 OWNER TO rvo; GRANT SELECT ON LARGE OBJECT 7001 TO rvp
+s1: BEGIN
+s1: ALTER LARGE OBJECT 7001 OWNER TO rvp
+s2@rvo: REVOKE SELECT ON LARGE OBJECT 7001 FROM rvp
+s1: COMMIT
+F: SELECT oid, lomowner::regrole, lomacl, obj_description(oid, 'pg_largeobject') FROM pg_largeobject_metadata ORDER BY 1
+== COMMENT by the owner that was, beside ALTER OWNER
+s0: SELECT lo_create(7001); ALTER LARGE OBJECT 7001 OWNER TO rvo; GRANT SELECT ON LARGE OBJECT 7001 TO rvp
+s1: BEGIN
+s1: ALTER LARGE OBJECT 7001 OWNER TO rvp
+s2@rvo: COMMENT ON LARGE OBJECT 7001 IS 'mine'
+s1: COMMIT
+F: SELECT oid, lomowner::regrole, lomacl, obj_description(oid, 'pg_largeobject') FROM pg_largeobject_metadata ORDER BY 1
+== GRANT by who becomes the owner
+s0: SELECT lo_create(7001); ALTER LARGE OBJECT 7001 OWNER TO rvo; GRANT SELECT ON LARGE OBJECT 7001 TO rvp
+s1: BEGIN
+s1: ALTER LARGE OBJECT 7001 OWNER TO rvp
+s2@rvp: GRANT SELECT ON LARGE OBJECT 7001 TO PUBLIC
+s1: COMMIT
+F: SELECT oid, lomowner::regrole, lomacl, obj_description(oid, 'pg_largeobject') FROM pg_largeobject_metadata ORDER BY 1
+== DROP OWNED of the owner that was, beside ALTER OWNER
+s0: SELECT lo_create(7001); ALTER LARGE OBJECT 7001 OWNER TO rvo; GRANT SELECT ON LARGE OBJECT 7001 TO rvp
+s1: BEGIN
+s1: ALTER LARGE OBJECT 7001 OWNER TO rvp
+s2: DROP OWNED BY rvo
+s1: COMMIT
+F: SELECT oid, lomowner::regrole, lomacl, obj_description(oid, 'pg_largeobject') FROM pg_largeobject_metadata ORDER BY 1
+== ALTER OWNER by a member of the owner, no longer
+s0: CREATE ROLE lo_m; CREATE ROLE lo_o; GRANT lo_o TO lo_m; SELECT lo_create(7001); ALTER LARGE OBJECT 7001 OWNER TO lo_o
+s1: BEGIN
+s1: COMMENT ON LARGE OBJECT 7001 IS 'x'; REVOKE lo_o FROM lo_m
+s2@lo_m: ALTER LARGE OBJECT 7001 OWNER TO lo_m
+s1: COMMIT
+F: SELECT oid, lomowner::regrole, lomacl, obj_description(oid, 'pg_largeobject') FROM pg_largeobject_metadata ORDER BY 1
+F: SELECT lo_unlink(7001); DROP OWNED BY lo_m, lo_o; DROP ROLE lo_m, lo_o

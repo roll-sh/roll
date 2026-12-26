@@ -2587,7 +2587,9 @@ impl Binder<'_, '_> {
         }
         if view.is_some() || updatable.is_some() {
             self.want_sys = false;
-        } else if !self.want_sys && self.policies_read_sys(t) && self.rls_enabled(t)? {
+        }
+        // (For its policies; a statement on a view can't name them.)
+        if view.is_none() && !self.want_sys && self.policies_read_sys(t) && self.as_target_role(updatable, |b| b.rls_enabled(t))? {
             self.want_sys = true;
         }
         let mut rel = match updatable {
@@ -2596,7 +2598,7 @@ impl Binder<'_, '_> {
         };
         rel.key_col = Some(n);
         rel.target = true;
-        if self.want_sys {
+        if self.want_sys && updatable.is_none() {
             rel.sys_col = Some(n + 1);
         }
         match updatable {
@@ -2960,9 +2962,8 @@ impl Binder<'_, '_> {
             && (!self.cat.children(t.oid).is_empty() || t.partkey.is_some());
         if inh
             || (tview.is_none()
-                && view.is_none()
                 && self.policies_read_sys(t)
-                && self.rls_enabled(t)?)
+                && self.as_target_role(view, |b| b.rls_enabled(t))?)
         {
             self.want_sys = true;
         }
@@ -2972,7 +2973,7 @@ impl Binder<'_, '_> {
         };
         trel.key_col = Some(n);
         trel.target = true;
-        if self.want_sys {
+        if self.want_sys && view.is_none() {
             trel.sys_col = Some(n + 1);
         }
         match view {
@@ -3055,7 +3056,7 @@ impl Binder<'_, '_> {
             }
         }
         let rls = self.as_target_role(view, |b| b.rls_enabled(t))?;
-        self.rls_sys = trel.sys_col;
+        self.rls_sys = self.want_sys.then_some(n + 1);
         if rls && reads && let Some(q) = self.as_target_role(view, |b| b.rls_using(t, super::rls::SELECT, None))? {
             // Rows the user can't see never match. (Ahead of a view's quals.)
             visible = also(Some(Expr::And(q.clone())), visible);
@@ -3305,7 +3306,7 @@ impl Binder<'_, '_> {
             visible: visible.map(|v| v.remap_cols(&|c| c + off)),
             returning,
             old_new,
-            sys: self.want_sys && tview.is_none() && (view.is_none() || inh),
+            sys: self.want_sys && tview.is_none(),
             members,
             route,
             alias: ast::shown_alias(rv),

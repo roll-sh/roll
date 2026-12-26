@@ -291,23 +291,30 @@ impl MergeNode {
                     Locked::Newer(bytes) => {
                         // Updated concurrently: re-check the join and the WHEN clauses
                         // against the new version.
-                        let read = p.join_cond.as_ref().filter(|c| super::epq::finds(c)).map(|_| row.clone());
+                        // (pull_up_sublinks: of an outer join's condition only what reads nothing but its nullable
+                        // side is made a join, below it. The target is that with WHEN NOT MATCHED [BY TARGET]; with
+                        // BY SOURCE it isn't, and the sub-selects stay what they are, asked again by `holds`.)
+                        let acts = |w: MergeWhen| p.actions.iter().any(|a| a.when == w && !matches!(a.cmd, MergeCmd::Nothing));
+                        let (by_source, by_target) = (acts(MergeWhen::NotMatchedBySource), acts(MergeWhen::NotMatchedByTarget));
+                        let mut found = Vec::new();
+                        if let Some(c) = p.join_cond.as_ref().filter(|_| !by_source) {
+                            crate::sql::binder::optimize::conjuncts(c.clone(), &mut found);
+                            found.retain(|c| super::epq::finds(c) && (!by_target || c.columns().iter().all(|&i| i >= off)));
+                        }
+                        let read = (!found.is_empty()).then(|| row.clone());
                         let map = member.map(|m| &p.members[m].map[..]);
                         let fresh = super::epq::put_newer(&mut row, off, p.sys, (&t, map, &dkey), &bytes, ctx)?;
                         child_old = member.map(|_| fresh);
                         let holds = |c: &Option<crate::sql::expr::Expr>| c.as_ref().map_or(Ok(true), |c| eval_bool(c, &row, ctx));
                         // (As 18.6, a row that had no source row isn't checked again.)
                         let seen = !has_source || holds(&p.visible)?;
-                        let acts = |w: MergeWhen| p.actions.iter().any(|a| a.when == w && !matches!(a.cmd, MergeCmd::Nothing));
-                        if !seen && acts(MergeWhen::NotMatchedBySource) && !acts(MergeWhen::NotMatchedByTarget) {
+                        if !seen && by_source && !by_target {
                             // (Its join returns target rows only, and this one is no longer there for it.)
                             return Ok(None);
                         }
                         let mut joined = seen && holds(&p.join_cond)?;
-                        // (A FULL join's condition keeps its sub-selects.)
-                        let full = acts(MergeWhen::NotMatchedBySource) && acts(MergeWhen::NotMatchedByTarget);
-                        if let (Some(read), Some(c), true, false) = (&read, &p.join_cond, joined, full) {
-                            joined = super::epq::found_again(c, read, &row, ctx)?;
+                        if let (Some(read), true) = (&read, joined) {
+                            joined = found.iter().try_fold(true, |all, c| Ok::<_, Error>(all && super::epq::found_again(c, read, &row, ctx)?))?;
                         }
                         if has_source && !joined {
                             let mut source_only = row.clone();
@@ -357,9 +364,9 @@ impl MergeNode {
                 Some(m) => project(&p.members[m].map, r),
                 None => r.clone(),
             };
-            // (Its key and system columns too, where a policy may read them.)
+            // (Its system columns too, after its own, where a policy reads them.)
             let existing = |r: &Row| match p.sys {
-                true => r.iter().chain(&row[kpos..kpos + 1 + NUM_SYS_COLS]).cloned().collect(),
+                true => r.iter().chain(&row[kpos + 1..kpos + 1 + NUM_SYS_COLS]).cloned().collect(),
                 false => r.clone(),
             };
             match cmd {

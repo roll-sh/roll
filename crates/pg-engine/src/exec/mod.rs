@@ -985,6 +985,8 @@ pub struct Instr {
     /// build, keyed by the Hash's node (a Parallel Hash's Memory Usage in EXPLAIN:
     /// `hashjoin::parallel_memory_kb`).
     pub hash_tuples: RefCell<HashMap<usize, Vec<Arc<[(u32, u32)]>>>>,
+    /// Nodes run in place of the plan's own, which they count as (`rowmarks::with_copies`).
+    pub made_of: RefCell<HashMap<usize, usize>>,
 }
 
 impl Instr {
@@ -992,7 +994,13 @@ impl Instr {
         self.nodes.borrow().get(&key).copied()
     }
 
+    /// The plan's node that `key` runs for.
+    pub(crate) fn own(&self, key: usize) -> usize {
+        self.made_of.borrow().get(&key).copied().unwrap_or(key)
+    }
+
     pub(crate) fn update(&self, key: usize, f: impl FnOnce(&mut NodeStats)) {
+        let key = self.own(key);
         f(self.nodes.borrow_mut().entry(key).or_default())
     }
 

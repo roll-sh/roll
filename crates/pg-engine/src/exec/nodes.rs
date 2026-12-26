@@ -1206,11 +1206,10 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
         } => {
             // (Row marks: ExecutorStart takes es_output_cid.)
             ctx.txn.borrow_mut().output_cid();
-            // (Not under EXPLAIN ANALYZE, whose counts are by the plan's own nodes.)
-            let (input, copies) = match ctx.instr.borrow().is_none().then(|| crate::sql::paths::with_copies(input)).flatten() {
-                Some((p, copies)) => (Arc::new(p), copies),
-                None => (input.clone(), Default::default()),
-            };
+            let (input, copies) = ctx.sess.row_copies.borrow_mut().of(input).unwrap_or_else(|| (input.clone(), Default::default()));
+            if let Some(i) = &*ctx.instr.borrow() {
+                i.made_of.borrow_mut().extend(copies.nodes.iter().copied());
+            }
             Box::new(LockRowsNode {
                 node: open(&input, ctx)?,
                 plan: input,
@@ -1237,7 +1236,7 @@ struct LockRowsNode {
     plan: Arc<Plan>,
     marks: Arc<Vec<crate::sql::plan::LockMark>>,
     /// The sources that are no tables, whose rows `plan` returns too: a recheck joins the same ones.
-    copies: crate::sql::paths::Copies,
+    copies: Arc<crate::sql::paths::Copies>,
     width: usize,
 }
 
@@ -9423,7 +9422,7 @@ impl HashTuples {
     fn record(self, plan: &Arc<Plan>, instr: &super::Instr) {
         let tuples: Arc<[(u32, u32)]> = self.out.into();
         for k in hashed_keys(plan) {
-            instr.hash_tuples.borrow_mut().entry(k).or_default().push(tuples.clone());
+            instr.hash_tuples.borrow_mut().entry(instr.own(k)).or_default().push(tuples.clone());
         }
     }
 }

@@ -1521,10 +1521,7 @@ impl Ddl<'_, '_> {
         let me = self.me();
         let db_owner = self.db_owner();
         let stored = match t.kind {
-            ObjKind::LargeObject => {
-                crate::largeobj::lock_meta(&mut self.ctx.txn.borrow_mut(), t.oid)?;
-                self.lo_meta(t.oid)?.acl
-            }
+            ObjKind::LargeObject => self.lo_meta(t.oid)?.acl,
             _ => self.cat.acl(t.kind, t.oid, sub).cloned(),
         };
         let old = match &stored {
@@ -1628,6 +1625,20 @@ impl Ddl<'_, '_> {
         crate::largeobj::existing(&self.ctx.txn.borrow(), oid, crate::largeobj::Snap::Latest)
     }
 
+    /// Large object `oid`, locked to change it, as it is under the lock, and `cat` with what others have committed by
+    /// then: its owner, its rights and those of whoever asks are the ones to go by. (Asked before the wait, who had just
+    /// given the object away could still grant rights on it.)
+    pub(super) fn locked_lo(&mut self, oid: u32) -> Result<crate::largeobj::LoMeta> {
+        self.lo_meta(oid)?;
+        {
+            let mut txn = self.ctx.txn.borrow_mut();
+            crate::largeobj::lock_meta(&mut txn, oid)?;
+            txn.accept_catalog()?;
+        }
+        self.refresh_catalog()?;
+        self.lo_meta(oid)
+    }
+
     pub(super) fn lo_put(&mut self, oid: u32, m: &crate::largeobj::LoMeta) -> Result<()> {
         crate::largeobj::put_meta(&mut self.ctx.txn.borrow_mut(), oid, m)
     }
@@ -1638,7 +1649,7 @@ impl Ddl<'_, '_> {
     }
 
     /// The objects a GRANT names.
-    fn grant_targets(&self, s: &pb::GrantStmt, objtype: pb::ObjectType) -> Result<Vec<Target>> {
+    fn grant_targets(&mut self, s: &pb::GrantStmt, objtype: pb::ObjectType) -> Result<Vec<Target>> {
         use pb::ObjectType as O;
         let mut out = Vec::new();
         let in_schema = s.targtype == pb::GrantTargetType::AclTargetAllInSchema as i32;
@@ -1904,7 +1915,7 @@ impl Ddl<'_, '_> {
                 }
                 (O::ObjectLargeobject, _) => {
                     let oid = node_oid(Some(n), self.ctx.fmt())?;
-                    let m = self.lo_meta(oid)?;
+                    let m = self.locked_lo(oid)?;
                     // Postgres names it "large object N" in both the warnings and the errors.
                     out.push(Target {
                         kind: ObjKind::LargeObject,
@@ -2916,6 +2927,8 @@ impl Ddl<'_, '_> {
                     self.set_owner(kind, d.objid, new);
                 }
                 DEFACL | depend::USER_MAPPING => {}
+                // (Given to somebody else while it was waited for: it isn't theirs any more.)
+                crate::largeobj::CLASS_OID if self.locked_lo(d.objid)?.owner != d.role => {}
                 class => {
                     self.give(class, d.objid, new)?;
                 }
@@ -3038,13 +3051,15 @@ impl Ddl<'_, '_> {
             revoke_roles_cascade(&mut a.acl, &others, owner);
         }
         // Large objects they own go; the others lose their privileges.
-        for (oid, mut m) in self.large_objects()? {
-            if m.acl.as_ref().is_some_and(|a| a.iter().any(|i| roles.contains(&i.grantee))) && !roles.contains(&m.owner) {
-                crate::largeobj::lock_meta(&mut self.ctx.txn.borrow_mut(), oid)?;
-                let now = crate::largeobj::meta(&self.ctx.txn.borrow(), oid, crate::largeobj::Snap::Latest)?;
-                let Some(now) = now else { continue };
-                m = now;
+        for (oid, m) in self.large_objects()? {
+            let theirs = |m: &crate::largeobj::LoMeta| roles.contains(&m.owner) || m.acl.iter().flatten().any(|i| roles.contains(&i.grantee));
+            if !theirs(&m) {
+                continue;
             }
+            // (As it is once it is locked: given to somebody else meanwhile, it isn't theirs to drop.)
+            crate::largeobj::lock_meta(&mut self.ctx.txn.borrow_mut(), oid)?;
+            let now = crate::largeobj::meta(&self.ctx.txn.borrow(), oid, crate::largeobj::Snap::Latest)?;
+            let Some(mut m) = now.filter(theirs) else { continue };
             if roles.contains(&m.owner) {
                 let mut txn = self.ctx.txn.borrow_mut();
                 txn.lo_close_all(oid);

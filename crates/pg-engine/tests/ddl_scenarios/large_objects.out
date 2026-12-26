@@ -387,3 +387,94 @@ s1: COMMIT
   s2 <- ERR 23505 duplicate key value violates unique constraint "pg_largeobject_loid_pn_index"
 F3
 F15
+== GRANT by the owner that was, beside ALTER OWNER
+s0: SELECT lo_create(7001); ALTER LARGE OBJECT 7001 OWNER TO rvo; GRANT SELECT ON LARGE OBJECT 7001 TO rvp
+  s0 <- 7001
+s1: BEGIN
+  s1 <- ok
+s1: ALTER LARGE OBJECT 7001 OWNER TO rvp
+  s1 <- ok
+s2@rvo: GRANT SELECT ON LARGE OBJECT 7001 TO PUBLIC
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42501 permission denied for large object large object 7001
+F16= 3
+F12
+F17= 4242|postgres|NULL|NULL ; 4243|postgres|NULL|NULL ; 7001|rvp|{rvp=rw/rvp}|NULL
+== REVOKE by the owner that was, beside ALTER OWNER
+s0: SELECT lo_create(7001); ALTER LARGE OBJECT 7001 OWNER TO rvo; GRANT SELECT ON LARGE OBJECT 7001 TO rvp
+  s0 <- 7001
+s1: BEGIN
+  s1 <- ok
+s1: ALTER LARGE OBJECT 7001 OWNER TO rvp
+  s1 <- ok
+s2@rvo: REVOKE SELECT ON LARGE OBJECT 7001 FROM rvp
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42501 permission denied for large object large object 7001
+F16
+F12
+F17
+== COMMENT by the owner that was, beside ALTER OWNER
+s0: SELECT lo_create(7001); ALTER LARGE OBJECT 7001 OWNER TO rvo; GRANT SELECT ON LARGE OBJECT 7001 TO rvp
+  s0 <- 7001
+s1: BEGIN
+  s1 <- ok
+s1: ALTER LARGE OBJECT 7001 OWNER TO rvp
+  s1 <- ok
+s2@rvo: COMMENT ON LARGE OBJECT 7001 IS 'mine'
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42501 must be owner of large object 7001
+F16
+F12
+F17
+== GRANT by who becomes the owner
+s0: SELECT lo_create(7001); ALTER LARGE OBJECT 7001 OWNER TO rvo; GRANT SELECT ON LARGE OBJECT 7001 TO rvp
+  s0 <- 7001
+s1: BEGIN
+  s1 <- ok
+s1: ALTER LARGE OBJECT 7001 OWNER TO rvp
+  s1 <- ok
+s2@rvp: GRANT SELECT ON LARGE OBJECT 7001 TO PUBLIC
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F16
+F12
+F18= 4242|postgres|NULL|NULL ; 4243|postgres|NULL|NULL ; 7001|rvp|{rvp=rw/rvp,=r/rvp}|NULL
+== DROP OWNED of the owner that was, beside ALTER OWNER
+s0: SELECT lo_create(7001); ALTER LARGE OBJECT 7001 OWNER TO rvo; GRANT SELECT ON LARGE OBJECT 7001 TO rvp
+  s0 <- 7001
+s1: BEGIN
+  s1 <- ok
+s1: ALTER LARGE OBJECT 7001 OWNER TO rvp
+  s1 <- ok
+s2: DROP OWNED BY rvo
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F16
+F12
+F17
+== ALTER OWNER by a member of the owner, no longer
+s0: CREATE ROLE lo_m; CREATE ROLE lo_o; GRANT lo_o TO lo_m; SELECT lo_create(7001); ALTER LARGE OBJECT 7001 OWNER TO lo_o
+  s0 <- 7001
+s1: BEGIN
+  s1 <- ok
+s1: COMMENT ON LARGE OBJECT 7001 IS 'x'; REVOKE lo_o FROM lo_m
+  s1 <- ok
+s2@lo_m: ALTER LARGE OBJECT 7001 OWNER TO lo_m
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42501 must be owner of large object 7001
+F16
+F12
+F19= 4242|postgres|NULL|NULL ; 4243|postgres|NULL|NULL ; 7001|lo_o|NULL|x
+F1

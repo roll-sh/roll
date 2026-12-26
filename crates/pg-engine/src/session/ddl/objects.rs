@@ -5071,7 +5071,7 @@ impl Ddl<'_, '_> {
         };
         if kind == O::ObjectLargeobject {
             let oid = super::privs::node_oid(obj, self.ctx.fmt())?;
-            let m = self.lo_meta(oid)?;
+            let mut m = self.locked_lo(oid)?;
             let compat = self
                 .ctx
                 .sess
@@ -5083,9 +5083,6 @@ impl Ddl<'_, '_> {
             // (With lo_compat_privileges large objects have no rights: anybody's.)
             let owner = if compat { self.me() } else { m.owner };
             let may = self.require_owner(owner, "large object", &oid.to_string())?;
-            crate::largeobj::lock_meta(&mut self.ctx.txn.borrow_mut(), oid)?;
-            // (As it is now, if it still is.)
-            let mut m = self.lo_meta(oid)?;
             m.comment = (!s.comment.is_empty()).then(|| s.comment.clone());
             self.lo_put(oid, &m)?;
             super::event_trigger::collect_comment(&self.cat, kind, oid, 0);

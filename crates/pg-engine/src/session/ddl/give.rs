@@ -256,8 +256,7 @@ impl Ddl<'_, '_> {
                 may
             }
             crate::largeobj::CLASS_OID => {
-                crate::largeobj::lock_meta(&mut self.ctx.txn.borrow_mut(), oid)?;
-                let mut m = self.lo_meta(oid)?;
+                let mut m = self.locked_lo(oid)?;
                 if m.owner == new {
                     return Ok(None);
                 }

@@ -19,6 +19,8 @@ S: CREATE TABLE lim(lo int, hi int)
 S: INSERT INTO lim VALUES (0,15),(5,700),(16,1000)
 S: CREATE TABLE q(id int PRIMARY KEY, state text, tries int)
 S: INSERT INTO q SELECT i, 'new', 0 FROM generate_series(1, 5) i
+S: CREATE TABLE mq(g int); INSERT INTO mq VALUES (1),(2); CREATE TABLE ms(id int, h int); INSERT INTO ms VALUES (1,1),(2,2); CREATE TABLE mlim(lo int, hi int); INSERT INTO mlim VALUES (1,1),(2,9)
+S: CREATE TABLE fu(id int, g int, w int); INSERT INTO fu VALUES (1,1,5),(2,2,50),(3,1,5)
 F: SELECT tableoid::regclass, * FROM t ORDER BY id, amount
 == UPDATE with a table beside another column
 s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
@@ -2193,4 +2195,340 @@ s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CRE
 s1: BEGIN
 s1: UPDATE t SET amount = 777 WHERE id = 1
 s2: UPDATE t SET note = t.ctid::text WHERE k = 1 RETURNING id, amount, note, ctid
+s1: COMMIT
+== MERGE, EXISTS on the target, by source DELETE, beside to another match
+s0: CREATE TABLE t(id int, amount int, v int DEFAULT 0); INSERT INTO t VALUES (1,1),(2,2)
+s1: BEGIN
+s1: UPDATE t SET amount = 2 WHERE id = 1
+s2: MERGE INTO t USING ms ON ms.id = t.id AND EXISTS (SELECT 1 FROM mq WHERE mq.g = t.amount) WHEN MATCHED THEN UPDATE SET v = t.v + 1 WHEN NOT MATCHED BY SOURCE THEN DELETE RETURNING merge_action(), t.*
+s1: COMMIT
+== MERGE, IN on the target, by source nothing, beside to another match
+s0: CREATE TABLE t(id int, amount int, v int DEFAULT 0); INSERT INTO t VALUES (1,1),(2,2)
+s1: BEGIN
+s1: UPDATE t SET amount = 2 WHERE id = 1
+s2: MERGE INTO t USING ms ON ms.id = t.id AND t.amount IN (SELECT g FROM mq) WHEN MATCHED THEN UPDATE SET v = t.v + 1 WHEN NOT MATCHED BY SOURCE THEN DO NOTHING RETURNING merge_action(), t.*
+s1: COMMIT
+== MERGE, EXISTS on the target, by target, beside to another match
+s0: CREATE TABLE t(id int, amount int, v int DEFAULT 0); INSERT INTO t VALUES (1,1),(2,2)
+s1: BEGIN
+s1: UPDATE t SET amount = 2 WHERE id = 1
+s2: MERGE INTO t USING ms ON ms.id = t.id AND EXISTS (SELECT 1 FROM mq WHERE mq.g = t.amount) WHEN MATCHED THEN UPDATE SET v = t.v + 1 WHEN NOT MATCHED THEN INSERT VALUES (ms.id + 50, ms.h, -1) RETURNING merge_action(), t.*
+s1: COMMIT
+== MERGE, EXISTS on both, by target, beside to another match
+s0: CREATE TABLE t(id int, amount int, v int DEFAULT 0); INSERT INTO t VALUES (1,1),(2,2)
+s1: BEGIN
+s1: UPDATE t SET amount = 2 WHERE id = 1
+s2: MERGE INTO t USING ms ON ms.id = t.id AND EXISTS (SELECT 1 FROM mq WHERE mq.g = t.amount AND ms.h < 9) WHEN MATCHED THEN UPDATE SET v = t.v + 1 WHEN NOT MATCHED THEN INSERT VALUES (ms.id + 50, ms.h, -1) RETURNING merge_action(), t.*
+s1: COMMIT
+== MERGE, IN on both, by target nothing, beside to another match
+s0: CREATE TABLE t(id int, amount int, v int DEFAULT 0); INSERT INTO t VALUES (1,1),(2,2)
+s1: BEGIN
+s1: UPDATE t SET amount = 2 WHERE id = 1
+s2: MERGE INTO t USING ms ON ms.id = t.id AND t.amount IN (SELECT g FROM mq WHERE ms.h < 9) WHEN MATCHED THEN UPDATE SET v = t.v + 1 WHEN NOT MATCHED THEN DO NOTHING RETURNING merge_action(), t.*
+s1: COMMIT
+== MERGE, EXISTS on the target, both, beside to another match
+s0: CREATE TABLE t(id int, amount int, v int DEFAULT 0); INSERT INTO t VALUES (1,1),(2,2)
+s1: BEGIN
+s1: UPDATE t SET amount = 2 WHERE id = 1
+s2: MERGE INTO t USING ms ON ms.id = t.id AND EXISTS (SELECT 1 FROM mq WHERE mq.g = t.amount) WHEN MATCHED THEN UPDATE SET v = t.v + 1 WHEN NOT MATCHED THEN INSERT VALUES (ms.id + 50, ms.h, -1) WHEN NOT MATCHED BY SOURCE THEN UPDATE SET v = -9 RETURNING merge_action(), t.*
+s1: COMMIT
+== MERGE, EXISTS on both, matched, beside to another match
+s0: CREATE TABLE t(id int, amount int, v int DEFAULT 0); INSERT INTO t VALUES (1,1),(2,2)
+s1: BEGIN
+s1: UPDATE t SET amount = 2 WHERE id = 1
+s2: MERGE INTO t USING ms ON ms.id = t.id AND EXISTS (SELECT 1 FROM mq WHERE mq.g = t.amount AND ms.h < 9) WHEN MATCHED THEN UPDATE SET v = t.v + 1  RETURNING merge_action(), t.*
+s1: COMMIT
+== MERGE, IN on both, by source DELETE, beside to none
+s0: CREATE TABLE t(id int, amount int, v int DEFAULT 0); INSERT INTO t VALUES (1,1),(2,2)
+s1: BEGIN
+s1: UPDATE t SET amount = 9 WHERE id = 1
+s2: MERGE INTO t USING ms ON ms.id = t.id AND t.amount IN (SELECT g FROM mq WHERE ms.h < 9) WHEN MATCHED THEN UPDATE SET v = t.v + 1 WHEN NOT MATCHED BY SOURCE THEN DELETE RETURNING merge_action(), t.*
+s1: COMMIT
+== MERGE, EXISTS between, by target, beside to another match
+s0: CREATE TABLE t(id int, amount int, v int DEFAULT 0); INSERT INTO t VALUES (1,1),(2,2)
+s1: BEGIN
+s1: UPDATE t SET amount = 2 WHERE id = 1
+s2: MERGE INTO t USING ms ON ms.id = t.id AND EXISTS (SELECT 1 FROM mlim WHERE t.amount BETWEEN lo AND hi) WHEN MATCHED THEN UPDATE SET v = t.v + 1 WHEN NOT MATCHED THEN INSERT VALUES (ms.id + 50, ms.h, -1) RETURNING merge_action(), t.*
+s1: COMMIT
+== MERGE, two, by target, beside to another match
+s0: CREATE TABLE t(id int, amount int, v int DEFAULT 0); INSERT INTO t VALUES (1,1),(2,2)
+s1: BEGIN
+s1: UPDATE t SET amount = 2 WHERE id = 1
+s2: MERGE INTO t USING ms ON ms.id = t.id AND t.amount IN (SELECT g FROM mq) AND EXISTS (SELECT 1 FROM mlim WHERE ms.h BETWEEN lo AND hi AND t.amount > 0) WHEN MATCHED THEN UPDATE SET v = t.v + 1 WHEN NOT MATCHED THEN INSERT VALUES (ms.id + 50, ms.h, -1) RETURNING merge_action(), t.*
+s1: COMMIT
+== MERGE, two, by source DELETE, beside to another match
+s0: CREATE TABLE t(id int, amount int, v int DEFAULT 0); INSERT INTO t VALUES (1,1),(2,2)
+s1: BEGIN
+s1: UPDATE t SET amount = 2 WHERE id = 1
+s2: MERGE INTO t USING ms ON ms.id = t.id AND t.amount IN (SELECT g FROM mq) AND EXISTS (SELECT 1 FROM mlim WHERE ms.h BETWEEN lo AND hi AND t.amount > 0) WHEN MATCHED THEN UPDATE SET v = t.v + 1 WHEN NOT MATCHED BY SOURCE THEN DELETE RETURNING merge_action(), t.*
+s1: COMMIT
+== MERGE, under OR, by source DELETE, beside to another match
+s0: CREATE TABLE t(id int, amount int, v int DEFAULT 0); INSERT INTO t VALUES (1,1),(2,2)
+s1: BEGIN
+s1: UPDATE t SET amount = 2 WHERE id = 1
+s2: MERGE INTO t USING ms ON ms.id = t.id AND (t.amount IN (SELECT g FROM mq) OR t.v > 5) WHEN MATCHED THEN UPDATE SET v = t.v + 1 WHEN NOT MATCHED BY SOURCE THEN DELETE RETURNING merge_action(), t.*
+s1: COMMIT
+== MERGE, IN on the source, both, beside the join too
+s0: CREATE TABLE t(id int, amount int, v int DEFAULT 0); INSERT INTO t VALUES (1,1),(2,2)
+s1: BEGIN
+s1: UPDATE t SET id = 3, amount = 2 WHERE id = 1
+s2: MERGE INTO t USING ms ON ms.id = t.id AND ms.h IN (SELECT g FROM mq) WHEN MATCHED THEN UPDATE SET v = t.v + 1 WHEN NOT MATCHED THEN INSERT VALUES (ms.id + 50, ms.h, -1) WHEN NOT MATCHED BY SOURCE THEN UPDATE SET v = -9 RETURNING merge_action(), t.*
+s1: COMMIT
+== MERGE, EXISTS on the target, by source DELETE, beside another column
+s0: CREATE TABLE t(id int, amount int, v int DEFAULT 0); INSERT INTO t VALUES (1,1),(2,2)
+s1: BEGIN
+s1: UPDATE t SET v = 7 WHERE id = 1
+s2: MERGE INTO t USING ms ON ms.id = t.id AND EXISTS (SELECT 1 FROM mq WHERE mq.g = t.amount) WHEN MATCHED THEN UPDATE SET v = t.v + 1 WHEN NOT MATCHED BY SOURCE THEN DELETE RETURNING merge_action(), t.*
+s1: COMMIT
+== FOR UPDATE, ctid, beside the join, away
+s0: CREATE TABLE t(id int, amount int, v int); INSERT INTO t VALUES (1,1,10),(2,2,20),(3,NULL,30)
+s1: BEGIN
+s1: UPDATE t SET amount = 2 WHERE id = 1
+s2: SELECT t.ctid, t.id, fu.w FROM t JOIN fu ON fu.g = t.amount ORDER BY t.id, fu.w FOR UPDATE OF t
+s1: COMMIT
+== FOR UPDATE, xmin of both, beside the join, away
+s0: CREATE TABLE t(id int, amount int, v int); INSERT INTO t VALUES (1,1,10),(2,2,20),(3,NULL,30)
+s1: BEGIN
+s1: UPDATE t SET amount = 2 WHERE id = 1
+s2: SELECT t.xmin IS NOT NULL, t.id, fu.id, fu.xmin IS NOT NULL FROM t JOIN fu ON fu.g = t.amount ORDER BY 2, 3 FOR UPDATE OF t
+s1: COMMIT
+== FOR UPDATE, ctid of the other, beside the join, away
+s0: CREATE TABLE t(id int, amount int, v int); INSERT INTO t VALUES (1,1,10),(2,2,20),(3,NULL,30)
+s1: BEGIN
+s1: UPDATE t SET amount = 2 WHERE id = 1
+s2: SELECT t.id, fu.ctid FROM t JOIN fu ON fu.g = t.amount ORDER BY 1, 2 FOR UPDATE OF t
+s1: COMMIT
+== FOR UPDATE, ctid in the condition, beside the join, away
+s0: CREATE TABLE t(id int, amount int, v int); INSERT INTO t VALUES (1,1,10),(2,2,20),(3,NULL,30)
+s1: BEGIN
+s1: UPDATE t SET amount = 2 WHERE id = 1
+s2: SELECT t.id, t.amount, fu.w FROM t JOIN fu ON fu.g = t.amount WHERE t.ctid < '(0,3)' ORDER BY 1, 3 FOR UPDATE OF t
+s1: COMMIT
+== FOR UPDATE, one row by ctid, beside another column
+s0: CREATE TABLE t(id int, amount int, v int); INSERT INTO t VALUES (1,1,10),(2,2,20),(3,NULL,30)
+s1: BEGIN
+s1: UPDATE t SET v = 11 WHERE id = 1
+s2: SELECT ctid, * FROM t WHERE ctid = '(0,1)' FOR UPDATE
+s1: COMMIT
+== FOR UPDATE, one row by ctid, beside the join, away
+s0: CREATE TABLE t(id int, amount int, v int); INSERT INTO t VALUES (1,1,10),(2,2,20),(3,NULL,30)
+s1: BEGIN
+s1: UPDATE t SET amount = 2 WHERE id = 1
+s2: SELECT ctid, * FROM t WHERE ctid = '(0,1)' FOR UPDATE
+s1: COMMIT
+== FOR UPDATE, both locked, beside the join, away
+s0: CREATE TABLE t(id int, amount int, v int); INSERT INTO t VALUES (1,1,10),(2,2,20),(3,NULL,30)
+s1: BEGIN
+s1: UPDATE t SET amount = 2 WHERE id = 1
+s2: SELECT t.ctid, fu.ctid FROM t JOIN fu ON fu.g = t.amount ORDER BY 1, 2 FOR UPDATE
+s1: COMMIT
+== FOR UPDATE, tableoid and VALUES, beside the join, away
+s0: CREATE TABLE t(id int, amount int, v int); INSERT INTO t VALUES (1,1,10),(2,2,20),(3,NULL,30)
+s1: BEGIN
+s1: UPDATE t SET amount = 2 WHERE id = 1
+s2: SELECT t.tableoid::regclass, t.*, x FROM t JOIN (VALUES (1,'a'),(2,'b')) q(g,x) ON q.g = t.amount ORDER BY 2 FOR UPDATE OF t
+s1: COMMIT
+== FOR UPDATE, a CTE that takes it, beside another column
+s0: CREATE TABLE t(id int, amount int, v int); INSERT INTO t VALUES (1,1,10),(2,2,20),(3,NULL,30)
+s1: BEGIN
+s1: UPDATE t SET v = 11 WHERE id = 1
+s2: WITH x AS (SELECT ctid AS c FROM t WHERE amount = 1 FOR UPDATE) UPDATE t SET v = -1 FROM x WHERE t.ctid = x.c RETURNING t.*
+s1: COMMIT
+== FOR UPDATE, a CTE that takes it, beside the join, away
+s0: CREATE TABLE t(id int, amount int, v int); INSERT INTO t VALUES (1,1,10),(2,2,20),(3,NULL,30)
+s1: BEGIN
+s1: UPDATE t SET amount = 2 WHERE id = 1
+s2: WITH x AS (SELECT ctid AS c FROM t WHERE amount = 1 FOR UPDATE) UPDATE t SET v = -1 FROM x WHERE t.ctid = x.c RETURNING t.*
+s1: COMMIT
+== FOR UPDATE, a sub-select that takes it, beside another column
+s0: CREATE TABLE t(id int, amount int, v int); INSERT INTO t VALUES (1,1,10),(2,2,20),(3,NULL,30)
+s1: BEGIN
+s1: UPDATE t SET v = 11 WHERE id = 1
+s2: UPDATE t SET v = -1 WHERE ctid IN (SELECT ctid FROM t WHERE v < 25 ORDER BY id LIMIT 1 FOR UPDATE) RETURNING *
+s1: COMMIT
+== FOR UPDATE, a sub-select that takes it, beside the join, away
+s0: CREATE TABLE t(id int, amount int, v int); INSERT INTO t VALUES (1,1,10),(2,2,20),(3,NULL,30)
+s1: BEGIN
+s1: UPDATE t SET amount = 2 WHERE id = 1
+s2: UPDATE t SET v = -1 WHERE ctid IN (SELECT ctid FROM t WHERE v < 25 ORDER BY id LIMIT 1 FOR UPDATE) RETURNING *
+s1: COMMIT
+== FOR UPDATE, SKIP LOCKED by ctid, beside another column
+s0: CREATE TABLE t(id int, amount int, v int); INSERT INTO t VALUES (1,1,10),(2,2,20),(3,NULL,30)
+s1: BEGIN
+s1: UPDATE t SET v = 11 WHERE id = 1
+s2: DELETE FROM t WHERE ctid = ANY (ARRAY(SELECT ctid FROM t WHERE id < 3 ORDER BY id FOR UPDATE SKIP LOCKED)) RETURNING id
+s1: COMMIT
+== FOR UPDATE, SKIP LOCKED by ctid, beside the join, away
+s0: CREATE TABLE t(id int, amount int, v int); INSERT INTO t VALUES (1,1,10),(2,2,20),(3,NULL,30)
+s1: BEGIN
+s1: UPDATE t SET amount = 2 WHERE id = 1
+s2: DELETE FROM t WHERE ctid = ANY (ARRAY(SELECT ctid FROM t WHERE id < 3 ORDER BY id FOR UPDATE SKIP LOCKED)) RETURNING id
+s1: COMMIT
+== FOR UPDATE, no partner in a sub-select, beside the row without a partner
+s0: CREATE TABLE t(id int, amount int, v int); INSERT INTO t VALUES (1,1,10),(2,2,20),(3,NULL,30)
+s1: BEGIN
+s1: UPDATE t SET v = 31 WHERE id = 3
+s2: SELECT t.id, q.id FROM t LEFT JOIN (SELECT g, id FROM fu OFFSET 0) q ON q.g = t.amount ORDER BY 1, 2 FOR UPDATE OF t
+s1: COMMIT
+== FOR UPDATE, no partner in an aggregate, beside the row without a partner
+s0: CREATE TABLE t(id int, amount int, v int); INSERT INTO t VALUES (1,1,10),(2,2,20),(3,NULL,30)
+s1: BEGIN
+s1: UPDATE t SET v = 31 WHERE id = 3
+s2: SELECT t.id, q.n FROM t LEFT JOIN (SELECT g, count(*) n FROM fu GROUP BY g) q ON q.g = t.amount ORDER BY t.amount, 1 FOR UPDATE OF t
+s1: COMMIT
+== FOR UPDATE, a table joined to no partner, beside the row without a partner
+s0: CREATE TABLE t(id int, amount int, v int); INSERT INTO t VALUES (1,1,10),(2,2,20),(3,NULL,30)
+s1: BEGIN
+s1: UPDATE t SET v = 31 WHERE id = 3
+s2: SELECT t.id, q.g, fu.w FROM t LEFT JOIN (SELECT g, id FROM fu OFFSET 0) q ON q.g = t.amount LEFT JOIN fu ON fu.id = q.id ORDER BY 1, 3 FOR UPDATE OF t
+s1: COMMIT
+== FOR UPDATE, VALUES without one, beside the row without a partner
+s0: CREATE TABLE t(id int, amount int, v int); INSERT INTO t VALUES (1,1,10),(2,2,20),(3,NULL,30)
+s1: BEGIN
+s1: UPDATE t SET v = 31 WHERE id = 3
+s2: SELECT t.id, q.b, z.b FROM t LEFT JOIN (VALUES (1,5),(2,6)) q(a,b) ON q.a = t.amount LEFT JOIN (VALUES (1,5),(5,6)) z(a,b) ON z.a = q.b ORDER BY 1 FOR UPDATE OF t
+s1: COMMIT
+== FOR UPDATE, a window without one, beside the row without a partner
+s0: CREATE TABLE t(id int, amount int, v int); INSERT INTO t VALUES (1,1,10),(2,2,20),(3,NULL,30)
+s1: BEGIN
+s1: UPDATE t SET v = 31 WHERE id = 3
+s2: SELECT t.id, q.r FROM t LEFT JOIN (SELECT id, row_number() OVER (PARTITION BY g ORDER BY id) r FROM fu) q ON q.id = t.amount ORDER BY 1 FOR UPDATE OF t
+s1: COMMIT
+== auto_explain and FOR UPDATE with VALUES beside the join, away
+s0: CREATE TABLE t(id int, amount int, v int); INSERT INTO t VALUES (1,1,10),(2,2,20),(3,NULL,30)
+s1: BEGIN
+s1: UPDATE t SET amount = 2 WHERE id = 1
+s2: LOAD 'auto_explain'; SET auto_explain.log_analyze = on; SET auto_explain.log_min_duration = 0; SELECT t.*, x FROM t JOIN (VALUES (1,'a'),(2,'b')) q(g,x) ON q.g = t.amount ORDER BY 1 FOR UPDATE OF t
+s1: COMMIT
+== auto_explain and FOR UPDATE with VALUES beside another column
+s0: CREATE TABLE t(id int, amount int, v int); INSERT INTO t VALUES (1,1,10),(2,2,20),(3,NULL,30)
+s1: BEGIN
+s1: UPDATE t SET v = 11 WHERE id = 1
+s2: LOAD 'auto_explain'; SET auto_explain.log_analyze = on; SET auto_explain.log_min_duration = 0; SELECT t.*, x FROM t JOIN (VALUES (1,'a'),(2,'b')) q(g,x) ON q.g = t.amount ORDER BY 1 FOR UPDATE OF t
+s1: COMMIT
+== UPDATE through a view under a policy with xmin beside another column
+s0: CREATE TABLE t(id int, amount int, v int); INSERT INTO t VALUES (1,1,10),(2,2,20),(3,NULL,30); CREATE VIEW w WITH (security_invoker) AS SELECT * FROM t; GRANT ALL ON w TO rvo; GRANT ALL ON t, fu TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY p ON t USING (amount = 1 AND xmin IS NOT NULL AND tableoid = 't'::regclass) WITH CHECK (true)
+s1: BEGIN
+s1: UPDATE t SET v = 11 WHERE id = 1
+s2: SET ROLE rvo
+s2: UPDATE w SET v = v + 1 RETURNING *
+s1: COMMIT
+== UPDATE through a view under a policy with xmin beside the join, away
+s0: CREATE TABLE t(id int, amount int, v int); INSERT INTO t VALUES (1,1,10),(2,2,20),(3,NULL,30); CREATE VIEW w WITH (security_invoker) AS SELECT * FROM t; GRANT ALL ON w TO rvo; GRANT ALL ON t, fu TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY p ON t USING (amount = 1 AND xmin IS NOT NULL AND tableoid = 't'::regclass) WITH CHECK (true)
+s1: BEGIN
+s1: UPDATE t SET amount = 2 WHERE id = 1
+s2: SET ROLE rvo
+s2: UPDATE w SET v = v + 1 RETURNING *
+s1: COMMIT
+== MERGE through a view under a policy with xmin beside another column
+s0: CREATE TABLE t(id int, amount int, v int); INSERT INTO t VALUES (1,1,10),(2,2,20),(3,NULL,30); CREATE VIEW w WITH (security_invoker) AS SELECT * FROM t; GRANT ALL ON w TO rvo; GRANT ALL ON t, fu TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY p ON t USING (amount = 1 AND xmin IS NOT NULL AND tableoid = 't'::regclass) WITH CHECK (true)
+s1: BEGIN
+s1: UPDATE t SET v = 11 WHERE id = 1
+s2: SET ROLE rvo
+s2: MERGE INTO w USING fu ON fu.id = w.id WHEN MATCHED THEN UPDATE SET v = 5 WHEN NOT MATCHED THEN DO NOTHING RETURNING w.*
+s1: COMMIT
+== MERGE through a view under a policy with xmin beside the join, away
+s0: CREATE TABLE t(id int, amount int, v int); INSERT INTO t VALUES (1,1,10),(2,2,20),(3,NULL,30); CREATE VIEW w WITH (security_invoker) AS SELECT * FROM t; GRANT ALL ON w TO rvo; GRANT ALL ON t, fu TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY p ON t USING (amount = 1 AND xmin IS NOT NULL AND tableoid = 't'::regclass) WITH CHECK (true)
+s1: BEGIN
+s1: UPDATE t SET amount = 2 WHERE id = 1
+s2: SET ROLE rvo
+s2: MERGE INTO w USING fu ON fu.id = w.id WHEN MATCHED THEN UPDATE SET v = 5 WHEN NOT MATCHED THEN DO NOTHING RETURNING w.*
+s1: COMMIT
+== UPDATE through a barrier view under a policy with xmin beside another column
+s0: CREATE TABLE t(id int, amount int, v int); INSERT INTO t VALUES (1,1,10),(2,2,20),(3,NULL,30); CREATE VIEW w WITH (security_invoker, security_barrier) AS SELECT * FROM t WHERE id < 9; GRANT ALL ON w TO rvo; GRANT ALL ON t, fu TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY p ON t USING (amount = 1 AND xmin IS NOT NULL AND tableoid = 't'::regclass) WITH CHECK (true)
+s1: BEGIN
+s1: UPDATE t SET v = 11 WHERE id = 1
+s2: SET ROLE rvo
+s2: UPDATE w SET v = v + 1 RETURNING *
+s1: COMMIT
+== UPDATE through a barrier view under a policy with xmin beside the join, away
+s0: CREATE TABLE t(id int, amount int, v int); INSERT INTO t VALUES (1,1,10),(2,2,20),(3,NULL,30); CREATE VIEW w WITH (security_invoker, security_barrier) AS SELECT * FROM t WHERE id < 9; GRANT ALL ON w TO rvo; GRANT ALL ON t, fu TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY p ON t USING (amount = 1 AND xmin IS NOT NULL AND tableoid = 't'::regclass) WITH CHECK (true)
+s1: BEGIN
+s1: UPDATE t SET amount = 2 WHERE id = 1
+s2: SET ROLE rvo
+s2: UPDATE w SET v = v + 1 RETURNING *
+s1: COMMIT
+== UPDATE FROM through a barrier view under a policy with xmin beside another column
+s0: CREATE TABLE t(id int, amount int, v int); INSERT INTO t VALUES (1,1,10),(2,2,20),(3,NULL,30); CREATE VIEW w WITH (security_invoker, security_barrier) AS SELECT * FROM t WHERE id < 9; GRANT ALL ON w TO rvo; GRANT ALL ON t, fu TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY p ON t USING (amount = 1 AND xmin IS NOT NULL AND tableoid = 't'::regclass) WITH CHECK (true)
+s1: BEGIN
+s1: UPDATE t SET v = 11 WHERE id = 1
+s2: SET ROLE rvo
+s2: UPDATE w SET v = fu.w FROM fu WHERE fu.id = w.id RETURNING w.*, fu.*
+s1: COMMIT
+== UPDATE FROM through a barrier view under a policy with xmin beside the join, away
+s0: CREATE TABLE t(id int, amount int, v int); INSERT INTO t VALUES (1,1,10),(2,2,20),(3,NULL,30); CREATE VIEW w WITH (security_invoker, security_barrier) AS SELECT * FROM t WHERE id < 9; GRANT ALL ON w TO rvo; GRANT ALL ON t, fu TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY p ON t USING (amount = 1 AND xmin IS NOT NULL AND tableoid = 't'::regclass) WITH CHECK (true)
+s1: BEGIN
+s1: UPDATE t SET amount = 2 WHERE id = 1
+s2: SET ROLE rvo
+s2: UPDATE w SET v = fu.w FROM fu WHERE fu.id = w.id RETURNING w.*, fu.*
+s1: COMMIT
+== DELETE USING through a barrier view under a policy with xmin beside another column
+s0: CREATE TABLE t(id int, amount int, v int); INSERT INTO t VALUES (1,1,10),(2,2,20),(3,NULL,30); CREATE VIEW w WITH (security_invoker, security_barrier) AS SELECT * FROM t WHERE id < 9; GRANT ALL ON w TO rvo; GRANT ALL ON t, fu TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY p ON t USING (amount = 1 AND xmin IS NOT NULL AND tableoid = 't'::regclass) WITH CHECK (true)
+s1: BEGIN
+s1: UPDATE t SET v = 11 WHERE id = 1
+s2: SET ROLE rvo
+s2: DELETE FROM w USING fu WHERE fu.id = w.id RETURNING w.*
+s1: COMMIT
+== DELETE USING through a barrier view under a policy with xmin beside the join, away
+s0: CREATE TABLE t(id int, amount int, v int); INSERT INTO t VALUES (1,1,10),(2,2,20),(3,NULL,30); CREATE VIEW w WITH (security_invoker, security_barrier) AS SELECT * FROM t WHERE id < 9; GRANT ALL ON w TO rvo; GRANT ALL ON t, fu TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY p ON t USING (amount = 1 AND xmin IS NOT NULL AND tableoid = 't'::regclass) WITH CHECK (true)
+s1: BEGIN
+s1: UPDATE t SET amount = 2 WHERE id = 1
+s2: SET ROLE rvo
+s2: DELETE FROM w USING fu WHERE fu.id = w.id RETURNING w.*
+s1: COMMIT
+== MERGE through a barrier view under a policy with xmin beside another column
+s0: CREATE TABLE t(id int, amount int, v int); INSERT INTO t VALUES (1,1,10),(2,2,20),(3,NULL,30); CREATE VIEW w WITH (security_invoker, security_barrier) AS SELECT * FROM t WHERE id < 9; GRANT ALL ON w TO rvo; GRANT ALL ON t, fu TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY p ON t USING (amount = 1 AND xmin IS NOT NULL AND tableoid = 't'::regclass) WITH CHECK (true)
+s1: BEGIN
+s1: UPDATE t SET v = 11 WHERE id = 1
+s2: SET ROLE rvo
+s2: MERGE INTO w USING fu ON fu.id = w.id WHEN MATCHED THEN UPDATE SET v = 5 WHEN NOT MATCHED THEN DO NOTHING RETURNING w.*
+s1: COMMIT
+== MERGE through a barrier view under a policy with xmin beside the join, away
+s0: CREATE TABLE t(id int, amount int, v int); INSERT INTO t VALUES (1,1,10),(2,2,20),(3,NULL,30); CREATE VIEW w WITH (security_invoker, security_barrier) AS SELECT * FROM t WHERE id < 9; GRANT ALL ON w TO rvo; GRANT ALL ON t, fu TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY p ON t USING (amount = 1 AND xmin IS NOT NULL AND tableoid = 't'::regclass) WITH CHECK (true)
+s1: BEGIN
+s1: UPDATE t SET amount = 2 WHERE id = 1
+s2: SET ROLE rvo
+s2: MERGE INTO w USING fu ON fu.id = w.id WHEN MATCHED THEN UPDATE SET v = 5 WHEN NOT MATCHED THEN DO NOTHING RETURNING w.*
+s1: COMMIT
+== a sub-select through a barrier view under a policy with xmin beside another column
+s0: CREATE TABLE t(id int, amount int, v int); INSERT INTO t VALUES (1,1,10),(2,2,20),(3,NULL,30); CREATE VIEW w WITH (security_invoker, security_barrier) AS SELECT * FROM t WHERE id < 9; GRANT ALL ON w TO rvo; GRANT ALL ON t, fu TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY p ON t USING (amount = 1 AND xmin IS NOT NULL AND tableoid = 't'::regclass) WITH CHECK (true)
+s1: BEGIN
+s1: UPDATE t SET v = 11 WHERE id = 1
+s2: SET ROLE rvo
+s2: UPDATE w SET v = 99 WHERE id IN (SELECT id FROM w) RETURNING *
+s1: COMMIT
+== a sub-select through a barrier view under a policy with xmin beside the join, away
+s0: CREATE TABLE t(id int, amount int, v int); INSERT INTO t VALUES (1,1,10),(2,2,20),(3,NULL,30); CREATE VIEW w WITH (security_invoker, security_barrier) AS SELECT * FROM t WHERE id < 9; GRANT ALL ON w TO rvo; GRANT ALL ON t, fu TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY p ON t USING (amount = 1 AND xmin IS NOT NULL AND tableoid = 't'::regclass) WITH CHECK (true)
+s1: BEGIN
+s1: UPDATE t SET amount = 2 WHERE id = 1
+s2: SET ROLE rvo
+s2: UPDATE w SET v = 99 WHERE id IN (SELECT id FROM w) RETURNING *
+s1: COMMIT
+== xmin named through a barrier view under a policy with xmin beside another column
+s0: CREATE TABLE t(id int, amount int, v int); INSERT INTO t VALUES (1,1,10),(2,2,20),(3,NULL,30); CREATE VIEW w WITH (security_invoker, security_barrier) AS SELECT * FROM t WHERE id < 9; GRANT ALL ON w TO rvo; GRANT ALL ON t, fu TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY p ON t USING (amount = 1 AND xmin IS NOT NULL AND tableoid = 't'::regclass) WITH CHECK (true)
+s1: BEGIN
+s1: UPDATE t SET v = 11 WHERE id = 1
+s2: SET ROLE rvo
+s2: UPDATE w SET v = 1 WHERE xmin IS NOT NULL
+s1: COMMIT
+== xmin named through a barrier view under a policy with xmin beside the join, away
+s0: CREATE TABLE t(id int, amount int, v int); INSERT INTO t VALUES (1,1,10),(2,2,20),(3,NULL,30); CREATE VIEW w WITH (security_invoker, security_barrier) AS SELECT * FROM t WHERE id < 9; GRANT ALL ON w TO rvo; GRANT ALL ON t, fu TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY p ON t USING (amount = 1 AND xmin IS NOT NULL AND tableoid = 't'::regclass) WITH CHECK (true)
+s1: BEGIN
+s1: UPDATE t SET amount = 2 WHERE id = 1
+s2: SET ROLE rvo
+s2: UPDATE w SET v = 1 WHERE xmin IS NOT NULL
+s1: COMMIT
+== FOR UPDATE through a barrier view under a policy with xmin beside another column
+s0: CREATE TABLE t(id int, amount int, v int); INSERT INTO t VALUES (1,1,10),(2,2,20),(3,NULL,30); CREATE VIEW w WITH (security_invoker, security_barrier) AS SELECT * FROM t WHERE id < 9; GRANT ALL ON w TO rvo; GRANT ALL ON t, fu TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY p ON t USING (amount = 1 AND xmin IS NOT NULL AND tableoid = 't'::regclass) WITH CHECK (true)
+s1: BEGIN
+s1: UPDATE t SET v = 11 WHERE id = 1
+s2: SET ROLE rvo
+s2: SELECT * FROM w ORDER BY id FOR UPDATE
+s1: COMMIT
+== FOR UPDATE through a barrier view under a policy with xmin beside the join, away
+s0: CREATE TABLE t(id int, amount int, v int); INSERT INTO t VALUES (1,1,10),(2,2,20),(3,NULL,30); CREATE VIEW w WITH (security_invoker, security_barrier) AS SELECT * FROM t WHERE id < 9; GRANT ALL ON w TO rvo; GRANT ALL ON t, fu TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY p ON t USING (amount = 1 AND xmin IS NOT NULL AND tableoid = 't'::regclass) WITH CHECK (true)
+s1: BEGIN
+s1: UPDATE t SET amount = 2 WHERE id = 1
+s2: SET ROLE rvo
+s2: SELECT * FROM w ORDER BY id FOR UPDATE
 s1: COMMIT

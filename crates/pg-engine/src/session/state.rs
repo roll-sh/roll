@@ -414,6 +414,8 @@ pub struct SessionState {
     /// The search path less the schemas a role may not use (`exec::usable_path`), for the
     /// catalog version, role, database owner and path it was worked out for.
     pub usable_path_memo: std::cell::RefCell<Option<UsablePath>>,
+    /// Plans of SELECT ... FOR UPDATE as they run (`rowmarks::KeptCopies`).
+    pub row_copies: std::cell::RefCell<crate::sql::paths::KeptCopies>,
     /// The failing statement committed part of its work in transactions of its own (a
     /// CREATE INDEX CONCURRENTLY whose build failed leaves the index, INVALID): its
     /// implicit transaction commits when it fails.
@@ -617,6 +619,7 @@ impl SessionState {
             temp_used: std::cell::Cell::new(false),
             temp_ns: std::cell::Cell::new(false),
             usable_path_memo: Default::default(),
+            row_copies: Default::default(),
             commit_on_error: std::cell::Cell::new(false),
             temp_ever: std::cell::Cell::new(false),
             overexplain: std::cell::Cell::new(false),

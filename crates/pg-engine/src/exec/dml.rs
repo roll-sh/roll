@@ -213,10 +213,12 @@ pub fn check_row(rules: &TableRules, row: &[Value], ctx: &ExecCtx) -> Result<()>
 pub fn check_rls(
     checks: &[crate::sql::plan::RlsCheck],
     row: &[Value],
+    t: &Table,
     ctx: &ExecCtx,
 ) -> Result<()> {
     // A policy reading the new row's system columns (Postgres's slot for it has no TID yet:
-    // ctid is (InvalidBlockNumber,0)).
+    // ctid is (InvalidBlockNumber,0). It is a datum's tuple: where a stored one has xmin and xmax, that has its
+    // length, as a varlena's header, and its typmod, -1.)
     let mut wide = false;
     for c in checks {
         c.expr.walk(&mut |x| wide |= matches!(x, crate::sql::expr::Expr::Col(i, _) if *i >= row.len()));
@@ -228,11 +230,11 @@ pub fn check_rls(
             .cloned()
             .chain([
                 Value::Tid(u32::MAX, 0),
+                Value::Oid((super::sizing::row_tuple_len(t, row, ctx) as u32) << 2),
                 Value::Oid(0),
+                Value::Oid(u32::MAX),
                 Value::Oid(0),
-                Value::Oid(0),
-                Value::Oid(0),
-                Value::Oid(0),
+                Value::Oid(t.oid),
             ])
             .collect();
         &ext[..]
@@ -275,11 +277,12 @@ impl<'a> RowRls<'a> {
         RowRls { checks, as_read: None }
     }
 
-    fn check(&self, row: &[Value], ctx: &ExecCtx) -> Result<()> {
+    /// Row `row` of `t`, the table it goes into.
+    fn check(&self, row: &[Value], t: &Table, ctx: &ExecCtx) -> Result<()> {
         match self.as_read {
             _ if self.checks.is_empty() => Ok(()),
-            Some(f) => check_rls(self.checks, &f(row), ctx),
-            None => check_rls(self.checks, row, ctx),
+            Some(f) => check_rls(self.checks, &f(row), t, ctx),
+            None => check_rls(self.checks, row, t, ctx),
         }
     }
 }
@@ -303,8 +306,8 @@ fn check_row_except(
     checked: &[usize],
     ctx: &ExecCtx,
 ) -> Result<()> {
-    rls.check(row, ctx)?;
     let t = &rules.table;
+    rls.check(row, t, ctx)?;
     // The values' domains are checked as the row is formed, before its constraints.
     for (i, d) in rules.domain_checks.iter().enumerate() {
         if let Some(d) = d
@@ -6038,7 +6041,12 @@ impl InsertNode {
                 {
                     return Ok(None);
                 }
-                check_rls(rls_existing, &existing_t, ctx)?;
+                if !rls_existing.is_empty() {
+                    // (With the system columns it has.)
+                    let there = super::scan::version_sys(t.oid, &c.existing, &bytes, ctx)?;
+                    let there: Row = existing_t.iter().cloned().chain(there).collect();
+                    check_rls(rls_existing, &there, t, ctx)?;
+                }
                 let mut new_t = existing_t.clone();
                 let mut old_t = existing_t;
                 if let Some(sys) = sys {
@@ -6100,7 +6108,7 @@ impl InsertNode {
                             return Err(Error::new(code::FEATURE_NOT_SUPPORTED, "invalid ON UPDATE specification")
                                 .detail("The result tuple would appear in a different partition than the original tuple."));
                         }
-                        check_rls(rls_new, &from_leaf(l, &g), ctx)?;
+                        check_rls(rls_new, &from_leaf(l, &g), t, ctx)?;
                         let stored = update_row_rls(rules, &[], &c.existing, &existing, new, ctx)?;
                         // (The views written through check the row as the root's.)
                         if !self.plan.rules.view_checks.is_empty() {

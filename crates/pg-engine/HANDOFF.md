@@ -49559,11 +49559,16 @@ sub-select. **One place now, `exec/epq.rs`**: the row's newest version beside th
 an `Asked`: policies, then the rest). The source's row has all columns the condition reads, so no plan runs again and a statement that meets no changed
 row pays nothing. **An EXISTS or IN that 18.6 makes a join is asked for the same inner row** (`found_again`), found again from the version read, and only
 if what it reads of the row changed. FOR UPDATE does run its plan again, its other sources pinned (`rowmarks::with_copies`, `with_rows`, `pinned`): the
-copies are added when the plan is opened, so EXPLAIN shows the plan as it was; under EXPLAIN ANALYZE they aren't.
+copies are added when the plan is opened, so EXPLAIN shows the plan as it was (counts go to the plan's own nodes: `Instr::made_of`), and once per plan
+(`KeptCopies`); a level without such a source isn't touched. System columns of the locked table are read behind the row's key (`key_first`).
 On purpose not as 18.6: NOT EXISTS is asked again over all rows (18.6 changes a row that no longer qualifies), and so are the arms of a UNION ALL.
 Large objects: lo_unlink locks the pages it drops, and everything that changes an object's metadata locks and reads it again (a GRANT brought a dropped
-one back). Tests: ddl_scenarios/asked_again.txt, large_objects.txt; fk_actions.rs `a_row_changed_meanwhile_is_asked_again`; wire.rs `optimistic_locking`.
-OPEN: a row its own transaction wrote before isn't checked by a foreign key again (RI_FKey_fk_upd_check_required); FOR UPDATE beside `IN (SELECT f())`,
+one back), `Ddl::locked_lo`: the owner, the rights and the caller's roles are those under the lock (a364-68c: who had just given the object away could still
+grant rights on it). MERGE (a364-68c): only a sub-select that pull_up_sublinks makes a join is asked for the row it had found; in an outer join's condition
+that is one reading nothing but the nullable side, so with WHEN NOT MATCHED BY SOURCE none on the target. Tests: ddl_scenarios/asked_again.txt, large_objects.txt; fk_actions.rs `a_row_changed_meanwhile_is_asked_again`; wire.rs `optimistic_locking`.
+A policy that reads a system column works through a view (a364-68c), and a new row's `tableoid` is its table's (`check_rls`; it was 0, so `tableoid = 't'::regclass`
+refused every UPDATE).
+OPEN: EXPLAIN ANALYZE's LockRows line counts rows a recheck dropped; a row its own transaction wrote before isn't checked by a foreign key again (RI_FKey_fk_upd_check_required); FOR UPDATE beside `IN (SELECT f())`,
 which stays a SubPlan here.
 
 **A row is what it is once its lock is held** (a364-68, 2026-12-26; since the first version). Foreign keys' actions read the referencing rows, locked
