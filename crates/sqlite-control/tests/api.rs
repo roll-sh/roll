@@ -373,3 +373,40 @@ async fn a_restore_nobody_can_tell_the_outcome_of_loses_nothing() {
         }
     }
 }
+
+/// Every stored byte is on one bill: a restored database's past is in the trash with it, and what is kept of a
+/// purged one is its branches' to pay.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_stored_is_on_one_databases_bill() {
+    let n = Node::start().await;
+    let d = n.ok("POST", "/v1/sqlite/databases", json!({ "name": "a" })).await;
+    let id = d["id"].as_str().unwrap();
+    let one = format!("/v1/sqlite/databases/{id}");
+    let stored = async |id: &str| n.ok("GET", &format!("/v1/sqlite/databases/{id}/usage"), Value::Null).await["storage_bytes"].as_i64().unwrap();
+    n.ok("POST", &format!("{one}/query"), json!({ "statements": [{ "sql": "CREATE TABLE t (a)" }, { "sql": "INSERT INTO t VALUES (randomblob(3000000))" }] })).await;
+    let then = now_ms();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    n.sqlite.engine.close(id).await.unwrap();
+    n.sqlite.control.usage.flush().await;
+    let all = stored(id).await;
+    assert!(all > 3_000_000, "{all}");
+    let was = n.ok("POST", &format!("{one}/restore"), json!({ "at_ms": then })).await["previous"].as_str().unwrap().to_string();
+    assert_eq!((stored(id).await, stored(&was).await), (0, all));
+
+    // It is purged, and the restored one needs what it made.
+    let catalog = &n.sqlite.control.catalog;
+    let tenant = |id: &str| catalog.find(id).unwrap().unwrap().tenant;
+    let (of, payer) = (tenant(&was), tenant(id));
+    catalog.sql().execute("UPDATE databases SET purge_ms = 1 WHERE id = ?1", [&was]).unwrap();
+    n.sqlite.control.housekeeping().await.unwrap();
+    catalog.keep(&[(of.clone(), vec![(payer, 2_500_000)]), ("mysql/my-x".into(), vec![("mysql/my-y".into(), 9)])]).unwrap();
+    assert_eq!(stored(id).await, 2_500_000);
+    // What it stores itself comes on top, and goes on when nothing is kept for it any more.
+    n.ok("POST", &format!("{one}/query"), json!({ "sql": "INSERT INTO t VALUES (randomblob(100000))" })).await;
+    n.sqlite.engine.close(id).await.unwrap();
+    n.sqlite.control.usage.flush().await;
+    let both = stored(id).await;
+    assert!(both > 2_600_000, "{both}");
+    catalog.keep(&[(of, vec![])]).unwrap();
+    assert_eq!(stored(id).await, both - 2_500_000);
+}

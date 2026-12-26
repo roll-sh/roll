@@ -349,13 +349,20 @@ impl Control {
     /// Purge what has been in the trash long enough, and collect garbage if anything was written.
     /// Asks only the catalog when there is nothing to do.
     pub async fn housekeeping(&self) -> Result<()> {
+        // One that can't be purged now stays until the next time, and is in nobody's way.
+        let mut failed = 0;
         loop {
-            let due = self.catalog.due(100)?;
-            if due.is_empty() {
-                break;
+            // (They are the oldest.)
+            let (before, most) = (failed, 100 + failed);
+            let due = self.catalog.due(most)?;
+            for d in due.iter().skip(before) {
+                if let Err(e) = self.purge_now(d).await {
+                    tracing::warn!(id = d.id, error = %e, "purging a deleted database failed; trying again in an hour");
+                    failed += 1;
+                }
             }
-            for d in &due {
-                self.purge_now(d).await?;
+            if due.len() < most {
+                break;
             }
         }
         if self.catalog.garbage_due()? {

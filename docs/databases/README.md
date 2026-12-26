@@ -411,6 +411,26 @@ what, and what each crate does for it.
 - Every length or count from a peer is bounded by the bytes present.
 - Tests: one for each behaviour people rely on; answers compared with the real SQLite or MySQL.
 
+## Who pays for what is stored
+
+Every stored byte is on one database's bill, or on none for a while; never on two.
+
+- **What a database made itself and still needs**, its history included, is on its own bill, also while it lies
+  in the trash. A close says how much that is, without a request.
+- **What a branch shares with its parent** is the parent's. A branch pays only for what it wrote.
+- **After a restore** the database is a branch of what it was, and that lies in the trash as a deleted database of
+  the same owner: its bytes move there with it, on the day of the restore.
+- **What was made by one that doesn't need it any more** (it was purged, or let go of it) and is kept only for its
+  branches is on *their* bill: each object on the oldest of those that need it, at any depth. Nothing is split: a
+  part of an object would change on somebody's bill whenever somebody else's branch comes or goes.
+
+The last is worked out by the collection of garbage, which reads who needs what anyway (`Collected::kept`,
+`Catalog::keep`), once the time of what was let go of is over: a day later, about. Until then those bytes are on no
+bill, as everything that was just deleted. When the payer goes too, the next collection finds the next oldest. A
+database that sleeps costs nothing for it: no request and no timer; its bill has a new line on the day its share
+changes. It's the same in roll sqlite and roll mysql, whose stores both keep their objects by `tenant-log`'s
+manifests.
+
 ## What it costs, and proposed prices
 
 **The prices are proposed, not decided.** They are `tenant_control::PRICING`, and every answer that
