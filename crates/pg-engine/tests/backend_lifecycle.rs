@@ -158,13 +158,17 @@ fn a_connection_waits_for_its_own_database_only() {
         // (Each wrote all of them as it had read them.)
         let options = "SELECT datconnlimit || ' ' || datallowconn || ' ' || datistemplate FROM pg_database WHERE datname = 'held_open'";
         let mut other = e.connect(19, "postgres", "postgres", "t").unwrap();
-        rows(&mut admin, "BEGIN; ALTER DATABASE held_open CONNECTION LIMIT 9");
-        rows(&mut other, "ALTER DATABASE held_open IS_TEMPLATE true");
-        rows(&mut admin, "ROLLBACK");
+        // (The other change waits for the first's transaction: both are of the database's one row.)
+        let beside = |admin: &mut Session, pid: i32, change: &'static str| {
+            rows(admin, "BEGIN; ALTER DATABASE held_open CONNECTION LIMIT 9");
+            let changed = connect_and_ask(&e, pid, "postgres", change);
+            assert!(changed.recv_timeout(Duration::from_millis(100)).is_err(), "it waits");
+            rows(admin, "ROLLBACK");
+            changed.recv_timeout(Duration::from_secs(20)).expect(change);
+        };
+        beside(&mut admin, 16, "ALTER DATABASE held_open IS_TEMPLATE true");
         assert_eq!(rows(&mut other, options), ["-1 true true"]);
-        rows(&mut admin, "BEGIN; ALTER DATABASE held_open CONNECTION LIMIT 9");
-        rows(&mut other, "ALTER DATABASE held_open CONNECTION LIMIT 8");
-        rows(&mut admin, "ROLLBACK");
+        beside(&mut admin, 17, "ALTER DATABASE held_open CONNECTION LIMIT 8");
         assert_eq!(rows(&mut other, options), ["8 true true"]);
         // Each in the transaction alone until it commits, and undone by ROLLBACK TO. (They were in the
         // cluster's list of databases at once, for good if the server was killed.)
