@@ -46,4 +46,5 @@ step s4rows     { SELECT id, v, ctid FROM ac_t ORDER BY id; }
 
 permutation s1begin s1upd s1err s2begin s2upd s2err s1end s4vacuum s3begin s3upd s3err s2end s3end s4upd s4rows
 permutation s1begin s1save s1upd s1err s2begin s2save s2upd s2err s1to s1end s4vacuum s3begin s3save s3upd s3err s2end s3end s4upd s4rows
-permutation s1begin s1upd s1save s1upd2 s1err s4upd s4upd2 s1to s4upd s1end s4upd s4rows
+# (s4upd2 after each s4upd: the session goes on only once the lock timeout is over.)
+permutation s1begin s1upd s1save s1upd2 s1err s4upd s4upd2 s1to s4upd s4upd2 s1end s4upd s4rows

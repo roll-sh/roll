@@ -389,6 +389,7 @@ fn create_slot(
                     ts: made.snapshot_ts,
                     serializable: false,
                     read_only: true,
+                    over: false,
                     pin: db.store.pin(made.snapshot_ts),
                 },
             );

@@ -5971,6 +5971,15 @@ impl TxnState {
         if ids.peek().is_some() {
             self.db.xids().finish_all(ids, false);
         }
+        if self.savepoints.is_empty() {
+            // The whole transaction: no snapshot of it holds VACUUM back or can be imported any
+            // more, and nobody waits for what it might still have written (ReleasePredicateLocks).
+            self.ssi_finish(false, 0);
+            self.xmin = None;
+            if self.exported {
+                self.db.xids().exports_over(self.db.instance, self.id);
+            }
+        }
     }
 
     /// The locks of the (sub)transaction an error aborted go now, not when the block is rolled back.
@@ -6039,6 +6048,7 @@ impl TxnState {
                 ts: self.snapshot_ts,
                 serializable: self.isolation == Isolation::Serializable,
                 read_only: self.read_only,
+                over: false,
                 pin: self.db.store.pin(self.snapshot_ts),
             },
         );
@@ -6082,6 +6092,10 @@ impl TxnState {
                 FEATURE_NOT_SUPPORTED,
                 "cannot import a snapshot from a different database"
             );
+        }
+        // (ProcArrayInstallImportedXmin finds the exporter without a snapshot.)
+        if self.db.xids().export_over(id) {
+            bail!(OBJECT_NOT_IN_PREREQUISITE_STATE, "could not import the requested snapshot");
         }
         self._pin = Some(self.db.store.pin(ts));
         self.xmin = Some(self.db.with_xids(|x| x.register_snapshot_in(self.xmin_slot.as_ref(), Some(self.id))));

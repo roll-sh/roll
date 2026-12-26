@@ -340,7 +340,7 @@ impl Session {
         Ok(QueryResult::command(tag))
     }
 
-    fn set_transaction(&mut self, opts: &[pb::Node]) -> Result<()> {
+    pub(super) fn set_transaction(&mut self, opts: &[pb::Node]) -> Result<()> {
         if self.status == TxnStatus::Idle && !self.implicit && !self.multi_stmt && !self.pipelining {
             self.raise_notice(warning(
                 code::NO_ACTIVE_SQL_TRANSACTION,

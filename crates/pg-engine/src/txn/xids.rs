@@ -63,6 +63,8 @@ pub struct Exported {
     pub ts: u64,
     pub serializable: bool,
     pub read_only: bool,
+    /// The exporting transaction has failed: importing it is refused (its file goes with the ROLLBACK).
+    pub over: bool,
     /// Keeps the snapshot's versions while it's exported.
     pub pin: crate::storage::SnapshotPin,
 }
@@ -688,6 +690,18 @@ impl Xids {
             .lock()
             .get(id)
             .map(|e| (e.db_oid, e.ts, e.serializable, e.read_only))
+    }
+
+    /// Transaction `owner` of database `db` has failed: nobody can import its snapshots any more.
+    pub fn exports_over(&self, db: u64, owner: u64) {
+        for e in self.exported.lock().values_mut().filter(|e| e.db == db && e.owner == owner) {
+            e.over = true;
+        }
+    }
+
+    /// Whether exported snapshot `id`'s transaction has failed.
+    pub fn export_over(&self, id: &str) -> bool {
+        self.exported.lock().get(id).is_some_and(|e| e.over)
     }
 
     /// How many snapshots transaction `owner` of database `db` exported.

@@ -49843,8 +49843,9 @@ Open: rolled back insertions leave pages in 18.6's pending list, not in the mode
 a serializable search of a GIN index makes the whole model each time (`gin_ssi_pages`); SP-GiST on text has no search structure (5 to 10 ms
 at 20,000 rows, 18.6 0.1).
 Three refused transactions on one row with a VACUUM between hung every later statement on the table (`prev_of` went round in circles); cured with it: spec roll-aborted-chain.
-Open, each with 18.6's answer: a failed REPEATABLE READ block keeps its snapshot until the ROLLBACK, so VACUUM leaves what died since (18.6 lets it go at the error), and a snapshot it exported can still be
-imported (55000); a failed SERIALIZABLE writer makes a READ ONLY DEFERRABLE one wait until its ROLLBACK (it goes on); BEGIN ISOLATION LEVEL inside a savepoint is accepted (25001).
+Since cand/a371-15 a failed transaction's snapshot goes at the error too (VACUUM isn't held back, what it exported can't be imported: 55000), and what it did under SERIALIZABLE counts no more (a READ ONLY DEFERRABLE one
+goes on); its versions in the store stay pinned until the ROLLBACK. BEGIN inside a block applies its options after the warning, with SET TRANSACTION's checks (25001 inside a savepoint or after a query). Spec
+roll-aborted-snapshot, golden a371_begin_in_block.
 
 ## An aborted transaction stays aborted, however many aborted since (agent 371, cand/a371-14, 2026-12-26; found by rv-a371-12)
 
@@ -49853,7 +49854,7 @@ application that rolls back often) a VACUUM and some inserts gave places out twi
 run of them in nothing. Nothing is freed before the restart: who still names an old id isn't known. Ids from before the start read as committed as before: no model names one (a crash's models are made from the
 rows, kept ones hold no ids), but `pg_xact_status` of an aborted one is wrong there (18.6: aborted). Who asks about old ids: the heap models' `Vis`, `estpages` (slots used again) and `pg_xact_status`; SSI and logical
 decoding have lists of their own.
-- A statement the failed block refuses no longer ends the ids again (13 ms each after 10,000 released savepoints), and ending many takes the lock once (`Xids::finish_all`).
+- A statement the failed block refuses no longer ends the ids again, nor (cand/a371-15) goes over the locks (13 ms each after 10,000 released savepoints), and ending many takes the lock once (`Xids::finish_all`).
 - ROLLBACK TO ends the ids before it lets the row locks go, as an error does.
 Golden a371_old_aborts.
 
