@@ -1265,3 +1265,45 @@ fn an_older_hash_table_with_renamed_labels_and_empty_ones() {
         assert_eq!(scans, if t == "part" { 4 } else { 1 }, "{t}");
     }
 }
+
+/// Partitions by citext_pattern_ops in a database whose default collation is ICU's: builds before ordered them as the type
+/// does. Such a table stays so after the upgrade, its new rows too: a value there already isn't taken again.
+#[test]
+fn partitions_an_older_build_ordered_by_the_type_keep_that_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let table = |t: &str| {
+        format!(
+            "CREATE TABLE {t} (k citext, n int) PARTITION BY RANGE (k citext_pattern_ops); \
+             CREATE TABLE {t}_a PARTITION OF {t} FOR VALUES FROM (MINVALUE) TO ('a_b'); CREATE TABLE {t}_b PARTITION OF {t} FOR VALUES FROM ('a_b') TO (MAXVALUE); \
+             INSERT INTO {t} VALUES ('a1', 1), ('A_', 2), ('a-b', 3), ('~', 4), ('z', 5)"
+        )
+    };
+    {
+        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        s.query("CREATE DATABASE icu LOCALE_PROVIDER icu ICU_LOCALE 'en-US' TEMPLATE template0").unwrap();
+        let mut s = engine.connect(2, "icu", "postgres", "t").unwrap();
+        s.query("CREATE EXTENSION citext").unwrap();
+        pg_engine::storage::keys::with_legacy_index_keys(|| s.query(&table("old"))).unwrap();
+        s.query(&table("new")).unwrap();
+        // (citext's keys are of now: those builds made them so.)
+        s.query("ALTER TABLE old ADD PRIMARY KEY (k); ALTER TABLE new ADD PRIMARY KEY (k)").unwrap();
+        let mut at = |t: &str| rows(&mut s, &format!("SELECT string_agg(right(tableoid::regclass::text, 1), '' ORDER BY n) FROM {t}"));
+        assert_eq!((at("old"), at("new")), (vec![r#"Text("babab")"#.to_string()], vec![r#"Text("aaabb")"#.to_string()]));
+    }
+    engine.set_index_key_format_for_test("icu", 4).unwrap();
+    engine.shutdown();
+    drop(engine);
+    let engine = open(dir.path());
+    let mut s = engine.connect(3, "icu", "postgres", "t").unwrap();
+    assert_eq!(rows(&mut s, "SELECT string_agg(partrelid::regclass::text, ' ') FROM pg_partitioned_table WHERE array_length(partclass::oid[], 1) > partnatts"), [r#"Text("old")"#]);
+    for t in ["old", "new"] {
+        for v in ["A1", "a_", "A-B", "~", "Z"] {
+            assert_eq!(s.query(&format!("INSERT INTO {t} VALUES ('{v}', 9)")).unwrap_err().code, "23505", "{t} {v}");
+            assert_eq!(rows(&mut s, &format!("SELECT count(*) FROM {t} WHERE k = '{v}'")), ["Int8(1)"], "{t} {v}");
+        }
+        s.query(&format!("INSERT INTO {t} VALUES ('a5', 6)")).unwrap();
+        assert_eq!(s.query(&format!("INSERT INTO {t} VALUES ('A5', 7)")).unwrap_err().code, "23505");
+        assert_eq!(rows(&mut s, &format!("SELECT string_agg(n::text, ' ' ORDER BY n) FROM {t} WHERE k ~<~ 'a_b'")), [r#"Text("1 2 3 6")"#], "{t}");
+    }
+}

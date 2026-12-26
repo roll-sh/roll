@@ -17,6 +17,40 @@ pub fn keeps_old_places(cat: &super::Catalog, t: &super::Table) -> bool {
     cat.partition_old_order.contains(&t.oid) || key_collations(cat, t).iter().flatten().any(|c| c.legacy_hash)
 }
 
+/// Whether partitioned table `t` has rows, or takes them, where a build before `persist::PLACES_FORMAT`
+/// wouldn't look: by the hash of `KEY_HASH` where the type's changed, or in the order of an operator
+/// class whose function is in C, which such a build never asked.
+pub fn new_places(cat: &super::Catalog, t: &super::Table) -> bool {
+    let Some(key) = &t.partkey else { return false };
+    match key.strategy {
+        PartStrategy::Hash if key.hash < KEY_HASH => false,
+        PartStrategy::Hash => {
+            let colls = key_collations(cat, t);
+            key.cols.iter().zip(&colls).any(|(k, c)| rehashed(&k.ty, c.as_ref().is_some_and(|c| !c.deterministic)))
+        }
+        // (One left in the order before is where such a build looks.)
+        _ => orders_in_c(cat, t) && !cat.partition_old_order.contains(&t.oid),
+    }
+}
+
+/// Whether a key column of `t` is `ordered_in_c`.
+pub fn orders_in_c(cat: &super::Catalog, t: &super::Table) -> bool {
+    t.partkey.as_ref().is_some_and(|key| (0..key.cols.len()).any(|i| ordered_in_c(cat, t, i)))
+}
+
+/// Whether key column `i` of `t` is ordered by an operator class whose comparison function is in C, and
+/// otherwise than by its type, whose order builds before `persist::PLACES_FORMAT` followed there. Not the
+/// type's default class, and not citext_pattern_ops where the database's default collation, which citext follows,
+/// sorts by bytes: they are the same then.
+fn ordered_in_c(cat: &super::Catalog, t: &super::Table, i: usize) -> bool {
+    let Some(k) = t.partkey.as_ref().and_then(|key| key.cols.get(i)) else { return false };
+    let Some(f) = cat.btree_support_function(t, i).and_then(|f| cat.functions.get(&f)) else { return false };
+    let default = || k.opclass.as_ref().is_some_and(|n| cat.opclasses.values().any(|c| c.method == 403 && &c.name == n && c.default));
+    let by_bytes = || cat.db_locale.as_ref().is_none_or(|d| d.collation.bytewise());
+    let citext = || matches!(&k.ty, DataType::Base(b) if b.ext == crate::ext::types::CITEXT);
+    f.language == "c" && !default() && !(f.body == "citext_pattern_cmp" && citext() && by_bytes())
+}
+
 /// The collations a partition key's columns compare under (`partcollation`): an explicit
 /// COLLATE, else the column's, or the order of the column's type (`collation::for_type`); None
 /// where values compare as they are.
@@ -28,7 +62,8 @@ pub fn key_collations(cat: &super::Catalog, t: &super::Table) -> Vec<Option<Arc<
     let coll = |i: usize, k: &PartKeyCol| {
         // A made btree operator class whose comparison function is a made one: bounds
         // and keys compare by calling it.
-        if let Some(f) = cat.btree_support_function(t, i) {
+        // (In a table left in the order before, the type's order, where the function is in C.)
+        if let Some(f) = cat.btree_support_function(t, i).filter(|_| !(old_order && ordered_in_c(cat, t, i))) {
             return comparator(f);
         }
         if !k.ty.collatable() {
@@ -180,6 +215,10 @@ fn call_comparator(f: u32, a: &Value, b: &Value) -> Option<Ordering> {
     crate::session::current::with_current(|ctx| {
         let cat = ctx.catalog();
         let func = cat.functions.get(&f)?.clone();
+        // (An internal function under another name, as isn's classes have: Postgres's own order of the values.)
+        if func.language == "internal" {
+            return Some(a.cmp_total(b));
+        }
         let called = match func.language == "c" {
             true => {
                 let types: Vec<DataType> = func.args.iter().map(|x| x.1.clone()).collect();

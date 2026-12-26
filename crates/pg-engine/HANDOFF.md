@@ -50028,3 +50028,11 @@ a policy's. `ec_scan_constants` makes one `column = constant` of the equalities 
 - (cand/a368-27b) `merge_self_join` keeps each condition's level through the merge; of two equal ones, whichever way round, the lower one's stays, asked once. A scroll cursor asks the scan's conditions itself (`split_qual`): the scan is none under row
   security then, which checked builds took for a policy gone. Golden `a368_policy_cursors`.
 - NEXT: a condition that carries its level with it, as RestrictInfo.security_level, instead of lists beside the filter. OPEN, speed: under a policy `g = id` 18.6 reaches a row by the index on id, ours reads the table.
+**What an older build would misread** (a370-12, 2026-12-26). The new hash of partitions (a370-9) and the order of a class whose function is in C (a370-1g:
+citext_pattern_ops, in a database whose default collation isn't by bytes: `partition::ordered_in_c`) put rows where a build before doesn't look, and nothing told it. `Catalog::partition_new_places` names those tables; while there is one, the
+header says `persist::PLACES_FORMAT`, which such a build refuses. Every other database stays in `CATALOG_FORMAT`. In memory a catalog always has that.
+The upgrade looks at tables ordered by such a class too: rows an older build put elsewhere make it read every partition. Tables made by builds between d3b33c6f7e and this one are named at the first
+login (`Engine::mark_new_places`, once: `Catalog::places_checked`, which a build that doesn't know it drops). A table left in the old order isn't: older builds read it right.
+Also different since 53402a8fe5, not marked: an expression index over a hash function of a composite, array or range, or over a
+geometric distance, holds what the build that wrote it computed (REINDEX).
+Not cleared up: a directory in index key format 0 or 1 (written 20 to 26 October) with partitions in a database whose default collation is ICU's: after the upgrade their unique indexes take a value twice, REINDEX puts them right. Seen with `downgrade_index_keys_for_test` only; plain tables are right, and directories of builds since 1 November upgrade right, 21 kinds of key each, partitions too.

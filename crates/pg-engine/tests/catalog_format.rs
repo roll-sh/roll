@@ -394,3 +394,58 @@ fn a_format_4_data_directory_opens_and_upgrades() {
     assert_eq!(reads(&mut s), after);
     engine.shutdown();
 }
+
+/// A build from before tables were partitioned by the hash of ranges, or by a class whose function is in C, looks
+/// for their rows elsewhere: the catalog is stored in a format it refuses while there is such a table, and only then.
+#[test]
+fn a_table_an_older_build_would_misread_raises_the_format() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    run(&mut s, "CREATE EXTENSION citext");
+    let format = |e: &Engine| e.catalog_format_for_test("postgres").unwrap();
+    let base = format(&engine);
+    run(&mut s, "CREATE TABLE a (k int) PARTITION BY HASH (k);\nCREATE TABLE b (k citext) PARTITION BY RANGE (k);\nCREATE TABLE c (k citext) PARTITION BY LIST (k citext_ops);\nCREATE TABLE d (k text, n numeric) PARTITION BY HASH (k, n)");
+    run(&mut s, "BEGIN;\nCREATE TABLE r (k int4range) PARTITION BY HASH (k);\nROLLBACK");
+    assert_eq!(format(&engine), base);
+    let higher = [
+        "CREATE TABLE x (k int4range) PARTITION BY HASH (k)", "CREATE TABLE x (n int, k citext) PARTITION BY HASH (n, k)", "CREATE TABLE x (k numrange[]) PARTITION BY HASH (k)",
+    ];
+    // (In a database that sorts by bytes that class orders as the type does.)
+    let pattern = "CREATE TABLE x (n int, k citext) PARTITION BY RANGE (n, k citext_pattern_ops)";
+    run(&mut s, &format!("{pattern};\nDROP TABLE x;\nCREATE DATABASE icu LOCALE_PROVIDER icu ICU_LOCALE 'en-US' TEMPLATE template0"));
+    run(&mut s, pattern);
+    assert_eq!(format(&engine), base);
+    run(&mut s, "DROP TABLE x");
+    {
+        let mut i = engine.connect(2, "icu", "postgres", "t").unwrap();
+        run(&mut i, &format!("CREATE EXTENSION citext;\n{pattern}"));
+        assert_eq!(engine.catalog_format_for_test("icu").unwrap(), base + 1);
+        // One from a build that put rows there and didn't say so is named at the first login.
+        drop(i);
+        engine.forget_new_places_for_test("icu").unwrap();
+        engine.forget_new_places_for_test("postgres").unwrap();
+        assert_eq!((engine.catalog_format_for_test("icu").unwrap(), format(&engine)), (base, base));
+        let mut i = engine.connect(2, "icu", "postgres", "t").unwrap();
+        drop(engine.connect(3, "postgres", "postgres", "t").unwrap());
+        assert_eq!((engine.catalog_format_for_test("icu").unwrap(), format(&engine)), (base + 1, base));
+        run(&mut i, "DROP TABLE x");
+        assert_eq!(engine.catalog_format_for_test("icu").unwrap(), base);
+    }
+    for (i, make) in higher.iter().enumerate() {
+        run(&mut s, make);
+        assert_eq!(format(&engine), base + 1, "{make}");
+        // Kept across a start and other changes, and gone with the table.
+        if i % 2 == 0 {
+            drop(s);
+            engine.shutdown();
+            drop(engine);
+            engine = open(dir.path());
+            s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        }
+        run(&mut s, "CREATE TABLE y (k int);\nDROP TABLE y");
+        assert_eq!(format(&engine), base + 1, "{make}");
+        run(&mut s, "DROP TABLE x");
+        assert_eq!(format(&engine), base, "{make}");
+    }
+}

@@ -1,0 +1,61 @@
+> create extension isn
+-- CREATE EXTENSION
+
+> create table p (k isbn) partition by range (k isbn_ops)
+-- CREATE TABLE
+
+> create table p1 partition of p for values from ('0-306-40615-2') to ('1-84356-028-3')
+-- CREATE TABLE
+
+> insert into p values ('0-393-04002-X'), ('0-306-40615-2')
+-- INSERT 0 2
+
+> insert into p values ('1-84356-028-3')
+ERROR 23514: no partition of relation "p" found for row
+DETAIL: Partition key of the failing row contains (k) = (1-84356-028-3).
+OBJECTS: schema=public table=p
+
+> select * from p order by k
+k:user
+0-306-40615-2
+0-393-04002-X
+-- SELECT 2
+
+> create table u (k isbn primary key, e ean13 unique)
+-- CREATE TABLE
+
+> insert into u values ('0-393-04002-X', '9780393040029')
+-- INSERT 0 1
+
+> insert into u values ('0-393-04002-X', null)
+ERROR 23505: duplicate key value violates unique constraint "u_pkey"
+DETAIL: Key (k)=(0-393-04002-X) already exists.
+OBJECTS: schema=public table=u constraint=u_pkey
+
+> select isbncmp('0-393-04002-X'::isbn, '0-306-40615-2'::isbn)
+ERROR 42883: function isbncmp(isbn, isbn) does not exist (at 8)
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+
+> create table l (k isbn) partition by list (k isbn_ops)
+-- CREATE TABLE
+
+> create table l1 partition of l for values in ('0-306-40615-2')
+-- CREATE TABLE
+
+> insert into l values ('0-306-40615-2')
+-- INSERT 0 1
+
+> select k, count(*) from u group by k order by k
+k:user | count:int8
+0-393-04002-X | 1
+-- SELECT 1
+
+> drop table l
+-- DROP TABLE
+
+> explain (costs off) select * from p where k = '0-306-40615-2'
+QUERY PLAN:text
+Seq Scan on p1 p
+  Filter: (k = '0-306-40615-2'::isbn)
+-- EXPLAIN
+

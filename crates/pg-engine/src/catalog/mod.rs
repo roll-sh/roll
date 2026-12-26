@@ -2102,6 +2102,15 @@ pub struct Catalog {
     /// (`partition::key_collations`), which finds every row; making the table again ends that.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub partition_old_order: std::collections::BTreeSet<u32>,
+    /// Partitioned tables whose rows builds before looked for in other partitions than this one puts
+    /// them in (`partition::new_places`): the catalog is stored in a format those refuse
+    /// (`persist::PLACES_FORMAT`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub partition_new_places: std::collections::BTreeSet<u32>,
+    /// Whether every table was looked at for that (`Engine::mark_new_places`). (A build that doesn't know
+    /// the field leaves it out as it stores the catalog.)
+    #[serde(default)]
+    pub places_checked: bool,
     /// The table storage format the database's rows are in (`storage::keys::
     /// STORAGE_FORMAT`; 0: before it was recorded, primary-keyed tables keyed by the key's
     /// values). Opening a database of an older one re-keys those tables' rows.
@@ -2508,6 +2517,7 @@ impl Catalog {
             index_key_format: crate::storage::keys::INDEX_KEY_FORMAT,
             storage_format: crate::storage::keys::STORAGE_FORMAT,
             catalog_format: persist::CATALOG_FORMAT,
+            places_checked: true,
             ..Default::default()
         };
         for (oid, name) in [
@@ -3998,6 +4008,9 @@ impl Catalog {
         if t.rowtype == 0 {
             (t.rowtype, t.rowarray) = self.alloc_rowtype();
         }
+        if t.partkey.is_some() && partition::new_places(self, &t) {
+            self.partition_new_places.insert(t.oid);
+        }
         match self.tables.get(&t.oid) {
             None => self.class_moved(t.oid),
             Some(old) if class_row_changes(old, &t) => self.class_moved(t.oid),
@@ -4762,6 +4775,7 @@ impl Catalog {
         self.class_order.remove(&oid);
         self.class_has_triggers.remove(&oid);
         self.partition_old_order.remove(&oid);
+        self.partition_new_places.remove(&oid);
         self.remove_name(t.schema, &t.name);
         self.relstats.remove(&oid);
         self.colstats.remove(&oid);

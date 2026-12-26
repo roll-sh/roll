@@ -1691,6 +1691,7 @@ impl Engine {
             let ready = self
                 .ensure_synced(&db)
                 .and_then(|_| self.upgrade_index_keys(&db))
+                .and_then(|_| Self::mark_new_places(&db))
                 .and_then(|_| self.upgrade_storage(&db))
                 .and_then(|_| self.repair_tids(&db));
             let open = self.open.lock();
@@ -2003,12 +2004,13 @@ impl Engine {
                 if key.strategy == partition::PartStrategy::Hash {
                     return !cat.partition_old_order.contains(&t.oid) && key.cols.iter().any(|k| partition::holds_enum(&k.ty));
                 }
+                // (Builds before compared by the type where the class's function is in C.)
                 !cat.partition_old_order.contains(&t.oid)
-                    && partition::key_collations(cat, t).iter().zip(&key.cols).any(|(c, k)| {
+                    && (partition::orders_in_c(cat, t) || partition::key_collations(cat, t).iter().zip(&key.cols).any(|(c, k)| {
                         c.as_ref().is_some_and(|c| partition::comparator_fn(c).is_none())
                             && (!k.ty.collatable()
                                 || matches!(k.ty, crate::types::DataType::Array(_) | crate::types::DataType::Bpchar(_)))
-                    })
+                    }))
             })
             .map(|t| t.oid)
             .collect()
@@ -2307,6 +2309,34 @@ impl Engine {
                     c.put_table(t);
                 }
             }
+        })
+    }
+
+    /// Name the partitioned tables whose rows go where a build before doesn't look
+    /// (`Catalog::partition_new_places`), those there were before builds named them: once for a database,
+    /// before its first session, and again after a build that doesn't know of it wrote the catalog.
+    fn mark_new_places(db: &Arc<Database>) -> Result<()> {
+        if db.catalog().places_checked {
+            return Ok(());
+        }
+        let _g = db.upgrading.lock();
+        if db.catalog().places_checked {
+            return Ok(());
+        }
+        Self::change_catalog(db, "the tables an older build can't read", |c| {
+            let places: Vec<u32> = c.tables.values().filter(|t| crate::catalog::partition::new_places(c, t)).map(|t| t.oid).collect();
+            c.partition_new_places.extend(places);
+            c.places_checked = true;
+        })
+    }
+
+    /// `dbname`'s catalog as a build stored it that put rows in new places and named no table.
+    #[doc(hidden)]
+    pub fn forget_new_places_for_test(&self, dbname: &str) -> Result<()> {
+        let entry = self.entry(dbname).ok_or_else(|| internal(format!("no database {dbname}")))?;
+        Self::change_catalog(&self.open_db(&entry)?, "the catalog of a build before", |c| {
+            c.partition_new_places.clear();
+            c.places_checked = false;
         })
     }
 

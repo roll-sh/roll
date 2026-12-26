@@ -35,6 +35,12 @@ use std::sync::Arc;
 /// a database it isn't begun in still opens in the build before.)
 pub const CATALOG_FORMAT: u32 = 6;
 
+/// The format of a catalog that names tables a build before would look for rows of in the wrong
+/// partitions (`Catalog::partition_new_places`); else it stores what `CATALOG_FORMAT` does. Such a build
+/// refuses it. The header alone says it (`header_map`): in memory a catalog has `CATALOG_FORMAT`, and
+/// without the last such table it is stored in that again.
+pub const PLACES_FORMAT: u32 = 7;
+
 /// The first format whose records are laid out as this build's.
 pub const RECORDS_FORMAT: u32 = 5;
 
@@ -441,7 +447,8 @@ macro_rules! stored_fields {
         /// The header's fields as JSON (with `catalog_format`).
         fn header_map(c: &Catalog) -> Result<serde_json::Map<String, serde_json::Value>> {
             let mut m = serde_json::Map::new();
-            m.insert("catalog_format".into(), c.catalog_format.max(RECORDS_FORMAT).into());
+            let places = if c.partition_new_places.is_empty() { 0 } else { PLACES_FORMAT };
+            m.insert("catalog_format".into(), c.catalog_format.max(RECORDS_FORMAT).max(places).into());
             $(m.insert(
                 stringify!($h).into(),
                 serde_json::to_value(&c.$h).map_err(|e| internal(e.to_string()))?,
@@ -567,9 +574,11 @@ stored_fields! {
         class_has_rules = 105,
         bpchar_legacy_keys = 106,
         partition_old_order = 107,
+        partition_new_places = 108,
     ],
     header: [
         index_key_format,
+        places_checked,
         storage_format,
         version,
         next_oid,
@@ -756,11 +765,15 @@ pub fn load(head: &[u8], read: super::pmap::Reader) -> Result<Catalog> {
     }
     let mut c: Catalog =
         serde_json::from_slice(head).map_err(|e| internal(format!("corrupt catalog: {e}")))?;
-    if c.catalog_format > CATALOG_FORMAT {
+    const { assert!(PLACES_FORMAT > CATALOG_FORMAT) };
+    if c.catalog_format > PLACES_FORMAT {
         return Err(internal(format!(
-            "the catalog is stored in format {}, which this build (format {CATALOG_FORMAT}) can't read",
+            "the catalog is stored in format {}, which this build (format {PLACES_FORMAT}) can't read",
             c.catalog_format
         )));
+    }
+    if c.catalog_format == PLACES_FORMAT {
+        c.catalog_format = CATALOG_FORMAT;
     }
     let lazy = c.catalog_format >= 4;
     if c.catalog_format != 0 {
