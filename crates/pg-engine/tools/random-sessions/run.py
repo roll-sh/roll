@@ -9,6 +9,7 @@
   beside   one or two sessions of DDL beside sessions that only change and read rows, some by statements prepared before
   rights   the same, but the DDL is about rights: grants, policies, owners, views' and functions' rights, beside sessions that
            read and write under a role, by kept plans, cursors, views and functions with their owner's rights
+  keptrights  the same statements over and over beside such DDL and DDL on other objects: plans kept too long (keptrights.py)
   unique   eight sessions take and give up a few unique values on the engine alone (unique.py)
   writers  writers of every kind at full speed beside a session of DDL that checks what it made, on the engine alone (writers.py)
   indexes  index scans of every method beside writers and under older snapshots, against sequential scans, on the engine alone (indexes.py)
@@ -26,10 +27,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from check import E, look, use
 from conn import Conn
+import keptrights
 from statements import BY, PREPARED, parts
 
 PG = int(os.environ.get("RANDOM_QUERIES_PG", 0))
-GROUPS = {"ddl": "tttppix", "beside": "mu", "rights": "w"}
+GROUPS = {"ddl": "tttppix", "beside": "mu", "rights": "w", "keptrights": "w"}
 KEPT = {x for l in PREPARED.values() for x in l}
 
 
@@ -46,6 +48,10 @@ def base(port, tag):
             if E(r) and not l.startswith("CREATE ROLE"):
                 sys.exit(f"setup on {port}: {l[:90]} {r}")
         d.q("GRANT ALL ON u, uk, m, uv, mr TO rvu")
+        for q in keptrights.SETUP:
+            r = d.q(q, 30)
+            if E(r):
+                sys.exit(f"setup on {port}: {q[:90]} {r}")
         d.close()
         time.sleep(.3)
         r = c.q(f"ALTER DATABASE {name}_new RENAME TO {name}", 30)
@@ -55,13 +61,15 @@ def base(port, tag):
     return name
 
 
-def fresh(ctl, db, tmpl):
+def fresh(ctl, db, tmpl, roles=False):
     for _ in range(200):
         ctl.q(f"DROP DATABASE IF EXISTS {db} WITH (FORCE)", 30)
         r = ctl.q(f"CREATE DATABASE {db} TEMPLATE {tmpl}", 30)
         if not E(r):
             c = Conn(ctl.port, db)
             c.q("SELECT setval('sq_id_seq',2)")
+            for q in keptrights.ROLES if roles else ():
+                c.q(q)
             c.close()
             return
         time.sleep(.02)
@@ -123,6 +131,8 @@ def plan_beside(R, group, iso):
 def plan(area, seed, n, groups, iso):
     """Each session's statements, and the order the sessions get their turns in."""
     R = random.Random(f"{area}-{seed}-{n}")
+    if area == "keptrights":
+        return keptrights.plan(R, BY["ddl"]["w"], iso)
     P, first = (plan_ddl if area == "ddl" else plan_beside)(R, R.choice(groups), iso)
     return P, first + [R.randrange(len(P)) for _ in range(sum(map(len, P)) * 2)]
 
@@ -150,7 +160,7 @@ class Stuck(Exception):
 def run(port, db, tmpl, P, order, ev, check=True):
     """Runs a schedule; `ev` gets (session, statement, answer | 'waits'). Returns the state after and what is broken (`check`)."""
     ctl = Conn(port)
-    fresh(ctl, db, tmpl)
+    fresh(ctl, db, tmpl, any("PREPARE ks" in q or " ks" in q or "kr" in q or "far" in q for p in P for q in p))
     C, W, k = [Conn(port, db) for _ in P], Conn(port, db), len(P)
     pid = [c.q("SELECT pg_backend_pid()")[0] for c in C]
     for c in C:
@@ -262,7 +272,7 @@ def main():
         pg, en = both(port, tag, P, o)
         print(verdict(pg, en), "18.6", show(pg[0]), "engine", show(en[0]), sep="\n")
         return
-    if len(a) < 5 or a[1] not in ("ddl", "beside", "rights", "unique", "writers", "indexes", "rebuilds") or not PG:
+    if len(a) < 5 or a[1] not in ("ddl", "beside", "rights", "keptrights", "unique", "writers", "indexes", "rebuilds") or not PG:
         sys.exit(__doc__)
     port, area, seed, secs, path = int(a[0]), a[1], int(a[2]), float(a[3]), a[4]
     if area == "unique":
@@ -287,10 +297,11 @@ def main():
             P, o = plan(area, seed, n, groups, iso)
             cnt["queries"] += sum(map(len, P))
             cnt["schedules"] += 1
-            pg, en = both(port, port, P, o)
+            full = area != "keptrights" or n % 10 == 0  # (There the answers are the test, and the state after costs most of the time.)
+            pg, en = both(port, port, P, o, full)
             k, w = verdict(pg, en)
             if k and k != "oracle":
-                pg2, en2 = both(port, port, P, o)
+                pg2, en2 = both(port, port, P, o, full)
                 if verdict(pg2, en2)[0] is None and k not in ("damage", "hang"):
                     k = "flaky"
             cnt["compared"] += sum(map(len, P)) if k != "oracle" else 0
