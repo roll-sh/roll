@@ -49662,3 +49662,10 @@ read. A side then read an index alone that hasn't the column (NULL in its rows),
   opened: a reader may ask for whole rows it uses a part of (a scroll cursor does), which was a false alarm in 16 of 4,500 random queries.
 - Golden `a368_needed_by_the_join`.
 - OPEN: a FULL JOIN with passed values isn't refused where 18.6 says 0A000 (`t.x < s.x AND s.y = 1`): `check_full_joins` skips it.
+
+## The order of a filter's conditions over what isn't a table (agent 368, cand/a368-15, 2026-12-26)
+
+A filter over a UNION ALL, a set operation, a VALUES list, a function, a CTE or a sub-select kept its conditions as written, one with a sub-select before `id = 1`: it ran for every row, and what it raises was raised for rows the cheap one leaves
+out (wide joins 1798274696/1222: 42P22 for a row of NULLs; the comparison has no collation in 18.6 either, no row reaches it there). They are ordered by cost now (`order_filter`: order_qual_clauses), as over a table or a join. A filter that
+holds a row-security policy's conditions stays as it is. Golden `a368_filter_order`.
+- OPEN, speed: 18.6 gives a condition with a correlated sub-select to each arm of a flat UNION ALL (its own index); ours keeps it above.

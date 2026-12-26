@@ -5736,6 +5736,16 @@ impl Planner<'_, '_> {
         }
     }
 
+    /// A filter's quals in the order they are checked (order_qual_clauses).
+    fn order_filter(&self, input: &Plan, pred: &mut Expr) {
+        if matches!(pred, Expr::And(_)) {
+            let mut parts = Vec::new();
+            crate::sql::binder::optimize::conjuncts(pred.clone(), &mut parts);
+            let secured = Some(crate::sql::binder::optimize::level_secured(input));
+            *pred = Expr::And(crate::sql::binder::optimize::order_qual_clauses(parts, secured, self.ctx));
+        }
+    }
+
     fn walk_node(&self, p: &mut Plan, needed: &[bool], lim: Option<(f64, f64)>) {
         // (A filter's cost is for the join right under it only.)
         if !matches!(p, Plan::Join { .. }) {
@@ -5771,12 +5781,15 @@ impl Planner<'_, '_> {
             && matches!(&**input, Plan::Join { params, kind, .. } if params.is_empty() && *kind != JoinKind::Inner)
         {
             self.post_cost.set(costs::qual_cost(pred));
-            if matches!(pred, Expr::And(_)) {
-                let mut parts = Vec::new();
-                crate::sql::binder::optimize::conjuncts(pred.clone(), &mut parts);
-                let secured = Some(crate::sql::binder::optimize::level_secured(input));
-                *pred = Expr::And(crate::sql::binder::optimize::order_qual_clauses(parts, secured, self.ctx));
-            }
+            self.order_filter(input, pred);
+        }
+        // (The quals of a set operation's scan, a VALUES list's, a function's, a CTE's or a sub-select's: create_scan_plan's
+        // order. A table's, a join's and a HAVING's have theirs. One that holds a policy's stays as it was put together.)
+        if let Plan::Filter { input, pred } = p
+            && !matches!(&**input, Plan::Scan(_) | Plan::Join { .. } | Plan::Agg { .. } | Plan::Filter { .. })
+            && !crate::sql::binder::optimize::holds_security_quals(pred)
+        {
+            self.order_filter(input, pred);
         }
         // A Sort over a scan may read an index in order instead.
         if matches!(p, Plan::Sort { .. }) {
