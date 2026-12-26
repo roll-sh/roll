@@ -766,7 +766,10 @@ fn prepared_statements(_t: &Table, ctx: &VirtualContext) -> Result<Vec<VRow>> {
             vec![
                 ("prepared_id", Some(Bytes::copy_from_slice(&p.id))),
                 ("logged_keyspace", p.keyspace.as_deref().and_then(val::text)),
-                ("query_string", val::text(&p.text)),
+                (
+                    "query_string",
+                    val::text(&crate::passwords::kept_prepared(p)),
+                ),
             ]
         })
         .collect())

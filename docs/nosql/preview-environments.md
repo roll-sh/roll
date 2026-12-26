@@ -77,7 +77,8 @@ roll nosql branch app-prod --name pr-482 --schema-only             # schema and 
   read, and a masked column can't be in an `IF`. Mask a table's other columns, not its keys. Policies are set once on the parent and inherited by its
   branches, so nobody forgets them.
 - **Read-only branches.** A branch can be marked read-only for safe production debugging.
-  Writes return `Unauthorized` with a clear message.
+  Writes return `Unauthorized` with a clear message, and `AccessDeniedException` through the
+  DynamoDB-compatible API. Items past their time to live are still removed.
 
 ## Review migrations
 
