@@ -114,7 +114,6 @@ In capitals: rows that are wrong.
 | 0 | 2 | 2 | 1062 23000 Duplicate entry '…' for key '…' | basic/keys: `UPDATE k SET a = a + 1` |
 | 0 | 2 | 2 | 1235 42000 This version of MySQL doesn'…'DEFAULT() here' | basic/defaults: `INSERT INTO d (id, c, a, b) VALUES (2, 2, NULL, DEFAULT(b))` |
 | 0 | 2 | 2 | 1235 42000 This version of MySQL doesn'…'functional indexes' | ddl/alter: `ALTER TABLE t ADD UNIQUE u (a), ADD INDEX (bb, cc DESC), ADD KEY f ((a + 1))` |
-| 0 | 1 | 14 | 1227 42000 Access denied; users of this database are managed in roll (the dashboard, `roll mysql` or the API), not in SQL | ddl/users: `CREATE USER 'bob'@'%' IDENTIFIED BY 'secret'` |
 | 0 | 1 | 6 | column definitions: charset, extra blob, extra not_null, … | types/json: `SELECT JSON_OBJECT('b', 1, 'aa', 'x', 'c', NULL, 'd', 1.50, 'e', TRUE, 'f', DATE '2024-01-01', 'g', 1e0), JSON` |
 | 0 | 1 | 5 | 1235 42000 This version of MySQL doesn'…'CALL' | ddl/programs: `CALL p(4, @s, @x)` |
 | 0 | 1 | 5 | 1235 42000 This version of MySQL doesn'…'XA' | txn/implicit: `XA START 'x'` |
@@ -184,7 +183,7 @@ In capitals: rows that are wrong.
 
 ## Scripts
 
-Applications: 2415 of 2775 answers right (568 of them with other column definitions). Areas: 742 of 946 answers right (213 of them with other column definitions).
+Applications: 2415 of 2775 answers right (568 of them with other column definitions). Areas: 756 of 946 answers right (213 of them with other column definitions).
 
 | script | right | of | wrong columns only |
 | --- | ---: | ---: | ---: |
@@ -211,7 +210,7 @@ Applications: 2415 of 2775 answers right (568 of them with other column definiti
 | ddl/foreign_keys | 33 | 34 | 2 |
 | ddl/partitions_fulltext | 0 | 18 | 0 |
 | ddl/programs | 5 | 34 | 0 |
-| ddl/users | 1 | 23 | 0 |
+| ddl/users | 15 | 23 | 0 |
 | ddl/views | 14 | 21 | 1 |
 | meta/show | 29 | 41 | 21 |
 | query/groups | 23 | 25 | 13 |

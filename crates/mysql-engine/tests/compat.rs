@@ -272,16 +272,13 @@ fn answers_differ(was: &str, is: &str) -> String {
     if sorted(&a) == sorted(&b) { "ORDER OF ROWS".into() } else { "VALUES".into() }
 }
 
-/// What roll mysql answers otherwise on purpose: who `root` connects as, what the server calls
-/// itself, and that users are managed in roll, not in SQL.
-fn on_purpose(was: &Reply, is: &Reply) -> bool {
-    let same = |text: &str| {
-        ["root@localhost", "root@127.0.0.1", "root@%", "`root`@`localhost`", "`root`@`%`"]
-            .iter()
-            .fold(text.to_string(), |t, who| t.replace(who, "root"))
-            .replace("MySQL Community Server - GPL", "roll mysql")
-    };
-    is.text.contains("users of this database are managed in roll") || was.meta == is.meta && same(&was.text) == same(&is.text)
+/// An answer without what roll mysql says otherwise on purpose: who `root` connects as, and what the
+/// server calls itself.
+fn plain(text: &str) -> String {
+    ["root@localhost", "root@127.0.0.1", "root@%", "`root`@`localhost`", "`root`@`%`"]
+        .iter()
+        .fold(text.to_string(), |t, who| t.replace(who, "root"))
+        .replace("MySQL Community Server - GPL", "roll mysql")
 }
 
 type Played = (String, PathBuf, Vec<Statement>, Vec<Reply>);
@@ -378,10 +375,12 @@ async fn answers_are_the_real_servers() {
         let record = recorded(&path, &statements).unwrap_or_else(|why| panic!("{name}: {why}"));
         totals.insert(name.clone(), statements.len());
         for ((s, was), is) in statements.into_iter().zip(record).zip(replies).filter(|((_, was), is)| was != is) {
-            if mode != "verify" && on_purpose(&was, &is) {
+            let same = was.text == is.text || mode != "verify" && plain(&was.text) == plain(&is.text);
+            // (Users are made in roll, not in SQL, and an error says so.)
+            if same && was.meta == is.meta || is.text.contains("users of this database are managed in roll") {
                 continue;
             }
-            let part = if was.text == is.text { "columns" } else { "answer" };
+            let part = if same { "columns" } else { "answer" };
             wrong.push(Wrong { script: name.clone(), id: s.id, part, sql: s.sql, was, is });
         }
     }
@@ -444,6 +443,10 @@ fn status(wrong: &[Wrong], totals: &BTreeMap<String, usize>) -> String {
         format!("{} of {of} answers right ({} of them with other column definitions)", of - bad("answer"), bad("columns"))
     };
     let _ = write!(out, "\n## Scripts\n\nApplications: {}. Areas: {}.\n", sum(true), sum(false));
+    // (Written down after `apps/run.sh check` and `drivers/run.sh` against mysql-server.)
+    if let Ok(live) = std::fs::read_to_string(root().join("live.txt")) {
+        let _ = write!(out, "\n### The programs themselves, on roll mysql\n\n```text\n{live}```\n");
+    }
     out.push_str("\n| script | right | of | wrong columns only |\n| --- | ---: | ---: | ---: |\n");
     for (name, total) in totals {
         let of = |part| wrong.iter().filter(|w| w.script == *name && w.part == part).count();
