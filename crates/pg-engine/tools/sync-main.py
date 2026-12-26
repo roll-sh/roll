@@ -19,8 +19,12 @@ worktree left as it is, to be solved there by hand.
   --head <commit>   the branch's commit to bring (default: its head on origin)
   --push            push the branch that was made
 
+"forward" runs main's rules that read every crate's sources over the engine's, since main's CI leaves them
+out for a change of the engine alone: roll-tls's (no TLS provider made in place), roll-crypto's (MD5 and SHA-1;
+pg-engine itself is exempt there) and scripts/docker-rm-volumes.mjs. The patterns are read from main's tests.
+
 Exit status: 0 done or nothing to do; 2 a conflict; 3 "back" has to come (or land) first; 4 main's own
-crates would get another dependency or feature; 1 anything else.
+crates would get another dependency or feature; 5 one of main's rules is broken; 1 anything else.
 """
 import argparse, concurrent.futures, json, os, re, subprocess, sys, tempfile
 
@@ -194,6 +198,7 @@ class Sync:
         s.manifest(d)
         if conflicts:
             raise Stop(2, "main's own version and the branch's changes conflict in\n  " + "\n  ".join(conflicts) + f"\nSolve them in {d}")
+        s.rules(d)
         s.lock(d)
         git("add", "-A", cwd=d)
         subjects = text("log", "--reverse", "--format=- %s", f"{s.base}..{s.head}", "--", *DIRS).split("\n")
@@ -223,6 +228,34 @@ class Sync:
         if r.returncode > 127:
             raise Stop(1, f"{p}: {r.stderr.decode()}")
         return r.stdout, r.returncode == 0
+
+    def rules(s, d):
+        """main's rules about every crate's sources, over the engine's (tests aside, as main's tests have it)."""
+        def patterns(path, find):
+            with open(f"{d}/{path}") as f:
+                src = f.read()
+            m = re.search(find, src, re.S)
+            names = re.findall(r'"([^"]+)"', m[1]) if m else []
+            if not names:
+                raise Stop(1, f"{path}: the patterns its test looks for aren't where they were; mend `rules` in tools/sync-main.py")
+            return src, names
+
+        _, tls = patterns("crates/roll-tls/src/lib.rs", r"if \[([^\]]*default_provider[^\]]*)\]\.iter\(\)\.any")
+        crypto_src, crypto = patterns("crates/roll-crypto/src/tests.rs", r"const NAMES: &\[&str\] = &\[([^\]]*)\];")
+        found = []
+        for c in [c for c in DIRS if c.startswith("crates/")]:
+            use = tls + ([] if f'name == "{os.path.basename(c)}"' in crypto_src else crypto)
+            for at, _, files in os.walk(f"{d}/{c}/src"):
+                for name in sorted(f for f in files if f.endswith(".rs")):
+                    with open(f"{at}/{name}", encoding="utf-8") as f:
+                        code = f.read().split("#[cfg(test)]")[0]
+                    found += [f"{os.path.relpath(at, d)}/{name}:{n}: {p}" for n, l in enumerate(code.split("\n"), 1) if not l.lstrip().startswith("//") for p in use if p in l]
+        r = subprocess.run(["node", "scripts/docker-rm-volumes.mjs"], cwd=d, capture_output=True, text=True)
+        if r.returncode:
+            found += [l for l in (r.stdout + r.stderr).split("\n") if l.strip()]
+        if found:
+            raise Stop(5, "main's rules (roll-tls, roll-crypto, docker rm -fv) are broken by\n  " + "\n  ".join(found[:40]) + f"\nin {d}; mend it on the branch")
+        print(f"main's rules about sources hold: {len(tls)} patterns of roll-tls, {len(crypto)} of roll-crypto, docker rm -fv")
 
     def manifest(s, d):
         """Dependencies the engine's manifests take from the workspace and main's doesn't have, from the branch's."""
