@@ -50244,3 +50244,9 @@ Open (next, a370-16): ORDER BY, GROUP BY and DISTINCT by a type's made default c
 **WHERE CURRENT OF over a tree** (a370-23, 2026-12-27; `Cursor::current_key`, execCurrentOf). A FOR UPDATE cursor over a partitioned table was refused for each partition but the first ("does not have a FOR UPDATE/SHARE reference to table"); in PL/pgSQL one without FOR UPDATE too.
 `Cursor::marks` are the tables the plan locks, once per reference (`marked_tables`), `simple` those it scans: a member that isn't there (left out by pruning) is an error, one that didn't give the row no match. Golden `a370_current_of`.
 Open: a cursor over a sub-select that has the FOR UPDATE itself gives no key (`marked_keyed_plan` doesn't go below a Barrier): refused, 18.6 takes it.
+**Small differences** (a370-18, 2026-12-27). Found by comparing 66 pairs of key types, 34 key types and the functions pg_proc lists:
+- Foreign keys: `system::fk_key_ops` finds pfeqop, ppeqop and ffeqop and what can't be a key, as ATAddForeignKeyConstraint does ("char" to text, name to char(n), text to regclass and varchar[] to text[] were taken, inet to cidr refused). Golden `a370_fk_type_pairs`.
+- The functions pg_type.typmodin and pg_language.lanvalidator name can be called. pg_nextoid isn't there. Golden `a370_typmod_functions`.
+- A key's values in a DETAIL are written by the operator class's input type, as BuildIndexValueDescription does: a regclass as its number, a cidr as an inet (`dml::shown_key_type`). Golden `a370_key_details`.
+- SET CONSTRAINTS runs in functions, DO blocks and procedures (it was "not supported yet"). Golden `a370_set_constraints`.
+Open: an index by oid_ops on an integer column (18.6 takes it: int4 is binary coercible to oid). At COMMIT ours fires the deferred triggers, then checks the deferred keys; 18.6 goes row by row, seen by a trigger's NOTICE before the error only.
