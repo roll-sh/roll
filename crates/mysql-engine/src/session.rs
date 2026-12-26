@@ -463,7 +463,12 @@ impl Session {
         self.rights = Rights::new(&self.accounts, self.rights.account(), roles, &self.login.host).into();
     }
 
+    /// Before anything is changed, whoever's rights it is changed with: a request that only reads
+    /// writes nothing through a view's function either.
     pub(crate) fn may_write(&self) -> Result<()> {
+        if self.login.access == Access::ReadOnly {
+            return Err(Error::new(1142, format!("command denied to user '{}'@'{}': it may only read", self.login.user, self.login.host)));
+        }
         if self.transaction.read_only && self.in_transaction() {
             return Err(Error::new(1792, "Cannot execute statement in a READ ONLY transaction."));
         }

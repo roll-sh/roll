@@ -7,7 +7,7 @@ root: create view app.v as select a, b from app.t
 root: create procedure app.p() select 1
 root: create function app.f() returns int deterministic return 1
 root: create trigger app.tr before insert on app.t for each row set new.b = 1
-root: create event app.e on schedule every 1 day do select 1
+root: create event app.e on schedule every 1 day disable do select 1
 root: create user nob, one, sel
 nob: select 1
   | 1
@@ -110,7 +110,7 @@ nob: drop procedure app.p
   ! 1370 42000 alter routine command denied to user 'nob'@'%' for routine 'app.p'
 nob: drop procedure app.nosuch
   ! 1370 42000 alter routine command denied to user 'nob'@'%' for routine 'app.nosuch'
-nob: create event app.e2 on schedule every 1 day do select 1
+nob: create event app.e2 on schedule every 1 day disable do select 1
   ! 1044 42000 Access denied for user 'nob'@'%' to database 'app'
 nob: alter event app.e disable
   ! 1044 42000 Access denied for user 'nob'@'%' to database 'app'

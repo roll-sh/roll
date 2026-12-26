@@ -211,16 +211,14 @@ impl Binder<'_> {
             for name in &d.targets {
                 let its = |t: &Table| !t.hidden && t.alias == name.name.name && name.schema.as_ref().is_none_or(|s| t.schema.as_ref() == Some(&s.name));
                 match block.tables.iter().position(its) {
-                    Some(t) if !named.contains(&t) => {
-                        b.may_change(block, t, None, Privileges::DELETE, &b.settings.reader.rights)?;
-                        named.push(t);
-                    }
+                    Some(t) if !named.contains(&t) => named.push(t),
                     Some(_) => return Err(Error::new(1066, format!("Not unique table/alias: '{}'", name.name.name)).into()),
                     None => return Err(Error::new(1109, format!("Unknown table '{}' in MULTI DELETE", name.name.name)).into()),
                 }
             }
             let mut out = Vec::with_capacity(named.len());
             for t in named {
+                b.may_change(block, t, None, Privileges::DELETE, &b.settings.reader.rights)?;
                 out.push(match &block.tables[t].merged {
                     None => Changed { table: t, view: None },
                     Some(m) if !m.updatable => return Err(not_updatable(&m.name.name, "DELETE").into()),

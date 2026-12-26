@@ -207,7 +207,7 @@ const EVERY_KIND: &[(&str, Option<u16>)] = &[
     ("CREATE TABLE app.n (a INT)", Some(1142)), ("ALTER TABLE app.t ADD c INT", Some(1142)), ("DROP TABLE app.t", Some(1142)), ("TRUNCATE TABLE app.t", Some(1142)),
     ("RENAME TABLE app.t TO app.u", Some(1142)), ("CREATE INDEX i ON app.t (b)", Some(1142)), ("DROP INDEX i ON app.t", Some(1142)),
     ("CREATE VIEW app.w AS SELECT 1", Some(1142)), ("ALTER VIEW app.v AS SELECT 1", Some(1142)), ("DROP VIEW app.v", Some(1142)),
-    ("CREATE TRIGGER app.g BEFORE INSERT ON app.t FOR EACH ROW SET NEW.b = 1", Some(1142)), ("DROP TRIGGER app.g", None),
+    ("CREATE TRIGGER app.g BEFORE INSERT ON app.t FOR EACH ROW SET NEW.b = 1", Some(1142)), ("DROP TRIGGER app.g", Some(1360)),
     ("CREATE PROCEDURE app.p() SELECT 1", Some(1044)), ("ALTER PROCEDURE app.p COMMENT 'x'", Some(1370)), ("DROP PROCEDURE app.p", Some(1370)),
     ("CREATE EVENT app.e ON SCHEDULE EVERY 1 DAY DO SELECT 1", Some(1044)), ("ALTER EVENT app.e DISABLE", Some(1044)), ("DROP EVENT app.e", Some(1044)),
     ("CREATE USER x", Some(1227)), ("ALTER USER other ACCOUNT LOCK", Some(1227)), ("DROP USER other", Some(1227)), ("RENAME USER other TO x", Some(1227)),
@@ -221,7 +221,7 @@ const EVERY_KIND: &[(&str, Option<u16>)] = &[
     ("SHOW TABLES FROM app", Some(1044)), ("SHOW CREATE TABLE app.t", Some(1142)), ("SHOW GRANTS FOR other", Some(1142)), ("SHOW CREATE USER other", Some(1044)),
     ("EXPLAIN SELECT * FROM app.t", Some(1142)), ("DESCRIBE app.t", Some(1142)), ("HELP 'x'", None),
     ("ANALYZE TABLE app.t", Some(1142)), ("CHECK TABLE app.t", Some(1142)), ("FLUSH PRIVILEGES", Some(1227)), ("FLUSH TABLES", Some(1227)),
-    ("SIGNAL SQLSTATE '45000'", None), ("GET DIAGNOSTICS @a = NUMBER", None), ("SHUTDOWN", None), ("INSTALL PLUGIN x SONAME 'x'", None),
+    ("SIGNAL SQLSTATE '45000'", Some(1644)), ("GET DIAGNOSTICS @a = NUMBER", Some(0)), ("SHUTDOWN", None), ("INSTALL PLUGIN x SONAME 'x'", None),
 ];
 
 #[tokio::test(flavor = "multi_thread")]
@@ -388,4 +388,55 @@ async fn nobody_gives_more_than_they_have() {
     }
     let mut friend = log_in(&s.engine, "friend", None).await.unwrap();
     assert_eq!(code(&mut friend, "SELECT * FROM hr.pay").await, 1142);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn views_triggers_and_routines_do_what_their_definer_may() {
+    let s = with_root(&Arc::default()).await;
+    let mut root = log_in(&s.engine, "root", None).await.unwrap();
+    let code = async |s: &mut Session, sql: &str| s.execute(sql.as_bytes(), &mut Text::default()).await.map_or_else(|e| e.code, |_| 0);
+    for sql in [
+        "CREATE DATABASE app", "CREATE TABLE app.t (a INT PRIMARY KEY, b INT)", "CREATE TABLE app.log (a INT)", "INSERT INTO app.t VALUES (1, 1)", "CREATE USER maker, user",
+        "GRANT SELECT, CREATE VIEW, CREATE ROUTINE, TRIGGER ON app.* TO maker",
+    ] {
+        assert_eq!(code(&mut root, sql).await, 0, "{sql}");
+    }
+    let mut maker = log_in(&s.engine, "maker", None).await.unwrap();
+    for sql in [
+        "CREATE VIEW app.v AS SELECT a, b FROM app.t", "CREATE VIEW app.w AS SELECT a, b FROM app.v",
+        "CREATE FUNCTION app.top() RETURNS INT READS SQL DATA RETURN (SELECT MAX(b) FROM app.t)",
+        "CREATE FUNCTION app.mine() RETURNS INT READS SQL DATA SQL SECURITY INVOKER RETURN (SELECT MAX(b) FROM app.t)",
+        "CREATE PROCEDURE app.wipe() DELETE FROM app.t", "CREATE VIEW app.f AS SELECT app.mine() AS m",
+        "CREATE TRIGGER app.g AFTER INSERT ON app.t FOR EACH ROW INSERT INTO app.log VALUES (NEW.a)",
+    ] {
+        assert_eq!(code(&mut maker, sql).await, 0, "{sql}");
+    }
+    // Who makes a routine may call it, and what it does is still what its definer may.
+    assert_eq!(answer(&mut maker, "SHOW GRANTS").await.iter().filter(|l| l.contains("ROUTINE `app`") || l.contains("FUNCTION `app`") || l.contains("PROCEDURE `app`")).count(), 3);
+    assert_eq!(code(&mut maker, "CALL app.wipe()").await, 1142);
+    for sql in ["GRANT SELECT, INSERT, UPDATE, DELETE ON app.w TO user", "GRANT SELECT ON app.f TO user", "GRANT INSERT ON app.t TO user", "GRANT EXECUTE ON FUNCTION app.top TO user", "GRANT EXECUTE ON FUNCTION app.mine TO user"] {
+        assert_eq!(code(&mut root, sql).await, 0, "{sql}");
+    }
+    let mut user = log_in(&s.engine, "user", None).await.unwrap();
+    assert_eq!(answer(&mut user, "SELECT b FROM app.w").await, ["| 1"]);
+    assert_eq!(answer(&mut user, "SELECT app.top()").await, ["| 1"]);
+    assert_eq!(code(&mut user, "SELECT app.mine()").await, 1142, "with one's own rights");
+    assert_eq!(answer(&mut user, "SELECT m FROM app.f").await, ["| 1"], "in a view its definer calls");
+    // The user may change the view, and the maker of it not the table.
+    for sql in ["UPDATE app.w SET b = 2", "DELETE FROM app.w", "INSERT INTO app.w VALUES (2, 2)", "REPLACE INTO app.w VALUES (1, 2)"] {
+        assert_eq!(code(&mut user, sql).await, 1356, "{sql}");
+    }
+    assert_eq!(code(&mut user, "INSERT INTO app.t VALUES (5, 5)").await, 1142, "its trigger writes as one who may not");
+    assert_eq!(answer(&mut root, "SELECT COUNT(*) FROM app.t").await, ["| 1"]);
+    for sql in ["GRANT UPDATE (b) ON app.v TO maker", "GRANT UPDATE (b) ON app.t TO maker", "GRANT INSERT ON app.log TO maker"] {
+        assert_eq!(code(&mut root, sql).await, 0, "{sql}");
+    }
+    assert_eq!(code(&mut user, "UPDATE app.w SET b = 2").await, 0);
+    assert_eq!(code(&mut user, "UPDATE app.w SET a = 3").await, 1356);
+    assert_eq!(code(&mut user, "INSERT INTO app.t VALUES (5, 5)").await, 0);
+    assert_eq!(answer(&mut root, "SELECT * FROM app.log").await, ["| 5"]);
+    // Another routine of the name is nobody's to call yet.
+    assert_eq!(code(&mut root, "DROP FUNCTION app.top").await, 0);
+    assert_eq!(code(&mut root, "CREATE FUNCTION app.top() RETURNS INT DETERMINISTIC RETURN 7").await, 0);
+    assert_eq!(code(&mut user, "SELECT app.top()").await, 1370);
 }

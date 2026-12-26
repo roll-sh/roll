@@ -314,12 +314,12 @@ pf: show tables from performance_schema like 'zzz'
   ! 1044 42000 Access denied for user 'pf'@'%' to database 'performance_schema'
 pf: show tables from information_schema like 'zzz'
 pf: show create table information_schema.nosuch
-  ! 1146 42S02 Table 'information_schema.NOSUCH' doesn't exist
+  ! 1109 42S02 Unknown table 'NOSUCH' in information_schema
 pf: select user, host, command from information_schema.processlist
-  | pf | localhost:32326 | Query
+  | pf | localhost:63001 | Query
   ? Warning 1287 'INFORMATION_SCHEMA.PROCESSLIST' is deprecated and will be removed in a future release. Please use performance_schema.processlist instead
 pf: select user, host, command from performance_schema.processlist
-  | pf | localhost:32326 | Query
+  | pf | localhost:63001 | Query
 root: describe information_schema.user_attributes
   | USER | char(32) | NO |  |  | 
   | HOST | char(255) | NO |  |  | 

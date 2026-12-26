@@ -9,7 +9,7 @@ root: create view app.v as select a from app.t
 root: create procedure app.p() select 1
 root: create function app.f() returns int deterministic return 1
 root: create trigger app.tr before insert on app.t for each row set new.b = 1
-root: create event app.e on schedule every 1 day do select 1
+root: create event app.e on schedule every 1 day disable do select 1
 root: create user tab, sch, col, exe, all_, none_, shw, trg
 root: grant select on app.t to tab
 root: grant select on app.* to sch
@@ -45,6 +45,7 @@ all_: show databases
   | performance_schema
   | secret
   | sys
+  | t
 shw: show databases
   | app
   | information_schema
@@ -53,6 +54,7 @@ shw: show databases
   | performance_schema
   | secret
   | sys
+  | t
 none_: use app
   ! 1044 42000 Access denied for user 'none_'@'%' to database 'app'
 none_/app: select 1
