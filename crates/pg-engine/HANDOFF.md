@@ -49752,3 +49752,79 @@ by an UPDATE waiting for a row of one that maintains it). Without 1's second hal
 - An index on an int2vector column: taken, by array_ops as in 18.6. A DEFAULT's type error names the column's domain.
 - PRIMARY KEY and UNIQUE on a type without a btree class (point, box, xml ..) are refused as in 18.6. A table that has one from before goes on
   (`indclass` 0; new partitions, LIKE and REINDEX too), but no dump of it loads whole: `damaged-tables.sql` lists it ("no class").
+
+## Concurrent builds and drops, what was left (agent 371, cand/a371-9, 2026-12-26)
+
+- **DROP INDEX CONCURRENTLY dropped in one transaction**: it waited for the table's users once, then the index was gone. A query planned just before read it empty (10 of 239,000 SELECTs beside such drops counted 0 for
+  100 rows; 18.6 none), and a writer of an ivfflat index got XX000. `Ddl::drop_index_phases` has index_drop's transactions now: INVALID, committed; the table's users waited for; no longer maintained, committed;
+  waited for again; dropped. What can't be dropped is refused before anything waits. Isolation spec roll-drop-index-cc.
+- **A unique index could end valid over two rows with one value**: the validation added an entry without the key's lock, so a writer adding the same key at that moment neither saw it nor was seen. It takes the lock now
+  (`validate_entry`), and never waits while it holds one: a key somebody holds is left for a next round, which begins with it (no writer ends as a deadlock's victim for it).
+- **hnsw and ivfflat lacked the rows written during the build**: validation skipped native access methods. Each changed row is marked updated and its value inserted (`Validate::Native`): a scan checks such a row
+  against its value and returns it once, so an entry more does no harm.
+- CREATE INDEX CONCURRENTLY builds at a snapshot from after its first wait: two rows with one value that a writer it waits for removes don't fail it.
+- OPEN: `pg_index.indislive` isn't stored, so an index a canceled drop left unmaintained shows as live (18.6: not).
+
+## `p IS NULL` through a GiST index of more than one page (agent 371, cand/a371-10, 2026-12-26; found by rv-a371-5)
+
+It found nothing where the NULLs' leaf page has other points too (one `UPDATE .. SET p = NULL` in 1,500 rows): `PointQuery::test` asked an inner page's entry for the leaf's NULL. gistindex_keytest rejects an entry
+for IS NULL on a leaf only: an inner entry is the box of what isn't NULL under it. Golden `a371_gist_null`.
+
+## A join item that is passed a row reads the query around through it, all of it (agent 368, cand/a368-19, 2026-12-26)
+
+`SELECT n.id, (SELECT count(*) FROM b z, (SELECT n.y v, c.id FROM c WHERE c.id < 5) q JOIN LATERAL (SELECT z.x w) r ON q.v > r.w) FROM n` gave 0 for 80, silently, under default settings. A join written as one FROM item, whose right side reads an item further left
+(z), runs in a row that is passed to it; what the rest of the item reads of the query around has to come through that row too. Five ways it didn't (binder/select.rs):
+- the left side was switched to reading the enclosing row directly (values of the queries around only; 74461cc72d) before the right side was known: the switch is made after it, and not where the right side reads such an item;
+- a join on the left whose own ON clause reads the enclosing row directly had no list of values to rewrite: it gets one then (`deepen::listed`);
+- `reassociate_lateral` put the item's right side's values in, not its ON clause's nor its hash keys': they read a value of a list that is gone.
+- there too, a clause of one side alone, pushed into that side's scan, still read the row the item was passed, which is gone: `passed_on` gives a side the enclosing query's values by their own places, or a list if it reads `left`'s.
+- a right side that is a parenthesized join and reads the enclosing row by itself had no list either (`listed`, as the left side); cand/a368-19 alone made such a statement wrong where it had been right: `passed_on` took the enclosing
+  row's numbers for the item's.
+- what a side reads was listed by one traversal and renumbered by another, which also goes into a CTE's plan (`WITH w AS (SELECT n.y ..) SELECT * FROM w` as a side: XX000 after cand/a368-19, 0 rows before it): one pass does both now
+  (`deepen::listed`; the clauses kept as written too: an EXISTS on the left side was XX000 after -19). An item is flattened only if all its sides run is in its list, asked before anything is changed.
+  A clause an EXISTS left behind in its scan's written order, made the semi join's since, has numbers of a list that is gone: it is dropped first, or its type would be taken for that of a value the side does read (found by the assertion below).
+- Checked builds: as each level is bound, every value of a row outside has to be in the list it is read by, and of its type (`deepen::assert_numbered`), whether the plan runs or not. The area gives most seeds a type a column, so that it can tell.
+Golden `a368_item_passed_a_row`. No area of the random queries wrote such an item: `items` does now (any side and any ON clause reads the query around, any LATERAL side an item further left; tables, views, sub-selects, groupings, VALUES, UNION ALL, functions;
+chains of two to four): 251 wrong answers in 6,926 queries on d1c80f04e3's code, in 45 s. Its tables are small and mostly analyzed: without statistics 18.6 compiles every query (JIT) and the area is a hundred times slower.
+**A transaction's own large values, read by parts** (a370-13, 2026-12-26). A scan reads a range its transaction wrote much in by parts (a363-27), each with a source of
+out-of-line values that holds the transaction's own writes of that part. A batch of rows can reach over the end of a part (or of a range), and its rows of the part before then looked for
+their values in the next one's: "an out-of-line value is missing", from 65 rows of its own on, in any statement that read such a column by a table scan. Nothing stored was wrong.
+`txn::toast::Reader::after` keeps the sources before and asks them when a value is missing. Who makes a new `Reader` in the middle of a scan has to use it (`scan::values_from`).
+
+## A failed transaction has aborted at its error (agent 371, cand/a371-12, 2026-12-26; found by rv-a371-5)
+
+An error released the transaction's locks at once, but its xids stayed in progress until the ROLLBACK (`pg_xact_status` said so too). Whoever then got the row locks and updated the same rows took what the failed
+transaction had written for the rows' newest version (`heapsim::locate_row`), and hung the new version onto that: a scan of a GiST index then lost rows or gave rows its condition doesn't hold for, where sessions change
+the same rows and errors come between. `TxnState::release_aborted_locks` ends the ids first now (ProcArrayEndTransaction comes before the locks' release), for a subtransaction its own and its released children's; the
+rollback ends them again, which changes nothing. pg_stat_activity shows no `backend_xid` for it. Isolation spec roll-aborted-at-error.
+This cures the lasting wrong answers. A passing one stays (2 of 6 runs of rv-a371-5's hunt.py: right when asked again): the model of a GiST index a reader makes places a row by its newest version, not by the one its
+snapshot sees. cand/a371-5b has that (8 runs without one).
+- `pg_index.indislive` is stored (`Index::dead`): an index a canceled drop left unmaintained isn't live, and REINDEX TABLE / SCHEMA / DATABASE and LIKE INCLUDING INDEXES pass it by (REINDEX TABLE made it valid again).
+- A unique index's validation holds its keys' locks for 50 ms at most, then commits (`LOCKED` in `validate_entries`): a writer adding one of them waited for a batch of up to 131,072 rows. Its checks after the first never
+  queue behind other writers either (`Dirty::Partial`), which could have ended in a deadlock.
+- ALTER TABLE .. REPLICA IDENTITY made an unmaintained index count as maintained when its mark changed.
+
+## The size models of GIN and GiST indexes follow the commits (agent 371, cand/a371-5, 2026-12-26)
+
+The planner asks for an index's pages in every plan, and GIN's and GiST's came from a model made of all the table's rows again after any write: one INSERT and one search cost
+60 ms at 20,000 rows of jsonb (18.6: 0.3), 1.2 s at 200,000, twice that inside a transaction. (An index over a user's function has had no model and no search structure for readers
+since a369-0g3: each search reads every row, whatever is kept.)
+`exec/sizing/amkeep.rs` keeps each model in the table's commit log's slot (`txn::watch`, which now says each commit's time) and carries the
+commits into it:
+- GIN with `fastupdate`: a new version that isn't heap-only puts its keys on the pending list, nothing takes any away until VACUUM. So the
+  tree isn't kept, only page counts, the statistics and the list's last page. Without `fastupdate` the pages are counted again
+  once 1/64 of the rows were written (at once under 2,048 rows).
+- GiST: the entries the writers logged (`gistlog`) go into the kept tree. A scan (`GistView`) gets that tree and the entries whose rows differ for
+  it: its transaction's own writes, and the commits after its snapshot taken back (the last 4,096 changes). Tree pages and entries' rows are
+  shared between copies (Arc) until written.
+- Made anew by a VACUUM, other files of the table or the index, a changed `fastupdate`; not any more by every catalog change.
+18.6's sizes after updates and deletions are right now too (`fastupdate` on: 19 pages where the model had 14, and the plan's cost with them):
+the old model counted the rows a snapshot sees. Golden a371_index_sizes.
+Which tuple a commit's row is, its stored TID says (`written_at`; never "the row's newest version": another commit may have written it since), and which entry it has, the tuple the entry
+names (`entry_of`): a heap-only version has its chain root's. An entry the history doesn't have, where the index's predicate doesn't leave the row out, means the model is made again. A row
+the heap has pruned already keeps its entry in the model a reader makes for its older snapshot. ~/.cache/a371/gin/stress.py found each of these within minutes to an hour: eight sessions
+write and compare index searches with a sequential scan under one snapshot (the farm's `indexes` area does the same for every method).
+A GiST index that has no model (a box, a tsvector, two columns, some range types) says so by what it indexes, before anything is read (`gist_can_be_modelled`): every plan asks, and read the whole table for a "none".
+Open: rolled back insertions leave pages in 18.6's pending list, not in the model; after a VACUUM 18.6 keeps the freed pages (23 where the model has 15);
+a serializable search of a GIN index makes the whole model each time (`gin_ssi_pages`); SP-GiST on text has no search structure (5 to 10 ms
+at 20,000 rows, 18.6 0.1).

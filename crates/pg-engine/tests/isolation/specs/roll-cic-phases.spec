@@ -37,6 +37,7 @@ session s1
 setup           { RESET statement_timeout; }
 step s1cicwait  { CREATE INDEX CONCURRENTLY cic_w ON cic_t (cic_wait(v)); }
 step s1cic      { CREATE INDEX CONCURRENTLY cic_p ON cic_t (v); }
+step s1cicu     { CREATE UNIQUE INDEX CONCURRENTLY cic_u ON cic_t (cic_wait(v)); }
 step s1timeout  { SET statement_timeout = '500ms'; }
 step s1check    { SELECT c.relname, i.indisvalid, i.indisready FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indrelid = 'cic_t'::regclass ORDER BY 1; }
 step s1findw    { SET enable_seqscan = off; SET enable_bitmapscan = off; SELECT id FROM cic_t WHERE cic_wait(v) = 1000; }
@@ -53,6 +54,8 @@ step s2begin    { BEGIN; }
 step s2ins      { INSERT INTO cic_t VALUES (2000, 2000); }
 step s2commit   { COMMIT; }
 step s2change   { UPDATE cic_t SET v = v + 5000 WHERE id BETWEEN 5 AND 8; UPDATE cic_t SET id = id WHERE id = 3; DELETE FROM cic_t WHERE id = 9; }
+step s2dup      { INSERT INTO cic_t VALUES (3001, 3000); }
+step s2nodup    { UPDATE cic_t SET v = 3001 WHERE id = 3000; INSERT INTO cic_t VALUES (3001, 3000); }
 step s2row      { UPDATE cic_t SET v = v + 700 WHERE id = 12; }
 step s2row2     { UPDATE cic_t SET v = v + 7 WHERE id = 12; }
 step s2again    { UPDATE cic_t SET v = v + 1 WHERE id IN (5, 12); UPDATE cic_t SET v = 6 WHERE id = 6; DELETE FROM cic_t WHERE id IN (7, 11); }
@@ -100,3 +103,7 @@ permutation s2lock s1cicwait s2change s4begin s4write s2unlock s2lock s4commit s
 # An UPDATE that began before the index was maintained waits for a row of one that then maintains
 # it, and goes on after it: what that one put in the index goes too.
 permutation s2lock s1cicwait(s4row) s2begin s2row s4row s2unlock s2row2 s2commit s1check s1all
+# A unique build: a value a writer adds twice, the second time while the validation has read the
+# rows, fails it; one that another row has given up meanwhile doesn't.
+permutation s2lock s1cicu s4begin s4write s2unlock s2lock s4commit s2dup s2unlock s1check
+permutation s2lock s1cicu s4begin s4write s2unlock s2lock s4commit s2nodup s2unlock s1check

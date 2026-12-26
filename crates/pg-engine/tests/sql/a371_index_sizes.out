@@ -1,0 +1,254 @@
+> create table sz (id int primary key, title text, body text, j jsonb, a int[], p point, r int4range, n int) with (autovacuum_enabled = off, fillfactor = 70)
+-- CREATE TABLE
+
+> insert into sz select i, 'title ' || i % 50, 'w' || (i * 7919 % 5000) || ' x' || (i * 104729 % 3000) || ' y' || i % 97, jsonb_build_object('a', i % 500, 'b', i % 7), array[i % 500, i % 301], point(i % 50, i / 50), int4range(i % 500, i % 500 + 5), 0 from generate_series(1, 3000) i
+-- INSERT 0 3000
+
+> create index sz_t on sz using gin (to_tsvector('english', title || ' ' || body))
+-- CREATE INDEX
+
+> create index sz_j on sz using gin (j)
+-- CREATE INDEX
+
+> create index sz_a on sz using gin (a) with (fastupdate = off)
+-- CREATE INDEX
+
+> create index sz_p on sz using gist (p)
+-- CREATE INDEX
+
+> create index sz_r on sz using gist (r)
+-- CREATE INDEX
+
+> vacuum analyze sz
+-- VACUUM
+
+> create view szs as select c.relname, pg_relation_size(c.oid) / 8192 pages from pg_class c where relname like 'sz\__'
+-- CREATE VIEW
+
+> select * from szs order by 1
+relname:name | pages:int8
+sz_a | 8
+sz_j | 10
+sz_p | 24
+sz_r | 17
+sz_t | 47
+-- SELECT 5
+
+> explain select id from sz where to_tsvector('english', title || ' ' || body) @@ to_tsquery('english', 'w100')
+QUERY PLAN:text
+Bitmap Heap Scan on sz  (cost=12.82..17.09 rows=1 width=4)
+  Recheck Cond: (to_tsvector('english'::regconfig, ((title || ' '::text) || body)) @@ '''w100'''::tsquery)
+  ->  Bitmap Index Scan on sz_t  (cost=0.00..12.82 rows=1 width=0)
+        Index Cond: (to_tsvector('english'::regconfig, ((title || ' '::text) || body)) @@ '''w100'''::tsquery)
+-- EXPLAIN
+
+> explain select id from sz where j @> '{"a": 3}'
+QUERY PLAN:text
+Bitmap Heap Scan on sz  (cost=12.97..16.98 rows=1 width=4)
+  Recheck Cond: (j @> '{"a": 3}'::jsonb)
+  ->  Bitmap Index Scan on sz_j  (cost=0.00..12.97 rows=1 width=0)
+        Index Cond: (j @> '{"a": 3}'::jsonb)
+-- EXPLAIN
+
+> explain select id from sz where p <@ box '((1,1),(3,3))'
+QUERY PLAN:text
+Bitmap Heap Scan on sz  (cost=4.17..14.57 rows=3 width=4)
+  Recheck Cond: (p <@ '(3,3),(1,1)'::box)
+  ->  Bitmap Index Scan on sz_p  (cost=0.00..4.17 rows=3 width=0)
+        Index Cond: (p <@ '(3,3),(1,1)'::box)
+-- EXPLAIN
+
+> insert into sz select i, 'title', 'new word' || i, '{"a": 3}', '{3}', '(1,1)', '[1,3)', 0 from generate_series(3001, 3001) i
+-- INSERT 0 1
+
+> select * from szs order by 1
+relname:name | pages:int8
+sz_a | 8
+sz_j | 11
+sz_p | 24
+sz_r | 17
+sz_t | 48
+-- SELECT 5
+
+> explain select id from sz where to_tsvector('english', title || ' ' || body) @@ to_tsquery('english', 'w100')
+QUERY PLAN:text
+Bitmap Heap Scan on sz  (cost=17.07..21.34 rows=1 width=4)
+  Recheck Cond: (to_tsvector('english'::regconfig, ((title || ' '::text) || body)) @@ '''w100'''::tsquery)
+  ->  Bitmap Index Scan on sz_t  (cost=0.00..17.07 rows=1 width=0)
+        Index Cond: (to_tsvector('english'::regconfig, ((title || ' '::text) || body)) @@ '''w100'''::tsquery)
+-- EXPLAIN
+
+> insert into sz select i, 'title ' || i % 50, 'w' || (i * 7919 % 5000) || ' x' || (i * 104729 % 3000) || ' y' || i % 97, jsonb_build_object('a', i % 500, 'b', i % 7), array[i % 500, i % 301], point(i % 50, i / 50), int4range(i % 500, i % 500 + 5), 0 from generate_series(3002, 3400) i
+-- INSERT 0 399
+
+> select * from szs order by 1
+relname:name | pages:int8
+sz_a | 8
+sz_j | 14
+sz_p | 28
+sz_r | 21
+sz_t | 52
+-- SELECT 5
+
+> explain select id from sz where to_tsvector('english', title || ' ' || body) @@ to_tsquery('english', 'w100')
+QUERY PLAN:text
+Bitmap Heap Scan on sz  (cost=34.07..38.34 rows=1 width=4)
+  Recheck Cond: (to_tsvector('english'::regconfig, ((title || ' '::text) || body)) @@ '''w100'''::tsquery)
+  ->  Bitmap Index Scan on sz_t  (cost=0.00..34.07 rows=1 width=0)
+        Index Cond: (to_tsvector('english'::regconfig, ((title || ' '::text) || body)) @@ '''w100'''::tsquery)
+-- EXPLAIN
+
+> explain select id from sz where j @> '{"a": 3}'
+QUERY PLAN:text
+Bitmap Heap Scan on sz  (cost=29.98..33.99 rows=1 width=4)
+  Recheck Cond: (j @> '{"a": 3}'::jsonb)
+  ->  Bitmap Index Scan on sz_j  (cost=0.00..29.98 rows=1 width=0)
+        Index Cond: (j @> '{"a": 3}'::jsonb)
+-- EXPLAIN
+
+> explain select id from sz where p <@ box '((1,1),(3,3))'
+QUERY PLAN:text
+Bitmap Heap Scan on sz  (cost=4.17..14.68 rows=3 width=4)
+  Recheck Cond: (p <@ '(3,3),(1,1)'::box)
+  ->  Bitmap Index Scan on sz_p  (cost=0.00..4.17 rows=3 width=0)
+        Index Cond: (p <@ '(3,3),(1,1)'::box)
+-- EXPLAIN
+
+> update sz set n = n + 1 where id between 100 and 140
+-- UPDATE 41
+
+> select * from szs order by 1
+relname:name | pages:int8
+sz_a | 8
+sz_j | 15
+sz_p | 29
+sz_r | 21
+sz_t | 53
+-- SELECT 5
+
+> explain select id from sz where j @> '{"a": 3}'
+QUERY PLAN:text
+Bitmap Heap Scan on sz  (cost=34.23..38.24 rows=1 width=4)
+  Recheck Cond: (j @> '{"a": 3}'::jsonb)
+  ->  Bitmap Index Scan on sz_j  (cost=0.00..34.23 rows=1 width=0)
+        Index Cond: (j @> '{"a": 3}'::jsonb)
+-- EXPLAIN
+
+> update sz set j = j || '{"c": 1}' where id between 200 and 500
+-- UPDATE 301
+
+> select * from szs order by 1
+relname:name | pages:int8
+sz_a | 8
+sz_j | 19
+sz_p | 32
+sz_r | 21
+sz_t | 56
+-- SELECT 5
+
+> explain select id from sz where j @> '{"a": 3}'
+QUERY PLAN:text
+Bitmap Heap Scan on sz  (cost=51.23..55.24 rows=1 width=4)
+  Recheck Cond: (j @> '{"a": 3}'::jsonb)
+  ->  Bitmap Index Scan on sz_j  (cost=0.00..51.23 rows=1 width=0)
+        Index Cond: (j @> '{"a": 3}'::jsonb)
+-- EXPLAIN
+
+> delete from sz where id between 1000 and 1500
+-- DELETE 501
+
+> select * from szs order by 1
+relname:name | pages:int8
+sz_a | 8
+sz_j | 19
+sz_p | 32
+sz_r | 21
+sz_t | 56
+-- SELECT 5
+
+> explain select id from sz where j @> '{"a": 3}'
+QUERY PLAN:text
+Bitmap Heap Scan on sz  (cost=51.23..55.24 rows=1 width=4)
+  Recheck Cond: (j @> '{"a": 3}'::jsonb)
+  ->  Bitmap Index Scan on sz_j  (cost=0.00..51.23 rows=1 width=0)
+        Index Cond: (j @> '{"a": 3}'::jsonb)
+-- EXPLAIN
+
+> begin
+-- BEGIN
+
+> insert into sz select i, 'title', 'mine' || i, jsonb_build_object('a', i), array[i], point(i % 50, 70), int4range(i, i + 2), 0 from generate_series(5001, 5300) i
+-- INSERT 0 300
+
+> select count(*) from sz where j @> '{"a": 5100}'
+count:int8
+1
+-- SELECT 1
+
+> select count(*) from sz where to_tsvector('english', title || ' ' || body) @@ to_tsquery('english', 'mine5100')
+count:int8
+1
+-- SELECT 1
+
+> select count(*) from sz where p <@ box '((1,70),(3,70))'
+count:int8
+18
+-- SELECT 1
+
+> rollback
+-- ROLLBACK
+
+> select count(*) from sz where j @> '{"a": 5100}'
+count:int8
+0
+-- SELECT 1
+
+> select count(*) from sz where j @> '{"a": 3}'
+count:int8
+7
+-- SELECT 1
+
+> select count(*) from sz where p <@ box '((1,1),(3,3))'
+count:int8
+10
+-- SELECT 1
+
+> select count(*) from sz where r && int4range(3, 4)
+count:int8
+21
+-- SELECT 1
+
+> select count(*) from sz where a @> '{3}'
+count:int8
+17
+-- SELECT 1
+
+> update sz set p = point(2, 2) where id between 600 and 610
+-- UPDATE 11
+
+> select count(*), sum(id) from sz where p <@ box '((1,1),(3,3))'
+count:int8 | sum:int8
+21 | 10574
+-- SELECT 1
+
+> delete from sz where id = 605
+-- DELETE 1
+
+> select count(*), sum(id) from sz where p <@ box '((1,1),(3,3))'
+count:int8 | sum:int8
+20 | 9969
+-- SELECT 1
+
+> vacuum sz
+-- VACUUM
+
+> select count(*), sum(id) from sz where p <@ box '((1,1),(3,3))'
+count:int8 | sum:int8
+20 | 9969
+-- SELECT 1
+
+> select count(*) from sz where j @> '{"a": 3}'
+count:int8
+7
+-- SELECT 1
+
