@@ -1,0 +1,419 @@
+diff --git a/crates/code-control/src/ai/index.rs b/crates/code-control/src/ai/index.rs
+index bff3d0c..d672d41 100644
+--- a/crates/code-control/src/ai/index.rs
++++ b/crates/code-control/src/ai/index.rs
+@@ -7,14 +7,14 @@
+ use crate::model::RepoRow;
+ use crate::{Code, Error, Result, cs_id};
+ use async_trait::async_trait;
+-use code_index::{Look, Posting, Query, RepoIndex, Update};
++use code_index::{CatchUp, Look, Posting, Query, RepoIndex, Update};
+ use code_store::{ChangesetId, FileStatus, Oid, Store};
+ use serde_json::{Value, json};
+ use std::collections::{BTreeMap, HashMap};
+ use std::sync::Arc;
+ use std::time::Duration;
+ 
+-/// Files written per index transaction at most, and their bytes together.
++/// Files an index is given in one step at most, and their bytes together.
+ const BATCH: usize = 25;
+ const BATCH_BYTES: usize = 512 << 10;
+ /// Trigrams (16 bytes each) a first build keeps before it writes them, and per transaction.
+@@ -76,11 +76,13 @@ struct Writer {
+     bytes: usize,
+     /// A first build's trigrams, written sorted, many files' together.
+     postings: Option<Vec<Posting>>,
++    /// What an update has written so far, when it's more than one step: seen once it's all there.
++    so_far: Option<CatchUp>,
+ }
+ 
+ impl Writer {
+     fn new(idx: Arc<RepoIndex>, first: bool) -> Writer {
+-        Writer { idx, batch: Vec::new(), bytes: 0, postings: first.then(Vec::new) }
++        Writer { idx, batch: Vec::new(), bytes: 0, postings: first.then(Vec::new), so_far: None }
+     }
+ 
+     async fn add(&mut self, path: String, content: Option<Vec<u8>>) -> anyhow::Result<()> {
+@@ -107,15 +109,22 @@ impl Writer {
+                 }
+             }
+         }
+-        tokio::task::spawn_blocking(move || self.idx.apply(Some(&head), &self.batch)).await?
++        tokio::task::spawn_blocking(move || match self.so_far {
++            Some(so_far) => so_far.finish(&head, &self.batch),
++            None => self.idx.apply(&head, &self.batch),
++        })
++        .await?
+     }
+ 
+     async fn write(&mut self) -> anyhow::Result<()> {
+-        let (idx, batch, first) = (self.idx.clone(), std::mem::take(&mut self.batch), self.postings.take());
++        let (idx, batch, first, so_far) = (self.idx.clone(), std::mem::take(&mut self.batch), self.postings.take(), self.so_far.take());
+         self.bytes = 0;
+-        self.postings = rested(move || match first {
+-            Some(mut postings) => idx.add(&batch, &mut postings).map(|()| Some(postings)),
+-            None => idx.apply(None, &batch).map(|()| None),
++        (self.postings, self.so_far) = rested(move || match first {
++            Some(mut postings) => idx.add(&batch, &mut postings).map(|()| (Some(postings), None)),
++            None => {
++                let so_far = so_far.map_or_else(|| idx.catch_up(), Ok)?;
++                Ok((None, Some(so_far.write(&batch)?)))
++            }
+         })
+         .await?;
+         Ok(())
+diff --git a/crates/code-control/tests/index_scale.rs b/crates/code-control/tests/index_scale.rs
+index 821ff2b..5563eeb 100644
+--- a/crates/code-control/tests/index_scale.rs
++++ b/crates/code-control/tests/index_scale.rs
+@@ -222,3 +222,34 @@ async fn a_search_reads_the_index_at_its_head() {
+     std::fs::remove_dir_all(a.dir.path().join("objects")).unwrap();
+     assert_eq!(search(&code_control::api::router(again), "needle").await, ["src/one.rs:2", "src/two.rs:1"]);
+ }
++
++/// An update of the index that fails on its way changes nothing: with the branch put back, a search
++/// finds what's there, and nothing of what the update had read.
++#[tokio::test]
++async fn an_update_that_fails_changes_nothing() {
++    let home = tempfile::tempdir().unwrap();
++    let app = |code: std::sync::Arc<code_control::Code>| App { router: code_control::api::router(code.clone()), code, dir: tempfile::tempdir().unwrap() };
++    let files = |word: &str| (0..60).map(|i| (format!("src/file_{i:02}.rs"), json!({ "content": format!("fn {word}_{i}() {{}}\n") }))).collect::<Map<String, Value>>();
++    // It has no index: only the next server does.
++    let a = app(open_in(home.path(), |c| c.review.index = false));
++    a.repo("acme", "small").await;
++    let r = a.code.find_repo("acme", "small").unwrap();
++    let mut heads = Vec::new();
++    for word in ["calm", "needle"] {
++        a.ok("POST", "/v1/code/repos/acme/small/land", Some(json!({ "message": word, "files": files(word) }))).await;
++        heads.push(a.code.head(&r).unwrap().unwrap());
++    }
++    // The last file's new content can't be read.
++    let last = a.code.store.compare(&r.id, &heads[0], &heads[1]).unwrap().pop().unwrap().new_oid.unwrap().hex();
++    std::fs::remove_file(home.path().join(format!("objects/code/{}/b/{}/{last}", r.id, &last[..2]))).unwrap();
++
++    let b = app(open_in(home.path(), |_| {}));
++    let put = async |at| b.code.store.update_ref(&r.id, "refs/heads/main", code_store::Expect::Any, Some(at)).await.unwrap();
++    let found = async |q: &str| b.ok("GET", &format!("/v1/code/repos/acme/small/search?q={q}"), None).await["matches"].as_array().unwrap().len();
++    put(heads[0]).await;
++    assert_eq!((found("calm").await, found("needle").await), (60, 0));
++    put(heads[1]).await;
++    assert!(b.code.index_repo(&r).await.is_err());
++    put(heads[0]).await;
++    assert_eq!((found("calm").await, found("needle").await), (60, 0));
++}
+diff --git a/crates/code-index/src/lib.rs b/crates/code-index/src/lib.rs
+index 23bc20c..ef09ba9 100644
+--- a/crates/code-index/src/lib.rs
++++ b/crates/code-index/src/lib.rs
+@@ -24,7 +24,7 @@ pub use extract::{FileFacts, SymbolDef, is_test_path, language};
+ use anyhow::Result;
+ use async_trait::async_trait;
+ use parking_lot::Mutex;
+-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
++use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+ use serde::Serialize;
+ use std::collections::{BTreeMap, BTreeSet, HashMap};
+ use std::path::{Path, PathBuf};
+@@ -67,6 +67,8 @@ CREATE INDEX IF NOT EXISTS refs_file ON refs (file);
+ CREATE TABLE IF NOT EXISTS tri (t INTEGER NOT NULL, file INTEGER NOT NULL, PRIMARY KEY (t, file)) WITHOUT ROWID;
+ -- A file's text, packed (zstd), and how long it is unpacked.
+ CREATE TABLE IF NOT EXISTS texts (file INTEGER PRIMARY KEY, size INTEGER NOT NULL, body BLOB NOT NULL);
++-- A file's text goes with it, whichever version of roll writes here: SQLite gives a file's id out again.
++CREATE TRIGGER IF NOT EXISTS texts_go AFTER DELETE ON files BEGIN DELETE FROM texts WHERE file = OLD.id; END;
+ "#;
+ 
+ /// The indexes by name. A first build makes them at its end, from everything at once: kept up on
+@@ -236,6 +238,29 @@ pub struct RepoIndex {
+ /// A text as it's kept: how long it is unpacked, and it packed.
+ type Packed = (usize, Vec<u8>);
+ 
++/// An update of more files than one step writes ([`RepoIndex::catch_up`]). Nobody sees any of it until
++/// [`CatchUp::finish`], and then all of it, with its head. One that fails or is dropped before changes nothing.
++pub struct CatchUp {
++    conn: Connection,
++    text_room: u64,
++}
++
++impl CatchUp {
++    /// Some of its files.
++    pub fn write(self, updates: &[Update]) -> Result<CatchUp> {
++        write_files(&self.conn, self.text_room, updates)?;
++        Ok(self)
++    }
++
++    /// Its last files, and the head the index is at with them.
++    pub fn finish(self, head: &str, updates: &[Update]) -> Result<()> {
++        write_files(&self.conn, self.text_room, updates)?;
++        set_head(&self.conn, head)?;
++        self.conn.execute_batch("COMMIT")?;
++        Ok(())
++    }
++}
++
+ /// An index as it was at one moment, for a search: updates go on beside it.
+ pub struct Snapshot {
+     idx: Arc<RepoIndex>,
+@@ -324,8 +349,7 @@ impl RepoIndex {
+             conn.pragma_update(None, "user_version", FORMAT)?;
+         }
+         conn.pragma_update(None, "journal_mode", "WAL")?;
+-        conn.pragma_update(None, "synchronous", "NORMAL")?;
+-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
++        Self::for_writes(&conn)?;
+         conn.execute_batch(SCHEMA)?;
+         for index in BY_NAME {
+             conn.execute_batch(index)?;
+@@ -334,6 +358,12 @@ impl RepoIndex {
+         Ok(RepoIndex { path: path.to_path_buf(), text_room, conn: Mutex::new(conn), read: Mutex::new(read), free: Mutex::new(Vec::new()) })
+     }
+ 
++    fn for_writes(conn: &Connection) -> Result<()> {
++        conn.pragma_update(None, "synchronous", "NORMAL")?;
++        conn.busy_timeout(std::time::Duration::from_secs(5))?;
++        Ok(())
++    }
++
+     fn reader(path: &Path) -> Result<Connection> {
+         let read = Connection::open(path)?;
+         read.busy_timeout(std::time::Duration::from_secs(5))?;
+@@ -369,7 +399,7 @@ impl RepoIndex {
+     pub fn clear(&self) -> Result<()> {
+         self.conn.lock().execute_batch(
+             "DROP INDEX IF EXISTS symbols_name; DROP INDEX IF EXISTS refs_name; DROP INDEX IF EXISTS refs_name_count;
+-             DELETE FROM files; DELETE FROM symbols; DELETE FROM refs; DELETE FROM tri; DELETE FROM texts; DELETE FROM meta;",
++             DELETE FROM texts; DELETE FROM files; DELETE FROM symbols; DELETE FROM refs; DELETE FROM tri; DELETE FROM meta;",
+         )?;
+         Ok(())
+     }
+@@ -381,24 +411,22 @@ impl RepoIndex {
+         Ok(true)
+     }
+ 
+-    /// Apply changed files and move the index to `head`. `head: None` keeps it where it is
+-    /// (an update in batches sets the head with its last batch).
+-    pub fn apply(&self, head: Option<&str>, updates: &[Update]) -> Result<()> {
++    /// Begins an update of more files than one step writes. Other writes wait for its end.
++    pub fn catch_up(&self) -> Result<CatchUp> {
++        // Never a new file: this one may just have been removed with its repo.
++        let conn = Connection::open_with_flags(&self.path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
++        Self::for_writes(&conn)?;
++        conn.execute_batch("BEGIN IMMEDIATE")?;
++        Ok(CatchUp { conn, text_room: self.text_room })
++    }
++
++    /// Apply changed files and move the index to `head`, all at once.
++    pub fn apply(&self, head: &str, updates: &[Update]) -> Result<()> {
+         let mut conn = self.conn.lock();
+         // Begun as a write: one that begins with a read can't wait for another writer.
+         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+-        let mut postings = Vec::new();
+-        let mut texts = Texts::of(&tx, self.text_room)?;
+-        for u in updates {
+-            remove_file(&tx, &u.path, &mut texts)?;
+-            insert_file(&tx, u, &mut postings, &mut texts)?;
+-        }
+-        texts.done(&tx)?;
+-        postings.sort_unstable();
+-        insert_postings(&tx, &postings)?;
+-        if let Some(h) = head {
+-            tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('head', ?)", [h])?;
+-        }
++        write_files(&tx, self.text_room, updates)?;
++        set_head(&tx, head)?;
+         tx.commit()?;
+         Ok(())
+     }
+@@ -716,12 +744,12 @@ impl Texts {
+         Ok(Texts { bytes: bytes.and_then(|b| b.parse().ok()).unwrap_or(0), room })
+     }
+ 
+-    fn done(self, tx: &rusqlite::Transaction) -> Result<()> {
++    fn done(self, tx: &Connection) -> Result<()> {
+         tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('text_bytes', ?)", [self.bytes.to_string()])?;
+         Ok(())
+     }
+ 
+-    fn add(&mut self, tx: &rusqlite::Transaction, file: i64, data: &[u8]) -> Result<()> {
++    fn add(&mut self, tx: &Connection, file: i64, data: &[u8]) -> Result<()> {
+         let body = zstd::bulk::compress(data, PACK)?;
+         if self.bytes + body.len() as u64 <= self.room {
+             self.bytes += body.len() as u64;
+@@ -730,15 +758,33 @@ impl Texts {
+         Ok(())
+     }
+ 
+-    fn remove(&mut self, tx: &rusqlite::Transaction, file: i64) -> Result<()> {
++    fn remove(&mut self, tx: &Connection, file: i64) -> Result<()> {
+         let had: Option<i64> = tx.prepare_cached("DELETE FROM texts WHERE file = ? RETURNING length(body)")?.query_row([file], |r| r.get(0)).optional()?;
+         self.bytes = self.bytes.saturating_sub(had.unwrap_or(0) as u64);
+         Ok(())
+     }
+ }
+ 
++/// Changed files, in place of what the index has of them.
++fn write_files(tx: &Connection, text_room: u64, updates: &[Update]) -> Result<()> {
++    let mut postings = Vec::new();
++    let mut texts = Texts::of(tx, text_room)?;
++    for u in updates {
++        remove_file(tx, &u.path, &mut texts)?;
++        insert_file(tx, u, &mut postings, &mut texts)?;
++    }
++    texts.done(tx)?;
++    postings.sort_unstable();
++    insert_postings(tx, &postings)
++}
++
++fn set_head(tx: &Connection, head: &str) -> Result<()> {
++    tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('head', ?)", [head])?;
++    Ok(())
++}
++
+ /// A file's row, symbols, references and text; its trigrams go to `postings`.
+-fn insert_file(tx: &rusqlite::Transaction, u: &Update, postings: &mut Vec<Posting>, texts: &mut Texts) -> Result<()> {
++fn insert_file(tx: &Connection, u: &Update, postings: &mut Vec<Posting>, texts: &mut Texts) -> Result<()> {
+     let Some(data) = &u.content else { return Ok(()) };
+     if !indexable(&u.path, data) {
+         return Ok(());
+@@ -766,7 +812,7 @@ fn insert_file(tx: &rusqlite::Transaction, u: &Update, postings: &mut Vec<Postin
+     Ok(())
+ }
+ 
+-fn insert_postings(tx: &rusqlite::Transaction, postings: &[Posting]) -> Result<()> {
++fn insert_postings(tx: &Connection, postings: &[Posting]) -> Result<()> {
+     let mut st = tx.prepare_cached("INSERT OR IGNORE INTO tri (t, file) VALUES (?, ?)")?;
+     for (t, id) in postings {
+         st.execute(params![*t as i64, id])?;
+@@ -774,7 +820,7 @@ fn insert_postings(tx: &rusqlite::Transaction, postings: &[Posting]) -> Result<(
+     Ok(())
+ }
+ 
+-fn remove_file(tx: &rusqlite::Transaction, path: &str, texts: &mut Texts) -> Result<()> {
++fn remove_file(tx: &Connection, path: &str, texts: &mut Texts) -> Result<()> {
+     let row: Option<(i64, Vec<u8>)> = tx.query_row("SELECT id, tris FROM files WHERE path = ?", [path], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+     let Some((id, blob)) = row else { return Ok(()) };
+     {
+diff --git a/crates/code-index/tests/index.rs b/crates/code-index/tests/index.rs
+index a2d1a1c..30e1352 100644
+--- a/crates/code-index/tests/index.rs
++++ b/crates/code-index/tests/index.rs
+@@ -42,7 +42,7 @@ fn build_in(idx: Index) -> (Index, Files) {
+     let files = Files(Mutex::new(repo().into_iter().map(|(p, c)| (p.to_string(), c.as_bytes().to_vec())).collect()));
+     let r = idx.repo("repo_1").unwrap();
+     let updates: Vec<Update> = repo().into_iter().map(|(p, c)| Update { path: p.into(), content: Some(c.as_bytes().to_vec()) }).collect();
+-    r.apply(Some("cs_1"), &updates).unwrap();
++    r.apply("cs_1", &updates).unwrap();
+     (idx, files)
+ }
+ 
+@@ -122,7 +122,7 @@ async fn incremental_updates_and_removal() {
+     let parse2 = "pub fn read_header(input: &str) -> Header {\n    Header { len: input.len() }\n}\n";
+     let new = "fn main() { read_header(\"x\"); }\n";
+     r.apply(
+-        Some("cs_2"),
++        "cs_2",
+         &[
+             Update { path: "src/parse.rs".into(), content: Some(parse2.as_bytes().to_vec()) },
+             Update { path: "src/client.rs".into(), content: None },
+@@ -150,6 +150,10 @@ async fn incremental_updates_and_removal() {
+     assert_eq!(after.texts, after.files);
+     let kept: i64 = rusqlite::Connection::open(dir.path().join("repo_1.db")).unwrap().query_row("SELECT SUM(length(body)) FROM texts", [], |r| r.get(0)).unwrap();
+     assert_eq!(after.text_bytes, kept as u64);
++    // Also when a version of roll that knows no texts removes a file.
++    rusqlite::Connection::open(dir.path().join("repo_1.db")).unwrap().execute("DELETE FROM files WHERE path = 'README.md'", []).unwrap();
++    let left = r.stats().unwrap();
++    assert_eq!((left.files, left.texts), (after.files - 1, after.texts - 1));
+     // Persisted, and reopened by another Index.
+     drop(r);
+     let idx2 = Index::open(dir.path()).unwrap();
+@@ -161,6 +165,32 @@ async fn incremental_updates_and_removal() {
+     assert!(idx.repo("../x").is_err());
+ }
+ 
++/// An update in steps is seen once it's all there, with its head. One that ends before changes nothing.
++#[tokio::test]
++async fn an_update_in_steps_is_seen_whole() {
++    let dir = tempfile::tempdir().unwrap();
++    let (idx, _) = build(dir.path()).await;
++    let r = idx.repo("repo_1").unwrap();
++    let file = |path: &str, text: Option<&str>| [Update { path: path.into(), content: text.map(|t| t.as_bytes().to_vec()) }];
++    let found = async |q: &str| {
++        let q = Query { text: q.into(), regex: false, case_sensitive: true, limit: 10, context: 0 };
++        let res = search(&r, &q, &Files(Mutex::default()), &|_: &str| true).await.unwrap();
++        (res.head.unwrap(), res.matches.into_iter().map(|m| m.path).collect::<Vec<_>>())
++    };
++    let (before, whole) = (r.stats().unwrap(), found("fn send").await);
++    assert_eq!(whole, ("cs_1".to_string(), vec!["src/client.rs".to_string()]));
++    let steps = || r.catch_up().unwrap().write(&file("src/client.rs", None)).unwrap().write(&file("src/new.rs", Some("fn brand_new() {}\n"))).unwrap();
++    let under_way = steps();
++    assert_eq!(found("fn send").await, whole);
++    assert!(found("brand_new").await.1.is_empty());
++    drop(under_way);
++    let after = r.stats().unwrap();
++    assert_eq!((found("fn send").await, after.files, after.text_bytes), (whole, before.files, before.text_bytes));
++    steps().finish("cs_2", &file("src/last.rs", Some("fn brand_new_too() {}\n"))).unwrap();
++    assert_eq!(found("brand_new").await, ("cs_2".to_string(), vec!["src/last.rs".to_string(), "src/new.rs".to_string()]));
++    assert!(found("fn send").await.1.is_empty());
++}
++
+ /// A search with no time left, or a small limit, stops, says so, and goes on from there: in all it
+ /// finds what one search to the end finds. With the texts in the index, and with no room for them.
+ #[tokio::test]
+diff --git a/crates/roll-cli/src/code/reviewer.rs b/crates/roll-cli/src/code/reviewer.rs
+index 28d6981..ec247ac 100644
+--- a/crates/roll-cli/src/code/reviewer.rs
++++ b/crates/roll-cli/src/code/reviewer.rs
+@@ -257,7 +257,28 @@ pub async fn search(c: &Client<'_>, json_out: bool, repo: &str, query: &str, reg
+         println!("{}:{}: {}", s(&m["path"]), s(&m["line"]), clip(s(&m["text"]).trim(), 160));
+     }
+     if let Some(next) = v["next"].as_str() {
+-        eprintln!("(not every file was looked at: go on with --after '{next}', or narrow with --path)");
++        if copyable(next) {
++            eprintln!("(not every file was looked at: go on with --after '{next}', or narrow with --path)");
++        } else {
++            eprintln!("(not every file was looked at: go on with --after and the `next` that --json shows, or narrow with --path)");
++        }
+     }
+     Ok(())
+ }
++
++/// Whether a text can stand between single quotes in a command to copy, whatever the shell. A path can
++/// hold anything, a quote or what a terminal acts on too.
++fn copyable(text: &str) -> bool {
++    text.chars().all(|c| c.is_alphanumeric() || " -_./:@+,=~()[]{}$#".contains(c))
++}
++
++#[cfg(test)]
++mod tests {
++    #[test]
++    fn only_a_plain_path_goes_in_a_command() {
++        assert!(super::copyable("12:src/routes/$owner/[id].tsx"));
++        for path in ["0:it's.rs", "0:it\u{2019}s.rs", "0:a\nb", "0:a\u{1b}[2J", "0:a\"b", "0:a&b", "0:a\\", "0:%PATH%"] {
++            assert!(!super::copyable(path), "{path:?}");
++        }
++    }
++}
+diff --git a/docs/code/http-api.md b/docs/code/http-api.md
+index 8f1810d..e0db037 100644
+--- a/docs/code/http-api.md
++++ b/docs/code/http-api.md
+@@ -257,7 +257,7 @@ GET    /v1/code/search?q=&kinds=&limit= → {results: [{id /* chg_… | wi_… *
+        recently updated first (`limit` 1-50, default 20); a scoped token keeps only its repos' results.
+        `kinds` (comma-separated `changes`, `work`, `files`; default `changes,work`): `files` adds files whose content
+        holds `q` (3+ characters) from each repo's index on its owner (the 200 most recently changed repos, 5 matches
+-       each, 1 s each, 3 s in all), interleaved by repo; every repo not searched, or not to its end, is in `skipped`.
++       each, 1 s each, 3 s in all), interleaved by repo; a repo not searched, or out of time with nothing found, is in `skipped`.
+        roll's `search` tool (ChatGPT's deep research); docs/code/search.md
+ GET    /v1/code/documents/{id} → {id, title, text, url, metadata: {kind, repo, number, state, author?, branch?,
+                                    work_item?, labels?, priority?, changes?, github_url?}, repo, outside}
+diff --git a/docs/code/test-coverage.md b/docs/code/test-coverage.md
+index 32cffed..93128ad 100644
+--- a/docs/code/test-coverage.md
++++ b/docs/code/test-coverage.md
+@@ -1471,6 +1471,7 @@ every request.
+ | codebase index: build, definitions/references (most uses first, lines), fan-out count, callers outside the change, related tests, similar code, literal/case-sensitive/regex search with path filter and limits, bad regex; incremental update (renamed symbol, deleted file's postings and text gone, new caller), a search that stops at its time or limit goes on to find the same, with and without texts, an index of another format built again, persistence, clear, remove, bad repo ids; symbol extraction for every language; test-path detection; regex literals | `code-index/tests/index.rs`, `code-index` unit tests |
+ | a search's 503 while the index is built has its mark on the access line and isn't counted as an error; any other 503 is | `rolld/src/logs.rs::an_index_being_built_isnt_counted_as_an_error` |
+ | a search of the default branch reads its lines from the index at its head: nothing from object storage, nothing of a removed file or of a head the branch was put back from | `index_scale.rs::a_search_reads_the_index_at_its_head` |
++| an update of the index is seen whole, with its head: a search beside it finds the files as they were, and one that fails on its way leaves nothing behind | `code-index/tests/index.rs::an_update_in_steps_is_seen_whole`, `index_scale.rs::an_update_that_fails_changes_nothing` |
+ | a search that stopped early never says there are no matches, and goes on | `code-index/tests/index.rs::a_search_goes_on_where_it_stopped`, `apps/dashboard/src/components/repo/search-results.test.tsx` |
+ | the node answers other requests, and the index its readers, while the index is written; a search says it isn't ready within about a second, and its page says so in words; one that joins an update under way still finds what landed before it | `index_scale.rs::requests_are_answered_while_the_index_is_written`, `index_scale.rs::a_search_finds_what_landed_before_it`, `apps/dashboard/src/lib/repo-read-search.test.ts` |
+ | automatic review on open: `review_pending` while it runs, request shape through code-control (hosted key, guidelines from `AGENTS.md`, custom prompt), verdict + `ai` record, threads with suggestions, `changes_requested` after; metering (price, mode, key, provider cost); usage is the owner's only | `reviewer.rs::reviews_a_change_automatically_with_the_right_request` |
