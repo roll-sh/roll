@@ -224,8 +224,9 @@ fn push_fraction(s: &mut String, micros: u32, fsp: u8) {
 }
 
 impl Time {
+    /// Hours past a million are a million: past the end all the same.
     pub fn new(neg: bool, hours: u32, minutes: u32, seconds: u32, micros: u32) -> Time {
-        let t = (hours as i64 * 3600 + minutes as i64 * 60 + seconds as i64) * MICROS + micros as i64;
+        let t = (hours.min(1_000_000) as i64 * 3600 + minutes as i64 * 60 + seconds as i64) * MICROS + micros as i64;
         Time(if neg { -t } else { t })
     }
 

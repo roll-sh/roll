@@ -94,7 +94,7 @@ fn abs_type(c: &mut Call, _: &Env) -> Result<()> {
 fn abs(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
     Ok(match &a[0] {
         Value::Int(n) => Value::Int(n.checked_abs().ok_or_else(|| c.out_of_range("BIGINT"))?),
-        Value::UInt(_) | Value::Null => a[0].clone(),
+        Value::UInt(_) if c.ty.is_integer() => a[0].clone(),
         Value::Decimal(d) => Value::Decimal(d.abs()),
         v => Value::Real(cast::to_f64(v, c.arg(0), env)?.abs()),
     })
@@ -107,13 +107,13 @@ fn exact(t: &Type) -> bool {
 fn whole_type(c: &mut Call, _: &Env) -> Result<()> {
     let t = c.arg(0).clone();
     c.ty = if t.is_integer() {
-        Type { kind: Kind::BigInt, zerofill: false, ..t }
+        Type { kind: Kind::BigInt, zerofill: false, length: 21, ..t }
     } else if t.kind == Kind::Decimal {
         let digits = t.length - t.scale as u32;
         if digits + (t.scale > 0) as u32 > 18 {
             Type::decimal((digits + (t.scale > 0) as u32).min(MAX_PRECISION), 0)
         } else {
-            Type { length: digits + 2, unsigned: t.unsigned, ..Type::new(Kind::BigInt) }
+            Type { length: 21, unsigned: t.unsigned, ..Type::new(Kind::BigInt) }
         }
     } else {
         super::op::real_type()
@@ -150,7 +150,7 @@ fn round_type(c: &mut Call, _: &Env) -> Result<()> {
         Some(_) => None,
     };
     c.ty = if t.is_integer() {
-        Type { kind: Kind::BigInt, zerofill: false, ..t }
+        Type { kind: Kind::BigInt, zerofill: false, length: 21, ..t }
     } else if t.kind == Kind::Decimal {
         let whole = t.length - t.scale as u32;
         match digits {

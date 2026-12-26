@@ -154,6 +154,11 @@ pub fn exists(name: &str) -> bool {
     REGISTRY.contains_key(name.as_str()) || ELSEWHERE.split_whitespace().any(|n| n == name)
 }
 
+/// Every function and operator, with the fewest and the most arguments it takes.
+pub fn all() -> impl Iterator<Item = (&'static str, usize, usize)> {
+    REGISTRY.values().map(|d| (d.name, d.min, d.max))
+}
+
 /// Finds a function and binds it. 1305 when there is none, 1235 when roll hasn't got it, 1582 for a
 /// wrong number of arguments.
 pub fn resolve(name: &str, args: Vec<Arg>, env: &Env) -> Result<Call> {
@@ -198,6 +203,7 @@ pub fn cast_to(arg: Arg, ty: Type, env: &Env) -> Result<Call> {
         }
         Kind::Json => Type { collation: Collation::UTF8MB4_BIN, ..ty },
         Kind::Year => Type { zerofill: false, ..ty },
+        Kind::BigInt => Type { length: 21, ..ty },
         Kind::Double => Type { length: 23, ..ty },
         Kind::Float => Type { length: 23, ..ty },
         _ => ty,

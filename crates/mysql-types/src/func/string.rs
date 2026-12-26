@@ -15,8 +15,8 @@ use bytes::Bytes;
 pub(super) static DEFS: &[Def] = &[
     def("ascii", 1, 1, small_int::<3>, |c, a, e| Ok(Value::Int(bytes(c, a, 0, e).first().copied().unwrap_or(0) as i64))),
     def("ord", 1, 1, small_int::<21>, ord),
-    def("bin", 1, 1, |c, e| ascii(c, 64, e), |c, a, e| { let s = number_text(c, a, e); Ok(convert_base(c, &s, 10, 2)) }),
-    def("oct", 1, 1, |c, e| ascii(c, 64, e), |c, a, e| { let s = number_text(c, a, e); Ok(convert_base(c, &s, 10, 8)) }),
+    def("bin", 1, 1, |c, e| ascii(c, 65, e), |c, a, e| { let s = number_text(c, a, e); Ok(convert_base(c, &s, 10, 2)) }),
+    def("oct", 1, 1, |c, e| ascii(c, 65, e), |c, a, e| { let s = number_text(c, a, e); Ok(convert_base(c, &s, 10, 8)) }),
     def("hex", 1, 1, |c, e| { let n = width(c, 0); ascii(c, n.saturating_mul(2 * c.arg(0).charset().max_len()), e) }, hex),
     def("unhex", 1, 1, |c, _| { let n = width(c, 0).div_ceil(2); string(c, n, Collation::BINARY) }, unhex),
     def("bit_length", 1, 1, small_int::<11>, |c, a, e| Ok(Value::Int(bytes(c, a, 0, e).len() as i64 * 8))),
@@ -30,7 +30,7 @@ pub(super) static DEFS: &[Def] = &[
     def("elt", 2, usize::MAX, |c, e| { c.nullable = true; widest(c, 1, e) }, elt).nulls(),
     def("field", 2, usize::MAX, field_type, field).nulls(),
     def("find_in_set", 2, 2, |c, e| { small_int::<3>(c, e)?; c.mix_args(&[0, 1], e) }, find_in_set),
-    def("format", 2, 3, |c, e| { let n = width(c, 0); ascii(c, n + n.div_ceil(3) + 31, e) }, format).nulls(),
+    def("format", 2, 3, |c, e| { let n = width(c, 0); ascii(c, n.saturating_add(n / 3 + 32), e) }, format).nulls(),
     def("from_base64", 1, 1, |c, _| { let n = width(c, 0) / 4 * 3; string(c, n, Collation::BINARY) }, from_base64),
     def("to_base64", 1, 1, |c, e| { let n = width(c, 0).saturating_mul(c.arg(0).charset().max_len()); let n = n.div_ceil(3).saturating_mul(4); ascii(c, n.saturating_add(n / 76), e) }, to_base64),
     def("insert", 4, 4, |c, e| { c.take_collation(0, e); let n = width(c, 0).saturating_add(width(c, 3)); let k = c.collation; string(c, n, k) }, insert),
@@ -49,7 +49,7 @@ pub(super) static DEFS: &[Def] = &[
     def("rtrim", 1, 2, trim_type, |c, a, e| trim(c, a, e, false, true)),
     def("trim", 1, 2, trim_type, |c, a, e| trim(c, a, e, true, true)),
     def("make_set", 2, usize::MAX, |c, e| joined(c, 1, 1, e), make_set).nulls(),
-    def("export_set", 3, 5, |c, e| { c.mix_args(&[1, 2, 3], e)?; let n = width(c, 1).max(width(c, 2)).saturating_mul(64) + 63 * c.args.get(3).map_or(1, |a| cast::text_width(&a.ty)); let k = c.collation; string(c, n, k) }, export_set),
+    def("export_set", 3, 5, |c, e| { c.mix_args(&[1, 2, 3], e)?; let n = width(c, 1).max(width(c, 2)).saturating_mul(64).saturating_add(c.args.get(3).map_or(1, |a| cast::text_width(&a.ty)).saturating_mul(63)); let k = c.collation; string(c, n, k) }, export_set),
     def("quote", 1, 1, |c, e| { c.mix_args(&[0], e)?; let (n, k) = (width(c, 0).saturating_mul(2).saturating_add(2), c.collation); string(c, n, k)?; c.nullable = c.args[0].nullable; Ok(()) }, quote).nulls(),
     def("repeat", 2, 2, repeat_type, repeat),
     def("space", 1, 1, |c, e| { let n = known(c, 0).unwrap_or(u32::MAX); ascii(c, n, e) }, space),
@@ -62,7 +62,7 @@ pub(super) static DEFS: &[Def] = &[
     def("mid", 2, 3, first_chars, substring),
     def("substring_index", 3, 3, |c, e| { c.take_collation(0, e); let (n, k) = (width(c, 0), c.collation); string(c, n, k) }, substring_index),
     def("weight_string", 1, 1, |c, e| { c.mix_args(&[0], e)?; let n = width(c, 0).saturating_mul(16); string_only(c, n, Collation::BINARY) }, weight_string),
-    def("conv", 3, 3, |c, e| ascii(c, 64, e), conv),
+    def("conv", 3, 3, |c, e| ascii(c, 65, e), conv),
     def("charset", 1, 1, |c, _| system(c, 64), |c, _, e| Ok(Value::str(own_collation(c, e).charset().name()))).nulls(),
     def("collation", 1, 1, |c, _| system(c, 64), |c, _, e| Ok(Value::str(own_collation(c, e).name()))).nulls(),
     def("coercibility", 1, 1, |c, e| { c.nullable = false; small_int::<10>(c, e) }, |c, _, _| Ok(Value::Int(c.args[0].coercibility as i64))).nulls(),
@@ -88,6 +88,9 @@ fn known(c: &Call, i: usize) -> Option<u32> {
     let n = cast::to_i64(v, &a.ty, &mut Env::default()).ok()?;
     u32::try_from(n).ok()
 }
+
+/// The bytes a string of unknown length is said to have at most.
+const LONGEST: u32 = 1 << 24;
 
 /// The result is a string of at most `chars` characters: VARCHAR while it fits a row, TEXT after.
 pub(super) fn string(c: &mut Call, chars: u32, collation: Collation) -> Result<()> {
@@ -162,7 +165,8 @@ fn first_chars(c: &mut Call, env: &Env) -> Result<()> {
 
 fn pad_type(c: &mut Call, env: &Env) -> Result<()> {
     c.take_collation(0, env);
-    let (n, k) = (known(c, 1).unwrap_or(u32::MAX), c.collation);
+    let k = c.collation;
+    let n = known(c, 1).unwrap_or(LONGEST / k.charset().max_len());
     string(c, n, k)
 }
 
@@ -174,7 +178,9 @@ fn trim_type(c: &mut Call, env: &Env) -> Result<()> {
 
 fn repeat_type(c: &mut Call, env: &Env) -> Result<()> {
     c.mix_args(&[0], env)?;
-    let (n, k) = (known(c, 1).map_or(u32::MAX, |n| n.saturating_mul(width(c, 0))), c.collation);
+    let k = c.collation;
+    let most = LONGEST / k.charset().max_len();
+    let n = known(c, 1).map_or(most, |n| n.saturating_mul(width(c, 0)).min(most));
     string(c, n, k)
 }
 

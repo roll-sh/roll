@@ -1,6 +1,5 @@
 //! JSON functions.
 
-use super::op::boolean;
 use super::string::{made, small_int, utf8};
 use super::{Arg, Call, Def, def};
 use crate::cast;
@@ -24,12 +23,12 @@ pub(super) static DEFS: &[Def] = &[
     def("json_contains", 2, 3, yes_or_no, contains),
     def("json_contains_path", 3, usize::MAX, yes_or_no, contains_path),
     def("json_keys", 1, 2, json_type, keys),
-    def("json_length", 1, 2, small_int::<10>, |c, a, e| at(c, a, e, |j| match j {
+    def("json_length", 1, 2, small_int::<21>, |c, a, e| at(c, a, e, |j| match j {
         Json::Array(x) => x.len() as i64,
         Json::Object(x) => x.len() as i64,
         _ => 1,
     })),
-    def("json_depth", 1, 1, small_int::<10>, |c, a, e| Ok(Value::Int(doc(c, a, 0, e)?.depth() as i64))),
+    def("json_depth", 1, 1, small_int::<21>, |c, a, e| Ok(Value::Int(doc(c, a, 0, e)?.depth() as i64))),
     def("json_type", 1, 1, |c, _| { text_type(c, 17) }, |c, a, e| Ok(made(c, doc(c, a, 0, e)?.type_name()))),
     def("json_valid", 1, 1, yes_or_no, |c, a, e| Ok(Value::bool(match &a[0] {
         Value::Json(_) => true,
@@ -95,7 +94,7 @@ fn text_type(c: &mut Call, chars: u32) -> Result<()> {
 }
 
 fn yes_or_no(c: &mut Call, _: &Env) -> Result<()> {
-    c.ty = boolean();
+    c.ty = Type { length: 21, ..Type::new(Kind::BigInt) };
     Ok(())
 }
 

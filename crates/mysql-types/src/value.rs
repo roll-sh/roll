@@ -54,6 +54,22 @@ impl Value {
         Value::Int(b as i64)
     }
 
+    /// Whether it is a value of this type, by the table above. NULL is one of every type.
+    pub fn is_of(&self, t: &Type) -> bool {
+        match self {
+            Value::Null => true,
+            Value::Int(_) => t.is_integer() && !t.unsigned,
+            Value::UInt(_) => t.is_integer() && t.unsigned || matches!(t.kind, Kind::Enum | Kind::Set),
+            Value::Real(_) => t.is_real(),
+            Value::Decimal(_) => t.kind == Kind::Decimal,
+            Value::DateTime(d) => matches!(t.kind, Kind::Date | Kind::DateTime) && (t.kind != Kind::Date || d.time_part() == 0),
+            Value::Timestamp(_) => t.kind == Kind::Timestamp,
+            Value::Time(_) => t.kind == Kind::Time,
+            Value::Bytes(_) => t.is_string() || t.kind == Kind::Geometry,
+            Value::Json(_) => t.kind == Kind::Json,
+        }
+    }
+
     pub fn as_bytes(&self) -> Option<&Bytes> {
         match self {
             Value::Bytes(b) => Some(b),

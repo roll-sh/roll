@@ -50,7 +50,7 @@ pub(super) static DEFS: &[Def] = &[
     def("uuid_to_bin", 1, 2, |c, _| string(c, 16, Collation::BINARY), uuid_to_bin),
     def("bin_to_uuid", 1, 2, |c, e| ascii(c, 36, e), bin_to_uuid),
     def("inet_aton", 1, 1, |c, _| { c.ty = Type { length: 21, ..Type::int(Kind::BigInt, true) }; Ok(()) }, inet_aton),
-    def("inet_ntoa", 1, 1, |c, e| ascii(c, 15, e), inet_ntoa),
+    def("inet_ntoa", 1, 1, |c, e| ascii(c, 31, e), inet_ntoa),
     def("inet6_aton", 1, 1, |c, _| string(c, 16, Collation::BINARY), inet6_aton),
     def("inet6_ntoa", 1, 1, |c, e| ascii(c, 39, e), inet6_ntoa),
     def("is_ipv4", 1, 1, small_int::<1>, |c, a, e| Ok(Value::bool(utf8(c, a, 0, e).parse::<Ipv4Addr>().is_ok()))),

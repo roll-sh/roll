@@ -31,34 +31,34 @@ pub(super) static DEFS: &[Def] = &[
     def("time", 1, 1, |c, _| { c.ty = Type::temporal(Kind::Time, fsp(c, 0)); Ok(()) }, |c, a, e| Ok(cast::to_time(&a[0], c.arg(0), e)?.map_or(Value::Null, Value::Time))),
     def("timestamp", 1, 2, timestamp_type, timestamp),
     def("year", 1, 1, |c, _| { c.ty = Type { zerofill: false, ..Type::new(Kind::Year) }; Ok(()) }, |c, a, e| Ok(day_of(c, a, 0, e, Zeros::Allowed)?.map_or(Value::Null, |d| Value::UInt(d.year as u64)))),
-    def("month", 1, 1, small_int::<2>, |c, a, e| part(c, a, e, Zeros::Allowed, |d, _| d.month as i64)),
-    def("day", 1, 1, small_int::<2>, |c, a, e| part(c, a, e, Zeros::Allowed, |d, _| d.day as i64)),
-    def("dayofmonth", 1, 1, small_int::<2>, |c, a, e| part(c, a, e, Zeros::Allowed, |d, _| d.day as i64)),
-    def("quarter", 1, 1, small_int::<1>, |c, a, e| part(c, a, e, Zeros::Allowed, |d, _| (d.month as i64 + 2) / 3)),
-    def("hour", 1, 1, small_int::<3>, |c, a, e| clock(c, a, e, |t| t.1 as i64)),
-    def("minute", 1, 1, small_int::<2>, |c, a, e| clock(c, a, e, |t| t.2 as i64)),
-    def("second", 1, 1, small_int::<2>, |c, a, e| clock(c, a, e, |t| t.3 as i64)),
-    def("microsecond", 1, 1, small_int::<6>, |c, a, e| clock(c, a, e, |t| t.4 as i64)),
-    def("dayofweek", 1, 1, small_int::<1>, |c, a, e| part(c, a, e, Zeros::Refused, |d, _| (d.weekday() as i64 + 1) % 7 + 1)),
-    def("weekday", 1, 1, small_int::<1>, |c, a, e| part(c, a, e, Zeros::Refused, |d, _| d.weekday() as i64)),
-    def("dayofyear", 1, 1, small_int::<3>, |c, a, e| part(c, a, e, Zeros::Refused, |d, _| d.day_of_year() as i64)),
-    def("weekofyear", 1, 1, small_int::<2>, |c, a, e| part(c, a, e, Zeros::Refused, |d, _| d.week(3).0 as i64)),
-    def("week", 1, 2, small_int::<2>, |c, a, e| week(c, a, e, |d, m| d.week(m).0 as i64)),
-    def("yearweek", 1, 2, small_int::<6>, |c, a, e| week(c, a, e, |d, m| { let (w, y) = d.week(m | 2); y as i64 * 100 + w as i64 })),
+    def("month", 1, 1, small_int::<3>, |c, a, e| part(c, a, e, Zeros::Allowed, |d, _| d.month as i64)),
+    def("day", 1, 1, small_int::<3>, |c, a, e| part(c, a, e, Zeros::Allowed, |d, _| d.day as i64)),
+    def("dayofmonth", 1, 1, small_int::<3>, |c, a, e| part(c, a, e, Zeros::Allowed, |d, _| d.day as i64)),
+    def("quarter", 1, 1, small_int::<2>, |c, a, e| part(c, a, e, Zeros::Allowed, |d, _| (d.month as i64 + 2) / 3)),
+    def("hour", 1, 1, small_int::<4>, |c, a, e| clock(c, a, e, |t| t.1 as i64)),
+    def("minute", 1, 1, small_int::<3>, |c, a, e| clock(c, a, e, |t| t.2 as i64)),
+    def("second", 1, 1, small_int::<3>, |c, a, e| clock(c, a, e, |t| t.3 as i64)),
+    def("microsecond", 1, 1, small_int::<21>, |c, a, e| clock(c, a, e, |t| t.4 as i64)),
+    def("dayofweek", 1, 1, small_int::<2>, |c, a, e| part(c, a, e, Zeros::Refused, |d, _| (d.weekday() as i64 + 1) % 7 + 1)),
+    def("weekday", 1, 1, small_int::<2>, |c, a, e| part(c, a, e, Zeros::Refused, |d, _| d.weekday() as i64)),
+    def("dayofyear", 1, 1, small_int::<4>, |c, a, e| part(c, a, e, Zeros::Refused, |d, _| d.day_of_year() as i64)),
+    def("weekofyear", 1, 1, small_int::<3>, |c, a, e| part(c, a, e, Zeros::Refused, |d, _| d.week(3).0 as i64)),
+    def("week", 1, 2, small_int::<3>, |c, a, e| week(c, a, e, |d, m| d.week(m).0 as i64)),
+    def("yearweek", 1, 2, small_int::<7>, |c, a, e| week(c, a, e, |d, m| { let (w, y) = d.week(m | 2); y as i64 * 100 + w as i64 })),
     def("dayname", 1, 1, |c, e| ascii(c, 9, e), |c, a, e| named(c, a, e, Zeros::Refused, |d| Some(DAYS[d.weekday() as usize]))),
     def("monthname", 1, 1, |c, e| ascii(c, 9, e), |c, a, e| named(c, a, e, Zeros::Allowed, |d| (d.month as usize).checked_sub(1).map(|m| MONTHS[m]))),
     def("last_day", 1, 1, date_type, last_day),
-    def("to_days", 1, 1, small_int::<6>, |c, a, e| part(c, a, e, Zeros::Refused, |d, _| d.day_number())),
-    def("to_seconds", 1, 1, small_int::<11>, |c, a, e| part(c, a, e, Zeros::Refused, |d, _| d.linear() / MICROS)),
+    def("to_days", 1, 1, small_int::<8>, |c, a, e| part(c, a, e, Zeros::Refused, |d, _| d.day_number())),
+    def("to_seconds", 1, 1, small_int::<21>, |c, a, e| part(c, a, e, Zeros::Refused, |d, _| d.linear() / MICROS)),
     def("from_days", 1, 1, date_type, |c, a, e| { let n = int(c, a, 0, e)?; Ok(Value::DateTime(date_of_day(n).unwrap_or(DateTime::ZERO))) }),
-    def("datediff", 2, 2, small_int::<7>, datediff),
+    def("datediff", 2, 2, small_int::<9>, datediff),
     def("timediff", 2, 2, |c, _| { c.ty = Type::temporal(Kind::Time, fsp(c, 0).max(fsp(c, 1))); Ok(()) }, timediff),
     def("time_to_sec", 1, 1, small_int::<10>, |c, a, e| Ok(cast::to_time(&a[0], c.arg(0), e)?.map_or(Value::Null, |t| Value::Int(t.0 / MICROS)))),
     def("sec_to_time", 1, 1, |c, _| { c.ty = Type::temporal(Kind::Time, if c.arg(0).is_string() && !c.arg(0).literal_bits { 6 } else { fsp(c, 0) }); Ok(()) }, sec_to_time),
     def("makedate", 2, 2, date_type, makedate),
     def("maketime", 3, 3, |c, _| { c.ty = Type::temporal(Kind::Time, fsp(c, 2)); Ok(()) }, maketime),
-    def("period_add", 2, 2, small_int::<6>, |c, a, e| { let (p, n) = (int(c, a, 0, e)?, int(c, a, 1, e)?); Ok(Value::Int(match period(p)? { 0 if p == 0 => 0, m => { let m = m.saturating_add(n); of_period(m) } })) }),
-    def("period_diff", 2, 2, small_int::<6>, |c, a, e| Ok(Value::Int(period(int(c, a, 0, e)?)? - period(int(c, a, 1, e)?)?))),
+    def("period_add", 2, 2, small_int::<21>, |c, a, e| { let n = int(c, a, 1, e)?; Ok(Value::Int(of_period(period(c, a, 0, e)?.saturating_add(n)))) }),
+    def("period_diff", 2, 2, small_int::<21>, |c, a, e| Ok(Value::Int(period(c, a, 0, e)? - period(c, a, 1, e)?))),
     def("unix_timestamp", 0, 1, unix_type, unix_timestamp).vol(Volatility::Statement),
     def("from_unixtime", 1, 2, from_unix_type, from_unixtime),
     def("convert_tz", 3, 3, |c, _| { c.ty = Type::temporal(Kind::DateTime, fsp(c, 0)); Ok(()) }, convert_tz),
@@ -271,12 +271,14 @@ fn maketime(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
 }
 
 /// Months since year 0 of `YYMM` or `YYYYMM`.
-fn period(p: i64) -> Result<i64> {
+fn period(c: &Call, a: &[Value], i: usize, env: &mut Env) -> Result<i64> {
+    let p = int(c, a, i, env)?;
     let (y, m) = (p / 100, p % 100);
     if p <= 0 || !(1..=12).contains(&m) {
-        return Err(Error::new(1210, "Incorrect arguments to period_add").clone());
+        return Err(Error::new(1210, format!("Incorrect arguments to {}", c.def.name)));
     }
-    Ok(if y < 70 { y + 2000 } else if y < 100 { y + 1900 } else { y } * 12 + m - 1)
+    let y = if y < 70 { y + 2000 } else if y < 100 { y + 1900 } else { y };
+    Ok(y.saturating_mul(12).saturating_add(m - 1))
 }
 
 fn of_period(m: i64) -> i64 {
