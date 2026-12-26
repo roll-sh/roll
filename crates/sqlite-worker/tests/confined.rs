@@ -140,8 +140,9 @@ async fn a_broken_worker_is_only_its_tenants_trouble() {
     #[cfg(target_os = "linux")]
     {
         let got = one(&mut db.connect().await.unwrap(), "SELECT roll_probe('memory')").await;
-        // (About 600 MB on Linux. gVisor only bounds addresses, which are more.)
-        assert!(got.parse::<usize>().unwrap() < 5000, "it got {got} MB");
+        // (About 500 MB on Linux. gVisor only bounds addresses, which are more.) Too little is as wrong: a statement within
+        // SQLite's own limits would end the process, and all its connections with it.
+        assert!((300..5000).contains(&got.parse::<usize>().unwrap()), "it got {got} MB");
         println!("a worker gets at most {got} MB");
     }
     run(&mut theirs, "INSERT INTO t VALUES (1)").await.unwrap();
