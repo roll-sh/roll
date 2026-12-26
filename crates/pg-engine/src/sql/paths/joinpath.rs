@@ -7062,6 +7062,18 @@ impl Search<'_, '_, '_> {
         }
     }
 
+    /// CHECK_FOR_INTERRUPTS in the join search, which can take minutes for a dozen relations: None
+    /// ends it, and the statement's planning fails with the cancel or the timeout.
+    fn go_on(&self) -> Option<()> {
+        match self.pl.ctx.check_now() {
+            Ok(()) => Some(()),
+            Err(e) => {
+                self.pl.ctx.fail_estimate(|| e);
+                None
+            }
+        }
+    }
+
     /// standard_join_search over a list's initial relations (base relations, or join
     /// relations of its sub-lists): the join relation of them all.
     fn join_search(&mut self, initial: Vec<usize>, top: bool) -> Option<usize> {
@@ -7075,6 +7087,7 @@ impl Search<'_, '_, '_> {
             let before = self.rels.len();
             let prev = levels[level - 1].clone();
             for (pi, &r) in prev.iter().enumerate() {
+                self.go_on()?;
                 let rs = self.rels[r].set;
                 // (joininfo, has_eclass_joins, has_join_restriction.)
                 let has_join = if self.general {
@@ -7096,6 +7109,7 @@ impl Search<'_, '_, '_> {
                     if rs & bs != 0 {
                         continue;
                     }
+                    self.go_on()?;
                     if has_join {
                         if has_clause(self, rs, bs) {
                             self.make_join_rel(r, b);
@@ -7111,6 +7125,7 @@ impl Search<'_, '_, '_> {
                 let other = level - k;
                 let ks = levels[k].clone();
                 for (ai, &a) in ks.iter().enumerate() {
+                    self.go_on()?;
                     let as_ = self.rels[a].set;
                     let joinable = if self.general {
                         self.clauses.iter().any(|c| c.req & as_ != 0 && c.req & !as_ != 0)
@@ -7128,6 +7143,7 @@ impl Search<'_, '_, '_> {
                     for &b in os.iter().skip(first) {
                         let bs = self.rels[b].set;
                         if as_ & bs == 0 && has_clause(self, as_, bs) {
+                            self.go_on()?;
                             self.make_join_rel(a, b);
                         }
                     }
@@ -7141,6 +7157,7 @@ impl Search<'_, '_, '_> {
                     for &b in &levels[1] {
                         let bs = self.rels[b].set;
                         if rs & bs == 0 {
+                            self.go_on()?;
                             self.make_join_rel(r, b);
                         }
                     }
@@ -7151,6 +7168,7 @@ impl Search<'_, '_, '_> {
             // after their other paths; the topmost one's when the group is planned.)
             if level < n || !top {
                 for ri in before..self.rels.len() {
+                    self.go_on()?;
                     self.pw_rel_path(ri);
                 }
             }

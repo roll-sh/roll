@@ -348,7 +348,9 @@ impl Analyzed {
             Step::Planned | Step::Select(_) if self.plan_err.is_some() => {
                 return Err(self.plan_err.clone().unwrap());
             }
-            Step::Planned => {}
+            // (Planned level by level while it was analyzed: a join search that was ended leaves
+            // a plan nobody may keep or show.)
+            Step::Planned => ctx.check_now()?,
             Step::Select(t) => planned(&mut plan, t.lim, Some((t.pushed, t.own)))?,
             Step::Dml => {
                 planned(&mut plan, None, None)?;
