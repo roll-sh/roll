@@ -731,3 +731,14 @@ A update pk 10
 B update pk 30
 A commit
 C commit
+
+# an insert waits, and then somebody for a row and that gap: the row's waiter goes first
+A begin
+A read pk 15..25 x
+B begin
+B insert 17
+C begin
+C read pk 15..25 x
+A commit
+C commit
+B commit

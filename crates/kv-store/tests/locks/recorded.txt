@@ -2299,3 +2299,24 @@ A commit
 C commit
   C ok
 
+# an insert waits, and then somebody for a row and that gap: the row's waiter goes first
+A begin
+  A ok
+A read pk 15..25 x
+  A ok 20:0
+B begin
+  B ok
+B insert 17
+  B waits
+C begin
+  C ok
+C read pk 15..25 x
+  C waits
+A commit
+  A ok
+  C ok 20:0
+C commit
+  C ok
+  B ok
+B commit
+  B ok

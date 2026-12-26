@@ -318,9 +318,10 @@ impl Locks {
             return out;
         }
         out.holders = self.holders(tx, key, mode);
-        // Also into its own gap: who waits for a row and the gap before it gets both.
+        // Also into its own gap, and also behind who asked later: who waits for a row and the gap
+        // before it gets both, and has seen that the gap was empty.
         if insert && self.gap_waits > 0 {
-            out.behind = self.waits.range(..seq).rev().find_map(|(_, w)| match &w.ask {
+            out.behind = self.waits.iter().rev().find_map(|(_, w)| match &w.ask {
                 Ask::Row { key: to, gap: Some(from), .. } if w.tx != tx && *from <= (key.clone(), false) && key < to => Some(w.tx),
                 _ => None,
             });
@@ -386,7 +387,7 @@ impl Locks {
             Ask::Gap { .. } => false,
             Ask::Insert { key } => self.hold(tx, key, LockMode::Exclusive, true),
             Ask::Row { key, mode, gap, write, .. } => {
-                debug_assert!(self.holders(tx, key, *mode).is_empty(), "somebody else holds what is given");
+                debug_assert!(self.holders(tx, key, *mode).is_empty(), "somebody else holds what {tx} is given: {ask:?}");
                 let before = self.rows.get(key).and_then(|r| r.holders.iter().find(|h| h.0 == tx)).map(|h| h.1);
                 let own = before.max(self.owners.get(&tx).and_then(|o| o.range_mode(key)));
                 if let Some(from) = gap {
