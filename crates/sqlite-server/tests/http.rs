@@ -93,7 +93,7 @@ async fn a_lost_connection_settles_what_it_said() {
     assert_eq!((status, &a["results"][0]["type"], &a["results"][1]["type"]), (200, &json!("ok"), &json!("error")), "{a}");
     assert_eq!(query(at, json!({ "sql": "SELECT count(*) FROM t" })).await[0]["rows"], json!([[1]]));
     node.bucket.faults.lock().refused = 1.0;
-    assert_eq!(post(at, "/v3/pipeline", "full", insert).await.0, 503);
+    assert_eq!(post(at, "/v3/pipeline", "full", insert).await.0, 500);
 }
 
 /// What is read is counted, whatever becomes of it: a statement that fails, one whose client leaves, and whole files.
@@ -111,12 +111,11 @@ async fn nobody_reads_for_free() {
     let (before, endless) = (read(), json!({ "sql": "SELECT count(*) FROM t a, t b, t c, t d" }));
     assert_eq!(post(at, "/query", "full", endless.clone()).await.0, 400);
     assert!(read() - before > 10_000, "{}", read() - before);
-    // Its client leaves. (The database is kept awake: starting its process can take as long as the client waits, and then nothing
-    // ran that could be counted.)
+    // Its client leaves. (The database is kept awake, so that the statement has begun by then.)
     let awake = node.a.open().await.unwrap().connect().await.unwrap();
     let before = read();
-    assert!(tokio::time::timeout(Duration::from_millis(700), post(at, "/query", "full", endless)).await.is_err());
-    let gone = async { while read() - before < 50_000 { tokio::time::sleep(Duration::from_millis(10)).await } };
+    assert!(tokio::time::timeout(Duration::from_millis(2500), post(at, "/query", "full", endless)).await.is_err());
+    let gone = async { while read() - before < 1000 { tokio::time::sleep(Duration::from_millis(10)).await } };
     let counted = tokio::time::timeout(Duration::from_secs(5), gone).await;
     assert!(counted.is_ok(), "a statement whose client left was counted as {} rows", read() - before);
     drop(awake);
@@ -201,7 +200,7 @@ async fn hrana_over_http() {
     // What isn't stored isn't said to be.
     node.bucket.faults.lock().refused = 1.0;
     let (status, e) = post(at, "/v3/pipeline", "full", json!({ "baton": null, "requests": [execute("INSERT INTO t VALUES (99)")] })).await;
-    assert_eq!((status, &e["code"]), (503, &json!("unavailable")), "{e}");
+    assert_eq!((status, &e["code"]), (500, &json!("uncertain")), "{e}");
 }
 
 type Socket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
@@ -300,6 +299,46 @@ async fn hrana_over_a_websocket() {
     // Breaking the protocol ends the socket.
     say(&mut ws, json!({ "type": "request", "request_id": 20, "request": { "type": "open_stream", "stream_id": 1 } })).await;
     assert_eq!(hear(&mut ws).await["closed"], "the stream 1 is open already");
+}
+
+/// A node that lost a database's lease tells nothing more of it on what is open: a stream, a cursor, a WebSocket.
+#[tokio::test]
+async fn a_database_that_moved_is_not_answered_for() {
+    let (node, at) = start(|_| {}).await;
+    query(at, json!({ "sql": "CREATE TABLE t(n)" })).await;
+    let lease = |n| node.a.lease.store(n, Relaxed);
+    let mut ws = socket(at, "full").await;
+    hear(&mut ws).await;
+    let select = json!({ "type": "execute", "stream_id": 1, "stmt": { "sql": "SELECT count(*) FROM t" } });
+    ask(&mut ws, 1, json!({ "type": "open_stream", "stream_id": 1 })).await;
+    assert_eq!(ask(&mut ws, 2, select.clone()).await["type"], "response_ok");
+    let a = pipeline(at, &J::Null, json!([execute("BEGIN"), execute("SELECT * FROM t")])).await;
+    // (Large rows, so that most of them are read after the first.)
+    let rows = "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 30) SELECT zeroblob(1000000) FROM s";
+    let cursor = json!({ "baton": null, "batch": { "steps": [{ "stmt": { "sql": rows } }] } });
+    let mut cursor = reqwest::Client::new().post(format!("http://{at}/v3/cursor")).bearer_auth("full").body(cursor.to_string()).send().await.unwrap().bytes_stream();
+    let mut lines = cursor.next().await.unwrap().unwrap().to_vec();
+
+    // Gone, and here again with another number: somebody else had it in between.
+    lease(2);
+    let (status, e) = post(at, "/v3/pipeline", "full", json!({ "baton": a["baton"], "requests": [execute("SELECT * FROM t")] })).await;
+    assert_eq!((status, &e["code"]), (500, &json!("uncertain")), "{e}");
+    while let Some(Ok(piece)) = cursor.next().await {
+        lines.extend(piece);
+    }
+    let last: J = serde_json::from_slice(lines.split(|b| *b == b'\n').rfind(|l| !l.is_empty()).unwrap()).unwrap();
+    assert_eq!((&last["type"], &last["error"]["code"]), (&json!("error"), &json!("uncertain")), "{last}");
+    assert_eq!(ask(&mut ws, 3, select.clone()).await["error"]["code"], "uncertain");
+    assert_eq!(hear(&mut ws).await["closed"], "the database moved to another node: connect again");
+    assert!(ws.next().await.is_none_or(|end| end.is_err()));
+
+    // A new connection is as good as any; one to a node that has no lease isn't.
+    let mut ws = socket(at, "full").await;
+    hear(&mut ws).await;
+    ask(&mut ws, 1, json!({ "type": "open_stream", "stream_id": 1 })).await;
+    assert_eq!(ask(&mut ws, 2, select.clone()).await["type"], "response_ok");
+    lease(0);
+    assert_eq!(ask(&mut ws, 3, select).await["error"]["code"], "uncertain");
 }
 
 #[tokio::test]

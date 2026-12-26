@@ -301,7 +301,7 @@ async fn storage_that_fails() {
     bucket.faults.lock().refused = 1.0;
     run(&mut c, "INSERT INTO t VALUES (1)").await.unwrap();
     assert_eq!(one(&mut c, "SELECT count(*) FROM t").await, "1");
-    assert_eq!(c.settle().await.unwrap_err().to_string(), "object storage didn't answer in time: whether the last changes are kept isn't known");
+    assert!(matches!(c.settle().await, Err(Error::Unsure)));
     // The node is gone. Another finds what was acknowledged.
     first.die();
     drop((c, db));
@@ -314,6 +314,35 @@ async fn storage_that_fails() {
     assert!(kept == "0" || kept == "1", "{kept}");
     run(&mut c, "INSERT INTO t VALUES (2)").await.unwrap();
     c.settle().await.unwrap();
+}
+
+/// A commit that the log had when another node took the database over may be there: nobody is told to try again. One that comes
+/// after that is refused, and wasn't made.
+#[tokio::test]
+async fn a_commit_when_another_node_takes_over() {
+    let bucket = common::new_bucket(Duration::ZERO);
+    let ours = bucket.another();
+    let db = Db::open(&pool(|_| {}), common::create(&common::node(&ours).await, "sqlite/a").await, |_| {}).unwrap();
+    let mut c = db.connect().await.unwrap();
+    run(&mut c, "CREATE TABLE t(n)").await.unwrap();
+    c.settle().await.unwrap();
+    // Its writes don't arrive until the other node has written.
+    ours.hold(Some(""));
+    run(&mut c, "INSERT INTO t VALUES (1)").await.unwrap();
+    let other = async {
+        let node = common::node(&bucket).await;
+        let theirs = Db::open(&pool(|_| {}), node.open("sqlite/a").await.unwrap(), |_| {}).unwrap();
+        let mut c = theirs.connect().await.unwrap();
+        run(&mut c, "CREATE TABLE theirs(n)").await.unwrap();
+        c.settle().await.unwrap();
+        ours.hold(None);
+    };
+    let (told, ()) = tokio::join!(c.settle(), other);
+    println!("taken over: {told:?}");
+    assert!(matches!(told, Err(Error::Unsure)), "{told:?}");
+    let after = run(&mut c, "INSERT INTO t VALUES (2)").await;
+    println!("after it: {after:?}");
+    assert!(after.is_err());
 }
 
 /// Nothing is left of a database that isn't used, nor of the pool: no process and no thread.

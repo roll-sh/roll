@@ -51,6 +51,9 @@ pub struct Stream {
     conn: Option<Conn>,
     /// What all the connections it had read or wrote, until it's stored. They write it there themselves.
     told: Told,
+    /// Under which lease its connections were made ([`crate::Database::lease`]), and whether that is over.
+    lease: Option<i64>,
+    moved: bool,
     /// Since when it holds the write lock.
     writing: Option<Instant>,
     /// It lost its connection, and maybe a transaction: nothing runs on it any more, for it would run outside of that transaction.
@@ -67,7 +70,7 @@ pub struct Stream {
 impl Stream {
     pub fn new(caller: Caller, memory: Arc<Budget>, place: Option<Hold>) -> Self {
         let now = Instant::now();
-        Stream { caller, stored: Stored::default(), conn: None, told: Told::default(), writing: None, dead: None, room: 0, until: now, last_used: now, memory, _place: place }
+        Stream { caller, stored: Stored::default(), conn: None, told: Told::default(), lease: None, moved: false, writing: None, dead: None, room: 0, until: now, last_used: now, memory, _place: place }
     }
 
     /// Before each request of a client, whose answer may take so much.
@@ -100,6 +103,21 @@ impl Stream {
 
     pub fn autocommit(&self) -> bool {
         self.conn.as_ref().is_none_or(|c| c.state().autocommit)
+    }
+
+    /// The database is another node's now: its client has to connect again.
+    pub fn moved(&self) -> bool {
+        self.moved
+    }
+
+    /// Whether this node had the database all the time since the stream's first connection. If not, nothing it read may be told.
+    fn here(&mut self) -> Result<(), Failure> {
+        if self.lease.is_none_or(|lease| self.caller.database.lease() == Some(lease)) {
+            return Ok(());
+        }
+        let e = Failure::from(Refused::uncertain("the database moved to another node while this ran: it may have been done or not. Connect again, and look before you do it again"));
+        (self.conn, self.writing, self.moved, self.dead) = (None, None, true, Some(e.clone()));
+        Err(e)
     }
 
     pub fn dead(&self) -> bool {
@@ -147,7 +165,11 @@ impl Stream {
         }
         if self.conn.is_none() {
             match connect(&self.caller, &self.told).await {
-                Ok(c) => self.conn = Some(c),
+                Ok(c) => {
+                    self.conn = Some(c);
+                    self.lease = self.lease.or(Some(self.caller.database.lease().unwrap_or(-1)));
+                    self.here()?;
+                }
                 Err(e) => {
                     self.dead = Some(e.clone());
                     return Err(e);
@@ -208,7 +230,8 @@ impl Stream {
             self.dead = Some(e.clone());
             return Err(e);
         }
-        Ok(())
+        // (Last: what was read while the lease was good is true until then.)
+        self.here()
     }
 }
 

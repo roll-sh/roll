@@ -13,7 +13,7 @@ use crate::temporary::Temporary;
 use crate::userlocks::UserLocks;
 use crate::vars::Vars;
 use mysql_parser::ast;
-use kv_store::{Isolation, Savepoint, Tx, TxOptions};
+use kv_store::{InUse, Isolation, Savepoint, Tally, Tx, TxOptions, Used};
 use mysql_types::error::{Level, Warning};
 use mysql_types::{Charset, Collation, Decimal, Env, Error, Kind, Result, Type, Value, Warnings};
 use std::borrow::Cow;
@@ -54,6 +54,7 @@ pub struct Session {
     pub(crate) warnings: Warnings,
     /// The running statement's text, and where it stood in the client's.
     pub(crate) text: (Vec<u8>, u32),
+    tally: Arc<Tally>,
 }
 
 /// The session's transaction: open from its first statement on.
@@ -69,6 +70,8 @@ pub(crate) struct Transaction {
     pub names: Vec<Held>,
     /// It changed rows, or locked them: not to be forgotten without a word.
     pub holds: bool,
+    /// While a statement runs: whatever that waits for, the store doesn't take it for idle.
+    pub in_use: Option<InUse>,
     /// When its first query took the snapshot that all of them read.
     pub snapshot_at: Option<Instant>,
     /// `SET TRANSACTION`, for the next one only.
@@ -110,7 +113,7 @@ impl Session {
         let kept = || Kept::new(engine.room.clone());
         Session {
             texts: kept(), rest: kept(), user_vars: UserVars::new(engine.room.clone()), engine, me, counts: Counts::default(), locked: TableLocks::default(), user_locks, temporary: Temporary::default(), programs: Default::default(), login, database: None, killer, vars, transaction: Transaction::default(), lost: false,
-            prepared: BTreeMap::new(), next_statement: 1, last_insert_id: 0, found_rows: 0, row_count: 0, warnings: Warnings::default(), text: Default::default(),
+            prepared: BTreeMap::new(), next_statement: 1, last_insert_id: 0, found_rows: 0, row_count: 0, warnings: Warnings::default(), text: Default::default(), tally: Arc::default(),
         }
     }
 
@@ -124,6 +127,8 @@ impl Session {
             database: self.database.clone(),
             killer: self.killer.clone(),
             me: self.me.clone(),
+            // What a trigger does, the statement that fired it did.
+            tally: self.tally.clone(),
             counts: self.counts.clone(),
             vars: self.vars.clone(),
             user_vars: UserVars::default(),
@@ -355,6 +360,11 @@ impl Session {
         }
     }
 
+    /// The rows it read and wrote until now: what a statement did is the difference.
+    pub fn used(&self) -> Used {
+        self.tally.used()
+    }
+
     pub fn login(&self) -> &Login {
         &self.login
     }
@@ -368,6 +378,8 @@ impl Session {
     /// Let the database go, if nothing holds it ([`Session::awake`]): the small value that
     /// [`Engine::wake`] makes a session of again. The session back otherwise.
     pub fn sleep(mut self) -> Result<Asleep, Box<(Awake, Session)>> {
+        // (One is left when a statement was dropped as it ran.)
+        self.transaction.in_use = None;
         self.forget_ended();
         if let Some(why) = self.awake() {
             return Err(Box::new((why, self)));
@@ -403,21 +415,29 @@ impl Session {
     }
 
     /// A transaction the store ended lets go of what else it held: definitions that others wait for, and
-    /// the database itself. A session in one of `autocommit = 0` that only read goes on without a word,
-    /// as it would after hours in the server: clients leave those open all day.
+    /// the database itself. One that nobody asked for by name (`autocommit = 0`) and that only read plainly
+    /// goes without a word: clients leave those open all day. Whoever said BEGIN, reads SERIALIZABLE or
+    /// has a lock of any kind counts on it, and is told.
     fn forget_ended(&mut self) {
-        if self.programs.nested.is_none() && self.transaction.tx.as_ref().is_some_and(|t| t.is_ended()) {
-            let told = self.transaction.begun || self.transaction.holds;
-            drop(self.end_transaction());
-            self.lost |= told;
-        }
+        let Some(tx) = self.transaction.tx.as_ref().filter(|t| self.programs.nested.is_none() && t.is_ended()) else { return };
+        self.lost |= self.transaction.begun || self.transaction.holds || tx.isolation() == Isolation::Serializable
+            || !self.locked.is_empty() || !self.user_locks.is_empty();
+        drop(self.end_transaction());
     }
 
     /// The error of a lost transaction, once: for whatever comes next but ROLLBACK.
     pub(crate) fn check_lost(&mut self, s: &ast::StatementKind) -> Result<()> {
-        self.forget_ended();
+        match self.transaction.tx.as_ref().map(|t| t.in_use()) {
+            Some(Ok(guard)) => self.transaction.in_use = Some(guard),
+            Some(Err(_)) => self.forget_ended(),
+            None => {}
+        }
         match std::mem::take(&mut self.lost) {
-            true if !matches!(s, ast::StatementKind::Rollback(_)) => Err(from_store(kv_store::Error::Ended("it was idle for too long"))),
+            true if !matches!(s, ast::StatementKind::Rollback(_)) => {
+                // Nobody is to go on in autocommit, believing to be in their transaction.
+                self.killer.kill_connection();
+                Err(from_store(kv_store::Error::Ended("it was idle for too long")))
+            }
             _ => Ok(()),
         }
     }
@@ -506,8 +526,11 @@ impl Session {
         let options = TxOptions {
             isolation: isolation.unwrap_or(level),
             lock_wait: Duration::from_secs(self.vars.number("innodb_lock_wait_timeout")),
+            tally: self.tally.clone(),
         };
-        self.transaction.tx = Some(Arc::new(self.engine.db.begin(options).map_err(from_store)?));
+        let tx = self.engine.db.begin(options).map_err(from_store)?;
+        self.transaction.in_use = Some(tx.in_use().map_err(from_store)?);
+        self.transaction.tx = Some(Arc::new(tx));
         if !self.transaction.begun {
             self.transaction.read_only = read_only.unwrap_or(self.vars.on("transaction_read_only"));
         }

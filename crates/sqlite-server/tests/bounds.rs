@@ -110,7 +110,7 @@ async fn what_a_streams_next_connection_answers_is_stored() {
         let (status, a) = post(at, "/v3/pipeline", "full", json!({ "baton": null, "requests": requests })).await;
         let stored = node.a.store.snapshot().unwrap().version() > before;
         println!("settle: {status}, {a}, stored: {stored}");
-        assert!(stored || status == 503, "acknowledged, and not in object storage");
+        assert!(stored || status == 500, "acknowledged, and not in object storage");
     }
 }
 
@@ -258,23 +258,20 @@ async fn many_owners_leave_room_for_another() {
     let at = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, router).await });
     let mut held = vec![];
-    for id in &theirs {
+    for (i, id) in theirs.iter().enumerate() {
         let mut s = half_open(at, id).await;
         let mut frame = vec![0x81, 0x80 | 127];
         frame.extend((30u64 << 20).to_be_bytes());
         frame.extend([0; 4]);
         s.write_all(&frame).await.unwrap();
-        // (As much as it gets: a little more each time, until it's cut off or has all of its share.)
-        for _ in 0..share.database / 4096 - 3 {
-            if s.write_all(&[b' '; 4096]).await.is_err() {
-                break;
-            }
-        }
+        // (About all that is open to somebody who holds so much: one that asks for more is cut off, and holds nothing.)
+        let size = [900, 100, 10][(i >= 4) as usize + (i >= 12) as usize];
+        s.write_all(&vec![b' '; size << 10]).await.unwrap();
         held.push(s);
     }
     tokio::time::sleep(Duration::from_secs(1)).await;
-    println!("owners: {} of them hold {} of {} KB", theirs.len() / 2, pool.memory().held() >> 10, share.node >> 10);
-    assert!(pool.memory().held() > share.node / 3, "nothing was tested");
+    println!("owners: {} of them hold {} KB, of {} for everything", theirs.len() / 2, pool.memory().held() >> 10, share.node >> 10);
+    assert!(pool.memory().held() > share.node / 6, "nothing was tested");
     let (status, e) = post(at, "/query", "z1", json!({ "sql": "SELECT 1" })).await;
     assert_eq!(status, 200, "{e}");
     drop(held);

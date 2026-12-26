@@ -332,7 +332,7 @@ pub async fn import(db: &Arc<Db>, content_type: &str, body: Body, cfg: &Config) 
 /// An import whose end nobody has heard of.
 fn unsure(e: Error) -> Refused {
     tracing::warn!(error = %e, "an import's commit wasn't answered");
-    Refused::new(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "whether the import was kept isn't known: look at the database before you import it again")
+    Refused::uncertain("whether the import was kept isn't known: look at the database before you import it again")
 }
 
 async fn piece(body: &mut axum::body::BodyDataStream) -> Result<Option<Bytes>, Refused> {

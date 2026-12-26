@@ -57,8 +57,20 @@ pub trait Database: Send + Sync + 'static {
     fn owner(&self) -> &str {
         self.id()
     }
+    /// How much of what one owner may have is theirs, in percent ([`Who::percent`]).
+    fn percent(&self) -> u8 {
+        100
+    }
     /// The database, woken if it's asleep. What is done with it is counted there ([`Db::open`]'s `meter`). It stays open while a connection of it is held, not while this is.
+    ///
+    /// Among several nodes this one has the database's lease then, taken now if nobody had it; or this is refused.
     async fn open(&self) -> Result<Arc<Db>, Refused>;
+    /// The number of the lease under which this node serves it (its epoch), as far as the node knows without asking anybody. `None`:
+    /// it has none any more. Another node may have newer commits then, so nothing that was read here may be told. Asked just before
+    /// every answer of a stream goes out, on a WebSocket or over HTTP, and every piece of a cursor's.
+    fn lease(&self) -> Option<i64> {
+        Some(0)
+    }
 }
 
 /// Why a request isn't served: an HTTP status, a code for programs and a sentence for people.
@@ -77,6 +89,11 @@ impl Refused {
 
     pub fn unauthorized() -> Self {
         Self::new(StatusCode::UNAUTHORIZED, "unauthorized", "a token of the database is needed: Authorization: Bearer …")
+    }
+
+    /// What was asked for may have been done or not. (No status and no code that a client takes for "try again".)
+    fn uncertain(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::INTERNAL_SERVER_ERROR, "uncertain", message)
     }
 
     fn invalid(message: impl Into<String>) -> Self {
@@ -109,7 +126,8 @@ impl From<sqlite_worker::Error> for Refused {
             Sql(_) => Self::new(StatusCode::BAD_REQUEST, "sql", e.to_string()),
             Busy(_) | Full(_) | Closed => Self::new(StatusCode::SERVICE_UNAVAILABLE, "busy", e.to_string()),
             Lost(_) => Self::new(StatusCode::INTERNAL_SERVER_ERROR, "connection_lost", e.to_string()),
-            Start(_) | Storage(_) | Unsure => Self::new(StatusCode::SERVICE_UNAVAILABLE, "unavailable", e.to_string()),
+            Unsure => Self::uncertain(e.to_string()),
+            Start(_) | Storage(_) => Self::new(StatusCode::SERVICE_UNAVAILABLE, "unavailable", e.to_string()),
         }
     }
 }
@@ -306,7 +324,7 @@ type S = axum::extract::State<Arc<Server>>;
 
 impl Caller {
     fn who(&self) -> Who {
-        Who::new(self.database.owner(), self.database.id())
+        Who::new(self.database.owner(), self.database.id()).with_percent(self.database.percent())
     }
 }
 

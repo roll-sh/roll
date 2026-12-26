@@ -16,9 +16,9 @@ pub const PAGE: usize = 4096;
 /// The largest message to a worker: a statement and its values.
 const MAX_REQUEST: usize = 48 << 20;
 /// The largest message of a worker, without its pages or rows.
-const MAX_REPLY: usize = 512 << 10;
+const MAX_REPLY: usize = 128 << 10;
 /// The longest names of an answer's columns together, and the longest error message: they fit in `MAX_REPLY`.
-pub(crate) const MAX_NAMES: usize = 384 << 10;
+pub(crate) const MAX_NAMES: usize = 96 << 10;
 pub(crate) const MAX_ERROR: usize = 4 << 10;
 /// Rows come in frames of up to this size.
 pub(crate) const FRAME: usize = 64 << 10;

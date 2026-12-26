@@ -45,14 +45,8 @@ pub struct Config {
     /// Workers at a time: the databases that can be in use. (One database has a second for the moment in which its first, which
     /// was given up, goes.) Fewer if the system doesn't allow this process so many tasks: see [`Pool::new`].
     pub workers: Share,
-    /// Bytes that rolld holds at a time of what clients sent: bodies, their values, messages that wait, SQL that's stored.
+    /// Bytes that rolld holds at a time for these databases and their clients, all together: see [`Room`].
     pub memory: Share,
-    /// Bytes that it holds of answers, until the client has them. An answer has room before it's made: as much as the first of
-    /// these says before its statement starts, and as much as the next says before it grows beyond that. So one that has begun
-    /// never waits for others that wait for it, only for its turn. (The last is as large as an answer can be.)
-    pub answers: [(usize, Share); 3],
-    /// Bytes on their way between rolld and workers: pages, and copies of SQL.
-    pub moving: Share,
     /// How long a request waits for a connection or a worker.
     pub wait: Duration,
     /// How long a client waits for object storage to acknowledge what it's told.
@@ -63,24 +57,51 @@ pub struct Config {
 
 impl Config {
     pub fn new(program: Program) -> Self {
-        const KB: usize = 1 << 10;
         const MB: usize = 1 << 20;
-        const LARGEST: usize = MAX_ROW + FRAME;
         Config {
             program,
             limits: Limits::default(),
             workers: Share { node: 512, owner: 64, database: 4 },
-            memory: Share { node: 1024 * MB, owner: 128 * MB, database: 64 * MB },
-            answers: [
-                (256 * KB, Share { node: 256 * MB, owner: 64 * MB, database: 32 * MB }),
-                (4 * MB, Share { node: 256 * MB, owner: 32 * MB, database: 16 * MB }),
-                (LARGEST, Share { node: 16 * LARGEST, owner: 2 * LARGEST, database: 2 * LARGEST }),
-            ],
-            moving: Share { node: 256 * MB, owner: 64 * MB, database: 32 * MB },
+            memory: Share { node: 1024 * MB, owner: 512 * MB, database: 256 * MB },
             wait: Duration::from_secs(5),
             settle: Duration::from_secs(30),
             warm: Duration::from_secs(10),
         }
+    }
+}
+
+/// The parts of [`Config::memory`]. Each kind of bytes has its own, so that what waits for one never waits for itself: a request
+/// holds what its client sent, then room for a small answer, then for a larger one, then what moves.
+#[derive(Clone, Copy, Debug)]
+struct Room {
+    /// What clients sent: bodies, their values, messages that wait, SQL that's stored.
+    sent: Share,
+    /// Answers, until the client has them. An answer has room before it's made: as much as the first of these says before its
+    /// statement starts, and as much as the next says before it grows beyond that. (The last is as large as an answer can be.)
+    answers: [(usize, Share); 3],
+    /// Bytes on their way between rolld and workers: pages, and copies of SQL.
+    moving: Share,
+}
+
+impl Room {
+    /// The smallest node that it's made for has 256 MB: then one owner's largest answers come one at a time.
+    fn of(all: Share) -> Self {
+        const KB: usize = 1 << 10;
+        const MB: usize = 1 << 20;
+        const LARGEST: usize = MAX_ROW + FRAME;
+        let eighth = all.node / 8;
+        // (Never more than `all` lets an owner or a database have, and an owner never less than a database.)
+        let share = |node: usize, owner: usize, database: usize| {
+            let database = database.min(all.database).min(node);
+            Share { node, owner: owner.max(database).min(all.owner).min(node), database }
+        };
+        let largest = (all.node / 4 / LARGEST).max(2);
+        let each = (largest / 4).clamp(1, 2) * LARGEST;
+        let answers = [(128 * KB, share(eighth, eighth / 4, eighth / 4)), (4 * MB, share(eighth, eighth / 4, eighth / 8)), (LARGEST, Share { node: largest * LARGEST, owner: each, database: each })];
+        let moving = share(eighth, eighth / 4, 16 * MB);
+        let sent = all.node.saturating_sub(3 * eighth + largest * LARGEST).max(eighth);
+        // (The largest request, with what is made of it, fits a database.)
+        Room { sent: share(sent, sent / 4, 64 * MB), answers, moving }
     }
 }
 
@@ -118,8 +139,9 @@ impl Pool {
             tracing::warn!(tasks, each, workers = most, wanted = cfg.workers.node, "the system allows this process few tasks: fewer databases can be in use at a time");
             cfg.workers.node = most;
         }
-        let answers = cfg.answers.map(|(size, share)| (size, Budget::of_parts(share, size)));
-        Arc::new(Pool { workers: Budget::new(cfg.workers), memory: Budget::new(cfg.memory), answers, moving: Budget::new(cfg.moving), cfg, running: Arc::default(), nursery: Default::default() })
+        let room = Room::of(cfg.memory);
+        let answers = room.answers.map(|(size, share)| (size, Budget::of_parts(share, size)));
+        Arc::new(Pool { workers: Budget::new(cfg.workers), memory: Budget::new(room.sent), answers, moving: Budget::new(room.moving), cfg, running: Arc::default(), nursery: Default::default() })
     }
 
     /// How many workers there can be at a time.
@@ -302,5 +324,28 @@ impl Drop for Worker {
     fn drop(&mut self) {
         self.kill();
         self.nursery.running.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_parts_are_the_whole() {
+        const MB: usize = 1 << 20;
+        for node in [256, 316, 666, 1024] {
+            let all = Share { node: node * MB, owner: (node / 2).max(128) * MB, database: (node / 4).max(128) * MB };
+            let r = Room::of(all);
+            println!("{node} MB: {r:?}");
+            let parts = [r.sent, r.moving, r.answers[0].1, r.answers[1].1, r.answers[2].1];
+            // (Two of the largest answers are a little more than a quarter of the smallest.)
+            assert!(parts.iter().map(|s| s.node).sum::<usize>() <= all.node + MB / 4);
+            for s in parts {
+                assert!(s.database <= s.owner && s.owner <= s.node && s.owner <= all.owner, "{s:?}");
+            }
+            // The largest request there is, pages of the largest transaction's piece, and an answer of each size.
+            assert!(r.sent.database >= 56 * MB && r.moving.database >= 15 * MB && r.answers.iter().all(|(size, s)| s.database >= *size));
+        }
     }
 }

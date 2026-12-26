@@ -45,6 +45,7 @@ impl Session {
                 Err(e) => Err(e),
             };
             self.text = Default::default();
+            self.transaction.in_use = None;
             if let Err(e) = &out {
                 // A program's own statement noted it, and RESIGNAL passes one on.
                 if !matches!(s.kind, S::Call { .. } | S::Signal { .. }) || !self.noted(e) {
@@ -316,7 +317,9 @@ impl Session {
                 match deeper(|| what.bind(&mut b)) {
                     Ok(out) => {
                         let notes = std::mem::take(&mut b.notes);
+                        let locks = b.locks;
                         drop(b);
+                        self.transaction.holds |= locks;
                         if !matches!(what, What::Rules(_)) {
                             self.programs.bound(&relations, &functions, !matches!(what, What::Query(_)));
                         }
@@ -527,7 +530,6 @@ impl Session {
         let results = self.vars.results();
         let columns = columns(&plan, results);
         self.takes_snapshot();
-        self.transaction.holds |= !q.locking.is_empty();
         let mut inner = self.inside(env, false);
         let tx = self.transaction.tx.as_deref().expect("just opened");
         let mut cx = Cx::new(tx, env, &mut self.user_vars, &self.killer, &self.engine.work);
@@ -746,7 +748,7 @@ impl Session {
         let alone = !self.transaction.begun && self.vars.on("autocommit");
         match out {
             Ok(_) if alone => return self.commit().await,
-            Err(e) if alone || matches!(e.code, 1213 | 1053) => self.roll_back().await,
+            Err(e) if alone || matches!(e.code, 1213 | 1053 | 4031) => self.roll_back().await,
             // Nothing was read or written yet: what it looked at is nobody's again.
             _ if self.transaction.tx.is_none() => self.transaction.names.clear(),
             _ => {}
@@ -984,7 +986,7 @@ async fn send_rows(cx: &mut Cx<'_>, plan: &Query, columns: &[Column], results: O
 /// with it already, and of a store that is gone there's nothing to undo.
 pub(crate) fn undone<T>(tx: &kv_store::Tx, start: kv_store::Savepoint, out: Result<T>) -> Result<T> {
     if let Err(e) = &out {
-        if !matches!(e.code, 1213 | 1053) {
+        if !matches!(e.code, 1213 | 1053 | 4031) {
             tx.rollback_to(start).map_err(from_store)?;
         }
     }

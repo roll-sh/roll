@@ -43,8 +43,9 @@ pub enum Error {
     /// The connection is gone, and with it the transaction it had open.
     #[error("{0}")]
     Lost(&'static str),
-    /// Object storage is slow, or away.
-    #[error("object storage didn't answer in time: whether the last changes are kept isn't known")]
+    /// Something was handed to the log, and nobody knows what became of it: object storage is slow or away, or another node has the
+    /// database, maybe with it. Never a reason to do the same again without looking.
+    #[error("the last changes weren't confirmed by object storage: whether they are kept isn't known, so look before you make them again")]
     Unsure,
     /// (What went wrong is for roll's log, not for clients: see [`Error::source`](std::error::Error::source).)
     #[error("the database can't be started right now: try again in a moment")]
@@ -59,7 +60,8 @@ impl From<store::Error> for Error {
     }
 }
 
-/// An error of the store in words for a client: nothing of what is behind it.
+/// An error of the store in words for a client: nothing of what is behind it. (Of a commit, only one that wasn't handed to the log:
+/// after that it's [`Error::Unsure`], whatever the store says.)
 fn say(e: &store::Error) -> String {
     use store::Error::*;
     match e {
@@ -301,7 +303,7 @@ impl Db {
             Err(e) => return Ok(Err(refused(e))),
         };
         (self.meter)(Used { commits: 1, ..Used::default() });
-        let newest = self.store.newest()?;
+        let newest = self.store.newest().map_err(unsure)?;
         let in_use: HashSet<Version> = in_use.into_iter().collect();
         let mut s = self.state.lock();
         // (A connection may begin to read `base` until the worker hears of the new version.)
@@ -311,8 +313,14 @@ impl Db {
     }
 
     async fn stored(&self, version: Version) -> Result<(), Error> {
-        Ok(tokio::time::timeout(self.pool.cfg.settle, self.store.durable(version)).await.map_err(|_| Error::Unsure)??)
+        tokio::time::timeout(self.pool.cfg.settle, self.store.durable(version)).await.map_err(|_| Error::Unsure)?.map_err(unsure)
     }
+}
+
+/// What the store says of a commit that it had.
+fn unsure(e: store::Error) -> Error {
+    tracing::warn!(error = %e, "whether a commit is stored isn't known");
+    Error::Unsure
 }
 
 /// Counts as using the database.
@@ -408,12 +416,14 @@ pub struct Conn {
     whole: bool,
     /// How much its answer may still take. The worker keeps to it by itself; one that doesn't is ended.
     room: usize,
-    /// The memory that is there for it, and which of `Config::answers` that is from.
+    /// The memory that is there for it, and which of the pool's parts for answers that is from.
     purse: Option<Hold>,
     step: usize,
     /// Its rows as they come, and what counts the one that isn't whole yet.
     rows: wire::Rows,
     begun: Option<Hold>,
+    /// The request that runs has handed a commit over.
+    handed: bool,
     /// Everything it read or wrote, and other connections before it.
     told: Told,
     /// When its worker is told to stop the request, and when it's ended because it didn't.
@@ -478,7 +488,7 @@ impl Conn {
     fn new(link: Link, user: User, slot: Option<OwnedSemaphorePermit>, told: Told) -> Self {
         let now = Instant::now();
         let state = State { autocommit: true, ..State::default() };
-        Conn { link: Some(link), writer: None, state, busy: false, began: now, counts: false, fresh: true, read_only: true, whole: false, room: 0, purse: None, step: 0, rows: Default::default(), begun: None, told, stop_at: now, kill_at: now, stopped: false, user, slot }
+        Conn { link: Some(link), writer: None, state, busy: false, began: now, counts: false, fresh: true, read_only: true, whole: false, room: 0, purse: None, step: 0, rows: Default::default(), begun: None, handed: false, told, stop_at: now, kill_at: now, stopped: false, user, slot }
     }
 
     /// How the last request left it.
@@ -593,7 +603,7 @@ impl Conn {
         self.counts = matches!(&message, ToWorker::Execute { statement: Statement { want_rows: true, .. }, .. } | ToWorker::Sequence { .. });
         self.read_only = bounds.read_only;
         self.room = usize::try_from(bounds.answer_bytes).unwrap_or(usize::MAX);
-        (self.rows, self.begun) = Default::default();
+        (self.rows, self.begun, self.handed) = Default::default();
         self.stop_at = self.began + Duration::from_millis(bounds.time_ms);
         self.kill_at = self.stop_at + GRACE;
         self.stopped = false;
@@ -643,7 +653,7 @@ impl Conn {
         }
         self.writer = None;
         self.state = State { autocommit: true, version: self.state.version, ..State::default() };
-        CRASHED
+        if self.handed { Error::Unsure } else { CRASHED }
     }
 
     /// The next message for a client; what the worker asks for meanwhile is served.
@@ -673,7 +683,7 @@ impl Conn {
         (self.stopped, self.kill_at) = (stopped, kill_at);
         match served {
             Ok(Ok(m)) => Ok(m),
-            Ok(Err(e @ Error::Storage(_))) => {
+            Ok(Err(e @ (Error::Storage(_) | Error::Unsure))) => {
                 self.lose();
                 Err(e)
             }
@@ -752,6 +762,7 @@ impl Conn {
                 FromWorker::Commit { base, count, pages, in_use } => {
                     let writer = self.writer(base).await;
                     let (user, mut link, told) = (User::new(&self.user.0)?, self.link.take().ok_or(CRASHED)?, self.told.clone());
+                    let before = std::mem::replace(&mut self.handed, true);
                     // To its end, even if nobody waits for this connection any more: the worker must hear what became of it.
                     let whole = tokio::spawn(async move {
                         let _held = held;
@@ -764,9 +775,10 @@ impl Conn {
                         };
                         let frame = wire::header(&answer, 0).map_err(|_| CRASHED)?;
                         link.socket.get_mut().write_all(&frame).await.map_err(|_| CRASHED)?;
-                        Ok::<_, Error>(link)
+                        Ok::<_, Error>((link, matches!(answer, ToWorker::Committed { .. })))
                     });
-                    self.link = Some(whole.await.map_err(|_| CRASHED)??);
+                    let (link, handed) = whole.await.map_err(|_| CRASHED)??;
+                    (self.link, self.handed) = (Some(link), before || handed);
                     continue;
                 }
                 FromWorker::Columns(columns) => {

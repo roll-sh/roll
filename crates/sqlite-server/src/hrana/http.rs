@@ -95,7 +95,7 @@ async fn pipeline(s: &Arc<Server>, door: Door, body: Body, encoding: Encoding) -
         }
     }
     // Nothing is answered that could still be lost.
-    stream.settle().await.map_err(|e| Refused::new(StatusCode::SERVICE_UNAVAILABLE, "unavailable", e.message))?;
+    stream.settle().await.map_err(|e| Refused::new(StatusCode::INTERNAL_SERVER_ERROR, e.code, e.message))?;
     let baton = if closed { None } else { s.park(stream) };
     match encoding {
         Encoding::Json => json::end_results(&mut out, baton.as_deref()),

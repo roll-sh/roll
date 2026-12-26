@@ -273,10 +273,11 @@ pub async fn upgrade(State(s): S, mut request: axum::extract::Request) -> HttpRe
     r
 }
 
-/// Send what the streams answer, until the last of them is gone or the client is.
+/// Send what the streams answer, until the last of them is gone or the client is, or one of them ends the socket.
 async fn write(mut to: SplitSink<Socket, Frame>, mut told: mpsc::Receiver<Told>, pause: Duration) {
     while let Some((f, _held)) = told.recv().await {
-        if !matches!(tokio::time::timeout(pause, to.send(f)).await, Ok(Ok(()))) {
+        let last = f.is_close();
+        if !matches!(tokio::time::timeout(pause, to.send(f)).await, Ok(Ok(()))) || last {
             return;
         }
     }
@@ -413,7 +414,13 @@ impl Client {
         loop {
             // SQL that's stored isn't kept for a socket that nobody uses.
             let quiet = (!stored.is_empty()).then(|| Instant::now() + self.s.cfg.store_idle);
-            let Some((b, held)) = self.message(quiet).await? else {
+            let answers = self.answers.clone();
+            let next = tokio::select! {
+                next = self.message(quiet) => next?,
+                // (Nothing is written any more.)
+                _ = answers.closed() => return Err(close(1000, "")),
+            };
+            let Some((b, held)) = next else {
                 if queue.available_permits() < whole as usize {
                     // (Its client waits for an answer.)
                     continue;
@@ -623,6 +630,11 @@ async fn run(s: Arc<Server>, who: Arc<Who>, mut todo: mpsc::Receiver<Todo>, answ
             if answers.send(told).await.is_err() {
                 return;
             }
+        }
+        if stream.as_ref().is_some_and(Stream::moved) {
+            // (Where the next socket goes is for whoever takes it to find out: here is no way to the other node.)
+            let _ = answers.send((close(1012, "the database moved to another node: connect again"), None)).await;
+            return;
         }
         if closed {
             return;

@@ -165,21 +165,26 @@ async fn large_answers_take_turns() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_answer_without_room_costs_only_its_connection() {
     let _turn = TURN.lock().await;
-    let pool = pool(|c| c.answers[1].1 = Share { node: 4 << 20, owner: 4 << 20, database: 4 << 20 });
-    let db = Db::open(&pool, common::database().await, |_| {}).unwrap();
+    let db = open().await;
     let mut beside = db.connect().await.unwrap();
     beside.sequence("CREATE TABLE t(n); BEGIN IMMEDIATE; INSERT INTO t VALUES (1)".into(), BOUNDS).await.unwrap();
-    let some = "SELECT randomblob(1000000)";
-    let (mut holds, mut waits) = (db.connect().await.unwrap(), db.connect().await.unwrap());
-    let held = run(&mut holds, some).await.unwrap();
-    let r = waits.execute(Statement::new(some, vec![]), Bounds { time_ms: 500, ..BOUNDS }).await;
-    assert!(matches!(&r, Err(Error::Lost(why)) if why.contains("no room")), "{r:?}");
+    // Answers that nobody has read yet, until there is no room for another.
+    let (mut held, mut lost) = (vec![], None);
+    while lost.is_none() {
+        assert!(held.len() < 25, "there is room without end");
+        let mut c = db.connect().await.unwrap();
+        match c.execute(Statement::new("SELECT randomblob(1000000)", vec![]), Bounds { time_ms: 1000, ..BOUNDS }).await {
+            Ok(a) => held.push((a, c)),
+            Err(e) => lost = Some(e.to_string()),
+        }
+    }
+    println!("budget: {} answers of 1 MB, then {lost:?}", held.len());
+    assert!(!held.is_empty() && lost.is_some_and(|e| e.contains("no room")));
     run(&mut beside, "COMMIT").await.unwrap();
-    drop((held, holds));
-    assert_eq!(run(&mut db.connect().await.unwrap(), some).await.unwrap().rows.len(), 1);
     // Small ones never needed that room.
     assert_eq!(run(&mut beside, "SELECT * FROM t").await.unwrap().rows.len(), 1);
-    drop((waits, beside));
+    held.clear();
+    assert_eq!(run(&mut beside, "SELECT randomblob(1000000)").await.unwrap().rows.len(), 1);
 }
 
 /// What a worker says a request cost is bounded by what it can have done in its time.
