@@ -8,6 +8,17 @@ VACUUM ANALYZE u;
 -- (Wrong rows, default settings: no key for o.y, the self-join in the item removed.)
 SELECT count(*), sum(o.id * l.v) FROM o LEFT JOIN LATERAL (SELECT o.y v, a.id FROM u a JOIN u b ON a.id = b.id WHERE a.y = o.x - 1) l ON true WHERE o.id < 40;
 EXPLAIN (COSTS OFF) SELECT count(*), sum(o.id * l.v) FROM o LEFT JOIN LATERAL (SELECT o.y v, a.id FROM u a JOIN u b ON a.id = b.id WHERE a.y = o.x - 1) l ON true WHERE o.id < 40;
+-- (Values that are equal and not the same.)
+CREATE TABLE n (id int PRIMARY KEY, x int, y numeric);
+INSERT INTO n SELECT i, i % 7, CASE WHEN i % 2 = 0 THEN 1 ELSE 1.0 END FROM generate_series(1, 300) i;
+VACUUM ANALYZE n;
+SELECT l.v::text, count(*) FROM n LEFT JOIN LATERAL (SELECT n.y v, a.id FROM u a JOIN u b ON a.id = b.id WHERE a.y = n.x - 1) l ON true WHERE n.id < 40 GROUP BY 1 ORDER BY 1;
+CREATE TABLE nu (id int PRIMARY KEY, y numeric);
+INSERT INTO nu SELECT i, i % 4 FROM generate_series(1, 90) i;
+CREATE INDEX ON nu (y);
+VACUUM ANALYZE nu;
+SELECT l.v::text, count(*) FROM n LEFT JOIN LATERAL (SELECT n.y v, a.id FROM nu a WHERE a.y = n.y) l ON true WHERE n.id < 40 GROUP BY 1 ORDER BY 1;
+SELECT l.v::text, count(*) FROM n LEFT JOIN LATERAL (SELECT n.y v, a.id FROM nu a JOIN nu b ON a.id = b.id WHERE a.y = n.y) l ON true WHERE n.id < 40 GROUP BY 1 ORDER BY 1;
 CREATE TABLE mo (id int PRIMARY KEY, x int, y int);
 INSERT INTO mo SELECT i, i % 7, i % 5 FROM generate_series(1, 300) i;
 CREATE TABLE mu (id int PRIMARY KEY, y int);

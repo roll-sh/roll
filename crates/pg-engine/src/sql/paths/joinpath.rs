@@ -8419,6 +8419,25 @@ impl Search<'_, '_, '_> {
                     Some(ps) => ps.iter().map(|e| remap(e, &ll)).collect(),
                     None => passed.iter().map(|e| self.param_ref(e, &ll)).collect(),
                 };
+                // (A Memoize has every value the inner side reads by name as a key: rows cached under fewer would
+                // be another value's. A key that is an expression of it stands for it only where the clause with
+                // that expression is all that reads it: `o.x / 3` doesn't tell apart what a PlaceHolderVar makes
+                // of o.x.)
+                // (And its keys are told apart by their bytes then: what the inner side makes of such a value isn't
+                // known, extract_lateral_vars_from_PHVs. `1` and `1.0` handed on are two values.)
+                let (more_keys, by_bytes): (Vec<Expr>, bool) = match &inner.node {
+                    JNode::Memoize { keys, .. } => {
+                        let phv = self.phv_outside(inner.memoized().set);
+                        let handed = |e: &Expr| phv.iter().any(|x| x.same_as(e));
+                        let covered = |e: &Expr| {
+                            keys.iter().any(|k| k.same_as(e) || !handed(e) && e.columns().iter().all(|g| k.columns().contains(g)))
+                        };
+                        let read: Vec<Expr> = places.iter().map(|&(_, k)| passed[k].clone()).collect();
+                        let by_bytes = read.iter().any(handed);
+                        (read.into_iter().filter(|e| !covered(e)).collect(), by_bytes)
+                    }
+                    _ => (Vec::new(), false),
+                };
                 let kind = match jt {
                     Jt::Inner => JoinKind::Inner,
                     Jt::Left => JoinKind::Left,
@@ -8472,19 +8491,8 @@ impl Search<'_, '_, '_> {
                                 rescan,
                                 ..
                             } => Some(crate::sql::plan::Memo {
-                                // (With every value the inner side reads by name: rows cached under fewer would be
-                                // another value's. A key that is an expression of it stands for it only where the
-                                // clause with that expression is all that reads it: `o.x / 3` doesn't tell apart
-                                // what a PlaceHolderVar makes of o.x.)
-                                keys: keys
-                                    .iter()
-                                    .chain(places.iter().map(|&(_, k)| &passed[k]).filter(|e| {
-                                        let in_phv = self.phv_outside(inner.memoized().set).iter().any(|x| x.same_as(e));
-                                        !keys.iter().any(|k| k.same_as(e) || !in_phv && e.columns().iter().all(|g| k.columns().contains(g)))
-                                    }))
-                                    .map(|e| remap(e, &ll))
-                                    .collect(),
-                                binary: *binary,
+                                keys: keys.iter().chain(&more_keys).map(|e| remap(e, &ll)).collect(),
+                                binary: *binary || by_bytes || !more_keys.is_empty(),
                                 singlerow: *singlerow,
                                 rescan: *rescan,
                                 tlist: Some((0..rl.len()).filter(|&i| self.needed_above(rl[i], inner.set)).collect()),
