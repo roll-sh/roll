@@ -53,8 +53,8 @@ pub trait Database: Send + Sync + 'static {
     fn owner(&self) -> &str {
         self.id()
     }
-    /// The database, woken if it's asleep. What is done with it is counted there ([`Db::open`]'s `meter`). It stays open while a connection of it is held, not while this is.
-    async fn open(&self) -> Result<Arc<Db>, Refused>;
+    /// The database, woken if it's asleep. What is done with it is counted there ([`Db::open`]'s `meter`). It stays open while this or a connection of it is held.
+    async fn open(&self) -> Result<Awake, Refused>;
 }
 
 /// Why a request isn't served: an HTTP status, a code for programs and a sentence for people.

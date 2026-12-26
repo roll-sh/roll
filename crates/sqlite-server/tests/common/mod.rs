@@ -45,10 +45,10 @@ impl Database for One {
         self.id
     }
 
-    async fn open(&self) -> Result<Arc<Db>, Refused> {
+    async fn open(&self) -> Result<Awake, Refused> {
         let mut open = self.open.lock().await;
         if let Some(db) = &*open {
-            return Ok(db.clone());
+            return Ok(db.awake()?);
         }
         let (read, written) = (self.read.clone(), self.written.clone());
         let meter = move |u: sqlite_worker::Used| {
@@ -57,17 +57,19 @@ impl Database for One {
         };
         let db = Db::open_of(&self.pool, Who::new(self.id, self.id), self.store.clone(), meter)?;
         *open = Some(db.clone());
+        let awake = db.awake()?;
         let (slot, it) = (self.open.clone(), db.clone());
         tokio::spawn(async move {
             loop {
                 it.idle(Duration::from_millis(300)).await;
+                let mut open = slot.lock().await;
                 if it.try_close() {
-                    *slot.lock().await = None;
+                    *open = None;
                     return;
                 }
             }
         });
-        Ok(db)
+        Ok(awake)
     }
 }
 

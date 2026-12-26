@@ -3,7 +3,7 @@
 
 use sqlite_server::*;
 use sqlite_worker::store::{Store, StoreConfig};
-use sqlite_worker::{Db, Pool, Program};
+use sqlite_worker::{Awake, Db, Pool, Program};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,8 +15,8 @@ impl Database for One {
         "one"
     }
 
-    async fn open(&self) -> Result<Arc<Db>, Refused> {
-        Ok(self.0.clone())
+    async fn open(&self) -> Result<Awake, Refused> {
+        Ok(self.0.awake()?)
     }
 }
 
