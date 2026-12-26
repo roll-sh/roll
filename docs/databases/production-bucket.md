@@ -35,8 +35,9 @@ databases leaves more, but always $0.027 for each GB rewritten.
 send each object in one request. (Until 2026-12-26 this page said that none of them does.)
 
 An upload nobody ends keeps its parts. No list of objects shows them, garbage collection doesn't see them, and they are
-billed until somebody ends the upload. That is so after a node dies during a merge, and, as long as
-`Objects::upload` doesn't end what it broke off, also when a merge stops because its database moves or closes.
+billed until somebody ends the upload. `Objects::upload` ends its own when it fails, or when a merge is given up because
+its database moves or closes. A node that is killed ends nothing, and a part that was still on its way may arrive after
+the end: the rule is for those.
 
 - *No upload of ours takes a day.* A part of a database is 256 MB, up to 1.6 GB in the largest (100 GB): 200 parts of
   8 MB, four at a time, each of which is stored within 3½ minutes or fails, and so does every read between them. Nor would a
