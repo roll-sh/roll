@@ -222,6 +222,9 @@ impl Tenure for Stay {
     fn ending(&self) -> BoxFuture<'static, ()> {
         Box::pin(std::future::pending())
     }
+    fn holds(&self) -> bool {
+        true
+    }
 }
 
 impl Owner for Slow {

@@ -11,7 +11,7 @@ use crate::error::from_store;
 use crate::exec::eval::{Scope, Stop};
 use crate::exec::{Cx, Run};
 use crate::family::{Family, Member, name_of, parent_of};
-use crate::kept::ENTRY;
+use crate::kept::{ENTRY, Kept};
 use crate::names::{Mode, Name};
 use crate::catalog::ProgramKind;
 use crate::programs::{self, Functions, conditions};
@@ -74,6 +74,9 @@ impl Session {
             },
             S::Insert(_) | S::Update(_) | S::Delete(_) => {
                 self.may_write()?;
+                // What a transaction changes is counted after each statement: one that has too much already
+                // gets no more.
+                self.rest.set(self.rest.bytes() + ENTRY)?;
                 let done = apart(|| self.change(s, params, more)).await?;
                 sink.done(&done).await
             }
@@ -378,16 +381,17 @@ impl Session {
         if self.locked.covers(n) {
             return self.engine.catalog.relation(&n.schema, &n.name).await;
         }
-        if mode == Mode::Write && !self.transaction.names.iter().any(|h| *h.name() == everything()) {
+        if mode == Mode::Write && !self.transaction.has(&everything(), Mode::Write) {
             let writes = self.lock_name(everything(), Mode::Write).await?;
             self.transaction.names.push(writes);
         }
-        let held = self.lock_name(n.clone(), mode).await?;
+        // A transaction of a million statements on one table has one lock on it.
+        let held = if self.transaction.has(n, mode) { None } else { Some(self.lock_name(n.clone(), mode).await?) };
         let found = self.engine.catalog.relation(&n.schema, &n.name).await?;
         if found.is_none() && self.engine.catalog.schema(&n.schema).await?.is_none() {
             return Err(crate::session::unknown_database(&n.schema));
         }
-        self.transaction.names.push(held);
+        self.transaction.names.extend(held);
         Ok(found)
     }
 
@@ -461,7 +465,7 @@ impl Session {
         let mut inner = self.inside(env, false);
         let tx = self.transaction.tx.as_deref().expect("just opened");
         let start = tx.statement();
-        let mut cx = Cx::new(tx, env, &mut self.user_vars, &self.killer, &self.engine.work);
+        let mut cx = Cx::new(tx, env, &mut self.user_vars, &self.killer, &self.engine);
         cx.locks = Some(&mut self.user_locks);
         cx.lock_reads = self.transaction.begun && tx.isolation() == Isolation::Serializable;
         cx.max_recursion = self.vars.number("cte_max_recursion_depth");
@@ -550,7 +554,7 @@ impl Session {
         self.takes_snapshot();
         let mut inner = self.inside(env, false);
         let tx = self.transaction.tx.as_deref().expect("just opened");
-        let mut cx = Cx::new(tx, env, &mut self.user_vars, &self.killer, &self.engine.work);
+        let mut cx = Cx::new(tx, env, &mut self.user_vars, &self.killer, &self.engine);
         cx.locks = Some(&mut self.user_locks);
         cx.naps = matches!(&q.body, ast::QueryBody::Select(s) if s.from.is_empty());
         cx.lock_reads = self.transaction.begun && tx.isolation() == Isolation::Serializable;
@@ -565,7 +569,8 @@ impl Session {
 
     /// What PREPARE answers: how many parameters, and the columns.
     pub(crate) async fn describe(&mut self, text: &[u8]) -> Result<(u32, Vec<Column>)> {
-        let parsed = mysql_parser::parse(text, &self.parser()).map_err(crate::error::from_parser)?;
+        let mut tree = Kept::new(self.engine.room.clone());
+        let parsed = crate::kept::parse(text, &self.parser(), &mut tree).map_err(crate::error::from_parser)?;
         owning(parsed.height, self.described(parsed)).await
     }
 
@@ -660,7 +665,7 @@ impl Session {
         let mut inner = self.inside(env, family.members.values().any(|m| m.has_triggers));
         let tx = self.transaction.tx.as_deref().expect("just opened");
         let start = tx.statement();
-        let mut cx = Cx::new(tx, env, &mut self.user_vars, &self.killer, &self.engine.work);
+        let mut cx = Cx::new(tx, env, &mut self.user_vars, &self.killer, &self.engine);
         cx.locks = Some(&mut self.user_locks);
         cx.max_recursion = max_recursion;
         cx.inner = inner.as_deref_mut();

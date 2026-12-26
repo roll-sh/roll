@@ -127,6 +127,10 @@ impl<S> SkipHeader<S> {
     pub fn new(inner: S) -> Self {
         Self { inner, state: Skip::Head { buf: [0; 16], len: 0 } }
     }
+
+    pub fn get_ref(&self) -> &S {
+        &self.inner
+    }
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for SkipHeader<S> {

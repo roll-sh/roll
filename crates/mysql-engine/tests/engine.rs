@@ -3,7 +3,7 @@
 
 mod support;
 
-use mysql_engine::{Access, Awake, WorkOptions};
+use mysql_engine::{Access, Awake};
 use support::Server;
 
 #[tokio::test]
@@ -281,7 +281,7 @@ async fn locked_tables_and_names_are_waited_for() {
 /// What doesn't fit in memory gives the same rows by way of the disk, and leaves nothing behind.
 #[tokio::test]
 async fn small_memory_changes_no_answer() {
-    let (small, large) = (Server::with(WorkOptions { statement_memory: 32 << 10, ..WorkOptions::default() }).await, Server::start().await);
+    let (small, large) = (Server::with(|o| o.statement_memory = 32 << 10).await, Server::start().await);
     let (mut a, mut b) = (small.connect(Some("test")).await, large.connect(Some("test")).await);
     let rows: Vec<String> = (0..4000).map(|n| format!("({n}, {}, 'text {}')", n * 7919 % 1500, n * 31 % 2003)).collect();
     for c in [&mut a, &mut b] {
@@ -311,7 +311,7 @@ async fn small_memory_changes_no_answer() {
 
 #[tokio::test]
 async fn a_statement_that_needs_too_much_fails_alone() {
-    let s = Server::with(WorkOptions { statement_memory: 32 << 10, statement_most: 300 << 10, statement_disk: 100 << 10, ..WorkOptions::default() }).await;
+    let s = Server::with(|o| (o.statement_memory, o.statement_most, o.statement_disk) = (32 << 10, 300 << 10, 100 << 10)).await;
     let mut c = s.connect(Some("test")).await;
     c.run("SET cte_max_recursion_depth = 100000, group_concat_max_len = 10000000").await;
     let rows = "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 3000)";
@@ -540,7 +540,7 @@ async fn rows_are_locked_by_the_index_that_finds_them() {
 #[tokio::test]
 async fn a_forgotten_transaction_lets_its_database_and_others_go() {
     let forgets = kv_store::StoreOptions { tx_idle: std::time::Duration::from_millis(200), ..Default::default() };
-    let s = Server::on(WorkOptions::default(), forgets).await;
+    let s = Server::on(|_| {}, forgets).await;
     let (mut a, mut b) = (s.connect(Some("test")).await, s.connect(Some("test")).await);
     let nap = async |mut c: support::Client| {
         for _ in 0..100 {

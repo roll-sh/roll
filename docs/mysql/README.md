@@ -109,34 +109,71 @@ it stay until the connection ends (`wait_timeout`, 8 hours). Here the store ends
   for those counts on what they saw, and gets the error.
 - `BEGIN` alone holds nothing: the session sleeps and is still in it when it wakes.
 
+## What a node gives away
+
+The rule and the budgets' three bounds are [the shared design's](../databases/README.md#what-a-node-gives-away). Here
+one budget holds everything that clients make the node keep in memory:
+
+| What | Counted |
+| --- | --- |
+| A command | from its first byte until its statement is over |
+| The statement's tree and plan | while it is parsed, by what each token becomes: it is refused before it is there |
+| What it sorts, groups, joins and keeps | in steps of 256 KB; with 32 MB, or when a quarter of the database's part is left, it goes to disk |
+| Rows on their way to a client that reads slowly, cursors' buffers | until they are sent |
+| Variables, prepared statements, names of locks, savepoints | before they are kept |
+| A transaction's changes in memory (8 MB at most, then disk), temporary tables' definitions, warnings | after each statement |
+
+| Budget | Node | Owner | Database | Where |
+| --- | ---: | ---: | ---: | --- |
+| Memory | 2 GiB | 256 MiB | 192 MiB | `mysql_server::Config::memory` |
+| Sleeping sessions, about 1 KB each | 512 MiB | 64 MiB | 32 MiB | `asleep` |
+| Connections, awake or asleep | 50,000 | 5,000 | 5,000 | `connections` |
+| Disk for cursors | 8 GiB | 1 GiB | 1 GiB | `cursors` |
+| Disk for statements | 64 GiB | 24 GiB | 24 GiB | `mysql_engine::WorkOptions::disk` |
+
+rolld sizes them by the node (`Room` in `rolld/src/databases.rs`): with 4 GB the memory is 237 MB for the node and 96 MB for
+an owner or a database.
+
+- Over a bound the statement gets error 1041 (1114 for disk) and the connection goes on. A command that finds no room
+  while it is still coming in ends its connection after the same error.
+- A part of a long text is copied before it is kept, and a small command that came with a large one too: what is counted
+  is what is held.
+- Without a directory for its files an engine doesn't start (`WorkOptions::dir`).
+
 ## What a statement costs
 
 `cargo run --release -p mysql-server --example bench`, on a shared 4 vCPU cloud machine with the client in the same
-process and object storage in memory (26 December 2026). The machine is noisy: a ping alone was 70 µs in one run and
-240 µs in another, so compare within a run, not between them.
+process and object storage in memory (26 December 2026). The machine is noisy: the same point read had a median of 207 µs
+in one run and 450 µs in the next, so compare within a run, not between them.
 
 | Medians of one run | Through the socket | In the engine alone |
 | --- | --- | --- |
-| `COM_PING` | 70 µs | |
-| `SELECT 1 + 1` | 113 µs | 15 µs |
-| a row by its primary key, of 100,000 | 188 µs (3,400/s) | 38 µs, 3 of them the parser |
-| the same prepared | 193 µs | 39 µs: it is parsed and planned again each time |
-| an insert, one connection | 52 ms (20/s) | |
-| inserts, 64 connections | 52 ms (1,100/s) | |
-| an insert, the log without its gap | 0.5 ms | 0.2 ms |
+| `COM_PING` | 73 µs | |
+| `SELECT 1 + 1` | 162 µs | 13 µs |
+| a row by its primary key, of 100,000 | 207 µs (3,200/s) | 33 µs, 3 of them the parser |
+| the same prepared | 267 µs | 40 µs: it is parsed and planned again each time |
+| the same, 16 connections or sessions at once | 1.3 to 2.2 ms (5,600 to 8,900/s) | 46 µs (51,000/s) |
+| an insert, one connection, the first 60 | 0.5 ms | 0.2 ms |
+| inserts, 64 connections, 60 each | 5 ms (10,400/s) | |
 
 A point read's time goes mostly to the network: the server makes one read and one write per statement. Timed inside the
 server in a slower run (430 to 590 µs a read), the statement took 65 to 70 µs, more than alone because the task has just
-been woken, and the write of its answer 80 to 90 µs; the rest was the kernel and the client. An insert's time is the
-log's: at most one upload every 50 ms, which all connections of the node share. Real object storage adds its own time to
-write an object, which isn't in these numbers.
+been woken, and the write of its answer 80 to 90 µs; the rest was the kernel and the client. With 16 connections the
+clients take part of the same four processors.
+
+An insert's time is the log's: a node that was quiet has uploads to spare, which these few used. Afterwards there is
+one upload every 50 ms on average, which all connections of the node share: 52 ms for an insert, measured before the
+log could save uploads up. Real object storage adds its own time to write an object, which isn't in these numbers.
+
+Counting memory, the lease and the account's part of the node costs a point read nothing that shows here: 38 µs in the
+engine before, 33 to 38 after.
 
 ### Why a prepared statement is planned each time
 
 It is parsed, bound and planned again with every run's values, which are constants to the planner. Of a prepared
 read by primary key about 36% of the engine's 38 µs is running it, 26% binding and planning, 12% parsing (a sampling
 profile of a release build, 465 samples, so roughly). Keeping the plan would save a third of the engine's time at most,
-and about 7% of the 190 µs a client waits.
+and about 7% of what a client waited in the same run (190 µs).
 
 A kept plan has to be right for other values too, and a constant means something in many places here: a date in a
 string, `LIKE`, a list of `IN`, `LIMIT`, a JSON path. Each would be a way to a wrong answer. It would also be memory

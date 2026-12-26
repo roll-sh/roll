@@ -5,6 +5,7 @@
 //! (`roll_edge::splice`): it says who is logged in, so it must never be read from anywhere else.
 
 use crate::engine::Settings;
+use budget::Who;
 use bytes::{Bytes, BytesMut};
 use mysql_proto::value::ParamType;
 use mysql_proto::wire::{put_lenenc, put_lenenc_bytes};
@@ -13,7 +14,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-const VERSION: u8 = 2;
+const VERSION: u8 = 3;
 /// A command of the largest `max_allowed_packet` (1 GB) isn't worth moving: such a connection
 /// closes instead.
 const MAX: usize = 96 << 20;
@@ -22,6 +23,8 @@ const MAX: usize = 96 << 20;
 pub struct Resume {
     pub(crate) id: u32,
     pub(crate) db: String,
+    /// Who pays for it, as the account said.
+    pub(crate) who: Option<Who>,
     pub(crate) user: String,
     pub(crate) peer: SocketAddr,
     /// The version and the cipher suite.
@@ -67,7 +70,11 @@ impl Resume {
         for s in [&self.db, &self.user, &self.peer.to_string()] {
             put_lenenc_bytes(&mut o, s.as_bytes());
         }
-        o.push(self.tls.is_some() as u8 | (self.read_only as u8) << 1);
+        o.push(self.tls.is_some() as u8 | (self.read_only as u8) << 1 | (self.who.is_some() as u8) << 2);
+        if let Some(who) = &self.who {
+            put_lenenc_bytes(&mut o, who.owner.as_bytes());
+            o.push(who.percent);
+        }
         for s in self.tls.iter().flat_map(|(version, cipher)| [version, cipher]) {
             put_lenenc_bytes(&mut o, s.as_bytes());
         }
@@ -119,6 +126,7 @@ impl Resume {
         let (db, user) = (text(&mut c)?, text(&mut c)?);
         let peer = text(&mut c)?.parse().map_err(|_| Malformed)?;
         let flags = c.u8()?;
+        let who = if flags & 4 != 0 { Some(Who::new(&text(&mut c)?, &db).with_percent(c.u8()?)) } else { None };
         let tls = if flags & 1 != 0 { Some((text(&mut c)?, text(&mut c)?)) } else { None };
         let stamp = c.array()?;
         let (max_connections, capabilities) = (c.u32()?, c.u32()?);
@@ -153,7 +161,7 @@ impl Resume {
         };
         let command = Bytes::copy_from_slice(c.lenenc_bytes()?);
         let (plain, raw) = (BytesMut::from(c.lenenc_bytes()?), BytesMut::from(c.lenenc_bytes()?));
-        Ok(Resume { id, db, user, peer, tls, stamp, read_only: flags & 2 != 0, max_connections, capabilities, zstd_level, session, command, seq, frames, plain, raw })
+        Ok(Resume { id, db, who, user, peer, tls, stamp, read_only: flags & 2 != 0, max_connections, capabilities, zstd_level, session, command, seq, frames, plain, raw })
     }
 
     /// The first thing on a stream to the owner; the client's bytes follow.
@@ -192,6 +200,7 @@ mod tests {
         let new = Resume {
             id: 7,
             db: "my-1".into(),
+            who: Some(Who::new("org", "my-1").with_percent(25)),
             user: "app".into(),
             peer: "[::1]:5000".parse().unwrap(),
             tls: Some(("TLSv1.3".into(), "TLS_AES_128_GCM_SHA256".into())),
@@ -209,7 +218,7 @@ mod tests {
         };
         let settings = Settings { wait_timeout: Duration::from_secs(28800), net_write_timeout: Duration::from_secs(60), max_allowed_packet: 64 << 20, status: 2 };
         let types = vec![ParamType { kind: 8, unsigned: true }, ParamType { kind: 253, unsigned: false }];
-        let asleep = Resume { read_only: true, tls: None, session: Rest::Asleep { state: vec![9; 300], settings, statements: vec![(1, 2, types), (5, 0, vec![])], forgotten: vec![3, 4] }, command: Bytes::from_static(b"\x03select 1"), ..new.clone() };
+        let asleep = Resume { read_only: true, who: None, tls: None, session: Rest::Asleep { state: vec![9; 300], settings, statements: vec![(1, 2, types), (5, 0, vec![])], forgotten: vec![3, 4] }, command: Bytes::from_static(b"\x03select 1"), ..new.clone() };
         for r in [new, asleep] {
             let mut wire = Vec::new();
             r.send(&mut wire).await.unwrap();
