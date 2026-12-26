@@ -5,6 +5,7 @@
 
 use super::query::InnerHitsDef;
 use super::{ShardResult, Target};
+use crate::breaker::{AnswerMemory, hit_bytes};
 use crate::engine::fields::{NESTED_PATH_FIELD, FieldTable};
 use crate::error::{EsError, EsResult};
 use crate::json::{Map, Number, Value};
@@ -30,7 +31,7 @@ fn path_of(seg: &search_index::SegmentContext, d: u32, path: &str) -> bool {
 /// the root source as the request fetched it, before its includes filter it, so an inner hit's
 /// own `exclude_vectors` changes nothing.
 #[allow(clippy::too_many_arguments)]
-pub fn render(qctx: &super::query::QueryCtx, t: &Target, r: &ShardResult, parent: u32, parent_id: &str, source: Option<&Value>, vectors: Option<&[String]>, total_as_int: bool) -> EsResult<Value> {
+pub fn render(qctx: &super::query::QueryCtx, t: &Target, r: &ShardResult, parent: u32, parent_id: &str, source: Option<&Value>, vectors: Option<&[String]>, total_as_int: bool, memory: &AnswerMemory) -> EsResult<Value> {
     // Nested hits' sources are cut out of their root's: under field level security, of the
     // fields the reader may see, and without the vectors the root leaves out.
     let mut visible = match (source, &qctx.table.source_filter) {
@@ -52,12 +53,13 @@ pub fn render(qctx: &super::query::QueryCtx, t: &Target, r: &ShardResult, parent
     let mut out = Map::new();
     for def in &r.inner_hits {
         let mut h = match &def.join {
-            Some(j) => super::join::inner_hits(qctx, t, r, parent, def, j)?,
-            None => nested_hits(qctx, t, &r.searcher, parent, parent_id, def, source, None, total_as_int)?,
+            Some(j) => super::join::inner_hits(qctx, t, r, parent, def, j, memory)?,
+            None => nested_hits(qctx, t, &r.searcher, parent, parent_id, def, source, None, total_as_int, memory)?,
         };
         if total_as_int {
             total_to_int(&mut h);
         }
+        memory.count(def.name.len() as i64)?;
         out.insert(def.name.clone(), obj! { "hits" => h });
     }
     // `SearchHit.innerHits` is a `HashMap` filled by name.
@@ -88,6 +90,7 @@ fn nested_hits(
     source: Option<&Value>,
     scope: Option<u32>,
     total_as_int: bool,
+    memory: &AnswerMemory,
 ) -> EsResult<Value> {
     let table: &FieldTable = qctx.table;
     let ie = crate::engine::convert::index_error;
@@ -265,13 +268,15 @@ fn nested_hits(
         if let Some(vals) = sort_values.get_mut(i) {
             h.insert("sort".into(), Value::Arr(std::mem::take(vals)));
         }
+        memory.count(hit_bytes(&h))?;
         if !def.children.is_empty() {
             let mut inner = Map::new();
             for c in &def.children {
-                let mut ch = nested_hits(qctx, t, searcher, parent, &parent_id, c, source, Some(*d), total_as_int)?;
+                let mut ch = nested_hits(qctx, t, searcher, parent, &parent_id, c, source, Some(*d), total_as_int, memory)?;
                 if total_as_int {
                     total_to_int(&mut ch);
                 }
+                memory.count(c.name.len() as i64)?;
                 inner.insert(c.name.clone(), obj! { "hits" => ch });
             }
             h.insert("inner_hits".into(), Value::Obj(crate::json::java_hash_map(inner, 16)));

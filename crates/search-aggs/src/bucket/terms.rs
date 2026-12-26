@@ -458,6 +458,16 @@ enum Assign {
     Hash(OrdMap),
 }
 
+impl Assign {
+    fn ram_bytes(&self) -> usize {
+        match self {
+            Assign::Direct => 0,
+            Assign::Dense(map, inv) => map.capacity() * 4 + inv.capacity() * 8,
+            Assign::Hash(m) => m.ram_bytes(),
+        }
+    }
+}
+
 struct OrdsState {
     gords: Option<Arc<GlobalOrdinals>>,
     field: u32,
@@ -671,7 +681,10 @@ impl TermsAgg {
                             Assign::Dense(map, inv) => dense_ord(map, inv, gord),
                             Assign::Hash(m) => m.add(owning, gord).0,
                         };
-                        grow(&mut self.counts, ord, 0);
+                        if self.counts.len() <= ord as usize {
+                            grow(&mut self.counts, ord, 0);
+                            self.tracker.ensure(self.counts.len() * 8 + st.assign.ram_bytes())?;
+                        }
                     }
                 }
             }
@@ -693,7 +706,10 @@ impl TermsAgg {
                                 continue;
                             }
                             let (o, _) = st.ords.add(owning, v);
-                            grow(&mut self.counts, o, 0);
+                            if self.counts.len() <= o as usize {
+                                grow(&mut self.counts, o, 0);
+                                self.tracker.ensure(self.counts.len() * 8 + st.ords.ram_bytes())?;
+                            }
                         }
                     }
                 }
@@ -717,7 +733,10 @@ impl TermsAgg {
                                     continue;
                                 }
                                 let (o, _) = st.ords.add(owning, k as u64);
-                                grow(&mut self.counts, o, 0);
+                                if self.counts.len() <= o as usize {
+                                    grow(&mut self.counts, o, 0);
+                                    self.tracker.ensure(self.counts.len() * 8 + st.ords.ram_bytes())?;
+                                }
                             }
                         } else {
                             let vals = r.longs(doc, f32::NAN)?;
@@ -726,7 +745,10 @@ impl TermsAgg {
                                     continue;
                                 }
                                 let (o, _) = st.ords.add(owning, v as u64);
-                                grow(&mut self.counts, o, 0);
+                                if self.counts.len() <= o as usize {
+                                    grow(&mut self.counts, o, 0);
+                                    self.tracker.ensure(self.counts.len() * 8 + st.ords.ram_bytes())?;
+                                }
                             }
                         }
                     }
@@ -997,6 +1019,7 @@ impl Aggregator for TermsAgg {
             let mut buckets = Vec::with_capacity(keep.len());
             for c in &keep {
                 let key = self.key_of(c, &mut buf);
+                self.subs.hold(1, key.ram_bytes())?;
                 buckets.push(TermsBucket { key, doc_count: c.count, doc_count_error: 0, aggs: sub_aggs.next().unwrap_or_default() });
             }
             let reduce_order = if key_order {
@@ -1093,6 +1116,7 @@ impl TermsAgg {
                         }
                     }
                 }
+                self.tracker.ensure(self.counts.len() * 8 + st.assign.ram_bytes())?;
             }
             Mode::Bytes(st) => {
                 let Some(r) = st.reader.as_mut() else { return Ok(()) };
@@ -1269,6 +1293,15 @@ impl<'de> serde::Deserialize<'de> for TermKey {
 }
 
 impl TermKey {
+    /// What the key holds outside its own slot.
+    fn ram_bytes(&self) -> usize {
+        match self {
+            TermKey::Bytes(b) => b.len(),
+            TermKey::Multi(m) => m.iter().map(|k| std::mem::size_of::<TermKey>() + k.ram_bytes()).sum(),
+            TermKey::Long(_) | TermKey::Double(_) => 0,
+        }
+    }
+
     /// Key order (`_key asc`).
     pub fn cmp_key(&self, o: &TermKey) -> Ordering {
         match (self, o) {
@@ -1834,13 +1867,11 @@ impl Internal for Terms {
                 grouped.into_iter().filter(|g| g.iter().map(|b| b.doc_count).sum::<u64>() >= cfg.min_doc_count).collect();
             let needs_aggs = cfg.order.has_agg_order();
             if needs_aggs {
-                // Comparisons need reduced sub-aggregations: reduce every candidate without
-                // counting, then count the kept ones (Elasticsearch releases the others).
-                let unlimited = crate::internal::ReduceOptions { max_buckets: usize::MAX, ..ctx.opts.clone() };
-                let mut scratch = ReduceCtx::new(&unlimited);
+                // Comparisons need reduced sub-aggregations: reduce every candidate on its own
+                // count, then count the kept ones (Elasticsearch releases the others).
                 let mut reduced = Vec::with_capacity(candidates.len());
                 for g in candidates {
-                    reduced.push(reduce_group(g, &mut scratch)?);
+                    reduced.push(ctx.candidate(|ctx| reduce_group(g, ctx))?);
                 }
                 let aggs_refs: Vec<&Aggs> = reduced.iter().map(|b| &b.aggs).collect();
                 let sorter = ReduceSorter::new(&cfg.order, &aggs_refs)?;
@@ -1947,7 +1978,7 @@ impl Internal for Terms {
     }
 
     fn ram_bytes(&self) -> usize {
-        self.buckets.iter().map(|b| 64 + b.aggs.ram_bytes()).sum::<usize>() + 128
+        self.buckets.iter().map(|b| 64 + b.key.ram_bytes() + b.aggs.ram_bytes()).sum::<usize>() + self.formats.len() * std::mem::size_of::<DocValueFormat>() + 128
     }
 }
 

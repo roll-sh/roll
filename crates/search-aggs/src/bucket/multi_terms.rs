@@ -505,6 +505,7 @@ impl Aggregator for MultiTermsAgg {
         let mut sub_aggs = self.subs.build(&all)?.into_iter();
         let mut out = Vec::with_capacity(owning.len());
         for (keep, other) in selected {
+            self.subs.hold(keep.len(), self.sources.len() * std::mem::size_of::<TermKey>())?;
             let mut buckets: Vec<TermsBucket> = keep
                 .iter()
                 .map(|&o| TermsBucket {
@@ -528,6 +529,10 @@ impl Aggregator for MultiTermsAgg {
             t.reduce_order = self.cfg.order.clone();
         }
         v
+    }
+
+    fn result_bytes(&self) -> usize {
+        self.formats.len() * std::mem::size_of::<DocValueFormat>()
     }
 
     fn needs_scores(&self) -> bool {

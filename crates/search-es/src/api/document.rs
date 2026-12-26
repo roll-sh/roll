@@ -977,6 +977,7 @@ pub fn mget(ctx: &Ctx) -> EsResult<Reply> {
         Vec::new()
     };
     let mut docs = Vec::with_capacity(items.len());
+    let memory = crate::breaker::AnswerMemory::new(ctx.cluster.breakers.request(ctx.cluster, &ctx.state()), "<mget_response>");
     for (n, (index, id, a)) in items.iter().enumerate() {
         let index = index.as_deref().unwrap_or_default();
         let id = id.as_deref().unwrap_or_default().to_string();
@@ -993,13 +994,22 @@ pub fn mget(ctx: &Ctx) -> EsResult<Reply> {
                 return Err(e);
             }
             let got = get_one(ctx, &idx, id, &reader_args(ctx, &idx, a))?;
-            render_get(ctx, &idx.name, id, got.as_ref(), a)
+            // The stored source before it's copied out, then the document as built.
+            let stored = got.as_ref().and_then(|g| crate::fetch::source_bytes(&g.doc.fields)).map_or(0, |s| s.len() as i64);
+            memory.count(stored)?;
+            let doc = render_get(ctx, &idx.name, id, got.as_ref(), a)?;
+            memory.count(crate::breaker::json_bytes(&doc) as i64 - stored)?;
+            Ok(doc)
         });
+        if let Some(e) = memory.refusal() {
+            return Err(e);
+        }
         match r {
             Ok(v) => docs.push(v),
             Err(e) => docs.push(obj! { "_index" => shown, "_id" => id.as_str(), "error" => crate::opensearch::item_error(ctx, &e, true) }),
         }
     }
+    ctx.hold(memory.into_reservation());
     Reply::ok(obj! { "docs" => Value::Arr(docs) })
 }
 

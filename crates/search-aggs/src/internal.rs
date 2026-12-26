@@ -40,7 +40,8 @@ pub use crate::pipeline::values::{BucketMetricValue, Derivative, ExtendedStatsBu
 /// One named aggregation result.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Agg {
-    pub name: String,
+    /// Shared by every bucket's result of the aggregation.
+    pub name: Arc<str>,
     pub meta: Option<Arc<Json>>,
     pub value: AggValue,
 }
@@ -74,16 +75,23 @@ impl Aggs {
     }
 
     pub fn get(&self, name: &str) -> Option<&Agg> {
-        self.list.iter().find(|a| a.name == name)
+        self.list.iter().find(|a| &*a.name == name)
     }
 
     pub fn get_mut(&mut self, name: &str) -> Option<&mut Agg> {
-        self.list.iter_mut().find(|a| a.name == name)
+        self.list.iter_mut().find(|a| &*a.name == name)
     }
 
     /// Approximate heap bytes (memory accounting of reduce buffers).
     pub fn ram_bytes(&self) -> usize {
         self.list.iter().map(|a| 64 + a.name.len() + a.value.ram_bytes()).sum()
+    }
+
+    /// Charges `budget` with what these results hold (a shard's, until the reduce charges them).
+    pub fn held(&self, budget: Option<Arc<crate::memory::MemoryBudget>>) -> Result<crate::memory::MemTracker> {
+        let mut held = crate::memory::MemTracker::with_label(budget, crate::memory::REDUCE_LABEL);
+        held.ensure_large(self.ram_bytes())?;
+        Ok(held)
     }
 
     /// Calls `f` on every `top_hits` result of the tree, buckets' sub-aggregations included.
@@ -107,6 +115,10 @@ impl Aggs {
 
 /// `search.max_buckets`' default.
 pub const DEFAULT_MAX_BUCKETS: usize = 65536;
+
+/// What an empty bucket of a histogram takes while it's filled in: the bucket and its key in the
+/// list of them.
+pub const EMPTY_BUCKET_BYTES: usize = 56;
 
 /// Options of a reduce.
 #[derive(Clone)]
@@ -139,16 +151,42 @@ impl std::fmt::Debug for ReduceOptions {
 pub struct ReduceCtx<'a> {
     pub opts: &'a ReduceOptions,
     buckets: usize,
+    /// What the reduce makes beside its input ([`ReduceCtx::hold`]).
+    made: usize,
+    held: crate::memory::MemTracker,
 }
 
 impl<'a> ReduceCtx<'a> {
     pub fn new(opts: &'a ReduceOptions) -> ReduceCtx<'a> {
-        ReduceCtx { opts, buckets: 0 }
+        ReduceCtx { opts, buckets: 0, made: 0, held: crate::memory::MemTracker::with_label(opts.budget.clone(), crate::memory::REDUCE_LABEL) }
+    }
+
+    /// Charges `bytes` the reduce is about to make: the empty buckets it fills in and their
+    /// sub-aggregations, which no shard sent.
+    pub fn hold(&mut self, bytes: usize) -> Result<()> {
+        self.made = self.made.saturating_add(bytes);
+        self.held.ensure_large(self.made)
     }
 
     #[inline]
     pub fn is_final(&self) -> bool {
         self.opts.final_reduce
+    }
+
+    /// Reduces a candidate that may be dropped: its buckets are held to the limit by themselves,
+    /// and only counted once it's kept. What it makes stays charged.
+    pub fn candidate<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let counted = std::mem::take(&mut self.buckets);
+        let r = f(self);
+        self.buckets = counted;
+        r
+    }
+
+    /// Counts and charges `n` empty buckets before a histogram fills them in, without their
+    /// sub-aggregations.
+    pub fn fill_buckets(&mut self, n: usize) -> Result<()> {
+        self.consume_buckets(n)?;
+        self.hold(n.saturating_mul(EMPTY_BUCKET_BYTES))
     }
 
     /// `consumeBucketsAndMaybeBreak(n)`: counts buckets of the final reduce against
@@ -236,10 +274,29 @@ pub trait MultiBuckets {
     }
 }
 
+/// Counts bytes as they're rendered; its error ends the rendering.
+pub type RenderCount<'a> = &'a dyn Fn(usize) -> Result<()>;
+
 /// Rendering options.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct RenderCtx {
+#[derive(Default)]
+pub struct RenderCtx<'a> {
     pub typed_keys: bool,
+    /// Told what each bucket and each metric rendered holds.
+    count: Option<RenderCount<'a>>,
+    /// What `count` refused with: nothing more is kept from then on.
+    refused: std::cell::RefCell<Option<AggError>>,
+}
+
+impl RenderCtx<'_> {
+    /// Counts `bytes` just rendered; `false` once refused.
+    fn keeps(&self, bytes: usize) -> bool {
+        let Some(count) = self.count else { return true };
+        let mut refused = self.refused.borrow_mut();
+        if refused.is_none() {
+            *refused = count(bytes).err();
+        }
+        refused.is_none()
+    }
 }
 
 macro_rules! agg_values {
@@ -498,7 +555,7 @@ pub fn reduce_type_mismatch(name: &str) -> AggError {
 }
 
 /// The results of one aggregation name across several lists (name, meta, values).
-type Group = (String, Option<Arc<Json>>, Vec<AggValue>);
+type Group = (Arc<str>, Option<Arc<Json>>, Vec<AggValue>);
 
 impl Aggs {
     /// `InternalAggregations.reduce(List)`: a single result keeps its order (only aggregations
@@ -530,7 +587,7 @@ impl Aggs {
         let Some(first) = lists.first() else { return Ok(Aggs::default()) };
         let initial = first.list.len();
         let mut groups: Vec<Group> = Vec::with_capacity(initial);
-        let mut index: hashbrown::HashMap<String, usize> = hashbrown::HashMap::with_capacity(initial);
+        let mut index: hashbrown::HashMap<Arc<str>, usize> = hashbrown::HashMap::with_capacity(initial);
         let mut calls = Vec::with_capacity(initial * lists.len());
         for aggs in lists {
             for a in aggs.list {
@@ -547,7 +604,7 @@ impl Aggs {
                 }
             }
         }
-        let names: Vec<&str> = groups.iter().map(|g| g.0.as_str()).collect();
+        let names: Vec<&str> = groups.iter().map(|g| &*g.0).collect();
         let order = java_hash_map_order(&names, &calls, initial);
         let mut slots: Vec<Option<Group>> = groups.into_iter().map(Some).collect();
         let mut out = Vec::with_capacity(slots.len());
@@ -566,7 +623,7 @@ impl Aggs {
     /// numeric metrics) reduce to themselves.
     fn reduce_opensearch(lists: Vec<Aggs>, ctx: &mut ReduceCtx<'_>) -> Result<Aggs> {
         let mut groups: Vec<Group> = Vec::new();
-        let mut index: hashbrown::HashMap<String, usize> = hashbrown::HashMap::new();
+        let mut index: hashbrown::HashMap<Arc<str>, usize> = hashbrown::HashMap::new();
         let mut calls = Vec::new();
         for aggs in lists {
             for a in aggs.list {
@@ -583,7 +640,7 @@ impl Aggs {
                 }
             }
         }
-        let names: Vec<&str> = groups.iter().map(|g| g.0.as_str()).collect();
+        let names: Vec<&str> = groups.iter().map(|g| &*g.0).collect();
         let order = java_default_hash_map_order(&names, &calls);
         let mut slots: Vec<Option<Group>> = groups.into_iter().map(Some).collect();
         let mut out = Vec::with_capacity(slots.len());
@@ -611,7 +668,7 @@ impl Aggs {
 
     /// [`opensearch_shard_order`](Self::opensearch_shard_order) of one level and the levels below.
     fn hash_order_levels(&mut self) {
-        let names: Vec<&str> = self.list.iter().map(|a| a.name.as_str()).collect();
+        let names: Vec<&str> = self.list.iter().map(|a| &*a.name).collect();
         let calls: Vec<usize> = (0..names.len()).collect();
         let order = java_default_hash_map_order(&names, &calls);
         let mut slots: Vec<Option<Agg>> = std::mem::take(&mut self.list).into_iter().map(Some).collect();
@@ -627,19 +684,39 @@ impl Aggs {
         }
     }
 
-    /// Renders `{name: {...}, ...}` into `out` (an object).
+    /// Renders `{name: {...}, ...}` into `out` (an object: a bucket with its own fields).
     pub fn render_into(&self, out: &mut Json, rc: &RenderCtx) {
+        let mut keeps = rc.keeps(out.heap_bytes());
         for a in &self.list {
-            let key = if rc.typed_keys { format!("{}#{}", a.value.type_name(), a.name) } else { a.name.clone() };
+            keeps = keeps && rc.keeps(a.name.len());
+            if !keeps {
+                break;
+            }
+            let key = if rc.typed_keys { format!("{}#{}", a.value.type_name(), a.name) } else { a.name.to_string() };
             out.push(key, a.render(rc));
+        }
+        if !keeps {
+            *out = Json::Null;
         }
     }
 
     /// The `aggregations` object.
     pub fn to_json(&self, typed_keys: bool) -> Json {
         let mut o = Json::obj();
-        self.render_into(&mut o, &RenderCtx { typed_keys });
+        self.render_into(&mut o, &RenderCtx { typed_keys, ..Default::default() });
         o
+    }
+
+    /// [`to_json`](Self::to_json) telling `count` the bytes it renders, a bucket or a metric at
+    /// a time; an error from it ends the rendering.
+    pub fn to_json_counted(&self, typed_keys: bool, count: RenderCount<'_>) -> Result<Json> {
+        let rc = RenderCtx { typed_keys, count: Some(count), ..Default::default() };
+        let mut o = Json::obj();
+        self.render_into(&mut o, &rc);
+        match rc.refused.into_inner() {
+            Some(e) => Err(e),
+            None => Ok(o),
+        }
     }
 
     /// `InternalAggregations.getProperty(path)`.
@@ -655,9 +732,16 @@ impl Agg {
     pub fn render(&self, rc: &RenderCtx) -> Json {
         let mut o = Json::obj();
         if let Some(m) = &self.meta {
+            if !rc.keeps(m.heap_bytes()) {
+                return Json::Null;
+            }
             o.push("meta", (**m).clone());
         }
         self.value.render_body(&mut o, rc);
+        // Buckets count themselves as they're rendered.
+        if self.value.multi().is_none() && self.value.single_aggs().is_none() && !rc.keeps(o.heap_bytes()) {
+            return Json::Null;
+        }
         o
     }
 }

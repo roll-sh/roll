@@ -217,6 +217,16 @@ impl Internal for TopMetrics {
             Some(MetricVal::Bytes(b)) => Prop::Value(Json::Str(String::from_utf8_lossy(b).into_owned())),
         })
     }
+    fn ram_bytes(&self) -> usize {
+        let value = |v: &Option<MetricVal>| std::mem::size_of::<Option<MetricVal>>() + if let Some(MetricVal::Bytes(b)) = v { b.len() } else { 0 };
+        let top: usize = self.top.iter().map(|t| 64 + t.metrics.iter().map(value).sum::<usize>()).sum();
+        64 + self.names.iter().map(|n| metric_bytes(n)).sum::<usize>() + top
+    }
+}
+
+/// What one metric's name and format hold in every result.
+fn metric_bytes(name: &str) -> usize {
+    name.len() + std::mem::size_of::<String>() + std::mem::size_of::<DocValueFormat>()
 }
 
 impl TopMetrics {
@@ -413,13 +423,14 @@ impl Aggregator for TopMetricsAgg {
 
     fn collect(&mut self, b: Batch<'_>) -> Result<()> {
         let size = self.size;
+        let each = 32 + size * (64 + self.metrics.len() * std::mem::size_of::<Option<MetricVal>>());
         for i in 0..b.len() {
             let (doc, score) = (b.docs[i], b.score(i));
             let key = self.seg_sort.as_mut().expect("segment").key(&self.sort, doc, score);
             let ord = b.ords[i] as usize;
             if self.buckets.len() <= ord {
                 self.buckets.resize_with(ord + 1, || None);
-                self.tracker.ensure(self.buckets.len() * (32 + size * 64))?;
+                self.tracker.ensure(self.buckets.len() * each)?;
             }
             let bucket = self.buckets[ord].get_or_insert_with(|| BucketSlots { slots: vec![None; size], next: size - 1, heap: false });
             if bucket.heap {
@@ -475,6 +486,10 @@ impl Aggregator for TopMetricsAgg {
             t.reverse = false;
         }
         v
+    }
+
+    fn result_bytes(&self) -> usize {
+        self.metrics.iter().map(|m| metric_bytes(&m.name)).sum()
     }
 
     fn needs_scores(&self) -> bool {

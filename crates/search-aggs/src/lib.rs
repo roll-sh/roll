@@ -123,7 +123,7 @@ pub fn reduce(parts: Vec<Aggs>, req: &AggRequest, opts: &ReduceOptions) -> Resul
     let _reservation = match &opts.budget {
         Some(budget) => {
             let input: usize = parts.iter().map(Aggs::ram_bytes).sum();
-            let mut tracker = memory::MemTracker::with_label(Some(budget.clone()), "<reduce_aggs>");
+            let mut tracker = memory::MemTracker::with_label(Some(budget.clone()), memory::REDUCE_LABEL);
             tracker.ensure(input + input / 2)?;
             Some(tracker)
         }

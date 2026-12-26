@@ -514,15 +514,18 @@ pub fn date_factory() -> search_aggs::wire::DateFactory {
     })
 }
 
-/// The final reduce, rendered.
-pub fn reduce(cluster: &Cluster, st: &ClusterState, req: &AggRequest, parts: Vec<search_aggs::Aggs>, typed_keys: bool, browser: Option<crate::xpack::security::browser::Policy>) -> EsResult<Value> {
+/// The final reduce, rendered: what it renders counts in `memory`.
+pub fn reduce(cluster: &Cluster, st: &ClusterState, req: &AggRequest, parts: Vec<search_aggs::Aggs>, typed_keys: bool, browser: Option<crate::xpack::security::browser::Policy>, memory: &crate::breaker::AnswerMemory) -> EsResult<Value> {
     let max_buckets = st.metadata.cluster_setting("search.max_buckets").and_then(|v| v.parse::<usize>().ok()).unwrap_or(65536);
     // A browser key's `max_buckets` under the cluster's, and no painless in its pipelines.
     let max_buckets = browser.as_ref().map_or(max_buckets, |p| p.max_buckets.min(max_buckets));
     let host: Arc<dyn search_aggs::ScriptHost> = Arc::new(super::agg_scripts::Host::new(cluster, None, 0, String::new()).denying(browser.is_some_and(|p| !p.allow_scripts)));
     let opts = search_aggs::ReduceOptions { final_reduce: true, max_buckets, scripts: Some(host), budget: Some(cluster.breakers.request(cluster, st)), ..Default::default() };
     let out = search_aggs::reduce(parts, req, &opts).map_err(|e| reduce_failure(agg_error(e)))?;
-    Ok(from_json(&out.to_json(typed_keys)))
+    // Twice: as it's rendered here, then as the answer's own tree.
+    let count = |bytes: usize| memory.count(2 * bytes as i64).map_err(es_to_agg_error);
+    let rendered = out.to_json_counted(typed_keys, &count).map_err(|e| reduce_failure(agg_error(e)))?;
+    Ok(from_json(&rendered))
 }
 
 /// A failure of the final reduce. Elasticsearch reduces at the start of the fetch phase, on

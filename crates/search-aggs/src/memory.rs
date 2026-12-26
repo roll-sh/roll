@@ -266,6 +266,9 @@ pub fn byte_size(bytes: u64) -> String {
     if fraction == b'0' { format!("{}{exp}{suffix}", &p[..dot]) } else { format!("{}{}{exp}{suffix}", &p[..=dot], fraction as char) }
 }
 
+/// What a reduce, and the shard results waiting for it, are charged as.
+pub const REDUCE_LABEL: &str = "<reduce_aggs>";
+
 /// One aggregator's reservation in a budget (released on drop).
 #[derive(Debug, Default)]
 pub struct MemTracker {
@@ -298,6 +301,22 @@ impl MemTracker {
             self.reserved = want;
         } else {
             self.reserved = total;
+        }
+        Ok(())
+    }
+
+    /// [`ensure`](Self::ensure) from a MiB on: less is never charged. A total no memory holds is
+    /// capped, so that the budget's sums can't wrap.
+    pub fn ensure_large(&mut self, total: usize) -> Result<()> {
+        if total < 1 << 20 { Ok(()) } else { self.ensure(total.min(1 << 50)) }
+    }
+
+    /// Fails when the budget has no room for `bytes` more, and reserves nothing.
+    pub fn room(&self, bytes: usize) -> Result<()> {
+        if let Some(b) = &self.budget {
+            let bytes = bytes.min(1 << 50) as u64;
+            b.reserve(bytes, &self.label)?;
+            b.release(bytes);
         }
         Ok(())
     }

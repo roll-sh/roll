@@ -129,6 +129,9 @@ pub struct BucketMetricValue {
 }
 
 impl Internal for BucketMetricValue {
+    fn ram_bytes(&self) -> usize {
+        64 + self.keys.iter().map(|k| std::mem::size_of::<String>() + k.len()).sum::<usize>()
+    }
     fn type_name(&self) -> &'static str {
         "bucket_metric_value"
     }
@@ -234,6 +237,9 @@ impl PercentilesBucket {
 }
 
 impl Internal for PercentilesBucket {
+    fn ram_bytes(&self) -> usize {
+        64 + (self.percents.len() + self.values.len()) * std::mem::size_of::<f64>() + self.name.len()
+    }
     fn type_name(&self) -> &'static str {
         "percentiles_bucket"
     }

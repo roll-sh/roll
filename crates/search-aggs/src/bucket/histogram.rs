@@ -1329,6 +1329,9 @@ impl Aggregator for HistoAgg {
                 v
             })
             .collect();
+        if matches!(&self.out, Out::Numeric { empty: Some(_), .. } | Out::Date { empty: Some(_), .. }) {
+            self.subs.hold_empty(owning.len())?;
+        }
         let mut out = Vec::with_capacity(owning.len());
         for ords in per {
             match &self.out {
@@ -1379,6 +1382,10 @@ impl Aggregator for HistoAgg {
                 empty_aggs: if empty.is_some() { Some(self.subs.build_empty()) } else { None },
             })),
         }
+    }
+
+    fn empty_bytes(&self) -> usize {
+        self.subs.empty_bytes().saturating_add(128)
     }
 
     fn needs_scores(&self) -> bool {
@@ -1461,23 +1468,24 @@ impl Histogram {
             count += 1;
             pending += 1;
             if pending >= REPORT_EMPTY_EVERY {
-                ctx.consume_buckets(pending)?;
+                ctx.fill_buckets(pending)?;
                 pending = 0;
             }
             Ok(())
         };
         iterate_empty_numeric(e, list, |k| on_key(k, ctx))?;
-        ctx.consume_buckets(pending)?;
-        let _ = count;
+        ctx.fill_buckets(pending)?;
         let empty_aggs = match &self.empty_aggs {
             Some(a) => Aggs::reduce_lists(vec![a.clone()], ctx)?,
             None => Aggs::default(),
         };
-        let mut keys = Vec::new();
+        ctx.hold(count.saturating_mul(empty_aggs.ram_bytes()))?;
+        let mut keys = Vec::with_capacity(count);
         iterate_empty_numeric(e, list, |k| {
             keys.push(k);
             Ok(())
         })?;
+        list.reserve_exact(keys.len());
         for k in keys {
             list.push(HistoBucket { key: k, doc_count: 0, aggs: empty_aggs.clone() });
         }
@@ -1592,7 +1600,7 @@ impl Internal for Histogram {
         multi_bucket_property(self, name, path)
     }
     fn ram_bytes(&self) -> usize {
-        self.buckets.iter().map(|b| 48 + b.aggs.ram_bytes()).sum::<usize>() + 128
+        self.buckets.iter().map(|b| 48 + b.aggs.ram_bytes()).sum::<usize>() + self.empty_aggs.as_ref().map_or(0, Aggs::ram_bytes) + 128
     }
 }
 
@@ -1717,25 +1725,30 @@ impl DateHistogram {
     }
 
     fn add_empty_buckets(&self, list: &mut Vec<DateBucket>, ctx: &mut ReduceCtx<'_>) -> Result<()> {
+        // Count first (no allocation), in chunks so a huge range fails early.
+        let mut count = 0usize;
         let mut pending = 0usize;
         self.iterate_empty(list, |_| {
+            count += 1;
             pending += 1;
             if pending >= REPORT_EMPTY_EVERY {
-                ctx.consume_buckets(pending)?;
+                ctx.fill_buckets(pending)?;
                 pending = 0;
             }
             Ok(())
         })?;
-        ctx.consume_buckets(pending)?;
+        ctx.fill_buckets(pending)?;
         let empty_aggs = match &self.empty_aggs {
             Some(a) => Aggs::reduce_lists(vec![a.clone()], ctx)?,
             None => Aggs::default(),
         };
-        let mut keys = Vec::new();
+        ctx.hold(count.saturating_mul(empty_aggs.ram_bytes()))?;
+        let mut keys = Vec::with_capacity(count);
         self.iterate_empty(list, |k| {
             keys.push(k);
             Ok(())
         })?;
+        list.reserve_exact(keys.len());
         for k in keys {
             list.push(DateBucket { key: k, doc_count: 0, aggs: empty_aggs.clone() });
         }
@@ -1820,7 +1833,7 @@ impl Internal for DateHistogram {
         multi_bucket_property(self, name, path)
     }
     fn ram_bytes(&self) -> usize {
-        self.buckets.iter().map(|b| 48 + b.aggs.ram_bytes()).sum::<usize>() + 128
+        self.buckets.iter().map(|b| 48 + b.aggs.ram_bytes()).sum::<usize>() + self.empty_aggs.as_ref().map_or(0, Aggs::ram_bytes) + 128
     }
 }
 

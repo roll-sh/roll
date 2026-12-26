@@ -698,6 +698,10 @@ impl Aggregator for PercentilesAgg {
         self.result(None)
     }
 
+    fn result_bytes(&self) -> usize {
+        self.spec.keys.len() * std::mem::size_of::<f64>()
+    }
+
     fn needs_scores(&self) -> bool {
         self.vs.script.as_ref().is_some_and(|s| s.needs_score())
     }

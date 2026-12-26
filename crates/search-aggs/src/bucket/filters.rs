@@ -10,10 +10,11 @@ use std::sync::Arc;
 
 use search_index::{ScoreMode, Scorer, SegmentContext, Weight};
 
-use crate::collect::{Aggregator, Batch, BindCtx, Subs, grow};
+use crate::collect::{Aggregator, Batch, BindCtx, Subs, grow_counts};
 use crate::error::{AggError, Result};
 use crate::internal::{AggValue, Aggs, Internal, MultiBuckets, Prop, ReduceCtx, RenderCtx, multi_bucket_property};
 use crate::json::Json;
+use crate::memory::MemTracker;
 use crate::request::AggDef;
 use crate::values::DocCounter;
 use crate::xparser::{Field, Token, Tokens, XParser};
@@ -209,6 +210,7 @@ struct FiltersAgg {
     hits: Vec<bool>,
     /// Filter-by-filter execution ([`super::fbf`]), when it applies.
     fbf: Option<Box<super::fbf::Fbf>>,
+    tracker: MemTracker,
 }
 
 pub fn create_filters(def: &AggDef, spec: &FiltersSpec, ctx: &mut BindCtx<'_>) -> Result<Box<dyn Aggregator>> {
@@ -237,6 +239,7 @@ pub fn create_filters(def: &AggDef, spec: &FiltersSpec, ctx: &mut BindCtx<'_>) -
         last_doc: u32::MAX,
         hits: vec![false; n as usize],
         fbf,
+        tracker: ctx.tracker(def),
     }))
 }
 
@@ -267,16 +270,15 @@ pub fn create_adjacency(def: &AggDef, spec: &AdjacencySpec, ctx: &mut BindCtx<'_
         last_doc: u32::MAX,
         hits: vec![false; n as usize],
         fbf: None,
+        tracker: ctx.tracker(def),
     }))
 }
 
 impl FiltersAgg {
     #[inline]
     fn hit(&mut self, owning: u32, slot: u32, doc: u32, score: f32) -> Result<()> {
-        let ord = owning * self.slots + slot;
-        if self.counts.len() <= ord as usize {
-            grow(&mut self.counts, ord, 0);
-        }
+        let ord = self.subs.first_slot(owning, self.slots)? + slot;
+        grow_counts(&mut self.counts, ord, &mut self.tracker)?;
         self.counts[ord as usize] += self.doc_counter.count(doc);
         if !self.subs.is_empty() {
             self.subs.push(doc, ord, score)?;
@@ -391,7 +393,8 @@ impl Aggregator for FiltersAgg {
         let slots = self.slots;
         match &self.spec {
             Some(spec) => {
-                let all: Vec<u32> = owning.iter().flat_map(|&o| (0..slots).map(move |s| o * slots + s)).collect();
+                let keys = self.keys.iter().map(String::len).sum::<usize>() + if slots > n { spec.other_bucket_key.len() } else { 0 };
+                let all = self.subs.slots(owning, slots, keys)?;
                 let mut aggs = self.subs.build(&all)?.into_iter();
                 let mut out = Vec::new();
                 for &o in owning {
@@ -409,10 +412,12 @@ impl Aggregator for FiltersAgg {
                 let mut ords = Vec::new();
                 let mut keys_per: Vec<Vec<(String, u32)>> = Vec::new();
                 for &o in owning {
+                    self.subs.first_slot(o, slots)?;
                     let mut ks = Vec::new();
                     for s in 0..if self.only_intersecting { 0 } else { n } {
                         let ord = o * self.slots + s;
                         if self.counts.get(ord as usize).copied().unwrap_or(0) > 0 {
+                            self.subs.hold(1, 32 + self.keys[s as usize].len())?;
                             ks.push((self.keys[s as usize].clone(), ord));
                         }
                     }
@@ -421,6 +426,7 @@ impl Aggregator for FiltersAgg {
                         for y in x + 1..n as usize {
                             let ord = o * self.slots + pos;
                             if self.counts.get(ord as usize).copied().unwrap_or(0) > 0 {
+                                self.subs.hold(1, 32 + self.keys[x].len() + sep.len() + self.keys[y].len())?;
                                 ks.push((format!("{}{sep}{}", self.keys[x], self.keys[y]), ord));
                             }
                             pos += 1;
@@ -460,6 +466,12 @@ impl Aggregator for FiltersAgg {
             }
             None => AggValue::AdjacencyMatrix(Box::new(AdjacencyMatrix { buckets: Vec::new() })),
         }
+    }
+
+    fn empty_bytes(&self) -> usize {
+        let Some(spec) = &self.spec else { return 128 };
+        let keys = self.keys.iter().map(String::len).sum::<usize>() + spec.other_bucket_key.len();
+        (self.slots as usize).saturating_mul(self.subs.empty_bytes().saturating_add(128)).saturating_add(keys + 128)
     }
 
     fn needs_scores(&self) -> bool {
@@ -532,6 +544,9 @@ impl Internal for Filters {
     }
     fn property(&self, name: &str, path: &[String]) -> Result<Prop<'_>> {
         multi_bucket_property(self, name, path)
+    }
+    fn ram_bytes(&self) -> usize {
+        self.buckets.iter().map(|b| 64 + b.key.len() + b.aggs.ram_bytes()).sum::<usize>() + 64
     }
 }
 
@@ -627,6 +642,9 @@ impl Internal for AdjacencyMatrix {
     }
     fn property(&self, name: &str, path: &[String]) -> Result<Prop<'_>> {
         multi_bucket_property(self, name, path)
+    }
+    fn ram_bytes(&self) -> usize {
+        self.buckets.iter().map(|b| 64 + b.key.len() + b.aggs.ram_bytes()).sum::<usize>() + 64
     }
 }
 

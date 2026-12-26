@@ -192,6 +192,8 @@ pub struct Ctx<'a> {
     warnings: Mutex<Vec<String>>,
     /// Headers a handler adds to its answer, success or error ([`Ctx::add_header`]).
     headers: Mutex<Vec<(String, String)>>,
+    /// Memory the answer holds, charged until it's written ([`Ctx::hold`]).
+    held: Mutex<Vec<crate::breaker::Reservation>>,
     pub now_ms: i64,
     pub human: bool,
     /// Time spent in ingest pipelines by this request's writes (nanoseconds + 1, so 0 means
@@ -279,6 +281,11 @@ impl<'a> Ctx<'a> {
     /// Adds a header to the answer (a roll extension's, never one Elasticsearch sends).
     pub fn add_header(&self, name: &str, value: impl Into<String>) {
         self.headers.lock().push((name.to_string(), value.into()));
+    }
+
+    /// Keeps `memory` charged until the answer is written.
+    pub fn hold(&self, memory: crate::breaker::Reservation) {
+        self.held.lock().push(memory);
     }
 
     pub fn warn_all(&self, msgs: impl IntoIterator<Item = String>) {
@@ -687,6 +694,7 @@ async fn handle_inner(cluster: &Cluster, req: &EsRequest, admitted: Option<Admit
         response_compat: compat_of(Some(&neg)),
         warnings: Mutex::new(Vec::new()),
         headers: Mutex::new(Vec::new()),
+        held: Mutex::new(Vec::new()),
         ingest_nanos: std::sync::atomic::AtomicU64::new(0),
         principal: std::sync::OnceLock::new(),
         read_security: std::sync::OnceLock::new(),
@@ -908,6 +916,7 @@ pub(crate) fn with_ctx<R>(cluster: &Cluster, req: &EsRequest, f: impl FnOnce(&Ct
         response_compat: compat_of(Some(&neg)),
         warnings: Mutex::new(Vec::new()),
         headers: Mutex::new(Vec::new()),
+        held: Mutex::new(Vec::new()),
         ingest_nanos: std::sync::atomic::AtomicU64::new(0),
         principal: std::sync::OnceLock::new(),
         read_security: std::sync::OnceLock::new(),

@@ -124,6 +124,7 @@ pub fn all_skipped(shards: usize) -> crate::search::SearchOutcome {
         clusters: None,
         reduce_phases: None,
         partial_aggs: None,
+        memory: None,
     }
 }
 
