@@ -60,6 +60,8 @@ pub struct StoreOptions {
     /// All databases' unflushed memory: over it, the largest is written out; at twice as much
     /// commits wait for that.
     pub memtables_bytes: usize,
+    /// Databases whose tables are merged at the same time.
+    pub merges: usize,
     /// A transaction's changes in memory; more spill to `spill_dir`.
     pub tx_memory: usize,
     /// Where large transactions spill. `None`: a transaction is refused at `tx_memory`.
@@ -91,6 +93,7 @@ impl Default for StoreOptions {
             disk_cache: None,
             memtable_bytes: 16 << 20,
             memtables_bytes: 256 << 20,
+            merges: 2,
             tx_memory: 8 << 20,
             spill_dir: None,
             spill_bytes: 16 << 30,

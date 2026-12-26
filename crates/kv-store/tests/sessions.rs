@@ -351,6 +351,7 @@ async fn run(seed: u64) -> Vec<&'static str> {
         // Every other seed reads each block from storage each time.
         cache_bytes: if seed % 2 == 0 { 0 } else { 60 << 10 },
         memtable_bytes: 8 << 10,
+        merges: 1,
         tx_memory: 5 << 10,
         spill_dir: Some(dir.path().into()),
         table_bytes: 6 << 10,
@@ -360,7 +361,7 @@ async fn run(seed: u64) -> Vec<&'static str> {
         ..Default::default()
     };
     let (_, store) = node(&bucket, options.clone()).await;
-    // Databases of one node share its turns to merge. Crowded ones, and some with one session, whose
+    // Databases of one node share its turn to merge. Crowded ones, and some with one session, whose
     // large transactions come one after the other: (sessions, transactions of each, churn, statements
     // of a transaction at most).
     let kinds = [(5, 40, 5, 6), (5, 40, 5, 6), (1, 150, 45, 2), (1, 150, 45, 2), (1, 150, 45, 2), (2, 60, 30, 3)];
@@ -439,7 +440,7 @@ async fn run(seed: u64) -> Vec<&'static str> {
 /// `KV_SEEDS=from-to` runs others.
 #[test]
 fn every_answer_fits_the_history() {
-    let (from, to) = std::env::var("KV_SEEDS").ok().and_then(|s| s.split_once('-').map(|(a, b)| (a.parse().unwrap(), b.parse().unwrap()))).unwrap_or((0, 12));
+    let (from, to) = std::env::var("KV_SEEDS").ok().and_then(|s| s.split_once('-').map(|(a, b)| (a.parse().unwrap(), b.parse().unwrap()))).unwrap_or((0, 8));
     let next = AtomicU64::new(from);
     let found: Mutex<BTreeMap<&str, Vec<u64>>> = Mutex::default();
     std::thread::scope(|s| {

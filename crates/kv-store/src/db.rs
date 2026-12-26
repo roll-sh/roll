@@ -70,9 +70,9 @@ impl Store {
         Ok(Arc::new(Store {
             cache: Cache::new(log.objects().clone(), options.cache_bytes, options.disk_cache.clone())?,
             log,
+            merging: Semaphore::new(options.merges.max(1)),
             options,
             dbs: Mutex::default(),
-            merging: Semaphore::new(2),
             unflushed: AtomicUsize::new(0),
             flushed: Notify::new(),
             reaping: AtomicBool::new(false),
