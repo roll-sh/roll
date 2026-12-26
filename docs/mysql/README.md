@@ -155,6 +155,18 @@ been woken, and the write of its answer 80 to 90 µs; the rest was the kernel an
 log's: at most one upload every 50 ms, which all connections of the node share. Real object storage adds its own time to
 write an object, which isn't in these numbers.
 
+### Why a prepared statement is planned each time
+
+It is parsed, bound and planned again with every run's values, which are constants to the planner. Of a prepared
+read by primary key about 36% of the engine's 38 µs is running it, 26% binding and planning, 12% parsing (a sampling
+profile of a release build, 465 samples, so roughly). Keeping the plan would save a third of the engine's time at most,
+and about 7% of the 190 µs a client waits.
+
+A kept plan has to be right for other values too, and a constant means something in many places here: a date in a
+string, `LIKE`, a list of `IN`, `LIMIT`, a JSON path. Each would be a way to a wrong answer. It would also be memory
+that a sleeping session keeps, or loses. So it isn't done. What would reopen it: real statements whose planning alone
+takes milliseconds, once the planner itself has nothing slow left in it.
+
 ## Tests
 
 `pnpm test:mysql`. The control plane's are in `mysql-control/tests/`: `api.rs` (`/v1/mysql`),

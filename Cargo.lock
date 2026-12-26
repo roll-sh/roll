@@ -11392,6 +11392,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite 0.30.0",
+ "tower",
  "tracing",
 ]
 
@@ -11440,6 +11441,7 @@ name = "sqlite-worker"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "budget",
  "bytes",
  "cc",
  "futures",

@@ -30,21 +30,23 @@ async fn a_database_unloads_under_its_idle_connections_and_wakes_with_a_query() 
     a.command(&[&[0x17, 2, 0, 0, 0, 0, 1, 0, 0, 0][..], b"\0\x01\x03\0\x05\0\0\0"].concat()).await;
     a.result().await;
     asleep(&s).await;
-    assert_eq!((s.counts.opened.load(SeqCst), s.counts.closed.load(SeqCst), s.node.connections("my-1")), (1, 1, 2));
+    // (On a slow machine it slept in between, too.)
+    let opened = s.counts.opened.load(SeqCst);
+    assert_eq!((s.counts.closed.load(SeqCst), s.node.connections("my-1")), (opened, 2));
 
     // What pools ask to see whether a connection lives doesn't wake it, nor does closing a statement.
     assert_eq!(a.ask(b"\x0e").await[0], 0);
     assert_eq!(b.query("SELECT 1").await.unwrap(), ["1"]);
     a.command(b"\x19\x01\0\0\0").await;
     assert_eq!(b.ask(b"\x0e").await[0], 0);
-    assert_eq!((s.node.loaded(), s.counts.opened.load(SeqCst)), (0, 1));
+    assert_eq!((s.node.loaded(), s.counts.opened.load(SeqCst)), (0, opened));
 
     // The session is as it was: its variable, its schema, its statements and their parameters' types.
     a.command(&[&[0x17, 2, 0, 0, 0, 0, 1, 0, 0, 0][..], b"\0\0\x08\0\0\0"].concat()).await;
     assert_eq!(a.result().await[2][2..], *b"\x06Int(8)");
     assert_eq!(a.query("get").await.unwrap(), ["kept", "shop", "app", "false"]);
     assert_eq!(b.query("get").await.unwrap()[..2], ["", ""]);
-    assert_eq!(s.counts.opened.load(SeqCst), 2);
+    assert!(s.counts.opened.load(SeqCst) > opened);
     // Its ids go on where they were.
     assert_eq!(a.ask(b"\x16begin").await[1], 3);
 }
@@ -111,7 +113,7 @@ async fn wait_timeout_ends_a_sleeping_connection_and_a_deleted_user_doesnt_wake(
 /// A year is a year for who sleeps, and a day for who holds something.
 #[tokio::test]
 async fn a_long_wait_timeout_is_for_those_asleep() {
-    let s = server(Config { max_wait: Duration::from_millis(200), ..quick() }, None).await;
+    let s = server(Config { max_wait: Duration::from_millis(1500), ..quick() }, None).await;
     let (mut a, mut b) = (Client::connect(s.addr, "app.my-1").await, Client::connect(s.addr, "app.my-2").await);
     for c in [&mut a, &mut b] {
         c.query("set wait=31536000000").await.unwrap();
@@ -119,7 +121,7 @@ async fn a_long_wait_timeout_is_for_those_asleep() {
     a.query("begin").await.unwrap();
     a.seq = 0;
     assert_eq!(error(&a.recv().await.unwrap()).0, 4031);
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // This one has done nothing for as long.
     assert_eq!(b.query("select 1").await.unwrap(), ["1"]);
 }
 

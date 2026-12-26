@@ -337,6 +337,13 @@ mod tests {
 
     #[tokio::test]
     async fn nobody_takes_what_others_need() {
+        let small = Budget::new(Share { node: 200, owner: 40, database: 5 });
+        let part = |percent, database: &str| Who::new("o", database).with_percent(percent);
+        let _held = (small.take(&part(25, "a"), 5).unwrap(), small.take(&part(25, "b"), 5).unwrap());
+        assert_eq!(small.take(&part(25, "c"), 1).unwrap_err(), Full::Owner, "a quarter of 40 is taken");
+        assert!(small.take(&part(100, "c"), 5).is_ok());
+        assert!(Budget::new(Share { node: 200, owner: 40, database: 5 }).take(&part(1, "a"), 5).is_ok(), "one database's worth is everybody's");
+
         let b = Budget::new(Share { node: 20, owner: 6, database: 4 });
         let (a1, a2, c) = (Who::new("a", "1"), Who::new("a", "2"), Who::new("c", "3"));
         let mut one = b.take(&a1, 3).unwrap();
