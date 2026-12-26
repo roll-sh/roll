@@ -26,7 +26,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde_json::json;
-use sqlite_worker::{Awake, Budget, Db, Full, Hold, Pool, Share, Who};
+use sqlite_worker::{Awake, Budget, Full, Hold, Pool, Share, Who};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -48,7 +48,7 @@ pub struct Caller {
 pub trait Database: Send + Sync + 'static {
     /// The same for every caller of the same database.
     fn id(&self) -> &str;
-    /// Whoever pays for it, the same for all their databases: together they have a share of the node ([`Config`]). [`Db::open_of`]
+    /// Whoever pays for it, the same for all their databases: together they have a share of the node ([`Config`]). [`sqlite_worker::Db::open_of`]
     /// is given the same owner and id.
     fn owner(&self) -> &str {
         self.id()
@@ -57,7 +57,7 @@ pub trait Database: Send + Sync + 'static {
     fn percent(&self) -> u8 {
         100
     }
-    /// The database, woken if it's asleep. What is done with it is counted there ([`Db::open`]'s `meter`). It stays open while this or a connection of it is held.
+    /// The database, woken if it's asleep. What is done with it is counted there ([`sqlite_worker::Db::open`]'s `meter`). It stays open while this or a connection of it is held.
     async fn open(&self) -> Result<Awake, Refused>;
 }
 

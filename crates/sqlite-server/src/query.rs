@@ -300,7 +300,8 @@ pub(crate) async fn route(State(s): S, headers: HeaderMap, body: Body) -> Respon
         let body = s.body(&caller.who(), body).await?;
         let (mut q, _read) = s.read(body, Query::read)?;
         q.read_only |= caller.read_only;
-        query(&caller.database.open().await?, q, &s.cfg).await
+        let db = caller.database.open().await?;
+        query(&db, q, &s.cfg).await
     };
     match run.await {
         Ok(a) => a.into_response(),

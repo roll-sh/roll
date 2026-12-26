@@ -39,7 +39,8 @@ pub enum DumpFormat {
 pub(crate) async fn dump_route(State(s): S, headers: HeaderMap, Query(q): Query<DumpQuery>) -> Response {
     let run = async {
         let (caller, place) = s.admit(&headers).await?;
-        dump_while(&caller.database.open().await?, q.format, &s.cfg, place).await
+        let db = caller.database.open().await?;
+        dump_while(&db, q.format, &s.cfg, place).await
     };
     run.await.unwrap_or_else(|e| e.into_response())
 }
@@ -57,7 +58,8 @@ pub(crate) async fn import_route(State(s): S, headers: HeaderMap, body: Body) ->
             return Err(Refused::new(StatusCode::FORBIDDEN, "forbidden", "a read-only token can't import"));
         }
         let kind = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or_default();
-        import(&caller.database.open().await?, kind, body, &s.cfg).await
+        let db = caller.database.open().await?;
+        import(&db, kind, body, &s.cfg).await
     };
     match run.await {
         Ok(size) => axum::Json(json!({ "size_bytes": size })).into_response(),
