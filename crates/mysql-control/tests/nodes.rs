@@ -182,7 +182,7 @@ async fn what_was_read_under_a_lost_lease_is_not_told() {
     let (_w, all, id, url) = pair("mysql_lost_lease").await;
     let at = owner(&all, &id).await;
     let (mut old, mut new) = (all[at].node.connect(&url).await.unwrap(), all[1 - at].node.connect(&url).await.unwrap());
-    let running = tokio::spawn(async move { old.query::<(i64, i64), _>("SELECT COUNT(*), SLEEP(4) FROM t").await });
+    let running = tokio::spawn(async move { old.query::<(i64, i64), _>("SELECT (SELECT COUNT(*) FROM t), SLEEP(4)").await });
     sleep(MS * 200).await;
     // It neither renews its leases nor hears that they are gone.
     all[at].cluster.fault_freeze(true);
@@ -281,6 +281,9 @@ struct Txn {
     changed: Vec<(u32, u64)>,
     asked: Option<Instant>,
     end: End,
+    /// What it read with locks. A lock can lead to a commit that isn't stored yet: that counts as told
+    /// only when the transaction's end is answered.
+    reads: Vec<Read>,
 }
 
 struct Read {
@@ -326,11 +329,10 @@ impl Client {
         }
     }
 
-    async fn read(&mut self, c: &mut Conn, sql: String) -> Result<Vec<(u32, u64, i64)>, Error> {
+    async fn read(&mut self, c: &mut Conn, sql: String) -> Result<Read, Error> {
         let began = Instant::now();
         let rows: Vec<(u32, u64, i64)> = if self.rng.gen_bool(0.3) { soon("a read", c.exec(sql, ())).await? } else { soon("a read", c.query(sql)).await? };
-        self.db.reads.lock().unwrap().push(Read { began, ended: Instant::now(), rows: rows.clone() });
-        Ok(rows)
+        Ok(Read { began, ended: Instant::now(), rows })
     }
 
     /// Move money from one row to another.
@@ -339,8 +341,9 @@ impl Client {
         let from = self.rng.gen_range(0..KEYS);
         let to = (from + self.rng.gen_range(1..KEYS)) % KEYS;
         for k in [from, to] {
-            let row = self.read(c, format!("SELECT k, v, m FROM acc WHERE k = {k} FOR UPDATE")).await?;
-            t.changed.push((k, row[0].1));
+            let r = self.read(c, format!("SELECT k, v, m FROM acc WHERE k = {k} FOR UPDATE")).await?;
+            t.changed.push((k, r.rows[0].1));
+            t.reads.push(r);
         }
         let much = self.rng.gen_range(1..20);
         for (k, by) in [(from, -much), (to, much)] {
@@ -360,23 +363,28 @@ impl Client {
     async fn step(&mut self, c: &mut Conn) -> Result<(), Error> {
         match self.rng.gen_range(0..100) {
             0..45 => {
-                let mut t = Txn { id: self.db.ids.fetch_add(1, SeqCst), changed: Vec::new(), asked: None, end: End::Failed };
+                let mut t = Txn { id: self.db.ids.fetch_add(1, SeqCst), changed: Vec::new(), asked: None, end: End::Failed, reads: Vec::new() };
                 let r = self.transfer(c, &mut t).await;
                 self.over(t, r)
             }
             45..55 => {
                 // One statement, a transaction by itself.
-                let t = Txn { id: self.db.ids.fetch_add(1, SeqCst), changed: Vec::new(), asked: Some(Instant::now()), end: End::Failed };
+                let t = Txn { id: self.db.ids.fetch_add(1, SeqCst), changed: Vec::new(), asked: Some(Instant::now()), end: End::Failed, reads: Vec::new() };
                 let r = soon("INSERT", c.query_drop(format!("INSERT INTO done VALUES ({})", t.id))).await;
                 self.over(t, r)
             }
-            55..85 => self.read(c, "SELECT k, v, m FROM acc".into()).await.map(drop),
+            55..85 => {
+                let r = self.read(c, "SELECT k, v, m FROM acc".into()).await?;
+                self.db.reads.lock().unwrap().push(r);
+                Ok(())
+            }
             85..92 => {
                 soon("BEGIN", c.query_drop("BEGIN")).await?;
                 let first = self.read(c, "SELECT k, v, m FROM acc".into()).await?;
                 sleep(MS * self.rng.gen_range(0..200)).await;
                 let again: Vec<(u32, u64, i64)> = soon("a read", c.query("SELECT k, v, m FROM acc")).await?;
-                assert_eq!(first, again, "a transaction's snapshot changed");
+                assert_eq!(first.rows, again, "a transaction's snapshot changed");
+                self.db.reads.lock().unwrap().push(first);
                 soon("COMMIT", c.query_drop("COMMIT")).await
             }
             // Long enough to fall asleep.
@@ -395,6 +403,9 @@ impl Client {
             (Err(e), Some(_)) if code(e).is_none_or(|c| c == 1053) => End::Unknown,
             (Err(_), Some(_)) => End::Failed,
         };
+        if r.as_ref().err().is_none_or(|e| code(e).is_some_and(|c| c != 1053)) {
+            self.db.reads.lock().unwrap().append(&mut t.reads);
+        }
         self.db.txns.lock().unwrap().push(t);
         r
     }
