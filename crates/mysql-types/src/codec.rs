@@ -10,6 +10,7 @@ use crate::json::{Json, pack_datetime, put_len, take, take_len, unpack_datetime}
 use crate::temporal::{DateTime, MICROS, Time};
 use crate::types::{Kind, Type};
 use crate::value::Value;
+use crate::work::Work;
 use bytes::Bytes;
 use std::sync::Arc;
 
@@ -98,6 +99,11 @@ pub fn columns(row: &[u8]) -> Result<usize> {
 /// Reads the columns `wanted` (rising) of a row into `out`, in that order; `None` for a column the
 /// row was written without. Strings share the row's memory.
 pub fn decode(row: &Bytes, types: &[Type], wanted: &[usize], out: &mut Vec<Option<Value>>) -> Result<()> {
+    decode_with(row, types, wanted, out, &mut Work::default())
+}
+
+/// The same for a statement: documents are read into its memory.
+pub fn decode_with(row: &Bytes, types: &[Type], wanted: &[usize], out: &mut Vec<Option<Value>>, work: &mut Work) -> Result<()> {
     let mut b: &[u8] = row;
     let n = take_len(&mut b).ok_or_else(corrupt)?;
     let nulls = take(&mut b, n.div_ceil(8)).ok_or_else(corrupt)?;
@@ -120,7 +126,10 @@ pub fn decode(row: &Bytes, types: &[Type], wanted: &[usize], out: &mut Vec<Optio
             }
             continue;
         }
-        let v = read_value(row, &mut b, t, want).ok_or_else(corrupt)?;
+        let v = match read_value(row, &mut b, t, want).ok_or_else(corrupt)? {
+            Value::Bytes(x) if t.kind == Kind::Json => Value::Json(Arc::new(Json::decode_in(&x, work)?.ok_or_else(corrupt)?)),
+            v => v,
+        };
         if want {
             out.push(Some(v));
         }
@@ -128,7 +137,8 @@ pub fn decode(row: &Bytes, types: &[Type], wanted: &[usize], out: &mut Vec<Optio
     Ok(())
 }
 
-/// The value at the start of `b`, a part of `row`; NULL in its place when it isn't wanted.
+/// The value at the start of `b`, a part of `row`; NULL in its place when it isn't wanted. A document is
+/// its bytes still.
 fn read_value(row: &Bytes, b: &mut &[u8], t: &Type, want: bool) -> Option<Value> {
     Some(match t.kind {
         Kind::Null => Value::Null,
@@ -157,11 +167,7 @@ fn read_value(row: &Bytes, b: &mut &[u8], t: &Type, want: bool) -> Option<Value>
         _ => {
             let n = take_len(b)?;
             let x = take(b, n)?;
-            match t.kind {
-                _ if !want => Value::Null,
-                Kind::Json => Value::Json(Arc::new(Json::decode(x)?)),
-                _ => Value::Bytes(row.slice_ref(x)),
-            }
+            if want { Value::Bytes(row.slice_ref(x)) } else { Value::Null }
         }
     })
 }
@@ -186,6 +192,9 @@ pub fn encode_key(v: &Value, part: &KeyPart, out: &mut Vec<u8>) -> Result<()> {
         out.push(1);
         match v {
             Value::Null => {}
+            // Cut to its width it would be another number's key.
+            Value::Int(n) if n << (64 - 8 * int_width(t)) >> (64 - 8 * int_width(t)) != *n => return Err(no_key(n)),
+            Value::UInt(n) if int_width(t) < 8 && n >> (8 * int_width(t)) != 0 => return Err(no_key(n)),
             Value::Int(n) => {
                 let w = int_width(t);
                 out.extend_from_slice(&((*n as u64) ^ 1 << (w * 8 - 1)).to_be_bytes()[8 - w..]);
@@ -223,6 +232,10 @@ pub fn encode_key(v: &Value, part: &KeyPart, out: &mut Vec<u8>) -> Result<()> {
         out[from..].iter_mut().for_each(|b| *b = !*b);
     }
     Ok(())
+}
+
+fn no_key(n: impl std::fmt::Display) -> Error {
+    Error::new(1264, format!("Out of range value for a key: {n}"))
 }
 
 fn int_width(t: &Type) -> usize {
@@ -339,7 +352,7 @@ mod tests {
             (Type::temporal(Kind::Timestamp, 0), vec![Value::Timestamp(0), Value::Timestamp(1_700_000_000 * MICROS)]),
             (Type::temporal(Kind::Time, 3), vec![Value::Time(Time(-5_000)), Value::Time(Time(0)), Value::Time(Time(7_000))]),
             (Type::varchar(20, Collation::BINARY), s(&strings)),
-            (Type::new(Kind::Json), vec![Value::Json(Arc::new(Json::parse(r#"{"a":[1,"x"]}"#).unwrap()))]),
+            (Type::new(Kind::Json), vec![Value::Json(Arc::new(Json::parse(r#"{"a":[1,"x"]}"#).unwrap().into()))]),
         ];
         for c in ["utf8mb4_0900_ai_ci", "utf8mb4_0900_as_cs", "utf8mb4_bin", "utf8mb4_general_ci", "utf8mb4_unicode_ci", "utf8mb4_0900_bin"] {
             all.push((Type::varchar(20, Collation::by_name(c).unwrap()), s(&strings)));

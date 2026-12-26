@@ -416,7 +416,7 @@ fn default(d: &DefaultValue) -> String {
 pub fn create_table(t: &Table, next: u64) -> Result<String> {
     let t = &*t.as_written();
     let mut lines = Vec::new();
-    for c in &t.columns {
+    for c in t.columns.iter().filter(|c| !c.is_part()) {
         let ty = c.ty.to_type()?;
         let mut l = format!("  {} {}", quoted(&c.name), ty.sql());
         let textual = ty.is_string() && !ty.is_binary() || matches!(ty.kind, Kind::Enum | Kind::Set);
@@ -461,7 +461,7 @@ pub fn create_table(t: &Table, next: u64) -> Result<String> {
     }
     for i in t.indexes.iter().filter(|i| i.kind != IndexKind::Hidden) {
         let parts: Vec<String> = i.parts.iter().map(|p| {
-            let name = t.column_by_id(p.column).map_or(String::new(), |c| quoted(&c.name));
+            let name = t.column_by_id(p.column).map_or(String::new(), |c| c.part().map_or_else(|| quoted(&c.name), |e| format!("({e})")));
             let prefix = p.prefix.map_or(String::new(), |n| format!("({n})"));
             format!("{name}{prefix}{}", if p.desc { " DESC" } else { "" })
         }).collect();
@@ -561,7 +561,7 @@ pub fn key_and_extra(t: &Table, c: &crate::catalog::Column) -> (&'static str, St
 }
 
 fn column_rows(t: &Table, full: bool) -> Result<Vec<Row>> {
-    t.columns.iter().map(|c| {
+    t.columns.iter().filter(|c| !c.is_part()).map(|c| {
         let ty = c.ty.to_type()?;
         let (key, extra) = key_and_extra(t, c);
         let shown = match &c.default {
@@ -598,7 +598,7 @@ fn index_rows(t: &Table) -> Vec<Row> {
                 Value::UInt(!i.is_unique() as u64),
                 Value::str(&i.name),
                 Value::UInt(n as u64 + 1),
-                c.map_or(Value::Null, |c| Value::str(&c.name)),
+                c.filter(|c| !c.is_part()).map_or(Value::Null, |c| Value::str(&c.name)),
                 if i.kind == IndexKind::FullText { Value::Null } else { Value::str(if p.desc { "D" } else { "A" }) },
                 Value::UInt(distinct),
                 p.prefix.map_or(Value::Null, |n| Value::UInt(n as u64)),
@@ -608,7 +608,7 @@ fn index_rows(t: &Table) -> Vec<Row> {
                 Value::str(""),
                 Value::str(&i.comment),
                 Value::str(if i.invisible { "NO" } else { "YES" }),
-                Value::Null,
+                c.and_then(|c| c.part()).map_or(Value::Null, Value::str),
             ]);
         }
     }

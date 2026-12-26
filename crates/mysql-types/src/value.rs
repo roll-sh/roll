@@ -1,7 +1,7 @@
 //! A value, and its text.
 
 use crate::decimal::Decimal;
-use crate::json::Json;
+use crate::json::Doc;
 use crate::temporal::{DateTime, Time};
 use crate::types::{Kind, NOT_FIXED, Type};
 use bytes::Bytes;
@@ -32,7 +32,7 @@ pub enum Value {
     Timestamp(i64),
     Time(Time),
     Bytes(Bytes),
-    Json(Arc<Json>),
+    Json(Arc<Doc>),
 }
 
 pub type Row = Vec<Value>;
@@ -51,10 +51,11 @@ impl Value {
     }
 
     /// The same, in a buffer of its own size: what is a part of a buffer keeps all of it. For whatever
-    /// is kept for longer than its statement.
+    /// is kept for longer than its statement: nothing of the statement's memory is held on to.
     pub fn own(self) -> Value {
         match self {
             Value::Bytes(b) => Value::Bytes(Bytes::copy_from_slice(&b)),
+            Value::Json(d) if d.is_held() => Value::Json(Arc::new(Arc::try_unwrap(d).map_or_else(|d| (**d).clone(), |d| d.into_parts().0).into())),
             v => v,
         }
     }

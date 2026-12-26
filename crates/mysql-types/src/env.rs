@@ -3,6 +3,7 @@
 use crate::collation::Collation;
 use crate::error::{Error, Result, Warnings};
 use crate::temporal::DateTime;
+use crate::work::Work;
 use crate::zone::Zone;
 
 /// `sql_mode`'s flags that change values. The engine keeps those that change syntax.
@@ -126,8 +127,8 @@ pub struct Env {
     pub rand: std::collections::HashMap<u64, u64>,
     /// Set by `LAST_INSERT_ID(expr)`.
     pub set_last_insert_id: Option<u64>,
-    /// Ends a long function early (`KILL QUERY`, a time limit): checked between bounded steps.
-    pub cancelled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// The statement's memory and time.
+    pub work: Work,
 }
 
 impl Default for Env {
@@ -149,7 +150,7 @@ impl Default for Env {
             warnings: Warnings::default(),
             rand: Default::default(),
             set_last_insert_id: None,
-            cancelled: None,
+            work: Work::default(),
         }
     }
 }
@@ -171,15 +172,5 @@ impl Env {
         }
         self.warn(code, message);
         Ok(())
-    }
-
-    /// 1317 once the statement was cancelled.
-    pub fn check_cancelled(&self) -> Result<()> {
-        match &self.cancelled {
-            Some(c) if c.load(std::sync::atomic::Ordering::Relaxed) => {
-                Err(Error::new(1317, "Query execution was interrupted"))
-            }
-            _ => Ok(()),
-        }
     }
 }
