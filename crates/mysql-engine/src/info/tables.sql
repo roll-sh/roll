@@ -293,7 +293,7 @@ CREATE TABLE PLUGINS (
   `PLUGIN_LIBRARY` varchar(64) COLLATE utf8mb3_general_ci,
   `PLUGIN_LIBRARY_VERSION` varchar(20) COLLATE utf8mb3_general_ci,
   `PLUGIN_AUTHOR` varchar(64) COLLATE utf8mb3_general_ci,
-  `PLUGIN_DESCRIPTION` varchar(65535) COLLATE utf8mb3_general_ci,
+  `PLUGIN_DESCRIPTION` longtext COLLATE utf8mb3_general_ci,
   `PLUGIN_LICENSE` varchar(80) COLLATE utf8mb3_general_ci,
   `LOAD_OPTION` varchar(64) COLLATE utf8mb3_general_ci NOT NULL
 );
