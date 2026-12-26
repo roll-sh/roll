@@ -67,7 +67,7 @@ export function RowBeside({ table, row, detail, close, filter, follow }: Props) 
                 ) : v === "" ? (
                   <i>empty</i>
                 ) : link ? (
-                  <button className="pg-follow" title={`Open in ${calledOf({ schema: link.schema, name: link.table })}`} onClick={() => follow(link, [v])}>
+                  <button className="pg-follow" title={`Open in ${calledOf(dialect, { schema: link.schema, name: link.table })}`} onClick={() => follow(link, [v])}>
                     {v}
                     <ArrowUpRight />
                   </button>
@@ -98,7 +98,7 @@ export function RowBeside({ table, row, detail, close, filter, follow }: Props) 
           <h3>Rows that point here</h3>
           {theirs.map((l) => (
             <button key={l.schema + l.table + l.name} className="pg-follow" onClick={() => follow(l, at(l.columns) as string[])}>
-              {calledOf({ schema: l.schema, name: l.table })}
+              {calledOf(dialect, { schema: l.schema, name: l.table })}
               <small>{l.their_columns.join(", ")}</small>
               <ArrowUpRight />
             </button>

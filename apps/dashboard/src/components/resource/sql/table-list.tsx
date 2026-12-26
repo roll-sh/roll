@@ -19,7 +19,7 @@ function usePaused(typed: string) {
 }
 
 /** A thousand of them can be there, so only the two the cursor leaves and enters are drawn again. */
-const Row = memo(function Row({ t, i, counter, at, open, asked, share, small, move, pick }: { t: Table; i: number; /** Whose count its rows are. */ counter: string; at: boolean; open: boolean; asked: string; share: number; small?: boolean; move: (i: number) => void; pick: (t: Table) => void }) {
+const Row = memo(function Row({ t, i, home, counter, at, open, asked, share, small, move, pick }: { t: Table; i: number; /** The schema that goes unsaid. */ home: string; /** Whose count its rows are. */ counter: string; at: boolean; open: boolean; asked: string; share: number; small?: boolean; move: (i: number) => void; pick: (t: Table) => void }) {
   const holds = (c: string) => Number(c.toLowerCase().includes(asked));
   const columns = small ? [] : asked ? [...t.columns].sort((a, b) => holds(b[0]) - holds(a[0])) : t.columns;
   const Icon = t.kind === "view" ? Eye : Table2;
@@ -27,7 +27,7 @@ const Row = memo(function Row({ t, i, counter, at, open, asked, share, small, mo
     <button role="option" aria-selected={open} data-cursor={at} onPointerMove={at ? undefined : () => move(i)} onClick={() => pick(t)}>
       <Icon />
       <span>
-        {t.schema && t.schema !== "public" && <i>{t.schema}.</i>}
+        {t.schema !== home && <i>{t.schema}.</i>}
         {t.name}
       </span>
       {!small && <small className="pg-columns">{columns.slice(0, 30).map(([c]) => c).join(", ")}</small>}
@@ -45,7 +45,7 @@ const Row = memo(function Row({ t, i, counter, at, open, asked, share, small, mo
 });
 
 /** A database's tables, by size, or found by a part of a name. Never one of their rows. */
-export function TableList({ of: { tables, total }, value, pick, small }: Props) {
+export function TableList({ of: { tables, total, cut }, value, pick, small }: Props) {
   const [term, find] = useState("");
   const [cursor, move] = useState(() => Math.max(0, tables.findIndex((t) => t.id === value?.id)));
   const list = useRef<HTMLDivElement>(null);
@@ -61,12 +61,14 @@ export function TableList({ of: { tables, total }, value, pick, small }: Props) 
     const listed = new Set(tables.map((t) => t.id));
     const [named, holding]: Table[][] = [[], []];
     for (const t of [...tables, ...(others.value?.tables ?? []).filter((t) => !listed.has(t.id))]) {
-      if ((asked.includes(".") ? `${t.schema}.${t.name}` : calledOf(t)).toLowerCase().includes(asked)) named.push(t);
+      if ((asked.includes(".") ? `${t.schema}.${t.name}` : calledOf(dialect, t)).toLowerCase().includes(asked)) named.push(t);
       // A column's name finds its tables too, after those that are called so.
       else if (t.columns.some(([c]) => c.toLowerCase().includes(asked))) holding.push(t);
     }
     return [...named, ...holding];
-  }, [tables, others.value, asked]);
+  }, [tables, others.value, asked, dialect]);
+  /** The database tells neither how many rows a table has nor how large it is. */
+  const uncounted = tables.every((t) => t.rows === null && t.bytes === undefined);
   const most = tables.reduce((n, t) => Math.max(n, t.bytes ?? 0), 1);
   useEffect(() => {
     list.current?.children[cursor]?.scrollIntoView({ block: "nearest" });
@@ -97,16 +99,17 @@ export function TableList({ of: { tables, total }, value, pick, small }: Props) 
     </label>
   );
   return (
-    <div className={small ? "pg-tablepick" : "pg-tables"} onKeyDown={keys}>
+    <div className={small ? "pg-tablepick" : "pg-tables"} data-uncounted={uncounted || undefined} onKeyDown={keys}>
       {field}
       <div ref={list} role="listbox" aria-label="Tables" tabIndex={field ? undefined : 0}>
         {found.map((t, i) => (
-          <Row key={t.id} t={t} i={i} counter={dialect.name} at={i === cursor} open={t.id === value?.id} asked={asked} share={Math.min(1, (t.bytes ?? 0) / most)} small={small} move={move} pick={picked} />
+          <Row key={t.id} t={t} i={i} home={dialect.home} counter={dialect.name} at={i === cursor} open={t.id === value?.id} asked={asked} share={Math.min(1, (t.bytes ?? 0) / most)} small={small} move={move} pick={picked} />
         ))}
       </div>
       {!found.length && !looks && !others.error && !(more && asleep) && <p>No table{more ? "" : " or column"} has that name</p>}
       {more && !asked && <p className="pg-most">{`The largest ${tables.length.toLocaleString("en-US")} of ${total.toLocaleString("en-US")}`}</p>}
       {more && asked && asleep && <p className="pg-most">{`Only the largest ${tables.length.toLocaleString("en-US")} can be found while it's asleep`}</p>}
+      {cut && <p className="pg-most">{`Only the first ${tables.length.toLocaleString("en-US")} are here. SQL reaches the others.`}</p>}
       {others.error && !looks && (
         <p className="pg-most">
           Couldn&apos;t look through all of them.{" "}

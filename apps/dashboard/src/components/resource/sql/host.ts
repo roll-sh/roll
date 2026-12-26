@@ -5,7 +5,12 @@ import type { Dialect } from "./dialect";
 import type { Table } from "./tables";
 
 /** A branch's tables: names, columns and sizes. The largest thousand, and how many there are. */
-export type Tables = { tables: readonly Table[]; total: number };
+export type Tables = {
+  tables: readonly Table[];
+  total: number;
+  /** It has more than these, and nobody says how many. */
+  cut?: boolean;
+};
 /** What a table is made of. */
 export type Parts = Omit<PgTableParts, "definitions_hidden" | "indexes"> & {
   /** `bytes`, and how often it's `used`, are left out where the database doesn't say. */

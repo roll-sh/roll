@@ -1,4 +1,4 @@
-import { pieces, statements } from "@/lib/sql-console";
+import { pieces, scriptOf, statements } from "@/lib/sql-console";
 import type { Dialect, Refused } from "./dialect";
 import { calledOf, type Table } from "./tables";
 
@@ -65,12 +65,14 @@ export function complete(d: Dialect, sql: string, at: number, tables: readonly T
 }
 
 /** Where in it the database got lost, when its message names a word that's there once: it doesn't say the place itself. */
-export function lostAt(d: Dialect, sql: string, message: string): { from: number; to: number } | null {
+export function lostAt(d: Dialect, sql: string, message: string, statement?: number): { from: number; to: number } | null {
   const said = d.lost(message);
   if (!said) return null;
-  if (said === "end") return { from: sql.trimEnd().length, to: sql.trimEnd().length };
+  const own = statement === undefined ? undefined : scriptOf(sql, d.syntax).find((s) => s.from === statement);
+  const [start, end] = own ? [own.from, own.from + own.sql.length] : [0, sql.trimEnd().length];
+  if (said === "end") return { from: end, to: end };
   const last = said.split(".").at(-1)!.toLowerCase();
-  const found = tokens(d, sql).filter((t) => t.kind !== "note" && d.bare(t.text.replace(/^'|'$/g, "")).toLowerCase() === last);
+  const found = tokens(d, sql).filter((t) => t.from >= start && t.from < end && t.kind !== "note" && d.bare(t.text.replace(/^'|'$/g, "")).toLowerCase() === last);
   return found.length === 1 ? { from: found[0].from, to: found[0].from + found[0].text.length } : null;
 }
 
@@ -87,26 +89,23 @@ function apart(a: string, b: string) {
 export function meant(d: Dialect, sql: string, { what }: Refused, at: { from: number; to: number } | null, tables: readonly Table[]): string | null {
   if (!at || (what !== "table" && what !== "column")) return null;
   const wrong = d.bare(sql.slice(at.from, at.to));
-  const names = what === "table" ? tables.map((t) => [t.name, calledOf(t)] as const) : [...new Set(named(d, sql, tables).values())].flatMap((t) => t.columns.map(([c]) => [c, d.word(c)] as const));
+  const names = what === "table" ? tables.map((t) => [t.name, calledOf(d, t)] as const) : [...new Set(named(d, sql, tables).values())].flatMap((t) => t.columns.map(([c]) => [c, d.word(c)] as const));
   const [best] = names.map(([name, text]) => ({ text, far: apart(wrong, name.toLowerCase()) })).sort((a, b) => a.far - b.far);
   return best && best.far > 0 && best.far <= Math.min(3, Math.ceil(wrong.length / 3)) ? best.text : null;
 }
 
 /**
- * What became of each statement of a script. One `begin` without a `commit` and none of it is kept, nor, in
- * Postgres, what ran before it in the same script; a `rollback` takes back everything since the last commit.
+ * What became of each statement of a script, which is one transaction. One `begin` without a `commit` and none of it
+ * is kept, nor what ran before it in the same script; a `rollback` takes back everything since the last commit.
  */
 export function fates(d: Dialect, sql: string): ("kept" | "open" | "back")[] {
   const all = statements(sql, d.syntax).map((s) => tokens(d, s).filter((t) => t.kind !== "note" && t.text.trim()).map((t) => t.text.toLowerCase()));
   const said = all.map(() => "kept" as ReturnType<typeof fates>[number]);
   let [since, open] = [0, false];
   all.forEach(([verb, ...rest], i) => {
-    if (verb === "begin" || (verb === "start" && rest[0] === "transaction")) {
-      open = true;
-      if (!d.script) since = i;
-    }
+    if (verb === "begin" || (verb === "start" && rest[0] === "transaction")) open = true;
     const back = verb === "abort" || (verb === "rollback" && !rest.includes("to"));
-    if ((!back && verb !== "commit" && verb !== "end") || (!open && !d.script)) return;
+    if (!back && verb !== "commit" && verb !== "end") return;
     said.fill(back ? "back" : "kept", since, i + 1);
     [since, open] = [i + 1, false];
   });

@@ -1,5 +1,6 @@
 import { unheard } from "@/lib/in-time";
 import { api, ApiError, type QueryOutput } from "@/lib/roll-api";
+import { onceInTime } from "../sql/count";
 import { Refused } from "../sql/dialect";
 import { onlyReads, READ_ONLY, READ_ONLY_RESULTS } from "./only-reads";
 
@@ -31,16 +32,11 @@ export async function run(endpoint: string, sql: string, { reads, rows = 10_000,
     throw refused(unheard(e, !!reads));
   }
 }
-/** What a `select count(*)` says, or null: a question can wait two seconds for it, and no longer. */
+/** What a `select count(*)` says, or null. */
 export async function counted(endpoint: string, sql: string): Promise<number | null> {
   // Its condition is somebody's own words: what would do more than read isn't run to count.
   if (!onlyReads(sql)) return null;
-  const count = run(endpoint, sql, { reads: true, rows: 10, seconds: 2 }).then(
-    (out) => Number(out.results.at(-1)?.rows[0]?.[0] ?? NaN),
-    () => NaN,
-  );
-  const n = await Promise.race([count, new Promise<number>((late) => setTimeout(late, 2000, NaN))]);
-  return Number.isNaN(n) ? null : n;
+  return onceInTime(run(endpoint, sql, { reads: true, rows: 10, seconds: 2 }).then((out) => Number(out.results.at(-1)?.rows[0]?.[0] ?? NaN)));
 }
 const noted = (mark: string) => `/* roll:${mark} */ `;
 /** Stops what runs with this mark. Postgres lets a role stop what's its own, so it's asked as whoever ran it. */

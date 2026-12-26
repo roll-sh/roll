@@ -61,7 +61,6 @@ export const postgres: Dialect = {
   orderless: /^(json|point|xml|box|path|polygon|circle|line|lseg)$/,
   ownType,
   onlyReads,
-  script: true,
   lost: (message) => (/at end of input/i.test(message) ? "end" : (/"([^"]+)"/.exec(message)?.[1] ?? /column ([\w.]+) does not exist/i.exec(message)?.[1])),
   first: "create table products (\n  id bigint generated always as identity primary key,\n  name text not null,\n  created_at timestamptz not null default now()\n);",
 };

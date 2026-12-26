@@ -108,7 +108,7 @@ export interface Health {
 }
 
 /** A product rolld can run; `GET /v1/info` lists the ones this node runs (`ROLL_PRODUCTS`). */
-export type Product = "postgres" | "redis" | "streams" | "tasks" | "storage" | "nosql" | "queues" | "code" | "apps" | "search" | "packages";
+export type Product = "postgres" | "redis" | "sqlite" | "mysql" | "streams" | "tasks" | "storage" | "nosql" | "queues" | "code" | "apps" | "search" | "packages";
 
 export interface Info {
   version: string;

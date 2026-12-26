@@ -44,8 +44,8 @@ export function TableColumns({ table, definitions, open }: { table: Table; defin
                   </td>
                   <td role="cell">
                     {link && (
-                      <button className="pg-follow" onClick={() => open(calledOf({ schema: link.schema, name: link.table }))}>
-                        {calledOf({ schema: link.schema, name: link.table })}
+                      <button className="pg-follow" onClick={() => open(calledOf(dialect, { schema: link.schema, name: link.table }))}>
+                        {calledOf(dialect, { schema: link.schema, name: link.table })}
                         <ArrowUpRight />
                       </button>
                     )}
@@ -101,8 +101,8 @@ export function TableColumns({ table, definitions, open }: { table: Table; defin
             <h3>Points here</h3>
             {detail.referenced_by.map((l) => (
               <p key={l.schema + l.table + l.name}>
-                <button className="pg-follow" onClick={() => open(calledOf({ schema: l.schema, name: l.table }))}>
-                  {calledOf({ schema: l.schema, name: l.table })}
+                <button className="pg-follow" onClick={() => open(calledOf(dialect, { schema: l.schema, name: l.table }))}>
+                  {calledOf(dialect, { schema: l.schema, name: l.table })}
                   <ArrowUpRight />
                 </button>
                 <code>{l.their_columns.join(", ")}</code>

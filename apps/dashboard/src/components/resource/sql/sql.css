@@ -1,4 +1,4 @@
-/* Tables and SQL: a row of controls, and what's under it has all the room. */
+/* Tables and SQL of every database that has them: a row of controls, and what's under it has all the room. */
 .pg-place {
   display: flex;
   flex-direction: column;
@@ -195,6 +195,14 @@
   border-radius: 2px;
   background: color-mix(in oklab, var(--kind) 62%, var(--raised));
   transform-origin: 0 0;
+}
+/* No count and no size to show: the columns' names have that room. */
+.pg-tables[data-uncounted] [role="option"] {
+  grid-template-columns: 15px minmax(120px, 1fr) minmax(0, 2.2fr) 40px 14px;
+}
+.pg-tables[data-uncounted] em,
+.pg-tables[data-uncounted] em ~ small {
+  display: none;
 }
 .pg-tables p {
   padding: 24px var(--pad);
@@ -580,6 +588,9 @@
   .pg-tables [role="option"] {
     grid-template-columns: 15px minmax(0, 1fr) auto 66px;
     height: 48px;
+  }
+  .pg-tables[data-uncounted] [role="option"] {
+    grid-template-columns: 15px minmax(0, 1fr) auto;
   }
   .pg-tables :is(.pg-columns, em, [role="option"] > svg:last-child) {
     display: none;

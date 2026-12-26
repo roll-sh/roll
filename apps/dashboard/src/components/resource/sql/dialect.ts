@@ -1,4 +1,4 @@
-import type { SqlSyntax } from "@/lib/sql-console";
+import { statementPieces, type SqlSyntax } from "@/lib/sql-console";
 
 /** What the console and the table browser need to know of one database's SQL. No React: `<kind>/dialect.ts` has each. */
 export type Dialect = {
@@ -37,8 +37,6 @@ export type Dialect = {
   ownType?: (type: string) => boolean;
   /** Every statement of it only reads. The server has the last word. */
   onlyReads: (sql: string) => boolean;
-  /** A script is one transaction: a `begin` that's never committed takes what ran before it along. */
-  script: boolean;
   /** The word its message says it got lost at, or that the statement just ended. */
   lost: (message: string) => string | "end" | undefined;
   /** A new table to begin with. */
@@ -46,6 +44,15 @@ export type Dialect = {
 };
 /** Text as every one of them finds it with `like … escape '\'`. */
 export const inside = (s: string) => `%${s.replace(/[\\%_]/g, "\\$&")}%`;
+
+/** Its statements with an x for every text and every name in quotes: what's left are its own words. */
+export const plainStatements = (sql: string, syntax: SqlSyntax) =>
+  statementPieces(sql, syntax).map((s) =>
+    s
+      .map((p) => (p.kind === "text" || (p.kind === "name" && /^["`[]/.test(p.text)) ? " x " : p.text))
+      .join("")
+      .trim(),
+  );
 
 /** Why a database refused SQL, in its own words. */
 export class Refused extends Error {
@@ -55,6 +62,8 @@ export class Refused extends Error {
     readonly code: string,
     /** What of it a page knows how to go on from: it would have changed something and ran as SQL that only reads, somebody stopped it, or it names a table or a column that isn't there. */
     readonly what?: "writes" | "stopped" | "table" | "column",
+    /** Where the statement it's about begins in what was sent, where the database says which one it was. */
+    readonly from?: number,
   ) {
     super(message);
   }

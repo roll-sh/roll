@@ -74,6 +74,9 @@ function about(v: ResourceView): Pick<Says, "figure" | "line" | "branches" | "fi
       if (!holds || holds.used === null) return { figure: [stat("limit"), "at most"] };
       return { figure: [stat("memory"), "of " + stat("limit")], filled: { share: Math.min(1, holds.used / holds.of), line: known("keys") && many(stat("keys"), "key") } };
     }
+    case "sqlite":
+    case "mysql":
+      return { figure: [stat("size"), "stored"], line: stat("used") ? "Used " + stat("used") : "Not used yet" };
     case "bucket":
       return { figure: [stat("size"), "stored"], line: many(stat("objects"), "object") };
     case "stream":

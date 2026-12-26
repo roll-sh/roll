@@ -281,7 +281,7 @@ function changed(d: Dialect, { sql, results }: { sql: string; results: readonly 
   return [rows("kept", "changed"), rows("back", "taken back"), became.includes("open") && `${open ? open + ": the" : "The"} transaction has no commit`].filter(Boolean).join(", ");
 }
 function place(d: Dialect, sql: string, { sql: ran, error }: Wrong) {
-  const at = lostAt(d, ran, error.message);
+  const at = lostAt(d, ran, error.message, error instanceof Refused ? error.from : undefined);
   const from = sql.indexOf(ran);
   return at && { from: from + at.from, to: from + at.to };
 }

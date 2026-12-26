@@ -88,22 +88,48 @@ export function pieces(sql: string, syntax: SqlSyntax = "postgres"): Piece[] {
   return out;
 }
 
-/** Its statements, without their comments. */
-export function statementPieces(sql: string, syntax?: SqlSyntax): Piece[][] {
+/** What a program's own `;` don't end: SQLite's and MySQL's triggers and routines have statements inside. Postgres quotes them. */
+const PROGRAM = /^create\b[^;]*?\b(trigger|procedure|function|event)\b/i;
+/** Its statements as they're written, and where each begins. One that's only comments isn't one. */
+function cut(sql: string, syntax: SqlSyntax): Piece[][] {
   const out: Piece[][] = [[]];
+  /** How many `begin` and `case` are open in a program. */
+  let depth = 0;
+  let before = "";
   for (const p of pieces(sql, syntax)) {
-    if (p.kind === "code" && p.text === ";") out.push([]);
-    else out.at(-1)!.push(p.kind === "note" ? { ...p, kind: "code", text: " " } : p);
+    const word = p.text.toLowerCase();
+    if (p.kind === "code" && p.text === ";" && !depth) {
+      out.push([]);
+      before = "";
+      continue;
+    }
+    const mine = out.at(-1)!;
+    mine.push(p);
+    if (p.kind !== "name") continue;
+    if (syntax !== "postgres" && (word === "begin" || word === "case" || word === "end") && PROGRAM.test(bare(mine))) {
+      // `end if`, `end loop`: those aren't counted when they open either. `end case` is.
+      if (word !== "end") depth += before === "end" ? 0 : 1;
+      else if (!/^\s*(if|loop|while|repeat)\b/i.test(sql.slice(p.from + p.text.length))) depth = Math.max(0, depth - 1);
+    }
+    before = word;
   }
-  return out.filter((s) => s.some((p) => p.text.trim()));
+  return out.filter((s) => s.some((p) => p.kind !== "note" && p.text.trim()));
 }
-export const statements = (sql: string, syntax?: SqlSyntax): string[] =>
-  statementPieces(sql, syntax).map((s) =>
-    s
-      .map((p) => p.text)
-      .join("")
-      .trim(),
-  );
+const bare = (s: readonly Piece[]) =>
+  s
+    .map((p) => (p.kind === "note" ? " " : p.text))
+    .join("")
+    .trim();
+/** Its statements, without their comments. */
+export const statementPieces = (sql: string, syntax: SqlSyntax = "postgres"): Piece[][] => cut(sql, syntax).map((s) => s.map((p) => (p.kind === "note" ? { ...p, kind: "code", text: " " } : p)));
+export const statements = (sql: string, syntax: SqlSyntax = "postgres"): string[] => cut(sql, syntax).map(bare);
+/** Its statements to send one by one, each from its first word on: a message about one says where it is in the whole. */
+export const scriptOf = (sql: string, syntax: SqlSyntax): { sql: string; from: number }[] =>
+  cut(sql, syntax).map((s) => {
+    const first = s.find((p) => p.kind !== "note" && p.text.trim())!.from;
+    const last = s.at(-1)!;
+    return { sql: sql.slice(first, last.from + last.text.length).trimEnd(), from: first };
+  });
 
 /**
  * What in `sql` can't be taken back, said as the question asks it: a `DROP` or `TRUNCATE`, and a

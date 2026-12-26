@@ -21,7 +21,7 @@ export type Table = {
 };
 export const HELD = "Something holds it right now, as a migration does, so its size can't be read";
 /** As people call it, and as the address has it. */
-export const calledOf = (t: Pick<Table, "schema" | "name">) => (!t.schema || t.schema === "public" ? t.name : `${t.schema}.${t.name}`);
+export const calledOf = ({ home }: Pick<Dialect, "home">, t: Pick<Table, "schema" | "name">) => (t.schema === home ? t.name : `${t.schema}.${t.name}`);
 export const columnsOf = (columns: readonly { name: string; type: string }[]): Table["columns"] => columns.map(({ name, type }) => [name, type] as const);
 
 export const OPS = ["=", "≠", ">", "<", "≥", "≤", "contains", "is null", "is not null"] as const;

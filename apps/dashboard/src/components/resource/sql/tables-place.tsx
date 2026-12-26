@@ -29,7 +29,7 @@ export function Tables() {
   /** The tables whose rows somebody asked for, by what they're called. */
   const [looked, look] = useState<Readonly<Record<string, Looked>>>({});
   const all = tables.value;
-  const listed = all?.tables.find((t) => calledOf(t) === asked.table);
+  const listed = all?.tables.find((t) => calledOf(dialect, t) === asked.table);
   // Past where the list ends, one is asked for by its name.
   const past = all && !listed && all.total > all.tables.length ? asked.table : undefined;
   const others = useNamed(past ?? null);
@@ -51,16 +51,16 @@ export function Tables() {
         </Heard>
       </Shell>
     );
-  const table = listed ?? others.value?.tables.find((t) => calledOf(t) === past);
+  const table = listed ?? others.value?.tables.find((t) => calledOf(dialect, t) === past);
   if (table) {
-    const called = calledOf(table);
+    const called = calledOf(dialect, table);
     return <One key={table.id} listed={table} all={all} looked={looked[called]} look={(of) => look((was) => ({ ...was, [called]: of }))} open={open} again={listed ? tables.again : others.again} />;
   }
   return (
     <Shell>
       {asked.table && <Lost clear={() => go({ table: null, sort: null, view: null }, true)}>{`${at.name} has no such table.${all.total > all.tables.length ? "" : " These are the ones it has."}`}</Lost>}
       {all.total ? (
-        <TableList of={all} pick={(t) => open(calledOf(t))} />
+        <TableList of={all} pick={(t) => open(calledOf(dialect, t))} />
       ) : (
         <Say title="No tables yet" action={can.contents && <Button data-main onClick={() => write(dialect.first)}>Create one in SQL</Button>}>
           {`They show up here once your code or a migration makes them in ${at.name}.`}
@@ -136,7 +136,7 @@ function One({ listed, all, looked, look, open, again }: One) {
           name,
           type,
           key: table.key.includes(name),
-          to: link && calledOf({ schema: link.schema, name: link.table }),
+          to: link && calledOf(dialect, { schema: link.schema, name: link.table }),
           unsorted: large && !indexed.has(name) ? "Without an index it takes too long to sort by this" : dialect.orderless?.test(type) ? "It has no order" : undefined,
         };
       }),
@@ -145,9 +145,9 @@ function One({ listed, all, looked, look, open, again }: One) {
 
   const filter = (f: Filter) => look({ term, filters: [...filters.filter((o) => o.column !== f.column || o.op !== f.op), f] });
   /** One can lead to a partition, which is no table of its own here. */
-  const has = (called: string) => all.total > all.tables.length || all.tables.some((t) => calledOf(t) === called);
+  const has = (called: string) => all.total > all.tables.length || all.tables.some((t) => calledOf(dialect, t) === called);
   const visit = (link: Link, values: readonly string[]) => {
-    const called = calledOf({ schema: link.schema, name: link.table });
+    const called = calledOf(dialect, { schema: link.schema, name: link.table });
     if (has(called)) open(called, { term: "", filters: link.their_columns.map((column, i) => ({ column, op: "=", value: values[i] })) });
   };
   const items = (y: number, x: number): GridItem[] => {
@@ -172,9 +172,9 @@ function One({ listed, all, looked, look, open, again }: One) {
         </button>
         <span className="pg-slash">/</span>
         <Popover open={picking} onOpenChange={choose}>
-          <PopoverTrigger className="rp-place pg-branch pg-table" aria-label={"Table " + calledOf(table)}>
+          <PopoverTrigger className="rp-place pg-branch pg-table" aria-label={"Table " + calledOf(dialect, table)}>
             <Table2 />
-            <span>{calledOf(table)}</span>
+            <span>{calledOf(dialect, table)}</span>
             <ChevronDown />
           </PopoverTrigger>
           <PopoverPopup align="start" className="pg-pick pg-pick-table">
@@ -184,7 +184,7 @@ function One({ listed, all, looked, look, open, again }: One) {
               value={listed}
               pick={(t) => {
                 choose(false);
-                if (t.id !== listed.id) open(calledOf(t));
+                if (t.id !== listed.id) open(calledOf(dialect, t));
               }}
             />
           </PopoverPopup>
@@ -272,7 +272,7 @@ function One({ listed, all, looked, look, open, again }: One) {
               )
             ) : (
               <Grid
-                label={calledOf(table)}
+                label={calledOf(dialect, table)}
                 columns={columns}
                 rows={rows}
                 cut={CELL}
