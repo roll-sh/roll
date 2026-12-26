@@ -1,6 +1,8 @@
 //! Definitions from statements: what CREATE TABLE makes of its text, and what it refuses.
 
-use crate::catalog::{Column, DefaultValue, Index, IndexKind, IndexPart, StoredType, Table, same_name};
+use crate::catalog::{Action, Check, Column, DefaultValue, ForeignKey, Generated, Index, IndexKind, IndexPart, StoredType, Table, same_name};
+use crate::plan::Output;
+use mysql_parser::print::{self, Style};
 use mysql_parser::ast::{self, ColumnDefault, IndexKey, IntSize, Literal, TableElement, TableOption, TypeKind};
 use mysql_types::types::NOT_FIXED;
 use mysql_types::{Collation, Env, Error, Kind, Result, Type, Value, cast, value};
@@ -22,29 +24,17 @@ pub struct Context<'a> {
 
 /// A table without an id yet.
 pub fn create_table(schema: &str, c: &ast::CreateTable, cx: &mut Context) -> Result<Table> {
+    create_table_with(schema, c, &[], cx)
+}
+
+/// And with a query's columns after its own, but for those it has by name.
+pub fn create_table_with(schema: &str, c: &ast::CreateTable, answers: &[Output], cx: &mut Context) -> Result<Table> {
     if c.partitioning.is_some() {
         return Err(Error::unsupported("PARTITION BY"));
     }
-    let mut t = Table {
-        id: 0,
-        schema: schema.into(),
-        name: c.name.name.name.clone(),
-        columns: vec![],
-        indexes: vec![],
-        foreign_keys: vec![],
-        checks: vec![],
-        collation: 0,
-        comment: String::new(),
-        options: vec![],
-        next_column: 0,
-        next_index: 0,
-        version: 1,
-        created_ms: cx.now_ms,
-        dropped: vec![],
-        stats: None,
-    };
+    let mut t = Table { schema: schema.into(), name: c.name.name.name.clone(), version: 1, created_ms: cx.now_ms, ..Table::NONE };
     check_name(&t.name)?;
-    let collation = options(&mut t, &c.options, cx)?;
+    let collation = options(&mut t, &c.options, cx.collation)?;
     t.collation = collation.id();
 
     // Indexes come after all columns, in the order the server keeps: the primary key first, then
@@ -56,40 +46,31 @@ pub fn create_table(schema: &str, c: &ast::CreateTable, cx: &mut Context) -> Res
                 if t.column(&d.name.name).is_some() {
                     return Err(Error::new(1060, format!("Duplicate column name '{}'", d.name.name)));
                 }
-                if !d.checks.is_empty() {
-                    return Err(Error::unsupported("CHECK constraints"));
-                }
                 let column = column(d, t.next_column, collation, cx)?;
                 t.next_column += 1;
                 t.columns.push(column);
-                let one = |kind| ast::IndexDef {
-                    kind,
-                    constraint: None,
-                    name: None,
-                    parts: vec![ast::IndexPart { key: IndexKey::Column { name: d.name.clone(), length: None }, desc: false }],
-                    options: Default::default(),
-                    span: d.name.span,
-                };
                 if d.primary {
-                    indexes.push(one(ast::IndexKind::Primary));
+                    indexes.push(own_index(&d.name, ast::IndexKind::Primary));
                 }
                 if d.unique {
-                    indexes.push(one(ast::IndexKind::Unique));
+                    indexes.push(own_index(&d.name, ast::IndexKind::Unique));
                 }
             }
             TableElement::Index(i) => indexes.push(i.clone()),
-            TableElement::ForeignKey(_) => return Err(Error::unsupported("FOREIGN KEY constraints")),
-            TableElement::Check(_) => return Err(Error::unsupported("CHECK constraints")),
+            TableElement::ForeignKey(_) | TableElement::Check(_) => {}
         }
     }
-    if t.columns.is_empty() {
-        return Err(Error::new(4028, "A table must have at least one visible column."));
-    }
-    if t.columns.iter().all(|c| c.invisible) {
-        return Err(Error::new(4028, "A table must have at least one visible column."));
-    }
-    if t.columns.len() > MAX_COLUMNS {
-        return Err(Error::new(1117, "Too many columns"));
+    let own = t.columns.len();
+    for o in answers {
+        if t.columns[..own].iter().any(|c| same_name(&c.name, &o.name)) {
+            continue;
+        }
+        if t.column(&o.name).is_some() {
+            return Err(Error::new(1060, format!("Duplicate column name '{}'", o.name)));
+        }
+        let c = answered(o, t.next_column, collation)?;
+        t.columns.push(c);
+        t.next_column += 1;
     }
     if indexes.iter().filter(|i| i.kind == ast::IndexKind::Primary).count() > 1 {
         return Err(Error::new(1068, "Multiple primary key defined"));
@@ -102,9 +83,173 @@ pub fn create_table(schema: &str, c: &ast::CreateTable, cx: &mut Context) -> Res
     for i in &indexes {
         add_index(&mut t, i)?;
     }
+    for e in &c.elements {
+        match e {
+            TableElement::ForeignKey(f) => drop(add_foreign_key(&mut t, f, Some(schema))?),
+            TableElement::Check(c) => add_check(&mut t, c)?,
+            TableElement::Column(d) => d.checks.iter().try_for_each(|c| add_check(&mut t, c))?,
+            TableElement::Index(_) => {}
+        }
+    }
     cluster(&mut t);
-    auto_column(&t)?;
+    check_columns(&t)?;
     Ok(t)
+}
+
+/// A column for what a query answers: a table's column as it is (without its AUTO_INCREMENT), or an
+/// expression's type as a column can have it.
+fn answered(o: &Output, id: u32, table: Collation) -> Result<Column> {
+    if let Some(s) = &o.source {
+        let c = s.table.columns[s.column].clone();
+        return Ok(Column { id, name: o.name.clone(), nullable: o.nullable, auto_increment: false, generated: None, absent: None, invisible: false, ..c });
+    }
+    let mut ty = o.ty.clone();
+    match ty.kind {
+        Kind::Null => ty = Type::string(Kind::Char, 0, Collation::BINARY),
+        // As many digits as an INT holds are one.
+        Kind::BigInt if ty.length < 10 => ty = Type::int(Kind::Int, ty.unsigned),
+        Kind::BigInt => ty = Type::int(Kind::BigInt, ty.unsigned),
+        _ => ty.literal_bits = false,
+    }
+    let zero = if ty.is_numeric() { Some("0") } else if ty.is_blob() || matches!(ty.kind, Kind::Json | Kind::Geometry) || ty.is_temporal() { None } else { Some("") };
+    let default = match (o.nullable, zero) {
+        (true, _) => Some(DefaultValue::Null),
+        (false, Some(z)) => {
+            let text = if ty.kind == Kind::Decimal && ty.scale > 0 { format!("0.{}", "0".repeat(ty.scale as usize)) } else { z.to_string() };
+            Some(DefaultValue::Text { text, literal: false })
+        }
+        (false, None) => None,
+    };
+    let inherited = ty.collation == table;
+    Ok(Column { nullable: o.nullable, default, ty: StoredType::of(&ty, inherited), ..Column::plain(id, &o.name, &ty) })
+}
+
+/// What holds for the columns of every table, made or changed.
+pub fn check_columns(t: &Table) -> Result<()> {
+    if t.columns.iter().all(|c| c.invisible) {
+        return Err(Error::new(4028, "A table must have at least one visible column."));
+    }
+    if t.columns.len() > MAX_COLUMNS || t.next_column > u16::MAX as u32 {
+        return Err(Error::new(1117, "Too many columns"));
+    }
+    auto_column(t)
+}
+
+/// `a INT UNIQUE`: the index of one column by itself.
+pub fn own_index(column: &ast::Ident, kind: ast::IndexKind) -> ast::IndexDef {
+    let key = IndexKey::Column { name: column.clone(), length: None };
+    ast::IndexDef { kind, constraint: None, name: None, parts: vec![ast::IndexPart { key, desc: false }], options: Default::default(), span: column.span }
+}
+
+/// `AUTO_INCREMENT = n`: the last one counts.
+pub fn auto_increment_option(list: &[TableOption]) -> Option<u64> {
+    list.iter().rev().find_map(|o| match o {
+        TableOption::AutoIncrement(n) => Some(*n),
+        _ => None,
+    })
+}
+
+/// An expression as the server keeps it: columns by name alone, strings with their character set.
+fn kept(e: &ast::Expr, condition: bool) -> Result<String> {
+    if crate::walk::any(e, &mut |e| matches!(e.kind, ast::ExprKind::Subquery(_) | ast::ExprKind::Exists(_) | ast::ExprKind::InQuery { .. } | ast::ExprKind::Quantified { .. })) {
+        return Err(Error::unsupported("a subquery in a table's definition"));
+    }
+    let mut e = e.clone();
+    if condition { mysql_parser::view::condition(&mut e) } else { mysql_parser::view::value(&mut e) }
+    Ok(print::expr(&e, Style { charset: Some("utf8mb4") }))
+}
+
+pub fn add_check(t: &mut Table, c: &ast::Check) -> Result<()> {
+    let name = match &c.name {
+        Some(n) => n.name.clone(),
+        None => free_name(&format!("{}_chk_", t.name), t.checks.iter().map(|c| c.name.as_str())),
+    };
+    if t.checks.iter().any(|o| same_name(&o.name, &name)) {
+        return Err(Error::new(3822, format!("Duplicate check constraint name '{name}'.")));
+    }
+    t.checks.push(Check { name, expr: kept(&c.expr, true)?, enforced: c.enforced != Some(false) });
+    Ok(())
+}
+
+/// The name the server gives: one more than the highest it gave before.
+fn free_name<'a>(prefix: &str, taken: impl Iterator<Item = &'a str>) -> String {
+    let highest = taken.filter_map(|n| n.strip_prefix(prefix)?.parse::<u32>().ok()).max().unwrap_or(0);
+    format!("{prefix}{}", highest + 1)
+}
+
+/// A foreign key, and the index it needs. Its name. The parent is the caller's to look at.
+pub fn add_foreign_key(t: &mut Table, f: &ast::ForeignKey, schema: Option<&str>) -> Result<String> {
+    let r = &f.references;
+    let shown = f.constraint.as_ref().or(f.name.as_ref()).map_or("foreign key without name".to_string(), |n| n.name.clone());
+    if r.columns.len() != f.columns.len() {
+        return Err(Error::new(1239, format!("Incorrect foreign key definition for '{shown}': Key reference and table reference don't match")));
+    }
+    let mut columns = Vec::with_capacity(f.columns.len());
+    for c in &f.columns {
+        let Some(found) = t.column(&c.name) else { return Err(Error::new(1072, format!("Key column '{}' doesn't exist in table", c.name))) };
+        columns.push(found.id);
+    }
+    let action = |a: Option<ast::FkAction>| match a {
+        None | Some(ast::FkAction::NoAction) => Ok(Action::NoAction),
+        Some(ast::FkAction::Restrict) => Ok(Action::Restrict),
+        Some(ast::FkAction::Cascade) => Ok(Action::Cascade),
+        Some(ast::FkAction::SetNull) => Ok(Action::SetNull),
+        Some(ast::FkAction::SetDefault) => Err(Error::new(1215, "Cannot add foreign key constraint")),
+    };
+    let (on_delete, on_update) = (action(r.on_delete)?, action(r.on_update)?);
+    if on_delete == Action::SetNull || on_update == Action::SetNull {
+        if let Some(c) = columns.iter().filter_map(|c| t.column_by_id(*c)).find(|c| !c.nullable) {
+            return Err(Error::new(1830, format!("Column '{}' cannot be NOT NULL: needed in a foreign key constraint '{shown}' SET NULL", c.name)));
+        }
+    }
+    let name = match &f.constraint {
+        Some(n) => n.name.clone(),
+        None => free_name(&format!("{}_ibfk_", t.name), t.foreign_keys.iter().map(|f| f.name.as_str())),
+    };
+    if t.foreign_keys.iter().any(|o| same_name(&o.name, &name)) {
+        return Err(Error::new(1826, format!("Duplicate foreign key constraint name '{name}'")));
+    }
+    let parent_schema = r.table.schema.as_ref().map(|s| s.name.as_str()).or(schema).ok_or_else(|| Error::new(1046, "No database selected"))?.to_string();
+    if crate::family::index_for(t, &columns).is_none() {
+        let part = |c: &ast::Ident| ast::IndexPart { key: IndexKey::Column { name: c.clone(), length: None }, desc: false };
+        let own = f.constraint.clone().or(f.name.clone());
+        add_index(t, &ast::IndexDef { kind: ast::IndexKind::Plain, constraint: None, name: own, parts: f.columns.iter().map(part).collect(), options: Default::default(), span: f.span })?;
+    }
+    t.foreign_keys.push(ForeignKey {
+        name: name.clone(), columns, parent_schema, parent_table: r.table.name.name.clone(),
+        parent_columns: r.columns.iter().map(|c| c.name.clone()).collect(), on_delete, on_update,
+    });
+    Ok(name)
+}
+
+/// The parent has what a foreign key names: the columns, of the same types, under a unique key.
+pub fn check_parent(child: &Table, f: &ForeignKey, parent: &Table) -> Result<()> {
+    let mut ids = Vec::new();
+    for (c, p) in f.columns.iter().zip(&f.parent_columns) {
+        let Some(p) = parent.column(p) else {
+            return Err(Error::new(3734, format!("Failed to add the foreign key constraint. Missing column '{p}' for constraint '{}' in the referenced table '{}'", f.name, parent.name)));
+        };
+        let c = child.column_by_id(*c).expect("a foreign key's column");
+        let (a, b) = (c.ty.to_type()?, p.ty.to_type()?);
+        let same = a.kind == b.kind && a.unsigned == b.unsigned && a.scale == b.scale && a.collation == b.collation
+            || a.is_string() && b.is_string() && !a.is_blob() && !b.is_blob() && a.collation == b.collation;
+        if !same {
+            return Err(Error::new(3780, format!("Referencing column '{}' and referenced column '{}' in foreign key constraint '{}' are incompatible.", c.name, p.name, f.name)));
+        }
+        ids.push(p.id);
+    }
+    let unique = parent.indexes.iter().any(|i| i.is_unique() && i.parts.len() == ids.len() && i.parts.iter().all(|p| p.prefix.is_none() && ids.contains(&p.column)));
+    if !unique {
+        return Err(Error::new(6125, format!("Failed to add the foreign key constraint. Missing unique key for constraint '{}' in the referenced table '{}'", f.name, parent.name)));
+    }
+    Ok(())
+}
+
+/// The order SHOW has them in: what keeps the rows, then unique ones, then the others as they came.
+pub fn sort_indexes(t: &mut Table) {
+    let mut rest = t.indexes.split_off(1);
+    rest.sort_by_key(|i| i.kind != IndexKind::Unique);
+    t.indexes.append(&mut rest);
 }
 
 /// What names may be: 64 characters, none of them a NUL, and no space at the end.
@@ -118,7 +263,7 @@ pub fn check_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn options(t: &mut Table, list: &[TableOption], cx: &Context) -> Result<Collation> {
+pub fn options(t: &mut Table, list: &[TableOption], otherwise: Collation) -> Result<Collation> {
     let mut charset = None;
     let mut collate = None;
     for o in list {
@@ -159,20 +304,17 @@ fn options(t: &mut Table, list: &[TableOption], cx: &Context) -> Result<Collatio
     match (charset, collate) {
         (Some(a), Some(b)) if a.charset() != b.charset() => Err(Error::new(1253, format!("COLLATION '{}' is not valid for CHARACTER SET '{}'", b.name(), a.charset().name()))),
         (_, Some(c)) | (Some(c), None) => Ok(c),
-        (None, None) => Ok(cx.collation),
+        (None, None) => Ok(otherwise),
     }
 }
 
-fn column(d: &ast::ColumnDef, id: u32, table: Collation, cx: &mut Context) -> Result<Column> {
+pub fn column(d: &ast::ColumnDef, id: u32, table: Collation, cx: &mut Context) -> Result<Column> {
     let name = &d.name.name;
     if name.is_empty() || name.ends_with(' ') {
         return Err(Error::new(1166, format!("Incorrect column name '{name}'")));
     }
     if name.chars().count() > 64 {
         return Err(Error::new(1059, format!("Identifier name '{name}' is too long")));
-    }
-    if d.generated.is_some() {
-        return Err(Error::unsupported("generated columns"));
     }
     let (ty, inherited) = data_type(&d.ty, name, table)?;
     let nullable = d.nullable.unwrap_or(!d.primary) && !d.auto_increment;
@@ -186,7 +328,14 @@ fn column(d: &ast::ColumnDef, id: u32, table: Collation, cx: &mut Context) -> Re
     let default = match &d.default {
         Some(_) if d.auto_increment => return Err(invalid_default(name)),
         Some(x) => Some(default(x, &ty, name, nullable, cx)?),
-        None if nullable => Some(DefaultValue::Null),
+        None if nullable && d.generated.is_none() => Some(DefaultValue::Null),
+        None => None,
+    };
+    if d.generated.is_some() && (d.default.is_some() || d.auto_increment || d.on_update.is_some()) {
+        return Err(Error::new(1221, "Incorrect usage of DEFAULT and generated column"));
+    }
+    let generated = match &d.generated {
+        Some(g) => Some(Generated { expr: kept(&g.expr, false)?, stored: g.stored }),
         None => None,
     };
     let on_update_now = match &d.on_update {
@@ -204,7 +353,7 @@ fn column(d: &ast::ColumnDef, id: u32, table: Collation, cx: &mut Context) -> Re
         default,
         on_update_now,
         auto_increment: d.auto_increment,
-        generated: None,
+        generated,
         invisible: d.visible == Some(false),
         comment: d.comment.as_ref().map_or(String::new(), |c| String::from_utf8_lossy(c).into()),
         absent: None,
@@ -225,9 +374,10 @@ fn now_digits(e: &ast::Expr) -> Option<u8> {
     }
 }
 
-fn default(d: &ColumnDefault, ty: &Type, name: &str, nullable: bool, cx: &mut Context) -> Result<DefaultValue> {
+pub fn default(d: &ColumnDefault, ty: &Type, name: &str, nullable: bool, cx: &mut Context) -> Result<DefaultValue> {
     let e = match d {
-        ColumnDefault::Expr(_) => return Err(Error::unsupported("DEFAULT (expression)")),
+        // `DEFAULT (1)` is an expression all the same: SHOW CREATE TABLE has its parentheses.
+        ColumnDefault::Expr(e) => return Ok(DefaultValue::Expr(kept(e, false)?)),
         ColumnDefault::Value(e) => e,
     };
     if let Some(n) = now_digits(e) {
@@ -287,7 +437,7 @@ fn literal_value(l: &Literal, negative: bool, env: &Env) -> Result<(Value, Type)
         Literal::Decimal(s) => {
             let (d, _) = Decimal::parse(s.as_bytes()).ok_or_else(|| Error::new(1367, format!("Illegal DECIMAL '{s}' value found during parsing")))?;
             let ty = Type::decimal((d.int_digits() + d.scale() as u32).max(1), d.scale());
-            (Value::Decimal(if negative { d.neg() } else { d }), ty)
+            (Value::Decimal(if negative { -d } else { d }), ty)
         }
         Literal::Float(s) => {
             let v: f64 = s.parse().map_err(|_| Error::new(1367, format!("Illegal double '{s}' value found during parsing")))?;
@@ -300,7 +450,7 @@ fn literal_value(l: &Literal, negative: bool, env: &Env) -> Result<(Value, Type)
             };
             (Value::bytes(value.clone()), Type::varchar(c.charset().chars(value) as u32, c))
         }
-        Literal::Hex { value, .. } | Literal::Bit { value, .. } => (Value::bytes(value.clone()), Type::bits_literal(value.len() as u32)),
+        Literal::Hex { value, .. } | Literal::Bit { value, .. } => (Value::bytes(value.clone()), Type::bits_literal(value.len() as u32, matches!(l, Literal::Hex { .. }))),
         Literal::Temporal { value, .. } => (Value::bytes(value.clone()), Type::varchar(value.len() as u32, Collation::DEFAULT)),
     })
 }
@@ -565,8 +715,18 @@ fn too_long() -> Error {
     Error::new(1071, format!("Specified key was too long; max key length is {MAX_KEY} bytes"))
 }
 
+/// What rows that are older than a NOT NULL column have in it: its default, or the type's zero.
+pub fn first_value(c: &Column, ty: &Type, env: &mut Env) -> Result<Value> {
+    match &c.default {
+        None => Ok(crate::dml::zero(ty)),
+        Some(DefaultValue::Now(_)) => crate::dml::now(ty, env),
+        Some(DefaultValue::Text { .. }) => crate::dml::text_default(c, ty, env),
+        Some(DefaultValue::Null | DefaultValue::Expr(_)) => Ok(Value::Null),
+    }
+}
+
 /// The index that keeps the rows goes first; a table without a fitting one gets a hidden number.
-fn cluster(t: &mut Table) {
+pub fn cluster(t: &mut Table) {
     let whole = |i: &Index| i.parts.iter().all(|p| p.prefix.is_none() && t.column_by_id(p.column).is_some_and(|c| !c.nullable));
     let found = t.indexes.iter().position(|i| i.kind == IndexKind::Primary)
         .or_else(|| t.indexes.iter().position(|i| i.kind == IndexKind::Unique && whole(i)));

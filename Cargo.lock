@@ -6182,6 +6182,8 @@ dependencies = [
  "pg-storage",
  "serde",
  "serde_json",
+ "stacker",
+ "tempfile",
  "tenant-log",
  "tokio",
 ]

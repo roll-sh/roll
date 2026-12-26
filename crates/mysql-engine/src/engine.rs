@@ -24,8 +24,11 @@ pub struct Engine {
     pub(crate) db: Db,
     pub(crate) catalog: Catalog,
     pub(crate) names: Arc<Names>,
+    /// GET_LOCK's names, which have nothing to do with tables'.
+    pub(crate) user_locks: Arc<Names>,
     /// The connected sessions, for KILL and the process list.
     sessions: Mutex<HashMap<u32, Killer>>,
+    opened: std::time::Instant,
 }
 
 impl Engine {
@@ -33,7 +36,12 @@ impl Engine {
     pub async fn open(options: Options) -> Result<Arc<Engine>> {
         let db = options.store.open(&options.tenant).await.map_err(from_store)?;
         let catalog = Catalog::new(db.clone());
-        Ok(Arc::new(Engine { tenant: options.tenant, db, catalog, names: Arc::default(), sessions: Mutex::default() }))
+        Ok(Arc::new(Engine { tenant: options.tenant, db, catalog, names: Arc::default(), user_locks: Arc::default(), sessions: Mutex::default(), opened: std::time::Instant::now() }))
+    }
+
+    /// Seconds since it was loaded.
+    pub(crate) fn uptime(&self) -> u64 {
+        self.opened.elapsed().as_secs()
     }
 
     pub fn tenant(&self) -> &str {
@@ -80,7 +88,11 @@ impl Engine {
         self.sessions.lock().unwrap().insert(connection_id, killer);
     }
 
-    pub(crate) fn leave(&self, connection_id: u32) {
-        self.sessions.lock().unwrap().remove(&connection_id);
+    /// A session ended. Its id may have another session by now (`COM_RESET_CONNECTION`).
+    pub(crate) fn leave(&self, connection_id: u32, killer: &Killer) {
+        let mut sessions = self.sessions.lock().unwrap();
+        if sessions.get(&connection_id).is_some_and(|k| k.is(killer)) {
+            sessions.remove(&connection_id);
+        }
     }
 }
