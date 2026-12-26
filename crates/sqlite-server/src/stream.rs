@@ -75,6 +75,12 @@ impl Stream {
 
     /// Before each request of a client, whose answer may take so much.
     pub fn begin(&mut self, room: usize, cfg: &Config) {
+        self.told.begin();
+        self.go_on(room, cfg);
+    }
+
+    /// The same for one that goes on with what an earlier one began: a cursor.
+    pub fn go_on(&mut self, room: usize, cfg: &Config) {
         self.until = Instant::now() + cfg.request_time;
         self.restore(room);
     }
@@ -120,6 +126,15 @@ impl Stream {
         Err(e)
     }
 
+    /// An error for its client. Once something of the request was committed, none says that nothing was done, or to try again: whoever
+    /// does all of it again would do that twice. (Every error of a stream's requests and of a batch's steps goes through here.)
+    pub fn failed(&self, e: Failure) -> Failure {
+        if self.told.committed() && matches!(e.code, "busy" | "unavailable") {
+            return Failure::new("NOT_RUN", "this wasn't run, because too much is in progress or the database can't be reached. What was committed before it in the same request is kept: don't send that again");
+        }
+        e
+    }
+
     pub fn dead(&self) -> bool {
         self.dead.is_some()
     }
@@ -161,7 +176,7 @@ impl Stream {
             return Err(why.clone());
         }
         if now >= self.until {
-            return Err(Failure::new("REQUEST_TIMEOUT", format!("the request ran for {} s: send less at once", cfg.request_time.as_secs())));
+            return Err(Failure::new("REQUEST_TIMEOUT", format!("the request ran for {} s, and this wasn't run any more: send less at once", cfg.request_time.as_secs())));
         }
         if self.conn.is_none() {
             match connect(&self.caller, &self.told).await {
@@ -171,7 +186,7 @@ impl Stream {
                     self.here()?;
                 }
                 Err(e) => {
-                    self.dead = Some(e.clone());
+                    self.dead = Some(closed());
                     return Err(e);
                 }
             }
@@ -188,7 +203,7 @@ impl Stream {
             && !matches!(e, Error::Sql(_))
         {
             self.conn = None;
-            self.dead = Some(Failure::new("STREAM_CLOSED", e.to_string()));
+            self.dead = Some(closed());
         }
         let writing = self.conn.as_ref().is_some_and(|c| c.state().writing);
         self.writing = if writing { self.writing.or(Some(self.last_used)) } else { None };
@@ -233,6 +248,12 @@ impl Stream {
         // (Last: what was read while the lease was good is true until then.)
         self.here()
     }
+}
+
+/// What a stream says once it has lost its connection. (Why was said to the request that lost it, and what is known of a transaction
+/// it had open: a COMMIT may have been on its way.)
+fn closed() -> Failure {
+    Failure::new("STREAM_CLOSED", "an earlier error closed the stream, and this wasn't run. If a transaction was open, only that error says what became of it")
 }
 
 /// A connection of the caller's database, which is woken if it sleeps.
@@ -288,7 +309,7 @@ pub enum Entry {
     Row(Vec<sqlite_worker::Value>, Hold),
     End(Ran),
     StepError { step: u32, error: Failure },
-    /// The batch can't go on.
+    /// The batch can't go on: the step that would have been next, or that ran, has this error, and nothing after it runs.
     Error(Failure),
 }
 
@@ -337,6 +358,11 @@ impl Run {
         self.steps.len()
     }
 
+    /// The step that failed, if the batch ended before its last one.
+    pub fn failed(&self) -> Option<usize> {
+        self.failed.then_some(self.ended.len())
+    }
+
     /// The next entry; none when the batch is over.
     pub async fn next(&mut self, stream: &mut Stream, cfg: &Config) -> Option<Entry> {
         loop {
@@ -355,6 +381,10 @@ impl Run {
                 self.ended.push(None);
                 continue;
             }
+            if stream.room() == 0 {
+                self.fail(Failure::new("SQLITE_TOOBIG", format!("the answer is larger than {} MB: this wasn't run, nor anything after it. A transaction that was open is rolled back", cfg.answer_bytes >> 20)));
+                continue;
+            }
             let at = self.ended.len() as u32;
             let started = match stream.ready(cfg).await {
                 Ok((c, bounds)) => c.start(step.asked.statement(), bounds).await.map_err(|e| {
@@ -365,7 +395,7 @@ impl Run {
             };
             match started {
                 Ok(()) => self.running = Some((at, false)),
-                Err(e) => self.fail(e),
+                Err(e) => self.fail(stream.failed(e)),
             }
         }
     }
@@ -419,7 +449,7 @@ impl Run {
             }
             Err(e) => {
                 stream.after(Some(&e));
-                return self.fail(e.into());
+                return self.fail(stream.failed(e.into()));
             }
         }
         self.running = Some((step, true));

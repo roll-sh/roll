@@ -98,7 +98,12 @@ impl Databases {
         let node = if clustered { cluster.node_id().to_string() } else { args.node.clone() };
         let log = Log::start(&node, pg_storage::Objects::new(storage)?, LogConfig::default()).await?;
         // (Where the kernel doesn't say: a developer's machine.)
-        let room = Room::of(crate::supervise::total_memory_mb().unwrap_or(16 << 10));
+        let memory = crate::supervise::total_memory_mb().unwrap_or(16 << 10);
+        // (8 GB, as a machine with so much says it.)
+        if memory < 7_000 {
+            tracing::warn!(memory_mb = memory, "roll sqlite and roll mysql need a node of 8 GB: with less, a few clients can take the room for all large answers, and those are smaller (docs/databases/README.md)");
+        }
+        let room = Room::of(memory);
         let domain = |product: &str| args.edge.enabled.then(|| args.edge.hostnames().product_domain(product));
         let region = if args.edge.enabled { args.edge.region.as_str() } else { "local" };
 

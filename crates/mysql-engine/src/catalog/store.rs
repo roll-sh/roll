@@ -15,7 +15,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::collections::HashMap;
 use std::marker::PhantomData;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -32,6 +32,8 @@ pub struct Catalog {
     /// The tables whose foreign keys name a table.
     children: Mutex<HashMap<Name, Arc<[Name]>>>,
     routines: Mutex<HashMap<Name, Arc<Routine>>>,
+    /// Counts the changes. What was read while one was stored may be from before it, and isn't kept.
+    changes: AtomicU64,
     /// The last table id given to anybody.
     given_id: Mutex<u32>,
     /// Temporary tables that a crash left are gone.
@@ -45,15 +47,19 @@ pub struct Catalog {
 
 impl Catalog {
     pub fn new(db: Db) -> Catalog {
-        Catalog { db, schemas: Mutex::default(), relations: Mutex::default(), children: Mutex::default(), routines: Mutex::default(), counts: Mutex::default(), swept: AtomicBool::new(false), given_id: Mutex::new(0), moved: Mutex::default() }
+        Catalog { db, schemas: Mutex::default(), relations: Mutex::default(), children: Mutex::default(), routines: Mutex::default(), counts: Mutex::default(), swept: AtomicBool::new(false), changes: AtomicU64::new(0), given_id: Mutex::new(0), moved: Mutex::default() }
     }
 
     pub async fn schema(&self, name: &str) -> Result<Option<Arc<Schema>>> {
         if let Some(s) = self.schemas.lock().unwrap().get(name) {
             return Ok(Some(s.clone()));
         }
+        let changes = self.changes.load(Ordering::Acquire);
         let Some(s) = self.read::<Schema>(&keys::schema(name)).await?.map(Arc::new) else { return Ok(None) };
-        self.schemas.lock().unwrap().insert(name.into(), s.clone());
+        let mut schemas = self.schemas.lock().unwrap();
+        if self.changes.load(Ordering::Acquire) == changes {
+            schemas.insert(name.into(), s.clone());
+        }
         Ok(Some(s))
     }
 
@@ -62,6 +68,7 @@ impl Catalog {
         if let Some(r) = known {
             return self.counted(schema, name, r).await.map(Some);
         }
+        let changes = self.changes.load(Ordering::Acquire);
         let Some(mut r) = self.read::<Relation>(&keys::relation(schema, name)).await? else { return Ok(None) };
         if let Relation::Table(t) = &mut r {
             let mut stats: Stats = self.read(&keys::stats(t.id)).await?.unwrap_or_default();
@@ -71,7 +78,10 @@ impl Catalog {
             self.counts.lock().unwrap().insert(t.id, (Instant::now(), 0));
         }
         let r = Arc::new(r);
-        self.relations.lock().unwrap().entry(schema.into()).or_default().insert(name.into(), r.clone());
+        let mut relations = self.relations.lock().unwrap();
+        if self.changes.load(Ordering::Acquire) == changes {
+            relations.entry(schema.into()).or_default().insert(name.into(), r.clone());
+        }
         Ok(Some(r))
     }
 
@@ -151,8 +161,12 @@ impl Catalog {
         if let Some(c) = self.children.lock().unwrap().get(parent) {
             return Ok(c.clone());
         }
+        let changes = self.changes.load(Ordering::Acquire);
         let found: Arc<[Name]> = self.list::<Name>(keys::children(parent)).await?.into();
-        self.children.lock().unwrap().insert(parent.clone(), found.clone());
+        let mut children = self.children.lock().unwrap();
+        if self.changes.load(Ordering::Acquire) == changes {
+            children.insert(parent.clone(), found.clone());
+        }
         Ok(found)
     }
 
@@ -185,8 +199,12 @@ impl Catalog {
         if let Some(r) = self.routines.lock().unwrap().get(n) {
             return Ok(Some(r.clone()));
         }
+        let changes = self.changes.load(Ordering::Acquire);
         let Some(r) = self.read::<Routine>(&keys::program(n)).await?.map(Arc::new) else { return Ok(None) };
-        self.routines.lock().unwrap().insert(n.clone(), r.clone());
+        let mut routines = self.routines.lock().unwrap();
+        if self.changes.load(Ordering::Acquire) == changes {
+            routines.insert(n.clone(), r.clone());
+        }
         Ok(Some(r))
     }
 
@@ -324,6 +342,16 @@ impl Change<'_> {
         self.write(keys::temporary(table), there.then_some(&table)).await
     }
 
+    /// An index of a table has entries before the table's definition has it, or no more.
+    pub async fn mark_unfinished(&self, table: u32, index: u32, there: bool) -> Result<()> {
+        self.write(keys::unfinished(table, index), there.then_some(&(table, index))).await
+    }
+
+    /// A table is as good as new to a snapshot from before, whatever changed.
+    pub fn made_anew(&mut self, n: Name) {
+        self.moved.push(n);
+    }
+
     /// Every row and index entry of a table whose id nobody will use again.
     pub fn drop_rows(&self, t: &Table) -> Result<()> {
         for i in &t.indexes {
@@ -378,6 +406,7 @@ impl Change<'_> {
     /// Stored, and then known to everybody.
     pub async fn commit(self) -> Result<()> {
         let done = self.tx.commit().await.map_err(from_store);
+        self.catalog.changes.fetch_add(1, Ordering::AcqRel);
         // After an error too: whether it was stored isn't sure, so the next reader looks.
         let mut schemas = self.catalog.schemas.lock().unwrap();
         for (name, s) in self.schemas {

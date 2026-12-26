@@ -359,7 +359,10 @@ hidden lim: select 1 from app.pair join (select 77 as secret) x using (secret)
   ! 1143 42000 SELECT command denied to user 'lim'@'localhost' for column 'secret' in table 'pair'
 hidden lim: select 1 from app.pair natural join (select 77 as secret) x
   ! 1143 42000 SELECT command denied to user 'lim'@'localhost' for column 'secret' in table 'pair'
-givers pal: select * from appzx.t
-  ! 1045 28000 Access denied for user 'pal'@'localhost' (using password: YES)
-givers both: select * from hr.pay
-  ! 1045 28000 Access denied for user 'both'@'localhost' (using password: YES)
+definitions root: create table app.d17 (a int, c varchar(20), b varchar(300) default (json_merge('1', '2')))
+definitions root: create table app.g17 (a int, c varchar(20), b varchar(300) as (json_merge('1', '2')))
+definitions root: create table app.c17 (a int, c varchar(20), b int, check ((json_merge('1', '2')) = 1))
+rv2_more eve: create table mine.inbox (a int) partition by hash (mine.steal(a)) partitions 2
+  ! 1564 HY000 This partition function is not allowed
+rv2_more eve: alter table mine.plain partition by hash (mine.steal(a)) partitions 2
+  ! 1564 HY000 This partition function is not allowed

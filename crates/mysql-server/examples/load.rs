@@ -1,7 +1,8 @@
 //! A dump's million rows as `mysql` sends them, and what they cost: rows a second, memory, and what goes
 //! to object storage (in memory here, and taken off what the process has): `cargo run --release -p mysql-server --example load -- [rows] [bytes a statement] [bare] [once]`.
 //! `bare`: without the two indexes beside the primary key, to see what they cost. `once`: all in one
-//! transaction, as `mysqldump --no-autocommit` has it.
+//! transaction, as `mysqldump --no-autocommit` has it. `at=127.0.0.1:3307`: into the MySQL there, to compare; its user
+//! `app.my-1` has the password of `tests/common`, and has logged in since it started.
 
 #[path = "../tests/common/mod.rs"]
 #[allow(dead_code)]
@@ -14,6 +15,9 @@ use std::time::{Duration, Instant};
 use tenant_log::{Log, LogConfig};
 use tokio::net::TcpListener;
 
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 /// This process's memory in MB, without the objects: none of them is deleted this soon.
 fn memory(log: &Log) -> i64 {
     let s = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
@@ -24,6 +28,7 @@ fn memory(log: &Log) -> i64 {
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn main() {
     let bare = std::env::args().any(|a| a == "bare");
+    let there = std::env::args().find_map(|a| a.strip_prefix("at=").map(|a| a.parse().expect("an address")));
     let mut args = std::env::args().skip(1).filter_map(|a| a.parse::<usize>().ok());
     let (rows, statement) = (args.next().unwrap_or(1_000_000), args.next().unwrap_or(1 << 20));
     let keys = if bare { "" } else { ", UNIQUE KEY email (email), KEY customer (customer, made)" };
@@ -33,13 +38,15 @@ async fn main() {
     let spill = tempfile::tempdir().unwrap();
     let store = kv_store::Store::new(log.clone(), kv_store::StoreOptions { spill_dir: Some(spill.path().into()), ..Default::default() }).unwrap();
     store.create("mysql/my-1", Duration::from_secs(3600)).await.unwrap();
-    let node = Node::new(Config::default(), Arc::new(Users::default()), Mysql { store, work: mysql_engine::Work::new(mysql_engine::WorkOptions::new(std::env::temp_dir())).unwrap() });
+    let config = Config::default();
+    let counted = config.memory.clone();
+    let node = Node::new(config, Arc::new(Users::default()), Mysql { store: store.clone(), work: mysql_engine::Work::new(mysql_engine::WorkOptions::new(std::env::temp_dir())).unwrap() });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(node.clone().serve_listener(listener, None));
-    let mut c = Client::connect(addr, "app.my-1").await;
+    let mut c = Client::connect(there.unwrap_or(addr), "app.my-1").await;
     for sql in [
-        "CREATE DATABASE shop", "USE shop", "SET unique_checks = 0, foreign_key_checks = 0, sql_mode = 'NO_AUTO_VALUE_ON_ZERO'",
+        "DROP DATABASE IF EXISTS shop", "CREATE DATABASE shop", "USE shop", "SET unique_checks = 0, foreign_key_checks = 0, sql_mode = 'NO_AUTO_VALUE_ON_ZERO'",
         &table,
         "LOCK TABLES orders WRITE", "ALTER TABLE orders DISABLE KEYS",
     ] {
@@ -52,7 +59,8 @@ async fn main() {
     println!("{} MB of memory at first", memory(&log));
     let (began, mut sent, mut statements, mut slowest) = (Instant::now(), 0usize, 0, Duration::ZERO);
     let mut id = 1;
-    let mut most = 0;
+    // At most: of the process, counted for the database, unflushed, and the node's cache of blocks.
+    let mut most = [0; 4];
     while id <= rows {
         let mut sql = String::with_capacity(statement + 512);
         sql += "INSERT INTO `orders` VALUES ";
@@ -71,7 +79,9 @@ async fn main() {
         let at = Instant::now();
         c.query(&sql).await.unwrap();
         slowest = slowest.max(at.elapsed());
-        most = most.max(memory(&log));
+        let s = store.stats();
+        let now = [memory(&log), (counted.held() >> 20) as i64, (s.unflushed_bytes >> 20) as i64, (s.cache.memory_bytes >> 20) as i64];
+        (0..4).for_each(|n| most[n] = most[n].max(now[n]));
         if statements % 32 == 0 {
             println!("{id:>9} rows, {:>6.1} s, {} MB of memory", began.elapsed().as_secs_f64(), memory(&log));
         }
@@ -82,7 +92,7 @@ async fn main() {
     let took = began.elapsed().as_secs_f64();
     let after = log.stats();
     println!("{rows} rows in {took:.1} s: {:.0} rows/s, {:.1} MB/s of SQL; {statements} statements, the slowest {slowest:?}", rows as f64 / took, sent as f64 / 1e6 / took);
-    println!("{most} MB of memory at most");
+    println!("{} MB of memory at most; of it {} MB counted for the database between statements, {} MB written and not in tables yet, {} MB the node's cache", most[0], most[1], most[2], most[3]);
     println!("{} PUTs of {:.0} MB, for {:.0} MB of SQL", after.puts - before.puts, (after.bytes_put - before.bytes_put) as f64 / 1e6, sent as f64 / 1e6);
     let at = Instant::now();
     let r = c.query("SELECT COUNT(*), COUNT(DISTINCT email), SUM(customer) FROM orders").await.unwrap();

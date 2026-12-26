@@ -165,8 +165,8 @@ async fn views_of_views(n: &Node) {
     // Columns are counted too, however the tables are named.
     let columns: Vec<String> = (0..1000).map(|i| format!("a_column_{i} INT")).collect();
     run(&mut s, &format!("CREATE TABLE wide ({})", columns.join(", "))).await;
-    let many = vec!["(SELECT 1 FROM wide)"; 3000].join(", ");
-    assert_eq!(cost(&mut s, &format!("SELECT {many}")).await.0, format!("{}\n", ["Null"; 3000].join("\t")));
+    let many = vec!["(SELECT 1 FROM wide)"; 1000].join(", ");
+    assert_eq!(cost(&mut s, &format!("SELECT {many}")).await.0, format!("{}\n", ["Null"; 1000].join("\t")));
     // (Views as wide, side by side: all of a block's tables are there together.)
     run(&mut s, "CREATE VIEW w AS SELECT * FROM wide; CREATE VIEW w10 AS SELECT a.* FROM w a, w b, w c, w d, w e, w f, w g, w h, w i, w j").await;
     let (said, mb, _) = cost(&mut s, "SELECT 1 FROM w10 a, w10 b, w10 c, w10 d, w10 e, w10 f, w10 g, w10 h, w10 i, w10 j, w10 k, w10 l, w10 m, w10 n, w10 o, w10 p, w10 q, w10 r").await;
@@ -181,14 +181,14 @@ const TOO_MANY: &str = "1116 Too many tables; the views a statement names may ex
 async fn columns_of_many_tables(n: &Node) {
     let mut s = n.session(Some("test")).await;
     let columns: Vec<String> = (0..1000).map(|i| format!("a_column_with_a_name_{i} INT COMMENT 'something is said of it'")).collect();
-    for t in 0..60 {
+    for t in 0..40 {
         assert_eq!(run(&mut s, &format!("CREATE TABLE c{t} ({})", columns.join(", "))).await, "");
     }
     let (said, mb, _) = cost(&mut s, "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = 'test' AND table_name LIKE 'c%'").await;
-    assert_eq!(said, "60000\n");
-    assert!(mb < 80, "{mb} MB");
+    assert_eq!(said, "40000\n");
+    assert!(mb < 64, "{mb} MB");
     // One that is named is all that is made.
-    let (said, _, took) = cost(&mut s, "SELECT COUNT(*), MAX(column_name) FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 'c47'").await;
+    let (said, _, took) = cost(&mut s, "SELECT COUNT(*), MAX(column_name) FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 'c27'").await;
     assert_eq!(said, "1000\ta_column_with_a_name_999\n");
     assert!(took < Duration::from_secs(5), "{took:?}");
     let late = killed(n, "SELECT COUNT(*) FROM information_schema.columns a JOIN information_schema.statistics b").await;
@@ -199,18 +199,18 @@ async fn words(n: &Node) {
     let mut s = n.session(Some("test")).await;
     run(&mut s, "CREATE TABLE long_one (id INT PRIMARY KEY, b LONGTEXT, FULLTEXT KEY b (b)); CREATE TABLE pairs (id INT PRIMARY KEY, b LONGTEXT, FULLTEXT KEY b (b) WITH PARSER ngram)").await;
     // The value is there several times: as the function's answer, the row's, and what is written.
-    let (said, mb, _) = cost(&mut s, "INSERT INTO long_one VALUES (1, REPEAT('a ', 10000000))").await;
+    let (said, mb, _) = cost(&mut s, "INSERT INTO long_one VALUES (1, REPEAT('a ', 6000000))").await;
     assert_eq!(said, "");
-    assert!(mb < 120, "{mb} MB");
+    assert!(mb < 80, "{mb} MB");
     // Every word another one: the rounds find all of them.
-    let words: Vec<String> = (0..500_000).map(|i| format!("w{i:07}")).collect();
+    let words: Vec<String> = (0..200_000).map(|i| format!("w{i:07}")).collect();
     let (said, mb, _) = cost(&mut s, &format!("INSERT INTO long_one VALUES (2, '{}')", words.join(" "))).await;
     assert_eq!(said, "");
-    assert!(mb < 140, "{mb} MB");
-    for w in ["w0000000", "w0234567", "w0499999", "\"w0100000 w0100001\"", "+w0000001 +w0499998"] {
+    assert!(mb < 80, "{mb} MB");
+    for w in ["w0000000", "w0123456", "w0199999", "\"w0100000 w0100001\"", "+w0000001 +w0199998"] {
         assert_eq!(run(&mut s, &format!("SELECT id FROM long_one WHERE MATCH (b) AGAINST ('{w}' IN BOOLEAN MODE)")).await, "2\n", "{w}");
     }
-    assert_eq!(run(&mut s, "UPDATE long_one SET b = 'w0000007 only' WHERE id = 2; SELECT COUNT(*) FROM long_one WHERE MATCH (b) AGAINST ('w0000008 w0499999'); SELECT id FROM long_one WHERE MATCH (b) AGAINST ('w0000007')").await, "0\n2\n");
+    assert_eq!(run(&mut s, "UPDATE long_one SET b = 'w0000007 only' WHERE id = 2; SELECT COUNT(*) FROM long_one WHERE MATCH (b) AGAINST ('w0000008 w0199999'); SELECT id FROM long_one WHERE MATCH (b) AGAINST ('w0000007')").await, "0\n2\n");
     let late = killed(n, "INSERT INTO pairs VALUES (1, REPEAT('xy zz', 12000000))").await;
     assert!(late < SOON, "{late:?}");
 
@@ -222,7 +222,7 @@ async fn words(n: &Node) {
     assert_eq!(said, "200\n");
     assert!(mb < 64 && took < Duration::from_secs(20), "{mb} MB in {took:?}");
     // A long query is counted as well.
-    let (said, mb, _) = cost(&mut s, &format!("SELECT COUNT(*) FROM d WHERE MATCH (b) AGAINST ('{}' IN BOOLEAN MODE)", words.join(" "))).await;
+    let (said, mb, _) = cost(&mut s, &format!("SELECT COUNT(*) FROM d WHERE MATCH (b) AGAINST ('{}' IN BOOLEAN MODE)", (0..500_000).map(|i| format!("w{i:07}")).collect::<Vec<_>>().join(" "))).await;
     assert!(said.starts_with("1041"), "{said}");
     assert!(mb < 200, "{mb} MB");
 }

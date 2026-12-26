@@ -97,6 +97,7 @@ pub fn create_table_with(schema: &str, c: &ast::CreateTable, answers: &[Output],
             TableElement::Index(_) => {}
         }
     }
+    t.tidy_parts();
     cluster(&mut t);
     check_columns(&t)?;
     Ok(t)
@@ -158,9 +159,6 @@ pub fn auto_increment_option(list: &[TableOption]) -> Option<u64> {
 
 /// An expression as the server keeps it: columns by name alone, strings with their character set.
 pub fn kept(e: &ast::Expr, condition: bool) -> Result<String> {
-    if crate::walk::any(e, &mut |e| matches!(e.kind, ast::ExprKind::Subquery(_) | ast::ExprKind::Exists(_) | ast::ExprKind::InQuery { .. } | ast::ExprKind::Quantified { .. })) {
-        return Err(Error::unsupported("a subquery in a table's definition"));
-    }
     let mut e = e.clone();
     if condition { mysql_parser::view::condition(&mut e) } else { mysql_parser::view::value(&mut e) }
     Ok(print::expr(&e, Style { charset: Some("utf8mb4"), ..Style::default() }))
@@ -343,7 +341,7 @@ pub fn column(d: &ast::ColumnDef, id: u32, table: Collation, cx: &mut Context) -
     if d.primary && d.nullable == Some(true) {
         return Err(Error::new(1171, "All parts of a PRIMARY KEY must be NOT NULL; if you need NULL in a key, use UNIQUE instead"));
     }
-    let numeric = ty.is_integer() && !matches!(ty.kind, Kind::Bit | Kind::Year) || ty.is_real();
+    let numeric = ty.is_integer() && !matches!(ty.kind, Kind::Bit | Kind::Year);
     if d.auto_increment && !numeric {
         return Err(Error::new(1063, format!("Incorrect column specifier for column '{name}'")));
     }
@@ -357,7 +355,7 @@ pub fn column(d: &ast::ColumnDef, id: u32, table: Collation, cx: &mut Context) -
         return Err(Error::new(1221, "Incorrect usage of DEFAULT and generated column"));
     }
     let generated = match &d.generated {
-        Some(g) => Some(Generated { expr: kept(&g.expr, false)?, stored: g.stored }),
+        Some(g) => Some(Generated { expr: kept(&g.expr, false)?, stored: g.stored, part: false }),
         None => None,
     };
     let on_update_now = match &d.on_update {
@@ -666,7 +664,19 @@ pub fn add_index(t: &mut Table, d: &ast::IndexDef) -> Result<()> {
     let mut size = 0;
     let mut first = String::new();
     for p in &d.parts {
-        let IndexKey::Column { name, length } = &p.key else { return Err(Error::unsupported("functional indexes")) };
+        let (name, length) = match &p.key {
+            IndexKey::Column { name, length } => (name, length),
+            IndexKey::Expr(e) => {
+                let column = part_column(t.next_column, e, kind)?;
+                if first.is_empty() || !t.columns.iter().any(|c| c.is_part() && parts.iter().any(|q| q.column == c.id)) {
+                    first = "functional_index".into();
+                }
+                parts.push(IndexPart { column: column.id, prefix: None, desc: p.desc });
+                t.next_column += 1;
+                t.columns.push(column);
+                continue;
+            }
+        };
         let Some(at) = t.columns.iter().position(|c| same_name(&c.name, &name.name)) else {
             return Err(Error::new(1072, format!("Key column '{}' doesn't exist in table", name.name)));
         };
@@ -756,6 +766,45 @@ pub fn add_index(t: &mut Table, d: &ast::IndexDef) -> Result<()> {
     Ok(())
 }
 
+/// The column that has the values of a functional index's part. Its type is known when the table's
+/// other columns are (`Session::define_rules`).
+fn part_column(id: u32, e: &ast::Expr, kind: IndexKind) -> Result<Column> {
+    match kind {
+        IndexKind::Primary => return Err(Error::new(3756, "The primary key cannot be a functional index")),
+        IndexKind::FullText => return Err(Error::new(3759, "Fulltext functional index is not supported.")),
+        _ => {}
+    }
+    if matches!(e.kind, ast::ExprKind::Column(_)) {
+        return Err(Error::new(3762, "Functional index on a column is not supported. Consider using a regular index instead."));
+    }
+    let generated = Some(Generated { expr: kept(e, false)?, stored: false, part: true });
+    Ok(Column { generated, invisible: true, default: None, ..Column::plain(id, &format!("\0{id}"), &Type::new(Kind::Null)) })
+}
+
+/// 3837 when a functional index reads the column: then it keeps its name.
+pub fn not_used(t: &Table, column: &str) -> Result<()> {
+    let names = |e: &str| crate::partitions::names_in(e).iter().any(|n| same_name(n, column));
+    if t.columns.iter().filter_map(Column::part).any(names) {
+        return Err(Error::new(3837, format!("Column '{column}' has a functional index dependency and cannot be dropped or renamed.")));
+    }
+    Ok(())
+}
+
+/// The keys that functional parts are in are short enough: known once the parts have their types.
+pub fn check_part_sizes(t: &Table) -> Result<()> {
+    for i in t.indexes.iter().filter(|i| i.parts.iter().any(|p| t.column_by_id(p.column).is_some_and(Column::is_part))) {
+        let mut size = 0;
+        for p in &i.parts {
+            let ty = t.column_by_id(p.column).expect("an index's column").ty.to_type()?;
+            size += p.prefix.map_or_else(|| ty.max_bytes().unwrap_or(8), |n| n as u64 * ty.charset().max_len() as u64);
+        }
+        if size > MAX_KEY {
+            return Err(too_long());
+        }
+    }
+    Ok(())
+}
+
 fn wrong_prefix() -> Error {
     Error::new(1089, "Incorrect prefix key; the used key part isn't a string, the used length is longer than the key part, or the storage engine doesn't support unique prefix keys")
 }
@@ -774,11 +823,15 @@ pub fn first_value(c: &Column, ty: &Type, env: &mut Env) -> Result<Value> {
     }
 }
 
+/// Every row has a key of its own in the index: whole columns that are never NULL.
+pub fn is_whole(t: &Table, i: &Index) -> bool {
+    i.parts.iter().all(|p| p.prefix.is_none() && t.column_by_id(p.column).is_some_and(|c| !c.nullable))
+}
+
 /// The index that keeps the rows goes first; a table without a fitting one gets a hidden number.
 pub fn cluster(t: &mut Table) {
-    let whole = |i: &Index| i.parts.iter().all(|p| p.prefix.is_none() && t.column_by_id(p.column).is_some_and(|c| !c.nullable));
     let found = t.indexes.iter().position(|i| i.kind == IndexKind::Primary)
-        .or_else(|| t.indexes.iter().position(|i| i.kind == IndexKind::Unique && whole(i)));
+        .or_else(|| t.indexes.iter().position(|i| i.kind == IndexKind::Unique && is_whole(t, i)));
     let first = match found {
         Some(at) => t.indexes.remove(at),
         None => {

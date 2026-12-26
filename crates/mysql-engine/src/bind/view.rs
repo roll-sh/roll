@@ -160,7 +160,7 @@ impl Binder<'_> {
                 Ok((Tree::Item(usize::MAX), vec![]))
             }
             // Of a view in it, of what we don't do, of views in circles and of too many it says so itself.
-            Fail::Error(e) if matches!(e.code, 1041 | 1116 | 1235 | 1317 | 1345 | 1462 | 1927) => Err(e.into()),
+            Fail::Error(e) if matches!(e.code, 1041 | 1116 | 1235 | 1317 | 1345 | 1462 | 1927 | 3024) => Err(e.into()),
             Fail::Error(_) => Err(invalid(name).into()),
         }
     }

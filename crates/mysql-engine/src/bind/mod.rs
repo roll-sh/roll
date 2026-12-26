@@ -12,6 +12,7 @@ mod expr;
 mod grown;
 mod json;
 mod partitions;
+pub mod parts;
 mod query;
 pub mod rules;
 mod view;
@@ -173,9 +174,8 @@ pub struct Binder<'a> {
     optional_side: bool,
     /// Kept for a view, which is stored with its names in full.
     pub resolved: Option<Resolved>,
-    /// In a table's own definition, which can't have a stored function: it would run for whoever writes
-    /// to the table, as them. The error of one there, without its name.
-    refuses: Option<(u16, String)>,
+    /// In a table's own definition.
+    definition: Option<rules::Definition>,
 }
 
 struct Cte {
@@ -276,7 +276,7 @@ impl<'a> Binder<'a> {
     }
 
     pub fn new(settings: Settings<'a>, relations: &'a Relations, params: &'a [(Value, Type)]) -> Binder<'a> {
-        Binder { settings, types: Typing { env: settings.env }, relations, params, blocks: Vec::new(), ctes: Vec::new(), missing: Vec::new(), views: 0, shared: false, varying: 0, naming: Naming::Read, notes: BTreeMap::new(), rereads: false, regroup: None, apart: 0, reread: Vec::new(), locks: false, changing: false, optional_side: false, resolved: None, refuses: None }
+        Binder { settings, types: Typing { env: settings.env }, relations, params, blocks: Vec::new(), ctes: Vec::new(), missing: Vec::new(), views: 0, shared: false, varying: 0, naming: Naming::Read, notes: BTreeMap::new(), rereads: false, regroup: None, apart: 0, reread: Vec::new(), locks: false, changing: false, optional_side: false, resolved: None, definition: None }
     }
 
     fn block(&mut self) -> &mut Block {
@@ -318,10 +318,21 @@ impl<'a> Binder<'a> {
         out
     }
 
+    /// A program's variable, or what a trigger's row has in a column that its definer may read: whoever
+    /// writes to the table runs it.
+    fn local(&self, name: &ast::ColumnName) -> Bound<Option<(Value, Type)>> {
+        let Some(frame) = self.settings.locals else { return Ok(None) };
+        let found = frame.value(name)?;
+        if let (Some(_), Some(row), Some(_)) = (&found, frame.row(), &name.table) {
+            self.settings.reader.rights.shared_column(&crate::family::name_of(&row.table), &name.name.name, Privileges::SELECT)?;
+        }
+        Ok(found)
+    }
+
     /// The slot of a column, looked for from the innermost block out.
     fn column(&mut self, name: &ast::ColumnName) -> Bound<Expr> {
         // A program's variable goes before a column of its name.
-        if let Some((v, ty)) = self.settings.locals.map(|f| f.value(name)).transpose()?.flatten() {
+        if let Some((v, ty)) = self.local(name)? {
             return Ok(typing::constant(v, ty));
         }
         let clause = self.block().clause;

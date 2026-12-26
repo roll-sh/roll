@@ -24,13 +24,16 @@ pub struct Grouping {
     rollup: bool,
     by_key: HashMap<Vec<u8>, usize>,
     /// In the order they were met: how many of the keys count, the keys, and the aggregates.
-    groups: Vec<(usize, Row, Vec<Collected>)>,
+    groups: Vec<Group>,
     charge: Charge,
     level: u32,
     later: Option<Parts>,
     pieces: Vec<(u32, Run)>,
-    out: Option<std::vec::IntoIter<Row>>,
+    /// Those that are done, and how many of them were given.
+    out: Option<(u64, std::vec::IntoIter<Group>)>,
 }
+
+type Group = (usize, Row, Vec<Collected>);
 
 /// An aggregate's rows so far.
 pub struct Collected {
@@ -102,8 +105,19 @@ impl Grouping {
     /// After the last row: rows of the keys, then the aggregates; `None` when that is all.
     pub async fn batch(&mut self, aggregates: &[Aggregate], env: &mut Env) -> Result<Option<Vec<Row>>> {
         loop {
-            if let Some(out) = &mut self.out {
-                let rows: Vec<Row> = out.by_ref().take(BATCH).collect();
+            if let Some((given, out)) = &mut self.out {
+                let mut rows = Vec::new();
+                for (level, mut row, collected) in out.by_ref().take(BATCH) {
+                    *given += 1;
+                    env.row = *given;
+                    for (c, a) in collected.into_iter().zip(aggregates) {
+                        row.push(match &a.grouping[..] {
+                            [] => c.finish(a, env)?,
+                            keys => Value::Int(keys.iter().fold(0, |bits, k| bits << 1 | (*k >= level) as i64)),
+                        });
+                    }
+                    rows.push(row);
+                }
                 if !rows.is_empty() {
                     return Ok(Some(rows));
                 }
@@ -122,11 +136,11 @@ impl Grouping {
                     self.add(key, args, aggregates, env).await?;
                 }
             }
-            self.out = Some(self.finish(aggregates, env)?.into_iter());
+            self.out = Some((0, self.finish().into_iter()));
         }
     }
 
-    fn finish(&mut self, aggregates: &[Aggregate], env: &mut Env) -> Result<Vec<Row>> {
+    fn finish(&mut self) -> Vec<Group> {
         self.by_key.clear();
         let mut groups = std::mem::take(&mut self.groups);
         if self.rollup {
@@ -146,16 +160,7 @@ impl Grouping {
                 Ordering::Equal
             });
         }
-        groups.into_iter().enumerate().map(|(n, (level, mut row, collected))| {
-            env.row = n as u64 + 1;
-            for (c, a) in collected.into_iter().zip(aggregates) {
-                row.push(match &a.grouping[..] {
-                    [] => c.finish(a, env)?,
-                    keys => Value::Int(keys.iter().fold(0, |bits, k| bits << 1 | (*k >= level) as i64)),
-                });
-            }
-            Ok(row)
-        }).collect()
+        groups
     }
 }
 
@@ -170,7 +175,11 @@ impl Collected {
             return Ok(());
         }
         if self.state.is_none() {
-            self.first.get_or_insert_with(|| row.swap_remove(0));
+            if self.first.is_none() {
+                let v = row.swap_remove(0);
+                charge.add(v.heap_size())?;
+                self.first = Some(v);
+            }
             return Ok(());
         }
         if let Some(seen) = &mut self.seen {
@@ -200,7 +209,14 @@ impl Collected {
         if grows {
             charge.add(args.iter().map(|v| v.heap_size() + 16).sum())?;
         }
-        state.add(&f.0, args, env)
+        // The value it holds on to, a MAX's, takes the place of the one before.
+        let before = if let State::One(v) = state { v.heap_size() } else { 0 };
+        state.add(&f.0, args, env)?;
+        if let State::One(v) = state {
+            charge.give(before);
+            charge.add(v.heap_size())?;
+        }
+        Ok(())
     }
 
     pub fn finish(self, a: &Aggregate, env: &mut Env) -> Result<Value> {

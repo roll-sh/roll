@@ -449,8 +449,8 @@ impl Session {
                     continue;
                 }
                 Some(a) if a.managed.is_some() => return Err(of_roll(what, &who)),
-                // DROP ROLE alone is for what CREATE ROLE makes: nobody logs in as it.
-                Some(a) if !(a.locked && a.expired) => self.rights.server("CREATE USER")?,
+                // DROP ROLE alone is for what nobody logs in as, whatever made it.
+                Some(a) if !a.locked => self.rights.server("CREATE USER")?,
                 Some(_) => {}
             }
             self.rights.over(&d.new, &who)?;

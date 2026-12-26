@@ -8,7 +8,7 @@ use crate::{typing, walk};
 use mysql_parser::ast::{AggregateFunc, BinaryOp, Literal, UnaryOp};
 use mysql_parser::print::{self, Style};
 use mysql_types::func::Volatility;
-use mysql_types::{Charset, Collation, Decimal, Kind, Value};
+use mysql_types::{Charset, Coercibility, Collation, Decimal, Kind, Value};
 
 impl Binder<'_> {
     /// An expression of no table and no subquery; `None` when it has one.
@@ -28,7 +28,15 @@ impl Binder<'_> {
 
     /// A value: one column. A row is only good for comparisons.
     pub(super) fn expr(&mut self, e: &ast::Expr) -> Bound<Expr> {
-        walk::deeper(|| self.expr_here(e))
+        if let Some(d) = &self.definition {
+            d.takes(&e.kind)?;
+        }
+        let made = walk::deeper(|| self.expr_here(e))?;
+        // (What is in a subquery says so before it does.)
+        if let (Some(d), true) = (&self.definition, rules::is_query(&e.kind)) {
+            return Err(d.nothing_else().into());
+        }
+        Ok(made)
     }
 
     fn expr_here(&mut self, e: &ast::Expr) -> Bound<Expr> {
@@ -65,7 +73,12 @@ impl Binder<'_> {
             A::SystemVar { scope, base, name } => {
                 let full = base.as_ref().map_or(name.name.clone(), |b| format!("{}.{}", b.name, name.name));
                 let (value, ty) = (self.settings.system)(*scope, &full)?;
-                typing::constant(value, ty)
+                let mut e = typing::constant(value, ty);
+                // Weaker than a column and stronger than a literal: it joins with whatever a client speaks.
+                if e.ty.is_string() && e.strength == Coercibility::Literal {
+                    e.strength = Coercibility::System;
+                }
+                e
             }
 
             A::And(list) => logic(ExprKind::And, self.exprs(list)?),
@@ -470,6 +483,9 @@ impl Binder<'_> {
 
     fn function(&mut self, name: &ast::ObjectName, written: &[ast::Expr]) -> Bound<Expr> {
         let args = self.exprs(written)?;
+        if let Some(d) = &self.definition {
+            d.calls(name)?;
+        }
         if name.schema.is_none() {
             if let Some((call, n)) = LockCall::by_name(&name.name.name) {
                 if args.len() != n {
@@ -496,11 +512,6 @@ impl Binder<'_> {
 
     /// A stored function.
     fn stored(&mut self, name: &ast::ObjectName, args: Vec<Expr>, written: &[ast::Expr]) -> Bound<Expr> {
-        if let Some((code, what)) = &self.refuses {
-            let quoted = crate::show::quoted;
-            let schema = name.schema.as_ref().map_or(String::new(), |s| format!("{}.", quoted(&s.name)));
-            return Err(Error::new(*code, format!("{what}: {schema}{}.", quoted(&name.name.name))).into());
-        }
         let n = self.name(name)?;
         if self.naming != Naming::Free {
             self.settings.reader.rights.routine(true, &n, Privileges::EXECUTE)?;
