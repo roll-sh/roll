@@ -2895,7 +2895,8 @@ fn past_model_state(s: &mut Session) -> String {
 /// the table's full one (`sizing::estkeep`), none folded; a modelled table beside it.
 fn change_records_history(s: &mut Session) {
     past_model_history(s);
-    run(s, "CREATE TABLE m (id int PRIMARY KEY, b text);
+    // (Without autovacuum: past its first minute a loaded run's child had m analyzed before it was killed.)
+    run(s, "CREATE TABLE m (id int PRIMARY KEY, b text) WITH (autovacuum_enabled = off);
          INSERT INTO m SELECT g, 'row ' || g FROM generate_series(1, 1000) g");
     for i in 0..120 {
         // (40 rows three times each: a version placed again after one placed before.)
