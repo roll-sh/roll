@@ -1137,7 +1137,7 @@ impl Binder<'_, '_> {
                 // or an updatable view's RETURNING expression hides its identity.
                 *origin = used;
                 self.note_col(used.0, used.1);
-                self.target_read |= of_target;
+                self.note_target(of_target, loc);
                 self.note_rowtype_col(rowtype_used);
                 if let Some((src, refname)) = hit
                     && loc >= 0
@@ -1288,6 +1288,9 @@ impl Binder<'_, '_> {
             let exists = r.exists_col;
             let row_ty = r.row_ty.clone();
             self.target_read |= r.target;
+            if r.target && let Some(l) = &mut self.target_refs {
+                l.push(loc);
+            }
             if r.scalar_row
                 && !self.deparse
                 && let [(_, e)] = cols.as_slice()
@@ -4838,6 +4841,10 @@ impl Binder<'_, '_> {
     /// the operator's location.
     fn bind_sublink_in(&mut self, s: &pb::SubLink, row: Option<(&str, &Node, i32)>) -> Result<Expr> {
         use pb::SubLinkType as T;
+        if let Some(role) = self.marked_role(s.location) {
+            let own = pb::SubLink { location: -1, ..s.clone() };
+            return self.as_view_text(role, |b| b.bind_sublink_in(&own, row));
+        }
         let kind = T::try_from(s.sub_link_type).unwrap_or(T::ExprSublink);
         let loc = s.location;
         // transformSubLink: expression kinds where a subquery can't appear.

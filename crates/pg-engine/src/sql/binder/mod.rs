@@ -901,6 +901,12 @@ pub struct Binder<'b, 'a> {
     /// The statement being bound reads a column of its target (`ScopeRel::target`): it needs SELECT
     /// on it, whatever it reads of the same table as another relation.
     pub(crate) target_read: bool,
+    /// Where it names its target's columns or row, when that is asked for (`note_target`).
+    pub(crate) target_refs: Option<Vec<i32>>,
+    /// Both of the last statement bound that writes.
+    pub(crate) own_target: (bool, Vec<i32>),
+    /// Whose rights the texts of views in a rewritten statement have (`rules::as_role`).
+    pub(crate) view_roles: Vec<Option<u32>>,
     /// Inside an inlined SECURITY DEFINER body: its owner (what current_user is there).
     pub(crate) definer: Option<u32>,
     /// Tables whose policies are being expanded (to catch recursion).
@@ -1073,7 +1079,7 @@ pub struct Binder<'b, 'a> {
     /// Binding an INSERT's rows for its relation's rules: the relation (a view too) is
     /// written as itself.
     pub(crate) rule_target: Option<u32>,
-    /// The check options of the views a statement was rewritten through, down to a relation with rules.
+    /// What the views a statement was rewritten through, down to a relation with rules, leave for it.
     pub(crate) written_through: rules::WrittenThrough,
     /// CREATE RULE's check of an action: views are written as themselves, and no rules
     /// apply.
@@ -1156,6 +1162,9 @@ impl<'b, 'a> Binder<'b, 'a> {
             expanded: false,
             check_as: None,
             target_read: false,
+            target_refs: None,
+            own_target: Default::default(),
+            view_roles: Vec::new(),
             definer: None,
             rls_stack: Vec::new(),
             view_stack: Vec::new(),

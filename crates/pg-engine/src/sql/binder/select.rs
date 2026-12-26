@@ -3521,7 +3521,8 @@ impl Binder<'_, '_> {
                     log.stars.push((loc, items));
                 }
             }
-            self.target_read |= self.scope().rels.iter().any(|r| r.target && !r.qualified_only);
+            let of_target = self.scope().rels.iter().any(|r| r.target && !r.qualified_only);
+            self.note_target(of_target, loc);
             for t in &mut out {
                 self.note_col(t.table, t.attnum);
                 t.domain = self.declared_domain(&t.expr);
@@ -3565,7 +3566,7 @@ impl Binder<'_, '_> {
                     log.stars.push((loc, items));
                 }
             }
-            self.target_read |= of_target;
+            self.note_target(of_target, loc);
             for c in cols {
                 let e = self.lift(lvl, c.expr.clone());
                 self.note_col(c.table, c.attnum);
@@ -4724,6 +4725,13 @@ impl Binder<'_, '_> {
         rv: &pb::RangeVar,
         locking: Option<&Locking>,
     ) -> Result<(Plan, ScopeRel)> {
+        if let Some(role) = self.marked_role(rv.location) {
+            let own = pb::RangeVar { location: -1, ..rv.clone() };
+            let saved = std::mem::replace(&mut self.check_as, role);
+            let r = self.bind_range_var(&own, locking);
+            self.check_as = saved;
+            return r;
+        }
         // An alias the engine added to a renamed relation (`ast::alias_name`) is the name
         // references use, but the relation shows (and scans) as itself.
         let named = rv.alias.as_ref().map(ast::alias_name);

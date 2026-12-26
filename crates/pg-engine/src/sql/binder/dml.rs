@@ -878,17 +878,10 @@ impl Binder<'_, '_> {
         let above = self.written_through.checks();
         for (name, cond) in above.iter().rev() {
             let rel = match view {
-                Some(v) => v.scope_rel(&v.view.name),
-                None => table_rel(t, &t.name, None),
+                Some(v) => v.scope_rel(super::rules::TARGET_NAME),
+                None => table_rel(t, super::rules::TARGET_NAME, None),
             };
-            // (The functions are the statement's to call; the columns, the views' to read.)
-            let rels = self.perms.rels.clone();
-            let e = self.apart(Scope { rels: vec![rel] }, |b| {
-                let e = b.in_clause(Clause::Where, |b| b.bind_expr(cond))?;
-                b.coerce_bool(e, "WHERE")
-            });
-            self.perms.rels = rels;
-            checks.push((name.clone(), e?));
+            checks.push((name.clone(), self.view_condition(rel, cond)?));
         }
         Ok(checks)
     }
@@ -1225,7 +1218,7 @@ impl Binder<'_, '_> {
         self.level().scope = saved;
         // (SELECT is needed on the target, so its SELECT policies apply, to read it in RETURNING and for
         // what ON CONFLICT names: transformOnConflictArbiter.)
-        let reads_target = self.target_read || s.on_conflict_clause.as_ref().is_some_and(|c| c.infer.is_some());
+        let reads_target = self.reads_target() || s.on_conflict_clause.as_ref().is_some_and(|c| c.infer.is_some());
         let (on_conflict, returning, cols, old_new) = r?;
         let mut rules = rules;
         self.as_target_role(view.as_ref(), |b| {
@@ -2572,7 +2565,12 @@ impl Binder<'_, '_> {
         let mut plan = match &view {
             // A view (with INSTEAD OF triggers): its rows, and an empty key.
             Some(v) => {
+                // (Only analyzed, to be rewritten: the view's query isn't run.)
+                let noted = (self.unplanned && self.rule_target == Some(v.oid)).then(|| self.perms.clone());
                 let (p, cols) = self.bind_view_query(v)?;
+                if let Some(p) = noted {
+                    self.perms = p;
+                }
                 let p = self.view_source_level(v, p, &cols, &v.name);
                 let mut exprs: Vec<Expr> = cols
                     .iter()
@@ -2639,13 +2637,18 @@ impl Binder<'_, '_> {
             }
         };
         // An updatable view's WHERE conditions limit the rows touched.
-        let view_filter = updatable.and_then(|v| v.filter());
-        if let Some(v) = updatable {
-            let (secure, plain) = v.filters_by_security();
-            plan = super::optimize::add_view_security(&self.cat, plan, secure);
-            if let Some(f) = plain {
-                plan = self.dml_where(plan, f);
-            }
+        let mut view_filter = updatable.and_then(|v| v.filter());
+        let (mut secure, plain) = updatable.map(|v| v.filters_by_security()).unwrap_or_default();
+        // (So those of the security barrier views it was rewritten through.)
+        if !self.written_through.barriers.is_empty() {
+            let rel = self.scope().rels[0].clone();
+            let above = self.view_barriers(&rel)?;
+            view_filter = Some(Expr::And(view_filter.into_iter().chain(above.iter().cloned()).collect()));
+            secure.extend(above);
+        }
+        plan = super::optimize::add_view_security(&self.cat, plan, secure);
+        if let Some(f) = plain {
+            plan = self.dml_where(plan, f);
         }
         for item in from {
             // (FROM items can't reference the target.)
@@ -3498,7 +3501,7 @@ impl Binder<'_, '_> {
             // The members' rows are checked against the named table's policies.
             let mut source = source;
             self.rls_sys = self.want_sys.then_some(t.columns.len() + 1);
-            let reads = self.target_read;
+            let reads = self.reads_target();
             source = self.as_target_role(view.as_ref(), |b| {
                 use super::rls::{SELECT, UPDATE};
                 let Some(levels) = b.rls_using(&t, UPDATE, reads.then_some(SELECT))? else { return Ok(source) };
@@ -3625,7 +3628,7 @@ impl Binder<'_, '_> {
             }
             let mut source = source;
             self.rls_sys = self.want_sys.then_some(t.columns.len() + 1);
-            let reads = self.target_read;
+            let reads = self.reads_target();
             source = self.as_target_role(view.as_ref(), |b| {
                 let Some(levels) = b.rls_using(&t, super::rls::DELETE, reads.then_some(super::rls::SELECT))? else { return Ok(source) };
                 Ok(super::optimize::add_security_filter(&b.cat, source, levels))

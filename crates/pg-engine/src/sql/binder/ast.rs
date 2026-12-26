@@ -564,7 +564,7 @@ pub fn mentions_whole_row(n: &Node, table: &str) -> bool {
 /// left side, `CASE x WHEN`, subscripts, `IS TRUE` and more). An error if there is one it doesn't come to.
 pub(crate) fn each_column_ref(n: &mut Node, f: &mut dyn FnMut(&mut pb::ColumnRef)) -> Result<()> {
     let all = format!("{n:?}").matches("ColumnRef(ColumnRef {").count();
-    let mut w = ColumnRefs { seen: 0, f };
+    let mut w = ColumnRefs { seen: 0, f, mark: None };
     w.node(n);
     match w.seen == all {
         true => Ok(()),
@@ -572,8 +572,14 @@ pub(crate) fn each_column_ref(n: &mut Node, f: &mut dyn FnMut(&mut pb::ColumnRef
     }
 }
 
+/// Every sub-select of `n` that is in no other at location `at`.
+pub(crate) fn each_sublink(n: &mut Node, at: i32) {
+    ColumnRefs { seen: 0, f: &mut |_| {}, mark: Some(at) }.node(n);
+}
+
 struct ColumnRefs<'f> {
     seen: usize,
+    mark: Option<i32>,
     f: &'f mut dyn FnMut(&mut pb::ColumnRef),
 }
 
@@ -717,7 +723,10 @@ impl ColumnRefs<'_> {
             }
             NodeEnum::SubLink(s) => {
                 self.opt(s.testexpr.as_deref_mut());
+                let mark = self.mark.take();
+                s.location = mark.unwrap_or(s.location);
                 self.opt(s.subselect.as_deref_mut());
+                self.mark = mark;
             }
             NodeEnum::AExpr(a) => {
                 self.opt(a.lexpr.as_deref_mut());
