@@ -24,6 +24,9 @@ fn probe(what: &str) -> String {
             "ptrace" => libc::ptrace(libc::PTRACE_ATTACH, libc::getppid(), 0, 0),
             "code" => libc::mmap(std::ptr::null_mut(), 4096, libc::PROT_READ | libc::PROT_EXEC, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) as i64,
             "crash" => std::ptr::read_volatile(std::ptr::without_provenance::<i64>(16)),
+            // (Its SIGABRT is refused, and so is a new handler for it.)
+            "abort" => libc::abort(),
+            "allocation" => std::hint::black_box(Vec::<u8>::with_capacity(1 << 40)).len() as i64,
             "spin" => loop {
                 std::hint::spin_loop()
             },
@@ -140,12 +143,72 @@ async fn a_broken_worker_is_only_its_tenants_trouble() {
     #[cfg(target_os = "linux")]
     {
         let got = one(&mut db.connect().await.unwrap(), "SELECT roll_probe('memory')").await;
-        // (About 600 MB on Linux. gVisor only bounds addresses, which are more.)
-        assert!(got.parse::<usize>().unwrap() < 5000, "it got {got} MB");
+        // (About 500 MB on Linux. gVisor only bounds addresses, which are more.) Too little is as wrong: a statement within
+        // SQLite's own limits would end the process, and all its connections with it.
+        assert!((300..5000).contains(&got.parse::<usize>().unwrap()), "it got {got} MB");
         println!("a worker gets at most {got} MB");
     }
     run(&mut theirs, "INSERT INTO t VALUES (1)").await.unwrap();
     assert_eq!(pool.running(), 3, "two workers and their nursery");
+}
+
+/// A worker that gives itself up is gone at once, though it can neither send itself a signal nor say what one does: `abort()`, and
+/// an allocation that fails, which ends in it.
+#[tokio::test]
+async fn a_worker_can_end_itself() {
+    let db = open(&pool(|_| {})).await;
+    for how in ["abort", "allocation"] {
+        let mut c = db.connect().await.unwrap();
+        let start = Instant::now();
+        let r = run(&mut c, &format!("SELECT roll_probe('{how}')")).await;
+        println!("{how}: {:?} after {:?}", r.as_ref().map(|_| ()), start.elapsed());
+        assert!(matches!(r, Err(Error::Lost(_))) && start.elapsed() < Duration::from_secs(5), "{how}: after {:?}", start.elapsed());
+    }
+    assert_eq!(one(&mut db.connect().await.unwrap(), "SELECT 1").await, "1");
+}
+
+/// It is what the kernel ends when the node runs out of memory; and it has all its threads from its start, which is why a node has
+/// no more workers than its limit of tasks allows.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_worker_as_the_kernel_sees_it() {
+    // The value of a line of /proc/<pid>/status.
+    let status = |pid: u32, what: &str| {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+        status.lines().find_map(|l| l.strip_prefix(what)?.strip_prefix(':')?.trim().parse::<u32>().ok())
+    };
+    let children = |parent: u32| -> Vec<u32> {
+        let all = std::fs::read_dir("/proc").unwrap().flatten().filter_map(|e| e.file_name().to_str()?.parse().ok());
+        all.filter(|pid| status(*pid, "PPid") == Some(parent)).collect()
+    };
+    let pool = pool(|c| c.limits.connections = 9);
+    let db = open(&pool).await;
+    let _c = db.connect().await.unwrap();
+    // (Other tests have theirs. This one's has another number of threads: 9 connections, 4 more, and the one for orders.)
+    let workers: Vec<u32> = children(std::process::id()).into_iter().flat_map(children).filter(|pid| status(*pid, "Threads") == Some(14)).collect();
+    println!("workers with 14 threads: {workers:?}, and at most {} at a time", pool.most_workers());
+    assert_eq!(workers.len(), 1);
+    // (Not every sandbox has it.)
+    if std::path::Path::new("/proc/self/oom_score_adj").exists() {
+        assert_eq!(std::fs::read_to_string(format!("/proc/{}/oom_score_adj", workers[0])).unwrap().trim(), "1000");
+    }
+    if std::path::Path::new("/proc/sys/kernel/threads-max").exists() {
+        let many = Pool::new({
+            let mut cfg = Config::new(Program::test());
+            cfg.limits.connections = 1 << 24;
+            cfg
+        });
+        assert!(many.most_workers() < 512, "{}", many.most_workers());
+    }
+}
+
+/// It has the memory that `Limits` promise. (Linux counts its threads' stacks in it, which gVisor doesn't.)
+#[tokio::test]
+async fn a_worker_has_the_memory_it_is_promised() {
+    let db = open(&pool(|_| {})).await;
+    let mut c = db.connect().await.unwrap();
+    let sort = "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 60) SELECT sum(length(b)) FROM (SELECT randomblob(1000000) AS b FROM s ORDER BY b)";
+    assert_eq!(one(&mut c, sort).await, "60000000");
 }
 
 /// SQL that would take all time or all memory ends with an error, and its connection goes on.
@@ -226,7 +289,8 @@ async fn a_client_that_leaves_during_its_commit() {
 #[tokio::test]
 async fn storage_that_fails() {
     let bucket = common::new_bucket(Duration::from_millis(20));
-    let store = common::create(&common::node(&bucket).await, "sqlite/a").await;
+    let first = bucket.another();
+    let store = common::create(&common::node(&first).await, "sqlite/a").await;
     let pool = pool(|c| c.settle = Duration::from_millis(400));
     let db = Db::open(&pool, store, |_| {}).unwrap();
     let mut c = db.connect().await.unwrap();
@@ -237,8 +301,9 @@ async fn storage_that_fails() {
     bucket.faults.lock().refused = 1.0;
     run(&mut c, "INSERT INTO t VALUES (1)").await.unwrap();
     assert_eq!(one(&mut c, "SELECT count(*) FROM t").await, "1");
-    assert_eq!(c.settle().await.unwrap_err().to_string(), "object storage didn't answer in time: whether the last changes are kept isn't known");
+    assert!(matches!(c.settle().await, Err(Error::Unsure)));
     // The node is gone. Another finds what was acknowledged.
+    first.die();
     drop((c, db));
     bucket.faults.lock().refused = 0.0;
     let db = Db::open(&pool, common::node(&bucket).await.open("sqlite/a").await.unwrap(), |_| {}).unwrap();
@@ -249,6 +314,35 @@ async fn storage_that_fails() {
     assert!(kept == "0" || kept == "1", "{kept}");
     run(&mut c, "INSERT INTO t VALUES (2)").await.unwrap();
     c.settle().await.unwrap();
+}
+
+/// A commit that the log had when another node took the database over may be there: nobody is told to try again. One that comes
+/// after that is refused, and wasn't made.
+#[tokio::test]
+async fn a_commit_when_another_node_takes_over() {
+    let bucket = common::new_bucket(Duration::ZERO);
+    let ours = bucket.another();
+    let db = Db::open(&pool(|_| {}), common::create(&common::node(&ours).await, "sqlite/a").await, |_| {}).unwrap();
+    let mut c = db.connect().await.unwrap();
+    run(&mut c, "CREATE TABLE t(n)").await.unwrap();
+    c.settle().await.unwrap();
+    // Its writes don't arrive until the other node has written.
+    ours.hold(Some(""));
+    run(&mut c, "INSERT INTO t VALUES (1)").await.unwrap();
+    let other = async {
+        let node = common::node(&bucket).await;
+        let theirs = Db::open(&pool(|_| {}), node.open("sqlite/a").await.unwrap(), |_| {}).unwrap();
+        let mut c = theirs.connect().await.unwrap();
+        run(&mut c, "CREATE TABLE theirs(n)").await.unwrap();
+        c.settle().await.unwrap();
+        ours.hold(None);
+    };
+    let (told, ()) = tokio::join!(c.settle(), other);
+    println!("taken over: {told:?}");
+    assert!(matches!(told, Err(Error::Unsure)), "{told:?}");
+    let after = run(&mut c, "INSERT INTO t VALUES (2)").await;
+    println!("after it: {after:?}");
+    assert!(after.is_err());
 }
 
 /// Nothing is left of a database that isn't used, nor of the pool: no process and no thread.

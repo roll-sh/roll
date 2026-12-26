@@ -3,16 +3,18 @@
 //! Who reads one has a lock on its name (`names`), and DDL has it alone: what is in memory is
 //! what is stored, for as long as the lock is held.
 
-use super::{Relation, Schema, Stats, Table, View, keys};
+use super::programs::Kind;
+use super::{Event, Index, IndexKind, Relation, Routine, Schema, Stats, Table, View, keys};
 use crate::error::from_store;
 use crate::family::{name_of, parent_of};
 use crate::names::Name;
-use crate::upkeep::{row_estimate, sample};
+use crate::upkeep::{GLANCE, SAMPLE, row_estimate, sample};
 use kv_store::{Db, KeyRange, ScanOptions, Span, Tx, TxOptions};
 use mysql_types::{Error, Result};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -28,13 +30,21 @@ pub struct Catalog {
     relations: Mutex<HashMap<String, HashMap<String, Arc<Relation>>>>,
     /// The tables whose foreign keys name a table.
     children: Mutex<HashMap<Name, Arc<[Name]>>>,
-    /// When a table's rows were counted, by its id.
-    counts: Mutex<HashMap<u32, Instant>>,
+    routines: Mutex<HashMap<Name, Arc<Routine>>>,
+    /// The last table id given to anybody.
+    given_id: Mutex<u32>,
+    /// Temporary tables that a crash left are gone.
+    pub swept: AtomicBool,
+    /// When a table got other rows or a new index, by name: a snapshot from before hasn't got them. Kept
+    /// for as long as the engine is open, which is as long as a transaction can be.
+    moved: Mutex<HashMap<Name, Instant>>,
+    /// When a table's rows were counted, by its id, and how many changed since.
+    counts: Mutex<HashMap<u32, (Instant, u64)>>,
 }
 
 impl Catalog {
     pub fn new(db: Db) -> Catalog {
-        Catalog { db, schemas: Mutex::default(), relations: Mutex::default(), children: Mutex::default(), counts: Mutex::default() }
+        Catalog { db, schemas: Mutex::default(), relations: Mutex::default(), children: Mutex::default(), routines: Mutex::default(), counts: Mutex::default(), swept: AtomicBool::new(false), given_id: Mutex::new(0), moved: Mutex::default() }
     }
 
     pub async fn schema(&self, name: &str) -> Result<Option<Arc<Schema>>> {
@@ -55,8 +65,9 @@ impl Catalog {
         if let Relation::Table(t) = &mut r {
             let mut stats: Stats = self.read(&keys::stats(t.id)).await?.unwrap_or_default();
             stats.rows = row_estimate(&self.db, t).await?;
-            t.stats = Some(Arc::new(stats));
-            self.counts.lock().unwrap().insert(t.id, Instant::now());
+            stats = self.looked_at(t, stats).await?;
+            Arc::make_mut(t).stats = Some(Arc::new(stats));
+            self.counts.lock().unwrap().insert(t.id, (Instant::now(), 0));
         }
         let r = Arc::new(r);
         self.relations.lock().unwrap().entry(schema.into()).or_default().insert(name.into(), r.clone());
@@ -68,18 +79,47 @@ impl Catalog {
     async fn counted(&self, schema: &str, name: &str, r: Arc<Relation>) -> Result<Arc<Relation>> {
         let Relation::Table(t) = &*r else { return Ok(r) };
         let Some(stats) = &t.stats else { return Ok(r) };
-        let lately = |at: &Instant| at.elapsed() < RECOUNT;
+        let lately = |(at, changed): &(Instant, u64)| at.elapsed() < RECOUNT && changed * 5 <= stats.rows;
         if self.counts.lock().unwrap().get(&t.id).is_some_and(lately) {
             return Ok(r);
         }
         let rows = row_estimate(&self.db, t).await?;
-        self.counts.lock().unwrap().insert(t.id, Instant::now());
+        self.counts.lock().unwrap().insert(t.id, (Instant::now(), 0));
         if rows.abs_diff(stats.rows) * 5 <= stats.rows {
             return Ok(r);
         }
-        let new = Arc::new(Relation::Table(Table { stats: Some(Arc::new(Stats { rows, ..(**stats).clone() })), ..t.clone() }));
+        let new = Arc::new(Relation::Table(Arc::new(Table { stats: Some(Arc::new(self.looked_at(t, Stats { rows, ..(**stats).clone() }).await?)), ..(**t).clone() })));
         self.replace(schema, name, &r, &new);
         Ok(new)
+    }
+
+    /// What is known of a table's indexes, found anew when it is twice as large as it was then, or half:
+    /// nobody has to say ANALYZE TABLE for a plan that fits.
+    async fn looked_at(&self, t: &Table, stats: Stats) -> Result<Stats> {
+        let sorted = |i: &Index| !matches!(i.kind, IndexKind::Hidden | IndexKind::FullText);
+        let fits = stats.sampled > 0 && stats.sampled / 2 <= stats.rows && stats.rows / 2 <= stats.sampled
+            && t.indexes.iter().filter(|i| sorted(i)).all(|i| stats.distinct.contains_key(&i.id));
+        if stats.rows < 100 || fits {
+            return Ok(stats);
+        }
+        let new = sample(&self.db, t, GLANCE).await?;
+        // Kept for the next time the database is loaded. Nothing waits for it, or needs it.
+        let bytes = serde_json::to_vec(&new).map_err(|e| broken(&e.to_string()))?;
+        let (db, key) = (self.db.clone(), keys::stats(t.id));
+        tokio::spawn(async move {
+            let Ok(tx) = db.begin(TxOptions::default()) else { return };
+            if tx.load(key.into(), Some(bytes.into())).await.is_ok() {
+                let _ = tx.commit().await;
+            }
+        });
+        Ok(new)
+    }
+
+    /// Rows of a table were written: enough of them make its count old.
+    pub fn wrote(&self, table: u32, rows: u64) {
+        if let Some((_, changed)) = self.counts.lock().unwrap().get_mut(&table) {
+            *changed = changed.saturating_add(rows);
+        }
     }
 
     /// Put a relation in another's place, if that is still the one known.
@@ -92,14 +132,14 @@ impl Catalog {
 
     /// ANALYZE TABLE. Its name is locked for use.
     pub async fn analyze(&self, t: &Table) -> Result<()> {
-        let stats = sample(&self.db, t).await?;
+        let stats = sample(&self.db, t, SAMPLE).await?;
         let tx = self.db.begin(TxOptions::default()).map_err(from_store)?;
         let bytes = serde_json::to_vec(&stats).map_err(|e| broken(&e.to_string()))?;
         tx.load(keys::stats(t.id).into(), Some(bytes.into())).await.map_err(from_store)?;
         tx.commit().await.map_err(from_store)?;
         let known = self.relations.lock().unwrap().get(&t.schema).and_then(|s| s.get(&t.name)).cloned();
         if let Some(old) = known.filter(|r| matches!(&**r, Relation::Table(o) if o.id == t.id && o.version == t.version)) {
-            let new = Arc::new(Relation::Table(Table { stats: Some(Arc::new(stats)), ..t.clone() }));
+            let new = Arc::new(Relation::Table(Arc::new(Table { stats: Some(Arc::new(stats)), ..t.clone() })));
             self.replace(&t.schema, &t.name, &old, &new);
         }
         Ok(())
@@ -115,6 +155,14 @@ impl Catalog {
         Ok(found)
     }
 
+    /// 1412 for a snapshot taken before the table was made anew.
+    pub fn seen_since(&self, name: &Name, snapshot: Instant) -> Result<()> {
+        match self.moved.lock().unwrap().get(name) {
+            Some(at) if *at >= snapshot => Err(Error::new(1412, "Table definition has changed, please retry transaction")),
+            _ => Ok(()),
+        }
+    }
+
     /// Every schema, by name. For information_schema and SHOW: they read what is committed and
     /// take no locks, so nothing is kept of it.
     pub async fn schemas(&self) -> Result<Vec<Schema>> {
@@ -126,15 +174,40 @@ impl Catalog {
         self.list(keys::relations(schema)).await
     }
 
+    /// A procedure or a function, by [`Kind::name`].
+    pub async fn routine(&self, n: &Name) -> Result<Option<Arc<Routine>>> {
+        if let Some(r) = self.routines.lock().unwrap().get(n) {
+            return Ok(Some(r.clone()));
+        }
+        let Some(r) = self.read::<Routine>(&keys::program(n)).await?.map(Arc::new) else { return Ok(None) };
+        self.routines.lock().unwrap().insert(n.clone(), r.clone());
+        Ok(Some(r))
+    }
+
+    pub async fn event(&self, n: &Name) -> Result<Option<Event>> {
+        self.read(&keys::program(n)).await
+    }
+
+    /// The functions, then the procedures of a schema, by name; as [`Catalog::relations`].
+    pub async fn routines(&self, schema: &str) -> Result<Vec<Routine>> {
+        let mut all: Vec<Routine> = self.list(keys::program(&Kind::Function.name(schema, ""))).await?;
+        all.extend(self.list::<Routine>(keys::program(&Kind::Procedure.name(schema, ""))).await?);
+        Ok(all)
+    }
+
+    pub async fn events(&self, schema: &str) -> Result<Vec<Event>> {
+        self.list(keys::program(&Kind::Event.name(schema, ""))).await
+    }
+
     async fn read<T: DeserializeOwned>(&self, key: &[u8]) -> Result<Option<T>> {
         // A transaction of its own: the user's must not get its snapshot from a look at a name.
         let tx = self.db.begin(TxOptions::default()).map_err(from_store)?;
         let found = tx.get(key).await.map_err(from_store)?;
-        tx.rollback();
+        tx.rollback().await;
         found.map(|b| parse(&b)).transpose()
     }
 
-    async fn list<T: DeserializeOwned>(&self, prefix: Vec<u8>) -> Result<Vec<T>> {
+    pub async fn list<T: DeserializeOwned>(&self, prefix: Vec<u8>) -> Result<Vec<T>> {
         let tx = self.db.begin(TxOptions::default()).map_err(from_store)?;
         let mut out = Vec::new();
         let mut rows = tx.scan(KeyRange::from(Span::prefix(prefix)), ScanOptions::default()).map_err(from_store)?;
@@ -147,14 +220,14 @@ impl Catalog {
                 out.push(parse(v)?);
             }
         }
-        tx.rollback();
+        tx.rollback().await;
         Ok(out)
     }
 
     /// Begin a change of definitions. It holds the names' locks already.
     pub fn change(&self) -> Result<Change<'_>> {
         let tx = self.db.begin(TxOptions::default()).map_err(from_store)?;
-        Ok(Change { catalog: self, tx, schemas: Vec::new(), relations: Vec::new(), parents: Vec::new() })
+        Ok(Change { catalog: self, tx, schemas: Vec::new(), relations: Vec::new(), parents: Vec::new(), moved: Vec::new(), routines: Vec::new() })
     }
 }
 
@@ -167,6 +240,8 @@ pub struct Change<'a> {
     relations: Vec<(String, String, Option<Relation>)>,
     /// Tables that got or lost a child.
     parents: Vec<Name>,
+    moved: Vec<Name>,
+    routines: Vec<Name>,
 }
 
 impl Change<'_> {
@@ -190,7 +265,12 @@ impl Change<'_> {
             self.link(o, false).await?;
         }
         self.link(&t, true).await?;
-        self.put(t.schema.clone(), t.name.clone(), Relation::Table(t)).await
+        // The same rows under the same indexes are there for a snapshot from before.
+        let new_index = |o: &Table| t.indexes.iter().any(|i| !o.indexes.iter().any(|p| p.id == i.id));
+        if old.is_none_or(|o| o.id != t.id || new_index(o)) {
+            self.moved.push(name_of(&t));
+        }
+        self.put(t.schema.clone(), t.name.clone(), Relation::Table(Arc::new(t))).await
     }
 
     pub async fn put_view(&mut self, v: View) -> Result<()> {
@@ -232,6 +312,11 @@ impl Change<'_> {
         self.forget(&t.schema, &t.name).await
     }
 
+    /// A temporary table's id is known, or no more.
+    pub async fn mark_temporary(&self, table: u32, there: bool) -> Result<()> {
+        self.write(keys::temporary(table), there.then_some(&table)).await
+    }
+
     /// Every row and index entry of a table whose id nobody will use again.
     pub fn drop_rows(&self, t: &Table) -> Result<()> {
         for i in &t.indexes {
@@ -254,9 +339,23 @@ impl Change<'_> {
             Some(b) => u32::from_be_bytes(b[..].try_into().map_err(|_| broken("a counter"))?),
             None => 1,
         };
+        // Another change may have let go of the counter's lock and not be visible yet: two tables of one
+        // id would share their rows.
+        let id = {
+            let mut given = self.catalog.given_id.lock().unwrap();
+            *given = id.max(*given + 1);
+            *given
+        };
         let next = id.checked_add(1).ok_or_else(|| Error::new(1005, "Can't create table: no table id is left"))?;
         self.tx.load(key.into(), Some(next.to_be_bytes().to_vec().into())).await.map_err(from_store)?;
         Ok(id)
+    }
+
+    /// A routine or an event, under [`Kind::name`]; `None` drops it.
+    pub async fn put_program<T: Serialize>(&mut self, n: Name, p: Option<&T>) -> Result<()> {
+        self.write(keys::program(&n), p).await?;
+        self.routines.push(n);
+        Ok(())
     }
 
     async fn write<T: Serialize>(&self, key: Vec<u8>, value: Option<&T>) -> Result<()> {
@@ -279,6 +378,12 @@ impl Change<'_> {
         let mut children = self.catalog.children.lock().unwrap();
         self.parents.iter().for_each(|p| drop(children.remove(p)));
         drop(children);
+        let mut moved = self.catalog.moved.lock().unwrap();
+        self.moved.into_iter().for_each(|n| drop(moved.insert(n, Instant::now())));
+        drop(moved);
+        let mut routines = self.catalog.routines.lock().unwrap();
+        self.routines.iter().for_each(|n| drop(routines.remove(n)));
+        drop(routines);
         let mut relations = self.catalog.relations.lock().unwrap();
         for (schema, name, r) in self.relations {
             let of = relations.entry(schema).or_default();

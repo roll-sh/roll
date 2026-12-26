@@ -14,14 +14,14 @@ use crate::catalog::{Index, IndexKind, IndexPart, Table, keys};
 use bytes::Bytes;
 use kv_store::Span;
 use mysql_types::codec::{self, KeyPart};
-use mysql_types::{Error, Result, Row, Type, Value};
+use mysql_types::{Error, Result, Type, Value};
 use std::sync::Arc;
 
 /// A table with what reading and writing it needs worked out once.
 pub struct Rows {
     pub table: Arc<Table>,
     /// By place in the row a statement sees, which is the definition's order.
-    pub types: Vec<Type>,
+    pub types: Arc<[Type]>,
     /// By column id, the dropped ones too: how a stored row is laid out.
     stored: Vec<Type>,
     pub indexes: Vec<Entries>,
@@ -38,11 +38,17 @@ pub struct Entries {
     kept_types: Vec<Type>,
 }
 
+/// Columns to be read of every row: by their ids, which is how a row is laid out, and where each goes.
+pub struct Wanted {
+    ids: Vec<usize>,
+    places: Vec<usize>,
+}
+
 impl Rows {
     pub fn new(table: Arc<Table>) -> Result<Rows> {
-        let types = table.columns.iter().map(|c| c.ty.to_type()).collect::<Result<Vec<_>>>()?;
+        let types: Arc<[Type]> = table.columns.iter().map(|c| c.ty.to_type()).collect::<Result<_>>()?;
         let mut stored = vec![Type::new(mysql_types::Kind::Null); table.next_column as usize];
-        for (c, t) in table.columns.iter().zip(&types) {
+        for (c, t) in table.columns.iter().zip(types.iter()) {
             stored[c.id as usize] = t.clone();
         }
         for (id, t) in &table.dropped {
@@ -63,18 +69,28 @@ impl Rows {
         out.into()
     }
 
-    /// Fill `columns` (places in a statement's row, rising) of `row`, from `at` on.
-    pub fn decode(&self, stored: &Bytes, columns: &[usize], row: &mut [Value]) -> Result<()> {
+    /// Some columns, by their places in a statement's row, as [`Rows::fill`] finds them.
+    pub fn wanted(&self, columns: &[usize]) -> Wanted {
         // The definition's order is not the ids' once a column was moved or dropped.
-        let mut wanted: Vec<(usize, usize)> = columns.iter().map(|c| (self.table.columns[*c].id as usize, *c)).collect();
-        wanted.sort_unstable();
-        let ids: Vec<usize> = wanted.iter().map(|w| w.0).collect();
-        let mut values = Vec::with_capacity(ids.len());
-        codec::decode(stored, &self.stored, &ids, &mut values)?;
-        for ((_, c), v) in wanted.into_iter().zip(values) {
-            row[c] = match v {
+        let mut all: Vec<(usize, usize)> = columns.iter().map(|c| (self.table.columns[*c].id as usize, *c)).collect();
+        all.sort_unstable();
+        let (ids, places) = all.into_iter().unzip();
+        Wanted { ids, places }
+    }
+
+    /// Fill `columns` (places in a statement's row, rising) of `row`.
+    pub fn decode(&self, stored: &Bytes, columns: &[usize], row: &mut [Value]) -> Result<()> {
+        self.fill(stored, &self.wanted(columns), row)
+    }
+
+    /// [`Rows::decode`] for one row of many.
+    pub fn fill(&self, stored: &Bytes, wanted: &Wanted, row: &mut [Value]) -> Result<()> {
+        let mut values = Vec::with_capacity(wanted.ids.len());
+        codec::decode(stored, &self.stored, &wanted.ids, &mut values)?;
+        for (c, v) in wanted.places.iter().zip(values) {
+            row[*c] = match v {
                 Some(v) => v,
-                None => self.absent(c)?,
+                None => self.absent(*c)?,
             };
         }
         Ok(())
@@ -128,17 +144,7 @@ impl Rows {
         Ok([&self.indexes[0].span.start[..], suffix].concat())
     }
 
-    /// Does the index have all of these columns, their values and not only their sort keys?
-    pub fn covers(&self, index: usize, columns: &[usize]) -> bool {
-        let clustered = &self.indexes[0].parts;
-        let hidden = self.table.clustered().kind == IndexKind::Hidden;
-        columns.iter().all(|c| {
-            self.indexes[index].parts.iter().any(|(at, p)| at == c && p.prefix.is_none())
-                || !hidden && clustered.iter().any(|(at, p)| at == c && codec::key_holds_value(p))
-        })
-    }
-
-    /// Fill `columns` of `row` from an entry that [`Rows::covers`] them.
+    /// Fill `columns` of `row` from an entry that [`covers`] them.
     pub fn decode_entry(&self, index: usize, key: &[u8], value: &Bytes, columns: &[usize], row: &mut [Value]) -> Result<()> {
         let e = &self.indexes[index];
         let (suffix, kept) = split(key, value)?;
@@ -173,6 +179,20 @@ impl Rows {
     }
 }
 
+/// Does the index have all of these columns (places in a statement's row), their values and not only
+/// their sort keys?
+pub fn covers(table: &Table, index: usize, columns: &[usize]) -> bool {
+    let holds = |p: &IndexPart, at: usize| {
+        let c = &table.columns[at];
+        p.column == c.id && c.ty.to_type().is_ok_and(|ty| codec::key_holds_value(&KeyPart { ty, prefix: p.prefix, desc: p.desc }))
+    };
+    let clustered = table.clustered();
+    columns.iter().all(|c| {
+        table.indexes[index].parts.iter().any(|p| p.column == table.columns[*c].id && p.prefix.is_none())
+            || clustered.kind != IndexKind::Hidden && clustered.parts.iter().any(|p| holds(p, *c))
+    })
+}
+
 impl Entries {
     fn new(table: &Table, i: &Index, types: &[Type]) -> Result<Entries> {
         let part = |p: &IndexPart| {
@@ -195,12 +215,12 @@ impl Entries {
     }
 }
 
-fn length(n: usize) -> Result<[u8; 2]> {
+pub(crate) fn length(n: usize) -> Result<[u8; 2]> {
     u16::try_from(n).map(u16::to_be_bytes).map_err(|_| Error::new(1071, "Specified key was too long; max key length is 3072 bytes"))
 }
 
 /// An entry's clustered parts, and what is kept.
-fn split<'a>(key: &'a [u8], value: &'a [u8]) -> Result<(&'a [u8], &'a [u8])> {
+pub(crate) fn split<'a>(key: &'a [u8], value: &'a [u8]) -> Result<(&'a [u8], &'a [u8])> {
     let damaged = || Error::new(1712, "Index entry is corrupted");
     let (head, rest) = value.split_at_checked(3).ok_or_else(damaged)?;
     let n = u16::from_be_bytes([head[1], head[2]]) as usize;
@@ -214,6 +234,7 @@ fn split<'a>(key: &'a [u8], value: &'a [u8]) -> Result<(&'a [u8], &'a [u8])> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mysql_types::Row;
     use crate::catalog::{Column, StoredType};
     use mysql_types::{Collation, Kind};
 
@@ -223,7 +244,7 @@ mod tests {
             auto_increment: false, generated: None, invisible: false, comment: String::new(), absent: None,
         };
         let index = |id, kind, parts: &[(u32, bool)]| Index {
-            id, name: format!("i{id}"), kind, invisible: false, comment: String::new(), using_written: false,
+            id, name: format!("i{id}"), kind, invisible: false, comment: String::new(), using_written: false, implicit: false, ngram: false,
             parts: parts.iter().map(|(column, desc)| IndexPart { column: *column, prefix: None, desc: *desc }).collect(),
         };
         let text = Type::varchar(20, Collation::DEFAULT);
@@ -232,7 +253,7 @@ mod tests {
             // `b` was moved before `a`: the row's order isn't the ids'.
             columns: vec![column(1, "b", text.clone()), column(0, "a", Type::new(Kind::Int)), column(2, "c", text)],
             indexes: vec![index(0, IndexKind::Primary, &[(0, false)]), index(1, IndexKind::Unique, &[(1, false)]), index(2, IndexKind::Plain, &[(2, true), (1, false)])],
-            foreign_keys: vec![], checks: vec![], collation: Collation::DEFAULT.id(), comment: String::new(), options: vec![],
+            foreign_keys: vec![], checks: vec![], triggers: vec![], collation: Collation::DEFAULT.id(), comment: String::new(), options: vec![],
             next_column: 3, next_index: 3, version: 1, created_ms: 0, dropped: vec![], stats: None,
         })).unwrap()
     }
@@ -249,12 +270,12 @@ mod tests {
             let (k, v) = t.entry(index, &row, &key).unwrap();
             assert_eq!(t.key_of_entry(&k, &v).unwrap(), key);
             let columns: &[usize] = if index == 1 { &[0, 1] } else { &[0, 1, 2] };
-            assert!(t.covers(index, columns));
+            assert!(covers(&t.table, index, columns));
             let mut back = vec![Value::Null; 3];
             t.decode_entry(index, &k, &Bytes::from(v), columns, &mut back).unwrap();
             assert_eq!(back, row);
         }
-        assert!(!t.covers(1, &[2]));
+        assert!(!covers(&t.table, 1, &[2]));
     }
 
     #[test]

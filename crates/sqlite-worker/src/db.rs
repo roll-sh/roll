@@ -4,7 +4,7 @@ use crate::budget::{Budget, Full, Hold, Who};
 use crate::control::Order;
 use crate::process::{Pool, Worker};
 use crate::store::{self, Snapshot, Writer};
-use crate::wire::{self, Bounds, Column, Description, Done, FromWorker, MAX_READ, PAGE, Ran, SqlError, State, Statement, ToWorker, Value, Version, columns_size, row_size};
+use crate::wire::{self, Bounds, Column, Description, Done, FRAME, FromWorker, MAX_READ, PAGE, Ran, SqlError, State, Statement, ToWorker, Value, Version, columns_size};
 use bytes::Bytes;
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashSet};
@@ -18,6 +18,13 @@ use tokio::time::Instant;
 
 /// How long after a statement's time a worker may take to say that it stopped.
 const GRACE: Duration = Duration::from_secs(2);
+/// More rows than one of SQLite's threads can read or write in a microsecond: what a worker says beyond that isn't so.
+const ROWS_A_MICROSECOND: u64 = 1000;
+/// How many times larger a worker's message can be once it's decoded. (An empty name is a byte of it.)
+const DECODED: usize = size_of::<Column>();
+/// The most that a client can have stored of one statement's SQL, and so that rolld has twice while it's on its way. Longer SQL
+/// came with the request itself, whose memory it leaves for this.
+const STORED: usize = 8 << 20;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -36,8 +43,9 @@ pub enum Error {
     /// The connection is gone, and with it the transaction it had open.
     #[error("{0}")]
     Lost(&'static str),
-    /// Object storage is slow, or away.
-    #[error("object storage didn't answer in time: whether the last changes are kept isn't known")]
+    /// Something was handed to the log, and nobody knows what became of it: object storage is slow or away, or another node has the
+    /// database, maybe with it. Never a reason to do the same again without looking.
+    #[error("the last changes weren't confirmed by object storage: whether they are kept isn't known, so look before you make them again")]
     Unsure,
     /// (What went wrong is for roll's log, not for clients: see [`Error::source`](std::error::Error::source).)
     #[error("the database can't be started right now: try again in a moment")]
@@ -52,7 +60,8 @@ impl From<store::Error> for Error {
     }
 }
 
-/// An error of the store in words for a client: nothing of what is behind it.
+/// An error of the store in words for a client: nothing of what is behind it. (Of a commit, only one that wasn't handed to the log:
+/// after that it's [`Error::Unsure`], whatever the store says.)
 fn say(e: &store::Error) -> String {
     use store::Error::*;
     match e {
@@ -63,6 +72,7 @@ fn say(e: &store::Error) -> String {
 }
 
 const CRASHED: Error = Error::Lost("SQLite's process ended: what wasn't committed was rolled back");
+const NO_ROOM: Error = Error::Lost("too much was in progress at once, and there was no room for the answer in time: whether the statement changed something isn't known");
 
 /// A database in use here. Its worker starts with the first connection and ends with this.
 pub struct Db {
@@ -137,7 +147,7 @@ impl Db {
         &self.who
     }
 
-    /// What counts the bytes that rolld holds for its clients ([`Pool::memory`]).
+    /// What counts the bytes that rolld holds of what its clients sent ([`Pool::memory`]).
     pub fn memory(&self) -> &Arc<Budget> {
         self.pool.memory()
     }
@@ -157,13 +167,18 @@ impl Db {
 
     /// A connection of one's own, with no transaction open.
     pub async fn connect(self: &Arc<Self>) -> Result<Conn, Error> {
+        self.connect_for(&Told::default()).await
+    }
+
+    /// The same for whoever has one connection after the other: `told` keeps what each of them said.
+    pub async fn connect_for(self: &Arc<Self>, told: &Told) -> Result<Conn, Error> {
         let slot = tokio::time::timeout(self.pool.cfg.wait, self.slots.clone().acquire_owned()).await.map_err(|_| Error::Busy("the database has too many connections in use"))?.expect("never closed");
         // (An import that begins now waits for those who are here, not for those who come.)
         drop(tokio::time::timeout(self.pool.cfg.wait, self.starting.lock()).await.map_err(|_| Error::Busy("the database is being changed"))?);
         // From here on the database is in use, so that it isn't closed under it.
         let user = User::new(self)?;
         let link = self.link().await?;
-        Ok(Conn::new(link, user, Some(slot)))
+        Ok(Conn::new(link, user, Some(slot), told.clone()))
     }
 
     async fn link(&self) -> Result<Link, Error> {
@@ -288,7 +303,7 @@ impl Db {
             Err(e) => return Ok(Err(refused(e))),
         };
         (self.meter)(Used { commits: 1, ..Used::default() });
-        let newest = self.store.newest()?;
+        let newest = self.store.newest().map_err(unsure)?;
         let in_use: HashSet<Version> = in_use.into_iter().collect();
         let mut s = self.state.lock();
         // (A connection may begin to read `base` until the worker hears of the new version.)
@@ -298,8 +313,14 @@ impl Db {
     }
 
     async fn stored(&self, version: Version) -> Result<(), Error> {
-        Ok(tokio::time::timeout(self.pool.cfg.settle, self.store.durable(version)).await.map_err(|_| Error::Unsure)??)
+        tokio::time::timeout(self.pool.cfg.settle, self.store.durable(version)).await.map_err(|_| Error::Unsure)?.map_err(unsure)
     }
+}
+
+/// What the store says of a commit that it had.
+fn unsure(e: store::Error) -> Error {
+    tracing::warn!(error = %e, "whether a commit is stored isn't known");
+    Error::Unsure
 }
 
 /// Counts as using the database.
@@ -353,7 +374,7 @@ impl Rewrite {
         worker.order(Order::Start { version: self.version() + 1, pages: count }, None).map_err(Error::Start)?;
         let socket = worker.connect(1).map_err(Error::Start)?;
         let link = Link { id: 1, requests: 0, socket: BufReader::with_capacity(16 << 10, socket), worker };
-        let mut c = Conn::new(link, User::new(&db)?, None);
+        let mut c = Conn::new(link, User::new(&db)?, None, Told::default());
         (c.whole, c.writer) = (true, self.writer.take());
         let answer = c.execute(Statement::new(sql, vec![]), Bounds { read_only: true, ..bounds }).await;
         // (Gone with a worker that failed: then this can't be finished any more, and nothing changed.)
@@ -395,6 +416,16 @@ pub struct Conn {
     whole: bool,
     /// How much its answer may still take. The worker keeps to it by itself; one that doesn't is ended.
     room: usize,
+    /// The memory that is there for it, and which of the pool's parts for answers that is from.
+    purse: Option<Hold>,
+    step: usize,
+    /// Its rows as they come, and what counts the one that isn't whole yet.
+    rows: wire::Rows,
+    begun: Option<Hold>,
+    /// The request that runs has handed a commit over.
+    handed: bool,
+    /// Everything it read or wrote, and other connections before it.
+    told: Told,
     /// When its worker is told to stop the request, and when it's ended because it didn't.
     stop_at: Instant,
     kill_at: Instant,
@@ -404,17 +435,33 @@ pub struct Conn {
     slot: Option<OwnedSemaphorePermit>,
 }
 
-/// What a connection has read or written ([`Conn::told`]).
-pub struct Told {
-    db: Arc<Db>,
-    version: Version,
-}
+/// What a client can have heard of: the newest version that each connection made for it ([`Db::connect_for`]) read or wrote. They
+/// write it here themselves, so it stays whatever becomes of them.
+#[derive(Clone, Default)]
+pub struct Told(Arc<Mutex<Newest>>);
+
+/// (More than one if the database slept in between, and is another [`Db`] since.)
+type Newest = Vec<(Arc<Db>, Version)>;
 
 impl Told {
-    /// As [`Conn::settle`].
+    fn add(&self, db: &Arc<Db>, version: Version) {
+        // (A worker can say anything. It has read nothing newer than what there is.)
+        let version = version.min(db.state.lock().snapshots.last_key_value().map_or(0, |(v, _)| *v));
+        let mut all = self.0.lock();
+        match all.iter_mut().find(|(d, _)| Arc::ptr_eq(d, db)) {
+            Some((_, newest)) => *newest = version.max(*newest),
+            None => all.push((db.clone(), version)),
+        }
+    }
+
+    /// Returns once all of it is stored: only then may the client hear of it.
     pub async fn settle(&self) -> Result<(), Error> {
-        let newest = self.db.state.lock().snapshots.last_key_value().map_or(0, |(v, _)| *v);
-        self.db.stored(self.version.min(newest)).await
+        let all = self.0.lock().clone();
+        for (db, version) in &all {
+            db.stored(*version).await?;
+        }
+        self.0.lock().retain(|(db, version)| !all.iter().any(|(d, v)| Arc::ptr_eq(d, db) && v >= version));
+        Ok(())
     }
 }
 
@@ -438,10 +485,10 @@ pub struct Answer {
 }
 
 impl Conn {
-    fn new(link: Link, user: User, slot: Option<OwnedSemaphorePermit>) -> Self {
+    fn new(link: Link, user: User, slot: Option<OwnedSemaphorePermit>, told: Told) -> Self {
         let now = Instant::now();
         let state = State { autocommit: true, ..State::default() };
-        Conn { link: Some(link), writer: None, state, busy: false, began: now, counts: false, fresh: true, read_only: true, whole: false, room: 0, stop_at: now, kill_at: now, stopped: false, user, slot }
+        Conn { link: Some(link), writer: None, state, busy: false, began: now, counts: false, fresh: true, read_only: true, whole: false, room: 0, purse: None, step: 0, rows: Default::default(), begun: None, handed: false, told, stop_at: now, kill_at: now, stopped: false, user, slot }
     }
 
     /// How the last request left it.
@@ -473,8 +520,13 @@ impl Conn {
         }
     }
 
-    /// Run a statement whose rows come one after the other, with [`Conn::next`] up to its `End`.
+    /// Run a statement whose rows come one after the other, with [`Conn::next`] up to its `End`. Its text and values are the
+    /// caller's to count, until this returns.
+    ///
+    /// The room for its answer is kept for the next statement, whose answer may be part of the same. [`Conn::rest`] gives it back.
     pub async fn start(&mut self, statement: Statement, bounds: Bounds) -> Result<(), Error> {
+        self.room = usize::try_from(bounds.answer_bytes).unwrap_or(usize::MAX);
+        self.need(FRAME, Instant::now() + self.user.0.pool.cfg.wait).await?;
         let fresh = std::mem::take(&mut self.fresh);
         self.request(ToWorker::Execute { statement, bounds, fresh }, bounds).await
     }
@@ -509,12 +561,28 @@ impl Conn {
 
     /// Returns once everything the connection has read or written so far is stored: only then may a client hear of it.
     pub async fn settle(&self) -> Result<(), Error> {
-        self.told().settle().await
+        self.told.settle().await
     }
 
-    /// What has to be stored before a client hears of it, for when the connection is gone by then.
-    pub fn told(&self) -> Told {
-        Told { db: self.user.0.clone(), version: self.state.version }
+    /// An answer is over, or a piece of one that is told as it comes: its room is for others. (What was given out with rows stays
+    /// counted by that.)
+    pub fn rest(&mut self) {
+        self.purse = None;
+    }
+
+    /// Room for `n` bytes more of the answer. If there isn't enough left it waits in turn for the next larger part, which has
+    /// all that the answer may still take, or is followed by one that has.
+    async fn need(&mut self, n: usize, until: Instant) -> Result<(), Error> {
+        let has = self.purse.as_ref().map(Hold::size);
+        if has.is_some_and(|has| has >= n) {
+            return Ok(());
+        }
+        let db = &self.user.0;
+        let (step, (size, budget)) = db.pool.answers.iter().enumerate().skip(if has.is_some() { self.step + 1 } else { 0 }).find(|(_, (size, _))| *size >= n).ok_or(Error::Full(Full::Database))?;
+        let size = self.room.saturating_add(FRAME).min(*size).max(n);
+        self.purse = Some(budget.wait(&db.who, size, until).await?);
+        self.step = step;
+        Ok(())
     }
 
     async fn request(&mut self, message: ToWorker, bounds: Bounds) -> Result<(), Error> {
@@ -524,22 +592,23 @@ impl Conn {
         }
         // (Its copy on the way to the worker.)
         let size = match &message {
-            ToWorker::Execute { statement: s, .. } => s.sql.len() + s.args.iter().chain(s.named.iter().map(|n| &n.1)).map(Value::size).sum::<usize>(),
-            ToWorker::Sequence { sql, .. } | ToWorker::Describe { sql } => sql.len(),
+            ToWorker::Execute { statement: Statement { sql, .. }, .. } | ToWorker::Sequence { sql, .. } | ToWorker::Describe { sql } => sql.len().min(STORED),
             _ => 0,
         };
         let db = &self.user.0;
-        let _held = db.memory().wait(&db.who, size, Instant::now() + db.pool.cfg.wait).await?;
+        let _held = db.pool.moving.wait(&db.who, size, Instant::now() + db.pool.cfg.wait).await?;
         let frame = wire::header(&message, 0).map_err(|_| SqlError { code: 18, message: "the statement and its values are too large".into() })?;
         self.busy = true;
         self.began = Instant::now();
         self.counts = matches!(&message, ToWorker::Execute { statement: Statement { want_rows: true, .. }, .. } | ToWorker::Sequence { .. });
         self.read_only = bounds.read_only;
         self.room = usize::try_from(bounds.answer_bytes).unwrap_or(usize::MAX);
+        (self.rows, self.begun, self.handed) = Default::default();
         self.stop_at = self.began + Duration::from_millis(bounds.time_ms);
         self.kill_at = self.stop_at + GRACE;
         self.stopped = false;
         link.requests += 1;
+        drop(message);
         match tokio::time::timeout_at(self.kill_at, link.socket.get_mut().write_all(&frame)).await {
             Ok(Ok(())) => Ok(()),
             _ => Err(self.lose()),
@@ -561,6 +630,21 @@ impl Conn {
         }
     }
 
+    /// Give up a request that runs, and with it the connection and whatever transaction it has open, but not what others do with
+    /// its worker. The request has until its end to stop (or a moment, if that is over), and keeps its place among the
+    /// connections until then.
+    fn leave(&mut self) {
+        let Some(link) = self.link.take() else { return };
+        let left = Left { link, kill_at: self.kill_at.max(Instant::now() + GRACE), _user: User::new(&self.user.0), _slot: self.slot.take() };
+        self.cut_off();
+        self.writer = None;
+        self.state = State { autocommit: true, version: self.state.version, ..State::default() };
+        match tokio::runtime::Handle::try_current() {
+            Ok(rt) => drop(rt.spawn(left.end())),
+            Err(_) => left.link.worker.kill(),
+        }
+    }
+
     /// What the worker did can't be trusted, or it doesn't answer.
     fn lose(&mut self) -> Error {
         self.cut_off();
@@ -569,7 +653,7 @@ impl Conn {
         }
         self.writer = None;
         self.state = State { autocommit: true, version: self.state.version, ..State::default() };
-        CRASHED
+        if self.handed { Error::Unsure } else { CRASHED }
     }
 
     /// The next message for a client; what the worker asks for meanwhile is served.
@@ -599,14 +683,14 @@ impl Conn {
         (self.stopped, self.kill_at) = (stopped, kill_at);
         match served {
             Ok(Ok(m)) => Ok(m),
-            Ok(Err(e @ Error::Storage(_))) => {
+            Ok(Err(e @ (Error::Storage(_) | Error::Unsure))) => {
                 self.lose();
                 Err(e)
             }
             // (Not `Full`, which says that nothing ran.)
             Ok(Err(Error::Full(_))) => {
-                self.lose();
-                Err(Error::Lost("this node had no room for the answer: whether the statement changed something isn't known"))
+                self.leave();
+                Err(NO_ROOM)
             }
             Ok(Err(_)) => Err(self.lose()),
             // (A commit was on its way, and still is.)
@@ -616,30 +700,60 @@ impl Conn {
             }
             Err(_) => {
                 self.lose();
-                Err(Error::Lost("the statement didn't stop when its time was over: SQLite's process was ended"))
+                Err(Error::Lost("the statement didn't stop when its time was over, and SQLite's process was ended: whether it changed something isn't known"))
             }
         }
     }
 
-    /// Room for `n` bytes in rolld's memory, if there is some soon.
-    async fn hold(&self, n: usize) -> Result<Hold, Error> {
+    /// Until when a request that runs may wait for something of rolld's.
+    fn patience(&self) -> Instant {
+        // (Not until its worker is ended because it doesn't stop: it's rolld that it waits for.)
+        if self.stopped { Instant::now() } else { self.stop_at }
+    }
+
+    /// Room for `n` bytes on their way from or to the worker.
+    async fn moving(&self, n: usize) -> Result<Hold, Error> {
         let db = &self.user.0;
-        Ok(db.memory().wait(&db.who, n, self.kill_at.min(Instant::now() + db.pool.cfg.wait)).await?)
+        Ok(db.pool.moving.wait(&db.who, n, self.patience()).await?)
+    }
+
+    /// So many bytes from the worker. (The buffer grows with what arrives, not with what was announced.)
+    async fn part(&mut self, n: usize) -> Result<Vec<u8>, Error> {
+        let link = self.link.as_mut().ok_or(CRASHED)?;
+        let mut buf = Vec::new();
+        match (&mut link.socket).take(n as u64).read_to_end(&mut buf).await {
+            Ok(got) if got == n => Ok(buf),
+            _ => Err(CRASHED),
+        }
     }
 
     async fn serve(&mut self) -> Result<Said, Error> {
         loop {
-            let max_raw = (self.user.0.pool.cfg.limits.stage_bytes as usize + 2 * PAGE).max(self.room.min(wire::MAX_ROWS));
+            let max_raw = (self.user.0.pool.cfg.limits.stage_bytes as usize + 2 * PAGE).max(FRAME);
             let link = self.link.as_mut().ok_or(CRASHED)?;
             let mut head = [0; 8];
             link.socket.read_exact(&mut head).await.map_err(|_| CRASHED)?;
             let (length, raw) = wire::reply_lengths(head, max_raw).map_err(|_| CRASHED)?;
-            let held = self.hold(length + raw).await?;
-            let link = self.link.as_mut().ok_or(CRASHED)?;
-            let message = part(&mut link.socket, length).await.map_err(|_| CRASHED)?;
-            let raw = Bytes::from(part(&mut link.socket, raw).await.map_err(|_| CRASHED)?);
-            let answer = match wire::decode(&message).map_err(|_| CRASHED)? {
-                FromWorker::Need { version, staged, pages } => self.read(version, staged, &pages).await.map(|raw| (ToWorker::Pages, raw)),
+            let mut held = self.moving(length.saturating_mul(DECODED)).await?;
+            let message = wire::decode(&self.part(length).await?).map_err(|_| CRASHED)?;
+            if let FromWorker::Rows { version } = message {
+                drop(held);
+                let (rows, hold) = self.rows(raw).await?;
+                self.state.version = version;
+                self.told.add(&self.user.0, version);
+                if rows.is_empty() {
+                    continue;
+                }
+                return Ok(Said::Rows(rows, hold));
+            }
+            held.join(self.moving(raw).await?);
+            let raw = Bytes::from(self.part(raw).await?);
+            let answer = match message {
+                FromWorker::Need { version, staged, pages } if pages.len() <= MAX_READ => {
+                    // (Its answer, as it's read and as it's sent.)
+                    held.join(self.moving(2 * PAGE * pages.len()).await?);
+                    self.read(version, staged, &pages).await.map(|raw| (ToWorker::Pages, raw))
+                }
                 FromWorker::Stage { base, pages } => self.stage(base, &pages, raw).await.map(|()| (ToWorker::Pages, vec![])),
                 FromWorker::Abandon => {
                     self.writer = None;
@@ -647,48 +761,50 @@ impl Conn {
                 }
                 FromWorker::Commit { base, count, pages, in_use } => {
                     let writer = self.writer(base).await;
-                    let (user, mut link) = (User::new(&self.user.0)?, self.link.take().ok_or(CRASHED)?);
+                    let (user, mut link, told) = (User::new(&self.user.0)?, self.link.take().ok_or(CRASHED)?, self.told.clone());
+                    let before = std::mem::replace(&mut self.handed, true);
                     // To its end, even if nobody waits for this connection any more: the worker must hear what became of it.
                     let whole = tokio::spawn(async move {
                         let _held = held;
                         let answer = match user.0.commit(writer, base, count, &pages, in_use, raw).await? {
-                            Ok(version) => ToWorker::Committed { version },
+                            Ok(version) => {
+                                told.add(&user.0, version);
+                                ToWorker::Committed { version }
+                            }
                             Err(message) => ToWorker::Refused { message },
                         };
                         let frame = wire::header(&answer, 0).map_err(|_| CRASHED)?;
                         link.socket.get_mut().write_all(&frame).await.map_err(|_| CRASHED)?;
-                        Ok::<_, Error>(link)
+                        Ok::<_, Error>((link, matches!(answer, ToWorker::Committed { .. })))
                     });
-                    self.link = Some(whole.await.map_err(|_| CRASHED)??);
+                    let (link, handed) = whole.await.map_err(|_| CRASHED)??;
+                    (self.link, self.handed) = (Some(link), before || handed);
                     continue;
                 }
                 FromWorker::Columns(columns) => {
+                    drop(held);
                     let size = columns_size(&columns);
+                    self.need(size, self.patience()).await?;
                     // (Longer names than there's room for, of an answer that may be cut short, leave none for rows.)
                     self.room = self.room.saturating_sub(size);
-                    return Ok(Said::Columns(columns, self.hold(size).await?));
-                }
-                FromWorker::Rows { version } => {
-                    self.state.version = version;
-                    let mut left = self.room;
-                    // What they take is counted before they're made: no more than they may.
-                    let mut hold = self.hold(left.min(raw.len().saturating_mul(ROW_FACTOR))).await?;
-                    let rows = wire::rows(&raw, &mut left.min(hold.size())).ok_or(CRASHED)?;
-                    let size = rows.iter().map(|r| row_size(r)).sum();
-                    left -= size;
-                    hold.shrink_to(size);
-                    self.room = left;
-                    return Ok(Said::Rows(rows, hold));
+                    return Ok(Said::Columns(columns, self.purse.as_mut().ok_or(CRASHED)?.split(size)));
                 }
                 FromWorker::End { result, state, cost } => {
-                    (self.user.0.meter)(Used { queries: self.counts as u64, rows_read: cost.rows_read, rows_written: cost.rows_written, commits: 0 });
+                    if !self.rows.whole() {
+                        return Err(CRASHED);
+                    }
+                    // What it cost is what its worker says, which a tenant's code can be in: no more than the time allows.
+                    let most = (self.began.elapsed().as_micros() as u64 + 1).saturating_mul(ROWS_A_MICROSECOND);
+                    (self.user.0.meter)(Used { queries: self.counts as u64, rows_read: cost.rows_read.min(most), rows_written: cost.rows_written.min(most), commits: 0 });
                     self.state = state;
+                    self.told.add(&self.user.0, state.version);
                     self.busy = false;
                     if state.autocommit && !self.whole {
                         self.writer = None;
                     }
                     return Ok(Said::End(result));
                 }
+                FromWorker::Need { .. } | FromWorker::Rows { .. } => return Err(CRASHED),
             };
             let (message, raw) = answer.unwrap_or_else(|message| (ToWorker::Refused { message }, vec![]));
             let mut frame = wire::header(&message, raw.len()).map_err(|_| CRASHED)?;
@@ -697,10 +813,44 @@ impl Conn {
         }
     }
 
-    async fn read(&self, version: Version, staged: bool, pages: &[u32]) -> Result<Vec<u8>, String> {
-        if pages.len() > MAX_READ {
-            return Err("too many pages at once".into());
+    /// The rows that are whole with the next frame of them, of `raw` bytes. What they take is there before they are, and beside
+    /// it what the frame itself takes.
+    async fn rows(&mut self, raw: usize) -> Result<(Vec<Vec<Value>>, Hold), Error> {
+        if raw > FRAME {
+            return Err(CRASHED);
         }
+        self.need(raw, self.patience()).await?;
+        let bytes = self.part(raw).await?;
+        let (mut left, mut rows, mut hold) = (&bytes[..], vec![], self.begun.take());
+        loop {
+            let purse = self.purse.as_mut().ok_or(CRASHED)?;
+            let there = purse.size().saturating_sub(raw);
+            let mut room = there.min(self.room);
+            let (more, enough) = self.rows.read(&mut left, &mut room).map_err(|_| CRASHED)?;
+            let took = there.min(self.room) - room;
+            self.room -= took;
+            let its = purse.split(took);
+            match &mut hold {
+                Some(hold) => hold.join(its),
+                none => *none = Some(its),
+            }
+            rows.extend(more);
+            if enough {
+                break;
+            }
+            // Larger than the answer may be: a worker of SQLite's own keeps to that.
+            if there - took >= self.room {
+                return Err(CRASHED);
+            }
+            let n = purse.size() + 1;
+            self.need(n, self.patience()).await?;
+        }
+        let mut hold = hold.ok_or(CRASHED)?;
+        self.begun = Some(hold.split(self.rows.cost()));
+        Ok((rows, hold))
+    }
+
+    async fn read(&self, version: Version, staged: bool, pages: &[u32]) -> Result<Vec<u8>, String> {
         let images = if staged || self.whole {
             self.writer.as_ref().ok_or("nothing was handed over")?.read(pages).await
         } else {
@@ -738,18 +888,11 @@ impl Conn {
 
 impl Drop for Conn {
     fn drop(&mut self) {
-        let Some(link) = self.link.take() else { return };
         if self.busy {
-            // Nobody waits for the answer. The request has until its end to stop (or a moment, if that is over: others use its worker),
-            // and keeps its place among the connections until then.
-            let left = Left { link, kill_at: self.kill_at.max(Instant::now() + GRACE), _user: User::new(&self.user.0), _slot: self.slot.take() };
-            self.cut_off();
-            match tokio::runtime::Handle::try_current() {
-                Ok(rt) => drop(rt.spawn(left.end())),
-                Err(_) => left.link.worker.kill(),
-            }
-            return;
+            // Nobody waits for the answer.
+            return self.leave();
         }
+        let Some(link) = self.link.take() else { return };
         let mut s = self.user.0.state.lock();
         let current = s.worker.as_ref().is_some_and(|w| Arc::ptr_eq(w, &link.worker) && !w.dead());
         if current && self.state.autocommit && !self.state.session {
@@ -758,7 +901,7 @@ impl Drop for Conn {
     }
 }
 
-/// A connection whose client left while something ran on it.
+/// A connection that was given up while something ran on it.
 struct Left {
     link: Link,
     kill_at: Instant,
@@ -786,9 +929,6 @@ enum Said {
     End(Result<Done, SqlError>),
 }
 
-/// How many times larger rows can be in memory than on the wire: a NULL is a byte there.
-const ROW_FACTOR: usize = 40;
-
 /// An error of the store on its way to a client through SQLite. Its cause is for the log only.
 fn refused(e: store::Error) -> String {
     let e = Error::Storage(e);
@@ -802,13 +942,4 @@ fn images(numbers: &[u32], raw: Bytes, count: u32) -> Result<store::Pages, Strin
         return Err("the pages don't match their numbers".into());
     }
     Ok(numbers.iter().enumerate().map(|(i, n)| (*n, raw.slice(i * PAGE..(i + 1) * PAGE))).collect())
-}
-
-/// So many bytes of a frame. (The buffer grows with what arrives, not with what was announced.)
-async fn part(from: &mut BufReader<UnixStream>, n: usize) -> io::Result<Vec<u8>> {
-    let mut buf = Vec::new();
-    match from.take(n as u64).read_to_end(&mut buf).await? {
-        got if got == n => Ok(buf),
-        _ => Err(io::ErrorKind::UnexpectedEof.into()),
-    }
 }

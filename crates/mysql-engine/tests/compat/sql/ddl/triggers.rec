@@ -1,0 +1,398 @@
+>>> dd8f0051 s1 CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, a INT NOT NULL, b VARCHAR(20), g INT AS (a * 2), 
+  ok 0
+>>> 8a267f0f s1 CREATE TABLE l (n INT AUTO_INCREMENT PRIMARY KEY, what VARCHAR(100))
+  ok 0
+>>> 5127d424 s1 CREATE TRIGGER t_bi BEFORE INSERT ON t FOR EACH ROW INSERT INTO l (what) VALUES (CONCAT_WS(',', 'bi'
+  ok 0
+>>> e2317689 s1 CREATE TRIGGER t_ai AFTER INSERT ON t FOR EACH ROW INSERT INTO l (what) VALUES (CONCAT_WS(',', 'ai',
+  ok 0
+>>> 105b9740 s1 CREATE TRIGGER t_bu BEFORE UPDATE ON t FOR EACH ROW INSERT INTO l (what) VALUES (CONCAT_WS(',', 'bu'
+  ok 0
+>>> eac51607 s1 CREATE TRIGGER t_au AFTER UPDATE ON t FOR EACH ROW INSERT INTO l (what) VALUES (CONCAT_WS(',', 'au',
+  ok 0
+>>> db3f74ce s1 CREATE TRIGGER t_bd BEFORE DELETE ON t FOR EACH ROW INSERT INTO l (what) VALUES (CONCAT_WS(',', 'bd'
+  ok 0
+>>> 2bb9759f s1 CREATE TRIGGER t_ad AFTER DELETE ON t FOR EACH ROW INSERT INTO l (what) VALUES (CONCAT_WS(',', 'ad',
+  ok 0
+>>> abec2389 s1 INSERT INTO t (a, b) VALUES (1, 'x'), (2, 'y')
+  ok 2 id 1 Records: 2  Duplicates: 0  Warnings: 0
+>>> 2a3f01a6 s1 SELECT LAST_INSERT_ID(), ROW_COUNT()
+# LAST_INSERT_ID() longlong(21) charset 63 not_null unsigned binary
+# ROW_COUNT() longlong(21) charset 63 not_null binary
+  = LAST_INSERT_ID() | ROW_COUNT()
+  1 | 2
+  rows 1
+>>> 01d92069 s1 SELECT * FROM l ORDER BY n
+# n long(11) charset 63 not_null pri_key auto_increment part_key from test.l
+# what var_string(400) charset 255 from test.l
+  = n | what
+  1 | bi,0,1,x,2
+  2 | ai,1,1,x,2
+  3 | bi,0,2,y,4
+  4 | ai,2,2,y,4
+  rows 4
+>>> 453b1afa s1 TRUNCATE l
+  ok 0
+>>> 3f987b89 s1 INSERT IGNORE INTO t (a, b) VALUES (3, 'x')
+  ok 0
+  warning 1062 Duplicate entry 'x' for key 't.b'
+>>> 841963cf s1 INSERT INTO t (a, b) VALUES (4, 'x') ON DUPLICATE KEY UPDATE a = 5
+  ok 2 id 1
+>>> 8319623c s1 INSERT INTO t (a, b) VALUES (4, 'x') ON DUPLICATE KEY UPDATE a = 5
+  ok 0
+>>> dc76b1f8 s1 REPLACE INTO t (a, b) VALUES (6, 'y')
+  ok 2 id 6
+>>> be8a2a62 s1 UPDATE t SET a = a
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 5e686867 s1 UPDATE t SET a = a + 1, b = CONCAT(b, a) WHERE a = 5
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 18f8fc3c s1 DELETE FROM t WHERE a = 6
+  ok 2
+>>> 2c658b6c s1 INSERT INTO t (a, b) SELECT a + 10, CONCAT(b, 'q') FROM t
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 00d91ed6 s1 SELECT * FROM l ORDER BY n
+# n long(11) charset 63 not_null pri_key auto_increment part_key from test.l
+# what var_string(400) charset 255 from test.l
+  = n | what
+  1 | bi,0,3,x,6
+  2 | bi,0,4,x,8
+  3 | bu,1,5,x,x,2,10
+  4 | au,1,5,x,x,2,10
+  5 | bi,0,4,x,8
+  6 | bu,5,5,x,x,10,10
+  7 | au,5,5,x,x,10,10
+  8 | bi,0,6,y,12
+  9 | bd,2,2,y
+  10 | ad,2,2,y
+  11 | ai,6,6,y,12
+  12 | bu,5,5,x,x,10,10
+  13 | au,5,5,x,x,10,10
+  14 | bu,6,6,y,y,12,12
+  15 | au,6,6,y,y,12,12
+  16 | bu,5,6,x,x6,10,12
+  17 | au,5,6,x,x6,10,12
+  18 | bd,1,6,x6
+  19 | ad,1,6,x6
+  20 | bd,6,6,y
+  21 | ad,6,6,y
+  rows 21
+>>> 2bf36a93 s1 SELECT id, a, b, g FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.t
+# a long(11) charset 63 not_null no_default_value from test.t
+# b var_string(80) charset 255 unique_key part_key from test.t
+# g long(11) charset 63 from test.t
+  = id | a | b | g
+  rows 0
+>>> 463b1c8d s1 TRUNCATE l
+  ok 0
+>>> 7f9a7e52 s1 TRUNCATE t
+  ok 0
+>>> 5d52b304 s1 SELECT COUNT(*) FROM l
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  0
+  rows 1
+>>> 3d692ee3 s1 DROP TRIGGER t_bi
+  ok 0
+>>> 4e5bab50 s1 DROP TRIGGER t_ai
+  ok 0
+>>> 53632d07 s1 DROP TRIGGER t_bu
+  ok 0
+>>> cf96b064 s1 DROP TRIGGER t_au
+  ok 0
+>>> 42e7f7b8 s1 CREATE TRIGGER t_1 BEFORE INSERT ON t FOR EACH ROW SET NEW.b = CONCAT(NEW.b, '1')
+  ok 0
+>>> c1678de2 s1 CREATE TRIGGER t_2 BEFORE INSERT ON t FOR EACH ROW SET NEW.b = CONCAT(NEW.b, '2')
+  ok 0
+>>> b251bdb7 s1 CREATE TRIGGER t_0 BEFORE INSERT ON t FOR EACH ROW PRECEDES t_1 SET NEW.b = CONCAT(NEW.b, '0')
+  ok 0
+>>> 1e3e7cd3 s1 CREATE TRIGGER t_15 BEFORE INSERT ON t FOR EACH ROW FOLLOWS t_1 SET NEW.b = CONCAT(NEW.b, '5')
+  ok 0
+>>> 91487530 s1 CREATE TRIGGER t_x BEFORE INSERT ON t FOR EACH ROW FOLLOWS nope SET NEW.b = 1
+  error 3011 HY000 Referenced trigger 'nope' for the given action time and event type does not exist.
+>>> 58688a70 s1 CREATE TRIGGER t_x BEFORE UPDATE ON t FOR EACH ROW FOLLOWS t_1 SET NEW.b = 1
+  error 3011 HY000 Referenced trigger 't_1' for the given action time and event type does not exist.
+>>> ed414a01 s1 CREATE TRIGGER t_1 BEFORE UPDATE ON t FOR EACH ROW SET NEW.b = 1
+  error 1359 HY000 Trigger already exists
+>>> ed3c8a93 s1 CREATE TRIGGER IF NOT EXISTS t_1 BEFORE INSERT ON t FOR EACH ROW SET NEW.b = 1
+  ok 0
+  note 4099 Trigger 't_1' already exists on the table 'test'.'t'.
+>>> 6e0a905a s1 CREATE TRIGGER t_x BEFORE INSERT ON nope FOR EACH ROW SET NEW.b = 1
+  error 1146 42S02 Table 'test.nope' doesn't exist
+>>> 0d52e100 s1 CREATE TRIGGER t_x BEFORE INSERT ON t FOR EACH ROW SET NEW.nope = 1
+  error 1054 42S22 Unknown column 'nope' in 'NEW'
+>>> e12944a8 s1 CREATE TRIGGER t_x BEFORE INSERT ON t FOR EACH ROW SET OLD.a = 1
+  error 1362 HY000 Updating of OLD row is not allowed in trigger
+>>> 8a57644f s1 CREATE TRIGGER t_x BEFORE INSERT ON t FOR EACH ROW SET @x = OLD.a
+  error 1363 HY000 There is no OLD row in on INSERT trigger
+>>> 18313b6a s1 CREATE TRIGGER t_x BEFORE DELETE ON t FOR EACH ROW SET @x = NEW.a
+  error 1363 HY000 There is no NEW row in on DELETE trigger
+>>> e8c4a932 s1 CREATE TRIGGER t_x AFTER INSERT ON t FOR EACH ROW SET NEW.a = 1
+  error 1362 HY000 Updating of NEW row is not allowed in after trigger
+>>> 1c219008 s1 CREATE TRIGGER t_x BEFORE UPDATE ON t FOR EACH ROW SET OLD.a = 1
+  error 1362 HY000 Updating of OLD row is not allowed in trigger
+>>> 0eae2ae5 s1 CREATE TRIGGER t_x BEFORE INSERT ON t FOR EACH ROW SET NEW.g = 1
+  ok 0
+>>> e93e929f s1 CREATE TRIGGER t_x BEFORE INSERT ON t FOR EACH ROW SELECT 1
+  error 1415 0A000 Not allowed to return a result set from a trigger
+>>> 1b637331 s1 CREATE TRIGGER t_x BEFORE INSERT ON t FOR EACH ROW COMMIT
+  error 1422 HY000 Explicit or implicit commit is not allowed in stored function or trigger.
+>>> 446080b2 s1 CREATE TRIGGER t_x BEFORE INSERT ON t FOR EACH ROW CREATE TABLE q (a INT)
+  error 1422 HY000 Explicit or implicit commit is not allowed in stored function or trigger.
+>>> 8622a850 s1 CREATE TRIGGER t_x BEFORE INSERT ON t FOR EACH ROW BEGIN PREPARE s FROM 'SELECT 1'; END
+  error 1336 0A000 Dynamic SQL is not allowed in stored function or trigger
+>>> 00517fd0 s1 CREATE TRIGGER t_x BEFORE INSERT ON t FOR EACH ROW SET x = 1
+  error 1193 HY000 Unknown system variable 'x'
+>>> c0da9e9f s1 CREATE TRIGGER t_x BEFORE INSERT ON t FOR EACH ROW CALL nope()
+  error 1359 HY000 Trigger already exists
+>>> e613fe9b s1 DROP TRIGGER nope
+  error 1360 HY000 Trigger does not exist
+>>> 161488f4 s1 DROP TRIGGER IF EXISTS nope
+  ok 0
+  note 1360 Trigger does not exist
+>>> bb684725 s1 INSERT INTO t (a, b) VALUES (1, 'b')
+  ok 1 id 1
+>>> 3222958a s1 INSERT INTO t (a, b) VALUES (NULL, 'c')
+  error 1048 23000 Column 'a' cannot be null
+>>> 2875a9d6 s1 SELECT a, b, g FROM t ORDER BY id
+# a long(11) charset 63 not_null no_default_value from test.t
+# b var_string(80) charset 255 unique_key part_key from test.t
+# g long(11) charset 63 from test.t
+  = a | b | g
+  1 | b0152 | 2
+  rows 1
+>>> 4a61effd s1 SHOW TRIGGERS WHERE `Trigger` LIKE 't\_%5'
+# Trigger var_string(256) charset 255 not_null no_default_value
+# Event string(24) charset 255 not_null binary enum no_default_value
+# Table var_string(256) charset 255 not_null binary no_default_value
+# Statement blob(4294967295) charset 255 not_null blob binary no_default_value
+# Timing string(24) charset 255 not_null binary enum no_default_value
+# Created timestamp(22,2) charset 63 not_null binary no_default_value
+# sql_mode string(2080) charset 255 not_null binary set no_default_value
+# Definer var_string(1152) charset 255 not_null binary no_default_value
+# character_set_client var_string(256) charset 255 not_null no_default_value
+# collation_connection var_string(256) charset 255 not_null no_default_value
+# Database Collation var_string(256) charset 255 not_null no_default_value
+  = Trigger | Event | Table | Statement | Timing | Created | sql_mode | Definer | character_set_client | collation_connection | Database Collation
+  t_15 | INSERT | t | SET NEW.b = CONCAT(NEW.b, '5') | BEFORE | 2026-01-01 00:00:00.50 | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION | root@localhost | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci
+  rows 1
+>>> ff4673b2 s1 SELECT trigger_name, action_order FROM information_schema.triggers WHERE event_object_table = 't' OR
+# TRIGGER_NAME var_string(256) charset 255 not_null no_default_value
+# ACTION_ORDER long(10) charset 63 not_null unsigned no_default_value
+  = TRIGGER_NAME | ACTION_ORDER
+  t_0 | 1
+  t_1 | 2
+  t_15 | 3
+  t_2 | 4
+  t_x | 5
+  t_bd | 1
+  t_ad | 1
+  rows 7
+>>> 5557b994 s1 DROP TRIGGER t_15
+  ok 0
+>>> 00467545 s1 SELECT trigger_name, action_order FROM information_schema.triggers WHERE event_object_table = 't' OR
+# TRIGGER_NAME var_string(256) charset 255 not_null no_default_value
+# ACTION_ORDER long(10) charset 63 not_null unsigned no_default_value
+  = TRIGGER_NAME | ACTION_ORDER
+  t_0 | 1
+  t_1 | 2
+  t_2 | 3
+  t_x | 4
+  t_bd | 1
+  t_ad | 1
+  rows 6
+>>> 90d62835 s1 CREATE TABLE n (id INT PRIMARY KEY, a INT NOT NULL, b INT NOT NULL DEFAULT 7, c TINYINT)
+  ok 0
+>>> 244e0e3d s1 CREATE TRIGGER n_bi BEFORE INSERT ON n FOR EACH ROW SET NEW.a = COALESCE(NEW.a, 42), NEW.c = NEW.id
+  ok 0
+>>> 54b8ad47 s1 INSERT INTO n (id, a) VALUES (1, NULL)
+  ok 1
+>>> 3f833068 s1 INSERT INTO n (id) VALUES (2)
+  ok 1
+>>> c945ddce s1 INSERT INTO n (id, a, b) VALUES (3, 1, NULL)
+  error 1048 23000 Column 'b' cannot be null
+>>> 01cddeb1 s1 INSERT INTO n (id, a) VALUES (300, 1)
+  error 1264 22003 Out of range value for column 'c' at row 1
+>>> eabd7482 s1 SELECT * FROM n ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.n
+# a long(11) charset 63 not_null no_default_value from test.n
+# b long(11) charset 63 not_null from test.n
+# c tiny(4) charset 63 from test.n
+  = id | a | b | c
+  1 | 42 | 7 | 1
+  2 | 42 | 7 | 2
+  rows 2
+>>> 160551db s1 CREATE TRIGGER n_ai AFTER INSERT ON n FOR EACH ROW INSERT INTO n VALUES (NEW.id + 100, 1, 1, 1)
+  ok 0
+>>> ef20755d s1 INSERT INTO n (id, a) VALUES (4, 4)
+  error 1442 HY000 Can't update table 'n' in stored function/trigger because it is already used by statement which invoked this stored function/trigger.
+>>> a1b368d9 s1 SELECT COUNT(*) FROM n WHERE id > 3
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  0
+  rows 1
+>>> 2f48ba1a s1 DROP TRIGGER n_ai
+  ok 0
+>>> e02b247e s1 CREATE TRIGGER n_ai AFTER INSERT ON n FOR EACH ROW SET @seen = (SELECT COUNT(*) FROM n), @who = NEW.
+  ok 0
+>>> a91ca54c s1 INSERT INTO n (id, a) VALUES (5, 5), (6, 6)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 97ee4d1f s1 SELECT @seen, @who
+# @seen longlong(21) charset 63 binary
+# @who longlong(21) charset 63 binary
+  = @seen | @who
+  4 | 6
+  rows 1
+>>> 17ce85dc s1 CREATE TABLE p (id INT PRIMARY KEY)
+  ok 0
+>>> 13913fae s1 CREATE TABLE c (id INT PRIMARY KEY, p INT, FOREIGN KEY (p) REFERENCES p (id) ON DELETE CASCADE)
+  ok 0
+>>> d0c23fc0 s1 CREATE TRIGGER c_ad AFTER DELETE ON c FOR EACH ROW INSERT INTO l (what) VALUES ('child gone')
+  ok 0
+>>> ca1ee23b s1 INSERT INTO p VALUES (1)
+  ok 1
+>>> e51583d3 s1 INSERT INTO c VALUES (1, 1), (2, 1)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> b3934799 s1 DELETE FROM l
+  ok 0
+>>> c98d45bd s1 DELETE FROM p
+  ok 1
+>>> 869798c1 s1 SELECT COUNT(*) FROM c
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  0
+  rows 1
+>>> 5e52b497 s1 SELECT COUNT(*) FROM l
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  0
+  rows 1
+>>> 282961ec s1 CREATE TRIGGER p_bi BEFORE INSERT ON p FOR EACH ROW BEGIN INSERT INTO l (what) VALUES (NEW.id); IF N
+  ok 0
+>>> 3f88a58b s1 INSERT INTO p VALUES (11), (12), (13), (14)
+  error 5013 45000 unlucky
+>>> 5f52b62a s1 SELECT COUNT(*) FROM l
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  0
+  rows 1
+>>> 637e8c2a s1 SELECT * FROM p
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+  = id
+  rows 0
+>>> b7e7d291 s1 INSERT IGNORE INTO p VALUES (11), (13), (14)
+  error 5013 45000 unlucky
+>>> 33b86ba4 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+  = id
+  rows 0
+>>> d29acede s1 CREATE TRIGGER p_bd BEFORE DELETE ON p FOR EACH ROW UPDATE p SET id = id + 1
+  ok 0
+>>> b16b2566 s1 DELETE FROM p WHERE id = 11
+  ok 0
+>>> 7c4cb785 s1 RENAME TABLE p TO pp
+  ok 0
+>>> 3a79cb35 s1 SHOW CREATE TABLE pp
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  pp | CREATE TABLE `pp` (\n  `id` int NOT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 8569a69a s1 SELECT trigger_name, event_object_table FROM information_schema.triggers WHERE event_object_schema =
+# TRIGGER_NAME var_string(256) charset 255 not_null no_default_value
+# EVENT_OBJECT_TABLE var_string(256) charset 255 not_null binary no_default_value
+  = TRIGGER_NAME | EVENT_OBJECT_TABLE
+  c_ad | c
+  n_ai | n
+  n_bi | n
+  p_bd | pp
+  p_bi | pp
+  t_0 | t
+  t_1 | t
+  t_2 | t
+  t_ad | t
+  t_bd | t
+  t_x | t
+  rows 11
+>>> b44438c0 s1 DROP TABLE pp, c
+  ok 0
+>>> 60928bb9 s1 SELECT trigger_name FROM information_schema.triggers WHERE event_object_schema = 'test' ORDER BY 1
+# TRIGGER_NAME var_string(256) charset 255 not_null no_default_value
+  = TRIGGER_NAME
+  n_ai
+  n_bi
+  t_0
+  t_1
+  t_2
+  t_ad
+  t_bd
+  t_x
+  rows 8
+>>> 293d75c3 s1 CREATE VIEW v AS SELECT id, a FROM n
+  ok 0
+>>> 4c1a0b55 s1 CREATE TRIGGER v_bi BEFORE INSERT ON v FOR EACH ROW SET @x = 1
+  error 1347 HY000 'test.v' is not BASE TABLE
+>>> bfd7b8c4 s1 INSERT INTO v VALUES (7, NULL)
+  ok 1
+>>> 892970aa s1 SELECT * FROM n WHERE id = 7
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.n
+# a long(11) charset 63 not_null no_default_value from test.n
+# b long(11) charset 63 not_null from test.n
+# c tiny(4) charset 63 from test.n
+  = id | a | b | c
+  7 | 42 | 7 | 7
+  rows 1
+>>> adbaba56 s1 ALTER TABLE n DROP COLUMN c
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 0869f0fd s1 INSERT INTO n (id, a) VALUES (8, 8)
+  error 1054 42S22 Unknown column 'c' in 'NEW'
+>>> 06a85cab s1 DROP TABLE n
+  ok 0
+>>> 1ea8292d s1 CREATE TABLE m (a INT, b INT)
+  ok 0
+>>> 5a29906d s1 CREATE TRIGGER m_bu BEFORE UPDATE ON m FOR EACH ROW SET NEW.b = OLD.b + 1
+  ok 0
+>>> 3f7dcbca s1 INSERT INTO m VALUES (1, 1), (2, 2)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> bdb88c31 s1 UPDATE m SET a = a
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> a5cf444c s1 UPDATE m SET b = 100 WHERE a = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 36762dfd s1 SELECT * FROM m ORDER BY a
+# a long(11) charset 63 from test.m
+# b long(11) charset 63 from test.m
+  = a | b
+  1 | 3
+  2 | 3
+  rows 2
+>>> 2f20ab1b s1 CREATE DATABASE other
+  ok 1
+>>> d6fe9366 s1 CREATE TRIGGER other.x BEFORE INSERT ON m FOR EACH ROW SET @x = 1
+  error 1146 42S02 Table 'other.m' doesn't exist
+>>> 46014a63 s1 SET sql_mode = 'ANSI_QUOTES,PIPES_AS_CONCAT'
+  ok 0
+>>> 5d7cef1a s1 CREATE TRIGGER m_bi BEFORE INSERT ON m FOR EACH ROW SET @x = "a" || '-' || NEW."b"
+  ok 0
+>>> c11bc68c s1 SET sql_mode = DEFAULT
+  ok 0
+>>> 8ceee52a s1 CREATE TABLE a (a INT)
+  ok 0
+>>> f928c63e s1 INSERT INTO m VALUES (5, 6)
+  error 1054 42S22 Unknown column 'a' in 'field list'
+>>> cb480a1c s1 SELECT @x
+# @x var_string(65532,31) charset 63 binary
+  = @x
+  \N
+  rows 1
+>>> 65995bfc s1 CREATE TRIGGER m_ai AFTER INSERT ON m FOR EACH ROW SET @x = NEW.b || '-1'
+  ok 0
+  warning 1287 '\|\| as a synonym for OR' is deprecated and will be removed in a future release. Please use OR instead
+>>> 93df1364 s1 INSERT INTO m VALUES (5, 0)
+  error 1054 42S22 Unknown column 'a' in 'field list'
+>>> cc480baf s1 SELECT @x
+# @x var_string(65532,31) charset 63 binary
+  = @x
+  \N
+  rows 1
+>>> 3407e7ed s1 SHOW CREATE TRIGGER nope
+  error 1360 HY000 Trigger does not exist

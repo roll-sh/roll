@@ -5,10 +5,10 @@
 //! a live token of the database its host names. The one exception is a WebSocket: libSQL sends the
 //! token as its first message, so the owner checks it then.
 
-use crate::{Address, Sqlite};
+use crate::Sqlite;
 use axum::Router;
 use axum::extract::{OriginalUri, Request, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
+use axum::http::{HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
 use std::sync::Arc;
@@ -23,7 +23,7 @@ type Front = (Arc<Sqlite>, Router);
 
 /// The data API of every database, for rolld's own port and the edge's hosts.
 pub fn router(s: Arc<Sqlite>) -> Router {
-    let api = s.engine.router();
+    let api = s.engine.router(&s.address);
     Router::new().fallback(serve).with_state((s, api))
 }
 
@@ -34,14 +34,6 @@ pub fn internal_router(s: Arc<Sqlite>) -> Router {
         Some(c) => r.layer(axum::middleware::from_fn_with_state(c.clone(), roll_cluster::require_signed)),
         None => r,
     }
-}
-
-/// The database a request's host names, behind the edge.
-fn named(address: &Address, uri: &Uri, headers: &HeaderMap) -> Option<String> {
-    let Address::Domain(domain) = address else { return None };
-    let host = uri.host().or_else(|| headers.get(header::HOST)?.to_str().ok())?;
-    let host = host.rsplit_once(':').map_or(host, |(h, _)| h).to_ascii_lowercase();
-    host.strip_suffix(domain.as_str())?.strip_suffix('.').filter(|id| !id.contains('.')).map(str::to_string)
 }
 
 fn refused(status: StatusCode, code: &str, why: &str) -> Response {
@@ -61,7 +53,8 @@ async fn run(api: Router, req: Request) -> Response {
 }
 
 async fn serve(State((s, api)): State<Front>, mut req: Request) -> Response {
-    let named = named(&s.address, req.uri(), req.headers());
+    let host = req.uri().host().or_else(|| req.headers().get(header::HOST)?.to_str().ok());
+    let named = s.address.names(host);
     let id = match (roll_auth::bearer(req.headers()), named) {
         // One address on a node of its own: the server finds the database by the token.
         (_, None) if s.control.cluster().is_none() => return run(api, req).await,

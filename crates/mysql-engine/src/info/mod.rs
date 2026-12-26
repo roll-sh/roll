@@ -1,6 +1,7 @@
 //! information_schema, and what applications read of `mysql` and `performance_schema`: tables whose
 //! rows are made from the catalog and the session when a statement names them.
 
+use crate::access::rights::Rights;
 use crate::catalog::{DefaultValue, Index, IndexKind, Relation, Schema, Table, keys};
 use crate::ddl;
 use crate::error::from_store;
@@ -29,7 +30,18 @@ fn definitions(sql: &[u8]) -> Vec<Table> {
         let mut env = Env::default();
         let collation = Collation::by_name("utf8mb3_general_ci").expect("a collation there is");
         let schema = c.name.schema.as_ref().map_or("information_schema", |s| &s.name);
-        out.push(ddl::create_table(schema, c, &mut ddl::Context { env: &mut env, collation, now_ms: 0 }).expect("the file is ours"));
+        let mut t = ddl::create_table(schema, c, &mut ddl::Context { env: &mut env, collation, now_ms: 0 }).expect("the file is ours");
+        // The texts of these have defaults that a client is told of.
+        let told = schema == "mysql" || t.name.ends_with("_PRIVILEGES");
+        for c in t.columns.iter_mut().filter(|c| told && !c.nullable && c.default.is_none()) {
+            let text = match c.ty.kind.as_str() {
+                "char" | "varchar" | "set" => "",
+                "enum" if c.ty.members.first().is_some_and(|m| m == b"N") => "N",
+                _ => continue,
+            };
+            c.default = Some(DefaultValue::Text { text: text.into(), literal: false });
+        }
+        out.push(t);
         match parsed.next {
             Some(next) => at += next,
             None => return out,
@@ -45,6 +57,12 @@ pub fn is_system(schema: &str) -> bool {
 /// Whether there is such a table of the server's own.
 pub fn exists(name: &Name) -> bool {
     TABLES.iter().chain(SYSTEM.iter()).any(|t| t.schema.eq_ignore_ascii_case(&name.schema) && t.name.eq_ignore_ascii_case(&name.name))
+}
+
+/// As much as pages of 16 KB hold, and one when there is nothing: tools take an index of 0 bytes for
+/// one that is missing.
+fn pages(bytes: u64) -> u64 {
+    bytes.div_ceil(16 << 10).max(1) * (16 << 10)
 }
 
 /// What a row is made of before its columns' types are known.
@@ -92,7 +110,11 @@ impl Session {
                 false => Error::unsupported(format!("the table {}.{}", name.schema, name.name)),
             });
         };
-        let made = if own { self.rows_of(&t.name).await? } else { self.system_rows(t) };
+        let made = match crate::access::table(&self.accounts, &self.rights, t) {
+            Some(rows) => rows,
+            None if own => self.rows_of(&t.name).await?,
+            None => self.system_rows(t),
+        };
         let types = t.columns.iter().map(|c| c.ty.to_type()).collect::<Result<Vec<_>>>()?;
         let mut env = self.env();
         let mut rows = Vec::with_capacity(made.len());
@@ -109,51 +131,32 @@ impl Session {
             }).collect::<Result<Row>>()?;
             rows.push(row);
         }
-        Ok(Relation::Made(t.clone(), Arc::new(rows)))
+        Ok(Relation::Made(Arc::new(t.clone()), Arc::new(rows)))
     }
 
-    /// The rows of `mysql`'s and `performance_schema`'s tables. Most are empty: there are no other
-    /// users than a session's own to be seen, and nothing is instrumented.
+    /// The rows of `mysql`'s and `performance_schema`'s tables. Most are empty: nothing is
+    /// instrumented.
     fn system_rows(&self, t: &Table) -> Vec<Row> {
         let pairs = |list: Vec<(&'static str, String)>| list.into_iter().map(|(name, v)| vec![s(name), s(v)]).collect();
         let login = self.login();
-        let full = login.access == crate::api::Access::Full;
         match (t.schema.as_str(), t.name.as_str()) {
-            ("mysql", "user") => {
-                let row = t.columns.iter().map(|c| match c.name.as_str() {
-                    "Host" => s("%"),
-                    "User" => s(&login.user),
-                    "Select_priv" | "Show_view_priv" | "Show_db_priv" => s("Y"),
-                    // Users and the server itself are roll's to manage.
-                    "Reload_priv" | "Shutdown_priv" | "File_priv" | "Super_priv" | "Repl_slave_priv" | "Repl_client_priv" | "Create_user_priv"
-                    | "Create_tablespace_priv" | "Create_role_priv" | "Drop_role_priv" | "Grant_priv" => s("N"),
-                    name if name.ends_with("_priv") => s(if full { "Y" } else { "N" }),
-                    "plugin" => s("caching_sha2_password"),
-                    "password_expired" | "account_locked" => s("N"),
-                    // The hash is nobody's to read.
-                    _ if c.nullable => Value::Null,
-                    _ if c.ty.kind == "int" => n(0),
-                    _ => s(""),
-                }).collect();
-                vec![row]
-            }
-            ("performance_schema", "session_variables") => pairs(self.vars.all(false)),
-            ("performance_schema", "global_variables") => pairs(self.vars.all(true)),
+            ("performance_schema", "session_variables") => pairs(self.variables(false)),
+            ("performance_schema", "global_variables") => pairs(self.variables(true)),
             ("performance_schema", "session_status") => self.status_values(false).iter().map(|(name, v)| vec![s(name), s(v)]).collect(),
             ("performance_schema", "global_status") => self.status_values(true).iter().map(|(name, v)| vec![s(name), s(v)]).collect(),
             ("performance_schema", name @ ("session_connect_attrs" | "session_account_connect_attrs")) => {
-                let mut all = self.engine.processes.seen_by(login);
+                let mut all = self.processes();
                 if name == "session_account_connect_attrs" {
                     all.retain(|p| p.user == login.user);
                 }
                 all.iter().flat_map(|p| p.attributes.iter().enumerate().map(|(at, (name, v))| vec![n(p.id as u64), s(name), s(v), n(at as u64)])).collect()
             }
             ("performance_schema", "processlist") => {
-                let mut rows = process_rows(&self.engine.processes.seen_by(login), usize::MAX);
+                let mut rows = process_rows(&self.processes(), usize::MAX);
                 rows.iter_mut().for_each(|r| r.push(s("PRIMARY")));
                 rows
             }
-            ("performance_schema", "threads") => self.engine.processes.seen_by(login).iter().map(|p| {
+            ("performance_schema", "threads") => self.processes().iter().map(|p| {
                 // A connection is its own thread here, by the same number.
                 let mut row = vec![n(p.id as u64), s("thread/sql/one_connection"), s("FOREGROUND")];
                 row.extend(process_row(p, usize::MAX));
@@ -191,11 +194,15 @@ impl Session {
         }
     }
 
-    /// Every relation of every schema, with the schemas.
+    /// The relations of every schema that the session may know of, with the schemas.
     async fn everything(&self) -> Result<Vec<(Schema, Vec<Relation>)>> {
         let mut out = Vec::new();
         for schema in self.engine.catalog.schemas().await? {
-            let relations = self.engine.catalog.relations(&schema.name).await?;
+            if !self.rights.enters(&schema.name) {
+                continue;
+            }
+            let mut relations = self.engine.catalog.relations(&schema.name).await?;
+            relations.retain(|r| self.rights.sees_table(&Name { schema: schema.name.clone(), name: r.name().into() }));
             out.push((schema, relations));
         }
         Ok(out)
@@ -206,7 +213,7 @@ impl Session {
         match table {
             "SCHEMATA" => {
                 out.push(vec![s("def"), s("information_schema"), s("utf8mb3"), s("utf8mb3_general_ci"), Value::Null, s("NO")]);
-                for schema in self.engine.catalog.schemas().await? {
+                for schema in self.engine.catalog.schemas().await?.into_iter().filter(|s| self.rights.sees_schema(&s.name)) {
                     let c = Collation::by_id(schema.collation).unwrap_or(Collation::DEFAULT);
                     out.push(vec![s("def"), s(&schema.name), s(c.charset().name()), s(c.name()), Value::Null, s("NO")]);
                 }
@@ -233,21 +240,22 @@ impl Session {
                 }
             }
             "COLUMNS" => {
+                let rights = self.rights.clone();
                 for t in TABLES.iter() {
-                    columns(t, &mut out)?;
+                    columns(t, &rights, &mut out)?;
                 }
                 let mut views = Vec::new();
                 for (_, relations) in self.everything().await? {
                     for r in relations {
                         match r {
-                            Relation::Table(t) => columns(&t, &mut out)?,
+                            Relation::Table(t) => columns(&t, &rights, &mut out)?,
                             Relation::View(v) => views.push(v),
                             Relation::Made(..) => {}
                         }
                     }
                 }
                 for t in self.all_view_tables(views).await? {
-                    columns(&t, &mut out)?;
+                    columns(&t, &rights, &mut out)?;
                 }
             }
             "STATISTICS" => self.each_index(&mut out, |t, i, out| {
@@ -255,7 +263,7 @@ impl Session {
                     let c = t.column_by_id(p.column);
                     out.push(vec![
                         s("def"), s(&t.schema), s(&t.name), n(!i.is_unique() as u64), s(&t.schema), s(&i.name), n(at as u64 + 1),
-                        opt(c.map(|c| s(&c.name))), s(if p.desc { "D" } else { "A" }), n(t.distinct(i.id, at + 1).unwrap_or(0.0) as u64),
+                        opt(c.map(|c| s(&c.name))), opt((i.kind != IndexKind::FullText).then(|| s(if p.desc { "D" } else { "A" }))), n(t.distinct(i.id, at + 1).unwrap_or(0.0) as u64),
                         opt(p.prefix.map(|p| n(p as u64))), Value::Null, s(if c.is_some_and(|c| c.nullable) { "YES" } else { "" }),
                         s(if i.kind == IndexKind::FullText { "FULLTEXT" } else { "BTREE" }), s(""), s(&i.comment), yes(!i.invisible), Value::Null,
                     ]);
@@ -324,10 +332,8 @@ impl Session {
                 for (_, relations) in self.everything().await? {
                     for r in &relations {
                         if let Relation::View(v) = r {
-                            out.push(vec![
-                                s("def"), s(&v.schema), s(&v.name), s(&v.query), s(v.check_option.as_deref().unwrap_or("NONE")), s("NO"), s(&v.definer),
-                                s(if v.invoker { "INVOKER" } else { "DEFINER" }), s("utf8mb4"), s("utf8mb4_0900_ai_ci"),
-                            ]);
+                            let shown = self.rights.sees_view(&Name { schema: v.schema.clone(), name: v.name.clone() });
+                            out.push(crate::views::row(v, shown)?);
                         }
                     }
                 }
@@ -339,6 +345,7 @@ impl Session {
             ])),
             "COLLATION_CHARACTER_SET_APPLICABILITY" => out.extend(Collation::all().iter().map(|c| vec![s(c.name()), s(c.charset().name())])),
             "ENGINES" => out.push(["InnoDB", "DEFAULT", "Supports transactions, row-level locking, and foreign keys", "YES", "NO", "YES"].map(s).to_vec()),
+            "INNODB_FT_DEFAULT_STOPWORD" => out.extend(crate::fulltext::STOPWORDS.map(|w| vec![s(w)])),
             "PARTITIONS" => {
                 for (_, relations) in self.everything().await? {
                     for r in &relations {
@@ -353,25 +360,13 @@ impl Session {
                     }
                 }
             }
-            // There are none of these: triggers, events and stored programs aren't supported, and
-            // statistics and files are roll's own matter.
-            // A user's access is for all schemas alike.
-            "SCHEMA_PRIVILEGES" | "TABLE_PRIVILEGES" | "COLUMN_PRIVILEGES" => {}
-            "USER_PRIVILEGES" => {
-                const FULL: [&str; 20] = [
-                    "SELECT", "INSERT", "UPDATE", "DELETE", "CREATE", "DROP", "PROCESS", "REFERENCES", "INDEX", "ALTER", "SHOW DATABASES", "CREATE TEMPORARY TABLES",
-                    "LOCK TABLES", "EXECUTE", "CREATE VIEW", "SHOW VIEW", "CREATE ROUTINE", "ALTER ROUTINE", "EVENT", "TRIGGER",
-                ];
-                let full = self.login().access == crate::api::Access::Full;
-                let grantee = format!("'{}'@'%'", self.login().user);
-                let its = FULL.iter().filter(|p| full || matches!(**p, "SELECT" | "SHOW VIEW" | "SHOW DATABASES"));
-                out.extend(its.map(|p| vec![s(&grantee), s("def"), s(p), s("NO")]));
-            }
             "PROCESSLIST" => {
                 self.warnings.push(mysql_types::error::Level::Warning, 1287, OLD_PROCESSLIST);
-                out = process_rows(&self.engine.processes.seen_by(&self.login), usize::MAX);
+                out = process_rows(&self.processes(), usize::MAX);
             }
-            "ROUTINES" | "PARAMETERS" | "TRIGGERS" | "EVENTS" | "FILES" | "PLUGINS" | "COLUMN_STATISTICS" => {}
+            "ROUTINES" | "PARAMETERS" | "TRIGGERS" | "EVENTS" => out = self.program_rows(table).await?,
+            // Statistics and files are roll's own matter.
+            "FILES" | "PLUGINS" | "COLUMN_STATISTICS" => {}
             other => return Err(Error::unsupported(format!("information_schema.{other}"))),
         }
         Ok(out)
@@ -405,7 +400,7 @@ impl Session {
         let own = self.engine.db.estimate(&size(t.clustered())).await.map_err(from_store)?;
         let mut others = 0;
         for i in &t.indexes[1..] {
-            others += self.engine.db.estimate(&size(i)).await.map_err(from_store)?.bytes;
+            others += pages(self.engine.db.estimate(&size(i)).await.map_err(from_store)?.bytes);
         }
         let next = match t.auto_increment() {
             Some(_) => {
@@ -423,53 +418,65 @@ impl Session {
         let options = t.options.iter().map(|(o, v)| format!("{}={v}", o.to_lowercase())).collect::<Vec<_>>().join(" ");
         Ok(vec![
             s("def"), s(&t.schema), s(&t.name), s("BASE TABLE"), s("InnoDB"), n(10), s(format), n(own.rows),
-            n(own.bytes.checked_div(own.rows).unwrap_or(0)), n(own.bytes), n(0), n(others), n(0), next, time(t.created_ms), Value::Null, Value::Null,
+            n(own.bytes.checked_div(own.rows).unwrap_or(0)), n(pages(own.bytes)), n(0), n(others), n(0), next, time(t.created_ms), Value::Null, Value::Null,
             s(Collation::by_id(t.collation).unwrap_or(Collation::DEFAULT).name()), Value::Null, s(options), s(&t.comment),
         ])
     }
 }
 
+/// What information_schema says of a type, from DATA_TYPE to COLUMN_TYPE: a column's, a parameter's.
+pub fn type_row(ty: &Type) -> [Value; 9] {
+    let textual = ty.is_string() && !ty.is_binary() || matches!(ty.kind, Kind::Enum | Kind::Set);
+    let sql = ty.sql();
+    let data_type = sql.split(['(', ' ']).next().unwrap_or_default().to_string();
+    let characters = (ty.is_string() || textual).then(|| match ty.is_blob() && textual {
+        // A TEXT is counted in bytes.
+        true => (ty.length / ty.charset().max_len()) as u64 * if ty.length == u32::MAX { ty.charset().max_len() as u64 } else { 1 },
+        false => ty.length as u64,
+    });
+    let characters = if ty.is_blob() { Some(ty.length as u64) } else { characters };
+    let bytes = characters.map(|n| if ty.is_blob() || !textual { n } else { n * ty.charset().max_len() as u64 });
+    let (precision, scale) = match ty.kind {
+        Kind::TinyInt => (Some(3), Some(0)),
+        Kind::SmallInt => (Some(5), Some(0)),
+        Kind::MediumInt => (Some(7), Some(0)),
+        Kind::Int => (Some(10), Some(0)),
+        Kind::BigInt => (Some(if ty.unsigned { 20 } else { 19 }), Some(0)),
+        Kind::Decimal => (Some(ty.length as u64), Some(ty.scale as u64)),
+        Kind::Float | Kind::Double => {
+            let fixed = ty.scale != mysql_types::types::NOT_FIXED;
+            (Some(ty.length as u64), fixed.then_some(ty.scale as u64))
+        }
+        Kind::Bit => (Some(ty.length as u64), None),
+        _ => (None, None),
+    };
+    let digits = matches!(ty.kind, Kind::Time | Kind::DateTime | Kind::Timestamp).then_some(ty.scale as u64);
+    [
+        s(data_type), opt(characters.map(n)), opt(bytes.map(n)), opt(precision.map(n)), opt(scale.map(n)), opt(digits.map(n)),
+        if textual { s(ty.charset().name()) } else { Value::Null }, if textual { s(ty.collation.name()) } else { Value::Null }, s(sql),
+    ]
+}
+
 /// `information_schema.columns`' rows of a table.
-fn columns(t: &Table, out: &mut Vec<Row>) -> Result<()> {
+fn columns(t: &Table, rights: &Rights, out: &mut Vec<Row>) -> Result<()> {
+    let name = Name { schema: t.schema.clone(), name: t.name.clone() };
     for (at, c) in t.columns.iter().enumerate() {
+        let may = rights.column_shown(&name, &c.name);
+        if may.is_empty() {
+            continue;
+        }
         let ty = c.ty.to_type()?;
-        let textual = ty.is_string() && !ty.is_binary() || matches!(ty.kind, Kind::Enum | Kind::Set);
-        let sql = ty.sql();
-        let data_type = sql.split(['(', ' ']).next().unwrap_or_default().to_string();
-        let characters = (ty.is_string() || textual).then(|| match ty.is_blob() && textual {
-            // A TEXT is counted in bytes.
-            true => (ty.length / ty.charset().max_len()) as u64 * if ty.length == u32::MAX { ty.charset().max_len() as u64 } else { 1 },
-            false => ty.length as u64,
-        });
-        let characters = if ty.is_blob() { Some(ty.length as u64) } else { characters };
-        let bytes = characters.map(|n| if ty.is_blob() || !textual { n } else { n * ty.charset().max_len() as u64 });
-        let (precision, scale) = match ty.kind {
-            Kind::TinyInt => (Some(3), Some(0)),
-            Kind::SmallInt => (Some(5), Some(0)),
-            Kind::MediumInt => (Some(7), Some(0)),
-            Kind::Int => (Some(10), Some(0)),
-            Kind::BigInt => (Some(if ty.unsigned { 20 } else { 19 }), Some(0)),
-            Kind::Decimal => (Some(ty.length as u64), Some(ty.scale as u64)),
-            Kind::Float | Kind::Double => {
-                let fixed = ty.scale != mysql_types::types::NOT_FIXED;
-                (Some(ty.length as u64), fixed.then_some(ty.scale as u64))
-            }
-            Kind::Bit => (Some(ty.length as u64), None),
-            _ => (None, None),
-        };
-        let digits = matches!(ty.kind, Kind::Time | Kind::DateTime | Kind::Timestamp).then_some(ty.scale as u64);
         let (key, extra) = show::key_and_extra(t, c);
         let default = match &c.default {
             None | Some(DefaultValue::Null) => Value::Null,
             Some(d) => s(show::default_text(d)),
         };
-        out.push(vec![
-            s("def"), s(&t.schema), s(&t.name), s(&c.name), n(at as u64 + 1), default, yes(c.nullable), s(data_type),
-            opt(characters.map(n)), opt(bytes.map(n)), opt(precision.map(n)), opt(scale.map(n)), opt(digits.map(n)),
-            if textual { s(ty.charset().name()) } else { Value::Null }, if textual { s(ty.collation.name()) } else { Value::Null },
-            s(sql), s(key), s(extra), s("select,insert,update,references"), s(&c.comment),
-            s(c.generated.as_ref().map_or("", |g| &g.expr)), Value::Null,
+        let mut row = vec![s("def"), s(&t.schema), s(&t.name), s(&c.name), n(at as u64 + 1), default, yes(c.nullable)];
+        row.extend(type_row(&ty));
+        row.extend([
+            s(key), s(extra), s(may.names().collect::<Vec<_>>().join(",").to_lowercase()), s(&c.comment), s(c.generated.as_ref().map_or("", |g| &g.expr)), Value::Null,
         ]);
+        out.push(row);
     }
     Ok(())
 }

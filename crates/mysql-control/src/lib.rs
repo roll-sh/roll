@@ -1,8 +1,11 @@
 //! roll mysql's control plane (docs/mysql/README.md; the HTTP contract is
 //! docs/mysql/http-api.md): which databases there are ([`tenant_control`]), who may connect to
-//! them ([`users`]) and `/v1/mysql` ([`api`]). Running SQL is the [`Engine`]'s.
+//! them ([`users`]) and `/v1/mysql` ([`api`]). Running SQL is the [`Engine`]'s ([`engine`]), and
+//! connections reach it through [`cluster::Front`].
 
 pub mod api;
+pub mod cluster;
+mod console;
 pub mod engine;
 pub mod sql;
 pub mod users;
@@ -24,7 +27,7 @@ pub const USER: &str = "app";
 /// database's owner only.
 pub trait Engine: tenant_control::Engine {
     fn run<'a>(&'a self, d: &'a Database, q: Query) -> Fut<'a, Result<Answer>>;
-    /// End the connections of a user that was deleted.
+    /// End the connections of a user that was changed or deleted: they are what it was.
     fn end_user<'a>(&'a self, id: &'a str, user: &'a str) -> Fut<'a, ()>;
     /// What [`api`]'s info says of it: `mysql_version` and `limits`.
     fn info(&self) -> Value;

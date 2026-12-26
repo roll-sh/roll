@@ -6,16 +6,15 @@
 
 use crate::catalog::{IndexKind, Table};
 use crate::plan::{Access, Aggregate, Compare, Expr, ExprKind, HashKey, Join, KeyRange, Limit, Lock, Node, Op, Order, Query, Scan, Window};
-use crate::rows::Rows;
 use mysql_parser::ast::{IndexHint, IndexHintKind};
 use mysql_types::compare::As;
 use mysql_types::{Kind, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Bound, Range};
 use std::sync::Arc;
 
 /// A block's FROM and WHERE, bound.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct From {
     pub items: Vec<Item>,
     pub tree: Option<Tree>,
@@ -26,13 +25,17 @@ pub struct From {
     pub used: BTreeSet<usize>,
     /// The order asked for, by slot, when an index might give it.
     pub order: Vec<(usize, bool)>,
-    /// Not all rows are wanted: an order without sorting is worth more.
-    pub limited: bool,
+    /// No more rows than these are wanted, as far as is known now: an order without sorting is worth
+    /// more then.
+    pub limit: Option<f64>,
+    /// The first table is to be read in `order`, whatever that costs.
+    pub led: bool,
     /// STRAIGHT_JOIN: the order written is the order.
     pub straight: bool,
 }
 
 /// What a name in FROM is.
+#[derive(Clone)]
 pub enum Item {
     Table { table: Arc<Table>, alias: String, first_slot: usize, lock: Option<Lock>, hints: Vec<IndexHint>, key_slot: Option<usize> },
     Derived { slots: Range<usize>, query: Arc<Query>, lateral: bool },
@@ -41,6 +44,7 @@ pub enum Item {
     Rows { slots: Range<usize>, rows: Arc<Vec<mysql_types::Row>> },
 }
 
+#[derive(Clone)]
 pub enum Tree {
     /// A place in [`From::items`].
     Item(usize),
@@ -54,10 +58,16 @@ pub struct Planned {
     pub ordered: bool,
 }
 
+/// The most tables a join has, as the manual says.
+pub const MAX_TABLES: usize = 61;
+
 /// Rows of a table nobody has counted.
 const UNKNOWN_ROWS: f64 = 1000.0;
 /// What a look at another place of the store costs, in rows read in sequence.
 const SEEK: f64 = 4.0;
+/// What reading a table from end to end costs whatever is in it: its count may be of a while ago, and
+/// it meets every row that others change.
+const WHOLE: f64 = 2.0 * SEEK;
 
 pub fn join(mut f: From) -> Planned {
     let Some(tree) = f.tree.take() else {
@@ -68,11 +78,280 @@ pub fn join(mut f: From) -> Planned {
         return Planned { node: Node { op: Op::Nothing, rows: 0.0, cost: 0.0 }, ordered: true };
     }
     let conditions = std::mem::take(&mut f.filter);
-    let single = matches!(tree, Tree::Item(_));
-    let order = if single { std::mem::take(&mut f.order) } else { vec![] };
-    let node = tree_node(&f, tree, conditions, &BTreeSet::new(), &order);
-    let ordered = !order.is_empty() && gives_order(&node, &order);
-    Planned { node, ordered }
+    let mut rejected = BTreeSet::new();
+    conditions.iter().for_each(|c| rejects(c, &mut rejected));
+    let tree = simplify(&f, tree, &rejected);
+    let order = std::mem::take(&mut f.order);
+    let none = BTreeSet::new();
+    if matches!(tree, Tree::Item(_)) {
+        let node = tree_node(&f, tree, conditions, &none, &order);
+        let ordered = !order.is_empty() && gives_order(&node, &order);
+        return Planned { node, ordered };
+    }
+    // The newest twenty of a join: one table read by its index of that order, the others looked up for
+    // each row, and all of it ended after so many. Or everything joined, and sorted.
+    if let Some(limit) = f.limit.filter(|_| !order.is_empty()) {
+        f.led = true;
+        let led = tree_node(&f, tree.clone(), conditions.clone(), &none, &order);
+        f.led = false;
+        let whole = tree_node(&f, tree, conditions, &none, &[]);
+        let sorted = whole.cost + whole.rows * whole.rows.max(2.0).log2() * 0.1;
+        if gives_order(&led, &order) && led.cost * (limit / led.rows.max(1.0)).min(1.0) < sorted {
+            return Planned { node: led, ordered: true };
+        }
+        return Planned { node: whole, ordered: false };
+    }
+    Planned { node: tree_node(&f, tree, conditions, &none, &[]), ordered: false }
+}
+
+/// Slots of which a NULL makes the condition false or NULL.
+fn rejects(c: &Expr, out: &mut BTreeSet<usize>) {
+    match &c.kind {
+        ExprKind::Compare(op, a, b, _) if *op != Compare::NullSafeEq => {
+            strict(a, out);
+            strict(b, out);
+        }
+        ExprKind::In(a, _) => strict(a, out),
+        ExprKind::Quantified { op, all: false, left, .. } if *op != Compare::NullSafeEq && left.len() == 1 => strict(&left[0].0, out),
+        ExprKind::IsTrue(a) => rejects(a, out),
+        ExprKind::Not(a) => match &a.kind {
+            ExprKind::IsNull(a) => strict(a, out),
+            // NOT of a NULL is NULL.
+            ExprKind::Compare(..) | ExprKind::In(..) => rejects(a, out),
+            _ => {}
+        },
+        ExprKind::Call { function, args } if function.0.name() == "like" => strict(&args[0], out),
+        ExprKind::And(l) => l.iter().for_each(|e| rejects(e, out)),
+        ExprKind::Or(l) => {
+            let mut all: Option<BTreeSet<usize>> = None;
+            for e in l {
+                let mut its = BTreeSet::new();
+                rejects(e, &mut its);
+                all = Some(match all {
+                    None => its,
+                    Some(a) => a.intersection(&its).copied().collect(),
+                });
+            }
+            out.extend(all.unwrap_or_default());
+        }
+        _ => {}
+    }
+}
+
+/// Slots of which a NULL makes the expression NULL.
+fn strict(e: &Expr, out: &mut BTreeSet<usize>) {
+    match &e.kind {
+        ExprKind::Slot(n) => drop(out.insert(*n)),
+        ExprKind::Cast(a) => strict(a, out),
+        ExprKind::Call { function, args } if matches!(function.0.name(), "+" | "-" | "*" | "/" | "%" | "div" | "neg") => args.iter().for_each(|a| strict(a, out)),
+        _ => {}
+    }
+}
+
+/// An outer join whose rows without a match a condition above throws away is an inner join.
+fn simplify(f: &From, t: Tree, rejected: &BTreeSet<usize>) -> Tree {
+    let Tree::Join { left, right, mut kind, on } = t else { return t };
+    if kind == Join::Left {
+        let mut its = BTreeSet::new();
+        tree_slots(f, &right, &mut its);
+        if its.intersection(rejected).next().is_some() {
+            kind = Join::Inner;
+        }
+    }
+    // What the join itself asks counts for its right side, and in an inner join for both.
+    let mut both = rejected.clone();
+    on.iter().for_each(|c| rejects(c, &mut both));
+    let left = simplify(f, *left, if kind == Join::Inner { &both } else { rejected });
+    Tree::Join { left: Box::new(left), right: Box::new(simplify(f, *right, &both)), kind, on }
+}
+
+/// `a = 5 AND a = b` says `b = 5` too: then b's index can be asked for it.
+fn implied(conditions: &mut Vec<Expr>) {
+    let mut more = Vec::new();
+    for c in conditions.iter() {
+        let ExprKind::Compare(Compare::Eq, a, b, by) = &c.kind else { continue };
+        let (ExprKind::Slot(_), ExprKind::Slot(_)) = (&a.kind, &b.kind) else { continue };
+        // One type on both sides: what equals one of them equals the other.
+        if a.ty != b.ty || !matches!(by.0.by, As::Int | As::Str(_)) {
+            continue;
+        }
+        for d in conditions.iter() {
+            let ExprKind::Compare(Compare::Eq, x, v, how) = &d.kind else { continue };
+            if !matches!(v.kind, ExprKind::Const(_)) || how.0.by != by.0.by {
+                continue;
+            }
+            let other = if x.kind == a.kind { b } else if x.kind == b.kind { a } else { continue };
+            let new = Expr { kind: ExprKind::Compare(Compare::Eq, other.clone(), v.clone(), how.clone()), nullable: other.nullable, ..d.clone() };
+            if !conditions.contains(&new) && !more.contains(&new) {
+                more.push(new);
+            }
+        }
+    }
+    conditions.extend(more);
+}
+
+/// Takes the tables of plain derived tables into the block, in place of what they would have made.
+/// What it returns for a slot of such a table is to stand wherever the slot was read; `kept` are
+/// slots that must stay (a subquery reads them by number).
+pub fn merge(f: &mut From, kept: &BTreeSet<usize>) -> BTreeMap<usize, Expr> {
+    let mut out = BTreeMap::new();
+    let Some(tree) = f.tree.take() else { return out };
+    let mut optional = BTreeSet::new();
+    outer_items(&tree, false, &mut optional);
+    let mut trees: BTreeMap<usize, Tree> = BTreeMap::new();
+    for i in 0..f.items.len() {
+        let Item::Derived { slots, query, lateral: false } = &f.items[i] else { continue };
+        let Some(plain) = query.plain.clone().filter(|p| f.items.len() + p.from.items.len() <= MAX_TABLES) else { continue };
+        let columns = slots.clone();
+        // On the side that an outer join may leave out, a constant would be there all the same.
+        let columns_alone = plain.exprs.iter().all(|e| matches!(e.kind, ExprKind::Slot(_)));
+        if columns.clone().any(|s| kept.contains(&s)) || optional.contains(&i) && !(columns_alone && plain.from.filter.is_empty()) {
+            continue;
+        }
+        let shift = f.width;
+        f.width += plain.from.width;
+        let moved = |e: &Expr| {
+            let mut e = e.clone();
+            e.change(&mut |e| if let ExprKind::Slot(n) = &mut e.kind { *n += shift });
+            e
+        };
+        let base = f.items.len();
+        for item in &plain.from.items {
+            let mut item = item.clone();
+            match &mut item {
+                Item::Table { first_slot, key_slot, .. } => {
+                    *first_slot += shift;
+                    key_slot.iter_mut().for_each(|k| *k += shift);
+                }
+                Item::Derived { slots, .. } | Item::Working { slots, .. } | Item::Rows { slots, .. } => *slots = slots.start + shift..slots.end + shift,
+            }
+            f.items.push(item);
+        }
+        fn placed(t: &Tree, base: usize, moved: &impl Fn(&Expr) -> Expr) -> Tree {
+            match t {
+                Tree::Item(i) => Tree::Item(base + i),
+                Tree::Join { left, right, kind, on } => Tree::Join {
+                    left: Box::new(placed(left, base, moved)), right: Box::new(placed(right, base, moved)), kind: *kind, on: on.iter().map(moved).collect(),
+                },
+            }
+        }
+        let Some(t) = &plain.from.tree else { continue };
+        trees.insert(i, placed(t, base, &moved));
+        f.filter.extend(plain.from.filter.iter().map(&moved));
+        for (s, e) in columns.zip(&plain.exprs) {
+            let mut e = moved(e);
+            e.nullable |= optional.contains(&i);
+            out.insert(s, e);
+        }
+    }
+    f.tree = Some(replace(tree, &mut trees));
+    if !out.is_empty() {
+        f.filter.iter_mut().for_each(|e| put(e, &out));
+        if let Some(t) = &mut f.tree {
+            put_in_tree(t, &out);
+        }
+    }
+    out
+}
+
+impl From {
+    /// The conditions, wherever they stand.
+    pub fn conditions(&self) -> Vec<&Expr> {
+        fn on<'t>(t: &'t Tree, out: &mut Vec<&'t Expr>) {
+            if let Tree::Join { left, right, on: its, .. } = t {
+                out.extend(its);
+                on(left, out);
+                on(right, out);
+            }
+        }
+        let mut out: Vec<&Expr> = self.filter.iter().collect();
+        self.tree.iter().for_each(|t| on(t, &mut out));
+        out
+    }
+}
+
+/// Expressions in the place of slots.
+pub fn put(e: &mut Expr, with: &BTreeMap<usize, Expr>) {
+    e.change(&mut |e| {
+        if let ExprKind::Slot(n) = e.kind {
+            if let Some(new) = with.get(&n) {
+                *e = new.clone();
+            }
+        }
+    });
+}
+
+fn put_in_tree(t: &mut Tree, with: &BTreeMap<usize, Expr>) {
+    if let Tree::Join { left, right, on, .. } = t {
+        on.iter_mut().for_each(|e| put(e, with));
+        put_in_tree(left, with);
+        put_in_tree(right, with);
+    }
+}
+
+fn replace(t: Tree, with: &mut BTreeMap<usize, Tree>) -> Tree {
+    match t {
+        Tree::Item(i) => with.remove(&i).unwrap_or(Tree::Item(i)),
+        Tree::Join { left, right, kind, on } => Tree::Join { left: Box::new(replace(*left, with)), right: Box::new(replace(*right, with)), kind, on },
+    }
+}
+
+/// Items on the right of an outer join.
+fn outer_items(t: &Tree, inside: bool, out: &mut BTreeSet<usize>) {
+    match t {
+        Tree::Item(i) if inside => drop(out.insert(*i)),
+        Tree::Item(_) => {}
+        Tree::Join { left, right, kind, .. } => {
+            outer_items(left, inside, out);
+            outer_items(right, inside || *kind == Join::Left, out);
+        }
+    }
+}
+
+/// `a IN (SELECT b …)` that reads nothing around it is a join with its different values: then either
+/// side can lead. The subquery stays where it is, for others may count on its number.
+pub fn unnest(f: &mut From, subqueries: &[crate::plan::Subquery]) {
+    let Some(mut tree) = f.tree.take() else { return };
+    let mut rest = Vec::with_capacity(f.filter.len());
+    for c in std::mem::take(&mut f.filter) {
+        let ExprKind::Quantified { op: Compare::Eq, all: false, left, query } = &c.kind else {
+            rest.push(c);
+            continue;
+        };
+        let (s, [(a, by)]) = (&subqueries[*query], &left[..]) else {
+            rest.push(c);
+            continue;
+        };
+        let to = &s.query.columns[0];
+        // What is one value there has to be one value to the comparison, and the other way round.
+        let same = match by.0.by {
+            As::Str(c) => to.ty.is_string() && to.ty.collation == c,
+            _ => crate::exec::hashes(by, &a.ty, &to.ty),
+        };
+        if !s.once || !s.free || !movable(a) || a.slots().is_empty() || !same {
+            rest.push(c);
+            continue;
+        }
+        let slot = f.width;
+        f.width += 1;
+        let rows = s.query.root.rows;
+        let one = crate::typing::column(0, to.ty.clone(), to.nullable);
+        // Its values, each once.
+        let node = distinct(project(derived(s.query.clone()), vec![one]), 1);
+        let q = Query::new(Node { rows, ..node }, 1, vec![to.clone()], Arc::from([]));
+        f.items.push(Item::Derived { slots: slot..slot + 1, query: Arc::new(q), lateral: false });
+        let right = crate::typing::column(slot, to.ty.clone(), to.nullable);
+        let on = Expr { kind: ExprKind::Compare(Compare::Eq, Box::new(a.clone()), Box::new(right), by.clone()), ..c.clone() };
+        tree = Tree::Join { left: Box::new(tree), right: Box::new(Tree::Item(f.items.len() - 1)), kind: Join::Inner, on: vec![on] };
+    }
+    f.filter = rest;
+    f.tree = Some(tree);
+}
+
+fn derived(query: Arc<Query>) -> Node {
+    let (rows, cost) = (query.root.rows, query.root.cost);
+    let slots = 0..query.columns.len();
+    Node { op: Op::Derived { slots, query, lateral: false }, rows, cost }
 }
 
 /// A condition that holds for no row.
@@ -89,7 +368,12 @@ fn item_slots(i: &Item) -> Range<usize> {
 
 fn tree_slots(f: &From, t: &Tree, out: &mut BTreeSet<usize>) {
     match t {
-        Tree::Item(i) => out.extend(item_slots(&f.items[*i])),
+        Tree::Item(i) => {
+            out.extend(item_slots(&f.items[*i]));
+            if let Item::Table { key_slot, .. } = &f.items[*i] {
+                out.extend(key_slot);
+            }
+        }
         Tree::Join { left, right, .. } => {
             tree_slots(f, left, out);
             tree_slots(f, right, out);
@@ -108,6 +392,10 @@ struct Piece {
 /// The plan of a tree whose rows meet `conditions`. `known` are the slots of rows to the left of
 /// it, which it may read.
 fn tree_node(f: &From, tree: Tree, conditions: Vec<Expr>, known: &BTreeSet<usize>, order: &[(usize, bool)]) -> Node {
+    crate::walk::deeper(|| tree_node_here(f, tree, conditions, known, order))
+}
+
+fn tree_node_here(f: &From, tree: Tree, conditions: Vec<Expr>, known: &BTreeSet<usize>, order: &[(usize, bool)]) -> Node {
     match tree {
         Tree::Item(i) => item_node(f, i, conditions, known, order),
         Tree::Join { left, right, kind: Join::Left, on } => {
@@ -118,7 +406,9 @@ fn tree_node(f: &From, tree: Tree, conditions: Vec<Expr>, known: &BTreeSet<usize
             // A condition of WHERE can go into the left side; one on the right side looks at the
             // rows NULLs were put in, so it waits. ON's go to the right side, or stay with the join.
             let (to_left, after): (Vec<_>, Vec<_>) = conditions.into_iter().partition(|c| movable(c) && reads_only(c, &ls));
-            let left = tree_node(f, *left, to_left, known, &[]);
+            // (An order by the right side's columns is none of the left's.)
+            let its = order.iter().all(|(s, _)| ls.contains(s));
+            let left = tree_node(f, *left, to_left, known, if its { order } else { &[] });
             let join = join_pair(f, left, *right, &rs, on, Join::Left, &ls);
             filter(join, after)
         }
@@ -128,7 +418,7 @@ fn tree_node(f: &From, tree: Tree, conditions: Vec<Expr>, known: &BTreeSet<usize
             all.extend(on);
             flatten(f, *left, &mut pieces, &mut all);
             flatten(f, *right, &mut pieces, &mut all);
-            inner_join(f, pieces, all, known)
+            inner_join(f, pieces, all, known, order)
         }
     }
 }
@@ -169,8 +459,10 @@ fn lateral_reads(f: &From, t: &Tree, out: &mut BTreeSet<usize>) {
 
 /// Joins from the left: the cheapest first piece, then always the one that keeps the most work off
 /// what follows. Greedy, and tried from each of the first pieces: no exponential search.
-fn inner_join(f: &From, pieces: Vec<Piece>, mut conditions: Vec<Expr>, known: &BTreeSet<usize>) -> Node {
-    let order = if f.straight { (0..pieces.len()).collect() } else { join_order(f, &pieces, &conditions, known) };
+fn inner_join(f: &From, pieces: Vec<Piece>, mut conditions: Vec<Expr>, known: &BTreeSet<usize>, by: &[(usize, bool)]) -> Node {
+    implied(&mut conditions);
+    let leads = pieces.iter().position(|p| !by.is_empty() && by.iter().all(|(s, _)| p.slots.contains(s)));
+    let order = if f.straight { (0..pieces.len()).collect() } else { join_order(f, &pieces, &conditions, known, leads) };
     let mut slots = known.clone();
     let mut node: Option<Node> = None;
     let mut pieces: Vec<Option<Piece>> = pieces.into_iter().map(Some).collect();
@@ -181,7 +473,7 @@ fn inner_join(f: &From, pieces: Vec<Piece>, mut conditions: Vec<Expr>, known: &B
         let (now, later): (Vec<_>, Vec<_>) = conditions.into_iter().partition(|c| movable(c) && reads_only(c, &after));
         conditions = later;
         node = Some(match node {
-            None => tree_node(f, p.tree, now, known, &[]),
+            None => tree_node(f, p.tree, now, known, if leads == Some(at) { by } else { &[] }),
             Some(left) => join_pair(f, left, p.tree, &p.slots, now, Join::Inner, &slots),
         });
         slots = after;
@@ -189,11 +481,12 @@ fn inner_join(f: &From, pieces: Vec<Piece>, mut conditions: Vec<Expr>, known: &B
     filter(node.expect("a join has pieces"), conditions)
 }
 
-fn join_order(f: &From, pieces: &[Piece], conditions: &[Expr], known: &BTreeSet<usize>) -> Vec<usize> {
+/// `leads`: the one that is to be first, if it can be.
+fn join_order(f: &From, pieces: &[Piece], conditions: &[Expr], known: &BTreeSet<usize>, leads: Option<usize>) -> Vec<usize> {
     let mut best: Option<(f64, Vec<usize>)> = None;
     for first in 0..pieces.len() {
         let ready = |p: &Piece, slots: &BTreeSet<usize>| p.needs.iter().all(|s| slots.contains(s) || !pieces.iter().any(|q| q.slots.contains(s)));
-        if !ready(&pieces[first], known) {
+        if !ready(&pieces[first], known) || leads.is_some_and(|l| l != first) {
             continue;
         }
         let mut order = vec![first];
@@ -264,7 +557,7 @@ fn join_pair(f: &From, left: Node, right: Tree, right_slots: &BTreeSet<usize>, o
         }
     }
     let hashed = (!keys.is_empty() && !lateral).then(|| {
-        let whole = tree_node(f, clone_tree(&right), alone, &BTreeSet::new(), &[]);
+        let whole = tree_node(f, right.clone(), alone, &BTreeSet::new(), &[]);
         let cost = left.cost + whole.cost + left.rows + whole.rows * 1.5;
         (whole, cost)
     });
@@ -275,11 +568,23 @@ fn join_pair(f: &From, left: Node, right: Tree, right_slots: &BTreeSet<usize>, o
     };
     let loop_cost = left.cost + left.rows * looked_up.cost.max(1.0);
     match hashed {
-        Some((whole, cost)) if cost < loop_cost => {
+        // Reading the whole right side again for each left row is never worth it: a wrong count of the
+        // left side would cost minutes, and a hash table costs one reading.
+        // (A hash table that doesn't fit goes to disk by pieces, and its rows come in no order.)
+        Some((whole, cost)) if cost < loop_cost && !f.led || reads_whole(&looked_up) => {
             let op = Op::HashJoin { left: Arc::new(left), right: Arc::new(whole), kind, keys, on: rest };
             Node { op, rows, cost: cost + rows }
         }
         _ => Node { op: Op::NestedLoop { left: Arc::new(left), right: Arc::new(looked_up), kind, on: stay }, rows, cost: loop_cost + rows },
+    }
+}
+
+/// Nothing of the row to its left narrows it down.
+fn reads_whole(n: &Node) -> bool {
+    match &n.op {
+        Op::Scan(s) => matches!(s.access, Access::Full),
+        Op::Filter { input, .. } => reads_whole(input),
+        _ => true,
     }
 }
 
@@ -299,18 +604,12 @@ fn hash_key(c: &Expr, known: &BTreeSet<usize>, right: &BTreeSet<usize>) -> Optio
     Some(HashKey { left: (**l).clone(), right: (**r).clone(), by: by.clone(), null_safe: *op == Compare::NullSafeEq })
 }
 
-fn clone_tree(t: &Tree) -> Tree {
-    match t {
-        Tree::Item(i) => Tree::Item(*i),
-        Tree::Join { left, right, kind, on } => Tree::Join { left: Box::new(clone_tree(left)), right: Box::new(clone_tree(right)), kind: *kind, on: on.clone() },
-    }
-}
-
 /// It can be asked where its slots are first known: it changes nothing, and isn't asked anew for a
 /// reason (`RAND()`).
 fn movable(e: &Expr) -> bool {
     !e.any(&mut |e| match &e.kind {
         ExprKind::AssignUserVar(..) | ExprKind::UserVar(_) | ExprKind::UserLock(..) => true,
+        ExprKind::Stored(call, _) => !call.routine.deterministic,
         ExprKind::Call { function, .. } => function.0.volatility() == mysql_types::func::Volatility::Volatile,
         // It reads this block's row, by slots that aren't seen here.
         ExprKind::Scalar(_) | ExprKind::Exists(_) | ExprKind::Quantified { .. } => true,
@@ -336,7 +635,7 @@ fn item_node(f: &From, i: usize, conditions: Vec<Expr>, known: &BTreeSet<usize>,
         Item::Table { table, alias, first_slot, lock, hints, key_slot } => {
             let own = item_slots(&f.items[i]);
             let columns: Vec<usize> = own.clone().filter(|s| f.used.contains(s)).map(|s| s - first_slot).collect();
-            let ask = Ask { table, first: *first_slot, own: &own, conditions: &conditions, known, columns: &columns, order, limited: f.limited };
+            let ask = Ask { table, first: *first_slot, own: &own, conditions: &conditions, known, columns: &columns, order, limit: f.limit, led: f.led && !order.is_empty() };
             let allowed = |n: usize| usable(table, n, hints);
             let forced = hints.iter().any(|h| h.kind == IndexHintKind::Force);
             let mut best: Option<Choice> = None;
@@ -346,9 +645,19 @@ fn item_node(f: &From, i: usize, conditions: Vec<Expr>, known: &BTreeSet<usize>,
                 if forced && n == 0 && matches!(c.access, Access::Full) {
                     continue;
                 }
-                if best.as_ref().is_none_or(|b| c.cost < b.cost) {
+                // Rows that are read to be locked are locked one and all, so a condition that an index
+                // can ask for always is: nobody else waits for rows it isn't about.
+                let whole = |c: &Choice| lock.is_some() && matches!(c.access, Access::Full);
+                if best.as_ref().is_none_or(|b| (whole(&c), c.cost) < (whole(b), b.cost)) {
                     best = Some(c);
                 }
+            }
+            // A FULLTEXT index is the way to the rows it finds, whatever else there is.
+            let search = conditions.iter().position(|c| matches!(&c.kind, ExprKind::Match(k, _) if key_slot.is_some_and(|s| k.kind == ExprKind::Slot(s))));
+            if let Some(ExprKind::Match(_, s)) = search.map(|n| &conditions[n].kind) {
+                let answered = vec![search.expect("just found")];
+                let rows = (ask.table_rows() * 0.01).max(1.0);
+                best = Some(Choice { index: 0, access: Access::Found(s.clone()), covering: true, reverse: false, rows: rows * ask.passes(&answered), answered, cost: rows * SEEK });
             }
             let c = best.unwrap_or_else(|| ask.whole());
             let filter = conditions.iter().enumerate().filter(|(n, _)| !c.answered.contains(n)).map(|(_, e)| e.clone()).collect();
@@ -392,7 +701,9 @@ struct Ask<'a> {
     known: &'a BTreeSet<usize>,
     columns: &'a [usize],
     order: &'a [(usize, bool)],
-    limited: bool,
+    limit: Option<f64>,
+    /// Only what gives the order will do.
+    led: bool,
 }
 
 /// A way to read a table.
@@ -411,7 +722,7 @@ impl Ask<'_> {
     fn whole(&self) -> Choice {
         let rows = self.table_rows();
         let (_, reverse) = self.order_of(0, 0).unwrap_or((false, false));
-        Choice { index: 0, access: Access::Full, covering: true, reverse, answered: vec![], rows: rows * self.passes(&[]), cost: rows }
+        Choice { index: 0, access: Access::Full, covering: true, reverse, answered: vec![], rows: rows * self.passes(&[]), cost: rows + WHOLE }
     }
 
     fn table_rows(&self) -> f64 {
@@ -426,6 +737,14 @@ impl Ask<'_> {
             ExprKind::In(..) => 0.2,
             _ => 0.33,
         }).product::<f64>().max(1e-6)
+    }
+
+    /// What it costs to read on in the order asked for until LIMIT has its rows, of the `out` there are.
+    fn until_enough(&self, cost: f64, out: f64) -> f64 {
+        match self.limit.filter(|_| !self.led) {
+            Some(l) => cost * (l / out.max(1.0)).min(1.0) + SEEK,
+            None => cost,
+        }
     }
 
     /// Does the index give the order asked for, once its first `fixed` parts have one value? The
@@ -538,17 +857,18 @@ impl Ask<'_> {
         let rows = self.table_rows();
         if prefix.is_empty() && several.is_none() && !ranged {
             // Read whole: for its order, or because it's narrower than the table.
-            if index != 0 && !covering && !(ordered && self.limited) {
+            if index != 0 && !covering && !(ordered && (self.led || self.limit.is_some())) || self.led && !ordered {
                 return None;
             }
             let per_row = if index == 0 { 1.0 } else if covering { 0.7 } else { 1.0 + SEEK };
-            let mut cost = rows * per_row;
-            if ordered && self.limited {
-                cost *= 0.1;
-            } else if !ordered && !self.order.is_empty() {
+            let mut cost = rows * per_row + WHOLE;
+            let out = rows * self.passes(&[]);
+            if ordered {
+                cost = self.until_enough(cost, out);
+            } else if !self.order.is_empty() {
                 cost += rows * rows.log2().max(1.0) * 0.1;
             }
-            return Some(Choice { index, access: Access::Full, covering, reverse, answered: vec![], rows: rows * self.passes(&[]), cost });
+            return Some(Choice { index, access: Access::Full, covering, reverse, answered: vec![], rows: out, cost });
         }
         // Conditions a unique key answers, `<=>` of a NULL apart, find one row.
         let whole_key = |fixed: usize| i.is_unique() && fixed == i.parts.len() && i.parts.iter().all(|p| p.prefix.is_none()) && !null_safe.contains(&true);
@@ -588,7 +908,12 @@ impl Ask<'_> {
         };
         let per_row = if covering { 0.7 } else { 1.0 + SEEK };
         let mut cost = SEEK * ranges + found * per_row;
-        if !ordered && !self.order.is_empty() {
+        let one_row = matches!(&access, Access::Points(p) if p.len() == 1);
+        if ordered {
+            cost = self.until_enough(cost, found * self.passes(&answered));
+        } else if self.led && !one_row {
+            return None;
+        } else if !self.order.is_empty() {
             cost += found * found.log2().max(1.0) * 0.1;
         }
         Some(Choice { index, access, covering, reverse, rows: (found * self.passes(&answered)).max(0.01), answered, cost })
@@ -617,22 +942,30 @@ impl Ask<'_> {
         Some(out)
     }
 
-    /// [`Rows::covers`]
+    /// [`crate::rows::covers`]
     fn covers(&self, index: usize) -> bool {
-        Rows::new(self.table.clone()).is_ok_and(|r| r.covers(index, self.columns))
+        crate::rows::covers(self.table, index, self.columns)
     }
 }
 
 /// The scan reads in the order asked for.
 fn gives_order(n: &Node, order: &[(usize, bool)]) -> bool {
-    let Op::Scan(s) = &n.op else { return false };
+    let s = match &n.op {
+        Op::Scan(s) => s,
+        // A left row's matches come where it was.
+        Op::NestedLoop { left: input, .. } | Op::Filter { input, .. } => return gives_order(input, order),
+        _ => return false,
+    };
+    if order.iter().any(|(slot, _)| !(s.first_slot..s.first_slot + s.table.columns.len()).contains(slot)) {
+        return false;
+    }
     let none = BTreeSet::new();
     let own = s.first_slot..s.first_slot + s.table.columns.len();
-    let ask = Ask { table: &s.table, first: s.first_slot, own: &own, conditions: &[], known: &none, columns: &[], order, limited: false };
+    let ask = Ask { table: &s.table, first: s.first_slot, own: &own, conditions: &[], known: &none, columns: &[], order, limit: None, led: false };
     let fixed = match &s.access {
         Access::Full => 0,
         Access::Points(p) if p.len() == 1 => return true,
-        Access::Points(_) => return false,
+        Access::Points(_) | Access::Found(_) => return false,
         // NULLs beside a `<=>` are one value too.
         Access::Ranges(r) if r.len() == 1 => r[0].prefix.len(),
         Access::Ranges(_) => return false,
@@ -658,10 +991,10 @@ pub fn distinct(input: Node, columns: usize) -> Node {
     Node { op: Op::Distinct { input: Arc::new(input), columns }, rows, cost }
 }
 
-pub fn aggregate(input: Node, keys: Vec<Expr>, aggregates: Vec<Aggregate>) -> Node {
+pub fn aggregate(input: Node, keys: Vec<Expr>, aggregates: Vec<Aggregate>, rollup: bool) -> Node {
     let rows = if keys.is_empty() { 1.0 } else { (input.rows * 0.1).max(1.0) };
     let cost = input.cost + input.rows;
-    Node { op: Op::Aggregate { input: Arc::new(input), keys, aggregates, rollup: false, ordered: false }, rows, cost }
+    Node { op: Op::Aggregate { input: Arc::new(input), keys, aggregates, rollup, ordered: false }, rows, cost }
 }
 
 pub fn window(input: Node, windows: Vec<Window>) -> Node {

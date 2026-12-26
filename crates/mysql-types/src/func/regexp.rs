@@ -1,7 +1,8 @@
 //! REGEXP and its functions, on the `regex` crate: its time grows with the text's length, never
-//! with the pattern's twists. MySQL's are ICU's; what only a backtracking matcher can do (looking
-//! around, back references) is refused.
+//! with the pattern's twists. MySQL's are ICU's; what only a matcher that tries can do (looking
+//! around, back references, atomic groups) is [`super::look`]'s, which has a bound on its steps.
 
+use super::look::{Budget, Look};
 use super::misc::{as_utf8, bounded};
 use super::op::boolean;
 use super::string::{int, small_int, string};
@@ -20,7 +21,7 @@ pub(super) static DEFS: &[Def] = &[
     def("regexp_like", 2, 3, like_type, matches),
     def("regexp_instr", 2, 6, |c, e| { small_int::<21>(c, e)?; bind(c, 5, e) }, instr),
     def("regexp_substr", 2, 5, |c, e| { bind(c, 4, e)?; let (n, k) = (cast::text_width(c.arg(0)), c.collation); string(c, n, k) }, substr),
-    def("regexp_replace", 3, 6, |c, e| { bind(c, 5, e)?; let k = c.collation; string(c, u32::MAX, k) }, replace),
+    def("regexp_replace", 3, 6, |c, e| { bind(c, 5, e)?; let k = c.collation; super::string::capped(c, u32::MAX, k) }, replace),
 ];
 
 /// A compiled pattern takes this much memory at most.
@@ -49,15 +50,60 @@ fn bind(c: &mut Call, flags: usize, env: &Env) -> Result<()> {
     Ok(())
 }
 
+enum Pattern {
+    Plain(Regex),
+    Look(Look),
+}
+
+/// Where the whole match and each group is.
+type Groups = Vec<Option<(usize, usize)>>;
+
+impl Pattern {
+    /// The first match from `at` on.
+    fn find(&self, s: &str, at: usize, budget: &mut Budget) -> Result<Option<(usize, usize)>> {
+        Ok(match self {
+            Pattern::Plain(r) => r.find_at(s, at).map(|m| (m.start(), m.end())),
+            Pattern::Look(l) => l.find(s, at, budget)?.and_then(|g| g[0]),
+        })
+    }
+
+    fn groups(&self, s: &str, at: usize, budget: &mut Budget) -> Result<Option<Groups>> {
+        Ok(match self {
+            Pattern::Plain(r) => r.captures_at(s, at).map(|c| c.iter().map(|g| g.map(|g| (g.start(), g.end()))).collect()),
+            Pattern::Look(l) => l.find(s, at, budget)?,
+        })
+    }
+
+    /// The `n`th match from `from` on, the first being 1. The pattern sees what is before it.
+    fn nth(&self, s: &str, from: usize, n: usize, env: &Env) -> Result<Option<(usize, usize)>> {
+        let mut budget = Budget::new(s, env);
+        let mut at = from;
+        for i in 1.. {
+            let Some(m) = self.find(s, at, &mut budget)? else { break };
+            if i == n {
+                return Ok(Some(m));
+            }
+            match after(s, m) {
+                Some(next) => at = next,
+                None => break,
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// Where to look on: past a match of nothing by a character. `None` at the end.
+fn after(s: &str, m: (usize, usize)) -> Option<usize> {
+    if m.1 > m.0 { Some(m.1) } else { s[m.1..].chars().next().map(|c| m.1 + c.len_utf8()) }
+}
+
 fn bad(e: &regex::Error, pattern: &str) -> Error {
     let text = e.to_string();
     let says = |w: &str| text.contains(w);
     if let regex::Error::CompiledTooBig(_) = e {
         return Error::new(3698, "Overflow in the regular expression backtrack stack.");
     }
-    let (code, message): (u16, &str) = if says("look-around") || says("backreferences") {
-        return Error::unsupported("regular expressions that look around or refer back");
-    } else if says("unclosed group") || says("unopened group") {
+    let (code, message): (u16, &str) = if says("unclosed group") || says("unopened group") {
         (3691, "Mismatched parenthesis in regular expression.")
     } else if says("unclosed character class") {
         (3696, "The regular expression contains an unclosed bracket expression.")
@@ -81,7 +127,7 @@ fn place(text: &str) -> usize {
     text.lines().find(|l| l.trim_start().starts_with('^')).map_or(1, |l| l.len() - l.trim_start().len() - 3)
 }
 
-fn compile(c: &Call, a: &[Value], flags: usize, env: &mut Env) -> Result<Regex> {
+fn compile(c: &Call, a: &[Value], flags: usize, env: &mut Env) -> Result<Pattern> {
     let pattern = as_utf8(c, a, 1, env)?;
     if pattern.is_empty() {
         return Err(Error::new(3685, "Illegal argument to a regular expression."));
@@ -102,11 +148,15 @@ fn compile(c: &Call, a: &[Value], flags: usize, env: &mut Env) -> Result<Regex> 
         }
     }
     b.case_insensitive(fold).dot_matches_new_line(dot).multi_line(multi).size_limit(SIZE).dfa_size_limit(SIZE);
-    b.build().map_err(|e| bad(&e, &pattern))
+    b.build().map(Pattern::Plain).or_else(|e| {
+        let text = e.to_string();
+        let tries = text.contains("look-around") || text.contains("backreferences") || text.contains("unrecognized flag") && pattern.contains("(?>");
+        if tries { Look::new(&pattern, fold, dot, multi).map(Pattern::Look) } else { Err(bad(&e, &pattern)) }
+    })
 }
 
-fn with<T>(c: &Call, a: &[Value], flags: usize, env: &mut Env, f: impl FnOnce(&Regex, &mut Env) -> Result<T>) -> Result<T> {
-    match c.data::<Regex>() {
+fn with<T>(c: &Call, a: &[Value], flags: usize, env: &mut Env, f: impl FnOnce(&Pattern, &mut Env) -> Result<T>) -> Result<T> {
+    match c.data::<Pattern>() {
         Some(r) => f(r, env),
         None => {
             let r = compile(c, a, flags, env)?;
@@ -117,7 +167,10 @@ fn with<T>(c: &Call, a: &[Value], flags: usize, env: &mut Env, f: impl FnOnce(&R
 
 fn matches(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
     let s = as_utf8(c, a, 0, env)?;
-    with(c, a, 2, env, |r, _| Ok(Value::bool(r.is_match(&s))))
+    with(c, a, 2, env, |r, env| Ok(Value::bool(match r {
+        Pattern::Plain(r) => r.is_match(&s),
+        r => r.find(&s, 0, &mut Budget::new(&s, env))?.is_some(),
+    })))
 }
 
 /// The start position (argument `i`) as a byte offset; 3686 past the text.
@@ -148,9 +201,10 @@ fn instr(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
     if !(0..=1).contains(&end) {
         return Err(Error::new(1210, "Incorrect arguments to regexp_instr: return_option must be 1 or 0."));
     }
-    with(c, a, 5, env, |r, _| {
-        let hit = r.find_iter(&s[from..]).nth(n - 1);
-        Ok(Value::Int(hit.map_or(0, |m| s[..from + if end == 1 { m.end() } else { m.start() }].chars().count() as i64 + 1)))
+    with(c, a, 5, env, |r, env| {
+        // Of the three only this one takes the text to begin at the position.
+        let hit = r.nth(&s[from..], 0, n, env)?;
+        Ok(Value::Int(hit.map_or(0, |m| s[..from + if end == 1 { m.1 } else { m.0 }].chars().count() as i64 + 1)))
     })
 }
 
@@ -158,7 +212,7 @@ fn substr(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
     let s = as_utf8(c, a, 0, env)?;
     let from = start(c, a, 2, &s, env)?;
     let n = occurrence(c, a, 3, 1, env)?;
-    with(c, a, 4, env, |r, _| Ok(r.find_iter(&s[from..]).nth(n - 1).map_or(Value::Null, |m| Value::bytes(c.collation.charset().encode(m.as_str())))))
+    with(c, a, 4, env, |r, env| Ok(r.nth(&s, from, n, env)?.map_or(Value::Null, |m| Value::bytes(c.collation.charset().encode(&s[m.0..m.1])))))
 }
 
 fn replace(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
@@ -169,14 +223,18 @@ fn replace(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
     let out = with(c, a, 5, env, |r, env| {
         let mut out = String::from(&s[..from]);
         let mut done = from;
-        for (i, m) in r.captures_iter(&s[from..]).enumerate() {
-            if only != 0 && i + 1 != only {
+        let mut budget = Budget::new(&s, env);
+        let mut next = Some(from);
+        for i in 1.. {
+            let Some(m) = next.map(|at| r.groups(&s, at, &mut budget)).transpose()?.flatten() else { break };
+            let whole = m[0].expect("a match is somewhere");
+            next = after(&s, whole);
+            if only != 0 && i != only {
                 continue;
             }
-            let Some(whole) = m.get(0) else { continue };
-            out.push_str(&s[done..from + whole.start()]);
-            expand(&to, &m, &mut out)?;
-            done = from + whole.end();
+            out.push_str(&s[done..whole.0]);
+            expand(&to, &s, &m, &mut out)?;
+            done = whole.1;
             if out.len() > env.max_allowed_packet || only != 0 {
                 break;
             }
@@ -188,7 +246,7 @@ fn replace(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
 }
 
 /// `$1` is a group, `\$` a dollar sign.
-fn expand(to: &str, m: &regex::Captures<'_>, out: &mut String) -> Result<()> {
+fn expand(to: &str, s: &str, m: &Groups, out: &mut String) -> Result<()> {
     let mut chars = to.chars().peekable();
     while let Some(ch) = chars.next() {
         match ch {
@@ -207,7 +265,7 @@ fn expand(to: &str, m: &regex::Captures<'_>, out: &mut String) -> Result<()> {
                     n = n * 10 + d as usize;
                     chars.next();
                 }
-                out.push_str(m.get(n).map_or("", |g| g.as_str()));
+                out.push_str(m[n].map_or("", |g| &s[g.0..g.1]));
             }
             c => out.push(c),
         }

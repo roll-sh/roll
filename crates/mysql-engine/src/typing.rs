@@ -42,6 +42,20 @@ pub fn charset(name: &str) -> Result<Charset> {
     Charset::by_name(name)
 }
 
+/// 1267: texts can be joined so (the result has no collation of its own), and not compared.
+fn clash(a: (Collation, Coercibility), b: (Collation, Coercibility), what: &str) -> Error {
+    let name = |c: Coercibility| match c {
+        Coercibility::Explicit => "EXPLICIT",
+        Coercibility::None => "NONE",
+        Coercibility::Implicit => "IMPLICIT",
+        Coercibility::System => "SYSCONST",
+        Coercibility::Literal => "COERCIBLE",
+        Coercibility::Numeric => "NUMERIC",
+        Coercibility::Ignorable => "IGNORABLE",
+    };
+    Error::new(1267, format!("Illegal mix of collations ({},{}) and ({},{}) for operation '{what}'", a.0.name(), name(a.1), b.0.name(), name(b.1)))
+}
+
 fn arg(e: &Expr) -> Arg {
     let value = match &e.kind {
         ExprKind::Const(v) => Some(v.clone()),
@@ -73,14 +87,11 @@ impl Typing<'_> {
         Ok(Expr { kind: ExprKind::Call { function: Function(Arc::new(bound)), args }, ty, nullable, strength })
     }
 
-    /// A built-in by the name it was called by; `None` when there is none.
-    pub fn builtin(self, name: &str, args: Vec<Expr>) -> Result<Option<Expr>> {
+    /// Whether a name is a built-in's, as a call may have it.
+    pub fn is_builtin(name: &str) -> bool {
         // Operators have names in the registry that no call can have.
         let word = name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-        if !word || !func::exists(name) || matches!(name, "and" | "or" | "xor" | "not" | "in" | "between" | "like" | "div" | "neg") {
-            return Ok(None);
-        }
-        self.call(name, args).map(Some)
+        word && func::exists(name) && !matches!(name, "and" | "or" | "xor" | "not" | "in" | "between" | "like" | "div" | "neg")
     }
 
     fn by(self, a: &Expr, b: &Expr, what: &str) -> Result<By> {
@@ -99,7 +110,10 @@ impl Typing<'_> {
             let its = (cast::text_collation(&e.ty, self.env), e.strength);
             found = Some(match found {
                 None => its,
-                Some(c) => mix(c, its, what)?,
+                Some(c) => match mix(c, its, what)? {
+                    (_, Coercibility::None) => return Err(clash(c, its, what)),
+                    both => both,
+                },
             });
         }
         Ok(found.map_or(self.env.collation, |c| c.0))

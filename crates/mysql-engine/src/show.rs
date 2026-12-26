@@ -5,8 +5,9 @@ use crate::catalog::{DefaultValue, IndexKind, Relation, Table};
 use crate::error::from_store;
 use crate::names::{Mode, Name};
 use crate::session::{Session, unknown_database};
-use crate::statement::{int_column, text_column};
+use crate::statement::{apart, int_column, text_column};
 use mysql_parser::ast::{self, DescribeColumn, Show, ShowFilter};
+use futures::future::BoxFuture;
 use mysql_types::collation::Like;
 use mysql_types::error::Level;
 use mysql_types::{Charset, Collation, Error, Kind, Result, Row, Value};
@@ -23,7 +24,7 @@ impl Session {
     pub(crate) async fn show(&mut self, s: &Show, _params: &Params, more: bool, sink: &mut dyn Sink) -> Result<()> {
         match s {
             Show::Databases(f) => {
-                let mut names: Vec<String> = self.engine.catalog.schemas().await?.into_iter().map(|s| s.name).collect();
+                let mut names: Vec<String> = self.engine.catalog.schemas().await?.into_iter().map(|s| s.name).filter(|n| self.rights.sees_schema(n)).collect();
                 names.push("information_schema".into());
                 names.sort();
                 let title = match f {
@@ -43,7 +44,8 @@ impl Session {
                 if *full {
                     columns.push(text_column("Table_type", 11));
                 }
-                let rows = self.engine.catalog.relations(&schema).await?.iter().map(|r| {
+                let seen = |r: &&Relation| self.rights.sees_table(&Name { schema: schema.clone(), name: r.name().into() });
+                let rows = self.engine.catalog.relations(&schema).await?.iter().filter(seen).map(|r| {
                     let mut row = vec![text(r.name())];
                     if *full {
                         row.push(text(if matches!(r, Relation::Table(_)) { "BASE TABLE" } else { "VIEW" }));
@@ -53,18 +55,20 @@ impl Session {
                 self.filtered(&columns, rows, filter.as_ref(), more, sink).await
             }
             Show::Columns { full, table, filter, .. } => {
-                let t = self.table_named(table).await?;
+                let t = self.table_seen(table).await?;
                 self.filtered(&column_titles(*full), column_rows(&t, *full)?, filter.as_ref(), more, sink).await
             }
             Show::Index { table, filter, .. } => {
-                if filter.is_some() {
-                    return Err(Error::unsupported("SHOW INDEX ... WHERE"));
+                let mut t = self.table_named(table).await?;
+                // Counted now: it is a look at the first entries of each index.
+                // (A view has none.)
+                if !t.indexes.is_empty() {
+                    t.stats = Some(Arc::new(crate::upkeep::sample(&self.engine.db, &t, crate::upkeep::SAMPLE).await?));
                 }
-                let t = self.table_named(table).await?;
                 let mut columns: Vec<Column> = [("Table", 64), ("Non_unique", 0), ("Key_name", 64), ("Seq_in_index", 0), ("Column_name", 64), ("Collation", 1), ("Cardinality", 0), ("Sub_part", 0), ("Packed", 1), ("Null", 3), ("Index_type", 11), ("Comment", 8), ("Index_comment", 2048), ("Visible", 3), ("Expression", 1024)]
                     .iter().map(|(n, w)| if *w == 0 { int_column(n) } else { text_column(n, *w) }).collect();
                 nullable(&mut columns, &["Column_name", "Collation", "Cardinality", "Sub_part", "Packed", "Expression"]);
-                self.table(&columns, index_rows(&t), more, sink).await
+                self.filtered(&columns, index_rows(&t), filter.clone().map(ShowFilter::Where).as_ref(), more, sink).await
             }
             Show::CreateTable(name) => {
                 let n = self.full_name(name)?;
@@ -74,17 +78,24 @@ impl Session {
                             Some(_) => self.engine.db.counter(t.id as u64).await.map_err(from_store)?.next(),
                             None => 1,
                         };
-                        let row = vec![text(&t.name), text(&create_table(t, next)?)];
+                        let mut sql = create_table(t, next)?;
+                        if self.temporary.get(&n).is_some() {
+                            sql.insert_str("CREATE ".len(), "TEMPORARY ");
+                        }
+                        let row = vec![text(&t.name), text(&sql)];
                         self.table(&[text_column("Table", 64), text_column("Create Table", 1024)], vec![row], more, sink).await
                     }
-                    Relation::View(v) => self.show_create_view(v, more, sink).await,
+                    Relation::View(v) => {
+                        self.rights.show_view(&n)?;
+                        apart(|| self.show_create_view(v, more, sink)).await
+                    }
                     Relation::Made(..) => Err(Error::unsupported("SHOW CREATE TABLE of a system table")),
                 }
             }
             Show::CreateView(name) => {
                 let n = self.full_name(name)?;
                 match &*self.relation_named(&n).await? {
-                    Relation::View(v) => self.show_create_view(v, more, sink).await,
+                    Relation::View(v) => apart(|| self.show_create_view(v, more, sink)).await,
                     _ => Err(Error::new(1347, format!("'{}.{}' is not VIEW", n.schema, n.name))),
                 }
             }
@@ -100,7 +111,7 @@ impl Session {
             }
             Show::Variables { scope, filter } => {
                 let global = matches!(scope, Some(ast::Scope::Global));
-                let rows = self.vars.all(global).into_iter().map(|(n, v)| vec![text(n), text(&v)]).collect();
+                let rows = self.variables(global).into_iter().map(|(n, v)| vec![text(n), text(&v)]).collect();
                 let mut columns = [text_column("Variable_name", 64), text_column("Value", 1024)];
                 nullable(&mut columns, &["Value"]);
                 self.filtered(&columns, rows, filter.as_ref(), more, sink).await
@@ -167,6 +178,9 @@ impl Session {
                 let schema = self.schema_of(schema.as_ref()).await?;
                 let mut rows = Vec::new();
                 for r in self.engine.catalog.relations(&schema).await? {
+                    if !self.rights.sees_table(&Name { schema: schema.clone(), name: r.name().into() }) {
+                        continue;
+                    }
                     let Relation::Table(t) = &r else {
                         let mut row = vec![Value::Null; 18];
                         (row[0], row[17]) = (text(r.name()), text("VIEW"));
@@ -188,39 +202,51 @@ impl Session {
                 nullable(&mut columns, &names[1..]);
                 self.filtered(&columns, rows, filter.as_ref(), more, sink).await
             }
-            Show::Grants { user: None, .. } => {
-                let user = format!("{}@%", self.login().user);
-                let what = if self.login().access == crate::api::Access::Full { "ALL PRIVILEGES" } else { "SELECT, SHOW VIEW" };
-                let sql = format!("GRANT {what} ON *.* TO {}@`%`", quoted(&self.login().user));
-                self.table(&[text_column(&format!("Grants for {user}"), 1024)], vec![vec![text(&sql)]], more, sink).await
-            }
+            Show::Grants { .. } | Show::CreateUser(_) | Show::Privileges => Box::pin(self.show_accounts(s, more, sink)).await,
             Show::ProcessList { full } => {
                 self.me.state("init");
-                let rows = crate::info::process_rows(&self.engine.processes.seen_by(&self.login), if *full { usize::MAX } else { 100 });
+                let rows = crate::info::process_rows(&self.processes(), if *full { usize::MAX } else { 100 });
                 self.warnings.push(Level::Warning, 1287, crate::info::OLD_PROCESSLIST);
                 let mut columns = [("Id", 0), ("User", 32), ("Host", 261), ("db", 64), ("Command", 16), ("Time", 0), ("State", 64), ("Info", 1024)]
                     .map(|(n, w)| if w == 0 { int_column(n) } else { text_column(n, w) });
                 nullable(&mut columns, &["db", "State", "Info"]);
                 self.table(&columns, rows, more, sink).await
             }
-            // Nothing of these can be made here yet: a list of none is right.
-            Show::Triggers { schema, .. } => {
-                self.schema_of(schema.as_ref()).await?;
-                self.table(&["Trigger", "Event", "Table", "Statement", "Timing", "Created", "sql_mode", "Definer", "character_set_client", "collation_connection", "Database Collation"].map(|n| text_column(n, 64)), vec![], more, sink).await
+            Show::Triggers { schema, filter, .. } => {
+                let schema = self.schema_of(schema.as_ref()).await?;
+                apart(|| self.show_triggers(&schema, filter.as_ref(), more, sink)).await
             }
-            Show::Events { schema, .. } => {
-                self.schema_of(schema.as_ref()).await?;
-                self.table(&["Db", "Name", "Definer", "Time zone", "Type", "Execute at", "Interval value", "Interval field", "Starts", "Ends", "Status", "Originator", "character_set_client", "collation_connection", "Database Collation"].map(|n| text_column(n, 64)), vec![], more, sink).await
+            Show::Events { schema, filter } => {
+                let schema = self.schema_of(schema.as_ref()).await?;
+                apart(|| self.show_events(&schema, filter.as_ref(), more, sink)).await
             }
-            Show::RoutineStatus { .. } => {
-                self.table(&["Db", "Name", "Type", "Language", "Definer", "Modified", "Created", "Security_type", "Comment", "character_set_client", "collation_connection", "Database Collation"].map(|n| text_column(n, 64)), vec![], more, sink).await
-            }
+            Show::RoutineStatus { kind, filter } => apart(|| self.show_routines((*kind).into(), filter.as_ref(), more, sink)).await,
+            Show::CreateTrigger(name) => apart(|| self.show_create_trigger(name, more, sink)).await,
+            Show::CreateRoutine { kind, name } => apart(|| self.show_create_routine((*kind).into(), name, more, sink)).await,
+            Show::CreateEvent(name) => apart(|| self.show_create_event(name, more, sink)).await,
             _ => Err(Error::unsupported("this SHOW")),
         }
     }
 
+    /// A table with those of its columns that the session may know of.
+    async fn table_seen(&mut self, name: &ast::ObjectName) -> Result<Table> {
+        let mut t = self.table_named(name).await?;
+        let n = self.full_name(name)?;
+        t.columns.retain(|c| !self.rights.column_shown(&n, &c.name).is_empty());
+        Ok(t)
+    }
+
+    /// Every system variable by name, the accounts' among them.
+    pub(crate) fn variables(&self, global: bool) -> Vec<(&'static str, String)> {
+        let mut all = self.vars.all(global);
+        for (name, v) in all.iter_mut().filter(|(n, _)| crate::access::is_setting(n)) {
+            *v = self.accounts.settings.text(name);
+        }
+        all
+    }
+
     pub(crate) async fn describe_table(&mut self, table: &ast::ObjectName, column: Option<&DescribeColumn>, more: bool, sink: &mut dyn Sink) -> Result<()> {
-        let t = self.table_named(table).await?;
+        let t = self.table_seen(table).await?;
         let filter = match column {
             None => None,
             // A name's `_` and `%` are wild here too.
@@ -230,16 +256,18 @@ impl Session {
         self.filtered(&column_titles(false), column_rows(&t, false)?, filter.as_ref(), more, sink).await
     }
 
-    async fn filtered(&mut self, columns: &[Column], mut rows: Vec<Row>, f: Option<&ShowFilter>, more: bool, sink: &mut dyn Sink) -> Result<()> {
-        match f {
-            None => {}
-            Some(ShowFilter::Like(p)) => {
-                let like = Like::new(p, Some('\\'), Collation::by_name("utf8mb4_general_ci")?);
-                rows.retain(|r| r[0].as_bytes().is_some_and(|b| like.matches(b)));
+    fn filtered<'s>(&'s mut self, columns: &'s [Column], mut rows: Vec<Row>, f: Option<&'s ShowFilter>, more: bool, sink: &'s mut dyn Sink) -> BoxFuture<'s, Result<()>> {
+        Box::pin(async move {
+            match f {
+                None => {}
+                Some(ShowFilter::Like(p)) => {
+                    let like = Like::new(p, Some('\\'), Collation::by_name("utf8mb4_general_ci")?);
+                    rows.retain(|r| r[0].as_bytes().is_some_and(|b| like.matches(b)));
+                }
+                Some(ShowFilter::Where(e)) => rows = self.rows_where(columns, rows, e).await?,
             }
-            Some(ShowFilter::Where(e)) => rows = self.rows_where(columns, rows, e).await?,
-        }
-        self.table(columns, rows, more, sink).await
+            self.table(columns, rows, more, sink).await
+        })
     }
 
     /// `SHOW … WHERE`: its rows are a table for a moment, and the condition a query's.
@@ -250,7 +278,7 @@ impl Session {
         let name = Name { schema: String::new(), name: "show".into() };
         let mut table = Table::NONE;
         (table.name, table.next_column, table.columns) = (name.name.clone(), made.len() as u32, made);
-        let relations = [(name, Some(Arc::new(Relation::Made(table, Arc::new(rows)))))].into();
+        let relations = [(name, Some(Arc::new(Relation::Made(Arc::new(table), Arc::new(rows)))))].into();
         let from = ast::NamedTable { name: ast::ObjectName { schema: Some(ident("")), name: ident("show") }, partitions: vec![], alias: None, index_hints: vec![] };
         let select = ast::Select {
             hints: vec![], options: Default::default(), items: vec![ast::SelectItem::Wildcard { schema: None, table: None, span }],
@@ -276,6 +304,9 @@ impl Session {
         if crate::info::is_system(&n.schema) {
             return self.information(n).await.map(Arc::new);
         }
+        if let Some(t) = self.temporary.get(n) {
+            return Ok(t.clone());
+        }
         let _held = self.lock_name(n.clone(), Mode::Use).await?;
         match self.engine.catalog.relation(&n.schema, &n.name).await? {
             Some(r) => Ok(r),
@@ -286,8 +317,8 @@ impl Session {
 
     async fn table_named(&mut self, name: &ast::ObjectName) -> Result<Table> {
         match &*self.relation_named(&self.full_name(name)?).await? {
-            Relation::Table(t) => Ok(t.clone()),
-            Relation::Made(t, _) => Ok(t.clone()),
+            Relation::Table(t) => Ok((**t).clone()),
+            Relation::Made(t, _) => Ok((**t).clone()),
             Relation::View(v) => {
                 let t = self.view_table(v).await;
                 self.statement_ended(&t).await?;
@@ -315,7 +346,7 @@ pub fn quoted(name: &str) -> String {
 }
 
 /// A text in quotes, as SHOW CREATE writes comments and defaults.
-fn string(s: &str) -> String {
+pub fn string(s: &str) -> String {
     let mut out = String::from("'");
     for c in s.chars() {
         match c {
@@ -404,6 +435,9 @@ pub fn create_table(t: &Table, next: u64) -> Result<String> {
             _ => format!("KEY {}", quoted(&i.name)),
         };
         let mut l = format!("  {head} ({})", parts.join(","));
+        if i.ngram {
+            l.push_str(" /*!50100 WITH PARSER `ngram` */ ");
+        }
         if i.using_written {
             l.push_str(" USING BTREE");
         }
@@ -491,6 +525,8 @@ fn column_rows(t: &Table, full: bool) -> Result<Vec<Row>> {
         let ty = c.ty.to_type()?;
         let (key, extra) = key_and_extra(t, c);
         let shown = match &c.default {
+            // Of information_schema's texts it is shown, though none is said to the client.
+            None if !c.nullable && t.schema == "information_schema" && matches!(ty.kind, Kind::Char | Kind::VarChar | Kind::Enum | Kind::Set) => Value::str(""),
             None | Some(DefaultValue::Null) => Value::Null,
             Some(d) => Value::str(&default_text(d)),
         };
@@ -523,7 +559,7 @@ fn index_rows(t: &Table) -> Vec<Row> {
                 Value::str(&i.name),
                 Value::UInt(n as u64 + 1),
                 c.map_or(Value::Null, |c| Value::str(&c.name)),
-                Value::str(if p.desc { "D" } else { "A" }),
+                if i.kind == IndexKind::FullText { Value::Null } else { Value::str(if p.desc { "D" } else { "A" }) },
                 Value::UInt(distinct),
                 p.prefix.map_or(Value::Null, |n| Value::UInt(n as u64)),
                 Value::Null,

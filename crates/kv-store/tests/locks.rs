@@ -114,7 +114,7 @@ struct Session {
 impl Session {
     async fn run(&mut self, op: &str) -> String {
         let w: Vec<&str> = op.split_whitespace().collect();
-        let begin = |isolation| self.db.begin(TxOptions { isolation, lock_wait: self.lock_wait }).unwrap();
+        let begin = |isolation| self.db.begin(TxOptions { isolation, lock_wait: self.lock_wait, ..Default::default() }).unwrap();
         match w[0] {
             "begin" => {
                 let tx = begin(match w.get(1) {

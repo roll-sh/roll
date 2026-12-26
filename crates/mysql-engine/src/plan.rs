@@ -11,6 +11,7 @@
 //! reads nothing of the outer row runs once.
 
 use crate::catalog::Table;
+use crate::fulltext::Search;
 use crate::userlocks::LockCall;
 use mysql_types::compare::Comparator;
 use mysql_types::func::Call;
@@ -76,8 +77,13 @@ pub enum ExprKind {
     /// To this node's type.
     Cast(Box<Expr>),
     Call { function: Function, args: Vec<Expr> },
+    JsonValue(Box<Expr>, Arc<crate::json::Pick>),
+    /// `MATCH … AGAINST …`: the rank of the row whose clustered key the expression is.
+    Match(Box<Expr>, Arc<Search>),
     /// GET_LOCK and its like: the executor waits, not the evaluation.
     UserLock(LockCall, Vec<Expr>),
+    /// A stored function. Its arguments become its parameters' types when it's called.
+    Stored(Arc<StoredCall>, Vec<Expr>),
     /// The one value of [`Query::subqueries`]' nth: NULL without a row, 1242 with two.
     Scalar(usize),
     Exists(usize),
@@ -133,21 +139,43 @@ impl Compare {
 }
 
 /// A whole query, or a subquery.
+/// A query that is a join and nothing more, before it was planned: a block that names it in FROM can
+/// take its tables in, so that its own conditions choose their indexes.
+pub struct Plain {
+    pub from: crate::planner::From,
+    /// What it answers, over the join's row.
+    pub exprs: Vec<Expr>,
+}
+
+impl std::fmt::Debug for Plain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Plain")
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Query {
+    pub plain: Option<Arc<Plain>>,
     pub root: Node,
     /// Slots of the block's rows.
     pub width: usize,
     /// The columns it answers, from slot 0 on. The row may have more after them (sort keys).
     pub columns: Vec<Output>,
     pub subqueries: Arc<[Subquery]>,
+    /// How many steps lie in one another in it, those of the queries inside it too.
+    pub depth: usize,
 }
+
+/// More is refused: common tables that each name the one before nest without a high tree.
+pub const DEEPEST: usize = 600;
 
 #[derive(Clone, Debug)]
 pub struct Subquery {
     pub query: Arc<Query>,
     /// It reads nothing of the rows around it, and is the same each time: run once.
     pub once: bool,
+    /// Nor of any row further out.
+    pub free: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -164,6 +192,17 @@ pub struct Source {
     pub alias: String,
     pub table: Arc<Table>,
     pub column: usize,
+    /// The view it is a column of: its schema, its name, and the column's there.
+    pub view: Option<(String, String, String)>,
+}
+
+impl Source {
+    /// Of a program's variable and a function's answer: a client is told of them as of a table's column,
+    /// and of no table.
+    pub fn nobodys(o: &Output) -> Source {
+        let table = Table { columns: vec![crate::catalog::Column::plain(0, "", &o.ty)], ..Table::NONE };
+        Source { alias: String::new(), table: Arc::new(table), column: 0, view: None }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -183,6 +222,8 @@ pub enum Op {
     Scan(Arc<Scan>),
     /// A list of rows: VALUES, and tables made in memory (information_schema).
     Rows { first_slot: usize, rows: Arc<Vec<Vec<Value>>> },
+    /// The rows of a document, from the first slot on.
+    JsonTable { doc: Expr, table: Arc<crate::json::JsonTable> },
     /// A derived table, view or CTE, filling `slots`.
     Derived { slots: Range<usize>, query: Arc<Query>, lateral: bool },
     Filter { input: Arc<Node>, on: Vec<Expr> },
@@ -270,6 +311,8 @@ pub struct Scan {
 #[derive(Clone, Debug)]
 pub enum Access {
     Full,
+    /// The rows a FULLTEXT index finds, the best first. They are read by the clustered one.
+    Found(Arc<Search>),
     /// Whole unique keys, one row each at most.
     Points(Vec<Vec<Expr>>),
     /// Ranges in the index's order that don't meet.
@@ -303,6 +346,9 @@ pub enum Wait {
 pub struct Aggregate {
     /// `None` is the group's first value: of a column that is the same in all of it.
     pub func: Option<Collect>,
+    /// GROUPING of these keys, which reads no rows: a bit for each, set where the group stands for all
+    /// of its values.
+    pub grouping: Vec<usize>,
     pub distinct: bool,
     /// Empty for `COUNT(*)`.
     pub args: Vec<Expr>,
@@ -364,14 +410,96 @@ pub enum Edge {
     Value(Expr, By),
 }
 
+impl Query {
+    pub fn new(root: Node, width: usize, columns: Vec<Output>, subqueries: Arc<[Subquery]>) -> Query {
+        let mut q = Query { plain: None, root, width, columns, subqueries, depth: 0 };
+        q.measure();
+        q
+    }
+
+    pub fn measure(&mut self) {
+        self.depth = 1 + self.subqueries.iter().map(|s| s.query.depth).max().unwrap_or(0).max(self.root.depth());
+    }
+
+    /// A subquery of it reads such a table as it goes: one read into a table of its own first doesn't
+    /// count.
+    pub fn reads_in_subquery(&self, its: &impl Fn(&Scan) -> bool) -> bool {
+        self.subqueries.iter().any(|s| s.query.reads(its))
+    }
+
+    pub fn reads(&self, its: &impl Fn(&Scan) -> bool) -> bool {
+        self.root.reads(its) || self.reads_in_subquery(its)
+    }
+}
+
+impl Node {
+    fn depth(&self) -> usize {
+        1 + match &self.op {
+            Op::Scan(_) | Op::One | Op::Nothing | Op::Rows { .. } | Op::JsonTable { .. } | Op::Working { .. } => 0,
+            Op::Derived { query, .. } => query.depth,
+            Op::Recursive { base, step, .. } => base.depth.max(step.depth),
+            Op::Filter { input, .. } | Op::Project { input, .. } | Op::Aggregate { input, .. } | Op::Window { input, .. }
+            | Op::Distinct { input, .. } | Op::Sort { input, .. } | Op::Limit { input, .. } => input.depth(),
+            Op::NestedLoop { left, right, .. } | Op::HashJoin { left, right, .. } => left.depth().max(right.depth()),
+            Op::Set { first, rest } => rest.iter().map(|(_, _, q)| q.depth).max().unwrap_or(0).max(first.depth),
+        }
+    }
+
+    fn reads(&self, its: &impl Fn(&Scan) -> bool) -> bool {
+        match &self.op {
+            Op::Scan(s) => its(s),
+            Op::One | Op::Nothing | Op::Rows { .. } | Op::JsonTable { .. } | Op::Derived { .. } | Op::Working { .. } | Op::Recursive { .. } => false,
+            Op::Filter { input, .. } | Op::Project { input, .. } | Op::Aggregate { input, .. } | Op::Window { input, .. }
+            | Op::Distinct { input, .. } | Op::Sort { input, .. } | Op::Limit { input, .. } => input.reads(its),
+            Op::NestedLoop { left, right, .. } | Op::HashJoin { left, right, .. } => left.reads(its) || right.reads(its),
+            Op::Set { first, rest } => first.reads(its) || rest.iter().any(|(_, _, q)| q.reads(its)),
+        }
+    }
+}
+
+impl Window {
+    /// All it evaluates for a row.
+    pub fn exprs_mut(&mut self) -> Vec<&mut Expr> {
+        let mut out: Vec<&mut Expr> = self.partition.iter_mut().chain(self.order.iter_mut().map(|o| &mut o.expr)).collect();
+        for f in &mut self.functions {
+            match &mut f.kind {
+                WindowKind::Aggregate(a) => out.extend(a.exprs_mut()),
+                WindowKind::Ranking(_, args, _) => out.extend(args),
+            }
+            for e in [&mut f.frame.start, &mut f.frame.end] {
+                if let Edge::Value(e, _) = e {
+                    out.push(e);
+                }
+            }
+        }
+        out
+    }
+}
+
+impl Aggregate {
+    pub fn exprs_mut(&mut self) -> impl Iterator<Item = &mut Expr> {
+        self.args.iter_mut().chain(self.order.iter_mut().map(|o| &mut o.expr))
+    }
+}
+
+/// A call of a stored function, as the statement has it.
+#[derive(Debug, PartialEq)]
+pub struct StoredCall {
+    pub routine: Arc<crate::catalog::Routine>,
+    /// `f(1)`: errors about what it answers name the call.
+    pub text: String,
+    /// The definer of the view that calls it.
+    pub by: Option<String>,
+}
+
 impl Expr {
     /// The expressions right under this one.
     pub fn children(&self) -> Vec<&Expr> {
         use ExprKind::*;
         match &self.kind {
             Const(_) | Slot(_) | Outer(..) | UserVar(_) | Scalar(_) | Exists(_) => vec![],
-            AssignUserVar(_, e) | Not(e) | IsNull(e) | IsTrue(e) | IsFalse(e) | Cast(e) => vec![e],
-            And(l) | Or(l) | Call { args: l, .. } | UserLock(_, l) => l.iter().collect(),
+            AssignUserVar(_, e) | Not(e) | IsNull(e) | IsTrue(e) | IsFalse(e) | Cast(e) | JsonValue(e, _) | Match(e, _) => vec![e],
+            And(l) | Or(l) | Call { args: l, .. } | UserLock(_, l) | Stored(_, l) => l.iter().collect(),
             Quantified { left, .. } => left.iter().map(|(e, _)| e).collect(),
             Compare(_, a, b, _) => vec![a, b],
             CompareRows(_, pairs) => pairs.iter().flat_map(|(a, b, _)| [a, b]).collect(),
@@ -390,8 +518,8 @@ impl Expr {
         f(self);
         match &mut self.kind {
             Const(_) | Slot(_) | Outer(..) | UserVar(_) | Scalar(_) | Exists(_) => {}
-            AssignUserVar(_, e) | Not(e) | IsNull(e) | IsTrue(e) | IsFalse(e) | Cast(e) => e.change(f),
-            And(l) | Or(l) | Call { args: l, .. } | UserLock(_, l) => l.iter_mut().for_each(|e| e.change(f)),
+            AssignUserVar(_, e) | Not(e) | IsNull(e) | IsTrue(e) | IsFalse(e) | Cast(e) | JsonValue(e, _) | Match(e, _) => e.change(f),
+            And(l) | Or(l) | Call { args: l, .. } | UserLock(_, l) | Stored(_, l) => l.iter_mut().for_each(|e| e.change(f)),
             Quantified { left, .. } => left.iter_mut().for_each(|(e, _)| e.change(f)),
             Compare(_, a, b, _) => [a, b].into_iter().for_each(|e| e.change(f)),
             CompareRows(_, pairs) => pairs.iter_mut().flat_map(|(a, b, _)| [a, b]).for_each(|e| e.change(f)),
@@ -407,6 +535,10 @@ impl Expr {
     /// This expression and everything under it. Its height is the parser's to bound.
     pub fn any(&self, f: &mut impl FnMut(&Expr) -> bool) -> bool {
         f(self) || self.children().into_iter().any(|c| c.any(f))
+    }
+
+    pub fn height(&self) -> usize {
+        1 + self.children().into_iter().map(Expr::height).max().unwrap_or(0)
     }
 
     /// The slots of the block's own row it reads.

@@ -40,7 +40,17 @@ pub struct Writes {
     pub runs: Vec<(u32, Run)>,
     /// Numbers that were undone, of changes that may be on disk.
     pub undone: Arc<Vec<(u64, u64)>>,
-    pub drops: Vec<(u64, Bytes, Bytes)>,
+    /// Dropped ranges, with the number of the drop: it takes this transaction's earlier rows too.
+    pub drops: Vec<OwnDrop>,
+    /// Counts what changes where the rows are, or takes some back: a cursor looks again then.
+    pub moves: u64,
+}
+
+pub type OwnDrop = (u64, Bytes, Bytes);
+
+/// Whether change `n` of `key` was dropped by the same transaction.
+pub fn dropped(drops: &[OwnDrop], key: &[u8], n: u64) -> bool {
+    drops.iter().any(|(at, from, to)| n < *at && from <= key && key < &to[..])
 }
 
 /// What a row costs beside its bytes.
@@ -74,6 +84,7 @@ impl Writes {
     }
 
     pub fn rollback_to(&mut self, to: u64) {
+        self.moves += u64::from(self.n > to);
         while let Some(u) = self.undo.pop_if(|u| u.n > to) {
             let gone = match u.before {
                 Some(b) => self.map.insert(u.key.clone(), b),
@@ -106,7 +117,8 @@ impl Writes {
 
     /// The rows of a transaction that is all in memory.
     pub fn take_rows(&mut self) -> Vec<(Bytes, Value)> {
-        std::mem::take(&mut self.map).into_iter().map(|(k, s)| (k, s.value)).collect()
+        let rows = std::mem::take(&mut self.map).into_iter();
+        rows.filter(|(k, s)| !dropped(&self.drops, k, s.n)).map(|(k, s)| (k, s.value)).collect()
     }
 
     /// Everything in memory as a file has it: with the values a savepoint may bring back.
@@ -134,6 +146,7 @@ impl Writes {
         self.map.clear();
         self.undo.clear();
         self.bytes = 0;
+        self.moves += 1;
     }
 }
 
@@ -153,12 +166,8 @@ pub async fn get_on_disk(runs: &[(u32, Run)], undone: &[(u64, u64)], key: &[u8])
     Ok(None)
 }
 
-/// Whether a file has `key`, also if that was undone: its transaction keeps the lock.
-pub async fn is_on_disk(runs: &[(u32, Run)], key: &[u8]) -> Result<bool> {
-    Ok(get_on_disk(runs, &[], key).await?.is_some())
-}
-
-/// The first (or last) key from `from` to `to` that files have.
+/// The first (or last) key from `from` to `to` that files have, also if its changes were undone: the
+/// transaction keeps the lock.
 pub async fn on_disk_between(runs: &[(u32, Run)], from: &Bytes, to: &Bytes, last: bool) -> Result<Option<Bytes>> {
     if from >= to {
         return Ok(None);
@@ -194,7 +203,8 @@ pub fn to_merge(runs: &[(u32, Run)]) -> Option<(usize, u32)> {
     (n >= FAN).then(|| (runs.len() - n, last + 1))
 }
 
-/// Merge runs, keeping all that wasn't undone.
+/// Merge runs, keeping all that wasn't undone. Of a key that only has undone changes one stays: that
+/// it's there says that the transaction has it locked.
 pub async fn merge(store: &Arc<Store>, runs: &[(u32, Run)], undone: &[(u64, u64)]) -> Result<Run> {
     let mut merge = Merge::new(runs.iter().map(|(_, r)| Head::whole_run(r.clone())).collect(), false);
     let (mut key, mut versions, mut out, mut w) = (Vec::new(), Vec::new(), Vec::new(), TableWriter::new(store.options.block_bytes));
@@ -204,7 +214,11 @@ pub async fn merge(store: &Arc<Store>, runs: &[(u32, Run)], undone: &[(u64, u64)
     };
     let mut blocks = 0;
     while merge.next_all(&mut key, &mut versions).await? {
-        versions.retain(|(n, _)| !undone.iter().any(|(a, b)| a <= n && n <= b));
+        let is_undone = |n: &u64| undone.iter().any(|(a, b)| a <= n && n <= b);
+        match versions.iter().any(|v| !is_undone(&v.0)) {
+            true => versions.retain(|v| !is_undone(&v.0)),
+            false => versions.truncate(1),
+        }
         if w.size() >= store.options.table_bytes && !versions.is_empty() {
             out.push(file(std::mem::replace(&mut w, TableWriter::new(store.options.block_bytes))).await?);
         }

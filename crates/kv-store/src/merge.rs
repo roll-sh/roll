@@ -279,14 +279,27 @@ pub enum Step {
 pub struct Merge {
     heads: Vec<Head>,
     backward: bool,
+    fills: u32,
 }
 
 impl Merge {
     pub fn new(heads: Vec<Head>, backward: bool) -> Self {
-        Self { heads, backward }
+        Self { heads, backward, fills: 0 }
+    }
+
+    /// Put other heads in the place of those from the `first` on.
+    pub fn replace(&mut self, first: usize, heads: Vec<Head>) {
+        self.heads.truncate(first);
+        self.heads.extend(heads);
     }
 
     pub async fn fill(&mut self) -> Result<()> {
+        // With everything in memory nothing else here lets others run, and there may be many rows
+        // nobody can see.
+        self.fills += 1;
+        if self.fills.is_multiple_of(16) {
+            tokio::task::yield_now().await;
+        }
         let mut wanting: Vec<&mut Head> = self.heads.iter_mut().filter(|h| h.wants()).collect();
         match wanting.len() {
             0 => Ok(()),

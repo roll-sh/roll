@@ -140,11 +140,18 @@ struct Args {
     #[arg(long, env = "ROLL_SQLITE", default_value = "127.0.0.1:56390")]
     sqlite: SocketAddr,
     /// How much of this node's disk roll sqlite may keep pages of object storage on.
-    #[arg(long, env = "ROLL_SQLITE_CACHE_MB", default_value_t = 10_240)]
+    #[arg(long, env = "ROLL_SQLITE_CACHE_MB", default_value_t = 2_048)]
     sqlite_cache_mb: u64,
     /// roll mysql (MySQL's protocol) listen address.
     #[arg(long, env = "ROLL_MYSQL", default_value = "127.0.0.1:53306")]
     mysql: SocketAddr,
+    /// How much of this node's disk roll mysql may keep pieces of object storage on.
+    #[arg(long, env = "ROLL_MYSQL_CACHE_MB", default_value_t = 2_048)]
+    mysql_cache_mb: u64,
+    /// How much of this node's disk all of roll mysql's large transactions may take, all its statements'
+    /// sorts and temporary results too, and all its cursors half of it. One of them may take half.
+    #[arg(long, env = "ROLL_MYSQL_SCRATCH_MB", default_value_t = 4_096)]
+    mysql_scratch_mb: u64,
     /// This node's name in object storage (unique per host).
     #[arg(long, env = "ROLL_NODE", default_value = "local")]
     node: String,
@@ -775,6 +782,9 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     router = router.merge(billing.router);
     let billing_orgs = billing.orgs;
     let billing = billing.billing;
+    if let Some(d) = &databases {
+        d.paid_by(&workspace, billing.clone());
+    }
     // roll previews: an environment per change of a project's repos (needs roll code).
     let mut previews_engine: Option<std::sync::Arc<roll_previews::Engine>> = None;
     let preview_hosts = match &code {
@@ -1514,6 +1524,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         pg: postgres.as_ref().map(|p| p.proxy.clone()),
         redis: redis.as_ref(),
         sqlite: databases.as_ref().and_then(|d| d.sqlite_data()),
+        mysql: databases.as_ref().and_then(|d| d.mysql_front.clone()),
         streams: streams.as_ref().map(|s| s.broker.clone()),
         tasks: tasks.as_ref().map(|t| t.router()),
         storage: storage_svc.as_ref().map(|s| s.s3_router()),
@@ -1560,7 +1571,11 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     }
     let sqlite_listener = databases.as_mut().and_then(|d| d.sqlite_listener.take());
     if let (Some(l), Some(data)) = (sqlite_listener, databases.as_ref().and_then(|d| d.sqlite_data())) {
-        serving.push(Box::pin(async move { Ok(axum::serve(l, data).await?) }));
+        serving.push(Box::pin(databases::serve_data(l, data)));
+    }
+    let mysql_listener = databases.as_mut().and_then(|d| d.mysql_listener.take());
+    if let (Some(l), Some(front)) = (mysql_listener, databases.as_ref().and_then(|d| d.mysql_front.clone())) {
+        serving.push(Box::pin(async move { Ok(front.listen(l).await?) }));
     }
     let kafka = streams.as_mut().and_then(|s| s.kafka.take());
     if let (Some(s), Some(kafka)) = (&streams, kafka) {

@@ -15,6 +15,8 @@ pub struct Style<'a> {
     /// The character set to say before each string that says none. A table's own expressions
     /// (generated columns, CHECK, DEFAULT) are kept with it: `concat(_utf8mb4'x',`a`)`.
     pub charset: Option<&'a str>,
+    /// Names as `"name"`: what `sql_mode`'s ANSI_QUOTES makes of them.
+    pub ansi_quotes: bool,
 }
 
 /// `` `name` ``
@@ -40,6 +42,11 @@ pub fn string(bytes: &[u8]) -> String {
     }
     out.push('\'');
     out
+}
+
+/// As [`ident`], in a style.
+pub fn name(name: &str, style: Style<'_>) -> String {
+    if style.ansi_quotes { format!("\"{}\"", name.replace('"', "\"\"")) } else { ident(name) }
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -187,7 +194,7 @@ impl Printer<'_> {
     }
 
     fn ident(&mut self, name: &Ident) {
-        let name = ident(&name.name);
+        let name = self::name(&name.name, self.style);
         self.put(&name);
     }
 
@@ -990,7 +997,7 @@ impl Printer<'_> {
             SelectItem::Expr { expr, alias, name } => {
                 p.expr(expr);
                 if named || alias.is_some() {
-                    let _ = write!(p.out, " AS {}", ident(name));
+                    let _ = write!(p.out, " AS {}", self::name(name, p.style));
                 }
             }
         });

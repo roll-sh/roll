@@ -1,0 +1,465 @@
+>>> 458420d2 s1 CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, a INT, b INT NOT NULL DEFAULT 3, c INT NOT NULL)
+  ok 0
+>>> 7e72d486 s1 CREATE TABLE u (id INT PRIMARY KEY, x INT)
+  ok 0
+>>> 0ca8c021 s1 INSERT INTO t (a, b, c) VALUES (1, 1, 1), (2, 2, 2), (3, 3, 3)
+  ok 3 id 1 Records: 3  Duplicates: 0  Warnings: 0
+>>> dbd6f9d8 s1 INSERT INTO u VALUES (1, 10), (2, 20)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 9521cac6 s1 CREATE VIEW part AS SELECT id, a, c FROM t WHERE a < 100
+  ok 0
+>>> 04a95e02 s1 CREATE VIEW no_c AS SELECT id, a FROM t
+  ok 0
+>>> aecad9ae s1 CREATE VIEW ex AS SELECT id, a, a + 1 AS a1, c FROM t
+  ok 0
+>>> f184b541 s1 CREATE VIEW twice AS SELECT id, a, a AS aa, c FROM t
+  ok 0
+>>> 19f303e9 s1 CREATE VIEW lit AS SELECT 1 AS one
+  ok 0
+>>> 897e5198 s1 CREATE VIEW dis AS SELECT DISTINCT a FROM t
+  ok 0
+>>> ac1628ec s1 CREATE VIEW uni AS SELECT a FROM t UNION SELECT x FROM u
+  ok 0
+>>> 772ba33a s1 CREATE VIEW lim AS SELECT id, a, c FROM t ORDER BY id DESC LIMIT 2
+  ok 0
+>>> fb8f8abc s1 CREATE VIEW srt AS SELECT id, a, c FROM t ORDER BY id DESC
+  ok 0
+>>> 69498be5 s1 CREATE VIEW sub AS SELECT id, a, (SELECT MAX(x) FROM u) AS m FROM t
+  ok 0
+>>> b843cdbd s1 CREATE VIEW self AS SELECT id, a, c FROM t WHERE a IN (SELECT a FROM t)
+  ok 0
+>>> bf574ebf s1 CREATE VIEW jn AS SELECT t.id, t.a, t.c, u.x FROM t JOIN u ON t.id = u.id
+  ok 0
+>>> 983c9fc9 s1 CREATE VIEW lj AS SELECT t.id, t.a, u.x FROM t LEFT JOIN u ON t.id = u.id
+  ok 0
+>>> fb2b7004 s1 CREATE ALGORITHM = TEMPTABLE VIEW tt AS SELECT id, a, c FROM t
+  ok 0
+>>> 5314bf2b s1 CREATE ALGORITHM = MERGE VIEW mg AS SELECT a, COUNT(*) AS n FROM t GROUP BY a
+  ok 0
+  warning 1354 View merge algorithm can't be used here for now (assumed undefined algorithm)
+>>> 58b15776 s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  Warning | 1354 | View merge algorithm can't be used here for now (assumed undefined algorithm)
+  rows 1
+>>> 7aa1ef40 s1 INSERT INTO part (a, c) VALUES (4, 4)
+  ok 1 id 4
+>>> 3e876887 s1 SELECT LAST_INSERT_ID()
+# LAST_INSERT_ID() longlong(21) charset 63 not_null unsigned binary
+  = LAST_INSERT_ID()
+  4
+  rows 1
+>>> 58fe137a s1 INSERT INTO part VALUES (NULL, 5, 5)
+  ok 1 id 5
+>>> 89c412bc s1 INSERT INTO no_c (a) VALUES (1)
+  error 1423 HY000 Field of view 'test.no_c' underlying table doesn't have a default value
+>>> 44dafa08 s1 INSERT INTO ex (a, c) VALUES (6, 6)
+  error 1471 HY000 The target table ex of the INSERT is not insertable-into
+>>> 071c93b9 s1 INSERT INTO ex (a, a1, c) VALUES (6, 7, 6)
+  error 1348 HY000 Column 'a1' is not updatable
+>>> 9f1eb6c7 s1 UPDATE ex SET a = 7 WHERE a1 = 6
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> b7dd9d46 s1 UPDATE ex SET a1 = 7
+  error 1348 HY000 Column 'a1' is not updatable
+>>> 0126f22b s1 INSERT INTO twice (id, a, c) VALUES (50, 1, 1)
+  error 1471 HY000 The target table twice of the INSERT is not insertable-into
+>>> 48abb17f s1 UPDATE twice SET a = 1, aa = 2 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> abdc8825 s1 UPDATE lit SET one = 2
+  error 1288 HY000 The target table lit of the UPDATE is not updatable
+>>> 81e8a712 s1 UPDATE dis SET a = 1
+  error 1288 HY000 The target table dis of the UPDATE is not updatable
+>>> f54b7781 s1 DELETE FROM dis
+  error 1288 HY000 The target table dis of the DELETE is not updatable
+>>> 72c01ec5 s1 INSERT INTO uni VALUES (1)
+  error 1471 HY000 The target table uni of the INSERT is not insertable-into
+>>> ca2c3bda s1 UPDATE lim SET a = a + 1
+  error 1288 HY000 The target table lim of the UPDATE is not updatable
+>>> 36c9b7d2 s1 DELETE FROM srt WHERE id = 5
+  ok 1
+>>> c4b6bc73 s1 UPDATE srt SET a = a + 100 WHERE id = 3
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 21f0d21b s1 UPDATE sub SET a = 33 WHERE id = 3
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 6086255c s1 UPDATE self SET a = a + 1
+  error 1288 HY000 The target table self of the UPDATE is not updatable
+>>> c6e90bd1 s1 DELETE FROM self
+  error 1288 HY000 The target table self of the DELETE is not updatable
+>>> 0e9dbc1f s1 UPDATE jn SET a = a + 1 WHERE x = 10
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 95129ee9 s1 UPDATE jn SET a = 1, x = 2
+  error 1393 HY000 Can not modify more than one base table through a join view 'test.jn'
+>>> b43603de s1 INSERT INTO jn (id, a, c) VALUES (60, 6, 6)
+  ok 1 id 60
+>>> 18c96b80 s1 INSERT INTO jn (id, a, x) VALUES (61, 6, 6)
+  error 1393 HY000 Can not modify more than one base table through a join view 'test.jn'
+>>> 9826f593 s1 DELETE FROM jn
+  error 1395 HY000 Can not delete from join view 'test.jn'
+>>> 1b746ba3 s1 UPDATE lj SET a = 9 WHERE id = 2
+  error 1288 HY000 The target table lj of the UPDATE is not updatable
+>>> 14717b4e s1 UPDATE lj SET x = 9 WHERE id = 2
+  error 1288 HY000 The target table lj of the UPDATE is not updatable
+>>> 58b8dbac s1 UPDATE tt SET a = 1
+  error 1288 HY000 The target table tt of the UPDATE is not updatable
+>>> 4bf5b6f1 s1 INSERT INTO tt (a, c) VALUES (1, 1)
+  error 1471 HY000 The target table tt of the INSERT is not insertable-into
+>>> 62acf6d3 s1 DELETE FROM mg
+  error 1288 HY000 The target table mg of the DELETE is not updatable
+>>> 66dc0da8 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.t
+# a long(11) charset 63 from test.t
+# b long(11) charset 63 not_null from test.t
+# c long(11) charset 63 not_null no_default_value from test.t
+  = id | a | b | c
+  1 | 3 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 33 | 3 | 3
+  4 | 4 | 3 | 4
+  60 | 6 | 3 | 6
+  rows 5
+>>> 5492613b s1 SELECT * FROM u ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.u
+# x long(11) charset 63 from test.u
+  = id | x
+  1 | 10
+  2 | 20
+  rows 2
+>>> 1e8ece2f s1 REPLACE INTO part (id, a, c) VALUES (1, 11, 11)
+  ok 2 id 1
+>>> 104b41ec s1 INSERT INTO part (id, a, c) VALUES (1, 12, 12) ON DUPLICATE KEY UPDATE a = VALUES(a) + 1
+  ok 2 id 1
+  warning 1287 'VALUES function' is deprecated and will be removed in a future release. Please use an alias (INSERT INTO ... VALUES (...) AS alias) and replace VALUES(col) in the ON DUPLICATE KEY UPDATE clause with alias.col instead
+>>> 902fac51 s1 SELECT * FROM part WHERE id = 1
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.part
+# a long(11) charset 63 from test.part
+# c long(11) charset 63 not_null no_default_value from test.part
+  = id | a | c
+  1 | 13 | 11
+  rows 1
+>>> 66ce2a90 s1 DELETE p FROM part p JOIN u ON u.id = p.id WHERE u.id = 2
+  ok 1
+>>> 744b24d5 s1 SELECT id FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.t
+  = id
+  1
+  3
+  4
+  60
+  rows 4
+>>> 0b32cdab s1 CREATE TABLE n (a INT)
+  ok 0
+>>> 42a3ac40 s1 INSERT INTO n VALUES (1), (5), (15), (25)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 6f824811 s1 CREATE VIEW v1 AS SELECT a FROM n WHERE a < 20
+  ok 0
+>>> e53faa27 s1 CREATE VIEW v2 AS SELECT a FROM v1 WHERE a > 0 WITH LOCAL CHECK OPTION
+  ok 0
+>>> 1ad9a26b s1 CREATE VIEW v3 AS SELECT a FROM v1 WHERE a > 0 WITH CASCADED CHECK OPTION
+  ok 0
+>>> 743bc07f s1 CREATE VIEW v4 AS SELECT a FROM v2 WHERE a < 10
+  ok 0
+>>> b4b38c03 s1 CREATE VIEW v5 AS SELECT a FROM v4 WHERE a < 8 WITH LOCAL CHECK OPTION
+  ok 0
+>>> 1c88a213 s1 INSERT INTO v2 VALUES (30)
+  ok 1
+>>> d883f108 s1 INSERT INTO v2 VALUES (-1)
+  error 1369 HY000 CHECK OPTION failed 'test.v2'
+>>> 6b17ece0 s1 INSERT INTO v3 VALUES (30)
+  error 1369 HY000 CHECK OPTION failed 'test.v3'
+>>> 52e9334e s1 INSERT INTO v3 VALUES (NULL)
+  error 1369 HY000 CHECK OPTION failed 'test.v3'
+>>> addd8442 s1 INSERT INTO v4 VALUES (15)
+  ok 1
+>>> e5d1511e s1 INSERT INTO v4 VALUES (-5)
+  error 1369 HY000 CHECK OPTION failed 'test.v4'
+>>> 022866e6 s1 INSERT INTO v5 VALUES (9)
+  error 1369 HY000 CHECK OPTION failed 'test.v5'
+>>> aa86bcd4 s1 INSERT INTO v5 VALUES (7)
+  ok 1
+>>> f0007ad6 s1 INSERT IGNORE INTO v3 VALUES (31), (2)
+  ok 1 Records: 1  Duplicates: 0  Warnings: 1
+  warning 1369 CHECK OPTION failed 'test.v3'
+>>> ddfb480f s1 UPDATE v3 SET a = a + 10
+  error 1369 HY000 CHECK OPTION failed 'test.v3'
+>>> 144e6b4f s1 UPDATE IGNORE v3 SET a = a + 10
+  ok 4 Rows matched: 6  Changed: 4  Warnings: 2
+  warning 1369 CHECK OPTION failed 'test.v3'
+  warning 1369 CHECK OPTION failed 'test.v3'
+>>> 6c0b454a s1 SELECT * FROM n ORDER BY a
+# a long(11) charset 63 from test.n
+  = a
+  11
+  12
+  15
+  15
+  15
+  17
+  25
+  30
+  rows 8
+>>> a5eb248a s1 CREATE VIEW cg AS SELECT a, COUNT(*) FROM n GROUP BY a WITH CHECK OPTION
+  error 1368 HY000 CHECK OPTION on non-updatable view 'test.cg'
+>>> 8c829db6 s1 CREATE VIEW dupcol AS SELECT a, a FROM n
+  error 1060 42S21 Duplicate column name 'a'
+>>> 89b9a10f s1 CREATE VIEW cnt (x, y) AS SELECT a FROM n
+  error 1353 HY000 In definition of view, derived table or common table expression, SELECT list and column names list have different column counts
+>>> 24f7e0e7 s1 CREATE VIEW vars AS SELECT @x
+  error 1351 HY000 View's SELECT contains a variable or parameter
+>>> 87f284bb s1 CREATE VIEW prm AS SELECT a FROM n LIMIT 1
+  ok 0
+>>> c348bd81 s1 CREATE VIEW v1 AS SELECT 1
+  error 1050 42S01 Table 'v1' already exists
+>>> df5111bc s1 CREATE VIEW n AS SELECT 1
+  error 1050 42S01 Table 'n' already exists
+>>> 2d96d077 s1 CREATE OR REPLACE VIEW n AS SELECT 1
+  error 1347 HY000 'test.n' is not VIEW
+>>> 81f68810 s1 ALTER VIEW n AS SELECT 1
+  error 1347 HY000 'test.n' is not VIEW
+>>> 6ba55cf8 s1 ALTER VIEW nope AS SELECT 1
+  error 1146 42S02 Table 'test.nope' doesn't exist
+>>> c3bdf1c0 s1 CREATE OR REPLACE VIEW v1 AS SELECT * FROM v5
+  error 1146 42S02 Table 'test.v1' doesn't exist
+>>> 25ffb8c6 s1 ALTER VIEW v1 (z) AS SELECT a FROM n
+  ok 0
+>>> 014e3121 s1 SHOW CREATE VIEW v1
+# View var_string(256,31) charset 255 not_null
+# Create View var_string(4096,31) charset 255 not_null
+# character_set_client var_string(128,31) charset 255 not_null
+# collation_connection var_string(128,31) charset 255 not_null
+  = View | Create View | character_set_client | collation_connection
+  v1 | CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `v1` (`z`) AS select `n`.`a` AS `a` from `n` | utf8mb4 | utf8mb4_0900_ai_ci
+  rows 1
+>>> e8b71d5e s1 SELECT * FROM v2
+  error 1356 HY000 View 'test.v2' references invalid table(s) or column(s) or function(s) or definer/invoker of view lack rights to use them
+>>> 679c1e24 s1 DROP VIEW n
+  error 1347 HY000 'test.n' is not VIEW
+>>> de9f646e s1 DROP TABLE v1
+  error 1051 42S02 Unknown table 'test.v1'
+>>> 1867c400 s1 DROP VIEW IF EXISTS nope, v1
+  ok 0
+  note 1051 Unknown table 'test.nope'
+>>> a56b373f s1 SELECT * FROM v5
+  error 1356 HY000 View 'test.v5' references invalid table(s) or column(s) or function(s) or definer/invoker of view lack rights to use them
+>>> 2e420599 s1 CREATE VIEW v1 AS SELECT a FROM n
+  ok 0
+>>> 8740f98f s1 SELECT * FROM v5 ORDER BY a
+# a long(11) charset 63 from test.v5
+  = a
+  rows 0
+>>> 3ac48757 s1 SELECT table_name, view_definition, check_option, is_updatable, definer, security_type, character_se
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# VIEW_DEFINITION blob(4294967295) charset 255 blob binary
+# CHECK_OPTION string(32) charset 255 binary enum
+# IS_UPDATABLE string(12) charset 255 binary enum
+# DEFINER var_string(1152) charset 255 binary
+# SECURITY_TYPE var_string(28) charset 255 binary
+# CHARACTER_SET_CLIENT var_string(256) charset 255 not_null no_default_value
+# COLLATION_CONNECTION var_string(256) charset 255 not_null no_default_value
+  = TABLE_NAME | VIEW_DEFINITION | CHECK_OPTION | IS_UPDATABLE | DEFINER | SECURITY_TYPE | CHARACTER_SET_CLIENT | COLLATION_CONNECTION
+  dis | select distinct `test`.`t`.`a` AS `a` from `test`.`t` | NONE | NO | root@localhost | DEFINER | utf8mb4 | utf8mb4_0900_ai_ci
+  ex | select `test`.`t`.`id` AS `id`,`test`.`t`.`a` AS `a`,(`test`.`t`.`a` + 1) AS `a1`,`test`.`t`.`c` AS `c` from `test`.`t` | NONE | YES | root@localhost | DEFINER | utf8mb4 | utf8mb4_0900_ai_ci
+  jn | select `test`.`t`.`id` AS `id`,`test`.`t`.`a` AS `a`,`test`.`t`.`c` AS `c`,`test`.`u`.`x` AS `x` from (`test`.`t` join `test`.`u` on((`test`.`t`.`id` = `test`.`u`.`id`))) | NONE | YES | root@localhost | DEFINER | utf8mb4 | utf8mb4_0900_ai_ci
+  lim | select `test`.`t`.`id` AS `id`,`test`.`t`.`a` AS `a`,`test`.`t`.`c` AS `c` from `test`.`t` order by `test`.`t`.`id` desc limit 2 | NONE | NO | root@localhost | DEFINER | utf8mb4 | utf8mb4_0900_ai_ci
+  lit | select 1 AS `one` | NONE | NO | root@localhost | DEFINER | utf8mb4 | utf8mb4_0900_ai_ci
+  lj | select `test`.`t`.`id` AS `id`,`test`.`t`.`a` AS `a`,`test`.`u`.`x` AS `x` from (`test`.`t` left join `test`.`u` on((`test`.`t`.`id` = `test`.`u`.`id`))) | NONE | NO | root@localhost | DEFINER | utf8mb4 | utf8mb4_0900_ai_ci
+  mg | select `test`.`t`.`a` AS `a`,count(0) AS `n` from `test`.`t` group by `test`.`t`.`a` | NONE | NO | root@localhost | DEFINER | utf8mb4 | utf8mb4_0900_ai_ci
+  no_c | select `test`.`t`.`id` AS `id`,`test`.`t`.`a` AS `a` from `test`.`t` | NONE | YES | root@localhost | DEFINER | utf8mb4 | utf8mb4_0900_ai_ci
+  part | select `test`.`t`.`id` AS `id`,`test`.`t`.`a` AS `a`,`test`.`t`.`c` AS `c` from `test`.`t` where (`test`.`t`.`a` < 100) | NONE | YES | root@localhost | DEFINER | utf8mb4 | utf8mb4_0900_ai_ci
+  prm | select `test`.`n`.`a` AS `a` from `test`.`n` limit 1 | NONE | NO | root@localhost | DEFINER | utf8mb4 | utf8mb4_0900_ai_ci
+  self | select `test`.`t`.`id` AS `id`,`test`.`t`.`a` AS `a`,`test`.`t`.`c` AS `c` from `test`.`t` where `test`.`t`.`a` in (select `test`.`t`.`a` from `test`.`t`) | NONE | NO | root@localhost | DEFINER | utf8mb4 | utf8mb4_0900_ai_ci
+  srt | select `test`.`t`.`id` AS `id`,`test`.`t`.`a` AS `a`,`test`.`t`.`c` AS `c` from `test`.`t` order by `test`.`t`.`id` desc | NONE | YES | root@localhost | DEFINER | utf8mb4 | utf8mb4_0900_ai_ci
+  sub | select `test`.`t`.`id` AS `id`,`test`.`t`.`a` AS `a`,(select max(`test`.`u`.`x`) from `test`.`u`) AS `m` from `test`.`t` | NONE | YES | root@localhost | DEFINER | utf8mb4 | utf8mb4_0900_ai_ci
+  tt | select `test`.`t`.`id` AS `id`,`test`.`t`.`a` AS `a`,`test`.`t`.`c` AS `c` from `test`.`t` | NONE | NO | root@localhost | DEFINER | utf8mb4 | utf8mb4_0900_ai_ci
+  twice | select `test`.`t`.`id` AS `id`,`test`.`t`.`a` AS `a`,`test`.`t`.`a` AS `aa`,`test`.`t`.`c` AS `c` from `test`.`t` | NONE | YES | root@localhost | DEFINER | utf8mb4 | utf8mb4_0900_ai_ci
+  uni | select `test`.`t`.`a` AS `a` from `test`.`t` union select `test`.`u`.`x` AS `x` from `test`.`u` | NONE | NO | root@localhost | DEFINER | utf8mb4 | utf8mb4_0900_ai_ci
+  v1 | select `test`.`n`.`a` AS `a` from `test`.`n` | NONE | YES | root@localhost | DEFINER | utf8mb4 | utf8mb4_0900_ai_ci
+  v2 | select `test`.`v1`.`a` AS `a` from `test`.`v1` where (`test`.`v1`.`a` > 0) | LOCAL | YES | root@localhost | DEFINER | utf8mb4 | utf8mb4_0900_ai_ci
+  v3 | select `test`.`v1`.`a` AS `a` from `test`.`v1` where (`test`.`v1`.`a` > 0) | CASCADED | YES | root@localhost | DEFINER | utf8mb4 | utf8mb4_0900_ai_ci
+  v4 | select `test`.`v2`.`a` AS `a` from `test`.`v2` where (`test`.`v2`.`a` < 10) | NONE | YES | root@localhost | DEFINER | utf8mb4 | utf8mb4_0900_ai_ci
+  v5 | select `test`.`v4`.`a` AS `a` from `test`.`v4` where (`test`.`v4`.`a` < 8) | LOCAL | YES | root@localhost | DEFINER | utf8mb4 | utf8mb4_0900_ai_ci
+  rows 21
+>>> b1da4334 s1 CREATE VIEW star AS SELECT * FROM u
+  ok 0
+>>> fdf2ad77 s1 ALTER TABLE u ADD y INT DEFAULT 8
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 16926a6e s1 SELECT * FROM star
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.star
+# x long(11) charset 63 from test.star
+  = id | x
+  1 | 10
+  2 | 20
+  rows 2
+>>> 7326fa34 s1 ALTER TABLE u DROP x
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 17926c01 s1 SELECT * FROM star
+  error 1356 HY000 View 'test.star' references invalid table(s) or column(s) or function(s) or definer/invoker of view lack rights to use them
+>>> 0653a8c1 s1 SELECT table_name, is_updatable FROM information_schema.views WHERE table_name = 'star'
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# IS_UPDATABLE string(12) charset 255 binary enum
+  = TABLE_NAME | IS_UPDATABLE
+  star | YES
+  rows 1
+>>> d2300a72 s1 DESCRIBE part
+# Field var_string(256) charset 255
+# Type blob(67108860) charset 255 not_null blob binary no_default_value
+# Null var_string(12) charset 255 not_null
+# Key string(12) charset 255 not_null binary enum no_default_value
+# Default blob(262140) charset 255 blob binary
+# Extra var_string(1024) charset 255
+  = Field | Type | Null | Key | Default | Extra
+  id | int | NO |  | 0 | 
+  a | int | YES |  | \N | 
+  c | int | NO |  | \N | 
+  rows 3
+>>> 077507f3 s1 SHOW FULL TABLES
+# Tables_in_test var_string(256) charset 255 not_null binary no_default_value
+# Table_type string(44) charset 255 not_null binary enum no_default_value
+  = Tables_in_test | Table_type
+  dis | VIEW
+  ex | VIEW
+  jn | VIEW
+  lim | VIEW
+  lit | VIEW
+  lj | VIEW
+  mg | VIEW
+  n | BASE TABLE
+  no_c | VIEW
+  part | VIEW
+  prm | VIEW
+  self | VIEW
+  srt | VIEW
+  star | VIEW
+  sub | VIEW
+  t | BASE TABLE
+  tt | VIEW
+  twice | VIEW
+  u | BASE TABLE
+  uni | VIEW
+  v1 | VIEW
+  v2 | VIEW
+  v3 | VIEW
+  v4 | VIEW
+  v5 | VIEW
+  rows 25
+>>> 46014a63 s1 SET sql_mode = 'ANSI_QUOTES,PIPES_AS_CONCAT'
+  ok 0
+>>> ffa70500 s1 CREATE VIEW modes AS SELECT "a" || '-' AS s FROM n
+  ok 0
+>>> 8d1a6c50 s1 SHOW CREATE VIEW modes
+# View var_string(256,31) charset 255 not_null
+# Create View var_string(4096,31) charset 255 not_null
+# character_set_client var_string(128,31) charset 255 not_null
+# collation_connection var_string(128,31) charset 255 not_null
+  = View | Create View | character_set_client | collation_connection
+  modes | CREATE ALGORITHM=UNDEFINED DEFINER="root"@"localhost" SQL SECURITY DEFINER VIEW "modes" AS select concat("n"."a",'-') AS "s" from "n" | utf8mb4 | utf8mb4_0900_ai_ci
+  rows 1
+>>> c11bc68c s1 SET sql_mode = DEFAULT
+  ok 0
+>>> a7f7a4d5 s1 SELECT s FROM modes ORDER BY s LIMIT 1
+# s var_string(48,31) charset 255
+  = s
+  11-
+  rows 1
+>>> 8e1a6de3 s1 SHOW CREATE VIEW modes
+# View var_string(256,31) charset 255 not_null
+# Create View var_string(4096,31) charset 255 not_null
+# character_set_client var_string(128,31) charset 255 not_null
+# collation_connection var_string(128,31) charset 255 not_null
+  = View | Create View | character_set_client | collation_connection
+  modes | CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `modes` AS select concat(`n`.`a`,'-') AS `s` from `n` | utf8mb4 | utf8mb4_0900_ai_ci
+  rows 1
+>>> 9d4c7747 s1 CREATE SQL SECURITY INVOKER VIEW inv AS SELECT CURRENT_USER() AS u
+  ok 0
+>>> c3bb9633 s1 SHOW CREATE VIEW inv
+# View var_string(256,31) charset 255 not_null
+# Create View var_string(4096,31) charset 255 not_null
+# character_set_client var_string(128,31) charset 255 not_null
+# collation_connection var_string(128,31) charset 255 not_null
+  = View | Create View | character_set_client | collation_connection
+  inv | CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY INVOKER VIEW `inv` AS select current_user() AS `u` | utf8mb4 | utf8mb4_0900_ai_ci
+  rows 1
+>>> 145e4728 s1 CREATE DATABASE o
+  ok 1
+>>> 421d43d6 s1 USE o
+  ok 0
+>>> 9fcc10f3 s1 SHOW CREATE VIEW test.v1
+# View var_string(256,31) charset 255 not_null
+# Create View var_string(4096,31) charset 255 not_null
+# character_set_client var_string(128,31) charset 255 not_null
+# collation_connection var_string(128,31) charset 255 not_null
+  = View | Create View | character_set_client | collation_connection
+  v1 | CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `test`.`v1` AS select `test`.`n`.`a` AS `a` from `test`.`n` | utf8mb4 | utf8mb4_0900_ai_ci
+  rows 1
+>>> 1ea79845 s1 SELECT COUNT(*) > 0 AS some FROM test.v1
+# some longlong(1) charset 63 not_null binary
+  = some
+  1
+  rows 1
+>>> 489e9052 s1 CREATE VIEW x AS SELECT a FROM test.n
+  ok 0
+>>> bb8514f8 s1 SHOW CREATE VIEW x
+# View var_string(256,31) charset 255 not_null
+# Create View var_string(4096,31) charset 255 not_null
+# character_set_client var_string(128,31) charset 255 not_null
+# collation_connection var_string(128,31) charset 255 not_null
+  = View | Create View | character_set_client | collation_connection
+  x | CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `x` AS select `test`.`n`.`a` AS `a` from `test`.`n` | utf8mb4 | utf8mb4_0900_ai_ci
+  rows 1
+>>> 45500dec s1 RENAME TABLE x TO y
+  ok 0
+>>> e197f541 s1 SELECT COUNT(*) > 0 AS some FROM y
+# some longlong(1) charset 63 not_null binary
+  = some
+  1
+  rows 1
+>>> ae1b32d7 s1 RENAME TABLE y TO test.y
+  error 1450 HY000 Changing schema from 'o' to 'test' is not allowed.
+>>> 8f76d4b1 s1 LOCK TABLES test.v1 READ
+  ok 0
+>>> 5170328d s1 UNLOCK TABLES
+  ok 0
+>>> ea90e2b6 s1 CREATE TABLE like_v LIKE test.v1
+  error 1347 HY000 'test.v1' is not BASE TABLE
+>>> 772fb452 s1 CREATE TABLE from_v AS SELECT * FROM test.v1
+  ok 8 Records: 8  Duplicates: 0  Warnings: 0
+>>> ba8187d8 s1 SHOW CREATE TABLE from_v
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  from_v | CREATE TABLE `from_v` (\n  `a` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> c16af0cd s1 SHOW COLUMNS FROM test.ex
+# Field var_string(256) charset 255
+# Type blob(67108860) charset 255 not_null blob binary no_default_value
+# Null var_string(12) charset 255 not_null
+# Key string(12) charset 255 not_null binary enum no_default_value
+# Default blob(262140) charset 255 blob binary
+# Extra var_string(1024) charset 255
+  = Field | Type | Null | Key | Default | Extra
+  id | int | NO |  | 0 | 
+  a | int | YES |  | \N | 
+  a1 | bigint | YES |  | \N | 
+  c | int | NO |  | \N | 
+  rows 4
+>>> 3fc98418 s1 SHOW INDEX FROM test.ex
+# Table var_string(256) charset 255 not_null binary no_default_value
+# Non_unique long(2) charset 63 not_null
+# Key_name var_string(256) charset 255
+# Seq_in_index long(10) charset 63 not_null unsigned no_default_value
+# Column_name var_string(256) charset 255
+# Collation var_string(4) charset 255
+# Cardinality longlong(21) charset 63
+# Sub_part longlong(21) charset 63
+# Packed null(0) binary
+# Null var_string(12) charset 255 not_null
+# Index_type var_string(44) charset 255 not_null binary
+# Comment var_string(32) charset 255 not_null
+# Index_comment var_string(8192) charset 255 not_null binary no_default_value
+# Visible var_string(12) charset 255 not_null
+# Expression blob(4294967295) charset 255 blob binary
+  = Table | Non_unique | Key_name | Seq_in_index | Column_name | Collation | Cardinality | Sub_part | Packed | Null | Index_type | Comment | Index_comment | Visible | Expression
+  rows 0
+>>> 518e5d4d s1 TRUNCATE test.v1
+  error 1146 42S02 Table 'test.v1' doesn't exist

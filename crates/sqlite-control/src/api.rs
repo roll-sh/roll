@@ -2,7 +2,6 @@
 
 use crate::tokens::{NewToken, NewTokenBody, Token};
 use crate::{Address, Sqlite};
-use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -14,7 +13,7 @@ use sqlite_server::{DumpFormat, Query, QueryError, Statement};
 use sqlite_worker::{Answer, PAGE, Value as Sql, store::MAX_PAGES};
 use std::collections::HashMap;
 use std::sync::Arc;
-use tenant_control::api::{Body, Params, on_owner, routes, view, with};
+use tenant_control::api::{Body, Params, Raw, on_owner, routes, view};
 use tenant_control::{Database, Error, HISTORY_DAYS, MAX_HISTORY_DAYS, PRICING, RECOVER_DAYS, Result, Settings};
 
 /// A query's body: its statements and their values.
@@ -116,13 +115,13 @@ async fn revoke_token(State(s): Me, Path((id, token)): Path<(String, String)>) -
     Ok(Json(json!({ "revoked": token })))
 }
 
-async fn query(State(s): Me, Path(id): Path<String>, body: Bytes) -> Result<Response> {
+async fn query(State(s): Me, Path(id): Path<String>, Raw(body): Raw) -> Result<Response> {
     let d = s.control.catalog.live(&id)?;
     let q = match Query::parse(&body) {
         Ok(q) => q,
         Err(refused) => return Ok(refused.into_response()),
     };
-    let db = s.engine.db(&d).await?;
+    let db = s.engine.db(&d.id).await?;
     Ok(match sqlite_server::query(&db, q, &s.engine.cfg).await {
         Ok(answer) => answer.into_response(),
         Err(e) => e.into_response(),
@@ -137,7 +136,7 @@ struct DumpQuery {
 async fn dump(State(s): Me, Path(id): Path<String>, Params(q): Params<DumpQuery>) -> Result<Response> {
     let d = s.control.catalog.live(&id)?;
     let format = q.format.unwrap_or_default();
-    let mut r = sqlite_server::dump(&s.engine.db(&d).await?, format).await.into_response();
+    let mut r = sqlite_server::dump(&s.engine.db(&d.id).await?, format).await.into_response();
     // A name is letters, digits, `-` and `_`.
     let name = format!("attachment; filename=\"{}.{}\"", d.name, if format == DumpFormat::Sql { "sql" } else { "db" });
     if r.status().is_success() && let Ok(v) = HeaderValue::from_str(&name) {
@@ -157,7 +156,7 @@ async fn import(State(s): Me, Path(id): Path<String>, req: Request) -> Result<Re
     if !file && roll_auth::Grant::on(ext).is_some() && !deletes {
         return Err(Error::Forbidden("SQL can drop tables, so importing it needs delete allowed on the database as well as write; a SQLite file needs only write".into()));
     }
-    let db = s.engine.db(&d).await?;
+    let db = s.engine.db(&d.id).await?;
     Ok(match sqlite_server::import(&db, &kind, req.into_body(), &s.engine.cfg).await {
         Ok(size) => Json(json!({ "size_bytes": size })).into_response(),
         Err(refused) => refused.into_response(),
@@ -168,7 +167,7 @@ async fn import(State(s): Me, Path(id): Path<String>, req: Request) -> Result<Re
 /// its data in are left out.
 async fn schema(State(s): Me, Path(id): Path<String>) -> Result<Response> {
     let d = s.control.catalog.live(&id)?;
-    let db = s.engine.db(&d).await?;
+    let db = s.engine.db(&d.id).await?;
     let read = async |statements: Vec<String>| {
         let statements = statements.into_iter().map(|sql| Statement { sql, params: Default::default() }).collect();
         let a = sqlite_server::query(&db, Query { statements, transaction: true, read_only: true }, &s.engine.cfg).await?;
