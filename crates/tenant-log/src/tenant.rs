@@ -2,7 +2,7 @@
 
 use crate::manifest::{self, Manifest, Piece, Run, now_ms};
 use crate::segment::{Batch, Note};
-use crate::tuning::tuning;
+use crate::tuning::{Moment, tuning};
 use crate::writer::{Log, Status};
 use crate::{Error, Lsn, Result, State};
 use parking_lot::Mutex;
@@ -11,7 +11,6 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
-use tokio::time::Instant;
 
 /// One open of a tenant, for its handle and for the commits that are on their way.
 pub(crate) struct Shared {
@@ -115,10 +114,10 @@ impl Shared {
         let (key, mark) = (manifest::manifest_key(&self.id), rand::random());
         let quarantine = self.log.config().quarantine;
         let limit = if quarantine.is_zero() { Duration::MAX } else { quarantine / 4 };
-        let (mut tries, asked) = (0, Instant::now());
+        let (mut tries, asked) = (0, Moment::now());
         'again: loop {
             // What it notes and names is good for a while only (`Log::naming`, `gc`).
-            let began = Instant::now();
+            let began = Moment::now();
             let mut m = held.m.clone();
             if !held.claimed {
                 m.next_owner();
@@ -200,7 +199,7 @@ impl Shared {
         self.fenced()
     }
 
-    fn stored(&self, held: &mut Held, m: Manifest, version: ObjectVersion, asked: Instant) {
+    fn stored(&self, held: &mut Held, m: Manifest, version: ObjectVersion, asked: Moment) {
         let mut spare = self.spare.keys.lock();
         if !spare.is_empty() {
             for k in m.keys() {

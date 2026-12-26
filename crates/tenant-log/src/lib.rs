@@ -66,8 +66,9 @@
 //!
 //! *A fence goes some time, its meaning doesn't.* It is deleted a quarantine after nobody needs it to
 //! read by, and an owner that was quiet since would find number `k` free. So a log counts only as
-//! long as it goes on: if it stored nothing for a quarter of the quarantine by this process's own
-//! steady clock, every tenant that isn't on its way there commits into its manifest again, whose swap
+//! long as it goes on: if it stored nothing for a quarter of the quarantine, by whichever of this
+//! process's steady and wall clocks says more ([`tuning::Moment`]: one stands still in a suspended
+//! machine, the other may be set back), every tenant that isn't on its way there commits into its manifest again, whose swap
 //! decides, and names the log anew; and what is stored more than half a quarantine after the upload
 //! before it began isn't acknowledged, and the log gives all its tenants up. The other quarter is
 //! what the clocks of two nodes that collect garbage may differ.
@@ -168,7 +169,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 use tenant::{Held, Shared, Spare, Step};
-use tokio::time::Instant;
+use tuning::Moment;
 
 #[doc(hidden)]
 pub use tuning::Tuning;
@@ -411,7 +412,7 @@ impl Log {
     /// After an [`Error::Storage`] it may be there all the same: delete it, or try another name.
     pub async fn branch(self: &Arc<Self>, from: &str, to: &str, at: At, retention: Duration) -> Result<()> {
         manifest::check_id(to)?;
-        let began = Instant::now();
+        let began = Moment::now();
         let parent = self.look(from).await?;
         let (state, state_ms, pieces) = parent.at(self.objects(), from, at).await?;
         let mut m = Manifest::new(state, state_ms, retention.as_millis() as i64);
@@ -478,7 +479,7 @@ impl Log {
     /// Change a manifest whoever owns the tenant: the owner goes on from there.
     async fn edit(&self, id: &str, change: impl Fn(&mut Manifest)) -> Result<()> {
         // What was noted of it has to come true soon, or not at all (`gc`).
-        let (began, quarantine) = (Instant::now(), self.config().quarantine);
+        let (began, quarantine) = (Moment::now(), self.config().quarantine);
         while quarantine.is_zero() || began.elapsed() < quarantine / 4 {
             let (mut m, version) = manifest::read(self.objects(), id).await?;
             change(&mut m);

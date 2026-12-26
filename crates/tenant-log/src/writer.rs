@@ -4,7 +4,7 @@ use crate::manifest::{Kept, Manifest, Piece, Place, now_ms, put_json};
 use crate::reader::LogReader;
 use crate::segment::{self, Batch, Entry, Fence, Index, Note};
 use crate::tenant::Shared;
-use crate::tuning::tuning;
+use crate::tuning::{Moment, tuning};
 use crate::{Error, LogConfig, Lsn, MAX_FRAME, Result, Stats, count};
 use bytes::Bytes;
 use futures::StreamExt;
@@ -66,7 +66,7 @@ struct Inner {
     last_start: Option<Instant>,
     /// When the last upload began that was stored, or since when all who write here named the log. No
     /// fence after it can have come and gone yet ([`Inner::wake`]).
-    proved: Option<Instant>,
+    proved: Option<Moment>,
     budget: Option<Budget>,
     /// The number of the last upload with frames, and how many of its tenants haven't come back with
     /// more. Whoever waits for each commit does so at once.
@@ -94,7 +94,7 @@ struct Local {
     /// The stored manifest names no log and has every frame.
     clean: bool,
     /// When the manifest that names this log was about to be written.
-    named: Option<Instant>,
+    named: Option<Moment>,
     /// The last frame on its way into the manifest.
     trying: Lsn,
     budget: Option<Budget>,
@@ -148,8 +148,8 @@ pub(crate) struct Load {
 struct Slot {
     seq: u64,
     outcome: Option<Outcome>,
-    began: Instant,
-    ended: Option<Instant>,
+    began: Moment,
+    ended: Option<Moment>,
     load: Arc<Load>,
     noting: Vec<oneshot::Sender<()>>,
     permit: OwnedSemaphorePermit,
@@ -178,7 +178,7 @@ impl Log {
             counters,
             cfg,
             runtime: tokio::runtime::Handle::current(),
-            inner: Mutex::new(Inner { proved: Some(Instant::now()), ..Default::default() }),
+            inner: Mutex::new(Inner { proved: Some(Moment::now()), ..Default::default() }),
             kick: Notify::new(),
             room: Notify::new(),
             window: Arc::new(Semaphore::new(tuning().window)),
@@ -320,7 +320,7 @@ impl Log {
     }
 
     /// The tenant's manifest is `m` now.
-    pub(crate) fn wrote(&self, id: &str, handle: u64, m: &Manifest, asked: Instant) {
+    pub(crate) fn wrote(&self, id: &str, handle: u64, m: &Manifest, asked: Moment) {
         let mut i = self.inner.lock();
         let Ok(l) = i.local(id, handle) else { return };
         l.epoch = m.epoch;
@@ -552,7 +552,7 @@ impl Log {
         let encoded = if bytes > 256 << 10 { tokio::task::spawn_blocking(move || segment::encode(&of.batches, &of.notes)).await.expect("encoding a segment") } else { segment::encode(&of.batches, &of.notes) };
         let (data, entries) = encoded.expect("compressing into memory");
         let key = segment::segment_key(&self.name, seq);
-        let (mut wait, began) = (Duration::from_millis(50), Instant::now());
+        let (mut wait, began) = (Duration::from_millis(50), Moment::now());
         let outcome = loop {
             let failed = match self.twice(data.len(), || self.objects.put_new(&key, data.clone())).await {
                 Ok(Some(_)) => break Outcome::Stored(entries),
@@ -582,7 +582,7 @@ impl Log {
         let (again, index) = {
             let mut i = self.inner.lock();
             if let Some(slot) = i.slots.iter_mut().find(|s| s.seq == seq) {
-                (slot.outcome, slot.ended) = (Some(outcome), Some(Instant::now()));
+                (slot.outcome, slot.ended) = (Some(outcome), Some(Moment::now()));
             }
             let again = i.resolve(&self.name, &self.kept, self.cfg.quarantine);
             self.stir(&mut i);
@@ -652,8 +652,8 @@ impl Inner {
     /// A log that stored nothing for long may have been fenced, and the fence be gone by now (the
     /// crate's documentation, "A fence goes some time"). Whoever named it since then hasn't.
     fn wake(&mut self, quarantine: Duration) {
-        let now = Instant::now();
-        let long = |since: Option<Instant>| since.is_none_or(|t| now.duration_since(t) > quarantine / 4);
+        let now = Moment::now();
+        let long = |since: Option<Moment>| since.is_none_or(|t| t.until(now) > quarantine / 4);
         if quarantine.is_zero() || !long(self.proved) || !self.slots.is_empty() || !self.pending.is_empty() {
             return;
         }
@@ -757,7 +757,7 @@ impl Inner {
     fn launch(&mut self, load: Load, noting: Vec<oneshot::Sender<()>>, permit: OwnedSemaphorePermit) -> (u64, Arc<Load>) {
         self.seq += 1;
         let load = Arc::new(load);
-        self.slots.push_back(Slot { seq: self.seq, outcome: None, began: Instant::now(), ended: None, load: load.clone(), noting, permit });
+        self.slots.push_back(Slot { seq: self.seq, outcome: None, began: Moment::now(), ended: None, load: load.clone(), noting, permit });
         (self.seq, load)
     }
 
@@ -768,7 +768,7 @@ impl Inner {
             let Slot { seq, outcome, began, ended, load, noting, permit } = self.slots.pop_front().expect("just seen");
             let mut outcome = outcome.expect("just seen");
             if matches!(outcome, Outcome::Stored(_)) {
-                if !quarantine.is_zero() && ended > self.proved.map(|p| p + quarantine / 2) {
+                if !quarantine.is_zero() && self.proved.zip(ended).is_some_and(|(p, e)| p.until(e) > quarantine / 2) {
                     tracing::error!(log, seq, "a segment was stored too late to count, and all open tenants are given up");
                     outcome = Outcome::Lost;
                 }

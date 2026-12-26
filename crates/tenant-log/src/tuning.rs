@@ -32,6 +32,28 @@ pub struct Tuning {
     pub fold: usize,
 }
 
+/// A moment to measure from what the quarantine depends on. The steady clock may stand still while a
+/// machine is suspended, and the wall clock may be set back: the longer of the two counts.
+#[derive(Clone, Copy, Debug)]
+pub struct Moment {
+    steady: tokio::time::Instant,
+    wall: i64,
+}
+
+impl Moment {
+    pub fn now() -> Self {
+        Self { steady: tokio::time::Instant::now(), wall: (tuning().clock)() }
+    }
+
+    pub fn until(self, later: Self) -> Duration {
+        later.steady.duration_since(self.steady).max(Duration::from_millis((later.wall - self.wall).max(0) as u64))
+    }
+
+    pub fn elapsed(self) -> Duration {
+        self.until(Self::now())
+    }
+}
+
 impl Tuning {
     pub const DEFAULT: Self = Self {
         clock: || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64),

@@ -3,14 +3,20 @@
 mod common;
 
 use common::*;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use std::time::Duration;
 use tenant_log::*;
+
+/// How long the machine was suspended (ms): the wall clock went on, the steady one didn't.
+static AWAY: AtomicI64 = AtomicI64::new(0);
 
 /// A segment is sent again after 187 ms: while the first is stored, whatever the exact time. The book of
 /// garbage collection is full with a few keys.
 fn tune() {
-    Tuning { patience: Duration::from_millis(187), book: 300, ..Tuning::DEFAULT }.set();
+    fn clock() -> i64 {
+        (Tuning::DEFAULT.clock)() + AWAY.load(Relaxed)
+    }
+    Tuning { clock, patience: Duration::from_millis(187), book: 300, ..Tuning::DEFAULT }.set();
 }
 
 /// A 409 says that somebody is first, not who: it may be this node's own first request.
@@ -61,4 +67,28 @@ async fn garbage_goes_even_if_the_book_was_full() {
     }
     assert_eq!(next.objects().list("dblog/seg/").await.unwrap(), []);
     assert_eq!(next.objects().list("dblog/t/kv/a/o/").await.unwrap().len(), 1);
+}
+
+/// Its node was suspended meanwhile, and its steady clock knows nothing of that.
+#[tokio::test]
+async fn an_owner_that_was_suspended_acknowledges_nothing() {
+    tune();
+    let b = Bucket::new(3, Faults::default());
+    let one = Log::start("n1", b.objects(), LogConfig { quarantine: Duration::from_secs(86_400), ..quick() }).await.unwrap();
+    one.create("kv/s", state(0, &[]), Duration::ZERO).await.unwrap();
+    let old = one.open("kv/s").await.unwrap().tenant;
+    for _ in 0..4 {
+        old.durable(old.append(&[b"x"]).unwrap()).await.unwrap();
+    }
+    // Two days: someone else had it, and all trace of that in the old log is gone.
+    let two = Log::start("n2", b.objects(), LogConfig { quarantine: Duration::ZERO, ..quick() }).await.unwrap();
+    two.open("kv/s").await.unwrap().tenant.close().await.unwrap();
+    for _ in 0..4 {
+        two.collect_garbage().await.unwrap();
+    }
+    assert_eq!(b.objects().list("dblog/seg/").await.unwrap(), []);
+    AWAY.fetch_add(2 * 86_400_000, Relaxed);
+    let told = old.durable(old.append(&[b"lost"]).unwrap()).await;
+    assert!(told.is_err(), "acknowledged by a former owner");
+    assert_eq!(texts(&mut two.open("kv/s").await.unwrap()).await.len(), 4);
 }
