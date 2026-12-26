@@ -15,6 +15,7 @@ import { Overview } from "./overview";
 import { Past } from "./past-place";
 import type { Product } from "./product";
 import { Sql, Tables } from "./sql";
+import { GoneServerless } from "./deleted";
 
 const { address, confirm } = vi.hoisted(() => ({ address: { asked: {} as Record<string, string>, tell: () => {} }, confirm: vi.fn(async (_: string, __?: object) => true) }));
 vi.mock("@/components/mark-state", () => ({ useMarkBusy: () => {} }));
@@ -169,4 +170,19 @@ it("brings a database back from the list, and shows no dead page where it doesn'
   products = ["postgres"];
   render(<ServerlessList kind="mysql" />);
   expect(await screen.findByText("This roll doesn't run MySQL.")).toBeVisible();
+});
+
+it("offers the way back on a card whose database was deleted somewhere else, and only while there's one", async () => {
+  const db = fake.add("sqlite", { name: "shop", deleted_ms: Date.now(), purge_ms: Date.now() + 86_400_000 });
+  const card = (id: string) => (
+    <OpenCard value={{ card: { ref: id, kind: "sqlite", name: "shop" }, can: may, usedBy: [], actions: [], close: () => {}, project: { id: "", resources: [] } } as never}>
+      <GoneServerless fallback={<p>It can&apos;t be brought back.</p>} />
+    </OpenCard>
+  );
+  const page = render(card(db.id));
+  fireEvent.click(await screen.findByRole("button", { name: "Bring it back" }));
+  await waitFor(() => expect(db.deleted_ms).toBeNull());
+  page.unmount();
+  render(card("sq-gone"));
+  expect(await screen.findByText("It can't be brought back.")).toBeVisible();
 });

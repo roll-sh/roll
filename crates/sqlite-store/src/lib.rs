@@ -1,5 +1,5 @@
 //! roll sqlite's pages on object storage: layers, snapshots, branches, the page cache
-//! (docs/databases/README.md).
+//! (docs/databases/README.md; what it costs and what callers must know: docs/databases/sqlite-pages.md).
 //!
 //! One [`Store`] a node, over the node's [`tenant_log::Log`]; one [`Db`] for each database that is
 //! in use here. A database is a file of 4 KiB pages, numbered from 1 as SQLite does:
