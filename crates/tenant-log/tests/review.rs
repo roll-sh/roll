@@ -4,7 +4,6 @@ mod common;
 
 use common::*;
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, Ordering::Relaxed};
 use std::time::Duration;
 use tenant_log::*;
