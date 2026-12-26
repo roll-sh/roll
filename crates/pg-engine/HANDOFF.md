@@ -49574,3 +49574,13 @@ inside changed its order (`Engine::keeps_its_entries`; a370-1e: `WHERE ARRAY[s] 
 lacked rows that belong in now). An entry is the encoded key values and the row's key, nothing else. The mark and the refusal of a370-1c are for the others and for duplicates.
 What a marked index reads comes from its bound expressions (`Binder::index_as_written`, calls not inlined), all columns where they
 aren't known. CLUSTER rebuilds an INVALID index without its check, a foreign key can't refer to one (as 18.6, both).
+
+## An expression that leaves a join's row, and goldens for the placement rules (agent 368, cand/a368-13, 2026-12-26)
+
+`o JOIN LATERAL (SELECT s.h x FROM (SELECT a.id k, o.id h FROM o a) s JOIN t b ON s.k = b.x WHERE s.k > 0) l ON l.x = o.y` ended in "outer reference without an outer row" (2 rows for 9 before a368-11, whose values were numbered wrongly to
+begin with). A planned item is lifted again into the group above it, and what its inner side computes is read by the join itself then: `subst_outer` put in what that side is passed, but left the values of the queries around at their level,
+with the join's row counted that isn't between any more. `deepen::leaving` does both. Golden `a368_leaving_a_row`.
+- `inner_unique` took a PlaceHolderVar evaluated at the item for one of its columns (a subtraction below zero: a panic in checked builds, no effect in plain ones).
+- Golden `a368_placeholder_rules`: statements that need `nulled`, the "stays its column" rule of `inline_phvs`, and `place_lateral_placeholders` or `own`. Those two cover for each other: with one off no rows change in 721 statements under two
+  settings, with both off 16 do; the EXPLAIN there holds the first (the join's condition reads `o.id`, as in 18.6).
+- OPEN, old, silent, default settings: an Index Only Scan on an index without a column a handed-on expression reads (found.md of agent 368, `ios.py`); next.

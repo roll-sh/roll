@@ -5232,6 +5232,8 @@ impl Search<'_, '_, '_> {
         }
         let l = inner.trailing_zeros() as usize;
         let leaf = &self.leaves[l];
+        // (Not a PlaceHolderVar evaluated at the item: no column of its.)
+        let column = |g: usize| (leaf.off..leaf.off + leaf.ncols).contains(&g);
         // A subquery distinct on the columns the join equates (rel_is_distinct_for's
         // query_is_distinct_for: its GROUP BY keys, DISTINCT outputs, or a single row).
         // (Its level's plan as the leaf, or a sub-select an IN made the right side of the
@@ -5267,7 +5269,7 @@ impl Search<'_, '_, '_> {
                     for (x, xl, yl) in [(a, al, bl), (b, bl, al)] {
                         if *xl == inner
                             && *yl & inner == 0
-                            && let Some(g) = key_col(x)
+                            && let Some(g) = key_col(x).filter(|&g| column(g))
                         {
                             cols.push(g - leaf.off);
                         }
@@ -5321,7 +5323,7 @@ impl Search<'_, '_, '_> {
                 for (x, xl, yl) in [(a, al, bl), (b, bl, al)] {
                     if *xl == inner
                         && *yl & inner == 0
-                        && let Some(g) = key_col(x)
+                        && let Some(g) = key_col(x).filter(|&g| column(g))
                     {
                         let col = match proj {
                             None => g - leaf.off,
