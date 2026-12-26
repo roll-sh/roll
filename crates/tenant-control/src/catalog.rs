@@ -321,10 +321,7 @@ impl Catalog {
 
     /// It stopped, and will until somebody has looked (docs/databases/garbage.md).
     pub(crate) fn garbage_stopped(&self) -> Result<()> {
-        self.db.write(|c| {
-            c.execute("INSERT INTO jobs (name, at_ms) VALUES ('garbage_stopped', ?1) ON CONFLICT (name) DO NOTHING", params![now_ms()])?;
-            Ok(())
-        })?;
+        self.db.execute("INSERT INTO jobs (name, at_ms) VALUES ('garbage_stopped', ?1) ON CONFLICT (name) DO NOTHING", params![now_ms()])?;
         Ok(())
     }
 
