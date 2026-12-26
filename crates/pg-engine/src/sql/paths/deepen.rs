@@ -28,6 +28,8 @@ enum To<'a> {
     Numbered(&'a dyn Fn(usize) -> Option<usize>, bool),
     /// The nearest row goes: its values are these.
     Without(&'a [Expr]),
+    /// The nearest row is another one, its values by the places given.
+    Places(&'a dyn Fn(usize) -> usize),
 }
 
 /// `e`, a clause as its query level has it, read one row further in.
@@ -44,9 +46,14 @@ pub(super) fn numbered(p: &mut Plan, at: &dyn Fn(usize) -> Option<usize>, furthe
 
 /// The names (group columns) plan `p` reads values from outside it by, each once, with its type.
 pub(super) fn names(p: &Plan) -> Vec<(usize, DataType)> {
+    read_of_nearest(p).into_iter().filter(|(k, _)| *k >= OWN).map(|(k, t)| (k - OWN, t)).collect()
+}
+
+/// The values of the nearest row outside it plan `p` reads (`Outer(1, k)`), each once, with its type.
+pub(crate) fn read_of_nearest(p: &Plan) -> Vec<(usize, DataType)> {
     fn of(e: &Expr, depth: usize, out: &mut Vec<(usize, DataType)>) {
         e.walk(&mut |x| match x {
-            Expr::Outer(l, k, t) if *l == depth && *k >= OWN && !out.iter().any(|(g, _)| *g == k - OWN) => out.push((k - OWN, t.clone())),
+            Expr::Outer(l, k, t) if *l == depth && !out.iter().any(|(g, _)| g == k) => out.push((*k, t.clone())),
             Expr::Subquery(s) => {
                 let below = depth + usize::from(!s.params.is_empty());
                 if crate::exec::reads_enclosing(&s.plan, below - 1) {
@@ -78,6 +85,11 @@ pub(crate) fn without(p: &mut Plan, params: &[Expr]) {
     walk(p, 1, To::Without(params));
 }
 
+/// Plan `p`, which read the row outside directly, in an item that is passed a row of its own: value `k` is `at(k)` there.
+pub(crate) fn placed(p: &mut Plan, at: &dyn Fn(usize) -> usize) {
+    walk(p, 1, To::Places(at));
+}
+
 /// `e`, written in an item passed `params`, read outside it, by the join that passes them (`without` for one expression).
 pub(crate) fn leaving(mut e: Expr, params: &[Expr]) -> Expr {
     shift(&mut e, 1, To::Without(params));
@@ -105,6 +117,7 @@ fn shift(e: &mut Expr, depth: usize, to: To) {
             _ => Expr::Outer(l, k, t),
         },
         (Expr::Outer(l, k, t), To::Without(_)) if l > depth => Expr::Outer(l - 1, k, t),
+        (Expr::Outer(l, k, t), To::Places(at)) if l == depth => Expr::Outer(l, at(k), t),
         (Expr::Subquery(mut s), _) => {
             let below = depth + usize::from(!s.params.is_empty());
             if crate::exec::reads_enclosing(&s.plan, below - 1) {

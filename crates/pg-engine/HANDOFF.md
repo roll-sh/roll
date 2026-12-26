@@ -49769,3 +49769,14 @@ by an UPDATE waiting for a row of one that maintains it). Without 1's second hal
 
 It found nothing where the NULLs' leaf page has other points too (one `UPDATE .. SET p = NULL` in 1,500 rows): `PointQuery::test` asked an inner page's entry for the leaf's NULL. gistindex_keytest rejects an entry
 for IS NULL on a leaf only: an inner entry is the box of what isn't NULL under it. Golden `a371_gist_null`.
+
+## A join item that is passed a row reads the query around through it, all of it (agent 368, cand/a368-19, 2026-12-26)
+
+`SELECT n.id, (SELECT count(*) FROM b z, (SELECT n.y v, c.id FROM c WHERE c.id < 5) q JOIN LATERAL (SELECT z.x w) r ON q.v > r.w) FROM n` gave 0 for 80, silently, under default settings. A join written as one FROM item, whose right side reads an item further left
+(z), runs in a row that is passed to it; what the rest of the item reads of the query around has to come through that row too. Four ways it didn't (binder/select.rs):
+- the left side was switched to reading the enclosing row directly (values of the queries around only; 74461cc72d) before the right side was known: the switch is made after it, and not where the right side reads such an item;
+- a join on the left whose own ON clause reads the enclosing row directly had no list of values to rewrite: it gets one then (`deepen::read_of_nearest`, `deepen::placed`);
+- `reassociate_lateral` put the item's right side's values in, not its ON clause's nor its hash keys': they read a value of a list that is gone.
+- there too, a clause of one side alone, pushed into that side's scan, still read the row the item was passed, which is gone: `passed_on` gives a side the enclosing query's values by their own places, or a list if it reads `left`'s.
+Golden `a368_item_passed_a_row` (11 of its 12 statements were wrong). No area of the random queries wrote such an item: `items` does now (any side and any ON clause reads the query around, any LATERAL side an item further left; tables, views, sub-selects, groupings, VALUES, UNION ALL, functions;
+chains of two to four): 251 wrong answers in 6,926 queries on d1c80f04e3's code, in 45 s. Its tables are small and mostly analyzed: without statistics 18.6 compiles every query (JIT) and the area is a hundred times slower.

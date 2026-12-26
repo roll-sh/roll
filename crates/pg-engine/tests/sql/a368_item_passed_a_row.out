@@ -1,0 +1,183 @@
+> CREATE TABLE n (id int, x int, y int)
+-- CREATE TABLE
+
+> INSERT INTO n SELECT i, i % 5, 6 + i % 4 FROM generate_series(1, 9) i
+-- INSERT 0 9
+
+> CREATE TABLE c (id int PRIMARY KEY, x int, y int)
+-- CREATE TABLE
+
+> INSERT INTO c SELECT i, i % 7, i % 11 FROM generate_series(1, 30) i
+-- INSERT 0 30
+
+> CREATE TABLE b (id int PRIMARY KEY, x int, y int)
+-- CREATE TABLE
+
+> INSERT INTO b SELECT i, i % 9, i % 5 FROM generate_series(1, 25) i
+-- INSERT 0 25
+
+> ANALYZE n
+-- ANALYZE
+
+> ANALYZE c
+-- ANALYZE
+
+> ANALYZE b
+-- ANALYZE
+
+> SELECT n.id, (SELECT count(*) || '/' || coalesce(sum(r.w), 0) FROM b z, (SELECT n.y v, c.id FROM c WHERE c.id < 5) q JOIN LATERAL (SELECT z.x w) r ON q.v > r.w) FROM n ORDER BY 1
+id:int4 | ?column?:text
+1 | 80/252
+2 | 92/336
+3 | 100/400
+4 | 68/180
+5 | 80/252
+6 | 92/336
+7 | 100/400
+8 | 68/180
+9 | 80/252
+-- SELECT 9
+
+> SELECT n.id, (SELECT count(*) || '/' || coalesce(sum(r.w), 0) FROM b z, (SELECT n.y v, c.id FROM c WHERE c.id < 5) q LEFT JOIN LATERAL (SELECT z.x w) r ON q.v > r.w) FROM n ORDER BY 1
+id:int4 | ?column?:text
+1 | 100/252
+2 | 100/336
+3 | 100/400
+4 | 100/180
+5 | 100/252
+6 | 100/336
+7 | 100/400
+8 | 100/180
+9 | 100/252
+-- SELECT 9
+
+> SELECT n.id, (SELECT count(*) || '/' || coalesce(sum(r.w), 0) FROM b z JOIN ((SELECT n.y v, c.id FROM c WHERE c.id < 5) q JOIN LATERAL (SELECT z.x w, n.x u) r ON q.v > r.w + r.u) ON z.id < n.y) FROM n ORDER BY 1
+id:int4 | ?column?:text
+1 | 20/60
+2 | 20/60
+3 | 20/60
+4 | 4/4
+5 | 24/84
+6 | 24/84
+7 | 24/84
+8 | 8/12
+9 | 8/12
+-- SELECT 9
+
+> SELECT n.id, (SELECT count(*) || '/' || coalesce(sum(q.id), 0) FROM b z, c q JOIN LATERAL (SELECT z.x k) r ON n.x <> n.y - 6) FROM n ORDER BY 1
+id:int4 | ?column?:text
+1 | 0/0
+2 | 0/0
+3 | 0/0
+4 | 750/11625
+5 | 750/11625
+6 | 750/11625
+7 | 750/11625
+8 | 750/11625
+9 | 750/11625
+-- SELECT 9
+
+> SELECT n.id, (SELECT count(*) || '/' || coalesce(sum(q.id), 0) FROM b z, c q JOIN b w ON w.id = q.id AND n.x <> 1 JOIN LATERAL (SELECT z.x k) r ON true) FROM n ORDER BY 1
+id:int4 | ?column?:text
+1 | 0/0
+2 | 625/8125
+3 | 625/8125
+4 | 625/8125
+5 | 625/8125
+6 | 0/0
+7 | 625/8125
+8 | 625/8125
+9 | 625/8125
+-- SELECT 9
+
+> SELECT n.id, (SELECT count(*) || '/' || coalesce(sum(q.id), 0) FROM b z, c q JOIN b w ON w.id = q.id + n.x JOIN LATERAL (SELECT z.x k) r ON r.k > q.x) FROM n ORDER BY 1
+id:int4 | ?column?:text
+1 | 345/4338
+2 | 331/4002
+3 | 314/3611
+4 | 294/3171
+5 | 356/4613
+6 | 345/4338
+7 | 331/4002
+8 | 314/3611
+9 | 294/3171
+-- SELECT 9
+
+> SELECT n.id, (SELECT count(*) || '/' || coalesce(sum(q.id), 0) FROM b z, c q FULL JOIN b w ON w.id = q.id AND w.y = n.x LEFT JOIN LATERAL (SELECT z.x k, n.y u) r ON r.k > q.x AND n.x <> 1) FROM n ORDER BY 1
+id:int4 | ?column?:text
+1 | 1250/11625
+2 | 1250/11625
+3 | 1250/11625
+4 | 1250/11625
+5 | 1250/11625
+6 | 1250/11625
+7 | 1250/11625
+8 | 1250/11625
+9 | 1250/11625
+-- SELECT 9
+
+> SELECT n.id, (SELECT count(*) || '/' || coalesce(sum(q.id), 0) FROM b z JOIN (c q JOIN b w ON w.id = q.id JOIN (SELECT n.x g FROM c WHERE c.id < 3) h ON h.g < w.id JOIN LATERAL (SELECT z.x k) r ON r.k > q.x AND n.x <> 1) ON z.id < n.y) FROM n ORDER BY 1
+id:int4 | ?column?:text
+1 | 0/0
+2 | 182/2610
+3 | 218/3224
+4 | 90/1380
+5 | 154/1992
+6 | 0/0
+7 | 228/3254
+8 | 92/1388
+9 | 126/1932
+-- SELECT 9
+
+> SELECT n.id, (SELECT count(*) || '/' || coalesce(sum(q.id), 0) FROM b z JOIN LATERAL (SELECT q.id FROM c q JOIN b w ON w.id = q.id AND w.y < n.y JOIN LATERAL (SELECT z.x k) r ON r.k > q.x) q ON true) FROM n ORDER BY 1
+id:int4 | ?column?:text
+1 | 356/4613
+2 | 356/4613
+3 | 356/4613
+4 | 356/4613
+5 | 356/4613
+6 | 356/4613
+7 | 356/4613
+8 | 356/4613
+9 | 356/4613
+-- SELECT 9
+
+> SELECT n.id, (SELECT count(*) || '/' || coalesce(sum(q.id), 0) FROM b z, c q JOIN LATERAL (SELECT z.x k) r ON true JOIN (SELECT id FROM b) h ON h.id <> n.x) FROM n ORDER BY 1
+id:int4 | ?column?:text
+1 | 18000/279000
+2 | 18000/279000
+3 | 18000/279000
+4 | 18000/279000
+5 | 18750/290625
+6 | 18000/279000
+7 | 18000/279000
+8 | 18000/279000
+9 | 18000/279000
+-- SELECT 9
+
+> SELECT n.id, (SELECT count(*) || '/' || coalesce(sum(r.k), 0) FROM b z, c q JOIN LATERAL (VALUES (z.x, n.x)) r(k, v) ON r.v >= q.y LEFT JOIN (SELECT id FROM b) h ON h.id < n.x AND h.id <> n.y) FROM n ORDER BY 1
+id:int4 | ?column?:text
+1 | 125/500
+2 | 200/800
+3 | 550/2200
+4 | 1050/4200
+5 | 50/200
+6 | 125/500
+7 | 200/800
+8 | 550/2200
+9 | 1050/4200
+-- SELECT 9
+
+> SELECT n.id, (SELECT count(*) || '/' || coalesce(sum(h.id), 0) FROM b z JOIN (c q JOIN LATERAL (SELECT z.x k) r ON q.id < n.y JOIN LATERAL (SELECT id FROM b WHERE b.id < z.id) h ON h.id <> n.x) ON true) FROM n ORDER BY 1
+id:int4 | ?column?:text
+1 | 1656/15456
+2 | 1939/17878
+3 | 2224/20272
+4 | 1395/12580
+5 | 1800/15600
+6 | 1932/18032
+7 | 2216/20432
+8 | 1390/12670
+9 | 1674/15096
+-- SELECT 9
+
