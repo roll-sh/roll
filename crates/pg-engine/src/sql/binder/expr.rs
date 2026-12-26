@@ -2561,6 +2561,7 @@ impl Binder<'_, '_> {
                         pgss: c.pgss.clone(),
                         est: Default::default(),
                         oper: Some(display),
+                        gates: Default::default(),
                     };
                     Expr::Subquery(Box::new(crate::sql::expr::Subquery { call: Some(Arc::new(shown)), ..(*sq).clone() }))
                 }
@@ -8913,6 +8914,7 @@ impl Binder<'_, '_> {
             call: Some(Arc::new(crate::sql::expr::FnShow {
                 est: Default::default(),
                 oper: None,
+                gates: Default::default(),
                 def: func::display_def(&fdef),
                 nargs,
                 cost: fdef.procost() as f64,

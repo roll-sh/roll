@@ -4841,6 +4841,21 @@ pub fn pseudo_gate(e: &Expr) -> bool {
     ok
 }
 
+/// The calls in conditions of `pred` that gate their query (`FnShow::gates`), marked.
+pub fn mark_gates(pred: &Expr) {
+    match pred {
+        Expr::And(xs) => xs.iter().for_each(mark_gates),
+        e if e.columns().is_empty() && pseudo_constant(e) => e.walk(&mut |x| {
+            if let Expr::Subquery(s) = x
+                && let Some(c) = &s.call
+            {
+                c.gates.set(()).ok();
+            }
+        }),
+        _ => {}
+    }
+}
+
 /// `is_pseudo_constant_clause`: no columns of the query's own rows, nothing volatile.
 pub fn pseudo_constant(e: &Expr) -> bool {
     // An uncorrelated subquery is an InitPlan's output parameter.

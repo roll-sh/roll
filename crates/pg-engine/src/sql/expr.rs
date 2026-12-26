@@ -90,6 +90,9 @@ pub struct FnShow {
     /// The call is a user-defined operator's (its name as shown): EXPLAIN shows `(a op b)`,
     /// an OpExpr, where the function isn't inlined.
     pub oper: Option<&'static str>,
+    /// It is in a condition no row of its query changes, tested once as a scan of it starts and not for each row
+    /// (RestrictInfo.pseudoconstant, a Result's One-Time Filter).
+    pub gates: std::sync::OnceLock<()>,
 }
 
 /// The constructs a user routine's `=` is called in, written out (it has no function for a

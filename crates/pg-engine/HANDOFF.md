@@ -42261,6 +42261,24 @@ Goldens a365_rules_rights, a365_rules_between, a365_rules_defaults.
 Wrong still, with or without rules: INSERT .. SELECT and DEFAULT VALUES through a view don't take its column defaults, and no INSERT takes those of a view further down (cand/a365-36b).
 Open: a SQL function's DELETE on a relation with a DO ALSO rule is refused ("DO ALSO rules are not supported .."), it is bound as a WITH item; 18.6 runs it.
 
+## A user function's call runs for each row (agent 365, cand/a365-43, 2026-12-26)
+
+**One id stored in every row.** `DO $$ BEGIN INSERT INTO p (id) SELECT id FROM src; END $$` with `DEFAULT uid()` ran `uid()` once: so did any VOLATILE user function whose arguments read nothing of the row
+(none, constants, the function's own variables), in every statement of a PL/pgSQL or SQL function, trigger, procedure or DO block, since 3069ca913a (1 November). At the top level it was right.
+
+- `subquery_rows_here` keeps the rows of an InitPlan for as long as the rows of the queries around it are the same (`enclosing_cache`). Inside a function there is always such a row, its variables. A call
+  (`Subquery::func`) is no InitPlan but a FuncExpr: it is kept there no more, whatever its volatility.
+- **A call in a condition that no row changes** (`WHERE allowed(p_user)`, HAVING) is tested once as the scan starts (a One-Time Filter): `optimize::mark_gates` marks it (`FnShow::gates`), and
+  that one is kept. It ran for every row when it had no arguments, at the top level too.
+  Not a policy's, USING and WITH CHECK, nor a view's check option: 18.6 asks those of each row, whose
+  answer may change while the statement runs. **Checks of written rows had the same fault**: inside functions, procedures, triggers and DO blocks a policy's WITH CHECK or a view's check option that
+  calls a VOLATILE user function, or a STABLE one with constant arguments, was asked of the first row and its answer taken for the others.
+- Different still: GROUP BY and DISTINCT over a STABLE call of constants run it for each row, where 18.6 drops the constant key: a function that says STABLE and isn't gives a group for each value.
+- Different in how often a function runs, not in what is stored: a condition no row changes isn't run at all over an empty table (18.6 runs it first, so one that raises raises there; older), and once in a
+  recursive term (18.6: each round); a window's PARTITION BY call runs again for comparisons, LIMIT's is run twice, a set-returning select list's runs once less, a SQL
+  function declared IMMUTABLE that isn't is folded again for each planning.
+Golden a365_calls.
+
 ## Definitions that come back to themselves (agent 365, cand/a365-41, 2026-12-26)
 
 - **Anybody who may create a view could end the server**: `CREATE OR REPLACE VIEW v AS SELECT k FROM v; UPDATE v SET k = 1` (INSERT, DELETE and MERGE too, two views over each other) ran down

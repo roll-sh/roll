@@ -2745,6 +2745,7 @@ impl Binder<'_, '_> {
             let pred = self.in_clause(Clause::Where, |b| b.bind_expr(w))?;
             let pred = self.coerce_bool_at(pred, "WHERE", w)?;
             let pred = self.simplify_where(pred);
+            super::optimize::mark_gates(&pred);
             let st = std::mem::take(&mut self.level().st);
             if !st.aggs.is_empty() {
                 return Err(super::expr::not_allowed("aggregate", Clause::Where));

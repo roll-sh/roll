@@ -1966,7 +1966,9 @@ impl<'a> ExecCtx<'a> {
         // subquery, `Subquery::func`): run for every row it is evaluated for, as PostgreSQL's
         // FuncExpr is, not once per statement like an uncorrelated sub-select's InitPlan. (A
         // VOLATILE one has a parameter for it already; an IMMUTABLE one PostgreSQL folds once.)
-        if s.params.is_empty() && s.func == Some('s') {
+        // (But once as the scan starts in a condition no row changes, `FnShow::gates`: below.)
+        let gates = s.call.as_ref().is_some_and(|c| c.gates.get().is_some());
+        if s.params.is_empty() && s.func == Some('s') && !gates {
             return Ok(Rc::new(self.run_with_params(s, row, limit)?));
         }
         // An initplan reading a CTE, inside a correlated subquery: the CTE may read the
@@ -1988,10 +1990,16 @@ impl<'a> ExecCtx<'a> {
             });
             only
         };
-        // (ANY / ALL sub-selects are SubPlans, rescanned at every call: ExecScanSubPlan.)
-        if !self.outer.borrow().is_empty()
+        // (An IMMUTABLE call over constants is folded as 18.6 plans; one still here has one value as well.)
+        let fixed = s.func.is_some_and(|v| v != 'v')
+            && (gates && s.params.iter().all(outer_only) || s.func == Some('i') && s.params.iter().all(|p| matches!(p, Expr::Const(..))));
+        // (ANY / ALL sub-selects are SubPlans, rescanned at every call: ExecScanSubPlan. A function's call is none of
+        // these but a FuncExpr, run for each row it is evaluated for, whatever its arguments read: inside a function
+        // there is always an outer row, its variables.)
+        if fixed && (gates || !s.params.is_empty())
+            || !self.outer.borrow().is_empty()
             && !matches!(s.kind, SubqueryKind::Any | SubqueryKind::All)
-            && (if s.params.is_empty() { reads_enclosing(&s.plan, 0) } else { s.params.iter().all(outer_only) })
+            && (if s.params.is_empty() { reads_enclosing(&s.plan, 0) } else { s.func.is_none() && s.params.iter().all(outer_only) })
         {
             let same = |frames: &[Rc<Row>]| {
                 let outer = self.outer.borrow();
