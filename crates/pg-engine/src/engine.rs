@@ -1874,13 +1874,12 @@ impl Engine {
     /// by bytes (its trailing spaces dropped from the key, `KeyColl::trims_only`); format 5, those
     /// with a column whose type `collation::rekeyed` names, and every partial index and every one
     /// with an expression: what those compare inside isn't known, and it can build a nested
-    /// value of any column, whose order and equality changed. Each with its oid and whether
-    /// format 4 is a reason.
+    /// value of any column, whose order and equality changed. Each with its oid.
     ///
     /// Every index of the catalog is asked, whatever its relation: a table's, a partition's, a
     /// materialized view's (`Catalog::index_table`; nothing else has one). A partitioned table's
     /// has no entries, a temporary one's are gone.
-    fn reencoded_indexes(cat: &Catalog, from: u32) -> Vec<(String, u32, bool)> {
+    fn reencoded_indexes(cat: &Catalog, from: u32) -> Vec<(String, u32)> {
         let mut out = Vec::new();
         for ix in cat.indexes.values() {
             let Some(t) = cat.index_table(ix.table) else {
@@ -1915,7 +1914,6 @@ impl Engine {
                 out.push((
                     format!("{}.{}", crate::catalog::quote_ident(schema), crate::catalog::quote_ident(&ix.name)),
                     ix.oid,
-                    bpchar,
                 ));
             }
         }
@@ -2046,43 +2044,54 @@ impl Engine {
         let names = Self::reencoded_indexes(&cat, from);
         self.refuse_prepared(db)?;
         drop(cat);
-        // (A REINDEX of a valid index leaves its entries as they are: an INVALID one is built
-        // again, `clear_index_entries` and `build_index`, and made valid. Marked before the
-        // session starts: it reads the catalog it began with.)
+        // (INVALID: nobody reads or keeps up entries with the keys before until a REINDEX has built
+        // them again. Marked before the session starts: it reads the catalog it began with.)
         Self::change_catalog(db, "the start of the index key upgrade", |c| {
             c.catalog_format = crate::catalog::persist::CATALOG_FORMAT;
-            for (_, oid, _) in &names {
-                Self::unread(c, *oid, true);
+            for (_, oid) in &names {
+                // (One that enforces something, not one a failed concurrent build left: rows that
+                // need it are refused until it is built again.)
+                if Self::enforces(c, *oid) {
+                    c.unbuilt_indexes.entry(*oid).or_insert_with(|| "its rebuild has not run".into());
+                }
+                Self::unread(c, *oid);
             }
         })?;
         if !names.is_empty() {
             let mut s = self.upgrade_session(db)?;
             let mut left = 0;
-            for (done, (n, oid, bpchar)) in names.iter().enumerate() {
+            for (done, (n, oid)) in names.iter().enumerate() {
                 if done == INDEX_UPGRADE_STOP.load(Ordering::Relaxed) {
                     return Err(internal("the index key upgrade was stopped"));
                 }
                 match s.query(&format!("REINDEX INDEX {n}")) {
                     Ok(_) => {}
                     Err(e) if Self::passing(&e) => return Err(e),
-                    // A unique index holding rows its new keys find equal (bpchar values equal
-                    // without their trailing spaces, strings equal under a nondeterministic
-                    // collation, written before the format) can't be rebuilt on them, nor one
-                    // whose expression fails for a row: it is left INVALID, as PostgreSQL leaves
-                    // an index a build failed for, and a REINDEX of it fails naming the reason
-                    // until that is mended. The database opens. A bpchar one is kept up on the
-                    // keys before meanwhile (`Catalog::bpchar_legacy_keys`); any other INVALID
-                    // index isn't kept up, as one a failed concurrent build left.
+                    // The index is left INVALID, as PostgreSQL leaves one a build failed for, and
+                    // the database opens.
                     Err(e) => {
                         left += 1;
-                        let why = match e.code {
-                            code::UNIQUE_VIOLATION | code::EXCLUSION_VIOLATION => "it holds rows its rebuilt keys find equal; remove the duplicates and REINDEX it",
-                            _ => "its rebuild failed; mend what the error says and REINDEX it",
+                        let enforces = db.catalog().unbuilt_indexes.contains_key(oid);
+                        // Its rows may be equal under the new keys (written before the format: bpchar
+                        // values but for trailing spaces, jsonb 1 and 1.0). It is built with them and
+                        // kept up, so that no further duplicate gets in.
+                        let built = enforces && matches!(e.code, code::UNIQUE_VIOLATION | code::EXCLUSION_VIOLATION) && {
+                            match crate::session::ddl::building_unchecked(|| s.query(&format!("REINDEX INDEX {n}"))) {
+                                Err(e) if Self::passing(&e) => return Err(e),
+                                r => r.is_ok(),
+                            }
+                        };
+                        let why = if built {
+                            "it holds rows its rebuilt keys find equal: no query reads it, but new duplicates are refused. Remove the ones the detail names, then REINDEX it"
+                        } else if enforces {
+                            Self::change_catalog(db, "why an index could not be rebuilt", |c| {
+                                c.unbuilt_indexes.insert(*oid, e.message.clone());
+                            })?;
+                            "until it is built again, new rows it would have to check are refused. Mend what the error says (a function an index calls has to find what it uses whatever the search_path: name the schema in it, or give it SET search_path), then REINDEX it, or drop it"
+                        } else {
+                            "its rebuild failed. Mend what the error says, then REINDEX it"
                         };
                         warn!(database = %db.name, index = %n, error = %e.message, detail = ?e.detail, "index left INVALID: {why}");
-                        if *bpchar && e.code == code::UNIQUE_VIOLATION {
-                            Self::mark_index(db, *oid)?;
-                        }
                     }
                 }
             }
@@ -2159,22 +2168,26 @@ impl Engine {
         Err(internal(format!("could not record {what} of database \"{}\"", db.name)))
     }
 
+    /// Whether unique or exclusion index `oid` is one writers check rows against, or did before an
+    /// upgrade that ended half way.
+    fn enforces(c: &Catalog, oid: u32) -> bool {
+        use crate::catalog::ConstraintKind;
+        let Some(ix) = c.index(oid) else { return false };
+        let excludes = || {
+            c.index_table(ix.table).is_some_and(|t| {
+                t.constraints.iter().any(|k| k.kind.index() == Some(oid) && matches!(k.kind, ConstraintKind::Exclusion { .. }))
+            })
+        };
+        (ix.valid || !ix.not_ready || c.unbuilt_indexes.contains_key(&oid)) && (ix.unique || excludes())
+    }
+
     /// Index `oid` made INVALID in `c` (a REINDEX of it builds it again) and not ready: writers
     /// don't keep up its entries, which have the keys before the format (they keep up a ready
     /// one, INVALID or not, `bound_indexes`).
-    fn unread(c: &mut Catalog, oid: u32, not_ready: bool) {
+    fn unread(c: &mut Catalog, oid: u32) {
         if let Some(ix) = c.index(oid).map(|ix| (**ix).clone()) {
-            c.put_index(crate::catalog::Index { valid: false, not_ready, ..ix });
+            c.put_index(crate::catalog::Index { valid: false, not_ready: true, ..ix });
         }
-    }
-
-    /// Index `oid` left INVALID on the bpchar keys before index key format 4
-    /// (`Catalog::bpchar_legacy_keys`), which writers keep up: ready.
-    fn mark_index(db: &Arc<Database>, oid: u32) -> Result<()> {
-        Self::change_catalog(db, "an index left invalid", |c| {
-            c.bpchar_legacy_keys.insert(oid);
-            Self::unread(c, oid, false);
-        })
     }
 
     /// The format `dbname`'s catalog is stored in (what an older build looks at).
@@ -2227,13 +2240,13 @@ impl Engine {
         let db = self.open_db(&entry)?;
         let names = Self::reencoded_indexes(&db.catalog(), 0);
         Self::change_catalog(&db, "the formats before", |c| {
-            names.iter().for_each(|n| Self::unread(c, n.1, true));
+            names.iter().for_each(|n| Self::unread(c, n.1));
             c.partition_old_order.clear();
             c.catalog_format = crate::catalog::persist::RECORDS_FORMAT;
         })?;
         let mut s = self.internal_session(&db);
         crate::storage::keys::with_legacy_index_keys(|| -> Result<()> {
-            for (n, _, _) in &names {
+            for (n, _) in &names {
                 s.query(&format!("REINDEX INDEX {n}"))?;
             }
             Ok(())

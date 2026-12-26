@@ -364,6 +364,31 @@ fn check_row_except(
     Ok(())
 }
 
+/// Refuses a new row, or an update (of `old`) of a column that a unique or exclusion index reads which
+/// an index key upgrade couldn't rebuild: it has no entries to find a row in conflict by, and a
+/// duplicate would go in unseen. What doesn't touch it goes on: other updates, deletes, reads.
+fn refuse_unbuilt(rules: &TableRules, old: Option<&[Value]>, new: &[Value], ctx: &ExecCtx) -> Result<()> {
+    for (ix, cols) in &rules.unbuilt {
+        let same = |old: &[Value]| cols.iter().all(|&c| old.get(c).zip(new.get(c)).is_some_and(|(a, b)| same_image(Some(a), Some(b))));
+        if old.is_some_and(same) {
+            continue;
+        }
+        let cat = ctx.catalog();
+        let t = &rules.table;
+        let schema = cat.schema_name(t.schema);
+        let name = format!("{}.{}", crate::catalog::quote_ident(schema), crate::catalog::quote_ident(&ix.name));
+        let why = cat.unbuilt_indexes.get(&ix.oid).cloned().unwrap_or_default();
+        return Err(Error::new(
+            code::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            format!("cannot check the new row of \"{}\" against index \"{}\", which could not be rebuilt", t.name, ix.name),
+        )
+        .detail(format!("The upgrade of the index keys failed for it: {why}"))
+        .hint(format!("Mend what the error names, then REINDEX INDEX {name}, or drop the index."))
+        .table(schema, &t.name));
+    }
+    Ok(())
+}
+
 /// WITH CHECK OPTION of the views written through (on a row an INSTEAD OF trigger of the
 /// view under them returned, too). They fail on NULL too.
 pub fn check_view_options(rules: &TableRules, row: &[Value], ctx: &ExecCtx) -> Result<()> {
@@ -3726,6 +3751,7 @@ pub fn update_row_rls(
         check_partition(rules, &new, ctx)?;
     }
     check_row_rls(rules, rls, &new, ctx)?;
+    refuse_unbuilt(rules, Some(old), &new, ctx)?;
     if t.foreign.is_some() && crate::ext::postgres_fdw::scan::is_postgres_fdw(&ctx.catalog(), t) {
         return crate::ext::postgres_fdw::modify::update(t, dkey, old, new, ctx);
     }
@@ -4033,6 +4059,7 @@ fn prepare_insert(
         }
     }
     check_row_except(rules, rls, &row, if checked { target } else { &[] }, ctx)?;
+    refuse_unbuilt(rules, None, &row, ctx)?;
     // (ExecInsert checks a foreign partition's row by its server only.)
     if t.foreign.is_none() {
         check_partition(rules, &row, ctx)?;
@@ -4759,6 +4786,7 @@ pub(crate) fn copies_stored(t: &Table, rules: &TableRules, target: &[usize], ctx
     t.has_rowid()
         && !t.temporary
         && rules.indexes.is_empty()
+        && rules.unbuilt.is_empty()
         && rules.triggers.is_empty()
         && rules.checks.is_empty()
         && rules.domain_checks.iter().all(Option::is_none)
@@ -5705,6 +5733,7 @@ impl InsertNode {
         // ExecConstraints does in CopyFrom: the buffer's rows before it never go in.)
         let (row, checked) = new_row_checked(rules, &plan.target, src, Given::of(plan), ctx)?;
         check_row_except(rules, RowRls::of(&[]), &row, if checked { &plan.target } else { &[] }, ctx)?;
+        refuse_unbuilt(rules, None, &row, ctx)?;
         // Opening the sink assigns the XID. Defaults and CHECKs on the
         // first row can still see an unassigned XID until the write.
         if let Some(sink) = open {

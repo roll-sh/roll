@@ -1239,6 +1239,10 @@ pub struct TableRules {
     pub checks: Vec<(String, Expr)>,
     /// Indexes with bound key expressions / predicates.
     pub indexes: Vec<BoundIndex>,
+    /// The unique and exclusion indexes an index key upgrade couldn't rebuild
+    /// (`Catalog::unbuilt_indexes`), with the columns each reads: they have no entries, so a row that
+    /// needs one is refused (`dml::refuse_unbuilt`).
+    pub unbuilt: Vec<(Arc<Index>, Vec<usize>)>,
     /// Domain checks per column: (domain name, constraint name, expr over the value as Col(0)).
     pub domain_checks: Vec<Option<Arc<crate::sql::expr::DomainCoerce>>>,
     /// Triggers on the table, in firing (name) order.

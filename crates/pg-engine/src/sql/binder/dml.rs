@@ -3,7 +3,7 @@
 
 use super::ast::{self, inner, with_pos};
 use super::{Binder, Clause, Scope, ScopeRel, table_rel};
-use crate::catalog::{ConstraintKind, Identity, IndexKey, Relation, Table};
+use crate::catalog::{ConstraintKind, Identity, Index, IndexKey, Relation, Table};
 use crate::error::{Error, Result, code};
 use crate::exec::ExecCtx;
 use crate::sql::expr::Expr;
@@ -37,6 +37,14 @@ pub fn partition_routing(
     b.partition_routing(t)
 }
 
+/// ON CONFLICT names nothing that a unique index enforces.
+fn no_arbiter() -> Error {
+    Error::new(
+        code::INVALID_COLUMN_REFERENCE,
+        "there is no unique or exclusion constraint matching the ON CONFLICT specification",
+    )
+}
+
 impl Binder<'_, '_> {
     /// (Constraints and defaults run with no privilege checks of their own.)
     pub(crate) fn bound_indexes(&mut self, t: &Arc<Table>) -> Result<Vec<BoundIndex>> {
@@ -44,6 +52,30 @@ impl Binder<'_, '_> {
         let r = self.bound_indexes_inner(t, false);
         self.perms = saved;
         r.map(|v| self.bound_as_owner(v))
+    }
+
+    /// `TableRules::unbuilt` of `t`. An expression's columns by the names in its text: it may not bind.
+    fn unbuilt_indexes(&self, t: &Table) -> Vec<(Arc<Index>, Vec<usize>)> {
+        if self.cat.unbuilt_indexes.is_empty() {
+            return Vec::new();
+        }
+        let named = |sql: &str, i: usize| crate::session::ddl::mentions(sql, std::slice::from_ref(&t.columns[i].name));
+        let reads = |ix: &Index, i: usize| {
+            ix.predicate.as_deref().is_some_and(|p| named(p, i))
+                || ix.columns.iter().any(|c| match &c.key {
+                    IndexKey::Column(k) => *k == i,
+                    IndexKey::Expr(e) => named(e, i),
+                })
+        };
+        let mut all = self.cat.table_indexes(t);
+        all.extend(t.pkey_index.and_then(|p| self.cat.index(p)).cloned());
+        all.retain(|ix| !ix.valid && self.cat.unbuilt_indexes.contains_key(&ix.oid));
+        all.into_iter()
+            .map(|ix| {
+                let cols = (0..t.columns.len()).filter(|&i| !t.columns[i].dropped && reads(&ix, i)).collect();
+                (ix, cols)
+            })
+            .collect()
     }
 
     /// `bound_indexes`, INVALID ones too (to build them).
@@ -365,6 +397,7 @@ impl Binder<'_, '_> {
         // In name order (the relcache sorts them: CheckConstraintFetch).
         checks.sort_by(|a, b| a.0.cmp(&b.0));
         let indexes = self.bound_indexes(t)?;
+        let unbuilt = self.unbuilt_indexes(t);
         let triggers = self.bound_triggers(t)?;
         let view = self.cat.views.contains_key(&t.oid);
         let part_check = self.partition_levels(t, None)?;
@@ -374,6 +407,7 @@ impl Binder<'_, '_> {
             generated,
             checks,
             indexes,
+            unbuilt,
             domain_checks,
             triggers,
             rls_checks: Vec::new(),
@@ -1553,6 +1587,10 @@ impl Binder<'_, '_> {
                 _ => None,
             };
             if let Some(ix) = con_index.and_then(|o| self.cat.indexes.get(&o).cloned()) {
+                // (infer_arbiter_indexes, the planner's, leaves an INVALID one out.)
+                if !ix.valid && !self.unplanned {
+                    return Err(no_arbiter());
+                }
                 for c in &ix.columns {
                     if let IndexKey::Column(i) = c.key {
                         self.note_col(t.oid, i as i16 + 1);
@@ -1740,10 +1778,7 @@ impl Binder<'_, '_> {
             if self.unplanned {
                 return Ok(out);
             }
-            return Err(Error::new(
-                code::INVALID_COLUMN_REFERENCE,
-                "there is no unique or exclusion constraint matching the ON CONFLICT specification",
-            ));
+            return Err(no_arbiter());
         }
         Ok(out)
     }

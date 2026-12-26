@@ -556,6 +556,7 @@ stored_fields! {
         comments = 50 by_ptr,
         sub_rels = 51 by_value,
         min_mxids = 52 by_value,
+        unbuilt_indexes = 53 by_value,
     ],
     sets: [
         opmembers_removed = 100,

@@ -6036,6 +6036,7 @@ impl Ddl<'_, '_> {
             t.indexes.retain(|i| *i != ix.oid);
             self.delete_index_rows(&t, ix)?;
             self.cat.indexes.remove(&ix.oid);
+            self.cat.unbuilt_indexes.remove(&ix.oid);
             self.cat.relstats.remove(&ix.oid);
             self.cat.colstats.remove(&ix.oid);
             self.cat.remove_name(t.schema, &ix.name);

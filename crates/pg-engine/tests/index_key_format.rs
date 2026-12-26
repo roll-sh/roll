@@ -226,8 +226,8 @@ fn composite_index_keys_are_upgraded() {
 /// spaces (bpcharcmp's equality): a unique index refuses 'ab  ' beside 'ab', a lookup of 'ab'
 /// finds both of a plain index's, a char(n)'s index-only scan gives its value padded. One
 /// written before is rebuilt when the database is first opened; a unique one that holds keys
-/// equal so (a build before accepted them) is left INVALID on the keys before, still kept up
-/// on them, and a REINDEX of it fails naming the key until the rows are fixed.
+/// equal so (a build before accepted them) is left INVALID but kept up, and a REINDEX of it fails
+/// naming the key until the rows are fixed.
 #[test]
 fn bpchar_index_keys_are_upgraded() {
     let dir = tempfile::tempdir().unwrap();
@@ -266,7 +266,7 @@ fn bpchar_index_keys_are_upgraded() {
     assert!(plan.iter().any(|l| l.contains("Index Only Scan using w_c")), "{plan:?}");
     assert_eq!(rows(&mut s, ios), [r#"Text("y    ")"#]);
     assert_eq!(s.query("INSERT INTO w VALUES (4, 'q', 'x  ')").unwrap_err().code, "23505");
-    // The unique one holding 'ab' and 'ab  ': INVALID, still kept up on the keys before (ready).
+    // The unique one holding 'ab' and 'ab  ': INVALID, still kept up (ready).
     let valid = "SELECT indisvalid FROM pg_index WHERE indexrelid = 'u_b'::regclass";
     assert_eq!(rows(&mut s, valid), ["Bool(false)"]);
     assert_eq!(rows(&mut s, "SELECT indisready FROM pg_index WHERE indexrelid = 'u_b'::regclass"), ["Bool(true)"]);
@@ -343,8 +343,7 @@ fn logged() -> std::sync::Arc<std::sync::Mutex<Vec<u8>>> {
 /// Any format's upgrade: a unique index holding rows its rebuilt keys find equal (here strings
 /// equal under a nondeterministic ICU collation, written in byte order by a build from before
 /// format 2) doesn't keep the database from opening: the index is left INVALID with a warning
-/// naming it, and not ready (writers don't keep up entries on the keys before: a row equal to
-/// one it holds goes in), and a REINDEX of it succeeds once the duplicates are gone.
+/// naming it, but ready (no further duplicate goes in), and a REINDEX of it succeeds once the duplicates are gone.
 #[test]
 fn a_unique_index_its_new_keys_find_duplicates_in_is_left_invalid() {
     let log = logged();
@@ -372,11 +371,11 @@ fn a_unique_index_its_new_keys_find_duplicates_in_is_left_invalid() {
     assert_eq!(rows(&mut s, valid), ["Bool(false)"]);
     let text = String::from_utf8_lossy(&log.lock().unwrap()).to_string();
     assert!(text.lines().any(|l| l.contains("WARN") && l.contains("index left INVALID") && l.contains("n_s")), "{text}");
-    assert_eq!(rows(&mut s, "SELECT indisready FROM pg_index WHERE indexrelid = 'n_s'::regclass"), ["Bool(false)"]);
-    s.query("INSERT INTO n VALUES (4, 'Abc')").unwrap();
+    assert_eq!(rows(&mut s, "SELECT indisready FROM pg_index WHERE indexrelid = 'n_s'::regclass"), ["Bool(true)"]);
+    assert_eq!(s.query("INSERT INTO n VALUES (4, 'Abc')").unwrap_err().code, "23505");
     let e = s.query("REINDEX INDEX n_s").unwrap_err();
     assert_eq!(e.code, "23505", "{e:?}");
-    s.query("DELETE FROM n WHERE id IN (2, 4)").unwrap();
+    s.query("DELETE FROM n WHERE id = 2").unwrap();
     s.query("REINDEX INDEX n_s").unwrap();
     assert_eq!(rows(&mut s, valid), ["Bool(true)"]);
     assert_eq!(s.query("INSERT INTO n VALUES (3, 'Abc')").unwrap_err().code, "23505");
@@ -623,12 +622,81 @@ fn an_index_whose_rebuild_fails_is_left_invalid() {
     assert_eq!(rows(&mut s, invalid), [r#"Text("x_f")"#, r#"Text("z_b_key")"#]);
     let text = String::from_utf8_lossy(&log.lock().unwrap()).to_string();
     assert!(text.lines().any(|l| l.contains("WARN") && l.contains("x_f") && l.contains("division by zero")), "{text}");
-    assert!(text.lines().any(|l| l.contains("WARN") && l.contains("z_b_key") && l.contains("remove the duplicates")), "{text}");
+    assert!(text.lines().any(|l| l.contains("WARN") && l.contains("z_b_key") && l.contains("new duplicates are refused")), "{text}");
     s.query("SET default_transaction_read_only = off").unwrap();
     assert_eq!(s.query("REINDEX INDEX x_f").unwrap_err().code, "22012");
     s.query(&f("0")).unwrap();
     s.query("REINDEX INDEX x_f; DELETE FROM z WHERE b::text = '{a}'; REINDEX INDEX z_b_key").unwrap();
     assert_eq!(rows(&mut s, invalid), [""; 0]);
+}
+
+/// A unique index an upgrade can't make valid lets no duplicate in unseen. One whose rows hold
+/// duplicates under the new keys is kept up beside them, as 18.6 has one before its validation: new
+/// ones are refused, no query and no ON CONFLICT uses it, and REINDEX makes it valid once they are
+/// gone. One that can't be built at all refuses the rows it would have to check, whatever writes
+/// them, after a restart too, until it is rebuilt or dropped; the rest goes on. A plain index refuses nothing.
+#[test]
+fn a_unique_index_an_upgrade_leaves_invalid_lets_no_duplicate_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let f = |d: &str| format!("CREATE OR REPLACE FUNCTION f(a int, b int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RETURN a + 0 / (b - {d}); END $$");
+    {
+        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        s.query(&f("0")).unwrap();
+        s.query(
+            "CREATE TABLE d (id int PRIMARY KEY, j jsonb UNIQUE, n int); INSERT INTO d VALUES (1, '1', 0), (2, '2', 0); \
+             CREATE TABLE c (j jsonb REFERENCES d (j)); INSERT INTO c VALUES ('1'); \
+             CREATE TABLE p (k int PRIMARY KEY); INSERT INTO p VALUES (1), (2); \
+             CREATE TABLE x (id int PRIMARY KEY, a int REFERENCES p ON UPDATE CASCADE, b int, n int); INSERT INTO x VALUES (1, 1, 1, 0), (2, 2, 2, 0); \
+             CREATE UNIQUE INDEX x_f ON x (f(a, b)); \
+             CREATE TABLE y (a int, b int); INSERT INTO y VALUES (1, 1); CREATE INDEX y_f ON y (f(a, b))",
+        )
+        .unwrap();
+        pg_engine::storage::keys::with_legacy_index_keys(|| s.query("INSERT INTO d VALUES (3, '1.0', 0)").unwrap());
+    }
+    engine.downgrade_index_keys_for_test("postgres").unwrap();
+    engine.without_index_upgrade_for_test("postgres", &f("1")).unwrap();
+    engine.shutdown();
+    drop(engine);
+    let mut engine = open(dir.path());
+    let invalid = "SELECT indexrelid::regclass || ' ' || indisready FROM pg_index WHERE NOT indisvalid ORDER BY 1";
+    let left = [r#"Text("d_j_key true")"#, r#"Text("x_f false")"#, r#"Text("y_f false")"#];
+    for round in 0..2 {
+        let mut s = engine.connect(2 + round, "postgres", "postgres", "t").unwrap();
+        assert_eq!(rows(&mut s, invalid), left);
+        for (q, code) in [
+            ("INSERT INTO d VALUES (4, '1.00', 0)", "23505"),
+            ("UPDATE d SET j = '1.000' WHERE id = 2", "23505"),
+            ("INSERT INTO d VALUES (4, '1.00', 0) ON CONFLICT (j) DO NOTHING", "42P10"),
+            ("INSERT INTO d VALUES (4, '1.00', 0) ON CONFLICT ON CONSTRAINT d_j_key DO NOTHING", "42P10"),
+            ("INSERT INTO c VALUES ('7')", "23503"),
+            ("REINDEX INDEX d_j_key", "23505"),
+            ("INSERT INTO x VALUES (3, 1, 5, 0)", "55000"),
+            ("INSERT INTO x SELECT 3, 1, 5, 0", "55000"),
+            ("INSERT INTO x VALUES (3, 1, 5, 0) ON CONFLICT DO NOTHING", "55000"),
+            ("UPDATE x SET b = 7 WHERE id = 1", "55000"),
+            ("UPDATE p SET k = 9 WHERE k = 1", "55000"),
+            ("MERGE INTO x USING (VALUES (9)) v (i) ON id = i WHEN NOT MATCHED THEN INSERT VALUES (i, 1, 5, 0)", "55000"),
+            ("REINDEX INDEX x_f", "22012"),
+        ] {
+            assert_eq!(s.query(q).map(drop).map_err(|e| e.code), Err(code), "{q}");
+        }
+        let e = s.query("INSERT INTO x VALUES (3, 1, 5, 0)").unwrap_err();
+        assert!(e.message.contains("\"x_f\"") && e.detail.as_deref().is_some_and(|d| d.contains("division by zero")) && e.hint.as_deref().is_some_and(|h| h.contains("REINDEX INDEX public.x_f")), "{e:?}");
+        s.query("UPDATE d SET n = n + 1; UPDATE x SET n = n + 1; INSERT INTO c VALUES ('1.0'); INSERT INTO y VALUES (1, 5)").unwrap();
+        assert_eq!(rows(&mut s, "SELECT string_agg(id::text, ' ' ORDER BY id) FROM d WHERE j = '1'"), [r#"Text("1 3")"#]);
+        assert_eq!(rows(&mut s, "SELECT count(*) FROM x"), ["Int8(2)"]);
+        drop(s);
+        engine.shutdown();
+        drop(engine);
+        engine = open(dir.path());
+    }
+    let mut s = engine.connect(9, "postgres", "postgres", "t").unwrap();
+    s.query("DELETE FROM d WHERE id = 3; REINDEX INDEX d_j_key; DELETE FROM x WHERE id = 1; DROP INDEX x_f; INSERT INTO x VALUES (3, 2, 5, 0)").unwrap();
+    s.query(&f("0")).unwrap();
+    s.query("REINDEX INDEX y_f; INSERT INTO d VALUES (5, '5', 0) ON CONFLICT (j) DO NOTHING").unwrap();
+    assert_eq!(rows(&mut s, invalid), [""; 0]);
+    assert_eq!(s.query("INSERT INTO d VALUES (6, '1.0', 0)").unwrap_err().code, "23505");
 }
 
 /// Data directories a build of index key format 4 (e8d5686051) wrote and stopped
