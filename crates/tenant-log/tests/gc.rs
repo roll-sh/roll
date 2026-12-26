@@ -358,17 +358,18 @@ async fn the_book_stays_small_however_many_segments_wait() {
     assert!(book < 1000, "{book} bytes");
 }
 
-/// What is left when one of two lists that have to agree is gone can't say who needs what.
+/// What is left when one of two lists that have to agree is gone can't say who needs what. Nothing goes
+/// that it may concern, and all else does.
 #[tokio::test]
-async fn a_pass_that_finds_something_missing_deletes_nothing_and_says_so() {
+async fn a_pass_that_finds_something_missing_leaves_what_that_concerns_and_says_so() {
     let b = Bucket::new(12, Faults::default());
-    let log = node("n", &b, Duration::ZERO).await;
-    for id in ["kv/a", "kv/busy"] {
+    let (log, other) = (node("n", &b, Duration::ZERO).await, node("m", &b, Duration::ZERO).await);
+    for id in ["kv/a", "kv/busy", "kv/well"] {
         log.create(id, state(0, &[]), Duration::ZERO).await.unwrap();
     }
-    let (a, busy) = (log.open("kv/a").await.unwrap().tenant, log.open("kv/busy").await.unwrap().tenant);
+    let (a, busy, well) = (log.open("kv/a").await.unwrap().tenant, log.open("kv/busy").await.unwrap().tenant, other.open("kv/well").await.unwrap().tenant);
     for s in ["a", "b", "c", "d"] {
-        say(&a, s).await;
+        futures::join!(say(&a, s), say(&well, s));
     }
     let mut last = 0;
     for i in 0..600 {
@@ -378,25 +379,43 @@ async fn a_pass_that_finds_something_missing_deletes_nothing_and_says_so() {
     log.branch("kv/busy", "kv/branch", At::Now, LONG).await.unwrap();
     log.flush().await.unwrap();
     let index = log.objects().list("dblog/idx/").await.unwrap().into_iter().map(|o| o.0).min().unwrap();
-    for (key, said) in [(index, "is gone"), ("dblog/t/kv/busy/b/kv/branch".to_string(), "doesn't know")] {
+    let segments = async |of: &str| log.objects().list("dblog/seg/").await.unwrap().iter().filter(|o| o.0.contains(of)).count();
+    for (key, said, of_a_log) in [(index, "is gone", true), ("dblog/t/kv/busy/b/kv/branch".to_string(), "doesn't know", false), ("dblog/t/kv/branch/manifest.json".to_string(), "unreadable", false)] {
         let was = log.objects().get(&key).await.unwrap().unwrap();
-        log.objects().delete(&key).await.unwrap();
-        // The branch is looked at because it changed.
-        log.set_retention("kv/branch", LONG).await.unwrap();
-        layer(&log, &busy, last).await;
-        log.flush().await.unwrap();
-        let there = count(&log, "dblog/seg/").await + count(&log, "dblog/t/").await;
-        for _ in 0..3 {
-            let e = log.collect_garbage().await.unwrap_err().to_string();
-            assert!(e.contains(said), "{e}");
+        if said == "unreadable" { log.objects().put(&key, bytes("{")).await.unwrap() } else { log.objects().delete(&key).await.unwrap() }
+        // It is looked at because it changed.
+        if said != "unreadable" {
+            log.set_retention("kv/branch", LONG).await.unwrap();
         }
-        assert_eq!(count(&log, "dblog/seg/").await + count(&log, "dblog/t/").await, there);
+        for _ in 0..2 {
+            layer(&log, &busy, last).await;
+        }
+        let old = layer(&other, &well, 4).await;
+        layer(&other, &well, 4).await;
+        log.flush().await.unwrap();
+        other.flush().await.unwrap();
+        let (mine, theirs) = (segments("/n.").await, count(&log, "dblog/t/kv/busy/o/").await);
+        for _ in 0..4 {
+            let held = log.collect_garbage().await.unwrap().held;
+            assert!(held.iter().any(|h| h.contains(said)), "{said}: {held:?}");
+        }
+        if of_a_log {
+            assert_eq!(segments("/n.").await, mine, "the log without its index");
+        } else {
+            assert_eq!(count(&log, "dblog/t/kv/busy/o/").await, theirs, "the branch's parent: {said}");
+        }
+        assert!(!log.objects().exists(&old).await.unwrap(), "a tenant that has nothing to do with it: {said}");
         log.objects().put(&key, was).await.unwrap();
-        log.collect_garbage().await.unwrap();
+        let mut held = Vec::new();
+        for _ in 0..3 {
+            held = log.collect_garbage().await.unwrap().held;
+        }
+        assert_eq!(held, Vec::<String>::new(), "after {said} was put right");
     }
     assert!(log.objects().exists(&shared).await.unwrap(), "the branch needs it");
+    assert_eq!(count(&log, "dblog/t/kv/busy/o/").await, 2, "and its parent has another");
     drop(a);
-    assert_eq!(texts(&mut node("m", &b, Duration::ZERO).await.open("kv/a").await.unwrap()).await, ["a", "b", "c", "d"]);
+    assert_eq!(texts(&mut node("k", &b, Duration::ZERO).await.open("kv/a").await.unwrap()).await, ["a", "b", "c", "d"]);
 }
 
 /// A deleted branch goes with its parent's note of it, and just then another one is made in its name.

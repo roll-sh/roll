@@ -650,12 +650,16 @@ impl Manifest {
     }
 }
 
+/// Whether an object can name others: some of the log's own do.
+pub fn lists(key: &str) -> bool {
+    parse_key(key).is_some_and(|k| k.1 == "h" && (k.2.ends_with(".base") || k.2.ends_with(".index")))
+}
+
 /// The keys an object of the log's own names, by what its key says it is.
-pub async fn keys_in(objects: &Objects, key: &str) -> anyhow::Result<Vec<String>> {
-    let Some((_, "h", name)) = parse_key(key) else { return Ok(Vec::new()) };
-    Ok(match name.rsplit_once('.').map(|k| k.1) {
-        Some("base") => get_json::<State>(objects, key).await?.refs,
-        Some("index") => get_json::<Vec<Piece>>(objects, key).await?.iter().filter_map(Piece::key).cloned().collect(),
+pub fn keys_in(key: &str, raw: &[u8]) -> anyhow::Result<Vec<String>> {
+    Ok(match key.rsplit_once('.').map(|k| k.1) {
+        Some("base") => unpack_json::<State>(raw)?.refs,
+        Some("index") => unpack_json::<Vec<Piece>>(raw)?.iter().filter_map(Piece::key).cloned().collect(),
         _ => Vec::new(),
     })
 }

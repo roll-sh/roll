@@ -75,7 +75,6 @@ struct World {
 
 /// An error is the storage's, or a bug.
 fn expected(what: &str, e: &Error) {
-    assert!(!matches!(e, Error::Stopped(_)), "{what}: {e}");
     if let Error::Storage(e) = e {
         let text = format!("{e:#} {e:?}");
         let fine = ["the network", "took too long", "over and over", "changes faster", "changes too fast", "being collected elsewhere", "is lost"];
@@ -323,7 +322,10 @@ async fn run(seed: u64) -> BTreeMap<&'static str, usize> {
             sleep(Duration::from_secs(45)).await;
             // A dead node's answer never comes.
             match timeout(Duration::from_secs(60), gc.node().log.collect_garbage()).await {
-                Ok(Ok(c)) => *gc.counts.borrow_mut().entry("collected").or_default() += c.gone as usize,
+                Ok(Ok(c)) => {
+                    assert_eq!(c.held, Vec::<String>::new());
+                    *gc.counts.borrow_mut().entry("collected").or_default() += c.gone as usize
+                }
                 Ok(Err(e)) => expected("collect", &e),
                 Err(_) => {}
             }
@@ -431,7 +433,10 @@ async fn run(seed: u64) -> BTreeMap<&'static str, usize> {
     // And nothing is left behind that nobody needs: no segment, no index.
     // A pass says itself when the next one has something to do.
     let mut passes = 0;
-    while let Some(at) = last.log.collect_garbage().await.unwrap().next_ms.filter(|at| *at < virtual_ms() + 1_000_000_000) {
+    loop {
+        let c = last.log.collect_garbage().await.unwrap();
+        assert_eq!(c.held, Vec::<String>::new());
+        let Some(at) = c.next_ms.filter(|at| *at < virtual_ms() + 1_000_000_000) else { break };
         sleep(Duration::from_millis((at - virtual_ms()).max(1000) as u64)).await;
         passes += 1;
         assert!(passes < 60, "it never ends");

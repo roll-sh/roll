@@ -145,10 +145,17 @@
 //! | a list of the log's own (`h/`) | the keys in it | both are judged in one pass, and written down before either goes |
 //! | a note of what isn't needed any more | the segment it's in | that goes only once the note is in the book |
 //!
-//! A pass checks what it comes across of this, before it deletes anything: a segment whose index
-//! is gone, a named log, segment or object that isn't there, one it is about to delete although some
-//! manifest it read names it, a branch its parent doesn't know. Then it **stops with an error and
-//! deletes nothing**, and so does every pass after it until someone has looked.
+//! A pass checks what it comes across of this before it deletes anything: a segment whose index is gone,
+//! a named log, segment or object that isn't there, one it is about to delete although some manifest
+//! it read names it, a branch its parent doesn't know, a manifest it can't read. Then nothing goes
+//! that this may concern, in this pass and every one after it, until someone has looked:
+//! - *of a log* whose index is gone, or in which a tenant is that can't tell what it needs: none of it.
+//!   Other logs say themselves who needs them.
+//! - *of a tenant*: nothing of its own, and nothing of those it was branched from, step by step, since
+//!   a branch needs only what is its own or its ancestors'. Nor of a tenant that has such a branch.
+//!
+//! ([`Collected::held`] says what and why. What an earlier pass has found and written down is deleted at
+//! the start of the next, if that one died before it could.)
 //!
 //! # What it costs while nothing happens
 //!
@@ -202,10 +209,6 @@ pub enum Error {
     /// The moment asked for is older than the history kept, or in the future.
     #[error("{0}")]
     OutOfHistory(String),
-    /// Garbage collection found that two lists don't agree, and deletes nothing until a person has looked
-    /// (docs/databases/garbage.md).
-    #[error("garbage collection stopped: {0}")]
-    Stopped(String),
     #[error(transparent)]
     Storage(#[from] anyhow::Error),
 }
@@ -262,13 +265,16 @@ pub enum At {
 }
 
 /// What a pass of [`Log::collect_garbage`] did.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Collected {
     /// Objects deleted.
     pub gone: u64,
     /// When (Unix ms) the next pass has something to do even if nothing is written until then: a
     /// quarantine is over, or some history. None: never.
     pub next_ms: Option<i64>,
+    /// What it left alone, and will until a person has looked, each with why
+    /// (docs/databases/garbage.md). A hundred at most.
+    pub held: Vec<String>,
 }
 
 /// Requests made to object storage, for metering and the budget's tests.
@@ -504,7 +510,7 @@ impl Log {
     /// writes and when the last pass said, never on a timer over idle tenants. A pass reads what
     /// was noted since the last one, the manifests of tenants that changed or are open, and lists the
     /// segments there are: what sleeps costs nothing.
-    /// [`Error::Stopped`]: it deleted nothing, and none will until someone has looked.
+    /// See [`Collected::held`]: that is something to raise an alarm on.
     pub async fn collect_garbage(&self) -> Result<Collected> {
         gc::collect(self.objects(), self.config().quarantine).await
     }
