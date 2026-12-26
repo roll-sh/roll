@@ -248,6 +248,11 @@ lasts for about 500; from then on 20 a second).
 all. If 2 in 100 uploads take 250 ms, p99 is about 165 ms: a slow one is sent a second time after
 100 ms (277 ms without). Faster storage for the log: [express-log.md](express-log.md).
 
+### Users of roll mysql
+
+[mysql-users.md](mysql-users.md): who logs in and how, where passwords are and are not, who may do
+what, and what each crate does for it.
+
 ## Rules for the code
 
 - Rust edition 2024; dependencies in the root `Cargo.toml`; crypto from `roll-crypto`, TLS providers

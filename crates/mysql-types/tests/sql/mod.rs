@@ -637,11 +637,11 @@ fn number(s: &str, neg: bool) -> Expr {
             return Expr::Const(Arg::constant(Value::Int(n), Type { length, ..Type::new(Kind::BigInt) }), shown);
         }
         if let Ok(n) = text.parse::<u64>() {
-            return Expr::Const(Arg::constant(Value::UInt(n), Type { length, ..Type::int(Kind::BigInt, true) }), shown);
+            return Expr::Const(Arg::constant(Value::UInt(n), Type { length: length - 1, ..Type::int(Kind::BigInt, true) }), shown);
         }
     }
     let d = Decimal::parse(text.as_bytes()).unwrap().0;
-    Expr::Const(Arg::constant(Value::Decimal(d), Type::decimal((d.int_digits() + d.scale() as u32).max(1), d.scale())), shown)
+    Expr::Const(Arg::constant(Value::Decimal(d), Type::decimal(d.int_digits().max(1) + d.scale() as u32, d.scale())), shown)
 }
 
 fn temporal_literal(kind: &str, b: &[u8]) -> Result<Expr> {

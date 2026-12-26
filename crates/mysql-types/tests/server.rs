@@ -1,16 +1,15 @@
 //! Replays what a MySQL 8.4.13 answered to the expressions of `tests/cases` (tools/record.py):
 //! values, types, warnings and errors.
 //!
-//! `known.txt` lists what differs, a line each: `value|type|warning <tab> expression <tab> why`. It
-//! may only shrink: a listed case that is right fails the test too. `ROLL_CASES=write` rewrites it, and
-//! `ROLL_CASES=lengths` prints the column lengths that differ.
+//! `known.txt` lists what differs, a line each: `value|type|length|null|warning <tab> expression <tab> why`. It
+//! may only shrink: a listed case that is right fails the test too. `ROLL_CASES=write` rewrites it.
 
 mod sql;
 
 use mysql_types::agg::{self, Aggregate};
 use mysql_types::env::SqlMode;
 use mysql_types::func::Arg;
-use mysql_types::{Env, Result, Type, Value};
+use mysql_types::{Collation, Env, Result, Type, Value};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
@@ -50,6 +49,10 @@ fn session() -> Env {
 
 /// A case's value, its type, and whether it may be NULL.
 fn run(expr: &str, env: &mut Env) -> Result<(Value, Type, bool)> {
+    if let Some((zone, rest)) = expr.strip_prefix("in ").and_then(|e| e.split_once(": ")) {
+        env.zone = mysql_types::Zone::parse(zone)?;
+        return run(rest, env);
+    }
     if let Some((over, column)) = expr.split_once(" @ ") {
         let (v, t, _) = run(column, env)?;
         env.warnings.clear();
@@ -101,13 +104,30 @@ fn ours(expr: &str) -> Outcome {
     }
 }
 
-/// What of a column definition is compared: the code, UNSIGNED, the collation, the decimals.
-/// Lengths and NOT NULL are counted, not demanded.
-fn same_type(ours: &str, theirs: &str) -> bool {
-    let numbers = |t: &str| t.split(' ').filter_map(|x| x.parse().ok()).collect::<Vec<u32>>();
-    let (a, b) = (numbers(ours), numbers(theirs));
-    // The server calls some texts of numbers, and dates, latin1 (8), which means nothing.
-    a[0] == b[0] && a[1] & 32 == b[1] & 32 && (a[2] == b[2] || b[2] == 8) && a[4] == b[4]
+/// A recorded column definition: code, flags, collation, length, decimals.
+struct Definition([u32; 5]);
+
+impl Definition {
+    fn read(t: &str) -> Definition {
+        let mut n = t.split(' ').map(|x| x.parse().unwrap());
+        Definition(std::array::from_fn(|_| n.next().unwrap()))
+    }
+
+    /// The code, UNSIGNED, the collation and the decimals. The server calls some texts of numbers,
+    /// and dates, latin1 (8), which means nothing.
+    fn same_type(&self, theirs: &Definition) -> bool {
+        let (a, b) = (&self.0, &theirs.0);
+        a[0] == b[0] && a[1] & 32 == b[1] & 32 && (a[2] == b[2] || b[2] == 8) && a[4] == b[4]
+    }
+
+    /// The length in characters, which is what a client makes of it.
+    fn width(&self) -> u32 {
+        self.0[3] / Collation::by_id(self.0[2] as u16).map_or(1, |c| c.charset().max_len())
+    }
+
+    fn not_null(&self) -> bool {
+        self.0[1] & 1 == 1
+    }
 }
 
 /// JSON's conversion warnings name the column, which the engine knows and this test doesn't.
@@ -126,8 +146,7 @@ fn answers_are_the_servers() {
         let mut next = || f.next().unwrap_or("").to_string();
         ((next(), next()), next())
     }).collect();
-    let mode = std::env::var("ROLL_CASES").unwrap_or_default();
-    let (mut total, mut lengths, mut not_null) = (0, 0, 0);
+    let mut total = 0;
     let mut off: Vec<(&str, String, String)> = Vec::new();
     let mut by_file = String::new();
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
@@ -157,29 +176,29 @@ fn answers_are_the_servers() {
             if o.ty.is_empty() {
                 continue;
             }
-            if !same_type(&o.ty, ty) {
+            let (ours, theirs) = (Definition::read(&o.ty), Definition::read(ty));
+            if !ours.same_type(&theirs) {
                 off.push(("type", expr.into(), format!("theirs {ty} ours {}", o.ty)));
-            } else if o.ty.split(' ').nth(3) != ty.split(' ').nth(3) {
-                lengths += 1;
-                if mode == "lengths" {
-                    println!("length: {expr}: theirs {ty} ours {}", o.ty);
-                }
+            } else if ours.width() != theirs.width() {
+                off.push(("length", expr.into(), format!("theirs {ty} ours {}", o.ty)));
             }
-            let null = |t: &str| t.split(' ').nth(1).and_then(|f| f.parse::<u32>().ok()).unwrap_or(0) & 1;
-            not_null += (null(&o.ty) != null(ty)) as usize;
-            // Only a claim of NOT NULL that is wrong can hurt.
-            if null(&o.ty) == 1 && value == "NULL" {
-                off.push(("type", expr.into(), "ours says NOT NULL of a NULL".into()));
+            if ours.not_null() != theirs.not_null() {
+                off.push(("null", expr.into(), format!("theirs {ty} ours {}", o.ty)));
             }
+            assert!(!ours.not_null() || o.value != "NULL", "{expr} is NULL, which it said it can't be");
             if o.warnings != anonymous(warnings) {
                 off.push(("warning", expr.into(), format!("theirs {warnings} ours {}", o.warnings)));
             }
         }
         let count = |k: &str| off[before..].iter().filter(|x| x.0 == k).count();
-        writeln!(by_file, "{:<18} {:>5} cases, off: {:>4} values {:>4} types {:>4} warnings", f.file_name().unwrap().to_string_lossy(), cases.len(), count("value"), count("type"), count("warning")).unwrap();
+        write!(by_file, "{:<18} {:>5} cases, off:", f.file_name().unwrap().to_string_lossy(), cases.len()).unwrap();
+        for k in ["value", "type", "length", "null", "warning"] {
+            write!(by_file, " {:>4} {k}", count(k)).unwrap();
+        }
+        by_file.push('\n');
     }
-    println!("{by_file}{total} cases; besides: {lengths} lengths and {not_null} NOT NULL flags differ");
-    if mode == "write" {
+    println!("{by_file}{total} cases");
+    if std::env::var("ROLL_CASES").is_ok_and(|v| v == "write") {
         let mut s = String::from("# What differs from the server's answers (tests/server.rs): kind, expression, how. It may only shrink.\n");
         for (k, e, how) in &off {
             writeln!(s, "{k}\t{e}\t{how}").unwrap();

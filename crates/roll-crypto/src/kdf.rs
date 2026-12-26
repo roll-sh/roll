@@ -1,24 +1,34 @@
 //! Key derivation: HKDF-SHA256 and PBKDF2-HMAC (RustCrypto's `hkdf` and `pbkdf2` in an ordinary
 //! build, the module's in a FIPS build).
 
+/// HKDF-SHA512 into `out`, at most 16320 bytes.
+pub fn hkdf_sha512(salt: Option<&[u8]>, ikm: &[u8], info: &[u8], out: &mut [u8]) {
+    #[cfg(not(feature = "fips"))]
+    hkdf::Hkdf::<::sha2::Sha512>::new(salt, ikm).expand(info, out).expect("at most 16320 bytes");
+    #[cfg(feature = "fips")]
+    module_hkdf(aws_lc_rs::hkdf::HKDF_SHA512, salt.unwrap_or(&[0; 64]), ikm, info, out);
+}
+
 /// HKDF-SHA256 (RFC 5869) into `out`, at most 8160 bytes; no salt is RFC 5869's (a hash length of
 /// zeros).
 pub fn hkdf_sha256(salt: Option<&[u8]>, ikm: &[u8], info: &[u8], out: &mut [u8]) {
     #[cfg(not(feature = "fips"))]
     hkdf::Hkdf::<::sha2::Sha256>::new(salt, ikm).expand(info, out).expect("at most 8160 bytes");
     #[cfg(feature = "fips")]
-    {
-        use aws_lc_rs::hkdf;
-        struct Len(usize);
-        impl hkdf::KeyType for Len {
-            fn len(&self) -> usize {
-                self.0
-            }
+    module_hkdf(aws_lc_rs::hkdf::HKDF_SHA256, salt.unwrap_or(&[0; 32]), ikm, info, out);
+}
+
+#[cfg(feature = "fips")]
+fn module_hkdf(algorithm: aws_lc_rs::hkdf::Algorithm, salt: &[u8], ikm: &[u8], info: &[u8], out: &mut [u8]) {
+    use aws_lc_rs::hkdf;
+    struct Len(usize);
+    impl hkdf::KeyType for Len {
+        fn len(&self) -> usize {
+            self.0
         }
-        let zeros = [0u8; 32];
-        let info = [info];
-        hkdf::Salt::new(hkdf::HKDF_SHA256, salt.unwrap_or(&zeros)).extract(ikm).expand(&info, Len(out.len())).and_then(|okm| okm.fill(out)).expect("at most 8160 bytes");
     }
+    let info = [info];
+    hkdf::Salt::new(algorithm, salt).extract(ikm).expand(&info, Len(out.len())).and_then(|okm| okm.fill(out)).expect("at most 255 hashes' lengths");
 }
 
 /// The HMAC PBKDF2 runs on.

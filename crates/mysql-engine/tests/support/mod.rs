@@ -3,7 +3,7 @@
 
 use async_trait::async_trait;
 use kv_store::{Store, StoreOptions};
-use mysql_engine::{Access, ClientOptions, Column, Done, Engine, Login, Options, Session, Sink, Work, WorkOptions};
+use mysql_engine::{Access, ClientOptions, Column, Directory, Done, Engine, Login, Options, Session, Sink, Work, WorkOptions};
 use mysql_types::{Result, Value, Zone, value};
 use pg_storage::{Objects, StorageConfig};
 use std::sync::Arc;
@@ -13,6 +13,7 @@ use tenant_log::{Log, LogConfig};
 pub struct Server {
     pub engine: Arc<Engine>,
     pub store: Arc<Store>,
+    directory: Option<Arc<dyn Directory>>,
     pub work: Arc<Work>,
     _dir: Arc<tempfile::TempDir>,
 }
@@ -30,6 +31,17 @@ impl Server {
     }
 
     pub async fn on(options: impl FnOnce(&mut WorkOptions), store: StoreOptions) -> Server {
+        let s = Server::bare(options, store, None).await;
+        s.connect(None).await.run("CREATE DATABASE test").await;
+        s
+    }
+
+    /// With a control plane, and no database in it.
+    pub async fn start_with(directory: Option<Arc<dyn Directory>>) -> Server {
+        Server::bare(|_| {}, StoreOptions::default(), directory).await
+    }
+
+    async fn bare(options: impl FnOnce(&mut WorkOptions), store: StoreOptions, directory: Option<Arc<dyn Directory>>) -> Server {
         let dir = Arc::new(tempfile::tempdir().unwrap());
         let spill = dir.path().join("spill");
         std::fs::create_dir(&spill).unwrap();
@@ -41,18 +53,16 @@ impl Server {
         let log = Log::start("test", objects, LogConfig { min_gap: Duration::ZERO, ..LogConfig::default() }).await.unwrap();
         let store = Store::new(log, store).unwrap();
         store.create(TENANT, Duration::from_secs(3600)).await.unwrap();
-        let engine = Engine::open(Options { store: store.clone(), tenant: TENANT.into(), work: work.clone(), sleepers: None, room: None }).await.unwrap();
-        let s = Server { engine, store, work, _dir: dir };
-        s.connect(None).await.run("CREATE DATABASE test").await;
-        s
+        let engine = Engine::open(Options { store: store.clone(), tenant: TENANT.into(), work: work.clone(), directory: directory.clone(), sleepers: None, room: None }).await.unwrap();
+        Server { engine, store, directory, work, _dir: dir }
     }
 
     /// The database unloaded and loaded again.
     pub async fn restart(self) -> Server {
         self.engine.close().await.unwrap();
         let work = self.work;
-        let engine = Engine::open(Options { store: self.store.clone(), tenant: TENANT.into(), work: work.clone(), sleepers: None, room: None }).await.unwrap();
-        Server { engine, store: self.store, work, _dir: self._dir }
+        let engine = Engine::open(Options { store: self.store.clone(), tenant: TENANT.into(), work: work.clone(), directory: self.directory.clone(), sleepers: None, room: None }).await.unwrap();
+        Server { engine, store: self.store, directory: self.directory, work, _dir: self._dir }
     }
 
     pub async fn connect(&self, database: Option<&str>) -> Client {

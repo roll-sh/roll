@@ -194,7 +194,6 @@ async fn a_forgotten_transaction_of_the_real_engine_lets_its_database_go() {
 
 /// A user who may only read can't keep the others from writing.
 #[tokio::test]
-#[ignore = "FLUSH TABLES WITH READ LOCK asks for no privilege yet"]
 async fn a_reader_cant_stop_every_write() {
     let (_node, _log, addr) = node().await;
     let (mut a, mut r) = (Client::connect(addr, "app.my-1").await, Client::connect(addr, "reader.my-1").await);

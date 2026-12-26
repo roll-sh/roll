@@ -41,7 +41,7 @@ impl Served {
     /// Load a tenant of `store`, whose clients' connections here are `connections`.
     pub async fn open(store: Arc<kv_store::Store>, work: Arc<mysql_engine::Work>, tenant: String, connections: Arc<Connections>) -> anyhow::Result<Served> {
         let server = Arc::new(Others(connections));
-        let options = Options { store, tenant, work, sleepers: Some(server.clone()), room: Some(server) };
+        let options = Options { store, tenant, work, directory: None, sleepers: Some(server.clone()), room: Some(server) };
         Ok(Served(mysql_engine::Engine::open(options).await?))
     }
 }
