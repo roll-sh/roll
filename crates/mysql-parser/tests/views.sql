@@ -3199,3 +3199,60 @@ select x.* , 1 from t x
 select sum(a) as s from t group by b with rollup having s > 1 order by s desc limit 5
 --;
 select a from t where date_add(d, interval 1 day) > now() group by a
+--;
+SELECT INTERVAL 1 DAY + d - INTERVAL 1 DAY COLLATE utf8mb4_bin FROM t
+--;
+SELECT d + INTERVAL 1 DAY ^ 2 FROM t
+--;
+SELECT INTERVAL 1 DAY + d IS TRUE IS TRUE FROM t
+--;
+SELECT INTERVAL 1 HOUR + b REGEXP 'x' NOT IN (1, 2) FROM t
+--;
+SELECT a FROM t WHERE a = 1 AND (b = 2 OR NOT EXISTS (SELECT 1))
+--;
+SELECT if(NOT EXISTS (SELECT 1), 1, 2) FROM t
+--;
+SELECT a FROM t WHERE a = 1 AND EXISTS (SELECT 1) IS NOT TRUE
+--;
+SELECT a FROM t WHERE NOT (a = 1 AND EXISTS (SELECT 1))
+--;
+SELECT a FROM t WHERE (a, b) = (1, 2) AND c
+--;
+SELECT a FROM t WHERE a = 1 AND b IN (SELECT 1)
+--;
+--mode PIPES_AS_CONCAT
+SELECT -1 || 2 FROM t
+--;
+SELECT !a || b FROM t
+--;
+SELECT a || b ^ 2 FROM t
+--;
+SELECT 2 ^ a || b FROM t
+--;
+SELECT a || b || c FROM t
+--;
+SELECT a || b COLLATE utf8mb4_bin FROM t
+--;
+SELECT a || b LIKE 'x' || 'y' FROM t
+--;
+SELECT a * b || c FROM t
+--;
+SELECT BINARY a || b FROM t
+--;
+SELECT a FROM t WHERE a || b OR c
+--;
+--mode HIGH_NOT_PRECEDENCE
+SELECT NOT a BETWEEN 1 AND 2 FROM t
+--;
+SELECT NOT a = b FROM t
+--;
+SELECT NOT a + 1 FROM t
+--;
+SELECT a = NOT b FROM t
+--;
+SELECT NOT a IS NULL FROM t
+--;
+SELECT NOT NOT a FROM t
+--;
+--mode ANSI_QUOTES
+SELECT "a", 'x' "y z" FROM "t"
