@@ -80,6 +80,8 @@ export const PRODUCT_NAMES: Record<string, string> = {
   workspace: "Projects",
   postgres: "Postgres",
   redis: "Redis",
+  sqlite: "SQLite",
+  mysql: "MySQL",
   storage: "Storage",
   streams: "Streams",
   nosql: "NoSQL",

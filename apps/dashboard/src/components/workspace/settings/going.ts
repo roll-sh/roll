@@ -39,7 +39,7 @@ export type Thing = {
 };
 
 /** What uses something goes before what it uses, and what holds the most goes last. */
-const ORDER: ResourceKind[] = ["service", "mcp_upstream", "tasks", "queue", "stream", "repo", "search", "redis", "nosql", "postgres", "bucket"];
+const ORDER: ResourceKind[] = ["service", "mcp_upstream", "tasks", "queue", "stream", "repo", "search", "redis", "sqlite", "nosql", "mysql", "postgres", "bucket"];
 
 /**
  * Whose it is, for something that isn't this project's alone. Being on its canvas proves nothing: only what
@@ -179,6 +179,8 @@ const deletes: Record<Exclude<ResourceKind, "repo">, () => Promise<(ref: string)
   queue: () => import("@/lib/queues-api").then((m) => m.qapi.deleteVhost),
   stream: () => import("@/lib/roll-api").then((m) => m.streams.remove),
   search: () => import("@/lib/search-api").then((m) => m.searchApi.remove),
+  sqlite: () => import("@/lib/sqlite-api").then((m) => m.sqliteApi.remove),
+  mysql: () => import("@/lib/mysql-api").then((m) => m.mysqlApi.remove),
   redis: () => import("@/lib/redis-api").then((m) => m.redisApi.remove),
   nosql: () => import("@/lib/nosql-api").then((m) => m.nosqlApi.remove),
   postgres: () => import("@/lib/roll-api").then((m) => m.api.deleteProject),

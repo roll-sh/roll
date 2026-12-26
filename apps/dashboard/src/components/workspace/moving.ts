@@ -17,7 +17,7 @@ import { few, fewOf } from "./settings/words";
  * Kinds that are at home in a project: its people are the ones who get in. An app is too, but more than that
  * changes when it goes, so it moves in its own settings. The rest go by a name and only their card moves.
  */
-const HOMED: ReadonlySet<ResourceKind> = new Set(["postgres", "redis", "stream", "nosql", "search", "tasks", "mcp_upstream"]);
+const HOMED: ReadonlySet<ResourceKind> = new Set(["postgres", "redis", "sqlite", "mysql", "stream", "nosql", "search", "tasks", "mcp_upstream"]);
 /** A queue host and a bucket are too, once rolld says where: until then only their card moves (docs/members.md, "Opening queues"). */
 const hasHome = (kind: ResourceKind, home: PlacedResource["home"]) => HOMED.has(kind) || ((kind === "queue" || kind === "bucket") && home !== undefined);
 

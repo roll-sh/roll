@@ -64,6 +64,8 @@ import { Route as DashboardBotsInboxRouteImport } from './routes/dashboard/bots/
 import { Route as DashboardBotsNewRouteImport } from './routes/dashboard/bots/new'
 import { Route as DashboardBotsSettingsRouteImport } from './routes/dashboard/bots/settings'
 import { Route as DashboardCodeIndexRouteImport } from './routes/dashboard/code/index'
+import { Route as DashboardMysqlIndexRouteImport } from './routes/dashboard/mysql/index'
+import { Route as DashboardMysqlIdRouteImport } from './routes/dashboard/mysql/$id'
 import { Route as DashboardNosqlIndexRouteImport } from './routes/dashboard/nosql/index'
 import { Route as DashboardNosqlIdRouteImport } from './routes/dashboard/nosql/$id'
 import { Route as DashboardOrgsNewRouteImport } from './routes/dashboard/orgs/new'
@@ -77,6 +79,8 @@ import { Route as DashboardRedisIdRouteImport } from './routes/dashboard/redis/$
 import { Route as DashboardSearchIndexRouteImport } from './routes/dashboard/search/index'
 import { Route as DashboardSearchIdRouteImport } from './routes/dashboard/search/$id'
 import { Route as DashboardSettingsPageRouteImport } from './routes/dashboard/settings/$page'
+import { Route as DashboardSqliteIndexRouteImport } from './routes/dashboard/sqlite/index'
+import { Route as DashboardSqliteIdRouteImport } from './routes/dashboard/sqlite/$id'
 import { Route as DashboardStorageIndexRouteImport } from './routes/dashboard/storage/index'
 import { Route as DashboardStorageBucketRouteImport } from './routes/dashboard/storage/$bucket'
 import { Route as PackagesOwnerSplatRouteImport } from './routes/packages/$owner/$'
@@ -397,6 +401,16 @@ const DashboardCodeIndexRoute = DashboardCodeIndexRouteImport.update({
   path: '/dashboard/code/',
   getParentRoute: () => rootRouteImport,
 } as any)
+const DashboardMysqlIndexRoute = DashboardMysqlIndexRouteImport.update({
+  id: '/dashboard/mysql/',
+  path: '/dashboard/mysql/',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const DashboardMysqlIdRoute = DashboardMysqlIdRouteImport.update({
+  id: '/dashboard/mysql/$id',
+  path: '/dashboard/mysql/$id',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const DashboardNosqlIndexRoute = DashboardNosqlIndexRouteImport.update({
   id: '/dashboard/nosql/',
   path: '/dashboard/nosql/',
@@ -460,6 +474,16 @@ const DashboardSearchIdRoute = DashboardSearchIdRouteImport.update({
 const DashboardSettingsPageRoute = DashboardSettingsPageRouteImport.update({
   id: '/dashboard/settings/$page',
   path: '/dashboard/settings/$page',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const DashboardSqliteIndexRoute = DashboardSqliteIndexRouteImport.update({
+  id: '/dashboard/sqlite/',
+  path: '/dashboard/sqlite/',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const DashboardSqliteIdRoute = DashboardSqliteIdRouteImport.update({
+  id: '/dashboard/sqlite/$id',
+  path: '/dashboard/sqlite/$id',
   getParentRoute: () => rootRouteImport,
 } as any)
 const DashboardStorageIndexRoute = DashboardStorageIndexRouteImport.update({
@@ -742,6 +766,7 @@ export interface FileRoutesByFullPath {
   '/dashboard/bots/inbox': typeof DashboardBotsInboxRoute
   '/dashboard/bots/new': typeof DashboardBotsNewRoute
   '/dashboard/bots/settings': typeof DashboardBotsSettingsRoute
+  '/dashboard/mysql/$id': typeof DashboardMysqlIdRoute
   '/dashboard/nosql/$id': typeof DashboardNosqlIdRoute
   '/dashboard/orgs/new': typeof DashboardOrgsNewRoute
   '/dashboard/previews/note': typeof DashboardPreviewsNoteRoute
@@ -750,6 +775,7 @@ export interface FileRoutesByFullPath {
   '/dashboard/redis/$id': typeof DashboardRedisIdRoute
   '/dashboard/search/$id': typeof DashboardSearchIdRoute
   '/dashboard/settings/$page': typeof DashboardSettingsPageRoute
+  '/dashboard/sqlite/$id': typeof DashboardSqliteIdRoute
   '/dashboard/storage/$bucket': typeof DashboardStorageBucketRoute
   '/packages/$owner/$': typeof PackagesOwnerSplatRoute
   '/$owner/$repo/': typeof OwnerRepoIndexRoute
@@ -757,11 +783,13 @@ export interface FileRoutesByFullPath {
   '/dashboard/access/': typeof DashboardAccessIndexRoute
   '/dashboard/apps/': typeof DashboardAppsIndexRoute
   '/dashboard/code/': typeof DashboardCodeIndexRoute
+  '/dashboard/mysql/': typeof DashboardMysqlIndexRoute
   '/dashboard/nosql/': typeof DashboardNosqlIndexRoute
   '/dashboard/previews/': typeof DashboardPreviewsIndexRoute
   '/dashboard/queues/': typeof DashboardQueuesIndexRoute
   '/dashboard/redis/': typeof DashboardRedisIndexRoute
   '/dashboard/search/': typeof DashboardSearchIndexRoute
+  '/dashboard/sqlite/': typeof DashboardSqliteIndexRoute
   '/dashboard/storage/': typeof DashboardStorageIndexRoute
   '/$owner/$repo/changes/$number': typeof OwnerRepoChangesNumberRouteWithChildren
   '/$owner/$repo/changeset/$id': typeof OwnerRepoChangesetIdRoute
@@ -853,6 +881,7 @@ export interface FileRoutesByTo {
   '/dashboard/bots/inbox': typeof DashboardBotsInboxRoute
   '/dashboard/bots/new': typeof DashboardBotsNewRoute
   '/dashboard/bots/settings': typeof DashboardBotsSettingsRoute
+  '/dashboard/mysql/$id': typeof DashboardMysqlIdRoute
   '/dashboard/nosql/$id': typeof DashboardNosqlIdRoute
   '/dashboard/orgs/new': typeof DashboardOrgsNewRoute
   '/dashboard/previews/note': typeof DashboardPreviewsNoteRoute
@@ -861,6 +890,7 @@ export interface FileRoutesByTo {
   '/dashboard/redis/$id': typeof DashboardRedisIdRoute
   '/dashboard/search/$id': typeof DashboardSearchIdRoute
   '/dashboard/settings/$page': typeof DashboardSettingsPageRoute
+  '/dashboard/sqlite/$id': typeof DashboardSqliteIdRoute
   '/dashboard/storage/$bucket': typeof DashboardStorageBucketRoute
   '/packages/$owner/$': typeof PackagesOwnerSplatRoute
   '/$owner/$repo': typeof OwnerRepoIndexRoute
@@ -868,11 +898,13 @@ export interface FileRoutesByTo {
   '/dashboard/access': typeof DashboardAccessIndexRoute
   '/dashboard/apps': typeof DashboardAppsIndexRoute
   '/dashboard/code': typeof DashboardCodeIndexRoute
+  '/dashboard/mysql': typeof DashboardMysqlIndexRoute
   '/dashboard/nosql': typeof DashboardNosqlIndexRoute
   '/dashboard/previews': typeof DashboardPreviewsIndexRoute
   '/dashboard/queues': typeof DashboardQueuesIndexRoute
   '/dashboard/redis': typeof DashboardRedisIndexRoute
   '/dashboard/search': typeof DashboardSearchIndexRoute
+  '/dashboard/sqlite': typeof DashboardSqliteIndexRoute
   '/dashboard/storage': typeof DashboardStorageIndexRoute
   '/$owner/$repo/changes/$number': typeof OwnerRepoChangesNumberRouteWithChildren
   '/$owner/$repo/changeset/$id': typeof OwnerRepoChangesetIdRoute
@@ -966,6 +998,7 @@ export interface FileRoutesById {
   '/dashboard/bots/inbox': typeof DashboardBotsInboxRoute
   '/dashboard/bots/new': typeof DashboardBotsNewRoute
   '/dashboard/bots/settings': typeof DashboardBotsSettingsRoute
+  '/dashboard/mysql/$id': typeof DashboardMysqlIdRoute
   '/dashboard/nosql/$id': typeof DashboardNosqlIdRoute
   '/dashboard/orgs/new': typeof DashboardOrgsNewRoute
   '/dashboard/previews/note': typeof DashboardPreviewsNoteRoute
@@ -974,6 +1007,7 @@ export interface FileRoutesById {
   '/dashboard/redis/$id': typeof DashboardRedisIdRoute
   '/dashboard/search/$id': typeof DashboardSearchIdRoute
   '/dashboard/settings/$page': typeof DashboardSettingsPageRoute
+  '/dashboard/sqlite/$id': typeof DashboardSqliteIdRoute
   '/dashboard/storage/$bucket': typeof DashboardStorageBucketRoute
   '/packages/$owner/$': typeof PackagesOwnerSplatRoute
   '/$owner/$repo/': typeof OwnerRepoIndexRoute
@@ -981,11 +1015,13 @@ export interface FileRoutesById {
   '/dashboard/access/': typeof DashboardAccessIndexRoute
   '/dashboard/apps/': typeof DashboardAppsIndexRoute
   '/dashboard/code/': typeof DashboardCodeIndexRoute
+  '/dashboard/mysql/': typeof DashboardMysqlIndexRoute
   '/dashboard/nosql/': typeof DashboardNosqlIndexRoute
   '/dashboard/previews/': typeof DashboardPreviewsIndexRoute
   '/dashboard/queues/': typeof DashboardQueuesIndexRoute
   '/dashboard/redis/': typeof DashboardRedisIndexRoute
   '/dashboard/search/': typeof DashboardSearchIndexRoute
+  '/dashboard/sqlite/': typeof DashboardSqliteIndexRoute
   '/dashboard/storage/': typeof DashboardStorageIndexRoute
   '/$owner/$repo/changes/$number': typeof OwnerRepoChangesNumberRouteWithChildren
   '/$owner/$repo/changeset/$id': typeof OwnerRepoChangesetIdRoute
@@ -1080,6 +1116,7 @@ export interface FileRouteTypes {
     | '/dashboard/bots/inbox'
     | '/dashboard/bots/new'
     | '/dashboard/bots/settings'
+    | '/dashboard/mysql/$id'
     | '/dashboard/nosql/$id'
     | '/dashboard/orgs/new'
     | '/dashboard/previews/note'
@@ -1088,6 +1125,7 @@ export interface FileRouteTypes {
     | '/dashboard/redis/$id'
     | '/dashboard/search/$id'
     | '/dashboard/settings/$page'
+    | '/dashboard/sqlite/$id'
     | '/dashboard/storage/$bucket'
     | '/packages/$owner/$'
     | '/$owner/$repo/'
@@ -1095,11 +1133,13 @@ export interface FileRouteTypes {
     | '/dashboard/access/'
     | '/dashboard/apps/'
     | '/dashboard/code/'
+    | '/dashboard/mysql/'
     | '/dashboard/nosql/'
     | '/dashboard/previews/'
     | '/dashboard/queues/'
     | '/dashboard/redis/'
     | '/dashboard/search/'
+    | '/dashboard/sqlite/'
     | '/dashboard/storage/'
     | '/$owner/$repo/changes/$number'
     | '/$owner/$repo/changeset/$id'
@@ -1191,6 +1231,7 @@ export interface FileRouteTypes {
     | '/dashboard/bots/inbox'
     | '/dashboard/bots/new'
     | '/dashboard/bots/settings'
+    | '/dashboard/mysql/$id'
     | '/dashboard/nosql/$id'
     | '/dashboard/orgs/new'
     | '/dashboard/previews/note'
@@ -1199,6 +1240,7 @@ export interface FileRouteTypes {
     | '/dashboard/redis/$id'
     | '/dashboard/search/$id'
     | '/dashboard/settings/$page'
+    | '/dashboard/sqlite/$id'
     | '/dashboard/storage/$bucket'
     | '/packages/$owner/$'
     | '/$owner/$repo'
@@ -1206,11 +1248,13 @@ export interface FileRouteTypes {
     | '/dashboard/access'
     | '/dashboard/apps'
     | '/dashboard/code'
+    | '/dashboard/mysql'
     | '/dashboard/nosql'
     | '/dashboard/previews'
     | '/dashboard/queues'
     | '/dashboard/redis'
     | '/dashboard/search'
+    | '/dashboard/sqlite'
     | '/dashboard/storage'
     | '/$owner/$repo/changes/$number'
     | '/$owner/$repo/changeset/$id'
@@ -1303,6 +1347,7 @@ export interface FileRouteTypes {
     | '/dashboard/bots/inbox'
     | '/dashboard/bots/new'
     | '/dashboard/bots/settings'
+    | '/dashboard/mysql/$id'
     | '/dashboard/nosql/$id'
     | '/dashboard/orgs/new'
     | '/dashboard/previews/note'
@@ -1311,6 +1356,7 @@ export interface FileRouteTypes {
     | '/dashboard/redis/$id'
     | '/dashboard/search/$id'
     | '/dashboard/settings/$page'
+    | '/dashboard/sqlite/$id'
     | '/dashboard/storage/$bucket'
     | '/packages/$owner/$'
     | '/$owner/$repo/'
@@ -1318,11 +1364,13 @@ export interface FileRouteTypes {
     | '/dashboard/access/'
     | '/dashboard/apps/'
     | '/dashboard/code/'
+    | '/dashboard/mysql/'
     | '/dashboard/nosql/'
     | '/dashboard/previews/'
     | '/dashboard/queues/'
     | '/dashboard/redis/'
     | '/dashboard/search/'
+    | '/dashboard/sqlite/'
     | '/dashboard/storage/'
     | '/$owner/$repo/changes/$number'
     | '/$owner/$repo/changeset/$id'
@@ -1408,6 +1456,7 @@ export interface RootRouteChildren {
   DashboardBotsInboxRoute: typeof DashboardBotsInboxRoute
   DashboardBotsNewRoute: typeof DashboardBotsNewRoute
   DashboardBotsSettingsRoute: typeof DashboardBotsSettingsRoute
+  DashboardMysqlIdRoute: typeof DashboardMysqlIdRoute
   DashboardNosqlIdRoute: typeof DashboardNosqlIdRoute
   DashboardOrgsNewRoute: typeof DashboardOrgsNewRoute
   DashboardPreviewsNoteRoute: typeof DashboardPreviewsNoteRoute
@@ -1416,17 +1465,20 @@ export interface RootRouteChildren {
   DashboardRedisIdRoute: typeof DashboardRedisIdRoute
   DashboardSearchIdRoute: typeof DashboardSearchIdRoute
   DashboardSettingsPageRoute: typeof DashboardSettingsPageRoute
+  DashboardSqliteIdRoute: typeof DashboardSqliteIdRoute
   DashboardStorageBucketRoute: typeof DashboardStorageBucketRoute
   PackagesOwnerSplatRoute: typeof PackagesOwnerSplatRoute
   OwnerAtChar123handleChar125IndexRoute: typeof OwnerAtChar123handleChar125IndexRoute
   DashboardAccessIndexRoute: typeof DashboardAccessIndexRoute
   DashboardAppsIndexRoute: typeof DashboardAppsIndexRoute
   DashboardCodeIndexRoute: typeof DashboardCodeIndexRoute
+  DashboardMysqlIndexRoute: typeof DashboardMysqlIndexRoute
   DashboardNosqlIndexRoute: typeof DashboardNosqlIndexRoute
   DashboardPreviewsIndexRoute: typeof DashboardPreviewsIndexRoute
   DashboardQueuesIndexRoute: typeof DashboardQueuesIndexRoute
   DashboardRedisIndexRoute: typeof DashboardRedisIndexRoute
   DashboardSearchIndexRoute: typeof DashboardSearchIndexRoute
+  DashboardSqliteIndexRoute: typeof DashboardSqliteIndexRoute
   DashboardStorageIndexRoute: typeof DashboardStorageIndexRoute
   AgentsSIdOpengraphImageRoute: typeof AgentsSIdOpengraphImageRoute
   DashboardAccessTokensIdRoute: typeof DashboardAccessTokensIdRoute
@@ -1834,6 +1886,20 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof DashboardCodeIndexRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/dashboard/mysql/': {
+      id: '/dashboard/mysql/'
+      path: '/dashboard/mysql'
+      fullPath: '/dashboard/mysql/'
+      preLoaderRoute: typeof DashboardMysqlIndexRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/dashboard/mysql/$id': {
+      id: '/dashboard/mysql/$id'
+      path: '/dashboard/mysql/$id'
+      fullPath: '/dashboard/mysql/$id'
+      preLoaderRoute: typeof DashboardMysqlIdRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/dashboard/nosql/': {
       id: '/dashboard/nosql/'
       path: '/dashboard/nosql'
@@ -1923,6 +1989,20 @@ declare module '@tanstack/react-router' {
       path: '/dashboard/settings/$page'
       fullPath: '/dashboard/settings/$page'
       preLoaderRoute: typeof DashboardSettingsPageRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/dashboard/sqlite/': {
+      id: '/dashboard/sqlite/'
+      path: '/dashboard/sqlite'
+      fullPath: '/dashboard/sqlite/'
+      preLoaderRoute: typeof DashboardSqliteIndexRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/dashboard/sqlite/$id': {
+      id: '/dashboard/sqlite/$id'
+      path: '/dashboard/sqlite/$id'
+      fullPath: '/dashboard/sqlite/$id'
+      preLoaderRoute: typeof DashboardSqliteIdRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/dashboard/storage/': {
@@ -2369,6 +2449,7 @@ const rootRouteChildren: RootRouteChildren = {
   DashboardBotsInboxRoute: DashboardBotsInboxRoute,
   DashboardBotsNewRoute: DashboardBotsNewRoute,
   DashboardBotsSettingsRoute: DashboardBotsSettingsRoute,
+  DashboardMysqlIdRoute: DashboardMysqlIdRoute,
   DashboardNosqlIdRoute: DashboardNosqlIdRoute,
   DashboardOrgsNewRoute: DashboardOrgsNewRoute,
   DashboardPreviewsNoteRoute: DashboardPreviewsNoteRoute,
@@ -2377,17 +2458,20 @@ const rootRouteChildren: RootRouteChildren = {
   DashboardRedisIdRoute: DashboardRedisIdRoute,
   DashboardSearchIdRoute: DashboardSearchIdRoute,
   DashboardSettingsPageRoute: DashboardSettingsPageRoute,
+  DashboardSqliteIdRoute: DashboardSqliteIdRoute,
   DashboardStorageBucketRoute: DashboardStorageBucketRoute,
   PackagesOwnerSplatRoute: PackagesOwnerSplatRoute,
   OwnerAtChar123handleChar125IndexRoute: OwnerAtChar123handleChar125IndexRoute,
   DashboardAccessIndexRoute: DashboardAccessIndexRoute,
   DashboardAppsIndexRoute: DashboardAppsIndexRoute,
   DashboardCodeIndexRoute: DashboardCodeIndexRoute,
+  DashboardMysqlIndexRoute: DashboardMysqlIndexRoute,
   DashboardNosqlIndexRoute: DashboardNosqlIndexRoute,
   DashboardPreviewsIndexRoute: DashboardPreviewsIndexRoute,
   DashboardQueuesIndexRoute: DashboardQueuesIndexRoute,
   DashboardRedisIndexRoute: DashboardRedisIndexRoute,
   DashboardSearchIndexRoute: DashboardSearchIndexRoute,
+  DashboardSqliteIndexRoute: DashboardSqliteIndexRoute,
   DashboardStorageIndexRoute: DashboardStorageIndexRoute,
   AgentsSIdOpengraphImageRoute: AgentsSIdOpengraphImageRoute,
   DashboardAccessTokensIdRoute: DashboardAccessTokensIdRoute,

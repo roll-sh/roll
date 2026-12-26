@@ -1,0 +1,524 @@
+ok 0
+ok 0
+ok 0
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '' at line 1"
+ok 0
+1146 42S02 "Table 'ask_manual.u' doesn't exist"
+1049 42000 "Unknown database 'd'"
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+1146 42S02 "Table 'ask_manual.u' doesn't exist"
+ok 0
+ok 0
+ok 0
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near ')' at line 1"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near ')' at line 1"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near ')' at line 1"
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+1067 42000 "Invalid default value for 'd'"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '+ 1)' at line 1"
+ok 0
+ok 0
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'NOW)' at line 1"
+ok 0
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'CURRENT_DATE)' at line 1"
+ok 0
+1294 HY000 "Invalid ON UPDATE clause for 'a' column"
+ok 0
+1221 HY000 "Incorrect usage of DEFAULT and generated column"
+ok 0
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'AS (a))' at line 1"
+ok 0
+ok 0
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '))' at line 1"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'PRECISION)' at line 1"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near ')' at line 1"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near ')' at line 1"
+ok 0
+ok 0
+1064 42000 "Multiple COLLATE clauses near 'COLLATE latin1_general_ci)' at line 1"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'CHARACTER SET utf8mb4)' at line 1"
+ok 0
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(10))' at line 1"
+ok 0
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '))' at line 1"
+ok 0
+1818 HY000 "Invalid display width. Use YEAR instead."
+ok 0
+ok 0
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(3))' at line 1"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'UNKNOWN_TYPE)' at line 1"
+ok 0
+ok 0
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'KEY (a))' at line 1"
+ok 0
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '+ 1))' at line 1"
+ok 0
+ok 0
+ok 0
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'DELETE CASCADE)' at line 1"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'NOT NULL)' at line 1"
+ok 0
+ok 0
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'a > 0)' at line 1"
+ok 0
+ok 0
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '' at line 1"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'ENGINE=InnoDB' at line 1"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'TYPE=InnoDB' at line 1"
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+1492 HY000 "For RANGE partitions each partition must be defined"
+ok 0
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'RANGE (a)' at line 1"
+ok 0
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'WITH PARSER p VISIBLE LOCK = DEFAULT ALGORITHM = DEFAULT' at line 1"
+ok 0
+ok 0
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'KEY i ON t (a)' at line 1"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'ON t (a)' at line 1"
+ok 0
+ok 0
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'PRIMARY ON t' at line 1"
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'NOW()' at line 1"
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'FORCE' at line 1"
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+1800 HY000 "Unknown ALGORITHM 'FAST'"
+1801 HY000 "Unknown LOCK type 'HARD'"
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'ADD a INT' at line 1"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '' at line 1"
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'a TO b' at line 1"
+ok 0
+ok 0
+ok 0
+1146 42S02 "Table 'ask_manual.t' doesn't exist"
+1350 HY000 "View's SELECT contains a 'INTO' clause"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'ALGORITHM = MERGE VIEW v AS SELECT 1' at line 1"
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'OR REPLACE VIEW v AS SELECT 1' at line 1"
+ok 0
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'PROCEDURE ANALYSE()' at line 1"
+1146 42S02 "Table 'ask_manual.t' doesn't exist"
+ok 0
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1, 2)' at line 1"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(2)' at line 1"
+ok 0
+ok 0
+ok 0
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'UNION SELECT 3' at line 1"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'UNION SELECT 2' at line 1"
+3954 HY000 "Misplaced INTO clause, INTO is not allowed inside subqueries, and must be placed at end of UNION clauses."
+ok 0
+1066 42000 "Not unique table/alias: 'a'"
+1146 42S02 "Table 'ask_manual.t' doesn't exist"
+1146 42S02 "Table 'ask_manual.t' doesn't exist"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'INSERT INTO t SELECT 1' at line 1"
+1146 42S02 "Table 'ask_manual.t' doesn't exist"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '' at line 1"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'SELECT 1 SELECT 1' at line 1"
+ok 0
+1146 42S02 "Table 'ask_manual.t' doesn't exist"
+1146 42S02 "Table 'ask_manual.t' doesn't exist"
+1049 42000 "Unknown database 'd'"
+1146 42S02 "Table 'ask_manual.t' doesn't exist"
+1146 42S02 "Table 'ask_manual.t' doesn't exist"
+1146 42S02 "Table 'ask_manual.t' doesn't exist"
+1146 42S02 "Table 'ask_manual.t' doesn't exist"
+1146 42S02 "Table 'ask_manual.t' doesn't exist"
+1146 42S02 "Table 'ask_manual.t' doesn't exist"
+1146 42S02 "Table 'ask_manual.t' doesn't exist"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'KEY UPDATE a = b' at line 1"
+1146 42S02 "Table 'ask_manual.t' doesn't exist"
+1146 42S02 "Table 'ask_manual.t' doesn't exist"
+1146 42S02 "Table 'ask_manual.t' doesn't exist"
+1146 42S02 "Table 'ask_manual.t' doesn't exist"
+1146 42S02 "Table 'ask_manual.t' doesn't exist"
+1146 42S02 "Table 'ask_manual.t' doesn't exist"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '' at line 1"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '' at line 1"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near ')' at line 1"
+1146 42S02 "Table 'ask_manual.t' doesn't exist"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'DEFAULT VALUES' at line 1"
+1146 42S02 "Table 'ask_manual.t' doesn't exist"
+1146 42S02 "Table 'ask_manual.t' doesn't exist"
+1146 42S02 "Table 'ask_manual.t' doesn't exist"
+1146 42S02 "Table 'ask_manual.t' doesn't exist"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'HIGH_PRIORITY t SET a = 1' at line 1"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'ON DUPLICATE KEY UPDATE a = 1' at line 1"
+1146 42S02 "Table 'ask_manual.t' doesn't exist"
+1049 42000 "Unknown database 'd'"
+1146 42S02 "Table 'ask_manual.t' doesn't exist"
+1146 42S02 "Table 'ask_manual.t' doesn't exist"
+1146 42S02 "Table 'ask_manual.t' doesn't exist"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near ', 2' at line 1"
+1146 42S02 "Table 'ask_manual.t' doesn't exist"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '' at line 1"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '' at line 1"
+1288 HY000 "The target table x of the UPDATE is not updatable"
+1146 42S02 "Table 'ask_manual.t' doesn't exist"
+1146 42S02 "Table 'ask_manual.t' doesn't exist"
+1146 42S02 "Table 'ask_manual.t' doesn't exist"
+1146 42S02 "Table 'ask_manual.t' doesn't exist"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'x' at line 1"
+1146 42S02 "Table 'ask_manual.t' doesn't exist"
+1109 42S02 "Unknown table 'u' in MULTI DELETE"
+1146 42S02 "Table 'ask_manual.t' doesn't exist"
+1146 42S02 "Table 'ask_manual.t' doesn't exist"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'LIMIT 1' at line 1"
+1146 42S02 "Table 'ask_manual.t' doesn't exist"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '' at line 1"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '' at line 1"
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'TABLE t' at line 1"
+ok 0
+1305 42000 "PROCEDURE ask_manual.p does not exist"
+1305 42000 "PROCEDURE d.p does not exist"
+1305 42000 "PROCEDURE ask_manual.p does not exist"
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '' at line 1"
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'PASSWORD 'x'' at line 1"
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'event' at line 1"
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+1064 42000 "Illegal authorization identifier near 'SELECT TO a' at line 1"
+ok 0
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'IDENTIFIED BY 'x'' at line 1"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 't TO a' at line 1"
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'FROM a' at line 1"
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '' at line 1"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '' at line 1"
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'TRANSACTION' at line 1"
+ok 0
+ok 0
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'RELEASE' at line 1"
+ok 0
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'a' at line 1"
+ok 0
+ok 0
+ok 0
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'READ WRITE' at line 1"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '' at line 1"
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '' at line 1"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'LOW_PRIORITY WRITE' at line 1"
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '' at line 1"
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+ok 0
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '' at line 1"
+1193 HY000 "Unknown system variable 'a'"
+1193 HY000 "Unknown system variable 'x'"
+1193 HY000 "Unknown system variable 'a.b'"
+ok 0
+1193 HY000 "Unknown system variable 'x'"
+ok 0
+ok 0
+1193 HY000 "Unknown system variable 'a'"
+ok 0
+ok 0
+ok 0
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'COLLATE x' at line 1"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '' at line 1"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '= 'x'' at line 1"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '' at line 1"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '' at line 1"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '= 1' at line 1"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '= 1' at line 1"
+ok 0
+1193 HY000 "Unknown system variable 'a'"
+1193 HY000 "Unknown system variable 'a'"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '.c = 1' at line 1"
+ok 0
+ok 0
+ok 0
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '' at line 1"
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'a' at line 1"
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '1' at line 1"
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'EXTENDED TABLES' at line 1"
+ok 0
+ok 0
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'LIKE 'x'' at line 1"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'INDEX FROM t' at line 1"
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'PROCESSLIST' at line 1"
+ok 0
+ok 0
+ok 0
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '1) ERRORS' at line 1"
+ok 0
+ok 0
+ok 0
+ok 0
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'MASTER STATUS' at line 1"
+ok 0
+ok 0
+ok 0
+ok 0
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'SLAVE STATUS' at line 1"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '' at line 1"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'NONSENSE' at line 1"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 't' at line 1"
+ok 0
+ok 0
+ok 0
+ok 0
+1146 42S02 "Table 'ask_manual.t' doesn't exist"
+1146 42S02 "Table 'ask_manual.t' doesn't exist"
+1791 HY000 "Unknown EXPLAIN format name: 'YAML'"
+ok 0
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1049 42000 "Unknown database 'd'"
+ok 0
+ok 0
+1146 42S02 "Table 'ask_manual.t' doesn't exist"
+1146 42S02 "Table 'ask_manual.t' doesn't exist"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'CREATE TABLE t (a INT)' at line 1"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'SELECT 1' at line 1"
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+ok 0
+ok 0
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'QUICK' at line 1"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 't' at line 1"
+ok 0
+ok 0
+ok 0
+1064 42000 "No tables used near 'FOR EXPORT' at line 1"
+ok 0
+ok 0
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'HOSTS' at line 1"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'TABLES' at line 1"
+ok 0
+ok 0
+ok 0
+ok 0
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+ok 0
+ok 0
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+ok 0
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+ok 0
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1407 42000 "Bad SQLSTATE: '00000'"
+1407 42000 "Bad SQLSTATE: 'x'"
+1641 42000 "Duplicate condition information item 'MESSAGE_TEXT'"
+1319 42000 "Undefined CONDITION: x"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '' at line 1"
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'MESSAGE_TEXT' at line 1"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '' at line 1"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'FROM t' at line 1"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '' at line 1"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'SELEC 1' at line 1"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '1' at line 1"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'FROM t' at line 1"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '= 2' at line 4"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'y 'ééééééééééééééééééééééééééééééééééééééÃ' at line 1"
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1065 42000 "Query was empty"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'foo' at line 1"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '123' at line 1"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near ''x'' at line 1"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near ')' at line 1"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '' at line 1"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'x' at line 1"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'TABLE t (a INT)' at line 1"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'x' at line 1"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'x' at line 1"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '' at line 1"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'b' at line 1"
