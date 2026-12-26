@@ -3,9 +3,11 @@
 use bytes::{Bytes, BytesMut};
 use mysql_proto::compress::{self, Algorithm};
 use mysql_proto::{Error, Packets, Writer};
+use crate::peers::Share;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::sync::Mutex;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 /// A byte stream to a client: a socket, TLS over one, a splice from another node.
@@ -25,16 +27,20 @@ pub(crate) enum Broken {
     /// The client left, or went quiet in the middle of a packet.
     Gone,
     Protocol(Error),
+    /// The connections of its database hold too much already.
+    Full,
 }
 
 pub(crate) struct Input {
     r: ReadHalf<Io>,
-    /// Compressed frames that aren't whole yet.
+    /// Compressed frames nobody has unpacked: that happens one at a time, when a command is wanted.
     pub raw: BytesMut,
     pub plain: BytesMut,
     pub packets: Packets,
     pub frames: u8,
     pub compression: Option<Algorithm>,
+    /// What all of it takes of the database's memory; nothing before a login.
+    pub share: Option<Share>,
 }
 
 impl Input {
@@ -53,17 +59,24 @@ impl Input {
             into.reserve(READ);
             self.r.read_buf(into).await
         };
-        if n.map_err(|_| Broken::Gone)? == 0 {
-            return Ok(false);
-        }
-        if let Some(algorithm) = self.compression {
-            compress::decode(algorithm, &mut self.frames, &mut self.raw, &mut self.plain).map_err(Broken::Protocol)?;
-        }
-        Ok(true)
+        self.count(0)?;
+        Ok(n.map_err(|_| Broken::Gone)? > 0)
     }
 
-    /// The next payload, of at most `max` bytes; the client may pause for `patience` within it.
-    pub async fn recv(&mut self, max: usize, patience: Duration) -> Result<Bytes, Broken> {
+    /// Count the buffers and `more`, unless they are small: every connection may have small ones.
+    fn count(&mut self, more: usize) -> Result<(), Broken> {
+        let n = self.raw.capacity() + self.plain.capacity() + self.packets.held() + more;
+        let counted = self.share.as_mut().is_none_or(|s| s.set(if n <= 3 * READ { 0 } else { n }));
+        if counted { Ok(()) } else { Err(Broken::Full) }
+    }
+
+    /// Whether something was read that nobody has taken.
+    pub fn waits(&self) -> bool {
+        !self.plain.is_empty() || !self.raw.is_empty()
+    }
+
+    /// The next payload, of at most `max` bytes, whole by `until`.
+    pub async fn recv(&mut self, max: usize, until: Instant) -> Result<Bytes, Broken> {
         loop {
             if self.compression.is_some()
                 && let Some(seq) = self.plain.get(3)
@@ -74,16 +87,27 @@ impl Input {
             if let Some(payload) = self.packets.next(&mut self.plain, max).map_err(Broken::Protocol)? {
                 return Ok(payload);
             }
-            if !tokio::time::timeout(patience, self.more(false)).await.map_err(|_| Broken::Gone)?? {
+            if let Some(algorithm) = self.compression {
+                if let Some(size) = compress::next_size(&self.raw) {
+                    self.count(size)?;
+                }
+                if compress::decode(algorithm, &mut self.frames, &mut self.raw, &mut self.plain).map_err(Broken::Protocol)? {
+                    continue;
+                }
+            }
+            if !tokio::time::timeout_at(until, self.more(false)).await.map_err(|_| Broken::Gone)?? {
                 return Err(Broken::Gone);
             }
         }
     }
 
-    /// A new command begins: numbers start again.
+    /// A new command begins: numbers start again. (Not the frames', if it came in the last one's frame.)
     pub fn restart(&mut self) {
         self.packets.seq = 0;
-        self.frames = 0;
+        if self.plain.is_empty() {
+            self.frames = 0;
+        }
+        let _ = self.count(0);
     }
 }
 
@@ -151,7 +175,7 @@ impl Wire {
     pub fn new(io: Io, close: CancellationToken) -> Wire {
         let (r, w) = tokio::io::split(io);
         Wire {
-            input: Mutex::new(Input { r, raw: BytesMut::new(), plain: BytesMut::new(), packets: Packets::default(), frames: 0, compression: None }),
+            input: Mutex::new(Input { r, raw: BytesMut::new(), plain: BytesMut::new(), packets: Packets::default(), frames: 0, compression: None, share: None }),
             output: Output { w, packets: Writer::default(), frames: 0, compression: None, framed: Vec::new(), patience: Duration::from_secs(60), close, gone: false },
         }
     }
@@ -189,7 +213,10 @@ impl Wire {
         let input = self.input.get_mut();
         input.packets.seq = self.output.packets.seq;
         input.frames = self.output.frames;
-        let payload = input.recv(max, Duration::from_secs(30)).await?;
+        let payload = tokio::select! {
+            p = input.recv(max, Instant::now() + Duration::from_secs(30)) => p?,
+            _ = self.output.close.cancelled() => return Err(Broken::Gone),
+        };
         self.output.answer(input.packets.seq, input.frames);
         Ok(payload)
     }

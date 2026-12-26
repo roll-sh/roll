@@ -89,9 +89,10 @@ async fn a_reader_only_reads() {
     s.connect(Some("test")).await.run("CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (1)").await;
     let mut c = s.connect_as(Some("test"), Access::ReadOnly).await;
     assert_eq!(c.run("SELECT * FROM t").await, "1");
-    for sql in ["INSERT INTO t VALUES (2)", "UPDATE t SET id = 3", "DELETE FROM t", "DROP TABLE t", "CREATE DATABASE x", "SELECT * FROM t FOR UPDATE"] {
+    for sql in ["INSERT INTO t VALUES (2)", "UPDATE t SET id = 3", "DELETE FROM t", "DROP TABLE t", "SELECT * FROM t FOR UPDATE"] {
         assert!(c.run(sql).await.starts_with("1142 "), "{sql}");
     }
+    assert!(c.run("CREATE DATABASE x").await.starts_with("1044 "));
 }
 
 #[tokio::test]
@@ -179,7 +180,7 @@ async fn applications_can_ask_what_there_is() {
     assert_eq!(c.run("SHOW CREATE TABLE t").await, format!("t|{created}"));
     assert_eq!(c.run("SELECT column_name, column_type, column_key FROM information_schema.columns WHERE table_schema = 'test' ORDER BY ordinal_position").await, "id|int|PRI\nn|varchar(20)|UNI");
     assert_eq!(c.run("SHOW FULL TABLES WHERE Table_type = 'BASE TABLE'").await, "t|BASE TABLE");
-    assert_eq!(c.run("SELECT user, plugin FROM mysql.user").await, "app|caching_sha2_password");
+    assert_eq!(c.run("SELECT user, plugin FROM mysql.user WHERE user <> 'roll'").await, "app|caching_sha2_password");
     assert_eq!(c.run("ANALYZE TABLE t").await, "test.t|analyze|status|OK");
     assert_eq!(c.run("CREATE TABLE u (k INT PRIMARY KEY) SELECT id AS k, n, 1.5 AS d FROM t; SELECT * FROM u").await, "ok 1\n1|a|1.5");
 }
@@ -199,6 +200,21 @@ async fn locked_tables_and_names_are_waited_for() {
     assert_eq!(b.run("SELECT GET_LOCK('x', 0), IS_FREE_LOCK('x'), IS_FREE_LOCK('y'), RELEASE_LOCK('x'), RELEASE_LOCK('y')").await, "0|0|1|0|NULL");
     assert_eq!(a.run("SELECT RELEASE_LOCK('x'), RELEASE_ALL_LOCKS()").await, "1|1");
     assert_eq!(b.run("SELECT GET_LOCK('x', 0)").await, "1");
+}
+
+/// What a dump does: everybody waits while it begins its transaction, and it reads what was there then.
+#[tokio::test]
+async fn a_dump_reads_one_moment_while_others_go_on_writing() {
+    let s = Server::start().await;
+    let (mut a, mut b) = (s.connect(Some("test")).await, s.connect(Some("test")).await);
+    a.run("CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (1)").await;
+    b.run("SET lock_wait_timeout = 1").await;
+    assert_eq!(a.run("FLUSH TABLES WITH READ LOCK; START TRANSACTION WITH CONSISTENT SNAPSHOT").await, "ok 0\nok 0");
+    assert_eq!(b.run("INSERT INTO t VALUES (2)").await, "1205 Lock wait timeout exceeded; try restarting transaction");
+    assert_eq!(a.run("INSERT INTO t VALUES (3)").await, "1223 Can't execute the query because you have a conflicting read lock");
+    a.run("UNLOCK TABLES").await;
+    assert_eq!(b.run("INSERT INTO t VALUES (2)").await, "ok 1");
+    assert_eq!(a.run("SELECT * FROM t; COMMIT; SELECT * FROM t").await, "1\nok 0\n1\n2");
 }
 
 /// The same question by every index, by none, joined by loops and by hashing: one answer.

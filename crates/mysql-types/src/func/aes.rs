@@ -127,7 +127,7 @@ fn key(c: &Call, a: &[Value], env: &mut Env, password: &[u8], length: usize) -> 
         return Ok(key);
     }
     let name = utf8(c, a, 3, env);
-    let mut option = |i: usize| match a.get(i) {
+    let option = |i: usize| match a.get(i) {
         None => Ok(Default::default()),
         Some(v) if !v.is_null() => Ok(bytes(c, a, i, env)).and_then(|b| if b.len() < 256 { Ok(b) } else { Err(()) }),
         Some(_) => Err(()),

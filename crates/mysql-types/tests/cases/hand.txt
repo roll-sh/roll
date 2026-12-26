@@ -446,10 +446,10 @@ regexp_instr('abab', '\\bb', 2)	= 8 129 63 21 0	'2'
 hex(aes_encrypt('text', 'key', '', 'hkdf', null))	! 3238 HY000 KDF option size is invalid, please provide valid size < 256 bytes and not NULL
 hex(aes_encrypt('text', 'key', '', 'hkdf', repeat('s', 255)))	= 253 0 255 256 31	'AC4E5D66CFA45208636CF7C3C90C48C6'	
 hex(aes_encrypt('text', 'key', '', 'hkdf', repeat('s', 256)))	! 3238 HY000 KDF option size is invalid, please provide valid size < 256 bytes and not NULL
-regexp_substr('xab', '(?<=x)a', 2)
-regexp_replace('xab', '(?<=x)a', '_', 2)
-regexp_instr('xab', '(?<=x)a', 2)
-regexp_instr('xab', '\\ba', 2)
-regexp_replace('xab', '^a', '_', 2)
-regexp_instr('xab', '^a', 2)
-regexp_like('a', 'a{99999999999}')
+regexp_substr('xab', '(?<=x)a', 2)	= 253 0 255 12 31	'a'	
+regexp_replace('xab', '(?<=x)a', '_', 2)	= 251 0 255 16777216 31	'x_b'	
+regexp_instr('xab', '(?<=x)a', 2)	= 8 129 63 21 0	'0'	
+regexp_instr('xab', '\\ba', 2)	= 8 129 63 21 0	'2'	
+regexp_replace('xab', '^a', '_', 2)	= 251 0 255 16777216 31	'xab'	
+regexp_instr('xab', '^a', 2)	= 8 129 63 21 0	'2'	
+regexp_like('a', 'a{99999999999}')	! 4007 HY000 Decimal number in regular expression is too large.

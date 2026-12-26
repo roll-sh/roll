@@ -6,6 +6,7 @@
 //! one a person thought of, so those have to be of some length and not a known word with a tail.
 
 use mysql_types::{Error, Result};
+use std::borrow::Cow;
 use roll_crypto::sha2::{Digest, Sha256};
 
 const SHORTEST: usize = 12;
@@ -24,6 +25,17 @@ pub fn verifier(password: &[u8], user: &str) -> Result<[u8; 32]> {
         return Err(Error::new(1819, format!("Your password does not satisfy the current policy requirements: {why}")));
     }
     Ok(Sha256::digest(Sha256::digest(password)).into())
+}
+
+/// A statement as others may see it, in the process list: one that may have a password in it is shown
+/// up to its first quote. Where a text ends hangs on the session's `sql_mode`, so nothing after that
+/// is sure to be no part of one.
+pub fn hidden(text: &str) -> Cow<'_, str> {
+    let has = |word: &str| text.as_bytes().windows(word.len()).any(|w| w.eq_ignore_ascii_case(word.as_bytes()));
+    match text.find(['\'', '"']).filter(|_| has("identified") || has("password")) {
+        Some(at) => Cow::Owned(format!("{}'<secret>' ...", &text[..at])),
+        None => Cow::Borrowed(text),
+    }
 }
 
 fn weakness(password: &[u8], user: &str) -> Option<String> {
@@ -59,6 +71,15 @@ mod tests {
             assert!(!ok(weak), "{weak}");
         }
         assert_eq!(verifier(b"short", "a").unwrap_err().code, 1819);
+    }
+
+    #[test]
+    fn a_password_isnt_seen_in_the_process_list() {
+        for text in ["CREATE USER a IDENTIFIED BY 'horse battery'", "alter user a identified by \"horse\"", "SET PASSWORD = 'it''s a horse'", "SET PASSWORD='\\'horse'", "create user a identified by 'horse"] {
+            assert!(!hidden(text).contains("horse"), "{}", hidden(text));
+        }
+        assert_eq!(hidden("CREATE USER a IDENTIFIED BY 'x' COMMENT 'y'"), "CREATE USER a IDENTIFIED BY '<secret>' ...");
+        assert_eq!(hidden("SELECT 'horse'"), "SELECT 'horse'");
     }
 
     #[test]

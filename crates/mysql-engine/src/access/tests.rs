@@ -13,7 +13,7 @@ use crate::{Directory, Engine};
 use async_trait::async_trait;
 use mysql_types::error::Level;
 use mysql_types::{Error, Result};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -74,7 +74,7 @@ async fn log_in(engine: &Arc<Engine>, user: &str, database: Option<&str>) -> Res
         database: database.map(Into::into),
         collation: 255,
         options: ClientOptions::default(),
-        attributes: BTreeMap::new(),
+        ..Login::default()
     }).await
 }
 

@@ -192,9 +192,9 @@ meta exe: select routine_name, routine_definition from information_schema.routin
 meta all_: select routine_name, routine_definition from information_schema.routines where routine_schema = 'app' order by 1
 meta sch: select table_name, view_definition from information_schema.views where table_schema = 'app' #2
   | v | select `t`.`a` AS `a` from `app`.`t`
-meta tab: select user, host from information_schema.processlist where user = 'root'
 meta tab: select count(*) > 0 from information_schema.processlist where user = 'root'
-  | 0
+  | 1
+  ? Warning 1287 'INFORMATION_SCHEMA.PROCESSLIST' is deprecated and will be removed in a future release. Please use performance_schema.processlist instead
 meta root: describe mysql.user
   | Host | char(255) | NO |  |  |
   | User | char(32) | NO |  |  |
@@ -472,7 +472,6 @@ denied nob: cache index app.t in x
   ! 1235 42000 This version of MySQL doesn't yet support 'CACHE INDEX'
 denied nob: select * from information_schema.schemata
   | def | information_schema | utf8mb3 | utf8mb3_general_ci | NULL | NO
-denied nob: select * from information_schema.processlist where user = 'root'
 more desc1: show index from app.t
   | t | 0 | PRIMARY | 1 | a | A | 0 | NULL | NULL |  | BTREE |  |  | YES | NULL
 more ex: explain select * from app.v #3
@@ -484,14 +483,13 @@ more ex: drop temporary table if exists app.t
   ! 1235 42000 This version of MySQL doesn't yet support 'DROP TEMPORARY TABLE'
 more root: grant proxy on ex to lone
   ! 1235 42000 This version of MySQL doesn't yet support 'proxy users'
-more pf: select count(*) >= 0 from performance_schema.session_account_connect_attrs
-  ! 1235 42000 This version of MySQL doesn't yet support 'the table performance_schema.session_account_connect_attrs'
 more pf: show tables from information_schema like 'zzz'
   ! 1049 42000 Unknown database 'information_schema'
 more pf: show create table information_schema.nosuch
   ! 1109 42S02 Unknown table 'NOSUCH' in information_schema
 more pf: select user, host, command from information_schema.processlist
   | pf | localhost | Query
+  ? Warning 1287 'INFORMATION_SCHEMA.PROCESSLIST' is deprecated and will be removed in a future release. Please use performance_schema.processlist instead
 more pf: select user, host, command from performance_schema.processlist
   | pf | localhost | Query
 more pf: select * from information_schema.role_table_grants

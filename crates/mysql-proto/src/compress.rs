@@ -18,40 +18,52 @@ pub enum Algorithm {
     Zstd { level: u8 },
 }
 
-/// Take whole frames out of `raw` and append what they hold to `plain`. `seq` is the frame number
-/// expected next.
-pub fn decode(algorithm: Algorithm, seq: &mut u8, raw: &mut BytesMut, plain: &mut BytesMut) -> Result<(), Error> {
-    while let Some(h) = raw.get(..HEADER) {
-        let len = u32::from_le_bytes([h[0], h[1], h[2], 0]) as usize;
-        let size = u32::from_le_bytes([h[4], h[5], h[6], 0]) as usize;
-        if h[3] != *seq {
-            return Err(Error::OutOfOrder);
-        }
-        if raw.len() < HEADER + len {
-            return Ok(());
-        }
-        raw.advance(HEADER);
-        let body = raw.split_to(len);
-        *seq = seq.wrapping_add(1);
-        if size == 0 {
-            plain.extend_from_slice(&body);
-            continue;
-        }
-        // `size` is under 16 MB (3 bytes), and only the bytes that really come out are touched.
-        let out = match algorithm {
-            Algorithm::Zlib => {
-                let mut out = Vec::new();
-                flate2::read::ZlibDecoder::new(&body[..]).take(size as u64 + 1).read_to_end(&mut out).map_err(|_| Error::Compression)?;
-                out
-            }
-            Algorithm::Zstd { .. } => zstd::bulk::decompress(&body, size).map_err(|_| Error::Compression)?,
-        };
-        if out.len() != size {
-            return Err(Error::Compression);
-        }
-        plain.extend_from_slice(&out);
+/// What the next frame in `raw` holds once it is unpacked; `None` while it isn't whole. Whoever counts
+/// memory asks before [`decode`].
+pub fn next_size(raw: &[u8]) -> Option<usize> {
+    let h = raw.get(..HEADER)?;
+    let len = length(&h[..3]);
+    let size = length(&h[4..]);
+    (raw.len() >= HEADER + len).then_some(if size == 0 { len } else { size })
+}
+
+fn length(b: &[u8]) -> usize {
+    u32::from_le_bytes([b[0], b[1], b[2], 0]) as usize
+}
+
+/// Take one frame out of `raw` and append what it holds to `plain`; `false` while it isn't whole. One
+/// at a time, when its packets are wanted: 16 MB may come out of a few hundred bytes. `seq` is the
+/// frame number expected next.
+pub fn decode(algorithm: Algorithm, seq: &mut u8, raw: &mut BytesMut, plain: &mut BytesMut) -> Result<bool, Error> {
+    let Some(h) = raw.get(..HEADER) else { return Ok(false) };
+    if h[3] != *seq {
+        return Err(Error::OutOfOrder);
     }
-    Ok(())
+    let (len, size) = (length(&h[..3]), length(&h[4..]));
+    if raw.len() < HEADER + len {
+        return Ok(false);
+    }
+    raw.advance(HEADER);
+    let body = raw.split_to(len);
+    *seq = seq.wrapping_add(1);
+    if size == 0 {
+        plain.extend_from_slice(&body);
+        return Ok(true);
+    }
+    // `size` is under 16 MB (3 bytes), and only the bytes that really come out are touched.
+    let out = match algorithm {
+        Algorithm::Zlib => {
+            let mut out = Vec::new();
+            flate2::read::ZlibDecoder::new(&body[..]).take(size as u64 + 1).read_to_end(&mut out).map_err(|_| Error::Compression)?;
+            out
+        }
+        Algorithm::Zstd { .. } => zstd::bulk::decompress(&body, size).map_err(|_| Error::Compression)?,
+    };
+    if out.len() != size {
+        return Err(Error::Compression);
+    }
+    plain.extend_from_slice(&out);
+    Ok(true)
 }
 
 /// Append `plain` (packets) to `out` as frames.
@@ -99,10 +111,12 @@ mod tests {
             let want = [b"short", &long[..]].concat();
             for cut in 0..=out.len() {
                 let (mut seq, mut raw, mut plain) = (0, BytesMut::from(&out[..cut]), BytesMut::new());
-                decode(algorithm, &mut seq, &mut raw, &mut plain).unwrap();
+                while decode(algorithm, &mut seq, &mut raw, &mut plain).unwrap() {}
                 assert!(plain.len() < want.len() || cut == out.len());
                 raw.extend_from_slice(&out[cut..]);
-                decode(algorithm, &mut seq, &mut raw, &mut plain).unwrap();
+                while next_size(&raw).is_some() {
+                    assert!(decode(algorithm, &mut seq, &mut raw, &mut plain).unwrap());
+                }
                 assert!(plain == want && raw.is_empty() && seq == 2);
             }
         }

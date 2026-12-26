@@ -1,0 +1,616 @@
+>>> 8fc14937 s1 CREATE DATABASE drivers_java
+  ok 1
+>>> 4333aded s1 CREATE TABLE drivers_java.types (id INT AUTO_INCREMENT PRIMARY KEY, ti TINYINT, b1 TINYINT(1), sm SM
+  ok 0
+  warning 1681 Integer display width is deprecated and will be removed in a future release.
+>>> cf45275c s1 INSERT INTO drivers_java.types VALUES (1, -128, 1, -32768, 8388607, -9223372036854775808, 1844674407
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> bb541f69 s1 CREATE TABLE drivers_java.many (id INT PRIMARY KEY, s VARCHAR(100))
+  ok 0
+>>> 92d243f5 s1 USE `drivers_java`
+  ok 0
+>>> 56ec9e5d s1 
+  left
+>>> 72d7e76e s2 USE `drivers_java`
+  ok 0
+>>> c67e6866 s2 /* mysql-connector-j-9.5.0 (Revision: a7b3c94f50efbddb9f0dd69b3e0d1aaa25305cd6) */SELECT @@session.a
+# auto_increment_increment longlong(21) charset 63 unsigned binary
+# character_set_client var_string(87380,31) charset 255
+# character_set_connection var_string(87380,31) charset 255
+# character_set_results var_string(87380,31) charset 255
+# character_set_server var_string(87380,31) charset 255
+# collation_server var_string(87380,31) charset 255
+# collation_connection var_string(87380,31) charset 255
+# init_connect var_string(87380,31) charset 255
+# interactive_timeout longlong(21) charset 63 unsigned binary
+# license var_string(87380,31) charset 255
+# lower_case_table_names longlong(21) charset 63 unsigned binary
+# max_allowed_packet longlong(21) charset 63 unsigned binary
+# net_write_timeout longlong(21) charset 63 unsigned binary
+# performance_schema longlong(1) charset 63 binary
+# sql_mode var_string(87380,31) charset 255
+# system_time_zone var_string(87380,31) charset 255
+# time_zone var_string(87380,31) charset 255
+# transaction_isolation var_string(87380,31) charset 255
+# wait_timeout longlong(21) charset 63 unsigned binary
+  = auto_increment_increment | character_set_client | character_set_connection | character_set_results | character_set_server | collation_server | collation_connection | init_connect | interactive_timeout | license | lower_case_table_names | max_allowed_packet | net_write_timeout | performance_schema | sql_mode | system_time_zone | time_zone | transaction_isolation | wait_timeout
+  1 | utf8mb4 | utf8mb4 | utf8mb4 | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci |  | 28800 | GPL | 0 | 67108864 | 60 | 1 | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION | UTC | SYSTEM | REPEATABLE-READ | 28800
+  rows 1
+>>> 2717cf45 s2 SET SESSION time_zone='+00:00'
+  ok 0
+>>> 3ee2097c s2 SET character_set_results = NULL
+  ok 0
+>>> c441e96f s2 SET autocommit=1
+  ok 0
+>>> 8a3be752 s2 SELECT @@session.transaction_isolation
+# @@session.transaction_isolation var_string(65535,31) charset 33
+  = @@session.transaction_isolation
+  REPEATABLE-READ
+  rows 1
+>>> 768060af s2 SELECT * FROM types WHERE id <> 3 ORDER BY id
+# id long(11) charset 63 not_null pri_key auto_increment part_key from drivers_java.types
+# ti tiny(4) charset 63 from drivers_java.types
+# b1 tiny(1) charset 63 from drivers_java.types
+# sm short(6) charset 63 from drivers_java.types
+# md int24(9) charset 63 from drivers_java.types
+# bi longlong(20) charset 63 from drivers_java.types
+# bu longlong(20) charset 63 unsigned from drivers_java.types
+# de newdecimal(22,5) charset 63 from drivers_java.types
+# fl float(12,31) charset 63 from drivers_java.types
+# db double(22,31) charset 63 from drivers_java.types
+# da date(10) charset 63 binary from drivers_java.types
+# dt datetime(26,6) charset 63 binary from drivers_java.types
+# ts timestamp(19) charset 63 binary from drivers_java.types
+# tm time(14,3) charset 63 binary from drivers_java.types
+# yr year(4) charset 63 unsigned zerofill from drivers_java.types
+# ch string(20) charset 255 from drivers_java.types
+# vc var_string(200) charset 255 unique_key part_key from drivers_java.types
+# tx blob(65535) charset 255 blob from drivers_java.types
+# bn string(3) charset 63 binary from drivers_java.types
+# bl blob(65535) charset 63 blob binary from drivers_java.types
+# js json(4294967295) charset 63 blob binary from drivers_java.types
+# en string(4) charset 255 enum from drivers_java.types
+# st string(12) charset 255 set from drivers_java.types
+# bt bit(9) charset 63 unsigned from drivers_java.types
+  = id | ti | b1 | sm | md | bi | bu | de | fl | db | da | dt | ts | tm | yr | ch | vc | tx | bn | bl | js | en | st | bt
+  1 | -128 | 1 | -32768 | 8388607 | -9223372036854775808 | 18446744073709551615 | -123456789012345.67890 | 1.5 | 0.1 | 2024-02-29 | 2024-02-29 23:59:59.123456 | 2024-01-01 00:00:00 | -12:34:56.789 | 2024 | ab | héllo 😀 | text | 0x00ff01 | 0x0001 | {"k": [1, "é"]} | b | x,y | 0x0101
+  2 | \N | \N | \N | \N | \N | \N | \N | \N | \N | \N | \N | \N | \N | \N | \N | \N | \N | \N | \N | \N | \N | \N | \N
+  rows 2
+>>> 77eee6b8 s2 SELECT id, vc, 'é' AS x FROM types WHERE id <= 3 ORDER BY id
+# id long(11) charset 63 not_null pri_key auto_increment part_key from drivers_java.types
+# vc var_string(200) charset 255 unique_key part_key from drivers_java.types
+# x var_string(4,31) charset 255 not_null
+  = id | vc | x
+  1 | héllo 😀 | é
+  2 | \N | é
+  3 |  | é
+  rows 3
+>>> fa8d1f85 s2 SELECT id, vc, null AS x FROM types WHERE id <= 1 ORDER BY id
+# id long(11) charset 63 not_null pri_key auto_increment part_key from drivers_java.types
+# vc var_string(200) charset 255 unique_key part_key from drivers_java.types
+# x null(0) binary
+  = id | vc | x
+  1 | héllo 😀 | \N
+  rows 1
+>>> e5f99e04 s2 SET autocommit=0
+  ok 0
+>>> 9c5f9d45 s2 SELECT @@session.transaction_read_only
+# @@session.transaction_read_only longlong(1) charset 63 binary
+  = @@session.transaction_read_only
+  0
+  rows 1
+>>> 1aedcfe0 s2 INSERT INTO types (vc) VALUES ('j0')
+  ok 1 id 4
+>>> 8c25d0a3 s2 INSERT INTO types (vc) VALUES ('j1')
+  ok 1 id 5
+>>> 71fd2cba s2 INSERT INTO types (vc) VALUES ('j2')
+  ok 1 id 6
+>>> 9b5f9bb2 s2 SELECT @@session.transaction_read_only
+# @@session.transaction_read_only longlong(1) charset 63 binary
+  = @@session.transaction_read_only
+  0
+  rows 1
+>>> 1bedd173 s2 INSERT INTO types (vc) VALUES ('j0')
+  error 1062 23000 Duplicate entry 'j0' for key 'types.vc'
+>>> 79be5ecd s2 SAVEPOINT `sp`
+  ok 0
+>>> dec51a91 s2 DELETE FROM types WHERE vc LIKE 'j%'
+  ok 3
+>>> ee9e4ba6 s2 ROLLBACK TO SAVEPOINT `sp`
+  ok 0
+>>> 4e534cc8 s2 SELECT COUNT(*) FROM types WHERE vc LIKE 'j%'
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  3
+  rows 1
+>>> 841e7283 s2 ROLLBACK
+  ok 0
+>>> c341e7dc s2 SET autocommit=1
+  ok 0
+>>> 25efe67b s3 USE `drivers_java`
+  ok 0
+>>> b8f5661f s3 
+  left
+>>> 4511eb23 s2 SET SESSION TRANSACTION READ ONLY
+  ok 0
+>>> ad750878 s2 SET SESSION TRANSACTION READ WRITE
+  ok 0
+>>> d1affa12 s2 SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE
+  ok 0
+>>> 8b3be8e5 s2 SELECT @@session.transaction_isolation
+# @@session.transaction_isolation var_string(65535,31) charset 33
+  = @@session.transaction_isolation
+  SERIALIZABLE
+  rows 1
+>>> 9351c971 s2 SELECT TABLE_SCHEMA AS TABLE_CAT, NULL AS TABLE_SCHEM, TABLE_NAME, CASE WHEN TABLE_TYPE = 'BASE TABL
+# TABLE_CAT var_string(192) charset 83 not_null binary no_default_value
+# TABLE_SCHEM null(0) binary
+# TABLE_NAME var_string(192) charset 83 not_null binary no_default_value
+# TABLE_TYPE var_string(45) charset 83 not_null binary
+# REMARKS blob(6144) charset 33 blob
+# TYPE_CAT null(0) binary
+# TYPE_SCHEM null(0) binary
+# TYPE_NAME null(0) binary
+# SELF_REFERENCING_COL_NAME null(0) binary
+# REF_GENERATION null(0) binary
+  = TABLE_CAT | TABLE_SCHEM | TABLE_NAME | TABLE_TYPE | REMARKS | TYPE_CAT | TYPE_SCHEM | TYPE_NAME | SELF_REFERENCING_COL_NAME | REF_GENERATION
+  drivers_java | \N | many | TABLE |  | \N | \N | \N | \N | \N
+  drivers_java | \N | types | TABLE |  | \N | \N | \N | \N | \N
+  rows 2
+>>> bea873a9 s2 SELECT DEFAULT_COLLATION_NAME FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = 'information_sche
+# DEFAULT_COLLATION_NAME var_string(192) charset 33 not_null no_default_value
+  = DEFAULT_COLLATION_NAME
+  utf8mb3_general_ci
+  rows 1
+>>> 60858bc5 s2 SELECT TABLE_SCHEMA, NULL, TABLE_NAME, COLUMN_NAME, CASE WHEN UPPER(DATA_TYPE) = 'DECIMAL' THEN 3 WH
+# TABLE_SCHEMA var_string(192) charset 83 not_null binary no_default_value
+# NULL null(0) binary
+# TABLE_NAME var_string(192) charset 83 not_null binary no_default_value
+# COLUMN_NAME var_string(192) charset 76
+# DATA_TYPE long(5) charset 63 not_null
+# TYPE_NAME blob(50331645) charset 83 blob binary
+# COLUMN_SIZE var_string(84) charset 255
+# BUFFER_LENGTH longlong(6) charset 63 not_null binary
+# DECIMAL_DIGITS var_string(40) charset 255
+# NUM_PREC_RADIX longlong(3) charset 63 not_null binary
+# NULLABLE long(2) charset 63 not_null
+# REMARKS blob(6144) charset 83 not_null blob binary
+# COLUMN_DEF blob(65535) charset 83 blob binary
+# SQL_DATA_TYPE longlong(2) charset 63 not_null binary
+# SQL_DATETIME_SUB longlong(2) charset 63 not_null binary
+# CHAR_OCTET_LENGTH longlong(21) charset 63
+# ORDINAL_POSITION long(10) charset 63 not_null unsigned no_default_value
+# IS_NULLABLE var_string(9) charset 33 not_null
+# SCOPE_CATALOG null(0) binary
+# SCOPE_SCHEMA null(0) binary
+# SCOPE_TABLE null(0) binary
+# SOURCE_DATA_TYPE null(0) binary
+# IS_AUTOINCREMENT var_string(12) charset 255 not_null
+# IS_GENERATEDCOLUMN var_string(12) charset 255 not_null
+  = TABLE_SCHEMA | NULL | TABLE_NAME | COLUMN_NAME | DATA_TYPE | TYPE_NAME | COLUMN_SIZE | BUFFER_LENGTH | DECIMAL_DIGITS | NUM_PREC_RADIX | NULLABLE | REMARKS | COLUMN_DEF | SQL_DATA_TYPE | SQL_DATETIME_SUB | CHAR_OCTET_LENGTH | ORDINAL_POSITION | IS_NULLABLE | SCOPE_CATALOG | SCOPE_SCHEMA | SCOPE_TABLE | SOURCE_DATA_TYPE | IS_AUTOINCREMENT | IS_GENERATEDCOLUMN
+  drivers_java | \N | types | id | 4 | INT | 10 | 65535 | \N | 10 | 0 |  | \N | 0 | 0 | \N | 1 | NO | \N | \N | \N | \N | YES | NO
+  drivers_java | \N | types | ti | -6 | TINYINT | 3 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | \N | 2 | YES | \N | \N | \N | \N | NO | NO
+  drivers_java | \N | types | b1 | -7 | BIT | 1 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | \N | 3 | YES | \N | \N | \N | \N | NO | NO
+  drivers_java | \N | types | sm | 5 | SMALLINT | 5 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | \N | 4 | YES | \N | \N | \N | \N | NO | NO
+  drivers_java | \N | types | md | 4 | MEDIUMINT | 7 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | \N | 5 | YES | \N | \N | \N | \N | NO | NO
+  drivers_java | \N | types | bi | -5 | BIGINT | 19 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | \N | 6 | YES | \N | \N | \N | \N | NO | NO
+  drivers_java | \N | types | bu | -5 | BIGINT UNSIGNED | 20 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | \N | 7 | YES | \N | \N | \N | \N | NO | NO
+  drivers_java | \N | types | de | 3 | DECIMAL | 20 | 65535 | 5 | 10 | 1 |  | \N | 0 | 0 | \N | 8 | YES | \N | \N | \N | \N | NO | NO
+  drivers_java | \N | types | fl | 7 | FLOAT | 12 | 65535 | 0 | 10 | 1 |  | \N | 0 | 0 | \N | 9 | YES | \N | \N | \N | \N | NO | NO
+  drivers_java | \N | types | db | 8 | DOUBLE | 22 | 65535 | 0 | 10 | 1 |  | \N | 0 | 0 | \N | 10 | YES | \N | \N | \N | \N | NO | NO
+  drivers_java | \N | types | da | 91 | DATE | 10 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | \N | 11 | YES | \N | \N | \N | \N | NO | NO
+  drivers_java | \N | types | dt | 93 | DATETIME | 26 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | \N | 12 | YES | \N | \N | \N | \N | NO | NO
+  drivers_java | \N | types | ts | 93 | TIMESTAMP | 19 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | \N | 13 | YES | \N | \N | \N | \N | NO | NO
+  drivers_java | \N | types | tm | 92 | TIME | 12 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | \N | 14 | YES | \N | \N | \N | \N | NO | NO
+  drivers_java | \N | types | yr | 91 | YEAR | 4 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | \N | 15 | YES | \N | \N | \N | \N | NO | NO
+  drivers_java | \N | types | ch | 1 | CHAR | 5 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | 20 | 16 | YES | \N | \N | \N | \N | NO | NO
+  drivers_java | \N | types | vc | 12 | VARCHAR | 50 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | 200 | 17 | YES | \N | \N | \N | \N | NO | NO
+  drivers_java | \N | types | tx | -1 | TEXT | 65535 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | 65535 | 18 | YES | \N | \N | \N | \N | NO | NO
+  drivers_java | \N | types | bn | -2 | BINARY | 3 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | 3 | 19 | YES | \N | \N | \N | \N | NO | NO
+  drivers_java | \N | types | bl | -4 | BLOB | 65535 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | 65535 | 20 | YES | \N | \N | \N | \N | NO | NO
+  drivers_java | \N | types | js | -1 | JSON | 1073741824 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | \N | 21 | YES | \N | \N | \N | \N | NO | NO
+  drivers_java | \N | types | en | 1 | ENUM | 1 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | 4 | 22 | YES | \N | \N | \N | \N | NO | NO
+  drivers_java | \N | types | st | 1 | SET | 3 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | 12 | 23 | YES | \N | \N | \N | \N | NO | NO
+  drivers_java | \N | types | bt | -7 | BIT | 9 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | \N | 24 | YES | \N | \N | \N | \N | NO | NO
+  rows 24
+>>> ab90e2a5 s2 SELECT TABLE_SCHEMA AS TABLE_CAT, NULL AS TABLE_SCHEM, TABLE_NAME, COLUMN_NAME, SEQ_IN_INDEX AS KEY_
+# TABLE_CAT var_string(192) charset 83 not_null binary no_default_value
+# TABLE_SCHEM null(0) binary
+# TABLE_NAME var_string(192) charset 83 not_null binary no_default_value
+# COLUMN_NAME var_string(192) charset 76
+# KEY_SEQ long(10) charset 63 not_null unsigned no_default_value
+# PK_NAME var_string(28,31) charset 255 not_null
+  = TABLE_CAT | TABLE_SCHEM | TABLE_NAME | COLUMN_NAME | KEY_SEQ | PK_NAME
+  drivers_java | \N | types | id | 1 | PRIMARY
+  rows 1
+>>> 4637331a s2 SELECT TABLE_SCHEMA AS TABLE_CAT, NULL AS TABLE_SCHEM, TABLE_NAME, NON_UNIQUE, NULL AS INDEX_QUALIFI
+# TABLE_CAT var_string(192) charset 83 not_null binary no_default_value
+# TABLE_SCHEM null(0) binary
+# TABLE_NAME var_string(192) charset 83 not_null binary no_default_value
+# NON_UNIQUE long(2) charset 63 not_null
+# INDEX_QUALIFIER null(0) binary
+# INDEX_NAME var_string(192) charset 76
+# TYPE longlong(2) charset 63 not_null binary
+# ORDINAL_POSITION long(10) charset 63 not_null unsigned no_default_value
+# COLUMN_NAME var_string(192) charset 76
+# ASC_OR_DESC var_string(3) charset 33
+# CARDINALITY longlong(21) charset 63
+# PAGES longlong(2) charset 63 not_null binary
+# FILTER_CONDITION null(0) binary
+  = TABLE_CAT | TABLE_SCHEM | TABLE_NAME | NON_UNIQUE | INDEX_QUALIFIER | INDEX_NAME | TYPE | ORDINAL_POSITION | COLUMN_NAME | ASC_OR_DESC | CARDINALITY | PAGES | FILTER_CONDITION
+  drivers_java | \N | types | 0 | \N | PRIMARY | 3 | 1 | id | A | 2 | 0 | \N
+  drivers_java | \N | types | 0 | \N | vc | 3 | 1 | vc | A | 2 | 0 | \N
+  rows 2
+>>> 44fc714e s2 SELECT DISTINCT A.REFERENCED_TABLE_SCHEMA AS PKTABLE_CAT, NULL AS PKTABLE_SCHEM, A.REFERENCED_TABLE_
+# PKTABLE_CAT var_string(192) charset 83 binary
+# PKTABLE_SCHEM null(0) binary
+# PKTABLE_NAME var_string(192) charset 83 binary
+# PKCOLUMN_NAME var_string(192) charset 76
+# FKTABLE_CAT var_string(192) charset 83 not_null binary no_default_value
+# FKTABLE_SCHEM null(0) binary
+# FKTABLE_NAME var_string(192) charset 83 not_null binary no_default_value
+# FKCOLUMN_NAME var_string(192) charset 76
+# KEY_SEQ long(10) charset 63 not_null unsigned
+# UPDATE_RULE long(2) charset 63 not_null
+# DELETE_RULE long(2) charset 63 not_null
+# FK_NAME var_string(192) charset 76
+# PK_NAME var_string(192) charset 76
+# DEFERRABILITY longlong(2) charset 63 not_null binary
+  = PKTABLE_CAT | PKTABLE_SCHEM | PKTABLE_NAME | PKCOLUMN_NAME | FKTABLE_CAT | FKTABLE_SCHEM | FKTABLE_NAME | FKCOLUMN_NAME | KEY_SEQ | UPDATE_RULE | DELETE_RULE | FK_NAME | PK_NAME | DEFERRABILITY
+  rows 0
+>>> b5a6bc5c s2 SELECT ROUTINE_SCHEMA AS PROCEDURE_CAT, NULL AS PROCEDURE_SCHEM, ROUTINE_NAME AS PROCEDURE_NAME, NUL
+# PROCEDURE_CAT var_string(192) charset 83 not_null binary no_default_value
+# PROCEDURE_SCHEM null(0) binary
+# PROCEDURE_NAME var_string(192) charset 33 not_null no_default_value
+# RESERVED_1 null(0) binary
+# RESERVED_2 null(0) binary
+# RESERVED_3 null(0) binary
+# REMARKS blob(65535) charset 83 not_null blob binary no_default_value
+# PROCEDURE_TYPE long(2) charset 63 not_null
+# SPECIFIC_NAME var_string(192) charset 33 not_null no_default_value
+  = PROCEDURE_CAT | PROCEDURE_SCHEM | PROCEDURE_NAME | RESERVED_1 | RESERVED_2 | RESERVED_3 | REMARKS | PROCEDURE_TYPE | SPECIFIC_NAME
+  rows 0
+>>> e89059a6 s2 SELECT SPECIFIC_SCHEMA AS FUNCTION_CAT, NULL AS FUNCTION_SCHEM, SPECIFIC_NAME AS FUNCTION_NAME, IFNU
+# FUNCTION_CAT var_string(192) charset 83 not_null binary no_default_value
+# FUNCTION_SCHEM null(0) binary
+# FUNCTION_NAME var_string(192) charset 33 not_null no_default_value
+# COLUMN_NAME var_string(192) charset 33 not_null
+# COLUMN_TYPE long(2) charset 63 not_null
+# DATA_TYPE long(5) charset 63 not_null
+# TYPE_NAME blob(50331645) charset 83 blob binary
+# PRECISION longlong(11) charset 63
+# LENGTH newdecimal(21) charset 63
+# SCALE longlong(10) charset 63
+# RADIX longlong(3) charset 63 not_null binary
+# NULLABLE longlong(2) charset 63 not_null binary
+# REMARKS null(0) binary
+# CHAR_OCTET_LENGTH longlong(21) charset 63
+# ORDINAL_POSITION longlong(11) charset 63 not_null unsigned
+# IS_NULLABLE var_string(12,31) charset 255 not_null
+# SPECIFIC_NAME var_string(192) charset 33 not_null no_default_value
+  = FUNCTION_CAT | FUNCTION_SCHEM | FUNCTION_NAME | COLUMN_NAME | COLUMN_TYPE | DATA_TYPE | TYPE_NAME | PRECISION | LENGTH | SCALE | RADIX | NULLABLE | REMARKS | CHAR_OCTET_LENGTH | ORDINAL_POSITION | IS_NULLABLE | SPECIFIC_NAME
+  rows 0
+>>> 66425cac s2 
+  left
+>>> 14a2a394 s4 USE `drivers_java`
+  ok 0
+>>> f25b5814 s4 /* mysql-connector-j-9.5.0 (Revision: a7b3c94f50efbddb9f0dd69b3e0d1aaa25305cd6) */SELECT @@session.a
+# auto_increment_increment longlong(21) charset 63 unsigned binary
+# character_set_client var_string(87380,31) charset 255
+# character_set_connection var_string(87380,31) charset 255
+# character_set_results var_string(87380,31) charset 255
+# character_set_server var_string(87380,31) charset 255
+# collation_server var_string(87380,31) charset 255
+# collation_connection var_string(87380,31) charset 255
+# init_connect var_string(87380,31) charset 255
+# interactive_timeout longlong(21) charset 63 unsigned binary
+# license var_string(87380,31) charset 255
+# lower_case_table_names longlong(21) charset 63 unsigned binary
+# max_allowed_packet longlong(21) charset 63 unsigned binary
+# net_write_timeout longlong(21) charset 63 unsigned binary
+# performance_schema longlong(1) charset 63 binary
+# sql_mode var_string(87380,31) charset 255
+# system_time_zone var_string(87380,31) charset 255
+# time_zone var_string(87380,31) charset 255
+# transaction_isolation var_string(87380,31) charset 255
+# wait_timeout longlong(21) charset 63 unsigned binary
+  = auto_increment_increment | character_set_client | character_set_connection | character_set_results | character_set_server | collation_server | collation_connection | init_connect | interactive_timeout | license | lower_case_table_names | max_allowed_packet | net_write_timeout | performance_schema | sql_mode | system_time_zone | time_zone | transaction_isolation | wait_timeout
+  1 | utf8mb4 | utf8mb4 | utf8mb4 | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci |  | 28800 | GPL | 0 | 67108864 | 60 | 1 | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION | UTC | SYSTEM | REPEATABLE-READ | 28800
+  rows 1
+>>> 68031deb s4 SET SESSION time_zone='+00:00'
+  ok 0
+>>> a5c620ba s4 SET character_set_results = NULL
+  ok 0
+>>> 44e222a5 s4 SET autocommit=1
+  ok 0
+>>> febc59dd s4 SELECT * FROM types WHERE id <> 3 ORDER BY id
+# id long(11) charset 63 not_null pri_key auto_increment part_key from drivers_java.types
+# ti tiny(4) charset 63 from drivers_java.types
+# b1 tiny(1) charset 63 from drivers_java.types
+# sm short(6) charset 63 from drivers_java.types
+# md int24(9) charset 63 from drivers_java.types
+# bi longlong(20) charset 63 from drivers_java.types
+# bu longlong(20) charset 63 unsigned from drivers_java.types
+# de newdecimal(22,5) charset 63 from drivers_java.types
+# fl float(12,31) charset 63 from drivers_java.types
+# db double(22,31) charset 63 from drivers_java.types
+# da date(10) charset 63 binary from drivers_java.types
+# dt datetime(26,6) charset 63 binary from drivers_java.types
+# ts timestamp(19) charset 63 binary from drivers_java.types
+# tm time(14,3) charset 63 binary from drivers_java.types
+# yr year(4) charset 63 unsigned zerofill from drivers_java.types
+# ch string(20) charset 255 from drivers_java.types
+# vc var_string(200) charset 255 unique_key part_key from drivers_java.types
+# tx blob(65535) charset 255 blob from drivers_java.types
+# bn string(3) charset 63 binary from drivers_java.types
+# bl blob(65535) charset 63 blob binary from drivers_java.types
+# js json(4294967295) charset 63 blob binary from drivers_java.types
+# en string(4) charset 255 enum from drivers_java.types
+# st string(12) charset 255 set from drivers_java.types
+# bt bit(9) charset 63 unsigned from drivers_java.types
+  = id | ti | b1 | sm | md | bi | bu | de | fl | db | da | dt | ts | tm | yr | ch | vc | tx | bn | bl | js | en | st | bt
+  1 | -128 | 1 | -32768 | 8388607 | -9223372036854775808 | 18446744073709551615 | -123456789012345.67890 | 1.5 | 0.1 | 2024-02-29 | 2024-02-29 23:59:59.123456 | 2024-01-01 00:00:00 | -12:34:56.789 | 2024 | ab | héllo 😀 | text | 0x00ff01 | 0x0001 | {"k": [1, "é"]} | b | x,y | 0x0101
+  2 | \N | \N | \N | \N | \N | \N | \N | \N | \N | \N | \N | \N | \N | \N | \N | \N | \N | \N | \N | \N | \N | \N | \N
+  rows 2
+>>> 45408d86 s4 SELECT id, vc, 'é' AS x FROM types WHERE id <= 3 ORDER BY id
+# id long(11) charset 63 not_null pri_key auto_increment part_key from drivers_java.types
+# vc var_string(200) charset 255 unique_key part_key from drivers_java.types
+# x var_string(4,31) charset 255 not_null
+  = id | vc | x
+  1 | héllo 😀 | é
+  2 | \N | é
+  3 |  | é
+  rows 3
+>>> c2287287 s4 SELECT id, vc, NULL AS x FROM types WHERE id <= 1 ORDER BY id
+# id long(11) charset 63 not_null pri_key auto_increment part_key from drivers_java.types
+# vc var_string(200) charset 255 unique_key part_key from drivers_java.types
+# x null(0) binary
+  = id | vc | x
+  1 | héllo 😀 | \N
+  rows 1
+>>> 655ca2ba s4 SET autocommit=0
+  ok 0
+>>> a216375a s4 INSERT INTO types (vc) VALUES ('j0')
+  ok 1 id 8
+>>> f67769fd s4 INSERT INTO types (vc) VALUES ('j1')
+  ok 1 id 9
+>>> 404fae80 s4 INSERT INTO types (vc) VALUES ('j2')
+  ok 1 id 10
+>>> a31638ed s4 INSERT INTO types (vc) VALUES ('j0')
+  error 1062 23000 Duplicate entry 'j0' for key 'types.vc'
+>>> a5102aef s4 SAVEPOINT `sp`
+  ok 0
+>>> 6b6e3c57 s4 DELETE FROM types WHERE vc LIKE 'j%'
+  ok 3
+>>> 65695128 s4 ROLLBACK TO SAVEPOINT `sp`
+  ok 0
+>>> d9fb5862 s4 SELECT COUNT(*) FROM types WHERE vc LIKE 'j%'
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  3
+  rows 1
+>>> 521fa87d s4 ROLLBACK
+  ok 0
+>>> 43e22112 s4 SET autocommit=1
+  ok 0
+>>> 9638c351 s5 USE `drivers_java`
+  ok 0
+>>> b4179ba9 s5 
+  left
+>>> fc979659 s4 SET SESSION TRANSACTION READ ONLY
+  ok 0
+>>> f69302e2 s4 SET SESSION TRANSACTION READ WRITE
+  ok 0
+>>> a8d388cc s4 SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE
+  ok 0
+>>> a470e063 s4 SELECT TABLE_SCHEMA AS TABLE_CAT, NULL AS TABLE_SCHEM, TABLE_NAME, CASE WHEN TABLE_TYPE = 'BASE TABL
+# TABLE_CAT var_string(192) charset 83 not_null binary no_default_value
+# TABLE_SCHEM null(0) binary
+# TABLE_NAME var_string(192) charset 83 not_null binary no_default_value
+# TABLE_TYPE var_string(45) charset 83 not_null binary
+# REMARKS blob(6144) charset 33 blob
+# TYPE_CAT null(0) binary
+# TYPE_SCHEM null(0) binary
+# TYPE_NAME null(0) binary
+# SELF_REFERENCING_COL_NAME null(0) binary
+# REF_GENERATION null(0) binary
+  = TABLE_CAT | TABLE_SCHEM | TABLE_NAME | TABLE_TYPE | REMARKS | TYPE_CAT | TYPE_SCHEM | TYPE_NAME | SELF_REFERENCING_COL_NAME | REF_GENERATION
+  drivers_java | \N | many | TABLE |  | \N | \N | \N | \N | \N
+  drivers_java | \N | types | TABLE |  | \N | \N | \N | \N | \N
+  rows 2
+>>> 338e2d2f s4 SELECT TABLE_SCHEMA, NULL, TABLE_NAME, COLUMN_NAME, CASE WHEN UPPER(DATA_TYPE) = 'DECIMAL' THEN 3 WH
+# TABLE_SCHEMA var_string(192) charset 83 not_null binary no_default_value
+# NULL null(0) binary
+# TABLE_NAME var_string(192) charset 83 not_null binary no_default_value
+# COLUMN_NAME var_string(192) charset 76
+# DATA_TYPE long(5) charset 63 not_null
+# TYPE_NAME blob(50331645) charset 83 blob binary
+# COLUMN_SIZE var_string(84) charset 255
+# BUFFER_LENGTH longlong(6) charset 63 not_null binary
+# DECIMAL_DIGITS var_string(40) charset 255
+# NUM_PREC_RADIX longlong(3) charset 63 not_null binary
+# NULLABLE long(2) charset 63 not_null
+# REMARKS blob(6144) charset 83 not_null blob binary
+# COLUMN_DEF blob(65535) charset 83 blob binary
+# SQL_DATA_TYPE longlong(2) charset 63 not_null binary
+# SQL_DATETIME_SUB longlong(2) charset 63 not_null binary
+# CHAR_OCTET_LENGTH longlong(21) charset 63
+# ORDINAL_POSITION long(10) charset 63 not_null unsigned no_default_value
+# IS_NULLABLE var_string(9) charset 33 not_null
+# SCOPE_CATALOG null(0) binary
+# SCOPE_SCHEMA null(0) binary
+# SCOPE_TABLE null(0) binary
+# SOURCE_DATA_TYPE null(0) binary
+# IS_AUTOINCREMENT var_string(12) charset 255 not_null
+# IS_GENERATEDCOLUMN var_string(12) charset 255 not_null
+  = TABLE_SCHEMA | NULL | TABLE_NAME | COLUMN_NAME | DATA_TYPE | TYPE_NAME | COLUMN_SIZE | BUFFER_LENGTH | DECIMAL_DIGITS | NUM_PREC_RADIX | NULLABLE | REMARKS | COLUMN_DEF | SQL_DATA_TYPE | SQL_DATETIME_SUB | CHAR_OCTET_LENGTH | ORDINAL_POSITION | IS_NULLABLE | SCOPE_CATALOG | SCOPE_SCHEMA | SCOPE_TABLE | SOURCE_DATA_TYPE | IS_AUTOINCREMENT | IS_GENERATEDCOLUMN
+  drivers_java | \N | types | id | 4 | INT | 10 | 65535 | \N | 10 | 0 |  | \N | 0 | 0 | \N | 1 | NO | \N | \N | \N | \N | YES | NO
+  drivers_java | \N | types | ti | -6 | TINYINT | 3 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | \N | 2 | YES | \N | \N | \N | \N | NO | NO
+  drivers_java | \N | types | b1 | -7 | BIT | 1 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | \N | 3 | YES | \N | \N | \N | \N | NO | NO
+  drivers_java | \N | types | sm | 5 | SMALLINT | 5 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | \N | 4 | YES | \N | \N | \N | \N | NO | NO
+  drivers_java | \N | types | md | 4 | MEDIUMINT | 7 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | \N | 5 | YES | \N | \N | \N | \N | NO | NO
+  drivers_java | \N | types | bi | -5 | BIGINT | 19 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | \N | 6 | YES | \N | \N | \N | \N | NO | NO
+  drivers_java | \N | types | bu | -5 | BIGINT UNSIGNED | 20 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | \N | 7 | YES | \N | \N | \N | \N | NO | NO
+  drivers_java | \N | types | de | 3 | DECIMAL | 20 | 65535 | 5 | 10 | 1 |  | \N | 0 | 0 | \N | 8 | YES | \N | \N | \N | \N | NO | NO
+  drivers_java | \N | types | fl | 7 | FLOAT | 12 | 65535 | 0 | 10 | 1 |  | \N | 0 | 0 | \N | 9 | YES | \N | \N | \N | \N | NO | NO
+  drivers_java | \N | types | db | 8 | DOUBLE | 22 | 65535 | 0 | 10 | 1 |  | \N | 0 | 0 | \N | 10 | YES | \N | \N | \N | \N | NO | NO
+  drivers_java | \N | types | da | 91 | DATE | 10 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | \N | 11 | YES | \N | \N | \N | \N | NO | NO
+  drivers_java | \N | types | dt | 93 | DATETIME | 26 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | \N | 12 | YES | \N | \N | \N | \N | NO | NO
+  drivers_java | \N | types | ts | 93 | TIMESTAMP | 19 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | \N | 13 | YES | \N | \N | \N | \N | NO | NO
+  drivers_java | \N | types | tm | 92 | TIME | 12 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | \N | 14 | YES | \N | \N | \N | \N | NO | NO
+  drivers_java | \N | types | yr | 91 | YEAR | 4 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | \N | 15 | YES | \N | \N | \N | \N | NO | NO
+  drivers_java | \N | types | ch | 1 | CHAR | 5 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | 20 | 16 | YES | \N | \N | \N | \N | NO | NO
+  drivers_java | \N | types | vc | 12 | VARCHAR | 50 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | 200 | 17 | YES | \N | \N | \N | \N | NO | NO
+  drivers_java | \N | types | tx | -1 | TEXT | 65535 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | 65535 | 18 | YES | \N | \N | \N | \N | NO | NO
+  drivers_java | \N | types | bn | -2 | BINARY | 3 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | 3 | 19 | YES | \N | \N | \N | \N | NO | NO
+  drivers_java | \N | types | bl | -4 | BLOB | 65535 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | 65535 | 20 | YES | \N | \N | \N | \N | NO | NO
+  drivers_java | \N | types | js | -1 | JSON | 1073741824 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | \N | 21 | YES | \N | \N | \N | \N | NO | NO
+  drivers_java | \N | types | en | 1 | ENUM | 1 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | 4 | 22 | YES | \N | \N | \N | \N | NO | NO
+  drivers_java | \N | types | st | 1 | SET | 3 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | 12 | 23 | YES | \N | \N | \N | \N | NO | NO
+  drivers_java | \N | types | bt | -7 | BIT | 9 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | \N | 24 | YES | \N | \N | \N | \N | NO | NO
+  rows 24
+>>> e9ed012b s4 SELECT TABLE_SCHEMA AS TABLE_CAT, NULL AS TABLE_SCHEM, TABLE_NAME, COLUMN_NAME, SEQ_IN_INDEX AS KEY_
+# TABLE_CAT var_string(192) charset 83 not_null binary no_default_value
+# TABLE_SCHEM null(0) binary
+# TABLE_NAME var_string(192) charset 83 not_null binary no_default_value
+# COLUMN_NAME var_string(192) charset 76
+# KEY_SEQ long(10) charset 63 not_null unsigned no_default_value
+# PK_NAME var_string(28,31) charset 255 not_null
+  = TABLE_CAT | TABLE_SCHEM | TABLE_NAME | COLUMN_NAME | KEY_SEQ | PK_NAME
+  drivers_java | \N | types | id | 1 | PRIMARY
+  rows 1
+>>> d14e6180 s4 SELECT TABLE_SCHEMA AS TABLE_CAT, NULL AS TABLE_SCHEM, TABLE_NAME, NON_UNIQUE, NULL AS INDEX_QUALIFI
+# TABLE_CAT var_string(192) charset 83 not_null binary no_default_value
+# TABLE_SCHEM null(0) binary
+# TABLE_NAME var_string(192) charset 83 not_null binary no_default_value
+# NON_UNIQUE long(2) charset 63 not_null
+# INDEX_QUALIFIER null(0) binary
+# INDEX_NAME var_string(192) charset 76
+# TYPE longlong(2) charset 63 not_null binary
+# ORDINAL_POSITION long(10) charset 63 not_null unsigned no_default_value
+# COLUMN_NAME var_string(192) charset 76
+# ASC_OR_DESC var_string(3) charset 33
+# CARDINALITY longlong(21) charset 63
+# PAGES longlong(2) charset 63 not_null binary
+# FILTER_CONDITION null(0) binary
+  = TABLE_CAT | TABLE_SCHEM | TABLE_NAME | NON_UNIQUE | INDEX_QUALIFIER | INDEX_NAME | TYPE | ORDINAL_POSITION | COLUMN_NAME | ASC_OR_DESC | CARDINALITY | PAGES | FILTER_CONDITION
+  drivers_java | \N | types | 0 | \N | PRIMARY | 3 | 1 | id | A | 2 | 0 | \N
+  drivers_java | \N | types | 0 | \N | vc | 3 | 1 | vc | A | 2 | 0 | \N
+  rows 2
+>>> cd3c3a94 s4 SELECT DISTINCT A.REFERENCED_TABLE_SCHEMA AS PKTABLE_CAT, NULL AS PKTABLE_SCHEM, A.REFERENCED_TABLE_
+# PKTABLE_CAT var_string(192) charset 83 binary
+# PKTABLE_SCHEM null(0) binary
+# PKTABLE_NAME var_string(192) charset 83 binary
+# PKCOLUMN_NAME var_string(192) charset 76
+# FKTABLE_CAT var_string(192) charset 83 not_null binary no_default_value
+# FKTABLE_SCHEM null(0) binary
+# FKTABLE_NAME var_string(192) charset 83 not_null binary no_default_value
+# FKCOLUMN_NAME var_string(192) charset 76
+# KEY_SEQ long(10) charset 63 not_null unsigned
+# UPDATE_RULE long(2) charset 63 not_null
+# DELETE_RULE long(2) charset 63 not_null
+# FK_NAME var_string(192) charset 76
+# PK_NAME var_string(192) charset 76
+# DEFERRABILITY longlong(2) charset 63 not_null binary
+  = PKTABLE_CAT | PKTABLE_SCHEM | PKTABLE_NAME | PKCOLUMN_NAME | FKTABLE_CAT | FKTABLE_SCHEM | FKTABLE_NAME | FKCOLUMN_NAME | KEY_SEQ | UPDATE_RULE | DELETE_RULE | FK_NAME | PK_NAME | DEFERRABILITY
+  rows 0
+>>> ccacdc72 s4 SELECT ROUTINE_SCHEMA AS PROCEDURE_CAT, NULL AS PROCEDURE_SCHEM, ROUTINE_NAME AS PROCEDURE_NAME, NUL
+# PROCEDURE_CAT var_string(192) charset 83 not_null binary no_default_value
+# PROCEDURE_SCHEM null(0) binary
+# PROCEDURE_NAME var_string(192) charset 33 not_null no_default_value
+# RESERVED_1 null(0) binary
+# RESERVED_2 null(0) binary
+# RESERVED_3 null(0) binary
+# REMARKS blob(65535) charset 83 not_null blob binary no_default_value
+# PROCEDURE_TYPE long(2) charset 63 not_null
+# SPECIFIC_NAME var_string(192) charset 33 not_null no_default_value
+  = PROCEDURE_CAT | PROCEDURE_SCHEM | PROCEDURE_NAME | RESERVED_1 | RESERVED_2 | RESERVED_3 | REMARKS | PROCEDURE_TYPE | SPECIFIC_NAME
+  rows 0
+>>> aac4e32c s4 SELECT SPECIFIC_SCHEMA AS FUNCTION_CAT, NULL AS FUNCTION_SCHEM, SPECIFIC_NAME AS FUNCTION_NAME, IFNU
+# FUNCTION_CAT var_string(192) charset 83 not_null binary no_default_value
+# FUNCTION_SCHEM null(0) binary
+# FUNCTION_NAME var_string(192) charset 33 not_null no_default_value
+# COLUMN_NAME var_string(192) charset 33 not_null
+# COLUMN_TYPE long(2) charset 63 not_null
+# DATA_TYPE long(5) charset 63 not_null
+# TYPE_NAME blob(50331645) charset 83 blob binary
+# PRECISION longlong(11) charset 63
+# LENGTH newdecimal(21) charset 63
+# SCALE longlong(10) charset 63
+# RADIX longlong(3) charset 63 not_null binary
+# NULLABLE longlong(2) charset 63 not_null binary
+# REMARKS null(0) binary
+# CHAR_OCTET_LENGTH longlong(21) charset 63
+# ORDINAL_POSITION longlong(11) charset 63 not_null unsigned
+# IS_NULLABLE var_string(12,31) charset 255 not_null
+# SPECIFIC_NAME var_string(192) charset 33 not_null no_default_value
+  = FUNCTION_CAT | FUNCTION_SCHEM | FUNCTION_NAME | COLUMN_NAME | COLUMN_TYPE | DATA_TYPE | TYPE_NAME | PRECISION | LENGTH | SCALE | RADIX | NULLABLE | REMARKS | CHAR_OCTET_LENGTH | ORDINAL_POSITION | IS_NULLABLE | SPECIFIC_NAME
+  rows 0
+>>> bd9d2206 s4 
+  left
+>>> 15b2c41a s6 USE `drivers_java`
+  ok 0
+>>> 455baa4a s6 /* mysql-connector-j-9.5.0 (Revision: a7b3c94f50efbddb9f0dd69b3e0d1aaa25305cd6) */SELECT @@session.a
+# auto_increment_increment longlong(21) charset 63 unsigned binary
+# character_set_client var_string(87380,31) charset 255
+# character_set_connection var_string(87380,31) charset 255
+# character_set_results var_string(87380,31) charset 255
+# character_set_server var_string(87380,31) charset 255
+# collation_server var_string(87380,31) charset 255
+# collation_connection var_string(87380,31) charset 255
+# init_connect var_string(87380,31) charset 255
+# interactive_timeout longlong(21) charset 63 unsigned binary
+# license var_string(87380,31) charset 255
+# lower_case_table_names longlong(21) charset 63 unsigned binary
+# max_allowed_packet longlong(21) charset 63 unsigned binary
+# net_write_timeout longlong(21) charset 63 unsigned binary
+# performance_schema longlong(1) charset 63 binary
+# sql_mode var_string(87380,31) charset 255
+# system_time_zone var_string(87380,31) charset 255
+# time_zone var_string(87380,31) charset 255
+# transaction_isolation var_string(87380,31) charset 255
+# wait_timeout longlong(21) charset 63 unsigned binary
+  = auto_increment_increment | character_set_client | character_set_connection | character_set_results | character_set_server | collation_server | collation_connection | init_connect | interactive_timeout | license | lower_case_table_names | max_allowed_packet | net_write_timeout | performance_schema | sql_mode | system_time_zone | time_zone | transaction_isolation | wait_timeout
+  1 | utf8mb4 | utf8mb4 | utf8mb4 | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci |  | 28800 | GPL | 0 | 67108864 | 60 | 1 | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION | UTC | SYSTEM | REPEATABLE-READ | 28800
+  rows 1
+>>> 8149ea51 s6 SET SESSION time_zone='+00:00'
+  ok 0
+>>> 8c8dada8 s6 SET character_set_results = NULL
+  ok 0
+>>> 88b9a3e3 s6 SET autocommit=1
+  ok 0
+>>> 84929ff9 s6 SELECT id, vc, null AS x FROM types WHERE id <= 1 ORDER BY id
+# id long(11) charset 63 not_null pri_key auto_increment part_key from drivers_java.types
+# vc var_string(200) charset 255 unique_key part_key from drivers_java.types
+# x null(0) binary
+  = id | vc | x
+  1 | héllo 😀 | \N
+  rows 1
+>>> 29d2be38 s6 SET autocommit=0
+  ok 0
+>>> 4033fc61 s6 INSERT INTO types (vc) VALUES ('j0'),('j1'),('j2')
+  ok 3 id 12 Records: 3  Duplicates: 0  Warnings: 0
+>>> 64cb289c s6 INSERT INTO types (vc) VALUES ('j0')
+  error 1062 23000 Duplicate entry 'j0' for key 'types.vc'
+>>> 957a9e09 s6 SAVEPOINT `sp`
+  ok 0
+>>> d8543895 s6 DELETE FROM types WHERE vc LIKE 'j%'
+  ok 3
+>>> e122e76a s6 ROLLBACK TO SAVEPOINT `sp`
+  ok 0
+>>> b5918bff s6 ROLLBACK
+  ok 0
+>>> 87b9a250 s6 SET autocommit=1
+  ok 0
+>>> f23d3467 s7 USE `drivers_java`
+  ok 0
+>>> 094d9b4b s7 
+  left
+>>> 6796e537 s6 SET SESSION TRANSACTION READ ONLY
+  ok 0
+>>> 1d5aac84 s6 SET SESSION TRANSACTION READ WRITE
+  ok 0
+>>> ae8799f6 s6 SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE
+  ok 0
+>>> 886c2918 s6 
+  left

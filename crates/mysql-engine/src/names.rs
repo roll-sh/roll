@@ -82,9 +82,9 @@ impl Entry {
     }
 }
 
-/// The engine's locked names. A name nobody holds takes no memory.
-#[derive(Default)]
-pub struct Names(Mutex<HashMap<Name, Entry>>);
+/// The engine's locked names. A name nobody holds takes no memory. With what the process list says
+/// of who waits.
+pub struct Names(Mutex<HashMap<Name, Entry>>, &'static str);
 
 /// A lock, until it's dropped.
 pub struct Held {
@@ -142,6 +142,21 @@ impl Drop for Waiting<'_> {
 }
 
 impl Names {
+    pub fn new(state: &'static str) -> Names {
+        Names(Mutex::default(), state)
+    }
+
+    /// Every lock held and waited for: whose, in which mode, and whether it is granted.
+    pub fn all(&self) -> Vec<(Name, u32, Mode, bool)> {
+        let all = self.0.lock().unwrap();
+        let mut out: Vec<_> = all.iter().flat_map(|(n, e)| {
+            let held = e.held.iter().map(|(o, m)| (n.clone(), *o, *m, true));
+            held.chain(e.queue.iter().map(|w| (n.clone(), w.owner, w.mode, false)))
+        }).collect();
+        out.sort();
+        out
+    }
+
     /// Who holds a name, if anybody does.
     pub fn holder(&self, name: &Name) -> Option<u32> {
         self.0.lock().unwrap().get(name)?.held.first().map(|(o, _)| *o)
@@ -174,7 +189,7 @@ impl Names {
         };
         if let Some(granted) = granted {
             let mut w = Waiting { names: self, name: &name, owner, mode, granted };
-            match killer.guard(std::pin::pin!(tokio::time::timeout(timeout, &mut w.granted))).await? {
+            match killer.wait(self.1, std::pin::pin!(tokio::time::timeout(timeout, &mut w.granted))).await? {
                 Ok(Ok(())) => {}
                 _ => return Err(Error::new(1205, "Lock wait timeout exceeded; try restarting transaction")),
             }
@@ -219,7 +234,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn ddl_waits_for_readers_and_new_readers_wait_for_it() {
-        let n = Arc::new(Names::default());
+        let n = Arc::new(Names::new(""));
         let reader = lock(&n, 1, "t", Mode::Use, 10).await.unwrap();
         let n2 = n.clone();
         let ddl = tokio::spawn(async move { lock(&n2, 2, "t", Mode::Alone, 60_000).await });
@@ -237,7 +252,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_circle_of_waits_is_found_at_once() {
-        let n = Arc::new(Names::default());
+        let n = Arc::new(Names::new(""));
         let _a = lock(&n, 1, "a", Mode::Use, 10).await.unwrap();
         let b = lock(&n, 2, "b", Mode::Use, 10).await.unwrap();
         let n2 = n.clone();
@@ -250,7 +265,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_killed_wait_leaves_nothing_behind() {
-        let n = Arc::new(Names::default());
+        let n = Arc::new(Names::new(""));
         let held = lock(&n, 1, "t", Mode::Alone, 10).await.unwrap();
         let k = Killer::default();
         let (n2, k2) = (n.clone(), k.clone());

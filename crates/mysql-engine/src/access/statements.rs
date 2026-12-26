@@ -324,7 +324,7 @@ impl Session {
             d.new.accounts.get(*who).is_none_or(|n| n.id != a.id || n.locked && !a.locked)
         }).map(|(who, _)| who.clone()).collect();
         d.commit().await?;
-        engine.end_sessions(&end, self.login().connection_id);
+        engine.processes.end(&end, self.login().connection_id);
         self.renew_rights().await
     }
 

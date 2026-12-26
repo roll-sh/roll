@@ -7,7 +7,7 @@
 //! ```
 
 pub mod account;
-mod password;
+pub mod password;
 pub mod privilege;
 pub mod rights;
 mod show;

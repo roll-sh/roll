@@ -33,14 +33,14 @@ impl Server {
         let log = Log::start("test", objects, LogConfig { min_gap: Duration::ZERO, ..LogConfig::default() }).await.unwrap();
         let store = Store::new(log, StoreOptions::default()).unwrap();
         store.create(TENANT, Duration::from_secs(3600)).await.unwrap();
-        let engine = Engine::open(Options { store: store.clone(), tenant: TENANT.into(), directory: directory.clone() }).await.unwrap();
+        let engine = Engine::open(Options { store: store.clone(), tenant: TENANT.into(), directory: directory.clone(), sleepers: None }).await.unwrap();
         Server { engine, store, directory, _dir: dir }
     }
 
     /// The database unloaded and loaded again.
     pub async fn restart(self) -> Server {
         self.engine.close().await.unwrap();
-        let engine = Engine::open(Options { store: self.store.clone(), tenant: TENANT.into(), directory: self.directory.clone() }).await.unwrap();
+        let engine = Engine::open(Options { store: self.store.clone(), tenant: TENANT.into(), directory: self.directory.clone(), sleepers: None }).await.unwrap();
         Server { engine, store: self.store, directory: self.directory, _dir: self._dir }
     }
 
@@ -58,7 +58,7 @@ impl Server {
             database: database.map(Into::into),
             collation: 255,
             options: ClientOptions { multi_statements: true, ..ClientOptions::default() },
-            attributes: Default::default(),
+            ..Login::default()
         };
         Client(self.engine.connect(login).await.unwrap())
     }

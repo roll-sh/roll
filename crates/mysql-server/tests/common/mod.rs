@@ -39,7 +39,11 @@ pub struct Counts {
     pub ended: AtomicUsize,
     /// Another node takes every database over.
     pub lost: CancellationToken,
+    /// Statements that run, by connection, and what stops them.
+    pub running: Mutex<BTreeMap<u32, (String, Stop)>>,
 }
+
+type Stop = Arc<(AtomicBool, Notify)>;
 
 pub struct FakeDb {
     counts: Arc<Counts>,
@@ -54,9 +58,13 @@ pub struct FakeSession {
     schema: String,
     variable: String,
     transaction: bool,
+    /// `begin <ms>`: rolled back by then, as the store does with one nobody uses.
+    over: Option<std::time::Instant>,
     statements: BTreeMap<u32, String>,
     last: u32,
-    stop: Arc<(AtomicBool, Notify)>,
+    stop: Stop,
+    id: u32,
+    killed: CancellationToken,
 }
 
 impl Engine for Fake {
@@ -78,9 +86,12 @@ impl FakeDb {
             schema: String::new(),
             variable: String::new(),
             transaction: false,
+            over: None,
             statements: BTreeMap::new(),
             last: 0,
             stop: Arc::default(),
+            id: start.connection_id,
+            killed: CancellationToken::new(),
         }
     }
 }
@@ -193,7 +204,7 @@ impl FakeSession {
                 let _ = tokio::time::timeout(Duration::from_millis(n(1) as u64), stopped).await;
                 self.check()?;
             }
-            Some("begin") => self.transaction = true,
+            Some("begin") => (self.transaction, self.over) = (true, (n(1) > 0).then(|| std::time::Instant::now() + Duration::from_millis(n(1) as u64))),
             Some("commit") => self.transaction = false,
             Some("set") => self.variable = words[1].into(),
             Some("get") => {
@@ -201,12 +212,25 @@ impl FakeSession {
                 return Ok(());
             }
             Some("list") => {
-                let all: Vec<String> = self.connections.list().iter().map(|p| format!("{}:{}:{}", p.user, p.command, String::from_utf8_lossy(&p.sql))).collect();
-                self.one(out, &[("connections", all.join(" "))], more);
+                let mut all: Vec<String> = self.counts.running.lock().values().map(|(sql, _)| sql.clone()).collect();
+                all.extend(self.connections.asleep().iter().map(|_| "asleep".to_string()));
+                self.one(out, &[("connections", all.join(","))], more);
                 return Ok(());
             }
             Some("kill") => {
-                let found = if words[1] == "query" { self.connections.kill_query(n(2) as u32) } else { self.connections.kill(n(1) as u32) };
+                if n(1) as u32 == self.id {
+                    // Its own: the engine ends the statement, and the connection hears of it after.
+                    self.killed.cancel();
+                    stop(&self.stop);
+                    return self.check();
+                }
+                let found = if words[1] == "query" {
+                    let running = self.counts.running.lock().get(&(n(2) as u32)).map(|r| r.1.clone());
+                    running.iter().for_each(stop);
+                    self.connections.count() > 0
+                } else {
+                    self.connections.kill(n(1) as u32)
+                };
                 if !found {
                     return Err(SqlError::new(1094, "HY000", format!("Unknown thread id: {}", words.last().unwrap())));
                 }
@@ -233,6 +257,11 @@ impl FakeSession {
     }
 }
 
+fn stop(s: &Stop) {
+    s.0.store(true, Ordering::SeqCst);
+    s.1.notify_one();
+}
+
 impl Session for FakeSession {
     fn settings(&self) -> Settings {
         // `set wait=…` and `set packet=…` are the two variables a connection obeys.
@@ -247,14 +276,11 @@ impl Session for FakeSession {
 
     fn interrupt(&self) -> engine::Interrupt {
         let stop = self.stop.clone();
-        Arc::new(move || {
-            stop.0.store(true, Ordering::SeqCst);
-            stop.1.notify_one();
-        })
+        Arc::new(move || self::stop(&stop))
     }
 
     fn killed(&self) -> BoxFuture<'static, ()> {
-        Box::pin(std::future::pending())
+        Box::pin(self.killed.clone().cancelled_owned())
     }
 
     async fn query(&mut self, sql: &[u8], multi: bool, out: &mut Results<'_>) -> Result<(), SqlError> {
@@ -264,10 +290,16 @@ impl Session for FakeSession {
         if parts.is_empty() {
             return self.run("", 0, out).await;
         }
+        self.counts.running.lock().insert(self.id, (sql.clone(), self.stop.clone()));
+        let mut r = Ok(());
         for (i, part) in parts.iter().enumerate() {
-            self.run(part.trim(), if i + 1 < parts.len() { status::MORE_RESULTS } else { 0 }, out).await?;
+            r = self.run(part.trim(), if i + 1 < parts.len() { status::MORE_RESULTS } else { 0 }, out).await;
+            if r.is_err() {
+                break;
+            }
         }
-        Ok(())
+        self.counts.running.lock().remove(&self.id);
+        r
     }
 
     async fn prepare(&mut self, sql: &[u8]) -> Result<Prepared, SqlError> {
@@ -321,7 +353,7 @@ impl Session for FakeSession {
     }
 
     async fn sleep(self) -> Result<Vec<u8>, Self> {
-        if self.transaction {
+        if self.transaction && self.over.is_none_or(|t| std::time::Instant::now() < t) {
             return Err(self);
         }
         let mut state = Vec::new();
@@ -337,27 +369,24 @@ impl Session for FakeSession {
     }
 }
 
-/// `app` (and `reader`, `person`) of any database whose id starts with `my-`.
+/// `app` and `reader` of any database whose id starts with `my-`.
 #[derive(Default)]
 pub struct Users {
     pub lookups: AtomicUsize,
     pub gone: Mutex<Vec<String>>,
+    /// Everybody's password; [`PASSWORD`] if there is none.
+    pub password: Mutex<Option<String>>,
     pub max_connections: Mutex<Option<u32>>,
 }
 
 impl Catalog for Users {
     fn lookup<'a>(&'a self, db: &'a str, user: &'a str) -> BoxFuture<'a, anyhow::Result<Option<Account>>> {
         self.lookups.fetch_add(1, Ordering::SeqCst);
-        let known = db.starts_with("my-") && ["app", "reader", "person"].contains(&user) && !self.gone.lock().iter().any(|g| g == user);
-        let secret = if user == "person" { Secret::Hash(slow_hash()) } else { Secret::digests(PASSWORD) };
+        let known = db.starts_with("my-") && ["app", "reader"].contains(&user) && !self.gone.lock().iter().any(|g| g == user);
+        let secret = Secret::digests(self.password.lock().as_deref().unwrap_or(PASSWORD));
         let max_connections = self.max_connections.lock().unwrap_or(20_000);
         Box::pin(async move { Ok(known.then_some(Account { secret, read_only: user == "reader", max_connections })) })
     }
-}
-
-fn slow_hash() -> String {
-    static HASH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    HASH.get_or_init(|| roll_crypto::password::hash(b"a person's password").unwrap()).clone()
 }
 
 pub struct Server {

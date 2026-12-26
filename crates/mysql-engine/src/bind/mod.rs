@@ -18,6 +18,7 @@ use crate::access::privilege::Privileges;
 use crate::access::rights::Rights;
 use crate::catalog::{Relation, View, same_name};
 use crate::names::Name;
+use crate::table_locks::TableLocks;
 use crate::plan::{Aggregate, Expr, ExprKind, Output, Query, Source, Subquery, Window};
 use crate::typing::{self, Typing};
 use mysql_parser::ast::{self, Ident};
@@ -49,6 +50,8 @@ pub struct Settings<'a> {
     pub user_vars: &'a HashMap<String, (Value, Type)>,
     /// A system variable's value now: 1193 for a name that is none.
     pub system: &'a (dyn Fn(Option<ast::Scope>, &str) -> Result<(Value, Type), Error> + Sync),
+    /// LOCK TABLES'.
+    pub locked: &'a TableLocks,
 }
 
 /// Whose rights names are bound with: the session's, and inside a view its definer's.
@@ -208,6 +211,15 @@ impl<'a> Binder<'a> {
 
     fn block(&mut self) -> &mut Block {
         self.blocks.last_mut().expect("an expression is bound in a block")
+    }
+
+    /// Whether LOCK TABLES lets the statement use a table by this name. What a view is made of was
+    /// locked with it.
+    fn may_use(&self, name: &Name, alias: &str, write: bool) -> Bound<()> {
+        if self.views == 0 && !crate::info::is_system(&name.schema) {
+            self.settings.locked.check(name, alias, write)?;
+        }
+        Ok(())
     }
 
     /// The database a name is in: its own, or the session's.

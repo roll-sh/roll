@@ -2,20 +2,19 @@
 
 use crate::engine::{Database, Engine};
 use crate::io::Io;
-use crate::peers::{ByDatabase, Why};
+use crate::logins::Logins;
+use crate::peers::{ByDatabase, Limits, Why};
+use crate::scratch::Scratch;
 use futures::StreamExt;
 use futures::future::BoxFuture;
 use mysql_proto::auth::Secret;
 use parking_lot::Mutex;
-use roll_crypto::legacy::{OaepSha1Key, Protects};
 use std::collections::HashMap;
-use std::net::IpAddr;
 use std::ops::Deref;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::sync::{OnceCell, Semaphore, SemaphorePermit};
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 
@@ -33,9 +32,9 @@ pub struct Config {
     pub unload_after: Duration,
     /// For everything up to the password.
     pub handshake_timeout: Duration,
-    /// Clients logging in at once; more are turned away.
+    /// Clients logging in at once; when one more comes, the oldest is turned away.
     pub max_handshakes: usize,
-    /// Of those, from one address: nobody alone can keep everybody else out.
+    /// Of those, from one network (an IPv4 address, an IPv6 /64); its others wait for their turn.
     pub max_handshakes_each: usize,
     /// How long statements and transactions may go on when their database moves to another node or
     /// this one stops.
@@ -47,7 +46,12 @@ pub struct Config {
     /// What the sleeping sessions of one database may hold in this node's memory (variables, prepared
     /// statements); the connection of one that goes over it closes.
     pub asleep_bytes: u64,
-    /// Where cursors' files go (they have no name, and end with the process).
+    /// What the connections of one database may hold in this node's memory: commands that aren't whole
+    /// yet, parameters sent ahead, cursors' buffers, sleeping sessions.
+    pub memory_bytes: u64,
+    /// The rows all cursors of the node may hold on its disk.
+    pub scratch_bytes: u64,
+    /// Where the file they are in goes (it has no name, and ends with the process).
     pub scratch: PathBuf,
 }
 
@@ -62,11 +66,13 @@ impl Default for Config {
             unload_after: Duration::from_secs(5),
             handshake_timeout: Duration::from_secs(10),
             max_handshakes: 1024,
-            max_handshakes_each: 256,
+            max_handshakes_each: 64,
             grace: Duration::from_secs(10),
             spread: Duration::from_secs(2),
             cursor_bytes: 1 << 30,
             asleep_bytes: 64 << 20,
+            memory_bytes: 256 << 20,
+            scratch_bytes: 8 << 30,
             scratch: std::env::temp_dir(),
         }
     }
@@ -209,33 +215,25 @@ pub struct Node<E: Engine> {
     owner: OnceLock<Arc<dyn Owner>>,
     loaded: Mutex<HashMap<String, Arc<Slot<E>>>>,
     pub(crate) peers: Arc<ByDatabase>,
-    handshakes: Semaphore,
-    /// How many of them each address has.
-    handshakes_from: Mutex<HashMap<IpAddr, usize>>,
-    pub(crate) hashing: Semaphore,
-    rsa: OnceCell<OaepSha1Key>,
+    pub(crate) logins: Logins,
+    /// Cursors' rows.
+    pub(crate) disk: Arc<Scratch>,
     /// The node is stopping.
     pub(crate) stopping: CancellationToken,
-    pub(crate) started: Instant,
-    pub(crate) questions: AtomicU64,
 }
 
 impl<E: Engine> Node<E> {
     pub fn new(cfg: Config, catalog: Arc<dyn Catalog>, engine: E) -> Arc<Node<E>> {
         Arc::new(Node {
-            handshakes: Semaphore::new(cfg.max_handshakes),
-            handshakes_from: Mutex::default(),
-            hashing: Semaphore::new(4),
+            logins: Logins::new(cfg.max_handshakes, cfg.max_handshakes_each),
+            disk: Arc::new(Scratch::new(cfg.scratch.clone(), cfg.scratch_bytes)),
+            peers: Arc::new(ByDatabase::new(Limits { memory: cfg.memory_bytes, asleep: cfg.asleep_bytes, cursors: cfg.cursor_bytes })),
             cfg,
             engine,
             catalog,
             owner: OnceLock::new(),
             loaded: Mutex::default(),
-            peers: Arc::default(),
-            rsa: OnceCell::new(),
             stopping: CancellationToken::new(),
-            started: Instant::now(),
-            questions: AtomicU64::new(0),
         })
     }
 
@@ -438,25 +436,6 @@ impl<E: Engine> Node<E> {
         self.peers.get(id).map_or(0, |c| c.count())
     }
 
-    /// A place among the clients logging in, until it is dropped; `None` if there is none left.
-    pub(crate) fn handshake(&self, from: IpAddr) -> Option<Handshake<'_>> {
-        let _place = self.handshakes.try_acquire().ok()?;
-        let mut each = self.handshakes_from.lock();
-        let n = each.entry(from).or_default();
-        if *n >= self.cfg.max_handshakes_each {
-            return None;
-        }
-        *n += 1;
-        Some(Handshake { _place, from, each: &self.handshakes_from })
-    }
-
-    /// The key clients without TLS send their password under; made when the first one asks.
-    pub(crate) async fn rsa_key(&self) -> anyhow::Result<&OaepSha1Key> {
-        self.rsa
-            .get_or_try_init(|| async { tokio::task::spawn_blocking(|| OaepSha1Key::generate(Protects::MysqlRsa)).await?.map_err(anyhow::Error::msg) })
-            .await
-    }
-
     /// Accept connections on `listener` for good, each served here: a node on its own. In a
     /// cluster the control plane goes between [`Node::accept`] and [`Node::serve`].
     pub async fn serve_listener(self: Arc<Self>, listener: tokio::net::TcpListener, tls: Option<TlsAcceptor>) -> std::io::Result<()> {
@@ -481,24 +460,6 @@ impl<E: Engine> Node<E> {
                     node.serve(io, resume).await;
                 }
             });
-        }
-    }
-}
-
-pub(crate) struct Handshake<'n> {
-    _place: SemaphorePermit<'n>,
-    from: IpAddr,
-    each: &'n Mutex<HashMap<IpAddr, usize>>,
-}
-
-impl Drop for Handshake<'_> {
-    fn drop(&mut self) {
-        let mut each = self.each.lock();
-        if let Some(n) = each.get_mut(&self.from) {
-            *n -= 1;
-            if *n == 0 {
-                each.remove(&self.from);
-            }
         }
     }
 }

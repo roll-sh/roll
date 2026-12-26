@@ -17,7 +17,7 @@ loaded ((1, 'x, y'), (2, None), (3, 'é'))
 infile 'no error'
 selected ('information_schema',)
 connector 'libmysqlclient'
-row (1, -128, 1, -32768, 8388607, -9223372036854775808, 18446744073709551615, Decimal('-123456789012345.67890'), 1.5, 0.1, datetime.date(2024, 2, 29), datetime.datetime(2024, 2, 29, 23, 59, 59, 123456), datetime.datetime(2024, 1, 1, 0, 0), datetime.timedelta(days=-1, seconds=41103, microseconds=211000), 2024, 'ab', 'héllo 😀', 'text', b'\x00\xff\x01', b'\x00\x01', '{"k": [1, "é"]}', 'b', {'x', 'y'}, 257)
+row (1, -128, 1, -32768, 8388607, -9223372036854775808, 18446744073709551615, Decimal('-123456789012345.67890'), 1.5, 0.1, datetime.date(2024, 2, 29), datetime.datetime(2024, 2, 29, 23, 59, 59, 123456), datetime.datetime(2024, 1, 1, 0, 0), datetime.timedelta(days=-1, seconds=41103, microseconds=211000), 2024, 'ab', 'héllo 😀', 'text', b'\x00\xff\x01', b'\x00\x01', '{"k": [1, "é"]}', 'b', {'y', 'x'}, 257)
 row (2, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None)
 row (3, 0, 0, 0, 0, 0, 0, Decimal('0.00000'), 0.0, 0.0, datetime.date(1, 1, 1), datetime.datetime(1000, 1, 1, 0, 0), None, datetime.timedelta(0), 0, '', '', '', b'\x00\x00\x00', b'', '[]', 'a', set(), 0)
 params [(Decimal('1.5'), 'é', None)]

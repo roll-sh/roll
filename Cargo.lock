@@ -6192,6 +6192,7 @@ dependencies = [
  "mysql_async",
  "object_store",
  "pg-storage",
+ "roll-crypto",
  "serde",
  "serde_json",
  "stacker",
@@ -6233,6 +6234,7 @@ dependencies = [
  "kv-store",
  "libc",
  "mysql-engine",
+ "mysql-parser",
  "mysql-proto",
  "mysql-types",
  "mysql_async",
@@ -6249,6 +6251,7 @@ dependencies = [
  "tokio-rustls 0.26.6",
  "tokio-util",
  "tracing",
+ "zstd 0.14.3",
 ]
 
 [[package]]
@@ -6264,6 +6267,7 @@ dependencies = [
  "memchr",
  "miniz_oxide 0.9.1",
  "regex",
+ "regex-syntax",
  "roll-crypto",
 ]
 
@@ -9675,6 +9679,8 @@ dependencies = [
  "serde",
  "serde_json",
  "sqlite-control",
+ "sqlite-store",
+ "sqlite-worker",
  "stream-broker",
  "tasks",
  "tempfile",
@@ -11302,9 +11308,12 @@ name = "sqlite-control"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "code-sql",
+ "futures",
  "hex",
+ "parking_lot",
  "pg-storage",
  "roll-auth",
  "roll-cluster",
@@ -11313,6 +11322,8 @@ dependencies = [
  "serde",
  "serde_json",
  "sqlite-server",
+ "sqlite-store",
+ "sqlite-worker",
  "tempfile",
  "tenant-control",
  "tenant-log",
