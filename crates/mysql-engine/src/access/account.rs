@@ -515,8 +515,10 @@ impl Accounts {
 
     /// The control plane's users changed, or what is known may be wrong: read again when next asked.
     pub fn forget(&self) {
-        *self.known.lock().unwrap() = None;
+        // (Both under the lock: whoever puts a list there looks whether it is still what was read.)
+        let mut known = self.known.lock().unwrap();
         self.version.fetch_add(1, Ordering::AcqRel);
+        *known = None;
     }
 
     pub async fn known(&self) -> Result<Arc<Known>> {
@@ -668,8 +670,13 @@ impl Draft<'_> {
             self.accounts.forget();
             return Err(from_store(e));
         }
-        self.new.version = self.accounts.version.fetch_add(1, Ordering::AcqRel) + 1;
-        *self.accounts.known.lock().unwrap() = Some(Arc::new(self.new));
+        {
+            let mut known = self.accounts.known.lock().unwrap();
+            let before = self.accounts.version.fetch_add(1, Ordering::AcqRel);
+            self.new.version = before + 1;
+            // A user of the API may be gone since the old list was read, and the new one was made of it.
+            *known = (before == self.old.version).then(|| Arc::new(self.new));
+        }
         if let Some(d) = &self.accounts.directory {
             for id in gone {
                 // A record nobody has an account for opens nothing, and the next of its name replaces it.

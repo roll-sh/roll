@@ -113,7 +113,7 @@ impl Routine {
             let StatementKind::CreateRoutine(c) = read(&source, &self.made)?.kind else { return Err(broken()) };
             let names: Vec<String> = self.params.iter().map(|p| p.name.clone()).collect();
             let place = if self.returns.is_some() { Place::Function } else { Place::Procedure };
-            Ok(Program { steps: steps::compile(&c.body, place, &names)?, source, row: vec![] })
+            Ok(Program { steps: steps::compile(&c.body, place, &names)?, source })
         })
     }
 }
