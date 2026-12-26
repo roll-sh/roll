@@ -153,6 +153,10 @@ impl Database for Served {
     async fn lost(&self) {
         self.0.gone().await
     }
+
+    fn traffic(&self, received: u64, sent: u64) {
+        self.0.traffic(received, sent)
+    }
 }
 
 fn internal(what: &str) -> SqlError {

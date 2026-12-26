@@ -63,6 +63,8 @@ async fn sleeping_connections_are_listed_and_killed() {
     assert_eq!(a.query(&one(b.id)).await.unwrap(), ["reader", "1", "Sleep", "1"]);
     assert_eq!(a.query(&one(a.id)).await.unwrap(), ["app", "1", "Query", "0"]);
     assert_eq!(a.query("SHOW STATUS LIKE 'Threads_connected'").await.unwrap(), ["Threads_connected", "2"]);
+    let bytes = a.query("SHOW STATUS LIKE 'Bytes_%'").await.unwrap();
+    assert!(bytes.len() == 4 && bytes[1].parse::<u64>().unwrap() > 100 && bytes[3].parse::<u64>().unwrap() > 100, "{bytes:?}");
     // A user without the privilege sees and ends their own only.
     assert_eq!(b.query("SELECT COUNT(*), MAX(ID) FROM performance_schema.processlist").await.unwrap(), ["1", &b.id.to_string()]);
     assert_eq!(b.query(&format!("KILL {}", a.id)).await.unwrap_err(), (1095, format!("#HY000You are not owner of thread {}", a.id)));
