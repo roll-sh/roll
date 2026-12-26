@@ -216,7 +216,9 @@ own commits):
 | `ADD KEY (m), LOCK=EXCLUSIVE` | 13 s | 8, 35 MB | 10 MB | 13 s |
 | `MODIFY m BIGINT` (a copy, with four indexes) | 77 s | 1,553, 74 MB | 55 MB | 0.56 s |
 
-These are the first numbers, and too slow for a copy: where the time goes is to be looked at.
+MySQL 8.4.13 on the same machine, with nobody else writing and a transaction log on its disk, took 4.5 s for `ADD KEY`,
+4.7 s for `ADD UNIQUE` and 45 s for `MODIFY`. The index build is the one to improve: a profile of 300,000 rows has 1.5 s of
+processor time in 5 s, 43% of it in the store's sorting of what is loaded, 23% in freeing memory.
 `cargo run --release -p mysql-server --example busy -- alter` measures it again.
 
 ## What a node gives away
@@ -257,6 +259,25 @@ counts for both, down to 32 MB, which any database has.
 
 A statement gives its thread back every 5 ms of work, and sorts of more than 2,000 rows run beside the threads that
 serve connections. One call of a function isn't divided. `max_execution_time` and its hint end a `SELECT` (3024).
+
+Under load (`busy -- mixed`): 64 connections for a minute on 200,000 rows, half of what they ask point reads, the rest
+sorted reads of 100 rows, joins, aggregates of 5,000 rows, and 28% writes, each its own commit:
+
+| | Half take less than | 99% less than | Longest |
+| --- | ---: | ---: | ---: |
+| Point read | 24 ms | 184 ms | 528 ms |
+| 100 rows by an index, sorted; a join of 100 rows | 25 ms, 26 ms | 220 ms, 264 ms | 674 ms |
+| Aggregate of 5,000 rows | 120 ms | 692 ms | 1,289 ms |
+| Insert, update by key, delete | 107 ms | 400 ms | 708 ms |
+
+That is 980 statements a second, which says more of the test machine than of the engine: clients and server share four
+processors there, of which a busy loop gets 65 to 87%, and one `send` with its `recv` takes 50 to 100 µs. In a profile of the same
+load (2,117 samples) 64% is `send` and `recv`, the clients' among them, and 27% the engine, about 50 µs of processor
+time a statement. Reads alone are no faster, so writes don't hold them up. On hardware of its own it wasn't measured.
+
+The longest that one statement kept a thread there (`busy -- holds`) was 0.05 to 0.25 s for sorts, joins, groups,
+windows, changes of all rows and ALTER TABLE, with the machine's own pauses in it; a `MATCH` that finds every one of
+200,000 rows kept it 1.0 s, and `MD5(REPEAT('a', 50000000))` 0.24 s.
 
 `cargo run --release -p mysql-server --example bench`, on a shared 4 vCPU cloud machine with the client in the same
 process and object storage in memory (26 December 2026). The machine is noisy: the same point read had a median of 207 µs
@@ -301,9 +322,50 @@ Laravel, Metabase, WordPress, phpMyAdmin, Connector/J and others, on small table
 `information_schema.COLUMNS`. (It was 9.3 ms before the rows of tables nobody asked about were left out.) What would
 reopen it: real statements whose planning alone takes over about 5 ms.
 
+### What a function may take
+
+A few words of SQL make a call that needs gigabytes or minutes. Two things hold for every built-in
+function (`mysql-types`, `work.rs`):
+
+**Memory is asked for first.** Whatever builds a value of 1 KB or more takes that much from its statement
+before it does. A result and a document hold their part until the last copy is dropped, and give it back
+then. When there is no more the statement ends with 1041. The bounds are the statement's (256 MB for what
+its functions hold, and as much for what its operators do), and with all others those of its database,
+its owner and the node. A result over `max_allowed_packet` is NULL with 1301, as MySQL has it. A document
+is counted as it is in memory, which is up to thirty times its text.
+
+Not counted: what is less than 1 KB, a text read as a number or a date, the error message that quotes a
+value, and a document's text on its way to the client, one value at a time.
+
+**Time is counted in steps**, and every so many of them (a few milliseconds) the statement is asked
+whether it goes on: `KILL`, and a time limit, end a call in the middle.
+
+| | Grows with | |
+| --- | --- | --- |
+| `LOCATE`, `INSTR`, `POSITION` | text + needle | in every collation |
+| `LIKE`, `JSON_SEARCH` | text × the longest part between two `%` that has a `_` in it; without `_`, text + pattern | |
+| `REPLACE`, `SUBSTRING_INDEX`, `FIND_IN_SET`, `TRIM` | text + pattern | |
+| `JSON_CONTAINS`, `JSON_OVERLAPS` | (a + b) × log b for numbers and strings; a × b for objects and arrays in arrays, in steps | |
+| `JSON_SET` and its like | the paths, and what moves behind an element that comes or goes | |
+| `JSON_EXTRACT` | what it finds, once for each path | |
+| `REGEXP` and its functions | text × places in the pattern; not in steps up to 2^30 of these (a few seconds), after that by the matcher that counts | a pattern takes 8 MB at most |
+| those that look around or refer back | 10 million tries and 32 for each byte of the text, then 3699 | |
+| `JSON_SCHEMA_VALID` | a million schemas applied to values, 200 in one another | |
+| `AES_ENCRYPT`, `AES_DECRYPT`, `COMPRESS`, `UNCOMPRESS` | the text, in steps; `cfb1` enciphers eight blocks for each byte | |
+| `AES_*` with `pbkdf2_hmac` | 65,535 rounds at most | |
+
 ## Tests
 
 `pnpm test:mysql`. The control plane's are in `mysql-control/tests/`: `api.rs` (`/v1/mysql`),
 `sql.rs` (clients and the console on the real engine), `cluster.rs` (two nodes), `nodes.rs` (three nodes that
 freeze, leave and die under many clients, whose every answer is checked afterwards) and `idle.rs` (what an
 unused database costs).
+
+The engine's are in `mysql-engine/tests/`:
+
+- `damage.rs`: every index agrees with its table, through cascades, triggers, one table by two names, and random
+  writes (`ROLL_SEEDS=1..500` for more of them than the twelve a run has).
+- `answers.rs`: an answer is the same by an index and without, in one snapshot, and while others write and alter.
+- `online.rs`: ALTER TABLE beside writers, what its clauses may ask for, and an ALTER that never ended.
+- `node.rs`: what one statement takes of the node's memory and threads. In a release build, one test at a time.
+- `compat.rs`: the answers recorded from the real server. `engine.rs`, `programs.rs`, `partitions.rs`, `load.rs`: the rest.

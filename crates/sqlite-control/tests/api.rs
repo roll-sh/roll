@@ -8,6 +8,7 @@ sqlite_worker::test_worker!();
 use axum::http::StatusCode;
 use common::{Node, now_ms};
 use serde_json::{Value, json};
+use tenant_control::Engine as _;
 
 async fn count(n: &Node, id: &str) -> Value {
     n.ok("POST", &format!("/v1/sqlite/databases/{id}/query"), json!({ "sql": "SELECT COUNT(*) FROM t" })).await["results"][0]["rows"][0][0].clone()
