@@ -29,8 +29,6 @@ const OPENING: Duration = Duration::from_secs(30);
 type Slot = Arc<tokio::sync::Mutex<Option<Open>>>;
 
 struct Open {
-    /// Where its data is. A restore puts the database elsewhere.
-    tenant: String,
     /// Changed for another over the same store when its process ends.
     db: Arc<Db>,
     /// Told of each request.
@@ -158,7 +156,7 @@ impl Engine {
             let payer = self.payer(id);
             let store = self.store.open(&d.tenant).await.map_err(stored)?;
             let db = self.over(id, &payer, store)?;
-            Ok(Open { tenant: d.tenant, db, asked: Arc::default(), payer })
+            Ok(Open { db, asked: Arc::default(), payer })
         };
         let opened: Result<Open> = opening.await;
         let o = match opened {
