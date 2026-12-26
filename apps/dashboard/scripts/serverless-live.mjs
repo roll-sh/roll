@@ -98,7 +98,8 @@ async function walk(browser, kind) {
     const box = page.getByRole("textbox", { name: "SQL" });
     await box.fill("delete from orders");
     await box.press("Control+Enter");
-    const yes = page.getByRole("button", { name: `Run on ${name}-try` });
+    // (The page has a button of the same name.)
+    const yes = page.getByRole("alertdialog").or(page.getByRole("dialog")).getByRole("button", { name: `Run on ${name}-try` });
     await yes.waitFor({ timeout: 8000 });
     const answered = page.waitForResponse((r) => r.url().includes("/query") && r.request().method() === "POST");
     await yes.click();

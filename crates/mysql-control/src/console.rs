@@ -267,8 +267,13 @@ fn param(v: &Out) -> mysql_types::Result<Param> {
 }
 
 #[cfg(test)]
+#[path = "../../tenant-log/tests/common/mod.rs"]
+mod bucket;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use tenant_control::Error::{Busy, Uncertain};
     use mysql_types::{DateTime, Decimal};
 
     fn done() -> Done {
@@ -328,16 +333,6 @@ mod tests {
         assert_eq!(param(&Out::Integer(u64::MAX.into())).unwrap().value, Value::UInt(u64::MAX));
         assert_eq!(param(&Out::Integer(i128::from(u64::MAX) + 1)).unwrap_err().code, 1264);
     }
-}
-
-#[cfg(test)]
-#[path = "../../tenant-log/tests/common/mod.rs"]
-mod bucket;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tenant_control::Error::{Busy, Uncertain};
 
     /// "Try again" is only said of what isn't stored: whoever does it would have their row twice.
     #[tokio::test(flavor = "multi_thread")]
