@@ -707,12 +707,13 @@ impl Binder<'_> {
         let name = self.name(&n.name)?;
         self.may_name(&name)?;
         self.may_use(&name, &alias, false)?;
-        let relation = match self.relations.get(&name) {
+        let called = self.called(&name);
+        let relation = match self.relations.get(&called) {
             Some(Some(r)) => r.clone(),
             Some(None) => return Err(Error::new(1146, format!("Table '{}.{}' doesn't exist", name.schema, name.name)).into()),
             None => {
-                if !self.missing.contains(&name) {
-                    self.missing.push(name);
+                if !self.missing.contains(&called) {
+                    self.missing.push(called);
                 }
                 return Ok((Tree::Item(usize::MAX), vec![]));
             }

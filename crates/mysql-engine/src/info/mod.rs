@@ -1,6 +1,7 @@
 //! information_schema, and what applications read of `mysql` and `performance_schema`: tables whose
 //! rows are made from the catalog and the session when a statement names them.
 
+use crate::access::named::canonical;
 use crate::access::rights::Rights;
 use crate::catalog::{DefaultValue, Index, IndexKind, Relation, Schema, Table, keys};
 use crate::ddl;
@@ -51,7 +52,7 @@ fn definitions(sql: &[u8]) -> Vec<Table> {
 
 /// A schema of the server's own, whose tables are made here.
 pub fn is_system(schema: &str) -> bool {
-    ["information_schema", "mysql", "performance_schema"].iter().any(|s| s.eq_ignore_ascii_case(schema))
+    ["information_schema", "mysql", "performance_schema"].contains(&canonical(schema))
 }
 
 /// Those that are among the databases a client is shown. `mysql` isn't: a dump of all databases would
@@ -283,11 +284,15 @@ impl Session {
                 }
             }).await?,
             "KEY_COLUMN_USAGE" => {
+                let rights = self.rights.clone();
+                let shown = |t: &Table, c: Option<&crate::catalog::Column>| {
+                    c.is_some_and(|c| !rights.column_shown(&Name { schema: t.schema.clone(), name: t.name.clone() }, &c.name).is_empty())
+                };
                 self.each_index(&mut out, |t, i, out| {
                     if !i.is_unique() {
                         return;
                     }
-                    for (at, p) in i.parts.iter().enumerate() {
+                    for (at, p) in i.parts.iter().enumerate().filter(|(_, p)| shown(t, t.column_by_id(p.column))) {
                         let mut row = vec![s("def"), s(&t.schema), s(&i.name), s("def"), s(&t.schema), s(&t.name), opt(t.column_by_id(p.column).map(|c| s(&c.name))), n(at as u64 + 1)];
                         row.resize(12, Value::Null);
                         out.push(row);
@@ -295,7 +300,7 @@ impl Session {
                 }).await?;
                 self.each_table(&mut out, |t, out| {
                     for f in &t.foreign_keys {
-                        for (at, (c, parent)) in f.columns.iter().zip(&f.parent_columns).enumerate() {
+                        for (at, (c, parent)) in f.columns.iter().zip(&f.parent_columns).enumerate().filter(|(_, (c, _))| shown(t, t.column_by_id(**c))) {
                             let place = n(at as u64 + 1);
                             out.push(vec![
                                 s("def"), s(&t.schema), s(&f.name), s("def"), s(&t.schema), s(&t.name), opt(t.column_by_id(*c).map(|c| s(&c.name))),
@@ -385,7 +390,7 @@ impl Session {
         Ok(out)
     }
 
-    async fn each_table(&self, out: &mut Vec<Row>, f: fn(&Table, &mut Vec<Row>)) -> Result<()> {
+    async fn each_table(&self, out: &mut Vec<Row>, f: impl Fn(&Table, &mut Vec<Row>) + Send) -> Result<()> {
         for (_, relations) in self.everything().await? {
             for r in &relations {
                 if let Relation::Table(t) = r {
@@ -396,7 +401,7 @@ impl Session {
         Ok(())
     }
 
-    async fn each_index(&self, out: &mut Vec<Row>, f: fn(&Table, &Index, &mut Vec<Row>)) -> Result<()> {
+    async fn each_index(&self, out: &mut Vec<Row>, f: impl Fn(&Table, &Index, &mut Vec<Row>) + Send) -> Result<()> {
         for (_, relations) in self.everything().await? {
             for r in &relations {
                 if let Relation::Table(t) = r {

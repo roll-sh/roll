@@ -403,8 +403,9 @@ impl Binder<'_> {
     fn insert_target(&mut self, i: &ast::Insert) -> Bound<Destination> {
         let n = self.name(&i.table)?;
         self.may_use(&n, &n.name, true)?;
-        let table = match self.relations.get(&n) {
-            None => return Err(Fail::Missing(vec![n])),
+        let called = self.called(&n);
+        let table = match self.relations.get(&called) {
+            None => return Err(Fail::Missing(vec![called])),
             Some(None) => return Err(Error::new(1146, format!("Table '{}.{}' doesn't exist", n.schema, n.name)).into()),
             Some(Some(r)) => match &**r {
                 Relation::Table(t) => t.clone(),

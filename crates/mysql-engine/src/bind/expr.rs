@@ -279,6 +279,7 @@ impl Binder<'_> {
         let mut asked = Vec::with_capacity(columns.len());
         for c in columns {
             let (t, n) = find(b, c, clause)?.ok_or_else(|| unknown_column(c, clause))?;
+            self.may_read(&b.tables[t], n)?;
             let source = b.tables[t].columns[n].source.as_ref().filter(|_| at.is_none_or(|a| a == t)).ok_or_else(none)?;
             at = Some(t);
             asked.push(source.table.columns[source.column].id);
@@ -495,6 +496,11 @@ impl Binder<'_> {
 
     /// A stored function.
     fn stored(&mut self, name: &ast::ObjectName, args: Vec<Expr>, written: &[ast::Expr]) -> Bound<Expr> {
+        if let Some((code, what)) = &self.refuses {
+            let quoted = crate::show::quoted;
+            let schema = name.schema.as_ref().map_or(String::new(), |s| format!("{}.", quoted(&s.name)));
+            return Err(Error::new(*code, format!("{what}: {schema}{}.", quoted(&name.name.name))).into());
+        }
         let n = self.name(name)?;
         if self.naming != Naming::Free {
             self.settings.reader.rights.routine(true, &n, Privileges::EXECUTE)?;
@@ -503,7 +509,7 @@ impl Binder<'_> {
         let routine = match self.settings.functions.get(&key) {
             Some(Some(r)) => r.clone(),
             Some(None) => return Err(Error::new(1305, format!("FUNCTION {}.{} does not exist", n.schema, n.name)).into()),
-            None => return Err(Fail::Missing(vec![key])),
+            None => return Err(Fail::Missing(vec![Called { name: key, shared: false }])),
         };
         if routine.params.len() != args.len() {
             return Err(wrong_arguments(&routine, args.len()).into());

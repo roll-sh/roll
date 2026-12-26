@@ -231,7 +231,9 @@ impl Session {
     async fn table_seen(&mut self, name: &ast::ObjectName) -> Result<Table> {
         let mut t = self.table_named(name).await?;
         let n = self.full_name(name)?;
-        t.columns.retain(|c| !self.rights.column_shown(&n, &c.name).is_empty());
+        if !self.rights.is_own(&n) {
+            t.columns.retain(|c| !self.rights.column_shown(&n, &c.name).is_empty());
+        }
         Ok(t)
     }
 
@@ -277,7 +279,7 @@ impl Session {
         let name = Name { schema: String::new(), name: "show".into() };
         let mut table = Table::NONE;
         (table.name, table.next_column, table.columns) = (name.name.clone(), made.len() as u32, made);
-        let relations = [(name, Some(Arc::new(Relation::Made(Arc::new(table), Arc::new(rows)))))].into();
+        let relations = [(crate::bind::Called { name, shared: false }, Some(Arc::new(Relation::Made(Arc::new(table), Arc::new(rows)))))].into();
         let from = ast::NamedTable { name: ast::ObjectName { schema: Some(ident("")), name: ident("show") }, partitions: vec![], alias: None, index_hints: vec![] };
         let select = ast::Select {
             hints: vec![], options: Default::default(), items: vec![ast::SelectItem::Wildcard { schema: None, table: None, span }],
@@ -290,7 +292,7 @@ impl Session {
 
     async fn schema_of(&self, name: Option<&ast::Ident>) -> Result<String> {
         let name = match (name, &self.database) {
-            (Some(n), _) => n.name.clone(),
+            (Some(n), _) => crate::access::named::canonical(&n.name).into(),
             (None, Some(d)) => d.clone(),
             (None, None) => return Err(Error::new(1046, "No database selected")),
         };

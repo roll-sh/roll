@@ -141,6 +141,8 @@ pub trait Names {
     fn join(&mut self, join: &mut Join);
     /// A variable or a parameter.
     fn variable(&mut self) {}
+    /// Any expression, before those under it.
+    fn expression(&mut self, _: &mut Expr) {}
 }
 
 pub fn names(q: &mut Query, f: &mut impl Names) {
@@ -205,6 +207,7 @@ pub fn expr(e: &mut Expr, f: &mut impl Names) {
 }
 
 fn expr_here(e: &mut Expr, f: &mut impl Names) {
+    f.expression(e);
     match &mut e.kind {
         A::Column(name) | A::Values(name) => f.column(name),
         A::Default(name) => name.iter_mut().for_each(|n| f.column(n)),

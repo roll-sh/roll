@@ -1,58 +1,7 @@
-//! Reviewer rv-access: the way round the privileges. `tests/access/rv_*.txt` has what a real 8.4.13
-//! answered; the tests under it are about what only roll has.
+//! Ways round the privileges that a review found, where only roll has them: its own user, users of its
+//! API, requests that only read. Those that a real server has too are in `tests/access/`.
 
 use super::*;
-
-async fn compare(name: &str) {
-    let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/access/{name}.txt"))).unwrap();
-    let mut wrong = vec![];
-    for (line, theirs, ours) in play(name, &text).await {
-        if !same(line.split_once(": ").unwrap().1, theirs.clone(), ours.clone()) {
-            wrong.push(format!("{line}\n  theirs: {}\n  ours:   {}", theirs.join("\n          "), ours.join("\n          ")));
-        }
-    }
-    assert!(wrong.is_empty(), "{} lines:\n{}", wrong.len(), wrong.join("\n"));
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn rv_a_name_is_looked_up_once() {
-    compare("rv_names").await
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn rv_a_temporary_table_opens_nothing() {
-    compare("rv_temp").await
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn rv_a_triggers_definer_needs_the_table() {
-    compare("rv_triggers").await
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn rv_columns_that_arent_ones_own() {
-    compare("rv_columns").await
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn rv_giving_and_taking() {
-    compare("rv_grants").await
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn rv_definers_and_closed_schemas() {
-    compare("rv_definer").await
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn rv_functions_in_a_tables_definition() {
-    compare("rv_funcs").await
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn rv_patterns_texts_and_defaults() {
-    compare("rv_more").await
-}
 
 async fn code(s: &mut Session, sql: &str) -> u16 {
     s.execute(sql.as_bytes(), &mut Text::default()).await.map_or_else(|e| e.code, |_| 0)
@@ -121,6 +70,19 @@ async fn rv_nobody_changes_rolls_own_user() {
     let revoked = code(&mut app, "REVOKE ALL PRIVILEGES, GRANT OPTION FROM 'roll'@'%'").await;
     assert_eq!(code(&mut app, "SELECT a FROM app.v").await, 0, "the REVOKE answered {revoked}");
     assert_ne!(revoked, 0);
+}
+
+/// Nor does it become everybody's role by a setting.
+#[tokio::test(flavor = "multi_thread")]
+async fn rv_rolls_own_user_is_nobodys_role() {
+    let s = with_root(&Arc::default()).await;
+    let mut root = log_in(&s.engine, "root", None).await.unwrap();
+    assert_eq!(code(&mut root, "CREATE USER low").await, 0);
+    for sql in ["SET GLOBAL mandatory_roles = 'roll'", "GRANT roll TO low", "GRANT SELECT ON *.* TO roll", "ALTER USER low DEFAULT ROLE roll", "CREATE USER roll", "RENAME USER low TO roll"] {
+        assert_ne!(code(&mut root, sql).await, 0, "{sql}");
+    }
+    let mut low = log_in(&s.engine, "low", None).await.unwrap();
+    assert_eq!(code(&mut low, "SET ROLE roll").await, 3530);
 }
 
 /// Requests over the HTTP API all run as `roll`: one that may only read sees what the others say, and
