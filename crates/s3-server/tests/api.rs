@@ -1470,6 +1470,31 @@ async fn multipart_errors() {
     assert_eq!(seen, ids, "every upload exactly once");
 }
 
+/// Ending old unfinished uploads keeps to one folder: older ones outside it and a young one in it stay.
+#[tokio::test(flavor = "multi_thread")]
+async fn old_uploads_end_only_in_their_folder() {
+    let t = start().await;
+    bucket(&t, "data").await;
+    let begin = async |key: &str| {
+        t.client.create_multipart_upload().bucket("data").key(key).send().await.unwrap();
+    };
+    for key in ["code/repo_a/clone/full.pack", "code/release-assets/repo_a/x", "codex/other", "s3/blobs/ab/customers", "top"] {
+        begin(key).await;
+    }
+    // Times are to the second in some answers.
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let cut = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    begin("code/repo_a/clone/young.pack").await;
+    assert_eq!(s3_store::abort_uploads(&t.client, "data", "code/", cut).await.unwrap(), 2);
+    let left = t.client.list_multipart_uploads().bucket("data").send().await.unwrap();
+    let left: Vec<_> = left.uploads().iter().filter_map(|u| u.key()).collect();
+    assert_eq!(left, ["code/repo_a/clone/young.pack", "codex/other", "s3/blobs/ab/customers", "top"]);
+    for under in ["", "/", "code", "s3/", "s3/blobs/"] {
+        assert!(s3_store::abort_uploads(&t.client, "data", under, i64::MAX).await.is_err(), "{under:?}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn cors_details() {
     let t = start().await;

@@ -64,7 +64,9 @@ Other settings:
   the gateway's hot-object cache. `0` turns a tier off. Entries are keyed by blob, so they're
   never stale; see [architecture](architecture.md#gateway-cache-s3-serversrccachers).
 - `ROLL_CDN_ORIGIN_SECRET`: the secret the Cloudflare Worker (`apps/cdn-worker`) sends in
-  `X-Roll-CDN-Auth`; without it CDN requests are refused. The rest of the CDN (hostname, zone,
+  `X-Roll-CDN-Auth`; without it CDN requests are refused. The Worker's other secrets
+  (`roll storage cdn --worker`) open private files: keep them like passwords
+  ([what each one opens](api.md)). The rest of the CDN (hostname, zone,
   API token, routes) is set with `roll storage cdn` or `PATCH /v1/storage/cdn`, a bucket's
   with `roll storage update <bucket> --cdn mutable|immutable|off`; see
   [architecture](architecture.md#cdn-cloudflare).

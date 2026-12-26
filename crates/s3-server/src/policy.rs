@@ -147,8 +147,9 @@ impl Op {
         match self {
             StringEquals | StringNotEquals => have == want,
             StringEqualsIgnoreCase | StringNotEqualsIgnoreCase => have.eq_ignore_ascii_case(want),
-            StringLike | StringNotLike | ArnLike | ArnNotLike => wildcard(want, have, false),
-            ArnEquals | ArnNotEquals => have == want,
+            StringLike | StringNotLike => wildcard(want, have, false),
+            // IAM: `ArnEquals` and `ArnLike` behave identically, and so do their opposites.
+            ArnEquals | ArnLike | ArnNotEquals | ArnNotLike => arn_matches(want, have),
             NumericEquals | NumericNotEquals | NumericLessThan | NumericLessThanEquals | NumericGreaterThan | NumericGreaterThanEquals => {
                 let (Ok(h), Ok(w)) = (have.trim().parse::<f64>(), want.trim().parse::<f64>()) else { return false };
                 match self {
@@ -1057,8 +1058,8 @@ impl Condition {
         }
         match self.op {
             Op::IpAddress => self.key == "aws:sourceip" && self.values.iter().all(|v| v.parse::<ipnet::IpNet>().map_or(true, |n| n.prefix_len() >= if n.addr().is_ipv4() { 8 } else { 32 })),
-            Op::StringEquals | Op::StringEqualsIgnoreCase | Op::ArnEquals => FIXED.contains(&self.key.as_str()),
-            Op::StringLike | Op::ArnLike => FIXED.contains(&self.key.as_str()) && self.values.iter().all(|v| !v.contains(['*', '?'])),
+            Op::StringEquals | Op::StringEqualsIgnoreCase => FIXED.contains(&self.key.as_str()),
+            Op::StringLike | Op::ArnEquals | Op::ArnLike => FIXED.contains(&self.key.as_str()) && self.values.iter().all(|v| !v.contains(['*', '?'])),
             _ => false,
         }
     }
@@ -1104,6 +1105,17 @@ fn resource_matches(pattern: &str, resource: &str) -> bool {
     wildcard(&normalize(pattern), &normalize(resource), false)
 }
 
+/// An ARN against a condition's, as IAM compares them: each of the six parts between the colons by
+/// itself (the last one may hold more colons), so a wildcard stays within its part. What isn't written
+/// in six parts (`*`, `arn:aws:iam::*`) is compared as a whole.
+fn arn_matches(pattern: &str, arn: &str) -> bool {
+    let (p, a): (Vec<&str>, Vec<&str>) = (pattern.splitn(6, ':').collect(), arn.splitn(6, ':').collect());
+    if p.len() < 6 {
+        return wildcard(pattern, arn, false);
+    }
+    a.len() == 6 && p.iter().zip(&a).all(|(p, a)| wildcard(p, a, false))
+}
+
 /// IAM wildcards: `*` any run of characters, `?` any one.
 pub(crate) fn wildcard(pattern: &str, value: &str, ignore_case: bool) -> bool {
     let (p, v): (Vec<char>, Vec<char>) = if ignore_case {
@@ -1115,13 +1127,13 @@ pub(crate) fn wildcard(pattern: &str, value: &str, ignore_case: bool) -> bool {
     let (mut i, mut j) = (0usize, 0usize);
     let (mut star, mut mark) = (None::<usize>, 0usize);
     while j < v.len() {
-        if i < p.len() && (p[i] == '?' || p[i] == v[j]) {
-            i += 1;
-            j += 1;
-        } else if i < p.len() && p[i] == '*' {
+        if i < p.len() && p[i] == '*' {
             star = Some(i);
             mark = j;
             i += 1;
+        } else if i < p.len() && (p[i] == '?' || p[i] == v[j]) {
+            i += 1;
+            j += 1;
         } else if let Some(s) = star {
             i = s + 1;
             mark += 1;
@@ -1352,6 +1364,91 @@ mod tests {
         assert!(!wildcard("*a*b", "xxaxxbxxc", false));
     }
 
+    /// A key may hold any character: a pattern covers what's under it whatever the names are.
+    #[test]
+    fn patterns_cover_every_name() {
+        for (pattern, value, says) in [
+            ("private/*", "private/*x", true),
+            ("private/*", "private/**", true),
+            ("private/*", "private/a*b", true),
+            ("private/*", "private/*", true),
+            ("*/x", "*a/x", true),
+            ("private/?*", "private/**x", true),
+            ("private/a?c*", "private/a*c*d", true),
+            ("private/*?", "private/*", true),
+            ("private/*.gz", "private/*x", false),
+            ("private/?", "private/*x", false),
+            ("private/*", "public/*x", false),
+        ] {
+            assert_eq!(wildcard(pattern, value, false), says, "{pattern} {value}");
+            assert_eq!(wildcard(&pattern.to_uppercase(), value, true), says, "{pattern} {value}");
+        }
+
+        let bucket = policy(serde_json::json!({"Statement": [
+            {"Effect": "Allow", "Principal": "*", "Action": "s3:*", "Resource": ["arn:aws:s3:::bkt", "arn:aws:s3:::bkt/*"]},
+            {"Effect": "Deny", "Principal": "*", "Action": "s3:*", "Resource": ["arn:aws:s3:::bkt/private/*", "arn:aws:s3:::bkt/key?/*"]},
+        ]}));
+        let user = Policy::parse_identity(
+            br#"{"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Action":"s3:*","Resource":"*"},
+                {"Effect":"Deny","Action":"s3:*","Resource":["arn:aws:s3:::bkt/private/*","arn:aws:s3:::bkt/key?/*"]},
+                {"Effect":"Deny","Action":"s3:ListBucket","Resource":"arn:aws:s3:::bkt","Condition":{"StringNotLike":{"s3:prefix":"open/*"}}},
+                {"Effect":"Deny","Action":"s3:ListBucketVersions","Resource":"arn:aws:s3:::bkt","Condition":{"StringLike":{"s3:prefix":"private/*"}}}]}"#,
+            4096,
+        )
+        .unwrap();
+        for (key, says) in [("private/x", Decision::Deny), ("private/*x", Decision::Deny), ("private/**", Decision::Deny), ("private/a*b", Decision::Deny), ("key1/*x", Decision::Deny), ("open/*x", Decision::Allow)] {
+            let on = format!("arn:aws:s3:::bkt/{key}");
+            assert_eq!(bucket.eval(&Principal::Anonymous, &acct(), "s3:GetObject", &on, &req(&[])), says, "{key}");
+            assert_eq!(user.decide("s3:GetObject", &on, &req(&[])), says, "{key}");
+        }
+        for (prefix, one, other) in [("open/x", Decision::Allow, Decision::Allow), ("open/*x", Decision::Allow, Decision::Allow), ("private/*x", Decision::Deny, Decision::Deny)] {
+            let asked = req(&[("s3:prefix", prefix)]);
+            assert_eq!(user.decide("s3:ListBucket", "arn:aws:s3:::bkt", &asked), one, "{prefix}");
+            assert_eq!(user.decide("s3:ListBucketVersions", "arn:aws:s3:::bkt", &asked), other, "{prefix}");
+        }
+    }
+
+    /// `ArnEquals` and `ArnLike` say the same, and so do their opposites.
+    #[test]
+    fn arns_in_conditions() {
+        let app = "arn:aws:iam::111122223333:role/app-one";
+        for (want, have, says) in [
+            (app, app, true),
+            ("arn:aws:iam::111122223333:role/App-one", app, false),
+            ("arn:aws:iam::111122223333:role/app-*", app, true),
+            ("arn:aws:iam::111122223333:role/app-on?", app, true),
+            ("arn:aws:iam::111122223333:role/app-?", app, false),
+            ("arn:aws:iam::*:role/app-one", app, true),
+            ("arn:aws:iam::444455556666:*", app, false),
+            // Each part by itself; the last may hold colons.
+            ("arn:aws:*::111122223333:role/app-one", app, true),
+            ("arn:aws:iam:*:111122223333:role/app-one", app, true),
+            ("arn:aws:iam::*:two", "arn:aws:iam::111122223333:one:two", false),
+            ("arn:aws:iam::111122223333:*", "arn:aws:iam::111122223333:one:two", true),
+            // Not written in six parts.
+            ("*", app, true),
+            ("arn:aws:iam::*", app, true),
+            ("arn:aws:s3::*", app, false),
+        ] {
+            for op in [Op::ArnEquals, Op::ArnLike, Op::ArnNotEquals, Op::ArnNotLike] {
+                assert_eq!(op.test(have, want), says, "{op:?} {want} {have}");
+            }
+        }
+
+        let role = |name: &str| req(&[("aws:principalarn", &format!("arn:aws:iam::111122223333:role/{name}"))]);
+        for (is, isnt) in [("ArnEquals", "ArnNotEquals"), ("ArnLike", "ArnNotLike")] {
+            let p = policy(serde_json::json!({"Statement": [
+                {"Effect": "Allow", "Principal": "*", "Action": "s3:*", "Resource": "arn:aws:s3:::bkt/*"},
+                {"Effect": "Deny", "Principal": "*", "Action": "s3:PutObject", "Resource": "arn:aws:s3:::bkt/*", "Condition": {is: {"aws:PrincipalArn": "arn:aws:iam::111122223333:role/temp-*"}}},
+                {"Effect": "Deny", "Principal": "*", "Action": "s3:DeleteObject", "Resource": "arn:aws:s3:::bkt/*", "Condition": {isnt: {"aws:PrincipalArn": "arn:aws:iam::111122223333:role/ops-*"}}},
+            ]}));
+            let says = |action: &str, name: &str| p.eval(&Principal::Anonymous, &acct(), action, OBJ, &role(name));
+            assert_eq!((says("s3:PutObject", "temp-1"), says("s3:PutObject", "ops-1")), (Decision::Deny, Decision::Allow), "{is}");
+            assert_eq!((says("s3:DeleteObject", "temp-1"), says("s3:DeleteObject", "ops-1")), (Decision::Deny, Decision::Allow), "{isnt}");
+        }
+    }
+
     #[test]
     fn public_read() {
         let p = policy(serde_json::json!({
@@ -1505,6 +1602,11 @@ mod tests {
         assert!(!public(serde_json::json!({"StringEquals": {"aws:SourceVpc": "vpc-1"}})));
         assert!(public(serde_json::json!({"StringLike": {"aws:SourceVpc": "vpc-*"}})));
         assert!(public(serde_json::json!({"StringEquals": {"s3:prefix": "x"}})));
+        for op in ["ArnEquals", "ArnLike"] {
+            assert!(!public(serde_json::json!({op: {"aws:SourceArn": "arn:aws:s3:::one"}})), "{op}");
+            assert!(public(serde_json::json!({op: {"aws:SourceArn": "arn:aws:s3:::*"}})), "{op}");
+            assert!(public(serde_json::json!({op: {"aws:SourceArn": ["arn:aws:s3:::one", "arn:aws:s3:::tw?"]}})), "{op}");
+        }
         let deny = policy(serde_json::json!({"Statement": {"Effect": "Deny", "Principal": "*", "Action": "s3:*", "Resource": "arn:aws:s3:::bkt/*"}}));
         assert!(!deny.is_public());
     }

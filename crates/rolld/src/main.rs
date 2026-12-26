@@ -1964,6 +1964,7 @@ async fn start_code(
     code.start_reviewer();
     // Webhook deliveries pick up where they left off (landings while the daemon was down too).
     code.start_webhooks();
+    code::end_unfinished_uploads(&code, storage);
     // Sandboxes' reconcilers (on a cluster each starts where its owner's agents are).
     if let Some(b) = code.sandboxes.backend_name() {
         info!(backend = b, "roll code: sandboxes on");
