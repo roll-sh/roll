@@ -34,6 +34,35 @@ Each has a test that measures it: "The budget" below.
 | First point read of a sleeping database | at most 3 sequential round trips, under 25 ms of our own time | the same files |
 | Commits by 100 busy databases in one second (after the first two of a wake) | at most the uploads one busy database makes | `tenant-log/tests/cost.rs` |
 
+**Measured for roll sqlite** (2026-12-26, a 4 vCPU cloud machine under gVisor, object storage in a
+local directory). `ROLL_IDLE_DATABASES=10000 ROLL_IDLE_SECONDS=60` with `sqlite-control/tests/idle.rs`
+counts every byte the process allocated, and every request to object storage:
+
+| Databases made, used once and asleep | Bytes still held | Requests to object storage in 60 s |
+| ---: | ---: | ---: |
+| 1,000 | 2,333 to 3,608 (three runs) | none in 5 s |
+| 10,000 | 19,156 | none |
+
+What is left doesn't belong to a database: the rooms of the log's map of open databases and of the
+catalog's prepared statements, which depend on how many were open at once. `ROLL_IDLE_WHO=1` lists who
+allocated what is held.
+
+A whole rolld (the `fleet` build, roll sqlite and roll mysql on) that had 10,000 roll sqlite databases,
+beside one started at the same time that never had any, from 100 s after the last one was used:
+
+| | never had one | had 10,000 |
+| --- | ---: | ---: |
+| Resident memory, at the start | 611 MB | 604 MB |
+| Resident memory, asleep | 606 MB | 614 MB |
+| Processor time in 60 s | 1.3 s | 1.5 s |
+| Child processes | 0 | 0 |
+
+The same with 200 databases: 12 MB more, and 0.9 s against 1.2 s. So both differences are the two
+processes' own, not the databases'. (The processor time is the rest of rolld's: a node of only roll
+sqlite takes 10 ms in 60 s, and after 3,000 databases none from the tenth second on.) The first answer of
+one that slept took 205 ms (the median of 20, worst 1.7 s), a process for its SQLite included; what
+object storage adds is in [sqlite-pages.md](sqlite-pages.md).
+
 ## The layers
 
 ```text
