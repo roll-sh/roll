@@ -7,7 +7,7 @@ A database engine in Rust that speaks PostgreSQL's wire protocol and SQL and aim
 - permission checks that PostgreSQL makes and the engine doesn't yet, so don't let roles you don't trust share a server;
 - cases in which an index can be damaged or miss rows.
 
-Left out here until they are written anew, since their origin doesn't fit this repository's licence: conversion between BIG5 and EUC_TW or MULE_INTERNAL (an error), and the genetic search for joins of 12 and more relations (planned by the full search: slow, and it can't be cancelled while it plans). The goldens `encoding_convert` and `a361_join_search` fail for that reason.
+Left out here until it is written anew, since its origin doesn't fit this repository's licence: the genetic search for joins of 12 and more relations. They are planned by the full search, which can take long; a cancel or `statement_timeout` ends it. The golden `a361_join_search` is skipped for that reason.
 
 Don't keep data in it that you can't lose.
 

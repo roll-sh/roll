@@ -3,7 +3,6 @@
 //! compute_trivial_stats), array_typanalyze and range_typanalyze do.
 
 use super::Ddl;
-use crate::session::maintain::AsOwner;
 use crate::catalog::{ColStats, IndexKey, RelStats, StatExt, StatExtData, StatSlot, Table, relsize};
 use crate::error::Result;
 use crate::error::code;
@@ -60,7 +59,7 @@ impl Ddl<'_, '_> {
     /// `system::initdb_colstats`), and its pg_class counts.
     pub(super) fn analyze_catalog(&mut self, st: crate::catalog::system::SysTable, only: &[String]) -> Result<()> {
         let t = crate::sql::paths::sys_table(st);
-        let rows = self.analyze_columns(&self.as_owner_of(&t), &t, only, false)?.unwrap_or(0);
+        let rows = self.as_owner(t.owner, |d| d.analyze_columns(&t, only, false))?.unwrap_or(0);
         let pages = crate::sql::paths::sys_size(st, self.ctx).pages as i32;
         // (relallvisible: visibilitymap_count, the pages initdb's or the last VACUUM's
         // left all-visible.)
@@ -83,7 +82,6 @@ impl Ddl<'_, '_> {
     /// then its children).
     pub(super) fn analyze_columns(
         &mut self,
-        owner: &AsOwner,
         t: &Table,
         only: &[String],
         inherit: bool,
@@ -400,7 +398,7 @@ impl Ddl<'_, '_> {
             }
         }
         store(&mut self.cat.colstats, t.oid, inherit, computed);
-        self.analyze_statistics(owner, t, &targets, &sample, total as f64, inherit, &fmt)?;
+        self.analyze_statistics(t, &targets, &sample, total as f64, inherit, &fmt)?;
         for (bix, cols) in index_targets {
             let mut keys: Vec<Vec<Value>> = Vec::new();
             for row in &sample {
@@ -489,7 +487,6 @@ impl Ddl<'_, '_> {
     /// `targets`: the columns analyzed; objects using any other column are skipped.
     fn analyze_statistics(
         &mut self,
-        _: &AsOwner,
         t: &Table,
         targets: &[Target],
         sample: &[Row],

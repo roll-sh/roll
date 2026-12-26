@@ -2,7 +2,7 @@
 //! table-rewrite machinery they share.
 
 use super::rights::{Done, Mine};
-use crate::session::maintain::AsOwner;
+use crate::session::maintain::{AsOwner, Operation};
 use super::{Ddl, def_elems};
 use crate::catalog::system;
 use crate::catalog::{
@@ -13,7 +13,7 @@ use crate::error::{Error, Result, code};
 use crate::exec::scan::{data_key, index_entry_key, index_value_prefix};
 use crate::exec::{Row, collect};
 use crate::sql::binder::ast::{self, inner, names, with_pos};
-use crate::sql::binder::{Clause, Transitions, bound_indexes, resolve_type_name, serial_type};
+use crate::sql::binder::{Clause, Transitions, resolve_type_name, serial_type};
 use crate::sql::expr::{Expr, eval};
 use crate::sql::plan::{BoundIndex, OutCol};
 use crate::txn::catmerge;
@@ -1500,7 +1500,7 @@ impl Ddl<'_, '_> {
                 .detail("A generated column cannot reference another generated column."));
             }
         }
-        if !e.is_immutable() {
+        if !e.is_immutable_after_planning() {
             return Err(Error::new(
                 code::INVALID_OBJECT_DEFINITION,
                 "generation expression is not immutable",
@@ -2930,27 +2930,22 @@ impl Ddl<'_, '_> {
         if existing {
             self.build_index(t, &index)?;
             self.check_xmin_after_build(t, index.oid, None)?;
-            self.validate_exclusion(t, ix_oid, &name)?;
+            self.as_owner(t.owner, |d| d.validate_exclusion(t, ix_oid, &name))?;
         } else {
             crate::exec::sizing::index_created(t.oid, ix_oid, crate::exec::sizing::models_build(&index.method), self.ctx);
         }
         Ok(())
     }
 
-    /// Existing rows must not conflict with each other under a new exclusion constraint.
+    /// Existing rows must not conflict with each other under a new exclusion constraint. (As the table's owner:
+    /// IndexCheckExclusion is in index_build.)
     fn validate_exclusion(&self, t: &Table, ix_oid: u32, name: &str) -> Result<()> {
         let ta = Arc::new(t.clone());
         let mut b = self.binder();
         b.cat = Arc::new(self.cat.clone());
-        let Some(bix) = b
-            .bound_indexes(&ta)?
-            .into_iter()
-            .find(|b| b.index.oid == ix_oid)
-        else {
+        let Some(bix) = b.bound_index(&ta, ix_oid)? else {
             return Ok(());
         };
-        // (IndexCheckExclusion is in index_build.)
-        let _owner = self.as_owner_of(t);
         for (dkey, row) in self.table_rows(t)? {
             let Some(vals) = crate::exec::dml::index_values(&bix, &row, self.ctx)? else {
                 continue;
@@ -3766,18 +3761,22 @@ impl Ddl<'_, '_> {
     /// they are read, where 18.6's table_index_validate_scan reads the table and merges it
     /// with the index's sorted TIDs (pg_stat counts one scan, of those rows).
     pub(super) fn validate_index(&mut self, t: &Table, ix: &Index, changed: &[Vec<u8>]) -> Result<()> {
+        self.qualify_index(ix.oid)?;
+        self.as_owner(t.owner, |d| d.validate_index_entries(t, ix, changed))
+    }
+
+    fn validate_index_entries(&mut self, t: &Table, ix: &Index, changed: &[Vec<u8>]) -> Result<()> {
         let ta = Arc::new(t.clone());
         // (Bound INVALID as it is, from this command's catalog: `build_index`'s way.)
         let mut b = self.binder();
         b.cat = Arc::new(self.cat.clone());
-        let Some(bix) = b.bound_indexes_all(&ta)?.into_iter().find(|b| b.index.oid == ix.oid) else {
+        let Some(bix) = b.bound_index(&ta, ix.oid)? else {
             return Err(crate::error::internal("index not found"));
         };
         if !crate::exec::scan::stores_entries(&bix) {
             return Ok(());
         }
         crate::exec::pgstat::count_seqscan(self.ctx, t.oid);
-        let scope = IndexScope::enter(&bix, self);
         for dkey in changed {
             self.ctx.check()?;
             // (As the transaction's snapshot sees it: a version newer than that, the one before.)
@@ -3788,7 +3787,6 @@ impl Ddl<'_, '_> {
                 crate::exec::dml::validate_entry(t, &bix, &vals, dkey, self.ctx)?;
             }
         }
-        drop(scope);
         Ok(())
     }
 
@@ -3799,8 +3797,18 @@ impl Ddl<'_, '_> {
 
     /// The same build from a CLUSTER's rows when the parallel btree build can take
     /// them. Only then return its measure for the heap swap, else CLUSTER measures
-    /// the stored rows as usual.
+    /// the stored rows as usual. (index_build: the whole of it as the table's owner.)
     pub(super) fn build_index_from(
+        &mut self,
+        t: &Table,
+        ix: &Index,
+        given: Option<&super::parbuild::ClusterRows>,
+    ) -> Result<Option<super::vacuum::RowMeasure>> {
+        self.qualify_index(ix.oid)?;
+        self.as_owner(t.owner, |d| d.build_index_rows(t, ix, given))
+    }
+
+    fn build_index_rows(
         &mut self,
         t: &Table,
         ix: &Index,
@@ -3810,20 +3818,10 @@ impl Ddl<'_, '_> {
         // last_seq_scan and seq_tup_read count it, as heapam_index_build_range_scan's.)
         crate::exec::pgstat::count_seqscan(self.ctx, t.oid);
         let ta = Arc::new(t.clone());
-        let bix = bound_indexes(&ta, self.ctx)?
-            .into_iter()
-            .find(|b| b.index.oid == ix.oid);
-        let bix = match bix {
-            Some(b) => b,
-            None => {
-                let mut b = self.binder();
-                b.cat = Arc::new(self.cat.clone());
-                b.bound_indexes_all(&ta)?
-                    .into_iter()
-                    .find(|b| b.index.oid == ix.oid)
-                    .ok_or_else(|| crate::error::internal("index not found"))?
-            }
-        };
+        let bix = self
+            .binder()
+            .bound_index(&ta, ix.oid)?
+            .ok_or_else(|| crate::error::internal("index not found"))?;
         // (pg_stat_progress_create_index: the table's blocks as known without modelling it.)
         let blocks = crate::exec::sizing::heap_blocks_for_build(t, self.ctx)?;
         let progress = super::idxprogress::IndexProgress::start(self, t, ix, blocks);
@@ -3907,7 +3905,6 @@ impl Ddl<'_, '_> {
         };
         // (A table too big to model is measured in the same pass: its rows read and its keys
         // computed once.)
-        let scope = IndexScope::enter(&bix, self);
         progress.scanning();
         // (With workers, as max_parallel_maintenance_workers has it: `parbuild`.)
         // The parallel build makes the btree model during the merge for integer
@@ -3980,7 +3977,6 @@ impl Ddl<'_, '_> {
                 }
             }
         }
-        drop(scope);
         if serial {
             progress.scanned_all(entries);
         }
@@ -4179,14 +4175,17 @@ impl Ddl<'_, '_> {
         } else {
             crate::exec::dml::truncate_rows(old, self.ctx)?;
         }
+        for i in new.indexes.iter().chain(&new.pkey_index) {
+            self.qualify_index(*i)?;
+        }
         let mut cat2 = self.cat.clone();
         // A scratch copy: oids it would give out aren't taken from the cluster's counter.
         cat2.oids = None;
         cat2.put_table(new.clone());
-        let mut b = self.binder();
-        b.cat = Arc::new(cat2);
         let nt = Arc::new(new.clone());
-        let bixs = b.bound_indexes(&nt)?;
+        // (Its rows are made as the caller, its indexes' values as its owner: reindex_relation's.)
+        let owner = Operation::new(self.ctx, new.owner);
+        let bixs = owner.bound_indexes(&nt, Arc::new(cat2))?;
         let mut written = rekey.then(|| Vec::with_capacity(rows.len()));
         // A NOT VALID not-null isn't checked by a rewrite.
         let invalid_nn: Vec<usize> = new
@@ -4229,7 +4228,7 @@ impl Ddl<'_, '_> {
             return Ok(());
         }
         // With new row ids the heap and all its index entries are fresh.
-        let entries = self.rewrite_rows(new, &mut rows, stay, &checked, &bixs, written.as_mut())?;
+        let entries = self.rewrite_rows(new, &mut rows, stay, &checked, &bixs, &owner, written.as_mut())?;
         // ATRewriteTables has drained the pending rewrites by the time it
         // materializes missing values or adopts a newer snapshot. It already
         // marked the new storage, but the old estimate is still here.
@@ -4313,6 +4312,7 @@ impl Ddl<'_, '_> {
         stay: bool,
         f: &impl Fn(Row) -> Result<Row>,
         bixs: &[BoundIndex],
+        owner: &Operation,
         mut written: Option<&mut Vec<(Vec<u8>, Vec<u8>)>>,
     ) -> Result<RewriteEntries> {
         let rowid_seq = rowid_sequence(new);
@@ -4366,7 +4366,7 @@ impl Ddl<'_, '_> {
                     entries.ends.push(end);
                     continue;
                 }
-                let Some(vals) = index_values(bix, &nr, self)? else {
+                let Some(vals) = owner.index_values(bix, &nr)? else {
                     continue;
                 };
                 if let Some(colls) = dup
@@ -4429,14 +4429,17 @@ impl Ddl<'_, '_> {
         for k in keys {
             self.ctx.txn.borrow_mut().delete(k)?;
         }
+        for i in new.indexes.iter().chain(&new.pkey_index) {
+            self.qualify_index(*i)?;
+        }
         let mut cat2 = self.cat.clone();
         // A scratch copy: oids it would give out aren't taken from the cluster's counter.
         cat2.oids = None;
         cat2.put_table(new.clone());
-        let mut b = self.binder();
-        b.cat = Arc::new(cat2);
         let nt = Arc::new(new.clone());
-        let bixs = b.bound_indexes(&nt)?;
+        // (Its rows are made as the caller, its indexes' values as its owner: reindex_relation's.)
+        let owner = Operation::new(self.ctx, new.owner);
+        let bixs = owner.bound_indexes(&nt, Arc::new(cat2))?;
         let rowid_seq = rowid_sequence(new);
         let mut seen: HashSet<Vec<u8>> = HashSet::new();
         let mut written = Vec::with_capacity(rows.len());
@@ -4475,7 +4478,7 @@ impl Ddl<'_, '_> {
                 dkey
             };
             for bix in bixs.iter().filter(|b| crate::exec::scan::stores_entries(b) && !crate::ext::index_am::is_native(&self.cat, &b.index.method)) {
-                if let Some(vals) = index_values(bix, &row, self)? {
+                if let Some(vals) = owner.index_values(bix, &row)? {
                     self.ctx
                         .txn
                         .borrow_mut()
@@ -4661,7 +4664,7 @@ impl Ddl<'_, '_> {
         // committed (CREATE TABLE AS is analyzed, and those relations locked, before PostgreSQL takes
         // the snapshot it runs with). What lies under them is locked after it.
         self.ctx.txn.borrow_mut().refresh_read_committed_snapshot();
-        let kept = self.ctx.txn.borrow().keep_snapshot();
+        let mut kept = self.ctx.txn.borrow().keep_snapshot();
         if !into.skip_data {
             // (`locked_query`, keeping the binder.)
             while !crate::sql::binder::perms::lock(&bq.perms, self.ctx)? {
@@ -4780,6 +4783,17 @@ impl Ddl<'_, '_> {
         if matview && names_pk_clustered(&t.options) {
             return Err(pk_clustered_unusable(&t, "is a materialized view"));
         }
+        // A materialized view's query as its rule has it, its names qualified. Its first contents are a REFRESH's
+        // (RefreshMatViewByOid), made by its owner to be: that plans and runs the query as stored, the names in its
+        // functions found in pg_catalog. (EXPLAIN ANALYZE runs the query as written, as EXPLAIN of a query.)
+        let stored = match matview {
+            true => {
+                let names: Vec<String> = t.columns.iter().map(|c| c.name.clone()).collect();
+                Some(self.normalized_view_query(q, &bq.cols, &names)?)
+            }
+            false => None,
+        };
+        let as_stored = stored.clone().filter(|_| !into.skip_data && self.ctx.instr.borrow().is_none());
         // The relation exists (with its row type, TOAST table and, for a materialized view,
         // its rule) before the query runs (intorel_startup), so a query failing then has
         // taken their oids.
@@ -4801,16 +4815,18 @@ impl Ddl<'_, '_> {
         } else if !into.skip_data {
             // The refresh's new heap, which the query fills; then the query is planned.
             self.cat.rewrite_heap(&mut t, false);
-            bq = self.binder().bind_statement(q)?;
+            if as_stored.is_none() {
+                bq = self.binder().bind_statement(q)?;
+            }
         }
         if self.ctx.instr.borrow().is_some() {
             *self.ctx.explained.borrow_mut() = Some((bq.plan.clone(), bq.hidden_rtes));
         }
-        if !into.skip_data {
+        if !into.skip_data && as_stored.is_none() {
             // (What lies under a view it reads is waited for only now: planned over it as it is.)
             bq = self.locked_query(bq, |me| me.binder().bind_statement(q))?;
             // (Not by a snapshot of a lock's: DDL's SHARE lock refreshes it.)
-            self.ctx.txn.borrow_mut().restore_snapshot(kept);
+            self.ctx.txn.borrow_mut().restore_snapshot(kept.take());
         }
         // (A plain CREATE TABLE AS writes its rows as its query returns them: `stream_new_rows`.
         // A materialized view's, one WITH NO DATA, and one whose inserts a change stream logs
@@ -4824,9 +4840,21 @@ impl Ddl<'_, '_> {
         let rows = if into.skip_data || stream {
             Vec::new()
         } else if matview {
-            // (Its first contents are a REFRESH's, by its owner to be.)
-            let _owner = AsOwner::new(self.ctx.sess, self.me());
-            self.run_query(&bq)?
+            match &as_stored {
+                Some(text) => {
+                    let node = ast::parse_stmt(text)?;
+                    self.as_owner(self.me(), |d| {
+                        let bq = d.binder().bind_statement(&node)?;
+                        let bq = d.locked_query(bq, |d| d.binder().bind_statement(&node))?;
+                        d.ctx.txn.borrow_mut().restore_snapshot(kept.take());
+                        d.run_query(&bq)
+                    })?
+                }
+                None => {
+                    let _owner = AsOwner::new(self.ctx.sess, self.me());
+                    self.run_query(&bq)?
+                }
+            }
         } else {
             self.run_query(&bq)?
         };
@@ -4840,9 +4868,7 @@ impl Ddl<'_, '_> {
         } else {
             format!("SELECT {n}")
         };
-        if matview {
-            let names: Vec<String> = t.columns.iter().map(|c| c.name.clone()).collect();
-            let query = self.normalized_view_query(q, &bq.cols, &names)?;
+        if let Some(query) = stored {
             let view = ViewDef {
                 oid,
                 schema,
@@ -4900,7 +4926,10 @@ impl Ddl<'_, '_> {
         // (From the rows its rewrite wrote and laid out, where the end of the ALTER kept that
         // layout: `laid_out_rows`.)
         let rows = self.laid_out_rows.iter().position(|(o, _)| *o == t.oid).map(|i| self.laid_out_rows.swap_remove(i).1);
-        self.indexes_built(t, &ixs, rows)
+        for i in &ixs {
+            self.qualify_index(i.oid)?;
+        }
+        self.as_owner(t.owner, |d| d.indexes_built(t, &ixs, rows))
     }
 
     /// pg_index.indcheckxmin after index `oid` of `t` was built (index_build) or rebuilt
@@ -5738,8 +5767,7 @@ impl Ddl<'_, '_> {
                 // The rows' new values are of the column's domain: checked
                 // (ATRewriteTable's domain constraint checks).
                 if t.columns[idx].domain.is_some() {
-                    let nt = Arc::new(t.clone());
-                    let rules = crate::sql::binder::table_rules(&nt, self.ctx)?;
+                    let rules = self.row_checks(&t)?;
                     if let Some(Some(d)) = rules.domain_checks.get(idx) {
                         for (_, row) in self.table_rows(&t)? {
                             d.check(row.get(idx).unwrap_or(&Value::Null), self.ctx)?;
@@ -7473,11 +7501,17 @@ impl Ddl<'_, '_> {
             })
     }
 
+    /// What `t`'s rows are checked against. Its defaults aren't bound: one may read a sequence this statement made,
+    /// which name resolution doesn't see yet.
+    fn row_checks(&self, t: &Table) -> Result<crate::sql::plan::TableRules> {
+        let mut t = t.clone();
+        t.columns.iter_mut().for_each(|c| c.default = None);
+        crate::sql::binder::table_rules(&Arc::new(t), self.ctx)
+    }
+
     /// Check the constraints bound over the new types after the rewrite.
     fn check_rewritten_rows(&self, t: &Table) -> Result<()> {
-        let nt = Arc::new(t.clone());
-        let mut rules = crate::sql::binder::table_rules(&nt, self.ctx)
-            .map_err(|e| e.without_position())?;
+        let mut rules = self.row_checks(t).map_err(|e| e.without_position())?;
         // rewrite_rows checked each valid NOT NULL already. Keep the scan when
         // there is anything else to recheck, including an unvalidated NOT NULL.
         if rules.rls_checks.is_empty() && rules.checks.is_empty() && rules.view_checks.is_empty()
@@ -10561,97 +10595,101 @@ impl Ddl<'_, '_> {
             // (What others committed while the locks were waited for: `lock_and_reread`.)
             self.refresh_after_locks(&[table])?;
             // (reindex_index, ReindexRelationConcurrently.)
-            let _owner = self.cat.index_table(table).map(|t| self.as_owner_of(&t));
-            // ReindexRelationConcurrently for a table that isn't temporary, in its own
-            // transactions (`reindex_concurrently`); a temporary one's indexes are rebuilt in
-            // place, as reindex_relation does.
-            if concurrently {
-                match self.cat.index_table(table).map(|t| t.temporary) {
-                    None => continue,
-                    Some(false) => {
-                        self.reindex_concurrently(table, &indexes, toast_rel, spc, verbose)?;
-                        continue;
-                    }
-                    Some(true) => {}
-                }
-            }
-            if let Some(spc) = spc {
-                self.reindex_move(&indexes, spc, concurrently)?;
-            }
-            // Each index is built again from the table's rows (reindex_index's index_build),
-            // a valid one too: its entries are what its expressions and collations say now
-            // (a function redefined, a collation library changed, an entry lost or bloat).
-            // An INVALID one is made valid, or fails as it did. (CONCURRENTLY: a temporary
-            // table's, in place.)
-            if let Some(t) = self.cat.index_table(table).map(|t| (*t).clone())
-                && t.partkey.is_none()
-            {
-                let valid: Vec<u32> = indexes
-                    .iter()
-                    .copied()
-                    .filter(|i| self.cat.indexes.get(i).is_some_and(|x| x.valid))
-                    .collect();
-                for &i in &indexes {
-                    let Some(ix) = self.cat.indexes.get(&i).cloned() else {
-                        continue;
-                    };
-                    let ix = (*ix).clone();
-                    let was_valid = ix.valid;
-                    // (One the index key format 4 upgrade left on the bpchar keys before is built
-                    // on the new ones: it fails as the upgrade's rebuild did while the rows
-                    // still hold keys equal without their trailing spaces. Saved first: the build
-                    // binds the index from the transaction's catalog. A failed build rolls it back.)
-                    if self.cat.bpchar_legacy_keys.remove(&ix.oid) {
-                        self.save()?;
-                    }
-                    // (`build_index` lays its size model out afresh and takes its statistics,
-                    // as index_build's index_update_stats.)
-                    // A native method writes outside the transaction. Build
-                    // it once, after assigning its new file below, so that
-                    // rollback still finds the original graph or pages.
-                    if !crate::ext::index_am::is_native(&self.cat, &ix.method) {
-                        self.delete_index_storage(&t, &ix)?;
-                        self.build_index(&t, &ix)?;
-                    }
-                    let oid = ix.oid;
-                    self.cat.put_index(Index { valid: true, not_ready: false, ..ix });
-                    if !was_valid {
-                        self.check_xmin_after_build(&t, oid, (!concurrently).then_some(false).or(Some(true)))?;
+            // (A system catalog's: the bootstrap superuser.)
+            let owner = self.cat.index_table(table).map_or(crate::catalog::BOOTSTRAP_SUPERUSER_OID, |t| t.owner);
+            self.as_owner(owner, |d| -> Result<()> {
+                // ReindexRelationConcurrently for a table that isn't temporary, in its own
+                // transactions (`reindex_concurrently`); a temporary one's indexes are rebuilt in
+                // place, as reindex_relation does.
+                if concurrently {
+                    match d.cat.index_table(table).map(|t| t.temporary) {
+                        None => return Ok(()),
+                        Some(false) => {
+                            d.reindex_concurrently(table, &indexes, toast_rel, spc, verbose)?;
+                            return Ok(());
+                        }
+                        Some(true) => {}
                     }
                 }
-                // (reindex_index's indcheckxmin.)
-                for &i in &valid {
-                    self.check_xmin_after_build(&t, i, Some(true))?;
+                if let Some(spc) = spc {
+                    d.reindex_move(&indexes, spc, concurrently)?;
                 }
-            }
-            let info = |d: &Self, msg: String| {
-                let mut e = crate::session::notice(msg);
-                e.severity = crate::error::Severity::Info;
-                d.ctx.notice(e);
-            };
-            // reindex_relation does the TOAST table's index first.
-            let toast_rel = self.cat.index_table(table).map_or(0, |t| t.toast);
-            if toast && toast_rel != 0 {
-                self.cat.new_filenode(toast_rel + 1);
-                if let Some(t) = self.cat.index_table(table).map(|t| (*t).clone()) {
-                    crate::exec::sizing::toast_index_rebuilt(&t, self.ctx);
+                // Each index is built again from the table's rows (reindex_index's index_build),
+                // a valid one too: its entries are what its expressions and collations say now
+                // (a function redefined, a collation library changed, an entry lost or bloat).
+                // An INVALID one is made valid, or fails as it did. (CONCURRENTLY: a temporary
+                // table's, in place.)
+                if let Some(t) = d.cat.index_table(table).map(|t| (*t).clone())
+                    && t.partkey.is_none()
+                {
+                    let valid: Vec<u32> = indexes
+                        .iter()
+                        .copied()
+                        .filter(|i| d.cat.indexes.get(i).is_some_and(|x| x.valid))
+                        .collect();
+                    for &i in &indexes {
+                        let Some(ix) = d.cat.indexes.get(&i).cloned() else {
+                            continue;
+                        };
+                        let ix = (*ix).clone();
+                        let was_valid = ix.valid;
+                        // (One the index key format 4 upgrade left on the bpchar keys before is built
+                        // on the new ones: it fails as the upgrade's rebuild did while the rows
+                        // still hold keys equal without their trailing spaces. Saved first: the build
+                        // binds the index from the transaction's catalog. A failed build rolls it back.)
+                        if d.cat.bpchar_legacy_keys.remove(&ix.oid) {
+                            d.save()?;
+                        }
+                        // (`build_index` lays its size model out afresh and takes its statistics,
+                        // as index_build's index_update_stats.)
+                        // A native method writes outside the transaction. Build
+                        // it once, after assigning its new file below, so that
+                        // rollback still finds the original graph or pages.
+                        if !crate::ext::index_am::is_native(&d.cat, &ix.method) {
+                            d.delete_index_storage(&t, &ix)?;
+                            d.build_index(&t, &ix)?;
+                        }
+                        let oid = ix.oid;
+                        d.cat.put_index(Index { valid: true, not_ready: false, ..ix });
+                        if !was_valid {
+                            d.check_xmin_after_build(&t, oid, (!concurrently).then_some(false).or(Some(true)))?;
+                        }
+                    }
+                    // (reindex_index's indcheckxmin.)
+                    for &i in &valid {
+                        d.check_xmin_after_build(&t, i, Some(true))?;
+                    }
                 }
-                if verbose {
-                    info(self, format!("index \"pg_toast_{table}_index\" was reindexed"));
+                let info = |d: &Ddl, msg: String| {
+                    let mut e = crate::session::notice(msg);
+                    e.severity = crate::error::Severity::Info;
+                    d.ctx.notice(e);
+                };
+                // reindex_relation does the TOAST table's index first.
+                let toast_rel = d.cat.index_table(table).map_or(0, |t| t.toast);
+                if toast && toast_rel != 0 {
+                    d.cat.new_filenode(toast_rel + 1);
+                    if let Some(t) = d.cat.index_table(table).map(|t| (*t).clone()) {
+                        crate::exec::sizing::toast_index_rebuilt(&t, d.ctx);
+                    }
+                    if verbose {
+                        info(d, format!("index \"pg_toast_{table}_index\" was reindexed"));
+                    }
                 }
-            }
-            for ix in indexes {
-                let old = self.cat.index(ix)
-                    .filter(|i| crate::ext::index_am::is_native(&self.cat, &i.method))
-                    .map(|i| (i.id, self.cat.relfilenode(ix).unwrap_or(ix)));
-                self.cat.new_filenode(ix);
-                if let Some(old) = old {
-                    self.rebuild_am_index(ix, old)?;
+                for ix in indexes {
+                    let old = d.cat.index(ix)
+                        .filter(|i| crate::ext::index_am::is_native(&d.cat, &i.method))
+                        .map(|i| (i.id, d.cat.relfilenode(ix).unwrap_or(ix)));
+                    d.cat.new_filenode(ix);
+                    if let Some(old) = old {
+                        d.rebuild_am_index(ix, old)?;
+                    }
+                    if verbose && let Some(x) = d.cat.indexes.get(&ix) {
+                        info(d, format!("index \"{}\" was reindexed", x.name));
+                    }
                 }
-                if verbose && let Some(x) = self.cat.indexes.get(&ix) {
-                    info(self, format!("index \"{}\" was reindexed", x.name));
-                }
-            }
+                Ok(())
+            })?;
         }
         // (And the last one's: the statement ends in a transaction of its own.)
         if multi {
@@ -11120,47 +11158,10 @@ impl UniqueKeys {
     }
 }
 
-thread_local! {
-    /// The index whose build's security-restricted operation is under way (`IndexScope`).
-    static INDEX_SCOPE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
-}
-
-/// Index `ix`'s expressions run as its table's owner (None for an index of plain columns).
-fn index_restrict<'a>(ix: &BoundIndex, d: &Ddl<'_, 'a>) -> Option<AsOwner<'a>> {
-    let table = d.cat.index_table(ix.index.table);
-    debug_assert!(table.is_some(), "an index's table");
-    table.and_then(|t| AsOwner::for_indexes(d.ctx.sess, t.owner, [ix]))
-}
-
-/// A whole build of an index in one security-restricted operation, as PostgreSQL's
-/// index_build enters it once (`SetUserIdAndSecContext`, `NewGUCNestLevel`,
-/// `RestrictSearchPath`) and ends it after the last row. `index_values` of that index's rows
-/// runs inside it: begun and ended per row, the settings level was most of an expression
-/// index's build (10,000 rows: 185 ms against PostgreSQL's 8).
-pub(super) struct IndexScope<'a> {
-    _owner: Option<AsOwner<'a>>,
-    outer: Option<u32>,
-}
-
-impl<'a> IndexScope<'a> {
-    pub(super) fn enter(ix: &BoundIndex, d: &Ddl<'_, 'a>) -> IndexScope<'a> {
-        let owner = index_restrict(ix, d);
-        let outer = INDEX_SCOPE.with(|s| s.replace(Some(ix.index.oid)));
-        IndexScope { _owner: owner, outer }
-    }
-}
-
-impl Drop for IndexScope<'_> {
-    fn drop(&mut self) {
-        INDEX_SCOPE.with(|s| s.set(self.outer));
-    }
-}
-
+/// Index `ix`'s values of a row (None: it leaves the row out), computed as the table's owner: the command is in
+/// `Ddl::as_owner`, and `ix` was bound there.
 pub(super) fn index_values(ix: &BoundIndex, row: &[Value], d: &Ddl) -> Result<Option<Vec<Value>>> {
-    // Building an index runs its expressions as the table's owner (a security-restricted
-    // operation), once for the build when it is in an `IndexScope`.
-    let scoped = INDEX_SCOPE.with(|s| s.get()) == Some(ix.index.oid);
-    let _owner = if scoped { None } else { index_restrict(ix, d) };
+    crate::session::maintain::check_bound_as_owner(ix, d.ctx)?;
     if let Some(p) = &ix.predicate
         && eval(p, row, d.ctx)? != Value::Bool(true)
     {

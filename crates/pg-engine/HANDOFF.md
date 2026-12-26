@@ -6370,7 +6370,7 @@ Earlier snapshot at `e890fb0` (2026-10-21), plus server-side files and rounds 13
     The jemalloc diagnostic runs changed allocation scheduling and failed on both sides;
     they establish allocation sites, not production memory or throughput measurements.
     No saved throughput claims were revalidated. Logs, binaries and runners are in
-    `/home/meszmate/.cache/a145-resume/`; the old checkout and scratch data were read only.
+    `~/.cache/a145-resume/`; the old checkout and scratch data were read only.
   - Final checks pass: `cargo build -p pg-engine`, the complete `cargo test -p pg-engine
     --no-fail-fast`, and `cargo clippy -p pg-engine` (the baseline's ten warnings).
     `pnpm test:pg --unit` also ran and passed. The Docker portion was not repeated: the
@@ -6818,7 +6818,7 @@ Earlier snapshot at `e890fb0` (2026-10-21), plus server-side files and rounds 13
   and isolation specs `roll-backend-subxact` and `roll-backend-status`. Reference source
   is PostgreSQL `REL_18_6`, including backend_status.c, pgstatfuncs.c, pgstat.c, varsup.c,
   procarray.c, and xact.c. Local recovery and verification evidence is in
-  `/home/meszmate/.cache/subxact-finish/verification.md`.
+  `~/.cache/subxact-finish/verification.md`.
   Implementation commit `84c1a627` passes the full pg-engine build and test suite,
   Clippy, and `pnpm test:pg --unit`. Clippy's 11 warnings are identical to the parent.
   Parent and corrected builds both match PostgreSQL on all 561 units of test_setup and
@@ -26208,11 +26208,11 @@ unproven. A first live attempt exhausted the reference's default ten active
 origins. The corrected fixture allows eighty and the interrupted result is retained.
 
 Evidence, exact commands, failures, and cleanup are recorded in
-`/home/meszmate/.cache/a152-resume/verification.md`. The small debug tooling runs
+`~/.cache/a152-resume/verification.md`. The small debug tooling runs
 establish no throughput or speedup claim. The control-plane Docker e2e suite was
 not repeated under the user's override. Its parent baseline has twelve passes
 and four compute-to-host WAL HTTP timeouts in
-`/home/meszmate/.cache/pg-engine-sol-resume/postgres-check.log`.
+`~/.cache/pg-engine-sol-resume/postgres-check.log`.
 
 The apply and publisher fan-out scripts pass small checks with both publisher
 types, forty transactions, and identical row digests. The pgbench smoke run
@@ -26254,7 +26254,7 @@ monitoring commit `40f4554f` was excluded from that delivery and was later super
 by the corrected monitoring integration described above. The original completed
 worktree and saved evidence are read only. Commands, the red parent test, corrected test, fresh
 PostgreSQL comparisons, and cleanup are recorded in
-`/home/meszmate/.cache/a152-r2-t3-c12518e0/verification.md`.
+`~/.cache/a152-r2-t3-c12518e0/verification.md`.
 
 Build, full crate tests, Clippy, and `pnpm test:pg --unit` pass on the corrected
 source. Clippy reports eleven warnings in unchanged files. The prepared-block
@@ -26947,7 +26947,7 @@ at +3.5% and base-to-base at +3.1%, the difference spread over code this round d
 of the run order and the machine, not this change. Nothing on the point-read or short-write
 path runs any changed code (the new error sites are `#[cold]` constructors on the error side,
 the rest is DDL, COPY, EXPLAIN, catalog views and ON CONFLICT); the cycles' +2.2% with equal
-instructions is code placement (the JCC layout effect, `ai-server` Cascade Lake), not work.
+instructions is code placement (the JCC layout effect, the development server's Cascade Lake), not work.
 Short transactions (`gB-short`, `gD-short`): -3.5% at the median of five pairs under a core of
 foreign load (-7.5% to +12.7%; that pair's base run was 12% below every other base run), the
 other seven pairs flagged (1.3 to 3.7 cores).
@@ -42202,6 +42202,11 @@ sub-select's too). Golden a365_view_reads.
 Golden a365_view_needs. A plain SELECT of a view, INSTEAD OF triggers and rules were right (they bind the view's query whole). Different still: 18.6 doesn't
 ask for an output with a sub-select that a SELECT doesn't read; we refuse the statement.
 
+## DELETE .. RETURNING the columns of a computed relation (agent 365, 2026-12-26)
+
+- **DELETE .. USING a grouped sub-select (or any computed relation) .. RETURNING its columns gave NULLs**: `paths::returned`; the source wasn't told what RETURNING reads (an UPDATE's was, but
+  not by a sub-select in it). Golden a365_delete_returning: 280 writes, 148 of them wrong before.
+
 ## Which row-security policies a write is under (agent 365, cand/a365-31, 2026-12-25)
 
 `tests/sql/a365_row_security.sql` is the table of get_row_security_policies: every policy has a bit of a column for USING and one for
@@ -49013,8 +49018,7 @@ cluster-wide catalogs now (`shared::DatabaseAttrs`, by oid, what was changed onl
 (-59, above); `Engine::register` brings the list's entry up to date, which connections and older builds
 read. REASSIGN OWNED takes databases along (it left them), and a new owner gets the old one's place in
 datacl. DROP OWNED leaves the ACL of a database or tablespace its role owns. Open: two sessions changing one option of one database: the second commit fails as 40001 where
-18.6 waits (object locks, -51b), and so does an ALTER DATABASE OWNER whose new owner another session
-drops, or that DROP ROLE, whichever commits last; ALTER DATABASE REFRESH COLLATION VERSION still writes the registry itself.
+18.6 waits (object locks, -51b); ALTER DATABASE REFRESH COLLATION VERSION still writes the registry itself.
 
 **A statement never runs on a definition from before its last lock** (a364-62, 2026-12-25). It was bound, then
 locked, and ran as bound: behind another session's CREATE UNIQUE INDEX, ADD CHECK, SET NOT NULL, trigger or
@@ -49133,6 +49137,25 @@ one): its point reads by a unique key don't stop after one row (`scan.rs` `one_a
 The foreign key check into a partitioned table locks and reads only the partition the key belongs to (`fk_parents`). That
 is right only because ATTACH and CREATE .. PARTITION OF now lock the tables that refer to the parent, SHARE ROW EXCLUSIVE
 (`partition_fks`, as CloneFkReferenced): keep the two together. tableoid and ctid in a SQL function's body are the row's own.
+
+**No function of an index's owner runs for a reader** (a369-0g3, 2026-12-26). SECURITY, both opened by a369-0e: a search structure or size
+model ran the owner's functions in the READER's session, so a reader's `pg_temp` view, or (bound before the switch) a function on the
+reader's or maintainer's search_path, ran as the table's owner; and a name only the writer's path finds failed the reader's statement.
+- Readers: an index's keys are computed again only where they are the same whoever computes them and whenever (`exec/derive.rs` `judge`):
+  columns, and pg_catalog's IMMUTABLE functions, operators and casts over built-in types, none that shows a setting (float8 or bytea as
+  text). For any other GIN, GiST, SP-GiST or BRIN index there is no structure: every row is read, the reader's own query computes the
+  expression, a size is an estimate. That is slow (a GIN index over the owner's my_tsv(title, body) isn't used) until such indexes store the
+  values the writers computed (a369-0i). btree and hash models read them back from their entries (`sizing::StoredEntries`).
+- Don't compute them "as the owner" somewhere safer: three tries (-0e, -0g twice) each had new holes, and wrong rows: a value depends on
+  the writer's settings, names, time and tables.
+- Commands work in a context made inside the owner's operation, binding included (`Ddl::as_owner`, `maintain::Operation`);
+  `check_bound_as_owner` refuses an expression bound elsewhere; a new index's names are qualified before its build (`qualify_index`).
+Also: an IMMUTABLE SQL function over a STABLE one isn't inlined (`immutable_unaccent` can be indexed); CREATE MATERIALIZED VIEW runs its query as
+stored; regconfig, regdictionary, regproc literals are stored qualified. Goldens `a369_index_names`, `a369_reader_values`,
+`a369_no_structure`; session_state.rs. `tests/immutable_functions.rs` runs every IMMUTABLE function under two sets of settings: pg_proc calls
+some IMMUTABLE that follow TimeZone (age of two timestamptz, timezone(text, ..)); one it finds goes on `derive::FOLLOW_SETTINGS`.
+- Open until a369-3a: DELETE and UPDATE compute a row's OLD index entry with the function as it is now. After replacing an index's function (or one
+  it calls), REINDEX before rows written under the old one are changed: else old entries stay (false duplicates, wrong index-only counts).
 
 **Maintenance of a table runs as its owner** (a369-0e, 2026-12-25). SECURITY: any login could become a superuser by waiting:
 a table with `CREATE STATISTICS ON (own_function(a))` was analyzed by autovacuum's worker, which connects as the bootstrap
@@ -49427,6 +49450,33 @@ again (`RelFiles::unlaid`; not remembered over a restart whose estimate was kept
 statement. ANALYZE and REINDEX fail as 18.6's do. User functions still run for other rows in a writer's statement, which 18.6's never do: a369-0g3 reads
 the stored entries instead. Test `tests/index_functions.rs`.
 
+**A role in use and its DROP ROLE wait for each other** (a364-61, 2026-12-25). `BEGIN; ALTER TABLE t OWNER
+TO r`, DROP ROLE r in another session, COMMIT: both went through, and t belonged to nobody; the same for
+each kind of owner, ACLs, policies, default privileges, user mappings, settings, large objects, CREATE
+DATABASE ... OWNER, and what a session of r made after r was gone. As 18.6 now: each role a command starts to
+refer to (`Catalog::roles_since`) is locked, AccessShare, and looked up again (42704 "was concurrently
+dropped"); DROP ROLE locks it AccessExclusive and then looks for what depends on it (2BP01). **Whether the caller may comes
+before the lock** (and again after it): a stranger's DROP ROLE held up an application's every new transaction. Kinds of objects
+with an owner are one list, `owned!` (catalog/shdepend.rs); add a new kind there. One prepared by a build without these
+locks gets them at the start, or 40001 at COMMIT PREPARED if its role is gone.
+Each database has its own lock manager, so a strong lock on a shared object is taken in all of them
+(`txn/sharedlocks.rs`), as PostgreSQL does with its fast path: the weak ones stay local. It is tried in all at once;
+where one is in the way it waits in that database holding it in no other, so who refers to the role can still drop it
+himself, ahead of the waiting one, as in 18.6's one queue (after 2 rounds it keeps what it has). A database opened
+meanwhile gets it before anyone connects; a prepared transaction's are held again after a restart. A
+deadlock through several databases' locks is looked for at deadlock_timeout, over all their tables at once.
+A database whose catalog can't be read may have objects of the role: DROP ROLE fails (55000) and says which. One whose default
+collation doesn't open (ICU rules) has a catalog all the same: it is read from its store alone (`Engine::other_databases`).
+GRANT role TO takes the role's own lock (one at a time), and refuses a role dropped meanwhile, where 18.6
+leaves a membership of no role. Collations count as owned objects (they weren't in pg_shdepend).
+Different from 18.6 on purpose: a right taken away while DROP ROLE or GRANT of a role waits counts (18.6 asked before the wait
+and goes on). Rare: from its third round on DROP ROLE keeps the lock in one database while it waits in another, and whoever
+refers to the role there and then drops it themselves is a deadlock (40P01).
+The references are locked after `prepare_save`: a new object's rights by default privileges are references too. What CREATE SCHEMA ..
+AUTHORIZATION makes is its owner's, and the owner's rights are asked (a364-61d; they were the caller's).
+OPEN: ALTER LANGUAGE plpgsql OWNER is refused (built-in languages have no record that could hold an owner).
+Tests: tests/role_locks.rs. Open: COMMENT ON ROLE and ALTER ROLE take no lock yet (-51b).
+
 ## The engine goes to main; Metaphone and Double Metaphone written anew (agent 372, cand/a372-1, 2026-12-26)
 
 roll's main (public, Apache-2.0) gets `crates/pg-engine`, `crates/pg-snowball`, `crates/pg-icu` and `vendor/crossbeam-skiplist` now and then.
@@ -49434,5 +49484,13 @@ roll's main (public, Apache-2.0) gets `crates/pg-engine`, `crates/pg-snowball`, 
 - `ext/fuzzystrmatch/dmetaphone.rs` and `metaphone.rs` were ports of PostgreSQL's dmetaphone.c and fuzzystrmatch.c, whose code for these comes from two Perl modules under "the same terms as Perl itself" (for
   metaphone only the module says so). Both were deleted and written anew from roll search's port of Apache Commons Codec 1.15 (Apache-2.0); the differences to 18.6 come from the server's answers only.
   Compared with 18.6: dmetaphone on 1,105,168 words, metaphone on 1,558,921 (real, random, accented, non-Latin): none differs. Don't port from those files again.
-- Not on main, waiting for the same treatment: the direct conversions between BIG5 and EUC_TW / MULE_INTERNAL (big5.c is partly from lv, GPL) and geqo (Genitor's notice allows copies "for free distribution").
-- A compiled Python file is gone.
+- cand/a372-3: BIG5 to and from EUC_TW and MULE_INTERNAL look a table up (`types/mbconv/gen_big5.py`: 18.6's answers for every code) instead of a port of big5.c, which is partly from lv (GPL). Golden: `a372_big5`,
+  every code as hashes. When it is on main, take `encoding_convert` out of LEFT_OUT in main's tests/golden.rs.
+- Not on main, waiting for the same treatment: geqo (Genitor's notice allows copies "for free distribution").
+- `tools/sync-main.py` carries the engine to main and main's own changes to it back here (its head says how; `test-sync-main.py`); `tools/main-differs.txt` lists where the two may differ.
+- The scripts remove containers with `docker rm -fv` (main's CI asks for it). The notes name no home directory; a compiled Python file is gone.
+unclean stop no model is kept, and the first statement that needs one lays it out from every row. That computed every index's keys, with the
+maintenance search_path: where an index's function finds another only by its writers' path (norm_mail -> trim_mail), every INSERT, UPDATE and DELETE
+failed, for good. Now btree and hash models read the stored entries (a369-0g3), and one whose values can't be computed isn't made
+(`derive::computing_failed`). A cancel, a timeout, no memory or disk still end the statement. ANALYZE and REINDEX fail as 18.6's do.
+Test `tests/index_functions.rs`.

@@ -1,7 +1,6 @@
 //! CREATE INDEX / VIEW / SEQUENCE / SCHEMA / TYPE / DOMAIN / FUNCTION / EXTENSION / ROLE,
 //! COMMENT, and DROP with dependency checks.
 
-use crate::session::maintain::AsOwner;
 use super::table::{rowid_sequence, type_max};
 use super::rights::{Checked, Done, Droppable};
 use super::{Ddl, def_elems, dotted, object_type_word};
@@ -593,6 +592,17 @@ impl Ddl<'_, '_> {
         let (table, oid) = (t.oid, ix.oid);
         let relock = [(table, SHARE_UPDATE_EXCLUSIVE), (oid, SHARE_UPDATE_EXCLUSIVE)];
         let safe = ix.predicate.is_none() && ix.columns.iter().all(|c| matches!(c.key, IndexKey::Column(_)));
+        // (An SQL function whose body doesn't bind where the build runs it: DefineIndex, which looks for mutable functions
+        // with that search_path, fails before there is an index.)
+        if !safe {
+            self.qualify_index(oid)?;
+            self.as_owner(t.owner, |d| {
+                let mut b = d.binder();
+                b.cat = Arc::new(d.cat.clone());
+                b.skip_procs = true;
+                b.bound_index(&Arc::new(t.clone()), oid).map(drop)
+            })?;
+        }
         let _held = self.session_locks(&relock)?;
         // (pg_stat_progress_create_index for the whole statement: DefineIndex starts it before
         // its first wait. The build's own report goes into it.)
@@ -649,6 +659,12 @@ impl Ddl<'_, '_> {
         if ix.predicate.is_none() {
             return Ok(());
         }
+        // (As the table's owner, in a security-restricted operation: index_build's.)
+        self.qualify_index(ix.oid)?;
+        self.as_owner(t.owner, |d| d.fold_predicate(t, ix))
+    }
+
+    fn fold_predicate(&mut self, t: &Table, ix: &crate::catalog::Index) -> Result<()> {
         let ta = Arc::new(t.clone());
         let mut b = self.binder();
         b.cat = Arc::new(self.cat.clone());
@@ -704,8 +720,6 @@ impl Ddl<'_, '_> {
                 _ => false,
             })
         }
-        // (As the table's owner, in a security-restricted operation: index_build's.)
-        let _owner = self.as_owner_of(t);
         fold(&pred, self.ctx).map(drop)
     }
 
@@ -1665,10 +1679,10 @@ impl Ddl<'_, '_> {
             ));
         }
         // The rest runs as the view's owner (a security-restricted operation).
-        let owner = AsOwner::new(self.ctx.sess, v.owner);
-        let bixs = self.binder().bound_indexes(&storage)?;
-        self.refresh_checked(&owner, s, &v, &storage, &bixs)?;
-        drop(owner);
+        self.as_owner(v.owner, |d| {
+            let bixs = d.binder().bound_indexes(&storage)?;
+            d.refresh_checked(s, &v, &storage, &bixs)
+        })?;
         self.save()?;
         Ok("REFRESH MATERIALIZED VIEW".into())
     }
@@ -1677,7 +1691,6 @@ impl Ddl<'_, '_> {
     /// predicate, simplified, may be none), then the new contents.
     fn refresh_checked(
         &mut self,
-        _: &AsOwner,
         s: &pb::RefreshMatViewStmt,
         v: &Arc<crate::catalog::ViewDef>,
         storage: &Arc<Table>,
@@ -2551,6 +2564,13 @@ impl Ddl<'_, '_> {
         if owner != self.me() {
             self.check_new_owner(owner, None)?;
         }
+        if name.starts_with("pg_") {
+            return Err(Error::new(
+                code::RESERVED_NAME,
+                format!("unacceptable schema name \"{name}\""),
+            )
+            .detail("The prefix \"pg_\" is reserved for system schemas."));
+        }
         if self.cat.schema_by_name(&name).is_some() {
             if s.if_not_exists {
                 self.notice_code(
@@ -2564,13 +2584,6 @@ impl Ddl<'_, '_> {
                 format!("schema \"{name}\" already exists"),
             ));
         }
-        if name.starts_with("pg_") {
-            return Err(Error::new(
-                code::RESERVED_NAME,
-                format!("unacceptable schema name \"{name}\""),
-            )
-            .detail("The prefix \"pg_\" is reserved for system schemas."));
-        }
         let oid = self.cat.alloc_oid();
         self.cat.schemas.insert(
             oid,
@@ -2581,6 +2594,8 @@ impl Ddl<'_, '_> {
             },
         );
         self.save()?;
+        // (They are made by its owner, and what the owner may is asked: SECURITY_LOCAL_USERID_CHANGE.)
+        let _owner = (owner != self.me()).then(|| self.ctx.sess.acting(owner));
         // Elements are created in the new schema, and see it first in the search path; by
         // kind, as transformCreateSchemaStmtElements orders them.
         let rank = |e: &&pb::Node| match e.node.as_ref() {

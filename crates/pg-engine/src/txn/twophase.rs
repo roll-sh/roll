@@ -238,6 +238,16 @@ impl TwoPhase {
         self.list.lock().iter().filter(|g| g.valid).map(|g| g.info.clone()).collect()
     }
 
+    /// Database `db` was opened with its prepared transactions: their strong locks on shared objects
+    /// are held in the others too.
+    pub fn hold_shared(&self, db: &Database, locks: &Arc<super::sharedlocks::SharedLocks>) {
+        for g in self.list.lock().iter_mut().filter(|g| g.info.db == db.oid) {
+            if let Some(t) = &mut g.txn {
+                t.shared_holds = locks.recovered(db, db.locks.held_by(t.id).into_iter());
+            }
+        }
+    }
+
     /// How many prepared transactions database `db` has (CountOtherDBBackends'
     /// nprepared).
     pub fn in_database(&self, db: u32) -> usize {
@@ -571,8 +581,9 @@ impl crate::txn::TxnState {
             e.bytes(k);
             e.opt_bytes(v.as_deref());
         }
-        e.u64(self.locks_held.len() as u64);
-        for (k, m) in self.locks_held.keys() {
+        let held: Vec<_> = self.locks_held.keys().filter(|(k, _)| !(old_build() && super::locks::is_shared_object(k.as_slice()))).collect();
+        e.u64(held.len() as u64);
+        for (k, m) in held {
             e.bytes(k);
             e.u8(*m as u8);
         }
@@ -659,6 +670,7 @@ impl crate::txn::TxnState {
             new.undo.clear();
         }
         self.db.locks.transfer(self.id, self.id);
+        self.shared_holds.iter().for_each(super::sharedlocks::SharedHold::prepared);
         self.fast_slot = std::sync::OnceLock::from(None);
         self.lock_peer = None;
         if self.sxact {
@@ -842,12 +854,41 @@ pub(super) fn recover(db: &Arc<Database>, info: &Info, b: &[u8]) -> Result<Txn> 
         base.freeze();
         mine.bump();
         mine.freeze();
+        if !old_build() {
+            t.needs_roles = mine.roles_since(&base).into_iter().filter(|r| base.roles.contains_key(r) || !mine.roles.contains_key(r)).collect();
+        }
         t.catalog_base = Some(base.version);
         t.catalog_base_cat = Some(Arc::new(base));
         t.catalog = Some(Arc::new(mine));
         t.record(super::CATALOG_KEY.to_vec(), Some(Bytes::new()), false);
     }
+    // (The roles it refers to: locked by the build that prepared it, or by one without these locks.)
+    if !old_build() {
+        let lo = crate::largeobj::roles_written(&t)?;
+        t.needs_roles.extend(lo.into_iter().filter(|r| *r >= crate::catalog::FIRST_USER_OID));
+    }
+    for r in t.needs_roles.clone() {
+        let k = super::LockKey::from_vec(super::locks::object_key(0, crate::catalog::shdepend::ROLE, r, 0));
+        if !t.locks_held.contains_key(&(k.clone(), LockMode::AccessShare))
+            && db.locks.acquire(k.as_slice(), id, id, LockMode::AccessShare, &nowait, &String::new).is_ok_and(|got| got)
+        {
+            t.lock_journal.push((k.clone(), LockMode::AccessShare));
+            t.locks_held.insert((k, LockMode::AccessShare), 0);
+        }
+    }
+    db.locks.transfer(id, id);
     Ok(t)
+}
+
+#[cfg(not(test))]
+const fn old_build() -> bool {
+    false
+}
+
+/// Tests: whether to write and read state records as a build without locks on roles does.
+#[cfg(test)]
+fn old_build() -> bool {
+    tests::OLD_BUILD.get()
 }
 
 /// Catalog records of a state record: (tag, oid, the record or None).
@@ -862,6 +903,56 @@ mod tests {
     use crate::engine::{Engine, EngineOptions};
     use crate::session::Session;
     use crate::types::Value;
+
+    thread_local! {
+        pub static OLD_BUILD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Transactions prepared by a build without locks on roles: found at a start they get them, and one
+    /// whose role that build dropped is refused.
+    #[test]
+    fn an_older_builds_references_to_roles_are_locked_or_refused() {
+        const REFS: [&str; 7] = [
+            "SELECT lo_create(77); ALTER LARGE OBJECT 77 OWNER TO ",
+            "SELECT lo_create(77); GRANT SELECT ON LARGE OBJECT 77 TO ",
+            "ALTER TABLE t OWNER TO ",
+            "GRANT SELECT ON t TO ",
+            "CREATE SCHEMA s1 AUTHORIZATION ",
+            "ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO ",
+            "CREATE POLICY p ON t TO ",
+        ];
+        let on = |dir: &std::path::Path, old: bool, f: &dyn Fn(&mut Session)| {
+            OLD_BUILD.set(old);
+            let e = open(dir);
+            let mut s = connect(&e, 1);
+            f(&mut s);
+            drop(s);
+            e.shutdown();
+            OLD_BUILD.set(false);
+        };
+        for (sql, gone) in REFS.iter().flat_map(|sql| [(sql, false), (sql, true)]) {
+            let dir = tempfile::tempdir().unwrap();
+            on(dir.path(), true, &|s| {
+                s.query("CREATE TABLE t (i int); CREATE ROLE r").unwrap();
+                s.query(&format!("BEGIN; {sql}r; PREPARE TRANSACTION 'p'")).unwrap();
+            });
+            // (Started again, that build has nothing that holds the DROP off.)
+            if gone {
+                on(dir.path(), true, &|s| _ = s.query("DROP ROLE r").unwrap());
+            }
+            on(dir.path(), false, &|s| {
+                s.query("SET lock_timeout = '100ms'").unwrap();
+                if gone {
+                    assert_eq!(code_of(s, "COMMIT PREPARED 'p'"), "40001", "{sql}");
+                    assert_eq!(code_of(s, "ROLLBACK PREPARED 'p'"), "", "{sql}");
+                } else {
+                    assert_eq!(code_of(s, "DROP ROLE r"), "55P03", "{sql}");
+                    assert_eq!(code_of(s, "COMMIT PREPARED 'p'"), "", "{sql}");
+                    assert_eq!(code_of(s, "DROP ROLE r"), "2BP01", "{sql}");
+                }
+            });
+        }
+    }
 
     fn open(dir: &std::path::Path) -> Arc<Engine> {
         let settings = vec![("wal_level".into(), "logical".into())];

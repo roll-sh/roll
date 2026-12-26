@@ -7,7 +7,6 @@
 //! (written before the engine started, or by a path that doesn't report here) is laid out
 //! afresh from its rows the first time it is needed.
 
-use crate::session::maintain::AsOwner;
 use super::ExecCtx;
 use super::dml::index_values;
 use super::scan::decode_table_row;
@@ -230,9 +229,6 @@ pub struct RelFiles {
     toast: FastMap<u32, Toast>,
     /// Tables too big to model.
     untracked: FastSet<u32>,
-    /// Those among them that aren't too big: an index's function failed for a row as the model was
-    /// laid out (`index_failed`). VACUUM and an index build try again (`try_again`).
-    unlaid: FastSet<u32>,
     /// Tables whose models this process dropped (a model built for one of the others is
     /// the first since the database was opened).
     dropped: HashSet<u32>,
@@ -1262,10 +1258,10 @@ impl Drop for BuildClaim {
 /// Wait while another session lays out table `t`'s model, then claim its build. None (build
 /// unclaimed) inside another build on this thread, or after waiting 10 s: two sessions'
 /// builds that each wait for the other's (index expressions querying each other's
-/// tables) go on.
-fn claim_build(db: u64, t: u32) -> Option<BuildClaim> {
+/// tables) go on. The statement's cancel and timeouts end the wait.
+fn claim_build(db: u64, t: u32, ctx: &ExecCtx) -> Result<Option<BuildClaim>> {
     if BUILDING_HERE.with(|b| b.get()) {
-        return None;
+        return Ok(None);
     }
     let key = (db, t);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -1274,13 +1270,21 @@ fn claim_build(db: u64, t: u32) -> Option<BuildClaim> {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         if left.is_zero() {
             BUILD_WAITS_EXPIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return None;
+            return Ok(None);
         }
-        s = BUILDING.1.wait_timeout(s, left).unwrap_or_else(|e| e.into_inner()).0;
+        ctx.check_now()?;
+        s = BUILDING.1.wait_timeout(s, left.min(super::search::WAIT)).unwrap_or_else(|e| e.into_inner()).0;
     }
     s.push(key);
     BUILDING_HERE.with(|b| b.set(true));
-    Some(BuildClaim(key))
+    Ok(Some(BuildClaim(key)))
+}
+
+/// Another session laying out table `t`'s model, until what this returns is dropped.
+#[doc(hidden)]
+pub fn building_for_test(db: u64, t: u32) -> impl Drop {
+    BUILDING.0.lock().unwrap_or_else(|e| e.into_inner()).push((db, t));
+    BuildClaim((db, t))
 }
 
 /// Waits for another session's build that gave up after 10 s (and built a copy of their own).
@@ -2403,30 +2407,54 @@ fn note_btree_read(db: &Database, table: u32, index: u32, watch: heapsim::SizeWa
     })
 }
 
-/// Whether `e` is of an index's own function or expression, computed for rows its statement didn't
-/// ask for: the table does without a model then. (PostgreSQL computes no other row's keys in a
-/// write: one whose function finds another only by its writers' path, or fails for an old row, must
-/// not stop writers.) A cancel, a timeout, a shutdown and no memory or disk are the statement's.
-fn index_failed(e: &Error, ctx: &ExecCtx) -> bool {
-    match &e.code[..2] {
-        "53" | "58" => false,
-        "57" | "40" | "XX" => e.context.is_some() && ctx.check_now().is_ok(),
-        _ => true,
-    }
-}
+/// The entries index `bix` stores (`scan::stores_entries`): the values its expressions had when each row was
+/// written, by the row's data key.
+struct StoredEntries(HashMap<Vec<u8>, Vec<u8>>);
 
-/// Before VACUUM, or once an index is built: a table left without a model by an index's function gets
-/// another chance to have one.
-fn try_again(t: &Table, ctx: &ExecCtx) {
-    let db = &ctx.sess.db;
-    let mut rf = db.relfiles.of(t.oid).write();
-    if rf.unlaid.remove(&t.oid) {
-        rf.untracked.remove(&t.oid);
-        if rf.estimated.remove(&t.oid).is_some() {
-            estkeep::gone(db, &mut rf, t.oid);
-            db.relfiles.pages.write().forget(t.oid);
+impl StoredEntries {
+    /// None: an index of columns, whose rows say it themselves.
+    fn of(t: &Table, bix: &BoundIndex, ctx: &ExecCtx) -> Result<Option<StoredEntries>> {
+        if crate::session::maintain::columns_only(bix) || !super::scan::stores_entries(bix) {
+            return Ok(None);
         }
-        forget(&mut rf, t);
+        let start = index_prefix(t.oid, bix.index.id);
+        let entries = ctx.txn.borrow().scan(&start, &prefix_end(&start));
+        let mut out = HashMap::new();
+        for e in entries {
+            let (k, dkey) = e?;
+            // (The table's and the index's numbers, the columns, then the data key's own part.)
+            let end = k.len().saturating_sub(dkey.len().saturating_sub(8));
+            out.insert(dkey.to_vec(), k.get(8..end).unwrap_or_default().to_vec());
+        }
+        Ok(Some(StoredEntries(out)))
+    }
+
+    /// The columns' values of the row at `dkey`, where they can be read back (inner None).
+    fn values(&self, bix: &BoundIndex, dkey: &[u8]) -> Option<Option<Vec<Value>>> {
+        let b = self.0.get(dkey)?;
+        let mut pos = 0;
+        let vals = bix.index.columns.iter().enumerate().map(|(i, c)| {
+            let ty = bix.keys.get(i)?.ty();
+            crate::storage::keys::decode_index_key(b, &mut pos, &ty, c.desc, bix.colls.get(i).and_then(Option::as_ref))
+        });
+        let vals: Option<Vec<Value>> = vals.collect();
+        Some(vals.filter(|_| pos == b.len()))
+    }
+
+    /// The btree entry of row `row` at `dkey` (None: the index leaves it out). Its size is its own, or its stored
+    /// key's where a value can't be read back (a numeric).
+    fn key(&self, t: &Table, bix: &BoundIndex, dkey: &[u8], row: &[Value], ctx: &ExecCtx) -> Option<Key> {
+        if let Some(vals) = self.values(bix, dkey)? {
+            return Some(index_key(t, bix, &vals, row, ctx));
+        }
+        let b = self.0.get(dkey)?;
+        let natts = bix.index.columns.len() + bix.index.include.len();
+        Some(Key::build_in(&mut Vec::new(), natts, |i, out| {
+            if i == 0 {
+                out.extend_from_slice(b);
+            }
+            8 + b.len().next_multiple_of(8)
+        }))
     }
 }
 
@@ -2472,7 +2500,7 @@ fn ensure(t: &Table, indexes: &[BoundIndex], ctx: &ExecCtx) -> Result<bool> {
     // building its own (all but one thrown away) took 100-400 MB per session at once when
     // many sessions planned over a table whose database had just opened (BENCH.md "Memory
     // under load").
-    let _claim = claim_build(db.instance, t.oid);
+    let _claim = claim_build(db.instance, t.oid, ctx)?;
     let Some((heap_missing, missing)) = wanted() else { return Ok(false) };
     if !heap_missing && missing.is_empty() {
         return Ok(true);
@@ -2541,27 +2569,29 @@ fn ensure(t: &Table, indexes: &[BoundIndex], ctx: &ExecCtx) -> Result<bool> {
         .iter()
         .map(|bix| (bix.index.oid, btree_opts(bix).unwrap_or_else(default_opts), Vec::new()))
         .collect();
-    // (A model is made for whichever statement needs it first.)
-    let _owner = AsOwner::for_indexes(ctx.sess, t.owner, missing.iter().copied());
+    // (A model is made for whichever statement needs it first, and the functions of an index's expressions are the
+    // owner's: its entries say what they gave.)
+    let stored: Vec<Option<StoredEntries>> = match restore {
+        None => missing.iter().map(|bix| StoredEntries::of(t, bix, ctx)).collect::<Result<_>>()?,
+        Some(_) => Vec::new(),
+    };
     if restore.is_none() {
         // (The scan holds no borrow of the transaction: `layout` may take one.)
         let mut it = ctx.txn.borrow().scan(&start, &end);
         let (mut tuple, mut stored_bytes) = (0usize, 0usize);
         let mut lens_read = Vec::new();
         let mut i = 0;
-        let mut failed = false;
         for r in it.by_ref() {
             let (k, v) = r?;
             let r = decode_table_row(t, &v)?;
-            for (bix, (_, _, ents)) in missing.iter().zip(&mut built) {
-                match index_values(bix, &r, ctx) {
-                    Ok(Some(vals)) => ents.push((index_key(t, bix, &vals, &r, ctx), i)),
-                    Ok(None) => {}
-                    Err(e) if index_failed(&e, ctx) => {
-                        failed = true;
-                        break;
+            for ((bix, (_, _, ents)), stored) in missing.iter().zip(&mut built).zip(&stored) {
+                match stored {
+                    None => {
+                        if let Some(vals) = index_values(bix, &r, ctx)? {
+                            ents.push((index_key(t, bix, &vals, &r, ctx), i));
+                        }
                     }
-                    Err(e) => return Err(e),
+                    Some(e) => ents.extend(e.key(t, bix, &k, &r, ctx).map(|key| (key, i))),
                 }
             }
             // (Measured only for a missing heap: one modelled already has its rows' sizes.)
@@ -2578,11 +2608,11 @@ fn ensure(t: &Table, indexes: &[BoundIndex], ctx: &ExecCtx) -> Result<bool> {
                 keys.push(k);
             }
             i += 1;
-            if failed || i > max_versions() {
+            if i > max_versions() {
                 break;
             }
         }
-        if failed || i > max_versions() {
+        if i > max_versions() {
             // The rows read so far are laid out as stored; the rest by their stored length,
             // scaled as the first rows' tuples are to theirs: no decoding, nothing held.
             let mut e = EstHeap::default();
@@ -2595,10 +2625,7 @@ fn ensure(t: &Table, indexes: &[BoundIndex], ctx: &ExecCtx) -> Result<bool> {
                 let (_, v) = r?;
                 e.add((v.len() as f64 * scale).round() as usize, ff);
             }
-            untrack(db, t, (heap_missing || !failed).then_some(e));
-            if failed {
-                db.relfiles.of(t.oid).write().unlaid.insert(t.oid);
-            }
+            untrack(db, t, Some(e));
             return Ok(false);
         }
     }
@@ -5324,7 +5351,7 @@ pub fn toast_chunk_id(v: &Value, ctx: &ExecCtx) -> Result<Option<u32>> {
 /// The rows of table `t`'s TOAST table (chunk_id, chunk_seq, chunk_data), in chunk order:
 /// each out-of-line value of its rows cut into TOAST_MAX_CHUNK_SIZE pieces.
 pub fn toast_chunks(t: &Table, ctx: &ExecCtx) -> Result<Vec<(u32, i32, Vec<u8>)>> {
-    let indexes = crate::sql::binder::bound_indexes(&Arc::new(t.clone()), ctx)?;
+    let indexes = super::derive::sized_indexes(&Arc::new(t.clone()), ctx)?;
     let mut out = Vec::new();
     let mut append = |row: &[Value], exts: Vec<Ext>| {
         for e in exts {
@@ -5373,7 +5400,6 @@ pub fn modelled_blocks(table: u32, ctx: &ExecCtx) -> Option<u32> {
 pub fn truncated(t: &Table, db: &Database) {
     let mut rf = db.relfiles.of(t.oid).write();
     rf.untracked.remove(&t.oid);
-    rf.unlaid.remove(&t.oid);
     if rf.estimated.remove(&t.oid).is_some() {
         estkeep::gone(db, &mut rf, t.oid);
         db.relfiles.pages.write().forget(t.oid);
@@ -5632,10 +5658,11 @@ fn gin_sizes(
     ctx: &ExecCtx,
 ) -> Result<Option<GinSizes>> {
     let sizes = || Ok(gin_model(t, bix, indexes, ctx)?.map(|g| (g.nblocks(), g.stats())));
-    if let Some(n) = shared_model(t, bix.index.oid, ctx, sizes)? {
+    let form = super::derive::form(t, &bix.index, ctx);
+    if let Some(n) = shared_model(t, bix.index.oid, form, ctx, sizes)? {
         return Ok(n);
     }
-    model_pages(t.oid, bix.index.oid, ctx, sizes)
+    model_pages(t.oid, bix.index.oid, form, ctx, sizes)
 }
 
 /// A GIN index's pages and its metapage's statistics.
@@ -5647,14 +5674,14 @@ type GinSizes = (u64, crate::catalog::ginsim::GinStats);
 /// build history stay as they were.
 struct Shared<T> {
     ts: u64,
-    key: (u64, usize, usize),
+    key: (u64, usize, usize, u64),
     model: T,
 }
 
 /// `build`'s model of index `index` of `t`, shared (`Shared`): built again only when the
-/// table, the catalog or the index's build history changed since. None: not for this
+/// table, the catalog, the index's build history or what it computes for the reader (`derive::form`) changed since. None: not for this
 /// transaction (it has writes of its own, or a snapshot older than the model).
-fn shared_model<T: Clone + Send + 'static>(t: &Table, index: u32, ctx: &ExecCtx, build: impl FnOnce() -> Result<T>) -> Result<Option<T>> {
+fn shared_model<T: Clone + Send + 'static>(t: &Table, index: u32, form: u64, ctx: &ExecCtx, build: impl FnOnce() -> Result<T>) -> Result<Option<T>> {
     let (writes, snap) = {
         let txn = ctx.txn.borrow();
         (txn.journal_pos() > 0 || txn.has_writes(), ctx.snapshot().map_or_else(|| txn.snapshot_ts(), |s| s.ts()))
@@ -5666,10 +5693,10 @@ fn shared_model<T: Clone + Send + 'static>(t: &Table, index: u32, ctx: &ExecCtx,
     let slot = crate::txn::watch::slot(index, true);
     let key = {
         let rf = db.relfiles.of(t.oid).read();
-        (ctx.catalog().version, rf.gin_built.get(&index).map_or(0, |h| h.len()), rf.gist_logs.get(&index).map_or(0, |l| l.version()))
+        (ctx.catalog().version, rf.gin_built.get(&index).map_or(0, |h| h.len()), rf.gist_logs.get(&index).map_or(0, |l| l.version()), form)
     };
     if let Some(st) = db.watch.state(t.oid, slot) {
-        let g = st.lock();
+        let g = super::search::held(&st, ctx)?;
         if let Some(p) = g.downcast_ref::<Shared<T>>()
             && p.key == key
             && snap >= p.ts
@@ -5720,6 +5747,8 @@ fn gin_model(
     let end = prefix_end(&start);
     let raw: Vec<(Vec<u8>, bytes::Bytes)> =
         ctx.txn.borrow().scan(&start, &end).collect::<Result<_>>()?;
+    let of = |vals: Vec<Value>| vals.first().and_then(|val| gin_keys(val, &ty, opclass));
+    let Some(made) = super::derive::values_of(t, bix, &raw, ctx, of)? else { return Ok(None) };
     // Each row's keys and TID, in heap order.
     let mut rows: Vec<((u32, u16), Vec<u8>, Vec<GinKey>)> = Vec::new();
     {
@@ -5729,18 +5758,9 @@ fn gin_model(
         let Some(heap) = rf.heaps.get(&t.oid) else {
             return Ok(None);
         };
-        let _owner = AsOwner::for_indexes(ctx.sess, t.owner, [bix]);
-        for (k, bytes) in &raw {
-            let row = decode_table_row(t, bytes)?;
-            let vals = match index_values(bix, &row, ctx) {
-                Err(e) if index_failed(&e, ctx) => return Ok(None),
-                v => v?,
-            };
-            let Some(vals) = vals else {
+        for ((k, _), keys) in raw.iter().zip(made) {
+            let Some(keys) = keys else {
                 continue;
-            };
-            let Some(keys) = vals.first().and_then(|val| gin_keys(val, &ty, opclass)) else {
-                return Ok(None);
             };
             let Some(tid) = heap.locate(k, &v) else {
                 continue;
@@ -5765,6 +5785,7 @@ fn gin_model(
     let mut entries: std::collections::BTreeMap<GinKey, Vec<u64>> = Default::default();
     let mut later: Vec<Vec<(u64, Vec<GinKey>)>> = vec![Vec::new(); history.len().max(1)];
     for (tid, k, keys) in rows {
+        ctx.check()?;
         let code = tid_code(tid.0, tid.1);
         match stage(&k) {
             // (No record of the build: every row counts as built.)
@@ -5853,7 +5874,7 @@ pub fn gin_ssi_pages(
 /// gin_clean_pending_list: the pending list pages of GIN index `index` on `t` the cleanup
 /// frees (its rows go into the tree).
 pub fn gin_clean_pending(t: &Arc<Table>, index: u32, ctx: &ExecCtx) -> Result<i64> {
-    let indexes = crate::sql::binder::bound_indexes(t, ctx)?;
+    let indexes = super::derive::sized_indexes(t, ctx)?;
     let Some(bix) = indexes.iter().find(|b| b.index.oid == index) else {
         return Ok(0);
     };
@@ -5885,7 +5906,7 @@ pub type GistModel = Arc<Option<(crate::catalog::gistsim::Gist, Vec<Vec<u8>>)>>;
 /// bytes a row: past a million rows it isn't kept).
 fn gist_model_shared(t: &Arc<Table>, bix: &BoundIndex, indexes: &[BoundIndex], ctx: &ExecCtx) -> Result<GistModel> {
     let small = ctx.catalog().relstats.get(&t.oid).is_none_or(|r| r.tuples <= 1e6);
-    if small && let Some(m) = shared_model(t, bix.index.oid, ctx, || Ok(Arc::new(gist_model(t, bix, indexes, ctx)?)))? {
+    if small && let Some(m) = shared_model(t, bix.index.oid, super::derive::form(t, &bix.index, ctx), ctx, || Ok(Arc::new(gist_model(t, bix, indexes, ctx)?)))? {
         return Ok(m);
     }
     Ok(Arc::new(gist_model(t, bix, indexes, ctx)?))
@@ -5893,14 +5914,14 @@ fn gist_model_shared(t: &Arc<Table>, bix: &BoundIndex, indexes: &[BoundIndex], c
 
 thread_local! {
     /// GIN models' page counts and statistics, by index, with what they were computed from.
-    static MODEL_PAGES: std::cell::RefCell<HashMap<u32, ((u64, u64, u64, u64, usize), Option<GinSizes>)>> = Default::default();
+    static MODEL_PAGES: std::cell::RefCell<HashMap<u32, ((u64, u64, u64, u64, usize, u64), Option<GinSizes>)>> = Default::default();
 }
 
 /// A GIN index's modelled pages and statistics (`pages`, which reads every row of its table):
 /// computed again only when something it depends on may have changed: the snapshot, the
 /// catalog, the index's build history. (Not cached for a transaction with writes of its
 /// own, which a savepoint rollback may undo.) The planner asks for them on every plan.
-fn model_pages(table: u32, index: u32, ctx: &ExecCtx, pages: impl FnOnce() -> Result<Option<GinSizes>>) -> Result<Option<GinSizes>> {
+fn model_pages(table: u32, index: u32, form: u64, ctx: &ExecCtx, pages: impl FnOnce() -> Result<Option<GinSizes>>) -> Result<Option<GinSizes>> {
     let (writes, id) = {
         let txn = ctx.txn.borrow();
         (txn.journal_pos() > 0 || txn.has_writes(), txn.id)
@@ -5916,7 +5937,7 @@ fn model_pages(table: u32, index: u32, ctx: &ExecCtx, pages: impl FnOnce() -> Re
     };
     // (The rows it reads are the snapshot's: `txn.scan`.)
     let snap = ctx.snapshot().map_or_else(|| ctx.txn.borrow().snapshot_ts(), |s| s.ts());
-    let key = (ctx.sess.db.instance, snap, ctx.catalog().version, id, history);
+    let key = (ctx.sess.db.instance, snap, ctx.catalog().version, id, history, form);
     if let Some(n) = MODEL_PAGES.with(|m| m.borrow().get(&index).filter(|(k, _)| *k == key).map(|(_, n)| *n)) {
         return Ok(n);
     }
@@ -5960,7 +5981,7 @@ pub fn gist_kill(table: u32, index: u32, version: usize, entries: &[u32], ctx: &
 /// A modelled point_ops or range_ops GiST index's model, for a scan to search as it goes
 /// (None: the index isn't modelled).
 pub fn gist_model_of(t: &Arc<Table>, index: u32, ctx: &ExecCtx) -> Result<Option<GistModel>> {
-    let indexes = crate::sql::binder::bound_indexes(t, ctx)?;
+    let indexes = super::derive::sized_indexes(t, ctx)?;
     let Some(bix) = indexes.iter().find(|b| b.index.oid == index) else {
         return Ok(None);
     };
@@ -6080,6 +6101,32 @@ fn gist_model(
     let end = prefix_end(&start);
     let raw: Vec<(Vec<u8>, bytes::Bytes)> =
         ctx.txn.borrow().scan(&start, &end).collect::<Result<_>>()?;
+    let of = |vals: Vec<Value>| -> Option<Option<Key>> {
+        Some(match vals.first() {
+            Some(Value::Geo(g)) if range.is_none() => match &**g {
+                Geo::Point(p) => Some(Key::Box(GBox::point(p.x, p.y))),
+                _ => return None,
+            },
+            Some(Value::Range(r)) if let Some((width, scale)) = range => {
+                let (Some(lower), Some(upper)) = (int(&r.lower), int(&r.upper)) else {
+                    return None;
+                };
+                Some(Key::Range(RKey {
+                    empty: r.empty,
+                    lower,
+                    lower_inc: r.lower_inc,
+                    upper,
+                    upper_inc: r.upper_inc,
+                    contain_empty: false,
+                    width,
+                    scale,
+                }))
+            }
+            Some(Value::Null) | None => None,
+            Some(_) => return None,
+        })
+    };
+    let Some(made) = super::derive::values_of(t, bix, &raw, ctx, of)? else { return Ok(None) };
     // (TID, data key, key, the TID index entries name: its HOT chain's root.)
     let mut rows: Vec<((u32, u16), Vec<u8>, Option<Key>, Tid)> = Vec::new();
     {
@@ -6089,38 +6136,9 @@ fn gist_model(
         let Some(heap) = rf.heaps.get(&t.oid) else {
             return Ok(None);
         };
-        let _owner = AsOwner::for_indexes(ctx.sess, t.owner, [bix]);
-        for (k, bytes) in &raw {
-            let row = decode_table_row(t, bytes)?;
-            let vals = match index_values(bix, &row, ctx) {
-                Err(e) if index_failed(&e, ctx) => return Ok(None),
-                v => v?,
-            };
-            let Some(vals) = vals else {
+        for ((k, _), key) in raw.iter().zip(made) {
+            let Some(key) = key else {
                 continue;
-            };
-            let key = match vals.first() {
-                Some(Value::Geo(g)) if range.is_none() => match &**g {
-                    Geo::Point(p) => Some(Key::Box(GBox::point(p.x, p.y))),
-                    _ => return Ok(None),
-                },
-                Some(Value::Range(r)) if let Some((width, scale)) = range => {
-                    let (Some(lower), Some(upper)) = (int(&r.lower), int(&r.upper)) else {
-                        return Ok(None);
-                    };
-                    Some(Key::Range(RKey {
-                        empty: r.empty,
-                        lower,
-                        lower_inc: r.lower_inc,
-                        upper,
-                        upper_inc: r.upper_inc,
-                        contain_empty: false,
-                        width,
-                        scale,
-                    }))
-                }
-                Some(Value::Null) | None => None,
-                Some(_) => return Ok(None),
             };
             let Some(tid) = heap.locate(k, &v) else {
                 continue;
@@ -6234,7 +6252,6 @@ fn forget_dropped(rf: &mut RelFiles, o: &u32) {
     rf.heaps.remove(o);
     rf.btrees.remove(o);
     rf.untracked.remove(o);
-    rf.unlaid.remove(o);
     if rf.estimated.remove(o).is_some() {
         rf.est_gone.push(*o);
     }
@@ -6453,7 +6470,6 @@ impl<'t> Loading<'t> {
         let xids = ctx.sess.db.xids();
         let mut rf = ctx.sess.db.relfiles.of(t.oid).write();
         rf.untracked.remove(&t.oid);
-        rf.unlaid.remove(&t.oid);
         if rf.estimated.remove(&t.oid).is_some() {
             estkeep::gone(&ctx.sess.db, &mut rf, t.oid);
             ctx.sess.db.relfiles.pages.write().forget(t.oid);
@@ -6609,7 +6625,7 @@ pub fn stamp_tids(keys: &[Vec<u8>], tids: &[Tid], ctx: &ExecCtx) -> Result<()> {
 /// or the clustering index's when `order` gives the keys), pages filled to the fillfactor.
 /// The indexes are rebuilt afterwards.
 pub fn rewritten(t: &Table, order: Option<&[Vec<u8>]>, ctx: &ExecCtx) -> Result<usize> {
-    let indexes = crate::sql::binder::bound_indexes(&Arc::new(t.clone()), ctx)?;
+    let indexes = super::derive::sized_indexes(&Arc::new(t.clone()), ctx)?;
     if !ensure(t, &indexes, ctx)? {
         // Too big to model: the live rows packed afresh (`rewritten_estimated`).
         let (est, stamped) = rewritten_estimated(t, order, ctx)?;
@@ -6792,7 +6808,7 @@ impl ClusterLayout {
 /// order, a heap not modelled): the caller stores them and calls `rewritten`.
 pub fn rewritten_given(t: &Table, rows: &[(Vec<u8>, Vec<Value>)], ctx: &ExecCtx) -> Result<Option<Vec<Tid>>> {
     debug_assert!(rows.is_sorted_by(|a, b| a.0 < b.0), "rows in storage order");
-    let indexes = crate::sql::binder::bound_indexes(&Arc::new(t.clone()), ctx)?;
+    let indexes = super::derive::sized_indexes(&Arc::new(t.clone()), ctx)?;
     if !ensure(t, &indexes, ctx)? {
         // (`rewritten_estimated` of an estimate in storage order: every row placed, in turn.)
         let db = &ctx.sess.db;
@@ -7157,8 +7173,7 @@ pub fn index_built(t: &Table, index: u32, build: bool, prebuilt: Option<(Btree, 
         }
         rf.hash_est.insert(index, est);
     }
-    let indexes = crate::sql::binder::bound_indexes(&Arc::new(t.clone()), ctx)?;
-    try_again(t, ctx);
+    let indexes = super::derive::sized_indexes(&Arc::new(t.clone()), ctx)?;
     ensure(t, &indexes, ctx)?;
     // A BRIN build summarizes every range of the heap's pages (the first even when empty).
     let blocks = heap_blocks(t, ctx)?.unwrap_or(0);
@@ -7356,7 +7371,7 @@ fn gin_cleanup_pages(t: &Table, ctx: &ExecCtx) -> Result<Vec<(u32, u32, u32)>> {
         return Ok(Vec::new());
     }
     let ta = Arc::new(t.clone());
-    let indexes = crate::sql::binder::bound_indexes(&ta, ctx)?;
+    let indexes = super::derive::sized_indexes(&ta, ctx)?;
     let mut out = Vec::new();
     for bix in indexes.iter().filter(|b| b.index.method == "gin") {
         if let Some(g) = gin_model(&ta, bix, &indexes, ctx)? {
@@ -7438,11 +7453,10 @@ pub(crate) fn truncate_empty(t: &Table, ctx: &ExecCtx) -> Option<VacuumReport> {
 
 /// Lazy VACUUM of a table (and of its TOAST table).
 pub fn vacuum(t: &Table, ctx: &ExecCtx) -> Result<Option<Vacuumed>> {
-    try_again(t, ctx);
     let gin = gin_cleanup_pages(t, ctx)?;
     gin_vacuumed(t, ctx)?;
     brin_vacuumed(t, ctx)?;
-    let indexes = crate::sql::binder::bound_indexes(&Arc::new(t.clone()), ctx)?;
+    let indexes = super::derive::sized_indexes(&Arc::new(t.clone()), ctx)?;
     if !ensure(t, &indexes, ctx)? {
         let (skip, freeze) = VACUUM_SKIP.with(|c| c.get());
         estlocks::vacuumed(t, freeze, skip != heapsim::Skip::AllVisible, ctx)?;
@@ -7600,7 +7614,7 @@ pub fn vacuum(t: &Table, ctx: &ExecCtx) -> Result<Option<Vacuumed>> {
 /// The table's size in pages and its all-visible pages, as ANALYZE (or CREATE INDEX)
 /// counts them, with its btree indexes' sizes.
 pub fn measured(t: &Table, ctx: &ExecCtx) -> Result<Option<(i32, i32, HashMap<u32, i32>)>> {
-    let indexes = crate::sql::binder::bound_indexes(&Arc::new(t.clone()), ctx)?;
+    let indexes = super::derive::sized_indexes(&Arc::new(t.clone()), ctx)?;
     if !ensure(t, &indexes, ctx)? {
         return Ok(None);
     }
@@ -8162,7 +8176,7 @@ pub fn heap_blocks_known(t: &Table, cat: &Catalog, db: &Database) -> Option<Opti
 }
 
 fn heap_blocks_ensured(t: &Table, ctx: &ExecCtx) -> Result<Option<u32>> {
-    let indexes = crate::sql::binder::bound_indexes(&Arc::new(t.clone()), ctx)?;
+    let indexes = super::derive::sized_indexes(&Arc::new(t.clone()), ctx)?;
     if !ensure(t, &indexes, ctx)? {
         return Ok(ctx.sess.db.relfiles.of(t.oid).read().estimated.get(&t.oid).map(|e| e.pages));
     }
@@ -8902,7 +8916,7 @@ fn fork_blocks_bound(oid: u32, fork: Fork, ctx: &ExecCtx) -> Result<Option<u64>>
             if fork == Fork::Init {
                 return Ok(Some(0));
             }
-            let indexes = crate::sql::binder::bound_indexes(&t, ctx)?;
+            let indexes = super::derive::sized_indexes(&t, ctx)?;
             if !ensure(&t, &indexes, ctx)? {
                 let est = ctx.sess.db.relfiles.of(t.oid).read().estimated.get(&t.oid).map(|e| e.pages);
                 return Ok(Some(match fork {
@@ -8923,7 +8937,7 @@ fn fork_blocks_bound(oid: u32, fork: Fork, ctx: &ExecCtx) -> Result<Option<u64>>
             }) as u64
         }
         Rel::Index(t, ix) => {
-            let indexes = crate::sql::binder::bound_indexes(&t, ctx)?;
+            let indexes = super::derive::sized_indexes(&t, ctx)?;
             let Some(bix) = indexes.iter().find(|b| b.index.oid == ix) else {
                 return Ok(Some(0));
             };
@@ -8964,6 +8978,21 @@ fn fork_blocks_bound(oid: u32, fork: Fork, ctx: &ExecCtx) -> Result<Option<u64>>
                     && let Some(s) = ctx.catalog().relstats.get(&ix).filter(|s| s.pages > 0)
                 {
                     return Ok(Some(s.pages as u64));
+                }
+                // One whose expressions can't be computed for a reader (`derive`): as last measured, else a page
+                // for the entries that fit one.
+                if fork == Fork::Main && matches!(bix.index.method.as_str(), "gin" | "gist" | "hash") && !crate::session::maintain::columns_only(bix) {
+                    if let Some(s) = ctx.catalog().relstats.get(&ix).filter(|s| s.pages > 0) {
+                        return Ok(Some(s.pages as u64));
+                    }
+                    let start = index_prefix(t.oid, 0);
+                    let rows = ctx.txn.borrow().scan(&start, &prefix_end(&start)).count() as u64;
+                    let base = match bix.index.method.as_str() {
+                        "hash" => 10,
+                        "gin" => 2,
+                        _ => 1,
+                    };
+                    return Ok(Some(base + rows * 32 / 8150));
                 }
                 // Other access methods aren't modelled: the size they have empty.
                 let empty = match bix.index.method.as_str() {
@@ -9202,13 +9231,18 @@ fn hash_codes(
     let ty = bix.keys[0].ty();
     let mut codes: Vec<(Option<Tid>, u32)> = Vec::new();
     let mut keys = Vec::new();
-    let _owner = AsOwner::for_indexes(ctx.sess, t.owner, [bix]);
-    for (k, v) in &raw {
-        let row = decode_table_row(t, v)?;
-        let vals = match index_values(bix, &row, ctx) {
-            Err(e) if index_failed(&e, ctx) => return Ok(None),
-            v => v?,
-        };
+    let stored = StoredEntries::of(t, bix, ctx)?;
+    let read_back = stored.as_ref().and_then(|s| {
+        raw.iter().map(|(k, _)| s.values(bix, k).map_or(Some(None), |vals| vals.map(Some))).collect::<Option<Vec<_>>>()
+    });
+    let values = match read_back {
+        Some(v) => v,
+        None => match super::derive::values_of(t, bix, &raw, ctx, Some)? {
+            Some(v) => v,
+            None => return Ok(None),
+        },
+    };
+    for ((k, _), vals) in raw.iter().zip(values) {
         let Some(vals) = vals else {
             continue;
         };

@@ -20,6 +20,9 @@ use common::{
 };
 use std::path::{Path, PathBuf};
 
+/// Files that need what main's copy of the engine leaves out (README.md), and what that is.
+const LEFT_OUT: &[(&str, &str)] = &[("a361_join_search", "the genetic query optimizer")];
+
 fn sql_files() -> Vec<PathBuf> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/sql");
     let filter = std::env::var("GOLDEN_FILTER").ok();
@@ -31,6 +34,13 @@ fn sql_files() -> Vec<PathBuf> {
             filter
                 .as_deref()
                 .is_none_or(|f| p.file_stem().unwrap().to_string_lossy().contains(f))
+        })
+        .filter(|p| {
+            let left_out = LEFT_OUT.iter().find(|(f, _)| p.file_stem().is_some_and(|s| s == *f));
+            if let Some((f, what)) = left_out {
+                eprintln!("skipped {f}: not on main: {what}");
+            }
+            left_out.is_none()
         })
         .collect();
     files.sort();
