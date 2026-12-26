@@ -28,6 +28,9 @@ tokio-util.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+object_store.workspace = true
+pg-storage = { path = "../pg-storage" }
+tenant-log = { path = "../tenant-log" }
 hex.workspace = true
 libc.workspace = true
 mysql_async.workspace = true

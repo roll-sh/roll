@@ -119,7 +119,8 @@ impl<E: Engine> Node<E> {
         if self.cfg.require_tls && !secure {
             return Err(Some(SqlError::new(3159, "HY000", "Connections using insecure transport are prohibited while --require_secure_transport=ON.")));
         }
-        let Some((db, user)) = identify(&login.user, sni.as_deref(), self.cfg.domain.as_deref()) else {
+        let default = || Some((self.cfg.default_database.clone()?, login.user.clone()));
+        let Some((db, user)) = identify(&login.user, sni.as_deref(), self.cfg.domain.as_deref()).or_else(default) else {
             let mut e = denied(&login.user, peer, !login.auth.is_empty());
             e.message.push_str(": which database? Connect to its own host name over TLS, or give the user as <user>.<database id>");
             return Err(Some(e));

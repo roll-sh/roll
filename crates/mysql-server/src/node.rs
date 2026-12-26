@@ -24,6 +24,8 @@ pub struct Config {
     pub version: String,
     /// What follows a database's id in its host name (`mysql.eu.example.com`).
     pub domain: Option<String>,
+    /// The database of clients that name none: a server for just one.
+    pub default_database: Option<String>,
     pub require_tls: bool,
     /// A session with nothing open sleeps after this long without a command.
     pub sleep_after: Duration,
@@ -54,6 +56,7 @@ impl Default for Config {
         Config {
             version: "8.4.13".into(),
             domain: None,
+            default_database: None,
             require_tls: false,
             sleep_after: Duration::from_secs(10),
             unload_after: Duration::from_secs(5),
