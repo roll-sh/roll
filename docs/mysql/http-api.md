@@ -39,6 +39,7 @@ both databases share is [docs/databases/README.md](../databases/README.md). It f
 | `too_large` | 413 | a body or an answer over its limit |
 | `timeout` | 408 | the request's body took over 30 seconds to arrive: nothing ran |
 | `busy` | 503 | the database is moving to another node or too many requests wait for it: `Retry-After` |
+| `uncertain` | 500 | the request may have been done or not: object storage did not confirm it, or the database moved to another node meanwhile. Look before you send it again |
 
 | Route | Body | Answer |
 | --- | --- | --- |

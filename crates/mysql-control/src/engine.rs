@@ -206,7 +206,7 @@ impl mysql_server::Session for Counted {
 }
 
 fn unopened(e: OpenError) -> Error {
-    const MOVING: &str = "the database is moving to another node; try again";
+    use console::MOVING;
     match e {
         OpenError::Elsewhere(_) | OpenError::Moving => Error::Busy(MOVING.into()),
         // The catalog's answers (it was deleted just now) are the caller's; the rest is ours.
@@ -272,10 +272,7 @@ impl crate::Engine for Engine {
                 db.leaving().await;
                 tokio::time::sleep(self.node.cfg.grace).await;
             };
-            tokio::select! {
-                r = console::run(&db.served.0, q) => r,
-                () = leaving => Err(unopened(OpenError::Moving)),
-            }
+            console::run(&db.served.0, q, leaving).await
         })
     }
 
