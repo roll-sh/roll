@@ -4993,7 +4993,7 @@ mod probe_tests {
         let by = |f: fn(&T, &T) -> bool| types.iter().filter(|t| !f(t, t)).map(|t| t.display()).collect::<std::collections::BTreeSet<_>>();
         // (bpchar is keyed by an index that says how, `paths::bpchar_range_ok`.)
         assert_eq!(by(eq_probe_ok), ["character"].map(String::from).into(), "types read whole for =");
-        let whole = ["character", "int2vector[]", "oidvector", "oidvector[]", "tsquery", "tsquery[]", "tsvector", "tsvector[]"];
+        let whole = ["character", "int2vector", "int2vector[]", "oidvector", "oidvector[]", "tsquery", "tsquery[]", "tsvector", "tsvector[]"];
         assert_eq!(by(probe_ok), whole.map(String::from).into(), "types read whole for <");
     }
 }

@@ -101,7 +101,7 @@ impl Binder<'_, '_> {
         let e = self.bind_expr(n)?;
         let e = self.coerce_specific(e, &DataType::Xml, "XMLSERIALIZE", n)?;
         let tn = xs.type_name.as_ref().unwrap();
-        let (target, domain) = super::resolve_type_name(&self.cat, &self.ctx.search_path, tn)?;
+        let (target, domain) = self.named_type(tn)?;
         let document = xs.xmloption == pb::XmlOptionType::XmloptionDocument as i32;
         let x = Expr::Xml(Box::new(XmlExpr {
             op: XmlOp::Serialize,

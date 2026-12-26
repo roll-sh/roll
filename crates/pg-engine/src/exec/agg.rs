@@ -174,6 +174,7 @@ impl Builder {
             spread: false,
             ret: d.ret.clone(),
             strict: d.strict,
+            closed: false,
             volatility: 'i',
             imp: dummy,
             min_args: d.min_args,
@@ -1076,7 +1077,7 @@ struct Float2 {
 }
 
 #[derive(Clone, Copy)]
-enum Stat2 {
+pub(crate) enum Stat2 {
     Corr,
     CovarPop,
     CovarSamp,
@@ -1109,64 +1110,64 @@ impl Accum for Float2Agg {
     }
     fn result(&self, _: &ExecCtx) -> Result<Value> {
         let s = &self.st;
-        if let Stat2::RegrCount = self.kind {
-            return Ok(Value::Int8(s.n as i64));
+        float2_result(&[s.n, s.sx, s.sxx, s.sy, s.syy, s.sxy], self.kind)
+    }
+}
+
+/// The final functions over a float8_regr_accum state {N, Sx, Sxx, Sy, Syy, Sxy}.
+pub(crate) fn float2_result(st: &[f64; 6], kind: Stat2) -> Result<Value> {
+    let [n, sx, sxx, sy, syy, sxy] = *st;
+    if let Stat2::RegrCount = kind {
+        return Ok(Value::Int8(n as i64));
+    }
+    if n < 1.0 {
+        return Ok(Value::Null);
+    }
+    let f = |v: f64| Ok(Value::Float8(v));
+    match kind {
+        Stat2::Corr => {
+            if sxx == 0.0 || syy == 0.0 {
+                return Ok(Value::Null);
+            }
+            f(sxy / (sxx * syy).sqrt())
         }
-        if s.n < 1.0 {
-            return Ok(Value::Null);
+        Stat2::CovarPop => f(sxy / n),
+        Stat2::CovarSamp => {
+            if n < 2.0 {
+                Ok(Value::Null)
+            } else {
+                f(sxy / (n - 1.0))
+            }
         }
-        let f = |v: f64| Ok(Value::Float8(v));
-        match self.kind {
-            Stat2::Corr => {
-                if s.sxx == 0.0 || s.syy == 0.0 {
-                    return Ok(Value::Null);
-                }
-                // float8_corr: sqrt each factor if the product under/overflows.
-                let product = s.sxx * s.syy;
-                if product == 0.0 || product.is_infinite() {
-                    f(s.sxy / (s.sxx.sqrt() * s.syy.sqrt()))
-                } else {
-                    f(s.sxy / product.sqrt())
-                }
+        Stat2::RegrSxx => f(sxx),
+        Stat2::RegrSyy => f(syy),
+        Stat2::RegrSxy => f(sxy),
+        Stat2::RegrAvgX => f(sx / n),
+        Stat2::RegrAvgY => f(sy / n),
+        Stat2::RegrSlope => {
+            if sxx == 0.0 {
+                Ok(Value::Null)
+            } else {
+                f(sxy / sxx)
             }
-            Stat2::CovarPop => f(s.sxy / s.n),
-            Stat2::CovarSamp => {
-                if s.n < 2.0 {
-                    Ok(Value::Null)
-                } else {
-                    f(s.sxy / (s.n - 1.0))
-                }
-            }
-            Stat2::RegrSxx => f(s.sxx),
-            Stat2::RegrSyy => f(s.syy),
-            Stat2::RegrSxy => f(s.sxy),
-            Stat2::RegrAvgX => f(s.sx / s.n),
-            Stat2::RegrAvgY => f(s.sy / s.n),
-            Stat2::RegrSlope => {
-                if s.sxx == 0.0 {
-                    Ok(Value::Null)
-                } else {
-                    f(s.sxy / s.sxx)
-                }
-            }
-            Stat2::RegrIntercept => {
-                if s.sxx == 0.0 {
-                    Ok(Value::Null)
-                } else {
-                    f((s.sy - s.sx * s.sxy / s.sxx) / s.n)
-                }
-            }
-            Stat2::RegrR2 => {
-                if s.sxx == 0.0 {
-                    Ok(Value::Null)
-                } else if s.syy == 0.0 {
-                    f(1.0)
-                } else {
-                    f((s.sxy * s.sxy) / (s.sxx * s.syy))
-                }
-            }
-            Stat2::RegrCount => unreachable!(),
         }
+        Stat2::RegrIntercept => {
+            if sxx == 0.0 {
+                Ok(Value::Null)
+            } else {
+                f((sy - sx * sxy / sxx) / n)
+            }
+        }
+        Stat2::RegrR2 => {
+            if sxx == 0.0 {
+                Ok(Value::Null)
+            } else if syy == 0.0 {
+                f(1.0)
+            } else {
+                f((sxy * sxy) / (sxx * syy))
+            }
+        }
+        Stat2::RegrCount => unreachable!(),
     }
 }
 

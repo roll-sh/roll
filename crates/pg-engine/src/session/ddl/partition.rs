@@ -3,7 +3,7 @@
 //! check_new_partition_bound do), and ATTACH / DETACH PARTITION.
 
 use super::Ddl;
-use crate::catalog::partition::{Datum, const_text, fits};
+use crate::catalog::partition::{Datum, compared, const_text, fits};
 use crate::catalog::{
     Catalog, Constraint, ConstraintKind, PartBound, PartKey, PartKeyCol, PartStrategy, RangeDatum,
     Relation, Table,
@@ -283,16 +283,21 @@ impl Ddl<'_, '_> {
                     ));
                 }
             }
-            if !key_type_ok(&key.ty, strategy)
+            // (Every btree class there is has been seen to; money, bit and tsvector have no hash one.)
+            if (strategy == PartStrategy::Hash || !key_type_ok(&key.ty))
                 && key.opclass.is_none()
-                && self.cat.default_opclass(if method == "hash" { 405 } else { 403 }, &key.ty) == 0
+                && match strategy {
+                    PartStrategy::Hash => !crate::catalog::partition::has_hash_class(&self.cat, &key.ty),
+                    _ => self.cat.default_opclass(403, &key.ty) == 0,
+                }
             {
-                return Err(Error::new(code::UNDEFINED_OBJECT, format!("data type {} has no default operator class for access method \"{method}\"", key.ty.display()))
+                return Err(Error::new(code::UNDEFINED_OBJECT, format!("data type {} has no default operator class for access method \"{method}\"", key.ty.without_typmod().display()))
                     .hint(format!("You must specify a {method} operator class or define a default {method} operator class for the data type.")));
             }
             cols.push(key);
         }
-        Ok(PartKey { strategy, cols })
+        let hash = if crate::storage::keys::legacy_index_keys() { 0 } else { crate::catalog::partition::KEY_HASH };
+        Ok(PartKey { strategy, cols, hash })
     }
 
     /// The parent named by PARTITION OF / ATTACH PARTITION, which must be partitioned.
@@ -354,6 +359,16 @@ impl Ddl<'_, '_> {
             PartStrategy::Hash => {
                 if spec.strategy != "h" {
                     return Err(invalid("hash"));
+                }
+                // (RelationBuildPartitionKey, which reads the parent's key.)
+                if key.hash >= crate::catalog::partition::KEY_HASH
+                    && let Some(k) = key.cols.iter().find(|k| k.opclass.is_none() && crate::catalog::partition::lacks_function_2(&k.ty))
+                {
+                    let class = self.cat.opclasses.get(&self.cat.default_opclass(405, &k.ty)).map_or(String::new(), |c| c.name.clone());
+                    return Err(Error::new(
+                        code::INVALID_OBJECT_DEFINITION,
+                        format!("operator class \"{class}\" of access method hash is missing support function 2 for type {}", k.ty.display()),
+                    ));
                 }
                 if spec.modulus <= 0 {
                     return Err(Error::new(
@@ -517,6 +532,7 @@ impl Ddl<'_, '_> {
                 with_pos(err, ast::location(n))
             }
         })?;
+        b.check_perms()?;
         let before = self.ctx.catalog();
         let v = eval(&e, &[], self.ctx).map_err(|err| with_pos(err, ast::location(n)))?;
         // (A function the bound calls may run DDL: what it made stays.)
@@ -736,6 +752,8 @@ impl Ddl<'_, '_> {
             }
             let mut b = self.binder();
             let exprs = b.partition_key(parent, &leaf)?;
+            b.note_calls(&exprs);
+            b.check_perms()?;
             // (ATRewriteTable checks over the latest snapshot: rows a writer it waited
             // for committed count.)
             for (_, row) in self.table_rows_at(&leaf, true)? {
@@ -743,7 +761,7 @@ impl Ddl<'_, '_> {
                     .iter()
                     .map(|e| eval(e, &row, self.ctx))
                     .collect::<Result<_>>()?;
-                if !fits(bound, siblings, &k, &types) {
+                if !compared(Ok(fits(bound, siblings, &k, &types)))? {
                     return Ok(Some(leaf));
                 }
             }
@@ -914,8 +932,8 @@ impl Ddl<'_, '_> {
             .detail("ROW triggers with transition tables are not supported on partitions."));
         }
         let spec = cmd.bound.as_ref().unwrap();
-        let bound = self.partition_bound(&parent, spec)?;
-        self.check_new_bound(&parent, &t.name, &bound, spec, None)?;
+        let bound = compared(self.partition_bound(&parent, spec))?;
+        compared(self.check_new_bound(&parent, &t.name, &bound, spec, None))?;
         let mut nt = self.add_inherit((*t).clone(), &parent)?;
         nt.partbound = Some(bound.clone());
         super::table::share_identity(&parent, &mut nt);
@@ -1413,7 +1431,7 @@ fn qual_implied(t: &Table, qual: &str) -> bool {
 }
 
 /// Whether a type has the btree (list, range) or hash support a partition key needs.
-fn key_type_ok(ty: &DataType, _s: PartStrategy) -> bool {
+fn key_type_ok(ty: &DataType) -> bool {
     !matches!(
         ty,
         DataType::Json
@@ -1466,7 +1484,7 @@ impl Ddl<'_, '_> {
                     let ty = t.columns[idx].ty.clone();
                     match &mut self.defer_defaults {
                         Some(v) => v.push((cd.colname.clone(), e.clone(), ty)),
-                        None => self.check_default(e, &ty, &cd.colname)?,
+                        None => self.check_default(e, &ty, t.columns[idx].domain, &cd.colname)?,
                     }
                     t.columns[idx].default = Some(ast::deparse_expr(e)?);
                     t.columns[idx].def_oid = 0;

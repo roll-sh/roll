@@ -804,6 +804,7 @@ impl Database {
             entry_deletes_bytes: 0,
             entry_deletes_direct: None,
             entry_deletes_plain: false,
+            patched: None,
             rewrite: None,
             rdels: Vec::new(),
             gen_fresh: true,
@@ -1481,6 +1482,9 @@ pub struct TxnState {
     entry_deletes_direct: Option<bool>,
     /// The statement's runs of them get no filters (`plain_entry_deletes`).
     entry_deletes_plain: bool,
+    /// A concurrent index build's changes of entries (`patch_entry`), and its commit leaves
+    /// those out whose entry another commit wrote after this snapshot.
+    patched: Option<(u64, std::collections::HashSet<Vec<u8>>)>,
     /// A table's rows as a bulk DELETE's scan wrote them again (`storage::rewrite`): given to
     /// the store with the commit, when the transaction's writes in the table are then that
     /// statement's deletions alone (`rewrite_runs`); dropped with it otherwise.
@@ -2473,6 +2477,20 @@ impl TxnState {
         self.record(key, value, false);
         self.wrote = true;
         self.cur_xid();
+    }
+
+    /// Entry `key` of an index being built concurrently gets value `value` (None: goes), as
+    /// the table's rows are at this transaction's snapshot (`Ddl::validate_index`). The
+    /// table's writers maintain the index meanwhile and don't wait for this. So the commit
+    /// leaves the change out where one of them has written the entry since: what that did is
+    /// newer. One that commits later writes over it.
+    pub fn patch_entry(&mut self, key: Vec<u8>, value: Option<Vec<u8>>) {
+        let at = self.snapshot_ts;
+        let p = self.patched.get_or_insert_with(|| (at, Default::default()));
+        debug_assert_eq!(p.0, at, "all of a commit's changes as of one snapshot");
+        p.1.insert(key.clone());
+        // (Not spilled, however much it is: the commit has to look at each.)
+        self.buffer(key, value.map(Bytes::from));
     }
 
     /// The journal position the next write takes.
@@ -5626,6 +5644,7 @@ impl TxnState {
         if repl.is_some() {
             writes.push((placeholder.clone(), None));
         }
+        let patched = self.patched.take();
         let est_undo = &self.est_undo;
         let told = std::cell::Cell::new(false);
         let publish = self.publish;
@@ -5658,6 +5677,15 @@ impl TxnState {
             // be first, and passed for the only change there had been.)
             if !publish && let Some(c) = catalog.borrow().as_deref() {
                 db.last_local.fetch_max(c.version, Ordering::AcqRel);
+            }
+            if let Some((since, entries)) = &patched {
+                let mut newer = std::collections::HashSet::new();
+                for k in entries {
+                    if store.changed_after(k, *since)? {
+                        newer.insert(k);
+                    }
+                }
+                writes.retain(|w| !newer.contains(&w.0));
             }
             if strict {
                 for k in &keys {

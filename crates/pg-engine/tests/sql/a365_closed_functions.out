@@ -1,0 +1,453 @@
+> CREATE SCHEMA a365c
+-- CREATE SCHEMA
+
+> SET search_path = a365c
+-- SET
+
+> CREATE ROLE ob_r
+-- CREATE ROLE
+
+> GRANT ALL ON SCHEMA a365c TO ob_r
+-- GRANT
+
+> CREATE FUNCTION d8(float8, float8) RETURNS float8 LANGUAGE plpgsql IMMUTABLE SECURITY DEFINER AS $$ BEGIN RAISE NOTICE 'diff as %', current_user; RETURN $1 - $2; END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION pl(int, int) RETURNS int LANGUAGE plpgsql AS 'BEGIN RETURN $1 + $2; END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION fin(int) RETURNS int LANGUAGE plpgsql AS 'BEGIN RETURN $1; END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION tr() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION sec(int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE 'sec ran'; RETURN $1; END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION set3() RETURNS SETOF int LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE 'set ran'; RETURN NEXT 1; END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION eqi(int, int) RETURNS bool LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN $1 = $2; END'
+-- CREATE FUNCTION
+
+> CREATE PROCEDURE pr(int) LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE 'pr ran'; END $$
+-- CREATE PROCEDURE
+
+> REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA a365c FROM PUBLIC
+-- REVOKE
+
+> REVOKE EXECUTE ON ALL PROCEDURES IN SCHEMA a365c FROM PUBLIC
+-- REVOKE
+
+> CREATE TABLE t (a int, b int)
+-- CREATE TABLE
+
+> GRANT ALL ON t TO ob_r
+-- GRANT
+
+> SET ROLE ob_r
+-- SET
+
+> CREATE TYPE r1 AS RANGE (SUBTYPE = float8, SUBTYPE_DIFF = d8)
+ERROR 42501: permission denied for function d8
+
+> CREATE OPERATOR ### (LEFTARG = int, RIGHTARG = int, FUNCTION = pl)
+ERROR 42501: permission denied for function pl
+
+> CREATE AGGREGATE a1 (int) (SFUNC = pl, STYPE = int)
+ERROR 42501: permission denied for function pl
+
+> CREATE AGGREGATE a2 (int) (SFUNC = int4pl, STYPE = int, FINALFUNC = fin)
+ERROR 42501: permission denied for function fin
+
+> CREATE AGGREGATE a3 (int) (SFUNC = int4pl, STYPE = int, MSFUNC = pl, MINVFUNC = pl, MSTYPE = int)
+ERROR 42501: permission denied for function pl
+
+> CREATE AGGREGATE a4 (int) (SFUNC = int4pl, STYPE = int, COMBINEFUNC = pl)
+ERROR 42501: permission denied for function pl
+
+> CREATE TABLE mine (a int, b int)
+-- CREATE TABLE
+
+> CREATE TRIGGER x BEFORE INSERT ON mine FOR EACH ROW EXECUTE FUNCTION tr()
+ERROR 42501: permission denied for function tr
+
+> PREPARE q (int) AS SELECT $1
+-- PREPARE
+
+> EXECUTE q (sec(1))
+ERROR 42501: permission denied for function sec
+
+> EXECUTE q (sec(2) + 1)
+ERROR 42501: permission denied for function sec
+
+> EXPLAIN EXECUTE q (sec(1))
+ERROR 42501: permission denied for function sec
+
+> CREATE TABLE ce AS EXECUTE q (sec(1))
+ERROR 42501: permission denied for function sec
+
+> PREPARE q2 (text, text) AS SELECT 1
+-- PREPARE
+
+> EXECUTE q2 (pg_switch_wal()::text, 'x')
+ERROR 42501: permission denied for function pg_switch_wal
+
+> EXECUTE q2 (pg_stat_reset()::text, 'x')
+ERROR 42501: permission denied for function pg_stat_reset
+
+> EXECUTE q2 (pg_reload_conf()::text, 'x')
+ERROR 42501: permission denied for function pg_reload_conf
+
+> EXECUTE q2 ('x', pg_backup_start('l')::text)
+ERROR 42501: permission denied for function pg_backup_start
+
+> EXECUTE q2 (pg_read_file('x'), 'x')
+ERROR 42501: permission denied for function pg_read_file
+
+> EXECUTE q2 (pg_ls_dir('.'), 'x')
+ERROR 0A000: set-returning functions are not allowed in EXECUTE parameters (at 13)
+
+> CALL pr(1)
+ERROR 42501: permission denied for procedure pr
+
+> DO $$ DECLARE i text; BEGIN i := pg_reload_conf(); END $$
+ERROR 42501: permission denied for function pg_reload_conf
+CONTEXT: PL/pgSQL function inline_code_block line 1 at assignment
+
+> DO $$ BEGIN EXECUTE 'SELECT $1' USING pg_stat_reset(); END $$
+ERROR 42501: permission denied for function pg_stat_reset
+CONTEXT: PL/pgSQL function inline_code_block line 1 at EXECUTE
+
+> DO $$ BEGIN PERFORM pg_sleep(0) WHERE pg_reload_conf(); END $$
+ERROR 42501: permission denied for function pg_reload_conf
+CONTEXT: SQL statement "SELECT pg_sleep(0) WHERE pg_reload_conf()"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at PERFORM
+
+> SELECT * FROM set3()
+ERROR 42501: permission denied for function set3
+
+> SELECT set3()
+ERROR 42501: permission denied for function set3
+
+> SELECT 1 LIMIT sec(1)
+ERROR 42501: permission denied for function sec
+
+> SELECT * FROM t TABLESAMPLE system (sec(1))
+ERROR 42501: permission denied for function sec
+
+> SELECT * FROM t WHERE a = sec(1)
+ERROR 42501: permission denied for function sec
+
+> VALUES (sec(1))
+ERROR 42501: permission denied for function sec
+
+> SELECT count(*) FROM t GROUP BY sec(a)
+ERROR 42501: permission denied for function sec
+
+> SELECT sum(a) OVER (ORDER BY sec(a)) FROM t
+ERROR 42501: permission denied for function sec
+
+> SELECT * FROM pg_ls_dir('.')
+ERROR 42501: permission denied for function pg_ls_dir
+
+> SELECT * FROM pg_show_all_file_settings()
+ERROR 42501: permission denied for function pg_show_all_file_settings
+
+> SELECT (SELECT sec(1))
+ERROR 42501: permission denied for function sec
+
+> DECLARE c CURSOR FOR SELECT sec(1)
+ERROR 25P01: DECLARE CURSOR can only be used in transaction blocks
+
+> CREATE TABLE pb (a int) PARTITION BY LIST (a)
+-- CREATE TABLE
+
+> CREATE TABLE pb1 PARTITION OF pb FOR VALUES IN (sec(1))
+ERROR 42501: permission denied for function sec
+
+> CREATE TABLE pb2 PARTITION OF pb FOR VALUES IN (length(pg_switch_wal()::text))
+ERROR 42501: permission denied for function pg_switch_wal
+
+> CREATE TABLE pc (a int) PARTITION BY RANGE (a)
+-- CREATE TABLE
+
+> CREATE TABLE pc1 PARTITION OF pc FOR VALUES FROM (sec(1)) TO (10)
+ERROR 42501: permission denied for function sec
+
+> COPY t FROM stdin WHERE sec(a) = 1
+>> 1	2
+ERROR 42501: permission denied for function sec
+
+> COPY t FROM stdin WHERE pg_reload_conf()
+>> 1	2
+ERROR 42501: permission denied for function pg_reload_conf
+
+> COPY t (a) FROM stdin WHERE b IS NULL
+>> 1
+-- COPY 1
+
+> COPY (SELECT sec(1)) TO stdout
+ERROR 42501: permission denied for function sec
+
+> COPY (SELECT pg_reload_conf()) TO stdout
+ERROR 42501: permission denied for function pg_reload_conf
+
+> SELECT * FROM t
+a:int4 | b:int4
+1 | NULL
+-- SELECT 1
+
+> CREATE VIEW vw AS SELECT sec(1)
+-- CREATE VIEW
+
+> SELECT * FROM vw
+ERROR 42501: permission denied for function sec
+
+> CREATE MATERIALIZED VIEW mv AS SELECT sec(1)
+ERROR 42501: permission denied for function sec
+
+> CREATE TABLE ct AS SELECT sec(1)
+ERROR 42501: permission denied for function sec
+
+> CREATE FUNCTION wrd(i int DEFAULT sec(1)) RETURNS int LANGUAGE sql AS 'SELECT $1'
+-- CREATE FUNCTION
+
+> SELECT wrd()
+ERROR 42501: permission denied for function sec
+
+> CREATE SEQUENCE sq START 1
+-- CREATE SEQUENCE
+
+> SELECT setval('sq', sec(1))
+ERROR 42501: permission denied for function sec
+
+> LISTEN x
+-- LISTEN
+
+> SELECT pg_notify('x', sec(1)::text)
+ERROR 42501: permission denied for function sec
+
+> INSERT INTO t VALUES (sec(1), 2) RETURNING sec(a)
+ERROR 42501: permission denied for function sec
+
+> MERGE INTO t USING (VALUES (1)) v (i) ON sec(a) = i WHEN NOT MATCHED THEN DO NOTHING
+ERROR 42501: permission denied for function sec
+
+> SELECT * FROM t ORDER BY sec(a)
+ERROR 42501: permission denied for function sec
+
+> SELECT DISTINCT ON (sec(a)) * FROM t
+ERROR 42501: permission denied for function sec
+
+> SELECT max(a) FILTER (WHERE sec(a) = 1) FROM t
+ERROR 42501: permission denied for function sec
+
+> SELECT percentile_disc(sec(1)) WITHIN GROUP (ORDER BY a) FROM t
+ERROR 42501: permission denied for function sec
+
+> RESET ROLE
+-- RESET
+
+> create function op() returns refcursor language plpgsql security definer as $$ declare c refcursor := 'c1'; begin open c for select bool_and(pg_reload_conf()) from generate_series(1,2); return c; end $$
+-- CREATE FUNCTION
+
+> create function op2() returns refcursor language plpgsql security definer as $$ declare c refcursor := 'c2'; begin open c for select x, pg_reload_conf() from generate_series(1,3) x; return c; end $$
+-- CREATE FUNCTION
+
+> create function op3() returns table(a int, b bool) language sql security definer as $$ select x, pg_reload_conf() from generate_series(1,3) x $$
+-- CREATE FUNCTION
+
+> create function op4() returns setof bool language plpgsql security definer as $$ begin return query select pg_reload_conf() from generate_series(1,2); end $$
+-- CREATE FUNCTION
+
+> create view vf as select pg_reload_conf() as r
+-- CREATE VIEW
+
+> grant select on vf to public
+-- GRANT
+
+> set role ob_r
+-- SET
+
+> begin
+-- BEGIN
+
+> select op()
+op:refcursor
+c1
+-- SELECT 1
+
+> fetch all from c1
+bool_and:bool
+t
+-- FETCH 1
+
+> commit
+-- COMMIT
+
+> begin
+-- BEGIN
+
+> select op2()
+op2:refcursor
+c2
+-- SELECT 1
+
+> fetch 1 from c2
+x:int4 | pg_reload_conf:bool
+1 | t
+-- FETCH 1
+
+> fetch all from c2
+x:int4 | pg_reload_conf:bool
+2 | t
+3 | t
+-- FETCH 2
+
+> commit
+-- COMMIT
+
+> select * from op3()
+a:int4 | b:bool
+1 | t
+2 | t
+3 | t
+-- SELECT 3
+
+> select * from op4()
+op4:bool
+t
+t
+-- SELECT 2
+
+> select op4()
+op4:bool
+t
+t
+-- SELECT 2
+
+> select * from op3() limit 1
+a:int4 | b:bool
+1 | t
+-- SELECT 1
+
+> select * from vf
+ERROR 42501: permission denied for function pg_reload_conf
+
+> begin
+-- BEGIN
+
+> declare c cursor for select pg_reload_conf() from generate_series(1,2)
+ERROR 42501: permission denied for function pg_reload_conf
+
+> rollback
+-- ROLLBACK
+
+> reset role
+-- RESET
+
+> begin
+-- BEGIN
+
+> declare c cursor for select pg_reload_conf() from generate_series(1,2)
+-- DECLARE CURSOR
+
+> set local role ob_r
+-- SET
+
+> fetch all from c
+pg_reload_conf:bool
+t
+t
+-- FETCH 2
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> declare c cursor for select pg_reload_conf() from generate_series(1,2)
+-- DECLARE CURSOR
+
+> fetch 1 from c
+pg_reload_conf:bool
+t
+-- FETCH 1
+
+> set local role ob_r
+-- SET
+
+> fetch all from c
+pg_reload_conf:bool
+t
+-- FETCH 1
+
+> rollback
+-- ROLLBACK
+
+> prepare p as select pg_reload_conf()
+-- PREPARE
+
+> execute p
+pg_reload_conf:bool
+t
+-- SELECT 1
+
+> set role ob_r
+-- SET
+
+> execute p
+ERROR 42501: permission denied for function pg_reload_conf
+
+> reset role
+-- RESET
+
+> begin
+-- BEGIN
+
+> select set_config('role','ob_r',true), pg_reload_conf()
+set_config:text | pg_reload_conf:bool
+ob_r | t
+-- SELECT 1
+
+> rollback
+-- ROLLBACK
+
+> grant execute on function pg_reload_conf() to ob_r
+-- GRANT
+
+> set role ob_r
+-- SET
+
+> select pg_reload_conf()
+pg_reload_conf:bool
+t
+-- SELECT 1
+
+> reset role
+-- RESET
+
+> revoke execute on function pg_reload_conf() from ob_r
+-- REVOKE
+
+> RESET ROLE
+-- RESET
+
+> SET client_min_messages = warning
+-- SET
+
+> DROP OWNED BY ob_r
+-- DROP OWNED
+
+> DROP SCHEMA a365c CASCADE
+-- DROP SCHEMA
+
+> DROP ROLE ob_r
+-- DROP ROLE
+
+> RESET ALL
+-- RESET
+

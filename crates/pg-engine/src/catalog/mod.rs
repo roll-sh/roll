@@ -4584,7 +4584,9 @@ impl Catalog {
             .tables
             .get(&oid)
             .map(|t| partition::under(partition::key_collations(self, t)));
-        parts.sort_by(|a, b| partition::bound_order(a.1, b.1));
+        // (A comparison function that fails: whoever compares a value with them finds out. A catalog's reader,
+        // a DROP or a scan of all of them needn't.)
+        partition::apart(|| parts.sort_by(|a, b| partition::bound_order(a.1, b.1)));
         parts.into_iter().map(|(c, _)| c).collect()
     }
 

@@ -610,7 +610,7 @@ impl Ddl<'_, '_> {
                 for i in parent.indexes.iter().chain(&parent.pkey_index) {
                     self.note_lock(*i, lockmode::SHARE_UPDATE_EXCLUSIVE)?;
                 }
-                bound = Some((self.partition_bound(&parent, spec)?, spec, parent.clone()));
+                bound = Some((crate::catalog::partition::compared(self.partition_bound(&parent, spec))?, spec, parent.clone()));
                 vec![parent]
             }
             None => self.inherit_parents(&s.inh_relations, t.temporary)?,
@@ -760,7 +760,7 @@ impl Ddl<'_, '_> {
         cook.sort_by_key(|c| c.0);
         for (idx, default, raw, name) in cook {
             match default {
-                Some((e, ty)) => self.check_default(&e, &ty, &name)?,
+                Some((e, ty)) => self.check_default(&e, &ty, t.columns[idx].domain, &name)?,
                 None => {
                     if let Some(g) = t.columns[idx].generated.clone() {
                         self.check_generated(&t, idx, &g, raw.as_ref())?;
@@ -783,7 +783,7 @@ impl Ddl<'_, '_> {
             ));
         }
         if let Some((b, spec, parent)) = bound {
-            self.check_new_bound(&parent, &t.name, &b, spec, None)?;
+            crate::catalog::partition::compared(self.check_new_bound(&parent, &t.name, &b, spec, None))?;
             self.check_default_rows(&parent, &b, None)?;
             t.partbound = Some(b);
         }
@@ -1160,7 +1160,7 @@ impl Ddl<'_, '_> {
                     let e = c.raw_expr.as_deref().unwrap();
                     match &mut self.defer_defaults {
                         Some(v) => v.push((colname.clone(), e.clone(), ty.clone())),
-                        None => self.check_default(e, &ty, &colname)?,
+                        None => self.check_default(e, &ty, col.domain, &colname)?,
                     }
                     // (AddRelationNewConstraints: a NULL constant isn't stored, as the
                     // column's default is NULL anyway; over a domain it is a CoerceToDomain.)
@@ -1391,7 +1391,7 @@ impl Ddl<'_, '_> {
         }
     }
 
-    pub(super) fn check_default(&self, e: &pb::Node, ty: &DataType, colname: &str) -> Result<()> {
+    pub(super) fn check_default(&self, e: &pb::Node, ty: &DataType, domain: Option<u32>, colname: &str) -> Result<()> {
         // Over the catalog as the statement has it so far: names (regclass input) of a
         // relation being created resolve.
         let cat = Arc::new(self.cat.clone());
@@ -1415,7 +1415,7 @@ impl Ddl<'_, '_> {
                 err
             }
         })?;
-        b.coerce_default(ex, ty, colname)?;
+        b.coerce_default(ex, ty, domain, colname)?;
         Ok(())
     }
 
@@ -1530,7 +1530,7 @@ impl Ddl<'_, '_> {
                 err
             });
         }
-        b.coerce_default(e, &col.ty, &col.name)?;
+        b.coerce_default(e, &col.ty, col.domain, &col.name)?;
         Ok(())
     }
 
@@ -2573,10 +2573,10 @@ impl Ddl<'_, '_> {
                         check_xmin: 0,
                     };
                     for c in &cols {
-                        if matches!(t.columns[*c].ty, DataType::Json | DataType::Xid) {
+                        if self.cat.default_opclass(403, &t.columns[*c].ty) == 0 {
                             return Err(Error::new(
                                 code::UNDEFINED_OBJECT,
-                                format!("data type {} has no default operator class for access method \"btree\"", t.columns[*c].ty.display()),
+                                format!("data type {} has no default operator class for access method \"btree\"", self.cat.format_type(&t.columns[*c].ty, t.columns[*c].domain, self.search_path())),
                             )
                             .hint("You must specify an operator class for the index or define a default operator class for the data type."));
                         }
@@ -3753,42 +3753,135 @@ impl Ddl<'_, '_> {
         Ok(())
     }
 
-    /// validate_index (a concurrent build's third transaction): every row the transaction's
-    /// snapshot sees gets its entry in index `ix` where it lacks one, a unique index checking
-    /// its key as an insertion does (`dml::validate_entry`). Those are the rows the build's
-    /// snapshot didn't see, written by transactions that began before the index was ready (so
-    /// didn't maintain it) and that `WaitForLockers` has seen end: rows with a version
-    /// committed after the build's snapshot, `changed` (`Store::keys_changed_since`). Only
-    /// they are read, where 18.6's table_index_validate_scan reads the table and merges it
-    /// with the index's sorted TIDs (pg_stat counts one scan, of those rows).
-    pub(super) fn validate_index(&mut self, t: &Table, ix: &Index, changed: &[Vec<u8>]) -> Result<()> {
-        self.qualify_index(ix.oid)?;
-        self.as_owner(t.owner, |d| d.validate_index_entries(t, ix, changed))
-    }
-
-    fn validate_index_entries(&mut self, t: &Table, ix: &Index, changed: &[Vec<u8>]) -> Result<()> {
-        let ta = Arc::new(t.clone());
-        // (Bound INVALID as it is, from this command's catalog: `build_index`'s way.)
-        let mut b = self.binder();
-        b.cat = Arc::new(self.cat.clone());
-        let Some(bix) = b.bound_index(&ta, ix.oid)? else {
-            return Err(crate::error::internal("index not found"));
-        };
-        if !crate::exec::scan::stores_entries(&bix) {
-            return Ok(());
-        }
-        crate::exec::pgstat::count_seqscan(self.ctx, t.oid);
-        for dkey in changed {
-            self.ctx.check()?;
-            // (As the transaction's snapshot sees it: a version newer than that, the one before.)
-            let Some(bytes) = self.ctx.txn.borrow().get(dkey)? else { continue };
-            let row = crate::exec::scan::decode_table_row(t, &bytes)?;
-            crate::exec::pgstat::count_returned(self.ctx, t.oid, 1);
-            if let Some(vals) = index_values(&bix, &row, self)? {
-                crate::exec::dml::validate_entry(t, &bix, &vals, dkey, self.ctx)?;
+    /// A concurrent build's validation (validate_index), of index `oid` of `table`, which was
+    /// built as `built` says: in a transaction that began when every writer that didn't maintain
+    /// the index had ended (`WaitForLockers`). The index's entries are made those of the rows its
+    /// snapshot sees. It has committed when this returns, in several transactions when the table
+    /// changed a lot (their writes stay in memory until the commit: `Txn::patch_entry`).
+    ///
+    /// Only what was written since the build's snapshot can differ (`Store::keys_changed_since`),
+    /// where 18.6's table_index_validate_scan reads the table and merges it with the index's
+    /// sorted TIDs. First the entries go that a row doesn't have any more (`Built`, `Since`): 18.6
+    /// leaves them, as their tuples are dead, and here an entry says what its row holds. Then
+    /// each changed row that lacks its entry gets it (`Lacking`).
+    pub(super) fn validate_built(&mut self, table: u32, oid: u32, built: &BuiltAt, relock: &[(u32, i32)]) -> Result<()> {
+        const ROWS: usize = 1 << 17;
+        let (t, ix) = self.phase_objects(table, oid)?;
+        // (An index whose entries are the rows, or whose entries aren't stored, lacks none.)
+        if ix.id != 0 && self.as_owner(t.owner, |d| d.concurrent_bound(&t, &ix).map(|b| crate::exec::scan::stores_entries(&b)))? {
+            use crate::storage::keys::{index_prefix, prefix_end};
+            let store = self.ctx.sess.db.store.clone();
+            let since = |id: u32, ts: u64| store.keys_changed_since(&index_prefix(table, id), &prefix_end(&index_prefix(table, id)), ts);
+            // The rows with a version committed after the build's snapshot, and the entries
+            // committed after the build's: a writer that didn't maintain the index can have
+            // changed a row after one that did.
+            let (rows, mut entries) = (since(0, built.read.ts)?, since(ix.id, built.since)?);
+            // (All of them: those of rows that haven't changed are right, and nothing is computed for them.)
+            if built.since == 0 {
+                let changed: HashSet<&[u8]> = rows.iter().map(Vec::as_slice).collect();
+                let txn = self.ctx.txn.borrow();
+                let mut of_changed = Vec::new();
+                for k in entries {
+                    if txn.get(&k)?.is_some_and(|dkey| changed.contains(&dkey[..])) {
+                        of_changed.push(k);
+                    }
+                }
+                entries = of_changed;
+            }
+            let work = rows.chunks(ROWS).map(Validate::Built).chain(entries.chunks(ROWS).map(Validate::Since)).chain(rows.chunks(ROWS).map(Validate::Lacking));
+            let mut n = 0;
+            for w in work {
+                let k = match w {
+                    Validate::Built(k) | Validate::Since(k) | Validate::Lacking(k) => k.len(),
+                };
+                if n > 0 && n + k > 3 * ROWS {
+                    self.next_phase(relock)?;
+                    n = 0;
+                }
+                n += k;
+                let (t, ix) = self.phase_objects(table, oid)?;
+                self.validate_index(&t, &ix, w, built.read.ts)?;
             }
         }
+        self.next_phase(relock)?;
         Ok(())
+    }
+
+    /// Index `ix`, INVALID as it is, bound from this command's catalog (`build_index`'s way).
+    fn concurrent_bound(&mut self, t: &Table, ix: &Index) -> Result<BoundIndex> {
+        let mut b = self.binder();
+        b.cat = Arc::new(self.cat.clone());
+        b.bound_index(&Arc::new(t.clone()), ix.oid)?.ok_or_else(|| crate::error::internal("index not found"))
+    }
+
+    /// One step of `validate_built`; the build read the rows at `read`. As the table's owner, as the build is.
+    fn validate_index(&mut self, t: &Table, ix: &Index, w: Validate, read: u64) -> Result<()> {
+        self.qualify_index(ix.oid)?;
+        self.as_owner(t.owner, |d| d.validate_entries(t, ix, w, read))
+    }
+
+    fn validate_entries(&mut self, t: &Table, ix: &Index, w: Validate, read: u64) -> Result<()> {
+        let bix = self.concurrent_bound(t, ix)?;
+        let values = |row: Option<bytes::Bytes>| match row {
+            Some(b) => index_values(&bix, &crate::exec::scan::decode_table_row(t, &b)?, self),
+            None => Ok(None),
+        };
+        let entry = |row: Option<bytes::Bytes>, dkey: &[u8]| -> Result<Option<Vec<u8>>> {
+            Ok(values(row)?.map(|v| index_entry_key(t, ix, &v, dkey, &bix.colls)))
+        };
+        // (As the transaction's snapshot sees the row.)
+        let now = |dkey: &[u8]| self.ctx.txn.borrow().get(dkey);
+        let leave = |old: Vec<u8>, dkey: &[u8]| -> Result<()> {
+            if entry(now(dkey)?, dkey)?.is_none_or(|k| k != old) {
+                self.ctx.txn.borrow_mut().patch_entry(old, None);
+            }
+            Ok(())
+        };
+        match w {
+            Validate::Built(rows) => {
+                for dkey in rows {
+                    self.ctx.check()?;
+                    if let Some(old) = entry(self.ctx.sess.db.store.get(dkey, read)?, dkey)? {
+                        leave(old, dkey)?;
+                    }
+                }
+            }
+            Validate::Since(entries) => {
+                for k in entries {
+                    self.ctx.check()?;
+                    if let Some(dkey) = now(k)? {
+                        leave(k.clone(), &dkey)?;
+                    }
+                }
+            }
+            Validate::Lacking(rows) => {
+                crate::exec::pgstat::count_seqscan(self.ctx, t.oid);
+                for dkey in rows {
+                    self.ctx.check()?;
+                    let Some(row) = now(dkey)? else { continue };
+                    crate::exec::pgstat::count_returned(self.ctx, t.oid, 1);
+                    if let Some(vals) = values(Some(row))? {
+                        crate::exec::dml::validate_entry(t, &bix, &vals, dkey, self.ctx)?;
+                    }
+                }
+            }
+        }
+        // (A snapshot older than these changes plans without the index.)
+        self.ctx.txn.borrow_mut().note_index_built(ix.oid, true, false);
+        Ok(())
+    }
+
+    /// A concurrent build: `build_index`, the index made ready, and its transaction's commit.
+    pub(super) fn build_concurrently(&mut self, t: &Table, ix: &Index, relock: &[(u32, i32)]) -> Result<BuiltAt> {
+        let at = |d: &Self| d.ctx.txn.borrow().snapshot_ts();
+        let read = self.ctx.sess.db.store.pin(at(self));
+        self.build_index(t, ix)?;
+        // (An index's function that does DDL of its own moves the snapshot on while the rows are read:
+        // some of them can be newer than the first snapshot, so any entry may be one of theirs.)
+        let moved = at(self) != read.ts;
+        self.cat.put_index(Index { not_ready: false, ..(*self.cat.indexes[&ix.oid]).clone() });
+        let committed = self.next_phase(relock)?.max(read.ts);
+        Ok(BuiltAt { read, since: if moved { 0 } else { committed } })
     }
 
     /// Fill a new index from the table's rows, checking uniqueness.
@@ -5843,7 +5936,7 @@ impl Ddl<'_, '_> {
                     Some(e) => {
                         let ty = t.columns[idx].ty.clone();
                         // (ATExecColumnDefault cooks it without the query text: no position.)
-                        self.check_default(e, &ty, &cmd.name)
+                        self.check_default(e, &ty, t.columns[idx].domain, &cmd.name)
                             .map_err(|e| e.without_position())?;
                         // (SET DEFAULT NULL removes the default: a NULL constant isn't stored.)
                         t.columns[idx].default = if t.columns[idx].domain.is_none()
@@ -8743,6 +8836,7 @@ impl Ddl<'_, '_> {
                 self.require_rel_priv(child.oid, crate::catalog::acl::TRUNCATE, false)?;
                 self.note_lock(child.oid, lockmode::ACCESS_EXCLUSIVE)?;
                 self.notice(format!("truncate cascades to table \"{}\"", child.name));
+                self.not_in_use(child.oid, "TRUNCATE", &child.name)?;
                 tables.push(child);
             }
         }
@@ -8751,6 +8845,14 @@ impl Ddl<'_, '_> {
         self.refresh_after_locks(&locked)?;
         let tables: Vec<Arc<Table>> =
             tables.into_iter().map(|t| self.cat.tables.get(&t.oid).cloned().unwrap_or(t)).collect();
+        if s.restart_seqs {
+            // (Before a trigger runs or a row goes: object_ownercheck of every sequence.)
+            for oid in tables.iter().flat_map(|t| self.owned_seqs(t.oid)).collect::<Vec<u32>>() {
+                if let Some(q) = self.cat.sequences.get(&oid).cloned() {
+                    self.require_owner(q.owner, "sequence", &q.name)?;
+                }
+            }
+        }
         // BEFORE TRUNCATE triggers of every table fire first, AFTER ones once all are empty.
         use crate::catalog::trigger_type as tt;
         let mut trigs = Vec::with_capacity(tables.len());
@@ -8849,6 +8951,16 @@ impl Ddl<'_, '_> {
             for oid in seqs {
                 let sq = self.lock_sequence(oid, lockmode::ACCESS_EXCLUSIVE)?;
                 self.new_seq_file(&sq, Some(sq.start), false)?;
+            }
+        }
+        // A hash partitioned table of an older build that lost all of its rows is as a new one.
+        for t in tables.iter().filter(|t| t.partkey.is_some()) {
+            let emptied = |o: &u32| tables.iter().any(|x| x.oid == *o && x.foreign.is_none());
+            if let Some(new) = self.cat.table(t.oid).and_then(|t| crate::catalog::partition::with_key_hash(&self.cat, t))
+                && self.cat.inheritors(t.oid).iter().all(emptied)
+            {
+                self.cat.partition_old_order.remove(&t.oid);
+                self.cat.put_table(new);
             }
         }
         for (t, b) in tables.iter().zip(&trigs) {
@@ -9136,7 +9248,7 @@ impl Ddl<'_, '_> {
             match view {
                 Some(w) => {
                     ancestors.push(oid);
-                    self.lock_view(&w, mode, ancestors)?;
+                    crate::stack::guard(|| self.lock_view(&w, mode, ancestors))?;
                     ancestors.pop();
                 }
                 None if rv.inh => {
@@ -10664,7 +10776,13 @@ impl Ddl<'_, '_> {
                             d.build_index(&t, &ix)?;
                         }
                         let oid = ix.oid;
+                        // (index_build: IndexCheckExclusion. Its constraint's rows may conflict where
+                        // the index was left invalid, or a function of the constraint has changed.)
+                        let excl = t.constraints.iter().find(|k| matches!(k.kind, ConstraintKind::Exclusion { index, .. } if index == oid)).map(|k| k.name.clone());
                         d.cat.put_index(Index { valid: true, not_ready: false, ..ix });
+                        if let Some(name) = excl.filter(|_| !concurrently) {
+                            d.validate_exclusion(&t, oid, &name)?;
+                        }
                         if !was_valid {
                             d.check_xmin_after_build(&t, oid, (!concurrently).then_some(false).or(Some(true)))?;
                         }
@@ -11122,6 +11240,25 @@ pub(super) fn key_bytes_into(out: &mut Vec<u8>, vals: &[Value]) {
     }
 }
 
+/// The snapshot a concurrent build read the rows at (the first, if it moved on), held until its
+/// validation has compared them with the rows then; and the time its validation looks at the
+/// index's entries from: the build's commit, or 0, all of them.
+pub(super) struct BuiltAt {
+    read: crate::storage::SnapshotPin,
+    since: u64,
+}
+
+/// What a step of a concurrent build's validation looks at (`Ddl::validate_built`).
+#[derive(Clone, Copy)]
+enum Validate<'a> {
+    /// The entries the build made of these rows, changed since.
+    Built(&'a [Vec<u8>]),
+    /// These entries, written since the build.
+    Since(&'a [Vec<u8>]),
+    /// The entries these rows should have.
+    Lacking(&'a [Vec<u8>]),
+}
+
 /// The unique keys an index build has seen, each with the data key of the row that had it
 /// first: a 64-bit hash of the key, and the data keys end to end (about 45 bytes a row,
 /// where the keys and data keys themselves took about 170). Two keys with one hash are
@@ -11230,29 +11367,23 @@ fn rename_column_in_query(sql: &str, old: &str, new: &str) -> Result<String> {
     let mut tree = pb::ParseResult { version: crate::sql::binder::ast::parse_version(), stmts };
     // (Walking, deparsing and dropping the tree recurse as deep as it goes.)
     crate::stack::with_headroom(crate::stack::tree_headroom(sql.len()), move || {
-        rename_column_refs(&mut tree, old, new);
-        pg_query::deparse(&tree, Default::default())
+        rename_column_refs(&mut tree, old, new)?;
+        pg_query::deparse(&tree, Default::default()).map_err(|e| crate::error::internal(format!("deparse: {e}")))
     })
-    .map_err(|e| crate::error::internal(format!("deparse: {e}")))
 }
 
 /// Rename the column references `…old` in `tree`.
-fn rename_column_refs(tree: &mut pb::ParseResult, old: &str, new: &str) {
-    // SAFETY: the pointers come from `tree`, which outlives this loop and isn't otherwise
-    // touched while they're used.
-    unsafe {
-        for (node, _, _) in tree.nodes_mut() {
-            if let pg_query::NodeMut::ColumnRef(c) = node {
-                let c = &mut *c;
-                if let Some(last) = c.fields.last_mut()
-                    && let Some(NodeEnum::String(s)) = last.node.as_mut()
-                    && s.sval == old
-                {
-                    s.sval = new.to_string();
-                }
+fn rename_column_refs(tree: &mut pb::ParseResult, old: &str, new: &str) -> Result<()> {
+    for n in tree.stmts.iter_mut().filter_map(|s| s.stmt.as_deref_mut()) {
+        crate::sql::binder::ast::each_column_ref(n, &mut |c| {
+            if let Some(NodeEnum::String(s)) = c.fields.last_mut().and_then(|l| l.node.as_mut())
+                && s.sval == old
+            {
+                s.sval = new.to_string();
             }
-        }
+        })?;
     }
+    Ok(())
 }
 
 /// User columns can't take a system column's name.

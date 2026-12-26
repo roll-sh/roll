@@ -42228,6 +42228,66 @@ Golden a365_policy_params (four kinds of policy, 19 statements each). Golden a36
 Left, plans only: a clause equal to a policy's qual shows once here, twice in 18.6; under a policy with a volatile function EXISTS stays a SubPlan. The engine builds a GIN index's structure in
 the first statement that reads it, and the index's function runs there (cand/a369-0g2).
 
+## Rules any number of views down (agent 365, cand/a365-39, 2026-12-26)
+
+- **A write two views above a relation with rules skipped them**: a DO INSTEAD NOTHING on DELETE let the row be deleted. `through_view` (rewriteTargetView for such a view, in the parsed text) looked at
+  the relation right under the view only (`ruled_under`). MERGE is refused however far down. One view above, the rules were left out without a word when RETURNING named
+  columns the view has in another order.
+- The rewritten statement keeps what the views say: the check options of all of them (`Binder::written_through`; they were lost), their defaults for a new row and for SET .. = DEFAULT, their names in
+  RETURNING, ON CONFLICT and `excluded`. It reads the relation by the view's name and shows it as the view's query does (`ast::implicit_alias` with `shown`). ON CONFLICT is refused
+  by the rules of the relation in the end, not by those of a view it goes through.
+- Renaming in the parsed tree goes to every column reference (`ast::each_column_ref`, which counts what it sees against the tree): the library's walk leaves out a sub-link's left side, `CASE x WHEN`,
+  ARRAY, subscripts, IS TRUE, COLLATE, FILTER. A renamed column in CREATE STATISTICS' expressions kept its old name there.
+- **`INSERT INTO view SELECT * FROM t` was refused** ("more expressions than target columns"): a `*` counted as one column.
+Refused for now (0A000): a column the view computes, or its whole row, in such a write. Open: a RETURNING rule asked for a column of the statement's USING / FROM (42703), a sub-select in
+a ruled statement's WHERE stays a SubPlan where 18.6 joins it. Golden a365_rules_below: 750 writes.
+- **Rights level by level.** The statement as written is analysed once with the view as itself (`statement_needs`): what the user needs of the view, by column, and whether it reads it. Of the
+  relation under each view its owner needs as much (`WrittenThrough::needs`, 18.6's perminfo with checkAsUser; the invoker with security_invoker). What binding the rewritten text notes of the relation
+  written is dropped (`over_target`; what is noted of the target is told from what is noted of another reference to the same relation, `target_as`: matched by relation, a user's own view read hidden
+  columns through a sub-select over the relation it wrote): it had asked the user, so a view's owner without a right let the write through, and a user without one of what is under was refused. Also for a
+  relation with rules itself: `UPDATE v SET a` passed with UPDATE on another column. Policies of the relation in the end and SELECT's part in them go by the same record.
+- **Whose names.** The references to the target are found by binding (`Binder::target_refs`, by location) and marked (`TARGET`), those of the views' WHERE too: a sub-select's own column of the same name
+  was renamed or taken for the view's, and `DELETE .. WHERE id IN (SELECT id ..)` hit other rows. The sub-selects of a view's WHERE and check option read as the view does
+  (`view_roles`: rights and policies of its role, none of the statement's WITH items or PL/pgSQL variables).
+- **A DO ALSO rule on a view in the middle hid the rules below it**: the statement that stays went straight to the table (`rewritten_below`; a DELETE a DO INSTEAD rule further down takes really
+  deleted). ON CONFLICT is refused by an UPDATE rule of the table however many views above. An INSERT that rules take doesn't ask the views' check options.
+- A security barrier view's WHERE is a security qual there too (`WrittenThrough::barriers`): the statement's functions saw the rows it hides. **On purpose not 18.6's**: over a view with an INSTEAD
+  rule 18.6 loses that condition altogether and the rule's action gets the hidden rows; here they stay hidden.
+- A view whose query gives its relation's columns other names (`FROM t q(x, y)`), or names them by schema, or whose relation was renamed since, is written through.
+- **A view's column default** had its names as written (`ALTER VIEW .. SET DEFAULT f()`): it meant whichever f the writer's search path has, and a rename lost it. Qualified and followed now, as a
+  table's (`Ddl::qualified_view_default`, `follow_renames`). Its columns are no columns of the statement's, in a MERGE neither.
+- What a view's WHERE reads is noted for the view while the target is set aside, too. An UPDATE rule refuses ON CONFLICT even disabled (matchLocks' hasUpdate), an INSERT rule only if it fires.
+Goldens a365_rules_rights, a365_rules_between, a365_rules_defaults.
+Wrong still, with or without rules: INSERT .. SELECT and DEFAULT VALUES through a view don't take its column defaults, and no INSERT takes those of a view further down (cand/a365-36b).
+Open: a SQL function's DELETE on a relation with a DO ALSO rule is refused ("DO ALSO rules are not supported .."), it is bound as a WITH item; 18.6 runs it.
+
+## Definitions that come back to themselves (agent 365, cand/a365-41, 2026-12-26)
+
+- **Anybody who may create a view could end the server**: `CREATE OR REPLACE VIEW v AS SELECT k FROM v; UPDATE v SET k = 1` (INSERT, DELETE and MERGE too, two views over each other) ran down
+  the views until the stack was gone. Each walk down a write's views keeps the ones it is in: `auto_update_view` (`Binder::written_views`), `ruled_under`, `rewritten_below` (`rule_events`, 18.6's
+  rewrite_events), `conflict_ruled_below`; 42P17 as 18.6 (`rules::ring`). A definition's (`Binder::defines`: CREATE RULE, CREATE VIEW, a rename) takes such a view as itself.
+- **So did a BEFORE INSERT trigger that inserts into its own table, and a SQL procedure that calls itself.** The depth was counted (`FnFrame`) but nothing on that way moved to a bigger stack, so the
+  thread's own ended first. Every call of a function, trigger or procedure goes through `SessionState::framed`, which does (`stack::grow`).
+- Tried besides, and fine: rules, policies, functions inlined into themselves (SQL, set-returning, BEGIN ATOMIC), defaults, CHECKs, generated columns, index expressions, domains, composite types,
+  inheritance, partitions, operators, casts, aggregates, search dictionaries, roles, materialized views, recursive CTEs and views, cursors, prepared statements; 3,000 deep: functions, domains, composite
+  types, inheritance, roles; 2,000 rules, 800 partitions.
+- **What has no guard**: about 900 functions that call themselves walk a plan or an expression (paths.rs, explain.rs, optimize.rs, joinpath, exec/nodes.rs' `next`). They rely on the room `StatementLen`
+  leaves for the statement's text; text that comes in through views, functions and policies isn't counted there: a chain of 200 views with OFFSET 0 still overflows a 2 MB thread
+  (cand/a365-42; 18.6 stops such a chain at 1,836).
+- A view over a sequence had the sequence's name as written (`CREATE TEMP VIEW d AS TABLE d`), so it read itself, and a rename lost it. pg_relation_is_updatable takes a regclass.
+Different still: a function's ring through a view or policy is 42P17 here, 54001 there; a CHECK of a domain that casts to the domain itself passes; making a chain of n views takes n * n (1,400: 300 s).
+Golden a365_rings.
+
+## Built-ins not everybody may run (agent 365, cand/a365-38, 2026-12-26)
+
+- **EXECUTE q (pg_switch_wal()) ran for anybody**, so did any of the 66 built-ins whose EXECUTE initdb takes from PUBLIC, wherever a command bound an expression and didn't ask for what it had
+  noted: EXECUTE's parameters, COPY FROM's WHERE, partition bounds, a partition's check. They ask now (`check_perms`), and the function itself does (`FuncDef::closed`, `expr::asked`): a place
+  that forgets can't run one.
+- As ExecInitFunc, a statement asks at its start, for who is the current user then. What it allowed (`ExecCtx::closed_asked`) isn't asked again as rows come: a cursor a SECURITY DEFINER function
+  opened, SET ROLE between DECLARE and FETCH (`Lazy::allowed`).
+- CREATE TYPE .. AS RANGE asks for EXECUTE on SUBTYPE_DIFF (findRangeSubtypeDiffFunction): ANALYZE and indexes run it, as whoever they run for.
+Golden a365_closed_functions. Open (cand/a365-35b): users' own functions in a partition key, and an IMMUTABLE one over constants, which runs while the statement is planned, before anybody asks.
+
 ## Which row-security policies a write is under (agent 365, cand/a365-31, 2026-12-25)
 
 `tests/sql/a365_row_security.sql` is the table of get_row_security_policies: every policy has a bit of a column for USING and one for
@@ -49404,6 +49464,20 @@ a definition over a tree of tables can't be bound between two of its tables' ren
 Open until -57: defaults of functions' arguments, of domains and of views' columns aren't given schemas.
 Test: `session/ddl/stored_tests.rs`, where another session commits between a command's catalog and the look-up.
 
+## A join USING columns under written column aliases can be stored (cand/a367-64, 2026-12-26)
+
+Regression of a367-62: `create view w as select a.id from a join d t(id, x) using (id)` failed (42703, "specified in USING clause
+does not exist"). `using_names` gives a stored query's USING columns the names PostgreSQL shows. A column under an alias list of the
+statement's wasn't known by its relation (`JoinRec::usings`), so its side was renamed (`id_1`) and the clause wasn't. Before -62 that
+failure was swallowed and the text kept as written; -62 fails the command.
+- `using_col` says which relation the column is of, whatever name it goes by.
+- Those names are only for show: a query that doesn't bind under them, or reads other columns (`Ddl::reads_alike`), keeps its own. The
+  same where a column is added below a view (`join_aliases`): there it broke stored views, in builds before -62 too.
+- Column aliases of a sampled relation and of a WITH query's reference are printed: without them a dump read other columns.
+A view that an ADD COLUMN broke before this stays broken until it is made again; the upgrade of cand/a367-57 mends it.
+Shown otherwise than 18.6, same meaning: a USING name pushed down into a function, a sub-select or a WITH query's reference.
+Test: `a367_64_using_aliases`. Generator of views over every kind of FROM item: see the pack.
+
 ## A partial GiST or SP-GiST index's scan keeps the condition its index implies (agent 371, cand/a371-6, 2026-12-26)
 
 Wrong rows since 57e20d0b11 (2026-12-12): `WHERE r && '[58,61)' AND a < 60` by an index `USING gist (r) WHERE a < 60` returned rows with a >= 60. `scan::pred_reduced` leaves out of the scan's filter what
@@ -49468,6 +49542,15 @@ that is there did the same before, too. Now the table goes without a model (`ind
 again (`RelFiles::unlaid`; not remembered over a restart whose estimate was kept). A cancel, a timeout, no memory or disk still end the
 statement. ANALYZE and REINDEX fail as 18.6's do. User functions still run for other rows in a writer's statement, which 18.6's never do: a369-0g3 reads
 the stored entries instead. Test `tests/index_functions.rs`.
+
+**A row is what it is once its lock is held** (a364-68, 2026-12-26; since the first version). Foreign keys' actions read the referencing rows, locked
+each and waited, and wrote back the copy from before the wait: other sessions' committed updates were lost, rows that had moved to another parent went
+with the old one. **To change a row, take it from `scan::lock_current`** (it is the newest version, rechecked); for a query of a foreign key that locks
+FOR KEY SHARE, `dml::share_row`. `Locked::Same` alone says that a copy from before is still good. NO ACTION and RESTRICT lock the referencing rows now,
+and wait (so they can deadlock, as in 18.6); an action runs as a command of its own (`ExecCtx::as_command`): what a trigger changed under it is 27000;
+a key WITHOUT OVERLAPS is a key to `any_key_column`; pg_trigger_depth() counts the action's trigger. Tests: ddl_scenarios/actions_wait.txt,
+tests/fk_actions.rs (random load: sums, references, indexes). tools/damaged-tables.sql finds what was damaged (`stale`, `orphans`): the lost values are
+still in the index. OPEN (a364-68b): UPDATE .. FROM and DELETE .. USING don't check the join again after a wait; lo_put beside lo_unlink.
 
 **A role in use and its DROP ROLE wait for each other** (a364-61, 2026-12-25). `BEGIN; ALTER TABLE t OWNER
 TO r`, DROP ROLE r in another session, COMMIT: both went through, and t belonged to nobody; the same for
@@ -49584,3 +49667,88 @@ with the join's row counted that isn't between any more. `deepen::leaving` does 
 - Golden `a368_placeholder_rules`: statements that need `nulled`, the "stays its column" rule of `inline_phvs`, and `place_lateral_placeholders` or `own`. Those two cover for each other: with one off no rows change in 721 statements under two
   settings, with both off 16 do; the EXPLAIN there holds the first (the join's condition reads `o.id`, as in 18.6).
 - OPEN, old, silent, default settings: an Index Only Scan on an index without a column a handed-on expression reads (found.md of agent 368, `ios.py`); next.
+
+**Every type a stored definition names is stored with its schema** (a369-4, 2026-12-26). SECURITY, and a fault a369-0g3 made visible. The names in
+a definition get their schemas when it is stored, but a table's (or view's) row type didn't, `row(a, b)::xw`, nor any type outside a cast: in a
+column definition list, XMLTABLE, JSON_TABLE, RETURNING, XMLSERIALIZE, `en(x)`, a `'xw'::regtype` or a regprocedure's arguments. Such a
+name meant the type of whoever used it; and since a369-0g3 builds an index with only pg_catalog on the path, CREATE INDEX and CREATE MATERIALIZED
+VIEW with such a cast failed. The binder looks every named type up through `Binder::named_type`, which notes it: use it, not
+`resolve_type_name`, for a type a statement names. A definition stored before stays as it is until it is made again:
+`tools/damaged-tables.sql` lists them ("names"). Not covered: an array type by its own name (`_xw`), a regoper literal. Golden `a369_type_names`.
+
+## DEFAULT through a view is the view's (agent 371, cand/a371-8, 2026-12-26)
+
+`UPDATE view SET v = DEFAULT` wrote the table's default (and ran its function); 18.6 writes the view column's own, or NULL (rewriteTargetListIU asks build_column_default of the relation that is named, before
+the view is written through). The same in INSERT .. ON CONFLICT DO UPDATE and MERGE .. UPDATE. Found by the farm's `owners` area (F393 and seven more). `Binder::view_defaults`: the view's default, else that of the
+column's domain (also for an INSERT, which took the table's there); for an INSERT each view under it is asked in turn, then the table. A generated or GENERATED ALWAYS column can't be set to DEFAULT
+through a view, as in 18.6. Golden `a371_view_set_default`.
+- Closed by cand/a368-14: an Index Only Scan on an index without a column a handed-on expression reads.
+
+## What a join's own condition reads, where a FROM-less item beside it is gone (agent 368, cand/a368-14, 2026-12-26)
+
+`io o JOIN LATERAL (SELECT FROM it t LEFT JOIN LATERAL (SELECT o.y k) k ON NULL FULL JOIN LATERAL (SELECT coalesce(w.x, o.y) x FROM iw w) s ON t.x = s.x) q ON true` gave 12,015 rows for 10,287, under default settings and silently. Where a
+group becomes one join with passed values because its FROM-less items went (`plan_lifted`), the columns its two sides must give were listed there by hand: those read above it and the values passed, not what its own condition and hash keys
+read. A side then read an index alone that hasn't the column (NULL in its rows), or left out a sub-select's output (NULL too, no index needed: a grouped or limited one). `child_needs` says it now, as for every other join.
+- Checked builds: an index-only scan whose index hasn't a column the finished plan above it reads is an error when the level is planned (`paths::covered`, EXPLAIN too). It can't see an output already left out at planning. Not asked when the scan is
+  opened: a reader may ask for whole rows it uses a part of (a scroll cursor does), which was a false alarm in 16 of 4,500 random queries.
+- Golden `a368_needed_by_the_join`.
+- OPEN: a FULL JOIN with passed values isn't refused where 18.6 says 0A000 (`t.x < s.x AND s.y = 1`): `check_full_joins` skips it.
+
+## The order of a filter's conditions over what isn't a table (agent 368, cand/a368-15, 2026-12-26)
+
+A filter over a UNION ALL, a set operation, a VALUES list, a function, a CTE or a sub-select kept its conditions as written, one with a sub-select before `id = 1`: it ran for every row, and what it raises was raised for rows the cheap one leaves
+out (wide joins 1798274696/1222: 42P22 for a row of NULLs; the comparison has no collation in 18.6 either, no row reaches it there). They are ordered by cost now (`order_filter`: order_qual_clauses), as over a table or a join. A filter that
+holds a row-security policy's conditions stays as it is. Golden `a368_filter_order`.
+- OPEN, speed: 18.6 gives a condition with a correlated sub-select to each arm of a flat UNION ALL (its own index); ours keeps it above.
+**A comparison that fails** (a370-1g, 2026-12-26). A partition key under a made operator class compares by that class's function, called deep in
+sorts and searches that can't fail (`partition::call_comparator`). Its error used to mean "compare as the type does": wrong partition, wrong pruning, no word.
+Now `partition::FAILED` keeps the first one; `partition::compared(r)` raises it: where rows and bounds are placed, at the end of planning (`Binder::planned`)
+and of every statement (`ExecCtx::with_snapshot`). `partition::apart` keeps a function's own from its caller's, and drops what a utility command that places
+nothing leaves (DROP). New code that compares partition keys and doesn't run inside a statement has to ask `compared` itself.
+Listing partitions (`Catalog::partitions`) ignores it: a scan of all of them, a catalog query and DROP go on. A PREPARE leaves it to the execution, which plans again.
+18.6 checks a row put straight into a partition by the class's operators, so `INSERT INTO p1` works there with a broken function; here it fails.
+A class's own operators don't prune where its function is in C (`k ~<~ 'x'` under citext_pattern_ops): all partitions are read, 18.6 reads one.
+**Hash partitions send equal values to one partition** (a370-9, 2026-12-26; ~/.cache/a370/partgen.py: 3,488 cases over 32 types). A
+`char(n)` key under a nondeterministic collation was hashed with its trailing blanks: `'b'` and `'b  '` went to two partitions, a
+lookup read one and lost rows, a unique key took both. Ranges, multiranges, composites and extension types weren't hashed at all: all
+their rows went to one partition. Money, bit and tsvector have no hash operator class: refused now, as in 18.6.
+`partition::deep_hash` hashes a value by its parts as PostgreSQL's functions do (hash_range_extended, hash_record_extended,
+hashbpcharextended, an extension's own): each row goes where 18.6 puts it, but for enums (18.6 hashes the label's oid). A key with a part
+18.6 has no extended hash function for (isn's types, a domain over a range inside a composite or an array) is refused as there (`partition::unhashable`). A table from before keeps its rows: `PartKey::hash` is 0 there and 1
+(`KEY_HASH`) in a new one; where the type's hash changed (`rehashed`) its key collation says so (`Collation::legacy_hash`), new rows
+follow the old ones, and all its partitions are read (`PartLevel::old_order`). Dump and restore gives it pruning again:
+pg_dump loads such a table through its root (`partition::keeps_old_places`, a370-1d).
+Its unique keys can hold two equal values and still take new ones (each partition has its own index): `damaged-tables.sql` lists them.
+The upgrade also reads the rows of hash tables keyed by an enum: one whose labels an older build renamed has rows where the old text put them
+(`partition_old_order`). An empty table takes the new hash at the upgrade, one that is truncated as a whole then (`partition::with_key_hash`).
+
+## A concurrent build's validation leaves the index's entries as its table's rows are (agent 371, cand/a371-7, 2026-12-26)
+
+CREATE INDEX CONCURRENTLY and REINDEX CONCURRENTLY beside writers damaged the index nearly every time, for good (every dist build tried, back to 2026-12-22, had it; REINDEX's phases are from
+agent 351's change). Entries stayed whose row has another value or is gone, so index scans returned rows that don't match; CREATE INDEX CONCURRENTLY also left rows out. PostgreSQL's validate_index only adds:
+an entry whose tuple is dead does no harm there, the heap decides. Here an entry says what its row holds, and nothing looks again. **An index built CONCURRENTLY on a table that was written
+meanwhile has to be rebuilt (REINDEX).** Three gaps, all in `Ddl::validate_built` and `build_concurrently` (table.rs), which both statements use now:
+1. Leftovers. What the build read and has changed since goes. So does what a writer that maintained the index put in, when one that didn't changed the row after it: an UPDATE that began before the index
+   was ready, waited for the other's row lock and went on. So the rows and the index's entries written since the build are both compared with the rows (`Store::keys_changed_since`).
+2. Rows left out. CREATE INDEX CONCURRENTLY read them at a snapshot from before its wait for the last writers. The validation has a transaction of its own after the wait, as REINDEX's had.
+3. Writers that maintain the index and commit between the validation's snapshot and its commit. They aren't blocked: `Txn::patch_entry` marks each change, and the commit, under its lock, leaves out the ones
+   whose entry somebody has written since. That one is newer, and right.
+An index's function that does DDL of its own moves the snapshot on while the rows are read: the validation then looks at every entry of a row changed since (`BuiltAt::since` 0).
+A unique check in an INVALID index looks at the row it finds (`index_prefix_conflict`: `unvalidated`): a leftover isn't a duplicate, for the validation or for a writer.
+Isolation specs roll-cic-phases and roll-reindex-cc-phases: four permutations more in each (rows changed before the index is maintained; by a transaction that ends after; while the validation has read them;
+by an UPDATE waiting for a row of one that maintains it). Without 1's second half, or without 3, a permutation of each fails.
+`random-sessions/run.py <port> rebuilds <seed> <secs> <out>` (work-a371, for the farm): plain, unique, partial, expression and INCLUDE indexes built beside 2 to 8 writers, each compared with its table.
+**What the farm and the generator still found: clock changes, functions by name, rounding** (a370-3, 2026-12-26).
+- A timestamp or date beside a timestamptz compares as its own instant under the zone (`ops::instants`), in index bounds too, which
+  the filter checks again. 18.6's index scans and merge joins disagree with its own operator inside a clock change; the operator is
+  the target here.
+- Hash functions hash fields, elements and bounds under their collations and refuse types without one; extension types have
+  statistics (`type_ops` asks the catalog: citext had none, so every estimate on one was a default).
+- REINDEX checks an exclusion constraint's rows again. 100 functions callable by name (`func/support.rs`: send, in_range, length casts,
+  regression finals). Not there: typmodin, the language validators, pg_nextoid, pg_extension_config_dump.
+- Distances and `1 + (y/x)²` are rounded once on aarch64 and twice on x86-64, as 18.6's compilers do (`pg_mul_add`): golden `geometry` holds x86-64's.
+- Open: an oidvector sorts element by element, 18.6 by length first (its keys too: that would be an index key format of its own); a key's
+  DETAIL under REINDEX names functions without their schema.
+- An index on an int2vector column: taken, by array_ops as in 18.6. A DEFAULT's type error names the column's domain.
+- PRIMARY KEY and UNIQUE on a type without a btree class (point, box, xml ..) are refused as in 18.6. A table that has one from before goes on
+  (`indclass` 0; new partitions, LIKE and REINDEX too), but no dump of it loads whole: `damaged-tables.sql` lists it ("no class").

@@ -9,6 +9,10 @@
 --   partition  a partition without an index its parent has.
 --   invalid    an index no query reads: an upgrade of the index keys or a CREATE INDEX CONCURRENTLY could
 --              not finish it. REINDEX says why, and makes it valid once that is mended.
+--   no class   a PRIMARY KEY, UNIQUE or index on a type without a btree operator class (point, box, xml ..), which
+--              builds before cand/a370-3 took and PostgreSQL doesn't. It goes on working. But no dump of it loads whole,
+--              there or here: the rows do, the constraint and foreign keys to it don't. In its place: EXCLUDE USING gist
+--              (col WITH ~=) for a point, box, circle or polygon, else a unique index on col::text.
 --   old order  a table partitioned by an enum or another type whose order index key format 5 put right:
 --              its rows are where the order before put them. Every partition is read. Its rows can be
 --              loaded only through it: pg_dump --load-via-partition-root (18's does so by itself).
@@ -19,11 +23,24 @@
 --              in a varchar(4). UPDATE t SET col = col::text::<the referenced type>::<its own> puts it
 --              right (a value too big for the type has to be changed by hand).
 --   duplicate  a unique index over rows with the same key: one was written by a transaction that didn't
---              know the index.
+--              know the index. Or, in a table partitioned by hash that is listed as `old order`: equal keys
+--              went to two partitions, each with its own index, and still can. Remove the extra rows, then
+--              dump and restore the table, or TRUNCATE and fill it: a new one refuses them.
 --   missing    an index without some of the table's rows, for the same reason (REINDEX puts them in).
+--   stale      an index with entries of rows the table doesn't have, or with other values than the rows have.
+--              Before cand/a364-68 a foreign key's action (ON DELETE SET NULL, SET DEFAULT or CASCADE, ON UPDATE)
+--              that waited for another session's UPDATE of the row wrote back what it had read before: that
+--              UPDATE is lost, and its values are what the index still holds. Read them from it before REINDEX:
+--              SET enable_seqscan = off; SET enable_bitmapscan = off; SELECT col FROM t WHERE col IS NOT NULL.
 --   outside    rows in a partition that its bounds don't let in: written by one that didn't know them.
 --   orphans    rows whose foreign key refers to no row. (Before cand/a370-5 a DELETE or UPDATE of the
 --              referenced row didn't find them through an index on a char(n) or an ICU collation's text.)
+--              Of a temporal key (PERIOD): rows whose period the referenced ones don't cover. (Before
+--              cand/a364-68 a reference was accepted to a row whose key another transaction was changing.)
+--   names      a definition that names a type without its schema (a table's row type in a cast, or any type
+--              of yours in a column definition list, XMLTABLE, JSON_TABLE or RETURNING), stored before
+--              cand/a369-4: it means whatever type has that name on the search_path of whoever uses it. Make
+--              it again (CREATE OR REPLACE VIEW, a new index, ALTER .. SET DEFAULT, ..).
 --
 -- And what a PL/pgSQL function wrote whose variable was named like a column, before cand/a367-61: the
 -- variable stood for the column in the table's own expressions (under `variable_conflict = use_variable`).
@@ -59,7 +76,11 @@ SELECT 'invalid', indrelid::regclass, NULL, 'index ' || indexrelid::regclass || 
 FROM pg_index JOIN pg_class ON oid = indexrelid
 WHERE NOT indisvalid AND relkind = 'i' AND oid >= 16384
 UNION ALL
-SELECT 'old order', partrelid::regclass, NULL, 'left in the order builds before gave its key'
+SELECT 'no class', indrelid::regclass, NULL, 'index ' || indexrelid::regclass || CASE WHEN indisprimary THEN ', its primary key' ELSE '' END
+FROM pg_index JOIN pg_class ON oid = indexrelid
+WHERE 0 = ANY(indclass::oid[]) AND relkind IN ('i', 'I') AND oid >= 16384
+UNION ALL
+SELECT 'old order', partrelid::regclass, NULL, 'left in the order, or hashed, as builds before had it'
 FROM pg_partitioned_table WHERE array_length(partclass::oid[], 1) > partnatts;
 
 DO $$
@@ -100,13 +121,13 @@ BEGIN
 END $$;
 
 DO $$
-DECLARE i record; keys text; cond text; n bigint; m bigint; plan json;
+DECLARE i record; keys text; cond text; n bigint; m bigint; a numeric; b numeric; plan json;
 BEGIN
-  FOR i IN SELECT x.indexrelid::regclass AS ix, x.indrelid::regclass AS t, c.relname AS name, x.indisunique AS uniq, x.indnullsnotdistinct AS nnd,
+  FOR i IN SELECT x.indexrelid::regclass AS ix, x.indrelid::regclass AS t, c.relname AS name, x.indisunique AS uniq, x.indnullsnotdistinct AS nnd, c.relkind = 'I' AS parted,
                   x.indnkeyatts AS n, x.indexrelid AS oid, x.indkey[0] AS first, coalesce(pg_get_expr(indpred, indrelid), 'true') AS pred
            FROM pg_index x JOIN pg_class c ON c.oid = x.indexrelid JOIN pg_am a ON a.oid = c.relam
-           WHERE x.indexrelid >= 16384 AND c.relkind = 'i' AND amname = 'btree' AND indisvalid AND indisready
-             AND c.relnamespace <> 'pg_toast'::regnamespace AND c.relpersistence <> 't'
+           WHERE x.indexrelid >= 16384 AND (c.relkind = 'i' OR c.relkind = 'I' AND indisunique) AND amname = 'btree' AND indisvalid AND indisready
+             AND c.relnamespace <> 'pg_toast'::regnamespace AND c.relpersistence <> 't' AND 0 <> ALL(indclass::oid[])
            ORDER BY 1 LOOP
     SELECT string_agg('(' || pg_get_indexdef(i.oid, k, false) || ')', ', '),
            string_agg('(' || pg_get_indexdef(i.oid, k, false) || ') IS NOT NULL', ' AND ') INTO keys, cond FROM generate_series(1, i.n) k;
@@ -117,16 +138,21 @@ BEGIN
         RAISE WARNING 'duplicate: % of %: % keys more than once', i.ix, i.t, n;
       END IF;
     END IF;
-    CONTINUE WHEN i.first = 0;
-    cond := format('SELECT count(*) FROM %s WHERE (%s) AND %s IS NOT NULL', i.t, i.pred, pg_get_indexdef(i.oid, 1, false));
-    EXECUTE cond INTO n;
+    CONTINUE WHEN i.first = 0 OR i.parted;
+    -- (How many rows, and what they hold in the index's first column: an index-only scan says what the entries do.)
+    cond := format('SELECT count(*), sum(hashtextextended(%3$s::text, 0)::numeric) FROM %1$s WHERE (%2$s) AND %3$s IS NOT NULL', i.t, i.pred, pg_get_indexdef(i.oid, 1, false));
+    EXECUTE cond INTO n, a;
     PERFORM set_config('enable_indexscan', 'on', true), set_config('enable_indexonlyscan', 'on', true), set_config('enable_seqscan', 'off', true);
     EXECUTE 'EXPLAIN (FORMAT JSON) ' || cond INTO plan;
     -- (Another index may be the cheaper one for it: this one is then not looked at.)
     CONTINUE WHEN position(format('"Index Name": "%s"', i.name) IN plan::text) = 0;
-    EXECUTE cond INTO m;
-    IF m <> n THEN
+    EXECUTE cond INTO m, b;
+    IF m < n THEN
       RAISE WARNING 'missing: % of %: % rows of %', i.ix, i.t, m, n;
+    ELSIF m > n THEN
+      RAISE WARNING 'stale: % of %: entries of % rows, the table has %', i.ix, i.t, m, n;
+    ELSIF a IS DISTINCT FROM b THEN
+      RAISE WARNING 'stale: % of %: its entries hold other values than the rows', i.ix, i.t;
     END IF;
   END LOOP;
 END $$;
@@ -179,7 +205,7 @@ BEGIN
 END $$;
 
 DO $$
-DECLARE r record; n bigint; pairs text; nulls text;
+DECLARE r record; n bigint; pairs text; nulls text; period text;
 BEGIN
   FOR r IN SELECT oid::regclass AS t, pg_get_partition_constraintdef(oid) AS bounds FROM pg_class
            WHERE relispartition AND relkind = 'r' AND oid >= 16384 ORDER BY 1 LOOP
@@ -190,7 +216,7 @@ BEGIN
     END IF;
   END LOOP;
   FOR r IN SELECT k.* FROM pg_constraint k WHERE contype = 'f' AND convalidated AND conparentid = 0 AND conrelid >= 16384
-             AND NOT coalesce((to_jsonb(k) ->> 'conperiod')::bool, false) AND coalesce((to_jsonb(k) ->> 'conenforced')::bool, true)
+             AND coalesce((to_jsonb(k) ->> 'conenforced')::bool, true)
            ORDER BY conrelid::regclass::text, conname LOOP
     -- (Compared as the foreign key does: by its own operator, under the referenced column's collation.)
     SELECT string_agg(format('p.%I OPERATOR(%s.%s) c.%I', b.attname, o.oprnamespace::regnamespace, o.oprname, a.attname)
@@ -199,7 +225,17 @@ BEGIN
       FROM unnest(r.conkey, r.confkey, r.conpfeqop) AS u(k, f, op) JOIN pg_operator o ON o.oid = u.op
       JOIN pg_attribute a ON a.attrelid = r.conrelid AND a.attnum = u.k JOIN pg_attribute b ON b.attrelid = r.confrelid AND b.attnum = u.f;
     BEGIN
-      EXECUTE format('SELECT count(*) FROM %s c WHERE %s AND NOT EXISTS (SELECT FROM %s p WHERE %s)', r.conrelid::regclass, nulls, r.confrelid::regclass, pairs) INTO n;
+      IF coalesce((to_jsonb(r) ->> 'conperiod')::bool, false) THEN
+        -- (The last column is the period: its rows together have to cover it.)
+        SELECT string_agg(format('p.%I = c.%I', b.attname, a.attname), ' AND ') FILTER (WHERE u.n < cardinality(r.conkey)),
+               format('SELECT count(*) FROM %1$s c WHERE %2$s AND NOT coalesce((SELECT c.%3$I <@ range_agg(p.%4$I) FROM %5$s p WHERE p.%4$I && c.%3$I AND ', r.conrelid::regclass, nulls,
+                      max(a.attname) FILTER (WHERE u.n = cardinality(r.conkey)), max(b.attname) FILTER (WHERE u.n = cardinality(r.conkey)), r.confrelid::regclass) INTO pairs, period
+          FROM unnest(r.conkey, r.confkey) WITH ORDINALITY AS u(k, f, n)
+          JOIN pg_attribute a ON a.attrelid = r.conrelid AND a.attnum = u.k JOIN pg_attribute b ON b.attrelid = r.confrelid AND b.attnum = u.f;
+        EXECUTE period || pairs || '), false)' INTO n;
+      ELSE
+        EXECUTE format('SELECT count(*) FROM %s c WHERE %s AND NOT EXISTS (SELECT FROM %s p WHERE %s)', r.conrelid::regclass, nulls, r.confrelid::regclass, pairs) INTO n;
+      END IF;
     EXCEPTION WHEN OTHERS THEN
       RAISE WARNING 'orphans: % of %: %', r.conname, r.conrelid::regclass, SQLERRM;
       CONTINUE;
@@ -207,5 +243,36 @@ BEGIN
     IF n > 0 THEN
       RAISE WARNING 'orphans: % of %: % rows', r.conname, r.conrelid::regclass, n;
     END IF;
+  END LOOP;
+END $$;
+
+DO $$
+DECLARE d record; m text;
+BEGIN
+  -- (What is stored with its schema shows it where only pg_catalog is on the path.)
+  PERFORM set_config('search_path', 'pg_catalog', true);
+  FOR d IN SELECT 'index ' || indexrelid::regclass AS what, pg_get_indexdef(indexrelid) AS def FROM pg_index WHERE indexrelid >= 16384
+           UNION ALL SELECT 'view ' || oid::regclass, pg_get_viewdef(oid) FROM pg_class WHERE relkind IN ('v', 'm') AND oid >= 16384
+           UNION ALL SELECT 'constraint ' || quote_ident(conname) || coalesce(' of ' || nullif(conrelid, 0)::regclass, ' of ' || contypid::regtype), pg_get_constraintdef(oid) FROM pg_constraint WHERE contype = 'c' AND oid >= 16384
+           UNION ALL SELECT format('default of %s.%I', adrelid::regclass, attname), pg_get_expr(adbin, adrelid) FROM pg_attrdef JOIN pg_attribute ON attrelid = adrelid AND attnum = adnum WHERE adrelid >= 16384
+           UNION ALL SELECT format('policy %I of %s', polname, polrelid::regclass), concat_ws(' ', pg_get_expr(polqual, polrelid), pg_get_expr(polwithcheck, polrelid)) FROM pg_policy
+           UNION ALL SELECT format('trigger %I of %s', tgname, tgrelid::regclass), pg_get_triggerdef(oid) FROM pg_trigger WHERE NOT tgisinternal
+           UNION ALL SELECT format('rule %I of %s', rulename, ev_class::regclass), pg_get_ruledef(oid) FROM pg_rewrite WHERE rulename <> '_RETURN' AND oid >= 16384
+           UNION ALL SELECT format('statistics %s.%I', stxnamespace::regnamespace, stxname), pg_get_statisticsobjdef(oid) FROM pg_statistic_ext
+           UNION ALL SELECT 'function ' || oid::regprocedure, pg_get_functiondef(oid) FROM pg_proc WHERE prosqlbody IS NOT NULL AND oid >= 16384 LOOP
+    SELECT string_agg(DISTINCT x[1], ', ') INTO m FROM regexp_matches(d.def, '::("[^"]+"|[a-z_][a-z0-9_$]*)(?![a-z0-9_$."])', 'g') x
+      WHERE to_regtype(x[1]) IS NULL AND EXISTS (SELECT FROM pg_type WHERE typname = btrim(x[1], '"') AND oid >= 16384);
+    IF m IS NOT NULL THEN
+      RAISE WARNING 'names: % names the type % without its schema', d.what, m;
+    ELSIF d.def IS NULL THEN
+      RAISE WARNING 'names: % can''t be shown: a name in it isn''t found', d.what;
+    END IF;
+  END LOOP;
+  FOR d IN SELECT oid::regclass AS v FROM pg_class WHERE relkind IN ('v', 'm') AND oid >= 16384 ORDER BY 1 LOOP
+    BEGIN
+      EXECUTE format('EXPLAIN SELECT * FROM %s', d.v);
+    EXCEPTION WHEN undefined_object OR undefined_function OR undefined_table OR undefined_column THEN
+      RAISE WARNING 'names: view %: %', d.v, SQLERRM;
+    END;
   END LOOP;
 END $$;

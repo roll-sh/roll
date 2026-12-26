@@ -228,23 +228,45 @@ impl Binder<'_, '_> {
 
     /// Runs `f` as the role whose row security a write to the relation the statement names, `view`'s
     /// table through it, is under: the owner of the innermost view, the statement's own role with
-    /// security_invoker (rewriteTargetView's checkAsUser).
+    /// security_invoker (rewriteTargetView's checkAsUser). So with the views it was rewritten through.
     pub(crate) fn as_target_role<R>(&mut self, view: Option<&super::views::ViewBase>, f: impl FnOnce(&mut Self) -> Result<R>) -> Result<R> {
         let saved = self.check_as;
         if let Some((v, ..)) = view.and_then(|v| v.layers.last()) {
-            self.check_as = if v.option("security_invoker") { self.definer } else { Some(v.owner) };
+            self.check_as = self.view_role(v);
+        } else if let Some(p) = &self.written_through.needs {
+            self.check_as = p.as_user;
         }
         let r = f(self);
         self.check_as = saved;
         r
     }
 
+    /// A column of the statement's target, or its row, is read at `loc`.
+    pub(crate) fn note_target(&mut self, of_target: bool, loc: i32) {
+        self.target_read |= of_target;
+        if of_target && let Some(l) = &mut self.target_refs {
+            l.push(loc);
+        }
+    }
+
+    /// Whether the statement being bound needs SELECT on its target. Rewritten through views: whether it did
+    /// as written, whatever the views' conditions, its own now, read.
+    pub(crate) fn reads_target(&self) -> bool {
+        match &self.written_through.needs {
+            Some(p) => p.privs & crate::catalog::acl::SELECT != 0,
+            None => self.target_read,
+        }
+    }
+
     /// Binds a statement that writes, `f`, whose target is its own: a statement in its WITH, or in a
     /// rule's action, has another.
     pub(crate) fn for_own_target<R>(&mut self, f: impl FnOnce(&mut Self) -> Result<R>) -> Result<R> {
         let outer = std::mem::take(&mut self.target_read);
+        let own = self.target_refs.as_ref().map(|_| Vec::new());
+        let outer_refs = std::mem::replace(&mut self.target_refs, own);
         let r = f(self);
-        self.target_read = outer;
+        let refs = std::mem::replace(&mut self.target_refs, outer_refs);
+        self.own_target = (std::mem::replace(&mut self.target_read, outer), refs.unwrap_or_default());
         r
     }
 }

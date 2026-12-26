@@ -743,7 +743,7 @@ impl Ddl<'_, '_> {
         if tg.ty == DataType::TsVector {
             return Ok(Some(tsvector_stats(tg, values, &width)));
         }
-        let (eq, lt) = type_ops(&tg.ty);
+        let (eq, lt) = type_ops(&self.cat, &tg.ty);
         // (Values sort and compare under the column's collation, attcollation: a
         // non-byte-order one's groups and order are its own.)
         let coll = type_coll(&self.cat, &tg.ty, tg.coll);
@@ -755,7 +755,7 @@ impl Ddl<'_, '_> {
             trivial_stats(&tg.ty, values, &width)
         };
         if let (Some(st), DataType::Array(elem)) = (&mut st, &tg.ty) {
-            let (eeq, elt) = type_ops(elem);
+            let (eeq, elt) = type_ops(&self.cat, elem);
             if eeq != 0 && elt != 0 && self.cat.type_hashable(elem) {
                 array_stats(tg, elem, eeq, values, st, &raw, fmt, coll.as_deref());
             }
@@ -1960,9 +1960,17 @@ fn array_stats(
 
 /// The "=" and "<" operators of a type's default btree opclass (0 when it has none; hash-only
 /// types have just "=").
-pub(super) fn type_ops(ty: &DataType) -> (u32, u32) {
+pub(super) fn type_ops(cat: &crate::catalog::Catalog, ty: &DataType) -> (u32, u32) {
     use DataType as T;
     match ty {
+        // An extension's type: its script's default operator class, which `ExtType::cmp` is.
+        T::Base(b) if b.ext != 0 => match cat.opclasses.get(&cat.default_opclass(403, ty)) {
+            Some(c) => (
+                cat.opfamily_member(c.family, c.intype, c.intype, 3),
+                cat.opfamily_member(c.family, c.intype, c.intype, 1),
+            ),
+            None => (0, 0),
+        },
         T::Bool => (91, 58),
         T::Bytea => (1955, 1957),
         T::Char => (92, 631),
@@ -2002,14 +2010,16 @@ pub(super) fn type_ops(ty: &DataType) -> (u32, u32) {
         T::Varbit(_) => (1804, 1806),
         T::Numeric(_) => (1752, 1754),
         T::Record => (2988, 2990),
-        T::Row(r) if r.fields.iter().all(|(_, t)| type_ops(t).1 != 0) => (2988, 2990),
+        // (A tsvector field compares too; a column of them has statistics of its own.)
+        T::Row(r) if r.fields.iter().all(|(_, t)| matches!(t, T::TsVector) || type_ops(cat, t).1 != 0) => (2988, 2990),
         T::Int2Vector => (1070, 1072),
-        T::Array(e) => match type_ops(e) {
+        T::Array(e) => match type_ops(cat, e) {
             (0, _) => (0, 0),
             (_, 0) => (1070, 0),
             _ => (1070, 1072),
         },
         T::Uuid => (2972, 2974),
+        T::TsQuery => (3676, 3674),
         T::Xid8 => (5068, 5073),
         T::PgLsn => (3222, 3224),
         T::Enum(..) => (3516, 3518),

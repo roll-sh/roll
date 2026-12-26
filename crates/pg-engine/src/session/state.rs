@@ -711,7 +711,8 @@ impl SessionState {
             }
         }
         let _pop = Pop(&self.frames, n);
-        f(n).map_err(|e| e.in_frames(&self.frames.borrow()))
+        // (A function's call, a trigger's: each on its way into the next, so with the stack that takes.)
+        crate::stack::grow(|| f(n)).map_err(|e| e.in_frames(&self.frames.borrow()))
     }
 
     /// After a panic ended the running statement: what its calls had pushed goes (the

@@ -1314,11 +1314,12 @@ impl Node for LockRowsNode {
                     continue;
                 }
                 let locked = lock_row(t, &key, mark, wait, Xltw::Lock, ctx)?;
-                if !matches!(locked, Locked::Skip) {
+                if matches!(locked, Locked::Same | Locked::Newer(_)) {
                     crate::exec::sizing::row_locked(t, &key, crate::exec::scan::lock_mode(mark), ctx)?;
                 }
                 match locked {
-                    Locked::Skip => continue 'rows,
+                    // (ExecLockRows passes over a row a later command of ours wrote, too.)
+                    Locked::Gone | Locked::Skipped | Locked::Later => continue 'rows,
                     Locked::Same => tests.push(Some((key, None))),
                     Locked::Newer(b) => {
                         changed = true;
@@ -4213,6 +4214,7 @@ pub fn start_srf(call: &SrfCall, row: &[Value], scan: bool, ctx: &ExecCtx) -> Re
         args: &call.args,
         coll: call.func.coll.as_deref(),
     };
+    crate::sql::expr::asked(&call.func, ctx)?;
     match call.func.srf {
         Some(f) => f(&args, &fc),
         None => {

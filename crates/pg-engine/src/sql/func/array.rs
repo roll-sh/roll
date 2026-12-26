@@ -383,6 +383,10 @@ fn array_fill(a: &[Value], c: &FnCtx) -> Result<Value> {
     } else {
         vec![1; ndims]
     };
+    // (ArrayGetNItems)
+    if dims.items.iter().any(|v| v.as_i64().unwrap_or(0) < 0) {
+        bail!(PROGRAM_LIMIT_EXCEEDED, "array size exceeds the maximum allowed (134217727)");
+    }
     let lens: Vec<usize> = dims
         .items
         .iter()

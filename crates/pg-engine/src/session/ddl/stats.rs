@@ -125,7 +125,7 @@ impl Ddl<'_, '_> {
                         return Err(virtual_stats());
                     }
                     // (A type with no default btree opclass has no "<".)
-                    if super::analyze::type_ops(&t.columns[i].ty).1 == 0 && self.cat.default_opclass(403, &t.columns[i].ty) == 0 {
+                    if super::analyze::type_ops(&self.cat, &t.columns[i].ty).1 == 0 && self.cat.default_opclass(403, &t.columns[i].ty) == 0 {
                         return Err(Error::new(
                             code::FEATURE_NOT_SUPPORTED,
                             format!(

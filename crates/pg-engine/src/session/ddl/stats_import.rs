@@ -606,7 +606,7 @@ impl Ddl<'_, '_> {
             DataType::Multirange(rt) => (true, DataType::Range(rt.clone())),
             _ => (false, atttype.clone()),
         };
-        let (eq_opr, lt_opr) = type_ops(&atttype);
+        let (eq_opr, lt_opr) = type_ops(&self.cat, &atttype);
         if matches!(atttype, DataType::TsVector) {
             coll = 100;
         }
@@ -622,7 +622,7 @@ impl Ddl<'_, '_> {
                 _ => None,
             };
             match et.map(|t| {
-                let eq = type_ops(&t).0;
+                let eq = type_ops(&self.cat, &t).0;
                 (t, eq)
             }) {
                 Some((t, eq)) if eq != 0 => elem = Some((t, eq)),

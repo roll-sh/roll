@@ -1037,46 +1037,47 @@ fn strip_nulls_here(j: &Jsonb, arrays: bool) -> Jsonb {
 }
 fn strip_nulls(a: &[Value], _: &FnCtx) -> Result<Value> {
     let arrays = a.get(1).and_then(|v| v.as_bool()).unwrap_or(false);
-    let r = strip_nulls_rec(&*jb(&a[0])?, arrays);
     Ok(match &a[0] {
-        Value::Json(_) => {
-            let mut s = String::new();
-            write_compact(&r, &mut s);
-            json_text(s)
+        Value::Json(s) => {
+            let mut out = String::with_capacity(s.len());
+            strip_json(s, arrays, &mut out);
+            json_text(out)
         }
-        _ => jv(r),
+        _ => jv(strip_nulls_rec(&*jb(&a[0])?, arrays)),
     })
 }
-fn write_compact(j: &Jsonb, out: &mut String) {
-    crate::stack::grow(|| write_compact_here(j, out))
-}
 
-fn write_compact_here(j: &Jsonb, out: &mut String) {
-    match j {
-        Jsonb::Array(items) => {
-            out.push('[');
-            for (i, v) in items.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                write_compact(v, out);
-            }
-            out.push(']');
-        }
-        Jsonb::Object(p) => {
+/// json_strip_nulls of json text: its members as they come, repeated keys too, and its
+/// numbers as they are written.
+fn strip_json(s: &str, arrays: bool, out: &mut String) {
+    let s = s.trim_matches([' ', '\t', '\n', '\r']);
+    crate::stack::grow(|| {
+        if let Some(members) = raw_object(s) {
             out.push('{');
-            for (i, (k, v)) in p.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
+            let mut sep = "";
+            for (k, v) in members.iter().filter(|m| m.1 != "null") {
+                out.push_str(sep);
+                sep = ",";
                 write_json_string(out, k);
                 out.push(':');
-                write_compact(v, out);
+                strip_json(v, arrays, out);
             }
             out.push('}');
+        } else if let Some(items) = raw_array(s) {
+            out.push('[');
+            let mut sep = "";
+            for v in items.iter().filter(|v| !arrays || **v != "null") {
+                out.push_str(sep);
+                sep = ",";
+                strip_json(v, arrays, out);
+            }
+            out.push(']');
+        } else if s.starts_with('"') {
+            write_json_string(out, &unescape_json_string(s));
+        } else {
+            out.push_str(s);
         }
-        o => o.write(out),
-    }
+    })
 }
 
 /// A path element as an array subscript (setPathArray's strtoint).

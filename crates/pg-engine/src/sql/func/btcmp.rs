@@ -48,7 +48,7 @@ fn str_of(v: &Value) -> &[u8] {
 }
 
 /// varstr_cmp (texts in the C collation, bytea, lexemes).
-fn memcmp_style(a: &[Value], _: &FnCtx) -> Result<Value> {
+pub(super) fn memcmp_style(a: &[Value], _: &FnCtx) -> Result<Value> {
     Ok(Value::Int4(varstr_cmp(str_of(&a[0]), str_of(&a[1]))))
 }
 
@@ -227,8 +227,16 @@ fn rotate_halves(v: u64) -> u64 {
 /// for the types whose hash looks at more than the value: enums (their pg_enum oid), ranges
 /// and multiranges (flags and bounds), records (their fields), aclitems. The standard hash is
 /// the low 32 bits of the one with seed 0. `extended` picks the error's wording.
-fn hash_any(v: &Value, ty: &DataType, seed: u64, c: &FnCtx, extended: bool) -> Result<u64> {
+/// `coll`: how the values compare (record_cmp's attcollation for each field, an array's input
+/// collation, a range's own), so that equal strings of a nondeterministic one hash alike.
+fn hash_any(v: &Value, ty: &DataType, coll: Option<&crate::types::collation::Collation>, seed: u64, c: &FnCtx, extended: bool) -> Result<u64> {
     use crate::types::hash::{hash_uint32_extended, value_hash};
+    // (The type cache's hash_proc of an element, a field or a subtype, asked for before its
+    // values are looked at.)
+    let inner = |t: &DataType| match c.exec.catalog().type_hashable(t) {
+        true => Ok(()),
+        false => Err(no_hash_for(t, extended)),
+    };
     // Range flags (rangetypes.h) for a range and its bounds' hash.
     let range = |r: &crate::types::range::Range, sub: &DataType| -> Result<u64> {
         let mut flags: u32 = 0;
@@ -250,7 +258,7 @@ fn hash_any(v: &Value, ty: &DataType, seed: u64, c: &FnCtx, extended: bool) -> R
         }
         let bound = |b: &Option<Value>| -> Result<u64> {
             match b {
-                Some(v) if !r.empty => hash_any(v, sub, seed, c, extended),
+                Some(v) if !r.empty => hash_any(v, sub, coll, seed, c, extended),
                 _ => Ok(0),
             }
         };
@@ -259,8 +267,12 @@ fn hash_any(v: &Value, ty: &DataType, seed: u64, c: &FnCtx, extended: bool) -> R
         Ok(h ^ bound(&r.upper)?)
     };
     match (v, ty) {
-        (Value::Range(r), DataType::Range(rt)) => range(r, &rt.subtype),
+        (Value::Range(r), DataType::Range(rt)) => {
+            inner(&rt.subtype)?;
+            range(r, &rt.subtype)
+        }
         (Value::Multirange(rs), DataType::Multirange(rt)) => {
+            inner(&rt.subtype)?;
             let mut h: u64 = 1;
             for r in rs.iter() {
                 let rh = range(r, &rt.subtype)?;
@@ -270,21 +282,23 @@ fn hash_any(v: &Value, ty: &DataType, seed: u64, c: &FnCtx, extended: bool) -> R
         }
         (Value::Record(fields), DataType::Row(rt)) => {
             let mut h: u64 = 0;
-            for (f, (_, ft)) in fields.iter().zip(&rt.fields) {
+            for (i, (f, (_, ft))) in fields.iter().zip(&rt.fields).enumerate() {
+                inner(ft)?;
                 let eh = if f.is_null() {
                     0
                 } else {
-                    hash_any(f, ft, seed, c, extended)?
+                    let of = coll.and_then(|k| k.fields.as_ref()).and_then(|k| k.get(i)?.as_deref());
+                    hash_any(f, ft, of, seed, c, extended)?
                 };
                 h = (h << 5).wrapping_sub(h).wrapping_add(eh);
             }
             Ok(h)
         }
-        // (hash_array over an element type whose own hash is one of these.)
-        (Value::Array(a), DataType::Array(e)) if e.own_order() || matches!(**e, DataType::Range(_) | DataType::Multirange(_)) => {
+        (Value::Array(a), DataType::Array(e)) => {
+            inner(e)?;
             let mut h: u64 = 1;
             for x in &a.items {
-                let eh = if x.is_null() { 0 } else { hash_any(x, e, seed, c, extended)? };
+                let eh = if x.is_null() { 0 } else { hash_any(x, e, coll, seed, c, extended)? };
                 h = (h << 5).wrapping_sub(h).wrapping_add(eh);
             }
             Ok(h)
@@ -315,23 +329,35 @@ fn hash_any(v: &Value, ty: &DataType, seed: u64, c: &FnCtx, extended: bool) -> R
                 seed,
             ))
         }
-        (Value::Text(s), _) if c.coll.is_some_and(|k| !k.deterministic) => {
-            Ok(collated_hash(&Value::Text(s.clone()), c, seed).unwrap_or(0))
+        // (hashtext under a nondeterministic collation: the sort key with its terminating NUL.)
+        (Value::Text(s), _) if let Some(k) = coll.filter(|k| !k.deterministic) => {
+            Ok(crate::types::hash::hash_bytes_extended(&k.key(s), seed))
+        }
+        // An extension's type: its hash operator class's function.
+        (Value::Ext(kind, _), _) => {
+            let f = match crate::ext::types::get(*kind).map(|t| t.name) {
+                Some("citext") => crate::ext::native::lookup("citext", "citext_hash_extended"),
+                Some("hstore") => crate::ext::native::lookup("hstore", "hstore_hash_extended"),
+                Some("ltree") => crate::ext::native::lookup("ltree", "hash_ltree_extended"),
+                _ => None,
+            }
+            .ok_or_else(|| no_hash_for(ty, extended))?;
+            Ok((f.imp)(&[v.clone(), Value::Int8(seed as i64)], c)?.as_i64().unwrap_or(0) as u64)
         }
         _ => value_hash(v, ty, seed).ok_or_else(|| no_hash_for(ty, extended)),
     }
 }
 
-/// hashenum, hash_range, hash_multirange, hash_record, hash_aclitem.
+/// hashenum, hash_array, hash_range, hash_multirange, hash_record, hash_aclitem.
 pub(super) fn hash_any32(a: &[Value], c: &FnCtx) -> Result<Value> {
-    let h = hash_any(&a[0], &c.arg_type(0), 0, c, false)?;
+    let h = hash_any(&a[0], &c.arg_type(0), c.coll, 0, c, false)?;
     Ok(Value::Int4(h as u32 as i32))
 }
 
 /// Their extended forms.
 pub(super) fn hash_any64(a: &[Value], c: &FnCtx) -> Result<Value> {
     let seed = a[1].as_i64().unwrap_or(0) as u64;
-    Ok(Value::Int8(hash_any(&a[0], &c.arg_type(0), seed, c, true)? as i64))
+    Ok(Value::Int8(hash_any(&a[0], &c.arg_type(0), c.coll, seed, c, true)? as i64))
 }
 
 /// hashtext under a nondeterministic collation hashes the string's sort key (with the
@@ -344,7 +370,7 @@ fn collated_hash(a: &Value, c: &FnCtx, seed: u64) -> Option<u64> {
     Some(crate::types::hash::hash_bytes_extended(&key, seed))
 }
 
-fn hash32(a: &[Value], c: &FnCtx) -> Result<Value> {
+pub(super) fn hash32(a: &[Value], c: &FnCtx) -> Result<Value> {
     if let Some(h) = collated_hash(&a[0], c, 0) {
         return Ok(Value::Int4(h as u32 as i32));
     }
@@ -352,7 +378,7 @@ fn hash32(a: &[Value], c: &FnCtx) -> Result<Value> {
     Ok(Value::Int4(h as u32 as i32))
 }
 
-fn hash64(a: &[Value], c: &FnCtx) -> Result<Value> {
+pub(super) fn hash64(a: &[Value], c: &FnCtx) -> Result<Value> {
     let seed = a[1].as_i64().unwrap_or(0) as u64;
     if let Some(h) = collated_hash(&a[0], c, seed) {
         return Ok(Value::Int8(h as i64));
@@ -394,6 +420,7 @@ pub fn register(r: &mut Registry) {
     }
     for (name, ext, t) in [
         ("hashenum", "hashenumextended", AnyEnum),
+        ("hash_array", "hash_array_extended", AnyArray),
         ("hash_range", "hash_range_extended", AnyRange),
         ("hash_multirange", "hash_multirange_extended", AnyMultirange),
         ("hash_record", "hash_record_extended", Record),
@@ -435,7 +462,6 @@ pub fn register(r: &mut Registry) {
         ("hashtid", "hashtidextended", Tid),
         ("hashoidvector", "hashoidvectorextended", OidVector),
         ("jsonb_hash", "jsonb_hash_extended", Jsonb),
-        ("hash_array", "hash_array_extended", AnyArray),
     ] {
         r.func(name, vec![t.clone()], Int4, hash32);
         r.func(ext, vec![t, Int8], Int8, hash64);

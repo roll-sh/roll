@@ -278,7 +278,9 @@ impl MergeNode {
                             child_old = bytes.map(|b| decode_table_row(&t, &b)).transpose()?;
                         }
                     }
-                    Locked::Skip => {
+                    // (`self_modified_check` has looked just now.)
+                    Locked::Later => return Err(super::dml::triggered_change("updated or deleted")),
+                    Locked::Gone | Locked::Skipped => {
                         // Deleted concurrently: the source row no longer matches.
                         has_target = false;
                         for v in &mut row[off..=kpos] {

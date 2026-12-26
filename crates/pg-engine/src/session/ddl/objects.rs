@@ -576,9 +576,9 @@ impl Ddl<'_, '_> {
     /// 2. once the table's writers that may not know of it have ended (WaitForLockers,
     ///    ShareLock), it is built from the rows (`build_index`: the build is the check, a
     ///    unique one's too) and made ready, and commits: writers from here on maintain it;
-    /// 3. once the writers that began before it was ready have ended, the rows they wrote that
-    ///    the build's snapshot didn't see get their entries (`validate_index`, of the rows that
-    ///    changed since that snapshot); then every
+    /// 3. once the writers that began before it was ready have ended, a transaction whose snapshot
+    ///    is later makes the entries of the rows they changed since the build's snapshot what the
+    ///    rows are now (`validate_built`); then every
     ///    transaction whose snapshot is older than this one's has ended
     ///    (WaitForOlderSnapshots), so none can plan without the index's entries (they are
     ///    versions of the build's commit: `IndexSince`); and it is made valid.
@@ -615,29 +615,25 @@ impl Ddl<'_, '_> {
         super::idxprogress::report_phase(self, 1);
         self.ctx.txn.borrow_mut().wait_for_lockers(table, LockMode::Share)?;
         self.fold_index_predicate(&t, &ix)?;
-        // (No newer than the snapshot the build reads the rows at.)
-        let build_ts = self.ctx.txn.borrow().snapshot_ts();
-        self.build_index(&t, &ix)?;
-        self.cat.put_index(Index { not_ready: false, ..(*self.cat.indexes[&oid]).clone() });
+        let built = self.build_concurrently(&t, &ix, &relock)?;
         drop(ic);
-        self.next_phase(&relock)?;
         // (3) Validation, the older snapshots, valid.
-        let (t, ix) = self.phase_objects(table, oid)?;
+        self.phase_objects(table, oid)?;
         let ic = super::SafeIc::mark(self, safe);
         super::idxprogress::report_phase(self, 3);
         self.ctx.txn.borrow_mut().wait_for_lockers(table, LockMode::Share)?;
+        drop(ic);
+        // (A snapshot taken before the wait doesn't see what they did.)
+        self.next_phase(&relock)?;
+        let ic = super::SafeIc::mark(self, safe);
         super::idxprogress::report_phase(self, 6);
-        // (Only rows with a version committed after the build's snapshot can lack an entry:
-        // `Store::keys_changed_since` lists every such commit's, those of the writers just
-        // waited for among them.)
-        let rows = crate::storage::keys::index_prefix(table, 0);
-        let changed = self.ctx.sess.db.store.keys_changed_since(&rows, &crate::storage::keys::prefix_end(&rows), build_ts)?;
-        if !changed.is_empty() {
-            self.validate_index(&t, &ix, &changed)?;
-        }
+        self.validate_built(table, oid, &built, &relock)?;
+        drop(ic);
+        let ic = super::SafeIc::mark(self, safe);
         super::idxprogress::report_phase(self, 7);
         self.ctx.txn.borrow_mut().wait_for_older_snapshots()?;
         drop(ic);
+        let (_, ix) = self.phase_objects(table, oid)?;
         self.cat.put_index(Index { valid: true, ..ix });
         Ok(())
     }
@@ -826,6 +822,15 @@ impl Ddl<'_, '_> {
                 }
             };
             let collation = names(&e.collation).last().cloned().or(top_coll);
+            // (As an error names it: format_type_be of the column's, a domain by its name. Only
+            // the operator class is looked up in the session's search path.)
+            let shown_ty = |d: &Self, path: &[String]| {
+                let domain = match &key {
+                    IndexKey::Column(i) => t.columns.get(*i).and_then(|c| c.domain),
+                    IndexKey::Expr(_) => None,
+                };
+                d.cat.format_type(&key_ty.without_typmod(), domain, path)
+            };
             if let Some(c) = &collation {
                 // (A COLLATE name of the index element: through the search path.)
                 let found = if e.collation.is_empty() {
@@ -843,7 +848,7 @@ impl Ddl<'_, '_> {
                 if system::type_collation(&key_ty) == 0 {
                     let err = Error::new(
                         code::DATATYPE_MISMATCH,
-                        format!("collations are not supported by type {}", key_ty.display()),
+                        format!("collations are not supported by type {}", shown_ty(self, &[])),
                     );
                     // A COLLATE in the expression is where the error points.
                     return Err(if e.collation.is_empty() {
@@ -877,14 +882,14 @@ impl Ddl<'_, '_> {
                             code::DATATYPE_MISMATCH,
                             format!(
                                 "operator class \"{name}\" does not accept data type {}",
-                                key_ty.display()
+                                shown_ty(self, self.search_path())
                             ),
                         ));
                     }
                     c.oid
                 }
                 None if self.cat.default_opclass(am, &key_ty) == 0 => {
-                    return Err(Error::new(code::UNDEFINED_OBJECT, format!("data type {} has no default operator class for access method \"{method}\"", key_ty.without_typmod().display()))
+                    return Err(Error::new(code::UNDEFINED_OBJECT, format!("data type {} has no default operator class for access method \"{method}\"", shown_ty(self, self.search_path())))
                         .hint("You must specify an operator class for the index or define a default operator class for the data type."));
                 }
                 // A made default class is recorded; Postgres's are implied.
@@ -1574,8 +1579,8 @@ impl Ddl<'_, '_> {
                                     let ty = nv.columns[i].1.clone();
                                     let mut b = self.binder();
                                     let e = b.bind_scalar(d, crate::sql::binder::Clause::Default)?;
-                                    b.coerce_default(e, &ty, &cmd.name)?;
-                                    Some(ast::deparse_expr(d)?)
+                                    b.coerce_default(e, &ty, nv.domains.get(i).copied().flatten(), &cmd.name)?;
+                                    Some(self.qualified_view_default(ast::deparse_expr(d)?, &ty, &cmd.name)?)
                                 }
                                 None => None,
                             };
@@ -3081,13 +3086,14 @@ impl Ddl<'_, '_> {
                 && !f.procedure
                 && f.args.iter().map(|a| &a.1).eq(args.iter())
         }) {
-            Some(f) => Some((f.ret.clone(), f.volatility)),
+            Some(f) => Some((f.oid, f.ret.clone(), f.volatility)),
             None if parts.len() == 1 || parts[0] == "pg_catalog" => crate::sql::func::registry()
                 .funcs
                 .get(name.as_str())
                 .and_then(|v| v.iter().find(|d| !d.variadic && d.args == args))
                 .map(|d| {
                     (
+                        d.oid,
                         if let crate::sql::func::Ret::Fixed(t) = &d.ret {
                             t.clone()
                         } else {
@@ -3098,7 +3104,7 @@ impl Ddl<'_, '_> {
                 }),
             None => None,
         };
-        let Some((ret, volatility)) = found else {
+        let Some((oid, ret, volatility)) = found else {
             return Err(Error::new(
                 code::UNDEFINED_FUNCTION,
                 format!("function {shown} does not exist"),
@@ -3116,6 +3122,8 @@ impl Ddl<'_, '_> {
                 format!("range subtype diff function {shown} must be immutable"),
             ));
         }
+        // (findRangeSubtypeDiffFunction: ANALYZE and indexes will run it.)
+        self.require_execute(oid, &name)?;
         Ok(name)
     }
 
@@ -3360,7 +3368,7 @@ impl Ddl<'_, '_> {
                     saw_default = true;
                     let e = c.raw_expr.as_deref().unwrap();
                     let x = b.bind_scalar(e, Clause::Default)?;
-                    b.coerce_default(x, &base, &name)?;
+                    b.coerce_default(x, &base, base_domain, &name)?;
                     d.default = Some(ast::deparse_expr(e)?);
                 }
                 C::ConstrCheck => {
