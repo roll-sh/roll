@@ -232,9 +232,14 @@ What limits a connection:
   something meanwhile (a transaction, `LOCK TABLES`, `GET_LOCK`) closes after a day at most, however
   much more that is set to. A client that vanished without closing its connection is noticed within about two minutes, and its locks and its
   transaction go with it.
-- The connections of a database share 256 MB for what they keep between and during statements: the
-  statement's own text, user variables, prepared statements, parameters sent ahead, names of locks.
-  What doesn't fit is refused with error 1041, and the connection goes on.
+- The connections of a database share up to 192 MB (less on small servers) for what they keep between and
+  during statements: a statement's text and all that is made of it, user variables, prepared statements,
+  parameters sent ahead, changes that aren't committed, names of locks. All databases of an account share
+  a part of the server too. What doesn't fit is refused with error 1041, and the connection goes on. An
+  `INSERT` of very many rows takes much more than its text: send a few megabytes at a time, as
+  `mysqldump` does.
+- When a database moves to another server while a statement runs, the statement may end with error 1053 and
+  the connection closes. Connect again. A change that wasn't acknowledged may be stored or not.
 
 ## Who may do what
 

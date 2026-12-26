@@ -103,7 +103,7 @@ fn size(name: &str, v: &Value) -> usize {
 
 /// A statement takes so many times what its tree does: there are a plan and rows made of it.
 /// (tests/memory.rs of mysql-server measures it.)
-const WITH_PLAN: usize = 2;
+const WITH_PLAN: usize = 3;
 /// A longer text counts itself too: the statement at work has a copy.
 const LONG: usize = 64 << 10;
 

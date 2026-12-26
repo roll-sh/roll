@@ -35,10 +35,10 @@ fn weight(t: Token) -> usize {
         Tok::LParen | Tok::RParen | Tok::Comma | Tok::Dot | Tok::Semicolon | Tok::End | Tok::Bad => 8,
         Tok::Int | Tok::Param | Tok::Kw(Kw::NULL) => 150,
         Tok::Decimal | Tok::Float | Tok::String | Tok::NString | Tok::Hex | Tok::Bit => 150 + t.end - t.start,
-        Tok::Word | Tok::Quoted | Tok::Func | Tok::UserVar | Tok::SystemVar => 400 + t.end - t.start,
+        Tok::Word | Tok::Quoted | Tok::Func | Tok::UserVar | Tok::SystemVar => 320 + t.end - t.start,
         Tok::Kw(Kw::SELECT) => 1800,
-        Tok::Kw(_) | Tok::Hint => 300,
-        _ => 100,
+        Tok::Kw(_) | Tok::Hint => 200,
+        _ => 40,
     }
 }
 

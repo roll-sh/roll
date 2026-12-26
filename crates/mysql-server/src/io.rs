@@ -3,8 +3,10 @@
 use bytes::{Bytes, BytesMut};
 use mysql_proto::compress::{self, Algorithm};
 use mysql_proto::{Error, Packets, Writer};
+use crate::node::Tenure;
 use crate::peers::Counted;
 use budget::Full;
+use std::sync::Weak;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::sync::Mutex;
@@ -155,6 +157,12 @@ pub(crate) struct Output {
     pub gone: bool,
     /// What waits to be sent, if it is much.
     pub share: Option<Counted>,
+    /// Whose the database is while the session is awake: what it answered is sent only if it is this
+    /// node's still. `lost`: it wasn't, and nothing was sent since.
+    pub tenure: Option<Weak<dyn Tenure>>,
+    pub lost: bool,
+    /// The number of the first packet that isn't sent yet.
+    unsent: u8,
     /// The rows it is made of, which whoever sends them has until all are sent.
     pub beside: usize,
 }
@@ -162,7 +170,11 @@ pub(crate) struct Output {
 impl Output {
     /// Send everything collected.
     pub async fn flush(&mut self) -> Result<(), crate::Gone> {
-        if self.gone {
+        if self.gone || self.lost {
+            return Err(crate::Gone);
+        }
+        if !self.packets.out.is_empty() && self.tenure.as_ref().is_some_and(|t| t.upgrade().is_none_or(|t| !t.holds())) {
+            self.lost = true;
             return Err(crate::Gone);
         }
         let mut data = &self.packets.out[..];
@@ -188,6 +200,7 @@ impl Output {
             return Err(crate::Gone);
         }
         self.packets.out.clear();
+        self.unsent = self.packets.seq;
         for b in [&mut self.packets.out, &mut self.framed] {
             if b.capacity() > LARGE {
                 *b = Vec::new();
@@ -210,6 +223,18 @@ impl Output {
     pub fn answer(&mut self, seq: u8, frames: u8) {
         self.packets.seq = seq;
         self.frames = frames;
+        self.unsent = seq;
+    }
+
+    /// Whether the database was lost before all of an answer was sent. What is left of it is taken back:
+    /// an error may follow in its place.
+    pub fn take_lost(&mut self) -> bool {
+        if self.lost {
+            self.packets.out.clear();
+            self.packets.seq = self.unsent;
+            self.tenure = None;
+        }
+        std::mem::take(&mut self.lost)
     }
 }
 
@@ -225,7 +250,7 @@ impl Wire {
         let (r, w) = tokio::io::split(io);
         Wire {
             input: Mutex::new(Input { r, raw: BytesMut::new(), plain: BytesMut::new(), packets: Packets::default(), frames: 0, compression: None, share: None, taken: 0, whole: [0; 2] }),
-            output: Output { w, packets: Writer::default(), frames: 0, compression: None, framed: Vec::new(), patience: Duration::from_secs(60), close, gone: false, share: None, beside: 0 },
+            output: Output { w, packets: Writer::default(), frames: 0, compression: None, framed: Vec::new(), patience: Duration::from_secs(60), close, gone: false, share: None, tenure: None, lost: false, unsent: 0, beside: 0 },
         }
     }
 

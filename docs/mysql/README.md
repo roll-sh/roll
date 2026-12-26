@@ -102,6 +102,37 @@ it stay until the connection ends (`wait_timeout`, 8 hours). Here the store ends
   for those counts on what they saw, and gets the error.
 - `BEGIN` alone holds nothing: the session sleeps and is still in it when it wakes.
 
+## What a node gives away
+
+The rule and the budgets' three bounds are [the shared design's](../databases/README.md#what-a-node-gives-away). Here
+one budget holds everything that clients make the node keep in memory:
+
+| What | Counted |
+| --- | --- |
+| A command | from its first byte until its statement is over |
+| The statement's tree and plan | while it is parsed, by what each token becomes: it is refused before it is there |
+| What it sorts, groups, joins and keeps | in steps of 256 KB; with 32 MB, or when a quarter of the database's part is left, it goes to disk |
+| Rows on their way to a client that reads slowly, cursors' buffers | until they are sent |
+| Variables, prepared statements, names of locks, savepoints | before they are kept |
+| A transaction's changes in memory (8 MB at most, then disk), temporary tables' definitions, warnings | after each statement |
+
+| Budget | Node | Owner | Database | Where |
+| --- | ---: | ---: | ---: | --- |
+| Memory | 2 GiB | 256 MiB | 192 MiB | `mysql_server::Config::memory` |
+| Sleeping sessions, about 1 KB each | 512 MiB | 64 MiB | 32 MiB | `asleep` |
+| Connections, awake or asleep | 50,000 | 5,000 | 5,000 | `connections` |
+| Disk for cursors | 8 GiB | 1 GiB | 1 GiB | `cursors` |
+| Disk for statements | 64 GiB | 24 GiB | 24 GiB | `mysql_engine::WorkOptions::disk` |
+
+rolld sizes them by the node (`Room` in `rolld/src/databases.rs`): with 4 GB the memory is 237 MB for the node and 96 MB for
+an owner or a database.
+
+- Over a bound the statement gets error 1041 (1114 for disk) and the connection goes on. A command that finds no room
+  while it is still coming in ends its connection after the same error.
+- A part of a long text is copied before it is kept, and a small command that came with a large one too: what is counted
+  is what is held.
+- Without a directory for its files an engine doesn't start (`WorkOptions::dir`).
+
 ## What a statement costs
 
 `cargo run --release -p mysql-server --example bench`, on a shared 4 vCPU cloud machine with the client in the same

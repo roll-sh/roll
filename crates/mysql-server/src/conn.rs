@@ -263,6 +263,7 @@ impl<E: Engine> Conn<E> {
             Next::Go => End::Closed,
             Next::Close(e) => {
                 self.end_session(Life::None).await;
+                let e = if self.wire.output.take_lost() { Some(moved()) } else { e };
                 if let Some(e) = e {
                     self.error(&e);
                     self.wire.farewell().await;
@@ -415,6 +416,7 @@ impl<E: Engine> Conn<E> {
                     self.life = Life::Asleep(asleep);
                     self.entry.handle.awake.store(false, Ordering::SeqCst);
                     drop(lease);
+                    self.wire.output.tenure = None;
                     self.statements.shrink_to_fit();
                     self.wire.shrink(true);
                 }
@@ -471,6 +473,7 @@ impl<E: Engine> Conn<E> {
         self.obey(session.settings());
         self.entry.handle.awake.store(true, Ordering::SeqCst);
         *self.entry.handle.asleep.lock() = None;
+        self.wire.output.tenure = lease.tenure();
         self.life = Life::Awake { session: Box::new(session), lease };
         // Whoever closed it meanwhile found no statement to interrupt, and none is to begin.
         if closed.is_cancelled() { Err(Stop::Close(None)) } else { Ok(()) }
@@ -855,6 +858,11 @@ fn types_size(all: &HashMap<u32, Statement>) -> usize {
 fn is_select_1(sql: &[u8]) -> bool {
     let sql = sql.trim_ascii();
     sql.strip_suffix(b";").unwrap_or(sql).trim_ascii_end().eq_ignore_ascii_case(b"select 1")
+}
+
+/// The client's pool connects again, and gets to the node that has the database now.
+fn moved() -> SqlError {
+    SqlError::new(1053, "08S01", "Server shutdown in progress: the database moved to another server. A change that wasn't acknowledged may be stored or not")
 }
 
 fn shutdown() -> SqlError {

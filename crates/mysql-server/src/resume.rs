@@ -71,7 +71,7 @@ impl Resume {
             put_lenenc_bytes(&mut o, s.as_bytes());
         }
         o.push(self.tls.is_some() as u8 | (self.read_only as u8) << 1 | (self.who.is_some() as u8) << 2);
-        for who in &self.who {
+        if let Some(who) = &self.who {
             put_lenenc_bytes(&mut o, who.owner.as_bytes());
             o.push(who.percent);
         }

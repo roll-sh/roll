@@ -552,7 +552,7 @@ fn open_transactions_changes_are_counted() {
         let addr = real(only(16 << 20)).await;
         let mut c = Client::connect(addr, "app.my-1").await;
         c.query("CREATE DATABASE d").await.unwrap();
-        c.query("CREATE TABLE d.t (a INT PRIMARY KEY, s TEXT)").await.unwrap();
+        c.query("CREATE TABLE d.t (a INT PRIMARY KEY, s MEDIUMTEXT)").await.unwrap();
         let before = LIVE.load(SeqCst);
         let mut all = Vec::new();
         let mut refused = 0;

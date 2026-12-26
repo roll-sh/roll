@@ -7,7 +7,7 @@ use mysql_server::{Config, End, Io, Node, Owner, Refused, Resume, Tenure};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::Ordering::SeqCst;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio_util::sync::CancellationToken;
@@ -161,6 +161,9 @@ impl Tenure for Stay {
         let ending = self.0.clone();
         Box::pin(async move { ending.cancelled().await })
     }
+    fn holds(&self) -> bool {
+        true
+    }
 }
 
 impl Owner for Member {
@@ -279,4 +282,47 @@ async fn pings_dont_keep_a_database_loaded() {
         assert_eq!(c.ask(b"\x0e").await[0], 0);
     }
     assert_eq!((s.node.loaded(), s.counts.closed.load(SeqCst)), (0, 1), "after 1.5 s of nothing but pings (sleep_after is 60 ms)");
+}
+
+/// The database is here until `lost`; whoever holds it doesn't notice.
+struct Until(Arc<AtomicBool>);
+
+impl Tenure for Until {
+    fn ending(&self) -> BoxFuture<'static, ()> {
+        Box::pin(std::future::pending())
+    }
+    fn holds(&self) -> bool {
+        !self.0.load(SeqCst)
+    }
+}
+
+impl Owner for Until {
+    fn claim<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Box<dyn Tenure>, Refused>> {
+        Box::pin(async { Ok(Box::new(Until(self.0.clone())) as Box<dyn Tenure>) })
+    }
+}
+
+/// Another node may have newer commits: nothing more is said of the database, not even the end of what
+/// was begun, and the client is sent away.
+#[tokio::test]
+async fn a_node_that_lost_a_database_answers_nothing_for_it() {
+    let s = server(quick(), None).await;
+    let lost = Arc::new(AtomicBool::new(false));
+    s.node.set_owner(Arc::new(Until(lost.clone())));
+    let (mut a, mut b, mut c) = (Client::connect(s.addr, "app.my-1").await, Client::connect(s.addr, "app.my-1").await, Client::connect(s.addr, "app.my-1").await);
+    for x in [&mut a, &mut b, &mut c] {
+        x.query("begin").await.unwrap();
+    }
+    // More than the sockets hold.
+    b.command(b"\x03rows 20000 1000").await;
+    until("it waits for its client", || s.counts.rows.load(SeqCst) > 1000).await;
+    lost.store(true, SeqCst);
+    let e = a.query("select 5").await.unwrap_err();
+    assert!(e.0 == 1053 && a.recv().await.is_none(), "{e:?}");
+    // The numbers of the packets are right to the last.
+    let all = b.result().await;
+    assert_eq!(error(all.last().unwrap()).0, 1053);
+    assert!(all.len() < 20_000 && b.recv().await.is_none());
+    let ok = c.ask(b"\x03commit").await;
+    assert_eq!(error(&ok).0, 1053);
 }

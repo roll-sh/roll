@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::ops::Deref;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
@@ -125,6 +125,11 @@ pub enum Refused {
 pub trait Tenure: Send + Sync + 'static {
     /// Resolves when the database must leave this node.
     fn ending(&self) -> BoxFuture<'static, ()>;
+
+    /// Whether it is this node's still, without a break since it was claimed; also while it is being
+    /// handed over. Asked before anything is sent to a client: another node may have newer commits
+    /// otherwise. So it looks only at what is in memory.
+    fn holds(&self) -> bool;
 }
 
 /// Why a database couldn't be opened.
@@ -153,6 +158,7 @@ pub struct Lease<E: Engine> {
     slot: Arc<Slot<E>>,
     db: Arc<E::Database>,
     leaving: CancellationToken,
+    tenure: Option<Weak<dyn Tenure>>,
 }
 
 impl<E: Engine> Deref for Lease<E> {
@@ -166,6 +172,11 @@ impl<E: Engine> Lease<E> {
     /// Resolves when the database is about to leave this node.
     pub async fn leaving(&self) {
         self.leaving.cancelled().await
+    }
+
+    /// The database's stay here, which is over once this can't be upgraded. `None`: nobody else serves it.
+    pub(crate) fn tenure(&self) -> Option<Weak<dyn Tenure>> {
+        self.tenure.clone()
     }
 }
 
@@ -200,7 +211,7 @@ enum State<E: Engine> {
     New,
     Open {
         db: Arc<E::Database>,
-        tenure: Option<Box<dyn Tenure>>,
+        tenure: Option<Arc<dyn Tenure>>,
         /// It is on its way to another node: nobody new uses it here.
         leaving: CancellationToken,
         /// Ends whoever watches over it.
@@ -269,7 +280,7 @@ impl<E: Engine> Node<E> {
             let slot = self.loaded.lock().entry(id.to_string()).or_insert_with(|| Arc::new(Slot { id: id.to_string(), state: tokio::sync::Mutex::new(State::New), uses: AtomicUsize::new(0), released: Mutex::new(Instant::now()) })).clone();
             let state = slot.state.lock().await;
             match &*state {
-                State::Open { db, leaving, .. } if !leaving.is_cancelled() => return Ok(self.lease(&slot, db, leaving)),
+                State::Open { db, leaving, tenure, .. } if !leaving.is_cancelled() => return Ok(self.lease(&slot, db, leaving, tenure.as_ref())),
                 State::Open { .. } => {
                     // Moving away. Once it is gone, ask where it is now.
                     drop(state);
@@ -292,9 +303,9 @@ impl<E: Engine> Node<E> {
         }
     }
 
-    fn lease(self: &Arc<Self>, slot: &Arc<Slot<E>>, db: &Arc<E::Database>, leaving: &CancellationToken) -> Lease<E> {
+    fn lease(self: &Arc<Self>, slot: &Arc<Slot<E>>, db: &Arc<E::Database>, leaving: &CancellationToken, tenure: Option<&Arc<dyn Tenure>>) -> Lease<E> {
         slot.uses.fetch_add(1, Ordering::SeqCst);
-        Lease { node: self.clone(), slot: slot.clone(), db: db.clone(), leaving: leaving.clone() }
+        Lease { node: self.clone(), slot: slot.clone(), db: db.clone(), leaving: leaving.clone(), tenure: tenure.map(Arc::downgrade) }
     }
 
     /// Load the database of a new slot. `None`: somebody else did, or the slot is over.
@@ -305,11 +316,11 @@ impl<E: Engine> Node<E> {
         }
         let began = Instant::now();
         let opened = async {
-            let tenure = match self.owner.get() {
-                Some(o) => Some(o.claim(&slot.id).await.map_err(|e| match e {
+            let tenure: Option<Arc<dyn Tenure>> = match self.owner.get() {
+                Some(o) => Some(Arc::from(o.claim(&slot.id).await.map_err(|e| match e {
                     Refused::Elsewhere(node) => OpenError::Elsewhere(node),
                     Refused::Moving => OpenError::Moving,
-                })?),
+                })?)),
                 None => None,
             };
             let db = self.engine.open(&slot.id, self.peers.of(&slot.id, None)).await.map_err(OpenError::Failed)?;
@@ -327,7 +338,7 @@ impl<E: Engine> Node<E> {
         tracing::info!(db = slot.id, ms = began.elapsed().as_millis() as u64, "mysql: database loaded");
         let (leaving, closed) = (CancellationToken::new(), CancellationToken::new());
         let ending = tenure.as_ref().map(|t| t.ending());
-        let lease = self.lease(slot, &db, &leaving);
+        let lease = self.lease(slot, &db, &leaving, tenure.as_ref());
         let (node, watched, watching, done) = (self.clone(), slot.clone(), Arc::downgrade(&db), closed.clone());
         *state = State::Open { db, tenure, leaving: leaving.clone(), closed };
         tokio::spawn(async move {
