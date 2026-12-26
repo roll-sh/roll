@@ -6240,8 +6240,12 @@ dependencies = [
  "bytes",
  "chrono",
  "chrono-tz",
+ "crc32fast",
+ "flate2",
  "memchr",
  "miniz_oxide 0.9.1",
+ "regex",
+ "roll-crypto",
 ]
 
 [[package]]
