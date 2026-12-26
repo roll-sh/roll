@@ -288,9 +288,9 @@ impl Merge {
 
     pub async fn fill(&mut self) -> Result<()> {
         let mut wanting: Vec<&mut Head> = self.heads.iter_mut().filter(|h| h.wants()).collect();
-        match &mut wanting[..] {
-            [] => Ok(()),
-            [one] => one.fill().await,
+        match wanting.len() {
+            0 => Ok(()),
+            1 => wanting[0].fill().await,
             _ => futures::future::try_join_all(wanting.into_iter().map(|h| h.fill())).await.map(drop),
         }
     }
