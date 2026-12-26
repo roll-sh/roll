@@ -47,5 +47,6 @@ at `/sqlite` or `/mysql` needs that name free: look for such an owner first.
 
 ## Also
 
+- The two alarms of README.md, "What to watch", go into `deploy/cloud/aws/roll-alerts.yaml`.
 - Prices are proposed, not decided. The security review comes first.
 - Take both out of `Product::UNRELEASED`, and their note out of docs/cloud/README.md, "Products".
