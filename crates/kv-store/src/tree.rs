@@ -450,9 +450,12 @@ async fn store(table: TableWriter, dropped: u64, out: &Out<'_>) -> Result<Arc<Ta
         // A new one is all this table's.
         l.size = out.sizes.get(o).copied().unwrap_or(l.used);
     }
-    if bytes.len() <= INLINE {
-        meta.inline = bytes;
+    let inline = out.options.inline_bytes;
+    if bytes.len() <= inline || meta.index.len() > inline {
         meta.index = Bytes::new();
+    }
+    if bytes.len() <= inline {
+        meta.inline = bytes;
     } else {
         meta.object = out.tenant.new_key("table");
         out.cache.objects().put(&meta.object, bytes).await?;

@@ -27,7 +27,6 @@ type Map = BTreeMap<Bytes, Bytes>;
 type Changes = BTreeMap<Bytes, Option<Bytes>>;
 
 const KEYS: u32 = 250;
-const SESSIONS: u64 = 5;
 const TABLE: u64 = 1;
 
 enum Seen {
@@ -55,6 +54,8 @@ struct World {
     moment: AtomicU64,
     /// The last commit anybody was told of.
     told: AtomicU64,
+    /// How many of a hundred statements are of the kind that makes a transaction spill.
+    churn: u32,
     /// The first byte of the table's keys. A dropped one isn't used again.
     prefix: Mutex<u8>,
     commits: Mutex<Vec<Committed>>,
@@ -131,7 +132,8 @@ impl Session<'_> {
             self.snapshot += 1;
         }
         let exclusive = if self.rng.gen_bool(0.6) { LockMode::Exclusive } else { LockMode::Shared };
-        match self.rng.gen_range(0..100) {
+        let what = if self.rng.gen_range(0..100) < self.w.churn { 100 } else { self.rng.gen_range(0..95) };
+        match what {
             0..30 => {
                 let range = self.range();
                 let (after, when) = (self.w.told.load(SeqCst), self.now());
@@ -163,7 +165,7 @@ impl Session<'_> {
                     self.done.changes.insert(key, Some(value));
                 }
             }
-            88..93 => {
+            100 => {
                 // Over and over: the transaction spills, and its tables are small.
                 let key = self.key();
                 if !self.locked(KeyRange::point(key.clone()), LockMode::Exclusive, OnLocked::Wait).await?.is_empty() {
@@ -198,9 +200,9 @@ fn unless_lost(r: Result<()>) {
     }
 }
 
-async fn session(w: Arc<World>, seed: u64) {
+async fn session(w: Arc<World>, seed: u64, transactions: u32) {
     let mut rng = StdRng::seed_from_u64(seed);
-    for _ in 0..40 {
+    for _ in 0..transactions {
         sleep(Duration::from_millis(rng.gen_range(0..40))).await;
         let repeatable = rng.gen_bool(0.6);
         let isolation = if repeatable { Isolation::RepeatableRead } else { Isolation::ReadCommitted };
@@ -337,23 +339,27 @@ async fn run(seed: u64) -> Vec<&'static str> {
     let ms = Duration::from_millis;
     let bucket = Bucket::new(seed, Faults { latency: ms(4), jitter: ms(3), ..Default::default() });
     let options = StoreOptions {
-        cache_bytes: 200 << 10,
-        memtable_bytes: 30 << 10,
+        // Everything as on a node, but a few hundred times smaller.
+        cache_bytes: 60 << 10,
+        memtable_bytes: 8 << 10,
         tx_memory: 5 << 10,
         spill_dir: Some(dir.path().into()),
-        table_bytes: 40 << 10,
+        table_bytes: 6 << 10,
         block_bytes: 600,
+        inline_bytes: 1 << 10,
         large_value: 380,
         ..Default::default()
     };
     let (_, store) = node(&bucket, options.clone()).await;
-    // Databases of one node share its turns to merge.
+    // Databases of one node share its turns to merge. Crowded ones, and some with one session, whose
+    // large transactions come one after the other: (sessions, transactions of each, churn).
+    let kinds = [(5, 40, 5), (5, 40, 5), (1, 120, 60), (2, 60, 30)];
     let mut worlds = Vec::new();
-    for n in 0..3 {
+    for (n, (_, _, churn)) in kinds.into_iter().enumerate() {
         let id = format!("mysql/{n}");
         store.create(&id, DAY).await.unwrap();
         let db = store.open(&id).await.unwrap();
-        worlds.push(Arc::new(World { db, moment: AtomicU64::new(1), told: AtomicU64::new(0), prefix: Mutex::new(1), commits: Mutex::default(), over: AtomicBool::new(false) }));
+        worlds.push(Arc::new(World { db, moment: AtomicU64::new(1), told: AtomicU64::new(0), churn, prefix: Mutex::new(1), commits: Mutex::default(), over: AtomicBool::new(false) }));
     }
     let weather = tokio::spawn({
         let (bucket, mut rng) = (bucket.clone(), StdRng::seed_from_u64(seed));
@@ -378,7 +384,8 @@ async fn run(seed: u64) -> Vec<&'static str> {
                 }
             }
         }));
-        sessions.extend((0..SESSIONS).map(|n| tokio::spawn(session(w.clone(), seed + n))));
+        let (n, transactions, _) = kinds[i];
+        sessions.extend((0..n).map(|n| tokio::spawn(session(w.clone(), seed + n, transactions))));
     }
     for (n, s) in sessions.into_iter().enumerate() {
         // By the clock of the test: two minutes are enough for all of it.

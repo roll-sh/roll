@@ -27,8 +27,8 @@ use std::sync::atomic::AtomicU64;
 use xxhash_rust::xxh3::xxh3_64;
 
 const FILTER_BLOCKS: usize = 64;
-/// A table or an index up to this size may be kept in the manifest.
-pub const INLINE: usize = 16 << 10;
+/// An index up to this size may be kept in the manifest.
+const INLINE_INDEX: usize = 16 << 10;
 
 /// A table as the manifest describes it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -628,7 +628,7 @@ impl TableWriter {
             dropped: 0,
             large: self.large,
             inline: Bytes::new(),
-            index: if index.len() <= INLINE { index.into() } else { Bytes::new() },
+            index: if index.len() <= INLINE_INDEX { index.into() } else { Bytes::new() },
         };
         Ok((self.out.into(), meta))
     }

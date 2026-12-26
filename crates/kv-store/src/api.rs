@@ -78,6 +78,8 @@ pub struct StoreOptions {
     pub table_bytes: usize,
     /// Roughly how much is read, unpacked, for one row.
     pub block_bytes: usize,
+    /// A table up to this size is kept in the manifest, and so is a table's index (up to 16 KiB).
+    pub inline_bytes: usize,
     /// Values from this size live outside the tree, and are read only when asked for.
     pub large_value: usize,
 }
@@ -97,6 +99,7 @@ impl Default for StoreOptions {
             tx_idle: Duration::from_secs(600),
             table_bytes: 32 << 20,
             block_bytes: 32 << 10,
+            inline_bytes: 16 << 10,
             large_value: 32 << 10,
         }
     }
