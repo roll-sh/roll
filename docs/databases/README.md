@@ -247,8 +247,10 @@ levels (`level 0` a run a flush, then one run a level, ten times as large each).
 - **What one database can take from the others of its node** is bounded: 16 GiB of 64 for its large
   transactions on disk, 64 MiB for its locks, keys included, and 64 MiB of commits that aren't in
   tables yet, after which its own commits wait. When the node has 512 MiB of those, only databases
-  with more than their share wait, so one whose uploads hang holds up nobody else. (An upload that
-  hangs ends with the storage client's timeout, and is tried again.)
+  with more than their share wait, so one whose uploads hang holds up only itself. A merge that takes
+  longer than half a minute gives its turn to the next, up to four for each turn: if that many
+  databases' uploads hang at once, the others' tables aren't merged until the storage client gives up
+  (30 seconds for the log and manifests, three minutes for tables), and reads get slower, but nobody waits.
 - A transaction nobody uses for ten minutes is rolled back (`StoreOptions::tx_idle`): it would keep the
   database awake, and old versions of its rows.
 
