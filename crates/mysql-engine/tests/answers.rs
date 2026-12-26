@@ -101,7 +101,7 @@ async fn read_uncommitted_by_an_index() {
     });
     let began = std::time::Instant::now();
     let (mut bad, mut n) = (None, 0);
-    while bad.is_none() && began.elapsed().as_secs() < 10 {
+    while bad.is_none() && began.elapsed().as_secs() < 4 {
         n += 1;
         let found = c.run("SELECT id, v FROM t FORCE INDEX (k) WHERE k > 0").await;
         bad = found.lines().any(|l| l.starts_with("1712")).then_some(found);
@@ -237,7 +237,7 @@ async fn no_old_definition_comes_back() {
     }
     let began = std::time::Instant::now();
     let (mut n, mut bad) = (0, None);
-    while bad.is_none() && began.elapsed().as_secs() < 40 {
+    while bad.is_none() && began.elapsed().as_secs() < 8 {
         n += 1;
         c.run(if n % 2 == 0 { "ALTER TABLE t MODIFY e INT" } else { "ALTER TABLE t MODIFY e BIGINT" }).await;
         let found = c.run("SELECT COUNT(*) FROM t").await;

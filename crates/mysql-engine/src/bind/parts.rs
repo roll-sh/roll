@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::planner::{From, Item};
+use mysql_types::Kind;
 
 /// An expression over the join's row, and the slot that has its value.
 pub(super) type Part = (Expr, usize);
@@ -76,10 +77,12 @@ fn same(a: &Expr, b: &Expr) -> bool {
         (ExprKind::Const(x), ExprKind::Const(y)) => x == y && a.ty.kind == b.ty.kind,
         (ExprKind::Slot(x), ExprKind::Slot(y)) => x == y,
         (ExprKind::Cast(x), ExprKind::Cast(y)) => a.ty == b.ty && same(x, y),
+        // `DATE(x)` is kept as `CAST(x AS DATE)`.
+        (ExprKind::Cast(x), ExprKind::Call { function, args }) if function.0.name() == "date" && a.ty.kind == Kind::Date => same(x, &args[0]),
         (ExprKind::Call { function: f, args: x }, ExprKind::Call { function: g, args: y }) => match (f.0.name(), g.0.name()) {
             ("json_unquote", "->>") => matches!(&x[..], [Expr { kind: ExprKind::Call { function, args }, .. }] if matches!(function.0.name(), "json_extract" | "->") && all(args, y)),
             ("cast", _) if a.ty != b.ty => false,
-            (f, g) => (f == g || matches!((f, g), ("cast", "date") | ("json_extract", "->"))) && all(x, y),
+            (f, g) => (f == g || (f, g) == ("json_extract", "->")) && all(x, y),
         },
         (x, y) => a.ty == b.ty && x == y,
     }

@@ -189,6 +189,21 @@ the last ones while the table is locked, in the commit that changes the definiti
   the `ALTER` fails with 1799; the writers go on.
 - `KILL`, an error or a duplicate leave the table as it was.
 
+Measured on a million rows of about 120 bytes with one index more, on four slow virtual processors, while eight
+connections updated rows (object storage in memory that answers a write after 30 ms; uploads include the updates'
+own commits):
+
+| Statement | Takes | Uploads | Disk at most | Longest an update waited |
+| --- | ---: | ---: | ---: | ---: |
+| `ADD COLUMN … DEFAULT 3` | 0.07 s | 2 | 0 | 0.1 s |
+| `ADD KEY (m)` | 14 s | 303, 21 MB | 9 MB | 0.17 s |
+| `ADD UNIQUE (m, id)` | 16 s | 355, 8 MB | 14 MB | 0.24 s |
+| `ADD KEY (m), LOCK=EXCLUSIVE` | 13 s | 8, 35 MB | 10 MB | 13 s |
+| `MODIFY m BIGINT` (a copy, with four indexes) | 77 s | 1,553, 74 MB | 55 MB | 0.56 s |
+
+These are the first numbers, and too slow for a copy: where the time goes is to be looked at.
+`cargo run --release -p mysql-server --example busy -- alter` measures it again.
+
 ## What a node gives away
 
 The rule and the budgets' three bounds are [the shared design's](../databases/README.md#what-a-node-gives-away). Here
@@ -221,6 +236,9 @@ an owner or a database.
 - Without a directory for its files an engine doesn't start (`WorkOptions::dir`).
 
 ## What a statement costs
+
+A statement gives its thread back every 5 ms of work, and sorts of more than 2,000 rows run beside the threads that
+serve connections. One call of a function isn't divided. `max_execution_time` and its hint end a `SELECT` (3024).
 
 `cargo run --release -p mysql-server --example bench`, on a shared 4 vCPU cloud machine with the client in the same
 process and object storage in memory (26 December 2026). The machine is noisy: the same point read had a median of 207 µs
