@@ -174,10 +174,11 @@ def text(a):
     return re.sub(r"\s+", " ", str(a[2]).split("\n")[0]) if a[0] else None
 
 
-def turns(port, seed, end, n, out):
+def turns(port, seed, end, n, out, area, Plan, STATE, RESET, exact):
+    """Seed after seed: `area`'s plans, step by step on both. `exact`: 1 and 1.0, a and A are different, too."""
     while time.time() < end:
-        r = random.Random(f"owners-{seed}")
-        plan, db = Plan(r), f"owners_{seed}"
+        r = random.Random(f"{area}-{seed}")
+        plan, db = Plan(r), f"{area}_{seed}"
         ddl = plan.schema()
         sides = pg, en = Side(PG, db, "UTC", 1), Side(port, db + "e", "UTC", 1)
         for s in sides:
@@ -199,9 +200,10 @@ def turns(port, seed, end, n, out):
             b = "crash" if g[0] == "GONE" else "slow" if g[0] == "57014" else judge(w, g, False)
             wording = not b and w[0] and text(w) != text(g)  # (Two rights are missing: which is asked for first. Nothing has changed.)
             b = "error" if wording else b
+            b = "rows" if b == "repr" and exact else b
             if b and b != "repr":
                 n[b] += 1
-                out.write(json.dumps(dict(bucket=b, area="owners", seed=seed, i=i, sql=m, ddl=ddl, history=past + [m], ordered=False, want=[w[0], w[1][:40], w[2], len(w[1])], got=[g[0], g[1][:40], g[2], len(g[1])])) + "\n")
+                out.write(json.dumps(dict(bucket=b, area=area, seed=seed, i=i, sql=m, ddl=ddl, history=past + [m], ordered=False, want=[w[0], w[1][:40], w[2], len(w[1])], got=[g[0], g[1][:40], g[2], len(g[1])])) + "\n")
                 out.flush()
                 if b == "crash":
                     en.open()
@@ -229,16 +231,16 @@ def turns(port, seed, end, n, out):
     return seed
 
 
-def main():
+def main(area="owners", Plan=Plan, STATE=STATE, RESET=RESET, exact=False):
     port, seed, secs, path = int(sys.argv[1]), int(sys.argv[2]), float(sys.argv[3]), sys.argv[4]
     n = collections.Counter()
     with open(path, "a") as out:
         try:
-            seed = turns(port, seed, time.time() + secs, n, out)
+            seed = turns(port, seed, time.time() + secs, n, out, area, Plan, STATE, RESET, exact)
         except Dead as e:
             n["dead"] += 1
             print(f"dead: {e}")
-    print(json.dumps(dict(area="owners", next=seed, counts=n)))
+    print(json.dumps(dict(area=area, next=seed, counts=n)))
 
 
 if __name__ == "__main__":

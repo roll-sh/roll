@@ -8372,6 +8372,8 @@ tools/farm/collect.py <dir> take r.jsonl v.jsonl  # <dir>/found.md, worst first
 - `owners` (random-queries/owners.py): parent, child and grandchild by foreign keys with different owners, random grants, policies, views,
   owner's-rights functions, functions with EXECUTE revoked in defaults, checks, indexes, trigger conditions and policies, maintenance,
   a reader's own temporary tables and schema in front; the answer, an error's text and every row are compared after each step.
+- `keys` (random-queries/keys.py, on owners.py's loop): foreign keys over 41 kinds of key, equal values written differently, the child's type
+  or collation another one, indexes of every shape, every action, both sides partitioned; `1` and `1.0`, `a` and `A` count as different.
 - `rights` (random-sessions): one session changes grants, policies, owners and views' and functions' rights beside others that read and
   write under a role with kept plans, cursors, views and functions with their owner's rights.
 - `collect.py <dir> again` / `gone`: the judge runs every open find on a new build, and found.md says what is gone.

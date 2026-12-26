@@ -63,7 +63,7 @@ def case(d):
     if a == "policies":
         # (Its tables are in a schema of their own, and a script begins with RESET ALL.)
         return d["ddl"], [q for q in d["ddl"] if q.startswith("SET search_path")] + d["history"], False
-    if a == "owners":
+    if a in ("owners", "keys"):
         return d["ddl"], d["history"], True
     if a == "kept":
         # The tables carry what the seed's sessions before this one did, and the server's plans are as old as they are.
@@ -109,8 +109,14 @@ class Side:
     def make(s, ddl):
         if s.c:
             s.c.close()
-        s.admin(f"DROP DATABASE IF EXISTS {s.db} WITH (FORCE)")
-        s.admin(f"CREATE DATABASE {s.db}")
+        for _ in range(60):
+            s.admin(f"DROP DATABASE IF EXISTS {s.db} WITH (FORCE)")
+            r = s.admin(f"CREATE DATABASE {s.db}")
+            if not r[-1][2]:
+                break
+            time.sleep(2)  # (A query that can't be stopped, from the case before, still has the old one.)
+        else:
+            raise RuntimeError(f"no fresh database on port {s.port}: {r[-1]}")
         s.c, s.ddl = None, None
         errors = [s.ask(q)[0] for q in ddl]
         s.ddl = ddl
