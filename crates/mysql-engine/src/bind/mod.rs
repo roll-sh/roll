@@ -11,6 +11,7 @@ pub mod change;
 mod expr;
 mod json;
 mod partitions;
+pub mod parts;
 mod query;
 pub mod rules;
 mod view;

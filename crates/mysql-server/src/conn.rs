@@ -543,8 +543,10 @@ impl<E: Engine> Conn<E> {
             return Next::Close(None);
         }
         drop(payload);
-        if !matches!(self.life, Life::Awake { .. }) {
-            self.wire.output.tenure = None;
+        let went = &mut self.wire.output.went;
+        match &self.life {
+            Life::Awake { lease, .. } => lease.traffic(std::mem::take(&mut self.wire.input.get_mut().came), std::mem::take(went)),
+            _ => self.wire.output.tenure = None,
         }
         self.wire.shrink(false);
         if !asks_nothing {

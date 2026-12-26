@@ -14,6 +14,7 @@ use futures::stream::FuturesOrdered;
 use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
+use std::time::Instant;
 use tokio::sync::oneshot;
 
 /// Rows and bytes of one [`Batch`].
@@ -49,6 +50,8 @@ const AT_ONCE: usize = 128;
 struct TxState {
     over: Option<Over>,
     snapshot: Option<Arc<Snapshot>>,
+    /// Just before it was taken.
+    snapshot_at: Option<Instant>,
     writes: Writes,
     /// The memory `writes` takes.
     counted: Counted,
@@ -403,6 +406,9 @@ impl TxInner {
 
     fn snapshot(&self) -> Arc<Snapshot> {
         let mut st = self.state.lock();
+        if st.snapshot.is_none() {
+            st.snapshot_at = Some(Instant::now());
+        }
         st.snapshot.get_or_insert_with(|| self.db.snapshot(self.saw.load(Acquire))).clone()
     }
 }
@@ -499,6 +505,12 @@ impl Tx {
         let _call = self.0.call()?;
         self.0.snapshot();
         Ok(())
+    }
+
+    /// When the snapshot that plain reads see was taken, if there is one.
+    pub fn snapshot_at(&self) -> Option<Instant> {
+        let st = self.0.state.lock();
+        st.snapshot.as_ref().and(st.snapshot_at)
     }
 
     /// A plain (consistent) read. At SERIALIZABLE a SELECT outside autocommit is a

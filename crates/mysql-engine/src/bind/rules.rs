@@ -33,6 +33,8 @@ pub(super) enum Definition {
     Default(String),
     Generated(String),
     Check(String),
+    /// A functional index's, by the index's name.
+    Part(String),
 }
 
 /// Built-in functions that say something else each time, or to each session, and may be called all the
@@ -51,11 +53,13 @@ impl Definition {
             Definition::Default(c) => format!("Default value expression of column '{c}'"),
             Definition::Generated(c) => format!("Expression of generated column '{c}'"),
             Definition::Check(c) => format!("An expression of a check constraint '{c}'"),
+            Definition::Part(i) => format!("Expression of functional index '{i}'"),
         }
     }
 
     fn disallowed(&self, function: &str) -> Error {
         let (code, a) = match self {
+            Definition::Part(_) => return self.nothing_else(),
             Definition::Default(_) => (3770, "a "),
             Definition::Generated(_) => (3763, "a "),
             Definition::Check(_) => (3814, ""),
@@ -69,6 +73,7 @@ impl Definition {
             Definition::Default(_) => (3769, "a "),
             Definition::Generated(_) => (3102, "a "),
             Definition::Check(_) => (3815, ""),
+            Definition::Part(_) => (3758, "a "),
         };
         Error::new(code, format!("{} contains {a}disallowed function.", self.starts()))
     }
@@ -78,6 +83,7 @@ impl Definition {
         use ast::ExprKind as A;
         match e {
             A::UserVar(_) | A::AssignUserVar { .. } | A::SystemVar { .. } => Err(match self {
+                Definition::Part(_) => self.nothing_else(),
                 Definition::Default(c) | Definition::Generated(c) => Error::new(3772, format!("Default value expression of column '{c}' cannot refer user or system variables.")),
                 Definition::Check(_) => Error::new(3816, format!("{} cannot refer to a user or system variable.", self.starts())),
             }),
@@ -108,7 +114,7 @@ impl Definition {
             Some(Volatility::Immutable) => true,
             _ => match self {
                 Definition::Default(_) => among(IN_DEFAULTS),
-                Definition::Generated(_) => false,
+                Definition::Generated(_) | Definition::Part(_) => false,
                 Definition::Check(_) => among(IN_CHECKS),
             },
         };
@@ -137,8 +143,13 @@ impl Binder<'_> {
                     out.defaults.push((at, self.kept(text, "default value expression")?));
                 }
                 if let Some(g) = &c.generated {
-                    self.definition = Some(Definition::Generated(c.name.clone()));
-                    out.generated.push((at, self.kept(&g.expr, "generated column function")?));
+                    let index = table.indexes.iter().find(|i| g.part && i.parts.iter().any(|p| p.column == c.id));
+                    let (its, clause) = match index {
+                        Some(i) => (Definition::Part(i.name.clone()), "functional index"),
+                        None => (Definition::Generated(c.name.clone()), "generated column function"),
+                    };
+                    self.definition = Some(its);
+                    out.generated.push((at, self.kept(&g.expr, clause)?));
                 }
             }
             for c in &table.checks {

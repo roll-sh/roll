@@ -57,6 +57,9 @@ pub trait Database: Send + Sync + 'static {
     /// Resolves when storage says another node has taken the database over: nothing more can be
     /// committed here.
     fn lost(&self) -> impl Future<Output = ()> + Send;
+
+    /// So many bytes more came from its clients, and went to them.
+    fn traffic(&self, _received: u64, _sent: u64) {}
 }
 
 /// Who a session is for.

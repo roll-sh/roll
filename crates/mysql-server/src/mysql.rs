@@ -13,13 +13,16 @@ use std::io::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// The side of its users that a database's engine asks and tells, by the database's id.
+pub type Directories = Box<dyn Fn(&str) -> Arc<dyn Directory> + Send + Sync>;
+
 /// roll mysql's databases, all from one store.
 pub struct Mysql {
     pub store: Arc<kv_store::Store>,
     /// What the statements of all databases work in, in memory and on disk.
     pub work: Arc<mysql_engine::Work>,
     /// The control plane's side of a database's users.
-    pub directory: Box<dyn Fn(&str) -> Arc<dyn Directory> + Send + Sync>,
+    pub directory: Directories,
 }
 
 /// A loaded database; the control plane's own queries go straight to the engine in it.
@@ -149,6 +152,10 @@ impl Database for Served {
 
     async fn lost(&self) {
         self.0.gone().await
+    }
+
+    fn traffic(&self, received: u64, sent: u64) {
+        self.0.traffic(received, sent)
     }
 }
 
