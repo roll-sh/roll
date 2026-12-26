@@ -15,7 +15,7 @@ SHOW CREATE VIEW mv;
 -- volatile: Create_time Update_time
 SHOW TABLE STATUS;
 SHOW VARIABLES LIKE 'sql_mode';
-SHOW VARIABLES LIKE 'character_set_%';
+SHOW VARIABLES WHERE Variable_name LIKE 'character_set_%' AND Variable_name <> 'character_sets_dir';
 SHOW VARIABLES WHERE Variable_name IN ('lower_case_table_names', 'max_allowed_packet', 'wait_timeout', 'version', 'autocommit');
 SHOW COLLATION LIKE 'utf8mb4_0900%';
 SHOW CHARACTER SET LIKE 'utf8%';

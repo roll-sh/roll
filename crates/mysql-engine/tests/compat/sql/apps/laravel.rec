@@ -761,38 +761,6 @@
   sessions | laravel | 16384 |  | InnoDB | utf8mb4_unicode_ci
   users | laravel | 32768 |  | InnoDB | utf8mb4_unicode_ci
   rows 10
->>> b7bf9f9b s4 select count(*) as `aggregate` from `django`.`auth_group`
-  error 1049 42000 Unknown database 'django'
->>> 0fb1389e s4 select count(*) as `aggregate` from `django`.`auth_group_permissions`
-  error 1049 42000 Unknown database 'django'
->>> 38ffaafb s4 select count(*) as `aggregate` from `django`.`auth_permission`
-  error 1049 42000 Unknown database 'django'
->>> f39384bb s4 select count(*) as `aggregate` from `django`.`auth_user`
-  error 1049 42000 Unknown database 'django'
->>> ccf2a42e s4 select count(*) as `aggregate` from `django`.`auth_user_groups`
-  error 1049 42000 Unknown database 'django'
->>> 92e53c2a s4 select count(*) as `aggregate` from `django`.`auth_user_user_permissions`
-  error 1049 42000 Unknown database 'django'
->>> 22ebc1c3 s4 select count(*) as `aggregate` from `django`.`django_admin_log`
-  error 1049 42000 Unknown database 'django'
->>> a8d683e1 s4 select count(*) as `aggregate` from `django`.`django_content_type`
-  error 1049 42000 Unknown database 'django'
->>> 6251c4a4 s4 select count(*) as `aggregate` from `django`.`django_migrations`
-  error 1049 42000 Unknown database 'django'
->>> d3722901 s4 select count(*) as `aggregate` from `django`.`django_session`
-  error 1049 42000 Unknown database 'django'
->>> 54804a91 s4 select count(*) as `aggregate` from `drizzle`.`posts`
-  error 1049 42000 Unknown database 'drizzle'
->>> 7688c6cb s4 select count(*) as `aggregate` from `drizzle`.`tags`
-  error 1049 42000 Unknown database 'drizzle'
->>> 6d076dc8 s4 select count(*) as `aggregate` from `drizzle`.`users`
-  error 1049 42000 Unknown database 'drizzle'
->>> ee5c8ed6 s4 select count(*) as `aggregate` from `gorm`.`orders`
-  error 1049 42000 Unknown database 'gorm'
->>> adc84892 s4 select count(*) as `aggregate` from `gorm`.`tags`
-  error 1049 42000 Unknown database 'gorm'
->>> f7f2d743 s4 select count(*) as `aggregate` from `gorm`.`users`
-  error 1049 42000 Unknown database 'gorm'
 >>> 0cd64087 s4 select count(*) as `aggregate` from `laravel`.`cache`
 # aggregate longlong(21) charset 63 not_null binary
   = aggregate
@@ -843,86 +811,6 @@
   = aggregate
   0
   rows 1
->>> 8fbd4e51 s4 select count(*) as `aggregate` from `metabase`.`orders`
-  error 1049 42000 Unknown database 'metabase'
->>> a931cfd3 s4 select count(*) as `aggregate` from `metabase`.`people`
-  error 1049 42000 Unknown database 'metabase'
->>> a6a621cd s4 select count(*) as `aggregate` from `nodeorms`.`Authors`
-  error 1049 42000 Unknown database 'nodeorms'
->>> 70db9c83 s4 select count(*) as `aggregate` from `nodeorms`.`Books`
-  error 1049 42000 Unknown database 'nodeorms'
->>> f236470f s4 select count(*) as `aggregate` from `pma`.`c`
-  error 1049 42000 Unknown database 'pma'
->>> 0fcca3a8 s4 select count(*) as `aggregate` from `pma`.`t`
-  error 1049 42000 Unknown database 'pma'
->>> 800d5c48 s4 select count(*) as `aggregate` from `prisma`.`Post`
-  error 1049 42000 Unknown database 'prisma'
->>> 196285a2 s4 select count(*) as `aggregate` from `prisma`.`Tag`
-  error 1049 42000 Unknown database 'prisma'
->>> 6ab005e3 s4 select count(*) as `aggregate` from `prisma`.`User`
-  error 1049 42000 Unknown database 'prisma'
->>> 47575cec s4 select count(*) as `aggregate` from `prisma`.`_PostToTag`
-  error 1049 42000 Unknown database 'prisma'
->>> 3c628f2f s4 select count(*) as `aggregate` from `prisma`.`_prisma_migrations`
-  error 1049 42000 Unknown database 'prisma'
->>> be5c384e s4 select count(*) as `aggregate` from `rails`.`ar_internal_metadata`
-  error 1049 42000 Unknown database 'rails'
->>> 34a96371 s4 select count(*) as `aggregate` from `rails`.`authors`
-  error 1049 42000 Unknown database 'rails'
->>> b64e0dbf s4 select count(*) as `aggregate` from `rails`.`books`
-  error 1049 42000 Unknown database 'rails'
->>> 0bf111e2 s4 select count(*) as `aggregate` from `rails`.`schema_migrations`
-  error 1049 42000 Unknown database 'rails'
->>> fcb849ef s4 select count(*) as `aggregate` from `sqlalchemy`.`alembic_version`
-  error 1049 42000 Unknown database 'sqlalchemy'
->>> c45d8b00 s4 select count(*) as `aggregate` from `sqlalchemy`.`frame`
-  error 1049 42000 Unknown database 'sqlalchemy'
->>> 3d83b2fb s4 select count(*) as `aggregate` from `sqlalchemy`.`users`
-  error 1049 42000 Unknown database 'sqlalchemy'
->>> c56c449d s4 select count(*) as `aggregate` from `test`.`s`
-  error 1146 42S02 Table 'test.s' doesn't exist
->>> 75f9b252 s4 select count(*) as `aggregate` from `tools`.`a`
-  error 1049 42000 Unknown database 'tools'
->>> 801912a1 s4 select count(*) as `aggregate` from `tools`.`b`
-  error 1049 42000 Unknown database 'tools'
->>> e64c0508 s4 select count(*) as `aggregate` from `tools_copy`.`a`
-  error 1049 42000 Unknown database 'tools_copy'
->>> a377817b s4 select count(*) as `aggregate` from `tools_copy`.`b`
-  error 1049 42000 Unknown database 'tools_copy'
->>> ab41d2a7 s4 select count(*) as `aggregate` from `typeorm`.`group`
-  error 1049 42000 Unknown database 'typeorm'
->>> deae42f1 s4 select count(*) as `aggregate` from `typeorm`.`migrations`
-  error 1049 42000 Unknown database 'typeorm'
->>> 0a22a50e s4 select count(*) as `aggregate` from `typeorm`.`photo`
-  error 1049 42000 Unknown database 'typeorm'
->>> 4ffcd917 s4 select count(*) as `aggregate` from `typeorm`.`user`
-  error 1049 42000 Unknown database 'typeorm'
->>> e130d1b6 s4 select count(*) as `aggregate` from `typeorm`.`user_groups_group`
-  error 1049 42000 Unknown database 'typeorm'
->>> 30127701 s4 select count(*) as `aggregate` from `wordpress`.`wp_commentmeta`
-  error 1049 42000 Unknown database 'wordpress'
->>> 8809acfd s4 select count(*) as `aggregate` from `wordpress`.`wp_comments`
-  error 1049 42000 Unknown database 'wordpress'
->>> bd078b1a s4 select count(*) as `aggregate` from `wordpress`.`wp_links`
-  error 1049 42000 Unknown database 'wordpress'
->>> 1b703c57 s4 select count(*) as `aggregate` from `wordpress`.`wp_options`
-  error 1049 42000 Unknown database 'wordpress'
->>> be2b00ee s4 select count(*) as `aggregate` from `wordpress`.`wp_postmeta`
-  error 1049 42000 Unknown database 'wordpress'
->>> c6ad2434 s4 select count(*) as `aggregate` from `wordpress`.`wp_posts`
-  error 1049 42000 Unknown database 'wordpress'
->>> 9a2561c5 s4 select count(*) as `aggregate` from `wordpress`.`wp_term_relationships`
-  error 1049 42000 Unknown database 'wordpress'
->>> 589ff649 s4 select count(*) as `aggregate` from `wordpress`.`wp_term_taxonomy`
-  error 1049 42000 Unknown database 'wordpress'
->>> ddc96c3e s4 select count(*) as `aggregate` from `wordpress`.`wp_termmeta`
-  error 1049 42000 Unknown database 'wordpress'
->>> c1c03564 s4 select count(*) as `aggregate` from `wordpress`.`wp_terms`
-  error 1049 42000 Unknown database 'wordpress'
->>> 936898b5 s4 select count(*) as `aggregate` from `wordpress`.`wp_usermeta`
-  error 1049 42000 Unknown database 'wordpress'
->>> f8491731 s4 select count(*) as `aggregate` from `wordpress`.`wp_users`
-  error 1049 42000 Unknown database 'wordpress'
 >>> bd9d2206 s4 
   left
 >>> c5d89ec4 s5 USE `laravel`

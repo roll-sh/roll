@@ -403,7 +403,6 @@ s14: CHECK TABLE `a`;
 s14: CHECK TABLE `b`;
 s14 leaves;
 s15 leaves;
-s16: show /*!40003 GLOBAL */ variables;
 s16 leaves;
 s17: USE `tools`;
 s17: select DATABASE(), USER() limit 1;

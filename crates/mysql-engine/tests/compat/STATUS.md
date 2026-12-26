@@ -13,14 +13,14 @@ tools (`tools`). Texts longer than 160 characters are replaced, and of reads of 
 | apps/django | 430 |
 | apps/drizzle | 41 |
 | apps/gorm | 81 |
-| apps/laravel | 265 |
+| apps/laravel | 209 |
 | apps/metabase | 82 |
 | apps/nodeorms | 76 |
 | apps/pma | 283 |
 | apps/prisma | 172 |
 | apps/rails | 124 |
 | apps/sqlalchemy | 112 |
-| apps/tools | 355 |
+| apps/tools | 351 |
 | apps/typeorm | 90 |
 | apps/wordpress | 708 |
 | basic/auto_increment | 40 |

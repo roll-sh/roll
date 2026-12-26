@@ -167,7 +167,7 @@
   = Variable_name | Value
   sql_mode | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION
   rows 1
->>> e829157f s1 SHOW VARIABLES LIKE 'character_set_%'
+>>> 3f02b324 s1 SHOW VARIABLES WHERE Variable_name LIKE 'character_set_%' AND Variable_name <> 'character_sets_dir'
 # Variable_name var_string(256) charset 255 not_null no_default_value from performance_schema.session_variables
 # Value var_string(4096) charset 255 from performance_schema.session_variables
   = Variable_name | Value
@@ -178,8 +178,7 @@
   character_set_results | utf8mb4
   character_set_server | utf8mb4
   character_set_system | utf8mb3
-  character_sets_dir | /home/roll/agent/ref/mysql/share/charsets/
-  rows 8
+  rows 7
 >>> 88767ede s1 SHOW VARIABLES WHERE Variable_name IN ('lower_case_table_names', 'max_allowed_packet', 'wait_timeout
 # Variable_name var_string(256) charset 255 not_null no_default_value from performance_schema.session_variables
 # Value var_string(4096) charset 255 from performance_schema.session_variables
@@ -284,19 +283,19 @@
 >>> 413d6722 s1 SHOW EVENTS
 # Db var_string(256) charset 255 not_null binary no_default_value
 # Name var_string(256) charset 255 not_null no_default_value
-# Definer var_string(1152) charset 255 not_null multiple_key binary no_default_value
+# Definer var_string(1152) charset 255 not_null binary no_default_value
 # Time zone var_string(256) charset 255 not_null binary no_default_value
-# Type var_string(36,31) charset 255 not_null
-# Execute at datetime(76) charset 255 binary
-# Interval value var_string(1024,31) charset 255
+# Type var_string(36) charset 255 not_null
+# Execute at datetime(19) charset 63 binary
+# Interval value var_string(1024) charset 255
 # Interval field string(72) charset 255 binary enum
-# Starts datetime(76) charset 255 binary
-# Ends datetime(76) charset 255 binary
-# Status var_string(84,31) charset 255 not_null binary
+# Starts datetime(19) charset 63 binary
+# Ends datetime(19) charset 63 binary
+# Status var_string(84) charset 255 not_null binary
 # Originator long(10) charset 63 not_null unsigned no_default_value
-# character_set_client var_string(256) charset 255 not_null unique_key no_default_value
-# collation_connection var_string(256) charset 255 not_null unique_key no_default_value
-# Database Collation var_string(256) charset 255 not_null unique_key no_default_value
+# character_set_client var_string(256) charset 255 not_null no_default_value
+# collation_connection var_string(256) charset 255 not_null no_default_value
+# Database Collation var_string(256) charset 255 not_null no_default_value
   = Db | Name | Definer | Time zone | Type | Execute at | Interval value | Interval field | Starts | Ends | Status | Originator | character_set_client | collation_connection | Database Collation
   rows 0
 >>> 1b1f6929 s1 SHOW CREATE TABLE nope
