@@ -55,7 +55,7 @@ fn name_of(url: &str) -> Option<String> {
         name.pop();
     }
     let name = name.trim_start_matches(|c: char| !c.is_ascii_lowercase()).to_string();
-    upstreams::name_problem(&name).is_none().then_some(name)
+    upstreams::name_shape(&name).is_none().then_some(name)
 }
 
 /// `POST /v1/mcp/me/connections {service?, url?, name?, return_to?}` → `{upstream, name, personal,
@@ -94,7 +94,8 @@ async fn start(State(g): G, ext: Extensions, body: axum::body::Bytes) -> Result<
         }
         _ => return Err(Error::BadRequest("a connection names a service roll knows (service) or an MCP server's URL (url), one of the two".into())),
     };
-    if let Some(why) = upstreams::name_problem(&name) {
+    // (A new one's name is asked more of where it's made; this may be one they have.)
+    if let Some(why) = upstreams::name_shape(&name) {
         return Err(Error::BadRequest(why));
     }
     let return_to = connect::return_to(fields)?;

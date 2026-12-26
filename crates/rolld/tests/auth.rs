@@ -79,6 +79,8 @@ async fn every_control_plane_route_needs_the_operator_token() {
         ("ROLL_ADMIN_TOKEN", TOKEN.to_string()),
         ("ROLL_DASHBOARD_ORIGIN", DASHBOARD.to_string()),
         ("RUST_LOG", "warn,rolld::auth=debug".to_string()),
+        // Every product, those that aren't released too.
+        ("ROLL_PRODUCTS", "postgres,redis,streams,tasks,storage,nosql,queues,code,apps,search,packages,sqlite,mysql".to_string()),
         ("ROLL_EDGE", "1".to_string()),
         ("ROLL_EDGE_DOMAIN", "roll.test".to_string()),
         ("ROLL_EDGE_SITE_DOMAIN", "rollsite.test".to_string()),
