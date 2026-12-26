@@ -551,6 +551,34 @@ async fn the_node_bounds_what_all_transactions_spill() {
     assert_eq!(store.stats().spilled_bytes, 0);
 }
 
+/// What was undone is no change, on disk or not: nothing is committed, and nothing written for it.
+#[tokio::test]
+async fn a_transaction_that_undid_everything_commits_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_b, store, db) = database(StoreOptions { tx_memory: 20 << 10, spill_dir: Some(dir.path().into()), ..Default::default() }).await;
+    let before = db.version();
+    let tx = begin(&db);
+    let start = tx.savepoint();
+    for i in 0..200 {
+        tx.load(key(i), Some(noise(i, 500))).await.unwrap();
+    }
+    assert!(tx.has_writes() && store.stats().spilled_bytes > 0);
+    tx.rollback_to(start).unwrap();
+    assert!(!tx.has_writes());
+    assert_eq!(all(&tx).await, []);
+    tx.commit().await.unwrap();
+    assert_eq!((db.version(), store.stats().spilled_bytes), (before, 0));
+    // One change after it is one.
+    let tx = begin(&db);
+    let start = tx.savepoint();
+    tx.load(key(1), Some("undone".into())).await.unwrap();
+    tx.rollback_to(start).unwrap();
+    tx.load(key(2), Some("kept".into())).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(db.version(), before + 1);
+    assert_eq!(all(&begin(&db)).await, [(key(2), "kept".into())]);
+}
+
 /// What open transactions keep is counted as they do it, their locks too: together they have what their
 /// database may have. One that finds no room loses its statement and goes on.
 #[tokio::test]

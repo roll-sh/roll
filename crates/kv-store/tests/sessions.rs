@@ -292,8 +292,7 @@ impl Session<'_> {
     /// How the transaction ends, after `last`, its last statement.
     async fn end(mut self, last: Result<()>) {
         let (w, life) = (self.w, self.life.clone());
-        // (What went to disk and was undone since is a commit still, though of nothing.)
-        let reads = self.done.changes.is_empty() && self.rng.gen_bool(0.5) && !self.tx.has_writes();
+        let reads = self.done.changes.is_empty() && self.rng.gen_bool(0.5);
         let ended = match last {
             Err(e @ (Error::Deadlock | Error::Gone(_))) => Err(e),
             Err(Error::LockWaitTimeout | Error::NoMemory(_) | Error::TooManyLocks) => self.tx.rollback().await,
