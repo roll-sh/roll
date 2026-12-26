@@ -136,36 +136,30 @@ an owner or a database.
 ## What a statement costs
 
 `cargo run --release -p mysql-server --example bench`, on a shared 4 vCPU cloud machine with the client in the same
-process and object storage in memory (26 December 2026). The machine is noisy: a ping alone was 70 µs in one run and
-240 µs in another, so compare within a run, not between them.
+process and object storage in memory (26 December 2026). The machine is noisy: the same point read had a median of 207 µs
+in one run and 450 µs in the next, so compare within a run, not between them.
 
 | Medians of one run | Through the socket | In the engine alone |
 | --- | --- | --- |
-| `COM_PING` | 70 µs | |
-| `SELECT 1 + 1` | 113 µs | 15 µs |
-| a row by its primary key, of 100,000 | 188 µs (3,400/s) | 38 µs, 3 of them the parser |
-| the same prepared | 193 µs | 39 µs: it is parsed and planned again each time |
-| an insert, one connection | 52 ms (20/s) | |
-| inserts, 64 connections | 52 ms (1,100/s) | |
-| an insert, the log without its gap | 0.5 ms | 0.2 ms |
+| `COM_PING` | 73 µs | |
+| `SELECT 1 + 1` | 162 µs | 13 µs |
+| a row by its primary key, of 100,000 | 207 µs (3,200/s) | 33 µs, 3 of them the parser |
+| the same prepared | 267 µs | 40 µs: it is parsed and planned again each time |
+| the same, 16 connections or sessions at once | 1.3 to 2.2 ms (5,600 to 8,900/s) | 46 µs (51,000/s) |
+| an insert, one connection, the first 60 | 0.5 ms | 0.2 ms |
+| inserts, 64 connections, 60 each | 5 ms (10,400/s) | |
 
 A point read's time goes mostly to the network: the server makes one read and one write per statement. Timed inside the
 server in a slower run (430 to 590 µs a read), the statement took 65 to 70 µs, more than alone because the task has just
-been woken, and the write of its answer 80 to 90 µs; the rest was the kernel and the client. An insert's time is the
-log's: at most one upload every 50 ms, which all connections of the node share. Real object storage adds its own time to
-write an object, which isn't in these numbers.
+been woken, and the write of its answer 80 to 90 µs; the rest was the kernel and the client. With 16 connections the
+clients take part of the same four processors.
 
-### Why a prepared statement is planned each time
+An insert's time is the log's: a node that was quiet has uploads to spare, which these few used. Afterwards there is
+one upload every 50 ms on average, which all connections of the node share: 52 ms for an insert, measured before the
+log could save uploads up. Real object storage adds its own time to write an object, which isn't in these numbers.
 
-It is parsed, bound and planned again with every run's values, which are constants to the planner. Of a prepared
-read by primary key about 36% of the engine's 38 µs is running it, 26% binding and planning, 12% parsing (a sampling
-profile of a release build, 465 samples, so roughly). Keeping the plan would save a third of the engine's time at most,
-and about 7% of the 190 µs a client waits.
-
-A kept plan has to be right for other values too, and a constant means something in many places here: a date in a
-string, `LIKE`, a list of `IN`, `LIMIT`, a JSON path. Each would be a way to a wrong answer. It would also be memory
-that a sleeping session keeps, or loses. So it isn't done. What would reopen it: real statements whose planning alone
-takes milliseconds, once the planner itself has nothing slow left in it.
+Counting memory, the lease and the account's part of the node costs a point read nothing that shows here: 38 µs in the
+engine before, 33 to 38 after.
 
 ## Tests
 
