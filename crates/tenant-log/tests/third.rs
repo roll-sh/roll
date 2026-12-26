@@ -54,3 +54,54 @@ async fn somebody_pays_for_what_a_restored_database_keeps() {
     let (own, all) = log.stored_bytes("kv/restored").await.unwrap();
     assert!(own >= 1 << 20, "a megabyte is stored for the only one left ({all} bytes in all), and {own} are counted");
 }
+
+/// A pass wrote the book and died before it deleted. The segments it meant are of a block whose index
+/// stays, for another tenant's frame. They are found again, and are never gone: the index was read before,
+/// so nobody takes them for read. And every pass asks for the next one a millisecond later.
+#[tokio::test]
+async fn what_a_dead_pass_left_of_a_block_that_stays_goes_with_a_later_one() {
+    let b = Bucket::new(3, Faults::default());
+    let log = Log::start("n", b.objects(), LogConfig { quarantine: Duration::ZERO, ..quick() }).await.unwrap();
+    for id in ["kv/a", "kv/busy"] {
+        log.create(id, state(0, &[]), Duration::ZERO).await.unwrap();
+    }
+    let (a, busy) = (log.open("kv/a").await.unwrap().tenant, log.open("kv/busy").await.unwrap().tenant);
+    for s in ["a", "b", "c", "d"] {
+        say(&a, s).await;
+    }
+    for i in 0..300 {
+        say(&busy, &i.to_string()).await;
+    }
+    // `a` stays in the log with "d" in the first block. `busy` needs nothing of that block any more.
+    let last = a.append(&[b"e"]).unwrap();
+    a.advance(state(1, &[])).await.unwrap();
+    a.durable(last).await.unwrap();
+    busy.advance(state(300, &[])).await.unwrap();
+    log.flush().await.unwrap();
+    while b.objects().list("dblog/idx/").await.unwrap().is_empty() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let mut before = Vec::new();
+    for (k, _) in b.objects().list("dblog/seg/").await.unwrap() {
+        before.push((k.clone(), b.objects().get(&k).await.unwrap().unwrap()));
+    }
+    let after = loop {
+        let c = log.collect_garbage().await.unwrap();
+        if c.gone > 0 {
+            break b.objects().list("dblog/seg/").await.unwrap().into_iter().map(|o| o.0).collect::<Vec<_>>();
+        }
+    };
+    let left: Vec<_> = before.into_iter().filter(|(k, _)| !after.contains(k)).collect();
+    assert!(left.len() > 100 && b.objects().list("dblog/idx/").await.unwrap().len() == 1, "{} went", left.len());
+    // As if that pass had died just before it deleted them.
+    for (k, raw) in &left {
+        b.objects().put(k, raw.clone()).await.unwrap();
+    }
+    let mut last = None;
+    for _ in 0..10 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        last = Some(log.collect_garbage().await.unwrap());
+    }
+    let there = b.objects().list("dblog/seg/").await.unwrap().into_iter().filter(|(k, _)| left.iter().any(|l| l.0 == *k)).count();
+    assert_eq!(there, 0, "of {} still there after ten passes; the last said {last:?}", left.len());
+}
