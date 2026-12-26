@@ -23,7 +23,8 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates iptables git xz-utils pigz \
  && rm -rf /var/lib/apt/lists/* \
  && groupadd --system docker
-COPY --from=docker /usr/local/bin/containerd /usr/local/bin/containerd-shim-runc-v2 /usr/local/bin/ctr \
+# No containerd of its own: dockerd has it built in, and this image left the file out.
+COPY --from=docker /usr/local/bin/containerd-shim-runc-v2 /usr/local/bin/ctr \
      /usr/local/bin/docker /usr/local/bin/docker-init /usr/local/bin/docker-proxy /usr/local/bin/dockerd \
      /usr/local/bin/runc /usr/local/bin/
 COPY --from=docker /usr/local/libexec/docker/cli-plugins /usr/local/libexec/docker/cli-plugins

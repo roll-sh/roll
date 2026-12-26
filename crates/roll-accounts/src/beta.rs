@@ -155,7 +155,7 @@ impl Accounts {
 
     fn mail_let_in(&self, to: &str) {
         let url = format!("{}/signin", self.config.web_url);
-        let lead = "Your place in the beta is ready. Sign in and your account is made.";
+        let lead = "Your place in the beta is ready. Sign in and your account is made. Setting it up with an AI agent? Ask it again.";
         let foot = format!("Sign in with {to}: by a link we mail you, or with Google or GitHub if they know that address. Your place is kept for you.");
         let html = mail::page(&mail::Page { web: &self.config.web_url, heading: "You're in", lead, button: Some(("Sign in to roll", &url)), code: None, foot: &foot });
         self.send_later(Mail { to: to.into(), subject: "You're in: welcome to roll".into(), text: format!("You're in.\n\n{lead}\n\n{url}\n\n{foot}\n"), html: Some(html) }, "beta: let in");
