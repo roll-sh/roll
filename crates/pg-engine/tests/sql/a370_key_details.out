@@ -1,0 +1,462 @@
+> create extension citext
+-- CREATE EXTENSION
+
+> create extension btree_gist
+-- CREATE EXTENSION
+
+> create type en as enum ('a','b')
+-- CREATE TYPE
+
+> create domain di as int
+-- CREATE DOMAIN
+
+> create schema h
+-- CREATE SCHEMA
+
+> create function h.f(int) returns int language sql immutable as 'select $1 % 3'
+-- CREATE FUNCTION
+
+> create type ct as (a int, b text)
+-- CREATE TYPE
+
+> create type rt as range (subtype = float8)
+-- CREATE TYPE
+
+> create function dup(t text, v text) returns text language plpgsql as $$ declare d text; begin execute format('create temp table z (k %s, n int, primary key (k))', t); execute format('insert into z values (%s, 1)', v); begin execute format('insert into z values (%s, 2)', v); exception when others then get stacked diagnostics d = pg_exception_detail; end; drop table z; return d; exception when others then return sqlerrm; end $$
+-- CREATE FUNCTION
+
+> select t, dup(t, v) from (values ('regclass', '''pg_class''::regclass'), ('regtype', '''int''::regtype'), ('regproc', '''now''::regproc'), ('regrole', '''postgres''::regrole'), ('oid', '5'), ('cidr', '''1.2.3.4/32'''), ('cidr', '''10.0.0.0/8'''), ('inet', '''1.2.3.4'''), ('int2vector', '''1 2'''), ('oidvector', '''1 2'''), ('int[]', '''{1,2}'''), ('en', '''a'''), ('en[]', '''{a,b}'''), ('varchar(5)', '''ab'''), ('char(5)', '''ab'''), ('citext', '''Ab'''), ('ct', '''(1,x)'''), ('int4range', '''[1,3]'''), ('rt', '''[1,2.5)'''), ('int4multirange', '''{[1,3]}'''), ('di', '4'), ('timestamptz', '''2020-01-01 00:00+00'''), ('bool', 'true'), ('"char"', '''x'''), ('name', '''nn'''), ('bytea', '''\x0102'''), ('jsonb', '''{"a":1}'''), ('float4', '1.1'), ('money', '1'), ('bit(3)', '''101'''), ('xid8', '''5'''), ('uuid', '''00000000-0000-0000-0000-000000000001'''), ('interval', '''1 day''')) v(t, v)
+t:text | dup:text
+"char" | Key (k)=(x) already exists.
+bit(3) | Key (k)=(101) already exists.
+bool | Key (k)=(t) already exists.
+bytea | Key (k)=(\x0102) already exists.
+char(5) | Key (k)=(ab   ) already exists.
+cidr | Key (k)=(1.2.3.4) already exists.
+cidr | Key (k)=(10.0.0.0/8) already exists.
+citext | Key (k)=(Ab) already exists.
+ct | Key (k)=((1,x)) already exists.
+di | Key (k)=(4) already exists.
+en | Key (k)=(a) already exists.
+en[] | Key (k)=({a,b}) already exists.
+float4 | Key (k)=(1.1) already exists.
+inet | Key (k)=(1.2.3.4) already exists.
+int2vector | Key (k)=([0:1]={1,2}) already exists.
+int4multirange | Key (k)=({[1,4)}) already exists.
+int4range | Key (k)=([1,4)) already exists.
+int[] | Key (k)=({1,2}) already exists.
+interval | Key (k)=(1 day) already exists.
+jsonb | Key (k)=({"a": 1}) already exists.
+money | Key (k)=($1.00) already exists.
+name | Key (k)=(nn) already exists.
+oid | Key (k)=(5) already exists.
+oidvector | Key (k)=(1 2) already exists.
+regclass | Key (k)=(1259) already exists.
+regproc | Key (k)=(1299) already exists.
+regrole | Key (k)=(10) already exists.
+regtype | Key (k)=(23) already exists.
+rt | Key (k)=([1,2.5)) already exists.
+timestamptz | Key (k)=(2020-01-01 00:00:00+00) already exists.
+uuid | Key (k)=(00000000-0000-0000-0000-000000000001) already exists.
+varchar(5) | Key (k)=(ab) already exists.
+xid8 | Key (k)=(5) already exists.
+-- SELECT 33
+
+> create table ex (k int, r int4range, o oid, exclude using gist (k with =, r with &&))
+-- CREATE TABLE
+
+> insert into ex values (1, '[1,3)', 1)
+-- INSERT 0 1
+
+> insert into ex values (1, '[2,5)', 2)
+ERROR 23P01: conflicting key value violates exclusion constraint "ex_k_r_excl"
+DETAIL: Key (k, r)=(1, [2,5)) conflicts with existing key (k, r)=(1, [1,3)).
+OBJECTS: schema=public table=ex constraint=ex_k_r_excl
+
+> create table ex2 (k int, exclude using btree (h.f(k) with =))
+-- CREATE TABLE
+
+> insert into ex2 values (1)
+-- INSERT 0 1
+
+> insert into ex2 values (4)
+ERROR 23P01: conflicting key value violates exclusion constraint "ex2_f_excl"
+DETAIL: Key (h.f(k))=(1) conflicts with existing key (h.f(k))=(1).
+OBJECTS: schema=public table=ex2 constraint=ex2_f_excl
+
+> create table ex3 (c cidr, exclude using gist (c inet_ops with &&))
+-- CREATE TABLE
+
+> insert into ex3 values ('1.2.3.4/32'), ('1.2.3.0/24')
+ERROR 23P01: conflicting key value violates exclusion constraint "ex3_c_excl"
+DETAIL: Key (c)=(1.2.3.0/24) conflicts with existing key (c)=(1.2.3.4).
+OBJECTS: schema=public table=ex3 constraint=ex3_c_excl
+
+> create table u (k int, o regclass)
+-- CREATE TABLE
+
+> create unique index u1 on u (h.f(k), o)
+-- CREATE INDEX
+
+> insert into u values (1, 'pg_class')
+-- INSERT 0 1
+
+> insert into u values (4, 'pg_class')
+ERROR 23505: duplicate key value violates unique constraint "u1"
+DETAIL: Key (h.f(k), o)=(1, 1259) already exists.
+OBJECTS: schema=public table=u constraint=u1
+
+> create unique index u2 on u ((k + 1)) where k > 0
+-- CREATE INDEX
+
+> insert into u values (1, 'pg_type')
+ERROR 23505: duplicate key value violates unique constraint "u2"
+DETAIL: Key ((k + 1))=(2) already exists.
+OBJECTS: schema=public table=u constraint=u2
+
+> insert into u values (2, null), (2, null)
+ERROR 23505: duplicate key value violates unique constraint "u2"
+DETAIL: Key ((k + 1))=(3) already exists.
+OBJECTS: schema=public table=u constraint=u2
+
+> create table fk1 (k regclass primary key)
+-- CREATE TABLE
+
+> create table fk2 (k regclass references fk1, c cidr)
+-- CREATE TABLE
+
+> insert into fk2 values ('pg_class')
+ERROR 23503: insert or update on table "fk2" violates foreign key constraint "fk2_k_fkey"
+DETAIL: Key (k)=(pg_class) is not present in table "fk1".
+OBJECTS: schema=public table=fk2 constraint=fk2_k_fkey
+
+> insert into fk1 values ('pg_type')
+-- INSERT 0 1
+
+> insert into fk2 values ('pg_type')
+-- INSERT 0 1
+
+> delete from fk1
+ERROR 23503: update or delete on table "fk1" violates foreign key constraint "fk2_k_fkey" on table "fk2"
+DETAIL: Key (k)=(pg_type) is still referenced from table "fk2".
+OBJECTS: schema=public table=fk2 constraint=fk2_k_fkey
+
+> create table rx (k int)
+-- CREATE TABLE
+
+> insert into rx values (1), (4)
+-- INSERT 0 2
+
+> create unique index on rx (h.f(k))
+ERROR 23505: could not create unique index "rx_f_idx"
+DETAIL: Key (h.f(k))=(1) is duplicated.
+OBJECTS: schema=public table=rx constraint=rx_f_idx
+
+> alter table rx add exclude using btree (h.f(k) with =)
+ERROR 23P01: could not create exclusion constraint "rx_f_excl"
+DETAIL: Key (h.f(k))=(1) conflicts with key (h.f(k))=(1).
+OBJECTS: schema=public table=rx constraint=rx_f_excl
+
+> set search_path = h
+-- SET
+
+> insert into public.u values (4, 'pg_class')
+ERROR 23505: duplicate key value violates unique constraint "u1"
+DETAIL: Key (f(k), o)=(1, 1259) already exists.
+OBJECTS: schema=public table=u constraint=u1
+
+> alter table public.rx add exclude using btree (f(k) with =)
+ERROR 23P01: could not create exclusion constraint "rx_f_excl"
+DETAIL: Key (h.f(k))=(1) conflicts with key (h.f(k))=(1).
+OBJECTS: schema=public table=rx constraint=rx_f_excl
+
+> create unique index on public.rx (f(k))
+ERROR 23505: could not create unique index "rx_f_idx"
+DETAIL: Key (h.f(k))=(1) is duplicated.
+OBJECTS: schema=public table=rx constraint=rx_f_idx
+
+> reindex table public.u
+-- REINDEX
+
+> reset search_path
+-- RESET
+
+> create table pt (k regclass, c cidr) partition by list (k)
+-- CREATE TABLE
+
+> insert into pt values ('pg_class', '1.2.3.4')
+ERROR 23514: no partition of relation "pt" found for row
+DETAIL: Partition key of the failing row contains (k) = (pg_class).
+OBJECTS: schema=public table=pt
+
+> create table pt1 partition of pt for values in ('pg_type')
+-- CREATE TABLE
+
+> insert into pt1 values ('pg_class', '1.2.3.4')
+ERROR 23514: new row for relation "pt1" violates partition constraint
+DETAIL: Failing row contains (pg_class, 1.2.3.4/32).
+OBJECTS: schema=public table=pt1
+
+> alter table u add check (o::text <> 'pg_proc')
+-- ALTER TABLE
+
+> insert into u values (77, 'pg_proc')
+ERROR 23514: new row for relation "u" violates check constraint "u_o_check"
+DETAIL: Failing row contains (77, pg_proc).
+OBJECTS: schema=public table=u constraint=u_o_check
+
+> create unique index cu on u (k) include (o)
+-- CREATE INDEX
+
+> insert into u values (77, 'pg_type'), (77, 'pg_type')
+ERROR 23505: duplicate key value violates unique constraint "u1"
+DETAIL: Key (h.f(k), o)=(2, 1247) already exists.
+OBJECTS: schema=public table=u constraint=u1
+
+> insert into u values (78, 'pg_am') on conflict (k) do update set k = 1
+-- INSERT 0 1
+
+> insert into u values (77, 'pg_amop')
+-- INSERT 0 1
+
+> insert into u values (77, 'pg_amproc')
+ERROR 23505: duplicate key value violates unique constraint "u2"
+DETAIL: Key ((k + 1))=(78) already exists.
+OBJECTS: schema=public table=u constraint=u2
+
+> create role a370_ow
+-- CREATE ROLE
+
+> create role a370_ot
+-- CREATE ROLE
+
+> grant all on schema public to a370_ow
+-- GRANT
+
+> create table q ("A b" int, "c""d" text)
+-- CREATE TABLE
+
+> insert into q values (1,'x'),(1,'x')
+-- INSERT 0 2
+
+> create unique index on q ("A b", "c""d")
+ERROR 23505: could not create unique index "q_A b_c"d_idx"
+DETAIL: Key ("A b", "c""d")=(1, x) is duplicated.
+OBJECTS: schema=public table=q constraint=q_A b_c"d_idx
+
+> create unique index on q (("A b"+1), lower("c""d"))
+ERROR 23505: could not create unique index "q_expr_lower_idx"
+DETAIL: Key (("A b" + 1), lower("c""d"))=(2, x) is duplicated.
+OBJECTS: schema=public table=q constraint=q_expr_lower_idx
+
+> alter table q add exclude using btree ("A b" with =)
+ERROR 23P01: could not create exclusion constraint "q_A b_excl"
+DETAIL: Key ("A b")=(1) conflicts with key ("A b")=(1).
+OBJECTS: schema=public table=q constraint=q_A b_excl
+
+> set role a370_ow
+-- SET
+
+> create table f (k int, o regclass)
+-- CREATE TABLE
+
+> insert into f values (1,'pg_class'),(1,'pg_class')
+-- INSERT 0 2
+
+> create unique index on f (k,o)
+ERROR 23505: could not create unique index "f_k_o_idx"
+DETAIL: Key (k, o)=(1, 1259) is duplicated.
+OBJECTS: schema=public table=f constraint=f_k_o_idx
+
+> alter table f enable row level security
+-- ALTER TABLE
+
+> create unique index on f (k,o)
+ERROR 23505: could not create unique index "f_k_o_idx"
+DETAIL: Key (k, o)=(1, 1259) is duplicated.
+OBJECTS: schema=public table=f constraint=f_k_o_idx
+
+> alter table f force row level security
+-- ALTER TABLE
+
+> create unique index on f (k,o)
+ERROR 23505: could not create unique index "f_k_o_idx"
+DETAIL: Duplicate keys exist.
+OBJECTS: schema=public table=f constraint=f_k_o_idx
+
+> alter table f add exclude using btree (k with =)
+ERROR 23P01: could not create exclusion constraint "f_k_excl"
+DETAIL: Key conflicts exist.
+OBJECTS: schema=public table=f constraint=f_k_excl
+
+> reset role
+-- RESET
+
+> create unique index on f (k,o)
+ERROR 23505: could not create unique index "f_k_o_idx"
+DETAIL: Duplicate keys exist.
+OBJECTS: schema=public table=f constraint=f_k_o_idx
+
+> alter table f add exclude using btree (k with =)
+ERROR 23P01: could not create exclusion constraint "f_k_excl"
+DETAIL: Key conflicts exist.
+OBJECTS: schema=public table=f constraint=f_k_excl
+
+> alter table f no force row level security
+-- ALTER TABLE
+
+> create unique index on f (k,o)
+ERROR 23505: could not create unique index "f_k_o_idx"
+DETAIL: Key (k, o)=(1, 1259) is duplicated.
+OBJECTS: schema=public table=f constraint=f_k_o_idx
+
+> alter table f disable row level security
+-- ALTER TABLE
+
+> grant insert, maintain on f to a370_ot
+-- GRANT
+
+> delete from f
+-- DELETE 2
+
+> create unique index fu on f (k)
+-- CREATE INDEX
+
+> insert into f values (1,'pg_class')
+-- INSERT 0 1
+
+> set role a370_ot
+-- SET
+
+> insert into f values (1,'pg_class')
+ERROR 23505: duplicate key value violates unique constraint "fu"
+OBJECTS: schema=public table=f constraint=fu
+
+> insert into f values (1,'pg_class') returning 1
+ERROR 23505: duplicate key value violates unique constraint "fu"
+OBJECTS: schema=public table=f constraint=fu
+
+> reset role
+-- RESET
+
+> grant select (k) on f to a370_ot
+-- GRANT
+
+> set role a370_ot
+-- SET
+
+> insert into f values (1,'pg_class')
+ERROR 23505: duplicate key value violates unique constraint "fu"
+DETAIL: Key (k)=(1) already exists.
+OBJECTS: schema=public table=f constraint=fu
+
+> reset role
+-- RESET
+
+> create table g (k int, o int, c cidr)
+-- CREATE TABLE
+
+> create unique index on g (c cidr_ops)
+-- CREATE INDEX
+
+> create unique index gc on g (c inet_ops)
+-- CREATE INDEX
+
+> insert into g values (3,1,'1.2.3.4'),(4,1,'1.2.3.4')
+ERROR 23505: duplicate key value violates unique constraint "g_c_idx"
+DETAIL: Key (c)=(1.2.3.4) already exists.
+OBJECTS: schema=public table=g constraint=g_c_idx
+
+> create type e9 as enum ('a')
+-- CREATE TYPE
+
+> create type ct9 as (c cidr, r regclass)
+-- CREATE TYPE
+
+> create table j (a ct9, b regclass[], d e9, r ct9[])
+-- CREATE TABLE
+
+> insert into j values ('(1.2.3.4,pg_class)', '{pg_class}', 'a', '{"(1.2.3.4,pg_class)"}')
+-- INSERT 0 1
+
+> insert into j select * from j
+-- INSERT 0 1
+
+> create unique index on j (a,b,d,r)
+ERROR 23505: could not create unique index "j_a_b_d_r_idx"
+DETAIL: Key (a, b, d, r)=((1.2.3.4/32,pg_class), {pg_class}, a, {"(1.2.3.4/32,pg_class)"}) is duplicated.
+OBJECTS: schema=public table=j constraint=j_a_b_d_r_idx
+
+> create domain dc as cidr
+-- CREATE DOMAIN
+
+> create domain dr as regclass
+-- CREATE DOMAIN
+
+> create table dd (a dc, b dr, unique (a, b))
+-- CREATE TABLE
+
+> insert into dd values ('1.2.3.4', 'pg_class'), ('1.2.3.4', 'pg_class')
+ERROR 23505: duplicate key value violates unique constraint "dd_a_b_key"
+DETAIL: Key (a, b)=(1.2.3.4, 1259) already exists.
+OBJECTS: schema=public table=dd constraint=dd_a_b_key
+
+> create table xr (k int, r regclass, exclude using btree (k with =, r with =))
+-- CREATE TABLE
+
+> grant insert on xr to a370_ot
+-- GRANT
+
+> insert into xr values (1, 'pg_class')
+-- INSERT 0 1
+
+> insert into xr values (1, 'pg_class')
+ERROR 23P01: conflicting key value violates exclusion constraint "xr_k_r_excl"
+DETAIL: Key (k, r)=(1, 1259) conflicts with existing key (k, r)=(1, 1259).
+OBJECTS: schema=public table=xr constraint=xr_k_r_excl
+
+> set role a370_ot
+-- SET
+
+> insert into xr values (1, 'pg_class')
+ERROR 23P01: conflicting key value violates exclusion constraint "xr_k_r_excl"
+DETAIL: Key conflicts with existing key.
+OBJECTS: schema=public table=xr constraint=xr_k_r_excl
+
+> reset role
+-- RESET
+
+> grant select (k) on xr to a370_ot
+-- GRANT
+
+> set role a370_ot
+-- SET
+
+> insert into xr values (1, 'pg_class')
+ERROR 23P01: conflicting key value violates exclusion constraint "xr_k_r_excl"
+DETAIL: Key conflicts with existing key.
+OBJECTS: schema=public table=xr constraint=xr_k_r_excl
+
+> reset role
+-- RESET
+
+> grant select (r) on xr to a370_ot
+-- GRANT
+
+> set role a370_ot
+-- SET
+
+> insert into xr values (1, 'pg_class')
+ERROR 23P01: conflicting key value violates exclusion constraint "xr_k_r_excl"
+DETAIL: Key (k, r)=(1, 1259) conflicts with existing key (k, r)=(1, 1259).
+OBJECTS: schema=public table=xr constraint=xr_k_r_excl
+
+> reset role
+-- RESET
+
+> drop owned by a370_ow, a370_ot cascade
+-- DROP OWNED
+
+> drop role a370_ow, a370_ot
+-- DROP ROLE
+
