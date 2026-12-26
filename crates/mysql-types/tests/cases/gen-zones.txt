@@ -1,1200 +1,1200 @@
-convert_tz('1969-12-31 23:59:59', 'Africa/Casablanca', '+05:30')
-convert_tz('1969-12-31 23:59:59', 'Africa/Casablanca', 'America/New_York')
-convert_tz('1969-12-31 23:59:59', 'America/New_York', '+05:30')
-convert_tz('1969-12-31 23:59:59', 'America/New_York', 'America/New_York')
-convert_tz('1969-12-31 23:59:59', 'America/New_York', 'UTC')
-convert_tz('1969-12-31 23:59:59', 'America/Sao_Paulo', '+05:30')
-convert_tz('1969-12-31 23:59:59', 'America/Sao_Paulo', 'America/New_York')
-convert_tz('1969-12-31 23:59:59', 'America/Sao_Paulo', 'UTC')
-convert_tz('1969-12-31 23:59:59', 'America/St_Johns', 'America/New_York')
-convert_tz('1969-12-31 23:59:59', 'America/St_Johns', 'UTC')
-convert_tz('1969-12-31 23:59:59', 'Asia/Kolkata', '+05:30')
-convert_tz('1969-12-31 23:59:59', 'Asia/Kolkata', 'America/New_York')
-convert_tz('1969-12-31 23:59:59', 'Asia/Kolkata', 'UTC')
-convert_tz('1969-12-31 23:59:59', 'Asia/Tehran', '+05:30')
-convert_tz('1969-12-31 23:59:59', 'Asia/Tehran', 'UTC')
-convert_tz('1969-12-31 23:59:59', 'Asia/Tokyo', '+05:30')
-convert_tz('1969-12-31 23:59:59', 'Asia/Tokyo', 'UTC')
-convert_tz('1969-12-31 23:59:59', 'Australia/Lord_Howe', 'America/New_York')
-convert_tz('1969-12-31 23:59:59', 'Australia/Lord_Howe', 'UTC')
-convert_tz('1969-12-31 23:59:59', 'Europe/Budapest', '+05:30')
-convert_tz('1969-12-31 23:59:59', 'Europe/Budapest', 'America/New_York')
-convert_tz('1969-12-31 23:59:59', 'Europe/London', '+05:30')
-convert_tz('1969-12-31 23:59:59', 'Europe/London', 'America/New_York')
-convert_tz('1969-12-31 23:59:59', 'Pacific/Apia', '+05:30')
-convert_tz('1969-12-31 23:59:59', 'Pacific/Apia', 'America/New_York')
-convert_tz('1969-12-31 23:59:59', 'Pacific/Apia', 'UTC')
-convert_tz('1969-12-31 23:59:59', 'UTC', '+05:30')
-convert_tz('1969-12-31 23:59:59', 'UTC', 'America/New_York')
-convert_tz('1969-12-31 23:59:59', 'UTC', 'UTC')
-convert_tz('1970-01-01 00:00:00', 'Africa/Casablanca', 'America/New_York')
-convert_tz('1970-01-01 00:00:00', 'Africa/Casablanca', 'UTC')
-convert_tz('1970-01-01 00:00:00', 'America/New_York', '+05:30')
-convert_tz('1970-01-01 00:00:00', 'America/New_York', 'America/New_York')
-convert_tz('1970-01-01 00:00:00', 'America/New_York', 'UTC')
-convert_tz('1970-01-01 00:00:00', 'America/Sao_Paulo', '+05:30')
-convert_tz('1970-01-01 00:00:00', 'America/Sao_Paulo', 'America/New_York')
-convert_tz('1970-01-01 00:00:00', 'America/Sao_Paulo', 'UTC')
-convert_tz('1970-01-01 00:00:00', 'America/St_Johns', '+05:30')
-convert_tz('1970-01-01 00:00:00', 'America/St_Johns', 'America/New_York')
-convert_tz('1970-01-01 00:00:00', 'America/St_Johns', 'UTC')
-convert_tz('1970-01-01 00:00:00', 'Asia/Kolkata', '+05:30')
-convert_tz('1970-01-01 00:00:00', 'Asia/Kolkata', 'America/New_York')
-convert_tz('1970-01-01 00:00:00', 'Asia/Kolkata', 'UTC')
-convert_tz('1970-01-01 00:00:00', 'Asia/Tehran', '+05:30')
-convert_tz('1970-01-01 00:00:00', 'Asia/Tehran', 'America/New_York')
-convert_tz('1970-01-01 00:00:00', 'Asia/Tehran', 'UTC')
-convert_tz('1970-01-01 00:00:00', 'Asia/Tokyo', '+05:30')
-convert_tz('1970-01-01 00:00:00', 'Asia/Tokyo', 'America/New_York')
-convert_tz('1970-01-01 00:00:00', 'Australia/Lord_Howe', '+05:30')
-convert_tz('1970-01-01 00:00:00', 'Australia/Lord_Howe', 'America/New_York')
-convert_tz('1970-01-01 00:00:00', 'Australia/Lord_Howe', 'UTC')
-convert_tz('1970-01-01 00:00:00', 'Europe/Budapest', '+05:30')
-convert_tz('1970-01-01 00:00:00', 'Europe/Budapest', 'America/New_York')
-convert_tz('1970-01-01 00:00:00', 'Europe/London', '+05:30')
-convert_tz('1970-01-01 00:00:00', 'Europe/London', 'America/New_York')
-convert_tz('1970-01-01 00:00:00', 'Europe/London', 'UTC')
-convert_tz('1970-01-01 00:00:00', 'Pacific/Apia', '+05:30')
-convert_tz('1970-01-01 00:00:00', 'Pacific/Apia', 'America/New_York')
-convert_tz('1970-01-01 00:00:00', 'Pacific/Apia', 'UTC')
-convert_tz('1970-01-01 00:00:00', 'UTC', '+05:30')
-convert_tz('1970-01-01 00:00:00', 'UTC', 'America/New_York')
-convert_tz('1970-01-01 00:00:00', 'UTC', 'UTC')
-convert_tz('1985-06-15 08:00:00', 'Africa/Casablanca', '+05:30')
-convert_tz('1985-06-15 08:00:00', 'Africa/Casablanca', 'America/New_York')
-convert_tz('1985-06-15 08:00:00', 'Africa/Casablanca', 'UTC')
-convert_tz('1985-06-15 08:00:00', 'America/New_York', '+05:30')
-convert_tz('1985-06-15 08:00:00', 'America/New_York', 'UTC')
-convert_tz('1985-06-15 08:00:00', 'America/Sao_Paulo', '+05:30')
-convert_tz('1985-06-15 08:00:00', 'America/Sao_Paulo', 'America/New_York')
-convert_tz('1985-06-15 08:00:00', 'America/Sao_Paulo', 'UTC')
-convert_tz('1985-06-15 08:00:00', 'America/St_Johns', '+05:30')
-convert_tz('1985-06-15 08:00:00', 'America/St_Johns', 'America/New_York')
-convert_tz('1985-06-15 08:00:00', 'America/St_Johns', 'UTC')
-convert_tz('1985-06-15 08:00:00', 'Asia/Kolkata', '+05:30')
-convert_tz('1985-06-15 08:00:00', 'Asia/Kolkata', 'America/New_York')
-convert_tz('1985-06-15 08:00:00', 'Asia/Tehran', '+05:30')
-convert_tz('1985-06-15 08:00:00', 'Asia/Tehran', 'America/New_York')
-convert_tz('1985-06-15 08:00:00', 'Asia/Tehran', 'UTC')
-convert_tz('1985-06-15 08:00:00', 'Asia/Tokyo', '+05:30')
-convert_tz('1985-06-15 08:00:00', 'Asia/Tokyo', 'America/New_York')
-convert_tz('1985-06-15 08:00:00', 'Asia/Tokyo', 'UTC')
-convert_tz('1985-06-15 08:00:00', 'Australia/Lord_Howe', '+05:30')
-convert_tz('1985-06-15 08:00:00', 'Australia/Lord_Howe', 'America/New_York')
-convert_tz('1985-06-15 08:00:00', 'Australia/Lord_Howe', 'UTC')
-convert_tz('1985-06-15 08:00:00', 'Europe/Budapest', '+05:30')
-convert_tz('1985-06-15 08:00:00', 'Europe/Budapest', 'America/New_York')
-convert_tz('1985-06-15 08:00:00', 'Europe/London', '+05:30')
-convert_tz('1985-06-15 08:00:00', 'Europe/London', 'America/New_York')
-convert_tz('1985-06-15 08:00:00', 'Europe/London', 'UTC')
-convert_tz('1985-06-15 08:00:00', 'Pacific/Apia', 'America/New_York')
-convert_tz('1985-06-15 08:00:00', 'Pacific/Apia', 'UTC')
-convert_tz('1985-06-15 08:00:00', 'UTC', 'America/New_York')
-convert_tz('2011-12-30 12:00:00', 'Africa/Casablanca', '+05:30')
-convert_tz('2011-12-30 12:00:00', 'Africa/Casablanca', 'UTC')
-convert_tz('2011-12-30 12:00:00', 'America/New_York', '+05:30')
-convert_tz('2011-12-30 12:00:00', 'America/New_York', 'America/New_York')
-convert_tz('2011-12-30 12:00:00', 'America/New_York', 'UTC')
-convert_tz('2011-12-30 12:00:00', 'America/Sao_Paulo', 'America/New_York')
-convert_tz('2011-12-30 12:00:00', 'America/St_Johns', 'UTC')
-convert_tz('2011-12-30 12:00:00', 'Asia/Kolkata', '+05:30')
-convert_tz('2011-12-30 12:00:00', 'Asia/Kolkata', 'America/New_York')
-convert_tz('2011-12-30 12:00:00', 'Asia/Kolkata', 'UTC')
-convert_tz('2011-12-30 12:00:00', 'Asia/Tehran', '+05:30')
-convert_tz('2011-12-30 12:00:00', 'Asia/Tehran', 'America/New_York')
-convert_tz('2011-12-30 12:00:00', 'Asia/Tehran', 'UTC')
-convert_tz('2011-12-30 12:00:00', 'Asia/Tokyo', '+05:30')
-convert_tz('2011-12-30 12:00:00', 'Asia/Tokyo', 'America/New_York')
-convert_tz('2011-12-30 12:00:00', 'Asia/Tokyo', 'UTC')
-convert_tz('2011-12-30 12:00:00', 'Australia/Lord_Howe', '+05:30')
-convert_tz('2011-12-30 12:00:00', 'Australia/Lord_Howe', 'UTC')
-convert_tz('2011-12-30 12:00:00', 'Europe/Budapest', '+05:30')
-convert_tz('2011-12-30 12:00:00', 'Europe/Budapest', 'America/New_York')
-convert_tz('2011-12-30 12:00:00', 'Europe/Budapest', 'UTC')
-convert_tz('2011-12-30 12:00:00', 'Europe/London', '+05:30')
-convert_tz('2011-12-30 12:00:00', 'Europe/London', 'America/New_York')
-convert_tz('2011-12-30 12:00:00', 'Pacific/Apia', 'America/New_York')
-convert_tz('2011-12-30 12:00:00', 'Pacific/Apia', 'UTC')
-convert_tz('2011-12-30 12:00:00', 'UTC', 'America/New_York')
-convert_tz('2021-02-21 00:30:00', 'Africa/Casablanca', '+05:30')
-convert_tz('2021-02-21 00:30:00', 'Africa/Casablanca', 'America/New_York')
-convert_tz('2021-02-21 00:30:00', 'Africa/Casablanca', 'UTC')
-convert_tz('2021-02-21 00:30:00', 'America/New_York', 'America/New_York')
-convert_tz('2021-02-21 00:30:00', 'America/New_York', 'UTC')
-convert_tz('2021-02-21 00:30:00', 'America/Sao_Paulo', '+05:30')
-convert_tz('2021-02-21 00:30:00', 'America/Sao_Paulo', 'America/New_York')
-convert_tz('2021-02-21 00:30:00', 'America/Sao_Paulo', 'UTC')
-convert_tz('2021-02-21 00:30:00', 'America/St_Johns', 'America/New_York')
-convert_tz('2021-02-21 00:30:00', 'Asia/Kolkata', '+05:30')
-convert_tz('2021-02-21 00:30:00', 'Asia/Kolkata', 'America/New_York')
-convert_tz('2021-02-21 00:30:00', 'Asia/Kolkata', 'UTC')
-convert_tz('2021-02-21 00:30:00', 'Asia/Tehran', 'America/New_York')
-convert_tz('2021-02-21 00:30:00', 'Asia/Tehran', 'UTC')
-convert_tz('2021-02-21 00:30:00', 'Asia/Tokyo', 'America/New_York')
-convert_tz('2021-02-21 00:30:00', 'Asia/Tokyo', 'UTC')
-convert_tz('2021-02-21 00:30:00', 'Australia/Lord_Howe', '+05:30')
-convert_tz('2021-02-21 00:30:00', 'Australia/Lord_Howe', 'America/New_York')
-convert_tz('2021-02-21 00:30:00', 'Australia/Lord_Howe', 'UTC')
-convert_tz('2021-02-21 00:30:00', 'Europe/Budapest', '+05:30')
-convert_tz('2021-02-21 00:30:00', 'Europe/Budapest', 'America/New_York')
-convert_tz('2021-02-21 00:30:00', 'Europe/Budapest', 'UTC')
-convert_tz('2021-02-21 00:30:00', 'Europe/London', '+05:30')
-convert_tz('2021-02-21 00:30:00', 'Europe/London', 'America/New_York')
-convert_tz('2021-02-21 00:30:00', 'Europe/London', 'UTC')
-convert_tz('2021-02-21 00:30:00', 'Pacific/Apia', '+05:30')
-convert_tz('2021-02-21 00:30:00', 'Pacific/Apia', 'America/New_York')
-convert_tz('2021-02-21 00:30:00', 'Pacific/Apia', 'UTC')
-convert_tz('2021-02-21 00:30:00', 'UTC', '+05:30')
-convert_tz('2021-02-21 00:30:00', 'UTC', 'America/New_York')
-convert_tz('2021-02-21 00:30:00', 'UTC', 'UTC')
-convert_tz('2024-01-01 00:00:00', 'Africa/Casablanca', '+05:30')
-convert_tz('2024-01-01 00:00:00', 'Africa/Casablanca', 'America/New_York')
-convert_tz('2024-01-01 00:00:00', 'Africa/Casablanca', 'UTC')
-convert_tz('2024-01-01 00:00:00', 'America/New_York', '+05:30')
-convert_tz('2024-01-01 00:00:00', 'America/New_York', 'UTC')
-convert_tz('2024-01-01 00:00:00', 'America/Sao_Paulo', 'America/New_York')
-convert_tz('2024-01-01 00:00:00', 'America/Sao_Paulo', 'UTC')
-convert_tz('2024-01-01 00:00:00', 'America/St_Johns', '+05:30')
-convert_tz('2024-01-01 00:00:00', 'America/St_Johns', 'America/New_York')
-convert_tz('2024-01-01 00:00:00', 'America/St_Johns', 'UTC')
-convert_tz('2024-01-01 00:00:00', 'Asia/Kolkata', 'UTC')
-convert_tz('2024-01-01 00:00:00', 'Asia/Tehran', '+05:30')
-convert_tz('2024-01-01 00:00:00', 'Asia/Tehran', 'America/New_York')
-convert_tz('2024-01-01 00:00:00', 'Asia/Tokyo', '+05:30')
-convert_tz('2024-01-01 00:00:00', 'Asia/Tokyo', 'America/New_York')
-convert_tz('2024-01-01 00:00:00', 'Asia/Tokyo', 'UTC')
-convert_tz('2024-01-01 00:00:00', 'Australia/Lord_Howe', '+05:30')
-convert_tz('2024-01-01 00:00:00', 'Australia/Lord_Howe', 'America/New_York')
-convert_tz('2024-01-01 00:00:00', 'Europe/Budapest', '+05:30')
-convert_tz('2024-01-01 00:00:00', 'Europe/Budapest', 'America/New_York')
-convert_tz('2024-01-01 00:00:00', 'Europe/Budapest', 'UTC')
-convert_tz('2024-01-01 00:00:00', 'Europe/London', 'America/New_York')
-convert_tz('2024-01-01 00:00:00', 'Europe/London', 'UTC')
-convert_tz('2024-01-01 00:00:00', 'Pacific/Apia', '+05:30')
-convert_tz('2024-01-01 00:00:00', 'Pacific/Apia', 'UTC')
-convert_tz('2024-01-01 00:00:00', 'UTC', '+05:30')
-convert_tz('2024-01-01 00:00:00', 'UTC', 'America/New_York')
-convert_tz('2024-03-10 02:30:00', 'Africa/Casablanca', '+05:30')
-convert_tz('2024-03-10 02:30:00', 'Africa/Casablanca', 'America/New_York')
-convert_tz('2024-03-10 02:30:00', 'Africa/Casablanca', 'UTC')
-convert_tz('2024-03-10 02:30:00', 'America/New_York', '+05:30')
-convert_tz('2024-03-10 02:30:00', 'America/New_York', 'America/New_York')
-convert_tz('2024-03-10 02:30:00', 'America/New_York', 'UTC')
-convert_tz('2024-03-10 02:30:00', 'America/Sao_Paulo', 'America/New_York')
-convert_tz('2024-03-10 02:30:00', 'America/Sao_Paulo', 'UTC')
-convert_tz('2024-03-10 02:30:00', 'America/St_Johns', '+05:30')
-convert_tz('2024-03-10 02:30:00', 'America/St_Johns', 'America/New_York')
-convert_tz('2024-03-10 02:30:00', 'America/St_Johns', 'UTC')
-convert_tz('2024-03-10 02:30:00', 'Asia/Kolkata', '+05:30')
-convert_tz('2024-03-10 02:30:00', 'Asia/Kolkata', 'America/New_York')
-convert_tz('2024-03-10 02:30:00', 'Asia/Kolkata', 'UTC')
-convert_tz('2024-03-10 02:30:00', 'Asia/Tehran', '+05:30')
-convert_tz('2024-03-10 02:30:00', 'Asia/Tehran', 'America/New_York')
-convert_tz('2024-03-10 02:30:00', 'Asia/Tehran', 'UTC')
-convert_tz('2024-03-10 02:30:00', 'Asia/Tokyo', '+05:30')
-convert_tz('2024-03-10 02:30:00', 'Asia/Tokyo', 'America/New_York')
-convert_tz('2024-03-10 02:30:00', 'Asia/Tokyo', 'UTC')
-convert_tz('2024-03-10 02:30:00', 'Australia/Lord_Howe', '+05:30')
-convert_tz('2024-03-10 02:30:00', 'Australia/Lord_Howe', 'America/New_York')
-convert_tz('2024-03-10 02:30:00', 'Australia/Lord_Howe', 'UTC')
-convert_tz('2024-03-10 02:30:00', 'Europe/Budapest', 'America/New_York')
-convert_tz('2024-03-10 02:30:00', 'Europe/Budapest', 'UTC')
-convert_tz('2024-03-10 02:30:00', 'Europe/London', 'America/New_York')
-convert_tz('2024-03-10 02:30:00', 'Europe/London', 'UTC')
-convert_tz('2024-03-10 02:30:00', 'Pacific/Apia', '+05:30')
-convert_tz('2024-03-10 02:30:00', 'Pacific/Apia', 'America/New_York')
-convert_tz('2024-03-10 02:30:00', 'Pacific/Apia', 'UTC')
-convert_tz('2024-03-10 02:30:00', 'UTC', '+05:30')
-convert_tz('2024-03-10 02:30:00', 'UTC', 'America/New_York')
-convert_tz('2024-03-31 01:59:59', 'Africa/Casablanca', '+05:30')
-convert_tz('2024-03-31 01:59:59', 'Africa/Casablanca', 'America/New_York')
-convert_tz('2024-03-31 01:59:59', 'Africa/Casablanca', 'UTC')
-convert_tz('2024-03-31 01:59:59', 'America/New_York', '+05:30')
-convert_tz('2024-03-31 01:59:59', 'America/New_York', 'America/New_York')
-convert_tz('2024-03-31 01:59:59', 'America/Sao_Paulo', '+05:30')
-convert_tz('2024-03-31 01:59:59', 'America/Sao_Paulo', 'America/New_York')
-convert_tz('2024-03-31 01:59:59', 'America/St_Johns', '+05:30')
-convert_tz('2024-03-31 01:59:59', 'America/St_Johns', 'America/New_York')
-convert_tz('2024-03-31 01:59:59', 'Asia/Kolkata', '+05:30')
-convert_tz('2024-03-31 01:59:59', 'Asia/Kolkata', 'America/New_York')
-convert_tz('2024-03-31 01:59:59', 'Asia/Kolkata', 'UTC')
-convert_tz('2024-03-31 01:59:59', 'Asia/Tehran', 'America/New_York')
-convert_tz('2024-03-31 01:59:59', 'Asia/Tehran', 'UTC')
-convert_tz('2024-03-31 01:59:59', 'Asia/Tokyo', '+05:30')
-convert_tz('2024-03-31 01:59:59', 'Asia/Tokyo', 'America/New_York')
-convert_tz('2024-03-31 01:59:59', 'Asia/Tokyo', 'UTC')
-convert_tz('2024-03-31 01:59:59', 'Australia/Lord_Howe', '+05:30')
-convert_tz('2024-03-31 01:59:59', 'Australia/Lord_Howe', 'America/New_York')
-convert_tz('2024-03-31 01:59:59', 'Australia/Lord_Howe', 'UTC')
-convert_tz('2024-03-31 01:59:59', 'Europe/Budapest', '+05:30')
-convert_tz('2024-03-31 01:59:59', 'Europe/Budapest', 'America/New_York')
-convert_tz('2024-03-31 01:59:59', 'Europe/Budapest', 'UTC')
-convert_tz('2024-03-31 01:59:59', 'Europe/London', '+05:30')
-convert_tz('2024-03-31 01:59:59', 'Europe/London', 'America/New_York')
-convert_tz('2024-03-31 01:59:59', 'UTC', '+05:30')
-convert_tz('2024-03-31 01:59:59', 'UTC', 'America/New_York')
-convert_tz('2024-03-31 01:59:59', 'UTC', 'UTC')
-convert_tz('2024-03-31 02:30:00', 'Africa/Casablanca', '+05:30')
-convert_tz('2024-03-31 02:30:00', 'Africa/Casablanca', 'America/New_York')
-convert_tz('2024-03-31 02:30:00', 'Africa/Casablanca', 'UTC')
-convert_tz('2024-03-31 02:30:00', 'America/New_York', '+05:30')
-convert_tz('2024-03-31 02:30:00', 'America/New_York', 'America/New_York')
-convert_tz('2024-03-31 02:30:00', 'America/Sao_Paulo', '+05:30')
-convert_tz('2024-03-31 02:30:00', 'America/Sao_Paulo', 'America/New_York')
-convert_tz('2024-03-31 02:30:00', 'America/Sao_Paulo', 'UTC')
-convert_tz('2024-03-31 02:30:00', 'America/St_Johns', '+05:30')
-convert_tz('2024-03-31 02:30:00', 'America/St_Johns', 'America/New_York')
-convert_tz('2024-03-31 02:30:00', 'Asia/Kolkata', '+05:30')
-convert_tz('2024-03-31 02:30:00', 'Asia/Kolkata', 'America/New_York')
-convert_tz('2024-03-31 02:30:00', 'Asia/Kolkata', 'UTC')
-convert_tz('2024-03-31 02:30:00', 'Asia/Tehran', 'America/New_York')
-convert_tz('2024-03-31 02:30:00', 'Asia/Tehran', 'UTC')
-convert_tz('2024-03-31 02:30:00', 'Asia/Tokyo', '+05:30')
-convert_tz('2024-03-31 02:30:00', 'Asia/Tokyo', 'UTC')
-convert_tz('2024-03-31 02:30:00', 'Australia/Lord_Howe', 'America/New_York')
-convert_tz('2024-03-31 02:30:00', 'Europe/Budapest', '+05:30')
-convert_tz('2024-03-31 02:30:00', 'Europe/Budapest', 'UTC')
-convert_tz('2024-03-31 02:30:00', 'Europe/London', '+05:30')
-convert_tz('2024-03-31 02:30:00', 'Europe/London', 'America/New_York')
-convert_tz('2024-03-31 02:30:00', 'Europe/London', 'UTC')
-convert_tz('2024-03-31 02:30:00', 'Pacific/Apia', '+05:30')
-convert_tz('2024-03-31 02:30:00', 'Pacific/Apia', 'America/New_York')
-convert_tz('2024-03-31 02:30:00', 'UTC', '+05:30')
-convert_tz('2024-03-31 02:30:00', 'UTC', 'America/New_York')
-convert_tz('2024-03-31 02:30:00', 'UTC', 'UTC')
-convert_tz('2024-03-31 03:00:00', 'Africa/Casablanca', '+05:30')
-convert_tz('2024-03-31 03:00:00', 'Africa/Casablanca', 'America/New_York')
-convert_tz('2024-03-31 03:00:00', 'Africa/Casablanca', 'UTC')
-convert_tz('2024-03-31 03:00:00', 'America/New_York', '+05:30')
-convert_tz('2024-03-31 03:00:00', 'America/New_York', 'America/New_York')
-convert_tz('2024-03-31 03:00:00', 'America/New_York', 'UTC')
-convert_tz('2024-03-31 03:00:00', 'America/Sao_Paulo', '+05:30')
-convert_tz('2024-03-31 03:00:00', 'America/Sao_Paulo', 'America/New_York')
-convert_tz('2024-03-31 03:00:00', 'America/Sao_Paulo', 'UTC')
-convert_tz('2024-03-31 03:00:00', 'America/St_Johns', '+05:30')
-convert_tz('2024-03-31 03:00:00', 'America/St_Johns', 'America/New_York')
-convert_tz('2024-03-31 03:00:00', 'Asia/Kolkata', '+05:30')
-convert_tz('2024-03-31 03:00:00', 'Asia/Kolkata', 'UTC')
-convert_tz('2024-03-31 03:00:00', 'Asia/Tehran', '+05:30')
-convert_tz('2024-03-31 03:00:00', 'Asia/Tehran', 'America/New_York')
-convert_tz('2024-03-31 03:00:00', 'Asia/Tokyo', '+05:30')
-convert_tz('2024-03-31 03:00:00', 'Asia/Tokyo', 'America/New_York')
-convert_tz('2024-03-31 03:00:00', 'Asia/Tokyo', 'UTC')
-convert_tz('2024-03-31 03:00:00', 'Australia/Lord_Howe', 'America/New_York')
-convert_tz('2024-03-31 03:00:00', 'Europe/Budapest', '+05:30')
-convert_tz('2024-03-31 03:00:00', 'Europe/Budapest', 'America/New_York')
-convert_tz('2024-03-31 03:00:00', 'Europe/Budapest', 'UTC')
-convert_tz('2024-03-31 03:00:00', 'Europe/London', '+05:30')
-convert_tz('2024-03-31 03:00:00', 'Europe/London', 'America/New_York')
-convert_tz('2024-03-31 03:00:00', 'Europe/London', 'UTC')
-convert_tz('2024-03-31 03:00:00', 'Pacific/Apia', '+05:30')
-convert_tz('2024-03-31 03:00:00', 'Pacific/Apia', 'America/New_York')
-convert_tz('2024-03-31 03:00:00', 'Pacific/Apia', 'UTC')
-convert_tz('2024-03-31 03:00:00', 'UTC', '+05:30')
-convert_tz('2024-03-31 03:00:00', 'UTC', 'America/New_York')
-convert_tz('2024-03-31 03:00:00', 'UTC', 'UTC')
-convert_tz('2024-04-07 01:45:00', 'Africa/Casablanca', '+05:30')
-convert_tz('2024-04-07 01:45:00', 'Africa/Casablanca', 'America/New_York')
-convert_tz('2024-04-07 01:45:00', 'Africa/Casablanca', 'UTC')
-convert_tz('2024-04-07 01:45:00', 'America/New_York', '+05:30')
-convert_tz('2024-04-07 01:45:00', 'America/New_York', 'America/New_York')
-convert_tz('2024-04-07 01:45:00', 'America/Sao_Paulo', '+05:30')
-convert_tz('2024-04-07 01:45:00', 'America/Sao_Paulo', 'UTC')
-convert_tz('2024-04-07 01:45:00', 'America/St_Johns', 'America/New_York')
-convert_tz('2024-04-07 01:45:00', 'America/St_Johns', 'UTC')
-convert_tz('2024-04-07 01:45:00', 'Asia/Kolkata', '+05:30')
-convert_tz('2024-04-07 01:45:00', 'Asia/Kolkata', 'UTC')
-convert_tz('2024-04-07 01:45:00', 'Asia/Tehran', '+05:30')
-convert_tz('2024-04-07 01:45:00', 'Asia/Tehran', 'America/New_York')
-convert_tz('2024-04-07 01:45:00', 'Asia/Tehran', 'UTC')
-convert_tz('2024-04-07 01:45:00', 'Asia/Tokyo', 'America/New_York')
-convert_tz('2024-04-07 01:45:00', 'Asia/Tokyo', 'UTC')
-convert_tz('2024-04-07 01:45:00', 'Australia/Lord_Howe', '+05:30')
-convert_tz('2024-04-07 01:45:00', 'Australia/Lord_Howe', 'America/New_York')
-convert_tz('2024-04-07 01:45:00', 'Australia/Lord_Howe', 'UTC')
-convert_tz('2024-04-07 01:45:00', 'Europe/Budapest', '+05:30')
-convert_tz('2024-04-07 01:45:00', 'Europe/Budapest', 'America/New_York')
-convert_tz('2024-04-07 01:45:00', 'Europe/Budapest', 'UTC')
-convert_tz('2024-04-07 01:45:00', 'Europe/London', 'America/New_York')
-convert_tz('2024-04-07 01:45:00', 'Europe/London', 'UTC')
-convert_tz('2024-04-07 01:45:00', 'Pacific/Apia', 'America/New_York')
-convert_tz('2024-04-07 01:45:00', 'Pacific/Apia', 'UTC')
-convert_tz('2024-04-07 01:45:00', 'UTC', '+05:30')
-convert_tz('2024-04-07 01:45:00', 'UTC', 'America/New_York')
-convert_tz('2024-04-07 01:45:00', 'UTC', 'UTC')
-convert_tz('2024-07-01 12:00:00', 'Africa/Casablanca', '+05:30')
-convert_tz('2024-07-01 12:00:00', 'Africa/Casablanca', 'UTC')
-convert_tz('2024-07-01 12:00:00', 'America/New_York', '+05:30')
-convert_tz('2024-07-01 12:00:00', 'America/New_York', 'America/New_York')
-convert_tz('2024-07-01 12:00:00', 'America/New_York', 'UTC')
-convert_tz('2024-07-01 12:00:00', 'America/Sao_Paulo', '+05:30')
-convert_tz('2024-07-01 12:00:00', 'America/Sao_Paulo', 'America/New_York')
-convert_tz('2024-07-01 12:00:00', 'America/Sao_Paulo', 'UTC')
-convert_tz('2024-07-01 12:00:00', 'America/St_Johns', 'UTC')
-convert_tz('2024-07-01 12:00:00', 'Asia/Kolkata', '+05:30')
-convert_tz('2024-07-01 12:00:00', 'Asia/Kolkata', 'America/New_York')
-convert_tz('2024-07-01 12:00:00', 'Asia/Kolkata', 'UTC')
-convert_tz('2024-07-01 12:00:00', 'Asia/Tehran', '+05:30')
-convert_tz('2024-07-01 12:00:00', 'Asia/Tehran', 'America/New_York')
-convert_tz('2024-07-01 12:00:00', 'Asia/Tokyo', '+05:30')
-convert_tz('2024-07-01 12:00:00', 'Asia/Tokyo', 'America/New_York')
-convert_tz('2024-07-01 12:00:00', 'Australia/Lord_Howe', '+05:30')
-convert_tz('2024-07-01 12:00:00', 'Australia/Lord_Howe', 'America/New_York')
-convert_tz('2024-07-01 12:00:00', 'Europe/Budapest', '+05:30')
-convert_tz('2024-07-01 12:00:00', 'Europe/Budapest', 'America/New_York')
-convert_tz('2024-07-01 12:00:00', 'Europe/Budapest', 'UTC')
-convert_tz('2024-07-01 12:00:00', 'Europe/London', '+05:30')
-convert_tz('2024-07-01 12:00:00', 'Europe/London', 'America/New_York')
-convert_tz('2024-07-01 12:00:00', 'Pacific/Apia', 'America/New_York')
-convert_tz('2024-07-01 12:00:00', 'Pacific/Apia', 'UTC')
-convert_tz('2024-07-01 12:00:00', 'UTC', '+05:30')
-convert_tz('2024-07-01 12:00:00', 'UTC', 'America/New_York')
-convert_tz('2024-07-01 12:00:00', 'UTC', 'UTC')
-convert_tz('2024-10-06 02:15:00', 'Africa/Casablanca', '+05:30')
-convert_tz('2024-10-06 02:15:00', 'Africa/Casablanca', 'America/New_York')
-convert_tz('2024-10-06 02:15:00', 'America/New_York', 'America/New_York')
-convert_tz('2024-10-06 02:15:00', 'America/New_York', 'UTC')
-convert_tz('2024-10-06 02:15:00', 'America/Sao_Paulo', '+05:30')
-convert_tz('2024-10-06 02:15:00', 'America/Sao_Paulo', 'UTC')
-convert_tz('2024-10-06 02:15:00', 'America/St_Johns', '+05:30')
-convert_tz('2024-10-06 02:15:00', 'America/St_Johns', 'America/New_York')
-convert_tz('2024-10-06 02:15:00', 'America/St_Johns', 'UTC')
-convert_tz('2024-10-06 02:15:00', 'Asia/Kolkata', '+05:30')
-convert_tz('2024-10-06 02:15:00', 'Asia/Kolkata', 'America/New_York')
-convert_tz('2024-10-06 02:15:00', 'Asia/Kolkata', 'UTC')
-convert_tz('2024-10-06 02:15:00', 'Asia/Tehran', '+05:30')
-convert_tz('2024-10-06 02:15:00', 'Asia/Tehran', 'UTC')
-convert_tz('2024-10-06 02:15:00', 'Asia/Tokyo', '+05:30')
-convert_tz('2024-10-06 02:15:00', 'Asia/Tokyo', 'America/New_York')
-convert_tz('2024-10-06 02:15:00', 'Asia/Tokyo', 'UTC')
-convert_tz('2024-10-06 02:15:00', 'Australia/Lord_Howe', 'America/New_York')
-convert_tz('2024-10-06 02:15:00', 'Europe/Budapest', '+05:30')
-convert_tz('2024-10-06 02:15:00', 'Europe/London', '+05:30')
-convert_tz('2024-10-06 02:15:00', 'Europe/London', 'America/New_York')
-convert_tz('2024-10-06 02:15:00', 'Pacific/Apia', '+05:30')
-convert_tz('2024-10-06 02:15:00', 'Pacific/Apia', 'America/New_York')
-convert_tz('2024-10-06 02:15:00', 'Pacific/Apia', 'UTC')
-convert_tz('2024-10-06 02:15:00', 'UTC', '+05:30')
-convert_tz('2024-10-06 02:15:00', 'UTC', 'America/New_York')
-convert_tz('2024-10-06 02:15:00', 'UTC', 'UTC')
-convert_tz('2024-10-27 02:30:00', 'Africa/Casablanca', '+05:30')
-convert_tz('2024-10-27 02:30:00', 'Africa/Casablanca', 'America/New_York')
-convert_tz('2024-10-27 02:30:00', 'Africa/Casablanca', 'UTC')
-convert_tz('2024-10-27 02:30:00', 'America/New_York', '+05:30')
-convert_tz('2024-10-27 02:30:00', 'America/New_York', 'America/New_York')
-convert_tz('2024-10-27 02:30:00', 'America/New_York', 'UTC')
-convert_tz('2024-10-27 02:30:00', 'America/Sao_Paulo', 'UTC')
-convert_tz('2024-10-27 02:30:00', 'America/St_Johns', 'America/New_York')
-convert_tz('2024-10-27 02:30:00', 'America/St_Johns', 'UTC')
-convert_tz('2024-10-27 02:30:00', 'Asia/Kolkata', '+05:30')
-convert_tz('2024-10-27 02:30:00', 'Asia/Kolkata', 'America/New_York')
-convert_tz('2024-10-27 02:30:00', 'Asia/Kolkata', 'UTC')
-convert_tz('2024-10-27 02:30:00', 'Asia/Tehran', '+05:30')
-convert_tz('2024-10-27 02:30:00', 'Asia/Tokyo', '+05:30')
-convert_tz('2024-10-27 02:30:00', 'Asia/Tokyo', 'UTC')
-convert_tz('2024-10-27 02:30:00', 'Australia/Lord_Howe', '+05:30')
-convert_tz('2024-10-27 02:30:00', 'Australia/Lord_Howe', 'UTC')
-convert_tz('2024-10-27 02:30:00', 'Europe/Budapest', '+05:30')
-convert_tz('2024-10-27 02:30:00', 'Europe/Budapest', 'America/New_York')
-convert_tz('2024-10-27 02:30:00', 'Europe/Budapest', 'UTC')
-convert_tz('2024-10-27 02:30:00', 'Europe/London', '+05:30')
-convert_tz('2024-10-27 02:30:00', 'Europe/London', 'America/New_York')
-convert_tz('2024-10-27 02:30:00', 'Europe/London', 'UTC')
-convert_tz('2024-10-27 02:30:00', 'Pacific/Apia', '+05:30')
-convert_tz('2024-10-27 02:30:00', 'Pacific/Apia', 'America/New_York')
-convert_tz('2024-10-27 02:30:00', 'Pacific/Apia', 'UTC')
-convert_tz('2024-10-27 02:30:00', 'UTC', '+05:30')
-convert_tz('2024-10-27 02:30:00', 'UTC', 'UTC')
-convert_tz('2024-10-27 03:00:00', 'Africa/Casablanca', '+05:30')
-convert_tz('2024-10-27 03:00:00', 'Africa/Casablanca', 'America/New_York')
-convert_tz('2024-10-27 03:00:00', 'Africa/Casablanca', 'UTC')
-convert_tz('2024-10-27 03:00:00', 'America/New_York', 'America/New_York')
-convert_tz('2024-10-27 03:00:00', 'America/New_York', 'UTC')
-convert_tz('2024-10-27 03:00:00', 'America/Sao_Paulo', '+05:30')
-convert_tz('2024-10-27 03:00:00', 'America/Sao_Paulo', 'America/New_York')
-convert_tz('2024-10-27 03:00:00', 'America/Sao_Paulo', 'UTC')
-convert_tz('2024-10-27 03:00:00', 'America/St_Johns', '+05:30')
-convert_tz('2024-10-27 03:00:00', 'Asia/Kolkata', '+05:30')
-convert_tz('2024-10-27 03:00:00', 'Asia/Kolkata', 'America/New_York')
-convert_tz('2024-10-27 03:00:00', 'Asia/Kolkata', 'UTC')
-convert_tz('2024-10-27 03:00:00', 'Asia/Tehran', '+05:30')
-convert_tz('2024-10-27 03:00:00', 'Asia/Tehran', 'America/New_York')
-convert_tz('2024-10-27 03:00:00', 'Asia/Tehran', 'UTC')
-convert_tz('2024-10-27 03:00:00', 'Asia/Tokyo', 'UTC')
-convert_tz('2024-10-27 03:00:00', 'Australia/Lord_Howe', '+05:30')
-convert_tz('2024-10-27 03:00:00', 'Australia/Lord_Howe', 'America/New_York')
-convert_tz('2024-10-27 03:00:00', 'Australia/Lord_Howe', 'UTC')
-convert_tz('2024-10-27 03:00:00', 'Europe/Budapest', 'America/New_York')
-convert_tz('2024-10-27 03:00:00', 'Europe/Budapest', 'UTC')
-convert_tz('2024-10-27 03:00:00', 'Europe/London', '+05:30')
-convert_tz('2024-10-27 03:00:00', 'Europe/London', 'America/New_York')
-convert_tz('2024-10-27 03:00:00', 'Europe/London', 'UTC')
-convert_tz('2024-10-27 03:00:00', 'Pacific/Apia', '+05:30')
-convert_tz('2024-10-27 03:00:00', 'Pacific/Apia', 'America/New_York')
-convert_tz('2024-10-27 03:00:00', 'UTC', '+05:30')
-convert_tz('2024-10-27 03:00:00', 'UTC', 'America/New_York')
-convert_tz('2024-10-27 03:00:00', 'UTC', 'UTC')
-convert_tz('2024-11-03 01:30:00', 'Africa/Casablanca', '+05:30')
-convert_tz('2024-11-03 01:30:00', 'Africa/Casablanca', 'America/New_York')
-convert_tz('2024-11-03 01:30:00', 'Africa/Casablanca', 'UTC')
-convert_tz('2024-11-03 01:30:00', 'America/New_York', '+05:30')
-convert_tz('2024-11-03 01:30:00', 'America/New_York', 'UTC')
-convert_tz('2024-11-03 01:30:00', 'America/Sao_Paulo', 'America/New_York')
-convert_tz('2024-11-03 01:30:00', 'America/Sao_Paulo', 'UTC')
-convert_tz('2024-11-03 01:30:00', 'America/St_Johns', '+05:30')
-convert_tz('2024-11-03 01:30:00', 'America/St_Johns', 'America/New_York')
-convert_tz('2024-11-03 01:30:00', 'America/St_Johns', 'UTC')
-convert_tz('2024-11-03 01:30:00', 'Asia/Kolkata', '+05:30')
-convert_tz('2024-11-03 01:30:00', 'Asia/Kolkata', 'America/New_York')
-convert_tz('2024-11-03 01:30:00', 'Asia/Kolkata', 'UTC')
-convert_tz('2024-11-03 01:30:00', 'Asia/Tehran', '+05:30')
-convert_tz('2024-11-03 01:30:00', 'Asia/Tehran', 'America/New_York')
-convert_tz('2024-11-03 01:30:00', 'Asia/Tehran', 'UTC')
-convert_tz('2024-11-03 01:30:00', 'Asia/Tokyo', '+05:30')
-convert_tz('2024-11-03 01:30:00', 'Asia/Tokyo', 'America/New_York')
-convert_tz('2024-11-03 01:30:00', 'Asia/Tokyo', 'UTC')
-convert_tz('2024-11-03 01:30:00', 'Australia/Lord_Howe', '+05:30')
-convert_tz('2024-11-03 01:30:00', 'Australia/Lord_Howe', 'America/New_York')
-convert_tz('2024-11-03 01:30:00', 'Australia/Lord_Howe', 'UTC')
-convert_tz('2024-11-03 01:30:00', 'Europe/Budapest', 'America/New_York')
-convert_tz('2024-11-03 01:30:00', 'Europe/London', '+05:30')
-convert_tz('2024-11-03 01:30:00', 'Europe/London', 'America/New_York')
-convert_tz('2024-11-03 01:30:00', 'Europe/London', 'UTC')
-convert_tz('2024-11-03 01:30:00', 'Pacific/Apia', '+05:30')
-convert_tz('2024-11-03 01:30:00', 'Pacific/Apia', 'UTC')
-convert_tz('2024-11-03 01:30:00', 'UTC', 'UTC')
-convert_tz('2024-11-03 01:59:59.5', 'Africa/Casablanca', '+05:30')
-convert_tz('2024-11-03 01:59:59.5', 'Africa/Casablanca', 'America/New_York')
-convert_tz('2024-11-03 01:59:59.5', 'Africa/Casablanca', 'UTC')
-convert_tz('2024-11-03 01:59:59.5', 'America/New_York', '+05:30')
-convert_tz('2024-11-03 01:59:59.5', 'America/New_York', 'America/New_York')
-convert_tz('2024-11-03 01:59:59.5', 'America/New_York', 'UTC')
-convert_tz('2024-11-03 01:59:59.5', 'America/Sao_Paulo', '+05:30')
-convert_tz('2024-11-03 01:59:59.5', 'America/Sao_Paulo', 'America/New_York')
-convert_tz('2024-11-03 01:59:59.5', 'America/Sao_Paulo', 'UTC')
-convert_tz('2024-11-03 01:59:59.5', 'America/St_Johns', '+05:30')
-convert_tz('2024-11-03 01:59:59.5', 'America/St_Johns', 'America/New_York')
-convert_tz('2024-11-03 01:59:59.5', 'America/St_Johns', 'UTC')
-convert_tz('2024-11-03 01:59:59.5', 'Asia/Kolkata', '+05:30')
-convert_tz('2024-11-03 01:59:59.5', 'Asia/Kolkata', 'America/New_York')
-convert_tz('2024-11-03 01:59:59.5', 'Asia/Kolkata', 'UTC')
-convert_tz('2024-11-03 01:59:59.5', 'Asia/Tehran', '+05:30')
-convert_tz('2024-11-03 01:59:59.5', 'Asia/Tehran', 'UTC')
-convert_tz('2024-11-03 01:59:59.5', 'Asia/Tokyo', 'UTC')
-convert_tz('2024-11-03 01:59:59.5', 'Australia/Lord_Howe', '+05:30')
-convert_tz('2024-11-03 01:59:59.5', 'Australia/Lord_Howe', 'America/New_York')
-convert_tz('2024-11-03 01:59:59.5', 'Europe/Budapest', '+05:30')
-convert_tz('2024-11-03 01:59:59.5', 'Europe/London', '+05:30')
-convert_tz('2024-11-03 01:59:59.5', 'Europe/London', 'America/New_York')
-convert_tz('2024-11-03 01:59:59.5', 'Europe/London', 'UTC')
-convert_tz('2024-11-03 01:59:59.5', 'Pacific/Apia', '+05:30')
-convert_tz('2024-11-03 01:59:59.5', 'Pacific/Apia', 'America/New_York')
-convert_tz('2024-11-03 01:59:59.5', 'Pacific/Apia', 'UTC')
-convert_tz('2024-11-03 01:59:59.5', 'UTC', '+05:30')
-convert_tz('2024-11-03 01:59:59.5', 'UTC', 'America/New_York')
-convert_tz('2024-11-03 01:59:59.5', 'UTC', 'UTC')
-convert_tz('2037-12-31 23:59:59', 'Africa/Casablanca', 'America/New_York')
-convert_tz('2037-12-31 23:59:59', 'Africa/Casablanca', 'UTC')
-convert_tz('2037-12-31 23:59:59', 'America/New_York', 'America/New_York')
-convert_tz('2037-12-31 23:59:59', 'America/New_York', 'UTC')
-convert_tz('2037-12-31 23:59:59', 'America/Sao_Paulo', '+05:30')
-convert_tz('2037-12-31 23:59:59', 'America/Sao_Paulo', 'America/New_York')
-convert_tz('2037-12-31 23:59:59', 'America/Sao_Paulo', 'UTC')
-convert_tz('2037-12-31 23:59:59', 'America/St_Johns', '+05:30')
-convert_tz('2037-12-31 23:59:59', 'America/St_Johns', 'UTC')
-convert_tz('2037-12-31 23:59:59', 'Asia/Kolkata', '+05:30')
-convert_tz('2037-12-31 23:59:59', 'Asia/Kolkata', 'UTC')
-convert_tz('2037-12-31 23:59:59', 'Asia/Tokyo', 'America/New_York')
-convert_tz('2037-12-31 23:59:59', 'Asia/Tokyo', 'UTC')
-convert_tz('2037-12-31 23:59:59', 'Australia/Lord_Howe', '+05:30')
-convert_tz('2037-12-31 23:59:59', 'Australia/Lord_Howe', 'America/New_York')
-convert_tz('2037-12-31 23:59:59', 'Australia/Lord_Howe', 'UTC')
-convert_tz('2037-12-31 23:59:59', 'Europe/Budapest', '+05:30')
-convert_tz('2037-12-31 23:59:59', 'Europe/Budapest', 'America/New_York')
-convert_tz('2037-12-31 23:59:59', 'Europe/Budapest', 'UTC')
-convert_tz('2037-12-31 23:59:59', 'Europe/London', '+05:30')
-convert_tz('2037-12-31 23:59:59', 'Europe/London', 'UTC')
-convert_tz('2037-12-31 23:59:59', 'Pacific/Apia', '+05:30')
-convert_tz('2037-12-31 23:59:59', 'Pacific/Apia', 'America/New_York')
-convert_tz('2037-12-31 23:59:59', 'Pacific/Apia', 'UTC')
-convert_tz('2037-12-31 23:59:59', 'UTC', '+05:30')
-convert_tz('2037-12-31 23:59:59', 'UTC', 'America/New_York')
-convert_tz('2037-12-31 23:59:59', 'UTC', 'UTC')
-convert_tz('2038-07-01 00:00:00', 'Africa/Casablanca', 'UTC')
-convert_tz('2038-07-01 00:00:00', 'America/New_York', 'America/New_York')
-convert_tz('2038-07-01 00:00:00', 'America/New_York', 'UTC')
-convert_tz('2038-07-01 00:00:00', 'America/Sao_Paulo', '+05:30')
-convert_tz('2038-07-01 00:00:00', 'America/Sao_Paulo', 'America/New_York')
-convert_tz('2038-07-01 00:00:00', 'America/St_Johns', 'America/New_York')
-convert_tz('2038-07-01 00:00:00', 'America/St_Johns', 'UTC')
-convert_tz('2038-07-01 00:00:00', 'Asia/Kolkata', '+05:30')
-convert_tz('2038-07-01 00:00:00', 'Asia/Kolkata', 'America/New_York')
-convert_tz('2038-07-01 00:00:00', 'Asia/Kolkata', 'UTC')
-convert_tz('2038-07-01 00:00:00', 'Asia/Tehran', 'America/New_York')
-convert_tz('2038-07-01 00:00:00', 'Asia/Tokyo', '+05:30')
-convert_tz('2038-07-01 00:00:00', 'Asia/Tokyo', 'America/New_York')
-convert_tz('2038-07-01 00:00:00', 'Asia/Tokyo', 'UTC')
-convert_tz('2038-07-01 00:00:00', 'Australia/Lord_Howe', 'America/New_York')
-convert_tz('2038-07-01 00:00:00', 'Australia/Lord_Howe', 'UTC')
-convert_tz('2038-07-01 00:00:00', 'Europe/Budapest', '+05:30')
-convert_tz('2038-07-01 00:00:00', 'Europe/Budapest', 'America/New_York')
-convert_tz('2038-07-01 00:00:00', 'Europe/Budapest', 'UTC')
-convert_tz('2038-07-01 00:00:00', 'Europe/London', 'America/New_York')
-convert_tz('2038-07-01 00:00:00', 'Europe/London', 'UTC')
-convert_tz('2038-07-01 00:00:00', 'Pacific/Apia', '+05:30')
-convert_tz('2038-07-01 00:00:00', 'Pacific/Apia', 'America/New_York')
-convert_tz('2038-07-01 00:00:00', 'Pacific/Apia', 'UTC')
-convert_tz('2038-07-01 00:00:00', 'UTC', 'America/New_York')
-convert_tz('2038-07-01 00:00:00', 'UTC', 'UTC')
-convert_tz('2100-07-01 12:00:00', 'Africa/Casablanca', '+05:30')
-convert_tz('2100-07-01 12:00:00', 'Africa/Casablanca', 'America/New_York')
-convert_tz('2100-07-01 12:00:00', 'Africa/Casablanca', 'UTC')
-convert_tz('2100-07-01 12:00:00', 'America/New_York', 'America/New_York')
-convert_tz('2100-07-01 12:00:00', 'America/New_York', 'UTC')
-convert_tz('2100-07-01 12:00:00', 'America/Sao_Paulo', '+05:30')
-convert_tz('2100-07-01 12:00:00', 'America/Sao_Paulo', 'UTC')
-convert_tz('2100-07-01 12:00:00', 'America/St_Johns', '+05:30')
-convert_tz('2100-07-01 12:00:00', 'America/St_Johns', 'America/New_York')
-convert_tz('2100-07-01 12:00:00', 'America/St_Johns', 'UTC')
-convert_tz('2100-07-01 12:00:00', 'Asia/Kolkata', '+05:30')
-convert_tz('2100-07-01 12:00:00', 'Asia/Kolkata', 'America/New_York')
-convert_tz('2100-07-01 12:00:00', 'Asia/Kolkata', 'UTC')
-convert_tz('2100-07-01 12:00:00', 'Asia/Tehran', 'America/New_York')
-convert_tz('2100-07-01 12:00:00', 'Asia/Tehran', 'UTC')
-convert_tz('2100-07-01 12:00:00', 'Asia/Tokyo', 'America/New_York')
-convert_tz('2100-07-01 12:00:00', 'Asia/Tokyo', 'UTC')
-convert_tz('2100-07-01 12:00:00', 'Australia/Lord_Howe', 'UTC')
-convert_tz('2100-07-01 12:00:00', 'Europe/Budapest', '+05:30')
-convert_tz('2100-07-01 12:00:00', 'Europe/Budapest', 'America/New_York')
-convert_tz('2100-07-01 12:00:00', 'Europe/Budapest', 'UTC')
-convert_tz('2100-07-01 12:00:00', 'Europe/London', 'America/New_York')
-convert_tz('2100-07-01 12:00:00', 'Europe/London', 'UTC')
-convert_tz('2100-07-01 12:00:00', 'Pacific/Apia', 'America/New_York')
-convert_tz('2100-07-01 12:00:00', 'Pacific/Apia', 'UTC')
-convert_tz('2100-07-01 12:00:00', 'UTC', 'America/New_York')
-convert_tz('2999-07-01 12:00:00', 'Africa/Casablanca', '+05:30')
-convert_tz('2999-07-01 12:00:00', 'Africa/Casablanca', 'America/New_York')
-convert_tz('2999-07-01 12:00:00', 'Africa/Casablanca', 'UTC')
-convert_tz('2999-07-01 12:00:00', 'America/New_York', '+05:30')
-convert_tz('2999-07-01 12:00:00', 'America/New_York', 'America/New_York')
-convert_tz('2999-07-01 12:00:00', 'America/New_York', 'UTC')
-convert_tz('2999-07-01 12:00:00', 'America/Sao_Paulo', '+05:30')
-convert_tz('2999-07-01 12:00:00', 'America/Sao_Paulo', 'America/New_York')
-convert_tz('2999-07-01 12:00:00', 'America/St_Johns', '+05:30')
-convert_tz('2999-07-01 12:00:00', 'America/St_Johns', 'America/New_York')
-convert_tz('2999-07-01 12:00:00', 'America/St_Johns', 'UTC')
-convert_tz('2999-07-01 12:00:00', 'Asia/Kolkata', '+05:30')
-convert_tz('2999-07-01 12:00:00', 'Asia/Kolkata', 'America/New_York')
-convert_tz('2999-07-01 12:00:00', 'Asia/Kolkata', 'UTC')
-convert_tz('2999-07-01 12:00:00', 'Asia/Tehran', '+05:30')
-convert_tz('2999-07-01 12:00:00', 'Asia/Tehran', 'America/New_York')
-convert_tz('2999-07-01 12:00:00', 'Asia/Tehran', 'UTC')
-convert_tz('2999-07-01 12:00:00', 'Asia/Tokyo', '+05:30')
-convert_tz('2999-07-01 12:00:00', 'Asia/Tokyo', 'America/New_York')
-convert_tz('2999-07-01 12:00:00', 'Asia/Tokyo', 'UTC')
-convert_tz('2999-07-01 12:00:00', 'Europe/Budapest', '+05:30')
-convert_tz('2999-07-01 12:00:00', 'Europe/Budapest', 'America/New_York')
-convert_tz('2999-07-01 12:00:00', 'Europe/Budapest', 'UTC')
-convert_tz('2999-07-01 12:00:00', 'Europe/London', '+05:30')
-convert_tz('2999-07-01 12:00:00', 'Europe/London', 'America/New_York')
-convert_tz('2999-07-01 12:00:00', 'Europe/London', 'UTC')
-convert_tz('2999-07-01 12:00:00', 'Pacific/Apia', '+05:30')
-convert_tz('2999-07-01 12:00:00', 'Pacific/Apia', 'America/New_York')
-convert_tz('2999-07-01 12:00:00', 'Pacific/Apia', 'UTC')
-convert_tz('2999-07-01 12:00:00', 'UTC', '+05:30')
-convert_tz('2999-07-01 12:00:00', 'UTC', 'America/New_York')
-convert_tz('2999-07-01 12:00:00', 'UTC', 'UTC')
-convert_tz('3001-06-01 00:00:00', 'Africa/Casablanca', '+05:30')
-convert_tz('3001-06-01 00:00:00', 'Africa/Casablanca', 'America/New_York')
-convert_tz('3001-06-01 00:00:00', 'Africa/Casablanca', 'UTC')
-convert_tz('3001-06-01 00:00:00', 'America/New_York', '+05:30')
-convert_tz('3001-06-01 00:00:00', 'America/New_York', 'UTC')
-convert_tz('3001-06-01 00:00:00', 'America/Sao_Paulo', '+05:30')
-convert_tz('3001-06-01 00:00:00', 'America/Sao_Paulo', 'America/New_York')
-convert_tz('3001-06-01 00:00:00', 'America/St_Johns', '+05:30')
-convert_tz('3001-06-01 00:00:00', 'America/St_Johns', 'America/New_York')
-convert_tz('3001-06-01 00:00:00', 'America/St_Johns', 'UTC')
-convert_tz('3001-06-01 00:00:00', 'Asia/Kolkata', '+05:30')
-convert_tz('3001-06-01 00:00:00', 'Asia/Kolkata', 'UTC')
-convert_tz('3001-06-01 00:00:00', 'Asia/Tehran', '+05:30')
-convert_tz('3001-06-01 00:00:00', 'Asia/Tehran', 'UTC')
-convert_tz('3001-06-01 00:00:00', 'Asia/Tokyo', '+05:30')
-convert_tz('3001-06-01 00:00:00', 'Australia/Lord_Howe', '+05:30')
-convert_tz('3001-06-01 00:00:00', 'Australia/Lord_Howe', 'UTC')
-convert_tz('3001-06-01 00:00:00', 'Europe/Budapest', '+05:30')
-convert_tz('3001-06-01 00:00:00', 'Europe/Budapest', 'America/New_York')
-convert_tz('3001-06-01 00:00:00', 'Europe/Budapest', 'UTC')
-convert_tz('3001-06-01 00:00:00', 'Europe/London', '+05:30')
-convert_tz('3001-06-01 00:00:00', 'Europe/London', 'America/New_York')
-convert_tz('3001-06-01 00:00:00', 'Europe/London', 'UTC')
-convert_tz('3001-06-01 00:00:00', 'Pacific/Apia', '+05:30')
-convert_tz('3001-06-01 00:00:00', 'Pacific/Apia', 'America/New_York')
-convert_tz('3001-06-01 00:00:00', 'UTC', '+05:30')
-convert_tz('3001-06-01 00:00:00', 'UTC', 'America/New_York')
-convert_tz('3001-06-01 00:00:00', 'UTC', 'UTC')
-in Africa/Casablanca: c @ timestamp(1) <- '1969-12-31 23:59:59'
-in Africa/Casablanca: c @ timestamp(1) <- '1970-01-01 00:00:00'
-in Africa/Casablanca: c @ timestamp(1) <- '2011-12-30 12:00:00'
-in Africa/Casablanca: c @ timestamp(1) <- '2021-02-21 00:30:00'
-in Africa/Casablanca: c @ timestamp(1) <- '2024-01-01 00:00:00'
-in Africa/Casablanca: c @ timestamp(1) <- '2024-03-10 02:30:00'
-in Africa/Casablanca: c @ timestamp(1) <- '2024-03-31 01:59:59'
-in Africa/Casablanca: c @ timestamp(1) <- '2024-03-31 02:30:00'
-in Africa/Casablanca: c @ timestamp(1) <- '2024-03-31 03:00:00'
-in Africa/Casablanca: c @ timestamp(1) <- '2024-04-07 01:45:00'
-in Africa/Casablanca: c @ timestamp(1) <- '2024-07-01 12:00:00'
-in Africa/Casablanca: c @ timestamp(1) <- '2024-10-06 02:15:00'
-in Africa/Casablanca: c @ timestamp(1) <- '2024-10-27 03:00:00'
-in Africa/Casablanca: c @ timestamp(1) <- '2024-11-03 01:30:00'
-in Africa/Casablanca: c @ timestamp(1) <- '2024-11-03 01:59:59.5'
-in Africa/Casablanca: c @ timestamp(1) <- '2037-12-31 23:59:59'
-in Africa/Casablanca: c @ timestamp(1) <- '2038-07-01 00:00:00'
-in Africa/Casablanca: c @ timestamp(1) <- '2100-07-01 12:00:00'
-in Africa/Casablanca: c @ timestamp(1) <- '2999-07-01 12:00:00'
-in Africa/Casablanca: from_unixtime(0)
-in Africa/Casablanca: from_unixtime(1325203200)
-in Africa/Casablanca: from_unixtime(1709999999)
-in Africa/Casablanca: from_unixtime(1710054000)
-in Africa/Casablanca: from_unixtime(1711850400)
-in Africa/Casablanca: from_unixtime(1712416500)
-in Africa/Casablanca: from_unixtime(1730001600)
-in Africa/Casablanca: from_unixtime(1730005200)
-in Africa/Casablanca: from_unixtime(1730611800)
-in Africa/Casablanca: from_unixtime(1730615400)
-in Africa/Casablanca: from_unixtime(2147483647)
-in Africa/Casablanca: from_unixtime(4118040000)
-in Africa/Casablanca: unix_timestamp('1969-12-31 23:59:59')
-in Africa/Casablanca: unix_timestamp('1970-01-01 00:00:00')
-in Africa/Casablanca: unix_timestamp('1985-06-15 08:00:00')
-in Africa/Casablanca: unix_timestamp('2011-12-30 12:00:00')
-in Africa/Casablanca: unix_timestamp('2021-02-21 00:30:00')
-in Africa/Casablanca: unix_timestamp('2024-01-01 00:00:00')
-in Africa/Casablanca: unix_timestamp('2024-03-10 02:30:00')
-in Africa/Casablanca: unix_timestamp('2024-03-31 01:59:59')
-in Africa/Casablanca: unix_timestamp('2024-03-31 02:30:00')
-in Africa/Casablanca: unix_timestamp('2024-04-07 01:45:00')
-in Africa/Casablanca: unix_timestamp('2024-07-01 12:00:00')
-in Africa/Casablanca: unix_timestamp('2024-10-06 02:15:00')
-in Africa/Casablanca: unix_timestamp('2024-10-27 02:30:00')
-in Africa/Casablanca: unix_timestamp('2024-10-27 03:00:00')
-in Africa/Casablanca: unix_timestamp('2024-11-03 01:30:00')
-in Africa/Casablanca: unix_timestamp('2024-11-03 01:59:59.5')
-in Africa/Casablanca: unix_timestamp('2037-12-31 23:59:59')
-in Africa/Casablanca: unix_timestamp('2038-07-01 00:00:00')
-in Africa/Casablanca: unix_timestamp('2100-07-01 12:00:00')
-in Africa/Casablanca: unix_timestamp('3001-06-01 00:00:00')
-in America/New_York: c @ timestamp(1) <- '1969-12-31 23:59:59'
-in America/New_York: c @ timestamp(1) <- '1970-01-01 00:00:00'
-in America/New_York: c @ timestamp(1) <- '1985-06-15 08:00:00'
-in America/New_York: c @ timestamp(1) <- '2011-12-30 12:00:00'
-in America/New_York: c @ timestamp(1) <- '2021-02-21 00:30:00'
-in America/New_York: c @ timestamp(1) <- '2024-01-01 00:00:00'
-in America/New_York: c @ timestamp(1) <- '2024-03-10 02:30:00'
-in America/New_York: c @ timestamp(1) <- '2024-03-31 01:59:59'
-in America/New_York: c @ timestamp(1) <- '2024-03-31 02:30:00'
-in America/New_York: c @ timestamp(1) <- '2024-03-31 03:00:00'
-in America/New_York: c @ timestamp(1) <- '2024-04-07 01:45:00'
-in America/New_York: c @ timestamp(1) <- '2024-07-01 12:00:00'
-in America/New_York: c @ timestamp(1) <- '2024-10-06 02:15:00'
-in America/New_York: c @ timestamp(1) <- '2024-10-27 02:30:00'
-in America/New_York: c @ timestamp(1) <- '2024-10-27 03:00:00'
-in America/New_York: c @ timestamp(1) <- '2024-11-03 01:59:59.5'
-in America/New_York: c @ timestamp(1) <- '2037-12-31 23:59:59'
-in America/New_York: c @ timestamp(1) <- '2038-07-01 00:00:00'
-in America/New_York: c @ timestamp(1) <- '2999-07-01 12:00:00'
-in America/New_York: from_unixtime(0)
-in America/New_York: from_unixtime(1325203200)
-in America/New_York: from_unixtime(1709999999)
-in America/New_York: from_unixtime(1710054000)
-in America/New_York: from_unixtime(1710057600)
-in America/New_York: from_unixtime(1711846800)
-in America/New_York: from_unixtime(1712416500)
-in America/New_York: from_unixtime(1712418300)
-in America/New_York: from_unixtime(1730001600)
-in America/New_York: from_unixtime(1730005200)
-in America/New_York: from_unixtime(1730611800)
-in America/New_York: from_unixtime(1730615400)
-in America/New_York: from_unixtime(2147483647)
-in America/New_York: from_unixtime(4118040000)
-in America/New_York: unix_timestamp('1969-12-31 23:59:59')
-in America/New_York: unix_timestamp('2011-12-30 12:00:00')
-in America/New_York: unix_timestamp('2021-02-21 00:30:00')
-in America/New_York: unix_timestamp('2024-01-01 00:00:00')
-in America/New_York: unix_timestamp('2024-03-10 02:30:00')
-in America/New_York: unix_timestamp('2024-03-31 01:59:59')
-in America/New_York: unix_timestamp('2024-03-31 02:30:00')
-in America/New_York: unix_timestamp('2024-03-31 03:00:00')
-in America/New_York: unix_timestamp('2024-04-07 01:45:00')
-in America/New_York: unix_timestamp('2024-07-01 12:00:00')
-in America/New_York: unix_timestamp('2024-10-06 02:15:00')
-in America/New_York: unix_timestamp('2024-10-27 03:00:00')
-in America/New_York: unix_timestamp('2024-11-03 01:30:00')
-in America/New_York: unix_timestamp('2024-11-03 01:59:59.5')
-in America/New_York: unix_timestamp('2037-12-31 23:59:59')
-in America/New_York: unix_timestamp('2038-07-01 00:00:00')
-in America/New_York: unix_timestamp('2999-07-01 12:00:00')
-in America/New_York: unix_timestamp('3001-06-01 00:00:00')
-in America/Sao_Paulo: c @ timestamp(1) <- '1969-12-31 23:59:59'
-in America/Sao_Paulo: c @ timestamp(1) <- '1970-01-01 00:00:00'
-in America/Sao_Paulo: c @ timestamp(1) <- '2011-12-30 12:00:00'
-in America/Sao_Paulo: c @ timestamp(1) <- '2021-02-21 00:30:00'
-in America/Sao_Paulo: c @ timestamp(1) <- '2024-01-01 00:00:00'
-in America/Sao_Paulo: c @ timestamp(1) <- '2024-03-10 02:30:00'
-in America/Sao_Paulo: c @ timestamp(1) <- '2024-03-31 02:30:00'
-in America/Sao_Paulo: c @ timestamp(1) <- '2024-03-31 03:00:00'
-in America/Sao_Paulo: c @ timestamp(1) <- '2024-04-07 01:45:00'
-in America/Sao_Paulo: c @ timestamp(1) <- '2024-07-01 12:00:00'
-in America/Sao_Paulo: c @ timestamp(1) <- '2024-10-06 02:15:00'
-in America/Sao_Paulo: c @ timestamp(1) <- '2024-10-27 02:30:00'
-in America/Sao_Paulo: c @ timestamp(1) <- '2024-10-27 03:00:00'
-in America/Sao_Paulo: c @ timestamp(1) <- '2037-12-31 23:59:59'
-in America/Sao_Paulo: c @ timestamp(1) <- '2038-07-01 00:00:00'
-in America/Sao_Paulo: c @ timestamp(1) <- '2100-07-01 12:00:00'
-in America/Sao_Paulo: c @ timestamp(1) <- '3001-06-01 00:00:00'
-in America/Sao_Paulo: from_unixtime(1709999999)
-in America/Sao_Paulo: from_unixtime(1710054000)
-in America/Sao_Paulo: from_unixtime(1710057600)
-in America/Sao_Paulo: from_unixtime(1711846800)
-in America/Sao_Paulo: from_unixtime(1711850400)
-in America/Sao_Paulo: from_unixtime(1712416500)
-in America/Sao_Paulo: from_unixtime(1712418300)
-in America/Sao_Paulo: from_unixtime(1730001600)
-in America/Sao_Paulo: from_unixtime(1730005200)
-in America/Sao_Paulo: from_unixtime(1730611800)
-in America/Sao_Paulo: from_unixtime(2147483647)
-in America/Sao_Paulo: unix_timestamp('1969-12-31 23:59:59')
-in America/Sao_Paulo: unix_timestamp('2011-12-30 12:00:00')
-in America/Sao_Paulo: unix_timestamp('2021-02-21 00:30:00')
-in America/Sao_Paulo: unix_timestamp('2024-01-01 00:00:00')
-in America/Sao_Paulo: unix_timestamp('2024-03-10 02:30:00')
-in America/Sao_Paulo: unix_timestamp('2024-03-31 02:30:00')
-in America/Sao_Paulo: unix_timestamp('2024-03-31 03:00:00')
-in America/Sao_Paulo: unix_timestamp('2024-04-07 01:45:00')
-in America/Sao_Paulo: unix_timestamp('2024-07-01 12:00:00')
-in America/Sao_Paulo: unix_timestamp('2024-10-06 02:15:00')
-in America/Sao_Paulo: unix_timestamp('2024-10-27 02:30:00')
-in America/Sao_Paulo: unix_timestamp('2024-10-27 03:00:00')
-in America/Sao_Paulo: unix_timestamp('2024-11-03 01:30:00')
-in America/Sao_Paulo: unix_timestamp('2024-11-03 01:59:59.5')
-in America/Sao_Paulo: unix_timestamp('2037-12-31 23:59:59')
-in America/Sao_Paulo: unix_timestamp('2038-07-01 00:00:00')
-in America/Sao_Paulo: unix_timestamp('2100-07-01 12:00:00')
-in America/Sao_Paulo: unix_timestamp('3001-06-01 00:00:00')
-in America/St_Johns: c @ timestamp(1) <- '1969-12-31 23:59:59'
-in America/St_Johns: c @ timestamp(1) <- '1970-01-01 00:00:00'
-in America/St_Johns: c @ timestamp(1) <- '1985-06-15 08:00:00'
-in America/St_Johns: c @ timestamp(1) <- '2011-12-30 12:00:00'
-in America/St_Johns: c @ timestamp(1) <- '2021-02-21 00:30:00'
-in America/St_Johns: c @ timestamp(1) <- '2024-01-01 00:00:00'
-in America/St_Johns: c @ timestamp(1) <- '2024-03-10 02:30:00'
-in America/St_Johns: c @ timestamp(1) <- '2024-03-31 02:30:00'
-in America/St_Johns: c @ timestamp(1) <- '2024-03-31 03:00:00'
-in America/St_Johns: c @ timestamp(1) <- '2024-04-07 01:45:00'
-in America/St_Johns: c @ timestamp(1) <- '2024-07-01 12:00:00'
-in America/St_Johns: c @ timestamp(1) <- '2024-10-06 02:15:00'
-in America/St_Johns: c @ timestamp(1) <- '2024-10-27 02:30:00'
-in America/St_Johns: c @ timestamp(1) <- '2024-10-27 03:00:00'
-in America/St_Johns: c @ timestamp(1) <- '2024-11-03 01:30:00'
-in America/St_Johns: c @ timestamp(1) <- '2024-11-03 01:59:59.5'
-in America/St_Johns: c @ timestamp(1) <- '2037-12-31 23:59:59'
-in America/St_Johns: c @ timestamp(1) <- '2999-07-01 12:00:00'
-in America/St_Johns: c @ timestamp(1) <- '3001-06-01 00:00:00'
-in America/St_Johns: from_unixtime(0)
-in America/St_Johns: from_unixtime(1325203200)
-in America/St_Johns: from_unixtime(1709999999)
-in America/St_Johns: from_unixtime(1710054000)
-in America/St_Johns: from_unixtime(1711846800)
-in America/St_Johns: from_unixtime(1712416500)
-in America/St_Johns: from_unixtime(1712418300)
-in America/St_Johns: from_unixtime(1730001600)
-in America/St_Johns: from_unixtime(1730611800)
-in America/St_Johns: from_unixtime(1730615400)
-in America/St_Johns: from_unixtime(2147483647)
-in America/St_Johns: from_unixtime(4118040000)
-in America/St_Johns: unix_timestamp('1969-12-31 23:59:59')
-in America/St_Johns: unix_timestamp('1970-01-01 00:00:00')
-in America/St_Johns: unix_timestamp('1985-06-15 08:00:00')
-in America/St_Johns: unix_timestamp('2011-12-30 12:00:00')
-in America/St_Johns: unix_timestamp('2021-02-21 00:30:00')
-in America/St_Johns: unix_timestamp('2024-01-01 00:00:00')
-in America/St_Johns: unix_timestamp('2024-03-10 02:30:00')
-in America/St_Johns: unix_timestamp('2024-04-07 01:45:00')
-in America/St_Johns: unix_timestamp('2024-07-01 12:00:00')
-in America/St_Johns: unix_timestamp('2024-10-06 02:15:00')
-in America/St_Johns: unix_timestamp('2024-10-27 02:30:00')
-in America/St_Johns: unix_timestamp('2024-10-27 03:00:00')
-in America/St_Johns: unix_timestamp('2024-11-03 01:30:00')
-in America/St_Johns: unix_timestamp('2024-11-03 01:59:59.5')
-in America/St_Johns: unix_timestamp('2999-07-01 12:00:00')
-in America/St_Johns: unix_timestamp('3001-06-01 00:00:00')
-in Asia/Kolkata: c @ timestamp(1) <- '1969-12-31 23:59:59'
-in Asia/Kolkata: c @ timestamp(1) <- '1985-06-15 08:00:00'
-in Asia/Kolkata: c @ timestamp(1) <- '2011-12-30 12:00:00'
-in Asia/Kolkata: c @ timestamp(1) <- '2024-01-01 00:00:00'
-in Asia/Kolkata: c @ timestamp(1) <- '2024-03-10 02:30:00'
-in Asia/Kolkata: c @ timestamp(1) <- '2024-03-31 01:59:59'
-in Asia/Kolkata: c @ timestamp(1) <- '2024-03-31 02:30:00'
-in Asia/Kolkata: c @ timestamp(1) <- '2024-03-31 03:00:00'
-in Asia/Kolkata: c @ timestamp(1) <- '2024-04-07 01:45:00'
-in Asia/Kolkata: c @ timestamp(1) <- '2024-07-01 12:00:00'
-in Asia/Kolkata: c @ timestamp(1) <- '2024-10-06 02:15:00'
-in Asia/Kolkata: c @ timestamp(1) <- '2024-10-27 03:00:00'
-in Asia/Kolkata: c @ timestamp(1) <- '2024-11-03 01:30:00'
-in Asia/Kolkata: c @ timestamp(1) <- '2024-11-03 01:59:59.5'
-in Asia/Kolkata: c @ timestamp(1) <- '2037-12-31 23:59:59'
-in Asia/Kolkata: c @ timestamp(1) <- '2038-07-01 00:00:00'
-in Asia/Kolkata: c @ timestamp(1) <- '2100-07-01 12:00:00'
-in Asia/Kolkata: from_unixtime(0)
-in Asia/Kolkata: from_unixtime(1325203200)
-in Asia/Kolkata: from_unixtime(1709999999)
-in Asia/Kolkata: from_unixtime(1710054000)
-in Asia/Kolkata: from_unixtime(1710057600)
-in Asia/Kolkata: from_unixtime(1711846800)
-in Asia/Kolkata: from_unixtime(1712418300)
-in Asia/Kolkata: from_unixtime(1730001600)
-in Asia/Kolkata: from_unixtime(1730005200)
-in Asia/Kolkata: from_unixtime(1730611800)
-in Asia/Kolkata: from_unixtime(2147483647)
-in Asia/Kolkata: unix_timestamp('1969-12-31 23:59:59')
-in Asia/Kolkata: unix_timestamp('1970-01-01 00:00:00')
-in Asia/Kolkata: unix_timestamp('1985-06-15 08:00:00')
-in Asia/Kolkata: unix_timestamp('2011-12-30 12:00:00')
-in Asia/Kolkata: unix_timestamp('2024-01-01 00:00:00')
-in Asia/Kolkata: unix_timestamp('2024-03-10 02:30:00')
-in Asia/Kolkata: unix_timestamp('2024-03-31 01:59:59')
-in Asia/Kolkata: unix_timestamp('2024-03-31 02:30:00')
-in Asia/Kolkata: unix_timestamp('2024-03-31 03:00:00')
-in Asia/Kolkata: unix_timestamp('2024-04-07 01:45:00')
-in Asia/Kolkata: unix_timestamp('2024-07-01 12:00:00')
-in Asia/Kolkata: unix_timestamp('2024-10-06 02:15:00')
-in Asia/Kolkata: unix_timestamp('2024-10-27 02:30:00')
-in Asia/Kolkata: unix_timestamp('2024-10-27 03:00:00')
-in Asia/Kolkata: unix_timestamp('2024-11-03 01:59:59.5')
-in Asia/Kolkata: unix_timestamp('2037-12-31 23:59:59')
-in Asia/Kolkata: unix_timestamp('2038-07-01 00:00:00')
-in Asia/Kolkata: unix_timestamp('2999-07-01 12:00:00')
-in Asia/Kolkata: unix_timestamp('3001-06-01 00:00:00')
-in Asia/Tehran: c @ timestamp(1) <- '1969-12-31 23:59:59'
-in Asia/Tehran: c @ timestamp(1) <- '1970-01-01 00:00:00'
-in Asia/Tehran: c @ timestamp(1) <- '2011-12-30 12:00:00'
-in Asia/Tehran: c @ timestamp(1) <- '2021-02-21 00:30:00'
-in Asia/Tehran: c @ timestamp(1) <- '2024-01-01 00:00:00'
-in Asia/Tehran: c @ timestamp(1) <- '2024-03-10 02:30:00'
-in Asia/Tehran: c @ timestamp(1) <- '2024-03-31 01:59:59'
-in Asia/Tehran: c @ timestamp(1) <- '2024-03-31 02:30:00'
-in Asia/Tehran: c @ timestamp(1) <- '2024-03-31 03:00:00'
-in Asia/Tehran: c @ timestamp(1) <- '2024-04-07 01:45:00'
-in Asia/Tehran: c @ timestamp(1) <- '2024-07-01 12:00:00'
-in Asia/Tehran: c @ timestamp(1) <- '2024-10-06 02:15:00'
-in Asia/Tehran: c @ timestamp(1) <- '2024-10-27 02:30:00'
-in Asia/Tehran: c @ timestamp(1) <- '2024-10-27 03:00:00'
-in Asia/Tehran: c @ timestamp(1) <- '2024-11-03 01:30:00'
-in Asia/Tehran: c @ timestamp(1) <- '2024-11-03 01:59:59.5'
-in Asia/Tehran: c @ timestamp(1) <- '2037-12-31 23:59:59'
-in Asia/Tehran: c @ timestamp(1) <- '2100-07-01 12:00:00'
-in Asia/Tehran: c @ timestamp(1) <- '2999-07-01 12:00:00'
-in Asia/Tehran: c @ timestamp(1) <- '3001-06-01 00:00:00'
-in Asia/Tehran: from_unixtime(0)
-in Asia/Tehran: from_unixtime(1325203200)
-in Asia/Tehran: from_unixtime(1709999999)
-in Asia/Tehran: from_unixtime(1710054000)
-in Asia/Tehran: from_unixtime(1710057600)
-in Asia/Tehran: from_unixtime(1711846800)
-in Asia/Tehran: from_unixtime(1711850400)
-in Asia/Tehran: from_unixtime(1712416500)
-in Asia/Tehran: from_unixtime(1730001600)
-in Asia/Tehran: from_unixtime(1730005200)
-in Asia/Tehran: from_unixtime(1730611800)
-in Asia/Tehran: from_unixtime(1730615400)
-in Asia/Tehran: from_unixtime(2147483647)
-in Asia/Tehran: from_unixtime(4118040000)
-in Asia/Tehran: unix_timestamp('1970-01-01 00:00:00')
-in Asia/Tehran: unix_timestamp('1985-06-15 08:00:00')
-in Asia/Tehran: unix_timestamp('2011-12-30 12:00:00')
-in Asia/Tehran: unix_timestamp('2021-02-21 00:30:00')
-in Asia/Tehran: unix_timestamp('2024-01-01 00:00:00')
-in Asia/Tehran: unix_timestamp('2024-03-31 01:59:59')
-in Asia/Tehran: unix_timestamp('2024-03-31 02:30:00')
-in Asia/Tehran: unix_timestamp('2024-03-31 03:00:00')
-in Asia/Tehran: unix_timestamp('2024-04-07 01:45:00')
-in Asia/Tehran: unix_timestamp('2024-07-01 12:00:00')
-in Asia/Tehran: unix_timestamp('2024-10-27 02:30:00')
-in Asia/Tehran: unix_timestamp('2037-12-31 23:59:59')
-in Asia/Tehran: unix_timestamp('2038-07-01 00:00:00')
-in Asia/Tehran: unix_timestamp('3001-06-01 00:00:00')
-in Asia/Tokyo: c @ timestamp(1) <- '1969-12-31 23:59:59'
-in Asia/Tokyo: c @ timestamp(1) <- '1970-01-01 00:00:00'
-in Asia/Tokyo: c @ timestamp(1) <- '2011-12-30 12:00:00'
-in Asia/Tokyo: c @ timestamp(1) <- '2021-02-21 00:30:00'
-in Asia/Tokyo: c @ timestamp(1) <- '2024-03-10 02:30:00'
-in Asia/Tokyo: c @ timestamp(1) <- '2024-03-31 01:59:59'
-in Asia/Tokyo: c @ timestamp(1) <- '2024-03-31 02:30:00'
-in Asia/Tokyo: c @ timestamp(1) <- '2024-03-31 03:00:00'
-in Asia/Tokyo: c @ timestamp(1) <- '2024-07-01 12:00:00'
-in Asia/Tokyo: c @ timestamp(1) <- '2024-10-06 02:15:00'
-in Asia/Tokyo: c @ timestamp(1) <- '2024-10-27 02:30:00'
-in Asia/Tokyo: c @ timestamp(1) <- '2024-10-27 03:00:00'
-in Asia/Tokyo: c @ timestamp(1) <- '2024-11-03 01:30:00'
-in Asia/Tokyo: c @ timestamp(1) <- '2024-11-03 01:59:59.5'
-in Asia/Tokyo: c @ timestamp(1) <- '2037-12-31 23:59:59'
-in Asia/Tokyo: c @ timestamp(1) <- '2038-07-01 00:00:00'
-in Asia/Tokyo: c @ timestamp(1) <- '2100-07-01 12:00:00'
-in Asia/Tokyo: c @ timestamp(1) <- '3001-06-01 00:00:00'
-in Asia/Tokyo: from_unixtime(1325203200)
-in Asia/Tokyo: from_unixtime(1709999999)
-in Asia/Tokyo: from_unixtime(1710054000)
-in Asia/Tokyo: from_unixtime(1710057600)
-in Asia/Tokyo: from_unixtime(1711846800)
-in Asia/Tokyo: from_unixtime(1711850400)
-in Asia/Tokyo: from_unixtime(1712416500)
-in Asia/Tokyo: from_unixtime(1712418300)
-in Asia/Tokyo: from_unixtime(1730001600)
-in Asia/Tokyo: from_unixtime(1730005200)
-in Asia/Tokyo: from_unixtime(1730611800)
-in Asia/Tokyo: from_unixtime(1730615400)
-in Asia/Tokyo: from_unixtime(2147483647)
-in Asia/Tokyo: from_unixtime(4118040000)
-in Asia/Tokyo: unix_timestamp('1970-01-01 00:00:00')
-in Asia/Tokyo: unix_timestamp('1985-06-15 08:00:00')
-in Asia/Tokyo: unix_timestamp('2011-12-30 12:00:00')
-in Asia/Tokyo: unix_timestamp('2024-01-01 00:00:00')
-in Asia/Tokyo: unix_timestamp('2024-03-31 01:59:59')
-in Asia/Tokyo: unix_timestamp('2024-03-31 02:30:00')
-in Asia/Tokyo: unix_timestamp('2024-03-31 03:00:00')
-in Asia/Tokyo: unix_timestamp('2024-07-01 12:00:00')
-in Asia/Tokyo: unix_timestamp('2024-10-06 02:15:00')
-in Asia/Tokyo: unix_timestamp('2024-10-27 02:30:00')
-in Asia/Tokyo: unix_timestamp('2024-11-03 01:30:00')
-in Asia/Tokyo: unix_timestamp('2024-11-03 01:59:59.5')
-in Asia/Tokyo: unix_timestamp('2037-12-31 23:59:59')
-in Asia/Tokyo: unix_timestamp('2038-07-01 00:00:00')
-in Asia/Tokyo: unix_timestamp('2100-07-01 12:00:00')
-in Asia/Tokyo: unix_timestamp('2999-07-01 12:00:00')
-in Australia/Lord_Howe: c @ timestamp(1) <- '1969-12-31 23:59:59'
-in Australia/Lord_Howe: c @ timestamp(1) <- '1970-01-01 00:00:00'
-in Australia/Lord_Howe: c @ timestamp(1) <- '1985-06-15 08:00:00'
-in Australia/Lord_Howe: c @ timestamp(1) <- '2021-02-21 00:30:00'
-in Australia/Lord_Howe: c @ timestamp(1) <- '2024-01-01 00:00:00'
-in Australia/Lord_Howe: c @ timestamp(1) <- '2024-03-10 02:30:00'
-in Australia/Lord_Howe: c @ timestamp(1) <- '2024-03-31 02:30:00'
-in Australia/Lord_Howe: c @ timestamp(1) <- '2024-03-31 03:00:00'
-in Australia/Lord_Howe: c @ timestamp(1) <- '2024-07-01 12:00:00'
-in Australia/Lord_Howe: c @ timestamp(1) <- '2024-10-06 02:15:00'
-in Australia/Lord_Howe: c @ timestamp(1) <- '2024-10-27 02:30:00'
-in Australia/Lord_Howe: c @ timestamp(1) <- '2024-10-27 03:00:00'
-in Australia/Lord_Howe: c @ timestamp(1) <- '2024-11-03 01:30:00'
-in Australia/Lord_Howe: c @ timestamp(1) <- '2038-07-01 00:00:00'
-in Australia/Lord_Howe: c @ timestamp(1) <- '2100-07-01 12:00:00'
-in Australia/Lord_Howe: c @ timestamp(1) <- '2999-07-01 12:00:00'
-in Australia/Lord_Howe: c @ timestamp(1) <- '3001-06-01 00:00:00'
-in Australia/Lord_Howe: from_unixtime(1325203200)
-in Australia/Lord_Howe: from_unixtime(1709999999)
-in Australia/Lord_Howe: from_unixtime(1710054000)
-in Australia/Lord_Howe: from_unixtime(1711846800)
-in Australia/Lord_Howe: from_unixtime(1711850400)
-in Australia/Lord_Howe: from_unixtime(1712418300)
-in Australia/Lord_Howe: from_unixtime(1730001600)
-in Australia/Lord_Howe: from_unixtime(1730005200)
-in Australia/Lord_Howe: from_unixtime(1730611800)
-in Australia/Lord_Howe: from_unixtime(1730615400)
-in Australia/Lord_Howe: from_unixtime(2147483647)
-in Australia/Lord_Howe: unix_timestamp('1969-12-31 23:59:59')
-in Australia/Lord_Howe: unix_timestamp('1970-01-01 00:00:00')
-in Australia/Lord_Howe: unix_timestamp('1985-06-15 08:00:00')
-in Australia/Lord_Howe: unix_timestamp('2011-12-30 12:00:00')
-in Australia/Lord_Howe: unix_timestamp('2021-02-21 00:30:00')
-in Australia/Lord_Howe: unix_timestamp('2024-03-10 02:30:00')
-in Australia/Lord_Howe: unix_timestamp('2024-03-31 01:59:59')
-in Australia/Lord_Howe: unix_timestamp('2024-03-31 03:00:00')
-in Australia/Lord_Howe: unix_timestamp('2024-04-07 01:45:00')
-in Australia/Lord_Howe: unix_timestamp('2024-07-01 12:00:00')
-in Australia/Lord_Howe: unix_timestamp('2024-10-27 02:30:00')
-in Australia/Lord_Howe: unix_timestamp('2024-10-27 03:00:00')
-in Australia/Lord_Howe: unix_timestamp('2024-11-03 01:59:59.5')
-in Australia/Lord_Howe: unix_timestamp('2038-07-01 00:00:00')
-in Australia/Lord_Howe: unix_timestamp('2100-07-01 12:00:00')
-in Australia/Lord_Howe: unix_timestamp('2999-07-01 12:00:00')
-in Australia/Lord_Howe: unix_timestamp('3001-06-01 00:00:00')
-in Europe/Budapest: c @ timestamp(1) <- '1970-01-01 00:00:00'
-in Europe/Budapest: c @ timestamp(1) <- '1985-06-15 08:00:00'
-in Europe/Budapest: c @ timestamp(1) <- '2011-12-30 12:00:00'
-in Europe/Budapest: c @ timestamp(1) <- '2024-01-01 00:00:00'
-in Europe/Budapest: c @ timestamp(1) <- '2024-03-31 01:59:59'
-in Europe/Budapest: c @ timestamp(1) <- '2024-03-31 03:00:00'
-in Europe/Budapest: c @ timestamp(1) <- '2024-04-07 01:45:00'
-in Europe/Budapest: c @ timestamp(1) <- '2024-07-01 12:00:00'
-in Europe/Budapest: c @ timestamp(1) <- '2024-10-06 02:15:00'
-in Europe/Budapest: c @ timestamp(1) <- '2024-10-27 02:30:00'
-in Europe/Budapest: c @ timestamp(1) <- '2024-10-27 03:00:00'
-in Europe/Budapest: c @ timestamp(1) <- '2024-11-03 01:59:59.5'
-in Europe/Budapest: c @ timestamp(1) <- '2037-12-31 23:59:59'
-in Europe/Budapest: c @ timestamp(1) <- '2038-07-01 00:00:00'
-in Europe/Budapest: c @ timestamp(1) <- '2999-07-01 12:00:00'
-in Europe/Budapest: from_unixtime(0)
-in Europe/Budapest: from_unixtime(1325203200)
-in Europe/Budapest: from_unixtime(1710054000)
-in Europe/Budapest: from_unixtime(1710057600)
-in Europe/Budapest: from_unixtime(1711846800)
-in Europe/Budapest: from_unixtime(1711850400)
-in Europe/Budapest: from_unixtime(1712416500)
-in Europe/Budapest: from_unixtime(1730001600)
-in Europe/Budapest: from_unixtime(1730005200)
-in Europe/Budapest: from_unixtime(1730611800)
-in Europe/Budapest: from_unixtime(4118040000)
-in Europe/Budapest: unix_timestamp('1969-12-31 23:59:59')
-in Europe/Budapest: unix_timestamp('1985-06-15 08:00:00')
-in Europe/Budapest: unix_timestamp('2021-02-21 00:30:00')
-in Europe/Budapest: unix_timestamp('2024-01-01 00:00:00')
-in Europe/Budapest: unix_timestamp('2024-03-10 02:30:00')
-in Europe/Budapest: unix_timestamp('2024-03-31 01:59:59')
-in Europe/Budapest: unix_timestamp('2024-03-31 02:30:00')
-in Europe/Budapest: unix_timestamp('2024-03-31 03:00:00')
-in Europe/Budapest: unix_timestamp('2024-04-07 01:45:00')
-in Europe/Budapest: unix_timestamp('2024-07-01 12:00:00')
-in Europe/Budapest: unix_timestamp('2024-10-27 02:30:00')
-in Europe/Budapest: unix_timestamp('2024-10-27 03:00:00')
-in Europe/Budapest: unix_timestamp('2024-11-03 01:30:00')
-in Europe/Budapest: unix_timestamp('2024-11-03 01:59:59.5')
-in Europe/Budapest: unix_timestamp('2037-12-31 23:59:59')
-in Europe/Budapest: unix_timestamp('2038-07-01 00:00:00')
-in Europe/Budapest: unix_timestamp('2100-07-01 12:00:00')
-in Europe/Budapest: unix_timestamp('2999-07-01 12:00:00')
-in Europe/Budapest: unix_timestamp('3001-06-01 00:00:00')
-in Europe/London: c @ timestamp(1) <- '1969-12-31 23:59:59'
-in Europe/London: c @ timestamp(1) <- '1970-01-01 00:00:00'
-in Europe/London: c @ timestamp(1) <- '1985-06-15 08:00:00'
-in Europe/London: c @ timestamp(1) <- '2011-12-30 12:00:00'
-in Europe/London: c @ timestamp(1) <- '2024-01-01 00:00:00'
-in Europe/London: c @ timestamp(1) <- '2024-03-10 02:30:00'
-in Europe/London: c @ timestamp(1) <- '2024-03-31 01:59:59'
-in Europe/London: c @ timestamp(1) <- '2024-03-31 02:30:00'
-in Europe/London: c @ timestamp(1) <- '2024-03-31 03:00:00'
-in Europe/London: c @ timestamp(1) <- '2024-04-07 01:45:00'
-in Europe/London: c @ timestamp(1) <- '2024-07-01 12:00:00'
-in Europe/London: c @ timestamp(1) <- '2024-10-06 02:15:00'
-in Europe/London: c @ timestamp(1) <- '2024-10-27 02:30:00'
-in Europe/London: c @ timestamp(1) <- '2024-10-27 03:00:00'
-in Europe/London: c @ timestamp(1) <- '2024-11-03 01:30:00'
-in Europe/London: c @ timestamp(1) <- '2037-12-31 23:59:59'
-in Europe/London: c @ timestamp(1) <- '2038-07-01 00:00:00'
-in Europe/London: c @ timestamp(1) <- '2100-07-01 12:00:00'
-in Europe/London: c @ timestamp(1) <- '2999-07-01 12:00:00'
-in Europe/London: c @ timestamp(1) <- '3001-06-01 00:00:00'
-in Europe/London: from_unixtime(0)
-in Europe/London: from_unixtime(1325203200)
-in Europe/London: from_unixtime(1710054000)
-in Europe/London: from_unixtime(1710057600)
-in Europe/London: from_unixtime(1711846800)
-in Europe/London: from_unixtime(1711850400)
-in Europe/London: from_unixtime(1712416500)
-in Europe/London: from_unixtime(1712418300)
-in Europe/London: from_unixtime(1730611800)
-in Europe/London: from_unixtime(1730615400)
-in Europe/London: from_unixtime(2147483647)
-in Europe/London: from_unixtime(4118040000)
-in Europe/London: unix_timestamp('1970-01-01 00:00:00')
-in Europe/London: unix_timestamp('2011-12-30 12:00:00')
-in Europe/London: unix_timestamp('2024-03-10 02:30:00')
-in Europe/London: unix_timestamp('2024-03-31 01:59:59')
-in Europe/London: unix_timestamp('2024-03-31 02:30:00')
-in Europe/London: unix_timestamp('2024-03-31 03:00:00')
-in Europe/London: unix_timestamp('2024-04-07 01:45:00')
-in Europe/London: unix_timestamp('2024-07-01 12:00:00')
-in Europe/London: unix_timestamp('2024-10-06 02:15:00')
-in Europe/London: unix_timestamp('2024-10-27 03:00:00')
-in Europe/London: unix_timestamp('2024-11-03 01:30:00')
-in Europe/London: unix_timestamp('2024-11-03 01:59:59.5')
-in Europe/London: unix_timestamp('2038-07-01 00:00:00')
-in Europe/London: unix_timestamp('2999-07-01 12:00:00')
-in Europe/London: unix_timestamp('3001-06-01 00:00:00')
-in Pacific/Apia: c @ timestamp(1) <- '1969-12-31 23:59:59'
-in Pacific/Apia: c @ timestamp(1) <- '1970-01-01 00:00:00'
-in Pacific/Apia: c @ timestamp(1) <- '1985-06-15 08:00:00'
-in Pacific/Apia: c @ timestamp(1) <- '2021-02-21 00:30:00'
-in Pacific/Apia: c @ timestamp(1) <- '2024-01-01 00:00:00'
-in Pacific/Apia: c @ timestamp(1) <- '2024-03-10 02:30:00'
-in Pacific/Apia: c @ timestamp(1) <- '2024-03-31 01:59:59'
-in Pacific/Apia: c @ timestamp(1) <- '2024-03-31 03:00:00'
-in Pacific/Apia: c @ timestamp(1) <- '2024-04-07 01:45:00'
-in Pacific/Apia: c @ timestamp(1) <- '2024-07-01 12:00:00'
-in Pacific/Apia: c @ timestamp(1) <- '2024-10-06 02:15:00'
-in Pacific/Apia: c @ timestamp(1) <- '2024-10-27 02:30:00'
-in Pacific/Apia: c @ timestamp(1) <- '2024-10-27 03:00:00'
-in Pacific/Apia: c @ timestamp(1) <- '2024-11-03 01:30:00'
-in Pacific/Apia: c @ timestamp(1) <- '2037-12-31 23:59:59'
-in Pacific/Apia: c @ timestamp(1) <- '2100-07-01 12:00:00'
-in Pacific/Apia: c @ timestamp(1) <- '3001-06-01 00:00:00'
-in Pacific/Apia: from_unixtime(0)
-in Pacific/Apia: from_unixtime(1325203200)
-in Pacific/Apia: from_unixtime(1709999999)
-in Pacific/Apia: from_unixtime(1710054000)
-in Pacific/Apia: from_unixtime(1710057600)
-in Pacific/Apia: from_unixtime(1711850400)
-in Pacific/Apia: from_unixtime(1712416500)
-in Pacific/Apia: from_unixtime(1712418300)
-in Pacific/Apia: from_unixtime(1730001600)
-in Pacific/Apia: from_unixtime(1730005200)
-in Pacific/Apia: from_unixtime(1730611800)
-in Pacific/Apia: from_unixtime(2147483647)
-in Pacific/Apia: from_unixtime(4118040000)
-in Pacific/Apia: unix_timestamp('1969-12-31 23:59:59')
-in Pacific/Apia: unix_timestamp('1970-01-01 00:00:00')
-in Pacific/Apia: unix_timestamp('1985-06-15 08:00:00')
-in Pacific/Apia: unix_timestamp('2011-12-30 12:00:00')
-in Pacific/Apia: unix_timestamp('2021-02-21 00:30:00')
-in Pacific/Apia: unix_timestamp('2024-01-01 00:00:00')
-in Pacific/Apia: unix_timestamp('2024-03-10 02:30:00')
-in Pacific/Apia: unix_timestamp('2024-03-31 02:30:00')
-in Pacific/Apia: unix_timestamp('2024-03-31 03:00:00')
-in Pacific/Apia: unix_timestamp('2024-04-07 01:45:00')
-in Pacific/Apia: unix_timestamp('2024-07-01 12:00:00')
-in Pacific/Apia: unix_timestamp('2024-10-06 02:15:00')
-in Pacific/Apia: unix_timestamp('2024-11-03 01:30:00')
-in Pacific/Apia: unix_timestamp('2024-11-03 01:59:59.5')
-in Pacific/Apia: unix_timestamp('2037-12-31 23:59:59')
-in Pacific/Apia: unix_timestamp('2100-07-01 12:00:00')
-in Pacific/Apia: unix_timestamp('2999-07-01 12:00:00')
-in UTC: c @ timestamp(1) <- '1969-12-31 23:59:59'
-in UTC: c @ timestamp(1) <- '1970-01-01 00:00:00'
-in UTC: c @ timestamp(1) <- '1985-06-15 08:00:00'
-in UTC: c @ timestamp(1) <- '2021-02-21 00:30:00'
-in UTC: c @ timestamp(1) <- '2024-01-01 00:00:00'
-in UTC: c @ timestamp(1) <- '2024-03-10 02:30:00'
-in UTC: c @ timestamp(1) <- '2024-03-31 02:30:00'
-in UTC: c @ timestamp(1) <- '2024-03-31 03:00:00'
-in UTC: c @ timestamp(1) <- '2024-07-01 12:00:00'
-in UTC: c @ timestamp(1) <- '2024-10-27 02:30:00'
-in UTC: c @ timestamp(1) <- '2024-11-03 01:30:00'
-in UTC: c @ timestamp(1) <- '2037-12-31 23:59:59'
-in UTC: c @ timestamp(1) <- '2100-07-01 12:00:00'
-in UTC: c @ timestamp(1) <- '2999-07-01 12:00:00'
-in UTC: c @ timestamp(1) <- '3001-06-01 00:00:00'
-in UTC: from_unixtime(0)
-in UTC: from_unixtime(1709999999)
-in UTC: from_unixtime(1710057600)
-in UTC: from_unixtime(1712416500)
-in UTC: from_unixtime(1712418300)
-in UTC: from_unixtime(1730001600)
-in UTC: from_unixtime(1730611800)
-in UTC: from_unixtime(2147483647)
-in UTC: from_unixtime(4118040000)
-in UTC: unix_timestamp('1969-12-31 23:59:59')
-in UTC: unix_timestamp('1970-01-01 00:00:00')
-in UTC: unix_timestamp('1985-06-15 08:00:00')
-in UTC: unix_timestamp('2011-12-30 12:00:00')
-in UTC: unix_timestamp('2021-02-21 00:30:00')
-in UTC: unix_timestamp('2024-01-01 00:00:00')
-in UTC: unix_timestamp('2024-03-10 02:30:00')
-in UTC: unix_timestamp('2024-03-31 01:59:59')
-in UTC: unix_timestamp('2024-03-31 02:30:00')
-in UTC: unix_timestamp('2024-03-31 03:00:00')
-in UTC: unix_timestamp('2024-04-07 01:45:00')
-in UTC: unix_timestamp('2024-07-01 12:00:00')
-in UTC: unix_timestamp('2024-10-06 02:15:00')
-in UTC: unix_timestamp('2024-10-27 03:00:00')
-in UTC: unix_timestamp('2024-11-03 01:30:00')
-in UTC: unix_timestamp('2024-11-03 01:59:59.5')
-in UTC: unix_timestamp('2038-07-01 00:00:00')
-in UTC: unix_timestamp('2100-07-01 12:00:00')
-in UTC: unix_timestamp('2999-07-01 12:00:00')
-in UTC: unix_timestamp('3001-06-01 00:00:00')
+convert_tz('1969-12-31 23:59:59', 'Africa/Casablanca', '+05:30')	= 12 128 63 19 0	'1969-12-31 23:59:59'	
+convert_tz('1969-12-31 23:59:59', 'Africa/Casablanca', 'America/New_York')	= 12 128 63 19 0	'1969-12-31 23:59:59'	
+convert_tz('1969-12-31 23:59:59', 'America/New_York', '+05:30')	= 12 128 63 19 0	'1970-01-01 10:29:59'	
+convert_tz('1969-12-31 23:59:59', 'America/New_York', 'America/New_York')	= 12 128 63 19 0	'1969-12-31 23:59:59'	
+convert_tz('1969-12-31 23:59:59', 'America/New_York', 'UTC')	= 12 128 63 19 0	'1970-01-01 04:59:59'	
+convert_tz('1969-12-31 23:59:59', 'America/Sao_Paulo', '+05:30')	= 12 128 63 19 0	'1970-01-01 08:29:59'	
+convert_tz('1969-12-31 23:59:59', 'America/Sao_Paulo', 'America/New_York')	= 12 128 63 19 0	'1969-12-31 21:59:59'	
+convert_tz('1969-12-31 23:59:59', 'America/Sao_Paulo', 'UTC')	= 12 128 63 19 0	'1970-01-01 02:59:59'	
+convert_tz('1969-12-31 23:59:59', 'America/St_Johns', 'America/New_York')	= 12 128 63 19 0	'1969-12-31 22:29:59'	
+convert_tz('1969-12-31 23:59:59', 'America/St_Johns', 'UTC')	= 12 128 63 19 0	'1970-01-01 03:29:59'	
+convert_tz('1969-12-31 23:59:59', 'Asia/Kolkata', '+05:30')	= 12 128 63 19 0	'1969-12-31 23:59:59'	
+convert_tz('1969-12-31 23:59:59', 'Asia/Kolkata', 'America/New_York')	= 12 128 63 19 0	'1969-12-31 23:59:59'	
+convert_tz('1969-12-31 23:59:59', 'Asia/Kolkata', 'UTC')	= 12 128 63 19 0	'1969-12-31 23:59:59'	
+convert_tz('1969-12-31 23:59:59', 'Asia/Tehran', '+05:30')	= 12 128 63 19 0	'1969-12-31 23:59:59'	
+convert_tz('1969-12-31 23:59:59', 'Asia/Tehran', 'UTC')	= 12 128 63 19 0	'1969-12-31 23:59:59'	
+convert_tz('1969-12-31 23:59:59', 'Asia/Tokyo', '+05:30')	= 12 128 63 19 0	'1969-12-31 23:59:59'	
+convert_tz('1969-12-31 23:59:59', 'Asia/Tokyo', 'UTC')	= 12 128 63 19 0	'1969-12-31 23:59:59'	
+convert_tz('1969-12-31 23:59:59', 'Australia/Lord_Howe', 'America/New_York')	= 12 128 63 19 0	'1969-12-31 23:59:59'	
+convert_tz('1969-12-31 23:59:59', 'Australia/Lord_Howe', 'UTC')	= 12 128 63 19 0	'1969-12-31 23:59:59'	
+convert_tz('1969-12-31 23:59:59', 'Europe/Budapest', '+05:30')	= 12 128 63 19 0	'1969-12-31 23:59:59'	
+convert_tz('1969-12-31 23:59:59', 'Europe/Budapest', 'America/New_York')	= 12 128 63 19 0	'1969-12-31 23:59:59'	
+convert_tz('1969-12-31 23:59:59', 'Europe/London', '+05:30')	= 12 128 63 19 0	'1969-12-31 23:59:59'	
+convert_tz('1969-12-31 23:59:59', 'Europe/London', 'America/New_York')	= 12 128 63 19 0	'1969-12-31 23:59:59'	
+convert_tz('1969-12-31 23:59:59', 'Pacific/Apia', '+05:30')	= 12 128 63 19 0	'1970-01-01 16:29:59'	
+convert_tz('1969-12-31 23:59:59', 'Pacific/Apia', 'America/New_York')	= 12 128 63 19 0	'1970-01-01 05:59:59'	
+convert_tz('1969-12-31 23:59:59', 'Pacific/Apia', 'UTC')	= 12 128 63 19 0	'1970-01-01 10:59:59'	
+convert_tz('1969-12-31 23:59:59', 'UTC', '+05:30')	= 12 128 63 19 0	'1969-12-31 23:59:59'	
+convert_tz('1969-12-31 23:59:59', 'UTC', 'America/New_York')	= 12 128 63 19 0	'1969-12-31 23:59:59'	
+convert_tz('1969-12-31 23:59:59', 'UTC', 'UTC')	= 12 128 63 19 0	'1969-12-31 23:59:59'	
+convert_tz('1970-01-01 00:00:00', 'Africa/Casablanca', 'America/New_York')	= 12 128 63 19 0	'1970-01-01 00:00:00'	
+convert_tz('1970-01-01 00:00:00', 'Africa/Casablanca', 'UTC')	= 12 128 63 19 0	'1970-01-01 00:00:00'	
+convert_tz('1970-01-01 00:00:00', 'America/New_York', '+05:30')	= 12 128 63 19 0	'1970-01-01 10:30:00'	
+convert_tz('1970-01-01 00:00:00', 'America/New_York', 'America/New_York')	= 12 128 63 19 0	'1970-01-01 00:00:00'	
+convert_tz('1970-01-01 00:00:00', 'America/New_York', 'UTC')	= 12 128 63 19 0	'1970-01-01 05:00:00'	
+convert_tz('1970-01-01 00:00:00', 'America/Sao_Paulo', '+05:30')	= 12 128 63 19 0	'1970-01-01 08:30:00'	
+convert_tz('1970-01-01 00:00:00', 'America/Sao_Paulo', 'America/New_York')	= 12 128 63 19 0	'1969-12-31 22:00:00'	
+convert_tz('1970-01-01 00:00:00', 'America/Sao_Paulo', 'UTC')	= 12 128 63 19 0	'1970-01-01 03:00:00'	
+convert_tz('1970-01-01 00:00:00', 'America/St_Johns', '+05:30')	= 12 128 63 19 0	'1970-01-01 09:00:00'	
+convert_tz('1970-01-01 00:00:00', 'America/St_Johns', 'America/New_York')	= 12 128 63 19 0	'1969-12-31 22:30:00'	
+convert_tz('1970-01-01 00:00:00', 'America/St_Johns', 'UTC')	= 12 128 63 19 0	'1970-01-01 03:30:00'	
+convert_tz('1970-01-01 00:00:00', 'Asia/Kolkata', '+05:30')	= 12 128 63 19 0	'1970-01-01 00:00:00'	
+convert_tz('1970-01-01 00:00:00', 'Asia/Kolkata', 'America/New_York')	= 12 128 63 19 0	'1970-01-01 00:00:00'	
+convert_tz('1970-01-01 00:00:00', 'Asia/Kolkata', 'UTC')	= 12 128 63 19 0	'1970-01-01 00:00:00'	
+convert_tz('1970-01-01 00:00:00', 'Asia/Tehran', '+05:30')	= 12 128 63 19 0	'1970-01-01 00:00:00'	
+convert_tz('1970-01-01 00:00:00', 'Asia/Tehran', 'America/New_York')	= 12 128 63 19 0	'1970-01-01 00:00:00'	
+convert_tz('1970-01-01 00:00:00', 'Asia/Tehran', 'UTC')	= 12 128 63 19 0	'1970-01-01 00:00:00'	
+convert_tz('1970-01-01 00:00:00', 'Asia/Tokyo', '+05:30')	= 12 128 63 19 0	'1970-01-01 00:00:00'	
+convert_tz('1970-01-01 00:00:00', 'Asia/Tokyo', 'America/New_York')	= 12 128 63 19 0	'1970-01-01 00:00:00'	
+convert_tz('1970-01-01 00:00:00', 'Australia/Lord_Howe', '+05:30')	= 12 128 63 19 0	'1970-01-01 00:00:00'	
+convert_tz('1970-01-01 00:00:00', 'Australia/Lord_Howe', 'America/New_York')	= 12 128 63 19 0	'1970-01-01 00:00:00'	
+convert_tz('1970-01-01 00:00:00', 'Australia/Lord_Howe', 'UTC')	= 12 128 63 19 0	'1970-01-01 00:00:00'	
+convert_tz('1970-01-01 00:00:00', 'Europe/Budapest', '+05:30')	= 12 128 63 19 0	'1970-01-01 00:00:00'	
+convert_tz('1970-01-01 00:00:00', 'Europe/Budapest', 'America/New_York')	= 12 128 63 19 0	'1970-01-01 00:00:00'	
+convert_tz('1970-01-01 00:00:00', 'Europe/London', '+05:30')	= 12 128 63 19 0	'1970-01-01 00:00:00'	
+convert_tz('1970-01-01 00:00:00', 'Europe/London', 'America/New_York')	= 12 128 63 19 0	'1970-01-01 00:00:00'	
+convert_tz('1970-01-01 00:00:00', 'Europe/London', 'UTC')	= 12 128 63 19 0	'1970-01-01 00:00:00'	
+convert_tz('1970-01-01 00:00:00', 'Pacific/Apia', '+05:30')	= 12 128 63 19 0	'1970-01-01 16:30:00'	
+convert_tz('1970-01-01 00:00:00', 'Pacific/Apia', 'America/New_York')	= 12 128 63 19 0	'1970-01-01 06:00:00'	
+convert_tz('1970-01-01 00:00:00', 'Pacific/Apia', 'UTC')	= 12 128 63 19 0	'1970-01-01 11:00:00'	
+convert_tz('1970-01-01 00:00:00', 'UTC', '+05:30')	= 12 128 63 19 0	'1970-01-01 00:00:00'	
+convert_tz('1970-01-01 00:00:00', 'UTC', 'America/New_York')	= 12 128 63 19 0	'1970-01-01 00:00:00'	
+convert_tz('1970-01-01 00:00:00', 'UTC', 'UTC')	= 12 128 63 19 0	'1970-01-01 00:00:00'	
+convert_tz('1985-06-15 08:00:00', 'Africa/Casablanca', '+05:30')	= 12 128 63 19 0	'1985-06-15 12:30:00'	
+convert_tz('1985-06-15 08:00:00', 'Africa/Casablanca', 'America/New_York')	= 12 128 63 19 0	'1985-06-15 03:00:00'	
+convert_tz('1985-06-15 08:00:00', 'Africa/Casablanca', 'UTC')	= 12 128 63 19 0	'1985-06-15 07:00:00'	
+convert_tz('1985-06-15 08:00:00', 'America/New_York', '+05:30')	= 12 128 63 19 0	'1985-06-15 17:30:00'	
+convert_tz('1985-06-15 08:00:00', 'America/New_York', 'UTC')	= 12 128 63 19 0	'1985-06-15 12:00:00'	
+convert_tz('1985-06-15 08:00:00', 'America/Sao_Paulo', '+05:30')	= 12 128 63 19 0	'1985-06-15 16:30:00'	
+convert_tz('1985-06-15 08:00:00', 'America/Sao_Paulo', 'America/New_York')	= 12 128 63 19 0	'1985-06-15 07:00:00'	
+convert_tz('1985-06-15 08:00:00', 'America/Sao_Paulo', 'UTC')	= 12 128 63 19 0	'1985-06-15 11:00:00'	
+convert_tz('1985-06-15 08:00:00', 'America/St_Johns', '+05:30')	= 12 128 63 19 0	'1985-06-15 16:00:00'	
+convert_tz('1985-06-15 08:00:00', 'America/St_Johns', 'America/New_York')	= 12 128 63 19 0	'1985-06-15 06:30:00'	
+convert_tz('1985-06-15 08:00:00', 'America/St_Johns', 'UTC')	= 12 128 63 19 0	'1985-06-15 10:30:00'	
+convert_tz('1985-06-15 08:00:00', 'Asia/Kolkata', '+05:30')	= 12 128 63 19 0	'1985-06-15 08:00:00'	
+convert_tz('1985-06-15 08:00:00', 'Asia/Kolkata', 'America/New_York')	= 12 128 63 19 0	'1985-06-14 22:30:00'	
+convert_tz('1985-06-15 08:00:00', 'Asia/Tehran', '+05:30')	= 12 128 63 19 0	'1985-06-15 10:00:00'	
+convert_tz('1985-06-15 08:00:00', 'Asia/Tehran', 'America/New_York')	= 12 128 63 19 0	'1985-06-15 00:30:00'	
+convert_tz('1985-06-15 08:00:00', 'Asia/Tehran', 'UTC')	= 12 128 63 19 0	'1985-06-15 04:30:00'	
+convert_tz('1985-06-15 08:00:00', 'Asia/Tokyo', '+05:30')	= 12 128 63 19 0	'1985-06-15 04:30:00'	
+convert_tz('1985-06-15 08:00:00', 'Asia/Tokyo', 'America/New_York')	= 12 128 63 19 0	'1985-06-14 19:00:00'	
+convert_tz('1985-06-15 08:00:00', 'Asia/Tokyo', 'UTC')	= 12 128 63 19 0	'1985-06-14 23:00:00'	
+convert_tz('1985-06-15 08:00:00', 'Australia/Lord_Howe', '+05:30')	= 12 128 63 19 0	'1985-06-15 03:00:00'	
+convert_tz('1985-06-15 08:00:00', 'Australia/Lord_Howe', 'America/New_York')	= 12 128 63 19 0	'1985-06-14 17:30:00'	
+convert_tz('1985-06-15 08:00:00', 'Australia/Lord_Howe', 'UTC')	= 12 128 63 19 0	'1985-06-14 21:30:00'	
+convert_tz('1985-06-15 08:00:00', 'Europe/Budapest', '+05:30')	= 12 128 63 19 0	'1985-06-15 11:30:00'	
+convert_tz('1985-06-15 08:00:00', 'Europe/Budapest', 'America/New_York')	= 12 128 63 19 0	'1985-06-15 02:00:00'	
+convert_tz('1985-06-15 08:00:00', 'Europe/London', '+05:30')	= 12 128 63 19 0	'1985-06-15 12:30:00'	
+convert_tz('1985-06-15 08:00:00', 'Europe/London', 'America/New_York')	= 12 128 63 19 0	'1985-06-15 03:00:00'	
+convert_tz('1985-06-15 08:00:00', 'Europe/London', 'UTC')	= 12 128 63 19 0	'1985-06-15 07:00:00'	
+convert_tz('1985-06-15 08:00:00', 'Pacific/Apia', 'America/New_York')	= 12 128 63 19 0	'1985-06-15 15:00:00'	
+convert_tz('1985-06-15 08:00:00', 'Pacific/Apia', 'UTC')	= 12 128 63 19 0	'1985-06-15 19:00:00'	
+convert_tz('1985-06-15 08:00:00', 'UTC', 'America/New_York')	= 12 128 63 19 0	'1985-06-15 04:00:00'	
+convert_tz('2011-12-30 12:00:00', 'Africa/Casablanca', '+05:30')	= 12 128 63 19 0	'2011-12-30 17:30:00'	
+convert_tz('2011-12-30 12:00:00', 'Africa/Casablanca', 'UTC')	= 12 128 63 19 0	'2011-12-30 12:00:00'	
+convert_tz('2011-12-30 12:00:00', 'America/New_York', '+05:30')	= 12 128 63 19 0	'2011-12-30 22:30:00'	
+convert_tz('2011-12-30 12:00:00', 'America/New_York', 'America/New_York')	= 12 128 63 19 0	'2011-12-30 12:00:00'	
+convert_tz('2011-12-30 12:00:00', 'America/New_York', 'UTC')	= 12 128 63 19 0	'2011-12-30 17:00:00'	
+convert_tz('2011-12-30 12:00:00', 'America/Sao_Paulo', 'America/New_York')	= 12 128 63 19 0	'2011-12-30 09:00:00'	
+convert_tz('2011-12-30 12:00:00', 'America/St_Johns', 'UTC')	= 12 128 63 19 0	'2011-12-30 15:30:00'	
+convert_tz('2011-12-30 12:00:00', 'Asia/Kolkata', '+05:30')	= 12 128 63 19 0	'2011-12-30 12:00:00'	
+convert_tz('2011-12-30 12:00:00', 'Asia/Kolkata', 'America/New_York')	= 12 128 63 19 0	'2011-12-30 01:30:00'	
+convert_tz('2011-12-30 12:00:00', 'Asia/Kolkata', 'UTC')	= 12 128 63 19 0	'2011-12-30 06:30:00'	
+convert_tz('2011-12-30 12:00:00', 'Asia/Tehran', '+05:30')	= 12 128 63 19 0	'2011-12-30 14:00:00'	
+convert_tz('2011-12-30 12:00:00', 'Asia/Tehran', 'America/New_York')	= 12 128 63 19 0	'2011-12-30 03:30:00'	
+convert_tz('2011-12-30 12:00:00', 'Asia/Tehran', 'UTC')	= 12 128 63 19 0	'2011-12-30 08:30:00'	
+convert_tz('2011-12-30 12:00:00', 'Asia/Tokyo', '+05:30')	= 12 128 63 19 0	'2011-12-30 08:30:00'	
+convert_tz('2011-12-30 12:00:00', 'Asia/Tokyo', 'America/New_York')	= 12 128 63 19 0	'2011-12-29 22:00:00'	
+convert_tz('2011-12-30 12:00:00', 'Asia/Tokyo', 'UTC')	= 12 128 63 19 0	'2011-12-30 03:00:00'	
+convert_tz('2011-12-30 12:00:00', 'Australia/Lord_Howe', '+05:30')	= 12 128 63 19 0	'2011-12-30 06:30:00'	
+convert_tz('2011-12-30 12:00:00', 'Australia/Lord_Howe', 'UTC')	= 12 128 63 19 0	'2011-12-30 01:00:00'	
+convert_tz('2011-12-30 12:00:00', 'Europe/Budapest', '+05:30')	= 12 128 63 19 0	'2011-12-30 16:30:00'	
+convert_tz('2011-12-30 12:00:00', 'Europe/Budapest', 'America/New_York')	= 12 128 63 19 0	'2011-12-30 06:00:00'	
+convert_tz('2011-12-30 12:00:00', 'Europe/Budapest', 'UTC')	= 12 128 63 19 0	'2011-12-30 11:00:00'	
+convert_tz('2011-12-30 12:00:00', 'Europe/London', '+05:30')	= 12 128 63 19 0	'2011-12-30 17:30:00'	
+convert_tz('2011-12-30 12:00:00', 'Europe/London', 'America/New_York')	= 12 128 63 19 0	'2011-12-30 07:00:00'	
+convert_tz('2011-12-30 12:00:00', 'Pacific/Apia', 'America/New_York')	= 12 128 63 19 0	'2011-12-30 05:00:00'	
+convert_tz('2011-12-30 12:00:00', 'Pacific/Apia', 'UTC')	= 12 128 63 19 0	'2011-12-30 10:00:00'	
+convert_tz('2011-12-30 12:00:00', 'UTC', 'America/New_York')	= 12 128 63 19 0	'2011-12-30 07:00:00'	
+convert_tz('2021-02-21 00:30:00', 'Africa/Casablanca', '+05:30')	= 12 128 63 19 0	'2021-02-21 05:00:00'	
+convert_tz('2021-02-21 00:30:00', 'Africa/Casablanca', 'America/New_York')	= 12 128 63 19 0	'2021-02-20 18:30:00'	
+convert_tz('2021-02-21 00:30:00', 'Africa/Casablanca', 'UTC')	= 12 128 63 19 0	'2021-02-20 23:30:00'	
+convert_tz('2021-02-21 00:30:00', 'America/New_York', 'America/New_York')	= 12 128 63 19 0	'2021-02-21 00:30:00'	
+convert_tz('2021-02-21 00:30:00', 'America/New_York', 'UTC')	= 12 128 63 19 0	'2021-02-21 05:30:00'	
+convert_tz('2021-02-21 00:30:00', 'America/Sao_Paulo', '+05:30')	= 12 128 63 19 0	'2021-02-21 09:00:00'	
+convert_tz('2021-02-21 00:30:00', 'America/Sao_Paulo', 'America/New_York')	= 12 128 63 19 0	'2021-02-20 22:30:00'	
+convert_tz('2021-02-21 00:30:00', 'America/Sao_Paulo', 'UTC')	= 12 128 63 19 0	'2021-02-21 03:30:00'	
+convert_tz('2021-02-21 00:30:00', 'America/St_Johns', 'America/New_York')	= 12 128 63 19 0	'2021-02-20 23:00:00'	
+convert_tz('2021-02-21 00:30:00', 'Asia/Kolkata', '+05:30')	= 12 128 63 19 0	'2021-02-21 00:30:00'	
+convert_tz('2021-02-21 00:30:00', 'Asia/Kolkata', 'America/New_York')	= 12 128 63 19 0	'2021-02-20 14:00:00'	
+convert_tz('2021-02-21 00:30:00', 'Asia/Kolkata', 'UTC')	= 12 128 63 19 0	'2021-02-20 19:00:00'	
+convert_tz('2021-02-21 00:30:00', 'Asia/Tehran', 'America/New_York')	= 12 128 63 19 0	'2021-02-20 16:00:00'	
+convert_tz('2021-02-21 00:30:00', 'Asia/Tehran', 'UTC')	= 12 128 63 19 0	'2021-02-20 21:00:00'	
+convert_tz('2021-02-21 00:30:00', 'Asia/Tokyo', 'America/New_York')	= 12 128 63 19 0	'2021-02-20 10:30:00'	
+convert_tz('2021-02-21 00:30:00', 'Asia/Tokyo', 'UTC')	= 12 128 63 19 0	'2021-02-20 15:30:00'	
+convert_tz('2021-02-21 00:30:00', 'Australia/Lord_Howe', '+05:30')	= 12 128 63 19 0	'2021-02-20 19:00:00'	
+convert_tz('2021-02-21 00:30:00', 'Australia/Lord_Howe', 'America/New_York')	= 12 128 63 19 0	'2021-02-20 08:30:00'	
+convert_tz('2021-02-21 00:30:00', 'Australia/Lord_Howe', 'UTC')	= 12 128 63 19 0	'2021-02-20 13:30:00'	
+convert_tz('2021-02-21 00:30:00', 'Europe/Budapest', '+05:30')	= 12 128 63 19 0	'2021-02-21 05:00:00'	
+convert_tz('2021-02-21 00:30:00', 'Europe/Budapest', 'America/New_York')	= 12 128 63 19 0	'2021-02-20 18:30:00'	
+convert_tz('2021-02-21 00:30:00', 'Europe/Budapest', 'UTC')	= 12 128 63 19 0	'2021-02-20 23:30:00'	
+convert_tz('2021-02-21 00:30:00', 'Europe/London', '+05:30')	= 12 128 63 19 0	'2021-02-21 06:00:00'	
+convert_tz('2021-02-21 00:30:00', 'Europe/London', 'America/New_York')	= 12 128 63 19 0	'2021-02-20 19:30:00'	
+convert_tz('2021-02-21 00:30:00', 'Europe/London', 'UTC')	= 12 128 63 19 0	'2021-02-21 00:30:00'	
+convert_tz('2021-02-21 00:30:00', 'Pacific/Apia', '+05:30')	= 12 128 63 19 0	'2021-02-20 16:00:00'	
+convert_tz('2021-02-21 00:30:00', 'Pacific/Apia', 'America/New_York')	= 12 128 63 19 0	'2021-02-20 05:30:00'	
+convert_tz('2021-02-21 00:30:00', 'Pacific/Apia', 'UTC')	= 12 128 63 19 0	'2021-02-20 10:30:00'	
+convert_tz('2021-02-21 00:30:00', 'UTC', '+05:30')	= 12 128 63 19 0	'2021-02-21 06:00:00'	
+convert_tz('2021-02-21 00:30:00', 'UTC', 'America/New_York')	= 12 128 63 19 0	'2021-02-20 19:30:00'	
+convert_tz('2021-02-21 00:30:00', 'UTC', 'UTC')	= 12 128 63 19 0	'2021-02-21 00:30:00'	
+convert_tz('2024-01-01 00:00:00', 'Africa/Casablanca', '+05:30')	= 12 128 63 19 0	'2024-01-01 04:30:00'	
+convert_tz('2024-01-01 00:00:00', 'Africa/Casablanca', 'America/New_York')	= 12 128 63 19 0	'2023-12-31 18:00:00'	
+convert_tz('2024-01-01 00:00:00', 'Africa/Casablanca', 'UTC')	= 12 128 63 19 0	'2023-12-31 23:00:00'	
+convert_tz('2024-01-01 00:00:00', 'America/New_York', '+05:30')	= 12 128 63 19 0	'2024-01-01 10:30:00'	
+convert_tz('2024-01-01 00:00:00', 'America/New_York', 'UTC')	= 12 128 63 19 0	'2024-01-01 05:00:00'	
+convert_tz('2024-01-01 00:00:00', 'America/Sao_Paulo', 'America/New_York')	= 12 128 63 19 0	'2023-12-31 22:00:00'	
+convert_tz('2024-01-01 00:00:00', 'America/Sao_Paulo', 'UTC')	= 12 128 63 19 0	'2024-01-01 03:00:00'	
+convert_tz('2024-01-01 00:00:00', 'America/St_Johns', '+05:30')	= 12 128 63 19 0	'2024-01-01 09:00:00'	
+convert_tz('2024-01-01 00:00:00', 'America/St_Johns', 'America/New_York')	= 12 128 63 19 0	'2023-12-31 22:30:00'	
+convert_tz('2024-01-01 00:00:00', 'America/St_Johns', 'UTC')	= 12 128 63 19 0	'2024-01-01 03:30:00'	
+convert_tz('2024-01-01 00:00:00', 'Asia/Kolkata', 'UTC')	= 12 128 63 19 0	'2023-12-31 18:30:00'	
+convert_tz('2024-01-01 00:00:00', 'Asia/Tehran', '+05:30')	= 12 128 63 19 0	'2024-01-01 02:00:00'	
+convert_tz('2024-01-01 00:00:00', 'Asia/Tehran', 'America/New_York')	= 12 128 63 19 0	'2023-12-31 15:30:00'	
+convert_tz('2024-01-01 00:00:00', 'Asia/Tokyo', '+05:30')	= 12 128 63 19 0	'2023-12-31 20:30:00'	
+convert_tz('2024-01-01 00:00:00', 'Asia/Tokyo', 'America/New_York')	= 12 128 63 19 0	'2023-12-31 10:00:00'	
+convert_tz('2024-01-01 00:00:00', 'Asia/Tokyo', 'UTC')	= 12 128 63 19 0	'2023-12-31 15:00:00'	
+convert_tz('2024-01-01 00:00:00', 'Australia/Lord_Howe', '+05:30')	= 12 128 63 19 0	'2023-12-31 18:30:00'	
+convert_tz('2024-01-01 00:00:00', 'Australia/Lord_Howe', 'America/New_York')	= 12 128 63 19 0	'2023-12-31 08:00:00'	
+convert_tz('2024-01-01 00:00:00', 'Europe/Budapest', '+05:30')	= 12 128 63 19 0	'2024-01-01 04:30:00'	
+convert_tz('2024-01-01 00:00:00', 'Europe/Budapest', 'America/New_York')	= 12 128 63 19 0	'2023-12-31 18:00:00'	
+convert_tz('2024-01-01 00:00:00', 'Europe/Budapest', 'UTC')	= 12 128 63 19 0	'2023-12-31 23:00:00'	
+convert_tz('2024-01-01 00:00:00', 'Europe/London', 'America/New_York')	= 12 128 63 19 0	'2023-12-31 19:00:00'	
+convert_tz('2024-01-01 00:00:00', 'Europe/London', 'UTC')	= 12 128 63 19 0	'2024-01-01 00:00:00'	
+convert_tz('2024-01-01 00:00:00', 'Pacific/Apia', '+05:30')	= 12 128 63 19 0	'2023-12-31 16:30:00'	
+convert_tz('2024-01-01 00:00:00', 'Pacific/Apia', 'UTC')	= 12 128 63 19 0	'2023-12-31 11:00:00'	
+convert_tz('2024-01-01 00:00:00', 'UTC', '+05:30')	= 12 128 63 19 0	'2024-01-01 05:30:00'	
+convert_tz('2024-01-01 00:00:00', 'UTC', 'America/New_York')	= 12 128 63 19 0	'2023-12-31 19:00:00'	
+convert_tz('2024-03-10 02:30:00', 'Africa/Casablanca', '+05:30')	= 12 128 63 19 0	'2024-03-10 07:00:00'	
+convert_tz('2024-03-10 02:30:00', 'Africa/Casablanca', 'America/New_York')	= 12 128 63 19 0	'2024-03-09 20:30:00'	
+convert_tz('2024-03-10 02:30:00', 'Africa/Casablanca', 'UTC')	= 12 128 63 19 0	'2024-03-10 01:30:00'	
+convert_tz('2024-03-10 02:30:00', 'America/New_York', '+05:30')	= 12 128 63 19 0	'2024-03-10 12:30:00'	
+convert_tz('2024-03-10 02:30:00', 'America/New_York', 'America/New_York')	= 12 128 63 19 0	'2024-03-10 03:00:00'	
+convert_tz('2024-03-10 02:30:00', 'America/New_York', 'UTC')	= 12 128 63 19 0	'2024-03-10 07:00:00'	
+convert_tz('2024-03-10 02:30:00', 'America/Sao_Paulo', 'America/New_York')	= 12 128 63 19 0	'2024-03-10 00:30:00'	
+convert_tz('2024-03-10 02:30:00', 'America/Sao_Paulo', 'UTC')	= 12 128 63 19 0	'2024-03-10 05:30:00'	
+convert_tz('2024-03-10 02:30:00', 'America/St_Johns', '+05:30')	= 12 128 63 19 0	'2024-03-10 11:00:00'	
+convert_tz('2024-03-10 02:30:00', 'America/St_Johns', 'America/New_York')	= 12 128 63 19 0	'2024-03-10 00:30:00'	
+convert_tz('2024-03-10 02:30:00', 'America/St_Johns', 'UTC')	= 12 128 63 19 0	'2024-03-10 05:30:00'	
+convert_tz('2024-03-10 02:30:00', 'Asia/Kolkata', '+05:30')	= 12 128 63 19 0	'2024-03-10 02:30:00'	
+convert_tz('2024-03-10 02:30:00', 'Asia/Kolkata', 'America/New_York')	= 12 128 63 19 0	'2024-03-09 16:00:00'	
+convert_tz('2024-03-10 02:30:00', 'Asia/Kolkata', 'UTC')	= 12 128 63 19 0	'2024-03-09 21:00:00'	
+convert_tz('2024-03-10 02:30:00', 'Asia/Tehran', '+05:30')	= 12 128 63 19 0	'2024-03-10 04:30:00'	
+convert_tz('2024-03-10 02:30:00', 'Asia/Tehran', 'America/New_York')	= 12 128 63 19 0	'2024-03-09 18:00:00'	
+convert_tz('2024-03-10 02:30:00', 'Asia/Tehran', 'UTC')	= 12 128 63 19 0	'2024-03-09 23:00:00'	
+convert_tz('2024-03-10 02:30:00', 'Asia/Tokyo', '+05:30')	= 12 128 63 19 0	'2024-03-09 23:00:00'	
+convert_tz('2024-03-10 02:30:00', 'Asia/Tokyo', 'America/New_York')	= 12 128 63 19 0	'2024-03-09 12:30:00'	
+convert_tz('2024-03-10 02:30:00', 'Asia/Tokyo', 'UTC')	= 12 128 63 19 0	'2024-03-09 17:30:00'	
+convert_tz('2024-03-10 02:30:00', 'Australia/Lord_Howe', '+05:30')	= 12 128 63 19 0	'2024-03-09 21:00:00'	
+convert_tz('2024-03-10 02:30:00', 'Australia/Lord_Howe', 'America/New_York')	= 12 128 63 19 0	'2024-03-09 10:30:00'	
+convert_tz('2024-03-10 02:30:00', 'Australia/Lord_Howe', 'UTC')	= 12 128 63 19 0	'2024-03-09 15:30:00'	
+convert_tz('2024-03-10 02:30:00', 'Europe/Budapest', 'America/New_York')	= 12 128 63 19 0	'2024-03-09 20:30:00'	
+convert_tz('2024-03-10 02:30:00', 'Europe/Budapest', 'UTC')	= 12 128 63 19 0	'2024-03-10 01:30:00'	
+convert_tz('2024-03-10 02:30:00', 'Europe/London', 'America/New_York')	= 12 128 63 19 0	'2024-03-09 21:30:00'	
+convert_tz('2024-03-10 02:30:00', 'Europe/London', 'UTC')	= 12 128 63 19 0	'2024-03-10 02:30:00'	
+convert_tz('2024-03-10 02:30:00', 'Pacific/Apia', '+05:30')	= 12 128 63 19 0	'2024-03-09 19:00:00'	
+convert_tz('2024-03-10 02:30:00', 'Pacific/Apia', 'America/New_York')	= 12 128 63 19 0	'2024-03-09 08:30:00'	
+convert_tz('2024-03-10 02:30:00', 'Pacific/Apia', 'UTC')	= 12 128 63 19 0	'2024-03-09 13:30:00'	
+convert_tz('2024-03-10 02:30:00', 'UTC', '+05:30')	= 12 128 63 19 0	'2024-03-10 08:00:00'	
+convert_tz('2024-03-10 02:30:00', 'UTC', 'America/New_York')	= 12 128 63 19 0	'2024-03-09 21:30:00'	
+convert_tz('2024-03-31 01:59:59', 'Africa/Casablanca', '+05:30')	= 12 128 63 19 0	'2024-03-31 07:29:59'	
+convert_tz('2024-03-31 01:59:59', 'Africa/Casablanca', 'America/New_York')	= 12 128 63 19 0	'2024-03-30 21:59:59'	
+convert_tz('2024-03-31 01:59:59', 'Africa/Casablanca', 'UTC')	= 12 128 63 19 0	'2024-03-31 01:59:59'	
+convert_tz('2024-03-31 01:59:59', 'America/New_York', '+05:30')	= 12 128 63 19 0	'2024-03-31 11:29:59'	
+convert_tz('2024-03-31 01:59:59', 'America/New_York', 'America/New_York')	= 12 128 63 19 0	'2024-03-31 01:59:59'	
+convert_tz('2024-03-31 01:59:59', 'America/Sao_Paulo', '+05:30')	= 12 128 63 19 0	'2024-03-31 10:29:59'	
+convert_tz('2024-03-31 01:59:59', 'America/Sao_Paulo', 'America/New_York')	= 12 128 63 19 0	'2024-03-31 00:59:59'	
+convert_tz('2024-03-31 01:59:59', 'America/St_Johns', '+05:30')	= 12 128 63 19 0	'2024-03-31 09:59:59'	
+convert_tz('2024-03-31 01:59:59', 'America/St_Johns', 'America/New_York')	= 12 128 63 19 0	'2024-03-31 00:29:59'	
+convert_tz('2024-03-31 01:59:59', 'Asia/Kolkata', '+05:30')	= 12 128 63 19 0	'2024-03-31 01:59:59'	
+convert_tz('2024-03-31 01:59:59', 'Asia/Kolkata', 'America/New_York')	= 12 128 63 19 0	'2024-03-30 16:29:59'	
+convert_tz('2024-03-31 01:59:59', 'Asia/Kolkata', 'UTC')	= 12 128 63 19 0	'2024-03-30 20:29:59'	
+convert_tz('2024-03-31 01:59:59', 'Asia/Tehran', 'America/New_York')	= 12 128 63 19 0	'2024-03-30 18:29:59'	
+convert_tz('2024-03-31 01:59:59', 'Asia/Tehran', 'UTC')	= 12 128 63 19 0	'2024-03-30 22:29:59'	
+convert_tz('2024-03-31 01:59:59', 'Asia/Tokyo', '+05:30')	= 12 128 63 19 0	'2024-03-30 22:29:59'	
+convert_tz('2024-03-31 01:59:59', 'Asia/Tokyo', 'America/New_York')	= 12 128 63 19 0	'2024-03-30 12:59:59'	
+convert_tz('2024-03-31 01:59:59', 'Asia/Tokyo', 'UTC')	= 12 128 63 19 0	'2024-03-30 16:59:59'	
+convert_tz('2024-03-31 01:59:59', 'Australia/Lord_Howe', '+05:30')	= 12 128 63 19 0	'2024-03-30 20:29:59'	
+convert_tz('2024-03-31 01:59:59', 'Australia/Lord_Howe', 'America/New_York')	= 12 128 63 19 0	'2024-03-30 10:59:59'	
+convert_tz('2024-03-31 01:59:59', 'Australia/Lord_Howe', 'UTC')	= 12 128 63 19 0	'2024-03-30 14:59:59'	
+convert_tz('2024-03-31 01:59:59', 'Europe/Budapest', '+05:30')	= 12 128 63 19 0	'2024-03-31 06:29:59'	
+convert_tz('2024-03-31 01:59:59', 'Europe/Budapest', 'America/New_York')	= 12 128 63 19 0	'2024-03-30 20:59:59'	
+convert_tz('2024-03-31 01:59:59', 'Europe/Budapest', 'UTC')	= 12 128 63 19 0	'2024-03-31 00:59:59'	
+convert_tz('2024-03-31 01:59:59', 'Europe/London', '+05:30')	= 12 128 63 19 0	'2024-03-31 06:30:00'	
+convert_tz('2024-03-31 01:59:59', 'Europe/London', 'America/New_York')	= 12 128 63 19 0	'2024-03-30 21:00:00'	
+convert_tz('2024-03-31 01:59:59', 'UTC', '+05:30')	= 12 128 63 19 0	'2024-03-31 07:29:59'	
+convert_tz('2024-03-31 01:59:59', 'UTC', 'America/New_York')	= 12 128 63 19 0	'2024-03-30 21:59:59'	
+convert_tz('2024-03-31 01:59:59', 'UTC', 'UTC')	= 12 128 63 19 0	'2024-03-31 01:59:59'	
+convert_tz('2024-03-31 02:30:00', 'Africa/Casablanca', '+05:30')	= 12 128 63 19 0	'2024-03-31 08:00:00'	
+convert_tz('2024-03-31 02:30:00', 'Africa/Casablanca', 'America/New_York')	= 12 128 63 19 0	'2024-03-30 22:30:00'	
+convert_tz('2024-03-31 02:30:00', 'Africa/Casablanca', 'UTC')	= 12 128 63 19 0	'2024-03-31 02:30:00'	
+convert_tz('2024-03-31 02:30:00', 'America/New_York', '+05:30')	= 12 128 63 19 0	'2024-03-31 12:00:00'	
+convert_tz('2024-03-31 02:30:00', 'America/New_York', 'America/New_York')	= 12 128 63 19 0	'2024-03-31 02:30:00'	
+convert_tz('2024-03-31 02:30:00', 'America/Sao_Paulo', '+05:30')	= 12 128 63 19 0	'2024-03-31 11:00:00'	
+convert_tz('2024-03-31 02:30:00', 'America/Sao_Paulo', 'America/New_York')	= 12 128 63 19 0	'2024-03-31 01:30:00'	
+convert_tz('2024-03-31 02:30:00', 'America/Sao_Paulo', 'UTC')	= 12 128 63 19 0	'2024-03-31 05:30:00'	
+convert_tz('2024-03-31 02:30:00', 'America/St_Johns', '+05:30')	= 12 128 63 19 0	'2024-03-31 10:30:00'	
+convert_tz('2024-03-31 02:30:00', 'America/St_Johns', 'America/New_York')	= 12 128 63 19 0	'2024-03-31 01:00:00'	
+convert_tz('2024-03-31 02:30:00', 'Asia/Kolkata', '+05:30')	= 12 128 63 19 0	'2024-03-31 02:30:00'	
+convert_tz('2024-03-31 02:30:00', 'Asia/Kolkata', 'America/New_York')	= 12 128 63 19 0	'2024-03-30 17:00:00'	
+convert_tz('2024-03-31 02:30:00', 'Asia/Kolkata', 'UTC')	= 12 128 63 19 0	'2024-03-30 21:00:00'	
+convert_tz('2024-03-31 02:30:00', 'Asia/Tehran', 'America/New_York')	= 12 128 63 19 0	'2024-03-30 19:00:00'	
+convert_tz('2024-03-31 02:30:00', 'Asia/Tehran', 'UTC')	= 12 128 63 19 0	'2024-03-30 23:00:00'	
+convert_tz('2024-03-31 02:30:00', 'Asia/Tokyo', '+05:30')	= 12 128 63 19 0	'2024-03-30 23:00:00'	
+convert_tz('2024-03-31 02:30:00', 'Asia/Tokyo', 'UTC')	= 12 128 63 19 0	'2024-03-30 17:30:00'	
+convert_tz('2024-03-31 02:30:00', 'Australia/Lord_Howe', 'America/New_York')	= 12 128 63 19 0	'2024-03-30 11:30:00'	
+convert_tz('2024-03-31 02:30:00', 'Europe/Budapest', '+05:30')	= 12 128 63 19 0	'2024-03-31 06:30:00'	
+convert_tz('2024-03-31 02:30:00', 'Europe/Budapest', 'UTC')	= 12 128 63 19 0	'2024-03-31 01:00:00'	
+convert_tz('2024-03-31 02:30:00', 'Europe/London', '+05:30')	= 12 128 63 19 0	'2024-03-31 07:00:00'	
+convert_tz('2024-03-31 02:30:00', 'Europe/London', 'America/New_York')	= 12 128 63 19 0	'2024-03-30 21:30:00'	
+convert_tz('2024-03-31 02:30:00', 'Europe/London', 'UTC')	= 12 128 63 19 0	'2024-03-31 01:30:00'	
+convert_tz('2024-03-31 02:30:00', 'Pacific/Apia', '+05:30')	= 12 128 63 19 0	'2024-03-30 19:00:00'	
+convert_tz('2024-03-31 02:30:00', 'Pacific/Apia', 'America/New_York')	= 12 128 63 19 0	'2024-03-30 09:30:00'	
+convert_tz('2024-03-31 02:30:00', 'UTC', '+05:30')	= 12 128 63 19 0	'2024-03-31 08:00:00'	
+convert_tz('2024-03-31 02:30:00', 'UTC', 'America/New_York')	= 12 128 63 19 0	'2024-03-30 22:30:00'	
+convert_tz('2024-03-31 02:30:00', 'UTC', 'UTC')	= 12 128 63 19 0	'2024-03-31 02:30:00'	
+convert_tz('2024-03-31 03:00:00', 'Africa/Casablanca', '+05:30')	= 12 128 63 19 0	'2024-03-31 08:30:00'	
+convert_tz('2024-03-31 03:00:00', 'Africa/Casablanca', 'America/New_York')	= 12 128 63 19 0	'2024-03-30 23:00:00'	
+convert_tz('2024-03-31 03:00:00', 'Africa/Casablanca', 'UTC')	= 12 128 63 19 0	'2024-03-31 03:00:00'	
+convert_tz('2024-03-31 03:00:00', 'America/New_York', '+05:30')	= 12 128 63 19 0	'2024-03-31 12:30:00'	
+convert_tz('2024-03-31 03:00:00', 'America/New_York', 'America/New_York')	= 12 128 63 19 0	'2024-03-31 03:00:00'	
+convert_tz('2024-03-31 03:00:00', 'America/New_York', 'UTC')	= 12 128 63 19 0	'2024-03-31 07:00:00'	
+convert_tz('2024-03-31 03:00:00', 'America/Sao_Paulo', '+05:30')	= 12 128 63 19 0	'2024-03-31 11:30:00'	
+convert_tz('2024-03-31 03:00:00', 'America/Sao_Paulo', 'America/New_York')	= 12 128 63 19 0	'2024-03-31 02:00:00'	
+convert_tz('2024-03-31 03:00:00', 'America/Sao_Paulo', 'UTC')	= 12 128 63 19 0	'2024-03-31 06:00:00'	
+convert_tz('2024-03-31 03:00:00', 'America/St_Johns', '+05:30')	= 12 128 63 19 0	'2024-03-31 11:00:00'	
+convert_tz('2024-03-31 03:00:00', 'America/St_Johns', 'America/New_York')	= 12 128 63 19 0	'2024-03-31 01:30:00'	
+convert_tz('2024-03-31 03:00:00', 'Asia/Kolkata', '+05:30')	= 12 128 63 19 0	'2024-03-31 03:00:00'	
+convert_tz('2024-03-31 03:00:00', 'Asia/Kolkata', 'UTC')	= 12 128 63 19 0	'2024-03-30 21:30:00'	
+convert_tz('2024-03-31 03:00:00', 'Asia/Tehran', '+05:30')	= 12 128 63 19 0	'2024-03-31 05:00:00'	
+convert_tz('2024-03-31 03:00:00', 'Asia/Tehran', 'America/New_York')	= 12 128 63 19 0	'2024-03-30 19:30:00'	
+convert_tz('2024-03-31 03:00:00', 'Asia/Tokyo', '+05:30')	= 12 128 63 19 0	'2024-03-30 23:30:00'	
+convert_tz('2024-03-31 03:00:00', 'Asia/Tokyo', 'America/New_York')	= 12 128 63 19 0	'2024-03-30 14:00:00'	
+convert_tz('2024-03-31 03:00:00', 'Asia/Tokyo', 'UTC')	= 12 128 63 19 0	'2024-03-30 18:00:00'	
+convert_tz('2024-03-31 03:00:00', 'Australia/Lord_Howe', 'America/New_York')	= 12 128 63 19 0	'2024-03-30 12:00:00'	
+convert_tz('2024-03-31 03:00:00', 'Europe/Budapest', '+05:30')	= 12 128 63 19 0	'2024-03-31 06:30:00'	
+convert_tz('2024-03-31 03:00:00', 'Europe/Budapest', 'America/New_York')	= 12 128 63 19 0	'2024-03-30 21:00:00'	
+convert_tz('2024-03-31 03:00:00', 'Europe/Budapest', 'UTC')	= 12 128 63 19 0	'2024-03-31 01:00:00'	
+convert_tz('2024-03-31 03:00:00', 'Europe/London', '+05:30')	= 12 128 63 19 0	'2024-03-31 07:30:00'	
+convert_tz('2024-03-31 03:00:00', 'Europe/London', 'America/New_York')	= 12 128 63 19 0	'2024-03-30 22:00:00'	
+convert_tz('2024-03-31 03:00:00', 'Europe/London', 'UTC')	= 12 128 63 19 0	'2024-03-31 02:00:00'	
+convert_tz('2024-03-31 03:00:00', 'Pacific/Apia', '+05:30')	= 12 128 63 19 0	'2024-03-30 19:30:00'	
+convert_tz('2024-03-31 03:00:00', 'Pacific/Apia', 'America/New_York')	= 12 128 63 19 0	'2024-03-30 10:00:00'	
+convert_tz('2024-03-31 03:00:00', 'Pacific/Apia', 'UTC')	= 12 128 63 19 0	'2024-03-30 14:00:00'	
+convert_tz('2024-03-31 03:00:00', 'UTC', '+05:30')	= 12 128 63 19 0	'2024-03-31 08:30:00'	
+convert_tz('2024-03-31 03:00:00', 'UTC', 'America/New_York')	= 12 128 63 19 0	'2024-03-30 23:00:00'	
+convert_tz('2024-03-31 03:00:00', 'UTC', 'UTC')	= 12 128 63 19 0	'2024-03-31 03:00:00'	
+convert_tz('2024-04-07 01:45:00', 'Africa/Casablanca', '+05:30')	= 12 128 63 19 0	'2024-04-07 07:15:00'	
+convert_tz('2024-04-07 01:45:00', 'Africa/Casablanca', 'America/New_York')	= 12 128 63 19 0	'2024-04-06 21:45:00'	
+convert_tz('2024-04-07 01:45:00', 'Africa/Casablanca', 'UTC')	= 12 128 63 19 0	'2024-04-07 01:45:00'	
+convert_tz('2024-04-07 01:45:00', 'America/New_York', '+05:30')	= 12 128 63 19 0	'2024-04-07 11:15:00'	
+convert_tz('2024-04-07 01:45:00', 'America/New_York', 'America/New_York')	= 12 128 63 19 0	'2024-04-07 01:45:00'	
+convert_tz('2024-04-07 01:45:00', 'America/Sao_Paulo', '+05:30')	= 12 128 63 19 0	'2024-04-07 10:15:00'	
+convert_tz('2024-04-07 01:45:00', 'America/Sao_Paulo', 'UTC')	= 12 128 63 19 0	'2024-04-07 04:45:00'	
+convert_tz('2024-04-07 01:45:00', 'America/St_Johns', 'America/New_York')	= 12 128 63 19 0	'2024-04-07 00:15:00'	
+convert_tz('2024-04-07 01:45:00', 'America/St_Johns', 'UTC')	= 12 128 63 19 0	'2024-04-07 04:15:00'	
+convert_tz('2024-04-07 01:45:00', 'Asia/Kolkata', '+05:30')	= 12 128 63 19 0	'2024-04-07 01:45:00'	
+convert_tz('2024-04-07 01:45:00', 'Asia/Kolkata', 'UTC')	= 12 128 63 19 0	'2024-04-06 20:15:00'	
+convert_tz('2024-04-07 01:45:00', 'Asia/Tehran', '+05:30')	= 12 128 63 19 0	'2024-04-07 03:45:00'	
+convert_tz('2024-04-07 01:45:00', 'Asia/Tehran', 'America/New_York')	= 12 128 63 19 0	'2024-04-06 18:15:00'	
+convert_tz('2024-04-07 01:45:00', 'Asia/Tehran', 'UTC')	= 12 128 63 19 0	'2024-04-06 22:15:00'	
+convert_tz('2024-04-07 01:45:00', 'Asia/Tokyo', 'America/New_York')	= 12 128 63 19 0	'2024-04-06 12:45:00'	
+convert_tz('2024-04-07 01:45:00', 'Asia/Tokyo', 'UTC')	= 12 128 63 19 0	'2024-04-06 16:45:00'	
+convert_tz('2024-04-07 01:45:00', 'Australia/Lord_Howe', '+05:30')	= 12 128 63 19 0	'2024-04-06 20:15:00'	
+convert_tz('2024-04-07 01:45:00', 'Australia/Lord_Howe', 'America/New_York')	= 12 128 63 19 0	'2024-04-06 10:45:00'	
+convert_tz('2024-04-07 01:45:00', 'Australia/Lord_Howe', 'UTC')	= 12 128 63 19 0	'2024-04-06 14:45:00'	
+convert_tz('2024-04-07 01:45:00', 'Europe/Budapest', '+05:30')	= 12 128 63 19 0	'2024-04-07 05:15:00'	
+convert_tz('2024-04-07 01:45:00', 'Europe/Budapest', 'America/New_York')	= 12 128 63 19 0	'2024-04-06 19:45:00'	
+convert_tz('2024-04-07 01:45:00', 'Europe/Budapest', 'UTC')	= 12 128 63 19 0	'2024-04-06 23:45:00'	
+convert_tz('2024-04-07 01:45:00', 'Europe/London', 'America/New_York')	= 12 128 63 19 0	'2024-04-06 20:45:00'	
+convert_tz('2024-04-07 01:45:00', 'Europe/London', 'UTC')	= 12 128 63 19 0	'2024-04-07 00:45:00'	
+convert_tz('2024-04-07 01:45:00', 'Pacific/Apia', 'America/New_York')	= 12 128 63 19 0	'2024-04-06 08:45:00'	
+convert_tz('2024-04-07 01:45:00', 'Pacific/Apia', 'UTC')	= 12 128 63 19 0	'2024-04-06 12:45:00'	
+convert_tz('2024-04-07 01:45:00', 'UTC', '+05:30')	= 12 128 63 19 0	'2024-04-07 07:15:00'	
+convert_tz('2024-04-07 01:45:00', 'UTC', 'America/New_York')	= 12 128 63 19 0	'2024-04-06 21:45:00'	
+convert_tz('2024-04-07 01:45:00', 'UTC', 'UTC')	= 12 128 63 19 0	'2024-04-07 01:45:00'	
+convert_tz('2024-07-01 12:00:00', 'Africa/Casablanca', '+05:30')	= 12 128 63 19 0	'2024-07-01 16:30:00'	
+convert_tz('2024-07-01 12:00:00', 'Africa/Casablanca', 'UTC')	= 12 128 63 19 0	'2024-07-01 11:00:00'	
+convert_tz('2024-07-01 12:00:00', 'America/New_York', '+05:30')	= 12 128 63 19 0	'2024-07-01 21:30:00'	
+convert_tz('2024-07-01 12:00:00', 'America/New_York', 'America/New_York')	= 12 128 63 19 0	'2024-07-01 12:00:00'	
+convert_tz('2024-07-01 12:00:00', 'America/New_York', 'UTC')	= 12 128 63 19 0	'2024-07-01 16:00:00'	
+convert_tz('2024-07-01 12:00:00', 'America/Sao_Paulo', '+05:30')	= 12 128 63 19 0	'2024-07-01 20:30:00'	
+convert_tz('2024-07-01 12:00:00', 'America/Sao_Paulo', 'America/New_York')	= 12 128 63 19 0	'2024-07-01 11:00:00'	
+convert_tz('2024-07-01 12:00:00', 'America/Sao_Paulo', 'UTC')	= 12 128 63 19 0	'2024-07-01 15:00:00'	
+convert_tz('2024-07-01 12:00:00', 'America/St_Johns', 'UTC')	= 12 128 63 19 0	'2024-07-01 14:30:00'	
+convert_tz('2024-07-01 12:00:00', 'Asia/Kolkata', '+05:30')	= 12 128 63 19 0	'2024-07-01 12:00:00'	
+convert_tz('2024-07-01 12:00:00', 'Asia/Kolkata', 'America/New_York')	= 12 128 63 19 0	'2024-07-01 02:30:00'	
+convert_tz('2024-07-01 12:00:00', 'Asia/Kolkata', 'UTC')	= 12 128 63 19 0	'2024-07-01 06:30:00'	
+convert_tz('2024-07-01 12:00:00', 'Asia/Tehran', '+05:30')	= 12 128 63 19 0	'2024-07-01 14:00:00'	
+convert_tz('2024-07-01 12:00:00', 'Asia/Tehran', 'America/New_York')	= 12 128 63 19 0	'2024-07-01 04:30:00'	
+convert_tz('2024-07-01 12:00:00', 'Asia/Tokyo', '+05:30')	= 12 128 63 19 0	'2024-07-01 08:30:00'	
+convert_tz('2024-07-01 12:00:00', 'Asia/Tokyo', 'America/New_York')	= 12 128 63 19 0	'2024-06-30 23:00:00'	
+convert_tz('2024-07-01 12:00:00', 'Australia/Lord_Howe', '+05:30')	= 12 128 63 19 0	'2024-07-01 07:00:00'	
+convert_tz('2024-07-01 12:00:00', 'Australia/Lord_Howe', 'America/New_York')	= 12 128 63 19 0	'2024-06-30 21:30:00'	
+convert_tz('2024-07-01 12:00:00', 'Europe/Budapest', '+05:30')	= 12 128 63 19 0	'2024-07-01 15:30:00'	
+convert_tz('2024-07-01 12:00:00', 'Europe/Budapest', 'America/New_York')	= 12 128 63 19 0	'2024-07-01 06:00:00'	
+convert_tz('2024-07-01 12:00:00', 'Europe/Budapest', 'UTC')	= 12 128 63 19 0	'2024-07-01 10:00:00'	
+convert_tz('2024-07-01 12:00:00', 'Europe/London', '+05:30')	= 12 128 63 19 0	'2024-07-01 16:30:00'	
+convert_tz('2024-07-01 12:00:00', 'Europe/London', 'America/New_York')	= 12 128 63 19 0	'2024-07-01 07:00:00'	
+convert_tz('2024-07-01 12:00:00', 'Pacific/Apia', 'America/New_York')	= 12 128 63 19 0	'2024-06-30 19:00:00'	
+convert_tz('2024-07-01 12:00:00', 'Pacific/Apia', 'UTC')	= 12 128 63 19 0	'2024-06-30 23:00:00'	
+convert_tz('2024-07-01 12:00:00', 'UTC', '+05:30')	= 12 128 63 19 0	'2024-07-01 17:30:00'	
+convert_tz('2024-07-01 12:00:00', 'UTC', 'America/New_York')	= 12 128 63 19 0	'2024-07-01 08:00:00'	
+convert_tz('2024-07-01 12:00:00', 'UTC', 'UTC')	= 12 128 63 19 0	'2024-07-01 12:00:00'	
+convert_tz('2024-10-06 02:15:00', 'Africa/Casablanca', '+05:30')	= 12 128 63 19 0	'2024-10-06 06:45:00'	
+convert_tz('2024-10-06 02:15:00', 'Africa/Casablanca', 'America/New_York')	= 12 128 63 19 0	'2024-10-05 21:15:00'	
+convert_tz('2024-10-06 02:15:00', 'America/New_York', 'America/New_York')	= 12 128 63 19 0	'2024-10-06 02:15:00'	
+convert_tz('2024-10-06 02:15:00', 'America/New_York', 'UTC')	= 12 128 63 19 0	'2024-10-06 06:15:00'	
+convert_tz('2024-10-06 02:15:00', 'America/Sao_Paulo', '+05:30')	= 12 128 63 19 0	'2024-10-06 10:45:00'	
+convert_tz('2024-10-06 02:15:00', 'America/Sao_Paulo', 'UTC')	= 12 128 63 19 0	'2024-10-06 05:15:00'	
+convert_tz('2024-10-06 02:15:00', 'America/St_Johns', '+05:30')	= 12 128 63 19 0	'2024-10-06 10:15:00'	
+convert_tz('2024-10-06 02:15:00', 'America/St_Johns', 'America/New_York')	= 12 128 63 19 0	'2024-10-06 00:45:00'	
+convert_tz('2024-10-06 02:15:00', 'America/St_Johns', 'UTC')	= 12 128 63 19 0	'2024-10-06 04:45:00'	
+convert_tz('2024-10-06 02:15:00', 'Asia/Kolkata', '+05:30')	= 12 128 63 19 0	'2024-10-06 02:15:00'	
+convert_tz('2024-10-06 02:15:00', 'Asia/Kolkata', 'America/New_York')	= 12 128 63 19 0	'2024-10-05 16:45:00'	
+convert_tz('2024-10-06 02:15:00', 'Asia/Kolkata', 'UTC')	= 12 128 63 19 0	'2024-10-05 20:45:00'	
+convert_tz('2024-10-06 02:15:00', 'Asia/Tehran', '+05:30')	= 12 128 63 19 0	'2024-10-06 04:15:00'	
+convert_tz('2024-10-06 02:15:00', 'Asia/Tehran', 'UTC')	= 12 128 63 19 0	'2024-10-05 22:45:00'	
+convert_tz('2024-10-06 02:15:00', 'Asia/Tokyo', '+05:30')	= 12 128 63 19 0	'2024-10-05 22:45:00'	
+convert_tz('2024-10-06 02:15:00', 'Asia/Tokyo', 'America/New_York')	= 12 128 63 19 0	'2024-10-05 13:15:00'	
+convert_tz('2024-10-06 02:15:00', 'Asia/Tokyo', 'UTC')	= 12 128 63 19 0	'2024-10-05 17:15:00'	
+convert_tz('2024-10-06 02:15:00', 'Australia/Lord_Howe', 'America/New_York')	= 12 128 63 19 0	'2024-10-05 11:30:00'	
+convert_tz('2024-10-06 02:15:00', 'Europe/Budapest', '+05:30')	= 12 128 63 19 0	'2024-10-06 05:45:00'	
+convert_tz('2024-10-06 02:15:00', 'Europe/London', '+05:30')	= 12 128 63 19 0	'2024-10-06 06:45:00'	
+convert_tz('2024-10-06 02:15:00', 'Europe/London', 'America/New_York')	= 12 128 63 19 0	'2024-10-05 21:15:00'	
+convert_tz('2024-10-06 02:15:00', 'Pacific/Apia', '+05:30')	= 12 128 63 19 0	'2024-10-05 18:45:00'	
+convert_tz('2024-10-06 02:15:00', 'Pacific/Apia', 'America/New_York')	= 12 128 63 19 0	'2024-10-05 09:15:00'	
+convert_tz('2024-10-06 02:15:00', 'Pacific/Apia', 'UTC')	= 12 128 63 19 0	'2024-10-05 13:15:00'	
+convert_tz('2024-10-06 02:15:00', 'UTC', '+05:30')	= 12 128 63 19 0	'2024-10-06 07:45:00'	
+convert_tz('2024-10-06 02:15:00', 'UTC', 'America/New_York')	= 12 128 63 19 0	'2024-10-05 22:15:00'	
+convert_tz('2024-10-06 02:15:00', 'UTC', 'UTC')	= 12 128 63 19 0	'2024-10-06 02:15:00'	
+convert_tz('2024-10-27 02:30:00', 'Africa/Casablanca', '+05:30')	= 12 128 63 19 0	'2024-10-27 07:00:00'	
+convert_tz('2024-10-27 02:30:00', 'Africa/Casablanca', 'America/New_York')	= 12 128 63 19 0	'2024-10-26 21:30:00'	
+convert_tz('2024-10-27 02:30:00', 'Africa/Casablanca', 'UTC')	= 12 128 63 19 0	'2024-10-27 01:30:00'	
+convert_tz('2024-10-27 02:30:00', 'America/New_York', '+05:30')	= 12 128 63 19 0	'2024-10-27 12:00:00'	
+convert_tz('2024-10-27 02:30:00', 'America/New_York', 'America/New_York')	= 12 128 63 19 0	'2024-10-27 02:30:00'	
+convert_tz('2024-10-27 02:30:00', 'America/New_York', 'UTC')	= 12 128 63 19 0	'2024-10-27 06:30:00'	
+convert_tz('2024-10-27 02:30:00', 'America/Sao_Paulo', 'UTC')	= 12 128 63 19 0	'2024-10-27 05:30:00'	
+convert_tz('2024-10-27 02:30:00', 'America/St_Johns', 'America/New_York')	= 12 128 63 19 0	'2024-10-27 01:00:00'	
+convert_tz('2024-10-27 02:30:00', 'America/St_Johns', 'UTC')	= 12 128 63 19 0	'2024-10-27 05:00:00'	
+convert_tz('2024-10-27 02:30:00', 'Asia/Kolkata', '+05:30')	= 12 128 63 19 0	'2024-10-27 02:30:00'	
+convert_tz('2024-10-27 02:30:00', 'Asia/Kolkata', 'America/New_York')	= 12 128 63 19 0	'2024-10-26 17:00:00'	
+convert_tz('2024-10-27 02:30:00', 'Asia/Kolkata', 'UTC')	= 12 128 63 19 0	'2024-10-26 21:00:00'	
+convert_tz('2024-10-27 02:30:00', 'Asia/Tehran', '+05:30')	= 12 128 63 19 0	'2024-10-27 04:30:00'	
+convert_tz('2024-10-27 02:30:00', 'Asia/Tokyo', '+05:30')	= 12 128 63 19 0	'2024-10-26 23:00:00'	
+convert_tz('2024-10-27 02:30:00', 'Asia/Tokyo', 'UTC')	= 12 128 63 19 0	'2024-10-26 17:30:00'	
+convert_tz('2024-10-27 02:30:00', 'Australia/Lord_Howe', '+05:30')	= 12 128 63 19 0	'2024-10-26 21:00:00'	
+convert_tz('2024-10-27 02:30:00', 'Australia/Lord_Howe', 'UTC')	= 12 128 63 19 0	'2024-10-26 15:30:00'	
+convert_tz('2024-10-27 02:30:00', 'Europe/Budapest', '+05:30')	= 12 128 63 19 0	'2024-10-27 06:00:00'	
+convert_tz('2024-10-27 02:30:00', 'Europe/Budapest', 'America/New_York')	= 12 128 63 19 0	'2024-10-26 20:30:00'	
+convert_tz('2024-10-27 02:30:00', 'Europe/Budapest', 'UTC')	= 12 128 63 19 0	'2024-10-27 00:30:00'	
+convert_tz('2024-10-27 02:30:00', 'Europe/London', '+05:30')	= 12 128 63 19 0	'2024-10-27 08:00:00'	
+convert_tz('2024-10-27 02:30:00', 'Europe/London', 'America/New_York')	= 12 128 63 19 0	'2024-10-26 22:30:00'	
+convert_tz('2024-10-27 02:30:00', 'Europe/London', 'UTC')	= 12 128 63 19 0	'2024-10-27 02:30:00'	
+convert_tz('2024-10-27 02:30:00', 'Pacific/Apia', '+05:30')	= 12 128 63 19 0	'2024-10-26 19:00:00'	
+convert_tz('2024-10-27 02:30:00', 'Pacific/Apia', 'America/New_York')	= 12 128 63 19 0	'2024-10-26 09:30:00'	
+convert_tz('2024-10-27 02:30:00', 'Pacific/Apia', 'UTC')	= 12 128 63 19 0	'2024-10-26 13:30:00'	
+convert_tz('2024-10-27 02:30:00', 'UTC', '+05:30')	= 12 128 63 19 0	'2024-10-27 08:00:00'	
+convert_tz('2024-10-27 02:30:00', 'UTC', 'UTC')	= 12 128 63 19 0	'2024-10-27 02:30:00'	
+convert_tz('2024-10-27 03:00:00', 'Africa/Casablanca', '+05:30')	= 12 128 63 19 0	'2024-10-27 07:30:00'	
+convert_tz('2024-10-27 03:00:00', 'Africa/Casablanca', 'America/New_York')	= 12 128 63 19 0	'2024-10-26 22:00:00'	
+convert_tz('2024-10-27 03:00:00', 'Africa/Casablanca', 'UTC')	= 12 128 63 19 0	'2024-10-27 02:00:00'	
+convert_tz('2024-10-27 03:00:00', 'America/New_York', 'America/New_York')	= 12 128 63 19 0	'2024-10-27 03:00:00'	
+convert_tz('2024-10-27 03:00:00', 'America/New_York', 'UTC')	= 12 128 63 19 0	'2024-10-27 07:00:00'	
+convert_tz('2024-10-27 03:00:00', 'America/Sao_Paulo', '+05:30')	= 12 128 63 19 0	'2024-10-27 11:30:00'	
+convert_tz('2024-10-27 03:00:00', 'America/Sao_Paulo', 'America/New_York')	= 12 128 63 19 0	'2024-10-27 02:00:00'	
+convert_tz('2024-10-27 03:00:00', 'America/Sao_Paulo', 'UTC')	= 12 128 63 19 0	'2024-10-27 06:00:00'	
+convert_tz('2024-10-27 03:00:00', 'America/St_Johns', '+05:30')	= 12 128 63 19 0	'2024-10-27 11:00:00'	
+convert_tz('2024-10-27 03:00:00', 'Asia/Kolkata', '+05:30')	= 12 128 63 19 0	'2024-10-27 03:00:00'	
+convert_tz('2024-10-27 03:00:00', 'Asia/Kolkata', 'America/New_York')	= 12 128 63 19 0	'2024-10-26 17:30:00'	
+convert_tz('2024-10-27 03:00:00', 'Asia/Kolkata', 'UTC')	= 12 128 63 19 0	'2024-10-26 21:30:00'	
+convert_tz('2024-10-27 03:00:00', 'Asia/Tehran', '+05:30')	= 12 128 63 19 0	'2024-10-27 05:00:00'	
+convert_tz('2024-10-27 03:00:00', 'Asia/Tehran', 'America/New_York')	= 12 128 63 19 0	'2024-10-26 19:30:00'	
+convert_tz('2024-10-27 03:00:00', 'Asia/Tehran', 'UTC')	= 12 128 63 19 0	'2024-10-26 23:30:00'	
+convert_tz('2024-10-27 03:00:00', 'Asia/Tokyo', 'UTC')	= 12 128 63 19 0	'2024-10-26 18:00:00'	
+convert_tz('2024-10-27 03:00:00', 'Australia/Lord_Howe', '+05:30')	= 12 128 63 19 0	'2024-10-26 21:30:00'	
+convert_tz('2024-10-27 03:00:00', 'Australia/Lord_Howe', 'America/New_York')	= 12 128 63 19 0	'2024-10-26 12:00:00'	
+convert_tz('2024-10-27 03:00:00', 'Australia/Lord_Howe', 'UTC')	= 12 128 63 19 0	'2024-10-26 16:00:00'	
+convert_tz('2024-10-27 03:00:00', 'Europe/Budapest', 'America/New_York')	= 12 128 63 19 0	'2024-10-26 22:00:00'	
+convert_tz('2024-10-27 03:00:00', 'Europe/Budapest', 'UTC')	= 12 128 63 19 0	'2024-10-27 02:00:00'	
+convert_tz('2024-10-27 03:00:00', 'Europe/London', '+05:30')	= 12 128 63 19 0	'2024-10-27 08:30:00'	
+convert_tz('2024-10-27 03:00:00', 'Europe/London', 'America/New_York')	= 12 128 63 19 0	'2024-10-26 23:00:00'	
+convert_tz('2024-10-27 03:00:00', 'Europe/London', 'UTC')	= 12 128 63 19 0	'2024-10-27 03:00:00'	
+convert_tz('2024-10-27 03:00:00', 'Pacific/Apia', '+05:30')	= 12 128 63 19 0	'2024-10-26 19:30:00'	
+convert_tz('2024-10-27 03:00:00', 'Pacific/Apia', 'America/New_York')	= 12 128 63 19 0	'2024-10-26 10:00:00'	
+convert_tz('2024-10-27 03:00:00', 'UTC', '+05:30')	= 12 128 63 19 0	'2024-10-27 08:30:00'	
+convert_tz('2024-10-27 03:00:00', 'UTC', 'America/New_York')	= 12 128 63 19 0	'2024-10-26 23:00:00'	
+convert_tz('2024-10-27 03:00:00', 'UTC', 'UTC')	= 12 128 63 19 0	'2024-10-27 03:00:00'	
+convert_tz('2024-11-03 01:30:00', 'Africa/Casablanca', '+05:30')	= 12 128 63 19 0	'2024-11-03 06:00:00'	
+convert_tz('2024-11-03 01:30:00', 'Africa/Casablanca', 'America/New_York')	= 12 128 63 19 0	'2024-11-02 20:30:00'	
+convert_tz('2024-11-03 01:30:00', 'Africa/Casablanca', 'UTC')	= 12 128 63 19 0	'2024-11-03 00:30:00'	
+convert_tz('2024-11-03 01:30:00', 'America/New_York', '+05:30')	= 12 128 63 19 0	'2024-11-03 11:00:00'	
+convert_tz('2024-11-03 01:30:00', 'America/New_York', 'UTC')	= 12 128 63 19 0	'2024-11-03 05:30:00'	
+convert_tz('2024-11-03 01:30:00', 'America/Sao_Paulo', 'America/New_York')	= 12 128 63 19 0	'2024-11-03 00:30:00'	
+convert_tz('2024-11-03 01:30:00', 'America/Sao_Paulo', 'UTC')	= 12 128 63 19 0	'2024-11-03 04:30:00'	
+convert_tz('2024-11-03 01:30:00', 'America/St_Johns', '+05:30')	= 12 128 63 19 0	'2024-11-03 09:30:00'	
+convert_tz('2024-11-03 01:30:00', 'America/St_Johns', 'America/New_York')	= 12 128 63 19 0	'2024-11-03 00:00:00'	
+convert_tz('2024-11-03 01:30:00', 'America/St_Johns', 'UTC')	= 12 128 63 19 0	'2024-11-03 04:00:00'	
+convert_tz('2024-11-03 01:30:00', 'Asia/Kolkata', '+05:30')	= 12 128 63 19 0	'2024-11-03 01:30:00'	
+convert_tz('2024-11-03 01:30:00', 'Asia/Kolkata', 'America/New_York')	= 12 128 63 19 0	'2024-11-02 16:00:00'	
+convert_tz('2024-11-03 01:30:00', 'Asia/Kolkata', 'UTC')	= 12 128 63 19 0	'2024-11-02 20:00:00'	
+convert_tz('2024-11-03 01:30:00', 'Asia/Tehran', '+05:30')	= 12 128 63 19 0	'2024-11-03 03:30:00'	
+convert_tz('2024-11-03 01:30:00', 'Asia/Tehran', 'America/New_York')	= 12 128 63 19 0	'2024-11-02 18:00:00'	
+convert_tz('2024-11-03 01:30:00', 'Asia/Tehran', 'UTC')	= 12 128 63 19 0	'2024-11-02 22:00:00'	
+convert_tz('2024-11-03 01:30:00', 'Asia/Tokyo', '+05:30')	= 12 128 63 19 0	'2024-11-02 22:00:00'	
+convert_tz('2024-11-03 01:30:00', 'Asia/Tokyo', 'America/New_York')	= 12 128 63 19 0	'2024-11-02 12:30:00'	
+convert_tz('2024-11-03 01:30:00', 'Asia/Tokyo', 'UTC')	= 12 128 63 19 0	'2024-11-02 16:30:00'	
+convert_tz('2024-11-03 01:30:00', 'Australia/Lord_Howe', '+05:30')	= 12 128 63 19 0	'2024-11-02 20:00:00'	
+convert_tz('2024-11-03 01:30:00', 'Australia/Lord_Howe', 'America/New_York')	= 12 128 63 19 0	'2024-11-02 10:30:00'	
+convert_tz('2024-11-03 01:30:00', 'Australia/Lord_Howe', 'UTC')	= 12 128 63 19 0	'2024-11-02 14:30:00'	
+convert_tz('2024-11-03 01:30:00', 'Europe/Budapest', 'America/New_York')	= 12 128 63 19 0	'2024-11-02 20:30:00'	
+convert_tz('2024-11-03 01:30:00', 'Europe/London', '+05:30')	= 12 128 63 19 0	'2024-11-03 07:00:00'	
+convert_tz('2024-11-03 01:30:00', 'Europe/London', 'America/New_York')	= 12 128 63 19 0	'2024-11-02 21:30:00'	
+convert_tz('2024-11-03 01:30:00', 'Europe/London', 'UTC')	= 12 128 63 19 0	'2024-11-03 01:30:00'	
+convert_tz('2024-11-03 01:30:00', 'Pacific/Apia', '+05:30')	= 12 128 63 19 0	'2024-11-02 18:00:00'	
+convert_tz('2024-11-03 01:30:00', 'Pacific/Apia', 'UTC')	= 12 128 63 19 0	'2024-11-02 12:30:00'	
+convert_tz('2024-11-03 01:30:00', 'UTC', 'UTC')	= 12 128 63 19 0	'2024-11-03 01:30:00'	
+convert_tz('2024-11-03 01:59:59.5', 'Africa/Casablanca', '+05:30')	= 12 128 63 21 1	'2024-11-03 06:29:59.5'	
+convert_tz('2024-11-03 01:59:59.5', 'Africa/Casablanca', 'America/New_York')	= 12 128 63 21 1	'2024-11-02 20:59:59.5'	
+convert_tz('2024-11-03 01:59:59.5', 'Africa/Casablanca', 'UTC')	= 12 128 63 21 1	'2024-11-03 00:59:59.5'	
+convert_tz('2024-11-03 01:59:59.5', 'America/New_York', '+05:30')	= 12 128 63 21 1	'2024-11-03 11:29:59.5'	
+convert_tz('2024-11-03 01:59:59.5', 'America/New_York', 'America/New_York')	= 12 128 63 21 1	'2024-11-03 01:59:59.5'	
+convert_tz('2024-11-03 01:59:59.5', 'America/New_York', 'UTC')	= 12 128 63 21 1	'2024-11-03 05:59:59.5'	
+convert_tz('2024-11-03 01:59:59.5', 'America/Sao_Paulo', '+05:30')	= 12 128 63 21 1	'2024-11-03 10:29:59.5'	
+convert_tz('2024-11-03 01:59:59.5', 'America/Sao_Paulo', 'America/New_York')	= 12 128 63 21 1	'2024-11-03 00:59:59.5'	
+convert_tz('2024-11-03 01:59:59.5', 'America/Sao_Paulo', 'UTC')	= 12 128 63 21 1	'2024-11-03 04:59:59.5'	
+convert_tz('2024-11-03 01:59:59.5', 'America/St_Johns', '+05:30')	= 12 128 63 21 1	'2024-11-03 09:59:59.5'	
+convert_tz('2024-11-03 01:59:59.5', 'America/St_Johns', 'America/New_York')	= 12 128 63 21 1	'2024-11-03 00:29:59.5'	
+convert_tz('2024-11-03 01:59:59.5', 'America/St_Johns', 'UTC')	= 12 128 63 21 1	'2024-11-03 04:29:59.5'	
+convert_tz('2024-11-03 01:59:59.5', 'Asia/Kolkata', '+05:30')	= 12 128 63 21 1	'2024-11-03 01:59:59.5'	
+convert_tz('2024-11-03 01:59:59.5', 'Asia/Kolkata', 'America/New_York')	= 12 128 63 21 1	'2024-11-02 16:29:59.5'	
+convert_tz('2024-11-03 01:59:59.5', 'Asia/Kolkata', 'UTC')	= 12 128 63 21 1	'2024-11-02 20:29:59.5'	
+convert_tz('2024-11-03 01:59:59.5', 'Asia/Tehran', '+05:30')	= 12 128 63 21 1	'2024-11-03 03:59:59.5'	
+convert_tz('2024-11-03 01:59:59.5', 'Asia/Tehran', 'UTC')	= 12 128 63 21 1	'2024-11-02 22:29:59.5'	
+convert_tz('2024-11-03 01:59:59.5', 'Asia/Tokyo', 'UTC')	= 12 128 63 21 1	'2024-11-02 16:59:59.5'	
+convert_tz('2024-11-03 01:59:59.5', 'Australia/Lord_Howe', '+05:30')	= 12 128 63 21 1	'2024-11-02 20:29:59.5'	
+convert_tz('2024-11-03 01:59:59.5', 'Australia/Lord_Howe', 'America/New_York')	= 12 128 63 21 1	'2024-11-02 10:59:59.5'	
+convert_tz('2024-11-03 01:59:59.5', 'Europe/Budapest', '+05:30')	= 12 128 63 21 1	'2024-11-03 06:29:59.5'	
+convert_tz('2024-11-03 01:59:59.5', 'Europe/London', '+05:30')	= 12 128 63 21 1	'2024-11-03 07:29:59.5'	
+convert_tz('2024-11-03 01:59:59.5', 'Europe/London', 'America/New_York')	= 12 128 63 21 1	'2024-11-02 21:59:59.5'	
+convert_tz('2024-11-03 01:59:59.5', 'Europe/London', 'UTC')	= 12 128 63 21 1	'2024-11-03 01:59:59.5'	
+convert_tz('2024-11-03 01:59:59.5', 'Pacific/Apia', '+05:30')	= 12 128 63 21 1	'2024-11-02 18:29:59.5'	
+convert_tz('2024-11-03 01:59:59.5', 'Pacific/Apia', 'America/New_York')	= 12 128 63 21 1	'2024-11-02 08:59:59.5'	
+convert_tz('2024-11-03 01:59:59.5', 'Pacific/Apia', 'UTC')	= 12 128 63 21 1	'2024-11-02 12:59:59.5'	
+convert_tz('2024-11-03 01:59:59.5', 'UTC', '+05:30')	= 12 128 63 21 1	'2024-11-03 07:29:59.5'	
+convert_tz('2024-11-03 01:59:59.5', 'UTC', 'America/New_York')	= 12 128 63 21 1	'2024-11-02 21:59:59.5'	
+convert_tz('2024-11-03 01:59:59.5', 'UTC', 'UTC')	= 12 128 63 21 1	'2024-11-03 01:59:59.5'	
+convert_tz('2037-12-31 23:59:59', 'Africa/Casablanca', 'America/New_York')	= 12 128 63 19 0	'2037-12-31 18:59:59'	
+convert_tz('2037-12-31 23:59:59', 'Africa/Casablanca', 'UTC')	= 12 128 63 19 0	'2037-12-31 23:59:59'	
+convert_tz('2037-12-31 23:59:59', 'America/New_York', 'America/New_York')	= 12 128 63 19 0	'2037-12-31 23:59:59'	
+convert_tz('2037-12-31 23:59:59', 'America/New_York', 'UTC')	= 12 128 63 19 0	'2038-01-01 04:59:59'	
+convert_tz('2037-12-31 23:59:59', 'America/Sao_Paulo', '+05:30')	= 12 128 63 19 0	'2038-01-01 08:29:59'	
+convert_tz('2037-12-31 23:59:59', 'America/Sao_Paulo', 'America/New_York')	= 12 128 63 19 0	'2037-12-31 21:59:59'	
+convert_tz('2037-12-31 23:59:59', 'America/Sao_Paulo', 'UTC')	= 12 128 63 19 0	'2038-01-01 02:59:59'	
+convert_tz('2037-12-31 23:59:59', 'America/St_Johns', '+05:30')	= 12 128 63 19 0	'2038-01-01 08:59:59'	
+convert_tz('2037-12-31 23:59:59', 'America/St_Johns', 'UTC')	= 12 128 63 19 0	'2038-01-01 03:29:59'	
+convert_tz('2037-12-31 23:59:59', 'Asia/Kolkata', '+05:30')	= 12 128 63 19 0	'2037-12-31 23:59:59'	
+convert_tz('2037-12-31 23:59:59', 'Asia/Kolkata', 'UTC')	= 12 128 63 19 0	'2037-12-31 18:29:59'	
+convert_tz('2037-12-31 23:59:59', 'Asia/Tokyo', 'America/New_York')	= 12 128 63 19 0	'2037-12-31 09:59:59'	
+convert_tz('2037-12-31 23:59:59', 'Asia/Tokyo', 'UTC')	= 12 128 63 19 0	'2037-12-31 14:59:59'	
+convert_tz('2037-12-31 23:59:59', 'Australia/Lord_Howe', '+05:30')	= 12 128 63 19 0	'2037-12-31 18:29:59'	
+convert_tz('2037-12-31 23:59:59', 'Australia/Lord_Howe', 'America/New_York')	= 12 128 63 19 0	'2037-12-31 07:59:59'	
+convert_tz('2037-12-31 23:59:59', 'Australia/Lord_Howe', 'UTC')	= 12 128 63 19 0	'2037-12-31 12:59:59'	
+convert_tz('2037-12-31 23:59:59', 'Europe/Budapest', '+05:30')	= 12 128 63 19 0	'2038-01-01 04:29:59'	
+convert_tz('2037-12-31 23:59:59', 'Europe/Budapest', 'America/New_York')	= 12 128 63 19 0	'2037-12-31 17:59:59'	
+convert_tz('2037-12-31 23:59:59', 'Europe/Budapest', 'UTC')	= 12 128 63 19 0	'2037-12-31 22:59:59'	
+convert_tz('2037-12-31 23:59:59', 'Europe/London', '+05:30')	= 12 128 63 19 0	'2038-01-01 05:29:59'	
+convert_tz('2037-12-31 23:59:59', 'Europe/London', 'UTC')	= 12 128 63 19 0	'2037-12-31 23:59:59'	
+convert_tz('2037-12-31 23:59:59', 'Pacific/Apia', '+05:30')	= 12 128 63 19 0	'2037-12-31 16:29:59'	
+convert_tz('2037-12-31 23:59:59', 'Pacific/Apia', 'America/New_York')	= 12 128 63 19 0	'2037-12-31 05:59:59'	
+convert_tz('2037-12-31 23:59:59', 'Pacific/Apia', 'UTC')	= 12 128 63 19 0	'2037-12-31 10:59:59'	
+convert_tz('2037-12-31 23:59:59', 'UTC', '+05:30')	= 12 128 63 19 0	'2038-01-01 05:29:59'	
+convert_tz('2037-12-31 23:59:59', 'UTC', 'America/New_York')	= 12 128 63 19 0	'2037-12-31 18:59:59'	
+convert_tz('2037-12-31 23:59:59', 'UTC', 'UTC')	= 12 128 63 19 0	'2037-12-31 23:59:59'	
+convert_tz('2038-07-01 00:00:00', 'Africa/Casablanca', 'UTC')	= 12 128 63 19 0	'2038-07-01 00:00:00'	
+convert_tz('2038-07-01 00:00:00', 'America/New_York', 'America/New_York')	= 12 128 63 19 0	'2038-07-01 00:00:00'	
+convert_tz('2038-07-01 00:00:00', 'America/New_York', 'UTC')	= 12 128 63 19 0	'2038-07-01 05:00:00'	
+convert_tz('2038-07-01 00:00:00', 'America/Sao_Paulo', '+05:30')	= 12 128 63 19 0	'2038-07-01 08:30:00'	
+convert_tz('2038-07-01 00:00:00', 'America/Sao_Paulo', 'America/New_York')	= 12 128 63 19 0	'2038-06-30 22:00:00'	
+convert_tz('2038-07-01 00:00:00', 'America/St_Johns', 'America/New_York')	= 12 128 63 19 0	'2038-06-30 22:30:00'	
+convert_tz('2038-07-01 00:00:00', 'America/St_Johns', 'UTC')	= 12 128 63 19 0	'2038-07-01 03:30:00'	
+convert_tz('2038-07-01 00:00:00', 'Asia/Kolkata', '+05:30')	= 12 128 63 19 0	'2038-07-01 00:00:00'	
+convert_tz('2038-07-01 00:00:00', 'Asia/Kolkata', 'America/New_York')	= 12 128 63 19 0	'2038-06-30 13:30:00'	
+convert_tz('2038-07-01 00:00:00', 'Asia/Kolkata', 'UTC')	= 12 128 63 19 0	'2038-06-30 18:30:00'	
+convert_tz('2038-07-01 00:00:00', 'Asia/Tehran', 'America/New_York')	= 12 128 63 19 0	'2038-06-30 15:30:00'	
+convert_tz('2038-07-01 00:00:00', 'Asia/Tokyo', '+05:30')	= 12 128 63 19 0	'2038-06-30 20:30:00'	
+convert_tz('2038-07-01 00:00:00', 'Asia/Tokyo', 'America/New_York')	= 12 128 63 19 0	'2038-06-30 10:00:00'	
+convert_tz('2038-07-01 00:00:00', 'Asia/Tokyo', 'UTC')	= 12 128 63 19 0	'2038-06-30 15:00:00'	
+convert_tz('2038-07-01 00:00:00', 'Australia/Lord_Howe', 'America/New_York')	= 12 128 63 19 0	'2038-06-30 08:00:00'	
+convert_tz('2038-07-01 00:00:00', 'Australia/Lord_Howe', 'UTC')	= 12 128 63 19 0	'2038-06-30 13:00:00'	
+convert_tz('2038-07-01 00:00:00', 'Europe/Budapest', '+05:30')	= 12 128 63 19 0	'2038-07-01 04:30:00'	
+convert_tz('2038-07-01 00:00:00', 'Europe/Budapest', 'America/New_York')	= 12 128 63 19 0	'2038-06-30 18:00:00'	
+convert_tz('2038-07-01 00:00:00', 'Europe/Budapest', 'UTC')	= 12 128 63 19 0	'2038-06-30 23:00:00'	
+convert_tz('2038-07-01 00:00:00', 'Europe/London', 'America/New_York')	= 12 128 63 19 0	'2038-06-30 19:00:00'	
+convert_tz('2038-07-01 00:00:00', 'Europe/London', 'UTC')	= 12 128 63 19 0	'2038-07-01 00:00:00'	
+convert_tz('2038-07-01 00:00:00', 'Pacific/Apia', '+05:30')	= 12 128 63 19 0	'2038-06-30 16:30:00'	
+convert_tz('2038-07-01 00:00:00', 'Pacific/Apia', 'America/New_York')	= 12 128 63 19 0	'2038-06-30 06:00:00'	
+convert_tz('2038-07-01 00:00:00', 'Pacific/Apia', 'UTC')	= 12 128 63 19 0	'2038-06-30 11:00:00'	
+convert_tz('2038-07-01 00:00:00', 'UTC', 'America/New_York')	= 12 128 63 19 0	'2038-06-30 19:00:00'	
+convert_tz('2038-07-01 00:00:00', 'UTC', 'UTC')	= 12 128 63 19 0	'2038-07-01 00:00:00'	
+convert_tz('2100-07-01 12:00:00', 'Africa/Casablanca', '+05:30')	= 12 128 63 19 0	'2100-07-01 17:30:00'	
+convert_tz('2100-07-01 12:00:00', 'Africa/Casablanca', 'America/New_York')	= 12 128 63 19 0	'2100-07-01 07:00:00'	
+convert_tz('2100-07-01 12:00:00', 'Africa/Casablanca', 'UTC')	= 12 128 63 19 0	'2100-07-01 12:00:00'	
+convert_tz('2100-07-01 12:00:00', 'America/New_York', 'America/New_York')	= 12 128 63 19 0	'2100-07-01 12:00:00'	
+convert_tz('2100-07-01 12:00:00', 'America/New_York', 'UTC')	= 12 128 63 19 0	'2100-07-01 17:00:00'	
+convert_tz('2100-07-01 12:00:00', 'America/Sao_Paulo', '+05:30')	= 12 128 63 19 0	'2100-07-01 20:30:00'	
+convert_tz('2100-07-01 12:00:00', 'America/Sao_Paulo', 'UTC')	= 12 128 63 19 0	'2100-07-01 15:00:00'	
+convert_tz('2100-07-01 12:00:00', 'America/St_Johns', '+05:30')	= 12 128 63 19 0	'2100-07-01 21:00:00'	
+convert_tz('2100-07-01 12:00:00', 'America/St_Johns', 'America/New_York')	= 12 128 63 19 0	'2100-07-01 10:30:00'	
+convert_tz('2100-07-01 12:00:00', 'America/St_Johns', 'UTC')	= 12 128 63 19 0	'2100-07-01 15:30:00'	
+convert_tz('2100-07-01 12:00:00', 'Asia/Kolkata', '+05:30')	= 12 128 63 19 0	'2100-07-01 12:00:00'	
+convert_tz('2100-07-01 12:00:00', 'Asia/Kolkata', 'America/New_York')	= 12 128 63 19 0	'2100-07-01 01:30:00'	
+convert_tz('2100-07-01 12:00:00', 'Asia/Kolkata', 'UTC')	= 12 128 63 19 0	'2100-07-01 06:30:00'	
+convert_tz('2100-07-01 12:00:00', 'Asia/Tehran', 'America/New_York')	= 12 128 63 19 0	'2100-07-01 03:30:00'	
+convert_tz('2100-07-01 12:00:00', 'Asia/Tehran', 'UTC')	= 12 128 63 19 0	'2100-07-01 08:30:00'	
+convert_tz('2100-07-01 12:00:00', 'Asia/Tokyo', 'America/New_York')	= 12 128 63 19 0	'2100-06-30 22:00:00'	
+convert_tz('2100-07-01 12:00:00', 'Asia/Tokyo', 'UTC')	= 12 128 63 19 0	'2100-07-01 03:00:00'	
+convert_tz('2100-07-01 12:00:00', 'Australia/Lord_Howe', 'UTC')	= 12 128 63 19 0	'2100-07-01 01:00:00'	
+convert_tz('2100-07-01 12:00:00', 'Europe/Budapest', '+05:30')	= 12 128 63 19 0	'2100-07-01 16:30:00'	
+convert_tz('2100-07-01 12:00:00', 'Europe/Budapest', 'America/New_York')	= 12 128 63 19 0	'2100-07-01 06:00:00'	
+convert_tz('2100-07-01 12:00:00', 'Europe/Budapest', 'UTC')	= 12 128 63 19 0	'2100-07-01 11:00:00'	
+convert_tz('2100-07-01 12:00:00', 'Europe/London', 'America/New_York')	= 12 128 63 19 0	'2100-07-01 07:00:00'	
+convert_tz('2100-07-01 12:00:00', 'Europe/London', 'UTC')	= 12 128 63 19 0	'2100-07-01 12:00:00'	
+convert_tz('2100-07-01 12:00:00', 'Pacific/Apia', 'America/New_York')	= 12 128 63 19 0	'2100-06-30 18:00:00'	
+convert_tz('2100-07-01 12:00:00', 'Pacific/Apia', 'UTC')	= 12 128 63 19 0	'2100-06-30 23:00:00'	
+convert_tz('2100-07-01 12:00:00', 'UTC', 'America/New_York')	= 12 128 63 19 0	'2100-07-01 07:00:00'	
+convert_tz('2999-07-01 12:00:00', 'Africa/Casablanca', '+05:30')	= 12 128 63 19 0	'2999-07-01 17:30:00'	
+convert_tz('2999-07-01 12:00:00', 'Africa/Casablanca', 'America/New_York')	= 12 128 63 19 0	'2999-07-01 07:00:00'	
+convert_tz('2999-07-01 12:00:00', 'Africa/Casablanca', 'UTC')	= 12 128 63 19 0	'2999-07-01 12:00:00'	
+convert_tz('2999-07-01 12:00:00', 'America/New_York', '+05:30')	= 12 128 63 19 0	'2999-07-01 22:30:00'	
+convert_tz('2999-07-01 12:00:00', 'America/New_York', 'America/New_York')	= 12 128 63 19 0	'2999-07-01 12:00:00'	
+convert_tz('2999-07-01 12:00:00', 'America/New_York', 'UTC')	= 12 128 63 19 0	'2999-07-01 17:00:00'	
+convert_tz('2999-07-01 12:00:00', 'America/Sao_Paulo', '+05:30')	= 12 128 63 19 0	'2999-07-01 20:30:00'	
+convert_tz('2999-07-01 12:00:00', 'America/Sao_Paulo', 'America/New_York')	= 12 128 63 19 0	'2999-07-01 10:00:00'	
+convert_tz('2999-07-01 12:00:00', 'America/St_Johns', '+05:30')	= 12 128 63 19 0	'2999-07-01 21:00:00'	
+convert_tz('2999-07-01 12:00:00', 'America/St_Johns', 'America/New_York')	= 12 128 63 19 0	'2999-07-01 10:30:00'	
+convert_tz('2999-07-01 12:00:00', 'America/St_Johns', 'UTC')	= 12 128 63 19 0	'2999-07-01 15:30:00'	
+convert_tz('2999-07-01 12:00:00', 'Asia/Kolkata', '+05:30')	= 12 128 63 19 0	'2999-07-01 12:00:00'	
+convert_tz('2999-07-01 12:00:00', 'Asia/Kolkata', 'America/New_York')	= 12 128 63 19 0	'2999-07-01 01:30:00'	
+convert_tz('2999-07-01 12:00:00', 'Asia/Kolkata', 'UTC')	= 12 128 63 19 0	'2999-07-01 06:30:00'	
+convert_tz('2999-07-01 12:00:00', 'Asia/Tehran', '+05:30')	= 12 128 63 19 0	'2999-07-01 14:00:00'	
+convert_tz('2999-07-01 12:00:00', 'Asia/Tehran', 'America/New_York')	= 12 128 63 19 0	'2999-07-01 03:30:00'	
+convert_tz('2999-07-01 12:00:00', 'Asia/Tehran', 'UTC')	= 12 128 63 19 0	'2999-07-01 08:30:00'	
+convert_tz('2999-07-01 12:00:00', 'Asia/Tokyo', '+05:30')	= 12 128 63 19 0	'2999-07-01 08:30:00'	
+convert_tz('2999-07-01 12:00:00', 'Asia/Tokyo', 'America/New_York')	= 12 128 63 19 0	'2999-06-30 22:00:00'	
+convert_tz('2999-07-01 12:00:00', 'Asia/Tokyo', 'UTC')	= 12 128 63 19 0	'2999-07-01 03:00:00'	
+convert_tz('2999-07-01 12:00:00', 'Europe/Budapest', '+05:30')	= 12 128 63 19 0	'2999-07-01 16:30:00'	
+convert_tz('2999-07-01 12:00:00', 'Europe/Budapest', 'America/New_York')	= 12 128 63 19 0	'2999-07-01 06:00:00'	
+convert_tz('2999-07-01 12:00:00', 'Europe/Budapest', 'UTC')	= 12 128 63 19 0	'2999-07-01 11:00:00'	
+convert_tz('2999-07-01 12:00:00', 'Europe/London', '+05:30')	= 12 128 63 19 0	'2999-07-01 17:30:00'	
+convert_tz('2999-07-01 12:00:00', 'Europe/London', 'America/New_York')	= 12 128 63 19 0	'2999-07-01 07:00:00'	
+convert_tz('2999-07-01 12:00:00', 'Europe/London', 'UTC')	= 12 128 63 19 0	'2999-07-01 12:00:00'	
+convert_tz('2999-07-01 12:00:00', 'Pacific/Apia', '+05:30')	= 12 128 63 19 0	'2999-07-01 04:30:00'	
+convert_tz('2999-07-01 12:00:00', 'Pacific/Apia', 'America/New_York')	= 12 128 63 19 0	'2999-06-30 18:00:00'	
+convert_tz('2999-07-01 12:00:00', 'Pacific/Apia', 'UTC')	= 12 128 63 19 0	'2999-06-30 23:00:00'	
+convert_tz('2999-07-01 12:00:00', 'UTC', '+05:30')	= 12 128 63 19 0	'2999-07-01 17:30:00'	
+convert_tz('2999-07-01 12:00:00', 'UTC', 'America/New_York')	= 12 128 63 19 0	'2999-07-01 07:00:00'	
+convert_tz('2999-07-01 12:00:00', 'UTC', 'UTC')	= 12 128 63 19 0	'2999-07-01 12:00:00'	
+convert_tz('3001-06-01 00:00:00', 'Africa/Casablanca', '+05:30')	= 12 128 63 19 0	'3001-06-01 00:00:00'	
+convert_tz('3001-06-01 00:00:00', 'Africa/Casablanca', 'America/New_York')	= 12 128 63 19 0	'3001-06-01 00:00:00'	
+convert_tz('3001-06-01 00:00:00', 'Africa/Casablanca', 'UTC')	= 12 128 63 19 0	'3001-06-01 00:00:00'	
+convert_tz('3001-06-01 00:00:00', 'America/New_York', '+05:30')	= 12 128 63 19 0	'3001-06-01 00:00:00'	
+convert_tz('3001-06-01 00:00:00', 'America/New_York', 'UTC')	= 12 128 63 19 0	'3001-06-01 00:00:00'	
+convert_tz('3001-06-01 00:00:00', 'America/Sao_Paulo', '+05:30')	= 12 128 63 19 0	'3001-06-01 00:00:00'	
+convert_tz('3001-06-01 00:00:00', 'America/Sao_Paulo', 'America/New_York')	= 12 128 63 19 0	'3001-06-01 00:00:00'	
+convert_tz('3001-06-01 00:00:00', 'America/St_Johns', '+05:30')	= 12 128 63 19 0	'3001-06-01 00:00:00'	
+convert_tz('3001-06-01 00:00:00', 'America/St_Johns', 'America/New_York')	= 12 128 63 19 0	'3001-06-01 00:00:00'	
+convert_tz('3001-06-01 00:00:00', 'America/St_Johns', 'UTC')	= 12 128 63 19 0	'3001-06-01 00:00:00'	
+convert_tz('3001-06-01 00:00:00', 'Asia/Kolkata', '+05:30')	= 12 128 63 19 0	'3001-06-01 00:00:00'	
+convert_tz('3001-06-01 00:00:00', 'Asia/Kolkata', 'UTC')	= 12 128 63 19 0	'3001-06-01 00:00:00'	
+convert_tz('3001-06-01 00:00:00', 'Asia/Tehran', '+05:30')	= 12 128 63 19 0	'3001-06-01 00:00:00'	
+convert_tz('3001-06-01 00:00:00', 'Asia/Tehran', 'UTC')	= 12 128 63 19 0	'3001-06-01 00:00:00'	
+convert_tz('3001-06-01 00:00:00', 'Asia/Tokyo', '+05:30')	= 12 128 63 19 0	'3001-06-01 00:00:00'	
+convert_tz('3001-06-01 00:00:00', 'Australia/Lord_Howe', '+05:30')	= 12 128 63 19 0	'3001-06-01 00:00:00'	
+convert_tz('3001-06-01 00:00:00', 'Australia/Lord_Howe', 'UTC')	= 12 128 63 19 0	'3001-06-01 00:00:00'	
+convert_tz('3001-06-01 00:00:00', 'Europe/Budapest', '+05:30')	= 12 128 63 19 0	'3001-06-01 00:00:00'	
+convert_tz('3001-06-01 00:00:00', 'Europe/Budapest', 'America/New_York')	= 12 128 63 19 0	'3001-06-01 00:00:00'	
+convert_tz('3001-06-01 00:00:00', 'Europe/Budapest', 'UTC')	= 12 128 63 19 0	'3001-06-01 00:00:00'	
+convert_tz('3001-06-01 00:00:00', 'Europe/London', '+05:30')	= 12 128 63 19 0	'3001-06-01 00:00:00'	
+convert_tz('3001-06-01 00:00:00', 'Europe/London', 'America/New_York')	= 12 128 63 19 0	'3001-06-01 00:00:00'	
+convert_tz('3001-06-01 00:00:00', 'Europe/London', 'UTC')	= 12 128 63 19 0	'3001-06-01 00:00:00'	
+convert_tz('3001-06-01 00:00:00', 'Pacific/Apia', '+05:30')	= 12 128 63 19 0	'3001-06-01 00:00:00'	
+convert_tz('3001-06-01 00:00:00', 'Pacific/Apia', 'America/New_York')	= 12 128 63 19 0	'3001-06-01 00:00:00'	
+convert_tz('3001-06-01 00:00:00', 'UTC', '+05:30')	= 12 128 63 19 0	'3001-06-01 00:00:00'	
+convert_tz('3001-06-01 00:00:00', 'UTC', 'America/New_York')	= 12 128 63 19 0	'3001-06-01 00:00:00'	
+convert_tz('3001-06-01 00:00:00', 'UTC', 'UTC')	= 12 128 63 19 0	'3001-06-01 00:00:00'	
+in Africa/Casablanca: c @ timestamp(1) <- '1969-12-31 23:59:59'	! 1292 22007 Incorrect datetime value: '1969-12-31 23:59:59' for column 'c' at row 1
+in Africa/Casablanca: c @ timestamp(1) <- '1970-01-01 00:00:00'	! 1292 22007 Incorrect datetime value: '1970-01-01 00:00:00' for column 'c' at row 1
+in Africa/Casablanca: c @ timestamp(1) <- '2011-12-30 12:00:00'	= 7 128 63 21 1	'2011-12-30 12:00:00.0'	
+in Africa/Casablanca: c @ timestamp(1) <- '2021-02-21 00:30:00'	= 7 128 63 21 1	'2021-02-21 00:30:00.0'	
+in Africa/Casablanca: c @ timestamp(1) <- '2024-01-01 00:00:00'	= 7 128 63 21 1	'2024-01-01 00:00:00.0'	
+in Africa/Casablanca: c @ timestamp(1) <- '2024-03-10 02:30:00'	= 7 128 63 21 1	'2024-03-10 02:30:00.0'	
+in Africa/Casablanca: c @ timestamp(1) <- '2024-03-31 01:59:59'	= 7 128 63 21 1	'2024-03-31 01:59:59.0'	
+in Africa/Casablanca: c @ timestamp(1) <- '2024-03-31 02:30:00'	= 7 128 63 21 1	'2024-03-31 02:30:00.0'	
+in Africa/Casablanca: c @ timestamp(1) <- '2024-03-31 03:00:00'	= 7 128 63 21 1	'2024-03-31 03:00:00.0'	
+in Africa/Casablanca: c @ timestamp(1) <- '2024-04-07 01:45:00'	= 7 128 63 21 1	'2024-04-07 01:45:00.0'	
+in Africa/Casablanca: c @ timestamp(1) <- '2024-07-01 12:00:00'	= 7 128 63 21 1	'2024-07-01 12:00:00.0'	
+in Africa/Casablanca: c @ timestamp(1) <- '2024-10-06 02:15:00'	= 7 128 63 21 1	'2024-10-06 02:15:00.0'	
+in Africa/Casablanca: c @ timestamp(1) <- '2024-10-27 03:00:00'	= 7 128 63 21 1	'2024-10-27 03:00:00.0'	
+in Africa/Casablanca: c @ timestamp(1) <- '2024-11-03 01:30:00'	= 7 128 63 21 1	'2024-11-03 01:30:00.0'	
+in Africa/Casablanca: c @ timestamp(1) <- '2024-11-03 01:59:59.5'	= 7 128 63 21 1	'2024-11-03 01:59:59.5'	
+in Africa/Casablanca: c @ timestamp(1) <- '2037-12-31 23:59:59'	= 7 128 63 21 1	'2037-12-31 23:59:59.0'	
+in Africa/Casablanca: c @ timestamp(1) <- '2038-07-01 00:00:00'	! 1292 22007 Incorrect datetime value: '2038-07-01 00:00:00' for column 'c' at row 1
+in Africa/Casablanca: c @ timestamp(1) <- '2100-07-01 12:00:00'	! 1292 22007 Incorrect datetime value: '2100-07-01 12:00:00' for column 'c' at row 1
+in Africa/Casablanca: c @ timestamp(1) <- '2999-07-01 12:00:00'	! 1292 22007 Incorrect datetime value: '2999-07-01 12:00:00' for column 'c' at row 1
+in Africa/Casablanca: from_unixtime(0)	= 12 128 63 19 0	'1970-01-01 00:00:00'	
+in Africa/Casablanca: from_unixtime(1325203200)	= 12 128 63 19 0	'2011-12-30 00:00:00'	
+in Africa/Casablanca: from_unixtime(1709999999)	= 12 128 63 19 0	'2024-03-09 16:59:59'	
+in Africa/Casablanca: from_unixtime(1710054000)	= 12 128 63 19 0	'2024-03-10 07:00:00'	
+in Africa/Casablanca: from_unixtime(1711850400)	= 12 128 63 19 0	'2024-03-31 02:00:00'	
+in Africa/Casablanca: from_unixtime(1712416500)	= 12 128 63 19 0	'2024-04-06 15:15:00'	
+in Africa/Casablanca: from_unixtime(1730001600)	= 12 128 63 19 0	'2024-10-27 05:00:00'	
+in Africa/Casablanca: from_unixtime(1730005200)	= 12 128 63 19 0	'2024-10-27 06:00:00'	
+in Africa/Casablanca: from_unixtime(1730611800)	= 12 128 63 19 0	'2024-11-03 06:30:00'	
+in Africa/Casablanca: from_unixtime(1730615400)	= 12 128 63 19 0	'2024-11-03 07:30:00'	
+in Africa/Casablanca: from_unixtime(2147483647)	= 12 128 63 19 0	'2038-01-19 03:14:07'	
+in Africa/Casablanca: from_unixtime(4118040000)	= 12 128 63 19 0	'2100-06-30 12:00:00'	
+in Africa/Casablanca: unix_timestamp('1969-12-31 23:59:59')	= 8 129 63 21 0	'0'	
+in Africa/Casablanca: unix_timestamp('1970-01-01 00:00:00')	= 8 129 63 21 0	'0'	
+in Africa/Casablanca: unix_timestamp('1985-06-15 08:00:00')	= 8 129 63 21 0	'487666800'	
+in Africa/Casablanca: unix_timestamp('2011-12-30 12:00:00')	= 8 129 63 21 0	'1325246400'	
+in Africa/Casablanca: unix_timestamp('2021-02-21 00:30:00')	= 8 129 63 21 0	'1613863800'	
+in Africa/Casablanca: unix_timestamp('2024-01-01 00:00:00')	= 8 129 63 21 0	'1704063600'	
+in Africa/Casablanca: unix_timestamp('2024-03-10 02:30:00')	= 8 129 63 21 0	'1710034200'	
+in Africa/Casablanca: unix_timestamp('2024-03-31 01:59:59')	= 8 129 63 21 0	'1711850399'	
+in Africa/Casablanca: unix_timestamp('2024-03-31 02:30:00')	= 8 129 63 21 0	'1711852200'	
+in Africa/Casablanca: unix_timestamp('2024-04-07 01:45:00')	= 8 129 63 21 0	'1712454300'	
+in Africa/Casablanca: unix_timestamp('2024-07-01 12:00:00')	= 8 129 63 21 0	'1719831600'	
+in Africa/Casablanca: unix_timestamp('2024-10-06 02:15:00')	= 8 129 63 21 0	'1728177300'	
+in Africa/Casablanca: unix_timestamp('2024-10-27 02:30:00')	= 8 129 63 21 0	'1729992600'	
+in Africa/Casablanca: unix_timestamp('2024-10-27 03:00:00')	= 8 129 63 21 0	'1729994400'	
+in Africa/Casablanca: unix_timestamp('2024-11-03 01:30:00')	= 8 129 63 21 0	'1730593800'	
+in Africa/Casablanca: unix_timestamp('2024-11-03 01:59:59.5')	= 246 129 63 14 1	'1730595599.5'	
+in Africa/Casablanca: unix_timestamp('2037-12-31 23:59:59')	= 8 129 63 21 0	'2145916799'	
+in Africa/Casablanca: unix_timestamp('2038-07-01 00:00:00')	= 8 129 63 21 0	'2161555200'	
+in Africa/Casablanca: unix_timestamp('2100-07-01 12:00:00')	= 8 129 63 21 0	'4118126400'	
+in Africa/Casablanca: unix_timestamp('3001-06-01 00:00:00')	= 8 129 63 21 0	'0'	
+in America/New_York: c @ timestamp(1) <- '1969-12-31 23:59:59'	= 7 128 63 21 1	'1969-12-31 23:59:59.0'	
+in America/New_York: c @ timestamp(1) <- '1970-01-01 00:00:00'	= 7 128 63 21 1	'1970-01-01 00:00:00.0'	
+in America/New_York: c @ timestamp(1) <- '1985-06-15 08:00:00'	= 7 128 63 21 1	'1985-06-15 08:00:00.0'	
+in America/New_York: c @ timestamp(1) <- '2011-12-30 12:00:00'	= 7 128 63 21 1	'2011-12-30 12:00:00.0'	
+in America/New_York: c @ timestamp(1) <- '2021-02-21 00:30:00'	= 7 128 63 21 1	'2021-02-21 00:30:00.0'	
+in America/New_York: c @ timestamp(1) <- '2024-01-01 00:00:00'	= 7 128 63 21 1	'2024-01-01 00:00:00.0'	
+in America/New_York: c @ timestamp(1) <- '2024-03-10 02:30:00'	! 1292 22007 Incorrect datetime value: '2024-03-10 02:30:00' for column 'c' at row 1
+in America/New_York: c @ timestamp(1) <- '2024-03-31 01:59:59'	= 7 128 63 21 1	'2024-03-31 01:59:59.0'	
+in America/New_York: c @ timestamp(1) <- '2024-03-31 02:30:00'	= 7 128 63 21 1	'2024-03-31 02:30:00.0'	
+in America/New_York: c @ timestamp(1) <- '2024-03-31 03:00:00'	= 7 128 63 21 1	'2024-03-31 03:00:00.0'	
+in America/New_York: c @ timestamp(1) <- '2024-04-07 01:45:00'	= 7 128 63 21 1	'2024-04-07 01:45:00.0'	
+in America/New_York: c @ timestamp(1) <- '2024-07-01 12:00:00'	= 7 128 63 21 1	'2024-07-01 12:00:00.0'	
+in America/New_York: c @ timestamp(1) <- '2024-10-06 02:15:00'	= 7 128 63 21 1	'2024-10-06 02:15:00.0'	
+in America/New_York: c @ timestamp(1) <- '2024-10-27 02:30:00'	= 7 128 63 21 1	'2024-10-27 02:30:00.0'	
+in America/New_York: c @ timestamp(1) <- '2024-10-27 03:00:00'	= 7 128 63 21 1	'2024-10-27 03:00:00.0'	
+in America/New_York: c @ timestamp(1) <- '2024-11-03 01:59:59.5'	= 7 128 63 21 1	'2024-11-03 01:59:59.5'	
+in America/New_York: c @ timestamp(1) <- '2037-12-31 23:59:59'	= 7 128 63 21 1	'2037-12-31 23:59:59.0'	
+in America/New_York: c @ timestamp(1) <- '2038-07-01 00:00:00'	! 1292 22007 Incorrect datetime value: '2038-07-01 00:00:00' for column 'c' at row 1
+in America/New_York: c @ timestamp(1) <- '2999-07-01 12:00:00'	! 1292 22007 Incorrect datetime value: '2999-07-01 12:00:00' for column 'c' at row 1
+in America/New_York: from_unixtime(0)	= 12 128 63 19 0	'1969-12-31 19:00:00'	
+in America/New_York: from_unixtime(1325203200)	= 12 128 63 19 0	'2011-12-29 19:00:00'	
+in America/New_York: from_unixtime(1709999999)	= 12 128 63 19 0	'2024-03-09 10:59:59'	
+in America/New_York: from_unixtime(1710054000)	= 12 128 63 19 0	'2024-03-10 03:00:00'	
+in America/New_York: from_unixtime(1710057600)	= 12 128 63 19 0	'2024-03-10 04:00:00'	
+in America/New_York: from_unixtime(1711846800)	= 12 128 63 19 0	'2024-03-30 21:00:00'	
+in America/New_York: from_unixtime(1712416500)	= 12 128 63 19 0	'2024-04-06 11:15:00'	
+in America/New_York: from_unixtime(1712418300)	= 12 128 63 19 0	'2024-04-06 11:45:00'	
+in America/New_York: from_unixtime(1730001600)	= 12 128 63 19 0	'2024-10-27 00:00:00'	
+in America/New_York: from_unixtime(1730005200)	= 12 128 63 19 0	'2024-10-27 01:00:00'	
+in America/New_York: from_unixtime(1730611800)	= 12 128 63 19 0	'2024-11-03 01:30:00'	
+in America/New_York: from_unixtime(1730615400)	= 12 128 63 19 0	'2024-11-03 01:30:00'	
+in America/New_York: from_unixtime(2147483647)	= 12 128 63 19 0	'2038-01-18 22:14:07'	
+in America/New_York: from_unixtime(4118040000)	= 12 128 63 19 0	'2100-06-30 07:00:00'	
+in America/New_York: unix_timestamp('1969-12-31 23:59:59')	= 8 129 63 21 0	'17999'	
+in America/New_York: unix_timestamp('2011-12-30 12:00:00')	= 8 129 63 21 0	'1325264400'	
+in America/New_York: unix_timestamp('2021-02-21 00:30:00')	= 8 129 63 21 0	'1613885400'	
+in America/New_York: unix_timestamp('2024-01-01 00:00:00')	= 8 129 63 21 0	'1704085200'	
+in America/New_York: unix_timestamp('2024-03-10 02:30:00')	= 8 129 63 21 0	'1710054000'	
+in America/New_York: unix_timestamp('2024-03-31 01:59:59')	= 8 129 63 21 0	'1711864799'	
+in America/New_York: unix_timestamp('2024-03-31 02:30:00')	= 8 129 63 21 0	'1711866600'	
+in America/New_York: unix_timestamp('2024-03-31 03:00:00')	= 8 129 63 21 0	'1711868400'	
+in America/New_York: unix_timestamp('2024-04-07 01:45:00')	= 8 129 63 21 0	'1712468700'	
+in America/New_York: unix_timestamp('2024-07-01 12:00:00')	= 8 129 63 21 0	'1719849600'	
+in America/New_York: unix_timestamp('2024-10-06 02:15:00')	= 8 129 63 21 0	'1728195300'	
+in America/New_York: unix_timestamp('2024-10-27 03:00:00')	= 8 129 63 21 0	'1730012400'	
+in America/New_York: unix_timestamp('2024-11-03 01:30:00')	= 8 129 63 21 0	'1730611800'	
+in America/New_York: unix_timestamp('2024-11-03 01:59:59.5')	= 246 129 63 14 1	'1730613599.5'	
+in America/New_York: unix_timestamp('2037-12-31 23:59:59')	= 8 129 63 21 0	'2145934799'	
+in America/New_York: unix_timestamp('2038-07-01 00:00:00')	= 8 129 63 21 0	'2161573200'	
+in America/New_York: unix_timestamp('2999-07-01 12:00:00')	= 8 129 63 21 0	'32487843600'	
+in America/New_York: unix_timestamp('3001-06-01 00:00:00')	= 8 129 63 21 0	'0'	
+in America/Sao_Paulo: c @ timestamp(1) <- '1969-12-31 23:59:59'	= 7 128 63 21 1	'1969-12-31 23:59:59.0'	
+in America/Sao_Paulo: c @ timestamp(1) <- '1970-01-01 00:00:00'	= 7 128 63 21 1	'1970-01-01 00:00:00.0'	
+in America/Sao_Paulo: c @ timestamp(1) <- '2011-12-30 12:00:00'	= 7 128 63 21 1	'2011-12-30 12:00:00.0'	
+in America/Sao_Paulo: c @ timestamp(1) <- '2021-02-21 00:30:00'	= 7 128 63 21 1	'2021-02-21 00:30:00.0'	
+in America/Sao_Paulo: c @ timestamp(1) <- '2024-01-01 00:00:00'	= 7 128 63 21 1	'2024-01-01 00:00:00.0'	
+in America/Sao_Paulo: c @ timestamp(1) <- '2024-03-10 02:30:00'	= 7 128 63 21 1	'2024-03-10 02:30:00.0'	
+in America/Sao_Paulo: c @ timestamp(1) <- '2024-03-31 02:30:00'	= 7 128 63 21 1	'2024-03-31 02:30:00.0'	
+in America/Sao_Paulo: c @ timestamp(1) <- '2024-03-31 03:00:00'	= 7 128 63 21 1	'2024-03-31 03:00:00.0'	
+in America/Sao_Paulo: c @ timestamp(1) <- '2024-04-07 01:45:00'	= 7 128 63 21 1	'2024-04-07 01:45:00.0'	
+in America/Sao_Paulo: c @ timestamp(1) <- '2024-07-01 12:00:00'	= 7 128 63 21 1	'2024-07-01 12:00:00.0'	
+in America/Sao_Paulo: c @ timestamp(1) <- '2024-10-06 02:15:00'	= 7 128 63 21 1	'2024-10-06 02:15:00.0'	
+in America/Sao_Paulo: c @ timestamp(1) <- '2024-10-27 02:30:00'	= 7 128 63 21 1	'2024-10-27 02:30:00.0'	
+in America/Sao_Paulo: c @ timestamp(1) <- '2024-10-27 03:00:00'	= 7 128 63 21 1	'2024-10-27 03:00:00.0'	
+in America/Sao_Paulo: c @ timestamp(1) <- '2037-12-31 23:59:59'	= 7 128 63 21 1	'2037-12-31 23:59:59.0'	
+in America/Sao_Paulo: c @ timestamp(1) <- '2038-07-01 00:00:00'	! 1292 22007 Incorrect datetime value: '2038-07-01 00:00:00' for column 'c' at row 1
+in America/Sao_Paulo: c @ timestamp(1) <- '2100-07-01 12:00:00'	! 1292 22007 Incorrect datetime value: '2100-07-01 12:00:00' for column 'c' at row 1
+in America/Sao_Paulo: c @ timestamp(1) <- '3001-06-01 00:00:00'	! 1292 22007 Incorrect datetime value: '3001-06-01 00:00:00' for column 'c' at row 1
+in America/Sao_Paulo: from_unixtime(1709999999)	= 12 128 63 19 0	'2024-03-09 12:59:59'	
+in America/Sao_Paulo: from_unixtime(1710054000)	= 12 128 63 19 0	'2024-03-10 04:00:00'	
+in America/Sao_Paulo: from_unixtime(1710057600)	= 12 128 63 19 0	'2024-03-10 05:00:00'	
+in America/Sao_Paulo: from_unixtime(1711846800)	= 12 128 63 19 0	'2024-03-30 22:00:00'	
+in America/Sao_Paulo: from_unixtime(1711850400)	= 12 128 63 19 0	'2024-03-30 23:00:00'	
+in America/Sao_Paulo: from_unixtime(1712416500)	= 12 128 63 19 0	'2024-04-06 12:15:00'	
+in America/Sao_Paulo: from_unixtime(1712418300)	= 12 128 63 19 0	'2024-04-06 12:45:00'	
+in America/Sao_Paulo: from_unixtime(1730001600)	= 12 128 63 19 0	'2024-10-27 01:00:00'	
+in America/Sao_Paulo: from_unixtime(1730005200)	= 12 128 63 19 0	'2024-10-27 02:00:00'	
+in America/Sao_Paulo: from_unixtime(1730611800)	= 12 128 63 19 0	'2024-11-03 02:30:00'	
+in America/Sao_Paulo: from_unixtime(2147483647)	= 12 128 63 19 0	'2038-01-19 00:14:07'	
+in America/Sao_Paulo: unix_timestamp('1969-12-31 23:59:59')	= 8 129 63 21 0	'10799'	
+in America/Sao_Paulo: unix_timestamp('2011-12-30 12:00:00')	= 8 129 63 21 0	'1325253600'	
+in America/Sao_Paulo: unix_timestamp('2021-02-21 00:30:00')	= 8 129 63 21 0	'1613878200'	
+in America/Sao_Paulo: unix_timestamp('2024-01-01 00:00:00')	= 8 129 63 21 0	'1704078000'	
+in America/Sao_Paulo: unix_timestamp('2024-03-10 02:30:00')	= 8 129 63 21 0	'1710048600'	
+in America/Sao_Paulo: unix_timestamp('2024-03-31 02:30:00')	= 8 129 63 21 0	'1711863000'	
+in America/Sao_Paulo: unix_timestamp('2024-03-31 03:00:00')	= 8 129 63 21 0	'1711864800'	
+in America/Sao_Paulo: unix_timestamp('2024-04-07 01:45:00')	= 8 129 63 21 0	'1712465100'	
+in America/Sao_Paulo: unix_timestamp('2024-07-01 12:00:00')	= 8 129 63 21 0	'1719846000'	
+in America/Sao_Paulo: unix_timestamp('2024-10-06 02:15:00')	= 8 129 63 21 0	'1728191700'	
+in America/Sao_Paulo: unix_timestamp('2024-10-27 02:30:00')	= 8 129 63 21 0	'1730007000'	
+in America/Sao_Paulo: unix_timestamp('2024-10-27 03:00:00')	= 8 129 63 21 0	'1730008800'	
+in America/Sao_Paulo: unix_timestamp('2024-11-03 01:30:00')	= 8 129 63 21 0	'1730608200'	
+in America/Sao_Paulo: unix_timestamp('2024-11-03 01:59:59.5')	= 246 129 63 14 1	'1730609999.5'	
+in America/Sao_Paulo: unix_timestamp('2037-12-31 23:59:59')	= 8 129 63 21 0	'2145927599'	
+in America/Sao_Paulo: unix_timestamp('2038-07-01 00:00:00')	= 8 129 63 21 0	'2161566000'	
+in America/Sao_Paulo: unix_timestamp('2100-07-01 12:00:00')	= 8 129 63 21 0	'4118137200'	
+in America/Sao_Paulo: unix_timestamp('3001-06-01 00:00:00')	= 8 129 63 21 0	'0'	
+in America/St_Johns: c @ timestamp(1) <- '1969-12-31 23:59:59'	= 7 128 63 21 1	'1969-12-31 23:59:59.0'	
+in America/St_Johns: c @ timestamp(1) <- '1970-01-01 00:00:00'	= 7 128 63 21 1	'1970-01-01 00:00:00.0'	
+in America/St_Johns: c @ timestamp(1) <- '1985-06-15 08:00:00'	= 7 128 63 21 1	'1985-06-15 08:00:00.0'	
+in America/St_Johns: c @ timestamp(1) <- '2011-12-30 12:00:00'	= 7 128 63 21 1	'2011-12-30 12:00:00.0'	
+in America/St_Johns: c @ timestamp(1) <- '2021-02-21 00:30:00'	= 7 128 63 21 1	'2021-02-21 00:30:00.0'	
+in America/St_Johns: c @ timestamp(1) <- '2024-01-01 00:00:00'	= 7 128 63 21 1	'2024-01-01 00:00:00.0'	
+in America/St_Johns: c @ timestamp(1) <- '2024-03-10 02:30:00'	! 1292 22007 Incorrect datetime value: '2024-03-10 02:30:00' for column 'c' at row 1
+in America/St_Johns: c @ timestamp(1) <- '2024-03-31 02:30:00'	= 7 128 63 21 1	'2024-03-31 02:30:00.0'	
+in America/St_Johns: c @ timestamp(1) <- '2024-03-31 03:00:00'	= 7 128 63 21 1	'2024-03-31 03:00:00.0'	
+in America/St_Johns: c @ timestamp(1) <- '2024-04-07 01:45:00'	= 7 128 63 21 1	'2024-04-07 01:45:00.0'	
+in America/St_Johns: c @ timestamp(1) <- '2024-07-01 12:00:00'	= 7 128 63 21 1	'2024-07-01 12:00:00.0'	
+in America/St_Johns: c @ timestamp(1) <- '2024-10-06 02:15:00'	= 7 128 63 21 1	'2024-10-06 02:15:00.0'	
+in America/St_Johns: c @ timestamp(1) <- '2024-10-27 02:30:00'	= 7 128 63 21 1	'2024-10-27 02:30:00.0'	
+in America/St_Johns: c @ timestamp(1) <- '2024-10-27 03:00:00'	= 7 128 63 21 1	'2024-10-27 03:00:00.0'	
+in America/St_Johns: c @ timestamp(1) <- '2024-11-03 01:30:00'	= 7 128 63 21 1	'2024-11-03 01:30:00.0'	
+in America/St_Johns: c @ timestamp(1) <- '2024-11-03 01:59:59.5'	= 7 128 63 21 1	'2024-11-03 01:59:59.5'	
+in America/St_Johns: c @ timestamp(1) <- '2037-12-31 23:59:59'	= 7 128 63 21 1	'2037-12-31 23:59:59.0'	
+in America/St_Johns: c @ timestamp(1) <- '2999-07-01 12:00:00'	! 1292 22007 Incorrect datetime value: '2999-07-01 12:00:00' for column 'c' at row 1
+in America/St_Johns: c @ timestamp(1) <- '3001-06-01 00:00:00'	! 1292 22007 Incorrect datetime value: '3001-06-01 00:00:00' for column 'c' at row 1
+in America/St_Johns: from_unixtime(0)	= 12 128 63 19 0	'1969-12-31 20:30:00'	
+in America/St_Johns: from_unixtime(1325203200)	= 12 128 63 19 0	'2011-12-29 20:30:00'	
+in America/St_Johns: from_unixtime(1709999999)	= 12 128 63 19 0	'2024-03-09 12:29:59'	
+in America/St_Johns: from_unixtime(1710054000)	= 12 128 63 19 0	'2024-03-10 04:30:00'	
+in America/St_Johns: from_unixtime(1711846800)	= 12 128 63 19 0	'2024-03-30 22:30:00'	
+in America/St_Johns: from_unixtime(1712416500)	= 12 128 63 19 0	'2024-04-06 12:45:00'	
+in America/St_Johns: from_unixtime(1712418300)	= 12 128 63 19 0	'2024-04-06 13:15:00'	
+in America/St_Johns: from_unixtime(1730001600)	= 12 128 63 19 0	'2024-10-27 01:30:00'	
+in America/St_Johns: from_unixtime(1730611800)	= 12 128 63 19 0	'2024-11-03 02:00:00'	
+in America/St_Johns: from_unixtime(1730615400)	= 12 128 63 19 0	'2024-11-03 03:00:00'	
+in America/St_Johns: from_unixtime(2147483647)	= 12 128 63 19 0	'2038-01-18 23:44:07'	
+in America/St_Johns: from_unixtime(4118040000)	= 12 128 63 19 0	'2100-06-30 08:30:00'	
+in America/St_Johns: unix_timestamp('1969-12-31 23:59:59')	= 8 129 63 21 0	'12599'	
+in America/St_Johns: unix_timestamp('1970-01-01 00:00:00')	= 8 129 63 21 0	'12600'	
+in America/St_Johns: unix_timestamp('1985-06-15 08:00:00')	= 8 129 63 21 0	'487679400'	
+in America/St_Johns: unix_timestamp('2011-12-30 12:00:00')	= 8 129 63 21 0	'1325259000'	
+in America/St_Johns: unix_timestamp('2021-02-21 00:30:00')	= 8 129 63 21 0	'1613880000'	
+in America/St_Johns: unix_timestamp('2024-01-01 00:00:00')	= 8 129 63 21 0	'1704079800'	
+in America/St_Johns: unix_timestamp('2024-03-10 02:30:00')	= 8 129 63 21 0	'1710048600'	
+in America/St_Johns: unix_timestamp('2024-04-07 01:45:00')	= 8 129 63 21 0	'1712463300'	
+in America/St_Johns: unix_timestamp('2024-07-01 12:00:00')	= 8 129 63 21 0	'1719844200'	
+in America/St_Johns: unix_timestamp('2024-10-06 02:15:00')	= 8 129 63 21 0	'1728189900'	
+in America/St_Johns: unix_timestamp('2024-10-27 02:30:00')	= 8 129 63 21 0	'1730005200'	
+in America/St_Johns: unix_timestamp('2024-10-27 03:00:00')	= 8 129 63 21 0	'1730007000'	
+in America/St_Johns: unix_timestamp('2024-11-03 01:30:00')	= 8 129 63 21 0	'1730606400'	
+in America/St_Johns: unix_timestamp('2024-11-03 01:59:59.5')	= 246 129 63 14 1	'1730608199.5'	
+in America/St_Johns: unix_timestamp('2999-07-01 12:00:00')	= 8 129 63 21 0	'32487838200'	
+in America/St_Johns: unix_timestamp('3001-06-01 00:00:00')	= 8 129 63 21 0	'0'	
+in Asia/Kolkata: c @ timestamp(1) <- '1969-12-31 23:59:59'	! 1292 22007 Incorrect datetime value: '1969-12-31 23:59:59' for column 'c' at row 1
+in Asia/Kolkata: c @ timestamp(1) <- '1985-06-15 08:00:00'	= 7 128 63 21 1	'1985-06-15 08:00:00.0'	
+in Asia/Kolkata: c @ timestamp(1) <- '2011-12-30 12:00:00'	= 7 128 63 21 1	'2011-12-30 12:00:00.0'	
+in Asia/Kolkata: c @ timestamp(1) <- '2024-01-01 00:00:00'	= 7 128 63 21 1	'2024-01-01 00:00:00.0'	
+in Asia/Kolkata: c @ timestamp(1) <- '2024-03-10 02:30:00'	= 7 128 63 21 1	'2024-03-10 02:30:00.0'	
+in Asia/Kolkata: c @ timestamp(1) <- '2024-03-31 01:59:59'	= 7 128 63 21 1	'2024-03-31 01:59:59.0'	
+in Asia/Kolkata: c @ timestamp(1) <- '2024-03-31 02:30:00'	= 7 128 63 21 1	'2024-03-31 02:30:00.0'	
+in Asia/Kolkata: c @ timestamp(1) <- '2024-03-31 03:00:00'	= 7 128 63 21 1	'2024-03-31 03:00:00.0'	
+in Asia/Kolkata: c @ timestamp(1) <- '2024-04-07 01:45:00'	= 7 128 63 21 1	'2024-04-07 01:45:00.0'	
+in Asia/Kolkata: c @ timestamp(1) <- '2024-07-01 12:00:00'	= 7 128 63 21 1	'2024-07-01 12:00:00.0'	
+in Asia/Kolkata: c @ timestamp(1) <- '2024-10-06 02:15:00'	= 7 128 63 21 1	'2024-10-06 02:15:00.0'	
+in Asia/Kolkata: c @ timestamp(1) <- '2024-10-27 03:00:00'	= 7 128 63 21 1	'2024-10-27 03:00:00.0'	
+in Asia/Kolkata: c @ timestamp(1) <- '2024-11-03 01:30:00'	= 7 128 63 21 1	'2024-11-03 01:30:00.0'	
+in Asia/Kolkata: c @ timestamp(1) <- '2024-11-03 01:59:59.5'	= 7 128 63 21 1	'2024-11-03 01:59:59.5'	
+in Asia/Kolkata: c @ timestamp(1) <- '2037-12-31 23:59:59'	= 7 128 63 21 1	'2037-12-31 23:59:59.0'	
+in Asia/Kolkata: c @ timestamp(1) <- '2038-07-01 00:00:00'	! 1292 22007 Incorrect datetime value: '2038-07-01 00:00:00' for column 'c' at row 1
+in Asia/Kolkata: c @ timestamp(1) <- '2100-07-01 12:00:00'	! 1292 22007 Incorrect datetime value: '2100-07-01 12:00:00' for column 'c' at row 1
+in Asia/Kolkata: from_unixtime(0)	= 12 128 63 19 0	'1970-01-01 05:30:00'	
+in Asia/Kolkata: from_unixtime(1325203200)	= 12 128 63 19 0	'2011-12-30 05:30:00'	
+in Asia/Kolkata: from_unixtime(1709999999)	= 12 128 63 19 0	'2024-03-09 21:29:59'	
+in Asia/Kolkata: from_unixtime(1710054000)	= 12 128 63 19 0	'2024-03-10 12:30:00'	
+in Asia/Kolkata: from_unixtime(1710057600)	= 12 128 63 19 0	'2024-03-10 13:30:00'	
+in Asia/Kolkata: from_unixtime(1711846800)	= 12 128 63 19 0	'2024-03-31 06:30:00'	
+in Asia/Kolkata: from_unixtime(1712418300)	= 12 128 63 19 0	'2024-04-06 21:15:00'	
+in Asia/Kolkata: from_unixtime(1730001600)	= 12 128 63 19 0	'2024-10-27 09:30:00'	
+in Asia/Kolkata: from_unixtime(1730005200)	= 12 128 63 19 0	'2024-10-27 10:30:00'	
+in Asia/Kolkata: from_unixtime(1730611800)	= 12 128 63 19 0	'2024-11-03 11:00:00'	
+in Asia/Kolkata: from_unixtime(2147483647)	= 12 128 63 19 0	'2038-01-19 08:44:07'	
+in Asia/Kolkata: unix_timestamp('1969-12-31 23:59:59')	= 8 129 63 21 0	'0'	
+in Asia/Kolkata: unix_timestamp('1970-01-01 00:00:00')	= 8 129 63 21 0	'0'	
+in Asia/Kolkata: unix_timestamp('1985-06-15 08:00:00')	= 8 129 63 21 0	'487650600'	
+in Asia/Kolkata: unix_timestamp('2011-12-30 12:00:00')	= 8 129 63 21 0	'1325226600'	
+in Asia/Kolkata: unix_timestamp('2024-01-01 00:00:00')	= 8 129 63 21 0	'1704047400'	
+in Asia/Kolkata: unix_timestamp('2024-03-10 02:30:00')	= 8 129 63 21 0	'1710018000'	
+in Asia/Kolkata: unix_timestamp('2024-03-31 01:59:59')	= 8 129 63 21 0	'1711830599'	
+in Asia/Kolkata: unix_timestamp('2024-03-31 02:30:00')	= 8 129 63 21 0	'1711832400'	
+in Asia/Kolkata: unix_timestamp('2024-03-31 03:00:00')	= 8 129 63 21 0	'1711834200'	
+in Asia/Kolkata: unix_timestamp('2024-04-07 01:45:00')	= 8 129 63 21 0	'1712434500'	
+in Asia/Kolkata: unix_timestamp('2024-07-01 12:00:00')	= 8 129 63 21 0	'1719815400'	
+in Asia/Kolkata: unix_timestamp('2024-10-06 02:15:00')	= 8 129 63 21 0	'1728161100'	
+in Asia/Kolkata: unix_timestamp('2024-10-27 02:30:00')	= 8 129 63 21 0	'1729976400'	
+in Asia/Kolkata: unix_timestamp('2024-10-27 03:00:00')	= 8 129 63 21 0	'1729978200'	
+in Asia/Kolkata: unix_timestamp('2024-11-03 01:59:59.5')	= 246 129 63 14 1	'1730579399.5'	
+in Asia/Kolkata: unix_timestamp('2037-12-31 23:59:59')	= 8 129 63 21 0	'2145896999'	
+in Asia/Kolkata: unix_timestamp('2038-07-01 00:00:00')	= 8 129 63 21 0	'2161535400'	
+in Asia/Kolkata: unix_timestamp('2999-07-01 12:00:00')	= 8 129 63 21 0	'32487805800'	
+in Asia/Kolkata: unix_timestamp('3001-06-01 00:00:00')	= 8 129 63 21 0	'0'	
+in Asia/Tehran: c @ timestamp(1) <- '1969-12-31 23:59:59'	! 1292 22007 Incorrect datetime value: '1969-12-31 23:59:59' for column 'c' at row 1
+in Asia/Tehran: c @ timestamp(1) <- '1970-01-01 00:00:00'	! 1292 22007 Incorrect datetime value: '1970-01-01 00:00:00' for column 'c' at row 1
+in Asia/Tehran: c @ timestamp(1) <- '2011-12-30 12:00:00'	= 7 128 63 21 1	'2011-12-30 12:00:00.0'	
+in Asia/Tehran: c @ timestamp(1) <- '2021-02-21 00:30:00'	= 7 128 63 21 1	'2021-02-21 00:30:00.0'	
+in Asia/Tehran: c @ timestamp(1) <- '2024-01-01 00:00:00'	= 7 128 63 21 1	'2024-01-01 00:00:00.0'	
+in Asia/Tehran: c @ timestamp(1) <- '2024-03-10 02:30:00'	= 7 128 63 21 1	'2024-03-10 02:30:00.0'	
+in Asia/Tehran: c @ timestamp(1) <- '2024-03-31 01:59:59'	= 7 128 63 21 1	'2024-03-31 01:59:59.0'	
+in Asia/Tehran: c @ timestamp(1) <- '2024-03-31 02:30:00'	= 7 128 63 21 1	'2024-03-31 02:30:00.0'	
+in Asia/Tehran: c @ timestamp(1) <- '2024-03-31 03:00:00'	= 7 128 63 21 1	'2024-03-31 03:00:00.0'	
+in Asia/Tehran: c @ timestamp(1) <- '2024-04-07 01:45:00'	= 7 128 63 21 1	'2024-04-07 01:45:00.0'	
+in Asia/Tehran: c @ timestamp(1) <- '2024-07-01 12:00:00'	= 7 128 63 21 1	'2024-07-01 12:00:00.0'	
+in Asia/Tehran: c @ timestamp(1) <- '2024-10-06 02:15:00'	= 7 128 63 21 1	'2024-10-06 02:15:00.0'	
+in Asia/Tehran: c @ timestamp(1) <- '2024-10-27 02:30:00'	= 7 128 63 21 1	'2024-10-27 02:30:00.0'	
+in Asia/Tehran: c @ timestamp(1) <- '2024-10-27 03:00:00'	= 7 128 63 21 1	'2024-10-27 03:00:00.0'	
+in Asia/Tehran: c @ timestamp(1) <- '2024-11-03 01:30:00'	= 7 128 63 21 1	'2024-11-03 01:30:00.0'	
+in Asia/Tehran: c @ timestamp(1) <- '2024-11-03 01:59:59.5'	= 7 128 63 21 1	'2024-11-03 01:59:59.5'	
+in Asia/Tehran: c @ timestamp(1) <- '2037-12-31 23:59:59'	= 7 128 63 21 1	'2037-12-31 23:59:59.0'	
+in Asia/Tehran: c @ timestamp(1) <- '2100-07-01 12:00:00'	! 1292 22007 Incorrect datetime value: '2100-07-01 12:00:00' for column 'c' at row 1
+in Asia/Tehran: c @ timestamp(1) <- '2999-07-01 12:00:00'	! 1292 22007 Incorrect datetime value: '2999-07-01 12:00:00' for column 'c' at row 1
+in Asia/Tehran: c @ timestamp(1) <- '3001-06-01 00:00:00'	! 1292 22007 Incorrect datetime value: '3001-06-01 00:00:00' for column 'c' at row 1
+in Asia/Tehran: from_unixtime(0)	= 12 128 63 19 0	'1970-01-01 03:30:00'	
+in Asia/Tehran: from_unixtime(1325203200)	= 12 128 63 19 0	'2011-12-30 03:30:00'	
+in Asia/Tehran: from_unixtime(1709999999)	= 12 128 63 19 0	'2024-03-09 19:29:59'	
+in Asia/Tehran: from_unixtime(1710054000)	= 12 128 63 19 0	'2024-03-10 10:30:00'	
+in Asia/Tehran: from_unixtime(1710057600)	= 12 128 63 19 0	'2024-03-10 11:30:00'	
+in Asia/Tehran: from_unixtime(1711846800)	= 12 128 63 19 0	'2024-03-31 04:30:00'	
+in Asia/Tehran: from_unixtime(1711850400)	= 12 128 63 19 0	'2024-03-31 05:30:00'	
+in Asia/Tehran: from_unixtime(1712416500)	= 12 128 63 19 0	'2024-04-06 18:45:00'	
+in Asia/Tehran: from_unixtime(1730001600)	= 12 128 63 19 0	'2024-10-27 07:30:00'	
+in Asia/Tehran: from_unixtime(1730005200)	= 12 128 63 19 0	'2024-10-27 08:30:00'	
+in Asia/Tehran: from_unixtime(1730611800)	= 12 128 63 19 0	'2024-11-03 09:00:00'	
+in Asia/Tehran: from_unixtime(1730615400)	= 12 128 63 19 0	'2024-11-03 10:00:00'	
+in Asia/Tehran: from_unixtime(2147483647)	= 12 128 63 19 0	'2038-01-19 06:44:07'	
+in Asia/Tehran: from_unixtime(4118040000)	= 12 128 63 19 0	'2100-06-30 15:30:00'	
+in Asia/Tehran: unix_timestamp('1970-01-01 00:00:00')	= 8 129 63 21 0	'0'	
+in Asia/Tehran: unix_timestamp('1985-06-15 08:00:00')	= 8 129 63 21 0	'487657800'	
+in Asia/Tehran: unix_timestamp('2011-12-30 12:00:00')	= 8 129 63 21 0	'1325233800'	
+in Asia/Tehran: unix_timestamp('2021-02-21 00:30:00')	= 8 129 63 21 0	'1613854800'	
+in Asia/Tehran: unix_timestamp('2024-01-01 00:00:00')	= 8 129 63 21 0	'1704054600'	
+in Asia/Tehran: unix_timestamp('2024-03-31 01:59:59')	= 8 129 63 21 0	'1711837799'	
+in Asia/Tehran: unix_timestamp('2024-03-31 02:30:00')	= 8 129 63 21 0	'1711839600'	
+in Asia/Tehran: unix_timestamp('2024-03-31 03:00:00')	= 8 129 63 21 0	'1711841400'	
+in Asia/Tehran: unix_timestamp('2024-04-07 01:45:00')	= 8 129 63 21 0	'1712441700'	
+in Asia/Tehran: unix_timestamp('2024-07-01 12:00:00')	= 8 129 63 21 0	'1719822600'	
+in Asia/Tehran: unix_timestamp('2024-10-27 02:30:00')	= 8 129 63 21 0	'1729983600'	
+in Asia/Tehran: unix_timestamp('2037-12-31 23:59:59')	= 8 129 63 21 0	'2145904199'	
+in Asia/Tehran: unix_timestamp('2038-07-01 00:00:00')	= 8 129 63 21 0	'2161542600'	
+in Asia/Tehran: unix_timestamp('3001-06-01 00:00:00')	= 8 129 63 21 0	'0'	
+in Asia/Tokyo: c @ timestamp(1) <- '1969-12-31 23:59:59'	! 1292 22007 Incorrect datetime value: '1969-12-31 23:59:59' for column 'c' at row 1
+in Asia/Tokyo: c @ timestamp(1) <- '1970-01-01 00:00:00'	! 1292 22007 Incorrect datetime value: '1970-01-01 00:00:00' for column 'c' at row 1
+in Asia/Tokyo: c @ timestamp(1) <- '2011-12-30 12:00:00'	= 7 128 63 21 1	'2011-12-30 12:00:00.0'	
+in Asia/Tokyo: c @ timestamp(1) <- '2021-02-21 00:30:00'	= 7 128 63 21 1	'2021-02-21 00:30:00.0'	
+in Asia/Tokyo: c @ timestamp(1) <- '2024-03-10 02:30:00'	= 7 128 63 21 1	'2024-03-10 02:30:00.0'	
+in Asia/Tokyo: c @ timestamp(1) <- '2024-03-31 01:59:59'	= 7 128 63 21 1	'2024-03-31 01:59:59.0'	
+in Asia/Tokyo: c @ timestamp(1) <- '2024-03-31 02:30:00'	= 7 128 63 21 1	'2024-03-31 02:30:00.0'	
+in Asia/Tokyo: c @ timestamp(1) <- '2024-03-31 03:00:00'	= 7 128 63 21 1	'2024-03-31 03:00:00.0'	
+in Asia/Tokyo: c @ timestamp(1) <- '2024-07-01 12:00:00'	= 7 128 63 21 1	'2024-07-01 12:00:00.0'	
+in Asia/Tokyo: c @ timestamp(1) <- '2024-10-06 02:15:00'	= 7 128 63 21 1	'2024-10-06 02:15:00.0'	
+in Asia/Tokyo: c @ timestamp(1) <- '2024-10-27 02:30:00'	= 7 128 63 21 1	'2024-10-27 02:30:00.0'	
+in Asia/Tokyo: c @ timestamp(1) <- '2024-10-27 03:00:00'	= 7 128 63 21 1	'2024-10-27 03:00:00.0'	
+in Asia/Tokyo: c @ timestamp(1) <- '2024-11-03 01:30:00'	= 7 128 63 21 1	'2024-11-03 01:30:00.0'	
+in Asia/Tokyo: c @ timestamp(1) <- '2024-11-03 01:59:59.5'	= 7 128 63 21 1	'2024-11-03 01:59:59.5'	
+in Asia/Tokyo: c @ timestamp(1) <- '2037-12-31 23:59:59'	= 7 128 63 21 1	'2037-12-31 23:59:59.0'	
+in Asia/Tokyo: c @ timestamp(1) <- '2038-07-01 00:00:00'	! 1292 22007 Incorrect datetime value: '2038-07-01 00:00:00' for column 'c' at row 1
+in Asia/Tokyo: c @ timestamp(1) <- '2100-07-01 12:00:00'	! 1292 22007 Incorrect datetime value: '2100-07-01 12:00:00' for column 'c' at row 1
+in Asia/Tokyo: c @ timestamp(1) <- '3001-06-01 00:00:00'	! 1292 22007 Incorrect datetime value: '3001-06-01 00:00:00' for column 'c' at row 1
+in Asia/Tokyo: from_unixtime(1325203200)	= 12 128 63 19 0	'2011-12-30 09:00:00'	
+in Asia/Tokyo: from_unixtime(1709999999)	= 12 128 63 19 0	'2024-03-10 00:59:59'	
+in Asia/Tokyo: from_unixtime(1710054000)	= 12 128 63 19 0	'2024-03-10 16:00:00'	
+in Asia/Tokyo: from_unixtime(1710057600)	= 12 128 63 19 0	'2024-03-10 17:00:00'	
+in Asia/Tokyo: from_unixtime(1711846800)	= 12 128 63 19 0	'2024-03-31 10:00:00'	
+in Asia/Tokyo: from_unixtime(1711850400)	= 12 128 63 19 0	'2024-03-31 11:00:00'	
+in Asia/Tokyo: from_unixtime(1712416500)	= 12 128 63 19 0	'2024-04-07 00:15:00'	
+in Asia/Tokyo: from_unixtime(1712418300)	= 12 128 63 19 0	'2024-04-07 00:45:00'	
+in Asia/Tokyo: from_unixtime(1730001600)	= 12 128 63 19 0	'2024-10-27 13:00:00'	
+in Asia/Tokyo: from_unixtime(1730005200)	= 12 128 63 19 0	'2024-10-27 14:00:00'	
+in Asia/Tokyo: from_unixtime(1730611800)	= 12 128 63 19 0	'2024-11-03 14:30:00'	
+in Asia/Tokyo: from_unixtime(1730615400)	= 12 128 63 19 0	'2024-11-03 15:30:00'	
+in Asia/Tokyo: from_unixtime(2147483647)	= 12 128 63 19 0	'2038-01-19 12:14:07'	
+in Asia/Tokyo: from_unixtime(4118040000)	= 12 128 63 19 0	'2100-06-30 21:00:00'	
+in Asia/Tokyo: unix_timestamp('1970-01-01 00:00:00')	= 8 129 63 21 0	'0'	
+in Asia/Tokyo: unix_timestamp('1985-06-15 08:00:00')	= 8 129 63 21 0	'487638000'	
+in Asia/Tokyo: unix_timestamp('2011-12-30 12:00:00')	= 8 129 63 21 0	'1325214000'	
+in Asia/Tokyo: unix_timestamp('2024-01-01 00:00:00')	= 8 129 63 21 0	'1704034800'	
+in Asia/Tokyo: unix_timestamp('2024-03-31 01:59:59')	= 8 129 63 21 0	'1711817999'	
+in Asia/Tokyo: unix_timestamp('2024-03-31 02:30:00')	= 8 129 63 21 0	'1711819800'	
+in Asia/Tokyo: unix_timestamp('2024-03-31 03:00:00')	= 8 129 63 21 0	'1711821600'	
+in Asia/Tokyo: unix_timestamp('2024-07-01 12:00:00')	= 8 129 63 21 0	'1719802800'	
+in Asia/Tokyo: unix_timestamp('2024-10-06 02:15:00')	= 8 129 63 21 0	'1728148500'	
+in Asia/Tokyo: unix_timestamp('2024-10-27 02:30:00')	= 8 129 63 21 0	'1729963800'	
+in Asia/Tokyo: unix_timestamp('2024-11-03 01:30:00')	= 8 129 63 21 0	'1730565000'	
+in Asia/Tokyo: unix_timestamp('2024-11-03 01:59:59.5')	= 246 129 63 14 1	'1730566799.5'	
+in Asia/Tokyo: unix_timestamp('2037-12-31 23:59:59')	= 8 129 63 21 0	'2145884399'	
+in Asia/Tokyo: unix_timestamp('2038-07-01 00:00:00')	= 8 129 63 21 0	'2161522800'	
+in Asia/Tokyo: unix_timestamp('2100-07-01 12:00:00')	= 8 129 63 21 0	'4118094000'	
+in Asia/Tokyo: unix_timestamp('2999-07-01 12:00:00')	= 8 129 63 21 0	'32487793200'	
+in Australia/Lord_Howe: c @ timestamp(1) <- '1969-12-31 23:59:59'	! 1292 22007 Incorrect datetime value: '1969-12-31 23:59:59' for column 'c' at row 1
+in Australia/Lord_Howe: c @ timestamp(1) <- '1970-01-01 00:00:00'	! 1292 22007 Incorrect datetime value: '1970-01-01 00:00:00' for column 'c' at row 1
+in Australia/Lord_Howe: c @ timestamp(1) <- '1985-06-15 08:00:00'	= 7 128 63 21 1	'1985-06-15 08:00:00.0'	
+in Australia/Lord_Howe: c @ timestamp(1) <- '2021-02-21 00:30:00'	= 7 128 63 21 1	'2021-02-21 00:30:00.0'	
+in Australia/Lord_Howe: c @ timestamp(1) <- '2024-01-01 00:00:00'	= 7 128 63 21 1	'2024-01-01 00:00:00.0'	
+in Australia/Lord_Howe: c @ timestamp(1) <- '2024-03-10 02:30:00'	= 7 128 63 21 1	'2024-03-10 02:30:00.0'	
+in Australia/Lord_Howe: c @ timestamp(1) <- '2024-03-31 02:30:00'	= 7 128 63 21 1	'2024-03-31 02:30:00.0'	
+in Australia/Lord_Howe: c @ timestamp(1) <- '2024-03-31 03:00:00'	= 7 128 63 21 1	'2024-03-31 03:00:00.0'	
+in Australia/Lord_Howe: c @ timestamp(1) <- '2024-07-01 12:00:00'	= 7 128 63 21 1	'2024-07-01 12:00:00.0'	
+in Australia/Lord_Howe: c @ timestamp(1) <- '2024-10-06 02:15:00'	! 1292 22007 Incorrect datetime value: '2024-10-06 02:15:00' for column 'c' at row 1
+in Australia/Lord_Howe: c @ timestamp(1) <- '2024-10-27 02:30:00'	= 7 128 63 21 1	'2024-10-27 02:30:00.0'	
+in Australia/Lord_Howe: c @ timestamp(1) <- '2024-10-27 03:00:00'	= 7 128 63 21 1	'2024-10-27 03:00:00.0'	
+in Australia/Lord_Howe: c @ timestamp(1) <- '2024-11-03 01:30:00'	= 7 128 63 21 1	'2024-11-03 01:30:00.0'	
+in Australia/Lord_Howe: c @ timestamp(1) <- '2038-07-01 00:00:00'	! 1292 22007 Incorrect datetime value: '2038-07-01 00:00:00' for column 'c' at row 1
+in Australia/Lord_Howe: c @ timestamp(1) <- '2100-07-01 12:00:00'	! 1292 22007 Incorrect datetime value: '2100-07-01 12:00:00' for column 'c' at row 1
+in Australia/Lord_Howe: c @ timestamp(1) <- '2999-07-01 12:00:00'	! 1292 22007 Incorrect datetime value: '2999-07-01 12:00:00' for column 'c' at row 1
+in Australia/Lord_Howe: c @ timestamp(1) <- '3001-06-01 00:00:00'	! 1292 22007 Incorrect datetime value: '3001-06-01 00:00:00' for column 'c' at row 1
+in Australia/Lord_Howe: from_unixtime(1325203200)	= 12 128 63 19 0	'2011-12-30 11:00:00'	
+in Australia/Lord_Howe: from_unixtime(1709999999)	= 12 128 63 19 0	'2024-03-10 02:59:59'	
+in Australia/Lord_Howe: from_unixtime(1710054000)	= 12 128 63 19 0	'2024-03-10 18:00:00'	
+in Australia/Lord_Howe: from_unixtime(1711846800)	= 12 128 63 19 0	'2024-03-31 12:00:00'	
+in Australia/Lord_Howe: from_unixtime(1711850400)	= 12 128 63 19 0	'2024-03-31 13:00:00'	
+in Australia/Lord_Howe: from_unixtime(1712418300)	= 12 128 63 19 0	'2024-04-07 02:15:00'	
+in Australia/Lord_Howe: from_unixtime(1730001600)	= 12 128 63 19 0	'2024-10-27 15:00:00'	
+in Australia/Lord_Howe: from_unixtime(1730005200)	= 12 128 63 19 0	'2024-10-27 16:00:00'	
+in Australia/Lord_Howe: from_unixtime(1730611800)	= 12 128 63 19 0	'2024-11-03 16:30:00'	
+in Australia/Lord_Howe: from_unixtime(1730615400)	= 12 128 63 19 0	'2024-11-03 17:30:00'	
+in Australia/Lord_Howe: from_unixtime(2147483647)	= 12 128 63 19 0	'2038-01-19 14:14:07'	
+in Australia/Lord_Howe: unix_timestamp('1969-12-31 23:59:59')	= 8 129 63 21 0	'0'	
+in Australia/Lord_Howe: unix_timestamp('1970-01-01 00:00:00')	= 8 129 63 21 0	'0'	
+in Australia/Lord_Howe: unix_timestamp('1985-06-15 08:00:00')	= 8 129 63 21 0	'487632600'	
+in Australia/Lord_Howe: unix_timestamp('2011-12-30 12:00:00')	= 8 129 63 21 0	'1325206800'	
+in Australia/Lord_Howe: unix_timestamp('2021-02-21 00:30:00')	= 8 129 63 21 0	'1613827800'	
+in Australia/Lord_Howe: unix_timestamp('2024-03-10 02:30:00')	= 8 129 63 21 0	'1709998200'	
+in Australia/Lord_Howe: unix_timestamp('2024-03-31 01:59:59')	= 8 129 63 21 0	'1711810799'	
+in Australia/Lord_Howe: unix_timestamp('2024-03-31 03:00:00')	= 8 129 63 21 0	'1711814400'	
+in Australia/Lord_Howe: unix_timestamp('2024-04-07 01:45:00')	= 8 129 63 21 0	'1712414700'	
+in Australia/Lord_Howe: unix_timestamp('2024-07-01 12:00:00')	= 8 129 63 21 0	'1719797400'	
+in Australia/Lord_Howe: unix_timestamp('2024-10-27 02:30:00')	= 8 129 63 21 0	'1729956600'	
+in Australia/Lord_Howe: unix_timestamp('2024-10-27 03:00:00')	= 8 129 63 21 0	'1729958400'	
+in Australia/Lord_Howe: unix_timestamp('2024-11-03 01:59:59.5')	= 246 129 63 14 1	'1730559599.5'	
+in Australia/Lord_Howe: unix_timestamp('2038-07-01 00:00:00')	= 8 129 63 21 0	'2161515600'	
+in Australia/Lord_Howe: unix_timestamp('2100-07-01 12:00:00')	= 8 129 63 21 0	'4118086800'	
+in Australia/Lord_Howe: unix_timestamp('2999-07-01 12:00:00')	= 8 129 63 21 0	'32487786000'	
+in Australia/Lord_Howe: unix_timestamp('3001-06-01 00:00:00')	= 8 129 63 21 0	'0'	
+in Europe/Budapest: c @ timestamp(1) <- '1970-01-01 00:00:00'	! 1292 22007 Incorrect datetime value: '1970-01-01 00:00:00' for column 'c' at row 1
+in Europe/Budapest: c @ timestamp(1) <- '1985-06-15 08:00:00'	= 7 128 63 21 1	'1985-06-15 08:00:00.0'	
+in Europe/Budapest: c @ timestamp(1) <- '2011-12-30 12:00:00'	= 7 128 63 21 1	'2011-12-30 12:00:00.0'	
+in Europe/Budapest: c @ timestamp(1) <- '2024-01-01 00:00:00'	= 7 128 63 21 1	'2024-01-01 00:00:00.0'	
+in Europe/Budapest: c @ timestamp(1) <- '2024-03-31 01:59:59'	= 7 128 63 21 1	'2024-03-31 01:59:59.0'	
+in Europe/Budapest: c @ timestamp(1) <- '2024-03-31 03:00:00'	= 7 128 63 21 1	'2024-03-31 03:00:00.0'	
+in Europe/Budapest: c @ timestamp(1) <- '2024-04-07 01:45:00'	= 7 128 63 21 1	'2024-04-07 01:45:00.0'	
+in Europe/Budapest: c @ timestamp(1) <- '2024-07-01 12:00:00'	= 7 128 63 21 1	'2024-07-01 12:00:00.0'	
+in Europe/Budapest: c @ timestamp(1) <- '2024-10-06 02:15:00'	= 7 128 63 21 1	'2024-10-06 02:15:00.0'	
+in Europe/Budapest: c @ timestamp(1) <- '2024-10-27 02:30:00'	= 7 128 63 21 1	'2024-10-27 02:30:00.0'	
+in Europe/Budapest: c @ timestamp(1) <- '2024-10-27 03:00:00'	= 7 128 63 21 1	'2024-10-27 03:00:00.0'	
+in Europe/Budapest: c @ timestamp(1) <- '2024-11-03 01:59:59.5'	= 7 128 63 21 1	'2024-11-03 01:59:59.5'	
+in Europe/Budapest: c @ timestamp(1) <- '2037-12-31 23:59:59'	= 7 128 63 21 1	'2037-12-31 23:59:59.0'	
+in Europe/Budapest: c @ timestamp(1) <- '2038-07-01 00:00:00'	! 1292 22007 Incorrect datetime value: '2038-07-01 00:00:00' for column 'c' at row 1
+in Europe/Budapest: c @ timestamp(1) <- '2999-07-01 12:00:00'	! 1292 22007 Incorrect datetime value: '2999-07-01 12:00:00' for column 'c' at row 1
+in Europe/Budapest: from_unixtime(0)	= 12 128 63 19 0	'1970-01-01 01:00:00'	
+in Europe/Budapest: from_unixtime(1325203200)	= 12 128 63 19 0	'2011-12-30 01:00:00'	
+in Europe/Budapest: from_unixtime(1710054000)	= 12 128 63 19 0	'2024-03-10 08:00:00'	
+in Europe/Budapest: from_unixtime(1710057600)	= 12 128 63 19 0	'2024-03-10 09:00:00'	
+in Europe/Budapest: from_unixtime(1711846800)	= 12 128 63 19 0	'2024-03-31 03:00:00'	
+in Europe/Budapest: from_unixtime(1711850400)	= 12 128 63 19 0	'2024-03-31 04:00:00'	
+in Europe/Budapest: from_unixtime(1712416500)	= 12 128 63 19 0	'2024-04-06 17:15:00'	
+in Europe/Budapest: from_unixtime(1730001600)	= 12 128 63 19 0	'2024-10-27 05:00:00'	
+in Europe/Budapest: from_unixtime(1730005200)	= 12 128 63 19 0	'2024-10-27 06:00:00'	
+in Europe/Budapest: from_unixtime(1730611800)	= 12 128 63 19 0	'2024-11-03 06:30:00'	
+in Europe/Budapest: from_unixtime(4118040000)	= 12 128 63 19 0	'2100-06-30 13:00:00'	
+in Europe/Budapest: unix_timestamp('1969-12-31 23:59:59')	= 8 129 63 21 0	'0'	
+in Europe/Budapest: unix_timestamp('1985-06-15 08:00:00')	= 8 129 63 21 0	'487663200'	
+in Europe/Budapest: unix_timestamp('2021-02-21 00:30:00')	= 8 129 63 21 0	'1613863800'	
+in Europe/Budapest: unix_timestamp('2024-01-01 00:00:00')	= 8 129 63 21 0	'1704063600'	
+in Europe/Budapest: unix_timestamp('2024-03-10 02:30:00')	= 8 129 63 21 0	'1710034200'	
+in Europe/Budapest: unix_timestamp('2024-03-31 01:59:59')	= 8 129 63 21 0	'1711846799'	
+in Europe/Budapest: unix_timestamp('2024-03-31 02:30:00')	= 8 129 63 21 0	'1711846800'	
+in Europe/Budapest: unix_timestamp('2024-03-31 03:00:00')	= 8 129 63 21 0	'1711846800'	
+in Europe/Budapest: unix_timestamp('2024-04-07 01:45:00')	= 8 129 63 21 0	'1712447100'	
+in Europe/Budapest: unix_timestamp('2024-07-01 12:00:00')	= 8 129 63 21 0	'1719828000'	
+in Europe/Budapest: unix_timestamp('2024-10-27 02:30:00')	= 8 129 63 21 0	'1729989000'	
+in Europe/Budapest: unix_timestamp('2024-10-27 03:00:00')	= 8 129 63 21 0	'1729994400'	
+in Europe/Budapest: unix_timestamp('2024-11-03 01:30:00')	= 8 129 63 21 0	'1730593800'	
+in Europe/Budapest: unix_timestamp('2024-11-03 01:59:59.5')	= 246 129 63 14 1	'1730595599.5'	
+in Europe/Budapest: unix_timestamp('2037-12-31 23:59:59')	= 8 129 63 21 0	'2145913199'	
+in Europe/Budapest: unix_timestamp('2038-07-01 00:00:00')	= 8 129 63 21 0	'2161551600'	
+in Europe/Budapest: unix_timestamp('2100-07-01 12:00:00')	= 8 129 63 21 0	'4118122800'	
+in Europe/Budapest: unix_timestamp('2999-07-01 12:00:00')	= 8 129 63 21 0	'32487822000'	
+in Europe/Budapest: unix_timestamp('3001-06-01 00:00:00')	= 8 129 63 21 0	'0'	
+in Europe/London: c @ timestamp(1) <- '1969-12-31 23:59:59'	! 1292 22007 Incorrect datetime value: '1969-12-31 23:59:59' for column 'c' at row 1
+in Europe/London: c @ timestamp(1) <- '1970-01-01 00:00:00'	! 1292 22007 Incorrect datetime value: '1970-01-01 00:00:00' for column 'c' at row 1
+in Europe/London: c @ timestamp(1) <- '1985-06-15 08:00:00'	= 7 128 63 21 1	'1985-06-15 08:00:00.0'	
+in Europe/London: c @ timestamp(1) <- '2011-12-30 12:00:00'	= 7 128 63 21 1	'2011-12-30 12:00:00.0'	
+in Europe/London: c @ timestamp(1) <- '2024-01-01 00:00:00'	= 7 128 63 21 1	'2024-01-01 00:00:00.0'	
+in Europe/London: c @ timestamp(1) <- '2024-03-10 02:30:00'	= 7 128 63 21 1	'2024-03-10 02:30:00.0'	
+in Europe/London: c @ timestamp(1) <- '2024-03-31 01:59:59'	! 1292 22007 Incorrect datetime value: '2024-03-31 01:59:59' for column 'c' at row 1
+in Europe/London: c @ timestamp(1) <- '2024-03-31 02:30:00'	= 7 128 63 21 1	'2024-03-31 02:30:00.0'	
+in Europe/London: c @ timestamp(1) <- '2024-03-31 03:00:00'	= 7 128 63 21 1	'2024-03-31 03:00:00.0'	
+in Europe/London: c @ timestamp(1) <- '2024-04-07 01:45:00'	= 7 128 63 21 1	'2024-04-07 01:45:00.0'	
+in Europe/London: c @ timestamp(1) <- '2024-07-01 12:00:00'	= 7 128 63 21 1	'2024-07-01 12:00:00.0'	
+in Europe/London: c @ timestamp(1) <- '2024-10-06 02:15:00'	= 7 128 63 21 1	'2024-10-06 02:15:00.0'	
+in Europe/London: c @ timestamp(1) <- '2024-10-27 02:30:00'	= 7 128 63 21 1	'2024-10-27 02:30:00.0'	
+in Europe/London: c @ timestamp(1) <- '2024-10-27 03:00:00'	= 7 128 63 21 1	'2024-10-27 03:00:00.0'	
+in Europe/London: c @ timestamp(1) <- '2024-11-03 01:30:00'	= 7 128 63 21 1	'2024-11-03 01:30:00.0'	
+in Europe/London: c @ timestamp(1) <- '2037-12-31 23:59:59'	= 7 128 63 21 1	'2037-12-31 23:59:59.0'	
+in Europe/London: c @ timestamp(1) <- '2038-07-01 00:00:00'	! 1292 22007 Incorrect datetime value: '2038-07-01 00:00:00' for column 'c' at row 1
+in Europe/London: c @ timestamp(1) <- '2100-07-01 12:00:00'	! 1292 22007 Incorrect datetime value: '2100-07-01 12:00:00' for column 'c' at row 1
+in Europe/London: c @ timestamp(1) <- '2999-07-01 12:00:00'	! 1292 22007 Incorrect datetime value: '2999-07-01 12:00:00' for column 'c' at row 1
+in Europe/London: c @ timestamp(1) <- '3001-06-01 00:00:00'	! 1292 22007 Incorrect datetime value: '3001-06-01 00:00:00' for column 'c' at row 1
+in Europe/London: from_unixtime(0)	= 12 128 63 19 0	'1970-01-01 01:00:00'	
+in Europe/London: from_unixtime(1325203200)	= 12 128 63 19 0	'2011-12-30 00:00:00'	
+in Europe/London: from_unixtime(1710054000)	= 12 128 63 19 0	'2024-03-10 07:00:00'	
+in Europe/London: from_unixtime(1710057600)	= 12 128 63 19 0	'2024-03-10 08:00:00'	
+in Europe/London: from_unixtime(1711846800)	= 12 128 63 19 0	'2024-03-31 02:00:00'	
+in Europe/London: from_unixtime(1711850400)	= 12 128 63 19 0	'2024-03-31 03:00:00'	
+in Europe/London: from_unixtime(1712416500)	= 12 128 63 19 0	'2024-04-06 16:15:00'	
+in Europe/London: from_unixtime(1712418300)	= 12 128 63 19 0	'2024-04-06 16:45:00'	
+in Europe/London: from_unixtime(1730611800)	= 12 128 63 19 0	'2024-11-03 05:30:00'	
+in Europe/London: from_unixtime(1730615400)	= 12 128 63 19 0	'2024-11-03 06:30:00'	
+in Europe/London: from_unixtime(2147483647)	= 12 128 63 19 0	'2038-01-19 03:14:07'	
+in Europe/London: from_unixtime(4118040000)	= 12 128 63 19 0	'2100-06-30 12:00:00'	
+in Europe/London: unix_timestamp('1970-01-01 00:00:00')	= 8 129 63 21 0	'0'	
+in Europe/London: unix_timestamp('2011-12-30 12:00:00')	= 8 129 63 21 0	'1325246400'	
+in Europe/London: unix_timestamp('2024-03-10 02:30:00')	= 8 129 63 21 0	'1710037800'	
+in Europe/London: unix_timestamp('2024-03-31 01:59:59')	= 8 129 63 21 0	'1711846800'	
+in Europe/London: unix_timestamp('2024-03-31 02:30:00')	= 8 129 63 21 0	'1711848600'	
+in Europe/London: unix_timestamp('2024-03-31 03:00:00')	= 8 129 63 21 0	'1711850400'	
+in Europe/London: unix_timestamp('2024-04-07 01:45:00')	= 8 129 63 21 0	'1712450700'	
+in Europe/London: unix_timestamp('2024-07-01 12:00:00')	= 8 129 63 21 0	'1719831600'	
+in Europe/London: unix_timestamp('2024-10-06 02:15:00')	= 8 129 63 21 0	'1728177300'	
+in Europe/London: unix_timestamp('2024-10-27 03:00:00')	= 8 129 63 21 0	'1729998000'	
+in Europe/London: unix_timestamp('2024-11-03 01:30:00')	= 8 129 63 21 0	'1730597400'	
+in Europe/London: unix_timestamp('2024-11-03 01:59:59.5')	= 246 129 63 14 1	'1730599199.5'	
+in Europe/London: unix_timestamp('2038-07-01 00:00:00')	= 8 129 63 21 0	'2161555200'	
+in Europe/London: unix_timestamp('2999-07-01 12:00:00')	= 8 129 63 21 0	'32487825600'	
+in Europe/London: unix_timestamp('3001-06-01 00:00:00')	= 8 129 63 21 0	'0'	
+in Pacific/Apia: c @ timestamp(1) <- '1969-12-31 23:59:59'	= 7 128 63 21 1	'1969-12-31 23:59:59.0'	
+in Pacific/Apia: c @ timestamp(1) <- '1970-01-01 00:00:00'	= 7 128 63 21 1	'1970-01-01 00:00:00.0'	
+in Pacific/Apia: c @ timestamp(1) <- '1985-06-15 08:00:00'	= 7 128 63 21 1	'1985-06-15 08:00:00.0'	
+in Pacific/Apia: c @ timestamp(1) <- '2021-02-21 00:30:00'	= 7 128 63 21 1	'2021-02-21 00:30:00.0'	
+in Pacific/Apia: c @ timestamp(1) <- '2024-01-01 00:00:00'	= 7 128 63 21 1	'2024-01-01 00:00:00.0'	
+in Pacific/Apia: c @ timestamp(1) <- '2024-03-10 02:30:00'	= 7 128 63 21 1	'2024-03-10 02:30:00.0'	
+in Pacific/Apia: c @ timestamp(1) <- '2024-03-31 01:59:59'	= 7 128 63 21 1	'2024-03-31 01:59:59.0'	
+in Pacific/Apia: c @ timestamp(1) <- '2024-03-31 03:00:00'	= 7 128 63 21 1	'2024-03-31 03:00:00.0'	
+in Pacific/Apia: c @ timestamp(1) <- '2024-04-07 01:45:00'	= 7 128 63 21 1	'2024-04-07 01:45:00.0'	
+in Pacific/Apia: c @ timestamp(1) <- '2024-07-01 12:00:00'	= 7 128 63 21 1	'2024-07-01 12:00:00.0'	
+in Pacific/Apia: c @ timestamp(1) <- '2024-10-06 02:15:00'	= 7 128 63 21 1	'2024-10-06 02:15:00.0'	
+in Pacific/Apia: c @ timestamp(1) <- '2024-10-27 02:30:00'	= 7 128 63 21 1	'2024-10-27 02:30:00.0'	
+in Pacific/Apia: c @ timestamp(1) <- '2024-10-27 03:00:00'	= 7 128 63 21 1	'2024-10-27 03:00:00.0'	
+in Pacific/Apia: c @ timestamp(1) <- '2024-11-03 01:30:00'	= 7 128 63 21 1	'2024-11-03 01:30:00.0'	
+in Pacific/Apia: c @ timestamp(1) <- '2037-12-31 23:59:59'	= 7 128 63 21 1	'2037-12-31 23:59:59.0'	
+in Pacific/Apia: c @ timestamp(1) <- '2100-07-01 12:00:00'	! 1292 22007 Incorrect datetime value: '2100-07-01 12:00:00' for column 'c' at row 1
+in Pacific/Apia: c @ timestamp(1) <- '3001-06-01 00:00:00'	! 1292 22007 Incorrect datetime value: '3001-06-01 00:00:00' for column 'c' at row 1
+in Pacific/Apia: from_unixtime(0)	= 12 128 63 19 0	'1969-12-31 13:00:00'	
+in Pacific/Apia: from_unixtime(1325203200)	= 12 128 63 19 0	'2011-12-29 14:00:00'	
+in Pacific/Apia: from_unixtime(1709999999)	= 12 128 63 19 0	'2024-03-10 04:59:59'	
+in Pacific/Apia: from_unixtime(1710054000)	= 12 128 63 19 0	'2024-03-10 20:00:00'	
+in Pacific/Apia: from_unixtime(1710057600)	= 12 128 63 19 0	'2024-03-10 21:00:00'	
+in Pacific/Apia: from_unixtime(1711850400)	= 12 128 63 19 0	'2024-03-31 15:00:00'	
+in Pacific/Apia: from_unixtime(1712416500)	= 12 128 63 19 0	'2024-04-07 04:15:00'	
+in Pacific/Apia: from_unixtime(1712418300)	= 12 128 63 19 0	'2024-04-07 04:45:00'	
+in Pacific/Apia: from_unixtime(1730001600)	= 12 128 63 19 0	'2024-10-27 17:00:00'	
+in Pacific/Apia: from_unixtime(1730005200)	= 12 128 63 19 0	'2024-10-27 18:00:00'	
+in Pacific/Apia: from_unixtime(1730611800)	= 12 128 63 19 0	'2024-11-03 18:30:00'	
+in Pacific/Apia: from_unixtime(2147483647)	= 12 128 63 19 0	'2038-01-19 16:14:07'	
+in Pacific/Apia: from_unixtime(4118040000)	= 12 128 63 19 0	'2100-07-01 01:00:00'	
+in Pacific/Apia: unix_timestamp('1969-12-31 23:59:59')	= 8 129 63 21 0	'39599'	
+in Pacific/Apia: unix_timestamp('1970-01-01 00:00:00')	= 8 129 63 21 0	'39600'	
+in Pacific/Apia: unix_timestamp('1985-06-15 08:00:00')	= 8 129 63 21 0	'487710000'	
+in Pacific/Apia: unix_timestamp('2011-12-30 12:00:00')	= 8 129 63 21 0	'1325239200'	
+in Pacific/Apia: unix_timestamp('2021-02-21 00:30:00')	= 8 129 63 21 0	'1613817000'	
+in Pacific/Apia: unix_timestamp('2024-01-01 00:00:00')	= 8 129 63 21 0	'1704020400'	
+in Pacific/Apia: unix_timestamp('2024-03-10 02:30:00')	= 8 129 63 21 0	'1709991000'	
+in Pacific/Apia: unix_timestamp('2024-03-31 02:30:00')	= 8 129 63 21 0	'1711805400'	
+in Pacific/Apia: unix_timestamp('2024-03-31 03:00:00')	= 8 129 63 21 0	'1711807200'	
+in Pacific/Apia: unix_timestamp('2024-04-07 01:45:00')	= 8 129 63 21 0	'1712407500'	
+in Pacific/Apia: unix_timestamp('2024-07-01 12:00:00')	= 8 129 63 21 0	'1719788400'	
+in Pacific/Apia: unix_timestamp('2024-10-06 02:15:00')	= 8 129 63 21 0	'1728134100'	
+in Pacific/Apia: unix_timestamp('2024-11-03 01:30:00')	= 8 129 63 21 0	'1730550600'	
+in Pacific/Apia: unix_timestamp('2024-11-03 01:59:59.5')	= 246 129 63 14 1	'1730552399.5'	
+in Pacific/Apia: unix_timestamp('2037-12-31 23:59:59')	= 8 129 63 21 0	'2145869999'	
+in Pacific/Apia: unix_timestamp('2100-07-01 12:00:00')	= 8 129 63 21 0	'4118079600'	
+in Pacific/Apia: unix_timestamp('2999-07-01 12:00:00')	= 8 129 63 21 0	'32487778800'	
+in UTC: c @ timestamp(1) <- '1969-12-31 23:59:59'	! 1292 22007 Incorrect datetime value: '1969-12-31 23:59:59' for column 'c' at row 1
+in UTC: c @ timestamp(1) <- '1970-01-01 00:00:00'	! 1292 22007 Incorrect datetime value: '1970-01-01 00:00:00' for column 'c' at row 1
+in UTC: c @ timestamp(1) <- '1985-06-15 08:00:00'	= 7 128 63 21 1	'1985-06-15 08:00:00.0'	
+in UTC: c @ timestamp(1) <- '2021-02-21 00:30:00'	= 7 128 63 21 1	'2021-02-21 00:30:00.0'	
+in UTC: c @ timestamp(1) <- '2024-01-01 00:00:00'	= 7 128 63 21 1	'2024-01-01 00:00:00.0'	
+in UTC: c @ timestamp(1) <- '2024-03-10 02:30:00'	= 7 128 63 21 1	'2024-03-10 02:30:00.0'	
+in UTC: c @ timestamp(1) <- '2024-03-31 02:30:00'	= 7 128 63 21 1	'2024-03-31 02:30:00.0'	
+in UTC: c @ timestamp(1) <- '2024-03-31 03:00:00'	= 7 128 63 21 1	'2024-03-31 03:00:00.0'	
+in UTC: c @ timestamp(1) <- '2024-07-01 12:00:00'	= 7 128 63 21 1	'2024-07-01 12:00:00.0'	
+in UTC: c @ timestamp(1) <- '2024-10-27 02:30:00'	= 7 128 63 21 1	'2024-10-27 02:30:00.0'	
+in UTC: c @ timestamp(1) <- '2024-11-03 01:30:00'	= 7 128 63 21 1	'2024-11-03 01:30:00.0'	
+in UTC: c @ timestamp(1) <- '2037-12-31 23:59:59'	= 7 128 63 21 1	'2037-12-31 23:59:59.0'	
+in UTC: c @ timestamp(1) <- '2100-07-01 12:00:00'	! 1292 22007 Incorrect datetime value: '2100-07-01 12:00:00' for column 'c' at row 1
+in UTC: c @ timestamp(1) <- '2999-07-01 12:00:00'	! 1292 22007 Incorrect datetime value: '2999-07-01 12:00:00' for column 'c' at row 1
+in UTC: c @ timestamp(1) <- '3001-06-01 00:00:00'	! 1292 22007 Incorrect datetime value: '3001-06-01 00:00:00' for column 'c' at row 1
+in UTC: from_unixtime(0)	= 12 128 63 19 0	'1970-01-01 00:00:00'	
+in UTC: from_unixtime(1709999999)	= 12 128 63 19 0	'2024-03-09 15:59:59'	
+in UTC: from_unixtime(1710057600)	= 12 128 63 19 0	'2024-03-10 08:00:00'	
+in UTC: from_unixtime(1712416500)	= 12 128 63 19 0	'2024-04-06 15:15:00'	
+in UTC: from_unixtime(1712418300)	= 12 128 63 19 0	'2024-04-06 15:45:00'	
+in UTC: from_unixtime(1730001600)	= 12 128 63 19 0	'2024-10-27 04:00:00'	
+in UTC: from_unixtime(1730611800)	= 12 128 63 19 0	'2024-11-03 05:30:00'	
+in UTC: from_unixtime(2147483647)	= 12 128 63 19 0	'2038-01-19 03:14:07'	
+in UTC: from_unixtime(4118040000)	= 12 128 63 19 0	'2100-06-30 12:00:00'	
+in UTC: unix_timestamp('1969-12-31 23:59:59')	= 8 129 63 21 0	'0'	
+in UTC: unix_timestamp('1970-01-01 00:00:00')	= 8 129 63 21 0	'0'	
+in UTC: unix_timestamp('1985-06-15 08:00:00')	= 8 129 63 21 0	'487670400'	
+in UTC: unix_timestamp('2011-12-30 12:00:00')	= 8 129 63 21 0	'1325246400'	
+in UTC: unix_timestamp('2021-02-21 00:30:00')	= 8 129 63 21 0	'1613867400'	
+in UTC: unix_timestamp('2024-01-01 00:00:00')	= 8 129 63 21 0	'1704067200'	
+in UTC: unix_timestamp('2024-03-10 02:30:00')	= 8 129 63 21 0	'1710037800'	
+in UTC: unix_timestamp('2024-03-31 01:59:59')	= 8 129 63 21 0	'1711850399'	
+in UTC: unix_timestamp('2024-03-31 02:30:00')	= 8 129 63 21 0	'1711852200'	
+in UTC: unix_timestamp('2024-03-31 03:00:00')	= 8 129 63 21 0	'1711854000'	
+in UTC: unix_timestamp('2024-04-07 01:45:00')	= 8 129 63 21 0	'1712454300'	
+in UTC: unix_timestamp('2024-07-01 12:00:00')	= 8 129 63 21 0	'1719835200'	
+in UTC: unix_timestamp('2024-10-06 02:15:00')	= 8 129 63 21 0	'1728180900'	
+in UTC: unix_timestamp('2024-10-27 03:00:00')	= 8 129 63 21 0	'1729998000'	
+in UTC: unix_timestamp('2024-11-03 01:30:00')	= 8 129 63 21 0	'1730597400'	
+in UTC: unix_timestamp('2024-11-03 01:59:59.5')	= 246 129 63 14 1	'1730599199.5'	
+in UTC: unix_timestamp('2038-07-01 00:00:00')	= 8 129 63 21 0	'2161555200'	
+in UTC: unix_timestamp('2100-07-01 12:00:00')	= 8 129 63 21 0	'4118126400'	
+in UTC: unix_timestamp('2999-07-01 12:00:00')	= 8 129 63 21 0	'32487825600'	
+in UTC: unix_timestamp('3001-06-01 00:00:00')	= 8 129 63 21 0	'0'	

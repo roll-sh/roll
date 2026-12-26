@@ -84,7 +84,7 @@ def column(p):
 def esc(b):
     return "".join(chr(c) if 32 <= c < 127 and c != 92 else {9: "\\t", 10: "\\n", 92: "\\\\"}.get(c, "\\x%02x" % c) for c in b)
 
-SETUP = [b"set names utf8mb4", b"set character_set_results=NULL", b"set time_zone='+02:00'", b"set timestamp=1709210096.123456"]
+SETUP = [b"create database if not exists t", b"set names utf8mb4", b"set character_set_results=NULL", b"set time_zone='+02:00'", b"set timestamp=1709210096.123456"]
 
 tables = {}
 
