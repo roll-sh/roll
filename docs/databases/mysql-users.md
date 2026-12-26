@@ -55,8 +55,10 @@ wait for the next connection.
   refused when it wakes. (MySQL leaves both open.)
 - Deleting a user of the API: the control plane calls `Node::disconnect(db, Some(user))`, and
   `Engine::users_changed()` if the database is loaded.
-- A new password ends nothing, as in MySQL and as [http-api.md](../mysql/http-api.md) says. A session
-  asleep is checked against the account's id, not its password.
+- **A new password ends the connections of the old one**, whichever way it was changed: the API, as
+  [http-api.md](../mysql/http-api.md) says, or `ALTER USER`. (MySQL leaves them open.) A leaked password is
+  the usual reason to change one. The node that serves the database closes them; a session asleep, there or
+  on another node, is compared with today's password when it wakes, and refused.
 
 ## Passwords
 
