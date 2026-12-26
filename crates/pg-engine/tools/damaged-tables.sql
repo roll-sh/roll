@@ -44,6 +44,10 @@
 --              of yours in a column definition list, XMLTABLE, JSON_TABLE or RETURNING), stored before
 --              cand/a369-4: it means whatever type has that name on the search_path of whoever uses it. Make
 --              it again (CREATE OR REPLACE VIEW, a new index, ALTER .. SET DEFAULT, ..).
+--   rights     a right on an object of any kind whose grantor is neither its owner nor may grant it: a GRANT made
+--              beside ALTER ... OWNER TO, or beside the REVOKE of the grant option it was made with, before
+--              cand/a364-69. The owner's REVOKE doesn't reach it. As a superuser ALTER ... OWNER TO the
+--              grantor and back to the owner: it is the owner's then, who can REVOKE it.
 --
 -- And what a PL/pgSQL function wrote whose variable was named like a column, before cand/a367-61: the
 -- variable stood for the column in the table's own expressions (under `variable_conflict = use_variable`).
@@ -60,6 +64,26 @@
 -- index: those can lack rows too if they were built CONCURRENTLY while others wrote the table (before cand/a371-7;
 -- hnsw and ivfflat before cand/a371-9), and nothing here can tell. GIN, GiST, SP-GiST and BRIN indexes aren't looked at
 -- either, and needn't be for that: their scans read the table's rows. Nor are the indexes of temporary and of TOAST tables.
+WITH objects(kind, name, owner, acl, whole) AS (
+  SELECT CASE relkind WHEN 'S' THEN 'SEQUENCE' ELSE 'TABLE' END, oid::regclass::text, relowner, relacl, NULL::aclitem[] FROM pg_class WHERE relkind NOT IN ('i', 'I', 't', 'c')
+  UNION ALL SELECT 'COLUMN', format('%s (%I)', attrelid::regclass, attname), relowner, attacl, relacl FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE attacl IS NOT NULL
+  UNION ALL SELECT 'SCHEMA', quote_ident(nspname), nspowner, nspacl, NULL FROM pg_namespace
+  UNION ALL SELECT CASE prokind WHEN 'p' THEN 'PROCEDURE' ELSE 'FUNCTION' END, oid::regprocedure::text, proowner, proacl, NULL FROM pg_proc
+  UNION ALL SELECT 'TYPE', oid::regtype::text, typowner, typacl, NULL FROM pg_type
+  UNION ALL SELECT 'LANGUAGE', quote_ident(lanname), lanowner, lanacl, NULL FROM pg_language
+  UNION ALL SELECT 'FOREIGN DATA WRAPPER', quote_ident(fdwname), fdwowner, fdwacl, NULL FROM pg_foreign_data_wrapper
+  UNION ALL SELECT 'FOREIGN SERVER', quote_ident(srvname), srvowner, srvacl, NULL FROM pg_foreign_server
+  UNION ALL SELECT 'LARGE OBJECT', oid::text, lomowner, lomacl, NULL FROM pg_largeobject_metadata
+  UNION ALL SELECT 'DATABASE', quote_ident(datname), datdba, datacl, NULL FROM pg_database
+  UNION ALL SELECT 'TABLESPACE', quote_ident(spcname), spcowner, spcacl, NULL FROM pg_tablespace)
+SELECT 'rights' AS found, NULL::regclass AS table, NULL::text AS column,
+       format('%s on %s %s for %s, granted by %s', string_agg(a.privilege_type, ', ' ORDER BY a.privilege_type), kind, name,
+              CASE a.grantee WHEN 0 THEN 'PUBLIC' ELSE a.grantee::regrole::text END, a.grantor::regrole) AS detail
+FROM objects o, aclexplode(o.acl) a
+WHERE a.grantor <> o.owner
+  AND NOT EXISTS (SELECT FROM aclexplode(o.acl || o.whole) g WHERE g.grantee = a.grantor AND g.privilege_type = a.privilege_type AND g.is_grantable)
+GROUP BY kind, name, a.grantee, a.grantor
+ORDER BY 4;
 SELECT 'twice' AS found, attrelid::regclass AS table, quote_ident(attname) AS column,
        'positions ' || string_agg(attnum::text, ', ' ORDER BY attnum) AS detail
 FROM pg_attribute a JOIN pg_class c ON c.oid = attrelid

@@ -377,6 +377,32 @@ fn builtin_rel_acl(oid: u32) -> Option<Acl> {
 /// The object's ACL key in `Catalog::acls`: (class oid, object oid, column number or 0).
 pub type AclKey = (u32, u32, i32);
 
+/// aclnewowner: the old owner's entries (as grantee or grantor) become the new owner's,
+/// merged with any the new owner already had.
+pub fn new_owner_acl(old: &Acl, from: u32, to: u32) -> Acl {
+    let mut out: Acl = Vec::new();
+    for item in old {
+        let mut i: AclItem = *item;
+        if i.grantee == from {
+            i.grantee = to;
+        }
+        if i.grantor == from {
+            i.grantor = to;
+        }
+        match out
+            .iter_mut()
+            .find(|o| o.grantee == i.grantee && o.grantor == i.grantor)
+        {
+            Some(o) => {
+                o.privs |= i.privs;
+                o.goptions |= i.goptions;
+            }
+            None => out.push(i),
+        }
+    }
+    out
+}
+
 /// The stored ACL of an object, as a serialisable list.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct ObjAcl {

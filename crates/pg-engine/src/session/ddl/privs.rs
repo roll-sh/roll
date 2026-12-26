@@ -5,7 +5,7 @@ use super::rights::Done;
 use crate::catalog::depend;
 use crate::catalog::shdepend::{DATABASE, DEFACL, TABLESPACE};
 use super::{Ddl, def_elems};
-use crate::catalog::acl::{self, Acl, AclItem, AuthMember, DefaultAcl, ObjKind};
+use crate::catalog::acl::{self, Acl, AuthMember, DefaultAcl, ObjKind, new_owner_acl};
 use crate::catalog::{BOOTSTRAP_SUPERUSER_OID, PG_DATABASE_OWNER_OID, Relation, Role};
 use crate::error::{Error, Result, code};
 use crate::session::warning;
@@ -3175,32 +3175,6 @@ fn grant_kind(t: pb::ObjectType) -> Result<(u32, &'static str)> {
 /// Two ACLs with the same items (in any order).
 fn same_acl(a: &Acl, b: &Acl) -> bool {
     a.len() == b.len() && a.iter().all(|i| b.contains(i))
-}
-
-/// aclnewowner: the old owner's entries (as grantee or grantor) become the new owner's,
-/// merged with any the new owner already had.
-pub fn new_owner_acl(old: &Acl, from: u32, to: u32) -> Acl {
-    let mut out: Acl = Vec::new();
-    for item in old {
-        let mut i: AclItem = *item;
-        if i.grantee == from {
-            i.grantee = to;
-        }
-        if i.grantor == from {
-            i.grantor = to;
-        }
-        match out
-            .iter_mut()
-            .find(|o| o.grantee == i.grantee && o.grantor == i.grantor)
-        {
-            Some(o) => {
-                o.privs |= i.privs;
-                o.goptions |= i.goptions;
-            }
-            None => out.push(i),
-        }
-    }
-    out
 }
 
 /// RemoveRoleFromObjectACL: REVOKE ALL FROM `roles` CASCADE on one ACL. Their entries go,

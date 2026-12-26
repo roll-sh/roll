@@ -49543,6 +49543,15 @@ again (`RelFiles::unlaid`; not remembered over a restart whose estimate was kept
 statement. ANALYZE and REINDEX fail as 18.6's do. User functions still run for other rows in a writer's statement, which 18.6's never do: a369-0g3 reads
 the stored entries instead. Test `tests/index_functions.rs`.
 
+**Owner and rights of an object don't merge apart** (a364-69, 2026-12-26). An ACL says who granted. Two transactions' catalogs were merged item by
+item, so a GRANT made beside an open ALTER .. OWNER TO kept the old owner as grantor (schemas, functions, types, servers): rights that the new
+owner's REVOKE doesn't touch, and a right revoked beside it came back. `catmerge::given_away` gives the object's ACL to the new owner on every side before
+the merge (aclnewowner), as if the GRANT had come first. `grants_stand`: a merge that would leave a right whose grantor no longer has the grant option
+fails (40001). A new owner beside another change of the object's own record is that change first and the ALTER after it. 18.6 refuses one of the two ("tuple
+concurrently updated") or waits; that comes with a364-51b's locks. Memberships: 18.6 itself leaves a membership granted beside the REVOKE of its
+grantor's ADMIN OPTION; ours refuses it. Tests: ddl_merge.rs (an owner's change beside every GRANT and REVOKE). tools/damaged-tables.sql lists rights without a
+basis (`rights`).
+
 **A row is what it is once its lock is held** (a364-68, 2026-12-26; since the first version). Foreign keys' actions read the referencing rows, locked
 each and waited, and wrote back the copy from before the wait: other sessions' committed updates were lost, rows that had moved to another parent went
 with the old one. **To change a row, take it from `scan::lock_current`** (it is the newest version, rechecked); for a query of a foreign key that locks

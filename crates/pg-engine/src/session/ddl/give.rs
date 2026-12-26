@@ -2,7 +2,7 @@
 //! with the object's address, so that a right the one asks for the other can't leave out.
 
 use super::Ddl;
-use super::privs::new_owner_acl;
+use crate::catalog::acl::new_owner_acl;
 use super::rights::Checked;
 use crate::catalog::acl::{self, ObjKind};
 use crate::catalog::depend::{
