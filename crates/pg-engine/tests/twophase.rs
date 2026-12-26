@@ -306,11 +306,11 @@ fn prepared_role_changes_finish_after_a_restart() {
             let mut a = e.connect(1, "postgres", "postgres", "t").unwrap();
             let out = run(
                 &mut a,
-                "CREATE ROLE regress_tp_w; CREATE DATABASE regress_tp_d;
+                "CREATE ROLE regress_tp_w; CREATE DATABASE regress_tp_d; CREATE DATABASE regress_tp_e;
                  BEGIN; CREATE ROLE regress_tp_q LOGIN; ALTER ROLE regress_tp_w CONNECTION LIMIT 3;
                  ALTER DATABASE regress_tp_d CONNECTION LIMIT 4;
                  CREATE TABLE tp (i int); PREPARE TRANSACTION 'r1';
-                 BEGIN; CREATE ROLE regress_tp_gone; ALTER DATABASE regress_tp_d OWNER TO regress_tp_gone; PREPARE TRANSACTION 'r2';
+                 BEGIN; CREATE ROLE regress_tp_gone; ALTER DATABASE regress_tp_e OWNER TO regress_tp_gone; PREPARE TRANSACTION 'r2';
                  CREATE ROLE regress_tp_z; CREATE DATABASE regress_tp_db; DROP DATABASE regress_tp_db;",
             );
             assert!(!out.contains("ERROR"), "{out}");
@@ -324,12 +324,13 @@ fn prepared_role_changes_finish_after_a_restart() {
         let out = run(&mut a, "COMMIT PREPARED 'r1'; ROLLBACK PREPARED 'r2'");
         assert!(!out.contains("ERROR"), "{out}");
         assert_eq!(rows(&mut a, database), ["postgres | 4"]);
+        assert_eq!(rows(&mut a, &database.replace("tp_d", "tp_e")), ["postgres | -1"]);
         assert_eq!(
             rows(&mut a, "SELECT rolname, rolcanlogin, rolconnlimit FROM pg_roles WHERE rolname LIKE 'regress_tp%' ORDER BY 1"),
             ["regress_tp_q | t | -1", "regress_tp_w | f | 3", "regress_tp_z | f | -1"]
         );
         assert_eq!(rows(&mut a, "SELECT count(*) FROM tp"), ["0"]);
-        run(&mut a, "DROP TABLE tp; DROP DATABASE regress_tp_d; DROP ROLE regress_tp_q; DROP ROLE regress_tp_w; DROP ROLE regress_tp_z");
+        run(&mut a, "DROP TABLE tp; DROP DATABASE regress_tp_d; DROP DATABASE regress_tp_e; DROP ROLE regress_tp_q; DROP ROLE regress_tp_w; DROP ROLE regress_tp_z");
         drop(a);
         e.shutdown();
     });
@@ -783,25 +784,48 @@ fn decoding_reports_only_the_committed_prepared_writes() {
     });
 }
 
-/// A catalog change that conflicts with one another transaction committed since fails PREPARE at
-/// the latest, not COMMIT PREPARED: nothing is left prepared that can't be finished.
+/// The objects and catalog rows a prepared transaction changed stay locked, after a restart too: who
+/// changes one of them waits (and here gives up), and has it once the transaction is finished.
 #[test]
-fn a_catalog_conflict_fails_at_prepare() {
+fn a_prepared_transaction_keeps_what_its_ddl_locked() {
     on_thread(|| {
         let dir = tempfile::tempdir().unwrap();
-        let e = engine(dir.path(), 5);
+        let mut e = engine(dir.path(), 5);
         let mut s = e.connect(1, "postgres", "postgres", "t").unwrap();
-        let mut o = e.connect(2, "postgres", "postgres", "t").unwrap();
-        let f = |n: i32| format!("CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT {n}'");
-        run(&mut s, &format!("CREATE TABLE t (i int); {}", f(1)));
-        let out = run(&mut s, &format!("BEGIN; INSERT INTO t VALUES (1); {}", f(3)));
+        let out = run(
+            &mut s,
+            "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'; CREATE FUNCTION g() RETURNS int LANGUAGE sql AS 'SELECT 1';
+             CREATE TYPE en AS ENUM ('a'); CREATE ROLE regress_tp_r;
+             BEGIN; CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 3'; ALTER FUNCTION g() RENAME TO h;
+             ALTER TYPE en ADD VALUE 'b'; ALTER ROLE regress_tp_r CREATEDB; PREPARE TRANSACTION 'x'",
+        );
         assert!(!out.contains("ERROR"), "{out}");
-        let out = run(&mut o, &f(2));
+        let others = [
+            "CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 2'",
+            "COMMENT ON FUNCTION g() IS 'c'",
+            "ALTER TYPE en ADD VALUE 'c'",
+            "ALTER ROLE regress_tp_r CREATEROLE",
+        ];
+        for restart in [false, true] {
+            if restart {
+                drop(s);
+                e.shutdown();
+                e = engine(dir.path(), 5);
+                s = e.connect(1, "postgres", "postgres", "t").unwrap();
+            }
+            for sql in others {
+                let out = run(&mut s, &format!("SET lock_timeout = 50; {sql}; RESET lock_timeout"));
+                assert!(out.contains("55P03"), "{sql}, {restart}: {out}");
+            }
+        }
+        let out = run(&mut s, "COMMIT PREPARED 'x'");
         assert!(!out.contains("ERROR"), "{out}");
-        let out = run(&mut s, "PREPARE TRANSACTION 'x'");
-        assert!(out.contains("40001"), "{out}");
-        assert_eq!(rows(&mut o, "SELECT count(*) FROM pg_prepared_xacts; SELECT f(); SELECT count(*) FROM t"), ["0", "2", "0"]);
-        drop((s, o));
+        for sql in others {
+            let out = run(&mut s, sql);
+            assert_eq!(out.contains("ERROR"), sql.contains("g()"), "{sql}: {out}");
+        }
+        assert_eq!(rows(&mut s, "SELECT f(); SELECT enum_range(NULL::en); DROP ROLE regress_tp_r"), ["2", "{a,b,c}"]);
+        drop(s);
         e.shutdown();
     });
 }

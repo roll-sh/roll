@@ -642,3 +642,185 @@ CREATE VIEW nv AS SELECT a FROM t | CREATE VIEW nv AS SELECT a FROM t | waits, E
 CREATE OR REPLACE VIEW v AS SELECT a, b, 1 AS c FROM t | CREATE OR REPLACE VIEW v AS SELECT a, b, 1 AS c FROM t | waits, ok
 CREATE OR REPLACE VIEW v AS SELECT a, b, 2 AS d FROM t | CREATE OR REPLACE VIEW v AS SELECT a, b, 2 AS d FROM t | waits, ok
 CREATE VIEW v2 AS SELECT a FROM v | CREATE VIEW v2 AS SELECT a FROM v | waits, ERR 23505 duplicate key value violates unique constraint "pg_type_typname_nsp_index"
+ALTER AGGREGATE ag(int) OWNER TO ro1 | ALTER AGGREGATE ag(int) OWNER TO ro1 | waits, ok
+ALTER AGGREGATE ag(int) OWNER TO ro1 | ALTER AGGREGATE ag(int) RENAME TO ag2 | waits, ok
+ALTER AGGREGATE ag(int) OWNER TO ro1 | DROP AGGREGATE ag(int) | waits, ok
+ALTER AGGREGATE ag(int) RENAME TO ag2 | ALTER AGGREGATE ag(int) OWNER TO ro1 | waits, ERR 42883 aggregate ag(integer) does not exist
+ALTER AGGREGATE ag(int) RENAME TO ag2 | ALTER AGGREGATE ag(int) RENAME TO ag2 | waits, ERR 42883 aggregate ag(integer) does not exist
+ALTER AGGREGATE ag(int) RENAME TO ag2 | DROP AGGREGATE ag(int) | waits, ERR 42883 aggregate ag(integer) does not exist
+ALTER FUNCTION f COST 5 | ALTER FUNCTION f COST 5 | waits, ERR XX000 tuple concurrently updated
+ALTER FUNCTION f COST 5 | ALTER FUNCTION f OWNER TO ro1 | waits, ERR XX000 tuple concurrently updated
+ALTER FUNCTION f COST 5 | ALTER FUNCTION f RENAME TO ff | waits, ERR XX000 tuple concurrently updated
+ALTER FUNCTION f COST 5 | ALTER FUNCTION f SET SCHEMA s1 | waits, ERR XX000 tuple concurrently updated
+ALTER FUNCTION f COST 5 | ALTER FUNCTION f SET work_mem='1MB' | waits, ERR XX000 tuple concurrently updated
+ALTER FUNCTION f COST 5 | CREATE OR REPLACE FUNCTION f(i int) RETURNS int LANGUAGE sql AS 'SELECT i+1' | waits, ERR XX000 tuple concurrently updated
+ALTER FUNCTION f COST 5 | DROP FUNCTION f | waits, ERR XX000 tuple concurrently updated
+ALTER FUNCTION f COST 5 | GRANT EXECUTE ON FUNCTION f TO ro1 | waits, ERR XX000 tuple concurrently updated
+ALTER FUNCTION f OWNER TO ro1 | ALTER FUNCTION f OWNER TO ro1 | waits, ok
+ALTER FUNCTION f OWNER TO ro1 | ALTER FUNCTION f RENAME TO ff | waits, ok
+ALTER FUNCTION f OWNER TO ro1 | ALTER FUNCTION f SET SCHEMA s1 | waits, ok
+ALTER FUNCTION f OWNER TO ro1 | ALTER TABLE k ALTER x SET DEFAULT f(1) | waits, ok
+ALTER FUNCTION f OWNER TO ro1 | COMMENT ON FUNCTION f IS 'c' | waits, ok
+ALTER FUNCTION f OWNER TO ro1 | DROP FUNCTION f | waits, ok
+ALTER FUNCTION f OWNER TO ro1 | GRANT EXECUTE ON FUNCTION f TO ro1 | waits, ok
+ALTER FUNCTION f RENAME TO ff | ALTER FUNCTION f OWNER TO ro1 | waits, ERR 42883 could not find a function named "f"
+ALTER FUNCTION f RENAME TO ff | ALTER FUNCTION f RENAME TO ff | waits, ERR 42883 could not find a function named "f"
+ALTER FUNCTION f RENAME TO ff | ALTER FUNCTION f SET SCHEMA s1 | waits, ERR 42883 could not find a function named "f"
+ALTER FUNCTION f RENAME TO ff | COMMENT ON FUNCTION f IS 'c' | waits, ERR 42883 could not find a function named "f"
+ALTER FUNCTION f RENAME TO ff | DROP FUNCTION f | waits, ERR 42883 could not find a function named "f"
+ALTER FUNCTION f RENAME TO ff | GRANT EXECUTE ON FUNCTION f TO ro1 | waits, ERR 42883 could not find a function named "f"
+CREATE FUNCTION f(i text) RETURNS int LANGUAGE sql AS 'SELECT 1' | CREATE FUNCTION f(i text) RETURNS int LANGUAGE sql AS 'SELECT 1' | waits, ERR 23505 duplicate key value violates unique constraint "pg_proc_proname_args_nsp_index"
+CREATE OR REPLACE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END' | DROP FUNCTION tf() CASCADE | waits, ERR XX000 tuple concurrently updated
+CREATE TRIGGER g1 AFTER INSERT ON k FOR EACH ROW EXECUTE FUNCTION tf() | DROP FUNCTION tf() CASCADE | waits, ok
+DROP FUNCTION f | ALTER FUNCTION f COST 5 | waits, ERR XX000 tuple concurrently deleted
+DROP FUNCTION f | ALTER FUNCTION f SET work_mem='1MB' | waits, ERR XX000 tuple concurrently deleted
+DROP FUNCTION f | CREATE OR REPLACE FUNCTION f(i int) RETURNS int LANGUAGE sql AS 'SELECT i+1' | waits, ERR XX000 tuple concurrently deleted
+DROP FUNCTION tf() CASCADE | CREATE TRIGGER g1 AFTER INSERT ON k FOR EACH ROW EXECUTE FUNCTION tf() | waits, ERR 42704 referenced function was concurrently dropped
+DROP FUNCTION tf() CASCADE | DROP FUNCTION tf() CASCADE | waits, ERR 42883 function tf() does not exist
+ALTER COLLATION cl RENAME TO cm | ALTER COLLATION cl RENAME TO cm | waits, ERR 42704 collation "cl" for encoding "UTF8" does not exist
+ALTER COLLATION cl RENAME TO cm | DROP COLLATION cl | waits, ERR 42704 collation "cl" for encoding "UTF8" does not exist
+ALTER FOREIGN DATA WRAPPER fw OPTIONS (ADD x '1') | ALTER FOREIGN DATA WRAPPER fw OPTIONS (ADD x '1') | waits, ERR XX000 tuple concurrently updated
+ALTER FOREIGN DATA WRAPPER fw OPTIONS (ADD x '1') | GRANT USAGE ON FOREIGN DATA WRAPPER fw TO ro1 | waits, ERR XX000 tuple concurrently updated
+ALTER OPERATOR === (int,int) OWNER TO ro1 | ALTER OPERATOR === (int,int) OWNER TO ro1 | waits, ok
+ALTER OPERATOR === (int,int) OWNER TO ro1 | DROP OPERATOR === (int,int) | waits, ok
+ALTER PUBLICATION pb ADD TABLE k2 | ALTER PUBLICATION pb RENAME TO pc | waits, ok
+ALTER PUBLICATION pb ADD TABLE k2 | COMMENT ON PUBLICATION pb IS 'c' | waits, ok
+ALTER PUBLICATION pb RENAME TO pc | ALTER PUBLICATION pb ADD TABLE k2 | waits, ok
+ALTER PUBLICATION pb RENAME TO pc | ALTER PUBLICATION pb RENAME TO pc | waits, ERR 42704 publication "pb" does not exist
+ALTER PUBLICATION pb RENAME TO pc | ALTER PUBLICATION pb SET (publish='insert') | waits, ERR XX000 tuple concurrently updated
+ALTER PUBLICATION pb RENAME TO pc | COMMENT ON PUBLICATION pb IS 'c' | waits, ERR 42704 publication "pb" does not exist
+ALTER PUBLICATION pb RENAME TO pc | DROP PUBLICATION pb | waits, ERR 42704 publication "pb" does not exist
+ALTER PUBLICATION pb SET (publish='insert') | ALTER PUBLICATION pb RENAME TO pc | waits, ERR XX000 tuple concurrently updated
+ALTER PUBLICATION pb SET (publish='insert') | DROP PUBLICATION pb | waits, ERR XX000 tuple concurrently updated
+ALTER SERVER sv OPTIONS (ADD x '1') | ALTER SERVER sv OPTIONS (ADD x '1') | waits, ERR XX000 tuple concurrently updated
+ALTER SERVER sv OPTIONS (ADD x '1') | DROP SERVER sv CASCADE | waits, ERR XX000 tuple concurrently updated
+ALTER SERVER sv OPTIONS (ADD x '1') | GRANT USAGE ON FOREIGN SERVER sv TO ro1 | waits, ERR XX000 tuple concurrently updated
+ALTER STATISTICS st OWNER TO ro1 | ALTER STATISTICS st OWNER TO ro1 | waits, ok
+ALTER STATISTICS st OWNER TO ro1 | ALTER STATISTICS st RENAME TO su | waits, ok
+ALTER STATISTICS st OWNER TO ro1 | COMMENT ON STATISTICS st IS 'c' | waits, ok
+ALTER STATISTICS st RENAME TO su | ALTER STATISTICS st OWNER TO ro1 | waits, ERR 42704 statistics object "st" does not exist
+ALTER STATISTICS st RENAME TO su | ALTER STATISTICS st RENAME TO su | waits, ERR 42704 statistics object "st" does not exist
+ALTER STATISTICS st RENAME TO su | COMMENT ON STATISTICS st IS 'c' | waits, ERR 42704 statistics object "st" does not exist
+ALTER TEXT SEARCH CONFIGURATION tc RENAME TO td | ALTER TEXT SEARCH CONFIGURATION tc RENAME TO td | waits, ERR 42704 text search configuration "tc" does not exist
+ALTER TEXT SEARCH CONFIGURATION tc RENAME TO td | DROP TEXT SEARCH CONFIGURATION tc | waits, ERR 42704 text search configuration "tc" does not exist
+ALTER USER MAPPING FOR postgres SERVER sv OPTIONS (ADD x '1') | ALTER USER MAPPING FOR postgres SERVER sv OPTIONS (ADD x '1') | waits, ERR XX000 tuple concurrently updated
+COMMENT ON EXTENSION plpgsql IS 'c' | COMMENT ON EXTENSION plpgsql IS 'c' | waits, ok
+COMMENT ON LANGUAGE plpgsql IS 'c' | COMMENT ON LANGUAGE plpgsql IS 'c' | waits, ok
+COMMENT ON PUBLICATION pb IS 'c' | DROP PUBLICATION pb | waits, ok
+CREATE FOREIGN TABLE ft(x int) SERVER sv | DROP SERVER sv CASCADE | waits, ok
+CREATE PUBLICATION pd FOR ALL TABLES | CREATE PUBLICATION pd FOR ALL TABLES | waits, ERR 23505 duplicate key value violates unique constraint "pg_publication_pubname_index"
+CREATE USER MAPPING FOR ro1 SERVER sv | CREATE USER MAPPING FOR ro1 SERVER sv | waits, ERR 23505 duplicate key value violates unique constraint "pg_user_mapping_user_server_index"
+DROP CAST (int AS e) | DROP CAST (int AS e) | waits, ERR 42704 cast from type integer to type e does not exist
+DROP OPERATOR === (int,int) | ALTER OPERATOR === (int,int) OWNER TO ro1 | waits, ERR 42883 operator does not exist: integer === integer
+DROP OPERATOR === (int,int) | DROP OPERATOR === (int,int) | waits, ERR 42883 operator does not exist: integer === integer
+DROP PUBLICATION pb | ALTER PUBLICATION pb SET (publish='insert') | waits, ERR XX000 tuple concurrently deleted
+DROP SERVER sv CASCADE | ALTER SERVER sv OPTIONS (ADD x '1') | waits, ERR XX000 tuple concurrently deleted
+DROP SERVER sv CASCADE | ALTER USER MAPPING FOR postgres SERVER sv OPTIONS (ADD x '1') | waits, ERR XX000 tuple concurrently deleted
+DROP SERVER sv CASCADE | CREATE FOREIGN TABLE ft(x int) SERVER sv | waits, ERR 42704 referenced foreign server was concurrently dropped
+DROP SERVER sv CASCADE | CREATE USER MAPPING FOR ro1 SERVER sv | waits, ERR 42704 referenced foreign server was concurrently dropped
+DROP SERVER sv CASCADE | DROP SERVER sv CASCADE | waits, ERR 42704 server "sv" does not exist
+DROP SERVER sv CASCADE | GRANT USAGE ON FOREIGN SERVER sv TO ro1 | waits, ERR 42704 server "sv" does not exist
+DROP TEXT SEARCH CONFIGURATION tc | ALTER TEXT SEARCH CONFIGURATION tc ALTER MAPPING FOR word WITH english_stem | waits, ERR XX000 tuple concurrently deleted
+GRANT USAGE ON LANGUAGE plpgsql TO ro1 | GRANT USAGE ON LANGUAGE plpgsql TO ro1 | waits, ERR XX000 tuple concurrently updated
+ALTER DEFAULT PRIVILEGES GRANT INSERT ON TABLES TO ro2 | ALTER DEFAULT PRIVILEGES GRANT INSERT ON TABLES TO ro2 | waits, ERR 23505 duplicate key value violates unique constraint "pg_default_acl_role_nsp_obj_index"
+ALTER DEFAULT PRIVILEGES GRANT INSERT ON TABLES TO ro2 | ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO ro1 | waits, ERR 23505 duplicate key value violates unique constraint "pg_default_acl_role_nsp_obj_index"
+ALTER DEFAULT PRIVILEGES GRANT USAGE ON SEQUENCES TO ro1 | ALTER DEFAULT PRIVILEGES GRANT USAGE ON SEQUENCES TO ro1 | waits, ERR 23505 duplicate key value violates unique constraint "pg_default_acl_role_nsp_obj_index"
+ALTER DEFAULT PRIVILEGES IN SCHEMA s1 GRANT SELECT ON TABLES TO ro1 | ALTER DEFAULT PRIVILEGES IN SCHEMA s1 GRANT SELECT ON TABLES TO ro1 | waits, ERR 23505 duplicate key value violates unique constraint "pg_default_acl_role_nsp_obj_index"
+ALTER DEFAULT PRIVILEGES IN SCHEMA s1 GRANT SELECT ON TABLES TO ro1 | DROP SCHEMA s1 | waits, ok
+ALTER SCHEMA s1 OWNER TO ro1 | ALTER SCHEMA s1 OWNER TO ro1 | waits, ERR XX000 tuple concurrently updated
+ALTER SCHEMA s1 OWNER TO ro1 | ALTER SCHEMA s1 RENAME TO s9 | waits, ERR XX000 tuple concurrently updated
+ALTER SCHEMA s1 OWNER TO ro1 | DROP SCHEMA s1 | waits, ERR XX000 tuple concurrently updated
+ALTER SCHEMA s1 OWNER TO ro1 | GRANT CREATE ON SCHEMA s1 TO ro2 | waits, ERR XX000 tuple concurrently updated
+ALTER SCHEMA s1 OWNER TO ro1 | GRANT USAGE ON SCHEMA s1 TO ro1 | waits, ERR XX000 tuple concurrently updated
+ALTER TABLE k SET SCHEMA s1 | DROP SCHEMA s1 | waits, ERR 2BP01 cannot drop schema s1 because other objects depend on it
+COMMENT ON SCHEMA s1 IS 'c' | COMMENT ON SCHEMA s1 IS 'c' | waits, ok
+DROP SCHEMA s1 | ALTER DEFAULT PRIVILEGES IN SCHEMA s1 GRANT SELECT ON TABLES TO ro1 | waits, ERR 42704 referenced schema was concurrently dropped
+DROP SCHEMA s1 | ALTER SCHEMA s1 OWNER TO ro1 | waits, ERR XX000 tuple concurrently deleted
+DROP SCHEMA s1 | ALTER SCHEMA s1 RENAME TO s9 | waits, ERR XX000 tuple concurrently deleted
+DROP SCHEMA s1 | ALTER TABLE k SET SCHEMA s1 | waits, ERR 3F000 schema "s1" does not exist
+DROP SCHEMA s1 | COMMENT ON SCHEMA s1 IS 'c' | waits, ERR 3F000 schema "s1" does not exist
+DROP SCHEMA s1 | CREATE TABLE IF NOT EXISTS s1.a1(y int) | waits, ERR 3F000 schema "s1" does not exist
+DROP SCHEMA s1 | CREATE TABLE s1.a1(x int) | waits, ERR 3F000 schema "s1" does not exist
+DROP SCHEMA s1 | DROP SCHEMA s1 | waits, ERR 3F000 schema "s1" does not exist
+DROP SCHEMA s1 | GRANT CREATE ON SCHEMA s1 TO ro2 | waits, ERR 3F000 schema "s1" does not exist
+DROP SCHEMA s1 | GRANT USAGE ON SCHEMA s1 TO ro1 | waits, ERR 3F000 schema "s1" does not exist
+ALTER STATISTICS st SET STATISTICS 7 | ALTER STATISTICS st SET STATISTICS 7 | waits, ERR XX000 tuple concurrently updated
+ALTER STATISTICS st SET STATISTICS 7 | ALTER TABLE t DROP b CASCADE | waits, ERR XX000 tuple concurrently updated
+ALTER STATISTICS st SET STATISTICS 7 | DROP STATISTICS st | waits, ERR XX000 tuple concurrently updated
+ALTER STATISTICS st SET STATISTICS 7 | DROP TABLE t CASCADE | waits, ERR XX000 tuple concurrently updated
+ALTER TABLE t DROP b CASCADE | ALTER STATISTICS st SET STATISTICS 7 | waits, ERR XX000 tuple concurrently deleted
+DROP STATISTICS st | DROP STATISTICS st | waits, ERR 42704 statistics object "st" does not exist
+ALTER DOMAIN d ADD CONSTRAINT d2 CHECK (VALUE < 100) | ALTER DOMAIN d ADD CONSTRAINT d2 CHECK (VALUE < 100) | waits, ERR 23505 duplicate key value violates unique constraint "pg_constraint_conrelid_contypid_conname_index"
+ALTER DOMAIN d ADD CONSTRAINT d2 CHECK (VALUE < 100) | ALTER DOMAIN d ADD CONSTRAINT d3 CHECK (VALUE < 200) | ok
+ALTER DOMAIN d ADD CONSTRAINT d2 CHECK (VALUE < 100) | ALTER DOMAIN d DROP CONSTRAINT dc | ok
+ALTER DOMAIN d ADD CONSTRAINT d2 CHECK (VALUE < 100) | ALTER DOMAIN d SET NOT NULL | ok
+ALTER DOMAIN d ADD CONSTRAINT d2 CHECK (VALUE < 100) | DROP DOMAIN d | waits, ok
+ALTER DOMAIN d OWNER TO ro1 | ALTER DOMAIN d OWNER TO ro1 | waits, ERR XX000 tuple concurrently updated
+ALTER DOMAIN d OWNER TO ro1 | ALTER DOMAIN d RENAME TO dd | waits, ERR XX000 tuple concurrently updated
+ALTER DOMAIN d OWNER TO ro1 | ALTER DOMAIN d SET DEFAULT 5 | waits, ERR XX000 tuple concurrently updated
+ALTER DOMAIN d OWNER TO ro1 | ALTER DOMAIN d SET NOT NULL | waits, ERR XX000 tuple concurrently updated
+ALTER DOMAIN d OWNER TO ro1 | DROP DOMAIN d | waits, ERR XX000 tuple concurrently updated
+ALTER TYPE co ADD ATTRIBUTE z int | ALTER TYPE co ADD ATTRIBUTE z int | waits, ERR 42701 column "z" of relation "co" already exists
+ALTER TYPE co ADD ATTRIBUTE z int | ALTER TYPE co OWNER TO ro1 | waits, ok
+ALTER TYPE co ADD ATTRIBUTE z int | ALTER TYPE co RENAME ATTRIBUTE x TO xx | waits, ok
+ALTER TYPE co ADD ATTRIBUTE z int | ALTER TYPE co RENAME TO cc | waits, ok
+ALTER TYPE co ADD ATTRIBUTE z int | CREATE TABLE cot(x co) | waits, ok
+ALTER TYPE co ADD ATTRIBUTE z int | DROP TYPE co | waits, ok
+ALTER TYPE co OWNER TO ro1 | ALTER TYPE co ADD ATTRIBUTE z int | waits, ok
+ALTER TYPE co RENAME ATTRIBUTE x TO xx | ALTER TYPE co RENAME ATTRIBUTE x TO xx | waits, ERR 42703 column "x" does not exist
+ALTER TYPE co RENAME TO cc | ALTER TYPE co ADD ATTRIBUTE z int | waits, ERR 42P01 relation "co" does not exist
+ALTER TYPE co RENAME TO cc | ALTER TYPE co RENAME ATTRIBUTE x TO xx | waits, ERR 42P01 relation "co" does not exist
+ALTER TYPE e ADD VALUE 'c' | ALTER TYPE e ADD VALUE 'c' | waits, ERR 42710 enum label "c" already exists
+ALTER TYPE e ADD VALUE 'c' | ALTER TYPE e ADD VALUE 'd' BEFORE 'a' | waits, ok
+ALTER TYPE e ADD VALUE 'c' | ALTER TYPE e RENAME VALUE 'a' TO 'z' | waits, ok
+ALTER TYPE e ADD VALUE 'c' | COMMENT ON TYPE e IS 'c' | waits, ok
+ALTER TYPE e ADD VALUE 'c' | DROP TYPE e CASCADE | waits, ok
+ALTER TYPE e ADD VALUE 'd' BEFORE 'a' | ALTER TYPE e ADD VALUE 'c' | waits, ok
+ALTER TYPE e ADD VALUE 'd' BEFORE 'a' | ALTER TYPE e ADD VALUE 'd' BEFORE 'a' | waits, ERR 42710 enum label "d" already exists
+ALTER TYPE e OWNER TO ro1 | ALTER TYPE e OWNER TO ro1 | waits, ERR XX000 tuple concurrently updated
+ALTER TYPE e OWNER TO ro1 | ALTER TYPE e RENAME TO ee | waits, ERR XX000 tuple concurrently updated
+ALTER TYPE e OWNER TO ro1 | ALTER TYPE e SET SCHEMA s1 | waits, ERR XX000 tuple concurrently updated
+ALTER TYPE e OWNER TO ro1 | DROP TYPE e CASCADE | waits, ERR XX000 tuple concurrently updated
+ALTER TYPE e OWNER TO ro1 | GRANT USAGE ON TYPE e TO ro1 | waits, ERR XX000 tuple concurrently updated
+ALTER TYPE e RENAME VALUE 'a' TO 'z' | ALTER TYPE e ADD VALUE 'd' BEFORE 'a' | waits, ERR 22023 "a" is not an existing enum label
+ALTER TYPE e RENAME VALUE 'a' TO 'z' | ALTER TYPE e RENAME VALUE 'a' TO 'z' | waits, ERR 22023 "a" is not an existing enum label
+COMMENT ON DOMAIN d IS 'c' | COMMENT ON DOMAIN d IS 'c' | waits, ok
+DROP DOMAIN d | ALTER DOMAIN d ADD CONSTRAINT d2 CHECK (VALUE < 100) | waits, ERR 42704 referenced type was concurrently dropped
+DROP DOMAIN d | ALTER DOMAIN d OWNER TO ro1 | waits, ERR XX000 tuple concurrently deleted
+DROP DOMAIN d | ALTER DOMAIN d RENAME TO dd | waits, ERR XX000 tuple concurrently deleted
+DROP DOMAIN d | ALTER DOMAIN d SET DEFAULT 5 | waits, ERR XX000 tuple concurrently deleted
+DROP DOMAIN d | ALTER DOMAIN d SET NOT NULL | waits, ERR 42704 referenced type was concurrently dropped
+DROP DOMAIN d | COMMENT ON DOMAIN d IS 'c' | waits, ERR 42704 type "d" does not exist
+DROP DOMAIN d | DROP DOMAIN d | waits, ERR 42704 type "d" does not exist
+DROP TYPE co | DROP TYPE co | waits, ERR 42704 type "co" does not exist
+DROP TYPE e CASCADE | ALTER TYPE e OWNER TO ro1 | waits, ERR XX000 tuple concurrently deleted
+DROP TYPE e CASCADE | ALTER TYPE e RENAME TO ee | waits, ERR XX000 tuple concurrently deleted
+DROP TYPE e CASCADE | ALTER TYPE e SET SCHEMA s1 | waits, ERR XX000 tuple concurrently deleted
+DROP TYPE e CASCADE | COMMENT ON TYPE e IS 'c' | waits, ERR 42704 type "e" does not exist
+DROP TYPE e CASCADE | DROP TYPE e CASCADE | waits, ERR 42704 type "e" does not exist
+DROP TYPE e CASCADE | GRANT USAGE ON TYPE e TO ro1 | waits, ERR 42704 type "e" does not exist
+CREATE TYPE ne AS ENUM ('a') | CREATE DOMAIN ne AS int | waits, ERR 23505 duplicate key value violates unique constraint "pg_type_typname_nsp_index"
+CREATE OPERATOR ## (rightarg = int, function = f) | DROP FUNCTION f | waits, ERR 2BP01 cannot drop function f(integer) because other objects depend on it
+CREATE AGGREGATE ag2(int) (sfunc = f2, stype = int) | DROP FUNCTION f2 | waits, ERR 2BP01 cannot drop function f2(integer,integer) because other objects depend on it
+CREATE CAST (int AS cty) WITH FUNCTION fc(int) | DROP FUNCTION fc | waits, ERR 2BP01 cannot drop function fc(integer) because other objects depend on it
+CREATE CAST (int AS cty) WITH FUNCTION fc(int) | DROP TYPE cty CASCADE | waits, ok
+CREATE OPERATOR CLASS oc FOR TYPE int USING btree AS OPERATOR 1 <, FUNCTION 1 f2(int, int) | DROP FUNCTION f2 | waits, ERR 2BP01 cannot drop function f2(integer,integer) because other objects depend on it
+CREATE EVENT TRIGGER et ON ddl_command_end EXECUTE FUNCTION fe() | DROP FUNCTION fe | waits, ERR 2BP01 cannot drop function fe() because other objects depend on it
+CREATE FOREIGN DATA WRAPPER fw2 VALIDATOR fv | DROP FUNCTION fv | waits, ERR 2BP01 cannot drop function fv(text[],oid) because other objects depend on it
+DROP OPERATOR ### (int, int) | CREATE OPERATOR CLASS oc FOR TYPE int USING btree FAMILY of0 AS OPERATOR 1 ### | waits, ERR 42704 referenced operator was concurrently dropped
+DROP OPERATOR FAMILY of0 USING btree | CREATE OPERATOR CLASS oc FOR TYPE int USING btree FAMILY of0 AS OPERATOR 1 < | waits, ERR 42704 referenced operator family was concurrently dropped
+CREATE OPERATOR CLASS oc FOR TYPE int USING btree FAMILY of0 AS OPERATOR 1 ### | DROP OPERATOR ### (int, int) | waits, ERR 2BP01 cannot drop operator ###(integer,integer) because other objects depend on it
+CREATE OPERATOR CLASS oc FOR TYPE int USING btree FAMILY of0 AS OPERATOR 1 < | DROP OPERATOR FAMILY of0 USING btree | waits, ok
+ALTER FUNCTION fc(int) COST 50 | ALTER FUNCTION fc(int) COST 60 | waits, ERR XX000 tuple concurrently updated
+ALTER FUNCTION fc(int) COST 60 | ALTER FUNCTION fc(int) COST 50 | waits, ERR XX000 tuple concurrently updated
+ALTER FUNCTION fc(int) COST 50 | ALTER FUNCTION fc(int) COST 50 | waits, ERR XX000 tuple concurrently updated
+CREATE OR REPLACE FUNCTION fc(int) RETURNS cty LANGUAGE sql IMMUTABLE COST 50 AS 'SELECT ROW(1)::cty' | ALTER FUNCTION fc(int) COST 60 | waits, ERR XX000 tuple concurrently updated
+ALTER TEXT SEARCH CONFIGURATION tc ALTER MAPPING FOR word WITH english_stem | ALTER TEXT SEARCH CONFIGURATION tc ALTER MAPPING FOR word WITH english_stem | waits, ERR XX000 tuple concurrently deleted
+ALTER TEXT SEARCH CONFIGURATION tc ALTER MAPPING FOR word WITH english_stem | ALTER TEXT SEARCH CONFIGURATION tc ALTER MAPPING FOR int WITH english_stem | waits, ERR XX000 tuple concurrently deleted
+ALTER TEXT SEARCH CONFIGURATION tc ALTER MAPPING FOR word WITH english_stem | ALTER TEXT SEARCH CONFIGURATION tc RENAME TO td | ok
+ALTER TEXT SEARCH CONFIGURATION tc ALTER MAPPING FOR word WITH english_stem | ALTER TEXT SEARCH CONFIGURATION tc SET SCHEMA information_schema | waits, ERR XX000 tuple concurrently deleted
+ALTER TEXT SEARCH CONFIGURATION tc ALTER MAPPING FOR word WITH english_stem | ALTER TEXT SEARCH CONFIGURATION tc OWNER TO CURRENT_USER | ok
+ALTER TEXT SEARCH CONFIGURATION tc RENAME TO td | ALTER TEXT SEARCH CONFIGURATION tc ALTER MAPPING FOR word WITH english_stem | ok
+ALTER TEXT SEARCH CONFIGURATION tc SET SCHEMA information_schema | ALTER TEXT SEARCH CONFIGURATION tc ALTER MAPPING FOR word WITH english_stem | waits, ERR XX000 tuple concurrently updated
+ALTER TEXT SEARCH CONFIGURATION tc ADD MAPPING FOR tag WITH simple | ALTER TEXT SEARCH CONFIGURATION tc ADD MAPPING FOR tag WITH english_stem | waits, ERR 23505 duplicate key value violates unique constraint "pg_ts_config_map_index"
+ALTER TEXT SEARCH CONFIGURATION tc ADD MAPPING FOR tag WITH simple | ALTER TEXT SEARCH CONFIGURATION tc ADD MAPPING FOR entity WITH simple | waits, ERR XX000 tuple concurrently deleted

@@ -181,8 +181,16 @@ impl Ddl<'_, '_> {
 
     pub(super) fn alter_domain(&mut self, s: &pb::AlterDomainStmt) -> Result<String> {
         const TAG: &str = "ALTER DOMAIN";
-        let d = self.domain_named(&s.type_name)?;
+        let mut d = self.domain_named(&s.type_name)?;
         self.require_type_owner(d.oid)?;
+        // (A new constraint refers to the domain, which is locked against its DROP.)
+        if s.subtype == "C" || s.subtype == "O" && !d.not_null {
+            self.lock_object(super::TYPE_CLASS, d.oid, crate::txn::locks::LockMode::AccessShare)?;
+            if self.moved_on() {
+                self.refresh_catalog()?;
+                d = (self.cat.domains.get(&d.oid).cloned()).ok_or_else(|| Error::new(code::UNDEFINED_OBJECT, "referenced type was concurrently dropped"))?;
+            }
+        }
         let mut nd = (*d).clone();
         let missing = |name: &str| {
             Error::new(

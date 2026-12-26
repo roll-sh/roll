@@ -6,6 +6,7 @@ mod am_measure;
 mod composite;
 mod inherit;
 mod objects;
+mod objlock;
 mod partition;
 mod privs;
 pub(crate) use objects::EXTENSIONS;
@@ -59,6 +60,7 @@ pub(crate) use stored::mentions;
 pub(crate) use table::rowid_sequence;
 
 use crate::catalog::{Catalog, Relation, Table};
+use crate::catalog::rows::made_or_changed;
 use crate::error::{Error, Result, code};
 use crate::exec::scan::decode_table_row;
 use crate::exec::{ExecCtx, Row};
@@ -75,6 +77,7 @@ const NAMESPACE_CLASS: u32 = 2615;
 const TYPE_CLASS: u32 = 1247;
 const PROC_CLASS: u32 = 1255;
 const FDW_CLASS: u32 = 2328;
+const SERVER_CLASS: u32 = 1417;
 pub(crate) const ROLE_CLASS: u32 = 1260;
 /// pg_auth_members (role memberships, shared).
 pub(super) const AUTH_MEMBERS_CLASS: u32 = 1261;
@@ -555,6 +558,8 @@ impl<'c, 'a> Ddl<'c, 'a> {
             }
             self.temp_schema()?;
         }
+        self.lock_named(node)?;
+        self.lock_composites(node)?;
         Ok(match node {
             N::CreateStmt(s) => {
                 let rv = s.relation.as_ref().unwrap();
@@ -833,7 +838,9 @@ impl<'c, 'a> Ddl<'c, 'a> {
 
     /// Store the edited catalog in the transaction.
     fn save(&mut self) -> Result<()> {
+        self.lock_rows()?;
         self.reserve_names()?;
+        self.reserve_keys()?;
         // (Before the references are locked: a new object gets rights by default privileges here, and those of
         // one that is gone go.)
         self.prepare_save()?;
@@ -858,14 +865,19 @@ impl<'c, 'a> Ddl<'c, 'a> {
         Ok(())
     }
 
+    /// The database whose objects of `class` are locked as its own (0: the cluster's).
+    fn object_database(&self, class: u32) -> u32 {
+        if matches!(class, ROLE_CLASS | AUTH_MEMBERS_CLASS | 1262 | 1213 | 6100 | 6243) { 0 } else { self.ctx.sess.db.oid }
+    }
+
     /// Lock database object (`class`, `oid`) in `mode` (LockDatabaseObject; a role's
     /// is a shared object's, LockSharedObject) until the transaction ends.
     pub(super) fn lock_object(&self, class: u32, oid: u32, mode: crate::txn::locks::LockMode) -> Result<()> {
-        if matches!(class, ROLE_CLASS | AUTH_MEMBERS_CLASS | 1262 | 1213 | 6100) {
-            let key = crate::txn::locks::object_key(0, class, oid, 0);
+        let db = self.object_database(class);
+        let key = crate::txn::locks::object_key(db, class, oid, 0);
+        if db == 0 {
             return self.ctx.sess.cluster.lock_shared(&mut self.ctx.txn.borrow_mut(), &key, mode);
         }
-        let key = crate::txn::locks::object_key(self.ctx.sess.db.oid, class, oid, 0);
         self.ctx
             .txn
             .borrow_mut()
@@ -930,9 +942,20 @@ impl<'c, 'a> Ddl<'c, 'a> {
                 rel(&mut names, i.oid, t.schema, &i.name, false);
             }
         }
+        // (Types that are no relation.)
+        macro_rules! types {
+            ($($map:ident),*) => {$(
+                for (oid, was, t) in made_or_changed(&before.$map, &self.cat.$map) {
+                    if was.is_none_or(|b| b.name != t.name || b.schema != t.schema) {
+                        names.push((TYPNAME, t.schema, t.name.clone(), oid));
+                    }
+                }
+            )*};
+        }
+        types!(enums, domains, ranges);
         // (A composite type is a relation of its own.)
-        for (oid, c) in &self.cat.composites {
-            if before.composites.get(oid).is_none_or(|b| !Arc::ptr_eq(b, c) && (b.name != c.name || b.schema != c.schema)) {
+        for (_, was, c) in made_or_changed(&before.composites, &self.cat.composites) {
+            if was.is_none_or(|b| b.name != c.name || b.schema != c.schema) {
                 rel(&mut names, c.oid, c.schema, &c.name, true);
             }
         }
@@ -962,7 +985,8 @@ impl<'c, 'a> Ddl<'c, 'a> {
                     // had waited for a lock: still there under it here.)
                     let beside = || *mine != oid && self.cat.relation_place(oid) == Some((*ns, name.as_str()));
                     (!known(oid) || beside()) && (*index == RELNAME || rowtype)
-                }) || now.composites.values().any(|c| c.schema == *ns && c.name == *name && c.oid != *mine && !known(c.oid)),
+                }) || now.composites.values().any(|c| c.schema == *ns && c.name == *name && c.oid != *mine && !known(c.oid))
+                    || *index == TYPNAME && now.type_by_name(Some(*ns), name, &[]).is_some_and(|t| t != *mine && !known(t) && now.user_type_name(t).is_some()),
             };
             if taken {
                 let (index_name, detail) = match *index {
@@ -980,6 +1004,31 @@ impl<'c, 'a> Ddl<'c, 'a> {
         Ok(())
     }
 
+    /// What the aggregates, operators, casts, conversions, operator classes and families, languages, transforms, foreign data
+    /// wrappers and event triggers that this command made or changed refer to, and what is new in it: by pg_depend's rows, now and
+    /// before. (All of those kinds are derived for it: only where the command changed one.)
+    fn references_of_made(&self, before: &Arc<Catalog>) -> Vec<(u32, u32)> {
+        use crate::catalog::depend::{Scope, depends_in};
+        let mut scope = Scope::default();
+        for (oid, _, f) in before.functions.changes(&self.cat.functions) {
+            if f.is_some_and(|f| f.agg.is_some()) {
+                scope.functions.insert(oid);
+            }
+        }
+        macro_rules! same {
+            ($($map:ident),*) => { $(made_or_changed(&before.$map, &self.cat.$map).is_empty())&&* };
+        }
+        if scope.functions.is_empty()
+            && same!(operators, casts, conversions, opclasses, opfamilies, languages, transforms, fdws, event_triggers)
+        {
+            return Vec::new();
+        }
+        let of = |cat: &Arc<Catalog>| depends_in(self.ctx, cat, &scope).into_iter().map(|d| (d.obj, d.refobj)).collect::<Vec<_>>();
+        let was: std::collections::HashSet<_> = of(before).into_iter().collect();
+        let now = of(&Arc::new(self.cat.clone())).into_iter().filter(|r| !was.contains(r));
+        now.map(|(_, (class, oid, _))| (class, oid)).collect()
+    }
+
     /// recordDependencyOn's LockNotPinnedObject (and shdepend's for roles): what the
     /// objects this command created or changed refer to is locked (AccessShareLock), so a
     /// concurrent DROP of it waits, and checked to be there still once that lock is held.
@@ -993,6 +1042,11 @@ impl<'c, 'a> Ddl<'c, 'a> {
             }
         };
         let ty = |t: &crate::types::DataType| crate::catalog::system::type_oid(&self.cat, t);
+        // The schemas of relations made or moved.
+        let mut relations: Vec<u32> = Vec::new();
+        relations.extend(before.tables.changes(&self.cat.tables).into_iter().filter_map(|(_, w, t)| t.filter(|t| w.is_none_or(|w| w.schema != t.schema))).map(|t| t.schema));
+        relations.extend(before.views.changes(&self.cat.views).into_iter().filter_map(|(_, w, t)| t.filter(|t| w.is_none_or(|w| w.schema != t.schema))).map(|t| t.schema));
+        relations.extend(before.sequences.changes(&self.cat.sequences).into_iter().filter_map(|(_, w, t)| t.filter(|t| w.is_none_or(|w| w.schema != t.schema))).map(|t| t.schema));
         // (Only what this command changed: the maps' differences, not every object.)
         for (_, _, f) in before.functions.changes(&self.cat.functions) {
             let Some(f) = f else { continue };
@@ -1009,22 +1063,15 @@ impl<'c, 'a> Ddl<'c, 'a> {
                 }
             }
         }
-        for (oid, d) in self.cat.domains.iter() {
-            if before.domains.get(oid).is_some_and(|b| Arc::ptr_eq(b, d)) {
-                continue;
-            }
+        for (_, _, d) in made_or_changed(&before.domains, &self.cat.domains) {
             add(NAMESPACE_CLASS, d.schema);
             add(TYPE_CLASS, d.parent.or(d.base_domain).unwrap_or_else(|| ty(&d.base)));
         }
-        for (oid, c) in self.cat.composites.iter() {
-            let was = before.composites.get(oid);
-            if was.is_some_and(|b| Arc::ptr_eq(b, c)) {
-                continue;
-            }
+        for (oid, was, c) in made_or_changed(&before.composites, &self.cat.composites) {
             if was.is_none() {
                 add(NAMESPACE_CLASS, c.schema);
             }
-            let domains = |c: &Catalog, f: &str| c.composite_domains.get(oid).and_then(|d| d.get(f).copied());
+            let domains = |c: &Catalog, f: &str| c.composite_domains.get(&oid).and_then(|d| d.get(f).copied());
             for (f, t) in &c.fields {
                 let d = domains(&self.cat, f);
                 if !was.is_some_and(|w| w.fields.iter().any(|(n, x)| n == f && x == t) && domains(&before, f) == d) {
@@ -1059,8 +1106,11 @@ impl<'c, 'a> Ddl<'c, 'a> {
         }
         for (_, was, t) in before.tables.changes(&self.cat.tables) {
             let Some(t) = t.filter(|t| !t.temporary) else { continue };
-            if was.is_none() {
+            if was.is_none_or(|w| w.schema != t.schema) {
                 add(NAMESPACE_CLASS, t.schema);
+            }
+            if let Some(f) = t.foreign.as_ref().filter(|f| was.and_then(|w| w.foreign.as_ref()).is_none_or(|w| w.server != f.server)) {
+                add(SERVER_CLASS, f.server);
             }
             // (The columns it made, or gave another type.)
             for (i, c) in t.columns.iter().enumerate().filter(|(_, c)| !c.dropped) {
@@ -1068,6 +1118,37 @@ impl<'c, 'a> Ddl<'c, 'a> {
                     add(TYPE_CLASS, c.domain.unwrap_or_else(|| ty(&c.ty)));
                 }
             }
+        }
+        for (_, was, v) in before.views.changes(&self.cat.views) {
+            if let Some(v) = v.filter(|v| was.is_none_or(|w| w.schema != v.schema)) {
+                add(NAMESPACE_CLASS, v.schema);
+            }
+        }
+        for (_, was, s) in before.sequences.changes(&self.cat.sequences) {
+            if let Some(s) = s.filter(|s| was.is_none_or(|w| w.schema != s.schema)) {
+                add(NAMESPACE_CLASS, s.schema);
+            }
+        }
+        for (_, was, e) in made_or_changed(&before.enums, &self.cat.enums) {
+            if was.is_none_or(|b| b.schema != e.schema) {
+                add(NAMESPACE_CLASS, e.schema);
+            }
+        }
+        for d in crate::catalog::rows::added(&before.default_acls, &self.cat.default_acls, |d| d.oid).into_iter().filter(|d| d.schema != 0) {
+            add(NAMESPACE_CLASS, d.schema);
+        }
+        for (_, was, m) in made_or_changed(&before.user_mappings, &self.cat.user_mappings) {
+            if was.is_none() {
+                add(SERVER_CLASS, m.server);
+            }
+        }
+        for (_, was, t) in made_or_changed(&before.triggers, &self.cat.triggers) {
+            if was.is_none_or(|b| b.function != t.function) {
+                add(PROC_CLASS, t.function);
+            }
+        }
+        for (class, oid) in self.references_of_made(&before) {
+            add(class, oid);
         }
         for (oid, sv) in self.cat.servers.iter() {
             if before.servers.get(oid).is_some_and(|b| Arc::ptr_eq(b, sv)) {
@@ -1118,8 +1199,9 @@ impl<'c, 'a> Ddl<'c, 'a> {
                 TYPE_CLASS => type_behind(c, oid).is_some(),
                 PROC_CLASS => c.functions.contains_key(&oid),
                 FDW_CLASS => c.fdws.contains_key(&oid),
+                SERVER_CLASS => c.servers.contains_key(&oid),
                 crate::catalog::depend::REL => c.relation_place(oid).is_some(),
-                _ => true,
+                _ => crate::catalog::rows::there(c, (class, oid)),
             };
             if class == ROLE_CLASS {
                 self.check_role(&before, oid)?;
@@ -1128,6 +1210,10 @@ impl<'c, 'a> Ddl<'c, 'a> {
             // (Dropped by another transaction since this command read it, before or while its lock was
             // waited for. One this command makes isn't in `synced` yet.)
             if !exists(&now) && exists(&self.synced) {
+                // (RangeVarGetAndCheckCreationNamespace looks a relation's schema up again, by its name.)
+                if let Some(s) = self.synced.schemas.get(&oid).filter(|_| class == NAMESPACE_CLASS && relations.contains(&oid)) {
+                    return Err(Error::new(code::INVALID_SCHEMA_NAME, format!("schema \"{}\" does not exist", s.name)));
+                }
                 return Err(Error::new(
                     code::UNDEFINED_OBJECT,
                     format!(
@@ -1137,7 +1223,16 @@ impl<'c, 'a> Ddl<'c, 'a> {
                             TYPE_CLASS => "type",
                             PROC_CLASS => "function",
                             crate::catalog::depend::REL => "relation",
-                            _ => "foreign-data wrapper",
+                            SERVER_CLASS => "foreign server",
+                            FDW_CLASS => "foreign-data wrapper",
+                            crate::catalog::depend::OPERATOR => "operator",
+                            crate::catalog::depend::OPFAMILY => "operator family",
+                            crate::catalog::depend::OPCLASS => "operator class",
+                            crate::catalog::depend::LANGUAGE => "language",
+                            crate::catalog::depend::COLLATION => "collation",
+                            crate::catalog::depend::TSDICT => "text search dictionary",
+                            crate::catalog::depend::TSCONFIG => "text search configuration",
+                            _ => "object",
                         }
                     ),
                 ));
@@ -1899,7 +1994,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
     /// Whether committed object `oid` (a schema, a relation or a composite type) isn't news to
     /// this command: it was there as the command read the catalog, or this transaction dropped
     /// it (it's in the catalog the transaction's was made from, and no longer in its own).
-    fn knew(&self, oid: u32) -> bool {
+    pub(super) fn knew(&self, oid: u32) -> bool {
         let has = |c: &Catalog| {
             c.schemas.contains_key(&oid)
                 || c.tables.contains_key(&oid)
@@ -1907,6 +2002,11 @@ impl<'c, 'a> Ddl<'c, 'a> {
                 || c.sequences.contains_key(&oid)
                 || c.indexes.contains_key(&oid)
                 || c.composites.contains_key(&oid)
+                || c.enums.contains_key(&oid)
+                || c.domains.contains_key(&oid)
+                || c.ranges.contains_key(&oid)
+                || c.base_types.contains_key(&oid)
+                || c.functions.contains_key(&oid)
         };
         let txn = self.ctx.txn.borrow();
         has(&self.synced)
