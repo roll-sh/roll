@@ -210,7 +210,11 @@ fn a_row_an_index_function_fails_for_stops_no_other_write() {
     ]);
     let e = open(&from);
     let mut s = connect(&e, 2);
-    s.query("INSERT INTO r VALUES (301, 301, 1); UPDATE r SET a = -1 WHERE id = 5; UPDATE r SET n = 0 WHERE id = 13; DELETE FROM r WHERE id = 6").unwrap();
+    // (Each its own transaction: the page of row 13 has room for its new version once row 5's old one is pruned. In one, that
+    // version goes to another page, its key is computed, and 18.6 raises too.)
+    for q in ["INSERT INTO r VALUES (301, 301, 1)", "UPDATE r SET a = -1 WHERE id = 5", "UPDATE r SET n = 0 WHERE id = 13", "DELETE FROM r WHERE id = 6"] {
+        s.query(q).unwrap_or_else(|e| panic!("{q}: {e:?}"));
+    }
     s.query("VACUUM r").unwrap();
     assert_eq!(s.query("INSERT INTO r VALUES (302, 7, 1)").unwrap_err().code, "23505");
     assert_eq!(s.query("INSERT INTO r VALUES (302, 13, 1)").unwrap_err().code, "P0001");
