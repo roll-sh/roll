@@ -794,7 +794,11 @@ impl Policy {
                     let op = Op::parse(base).ok_or_else(|| malformed(format!("Invalid Condition type : {op_name}")))?;
                     let block = block.as_object().filter(|b| !b.is_empty()).ok_or_else(|| malformed(format!("Invalid Condition block for {op_name}")))?;
                     for (key, vals) in block {
-                        let values = condition_values(vals)?;
+                        let mut values = condition_values(vals)?;
+                        // AWS's own examples write `REST-query-string`.
+                        if key.eq_ignore_ascii_case("s3:authType") {
+                            values.iter_mut().filter(|v| !v.contains("${")).for_each(|v| v.make_ascii_uppercase());
+                        }
                         if op == Op::IpAddress || op == Op::NotIpAddress {
                             for v in &values {
                                 if v.parse::<ipnet::IpNet>().is_err() && v.parse::<IpAddr>().is_err() {
@@ -812,6 +816,26 @@ impl Policy {
             statements.push(Statement { effect, principal, not_principal, action, not_action, resource, not_resource, conditions, vars });
         }
         Ok(Self { statements })
+    }
+
+    /// Whether roll can decide everything the policy asks, checked as one is saved: a condition on
+    /// something roll never knows would be false (or true) for every request, and nobody would see.
+    /// A stored policy is read as it is.
+    pub(crate) fn decidable(&self) -> Result<(), S3Error> {
+        for s in &self.statements {
+            // Only for AWS's services, which never ask roll for anything.
+            if matches!(&s.principal, Some(Principals::Some { aws, canonical, federated, app }) if [aws, canonical, federated, app].iter().all(|p| p.is_empty())) {
+                continue;
+            }
+            for c in &s.conditions {
+                c.decidable()?;
+            }
+            let texts = s.resource.iter().chain(&s.not_resource).flatten().chain(s.conditions.iter().flat_map(|c| &c.values));
+            if let Some(k) = texts.filter(|_| s.vars).flat_map(|t| variables(t)).find(|k| !known(&k.to_ascii_lowercase())) {
+                return Err(unknown(&k));
+            }
+        }
+        Ok(())
     }
 
     /// The policy's say on `who` doing `action` on `resource` (an ARN).
@@ -921,7 +945,98 @@ impl Policy {
     }
 }
 
+fn unknown(key: &str) -> S3Error {
+    malformed(format!("Policy has an invalid condition key: roll can't check {key}, so the policy wouldn't do what it says. Leave that condition out, or use one of the keys in roll's S3 compatibility page."))
+}
+
+/// The condition keys (lowercase) a request here has, or rightly doesn't have, as on AWS: what a
+/// policy can ask. The values are `access.rs`'s (`Cond`), `identity.rs`'s and the access points'.
+fn known(key: &str) -> bool {
+    const KEYS: &[&str] = &[
+        "aws:currenttime",
+        "aws:epochtime",
+        "aws:federatedprovider",
+        "aws:multifactorauthage",
+        "aws:multifactorauthpresent",
+        "aws:principalaccount",
+        "aws:principalarn",
+        "aws:principalisawsservice",
+        "aws:principaltype",
+        "aws:referer",
+        "aws:resourceaccount",
+        "aws:securetransport",
+        "aws:sourceidentity",
+        "aws:sourceip",
+        "aws:tokenissuetime",
+        "aws:useragent",
+        "aws:userid",
+        "aws:username",
+        "roll:objectowner",
+        "s3:accesspointnetworkorigin",
+        "s3:authtype",
+        "s3:dataaccesspointaccount",
+        "s3:dataaccesspointarn",
+        "s3:delimiter",
+        "s3:max-keys",
+        "s3:prefix",
+        "s3:requestobjecttagkeys",
+        "s3:resourceaccount",
+        "s3:signatureage",
+        "s3:signatureversion",
+        "s3:versionid",
+        "s3express:sessionmode",
+        "saml:aud",
+        "saml:iss",
+        "saml:namequalifier",
+        "saml:sub",
+        "saml:sub_type",
+        // Never there, as on AWS for a request that comes from no VPC, no AWS service and no
+        // organization.
+        "aws:calledvia",
+        "aws:calledviafirst",
+        "aws:calledvialast",
+        "aws:principalorgid",
+        "aws:principalorgpaths",
+        "aws:principalservicename",
+        "aws:principalservicenameslist",
+        "aws:resourceorgid",
+        "aws:resourceorgpaths",
+        "aws:sourceaccount",
+        "aws:sourcearn",
+        "aws:sourceorgid",
+        "aws:sourceorgpaths",
+        "aws:sourceowner",
+        "aws:sourcevpc",
+        "aws:sourcevpce",
+        "aws:vpcsourceip",
+    ];
+    const NAMED: [&str; 5] = ["aws:principaltag/", "jwt:", "s3:existingobjecttag/", "s3:requestobjecttag/", "s3:x-amz-"];
+    KEYS.contains(&key)
+        || NAMED.iter().any(|p| key.strip_prefix(p).is_some_and(|name| !name.is_empty()))
+        // A web identity's: `<provider>:sub`, the provider a host.
+        || key.rsplit_once(':').is_some_and(|(provider, claim)| matches!(claim, "sub" | "aud") && provider.contains(['.', ':']))
+}
+
 impl Condition {
+    /// See [`Policy::decidable`].
+    fn decidable(&self) -> Result<(), S3Error> {
+        use Op::*;
+        if !known(&self.key) {
+            return Err(unknown(&self.name));
+        }
+        let fixed = crate::auth::Signature::values_of(&self.key);
+        for v in self.values.iter().filter(|v| self.op != Null && !(self.vars && v.contains("${"))) {
+            let why = match (self.op, fixed) {
+                (_, Some(can)) if !can.iter().any(|have| self.op.test(have, v)) => format!("it can only be {}", can.join(" or ")),
+                (NumericEquals | NumericNotEquals | NumericLessThan | NumericLessThanEquals | NumericGreaterThan | NumericGreaterThanEquals, _) if v.trim().parse::<f64>().is_err() => "it must be a number".into(),
+                (DateEquals | DateNotEquals | DateLessThan | DateLessThanEquals | DateGreaterThan | DateGreaterThanEquals, _) if parse_date(v).is_none() => "it must be a date like 2026-01-31T00:00:00Z".into(),
+                _ => continue,
+            };
+            return Err(malformed(format!("Policy has an invalid condition value: {} can't be compared with {v:?}, {why}.", self.name)));
+        }
+        Ok(())
+    }
+
     /// Whether the condition limits a statement to fixed principals or networks.
     fn restricts(&self) -> bool {
         const FIXED: [&str; 11] = [

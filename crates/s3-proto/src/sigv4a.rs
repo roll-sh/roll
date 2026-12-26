@@ -187,7 +187,9 @@ pub fn authenticate(req: &Request, now: i64, lookup: impl FnOnce(&str) -> Option
     let ak = s.signed.credential.access_key.clone();
     let secret = lookup(&ak).ok_or_else(|| S3Error::new(Code::InvalidAccessKeyId).with("AWSAccessKeyId", ak.clone()))?;
     sigv4::check_time(&s.signed, now)?;
-    verify(req, &s, &key(&ak, &secret)).map(Some)
+    let v = verify(req, &s, &key(&ak, &secret))?;
+    sigv4::check_amz_headers_signed(req, &s.signed)?;
+    Ok(Some(v))
 }
 
 fn chunk_sts(amz_date: &str, scope: &str, previous: &str, chunk_sha256_hex: &str) -> String {

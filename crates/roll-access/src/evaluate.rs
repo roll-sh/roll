@@ -2008,7 +2008,10 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
             let mut message = match (keys_only(&scope, &target, &needs, own_outcome, lent.is_some() || asked_env.is_some(), &ctx.route), reads) {
                 (Some(m), _) => m,
                 (None, Some(r)) => format!("this token can't {action} {what}, but it may read there: send it read-only ({})", r.how),
-                (None, None) => format!("this token can't {action} {what}"),
+                (None, None) => match catalog::credential(row).and_then(|c| too_strong(&c, &scope, &target, &needs)) {
+                    Some(why) => format!("this token can't {action} {what}: {why}"),
+                    None => format!("this token can't {action} {what}"),
+                },
             };
             // A rule would have allowed it within the operator's constraints: which, and how the
             // arguments missed them (never their values).
@@ -2847,6 +2850,30 @@ fn weakest(needs: &[Action], scope: &Scope, target: &Target) -> (Outcome, Action
         }
     }
     out.unwrap_or((Outcome::Deny, Action::Read, None))
+}
+
+/// Why `scope` can't have the credential `c`, which needs `needs`: every action it takes, the ones
+/// missing, and whether one that only reads is there without them. `None`: `scope` lacks none.
+fn too_strong(c: &catalog::Credential, scope: &Scope, target: &Target, needs: &[Action]) -> Option<String> {
+    let mut all = needs.to_vec();
+    all.sort();
+    all.dedup();
+    let missing: Vec<Action> = all.iter().copied().filter(|a| scope.decide(target, *a).0 == Outcome::Deny).collect();
+    if missing.is_empty() {
+        return None;
+    }
+    let reads = all == [Action::Reveal];
+    let what = c.reads.filter(|_| reads).map_or(c.what, |(only, _)| only);
+    let mut why = format!("{what} needs {}, and this token has no {}", actions_in_words(&all), actions_in_words(&missing));
+    if let Some((only, how)) = c.reads.filter(|_| !reads) {
+        let without = match missing.as_slice() {
+            m if m.contains(&Action::Reveal) => "needs reveal alone",
+            [_] => "works without it",
+            _ => "works without them",
+        };
+        why.push_str(&format!("; {only} {without} ({how})"));
+    }
+    Some(why)
 }
 
 /// `deploy and admin`, `deploy, delete and write`: several actions, in their order.

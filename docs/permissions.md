@@ -976,6 +976,12 @@ first, so they can't hide what runs, and anything that makes or changes credenti
   user may do, as the console is) or anything else. A new admin password (`POST …/password`) is
   `admin`. Both answer a credential, so search refuses them (403) to a grant that can't also
   reveal on the cluster (`capable: [reveal]`).
+- A storage access key (`POST /v1/storage/keys`) and a role's session
+  (`POST /v1/storage/roles/{name}/sessions`) are what they may do (`permission`): `reveal` for one
+  that only reads, and `write`, `delete` and `admin` too for any other, a session with no
+  `permission` of its own (it has the role's) among them. A refusal names all of them, the ones
+  the token lacks, and how to ask for one that only reads. The developer API's keys
+  (`GET /v1/storage/api`) are `admin` and `reveal`: its service key does everything in the account.
 - Agents' machine commands, by `policy::agent_may`'s tiers: diffs and file reads `read`; working
   threads `write`; publishing with `land` `deploy`; a shell, writing files, rolling back, raising a
   thread's runtime or interaction mode, answering an agent's approval, endpoints, the gateway,

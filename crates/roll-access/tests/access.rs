@@ -225,6 +225,9 @@ fn postgres() -> Router {
         .route("/v1/previews/{id}/connect", get(|ext: axum::http::Extensions| async move { axum::Json(seen(&ext)) }))
         .route("/v1/previews/{id}/shell/sessions", post(|ext: axum::http::Extensions| async move { axum::Json(seen(&ext)) }))
         .route("/v1/open", get(|ext: axum::http::Extensions| async move { axum::Json(seen(&ext)) }))
+        .route("/v1/storage/keys", post(|| async { axum::Json(json!({ "id": "RK1", "secret_access_key": "fresh" })) }))
+        .route("/v1/storage/roles/{name}/sessions", post(|| async { axum::Json(json!({ "session_token": "fresh" })) }))
+        .route("/v1/storage/api", get(|| async { axum::Json(json!({ "service_key": "service-1" })) }))
         // roll code's: a work item, and its comments (a person's or a bot's).
         .route("/v1/code/work/{id}", axum::routing::patch(|| async { axum::Json(json!({})) }))
         .route("/v1/code/work/{id}/comments", post(|| async { (StatusCode::CREATED, axum::Json(json!({}))) }))
@@ -3099,6 +3102,57 @@ async fn storage_settings_show_their_keys_only_with_reveal() {
     assert_eq!(out["service_key"], "service-1", "{out}");
     let (_, out) = d.call(&sees, Method::GET, worker, None).await;
     assert_eq!((&out["may"], &out["vars"]["ROLL_CDN_PRESIGN_SECRET"]), (&json!(["reveal"]), &json!("sign-1")), "{out}");
+}
+
+/// Storage's credentials take what they may do (docs/permissions.md): a key or a session that reads,
+/// `reveal`; any other, `write`, `delete` and `admin` too. The developer API's keys are `admin` and
+/// `reveal`: its service key does everything.
+#[tokio::test]
+async fn storage_credentials_need_what_they_may_do() {
+    let d = Daemon::new(50);
+    let token = async |actions: &[&str]| {
+        let actions: serde_json::Map<_, _> = actions.iter().map(|a| (a.to_string(), json!("allow"))).collect();
+        d.token(json!([{ "product": "storage", "resources": "*", "actions": actions }]), json!({})).await.0
+    };
+    let needs = |v: &Value| v["needs"]["action"].as_str().unwrap_or_default().to_string();
+    let reads = json!({ "name": "ci", "permission": "read" });
+    let others = [json!({ "name": "ci", "permission": "write" }), json!({ "name": "ci", "permission": "admin" }), json!({ "name": "ci", "permission": "owner" }), json!({ "name": "ci" })];
+    let all = token(&["read", "reveal", "write", "delete", "admin"]).await;
+    let blind = token(&["read", "write", "delete", "admin"]).await;
+    let opens = token(&["read", "reveal"]).await;
+    let lacking = [(&["read", "reveal", "write", "delete"][..], "admin"), (&["read", "reveal", "write", "admin"], "delete"), (&["read", "reveal", "delete", "admin"], "write")];
+    for path in ["/v1/storage/keys", "/v1/storage/roles/uploader/sessions"] {
+        for t in [&all, &opens] {
+            assert_eq!(d.call(t, Method::POST, path, Some(reads.clone())).await.0, StatusCode::OK, "{path}");
+        }
+        let (s, v) = d.call(&blind, Method::POST, path, Some(reads.clone())).await;
+        assert_eq!((s, needs(&v)), (StatusCode::FORBIDDEN, "reveal".into()), "{path}: {v}");
+        for body in &others {
+            let (s, v) = d.call(&all, Method::POST, path, Some(body.clone())).await;
+            assert_eq!(s, StatusCode::OK, "{path} {body}: {v}");
+            for t in [&opens, &blind] {
+                assert_eq!(d.call(t, Method::POST, path, Some(body.clone())).await.0, StatusCode::FORBIDDEN, "{path} {body}");
+            }
+            for (has, lacks) in lacking {
+                let (s, v) = d.call(&token(has).await, Method::POST, path, Some(body.clone())).await;
+                assert_eq!((s, needs(&v)), (StatusCode::FORBIDDEN, lacks.into()), "{path} {body}: {v}");
+            }
+        }
+        // The refusal says all it takes, what's missing, and that one that only reads is there.
+        for (t, missing, reads) in [(&opens, "write, delete and admin", "works without them"), (&token(lacking[0].0).await, "admin", "works without it"), (&blind, "reveal", "needs reveal alone")] {
+            let (_, v) = d.call(t, Method::POST, path, Some(others[0].clone())).await;
+            let says = v["error"].as_str().unwrap_or_default();
+            assert!(says.contains(&format!(" needs write, delete, reveal and admin, and this token has no {missing}; ")), "{path}: {v}");
+            assert!(says.contains(&format!(" that only reads {reads} (")) && says.contains("--permission read"), "{path}: {v}");
+        }
+    }
+    let api = "/v1/storage/api";
+    assert_eq!(d.call(&all, Method::GET, api, None).await.1["service_key"], "service-1");
+    for (t, lacks) in [(&opens, "admin"), (&blind, "reveal")] {
+        let (s, v) = d.call(t, Method::GET, api, None).await;
+        assert_eq!((s, needs(&v)), (StatusCode::FORBIDDEN, lacks.into()), "{v}");
+        assert!(v["error"].as_str().is_some_and(|e| e.ends_with(&format!("needs reveal and admin, and this token has no {lacks}"))), "{v}");
+    }
 }
 
 /// What the policy says about seeing a password holds however it's asked for (docs/permissions.md,

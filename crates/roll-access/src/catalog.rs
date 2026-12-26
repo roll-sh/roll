@@ -1799,6 +1799,43 @@ fn mints_credential(_: &Value) -> Vec<Action> {
     vec![Action::Reveal]
 }
 
+/// Storage credentials' action, by what they may do (`permission`: an access key's level, or what a
+/// role's session is narrowed to): `reveal` for ones that only read, `admin` for any other, a
+/// session at its role's own level too.
+fn storage_key_action(b: &Value) -> Action {
+    if b["permission"] == "read" { Action::Reveal } else { Action::Admin }
+}
+
+/// What they need beside it ([`Row::needs_too`]): `reveal`, since the answer is the one time
+/// they're shown, and all that ones that write do themselves.
+fn storage_key_also(b: &Value) -> Vec<Action> {
+    if b["permission"] == "read" { Vec::new() } else { vec![Action::Write, Action::Delete, Action::Reveal] }
+}
+
+/// A credential a call hands out that needs more than `reveal`, for its refusal ([`credential`]).
+pub(crate) struct Credential {
+    /// What the call does.
+    pub what: &'static str,
+    /// The same for one that only reads, and how it's asked for: the way on with a narrower grant.
+    pub reads: Option<(&'static str, &'static str)>,
+}
+
+/// The storage credential `row` hands out.
+pub(crate) fn credential(row: &Row) -> Option<Credential> {
+    Some(match (row.method, row.route) {
+        ("POST", "/v1/storage/keys") => Credential {
+            what: "making an access key that can change files",
+            reads: Some(("a key that only reads", "`roll storage keys create --permission read`, or `\"permission\": \"read\"` in the body")),
+        },
+        ("POST", "/v1/storage/roles/{name}/sessions") => Credential {
+            what: "a session that isn't limited to reading",
+            reads: Some(("a session that only reads", "`roll storage sessions create --permission read`, or `\"permission\": \"read\"` in the body, for a role that wasn't made through IAM")),
+        },
+        ("GET", "/v1/storage/api") => Credential { what: "seeing the developer API's keys, which can do everything in the account,", reads: None },
+        _ => return None,
+    })
+}
+
 fn apps_rotate_also(b: &Value) -> Vec<Action> {
     match b.get("environment").and_then(Value::as_str) {
         Some(e) if e != "production" => Vec::new(),
@@ -2508,14 +2545,14 @@ static ROWS: &[Row] = &[
     // bucket public to the flow guard.
     row("POST", "/v1/storage/buckets/{name}/rules", "storage", ADMIN, one(&["name"], "bucket")).publishes("bucket", preset_lets_others_read),
     row("GET", "/v1/storage/keys", "storage", R, Tgt::Product),
-    row("POST", "/v1/storage/keys", "storage", REVEAL, Tgt::Product),
+    row("POST", "/v1/storage/keys", "storage", Act::Body(storage_key_action), Tgt::Product).needs_too(storage_key_also),
     row("DELETE", "/v1/storage/keys/{id}", "storage", ADMIN, Tgt::Product),
     row("GET", "/v1/storage/roles", "storage", R, Tgt::Product),
     row("*", "/v1/storage/roles", "storage", ADMIN, Tgt::Product),
     row("GET", "/v1/storage/roles/{name}", "storage", R, Tgt::Product),
     row("*", "/v1/storage/roles/{name}", "storage", ADMIN, Tgt::Product),
     row("POST", "/v1/storage/roles/{name}/revoke", "storage", ADMIN, Tgt::Product),
-    row("POST", "/v1/storage/roles/{name}/sessions", "storage", REVEAL, Tgt::Product),
+    row("POST", "/v1/storage/roles/{name}/sessions", "storage", Act::Body(storage_key_action), Tgt::Product).needs_too(storage_key_also),
     row("POST", "/v1/storage/session-keys/rotate", "storage", ADMIN, Tgt::Product),
     row("GET", "/v1/storage/replication-targets", "storage", R, Tgt::Product),
     row("*", "/v1/storage/replication-targets", "storage", ADMIN, Tgt::Product),
@@ -2527,7 +2564,9 @@ static ROWS: &[Row] = &[
     // not reveal (`capable`).
     row("GET", "/v1/storage/cdn/worker", "storage", ADMIN, Tgt::Product).capable(&[Action::Reveal]).reveals(CDN_WORKER_SECRETS),
     row("POST", "/v1/storage/iam", "storage", Act::Body(crate::iam_actions::action), Tgt::Product).needs_too(crate::iam_actions::also),
-    row("GET", "/v1/storage/api", "storage", REVEAL, Tgt::Product),
+    // Its service key does everything in the account, past every bucket's rules: admin, with reveal
+    // for the answer.
+    row("GET", "/v1/storage/api", "storage", ADMIN, Tgt::Product).needs_too(mints_credential).capable(&[Action::Reveal]),
     // New keys stop the old ones at once, under every app holding them: admin, with reveal for the
     // answer (`capable`), as a new Redis password.
     row("POST", "/v1/storage/api/keys/rotate", "storage", ADMIN, Tgt::Product).capable(&[Action::Reveal]),

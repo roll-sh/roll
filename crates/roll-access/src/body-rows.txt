@@ -30,6 +30,10 @@ PATCH /v1/storage/buckets/site | {"file_size_limit": "20MB"} | admin
 POST /v1/storage/buckets/site/presign | {"key": "a.txt", "method": "GET"} | reveal, out
 POST /v1/storage/buckets/site/presign | {"key": "a.txt", "method": "PUT"} | reveal, and write
 POST /v1/storage/buckets/site/rules | {"preset": "public-read"} | admin, public
+POST /v1/storage/keys | {"name": "reader", "permission": "read"} | reveal
+POST /v1/storage/keys | {"name": "uploads", "permission": "write"} | admin, and write, and delete, and reveal
+POST /v1/storage/roles/uploader/sessions | {"permission": "read", "duration_s": 3600} | reveal
+POST /v1/storage/roles/uploader/sessions | {"duration_s": 3600} | admin, and write, and delete, and reveal
 POST /v1/storage/iam | {"Action": "ListUsers"} | read
 POST /v1/storage/iam | {"Action": "CreateUser", "UserName": "ana"} | admin
 POST /v1/storage/iam | {"Action": "CreateAccessKey", "UserName": "ana"} | admin, and reveal

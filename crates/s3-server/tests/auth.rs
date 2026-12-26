@@ -263,4 +263,187 @@ async fn sigv4a_streaming_and_presigned_raw() {
     assert_eq!(status_code(r).await, (403, "SignatureDoesNotMatch".into()), "signed for GET");
 }
 
+/// A signature covers every `x-amz-*` header of its request, whatever the scheme and wherever it
+/// is: a request with one it leaves out is refused, and nothing is written.
+#[tokio::test(flavor = "multi_thread")]
+async fn amz_headers_a_signature_leaves_out_are_refused() {
+    let t = start().await;
+    bucket(&t, "signed").await;
+    bucket(&t, "other").await;
+    t.client.put_object().bucket("other").key("doc.txt").body(ByteStream::from_static(b"theirs")).send().await.unwrap();
+    let http = reqwest::Client::new();
+    let (path, host, amz_date) = ("/signed/up.txt", format!("127.0.0.1:{}", t.port), s3_proto::time::amz_date(now_s()));
+    let url = format!("{}{path}", t.endpoint);
+    let mut headers = vec![("host", host.as_str()), ("x-amz-date", amz_date.as_str()), ("x-amz-content-sha256", sigv4::UNSIGNED_PAYLOAD)];
+    let v4 = sigv4::authorization("PUT", path, "", &headers, ACCESS, SECRET, REGION);
+    headers.push(("x-amz-region-set", "*"));
+    let v4a = sigv4a::authorization("PUT", path, "", &headers, ACCESS, SECRET);
+    let v4_link = sigv4::presign_url(&sigv4::Presign { method: "PUT", endpoint: &t.endpoint, path, query: &[], access_key: ACCESS, secret: SECRET, region: REGION, now: now_s(), expires_s: 300 });
+    let v4a_link = format!("{url}?{}", sigv4a::presign_query("PUT", &host, path, "*", ACCESS, SECRET, now_s(), 300));
+    let by_header = |auth: &str| http.put(&url).header("authorization", auth).header("x-amz-date", &amz_date).header("x-amz-content-sha256", sigv4::UNSIGNED_PAYLOAD);
+    let ways = [
+        ("a SigV4 link", http.put(&v4_link).header("x-amz-content-sha256", sigv4::UNSIGNED_PAYLOAD)),
+        ("a SigV4a link", http.put(&v4a_link)),
+        ("a SigV4 header", by_header(&v4)),
+        ("a SigV4a header", by_header(&v4a).header("x-amz-region-set", "*")),
+    ];
+    for (way, request) in &ways {
+        for (name, value) in [("x-amz-copy-source", "/other/doc.txt"), ("x-amz-meta-note", "added"), ("x-amz-tagging", "a=b")] {
+            let r = request.try_clone().unwrap().header(name, value).body("mine").send().await.unwrap();
+            let (status, body) = (r.status().as_u16(), r.text().await.unwrap());
+            assert_eq!((status, error_code(&body).as_str()), (403, "AccessDenied"), "{way}, {name}: {body}");
+            assert!(body.contains(&format!("<HeadersNotSigned>{name}</HeadersNotSigned>")), "{way}: {body}");
+        }
+        assert!(t.client.head_object().bucket("signed").key("up.txt").send().await.is_err(), "{way}: nothing was written");
+        // Other headers needn't be signed: a type, or what a proxy adds.
+        let r = request.try_clone().unwrap().header("content-type", "text/plain").header("x-amzn-trace-id", "Root=1").body("mine").send().await.unwrap();
+        assert_eq!(r.status(), 200, "{way}: {}", r.text().await.unwrap());
+        let got = t.client.get_object().bucket("signed").key("up.txt").send().await.unwrap();
+        assert_eq!(got.body.collect().await.unwrap().into_bytes().as_ref(), b"mine", "{way}");
+        t.client.delete_object().bucket("signed").key("up.txt").send().await.unwrap();
+    }
+    // SigV2 signs every `x-amz-*` header a request has, so one that's added breaks the signature.
+    let hosts = [("host", host.as_str())];
+    let q = sigv2::presign_query(&Request { method: "PUT", path, query: "", headers: &hosts }, ACCESS, SECRET, now_s() + 300, None);
+    let r = http.put(format!("{url}?{q}")).header("x-amz-copy-source", "/other/doc.txt").send().await.unwrap();
+    assert_eq!(status_code(r).await, (403, "SignatureDoesNotMatch".into()));
+    assert!(t.client.head_object().bucket("signed").key("up.txt").send().await.is_err(), "a SigV2 link: nothing was written");
+}
+
+/// A policy's `s3:x-amz-content-sha256` is the hash a body is checked against: the header of a
+/// request whose signature covers no hash counts for nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_policy_reads_only_a_payload_hash_that_is_checked() {
+    let t = start().await;
+    bucket(&t, "hashed").await;
+    let (path, hash) = ("/hashed/doc.txt", sha256_hex(b"agreed"));
+    let policy = serde_json::json!({"Version": "2012-10-17", "Statement": [
+        {"Effect": "Deny", "Principal": "*", "Action": "s3:PutObject", "Resource": "arn:aws:s3:::hashed/*", "Condition": {"StringNotEquals": {"s3:x-amz-content-sha256": hash}}}
+    ]});
+    t.client.put_bucket_policy().bucket("hashed").policy(policy.to_string()).send().await.unwrap();
+    let put = |body: &[u8]| Raw { body: body.to_vec(), ..Raw::new("PUT", path) };
+    assert_eq!(status_code(put(b"another").send(&t).await).await, (403, "AccessDenied".into()));
+    let r = put(b"agreed").send(&t).await;
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+
+    let link = sigv4::presign_url(&sigv4::Presign { method: "PUT", endpoint: &t.endpoint, path, query: &[], access_key: ACCESS, secret: SECRET, region: REGION, now: now_s(), expires_s: 300 });
+    let r = reqwest::Client::new().put(link).header("x-amz-content-sha256", &hash).body("another").send().await.unwrap();
+    assert_eq!(status_code(r).await, (403, "AccessDenied".into()), "a link");
+    let mut v2 = V2::new("PUT", path);
+    v2.headers.push(("x-amz-content-sha256", hash));
+    v2.body = b"another".to_vec();
+    assert_eq!(status_code(v2.send(&t, None).await).await, (403, "AccessDenied".into()), "SigV2");
+    let got = t.client.get_object().bucket("hashed").key("doc.txt").send().await.unwrap();
+    assert_eq!(got.body.collect().await.unwrap().into_bytes().as_ref(), b"agreed");
+}
+
+/// How [`upload`] signs.
+const WAYS: [&str; 6] = ["a SigV4 header", "a SigV2 header", "a SigV4 link", "a SigV2 link", "a SigV4 form", "a SigV2 form"];
+
+/// Upload `/ways/doc.txt` with a form of `fields` and a policy of `conditions` (its key and bucket added).
+async fn form(t: &TestServer, fields: &[(&str, &str)], conditions: &[serde_json::Value], sign: impl Fn(&str) -> (&'static str, String)) -> u16 {
+    let conditions: Vec<_> = [serde_json::json!({"bucket": "ways"}), serde_json::json!({"key": "doc.txt"})].iter().chain(conditions).cloned().collect();
+    let policy = b64(serde_json::json!({"expiration": "2099-01-01T00:00:00Z", "conditions": conditions}).to_string().as_bytes());
+    let (name, signature) = sign(&policy);
+    let mut b = String::new();
+    for (k, v) in [("key", "doc.txt"), ("policy", policy.as_str()), (name, signature.as_str())].iter().chain(fields) {
+        b.push_str(&format!("--xx\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n"));
+    }
+    b.push_str("--xx\r\nContent-Disposition: form-data; name=\"file\"; filename=\"doc.txt\"\r\n\r\nmine\r\n--xx--\r\n");
+    reqwest::Client::new().post(format!("{}/ways", t.endpoint)).header("content-type", "multipart/form-data; boundary=xx").body(b).send().await.unwrap().status().as_u16()
+}
+
+/// [`form`] signed with SigV4 for the day of `day` (Unix seconds), its `x-amz-date` of `date`. Not
+/// `exact`: its policy lets whoever has it send another one.
+async fn form_v4(t: &TestServer, day: i64, date: i64, exact: bool) -> u16 {
+    let (day, date) = (s3_proto::time::amz_date(day)[..8].to_string(), s3_proto::time::amz_date(date));
+    let credential = format!("{ACCESS}/{day}/{REGION}/s3/aws4_request");
+    let fields = [("x-amz-algorithm", sigv4::ALGORITHM), ("x-amz-credential", credential.as_str()), ("x-amz-date", date.as_str())];
+    let dated = if exact { serde_json::json!({"x-amz-date": date}) } else { serde_json::json!(["starts-with", "$x-amz-date", ""]) };
+    let conditions = [serde_json::json!({"x-amz-algorithm": sigv4::ALGORITHM}), serde_json::json!({"x-amz-credential": credential}), dated];
+    form(t, &fields, &conditions, |policy| ("x-amz-signature", sigv4::sign(&sigv4::signing_key(SECRET, &day, REGION, "s3"), policy))).await
+}
+
+/// Upload `/ways/doc.txt` signed `way`, a SigV4 link and form `age_s` seconds ago: the status.
+async fn upload(t: &TestServer, way: &str, age_s: i64) -> u16 {
+    let path = "/ways/doc.txt";
+    let link = |url: String| async move { reqwest::Client::new().put(url).body("mine").send().await.unwrap().status().as_u16() };
+    match way {
+        "a SigV4 header" => Raw { body: b"mine".to_vec(), ..Raw::new("PUT", path) }.send(t).await.status().as_u16(),
+        "a SigV2 header" => V2 { body: b"mine".to_vec(), ..V2::new("PUT", path) }.send(t, None).await.status().as_u16(),
+        "a SigV4 link" => link(sigv4::presign_url(&sigv4::Presign { method: "PUT", endpoint: &t.endpoint, path, query: &[], access_key: ACCESS, secret: SECRET, region: REGION, now: now_s() - age_s, expires_s: 86_400 })).await,
+        "a SigV2 link" => {
+            let host = format!("127.0.0.1:{}", t.port);
+            let q = sigv2::presign_query(&Request { method: "PUT", path, query: "", headers: &[("host", host.as_str())] }, ACCESS, SECRET, now_s() + 300, None);
+            link(format!("{}{path}?{q}", t.endpoint)).await
+        }
+        "a SigV4 form" => form_v4(t, now_s() - age_s, now_s() - age_s, true).await,
+        "a SigV2 form" => form(t, &[("AWSAccessKeyId", ACCESS)], &[], |policy| ("signature", sigv2::sign(SECRET, policy))).await,
+        way => panic!("{way}"),
+    }
+}
+
+/// The bucket's policy denies uploads on `condition`.
+async fn deny(t: &TestServer, condition: serde_json::Value) {
+    let policy = serde_json::json!({"Version": "2012-10-17", "Statement": [{"Effect": "Deny", "Principal": "*", "Action": "s3:PutObject", "Resource": "arn:aws:s3:::ways/*", "Condition": condition}]});
+    t.client.put_bucket_policy().bucket("ways").policy(policy.to_string()).send().await.unwrap();
+}
+
+/// The ways of signing (`age_s` seconds ago) that a policy denying uploads on `condition` refuses.
+async fn refused(t: &TestServer, condition: serde_json::Value, age_s: i64) -> Vec<&'static str> {
+    deny(t, condition).await;
+    let mut out = Vec::new();
+    for way in WAYS {
+        match upload(t, way, age_s).await {
+            200 | 204 => {}
+            403 => out.push(way),
+            s => panic!("{way}: {s}"),
+        }
+    }
+    out
+}
+
+/// `s3:authType` says whether a request is signed in its headers, its query or a form.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_policy_reads_where_a_request_is_signed() {
+    let t = start().await;
+    bucket(&t, "ways").await;
+    let (links, forms) = (["a SigV4 link", "a SigV2 link"], ["a SigV4 form", "a SigV2 form"]);
+    assert_eq!(refused(&t, serde_json::json!({"StringNotEquals": {"s3:authType": "REST-HEADER"}}), 0).await, [links, forms].concat());
+    // As AWS's own example writes it.
+    assert_eq!(refused(&t, serde_json::json!({"StringEquals": {"s3:authType": "REST-query-string"}}), 0).await, links);
+    assert_eq!(refused(&t, serde_json::json!({"StringEquals": {"s3:authType": "POST"}}), 0).await, forms);
+}
+
+/// `s3:signatureversion` is `AWS` for SigV2, however the request is signed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_policy_reads_which_signature_version_a_request_has() {
+    let t = start().await;
+    bucket(&t, "ways").await;
+    let v2 = ["a SigV2 header", "a SigV2 link", "a SigV2 form"];
+    assert_eq!(refused(&t, serde_json::json!({"StringEquals": {"s3:signatureversion": "AWS"}}), 0).await, v2);
+    assert_eq!(refused(&t, serde_json::json!({"StringNotEquals": {"s3:signatureversion": "AWS4-HMAC-SHA256"}}), 0).await, v2);
+}
+
+/// `s3:signatureAge` is how long ago (in milliseconds) a link or a form was signed; 0 for SigV2.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_policy_reads_how_old_a_signature_is() {
+    let t = start().await;
+    bucket(&t, "ways").await;
+    let ten_minutes = serde_json::json!({"NumericGreaterThan": {"s3:signatureAge": "600000"}});
+    assert_eq!(refused(&t, ten_minutes.clone(), 0).await, Vec::<&str>::new());
+    assert_eq!(refused(&t, ten_minutes, 1200).await, ["a SigV4 link", "a SigV4 form"]);
+    // A form's date counts as far as its signature fixes it: not one of another day than the
+    // credential's, one ahead of the clock, or one that whoever has the form may write.
+    let (now, day) = (now_s(), 86_400);
+    assert_eq!(form_v4(&t, now, now, true).await, 204);
+    assert_eq!(form_v4(&t, now - 2 * day, now, true).await, 403);
+    assert_eq!(form_v4(&t, now + 2 * day, now + 2 * day, true).await, 403);
+    // Ten minutes more than since the end of yesterday, and less than since its start.
+    let end_of_yesterday = now - now % day - 1;
+    deny(&t, serde_json::json!({"NumericGreaterThan": {"s3:signatureAge": ((now - end_of_yesterday + 600) * 1000).to_string()}})).await;
+    assert_eq!(form_v4(&t, end_of_yesterday, end_of_yesterday, true).await, 204);
+    assert_eq!(form_v4(&t, end_of_yesterday, end_of_yesterday, false).await, 403);
+}
+
 use s3_proto::checksum::{b64, md5};
