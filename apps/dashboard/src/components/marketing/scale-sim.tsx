@@ -1,6 +1,6 @@
-import { useReducedMotion } from "@roll/brand";
+import { tiled, useDrawing, useReducedMotion } from "@roll/brand";
 import { Zap } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { inksOf, onSchemeChange, rgba, useInView } from "./in-view";
 import { Halftone, NOTE } from "./scene";
 
@@ -90,7 +90,7 @@ export function ScaleSim({ className }: { className?: string }) {
     for (let i = 0; i < count; i++) s.pending.push(s.t + (over * i) / count + Math.random() * 0.05);
   };
 
-  useEffect(() => {
+  useDrawing((guard) => {
     const canvas = ref.current;
     const ctx = canvas?.getContext("2d");
     if (!canvas || !ctx) return;
@@ -105,9 +105,9 @@ export function ScaleSim({ className }: { className?: string }) {
       t.scale(dpr, dpr);
       t.fillStyle = rgba(inks.ink, 0.95);
       for (const [x, y] of [[0, 0], [3, 3], [3, 0]]) t.fillRect(x, y, 1.7, 1.7);
-      const p = ctx.createPattern(tile, "repeat")!;
-      p.setTransform(new DOMMatrix().scale(1 / dpr));
-      return p;
+      const p = tiled(ctx, tile);
+      p?.setTransform(new DOMMatrix().scale(1 / dpr));
+      return p ?? rgba(inks.ink, 0.3);
     };
     let tone = halftone();
     let w = 0;
@@ -176,7 +176,7 @@ export function ScaleSim({ className }: { className?: string }) {
       if (s.instances === 0) s.idle += dt;
     };
 
-    const draw = () => {
+    const draw = guard(() => {
       const { ink, accent } = inks;
       ctx.clearRect(0, 0, w, h);
       const narrow = w < 520;
@@ -299,7 +299,7 @@ export function ScaleSim({ className }: { className?: string }) {
       ctx.fillText(`−${WINDOW} s`, left, h - 10);
       ctx.textAlign = "right";
       ctx.fillText("now", right, h - 10);
-    };
+    });
 
     const publish = (now: number) => {
       if (now - shownAt < 100) return;

@@ -215,7 +215,8 @@ go side by side now:
     message, the first stack lines, whether it was a replaced build) on stderr. On the fleet that
     is the `NodeLogs` group, stream `dashboard/…`, beside the server's own logs. Chosen over a rolld
     route: no new permission row, no store, no other thread, and the dashboard is what broke.
-    The endpoint is open, so it takes same-origin requests only, 4 KiB at most, a fixed set of
+    The endpoint is open, so it takes requests from its own host only (the scheme says nothing:
+    behind the load balancer the server sees http), 4 KiB at most, a fixed set of
     fields each cut to size, query strings dropped wherever they appear (a token in a URL never
     reaches a log), and 10 reports a minute per address with 300 for everyone. Nothing about who
     was signed in is sent.
@@ -223,6 +224,9 @@ go side by side now:
     `DashboardStaleErrors` on `NodeLogs`, with alarms over 20 in each of two 5-minute periods and
     over 5 stale ones in one, outside the deploy rollback alarms. They need the line to stay one
     JSON object, `event` exactly `dashboard_client_error`, `stale` a boolean.
+    A drawing never takes its page along: every canvas draws through `useDrawing` or `drawing`
+    (`packages/brand/src/drawing.ts`), so a throw stops that drawing and the page stays. It's
+    reported once as `"event":"dashboard_drawing_stopped"`, which those filters don't count.
   - A dashboard path that leads nowhere says "Nothing rolls here" in the frame too, with Home.
     Public pages keep their 404.
   - The deploy case: TanStack Router already reloads once when a route's code is missing, but its

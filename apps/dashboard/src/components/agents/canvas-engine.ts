@@ -12,7 +12,7 @@
  * inside `[data-scroll]` scroll that element instead.
  */
 
-import { resolveColor } from "@roll/brand";
+import { drawing, resolveColor, tiled } from "@roll/brand";
 import { clampZoom, linkCurve, zoomAt, type Point, type Rect, type Size, type View } from "@/lib/agents-layout";
 
 type RGB = [number, number, number];
@@ -295,7 +295,7 @@ export class CanvasEngine {
   }
 
   /** Re-read the theme's colours (call after a light/dark switch). */
-  refreshColors() {
+  refreshColors = drawing()(() => {
     // Opaque tokens (resolveColor drops alpha): --dot, --edge, --canvas; docs/code/agents-design.md.
     const c = this.container;
     this.ink = resolveColor(cssVar(c, "--dot", "#7e828b"));
@@ -307,7 +307,7 @@ export class CanvasEngine {
     const lum = (0.2126 * this.ground[0] + 0.7152 * this.ground[1] + 0.0722 * this.ground[2]) / 255;
     this.dotAlpha = lum > 0.5 ? 0.26 : 0.24;
     this.kick();
-  }
+  });
 
   get viewport(): Size {
     return { w: this.w, h: this.h };
@@ -742,7 +742,7 @@ export class CanvasEngine {
       t.beginPath();
       t.arc(size / 2, size / 2, (0.9 * size) / s, 0, Math.PI * 2);
       t.fill();
-      const pattern = ctx.createPattern(c, "repeat");
+      const pattern = tiled(ctx, c);
       if (!pattern) return false;
       this.dotTile = { key, pattern, size };
     }
@@ -776,7 +776,7 @@ export class CanvasEngine {
     return true;
   }
 
-  private draw(t: number, reduced: boolean) {
+  private draw = drawing()((t: number, reduced: boolean) => {
     const ctx = this.ctx;
     if (!ctx) return;
     const { x: vx, y: vy, k } = this.view;
@@ -999,7 +999,7 @@ export class CanvasEngine {
         ctx.fill();
       }
     }
-  }
+  });
 
   /** The cards' extent on screen, `margin` px bigger each way. */
   private contentBox(vx: number, vy: number, k: number, margin: number) {

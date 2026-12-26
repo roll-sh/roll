@@ -1,4 +1,4 @@
-import { useReducedMotion } from "@roll/brand";
+import { useDrawing, useReducedMotion } from "@roll/brand";
 import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
 import { productBySlug } from "@/lib/marketing";
 import { inksOf, onSchemeChange, rgba, useInView, type Rgb } from "./in-view";
@@ -179,7 +179,7 @@ export function BranchTimeline({ product, className }: { product?: string; class
     redraw.current();
   }, [branches]);
 
-  useEffect(() => {
+  useDrawing((guard) => {
     const canvas = canvasRef.current;
     const ctx = canvas?.getContext("2d");
     if (!canvas || !ctx) return;
@@ -219,7 +219,7 @@ export function BranchTimeline({ product, className }: { product?: string; class
       }
     };
 
-    const draw = (ms: number) => {
+    const draw = guard((ms: number) => {
       const { ink, accent } = inks;
       const now = nowH();
       const L = PAD;
@@ -302,7 +302,7 @@ export function BranchTimeline({ product, className }: { product?: string; class
         }
         dots(b.id, b.createdH + (b.readyMs / 1000) * SPEED, now, ly, Math.max(L, fx + 40), xOf, alpha);
       }
-    };
+    });
 
     const frame = (ms: number) => {
       draw(ms);
