@@ -12,6 +12,7 @@ mysql-parser = { path = "../mysql-parser" }
 mysql-types = { path = "../mysql-types" }
 anyhow.workspace = true
 async-trait.workspace = true
+base64.workspace = true
 bytes.workspace = true
 futures.workspace = true
 serde.workspace = true

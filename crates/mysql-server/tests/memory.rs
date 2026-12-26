@@ -3,13 +3,14 @@
 mod common;
 
 use common::*;
-use mysql_proto::cap;
-use mysql_server::Config;
+use mysql_proto::{Writer, cap};
+use mysql_server::{Config, Mysql, Node};
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, Ordering::SeqCst};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
 
 struct Counting;
 static LIVE: AtomicIsize = AtomicIsize::new(0);
@@ -141,5 +142,206 @@ fn cursors_dont_take_a_file_and_a_buffer_each() {
     let (each, more) = ((LIVE.load(SeqCst) - before) / 100, files() - open);
     println!("100 cursors of 270 KB: {more} more open files, {each} bytes of memory each");
     assert!(more < 20 && each < 64 << 10, "{more} more open files, {each} bytes each; cursor_bytes (1 GB) allows about 3,900 such cursors to a database");
+    });
+}
+
+/// The real engine with one database.
+async fn real(cfg: Config) -> std::net::SocketAddr {
+    let bucket = pg_storage::Objects::over(Arc::new(object_store::memory::InMemory::new()), "memory");
+    let log = tenant_log::Log::start("node", bucket, Default::default()).await.unwrap();
+    let store = kv_store::Store::new(log, Default::default()).unwrap();
+    store.create("mysql/my-1", Duration::from_secs(3600)).await.unwrap();
+    let node = Node::new(cfg, Arc::new(Users::default()), Mysql { store });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(node.serve_listener(listener, None));
+    addr
+}
+
+/// Connections, each running one 20 MB statement, under a limit of 128 MB: how many run.
+async fn running(byte: bool) -> usize {
+    let s = server(Config { memory_bytes: 128 << 20, ..quick() }, None).await;
+    let mut all = Vec::new();
+    for _ in 0..12 {
+        let mut c = Client::connect(s.addr, "app.my-1").await;
+        let mut sent = Writer::default();
+        sent.packet(|o| {
+            o.extend_from_slice(b"\x03sleep 15000 ");
+            o.resize(20 << 20, b'x');
+        });
+        // Who is refused is closed before all of it is sent.
+        let _ = c.io.write_all(&sent.out).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        if byte {
+            // The first of the next command.
+            let _ = c.io.write_all(&[1]).await;
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        all.push(c);
+    }
+    s.node.connections("my-1")
+}
+
+/// A command counts for as long as it is held, not until the next byte comes.
+#[test]
+fn a_running_statements_text_stays_counted() {
+    alone(async {
+        let (plain, byte) = (running(false).await, running(true).await);
+        println!("20 MB statements that run at once under memory_bytes = 128 MB: {plain}; with one more byte sent each: {byte}");
+        assert!(byte <= 6, "{byte} of them, {} MB", byte * 20);
+    });
+}
+
+/// An execute that fails after its types were read leaves them behind, counted.
+#[test]
+fn types_of_a_refused_execute_are_counted() {
+    alone(async {
+        let s = server(Config { memory_bytes: 1 << 20, ..quick() }, None).await;
+        let mut c = Client::with(TcpStream::connect(s.addr).await.unwrap(), CAPS | cap::QUERY_ATTRIBUTES, "app.my-1", None).await.unwrap();
+        let before = LIVE.load(SeqCst);
+        for id in 1..=64u8 {
+            c.command(b"\x16echo ?").await;
+            for _ in 0..3 {
+                c.recv().await.unwrap();
+            }
+            let count = 65_535u32;
+            let mut body = vec![0x17, id, 0, 0, 0, 8, 1, 0, 0, 0, 0xfd];
+            body.extend_from_slice(&count.to_le_bytes()[..3]);
+            // Not NULL, and then no values.
+            body.extend(std::iter::repeat_n(0, count.div_ceil(8) as usize));
+            body.push(1);
+            body.extend(std::iter::repeat_n([0xfd, 0, 0], count as usize).flatten());
+            assert_eq!(error(&c.ask(&body).await).0, 1835);
+        }
+        let kept = LIVE.load(SeqCst) - before;
+        println!("64 refused executes leave {kept} bytes");
+        assert!(kept < 2 * MB, "{kept} bytes, where the database may hold 1 MB");
+    });
+}
+
+/// Long data in many small parameters.
+#[test]
+fn long_data_counts_what_it_takes() {
+    alone(async {
+        let s = server(Config { memory_bytes: 1 << 20, ..quick() }, None).await;
+        let mut c = Client::connect(s.addr, "app.my-1").await;
+        let params = 60_000u32;
+        c.command(&[b"\x16echo ".as_slice(), &vec![b'?'; params as usize]].concat()).await;
+        for _ in 0..1 + 2 * params {
+            let mut h = [0; 4];
+            tokio::io::AsyncReadExt::read_exact(&mut c.io, &mut h).await.unwrap();
+            let mut p = vec![0; u32::from_le_bytes([h[0], h[1], h[2], 0]) as usize];
+            tokio::io::AsyncReadExt::read_exact(&mut c.io, &mut p).await.unwrap();
+        }
+        let before = LIVE.load(SeqCst);
+        let mut all = Vec::new();
+        for p in 0..params as u16 {
+            all.extend_from_slice(&[8, 0, 0, 0, 0x18, 1, 0, 0, 0]);
+            all.extend_from_slice(&p.to_le_bytes());
+            all.push(b'x');
+        }
+        c.io.write_all(&all).await.unwrap();
+        drop(all);
+        assert_eq!(c.ask(b"\x0e").await[0], 0);
+        let kept = LIVE.load(SeqCst) - before;
+        println!("60,000 parameters of one byte take {kept} bytes, counted as 60,000");
+        assert!(kept < MB, "{kept} bytes, counted as 60,000");
+    });
+}
+
+/// The statements an awake session has prepared.
+#[test]
+fn prepared_statements_texts_are_bounded() {
+    alone(async {
+        let addr = real(Config { memory_bytes: 8 << 20, sleep_after: Duration::from_secs(60), ..quick() }).await;
+        let mut c = Client::connect(addr, "app.my-1").await;
+        c.query("SELECT 1 + 1").await.unwrap();
+        let text = [b"\x16SELECT 1 /* ".as_slice(), &vec![b'x'; 1 << 20], b" */"].concat();
+        let before = LIVE.load(SeqCst);
+        let mut done = 0;
+        for _ in 0..16 {
+            let answer = c.ask(&text).await;
+            if answer[0] == 0xff {
+                assert_eq!(error(&answer).0, 1041);
+                break;
+            }
+            c.recv().await.unwrap();
+            done += 1;
+        }
+        assert_eq!(c.ask(b"\x0e").await[0], 0);
+        let kept = (LIVE.load(SeqCst) - before) / MB;
+        println!("{done} prepared statements of 1 MB keep {kept} MB");
+        assert!((4..8).contains(&done) && kept < 9, "{done} statements, {kept} MB, where the database's connections may hold 8 MB");
+        // Closing one makes room.
+        c.command(&[0x19, 1, 0, 0, 0]).await;
+        assert_eq!(c.ask(&text).await[0], 0);
+    });
+}
+
+/// And its variables, for which the client sends nothing.
+#[test]
+fn user_variables_are_bounded() {
+    alone(async {
+        let addr = real(Config { memory_bytes: 8 << 20, sleep_after: Duration::from_secs(60), ..quick() }).await;
+        let mut c = Client::connect(addr, "app.my-1").await;
+        let before = LIVE.load(SeqCst);
+        for i in 0..16 {
+            if c.query(&format!("SET @v{i} = REPEAT('x', 8000000)")).await.is_err() {
+                break;
+            }
+        }
+        let kept = (LIVE.load(SeqCst) - before) / MB;
+        println!("16 statements of 35 bytes keep {kept} MB");
+        assert!(kept < 16, "{kept} MB, where the database's connections may hold 8 MB");
+    });
+}
+
+/// How long a KILL (or SHOW STATUS, or the process list) holds a thread of the node's.
+#[test]
+fn a_look_at_the_connections_doesnt_read_every_sleeping_session() {
+    alone(async {
+        let addr = real(quick()).await;
+        let mut a = Client::connect(addr, "app.my-1").await;
+        let mut b = Client::connect(addr, "app.my-1").await;
+        let time = async |b: &mut Client| {
+            let mut best = Duration::MAX;
+            for _ in 0..5 {
+                let began = Instant::now();
+                assert_eq!(b.query("KILL 2").await.unwrap_err().0, 1094);
+                best = best.min(began.elapsed());
+            }
+            best
+        };
+        let empty = time(&mut b).await;
+        a.query("SET @v = REPEAT('x', 12000000)").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let full = time(&mut b).await;
+        println!("KILL of nobody: {empty:?}, and {full:?} beside one sleeping session of 12 MB");
+        assert!(full < Duration::from_millis(100), "{full:?}");
+    });
+}
+
+/// Nor can one statement keep what is refused afterwards, or many small things what a large one can't.
+#[test]
+fn one_statement_cant_keep_more_than_there_is_room_for() {
+    alone(async {
+        let addr = real(Config { memory_bytes: 4 << 20, sleep_after: Duration::from_secs(60), ..quick() }).await;
+        let mut c = Client::connect(addr, "app.my-1").await;
+        c.query("SELECT 1 + 1").await.unwrap();
+        let before = LIVE.load(SeqCst);
+        let many: Vec<String> = (0..64).map(|i| format!("@v{i} = REPEAT('x', 1000000)")).collect();
+        let locks = "WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000) SELECT COUNT(GET_LOCK(CONCAT('a lock of the application ', a.i, ' ', b.i), 0)) FROM n a, n b WHERE b.i <= 30";
+        for sql in [&format!("SET {}", many.join(", ")), locks] {
+            PEAK.store(LIVE.load(SeqCst), SeqCst);
+            assert_eq!(c.query(sql).await.unwrap_err().0, 1041, "{}", &sql[..40]);
+            let kept = (LIVE.load(SeqCst) - before) / MB;
+            assert!(kept < 8, "{kept} MB kept");
+        }
+        // It goes on, and with room again so do the others.
+        let went_on = c.query("SELECT LENGTH(@v0), RELEASE_ALL_LOCKS()").await.unwrap();
+        println!("one statement kept a variable of {} and {} locks before it was refused", went_on[0], went_on[1]);
+        assert!(went_on[0] == "1000000" && went_on[1].parse::<u32>().unwrap() > 100, "{went_on:?}");
+        assert_eq!(c.ask(b"\x1f").await[0], 0);
+        c.query("SET @v = REPEAT('x', 3000000)").await.unwrap();
     });
 }

@@ -1,0 +1,239 @@
+//! An open tenant and the writes of its manifest (the crate's documentation, "Who may commit").
+
+use crate::manifest::{self, Manifest, Piece, Run, now_ms};
+use crate::segment::{Batch, Note};
+use crate::tuning::tuning;
+use crate::writer::{Log, Status};
+use crate::{Error, Lsn, Result, State};
+use parking_lot::Mutex;
+use pg_storage::ObjectVersion;
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::watch;
+use tokio::time::Instant;
+
+/// One open of a tenant, for its handle and for the commits that are on their way.
+pub(crate) struct Shared {
+    pub log: Arc<Log>,
+    pub id: Arc<str>,
+    /// Which open of this process it is.
+    pub handle: u64,
+    pub status: watch::Receiver<Status>,
+    pub held: tokio::sync::Mutex<Held>,
+    pub spare: Spare,
+}
+
+/// Keys given out for objects of a tenant that no stored manifest has named yet. What is left of
+/// them at the end, however that comes, is garbage.
+pub(crate) struct Spare {
+    pub log: Arc<Log>,
+    pub id: Arc<str>,
+    pub keys: Arc<Mutex<HashSet<String>>>,
+}
+
+impl Drop for Spare {
+    fn drop(&mut self) {
+        let keys: Vec<String> = std::mem::take(&mut *self.keys.lock()).into_iter().collect();
+        if !keys.is_empty() {
+            drop(self.log.note(Note { tenant: self.id.to_string(), ms: now_ms(), keys, search: false }));
+        }
+    }
+}
+
+/// The manifest as this open knows it.
+pub(crate) struct Held {
+    pub m: Manifest,
+    pub version: ObjectVersion,
+    /// It has written, with an epoch of its own.
+    pub claimed: bool,
+    /// Commits that went into the manifest.
+    pub swaps: u32,
+    /// What it called its writes since one was known to be stored.
+    pub tried: Vec<u64>,
+}
+
+/// What a write of the manifest is for.
+pub(crate) enum Step {
+    /// These frames are to be durable.
+    Commit(Vec<Batch>),
+    /// A state of the product's, and whether the history always keeps it.
+    Advance(State, bool),
+    Close(Option<State>),
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        self.log.evict(&self.id, Some(self.handle));
+    }
+}
+
+impl Shared {
+    fn fenced(&self) -> Error {
+        self.log.evict(&self.id, Some(self.handle));
+        Error::Fenced(self.id.to_string())
+    }
+
+    /// Store the frames that wait, in the manifest, until it names the log and they can go there.
+    pub async fn commit(self: Arc<Self>) {
+        // Those appended at this very moment come along.
+        tokio::task::yield_now().await;
+        // Another open of the tenant here waits for what is on its way.
+        let turn = self.log.turn(&self.id);
+        let _turn = turn.lock.lock().await;
+        let mut held = self.held.lock().await;
+        while let Some(batches) = self.log.waiting(&self.id, self.handle) {
+            let step = Step::Commit(batches);
+            while let Err(e) = self.write(&mut held, &step).await {
+                if matches!(e, Error::Fenced(_)) {
+                    return;
+                }
+                tracing::warn!(error = %e, tenant = &*self.id, "a commit wasn't stored, trying again");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            held.swaps += 1;
+            let Step::Commit(batches) = step else { unreachable!() };
+            self.log.committed(&self.id, self.handle, batches, &held.m);
+        }
+    }
+
+    /// Change the stored manifest, if nobody took the tenant over.
+    ///
+    /// The write is conditional on the version this open last saw. If it fails, the mark its last
+    /// owner left tells why: this write's own (it went through, only the answer was lost), that of
+    /// an earlier one of this open, or the one this open started from (someone changed the
+    /// retention, dropped old history or made a branch: nothing the owner has to know). From those
+    /// it goes on. Any other mark is another owner's.
+    pub async fn write(&self, held: &mut Held, step: &Step) -> Result<()> {
+        let (key, mark) = (manifest::manifest_key(&self.id), rand::random());
+        let quarantine = self.log.config().quarantine;
+        let limit = if quarantine.is_zero() { Duration::MAX } else { quarantine / 4 };
+        held.tried.push(mark);
+        let mut tries = 0;
+        'again: loop {
+            // What it notes and names is good for a while only (`Log::naming`, `gc`).
+            let began = Instant::now();
+            let mut m = held.m.clone();
+            m.epoch += !held.claimed as u64;
+            m.stored = self.spare.keys.clone();
+            let built = self.build(&mut m, held.swaps, step).await;
+            if let Err(e) = built {
+                // Long after a takeover this node knows nothing of, what it goes by may be gone.
+                let now = manifest::read_any(self.log.objects(), &self.id).await?;
+                let mine = |m: &Manifest| m.wrote == held.m.wrote || held.tried.contains(&m.wrote);
+                return Err(if now.is_some_and(|(m, _)| mine(&m)) { e } else { self.fenced() });
+            }
+            (m.wrote, m.made) = (mark, rand::random());
+            let keys = std::mem::take(&mut m.dropped);
+            // History begins: someone has to see to its end if the tenant sleeps on.
+            if !keys.is_empty() || held.m.bases.is_empty() && !m.bases.is_empty() {
+                let noted = self.log.note(Note { tenant: self.id.to_string(), ms: now_ms(), keys, search: false });
+                noted.await.map_err(|_| anyhow::anyhow!("the log of {} is lost", self.log.name()))?;
+            }
+            loop {
+                if !self.log.has(&self.id, self.handle) {
+                    return Err(self.fenced());
+                }
+                if began.elapsed() > limit {
+                    continue 'again;
+                }
+                let data = m.json()?;
+                let put = self.log.twice(data.len(), || self.log.objects().put_if(&key, data.clone(), Some(&held.version)));
+                let failed = match put.await {
+                    Ok(Some(version)) => {
+                        self.stored(held, m, version);
+                        return Ok(());
+                    }
+                    Ok(None) => match manifest::read_any(self.log.objects(), &self.id).await {
+                        Ok(Some((now, version))) if now.deleted_ms.is_none() && now.wrote == mark => {
+                            self.stored(held, now, version);
+                            return Ok(());
+                        }
+                        Ok(Some((now, version))) if now.deleted_ms.is_none() && (now.wrote == held.m.wrote || held.tried.contains(&now.wrote)) => {
+                            held.claimed |= now.wrote != held.m.wrote;
+                            // What this open found in the log of an owner that died is only here yet.
+                            let found = std::mem::replace(&mut held.m, now).pieces;
+                            held.m.extend(found);
+                            held.version = version;
+                            continue 'again;
+                        }
+                        Ok(_) => return Err(self.fenced()),
+                        Err(e) => e,
+                    },
+                    Err(e) => e.into(),
+                };
+                // A commit has nobody to tell: it's stored, or the tenant is lost.
+                if tries >= 5 && !matches!(step, Step::Commit(_)) {
+                    return Err(failed);
+                }
+                tokio::time::sleep(Duration::from_millis(50 << tries.min(6))).await;
+                tries += 1;
+            }
+        }
+    }
+
+    fn stored(&self, held: &mut Held, m: Manifest, version: ObjectVersion) {
+        let mut spare = self.spare.keys.lock();
+        if !spare.is_empty() {
+            for k in m.keys() {
+                spare.remove(&k);
+            }
+        }
+        drop(spare);
+        self.log.wrote(&self.id, self.handle, &m);
+        (held.m, held.version, held.claimed) = (m, version, true);
+        held.tried.clear();
+    }
+
+    /// The manifest after `step`. With every frame it has in storage of the tenant's own it names no
+    /// log: nothing is left to do when the tenant sleeps, or for its next owner to look for.
+    async fn build(&self, m: &mut Manifest, swaps: u32, step: &Step) -> Result<()> {
+        let (log, id) = (&self.log, &*self.id);
+        let named = |after| Some(Run { log: log.name().into(), after, epoch: 0 });
+        let mut run = None;
+        match step {
+            Step::Commit(batches) => {
+                m.extend(log.fresh(id, self.handle)?.0);
+                if batches[0].first != m.end() + 1 {
+                    tracing::error!(tenant = id, end = m.end(), next = batches[0].first, "frames are missing before a commit");
+                    return Err(self.fenced());
+                }
+                let much = m.loose() + batches.iter().map(|b| b.raw.len() as u64).sum::<u64>() > log.config().flush_bytes as u64;
+                if much || swaps >= tuning().swaps {
+                    run = named(log.naming(id, self.handle, m.epoch)?);
+                }
+                if !much {
+                    m.pieces.extend(batches.iter().map(Piece::waiting));
+                    m.settle(log.objects(), id, Lsn::MAX).await?;
+                }
+            }
+            Step::Advance(state, keep) => {
+                if !log.leave(id, self.handle)? {
+                    // Later segments than this one say that the tenant is in the log.
+                    let after = log.naming(id, self.handle, m.epoch)?;
+                    log.resolved(after).await;
+                    let (fresh, gap) = log.fresh(id, self.handle)?;
+                    m.extend(fresh);
+                    // A frame before one of those is on its way again: all are looked for where they were.
+                    run = if gap { m.run.clone() } else { named(after) };
+                } else {
+                    m.extend(log.fresh(id, self.handle)?.0);
+                }
+                m.advance(log.objects(), id, state.clone()).await?;
+                m.keep |= keep;
+                m.settle(log.objects(), id, if run.is_some() { m.state.covered } else { Lsn::MAX }).await?;
+            }
+            Step::Close(state) => {
+                log.leave(id, self.handle)?;
+                m.extend(log.fresh(id, self.handle)?.0);
+                if let Some(state) = state {
+                    m.advance(log.objects(), id, state.clone()).await?;
+                }
+                m.trim(now_ms());
+                m.settle(log.objects(), id, Lsn::MAX).await?;
+            }
+        }
+        m.run = run.map(|r| Run { epoch: m.epoch, ..r });
+        Ok(())
+    }
+}

@@ -4,10 +4,14 @@
 //! caches) may be set and says what was set; one that would change answers in a way we don't do
 //! takes nothing but the value it has.
 
+use crate::kept::ENTRY;
 use mysql_parser::Mode;
 use mysql_parser::ast::Scope;
 use mysql_types::{Charset, Collation, Env, Error, Kind, Result, Type, Value, Zone};
 use std::collections::BTreeMap;
+
+/// The most a variable of free text holds.
+const MAX_TEXT: usize = 64 << 10;
 
 struct Var {
     name: &'static str,
@@ -212,6 +216,11 @@ impl Vars {
     /// What went to sleep. Names a later release hasn't got are left out.
     pub fn from_stored(stored: BTreeMap<String, Option<String>>) -> Vars {
         Vars { changed: stored.into_iter().filter_map(|(n, v)| Some((find(&n).ok()?.name, v))).collect() }
+    }
+
+    /// The memory they take, about.
+    pub fn size(&self) -> usize {
+        self.changed.values().map(|v| v.as_ref().map_or(0, String::len) + ENTRY).sum()
     }
 
     pub fn to_stored(&self) -> BTreeMap<String, Option<String>> {
@@ -432,6 +441,11 @@ fn checked(v: &Var, given: Option<String>, ty: &Type, env: &mut Env) -> Result<O
                 env.warn(1292, format!("Truncated incorrect {} value: '{given}'", v.name));
             }
             kept.to_string()
+        }
+        // None of these is long; what is kept of a client's is.
+        Text if given.len() > MAX_TEXT => {
+            let near: String = given.chars().take(64).collect();
+            return Err(Error::new(1231, format!("Variable '{}' can't be set to the value of '{near}...'", v.name)));
         }
         Text => given,
         One(names) => match given.parse::<usize>() {

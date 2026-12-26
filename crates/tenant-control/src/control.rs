@@ -210,11 +210,10 @@ impl Control {
         if let Err(e) = self.engine.close(&d.id).await {
             tracing::warn!(id, error = %e, "closing a database after its restore failed");
         }
-        if self.cluster().is_some() {
-            let fenced = async { self.log.open(&d.tenant).await?.tenant.close().await };
-            if let Err(e) = fenced.await {
-                tracing::warn!(id, error = %e, "taking over what a database was before its restore failed");
-            }
+        if self.cluster().is_some()
+            && let Err(e) = self.log.fence(&d.tenant).await
+        {
+            tracing::warn!(id, error = %e, "taking over what a database was before its restore failed");
         }
         Ok((self.catalog.live(id)?, copy.id))
     }

@@ -13,9 +13,6 @@ use pg_storage::Objects;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-/// Read of a segment at first: its header, and all of a small one.
-const HEAD: u64 = 64 << 10;
-
 /// One log as far as it has been read. The opens and branches that need it at a time share it, so a
 /// node that takes ten thousand tenants of a dead one over reads that log once.
 pub struct LogReader {
@@ -89,7 +86,7 @@ impl LogReader {
                         let data = segment::encode_fence(fences.clone())?;
                         let put = self.objects.put_new(&segment::segment_key(&self.log, hole), data).await;
                         if let Ok(Some(_)) = put {
-                            v.tail.insert(hole, Arc::new(Segment { header: Header { entries: Vec::new(), fences }, data: None }));
+                            v.tail.insert(hole, Arc::new(Segment { header: Header { fences, ..Default::default() }, data: None }));
                             continue;
                         }
                         // Its writer was first, or the answer is lost: look again.
@@ -114,7 +111,10 @@ impl LogReader {
         v.tail = v.tail.split_off(&(base + 1));
         let listed = self.objects.list_after(&segment::segment_prefix(&self.log), &segment::segment_key(&self.log, base)).await?;
         let new: Vec<u64> = listed.iter().filter_map(|(k, _)| segment::seq_of(k)).filter(|s| *s > base && !v.tail.contains_key(s)).collect();
-        let read = futures::stream::iter(new.into_iter().map(|seq| async move { anyhow::Ok((seq, Arc::new(self.segment(seq).await?))) }));
+        let read = futures::stream::iter(new.into_iter().map(|seq| async move { {
+            let (header, data) = segment::read_header(&self.objects, &segment::segment_key(&self.log, seq)).await?;
+            anyhow::Ok((seq, Arc::new(Segment { header, data })))
+        } }));
         let read: Vec<_> = read.buffer_unordered(4 * READ_AHEAD).try_collect().await?;
         v.tail.extend(read);
         v.from = Some(from);
@@ -135,20 +135,6 @@ impl LogReader {
         let read: Vec<_> = read.buffer_unordered(4 * READ_AHEAD).try_collect().await?;
         v.blocks.extend(read);
         Ok(())
-    }
-
-    async fn segment(&self, seq: u64) -> anyhow::Result<Segment> {
-        let key = segment::segment_key(&self.log, seq);
-        let gone = || format!("{key} is missing");
-        let (mut data, size) = self.objects.get_range_sized(&key, 0..HEAD).await?.with_context(gone)?;
-        let header = match segment::decode_header(&data)? {
-            Ok(h) => h,
-            Err(need) => {
-                data = self.objects.get_range(&key, 0..need).await?.with_context(gone)?;
-                segment::decode_header(&data)?.ok().with_context(|| format!("{key} is cut off"))?
-            }
-        };
-        Ok(Segment { header, data: (data.len() as u64 == size).then_some(data) })
     }
 
     fn end(&self, v: &View, tenant: &str, run: &Run) -> End {
@@ -177,7 +163,7 @@ impl LogReader {
         let tail = v.tail.iter().flat_map(|(s, seg)| seg.header.entries.iter().filter(|e| e.tenant == tenant).map(|e| (*s, e, seg.data.as_ref())));
         let mut pieces = Vec::new();
         for (seq, e, data) in indexed.chain(tail) {
-            if e.epoch != run.epoch || seq <= run.after || seq >= end {
+            if e.epoch != run.epoch || seq <= run.after || seq >= end || e.last < e.first {
                 continue;
             }
             let kept = match data {

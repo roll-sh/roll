@@ -195,7 +195,7 @@ async fn main() {
     socket("insert, the log without a gap", addr, 1, 2000, None, insert).await;
     drop(_node.open("my-1").await.unwrap());
     _node.evict("my-1").await;
-    let engine = mysql_engine::Engine::open(Options { store, tenant: "mysql/my-1".into(), sleepers: None }).await.unwrap();
+    let engine = mysql_engine::Engine::open(Options { store, tenant: "mysql/my-1".into(), sleepers: None, room: None }).await.unwrap();
     let mut s = engine.connect(login(1)).await.unwrap();
     for _ in 0..2 {
         engine_reads("engine: point reads, text, each after a wake-up", &engine, 1, n, false, true).await;

@@ -19,6 +19,9 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout_at};
 
+/// A database closes without writing a layer while its log holds no more bytes than this.
+const ASLEEP: u64 = 64 << 10;
+
 /// A wake-up fetches the inner pages of the b-trees with the indexes, up to this much in all.
 const EAGER: u64 = 8 << 20;
 /// How many pages from the start of a wake-up are remembered for the next one, and in how many blocks.
@@ -266,11 +269,14 @@ impl Db {
             return Err(e);
         }
         core.last.store(true, Relaxed);
-        while merge::flush(core, true).await? {}
+        // The next wake-up replays a little from the manifest, which has it: no write now, and one
+        // layer for many wake-ups.
+        let rests = core.rests().await?;
+        while !rests && merge::flush(core, true).await? {}
         core.forget();
         let stack = core.inner.lock().stack.clone();
-        // One that nobody read or wrote stays as it is, with what is known of its wake-ups.
-        let used = !core.first.lock().is_empty() || stack.covered() > core.found;
+        // One that nobody wrote stays as it is, with what is known of its wake-ups.
+        let used = !rests && (!core.first.lock().is_empty() || stack.covered() > core.found);
         let tenant = core.tenant.write().await.take().ok_or(Error::Closed)?;
         Ok(tenant.close_with(used.then(|| core.state(&stack, Vec::new()))).await?)
     }
@@ -452,6 +458,16 @@ impl Core {
 
     pub async fn new_key(&self) -> Result<String> {
         Ok(self.tenant.read().await.as_ref().ok_or(Error::Closed)?.new_key("layer"))
+    }
+
+    /// Whether everything is in the stored manifest, and little enough of it is still to go to a layer.
+    async fn rests(&self) -> Result<bool> {
+        let head = self.inner.lock().head;
+        self.durable(head).await?;
+        let tenant = self.tenant.read().await;
+        let tenant = tenant.as_ref().ok_or(Error::Closed)?;
+        let i = self.inner.lock();
+        Ok(tenant.rests() && tenant.backlog().0 <= ASLEEP && i.pending.is_empty() && i.stack.covered() <= i.published)
     }
 
     /// Change the stack, in the manifest first. `edit` is asked twice: commits go on meanwhile.
