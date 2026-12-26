@@ -107,6 +107,10 @@ impl Engine {
         // The map's and this one.
         if Arc::strong_count(&slot) == 2 && slot.try_lock().is_ok_and(|o| o.is_none()) {
             open.remove(id);
+            // As many as were ever open at once would keep their room.
+            if open.is_empty() {
+                *open = HashMap::new();
+            }
         }
         // Before the map is let go: the next to tidy counts whoever still has the place.
         drop(slot);
