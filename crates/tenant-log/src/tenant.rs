@@ -91,8 +91,9 @@ impl Held {
 pub(crate) enum Step {
     /// These frames are to be durable.
     Commit(Vec<Batch>),
-    /// A state of the product's, and whether the history always keeps it.
-    Advance(State, bool),
+    /// A state of the product's, and whether the history always keeps it. None: only to leave the log,
+    /// or name it from a later segment on.
+    Advance(Option<(State, bool)>),
     Close(Option<State>),
 }
 
@@ -128,6 +129,20 @@ impl Shared {
             held.swaps += 1;
             let Step::Commit(batches) = step else { unreachable!() };
             self.log.committed(&self.id, self.handle, batches, &held.m);
+        }
+    }
+
+    /// The manifest names the log from long ago, and whoever takes the tenant over would read all of
+    /// it since: maybe for days, if it's only read from. Write it anew.
+    pub async fn renew(self: Arc<Self>) {
+        let turn = self.log.turn(&self.id);
+        let _turn = turn.lock.lock().await;
+        let mut held = self.held.lock().await;
+        if self.log.has(&self.id, self.handle)
+            && let Err(e) = self.write(&mut held, &Step::Advance(None)).await
+        {
+            // The next index asks again.
+            tracing::debug!(error = %e, tenant = &*self.id, "a manifest wasn't written anew");
         }
     }
 
@@ -258,7 +273,7 @@ impl Shared {
                     m.settle(log.objects(), id, Lsn::MAX).await?;
                 }
             }
-            Step::Advance(state, keep) => {
+            Step::Advance(state) => {
                 if !log.leave(id, self.handle)? {
                     // Later segments than this one say that the tenant is in the log.
                     let after = log.naming(id, self.handle, m.epoch)?;
@@ -270,8 +285,10 @@ impl Shared {
                 } else {
                     m.extend(log.fresh(id, self.handle)?.0);
                 }
-                m.advance(log.objects(), id, state.clone()).await?;
-                m.keep |= keep;
+                if let Some((state, keep)) = state {
+                    m.advance(log.objects(), id, state.clone()).await?;
+                    m.keep |= keep;
+                }
                 m.settle(log.objects(), id, if run.is_some() { m.state.covered } else { Lsn::MAX }).await?;
             }
             Step::Close(state) => {

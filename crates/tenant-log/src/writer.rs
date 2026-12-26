@@ -96,6 +96,9 @@ struct Local {
     clean: bool,
     /// When the manifest that names this log was about to be written.
     named: Option<Moment>,
+    /// The segment it names it from, and whom to ask for a later one.
+    after: Option<u64>,
+    shared: Weak<Shared>,
     /// The last frame on its way into the manifest.
     trying: Lsn,
     budget: Option<Budget>,
@@ -257,6 +260,8 @@ impl Log {
             committing: false,
             clean: m.run.is_none(),
             named: None,
+            after: None,
+            shared: Weak::new(),
             trying: 0,
             budget: None,
             round: 0,
@@ -274,6 +279,13 @@ impl Log {
     /// The last segment started.
     pub(crate) fn started(&self) -> u64 {
         self.inner.lock().seq
+    }
+
+    /// The open of a tenant that [`Log::opened`] was for.
+    pub(crate) fn known_as(&self, shared: &Arc<Shared>) {
+        if let Ok(l) = self.inner.lock().local(&shared.id, shared.handle) {
+            l.shared = Arc::downgrade(shared);
+        }
     }
 
     pub(crate) fn has(&self, id: &str, handle: u64) -> bool {
@@ -330,6 +342,7 @@ impl Log {
         l.epoch = m.epoch;
         l.clean = m.run.is_none();
         l.named = m.run.is_some().then_some(asked);
+        l.after = m.run.as_ref().map(|r| r.after);
         l.fresh.retain(|p| p.last > m.end());
         while l.backlog.front().is_some_and(|(last, _)| *last <= m.state.covered) {
             l.backlog.pop_front();
@@ -583,15 +596,16 @@ impl Log {
             tokio::time::sleep(wait).await;
             wait = (wait * 2).min(Duration::from_secs(5));
         };
-        let (again, index) = {
+        let (again, index, old) = {
             let mut i = self.inner.lock();
             if let Some(slot) = i.slots.iter_mut().find(|s| s.seq == seq) {
                 (slot.outcome, slot.ended) = (Some(outcome), Some(Moment::now()));
             }
             let again = i.resolve(&self.name, &self.kept, self.cfg.quarantine);
             self.stir(&mut i);
+            let old = if i.indexes.is_empty() { Vec::new() } else { i.named_long_ago() };
             let index = !i.indexes.is_empty() && !std::mem::replace(&mut i.indexing, true);
-            (again, index)
+            (again, index, old)
         };
         self.room.notify_waiters();
         for (seq, load) in again {
@@ -599,6 +613,9 @@ impl Log {
         }
         if index {
             tokio::spawn(self.clone().write_indexes());
+        }
+        if !old.is_empty() {
+            tokio::spawn(async move { futures::stream::iter(old).for_each_concurrent(8, Shared::renew).await });
         }
     }
 
@@ -665,6 +682,15 @@ impl Inner {
             l.logged = false;
         }
         self.proved = Some(now);
+    }
+
+    /// Whose manifests name the log from too far back.
+    fn named_long_ago(&self) -> Vec<Arc<Shared>> {
+        let logged = self.tenants.values().filter(|l| l.after.is_some()).count() as u64;
+        let reach = tuning().reach.max(logged / 25) * tuning().block;
+        let seq = self.seq;
+        let old = self.tenants.values().filter(|l| l.after.is_some_and(|a| a + reach < seq));
+        old.filter_map(|l| l.shared.upgrade()).collect()
     }
 
     /// Something is to be uploaded.

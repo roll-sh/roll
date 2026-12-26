@@ -578,3 +578,31 @@ async fn a_takeover_beside_another_misses_nothing() {
     slow.hold(None);
     assert_eq!((x.await.unwrap(), y.await.unwrap()), (153, 153));
 }
+
+/// A database that somebody only reads from is open for a day beside one that writes. If the node dies,
+/// whoever takes it over doesn't read a day of its log.
+#[tokio::test]
+async fn a_tenant_that_is_only_read_from_does_not_hold_a_takeover_up() {
+    let b = Bucket::new(18, Faults::default());
+    let one = node("n1", &b).await;
+    for id in [T, "sqlite/busy"] {
+        one.create(id, state(0, &[]), HOUR).await.unwrap();
+    }
+    let (quiet, busy) = (one.open(T).await.unwrap().tenant, one.open("sqlite/busy").await.unwrap().tenant);
+    say_abc(&quiet).await;
+    say(&quiet, "d").await;
+    say_abc(&busy).await;
+    // Twenty indexes' worth.
+    for i in 0..5200 {
+        say(&busy, &i.to_string()).await;
+    }
+    one.flush().await.unwrap();
+    drop((quiet, busy, one));
+    let two = node("n2", &b).await;
+    let before = two.stats();
+    assert_eq!(texts(&mut two.open(T).await.unwrap()).await, ["a", "b", "c", "d"]);
+    let quiet = two.stats().gets - before.gets;
+    assert_eq!(texts(&mut two.open("sqlite/busy").await.unwrap()).await.len(), 5203);
+    // It left the log, so nothing of that was read at all.
+    assert!(quiet <= 2, "{quiet} requests");
+}

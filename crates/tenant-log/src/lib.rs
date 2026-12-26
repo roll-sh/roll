@@ -79,6 +79,10 @@
 //! weren't more owners since, it isn't. What went to the log is stored for certain if it was before the fence, and not
 //! if the fence was met first. In the cases left the answer is [`Error::Unknown`].
 //!
+//! *A takeover is short.* It reads the indexes since the segment the manifest names, so an owner whose
+//! manifest names one far back writes it anew ([`Tuning::reach`]), also if the tenant is only read
+//! from: that is noticed when the log finishes an index, and costs nothing on a node that is quiet.
+//!
 //! *Every reader sees the same end.* The first fence in a log that names the tenant with a later epoch than
 //! a run of frames ends that run, for every reader, always the same. If B dies before it wrote a
 //! manifest that lists the frames, that still names A's log, and the next owner finds the same ones.
@@ -360,6 +364,7 @@ impl Log {
         let held = tokio::sync::Mutex::new(Held { m, version, claimed, swaps: 0, tried: Vec::new() });
         let spare = Spare::new(self, &id);
         let shared = Arc::new(Shared { log: self.clone(), id, handle, status, held, spare });
+        self.known_as(&shared);
         Ok(Opened { tenant: Tenant { shared, keys: AtomicU64::new(1), random: rand::random() }, state, replay })
     }
 
@@ -594,7 +599,7 @@ impl Tenant {
     async fn advance_to(&self, state: State, keep: bool) -> Result<()> {
         self.durable(state.covered).await?;
         let mut held = self.shared.held.lock().await;
-        self.shared.write(&mut held, &Step::Advance(state, keep)).await
+        self.shared.write(&mut held, &Step::Advance(Some((state, keep)))).await
     }
 
     /// The log after `covered`, as far as it's stored: how much a wake-up would replay, in bytes and

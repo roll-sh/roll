@@ -26,6 +26,10 @@ pub struct Tuning {
     /// A state stays in the history once this many bytes of frames lie between it and the one
     /// before: the most a restore replays, up to a 64th of a long history.
     pub base_gap: u64,
+    /// A manifest that names the log from more than so many indexes back is written anew: the most that
+    /// taking the tenant over has to read of it. (Of many tenants a 25th, if that's more, so that
+    /// this stays a tenth of what the log itself writes.)
+    pub reach: u64,
     /// Garbage collection takes no more notes once the keys it remembers have this many bytes.
     pub book: usize,
     /// So many pieces of one level are folded into one of the next, the older half of them.
@@ -66,6 +70,7 @@ impl Tuning {
         object: 4 << 20,
         inline_state: 2 << 10,
         base_gap: 32 << 20,
+        reach: 16,
         book: 256 << 20,
         fold: 256,
     };
