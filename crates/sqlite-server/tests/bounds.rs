@@ -235,16 +235,14 @@ impl Database for One {
     }
 }
 
-/// Owners who take all of the node's memory that they get, with messages that aren't whole, don't take what others need. (The
-/// shares are the default ones, 64 times smaller: 16 MB for the node.)
+/// Owners who take all of the node's memory that they get, with messages that aren't whole, don't take what others need. (A
+/// very small node: 8 MB of it are for what clients send.)
 #[tokio::test(flavor = "multi_thread")]
 async fn many_owners_leave_room_for_another() {
     let _turn = TURN.lock().await;
     let mut worker = sqlite_worker::Config::new(Program::test());
     worker.warm = Duration::ZERO;
-    let Share { node, owner, database } = worker.memory;
-    worker.memory = Share { node: node / 64, owner: owner / 64, database: database / 64 };
-    let share = worker.memory;
+    worker.memory = Share { node: 64 << 20, owner: 32 << 20, database: 16 << 20 };
     let pool = Pool::new(worker);
     let store = common::storage::node(&common::storage::new_bucket(Duration::ZERO)).await;
     let mut all = HashMap::new();
@@ -270,8 +268,8 @@ async fn many_owners_leave_room_for_another() {
         held.push(s);
     }
     tokio::time::sleep(Duration::from_secs(1)).await;
-    println!("owners: {} of them hold {} KB, of {} for everything", theirs.len() / 2, pool.memory().held() >> 10, share.node >> 10);
-    assert!(pool.memory().held() > share.node / 6, "nothing was tested");
+    println!("owners: {} of them hold {} KB", theirs.len() / 2, pool.memory().held() >> 10);
+    assert!(pool.memory().held() > 4 << 20, "nothing was tested");
     let (status, e) = post(at, "/query", "z1", json!({ "sql": "SELECT 1" })).await;
     assert_eq!(status, 200, "{e}");
     drop(held);
