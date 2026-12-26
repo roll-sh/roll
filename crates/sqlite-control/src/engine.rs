@@ -81,9 +81,15 @@ impl Engine {
         }
     }
 
+    /// For whom what database `id` takes of the node is counted.
+    pub(crate) fn who(&self, id: &str) -> Who {
+        let payer = self.payer(id);
+        Who::new(&payer.account, id).with_percent(payer.percent)
+    }
+
     /// The data API of every database.
-    pub(crate) fn router(self: &Arc<Self>, address: &Address) -> axum::Router {
-        Server::new(Arc::new(Here(self.clone(), address.clone())), &self.pool, self.cfg.clone()).router()
+    pub(crate) fn server(self: &Arc<Self>, address: &Address) -> Arc<Server> {
+        Server::new(Arc::new(Here(self.clone(), address.clone())), &self.pool, self.cfg.clone())
     }
 
     /// SQLite's processes here, and the one they are forked from.

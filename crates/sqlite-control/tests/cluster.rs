@@ -57,6 +57,15 @@ async fn a_request_through_any_node_runs_on_the_databases_owner() {
     }
     assert!(a.sqlite.engine.open_now() > 0 && b.sqlite.engine.open_now() > 0, "one node has them all");
 
+    // A transaction goes on through either node: its stream waits at the owner, however it got there.
+    let token = &databases[0].1;
+    let begun = a.stream(token, &Value::Null, "BEGIN IMMEDIATE").await;
+    let went = b.stream(token, &begun["baton"], "DELETE FROM t").await;
+    assert_eq!(went["results"][0]["type"], "ok", "{went}");
+    let back = a.stream(token, &went["baton"], "ROLLBACK").await;
+    assert_eq!(back["results"][0]["type"], "ok", "{back}");
+    assert_eq!(b.data(token, "SELECT COUNT(*) FROM t").await.1["results"][0]["rows"][0][0], 3);
+
     // Making and listing databases, and a request without a live token, take no lease.
     let held = || store_leases(&cluster_a) + store_leases(&cluster_b);
     let before = held();

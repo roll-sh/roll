@@ -13,7 +13,7 @@ use std::sync::Weak;
 use std::time::{Duration, Instant};
 
 /// A request with a body up to this is kept, to be sent again.
-const KEPT: usize = 4 << 20;
+pub const KEPT: usize = 4 << 20;
 
 /// Run `req` on the owner of database `id`: here with `local`, or on the node that has its lease.
 /// While the database moves, and while two nodes don't agree yet on whose it is (one just came or

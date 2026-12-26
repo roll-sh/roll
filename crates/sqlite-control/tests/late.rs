@@ -46,15 +46,9 @@ async fn a_write_acknowledged_after_a_restore_is_there() {
     let rows = n.data(token, "SELECT count(*) FROM t").await.1["results"][0]["rows"][0][0].clone();
     assert!(!status.is_success() || rows == 1, "acknowledged ({status}) into what the database was before: {rows} rows");
     // The same of a stream that was open: its next statement isn't answered from the old data.
-    let pipeline = async |baton: Value, sql: &str| {
-        let body = json!({ "baton": baton, "requests": [{ "type": "execute", "stmt": { "sql": sql } }] });
-        let req = Request::post("/v3/pipeline").header("authorization", format!("Bearer {token}")).body(Body::from(body.to_string())).unwrap();
-        let r = sqlite_control::data::router(n.sqlite.clone()).oneshot(req).await.unwrap();
-        serde_json::from_slice::<Value>(&axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap()).unwrap_or(Value::Null)
-    };
-    let opened = pipeline(Value::Null, "BEGIN IMMEDIATE").await;
+    let opened = n.stream(token, &Value::Null, "BEGIN IMMEDIATE").await;
     n.ok("POST", &format!("{one}/restore"), json!({ "at_ms": then })).await;
-    let r = pipeline(opened["baton"].clone(), "INSERT INTO t VALUES (8)").await;
+    let r = n.stream(token, &opened["baton"], "INSERT INTO t VALUES (8)").await;
     assert_ne!(r["results"][0]["type"], "ok", "{r}");
     assert_eq!(n.data(token, "SELECT count(*) FROM t").await.1["results"][0]["rows"][0][0], 0);
 }
