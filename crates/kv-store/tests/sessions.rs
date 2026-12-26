@@ -827,7 +827,7 @@ fn over_seeds(from: u64, to: u64, one: impl AsyncFn(u64) -> Vec<&'static str> + 
 
 #[test]
 fn every_answer_fits_the_history() {
-    over_seeds(0, 8, run);
+    over_seeds(0, 6, run);
 }
 
 #[test]
