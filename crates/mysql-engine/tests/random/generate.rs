@@ -124,7 +124,7 @@ pub fn schema(r: &mut Rng) -> Schema {
             let prefix = if c.ty == "TEXT" { "(8)" } else { "" };
             format!("{}{prefix}{}", c.name, if r.pct(15) { " DESC" } else { "" })
         };
-        let second = columns.iter().position(|c| c.ty != "TEXT" && c.name != "id" && nullable[columns.iter().position(|x| x.name == c.name).unwrap()] == false);
+        let second = columns.iter().zip(&nullable).position(|(c, null)| c.ty != "TEXT" && c.name != "id" && !null);
         match (r.below(4), second) {
             (0, _) => parts.push("UNIQUE KEY (id)".into()),
             (1, Some(c)) => parts.push(format!("PRIMARY KEY ({}, id)", columns[c].name)),

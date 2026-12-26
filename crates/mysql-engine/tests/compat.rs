@@ -11,6 +11,8 @@
 //! ```
 //!
 //! Each of these drops every database and user of that server.
+//!
+//! Both servers are asked over MySQL's protocol, so that what is compared is what a client gets.
 
 #[path = "compat/script.rs"]
 mod script;
