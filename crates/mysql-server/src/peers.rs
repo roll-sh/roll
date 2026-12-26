@@ -19,6 +19,8 @@ pub struct Connections {
     pub(crate) statements: AtomicUsize,
     /// Rows their cursors keep.
     pub(crate) cursor_bytes: AtomicU64,
+    /// What their sleeping sessions hold.
+    asleep_bytes: AtomicU64,
 }
 
 /// Every database with a connection or loaded. An entry goes with the last who holds it.
@@ -31,7 +33,7 @@ impl ByDatabase {
         if let Some(c) = map.get(db).and_then(Weak::upgrade) {
             return c;
         }
-        let c = Arc::new(Connections { db: db.to_string(), all: Arc::downgrade(self), by_id: Mutex::default(), statements: AtomicUsize::new(0), cursor_bytes: AtomicU64::new(0) });
+        let c = Arc::new(Connections { db: db.to_string(), all: Arc::downgrade(self), by_id: Mutex::default(), statements: AtomicUsize::new(0), cursor_bytes: AtomicU64::new(0), asleep_bytes: AtomicU64::new(0) });
         map.insert(db.to_string(), Arc::downgrade(&c));
         c
     }
@@ -179,6 +181,36 @@ impl Connections {
         map.insert(id, handle.clone());
         drop(map);
         Some(Entry { handle, of: self.clone() })
+    }
+}
+
+/// A session asleep: a small value, counted among its database's.
+pub(crate) struct Asleep {
+    pub state: Box<[u8]>,
+    of: Arc<Connections>,
+}
+
+impl Asleep {
+    pub fn new(state: Vec<u8>, of: &Arc<Connections>) -> Asleep {
+        of.asleep_bytes.fetch_add(state.len() as u64, Ordering::Relaxed);
+        Asleep { state: state.into(), of: of.clone() }
+    }
+
+    /// The state, to go to another node.
+    pub fn take(&mut self) -> Vec<u8> {
+        self.of.asleep_bytes.fetch_sub(self.state.len() as u64, Ordering::Relaxed);
+        std::mem::take(&mut self.state).into_vec()
+    }
+
+    /// Whether all of the database's together hold more than `max`.
+    pub fn too_much(&self, max: u64) -> bool {
+        self.of.asleep_bytes.load(Ordering::Relaxed) > max
+    }
+}
+
+impl Drop for Asleep {
+    fn drop(&mut self) {
+        self.of.asleep_bytes.fetch_sub(self.state.len() as u64, Ordering::Relaxed);
     }
 }
 

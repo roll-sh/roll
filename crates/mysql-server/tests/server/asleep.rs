@@ -49,6 +49,18 @@ async fn a_database_unloads_under_its_idle_connections_and_wakes_with_a_query() 
     assert_eq!(a.ask(b"\x16begin").await[1], 3);
 }
 
+/// Sleeping costs a database nothing, so what it may leave in memory has an end.
+#[tokio::test]
+async fn sessions_that_hold_too_much_arent_kept_asleep() {
+    let s = server(Config { asleep_bytes: 100_000, ..quick() }, None).await;
+    let (mut a, mut b) = (Client::connect(s.addr, "app.my-1").await, Client::connect(s.addr, "app.my-1").await);
+    a.query(&format!("set {}", "x".repeat(60_000))).await.unwrap();
+    asleep(&s).await;
+    b.query(&format!("set {}", "x".repeat(60_000))).await.unwrap();
+    assert_eq!(b.recv().await, None);
+    assert_eq!(a.query("get").await.unwrap()[0].len(), 60_000);
+}
+
 #[tokio::test]
 async fn a_transaction_or_a_cursor_keeps_the_session_awake() {
     let s = server(quick(), None).await;
@@ -221,9 +233,11 @@ async fn a_connection_follows_its_database_from_node_to_node() {
     assert_eq!(c.query("get").await.unwrap()[0], "kept");
     assert_eq!(opened("b"), 2);
 
-    // Storage says somebody else has it: nothing is written any more, and who used it is closed.
+    // Storage says somebody else has it: nothing is written any more, and who used it is closed. (The
+    // transaction keeps it loaded until then.)
+    c.query("begin").await.unwrap();
     let closed = counts["b"].closed.load(SeqCst);
-    counts["b"].lost.notify_waiters();
+    counts["b"].lost.cancel();
     assert_eq!(c.recv().await, None);
     until("it is dropped", || nodes["b"].loaded() == 0).await;
     assert_eq!(counts["b"].closed.load(SeqCst), closed);

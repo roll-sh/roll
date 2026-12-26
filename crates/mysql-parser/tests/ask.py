@@ -154,6 +154,7 @@ def views(part):
         try:
             names = db.prepare(sql)[1]
             db.query(b"CREATE OR REPLACE VIEW v AS " + sql)
+            db.query(b"SET sql_mode = ''")  # ANSI_QUOTES would quote its names otherwise
             view = db.query(b"SHOW CREATE VIEW v")[1][1].split(" VIEW `v` AS ", 1)[1]
             view = view.replace("ask_views%d" % index, "ask")
         except Refused:

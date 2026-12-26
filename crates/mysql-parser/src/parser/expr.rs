@@ -36,6 +36,13 @@ pub enum Paren {
 
 impl Parser<'_> {
     pub fn expr(&mut self) -> Res<Expr> {
+        // A literal alone, as nearly all of a long VALUES or IN are, has nothing to climb for.
+        let literal = matches!(self.tok.kind, Tok::Int | Tok::Decimal | Tok::Float | Tok::String | Tok::Kw(Kw::NULL));
+        if literal && matches!(self.peek(1), Tok::Comma | Tok::RParen) {
+            let span = self.tok.span();
+            self.high = self.high.max(1);
+            return Ok(Expr { kind: ExprKind::Literal(self.literal()?), span });
+        }
         self.expr_at(OR, None)
     }
 
@@ -83,7 +90,7 @@ impl Parser<'_> {
             left = Expr { kind, span: self.since(start) };
             max = match level {
                 // An interval ends its sum: `d + INTERVAL 1 DAY * 2` is `(d + INTERVAL 1 DAY) * 2`.
-                ADD if matches!(left.kind, ExprKind::DateAdd { .. }) => COLLATE,
+                ADD if matches!(left.kind, ExprKind::DateAdd { .. }) => BIT_XOR,
                 TRUTH => AND,
                 PREDICATE => COMPARE,
                 _ => level,
@@ -325,7 +332,7 @@ impl Parser<'_> {
                 Interval::Function(expr) => return Ok((expr, max)),
                 Interval::Amount(amount, unit) => {
                     self.expect(Tok::Plus)?;
-                    max = AND;
+                    // It takes all it can, and is an operand like any other then.
                     let date = Box::new(self.expr_at(NOT, None)?);
                     ExprKind::DateAdd { date, amount: Box::new(amount), unit, subtract: false }
                 }
@@ -377,7 +384,11 @@ impl Parser<'_> {
                 };
                 first = Some(Expr { kind, span: p.since(start) });
             }
-            let mut list = vec![p.expr_at(OR, first)?];
+            let first = match first {
+                None => p.expr()?,
+                first => p.expr_at(OR, first)?,
+            };
+            let mut list = vec![first];
             while p.eat(Tok::Comma) {
                 list.push(p.expr()?);
             }

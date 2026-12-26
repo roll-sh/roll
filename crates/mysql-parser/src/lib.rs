@@ -10,6 +10,9 @@
 //! The text is UTF-8 outside string literals and comments: a connection with another
 //! `character_set_client` has its statements converted before they come here.
 
+// A variant's size is no matter where a tree holds one of it, or has it in a box already.
+#![allow(clippy::large_enum_variant)]
+
 pub mod ast;
 mod builtins;
 mod error;

@@ -7,6 +7,8 @@
 //! CHAR)` takes from the connection, the digits of `TIME(x)` and `TIMESTAMP(x)` (which the server prints
 //! as casts), and those of `JSON_VALUE` without RETURNING.
 
+use std::collections::{HashMap, HashSet};
+
 use crate::ast::*;
 use crate::parser::binary;
 
@@ -25,25 +27,27 @@ pub fn canonical(view: &mut Query) {
 /// A view's columns need names of their own that can be a table's: where an expression's text can't,
 /// or another column has it, the server makes one up.
 fn name_columns(items: &mut [SelectItem]) {
-    let mut taken: Vec<String> = Vec::with_capacity(items.len());
+    let mut taken: HashSet<String> = HashSet::with_capacity(items.len());
+    // How often a made-up name was wanted: `Name_exp_1`, `Name_exp_1_1`, `Name_exp_1_2`.
+    let mut wanted: HashMap<String, usize> = HashMap::new();
     for (i, item) in items.iter_mut().enumerate() {
         let SelectItem::Expr { expr, alias, name } = item else { continue };
         if alias.is_none() && !matches!(expr.kind, ExprKind::Column(_)) {
-            let has = |name: &str| taken.iter().any(|t| t.to_lowercase() == name.to_lowercase());
+            let has = |name: &str| taken.contains(&name.to_lowercase());
             let fits = !name.is_empty() && name.chars().count() <= 64 && !name.ends_with(char::is_whitespace);
             if !fits || has(name) {
                 let made = if fits { format!("Name_exp_{name}") } else { format!("Name_exp_{}", i + 1) };
-                let mut other = made.clone();
-                for n in 1.. {
-                    if !has(&other) {
-                        break;
-                    }
-                    other = format!("{made}_{n}");
+                let next = wanted.entry(made.to_lowercase()).or_insert(0);
+                let mut other = if *next == 0 { made.clone() } else { format!("{made}_{next}") };
+                *next += 1;
+                while has(&other) {
+                    other = format!("{made}_{next}");
+                    *next += 1;
                 }
                 *name = other;
             }
         }
-        taken.push(name.clone());
+        taken.insert(name.to_lowercase());
     }
 }
 
@@ -80,7 +84,11 @@ fn select(select: &mut Select) {
     select.options.no_cache = false;
     for item in &mut select.items {
         if let SelectItem::Expr { expr, .. } = item {
-            value(expr);
+            // Only here does the server keep NOT EXISTS as it is.
+            match &mut expr.kind {
+                ExprKind::Not(inner) if matches!(inner.kind, ExprKind::Exists(_)) => value(inner),
+                _ => value(expr),
+            }
         }
     }
     select.from.iter_mut().for_each(table);
@@ -125,7 +133,10 @@ fn value_here(expr: &mut Expr) {
         self::query(query);
     }
     match &mut expr.kind {
-        ExprKind::And(parts) | ExprKind::Or(parts) => return parts.iter_mut().for_each(condition),
+        ExprKind::And(parts) | ExprKind::Or(parts) => {
+            parts.iter_mut().for_each(condition);
+            return flatten(expr);
+        }
         ExprKind::Binary { op: BinaryOp::Xor, left, right } => {
             condition(left);
             return condition(right);
@@ -178,6 +189,23 @@ fn value_here(expr: &mut Expr) {
         }
         ExprKind::Exists(query) => exists(query),
         _ => {}
+    }
+}
+
+/// What became an AND within an AND is a part of it, and so for OR.
+fn flatten(expr: &mut Expr) {
+    let and = matches!(expr.kind, ExprKind::And(_));
+    let (ExprKind::And(parts) | ExprKind::Or(parts)) = &mut expr.kind else { return };
+    let same = |e: &Expr| if and { matches!(e.kind, ExprKind::And(_)) } else { matches!(e.kind, ExprKind::Or(_)) };
+    if parts.iter().any(same) {
+        *parts = std::mem::take(parts)
+            .into_iter()
+            .flat_map(|part| match part.kind {
+                ExprKind::And(inner) if and => inner,
+                ExprKind::Or(inner) if !and => inner,
+                kind => vec![Expr { kind, span: part.span }],
+            })
+            .collect();
     }
 }
 
@@ -241,7 +269,7 @@ fn negate_here(expr: &mut Expr) {
             let parts = std::mem::take(parts);
             let was_and = matches!(expr.kind, ExprKind::And(_));
             expr.kind = if was_and { ExprKind::Or(parts) } else { ExprKind::And(parts) };
-            return;
+            return flatten(expr);
         }
         ExprKind::Binary { op: BinaryOp::Xor, left, right } => {
             negate(left);
@@ -262,8 +290,13 @@ fn negate_here(expr: &mut Expr) {
         ExprKind::IsNull { not, .. }
         | ExprKind::IsTruth { not, .. }
         | ExprKind::Between { not, .. }
-        | ExprKind::InList { not, .. } => *not = !*not,
+        | ExprKind::InList { not, .. }
+        | ExprKind::InQuery { not, .. } => *not = !*not,
         ExprKind::Not(inner) => *expr = take(inner),
+        ExprKind::Exists(_) => {
+            let exists = Box::new(take(expr));
+            expr.kind = ExprKind::IsTruth { expr: exists, value: Some(false), not: false };
+        }
         _ if truth => expr.kind = ExprKind::Not(Box::new(take(expr))),
         _ => compare_with_zero(expr, BinaryOp::Eq),
     }

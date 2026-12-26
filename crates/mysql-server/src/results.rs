@@ -83,12 +83,20 @@ impl<'c> Results<'c> {
         }
     }
 
-    /// One row, which `fill` writes.
-    pub fn row(&mut self, fill: impl FnOnce(&mut Vec<u8>)) {
-        match &mut self.cursor {
-            Some(stash) => stash.push(fill),
-            None => self.out.packets.packet(fill),
+    /// One row, which `fill` writes; nothing of it stays if that fails.
+    pub fn row<E>(&mut self, fill: impl FnOnce(&mut Vec<u8>) -> Result<(), E>) -> Result<(), E> {
+        if let Some(stash) = &mut self.cursor {
+            return stash.push(fill);
         }
+        let packets = &mut self.out.packets;
+        let (at, seq) = (packets.out.len(), packets.seq);
+        let mut r = Ok(());
+        packets.packet(|o| r = fill(o));
+        if r.is_err() {
+            packets.out.truncate(at);
+            packets.seq = seq;
+        }
+        r
     }
 
     /// Wait until there is room for more rows: at once, or when the client has taken those before.
@@ -110,25 +118,49 @@ impl<'c> Results<'c> {
         }
     }
 
-    /// `LOAD DATA LOCAL`: ask the client for the file `name`. Only of a client that said it sends
-    /// files ([`cap::LOCAL_FILES`]).
-    pub async fn local_file(&mut self, name: &str) -> Result<LocalFile<'_, 'c>, Gone> {
+    /// `LOAD DATA LOCAL`: ask the client for the file `name`, which [`Results::file_chunk`] reads.
+    /// Only of a client that said it sends files ([`cap::LOCAL_FILES`]).
+    pub async fn open_file(&mut self, name: &[u8]) -> Result<(), Gone> {
         self.out.packets.packet(|o| response::local_file(o, name));
         self.out.flush().await?;
         self.listener.notify_one();
         let mut input = self.input.lock().await;
         input.packets.seq = self.out.packets.seq;
         input.frames = self.out.frames;
-        drop(input);
         self.file = true;
-        Ok(LocalFile { results: self })
+        Ok(())
+    }
+
+    /// The file's next bytes; `None` at its end.
+    pub async fn file_chunk(&mut self) -> Result<Option<Bytes>, Gone> {
+        if !self.file {
+            return Ok(None);
+        }
+        let mut input = self.input.lock().await;
+        let chunk = tokio::select! {
+            c = input.recv(self.max_packet, Duration::from_secs(30)) => c,
+            _ = self.out.close.cancelled() => Err(Broken::Gone),
+        };
+        match chunk {
+            Ok(c) if c.is_empty() => {
+                self.file = false;
+                self.out.answer(input.packets.seq, input.frames);
+                Ok(None)
+            }
+            Ok(c) => Ok(Some(c)),
+            Err(_) => {
+                self.file = false;
+                self.out.gone = true;
+                Err(Gone)
+            }
+        }
     }
 
     /// The statement is over: write its error, if it has one. Returns the cursor it left open.
     pub(crate) async fn finish(mut self, r: Result<(), SqlError>) -> Option<Stash> {
         while self.file {
             // The client sends all of its file, whatever became of the statement.
-            if (LocalFile { results: &mut self }).chunk().await.is_err() {
+            if self.file_chunk().await.is_err() {
                 return None;
             }
         }
@@ -149,39 +181,6 @@ impl<'c> Results<'c> {
         }
         self.out.packets.packet(|o| response::error(o, e.code, Some(&e.state), &e.message));
         None
-    }
-}
-
-/// A file the client is sending.
-pub struct LocalFile<'r, 'c> {
-    results: &'r mut Results<'c>,
-}
-
-impl LocalFile<'_, '_> {
-    /// Its next bytes; `None` at its end.
-    pub async fn chunk(&mut self) -> Result<Option<Bytes>, Gone> {
-        let r = &mut *self.results;
-        if !r.file {
-            return Ok(None);
-        }
-        let mut input = r.input.lock().await;
-        let chunk = tokio::select! {
-            c = input.recv(r.max_packet, Duration::from_secs(30)) => c,
-            _ = r.out.close.cancelled() => Err(Broken::Gone),
-        };
-        match chunk {
-            Ok(c) if c.is_empty() => {
-                r.file = false;
-                r.out.answer(input.packets.seq, input.frames);
-                Ok(None)
-            }
-            Ok(c) => Ok(Some(c)),
-            Err(_) => {
-                r.file = false;
-                r.out.gone = true;
-                Err(Gone)
-            }
-        }
     }
 }
 
@@ -207,14 +206,18 @@ impl Stash {
         Stash { rows: Vec::new(), at: 0, file: None, directory, bytes: 0, max, of, failed: None }
     }
 
-    fn push(&mut self, fill: impl FnOnce(&mut Vec<u8>)) {
+    fn push<E>(&mut self, fill: impl FnOnce(&mut Vec<u8>) -> Result<(), E>) -> Result<(), E> {
         let start = self.rows.len();
         self.rows.extend_from_slice(&[0; 4]);
-        fill(&mut self.rows);
+        if let Err(e) = fill(&mut self.rows) {
+            self.rows.truncate(start);
+            return Err(e);
+        }
         let len = self.rows.len() - start;
         self.rows[start..start + 4].copy_from_slice(&((len - 4) as u32).to_le_bytes());
         self.bytes += len as u64;
         self.of.cursor_bytes.fetch_add(len as u64, Ordering::Relaxed);
+        Ok(())
     }
 
     async fn spill(&mut self, all: bool) -> Result<(), Gone> {
