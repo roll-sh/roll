@@ -167,6 +167,35 @@ fn every_script_has_its_record() {
     assert!(recording || stale.is_empty(), "record these (ROLL_COMPAT=record):\n{}", stale.join("\n"));
 }
 
+/// What needs no server: the parser refuses what MySQL called a syntax error, in its words, and
+/// reads everything else.
+#[test]
+fn the_parser_reads_what_the_server_reads() {
+    let (mut wrong, mut read) = (Vec::new(), 0);
+    for (name, path) in scripts() {
+        let statements = script::parse(&std::fs::read_to_string(&path).unwrap());
+        let Ok(record) = recorded(&path, &statements) else { continue };
+        let mut modes: HashMap<String, mysql_parser::Mode> = HashMap::new();
+        for (s, was) in statements.iter().zip(record).filter(|(s, _)| !s.sql.is_empty() && !s.sql.starts_with("PREPARE")) {
+            let mode = modes.entry(s.session.clone()).or_default();
+            let refused = was.text.strip_prefix("  error 1064 42000 ").map(str::trim_end);
+            let ours = mysql_parser::parse(s.sql.as_bytes(), mode).err();
+            let said = ours.map(|e| target::escape(e.message.as_bytes()));
+            read += 1;
+            if said.as_deref() != refused && !(said.is_some() && was.text.starts_with("  error ") && refused.is_none()) {
+                wrong.push(format!("{name}: {}\n  MySQL: {}\n  here:  {}", s.sql, refused.unwrap_or("reads it"), said.as_deref().unwrap_or("reads it")));
+            }
+            let upper = s.sql.to_uppercase();
+            if upper.starts_with("SET") && upper.contains("SQL_MODE") && was.text.starts_with("  ok") {
+                mode.ansi_quotes = upper.contains("ANSI_QUOTES");
+                mode.pipes_as_concat = upper.contains("PIPES_AS_CONCAT");
+                mode.no_backslash_escapes = upper.contains("NO_BACKSLASH_ESCAPES");
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} of {read}:\n{}", wrong.len(), wrong.join("\n"));
+}
+
 /// A wrong answer: `part` is `answer`, or `columns` when only their definitions differ.
 struct Wrong {
     script: String,

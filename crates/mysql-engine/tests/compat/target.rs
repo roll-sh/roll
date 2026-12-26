@@ -146,7 +146,7 @@ fn printable(b: &[u8]) -> bool {
     b.iter().all(|b| (0x20..0x7f).contains(b))
 }
 
-fn escape(b: &[u8]) -> String {
+pub fn escape(b: &[u8]) -> String {
     let mut out = String::new();
     for chunk in b.utf8_chunks() {
         for c in chunk.valid().chars() {
