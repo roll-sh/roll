@@ -14,7 +14,7 @@ use futures::StreamExt;
 use hashbrown::{HashMap, HashSet};
 use parking_lot::{Mutex, RwLock};
 use std::collections::BTreeMap;
-use std::sync::Weak;
+use std::sync::{OnceLock, Weak};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use tenant_log::{Log, Opened, State, Tenant};
 use tokio::sync::{Notify, Semaphore};
@@ -118,7 +118,7 @@ impl Store {
             committed: AtomicU64::new(state.covered),
             visible: AtomicU64::new(state.covered),
             snapshots: Mutex::default(),
-            locks: Mutex::new(Locks::new(self.options.max_locks)),
+            locks: Mutex::new(Locks::new(self.options.lock_bytes)),
             txs: Mutex::default(),
             next_tx: AtomicU64::new(1),
             counters: Mutex::default(),
@@ -131,6 +131,7 @@ impl Store {
             is_gone: AtomicBool::new(false),
             gone: Mutex::default(),
             gone_now: Notify::new(),
+            meter: OnceLock::new(),
         });
         while let Some(frame) = replay.next().await {
             let frame = frame?;
@@ -240,6 +241,7 @@ pub(crate) struct DbInner {
     is_gone: AtomicBool,
     gone: Mutex<Option<String>>,
     gone_now: Notify,
+    meter: OnceLock<Box<dyn Fn(Used) + Send + Sync>>,
 }
 
 /// The task that merges tables, while there is one.
@@ -249,6 +251,16 @@ struct Merging {
     running: bool,
     /// Something changed since the task last looked for work.
     again: bool,
+}
+
+impl DbInner {
+    pub(crate) fn count(&self, used: Used) {
+        if let Some(meter) = self.meter.get()
+            && used != Used::default()
+        {
+            meter(used);
+        }
+    }
 }
 
 impl Drop for DbInner {
@@ -261,6 +273,11 @@ impl Drop for DbInner {
 }
 
 impl Db {
+    /// Tell `f` what every transaction did, as it ends. Set once.
+    pub fn meter(&self, f: impl Fn(Used) + Send + Sync + 'static) {
+        let _ = self.0.meter.set(Box::new(f));
+    }
+
     pub fn begin(&self, options: TxOptions) -> Result<Tx> {
         self.0.check()?;
         let id = self.0.next_tx.fetch_add(1, Relaxed);
@@ -425,6 +442,11 @@ impl DbInner {
         self.visible.load(Acquire)
     }
 
+    /// Bytes its transactions have on disk.
+    pub fn spilled(&self) -> u64 {
+        self.open_txs().iter().map(|t| t.spilled()).sum()
+    }
+
     fn open_txs(&self) -> Vec<Arc<TxInner>> {
         self.txs.lock().values().filter_map(Weak::upgrade).collect()
     }
@@ -476,7 +498,8 @@ impl DbInner {
             let flushed = store.flushed.notified();
             // What a cursor or a database that is gone keeps doesn't count: no flush frees it.
             let dbs: Vec<_> = store.open_dbs().into_iter().filter(|d| !d.is_gone.load(Acquire)).map(|d| (d.unflushed(), d)).collect();
-            if dbs.iter().map(|d| d.0).sum::<usize>() <= o.memtables_bytes {
+            let share = o.memtables_bytes / dbs.len().max(1);
+            if dbs.iter().map(|d| d.0).sum::<usize>() <= o.memtables_bytes || self.unflushed() <= share {
                 break;
             }
             if let Some((_, db)) = dbs.iter().max_by_key(|d| d.0) {

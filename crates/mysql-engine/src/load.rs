@@ -10,6 +10,7 @@
 use crate::api::{Done, Sink};
 use crate::catalog::{Column, DefaultValue, Relation, Table};
 use crate::dml::Changed;
+use crate::kept::Kept;
 use crate::names::Name;
 use crate::session::Session;
 use crate::statement::undone;
@@ -154,6 +155,9 @@ struct File<'a> {
     text: Vec<u8>,
     at: usize,
     ended: bool,
+    /// What is read of it and not written yet, in what the database's statements may keep.
+    kept: Kept,
+    rows: usize,
 }
 
 impl File<'_> {
@@ -172,7 +176,10 @@ impl File<'_> {
             let enough = (self.text.len() * 2).max(64 << 10);
             while self.text.len() < enough && !self.ended {
                 match self.sink.file_chunk().await? {
-                    Some(b) => self.text.extend_from_slice(&b),
+                    Some(b) => {
+                        self.kept.set(self.text.len() + b.len() + self.rows)?;
+                        self.text.extend_from_slice(&b);
+                    }
                     None => self.ended = true,
                 }
             }
@@ -312,9 +319,9 @@ impl Session {
         self.transaction.holds = true;
         let start = self.transaction.tx.as_deref().expect("just opened").statement();
         let made = Table { name: the_file().name, columns, ..Table::NONE };
-        let mut file = File { sink, format, text: Vec::new(), at: 0, ended: false };
+        let mut file = File { sink, format, text: Vec::new(), at: 0, ended: false, kept: Kept::new(self.engine.room.clone()), rows: 0 };
         let out = self.load_rows(&mut file, l.skip_lines, made, &otherwise, &insert).await;
-        self.temporary.forget(&the_file());
+        self.forget_lent(&the_file());
         self.rows_before = 0;
         let out = undone(self.transaction.tx.as_deref().expect("it is open"), start, out);
         self.statement_ended(&out).await?;
@@ -341,7 +348,7 @@ impl Session {
         let strict = self.env().mode.strict && matches!(&insert.kind, ast::StatementKind::Insert(i) if !i.ignore);
         // An error of a row comes after those of the rows before it.
         let mut wrong = None;
-        let mut say = |w: &mut Warnings, wrong: &mut Option<Error>, code, message: String| match strict {
+        let say = |w: &mut Warnings, wrong: &mut Option<Error>, code, message: String| match strict {
             true => drop(wrong.get_or_insert(Error::new(code, message))),
             false => w.warn(code, message),
         };
@@ -386,8 +393,11 @@ impl Session {
             if let Some(e) = wrong.take_if(|_| last) {
                 return Err(e);
             }
+            // A value takes more than its text does in the file.
+            file.rows = bytes;
+            file.kept.set(file.text.len() + bytes)?;
             self.rows_before = count - rows.len() as u64;
-            self.temporary.lend(the_file(), Arc::new(Relation::Made(made.clone(), Arc::new(rows))));
+            self.lend(the_file(), Arc::new(Relation::Made(made.clone(), Arc::new(rows))));
             let mut env = self.env();
             let c = self.change_with(insert, &[], &mut env).await;
             self.keep_env(env);

@@ -75,6 +75,6 @@ async fn a_clients_file_becomes_rows() {
     assert_eq!(load(&mut c, "", tsv).await, "Records: 0  Deleted: 0  Skipped: 0  Warnings: 0");
     assert_eq!(load(&mut c, "", &tsv.replace("name", "nope")).await, "1054 Unknown column 'nope' in 'field list'");
     assert_eq!(load(&mut c, "1\t2\n", "LOAD DATA LOCAL INFILE 'x' INTO TABLE nope").await, "1146 Table 'lq.nope' doesn't exist");
-    assert!(load(&mut c, "", "LOAD DATA INFILE '/x' INTO TABLE t").await.starts_with("1290 "));
+    assert!(load(&mut c, "", "LOAD DATA INFILE '/x' INTO TABLE t").await.starts_with("1045 "));
     assert_eq!(rows(&mut c, "SELECT id, name FROM t WHERE id > 6").await, ["7|seven", "8|"]);
 }

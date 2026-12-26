@@ -6,7 +6,8 @@ CREATE TABLE mysql.columns_priv (
   `Table_name` char(64) COLLATE utf8mb3_bin NOT NULL,
   `Column_name` char(64) COLLATE utf8mb3_bin NOT NULL,
   `Timestamp` timestamp NOT NULL,
-  `Column_priv` set('Select','Insert','Update','References') COLLATE utf8mb3_general_ci NOT NULL
+  `Column_priv` set('Select','Insert','Update','References') COLLATE utf8mb3_general_ci NOT NULL,
+  PRIMARY KEY (Host, User, Db, Table_name, Column_name)
 );
 CREATE TABLE mysql.db (
   `Host` char(255) COLLATE ascii_general_ci NOT NULL,
@@ -30,13 +31,15 @@ CREATE TABLE mysql.db (
   `Alter_routine_priv` enum('N','Y') COLLATE utf8mb3_general_ci NOT NULL,
   `Execute_priv` enum('N','Y') COLLATE utf8mb3_general_ci NOT NULL,
   `Event_priv` enum('N','Y') COLLATE utf8mb3_general_ci NOT NULL,
-  `Trigger_priv` enum('N','Y') COLLATE utf8mb3_general_ci NOT NULL
+  `Trigger_priv` enum('N','Y') COLLATE utf8mb3_general_ci NOT NULL,
+  PRIMARY KEY (Host, User, Db)
 );
 CREATE TABLE mysql.default_roles (
   `HOST` char(255) COLLATE ascii_general_ci NOT NULL,
   `USER` char(32) COLLATE utf8mb3_bin NOT NULL,
   `DEFAULT_ROLE_HOST` char(255) COLLATE ascii_general_ci NOT NULL,
-  `DEFAULT_ROLE_USER` char(32) COLLATE utf8mb3_bin NOT NULL
+  `DEFAULT_ROLE_USER` char(32) COLLATE utf8mb3_bin NOT NULL,
+  PRIMARY KEY (HOST, USER, DEFAULT_ROLE_HOST, DEFAULT_ROLE_USER)
 );
 CREATE TABLE mysql.func (
   `name` char(64) COLLATE utf8mb3_bin NOT NULL,
@@ -48,7 +51,8 @@ CREATE TABLE mysql.global_grants (
   `USER` char(32) COLLATE utf8mb3_bin NOT NULL,
   `HOST` char(255) COLLATE ascii_general_ci NOT NULL,
   `PRIV` char(32) COLLATE utf8mb3_general_ci NOT NULL,
-  `WITH_GRANT_OPTION` enum('N','Y') COLLATE utf8mb3_general_ci NOT NULL
+  `WITH_GRANT_OPTION` enum('N','Y') COLLATE utf8mb3_general_ci NOT NULL,
+  PRIMARY KEY (USER, HOST, PRIV)
 );
 CREATE TABLE mysql.innodb_index_stats (
   `database_name` varchar(64) COLLATE utf8mb3_bin NOT NULL,
@@ -80,7 +84,9 @@ CREATE TABLE mysql.procs_priv (
   `Routine_type` enum('FUNCTION','PROCEDURE') COLLATE utf8mb3_bin NOT NULL,
   `Grantor` varchar(288) COLLATE utf8mb3_bin NOT NULL,
   `Proc_priv` set('Execute','Alter Routine','Grant') COLLATE utf8mb3_general_ci NOT NULL,
-  `Timestamp` timestamp NOT NULL
+  `Timestamp` timestamp NOT NULL,
+  PRIMARY KEY (Host, User, Db, Routine_name, Routine_type),
+  KEY Grantor (Grantor)
 );
 CREATE TABLE mysql.proxies_priv (
   `Host` char(255) COLLATE ascii_general_ci NOT NULL,
@@ -89,14 +95,17 @@ CREATE TABLE mysql.proxies_priv (
   `Proxied_user` char(32) COLLATE utf8mb3_bin NOT NULL,
   `With_grant` tinyint(1) NOT NULL,
   `Grantor` varchar(288) COLLATE utf8mb3_bin NOT NULL,
-  `Timestamp` timestamp NOT NULL
+  `Timestamp` timestamp NOT NULL,
+  PRIMARY KEY (Host, User, Proxied_host, Proxied_user),
+  KEY Grantor (Grantor)
 );
 CREATE TABLE mysql.role_edges (
   `FROM_HOST` char(255) COLLATE ascii_general_ci NOT NULL,
   `FROM_USER` char(32) COLLATE utf8mb3_bin NOT NULL,
   `TO_HOST` char(255) COLLATE ascii_general_ci NOT NULL,
   `TO_USER` char(32) COLLATE utf8mb3_bin NOT NULL,
-  `WITH_ADMIN_OPTION` enum('N','Y') COLLATE utf8mb3_general_ci NOT NULL
+  `WITH_ADMIN_OPTION` enum('N','Y') COLLATE utf8mb3_general_ci NOT NULL,
+  PRIMARY KEY (FROM_HOST, FROM_USER, TO_HOST, TO_USER)
 );
 CREATE TABLE mysql.servers (
   `Server_name` char(64) COLLATE utf8mb3_general_ci NOT NULL,
@@ -117,7 +126,9 @@ CREATE TABLE mysql.tables_priv (
   `Grantor` varchar(288) COLLATE utf8mb3_bin NOT NULL,
   `Timestamp` timestamp NOT NULL,
   `Table_priv` set('Select','Insert','Update','Delete','Create','Drop','Grant','References','Index','Alter','Create View','Show view','Trigger') COLLATE utf8mb3_general_ci NOT NULL,
-  `Column_priv` set('Select','Insert','Update','References') COLLATE utf8mb3_general_ci NOT NULL
+  `Column_priv` set('Select','Insert','Update','References') COLLATE utf8mb3_general_ci NOT NULL,
+  PRIMARY KEY (Host, User, Db, Table_name),
+  KEY Grantor (Grantor)
 );
 CREATE TABLE mysql.time_zone (
   `Time_zone_id` int unsigned NOT NULL,
@@ -178,7 +189,8 @@ CREATE TABLE mysql.user (
   `Password_reuse_history` smallint unsigned,
   `Password_reuse_time` smallint unsigned,
   `Password_require_current` enum('N','Y') COLLATE utf8mb3_general_ci,
-  `User_attributes` json
+  `User_attributes` json,
+  PRIMARY KEY (Host, User)
 );
 CREATE TABLE performance_schema.data_locks (
   `ENGINE` varchar(32) COLLATE utf8mb4_0900_ai_ci NOT NULL,

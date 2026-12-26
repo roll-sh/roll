@@ -4,14 +4,14 @@ use crate::walk::{Deep, deep, deeper, owning};
 use crate::api::{Change, Column, ColumnFlags, Done, Sink};
 use crate::bind::change::{Insert, Target};
 use crate::bind::rules::Rules;
-use crate::bind::{Binder, Bound, Fail, Relations, Resolved, Settings};
+use crate::bind::{Binder, Bound, Fail, Naming, Reader, Relations, Resolved, Settings};
 use crate::catalog::{Relation, Table};
 use crate::dml::{self, Changed, OnDuplicate};
 use crate::error::from_store;
 use crate::exec::eval::{Scope, Stop};
 use crate::exec::{Cx, Run};
 use crate::family::{Family, Member, name_of, parent_of};
-use crate::kept::ENTRY;
+use crate::kept::{ENTRY, Kept};
 use crate::names::{Mode, Name};
 use crate::catalog::ProgramKind;
 use crate::programs::{self, Functions, conditions};
@@ -45,6 +45,7 @@ impl Session {
                 Err(e) => Err(e),
             };
             self.text = Default::default();
+            self.transaction.in_use = None;
             if let Err(e) = &out {
                 // A program's own statement noted it, and RESIGNAL passes one on.
                 if !matches!(s.kind, S::Call { .. } | S::Signal { .. }) || !self.noted(e) {
@@ -57,6 +58,8 @@ impl Session {
     }
 
     async fn dispatch(&mut self, s: &ast::Statement, text: &[u8], params: &Params, more: bool, sink: &mut dyn Sink) -> Result<()> {
+        self.renew_rights().await?;
+        self.rights.allow(&s.kind, self.database.as_deref())?;
         if self.programs.nested.is_some() && programs::steps::commits(&s.kind) {
             return Err(programs::ends_transaction());
         }
@@ -71,6 +74,9 @@ impl Session {
             },
             S::Insert(_) | S::Update(_) | S::Delete(_) => {
                 self.may_write()?;
+                // What a transaction changes is counted after each statement: one that has too much already
+                // gets no more.
+                self.rest.set(self.rest.bytes() + ENTRY)?;
                 let done = apart(|| self.change(s, params, more)).await?;
                 sink.done(&done).await
             }
@@ -100,7 +106,7 @@ impl Session {
                 self.completed(c, more, sink).await
             }
             S::Rollback(c) => {
-                self.roll_back().await;
+                self.roll_back().await?;
                 self.completed(c, more, sink).await
             }
             S::Savepoint(name) => {
@@ -187,7 +193,10 @@ impl Session {
                     let (value, ty) = self.user_vars.get(&v.name.to_lowercase()).cloned().unwrap_or((Value::Null, Type::new(Kind::Null)));
                     crate::api::Param { value, ty }
                 }).collect();
-                apart(|| self.run_prepared(id, params, "EXECUTE", sink)).await
+                self.programs.using = Some(using.clone());
+                let out = apart(|| self.run_prepared(id, params, "EXECUTE", sink)).await;
+                self.programs.using = None;
+                out
             }
             S::Deallocate(name) => {
                 let id = self.named(&name.name).ok_or_else(|| unknown_statement(&name.name, "DEALLOCATE PREPARE"))?;
@@ -201,7 +210,7 @@ impl Session {
                 let (v, ty) = apart(|| self.values(std::slice::from_ref(id), params)).await?.pop().expect("one value");
                 // Any value is a number, and what isn't one is 0. The id is its last 32 bits.
                 let n = if v.is_null() { 0 } else { mysql_types::cast::to_i64(&v, &ty, &mut self.env())? as u32 };
-                self.engine.processes.kill(n, *query, &self.login)?;
+                self.engine.processes.kill(n, *query, &self.login, self.rights.has_one_of("CONNECTION_ADMIN, SUPER"))?;
                 // It may have been its own: that one is told.
                 if self.killer.check().is_err() {
                     return Err(crate::api::interrupted());
@@ -243,10 +252,15 @@ impl Session {
                 sink.done(&done).await
             }
 
-            // Users are made through roll's API, where a password is only ever shown once.
             S::CreateUser(_) | S::AlterUser(_) | S::DropUser { .. } | S::RenameUser(_) | S::CreateRole { .. } | S::DropRole { .. }
             | S::SetRole(_) | S::SetDefaultRole { .. } | S::SetPassword(_) | S::Grant(_) | S::Revoke(_) => {
-                Err(Error::new(1227, "Access denied; users of this database are managed in roll (the dashboard, `roll mysql` or the API), not in SQL"))
+                if !matches!(s.kind, S::SetRole(_)) {
+                    self.may_write()?;
+                    self.commit().await?;
+                }
+                // On the heap, as all of the accounts' work: a statement's future is to stay small.
+                Box::pin(self.change_accounts(&s.kind)).await?;
+                self.ok(more, sink).await
             }
             S::Flush { what, .. } => {
                 self.flush(what).await?;
@@ -305,15 +319,18 @@ impl Session {
     }
 
     async fn bind_with(&mut self, env: &Env, params: &Params, mode: Mode, what: What<'_>, mut relations: Relations) -> Result<Meant> {
+        let reader = Reader { rights: self.rights.clone(), known: self.accounts.clone(), asker: self.explaining.then(|| self.rights.clone()) };
         let mut functions = Functions::new();
         // A table's rules and a view are the same whoever uses them.
-        let own = matches!(what, What::Rules(_) | What::View(_) | What::Updatable(_));
+        let own = matches!(what, What::Rules(_) | What::View(..) | What::Updatable(_));
         // Nor does LOCK TABLES say anything of what one is made of: `SHOW FIELDS FROM v` with `v` locked.
         let unlocked = TableLocks::default();
         loop {
             let missing = {
                 let vars = &self.vars;
+                let accounts = &self.accounts.settings;
                 let system = |scope, name: &str| match name.to_ascii_lowercase().as_str() {
+                    name if crate::access::is_setting(name) && scope != Some(ast::Scope::Session) => Ok(accounts.value(name)),
                     "warning_count" => Ok(count(self.warnings.count)),
                     "error_count" => Ok(count(self.warnings.kept.iter().filter(|w| w.level == mysql_types::error::Level::Error).count() as u64)),
                     "last_insert_id" | "identity" => Ok(count(self.last_insert_id)),
@@ -322,6 +339,7 @@ impl Session {
                 };
                 let settings = Settings {
                     env,
+                    reader: &reader,
                     database: self.database.as_deref(),
                     text: (&self.text.0, self.text.1),
                     only_full_group_by: vars.has_mode("ONLY_FULL_GROUP_BY"),
@@ -337,7 +355,9 @@ impl Session {
                 match deeper(|| what.bind(&mut b)) {
                     Ok(out) => {
                         let notes = std::mem::take(&mut b.notes);
+                        let locks = b.locks;
                         drop(b);
+                        self.transaction.holds |= locks;
                         if !own && !functions.is_empty() {
                             self.may_call(functions.keys()).await?;
                         }
@@ -382,16 +402,17 @@ impl Session {
         if self.locked.covers(n) {
             return self.engine.catalog.relation(&n.schema, &n.name).await;
         }
-        if mode == Mode::Write && !self.transaction.names.iter().any(|h| *h.name() == everything()) {
+        if mode == Mode::Write && !self.transaction.has(&everything(), Mode::Write) {
             let writes = self.lock_name(everything(), Mode::Write).await?;
             self.transaction.names.push(writes);
         }
-        let held = self.lock_name(n.clone(), mode).await?;
+        // A transaction of a million statements on one table has one lock on it.
+        let held = if self.transaction.has(n, mode) { None } else { Some(self.lock_name(n.clone(), mode).await?) };
         let found = self.engine.catalog.relation(&n.schema, &n.name).await?;
         if found.is_none() && self.engine.catalog.schema(&n.schema).await?.is_none() {
             return Err(crate::session::unknown_database(&n.schema));
         }
-        self.transaction.names.push(held);
+        self.transaction.names.extend(held);
         Ok(found)
     }
 
@@ -465,7 +486,7 @@ impl Session {
         let mut inner = self.inside(env, false);
         let tx = self.transaction.tx.as_deref().expect("just opened");
         let start = tx.statement();
-        let mut cx = Cx::new(tx, env, &mut self.user_vars, &self.killer, &self.engine.work);
+        let mut cx = Cx::new(tx, env, &mut self.user_vars, &self.killer, &self.engine);
         cx.locks = Some(&mut self.user_locks);
         cx.lock_reads = self.transaction.begun && tx.isolation() == Isolation::Serializable;
         cx.max_recursion = self.vars.number("cte_max_recursion_depth");
@@ -514,8 +535,9 @@ impl Session {
         let out = self.select_with(q, params, &mut env, sink).await;
         self.keep_env(env);
         let ended = self.statement_ended(&out).await;
-        self.found_rows = out?;
+        // First: a row the statement failed on may be lost.
         ended?;
+        self.found_rows = out?;
         self.row_count = -1;
         sink.done(&self.done(more)).await
     }
@@ -551,10 +573,9 @@ impl Session {
         let results = self.vars.results();
         let columns = columns(&plan, results);
         self.takes_snapshot();
-        self.transaction.holds |= !q.locking.is_empty();
         let mut inner = self.inside(env, false);
         let tx = self.transaction.tx.as_deref().expect("just opened");
-        let mut cx = Cx::new(tx, env, &mut self.user_vars, &self.killer, &self.engine.work);
+        let mut cx = Cx::new(tx, env, &mut self.user_vars, &self.killer, &self.engine);
         cx.locks = Some(&mut self.user_locks);
         cx.naps = matches!(&q.body, ast::QueryBody::Select(s) if s.from.is_empty());
         cx.lock_reads = self.transaction.begun && tx.isolation() == Isolation::Serializable;
@@ -569,7 +590,8 @@ impl Session {
 
     /// What PREPARE answers: how many parameters, and the columns.
     pub(crate) async fn describe(&mut self, text: &[u8]) -> Result<(u32, Vec<Column>)> {
-        let parsed = mysql_parser::parse(text, &self.parser()).map_err(crate::error::from_parser)?;
+        let mut tree = Kept::new(self.engine.room.clone());
+        let parsed = crate::kept::parse(text, &self.parser(), &mut tree).map_err(crate::error::from_parser)?;
         owning(parsed.height, self.described(parsed)).await
     }
 
@@ -580,6 +602,8 @@ impl Session {
         if matches!(parsed.statement.kind, S::Prepare { .. } | S::Execute { .. } | S::Deallocate(_)) {
             return Err(Error::new(1295, "This command is not supported in the prepared statement protocol yet"));
         }
+        self.renew_rights().await?;
+        self.rights.allow(&parsed.statement.kind, self.database.as_deref())?;
         let mut columns = vec![];
         if let S::Query(q) = &parsed.statement.kind {
             let env = self.env();
@@ -663,7 +687,7 @@ impl Session {
         let mut inner = self.inside(env, family.members.values().any(|m| m.has_triggers));
         let tx = self.transaction.tx.as_deref().expect("just opened");
         let start = tx.statement();
-        let mut cx = Cx::new(tx, env, &mut self.user_vars, &self.killer, &self.engine.work);
+        let mut cx = Cx::new(tx, env, &mut self.user_vars, &self.killer, &self.engine);
         cx.locks = Some(&mut self.user_locks);
         cx.max_recursion = max_recursion;
         cx.inner = inner.as_deref_mut();
@@ -709,8 +733,8 @@ impl Session {
     }
 
     /// A view's columns, and what its names are.
-    pub(crate) async fn bind_view(&mut self, env: &Env, q: &ast::Query) -> Result<(Vec<Output>, Resolved)> {
-        match self.bind(env, &[], Mode::Use, What::View(q)).await? {
+    pub(crate) async fn bind_view(&mut self, env: &Env, q: &ast::Query, naming: Naming) -> Result<(Vec<Output>, Resolved)> {
+        match self.bind(env, &[], Mode::Use, What::View(q, naming)).await? {
             Meant::View(columns, found) => Ok((columns, found)),
             _ => unreachable!("a view was bound"),
         }
@@ -771,7 +795,7 @@ impl Session {
         let alone = !self.transaction.begun && self.vars.on("autocommit");
         match out {
             Ok(_) if alone => return self.commit().await,
-            Err(e) if alone || matches!(e.code, 1213 | 1053) => self.roll_back().await,
+            Err(e) if alone || matches!(e.code, 1213 | 1053 | 4031) => return self.roll_back().await,
             // Nothing was read or written yet: what it looked at is nobody's again.
             _ if self.transaction.tx.is_none() => self.transaction.names.clear(),
             _ => {}
@@ -879,6 +903,17 @@ impl Session {
                 self.assign(base.as_ref(), name, &v, &ty)
             }
             SetItem::Variable { base: Some(b), name, .. } => Err(Error::new(1193, format!("Unknown system variable '{}.{}'", b.name, name.name))),
+            SetItem::Variable { scope: Some(ast::Scope::Global | ast::Scope::Persist | ast::Scope::PersistOnly), base: None, name, value } if crate::access::is_setting(&name.name) => {
+                let given = match value.as_ref().map(|e| (&e.kind, e)) {
+                    None => None,
+                    Some((ast::ExprKind::Column(c), _)) if c.table.is_none() => Some(c.name.name.clone()),
+                    Some((_, e)) => {
+                        let (v, ty) = self.values(std::slice::from_ref(e), params).await?.pop().expect("one value");
+                        Some(value::text(&v, &ty, &mysql_types::Zone::utc()).map_or(String::new(), |b| String::from_utf8_lossy(&b).into_owned()))
+                    }
+                };
+                Box::pin(self.set_account_setting(&name.name, given.as_deref())).await
+            }
             SetItem::Variable { scope, base: None, name, value } => {
                 let given = match value {
                     None => None,
@@ -1009,7 +1044,7 @@ async fn send_rows(cx: &mut Cx<'_>, plan: &Query, columns: &[Column], results: O
 /// with it already, and of a store that is gone there's nothing to undo.
 pub(crate) fn undone<T>(tx: &kv_store::Tx, start: kv_store::Savepoint, out: Result<T>) -> Result<T> {
     if let Err(e) = &out {
-        if !matches!(e.code, 1213 | 1053) {
+        if !matches!(e.code, 1213 | 1053 | 4031) {
             tx.rollback_to(start).map_err(from_store)?;
         }
     }
@@ -1033,7 +1068,8 @@ pub(crate) enum What<'a> {
     Update(&'a ast::Update),
     Delete(&'a ast::Delete),
     Rules(&'a Arc<Table>),
-    View(&'a ast::Query),
+    /// Only what it answers, and what its names are.
+    View(&'a ast::Query, Naming),
     /// Can rows be changed through it?
     Updatable(&'a crate::catalog::View),
     /// An expression beside no table.
@@ -1059,10 +1095,14 @@ impl What<'_> {
             What::Insert(i) => Meant::Insert(b.insert(i)?),
             What::Update(u) => Meant::Target(b.update(u)?),
             What::Delete(d) => Meant::Target(b.delete(d)?),
-            What::Rules(t) => Meant::Rules(b.rules(t)?),
+            What::Rules(t) => {
+                b.naming = Naming::Free;
+                Meant::Rules(b.rules(t)?)
+            }
             What::Updatable(v) => Meant::Updatable(b.updatable(v)?),
             What::Alone(e) => Meant::Alone(b.alone(e)?),
-            What::View(q) => {
+            What::View(q, naming) => {
+                b.naming = naming;
                 b.resolved = Some(Resolved::default());
                 let columns = b.query(q)?.columns;
                 Meant::View(columns, b.resolved.take().unwrap_or_default())
@@ -1103,7 +1143,7 @@ fn kept_type(v: Value, ty: Type, env: &Env) -> (Value, Type) {
 }
 
 /// A value as the client gets it.
-fn shown(v: &mut Value, ty: &Type, results: Option<Charset>, env: &Env) {
+pub(crate) fn shown(v: &mut Value, ty: &Type, results: Option<Charset>, env: &Env) {
     match v {
         Value::Timestamp(t) => *v = Value::DateTime(value::timestamp_local(*t, &env.zone)),
         Value::Bytes(b) if ty.is_string() && !ty.is_binary() => {
@@ -1120,7 +1160,7 @@ pub(crate) fn columns(q: &Query, results: Option<Collation>) -> Vec<Column> {
     q.columns.iter().map(|o| column(o, results)).collect()
 }
 
-fn column(o: &Output, results: Option<Collation>) -> Column {
+pub(crate) fn column(o: &Output, results: Option<Collation>) -> Column {
     let mut flags = ColumnFlags::default();
     let ty = &o.ty;
     let text = ty.is_string() && !ty.is_binary() || matches!(ty.kind, Kind::Enum | Kind::Set);
@@ -1147,6 +1187,7 @@ fn column(o: &Output, results: Option<Collation>) -> Column {
         let of = |kind| t.indexes.iter().filter(move |i| i.kind == kind);
         use crate::catalog::IndexKind as K;
         flags.set(ColumnFlags::PRI_KEY, of(K::Primary).any(has));
+        flags.set(ColumnFlags::PART_KEY, t.indexes.iter().any(|i| i.kind != K::Hidden && has(i)));
         flags.set(ColumnFlags::UNIQUE_KEY, of(K::Unique).any(|i| first(i) && t.parts(i).len() == 1));
         flags.set(ColumnFlags::MULTIPLE_KEY, of(K::Plain).any(first) || of(K::Unique).any(|i| first(i) && t.parts(i).len() > 1));
         flags.set(ColumnFlags::PART_KEY, t.indexes.iter().any(has));

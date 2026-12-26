@@ -161,7 +161,7 @@ impl Scope<'_> {
                     values.push(self.eval(a, row)?);
                 }
                 if function.0.volatility() != Volatility::Volatile {
-                    return Ok(function.0.eval(&values, self.env)?);
+                    return Ok(own(function.0.eval(&values, self.env)?, &values));
                 }
                 match self.answered() {
                     Some(v) => v,
@@ -356,6 +356,15 @@ impl Scope<'_> {
             Some(Answer::Rows(r, _)) => Ok(r.clone()),
             _ => Err(Stop::Needs(n, Want::Rows(rows))),
         }
+    }
+}
+
+/// LEFT, SUBSTRING or TRIM of a large text is a piece of its buffer: whoever kept the piece would keep all
+/// of it, and count the piece alone. Then it gets a buffer of its own.
+fn own(v: Value, args: &[Value]) -> Value {
+    match v {
+        Value::Bytes(b) if args.iter().any(|a| matches!(a, Value::Bytes(a) if a.len() > 2 * b.len() + 64)) => Value::bytes(b.to_vec()),
+        v => v,
     }
 }
 

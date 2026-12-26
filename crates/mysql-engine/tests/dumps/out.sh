@@ -12,7 +12,7 @@ new() { "$MYSQL_BIN/$1" "${@:2}"; }
 answers() { (cd "$HERE/../.."; ROLL_DUMPS=answers ROLL_DUMPS_URL=$1 ROLL_DUMPS_TO=$2 cargo test -q --test dumps answers > "$T/answers.log" 2>&1) || tail -5 "$T/answers.log"; }
 fill() { new mysql $A -e 'DROP DATABASE IF EXISTS shop' 2> /dev/null; new mysql $A --default-character-set=utf8mb4 < "$HERE/source.sql" 2>&1 | grep -v "Using a password"; }
 for tool in ${@:-mysqldump-8.4 mysqldump-8.4-tab mysqldump-8.0 mysqldump-5.7 mariadb-dump mydumper}; do
-  fill; new mysql $B -e 'DROP DATABASE IF EXISTS shop'; F=$T/$tool.sql
+  rm -f "$T"/*.txt; fill; new mysql $B -e 'DROP DATABASE IF EXISTS shop'; F=$T/$tool.sql
   case $tool in
     mysqldump-8.4) new mysqldump $A $ALL --databases shop > "$F" ;;
     mysqldump-8.4-tab) new mysqldump $A $ALL --single-transaction --quick --hex-blob --order-by-primary --tz-utc --set-gtid-purged=AUTO --source-data=0 --no-tablespaces --add-drop-database --databases shop > "$F" ;;

@@ -85,7 +85,7 @@ impl Session {
         let mut held = Vec::with_capacity(all.len());
         for (n, mode) in all {
             if OWN.iter().any(|o| o.eq_ignore_ascii_case(&n.schema)) {
-                return Err(Error::new(1044, format!("Access denied for user '{}'@'%' to database '{}'", self.login.user, n.schema)));
+                return Err(self.rights.no_schema(&n.schema));
             }
             held.push(self.lock_name(n, mode).await?);
         }
@@ -148,7 +148,7 @@ impl Session {
     async fn create_schema(&mut self, name: &str, options: &[DatabaseOption], if_not_exists: bool) -> Result<u64> {
         ddl::check_name(name).map_err(|e| if e.code == 1103 { Error::new(1102, format!("Incorrect database name '{name}'")) } else { e })?;
         if name.contains('/') || OWN.iter().any(|o| o.eq_ignore_ascii_case(name)) {
-            return Err(Error::new(1044, format!("Access denied for user '{}'@'%' to database '{name}'", self.login.user)));
+            return Err(self.rights.no_schema(name));
         }
         let _held = self.lock_name(Name { schema: name.into(), name: String::new() }, Mode::Alone).await?;
         if self.engine.catalog.schema(name).await?.is_some() {
@@ -293,7 +293,7 @@ impl Session {
                 // `CREATE TABLE … SELECT`: what the query answers are columns too.
                 let answers = match &c.query {
                     Some(q) => {
-                        let columns = self.bind_view(&env, q).await?.0;
+                        let columns = self.bind_view(&env, q, crate::bind::Naming::Read).await?.0;
                         self.statement_ended(&Ok(())).await?;
                         columns
                     }
@@ -377,7 +377,7 @@ impl Session {
         let auto = t.columns.iter().position(|c| c.auto_increment);
         let counter = self.engine.db.counter(t.id as u64).await.map_err(from_store)?;
         let hidden = self.engine.db.counter(t.id as u64 | crate::statement::HIDDEN).await.map_err(from_store)?;
-        let mut cx = Cx::new(tx, &mut env, &mut self.user_vars, &self.killer, &self.engine.work);
+        let mut cx = Cx::new(tx, &mut env, &mut self.user_vars, &self.killer, &self.engine);
         let w = Writer { rows: &to, tx: tx };
         let mut run = crate::exec::Run::new(plan);
         let mut count = 0;
@@ -595,13 +595,14 @@ impl Session {
         };
         let mut scan = change.tx.scan(rows.indexes[0].span.clone().into(), ScanOptions::default()).map_err(from_store)?;
         let mut row = vec![Value::Null; t.columns.len()];
+        let wanted = rows.wanted(&columns);
         loop {
             let batch = self.killer.guard(std::pin::pin!(scan.next_batch())).await?.map_err(from_store)?;
             if batch.is_empty() {
                 return Ok(());
             }
             for (key, stored) in batch.iter() {
-                rows.decode(stored, &columns, &mut row)?;
+                rows.fill(stored, &wanted, &mut row)?;
                 if t.indexes[index].kind == crate::catalog::IndexKind::FullText {
                     for (k, v) in crate::fulltext::entries(&rows, index, &row, key)? {
                         change.tx.load(k.into(), Some(v.into())).await.map_err(from_store)?;
@@ -753,7 +754,7 @@ impl Session {
     /// Every row as the new definition has it.
     async fn copy_rows(&mut self, change: &mut Change<'_>, old: &Table, x: &Altered, rules: &Rules) -> Result<u64> {
         let (from, to) = (Rows::new(Arc::new(old.clone()))?, Rows::new(Arc::new(x.table.clone()))?);
-        let all: Vec<usize> = (0..old.columns.len()).collect();
+        let all = from.wanted(&(0..old.columns.len()).collect::<Vec<_>>());
         let sources: Vec<Option<usize>> = x.table.columns.iter()
             .map(|c| alter::source(x, old, c).and_then(|s| old.columns.iter().position(|o| o.id == s.id)))
             .collect();
@@ -764,7 +765,7 @@ impl Session {
         env.writing = true;
         env.row = 0;
         let mut none = crate::kept::UserVars::default();
-        let mut cx = Cx::new(&change.tx, &mut env, &mut none, &self.killer, &self.engine.work);
+        let mut cx = Cx::new(&change.tx, &mut env, &mut none, &self.killer, &self.engine);
         let w = Writer { rows: &to, tx: &change.tx };
         let mut scan = change.tx.scan(from.indexes[0].span.clone().into(), ScanOptions::default()).map_err(from_store)?;
         let mut before = vec![Value::Null; old.columns.len()];
@@ -774,7 +775,7 @@ impl Session {
                 break;
             }
             for n in 0..batch.len() {
-                from.decode(batch.value(n), &all, &mut before)?;
+                from.fill(batch.value(n), &all, &mut before)?;
                 cx.env.row += 1;
                 let mut row = Vec::with_capacity(to.types.len());
                 for ((c, ty), source) in x.table.columns.iter().zip(to.types.iter()).zip(&sources) {

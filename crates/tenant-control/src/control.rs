@@ -21,7 +21,18 @@ pub trait Engine: Send + Sync + 'static {
     /// Let database `id` go on this node: its requests end, and what it acknowledged is stored.
     /// Nothing if it isn't open here.
     fn close<'a>(&'a self, id: &'a str) -> Fut<'a, anyhow::Result<()>>;
+    /// Database `id` is another node's now. As [`Engine::close`], unless its connections can follow.
+    fn leave<'a>(&'a self, id: &'a str) -> Fut<'a, anyhow::Result<()>> {
+        self.close(id)
+    }
     fn is_open(&self, id: &str) -> bool;
+    /// Whether this node is to keep database `id`'s lease: it is open, or clients wait on it here.
+    fn in_use(&self, id: &str) -> bool {
+        self.is_open(id)
+    }
+    /// Open `d` and let it go again as after a request: what a node that died left in its log is put
+    /// in order.
+    fn wake<'a>(&'a self, d: &'a Database) -> Fut<'a, Result<()>>;
     /// Delete the product's own rows of a database that is gone for good (tokens, users).
     fn forget(&self, c: &code_sql::Conn<'_>, id: &str) -> code_sql::Result<()>;
 }
@@ -31,6 +42,20 @@ pub type OnBranch = Box<dyn Fn(&Database, &Database) -> std::result::Result<(), 
 
 /// Told the id of each database that is gone for good.
 pub type OnPurged = Box<dyn Fn(&str) + Send + Sync>;
+
+/// The databases of a workspace project, by id.
+pub type InProject = Box<dyn Fn(&str) -> std::result::Result<Vec<String>, String> + Send + Sync>;
+
+/// Who pays for a database. All of an account's databases share what one account may have of a node.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Payer {
+    pub account: String,
+    /// How much of that its plan gives it, in percent.
+    pub percent: u8,
+}
+
+/// The payer of database `id`; `None` for one that no account pays for (the operator's).
+pub type PaidBy = Box<dyn Fn(&str) -> std::result::Result<Option<Payer>, String> + Send + Sync>;
 
 /// What a caller may set.
 #[derive(Clone, Debug, Default, serde::Deserialize)]
@@ -49,6 +74,8 @@ pub struct Control {
     cluster: OnceLock<Arc<Cluster>>,
     on_branch: OnceLock<OnBranch>,
     on_purged: OnceLock<OnPurged>,
+    in_project: OnceLock<InProject>,
+    paid_by: OnceLock<PaidBy>,
 }
 
 /// How long a database may take to be made. One whose maker died before it was done is purged then.
@@ -61,7 +88,7 @@ fn history(days: i64) -> Duration {
 impl Control {
     /// `usage` is made first, from the same catalog, so that the engine can count in it.
     pub fn new(catalog: Catalog, log: Arc<Log>, usage: Arc<Usage>, engine: Arc<dyn Engine>, region: &str) -> Arc<Self> {
-        Arc::new(Self { catalog, log, usage, engine, region: region.to_string(), cluster: OnceLock::new(), on_branch: OnceLock::new(), on_purged: OnceLock::new() })
+        Arc::new(Self { catalog, log, usage, engine, region: region.to_string(), cluster: OnceLock::new(), on_branch: OnceLock::new(), on_purged: OnceLock::new(), in_project: OnceLock::new(), paid_by: OnceLock::new() })
     }
 
     pub fn product(&self) -> Product {
@@ -80,7 +107,7 @@ impl Control {
     pub fn join(self: &Arc<Self>, cluster: Arc<Cluster>) {
         if self.cluster.set(cluster.clone()).is_ok() {
             tokio::spawn(crate::cluster::release_idle_leases(Arc::downgrade(self)));
-            tokio::spawn(crate::cluster::let_go_of_lost(Arc::downgrade(self), cluster.subscribe_ownership()));
+            tokio::spawn(crate::cluster::follow_leases(Arc::downgrade(self), cluster.subscribe_ownership()));
         }
     }
 
@@ -96,6 +123,32 @@ impl Control {
     /// Tell `f` of each database purged (rolld takes it off its project). Set once.
     pub fn on_purged(&self, f: OnPurged) {
         let _ = self.on_purged.set(f);
+    }
+
+    /// How `?project=` finds a project's databases (rolld asks the workspace). Set once.
+    pub fn in_project(&self, f: InProject) {
+        let _ = self.in_project.set(f);
+    }
+
+    /// How a database's payer is found (rolld asks the workspace and billing). Set once.
+    pub fn paid_by(&self, f: PaidBy) {
+        let _ = self.paid_by.set(f);
+    }
+
+    /// Who pays for database `id`. One that nobody pays for, or whose payer can't be found just now,
+    /// is on its own, with what one database may have.
+    pub fn payer(&self, id: &str) -> Payer {
+        let found = self.paid_by.get().map_or(Ok(None), |f| f(id));
+        let found = found.unwrap_or_else(|e| {
+            tracing::warn!(id, error = %e, "finding who pays for a database failed: it's counted by itself");
+            None
+        });
+        found.unwrap_or_else(|| Payer { account: id.to_string(), percent: 100 })
+    }
+
+    pub(crate) fn project_databases(&self, project: &str) -> Result<Vec<String>> {
+        let find = self.in_project.get().ok_or_else(|| Error::Invalid("project: there are no projects here".into()))?;
+        find(project).map_err(|e| Error::Internal(anyhow::anyhow!("reading a project's databases: {e}")))
     }
 
     fn check(&self, d: &Database) -> Result<()> {
@@ -234,6 +287,11 @@ impl Control {
             self.log.set_retention(&d.tenant, history(d.history_days)).await?;
         }
         self.catalog.update(&d)?;
+        // A restore may have put its data elsewhere meanwhile, with the history it had.
+        let now = self.catalog.live(id)?;
+        if now.tenant != d.tenant {
+            self.log.set_retention(&now.tenant, history(d.history_days)).await?;
+        }
         Ok(d)
     }
 

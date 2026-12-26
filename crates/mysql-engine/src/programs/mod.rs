@@ -24,11 +24,13 @@ mod run;
 pub mod steps;
 pub(crate) use define::names_of;
 
+use crate::access::rights::Rights;
 use crate::catalog::programs::Kind;
 use crate::catalog::{Made, Routine, Table, same_name};
 use crate::error::from_parser;
 use crate::exec::Cx;
 use crate::family::name_of;
+use crate::kept::Kept;
 use crate::names::{Held, Mode, Name};
 use crate::session::Session;
 use crate::vars::{Context, Vars};
@@ -60,6 +62,8 @@ pub struct State {
     pub nested: Option<Nested>,
     /// PREPARE's and EXECUTE's text is at work: it sees no variables.
     pub dynamic: bool,
+    /// The variables of `EXECUTE … USING`, for the OUT parameters of the CALL it runs.
+    pub using: Option<Vec<Ident>>,
     /// Relations of the statement that was bound last, when it may run programs.
     used: Vec<Name>,
     /// It calls stored functions.
@@ -90,6 +94,7 @@ struct Call {
     definer: Option<String>,
     /// The caller's, to be given back.
     context: Context,
+    rights: Arc<Rights>,
     database: Option<String>,
     dynamic: bool,
     /// Nobody drops it while it runs.
@@ -107,6 +112,8 @@ pub struct Frame {
     handling: Vec<Handling>,
     /// What the values and the cursors' rows take.
     bytes: usize,
+    /// The same, counted in the database's memory.
+    kept: Kept,
 }
 
 #[derive(Default)]
@@ -203,6 +210,7 @@ impl Frame {
     }
 
     fn declare(&mut self, name: &str, ty: Type, value: Value) -> Result<()> {
+        let value = value.own();
         self.charge(value.heap_size())?;
         let scope = self.scopes.last_mut().expect("a program has its parameters' at least");
         scope.variables.push(Variable { name: name.into(), ty, value });
@@ -220,7 +228,12 @@ impl Frame {
     fn forget(&mut self, s: &Scope) {
         let variables: usize = s.variables.iter().map(|v| v.value.heap_size()).sum();
         let cursors: usize = s.cursors.iter().flatten().map(|c| c.bytes).sum();
-        self.bytes = self.bytes.saturating_sub(variables + cursors);
+        self.give(variables + cursors);
+    }
+
+    fn give(&mut self, bytes: usize) {
+        self.bytes = self.bytes.saturating_sub(bytes);
+        self.kept.is(self.bytes);
     }
 
     fn charge(&mut self, bytes: usize) -> Result<()> {
@@ -228,11 +241,16 @@ impl Frame {
         if self.bytes > KEPT {
             return Err(Error::new(3170, format!("Memory capacity of {KEPT} bytes for a stored program's variables and cursors exceeded.")));
         }
-        Ok(())
+        self.kept.set(self.bytes)
     }
 }
 
 impl State {
+    /// A program runs, or a statement of one.
+    pub fn at_work(&self) -> bool {
+        self.nested.is_some() || !self.calls.is_empty()
+    }
+
     /// The variables a statement sees.
     pub fn locals(&self) -> Option<&Frame> {
         if self.dynamic { None } else { self.calls.last().map(|c| &c.frame) }
@@ -323,7 +341,11 @@ impl Session {
     pub(crate) fn outside(&mut self, inner: Option<Box<Session>>) {
         let Some(mut s) = inner else { return };
         // Definitions they used stay as they are until the transaction ends.
-        self.transaction.names.append(&mut s.transaction.names);
+        for held in std::mem::take(&mut s.transaction.names) {
+            if !self.transaction.has(held.name(), held.mode()) {
+                self.transaction.names.push(held);
+            }
+        }
         self.vars = std::mem::take(&mut s.vars);
         self.temporary = std::mem::take(&mut s.temporary);
         self.transaction.holds |= s.transaction.holds;
@@ -331,7 +353,9 @@ impl Session {
     }
 
     /// A program's settings in place of the caller's.
-    fn enter(&mut self, e: Entry<'_>, program: Arc<Program>, frame: Frame) -> Result<()> {
+    fn enter(&mut self, e: Entry<'_>, program: Arc<Program>, mut frame: Frame) -> Result<()> {
+        frame.kept = Kept::new(self.engine.room.clone());
+        frame.kept.set(frame.bytes)?;
         let p = &self.programs;
         let above = p.nested.as_ref().map_or(&[][..], |n| &n.above);
         let same = above.iter().chain(p.calls.iter().map(|c| &c.name)).filter(|n| **n == e.name).count() as u64;
@@ -348,12 +372,14 @@ impl Session {
         if above.len() + p.calls.len() >= MAX_DEPTH {
             return Err(Error::new(1436, format!("Thread stack overrun: stored programs call one another more than {MAX_DEPTH} levels deep")));
         }
+        let rights = if e.invoker { self.rights.clone() } else { self.rights.of_definer(&self.accounts, &e.made.definer)? };
         let context = self.vars.context();
         self.vars.set_made(e.made)?;
         let database = self.database.replace(e.schema.into());
         let dynamic = std::mem::take(&mut self.programs.dynamic);
         let definer = (!e.invoker).then(|| e.made.definer.clone());
-        self.programs.calls.push(Call { name: e.name, program, frame, returns: e.returns, definer, context, database, dynamic, _held: e.held });
+        let rights = std::mem::replace(&mut self.rights, rights);
+        self.programs.calls.push(Call { name: e.name, program, frame, returns: e.returns, definer, context, rights, database, dynamic, _held: e.held });
         Ok(())
     }
 
@@ -361,6 +387,7 @@ impl Session {
     fn leave(&mut self) -> Frame {
         let c = self.programs.calls.pop().expect("a program was entered");
         self.vars.set_context(c.context);
+        self.rights = c.rights;
         self.database = c.database;
         self.programs.dynamic = c.dynamic;
         c.frame
@@ -377,9 +404,9 @@ impl Session {
     /// A routine, its name locked until the transaction ends.
     pub(crate) async fn load_routine(&mut self, n: &Name, kind: Kind) -> Result<Option<Arc<Routine>>> {
         debug_assert!(matches!(kind, Kind::Function | Kind::Procedure));
-        let held = self.lock_name(n.clone(), Mode::Use).await?;
+        let held = if self.transaction.has(n, Mode::Use) { None } else { Some(self.lock_name(n.clone(), Mode::Use).await?) };
         let found = self.engine.catalog.routine(n).await?;
-        self.transaction.names.push(held);
+        self.transaction.names.extend(held);
         Ok(found)
     }
 
@@ -410,9 +437,9 @@ impl Session {
             let (ty, before) = (old.ty.clone(), old.value.heap_size());
             let v = self.converted(v, from, &ty, &name.name);
             let frame = &mut self.programs.call().frame;
-            frame.bytes = frame.bytes.saturating_sub(before);
+            frame.give(before);
             // One that can't be is NULL from here on, for whoever handles the error.
-            let (v, out) = v.map_or_else(|e| (Value::Null, Err(e)), |v| (v, Ok(())));
+            let (v, out) = v.map_or_else(|e| (Value::Null, Err(e)), |v| (v.own(), Ok(())));
             frame.charge(v.heap_size())?;
             let its = frame.scopes.iter_mut().rev().flat_map(|s| s.variables.iter_mut().rev()).find(|x| same_name(&x.name, &name.name));
             its.expect("it was there").value = v;

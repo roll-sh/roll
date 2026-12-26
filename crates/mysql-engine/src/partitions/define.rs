@@ -406,7 +406,7 @@ impl Session {
         let all: Vec<usize> = (0..old.columns.len()).collect();
         let mut env = self.env();
         let mut none = crate::kept::UserVars::default();
-        let mut cx = Cx::new(&change.tx, &mut env, &mut none, &self.killer, &self.engine.work);
+        let mut cx = Cx::new(&change.tx, &mut env, &mut none, &self.killer, &self.engine);
         let w = Writer { rows: &to, tx: &change.tx };
         let (at, place) = rules.partition.as_ref().expect("a partitioned table");
         let mut expressions = Expressions::new(Arc::from([]));
@@ -481,7 +481,7 @@ impl Session {
         let (back, into) = (Rows::new(Arc::new(other.clone()))?, Rows::new(Arc::new(new.clone()))?);
         let mut env = self.env();
         let mut none = crate::kept::UserVars::default();
-        let mut cx = Cx::new(&change.tx, &mut env, &mut none, &self.killer, &self.engine.work);
+        let mut cx = Cx::new(&change.tx, &mut env, &mut none, &self.killer, &self.engine);
         let (at, place) = rules.partition.as_ref().expect("a partitioned table");
         let mut expressions = Expressions::new(Arc::from([]));
         let all: Vec<usize> = (0..other.columns.len()).collect();

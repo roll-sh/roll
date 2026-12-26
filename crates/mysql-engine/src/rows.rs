@@ -38,6 +38,12 @@ pub struct Entries {
     kept_types: Vec<Type>,
 }
 
+/// Columns to be read of every row: by their ids, which is how a row is laid out, and where each goes.
+pub struct Wanted {
+    ids: Vec<usize>,
+    places: Vec<usize>,
+}
+
 impl Rows {
     pub fn new(table: Arc<Table>) -> Result<Rows> {
         let types: Arc<[Type]> = table.columns.iter().map(|c| c.ty.to_type()).collect::<Result<_>>()?;
@@ -63,18 +69,28 @@ impl Rows {
         out.into()
     }
 
-    /// Fill `columns` (places in a statement's row, rising) of `row`, from `at` on.
-    pub fn decode(&self, stored: &Bytes, columns: &[usize], row: &mut [Value]) -> Result<()> {
+    /// Some columns, by their places in a statement's row, as [`Rows::fill`] finds them.
+    pub fn wanted(&self, columns: &[usize]) -> Wanted {
         // The definition's order is not the ids' once a column was moved or dropped.
-        let mut wanted: Vec<(usize, usize)> = columns.iter().map(|c| (self.table.columns[*c].id as usize, *c)).collect();
-        wanted.sort_unstable();
-        let ids: Vec<usize> = wanted.iter().map(|w| w.0).collect();
-        let mut values = Vec::with_capacity(ids.len());
-        codec::decode(stored, &self.stored, &ids, &mut values)?;
-        for ((_, c), v) in wanted.into_iter().zip(values) {
-            row[c] = match v {
+        let mut all: Vec<(usize, usize)> = columns.iter().map(|c| (self.table.columns[*c].id as usize, *c)).collect();
+        all.sort_unstable();
+        let (ids, places) = all.into_iter().unzip();
+        Wanted { ids, places }
+    }
+
+    /// Fill `columns` (places in a statement's row, rising) of `row`.
+    pub fn decode(&self, stored: &Bytes, columns: &[usize], row: &mut [Value]) -> Result<()> {
+        self.fill(stored, &self.wanted(columns), row)
+    }
+
+    /// [`Rows::decode`] for one row of many.
+    pub fn fill(&self, stored: &Bytes, wanted: &Wanted, row: &mut [Value]) -> Result<()> {
+        let mut values = Vec::with_capacity(wanted.ids.len());
+        codec::decode(stored, &self.stored, &wanted.ids, &mut values)?;
+        for (c, v) in wanted.places.iter().zip(values) {
+            row[*c] = match v {
                 Some(v) => v,
-                None => self.absent(c)?,
+                None => self.absent(*c)?,
             };
         }
         Ok(())

@@ -33,7 +33,7 @@ async fn main() {
     let spill = tempfile::tempdir().unwrap();
     let store = kv_store::Store::new(log.clone(), kv_store::StoreOptions { spill_dir: Some(spill.path().into()), ..Default::default() }).unwrap();
     store.create("mysql/my-1", Duration::from_secs(3600)).await.unwrap();
-    let node = Node::new(Config::default(), Arc::new(Users::default()), Mysql { store, work: mysql_engine::Work::new(Default::default()) });
+    let node = Node::new(Config::default(), Arc::new(Users::default()), Mysql { store, work: mysql_engine::Work::new(mysql_engine::WorkOptions::new(std::env::temp_dir())).unwrap() });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(node.clone().serve_listener(listener, None));

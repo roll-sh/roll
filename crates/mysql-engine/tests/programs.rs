@@ -4,7 +4,8 @@
 
 mod support;
 
-use mysql_engine::Access;
+use mysql_engine::{Access, Param};
+use mysql_types::{Collation, Kind, Type, Value};
 use std::time::Duration;
 use support::Server;
 
@@ -82,7 +83,9 @@ async fn a_program_is_part_of_the_statement_that_runs_it() {
     assert_eq!(a.run("SELECT f(4); SELECT a FROM l").await, "4\n4");
     // What a user may only read is not written through a program either.
     let mut r = s.connect_as(Some("test"), Access::ReadOnly).await;
-    assert!(r.run("SELECT f(5)").await.starts_with("1142 "));
+    assert!(r.run("SELECT f(5)").await.starts_with("1370 "));
+    a.run("CREATE VIEW w AS SELECT f(6) AS x").await;
+    assert!(r.run("SELECT x FROM w").await.starts_with("1142 "));
     assert!(r.run("CALL ends()").await.starts_with("1370 "));
     assert_eq!(a.run("SELECT a FROM l").await, "4");
 }
@@ -114,6 +117,19 @@ async fn an_enabled_event_is_refused_and_says_why() {
     // A dump's, as SHOW CREATE EVENT wrote it: the rest of the dump is to go on.
     assert_eq!(c.run("CREATE DEFINER=`root`@`%` EVENT d ON SCHEDULE EVERY 1 DAY STARTS '2024-01-01 00:00:00' ON COMPLETION NOT PRESERVE ENABLE DO SELECT 1; DROP EVENT d").await, "ok 0\nok 0");
     assert_eq!(c.run("SELECT EVENT_NAME, STATUS, INTERVAL_VALUE, INTERVAL_FIELD FROM information_schema.EVENTS").await, "e|DISABLED|1|HOUR");
+}
+
+#[tokio::test]
+async fn a_prepared_calls_out_parameters_are_a_row_of_their_own() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    assert_eq!(c.run("CREATE PROCEDURE p(IN a INT, OUT b DECIMAL(5,2), INOUT c VARCHAR(20)) BEGIN SET b = a / 2; SET c = CONCAT(c, 'x'); SELECT a; END").await, "ok 0");
+    let p = c.0.prepare(b"CALL p(?, ?, ?)").await.unwrap();
+    let int = |n| Param { value: Value::Int(n), ty: Type::int(Kind::BigInt, false) };
+    let text = Param { value: Value::str("c"), ty: Type::varchar(1, Collation::DEFAULT) };
+    let mut out = support::Text::default();
+    c.0.execute_prepared(p.id, vec![int(3), int(0), text], &mut out).await.unwrap();
+    assert_eq!(out.lines, ["3", "1.50|cx", "ok 0"]);
 }
 
 /// Definitions change while others use them: nobody waits for ever, nobody meets half a definition, and no

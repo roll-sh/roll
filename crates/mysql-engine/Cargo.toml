@@ -7,6 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+budget = { path = "../budget" }
 kv-store = { path = "../kv-store" }
 mysql-parser = { path = "../mysql-parser" }
 mysql-types = { path = "../mysql-types" }
@@ -15,6 +16,7 @@ async-trait.workspace = true
 base64.workspace = true
 bytes.workspace = true
 futures.workspace = true
+roll-crypto.workspace = true
 serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
 stacker.workspace = true

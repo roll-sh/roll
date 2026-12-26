@@ -2,6 +2,8 @@
 
 use bytes::Bytes;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
 /// A commit's place in its database's history: the log position of its frame.
@@ -12,7 +14,8 @@ pub enum Error {
     /// 1205. The statement is to be rolled back ([`crate::Tx::rollback_to`]), the transaction lives.
     #[error("Lock wait timeout exceeded; try restarting transaction")]
     LockWaitTimeout,
-    /// 1213. The transaction was rolled back already and its locks are gone.
+    /// 1213: the transaction was rolled back already and its locks are gone. If what it saw could not
+    /// be stored, [`Error::Gone`] comes instead.
     #[error("Deadlock found when trying to get lock; try restarting transaction")]
     Deadlock,
     /// 3572: `NOWAIT` met a lock.
@@ -21,10 +24,14 @@ pub enum Error {
     /// 1206. The statement is to be rolled back.
     #[error("The total number of locks exceeds the lock table size")]
     TooManyLocks,
-    /// The transaction wrote more than the node lets one spill, or has room for. It is to be rolled
-    /// back.
-    #[error("the transaction is too large: more than {0} bytes of changes")]
+    /// The open transactions of the database changed more than they may keep. This one is to be
+    /// rolled back.
+    #[error("the changes of open transactions are too large: more than {0} bytes")]
     TooLarge(u64),
+    /// All databases' open transactions together changed more than the node keeps. This one is to be
+    /// rolled back, and may go through later.
+    #[error("this server has no room for a large transaction at the moment")]
+    NoRoom,
     /// The transaction was forgotten: nothing used it for [`StoreOptions::tx_idle`], and it was rolled
     /// back, its locks gone. Never a deadlock, and nothing to try again unasked: the client believes
     /// that it's still in it.
@@ -39,7 +46,7 @@ pub enum Error {
     /// The database was closed, or its log failed or was taken over by another node: drop it and
     /// open it again (where it lives now). A commit answered with this may or may not have
     /// happened.
-    #[error("the database is closed here: {0}")]
+    #[error("the database is closed here, and what was being committed may or may not be stored: {0}")]
     Gone(String),
     #[error(transparent)]
     Log(#[from] tenant_log::Error),
@@ -59,8 +66,10 @@ pub struct StoreOptions {
     pub disk_cache: Option<(PathBuf, u64)>,
     /// A database writes its memory out once it holds this much.
     pub memtable_bytes: usize,
-    /// All databases' unflushed memory: over it, the largest is written out; at twice as much
-    /// commits wait for that.
+    /// All databases' unflushed memory: over it, the largest is written out. At twice as much the
+    /// commits of those databases wait that have more than their share of it, so that one whose
+    /// tables storage doesn't take holds up only itself. (Its uploads end with the storage client's
+    /// own timeout and are tried again.)
     pub memtables_bytes: usize,
     /// Databases whose tables are merged at the same time.
     pub merges: usize,
@@ -68,13 +77,14 @@ pub struct StoreOptions {
     pub tx_memory: usize,
     /// Where large transactions spill. `None`: a transaction is refused at `tx_memory`.
     pub spill_dir: Option<PathBuf>,
-    /// The most one transaction may spill.
+    /// The most the open transactions of one database may have spilled together: well below
+    /// `spill_bytes_all`, or a database could refuse the others theirs.
     pub spill_bytes: u64,
     /// The most all transactions of the node may have spilled.
     pub spill_bytes_all: u64,
-    /// The most locks the transactions of one database may hold together: rows, and stretches of an
-    /// index. (A scan's locks at REPEATABLE READ are one stretch.) About 150 bytes each.
-    pub max_locks: usize,
+    /// Memory for the locks the transactions of one database hold: rows, and stretches of an index.
+    /// (A scan's locks at REPEATABLE READ are one stretch.) Each takes its key and about 150 bytes.
+    pub lock_bytes: usize,
     /// A transaction that nothing used for this long is rolled back. The time starts when the last
     /// call and the last [`crate::InUse`] are over.
     pub tx_idle: Duration,
@@ -101,7 +111,7 @@ impl Default for StoreOptions {
             spill_dir: None,
             spill_bytes: 16 << 30,
             spill_bytes_all: 64 << 30,
-            max_locks: 1 << 20,
+            lock_bytes: 64 << 20,
             tx_idle: Duration::from_secs(600),
             table_bytes: 32 << 20,
             block_bytes: 32 << 10,
@@ -125,11 +135,13 @@ pub struct TxOptions {
     pub isolation: Isolation,
     /// `innodb_lock_wait_timeout`.
     pub lock_wait: Duration,
+    /// Counts what it does, beside whoever counts for the database.
+    pub tally: Arc<Tally>,
 }
 
 impl Default for TxOptions {
     fn default() -> Self {
-        Self { isolation: Isolation::default(), lock_wait: Duration::from_secs(50) }
+        Self { isolation: Isolation::default(), lock_wait: Duration::from_secs(50), tally: Arc::default() }
     }
 }
 
@@ -288,6 +300,31 @@ pub struct Savepoint(pub(crate) u64);
 pub struct Estimate {
     pub rows: u64,
     pub bytes: u64,
+}
+
+/// What a transaction did, for whoever counts it ([`crate::Db::meter`]). An index's entry is a row.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Used {
+    pub rows_read: u64,
+    /// Also those it took back.
+    pub rows_written: u64,
+    /// 1 when it was stored.
+    pub commits: u64,
+}
+
+/// Counts what the transactions that got it ([`TxOptions::tally`]) do, one after the other: a
+/// session's.
+#[derive(Debug, Default)]
+pub struct Tally {
+    pub(crate) read: AtomicU64,
+    pub(crate) written: AtomicU64,
+}
+
+impl Tally {
+    /// All until now (without commits).
+    pub fn used(&self) -> Used {
+        Used { rows_read: self.read.load(Relaxed), rows_written: self.written.load(Relaxed), commits: 0 }
+    }
 }
 
 /// Rows of a scan. Keys share one buffer, values point into the blocks they were read from.

@@ -37,6 +37,9 @@ impl tenant_control::Engine for Told {
     fn is_open(&self, _: &str) -> bool {
         false
     }
+    fn wake<'a>(&'a self, _: &'a Database) -> Fut<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
     fn forget(&self, c: &code_sql::Conn<'_>, id: &str) -> code_sql::Result<()> {
         mysql_control::users::forget(c, id)
     }
@@ -128,6 +131,8 @@ async fn a_user_is_let_in_by_its_password_until_it_changes() {
     let detail = n.ok("GET", &format!("/v1/mysql/databases/{id}"), Value::Null).await;
     assert_eq!((detail["users"][1]["name"].as_str(), detail["users"][1].get("password")), (Some("report"), None));
 
+    // Connections of the old password end, and so do a deleted user's.
+    assert_eq!(std::mem::take(&mut *n.told.ended.lock().unwrap()), [format!("report.{id}")]);
     n.ok("DELETE", &format!("{users}/report"), Value::Null).await;
     assert!(login("report").is_none());
     assert_eq!(*n.told.ended.lock().unwrap(), [format!("report.{id}")]);

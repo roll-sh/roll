@@ -1,9 +1,10 @@
 //! Reading a table by one of its indexes.
 
+use super::work::{Charge, row_size};
 use super::{BATCH, Block, Cx};
 use crate::error::from_store;
 use crate::plan::{self, Access, Scan, Wait};
-use crate::rows::Rows;
+use crate::rows::{Rows, Wanted};
 use bytes::Bytes;
 use kv_store::{Cursor, Direction, KeyRange, LockCursor, LockMode, LockScan, OnLocked, ScanOptions};
 use mysql_types::codec::{KeyPart, encode_key};
@@ -18,12 +19,18 @@ const BATCH_KEYS: usize = 1024;
 pub struct ScanCursor {
     scan: Arc<Scan>,
     rows: Rows,
+    wanted: Wanted,
     base: Row,
     /// What is still to be read, in the order it is given.
     ranges: VecDeque<KeyRange>,
     open: Option<Open>,
     lock: Option<plan::Lock>,
+    /// The rows given last, if they are many bytes.
+    flight: Option<Charge>,
 }
+
+/// A batch of more bytes is counted.
+const LONG: usize = 256 << 10;
 
 enum Open {
     Plain(Cursor),
@@ -50,7 +57,7 @@ impl ScanCursor {
             }
         }
         let Some(head) = heads.first().cloned() else {
-            return Ok(ScanCursor { scan, rows, base, ranges: VecDeque::new(), open: None, lock: None });
+            return Ok(ScanCursor { wanted: rows.wanted(&scan.columns), flight: None, scan, rows, base, ranges: VecDeque::new(), open: None, lock: None });
         };
         let parts = &e.parts[scan.partitions.is_some() as usize..];
         let mut ranges = Vec::new();
@@ -97,7 +104,7 @@ impl ScanCursor {
             ranges.reverse();
         }
         let lock = scan.lock.or(cx.lock_reads.then_some(plan::Lock { exclusive: false, wait: Wait::Yes }));
-        Ok(ScanCursor { scan, rows, base, ranges: ranges.into(), open: None, lock })
+        Ok(ScanCursor { wanted: rows.wanted(&scan.columns), scan, rows, base, ranges: ranges.into(), open: None, lock, flight: None })
     }
 
     /// The next rows, at least one; `None` at the end.
@@ -121,6 +128,14 @@ impl ScanCursor {
                 Some(Open::Locked(_)) => self.locked(cx, block).await?,
             };
             if !out.is_empty() {
+                // Most are small. One of long rows counts until the next is asked for.
+                let bytes: usize = out.iter().map(|r| row_size(r)).sum();
+                if let Some(c) = &mut self.flight {
+                    c.clear();
+                }
+                if bytes > LONG {
+                    self.flight.get_or_insert_with(|| cx.charge()).add(bytes)?;
+                }
                 return Ok(Some(out));
             }
         }
@@ -230,13 +245,13 @@ impl ScanCursor {
     }
 
     fn fill(&self, stored: &Bytes, row: &mut Row) -> Result<()> {
-        self.rows.decode(stored, &self.scan.columns, &mut row[self.scan.first_slot..])
+        self.rows.fill(stored, &self.wanted, &mut row[self.scan.first_slot..])
     }
 
     fn fill_from(&self, key: &[u8], value: &Bytes, row: &mut Row) -> Result<()> {
         let own = &mut row[self.scan.first_slot..];
         match self.scan.index {
-            0 => self.rows.decode(value, &self.scan.columns, own),
+            0 => self.rows.fill(value, &self.wanted, own),
             n => self.rows.decode_entry(n, key, value, &self.scan.columns, own),
         }
     }

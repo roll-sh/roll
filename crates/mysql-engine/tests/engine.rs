@@ -3,7 +3,7 @@
 
 mod support;
 
-use mysql_engine::{Access, Awake, WorkOptions};
+use mysql_engine::{Access, Awake};
 use support::Server;
 
 #[tokio::test]
@@ -134,9 +134,10 @@ async fn a_reader_only_reads() {
     s.connect(Some("test")).await.run("CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (1)").await;
     let mut c = s.connect_as(Some("test"), Access::ReadOnly).await;
     assert_eq!(c.run("SELECT * FROM t").await, "1");
-    for sql in ["INSERT INTO t VALUES (2)", "UPDATE t SET id = 3", "DELETE FROM t", "DROP TABLE t", "CREATE DATABASE x", "SELECT * FROM t FOR UPDATE"] {
+    for sql in ["INSERT INTO t VALUES (2)", "UPDATE t SET id = 3", "DELETE FROM t", "DROP TABLE t", "SELECT * FROM t FOR UPDATE"] {
         assert!(c.run(sql).await.starts_with("1142 "), "{sql}");
     }
+    assert!(c.run("CREATE DATABASE x").await.starts_with("1044 "));
 }
 
 #[tokio::test]
@@ -242,7 +243,7 @@ async fn applications_can_ask_what_there_is() {
     assert_eq!(c.run("SHOW CREATE TABLE t").await, format!("t|{created}"));
     assert_eq!(c.run("SELECT column_name, column_type, column_key FROM information_schema.columns WHERE table_schema = 'test' ORDER BY ordinal_position").await, "id|int|PRI\nn|varchar(20)|UNI");
     assert_eq!(c.run("SHOW FULL TABLES WHERE Table_type = 'BASE TABLE'").await, "t|BASE TABLE");
-    assert_eq!(c.run("SELECT user, plugin FROM mysql.user").await, "app|caching_sha2_password");
+    assert_eq!(c.run("SELECT user, plugin FROM mysql.user WHERE user <> 'roll'").await, "app|caching_sha2_password");
     assert_eq!(c.run("ANALYZE TABLE t").await, "test.t|analyze|status|OK");
     assert_eq!(c.run("CREATE TABLE u (k INT PRIMARY KEY) SELECT id AS k, n, 1.5 AS d FROM t; SELECT * FROM u").await, "ok 1\n1|a|1.5");
 }
@@ -286,7 +287,7 @@ async fn locked_tables_and_names_are_waited_for() {
 /// What doesn't fit in memory gives the same rows by way of the disk, and leaves nothing behind.
 #[tokio::test]
 async fn small_memory_changes_no_answer() {
-    let (small, large) = (Server::with(WorkOptions { statement_memory: 32 << 10, ..WorkOptions::default() }).await, Server::start().await);
+    let (small, large) = (Server::with(|o| o.statement_memory = 32 << 10).await, Server::start().await);
     let (mut a, mut b) = (small.connect(Some("test")).await, large.connect(Some("test")).await);
     let rows: Vec<String> = (0..4000).map(|n| format!("({n}, {}, 'text {}')", n * 7919 % 1500, n * 31 % 2003)).collect();
     for c in [&mut a, &mut b] {
@@ -316,7 +317,7 @@ async fn small_memory_changes_no_answer() {
 
 #[tokio::test]
 async fn a_statement_that_needs_too_much_fails_alone() {
-    let s = Server::with(WorkOptions { statement_memory: 32 << 10, statement_most: 300 << 10, statement_disk: 100 << 10, ..WorkOptions::default() }).await;
+    let s = Server::with(|o| (o.statement_memory, o.statement_most, o.statement_disk) = (32 << 10, 300 << 10, 100 << 10)).await;
     let mut c = s.connect(Some("test")).await;
     c.run("SET cte_max_recursion_depth = 100000, group_concat_max_len = 10000000").await;
     let rows = "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 3000)";
@@ -545,7 +546,7 @@ async fn rows_are_locked_by_the_index_that_finds_them() {
 #[tokio::test]
 async fn a_forgotten_transaction_lets_its_database_and_others_go() {
     let forgets = kv_store::StoreOptions { tx_idle: std::time::Duration::from_millis(200), ..Default::default() };
-    let s = Server::on(WorkOptions::default(), forgets).await;
+    let s = Server::on(|_| {}, forgets).await;
     let (mut a, mut b) = (s.connect(Some("test")).await, s.connect(Some("test")).await);
     let nap = async |mut c: support::Client| {
         for _ in 0..100 {
@@ -566,10 +567,61 @@ async fn a_forgotten_transaction_lets_its_database_and_others_go() {
     a = nap(a).await;
     b.run("SET lock_wait_timeout = 1").await;
     assert_eq!(b.run("ALTER TABLE t ADD n INT").await, "ok 0");
-    assert!(a.run("COMMIT").await.starts_with("1213 "));
+    assert!(a.run("COMMIT").await.starts_with("4031 "));
+    // The connection ends with it: nobody goes on in autocommit, believing to be in their transaction.
+    assert!(a.run("SELECT 1").await.starts_with("1927 "));
+    a = s.connect(Some("test")).await;
+    // A statement that takes longer than that is no idle transaction.
+    assert_eq!(a.run("BEGIN; SELECT id, SLEEP(0.9) FROM t; SELECT id FROM t; COMMIT").await, "ok 0\n1|0\n1\nok 0");
     assert_eq!(a.run("SELECT * FROM t").await, "1|NULL");
     // One that only read, in a session without autocommit.
     a.run("SET autocommit = 0; SELECT * FROM t").await;
     a = nap(a).await;
     assert_eq!(a.run("SELECT * FROM t").await, "1|NULL");
+}
+
+/// The newest rows of a join and the ends of an index are read, and no more than that.
+#[tokio::test]
+async fn a_few_rows_in_order_are_read_without_the_others() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE u (id INT PRIMARY KEY, name VARCHAR(20)); CREATE TABLE p (id INT PRIMARY KEY, u INT, at INT, KEY (at), KEY (u))").await;
+    let users: Vec<String> = (0..200).map(|n| format!("({n}, 'user {n}')")).collect();
+    let posts: Vec<String> = (0..5000).map(|n| format!("({n}, {}, {})", n % 200, if n % 10 == 0 { "NULL".into() } else { (n * 7919 % 5003).to_string() })).collect();
+    c.run(&format!("INSERT INTO u VALUES {}; INSERT INTO p VALUES {}; CREATE TABLE q (id INT, u INT, at INT); INSERT INTO q SELECT * FROM p", users.join(","), posts.join(","))).await;
+    // With no index the same rows, by reading and sorting everything.
+    for (query, reads) in [
+        ("SELECT p.id, u.name FROM p JOIN u ON u.id = p.u ORDER BY p.at DESC LIMIT 20", "index|at"),
+        ("SELECT p.id, u.name FROM p LEFT JOIN u ON u.id = p.u AND u.id < 100 ORDER BY p.at DESC LIMIT 5, 10", "index|at"),
+        ("SELECT p.id, u.name FROM p JOIN u ON u.id = p.u WHERE p.at < 3000 ORDER BY p.at DESC LIMIT 7", "range|at"),
+        ("SELECT p.id, y.id FROM p LEFT JOIN u y ON y.id = p.u + 190 ORDER BY y.id DESC, p.id LIMIT 4", ""),
+        ("SELECT p.id FROM p WHERE p.id > 100 ORDER BY p.at DESC LIMIT 3", "index|at"),
+        ("SELECT MAX(p.at) FROM p", "index|at"),
+        ("SELECT MIN(p.at) FROM p WHERE p.at > 10", "range|at"),
+        ("SELECT MIN(p.at) FROM p", "index|at"),
+        ("SELECT MAX(p.at) + 1 FROM p WHERE p.u = 3 HAVING MAX(p.at) > 0", ""),
+        ("SELECT MAX(p.at) FROM p WHERE p.at > 9000", ""),
+    ] {
+        let plain = query.replace("FROM p", "FROM q AS p");
+        assert_eq!(c.run(query).await, c.run(&plain).await, "{query}");
+        let plan = c.run(&format!("EXPLAIN {query}")).await;
+        let by = plan.lines().next().unwrap().split('|').collect::<Vec<_>>();
+        let (access, key) = reads.split_once('|').unwrap_or((by[4], by[6]));
+        assert_eq!((by[4], by[6]), (access, key), "{query}\n{plan}");
+        assert!(reads.is_empty() || !plan.contains("filesort"), "{query}\n{plan}");
+    }
+}
+
+/// Nobody has to say ANALYZE TABLE, and an index made later counts too.
+#[tokio::test]
+async fn the_index_that_finds_fewer_rows_is_taken() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, flag INT, ref INT, day INT, KEY (flag), KEY (ref))").await;
+    let rows: Vec<String> = (0..3000).map(|n| format!("({n}, {}, {}, {})", n % 2, n % 700, n % 1500)).collect();
+    c.run(&format!("INSERT INTO t VALUES {}", rows.join(","))).await;
+    let key = async |c: &mut support::Client, on: &str| c.run(&format!("EXPLAIN SELECT * FROM t WHERE {on}")).await.split('|').nth(6).unwrap().to_string();
+    assert_eq!(key(&mut c, "flag = 1 AND ref = 77").await, "ref");
+    c.run("ALTER TABLE t ADD KEY (day)").await;
+    assert_eq!(key(&mut c, "flag = 1 AND day = 7 AND ref = 7").await, "day");
 }

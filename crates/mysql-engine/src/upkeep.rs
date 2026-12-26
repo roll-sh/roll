@@ -13,7 +13,9 @@ use mysql_types::{Error, Kind, Result, Type, Value};
 use std::sync::Arc;
 
 /// Entries of an index that are looked at: enough for a guess, and a fraction of a second.
-const SAMPLE: usize = 20_000;
+pub const SAMPLE: usize = 20_000;
+/// The same for a statement that waits for its plan: some milliseconds.
+pub const GLANCE: usize = 1_000;
 
 /// About how many rows a table has, without reading them.
 pub async fn row_estimate(db: &Db, t: &Table) -> Result<u64> {
@@ -23,10 +25,10 @@ pub async fn row_estimate(db: &Db, t: &Table) -> Result<u64> {
 
 /// Count the different values of each index's first parts, in a sample from its beginning, and
 /// take the rest to be like it.
-pub async fn sample(db: &Db, t: &Table) -> Result<Stats> {
+pub async fn sample(db: &Db, t: &Table, most: usize) -> Result<Stats> {
     let rows = row_estimate(db, t).await?;
     let layout = crate::rows::Rows::new(Arc::new(t.clone()))?;
-    let mut out = Stats { rows, ..Stats::default() };
+    let mut out = Stats { rows, sampled: rows, ..Stats::default() };
     let tx = db.begin(TxOptions::default()).map_err(from_store)?;
     for (n, i) in t.indexes.iter().enumerate().filter(|(_, i)| !matches!(i.kind, IndexKind::Hidden | IndexKind::FullText)) {
         let e = &layout.indexes[n];
@@ -38,10 +40,10 @@ pub async fn sample(db: &Db, t: &Table) -> Result<Stats> {
         let mut distinct = vec![0u64; e.parts.len()];
         let mut before: Vec<Vec<u8>> = Vec::new();
         let mut seen = 0;
-        let options = ScanOptions { limit_hint: SAMPLE, ..ScanOptions::default() };
+        let options = ScanOptions { limit_hint: most, ..ScanOptions::default() };
         let mut scan = tx.scan(e.span.clone().into(), options).map_err(from_store)?;
         let mut row = vec![Value::Null; t.columns.len()];
-        while seen < SAMPLE {
+        while seen < most {
             let batch = scan.next_batch().await.map_err(from_store)?;
             if batch.is_empty() {
                 break;
@@ -66,10 +68,10 @@ pub async fn sample(db: &Db, t: &Table) -> Result<Stats> {
         }
         // All of a small table was seen. Of a larger one the sample says how often a value repeats;
         // a value that is new in every row goes on being new.
-        let scale = if seen < SAMPLE { 1.0 } else { (rows as f64 / seen as f64).max(1.0) };
+        let scale = if seen < most { 1.0 } else { (rows as f64 / seen as f64).max(1.0) };
         out.distinct.insert(i.id, distinct.into_iter().map(|d| if d as usize * 10 > seen { d as f64 * scale } else { d as f64 }).collect());
     }
-    tx.rollback().await;
+    tx.rollback().await.map_err(from_store)?;
     Ok(out)
 }
 

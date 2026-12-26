@@ -492,6 +492,8 @@ pub struct StoredCall {
     pub routine: Arc<crate::catalog::Routine>,
     /// `f(1)`: errors about what it answers name the call.
     pub text: String,
+    /// The definer of the view that calls it.
+    pub by: Option<String>,
 }
 
 impl Expr {

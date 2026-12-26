@@ -60,6 +60,9 @@ pub(crate) struct TxInner {
     /// ([`crate::db::Store::now_ms`]).
     calls: AtomicUsize,
     used_ms: AtomicU64,
+    tally: Arc<Tally>,
+    /// What it said when this began.
+    began: Used,
 }
 
 /// What came of asking for a lock.
@@ -125,6 +128,8 @@ impl TxInner {
             saw: AtomicU64::new(0),
             calls: AtomicUsize::new(0),
             used_ms: AtomicU64::new(db.store.now_ms()),
+            began: o.tally.used(),
+            tally: o.tally,
             db,
         })
     }
@@ -166,6 +171,12 @@ impl TxInner {
         }
         self.db.locks.lock().release(self.id);
         self.db.txs.lock().remove(&self.id);
+        let now = self.tally.used();
+        self.db.count(Used { rows_read: now.rows_read - self.began.rows_read, rows_written: now.rows_written - self.began.rows_written, commits: 0 });
+    }
+
+    fn reads(&self, rows: usize) {
+        self.tally.read.fetch_add(rows as u64, Relaxed);
     }
 
     pub fn end_if_idle(&self, since_ms: u64) {
@@ -237,20 +248,22 @@ impl TxInner {
             }
             Verdict::Deadlock => {
                 self.end(Over::Deadlock);
-                self.settle().await;
+                self.settle().await?;
                 Err(Error::Deadlock)
             }
             Verdict::Gone => Err(self.db.gone_error()),
         }
     }
 
-    /// The transaction is over: wait until what it saw is stored. (If it never is, the database is
-    /// gone, as everybody will be told.)
-    async fn settle(&self) {
+    /// The transaction is over: wait until what it saw is stored. [`Error::Gone`]: it may never be,
+    /// and nothing that was found in it may be told.
+    async fn settle(&self) -> Result<()> {
         let saw = self.saw.load(Acquire);
-        if saw > self.db.visible() {
-            let _ = self.db.stored(saw).await;
-        }
+        if saw > self.db.visible() { self.db.stored(saw).await } else { Ok(()) }
+    }
+
+    pub fn spilled(&self) -> u64 {
+        self.state.lock().writes.disk_bytes()
     }
 
     /// Its own change of `key`.
@@ -328,23 +341,24 @@ impl TxInner {
     }
 
     async fn write(&self, key: Bytes, value: Value) -> Result<()> {
+        self.tally.written.fetch_add(1, Relaxed);
         let options = &self.db.store.options;
-        let (rows, n, disk) = {
+        let (rows, n) = {
             let mut st = self.state.lock();
             st.writes.put(key, value);
             if st.writes.bytes() <= options.tx_memory {
                 return Ok(());
             }
-            (st.writes.sorted(), st.writes.n, st.writes.disk_bytes())
+            (st.writes.sorted(), st.writes.n)
         };
         if options.spill_dir.is_none() {
             return Err(Error::TooLarge(options.tx_memory as u64));
         }
-        if disk > options.spill_bytes {
+        if self.db.spilled() > options.spill_bytes {
             return Err(Error::TooLarge(options.spill_bytes));
         }
         if self.db.store.cache.spilled.load(Relaxed) > options.spill_bytes_all {
-            return Err(Error::TooLarge(disk));
+            return Err(Error::NoRoom);
         }
         let keys = rows.iter().map(|r| r.0.clone()).collect();
         let run = writes::spill(self.db.store.clone(), rows).await?;
@@ -469,6 +483,7 @@ impl Tx {
     /// [`LockMode::Shared`] scan instead: the engine asks for that.
     pub async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
         let _call = self.0.call()?;
+        self.0.reads(1);
         self.get_plain(key).await
     }
 
@@ -512,6 +527,7 @@ impl Tx {
     /// The rows of `keys`, in their order, read together.
     pub async fn multi_get(&self, keys: &[Bytes]) -> Result<Vec<Option<Bytes>>> {
         let _call = self.0.call()?;
+        self.0.reads(keys.len());
         // Not `stream::iter(keys).map(…)`: a closure over borrowed keys that lives over an await keeps the
         // compiler from seeing that this future is `Send`, and the engine's sessions are spawned.
         let mut rows = FuturesOrdered::<BoxFuture<'_, Result<Option<Bytes>>>>::new();
@@ -576,6 +592,7 @@ impl Tx {
     pub async fn get_locked(&self, index: &Span, key: &[u8], mode: LockMode, on_locked: OnLocked) -> Result<Option<Bytes>> {
         let tx = &self.0;
         let _call = tx.call()?;
+        tx.reads(1);
         let key = Bytes::copy_from_slice(key);
         let before = tx.db.committed();
         let found = tx.newest(&key).await?;
@@ -681,6 +698,11 @@ impl Tx {
         matches!(self.0.state.lock().over, Some(Over::Ended(_)))
     }
 
+    /// The memory its changes take: those that aren't on disk.
+    pub fn memory(&self) -> usize {
+        self.0.state.lock().writes.bytes()
+    }
+
     /// Whether it changed anything.
     pub fn has_writes(&self) -> bool {
         !self.0.state.lock().writes.is_empty()
@@ -690,15 +712,25 @@ impl Tx {
     /// was committed and the transaction is rolled back.
     pub async fn commit(self) -> Result<Version> {
         let tx = self.0.clone();
+        match self.commit_it().await {
+            // That it failed, or that there was nothing to commit any more, is an answer too.
+            Err(e) if !matches!(e, Error::Gone(_)) => {
+                tx.end(Over::Finished);
+                tx.settle().await?;
+                Err(e)
+            }
+            r => r,
+        }
+    }
+
+    async fn commit_it(self) -> Result<Version> {
+        let tx = self.0.clone();
         let call = tx.call()?;
         let db = tx.db.clone();
         if !self.has_writes() {
-            let saw = tx.saw.load(Acquire);
             drop(call);
             tx.end(Over::Finished);
-            if saw > db.visible() {
-                db.stored(saw).await?;
-            }
+            tx.settle().await?;
             return Ok(db.visible());
         }
         db.ready().await?;
@@ -723,10 +755,12 @@ impl Tx {
                 let lsn = tx.db.commit_tables(tables, ranges).await?;
                 drop((call, me));
                 tx.db.stored(lsn).await?;
+                tx.db.count(Used { commits: 1, ..Used::default() });
                 Ok(lsn)
             })
             .await
-            .map_err(anyhow::Error::from)?;
+            // It broke off, nobody knows where.
+            .unwrap_or_else(|e| Err(db.fail(&format!("a large commit: {e}"))));
         };
         let commit = Commit { rows, drops: ranges, tables: Vec::new() };
         let body = commit.encode()?;
@@ -735,15 +769,17 @@ impl Tx {
         // Others may go on with what it changed: their commits come after this one in the log.
         tx.end(Over::Finished);
         db.stored(lsn).await?;
+        db.count(Used { commits: 1, ..Used::default() });
         Ok(lsn)
     }
 
     /// Undone, and its locks gone, at once, also if this isn't waited for. Returns when what the
     /// transaction saw is stored: a statement may have failed because of a row (a duplicate) that
-    /// isn't yet, and whoever is told so has to find it.
-    pub async fn rollback(self) {
+    /// isn't yet, and whoever is told so has to find it. [`Error::Gone`]: that row may be lost, so
+    /// this has to be the answer, not what the statement found.
+    pub async fn rollback(self) -> Result<()> {
         self.0.end(Over::Finished);
-        self.0.settle().await;
+        self.0.settle().await
     }
 }
 
@@ -818,6 +854,7 @@ impl Cursor {
         for ((i, _), v) in large.iter().zip(read) {
             batch.values[*i] = v;
         }
+        tx.reads(batch.len());
         if let (Some(own), false) = (&mut self.own, batch.is_empty()) {
             let last = batch.key(batch.len() - 1);
             if own.backward { own.range.to = Bytes::copy_from_slice(last) } else { own.range.from = after(last) }
@@ -858,7 +895,9 @@ impl LockCursor {
     pub async fn next(&mut self) -> Result<Option<LockedRow>> {
         let tx = self.tx.clone();
         let _call = tx.call()?;
-        self.step().await
+        let row = self.step().await?;
+        tx.reads(row.is_some() as usize);
+        Ok(row)
     }
 
     /// The row given last doesn't match: at READ COMMITTED and READ UNCOMMITTED its lock goes, if this

@@ -11,7 +11,7 @@ use crate::error::from_parser;
 use crate::walk;
 use mysql_parser::ast::{self, StatementKind as S};
 use mysql_types::{Error, Result};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 /// The name of all tables together: who writes any holds it, and FLUSH TABLES WITH READ LOCK waits
 /// for them and keeps them out. (MySQL lets a transaction that wrote and is idle go on; here it is
@@ -113,13 +113,20 @@ fn only_read(alias: &str) -> Error {
     Error::new(1099, format!("Table '{alias}' was locked with a READ lock and can't be updated"))
 }
 
+/// The most names one LOCK TABLES may give.
+const MOST: usize = 50_000;
+
 impl Session {
     pub(crate) async fn lock_tables(&mut self, list: &[ast::TableLock]) -> Result<()> {
+        if list.len() > MOST {
+            return Err(Error::new(1116, format!("Too many tables; LOCK TABLES takes at most {MOST}")));
+        }
         let mut wanted = Vec::with_capacity(list.len());
+        let mut names = HashSet::with_capacity(list.len());
         for l in list {
             let table = self.full_name(&l.table)?;
             let alias = l.alias.as_ref().map_or(&table.name, |a| &a.name).clone();
-            if wanted.iter().any(|w: &Locked| w.alias == alias && w.table.schema == table.schema) {
+            if !names.insert((table.schema.clone(), alias.clone())) {
                 return Err(Error::new(1066, format!("Not unique table/alias: '{alias}'")));
             }
             let write = l.kind == ast::TableLockKind::Write;
@@ -140,6 +147,7 @@ impl Session {
         self.locked.release_tables();
         // A view brings the tables it is made of, by their own names; and a table those that its triggers use.
         // Theirs may not be there (they fail when they run), and need the lock that is asked of this one.
+        let mut names: HashSet<(Name, String)> = wanted.iter().map(|l| (l.table.clone(), l.alias.clone())).collect();
         let mut at = 0;
         while let Some(l) = wanted.get(at) {
             at += 1;
@@ -171,7 +179,7 @@ impl Session {
                     continue;
                 }
                 let alias = table.name.clone();
-                if !wanted.iter().any(|w| w.table == table && w.alias == alias) {
+                if names.insert((table.clone(), alias.clone())) {
                     wanted.push(Locked { table, alias, write });
                 }
             }

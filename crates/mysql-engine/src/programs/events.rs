@@ -39,7 +39,7 @@ impl Session {
             return Ok(());
         }
         let schedule = self.schedule(&c.schedule).await?;
-        let made = self.made(c.definer.as_ref(), self.collation_of(&n.schema).await?);
+        let made = self.made(c.definer.as_ref(), self.collation_of(&n.schema).await?)?;
         let e = Event {
             schema: n.schema, name: n.name, schedule, preserve: c.preserve == Some(true), comment: text(c.comment.as_ref()), body,
             altered: made.created, made, time_zone: self.time_zone(),
@@ -60,7 +60,7 @@ impl Session {
         }
         // All of its text is read with one session's settings: a new body brings its own.
         let database = self.collation_of(&n.schema).await?;
-        let made = self.made(a.definer.as_ref(), database);
+        let made = self.made(a.definer.as_ref(), database)?;
         if let Some(b) = body {
             e = Event { body: b, made: Made { created: e.made.created, ..made }, ..e };
         } else {

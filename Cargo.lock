@@ -1827,6 +1827,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "budget"
+version = "0.1.0"
+dependencies = [
+ "parking_lot",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "built"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6159,21 +6168,35 @@ name = "mysql-control"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
+ "budget",
  "code-sql",
+ "futures",
  "hex",
+ "kv-store",
+ "mysql-engine",
+ "mysql-proto",
  "mysql-server",
+ "mysql-types",
+ "mysql_async",
+ "parking_lot",
  "pg-storage",
  "roll-auth",
+ "roll-cluster",
  "roll-crypto",
+ "roll-edge",
  "serde",
  "serde_json",
+ "socket2 0.6.5",
  "tempfile",
  "tenant-control",
  "tenant-log",
  "tokio",
+ "tokio-rustls 0.26.6",
  "tower",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -6183,6 +6206,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.22.1",
+ "budget",
  "bytes",
  "futures",
  "kv-store",
@@ -6193,6 +6217,7 @@ dependencies = [
  "mysql_async",
  "object_store",
  "pg-storage",
+ "roll-crypto",
  "serde",
  "serde_json",
  "stacker",
@@ -6228,6 +6253,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "budget",
  "bytes",
  "futures",
  "hex",
@@ -6268,6 +6294,7 @@ dependencies = [
  "memchr",
  "miniz_oxide 0.9.1",
  "regex",
+ "regex-syntax",
  "roll-crypto",
 ]
 
@@ -9193,6 +9220,7 @@ dependencies = [
  "roll-tls",
  "serde",
  "serde_json",
+ "socket2 0.6.5",
  "tempfile",
  "tokio",
  "tokio-rustls 0.26.6",
@@ -9583,6 +9611,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "bcrypt",
+ "budget",
  "bytes",
  "chrono",
  "clap",
@@ -9603,6 +9632,7 @@ dependencies = [
  "instant-acme",
  "ipnet",
  "kafka-protocol",
+ "kv-store",
  "lapin",
  "ldap3",
  "libc",
@@ -9621,6 +9651,8 @@ dependencies = [
  "mq-storage",
  "mq-stream",
  "mysql-control",
+ "mysql-engine",
+ "mysql-server",
  "mysql_async",
  "nosql-alternator",
  "nosql-control",
@@ -11360,6 +11392,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite 0.30.0",
+ "tower",
  "tracing",
 ]
 
@@ -11408,6 +11441,7 @@ name = "sqlite-worker"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "budget",
  "bytes",
  "cc",
  "futures",

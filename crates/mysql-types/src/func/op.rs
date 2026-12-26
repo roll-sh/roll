@@ -68,12 +68,12 @@ fn never_null(c: &mut Call, _: &Env) -> Result<()> {
 pub(crate) fn numeric(t: &Type) -> Type {
     match t.kind {
         Kind::Null => Type { length: 23, scale: 0, ..Type::double() },
-        _ if t.literal_bits => Type { length: (t.length * 2).clamp(3, 20), ..Type::int(Kind::BigInt, t.unsigned) },
-        Kind::Date => Type { length: 8, ..Type::new(Kind::BigInt) },
+        _ if t.literal_bits => Type { length: (t.length * 2).clamp(3, 20) + (!t.unsigned) as u32, ..Type::int(Kind::BigInt, t.unsigned) },
+        Kind::Date => Type { length: 9, ..Type::new(Kind::BigInt) },
         Kind::DateTime | Kind::Timestamp if t.scale > 0 => Type::decimal(14 + t.scale as u32, t.scale),
         Kind::Time if t.scale > 0 => Type::decimal(7 + t.scale as u32, t.scale),
-        Kind::DateTime | Kind::Timestamp => Type { length: 14, ..Type::new(Kind::BigInt) },
-        Kind::Time => Type { length: 7, ..Type::new(Kind::BigInt) },
+        Kind::DateTime | Kind::Timestamp => Type { length: 15, ..Type::new(Kind::BigInt) },
+        Kind::Time => Type { length: 8, ..Type::new(Kind::BigInt) },
         _ if t.is_integer() || t.kind == Kind::Decimal => t.clone(),
         // A number of decimals that was asked for goes on.
         _ if t.is_real() => Type { length: 23, scale: t.scale, ..Type::double() },
@@ -88,7 +88,7 @@ pub(super) fn real_type() -> Type {
 
 /// Digits before the point an exact operand has at most.
 fn whole_digits(t: &Type) -> u32 {
-    if t.kind == Kind::Decimal { t.length - t.scale as u32 } else { t.length.saturating_sub((!t.unsigned) as u32).clamp(1, 20) }
+    if t.kind == Kind::Decimal { t.length - t.scale as u32 } else { t.length.saturating_sub((!t.unsigned) as u32).clamp(1, 21) }
 }
 
 fn arithmetic(c: &mut Call, env: &Env) -> Result<()> {
@@ -119,20 +119,21 @@ fn arithmetic(c: &mut Call, env: &Env) -> Result<()> {
             "%" | "mod" => a.unsigned,
             _ => unsigned,
         });
+        // A remainder's sign has a place even where it can't have one.
         c.ty.length = match op {
-            "*" => wa + wb,
-            "%" | "mod" => wa.max(wb),
-            _ => wa.max(wb) + 1,
-        } + (!c.ty.unsigned) as u32;
+            "*" => wa + wb + (!c.ty.unsigned) as u32,
+            "%" | "mod" => wa.max(wb) + 1,
+            _ => wa.max(wb) + 1 + (!c.ty.unsigned) as u32,
+        };
         return Ok(());
     }
     let scale = if op == "*" { (a.scale + b.scale).min(MAX_SCALE) } else { a.scale.max(b.scale) };
-    let whole = match op {
-        "*" => wa + wb,
-        "%" | "mod" => wa.max(wb),
-        _ => wa.max(wb) + 1,
+    let precision = match op {
+        "*" => wa + wb + scale as u32,
+        "%" | "mod" => (wa + a.scale as u32).max(wb + b.scale as u32),
+        _ => wa.max(wb) + 1 + scale as u32,
     };
-    c.ty = Type::decimal((whole + scale as u32).min(MAX_PRECISION), scale);
+    c.ty = Type::decimal(precision.min(MAX_PRECISION), scale);
     c.ty.unsigned = a.unsigned && (b.unsigned || matches!(op, "%" | "mod"));
     Ok(())
 }
@@ -206,7 +207,12 @@ fn div(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
 fn int_div_type(c: &mut Call, _: &Env) -> Result<()> {
     let (a, b) = (numeric(c.arg(0)), numeric(c.arg(1)));
     c.ty = Type::int(Kind::BigInt, a.unsigned || b.unsigned);
-    c.ty.length = if a.is_real() { 21 } else { whole_digits(&a) + (!c.ty.unsigned) as u32 };
+    // The dividend's digits before the point and the divisor's after it; of a text all it has.
+    let whole = |t: &Type, n: &Type| if t.kind == Kind::Null { 0 } else if t.is_string() && !t.literal_bits || matches!(t.kind, Kind::Enum | Kind::Set) { cast::text_width(t) } else { whole_digits(n) };
+    let after = |t: &Type, n: &Type| if t.is_string() && !t.literal_bits { cast::text_width(t) } else if n.scale == NOT_FIXED { 0 } else { n.scale as u32 };
+    let real = |t: &Type| t.is_real() || t.kind == Kind::Json;
+    let digits = whole(c.arg(0), &a).saturating_add(after(c.arg(1), &b)).saturating_add((!c.ty.unsigned) as u32);
+    c.ty.length = if real(c.arg(0)) || real(c.arg(1)) { 21 + (!c.ty.unsigned) as u32 } else { digits.min(21 + (!c.ty.unsigned) as u32) };
     Ok(())
 }
 
@@ -240,7 +246,7 @@ fn neg_type(c: &mut Call, _: &Env) -> Result<()> {
         // -9223372036854775808 is a BIGINT though its digits alone are not.
         _ => {
             let big = matches!(&c.args[0].value, Some(Value::UInt(n)) if *n >= 1 << 63) || matches!(&c.args[0].value, Some(Value::Int(i64::MIN)));
-            if big { Type::decimal(a.length.max(20), 0) } else { Type { length: a.length + 1, ..Type::new(Kind::BigInt) } }
+            if big { Type::decimal(a.length.max(20), 0) } else { Type { length: a.length + a.unsigned as u32, ..Type::new(Kind::BigInt) } }
         }
     };
     Ok(())
