@@ -921,10 +921,16 @@ async fn sign_in_invited(http: &reqwest::Client, api: &str, outbox: &std::path::
     set.split(';').next().unwrap().to_string()
 }
 
+/// The stack rolld's threads get in [`mcp_search_with_a_project_token`]: less than the 2 MiB they
+/// have. An agent's MCP call goes through roll's API twice (the call, then the request it makes),
+/// so its futures nest deep. When this test fails with "overflowed its stack" in
+/// rolld's stderr, box what grew (`Box::pin`) rather than raise this.
+const SMALL_STACK: usize = 1536 * 1024;
+
 /// A person's token for one of their projects works roll search through `/v1/mcp`, scoped by
 /// the gate with search's real resolver: it makes a cluster in that project, bulk-indexes and
 /// queries it, and gets the gate's 403 on their cluster in another project; `tools/list` shows it
-/// search's tools only.
+/// search's tools only. All of it on threads with [`SMALL_STACK`].
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_search_with_a_project_token() {
     let home = tempfile::tempdir().unwrap();
@@ -933,6 +939,7 @@ async fn mcp_search_with_a_project_token() {
         ("ROLL_DASHBOARD_ORIGIN", DASHBOARD.to_string()),
         ("ROLL_PRODUCTS", "search".to_string()),
         ("ROLL_ACCOUNTS_OUTBOX", home.path().join("outbox").display().to_string()),
+        ("RUST_MIN_STACK", SMALL_STACK.to_string()),
     ];
     let mut cmd = rolld(home.path(), &[], &env);
     let started = common::on_any_port(&mut cmd, common::LISTENERS, home.path());

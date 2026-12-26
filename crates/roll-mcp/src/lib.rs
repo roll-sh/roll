@@ -67,7 +67,6 @@ use serde_json::{Value, json};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use tower::ServiceExt;
 
 /// What the session ids `initialize` answers start with: the client declared URL elicitation, or
 /// not. The rest is random (ids are unique, as the spec asks, for proxies that key on them). They
@@ -205,10 +204,7 @@ async fn seen_by(State(m): State<Mcp>, axum::extract::Path(id): axum::extract::P
     if let Some(c) = ext.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>() {
         req.extensions_mut().insert(*c);
     }
-    let seen = match m.api.clone().oneshot(req).await {
-        Ok(r) => r,
-        Err(e) => match e {},
-    };
+    let seen = roll_auth::mcp::through_api(m.api.clone(), req).await;
     if !seen.status().is_success() {
         return seen;
     }
@@ -2699,10 +2695,7 @@ async fn guard_route(ctx: &Arc<Ctx>, method: &str, route: &str, body: Option<Val
     // rolld keeps `X-Roll-Guard` on roll secrets' routes only for an in-process call carrying this
     // extension with tool "guard" (secrets' #169): keep both if this ever changes.
     on_connection(ctx, req.extensions_mut(), McpCall { tool: "guard".into(), args: Arc::new(json!({ "route": route })), ip: ctx.ip, elicits: false, client: ctx.client.clone(), connection: None, quiet: true, unattended: false, egress: false, sent: None });
-    let resp = match ctx.m.api.clone().oneshot(req).await {
-        Ok(r) => r,
-        Err(e) => match e {},
-    };
+    let resp = roll_auth::mcp::through_api(ctx.m.api.clone(), req).await;
     if !resp.status().is_success() {
         return Err(format!("{}", resp.status()));
     }
@@ -2771,10 +2764,7 @@ async fn read_route_as(ctx: &Arc<Ctx>, route: &str, what: &str, args: Value, una
     }
     let mut req = req.body(Body::empty()).map_err(|e| fail(e.to_string()))?;
     on_connection(ctx, req.extensions_mut(), McpCall { tool: what.into(), args: Arc::new(args), ip: ctx.ip, elicits: false, client: ctx.client.clone(), connection: None, quiet: false, unattended, egress: false, sent: None });
-    let resp = match ctx.m.api.clone().oneshot(req).await {
-        Ok(r) => r,
-        Err(e) => match e {},
-    };
+    let resp = roll_auth::mcp::through_api(ctx.m.api.clone(), req).await;
     let status = resp.status();
     let retry_after = resp.headers().get(header::RETRY_AFTER).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
     let bytes = axum::body::to_bytes(resp.into_body(), MAX_ANSWER).await.map_err(|e| fail(e.to_string()))?;
@@ -2916,10 +2906,7 @@ async fn run(ctx: &Arc<Ctx>, t: &tools::Tool, args: &Value, ext: Extensions, via
     };
     req.extensions_mut().extend(ext);
     ctx.sent();
-    let resp = match ctx.m.api.clone().oneshot(req).await {
-        Ok(r) => r,
-        Err(e) => match e {},
-    };
+    let resp = roll_auth::mcp::through_api(ctx.m.api.clone(), req).await;
     outcome(&Called { tool: t.name, args: Some(args), via, lists: &|n| ctx.lists(n) }, t.narrowing().as_deref(), resp).await
 }
 
@@ -2943,10 +2930,7 @@ async fn run_upstream(ctx: &Arc<Ctx>, o: &gateway::Offered, args: &Value, ext: E
     };
     req.extensions_mut().extend(ext);
     ctx.sent();
-    let resp = match ctx.m.api.clone().oneshot(req).await {
-        Ok(r) => r,
-        Err(e) => match e {},
-    };
+    let resp = roll_auth::mcp::through_api(ctx.m.api.clone(), req).await;
     if !resp.status().is_success() {
         // A tool with an `approval` of its own finds roll's without one: its retry is the same call.
         let called = Called { tool: &o.name, args: o.roll_approval.then_some(args), via, lists: &|n| ctx.lists(n) };
@@ -3035,10 +3019,7 @@ async fn upstream_read(ctx: &Arc<Ctx>, label: &str, (route, path): (&str, String
     if let Some(id) = &row {
         req.extensions_mut().insert(roll_auth::AuditRow(id.clone()));
     }
-    let resp = match ctx.m.api.clone().oneshot(req).await {
-        Ok(r) => r,
-        Err(e) => match e {},
-    };
+    let resp = roll_auth::mcp::through_api(ctx.m.api.clone(), req).await;
     let status = resp.status();
     operator_audit(ctx, row, label, route, status.as_u16(), redacted, started).await;
     if !status.is_success() {

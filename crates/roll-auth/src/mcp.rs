@@ -116,6 +116,27 @@ pub fn from_hop(ext: &mut axum::http::Extensions, mark: &str) {
     }
 }
 
+/// A request an MCP call makes of roll's API (`api`, the gated router), run as a task of its own.
+/// The call is itself a request inside that API, and one future inside the other would need both
+/// their stacks on one thread; a task starts on a fresh one. It ends with its caller: dropping
+/// this (the client went away) stops the request, and a panic in it is the caller's.
+pub async fn through_api(api: axum::Router, req: axum::extract::Request) -> axum::response::Response {
+    struct Stops(tokio::task::JoinHandle<Result<axum::response::Response, std::convert::Infallible>>);
+    impl Drop for Stops {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let mut task = Stops(tokio::spawn(tower::ServiceExt::oneshot(api, req)));
+    match (&mut task.0).await {
+        Ok(Ok(resp)) => resp,
+        Ok(Err(e)) => match e {},
+        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        // Nothing else stops it but the runtime shutting down.
+        Err(_) => axum::response::IntoResponse::into_response(StatusCode::SERVICE_UNAVAILABLE),
+    }
+}
+
 /// The stateless revision.
 pub const MODERN: &str = "2026-07-28";
 /// The HTTP headers don't match the body, or one it needs is missing.
@@ -414,4 +435,37 @@ pub fn finish(method: &str, mut resp: Value, server: Value) -> Value {
 /// `server/discover`: the versions spoken, what the server offers, and how to use it.
 pub fn discover(legacy: &[&str], capabilities: Value, instructions: Value) -> Value {
     json!({ "supportedVersions": supported(legacy), "capabilities": capabilities, "instructions": instructions })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A request made for an MCP call stops when the call does (its client went away), as it did
+    /// when it ran inside the call.
+    #[tokio::test]
+    async fn a_calls_request_ends_with_the_call() {
+        struct Dropped(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                let _ = self.0.take().map(|tx| tx.send(()));
+            }
+        }
+        let (started, on_start) = tokio::sync::oneshot::channel();
+        let (ended, on_end) = tokio::sync::oneshot::channel();
+        let once = Arc::new(std::sync::Mutex::new(Some((started, Dropped(Some(ended))))));
+        let api = axum::Router::new().route(
+            "/waits",
+            axum::routing::get(move || async move {
+                let (started, _held) = once.lock().unwrap().take().unwrap();
+                let _ = started.send(());
+                std::future::pending::<StatusCode>().await
+            }),
+        );
+        let req = axum::http::Request::get("/waits").body(axum::body::Body::empty()).unwrap();
+        let call = tokio::spawn(through_api(api, req));
+        on_start.await.unwrap();
+        call.abort();
+        tokio::time::timeout(std::time::Duration::from_secs(10), on_end).await.expect("the request went on without its call").unwrap();
+    }
 }
