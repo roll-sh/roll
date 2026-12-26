@@ -2,7 +2,7 @@
 //! indexed file it keeps the symbols the file defines, the identifiers it references (with a
 //! few line numbers each) and its trigrams, so roll can answer:
 //!
-//! - code search (`search`): literal or regex, narrowed by trigrams, confirmed on the content;
+//! - code search ([`search`]): literal or regex, narrowed by trigrams, confirmed on the content;
 //! - `definitions` / `references` / `callers_of` a symbol;
 //! - `related_tests` of a set of paths;
 //! - `similar` code to a snippet (trigram Jaccard).
@@ -10,7 +10,8 @@
 //! The index lives in `<dir>/<repo>.db` (SQLite, WAL) and is updated incrementally: the caller
 //! hands [`RepoIndex::apply`] the files a landing changed (new content, or `None` when
 //! deleted) and the head they're at. Only the first build reads the whole tree, one file at a
-//! time. Contents aren't stored: search confirms candidates through a [`Source`].
+//! time. The files' texts are kept too, packed, up to [`TEXT_ROOM`]: a search reads them here. What
+//! has no text here (over that, or a file of another revision) it reads through a [`Source`].
 //!
 //! Symbols are extracted with per-language patterns (Rust, TypeScript/JavaScript, Python, Go,
 //! Java/Kotlin, C/C++, Ruby, PHP), not parsers: cheap, approximate, good enough for review
@@ -28,13 +29,24 @@ use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 /// Files bigger than this aren't indexed (they're usually generated or data).
 pub const MAX_FILE_BYTES: usize = 1 << 20;
 /// Distinct trigrams kept per file.
 pub const MAX_TRIGRAMS_PER_FILE: usize = 40_000;
-/// Files a search without a usable literal scans at most.
+/// Files a search without a usable literal looks through at most, before it answers where to go on.
 pub const MAX_SCAN: usize = 20_000;
+/// Packed texts a repo's index keeps at most, in bytes.
+pub const TEXT_ROOM: u64 = 256 << 20;
+/// How hard they're packed: zstd's own default.
+const PACK: i32 = 3;
+/// Files a search reads through a [`Source`] at once.
+const AHEAD: usize = 16;
+/// Connections kept for the next searches.
+const KEEP: usize = 4;
+/// What an index's file holds. One written with another number is built again.
+const FORMAT: i64 = 2;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -53,6 +65,8 @@ CREATE INDEX IF NOT EXISTS symbols_file ON symbols (file);
 CREATE TABLE IF NOT EXISTS refs (name TEXT NOT NULL, file INTEGER NOT NULL, count INTEGER NOT NULL, lines TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS refs_file ON refs (file);
 CREATE TABLE IF NOT EXISTS tri (t INTEGER NOT NULL, file INTEGER NOT NULL, PRIMARY KEY (t, file)) WITHOUT ROWID;
+-- A file's text, packed (zstd), and how long it is unpacked.
+CREATE TABLE IF NOT EXISTS texts (file INTEGER PRIMARY KEY, size INTEGER NOT NULL, body BLOB NOT NULL);
 "#;
 
 /// The indexes by name. A first build makes them at its end, from everything at once: kept up on
@@ -64,10 +78,25 @@ const BY_NAME: [&str; 3] = [
     "CREATE INDEX IF NOT EXISTS refs_name_count ON refs (name, count DESC, file)",
 ];
 
-/// Reads files at the index's head (for search to confirm candidates).
+/// Reads the files whose text isn't in the index, for a search.
 #[async_trait]
 pub trait Source: Send + Sync {
-    async fn read(&self, path: &str) -> Option<Vec<u8>>;
+    /// Some files together ([`AHEAD`] at most), in their order.
+    async fn read(&self, paths: &[&str]) -> Result<Vec<Vec<u8>>>;
+}
+
+/// What a search looks through, and how far.
+pub struct Look<'a> {
+    /// Narrows the files (a glob, typically).
+    pub path_ok: &'a (dyn Fn(&str) -> bool + Send + Sync),
+    /// Files that aren't as the index has them: the ones there are to look through, by path
+    /// (`true`), and the ones that are gone (`false`).
+    pub changed: &'a BTreeMap<String, bool>,
+    pub source: &'a dyn Source,
+    /// Where to go on: an earlier answer's `next`.
+    pub after: Option<&'a str>,
+    /// When to answer with what's found so far.
+    pub until: Option<Instant>,
 }
 
 /// A changed file: its new content, or `None` when it was deleted.
@@ -109,8 +138,10 @@ pub struct Match {
 pub struct SearchResult {
     pub matches: Vec<Match>,
     pub files_scanned: u64,
-    /// More matches (or files) than the limits allowed.
+    /// It stopped before it had looked at everything (at its limit, or its time): there may be more.
     pub truncated: bool,
+    /// Then: where the same search goes on ([`Look::after`]).
+    pub next: Option<String>,
     /// The index's head the search ran at.
     pub head: Option<String>,
 }
@@ -131,18 +162,27 @@ pub struct Stats {
     pub symbols: u64,
     pub refs: u64,
     pub trigrams: u64,
+    /// Files whose text is kept, and what the texts take, packed.
+    pub texts: u64,
+    pub text_bytes: u64,
 }
 
 /// Every repo's index under one directory.
 pub struct Index {
     dir: PathBuf,
+    text_room: u64,
     repos: Mutex<HashMap<String, Arc<RepoIndex>>>,
 }
 
 impl Index {
     pub fn open(dir: &Path) -> Result<Index> {
         std::fs::create_dir_all(dir)?;
-        Ok(Index { dir: dir.to_path_buf(), repos: Mutex::new(HashMap::new()) })
+        Ok(Index { dir: dir.to_path_buf(), text_room: TEXT_ROOM, repos: Mutex::new(HashMap::new()) })
+    }
+
+    /// Other room for each repo's packed texts than [`TEXT_ROOM`].
+    pub fn text_room(self, bytes: u64) -> Index {
+        Index { text_room: bytes, ..self }
     }
 
     pub fn repo(&self, repo: &str) -> Result<Arc<RepoIndex>> {
@@ -151,7 +191,7 @@ impl Index {
         if let Some(r) = m.get(repo) {
             return Ok(r.clone());
         }
-        let r = Arc::new(RepoIndex::open(&self.dir.join(format!("{repo}.db")))?);
+        let r = Arc::new(RepoIndex::open(&self.dir.join(format!("{repo}.db")), self.text_room)?);
         m.insert(repo.to_string(), r.clone());
         Ok(r)
     }
@@ -159,9 +199,7 @@ impl Index {
     /// Forget a repo's index (it was deleted).
     pub fn remove(&self, repo: &str) {
         self.repos.lock().remove(repo);
-        for ext in ["db", "db-wal", "db-shm"] {
-            let _ = std::fs::remove_file(self.dir.join(format!("{repo}.{ext}")));
-        }
+        remove_file_of(&self.dir.join(format!("{repo}.db")));
     }
 
     /// The repos with an index on disk.
@@ -176,12 +214,67 @@ impl Index {
     }
 }
 
+/// An index's file, with what SQLite keeps beside it.
+fn remove_file_of(db: &Path) {
+    for ext in ["db", "db-wal", "db-shm"] {
+        let _ = std::fs::remove_file(db.with_extension(ext));
+    }
+}
+
 /// Its calls read a file and can take a while: from async code, make them on a blocking thread.
 pub struct RepoIndex {
+    path: PathBuf,
+    text_room: u64,
     /// Writes ([`RepoIndex::apply`], [`RepoIndex::clear`]).
     conn: Mutex<Connection>,
     /// Reads: the last committed state, without waiting for a write under way (WAL).
     read: Mutex<Connection>,
+    /// Searches' own, free for the next: one that takes a while holds up nothing else.
+    free: Mutex<Vec<Connection>>,
+}
+
+/// A text as it's kept: how long it is unpacked, and it packed.
+type Packed = (usize, Vec<u8>);
+
+/// An index as it was at one moment, for a search: updates go on beside it.
+pub struct Snapshot {
+    idx: Arc<RepoIndex>,
+    conn: Option<Connection>,
+    head: Option<String>,
+}
+
+impl Snapshot {
+    /// The head the index was at.
+    pub fn head(&self) -> Option<&str> {
+        self.head.as_deref()
+    }
+
+    fn conn(&self) -> Result<&Connection> {
+        self.conn.as_ref().ok_or_else(|| anyhow::anyhow!("the index's snapshot is over"))
+    }
+
+    /// Some files' texts, those that are kept.
+    fn packed(&self, files: &[(String, Option<i64>)]) -> Result<Vec<Option<Packed>>> {
+        let mut st = self.conn()?.prepare_cached("SELECT size, body FROM texts WHERE file = ?")?;
+        let mut one = |id: Option<i64>| match id {
+            Some(id) => st.query_row([id], |r| Ok((r.get::<_, i64>(0)? as usize, r.get(1)?))).optional(),
+            None => Ok(None),
+        };
+        Ok(files.iter().map(|(_, id)| one(*id)).collect::<Result<_, _>>()?)
+    }
+}
+
+impl Drop for Snapshot {
+    fn drop(&mut self) {
+        if let Some(c) = self.conn.take()
+            && c.execute_batch("ROLLBACK").is_ok()
+        {
+            let mut free = self.idx.free.lock();
+            if free.len() < KEEP {
+                free.push(c);
+            }
+        }
+    }
 }
 
 fn trigram(a: u8, b: u8, c: u8) -> u32 {
@@ -218,8 +311,18 @@ pub fn indexable(path: &str, data: &[u8]) -> bool {
 }
 
 impl RepoIndex {
-    fn open(path: &Path) -> Result<RepoIndex> {
-        let conn = Connection::open(path)?;
+    fn open(path: &Path, text_room: u64) -> Result<RepoIndex> {
+        let mut conn = Connection::open(path)?;
+        let format = |c: &Connection| c.query_row("SELECT user_version, (SELECT COUNT(*) FROM sqlite_schema) FROM pragma_user_version", [], |r| Ok((r.get(0)?, r.get(1)?)));
+        let (written, tables): (i64, i64) = format(&conn)?;
+        if tables > 0 && written != FORMAT {
+            drop(conn);
+            remove_file_of(path);
+            conn = Connection::open(path)?;
+        }
+        if written != FORMAT {
+            conn.pragma_update(None, "user_version", FORMAT)?;
+        }
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -227,10 +330,28 @@ impl RepoIndex {
         for index in BY_NAME {
             conn.execute_batch(index)?;
         }
+        let read = Self::reader(path)?;
+        Ok(RepoIndex { path: path.to_path_buf(), text_room, conn: Mutex::new(conn), read: Mutex::new(read), free: Mutex::new(Vec::new()) })
+    }
+
+    fn reader(path: &Path) -> Result<Connection> {
         let read = Connection::open(path)?;
         read.busy_timeout(std::time::Duration::from_secs(5))?;
         read.pragma_update(None, "query_only", true)?;
-        Ok(RepoIndex { conn: Mutex::new(conn), read: Mutex::new(read) })
+        Ok(read)
+    }
+
+    /// The index as it is now, for one [`search`].
+    pub fn snapshot(self: &Arc<Self>) -> Result<Snapshot> {
+        let free = self.free.lock().pop();
+        let conn = match free {
+            Some(c) => c,
+            None => Self::reader(&self.path)?,
+        };
+        conn.execute_batch("BEGIN")?;
+        // The first read is what the rest sees.
+        let head = Self::head_in(&conn)?;
+        Ok(Snapshot { idx: self.clone(), conn: Some(conn), head })
     }
 
     /// The head the index is at (`None`: never built).
@@ -248,7 +369,7 @@ impl RepoIndex {
     pub fn clear(&self) -> Result<()> {
         self.conn.lock().execute_batch(
             "DROP INDEX IF EXISTS symbols_name; DROP INDEX IF EXISTS refs_name; DROP INDEX IF EXISTS refs_name_count;
-             DELETE FROM files; DELETE FROM symbols; DELETE FROM refs; DELETE FROM tri; DELETE FROM meta;",
+             DELETE FROM files; DELETE FROM symbols; DELETE FROM refs; DELETE FROM tri; DELETE FROM texts; DELETE FROM meta;",
         )?;
         Ok(())
     }
@@ -267,10 +388,12 @@ impl RepoIndex {
         // Begun as a write: one that begins with a read can't wait for another writer.
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut postings = Vec::new();
+        let mut texts = Texts::of(&tx, self.text_room)?;
         for u in updates {
-            remove_file(&tx, &u.path)?;
-            insert_file(&tx, u, &mut postings)?;
+            remove_file(&tx, &u.path, &mut texts)?;
+            insert_file(&tx, u, &mut postings, &mut texts)?;
         }
+        texts.done(&tx)?;
         postings.sort_unstable();
         insert_postings(&tx, &postings)?;
         if let Some(h) = head {
@@ -286,9 +409,11 @@ impl RepoIndex {
     pub fn add(&self, files: &[Update], postings: &mut Vec<Posting>) -> Result<()> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
+        let mut texts = Texts::of(&tx, self.text_room)?;
         for u in files {
-            insert_file(&tx, u, postings)?;
+            insert_file(&tx, u, postings, &mut texts)?;
         }
+        texts.done(&tx)?;
         tx.commit()?;
         Ok(())
     }
@@ -305,7 +430,7 @@ impl RepoIndex {
     pub fn stats(&self) -> Result<Stats> {
         let c = self.read.lock();
         let n = |t: &str| c.query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r.get::<_, i64>(0)).map(|x| x as u64);
-        Ok(Stats { files: n("files")?, symbols: n("symbols")?, refs: n("refs")?, trigrams: n("tri")? })
+        Ok(Stats { files: n("files")?, symbols: n("symbols")?, refs: n("refs")?, trigrams: n("tri")?, texts: n("texts")?, text_bytes: Texts::of(&c, 0)?.bytes })
     }
 
     pub fn paths(&self) -> Result<Vec<String>> {
@@ -430,59 +555,106 @@ impl RepoIndex {
         out.truncate(limit);
         Ok(out)
     }
+}
 
-    /// Files that may contain the query: those with all of its literal's trigrams, or every
-    /// file (up to [`MAX_SCAN`]) when it has no usable literal. `(paths, truncated)`.
-    pub fn candidates(&self, q: &Query) -> Result<(Vec<String>, bool)> {
-        Self::candidates_in(&self.read.lock(), q)
+/// Files that may contain the query: those with all of its literal's trigrams, or every file when
+/// it has no usable literal. By path, from `from` on, [`MAX_SCAN`] of them; and the one after those.
+type Found = (Vec<(String, Option<i64>)>, Option<String>);
+
+fn candidates(c: &Connection, q: &Query, from: &str) -> Result<Found> {
+    let literals = if q.regex { regex_literals(&q.text) } else { vec![q.text.clone()] };
+    let mut tris: BTreeSet<u32> = BTreeSet::new();
+    for l in literals.iter().filter(|l| l.len() >= 3) {
+        tris.extend(trigrams(l.as_bytes(), 10_000));
     }
+    // At most 16 trigrams, spread over the literal.
+    let all: Vec<u32> = tris.into_iter().collect();
+    let step = all.len().div_ceil(16).max(1);
+    let with = all.iter().step_by(step).map(|t| format!("SELECT file FROM tri WHERE t = {t}")).collect::<Vec<_>>().join(" INTERSECT ");
+    let with = if with.is_empty() { String::new() } else { format!(" AND id IN ({with})") };
+    let mut st = c.prepare(&format!("SELECT path, id FROM files WHERE path >= ?{with} ORDER BY path LIMIT ?"))?;
+    let mut files: Vec<(String, Option<i64>)> = st.query_map(params![from, MAX_SCAN as i64 + 1], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+    let more = if files.len() > MAX_SCAN { files.pop().map(|(path, _)| path) } else { None };
+    Ok((files, more))
+}
 
-    fn candidates_in(c: &Connection, q: &Query) -> Result<(Vec<String>, bool)> {
-        let literals = if q.regex { regex_literals(&q.text) } else { vec![q.text.clone()] };
-        let mut tris: BTreeSet<u32> = BTreeSet::new();
-        for l in literals.iter().filter(|l| l.len() >= 3) {
-            tris.extend(trigrams(l.as_bytes(), 10_000));
-        }
-        if tris.is_empty() {
-            let mut st = c.prepare("SELECT path FROM files ORDER BY path LIMIT ?")?;
-            let rows: Vec<String> = st.query_map([MAX_SCAN as i64 + 1], |r| r.get(0))?.collect::<Result<_, _>>()?;
-            let truncated = rows.len() > MAX_SCAN;
-            return Ok((rows.into_iter().take(MAX_SCAN).collect(), truncated));
-        }
-        // At most 16 trigrams, spread over the literal.
-        let all: Vec<u32> = tris.into_iter().collect();
-        let step = all.len().div_ceil(16).max(1);
-        let pick: Vec<u32> = all.iter().step_by(step).copied().collect();
-        let sql = pick.iter().map(|t| format!("SELECT file FROM tri WHERE t = {t}")).collect::<Vec<_>>().join(" INTERSECT ");
-        let sql = format!("SELECT f.path FROM files f WHERE f.id IN ({sql}) ORDER BY f.path");
-        let mut st = c.prepare(&sql)?;
-        let rows: Vec<String> = st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
-        Ok((rows, false))
-    }
+/// Where a search goes on: at a file, past its first so many lines.
+fn place(path: &str, lines: usize) -> Option<String> {
+    Some(format!("{lines}:{path}"))
+}
 
-    /// Search the indexed files. `path_ok` narrows the files (a glob, typically).
-    pub async fn search(&self, q: &Query, source: &dyn Source, path_ok: &(dyn Fn(&str) -> bool + Send + Sync)) -> Result<SearchResult> {
-        anyhow::ensure!(!q.text.is_empty(), "empty query");
-        let matcher = Matcher::new(q)?;
-        // Both from one state of the index: an update can land between two reads.
-        let (paths, truncated, head) = {
-            let mut read = self.read.lock();
-            let c = read.transaction()?;
-            let (paths, truncated) = Self::candidates_in(&c, q)?;
-            (paths, truncated, Self::head_in(&c)?)
+/// Search an index (`None`: only the changed files), files in the order of their paths.
+pub async fn search(index: Option<Snapshot>, q: &Query, look: Look<'_>) -> Result<SearchResult> {
+    anyhow::ensure!(!q.text.is_empty(), "empty query");
+    let matcher = Matcher::new(q)?;
+    let (mut past, from) = match look.after {
+        Some(a) => a.split_once(':').and_then(|(n, path)| Some((n.parse::<usize>().ok()?, path))).ok_or_else(|| anyhow::anyhow!("bad after: it's an answer's next"))?,
+        None => (0, ""),
+    };
+    let (found, more) = match &index {
+        Some(i) => candidates(i.conn()?, q, from)?,
+        None => (Vec::new(), None),
+    };
+    let mut files: Vec<(String, Option<i64>)> = found.into_iter().filter(|(p, _)| (look.path_ok)(p) && !look.changed.contains_key(p)).collect();
+    let changed = look.changed.range(from.to_string()..).filter(|(p, there)| **there && more.as_ref().is_none_or(|m| *p < m) && (look.path_ok)(p));
+    files.extend(changed.map(|(p, _)| (p.clone(), None)));
+    files.sort_unstable();
+
+    let mut out = SearchResult { head: index.as_ref().and_then(|i| i.head.clone()), ..Default::default() };
+    let mut unpack = zstd::bulk::Decompressor::new()?;
+    let limit = q.limit.clamp(1, 1000);
+    // However little time there is, the first files are looked at: going on gets further.
+    let over = |looked: u64| looked > 0 && look.until.is_some_and(|t| Instant::now() >= t);
+    'files: for some in files.chunks(AHEAD) {
+        // A search nobody waits for any more ends here.
+        tokio::task::yield_now().await;
+        let kept = match &index {
+            Some(i) => i.packed(some)?,
+            None => some.iter().map(|_| None).collect(),
         };
-        let mut out = SearchResult { head, ..Default::default() };
-        let paths: Vec<String> = paths.into_iter().filter(|p| path_ok(p)).collect();
-        if !matcher.scan(&paths, source, q.limit, &mut out).await {
-            out.truncated |= truncated;
+        let away: Vec<&str> = some.iter().zip(&kept).filter(|(_, k)| k.is_none()).map(|((p, _), _)| p.as_str()).collect();
+        let mut read = Vec::new();
+        if !away.is_empty() {
+            let reading = look.source.read(&away);
+            read = match look.until.filter(|_| out.files_scanned > 0) {
+                Some(t) => match tokio::time::timeout_at(t.into(), reading).await {
+                    Ok(read) => read?,
+                    Err(_) => {
+                        out.next = place(&some[0].0, 0);
+                        break;
+                    }
+                },
+                None => reading.await?,
+            };
         }
-        Ok(out)
+        let mut read = read.into_iter();
+        for ((path, _), kept) in some.iter().zip(kept) {
+            if over(out.files_scanned) {
+                out.next = place(path, 0);
+                break 'files;
+            }
+            let data = match kept {
+                Some((size, body)) => unpack.decompress(&body, size.min(MAX_FILE_BYTES))?,
+                None => read.next().ok_or_else(|| anyhow::anyhow!("a file wasn't read"))?,
+            };
+            out.files_scanned += 1;
+            let skip = if path == from { std::mem::take(&mut past) } else { 0 };
+            if let Some(line) = matcher.lines(path, &String::from_utf8_lossy(&data), skip, limit, &mut out.matches) {
+                out.next = place(path, line);
+                break 'files;
+            }
+        }
     }
+    out.next = out.next.or_else(|| more.and_then(|path| place(&path, 0)));
+    out.truncated = out.next.is_some();
+    Ok(out)
 }
 
 /// Matches lines for a [`Query`].
 pub struct Matcher {
     re: Option<regex::Regex>,
+    /// Finds a literal anywhere in a text: most texts don't have it, and their lines needn't be read.
+    anywhere: Option<regex::Regex>,
     needle: String,
     case_sensitive: bool,
     context: usize,
@@ -496,7 +668,8 @@ impl Matcher {
             None
         };
         let needle = if q.case_sensitive { q.text.clone() } else { q.text.to_lowercase() };
-        Ok(Matcher { re, needle, case_sensitive: q.case_sensitive, context: q.context.min(3) })
+        let anywhere = if !q.regex && q.text.is_ascii() { Some(regex::RegexBuilder::new(&regex::escape(&q.text)).case_insensitive(!q.case_sensitive).build()?) } else { None };
+        Ok(Matcher { re, anywhere, needle, case_sensitive: q.case_sensitive, context: q.context.min(3) })
     }
 
     pub fn is_match(&self, line: &str) -> bool {
@@ -507,36 +680,65 @@ impl Matcher {
         }
     }
 
-    /// Scan `paths` (read through `source`) into `out`, up to `limit` matches in all. Returns
-    /// whether it stopped at the limit (`out.truncated` is then set).
-    pub async fn scan(&self, paths: &[String], source: &dyn Source, limit: usize, out: &mut SearchResult) -> bool {
-        let limit = limit.clamp(1, 1000);
-        for p in paths {
-            let Some(data) = source.read(p).await else { continue };
-            out.files_scanned += 1;
-            let text = String::from_utf8_lossy(&data);
-            let lines: Vec<&str> = text.lines().collect();
-            let around = |from: usize, to: usize| lines[from..to].iter().map(|l| clip(l, 300)).collect::<Vec<_>>();
-            for (i, line) in lines.iter().enumerate() {
-                if self.is_match(line) {
-                    if out.matches.len() >= limit {
-                        out.truncated = true;
-                        return true;
-                    }
-                    let (before, after) = if self.context == 0 { (Vec::new(), Vec::new()) } else { (around(i.saturating_sub(self.context), i), around(i + 1, (i + 1 + self.context).min(lines.len()))) };
-                    out.matches.push(Match { path: p.clone(), line: i as u64 + 1, text: clip(line, 300), before, after });
+    /// A text's matching lines after its first `skip`, into `out`, up to `limit` there in all.
+    /// Answers the lines before the first one there was no more room for, if there is one.
+    fn lines(&self, path: &str, text: &str, skip: usize, limit: usize, out: &mut Vec<Match>) -> Option<usize> {
+        if self.anywhere.as_ref().is_some_and(|re| !re.is_match(text)) {
+            return None;
+        }
+        let lines: Vec<&str> = text.lines().collect();
+        let around = |from: usize, to: usize| lines[from..to].iter().map(|l| clip(l, 300)).collect::<Vec<_>>();
+        for (i, line) in lines.iter().enumerate().skip(skip) {
+            if self.is_match(line) {
+                if out.len() >= limit {
+                    return Some(i);
                 }
+                let (before, after) = if self.context == 0 { (Vec::new(), Vec::new()) } else { (around(i.saturating_sub(self.context), i), around(i + 1, (i + 1 + self.context).min(lines.len()))) };
+                out.push(Match { path: path.to_string(), line: i as u64 + 1, text: clip(line, 300), before, after });
             }
         }
-        false
+        None
     }
 }
 
 /// A trigram and a file that holds it, in the order the index keeps them.
 pub type Posting = (u32, i64);
 
-/// A file's row, symbols and references; its trigrams go to `postings`.
-fn insert_file(tx: &rusqlite::Transaction, u: &Update, postings: &mut Vec<Posting>) -> Result<()> {
+/// What a repo's packed texts take, kept beside them.
+struct Texts {
+    bytes: u64,
+    room: u64,
+}
+
+impl Texts {
+    fn of(c: &Connection, room: u64) -> Result<Texts> {
+        let bytes: Option<String> = c.query_row("SELECT value FROM meta WHERE key = 'text_bytes'", [], |r| r.get(0)).optional()?;
+        Ok(Texts { bytes: bytes.and_then(|b| b.parse().ok()).unwrap_or(0), room })
+    }
+
+    fn done(self, tx: &rusqlite::Transaction) -> Result<()> {
+        tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('text_bytes', ?)", [self.bytes.to_string()])?;
+        Ok(())
+    }
+
+    fn add(&mut self, tx: &rusqlite::Transaction, file: i64, data: &[u8]) -> Result<()> {
+        let body = zstd::bulk::compress(data, PACK)?;
+        if self.bytes + body.len() as u64 <= self.room {
+            self.bytes += body.len() as u64;
+            tx.prepare_cached("INSERT INTO texts (file, size, body) VALUES (?, ?, ?)")?.execute(params![file, data.len() as i64, body])?;
+        }
+        Ok(())
+    }
+
+    fn remove(&mut self, tx: &rusqlite::Transaction, file: i64) -> Result<()> {
+        let had: Option<i64> = tx.prepare_cached("DELETE FROM texts WHERE file = ? RETURNING length(body)")?.query_row([file], |r| r.get(0)).optional()?;
+        self.bytes = self.bytes.saturating_sub(had.unwrap_or(0) as u64);
+        Ok(())
+    }
+}
+
+/// A file's row, symbols, references and text; its trigrams go to `postings`.
+fn insert_file(tx: &rusqlite::Transaction, u: &Update, postings: &mut Vec<Posting>, texts: &mut Texts) -> Result<()> {
     let Some(data) = &u.content else { return Ok(()) };
     if !indexable(&u.path, data) {
         return Ok(());
@@ -550,6 +752,7 @@ fn insert_file(tx: &rusqlite::Transaction, u: &Update, postings: &mut Vec<Postin
         params![u.path, facts.lang, data.len() as i64, is_test_path(&u.path) as i64, tris.len() as i64, blob],
     )?;
     let id = tx.last_insert_rowid();
+    texts.add(tx, id, data)?;
     postings.extend(tris.iter().map(|t| (*t, id)));
     let mut st = tx.prepare_cached("INSERT INTO symbols (name, file, line, kind) VALUES (?, ?, ?, ?)")?;
     for s in &facts.symbols {
@@ -571,7 +774,7 @@ fn insert_postings(tx: &rusqlite::Transaction, postings: &[Posting]) -> Result<(
     Ok(())
 }
 
-fn remove_file(tx: &rusqlite::Transaction, path: &str) -> Result<()> {
+fn remove_file(tx: &rusqlite::Transaction, path: &str, texts: &mut Texts) -> Result<()> {
     let row: Option<(i64, Vec<u8>)> = tx.query_row("SELECT id, tris FROM files WHERE path = ?", [path], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
     let Some((id, blob)) = row else { return Ok(()) };
     {
@@ -581,6 +784,7 @@ fn remove_file(tx: &rusqlite::Transaction, path: &str) -> Result<()> {
             st.execute(params![t as i64, id])?;
         }
     }
+    texts.remove(tx, id)?;
     tx.execute("DELETE FROM symbols WHERE file = ?", [id])?;
     tx.execute("DELETE FROM refs WHERE file = ?", [id])?;
     tx.execute("DELETE FROM files WHERE id = ?", [id])?;

@@ -19,6 +19,7 @@ export const Route = createFileRoute("/$owner/$repo/search")({
     path: (sp.path ?? "").trim(),
     rev: (sp.rev ?? "").trim(),
     more: flag(sp.more),
+    after: sp.after ?? "",
   }),
   loader: async ({ context: { repo }, deps: query }) => {
     if (!query.q) return null;
@@ -64,12 +65,20 @@ function SearchPage() {
           query={query}
           defaultBranch={branch}
           what={query.rev ? "this revision" : undefined}
-          // Past the first 100: up to the API's 500 (then narrowing the path is the way).
-          more={found.result.truncated && !query.more ? `?${new URLSearchParams({ ...Object.fromEntries(Object.entries({ q: query.q, path: query.path, rev: query.rev, regex: query.regex ? "1" : "", case: query.case ? "1" : "" }).filter(([, v]) => v)), more: "1" })}` : undefined}
+          // Past the first 100: up to the API's 500. Then, or when it ran out of time: from where it stopped.
+          more={!query.more && !query.after && found.result.matches.length >= 100 && found.result.truncated ? again(query, { more: "1" }) : undefined}
+          rest={found.result.next ? again(query, { after: found.result.next }) : undefined}
         />
       )}
     </div>
   );
+}
+
+/** The same search again, with something else. */
+function again(query: Query, and: Record<string, string>) {
+  const { q, path, rev } = query;
+  const said = Object.entries({ q, path, rev, regex: query.regex ? "1" : "", case: query.case ? "1" : "" }).filter(([, v]) => v);
+  return `?${new URLSearchParams({ ...Object.fromEntries(said), ...and })}`;
 }
 
 /**

@@ -1843,7 +1843,10 @@ export interface SearchMatch {
 export interface SearchResult {
   matches: SearchMatch[];
   files_scanned: number;
+  /** It stopped before it had looked at everything (at its limit, or its time): there may be more. */
   truncated: boolean;
+  /** Then: `after` for the same search to go on. Absent on older servers. */
+  next?: string | null;
   /** The indexed head (the default branch). */
   head: string | null;
   /** The changeset searched (`cs_…`): link results here. Absent on older servers. */
@@ -1862,6 +1865,8 @@ export interface SearchQuery {
   rev?: string;
   /** Lines kept around each match (0-3). */
   context?: number;
+  /** Goes on after an earlier answer: its `next`. */
+  after?: string;
 }
 
 // ── blame ──
@@ -2646,7 +2651,7 @@ export function createCodeApi(
     search: (repo: string, q: SearchQuery) =>
       call<SearchResult>(
         "GET",
-        `${rp(repo)}/search${qs({ q: q.q, regex: q.regex ? "true" : undefined, case: q.case ? "true" : undefined, path: q.path, limit: q.limit, rev: q.rev, context: q.context || undefined })}`,
+        `${rp(repo)}/search${qs({ q: q.q, regex: q.regex ? "true" : undefined, case: q.case ? "true" : undefined, path: q.path, limit: q.limit, rev: q.rev, context: q.context || undefined, after: q.after })}`,
       ),
     pricing: () => call<Pricing>("GET", "/v1/code/pricing"),
     /** Null when the owner uses roll's hosted reviewer. */
