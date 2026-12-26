@@ -25,6 +25,9 @@ pub enum Error {
     TooLarge(String),
     #[error("{0}")]
     Busy(String),
+    /// It may have been done. Never with a word of trying again.
+    #[error("{0}")]
+    Uncertain(String),
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
 }
@@ -46,6 +49,7 @@ impl Error {
             Error::Conflict { code, .. } => (StatusCode::CONFLICT, code),
             Error::TooLarge(_) => (StatusCode::PAYLOAD_TOO_LARGE, "too_large"),
             Error::Busy(_) => (StatusCode::SERVICE_UNAVAILABLE, "busy"),
+            Error::Uncertain(_) => (StatusCode::INTERNAL_SERVER_ERROR, "uncertain"),
             Error::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
         }
     }
