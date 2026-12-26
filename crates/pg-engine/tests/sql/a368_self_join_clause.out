@@ -1,0 +1,89 @@
+> CREATE TABLE sg (id int PRIMARY KEY, x int, y int)
+-- CREATE TABLE
+
+> INSERT INTO sg SELECT i, i % 4, i % 3 FROM generate_series(1, 6) i
+-- INSERT 0 6
+
+> CREATE TABLE sa (id int, x int)
+-- CREATE TABLE
+
+> INSERT INTO sa SELECT i, i % 5 FROM generate_series(1, 300) i
+-- INSERT 0 300
+
+> CREATE TABLE sb (id int PRIMARY KEY, x int, y int, pad text)
+-- CREATE TABLE
+
+> INSERT INTO sb SELECT i, i % 4, i % 7, repeat('p', 900) FROM generate_series(1, 5000) i
+-- INSERT 0 5000
+
+> CREATE TABLE sc (id int PRIMARY KEY, x int, y int)
+-- CREATE TABLE
+
+> INSERT INTO sc SELECT i, i % 4, i % 7 FROM generate_series(1, 9) i
+-- INSERT 0 9
+
+> VACUUM ANALYZE sg
+-- VACUUM
+
+> VACUUM ANALYZE sa
+-- VACUUM
+
+> VACUUM ANALYZE sb
+-- VACUUM
+
+> VACUUM ANALYZE sc
+-- VACUUM
+
+> SELECT g.id, (SELECT count(*) FROM (SELECT id, g.x x, y, pad FROM sb) q0 JOIN sa q1 ON q1.id = q0.id WHERE q0.id IN (SELECT e.id FROM sb e WHERE e.x = q0.x)) FROM sg g ORDER BY 1
+id:int4 | count:int8
+1 | 75
+2 | 75
+3 | 75
+4 | 75
+5 | 75
+6 | 75
+-- SELECT 6
+
+> SELECT g.id, (SELECT count(*) FROM (SELECT id, g.x x, y, pad FROM sb) q0 JOIN sa q1 ON q1.id = q0.id WHERE EXISTS (SELECT FROM sb e WHERE e.id = q0.id AND e.x = q0.x) AND EXISTS (SELECT FROM sb f WHERE f.id = q0.id AND f.y > q0.x)) FROM sg g ORDER BY 1
+id:int4 | count:int8
+1 | 54
+2 | 43
+3 | 32
+4 | 65
+5 | 54
+6 | 43
+-- SELECT 6
+
+> SELECT g.id, (SELECT sum(q0.x) FROM (SELECT id, g.x x, y FROM sc) q0 JOIN sa q1 ON q1.id = q0.id WHERE EXISTS (SELECT FROM sc e WHERE e.id = q1.id AND e.x <> q0.x)) FROM sg g ORDER BY 1
+id:int4 | sum:int8
+1 | 6
+2 | 14
+3 | 21
+4 | 0
+5 | 6
+6 | 14
+-- SELECT 6
+
+> SELECT g.id, (SELECT count(*) || '/' || sum(q0.y) FROM (SELECT g.y y, x, id FROM sc) q0 JOIN sa q1 ON q1.id = q0.id WHERE EXISTS (SELECT FROM sc e WHERE e.id = q1.id AND e.y = q0.y)) FROM sg g ORDER BY 1
+id:int4 | ?column?:text
+1 | 2/2
+2 | 2/4
+3 | 1/0
+4 | 2/2
+5 | 2/4
+6 | 1/0
+-- SELECT 6
+
+> EXPLAIN (COSTS OFF) SELECT g.id, (SELECT count(*) FROM (SELECT id, g.x x, y FROM sc) q0 JOIN sa q1 ON q1.id = q0.id WHERE EXISTS (SELECT FROM sc WHERE id = q1.id AND x <> q0.x)) FROM sg g
+QUERY PLAN:text
+Seq Scan on sg g
+  SubPlan 1
+    ->  Aggregate
+          ->  Hash Join
+                Hash Cond: (q1.id = sc.id)
+                ->  Seq Scan on sa q1
+                ->  Hash
+                      ->  Seq Scan on sc
+                            Filter: (x <> g.x)
+-- EXPLAIN
+

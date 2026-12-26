@@ -8102,30 +8102,39 @@ fn plan_level_ordered(
     crate::ext::postgres_fdw::pushdown::push_level(ctx, plan);
     #[cfg(debug_assertions)]
     assert!(!passed || passes_params(plan, false), "a scan reads a value no join passes it: {plan:?}");
-    #[cfg(debug_assertions)]
-    covered(plan, needed);
+    if reads_index_alone(plan)
+        && let Some(what) = uncovered(plan, needed)
+    {
+        debug_assert!(false, "{what}");
+        ctx.fail_estimate(|| crate::error::internal(what));
+    }
     p.removed.get()
 }
 
-/// Debug builds: every index-only scan's index holds the columns the plan above it reads (check_index_only): one it hasn't is
-/// NULL in its rows. By the finished plan, whatever the scan was chosen by. (Not when it is run: a reader may ask for whole
-/// rows it uses a part of, a scroll cursor's.)
-#[cfg(debug_assertions)]
-fn covered(p: &Plan, needed: &[bool]) {
+/// Whether plan `p` has an index-only scan.
+fn reads_index_alone(p: &Plan) -> bool {
+    matches!(p, Plan::Scan(s) if matches!(s.access, Access::Index { only: true, .. }))
+        || crate::sql::explain::plan_children(p).into_iter().any(|c| reads_index_alone(c))
+}
+
+/// An index-only scan of `p` whose index hasn't a column the plan above it reads (check_index_only): it would be NULL in its rows,
+/// silently. An error in every build, once a plan. By the finished plan, whatever the scan was chosen by. (Not when it is run: a
+/// reader may ask for whole rows it uses a part of, a scroll cursor's.)
+fn uncovered(p: &Plan, needed: &[bool]) -> Option<String> {
     if let Plan::Scan(s) = p
         && let (Access::Index { only: true, .. }, Some((ix, _))) = (&s.access, &s.index)
     {
         let held = |c: usize| ix.include.contains(&c) || ix.columns.iter().any(|k| matches!(k.key, crate::catalog::IndexKey::Column(i) if i == c));
-        for (c, col) in s.table.columns.iter().enumerate() {
-            assert!(!needed.get(c).copied().unwrap_or(false) || held(c), "an index-only scan of {} gives column {}, which its index {} hasn't", s.table.name, col.name, ix.name);
-        }
+        return (s.table.columns.iter().enumerate())
+            .find(|(c, _)| needed.get(*c).copied().unwrap_or(false) && !held(*c))
+            .map(|(_, col)| format!("an index-only scan of {} gives column {}, which its index {} hasn't", s.table.name, col.name, ix.name));
     }
-    if let Plan::With { ctes, .. } = p {
-        ctes.iter().for_each(|(_, c)| covered(c, &vec![true; crate::sql::binder::plan_width(c)]));
+    if let Plan::With { ctes, .. } = p
+        && let Some(e) = ctes.iter().find_map(|(_, c)| uncovered(c, &vec![true; crate::sql::binder::plan_width(c)]))
+    {
+        return Some(e);
     }
-    for (c, n) in crate::sql::explain::plan_inputs(p).into_iter().zip(child_needs(p, needed)) {
-        covered(c, &n);
-    }
+    crate::sql::explain::plan_inputs(p).into_iter().zip(child_needs(p, needed)).find_map(|(c, n)| uncovered(c, &n))
 }
 
 /// Debug builds: whether no scan of the level reads a value no nested loop of it passes;

@@ -49698,7 +49698,7 @@ through a view, as in 18.6. Golden `a371_view_set_default`.
 `io o JOIN LATERAL (SELECT FROM it t LEFT JOIN LATERAL (SELECT o.y k) k ON NULL FULL JOIN LATERAL (SELECT coalesce(w.x, o.y) x FROM iw w) s ON t.x = s.x) q ON true` gave 12,015 rows for 10,287, under default settings and silently. Where a
 group becomes one join with passed values because its FROM-less items went (`plan_lifted`), the columns its two sides must give were listed there by hand: those read above it and the values passed, not what its own condition and hash keys
 read. A side then read an index alone that hasn't the column (NULL in its rows), or left out a sub-select's output (NULL too, no index needed: a grouped or limited one). `child_needs` says it now, as for every other join.
-- Checked builds: an index-only scan whose index hasn't a column the finished plan above it reads is an error when the level is planned (`paths::covered`, EXPLAIN too). It can't see an output already left out at planning. Not asked when the scan is
+- (Every build since cand/a368-21.) Checked builds: an index-only scan whose index hasn't a column the finished plan above it reads is an error when the level is planned (`paths::covered`, EXPLAIN too). It can't see an output already left out at planning. Not asked when the scan is
   opened: a reader may ask for whole rows it uses a part of (a scroll cursor does), which was a false alarm in 16 of 4,500 random queries.
 - Golden `a368_needed_by_the_join`.
 - OPEN: a FULL JOIN with passed values isn't refused where 18.6 says 0A000 (`t.x < s.x AND s.y = 1`): `check_full_joins` skips it.
@@ -49856,3 +49856,11 @@ decoding have lists of their own.
 - A statement the failed block refuses no longer ends the ids again (13 ms each after 10,000 released savepoints), and ending many takes the lock once (`Xids::finish_all`).
 - ROLLBACK TO ends the ids before it lets the row locks go, as an error does.
 Golden a371_old_aborts.
+
+## A self-join's clause becomes the kept table's own condition (agent 368, cand/a368-21, 2026-12-26)
+
+`g, (SELECT count(*) FROM (SELECT id, g.x x, y FROM tb) q0 JOIN ta q1 ON q1.id = q0.id WHERE q0.id IN (SELECT e.id FROM tb e WHERE e.x = q0.x))` gave 0 for 75, silently and under default settings where an index-only scan on the key is the cheaper
+one (wide rows), else XX000 "no join passes in column 8". Self-join elimination makes e and the tb in q0 one table; the clause reads that table alone then, and a PlaceHolderVar evaluated at it. Clauses over one item were moved into the item before the
+elimination only: this one stayed a join's, and nothing said that the scan has to give `x`. `restrict_items` runs after it too (remove_self_join_rel). Besides, a clause over one item that is left a join's counts as a need of its columns.
+- An index-only scan asked for a column its index hasn't is an error in every build now, when the level is planned (`paths::uncovered`; only for plans that have such a scan). It was an assertion of checked builds, and no query of the random areas had the shape with rows in it.
+- Golden `a368_self_join_clause`. Not affected (h/sjm.py, 9,636 statements): UNION ALL arms, partitions, FOR UPDATE, UPDATE / DELETE / MERGE.
