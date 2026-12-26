@@ -145,6 +145,7 @@ fn named(a: &mut Args) -> Vec<(&'static str, &mut SocketAddr)> {
         ("edge-https", &mut e.https_listen),
         ("edge-pg", &mut e.pg_listen),
         ("edge-redis", &mut e.redis_listen),
+        ("edge-mysql", &mut e.mysql_listen),
         ("edge-kafka", &mut e.kafka_listen),
         ("edge-nosql", &mut e.nosql_listen),
         ("edge-amqps", &mut e.amqps_listen),

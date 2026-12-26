@@ -201,8 +201,9 @@ mysqldump, mysql, ...   run to their end with 2 errors (one is SET GLOBAL local_
 Metabase                not run; not shown before, as its driver asks about TLS, which the example server didn't have (it works on MySQL)
 
 go-sql-driver           runs through, the same but for the metadata of `?`
-mysql2                  runs through, 6 lines differ
-PyMySQL, mysql-connector-python (with libmysqlclient, and without)   run through, 7 lines differ
+mysql2                  runs through, the same but for 1049 where MySQL has 1044
+PyMySQL                 runs through, but LOAD DATA LOCAL INFILE gets an error (MySQL needs local_infile = 1 for it too)
+mysql-connector-python  runs through, with libmysqlclient and without
 MySQL Connector/J       runs through, 20 lines differ
 ```
 

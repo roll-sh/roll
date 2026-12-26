@@ -67,6 +67,9 @@ pub struct Table {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Stats {
     pub rows: u64,
+    /// How many there were when `distinct` was found: 0 if it never was.
+    #[serde(default)]
+    pub sampled: u64,
     /// By index id: how many different values its first part has, its first two, and so on.
     pub distinct: BTreeMap<u32, Vec<f64>>,
 }
@@ -400,6 +403,9 @@ pub mod keys {
     const CHILD: u8 = 5;
     const PROGRAM: u8 = 6;
     const TEMPORARY: u8 = 7;
+    /// What `access` keeps: the settings about accounts, and each account.
+    pub const ACCOUNT_SETTINGS: u8 = 8;
+    pub const ACCOUNT: u8 = 9;
     const ROWS: u8 = 16;
 
     pub fn schema(name: &str) -> Vec<u8> {

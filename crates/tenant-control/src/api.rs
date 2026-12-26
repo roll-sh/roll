@@ -13,7 +13,9 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// What a product adds to the shared answers.
 pub trait Product: Send + Sync + 'static {
@@ -37,6 +39,27 @@ pub fn with(mut a: Value, b: Value) -> Value {
     a
 }
 
+/// How long a request's body may take to arrive.
+const ARRIVES: Duration = Duration::from_secs(30);
+
+pub(crate) async fn in_time<T>(body: impl Future<Output = T>) -> Result<T> {
+    tokio::time::timeout(ARRIVES, body).await.map_err(|_| Error::Late("the request's body took too long to arrive".into()))
+}
+
+/// A body as it came, of at most the route's limit.
+pub struct Raw(pub Bytes);
+
+impl<S: Send + Sync> FromRequest<S> for Raw {
+    type Rejection = Error;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self> {
+        in_time(Bytes::from_request(req, state)).await?.map(Raw).map_err(|e| match e {
+            BytesRejection::FailedToBufferBody(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => Error::TooLarge("the request's body is too large".into()),
+            e => Error::Invalid(format!("reading the request's body: {e}")),
+        })
+    }
+}
+
 /// A JSON body, whatever its `Content-Type`: a mistake in it answers the contract's error.
 pub struct Body<T>(pub T);
 
@@ -44,10 +67,7 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for Body<T> {
     type Rejection = Error;
 
     async fn from_request(req: Request, state: &S) -> Result<Self> {
-        let bytes = Bytes::from_request(req, state).await.map_err(|e| match e {
-            BytesRejection::FailedToBufferBody(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => Error::TooLarge("the request's body is too large".into()),
-            e => Error::Invalid(format!("reading the request's body: {e}")),
-        })?;
+        let Raw(bytes) = Raw::from_request(req, state).await?;
         let body: &[u8] = if bytes.is_empty() { b"{}" } else { &bytes };
         serde_json::from_slice(body).map(Body).map_err(|e| Error::Invalid(format!("the request's body: {e}")))
     }
@@ -62,6 +82,11 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequestParts<S> for Params<T> {
     async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self> {
         axum::extract::Query::try_from_uri(&parts.uri).map(|q| Params(q.0)).map_err(|e| Error::Invalid(e.body_text()))
     }
+}
+
+/// Run `f` to its end, also when the client that asked for it leaves.
+async fn whole<T: Send + 'static>(f: impl Future<Output = Result<T>> + Send + 'static) -> Result<T> {
+    tokio::spawn(f).await.map_err(|e| Error::Internal(e.into()))?
 }
 
 /// Middleware: a route with `{id}` in its path runs on that database's owner.
@@ -98,6 +123,7 @@ pub fn routes<P: Product>(p: Arc<P>) -> Router {
 #[derive(Deserialize)]
 struct ListQuery {
     q: Option<String>,
+    project: Option<String>,
     #[serde(default)]
     deleted: bool,
     limit: Option<usize>,
@@ -113,7 +139,11 @@ fn reads(ext: &Extensions, id: &str) -> bool {
 async fn list<P: Product>(State(p): State<Arc<P>>, Params(q): Params<ListQuery>, ext: Extensions) -> Result<Response> {
     let limit = q.limit.unwrap_or(100).clamp(1, 200);
     let page = Page { q: q.q, deleted: q.deleted, parent: None, after: q.after };
-    let (found, next) = p.control().catalog.list(&page, limit, |d| reads(&ext, &d.id))?;
+    let c = p.control();
+    let (found, next) = match &q.project {
+        Some(project) => c.catalog.list_of(&c.project_databases(project)?, &page, limit, |d| reads(&ext, &d.id))?,
+        None => c.catalog.list(&page, limit, |d| reads(&ext, &d.id))?,
+    };
     let views: Vec<Value> = found.iter().map(|d| view(&*p, d)).collect();
     let mut r = Json(views).into_response();
     if let Some(next) = next.and_then(|n| HeaderValue::from_str(&n).ok()) {
@@ -135,7 +165,9 @@ async fn update<P: Product>(State(p): State<Arc<P>>, Path(id): Path<String>, Bod
 }
 
 async fn remove<P: Product>(State(p): State<Arc<P>>, Path(id): Path<String>) -> Result<Json<Value>> {
-    Ok(Json(view(&*p, &p.control().delete(&id).await?)))
+    let c = p.control().clone();
+    let d = whole(async move { c.delete(&id).await }).await?;
+    Ok(Json(view(&*p, &d)))
 }
 
 async fn undelete<P: Product>(State(p): State<Arc<P>>, Path(id): Path<String>) -> Result<Json<Value>> {
@@ -152,7 +184,8 @@ struct RestoreBody {
 }
 
 async fn restore<P: Product>(State(p): State<Arc<P>>, Path(id): Path<String>, Body(b): Body<RestoreBody>) -> Result<Json<Value>> {
-    let (d, previous) = p.control().restore(&id, b.at_ms).await?;
+    let c = p.control().clone();
+    let (d, previous) = whole(async move { c.restore(&id, b.at_ms).await }).await?;
     Ok(Json(json!({ "database": view(&*p, &d), "restored_to_ms": b.at_ms, "previous": previous })))
 }
 

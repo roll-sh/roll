@@ -34,3 +34,4 @@ rusqlite.workspace = true
 sqlite-store = { path = "../sqlite-store" }
 tempfile.workspace = true
 tenant-log = { path = "../tenant-log" }
+tower.workspace = true

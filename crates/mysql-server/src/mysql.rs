@@ -33,8 +33,15 @@ impl engine::Engine for Mysql {
     type Database = Served;
 
     async fn open(&self, id: &str, connections: Arc<Connections>) -> anyhow::Result<Served> {
+        Served::open(self.store.clone(), self.work.clone(), format!("mysql/{id}"), connections).await
+    }
+}
+
+impl Served {
+    /// Load a tenant of `store`, whose clients' connections here are `connections`.
+    pub async fn open(store: Arc<kv_store::Store>, work: Arc<mysql_engine::Work>, tenant: String, connections: Arc<Connections>) -> anyhow::Result<Served> {
         let server = Arc::new(Others(connections));
-        let options = Options { store: self.store.clone(), tenant: format!("mysql/{id}"), work: self.work.clone(), sleepers: Some(server.clone()), room: Some(server) };
+        let options = Options { store, tenant, work, directory: None, sleepers: Some(server.clone()), room: Some(server) };
         Ok(Served(mysql_engine::Engine::open(options).await?))
     }
 }
