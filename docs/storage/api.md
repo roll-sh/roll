@@ -56,7 +56,8 @@ Its default `--jwt-secret` is Supabase's local development secret.
 ### `@roll/storage`
 
 This is storage-js pointed at roll, plus roll's extras under `.roll`. It re-exports everything
-from `@supabase/storage-js`.
+from `@supabase/storage-js`. It isn't published yet: `packages/storage/README.md` says how to
+install it from this repository.
 
 ```ts
 import { createClient } from "@roll/storage";

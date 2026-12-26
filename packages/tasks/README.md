@@ -5,6 +5,18 @@ TypeScript SDK for **roll tasks**: durable HTTP messages, queues, schedules, eve
 - Zero runtime dependencies. Uses global `fetch` and Web Crypto, so it runs on Node 18+, Bun, Deno, Cloudflare Workers and Vercel / Next.js route handlers.
 - ESM only, with types.
 
+## Install
+
+The package isn't published yet. Build it from this repository, and install the file that makes:
+
+```sh
+git clone --depth 1 https://github.com/roll-sh/roll
+(cd roll/packages/tasks && npm install && npm run build && npm pack)
+cd your-app && npm install ../roll/packages/tasks/roll-tasks-0.1.0.tgz
+```
+
+## Use
+
 ```ts
 import { Tasks } from "@roll/tasks";
 

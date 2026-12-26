@@ -3,6 +3,16 @@
 For a team's own tests against roll previews (docs/previews.md, "Automation" and "Snapshots from
 the team's own tests"). No dependencies: Playwright's page is taken by the few methods used.
 
+## Install
+
+The package isn't published yet. Build it from this repository, and install the file that makes:
+
+```sh
+git clone --depth 1 https://github.com/roll-sh/roll
+(cd roll/packages/previews && npm install && npm run build && npm pack)
+cd your-app && npm install ../roll/packages/previews/roll-previews-0.1.0.tgz
+```
+
 ## Into a private preview
 
 `bypass(page, baseURL)` sets the project's bypass secret (`ROLL_PREVIEW_BYPASS`) on every request

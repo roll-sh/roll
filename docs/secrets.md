@@ -44,7 +44,9 @@ The guides show the steps and link here for the rules.
 ## Clients
 
 A service reads its environment from code with `@roll/secrets` (`packages/secrets`) and the same
-token `roll run` uses (a roll token, or a workload identity's login). `resolveSealed` has the
+token `roll run` uses (a roll token, or a workload identity's login). The packages aren't published
+yet: `packages/secrets/README.md`, and each client's own in `sdk/`, says how to install it from this
+repository. `resolveSealed` has the
 values sealed to a key only that process holds (`resolve` with `sealTo`, then `open`, for an answer
 carried elsewhere), and `watch` follows the digest and renews dynamic credentials' leases, as `roll
 run --watch` does:

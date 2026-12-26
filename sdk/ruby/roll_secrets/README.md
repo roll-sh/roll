@@ -7,6 +7,23 @@ that moves when the values would, a watch that long-polls it and renews dynamic 
 record, stored value, writes and TOTP code, and transit encryption keys. Ruby's standard library
 only (`net/http`, `json`, `openssl`), sealed resolves included.
 
+## Install
+
+The package isn't published yet. Install it from this repository:
+
+```sh
+git clone --depth 1 https://github.com/roll-sh/roll
+(cd roll/sdk/ruby/roll_secrets && gem build roll_secrets.gemspec && gem install --local roll_secrets-0.1.0.gem)
+```
+
+Or in a Gemfile:
+
+```ruby
+gem "roll_secrets", path: "../roll/sdk/ruby/roll_secrets"
+```
+
+## Use
+
 ```ruby
 require "roll_secrets"
 

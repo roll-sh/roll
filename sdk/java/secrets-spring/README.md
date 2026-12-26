@@ -3,7 +3,21 @@
 Puts an environment's values in a Spring Boot app's `Environment`, as Spring Cloud Vault and
 Spring Cloud AWS do: one import line, no code. It builds on the Java client (`sdk/java/secrets`,
 `sh.roll:roll-secrets`) and needs Spring Boot 3 (built and tested against 3.5.6), which the app
-brings: Maven coordinates `sh.roll:roll-secrets-spring`.
+brings.
+
+## Install
+
+The package isn't published yet. Install it from this repository:
+
+```sh
+git clone --depth 1 https://github.com/roll-sh/roll
+mvn -f roll/sdk/java/secrets/pom.xml install -DskipTests
+mvn -f roll/sdk/java/secrets-spring/pom.xml install -DskipTests
+```
+
+It's in your local Maven repository then, as `sh.roll:roll-secrets-spring:0.1.0`.
+
+## Use
 
 ```properties
 # application.properties

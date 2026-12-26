@@ -3,9 +3,9 @@
 # second, data in /var/lib/roll (local directory, or S3 with ROLL_S3_BUCKET).
 #
 # Build from the repository root:
-#   docker build -f deploy/nosql/Dockerfile -t roll/nosql .
+#   docker build -f deploy/nosql/Dockerfile -t ghcr.io/roll-sh/roll-nosql .
 # Multi-arch:
-#   docker buildx build --platform linux/amd64,linux/arm64 -f deploy/nosql/Dockerfile -t roll/nosql .
+#   docker buildx build --platform linux/amd64,linux/arm64 -f deploy/nosql/Dockerfile -t ghcr.io/roll-sh/roll-nosql .
 # Locally, deploy/nosql/build-local.sh builds the binaries with a capped container and packs
 # them with Dockerfile.prebuilt (the same final stage).
 FROM rust:1-bookworm AS build

@@ -1,6 +1,7 @@
 import { AlertTriangle, KeyRound, Plus, X } from "lucide-react";
 import { useEffect, useId, useState, type ReactNode, type TextareaHTMLAttributes } from "react";
 import { GITHUB_ACTIONS_ISSUER, isProduction, issuerForm, issuerRules, parseRelations, parseRouteBudgets, parseSubset, PREVIEW_OIDC_AUDIENCE, previewsApi, relationLines, routeBudgetLines, subsetEstimateLine, subsetLines, unmaskedNote, type IssuerRow, type MaskSuggestion, type MaskSuggestions, type PageState, type PreviewBypass, type PreviewDatabase, type PreviewHook, type PreviewJob, type PreviewSettings, type Relation, type ResourceRule, type SettingsPatch, type SubsetEstimate, type SubsetRule } from "@/lib/previews-api";
+import { sourceOf } from "@/lib/own-stars";
 import { askOf, type RevealAsk } from "@/lib/reveal-ask";
 import { ApiError, ROLL_API } from "@/lib/roll-api";
 import { keepable } from "@/lib/secret-names";
@@ -1178,7 +1179,8 @@ function Bypass({ projectId }: { projectId: string }) {
 /** What a GitHub Actions job needs to open the previews with its own token. */
 const GITHUB_WORKFLOW = `permissions:
   id-token: write   # the job may ask GitHub for its OIDC token
-# with @roll/previews (asks for the token and again before it expires):
+# with @roll/previews (asks for the token and again before it expires),
+# not published yet, install it from ${sourceOf("packages/previews")}:
 #   bypass(page, baseURL, { oidc: true })
 # or by hand, sent as the x-roll-preview-oidc header:
 steps:
