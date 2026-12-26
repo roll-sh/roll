@@ -5215,10 +5215,27 @@ name = "kv-store"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
+ "base64 0.22.1",
  "bytes",
+ "crc32c",
+ "crossbeam-skiplist",
+ "futures",
+ "hashbrown 0.16.1",
+ "object_store",
+ "parking_lot",
+ "pg-storage",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "smallvec",
+ "tempfile",
  "tenant-log",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
+ "xxhash-rust",
+ "zstd 0.14.3",
 ]
 
 [[package]]
