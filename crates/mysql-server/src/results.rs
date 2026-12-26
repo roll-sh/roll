@@ -3,14 +3,13 @@
 
 use crate::engine::SqlError;
 use crate::io::{Broken, Input, Output};
-use crate::peers::{Connections, Share};
+use crate::peers::{Connections, Counted, no_memory};
 use crate::scratch::{BLOCK, Block, Scratch};
 use bytes::Bytes;
 use mysql_proto::response::{self, Column, Ok as Done};
 use mysql_proto::{Cursor, cap, status, value};
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::sync::{Mutex, Notify};
 use tokio::time::Instant;
@@ -49,12 +48,16 @@ pub struct Results<'c> {
     file: bool,
     /// The number the answer's first packet has.
     seq: u8,
+    /// Where the last row begins in what waits to be sent, and its first packet's number.
+    last: (usize, u8),
+    /// Why no more rows are taken, when that isn't the client's doing.
+    failed: Option<SqlError>,
 }
 
 impl<'c> Results<'c> {
     pub(crate) fn new(out: &'c mut Output, input: &'c Mutex<Input>, listener: &'c Notify, capabilities: u32, max_packet: usize) -> Results<'c> {
         let seq = out.packets.seq;
-        Results { out, input, listener, capabilities, binary: false, max_packet, rows: false, cursor: None, file: false, seq }
+        Results { out, input, listener, capabilities, binary: false, max_packet, rows: false, cursor: None, file: false, seq, last: (0, seq), failed: None }
     }
 
     pub(crate) fn binary_rows(mut self, cursor: Option<Stash>) -> Self {
@@ -91,6 +94,7 @@ impl<'c> Results<'c> {
         }
         let packets = &mut self.out.packets;
         let (at, seq) = (packets.out.len(), packets.seq);
+        self.last = (at, seq);
         let mut r = Ok(());
         packets.packet(|o| r = fill(o));
         if r.is_err() {
@@ -100,12 +104,29 @@ impl<'c> Results<'c> {
         r
     }
 
+    /// The rows that are about to be given take so many bytes themselves.
+    pub fn given(&mut self, bytes: usize) {
+        self.out.beside = bytes;
+    }
+
     /// Wait until there is room for more rows: at once, or when the client has taken those before.
     pub async fn room(&mut self) -> Result<(), Gone> {
         if let Some(stash) = &mut self.cursor {
             return stash.spill(false).await;
         }
-        if self.out.packets.out.len() >= SEND_AT { self.out.flush().await } else { Ok(()) }
+        if self.out.packets.out.len() < SEND_AT {
+            return Ok(());
+        }
+        if let Err(full) = self.out.count() {
+            // The row that is too much isn't sent; those before it may have been.
+            let (at, seq) = self.last;
+            self.out.packets.out.truncate(at);
+            self.out.packets.out.shrink_to(SEND_AT);
+            self.out.packets.seq = seq;
+            self.failed = Some(no_memory(full));
+            return Err(Gone);
+        }
+        self.out.flush().await
     }
 
     /// A result ends.
@@ -172,6 +193,7 @@ impl<'c> Results<'c> {
             }
         }
         let cursor = self.cursor.take();
+        let r = self.failed.take().map_or(r, Err);
         let (e, unsent) = match (r, cursor) {
             (Ok(()), None) => return None,
             (Ok(()), Some(mut stash)) => match stash.finish().await {
@@ -199,11 +221,8 @@ pub(crate) struct Stash {
     at: usize,
     blocks: VecDeque<(Block, usize)>,
     disk: Arc<Scratch>,
-    /// Counted among the database's cursor bytes.
-    bytes: u64,
-    over: bool,
     of: Arc<Connections>,
-    share: Share,
+    share: Counted,
     failed: Option<SqlError>,
 }
 
@@ -212,7 +231,7 @@ const SMALL: usize = 16 << 10;
 
 impl Stash {
     pub fn new(disk: Arc<Scratch>, of: &Arc<Connections>) -> Stash {
-        Stash { rows: Vec::new(), at: 0, blocks: VecDeque::new(), disk, bytes: 0, over: false, of: of.clone(), share: Share::new(of), failed: None }
+        Stash { rows: Vec::new(), at: 0, blocks: VecDeque::new(), disk, of: of.clone(), share: of.memory(), failed: None }
     }
 
     fn push<E>(&mut self, fill: impl FnOnce(&mut Vec<u8>) -> Result<(), E>) -> Result<(), E> {
@@ -224,17 +243,13 @@ impl Stash {
         }
         let len = self.rows.len() - start;
         self.rows[start..start + 4].copy_from_slice(&((len - 4) as u32).to_le_bytes());
-        self.bytes += len as u64;
-        self.over |= !self.of.cursor_grows(len as u64);
         Ok(())
     }
 
     /// Put whole blocks on the disk; the last one too when `all`.
     async fn spill(&mut self, all: bool) -> Result<(), Gone> {
-        if self.over {
-            self.failed.get_or_insert_with(|| no_room(format!("The open cursors of this database hold over {} MB of rows: fetch without a cursor, or fewer rows", self.of.most_cursor_bytes() >> 20)));
-        } else if !self.share.set(self.rows.capacity()) {
-            self.failed.get_or_insert_with(|| self.share.full());
+        if let Err(full) = self.share.set(self.rows.capacity()) {
+            self.failed.get_or_insert_with(|| no_memory(full));
         }
         if self.failed.is_some() {
             return Err(Gone);
@@ -243,12 +258,18 @@ impl Stash {
             let rest = self.rows.split_off(self.rows.len().min(BLOCK));
             let block = std::mem::replace(&mut self.rows, rest);
             let len = block.len();
-            self.failed = match self.disk.write(block, &self.of.cursor_blocks).await {
-                Ok(Some(b)) => {
+            let counted = match self.of.cursor_block() {
+                Ok(c) => c,
+                Err(full) => {
+                    self.failed = Some(SqlError::new(1114, "HY000", format!("There is no room for more of a cursor's rows ({full}): fetch without a cursor, or fewer rows")));
+                    return Err(Gone);
+                }
+            };
+            self.failed = match self.disk.write(block, counted).await {
+                Ok(b) => {
                     self.blocks.push_back((b, len));
                     continue;
                 }
-                Ok(None) => Some(no_room("There is no room for more cursors just now: fetch without one".into())),
                 Err(e) => {
                     tracing::warn!(error = %e, "a cursor's rows couldn't be written");
                     Some(SqlError::new(3, "HY000", "Error writing a cursor's rows"))
@@ -290,20 +311,9 @@ impl Stash {
                 tracing::warn!(error = %e, "a cursor's rows couldn't be read");
                 SqlError::new(2, "HY000", "Error reading a cursor's rows")
             })?;
-            if !self.share.set(self.rows.len() + more.len()) {
-                return Err(self.share.full());
-            }
+            self.share.set(self.rows.len() + more.len()).map_err(no_memory)?;
             self.rows.extend_from_slice(&more);
         }
     }
 }
 
-fn no_room(message: String) -> SqlError {
-    SqlError::new(1114, "HY000", message)
-}
-
-impl Drop for Stash {
-    fn drop(&mut self) {
-        self.of.cursor_bytes.fetch_sub(self.bytes, Ordering::Relaxed);
-    }
-}

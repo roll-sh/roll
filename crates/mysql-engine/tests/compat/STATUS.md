@@ -11,31 +11,31 @@ In capitals: rows that are wrong.
 | applications | scripts | statements | cause | for example |
 | ---: | ---: | ---: | --- | --- |
 | 8 | 19 | 66 | answer: VALUES | apps/django: `SELECT VERSION(), @@sql_mode, @@default_storage_engine, @@sql_auto_is_null, @@lower_case_table_names, CONVERT_` |
-| 7 | 11 | 31 | column definitions: extra not_null, length of var_string | apps/metabase: `SELECT @@transaction_isolation` |
-| 6 | 11 | 21 | column definitions: length of var_string | apps/django: `SELECT engine FROM information_schema.tables WHERE table_name = 'auth_permission' AND table_schema = DATABASE(` |
+| 7 | 10 | 26 | column definitions: extra not_null, length of var_string | apps/metabase: `SELECT @@transaction_isolation` |
+| 6 | 10 | 20 | column definitions: length of var_string | apps/django: `SELECT engine FROM information_schema.tables WHERE table_name = 'auth_permission' AND table_schema = DATABASE(` |
 | 6 | 7 | 8 | answer: no warning 1681 | apps/jdbc: `CREATE TABLE drivers_java.types (id INT AUTO_INCREMENT PRIMARY KEY, ti TINYINT, b1 TINYINT(1), sm SMALLINT, md` |
 | 5 | 8 | 13 | column definitions: extra no_default_value | apps/django: `SELECT kc.`constraint_name`, kc.`column_name`, kc.`referenced_table_name`, kc.`referenced_column_name`, c.`con` |
 | 5 | 7 | 32 | column definitions: length of var_string, type blob is var_string, type string is var_string | apps/nodeorms: `show columns from `k`` |
 | 5 | 5 | 9 | column definitions: extra not_null, length of longlong | apps/jdbc: `SELECT @@session.transaction_read_only` |
-| 4 | 9 | 27 | answer: HOW MANY ROWS | apps/pma: `SELECT `CHARACTER_SET_NAME` AS `Charset`, `DEFAULT_COLLATE_NAME` AS `Default collation`, `DESCRIPTION` AS `Des` |
+| 4 | 8 | 24 | answer: HOW MANY ROWS | apps/pma: `SELECT `CHARACTER_SET_NAME` AS `Charset`, `DEFAULT_COLLATE_NAME` AS `Default collation`, `DESCRIPTION` AS `Des` |
 | 4 | 7 | 39 | column definitions: extra binary, extra not_null, extra unsigned, … | apps/django: `SHOW INDEX FROM `shopapp_item`` |
 | 4 | 7 | 16 | column definitions: extra binary | apps/django: `(SELECT `shopapp_item`.`id` AS `id` FROM `shopapp_item`) UNION (SELECT `shopapp_tag`.`id` AS `id` FROM `shopap` |
 | 4 | 7 | 14 | column definitions: length of var_string, no binary, no no_default_value | apps/metabase: `SHOW TABLES` |
+| 4 | 6 | 11 | column definitions: charset, extra blob, length of json | apps/drizzle: `select `posts`.`id`, `posts`.`user_id`, `posts`.`title`, `posts`.`body`, `posts`.`price`, `posts_user`.`data` ` |
 | 4 | 4 | 7 | column definitions: extra blob, extra no_default_value, length of blob, … | apps/drizzle: `select * from INFORMATION_SCHEMA.STATISTICS WHERE INFORMATION_SCHEMA.STATISTICS.TABLE_SCHEMA = 'drizzle' and I` |
 | 3 | 5 | 14 | column definitions: extra binary, no num | apps/gorm: `SELECT age, count(*) as n, max(created_at) as m FROM `users` WHERE `users`.`deleted_at` IS NULL GROUP BY `age`` |
-| 3 | 5 | 9 | column definitions: charset, extra blob, length of json | apps/drizzle: `select `posts`.`id`, `posts`.`user_id`, `posts`.`title`, `posts`.`body`, `posts`.`price`, `posts_user`.`data` ` |
 | 3 | 5 | 8 | column definitions: length of var_string, no binary, no no_default_value, … | apps/sqlalchemy: `SHOW FULL TABLES FROM `sqlalchemy`` |
 | 3 | 4 | 8 | answer: affected rows, id or info | apps/nodeorms: `ALTER TABLE `Authors` CHANGE `name` `name` VARCHAR(40) UNIQUE` |
+| 3 | 4 | 5 | column definitions: extra binary, length of var_string | apps/django: `SELECT ROW_NUMBER() OVER (PARTITION BY `shopapp_item`.`cat_id` ORDER BY `shopapp_item`.`price`) AS `r`, LOWER(` |
 | 3 | 3 | 9 | column definitions: extra auto_increment, extra multiple_key, extra part_key, … | apps/django: `SELECT `shopapp_item`.`id`, `shopapp_item`.`cat_id`, `shopapp_item`.`sku`, `shopapp_item`.`price`, `shopapp_it` |
 | 3 | 3 | 5 | column definitions: type var_string is blob | apps/django: `SELECT table_name, table_type, table_comment FROM information_schema.tables WHERE table_schema = DATABASE()` |
 | 3 | 3 | 3 | column definitions: extra binary, no auto_increment, no part_key, … | apps/drizzle: `with `sq` as (select `id` from `users`) select `id` from `sq`` |
-| 2 | 8 | 17 | column definitions: extra not_null | apps/pma: `SELECT CURRENT_USER()` |
+| 2 | 8 | 23 | column definitions: extra not_null | apps/pma: `SELECT CURRENT_USER()` |
+| 2 | 6 | 6 | answer: columns' names or how many | apps/metabase: `SHOW GRANTS FOR CURRENT_USER()` |
 | 2 | 5 | 6 | answer: no warning 1287 | apps/pma: `SELECT @@have_profiling` |
-| 2 | 3 | 11 | 1235 42000 This version of MySQL doesn'…'this SHOW' | apps/metabase: `SHOW GRANTS FOR CURRENT_USER()` |
 | 2 | 3 | 9 | column definitions: length of var_string, no no_default_value, table | apps/pma: `SHOW SESSION VARIABLES LIKE 'character_set_server'` |
 | 2 | 3 | 5 | column definitions: extra no_default_value, length of blob, length of longlong, … | apps/gorm: `SELECT column_name, column_default, is_nullable = 'YES', data_type, character_maximum_length, column_type, col` |
 | 2 | 3 | 5 | column definitions: no no_default_value | apps/django: `SELECT table_collation FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'shopap` |
-| 2 | 3 | 4 | column definitions: extra binary, length of var_string | apps/laravel: `(select * from `users`) union (select * from `users` where `id` = 1)` |
 | 2 | 3 | 4 | column definitions: no num | apps/django: `SELECT DISTINCT CAST(DATE_FORMAT(`shopapp_item`.`at`, '%Y-%m-01') AS DATE) AS `datefield` FROM `shopapp_item` ` |
 | 2 | 2 | 34 | column definitions: length of var_string, no not_null, type blob is var_string, … | apps/tools: `show fields from `a`` |
 | 2 | 2 | 21 | column definitions: extra auto_increment, extra part_key, extra pri_key | apps/rails: `SELECT DISTINCT `authors`.`id` FROM `authors` LEFT OUTER JOIN `books` ON `books`.`author_id` = `authors`.`id` ` |
@@ -45,12 +45,10 @@ In capitals: rows that are wrong.
 | 1 | 9 | 13 | column definitions: type long is longlong | apps/pma: `SHOW WARNINGS` |
 | 1 | 6 | 10 | column definitions: type long_blob is blob | apps/laravel: `select kc.constraint_name as `name`, group_concat(kc.column_name order by kc.ordinal_position) as `columns`, k` |
 | 1 | 5 | 6 | column definitions: extra no_default_value, length of blob, length of longlong | apps/drizzle: `select * from information_schema.columns where table_schema = 'drizzle' and table_name != '__drizzle_migration` |
-| 1 | 5 | 5 | answer: columns' names or how many | apps/pma: `SHOW GRANTS` |
 | 1 | 4 | 7 | column definitions: length of blob, length of var_string, no blob, … | apps/tools: `SHOW FUNCTION STATUS WHERE Db = 'tools'` |
 | 1 | 4 | 6 | column definitions: length of longlong | apps/wordpress: `SELECT t.*, tt.* FROM wp_terms AS t INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id WHERE t.term_i` |
 | 1 | 2 | 5 | column definitions: extra blob, length of blob | apps/prisma: `SELECT TABLE_NAME AS view_name, VIEW_DEFINITION AS view_sql FROM INFORMATION_SCHEMA.VIEWS WHERE TABLE_SCHEMA =` |
 | 1 | 2 | 4 | column definitions: extra binary, type long is longlong | apps/metabase: `-- Metabase:: userID: 1 queryType: MBQL queryHash: bec01d898788574c57c7b37aa8638927e445bf123c98db3a445abfd2ad0` |
-| 1 | 2 | 3 | column definitions: charset, extra blob, length of json, … | apps/sqlalchemy: `SELECT EXTRACT(year FROM users.at) AS anon_1, json_extract(users.j, '$.x') AS json_extract_1 FROM users` |
 | 1 | 2 | 3 | column definitions: extra binary, extra multiple_key, extra part_key | apps/wordpress: `SELECT comment_post_ID, COUNT(comment_ID) as num_comments FROM wp_comments WHERE comment_post_ID IN ( '6', '4'` |
 | 1 | 2 | 3 | column definitions: extra blob, length of blob, length of var_string | apps/drizzle: `select * from INFORMATION_SCHEMA.VIEWS WHERE table_schema = 'drizzle'` |
 | 1 | 2 | 3 | column definitions: extra not_null, type medium_blob is var_string | apps/tools: `CHECK TABLE `a`` |
@@ -58,6 +56,7 @@ In capitals: rows that are wrong.
 | 1 | 2 | 2 | column definitions: charset, extra no_default_value, length of datetime, … | apps/pma: `SELECT `EVENT_SCHEMA` AS `Db`, `EVENT_NAME` AS `Name`, `DEFINER` AS `Definer`, `TIME_ZONE` AS `Time zone`, `EV` |
 | 1 | 1 | 9 | 1049 42000 Unknown database '…' | apps/pma: `USE `mysql`` |
 | 1 | 1 | 9 | column definitions: extra on_update_now, extra timestamp | apps/typeorm: `SELECT `User`.`id` AS `User_id`, `User`.`age` AS `User_age`, `User`.`balance` AS `User_balance`, `User`.`kind`` |
+| 1 | 1 | 5 | 1227 42000 Access denied; you need (at least one of) the SUPER, REPLICATION CLIENT privilege(s) for this operation | apps/pma: `SHOW BINARY LOGS` |
 | 1 | 1 | 3 | answer: extra warning 1305 | apps/tools: `/*!50106 DROP EVENT IF EXISTS `ev` */` |
 | 1 | 1 | 3 | column definitions: extra binary, length of blob, no blob, … | apps/metabase: `SELECT `c`.`column_name` AS `name`, `c`.`ordinal_position` - 1 AS `database-position`, NULL AS `table-schema`,` |
 | 1 | 1 | 3 | column definitions: extra no_default_value, length of blob | apps/laravel: `select column_name as `name`, data_type as `type_name`, column_type as `type`, collation_name as `collation`, ` |
@@ -71,7 +70,6 @@ In capitals: rows that are wrong.
 | 1 | 1 | 2 | column definitions: extra no_default_value, length of long | apps/gorm: `SELECT TABLE_NAME, COLUMN_NAME, INDEX_NAME, NON_UNIQUE FROM information_schema.STATISTICS WHERE TABLE_SCHEMA =` |
 | 1 | 1 | 2 | column definitions: extra no_default_value, length of long, length of longlong | apps/prisma: `SELECT table_name AS table_name, index_name AS index_name, column_name AS column_name, sub_part AS partial, se` |
 | 1 | 1 | 2 | column definitions: extra no_default_value, length of var_string | apps/rails: `SELECT fk.referenced_table_name AS 'to_table', fk.referenced_column_name AS 'primary_key', fk.column_name AS '` |
-| 1 | 1 | 2 | column definitions: extra no_default_value, no part_key, no pri_key | apps/pma: `SELECT * FROM `mysql`.`user` WHERE `User` = 'django' AND `Host` = '%'` |
 | 1 | 1 | 2 | column definitions: length of blob | apps/jdbc: `SELECT * FROM types WHERE id <> 3 ORDER BY id` |
 | 1 | 1 | 2 | column definitions: length of blob, length of longlong, no not_null | apps/tools: `SELECT DISTINCT TABLESPACE_NAME, FILE_NAME, LOGFILE_GROUP_NAME, EXTENT_SIZE, INITIAL_SIZE, ENGINE FROM INFORMA` |
 | 1 | 1 | 2 | column definitions: length of blob, length of longlong, no not_null, … | apps/tools: `SELECT LOGFILE_GROUP_NAME, FILE_NAME, TOTAL_EXTENTS, INITIAL_SIZE, ENGINE, EXTRA FROM INFORMATION_SCHEMA.FILES` |
@@ -90,7 +88,6 @@ In capitals: rows that are wrong.
 | 1 | 1 | 1 | column definitions: charset, length of string, length of var_string | apps/tools: `SHOW TRIGGERS LIKE 'a'` |
 | 1 | 1 | 1 | column definitions: extra auto_increment, extra multiple_key, extra on_update_now, … | apps/typeorm: `SELECT `u`.`id` AS `u_id`, `u`.`email` AS `u_email`, `u`.`name` AS `u_name`, `u`.`age` AS `u_age`, `u`.`balanc` |
 | 1 | 1 | 1 | column definitions: extra binary, extra multiple_key, extra part_key, … | apps/sqlalchemy: `SELECT users.name, count(posts.id) AS count_1, row_number() OVER (ORDER BY users.id) AS anon_1 FROM users LEFT` |
-| 1 | 1 | 1 | column definitions: extra binary, extra not_null, length of var_string | apps/django: `SELECT ROW_NUMBER() OVER (PARTITION BY `shopapp_item`.`cat_id` ORDER BY `shopapp_item`.`price`) AS `r`, LOWER(` |
 | 1 | 1 | 1 | column definitions: extra binary, extra part_key | apps/laravel: `select kind, count(*) as n, avg(price) as a from `products` where `products`.`deleted_at` is null group by `ki` |
 | 1 | 1 | 1 | column definitions: extra binary, extra part_key, extra unique_key | apps/drizzle: `select `users`.`email`, count(`posts`.`id`), sum(`posts`.`price`) from `users` left join `posts` on `posts`.`u` |
 | 1 | 1 | 1 | column definitions: extra binary, length of longlong, length of var_string, … | apps/typeorm: `SELECT `s`.* FROM (SELECT * FROM `INFORMATION_SCHEMA`.`STATISTICS` WHERE `TABLE_SCHEMA` = 'typeorm' AND `TABLE` |
@@ -104,22 +101,20 @@ In capitals: rows that are wrong.
 | 0 | 4 | 13 | 1146 42S02 Table '…' doesn'… | basic/defaults: `SHOW CREATE TABLE types` |
 | 0 | 2 | 3 | 1582 42000 Incorrect parameter count in the call to native function '…' | session/user_locks: `SELECT GET_LOCK('a')` |
 | 0 | 2 | 3 | column definitions: extra binary, length of var_string, type longlong is long | types/json: `SELECT * FROM JSON_TABLE('[{"a":1,"b":[1,2]},{"a":"x"},{"b":[]}]', '$[*]' COLUMNS (i FOR ORDINALITY, a VARCHAR` |
-| 0 | 2 | 2 | column definitions: extra not_null, length of longlong, length of var_string, … | query/rollup: `SELECT y, c, p, SUM(n), GROUPING(y), GROUPING(c), GROUPING(p), GROUPING(y, c, p) FROM s GROUP BY y, c, p WITH ` |
-| 0 | 2 | 2 | column definitions: length of longlong, no not_null | basic/temporary: `SELECT * FROM u ORDER BY twice` |
-| 0 | 2 | 2 | column definitions: no not_null | basic/tables: `SELECT id, name AS n, id + 1 FROM t ORDER BY id DESC` |
-| 0 | 1 | 7 | column definitions: charset, extra blob, extra not_null, … | types/json: `SELECT JSON_EXTRACT('{"a":1,"b":2}', '$.a', '$.b'), JSON_EXTRACT('[1]', '$[5]'), JSON_VALUE('{"a":"1.5"}', '$.` |
+| 0 | 2 | 2 | 1235 42000 This version of MySQL doesn'…'passwords of users made in SQL, on a server of its own without a control plane' | ddl/users: `CREATE USER 'bob'@'%' IDENTIFIED BY 'secret'` |
+| 0 | 1 | 6 | column definitions: charset, extra blob, extra not_null, … | types/json: `SELECT JSON_EXTRACT('{"a":1,"b":2}', '$.a', '$.b'), JSON_EXTRACT('[1]', '$[5]'), JSON_VALUE('{"a":"1.5"}', '$.` |
 | 0 | 1 | 5 | 1235 42000 This version of MySQL doesn'…'XA' | txn/implicit: `XA START 'x'` |
 | 0 | 1 | 3 | 1235 42000 This version of MySQL doesn'…'PARTITION BY' | ddl/partitions_fulltext: `CREATE TABLE p (id INT, d DATE, PRIMARY KEY (id, d)) PARTITION BY RANGE (YEAR(d)) (PARTITION p0 VALUES LESS TH` |
 | 0 | 1 | 2 | 1235 42000 This version of MySQL doesn'…'changing the definition of a temporary table' | basic/temporary: `ALTER TABLE t ADD COLUMN w INT DEFAULT 4` |
 | 0 | 1 | 2 | 3140 22032 Invalid JSON text: "Missing a name for object member." at position 1 in value for column '…'. | types/strict: `INSERT INTO s (j) VALUES ('{bad')` |
 | 0 | 1 | 2 | answer: no warning 1585 | ddl/routines: `CREATE FUNCTION none() RETURNS INT BEGIN IF 0 THEN RETURN 1; END IF; END` |
+| 0 | 1 | 2 | column definitions: charset, extra blob, length of json, … | types/json: `SELECT d->'$.a.b[2].c', d->>'$.a.b[2].c', d->'$.nope', d->'$."é"' FROM j WHERE id = 1` |
 | 0 | 1 | 2 | column definitions: extra not_null, type long_blob is blob | types/functions: `SELECT CONCAT('a', NULL), CONCAT_WS(',', 'a', NULL, 'b'), LENGTH('é'), CHAR_LENGTH('é'), UPPER('éa'), LOWER('É` |
 | 0 | 1 | 2 | column definitions: no binary, table | query/rollup: `SELECT y, SUM(n) FROM s GROUP BY y WITH ROLLUP` |
 | 0 | 1 | 1 | 1051 42S02 Unknown table '…' | basic/temporary: `DROP TABLE m, u` |
 | 0 | 1 | 1 | 1062 23000 Duplicate entry '…' for key '…' | basic/keys: `UPDATE k SET a = a + 1` |
 | 0 | 1 | 1 | 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '…' at line 1 | basic/prepared: `PREPARE two FROM 'SELECT 1; SELECT 2'` |
 | 0 | 1 | 1 | 1235 42000 This version of MySQL doesn'…'CREATE TABLE ... IGNORE or REPLACE SELECT' | basic/writes: `CREATE TABLE z3 IGNORE AS SELECT 1 AS a, 2 AS a` |
-| 0 | 1 | 1 | 1235 42000 This version of MySQL doesn'…'JSON_SCHEMA_VALID()' | types/json: `SELECT JSON_SCHEMA_VALID('{"type":"object","required":["a"]}', '{"b":1}')` |
 | 0 | 1 | 1 | 1235 42000 This version of MySQL doesn'…'JSON_STORAGE_SIZE()' | types/json: `SELECT JSON_PRETTY('{"a":[1,{"b":[]}],"c":{}}'), JSON_STORAGE_SIZE('{"a":1}')` |
 | 0 | 1 | 1 | 1235 42000 This version of MySQL doesn'…'LOCK INSTANCE FOR BACKUP' | session/table_locks: `LOCK INSTANCE FOR BACKUP` |
 | 0 | 1 | 1 | 1235 42000 This version of MySQL doesn'…'PS_CURRENT_THREAD_ID()' | session/processes: `SELECT PS_CURRENT_THREAD_ID() = PS_THREAD_ID(CONNECTION_ID()), PS_THREAD_ID(0)` |
@@ -154,16 +149,18 @@ In capitals: rows that are wrong.
 | 0 | 1 | 1 | column definitions: extra no_default_value, length of long, length of longlong, … | meta/show: `SELECT * FROM information_schema.statistics WHERE table_schema = 'test' ORDER BY index_name, seq_in_index` |
 | 0 | 1 | 1 | column definitions: extra no_default_value, length of var_string, type null is var_string | ddl/programs: `SELECT * FROM information_schema.triggers WHERE trigger_schema = 'test' ORDER BY trigger_name` |
 | 0 | 1 | 1 | column definitions: extra not_null, extra zerofill | types/functions: `SELECT YEAR('2024-02-09'), QUARTER('2024-05-01'), MONTHNAME('2024-05-01'), DAYNAME('2024-05-01'), DAYOFWEEK('2` |
+| 0 | 1 | 1 | column definitions: extra not_null, length of longlong, length of var_string, … | query/rollup: `SELECT y, c, p, SUM(n), GROUPING(y), GROUPING(c), GROUPING(p), GROUPING(y, c, p) FROM s GROUP BY y, c, p WITH ` |
 | 0 | 1 | 1 | column definitions: extra part_key, extra pri_key | ddl/routines: `SELECT id, f(id) AS d FROM t WHERE f(id) > 2 ORDER BY f(id) DESC` |
+| 0 | 1 | 1 | column definitions: length of double | types/compare: `SELECT 1 + '1', '1' + '1', '1a' + 1, 1.5 + '1.5', 1 + NULL, -'5'` |
 | 0 | 1 | 1 | column definitions: length of double, length of newdecimal | types/compare: `SELECT 1.0, 1.10, .5, 1e3, 1.5e-3, 1e100, 123456789012345678901234567890, -0, -0.0, 0x10 + 0` |
 | 0 | 1 | 1 | column definitions: length of double, length of newdecimal, type long_blob is blob | ddl/programs_more: `SELECT @a, @s, @d, @f, @unset` |
-| 0 | 1 | 1 | column definitions: length of double, no not_null | types/compare: `SELECT 1 + '1', '1' + '1', '1a' + 1, 1.5 + '1.5', 1 + NULL, -'5'` |
 | 0 | 1 | 1 | column definitions: length of longlong, no binary | types/json_table: `SELECT JSON_VALUE('{"a": "7"}', '$.a'), JSON_VALUE('{"a": "7"}', '$.a' RETURNING UNSIGNED), JSON_VALUE('{"a": ` |
 | 0 | 1 | 1 | column definitions: length of newdecimal, type long_blob is null | basic/prepared: `SELECT @a, @b, @c, @nope, @n := @n + 1` |
 | 0 | 1 | 1 | column definitions: length of var_string, no binary, table | query/rollup: `SELECT y, c, SUM(n), COUNT(*), SUM(d) FROM s GROUP BY y, c WITH ROLLUP` |
 | 0 | 1 | 1 | column definitions: length of var_string, no no_default_value, type long is longlong | meta/show: `SHOW CHARACTER SET LIKE 'utf8%'` |
 | 0 | 1 | 1 | column definitions: length of var_string, table | query/joins: `SELECT * FROM a, LATERAL (SELECT y FROM b WHERE b.a_id = a.id ORDER BY y DESC LIMIT 1) l` |
 | 0 | 1 | 1 | column definitions: no binary | types/json_table: `SELECT JSON_VALUE('{"a": 7}', '$.b' ERROR ON EMPTY)` |
+| 0 | 1 | 1 | column definitions: no not_null | query/subqueries: `SELECT (SELECT 1), (SELECT n FROM u WHERE id = 9)` |
 | 0 | 1 | 1 | column definitions: table | ddl/programs_more: `SELECT * FROM vf ORDER BY id` |
 | 0 | 1 | 1 | column definitions: type long is longlong, type long_blob is blob | ddl/handlers: `CALL diag()` |
 | 0 | 1 | 1 | column definitions: type longlong is long | basic/prepared: `SELECT @a := id FROM t ORDER BY id` |
@@ -172,13 +169,14 @@ In capitals: rows that are wrong.
 | 0 | 1 | 1 | column definitions: type var_string is null | basic/prepared: `EXECUTE s USING @b, @n, @n` |
 | 0 | 1 | 1 | no error where MySQL has 1064 | ddl/fulltext: `SELECT id FROM f WHERE MATCH (title, body) AGAINST ('+' IN BOOLEAN MODE)` |
 | 0 | 1 | 1 | no error where MySQL has 1137 | basic/temporary: `SELECT a.id FROM t a JOIN t b ON a.id = b.id` |
+| 0 | 1 | 1 | no error where MySQL has 1396 | ddl/users: `CREATE USER 'bob'@'%'` |
 | 0 | 1 | 1 | no error where MySQL has 1412 | txn/locks: `SELECT k FROM t WHERE id = 30` |
 | 0 | 1 | 1 | no error where MySQL has 1478 | ddl/alter: `ALTER TABLE tt ENGINE = MyISAM` |
 | 0 | 1 | 1 | no error where MySQL has 3141 | types/json_table: `SELECT * FROM JSON_TABLE('{bad', '$' COLUMNS (a INT PATH '$')) t` |
 
 ## Scripts
 
-Applications: 2766 of 2870 answers right (369 of them with other column definitions). Areas: 1774 of 1878 answers right (160 of them with other column definitions).
+Applications: 2766 of 2870 answers right (367 of them with other column definitions). Areas: 1780 of 1878 answers right (156 of them with other column definitions).
 
 ### The programs themselves, on roll mysql
 
@@ -230,7 +228,7 @@ MySQL Connector/J       runs through, 20 lines differ
 | apps/laravel | 204 | 209 | 11 |
 | apps/metabase | 80 | 82 | 25 |
 | apps/nodeorms | 71 | 76 | 17 |
-| apps/pma | 244 | 283 | 54 |
+| apps/pma | 244 | 283 | 52 |
 | apps/prisma | 188 | 188 | 23 |
 | apps/rails | 118 | 124 | 18 |
 | apps/sqlalchemy | 109 | 112 | 14 |
@@ -241,7 +239,7 @@ MySQL Connector/J       runs through, 20 lines differ
 | basic/defaults | 37 | 40 | 1 |
 | basic/keys | 28 | 29 | 1 |
 | basic/prepared | 34 | 38 | 4 |
-| basic/tables | 49 | 49 | 2 |
+| basic/tables | 49 | 49 | 1 |
 | basic/temporary | 38 | 47 | 3 |
 | basic/writes | 46 | 50 | 0 |
 | ddl/alter | 29 | 32 | 0 |
@@ -253,18 +251,18 @@ MySQL Connector/J       runs through, 20 lines differ
 | ddl/programs_more | 88 | 90 | 15 |
 | ddl/routines | 142 | 144 | 10 |
 | ddl/triggers | 120 | 121 | 1 |
-| ddl/users | 15 | 23 | 0 |
+| ddl/users | 21 | 23 | 0 |
 | ddl/views | 21 | 21 | 1 |
 | ddl/views_write | 129 | 130 | 5 |
 | meta/show | 33 | 41 | 23 |
 | query/groups | 24 | 25 | 12 |
 | query/joins | 35 | 35 | 1 |
-| query/order | 32 | 32 | 3 |
+| query/order | 32 | 32 | 2 |
 | query/rollup | 13 | 14 | 7 |
 | query/subqueries | 40 | 40 | 9 |
 | query/with_changes | 23 | 23 | 1 |
 | session/global_lock | 34 | 34 | 0 |
-| session/processes | 30 | 31 | 2 |
+| session/processes | 29 | 31 | 2 |
 | session/status | 20 | 21 | 1 |
 | session/table_locks | 94 | 96 | 0 |
 | session/user_locks | 51 | 53 | 0 |
@@ -273,8 +271,8 @@ MySQL Connector/J       runs through, 20 lines differ
 | txn/locks | 90 | 92 | 0 |
 | txn/sessions | 50 | 50 | 0 |
 | types/collations | 37 | 38 | 3 |
-| types/compare | 19 | 25 | 6 |
+| types/compare | 19 | 25 | 4 |
 | types/functions | 19 | 22 | 15 |
-| types/json | 20 | 29 | 13 |
+| types/json | 21 | 29 | 13 |
 | types/json_table | 14 | 17 | 11 |
 | types/strict | 45 | 49 | 0 |

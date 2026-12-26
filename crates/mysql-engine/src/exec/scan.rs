@@ -1,5 +1,6 @@
 //! Reading a table by one of its indexes.
 
+use super::work::{Charge, row_size};
 use super::{BATCH, Block, Cx};
 use crate::error::from_store;
 use crate::plan::{self, Access, Scan, Wait};
@@ -24,7 +25,12 @@ pub struct ScanCursor {
     ranges: VecDeque<KeyRange>,
     open: Option<Open>,
     lock: Option<plan::Lock>,
+    /// The rows given last, if they are many bytes.
+    flight: Option<Charge>,
 }
+
+/// A batch of more bytes is counted.
+const LONG: usize = 256 << 10;
 
 enum Open {
     Plain(Cursor),
@@ -76,7 +82,7 @@ impl ScanCursor {
             ranges.reverse();
         }
         let lock = scan.lock.or(cx.lock_reads.then_some(plan::Lock { exclusive: false, wait: Wait::Yes }));
-        Ok(ScanCursor { wanted: rows.wanted(&scan.columns), scan, rows, base, ranges: ranges.into(), open: None, lock })
+        Ok(ScanCursor { wanted: rows.wanted(&scan.columns), scan, rows, base, ranges: ranges.into(), open: None, lock, flight: None })
     }
 
     /// The next rows, at least one; `None` at the end.
@@ -100,6 +106,14 @@ impl ScanCursor {
                 Some(Open::Locked(_)) => self.locked(cx, block).await?,
             };
             if !out.is_empty() {
+                // Most are small. One of long rows counts until the next is asked for.
+                let bytes: usize = out.iter().map(|r| row_size(r)).sum();
+                if let Some(c) = &mut self.flight {
+                    c.clear();
+                }
+                if bytes > LONG {
+                    self.flight.get_or_insert_with(|| cx.charge()).add(bytes)?;
+                }
                 return Ok(Some(out));
             }
         }
