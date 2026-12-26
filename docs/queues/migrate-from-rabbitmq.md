@@ -337,14 +337,14 @@ to 56613 (WebSocket: 55674 `/ws`), Stream protocol clients to 55552, and the man
 | AMQP 1.0                                     | on the AMQP port, RabbitMQ 4 address format                                 |
 | classic, quorum and stream queues            | supported. Quorum queues default to a delivery limit of 20, as in RabbitMQ 4. |
 | mirrored classic queues (`ha-*` policies)    | dropped from imported policies (RabbitMQ 4 removed them); every queue is durable in the replicated log |
-| queue arguments                              | `x-message-ttl`, `x-expires`, `x-max-length`, `x-max-length-bytes`, `x-overflow`, `x-dead-letter-exchange`, `x-dead-letter-routing-key`, `x-dead-letter-strategy`, `x-delivery-limit`, `x-single-active-consumer`, `x-max-priority`, `x-consumer-timeout`, `x-queue-mode` (accepted), `x-max-age`, `x-stream-max-segment-size-bytes` |
+| queue arguments                              | `x-message-ttl`, `x-expires`, `x-max-length`, `x-max-length-bytes`, `x-overflow`, `x-dead-letter-exchange`, `x-dead-letter-routing-key`, `x-dead-letter-strategy` (`at-least-once` on a quorum queue with `x-overflow: reject-publish`, as in RabbitMQ; elsewhere it's accepted and has no effect, where RabbitMQ refuses it on a classic queue), `x-delivery-limit`, `x-single-active-consumer`, `x-max-priority`, `x-consumer-timeout`, `x-queue-mode` (accepted), `x-max-age`, `x-stream-max-segment-size-bytes` |
 | delayed message exchange plugin              | `x-delayed-message` exchange with the `x-delay` header. Not dependable yet: a delayed message can arrive twice or not at all, above all with several servers. Don't use it for messages you can't lose or can't handle twice |
 | message deduplication plugin                 | `x-message-deduplication` exchange, or a queue with `x-message-deduplication: true`; `x-deduplication-header`, `x-cache-size`, `x-cache-ttl` |
 | consistent hash and random exchanges         | `x-consistent-hash`, `x-random`, `x-local-random`                           |
 | shovel and federation plugins                | dynamic shovels and federation upstreams, configured as parameters (AMQP 0-9-1 endpoints only) |
 | management API                               | RabbitMQ 4 paths and JSON. `rabbitmqadmin`, the Terraform `rabbitmq` provider, `rabbit-hole` and `pyrabbit2` work against port 55673. |
 | management web UI                            | not served; use the roll dashboard                                          |
-| `rabbitmq_prometheus`                        | `/metrics`, `/metrics/per-object` and `/metrics/detailed` on the management port, with the plugin's metric names |
+| `rabbitmq_prometheus`                        | `/metrics`, `/metrics/per-object` and `/metrics/detailed` on the management port, with the plugin's metric names. One is roll's own: `rabbitmq_global_dead_letters_dropped_total`, the dead letters no queue took |
 | MQTT plugin                                  | MQTT 3.1, 3.1.1 and 5.0, retained messages, `vhost:user` usernames          |
 | STOMP plugin                                 | STOMP 1.0–1.2 with RabbitMQ's destinations                                  |
 | stream plugin (Stream protocol)              | its own listener (local default 55552): offsets, replay, super streams, deduplication |
