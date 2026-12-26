@@ -49,8 +49,15 @@ pub(crate) struct Held {
     pub claimed: bool,
     /// Commits that went into the manifest.
     pub swaps: u32,
-    /// What it called its writes since one was known to be stored.
-    pub tried: Vec<u64>,
+    /// What it called its writes since one was known to be stored, and up to which frame they had all.
+    pub tried: Vec<(u64, Lsn)>,
+}
+
+impl Held {
+    /// Whether `m` is what this open knows, or wrote.
+    fn wrote(&self, m: &Manifest) -> bool {
+        m.wrote == self.m.wrote || self.tried.iter().any(|t| t.0 == m.wrote)
+    }
 }
 
 /// What a write of the manifest is for.
@@ -108,22 +115,27 @@ impl Shared {
         let (key, mark) = (manifest::manifest_key(&self.id), rand::random());
         let quarantine = self.log.config().quarantine;
         let limit = if quarantine.is_zero() { Duration::MAX } else { quarantine / 4 };
-        held.tried.push(mark);
-        let mut tries = 0;
+        let (mut tries, asked) = (0, Instant::now());
         'again: loop {
             // What it notes and names is good for a while only (`Log::naming`, `gc`).
             let began = Instant::now();
             let mut m = held.m.clone();
-            m.epoch += !held.claimed as u64;
+            if !held.claimed {
+                m.next_owner();
+            }
             m.stored = self.spare.keys.clone();
             let built = self.build(&mut m, held.swaps, step).await;
             if let Err(e) = built {
                 // Long after a takeover this node knows nothing of, what it goes by may be gone.
-                let now = manifest::read_any(self.log.objects(), &self.id).await?;
-                let mine = |m: &Manifest| m.wrote == held.m.wrote || held.tried.contains(&m.wrote);
-                return Err(if now.is_some_and(|(m, _)| mine(&m)) { e } else { self.fenced() });
+                let now = manifest::read_any(self.log.objects(), &self.id).await?.map(|n| n.0);
+                return Err(if now.as_ref().is_some_and(|m| held.wrote(m)) { e } else { self.lost(held, now.as_ref()) });
             }
             (m.wrote, m.made) = (mark, rand::random());
+            // The same mark again may have fewer: then less is known of it.
+            match held.tried.iter_mut().find(|t| t.0 == mark) {
+                Some(t) => t.1 = t.1.min(m.end()),
+                None => held.tried.push((mark, m.end())),
+            }
             let keys = std::mem::take(&mut m.dropped);
             // History begins: someone has to see to its end if the tenant sleeps on.
             if !keys.is_empty() || held.m.bases.is_empty() && !m.bases.is_empty() {
@@ -141,15 +153,15 @@ impl Shared {
                 let put = self.log.twice(data.len(), || self.log.objects().put_if(&key, data.clone(), Some(&held.version)));
                 let failed = match put.await {
                     Ok(Some(version)) => {
-                        self.stored(held, m, version);
+                        self.stored(held, m, version, asked);
                         return Ok(());
                     }
                     Ok(None) => match manifest::read_any(self.log.objects(), &self.id).await {
                         Ok(Some((now, version))) if now.deleted_ms.is_none() && now.wrote == mark => {
-                            self.stored(held, now, version);
+                            self.stored(held, now, version, asked);
                             return Ok(());
                         }
-                        Ok(Some((now, version))) if now.deleted_ms.is_none() && (now.wrote == held.m.wrote || held.tried.contains(&now.wrote)) => {
+                        Ok(Some((now, version))) if now.deleted_ms.is_none() && held.wrote(&now) => {
                             held.claimed |= now.wrote != held.m.wrote;
                             // What this open found in the log of an owner that died is only here yet.
                             let found = std::mem::replace(&mut held.m, now).pieces;
@@ -157,7 +169,13 @@ impl Shared {
                             held.version = version;
                             continue 'again;
                         }
-                        Ok(_) => return Err(self.fenced()),
+                        Ok(now) => {
+                            let now = now.map(|n| n.0);
+                            let e = self.lost(held, now.as_ref());
+                            // Closed, and opened elsewhere since.
+                            let closed = matches!(step, Step::Close(_)) && now.is_some_and(|m| m.past.contains(&mark));
+                            return if closed { Ok(()) } else { Err(e) };
+                        }
                         Err(e) => e,
                     },
                     Err(e) => e.into(),
@@ -172,7 +190,17 @@ impl Shared {
         }
     }
 
-    fn stored(&self, held: &mut Held, m: Manifest, version: ObjectVersion) {
+    /// Someone else has the tenant, and wrote `now`. Of the commits that got no answer it may tell
+    /// which ones they have.
+    fn lost(&self, held: &Held, now: Option<&Manifest>) -> Error {
+        let had = now.and_then(|m| held.tried.iter().filter(|t| m.past.contains(&t.0)).map(|t| t.1).max());
+        if had.is_some() || now.is_some_and(|m| m.past.contains(&held.m.wrote)) {
+            self.log.known(&self.id, self.handle, had);
+        }
+        self.fenced()
+    }
+
+    fn stored(&self, held: &mut Held, m: Manifest, version: ObjectVersion, asked: Instant) {
         let mut spare = self.spare.keys.lock();
         if !spare.is_empty() {
             for k in m.keys() {
@@ -180,7 +208,7 @@ impl Shared {
             }
         }
         drop(spare);
-        self.log.wrote(&self.id, self.handle, &m);
+        self.log.wrote(&self.id, self.handle, &m, asked);
         (held.m, held.version, held.claimed) = (m, version, true);
         held.tried.clear();
     }

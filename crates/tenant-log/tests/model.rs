@@ -31,6 +31,8 @@ struct Truth {
     floor: Lsn,
     deleted: bool,
     parent: Option<String>,
+    /// Commits somebody was told aren't stored.
+    never: Vec<(Lsn, String)>,
 }
 
 impl Truth {
@@ -204,9 +206,15 @@ impl World {
                     truth.get_mut(&db.id).unwrap().store(&db.id, i as u64 + 1, what);
                 }
             }
+            Err(Error::Unknown(_)) => self.count("unknown"),
             Err(e) => {
                 self.count("fenced");
-                expected("durable", &e)
+                expected("durable", &e);
+                if matches!(e, Error::Fenced(_)) {
+                    // It isn't stored, and never will be.
+                    let what = db.content.borrow()[last as usize - 1].clone();
+                    self.truth.borrow_mut().get_mut(&db.id).unwrap().never.push((last, what));
+                }
             }
         }
     }
@@ -250,7 +258,7 @@ impl World {
                     At::Lsn(l) => l,
                     _ => Lsn::MAX,
                 };
-                let mut t = Truth { tried: now.tried, stored: before.stored, keeps_history: true, floor: Lsn::MAX, deleted: false, parent: Some(from.clone()) };
+                let mut t = Truth { tried: now.tried, stored: before.stored, keeps_history: true, floor: Lsn::MAX, deleted: false, parent: Some(from.clone()), never: Vec::new() };
                 t.stored.retain(|l, _| *l <= end);
                 t.tried.retain(|l, _| *l <= end);
                 self.count("branch");
@@ -449,6 +457,11 @@ async fn run(seed: u64) -> BTreeMap<&'static str, usize> {
     }
     for id in ids {
         w.open(last.clone(), id.clone()).await.unwrap_or_else(|| panic!("{id} can't be opened after the collection"));
+    }
+    for (id, t) in w.truth.borrow().iter() {
+        for (lsn, what) in &t.never {
+            assert_ne!(t.stored.get(lsn), Some(what), "{id}: frame {lsn} is stored, and was told not to be");
+        }
     }
     w.counts.borrow().clone()
 }

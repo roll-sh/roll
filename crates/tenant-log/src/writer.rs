@@ -64,6 +64,9 @@ struct Inner {
     uploading: bool,
     urgent: bool,
     last_start: Option<Instant>,
+    /// When the last upload began that was stored, or since when all who write here named the log. No
+    /// fence after it can have come and gone yet ([`Inner::wake`]).
+    proved: Option<Instant>,
     budget: Option<Budget>,
     /// The number of the last upload with frames, and how many of its tenants haven't come back with
     /// more. Whoever waits for each commit does so at once.
@@ -90,6 +93,10 @@ struct Local {
     committing: bool,
     /// The stored manifest names no log and has every frame.
     clean: bool,
+    /// When the manifest that names this log was about to be written.
+    named: Option<Instant>,
+    /// The last frame on its way into the manifest.
+    trying: Lsn,
     budget: Option<Budget>,
     /// The upload it was in last, until it comes back.
     round: u64,
@@ -128,6 +135,8 @@ impl Budget {
 pub(crate) struct Status {
     pub durable: Lsn,
     pub gone: bool,
+    /// Once it's gone: the last frame that may be stored without this process knowing.
+    pub maybe: Lsn,
 }
 
 /// What goes into one segment.
@@ -139,6 +148,8 @@ pub(crate) struct Load {
 struct Slot {
     seq: u64,
     outcome: Option<Outcome>,
+    began: Instant,
+    ended: Option<Instant>,
     load: Arc<Load>,
     noting: Vec<oneshot::Sender<()>>,
     permit: OwnedSemaphorePermit,
@@ -167,7 +178,7 @@ impl Log {
             counters,
             cfg,
             runtime: tokio::runtime::Handle::current(),
-            inner: Default::default(),
+            inner: Mutex::new(Inner { proved: Some(Instant::now()), ..Default::default() }),
             kick: Notify::new(),
             room: Notify::new(),
             window: Arc::new(Semaphore::new(tuning().window)),
@@ -230,9 +241,9 @@ impl Log {
 
     /// An open of `id` begins, with the manifest `m`: its handle.
     pub(crate) fn opened(&self, id: &Arc<str>, m: &Manifest) -> (u64, watch::Receiver<Status>) {
-        let (status, rx) = watch::channel(Status { durable: m.end(), gone: false });
+        let (status, rx) = watch::channel(Status { durable: m.end(), gone: false, maybe: 0 });
         let mut i = self.inner.lock();
-        i.gone(id);
+        i.gone(id, false);
         i.handles += 1;
         let local = Local {
             handle: i.handles,
@@ -241,6 +252,8 @@ impl Log {
             waiting: VecDeque::new(),
             committing: false,
             clean: m.run.is_none(),
+            named: None,
+            trying: 0,
             budget: None,
             round: 0,
             next: m.end() + 1,
@@ -267,7 +280,7 @@ impl Log {
     pub(crate) fn evict(&self, id: &str, handle: Option<u64>) {
         let mut i = self.inner.lock();
         if handle.is_none_or(|h| i.local(id, h).is_ok()) {
-            i.gone(id);
+            i.gone(id, false);
         }
         drop(i);
         self.room.notify_waiters();
@@ -307,11 +320,12 @@ impl Log {
     }
 
     /// The tenant's manifest is `m` now.
-    pub(crate) fn wrote(&self, id: &str, handle: u64, m: &Manifest) {
+    pub(crate) fn wrote(&self, id: &str, handle: u64, m: &Manifest, asked: Instant) {
         let mut i = self.inner.lock();
         let Ok(l) = i.local(id, handle) else { return };
         l.epoch = m.epoch;
         l.clean = m.run.is_none();
+        l.named = m.run.is_some().then_some(asked);
         l.fresh.retain(|p| p.last > m.end());
         while l.backlog.front().is_some_and(|(last, _)| *last <= m.state.covered) {
             l.backlog.pop_front();
@@ -331,6 +345,7 @@ impl Log {
         let l = i.local(id, handle).ok()?;
         let batches: Vec<Batch> = std::mem::take(&mut l.waiting).into_iter().map(Batch::freeze).collect();
         l.committing = !batches.is_empty();
+        l.trying = batches.last().map_or(0, |b| b.last);
         i.unstored -= batches.iter().map(|b| b.raw.len()).sum::<usize>();
         (!batches.is_empty()).then_some(batches)
     }
@@ -341,6 +356,7 @@ impl Log {
         let i = &mut *guard;
         let Ok(l) = i.local(id, handle) else { return };
         l.logged = m.run.is_some();
+        l.trying = 0;
         let mut queue = VecDeque::new();
         let last = batches.last().map_or(0, |b| b.last);
         if m.end() >= last {
@@ -363,6 +379,15 @@ impl Log {
         self.room.notify_waiters();
     }
 
+    /// The tenant is lost, but what became of its last commit is known: the next owner has all frames
+    /// up to `had`, or none of those that were on their way into the manifest.
+    pub(crate) fn known(&self, id: &str, handle: u64, had: Option<Lsn>) {
+        if let Ok(l) = self.inner.lock().local(id, handle) {
+            l.trying = 0;
+            l.status.send_modify(|s| s.durable = s.durable.max(had.unwrap_or(0)));
+        }
+    }
+
     /// Tell garbage collection, in the next segment. The answer comes when that is stored.
     pub(crate) fn note(self: &Arc<Self>, note: Note) -> oneshot::Receiver<()> {
         let (heard, rx) = oneshot::channel();
@@ -378,6 +403,7 @@ impl Log {
         if !i.waits() {
             return;
         }
+        i.wake(self.cfg.quarantine);
         if !std::mem::replace(&mut i.uploading, true) {
             self.runtime.spawn(self.clone().upload_pending());
         } else if i.pending_bytes >= self.cfg.flush_bytes || i.all_back(self.cfg.min_gap) {
@@ -393,6 +419,7 @@ impl Log {
         let log = &shared.log;
         let mut guard = log.inner.lock();
         let i = &mut *guard;
+        i.wake(log.cfg.quarantine);
         let l = i.local(&shared.id, shared.handle)?;
         let lsn = l.next;
         l.next += 1;
@@ -528,11 +555,6 @@ impl Log {
         let (mut wait, began) = (Duration::from_millis(50), Instant::now());
         let outcome = loop {
             let failed = match self.twice(data.len(), || self.objects.put_new(&key, data.clone())).await {
-                // So late that a fence may have been here and gone (a process that stood still).
-                Ok(Some(_)) if !self.cfg.quarantine.is_zero() && began.elapsed() > self.cfg.quarantine * 3 / 4 => {
-                    tracing::error!(key, "a log segment was stored too late to count, and all open tenants are given up");
-                    break Outcome::Lost;
-                }
                 Ok(Some(_)) => break Outcome::Stored(entries),
                 Ok(None) => match self.objects.get(&key).await {
                     Ok(Some(there)) => match segment::decode_header(&there) {
@@ -558,9 +580,9 @@ impl Log {
         let (again, index) = {
             let mut i = self.inner.lock();
             if let Some(slot) = i.slots.iter_mut().find(|s| s.seq == seq) {
-                slot.outcome = Some(outcome);
+                (slot.outcome, slot.ended) = (Some(outcome), Some(Instant::now()));
             }
-            let again = i.resolve(&self.name, &self.kept);
+            let again = i.resolve(&self.name, &self.kept, self.cfg.quarantine);
             self.stir(&mut i);
             let index = !i.indexes.is_empty() && !std::mem::replace(&mut i.indexing, true);
             (again, index)
@@ -625,6 +647,20 @@ impl Inner {
         self.tenants.get_mut(id).filter(|l| l.handle == handle).ok_or_else(|| Error::Fenced(id.into()))
     }
 
+    /// A log that stored nothing for long may have been fenced, and the fence be gone by now (the
+    /// crate's documentation, "A fence goes some time"). Whoever named it since then hasn't.
+    fn wake(&mut self, quarantine: Duration) {
+        let now = Instant::now();
+        let long = |since: Option<Instant>| since.is_none_or(|t| now.duration_since(t) > quarantine / 4);
+        if quarantine.is_zero() || !long(self.proved) || !self.slots.is_empty() || !self.pending.is_empty() {
+            return;
+        }
+        for l in self.tenants.values_mut().filter(|l| long(l.named)) {
+            l.logged = false;
+        }
+        self.proved = Some(now);
+    }
+
     /// Something is to be uploaded.
     fn waits(&self) -> bool {
         !self.pending.is_empty() || !self.notes.is_empty()
@@ -674,10 +710,13 @@ impl Inner {
     }
 
     /// The tenant isn't this process's any more. What of it isn't on its way yet stays out of storage.
-    fn gone(&mut self, id: &str) {
+    /// `sure`: nothing that isn't known to be stored is.
+    fn gone(&mut self, id: &str, sure: bool) {
         let Some(mut l) = self.tenants.remove(id) else { return };
         self.away -= l.back(self.round);
-        l.status.send_modify(|s| s.gone = true);
+        let sent = self.slots.iter().flat_map(|s| &s.load.batches).filter(|b| b.handle == l.handle && b.last >= b.first).map(|b| b.last).max();
+        let maybe = if sure { 0 } else { l.trying.max(sent.unwrap_or(0)) };
+        l.status.send_modify(|s| (s.gone, s.maybe) = (true, maybe));
         self.unstored -= l.waiting.iter().map(|b| b.raw.len()).sum::<usize>();
         for b in self.pending.remove(id).into_iter().flatten() {
             self.pending_bytes -= b.raw.len();
@@ -716,16 +755,24 @@ impl Inner {
     fn launch(&mut self, load: Load, noting: Vec<oneshot::Sender<()>>, permit: OwnedSemaphorePermit) -> (u64, Arc<Load>) {
         self.seq += 1;
         let load = Arc::new(load);
-        self.slots.push_back(Slot { seq: self.seq, outcome: None, load: load.clone(), noting, permit });
+        self.slots.push_back(Slot { seq: self.seq, outcome: None, began: Instant::now(), ended: None, load: load.clone(), noting, permit });
         (self.seq, load)
     }
 
     /// Take note of the uploads that ended, in order. Returns those to start in their place.
-    fn resolve(&mut self, log: &str, kept: &Arc<AtomicUsize>) -> Vec<(u64, Arc<Load>)> {
+    fn resolve(&mut self, log: &str, kept: &Arc<AtomicUsize>, quarantine: Duration) -> Vec<(u64, Arc<Load>)> {
         let mut again = Vec::new();
         while self.slots.front().is_some_and(|s| s.outcome.is_some()) {
-            let Slot { seq, outcome, load, noting, permit } = self.slots.pop_front().expect("just seen");
-            match outcome.expect("just seen") {
+            let Slot { seq, outcome, began, ended, load, noting, permit } = self.slots.pop_front().expect("just seen");
+            let mut outcome = outcome.expect("just seen");
+            if matches!(outcome, Outcome::Stored(_)) {
+                if !quarantine.is_zero() && ended > self.proved.map(|p| p + quarantine / 2) {
+                    tracing::error!(log, seq, "a segment was stored too late to count, and all open tenants are given up");
+                    outcome = Outcome::Lost;
+                }
+                self.proved = Some(began);
+            }
+            match outcome {
                 Outcome::Stored(entries) => {
                     for heard in noting {
                         // Whoever it was may have gone.
@@ -746,7 +793,8 @@ impl Inner {
                 Outcome::Fenced(fences) => {
                     for f in fences {
                         if self.tenants.get(&*f.tenant).is_some_and(|l| l.epoch < f.epoch) {
-                            self.gone(&f.tenant);
+                            // What it had on its way is behind the fence, for good.
+                            self.gone(&f.tenant, true);
                         }
                         self.block_fences.push((seq, f));
                     }
@@ -759,9 +807,14 @@ impl Inner {
                     }
                 }
                 Outcome::Lost => {
+                    for b in &load.batches {
+                        if let Ok(l) = self.local(&b.id, b.handle) {
+                            l.trying = l.trying.max(b.last);
+                        }
+                    }
                     self.unstored -= load.batches.iter().map(|b| b.raw.len()).sum::<usize>();
                     for id in self.tenants.keys().cloned().collect::<Vec<_>>() {
-                        self.gone(&id);
+                        self.gone(&id, false);
                     }
                 }
             }

@@ -64,7 +64,21 @@
 //! a takeover costs one object, however many tenants the old owner has; and takeovers of many
 //! tenants of one log at a time share their fences and what they read of it.
 //!
-//! *A fence keeps its meaning.* The first one in a log that names the tenant with a later epoch than
+//! *A fence goes some time, its meaning doesn't.* It is deleted a quarantine after nobody needs it to
+//! read by, and an owner that was quiet since would find number `k` free. So a log counts only as
+//! long as it goes on: if it stored nothing for a quarter of the quarantine by this process's own
+//! steady clock, every tenant that isn't on its way there commits into its manifest again, whose swap
+//! decides, and names the log anew; and what is stored more than half a quarantine after the upload
+//! before it began isn't acknowledged, and the log gives all its tenants up. The other quarter is
+//! what the clocks of two nodes that collect garbage may differ.
+//!
+//! *A lost answer.* An owner that finds another's mark in the manifest may have written before that one
+//! without hearing of it. So every manifest has the last marks of the owners before: if its own
+//! last write is there, the commit is stored and the next owner has it; if the one before that is
+//! there, it isn't. What went to the log is stored for certain if it was before the fence, and not
+//! if the fence was met first. In the cases left the answer is [`Error::Unknown`].
+//!
+//! *Every reader sees the same end.* The first fence in a log that names the tenant with a later epoch than
 //! a run of frames ends that run, for every reader, always the same. If B dies before it wrote a
 //! manifest that lists the frames, that still names A's log, and the next owner finds the same ones.
 //!
@@ -171,6 +185,11 @@ pub enum Error {
     /// Another node opened the tenant since: drop it here at once, acknowledge nothing more.
     #[error("another node took {0} over")]
     Fenced(String),
+    /// Another node opened the tenant since, or storage didn't answer for hours, and this node can't
+    /// learn whether the commit it was asked about is stored: maybe. Drop the tenant as for
+    /// [`Error::Fenced`], which says that it isn't stored; and don't tell anyone to try again.
+    #[error("what was last committed to {0} may be stored or not")]
+    Unknown(String),
     #[error("{0} doesn't exist")]
     NotFound(String),
     #[error("{0} exists already")]
@@ -293,7 +312,9 @@ impl Log {
             if m.run.as_ref().is_none_or(|r| r.log == self.name()) {
                 break (m, version, false);
             }
-            let next = Manifest { epoch: m.epoch + 1, wrote: mark, made: rand::random(), ..m };
+            let mut next = m;
+            next.next_owner();
+            (next.wrote, next.made) = (mark, rand::random());
             match self.objects().put_if(&manifest::manifest_key(id), next.json()?, Some(&version)).await {
                 Ok(Some(version)) => break (next, version, true),
                 // Someone wrote it meanwhile.
@@ -431,8 +452,9 @@ impl Log {
         noted.await.map_err(|_| anyhow::anyhow!("the log of {} is lost", self.name()))?;
         // The owner finds a later epoch, as if it had been taken over.
         self.edit(id, |m| {
-            let left = Manifest::new(State::default(), 0, 0);
-            *m = Manifest { epoch: m.epoch + 1, deleted_ms: Some(now_ms()), parent: m.parent.take(), branched: m.branched, ..left };
+            m.next_owner();
+            let (left, past) = (Manifest::new(State::default(), 0, 0), std::mem::take(&mut m.past));
+            *m = Manifest { epoch: m.epoch, past, deleted_ms: Some(now_ms()), parent: m.parent.take(), branched: m.branched, ..left };
         })
         .await?;
         self.evict(id, None);
@@ -501,11 +523,17 @@ impl Tenant {
     }
 
     /// Returns once every frame up to `lsn` is in object storage: only then acknowledge it.
+    /// [`Error::Fenced`]: it isn't and won't be. [`Error::Unknown`]: nobody here can tell.
     pub async fn durable(&self, lsn: Lsn) -> Result<()> {
         let mut status = self.shared.status.clone();
         let _ = status.wait_for(|s| s.durable >= lsn || s.gone).await;
-        // Stored before the takeover: the new owner has it.
-        if status.borrow().durable >= lsn { Ok(()) } else { Err(Error::Fenced(self.id().into())) }
+        let s = *status.borrow();
+        match lsn {
+            // Stored before the takeover: the new owner has it.
+            _ if lsn <= s.durable => Ok(()),
+            _ if lsn <= s.maybe => Err(Error::Unknown(self.id().into())),
+            _ => Err(Error::Fenced(self.id().into())),
+        }
     }
 
     /// Wait while the log is over `max_pending_bytes`.

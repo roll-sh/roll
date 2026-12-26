@@ -1,7 +1,8 @@
 //! Deleting what no manifest names (the crate's documentation, "What is kept, and for whom").
 //!
 //! A busy node writes 1.7 million segments in a day of quarantine. So the book has them as ranges, a
-//! pass reads an index only until all segments in it are settled, and it holds one block at a time.
+//! pass reads an index when it's new, while something in it is needed, and once more before it goes;
+//! and it holds a few at a time.
 
 use crate::manifest::{self, Manifest, Place, Run, TENANTS, child_key, keys_in, made_ms, manifest_key, now_ms, parse_key};
 use crate::ranges::Ranges;
@@ -71,14 +72,16 @@ impl Side {
         }
     }
 
-    /// Those of `there` that a pass still has to look at.
-    fn open(&self, there: &Ranges) -> Ranges {
-        self.settled.values().fold(there.clone(), |left, r| left.without(r))
+    /// Those of `there` that a pass has to look at: what isn't unneeded, and what has been for long
+    /// enough to settle.
+    fn open(&self, there: &Ranges, now: i64, quarantine: i64) -> Ranges {
+        let waits = self.unneeded.range(now - quarantine / 2 + 1..).map(|(_, r)| r);
+        self.settled.values().chain(waits).fold(there.clone(), |left, r| left.without(r))
     }
 
     /// Take note of what is `needed`. Returns what goes now.
     fn judge(&mut self, there: &Ranges, needed: &Ranges, now: i64, quarantine: i64) -> Ranges {
-        let mut new = self.open(there).without(needed);
+        let mut new = self.settled.values().fold(there.without(needed), |left, r| left.without(r));
         self.unneeded.retain(|_, r| {
             *r = r.without(needed);
             new = new.without(r);
@@ -279,7 +282,7 @@ impl Reader<'_> {
         mine.segments.keep(segments);
         mine.indexes.keep(indexes);
         // Also those that settled while there was no room for their notes.
-        let mut open = mine.segments.open(segments);
+        let mut open = mine.segments.open(segments, now, quarantine);
         open.extend(&segments.without(&mine.segments.read));
         let indexed = indexes.last().unwrap_or(0) * block;
         if let Some(s) = open.iter().take_while(|s| *s <= indexed).find(|s| !indexes.contains((s - 1) / block + 1)) {

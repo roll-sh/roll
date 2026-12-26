@@ -384,3 +384,96 @@ async fn a_branch_misses_nothing_of_a_tenant_that_left_its_log_and_came_back() {
     let two = branch.await.unwrap().unwrap();
     assert_eq!(texts(&mut two.open("sqlite/b").await.unwrap()).await, ["a", "b", "c", "d", "e", "f", "g"]);
 }
+
+/// Garbage collection takes the fence away after the quarantine. A former owner that was quiet since
+/// then finds its next number free, and acknowledges.
+#[tokio::test]
+async fn a_former_owner_that_was_quiet_for_longer_than_the_quarantine_acknowledges_nothing() {
+    let b = Bucket::new(2, Faults::default());
+    let cfg = LogConfig { quarantine: Duration::from_secs(1), ..quick() };
+    let one = Log::start("n1", b.objects(), cfg.clone()).await.unwrap();
+    let two = Log::start("n2", b.objects(), cfg).await.unwrap();
+    one.create("kv/a", state(0, &[]), HOUR).await.unwrap();
+    let old = one.open("kv/a").await.unwrap().tenant;
+    for s in ["a", "b", "c", "d"] {
+        say(&old, s).await;
+    }
+    let new = two.open("kv/a").await.unwrap().tenant;
+    say(&new, "e").await;
+    new.close().await.unwrap();
+    for _ in 0..6 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        two.collect_garbage().await.unwrap();
+    }
+    let told = old.durable(old.append(&[b"lost"]).unwrap()).await;
+    let has = texts(&mut two.open("kv/a").await.unwrap()).await;
+    assert!(told.is_err() || has.iter().any(|f| f == "lost"), "acknowledged by a former owner, and not there: {has:?}");
+}
+
+/// The answer was lost, and by the time storage is back someone else has the tenant, commit and all. Told
+/// that it isn't stored, a client would do it twice.
+#[tokio::test]
+async fn a_commit_that_the_next_owner_has_is_not_told_as_refused() {
+    let b = Bucket::new(6, Faults::default());
+    let one = Log::start("n1", b.objects(), quick()).await.unwrap();
+    let two = Log::start("n2", b.objects(), quick()).await.unwrap();
+    one.create("kv/a", state(0, &[]), HOUR).await.unwrap();
+    let t = one.open("kv/a").await.unwrap().tenant;
+    b.faults.lock().unanswered = 1.0;
+    let lsn = t.append(&[b"once"]).unwrap();
+    // Its tries are far apart by now.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    b.faults.lock().unanswered = 0.0;
+    let mut o = two.open("kv/a").await.unwrap();
+    let has = texts(&mut o).await;
+    say(&o.tenant, "next").await;
+    let told = t.durable(lsn).await;
+    assert_eq!(has, ["once"]);
+    told.expect("the next owner has it, and its manifest says so");
+}
+
+/// Its frame is in a segment on its way when the tenant is opened again here, and the first handle
+/// can't hear any more how that ends.
+#[tokio::test]
+async fn a_commit_nobody_can_tell_of_is_told_as_that() {
+    let b = Bucket::new(13, Faults::default());
+    let log = node("n1", &b).await;
+    log.create(T, state(0, &[]), HOUR).await.unwrap();
+    let t = log.open(T).await.unwrap().tenant;
+    say_abc(&t).await;
+    say(&t, "d").await;
+    b.hold(Some("dblog/seg"));
+    let sent = t.append(&[b"e"]).unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let again = tokio::spawn({
+        let log = log.clone();
+        async move { log.open(T).await.unwrap() }
+    });
+    assert!(matches!(t.durable(sent).await, Err(Error::Unknown(_))));
+    b.hold(None);
+    assert_eq!(texts(&mut again.await.unwrap()).await, ["a", "b", "c", "d", "e"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_log_that_was_quiet_for_long_goes_on_with_all_its_tenants() {
+    let b = Bucket::new(14, Faults::default());
+    let log = Log::start("n1", b.objects(), LogConfig::default()).await.unwrap();
+    let mut open = Vec::new();
+    for i in 0..5 {
+        let id = format!("sqlite/{i}");
+        log.create(&id, state(0, &[]), HOUR).await.unwrap();
+        open.push(log.open(&id).await.unwrap().tenant);
+        say_abc(&open[i]).await;
+        say(&open[i], "d").await;
+    }
+    for days in [1u32, 3] {
+        tokio::time::sleep(HOUR * 24 * days).await;
+        futures::future::join_all(open.iter().map(|t| say(t, "later"))).await;
+        futures::future::join_all(open.iter().map(|t| say(t, "and on"))).await;
+    }
+    drop(open);
+    let next = node("n2", &b).await;
+    for i in 0..5 {
+        assert_eq!(texts(&mut next.open(&format!("sqlite/{i}")).await.unwrap()).await.len(), 8);
+    }
+}
