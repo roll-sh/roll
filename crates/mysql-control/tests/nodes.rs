@@ -707,3 +707,45 @@ async fn nobody_is_told_what_isnt_so_whatever_happens_to_nodes() {
 async fn nobody_is_told_what_isnt_so_by_a_node_that_freezes() {
     storms(10, 11, &[2, 2, 2]).await
 }
+
+// -- the query route: "try again" is only said of what isn't stored
+
+/// `POST …/query`, sent on the owner, whose uploads hang: what it was told, and whether the row is there
+/// in the end. `moves`: its database is handed over meanwhile.
+async fn query_that_hangs(name: &str, moves: bool) -> (axum::http::StatusCode, serde_json::Value, bool) {
+    let (_w, all, id, url) = pair(name).await;
+    let at = owner(&all, &id).await;
+    all[at].bucket.hold(Some("dblog/"));
+    let (node, path) = (all[at].node.clone(), format!("/v1/mysql/databases/{id}/query"));
+    let asks = all[at].runtime.as_ref().unwrap().spawn(async move { node.call("POST", &path, serde_json::json!({ "sql": "INSERT INTO t VALUES (1)" })).await });
+    sleep(MS * 500).await;
+    if moves {
+        assert!(all[at].cluster.handoff(&lease(&id)));
+    }
+    let (status, said) = timeout(MS * 45_000, asks).await.expect("an answer").unwrap();
+    all[at].bucket.hold(None);
+    sleep(MS * 1000).await;
+    let there = async {
+        loop {
+            if let Ok(mut c) = all[1 - at].node.connect(&url).await
+                && let Ok(r) = c.query::<i64, _>("SELECT a FROM t").await
+            {
+                return r == [1];
+            }
+            sleep(MS * 50).await;
+        }
+    };
+    (status, said, timeout(MS * 15_000, there).await.unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_query_whose_database_moves_isnt_told_to_try_again() {
+    let (status, said, stored) = query_that_hangs("mysql_query_moves", true).await;
+    assert!(!stored || status.is_success() || said["code"] == "uncertain", "the row is stored, and the answer was {status} {said}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_query_that_takes_too_long_isnt_told_that_it_was_interrupted() {
+    let (status, said, stored) = query_that_hangs("mysql_query_long", false).await;
+    assert!(!stored || status.is_success() || said["code"] == "uncertain", "the row is stored, and the answer was {status} {said}");
+}

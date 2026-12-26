@@ -63,12 +63,9 @@ impl Sqlite {
     /// `run` a request for database `id`, counted for whoever pays for it: its place among those served at a
     /// time, and its body, which is here before it runs and has at most `most` bytes. An import's isn't: it
     /// may take as long as a whole database does.
-    pub(crate) async fn counted<F: Future<Output = Response>>(&self, id: &str, most: usize, mut req: Request, run: impl FnOnce(Request) -> F) -> Response {
-        let mut takes = Takes::Whole(most);
-        if req.uri().path().ends_with("/import") {
-            takes = Takes::Stream;
-            req.extensions_mut().insert(tenant_control::Once);
-        }
+    pub(crate) async fn counted<F: Future<Output = Response>>(&self, id: &str, most: usize, req: Request, run: impl FnOnce(Request) -> F) -> Response {
+        // (A stream doesn't say how long it is, so nobody on its way keeps it to send it again.)
+        let takes = if req.uri().path().ends_with("/import") { Takes::Stream } else { Takes::Whole(most) };
         self.server.intake().enter(&self.engine.who(id), takes, req, run).await
     }
 
