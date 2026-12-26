@@ -176,6 +176,7 @@ fn bits(s: Status) -> u16 {
         | bit(s.more_results, status::MORE_RESULTS)
         | bit(s.no_backslash_escapes, status::NO_BACKSLASH_ESCAPES)
         | bit(s.no_index_used, status::NO_INDEX_USED)
+        | bit(s.out_params, status::PS_OUT_PARAMS)
         | bit(s.no_good_index_used, status::NO_GOOD_INDEX_USED)
 }
 

@@ -4,8 +4,8 @@
 //! Those whose session is awake enter themselves here. The others are the server's
 //! ([`Sleepers`]): this engine may not have been loaded when they fell asleep.
 
-use crate::access::account::Who;
-use crate::api::{Killer, Login};
+use crate::access::account::{ROLL, Who};
+use crate::api::{Access, Killer, Login};
 use mysql_types::{Error, Result};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize};
@@ -114,9 +114,9 @@ impl Processes {
     }
 
     /// Those a user may see: their own, and with PROCESS (`others`) all.
-    pub fn seen_by(&self, user: &str, others: bool) -> Vec<Process> {
+    pub fn seen_by(&self, by: &Login, others: bool) -> Vec<Process> {
         let mut all = self.all();
-        all.retain(|p| others || p.user == user);
+        all.retain(|p| reaches(by, others, p.id, &p.user));
         all
     }
 
@@ -139,7 +139,7 @@ impl Processes {
             let hint = if self.sleepers.as_ref().is_some_and(|s| s.elsewhere()) { " (one that was idle when the database last moved to another server isn't known here until it sends something)" } else { "" };
             return Err(Error::new(1094, format!("Unknown thread id: {id}{hint}")));
         };
-        if !others && whose != by.user {
+        if !reaches(by, others, id, &whose) {
             return Err(Error::new(1095, format!("You are not owner of thread {id}")));
         }
         match &awake {
@@ -157,6 +157,14 @@ impl Processes {
         }
         Ok(())
     }
+}
+
+/// May this connection see another, or end it? `others`: it has the privilege for everybody's, which a
+/// request that may only read doesn't use, whoever's rights it is running with. Requests over the HTTP API are
+/// all the same user, [`ROLL`], and still not each other's.
+fn reaches(by: &Login, others: bool, id: u32, user: &str) -> bool {
+    let reads = by.access == Access::ReadOnly;
+    id == by.connection_id || others && !reads || by.user == user && !(reads && user == ROLL)
 }
 
 /// An awake session's place in the list.
@@ -259,7 +267,7 @@ mod tests {
         let all = Processes::new(Some(others.clone()));
         let (a, r) = (all.enter(&app, Killer::default()), all.enter(&reader, Killer::default()));
         let busy = a.command("Query", b"SELECT 1");
-        let seen: Vec<_> = all.seen_by("app", true).into_iter().map(|p| (p.id, p.host, p.command, p.info)).collect();
+        let seen: Vec<_> = all.seen_by(&app, true).into_iter().map(|p| (p.id, p.host, p.command, p.info)).collect();
         assert_eq!(seen, [
             (1, "10.0.0.1:5001".into(), "Query", Some("SELECT 1".into())),
             (2, "10.0.0.1:5002".into(), "Sleep", None),
@@ -267,7 +275,7 @@ mod tests {
         ]);
         drop(busy);
         assert_eq!(all.all()[0].command, "Sleep");
-        assert_eq!(all.seen_by("reader", false).iter().map(|p| p.id).collect::<Vec<_>>(), [2]);
+        assert_eq!(all.seen_by(&reader, false).iter().map(|p| p.id).collect::<Vec<_>>(), [2]);
         assert_eq!(all.kill(1, false, &reader, false).unwrap_err().code, 1095);
         let e = all.kill(9, true, &app, true).unwrap_err();
         assert!(e.code == 1094 && e.message.contains("moved to another server"), "{e:?}");

@@ -3,6 +3,7 @@
 //! Names are locked before anything is looked at, in their order, so that two statements never
 //! wait for each other.
 
+use crate::access::rights::new_name;
 use crate::walk::deep;
 use crate::api::Done;
 use crate::catalog::{Event, IndexKind, ProgramKind, Relation, Routine, Schema, Table, View};
@@ -53,7 +54,10 @@ impl Session {
             S::AlterView(v) => self.create_view(v, true).await?,
             S::AlterTable(a) => {
                 let copied = deep(self.alter_table(a)).await?;
-                let info = format!("Records: {copied}  Duplicates: 0  Warnings: {}", self.warnings.count);
+                let info = match &a.actions[..] {
+                    [ast::AlterAction::ExchangePartition { .. } | ast::AlterAction::Partitions { what: ast::PartitionTask::Truncate, .. }] => String::new(),
+                    _ => format!("Records: {copied}  Duplicates: 0  Warnings: {}", self.warnings.count),
+                };
                 return Ok(Done { affected_rows: copied, info, ..self.done(more) });
             }
             _ => {
@@ -64,13 +68,9 @@ impl Session {
         Ok(Done { affected_rows: affected, ..self.done(more) })
     }
 
+    /// A name of the running statement, as the user was asked about it.
     pub(crate) fn full_name(&self, n: &ast::ObjectName) -> Result<Name> {
-        let schema = match (&n.schema, &self.database) {
-            (Some(s), _) => s.name.clone(),
-            (None, Some(d)) => d.clone(),
-            (None, None) => return Err(Error::new(1046, "No database selected")),
-        };
-        Ok(Name { schema, name: n.name.name.clone() })
+        self.named.get(n)
     }
 
     /// Names to define, locked: their schemas so that they stay, and they themselves alone.
@@ -101,9 +101,21 @@ impl Session {
         }
     }
 
+    /// The parents of new foreign keys are those whose REFERENCES was asked for.
+    fn asked_about<'f>(&self, child: &Name, keys: impl IntoIterator<Item = &'f crate::catalog::ForeignKey>) -> Result<()> {
+        match keys.into_iter().map(parent_of).find(|p| p != child && !self.named.has(p)) {
+            None => Ok(()),
+            Some(p) => Err(self.rights.no_schema(&p.schema)),
+        }
+    }
+
     /// 1831 for the index added last when another is just like it.
     fn warn_of_twins(&mut self, t: &Table) {
         let Some((new, others)) = t.indexes.split_last() else { return };
+        self.warn_of_twin(t, new, others);
+    }
+
+    fn warn_of_twin(&mut self, t: &Table, new: &crate::catalog::Index, others: &[crate::catalog::Index]) {
         if others.iter().any(|o| o.kind == new.kind && o.parts == new.parts) {
             self.warnings.warn(1831, format!("Duplicate index '{}' defined on the table '{}.{}'. This is deprecated and will be disallowed in a future release.", new.name, t.schema, t.name));
         }
@@ -230,6 +242,9 @@ impl Session {
         let like = c.like.as_ref().map(|n| self.full_name(n)).transpose()?;
         // A temporary table is nobody else's: its name needs no lock, and may be another table's too.
         let _held = if c.temporary { vec![] } else { self.lock_names(std::slice::from_ref(&name)).await? };
+        if c.temporary && c.partitioning.is_some() {
+            return Err(Error::new(1562, "Cannot create temporary table with partitions"));
+        }
         if c.temporary && c.elements.iter().any(|e| matches!(e, ast::TableElement::ForeignKey(_))) {
             return Err(Error::new(1215, "Cannot add foreign key constraint"));
         }
@@ -272,6 +287,9 @@ impl Session {
                     c.name = format!("{}_chk_{}", name.name, n + 1);
                 }
                 t.name = name.name.clone();
+                if c.temporary && t.partitioning.is_some() {
+                    return Err(Error::new(1562, "Cannot create temporary table with partitions"));
+                }
                 t
             }
             None => {
@@ -290,12 +308,20 @@ impl Session {
                 for w in env.warnings.kept {
                     self.warnings.push(w.level, w.code, w.message);
                 }
-                made?
+                let made = made?;
+                for (n, i) in made.indexes.iter().enumerate() {
+                    self.warn_of_twin(&made, i, &made.indexes[..n]);
+                }
+                match &c.partitioning {
+                    Some(p) => self.partitioned(made, p).await?,
+                    None => made,
+                }
             }
         };
         if self.vars.on("sql_require_primary_key") && table.clustered().kind != IndexKind::Primary {
             return Err(Error::new(3750, "Unable to create or change a table without a primary key, when the system variable 'sql_require_primary_key' is set. Add a primary key to the table or unset this variable to avoid this message. Note that tables without a primary key can cause performance problems in row-based replication, so please consult your DBA before changing this setting."));
         }
+        self.asked_about(&name, &table.foreign_keys)?;
         self.check_parents(&table, None).await?;
         self.rules_of(&table).await?;
         // What the query names is what there was before.
@@ -545,14 +571,15 @@ impl Session {
     async fn create_index(&mut self, c: &ast::CreateIndex) -> Result<u64> {
         let name = self.full_name(&c.table)?;
         let _held = self.lock_names(std::slice::from_ref(&name)).await?;
-        let mut t = self.base_table(&name).await?;
-        let old = t.clone();
+        let old = self.base_table(&name).await?;
+        let mut t = old.as_written().into_owned();
         ddl::add_index(&mut t, &c.index)?;
         self.warn_of_twins(&t);
         let new = t.indexes.last().expect("just added").id;
         ddl::sort_indexes(&mut t);
         t.version += 1;
         t.stats = None;
+        let t = t.divided(Some((&old, false)))?;
         let mut change = self.engine.catalog.change()?;
         self.fill_index(&mut change, &t, new).await?;
         for i in old.indexes.iter().filter(|i| !t.indexes.iter().any(|n| n.id == i.id)) {
@@ -594,7 +621,7 @@ impl Session {
                     Inserted::Yes => {}
                     Inserted::Duplicate(_) => {
                         let env = self.env();
-                        let shown: Vec<String> = rows.indexes[index].parts.iter().map(|(at, p)| {
+                        let shown: Vec<String> = rows.indexes[index].parts[t.within(&t.indexes[index])..].iter().map(|(at, p)| {
                             value::text(&row[*at], &p.ty, &env.zone).map_or("NULL".into(), |b| p.ty.charset().decode_lossy(&b).to_string())
                         }).collect();
                         return Err(Error::new(1062, format!("Duplicate entry '{}' for key '{}.{}'", shown.join("-"), t.name, t.indexes[index].name)));
@@ -607,8 +634,8 @@ impl Session {
     async fn drop_index(&mut self, index: &str, table: &ast::ObjectName) -> Result<u64> {
         let name = self.full_name(table)?;
         let _held = self.lock_names(std::slice::from_ref(&name)).await?;
-        let mut t = self.base_table(&name).await?;
-        let old = t.clone();
+        let old = self.base_table(&name).await?;
+        let mut t = old.as_written().into_owned();
         alter::drop_index(&mut t, index)?;
         ddl::check_columns(&t)?;
         let Some(gone) = old.indexes.iter().find(|i| !t.indexes.iter().any(|j| j.id == i.id)) else { unreachable!("one was dropped") };
@@ -616,6 +643,8 @@ impl Session {
             return Err(Error::unsupported("DROP INDEX of the index that keeps a table's rows (ALTER TABLE does it)"));
         }
         t.version += 1;
+        t.stats = None;
+        let t = t.divided(Some((&old, false)))?;
         let mut c = self.engine.catalog.change()?;
         c.drop_index(t.id, gone.id)?;
         c.put_table(t, Some(&old)).await?;
@@ -628,10 +657,11 @@ impl Session {
     /// How many rows were copied.
     async fn alter_table(&mut self, a: &ast::AlterTable) -> Result<u64> {
         let name = self.full_name(&a.name)?;
-        let mut names = vec![name.clone()];
+        let to = new_name(a).map(|n| self.full_name(n)).transpose()?.filter(|to| *to != name);
+        let mut names: Vec<Name> = std::iter::once(name.clone()).chain(to.clone()).collect();
         for action in &a.actions {
-            if let ast::AlterAction::Rename(to) = action {
-                names.push(self.full_name(to)?);
+            if let ast::AlterAction::ExchangePartition { table, .. } = action {
+                names.push(self.full_name(table)?);
             }
         }
         let _held = if names.len() > 1 {
@@ -645,16 +675,27 @@ impl Session {
         }).collect::<Result<_>>()?;
         let _parents = self.lock_others(parents, &name).await?;
         let old = self.base_table(&name).await?;
+        if self.alter_partitions(a, &old).await? {
+            return Ok(0);
+        }
         let schema = self.schema(&name.schema).await?;
         let mut env = self.env();
         env.writing = true;
         let mut cx = ddl::Context { env: &mut env, collation: Collation::by_id(schema.collation).unwrap_or(Collation::DEFAULT), now_ms: now_micros() / 1000 };
-        let made = alter::alter(&old, a, Some(&name.schema), &mut cx);
+        let made = alter::alter(&old, a, &name.schema, &mut cx);
         self.keep_env(env);
         let mut x = made?;
 
         // Others name this table's columns.
         let children = self.engine.catalog.children(&name).await?;
+        for action in &a.actions {
+            if let ast::AlterAction::PartitionBy(p) = action {
+                if !children.is_empty() {
+                    return Err(crate::partitions::no_foreign_keys());
+                }
+                x.table = self.partitioned(x.table, p).await?;
+            }
+        }
         for child in children.iter() {
             let c = if *child == name { x.table.clone() } else { self.base_table(child).await? };
             for f in c.foreign_keys.iter().filter(|f| parent_of(f) == name) {
@@ -664,9 +705,11 @@ impl Session {
                 ddl::check_parent(&c, f, &x.table)?;
             }
         }
+        let new = x.table.foreign_keys.iter().filter(|f| x.new_keys.contains(&f.name));
+        self.asked_about(&name, new)?;
         self.check_parents(&x.table, Some(&x.new_keys)).await?;
         let rules = self.rules_of(&x.table).await?;
-        if let Some(to) = x.rename.take().filter(|to| *to != name) {
+        if let Some(to) = to {
             self.schema(&to.schema).await?;
             if self.engine.catalog.relation(&to.schema, &to.name).await?.is_some() {
                 return Err(Error::new(1050, format!("Table '{}' already exists", to.name)));
@@ -851,7 +894,7 @@ impl Session {
     }
 
     /// Its expressions, bound: a definition that can't be is refused.
-    async fn rules_of(&mut self, t: &Table) -> Result<Rules> {
+    pub(crate) async fn rules_of(&mut self, t: &Table) -> Result<Rules> {
         let env = self.env();
         self.bind_rules(&env, &Arc::new(t.clone())).await
     }

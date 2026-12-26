@@ -122,8 +122,8 @@ pub(super) fn width_in(c: &Call, i: usize, env: &Env) -> u32 {
 }
 
 fn hex_type(c: &mut Call, env: &Env) -> Result<()> {
-    let n = if c.arg(0).is_numeric() && c.arg(0).kind != Kind::Bit { 16 } else { byte_width(c, 0, env).saturating_mul(2) };
-    ascii(c, n.min((u32::MAX - 3) / env.collation.charset().max_len() & !1), env)
+    let n = if c.arg(0).is_numeric() { 16 } else { byte_width(c, 0, env).saturating_mul(2) };
+    ascii(c, n.min(((u32::MAX - 3) / env.collation.charset().max_len()) & !1), env)
 }
 
 /// ASCII text the server makes: in the connection's collation.
@@ -295,7 +295,7 @@ fn ord(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
 
 fn hex(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
     let t = c.arg(0);
-    if t.is_numeric() && t.kind != Kind::Bit {
+    if t.is_numeric() {
         let n = cast::to_i128(&a[0], t, env)?;
         return Ok(made(c, &format!("{:X}", n as u64)));
     }

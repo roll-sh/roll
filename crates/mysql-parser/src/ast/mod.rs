@@ -145,6 +145,9 @@ pub enum StatementKind {
     Xa(Xa),
     LockTables(Vec<TableLock>),
     UnlockTables,
+    /// `LOCK INSTANCE FOR BACKUP`
+    LockInstance,
+    UnlockInstance,
 
     // The session.
     /// Assignments in the order they take effect.

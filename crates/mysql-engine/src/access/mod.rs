@@ -7,6 +7,7 @@
 //! ```
 
 pub mod account;
+pub mod named;
 pub mod password;
 pub mod privilege;
 pub mod rights;
