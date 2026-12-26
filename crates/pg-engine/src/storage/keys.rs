@@ -135,8 +135,10 @@ pub fn with_legacy_index_keys<R>(f: impl FnOnce() -> R) -> R {
 /// composite, an array or a range (`Collation::enumeration`), bpchar values inside one without
 /// their trailing spaces (`Collation::blank_trimmed`), the strings of a range inside one under
 /// its subtype's collation, jsonb in jsonb_cmp's order (`put_jsonb`), and an array's dimensions
-/// and lower bounds after its elements (`put_shape`: `{1,2}` and `[2:3]={1,2}` shared a key).
-pub const INDEX_KEY_FORMAT: u32 = 5;
+/// and lower bounds after its elements (`put_shape`: `{1,2}` and `[2:3]={1,2}` shared a key); 6
+/// keeps beside the entries what their writers computed (`exec::byrow`), and has none that a
+/// DELETE or UPDATE left behind because the index's function was another by then.
+pub const INDEX_KEY_FORMAT: u32 = 6;
 
 thread_local! {
     /// Store tables with a primary key the way builds before storage format 1
@@ -545,6 +547,33 @@ pub fn rowid_of(key: &[u8]) -> Option<i64> {
         return None;
     }
     Some((u64::from_be_bytes(key[9..17].try_into().ok()?) ^ (1 << 63)) as i64)
+}
+
+/// The space of a table's keys where its indexes keep their writers' values by row (`exec::byrow`), beside the
+/// out-of-line values' (`toast::SPACE`) and the ones the storage upgrade works in: no index's id.
+pub const BY_ROW: u32 = u32::MAX - 4;
+
+/// Which of a table's keys one is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Part {
+    Row,
+    /// A piece of an out-of-line value (`toast::SPACE`).
+    Large,
+    /// Of the index with this id: an entry, or a row's values in it (`BY_ROW`).
+    Index(u32),
+}
+
+/// The table key `key` is of (0: the engine's own records), and which of its keys it is. Whoever asks whether a key
+/// is a row's or an index's asks this. (None: no table's.)
+pub fn part_of(key: &[u8]) -> Option<(u32, Part)> {
+    let word = |at: usize| Some(u32::from_be_bytes(key.get(at..at + 4)?.try_into().ok()?));
+    let part = match word(4)? {
+        0 => Part::Row,
+        crate::storage::toast::SPACE => Part::Large,
+        BY_ROW => Part::Index(word(8)?),
+        id => Part::Index(id),
+    };
+    Some((word(0)?, part))
 }
 
 pub fn index_prefix(table: u32, index: u32) -> Vec<u8> {

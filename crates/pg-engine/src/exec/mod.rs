@@ -1,6 +1,7 @@
 //! The executor: plans run as pull-based iterators over rows.
 
 pub mod agg;
+pub mod byrow;
 pub mod derive;
 pub mod dml;
 pub mod extsort;

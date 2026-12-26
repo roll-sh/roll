@@ -3681,7 +3681,7 @@ pub(crate) fn each_index_column(bix: &BoundIndex, f: &mut dyn FnMut(usize)) {
 
 /// Whether every column index `bix`'s entries depend on (`each_index_column`) is the same in
 /// `old` and `new`.
-fn columns_unchanged(bix: &BoundIndex, old: &[Value], new: &[Value]) -> bool {
+pub(super) fn columns_unchanged(bix: &BoundIndex, old: &[Value], new: &[Value]) -> bool {
     // (`same` reads nothing else: the first column that differs answers.)
     bix.cols().iter().all(|&i| same(old.get(i), new.get(i)))
 }
@@ -3728,6 +3728,7 @@ pub struct Updated {
     pub newpage: bool,
 }
 
+/// (`values`: the new and the old version's values in the indexes, where the update has computed or read them.)
 pub fn updated(
     t: &Table,
     indexes: &[BoundIndex],
@@ -3735,6 +3736,7 @@ pub fn updated(
     old: &[Value],
     new_key: &[u8],
     new: &[Value],
+    values: [&[Option<Option<Vec<Value>>>]; 2],
     ctx: &ExecCtx,
 ) -> Result<Updated> {
     // (The new version's length, once for all three uses.)
@@ -3871,16 +3873,17 @@ pub fn updated(
     }
     if !hot {
         let mut ents = Vec::new();
-        for bix in indexes {
+        for (i, bix) in indexes.iter().enumerate() {
             if bix.index.method != "btree" {
                 continue;
             }
-            let Some(nv) = index_values(bix, new, ctx)? else {
+            let of = |k: usize| values[k].get(i).cloned().flatten();
+            let Some(nv) = of(0).map_or_else(|| index_values(bix, new, ctx), Ok)? else {
                 continue;
             };
             // (Columns unchanged: values unchanged, without computing the old ones.)
             let unchanged = columns_unchanged(bix, old, new)
-                || index_values(bix, old, ctx)?.is_some_and(|ov| same_vals(&ov, &nv));
+                || of(1).map_or_else(|| super::byrow::old_values(t, bix, old, old_key, ctx), Ok)?.is_some_and(|ov| same_vals(&ov, &nv));
             ents.push((bix.index.oid, index_key(t, bix, &nv, new, ctx), unchanged));
         }
         let gist = gist_entries(t.oid, indexes, new, None, ctx)?;

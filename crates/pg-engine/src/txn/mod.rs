@@ -10,6 +10,8 @@ pub mod locks;
 pub mod multixact;
 pub mod procs;
 pub mod sharedlocks;
+#[doc(hidden)]
+pub mod newkept;
 mod sink;
 pub(crate) mod spill;
 pub mod ssi;
@@ -286,6 +288,8 @@ pub struct Database {
     lo_oid: Mutex<u32>,
     /// The catalog version the last commit other than a shared-catalog update left.
     last_local: AtomicU64,
+    /// The concurrent index builds not validated yet: the snapshot each read its table at, and its commit's time.
+    builds: Mutex<std::collections::HashMap<u32, (u64, u64)>>,
     /// Transaction ids: the engine's, shared by every database (`set_xids`, once, as the
     /// database opens), else this database's own (`xids_local`). Read by every statement
     /// as a plain reference: a reference count of its own was a line every session wrote.
@@ -337,7 +341,36 @@ impl Drop for Database {
     }
 }
 
+/// What writers know of a concurrent build of index `oid` until its validation has ended (`Database::built_at`).
+pub struct BuildNote {
+    db: Arc<Database>,
+    oid: u32,
+}
+
+impl BuildNote {
+    pub fn new(db: &Arc<Database>, oid: u32) -> BuildNote {
+        BuildNote { db: db.clone(), oid }
+    }
+
+    /// It read the table at `read` and committed at `commit`.
+    pub fn set(&self, read: u64, commit: u64) {
+        self.db.builds.lock().insert(self.oid, (read, commit));
+    }
+}
+
+impl Drop for BuildNote {
+    fn drop(&mut self) {
+        self.db.builds.lock().remove(&self.oid);
+    }
+}
+
 impl Database {
+    /// The snapshot the concurrent build of index `oid`, not validated yet, read its rows at, and its commit's time.
+    /// (None: not known, as when its function did DDL of its own.)
+    pub fn built_at(&self, oid: u32) -> Option<(u64, u64)> {
+        self.builds.lock().get(&oid).copied()
+    }
+
     /// TruncateMultiXact of this database's multis (`MultiXacts::truncate`): the records of
     /// the multis that went are deleted, but the last one made (it gives the next id when the
     /// database opens), and the oldest one left is kept (`multixact::oldest_key`).
@@ -483,6 +516,7 @@ impl Database {
             notify: Default::default(),
             lo_oid: Mutex::new(0),
             last_local: AtomicU64::new(version),
+            builds: Default::default(),
             xids: std::sync::OnceLock::new(),
             xids_local: Arc::new(xids::Xids::local()),
             twophase: RwLock::new(Arc::new(twophase::TwoPhase::local())),
@@ -597,12 +631,11 @@ impl Database {
 
     #[cold]
     fn index_entry(&self, k: &[u8]) -> bool {
-        let (Some(t), Some(i)) = (k.first_chunk::<4>(), k.get(4..8).and_then(|i| i.first_chunk::<4>())) else {
+        let Some((table, crate::storage::keys::Part::Index(id))) = crate::storage::keys::part_of(k) else {
             return false;
         };
-        let (table, id) = (u32::from_be_bytes(*t), u32::from_be_bytes(*i));
         let cat = self.latest_catalog();
-        id != 0 && cat.index_table(table).is_some_and(|t| t.indexes.iter().chain(&t.pkey_index).any(|o| cat.indexes.get(o).is_some_and(|x| x.id == id)))
+        cat.index_table(table).is_some_and(|t| t.indexes.iter().chain(&t.pkey_index).any(|o| cat.indexes.get(o).is_some_and(|x| x.id == id)))
     }
 
     /// Catalog `c` of the commit at `ts` published, unless a later commit's is already.
@@ -810,6 +843,7 @@ impl Database {
             rdels: Vec::new(),
             gen_fresh: true,
             sink: None,
+            new_kept: Default::default(),
             stale_segs: Vec::new(),
             loads: Vec::new(),
             held: None,
@@ -1498,6 +1532,8 @@ pub struct TxnState {
     gen_fresh: bool,
     /// A bulk load's sink for its fresh writes, while open (`open_sink`).
     sink: Option<Box<Sink>>,
+    /// What indexes keep of the rows it made, not written yet (`newkept`).
+    new_kept: newkept::NewKept,
     /// The tables' and indexes' key prefixes (`seg_of`) the buffer holds writes of that
     /// aren't fresh, since the last spill: the buffer's writes in the others are linked at
     /// commit as a run of their own (`link_fresh_buffer`).
@@ -2686,6 +2722,9 @@ impl TxnState {
         }
         if !self.loads.is_empty() {
             self.drop_load_of(&start);
+        }
+        if self.has_new_kept(&start) {
+            self.settle_new_kept()?;
         }
         let gone: Vec<Vec<u8>> = self
             .writes
@@ -4672,6 +4711,14 @@ impl TxnState {
         self.accept_catalog()
     }
 
+    /// Wait until every transaction that holds row `dkey`'s lock as a writer has ended.
+    pub fn wait_for_row_writers(&mut self, dkey: &[u8]) -> Result<()> {
+        for owner in self.db.locks.row_writers(dkey, self.id) {
+            self.wait_for_lock(&locks::xact_key(owner))?;
+        }
+        Ok(())
+    }
+
     /// WaitForOlderSnapshots: wait for every other transaction holding a snapshot as old as
     /// one taken now (a concurrent index build's last phase), each until it ends, unless it
     /// let go of every such snapshot meanwhile. While it waits, this transaction holds no
@@ -5215,6 +5262,7 @@ impl TxnState {
     }
 
     pub fn savepoint(&mut self, name: &str) {
+        self.buffer_all_new_kept();
         self.savepoints.push(Savepoint {
             name: name.to_string(),
             journal_len: self.position(),
@@ -5257,6 +5305,7 @@ impl TxnState {
         // (What a load measured may be rolled back.)
         self.loads.clear();
         let i = self.find_savepoint(name, ("RollbackToSavepoint", 4593))?;
+        self.drop_new_kept();
         // The change records written since stay, as the aborted subtransactions' (read
         // before the writes are undone, written again after).
         let aborted_log = match &self.log {
@@ -5512,6 +5561,9 @@ impl TxnState {
             }
         }
         self.close_sink()?;
+        if self.runs.is_some() {
+            self.settle_new_kept()?;
+        }
         if self.sxact
             && !self.prepared
             && let Err(e) = self.db.ssi.pre_commit(self.id)
@@ -5563,6 +5615,7 @@ impl TxnState {
                         writes.push((k.0, e.v));
                     }
                 }
+                self.take_new_kept(&mut writes);
             }
             Some(mut runs) => {
                 new_catalog = self.writes.contains_key(WK::of(CATALOG_KEY))

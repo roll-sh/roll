@@ -884,7 +884,11 @@ thread_local! {
 #[cold]
 #[inline(never)]
 pub(crate) fn note_read(key: &[u8], bytes: usize) {
-    let rel = key.get(..8).map_or(0, |k| u64::from_be_bytes(k.try_into().unwrap_or_default()));
+    // (What an index keeps by row is the index's.)
+    let rel = match keys::part_of(key) {
+        Some((t, keys::Part::Index(id))) => (u64::from(t) << 32) | u64::from(id),
+        _ => key.get(..8).map_or(0, |k| u64::from_be_bytes(k.try_into().unwrap_or_default())),
+    };
     let bulk = in_bulk_read();
     READS.with(|r| {
         let mut r = r.borrow_mut();

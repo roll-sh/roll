@@ -1146,6 +1146,8 @@ pub fn abbrev_table(set: &str) -> Option<Arc<Vec<AbbrevEntry>>> {
     let mut v = Vec::new();
     match set {
         "Default" => parse_abbrev_file(default, &mut v, false),
+        // (No setting's: one without an abbreviation, `exec::derive`.)
+        "" => {}
         "Australia" => {
             parse_abbrev_file(default, &mut v, false);
             parse_abbrev_file(

@@ -1965,6 +1965,13 @@ impl LockManager {
             .collect()
     }
 
+    /// The transactions other than `owner` that hold row `row` as one that may be about to write it.
+    pub fn row_writers(&self, row: &[u8], owner: u64) -> Vec<u64> {
+        let s = self.state.lock();
+        let holds = Self::all_row_holds(&s, row);
+        holds.iter().filter(|h| h.owner != owner && h.mode.conflicts_with(RowLockMode::Share)).map(|h| h.owner).collect()
+    }
+
     /// The (sub)transaction of another backend than `proc` updating or deleting row `row`
     /// (HeapTupleSatisfiesDirty's in-progress xmax), if any.
     pub fn row_modifier(&self, row: &[u8], proc: u64) -> Option<u64> {
