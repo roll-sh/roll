@@ -1,11 +1,18 @@
-import { cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, test, vi } from "vitest";
-import type { Expected, Money } from "@/lib/home-money";
+import type { BotsDays } from "@/lib/bots-api";
+import type { TeamRow } from "@/lib/bots-team";
+import { useMoney, type Expected, type Money } from "@/lib/home-money";
+import { useBotDays } from "@/lib/home-numbers";
 import type { ResourceKind, WorkspaceProject } from "@/lib/workspace-api";
 import type { ResourceView } from "@/lib/workspace-resources";
 import type { WorkspaceState } from "@/lib/workspace-store";
 import { FleetPanel, LoosePanel, MonthPanel } from "./home-panels";
+import { NumbersPanel } from "./home-numbers";
+import { Later } from "./home-parts";
 
+const asked = vi.hoisted(() => new Map<string, { answer: (days: BotsDays) => void; fail: () => void }>());
+vi.mock("@/lib/bots-api", async (real) => ({ ...(await real<object>()), viewerBots: { days: (owner: string) => new Promise((answer, no) => asked.set(owner, { answer, fail: () => no(new Error("it broke")) })) } }));
 vi.mock("@/lib/viewer", () => ({ useViewer: () => ({ status: "signed_out" }), isViewerAdmin: () => false }));
 afterEach(() => {
   cleanup();
@@ -36,6 +43,32 @@ test("costs that can't be read are said to be, in the same place and without a f
   expect(container.textContent).not.toMatch(/\$/);
   rerender(panel(undefined, { bills: false }));
   expect(container.textContent).toBe("");
+});
+
+test("whoever leaves before the costs are here has the chart's place the next time; only once all of it is known to be nothing is none kept", () => {
+  const was = { "personal/days": { of: "", w: 1142, h: 315 } };
+  localStorage.setItem("roll.home.places", JSON.stringify(was));
+  const kept = () => JSON.parse(localStorage.getItem("roll.home.places")!);
+  const heard = { at: 0, again: async () => {} };
+  const nobody = { days: Array.from({ length: 30 }, (_, day) => ({ day, runs: 0, tokens: 0, landed: 0, byAgents: 0 })), models: [] };
+  const chart = (byDay: null | undefined) => <NumbersPanel numbers={{ ...heard, value: nobody }} money={{ ...heard, value: undefined, byDay, lost: false, expects }} fresh={false} used={false} scope="personal" />;
+  const { rerender } = render(chart(undefined));
+  expect(kept()).toEqual(was);
+  rerender(chart(null));
+  expect(kept()["personal/days"].h).toBe(0);
+});
+
+test("when the projects can't be read nobody waits for what they cost: it's said where the costs would be, and asking again starts with the projects", async () => {
+  const fetch = vi.fn(async (_: string) => new Response("{}", { status: 500 }));
+  vi.stubGlobal("fetch", fetch);
+  const ws = { status: "error", projects: [], inventory: new Map(), kinds: new Set(), spend: new Map() } as unknown as WorkspaceState;
+  const days = Array.from({ length: 30 }, (_, day) => ({ day, runs: 2, tokens: 0, landed: 0, byAgents: 0 }));
+  const Chart = () => <NumbersPanel numbers={{ at: 0, again: async () => {}, value: { days, models: [] } }} money={useMoney({ ws, projects: ws.projects, scope: "personal", account: null, orgs: [], owners: [], me: null, billing: { status: "none", why: "off" } })} fresh={false} used={false} scope="personal" />;
+  render(<Chart />);
+  expect(screen.getByLabelText("Last 30 days").textContent).toContain("Spend couldn't be read.");
+  act(() => screen.getByRole("button", { name: "Try again" }).click());
+  await waitFor(() => expect(fetch.mock.calls.some(([url]) => String(url).includes("/v1/workspace/projects"))).toBe(true));
+  vi.unstubAllGlobals();
 });
 
 const view = (kind: ResourceKind, ref: string): ResourceView => ({ kind, ref, name: ref, sub: "", state: "online", stateLabel: "Running", meta: "", stats: [], facts: [] });
@@ -83,4 +116,58 @@ test("what's in no project is said once every product has answered", () => {
   render(panel(true));
   expect(rows()).toEqual(["", ""]);
   high.mockRestore();
+});
+
+test("the bots and the models have their place before they're read, once they had one", () => {
+  vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(136);
+  const part = (n: number | null | undefined) => (
+    <Later part="personal/bots" title="Your bots" n={n} row="h-13">
+      <ul>{Array.from({ length: n ?? 0 }, (_, i) => <li key={i}>Rollie</li>)}</ul>
+    </Later>
+  );
+  /** What a visit shows while they're read, and then. */
+  const visit = (n: number | null) => {
+    const { container, rerender, unmount } = render(part(undefined));
+    const before = [container.querySelector("h2")?.textContent, rows().length];
+    rerender(part(n));
+    const after = rows();
+    unmount();
+    return [...before, ...after];
+  };
+  expect(visit(2)).toEqual([undefined, 0, "Rollie", "Rollie"]);
+  // Not read this time, which says nothing about the next.
+  expect(visit(null)).toEqual(["Your bots", 2]);
+  expect(visit(0)).toEqual(["Your bots", 2]);
+  expect(visit(0)).toEqual([undefined, 0]);
+  vi.restoreAllMocks();
+});
+
+test("a view's bots are known once every owner's days are, and what couldn't be read isn't none", async () => {
+  const of = (...owners: string[]) => owners.map((owner) => ({ bot: { id: owner, owner, handle: "rev" } }) as TeamRow);
+  type View = { rows: TeamRow[]; listed: boolean | null; scope: string };
+  const { result, rerender } = renderHook(({ rows, listed, scope }: View) => useBotDays(rows, listed, scope), { initialProps: { rows: of("acme"), listed: true, scope: "org_acme" } as View });
+  const shown = () => result.current?.map((b) => b.row.bot.owner);
+  const days: BotsDays = { start: 0, bots: [{ handle: "rev", turns: [1], minutes: [1], tokens: [1] }] };
+  const heard = async (owner: string, how: "answer" | "fail") => {
+    await waitFor(() => expect(asked.has(owner)).toBe(true));
+    expect(result.current).toBeUndefined();
+    await act(async () => asked.get(owner)![how](days));
+  };
+  await heard("acme", "answer");
+  expect(shown()).toEqual(["acme"]);
+  // The person's own view has another owner's too.
+  rerender({ rows: of("acme", "maya"), listed: true, scope: "personal" });
+  await heard("maya", "answer");
+  expect(shown()).toEqual(["acme", "maya"]);
+  // A bot made later takes nothing away.
+  rerender({ rows: of("acme", "maya", "globex"), listed: true, scope: "personal" });
+  expect(shown()).toEqual(["acme", "maya"]);
+  await waitFor(() => expect(asked.has("globex")).toBe(true));
+  await act(async () => asked.get("globex")!.fail());
+  rerender({ rows: of("globex"), listed: true, scope: "org_globex" });
+  expect(result.current).toBeNull();
+  rerender({ rows: [], listed: null, scope: "personal" });
+  expect(result.current).toBeNull();
+  rerender({ rows: [], listed: true, scope: "personal" });
+  expect(result.current).toEqual([]);
 });

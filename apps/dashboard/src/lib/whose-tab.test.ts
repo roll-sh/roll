@@ -85,6 +85,30 @@ it("says so and keeps everything where roll can't be reached, and signs out so t
   expect([result.current, typed(), isLeaving()]).toEqual(["Signing out…", "", true]);
 });
 
+it("takes the operator's token out of the browser and ends the session beside it, also when roll is reached only the second time", async () => {
+  vi.resetModules(); // A tab where nobody has signed in.
+  const [here, { operatorHeaders, setToken }] = await Promise.all([import("@/components/sign-out-here"), import("./code-token")]);
+  setToken("the-operators", true);
+  const roll = { reached: false, session: true };
+  vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {
+    if (!roll.reached) throw new TypeError("Failed to fetch");
+    const sent = new Headers(init.headers);
+    // By a token alone, roll doesn't look at the session.
+    if (init.method === "GET") return Response.json(sent.has("authorization") ? { status: "anonymous" } : { status: "signed_in", csrf: "its-own", user: { id: "usr_ada" } });
+    if (sent.get("x-roll-csrf") !== "its-own") return Response.json({ error: "no", code: "csrf" }, { status: 403 });
+    roll.session = false;
+    return new Response(null, { status: 204 });
+  });
+  vi.stubGlobal("alert", vi.fn());
+  vi.stubGlobal("confirm", () => true);
+  expect(await here.signOutHere("/signin")).toBe(false);
+  expect(window.alert).toHaveBeenCalledWith("Couldn't sign you out: roll can't be reached. The operator's token is out of this browser, but you may still be signed in.");
+  expect([roll.session, operatorHeaders()]).toEqual([true, {}]);
+  roll.reached = true;
+  expect(await here.signOutHere("/signin")).toBe(true);
+  expect(roll.session).toBe(false);
+});
+
 /** Whatever its name: a page that keeps something new needs no line anywhere for it. */
 it("puts what the browser keeps aside with its person, and drops what signs them in", () => {
   signIn("ada");

@@ -44,6 +44,8 @@ type Props = {
   open: (row: number) => void;
   /** Goes where a value leads. */
   follow?: (row: number, column: number) => void;
+  /** Somebody typed in it and hasn't saved that. */
+  unsaved?: (row: number) => boolean;
   /** What else a cell's menu has. */
   items?: (row: number, column: number) => readonly GridItem[];
   /** Near its last row: asks for more. */
@@ -78,7 +80,7 @@ function wideOf(value: string | null, look: Look, measure: (text: string) => num
 }
 
 /** Rows of whatever has columns, as many as there are: only those in sight are drawn. */
-export function Grid({ label, columns, rows, cut, sort, onSort, onBeside, current, open, follow, items, end, children }: Props) {
+export function Grid({ label, columns, rows, cut, sort, onSort, onBeside, current, open, follow, unsaved, items, end, children }: Props) {
   const host = useRef<HTMLDivElement>(null);
   const [room, setRoom] = useState({ width: 0, height: 700, edge: 27 });
   const [top, setTop] = useState(0);
@@ -275,7 +277,7 @@ export function Grid({ label, columns, rows, cut, sort, onSort, onBeside, curren
             </tr>
           )}
           {rows.slice(first, last).map((row, i) => (
-            <Line key={first + i} y={first + i} row={row} columns={shown} cut={cut} here={current === first + i} focus={at.y === first + i ? at.x : -1} open={openRow} follow={follow && followIt} />
+            <Line key={first + i} y={first + i} row={row} columns={shown} cut={cut} here={current === first + i} focus={at.y === first + i ? at.x : -1} unsaved={unsaved?.(first + i)} open={openRow} follow={follow && followIt} />
           ))}
           {last < rows.length && (
             <tr aria-hidden>
@@ -312,7 +314,7 @@ export function Grid({ label, columns, rows, cut, sort, onSort, onBeside, curren
 }
 
 type Shown = GridColumn & { look: Look; tones?: ReadonlyMap<string, Tone> };
-const Line = memo(function Line({ y, row, columns, cut, here, focus, open, follow }: { y: number; row: GridRow; columns: readonly Shown[]; cut?: number; here: boolean; /** Which of its cells the keyboard is at. */ focus: number; open: (y: number) => void; follow?: (y: number, x: number) => void }) {
+const Line = memo(function Line({ y, row, columns, cut, here, focus, unsaved, open, follow }: { y: number; row: GridRow; columns: readonly Shown[]; cut?: number; here: boolean; /** Which of its cells the keyboard is at. */ focus: number; unsaved?: boolean; open: (y: number) => void; follow?: (y: number, x: number) => void }) {
   return (
     <tr aria-rowindex={y + 2} data-here={here || undefined}>
       {columns.map((c, x) => {
@@ -322,6 +324,7 @@ const Line = memo(function Line({ y, row, columns, cut, here, focus, open, follo
             {x === 0 ? (
               <button className="gr-open" tabIndex={-1} title="Open row (Enter)" onClick={(e) => (e.stopPropagation(), open(y))}>
                 <Cell value={v} look={c.look} tone={c.mark ? (c.mark(v ?? "") ?? "none") : c.tones?.get(v ?? "")} cut={cut} />
+                {unsaved && <small title="Not saved">not saved</small>}
                 <ChevronRight />
               </button>
             ) : c.to && v !== null && follow ? (

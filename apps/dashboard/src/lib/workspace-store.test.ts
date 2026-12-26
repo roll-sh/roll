@@ -124,6 +124,7 @@ const redisDb = (d: { id: string; name: string }) => ({
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.resetModules();
 });
@@ -330,6 +331,29 @@ describe("a list that doesn't answer", () => {
     expect(workspaceState().unread?.size).toBe(0);
     await vi.waitFor(() => expect(workspaceState().spend.has("redis:rdb_1")).toBe(true));
     expect(costs()).toBe(1);
+  });
+
+  it("is given up after a while: its cards say so, and it can be asked again", async () => {
+    const rolld = fakeRolld();
+    vi.stubGlobal("fetch", rolld.fetch);
+    rolld.redis.push({ id: "rdb_1", name: "sessions" });
+    rolld.placed.push({ kind: "redis", ref: "rdb_1", x: 10, y: 10 });
+    const release = rolld.holdRedis();
+    const { loadWorkspace, refreshInventory, workspaceState } = await import("./workspace-store");
+    const { missing } = await import("./workspace-resources");
+    vi.useFakeTimers();
+    const loaded = loadWorkspace();
+    await vi.advanceTimersByTimeAsync(14_000);
+    await loaded;
+    expect([...workspaceState().coming!]).toEqual(["redis"]);
+    await vi.advanceTimersByTimeAsync(2_000);
+    const now = workspaceState();
+    expect([now.coming, [...now.unread!]]).toEqual([undefined, ["redis"]]);
+    expect(missing(now.projects[0].resources[0], now).stateLabel).toBe("Not read");
+    vi.useRealTimers();
+    release();
+    await refreshInventory();
+    expect([workspaceState().inventory.get("redis:rdb_1")?.name, workspaceState().unread?.size]).toEqual(["sessions", 0]);
   });
 
   it("is admins-only when refused and keeps what it read when it fails: a card is never called deleted for it", async () => {

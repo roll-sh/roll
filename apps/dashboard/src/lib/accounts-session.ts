@@ -139,29 +139,33 @@ export function acceptSignIn(answer: SignInAnswer): boolean {
   return false;
 }
 
-/** Sign out: the session and the token this browser kept both end, and `to` (this page without it) is
+/** Sign out: the token this browser kept goes, the session ends, and `to` (this page without it) is
  *  loaded with nothing of theirs left in the tab. A sign-in only half made has nothing here yet, and
- *  its page goes on. Where roll didn't do it, everything stays and this throws. Pressed by a person: `signOutHere`,
- *  which asks when something isn't saved. */
+ *  its page goes on. Where roll didn't end the session, all but the token stays and this throws. Pressed
+ *  by a person: `signOutHere`, which asks when something isn't saved. */
 export async function signOut(to?: string) {
   const half = state.status === "mfa_required";
+  const operator = Boolean(operatorHeaders().authorization);
   if (!half) leave(true);
+  if (getToken()) setToken(null);
   await sessionApi.signout().catch(async (e) => {
     if (half || !(e instanceof AccountsError && e.code === "csrf")) throw e;
-    // They signed in again in another tab: once more, with that session's token, if it's still them.
+    // They signed in again in another tab, or this one acted by the operator's token and never heard of the
+    // session: once more, with that session's token, unless this tab is somebody else's.
     const s = await sessionApi.session();
     if (s.status !== "signed_in") return;
-    if (s.user.id !== tabOf()) throw new Error("somebody else has signed in here since");
+    if (tabOf() && s.user.id !== tabOf()) throw new Error("somebody else has signed in here since");
     setCsrf(s.csrf);
     await sessionApi.signout();
-  }).catch((e) => {
+  }).catch(async (e) => {
     // No session there any more, or a rolld without accounts: as good as signed out.
-    if (half || state.status === "anonymous" || (e instanceof AccountsError && [401, 404].includes(e.status))) return;
+    if (half || (e instanceof AccountsError && [401, 404].includes(e.status))) return;
     leave(false);
+    // The page acts as whoever's session it is from now on, if roll says so.
+    if (operator) await refreshSession();
     throw e;
   });
   if (!half) letGo();
-  if (getToken()) setToken(null);
   forgetSeqs();
   set({ status: "anonymous" });
   notifyTokenChanged();

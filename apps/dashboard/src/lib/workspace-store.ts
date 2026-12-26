@@ -11,7 +11,7 @@ import { servicesApi } from "./apps-services";
 import type { FileAccess } from "./linkable";
 import { operatorHeaders } from "./code-token";
 import { inWords } from "./error-text";
-import { listed, NoAnswer } from "./in-time";
+import { inTime, listed, NoAnswer } from "./in-time";
 import { ApiError, ROLL_API } from "./roll-api";
 import { monthIn } from "./spend-days";
 import { streamSse } from "./sse";
@@ -271,7 +271,7 @@ export async function loadSpend(again = false) {
   const placed = state.projects.flatMap((p) => p.resources.map((r) => ({ ...r, project: p.id }))).filter((r) => alone(r.kind) && !state.coming?.has(r.kind) && !state.off?.has(r.kind) && !state.refused?.has(r.kind) && (again || (!state.spend.has(resourceKey(r)) && !arrivedSpend.has(resourceKey(r)))));
   await Promise.all(
     placed.map(async (r) => {
-      const v = await spentThisMonth(r.kind, r.ref, month, r.project, !state.days).catch(() => null);
+      const v = await inTime(() => spentThisMonth(r.kind, r.ref, month, r.project, !state.days), true).catch(() => null);
       arrivedSpend.set(resourceKey(r), v);
       spendFlush ??= setTimeout(flushSpend, 50);
     }),
@@ -334,11 +334,11 @@ export function loadWorkspace(): Promise<void> {
             arrived(soFar());
           }, 50);
       }).finally(() => clearTimeout(telling));
-      const head = await workspaceApi.feed({ latest: true }).then(
+      const head = await inTime(() => workspaceApi.feed({ latest: true })).then(
         (p) => p.next,
         () => null,
       );
-      const projects = await workspaceApi.projects();
+      const projects = await inTime(() => workspaceApi.projects());
       const late = Promise.all([begins, new Promise((go) => setTimeout(go, LATE_MS))]).then(([soFar]) => soFar());
       // Read again, it has them all until the new ones are here.
       const inv = await (again ? inventory : Promise.race([inventory, late]));
@@ -390,7 +390,7 @@ export async function keepUp(): Promise<void> {
   const seq = writes;
   lastRead = Date.now();
   try {
-    const [projects, read] = await Promise.all([workspaceApi.projects(), loadInventory()]);
+    const [projects, read] = await Promise.all([inTime(() => workspaceApi.projects()), loadInventory()]);
     if (pending || writes !== seq || state.status !== "ready" || loading) return;
     const inv = keepUnread(read);
     const ids = new Set(projects.map((p) => p.id));
@@ -451,7 +451,9 @@ async function readPlaced(all: readonly PlacedResource[]) {
   const read = await loadKinds(kinds).catch(() => null);
   if (!read || pending || writes !== seq) return;
   const inventory = readAgain(read);
-  if (!sameViews(state.inventory, inventory)) set({ inventory });
+  // One that didn't answer before does now.
+  const unread = [...(state.unread ?? [])].filter((k) => !read.read.has(k));
+  if (unread.length !== (state.unread?.size ?? 0) || !sameViews(state.inventory, inventory)) set({ inventory, unread: new Set(unread) });
 }
 
 function soon() {

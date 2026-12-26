@@ -18,13 +18,14 @@ function settledTalk(rows: readonly TeamRow[]): ReadonlyMap<string, number> {
   return settled.talked;
 }
 
-/** The viewer's bots as the sidebar orders them: where they dragged each one, else `rosterOrder`. */
-export function useRoster(): { bots: TeamRow[]; placed: boolean } {
+/** The viewer's bots as the sidebar orders them: where they dragged each one, else `rosterOrder`. `read`: they are all here, or there are none to have; null when they couldn't be read. */
+export function useRoster(): { bots: TeamRow[]; placed: boolean; read: boolean | null } {
   const viewer = useViewer();
   const team = useTeam();
   const inbox = useInbox(viewer.status === "signed_in");
   const placed = useArranged(BOTS);
   const rows = teamRows(team, inbox.items, Math.floor(Date.now() / 1000), undefined, viewer.status === "signed_in" && inbox.status === "ready" ? viewer.handle : null);
   const talked = settledTalk(rows);
-  return { bots: inOrder(rosterOrder(rows, (r) => ({ ...r.bot, talked: talked.get(r.bot.id) ?? 0 })), placed, (r) => r.bot.id), placed: placed.length > 0 };
+  const read = viewer.status === "signed_in" ? (team.status === "error" ? null : team.status !== "idle" && team.status !== "loading") : viewer.status !== "checking";
+  return { bots: inOrder(rosterOrder(rows, (r) => ({ ...r.bot, talked: talked.get(r.bot.id) ?? 0 })), placed, (r) => r.bot.id), placed: placed.length > 0, read };
 }

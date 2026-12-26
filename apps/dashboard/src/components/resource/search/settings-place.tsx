@@ -29,6 +29,7 @@ import { Log } from "./settings-log";
 import { Others } from "./settings-others";
 import { AddForm, Input, Is, MadeWith, ShownOnce, useMadeWith, useSave, useWait, type Kept } from "./settings-parts";
 import { WebPages } from "./settings-web";
+import { forgetDocuments } from "./unsaved";
 import { useShownOnce } from "../here";
 import "../nosql/settings.css";
 import "./settings.css";
@@ -437,6 +438,7 @@ function Delete() {
         says={`It stops answering at once.${apps.length ? ` ${names(apps)} ${apps.length === 1 ? "searches" : "search"} it, and can't any more.` : ""}${branches ? ` ${branches === 1 ? "Its branch stays." : `Its ${branches} branches stay.`}` : ""}`}
         done={async () => {
           await searchApi.remove(root.id);
+          forgetDocuments(root.id);
           close();
           // Its card stands for nothing now. The canvas takes it off its own way where this person may.
           if (remove) remove();

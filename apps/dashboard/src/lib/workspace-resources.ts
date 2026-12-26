@@ -31,6 +31,7 @@ import type { Bucket } from "./storage-api";
 import { tasksServersApi, type TasksServer } from "./tasks-servers";
 import { productName } from "./access-approvals";
 import { groupDigits } from "./digits";
+import { inTime } from "./in-time";
 import type { NotMetered, Spend } from "./numbers-api";
 import { bucketLook, bucketsApi, keeps } from "./storage-buckets";
 import { RESOURCE_KINDS, type PlacedResource, type ResourceKind, type SpendDays } from "./workspace-api";
@@ -520,8 +521,8 @@ export interface Inventory {
   coming?: Set<ResourceKind>;
 }
 
-/** One kind's resources, from its product's own list. One that isn't open to this person is asked once. */
-const listOf = (k: ResourceKind) => unlessClosed(KIND_PRODUCT[k], () => readList(k));
+/** One kind's resources, from its product's own list. One that isn't open to this person is asked once, and one that doesn't answer is given up. */
+const listOf = (k: ResourceKind) => unlessClosed(KIND_PRODUCT[k], () => inTime(() => readList(k)));
 function readList(k: ResourceKind): Promise<ResourceView[]> {
   switch (k) {
     case "postgres":
@@ -586,7 +587,7 @@ export function withProvisioning(view: ResourceView | undefined, r: PlacedResour
 
 /** The kinds whose product this rolld doesn't run. None while it doesn't say. */
 const kindsOff = () =>
-  api.info().then(
+  inTime(() => api.info()).then(
     (i) => {
       const on = new Set<string>(i.products).add("mcp");
       return new Set(RESOURCE_KINDS.filter((k) => !on.has(KIND_PRODUCT[k])));
