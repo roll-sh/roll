@@ -47,9 +47,9 @@ What `mysql-control` decides:
 - **In a cluster** any node greets a client and checks its password; the connection then goes on at the
   database's owner, the holder of the lease `mysql:db:<id>`. When a database moves, its connections
   follow at their next command, and the client sees one connection.
-  - A move waits up to 10 seconds for what runs and for open transactions, then ends them; new commands
-    of that database wait as long. So one client that is idle inside a transaction can hold up the others
-    for 10 seconds.
+  - A move waits up to 10 seconds for statements and transactions, then ends them; new commands of that
+    database wait as long. A client that is silent inside a transaction for 3 seconds of it loses its connection
+    (and the transaction), so that it doesn't hold up the others longer (`mysql_server::Config`, `idle_grace`).
   - A command goes to one node or none: the old one lets go of it only once the new one has said it takes it,
     and the new one begins only when told so. If that breaks off in between, the client's connection ends.
   - When a node dies, its clients' connections end, and the database is served elsewhere once the lease has
