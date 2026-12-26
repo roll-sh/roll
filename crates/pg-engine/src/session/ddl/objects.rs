@@ -5599,19 +5599,6 @@ impl Ddl<'_, '_> {
                     // (`relation_to_drop` took them.)
                     if let Some((oid, _)) = r {
                         let heap = self.cat.indexes.get(&oid).map(|ix| ix.table);
-                        // index_drop's concurrent phases wait out every transaction using
-                        // the table (WaitForLockers with AccessExclusiveLock).
-                        if s.concurrent
-                            && let Some(heap) = heap
-                        {
-                            // (index_drop's two transactions after the statement's.)
-                            self.ctx.sess.proc.next_transaction();
-                            self.ctx.sess.proc.next_transaction();
-                            self.ctx.txn.borrow_mut().wait_for_lockers(
-                                heap,
-                                crate::txn::locks::LockMode::AccessExclusive,
-                            )?;
-                        }
                         // A partitioned index: every partition's table, then (as its
                         // dependents) the partitions' indexes attached to it.
                         if let Some(heap) = heap
@@ -5897,7 +5884,7 @@ impl Ddl<'_, '_> {
             }
         }
         if !roots.is_empty() {
-            self.drop_objects(&roots, cascade)?;
+            self.drop_objects_as(&roots, cascade, s.concurrent)?;
         }
         self.save()?;
         Ok(tag)
@@ -6022,6 +6009,31 @@ impl Ddl<'_, '_> {
             )));
         }
         Ok(Some((rel.oid(), self.require_rel_owner_or_schema(rel.oid(), rel.kind_name(), &name)?)))
+    }
+
+    /// DROP INDEX CONCURRENTLY's transactions before the one that drops index `ix` (index_drop):
+    /// 1. it is made INVALID, and that commits: no plan made from here on reads it, writers still
+    ///    maintain it for those made before;
+    /// 2. once every transaction using the table has ended (WaitForLockers, AccessExclusiveLock),
+    ///    it is no longer maintained (index_concurrently_set_dead), and that commits;
+    /// 3. once those using the table then have ended too, it can go: this returns it.
+    ///
+    /// Dropped in one transaction, a query planned just before read the index empty, and a writer
+    /// found it gone.
+    fn drop_index_phases(&mut self, ix: &crate::catalog::Index) -> Result<Arc<crate::catalog::Index>> {
+        use super::table::lockmode::SHARE_UPDATE_EXCLUSIVE;
+        use crate::txn::locks::LockMode;
+        let (table, oid) = (ix.table, ix.oid);
+        let relock = [(table, SHARE_UPDATE_EXCLUSIVE), (oid, SHARE_UPDATE_EXCLUSIVE)];
+        let _held = self.session_locks(&relock)?;
+        self.cat.put_index(Index { valid: false, clustered: false, replident: false, ..ix.clone() });
+        self.next_phase(&relock)?;
+        self.ctx.txn.borrow_mut().wait_for_lockers(table, LockMode::AccessExclusive)?;
+        let (_, ix) = self.phase_objects(table, oid)?;
+        self.cat.put_index(Index { not_ready: true, ..ix });
+        self.next_phase(&relock)?;
+        self.ctx.txn.borrow_mut().wait_for_lockers(table, LockMode::AccessExclusive)?;
+        self.phase_objects(table, oid).map(|(_, ix)| Arc::new(ix))
     }
 
     /// Drop an index and the partitions' indexes attached to it.
@@ -6423,6 +6435,16 @@ impl Ddl<'_, '_> {
         roots: &[crate::catalog::depend::Addr],
         cascade: bool,
     ) -> Result<()> {
+        self.drop_objects_as(roots, cascade, false)
+    }
+
+    /// `drop_objects`; `concurrently`: DROP INDEX CONCURRENTLY's one index.
+    fn drop_objects_as(
+        &mut self,
+        roots: &[crate::catalog::depend::Addr],
+        cascade: bool,
+        concurrently: bool,
+    ) -> Result<()> {
         use crate::catalog::depend::{self, Report};
         // (A copy nothing changes: its lookups may hash.)
         let cat = {
@@ -6485,7 +6507,7 @@ impl Ddl<'_, '_> {
         }
         if self.moved_on() {
             self.refresh_catalog()?;
-            return self.drop_objects(roots, cascade);
+            return self.drop_objects_as(roots, cascade, concurrently);
         }
         let more = |n: usize| match n {
             0 => String::new(),
@@ -6535,6 +6557,7 @@ impl Ddl<'_, '_> {
             #[cfg(debug_assertions)]
             owners: Default::default(),
             before: cat.clone(),
+            concurrently,
         };
         // What sql_drop event triggers will see.
         super::event_trigger::note_dropped(
@@ -6630,6 +6653,10 @@ impl Ddl<'_, '_> {
                         .index_table(ix.table)
                         .is_some_and(|t| t.constraints.iter().any(|c| c.kind.index() == Some(oid)));
                     if !gone(REL, ix.table) && !owned {
+                        let ix = match whole.concurrently && !self.cat.index_table(ix.table).is_some_and(|t| t.temporary) {
+                            true => self.drop_index_phases(&ix)?,
+                            false => ix,
+                        };
                         self.drop_index_tree(&ix)?;
                     }
                 }
@@ -7432,6 +7459,8 @@ struct Deleted {
     #[cfg(debug_assertions)]
     owners: std::cell::OnceCell<(std::collections::HashMap<u32, u32>, std::collections::HashMap<u32, Vec<u32>>)>,
     before: Arc<crate::catalog::Catalog>,
+    /// DROP INDEX CONCURRENTLY.
+    concurrently: bool,
 }
 
 impl Deleted {
