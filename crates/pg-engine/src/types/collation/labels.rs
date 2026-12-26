@@ -16,6 +16,8 @@ pub struct Labels {
     pub oid: u32,
     /// By label, for a binary search: (label, its place, its order key).
     by_text: Vec<(Box<str>, u32, Box<[u8]>)>,
+    /// The renamed labels and what each is hashed as (`EnumType::hashed`).
+    hashed: Vec<(String, String)>,
 }
 
 /// First byte of a key of a label the type hasn't: above every order key's (`order_keys`).
@@ -27,7 +29,11 @@ impl Labels {
         let mut by_text: Vec<(Box<str>, u32, Box<[u8]>)> =
             labels.enumerate().map(|(i, (l, k))| (l.into(), i as u32, k.into())).collect();
         by_text.sort_by(|a, b| a.0.cmp(&b.0));
-        Labels { oid, by_text }
+        Labels { oid, by_text, hashed: Vec::new() }
+    }
+
+    pub fn hashed_as(self, hashed: Vec<(String, String)>) -> Labels {
+        Labels { hashed, ..self }
     }
 
     fn find(&self, label: &str) -> Option<&(Box<str>, u32, Box<[u8]>)> {
@@ -76,6 +82,51 @@ impl Labels {
         let mut k = vec![UNKNOWN];
         k.extend_from_slice(label.as_bytes());
         std::borrow::Cow::Owned(k)
+    }
+}
+
+/// `v`, compared under `c`, with every label as it is hashed for a hash partition (the name it
+/// was first routed by); None when that is `v`.
+pub fn hashed(c: &super::Collation, v: &Value) -> Option<Value> {
+    let each = |items: &[Value], of: &dyn Fn(usize) -> Option<Arc<super::Collation>>| {
+        let mut out: Option<Vec<Value>> = None;
+        for (i, x) in items.iter().enumerate() {
+            if let Some(n) = of(i).and_then(|c| hashed(&c, x)) {
+                out.get_or_insert_with(|| items.to_vec())[i] = n;
+            }
+        }
+        out
+    };
+    match v {
+        Value::Text(s) => {
+            let l = c.labels.as_ref()?;
+            let (_, h) = l.hashed.iter().find(|(n, _)| **n == **s)?;
+            Some(Value::text(h.as_str()))
+        }
+        Value::Record(r) => {
+            let f = c.fields.as_ref()?;
+            each(r, &|i| f.get(i).cloned().flatten()).map(|x| Value::Record(Arc::new(x)))
+        }
+        Value::Array(a) => {
+            let mut out: Option<Vec<Value>> = None;
+            for (i, x) in a.items.iter().enumerate() {
+                if let Some(n) = hashed(c, x) {
+                    out.get_or_insert_with(|| a.items.clone())[i] = n;
+                }
+            }
+            out.map(|items| Value::Array(Arc::new(crate::types::array::ArrayValue { items, ..(**a).clone() })))
+        }
+        Value::Range(r) => {
+            let b = |x: &Option<Value>| x.as_ref().and_then(|x| hashed(c, x));
+            let (l, u) = (b(&r.lower), b(&r.upper));
+            (l.is_some() || u.is_some()).then(|| {
+                let mut r = (**r).clone();
+                r.lower = l.or(r.lower);
+                r.upper = u.or(r.upper);
+                Value::Range(Arc::new(r))
+            })
+        }
+        _ => None,
     }
 }
 

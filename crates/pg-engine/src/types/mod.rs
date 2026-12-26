@@ -210,6 +210,17 @@ impl DataType {
         }
     }
 
+    /// Whether this type is an enum, or one is an element or (nested) field of it.
+    pub fn holds_enum(&self) -> bool {
+        match self {
+            DataType::Enum(..) => true,
+            DataType::Row(r) => r.fields.iter().any(|(_, t)| t.holds_enum()),
+            DataType::Array(e) => e.holds_enum(),
+            DataType::Range(rt) | DataType::Multirange(rt) => rt.subtype.holds_enum(),
+            _ => false,
+        }
+    }
+
     /// Whether enum `oid` is this type, or an element or (nested) field of it.
     pub fn contains_enum(&self, oid: u32) -> bool {
         match self {

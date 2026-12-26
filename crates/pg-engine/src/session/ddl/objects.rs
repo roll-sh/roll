@@ -2782,6 +2782,7 @@ impl Ddl<'_, '_> {
                 label_oids,
                 sort,
                 keys: Vec::new(),
+                hashed: Vec::new(),
                 order: Default::default(),
             }),
         );
@@ -3109,13 +3110,27 @@ impl Ddl<'_, '_> {
 
     pub(super) fn alter_enum(&mut self, s: &pb::AlterEnumStmt) -> Result<String> {
         let oid = self.type_oid(&s.type_name)?;
-        let Some(e) = self.cat.enums.get(&oid).cloned() else {
+        if !self.cat.enums.contains_key(&oid) {
             return Err(Error::new(
                 code::WRONG_OBJECT_TYPE,
                 format!("\"{}\" is not an enum", dotted(&s.type_name)),
             ));
-        };
+        }
         self.require_type_owner(oid)?;
+        // (AddEnumLabel, RenameEnumLabel: another transaction changing the type's labels is
+        // waited for, and what it committed is seen.)
+        if s.old_val.is_empty() {
+            self.lock_object(super::TYPE_CLASS, oid, crate::txn::locks::LockMode::Exclusive)?;
+            self.refresh_catalog()?;
+        } else {
+            self.lock_enum_holders(oid)?;
+        }
+        let Some(e) = self.cat.enums.get(&oid).cloned() else {
+            return Err(Error::new(
+                code::UNDEFINED_OBJECT,
+                format!("type \"{}\" does not exist", dotted(&s.type_name)),
+            ));
+        };
         let mut e = (*e).clone();
         if !s.old_val.is_empty() {
             // RENAME VALUE
@@ -3131,9 +3146,12 @@ impl Ddl<'_, '_> {
                     format!("enum label \"{}\" already exists", s.new_val),
                 ));
             }
-            e.labels[i] = s.new_val.clone();
+            let before = Arc::new(self.cat.clone());
+            e.rename_label(i, s.new_val.clone());
             self.cat.enums.insert(oid, Arc::new(e));
             self.relabel_enum(oid, &s.old_val, &s.new_val)?;
+            // (What stored definitions hold of it: 18.6's name the label by its oid.)
+            self.follow_renames(&before, &[super::stored::Change::Label(oid, s.old_val.clone(), s.new_val.clone())])?;
             self.save()?;
             return Ok("ALTER TYPE".into());
         }
@@ -3174,9 +3192,57 @@ impl Ddl<'_, '_> {
         Ok("ALTER TYPE".into())
     }
 
+    /// The tables and materialized views with a column that is or holds enum `oid`.
+    fn enum_tables(&self, oid: u32) -> Vec<Arc<Table>> {
+        let views = self.cat.views.values().filter_map(|v| v.storage.as_ref());
+        let holds = |t: &&Arc<Table>| t.columns.iter().any(|c| !c.dropped && c.ty.contains_enum(oid));
+        self.cat.tables.values().chain(views).filter(holds).cloned().collect()
+    }
+
+    /// Before RENAME VALUE: rows hold labels, and this command writes them anew. (PostgreSQL's
+    /// hold the label's oid; it locks the type alone.) So nobody else may be writing one: an
+    /// uncommitted insert would keep the label from before, which is no value of the type any
+    /// more. The type and those made of it are locked against statements that make a table with
+    /// one, then the tables against writers; readers go on.
+    fn lock_enum_holders(&mut self, oid: u32) -> Result<()> {
+        use crate::txn::locks::LockMode;
+        let mut types = std::collections::BTreeSet::from([oid]);
+        types.extend(self.cat.enums.get(&oid).map(|e| e.array_oid));
+        for c in self.cat.composites.values().filter(|c| c.data_type().contains_enum(oid)) {
+            types.extend([c.oid, c.array_oid]);
+        }
+        for d in self.cat.domains.values().filter(|d| d.base.contains_enum(oid)) {
+            types.extend([d.oid, d.array_oid]);
+        }
+        for r in self.cat.ranges.values().filter(|r| r.subtype.contains_enum(oid)) {
+            types.extend([r.oid, r.array_oid, r.multi_oid, r.multi_array_oid]);
+        }
+        for t in self.enum_tables(oid) {
+            types.extend([t.rowtype, t.rowarray]);
+        }
+        for ty in types.into_iter().filter(|&t| t != 0) {
+            self.lock_object(super::TYPE_CLASS, ty, LockMode::AccessExclusive)?;
+        }
+        // (One made meanwhile is seen once the types are locked.)
+        let mut locked = std::collections::BTreeSet::new();
+        loop {
+            self.refresh_catalog()?;
+            let more: std::collections::BTreeSet<u32> =
+                self.enum_tables(oid).iter().map(|t| t.oid).filter(|o| !locked.contains(o)).collect();
+            if more.is_empty() {
+                return Ok(());
+            }
+            for &t in &more {
+                self.lock_relation_oid(t, super::table::lockmode::EXCLUSIVE)?;
+            }
+            locked.extend(more);
+        }
+    }
+
     /// Stored enum values are labels: follow a RENAME VALUE.
     fn relabel_enum(&mut self, oid: u32, old: &str, new: &str) -> Result<()> {
-        let tables: Vec<Arc<Table>> = self.cat.tables.values().cloned().collect();
+        let views = self.cat.views.values().filter_map(|v| v.storage.as_ref());
+        let tables: Vec<Arc<Table>> = self.cat.tables.values().chain(views).cloned().collect();
         for t in tables {
             let renamed = |v: &Value, ty: &DataType| crate::types::collation::labels::relabel(v, ty, oid, old, new);
             // (A partition's bounds and a value an added column's older rows have are kept with
@@ -3204,9 +3270,9 @@ impl Ddl<'_, '_> {
                 });
             }
             let t = if changed {
-                self.cat.put_table(t2);
-                match self.cat.table(t.oid) {
-                    Some(t) => t.clone(),
+                self.cat.put_storage(t2);
+                match self.cat.index_table(t.oid) {
+                    Some(t) => t,
                     None => continue,
                 }
             } else {
@@ -3228,7 +3294,40 @@ impl Ddl<'_, '_> {
                 Ok(r)
             })?;
         }
+        self.relabel_statistics(oid, old, new);
         Ok(())
+    }
+
+    /// The values statistics hold, as text, follow a RENAME VALUE too.
+    fn relabel_statistics(&mut self, oid: u32, old: &str, new: &str) {
+        let fmt = self.ctx.fmt();
+        let mut done = Vec::new();
+        for (rel, stats) in self.cat.colstats.iter() {
+            let held = |s: &crate::catalog::StatSlot| s.values.as_ref().is_some_and(|(t, _)| t.contains_enum(oid));
+            if !stats.iter().any(|c| c.slots.iter().any(held)) {
+                continue;
+            }
+            let mut stats = (**stats).clone();
+            for slot in stats.iter_mut().flat_map(|c| c.slots.iter_mut()).filter(|s| held(s)) {
+                let Some((ty, vals)) = &mut slot.values else { continue };
+                for v in vals.iter_mut() {
+                    if matches!(ty, DataType::Enum(..)) {
+                        if v == old {
+                            *v = new.into();
+                        }
+                    } else if let Ok(x) = crate::types::text::parse_value(v, ty, fmt)
+                        && let Some(x) = crate::types::collation::labels::relabel(&x, ty, oid, old, new)
+                    {
+                        *v = crate::types::text::format_value(&x, ty, fmt);
+                    }
+                }
+                slot.parsed = Default::default();
+            }
+            done.push((*rel, Arc::new(stats)));
+        }
+        for (rel, stats) in done {
+            self.cat.colstats.insert(rel, stats);
+        }
     }
 
     pub(super) fn create_domain(&mut self, s: &pb::CreateDomainStmt) -> Result<String> {

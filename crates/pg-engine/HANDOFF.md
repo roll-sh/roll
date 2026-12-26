@@ -49396,3 +49396,11 @@ hashbpcharextended): each row goes where 18.6 puts it. A table from before keeps
 follow the old ones, and all its partitions are read (`PartLevel::old_order`). Dump and restore gives it pruning again:
 pg_dump loads such a table through its root (`partition::keeps_old_places`, a370-1d).
 Its unique keys can hold two equal values, as before.
+
+**ALTER TYPE .. RENAME VALUE leaves nothing with the old label** (a370-7, 2026-12-26). Rows, stored definitions, statistics and hash
+routing hold an enum's label as text; 18.6's hold its oid. The rename rewrote the committed rows only: a row another session had inserted
+and not committed kept a label the type no longer has (damaged data), and views, defaults, CHECKs, index predicates and expressions,
+partition keys, policies, rules, triggers, SQL functions and domains named the old one. `Ddl::lock_enum_holders` locks the type and
+those made of it, then the tables that hold one, EXCLUSIVE: writers wait, readers go on (18.6 waits for nobody, but rewrites nothing).
+`Change::Label` edits the texts through `RefLog::labels`. A hash partition key is hashed by the label's first name
+(`EnumType::hashed`), so no row moves. Two sessions changing one enum: the second waits for the first, as in 18.6 (ddl_pairs).

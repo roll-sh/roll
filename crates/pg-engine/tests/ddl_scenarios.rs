@@ -443,3 +443,80 @@ fn statements_beside_ddl_without_a_pause_end() {
     assert!(commands.load(Ordering::Relaxed) > 50, "no DDL beside them");
     engine.shutdown();
 }
+
+/// ALTER TYPE ... RENAME VALUE writes the rows that hold the label anew: it waits for the
+/// transactions that are writing one, and later writers wait for it, so no row is left with a
+/// label its type doesn't have. (18.6's rows hold the label's oid; it waits for nobody.)
+#[test]
+fn a_renamed_label_leaves_no_row_with_the_old_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = pg_engine::engine::Engine::open(pg_engine::engine::EngineOptions {
+        data_dir: dir.path().to_path_buf(),
+        sync: false,
+        idle_close: Duration::from_secs(600),
+        superuser: "postgres".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    let session = |pid| engine.connect(pid, "postgres", "postgres", "t").unwrap();
+    let mut ctl = session(1);
+    let waiting = |ctl: &mut pg_engine::session::Session| {
+        let limit = Instant::now() + Duration::from_secs(20);
+        while !format!("{:?}", ctl.query("SELECT count(*) > 0 FROM pg_locks WHERE NOT granted").unwrap().last().unwrap().rows).contains("true") {
+            assert!(Instant::now() < limit, "nothing waits");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let writes = [
+        "INSERT INTO t VALUES (2, 'a')",
+        "UPDATE t SET v = 'a' WHERE id = 1",
+        "INSERT INTO p VALUES (2, '{a}')",
+        // (A table of the type, or of a type made of it, that isn't there yet.)
+        "CREATE TABLE made AS SELECT 2 AS id, 'a'::e AS v",
+        "CREATE TABLE made AS SELECT 2 AS id, ROW('a')::c AS v",
+        "CREATE TABLE made AS SELECT 2 AS id, '{a}'::e[] AS v",
+    ];
+    for w in writes {
+        for q in [
+            "DROP TABLE IF EXISTS t, p, made",
+            "DROP TYPE IF EXISTS e CASCADE",
+            "DROP TYPE IF EXISTS c",
+            "CREATE TYPE e AS ENUM ('a', 'b')",
+            "CREATE TYPE c AS (x e)",
+            "CREATE TABLE t (id int, v e)",
+            "CREATE TABLE p (id int, v e[]) PARTITION BY RANGE (id)",
+            "CREATE TABLE p1 PARTITION OF p DEFAULT",
+            "INSERT INTO t VALUES (1, 'b')",
+        ] {
+            ctl.query(q).unwrap_or_else(|e| panic!("{q}: {e:?}"));
+        }
+        let mut a = session(2);
+        a.query("BEGIN").unwrap();
+        a.query(w).unwrap_or_else(|e| panic!("{w}: {e:?}"));
+        std::thread::scope(|s| {
+            let rename = s.spawn(|| session(3).query("ALTER TYPE e RENAME VALUE 'a' TO 'z'").map(drop));
+            waiting(&mut ctl);
+            a.query("COMMIT").unwrap();
+            rename.join().unwrap().unwrap_or_else(|e| panic!("{w}: {e:?}"));
+        });
+        let made = if w.contains("made") { "made" } else if w.contains("INTO p") { "p" } else { "t" };
+        let q = format!("SELECT string_agg(v::text, ' ') FROM {made} WHERE v::text ~ 'a'");
+        let left = format!("{:?}", ctl.query(&q).unwrap().last().unwrap().rows);
+        assert!(left.contains("Null"), "{w}: {left}");
+        let held = format!("{:?}", ctl.query(&format!("SELECT count(*) FROM {made} WHERE v::text ~ 'z'")).unwrap().last().unwrap().rows);
+        assert!(held.contains("Int8(1)"), "{w}: {held}");
+    }
+    // A writer that comes while the rename isn't committed waits, and then has no such label.
+    let mut a = session(4);
+    a.query("BEGIN").unwrap();
+    a.query("ALTER TYPE e RENAME VALUE 'b' TO 'y'").unwrap();
+    std::thread::scope(|s| {
+        let insert = s.spawn(|| session(5).query("INSERT INTO t VALUES (3, 'b')").map(drop));
+        waiting(&mut ctl);
+        a.query("COMMIT").unwrap();
+        let e = insert.join().unwrap().expect_err("the label is gone");
+        assert!(format!("{e:?}").contains("invalid input value for enum e"), "{e:?}");
+    });
+    drop((ctl, a));
+    engine.shutdown();
+}

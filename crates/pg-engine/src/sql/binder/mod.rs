@@ -1967,6 +1967,14 @@ impl<'b, 'a> Binder<'b, 'a> {
                                 dc.check(b, self.ctx).map_err(|e| ast::with_pos(e, loc))?;
                             }
                         }
+                        // An enum's label in a stored definition is its value (18.6 keeps the
+                        // label's oid): RENAME VALUE finds it here.
+                        if loc >= 0
+                            && base.holds_enum()
+                            && let Some(log) = self.ref_log()
+                        {
+                            log.labels.push((loc, base.clone(), v.clone()));
+                        }
                         // A reg* literal of a stored definition names its object by oid.
                         if let Value::Oid(o) = &v
                             && loc >= 0

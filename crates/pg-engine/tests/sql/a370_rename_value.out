@@ -1,0 +1,464 @@
+> create type st as enum ('new', 'in progress', 'it''s done', 'gone')
+-- CREATE TYPE
+
+> create type pair as (a int, s st)
+-- CREATE TYPE
+
+> create domain std as st default 'new' check (value <> 'gone')
+-- CREATE DOMAIN
+
+> create function next_of(x st default 'new') returns st language sql immutable
+>   return case x when 'new' then 'in progress' when 'in progress' then 'it''s done'::st else x end
+-- CREATE FUNCTION
+
+> create function is_new(x st) returns bool language sql immutable begin atomic; select x = 'new'; end
+-- CREATE FUNCTION
+
+> create table job (id int primary key, s st not null default 'new', p pair default '(1,new)', l st[] default '{new,"in progress"}',
+>   g bool generated always as (s in ('new', 'in progress')) stored,
+>   check (s <> 'gone'), check (s = any ('{new,"in progress","it''s done"}')))
+-- CREATE TABLE
+
+> create index job_new on job (id) where s = 'new'
+-- CREATE INDEX
+
+> create index job_open on job ((s < 'it''s done'))
+-- CREATE INDEX
+
+> create view open_jobs as select id, s, case when s = 'new' then 'fresh' else 'new' end as word from job where s in ('new', 'in progress')
+-- CREATE VIEW
+
+> create materialized view done_jobs as select id from job where s = 'it''s done'::st
+-- SELECT 0
+
+> create materialized view job_states as select distinct s, array[s] as l from job
+-- SELECT 0
+
+> create rule no_gone as on update to job where new.s = 'gone' do instead nothing
+-- CREATE RULE
+
+> create function trg() returns trigger language plpgsql as $$ begin raise notice '% is new', new.id; return new; end $$
+-- CREATE FUNCTION
+
+> create trigger tell after insert on job for each row when (new.s = 'new') execute function trg()
+-- CREATE TRIGGER
+
+> alter table job enable row level security
+-- ALTER TABLE
+
+> create policy see on job using (s <> 'gone')
+-- CREATE POLICY
+
+> create statistics job_x on (s = 'new'), id from job
+-- CREATE STATISTICS
+
+> insert into job (id) values (1)
+NOTICE 00000: 1 is new
+CONTEXT: PL/pgSQL function trg() line 1 at RAISE
+-- INSERT 0 1
+
+> insert into job (id, s) values (2, 'in progress'), (3, 'it''s done')
+-- INSERT 0 2
+
+> analyze job
+-- ANALYZE
+
+> refresh materialized view job_states
+-- REFRESH MATERIALIZED VIEW
+
+> alter type st rename value 'new' to 'fresh one'
+-- ALTER TYPE
+
+> alter type st rename value 'it''s done' to 'done'
+-- ALTER TYPE
+
+> select * from job order by id
+id:int4 | s:user | p:user | l:user | g:bool
+1 | fresh one | (1,"fresh one") | {"fresh one","in progress"} | t
+2 | in progress | (1,"fresh one") | {"fresh one","in progress"} | t
+3 | done | (1,"fresh one") | {"fresh one","in progress"} | f
+-- SELECT 3
+
+> insert into job (id) values (4) returning *
+NOTICE 00000: 4 is new
+CONTEXT: PL/pgSQL function trg() line 1 at RAISE
+id:int4 | s:user | p:user | l:user | g:bool
+4 | fresh one | (1,"fresh one") | {"fresh one","in progress"} | t
+-- INSERT 0 1
+
+> insert into job (id, s) values (5, 'done'), (6, 'gone')
+ERROR 23514: new row for relation "job" violates check constraint "job_s_check"
+DETAIL: Failing row contains (6, gone, (1,"fresh one"), {"fresh one","in progress"}, f).
+OBJECTS: schema=public table=job constraint=job_s_check
+
+> insert into job (id, s) values (5, 'done')
+-- INSERT 0 1
+
+> select * from open_jobs order by id
+id:int4 | s:user | word:text
+1 | fresh one | fresh
+2 | in progress | new
+4 | fresh one | fresh
+-- SELECT 3
+
+> select * from job_states order by s
+s:user | l:user
+fresh one | {"fresh one"}
+in progress | {"in progress"}
+done | {done}
+-- SELECT 3
+
+> refresh materialized view done_jobs
+-- REFRESH MATERIALIZED VIEW
+
+> select * from done_jobs order by id
+id:int4
+3
+5
+-- SELECT 2
+
+> select next_of(), next_of('in progress'), next_of('done'), is_new('fresh one'), is_new('done')
+next_of:user | next_of:user | next_of:user | is_new:bool | is_new:bool
+in progress | done | done | t | f
+-- SELECT 1
+
+> select 'fresh one'::std, 'gone'::std
+ERROR 23514: value for domain std violates check constraint "std_check"
+OBJECTS: schema=public datatype=std constraint=std_check
+
+> select pg_get_viewdef('open_jobs'), pg_get_viewdef('done_jobs')
+pg_get_viewdef:text | pg_get_viewdef:text
+ SELECT id,
+    s,
+        CASE
+            WHEN (s = 'fresh one'::st) THEN 'fresh'::text
+            ELSE 'new'::text
+        END AS word
+   FROM job
+  WHERE (s = ANY (ARRAY['fresh one'::st, 'in progress'::st])); |  SELECT id
+   FROM job
+  WHERE (s = 'done'::st);
+-- SELECT 1
+
+> select pg_get_constraintdef(oid) from pg_constraint where conrelid = 'job'::regclass and contype = 'c' order by 1
+pg_get_constraintdef:text
+CHECK ((s <> 'gone'::st))
+CHECK ((s = ANY ('{"fresh one","in progress",done}'::st[])))
+-- SELECT 2
+
+> select pg_get_indexdef(indexrelid) from pg_index where indrelid = 'job'::regclass order by 1
+pg_get_indexdef:text
+CREATE INDEX job_new ON public.job USING btree (id) WHERE (s = 'fresh one'::st)
+CREATE INDEX job_open ON public.job USING btree (((s < 'done'::st)))
+CREATE UNIQUE INDEX job_pkey ON public.job USING btree (id)
+-- SELECT 3
+
+> select a.attname, pg_get_expr(d.adbin, d.adrelid) from pg_attrdef d join pg_attribute a on a.attrelid = d.adrelid and a.attnum = d.adnum where d.adrelid = 'job'::regclass order by a.attnum
+attname:name | pg_get_expr:text
+s | 'fresh one'::st
+p | '(1,"fresh one")'::pair
+l | '{"fresh one","in progress"}'::st[]
+g | (s = ANY (ARRAY['fresh one'::st, 'in progress'::st]))
+-- SELECT 4
+
+> select pg_get_functiondef('next_of'::regproc), pg_get_functiondef('is_new'::regproc)
+pg_get_functiondef:text | pg_get_functiondef:text
+CREATE OR REPLACE FUNCTION public.next_of(x st DEFAULT 'fresh one'::st)
+ RETURNS st
+ LANGUAGE sql
+ IMMUTABLE
+RETURN CASE x WHEN 'fresh one'::st THEN 'in progress'::st WHEN 'in progress'::st THEN 'done'::st ELSE x END
+ | CREATE OR REPLACE FUNCTION public.is_new(x st)
+ RETURNS boolean
+ LANGUAGE sql
+ IMMUTABLE
+BEGIN ATOMIC
+ SELECT (x = 'fresh one'::st);
+END
+
+-- SELECT 1
+
+> select pg_get_ruledef(oid) from pg_rewrite where rulename = 'no_gone'
+pg_get_ruledef:text
+CREATE RULE no_gone AS
+    ON UPDATE TO public.job
+   WHERE (new.s = 'gone'::st) DO INSTEAD NOTHING;
+-- SELECT 1
+
+> select pg_get_triggerdef(oid) from pg_trigger where tgname = 'tell'
+pg_get_triggerdef:text
+CREATE TRIGGER tell AFTER INSERT ON public.job FOR EACH ROW WHEN ((new.s = 'fresh one'::st)) EXECUTE FUNCTION trg()
+-- SELECT 1
+
+> select pg_get_expr(polqual, polrelid) from pg_policy where polname = 'see'
+pg_get_expr:text
+(s <> 'gone'::st)
+-- SELECT 1
+
+> select pg_get_statisticsobjdef(oid) from pg_statistic_ext where stxname = 'job_x'
+pg_get_statisticsobjdef:text
+CREATE STATISTICS public.job_x ON id, (s = 'fresh one'::st) FROM job
+-- SELECT 1
+
+> select pg_get_constraintdef(oid), pg_get_expr(null, 0) from pg_constraint where contypid = 'std'::regtype
+pg_get_constraintdef:text | pg_get_expr:text
+CHECK ((VALUE <> 'gone'::st)) | NULL
+-- SELECT 1
+
+> update job set s = 'gone' where id = 1
+-- UPDATE 0
+
+> select s from job where id = 1
+s:user
+fresh one
+-- SELECT 1
+
+> set enable_seqscan = off
+-- SET
+
+> select id from job where s = 'fresh one' order by id
+id:int4
+1
+4
+-- SELECT 2
+
+> reset enable_seqscan
+-- RESET
+
+> create domain fresh as st default 'fresh one'
+-- CREATE DOMAIN
+
+> create table held (id int, a fresh, b std default 'fresh one', c std[] default '{fresh one}', d st default 'fresh one'::std::st)
+-- CREATE TABLE
+
+> create view hv as select * from held
+-- CREATE VIEW
+
+> alter view hv alter column d set default 'fresh one'
+-- ALTER VIEW
+
+> create function joined(x st default 'fresh one', y st[] default '{fresh one}') returns text language sql as $$ select x::text || y::text $$
+-- CREATE FUNCTION
+
+> create procedure told(x st default 'fresh one') language plpgsql as $$ begin raise notice 'told %', x; end $$
+-- CREATE PROCEDURE
+
+> alter type st rename value 'fresh one' to 'new'
+-- ALTER TYPE
+
+> insert into held values (1) returning *
+id:int4 | a:user | b:user | c:user | d:user
+1 | new | new | {new} | new
+-- INSERT 0 1
+
+> insert into hv (id) values (2) returning *
+id:int4 | a:user | b:user | c:user | d:user
+2 | new | new | {new} | new
+-- INSERT 0 1
+
+> select joined()
+joined:text
+new{new}
+-- SELECT 1
+
+> call told()
+NOTICE 00000: told new
+CONTEXT: PL/pgSQL function told(st) line 1 at RAISE
+-- CALL
+
+> alter type st rename value 'new' to 'fresh one'
+-- ALTER TYPE
+
+> create type col as enum ('red', 'green', 'blue', 'teal', 'pink', 'gold')
+-- CREATE TYPE
+
+> create table lp (c col, n int) partition by list (c)
+-- CREATE TABLE
+
+> create table lp1 partition of lp for values in ('red', 'green')
+-- CREATE TABLE
+
+> create table lp2 partition of lp default
+-- CREATE TABLE
+
+> create table rp (c col, n int) partition by range (c)
+-- CREATE TABLE
+
+> create table rp1 partition of rp for values from (minvalue) to ('blue')
+-- CREATE TABLE
+
+> create table rp2 partition of rp for values from ('blue') to (maxvalue)
+-- CREATE TABLE
+
+> create table ep (c col, n int) partition by list ((c = 'red'))
+-- CREATE TABLE
+
+> create table ep1 partition of ep for values in (true)
+-- CREATE TABLE
+
+> create table ep2 partition of ep for values in (false)
+-- CREATE TABLE
+
+> insert into lp select v, 1 from unnest(enum_range(null::col)) v
+-- INSERT 0 6
+
+> insert into rp select v, 1 from unnest(enum_range(null::col)) v
+-- INSERT 0 6
+
+> insert into ep select v, 1 from unnest(enum_range(null::col)) v
+-- INSERT 0 6
+
+> create table hp (c col, n int) partition by hash (c)
+-- CREATE TABLE
+
+> create table hp0 partition of hp for values with (modulus 4, remainder 0)
+-- CREATE TABLE
+
+> create table hp1 partition of hp for values with (modulus 4, remainder 1)
+-- CREATE TABLE
+
+> create table hp2 partition of hp for values with (modulus 4, remainder 2)
+-- CREATE TABLE
+
+> create table hp3 partition of hp for values with (modulus 4, remainder 3)
+-- CREATE TABLE
+
+> insert into hp select v, 1 from unnest(enum_range(null::col)) v
+-- INSERT 0 6
+
+> create table mc as select case n % 3 when 0 then 'red' when 1 then 'blue' else 'pink' end::col as c, array['red', case n % 2 when 0 then 'blue' else 'red' end]::col[] as a from generate_series(1, 200) n
+-- SELECT 200
+
+> analyze mc
+-- ANALYZE
+
+> alter type col rename value 'red' to 'crimson'
+-- ALTER TYPE
+
+> alter type col rename value 'blue' to 'navy'
+-- ALTER TYPE
+
+> alter type col rename value 'navy' to 'sea'
+-- ALTER TYPE
+
+> alter type col add value 'red' before 'green'
+-- ALTER TYPE
+
+> insert into lp select v, 2 from unnest(enum_range(null::col)) v
+-- INSERT 0 7
+
+> insert into rp select v, 2 from unnest(enum_range(null::col)) v
+-- INSERT 0 7
+
+> insert into ep select v, 2 from unnest(enum_range(null::col)) v
+-- INSERT 0 7
+
+> insert into hp select v, 2 from unnest(enum_range(null::col)) v
+-- INSERT 0 7
+
+> select tableoid::regclass, c, n from lp order by 2, 3, 1
+tableoid:regclass | c:user | n:int4
+lp1 | crimson | 1
+lp1 | crimson | 2
+lp2 | red | 2
+lp1 | green | 1
+lp1 | green | 2
+lp2 | sea | 1
+lp2 | sea | 2
+lp2 | teal | 1
+lp2 | teal | 2
+lp2 | pink | 1
+lp2 | pink | 2
+lp2 | gold | 1
+lp2 | gold | 2
+-- SELECT 13
+
+> select tableoid::regclass, c, n from rp order by 2, 3, 1
+tableoid:regclass | c:user | n:int4
+rp1 | crimson | 1
+rp1 | crimson | 2
+rp1 | red | 2
+rp1 | green | 1
+rp1 | green | 2
+rp2 | sea | 1
+rp2 | sea | 2
+rp2 | teal | 1
+rp2 | teal | 2
+rp2 | pink | 1
+rp2 | pink | 2
+rp2 | gold | 1
+rp2 | gold | 2
+-- SELECT 13
+
+> select tableoid::regclass, c, n from ep order by 2, 3, 1
+tableoid:regclass | c:user | n:int4
+ep1 | crimson | 1
+ep1 | crimson | 2
+ep2 | red | 2
+ep2 | green | 1
+ep2 | green | 2
+ep2 | sea | 1
+ep2 | sea | 2
+ep2 | teal | 1
+ep2 | teal | 2
+ep2 | pink | 1
+ep2 | pink | 2
+ep2 | gold | 1
+ep2 | gold | 2
+-- SELECT 13
+
+> select c, count(*), count(distinct tableoid) from hp group by c order by c
+c:user | count:int8 | count:int8
+crimson | 2 | 1
+red | 1 | 1
+green | 2 | 1
+sea | 2 | 1
+teal | 2 | 1
+pink | 2 | 1
+gold | 2 | 1
+-- SELECT 7
+
+> select v, (select count(*) from hp where c = v) from unnest(enum_range(null::col)) v
+v:user | count:int8
+crimson | 2
+gold | 2
+green | 2
+pink | 2
+red | 1
+sea | 2
+teal | 2
+-- SELECT 7
+
+> select count(*) from hp where c = 'crimson'
+count:int8
+2
+-- SELECT 1
+
+> select count(*) from hp where c = 'sea'
+count:int8
+2
+-- SELECT 1
+
+> select count(*) from hp where c = 'red'
+count:int8
+1
+-- SELECT 1
+
+> select pg_get_expr(relpartbound, oid) from pg_class where relname in ('lp1', 'rp1', 'rp2') order by relname
+pg_get_expr:text
+FOR VALUES IN ('crimson', 'green')
+FOR VALUES FROM (MINVALUE) TO ('sea')
+FOR VALUES FROM ('sea') TO (MAXVALUE)
+-- SELECT 3
+
+> select pg_get_partkeydef('ep'::regclass)
+pg_get_partkeydef:text
+LIST (((c = 'crimson'::col)))
+-- SELECT 1
+
+> select attname, array(select x from unnest(most_common_vals::text::text[]) x order by x) from pg_stats where tablename = 'mc' order by 1
+attname:name | array:text[]
+a | {"{crimson,crimson}","{crimson,sea}"}
+c | {crimson,pink,sea}
+-- SELECT 2
+

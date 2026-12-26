@@ -26,7 +26,7 @@ use crate::sql::binder::ast;
 use crate::sql::binder::refs::{RefLog, RelUse};
 use crate::sql::binder::{Binder, Clause};
 use crate::sql::expr::Expr;
-use crate::types::Value;
+use crate::types::{DataType, Value};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -40,6 +40,8 @@ pub(super) enum Change {
     Func(u32),
     Type(u32),
     Schema(u32),
+    /// A label of an enum: (the type, its name before, and now).
+    Label(u32, String, String),
     /// A column added to a relation (its name): the column aliases the engine keeps for the
     /// relation take it, under a name of its own (`c_1` when they hold `c` already).
     AddColumn(u32, String),
@@ -364,6 +366,8 @@ fn words(before: &Catalog, c: &Change) -> Vec<String> {
         Change::Func(oid) => func_names(before, *oid).map(|n| n.1),
         Change::Type(oid) => type_names(before, *oid).map(|n| n.1),
         Change::Schema(oid) => before.schemas.get(oid).map(|s| s.name.clone()),
+        // (As it is written in a literal.)
+        Change::Label(_, old, _) => Some(old.replace('\'', "''")),
         Change::AddColumn(rel, _) | Change::DropColumn(rel, _) => {
             rel_names(before, *rel).map(|n| n.1)
         }
@@ -415,6 +419,7 @@ struct Text<'x> {
     before: &'x Catalog,
     after: &'x Catalog,
     search_path: &'x [String],
+    fmt: &'x crate::types::text::FormatCtx,
 }
 
 impl Text<'_> {
@@ -438,6 +443,13 @@ impl Text<'_> {
                 Change::Func(oid) => self.func(*oid, &mut out),
                 Change::Type(oid) => self.ty(*oid, &mut out),
                 Change::Schema(oid) => self.schema(*oid, &mut out),
+                Change::Label(oid, old, new) => {
+                    for (loc, ty, v) in &self.log.labels {
+                        if let Some(v) = crate::types::collation::labels::relabel(v, ty, *oid, old, new) {
+                            out.extend(self.literal_edit(*loc, |_| crate::types::text::format_value(&v, ty, self.fmt)));
+                        }
+                    }
+                }
                 Change::AddColumn(rel, name) => self.engine_colnames(*rel, &mut out, |cols, live| {
                     if cols.len() == live.len() {
                         let mut n = name.clone();
@@ -1028,6 +1040,7 @@ fn pair_targets(
 /// `text` with the names `log` recorded that have no schema qualified (relations,
 /// functions, types, reg* literals). None: nothing to qualify.
 fn qualify_text(text: &str, log: &RefLog, cat: &Catalog, search_path: &[String]) -> Option<String> {
+    let fmt = crate::types::text::FormatCtx::default();
     let t = Text {
         text,
         base: 0,
@@ -1035,6 +1048,7 @@ fn qualify_text(text: &str, log: &RefLog, cat: &Catalog, search_path: &[String])
         before: cat,
         after: cat,
         search_path,
+        fmt: &fmt,
     };
     let mut edits = Vec::new();
     let mut bare = |loc: i32, schema: &str, name: &str| {
@@ -1211,6 +1225,9 @@ fn expr_log(mut log: RefLog) -> RefLog {
     for x in &mut log.literals {
         x.0 -= EXPR_BASE;
     }
+    for x in &mut log.labels {
+        x.0 -= EXPR_BASE;
+    }
     log
 }
 
@@ -1235,6 +1252,7 @@ impl Ddl<'_, '_> {
             before,
             after: &self.cat,
             search_path: self.search_path(),
+            fmt: self.ctx.fmt(),
         };
         let edits = t.edits(changes);
         if edits.is_empty() {
@@ -1345,6 +1363,52 @@ impl Ddl<'_, '_> {
         })
     }
 
+    /// `rewrite_table_expr` of a column's default or generation expression, which is assigned to
+    /// the column's type `to`: only there does `'new'` become an enum's label.
+    fn rewrite_assigned(
+        &self,
+        before: &Arc<Catalog>,
+        changes: &[Change],
+        table: &Arc<crate::catalog::Table>,
+        sql: &str,
+        clause: Clause,
+        to: &DataType,
+    ) -> Option<String> {
+        let node = ast::parse_expr(sql).ok()?;
+        self.rewrite_text(before, changes, sql, EXPR_BASE, |b| {
+            let e = b.bind_over_table(table, &node, clause)?;
+            b.coerce_default(e, to, "").map(|_| ())
+        })
+    }
+
+    /// The defaults `texts`, each of its type, of a domain, a view's columns or a function's
+    /// arguments after `changes`. None: none of them changed.
+    fn rewrite_defaults<'t>(
+        &self,
+        before: &Arc<Catalog>,
+        changes: &[Change],
+        texts: &[Option<String>],
+        types: impl Iterator<Item = &'t DataType>,
+        hit: &impl Fn(&str) -> bool,
+    ) -> Option<Vec<Option<String>>> {
+        if !texts.iter().flatten().any(|t| hit(t)) {
+            return None;
+        }
+        let mut out = texts.to_vec();
+        for (text, ty) in out.iter_mut().zip(types) {
+            if let Some(sql) = text.as_deref().filter(|s| hit(s))
+                && let Ok(node) = ast::parse_expr(sql)
+                && let Some(new) = self.rewrite_text(before, changes, sql, EXPR_BASE, |b| {
+                    let e = b.bind_scalar(&node, Clause::Default)?;
+                    b.coerce_default(e, ty, "").map(|_| ())
+                })
+            {
+                *text = Some(new);
+            }
+        }
+        (out != texts).then_some(out)
+    }
+
     /// Make every stored definition follow `changes`, already made in the catalog; `before`:
     /// the catalog from before them.
     pub(super) fn follow_renames(&mut self, before: &Arc<Catalog>, changes: &[Change]) -> Result<()> {
@@ -1391,6 +1455,17 @@ impl Ddl<'_, '_> {
                 self.cat.put_view(nv);
             }
         }
+        // Views' column defaults.
+        for v in before.views.values().filter(|v| !v.defaults.is_empty()) {
+            if let Some(defaults) = self.rewrite_defaults(before, changes, &v.defaults, v.columns.iter().map(|c| &c.1), &hit)
+                && let Some(cur) = self.cat.views.get(&v.oid).cloned()
+                && cur.defaults == v.defaults
+            {
+                let mut nv = (*cur).clone();
+                nv.defaults = defaults;
+                self.cat.put_view(nv);
+            }
+        }
         // Tables: defaults, generation expressions, CHECK constraints, partition keys.
         // (A column added or dropped changes only the column lists of FROM items, which these
         // expressions never have: no subqueries in defaults, constraints, keys or WHEN.)
@@ -1433,7 +1508,7 @@ impl Ddl<'_, '_> {
             let mut changed = false;
             for (i, c) in t.columns.iter().enumerate() {
                 if let Some(d) = c.default.as_deref().filter(|d| hit(d))
-                    && let Some(new) = self.rewrite_table_expr(before, changes, t, d, Clause::Default)
+                    && let Some(new) = self.rewrite_assigned(before, changes, t, d, Clause::Default, &c.ty)
                     && nt.columns.get(i).is_some_and(|x| x.default.as_deref() == Some(d))
                 {
                     nt.columns[i].default = Some(new);
@@ -1441,7 +1516,7 @@ impl Ddl<'_, '_> {
                 }
                 if let Some(g) = c.generated.as_deref().filter(|g| hit(g))
                     && let Some(new) =
-                        self.rewrite_table_expr(before, changes, t, g, Clause::Generated)
+                        self.rewrite_assigned(before, changes, t, g, Clause::Generated, &c.ty)
                     && nt.columns.get(i).is_some_and(|x| x.generated.as_deref() == Some(g))
                 {
                     nt.columns[i].generated = Some(new);
@@ -1598,8 +1673,17 @@ impl Ddl<'_, '_> {
                 self.cat.triggers.insert(nt.oid, Arc::new(nt));
             }
         }
-        // Domain CHECKs.
+        // Domains' defaults and CHECKs.
         for d in before.domains.values() {
+            if let Some(mut default) =
+                self.rewrite_defaults(before, changes, std::slice::from_ref(&d.default), std::iter::once(&d.base), &hit)
+                && let Some(cur) = self.cat.domains.get(&d.oid).cloned()
+                && cur.default == d.default
+            {
+                let mut nd = (*cur).clone();
+                nd.default = default.pop().flatten();
+                self.cat.domains.insert(nd.oid, Arc::new(nd));
+            }
             let mut checks = d.checks.clone();
             let mut changed = false;
             for (_, sql) in &mut checks {
@@ -1675,8 +1759,16 @@ impl Ddl<'_, '_> {
                 self.cat.rules.insert(nr.oid, Arc::new(nr));
             }
         }
-        // SQL-standard function bodies, statement by statement.
+        // Functions' argument defaults, and SQL-standard bodies, statement by statement.
         for f in before.functions.values() {
+            if let Some(defaults) = self.rewrite_defaults(before, changes, &f.defaults, f.args.iter().map(|a| &a.1), &hit)
+                && let Some(cur) = self.cat.functions.get(&f.oid).cloned()
+                && cur.defaults == f.defaults
+            {
+                let mut nf = (*cur).clone();
+                nf.defaults = defaults;
+                self.cat.functions.insert(nf.oid, Arc::new(nf));
+            }
             if f.sql_body.is_none() || !hit(&f.body) {
                 continue;
             }
@@ -1717,6 +1809,7 @@ impl Ddl<'_, '_> {
                     before,
                     after: &self.cat,
                     search_path: self.search_path(),
+                    fmt: self.ctx.fmt(),
                 };
                 let off = start + lead;
                 let mine = t.edits(changes);

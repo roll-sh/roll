@@ -454,6 +454,9 @@ pub fn row_hash(key: &[Value], types: &[DataType]) -> u64 {
             }
             continue;
         }
+        // (A renamed enum label, as it was hashed when rows were first routed by it.)
+        let renamed = key_coll(i).and_then(|c| crate::types::collation::labels::hashed(&c, v));
+        let v = renamed.as_ref().unwrap_or(v);
         let coll = key_coll(i);
         if !coll.as_ref().is_some_and(|c| c.legacy_hash) && rehashed(ty, coll.as_ref().is_some_and(|c| !c.deterministic)) {
             if let Some(x) = deep_hash(v, ty, coll.as_deref()) {

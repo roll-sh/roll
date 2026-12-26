@@ -76,6 +76,8 @@ pub struct RefLog {
     pub types: Vec<(i32, u32)>,
     /// reg* literals: (A_Const location, the catalog it names (pg_depend class), oid).
     pub literals: Vec<(i32, u32, u32)>,
+    /// Literals whose type is, or holds, an enum: (A_Const location, the type, the value).
+    pub labels: Vec<(i32, crate::types::DataType, crate::types::Value)>,
     /// User operators written without a schema: (A_Expr location, operator oid).
     pub opers: Vec<(i32, u32)>,
     /// User collations of COLLATE clauses: (CollateClause location, collation oid).

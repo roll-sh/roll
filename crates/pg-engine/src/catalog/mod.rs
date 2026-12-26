@@ -1253,6 +1253,11 @@ pub struct EnumType {
     /// value is added to the type: `initial_keys` of as many labels.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub keys: Vec<Vec<u8>>,
+    /// The labels rows were routed among hash partitions by, for each label: its own, or the one
+    /// it had before a RENAME VALUE (18.6 hashes the label's oid, which a rename doesn't change).
+    /// Empty: the labels.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hashed: Vec<String>,
     /// Its comparison, made when first asked for (`EnumType::order`).
     #[serde(skip)]
     pub order: crate::types::collation::labels::Order,
@@ -1264,7 +1269,8 @@ impl EnumType {
         self.order.get(|| {
             let keys = self.order_keys();
             Arc::new(crate::types::collation::Collation::enumeration(
-                crate::types::collation::labels::Labels::new(self.oid, self.labels.iter().cloned().zip(keys)),
+                crate::types::collation::labels::Labels::new(self.oid, self.labels.iter().cloned().zip(keys))
+                    .hashed_as(self.labels.iter().zip(&self.hashed).filter(|(l, h)| l != h).map(|(l, h)| (l.clone(), h.clone())).collect()),
             ))
         })
     }
@@ -1307,6 +1313,15 @@ impl EnumType {
         }
     }
 
+    /// ALTER TYPE RENAME VALUE of label `i`.
+    pub fn rename_label(&mut self, i: usize, new: String) {
+        if self.hashed.is_empty() {
+            self.hashed = self.labels.clone();
+        }
+        self.labels[i] = new;
+        self.order = Default::default();
+    }
+
     /// ALTER TYPE ADD VALUE `label` at position `at`, its oid and sort order chosen as Postgres
     /// does: an even oid when that sorts right among the even ones (comparisons then go by
     /// oid), an odd one otherwise; the sort order halfway between the neighbours.
@@ -1344,6 +1359,9 @@ impl EnumType {
                 break o;
             }
         };
+        if !self.hashed.is_empty() {
+            self.hashed.insert(at, label.clone());
+        }
         self.labels.insert(at, label);
         self.label_oids.insert(at, oid);
         self.sort.insert(at, order);
