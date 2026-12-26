@@ -341,6 +341,44 @@ search's console code. Its one user imports it directly now: Home 425 → 418 Ki
 480, Postgres 383 → 376. What's left on Home is React and the router (about 160 KiB), the shell,
 the agents' header pieces counted above, and the products' clients that Home's resource list joins.
 
+Tried 2026-12-26 and dropped: **splitting Home further**. The settings' API clients, the demo and small
+things in big modules moved out of Home's way (`home` 901 → 839 KiB), and `chunks.ts` grouped files for
+Home with all it opens. A visit then fetched 362 KiB compressed for 438. But what Home doesn't share
+with a project any more, opening a project has to fetch. In Chromium, medians of seven rounds over
+HTTP/2, a project pressed as soon as it shows, also with the project page's code asked for the moment
+Home has drawn its projects:
+
+| | main | split | split, project's code early |
+| --- | --- | --- | --- |
+| 10 Mbit/s, 60 ms: Home's first project | 904 ms | 856 ms | 866 ms |
+| then the project opens | 278 ms | 358 ms | 294 ms |
+| 1.6 Mbit/s, 150 ms, a processor 4 times slower: Home's first project | 3911 ms | 3579 ms | 3610 ms |
+| then the project opens | 1183 ms | 1539 ms | 1517 ms |
+
+The first page got sooner by what the next one lost, and a project is opened far more often than Home
+is loaded anew. Once Home had been open a while, the early version was the quickest on the slow line:
+579 ms for main's 837 after one second, 624 ms for 1787 after four, while the agents' code was coming.
+
+What stayed is the early part without the split: Home as it was, and the project page's code asked for
+once Home's projects and their spend are there (`lib/early.ts`, `ProjectsPanel`). Medians in Chromium over
+HTTP/2 on the slow line, from the press to the open project:
+
+| pressed after Home's first project | before | early |
+| --- | --- | --- |
+| at once | 1231 ms | 1214 ms |
+| 1 s | 711 ms | 471 ms |
+| 2 s | 3408 ms | 614 ms |
+| 4 s | 1634 ms | 462 ms |
+
+On 10 Mbit/s a press takes about as long as before. Home's own times stayed within chance (56 pairs of loads), and a visit
+fetches 47 KiB more as sent (1216 before). Started a moment sooner, while the spend was still being read,
+it made that 34 ms later. For somebody who saves data (`savesData`) none of a later page's code is fetched early.
+
+Two things to know before trying again:
+- `home` alone misleads. The first version took 62 KiB off it by moving code into what Home loads a
+  moment later, and a visit fetched 8 KiB more. `home-opened` in `weight-budget.json` counts both.
+- The budgets are KiB of minified files. What a visit fetches is about a third of that.
+
 ## On a phone
 
 - **A project's canvas is one column of cards** below 640 px, in reading order (by row, then
@@ -3256,6 +3294,17 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   Saved replies menu beside the picture button (read when it opens) that puts one in the box
   (after what's written), saves what's written as a new one under a title, and deletes one. At
   most 100 a person; they go with the person.
+
+## A diff on paper
+
+A commit's or a pull request's page printed, or saved as a PDF:
+
+- Long lines wrap. They were cut at the paper's edge without a word, in every unified diff.
+- The menu, the diff's buttons and a docked bot's panel stay off the paper.
+- Only what the page has drawn is printed. A file that's folded or not drawn says "Its 1,204 changed
+  lines aren't printed.", and lines left out of a long file say so once, where they are. Before, each
+  left an empty frame as tall as its lines: a commit of 153 files was 240 pages, 132 of them blank,
+  and is 16.
 
 ## Next
 

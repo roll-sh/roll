@@ -6,6 +6,7 @@ import { agentsSurface, hideAgents, isNewAgentKey, showAgents } from "@/lib/agen
 import { useAgentNotifications } from "@/lib/agents-notify";
 import type { AgentsServices } from "@/lib/agents-services";
 import { desktop, useDesktop } from "@/lib/desktop";
+import { loadThen } from "@/lib/early";
 import { useOwnerSettings } from "@/lib/owner-settings";
 import { useAgentsSnapshot, useHold, useMarkDriver } from "./use-agents";
 import { useAgentsConnection, useDemoParam } from "./use-connection";
@@ -25,9 +26,10 @@ export function AgentsControl({ pill = true }: { pill?: boolean } = {}) {
 
   // The canvas's code, a few seconds after the page loaded and once the browser is idle: opening
   // the agents stays instant, and the page's own first load (its code and data) never shares the
-  // network with it. Idle alone came while the page still waited for its data.
+  // network with it. Idle alone came while the page still waited for its data. On Home a project's
+  // page goes before it.
   useEffect(() => {
-    const warm = () => void loadSurface().catch(() => {});
+    const warm = () => loadThen(loadSurface);
     let idle = 0;
     const t = setTimeout(() => {
       if ("requestIdleCallback" in window) idle = window.requestIdleCallback(warm, { timeout: 4000 });

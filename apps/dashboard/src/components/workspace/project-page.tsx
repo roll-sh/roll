@@ -2,7 +2,8 @@ import { useTitle } from "@/lib/use-title";
 import { useLocation, useNavigate, useRouter } from "@tanstack/react-router";
 import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import type { Finding, Overview } from "@/lib/secrets-api";
-import { useKnown } from "@/lib/known";
+import { setKnown, useKnown } from "@/lib/known";
+import type { Upstream } from "@/lib/mcp-gateway-api";
 import { ApiError } from "@/lib/roll-api";
 import type { Search } from "@/lib/search";
 import { RESOURCE_KINDS, workspaceApi, type ResourceKind, type RoleRules, type WorkspaceProject } from "@/lib/workspace-api";
@@ -87,6 +88,8 @@ const counting = () => import("../resource/secrets/syncs").then((m) => m.toDoNow
 const SECRETS = "secrets";
 
 type Spot = { x: number; y: number };
+/** The page of a server that was just made looks for it in this list, which may have been read just before. */
+const madeServer = (u: Upstream) => setKnown<Upstream[]>("/v1/mcp/upstreams", (all) => [...all.filter((x) => x.id !== u.id), u], true);
 const kindOf = (key: string) => key.split(":")[0] as CardKind;
 /** What to press in a card's foot. */
 const toPress = (says: string, go: () => void) => ({
@@ -626,6 +629,7 @@ function Project({ ws, project, address, tab, children }: { ws: WorkspaceState; 
     app: landed,
     repo: (r) => reveal(`repo:${r.full_name}`),
     server: (u, at) => {
+      madeServer(u);
       if (outside("mcp_upstream", u.id, u, at)) return;
       const view = mcpUpstream(u);
       const key = resourceKey(view);
@@ -1025,6 +1029,7 @@ function Project({ ws, project, address, tab, children }: { ws: WorkspaceState; 
               show(resourceKey({ kind: "repo", ref: r.full_name }));
             }}
             onMcp={async (u, at) => {
+              madeServer(u);
               // rolld put its card on the canvas; move it to the free spot, then on to its review:
               // nothing is offered to agents before one.
               const view = mcpUpstream(u);

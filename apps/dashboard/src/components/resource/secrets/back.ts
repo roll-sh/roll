@@ -49,3 +49,6 @@ export const backSays = ({ older, back, gone }: Omit<Changes, "linked">) =>
 
 /** Why somebody who may only write can't: deleting and linking are an admin's. Nothing when they can. */
 export const backTakes = ({ gone, linked }: Pick<Changes, "gone" | "linked">) => listed([gone.length && `deletes ${some(gone)}`, linked.length && `links ${some(linked)} again`].filter((x) => typeof x === "string"));
+
+/** It added something everybody has: taking it back deletes that, which is a right of its own. */
+export const adds = (items: readonly { type: string; what: readonly string[] }[]) => items.some((i) => i.type === "shared" && i.what.includes("added"));

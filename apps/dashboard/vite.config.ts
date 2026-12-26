@@ -3,7 +3,7 @@ import { tanstackStart } from "@tanstack/react-start/plugin/vite";
 import viteReact from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
 import { cardCode } from "./card-code.ts";
-import { chunkNames, styleOrder } from "./chunks.ts";
+import { chunkNames, homeFiles, styleOrder } from "./chunks.ts";
 
 /**
  * Hostnames allowed to load the dev server besides localhost (`ROLL_DEV_ORIGINS`, comma separated,
@@ -31,6 +31,7 @@ export default defineConfig({
   plugins: [
     cardCode(),
     styleOrder(),
+    homeFiles(),
     tanstackStart({
       // Git smart HTTP (`roll.sh/owner/repo.git/…`) is proxied to rolld by server routes under
       // src/routes/$owner/$repo/ — see lib/git-proxy.ts for why it isn't a rewrite.

@@ -1350,6 +1350,13 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   `apps.localhost` on the apps listener (`ROLL_APPS_LISTEN`, `127.0.0.1:7080`), and each service
   can also get a port of its own (`ROLL_APPS_PORTS=58100-58199`) so it opens on a machine without
   wildcard DNS (a Tailscale name).
+- **Your app's own cookies**: at any roll.site address (an app's, a preview's), start the name of
+  a session's cookie with `__Host-`, so that browsers keep it for that address alone. Such a cookie
+  needs `Secure` and `Path=/`, and has no `Domain`:
+
+  ```
+  Set-Cookie: __Host-session=<value>; Path=/; Secure; HttpOnly; SameSite=Lax
+  ```
 - **Notifications** (`…/projects/{project}/notifications`; the project's Settings → Notifications): a project's
   failed deploys and crash loops, and whatever waits on a person (`rollout.waiting`: a manual
   rollout's step passed; `deploy.ready`: a deployment built beside the live one, under a hold or

@@ -4,6 +4,7 @@ import { skipped } from "@/lib/bundle";
 import type { GithubRepo, Repo } from "@/lib/code-api";
 import type { Logo } from "@/lib/logos";
 import { KNOWN_SERVERS, type KnownServer } from "@/lib/mcp-catalogue";
+import { mcpLogo } from "@/lib/mcp-logo";
 import type { RepoPick } from "@/lib/project-repos";
 import { TEMPLATES, type Template } from "@/lib/templates";
 import { ago } from "@/lib/time";
@@ -153,20 +154,25 @@ export const ownCode: readonly Item[] = [
 /** What stands under the kinds as well, for whoever types it. */
 const aFile: Item = { id: "own:file", kind: "service", icon: "file", title: "Compose or .env file", sub: "From this computer", words: "env dotenv docker docker-compose yml yaml", act: "Choose", does: { type: "choose" } };
 const starter: Item = { id: "starter", kind: "repo", title: "A new app from a starter", sub: "Makes its repository too", words: "starter template new hono express fastapi", act: "Choose", does: { type: "sheet", sheet: "starter" } };
-const serverItem = (s: KnownServer): Item => ({ id: "server:" + s.id, kind: "mcp_upstream", logo: s.id === "github" ? "github" : undefined, title: s.name, sub: s.about, words: "mcp server", act: s.client === "auto" ? "Add" : "Set up", does: { type: "server", server: s } });
+const serverItem = (s: KnownServer): Item => ({ id: "server:" + s.id, kind: "mcp_upstream", logo: mcpLogo(s.url), title: s.name, sub: s.about, words: "mcp server", act: s.client === "auto" ? "Add" : "Set up", does: { type: "server", server: s } });
+
+/** Any other: its form asks for the address, and for a key or a sign-in where it wants one. */
+const ownServer: Item = { id: "server:own", kind: "mcp_upstream", title: "Another MCP server", sub: "Your own, or any other by its address", act: "Set up", does: { type: "server" } };
 
 /** Which MCP server: one roll knows, or any by its address. */
 export function servers(typed: string): Item[] {
   const words = typed.trim().toLowerCase();
   const url = serverUrl(typed);
   const there = KNOWN_SERVERS.filter((s) => (url ? new URL(s.url).host === new URL(url).host : (s.name + " " + s.about).toLowerCase().includes(words))).map(serverItem);
-  return there.length || !url ? there : [{ id: "server:" + url, kind: "mcp_upstream", title: url.replace(/^https:\/\//, ""), sub: "MCP server", act: "Set up", does: { type: "server", url } }];
+  if (!url) return [...there, ownServer];
+  return there.length ? there : [{ id: "server:" + url, kind: "mcp_upstream", logo: mcpLogo(url), title: url.replace(/^https:\/\//, ""), sub: "MCP server", act: "Set up", does: { type: "server", url } }];
 }
 /** The name one goes by where its address is all there is: `mcp.acme.com` is acme. */
 export const serverName = (url: string) => slug(new URL(url).hostname.split(".").find((w) => !/^(mcp|www|api)$/.test(w)) ?? "server");
 function serverUrl(typed: string) {
-  const m = /^(?:https:\/\/)?((?:[\w-]+\.)+[a-z]{2,}(?:\/[\w./-]*)?)$/i.exec(clean(typed));
-  return m ? "https://" + m[1] : null;
+  const m = /^(?:https:\/\/)?((?:[\w-]+\.)+[a-z]{2,}(?::\d{1,5})?(?:\/[\w.~%@/-]*)?)$/i.exec(clean(typed));
+  // No port is above 65535.
+  return m && URL.canParse("https://" + m[1]) ? "https://" + m[1] : null;
 }
 
 /** A name and a password in a link are nobody's to see. */
@@ -224,7 +230,7 @@ export function sayable(typed: string, strict = false): Item | null {
   }
   if (!text || /\s/.test(text)) return null;
   // `https://mcp.acme.com`, `https://acme.com/mcp`: a server that says what it is.
-  if (/^(https:\/\/)?(mcp\.[\w-]+\.|(?:[\w-]+\.)+[a-z]{2,}\/(?:.*\/)?(mcp|sse)\/?$)/i.test(text)) return servers(text)[0] ?? null;
+  if (/^(https:\/\/)?(mcp\.[\w-]+\.|(?:[\w-]+\.)+[a-z]{2,}\/(?:.*\/)?(mcp|sse)\/?$)/i.test(text)) return serverUrl(text) ? servers(text)[0] : null;
   if (/^https?:/i.test(text) || ownerName.test(text) || ours.test(text)) return null;
   return image.test(text) && (strict ? text.includes("/") || version.test(text) : /[/:]/.test(text)) ? imageItem(text) : null;
 }

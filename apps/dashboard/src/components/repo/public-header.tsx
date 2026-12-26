@@ -53,7 +53,7 @@ export function PublicShell({ crumb, search, tabs, flush = false, feed = true, r
       <a href="#main" className="sr-only rounded-md bg-panel px-3 py-1.5 text-[13px] text-fg focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50">
         Skip to content
       </a>
-      <header className="sticky top-0 z-40 border-b border-line bg-bg/80 backdrop-blur-xl">
+      <header className="sticky top-0 z-40 border-b border-line bg-bg/80 backdrop-blur-xl print:static">
         <div data-titlebar="page" className={`${PAGE} flex h-14 items-center gap-2.5`}>
           <Link href="/" aria-label="roll home" className="inline-flex items-center justify-center min-h-6 min-w-6 -ml-1 shrink-0 rounded-md p-1 outline-none focus-visible:ring-2 focus-visible:ring-accent/70">
             {/* With crumbs beside it on a phone, and on a repository's pages at any width (`roll` would
@@ -76,7 +76,7 @@ export function PublicShell({ crumb, search, tabs, flush = false, feed = true, r
               </nav>
             </>
           )}
-          <div className="ml-auto flex shrink-0 items-center gap-1.5">
+          <div className="ml-auto flex shrink-0 items-center gap-1.5 print:hidden">
             {feed && (
               <Link href="/feed" className="mr-1 flex h-8 items-center rounded-lg px-2.5 text-[13px] text-muted outline-none transition-colors duration-150 hover:text-fg focus-visible:text-fg max-md:hidden">
                 Feed
@@ -86,14 +86,14 @@ export function PublicShell({ crumb, search, tabs, flush = false, feed = true, r
             <HeaderAccount />
           </div>
         </div>
-        {tabs && <div className={`${PAGE} @container/bar flex h-11 items-end gap-4`}>{tabs}</div>}
+        {tabs && <div className={`${PAGE} @container/bar flex h-11 items-end gap-4 print:hidden`}>{tabs}</div>}
         <NavProgress />
       </header>
       <div id="main" tabIndex={-1} className="flex min-w-0 flex-1 flex-col outline-none" style={{ "--public-top": tabs ? WITH_TABS : BAR } as CSSProperties}>
         {children}
       </div>
       {!flush && (
-        <footer className="mt-24 border-t border-line">
+        <footer className="mt-24 border-t border-line print:hidden">
           <div className={`${PAGE} flex h-14 items-center gap-2 text-[12px] text-subtle`}>
             <HorizonMark size={14} interactive={false} />
             <span>keep the code rolling</span>

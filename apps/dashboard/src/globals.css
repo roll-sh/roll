@@ -511,9 +511,36 @@ html,
 body {
   overscroll-behavior: none;
 }
+/* WebKit on Linux (GNOME's browser) wouldn't scroll the page with the wheel at all. */
+@supports (-webkit-nbsp-mode: space) and (not (font: -apple-system-body)) {
+  html {
+    overscroll-behavior-y: auto;
+  }
+}
 
 ::selection {
   background: color-mix(in srgb, var(--accent) 35%, transparent);
+}
+
+/* A diff on paper (components/code/diff.tsx): a file or lines that aren't drawn say so, instead of
+   leaving their room empty. */
+@media print {
+  div[data-unprinted] {
+    break-inside: avoid;
+  }
+  [data-unprinted]::after {
+    content: attr(data-unprinted);
+    display: block;
+    padding: 0.5rem 1rem;
+    font: 12px/1.25rem var(--font-sans);
+    color: var(--subtle);
+  }
+  [data-spacer] > tr {
+    height: auto !important;
+  }
+  [data-spacer] + [data-spacer] {
+    display: none;
+  }
 }
 
 /* Find in a diff (components/code/diff-find.tsx): every match, and the one it's on. */

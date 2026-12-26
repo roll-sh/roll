@@ -147,7 +147,7 @@ function GapButtons({ gap, onGap, path }: { gap: Gap; onGap: (gap: Gap, step: Ga
   const label = (s: GapStep) =>
     s === "all" ? `Show ${gap.hidden} hidden line${gap.hidden === 1 ? "" : "s"}` : `Show ${GAP_STEP} more lines ${s === "down" ? "below the change above" : "above the change below"}`;
   return (
-    <span className="inline-flex items-center gap-0.5 align-middle">
+    <span className="inline-flex items-center gap-0.5 align-middle print:hidden">
       {steps.map((s) => (
         <button
           key={s}
@@ -284,11 +284,11 @@ interface BlockProps {
   tbody: (el: HTMLTableSectionElement | null) => void;
 }
 
-/** A block that isn't near the viewport: one row of its height. */
+/** A block that isn't near the viewport: one row of its height, and on paper a word that it's left out (globals.css). */
 const Spacer = ({ tbody, height }: Pick<BlockProps, "tbody" | "height">) => (
-  <tbody ref={tbody} aria-hidden>
+  <tbody ref={tbody} aria-hidden data-spacer="">
     <tr style={{ height }}>
-      <td colSpan={4} />
+      <td colSpan={4} data-unprinted="The lines here aren't printed." />
     </tr>
   </tbody>
 );
@@ -300,7 +300,7 @@ const UnifiedBlock = memo(function UnifiedBlock({ ctx, start, end, live, seen, h
   if (!live) return <Spacer tbody={tbody} height={height} />;
   const sel = ctx.review?.compose?.selection ?? null;
   return (
-    <tbody ref={tbody} data-live="">
+    <tbody ref={tbody} data-live="" className="print:align-top">
       {slice.map((l, k) => {
         const i = start + k;
         const extras = rowExtras(ctx, placement?.inline.get(i) ?? [], l);
@@ -319,7 +319,7 @@ const UnifiedBlock = memo(function UnifiedBlock({ ctx, start, end, live, seen, h
                 </>
               )}
               <td className={`w-4 select-none pl-2 ${signCls(l.kind)}`}>{sign[l.kind]}</td>
-              <td className="pr-4 pl-1 whitespace-pre" data-l={`${ctx.index}:${i}`}>
+              <td className="pr-4 pl-1 whitespace-pre print:wrap-anywhere print:whitespace-pre-wrap" data-l={`${ctx.index}:${i}`}>
                 <Code l={l} />
               </td>
             </tr>
@@ -350,10 +350,11 @@ function Unified({ ctx, placement, findLine }: { ctx: FileCtx; placement: Placem
   const win = useRowWindow(forced, ROW_PX, "", ctx.whole && n <= FOLD_ROWS);
   const wide = useMemo(() => unifiedWidth(ctx.lines), [ctx.lines]);
   return (
-    <div ref={win.frame} className="overflow-x-auto focus-visible:outline-1 focus-visible:outline-accent/60" data-diff-frame tabIndex={0} role="region" aria-label={`Changes to ${ctx.file.path}`}>
+    <div ref={win.frame} className="overflow-x-auto focus-visible:outline-1 focus-visible:outline-accent/60 print:overflow-visible" data-diff-frame tabIndex={0} role="region" aria-label={`Changes to ${ctx.file.path}`}>
       {/* As wide as its widest line and numbers from the start: rows render as they near the
-          screen, and a long line or a 5-digit number mounting widened the table under the reader. */}
-      <table className="w-full border-collapse font-mono text-[12px] leading-5" style={{ minWidth: wide.table }}>
+          screen, and a long line or a 5-digit number mounting widened the table under the reader. On
+          paper nobody can scroll to a long line's end: it wraps. */}
+      <table className="w-full border-collapse font-mono text-[12px] leading-5 print:min-w-0!" style={{ minWidth: wide.table }}>
         <colgroup>
           <col style={{ width: wide.num }} />
           <col style={{ width: wide.num }} />
@@ -435,7 +436,7 @@ const SplitBlock = memo(function SplitBlock({
     );
   };
   return (
-    <tbody ref={tbody} data-live="">
+    <tbody ref={tbody} data-live="" className="print:align-top">
       {rows.slice(start, end).map(([a, b], k) => {
         const i = start + k;
         const here = placement.inline.get(i) ?? [];
@@ -493,7 +494,7 @@ function Split({ ctx, threads, findLine }: { ctx: FileCtx; threads: Thread[]; fi
   const n = rows.length;
   const win = useRowWindow(forced, ROW_PX, "", ctx.whole && n <= FOLD_ROWS);
   return (
-    <div ref={win.frame} className="overflow-x-auto focus-visible:outline-1 focus-visible:outline-accent/60" data-diff-frame tabIndex={0} role="region" aria-label={`Changes to ${ctx.file.path}`}>
+    <div ref={win.frame} className="overflow-x-auto focus-visible:outline-1 focus-visible:outline-accent/60 print:overflow-visible" data-diff-frame tabIndex={0} role="region" aria-label={`Changes to ${ctx.file.path}`}>
       <table className="w-full table-fixed border-collapse font-mono text-[12px] leading-5">
         <colgroup>
           <col className="w-10" />
@@ -811,15 +812,17 @@ export function FileDiffView({
   const composingFile = !!compose?.selection && compose.selection.path === file.path && compose.selection.end === 0;
   const fileDrafts = compose ? compose.pending.comments.filter((c) => c.line === 0 && !c.outdated && (c.path === file.path || c.path === file.old_path)) : [];
   const outdated = placement?.outdated ?? [];
+  const changed = file.additions + file.deletions;
+  const unprinted = changed && (!open || held != null) ? `Its ${changed === 1 ? "changed line isn't" : `${changed.toLocaleString("en-US")} changed lines aren't`} printed.` : undefined;
 
   return (
     // `overflow-clip`, not hidden: the corners stay rounded and the header can stick (hidden would
     // make the file its own scroller).
-    <div ref={box} id={`diff-${file.path}`} className="min-w-0 scroll-mt-32 overflow-clip rounded-lg border border-line">
+    <div ref={box} id={`diff-${file.path}`} data-unprinted={unprinted} className="min-w-0 scroll-mt-32 overflow-clip rounded-lg border border-line">
       {/* The file's name stays in view while its lines scroll (GitHub's), under the page's header
           (`--diff-top` where the diff has a scroller of its own). Square: stuck mid-file, rounded
           corners would show the lines through them; the file's box rounds it at rest. */}
-      <div ref={head} className="sticky top-[var(--diff-top,var(--public-top,2.75rem))] z-10 flex items-center border-b border-line bg-panel-2">
+      <div ref={head} className="sticky top-[var(--diff-top,var(--public-top,2.75rem))] z-10 flex items-center border-b border-line bg-panel-2 print:static">
         <button
           type="button"
           onClick={() => setOpen((o) => !o)}
@@ -833,7 +836,7 @@ export function FileDiffView({
           >
             {kind}
           </span>
-          <span className="min-w-0 flex-1 truncate font-mono text-[12px]">
+          <span className="min-w-0 flex-1 truncate font-mono text-[12px] print:wrap-anywhere print:whitespace-normal">
             {file.old_path && file.old_path !== file.path && <span className="text-subtle">{file.old_path} → </span>}
             {file.path}
           </span>
@@ -860,14 +863,14 @@ export function FileDiffView({
             }}
             aria-label={`Comment on ${file.path}`}
             title="Comment on this file"
-            className="grid size-6 shrink-0 place-items-center rounded text-subtle transition hover:bg-fg/[0.06] hover:text-fg"
+            className="grid size-6 shrink-0 place-items-center rounded text-subtle transition hover:bg-fg/[0.06] hover:text-fg print:hidden"
           >
             <MessageSquarePlus className="size-3.5" strokeWidth={1.5} />
           </button>
         )}
         {drawn && <FileActions file={file} at={at} whole={expandable ? { shown: expansion?.reveal === "all", busy: expanding, unread, toggle: toggleAll } : undefined} />}
         {drawn && onViewed && (
-          <label className="mr-3 flex shrink-0 cursor-pointer items-center gap-1.5 text-[11.5px] text-muted hover:text-fg">
+          <label className="mr-3 flex shrink-0 cursor-pointer items-center gap-1.5 text-[11.5px] text-muted hover:text-fg print:hidden">
             {viewed === "changed" && <span className="text-accent">changed since you viewed</span>}
             <input type="checkbox" checked={viewed === "viewed"} onChange={(e) => onViewed(e.target.checked)} className="accent-[var(--accent)]" aria-label={`Viewed ${file.path}`} />
             Viewed
@@ -883,7 +886,7 @@ export function FileDiffView({
           {compose && composingFile && compose.renderComposer({ ...compose.selection!, path: fileSide === "old" ? (file.old_path ?? file.path) : file.path }, null)}
         </div>
       )}
-      {held != null && <div style={{ height: held }}>{drawn && <Waiting rest={rest} />}</div>}
+      {held != null && <div className="print:hidden" style={{ height: held }}>{drawn && <Waiting rest={rest} />}</div>}
       {open &&
         !waiting &&
         (file.binary ? (
@@ -935,7 +938,7 @@ function FileActions({ file, at, whole }: { file: FileDiff; at?: DiffAt; whole?:
   const { copied, copy } = useCopy();
   const btn = "grid size-6 shrink-0 place-items-center rounded-md text-subtle hover:bg-fg/[0.06] hover:text-fg";
   return (
-    <span className="mr-2 flex items-center">
+    <span className="mr-2 flex items-center print:hidden">
       {whole?.unread && (
         <span role="status" className="mr-1 text-[11px] text-danger">
           Couldn't read the file
@@ -1427,7 +1430,7 @@ export function DiffViewer({
             </span>
           )}
         </p>
-        <div className="ml-auto flex items-center gap-2">
+        <div className="ml-auto flex items-center gap-2 print:hidden">
           {files.length > 2 && (
             <button
               type="button"
@@ -1497,9 +1500,9 @@ export function DiffViewer({
           })}
         </ul>
       )}
-      <div className={withTree ? "lg:grid lg:grid-cols-[15rem_minmax(0,1fr)] lg:gap-3" : ""}>
+      <div className={withTree ? "lg:grid lg:grid-cols-[15rem_minmax(0,1fr)] lg:gap-3 print:block" : ""}>
         {withTree && (
-          <div className="hidden lg:block">
+          <div className="hidden lg:block print:hidden">
             <div className="sticky top-[calc(var(--diff-top,var(--public-top,2.75rem))+0.5rem)] flex max-h-[calc(100vh-var(--diff-top,var(--public-top,2.75rem))-1.5rem)] flex-col">
               <DiffTree files={files} viewed={viewedScope ? (f) => viewedState(viewed, f) : undefined} threads={openThreads} onJump={jump} />
             </div>

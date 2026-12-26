@@ -8,6 +8,7 @@
 import { openHref } from "@/components/resource/address";
 import { appLogo } from "./app-logo";
 import type { Logo } from "./logos";
+import { mcpLogo } from "./mcp-logo";
 import type { Look } from "./look";
 import { holdsPassword } from "./new-password";
 import { resourceKey } from "./resource-key";
@@ -433,6 +434,7 @@ export function mcpUpstream(u: Upstream): ResourceView {
     name: u.name,
     project: u.project ?? undefined,
     sub: u.origin.replace(/^https?:\/\//, ""),
+    logo: mcpLogo(u.origin),
     state: { good: "online", quiet: "idle", bad: "failed" }[is.tone] as ResourceState,
     stateLabel: is.says,
     meta: `${u.tools.length} ${u.tools.length === 1 ? "tool" : "tools"}`,

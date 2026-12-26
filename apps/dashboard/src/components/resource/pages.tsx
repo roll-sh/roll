@@ -230,7 +230,11 @@ export function ResourcePages({ address, project, cards, services, remove, add }
   }, [shown.id, shown.closing]);
   // A page that came with the address stands before the canvas does.
   const [canvas, setCanvas] = useState<HTMLElement | null>(null);
-  useLayoutEffect(() => setCanvas(canvasOf()));
+  useLayoutEffect(() => {
+    const now = canvasOf();
+    // Set again as it is, it can draw the page anew without an end.
+    if (now !== canvas) setCanvas(now);
+  });
   useLayoutEffect(() => {
     if (!canvas || !shown.id || shown.closing) return;
     canvas.dataset.covered = "";

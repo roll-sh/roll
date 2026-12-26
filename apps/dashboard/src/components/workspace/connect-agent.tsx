@@ -1,14 +1,16 @@
 import { Suspense, useEffect, useState } from "react";
+import { savesData } from "@/lib/early";
 import { ClaudeLogo, CursorLogo, OpenAILogo } from "../agents/provider-marks";
 import { AgentsLayer } from "../agents/ui/layer";
 import { onDemand } from "../on-demand";
 
 /**
  * "Connect an agent", in Home's and Connections' top bar. Its popup (connect-agent-popover.tsx) brings Base UI's
- * popover and the floating layer under it, most of what Home loaded for it: until that's here
- * (once the page is idle, or the button is hovered, focused or pressed) this is the same button,
- * and a press opens the popup as soon as it arrives. `prominent`: nothing is connected yet, so
- * this is the bar's first button. `footer`: the way to Connections, for anywhere but there.
+ * popover and the floating layer under it, most of what Home loaded for it: until the page is idle
+ * or it's pressed this is the same button, and a press opens the popup as soon as it arrives. A
+ * hover or focus only fetches it: a button that's exchanged under a finger loses the press.
+ * `prominent`: nothing is connected yet, so this is the bar's first button. `footer`: the way to
+ * Connections, for anywhere but there.
  */
 const Popup = onDemand(() => import("./connect-agent-popover").then((m) => m.ConnectAgentPopover));
 
@@ -32,6 +34,7 @@ export function ConnectAgent({ prominent, footer = true }: { prominent: boolean;
   const [focused, setFocused] = useState(false);
   // As `useWarm` does: a few seconds after the page is up, once the browser is idle.
   useEffect(() => {
+    if (savesData()) return;
     let idle = 0;
     const t = setTimeout(() => {
       if ("requestIdleCallback" in window) idle = window.requestIdleCallback(() => setWanted(true), { timeout: 4000 });
@@ -48,8 +51,8 @@ export function ConnectAgent({ prominent, footer = true }: { prominent: boolean;
         type="button"
         aria-label="Connect an agent"
         aria-haspopup="dialog"
-        onPointerEnter={() => (Popup.warm(), setWanted(true))}
-        onFocus={() => (setFocused(true), setWanted(true))}
+        onPointerEnter={Popup.warm}
+        onFocus={() => (setFocused(true), Popup.warm())}
         onBlur={() => setFocused(false)}
         onClick={() => (setOpenAtOnce(true), setWanted(true))}
         className={triggerClass(prominent)}
