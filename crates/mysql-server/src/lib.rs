@@ -20,11 +20,13 @@ mod conn;
 pub mod engine;
 mod io;
 mod login;
+mod logins;
 mod mysql;
 mod node;
 mod peers;
 mod results;
 mod resume;
+mod scratch;
 
 pub use conn::End;
 pub use engine::{Database, Engine, Field, Prepared, Session, Settings, SqlError, Start};

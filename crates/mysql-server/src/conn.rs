@@ -4,7 +4,7 @@ use crate::engine::{Database, Engine, Interrupt, Session, Settings, SqlError, St
 use crate::io::{Broken, Input, Io, Wire};
 use crate::login::{CHARSET, denied, protocol};
 use crate::node::{Lease, Node, OpenError};
-use crate::peers::{Asleep, Connections, Entry, Why};
+use crate::peers::{Asleep, Connections, Entry, Share, Why};
 use crate::results::{Results, Stash};
 use crate::resume::{Resume, Rest};
 use bytes::Bytes;
@@ -32,8 +32,10 @@ pub enum End {
     Elsewhere { node: String, io: Io, resume: Box<Resume> },
 }
 
-/// How long a client may pause in the middle of a packet.
-const PATIENCE: Duration = Duration::from_secs(30);
+/// How long a client may take to send one command, from its first byte to its last.
+const PATIENCE: Duration = Duration::from_secs(120);
+/// A session that couldn't sleep, its transaction being open, is asked again after this long.
+const AGAIN: Duration = Duration::from_secs(1);
 /// Prepared statements the connections of one database may hold on a node (MySQL's
 /// `max_prepared_stmt_count`).
 const MAX_STATEMENTS: usize = 16_382;
@@ -54,10 +56,16 @@ struct Conn<E: Engine> {
     wire: Wire,
     settings: Settings,
     statements: HashMap<u32, Statement>,
+    /// Parameters sent ahead of their execute, by statement.
+    long: HashMap<u32, Long>,
     /// Statements closed while the session slept.
     forgotten: Vec<u32>,
     /// Read on another node, to be run here first.
     first: Bytes,
+    /// Of the password it logged in with.
+    stamp: [u8; 16],
+    /// When it last did something: not when it asked whether it is still there.
+    used: Instant,
 }
 
 enum Life<E: Engine> {
@@ -73,18 +81,32 @@ enum Life<E: Engine> {
 struct Statement {
     params: u16,
     types: Vec<ParamType>,
-    long: Option<Box<Long>>,
     cursor: Option<Box<Stash>>,
+    /// What `types` take.
+    share: Share,
     _place: Place,
 }
 
+impl Statement {
+    fn new(params: u16, types: Vec<ParamType>, place: Place) -> Statement {
+        let mut s = Statement { params, types, cursor: None, share: Share::new(&place.0), _place: place };
+        // A few bytes each, which came through the limit before.
+        let _ = s.count();
+        s
+    }
+
+    fn count(&mut self) -> bool {
+        self.share.set(self.types.capacity() * size_of::<ParamType>())
+    }
+}
+
 /// Parameters sent ahead of their execute.
-#[derive(Default)]
 struct Long {
     data: BTreeMap<u16, Vec<u8>>,
     bytes: usize,
     /// The next execute fails with this: nothing else is ever answered.
     failed: Option<SqlError>,
+    share: Share,
 }
 
 /// A prepared statement's place in its database's limit.
@@ -141,7 +163,7 @@ impl<E: Engine> Node<E> {
     pub async fn serve(self: &Arc<Self>, io: Io, resume: Resume) -> End {
         let close = CancellationToken::new();
         let mut wire = Wire::new(io, close.clone());
-        let Resume { id, db, user, peer, tls, read_only, max_connections, capabilities, zstd_level, session, command, seq, frames, plain, raw } = resume;
+        let Resume { id, db, user, peer, tls, stamp, read_only, max_connections, capabilities, zstd_level, session, command, seq, frames, plain, raw } = resume;
         wire.output.answer(seq, frames);
         let input = wire.input.get_mut();
         (input.plain, input.raw) = (plain, raw);
@@ -150,6 +172,7 @@ impl<E: Engine> Node<E> {
             Box::pin(wire.farewell()).await;
             return End::Closed;
         };
+        wire.input.get_mut().share = Some(Share::new(&entry.of));
         let mut settings = Settings { wait_timeout: Duration::from_secs(28_800), net_write_timeout: Duration::from_secs(60), max_allowed_packet: 64 << 20, status: status::AUTOCOMMIT };
         let (mut known, mut forgotten) = (HashMap::new(), Vec::new());
         let life = match session {
@@ -158,15 +181,15 @@ impl<E: Engine> Node<E> {
                 (settings, forgotten) = (s, closed);
                 for (id, params, types) in statements {
                     if let Some(place) = Place::take(&entry.of) {
-                        known.insert(id, Statement { params, types, long: None, cursor: None, _place: place });
+                        known.insert(id, Statement::new(params, types, place));
                     }
                 }
-                let asleep = Arc::new(Asleep::new(state, &entry.of));
+                let asleep = Arc::new(Asleep::new(state, types_size(&known), &entry.of));
                 *entry.handle.asleep.lock() = Some((std::time::Instant::now(), asleep.clone()));
                 Life::Asleep(asleep)
             }
         };
-        let mut conn = Box::new(Conn { life, node: self.clone(), entry, db, user, peer, tls, read_only, max_connections, capabilities, zstd_level, wire, settings, statements: known, forgotten, first: command });
+        let mut conn = Box::new(Conn { life, node: self.clone(), entry, db, user, peer, tls, read_only, max_connections, capabilities, zstd_level, wire, settings, statements: known, long: HashMap::new(), forgotten, first: command, stamp, used: Instant::now() });
         // What a command needs is allocated for as long as it runs: a waiting connection is little
         // more than `conn`.
         let mut next = Box::pin(conn.begin()).await;
@@ -237,7 +260,7 @@ impl<E: Engine> Conn<E> {
                 End::Closed
             }
             Next::Elsewhere(node, command) => {
-                if self.statements.values().any(|s| s.long.is_some()) {
+                if !self.long.is_empty() {
                     return End::Closed;
                 }
                 let me = *self;
@@ -259,6 +282,7 @@ impl<E: Engine> Conn<E> {
                     user: me.user,
                     peer: me.peer,
                     tls: me.tls,
+                    stamp: me.stamp,
                     read_only: me.read_only,
                     max_connections: me.max_connections,
                     capabilities: me.capabilities,
@@ -277,50 +301,46 @@ impl<E: Engine> Conn<E> {
 
     /// Wait for the next command; the session goes to sleep if it takes long.
     async fn idle(&mut self) -> Next {
-        let began = Instant::now();
-        let wait = self.settings.wait_timeout;
+        let until = Instant::now() + self.settings.wait_timeout;
         let input = self.wire.input.get_mut();
         input.restart();
         // For a frame that is refused before a packet is out of it.
         self.wire.output.answer(1, 1);
-        if !input.plain.is_empty() {
+        if input.waits() {
             return Next::Go;
         }
-        let (close, stopping) = (&self.entry.handle.close, &self.node.stopping);
-        // Allocated: a connection that sleeps needs no room for it.
-        let mut killed = self.killed();
-        let input = self.wire.input.get_mut();
-        if let Life::Awake { lease, .. } = &self.life {
+        let mut tried = false;
+        while matches!(self.life, Life::Awake { .. }) {
+            // Allocated: a connection that sleeps needs no room for it.
+            let killed = self.killed();
+            let nap = if tried { Instant::now() + AGAIN } else { self.used + self.node.cfg.sleep_after };
+            let (close, stopping) = (&self.entry.handle.close, &self.node.stopping);
+            let Life::Awake { lease, .. } = &self.life else { break };
             tokio::select! {
                 biased;
-                _ = &mut killed => return Next::Close(None),
-                r = input.more(false) => return arrived(r),
+                _ = killed => return Next::Close(None),
+                r = self.wire.input.get_mut().more(false) => return self.arrived(r),
+                // While a transaction is open, it says when that may last no longer.
                 _ = close.cancelled() => return Next::Close(None),
-                _ = stopping.cancelled() => {}
-                _ = lease.leaving() => {}
-                _ = tokio::time::sleep(self.node.cfg.sleep_after.min(wait)) => {}
+                _ = tokio::time::sleep_until(until) => return self.inactive(),
+                _ = stopping.cancelled(), if !tried => {}
+                _ = lease.leaving(), if !tried => {}
+                _ = tokio::time::sleep_until(nap) => {}
             }
             Box::pin(self.put_to_sleep()).await;
-            if matches!(&self.life, Life::Asleep(a) if a.too_much(self.node.cfg.asleep_bytes)) {
-                tracing::info!(db = self.db, "mysql: a connection closes: the database's sleeping sessions hold too much");
-                return Next::Close(None);
-            }
-            killed = self.killed();
+            tried = true;
         }
-        let input = self.wire.input.get_mut();
+        if matches!(&self.life, Life::Asleep(a) if a.too_much()) {
+            tracing::info!(db = self.db, "mysql: a connection closes: the database's sleeping sessions hold too much");
+            return Next::Close(None);
+        }
         let (close, stopping) = (&self.entry.handle.close, &self.node.stopping);
-        let awake = matches!(self.life, Life::Awake { .. });
         tokio::select! {
             biased;
-            _ = killed => Next::Close(None),
-            r = input.more(!awake) => arrived(r),
+            r = self.wire.input.get_mut().more(true) => self.arrived(r),
             _ = close.cancelled() => Next::Close(None),
-            _ = tokio::time::sleep_until(began + wait) => {
-                self.wire.output.answer(0, 0);
-                Next::Close(Some(SqlError::new(4031, "HY000", "The client was disconnected by the server because of inactivity. See wait_timeout and interactive_timeout for configuring this behavior.")))
-            }
-            // A transaction may still end: `close` says when it may no longer.
-            _ = stopping.cancelled(), if !awake => {
+            _ = tokio::time::sleep_until(until) => self.inactive(),
+            _ = stopping.cancelled() => {
                 let spread = self.node.cfg.spread.as_millis() as u64;
                 let mine = u64::from(u32::from_le_bytes(roll_crypto::random_array())) % spread.max(1);
                 tokio::select! {
@@ -330,6 +350,28 @@ impl<E: Engine> Conn<E> {
                 Next::Close(None)
             }
         }
+    }
+
+    fn inactive(&mut self) -> Next {
+        self.wire.output.answer(0, 0);
+        Next::Close(Some(SqlError::new(4031, "HY000", "The client was disconnected by the server because of inactivity. See wait_timeout and interactive_timeout for configuring this behavior.")))
+    }
+
+    fn arrived(&mut self, r: Result<bool, Broken>) -> Next {
+        match r {
+            Ok(true) => Next::Go,
+            Ok(false) => Next::Close(None),
+            Err(e) => self.broken(e),
+        }
+    }
+
+    /// The connection can't go on: the client is told, if it is there.
+    fn broken(&mut self, e: Broken) -> Next {
+        Next::Close(match e {
+            Broken::Gone => None,
+            Broken::Protocol(e) => Some(protocol(e)),
+            Broken::Full => self.wire.input.get_mut().share.as_ref().map(Share::full),
+        })
     }
 
     /// Resolves when the session, being awake, learns that its connection was killed.
@@ -350,13 +392,13 @@ impl<E: Engine> Conn<E> {
     }
 
     async fn put_to_sleep(&mut self) {
-        if self.statements.values().any(|s| s.cursor.is_some() || s.long.is_some()) {
+        if !self.long.is_empty() || self.statements.values().any(|s| s.cursor.is_some()) {
             return;
         }
         match std::mem::replace(&mut self.life, Life::None) {
             Life::Awake { session, lease } => match session.sleep().await {
                 Ok(state) => {
-                    let asleep = Arc::new(Asleep::new(state, &self.entry.of));
+                    let asleep = Arc::new(Asleep::new(state, types_size(&self.statements), &self.entry.of));
                     *self.entry.handle.asleep.lock() = Some((std::time::Instant::now(), asleep.clone()));
                     self.life = Life::Asleep(asleep);
                     self.entry.handle.awake.store(false, Ordering::SeqCst);
@@ -378,15 +420,18 @@ impl<E: Engine> Conn<E> {
         if self.node.stopping.is_cancelled() {
             return Err(Stop::Close(Some(shutdown())));
         }
-        if matches!(self.life, Life::Asleep(_)) {
-            // Days may have passed: whoever it is may not be a user any more.
-            let account = self.node.catalog.lookup(&self.db, &self.user).await.map_err(|e| {
-                tracing::warn!(db = self.db, error = %e, "mysql: the catalog couldn't be read");
-                SqlError::new(1105, "HY000", "The database's users couldn't be read just now: try again")
-            })?;
-            let Some(account) = account else { return Err(Stop::Close(Some(denied(&self.user, self.peer, true)))) };
-            (self.read_only, self.max_connections) = (account.read_only, account.max_connections);
-        }
+        // Days may have passed since the password was checked, or as long as the client took to answer:
+        // whoever it is may not be a user any more. The connection is listed under that user by now, so
+        // whoever deletes them after this look finds it and closes it.
+        let account = self.node.catalog.lookup(&self.db, &self.user).await.map_err(|e| {
+            tracing::warn!(db = self.db, error = %e, "mysql: the catalog couldn't be read");
+            SqlError::new(1105, "HY000", "The database's users couldn't be read just now: try again")
+        })?;
+        let new = matches!(self.life, Life::New { .. });
+        let Some(account) = account.filter(|a| !new || a.secret.stamp() == self.stamp) else {
+            return Err(Stop::Close(Some(denied(&self.user, self.peer, true))));
+        };
+        (self.read_only, self.max_connections) = (account.read_only, account.max_connections);
         let lease = self.node.open(&self.db).await.map_err(|e| match e {
             OpenError::Elsewhere(node) => Stop::Elsewhere(node),
             e => {
@@ -422,25 +467,28 @@ impl<E: Engine> Conn<E> {
         let max = self.settings.max_allowed_packet.max(16 << 10);
         let payload = tokio::select! {
             biased;
-            p = input.recv(max, PATIENCE) => p,
+            p = input.recv(max, Instant::now() + PATIENCE) => p,
             _ = self.entry.handle.close.cancelled() => return Next::Close(None),
         };
         self.wire.output.answer(input.packets.seq, input.frames);
         match payload {
             Ok(p) => self.run(p).await,
-            Err(Broken::Gone) => Next::Close(None),
-            Err(Broken::Protocol(e)) => {
+            Err(e) => {
                 // The packet that is refused counts too.
-                self.wire.output.answer(input.packets.seq.wrapping_add(1), input.frames);
-                Next::Close(Some(protocol(e)))
+                self.wire.output.answer(input.packets.seq.wrapping_add(1), input.frames.wrapping_add(1));
+                self.broken(e)
             }
         }
     }
 
     async fn run(&mut self, payload: Bytes) -> Next {
-        self.node.questions.fetch_add(1, Ordering::Relaxed);
+        self.entry.of.questions.fetch_add(1, Ordering::Relaxed);
+        let mut asks_nothing = false;
         let r = match Command::decode(&payload, self.capabilities) {
-            Ok(command) => self.answer(command).await,
+            Ok(command) => {
+                asks_nothing = matches!(command, Command::Ping) || matches!(command, Command::Query(sql) if is_select_1(sql));
+                self.answer(command).await
+            }
             Err(_) => Err(Error::Malformed.into()),
         };
         match r {
@@ -454,6 +502,9 @@ impl<E: Engine> Conn<E> {
         }
         drop(payload);
         self.wire.shrink(false);
+        if !asks_nothing {
+            self.used = Instant::now();
+        }
         Next::Go
     }
 
@@ -494,6 +545,7 @@ impl<E: Engine> Conn<E> {
             }
             Command::LongData { statement, param, data } => self.long_data(statement, param, data),
             Command::CloseStatement(id) => {
+                self.long.remove(&id);
                 if self.statements.remove(&id).is_some() {
                     match &mut self.life {
                         Life::Awake { session, .. } => session.close(id),
@@ -502,8 +554,8 @@ impl<E: Engine> Conn<E> {
                 }
             }
             Command::ResetStatement(id) => {
-                let s = self.statement_mut(id)?;
-                (s.long, s.cursor) = (None, None);
+                self.statement_mut(id)?.cursor = None;
+                self.long.remove(&id);
                 self.ok(&[]);
             }
             Command::Fetch { statement, rows } => self.fetch(statement, rows).await?,
@@ -527,6 +579,7 @@ impl<E: Engine> Conn<E> {
                 self.session().await?.reset().await?;
                 self.settled();
                 self.statements.clear();
+                self.long.clear();
                 self.ok(&[]);
             }
             Command::ChangeUser(who) => self.change_user(who).await?,
@@ -539,7 +592,7 @@ impl<E: Engine> Conn<E> {
                 self.end(0);
             }
             Command::Statistics => {
-                let (up, asked) = (self.node.started.elapsed().as_secs().max(1), self.node.questions.load(Ordering::Relaxed));
+                let (up, asked) = (self.entry.of.since.elapsed().as_secs().max(1), self.entry.of.questions.load(Ordering::Relaxed));
                 let text = format!("Uptime: {up}  Threads: {}  Questions: {asked}  Slow queries: 0  Opens: 0  Flush tables: 0  Open tables: 0  Queries per second avg: {:.3}", self.entry.of.count(), asked as f64 / up as f64);
                 self.wire.output.packets.packet(|o| o.extend_from_slice(text.as_bytes()));
             }
@@ -578,7 +631,7 @@ impl<E: Engine> Conn<E> {
         let mut executed = None;
         if let Work::Execute { statement, cursor, .. } = &work {
             executed = Some(*statement);
-            let stash = cursor.then(|| Stash::new(self.node.cfg.scratch.clone(), self.node.cfg.cursor_bytes, self.entry.of.clone()));
+            let stash = cursor.then(|| Stash::new(self.node.disk.clone(), &self.entry.of));
             results = results.binary_rows(stash);
         }
         handle.runs(Some(interrupt.clone()));
@@ -621,7 +674,7 @@ impl<E: Engine> Conn<E> {
             self.session().await?.close(p.id);
             return Err(SqlError::new(1390, "HY000", "Prepared statement contains too many placeholders").into());
         };
-        self.statements.insert(p.id, Statement { params, types: Vec::new(), long: None, cursor: None, _place: place });
+        self.statements.insert(p.id, Statement::new(params, Vec::new(), place));
         self.settled();
         self.wire.output.packets.packet(|o| response::prepared(o, p.id, columns, params, p.warnings));
         for list in [&p.params, &p.columns] {
@@ -641,37 +694,50 @@ impl<E: Engine> Conn<E> {
 
     async fn execute(&mut self, id: u32, body: &[u8]) -> Result<(), Stop> {
         let capabilities = self.capabilities;
+        // It is counted until the statement is over.
+        let sent = self.long.remove(&id);
         let s = self.statement_mut(id)?;
         s.cursor = None;
-        let Long { data: long, failed, .. } = *s.long.take().unwrap_or_default();
-        if let Some(e) = failed {
+        if let Some(e) = sent.as_ref().and_then(|l| l.failed.clone()) {
             return Err(e.into());
         }
-        let read = Execute::decode(body, capabilities, s.params as usize, &mut s.types, |i| long.get(&(i as u16)).map(|d| &d[..]));
+        let read = Execute::decode(body, capabilities, s.params as usize, &mut s.types, |i| sent.as_ref()?.data.get(&(i as u16)).map(|d| &d[..]));
         let Execute { cursor, params } = read.map_err(|e| match e {
             BadExecute::Malformed => protocol(Error::Malformed),
             BadExecute::Arguments => SqlError::new(1210, "HY000", "Incorrect arguments to mysqld_stmt_execute"),
         })?;
+        if !s.count() {
+            return Err(s.share.full().into());
+        }
         self.statement(Work::Execute { statement: id, params, cursor }).await;
         Ok(())
     }
 
+    /// All that one connection sends ahead may be as large as one command.
     fn long_data(&mut self, id: u32, param: u16, data: &[u8]) {
         let max = self.settings.max_allowed_packet;
-        let Some(s) = self.statements.get_mut(&id) else { return };
-        let long = s.long.get_or_insert_default();
+        let Some(params) = self.statements.get(&id).map(|s| s.params) else { return };
+        let before: usize = self.long.values().map(|l| l.bytes).sum();
+        let long = self.long.entry(id).or_insert_with(|| Long { data: BTreeMap::new(), bytes: 0, failed: None, share: Share::new(&self.entry.of) });
         if long.failed.is_some() {
             return;
         }
-        long.bytes += data.len();
-        if param >= s.params {
-            long.failed = Some(SqlError::new(1210, "HY000", "Incorrect arguments to mysql_stmt_precheck"));
-        } else if long.bytes > max {
-            long.data.clear();
-            long.failed = Some(SqlError::new(1105, "HY000", "Parameter of prepared statement which is set through mysql_send_long_data() is longer than 'max_allowed_packet' bytes"));
+        long.failed = if param >= params {
+            Some(SqlError::new(1210, "HY000", "Incorrect arguments to mysql_stmt_precheck"))
+        } else if before + data.len() > max {
+            Some(SqlError::new(1105, "HY000", "Parameter of prepared statement which is set through mysql_send_long_data() is longer than 'max_allowed_packet' bytes"))
+        } else if !long.share.set(long.bytes + data.len()) {
+            Some(long.share.full())
         } else {
-            long.data.entry(param).or_default().extend_from_slice(data);
+            None
+        };
+        if long.failed.is_some() {
+            (long.bytes, long.data) = (0, BTreeMap::new());
+            let _ = long.share.set(0);
+            return;
         }
+        long.bytes += data.len();
+        long.data.entry(param).or_default().extend_from_slice(data);
     }
 
     async fn fetch(&mut self, id: u32, rows: u32) -> Result<(), Stop> {
@@ -691,6 +757,7 @@ impl<E: Engine> Conn<E> {
                 return Err(Stop::Close(None));
             }
         }
+        stash.rest();
         self.statement_mut(id)?.cursor = (!last).then_some(stash);
         self.end(if last { status::LAST_ROW_SENT } else { status::CURSOR_EXISTS });
         Ok(())
@@ -702,8 +769,14 @@ impl<E: Engine> Conn<E> {
             _ => who.user,
         };
         // Whatever goes wrong from here ends the connection, as MySQL does.
-        let account = self.node.check(&mut self.wire, self.tls.is_some(), self.peer, &self.db, &user, None).await.map_err(Stop::Close)?;
+        let asked = self.node.check(&mut self.wire, self.peer, &self.db, &user, None);
+        let account = match tokio::time::timeout(self.node.cfg.handshake_timeout, asked).await {
+            Ok(checked) => checked.map_err(Stop::Close)?,
+            Err(_) => return Err(Stop::Close(Some(SqlError::new(1159, "08S01", "Got timeout reading communication packets")))),
+        };
+        self.stamp = account.secret.stamp();
         self.statements.clear();
+        self.long.clear();
         self.forgotten.clear();
         self.end_session(Life::New { charset: who.charset.unwrap_or(CHARSET.into()), schema: who.database, attributes: who.attributes }).await;
         *self.entry.handle.user.lock() = user.clone();
@@ -731,12 +804,9 @@ impl<E: Engine> Conn<E> {
     }
 }
 
-fn arrived(r: Result<bool, Broken>) -> Next {
-    match r {
-        Ok(true) => Next::Go,
-        Ok(false) | Err(Broken::Gone) => Next::Close(None),
-        Err(Broken::Protocol(e)) => Next::Close(Some(protocol(e))),
-    }
+/// What the statements of a sleeping connection take beside its session's state.
+fn types_size(all: &HashMap<u32, Statement>) -> usize {
+    all.values().map(|s| s.types.capacity() * size_of::<ParamType>()).sum()
 }
 
 fn is_select_1(sql: &[u8]) -> bool {
@@ -763,7 +833,8 @@ async fn listen(input: &Mutex<Input>, stop: &Notify, interrupt: &Interrupt) -> I
                 interrupt();
                 break;
             }
-            Err(Broken::Protocol(_)) => break,
+            // What is wrong is said when its turn comes.
+            Err(_) => break,
         }
     }
     drop(input);

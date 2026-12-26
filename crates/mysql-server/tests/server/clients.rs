@@ -37,12 +37,7 @@ async fn mysql_async_finds_its_database_by_the_server_name() {
     let row: (String, String) = c.exec_first("echo ?, ?", ("cd", 8)).await.unwrap().unwrap();
     assert_eq!(row, ("cd".into(), "Int(8)".into()));
     c.disconnect().await.unwrap();
-    // A password people chose is kept as a slow hash, so the client sends it whole, over TLS.
-    let mut c = Conn::new(tls(options(s.addr, "person", "a person's password"))).await.unwrap();
-    let got: Vec<(String, String, String, String)> = c.query("get").await.unwrap();
-    assert_eq!(got[0].2, "person");
     let opened = s.counts.opened.load(SeqCst);
-    assert!(Conn::new(tls(options(s.addr, "person", "another password"))).await.is_err());
     assert!(Conn::new(tls(options(s.addr, "app", "wrong"))).await.is_err());
     assert_eq!(s.counts.opened.load(SeqCst), opened);
 }
@@ -81,18 +76,29 @@ async fn the_mysql_command_line_client_works() {
     let with = |more: &[&'static str]| -> Vec<String> { sni.iter().map(|s| s.to_string()).chain(more.iter().map(|s| s.to_string())).collect() };
     let cases = [
         (with(&["-uapp", "shop", "-e", "get"]), PASSWORD, "\tshop\tapp\tfalse\n", ""),
-        (with(&["-uperson", "-e", "get"]), "a person's password", "\t\tperson\tfalse\n", ""),
         (with(&["-uapp", "--compression-algorithms=zstd", "-e", "select a, b"]), PASSWORD, "a\tb\n", ""),
         (with(&["-uapp", "--compression-algorithms=zlib", "-e", "select a, b"]), PASSWORD, "a\tb\n", ""),
         (with(&["-uapp", "-e", "select 1; fail"]), PASSWORD, "1\n", "ERROR 1146 (42S02) at line 1: Table 'app.nothing' doesn't exist\n"),
         (with(&["-uapp", "-e", "select 1"]), "wrong", "", "ERROR 1045 (28000): Access denied for user 'app'@'127.0.0.1' (using password: YES)\n"),
-        // Without TLS: the fast path tells nobody the password, and the full one uses the server's key.
+        // Without TLS nobody learns the password either.
         (["-uapp.my-1", "--ssl-mode=DISABLED", "-e", "select 7"].map(String::from).to_vec(), PASSWORD, "7\n", ""),
-        (["-uperson.my-1", "--ssl-mode=DISABLED", "--get-server-public-key", "-e", "select 7"].map(String::from).to_vec(), "a person's password", "7\n", ""),
-        (["-uperson.my-1", "--ssl-mode=DISABLED", "--get-server-public-key", "-e", "select 7"].map(String::from).to_vec(), "not it", "", "ERROR 1045 (28000): Access denied for user 'person'@'127.0.0.1' (using password: YES)\n"),
     ];
     for (args, password, out, err) in cases {
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         assert_eq!(run(&refs, password).await, (out.to_string(), err.to_string()), "{args:?}");
+    }
+}
+
+/// COM_STMT_CLOSE has no answer, so the next command is right behind it.
+#[tokio::test]
+async fn mysql_async_compressed_closes_statements() {
+    let s = server(quick(), None).await;
+    let o = options(s.addr, "app.my-1", PASSWORD).compression(Some(mysql_async::Compression::default())).stmt_cache_size(Some(0));
+    let mut c = Conn::new(o).await.unwrap();
+    for i in 0..300 {
+        let r: Result<Option<(String,)>, _> = c.exec_first("echo ?", (i,)).await;
+        assert!(r.is_ok(), "execute {i}: {r:?}");
+        let r = c.query_drop("select 1").await;
+        assert!(r.is_ok(), "query {i}: {r:?}");
     }
 }

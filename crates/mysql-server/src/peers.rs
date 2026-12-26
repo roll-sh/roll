@@ -1,7 +1,7 @@
 //! The connections of each database this node serves: their limits, their end, and their sessions
 //! while these sleep.
 
-use crate::engine::Interrupt;
+use crate::engine::{Interrupt, SqlError};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -20,19 +20,40 @@ pub struct Connections {
     pub(crate) cursor_bytes: AtomicU64,
     /// What their sleeping sessions hold.
     asleep_bytes: AtomicU64,
+    /// Everything they hold in memory: see [`Share`].
+    memory: AtomicU64,
+    /// Commands they sent.
+    pub(crate) questions: AtomicU64,
+    pub(crate) since: Instant,
+    limits: Limits,
+}
+
+/// What the connections of one database may hold together, in bytes.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Limits {
+    /// Commands that aren't whole yet, parameters sent ahead, statements' types, cursors' buffers and
+    /// sleeping sessions.
+    pub memory: u64,
+    /// Sleeping sessions alone.
+    pub asleep: u64,
+    /// Cursors' rows, on disk.
+    pub cursors: u64,
 }
 
 /// Every database with a connection or loaded. An entry goes with the last who holds it.
-#[derive(Default)]
-pub(crate) struct ByDatabase(Mutex<HashMap<String, Weak<Connections>>>);
+pub(crate) struct ByDatabase(Mutex<HashMap<String, Weak<Connections>>>, Limits);
 
 impl ByDatabase {
+    pub fn new(limits: Limits) -> ByDatabase {
+        ByDatabase(Mutex::default(), limits)
+    }
+
     pub fn of(self: &Arc<Self>, db: &str) -> Arc<Connections> {
         let mut map = self.0.lock();
         if let Some(c) = map.get(db).and_then(Weak::upgrade) {
             return c;
         }
-        let c = Arc::new(Connections { db: db.to_string(), all: Arc::downgrade(self), by_id: Mutex::default(), statements: AtomicUsize::new(0), cursor_bytes: AtomicU64::new(0), asleep_bytes: AtomicU64::new(0) });
+        let c = Arc::new(Connections { db: db.to_string(), all: Arc::downgrade(self), by_id: Mutex::default(), statements: AtomicUsize::new(0), cursor_bytes: AtomicU64::new(0), asleep_bytes: AtomicU64::new(0), memory: AtomicU64::new(0), questions: AtomicU64::new(0), since: Instant::now(), limits: self.1 });
         map.insert(db.to_string(), Arc::downgrade(&c));
         c
     }
@@ -60,6 +81,45 @@ impl Drop for Connections {
                 map.remove(&self.db);
             }
         }
+    }
+}
+
+/// Bytes counted in a database's memory, until this is dropped.
+pub(crate) struct Share {
+    of: Arc<Connections>,
+    n: u64,
+}
+
+impl Share {
+    pub fn new(of: &Arc<Connections>) -> Share {
+        Share { of: of.clone(), n: 0 }
+    }
+
+    /// It is `n` bytes now. `false`: there is no room for them, and nothing changed.
+    #[must_use]
+    pub fn set(&mut self, n: usize) -> bool {
+        let (n, memory) = (n as u64, &self.of.memory);
+        if n > self.n {
+            let more = n - self.n;
+            if memory.fetch_add(more, Ordering::Relaxed) + more > self.of.limits.memory {
+                memory.fetch_sub(more, Ordering::Relaxed);
+                return false;
+            }
+        } else {
+            memory.fetch_sub(self.n - n, Ordering::Relaxed);
+        }
+        self.n = n;
+        true
+    }
+
+    pub fn full(&self) -> SqlError {
+        SqlError::new(1041, "HY000", format!("Out of memory: the connections of this database hold over {} MB of unfinished commands, parameters and cursors", self.of.limits.memory >> 20))
+    }
+}
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        self.of.memory.fetch_sub(self.n, Ordering::Relaxed);
     }
 }
 
@@ -111,6 +171,15 @@ impl Handle {
 }
 
 impl Connections {
+    /// Count `n` bytes of cursors' rows; whether they are still few enough.
+    pub(crate) fn cursor_grows(&self, n: u64) -> bool {
+        self.cursor_bytes.fetch_add(n, Ordering::Relaxed) + n <= self.limits.cursors
+    }
+
+    pub(crate) fn most_cursor_bytes(&self) -> u64 {
+        self.limits.cursors
+    }
+
     /// Every session that sleeps, and for how long.
     pub fn asleep(&self) -> Vec<(Duration, Arc<Asleep>)> {
         let all = self.by_id.lock();
@@ -150,6 +219,7 @@ impl Connections {
 /// A session asleep: a small value, counted among its database's.
 pub struct Asleep {
     state: Box<[u8]>,
+    bytes: u64,
     of: Arc<Connections>,
 }
 
@@ -159,20 +229,24 @@ impl Asleep {
         &self.state
     }
 
-    pub(crate) fn new(state: Vec<u8>, of: &Arc<Connections>) -> Asleep {
-        of.asleep_bytes.fetch_add(state.len() as u64, Ordering::Relaxed);
-        Asleep { state: state.into(), of: of.clone() }
+    /// `more`: bytes the connection keeps for it beside its state.
+    pub(crate) fn new(state: Vec<u8>, more: usize, of: &Arc<Connections>) -> Asleep {
+        let bytes = (state.len() + more) as u64;
+        of.asleep_bytes.fetch_add(bytes, Ordering::Relaxed);
+        of.memory.fetch_add(bytes, Ordering::Relaxed);
+        Asleep { state: state.into(), bytes, of: of.clone() }
     }
 
-    /// Whether all of the database's together hold more than `max`.
-    pub(crate) fn too_much(&self, max: u64) -> bool {
-        self.of.asleep_bytes.load(Ordering::Relaxed) > max
+    /// Whether all of the database's together hold more than they may.
+    pub(crate) fn too_much(&self) -> bool {
+        self.of.asleep_bytes.load(Ordering::Relaxed) > self.of.limits.asleep
     }
 }
 
 impl Drop for Asleep {
     fn drop(&mut self) {
-        self.of.asleep_bytes.fetch_sub(self.state.len() as u64, Ordering::Relaxed);
+        self.of.asleep_bytes.fetch_sub(self.bytes, Ordering::Relaxed);
+        self.of.memory.fetch_sub(self.bytes, Ordering::Relaxed);
     }
 }
 

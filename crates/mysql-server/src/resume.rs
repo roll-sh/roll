@@ -26,6 +26,8 @@ pub struct Resume {
     pub(crate) peer: SocketAddr,
     /// The version and the cipher suite.
     pub(crate) tls: Option<(String, String)>,
+    /// Of the password that was checked: it may be another by the time the session starts.
+    pub(crate) stamp: [u8; 16],
     pub(crate) read_only: bool,
     pub(crate) max_connections: u32,
     /// Agreed with the client.
@@ -69,6 +71,7 @@ impl Resume {
         for s in self.tls.iter().flat_map(|(version, cipher)| [version, cipher]) {
             put_lenenc_bytes(&mut o, s.as_bytes());
         }
+        o.extend_from_slice(&self.stamp);
         o.extend_from_slice(&self.max_connections.to_le_bytes());
         o.extend_from_slice(&self.capabilities.to_le_bytes());
         o.extend_from_slice(&[self.zstd_level, self.seq, self.frames]);
@@ -117,6 +120,7 @@ impl Resume {
         let peer = text(&mut c)?.parse().map_err(|_| Malformed)?;
         let flags = c.u8()?;
         let tls = if flags & 1 != 0 { Some((text(&mut c)?, text(&mut c)?)) } else { None };
+        let stamp = c.array()?;
         let (max_connections, capabilities) = (c.u32()?, c.u32()?);
         let [zstd_level, seq, frames] = c.array()?;
         let session = if c.u8()? == 0 {
@@ -149,7 +153,7 @@ impl Resume {
         };
         let command = Bytes::copy_from_slice(c.lenenc_bytes()?);
         let (plain, raw) = (BytesMut::from(c.lenenc_bytes()?), BytesMut::from(c.lenenc_bytes()?));
-        Ok(Resume { id, db, user, peer, tls, read_only: flags & 2 != 0, max_connections, capabilities, zstd_level, session, command, seq, frames, plain, raw })
+        Ok(Resume { id, db, user, peer, tls, stamp, read_only: flags & 2 != 0, max_connections, capabilities, zstd_level, session, command, seq, frames, plain, raw })
     }
 
     /// The first thing on a stream to the owner; the client's bytes follow.
@@ -191,6 +195,7 @@ mod tests {
             user: "app".into(),
             peer: "[::1]:5000".parse().unwrap(),
             tls: Some(("TLSv1.3".into(), "TLS_AES_128_GCM_SHA256".into())),
+            stamp: [7; 16],
             read_only: false,
             max_connections: 100,
             capabilities: 0x1234_5678,

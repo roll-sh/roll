@@ -46,6 +46,8 @@ fn broken(e: Broken) -> Option<SqlError> {
     match e {
         Broken::Gone => None,
         Broken::Protocol(e) => Some(protocol(e)),
+        // Not before a login, and its own connection's fault after one.
+        Broken::Full => None,
     }
 }
 
@@ -82,10 +84,23 @@ impl<E: Engine> Node<E> {
         None
     }
 
+    /// [`Node::login_now`], in its turn.
+    async fn login(self: &Arc<Self>, io: &mut Option<Io>, seq: &mut Option<u8>, peer: SocketAddr, tls: Option<&TlsAcceptor>) -> Result<(Io, Resume), Refusal> {
+        let mut place = self.logins.enter(peer.ip());
+        let out = place.out.clone();
+        tokio::select! {
+            biased;
+            _ = out.cancelled() => Err(Some(SqlError::new(1040, "08004", "Too many connections"))),
+            done = async {
+                place.turn().await;
+                self.login_now(io, seq, peer, tls).await
+            } => done,
+        }
+    }
+
     /// `io` is taken only to put another in its place or to give it back, so that there is one to
     /// refuse the client on; `seq` is the number of the next packet to it, once it is greeted.
-    async fn login(self: &Arc<Self>, io: &mut Option<Io>, seq: &mut Option<u8>, peer: SocketAddr, tls: Option<&TlsAcceptor>) -> Result<(Io, Resume), Refusal> {
-        let Some(_place) = self.handshake(peer.ip()) else { return Err(Some(SqlError::new(1040, "08004", "Too many connections"))) };
+    async fn login_now(self: &Arc<Self>, io: &mut Option<Io>, seq: &mut Option<u8>, peer: SocketAddr, tls: Option<&TlsAcceptor>) -> Result<(Io, Resume), Refusal> {
         let nonce = auth::nonce();
         // Not a counter: a connection keeps its id wherever its database goes.
         let id = u32::from_le_bytes(roll_crypto::random_array()) >> 1 | 1;
@@ -133,7 +148,7 @@ impl<E: Engine> Node<E> {
         let mut wire = Wire::new(io.take().ok_or(None)?, CancellationToken::new());
         wire.input.get_mut().packets.seq = seq.unwrap_or(0);
         wire.output.packets.seq = seq.unwrap_or(0);
-        let checked = self.check(&mut wire, secured.is_some(), peer, &db, &user, Some((&plugin, &had, &nonce))).await;
+        let checked = self.check(&mut wire, peer, &db, &user, Some((&plugin, &had, &nonce))).await;
         *seq = Some(wire.output.packets.seq);
         let unsent = std::mem::take(&mut wire.output.packets.out);
         let (mut stream, unread) = wire.into_io();
@@ -154,6 +169,7 @@ impl<E: Engine> Node<E> {
                 user,
                 peer,
                 tls: secured,
+                stamp: account.secret.stamp(),
                 read_only: account.read_only,
                 max_connections: account.max_connections,
                 capabilities,
@@ -171,15 +187,15 @@ impl<E: Engine> Node<E> {
     /// Check a client's password against the catalog. `had` is what it sent with its login: the
     /// plugin it answered as, its answer, and the nonce that was for. What the client must see
     /// before the OK is left unsent in `wire`.
-    pub(crate) async fn check(&self, wire: &mut Wire, secure: bool, peer: SocketAddr, db: &str, user: &str, had: Option<(&str, &[u8], &Nonce)>) -> Result<Account, Refusal> {
+    pub(crate) async fn check(&self, wire: &mut Wire, peer: SocketAddr, db: &str, user: &str, had: Option<(&str, &[u8], &Nonce)>) -> Result<Account, Refusal> {
         let account = self.catalog.lookup(db, user).await.map_err(|e| {
             tracing::warn!(db, error = %e, "mysql: the catalog couldn't be read");
             Some(SqlError::new(1105, "HY000", "The database's users couldn't be read just now: try again"))
         })?;
         // Nobody learns whether the database or the user exists: both look like a wrong password.
-        let secret = account.as_ref().map_or(Secret::Digests { sha2: [0; 32], sha1: Some([0; 20]) }, |a| a.secret.clone());
+        let secret = account.as_ref().map_or(Secret { sha2: [0; 32], sha1: Some([0; 20]) }, |a| a.secret.clone());
         let no = |password| Some(denied(user, peer, password));
-        if let (Some((auth::NATIVE, answer, nonce)), Secret::Digests { sha1: Some(kept), .. }) = (had, &secret)
+        if let (Some((auth::NATIVE, answer, nonce)), Some(kept)) = (had, &secret.sha1)
             && answer.len() == 20
             && let Ok(right) = auth::check_native(kept, nonce, answer)
         {
@@ -197,37 +213,12 @@ impl<E: Engine> Node<E> {
         if answer.is_empty() || answer[..] == [0] {
             return Err(no(false));
         }
-        let right = match secret {
-            Secret::Digests { sha2, .. } => auth::check_sha2(&sha2, nonce, &answer) && account.is_some(),
-            Secret::Hash(hash) => {
-                let password = self.whole_password(wire, secure, nonce).await?.ok_or(no(true))?;
-                // One at a time on each of a few threads: these hashes are slow on purpose.
-                let _turn = self.hashing.acquire().await.map_err(|_| None)?;
-                tokio::task::spawn_blocking(move || roll_crypto::password::verify(&password, &hash).matches).await.unwrap_or(false)
-            }
-        };
-        if !right {
+        if !auth::check_sha2(&secret.sha2, nonce, &answer) {
             return Err(no(true));
         }
-        if matches!(account, Some(Account { secret: Secret::Digests { .. }, .. })) {
-            wire.output.packets.packet(|o| o.extend_from_slice(auth::FAST_OK));
-        }
-        account.ok_or(None)
-    }
-
-    /// The full path of `caching_sha2_password`: the password itself, over TLS or under this
-    /// node's RSA key. `None`: the client sent something else.
-    async fn whole_password(&self, wire: &mut Wire, secure: bool, nonce: &Nonce) -> Result<Option<Vec<u8>>, Refusal> {
-        let sent = wire.ask(|o| o.extend_from_slice(auth::FULL), MAX_LOGIN).await.map_err(broken)?;
-        if secure {
-            return Ok(auth::clear(&sent).map(<[u8]>::to_vec));
-        }
-        if sent[..] != *auth::KEY_REQUEST {
-            return Ok(None);
-        }
-        let Ok(key) = self.rsa_key().await else { return Ok(None) };
-        let sealed = wire.ask(|o| auth::public_key(o, key.public_pem()), MAX_LOGIN).await.map_err(broken)?;
-        Ok(key.open(&sealed).and_then(|p| auth::unmask(p, nonce)))
+        let account = account.ok_or_else(|| no(true))?;
+        wire.output.packets.packet(|o| o.extend_from_slice(auth::FAST_OK));
+        Ok(account)
     }
 }
 
