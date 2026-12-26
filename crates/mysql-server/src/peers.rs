@@ -78,6 +78,13 @@ impl ByDatabase {
     }
 }
 
+/// Many at a time leave no room behind that nobody needs.
+pub(crate) fn shrink<V>(map: &mut HashMap<String, V>) {
+    if map.capacity() > 64 && map.len() < map.capacity() / 8 {
+        map.shrink_to(map.len() * 2);
+    }
+}
+
 impl Drop for Connections {
     fn drop(&mut self) {
         if let Some(all) = self.all.upgrade() {
@@ -85,6 +92,7 @@ impl Drop for Connections {
             // Somebody may have made a new one meanwhile.
             if map.get(&self.db).is_some_and(|w| w.strong_count() == 0) {
                 map.remove(&self.db);
+                shrink(&mut map);
             }
         }
     }
