@@ -26,6 +26,7 @@ zstd.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
+lz4_flex.workspace = true
 object_store.workspace = true
 rand.workspace = true
 rusqlite.workspace = true

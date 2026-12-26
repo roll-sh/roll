@@ -96,6 +96,6 @@ impl ObjectStore for S3 {
 
 /// A node over the bucket. Nodes of one bucket have its name.
 pub async fn node(s3: &Arc<S3>, bucket: &str, cfg: StoreConfig) -> Arc<Store> {
-    let log = Log::start("test", Objects::over(s3.clone(), bucket), LogConfig { min_gap: Duration::ZERO, ..Default::default() }).await.unwrap();
+    let log = Log::start("test", Objects::over(s3.clone(), bucket), LogConfig { min_gap: Duration::ZERO, quarantine: Duration::ZERO, ..Default::default() }).await.unwrap();
     Store::start(log, cfg).unwrap()
 }

@@ -109,6 +109,8 @@ struct Line {
     /// Every version from 0.
     versions: Vec<Model>,
     durable: Version,
+    /// Where its own history begins.
+    from: Version,
 }
 
 impl Line {
@@ -138,7 +140,7 @@ async fn run(seed: u64, steps: usize) {
     }
     nodes[0].create("sqlite/0", DAY).await.unwrap();
     let db = nodes[0].open("sqlite/0").await.unwrap();
-    let mut lines = vec![Line { db, id: "sqlite/0".into(), versions: vec![Model::default()], durable: 0 }];
+    let mut lines = vec![Line { db, id: "sqlite/0".into(), versions: vec![Model::default()], durable: 0, from: 0 }];
     let mut held: Vec<(Snapshot, Model)> = Vec::new();
     for step in 0..steps {
         let l = rng.gen_range(0..lines.len());
@@ -197,7 +199,7 @@ async fn run(seed: u64, steps: usize) {
                 same(&mut rng, &now, line.newest(), true).await;
             }
             _ if n < 5 => {
-                let (at, version) = if rng.gen_bool(0.5) { (At::Now, None) } else { (At::Lsn(rng.gen_range(0..=line.durable)), Some(())) };
+                let (at, version) = if rng.gen_bool(0.5) { (At::Now, None) } else { (At::Lsn(rng.gen_range(line.from..=line.durable)), Some(())) };
                 let id = format!("sqlite/{n}");
                 let store = nodes.choose(&mut rng).unwrap();
                 store.branch(&line.id, &id, at, DAY).await.unwrap();
@@ -209,7 +211,7 @@ async fn run(seed: u64, steps: usize) {
                 }
                 let versions = line.versions[..=now.version() as usize].to_vec();
                 same(&mut rng, &now, versions.last().unwrap(), true).await;
-                lines.push(Line { db, id, versions, durable: now.version() });
+                lines.push(Line { db, id, versions, durable: now.version(), from: now.version() });
             }
             _ => {}
         }
@@ -217,11 +219,23 @@ async fn run(seed: u64, steps: usize) {
     for (snap, model) in &held {
         same(&mut rng, snap, model, true).await;
     }
+    drop(held);
     for line in &lines {
         line.db.close().await.unwrap();
-        let db = nodes[0].open(&line.id).await.unwrap();
-        same(&mut rng, &db.snapshot().unwrap(), line.newest(), true).await;
-        db.close().await.unwrap();
+    }
+    // What no manifest names is gone, and any moment can still be gone back to.
+    for _ in 0..3 {
+        nodes[1].log().collect_garbage().await.unwrap();
+    }
+    for (l, line) in lines.iter().enumerate() {
+        let newest = line.versions.len() as Version - 1;
+        for (i, v) in [newest, rng.gen_range(line.from..=newest), rng.gen_range(line.from..=newest)].into_iter().enumerate() {
+            let id = format!("sqlite/{l}-{i}");
+            nodes[0].branch(&line.id, &id, At::Lsn(v), DAY).await.unwrap();
+            let db = nodes[0].open(&id).await.unwrap();
+            same(&mut rng, &db.snapshot().unwrap(), &line.versions[v as usize], true).await;
+            db.close().await.unwrap();
+        }
     }
 }
 

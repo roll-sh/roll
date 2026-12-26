@@ -48,6 +48,8 @@ pub(crate) struct Core {
     pub store: Arc<Store>,
     /// Its number in the page cache.
     uid: u64,
+    /// What the manifest covered when it was opened.
+    found: Version,
     /// `None` once closed.
     tenant: tokio::sync::RwLock<Option<Tenant>>,
     pub inner: Mutex<Inner>,
@@ -64,11 +66,11 @@ pub(crate) struct Core {
     pub merging: AtomicBool,
     /// The log or the stack got shorter.
     relief: Notify,
+    /// The close writes the manifest itself, once.
+    last: AtomicBool,
     /// The first pages read since the open, and whether that's all that are wanted.
     first: Mutex<Vec<u32>>,
     first_full: AtomicBool,
-    /// Reads that had to ask object storage: more than a few and the next wake-up should know better.
-    misses: AtomicU32,
 }
 
 pub(crate) struct Inner {
@@ -98,16 +100,14 @@ pub(crate) enum How {
 
 impl Db {
     pub(crate) async fn open(store: Arc<Store>, id: &str) -> Result<Db> {
-        let mut opened = store.log.open(id).await?;
-        let state = State::read(&opened.state.state)?;
-        let mut stack = state.stack()?;
-        if stack.covered() != opened.state.covered {
-            return Err(Error::Corrupt("the database's state is of another version than its manifest".into()));
-        }
-        // What the first reads need comes while the log is replayed.
-        let mut tasks = JoinSet::new();
-        let (ready, core) = oneshot::channel();
-        tasks.spawn(prime(store.clone(), stack.clone(), state.warm, core));
+        // What the first reads need is on its way while the log still takes the database over.
+        let mut early = None;
+        let mut opened = store.log.open_with(id, |state| early = Some((state.clone(), begin(&store, state)))).await?;
+        let Begun { mut stack, tasks, ready } = match early {
+            Some((state, begun)) if state == opened.state => begun?,
+            // Its last owner stored another one at that very moment.
+            _ => begin(&store, &opened.state)?,
+        };
 
         let mut head = stack.covered();
         let mut count = stack.runs.first().and_then(Run::layer).map_or(stack.base_count, |l| l.meta.ceil);
@@ -125,6 +125,7 @@ impl Db {
         let core = Arc::new(Core {
             id: id.into(),
             uid: store.next.fetch_add(1, Relaxed),
+            found: opened.state.covered,
             tenant: tokio::sync::RwLock::new(Some(opened.tenant)),
             inner: Mutex::new(Inner {
                 stack: Arc::new(stack),
@@ -146,9 +147,9 @@ impl Db {
             flushing: false.into(),
             merging: false.into(),
             relief: Notify::new(),
+            last: false.into(),
             first: Mutex::default(),
             first_full: false.into(),
-            misses: 0.into(),
             store,
         });
         let _ = ready.send(core.clone());
@@ -229,17 +230,34 @@ impl Db {
         if let Some(e) = core.lost.borrow().clone() {
             return Err(e);
         }
-        let before = core.inner.lock().published;
+        core.last.store(true, Relaxed);
         while merge::flush(core, true).await? {}
-        if core.inner.lock().published == before && core.misses.load(Relaxed) > 1 {
-            core.publish(&Stack::clone).await?;
-        }
         core.forget();
-        match core.tenant.write().await.take() {
-            Some(t) => Ok(t.close().await?),
-            None => Err(Error::Closed),
-        }
+        let stack = core.inner.lock().stack.clone();
+        // One that nobody read or wrote stays as it is, with what is known of its wake-ups.
+        let used = !core.first.lock().is_empty() || stack.covered() > core.found;
+        let tenant = core.tenant.write().await.take().ok_or(Error::Closed)?;
+        Ok(tenant.close_with(used.then(|| core.state(&stack, Vec::new()))).await?)
     }
+}
+
+/// A database that is being opened.
+struct Begun {
+    stack: Stack,
+    tasks: JoinSet<()>,
+    ready: oneshot::Sender<Arc<Core>>,
+}
+
+fn begin(store: &Arc<Store>, state: &tenant_log::State) -> Result<Begun> {
+    let of = State::read(&state.state)?;
+    let stack = of.stack()?;
+    if stack.covered() != state.covered {
+        return Err(Error::Corrupt("the database's state is of another version than its manifest".into()));
+    }
+    let mut tasks = JoinSet::new();
+    let (ready, core) = oneshot::channel();
+    tasks.spawn(prime(store.clone(), stack.clone(), of.warm, core));
+    Ok(Begun { stack, tasks, ready })
 }
 
 /// Fetch the layers' indexes and the blocks the last wake-up read first, all at once.
@@ -396,18 +414,19 @@ impl Core {
     /// Change the stack, in the manifest first. `edit` is asked twice: commits go on meanwhile.
     pub async fn publish(&self, edit: &(dyn Fn(&Stack) -> Stack + Send + Sync)) -> Result<()> {
         let _one = self.publishing.lock().await;
-        let (next, mut refs) = {
+        let (next, pending) = {
             let i = self.inner.lock();
             (edit(&i.stack), i.pending.clone())
         };
         let covered = next.covered();
         self.durable(covered).await?;
-        refs.extend(next.layers().filter(|l| l.meta.data.is_none()).map(|l| l.meta.key.clone()));
-        let state = serde_json::to_value(self.state(&next)).expect("plain data");
-        {
+        if !self.last.load(Relaxed) {
+            // The log names layers that this state doesn't have yet: it must stay for them.
+            let ahead = !pending.is_empty() || next.layers().count() > next.stored().len() + next.parts.len();
+            let state = self.state(&next, pending);
             let tenant = self.tenant.read().await;
             let tenant = tenant.as_ref().ok_or(Error::Closed)?;
-            let advanced = tenant.advance(tenant_log::State { state, covered, refs }).await;
+            let advanced = if ahead { tenant.advance_kept(state).await } else { tenant.advance(state).await };
             advanced.map_err(|e| match Error::from(e) {
                 Error::Fenced => self.fail(Error::Fenced),
                 e => e,
@@ -421,7 +440,9 @@ impl Core {
         Ok(())
     }
 
-    fn state(&self, stack: &Stack) -> State {
+    /// What the manifest says of `stack`. `refs`: layers that it isn't made of yet.
+    fn state(&self, stack: &Stack, mut refs: Vec<String>) -> tenant_log::State {
+        refs.extend(stack.layers().filter(|l| l.meta.data.is_none()).map(|l| l.meta.key.clone()));
         let stored = Stack { runs: stack.stored().to_vec(), parts: stack.parts.clone(), ..Default::default() };
         let layers: Vec<&Arc<Layer>> = stored.layers().collect();
         let mut warm = Vec::new();
@@ -435,14 +456,15 @@ impl Core {
                 warm.push(entry);
             }
         }
-        State {
+        let state = State {
             v: crate::stack::FORMAT,
             base: stack.base,
             count: stack.base_count,
             runs: stored.runs.iter().filter_map(Run::layer).map(|l| l.meta.clone()).collect(),
             parts: stored.parts.iter().map(|l| l.meta.clone()).collect(),
             warm,
-        }
+        };
+        tenant_log::State { state: serde_json::to_value(state).expect("plain data"), covered: stack.covered(), refs }
     }
 
     fn cached(&self, page: u32, at: Version) -> Option<Bytes> {
@@ -532,9 +554,6 @@ impl Core {
             // Copies: an image from the log would keep its whole commit in memory.
             let asked = pages.iter().zip(&out).filter_map(|(p, i)| Some((*p, Bytes::copy_from_slice(i.as_ref()?)))).collect();
             self.keep(at, asked, how == How::Asked);
-            if how == How::Asked && !hit {
-                self.misses.fetch_add(1, Relaxed);
-            }
         }
         Ok((out, hit))
     }
@@ -642,27 +661,42 @@ struct Scan {
     missed: u32,
     /// Fetched for the scan last, what comes after that, and how much of it to fetch next.
     fetched: Vec<u32>,
-    rest: VecDeque<u32>,
+    rest: Rest,
     window: usize,
+}
+
+/// The pages a scan still has before it.
+enum Rest {
+    /// An inner page's children.
+    Listed(VecDeque<u32>),
+    /// One after the other: a long value's pages, or a table written in one go.
+    Onward(std::ops::RangeInclusive<u32>),
+}
+
+impl Default for Rest {
+    fn default() -> Self {
+        Rest::Listed(VecDeque::new())
+    }
 }
 
 impl Scan {
     fn next(&mut self) -> Vec<u32> {
-        let n = self.window.min(self.rest.len());
-        self.fetched = self.rest.drain(..n).collect();
+        self.fetched = match &mut self.rest {
+            Rest::Listed(pages) => pages.drain(..self.window.min(pages.len())).collect(),
+            Rest::Onward(pages) => pages.take(self.window).collect(),
+        };
         self.window = (self.window * 2).min(WINDOW);
         self.fetched.clone()
     }
 
     /// The pages after `page` if it follows `last` in a scan.
-    fn after(&self, last: u32, page: u32, count: u32) -> Option<VecDeque<u32>> {
+    fn after(&self, last: u32, page: u32, count: u32) -> Option<Rest> {
         let siblings = self.inner.iter().find_map(|(n, image)| {
             let pages = children(*n, image);
             let (i, j) = (pages.iter().position(|c| *c == last)?, pages.iter().position(|c| *c == page)?);
-            (i < j && j <= i + 2).then(|| pages[j + 1..].iter().copied().collect())
+            (i < j && j <= i + 2).then(|| Rest::Listed(pages[j + 1..].iter().copied().collect()))
         });
-        // A long value's pages, or a table written in one go.
-        siblings.or_else(|| (last > 0 && last < page && page - last <= 32).then(|| (page + 1..=count.min(page.saturating_add(1024))).collect()))
+        siblings.or_else(|| (last > 0 && last < page && page - last <= 32).then(|| Rest::Onward(page + 1..=count)))
     }
 }
 

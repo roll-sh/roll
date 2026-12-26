@@ -113,50 +113,46 @@ async fn a_transaction_may_be_larger_than_memory() {
     assert_eq!(snap.read(&[5, 4000, 6]).await.unwrap(), [image(200), image(4000u32 as u8 ^ 7), image(6 ^ 7)]);
 }
 
-/// Another node opens it: how long that took, from when.
-async fn wake(s3: &Arc<S3>) -> (Arc<Store>, Db, Duration, tokio::time::Instant) {
+/// Another node opens it and reads the pages, one after the other: how long that took.
+async fn wake(s3: &Arc<S3>, pages: &[u32]) -> (Db, Duration) {
     s3.take();
     let store = node(s3, "wake", StoreConfig::default()).await;
     let start = tokio::time::Instant::now();
     let db = store.open("sqlite/a").await.unwrap();
-    (store, db, start.elapsed(), start)
+    let snap = db.snapshot().unwrap();
+    for p in pages {
+        assert_eq!(snap.read(&[*p]).await.unwrap()[0], image(*p as u8), "page {p}");
+    }
+    (db, start.elapsed())
 }
 
-/// Waking a small database takes its manifest and nothing else, and a larger one three round trips
-/// to any page, two for what was read first the last time.
+/// Reading the manifest and taking the database over are two round trips. A small database has
+/// all its pages by then, and a larger one what was read first the last time; any other page of it
+/// is one more.
 #[tokio::test(start_paused = true)]
 async fn a_wake_up_reads_what_it_needs() {
     let s3 = S3::new(TRIP);
-    let (store, db) = fresh(&s3, "wake", StoreConfig::default()).await;
+    let (_store, db) = fresh(&s3, "wake", StoreConfig::default()).await;
     commit(&db, [(1, image(1)), (2, image(2))], 2).await;
     db.close().await.unwrap();
-    let (_node, db, open, start) = wake(&s3).await;
-    db.snapshot().unwrap().read(&[1, 2]).await.unwrap();
-    assert!(start.elapsed() - open < TRIP / 2, "both pages came with the manifest");
+    let (db, took) = wake(&s3, &[1, 2]).await;
+    assert!(took < TRIP * 5 / 2, "{took:?}");
+    assert_eq!(s3.take()[0], 1, "the manifest alone");
     commit(&db, (1..=5000).map(|p| (p, image(p as u8))), 5000).await;
     db.close().await.unwrap();
-    drop(db);
 
-    let (_node, db, open, start) = wake(&s3).await;
-    let snap = db.snapshot().unwrap();
-    snap.read(&[1]).await.unwrap();
-    snap.read(&[4321]).await.unwrap();
-    let took = start.elapsed() - open;
-    assert!(took >= TRIP && took < TRIP * 3, "an index with page 1, and a block: {took:?}");
+    let (db, took) = wake(&s3, &[1, 4321]).await;
+    assert!(took < TRIP * 7 / 2, "{took:?}");
     let [gets, got, ..] = s3.take();
     assert!(gets <= 8 && got < 1 << 20, "{gets} requests for {got} bytes");
-    // Closing writes down what was read first.
-    snap.read(&[77]).await.unwrap();
+    db.snapshot().unwrap().read(&[77]).await.unwrap();
+    s3.take();
     db.close().await.unwrap();
-    drop(store);
+    assert_eq!(s3.take()[2], 1, "a session that only read writes the manifest once");
 
-    let (_node, db, open, start) = wake(&s3).await;
-    let snap = db.snapshot().unwrap();
-    for p in [1, 4321, 77] {
-        assert_eq!(snap.read(&[p]).await.unwrap()[0], image(p as u8));
-    }
-    let took = start.elapsed() - open;
-    assert!(took < TRIP * 2, "all of it with the indexes: {took:?}");
+    let (db, took) = wake(&s3, &[1, 4321, 77]).await;
+    assert!(took < TRIP * 5 / 2, "{took:?}");
+    db.close().await.unwrap();
 }
 
 /// A scan doesn't pay a round trip for each block.

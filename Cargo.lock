@@ -5217,6 +5217,7 @@ dependencies = [
  "anyhow",
  "bytes",
  "tenant-log",
+ "thiserror 2.0.21",
  "tokio",
 ]
 
@@ -11252,6 +11253,7 @@ dependencies = [
  "crc32c",
  "futures",
  "libc",
+ "lz4_flex 0.11.6",
  "object_store",
  "parking_lot",
  "pg-storage",
