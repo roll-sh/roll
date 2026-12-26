@@ -1,0 +1,99 @@
+//! A server with two databases in memory and three tokens.
+
+#![allow(dead_code)]
+
+use sqlite_server::*;
+use sqlite_worker::store::Db as Store;
+use sqlite_worker::{Db, Pool, Program};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::time::Duration;
+
+pub struct Node {
+    pub pool: Arc<Pool>,
+    pub a: Arc<One>,
+    pub b: Arc<One>,
+    /// Requests asked about, and a token that was revoked.
+    pub asked: AtomicUsize,
+    pub revoked: parking_lot::Mutex<Option<String>>,
+}
+
+/// A database, which goes to sleep as sqlite-control makes it.
+pub struct One {
+    id: &'static str,
+    pub store: Store,
+    pool: Arc<Pool>,
+    open: Arc<tokio::sync::Mutex<Option<Arc<Db>>>>,
+    pub read: AtomicU64,
+    pub written: AtomicU64,
+}
+
+impl One {
+    pub async fn awake(&self) -> bool {
+        self.open.lock().await.is_some()
+    }
+}
+
+#[async_trait::async_trait]
+impl Database for One {
+    fn id(&self) -> &str {
+        self.id
+    }
+
+    async fn open(&self) -> Result<Arc<Db>, Refused> {
+        let mut open = self.open.lock().await;
+        if let Some(db) = &*open {
+            return Ok(db.clone());
+        }
+        let db = Db::open(&self.pool, self.store.clone())?;
+        *open = Some(db.clone());
+        let (slot, it) = (self.open.clone(), db.clone());
+        tokio::spawn(async move {
+            loop {
+                it.idle(Duration::from_millis(300)).await;
+                if it.try_close() {
+                    *slot.lock().await = None;
+                    return;
+                }
+            }
+        });
+        Ok(db)
+    }
+
+    fn used(&self, u: Usage) {
+        self.read.fetch_add(u.rows_read, Relaxed);
+        self.written.fetch_add(u.rows_written, Relaxed);
+    }
+}
+
+#[async_trait::async_trait]
+impl Databases for Node {
+    async fn find(&self, _: Option<&str>, token: Option<&str>) -> Result<Caller, Refused> {
+        self.asked.fetch_add(1, Relaxed);
+        if token.is_some() && token == self.revoked.lock().as_deref() {
+            return Err(Refused::unauthorized());
+        }
+        match token {
+            Some("full") => Ok(Caller { database: self.a.clone(), read_only: false }),
+            Some("reader") => Ok(Caller { database: self.a.clone(), read_only: true }),
+            Some("other") => Ok(Caller { database: self.b.clone(), read_only: false }),
+            _ => Err(Refused::unauthorized()),
+        }
+    }
+}
+
+pub async fn start(change: impl FnOnce(&mut Config)) -> (Arc<Node>, SocketAddr) {
+    let mut worker = sqlite_worker::Config::new(Program::test());
+    worker.warm = Duration::ZERO;
+    let pool = Pool::new(worker);
+    let one = |id| Arc::new(One { id, store: Store::memory(Duration::from_millis(3)), pool: pool.clone(), open: Arc::default(), read: AtomicU64::new(0), written: AtomicU64::new(0) });
+    let node = Arc::new(Node { a: one("a"), b: one("b"), pool: pool.clone(), asked: AtomicUsize::new(0), revoked: Default::default() });
+    let mut cfg = Config::default();
+    change(&mut cfg);
+    let router = Server::new(node.clone(), cfg).router();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    (node, at)
+}
