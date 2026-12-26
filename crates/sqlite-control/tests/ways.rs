@@ -93,25 +93,25 @@ async fn half_a_body_is_counted_and_given_up_on_every_way_in() {
             let (id, token) = make().await;
             ways.spawn(async move {
                 let path = if control { format!("/v1/sqlite/databases/{id}/query") } else { "/query".into() };
-                let (mut half, mut refused) = (vec![], None);
-                let start = Instant::now();
+                let mut halves = tokio::task::JoinSet::new();
                 for _ in 0..3 {
-                    let mut s = TcpStream::connect(at).await.unwrap();
-                    s.write_all(head(&path, &token, "application/json", (!chunked).then_some(8_000_000)).as_bytes()).await.unwrap();
-                    // (Refused in the middle of it, it isn't read any further.)
-                    let _ = s.write_all(&piece(&vec![b' '; 7_500_000], chunked)).await;
-                    match answer(&mut s, Duration::from_millis(500)).await {
-                        Some(said) => refused = Some(said),
-                        None => half.push(s),
-                    }
+                    let (head, half) = (head(&path, &token, "application/json", (!chunked).then_some(8_000_000)), piece(&vec![b' '; 7_500_000], chunked));
+                    halves.spawn(async move {
+                        let mut s = TcpStream::connect(at).await.unwrap();
+                        let start = Instant::now();
+                        s.write_all(head.as_bytes()).await.unwrap();
+                        // (Refused in the middle of it, it isn't read any further.)
+                        let _ = s.write_all(&half).await;
+                        let said = answer(&mut s, Duration::from_secs(50)).await.expect("an answer");
+                        (start.elapsed(), said)
+                    });
                 }
-                assert_eq!(half.len(), 2, "{what}, chunked: {chunked}: so many were taken");
-                assert!(refused.as_ref().is_some_and(|r| r.is_empty() || r.contains("503")), "{what}, chunked: {chunked}: {refused:?}");
-                for mut s in half {
-                    let said = answer(&mut s, Duration::from_secs(40).saturating_sub(start.elapsed())).await;
-                    assert!(said.as_ref().is_some_and(|s| s.contains("408")), "{what}, chunked: {chunked}: {said:?}");
-                }
-                println!("{what}, chunked: {chunked}: two of 7.5 MB were taken, then {refused:?}; given up after {:?}", start.elapsed());
+                let mut said = halves.join_all().await;
+                said.sort();
+                println!("{what}, chunked: {chunked}: {said:?}");
+                let (body_time, (refused, late)) = (Duration::from_secs(30), said.split_first().unwrap());
+                assert!(refused.0 < body_time && (refused.1.is_empty() || refused.1.contains("503")), "{what}, chunked: {chunked}: one is too many: {refused:?}");
+                assert!(late.iter().all(|(after, said)| *after >= body_time && said.contains("408")), "{what}, chunked: {chunked}: two are given up: {late:?}");
             });
         }
     }
