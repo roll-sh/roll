@@ -37,6 +37,11 @@ describe("inline", () => {
     ]);
   });
 
+  it("reads an address without a host as text", () => {
+    expect(parseInline("starts with https:// or")).toEqual([{ t: "text", v: "starts with https:// or" }]);
+    expect(parseInline("https://<host>/x")).toEqual([{ t: "text", v: "https://<host>/x" }]);
+  });
+
   it("drops unsafe link targets but keeps their text", () => {
     expect(parseInline("[click](javascript:alert(1))")).toEqual([{ t: "text", v: "click" }, { t: "text", v: ")" }]);
     expect(parseInline("[x](data:text/html,hi)")).toEqual([{ t: "text", v: "x" }]);
@@ -135,7 +140,7 @@ describe("roll review bodies", () => {
     expect(t.head.map(inlineText)).toEqual(["File", "Change"]);
     expect(t.rows.map((r) => r.map(inlineText))).toEqual([
       ["a|b.rs", "Adds x"],
-      ["c.rs", ""],
+      ["c.rs"],
     ]);
     expect(t.rows[0][0]).toEqual([{ t: "code", v: "a|b.rs" }]);
   });
