@@ -48,7 +48,12 @@ impl Daemon {
     }
 
     pub async fn send(&mut self, f: &DaemonFrame) {
-        self.ws.send(Message::text(serde_json::to_string(f).unwrap())).await.unwrap();
+        assert!(self.try_send(f).await, "the link is closed");
+    }
+
+    /// [`Self::send`] on a link the relay may have closed: whether it was still open.
+    pub async fn try_send(&mut self, f: &DaemonFrame) -> bool {
+        self.ws.send(Message::text(serde_json::to_string(f).unwrap())).await.is_ok()
     }
 
     /// Any text, as a daemon that speaks something else would send it.

@@ -144,10 +144,19 @@ impl Node {
     /// membership stops without a goodbye (no `Lost`, no release: its leases expire).
     fn kill(&self) {
         self.dead.store(true, Ordering::SeqCst);
-        self.accept.abort();
-        for c in self.conns.lock().drain(..) {
-            c.abort();
-        }
+        // Closed once this returns, as a dead process's are: a request sent after it finds no port,
+        // never a connection that's about to be reset.
+        let closed = |t: &AbortHandle| {
+            t.abort();
+            let until = Instant::now() + Duration::from_secs(5);
+            while !t.is_finished() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        closed(&self.accept);
+        let conns: Vec<AbortHandle> = self.conns.lock().drain(..).collect();
+        conns.iter().for_each(AbortHandle::abort);
+        conns.iter().for_each(closed);
         self.cluster().fault_kill();
     }
 }

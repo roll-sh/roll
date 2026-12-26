@@ -677,8 +677,9 @@ pub struct FakeApps {
     pub flow_runs: Mutex<Vec<FlowRunAsked>>,
     /// The sign-in each flows' run was asked to take first: its preview, its service and the sign-in.
     pub flow_logins: Mutex<Vec<(String, String, Option<roll_previews::ports::Login>)>>,
-    /// How long each flows' run takes (ms; 0: at once), and the most that ran side by side.
-    pub flow_ms: std::sync::atomic::AtomicU64,
+    /// How many flows' runs have to be going at once before one goes on (0: none waits), and the
+    /// most that ran side by side while it was set.
+    pub flows_together: AtomicUsize,
     pub flows_now: AtomicUsize,
     pub flows_peak: AtomicUsize,
     /// The other browsers' run fails (no `browser:` pages come back).
@@ -958,11 +959,18 @@ impl Apps for FakeApps {
             self.flows.lock().push((preview.to_string(), opts.flows.clone()));
             self.flow_runs.lock().push((preview.to_string(), service.to_string(), opts.engine.clone(), opts.flows.iter().map(|f| f.name.clone()).collect()));
             self.flow_logins.lock().push((preview.to_string(), service.to_string(), opts.login.clone()));
-            let ms = self.flow_ms.load(Ordering::SeqCst);
-            if ms > 0 {
+            let together = self.flows_together.load(Ordering::SeqCst);
+            if together > 0 {
                 let now = self.flows_now.fetch_add(1, Ordering::SeqCst) + 1;
                 self.flows_peak.fetch_max(now, Ordering::SeqCst);
-                tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while self.flows_peak.load(Ordering::SeqCst) < together && self.flows_together.load(Ordering::SeqCst) > 0 {
+                    if std::time::Instant::now() >= until {
+                        // They go in turn: no other waits as long, and the test reads the peak.
+                        self.flows_together.store(0, Ordering::SeqCst);
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
                 self.flows_now.fetch_sub(1, Ordering::SeqCst);
             }
         }
