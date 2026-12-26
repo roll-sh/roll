@@ -1,0 +1,605 @@
+# a unique row that is found: only the record
+A begin
+A read pk 20 x
+B insert 15
+B insert 25
+B read pk 20 s nowait
+B read pk 20
+B update pk 20
+A commit
+
+# a unique key without a row: the gap
+A begin
+A read pk 15 x
+B begin
+B read pk 15 x
+B read pk 20 x
+B insert 12
+A commit
+
+# two gaps, two inserts: a deadlock
+A begin
+B begin
+A read pk 15 x
+B read pk 16 x
+A insert 15
+B insert 16
+
+# the gap after the last record
+A begin
+A read pk 35 x
+B insert 40
+A rollback
+
+# a range takes the records in it and the gaps around them
+A begin
+A read pk 15..25 x
+B begin
+B read pk 30 x nowait
+B read pk 10 x nowait
+C begin
+C insert 27
+A commit
+B commit
+C commit
+
+# a range that starts at a record
+A begin
+A read pk 20..29 x
+B begin
+B insert 15
+C insert 25
+A commit
+
+# a range that ends at a record
+A begin
+A read pk 12..20 x
+B begin
+B read pk 30 x nowait
+B insert 25
+C insert 11
+A commit
+
+# an open range to the end
+A begin
+A read pk 20<.. x
+B begin
+B read pk 20 x nowait
+B insert 15
+B insert 50
+A commit
+
+# the whole table
+A begin
+A read pk .. s
+B begin
+B read pk 20 s nowait
+B insert 5
+A commit
+
+# backwards
+A begin
+A read pk 10<..20 x desc
+B begin
+B read pk 10 x nowait
+B read pk 30 x nowait
+B insert 25
+C insert 15
+A commit
+
+# backwards, one row
+A begin
+A read pk .. x desc limit 1
+B begin
+B read pk 20 x nowait
+B insert 15
+B insert 25
+C insert 35
+A commit
+
+# a limit stops the locks
+A begin
+A read pk .. x limit 1
+B begin
+B read pk 20 x nowait
+B insert 15
+B insert 5
+A commit
+
+# read committed locks records only
+A begin rc
+A read pk 15..25 x
+B begin
+B insert 15
+B insert 25
+B read pk 30 x nowait
+B update pk 20
+A commit
+
+# read committed lets go of rows that don't match, and doesn't wait for a row to skip it
+A begin rc
+A read pk 15 x
+B insert 15
+A commit
+
+# a non-unique index: the matches, their gaps, the gap after them
+A begin
+A read k 20 x
+B begin
+B insert 21 k=15
+C insert 22 k=25
+A commit
+B commit
+
+# a non-unique index: other rows and gaps beyond are free
+A begin
+A read k 20 x
+B begin
+B insert 5 k=5
+B insert 35 k=35
+B read pk 30 x nowait
+B read pk 20 x nowait
+A commit
+
+# a non-unique index at read committed
+A begin rc
+A read k 20 x
+B begin
+B insert 21 k=20
+B read pk 20 s nowait
+A commit
+
+# the unique secondary index
+A begin
+A read u 20 x
+B begin
+B insert 15
+B insert 25
+B read pk 20 s nowait
+A commit
+
+# a uniqueness check waits for the other insert, then fails
+A begin
+A insert 15
+B begin
+B insert 15
+A commit
+C read pk 15 x nowait
+C read pk 15 s nowait
+C insert 12
+B commit
+
+# a uniqueness check waits for the other insert, then succeeds
+A begin
+A insert 15
+B begin
+B insert 15
+A rollback
+B commit
+C read pk ..
+
+# a duplicate leaves a shared lock on the row
+A begin
+A insert 20
+B read pk 20 s nowait
+B read pk 20 x nowait
+B insert 15
+B insert 25
+A commit
+
+# a duplicate in a secondary index leaves a shared lock there
+A begin
+A insert 15 u=20
+B begin
+B read u 20 s nowait
+B read u 20 x nowait
+B insert 16 k=16 u=16
+A commit
+
+# a duplicate at read committed
+A begin rc
+A insert 20
+B begin
+B read pk 20 s nowait
+B read pk 20 x nowait
+A commit
+
+# three inserts of one key, the first rolls back: a deadlock of the two shared locks
+A begin
+A insert 15
+B begin
+B insert 15
+C begin
+C insert 15
+A rollback
+
+# upsert takes the row exclusively
+A begin
+A upsert 20
+B read pk 20 s nowait
+B insert 15
+B insert 25
+A commit
+
+# replace takes the row exclusively
+A begin
+A replace 20
+B read pk 20 s nowait
+B insert 25
+A commit
+
+# upsert into a gap
+A begin
+A upsert 15
+B begin
+B upsert 17
+B upsert 12
+A commit
+
+# nowait and skip locked
+A begin
+A update pk 20
+B begin
+B read pk .. x nowait
+B read pk .. x skip
+B read pk 20 x skip
+B read pk .. s skip limit 1
+A commit
+
+# skip locked at read committed gives each worker its own row
+A begin rc
+A read pk .. x skip limit 1
+B begin rc
+B read pk .. x skip limit 1
+C begin rc
+C read pk .. x skip limit 1
+D begin rc
+D read pk .. x skip limit 1
+
+# two updates in opposite order: the one that closes the circle
+A begin
+B begin
+A update pk 10
+B update pk 20
+A update pk 20
+B update pk 10
+A read pk ..
+
+# the smaller transaction is the victim
+A begin
+B begin
+B update pk 20
+A update pk 10
+A update pk 30
+A insert 40
+A insert 50
+B update pk 10
+A update pk 20
+
+# the smaller transaction is the victim, also when it is the one waiting
+A begin
+B begin
+A update pk 10
+A update pk 30
+A insert 40
+A insert 50
+B update pk 20
+B update pk 10
+A update pk 20
+A commit
+C read pk ..
+
+# a circle of three
+A begin
+B begin
+C begin
+A update pk 10
+B update pk 20
+C update pk 30
+A update pk 20
+B update pk 30
+C update pk 10
+B commit
+A commit
+
+# two shared locks, both want more
+A begin
+B begin
+A read pk 20 s
+B read pk 20 s
+A update pk 20
+B update pk 20
+A commit
+
+# a shared lock held, another waits for exclusive, the holder wants exclusive
+A begin
+B begin
+A read pk 20 s
+B update pk 20
+A update pk 20
+A commit
+
+# a shared request behind a waiting exclusive one
+A begin
+B begin
+C begin
+A read pk 20 s
+B read pk 20 x
+C read pk 20 s
+A commit
+B commit
+
+# the lock wait timeout undoes the statement, not the transaction
+A begin
+A update pk 20
+B timeout 1
+B begin
+B update pk 10
+B update pk 20
+B read pk 10..20
+A commit
+B update pk 20
+B commit
+C read pk ..
+
+# a statement that timed out half way is undone, its locks stay
+A begin
+A update pk 30
+B timeout 1
+B begin
+B update pk ..
+B read pk ..
+C read pk 10 x nowait
+B commit
+
+# repeatable read: the snapshot of the first read
+A begin
+B update pk 20
+A read pk ..
+B update pk 20
+B insert 15
+A read pk ..
+A read pk .. s
+A update pk 20
+A read pk ..
+A commit
+A read pk ..
+
+# a snapshot from the start
+A snapshot
+B update pk 20
+A read pk ..
+A commit
+A read pk ..
+
+# read committed: a snapshot for each statement
+A begin rc
+A read pk 20
+B update pk 20
+A read pk 20
+B begin
+B update pk 20
+A read pk 20
+B commit
+A read pk 20
+
+# read uncommitted sees what isn't committed
+A begin ru
+B begin
+B update pk 20
+B insert 15
+B delete pk 10
+A read pk ..
+B rollback
+A read pk ..
+
+# serializable: a plain read locks
+A begin ser
+A read pk 20
+B begin
+B read pk 20 s nowait
+B read pk 20 x nowait
+B insert 15
+A commit
+
+# a phantom can't come: serializable
+A begin ser
+A read pk 15..25
+B insert 17
+A read pk 15..25
+A commit
+
+# an update of rows a snapshot doesn't see makes them visible
+A begin
+A read pk ..
+B insert 25
+A update pk 25
+A read pk ..
+A commit
+
+# savepoint: the changes go, the locks stay
+A begin
+A update pk 10
+A save
+A update pk 20
+A insert 15
+A back
+A read pk ..
+B read pk 20 x nowait
+C insert 15
+A commit
+
+# a deleted row: others wait, then find the gap
+A begin
+A delete pk 20
+B begin
+B read pk 20 x
+A commit
+C insert 20
+B commit
+
+# a deleted row can be inserted again by its deleter
+A begin
+A delete pk 20
+A insert 20
+A read pk ..
+B insert 20
+A commit
+
+# insert after someone's delete waits for it
+A begin
+A delete pk 20
+B begin
+B insert 20
+A commit
+B commit
+C read pk ..
+
+# delete where nothing is locks the gap
+A begin
+A delete pk 15
+B begin
+B insert 17
+A commit
+
+# delete where nothing is, at read committed
+A begin rc
+A delete pk 15
+B begin
+B insert 17
+A commit
+
+# an insert waits behind a waiting next-key lock
+A begin
+A read pk 20 x
+B begin
+B read pk 15..25 x
+C begin
+C insert 15
+A commit
+B commit
+
+# an update through the non-unique index
+A begin
+A update k 20
+B begin
+B insert 21 k=20
+A commit
+
+# read committed update through the primary key passes rows it doesn't match
+A begin rc
+A update pk 20
+B begin rc
+B update k 10
+B update pk 30
+B read pk ..
+A commit
+
+# waiters are served in order
+A begin
+A update pk 20
+B begin
+B update pk 20
+C begin
+C update pk 20
+A commit
+B commit
+C read pk 20
+C commit
+
+# many sharers, one writer
+A begin
+B begin
+A read pk 20 s
+B read pk 20 s
+C update pk 20
+A commit
+B commit
+
+# the insert's own row is locked for others
+A begin
+A insert 15
+B begin
+B read pk 15 s nowait
+B read pk 15 x skip
+B read pk .. x skip
+B insert 12
+B insert 17
+A commit
+
+# backwards, from a record to a record
+A begin
+A read pk 10..20 x desc
+B begin
+B insert 5
+B insert 25
+A commit
+
+# backwards at read committed
+A begin rc
+A read pk 10<..20 x desc
+B begin
+B read pk 10 x nowait
+B insert 15
+B insert 25
+A commit
+
+# a non-unique index without a match: the gap
+A begin
+A read k 15 x
+B begin
+B read pk 20 x nowait
+B insert 16 k=17
+A commit
+
+# a non-unique index, backwards
+A begin
+A read k 20 x desc
+B begin
+B read k 10 x nowait
+B insert 25
+A commit
+
+# a delete of a range
+A begin
+A delete pk 15..25
+B begin
+B read pk 20 x skip
+B insert 17
+A commit
+C read pk ..
+
+# read committed: an update looks at a locked row as it was committed, and waits only if that matches
+A begin
+A update pk 20
+B begin rc
+B update pk .. if v=1
+C begin rc
+C update pk .. if v=0
+A commit
+C commit
+D read pk ..
+
+# repeatable read: an update waits for every row it passes
+A begin
+A update pk 20
+B begin
+B update pk .. if v=1
+A commit
+B commit
+C read pk ..
+
+# read committed: rows that don't match are let go
+A begin rc
+A read pk .. x if v=5
+B begin
+B read pk .. x nowait
+A commit
+
+# repeatable read: rows that don't match stay locked
+A begin
+A read pk .. x if v=5
+B begin
+B read pk 20 x nowait
+B insert 40
+A commit

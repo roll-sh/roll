@@ -1,1 +1,66 @@
 //! MySQL 8.4's SQL: lexer, syntax tree, parser (docs/databases/README.md).
+//!
+//! Written from the reference manual's syntax chapters and by asking a real 8.4.13 server; nothing
+//! here comes from MySQL's source, its grammar files or anything made from them.
+//!
+//! ```text
+//!   text ──lexer──▶ tokens ──parser──▶ ast::Statement ──print──▶ text, as SHOW CREATE VIEW has it
+//! ```
+//!
+//! The text is UTF-8 outside string literals and comments: a connection with another
+//! `character_set_client` has its statements converted before they come here.
+
+pub mod ast;
+mod error;
+
+pub use error::ParseError;
+
+/// What of the session changes how text reads: the parts of `sql_mode` that do, and a bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mode {
+    /// `"…"` is a name, not a string.
+    pub ansi_quotes: bool,
+    /// `\` in a string is a character like any other.
+    pub no_backslash_escapes: bool,
+    /// `||` is CONCAT, not OR.
+    pub pipes_as_concat: bool,
+    /// `COUNT (*)` is a call; and the names of such functions are reserved.
+    pub ignore_space: bool,
+    /// NOT binds as closely as `!`.
+    pub high_not_precedence: bool,
+    /// `REAL` is FLOAT, not DOUBLE.
+    pub real_as_float: bool,
+    /// The highest tree the parser makes. A recursive walk of one has a stack this many calls deep.
+    pub max_depth: u32,
+}
+
+impl Default for Mode {
+    fn default() -> Mode {
+        Mode {
+            ansi_quotes: false,
+            no_backslash_escapes: false,
+            pipes_as_concat: false,
+            ignore_space: false,
+            high_not_precedence: false,
+            real_as_float: false,
+            max_depth: 256,
+        }
+    }
+}
+
+/// One statement of a text, and where the next begins.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Parsed {
+    pub statement: ast::Statement,
+    /// How many `?` it has.
+    pub params: u32,
+    /// Where the text after its `;` begins, or `None` when nothing but blanks and comments follows.
+    pub next: Option<usize>,
+}
+
+/// Parses the first statement of `sql`. A server that takes several in one text runs this one, then
+/// parses `sql[next..]`: a syntax error stops only the statements from it on.
+pub fn parse(sql: &[u8], mode: &Mode) -> Result<Parsed, ParseError> {
+    let _ = (sql, mode);
+    Err(ParseError::unsupported("the parser (not written yet)"))
+}
