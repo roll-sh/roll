@@ -1,74 +1,117 @@
-//! rv-worker's third look: each test says what should hold, and fails where it doesn't. (The earlier ones are in `bounds.rs`.)
+//! rv-worker's fourth look: do the workers end with rolld, however it ends? (rolld is this test binary, started once more.)
 
 mod common;
 
 use sqlite_worker::*;
-use std::sync::Arc;
-use std::time::Duration;
+use std::io::{BufRead, BufReader};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 test_worker!();
 
-const BOUNDS: Bounds = Bounds { read_only: false, time_ms: 20_000, answer_bytes: 32 << 20, truncate: true };
+const ROLE: &str = "RV_ROLLD";
 
-/// The fleet's 4 GB node, as rolld sizes it.
-fn small_node() -> Arc<Pool> {
-    let mut cfg = Config::new(Program::test());
-    cfg.warm = Duration::ZERO;
-    cfg.memory = Share { node: 316 << 20, owner: 158 << 20, database: 128 << 20 };
-    Pool::new(cfg)
-}
-
-async fn open(pool: &Arc<Pool>, owner: &str) -> Arc<Db> {
-    Db::open_of(pool, Who::new(owner, owner), common::database().await, |_| {}).unwrap()
-}
-
-/// An answer of `rows` times 1 MB, as its client still reads it: its connection is given back.
-async fn answer(db: &Arc<Db>, rows: usize, time_ms: u64) -> Result<Answer, String> {
-    let mut c = db.connect().await.map_err(|e| e.to_string())?;
-    let sql = format!("WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < {rows}) SELECT zeroblob(750000) FROM s");
-    c.execute(Statement::new(sql, vec![]), Bounds { time_ms, ..BOUNDS }).await.map_err(|e| e.to_string())
-}
-
-/// A. Two owners whose clients read slowly don't keep all the others from answers of 5 MB, nor of 1 MB.
+/// Plays rolld when it's told to: it has two databases in use, says so, and does as told.
 #[tokio::test(flavor = "multi_thread")]
-async fn two_slow_readers_leave_room_for_other_answers() {
-    let pool = small_node();
-    let (x, y) = (open(&pool, "x").await, open(&pool, "y").await);
-    let held = (answer(&x, 28, 20_000).await.unwrap(), answer(&y, 28, 20_000).await.unwrap());
-    let z = open(&pool, "z").await;
-    let five = answer(&z, 5, 3000).await.map(|a| a.rows.len());
-    println!("answers: two owners hold 28 MB each; a third's of 5 MB: {five:?}");
-    // Others who want as much wait for it, and hold what is smaller meanwhile.
-    let mut others = tokio::task::JoinSet::new();
-    for i in 0..10 {
-        let db = open(&pool, &format!("o{i}")).await;
-        others.spawn(async move { answer(&db, 5, 12_000).await.map(|_| ()) });
+async fn plays_rolld() {
+    let Ok(how) = std::env::var(ROLE) else { return };
+    let mut cfg = Config::new(Program::test());
+    cfg.limits.connections = 3;
+    let pool = Pool::new(cfg);
+    let mut all = vec![];
+    for _ in 0..2 {
+        let db = Db::open(&pool, common::database().await, |_| {}).unwrap();
+        let mut c = db.connect().await.unwrap();
+        c.execute(Statement::new("SELECT 1", vec![]), Bounds { read_only: true, time_ms: 5000, answer_bytes: 1 << 20, truncate: false }).await.unwrap();
+        all.push((db, c));
     }
-    tokio::time::sleep(Duration::from_secs(5)).await;
-    let one = answer(&z, 1, 3000).await.map(|a| a.rows.len());
-    println!("answers: with ten more owners waiting for 5 MB, one of 1 MB: {one:?}");
-    let small = z.connect().await.unwrap().execute(Statement::new("SELECT 1", vec![]), BOUNDS).await.map(|a| a.rows.len());
-    println!("answers: and SELECT 1: {small:?}");
-    others.abort_all();
-    drop(held);
-    assert!(five.is_ok() && one.is_ok() && small.is_ok());
+    if how == "busy" {
+        // One of them is in the middle of a function that hears nothing.
+        let (_, mut c) = all.pop().unwrap();
+        tokio::spawn(async move {
+            let like = "SELECT replace(hex(zeroblob(4000000)), '0', 'a') LIKE '%' || replace(hex(zeroblob(20000)), '0', 'a') || 'b'";
+            let _ = c.execute(Statement::new(like, vec![]), Bounds { read_only: true, time_ms: 60_000, answer_bytes: 1 << 20, truncate: false }).await;
+        });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    eprintln!("RV up");
+    // (Whoever looks for its processes has a moment for that.)
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    if how == "exits" {
+        std::process::exit(0);
+    }
+    if how == "aborts" {
+        std::process::abort();
+    }
+    tokio::time::sleep(Duration::from_secs(60)).await;
 }
 
-/// B. What one owner leaves of a 4 GB node for what others send. (Known: 16 MB isn't.)
-#[tokio::test]
-async fn what_one_owner_leaves_for_requests() {
-    let pool = small_node();
-    let mut held = vec![];
-    let mut size = 64 << 20;
-    while size >= 4 << 10 {
-        match pool.memory().take(&Who::new("x", "x"), size) {
-            Ok(h) => held.push(h),
-            Err(_) => size /= 2,
+/// The value of a line of /proc/<pid>/status.
+fn status(pid: u32, what: &str) -> Option<String> {
+    let all = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    all.lines().find_map(|l| Some(l.strip_prefix(what)?.strip_prefix(':')?.trim().to_string()))
+}
+
+fn children(parent: u32) -> Vec<u32> {
+    let all = std::fs::read_dir("/proc").unwrap().flatten().filter_map(|e| e.file_name().to_str()?.parse().ok());
+    all.filter(|pid| status(*pid, "PPid") == Some(parent.to_string())).collect()
+}
+
+fn there(pid: u32) -> bool {
+    status(pid, "State").is_some_and(|s| !s.starts_with('Z'))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn workers_end_with_rolld() {
+    if std::env::var(ROLE).is_ok() || is_worker() {
+        return;
+    }
+    let me = std::env::current_exe().unwrap();
+    for (how, signals) in [("exits", &[][..]), ("aborts", &[]), ("killed", &[libc::SIGKILL]), ("terminated", &[libc::SIGTERM]), ("busy", &[libc::SIGKILL])] {
+        let mut rolld = Command::new(&me).args(["--exact", "plays_rolld", "--nocapture", "--test-threads=1"]).env(ROLE, how).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
+        // (Their numbers are taken while it's still there.)
+        let pid = rolld.id();
+        let (found, looked) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut all = vec![];
+            while there(pid) {
+                let nursery = children(pid);
+                let now: Vec<u32> = nursery.iter().copied().chain(nursery.iter().flat_map(|n| children(*n))).collect();
+                if now.len() > all.len() {
+                    all = now;
+                }
+                if all.len() == 3 {
+                    let _ = found.send(all.clone());
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let _ = found.send(all);
+        });
+        let mut lines = BufReader::new(rolld.stderr.take().unwrap()).lines();
+        assert!(lines.any(|l| l.unwrap().contains("RV up")), "{how}");
+        let workers = looked.recv_timeout(Duration::from_secs(10)).unwrap();
+        if how == "terminated" {
+            // A service's SIGTERM goes to all of them: only rolld heeds it.
+            for w in &workers {
+                unsafe { libc::kill(*w as i32, libc::SIGTERM) };
+            }
+            std::thread::sleep(Duration::from_millis(500));
+            assert!(workers.iter().all(|w| there(*w)), "they wait for rolld");
         }
+        for s in signals {
+            unsafe { libc::kill(pid as i32, *s) };
+        }
+        rolld.wait().unwrap();
+        let start = Instant::now();
+        // (Gone for a while: one that is just ending can look gone and there by turns.)
+        let mut gone = 0;
+        while gone < 50 && start.elapsed() < Duration::from_secs(5) {
+            gone = if workers.iter().any(|w| there(*w)) { 0 } else { gone + 1 };
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let left: Vec<_> = workers.iter().filter(|w| there(**w)).collect();
+        println!("end: rolld {how}: {} processes, all gone for 100 ms after {:?}, left: {left:?}", workers.len(), start.elapsed());
+        assert!(workers.len() == 3 && left.is_empty(), "{how}: {workers:?}, {left:?}");
     }
-    println!("requests: one owner holds {} MB", pool.memory().held() >> 20);
-    for mb in [32, 16, 8, 4, 2, 1] {
-        println!("requests: another's of {mb} MB: {:?}", pool.memory().take(&Who::new("y", "y"), mb << 20).map(|_| ()));
-    }
-    assert!(pool.memory().take(&Who::new("y", "y"), 1 << 20).is_ok());
 }
