@@ -3695,9 +3695,17 @@ impl Ddl<'_, '_> {
             let vals: Vec<Value> = vals
                 .iter()
                 .zip(&colls)
-                .map(|(v, c)| match c {
-                    Some(c) => crate::types::collation::key_value(c, v),
-                    None => v.clone(),
+                .zip(ref_cols)
+                .map(|((v, c), r)| {
+                    // (A bpchar's trailing spaces don't count.)
+                    let v = match v {
+                        Value::Text(s) if matches!(parent.columns[*r].ty, DataType::Bpchar(_)) => Value::text(crate::types::text::bpchar_trim(s)),
+                        v => v.clone(),
+                    };
+                    match c {
+                        Some(c) => crate::types::collation::key_value(c, &v),
+                        None => v,
+                    }
                 })
                 .collect();
             key_bytes(&vals)

@@ -1974,25 +1974,10 @@ fn column_end_by_index(t: &Table, col: usize, min: bool, count: bool, ctx: &Exec
     end_of_index(t, &ix, EndOf::Column(col), min, count, ctx)
 }
 
-/// A type whose end an index's first entries give (`column_end_by_index`, `index_end`).
+/// A type whose end an index's first entries give (`column_end_by_index`, `index_end`): its keys
+/// are in its order.
 fn end_type(ty: &crate::types::DataType) -> bool {
-    use crate::types::DataType as T;
-    matches!(
-        ty,
-        T::Int2
-            | T::Int4
-            | T::Int8
-            | T::Oid
-            | T::Float4
-            | T::Float8
-            | T::Numeric(_)
-            | T::Date
-            | T::Timestamp(_)
-            | T::Timestamptz(_)
-            | T::Text
-            | T::Varchar(_)
-            | T::Bpchar(_)
-    )
+    matches!(ty, crate::types::DataType::Bpchar(_)) || (ty.keyed_in_order() && ty.equal_keys())
 }
 
 /// The end of an index expression (`VarRef::expr`): the first key column of index `ix`, read

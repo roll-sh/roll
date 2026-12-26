@@ -17,7 +17,7 @@ use crate::sql::plan::{
     BoundIndex, ConflictAction, CopyLines, DeletePlan, InsertPlan, OldNew, PartLeaf, PartRouter, PartRouting, PartTarget,
     RowMark, TableRules, UpdatePlan, Wait,
 };
-use crate::storage::keys::{encode_value, index_prefix, prefix_end};
+use crate::storage::keys::{encode_index_value, encode_value, index_prefix, prefix_end};
 use crate::txn::{DeferredFk, Taken};
 use crate::txn::locks::{LockMode, RowLockMode, WaitPolicy};
 use crate::types::text::format_value;
@@ -2701,11 +2701,6 @@ fn find_parent(
         }
         let txn = ctx.txn.borrow();
         let latest = txn.get_latest(dkey)?;
-        let enc = |v: &Value| {
-            let mut out = Vec::new();
-            encode_value(&mut out, v, false);
-            out
-        };
         let key_matches = |bytes: &[u8]| -> Result<bool> {
             if nondet {
                 return Ok(true);
@@ -2714,7 +2709,7 @@ fn find_parent(
             Ok(cols
                 .iter()
                 .zip(&vals)
-                .all(|(c, v)| row.get(*c).is_some_and(|r| enc(r) == enc(v))))
+                .all(|(c, v)| row.get(*c).is_some_and(|r| ri_equal(None, &parent.columns[*c].ty, r, v))))
         };
         // REPEATABLE READ (a partitioned referenced table, read over the latest snapshot):
         // a row deleted, or its key changed, by the transaction the lock waited for is
@@ -2860,6 +2855,22 @@ fn ri_colls(
     v.iter().any(Option::is_some).then_some(v)
 }
 
+/// Whether two non-NULL values of a key column of type `ty` are equal, as the RI queries' `=` has
+/// it: under `coll` where it is nondeterministic, a bpchar without its trailing spaces.
+fn ri_equal(coll: Option<&crate::types::collation::Collation>, ty: &DataType, a: &Value, b: &Value) -> bool {
+    if a.is_null() || b.is_null() {
+        return false;
+    }
+    if let (DataType::Bpchar(_), Value::Text(x), Value::Text(y)) = (ty, a, b) {
+        let (x, y) = (crate::types::text::bpchar_trim(x), crate::types::text::bpchar_trim(y));
+        return x == y || coll.is_some_and(|c| c.strcoll(x, y) == std::cmp::Ordering::Equal);
+    }
+    match coll {
+        Some(coll) => crate::types::collation::eq_values(coll, a, b),
+        None => a.cmp_total(b) == std::cmp::Ordering::Equal,
+    }
+}
+
 /// Rows of `t` whose `cols` equal `vals` (latest committed state plus our writes).
 fn scan_matching(
     t: &Table,
@@ -2871,43 +2882,43 @@ fn scan_matching(
     let cat = ctx.catalog();
     let mut out = Vec::new();
     let nondet = ri_colls(t, cols, ctx);
-    // An index whose leading columns are exactly `cols` (not for keys equal beyond their
-    // bytes).
+    let matches = |row: &Row| {
+        cols.iter().zip(vals).enumerate().all(|(i, (c, v))| {
+            let ty = &t.columns[*c].ty;
+            let coll = nondet.as_ref().and_then(|n| n[i].as_deref());
+            coerce_key(v, ty, ctx).is_ok_and(|v| ri_equal(coll, ty, &row[*c], &v))
+        })
+    };
+    // An index whose leading columns are exactly `cols`, keyed so that equal values share a key.
     // (The primary key's index is `pkey_index`, not among `indexes`.)
     let pkey = t.pkey_index.and_then(|p| cat.indexes.get(&p).cloned()).filter(|ix| ix.id != 0);
-    for ix in pkey.into_iter().chain(cat.table_indexes(t)).filter(|_| nondet.is_none()) {
-        // (Only an index whose entries are stored has entries to find rows by.)
-        if ix.predicate.is_some() || ix.columns.len() < cols.len() || !matches!(ix.method.as_str(), "btree" | "hash") {
+    for ix in pkey.into_iter().chain(cat.table_indexes(t)) {
+        // (Only an index whose entries are stored has entries to find rows by, and only a valid one
+        // all of them.)
+        if !ix.valid || ix.predicate.is_some() || ix.columns.len() < cols.len() || !matches!(ix.method.as_str(), "btree" | "hash") {
             continue;
         }
-        let lead: Vec<Option<usize>> = ix.columns[..cols.len()]
-            .iter()
-            .map(|c| {
-                if let IndexKey::Column(i) = c.key {
-                    Some(i)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        if !lead.iter().zip(cols).all(|(a, b)| *a == Some(*b)) {
+        let lead = |(c, col): (&crate::catalog::IndexColumn, &usize)| {
+            matches!(c.key, IndexKey::Column(i) if i == *col) && !cat.opclasses.get(&c.opclass).is_some_and(|o| !o.default)
+        };
+        if !ix.columns.iter().zip(cols).all(lead) {
+            continue;
+        }
+        // (Its entries are keyed under the columns' collations, a bpchar's without its trailing
+        // spaces: a key made of the value's bytes found none of them.)
+        let kcolls = if ix.id == 0 { Vec::new() } else { crate::sql::binder::column_key_colls(&cat, t, &ix) };
+        let keyed = |i: usize| kcolls.get(i).and_then(Option::as_ref);
+        let ty = |i: usize| &t.columns[cols[i]].ty;
+        if !(0..cols.len()).all(|i| match (keyed(i), nondet.as_ref().is_some_and(|n| n[i].is_some())) {
+            (None, true) => false,
+            (None, false) => ty(i).equal_keys() || ix.id == 0,
+            (Some(k), _) => k.bpchar || ty(i).equal_keys(),
+        }) {
             continue;
         }
         let mut prefix = index_prefix(t.oid, ix.id);
-        for (v, c) in vals.iter().zip(&ix.columns) {
-            encode_value(
-                &mut prefix,
-                &coerce_key(
-                    v,
-                    &t.columns[match c.key {
-                        IndexKey::Column(i) => i,
-                        _ => 0,
-                    }]
-                    .ty,
-                    ctx,
-                )?,
-                c.desc,
-            );
+        for (i, (v, c)) in vals.iter().zip(&ix.columns).enumerate() {
+            encode_index_value(&mut prefix, &coerce_key(v, ty(i), ctx)?, c.desc, c.nulls_first, keyed(i));
         }
         let entries: Vec<(Vec<u8>, bytes::Bytes)> = ctx
             .txn
@@ -2924,7 +2935,11 @@ fn scan_matching(
                     _ => continue,
                 }
             };
-            out.push((dkey, decode_table_row(t, &bytes)?));
+            let row = decode_table_row(t, &bytes)?;
+            if !matches(&row) {
+                continue;
+            }
+            out.push((dkey, row));
             if first_only {
                 return Ok(out);
             }
@@ -2940,17 +2955,7 @@ fn scan_matching(
     for (k, v) in entries {
         ctx.check()?;
         let row = decode_table_row(t, &v)?;
-        let matches = cols.iter().zip(vals).enumerate().all(|(i, (c, v))| {
-            let rv = &row[*c];
-            !rv.is_null()
-                && coerce_key(v, &t.columns[*c].ty, ctx).is_ok_and(|cv| {
-                    match nondet.as_ref().and_then(|n| n[i].as_ref()) {
-                        Some(coll) => crate::types::collation::eq_values(coll, rv, &cv),
-                        None => rv.cmp_total(&cv) == std::cmp::Ordering::Equal,
-                    }
-                })
-        });
-        if matches {
+        if matches(&row) {
             out.push((k, row));
             if first_only {
                 break;

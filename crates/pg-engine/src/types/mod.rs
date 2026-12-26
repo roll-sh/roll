@@ -206,6 +206,58 @@ impl DataType {
         }
     }
 
+    /// Whether equal values of this type have equal index keys, so that `=` reads one key's range
+    /// (`optimize::eq_probe_ok`): every type's do, unless it is named here. (Numerics are keyed
+    /// without trailing zeros, floats with one zero and one NaN, intervals by their span, strings
+    /// under a nondeterministic collation by their sort keys, an extension's by `ExtType::key`.
+    /// Different values may share a key, arrays of other dimensions: the scan checks its condition
+    /// on each row.)
+    pub fn equal_keys(&self) -> bool {
+        // (A string further inside than its key's collation reaches, `keys::KeyColl`.)
+        fn strings(t: &DataType) -> bool {
+            match t {
+                DataType::Array(e) => strings(e),
+                DataType::Range(r) | DataType::Multirange(r) => strings(&r.subtype),
+                DataType::Row(r) => r.fields.iter().any(|(_, t)| strings(t)),
+                t => t.collatable(),
+            }
+        }
+        match self {
+            // Keyed by its text: 1 and 1.0 are equal.
+            DataType::Jsonb => false,
+            // By its characters: whether trailing spaces count depends on the index
+            // (`paths::bpchar_range_ok`, `IndexBounds::pads`).
+            DataType::Bpchar(_) => false,
+            // A made type's `=` is a function of its own.
+            DataType::Base(b) => b.ext != 0,
+            DataType::Array(e) => matches!(**e, DataType::Bpchar(_)) || e.equal_keys() && !(matches!(**e, DataType::Row(_) | DataType::Range(_) | DataType::Multirange(_)) && strings(e)),
+            DataType::Range(r) | DataType::Multirange(r) => r.subtype.equal_keys() && (r.subtype.is_string() || !strings(&r.subtype)),
+            DataType::Row(r) => r.oid != 0
+                && r.fields.iter().all(|(_, t)| match t {
+                    DataType::Bpchar(_) => true,
+                    t if t.is_string() => true,
+                    t => t.equal_keys() && !strings(t),
+                }),
+            DataType::Record | DataType::Unknown => false,
+            _ => true,
+        }
+    }
+
+    /// Whether the keys of this type are in its order and no two values the order tells apart
+    /// share one, so that `<` and its kin read a range of keys (`optimize::probe_ok`): not where
+    /// `keyed_in_order` says no, not an array's, whose dimensions aren't in its key, not an
+    /// extension's or a tsvector's, whose operators have collations and rules of their own.
+    pub fn range_keys(&self) -> bool {
+        self.keyed_in_order()
+            && self.equal_keys()
+            && match self {
+                DataType::Array(_) | DataType::OidVector | DataType::Int2Vector | DataType::Base(_) | DataType::TsVector | DataType::TsQuery => false,
+                DataType::Row(r) => r.fields.iter().all(|(_, t)| t.range_keys()),
+                DataType::Range(r) | DataType::Multirange(r) => r.subtype.range_keys(),
+                _ => true,
+            }
+    }
+
     /// Whether an index's entries of this type are in the type's order, its `<`. An enum is keyed
     /// by its label and jsonb by its text, bare or inside another type: equal values are together,
     /// but the entries come in another order. Nothing has an order from an index past such a key:

@@ -4461,7 +4461,7 @@ fn fill_bounds(ii: &IndexInfo, quals: &[IClause], from: usize, b: &mut IndexBoun
             }
         };
         if let Some(v) = cs.iter().find_map(|c| match (&c.kind, &c.value) {
-            (Kind::Op("="), Some(v)) if usable(v) && eq_probe_ok(&kt, &v.ty()) => Some(v.clone()),
+            (Kind::Op("="), Some(v)) if usable(v) && (eq_probe_ok(&kt, &v.ty()) || bpchar_range_ok(ii, col, &kt, &v.ty())) => Some(v.clone()),
             _ => None,
         }) {
             pad(b, &v.ty());
@@ -4470,7 +4470,7 @@ fn fill_bounds(ii: &IndexInfo, quals: &[IClause], from: usize, b: &mut IndexBoun
         }
         if let Some(v) = cs.iter().find_map(|c| match (&c.kind, &c.value) {
             (Kind::Saop("="), Some(v))
-                if usable(v) && v.ty().elem().is_some_and(|e| eq_probe_ok(&kt, e)) =>
+                if usable(v) && v.ty().elem().is_some_and(|e| eq_probe_ok(&kt, e) || bpchar_range_ok(ii, col, &kt, e)) =>
             {
                 Some(v.clone())
             }
