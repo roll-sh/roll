@@ -99,8 +99,9 @@ struct Local {
     /// The segment it names it from, and whom to ask for a later one.
     after: Option<u64>,
     shared: Weak<Shared>,
-    /// The last frame on its way into the manifest.
+    /// The last frame on its way into the manifest, and since when.
     trying: Lsn,
+    asked: Option<Moment>,
     budget: Option<Budget>,
     /// The upload it was in last, until it comes back.
     round: u64,
@@ -204,6 +205,14 @@ impl Log {
         self.counters.stats()
     }
 
+    /// How long the oldest write that waits for object storage has been waiting. Some milliseconds are
+    /// ordinary; from about ten seconds on this node can't store commits. For health checks and alarms.
+    pub fn waiting_for(&self) -> Option<Duration> {
+        let i = self.inner.lock();
+        let commits = i.tenants.values().filter_map(|l| l.asked);
+        i.slots.front().map(|s| s.began).into_iter().chain(commits).map(Moment::elapsed).max()
+    }
+
     /// Everything appended so far is stored when this returns (shutdown).
     pub async fn flush(&self) -> Result<()> {
         let waiting: Vec<_> = {
@@ -263,6 +272,7 @@ impl Log {
             after: None,
             shared: Weak::new(),
             trying: 0,
+            asked: None,
             budget: None,
             round: 0,
             next: m.end() + 1,
@@ -363,6 +373,7 @@ impl Log {
         let batches: Vec<Batch> = std::mem::take(&mut l.waiting).into_iter().map(Batch::freeze).collect();
         l.committing = !batches.is_empty();
         l.trying = batches.last().map_or(0, |b| b.last);
+        l.asked = (!batches.is_empty()).then(Moment::now);
         i.unstored -= batches.iter().map(|b| b.raw.len()).sum::<usize>();
         (!batches.is_empty()).then_some(batches)
     }
@@ -373,7 +384,7 @@ impl Log {
         let i = &mut *guard;
         let Ok(l) = i.local(id, handle) else { return };
         l.logged = m.run.is_some();
-        l.trying = 0;
+        (l.trying, l.asked) = (0, None);
         let mut queue = VecDeque::new();
         let last = batches.last().map_or(0, |b| b.last);
         if m.end() >= last {

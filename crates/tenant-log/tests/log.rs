@@ -606,3 +606,46 @@ async fn a_tenant_that_is_only_read_from_does_not_hold_a_takeover_up() {
     // It left the log, so nothing of that was read at all.
     assert!(quiet <= 2, "{quiet} requests");
 }
+
+/// Storage takes requests and doesn't answer, for a while or for long.
+#[tokio::test(start_paused = true)]
+async fn storage_that_does_not_answer_is_asked_again_and_a_client_is_told() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let b = Bucket::new(19, Faults { latency: Duration::from_millis(25), ..Default::default() });
+    let log = Log::start("n1", b.objects(), LogConfig::default()).await.unwrap();
+    for id in [T, "sqlite/other"] {
+        log.create(id, state(0, &[]), HOUR).await.unwrap();
+    }
+    let (t, other) = (log.open(T).await.unwrap().tenant, log.open("sqlite/other").await.unwrap().tenant);
+    let took = async |t: &Tenant| {
+        let began = tokio::time::Instant::now();
+        say(t, "x").await;
+        began.elapsed()
+    };
+    // A commit into the manifest, and later one into the log, whose second copy gets no answer either.
+    for _ in 0..2 {
+        b.hangs.store(2, Relaxed);
+        let first = took(&t).await;
+        assert!(first < Duration::from_secs(8), "{first:?}");
+        assert!(took(&other).await < Duration::from_millis(500));
+        for t in [&t, &other] {
+            say_abc(t).await;
+        }
+    }
+    assert_eq!(log.waiting_for(), None);
+    // Nothing gets through: the client hears after a minute that nobody knows, and so may an alarm.
+    b.hangs.store(1_000_000, Relaxed);
+    let (lsn, began) = (t.append(&[b"maybe"]).unwrap(), tokio::time::Instant::now());
+    assert!(matches!(t.durable(lsn).await, Err(Error::Unknown(_))));
+    assert!((60..62).contains(&began.elapsed().as_secs()), "{:?}", began.elapsed());
+    assert!(log.waiting_for().unwrap() > Duration::from_secs(55));
+    // The log went on trying. All is stored soon after storage is back.
+    let later = other.append(&[b"later"]).unwrap();
+    tokio::time::sleep(Duration::from_secs(600)).await;
+    b.hangs.store(0, Relaxed);
+    let began = tokio::time::Instant::now();
+    other.durable(later).await.unwrap();
+    t.durable(lsn).await.unwrap();
+    assert!(began.elapsed() < Duration::from_secs(12), "{:?}", began.elapsed());
+    assert_eq!(log.waiting_for(), None);
+}

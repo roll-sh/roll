@@ -15,6 +15,8 @@ pub struct Tuning {
     pub patience: Duration,
     /// The first commits of a tenant that was opened go into its manifest, so many of them.
     pub swaps: u32,
+    /// A request that gets no answer for this long (and a second a MB) is given up, and sent again.
+    pub answer: Duration,
     /// Segment numbers one index object covers. Part of the format: every node needs the same.
     pub block: u64,
     /// Frames up to this size (packed) are kept in the manifest itself.
@@ -64,6 +66,7 @@ impl Tuning {
         window: 4,
         burst: (500.0, 250.0),
         patience: Duration::from_millis(100),
+        answer: Duration::from_secs(5),
         swaps: 2,
         block: 256,
         inline: 32 << 10,

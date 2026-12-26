@@ -222,6 +222,10 @@ impl Shared {
                     },
                     Err(e) => e.into(),
                 };
+                if !quarantine.is_zero() && asked.elapsed() > quarantine / 2 {
+                    tracing::error!(error = %failed, tenant = &*self.id, "gave up storing a manifest, and with it the open tenant");
+                    return Err(self.fenced());
+                }
                 // A commit has nobody to tell: it's stored, or the tenant is lost.
                 if tries >= 5 && !matches!(step, Step::Commit(_)) {
                     return Err(failed);

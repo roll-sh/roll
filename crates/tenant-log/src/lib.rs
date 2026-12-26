@@ -197,8 +197,8 @@ pub enum Error {
     /// Another node opened the tenant since: drop it here at once, acknowledge nothing more.
     #[error("another node took {0} over")]
     Fenced(String),
-    /// Another node opened the tenant since, or storage didn't answer for hours, and this node can't
-    /// learn whether the commit it was asked about is stored: maybe. Drop the tenant as for
+    /// Another node opened the tenant since, or storage doesn't answer ([`LogConfig::answer`]), and this
+    /// node can't tell whether the commit it was asked about is stored: maybe. Drop the tenant as for
     /// [`Error::Fenced`], which says that it isn't stored; and don't tell anyone to try again.
     #[error("what was last committed to {0} may be stored or not")]
     Unknown(String),
@@ -227,11 +227,14 @@ pub struct LogConfig {
     pub max_pending_bytes: usize,
     /// How long an object nobody references is kept before it's deleted.
     pub quarantine: Duration,
+    /// How long a commit is waited for. After that nobody knows yet whether it will be stored
+    /// ([`Error::Unknown`]), though the log goes on trying: a client can't wait for hours.
+    pub answer: Duration,
 }
 
 impl Default for LogConfig {
     fn default() -> Self {
-        Self { min_gap: Duration::from_millis(50), flush_bytes: 4 << 20, max_pending_bytes: 64 << 20, quarantine: Duration::from_secs(86_400) }
+        Self { min_gap: Duration::from_millis(50), flush_bytes: 4 << 20, max_pending_bytes: 64 << 20, quarantine: Duration::from_secs(86_400), answer: Duration::from_secs(60) }
     }
 }
 
@@ -557,12 +560,12 @@ impl Tenant {
     /// [`Error::Fenced`]: it isn't and won't be. [`Error::Unknown`]: nobody here can tell.
     pub async fn durable(&self, lsn: Lsn) -> Result<()> {
         let mut status = self.shared.status.clone();
-        let _ = status.wait_for(|s| s.durable >= lsn || s.gone).await;
+        let told = tokio::time::timeout(self.log().config().answer, status.wait_for(|s| s.durable >= lsn || s.gone)).await.is_ok();
         let s = *status.borrow();
         match lsn {
             // Stored before the takeover: the new owner has it.
             _ if lsn <= s.durable => Ok(()),
-            _ if lsn <= s.maybe => Err(Error::Unknown(self.id().into())),
+            _ if lsn <= s.maybe || !told => Err(Error::Unknown(self.id().into())),
             _ => Err(Error::Fenced(self.id().into())),
         }
     }
