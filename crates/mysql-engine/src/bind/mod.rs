@@ -155,6 +155,12 @@ pub struct Binder<'a> {
     pub notes: BTreeMap<u32, (u16, &'static str)>,
     /// UPDATE or DELETE: a derived table is read whole before a row changes, so it may read the target.
     rereads: bool,
+    /// The block that has to be bound again as groups: an aggregate in a subquery is of its rows.
+    regroup: Option<usize>,
+    /// How many tables of their own there are around what is bound; and the tables that subqueries outside
+    /// of all of them read, by what they are called there. Kept while `rereads`.
+    apart: usize,
+    reread: Vec<(u32, String)>,
     /// `FOR UPDATE` or `FOR SHARE` stands somewhere in it.
     pub locks: bool,
     /// The tables bound now are those a statement changes, or what it finds their rows by.
@@ -191,6 +197,8 @@ struct Block {
     phase: Phase,
     /// Inside an aggregate: names are the rows' columns, in HAVING too.
     collecting: bool,
+    /// It is a SELECT's: aggregates further in can be its own.
+    select: bool,
     /// The clause names are looked up for, as the server's errors call it.
     clause: &'static str,
     keys: Vec<Expr>,
@@ -244,6 +252,7 @@ struct Table {
 struct Column {
     name: String,
     ty: Type,
+    strength: mysql_types::Coercibility,
     nullable: bool,
     source: Option<Source>,
     /// Not in `*`: an invisible column.
@@ -260,7 +269,7 @@ impl<'a> Binder<'a> {
     }
 
     pub fn new(settings: Settings<'a>, relations: &'a Relations, params: &'a [(Value, Type)]) -> Binder<'a> {
-        Binder { settings, types: Typing { env: settings.env }, relations, params, blocks: Vec::new(), ctes: Vec::new(), missing: Vec::new(), views: 0, shared: false, varying: 0, naming: Naming::Read, notes: BTreeMap::new(), rereads: false, locks: false, changing: false, optional_side: false, resolved: None, refuses: None }
+        Binder { settings, types: Typing { env: settings.env }, relations, params, blocks: Vec::new(), ctes: Vec::new(), missing: Vec::new(), views: 0, shared: false, varying: 0, naming: Naming::Read, notes: BTreeMap::new(), rereads: false, regroup: None, apart: 0, reread: Vec::new(), locks: false, changing: false, optional_side: false, resolved: None, refuses: None }
     }
 
     fn block(&mut self) -> &mut Block {
@@ -500,7 +509,7 @@ fn find(b: &Block, name: &ast::ColumnName, clause: &str) -> Result<Option<(usize
     for (i, t) in b.tables.iter().enumerate().filter(|(_, t)| !t.hidden) {
         let its = match (&name.table, &name.schema) {
             (Some(n), None) => n.name == t.alias,
-            (Some(n), Some(s)) => n.name == t.alias && t.schema.as_ref() == Some(&s.name),
+            (Some(n), Some(s)) => n.name == t.alias && t.schema.as_deref() == Some(canonical(&s.name)),
             _ => true,
         };
         if !its {

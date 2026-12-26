@@ -166,9 +166,14 @@ impl Type {
         self.is_integer() || self.is_real() || self.kind == Kind::Decimal
     }
 
+    /// Of a value that was chosen or computed: the year 0 is `0`, and `0000` only as a column has it.
+    pub fn computed(self) -> Type {
+        Type { zerofill: self.zerofill && self.kind != Kind::Year, ..self }
+    }
+
     /// A BIT that COALESCE, GREATEST or a window hands on is the number, no longer its bytes.
     pub fn counted(self) -> Type {
-        if self.kind == Kind::Bit { Type { length: self.length, ..Type::int(Kind::Int, true) } } else { self }
+        if self.kind == Kind::Bit { Type { length: self.length, ..Type::int(Kind::Int, true) } } else { self.computed() }
     }
 
     pub fn is_temporal(&self) -> bool {

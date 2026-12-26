@@ -29,6 +29,11 @@ pub fn column(slot: usize, ty: Type, nullable: bool) -> Expr {
     Expr { kind: ExprKind::Slot(slot), ty, nullable, strength }
 }
 
+/// How much the collation of a column of this type weighs.
+pub fn strength(ty: &Type) -> Coercibility {
+    Arg::of(ty.clone()).coercibility
+}
+
 /// An expression of this type and no more known about it.
 pub fn of(kind: ExprKind, ty: Type, nullable: bool) -> Expr {
     Expr { kind, ..column(0, ty, nullable) }
@@ -42,8 +47,9 @@ pub fn charset(name: &str) -> Result<Charset> {
     Charset::by_name(name)
 }
 
-/// 1267: texts can be joined so (the result has no collation of its own), and not compared.
-fn clash(a: (Collation, Coercibility), b: (Collation, Coercibility), what: &str) -> Error {
+/// Texts can be joined so (the result has no collation of its own), and not compared: 1267 of two, 1270
+/// of three, 1271 of more.
+fn clash(texts: &[(Collation, Coercibility)], what: &str) -> Error {
     let name = |c: Coercibility| match c {
         Coercibility::Explicit => "EXPLICIT",
         Coercibility::None => "NONE",
@@ -53,7 +59,12 @@ fn clash(a: (Collation, Coercibility), b: (Collation, Coercibility), what: &str)
         Coercibility::Numeric => "NUMERIC",
         Coercibility::Ignorable => "IGNORABLE",
     };
-    Error::new(1267, format!("Illegal mix of collations ({},{}) and ({},{}) for operation '{what}'", a.0.name(), name(a.1), b.0.name(), name(b.1)))
+    let shown: Vec<String> = texts.iter().map(|t| format!("({},{})", t.0.name(), name(t.1))).collect();
+    match &shown[..] {
+        [a, b] => Error::new(1267, format!("Illegal mix of collations {a} and {b} for operation '{what}'")),
+        [_, _, _] => Error::new(1270, format!("Illegal mix of collations {} for operation '{what}'", shown.join(", "))),
+        _ => Error::new(1271, format!("Illegal mix of collations for operation '{what}'")),
+    }
 }
 
 fn arg(e: &Expr) -> Arg {
@@ -108,14 +119,14 @@ impl Typing<'_> {
 
     /// The collation texts are compared in. Numbers and dates never clash: only two texts need one.
     fn common(self, all: &[&Expr], what: &str) -> Result<Collation> {
+        let texts: Vec<_> = all.iter().filter(|e| e.strength < Coercibility::Numeric).map(|e| (cast::text_collation(&e.ty, self.env), e.strength)).collect();
         let mut found: Option<(Collation, Coercibility)> = None;
-        for e in all.iter().filter(|e| e.strength < Coercibility::Numeric) {
-            let its = (cast::text_collation(&e.ty, self.env), e.strength);
+        for its in &texts {
             found = Some(match found {
-                None => its,
-                Some(c) => match mix(c, its, what)? {
-                    (_, Coercibility::None) => return Err(clash(c, its, what)),
-                    both => both,
+                None => *its,
+                Some(c) => match mix(c, *its, what) {
+                    Ok(both) if both.1 != Coercibility::None => both,
+                    _ => return Err(clash(&texts, what)),
                 },
             });
         }
@@ -203,6 +214,7 @@ impl Typing<'_> {
             list.iter_mut().for_each(|e| self.year(e, &a));
         }
         let nullable = a.nullable || list.iter().any(|e| e.nullable);
+        self.common(&std::iter::once(&a).chain(&list).collect::<Vec<_>>(), " IN ")?;
         let list = list.into_iter().map(|b| self.by(&a, &b, " IN ").map(|by| (b, by))).collect::<Result<_>>()?;
         Ok(truth(ExprKind::In(Box::new(a), list), nullable))
     }
@@ -218,13 +230,14 @@ impl Typing<'_> {
 
     pub fn case(self, operand: Option<Expr>, whens: Vec<(Expr, Expr)>, otherwise: Option<Expr>) -> Result<Expr> {
         let results = || whens.iter().map(|(_, r)| r).chain(&otherwise);
-        let ty = self.unify(results(), "case")?;
+        let ty = self.unify(results(), "case")?.computed();
         let nullable = otherwise.is_none() || results().any(|r| r.nullable);
         let strength = results().map(|r| r.strength).min().unwrap_or(Coercibility::Ignorable);
         let otherwise = otherwise.map(Box::new);
         let kind = match operand {
             None => ExprKind::Case { whens, otherwise },
             Some(o) => {
+                self.common(&std::iter::once(&o).chain(whens.iter().map(|(w, _)| w)).collect::<Vec<_>>(), "case")?;
                 let whens = whens.into_iter().map(|(w, r)| self.by(&o, &w, "case").map(|by| (w, by, r))).collect::<Result<_>>()?;
                 ExprKind::Switch { operand: Box::new(o), whens, otherwise }
             }
@@ -385,6 +398,11 @@ impl Typing<'_> {
             AggregateFunc::JsonArrayAgg => K::JsonArray,
             AggregateFunc::JsonObjectAgg => K::JsonObject,
         };
+        if let ([a], K::Min | K::Max) = (args, kind) {
+            if a.ty.is_string() && a.strength == Coercibility::None {
+                return Err(clash(&[(a.ty.collation, a.strength); 2], if matches!(func, AggregateFunc::Min) { "min" } else { "max" }));
+            }
+        }
         let args: Vec<Arg> = args.iter().map(arg).collect();
         let separator = separator.map(String::from_utf8_lossy);
         mysql_types::agg::Aggregate::new(kind, &args, separator.as_deref(), self.env)

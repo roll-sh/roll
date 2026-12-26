@@ -100,7 +100,7 @@ impl Aggregate {
             Kinds::Sum | Kinds::Avg | Kinds::StdPop | Kinds::StdSamp | Kinds::VarPop | Kinds::VarSamp => Type { length: 23, ..Type::double() },
             Kinds::Min | Kinds::Max | Kinds::AnyValue => {
                 coercibility = args.first().map_or(Coercibility::Ignorable, |a| a.coercibility);
-                if kind == Kinds::AnyValue { one.counted() } else { one }
+                if kind == Kinds::AnyValue { one.counted() } else { one.computed() }
             }
             Kinds::BitAnd | Kinds::BitOr | Kinds::BitXor if one.is_binary() && !one.literal_bits => {
                 nullable = false;

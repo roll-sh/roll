@@ -81,7 +81,7 @@ fn unified(c: &mut Call, which: &[usize], env: &Env) -> Result<()> {
     if which.iter().any(|&i| c.arg(i).is_string() || matches!(c.arg(i).kind, Kind::Enum | Kind::Set | Kind::Json)) {
         c.mix_args(which, env)?;
     }
-    c.ty = unify(which.iter().map(|&i| c.arg(i)), c.collation).unwrap_or_else(|| Type::new(Kind::Null));
+    c.ty = unify(which.iter().map(|&i| c.arg(i)), c.collation).unwrap_or_else(|| Type::new(Kind::Null)).computed();
     if c.ty.is_real() && c.ty.scale == NOT_FIXED {
         c.ty.length = 23;
     }

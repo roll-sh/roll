@@ -349,7 +349,8 @@ impl Cursor {
             Op::JsonTable { doc, table } => {
                 let v = block.value(cx, doc, &self.base).await?;
                 let mut charge = cx.charge();
-                let rows = match crate::json::document(&v, &doc.ty, cx.env)? {
+                let read = crate::json::document(&v, &doc.ty, cx.env);
+                let rows = match read.map_err(|e| Error::new(e.code, e.message.replace("cast_as_json", "json_table")))? {
                     Some(j) => table.rows(&j, cx.env, &mut charge)?,
                     None => vec![],
                 };

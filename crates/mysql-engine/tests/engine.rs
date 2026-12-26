@@ -680,3 +680,62 @@ async fn the_index_that_finds_fewer_rows_is_taken() {
     c.run("ALTER TABLE t ADD KEY (day)").await;
     assert_eq!(key(&mut c, "flag = 1 AND day = 7 AND ref = 7").await, "day");
 }
+
+/// Rows of other tables aren't made when a query says which it wants: the same rows as without that.
+#[tokio::test]
+async fn a_question_about_one_table_has_the_same_answer_as_about_all() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE DATABASE other; CREATE TABLE a (id INT PRIMARY KEY, b INT, KEY (b)); CREATE TABLE B (id INT PRIMARY KEY, a INT, FOREIGN KEY (a) REFERENCES a (id)); CREATE TABLE other.a (x INT PRIMARY KEY); CREATE VIEW v AS SELECT id AS i FROM a; CREATE TABLE one (n INT); INSERT INTO one VALUES (1); CREATE VIEW all_columns AS SELECT TABLE_NAME AS t, COLUMN_NAME AS c FROM information_schema.COLUMNS WHERE TABLE_SCHEMA IN ('test', 'other')").await;
+    let mut asked = 0;
+    for (q, rows) in [
+        ("SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = 'test' AND TABLE_NAME = 'a'", 2),
+        ("SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME FROM information_schema.COLUMNS c WHERE c.table_name IN ('a', 'A', 'v') AND DATABASE() = TABLE_SCHEMA", 3),
+        ("SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = 'INFORMATION_SCHEMA' AND TABLE_NAME = 'tables'", 1),
+        ("SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'other' OR TABLE_NAME = 'B'", 2),
+        ("SELECT t.TABLE_NAME, c.COLUMN_NAME FROM information_schema.TABLES t LEFT JOIN information_schema.COLUMNS c ON c.TABLE_NAME = t.TABLE_NAME AND c.TABLE_SCHEMA = 'other' WHERE t.TABLE_SCHEMA = 'test'", 5),
+        ("SELECT t.TABLE_NAME FROM information_schema.TABLES t LEFT JOIN information_schema.COLUMNS c ON c.TABLE_NAME = t.TABLE_NAME WHERE t.TABLE_SCHEMA = 'other' AND c.TABLE_SCHEMA IS NULL", 0),
+        ("SELECT a.INDEX_NAME, b.INDEX_NAME AS other FROM information_schema.STATISTICS a JOIN information_schema.STATISTICS b ON a.TABLE_NAME = b.TABLE_NAME WHERE a.TABLE_SCHEMA = 'test' AND b.TABLE_SCHEMA = 'other'", 2),
+        ("SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'test' AND EXISTS (SELECT 1 FROM information_schema.TABLES x WHERE x.TABLE_SCHEMA = 'other' AND x.TABLE_NAME = TABLES.TABLE_NAME)", 1),
+        ("SELECT TABLE_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA = 'test' AND TABLE_NAME = 'B' UNION SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_NAME = 'one'", 2),
+    ] {
+        let sorted = |text: String| {
+            let mut l: Vec<String> = text.lines().map(str::to_string).collect();
+            l.sort();
+            l
+        };
+        let is = sorted(c.run(q).await);
+        // A table that isn't information_schema's: then nothing is left out beforehand.
+        assert_eq!(is, sorted(c.run(&format!("SELECT q.* FROM ({q}) q JOIN one")).await), "{q}");
+        assert_eq!(is.len(), rows, "{q}: {is:?}");
+        asked += 1;
+    }
+    assert_eq!(asked, 9);
+    assert_eq!(c.run("SELECT x.c, COUNT(y.COLUMN_NAME) FROM all_columns x JOIN information_schema.COLUMNS y ON y.COLUMN_NAME = x.c WHERE x.t = 'v' AND y.TABLE_SCHEMA = 'test' GROUP BY x.c").await, "i|1");
+}
+
+/// What 8.4.13 answers: an aggregate of an outer query's columns alone is that query's.
+#[tokio::test]
+async fn aggregates_belong_to_the_query_of_their_columns() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE o (id INT PRIMARY KEY, a INT, g INT); CREATE TABLE i (id INT PRIMARY KEY, b INT); INSERT INTO o VALUES (1,10,1),(2,20,1),(3,30,2),(4,NULL,2); INSERT INTO i VALUES (1,1),(2,2)").await;
+    for (q, is) in [
+        ("SELECT (SELECT SUM(o.a)) FROM o", "60"),
+        ("SELECT (SELECT SUM(o.a) FROM i LIMIT 1) FROM o", "60"),
+        ("SELECT g, (SELECT SUM(o.a) FROM i LIMIT 1) s FROM o GROUP BY g", "1|30\n2|30"),
+        ("SELECT g, (SELECT MAX(o.a) + COUNT(*) FROM i) s FROM o GROUP BY g", "1|22\n2|32"),
+        ("SELECT id FROM o WHERE a IN (SELECT MIN(o.a) FROM i)", "1\n2\n3"),
+        ("SELECT id FROM o WHERE EXISTS (SELECT 1 FROM i HAVING MAX(o.a) > 15)", "2\n3"),
+        ("SELECT g FROM o GROUP BY g HAVING (SELECT SUM(o.a) FROM i LIMIT 1) > 25", "1\n2"),
+        ("SELECT (SELECT (SELECT SUM(o.a) FROM i LIMIT 1) FROM i LIMIT 1) FROM o", "60"),
+        ("SELECT (SELECT GROUP_CONCAT(o.id ORDER BY o.id DESC)) FROM o", "4,3,2,1"),
+        ("SELECT (SELECT i.b FROM i WHERE i.id = COUNT(o.g) - 2) x FROM o", "2"),
+        ("SELECT (SELECT SUM(o.a) + o.g) FROM o GROUP BY o.g", "31\n32"),
+        ("SELECT o.id FROM o JOIN i ON i.id = (SELECT MIN(o.id))", "1\n2"),
+    ] {
+        assert_eq!(c.run(q).await, is, "{q}");
+    }
+    assert!(c.run("SELECT id, (SELECT SUM(o.a)) FROM o").await.starts_with("1140 "));
+    assert!(c.run("SELECT o.id FROM o ORDER BY (SELECT SUM(o.a))").await.starts_with("3029 "));
+}

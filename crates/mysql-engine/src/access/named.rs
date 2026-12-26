@@ -12,10 +12,11 @@ use super::rights::Rights;
 use crate::names::Name;
 use mysql_parser::ast::{self, RoutineKind};
 use mysql_types::{Error, Result};
+use std::collections::HashMap;
 
 /// By where each stands in the statement's tree, which lives as long as the statement runs.
 #[derive(Debug, Default)]
-pub struct Named(Vec<(usize, Name)>);
+pub struct Named(HashMap<usize, Name>);
 
 fn place(n: &ast::ObjectName) -> usize {
     std::ptr::from_ref(n).addr()
@@ -23,13 +24,13 @@ fn place(n: &ast::ObjectName) -> usize {
 
 impl Named {
     pub fn get(&self, n: &ast::ObjectName) -> Result<Name> {
-        let its = self.0.iter().find(|(at, _)| *at == place(n)).map(|(_, name)| name.clone());
+        let its = self.0.get(&place(n)).cloned();
         its.ok_or_else(|| Error::new(1105, format!("Unknown error: nobody asked whether '{}' may be used here", n.name.name)))
     }
 
     /// Was this very name asked about?
     pub fn has(&self, name: &Name) -> bool {
-        self.0.iter().any(|(_, n)| n == name)
+        self.0.values().any(|n| n == name)
     }
 }
 
@@ -61,7 +62,7 @@ impl<'a> Asking<'a> {
 
     fn write_down(&mut self, n: &ast::ObjectName, schema: String) -> Name {
         let name = Name { schema, name: n.name.name.clone() };
-        self.named.0.push((place(n), name.clone()));
+        self.named.0.insert(place(n), name.clone());
         name
     }
 

@@ -360,7 +360,13 @@ impl Session {
                     functions.insert(n.name, found);
                     continue;
                 }
-                let found = self.load(&n.name, mode, n.shared).await?;
+                let found = match what {
+                    // (In a stored program a name may be a variable, not a column.)
+                    What::Query(q) if crate::info::is_system(&n.name.schema) && self.programs.locals().is_none() => Some(Arc::new(self.information(&n.name, Some((q, params))).await?)),
+                    // What a view is doesn't depend on rows; and the rows of COLUMNS depend on every view.
+                    What::View(..) | What::Updatable(_) if crate::info::is_system(&n.name.schema) => Some(Arc::new(crate::info::shape(&n.name)?)),
+                    _ => self.load(&n.name, mode, n.shared).await?,
+                };
                 if let (Some(at), true) = (self.transaction.snapshot_at, found.is_some()) {
                 self.engine.catalog.seen_since(&n.name, at)?;
             }
@@ -373,7 +379,7 @@ impl Session {
     /// goes before another of its name, unless that one is meant (`shared`).
     pub(crate) async fn load(&mut self, n: &Name, mode: Mode, shared: bool) -> Result<Option<Arc<Relation>>> {
         if crate::info::is_system(&n.schema) {
-            return self.information(n).await.map(|r| Some(Arc::new(r)));
+            return self.information(n, None).await.map(|r| Some(Arc::new(r)));
         }
         if n.schema.eq_ignore_ascii_case("sys") {
             return Err(Error::unsupported(format!("the table {}.{}", n.schema, n.name)));
@@ -1217,16 +1223,16 @@ fn width(t: &Type, results: Charset) -> u32 {
 /// A column of a SHOW: text of so many characters.
 pub(crate) fn text_column(name: &str, characters: u32) -> Column {
     let ty = Type::varchar(characters, Collation::DEFAULT);
-    column(&Output { name: name.into(), ty, nullable: false, source: None }, Some(Collation::DEFAULT))
+    column(&Output { name: name.into(), strength: crate::typing::strength(&ty), ty, nullable: false, source: None }, Some(Collation::DEFAULT))
 }
 
 /// A time as SHOW CREATE TRIGGER has one.
 pub(crate) fn time_column(name: &str) -> Column {
-    let c = column(&Output { name: name.into(), ty: Type { scale: 2, ..Type::new(Kind::Timestamp) }, nullable: false, source: None }, None);
+    let c = column(&Output { name: name.into(), strength: mysql_types::Coercibility::Numeric, ty: Type { scale: 2, ..Type::new(Kind::Timestamp) }, nullable: false, source: None }, None);
     // It says it has none, and shows its hundredths.
     Column { length: 0, decimals: 0, ..c }
 }
 
 pub(crate) fn int_column(name: &str) -> Column {
-    column(&Output { name: name.into(), ty: Type::int(Kind::BigInt, true), nullable: true, source: None }, None)
+    column(&Output { name: name.into(), strength: mysql_types::Coercibility::Numeric, ty: Type::int(Kind::BigInt, true), nullable: true, source: None }, None)
 }

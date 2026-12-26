@@ -142,7 +142,7 @@ impl Binder<'_> {
                 if columns.len() != 1 {
                     return Err(one_column().into());
                 }
-                typing::of(ExprKind::Scalar(n), columns[0].ty.clone(), true)
+                Expr { strength: columns[0].strength, ..typing::of(ExprKind::Scalar(n), columns[0].ty.clone(), true) }
             }
             A::Exists(q) => {
                 let (n, _) = self.subquery(q)?;
@@ -450,7 +450,7 @@ impl Binder<'_> {
         if columns.len() != left.len() {
             return Err(Error::new(1241, format!("Operand should contain {} column(s)", left.len())).into());
         }
-        let right: Vec<Expr> = columns.iter().enumerate().map(|(n, c)| typing::column(n, c.ty.clone(), c.nullable)).collect();
+        let right: Vec<Expr> = columns.iter().enumerate().map(|(n, c)| Expr { strength: c.strength, ..typing::column(n, c.ty.clone(), c.nullable) }).collect();
         Ok(self.types.quantified(op, all, left, &right, query)?)
     }
 
@@ -522,9 +522,49 @@ impl Binder<'_> {
         Ok(typing::of(ExprKind::Stored(Arc::new(StoredCall { routine, text, by: self.settings.user.map(Into::into) }), args), ty, true))
     }
 
+    /// `(SELECT SUM(o.a))` in the select list, HAVING or ORDER BY of a query with `o` sums that query's
+    /// rows: which block's. In its WHERE there are no groups yet, and it is the subquery's own.
+    pub(super) fn outside(&self, a: &ast::Aggregate) -> Option<usize> {
+        let me = self.blocks.len().checked_sub(1).filter(|me| *me > 0)?;
+        let (mut at, mut own) = (None, false);
+        for e in a.args.iter().chain(a.order_by.iter().map(|o| &o.expr)) {
+            walk::any(e, &mut |e| {
+                if let ast::ExprKind::Column(name) = &e.kind {
+                    match (0..=me).rev().find(|b| matches!(find(&self.blocks[*b], name, ""), Ok(Some(_)))) {
+                        Some(b) if b < me => at = at.max(Some(b)),
+                        _ => own = true,
+                    }
+                }
+                false
+            });
+        }
+        let b = &self.blocks[at.filter(|_| !own)?];
+        (b.select && matches!(b.clause, "field list" | "having clause" | "order clause")).then_some(at?)
+    }
+
+    /// It has an aggregate of the block that is bound now.
+    pub(super) fn groups(&self, e: &ast::Expr) -> bool {
+        walk::any(e, &mut |e| matches!(&e.kind, ast::ExprKind::Aggregate(a) if a.over.is_none() && self.outside(a).is_none()))
+    }
+
     fn aggregate(&mut self, a: &ast::Aggregate) -> Bound<Expr> {
         if let Some(over) = &a.over {
             return self.aggregate_over(a, over);
+        }
+        if let Some(at) = self.outside(a) {
+            if self.blocks[at].phase != Phase::Group {
+                if self.blocks[at].clause == "order clause" {
+                    return Err(Error::new(3029, format!("Expression {NTH} contains aggregate function and applies to the result of a non-aggregated query")).into());
+                }
+                self.regroup = Some(at);
+                return Err(Error::new(1111, "Invalid use of group function").into());
+            }
+            let inner = self.blocks.split_off(at + 1);
+            let made = self.aggregate(a);
+            let up = inner.len();
+            self.blocks.extend(inner);
+            self.blocks[at + 1..].iter_mut().for_each(|b| drop(b.reads.insert(at)));
+            return Ok(made?.outer(up)?);
         }
         // Under another aggregate, in WHERE, ON or GROUP BY there are no groups yet.
         if self.block().phase != Phase::Group {
@@ -543,11 +583,6 @@ impl Binder<'_> {
         });
         self.block().collecting = false;
         let (args, order) = bound?;
-        // `(SELECT SUM(outer.a))` sums the outer query's rows, not this one's.
-        let reads = |f: fn(&ExprKind) -> bool| args.iter().any(|a| a.any(&mut |e| f(&e.kind)));
-        if reads(|k| matches!(k, ExprKind::Outer(..))) && !reads(|k| matches!(k, ExprKind::Slot(_))) {
-            return Err(Error::unsupported("an aggregate function of an outer query's columns alone").into());
-        }
         let func = self.types.collect(a.func, &args, a.separator.as_deref())?;
         let (ty, nullable) = (func.ty.clone(), func.nullable);
         let separator = a.separator.clone().unwrap_or_else(|| b",".to_vec());
