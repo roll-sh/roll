@@ -4,7 +4,7 @@ import { Link } from "@/components/link";
 import { blobHref, runHref } from "@/components/repo/paths";
 import { codeApi, type LookKind, type LookTest, type Receipt, type SecondLook } from "@/lib/code-api";
 import { btn } from "../ui";
-import { More } from "./ci-receipt";
+import { More, PreviewNotes, ReceiptNotes } from "./ci-receipt";
 
 /**
  * What a change's own checks can't say (docs/code/proofs.md, "Risk", "A second look"): how risky it
@@ -200,5 +200,16 @@ export function SecondLookNotes({ receipt, writer, onChanged }: { receipt: Recei
       )}
       {second.paused && <p className="text-[11.5px] text-subtle">People found only {second.right} of its last {second.judged} findings here right, so roll writes tests only when asked.</p>}
     </section>
+  );
+}
+
+/** Under a change's checks: what they looked at, what its preview showed, and a second look. */
+export function ChangeNotes({ receipt, writer, onChanged }: { receipt: Receipt; writer: boolean; onChanged: () => void }) {
+  return (
+    <>
+      <ReceiptNotes receipt={receipt} />
+      <PreviewNotes receipt={receipt} />
+      <SecondLookNotes receipt={receipt} writer={writer} onChanged={onChanged} />
+    </>
   );
 }
