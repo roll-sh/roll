@@ -221,7 +221,7 @@ pub struct Killer(Arc<KillState>);
 #[derive(Default)]
 struct KillState {
     /// The statement running now. Evaluation reads it between its bounded steps.
-    query: Arc<AtomicBool>,
+    query: AtomicBool,
     /// It was its time that ended it: `max_execution_time`.
     late: AtomicBool,
     connection: AtomicU8,
@@ -274,10 +274,6 @@ impl Killer {
             killer.0.late.store(true, Ordering::Release);
             killer.kill_query();
         }))
-    }
-
-    pub(crate) fn flag(&self) -> Arc<AtomicBool> {
-        self.0.query.clone()
     }
 
     pub(crate) fn check(&self) -> Result<()> {

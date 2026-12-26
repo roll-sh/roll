@@ -2,7 +2,7 @@
 //! --example busy -- alter|mixed|holds [rows]`. Object storage is in memory and answers a write after 30 ms.
 //!
 //! - `alter`: what changing a large table takes, uploads and disk included, while others write to it;
-//! - `mixed`: 64 connections that read and write for a minute;
+//! - `mixed [rows] [connections] [reads]`: connections (64) that read and write for a minute, or only read;
 //! - `holds`: how long statements keep a thread without letting anybody else have it.
 
 #[path = "../tests/common/mod.rs"]
@@ -22,6 +22,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use tenant_log::{Log, LogConfig};
 use tokio::net::TcpListener;
+
+/// So long the mixed load runs, in seconds.
+const MINUTE: u64 = 60;
 
 struct Nobody;
 
@@ -144,15 +147,15 @@ async fn alter(rows: usize) {
     let _ = std::fs::remove_dir_all(&p.spill);
 }
 
-async fn mixed(rows: usize) {
+async fn mixed(rows: usize, clients: usize, reads: bool) {
     let p = place().await;
     fill(&p, rows).await.close().await.unwrap();
     let node = Node::new(Config::default(), Arc::new(Users::default()), Mysql { store: p.store.clone(), work: p.work.clone() });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr: SocketAddr = listener.local_addr().unwrap();
     tokio::spawn(node.clone().serve_listener(listener, None));
-    let end = Instant::now() + Duration::from_secs(60);
-    let clients = (0..64usize).map(|c| {
+    let end = Instant::now() + Duration::from_secs(MINUTE);
+    let all = (0..clients).map(|c| {
         tokio::spawn(async move {
             let io = tokio::net::TcpStream::connect(addr).await.unwrap();
             io.set_nodelay(true).unwrap();
@@ -163,7 +166,8 @@ async fn mixed(rows: usize) {
             while Instant::now() < end {
                 n = n * 48_271 % 2_147_483_647;
                 let id = n as usize % rows + 1;
-                let (what, sql) = match n % 100 {
+                // Reads alone show what the writes hold up.
+                let (what, sql) = match if reads { n % 72 } else { n % 100 } {
                     0..50 => ("point read", format!("SELECT n, s FROM t WHERE id = {id}")),
                     50..65 => ("100 rows by an index, sorted", format!("SELECT id, m, s FROM t WHERE n = {} ORDER BY m DESC LIMIT 20", id % 9973)),
                     65..70 => ("join of 100 rows", format!("SELECT a.id, b.s FROM t a JOIN t b ON b.id = a.m + 1 WHERE a.n = {}", id % 9973)),
@@ -181,14 +185,15 @@ async fn mixed(rows: usize) {
             took
         })
     });
+    let done = futures::future::join_all(all).await;
     let mut all: BTreeMap<&str, Vec<Duration>> = BTreeMap::new();
-    for t in futures::future::join_all(clients).await {
+    for t in done {
         for (what, mut t) in t.unwrap() {
             all.entry(what).or_default().append(&mut t);
         }
     }
     let total: usize = all.values().map(Vec::len).sum();
-    println!("{rows} rows, 64 connections, {:.0} statements a second", total as f64 / 60.0);
+    println!("{rows} rows, {clients} connections, {:.0} statements a second", total as f64 / MINUTE as f64);
     for (what, mut t) in all {
         t.sort();
         println!("{what:<30} {:>8}   p50 {:>7.2} ms   p99 {:>7.2} ms   p99.9 {:>7.2} ms   longest {:>7.1} ms", t.len(), at(&t, 0.5), at(&t, 0.99), at(&t, 0.999), at(&t, 1.0));
@@ -262,7 +267,7 @@ fn main() {
     let many = || tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
     match args.get(1).map(String::as_str) {
         Some("alter") => many().block_on(alter(rows)),
-        Some("mixed") => many().block_on(mixed(rows)),
+        Some("mixed") => many().block_on(mixed(rows, args.get(3).map_or(64, |n| n.parse().expect("how many connections")), args.get(4).is_some_and(|a| a == "reads"))),
         Some("holds") => tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(holds(rows)),
         _ => eprintln!("alter, mixed or holds, and how many rows"),
     }

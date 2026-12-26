@@ -524,3 +524,31 @@ async fn an_upload_that_arrives_after_its_segment_was_collected_is_garbage_like_
     assert!(!log.objects().exists(&early).await.unwrap());
     say(&t, "and on").await;
 }
+
+/// Passes have found for long that nobody needs it. Then somebody puts a manifest back that does.
+#[tokio::test]
+async fn a_segment_is_looked_at_once_more_before_it_goes() {
+    let b = Bucket::new(16, Faults::default());
+    let quarantine = Duration::from_secs(1);
+    let log = node("n", &b, quarantine).await;
+    log.create("kv/a", state(0, &[]), Duration::ZERO).await.unwrap();
+    let t = log.open("kv/a").await.unwrap().tenant;
+    for s in ["a", "b", "c", "d"] {
+        say(&t, s).await;
+    }
+    let key = "dblog/t/kv/a/manifest.json";
+    let was = log.objects().get(key).await.unwrap().unwrap();
+    t.advance(state(4, &[])).await.unwrap();
+    t.close().await.unwrap();
+    let collector = node("m", &b, quarantine).await;
+    for _ in 0..2 {
+        collector.collect_garbage().await.unwrap();
+        tokio::time::sleep(quarantine * 6 / 10).await;
+    }
+    log.objects().put(key, was).await.unwrap();
+    for _ in 0..3 {
+        collector.collect_garbage().await.unwrap();
+        tokio::time::sleep(quarantine * 6 / 10).await;
+    }
+    assert_eq!(texts(&mut collector.open("kv/a").await.unwrap()).await, ["a", "b", "c", "d"]);
+}
