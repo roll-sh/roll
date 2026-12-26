@@ -1,0 +1,295 @@
+>>> 08d9f4ff s1 CREATE DATABASE `drizzle`
+  ok 1
+>>> d2a303fd s1 USE `drizzle`
+  ok 0
+>>> 55b5a6dc s1 select * from information_schema.columns where table_schema = 'drizzle' and table_name != '__drizzle
+# TABLE_CATALOG var_string(256) charset 255 not_null binary no_default_value
+# TABLE_SCHEMA var_string(256) charset 255 not_null binary no_default_value
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# COLUMN_NAME var_string(256) charset 255
+# ORDINAL_POSITION long(10) charset 63 not_null unsigned no_default_value
+# COLUMN_DEFAULT blob(262140) charset 255 blob binary
+# IS_NULLABLE var_string(12) charset 255 not_null
+# DATA_TYPE blob(201326580) charset 255 blob binary
+# CHARACTER_MAXIMUM_LENGTH longlong(21) charset 63
+# CHARACTER_OCTET_LENGTH longlong(21) charset 63
+# NUMERIC_PRECISION longlong(10) charset 63 unsigned
+# NUMERIC_SCALE longlong(10) charset 63 unsigned
+# DATETIME_PRECISION long(10) charset 63 unsigned
+# CHARACTER_SET_NAME var_string(256) charset 255
+# COLLATION_NAME var_string(256) charset 255
+# COLUMN_TYPE blob(67108860) charset 255 not_null blob binary no_default_value
+# COLUMN_KEY string(12) charset 255 not_null binary enum no_default_value
+# EXTRA var_string(1024) charset 255
+# PRIVILEGES var_string(616) charset 255
+# COLUMN_COMMENT blob(24576) charset 255 not_null blob binary
+# GENERATION_EXPRESSION blob(4294967295) charset 255 not_null blob binary
+# SRS_ID long(10) charset 63 unsigned
+  = TABLE_CATALOG | TABLE_SCHEMA | TABLE_NAME | COLUMN_NAME | ORDINAL_POSITION | COLUMN_DEFAULT | IS_NULLABLE | DATA_TYPE | CHARACTER_MAXIMUM_LENGTH | CHARACTER_OCTET_LENGTH | NUMERIC_PRECISION | NUMERIC_SCALE | DATETIME_PRECISION | CHARACTER_SET_NAME | COLLATION_NAME | COLUMN_TYPE | COLUMN_KEY | EXTRA | PRIVILEGES | COLUMN_COMMENT | GENERATION_EXPRESSION | SRS_ID
+  rows 0
+>>> 2ef1ea91 s1 select * from INFORMATION_SCHEMA.STATISTICS WHERE INFORMATION_SCHEMA.STATISTICS.TABLE_SCHEMA = 'driz
+# TABLE_CATALOG var_string(256) charset 255 not_null unique_key binary no_default_value
+# TABLE_SCHEMA var_string(256) charset 255 not_null binary no_default_value
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# NON_UNIQUE longlong(2) charset 63 not_null binary
+# INDEX_SCHEMA var_string(256) charset 255 not_null binary no_default_value
+# INDEX_NAME var_string(256,31) charset 255
+# SEQ_IN_INDEX long(10) charset 63 not_null pri_key unsigned no_default_value
+# COLUMN_NAME var_string(256,31) charset 255
+# COLLATION var_string(4,31) charset 255
+# CARDINALITY longlong(21) charset 63 binary
+# SUB_PART longlong(21) charset 63 binary
+# PACKED null(0) binary
+# NULLABLE var_string(12,31) charset 255 not_null
+# INDEX_TYPE var_string(44,31) charset 255 not_null binary
+# COMMENT var_string(32,31) charset 255 not_null
+# INDEX_COMMENT var_string(8192) charset 255 not_null binary no_default_value
+# IS_VISIBLE var_string(12,31) charset 255 not_null
+# EXPRESSION blob(4294967295,31) charset 255 binary
+  = TABLE_CATALOG | TABLE_SCHEMA | TABLE_NAME | NON_UNIQUE | INDEX_SCHEMA | INDEX_NAME | SEQ_IN_INDEX | COLUMN_NAME | COLLATION | CARDINALITY | SUB_PART | PACKED | NULLABLE | INDEX_TYPE | COMMENT | INDEX_COMMENT | IS_VISIBLE | EXPRESSION
+  rows 0
+>>> d6f026bc s1 SELECT table_name, column_name, ordinal_position FROM information_schema.table_constraints t LEFT JO
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# COLUMN_NAME var_string(256) charset 255
+# ORDINAL_POSITION long(10) charset 63 unsigned
+  = TABLE_NAME | COLUMN_NAME | ORDINAL_POSITION
+  rows 0
+>>> b9a8f391 s1 SELECT kcu.TABLE_SCHEMA, kcu.TABLE_NAME, kcu.CONSTRAINT_NAME, kcu.COLUMN_NAME, kcu.REFERENCED_TABLE_
+# TABLE_SCHEMA var_string(256) charset 255 not_null binary no_default_value
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# CONSTRAINT_NAME var_string(256) charset 255
+# COLUMN_NAME var_string(256,31) charset 255
+# REFERENCED_TABLE_SCHEMA var_string(256) charset 255 binary
+# REFERENCED_TABLE_NAME var_string(256) charset 255 binary
+# REFERENCED_COLUMN_NAME var_string(256) charset 255
+# UPDATE_RULE string(44) charset 255 binary enum no_default_value
+# DELETE_RULE string(44) charset 255 binary enum no_default_value
+  = TABLE_SCHEMA | TABLE_NAME | CONSTRAINT_NAME | COLUMN_NAME | REFERENCED_TABLE_SCHEMA | REFERENCED_TABLE_NAME | REFERENCED_COLUMN_NAME | UPDATE_RULE | DELETE_RULE
+  rows 0
+>>> d9f32844 s1 select * from INFORMATION_SCHEMA.VIEWS WHERE table_schema = 'drizzle'
+# TABLE_CATALOG var_string(256) charset 255 not_null unique_key binary no_default_value
+# TABLE_SCHEMA var_string(256) charset 255 not_null binary no_default_value
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# VIEW_DEFINITION blob(4294967295,31) charset 255 binary
+# CHECK_OPTION string(32) charset 255 binary enum
+# IS_UPDATABLE string(12) charset 255 binary enum
+# DEFINER var_string(1152) charset 255 binary
+# SECURITY_TYPE var_string(28,31) charset 255 binary
+# CHARACTER_SET_CLIENT var_string(256) charset 255 not_null unique_key no_default_value
+# COLLATION_CONNECTION var_string(256) charset 255 not_null unique_key no_default_value
+  = TABLE_CATALOG | TABLE_SCHEMA | TABLE_NAME | VIEW_DEFINITION | CHECK_OPTION | IS_UPDATABLE | DEFINER | SECURITY_TYPE | CHARACTER_SET_CLIENT | COLLATION_CONNECTION
+  rows 0
+>>> 8cebd71e s1 SELECT tc.table_name, tc.constraint_name, cc.check_clause FROM information_schema.table_constraints 
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# CONSTRAINT_NAME var_string(256) charset 255
+# CHECK_CLAUSE blob(4294967295) charset 255 not_null blob binary no_default_value
+  = TABLE_NAME | CONSTRAINT_NAME | CHECK_CLAUSE
+  rows 0
+>>> c176601b s1 CREATE TABLE `posts` ( `id` bigint AUTO_INCREMENT NOT NULL, `user_id` int NOT NULL, `title` varchar(
+  ok 0
+>>> 30229e53 s1 CREATE TABLE `users` ( `id` int AUTO_INCREMENT NOT NULL, `email` varchar(255) NOT NULL, `name` varch
+  ok 0
+>>> c6662713 s1 ALTER TABLE `posts` ADD CONSTRAINT `posts_user_id_users_id_fk` FOREIGN KEY (`user_id`) REFERENCES `u
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> c33ace3b s1 CREATE INDEX `posts_user` ON `posts` (`user_id`,`title`)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> e5c03e6c s2 USE `drizzle`
+  ok 0
+>>> 6dff6e2f s2 select * from information_schema.columns where table_schema = 'drizzle' and table_name != '__drizzle
+# TABLE_CATALOG var_string(256) charset 255 not_null binary no_default_value
+# TABLE_SCHEMA var_string(256) charset 255 not_null binary no_default_value
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# COLUMN_NAME var_string(256) charset 255
+# ORDINAL_POSITION long(10) charset 63 not_null unsigned no_default_value
+# COLUMN_DEFAULT blob(262140) charset 255 blob binary
+# IS_NULLABLE var_string(12) charset 255 not_null
+# DATA_TYPE blob(201326580) charset 255 blob binary
+# CHARACTER_MAXIMUM_LENGTH longlong(21) charset 63
+# CHARACTER_OCTET_LENGTH longlong(21) charset 63
+# NUMERIC_PRECISION longlong(10) charset 63 unsigned
+# NUMERIC_SCALE longlong(10) charset 63 unsigned
+# DATETIME_PRECISION long(10) charset 63 unsigned
+# CHARACTER_SET_NAME var_string(256) charset 255
+# COLLATION_NAME var_string(256) charset 255
+# COLUMN_TYPE blob(67108860) charset 255 not_null blob binary no_default_value
+# COLUMN_KEY string(12) charset 255 not_null binary enum no_default_value
+# EXTRA var_string(1024) charset 255
+# PRIVILEGES var_string(616) charset 255
+# COLUMN_COMMENT blob(24576) charset 255 not_null blob binary
+# GENERATION_EXPRESSION blob(4294967295) charset 255 not_null blob binary
+# SRS_ID long(10) charset 63 unsigned
+  = TABLE_CATALOG | TABLE_SCHEMA | TABLE_NAME | COLUMN_NAME | ORDINAL_POSITION | COLUMN_DEFAULT | IS_NULLABLE | DATA_TYPE | CHARACTER_MAXIMUM_LENGTH | CHARACTER_OCTET_LENGTH | NUMERIC_PRECISION | NUMERIC_SCALE | DATETIME_PRECISION | CHARACTER_SET_NAME | COLLATION_NAME | COLUMN_TYPE | COLUMN_KEY | EXTRA | PRIVILEGES | COLUMN_COMMENT | GENERATION_EXPRESSION | SRS_ID
+  def | drizzle | posts | id | 1 | \N | NO | bigint | \N | \N | 19 | 0 | \N | \N | \N | bigint | PRI | auto_increment | select,insert,update,references |  |  | \N
+  def | drizzle | posts | user_id | 2 | \N | NO | int | \N | \N | 10 | 0 | \N | \N | \N | int | MUL |  | select,insert,update,references |  |  | \N
+  def | drizzle | posts | title | 3 | \N | NO | varchar | 200 | 800 | \N | \N | \N | utf8mb4 | utf8mb4_0900_ai_ci | varchar(200) |  |  | select,insert,update,references |  |  | \N
+  def | drizzle | posts | body | 4 | \N | YES | text | 65535 | 65535 | \N | \N | \N | utf8mb4 | utf8mb4_0900_ai_ci | text |  |  | select,insert,update,references |  |  | \N
+  def | drizzle | posts | price | 5 | 0.00 | YES | decimal | \N | \N | 10 | 2 | \N | \N | \N | decimal(10,2) |  |  | select,insert,update,references |  |  | \N
+  def | drizzle | posts | at | 6 | \N | YES | datetime | \N | \N | \N | \N | 0 | \N | \N | datetime |  |  | select,insert,update,references |  |  | \N
+  def | drizzle | users | id | 1 | \N | NO | int | \N | \N | 10 | 0 | \N | \N | \N | int | PRI | auto_increment | select,insert,update,references |  |  | \N
+  def | drizzle | users | email | 2 | \N | NO | varchar | 255 | 1020 | \N | \N | \N | utf8mb4 | utf8mb4_0900_ai_ci | varchar(255) | UNI |  | select,insert,update,references |  |  | \N
+  def | drizzle | users | name | 3 | \N | YES | varchar | 100 | 400 | \N | \N | \N | utf8mb4 | utf8mb4_0900_ai_ci | varchar(100) |  |  | select,insert,update,references |  |  | \N
+  def | drizzle | users | role | 4 | user | NO | enum | 5 | 20 | \N | \N | \N | utf8mb4 | utf8mb4_0900_ai_ci | enum('admin','user') |  |  | select,insert,update,references |  |  | \N
+  def | drizzle | users | active | 5 | 1 | NO | tinyint | \N | \N | 3 | 0 | \N | \N | \N | tinyint(1) |  |  | select,insert,update,references |  |  | \N
+  def | drizzle | users | meta | 6 | \N | YES | json | \N | \N | \N | \N | \N | \N | \N | json |  |  | select,insert,update,references |  |  | \N
+  def | drizzle | users | created_at | 7 | now() | NO | timestamp | \N | \N | \N | \N | 0 | \N | \N | timestamp |  | DEFAULT_GENERATED | select,insert,update,references |  |  | \N
+  def | drizzle | users | updated_at | 8 | now() | YES | timestamp | \N | \N | \N | \N | 0 | \N | \N | timestamp |  | DEFAULT_GENERATED on update CURRENT_TIMESTAMP | select,insert,update,references |  |  | \N
+  rows 14
+>>> 3ac0e5d4 s2 select * from INFORMATION_SCHEMA.STATISTICS WHERE INFORMATION_SCHEMA.STATISTICS.TABLE_SCHEMA = 'driz
+# TABLE_CATALOG var_string(256) charset 255 not_null unique_key binary no_default_value
+# TABLE_SCHEMA var_string(256) charset 255 not_null binary no_default_value
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# NON_UNIQUE longlong(2) charset 63 not_null binary
+# INDEX_SCHEMA var_string(256) charset 255 not_null binary no_default_value
+# INDEX_NAME var_string(256,31) charset 255
+# SEQ_IN_INDEX long(10) charset 63 not_null pri_key unsigned no_default_value
+# COLUMN_NAME var_string(256,31) charset 255
+# COLLATION var_string(4,31) charset 255
+# CARDINALITY longlong(21) charset 63 binary
+# SUB_PART longlong(21) charset 63 binary
+# PACKED null(0) binary
+# NULLABLE var_string(12,31) charset 255 not_null
+# INDEX_TYPE var_string(44,31) charset 255 not_null binary
+# COMMENT var_string(32,31) charset 255 not_null
+# INDEX_COMMENT var_string(8192) charset 255 not_null binary no_default_value
+# IS_VISIBLE var_string(12,31) charset 255 not_null
+# EXPRESSION blob(4294967295,31) charset 255 binary
+  = TABLE_CATALOG | TABLE_SCHEMA | TABLE_NAME | NON_UNIQUE | INDEX_SCHEMA | INDEX_NAME | SEQ_IN_INDEX | COLUMN_NAME | COLLATION | CARDINALITY | SUB_PART | PACKED | NULLABLE | INDEX_TYPE | COMMENT | INDEX_COMMENT | IS_VISIBLE | EXPRESSION
+  def | drizzle | posts | 1 | drizzle | posts_user | 1 | user_id | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  def | drizzle | posts | 1 | drizzle | posts_user | 2 | title | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  def | drizzle | users | 0 | drizzle | users_email | 1 | email | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  rows 3
+>>> 5e1d872d s2 SELECT table_name, column_name, ordinal_position FROM information_schema.table_constraints t LEFT JO
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# COLUMN_NAME var_string(256) charset 255
+# ORDINAL_POSITION long(10) charset 63 unsigned
+  = TABLE_NAME | COLUMN_NAME | ORDINAL_POSITION
+  posts | id | 1
+  users | id | 1
+  rows 2
+>>> 706ddfa4 s2 SELECT kcu.TABLE_SCHEMA, kcu.TABLE_NAME, kcu.CONSTRAINT_NAME, kcu.COLUMN_NAME, kcu.REFERENCED_TABLE_
+# TABLE_SCHEMA var_string(256) charset 255 not_null binary no_default_value
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# CONSTRAINT_NAME var_string(256) charset 255
+# COLUMN_NAME var_string(256,31) charset 255
+# REFERENCED_TABLE_SCHEMA var_string(256) charset 255 binary
+# REFERENCED_TABLE_NAME var_string(256) charset 255 binary
+# REFERENCED_COLUMN_NAME var_string(256) charset 255
+# UPDATE_RULE string(44) charset 255 binary enum no_default_value
+# DELETE_RULE string(44) charset 255 binary enum no_default_value
+  = TABLE_SCHEMA | TABLE_NAME | CONSTRAINT_NAME | COLUMN_NAME | REFERENCED_TABLE_SCHEMA | REFERENCED_TABLE_NAME | REFERENCED_COLUMN_NAME | UPDATE_RULE | DELETE_RULE
+  drizzle | posts | posts_user_id_users_id_fk | user_id | drizzle | users | id | NO ACTION | CASCADE
+  rows 1
+>>> 9c1b90fd s2 select * from INFORMATION_SCHEMA.VIEWS WHERE table_schema = 'drizzle'
+# TABLE_CATALOG var_string(256) charset 255 not_null unique_key binary no_default_value
+# TABLE_SCHEMA var_string(256) charset 255 not_null binary no_default_value
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# VIEW_DEFINITION blob(4294967295,31) charset 255 binary
+# CHECK_OPTION string(32) charset 255 binary enum
+# IS_UPDATABLE string(12) charset 255 binary enum
+# DEFINER var_string(1152) charset 255 binary
+# SECURITY_TYPE var_string(28,31) charset 255 binary
+# CHARACTER_SET_CLIENT var_string(256) charset 255 not_null unique_key no_default_value
+# COLLATION_CONNECTION var_string(256) charset 255 not_null unique_key no_default_value
+  = TABLE_CATALOG | TABLE_SCHEMA | TABLE_NAME | VIEW_DEFINITION | CHECK_OPTION | IS_UPDATABLE | DEFINER | SECURITY_TYPE | CHARACTER_SET_CLIENT | COLLATION_CONNECTION
+  rows 0
+>>> 6fdbc449 s2 SELECT tc.table_name, tc.constraint_name, cc.check_clause FROM information_schema.table_constraints 
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# CONSTRAINT_NAME var_string(256) charset 255
+# CHECK_CLAUSE blob(4294967295) charset 255 not_null blob binary no_default_value
+  = TABLE_NAME | CONSTRAINT_NAME | CHECK_CLAUSE
+  rows 0
+>>> a852965c s2 select count(*) as count from `users`
+# count longlong(21) charset 63 not_null binary
+  = count
+  0
+  rows 1
+>>> e82ec6cd s2 CREATE TABLE `tags` ( `id` int NOT NULL, `label` varchar(20), CONSTRAINT `tags_id` PRIMARY KEY(`id`)
+  ok 0
+>>> 14e1c3e4 s2 ALTER TABLE `users` MODIFY COLUMN `name` varchar(120) DEFAULT 'x'
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> f29e3487 s3 USE `drizzle`
+  ok 0
+>>> 22c42e1e s4 USE `drizzle`
+  ok 0
+>>> 170ad74c s4 insert into `users` (`id`, `email`, `name`, `role`, `active`, `meta`, `created_at`) values (default,
+  ok 2 id 1 Records: 2  Duplicates: 0  Warnings: 0
+>>> 5443a82b s4 insert into `users` (`id`, `email`, `name`, `role`, `active`, `meta`, `created_at`) values (default,
+  ok 2 id 1
+>>> 4cd591b0 s4 insert into `posts` (`id`, `user_id`, `title`, `body`, `price`) values (default, 1, 'one', default, 
+  ok 3 id 1 Records: 3  Duplicates: 0  Warnings: 0
+>>> 9ddc80cd s4 select `id`, `email`, `name`, `role`, `active`, `meta`, `created_at` from `users` where (`users`.`ac
+# id long(11) charset 63 not_null pri_key auto_increment part_key from drizzle.users
+# email var_string(1020) charset 255 not_null unique_key no_default_value part_key from drizzle.users
+# name var_string(480) charset 255 from drizzle.users
+# role string(20) charset 255 not_null enum from drizzle.users
+# active tiny(1) charset 63 not_null from drizzle.users
+# meta json(4294967295) charset 63 blob binary from drizzle.users
+# created_at timestamp(19) charset 63 not_null binary from drizzle.users
+  = id | email | name | role | active | meta | created_at
+  2 | b@x.io | x | user | 1 | \N | 2026-01-01 00:00:00
+  1 | a@x.io | A2 | admin | 1 | {"k": [1, "two"]} | 2026-01-01 00:00:00
+  rows 2
+>>> 099b0db6 s4 select `users`.`email`, count(`posts`.`id`), sum(`posts`.`price`) from `users` left join `posts` on 
+# email var_string(1020) charset 255 not_null no_default_value from drizzle.users
+# count(`posts`.`id`) longlong(21) charset 63 not_null
+# sum(`posts`.`price`) newdecimal(34,2) charset 63
+  = email | count(`posts`.`id`) | sum(`posts`.`price`)
+  a@x.io | 2 | 9.99
+  b@x.io | 1 | 0.00
+  rows 2
+>>> 17c88138 s4 select `users`.`id`, `users`.`email`, `users`.`name`, `users`.`role`, `users`.`active`, `users`.`met
+# id long(11) charset 63 not_null pri_key auto_increment part_key from drizzle.users
+# email var_string(1020) charset 255 not_null unique_key no_default_value part_key from drizzle.users
+# name var_string(480) charset 255 from drizzle.users
+# role string(20) charset 255 not_null enum from drizzle.users
+# active tiny(1) charset 63 not_null from drizzle.users
+# meta json(4294967295) charset 63 blob binary from drizzle.users
+# created_at timestamp(19) charset 63 not_null binary from drizzle.users
+# posts json(4294967295) charset 63 blob binary
+  = id | email | name | role | active | meta | created_at | posts
+  1 | a@x.io | A2 | admin | 1 | {"k": [1, "two"]} | 2026-01-01 00:00:00 | [[2, 1, "two", null, 0.00]]
+  2 | b@x.io | x | user | 1 | \N | 2026-01-01 00:00:00 | [[3, 2, "it's", null, 0.00]]
+  rows 2
+>>> cc9ed670 s4 select `posts`.`id`, `posts`.`user_id`, `posts`.`title`, `posts`.`body`, `posts`.`price`, `posts_use
+# id longlong(20) charset 63 not_null pri_key auto_increment part_key from drizzle.posts
+# user_id long(11) charset 63 not_null multiple_key no_default_value part_key from drizzle.posts
+# title var_string(800) charset 255 not_null no_default_value part_key from drizzle.posts
+# body blob(262140) charset 255 blob from drizzle.posts
+# price newdecimal(12,2) charset 63 from drizzle.posts
+# user json(4294967292,31) charset 255 binary
+  = id | user_id | title | body | price | user
+  1 | 1 | one | \N | 9.99 | [1, "a@x.io", "A2", "admin", 1, {"k": [1, "two"]}, "2026-01-01 00:00:00.000000"]
+  rows 1
+>>> fd0067e5 s4 set transaction isolation level read committed
+  ok 0
+>>> d57ad096 s4 begin
+  ok 0
+>>> 384e5d6f s4 update `users` set `name` = concat(`users`.`name`, '!') where `users`.`id` = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 41d974e8 s4 savepoint sp1
+  ok 0
+>>> 2ef30c14 s4 delete from `posts` where `posts`.`id` = 3
+  ok 1
+>>> 4b7feeed s4 release savepoint sp1
+  ok 0
+>>> de80a494 s4 commit
+  ok 0
+>>> 0c838fe4 s4 with `sq` as (select `id` from `users`) select `id` from `sq`
+# id long(11) charset 63 not_null pri_key auto_increment part_key from drizzle.sq (users.id)
+  = id
+  1
+  2
+  rows 2
+>>> 14bcbaf4 s4 select `id`, `email`, `name`, `role`, `active`, `meta`, `created_at` from `users` where `users`.`id`
+# id long(11) charset 63 not_null pri_key auto_increment part_key from drizzle.users
+# email var_string(1020) charset 255 not_null unique_key no_default_value part_key from drizzle.users
+# name var_string(480) charset 255 from drizzle.users
+# role string(20) charset 255 not_null enum from drizzle.users
+# active tiny(1) charset 63 not_null from drizzle.users
+# meta json(4294967295) charset 63 blob binary from drizzle.users
+# created_at timestamp(19) charset 63 not_null binary from drizzle.users
+  = id | email | name | role | active | meta | created_at
+  1 | a@x.io | A2! | admin | 1 | {"k": [1, "two"]} | 2026-01-01 00:00:00
+  rows 1
+>>> bd9d2206 s4 
+  left

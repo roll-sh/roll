@@ -111,6 +111,7 @@ type Load = () => Promise<{ default: KindPage }>;
 const loads: Partial<Record<CardKind, Load>> = {
   bucket: () => import("./bucket/page"),
   mcp_upstream: () => import("./mcp_upstream/page"),
+  mysql: () => import("./mysql/page"),
   nosql: () => import("./nosql/page"),
   postgres: () => import("./postgres/page"),
   queue: () => import("./queue/page"),
@@ -118,12 +119,13 @@ const loads: Partial<Record<CardKind, Load>> = {
   repo: () => import("./repo/page"),
   search: () => import("./search/page"),
   service: () => import("./service/page"),
+  sqlite: () => import("./sqlite/page"),
   secrets: () => import("./secrets/page"),
   stream: () => import("./stream/page"),
   tasks: () => import("./tasks/page"),
 };
 /** Pages that do everything the sheet and the old page did. The rest open only while they're being made. */
-const ready: CardKind[] = ["redis", "mcp_upstream", "stream", "queue", "search", "nosql", "bucket", "service", "repo", "tasks", "secrets"];
+const ready: CardKind[] = ["redis", "sqlite", "mysql", "mcp_upstream", "stream", "queue", "search", "nosql", "bucket", "service", "repo", "tasks", "secrets"];
 export const opensPage = (kind: CardKind) => !!loads[kind] && (import.meta.env.DEV || ready.includes(kind));
 
 const code = new Map<CardKind, KindPage>();

@@ -1,7 +1,8 @@
 import { pieces } from "@/lib/sql-console";
 import type { PgStatements } from "@/lib/roll-api";
 import { lasted } from "../trace";
-import { tokens } from "./sql-words";
+import { tokens } from "../sql/words";
+import { postgres } from "./dialect";
 
 /** What ran on a compute and what runs on it now. The numbers come without the text, which is asked for apart. No React. */
 
@@ -117,7 +118,7 @@ const CLAUSES = /^(from|where|group|order|having|limit|offset|values|set|returni
 /** One clause a line, for a statement that came on one. */
 export function laid(sql: string) {
   if (sql.includes("\n")) return sql;
-  const all = tokens(sql);
+  const all = tokens(postgres, sql);
   let depth = 0;
   let last = "";
   return all

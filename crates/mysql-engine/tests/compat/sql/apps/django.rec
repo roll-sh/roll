@@ -1,0 +1,2196 @@
+>>> 7890c87a s1 CREATE DATABASE `django`
+  ok 1
+>>> de42bae0 s1 USE `django`
+  ok 0
+>>> e76b190c s1 SET NAMES utf8mb4
+  ok 0
+>>> 925a5239 s1 SET AUTOCOMMIT = 0
+  ok 0
+>>> 32d59bce s1 SET AUTOCOMMIT = 1
+  ok 0
+>>> 3dacd883 s1 SELECT VERSION(), @@sql_mode, @@default_storage_engine, @@sql_auto_is_null, @@lower_case_table_names
+# VERSION() var_string(24,31) charset 255 not_null
+# @@sql_mode var_string(87380,31) charset 255
+# @@default_storage_engine var_string(87380,31) charset 255
+# @@sql_auto_is_null longlong(1) charset 63 binary
+# @@lower_case_table_names longlong(21) charset 63 unsigned binary
+# CONVERT_TZ('2001-01-01 01:00:00', 'UTC', 'UTC') IS NOT NULL longlong(1) charset 63 not_null binary
+  = VERSION() | @@sql_mode | @@default_storage_engine | @@sql_auto_is_null | @@lower_case_table_names | CONVERT_TZ('2001-01-01 01:00:00', 'UTC', 'UTC') IS NOT NULL
+  8.4.13 | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION | InnoDB | 0 | 0 | 0
+  rows 1
+>>> 9a9bfedc s1 SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED
+  ok 0
+>>> 3cacd6f0 s1 SELECT VERSION(), @@sql_mode, @@default_storage_engine, @@sql_auto_is_null, @@lower_case_table_names
+# VERSION() var_string(24,31) charset 255 not_null
+# @@sql_mode var_string(87380,31) charset 255
+# @@default_storage_engine var_string(87380,31) charset 255
+# @@sql_auto_is_null longlong(1) charset 63 binary
+# @@lower_case_table_names longlong(21) charset 63 unsigned binary
+# CONVERT_TZ('2001-01-01 01:00:00', 'UTC', 'UTC') IS NOT NULL longlong(1) charset 63 not_null binary
+  = VERSION() | @@sql_mode | @@default_storage_engine | @@sql_auto_is_null | @@lower_case_table_names | CONVERT_TZ('2001-01-01 01:00:00', 'UTC', 'UTC') IS NOT NULL
+  8.4.13 | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION | InnoDB | 0 | 0 | 0
+  rows 1
+>>> 56ec9e5d s1 
+  left
+>>> be1478e3 s2 USE `django`
+  ok 0
+>>> 3f7a2b41 s2 SET NAMES utf8mb4
+  ok 0
+>>> edfd8a32 s2 SET AUTOCOMMIT = 0
+  ok 0
+>>> ec4607fd s2 SET AUTOCOMMIT = 1
+  ok 0
+>>> 4adbb90f s2 SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED
+  ok 0
+>>> 0766dd8b s2 SELECT table_name, table_type, table_comment FROM information_schema.tables WHERE table_schema = DAT
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# TABLE_TYPE string(44) charset 255 not_null multiple_key binary enum no_default_value
+# TABLE_COMMENT var_string(8192,31) charset 255
+  = TABLE_NAME | TABLE_TYPE | TABLE_COMMENT
+  rows 0
+>>> 66425cac s2 
+  left
+>>> e69d65c2 s3 USE `django`
+  ok 0
+>>> 17091622 s3 SET NAMES utf8mb4
+  ok 0
+>>> 699b53f7 s3 SET AUTOCOMMIT = 0
+  ok 0
+>>> ea166b2c s3 SET AUTOCOMMIT = 1
+  ok 0
+>>> 012c09d2 s3 SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED
+  ok 0
+>>> b8f5661f s3 
+  left
+>>> 74877f5d s4 USE `django`
+  ok 0
+>>> 3f08441f s4 SET NAMES utf8mb4
+  ok 0
+>>> d2f34ce8 s4 SET AUTOCOMMIT = 0
+  ok 0
+>>> 32780353 s4 SET AUTOCOMMIT = 1
+  ok 0
+>>> 1f0b0f5d s4 SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED
+  ok 0
+>>> ec6a7a0d s4 SELECT table_name, table_type, table_comment FROM information_schema.tables WHERE table_schema = DAT
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# TABLE_TYPE string(44) charset 255 not_null multiple_key binary enum no_default_value
+# TABLE_COMMENT var_string(8192,31) charset 255
+  = TABLE_NAME | TABLE_TYPE | TABLE_COMMENT
+  rows 0
+>>> cdb267f4 s4 CREATE TABLE `django_migrations` (`id` bigint AUTO_INCREMENT NOT NULL PRIMARY KEY, `app` varchar(255
+  ok 0
+>>> ac1bc25c s4 CREATE TABLE `django_content_type` (`id` integer AUTO_INCREMENT NOT NULL PRIMARY KEY, `name` varchar
+  ok 0
+>>> 23304f3f s4 ALTER TABLE `django_content_type` ADD CONSTRAINT `django_content_type_app_label_model_76bd3d3b_uniq`
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> e0d7e224 s4 INSERT INTO `django_migrations` (`app`, `name`, `applied`) VALUES ('contenttypes', '0001_initial', '
+  ok 1 id 1
+>>> d117f65a s4 CREATE TABLE `auth_permission` (`id` integer AUTO_INCREMENT NOT NULL PRIMARY KEY, `name` varchar(50)
+  ok 0
+>>> f32f5724 s4 SELECT engine FROM information_schema.tables WHERE table_name = 'auth_permission' AND table_schema =
+# ENGINE var_string(256,31) charset 255
+  = ENGINE
+  InnoDB
+  rows 1
+>>> c9bc01b9 s4 CREATE TABLE `auth_group` (`id` integer AUTO_INCREMENT NOT NULL PRIMARY KEY, `name` varchar(80) NOT 
+  ok 0
+>>> e02a7471 s4 CREATE TABLE `auth_group_permissions` (`id` bigint AUTO_INCREMENT NOT NULL PRIMARY KEY, `group_id` i
+  ok 0
+>>> f42bf0fd s4 SELECT engine FROM information_schema.tables WHERE table_name = 'auth_group_permissions' AND table_s
+# ENGINE var_string(256,31) charset 255
+  = ENGINE
+  InnoDB
+  rows 1
+>>> 92dfa6b0 s4 CREATE TABLE `auth_user` (`id` integer AUTO_INCREMENT NOT NULL PRIMARY KEY, `password` varchar(128) 
+  ok 0
+>>> 88e6217b s4 CREATE TABLE `auth_user_groups` (`id` bigint AUTO_INCREMENT NOT NULL PRIMARY KEY, `user_id` integer 
+  ok 0
+>>> 6ec2115d s4 CREATE TABLE `auth_user_user_permissions` (`id` bigint AUTO_INCREMENT NOT NULL PRIMARY KEY, `user_id
+  ok 0
+>>> 38e8b2c8 s4 ALTER TABLE `auth_permission` ADD CONSTRAINT `auth_permission_content_type_id_codename_01ab375a_uniq
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> ffb26f8e s4 ALTER TABLE `auth_permission` ADD CONSTRAINT `auth_permission_content_type_id_2f476e4b_fk_django_co`
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 27500e7d s4 ALTER TABLE `auth_group_permissions` ADD CONSTRAINT `auth_group_permissions_group_id_permission_id_0
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> f1af8d5d s4 ALTER TABLE `auth_group_permissions` ADD CONSTRAINT `auth_group_permissions_group_id_b120cbf9_fk_aut
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 4806a929 s4 ALTER TABLE `auth_group_permissions` ADD CONSTRAINT `auth_group_permissio_permission_id_84c5c92e_fk_
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 960e068d s4 ALTER TABLE `auth_user_groups` ADD CONSTRAINT `auth_user_groups_user_id_group_id_94350c0c_uniq` UNIQ
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> a88fc04f s4 ALTER TABLE `auth_user_groups` ADD CONSTRAINT `auth_user_groups_user_id_6a12ed8b_fk_auth_user_id` FO
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 96d02b1a s4 ALTER TABLE `auth_user_groups` ADD CONSTRAINT `auth_user_groups_group_id_97559544_fk_auth_group_id` 
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 29d7187d s4 ALTER TABLE `auth_user_user_permissions` ADD CONSTRAINT `auth_user_user_permissions_user_id_permissi
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 74656136 s4 ALTER TABLE `auth_user_user_permissions` ADD CONSTRAINT `auth_user_user_permissions_user_id_a95ead1b
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 197f1151 s4 ALTER TABLE `auth_user_user_permissions` ADD CONSTRAINT `auth_user_user_permi_permission_id_1fbb5f2c
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> eda0f5a1 s4 INSERT INTO `django_migrations` (`app`, `name`, `applied`) VALUES ('auth', '0001_initial', '2026-12-
+  ok 1 id 2
+>>> 51b3c187 s4 CREATE TABLE `django_admin_log` (`id` integer AUTO_INCREMENT NOT NULL PRIMARY KEY, `action_time` dat
+  ok 0
+>>> 48fbaeee s4 ALTER TABLE `django_admin_log` ADD CONSTRAINT `django_admin_log_content_type_id_c4bce8eb_fk_django_c
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 5d9326ca s4 ALTER TABLE `django_admin_log` ADD CONSTRAINT `django_admin_log_user_id_c564eba6_fk_auth_user_id` FO
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 97d32e17 s4 INSERT INTO `django_migrations` (`app`, `name`, `applied`) VALUES ('admin', '0001_initial', '2026-12
+  ok 1 id 3
+>>> 76520de5 s4 INSERT INTO `django_migrations` (`app`, `name`, `applied`) VALUES ('admin', '0002_logentry_remove_au
+  ok 1 id 4
+>>> 87a598e1 s4 INSERT INTO `django_migrations` (`app`, `name`, `applied`) VALUES ('admin', '0003_logentry_add_actio
+  ok 1 id 5
+>>> 1e82a004 s4 ALTER TABLE `django_content_type` MODIFY `name` varchar(100) NULL
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> d3f34e7b s4 SET AUTOCOMMIT = 0
+  ok 0
+>>> 6b7c4254 s4 COMMIT
+  ok 0
+>>> 317801c0 s4 SET AUTOCOMMIT = 1
+  ok 0
+>>> 80a9781d s4 ALTER TABLE `django_content_type` DROP COLUMN `name`
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 091ff9a8 s4 INSERT INTO `django_migrations` (`app`, `name`, `applied`) VALUES ('contenttypes', '0002_remove_cont
+  ok 1 id 6
+>>> 5f860b8e s4 ALTER TABLE `auth_permission` MODIFY `name` varchar(255) NOT NULL
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 3d0eda91 s4 INSERT INTO `django_migrations` (`app`, `name`, `applied`) VALUES ('auth', '0002_alter_permission_na
+  ok 1 id 7
+>>> ab27608a s4 ALTER TABLE `auth_user` MODIFY `email` varchar(254) NOT NULL
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> fdf07682 s4 INSERT INTO `django_migrations` (`app`, `name`, `applied`) VALUES ('auth', '0003_alter_user_email_ma
+  ok 1 id 8
+>>> ba1ca1f6 s4 INSERT INTO `django_migrations` (`app`, `name`, `applied`) VALUES ('auth', '0004_alter_user_username
+  ok 1 id 9
+>>> 47bc9b9e s4 ALTER TABLE `auth_user` MODIFY `last_login` datetime(6) NULL
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> b9ef8119 s4 INSERT INTO `django_migrations` (`app`, `name`, `applied`) VALUES ('auth', '0005_alter_user_last_log
+  ok 1 id 10
+>>> e1fbe3e6 s4 INSERT INTO `django_migrations` (`app`, `name`, `applied`) VALUES ('auth', '0006_require_contenttype
+  ok 1 id 11
+>>> e38b3989 s4 INSERT INTO `django_migrations` (`app`, `name`, `applied`) VALUES ('auth', '0007_alter_validators_ad
+  ok 1 id 12
+>>> 07dfb155 s4 ALTER TABLE `auth_user` MODIFY `username` varchar(150) NOT NULL
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 40981920 s4 INSERT INTO `django_migrations` (`app`, `name`, `applied`) VALUES ('auth', '0008_alter_user_username
+  ok 1 id 13
+>>> a606ca61 s4 ALTER TABLE `auth_user` MODIFY `last_name` varchar(150) NOT NULL
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> ab6f152e s4 INSERT INTO `django_migrations` (`app`, `name`, `applied`) VALUES ('auth', '0009_alter_user_last_nam
+  ok 1 id 14
+>>> e85aa458 s4 ALTER TABLE `auth_group` MODIFY `name` varchar(150) NOT NULL
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 3eba521d s4 INSERT INTO `django_migrations` (`app`, `name`, `applied`) VALUES ('auth', '0010_alter_group_name_ma
+  ok 1 id 15
+>>> 6c7c43e7 s4 COMMIT
+  ok 0
+>>> 7b1caac6 s4 INSERT INTO `django_migrations` (`app`, `name`, `applied`) VALUES ('auth', '0011_update_proxy_permis
+  ok 1 id 16
+>>> 7f826875 s4 ALTER TABLE `auth_user` MODIFY `first_name` varchar(150) NOT NULL
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 4b96bf37 s4 INSERT INTO `django_migrations` (`app`, `name`, `applied`) VALUES ('auth', '0012_alter_user_first_na
+  ok 1 id 17
+>>> 3b6cc87f s4 CREATE TABLE `django_session` (`session_key` varchar(40) NOT NULL PRIMARY KEY, `session_data` longte
+  ok 0
+>>> 6e54d9d9 s4 CREATE INDEX `django_session_expire_date_a5c62663` ON `django_session` (`expire_date`)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> eea1762a s4 INSERT INTO `django_migrations` (`app`, `name`, `applied`) VALUES ('sessions', '0001_initial', '2026
+  ok 1 id 18
+>>> 90329c66 s4 CREATE TABLE `shopapp_tag` (`id` bigint AUTO_INCREMENT NOT NULL PRIMARY KEY, `t` varchar(20) NOT NUL
+  ok 0
+>>> a58ed618 s4 CREATE TABLE `shopapp_cat` (`id` bigint AUTO_INCREMENT NOT NULL PRIMARY KEY, `name` varchar(50) NOT 
+  ok 0
+>>> fbe74206 s4 CREATE TABLE `shopapp_item` (`id` bigint AUTO_INCREMENT NOT NULL PRIMARY KEY, `sku` varchar(50) NOT 
+  ok 0
+>>> 7a876a66 s4 CREATE TABLE `shopapp_item_tags` (`id` bigint AUTO_INCREMENT NOT NULL PRIMARY KEY, `item_id` bigint 
+  ok 0
+>>> 0704fd35 s4 CREATE INDEX `shopapp_tag_t_6d2f9cbf` ON `shopapp_tag` (`t`)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> d5b19e8d s4 ALTER TABLE `shopapp_cat` ADD CONSTRAINT `shopapp_cat_up_id_49b34e0d_fk_shopapp_cat_id` FOREIGN KEY 
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> b65db1cb s4 ALTER TABLE `shopapp_item` ADD CONSTRAINT `shopapp_item_cat_id_01cd1ff4_fk_shopapp_cat_id` FOREIGN K
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> e8ea7cbe s4 CREATE INDEX `shopapp_item_sku_25384c9c` ON `shopapp_item` (`sku`)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 05c8b98a s4 CREATE INDEX `price_n` ON `shopapp_item` (`price` DESC, `n`)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 74a5ce24 s4 ALTER TABLE `shopapp_item_tags` ADD CONSTRAINT `shopapp_item_tags_item_id_tag_id_585c3d9a_uniq` UNIQ
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> f95e83a2 s4 ALTER TABLE `shopapp_item_tags` ADD CONSTRAINT `shopapp_item_tags_item_id_2abede81_fk_shopapp_item_i
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 1b790207 s4 ALTER TABLE `shopapp_item_tags` ADD CONSTRAINT `shopapp_item_tags_tag_id_941a99bd_fk_shopapp_tag_id`
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 1e916d8a s4 INSERT INTO `django_migrations` (`app`, `name`, `applied`) VALUES ('shopapp', '0001_initial', '2026-
+  ok 1 id 19
+>>> dcb24156 s4 SELECT `django_migrations`.`id`, `django_migrations`.`app`, `django_migrations`.`name`, `django_migr
+# id longlong(20) charset 63 not_null pri_key auto_increment part_key from django.django_migrations
+# app var_string(1020) charset 255 not_null no_default_value from django.django_migrations
+# name var_string(1020) charset 255 not_null no_default_value from django.django_migrations
+# applied datetime(26,6) charset 63 not_null binary no_default_value from django.django_migrations
+  = id | app | name | applied
+  1 | contenttypes | 0001_initial | 2026-12-26 08:42:42.233755
+  10 | auth | 0005_alter_user_last_login_null | 2026-12-26 08:42:45.548669
+  11 | auth | 0006_require_contenttypes_0002 | 2026-12-26 08:42:45.550013
+  12 | auth | 0007_alter_validators_add_error_messages | 2026-12-26 08:42:45.556889
+  13 | auth | 0008_alter_user_username_max_length | 2026-12-26 08:42:45.683391
+  14 | auth | 0009_alter_user_last_name_max_length | 2026-12-26 08:42:45.912106
+  15 | auth | 0010_alter_group_name_max_length | 2026-12-26 08:42:45.991134
+  16 | auth | 0011_update_proxy_permissions | 2026-12-26 08:42:46.078345
+  17 | auth | 0012_alter_user_first_name_max_length | 2026-12-26 08:42:46.293182
+  18 | sessions | 0001_initial | 2026-12-26 08:42:46.376239
+  19 | shopapp | 0001_initial | 2026-12-26 08:42:48.065638
+  2 | auth | 0001_initial | 2026-12-26 08:42:44.031840
+  3 | admin | 0001_initial | 2026-12-26 08:42:44.792050
+  4 | admin | 0002_logentry_remove_auto_add | 2026-12-26 08:42:44.823491
+  5 | admin | 0003_logentry_add_action_flag_choices | 2026-12-26 08:42:44.834988
+  6 | contenttypes | 0002_remove_content_type_name | 2026-12-26 08:42:45.199188
+  7 | auth | 0002_alter_permission_name_max_length | 2026-12-26 08:42:45.489689
+  8 | auth | 0003_alter_user_email_max_length | 2026-12-26 08:42:45.513619
+  9 | auth | 0004_alter_user_username_opts | 2026-12-26 08:42:45.520936
+  rows 19
+>>> 78f0e36e s4 SELECT `django_content_type`.`model` AS `model` FROM `django_content_type` WHERE `django_content_typ
+# model var_string(400) charset 255 not_null no_default_value part_key from django.django_content_type
+  = model
+  rows 0
+>>> 713733f6 s4 INSERT INTO `django_content_type` (`app_label`, `model`) VALUES ('admin', 'logentry')
+  ok 1 id 1
+>>> ca1f26c9 s4 SELECT `django_content_type`.`id`, `django_content_type`.`app_label`, `django_content_type`.`model` 
+# id long(11) charset 63 not_null pri_key auto_increment part_key from django.django_content_type
+# app_label var_string(400) charset 255 not_null multiple_key no_default_value part_key from django.django_content_type
+# model var_string(400) charset 255 not_null no_default_value part_key from django.django_content_type
+  = id | app_label | model
+  1 | admin | logentry
+  rows 1
+>>> a57fdaf6 s4 SELECT `auth_permission`.`content_type_id` AS `content_type`, `auth_permission`.`codename` AS `coden
+# content_type long(11) charset 63 not_null multiple_key no_default_value part_key from django.auth_permission (auth_permission.content_type_id)
+# codename var_string(400) charset 255 not_null no_default_value part_key from django.auth_permission
+  = content_type | codename
+  rows 0
+>>> 00bc2220 s4 INSERT INTO `auth_permission` (`name`, `content_type_id`, `codename`) VALUES ('Can add log entry', 1
+  ok 4 id 1 Records: 4  Duplicates: 0  Warnings: 0
+>>> 79f0e501 s4 SELECT `django_content_type`.`model` AS `model` FROM `django_content_type` WHERE `django_content_typ
+# model var_string(400) charset 255 not_null no_default_value part_key from django.django_content_type
+  = model
+  logentry
+  rows 1
+>>> 5a39de56 s4 INSERT INTO `django_content_type` (`app_label`, `model`) VALUES ('auth', 'group'), ('auth', 'permiss
+  ok 3 id 2 Records: 3  Duplicates: 0  Warnings: 0
+>>> 7b44cc61 s4 SELECT `django_content_type`.`id`, `django_content_type`.`app_label`, `django_content_type`.`model` 
+# id long(11) charset 63 not_null pri_key auto_increment part_key from django.django_content_type
+# app_label var_string(400) charset 255 not_null multiple_key no_default_value part_key from django.django_content_type
+# model var_string(400) charset 255 not_null no_default_value part_key from django.django_content_type
+  = id | app_label | model
+  2 | auth | group
+  3 | auth | permission
+  4 | auth | user
+  rows 3
+>>> b757611c s4 SELECT `auth_permission`.`content_type_id` AS `content_type`, `auth_permission`.`codename` AS `coden
+# content_type long(11) charset 63 not_null no_default_value from django.auth_permission (auth_permission.content_type_id)
+# codename var_string(400) charset 255 not_null no_default_value from django.auth_permission
+  = content_type | codename
+  rows 0
+>>> 4ed6dc02 s4 INSERT INTO `auth_permission` (`name`, `content_type_id`, `codename`) VALUES ('Can add permission', 
+  ok 12 id 5 Records: 12  Duplicates: 0  Warnings: 0
+>>> 2ce99c34 s4 INSERT INTO `django_content_type` (`app_label`, `model`) VALUES ('contenttypes', 'contenttype')
+  ok 1 id 5
+>>> 1139b628 s4 INSERT INTO `auth_permission` (`name`, `content_type_id`, `codename`) VALUES ('Can add content type'
+  ok 4 id 17 Records: 4  Duplicates: 0  Warnings: 0
+>>> 7240efcc s4 INSERT INTO `django_content_type` (`app_label`, `model`) VALUES ('sessions', 'session')
+  ok 1 id 6
+>>> 782cd1ee s4 INSERT INTO `auth_permission` (`name`, `content_type_id`, `codename`) VALUES ('Can add session', 6, 
+  ok 4 id 21 Records: 4  Duplicates: 0  Warnings: 0
+>>> a9cfb06b s4 INSERT INTO `django_content_type` (`app_label`, `model`) VALUES ('shopapp', 'cat'), ('shopapp', 'ite
+  ok 3 id 7 Records: 3  Duplicates: 0  Warnings: 0
+>>> 25dea0f6 s4 INSERT INTO `auth_permission` (`name`, `content_type_id`, `codename`) VALUES ('Can add tag', 9, 'add
+  ok 12 id 25 Records: 12  Duplicates: 0  Warnings: 0
+>>> bd9d2206 s4 
+  left
+>>> 7b0677f4 s5 USE `django`
+  ok 0
+>>> b84feef8 s5 SET NAMES utf8mb4
+  ok 0
+>>> fab1c69d s5 SET AUTOCOMMIT = 0
+  ok 0
+>>> 7b2cddd2 s5 SET AUTOCOMMIT = 1
+  ok 0
+>>> 3a608cf8 s5 SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED
+  ok 0
+>>> b4179ba9 s5 
+  left
+>>> 9011de47 s6 USE `django`
+  ok 0
+>>> 3eee2c9d s6 SET NAMES utf8mb4
+  ok 0
+>>> e6501086 s6 SET AUTOCOMMIT = 0
+  ok 0
+>>> e5365f11 s6 SET AUTOCOMMIT = 1
+  ok 0
+>>> 893e64eb s6 SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED
+  ok 0
+>>> f4b9642c s6 SELECT `django_migrations`.`id`, `django_migrations`.`app`, `django_migrations`.`name`, `django_migr
+# id longlong(20) charset 63 not_null pri_key auto_increment part_key from django.django_migrations
+# app var_string(1020) charset 255 not_null no_default_value from django.django_migrations
+# name var_string(1020) charset 255 not_null no_default_value from django.django_migrations
+# applied datetime(26,6) charset 63 not_null binary no_default_value from django.django_migrations
+  = id | app | name | applied
+  1 | contenttypes | 0001_initial | 2026-12-26 08:42:42.233755
+  10 | auth | 0005_alter_user_last_login_null | 2026-12-26 08:42:45.548669
+  11 | auth | 0006_require_contenttypes_0002 | 2026-12-26 08:42:45.550013
+  12 | auth | 0007_alter_validators_add_error_messages | 2026-12-26 08:42:45.556889
+  13 | auth | 0008_alter_user_username_max_length | 2026-12-26 08:42:45.683391
+  14 | auth | 0009_alter_user_last_name_max_length | 2026-12-26 08:42:45.912106
+  15 | auth | 0010_alter_group_name_max_length | 2026-12-26 08:42:45.991134
+  16 | auth | 0011_update_proxy_permissions | 2026-12-26 08:42:46.078345
+  17 | auth | 0012_alter_user_first_name_max_length | 2026-12-26 08:42:46.293182
+  18 | sessions | 0001_initial | 2026-12-26 08:42:46.376239
+  19 | shopapp | 0001_initial | 2026-12-26 08:42:48.065638
+  2 | auth | 0001_initial | 2026-12-26 08:42:44.031840
+  3 | admin | 0001_initial | 2026-12-26 08:42:44.792050
+  4 | admin | 0002_logentry_remove_auto_add | 2026-12-26 08:42:44.823491
+  5 | admin | 0003_logentry_add_action_flag_choices | 2026-12-26 08:42:44.834988
+  6 | contenttypes | 0002_remove_content_type_name | 2026-12-26 08:42:45.199188
+  7 | auth | 0002_alter_permission_name_max_length | 2026-12-26 08:42:45.489689
+  8 | auth | 0003_alter_user_email_max_length | 2026-12-26 08:42:45.513619
+  9 | auth | 0004_alter_user_username_opts | 2026-12-26 08:42:45.520936
+  rows 19
+>>> 886c2918 s6 
+  left
+>>> 8dc7b206 s7 USE `django`
+  ok 0
+>>> a11f77be s7 SET NAMES utf8mb4
+  ok 0
+>>> 11cee46b s7 SET AUTOCOMMIT = 0
+  ok 0
+>>> 93873020 s7 SET AUTOCOMMIT = 1
+  ok 0
+>>> f25c6aae s7 SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED
+  ok 0
+>>> 094d9b4b s7 
+  left
+>>> a9cf9321 s8 USE `django`
+  ok 0
+>>> 97df9bcb s8 SET NAMES utf8mb4
+  ok 0
+>>> d45e399c s8 SET AUTOCOMMIT = 0
+  ok 0
+>>> d3448827 s8 SET AUTOCOMMIT = 1
+  ok 0
+>>> 2af89f09 s8 SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED
+  ok 0
+>>> 72e55a58 s8 ALTER TABLE `shopapp_item` DROP CHECK `n_pos`
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 59a52c53 s8 SELECT kc.`constraint_name`, kc.`column_name`, kc.`referenced_table_name`, kc.`referenced_column_nam
+# CONSTRAINT_NAME var_string(256) charset 255
+# COLUMN_NAME var_string(256) charset 255
+# REFERENCED_TABLE_NAME var_string(256) charset 255 binary
+# REFERENCED_COLUMN_NAME var_string(256) charset 255
+# CONSTRAINT_TYPE var_string(44) charset 255 not_null binary
+  = CONSTRAINT_NAME | COLUMN_NAME | REFERENCED_TABLE_NAME | REFERENCED_COLUMN_NAME | CONSTRAINT_TYPE
+  PRIMARY | id | \N | \N | PRIMARY KEY
+  PRIMARY | id | \N | \N | PRIMARY KEY
+  PRIMARY | id | \N | \N | PRIMARY KEY
+  PRIMARY | id | \N | \N | PRIMARY KEY
+  PRIMARY | id | \N | \N | PRIMARY KEY
+  PRIMARY | id | \N | \N | PRIMARY KEY
+  PRIMARY | id | \N | \N | PRIMARY KEY
+  PRIMARY | id | \N | \N | PRIMARY KEY
+  PRIMARY | id | \N | \N | PRIMARY KEY
+  PRIMARY | id | \N | \N | PRIMARY KEY
+  PRIMARY | id | \N | \N | PRIMARY KEY
+  PRIMARY | id | \N | \N | PRIMARY KEY
+  PRIMARY | id | \N | \N | PRIMARY KEY
+  PRIMARY | id | \N | \N | PRIMARY KEY
+  cat_sku | cat_id | \N | \N | UNIQUE
+  cat_sku | sku | \N | \N | UNIQUE
+  shopapp_item_cat_id_01cd1ff4_fk_shopapp_cat_id | cat_id | shopapp_cat | id | FOREIGN KEY
+  rows 17
+>>> d5f1596d s8 SELECT table_collation FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name
+# TABLE_COLLATION var_string(256) charset 255 unique_key no_default_value
+  = TABLE_COLLATION
+  utf8mb4_0900_ai_ci
+  rows 1
+>>> 2c309a2b s8 SELECT column_name, data_type, character_maximum_length, numeric_precision, numeric_scale, extra, co
+# COLUMN_NAME var_string(256,31) charset 255
+# DATA_TYPE long_blob(201326580,31) charset 255 binary
+# CHARACTER_MAXIMUM_LENGTH longlong(21) charset 63 binary
+# NUMERIC_PRECISION long(10) charset 63 unsigned binary
+# NUMERIC_SCALE long(10) charset 63 unsigned binary
+# EXTRA var_string(1024,31) charset 255
+# COLUMN_DEFAULT blob(262140) charset 255 blob binary
+# collation_name var_string(256,31) charset 255
+# is_unsigned longlong(2) charset 63 not_null binary
+# COLUMN_COMMENT var_string(8192,31) charset 255 not_null binary
+  = COLUMN_NAME | DATA_TYPE | CHARACTER_MAXIMUM_LENGTH | NUMERIC_PRECISION | NUMERIC_SCALE | EXTRA | COLUMN_DEFAULT | collation_name | is_unsigned | COLUMN_COMMENT
+  at | datetime | \N | \N | \N |  | \N | \N | 0 | 
+  b | longblob | 4294967295 | \N | \N |  | \N | \N | 0 | 
+  cat_id | bigint | \N | 19 | 0 |  | \N | \N | 0 | 
+  d | bigint | \N | 19 | 0 |  | \N | \N | 0 | 
+  day | date | \N | \N | \N |  | \N | \N | 0 | 
+  f | double | \N | 22 | \N |  | \N | \N | 0 | 
+  id | bigint | \N | 19 | 0 | auto_increment | \N | \N | 0 | 
+  n | int | \N | 10 | 0 |  | \N | \N | 1 | 
+  on | tinyint | \N | 3 | 0 |  | \N | \N | 0 | 
+  price | decimal | \N | 9 | 2 |  | \N | \N | 0 | 
+  sku | varchar | 50 | \N | \N |  | \N | \N | 0 | 
+  u | char | 32 | \N | \N |  | \N | \N | 0 | 
+  x | json | \N | \N | \N |  | \N | \N | 0 | 
+  rows 13
+>>> e2267f26 s8 SELECT * FROM `shopapp_item` LIMIT 1
+# id longlong(20) charset 63 not_null pri_key auto_increment part_key from django.shopapp_item
+# sku var_string(200) charset 255 not_null multiple_key no_default_value part_key from django.shopapp_item
+# price newdecimal(11,2) charset 63 not_null multiple_key no_default_value part_key from django.shopapp_item
+# n long(10) charset 63 not_null unsigned no_default_value part_key from django.shopapp_item
+# on tiny(1) charset 63 not_null no_default_value from django.shopapp_item
+# at datetime(26,6) charset 63 not_null binary no_default_value from django.shopapp_item
+# day date(10) charset 63 binary from django.shopapp_item
+# d longlong(20) charset 63 from django.shopapp_item
+# x json(4294967295) charset 63 not_null blob binary no_default_value from django.shopapp_item
+# u string(128) charset 255 from django.shopapp_item
+# b blob(4294967295) charset 63 blob binary from django.shopapp_item
+# f double(22,31) charset 63 from django.shopapp_item
+# cat_id longlong(20) charset 63 not_null multiple_key no_default_value part_key from django.shopapp_item
+  = id | sku | price | n | on | at | day | d | x | u | b | f | cat_id
+  rows 0
+>>> 1f0fd19c s8 SELECT cc.constraint_name, cc.check_clause FROM information_schema.check_constraints AS cc, informat
+# CONSTRAINT_NAME var_string(256) charset 255 not_null no_default_value
+# CHECK_CLAUSE blob(4294967295) charset 255 not_null blob binary no_default_value
+  = CONSTRAINT_NAME | CHECK_CLAUSE
+  shopapp_item_chk_1 | (`n` >= 0)
+  rows 1
+>>> 68c5f409 s8 SHOW INDEX FROM `shopapp_item`
+# Table var_string(256) charset 255 not_null binary no_default_value
+# Non_unique long(2) charset 63 not_null
+# Key_name var_string(256) charset 255
+# Seq_in_index long(10) charset 63 not_null unsigned no_default_value
+# Column_name var_string(256) charset 255
+# Collation var_string(4) charset 255
+# Cardinality longlong(21) charset 63
+# Sub_part longlong(21) charset 63
+# Packed null(0) binary
+# Null var_string(12) charset 255 not_null
+# Index_type var_string(44) charset 255 not_null binary
+# Comment var_string(32) charset 255 not_null
+# Index_comment var_string(8192) charset 255 not_null binary no_default_value
+# Visible var_string(12) charset 255 not_null
+# Expression blob(4294967295) charset 255 blob binary
+  = Table | Non_unique | Key_name | Seq_in_index | Column_name | Collation | Cardinality | Sub_part | Packed | Null | Index_type | Comment | Index_comment | Visible | Expression
+  shopapp_item | 0 | PRIMARY | 1 | id | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  shopapp_item | 0 | cat_sku | 1 | cat_id | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  shopapp_item | 0 | cat_sku | 2 | sku | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  shopapp_item | 1 | shopapp_item_sku_25384c9c | 1 | sku | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  shopapp_item | 1 | price_n | 1 | price | D | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  shopapp_item | 1 | price_n | 2 | n | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  rows 6
+>>> 8bbc8d93 s8 ALTER TABLE `shopapp_item` DROP CHECK `shopapp_item_chk_1`
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 425bc8fb s8 ALTER TABLE `shopapp_item` RENAME COLUMN `n` TO `qty`
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> b4196b97 s8 ALTER TABLE `shopapp_item` ADD CONSTRAINT `shopapp_item_qty_107884ba_check` CHECK (`qty` >= 0)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 58a52ac0 s8 SELECT kc.`constraint_name`, kc.`column_name`, kc.`referenced_table_name`, kc.`referenced_column_nam
+# CONSTRAINT_NAME var_string(256) charset 255
+# COLUMN_NAME var_string(256) charset 255
+# REFERENCED_TABLE_NAME var_string(256) charset 255 binary
+# REFERENCED_COLUMN_NAME var_string(256) charset 255
+# CONSTRAINT_TYPE var_string(44) charset 255 not_null binary
+  = CONSTRAINT_NAME | COLUMN_NAME | REFERENCED_TABLE_NAME | REFERENCED_COLUMN_NAME | CONSTRAINT_TYPE
+  PRIMARY | id | \N | \N | PRIMARY KEY
+  PRIMARY | id | \N | \N | PRIMARY KEY
+  PRIMARY | id | \N | \N | PRIMARY KEY
+  PRIMARY | id | \N | \N | PRIMARY KEY
+  PRIMARY | id | \N | \N | PRIMARY KEY
+  PRIMARY | id | \N | \N | PRIMARY KEY
+  PRIMARY | id | \N | \N | PRIMARY KEY
+  PRIMARY | id | \N | \N | PRIMARY KEY
+  PRIMARY | id | \N | \N | PRIMARY KEY
+  PRIMARY | id | \N | \N | PRIMARY KEY
+  PRIMARY | id | \N | \N | PRIMARY KEY
+  PRIMARY | id | \N | \N | PRIMARY KEY
+  PRIMARY | id | \N | \N | PRIMARY KEY
+  PRIMARY | id | \N | \N | PRIMARY KEY
+  cat_sku | cat_id | \N | \N | UNIQUE
+  cat_sku | sku | \N | \N | UNIQUE
+  shopapp_item_cat_id_01cd1ff4_fk_shopapp_cat_id | cat_id | shopapp_cat | id | FOREIGN KEY
+  rows 17
+>>> d4f157da s8 SELECT table_collation FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name
+# TABLE_COLLATION var_string(256) charset 255 unique_key no_default_value
+  = TABLE_COLLATION
+  utf8mb4_0900_ai_ci
+  rows 1
+>>> 2b309898 s8 SELECT column_name, data_type, character_maximum_length, numeric_precision, numeric_scale, extra, co
+# COLUMN_NAME var_string(256,31) charset 255
+# DATA_TYPE long_blob(201326580,31) charset 255 binary
+# CHARACTER_MAXIMUM_LENGTH longlong(21) charset 63 binary
+# NUMERIC_PRECISION long(10) charset 63 unsigned binary
+# NUMERIC_SCALE long(10) charset 63 unsigned binary
+# EXTRA var_string(1024,31) charset 255
+# COLUMN_DEFAULT blob(262140) charset 255 blob binary
+# collation_name var_string(256,31) charset 255
+# is_unsigned longlong(2) charset 63 not_null binary
+# COLUMN_COMMENT var_string(8192,31) charset 255 not_null binary
+  = COLUMN_NAME | DATA_TYPE | CHARACTER_MAXIMUM_LENGTH | NUMERIC_PRECISION | NUMERIC_SCALE | EXTRA | COLUMN_DEFAULT | collation_name | is_unsigned | COLUMN_COMMENT
+  at | datetime | \N | \N | \N |  | \N | \N | 0 | 
+  b | longblob | 4294967295 | \N | \N |  | \N | \N | 0 | 
+  cat_id | bigint | \N | 19 | 0 |  | \N | \N | 0 | 
+  d | bigint | \N | 19 | 0 |  | \N | \N | 0 | 
+  day | date | \N | \N | \N |  | \N | \N | 0 | 
+  f | double | \N | 22 | \N |  | \N | \N | 0 | 
+  id | bigint | \N | 19 | 0 | auto_increment | \N | \N | 0 | 
+  on | tinyint | \N | 3 | 0 |  | \N | \N | 0 | 
+  price | decimal | \N | 9 | 2 |  | \N | \N | 0 | 
+  qty | int | \N | 10 | 0 |  | \N | \N | 1 | 
+  sku | varchar | 50 | \N | \N |  | \N | \N | 0 | 
+  u | char | 32 | \N | \N |  | \N | \N | 0 | 
+  x | json | \N | \N | \N |  | \N | \N | 0 | 
+  rows 13
+>>> e32680b9 s8 SELECT * FROM `shopapp_item` LIMIT 1
+# id longlong(20) charset 63 not_null pri_key auto_increment part_key from django.shopapp_item
+# sku var_string(200) charset 255 not_null multiple_key no_default_value part_key from django.shopapp_item
+# price newdecimal(11,2) charset 63 not_null multiple_key no_default_value part_key from django.shopapp_item
+# qty long(10) charset 63 not_null unsigned no_default_value part_key from django.shopapp_item
+# on tiny(1) charset 63 not_null no_default_value from django.shopapp_item
+# at datetime(26,6) charset 63 not_null binary no_default_value from django.shopapp_item
+# day date(10) charset 63 binary from django.shopapp_item
+# d longlong(20) charset 63 from django.shopapp_item
+# x json(4294967295) charset 63 not_null blob binary no_default_value from django.shopapp_item
+# u string(128) charset 255 from django.shopapp_item
+# b blob(4294967295) charset 63 blob binary from django.shopapp_item
+# f double(22,31) charset 63 from django.shopapp_item
+# cat_id longlong(20) charset 63 not_null multiple_key no_default_value part_key from django.shopapp_item
+  = id | sku | price | qty | on | at | day | d | x | u | b | f | cat_id
+  rows 0
+>>> 200fd32f s8 SELECT cc.constraint_name, cc.check_clause FROM information_schema.check_constraints AS cc, informat
+# CONSTRAINT_NAME var_string(256) charset 255 not_null no_default_value
+# CHECK_CLAUSE blob(4294967295) charset 255 not_null blob binary no_default_value
+  = CONSTRAINT_NAME | CHECK_CLAUSE
+  shopapp_item_qty_107884ba_check | (`qty` >= 0)
+  rows 1
+>>> 67c5f276 s8 SHOW INDEX FROM `shopapp_item`
+# Table var_string(256) charset 255 not_null binary no_default_value
+# Non_unique long(2) charset 63 not_null
+# Key_name var_string(256) charset 255
+# Seq_in_index long(10) charset 63 not_null unsigned no_default_value
+# Column_name var_string(256) charset 255
+# Collation var_string(4) charset 255
+# Cardinality longlong(21) charset 63
+# Sub_part longlong(21) charset 63
+# Packed null(0) binary
+# Null var_string(12) charset 255 not_null
+# Index_type var_string(44) charset 255 not_null binary
+# Comment var_string(32) charset 255 not_null
+# Index_comment var_string(8192) charset 255 not_null binary no_default_value
+# Visible var_string(12) charset 255 not_null
+# Expression blob(4294967295) charset 255 blob binary
+  = Table | Non_unique | Key_name | Seq_in_index | Column_name | Collation | Cardinality | Sub_part | Packed | Null | Index_type | Comment | Index_comment | Visible | Expression
+  shopapp_item | 0 | PRIMARY | 1 | id | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  shopapp_item | 0 | cat_sku | 1 | cat_id | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  shopapp_item | 0 | cat_sku | 2 | sku | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  shopapp_item | 1 | shopapp_item_sku_25384c9c | 1 | sku | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  shopapp_item | 1 | price_n | 1 | price | D | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  shopapp_item | 1 | price_n | 2 | qty | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  rows 6
+>>> 30e54e06 s8 ALTER TABLE `shopapp_item` DROP CHECK `shopapp_item_qty_107884ba_check`
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 195be775 s8 ALTER TABLE `shopapp_item` MODIFY `qty` bigint NOT NULL
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> c39a53dd s8 SELECT * FROM `shopapp_tag` LIMIT 1
+# id longlong(20) charset 63 not_null pri_key auto_increment part_key from django.shopapp_tag
+# t var_string(80) charset 255 not_null multiple_key no_default_value part_key from django.shopapp_tag
+  = id | t
+  rows 0
+>>> 0fec0ea4 s8 SHOW INDEX FROM `shopapp_tag`
+# Table var_string(256) charset 255 not_null binary no_default_value
+# Non_unique long(2) charset 63 not_null
+# Key_name var_string(256) charset 255
+# Seq_in_index long(10) charset 63 not_null unsigned no_default_value
+# Column_name var_string(256) charset 255
+# Collation var_string(4) charset 255
+# Cardinality longlong(21) charset 63
+# Sub_part longlong(21) charset 63
+# Packed null(0) binary
+# Null var_string(12) charset 255 not_null
+# Index_type var_string(44) charset 255 not_null binary
+# Comment var_string(32) charset 255 not_null
+# Index_comment var_string(8192) charset 255 not_null binary no_default_value
+# Visible var_string(12) charset 255 not_null
+# Expression blob(4294967295) charset 255 blob binary
+  = Table | Non_unique | Key_name | Seq_in_index | Column_name | Collation | Cardinality | Sub_part | Packed | Null | Index_type | Comment | Index_comment | Visible | Expression
+  shopapp_tag | 0 | PRIMARY | 1 | id | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  shopapp_tag | 1 | shopapp_tag_t_6d2f9cbf | 1 | t | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  rows 2
+>>> 412618eb s8 DROP INDEX `shopapp_tag_t_6d2f9cbf` ON `shopapp_tag`
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> fa2713f5 s8 ALTER TABLE `shopapp_tag` MODIFY `t` varchar(40) NOT NULL
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 78a79777 s8 ALTER TABLE `shopapp_tag` ADD COLUMN `z` integer NULL
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> cc16b0e0 s8 ALTER TABLE `shopapp_tag` DROP COLUMN `z`
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 32e10fc4 s8 ALTER TABLE `shopapp_item` RENAME INDEX `price_n` TO `price_q`
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> c19b0af9 s8 INSERT INTO `django_migrations` (`app`, `name`, `applied`) VALUES ('shopapp', '0002_more', '2026-12-
+  ok 1 id 20
+>>> 71bdfa82 s8 
+  left
+>>> c7563d48 s9 USE `django`
+  ok 0
+>>> 2db0e534 s9 SET NAMES utf8mb4
+  ok 0
+>>> 2bbc62b1 s9 SET AUTOCOMMIT = 0
+  ok 0
+>>> acd54aa6 s9 SET AUTOCOMMIT = 1
+  ok 0
+>>> 44990924 s9 SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED
+  ok 0
+>>> fbc1d187 s9 SELECT kcu.column_name, kcu.referenced_column_name, kcu.referenced_table_name, rc.delete_rule FROM i
+# COLUMN_NAME var_string(256,31) charset 255
+# REFERENCED_COLUMN_NAME var_string(256) charset 255
+# REFERENCED_TABLE_NAME var_string(256) charset 255 binary
+# DELETE_RULE string(44) charset 255 not_null binary enum no_default_value
+  = COLUMN_NAME | REFERENCED_COLUMN_NAME | REFERENCED_TABLE_NAME | DELETE_RULE
+  rows 0
+>>> b19258e4 s9 SELECT * FROM `auth_group` LIMIT 1
+# id long(11) charset 63 not_null pri_key auto_increment part_key from django.auth_group
+# name var_string(600) charset 255 not_null unique_key no_default_value part_key from django.auth_group
+  = id | name
+  rows 0
+>>> 65fb1a9b s9 SHOW INDEX FROM `auth_group`
+# Table var_string(256) charset 255 not_null binary no_default_value
+# Non_unique long(2) charset 63 not_null
+# Key_name var_string(256) charset 255
+# Seq_in_index long(10) charset 63 not_null unsigned no_default_value
+# Column_name var_string(256) charset 255
+# Collation var_string(4) charset 255
+# Cardinality longlong(21) charset 63
+# Sub_part longlong(21) charset 63
+# Packed null(0) binary
+# Null var_string(12) charset 255 not_null
+# Index_type var_string(44) charset 255 not_null binary
+# Comment var_string(32) charset 255 not_null
+# Index_comment var_string(8192) charset 255 not_null binary no_default_value
+# Visible var_string(12) charset 255 not_null
+# Expression blob(4294967295) charset 255 blob binary
+  = Table | Non_unique | Key_name | Seq_in_index | Column_name | Collation | Cardinality | Sub_part | Packed | Null | Index_type | Comment | Index_comment | Visible | Expression
+  auth_group | 0 | PRIMARY | 1 | id | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  auth_group | 0 | name | 1 | name | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  rows 2
+>>> b2925a77 s9 SELECT * FROM `auth_group` LIMIT 1
+# id long(11) charset 63 not_null pri_key auto_increment part_key from django.auth_group
+# name var_string(600) charset 255 not_null unique_key no_default_value part_key from django.auth_group
+  = id | name
+  rows 0
+>>> 64fb1908 s9 SHOW INDEX FROM `auth_group`
+# Table var_string(256) charset 255 not_null binary no_default_value
+# Non_unique long(2) charset 63 not_null
+# Key_name var_string(256) charset 255
+# Seq_in_index long(10) charset 63 not_null unsigned no_default_value
+# Column_name var_string(256) charset 255
+# Collation var_string(4) charset 255
+# Cardinality longlong(21) charset 63
+# Sub_part longlong(21) charset 63
+# Packed null(0) binary
+# Null var_string(12) charset 255 not_null
+# Index_type var_string(44) charset 255 not_null binary
+# Comment var_string(32) charset 255 not_null
+# Index_comment var_string(8192) charset 255 not_null binary no_default_value
+# Visible var_string(12) charset 255 not_null
+# Expression blob(4294967295) charset 255 blob binary
+  = Table | Non_unique | Key_name | Seq_in_index | Column_name | Collation | Cardinality | Sub_part | Packed | Null | Index_type | Comment | Index_comment | Visible | Expression
+  auth_group | 0 | PRIMARY | 1 | id | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  auth_group | 0 | name | 1 | name | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  rows 2
+>>> 61d8d7ee s9 SELECT kcu.column_name, kcu.referenced_column_name, kcu.referenced_table_name, rc.delete_rule FROM i
+# COLUMN_NAME var_string(256,31) charset 255
+# REFERENCED_COLUMN_NAME var_string(256) charset 255
+# REFERENCED_TABLE_NAME var_string(256) charset 255 binary
+# DELETE_RULE string(44) charset 255 not_null binary enum no_default_value
+  = COLUMN_NAME | REFERENCED_COLUMN_NAME | REFERENCED_TABLE_NAME | DELETE_RULE
+  group_id | id | auth_group | NO ACTION
+  permission_id | id | auth_permission | NO ACTION
+  rows 2
+>>> 69f898bd s9 SELECT * FROM `auth_group_permissions` LIMIT 1
+# id longlong(20) charset 63 not_null pri_key auto_increment part_key from django.auth_group_permissions
+# group_id long(11) charset 63 not_null multiple_key no_default_value part_key from django.auth_group_permissions
+# permission_id long(11) charset 63 not_null multiple_key no_default_value part_key from django.auth_group_permissions
+  = id | group_id | permission_id
+  rows 0
+>>> b2e3c39e s9 SHOW INDEX FROM `auth_group_permissions`
+# Table var_string(256) charset 255 not_null binary no_default_value
+# Non_unique long(2) charset 63 not_null
+# Key_name var_string(256) charset 255
+# Seq_in_index long(10) charset 63 not_null unsigned no_default_value
+# Column_name var_string(256) charset 255
+# Collation var_string(4) charset 255
+# Cardinality longlong(21) charset 63
+# Sub_part longlong(21) charset 63
+# Packed null(0) binary
+# Null var_string(12) charset 255 not_null
+# Index_type var_string(44) charset 255 not_null binary
+# Comment var_string(32) charset 255 not_null
+# Index_comment var_string(8192) charset 255 not_null binary no_default_value
+# Visible var_string(12) charset 255 not_null
+# Expression blob(4294967295) charset 255 blob binary
+  = Table | Non_unique | Key_name | Seq_in_index | Column_name | Collation | Cardinality | Sub_part | Packed | Null | Index_type | Comment | Index_comment | Visible | Expression
+  auth_group_permissions | 0 | PRIMARY | 1 | id | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  auth_group_permissions | 0 | auth_group_permissions_group_id_permission_id_0cd325b0_uniq | 1 | group_id | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  auth_group_permissions | 0 | auth_group_permissions_group_id_permission_id_0cd325b0_uniq | 2 | permission_id | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  auth_group_permissions | 1 | auth_group_permissio_permission_id_84c5c92e_fk_auth_perm | 1 | permission_id | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  rows 4
+>>> 68f8972a s9 SELECT * FROM `auth_group_permissions` LIMIT 1
+# id longlong(20) charset 63 not_null pri_key auto_increment part_key from django.auth_group_permissions
+# group_id long(11) charset 63 not_null multiple_key no_default_value part_key from django.auth_group_permissions
+# permission_id long(11) charset 63 not_null multiple_key no_default_value part_key from django.auth_group_permissions
+  = id | group_id | permission_id
+  rows 0
+>>> b3e3c531 s9 SHOW INDEX FROM `auth_group_permissions`
+# Table var_string(256) charset 255 not_null binary no_default_value
+# Non_unique long(2) charset 63 not_null
+# Key_name var_string(256) charset 255
+# Seq_in_index long(10) charset 63 not_null unsigned no_default_value
+# Column_name var_string(256) charset 255
+# Collation var_string(4) charset 255
+# Cardinality longlong(21) charset 63
+# Sub_part longlong(21) charset 63
+# Packed null(0) binary
+# Null var_string(12) charset 255 not_null
+# Index_type var_string(44) charset 255 not_null binary
+# Comment var_string(32) charset 255 not_null
+# Index_comment var_string(8192) charset 255 not_null binary no_default_value
+# Visible var_string(12) charset 255 not_null
+# Expression blob(4294967295) charset 255 blob binary
+  = Table | Non_unique | Key_name | Seq_in_index | Column_name | Collation | Cardinality | Sub_part | Packed | Null | Index_type | Comment | Index_comment | Visible | Expression
+  auth_group_permissions | 0 | PRIMARY | 1 | id | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  auth_group_permissions | 0 | auth_group_permissions_group_id_permission_id_0cd325b0_uniq | 1 | group_id | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  auth_group_permissions | 0 | auth_group_permissions_group_id_permission_id_0cd325b0_uniq | 2 | permission_id | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  auth_group_permissions | 1 | auth_group_permissio_permission_id_84c5c92e_fk_auth_perm | 1 | permission_id | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  rows 4
+>>> 80a60346 s9 SELECT * FROM `auth_permission` LIMIT 1
+# id long(11) charset 63 not_null pri_key auto_increment part_key from django.auth_permission
+# name var_string(1020) charset 255 not_null no_default_value from django.auth_permission
+# content_type_id long(11) charset 63 not_null multiple_key no_default_value part_key from django.auth_permission
+# codename var_string(400) charset 255 not_null no_default_value part_key from django.auth_permission
+  = id | name | content_type_id | codename
+  1 | Can add log entry | 1 | add_logentry
+  rows 1
+>>> ac6b5bfb s9 SHOW INDEX FROM `auth_permission`
+# Table var_string(256) charset 255 not_null binary no_default_value
+# Non_unique long(2) charset 63 not_null
+# Key_name var_string(256) charset 255
+# Seq_in_index long(10) charset 63 not_null unsigned no_default_value
+# Column_name var_string(256) charset 255
+# Collation var_string(4) charset 255
+# Cardinality longlong(21) charset 63
+# Sub_part longlong(21) charset 63
+# Packed null(0) binary
+# Null var_string(12) charset 255 not_null
+# Index_type var_string(44) charset 255 not_null binary
+# Comment var_string(32) charset 255 not_null
+# Index_comment var_string(8192) charset 255 not_null binary no_default_value
+# Visible var_string(12) charset 255 not_null
+# Expression blob(4294967295) charset 255 blob binary
+  = Table | Non_unique | Key_name | Seq_in_index | Column_name | Collation | Cardinality | Sub_part | Packed | Null | Index_type | Comment | Index_comment | Visible | Expression
+  auth_permission | 0 | PRIMARY | 1 | id | A | 1 | \N | \N |  | BTREE |  |  | YES | \N
+  auth_permission | 0 | auth_permission_content_type_id_codename_01ab375a_uniq | 1 | content_type_id | A | 1 | \N | \N |  | BTREE |  |  | YES | \N
+  auth_permission | 0 | auth_permission_content_type_id_codename_01ab375a_uniq | 2 | codename | A | 1 | \N | \N |  | BTREE |  |  | YES | \N
+  rows 3
+>>> 81a604d9 s9 SELECT * FROM `auth_permission` LIMIT 1
+# id long(11) charset 63 not_null pri_key auto_increment part_key from django.auth_permission
+# name var_string(1020) charset 255 not_null no_default_value from django.auth_permission
+# content_type_id long(11) charset 63 not_null multiple_key no_default_value part_key from django.auth_permission
+# codename var_string(400) charset 255 not_null no_default_value part_key from django.auth_permission
+  = id | name | content_type_id | codename
+  1 | Can add log entry | 1 | add_logentry
+  rows 1
+>>> ab6b5a68 s9 SHOW INDEX FROM `auth_permission`
+# Table var_string(256) charset 255 not_null binary no_default_value
+# Non_unique long(2) charset 63 not_null
+# Key_name var_string(256) charset 255
+# Seq_in_index long(10) charset 63 not_null unsigned no_default_value
+# Column_name var_string(256) charset 255
+# Collation var_string(4) charset 255
+# Cardinality longlong(21) charset 63
+# Sub_part longlong(21) charset 63
+# Packed null(0) binary
+# Null var_string(12) charset 255 not_null
+# Index_type var_string(44) charset 255 not_null binary
+# Comment var_string(32) charset 255 not_null
+# Index_comment var_string(8192) charset 255 not_null binary no_default_value
+# Visible var_string(12) charset 255 not_null
+# Expression blob(4294967295) charset 255 blob binary
+  = Table | Non_unique | Key_name | Seq_in_index | Column_name | Collation | Cardinality | Sub_part | Packed | Null | Index_type | Comment | Index_comment | Visible | Expression
+  auth_permission | 0 | PRIMARY | 1 | id | A | 1 | \N | \N |  | BTREE |  |  | YES | \N
+  auth_permission | 0 | auth_permission_content_type_id_codename_01ab375a_uniq | 1 | content_type_id | A | 1 | \N | \N |  | BTREE |  |  | YES | \N
+  auth_permission | 0 | auth_permission_content_type_id_codename_01ab375a_uniq | 2 | codename | A | 1 | \N | \N |  | BTREE |  |  | YES | \N
+  rows 3
+>>> e84437b0 s9 SELECT * FROM `django_content_type` LIMIT 1
+# id long(11) charset 63 not_null pri_key auto_increment part_key from django.django_content_type
+# app_label var_string(400) charset 255 not_null multiple_key no_default_value part_key from django.django_content_type
+# model var_string(400) charset 255 not_null no_default_value part_key from django.django_content_type
+  = id | app_label | model
+  1 | admin | logentry
+  rows 1
+>>> 3f8c44e1 s9 SHOW INDEX FROM `django_content_type`
+# Table var_string(256) charset 255 not_null binary no_default_value
+# Non_unique long(2) charset 63 not_null
+# Key_name var_string(256) charset 255
+# Seq_in_index long(10) charset 63 not_null unsigned no_default_value
+# Column_name var_string(256) charset 255
+# Collation var_string(4) charset 255
+# Cardinality longlong(21) charset 63
+# Sub_part longlong(21) charset 63
+# Packed null(0) binary
+# Null var_string(12) charset 255 not_null
+# Index_type var_string(44) charset 255 not_null binary
+# Comment var_string(32) charset 255 not_null
+# Index_comment var_string(8192) charset 255 not_null binary no_default_value
+# Visible var_string(12) charset 255 not_null
+# Expression blob(4294967295) charset 255 blob binary
+  = Table | Non_unique | Key_name | Seq_in_index | Column_name | Collation | Cardinality | Sub_part | Packed | Null | Index_type | Comment | Index_comment | Visible | Expression
+  django_content_type | 0 | PRIMARY | 1 | id | A | 1 | \N | \N |  | BTREE |  |  | YES | \N
+  django_content_type | 0 | django_content_type_app_label_model_76bd3d3b_uniq | 1 | app_label | A | 1 | \N | \N |  | BTREE |  |  | YES | \N
+  django_content_type | 0 | django_content_type_app_label_model_76bd3d3b_uniq | 2 | model | A | 1 | \N | \N |  | BTREE |  |  | YES | \N
+  rows 3
+>>> 3b064d56 s9 SELECT * FROM `auth_user` LIMIT 1
+# id long(11) charset 63 not_null pri_key auto_increment part_key from django.auth_user
+# password var_string(512) charset 255 not_null no_default_value from django.auth_user
+# last_login datetime(26,6) charset 63 binary from django.auth_user
+# is_superuser tiny(1) charset 63 not_null no_default_value from django.auth_user
+# username var_string(600) charset 255 not_null unique_key no_default_value part_key from django.auth_user
+# first_name var_string(600) charset 255 not_null no_default_value from django.auth_user
+# last_name var_string(600) charset 255 not_null no_default_value from django.auth_user
+# email var_string(1016) charset 255 not_null no_default_value from django.auth_user
+# is_staff tiny(1) charset 63 not_null no_default_value from django.auth_user
+# is_active tiny(1) charset 63 not_null no_default_value from django.auth_user
+# date_joined datetime(26,6) charset 63 not_null binary no_default_value from django.auth_user
+  = id | password | last_login | is_superuser | username | first_name | last_name | email | is_staff | is_active | date_joined
+  rows 0
+>>> 3242fdbb s9 SHOW INDEX FROM `auth_user`
+# Table var_string(256) charset 255 not_null binary no_default_value
+# Non_unique long(2) charset 63 not_null
+# Key_name var_string(256) charset 255
+# Seq_in_index long(10) charset 63 not_null unsigned no_default_value
+# Column_name var_string(256) charset 255
+# Collation var_string(4) charset 255
+# Cardinality longlong(21) charset 63
+# Sub_part longlong(21) charset 63
+# Packed null(0) binary
+# Null var_string(12) charset 255 not_null
+# Index_type var_string(44) charset 255 not_null binary
+# Comment var_string(32) charset 255 not_null
+# Index_comment var_string(8192) charset 255 not_null binary no_default_value
+# Visible var_string(12) charset 255 not_null
+# Expression blob(4294967295) charset 255 blob binary
+  = Table | Non_unique | Key_name | Seq_in_index | Column_name | Collation | Cardinality | Sub_part | Packed | Null | Index_type | Comment | Index_comment | Visible | Expression
+  auth_user | 0 | PRIMARY | 1 | id | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  auth_user | 0 | username | 1 | username | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  rows 2
+>>> 3c064ee9 s9 SELECT * FROM `auth_user` LIMIT 1
+# id long(11) charset 63 not_null pri_key auto_increment part_key from django.auth_user
+# password var_string(512) charset 255 not_null no_default_value from django.auth_user
+# last_login datetime(26,6) charset 63 binary from django.auth_user
+# is_superuser tiny(1) charset 63 not_null no_default_value from django.auth_user
+# username var_string(600) charset 255 not_null unique_key no_default_value part_key from django.auth_user
+# first_name var_string(600) charset 255 not_null no_default_value from django.auth_user
+# last_name var_string(600) charset 255 not_null no_default_value from django.auth_user
+# email var_string(1016) charset 255 not_null no_default_value from django.auth_user
+# is_staff tiny(1) charset 63 not_null no_default_value from django.auth_user
+# is_active tiny(1) charset 63 not_null no_default_value from django.auth_user
+# date_joined datetime(26,6) charset 63 not_null binary no_default_value from django.auth_user
+  = id | password | last_login | is_superuser | username | first_name | last_name | email | is_staff | is_active | date_joined
+  rows 0
+>>> 3142fc28 s9 SHOW INDEX FROM `auth_user`
+# Table var_string(256) charset 255 not_null binary no_default_value
+# Non_unique long(2) charset 63 not_null
+# Key_name var_string(256) charset 255
+# Seq_in_index long(10) charset 63 not_null unsigned no_default_value
+# Column_name var_string(256) charset 255
+# Collation var_string(4) charset 255
+# Cardinality longlong(21) charset 63
+# Sub_part longlong(21) charset 63
+# Packed null(0) binary
+# Null var_string(12) charset 255 not_null
+# Index_type var_string(44) charset 255 not_null binary
+# Comment var_string(32) charset 255 not_null
+# Index_comment var_string(8192) charset 255 not_null binary no_default_value
+# Visible var_string(12) charset 255 not_null
+# Expression blob(4294967295) charset 255 blob binary
+  = Table | Non_unique | Key_name | Seq_in_index | Column_name | Collation | Cardinality | Sub_part | Packed | Null | Index_type | Comment | Index_comment | Visible | Expression
+  auth_user | 0 | PRIMARY | 1 | id | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  auth_user | 0 | username | 1 | username | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  rows 2
+>>> bd3ba7d5 s9 SELECT * FROM `auth_user_groups` LIMIT 1
+# id longlong(20) charset 63 not_null pri_key auto_increment part_key from django.auth_user_groups
+# user_id long(11) charset 63 not_null multiple_key no_default_value part_key from django.auth_user_groups
+# group_id long(11) charset 63 not_null multiple_key no_default_value part_key from django.auth_user_groups
+  = id | user_id | group_id
+  rows 0
+>>> 7f7a472e s9 SHOW INDEX FROM `auth_user_groups`
+# Table var_string(256) charset 255 not_null binary no_default_value
+# Non_unique long(2) charset 63 not_null
+# Key_name var_string(256) charset 255
+# Seq_in_index long(10) charset 63 not_null unsigned no_default_value
+# Column_name var_string(256) charset 255
+# Collation var_string(4) charset 255
+# Cardinality longlong(21) charset 63
+# Sub_part longlong(21) charset 63
+# Packed null(0) binary
+# Null var_string(12) charset 255 not_null
+# Index_type var_string(44) charset 255 not_null binary
+# Comment var_string(32) charset 255 not_null
+# Index_comment var_string(8192) charset 255 not_null binary no_default_value
+# Visible var_string(12) charset 255 not_null
+# Expression blob(4294967295) charset 255 blob binary
+  = Table | Non_unique | Key_name | Seq_in_index | Column_name | Collation | Cardinality | Sub_part | Packed | Null | Index_type | Comment | Index_comment | Visible | Expression
+  auth_user_groups | 0 | PRIMARY | 1 | id | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  auth_user_groups | 0 | auth_user_groups_user_id_group_id_94350c0c_uniq | 1 | user_id | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  auth_user_groups | 0 | auth_user_groups_user_id_group_id_94350c0c_uniq | 2 | group_id | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  auth_user_groups | 1 | auth_user_groups_group_id_97559544_fk_auth_group_id | 1 | group_id | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  rows 4
+>>> bc3ba642 s9 SELECT * FROM `auth_user_groups` LIMIT 1
+# id longlong(20) charset 63 not_null pri_key auto_increment part_key from django.auth_user_groups
+# user_id long(11) charset 63 not_null multiple_key no_default_value part_key from django.auth_user_groups
+# group_id long(11) charset 63 not_null multiple_key no_default_value part_key from django.auth_user_groups
+  = id | user_id | group_id
+  rows 0
+>>> 807a48c1 s9 SHOW INDEX FROM `auth_user_groups`
+# Table var_string(256) charset 255 not_null binary no_default_value
+# Non_unique long(2) charset 63 not_null
+# Key_name var_string(256) charset 255
+# Seq_in_index long(10) charset 63 not_null unsigned no_default_value
+# Column_name var_string(256) charset 255
+# Collation var_string(4) charset 255
+# Cardinality longlong(21) charset 63
+# Sub_part longlong(21) charset 63
+# Packed null(0) binary
+# Null var_string(12) charset 255 not_null
+# Index_type var_string(44) charset 255 not_null binary
+# Comment var_string(32) charset 255 not_null
+# Index_comment var_string(8192) charset 255 not_null binary no_default_value
+# Visible var_string(12) charset 255 not_null
+# Expression blob(4294967295) charset 255 blob binary
+  = Table | Non_unique | Key_name | Seq_in_index | Column_name | Collation | Cardinality | Sub_part | Packed | Null | Index_type | Comment | Index_comment | Visible | Expression
+  auth_user_groups | 0 | PRIMARY | 1 | id | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  auth_user_groups | 0 | auth_user_groups_user_id_group_id_94350c0c_uniq | 1 | user_id | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  auth_user_groups | 0 | auth_user_groups_user_id_group_id_94350c0c_uniq | 2 | group_id | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  auth_user_groups | 1 | auth_user_groups_group_id_97559544_fk_auth_group_id | 1 | group_id | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  rows 4
+>>> f8923ba5 s9 SELECT * FROM `auth_user_user_permissions` LIMIT 1
+# id longlong(20) charset 63 not_null pri_key auto_increment part_key from django.auth_user_user_permissions
+# user_id long(11) charset 63 not_null multiple_key no_default_value part_key from django.auth_user_user_permissions
+# permission_id long(11) charset 63 not_null multiple_key no_default_value part_key from django.auth_user_user_permissions
+  = id | user_id | permission_id
+  rows 0
+>>> bd75772a s9 SHOW INDEX FROM `auth_user_user_permissions`
+# Table var_string(256) charset 255 not_null binary no_default_value
+# Non_unique long(2) charset 63 not_null
+# Key_name var_string(256) charset 255
+# Seq_in_index long(10) charset 63 not_null unsigned no_default_value
+# Column_name var_string(256) charset 255
+# Collation var_string(4) charset 255
+# Cardinality longlong(21) charset 63
+# Sub_part longlong(21) charset 63
+# Packed null(0) binary
+# Null var_string(12) charset 255 not_null
+# Index_type var_string(44) charset 255 not_null binary
+# Comment var_string(32) charset 255 not_null
+# Index_comment var_string(8192) charset 255 not_null binary no_default_value
+# Visible var_string(12) charset 255 not_null
+# Expression blob(4294967295) charset 255 blob binary
+  = Table | Non_unique | Key_name | Seq_in_index | Column_name | Collation | Cardinality | Sub_part | Packed | Null | Index_type | Comment | Index_comment | Visible | Expression
+  auth_user_user_permissions | 0 | PRIMARY | 1 | id | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  auth_user_user_permissions | 0 | auth_user_user_permissions_user_id_permission_id_14a6b632_uniq | 1 | user_id | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  auth_user_user_permissions | 0 | auth_user_user_permissions_user_id_permission_id_14a6b632_uniq | 2 | permission_id | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  auth_user_user_permissions | 1 | auth_user_user_permi_permission_id_1fbb5f2c_fk_auth_perm | 1 | permission_id | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  rows 4
+>>> f7923a12 s9 SELECT * FROM `auth_user_user_permissions` LIMIT 1
+# id longlong(20) charset 63 not_null pri_key auto_increment part_key from django.auth_user_user_permissions
+# user_id long(11) charset 63 not_null multiple_key no_default_value part_key from django.auth_user_user_permissions
+# permission_id long(11) charset 63 not_null multiple_key no_default_value part_key from django.auth_user_user_permissions
+  = id | user_id | permission_id
+  rows 0
+>>> be7578bd s9 SHOW INDEX FROM `auth_user_user_permissions`
+# Table var_string(256) charset 255 not_null binary no_default_value
+# Non_unique long(2) charset 63 not_null
+# Key_name var_string(256) charset 255
+# Seq_in_index long(10) charset 63 not_null unsigned no_default_value
+# Column_name var_string(256) charset 255
+# Collation var_string(4) charset 255
+# Cardinality longlong(21) charset 63
+# Sub_part longlong(21) charset 63
+# Packed null(0) binary
+# Null var_string(12) charset 255 not_null
+# Index_type var_string(44) charset 255 not_null binary
+# Comment var_string(32) charset 255 not_null
+# Index_comment var_string(8192) charset 255 not_null binary no_default_value
+# Visible var_string(12) charset 255 not_null
+# Expression blob(4294967295) charset 255 blob binary
+  = Table | Non_unique | Key_name | Seq_in_index | Column_name | Collation | Cardinality | Sub_part | Packed | Null | Index_type | Comment | Index_comment | Visible | Expression
+  auth_user_user_permissions | 0 | PRIMARY | 1 | id | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  auth_user_user_permissions | 0 | auth_user_user_permissions_user_id_permission_id_14a6b632_uniq | 1 | user_id | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  auth_user_user_permissions | 0 | auth_user_user_permissions_user_id_permission_id_14a6b632_uniq | 2 | permission_id | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  auth_user_user_permissions | 1 | auth_user_user_permi_permission_id_1fbb5f2c_fk_auth_perm | 1 | permission_id | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  rows 4
+>>> 68e197e4 s9 SELECT * FROM `django_admin_log` LIMIT 1
+# id long(11) charset 63 not_null pri_key auto_increment part_key from django.django_admin_log
+# action_time datetime(26,6) charset 63 not_null binary no_default_value from django.django_admin_log
+# object_id blob(4294967295) charset 255 blob from django.django_admin_log
+# object_repr var_string(800) charset 255 not_null no_default_value from django.django_admin_log
+# action_flag short(5) charset 63 not_null unsigned no_default_value from django.django_admin_log
+# change_message blob(4294967295) charset 255 not_null blob no_default_value from django.django_admin_log
+# content_type_id long(11) charset 63 multiple_key part_key from django.django_admin_log
+# user_id long(11) charset 63 not_null multiple_key no_default_value part_key from django.django_admin_log
+  = id | action_time | object_id | object_repr | action_flag | change_message | content_type_id | user_id
+  rows 0
+>>> d57364c3 s9 SHOW INDEX FROM `django_admin_log`
+# Table var_string(256) charset 255 not_null binary no_default_value
+# Non_unique long(2) charset 63 not_null
+# Key_name var_string(256) charset 255
+# Seq_in_index long(10) charset 63 not_null unsigned no_default_value
+# Column_name var_string(256) charset 255
+# Collation var_string(4) charset 255
+# Cardinality longlong(21) charset 63
+# Sub_part longlong(21) charset 63
+# Packed null(0) binary
+# Null var_string(12) charset 255 not_null
+# Index_type var_string(44) charset 255 not_null binary
+# Comment var_string(32) charset 255 not_null
+# Index_comment var_string(8192) charset 255 not_null binary no_default_value
+# Visible var_string(12) charset 255 not_null
+# Expression blob(4294967295) charset 255 blob binary
+  = Table | Non_unique | Key_name | Seq_in_index | Column_name | Collation | Cardinality | Sub_part | Packed | Null | Index_type | Comment | Index_comment | Visible | Expression
+  django_admin_log | 0 | PRIMARY | 1 | id | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  django_admin_log | 1 | django_admin_log_content_type_id_c4bce8eb_fk_django_co | 1 | content_type_id | A | 0 | \N | \N | YES | BTREE |  |  | YES | \N
+  django_admin_log | 1 | django_admin_log_user_id_c564eba6_fk_auth_user_id | 1 | user_id | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  rows 3
+>>> 69e19977 s9 SELECT * FROM `django_admin_log` LIMIT 1
+# id long(11) charset 63 not_null pri_key auto_increment part_key from django.django_admin_log
+# action_time datetime(26,6) charset 63 not_null binary no_default_value from django.django_admin_log
+# object_id blob(4294967295) charset 255 blob from django.django_admin_log
+# object_repr var_string(800) charset 255 not_null no_default_value from django.django_admin_log
+# action_flag short(5) charset 63 not_null unsigned no_default_value from django.django_admin_log
+# change_message blob(4294967295) charset 255 not_null blob no_default_value from django.django_admin_log
+# content_type_id long(11) charset 63 multiple_key part_key from django.django_admin_log
+# user_id long(11) charset 63 not_null multiple_key no_default_value part_key from django.django_admin_log
+  = id | action_time | object_id | object_repr | action_flag | change_message | content_type_id | user_id
+  rows 0
+>>> d4736330 s9 SHOW INDEX FROM `django_admin_log`
+# Table var_string(256) charset 255 not_null binary no_default_value
+# Non_unique long(2) charset 63 not_null
+# Key_name var_string(256) charset 255
+# Seq_in_index long(10) charset 63 not_null unsigned no_default_value
+# Column_name var_string(256) charset 255
+# Collation var_string(4) charset 255
+# Cardinality longlong(21) charset 63
+# Sub_part longlong(21) charset 63
+# Packed null(0) binary
+# Null var_string(12) charset 255 not_null
+# Index_type var_string(44) charset 255 not_null binary
+# Comment var_string(32) charset 255 not_null
+# Index_comment var_string(8192) charset 255 not_null binary no_default_value
+# Visible var_string(12) charset 255 not_null
+# Expression blob(4294967295) charset 255 blob binary
+  = Table | Non_unique | Key_name | Seq_in_index | Column_name | Collation | Cardinality | Sub_part | Packed | Null | Index_type | Comment | Index_comment | Visible | Expression
+  django_admin_log | 0 | PRIMARY | 1 | id | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  django_admin_log | 1 | django_admin_log_content_type_id_c4bce8eb_fk_django_co | 1 | content_type_id | A | 0 | \N | \N | YES | BTREE |  |  | YES | \N
+  django_admin_log | 1 | django_admin_log_user_id_c564eba6_fk_auth_user_id | 1 | user_id | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  rows 3
+>>> e9443943 s9 SELECT * FROM `django_content_type` LIMIT 1
+# id long(11) charset 63 not_null pri_key auto_increment part_key from django.django_content_type
+# app_label var_string(400) charset 255 not_null multiple_key no_default_value part_key from django.django_content_type
+# model var_string(400) charset 255 not_null no_default_value part_key from django.django_content_type
+  = id | app_label | model
+  1 | admin | logentry
+  rows 1
+>>> 3e8c434e s9 SHOW INDEX FROM `django_content_type`
+# Table var_string(256) charset 255 not_null binary no_default_value
+# Non_unique long(2) charset 63 not_null
+# Key_name var_string(256) charset 255
+# Seq_in_index long(10) charset 63 not_null unsigned no_default_value
+# Column_name var_string(256) charset 255
+# Collation var_string(4) charset 255
+# Cardinality longlong(21) charset 63
+# Sub_part longlong(21) charset 63
+# Packed null(0) binary
+# Null var_string(12) charset 255 not_null
+# Index_type var_string(44) charset 255 not_null binary
+# Comment var_string(32) charset 255 not_null
+# Index_comment var_string(8192) charset 255 not_null binary no_default_value
+# Visible var_string(12) charset 255 not_null
+# Expression blob(4294967295) charset 255 blob binary
+  = Table | Non_unique | Key_name | Seq_in_index | Column_name | Collation | Cardinality | Sub_part | Packed | Null | Index_type | Comment | Index_comment | Visible | Expression
+  django_content_type | 0 | PRIMARY | 1 | id | A | 1 | \N | \N |  | BTREE |  |  | YES | \N
+  django_content_type | 0 | django_content_type_app_label_model_76bd3d3b_uniq | 1 | app_label | A | 1 | \N | \N |  | BTREE |  |  | YES | \N
+  django_content_type | 0 | django_content_type_app_label_model_76bd3d3b_uniq | 2 | model | A | 1 | \N | \N |  | BTREE |  |  | YES | \N
+  rows 3
+>>> 8bddf7d5 s9 SELECT * FROM `django_migrations` LIMIT 1
+# id longlong(20) charset 63 not_null pri_key auto_increment part_key from django.django_migrations
+# app var_string(1020) charset 255 not_null no_default_value from django.django_migrations
+# name var_string(1020) charset 255 not_null no_default_value from django.django_migrations
+# applied datetime(26,6) charset 63 not_null binary no_default_value from django.django_migrations
+  = id | app | name | applied
+  1 | contenttypes | 0001_initial | 2026-12-26 08:42:42.233755
+  rows 1
+>>> 6dd75da4 s9 SHOW INDEX FROM `django_migrations`
+# Table var_string(256) charset 255 not_null binary no_default_value
+# Non_unique long(2) charset 63 not_null
+# Key_name var_string(256) charset 255
+# Seq_in_index long(10) charset 63 not_null unsigned no_default_value
+# Column_name var_string(256) charset 255
+# Collation var_string(4) charset 255
+# Cardinality longlong(21) charset 63
+# Sub_part longlong(21) charset 63
+# Packed null(0) binary
+# Null var_string(12) charset 255 not_null
+# Index_type var_string(44) charset 255 not_null binary
+# Comment var_string(32) charset 255 not_null
+# Index_comment var_string(8192) charset 255 not_null binary no_default_value
+# Visible var_string(12) charset 255 not_null
+# Expression blob(4294967295) charset 255 blob binary
+  = Table | Non_unique | Key_name | Seq_in_index | Column_name | Collation | Cardinality | Sub_part | Packed | Null | Index_type | Comment | Index_comment | Visible | Expression
+  django_migrations | 0 | PRIMARY | 1 | id | A | 2 | \N | \N |  | BTREE |  |  | YES | \N
+  rows 1
+>>> 8addf642 s9 SELECT * FROM `django_migrations` LIMIT 1
+# id longlong(20) charset 63 not_null pri_key auto_increment part_key from django.django_migrations
+# app var_string(1020) charset 255 not_null no_default_value from django.django_migrations
+# name var_string(1020) charset 255 not_null no_default_value from django.django_migrations
+# applied datetime(26,6) charset 63 not_null binary no_default_value from django.django_migrations
+  = id | app | name | applied
+  1 | contenttypes | 0001_initial | 2026-12-26 08:42:42.233755
+  rows 1
+>>> 6ed75f37 s9 SHOW INDEX FROM `django_migrations`
+# Table var_string(256) charset 255 not_null binary no_default_value
+# Non_unique long(2) charset 63 not_null
+# Key_name var_string(256) charset 255
+# Seq_in_index long(10) charset 63 not_null unsigned no_default_value
+# Column_name var_string(256) charset 255
+# Collation var_string(4) charset 255
+# Cardinality longlong(21) charset 63
+# Sub_part longlong(21) charset 63
+# Packed null(0) binary
+# Null var_string(12) charset 255 not_null
+# Index_type var_string(44) charset 255 not_null binary
+# Comment var_string(32) charset 255 not_null
+# Index_comment var_string(8192) charset 255 not_null binary no_default_value
+# Visible var_string(12) charset 255 not_null
+# Expression blob(4294967295) charset 255 blob binary
+  = Table | Non_unique | Key_name | Seq_in_index | Column_name | Collation | Cardinality | Sub_part | Packed | Null | Index_type | Comment | Index_comment | Visible | Expression
+  django_migrations | 0 | PRIMARY | 1 | id | A | 2 | \N | \N |  | BTREE |  |  | YES | \N
+  rows 1
+>>> f34b90b6 s9 SELECT * FROM `django_session` LIMIT 1
+# session_key var_string(160) charset 255 not_null pri_key no_default_value part_key from django.django_session
+# session_data blob(4294967295) charset 255 not_null blob no_default_value from django.django_session
+# expire_date datetime(26,6) charset 63 not_null multiple_key binary no_default_value part_key from django.django_session
+  = session_key | session_data | expire_date
+  rows 0
+>>> 2caa5401 s9 SHOW INDEX FROM `django_session`
+# Table var_string(256) charset 255 not_null binary no_default_value
+# Non_unique long(2) charset 63 not_null
+# Key_name var_string(256) charset 255
+# Seq_in_index long(10) charset 63 not_null unsigned no_default_value
+# Column_name var_string(256) charset 255
+# Collation var_string(4) charset 255
+# Cardinality longlong(21) charset 63
+# Sub_part longlong(21) charset 63
+# Packed null(0) binary
+# Null var_string(12) charset 255 not_null
+# Index_type var_string(44) charset 255 not_null binary
+# Comment var_string(32) charset 255 not_null
+# Index_comment var_string(8192) charset 255 not_null binary no_default_value
+# Visible var_string(12) charset 255 not_null
+# Expression blob(4294967295) charset 255 blob binary
+  = Table | Non_unique | Key_name | Seq_in_index | Column_name | Collation | Cardinality | Sub_part | Packed | Null | Index_type | Comment | Index_comment | Visible | Expression
+  django_session | 0 | PRIMARY | 1 | session_key | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  django_session | 1 | django_session_expire_date_a5c62663 | 1 | expire_date | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  rows 2
+>>> f44b9249 s9 SELECT * FROM `django_session` LIMIT 1
+# session_key var_string(160) charset 255 not_null pri_key no_default_value part_key from django.django_session
+# session_data blob(4294967295) charset 255 not_null blob no_default_value from django.django_session
+# expire_date datetime(26,6) charset 63 not_null multiple_key binary no_default_value part_key from django.django_session
+  = session_key | session_data | expire_date
+  rows 0
+>>> 2baa526e s9 SHOW INDEX FROM `django_session`
+# Table var_string(256) charset 255 not_null binary no_default_value
+# Non_unique long(2) charset 63 not_null
+# Key_name var_string(256) charset 255
+# Seq_in_index long(10) charset 63 not_null unsigned no_default_value
+# Column_name var_string(256) charset 255
+# Collation var_string(4) charset 255
+# Cardinality longlong(21) charset 63
+# Sub_part longlong(21) charset 63
+# Packed null(0) binary
+# Null var_string(12) charset 255 not_null
+# Index_type var_string(44) charset 255 not_null binary
+# Comment var_string(32) charset 255 not_null
+# Index_comment var_string(8192) charset 255 not_null binary no_default_value
+# Visible var_string(12) charset 255 not_null
+# Expression blob(4294967295) charset 255 blob binary
+  = Table | Non_unique | Key_name | Seq_in_index | Column_name | Collation | Cardinality | Sub_part | Packed | Null | Index_type | Comment | Index_comment | Visible | Expression
+  django_session | 0 | PRIMARY | 1 | session_key | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  django_session | 1 | django_session_expire_date_a5c62663 | 1 | expire_date | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  rows 2
+>>> e867cec6 s9 SELECT * FROM `shopapp_cat` LIMIT 1
+# id longlong(20) charset 63 not_null pri_key auto_increment part_key from django.shopapp_cat
+# name var_string(200) charset 255 not_null unique_key no_default_value part_key from django.shopapp_cat
+# up_id longlong(20) charset 63 multiple_key part_key from django.shopapp_cat
+  = id | name | up_id
+  rows 0
+>>> f185af23 s9 SHOW INDEX FROM `shopapp_cat`
+# Table var_string(256) charset 255 not_null binary no_default_value
+# Non_unique long(2) charset 63 not_null
+# Key_name var_string(256) charset 255
+# Seq_in_index long(10) charset 63 not_null unsigned no_default_value
+# Column_name var_string(256) charset 255
+# Collation var_string(4) charset 255
+# Cardinality longlong(21) charset 63
+# Sub_part longlong(21) charset 63
+# Packed null(0) binary
+# Null var_string(12) charset 255 not_null
+# Index_type var_string(44) charset 255 not_null binary
+# Comment var_string(32) charset 255 not_null
+# Index_comment var_string(8192) charset 255 not_null binary no_default_value
+# Visible var_string(12) charset 255 not_null
+# Expression blob(4294967295) charset 255 blob binary
+  = Table | Non_unique | Key_name | Seq_in_index | Column_name | Collation | Cardinality | Sub_part | Packed | Null | Index_type | Comment | Index_comment | Visible | Expression
+  shopapp_cat | 0 | PRIMARY | 1 | id | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  shopapp_cat | 0 | name | 1 | name | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  shopapp_cat | 1 | shopapp_cat_up_id_49b34e0d_fk_shopapp_cat_id | 1 | up_id | A | 0 | \N | \N | YES | BTREE |  |  | YES | \N
+  rows 3
+>>> e967d059 s9 SELECT * FROM `shopapp_cat` LIMIT 1
+# id longlong(20) charset 63 not_null pri_key auto_increment part_key from django.shopapp_cat
+# name var_string(200) charset 255 not_null unique_key no_default_value part_key from django.shopapp_cat
+# up_id longlong(20) charset 63 multiple_key part_key from django.shopapp_cat
+  = id | name | up_id
+  rows 0
+>>> f085ad90 s9 SHOW INDEX FROM `shopapp_cat`
+# Table var_string(256) charset 255 not_null binary no_default_value
+# Non_unique long(2) charset 63 not_null
+# Key_name var_string(256) charset 255
+# Seq_in_index long(10) charset 63 not_null unsigned no_default_value
+# Column_name var_string(256) charset 255
+# Collation var_string(4) charset 255
+# Cardinality longlong(21) charset 63
+# Sub_part longlong(21) charset 63
+# Packed null(0) binary
+# Null var_string(12) charset 255 not_null
+# Index_type var_string(44) charset 255 not_null binary
+# Comment var_string(32) charset 255 not_null
+# Index_comment var_string(8192) charset 255 not_null binary no_default_value
+# Visible var_string(12) charset 255 not_null
+# Expression blob(4294967295) charset 255 blob binary
+  = Table | Non_unique | Key_name | Seq_in_index | Column_name | Collation | Cardinality | Sub_part | Packed | Null | Index_type | Comment | Index_comment | Visible | Expression
+  shopapp_cat | 0 | PRIMARY | 1 | id | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  shopapp_cat | 0 | name | 1 | name | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  shopapp_cat | 1 | shopapp_cat_up_id_49b34e0d_fk_shopapp_cat_id | 1 | up_id | A | 0 | \N | \N | YES | BTREE |  |  | YES | \N
+  rows 3
+>>> 0ee58c7d s9 SELECT * FROM `shopapp_item_tags` LIMIT 1
+# id longlong(20) charset 63 not_null pri_key auto_increment part_key from django.shopapp_item_tags
+# item_id longlong(20) charset 63 not_null multiple_key no_default_value part_key from django.shopapp_item_tags
+# tag_id longlong(20) charset 63 not_null multiple_key no_default_value part_key from django.shopapp_item_tags
+  = id | item_id | tag_id
+  rows 0
+>>> 66df33e8 s9 SHOW INDEX FROM `shopapp_item_tags`
+# Table var_string(256) charset 255 not_null binary no_default_value
+# Non_unique long(2) charset 63 not_null
+# Key_name var_string(256) charset 255
+# Seq_in_index long(10) charset 63 not_null unsigned no_default_value
+# Column_name var_string(256) charset 255
+# Collation var_string(4) charset 255
+# Cardinality longlong(21) charset 63
+# Sub_part longlong(21) charset 63
+# Packed null(0) binary
+# Null var_string(12) charset 255 not_null
+# Index_type var_string(44) charset 255 not_null binary
+# Comment var_string(32) charset 255 not_null
+# Index_comment var_string(8192) charset 255 not_null binary no_default_value
+# Visible var_string(12) charset 255 not_null
+# Expression blob(4294967295) charset 255 blob binary
+  = Table | Non_unique | Key_name | Seq_in_index | Column_name | Collation | Cardinality | Sub_part | Packed | Null | Index_type | Comment | Index_comment | Visible | Expression
+  shopapp_item_tags | 0 | PRIMARY | 1 | id | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  shopapp_item_tags | 0 | shopapp_item_tags_item_id_tag_id_585c3d9a_uniq | 1 | item_id | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  shopapp_item_tags | 0 | shopapp_item_tags_item_id_tag_id_585c3d9a_uniq | 2 | tag_id | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  shopapp_item_tags | 1 | shopapp_item_tags_tag_id_941a99bd_fk_shopapp_tag_id | 1 | tag_id | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  rows 4
+>>> 0de58aea s9 SELECT * FROM `shopapp_item_tags` LIMIT 1
+# id longlong(20) charset 63 not_null pri_key auto_increment part_key from django.shopapp_item_tags
+# item_id longlong(20) charset 63 not_null multiple_key no_default_value part_key from django.shopapp_item_tags
+# tag_id longlong(20) charset 63 not_null multiple_key no_default_value part_key from django.shopapp_item_tags
+  = id | item_id | tag_id
+  rows 0
+>>> 67df357b s9 SHOW INDEX FROM `shopapp_item_tags`
+# Table var_string(256) charset 255 not_null binary no_default_value
+# Non_unique long(2) charset 63 not_null
+# Key_name var_string(256) charset 255
+# Seq_in_index long(10) charset 63 not_null unsigned no_default_value
+# Column_name var_string(256) charset 255
+# Collation var_string(4) charset 255
+# Cardinality longlong(21) charset 63
+# Sub_part longlong(21) charset 63
+# Packed null(0) binary
+# Null var_string(12) charset 255 not_null
+# Index_type var_string(44) charset 255 not_null binary
+# Comment var_string(32) charset 255 not_null
+# Index_comment var_string(8192) charset 255 not_null binary no_default_value
+# Visible var_string(12) charset 255 not_null
+# Expression blob(4294967295) charset 255 blob binary
+  = Table | Non_unique | Key_name | Seq_in_index | Column_name | Collation | Cardinality | Sub_part | Packed | Null | Index_type | Comment | Index_comment | Visible | Expression
+  shopapp_item_tags | 0 | PRIMARY | 1 | id | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  shopapp_item_tags | 0 | shopapp_item_tags_item_id_tag_id_585c3d9a_uniq | 1 | item_id | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  shopapp_item_tags | 0 | shopapp_item_tags_item_id_tag_id_585c3d9a_uniq | 2 | tag_id | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  shopapp_item_tags | 1 | shopapp_item_tags_tag_id_941a99bd_fk_shopapp_tag_id | 1 | tag_id | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  rows 4
+>>> 96996f22 s9 SELECT * FROM `shopapp_tag` LIMIT 1
+# id longlong(20) charset 63 not_null pri_key auto_increment part_key from django.shopapp_tag
+# t var_string(160) charset 255 not_null no_default_value from django.shopapp_tag
+  = id | t
+  rows 0
+>>> 3ba6105f s9 SHOW INDEX FROM `shopapp_tag`
+# Table var_string(256) charset 255 not_null binary no_default_value
+# Non_unique long(2) charset 63 not_null
+# Key_name var_string(256) charset 255
+# Seq_in_index long(10) charset 63 not_null unsigned no_default_value
+# Column_name var_string(256) charset 255
+# Collation var_string(4) charset 255
+# Cardinality longlong(21) charset 63
+# Sub_part longlong(21) charset 63
+# Packed null(0) binary
+# Null var_string(12) charset 255 not_null
+# Index_type var_string(44) charset 255 not_null binary
+# Comment var_string(32) charset 255 not_null
+# Index_comment var_string(8192) charset 255 not_null binary no_default_value
+# Visible var_string(12) charset 255 not_null
+# Expression blob(4294967295) charset 255 blob binary
+  = Table | Non_unique | Key_name | Seq_in_index | Column_name | Collation | Cardinality | Sub_part | Packed | Null | Index_type | Comment | Index_comment | Visible | Expression
+  shopapp_tag | 0 | PRIMARY | 1 | id | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  rows 1
+>>> 2d66f045 s9 
+  left
+>>> 6c994f2a s10 USE `django`
+  ok 0
+>>> 271f8dca s10 SET NAMES utf8mb4
+  ok 0
+>>> 2f2520cf s10 SET AUTOCOMMIT = 0
+  ok 0
+>>> 4f9fa0e4 s10 SET AUTOCOMMIT = 1
+  ok 0
+>>> 36776d7a s10 SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED
+  ok 0
+>>> 685824c7 s10 
+  left
+>>> 02b22b6b s11 USE `django`
+  ok 0
+>>> fb1adca9 s11 SET NAMES utf8mb4
+  ok 0
+>>> 08ec87ca s11 SET AUTOCOMMIT = 0
+  ok 0
+>>> 67d36d75 s11 SET AUTOCOMMIT = 1
+  ok 0
+>>> 19bf9797 s11 SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED
+  ok 0
+>>> da730ed4 s11 
+  left
+>>> cefebb88 s12 USE `django`
+  ok 0
+>>> 1a013ef4 s12 SET NAMES utf8mb4
+  ok 0
+>>> c12c46f1 s12 SET AUTOCOMMIT = 0
+  ok 0
+>>> 42452ee6 s12 SET AUTOCOMMIT = 1
+  ok 0
+>>> 1120cee4 s12 SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED
+  ok 0
+>>> 0e116ced s12 SELECT `auth_user`.`id`, `auth_user`.`password`, `auth_user`.`last_login`, `auth_user`.`is_superuser
+# id long(11) charset 63 not_null pri_key auto_increment part_key from django.auth_user
+# password var_string(512) charset 255 not_null no_default_value from django.auth_user
+# last_login datetime(26,6) charset 63 binary from django.auth_user
+# is_superuser tiny(1) charset 63 not_null no_default_value from django.auth_user
+# username var_string(600) charset 255 not_null unique_key no_default_value part_key from django.auth_user
+# first_name var_string(600) charset 255 not_null no_default_value from django.auth_user
+# last_name var_string(600) charset 255 not_null no_default_value from django.auth_user
+# email var_string(1016) charset 255 not_null no_default_value from django.auth_user
+# is_staff tiny(1) charset 63 not_null no_default_value from django.auth_user
+# is_active tiny(1) charset 63 not_null no_default_value from django.auth_user
+# date_joined datetime(26,6) charset 63 not_null binary no_default_value from django.auth_user
+  = id | password | last_login | is_superuser | username | first_name | last_name | email | is_staff | is_active | date_joined
+  rows 0
+>>> 64531fd4 s12 INSERT INTO `auth_user` (`password`, `last_login`, `is_superuser`, `username`, `first_name`, `last_n
+  ok 1 id 1
+>>> 67890905 s12 
+  left
+>>> 17c53f61 s13 USE `django`
+  ok 0
+>>> 43b2ac8b s13 SET NAMES utf8mb4
+  ok 0
+>>> 06000cdc s13 SET AUTOCOMMIT = 0
+  ok 0
+>>> 04e65b67 s13 SET AUTOCOMMIT = 1
+  ok 0
+>>> 15e2e3c9 s13 SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED
+  ok 0
+>>> 5a783c42 s13 
+  left
+>>> 98340a8e s14 USE `django`
+  ok 0
+>>> 701c8d46 s14 SET NAMES utf8mb4
+  ok 0
+>>> 65d9c123 s14 SET AUTOCOMMIT = 0
+  ok 0
+>>> 06f2db78 s14 SET AUTOCOMMIT = 1
+  ok 0
+>>> 82402e16 s14 SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED
+  ok 0
+>>> 7810216f s14 INSERT INTO `shopapp_cat` (`name`, `up_id`) VALUES ('a', NULL)
+  ok 1 id 1
+>>> 1c57dfc8 s14 INSERT INTO `shopapp_cat` (`name`, `up_id`) VALUES ('b', 1)
+  ok 1 id 2
+>>> 2c13bc89 s14 INSERT INTO `shopapp_tag` (`t`) VALUES ('x')
+  ok 1 id 1
+>>> 78778bb9 s14 INSERT INTO `shopapp_item` (`cat_id`, `sku`, `price`, `qty`, `on`, `at`, `day`, `d`, `x`, `u`, `b`, 
+  ok 1 id 1
+>>> 64d9bf90 s14 SET AUTOCOMMIT = 0
+  ok 0
+>>> 585c3f71 s14 INSERT IGNORE INTO `shopapp_item_tags` (`item_id`, `tag_id`) VALUES (1, 1)
+  ok 1 id 1
+>>> 6bd997b3 s14 COMMIT
+  ok 0
+>>> 07f2dd0b s14 SET AUTOCOMMIT = 1
+  ok 0
+>>> 7ec4305d s14 INSERT INTO `shopapp_item` (`cat_id`, `sku`, `price`, `qty`, `on`, `at`, `day`, `d`, `x`, `u`, `b`, 
+  ok 3 id 2 Records: 3  Duplicates: 0  Warnings: 0
+>>> 6569f007 s14 SELECT `shopapp_item`.`id`, `shopapp_item`.`cat_id`, `shopapp_item`.`sku`, `shopapp_item`.`price`, `
+# id longlong(20) charset 63 not_null from django.shopapp_item
+# cat_id longlong(20) charset 63 not_null no_default_value from django.shopapp_item
+# sku var_string(200) charset 255 not_null no_default_value from django.shopapp_item
+# price newdecimal(11,2) charset 63 not_null no_default_value from django.shopapp_item
+# qty longlong(20) charset 63 not_null no_default_value from django.shopapp_item
+# on tiny(1) charset 63 not_null no_default_value from django.shopapp_item
+# at datetime(26,6) charset 63 not_null binary no_default_value from django.shopapp_item
+# day date(10) charset 63 binary from django.shopapp_item
+# d longlong(20) charset 63 from django.shopapp_item
+# x json(4294967295) charset 63 not_null blob binary no_default_value from django.shopapp_item
+# u string(128) charset 255 from django.shopapp_item
+# b blob(4294967295) charset 63 blob binary from django.shopapp_item
+# f double(22,31) charset 63 from django.shopapp_item
+# id longlong(20) charset 63 not_null from django.shopapp_cat
+# name var_string(200) charset 255 not_null no_default_value from django.shopapp_cat
+# up_id longlong(20) charset 63 from django.shopapp_cat
+  = id | cat_id | sku | price | qty | on | at | day | d | x | u | b | f | id | name | up_id
+  1 | 1 | s1 | 9.99 | 1 | 1 | 2026-12-26 08:43:38.525730 | 2024-05-06 | 3600000000 | {"k": [1, {"z": "é"}]} | 00000000000000000000000000000007 | 0x0001 | 0.1 | 1 | a | \N
+  rows 1
+>>> d6d17f8c s14 SELECT (`shopapp_item_tags`.`item_id`) AS `_prefetch_related_val_item_id`, `shopapp_tag`.`id`, `shop
+# _prefetch_related_val_item_id longlong(20) charset 63 not_null multiple_key no_default_value part_key from django.shopapp_item_tags (shopapp_item_tags.item_id)
+# id longlong(20) charset 63 not_null pri_key auto_increment part_key from django.shopapp_tag
+# t var_string(160) charset 255 not_null no_default_value from django.shopapp_tag
+  = _prefetch_related_val_item_id | id | t
+  1 | 1 | x
+  rows 1
+>>> 0ffc8424 s14 SELECT `shopapp_cat`.`id`, `shopapp_cat`.`name`, `shopapp_cat`.`up_id`, COUNT(`shopapp_item`.`id`) A
+# id longlong(20) charset 63 not_null pri_key auto_increment part_key from django.shopapp_cat
+# name var_string(200) charset 255 not_null unique_key no_default_value part_key from django.shopapp_cat
+# up_id longlong(20) charset 63 multiple_key part_key from django.shopapp_cat
+# n longlong(21) charset 63 not_null binary
+# s newdecimal(33,2) charset 63 binary
+# m datetime(104,6) charset 255
+  = id | name | up_id | n | s | m
+  1 | a | \N | 1 | 9.99 | 2026-12-26 08:43:38.525730
+  2 | b | 1 | 3 | 3.00 | 2026-12-26 08:43:38.530370
+  rows 2
+>>> 866bbafd s14 SELECT `shopapp_item`.`id`, `shopapp_item`.`cat_id`, `shopapp_item`.`sku`, `shopapp_item`.`price`, `
+# id longlong(20) charset 63 not_null pri_key auto_increment part_key from django.shopapp_item
+# cat_id longlong(20) charset 63 not_null multiple_key no_default_value part_key from django.shopapp_item
+# sku var_string(200) charset 255 not_null multiple_key no_default_value part_key from django.shopapp_item
+# price newdecimal(11,2) charset 63 not_null multiple_key no_default_value part_key from django.shopapp_item
+# qty longlong(20) charset 63 not_null no_default_value part_key from django.shopapp_item
+# on tiny(1) charset 63 not_null no_default_value from django.shopapp_item
+# at datetime(26,6) charset 63 not_null binary no_default_value from django.shopapp_item
+# day date(10) charset 63 binary from django.shopapp_item
+# d longlong(20) charset 63 from django.shopapp_item
+# x json(4294967295) charset 63 not_null blob binary no_default_value from django.shopapp_item
+# u string(128) charset 255 from django.shopapp_item
+# b blob(4294967295) charset 63 blob binary from django.shopapp_item
+# f double(22,31) charset 63 from django.shopapp_item
+  = id | cat_id | sku | price | qty | on | at | day | d | x | u | b | f
+  1 | 1 | s1 | 9.99 | 1 | 1 | 2026-12-26 08:43:38.525730 | 2024-05-06 | 3600000000 | {"k": [1, {"z": "é"}]} | 00000000000000000000000000000007 | 0x0001 | 0.1
+  rows 1
+>>> d1d4cfa0 s14 SELECT `shopapp_item`.`id`, `shopapp_item`.`cat_id`, `shopapp_item`.`sku`, `shopapp_item`.`price`, `
+# id longlong(20) charset 63 not_null pri_key auto_increment part_key from django.shopapp_item
+# cat_id longlong(20) charset 63 not_null multiple_key no_default_value part_key from django.shopapp_item
+# sku var_string(200) charset 255 not_null multiple_key no_default_value part_key from django.shopapp_item
+# price newdecimal(11,2) charset 63 not_null multiple_key no_default_value part_key from django.shopapp_item
+# qty longlong(20) charset 63 not_null no_default_value part_key from django.shopapp_item
+# on tiny(1) charset 63 not_null no_default_value from django.shopapp_item
+# at datetime(26,6) charset 63 not_null binary no_default_value from django.shopapp_item
+# day date(10) charset 63 binary from django.shopapp_item
+# d longlong(20) charset 63 from django.shopapp_item
+# x json(4294967295) charset 63 not_null blob binary no_default_value from django.shopapp_item
+# u string(128) charset 255 from django.shopapp_item
+# b blob(4294967295) charset 63 blob binary from django.shopapp_item
+# f double(22,31) charset 63 from django.shopapp_item
+  = id | cat_id | sku | price | qty | on | at | day | d | x | u | b | f
+  1 | 1 | s1 | 9.99 | 1 | 1 | 2026-12-26 08:43:38.525730 | 2024-05-06 | 3600000000 | {"k": [1, {"z": "é"}]} | 00000000000000000000000000000007 | 0x0001 | 0.1
+  rows 1
+>>> 0f67ed0c s14 SELECT `shopapp_item`.`id`, `shopapp_item`.`cat_id`, `shopapp_item`.`sku`, `shopapp_item`.`price`, `
+# id longlong(20) charset 63 not_null pri_key auto_increment part_key from django.shopapp_item
+# cat_id longlong(20) charset 63 not_null multiple_key no_default_value part_key from django.shopapp_item
+# sku var_string(200) charset 255 not_null multiple_key no_default_value part_key from django.shopapp_item
+# price newdecimal(11,2) charset 63 not_null multiple_key no_default_value part_key from django.shopapp_item
+# qty longlong(20) charset 63 not_null no_default_value part_key from django.shopapp_item
+# on tiny(1) charset 63 not_null no_default_value from django.shopapp_item
+# at datetime(26,6) charset 63 not_null binary no_default_value from django.shopapp_item
+# day date(10) charset 63 binary from django.shopapp_item
+# d longlong(20) charset 63 from django.shopapp_item
+# x json(4294967295) charset 63 not_null blob binary no_default_value from django.shopapp_item
+# u string(128) charset 255 from django.shopapp_item
+# b blob(4294967295) charset 63 blob binary from django.shopapp_item
+# f double(22,31) charset 63 from django.shopapp_item
+  = id | cat_id | sku | price | qty | on | at | day | d | x | u | b | f
+  2 | 2 | b0 | 0.00 | 1 | 1 | 2026-12-26 08:43:38.530340 | \N | \N | {} | \N | \N | \N
+  3 | 2 | b1 | 1.00 | 1 | 1 | 2026-12-26 08:43:38.530364 | \N | \N | {} | \N | \N | \N
+  4 | 2 | b2 | 2.00 | 1 | 1 | 2026-12-26 08:43:38.530370 | \N | \N | {} | \N | \N | \N
+  rows 3
+  warning 1287 'BINARY expr' is deprecated and will be removed in a future release. Please use CAST instead
+>>> c50b8892 s14 SELECT `shopapp_item`.`id`, `shopapp_item`.`cat_id`, `shopapp_item`.`sku`, `shopapp_item`.`price`, `
+# id longlong(20) charset 63 not_null pri_key auto_increment part_key from django.shopapp_item
+# cat_id longlong(20) charset 63 not_null multiple_key no_default_value part_key from django.shopapp_item
+# sku var_string(200) charset 255 not_null multiple_key no_default_value part_key from django.shopapp_item
+# price newdecimal(11,2) charset 63 not_null multiple_key no_default_value part_key from django.shopapp_item
+# qty longlong(20) charset 63 not_null no_default_value part_key from django.shopapp_item
+# on tiny(1) charset 63 not_null no_default_value from django.shopapp_item
+# at datetime(26,6) charset 63 not_null binary no_default_value from django.shopapp_item
+# day date(10) charset 63 binary from django.shopapp_item
+# d longlong(20) charset 63 from django.shopapp_item
+# x json(4294967295) charset 63 not_null blob binary no_default_value from django.shopapp_item
+# u string(128) charset 255 from django.shopapp_item
+# b blob(4294967295) charset 63 blob binary from django.shopapp_item
+# f double(22,31) charset 63 from django.shopapp_item
+  = id | cat_id | sku | price | qty | on | at | day | d | x | u | b | f
+  1 | 1 | s1 | 9.99 | 1 | 1 | 2026-12-26 08:43:38.525730 | 2024-05-06 | 3600000000 | {"k": [1, {"z": "é"}]} | 00000000000000000000000000000007 | 0x0001 | 0.1
+  rows 1
+>>> ee129490 s14 SELECT ROW_NUMBER() OVER (PARTITION BY `shopapp_item`.`cat_id` ORDER BY `shopapp_item`.`price`) AS `
+# r longlong(21) charset 63 not_null unsigned
+# l var_string(200) charset 255
+# cc var_string(404) charset 255
+# mo datetime(19) charset 63 binary
+  = r | l | cc | mo
+  1 | b0 | b0-b | 2026-12-01 00:00:00
+  1 | s1 | s1-a | 2026-12-01 00:00:00
+  2 | b1 | b1-b | 2026-12-01 00:00:00
+  3 | b2 | b2-b | 2026-12-01 00:00:00
+  rows 4
+>>> 65555ebc s14 SELECT COUNT(DISTINCT `shopapp_item`.`cat_id`) AS `n`, AVG(`shopapp_item`.`price`) AS `price__avg`, 
+# n longlong(21) charset 63 not_null binary
+# price__avg newdecimal(15,6) charset 63 binary
+# price__stddev double(23,31) charset 63 binary
+  = n | price__avg | price__stddev
+  2 | 3.247500 | 3.9564843927406055
+  rows 1
+>>> c8a47071 s14 UPDATE `shopapp_item` SET `qty` = (`shopapp_item`.`qty` + 1), `price` = CASE WHEN (`shopapp_item`.`s
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 24089b73 s14 SELECT `shopapp_item`.`id`, `shopapp_item`.`cat_id`, `shopapp_item`.`sku`, `shopapp_item`.`price`, `
+# id longlong(20) charset 63 not_null pri_key auto_increment part_key from django.shopapp_item
+# cat_id longlong(20) charset 63 not_null multiple_key no_default_value part_key from django.shopapp_item
+# sku var_string(200) charset 255 not_null multiple_key no_default_value part_key from django.shopapp_item
+# price newdecimal(11,2) charset 63 not_null multiple_key no_default_value part_key from django.shopapp_item
+# qty longlong(20) charset 63 not_null no_default_value part_key from django.shopapp_item
+# on tiny(1) charset 63 not_null no_default_value from django.shopapp_item
+# at datetime(26,6) charset 63 not_null binary no_default_value from django.shopapp_item
+# day date(10) charset 63 binary from django.shopapp_item
+# d longlong(20) charset 63 from django.shopapp_item
+# x json(4294967295) charset 63 not_null blob binary no_default_value from django.shopapp_item
+# u string(128) charset 255 from django.shopapp_item
+# b blob(4294967295) charset 63 blob binary from django.shopapp_item
+# f double(22,31) charset 63 from django.shopapp_item
+  = id | cat_id | sku | price | qty | on | at | day | d | x | u | b | f
+  rows 0
+>>> c200e1e8 s14 INSERT INTO `shopapp_item` (`cat_id`, `sku`, `price`, `qty`, `on`, `at`, `day`, `d`, `x`, `u`, `b`, 
+  ok 1 id 5
+>>> 6ad99620 s14 COMMIT
+  ok 0
+>>> 952cea95 s14 SELECT `shopapp_item`.`id`, `shopapp_item`.`cat_id`, `shopapp_item`.`sku`, `shopapp_item`.`price`, `
+# id longlong(20) charset 63 not_null pri_key auto_increment part_key from django.shopapp_item
+# cat_id longlong(20) charset 63 not_null multiple_key no_default_value part_key from django.shopapp_item
+# sku var_string(200) charset 255 not_null multiple_key no_default_value part_key from django.shopapp_item
+# price newdecimal(11,2) charset 63 not_null multiple_key no_default_value part_key from django.shopapp_item
+# qty longlong(20) charset 63 not_null no_default_value part_key from django.shopapp_item
+# on tiny(1) charset 63 not_null no_default_value from django.shopapp_item
+# at datetime(26,6) charset 63 not_null binary no_default_value from django.shopapp_item
+# day date(10) charset 63 binary from django.shopapp_item
+# d longlong(20) charset 63 from django.shopapp_item
+# x json(4294967295) charset 63 not_null blob binary no_default_value from django.shopapp_item
+# u string(128) charset 255 from django.shopapp_item
+# b blob(4294967295) charset 63 blob binary from django.shopapp_item
+# f double(22,31) charset 63 from django.shopapp_item
+  = id | cat_id | sku | price | qty | on | at | day | d | x | u | b | f
+  5 | 1 | n | 1.00 | 1 | 1 | 2026-12-26 08:43:38.563120 | \N | \N | {} | \N | \N | \N
+  rows 1
+>>> 8a7db9b5 s14 UPDATE `shopapp_item` SET `price` = 2, `at` = '2026-12-26 08:43:38.563120', `day` = NULL WHERE `shop
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 6dd99ad9 s14 COMMIT
+  ok 0
+>>> 3e59ef38 s14 INSERT INTO `shopapp_cat` (`name`, `up_id`) VALUES ('a', NULL) AS new ON DUPLICATE KEY UPDATE `name`
+  ok 0
+>>> d4abc10b s14 INSERT IGNORE INTO `shopapp_cat` (`name`, `up_id`) VALUES ('a', NULL)
+  ok 0
+  warning 1062 Duplicate entry 'a' for key 'shopapp_cat.name'
+>>> 179f66a3 s14 SELECT `shopapp_cat`.`id`, `shopapp_cat`.`name`, `shopapp_cat`.`up_id` FROM `shopapp_cat` WHERE EXIS
+# id longlong(20) charset 63 not_null pri_key auto_increment part_key from django.shopapp_cat
+# name var_string(200) charset 255 not_null unique_key no_default_value part_key from django.shopapp_cat
+# up_id longlong(20) charset 63 multiple_key part_key from django.shopapp_cat
+  = id | name | up_id
+  1 | a | \N
+  2 | b | 1
+  rows 2
+>>> 1ae28e9b s14 (SELECT `shopapp_item`.`id` AS `id` FROM `shopapp_item`) UNION (SELECT `shopapp_tag`.`id` AS `id` FR
+# id longlong(20) charset 63 not_null
+  = id
+  1
+  2
+  3
+  4
+  5
+  rows 5
+>>> 136b809f s14 SELECT DISTINCT CAST(DATE_FORMAT(`shopapp_item`.`at`, '%Y-%m-01') AS DATE) AS `datefield` FROM `shop
+# datefield date(10) charset 63 binary num
+  = datefield
+  2026-12-01
+  rows 1
+>>> 803457d9 s14 SELECT DISTINCT `shopapp_item`.`id`, `shopapp_item`.`cat_id`, `shopapp_item`.`sku`, `shopapp_item`.`
+# id longlong(20) charset 63 not_null from django.shopapp_item
+# cat_id longlong(20) charset 63 not_null no_default_value from django.shopapp_item
+# sku var_string(200) charset 255 not_null no_default_value from django.shopapp_item
+# price newdecimal(11,2) charset 63 not_null no_default_value from django.shopapp_item
+# qty longlong(20) charset 63 not_null no_default_value from django.shopapp_item
+# on tiny(1) charset 63 not_null no_default_value from django.shopapp_item
+# at datetime(26,6) charset 63 not_null binary no_default_value from django.shopapp_item
+# day date(10) charset 63 binary num from django.shopapp_item
+# d longlong(20) charset 63 num from django.shopapp_item
+# x json(4294967295) charset 63 not_null blob binary no_default_value from django.shopapp_item
+# u string(128) charset 255 num from django.shopapp_item
+# b blob(4294967295) charset 63 blob binary num from django.shopapp_item
+# f double(22,31) charset 63 num from django.shopapp_item
+  = id | cat_id | sku | price | qty | on | at | day | d | x | u | b | f
+  2 | 2 | b0 | 0.00 | 2 | 1 | 2026-12-26 08:43:38.530340 | \N | \N | {} | \N | \N | \N
+  3 | 2 | b1 | 5.00 | 2 | 1 | 2026-12-26 08:43:38.530364 | \N | \N | {} | \N | \N | \N
+  4 | 2 | b2 | 2.00 | 2 | 1 | 2026-12-26 08:43:38.530370 | \N | \N | {} | \N | \N | \N
+  5 | 1 | n | 2.00 | 1 | 1 | 2026-12-26 08:43:38.563120 | \N | \N | {} | \N | \N | \N
+  rows 4
+>>> 1f4e3173 s14 SELECT 1 AS `a` FROM `shopapp_item` LIMIT 1
+# a longlong(2) charset 63 not_null binary
+  = a
+  1
+  rows 1
+>>> 3033137e s14 SELECT `shopapp_item`.`id`, `shopapp_item`.`cat_id`, `shopapp_item`.`sku`, `shopapp_item`.`price`, `
+# id longlong(20) charset 63 not_null pri_key auto_increment part_key from django.shopapp_item
+# cat_id longlong(20) charset 63 not_null multiple_key no_default_value part_key from django.shopapp_item
+# sku var_string(200) charset 255 not_null multiple_key no_default_value part_key from django.shopapp_item
+# price newdecimal(11,2) charset 63 not_null multiple_key no_default_value part_key from django.shopapp_item
+# qty longlong(20) charset 63 not_null no_default_value part_key from django.shopapp_item
+# on tiny(1) charset 63 not_null no_default_value from django.shopapp_item
+# at datetime(26,6) charset 63 not_null binary no_default_value from django.shopapp_item
+# day date(10) charset 63 binary from django.shopapp_item
+# d longlong(20) charset 63 from django.shopapp_item
+# x json(4294967295) charset 63 not_null blob binary no_default_value from django.shopapp_item
+# u string(128) charset 255 from django.shopapp_item
+# b blob(4294967295) charset 63 blob binary from django.shopapp_item
+# f double(22,31) charset 63 from django.shopapp_item
+  = id | cat_id | sku | price | qty | on | at | day | d | x | u | b | f
+  1 | 1 | s1 | 9.99 | 1 | 1 | 2026-12-26 08:43:38.525730 | 2024-05-06 | 3600000000 | {"k": [1, {"z": "é"}]} | 00000000000000000000000000000007 | 0x0001 | 0.1
+  2 | 2 | b0 | 0.00 | 2 | 1 | 2026-12-26 08:43:38.530340 | \N | \N | {} | \N | \N | \N
+  rows 2
+>>> 19fb92c1 s14 SELECT * FROM shopapp_item WHERE id = 1
+# id longlong(20) charset 63 not_null pri_key auto_increment part_key from django.shopapp_item
+# sku var_string(200) charset 255 not_null multiple_key no_default_value part_key from django.shopapp_item
+# price newdecimal(11,2) charset 63 not_null multiple_key no_default_value part_key from django.shopapp_item
+# qty longlong(20) charset 63 not_null no_default_value part_key from django.shopapp_item
+# on tiny(1) charset 63 not_null no_default_value from django.shopapp_item
+# at datetime(26,6) charset 63 not_null binary no_default_value from django.shopapp_item
+# day date(10) charset 63 binary from django.shopapp_item
+# d longlong(20) charset 63 from django.shopapp_item
+# x json(4294967295) charset 63 not_null blob binary no_default_value from django.shopapp_item
+# u string(128) charset 255 from django.shopapp_item
+# b blob(4294967295) charset 63 blob binary from django.shopapp_item
+# f double(22,31) charset 63 from django.shopapp_item
+# cat_id longlong(20) charset 63 not_null multiple_key no_default_value part_key from django.shopapp_item
+  = id | sku | price | qty | on | at | day | d | x | u | b | f | cat_id
+  1 | s1 | 9.99 | 1 | 1 | 2026-12-26 08:43:38.525730 | 2024-05-06 | 3600000000 | {"k": [1, {"z": "é"}]} | 00000000000000000000000000000007 | 0x0001 | 0.1 | 1
+  rows 1
+>>> af454504 s14 SELECT `shopapp_item`.`id`, `shopapp_item`.`cat_id`, `shopapp_item`.`sku`, `shopapp_item`.`price`, `
+# id longlong(20) charset 63 not_null pri_key auto_increment part_key from django.shopapp_item
+# cat_id longlong(20) charset 63 not_null multiple_key no_default_value part_key from django.shopapp_item
+# sku var_string(200) charset 255 not_null multiple_key no_default_value part_key from django.shopapp_item
+# price newdecimal(11,2) charset 63 not_null multiple_key no_default_value part_key from django.shopapp_item
+# qty longlong(20) charset 63 not_null no_default_value part_key from django.shopapp_item
+# on tiny(1) charset 63 not_null no_default_value from django.shopapp_item
+# at datetime(26,6) charset 63 not_null binary no_default_value from django.shopapp_item
+# day date(10) charset 63 binary from django.shopapp_item
+# d longlong(20) charset 63 from django.shopapp_item
+# x json(4294967295) charset 63 not_null blob binary no_default_value from django.shopapp_item
+# u string(128) charset 255 from django.shopapp_item
+# b blob(4294967295) charset 63 blob binary from django.shopapp_item
+# f double(22,31) charset 63 from django.shopapp_item
+  = id | cat_id | sku | price | qty | on | at | day | d | x | u | b | f
+  1 | 1 | s1 | 9.99 | 1 | 1 | 2026-12-26 08:43:38.525730 | 2024-05-06 | 3600000000 | {"k": [1, {"z": "é"}]} | 00000000000000000000000000000007 | 0x0001 | 0.1
+  rows 1
+>>> c1dfca38 s14 SAVEPOINT `s139294285338496_x1`
+  ok 0
+>>> 9ee1bdf7 s14 SELECT `shopapp_item`.`id` FROM `shopapp_item` WHERE `shopapp_item`.`cat_id` IN (2)
+# id longlong(20) charset 63 not_null pri_key auto_increment part_key from django.shopapp_item
+  = id
+  2
+  3
+  4
+  rows 3
+>>> 33bfc21c s14 DELETE FROM `shopapp_item_tags` WHERE `shopapp_item_tags`.`item_id` IN (2, 3, 4)
+  ok 0
+>>> d3996124 s14 UPDATE `shopapp_cat` SET `up_id` = NULL WHERE `shopapp_cat`.`up_id` IN (2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 18e446d0 s14 DELETE FROM `shopapp_item` WHERE `shopapp_item`.`id` IN (4, 3, 2)
+  ok 3
+>>> 83aaa5f1 s14 DELETE FROM `shopapp_cat` WHERE `shopapp_cat`.`id` IN (2)
+  ok 1
+>>> 3159356d s14 RELEASE SAVEPOINT `s139294285338496_x1`
+  error 1305 42000 SAVEPOINT s139294285338496_x1 does not exist
+>>> 6cd99946 s14 COMMIT
+  ok 0
+>>> 524fdcef s14 SELECT `auth_user`.`id`, `auth_user`.`password`, `auth_user`.`last_login`, `auth_user`.`is_superuser
+# id long(11) charset 63 not_null pri_key auto_increment part_key from django.auth_user
+# password var_string(512) charset 255 not_null no_default_value from django.auth_user
+# last_login datetime(26,6) charset 63 binary from django.auth_user
+# is_superuser tiny(1) charset 63 not_null no_default_value from django.auth_user
+# username var_string(600) charset 255 not_null unique_key no_default_value part_key from django.auth_user
+# first_name var_string(600) charset 255 not_null no_default_value from django.auth_user
+# last_name var_string(600) charset 255 not_null no_default_value from django.auth_user
+# email var_string(1016) charset 255 not_null no_default_value from django.auth_user
+# is_staff tiny(1) charset 63 not_null no_default_value from django.auth_user
+# is_active tiny(1) charset 63 not_null no_default_value from django.auth_user
+# date_joined datetime(26,6) charset 63 not_null binary no_default_value from django.auth_user
+  = id | password | last_login | is_superuser | username | first_name | last_name | email | is_staff | is_active | date_joined
+  1 | pbkdf2_sha256$1500000$uVUkQbYwxkG5OGmpNO5l9m$LwEiKIDtmtoXvtzf0K0xgTwc64bbzUrc3PzRM33QzPQ= | \N | 1 | root |  |  | r@x.io | 1 | 1 | 2026-12-26 08:43:35.677972
+  rows 1
+>>> bb0df1bd s14 SELECT 1 AS `a` FROM `django_session` WHERE `django_session`.`session_key` = 'x7snfcmxadwthxar5dtrpt
+# a longlong(2) charset 63 not_null binary
+  = a
+  rows 0
+>>> a113ff37 s14 INSERT INTO `django_session` (`session_key`, `session_data`, `expire_date`) VALUES ('x7snfcmxadwthxa
+  ok 1
+>>> 6fd99dff s14 COMMIT
+  ok 0
+>>> 8cb94c80 s14 SELECT `django_session`.`session_key`, `django_session`.`session_data`, `django_session`.`expire_dat
+# session_key var_string(160) charset 255 not_null pri_key no_default_value part_key from django.django_session
+# session_data blob(4294967295) charset 255 not_null blob no_default_value from django.django_session
+# expire_date datetime(26,6) charset 63 not_null multiple_key binary no_default_value part_key from django.django_session
+  = session_key | session_data | expire_date
+  x7snfcmxadwthxar5dtrptoj2ooncbw6 | e30:1xhNNK:yda5NX1o3SdeR3v_qZigjloeZyNcVlS9u1B5RGhm3KQ | 2027-01-09 08:43:38.905350
+  rows 1
+>>> 77c0a0aa s14 SELECT 1 AS `a` FROM `django_session` WHERE `django_session`.`session_key` = '4r9v6d4ynfmfyuyah0ao3u
+# a longlong(2) charset 63 not_null binary
+  = a
+  rows 0
+>>> 96bc53b6 s14 INSERT INTO `django_session` (`session_key`, `session_data`, `expire_date`) VALUES ('4r9v6d4ynfmfyuy
+  ok 1
+>>> 6ed99c6c s14 COMMIT
+  ok 0
+>>> a8e65d2c s14 SELECT `django_session`.`session_key`, `django_session`.`session_data`, `django_session`.`expire_dat
+# session_key var_string(160) charset 255 not_null pri_key no_default_value part_key from django.django_session
+# session_data blob(4294967295) charset 255 not_null blob no_default_value from django.django_session
+# expire_date datetime(26,6) charset 63 not_null multiple_key binary no_default_value part_key from django.django_session
+  = session_key | session_data | expire_date
+  x7snfcmxadwthxar5dtrptoj2ooncbw6 | e30:1xhNNK:yda5NX1o3SdeR3v_qZigjloeZyNcVlS9u1B5RGhm3KQ | 2027-01-09 08:43:38.905350
+  rows 1
+>>> 17aabfdb s14 DELETE FROM `django_session` WHERE `django_session`.`session_key` IN ('x7snfcmxadwthxar5dtrptoj2oonc
+  ok 1
+>>> 13fe2c0b s14 UPDATE `auth_user` SET `last_login` = '2026-12-26 08:43:38.926122' WHERE `auth_user`.`id` = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> d3217f8d s14 UPDATE `django_session` SET `session_data` = '.eJxVjEEOwiAUBe_C2hAo-EGX7nsG8uCDVE2blHZlvLsh6UK3b2beW
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 71d9a125 s14 COMMIT
+  ok 0
+>>> 5e096384 s14 SELECT `django_session`.`session_key`, `django_session`.`session_data`, `django_session`.`expire_dat
+# session_key var_string(160) charset 255 not_null pri_key no_default_value part_key from django.django_session
+# session_data blob(4294967295) charset 255 not_null blob no_default_value from django.django_session
+# expire_date datetime(26,6) charset 63 not_null multiple_key binary no_default_value part_key from django.django_session
+  = session_key | session_data | expire_date
+  4r9v6d4ynfmfyuyah0ao3u66hjkh1249 | .eJxVjEEOwiAUBe_C2hAo-EGX7nsG8uCDVE2blHZlvLsh6UK3b2beWwTsWw17y2uYWFyFFqffLSI989wBPzDfF5mWeVunKLsiD9rkuHB-3Q7376Ci1V5DI5VYEnnrzsZzoYvVykJxhgHgHLuoiTMXZQzFMjAhgzF4R5TE5wsWwDlF:1xhNNK:9dg-5A20p-s1N1dneAjV3dT8Ry-iKvhLmF7mpq7dTAg | 2027-01-09 08:43:38.928011
+  rows 1
+>>> 10c2342f s14 SELECT `auth_user`.`id`, `auth_user`.`password`, `auth_user`.`last_login`, `auth_user`.`is_superuser
+# id long(11) charset 63 not_null pri_key auto_increment part_key from django.auth_user
+# password var_string(512) charset 255 not_null no_default_value from django.auth_user
+# last_login datetime(26,6) charset 63 binary from django.auth_user
+# is_superuser tiny(1) charset 63 not_null no_default_value from django.auth_user
+# username var_string(600) charset 255 not_null unique_key no_default_value part_key from django.auth_user
+# first_name var_string(600) charset 255 not_null no_default_value from django.auth_user
+# last_name var_string(600) charset 255 not_null no_default_value from django.auth_user
+# email var_string(1016) charset 255 not_null no_default_value from django.auth_user
+# is_staff tiny(1) charset 63 not_null no_default_value from django.auth_user
+# is_active tiny(1) charset 63 not_null no_default_value from django.auth_user
+# date_joined datetime(26,6) charset 63 not_null binary no_default_value from django.auth_user
+  = id | password | last_login | is_superuser | username | first_name | last_name | email | is_staff | is_active | date_joined
+  1 | pbkdf2_sha256$1500000$uVUkQbYwxkG5OGmpNO5l9m$LwEiKIDtmtoXvtzf0K0xgTwc64bbzUrc3PzRM33QzPQ= | 2026-12-26 08:43:38.926122 | 1 | root |  |  | r@x.io | 1 | 1 | 2026-12-26 08:43:35.677972
+  rows 1
+>>> 6c5f2acd s14 SELECT `django_admin_log`.`id`, `django_admin_log`.`action_time`, `django_admin_log`.`user_id`, `dja
+# id long(11) charset 63 not_null pri_key auto_increment part_key from django.django_admin_log
+# action_time datetime(26,6) charset 63 not_null binary no_default_value from django.django_admin_log
+# user_id long(11) charset 63 not_null multiple_key no_default_value part_key from django.django_admin_log
+# content_type_id long(11) charset 63 multiple_key part_key from django.django_admin_log
+# object_id blob(4294967295) charset 255 blob from django.django_admin_log
+# object_repr var_string(800) charset 255 not_null no_default_value from django.django_admin_log
+# action_flag short(5) charset 63 not_null unsigned no_default_value from django.django_admin_log
+# change_message blob(4294967295) charset 255 not_null blob no_default_value from django.django_admin_log
+# id long(11) charset 63 not_null pri_key auto_increment part_key from django.auth_user
+# password var_string(512) charset 255 not_null no_default_value from django.auth_user
+# last_login datetime(26,6) charset 63 binary from django.auth_user
+# is_superuser tiny(1) charset 63 not_null no_default_value from django.auth_user
+# username var_string(600) charset 255 not_null unique_key no_default_value part_key from django.auth_user
+# first_name var_string(600) charset 255 not_null no_default_value from django.auth_user
+# last_name var_string(600) charset 255 not_null no_default_value from django.auth_user
+# email var_string(1016) charset 255 not_null no_default_value from django.auth_user
+# is_staff tiny(1) charset 63 not_null no_default_value from django.auth_user
+# is_active tiny(1) charset 63 not_null no_default_value from django.auth_user
+# date_joined datetime(26,6) charset 63 not_null binary no_default_value from django.auth_user
+# id long(11) charset 63 pri_key auto_increment part_key from django.django_content_type
+# app_label var_string(400) charset 255 multiple_key no_default_value part_key from django.django_content_type
+# model var_string(400) charset 255 no_default_value part_key from django.django_content_type
+  = id | action_time | user_id | content_type_id | object_id | object_repr | action_flag | change_message | id | password | last_login | is_superuser | username | first_name | last_name | email | is_staff | is_active | date_joined | id | app_label | model
+  rows 0
+>>> 0fc2329c s14 SELECT `auth_user`.`id`, `auth_user`.`password`, `auth_user`.`last_login`, `auth_user`.`is_superuser
+# id long(11) charset 63 not_null pri_key auto_increment part_key from django.auth_user
+# password var_string(512) charset 255 not_null no_default_value from django.auth_user
+# last_login datetime(26,6) charset 63 binary from django.auth_user
+# is_superuser tiny(1) charset 63 not_null no_default_value from django.auth_user
+# username var_string(600) charset 255 not_null unique_key no_default_value part_key from django.auth_user
+# first_name var_string(600) charset 255 not_null no_default_value from django.auth_user
+# last_name var_string(600) charset 255 not_null no_default_value from django.auth_user
+# email var_string(1016) charset 255 not_null no_default_value from django.auth_user
+# is_staff tiny(1) charset 63 not_null no_default_value from django.auth_user
+# is_active tiny(1) charset 63 not_null no_default_value from django.auth_user
+# date_joined datetime(26,6) charset 63 not_null binary no_default_value from django.auth_user
+  = id | password | last_login | is_superuser | username | first_name | last_name | email | is_staff | is_active | date_joined
+  1 | pbkdf2_sha256$1500000$uVUkQbYwxkG5OGmpNO5l9m$LwEiKIDtmtoXvtzf0K0xgTwc64bbzUrc3PzRM33QzPQ= | 2026-12-26 08:43:38.926122 | 1 | root |  |  | r@x.io | 1 | 1 | 2026-12-26 08:43:35.677972
+  rows 1
+>>> 3dd130f5 s14 SELECT `auth_group`.`id`, `auth_group`.`name` FROM `auth_group` ORDER BY `auth_group`.`name` ASC
+# id long(11) charset 63 not_null pri_key auto_increment part_key from django.auth_group
+# name var_string(600) charset 255 not_null unique_key no_default_value part_key from django.auth_group
+  = id | name
+  rows 0
+>>> 7ded229f s14 SELECT COUNT(*) AS `__count` FROM `auth_user`
+# __count longlong(21) charset 63 not_null binary
+  = __count
+  1
+  rows 1
+>>> 7ced210c s14 SELECT COUNT(*) AS `__count` FROM `auth_user`
+# __count longlong(21) charset 63 not_null binary
+  = __count
+  1
+  rows 1
+>>> 9d42fb5b s14 SELECT `auth_user`.`id`, `auth_user`.`password`, `auth_user`.`last_login`, `auth_user`.`is_superuser
+# id long(11) charset 63 not_null pri_key auto_increment part_key from django.auth_user
+# password var_string(512) charset 255 not_null no_default_value from django.auth_user
+# last_login datetime(26,6) charset 63 binary from django.auth_user
+# is_superuser tiny(1) charset 63 not_null no_default_value from django.auth_user
+# username var_string(600) charset 255 not_null unique_key no_default_value part_key from django.auth_user
+# first_name var_string(600) charset 255 not_null no_default_value from django.auth_user
+# last_name var_string(600) charset 255 not_null no_default_value from django.auth_user
+# email var_string(1016) charset 255 not_null no_default_value from django.auth_user
+# is_staff tiny(1) charset 63 not_null no_default_value from django.auth_user
+# is_active tiny(1) charset 63 not_null no_default_value from django.auth_user
+# date_joined datetime(26,6) charset 63 not_null binary no_default_value from django.auth_user
+  = id | password | last_login | is_superuser | username | first_name | last_name | email | is_staff | is_active | date_joined
+  1 | pbkdf2_sha256$1500000$uVUkQbYwxkG5OGmpNO5l9m$LwEiKIDtmtoXvtzf0K0xgTwc64bbzUrc3PzRM33QzPQ= | 2026-12-26 08:43:38.926122 | 1 | root |  |  | r@x.io | 1 | 1 | 2026-12-26 08:43:35.677972
+  rows 1
+>>> 02cbeb12 s14 SELECT `auth_group`.`id`, `auth_group`.`name` FROM `auth_group` INNER JOIN `auth_user_groups` ON (`a
+# id long(11) charset 63 not_null pri_key auto_increment part_key from django.auth_group
+# name var_string(600) charset 255 not_null unique_key no_default_value part_key from django.auth_group
+  = id | name
+  rows 0
+>>> 337c522d s14 SELECT `auth_permission`.`id`, `auth_permission`.`name`, `auth_permission`.`content_type_id`, `auth_
+# id long(11) charset 63 not_null from django.auth_permission
+# name var_string(1020) charset 255 not_null no_default_value from django.auth_permission
+# content_type_id long(11) charset 63 not_null no_default_value from django.auth_permission
+# codename var_string(400) charset 255 not_null no_default_value from django.auth_permission
+  = id | name | content_type_id | codename
+  rows 0
+>>> df58a1df s14 SELECT `django_content_type`.`id`, `django_content_type`.`app_label`, `django_content_type`.`model` 
+# id long(11) charset 63 not_null pri_key auto_increment part_key from django.django_content_type
+# app_label var_string(400) charset 255 not_null multiple_key no_default_value part_key from django.django_content_type
+# model var_string(400) charset 255 not_null no_default_value part_key from django.django_content_type
+  = id | app_label | model
+  4 | auth | user
+  rows 1
+>>> 3cd12f62 s14 SELECT `auth_group`.`id`, `auth_group`.`name` FROM `auth_group` ORDER BY `auth_group`.`name` ASC
+# id long(11) charset 63 not_null pri_key auto_increment part_key from django.auth_group
+# name var_string(600) charset 255 not_null unique_key no_default_value part_key from django.auth_group
+  = id | name
+  rows 0
+>>> 393a0f2b s14 SELECT `auth_permission`.`id`, `auth_permission`.`name`, `auth_permission`.`content_type_id`, `auth_
+# id long(11) charset 63 not_null from django.auth_permission
+# name var_string(1020) charset 255 not_null no_default_value from django.auth_permission
+# content_type_id long(11) charset 63 not_null no_default_value from django.auth_permission
+# codename var_string(400) charset 255 not_null no_default_value from django.auth_permission
+# id long(11) charset 63 not_null from django.django_content_type
+# app_label var_string(400) charset 255 not_null no_default_value from django.django_content_type
+# model var_string(400) charset 255 not_null no_default_value from django.django_content_type
+  = id | name | content_type_id | codename | id | app_label | model
+  1 | Can add log entry | 1 | add_logentry | 1 | admin | logentry
+  2 | Can change log entry | 1 | change_logentry | 1 | admin | logentry
+  3 | Can delete log entry | 1 | delete_logentry | 1 | admin | logentry
+  4 | Can view log entry | 1 | view_logentry | 1 | admin | logentry
+  9 | Can add group | 2 | add_group | 2 | auth | group
+  10 | Can change group | 2 | change_group | 2 | auth | group
+  11 | Can delete group | 2 | delete_group | 2 | auth | group
+  12 | Can view group | 2 | view_group | 2 | auth | group
+  5 | Can add permission | 3 | add_permission | 3 | auth | permission
+  6 | Can change permission | 3 | change_permission | 3 | auth | permission
+  7 | Can delete permission | 3 | delete_permission | 3 | auth | permission
+  8 | Can view permission | 3 | view_permission | 3 | auth | permission
+  13 | Can add user | 4 | add_user | 4 | auth | user
+  14 | Can change user | 4 | change_user | 4 | auth | user
+  15 | Can delete user | 4 | delete_user | 4 | auth | user
+  16 | Can view user | 4 | view_user | 4 | auth | user
+  17 | Can add content type | 5 | add_contenttype | 5 | contenttypes | contenttype
+  18 | Can change content type | 5 | change_contenttype | 5 | contenttypes | contenttype
+  19 | Can delete content type | 5 | delete_contenttype | 5 | contenttypes | contenttype
+  20 | Can view content type | 5 | view_contenttype | 5 | contenttypes | contenttype
+  21 | Can add session | 6 | add_session | 6 | sessions | session
+  22 | Can change session | 6 | change_session | 6 | sessions | session
+  23 | Can delete session | 6 | delete_session | 6 | sessions | session
+  24 | Can view session | 6 | view_session | 6 | sessions | session
+  29 | Can add cat | 7 | add_cat | 7 | shopapp | cat
+  30 | Can change cat | 7 | change_cat | 7 | shopapp | cat
+  31 | Can delete cat | 7 | delete_cat | 7 | shopapp | cat
+  32 | Can view cat | 7 | view_cat | 7 | shopapp | cat
+  33 | Can add item | 8 | add_item | 8 | shopapp | item
+  34 | Can change item | 8 | change_item | 8 | shopapp | item
+  35 | Can delete item | 8 | delete_item | 8 | shopapp | item
+  36 | Can view item | 8 | view_item | 8 | shopapp | item
+  25 | Can add tag | 9 | add_tag | 9 | shopapp | tag
+  26 | Can change tag | 9 | change_tag | 9 | shopapp | tag
+  27 | Can delete tag | 9 | delete_tag | 9 | shopapp | tag
+  28 | Can view tag | 9 | view_tag | 9 | shopapp | tag
+  rows 36
+>>> c202bf9f s14 SELECT COUNT(*) AS `__count` FROM `auth_user` WHERE (`auth_user`.`is_staff` = 1 AND (`auth_user`.`us
+# __count longlong(21) charset 63 not_null binary
+  = __count
+  1
+  rows 1
+>>> 0c89285b s14 SELECT `auth_user`.`id`, `auth_user`.`password`, `auth_user`.`last_login`, `auth_user`.`is_superuser
+# id long(11) charset 63 not_null pri_key auto_increment part_key from django.auth_user
+# password var_string(512) charset 255 not_null no_default_value from django.auth_user
+# last_login datetime(26,6) charset 63 binary from django.auth_user
+# is_superuser tiny(1) charset 63 not_null no_default_value from django.auth_user
+# username var_string(600) charset 255 not_null unique_key no_default_value part_key from django.auth_user
+# first_name var_string(600) charset 255 not_null no_default_value from django.auth_user
+# last_name var_string(600) charset 255 not_null no_default_value from django.auth_user
+# email var_string(1016) charset 255 not_null no_default_value from django.auth_user
+# is_staff tiny(1) charset 63 not_null no_default_value from django.auth_user
+# is_active tiny(1) charset 63 not_null no_default_value from django.auth_user
+# date_joined datetime(26,6) charset 63 not_null binary no_default_value from django.auth_user
+  = id | password | last_login | is_superuser | username | first_name | last_name | email | is_staff | is_active | date_joined
+  1 | pbkdf2_sha256$1500000$uVUkQbYwxkG5OGmpNO5l9m$LwEiKIDtmtoXvtzf0K0xgTwc64bbzUrc3PzRM33QzPQ= | 2026-12-26 08:43:38.926122 | 1 | root |  |  | r@x.io | 1 | 1 | 2026-12-26 08:43:35.677972
+  rows 1
+>>> 0d2e4893 s14 
+  left
+>>> 5052dccf s15 USE `django`
+  ok 0
+>>> 0057dec5 s15 SET NAMES utf8mb4
+  ok 0
+>>> 3c94929e s15 SET AUTOCOMMIT = 0
+  ok 0
+>>> 1adcde09 s15 SET AUTOCOMMIT = 1
+  ok 0
+>>> 108c30f3 s15 SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED
+  ok 0
+>>> e8a44ee0 s15 
+  left
+>>> bbe0a25c s16 USE `django`
+  ok 0
+>>> 03bf7e20 s16 SET NAMES utf8mb4
+  ok 0
+>>> bd5ebd35 s16 SET AUTOCOMMIT = 0
+  ok 0
+>>> 5e77d78a s16 SET AUTOCOMMIT = 1
+  ok 0
+>>> 088afda0 s16 SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED
+  ok 0
+>>> bc5ebba2 s16 SET AUTOCOMMIT = 0
+  ok 0
+>>> 397f33da s16 DELETE FROM `django_session` WHERE `django_session`.`expire_date` < '2026-12-26 08:43:59.358778'
+  ok 0
+>>> 8fa18165 s16 COMMIT
+  ok 0
+>>> 5f77d91d s16 SET AUTOCOMMIT = 1
+  ok 0
+>>> cef04191 s16 
+  left
+>>> f5088505 s17 USE `django`
+  ok 0
+>>> 610d3b67 s17 SET NAMES utf8mb4
+  ok 0
+>>> 4a78c7e0 s17 SET AUTOCOMMIT = 0
+  ok 0
+>>> c8c07c2b s17 SET AUTOCOMMIT = 1
+  ok 0
+>>> 64687e85 s17 SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED
+  ok 0
+>>> b5198d4e s17 
+  left
+>>> 8a32bc02 s18 USE `django`
+  ok 0
+>>> 95b6bfe2 s18 SET NAMES utf8mb4
+  ok 0
+>>> acb6dd37 s18 SET AUTOCOMMIT = 0
+  ok 0
+>>> 2d31f46c s18 SET AUTOCOMMIT = 1
+  ok 0
+>>> 4d59a292 s18 SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED
+  ok 0
+>>> 75367bdf s18 
+  left
+>>> 8112b223 s19 USE `django`
+  ok 0
+>>> 64e3cb01 s19 SET NAMES utf8mb4
+  ok 0
+>>> 21ee6772 s19 SET AUTOCOMMIT = 0
+  ok 0
+>>> 2036e53d s19 SET AUTOCOMMIT = 1
+  ok 0
+>>> b52a66cf s19 SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED
+  ok 0
+>>> 873dd56c s19 
+  left
+>>> f360eb33 s20 USE `django`
+  ok 0
+>>> e78c0211 s20 SET NAMES utf8mb4
+  ok 0
+>>> 94a5faa2 s20 SET AUTOCOMMIT = 0
+  ok 0
+>>> 138d12ad s20 SET AUTOCOMMIT = 1
+  ok 0
+>>> b721257f s20 SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED
+  ok 0
+>>> 95a5fc35 s20 SET AUTOCOMMIT = 0
+  ok 0
+>>> 88f383b0 s20 SET FOREIGN_KEY_CHECKS = 0
+  ok 0
+>>> 8117fb39 s20 TRUNCATE `shopapp_tag`
+  ok 0
+>>> ff595fe0 s20 TRUNCATE `auth_group_permissions`
+  ok 0
+>>> fba01305 s20 TRUNCATE `auth_permission`
+  ok 0
+>>> d253a717 s20 TRUNCATE `django_session`
+  ok 0
+>>> 868a9475 s20 TRUNCATE `shopapp_cat`
+  ok 0
+>>> cbe882c9 s20 TRUNCATE `auth_user`
+  ok 0
+>>> 00f4b872 s20 TRUNCATE `shopapp_item_tags`
+  ok 0
+>>> 60283109 s20 TRUNCATE `auth_group`
+  ok 0
+>>> 65ff9515 s20 TRUNCATE `django_admin_log`
+  ok 0
+>>> b217977a s20 TRUNCATE `shopapp_item`
+  ok 0
+>>> 6180c564 s20 TRUNCATE `auth_user_user_permissions`
+  ok 0
+>>> 0cd1102c s20 TRUNCATE `auth_user_groups`
+  ok 0
+>>> fc6fe2db s20 TRUNCATE `django_content_type`
+  ok 0
+>>> 07da9bbb s20 SET FOREIGN_KEY_CHECKS = 1
+  ok 0
+>>> 3740a0e6 s20 COMMIT
+  ok 0
+>>> 128d111a s20 SET AUTOCOMMIT = 1
+  ok 0
+>>> c8dea718 s20 INSERT INTO `django_content_type` (`app_label`, `model`) VALUES ('admin', 'logentry')
+  ok 1 id 1
+>>> fab019ca s20 INSERT INTO `auth_permission` (`name`, `content_type_id`, `codename`) VALUES ('Can add log entry', 1
+  ok 4 id 1 Records: 4  Duplicates: 0  Warnings: 0
+>>> bc812a2c s20 INSERT INTO `django_content_type` (`app_label`, `model`) VALUES ('auth', 'group'), ('auth', 'permiss
+  ok 3 id 2 Records: 3  Duplicates: 0  Warnings: 0
+>>> 25f49af4 s20 INSERT INTO `auth_permission` (`name`, `content_type_id`, `codename`) VALUES ('Can add permission', 
+  ok 12 id 5 Records: 12  Duplicates: 0  Warnings: 0
+>>> 4fce2896 s20 INSERT INTO `django_content_type` (`app_label`, `model`) VALUES ('contenttypes', 'contenttype')
+  ok 1 id 5
+>>> 8b6fbc4a s20 INSERT INTO `auth_permission` (`name`, `content_type_id`, `codename`) VALUES ('Can add content type'
+  ok 4 id 17 Records: 4  Duplicates: 0  Warnings: 0
+>>> 3deb215e s20 INSERT INTO `django_content_type` (`app_label`, `model`) VALUES ('sessions', 'session')
+  ok 1 id 6
+>>> dc04f7d0 s20 INSERT INTO `auth_permission` (`name`, `content_type_id`, `codename`) VALUES ('Can add session', 6, 
+  ok 4 id 21 Records: 4  Duplicates: 0  Warnings: 0
+>>> 6391f181 s20 INSERT INTO `django_content_type` (`app_label`, `model`) VALUES ('shopapp', 'cat'), ('shopapp', 'ite
+  ok 3 id 7 Records: 3  Duplicates: 0  Warnings: 0
+>>> 815a93c0 s20 INSERT INTO `auth_permission` (`name`, `content_type_id`, `codename`) VALUES ('Can add cat', 7, 'add
+  ok 12 id 25 Records: 12  Duplicates: 0  Warnings: 0
+>>> 2964041c s20 
+  left
+>>> 781916d2 s21 USE `django`
+  ok 0
+>>> fbf09cb2 s21 SET NAMES utf8mb4
+  ok 0
+>>> 464d9367 s21 SET AUTOCOMMIT = 0
+  ok 0
+>>> 476744dc s21 SET AUTOCOMMIT = 1
+  ok 0
+>>> 06e67082 s21 SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED
+  ok 0
+>>> 0f8f00cf s21 
+  left
+>>> 7c186189 s22 USE `django`
+  ok 0
+>>> 17aa74f3 s22 SET NAMES utf8mb4
+  ok 0
+>>> 2821a494 s22 SET AUTOCOMMIT = 0
+  ok 0
+>>> 87088a3f s22 SET AUTOCOMMIT = 1
+  ok 0
+>>> b1f41f91 s22 SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED
+  ok 0
+>>> 242b1d06 s22 ALTER TABLE `shopapp_item` RENAME INDEX `price_q` TO `price_n`
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 452717cf s22 ALTER TABLE `shopapp_tag` ADD COLUMN `z` integer NULL
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 4e98a658 s22 ALTER TABLE `shopapp_tag` DROP COLUMN `z`
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 50c949bb s22 ALTER TABLE `shopapp_tag` MODIFY `t` varchar(20) NOT NULL
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> f37010d1 s22 CREATE INDEX `shopapp_tag_t_6d2f9cbf` ON `shopapp_tag` (`t`)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 275ec263 s22 ALTER TABLE `shopapp_item` MODIFY `qty` integer UNSIGNED NOT NULL
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> a6b6ba9f s22 ALTER TABLE `shopapp_item` ADD CONSTRAINT `shopapp_item_qty_107884ba_check` CHECK (`qty` >= 0)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 88a7fd5e s22 ALTER TABLE `shopapp_item` DROP CHECK `shopapp_item_qty_107884ba_check`
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 1cc1a5f3 s22 ALTER TABLE `shopapp_item` RENAME COLUMN `qty` TO `n`
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 6ad16f74 s22 ALTER TABLE `shopapp_item` ADD CONSTRAINT `shopapp_item_n_58d8e1f3_check` CHECK (`n` >= 0)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 0e3b21eb s22 ALTER TABLE `shopapp_item` ADD CONSTRAINT `n_pos` CHECK (`n` >= 0)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 2921a627 s22 SET AUTOCOMMIT = 0
+  ok 0
+>>> 5662a43b s22 DELETE FROM `django_migrations` WHERE (`django_migrations`.`app` = 'shopapp' AND `django_migrations`
+  ok 1
+>>> c509cdc0 s22 COMMIT
+  ok 0
+>>> 860888ac s22 SET AUTOCOMMIT = 1
+  ok 0
+>>> 76aaaf55 s22 DROP TABLE `shopapp_item_tags` CASCADE
+  ok 0
+>>> 812a13ab s22 DROP TABLE `shopapp_item` CASCADE
+  ok 0
+>>> 27f9e3fa s22 DROP TABLE `shopapp_cat` CASCADE
+  ok 0
+>>> f6c1ecf6 s22 DROP TABLE `shopapp_tag` CASCADE
+  ok 0
+>>> 6c3c65f3 s22 DELETE FROM `django_migrations` WHERE (`django_migrations`.`app` = 'shopapp' AND `django_migrations`
+  ok 1
+>>> c609cf53 s22 COMMIT
+  ok 0
+>>> 648988aa s22 
+  left
