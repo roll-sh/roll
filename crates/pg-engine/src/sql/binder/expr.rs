@@ -323,8 +323,15 @@ impl Binder<'_, '_> {
                     .map(|a| self.bind_expr(a))
                     .collect::<Result<Vec<_>>>()?;
                 let (args, ty) = self.unify(args, name).map_err(|e| self.unmatched_at(e, &m.args))?;
-                let op = func::family_op(if greatest { ">" } else { "<" }, &ty)?;
-                let def = self.collated(op.def, &args.iter().collect::<Vec<_>>());
+                // (By the type's default btree class: a made one's function.)
+                let class = self.cat.type_made_order(&ty).filter(|_| !self.deparse).and_then(crate::catalog::partition::comparator);
+                let def = match class {
+                    Some(c) => Arc::new(FuncDef { coll: Some(c), ..(*super::sort_lt(&ty)?).clone() }),
+                    None => {
+                        let op = func::family_op(if greatest { ">" } else { "<" }, &ty)?;
+                        self.collated(op.def, &args.iter().collect::<Vec<_>>())
+                    }
+                };
                 Ok(Expr::MinMax(args, greatest, ty, def))
             }
             NodeEnum::SqlvalueFunction(f) => self.bind_sql_value_function(f),
@@ -3244,7 +3251,7 @@ impl Binder<'_, '_> {
         if self.deparse || ty.collatable() {
             return None;
         }
-        crate::types::collation::for_type(&self.cat, &ty)
+        crate::types::collation::for_operator(&self.cat, &ty)
     }
 
     /// Capture field collations and declared domains before this query level
@@ -3285,7 +3292,12 @@ impl Binder<'_, '_> {
         {
             return def;
         }
-        match args.iter().find_map(|a| self.record_coll(a)) {
+        // (By an array's elements' where there is one: what is looked for among them, a composite, may have a class of its own.
+        // Not for an operator over the elements themselves, `= ANY`: by its left operand's type.)
+        let of_arrays = def.args.is_empty() || def.args.iter().any(|t| matches!(t, DataType::AnyArray | DataType::AnyCompatibleArray | DataType::Array(_)));
+        let (arrays, others): (Vec<&Expr>, Vec<&Expr>) = args.iter().partition(|a| matches!(a.ty(), DataType::Array(_)));
+        let (first, then) = if of_arrays { (arrays, others) } else { (others, Vec::new()) };
+        match first.into_iter().chain(then).find_map(|a| self.record_coll(a)) {
             Some(c) => Arc::new(FuncDef {
                 coll: Some(c),
                 ..(*def).clone()
@@ -3437,7 +3449,8 @@ impl Binder<'_, '_> {
                         return Ok(c);
                     }
                     let probe = |t: DataType| Expr::Const(Value::Null, t);
-                    let res = b.builtin_op(None, op, &probe(x.ty()), &probe(y.ty()), loc)?;
+                    // (A made operator's, over constants, stays folded: it has been found.)
+                    let Ok(res) = b.builtin_op(None, op, &probe(x.ty()), &probe(y.ty()), loc) else { return Ok(c) };
                     let x = b.coerce_implicit(x, &res.arg_types[0])?;
                     let y = b.coerce_implicit(y, &res.arg_types[1])?;
                     let def = b.collated(res.def, &[&x, &y]);
@@ -7165,10 +7178,10 @@ impl Binder<'_, '_> {
             for (a, n) in a2.iter().zip(&f.args) {
                 self.check_key_collation(a, n, &[])?;
                 let ty = a.ty();
-                super::select::require_equality(&ty, super::ast::location(n)).map_err(|e| self.type_error(e, a))?;
+                super::select::require_equality(&self.cat, &ty, super::ast::location(n)).map_err(|e| self.type_error(e, a))?;
                 // (transformDistinctClause for an aggregate: its input is sorted. An anonymous
                 // record has record_ops, whatever its fields: they are compared as it runs.)
-                if unorderable(&ty) && !matches!(&ty, DataType::Row(r) if r.oid == 0) {
+                if unorderable(&self.cat, &ty) && !matches!(&ty, DataType::Row(r) if r.oid == 0) {
                     return Err(with_pos(
                         Error::new(
                             code::UNDEFINED_FUNCTION,
@@ -7828,17 +7841,27 @@ impl Binder<'_, '_> {
         }
         // Ranges order by their bounds under the subtype collation, composites (and arrays
         // and ranges of them) by their fields under theirs, enums by their labels' places.
+        // (USING < is that operator, whatever the type's default class is.)
+        let own = match dir {
+            pb::SortByDir::SortbyUsing => crate::types::collation::for_operator,
+            _ => crate::types::collation::for_sort,
+        };
         if using.is_none()
             && !ty.collatable()
-            && let Some(coll) = self.record_coll(&expr)
+            && !self.deparse
+            && let Some(coll) = own(&self.cat, &ty)
         {
-            let lt = func::family_op("<", &ty)?.def;
+            let lt = super::sort_lt(&ty)?;
             using = Some(Arc::new(FuncDef {
                 coll: Some(coll),
                 ..(*lt).clone()
             }));
         }
-        if unorderable(&ty) {
+        // (Beside a made default class the values' own order is one that has to be said.)
+        if using.is_none() && matches!(dir, pb::SortByDir::SortbyUsing) && !ty.collatable() && !self.deparse && self.cat.sorts_by_class(&ty) {
+            using = Some(super::sort_lt(&ty)?);
+        }
+        if unorderable(&self.cat, &ty) {
             return Err(with_pos(
                 Error::new(
                     code::UNDEFINED_FUNCTION,
@@ -7899,6 +7922,15 @@ impl Binder<'_, '_> {
                 Error::new(
                     code::FEATURE_NOT_SUPPORTED,
                     "DISTINCT is not implemented for window functions",
+                ),
+                loc,
+            ));
+        }
+        if !f.agg_within_group && !f.agg_order.is_empty() {
+            return Err(with_pos(
+                Error::new(
+                    code::FEATURE_NOT_SUPPORTED,
+                    "aggregate ORDER BY is not implemented for window functions",
                 ),
                 loc,
             ));
@@ -8166,13 +8198,13 @@ impl Binder<'_, '_> {
             .iter()
             .map(|p| {
                 let e = self.bind_expr(p)?;
-                super::select::require_equality(&e.ty(), super::ast::location(p)).map_err(|x| self.type_error(x, &e))?;
+                super::select::require_equality(&self.cat, &e.ty(), super::ast::location(p)).map_err(|x| self.type_error(x, &e))?;
                 self.check_key_collation(&e, p, &[])?;
                 Ok(e)
             })
             .collect::<Result<Vec<_>>>()?;
         // (The planner's make_pathkeys_for_window: the partitions are found by sorting.)
-        if partition.iter().any(|e| unorderable(&e.ty())) {
+        if partition.iter().any(|e| unorderable(&self.cat, &e.ty())) {
             return Err(Error::new(code::FEATURE_NOT_SUPPORTED, "could not implement window PARTITION BY")
                 .detail("Window partitioning columns must be of sortable datatypes."));
         }
@@ -11862,8 +11894,9 @@ struct WindowClauses {
 
 /// A type without a default btree ordering (ORDER BY, a DISTINCT aggregate's input):
 /// get_sort_group_operators finds no `<` for it.
-fn unorderable(ty: &DataType) -> bool {
+fn unorderable(cat: &crate::catalog::Catalog, ty: &DataType) -> bool {
     match ty {
+        _ if cat.type_made_order(ty).is_some() => false,
         DataType::Json
         | DataType::Xml
         | DataType::Gtsvector
@@ -11872,9 +11905,9 @@ fn unorderable(ty: &DataType) -> bool {
         | DataType::Xid
         | DataType::Cid
         | DataType::Aclitem => true,
-        DataType::Array(e) => unorderable(e),
+        DataType::Array(e) => unorderable(cat, e),
         // (A composite type orders by its columns: each must have an ordering.)
-        DataType::Row(rt) => rt.fields.iter().any(|(_, t)| unorderable(t)),
+        DataType::Row(rt) => rt.fields.iter().any(|(_, t)| unorderable(cat, t)),
         _ => ty.category() == crate::types::Category::Geometric,
     }
 }

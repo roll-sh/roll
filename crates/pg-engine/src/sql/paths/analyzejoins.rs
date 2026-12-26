@@ -27,13 +27,14 @@ fn bare(e: &Expr) -> &Expr {
     }
 }
 
-/// Comparison types of a set operation or DISTINCT. The binder has coerced
-/// the arms to common SQL types. Follow the first through nested operations
-/// so an unhashable column (notably record) doesn't become Unknown. Individual
+/// Comparison types of a set operation or DISTINCT: a set operation's own
+/// (`SetTree::types`). The binder has coerced the arms to common SQL types.
+/// Else follow the first through nested operations so an unhashable column (notably record) doesn't become Unknown. Individual
 /// record field types still belong to each constructor.
 pub(crate) fn row_types(mut p: &Plan) -> Vec<DataType> {
     loop {
         p = match p {
+            Plan::SetOp { tree: Some(t), .. } | Plan::Append { tree: Some(t), inh: None, .. } if t.types.len() == plan_width(p) => return t.types.clone(),
             Plan::SetOp { left, .. } => left,
             Plan::Append { inputs, .. } if !inputs.is_empty() => &inputs[0],
             Plan::Filter { input, .. } | Plan::Sort { input, .. } | Plan::Limit { input, .. }

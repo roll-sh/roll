@@ -275,6 +275,37 @@ impl Collation {
         }))
     }
 
+    /// The comparison function `f` of a type's made default btree class (`partition::comparator`), as values are told
+    /// apart by: equal ones needn't be the same bytes.
+    pub fn of_class(f: u32) -> Option<Arc<Collation>> {
+        let c = crate::catalog::partition::comparator(f)?;
+        Some(Arc::new(Collation { oid: f.wrapping_mul(0x9E37_79B1) | 0x8000_0000, deterministic: false, ..(*c).clone() }))
+    }
+
+    /// Of an array whose elements a function compares (`of_class`).
+    fn of_elements(self: Arc<Collation>) -> Arc<Collation> {
+        Arc::new(Collation {
+            oid: self.oid.wrapping_mul(0x0100_0193) | 0x8000_0000,
+            name: "elements".into(),
+            provider: 'a',
+            fields: Some(vec![Some(self.clone())].into()),
+            ..(*self).clone()
+        })
+    }
+
+    /// What an array's elements compare under.
+    pub fn element(&self) -> &Collation {
+        match (&self.fields, self.provider) {
+            (Some(f), 'a') => f.first().and_then(Option::as_deref).unwrap_or(self),
+            _ => self,
+        }
+    }
+
+    /// Whether a made function compares these values or some inside them: nothing else says which are equal.
+    pub fn by_function(&self) -> bool {
+        crate::catalog::partition::comparator_fn(self).is_some() || self.fields.iter().flat_map(|f| f.iter()).flatten().any(|c| c.by_function())
+    }
+
     /// This one, for a hash partition key whose rows went by the hash before (`legacy_hash`).
     pub fn hashed_as_before(&self) -> Collation {
         Collation { legacy_hash: true, ..self.clone() }
@@ -766,6 +797,7 @@ pub fn cmp_values(c: &Collation, a: &Value, b: &Value) -> Ordering {
             x.len().cmp(&y.len())
         }
         (Value::Array(x), Value::Array(y)) => {
+            let c = c.element();
             for (p, q) in x.items.iter().zip(y.items.iter()) {
                 let o = match (p.is_null(), q.is_null()) {
                     (true, true) => Ordering::Equal,
@@ -794,7 +826,25 @@ pub fn for_type(cat: &crate::catalog::Catalog, ty: &crate::types::DataType) -> O
     if !ty.own_order() {
         return None;
     }
-    for_type_at(cat, ty, 0)
+    for_type_at(cat, ty, 0, false)
+}
+
+/// `for_type` as the operators over whole values compare (record_cmp, array_cmp): what is inside a composite or an
+/// array goes by its type's default class, a made one too. An index's keys don't (`for_type`).
+pub fn for_operator(cat: &crate::catalog::Catalog, ty: &crate::types::DataType) -> Option<Arc<Collation>> {
+    match cat.sorts_by_class(ty) {
+        true => for_inside(cat, ty, 0, true),
+        false => for_type(cat, ty),
+    }
+}
+
+/// How values of `ty` are sorted and told apart (ORDER BY, GROUP BY, DISTINCT, UNION, a window's PARTITION BY): by the
+/// type's default btree class, a made one's function (`Catalog::type_made_order`); else as `for_operator`.
+pub fn for_sort(cat: &crate::catalog::Catalog, ty: &crate::types::DataType) -> Option<Arc<Collation>> {
+    match cat.sorts_by_class(ty) {
+        true => for_type_at(cat, ty, 0, true),
+        false => for_type(cat, ty),
+    }
 }
 
 /// Whether `ty` is citext, or an array of it.
@@ -826,7 +876,16 @@ pub fn for_strings(c: Arc<Collation>, ty: &crate::types::DataType) -> Option<Arc
     (!c.bytewise() || !c.deterministic).then_some(c)
 }
 
-fn for_type_at(cat: &crate::catalog::Catalog, ty: &crate::types::DataType, depth: usize) -> Option<Arc<Collation>> {
+/// `made`: by made default classes too.
+fn for_type_at(cat: &crate::catalog::Catalog, ty: &crate::types::DataType, depth: usize, made: bool) -> Option<Arc<Collation>> {
+    if made && let Some(f) = cat.type_made_order(ty) {
+        return Collation::of_class(f);
+    }
+    for_inside(cat, ty, depth, made)
+}
+
+/// `for_type_at`, but for a made class of the type itself.
+fn for_inside(cat: &crate::catalog::Catalog, ty: &crate::types::DataType, depth: usize, made: bool) -> Option<Arc<Collation>> {
     use crate::types::DataType as T;
     if depth > 32 {
         return None;
@@ -843,16 +902,19 @@ fn for_type_at(cat: &crate::catalog::Catalog, ty: &crate::types::DataType, depth
                         let c = by_name(cat, field_collation(cat, rt, i).as_deref().unwrap_or("default"))?;
                         for_strings(c, fty)
                     } else {
-                        for_type_at(cat, fty, depth + 1)
+                        for_type_at(cat, fty, depth + 1, made)
                     }
                 })
                 .collect();
             Collation::record(fields)
         }
         T::Array(e) if e.collatable() => for_strings(default_for(cat), ty),
-        T::Array(e) => for_type_at(cat, e, depth + 1),
+        T::Array(e) => {
+            let c = for_type_at(cat, e, depth + 1, made)?;
+            Some(if crate::catalog::partition::comparator_fn(&c).is_some() { c.of_elements() } else { c })
+        }
         T::Range(r) | T::Multirange(r) if r.subtype.collatable() => r.coll_in(cat),
-        T::Range(r) | T::Multirange(r) => for_type_at(cat, &r.subtype, depth + 1),
+        T::Range(r) | T::Multirange(r) => for_type_at(cat, &r.subtype, depth + 1, false),
         _ => None,
     }
 }
@@ -887,6 +949,9 @@ pub fn field_collation(cat: &crate::catalog::Catalog, rt: &crate::types::RowType
 
 /// Equality of two values under a collation.
 pub fn eq_values(c: &Collation, a: &Value, b: &Value) -> bool {
+    if let Some(o) = crate::catalog::partition::comparator_cmp(c, a, b) {
+        return o == Ordering::Equal;
+    }
     match (a, b) {
         (Value::Text(x), Value::Text(y)) => c.eq(x, y),
         // (record_eq: NULL fields equal each other.)
@@ -909,7 +974,7 @@ pub fn eq_values(c: &Collation, a: &Value, b: &Value) -> bool {
                 && x.dims == y.dims
                 && x.items.iter().zip(y.items.iter()).all(|(p, q)| match (p.is_null(), q.is_null()) {
                     (true, true) => true,
-                    (false, false) => eq_values(c, p, q),
+                    (false, false) => eq_values(c.element(), p, q),
                     _ => false,
                 })
         }
@@ -1129,17 +1194,34 @@ pub fn no_such_collation(names: &[String]) -> Error {
     )
 }
 
-/// What finds column `c`'s values equal when they can be so and differ in bytes: its
-/// nondeterministic collation, or its type's own comparison (bpchar inside another type).
-pub fn equality(cat: &crate::catalog::Catalog, c: &crate::catalog::Column) -> Option<Arc<Collation>> {
-    if !c.ty.own_order() {
-        return by_name(cat, c.collation.as_deref()?).filter(|k| !k.deterministic);
+/// Per column of `cols`, the key of `t` that a foreign key on index `ix` (`depend::fk_index`) references, what finds its values equal where those can be so and
+/// differ in bytes: the function of a made operator class of the key's index, a nondeterministic collation, or the type's
+/// own comparison (bpchar inside another type, a made default class of a field's or an element's type). None: all go by bytes.
+pub fn key_equality(cat: &crate::catalog::Catalog, t: &crate::catalog::Table, cols: &[usize], ix: impl FnOnce() -> Option<u32>) -> Option<Vec<Option<Arc<Collation>>>> {
+    let own = |c: &usize| t.columns.get(*c).is_some_and(|c| c.ty.own_order());
+    if cat.opclasses.is_empty() && cat.collations.values().all(|d| d.deterministic) && !cols.iter().any(own) {
+        return None;
     }
-    let k = match c.ty.collatable() {
-        true => for_strings(by_name(cat, c.collation.as_deref().unwrap_or("default"))?, &c.ty),
-        false => for_type(cat, &c.ty),
+    // (An index by a class of PostgreSQL's, also one made before its type had a default class, goes by that one's `=`.)
+    let ix = match cat.opclasses.is_empty() {
+        true => None,
+        false => ix().and_then(|ix| cat.indexes.get(&ix)),
     };
-    k.filter(|k| !k.deterministic)
+    let equality = |i: usize| {
+        let c = t.columns.get(i)?;
+        let of = |k: &&crate::catalog::IndexColumn| matches!(k.key, crate::catalog::IndexKey::Column(x) if x == i);
+        if let Some(f) = ix.and_then(|ix| ix.columns.iter().find(of)).and_then(|k| cat.index_made_order(k, &c.ty)) {
+            return Collation::of_class(f);
+        }
+        let k = match c.ty.collatable() {
+            true if !c.ty.own_order() => by_name(cat, c.collation.as_deref()?),
+            true => for_strings(by_name(cat, c.collation.as_deref().unwrap_or("default"))?, &c.ty),
+            false => for_operator(cat, &c.ty),
+        };
+        k.filter(|k| !k.deterministic)
+    };
+    let v: Vec<_> = cols.iter().map(|c| equality(*c)).collect();
+    v.iter().any(Option::is_some).then_some(v)
 }
 
 /// Whether index key format 5 changed how a key of type `ty` is encoded: jsonb, an enum, an

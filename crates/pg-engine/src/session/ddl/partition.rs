@@ -2432,7 +2432,7 @@ impl Ddl<'_, '_> {
                 if part.partkey.is_none() {
                     let rt = ref_rel(self, part)?;
                     let c = &part.constraints[i];
-                    self.validate_fk(part, &rt, &cols, ref_columns, &c.name, *match_full, c.is_period())?;
+                    self.validate_fk(part, &rt, &cols, ref_columns, &c.name, *match_full, c.is_period(), crate::catalog::depend::fk_index(&self.cat, c))?;
                 }
                 part.constraints[i].validated = true;
             }
@@ -2486,7 +2486,7 @@ impl Ddl<'_, '_> {
                 if con.validated && !part.constraints[i].validated && part.partkey.is_none() {
                     let rt = ref_rel(self, part)?;
                     let c = &part.constraints[i];
-                    self.validate_fk(part, &rt, &cols, ref_columns, &c.name, *match_full, c.is_period())?;
+                    self.validate_fk(part, &rt, &cols, ref_columns, &c.name, *match_full, c.is_period(), crate::catalog::depend::fk_index(&self.cat, c))?;
                 }
                 // RemoveInheritedConstraint: what it derived for a partitioned referenced
                 // table's partitions goes (the parent's key has its own).
@@ -2560,7 +2560,7 @@ impl Ddl<'_, '_> {
                             .cloned()
                             .ok_or_else(|| crate::error::internal("referenced table"))?
                     };
-                    self.validate_fk(part, &rt, &cols, ref_columns, &c.name, *match_full, c.is_period())?;
+                    self.validate_fk(part, &rt, &cols, ref_columns, &c.name, *match_full, c.is_period(), crate::catalog::depend::fk_index(&self.cat, &c))?;
                 }
                 part.constraints.push(c.clone());
                 c

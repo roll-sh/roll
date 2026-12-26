@@ -336,6 +336,10 @@ pub enum ConstraintKind {
         deferrable: bool,
         #[serde(default)]
         initially_deferred: bool,
+        /// The unique index it was made on, whose operator classes compare its keys (pg_constraint.conindid), by
+        /// `Index::first_oid`. 0: made by a build that didn't write it down (`depend::fk_index`).
+        #[serde(default, skip_serializing_if = "compact::zero")]
+        index: u32,
     },
     NotNull {
         column: usize,
@@ -556,6 +560,16 @@ pub struct Index {
     /// plans without the index (get_relation_info).
     #[serde(default, skip_serializing_if = "compact::zero64")]
     pub check_xmin: u64,
+    /// The oid it was made under, where it has another since (REINDEX CONCURRENTLY, a column's new type; 0: `oid`): what a
+    /// foreign key on it knows it by (`first_oid`).
+    #[serde(default, skip_serializing_if = "compact::zero")]
+    pub first: u32,
+}
+
+impl Index {
+    pub fn first_oid(&self) -> u32 {
+        if self.first == 0 { self.oid } else { self.first }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

@@ -2547,6 +2547,7 @@ impl Ddl<'_, '_> {
                         not_ready: false,
                         dead: false,
                         check_xmin: 0,
+                        first: 0,
                     };
                     for c in &cols {
                         if self.cat.default_opclass(403, &t.columns[*c].ty) == 0 {
@@ -2913,6 +2914,7 @@ impl Ddl<'_, '_> {
             not_ready: false,
             dead: false,
             check_xmin: 0,
+            first: 0,
         };
         t.indexes.push(ix_oid);
         let con_oid = self.cat.alloc_con_oid(x.deferrable);
@@ -3319,7 +3321,9 @@ impl Ddl<'_, '_> {
             }
             matches.sort_by_key(|m| m.0);
         }
-        let Some(&(pk_index, _, pk_without_overlaps)) = matches.iter().find(|m| !m.1) else {
+        // (REFERENCES without columns: the primary key's, transformFkeyGetPrimaryKey.)
+        let named = |m: &&(u32, bool, bool)| !m.1 && (!f.ref_cols.is_empty() || parent.pkey_index.is_none_or(|p| p == m.0));
+        let Some(&(pk_index, _, pk_without_overlaps)) = matches.iter().find(named).or_else(|| matches.iter().find(|m| !m.1)) else {
             if !matches.is_empty() {
                 return Err(Error::new(
                     code::OBJECT_NOT_IN_PREREQUISITE_STATE,
@@ -3398,7 +3402,7 @@ impl Ddl<'_, '_> {
             }
         }
         if existing && !f.not_valid && f.enforced {
-            self.validate_fk(t, &parent, &f.cols, &ref_cols, &name, f.match_full, f.period)?;
+            self.validate_fk(t, &parent, &f.cols, &ref_cols, &name, f.match_full, f.period, pk_index.as_ref().map(|ix| ix.oid))?;
         }
         Ok(Constraint {
             deferrable: false,
@@ -3419,6 +3423,7 @@ impl Ddl<'_, '_> {
                 match_full: f.match_full,
                 deferrable: f.deferrable,
                 initially_deferred: f.initially_deferred,
+                index: pk_index.as_ref().map_or(0, |ix| ix.first_oid()),
             },
             validated: !f.not_valid && f.enforced,
             enforced: f.enforced,
@@ -3635,8 +3640,9 @@ impl Ddl<'_, '_> {
         name: &str,
         match_full: bool,
         period: bool,
+        index: Option<u32>,
     ) -> Result<()> {
-        self.validate_fk_locking(t, parent, cols, ref_cols, name, match_full, period, lockmode::SHARE_ROW_EXCLUSIVE)
+        self.validate_fk_locking(t, parent, cols, ref_cols, name, match_full, period, index, lockmode::SHARE_ROW_EXCLUSIVE)
     }
 
     /// `validate_fk`, locking the referenced table in `ref_mode` (VALIDATE CONSTRAINT:
@@ -3651,6 +3657,7 @@ impl Ddl<'_, '_> {
         name: &str,
         match_full: bool,
         period: bool,
+        index: Option<u32>,
         ref_mode: i32,
     ) -> Result<()> {
         if t.partkey.is_some() {
@@ -3670,7 +3677,7 @@ impl Ddl<'_, '_> {
                                 if *columns == lcols && *ref_table == parent.oid)
                     })
                     .map_or(name.to_string(), |c| c.name.clone());
-                self.validate_fk_locking(&leaf, parent, &lcols, ref_cols, &lname, match_full, period, ref_mode)?;
+                self.validate_fk_locking(&leaf, parent, &lcols, ref_cols, &lname, match_full, period, index, ref_mode)?;
             }
             return Ok(());
         }
@@ -3693,12 +3700,12 @@ impl Ddl<'_, '_> {
                 self.note_lock(p, ref_mode)?;
             }
         }
-        // Keys compare under the referenced columns' collations: a nondeterministic one by
+        // Keys compare by the referenced key's operator classes and its columns' collations: a nondeterministic one by
         // its sort keys.
-        let colls: Vec<_> = ref_cols
-            .iter()
-            .map(|c| crate::types::collation::equality(&self.cat, parent.columns.get(*c)?))
-            .collect();
+        let colls: Vec<_> = match crate::types::collation::key_equality(&self.cat, parent, ref_cols, || index) {
+            Some(colls) => colls.into_iter().map(crate::exec::agg::KeyNorm::of).collect(),
+            None => vec![None; ref_cols.len()],
+        };
         let key_of = |vals: &[Value]| -> Vec<u8> {
             let vals: Vec<Value> = vals
                 .iter()
@@ -3710,10 +3717,7 @@ impl Ddl<'_, '_> {
                         Value::Text(s) if matches!(parent.columns[*r].ty, DataType::Bpchar(_)) => Value::text(crate::types::text::bpchar_trim(s)),
                         v => v.clone(),
                     };
-                    match c {
-                        Some(c) => crate::types::collation::key_value(c, &v),
-                        None => v,
-                    }
+                    crate::exec::agg::group_key(&[v], std::slice::from_ref(c)).swap_remove(0)
                 })
                 .collect();
             key_bytes(&vals)
@@ -6298,6 +6302,7 @@ impl Ddl<'_, '_> {
                                 &cmd.name,
                                 match_full,
                                 t.constraints[i].is_period(),
+                                crate::catalog::depend::fk_index(&self.cat, &t.constraints[i]),
                                 lockmode::ROW_SHARE,
                             )?;
                         }
@@ -6591,6 +6596,7 @@ impl Ddl<'_, '_> {
                                         &c.name,
                                         *match_full,
                                         c.is_period(),
+                                        crate::catalog::depend::fk_index(&self.cat, &c),
                                     )?;
                                 }
                             }
@@ -7572,7 +7578,7 @@ impl Ddl<'_, '_> {
                 }
                 let there = if own { None } else { self.cat.tables.get(ref_table).cloned() };
                 let Some(parent) = (if own { Some(t) } else { there.as_deref() }) else { continue };
-                let ix = crate::catalog::depend::fk_index(&self.cat, *ref_table, ref_columns).and_then(|i| self.cat.index(i));
+                let ix = crate::catalog::depend::fk_index(&self.cat, c).and_then(|i| self.cat.index(i));
                 for (i, (a, r)) in columns.iter().zip(ref_columns).enumerate() {
                     self.fk_columns_fit(&c.name, t, *a, parent, *r, ix.map(|x| &**x), c.is_period() && i + 1 == columns.len())?;
                 }
@@ -7580,10 +7586,10 @@ impl Ddl<'_, '_> {
         }
         for (child, con) in self.cat.referencing_fks(t.oid) {
             if child.oid != t.oid
-                && let ConstraintKind::ForeignKey { columns, ref_table, ref_columns, .. } = &con.kind
+                && let ConstraintKind::ForeignKey { columns, ref_columns, .. } = &con.kind
                 && ref_columns.iter().any(|i| changed.contains(i))
             {
-                let ix = crate::catalog::depend::fk_index(&self.cat, *ref_table, ref_columns).and_then(|i| self.cat.index(i));
+                let ix = crate::catalog::depend::fk_index(&self.cat, &con).and_then(|i| self.cat.index(i));
                 for (i, (a, r)) in columns.iter().zip(ref_columns).enumerate() {
                     self.fk_columns_fit(&con.name, &child, *a, t, *r, ix.map(|x| &**x), con.is_period() && i + 1 == columns.len())?;
                 }
@@ -10311,6 +10317,7 @@ impl Ddl<'_, '_> {
         }
         self.cat.put_index(Index {
             oid: new,
+            first: old.first_oid(),
             ..(*old).clone()
         });
         self.cat.move_comments(ix, new);
@@ -12190,7 +12197,7 @@ impl Ddl<'_, '_> {
                 .get(ref_table)
                 .cloned()
                 .ok_or_else(|| crate::error::internal("parent"))?;
-            self.validate_fk(t, &parent, columns, ref_columns, name, *match_full, c.is_period())?;
+            self.validate_fk(t, &parent, columns, ref_columns, name, *match_full, c.is_period(), crate::catalog::depend::fk_index(&self.cat, c))?;
         }
         let set = |c: &mut Constraint| {
             if ac.alter_deferrability

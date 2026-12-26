@@ -1036,8 +1036,12 @@ fn merge_expr(e: &Expr) -> bool {
 }
 
 /// A made base type in a built-in btree family it has no default operator class of: the
-/// family's `<` sorts it, shown as `USING <` (the sort operator isn't the type's default).
+/// family's `<` sorts it, shown as `USING <` (the sort operator isn't the type's default). So is a composite with a made
+/// default class: its `=` merges in the values' own order.
 pub(super) fn made_type_order(cat: &crate::catalog::Catalog, t: &DataType) -> Option<Arc<FuncDef>> {
+    if !t.collatable() && cat.type_made_order(t).is_some() {
+        return crate::sql::binder::sort_lt(t).ok();
+    }
     let fam = crate::sql::binder::optimize::alias_family(t)?;
     if cat.opclasses.values().any(|c| c.default && c.method == 403 && c.intype == t.oid()) {
         return None;

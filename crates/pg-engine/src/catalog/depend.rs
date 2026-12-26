@@ -1832,7 +1832,7 @@ fn table_depends(ctx: &ExecCtx, cat: &Arc<Catalog>, t: &Arc<Table>, out: &mut Ou
                 for c in ref_columns {
                     out.add(me_con, (REL, *ref_table, *c as i32 + 1), 'n');
                 }
-                if let Some(ix) = fk_index(cat, *ref_table, ref_columns) {
+                if let Some(ix) = fk_index(cat, con) {
                     out.add(me_con, (REL, ix, 0), 'n');
                 }
                 if con.parent != 0 {
@@ -1848,38 +1848,43 @@ fn table_depends(ctx: &ExecCtx, cat: &Arc<Catalog>, t: &Arc<Table>, out: &mut Ou
     }
 }
 
-/// The unique index of `table` a foreign key over `columns` uses (pg_constraint.conindid).
-pub fn fk_index(cat: &Catalog, table: u32, columns: &[usize]) -> Option<u32> {
-    let p = cat.tables.get(&table)?;
-    let mut want = columns.to_vec();
+/// The unique index foreign key `con` was made on (pg_constraint.conindid).
+pub fn fk_index(cat: &Catalog, con: &super::Constraint) -> Option<u32> {
+    let ConstraintKind::ForeignKey { ref_table, ref_columns, index, .. } = &con.kind else { return None };
+    let p = cat.tables.get(ref_table)?;
+    let of = || p.pkey_index.iter().chain(&p.indexes).filter_map(|i| cat.indexes.get(i));
+    if *index != 0
+        // (REINDEX CONCURRENTLY has it twice for a while.)
+        && let Some(ix) = of().filter(|ix| ix.first_oid() == *index).max_by_key(|ix| (ix.valid && !ix.dead, ix.oid))
+    {
+        return Some(ix.oid);
+    }
+    let mut want = ref_columns.clone();
     want.sort_unstable();
     // The key columns in any order (transformFkeyCheckAttrs); not a deferrable constraint's.
-    p.pkey_index
-        .iter()
-        .chain(&p.indexes)
-        .filter_map(|i| cat.indexes.get(i))
-        .find(|ix| {
-            let mut cols: Vec<usize> = (ix.columns.iter())
-                .filter_map(|c| {
-                    if let IndexKey::Column(i) = c.key {
-                        Some(i)
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            cols.sort_unstable();
-            // (A foreign key using PERIOD references an exclusion constraint's index.)
-            let exclusion = (p.constraints.iter()).any(|c| {
-                c.kind.index() == Some(ix.oid) && matches!(c.kind, ConstraintKind::Exclusion { .. })
-            });
-            (ix.unique || ix.primary || exclusion)
-                && ix.predicate.is_none()
-                && cols.len() == ix.columns.len()
-                && cols == want
-                && !(p.constraints.iter()).any(|c| c.kind.index() == Some(ix.oid) && c.deferrable)
-        })
-        .map(|ix| ix.oid)
+    let fits = |ix: &&Arc<super::Index>| {
+        let mut cols: Vec<usize> = (ix.columns.iter())
+            .filter_map(|c| {
+                if let IndexKey::Column(i) = c.key {
+                    Some(i)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        cols.sort_unstable();
+        // (A foreign key using PERIOD references an exclusion constraint's index.)
+        let exclusion = (p.constraints.iter()).any(|c| {
+            c.kind.index() == Some(ix.oid) && matches!(c.kind, ConstraintKind::Exclusion { .. })
+        });
+        (ix.unique || ix.primary || exclusion)
+            && ix.predicate.is_none()
+            && cols.len() == ix.columns.len()
+            && cols == want
+            && !(p.constraints.iter()).any(|c| c.kind.index() == Some(ix.oid) && c.deferrable)
+    };
+    // (Not written down: one that was there before the key, the primary key's first.)
+    of().filter(fits).find(|ix| ix.first_oid() < con.oid).or_else(|| of().find(fits)).map(|ix| ix.oid)
 }
 
 fn function_depends(ctx: &ExecCtx, cat: &Arc<Catalog>, f: &Arc<super::Function>, out: &mut Out) {

@@ -1,0 +1,658 @@
+> create type sub as (a int, b text)
+-- CREATE TYPE
+
+> create function x_cmp(sub, sub) returns int language plpgsql immutable as $$ begin return btint4cmp($1.a % 10, $2.a % 10); end $$
+-- CREATE FUNCTION
+
+> create function lt(sub, sub) returns bool language sql immutable as $$ select ($1).a % 10 < ($2).a % 10 $$
+-- CREATE FUNCTION
+
+> create function eq(sub, sub) returns bool language sql immutable as $$ select ($1).a % 10 = ($2).a % 10 $$
+-- CREATE FUNCTION
+
+> create function gt(sub, sub) returns bool language sql immutable as $$ select ($1).a % 10 > ($2).a % 10 $$
+-- CREATE FUNCTION
+
+> create operator <# (leftarg=sub, rightarg=sub, function=lt)
+-- CREATE OPERATOR
+
+> create operator =# (leftarg=sub, rightarg=sub, function=eq, commutator = =#, merges)
+-- CREATE OPERATOR
+
+> create operator ># (leftarg=sub, rightarg=sub, function=gt)
+-- CREATE OPERATOR
+
+> create operator class xo default for type sub using btree as operator 1 <#, operator 3 =#, operator 5 >#, function 1 x_cmp(sub,sub)
+-- CREATE OPERATOR CLASS
+
+> create function jc(json, json) returns int language plpgsql immutable as $$ begin return btint4cmp(($1->>'a')::int % 10, ($2->>'a')::int % 10); end $$
+-- CREATE FUNCTION
+
+> create function jl(json,json) returns bool language sql immutable as $$ select ($1->>'a')::int % 10 < ($2->>'a')::int % 10 $$
+-- CREATE FUNCTION
+
+> create function je(json,json) returns bool language sql immutable as $$ select ($1->>'a')::int % 10 = ($2->>'a')::int % 10 $$
+-- CREATE FUNCTION
+
+> create function jg(json,json) returns bool language sql immutable as $$ select ($1->>'a')::int % 10 > ($2->>'a')::int % 10 $$
+-- CREATE FUNCTION
+
+> create operator <~ (leftarg=json, rightarg=json, function=jl)
+-- CREATE OPERATOR
+
+> create operator =~ (leftarg=json, rightarg=json, function=je, commutator = =~, merges)
+-- CREATE OPERATOR
+
+> create operator >~ (leftarg=json, rightarg=json, function=jg)
+-- CREATE OPERATOR
+
+> create operator class jo default for type json using btree as operator 1 <~, operator 3 =~, operator 5 >~, function 1 jc(json,json)
+-- CREATE OPERATOR CLASS
+
+> create function j(int) returns json language sql immutable as $$ select json_build_object('a', $1) $$
+-- CREATE FUNCTION
+
+> create function s(int) returns sub language sql immutable as $$ select row($1, 'v' || $1)::sub $$
+-- CREATE FUNCTION
+
+> select n from (values (1, s(15)), (2, s(3)), (3, s(25)), (4, s(1))) t(n, v) order by v using <
+n:int4
+4
+2
+1
+3
+-- SELECT 4
+
+> select n from (values (1, s(15)), (2, s(3)), (3, s(25)), (4, s(1))) t(n, v) order by v using >
+n:int4
+3
+1
+2
+4
+-- SELECT 4
+
+> select n from (values (1, s(15)), (2, s(3)), (3, s(25)), (4, s(1))) t(n, v) order by v using >#, n
+n:int4
+1
+3
+2
+4
+-- SELECT 4
+
+> create function y_cmp(sub, sub) returns int language plpgsql immutable as $$ begin return btint4cmp($1.a % 3, $2.a % 3); end $$
+-- CREATE FUNCTION
+
+> create function ylt(sub, sub) returns bool language sql immutable as $$ select ($1).a % 3 < ($2).a % 3 $$
+-- CREATE FUNCTION
+
+> create function yeq(sub, sub) returns bool language sql immutable as $$ select ($1).a % 3 = ($2).a % 3 $$
+-- CREATE FUNCTION
+
+> create operator <@@ (leftarg=sub, rightarg=sub, function=ylt)
+-- CREATE OPERATOR
+
+> create operator =@@ (leftarg=sub, rightarg=sub, function=yeq, commutator = =@@)
+-- CREATE OPERATOR
+
+> create operator class y_ops for type sub using btree as operator 1 <@@, operator 3 =@@, function 1 y_cmp(sub,sub)
+-- CREATE OPERATOR CLASS
+
+> create table p1 (s sub, n int)
+-- CREATE TABLE
+
+> create unique index on p1 (s record_ops)
+-- CREATE INDEX
+
+> insert into p1 values (s(5), 1), (s(15), 2)
+-- INSERT 0 2
+
+> create table f1 (s sub references p1 (s), n int)
+-- CREATE TABLE
+
+> insert into f1 values (s(5), 1)
+-- INSERT 0 1
+
+> insert into f1 values (s(25), 2)
+ERROR 23503: insert or update on table "f1" violates foreign key constraint "f1_s_fkey"
+DETAIL: Key (s)=((25,v25)) is not present in table "p1".
+OBJECTS: schema=public table=f1 constraint=f1_s_fkey
+
+> delete from p1 where n = 1
+ERROR 23503: update or delete on table "p1" violates foreign key constraint "f1_s_fkey" on table "f1"
+DETAIL: Key (s)=((5,v5)) is still referenced from table "f1".
+OBJECTS: schema=public table=f1 constraint=f1_s_fkey
+
+> update p1 set s = s(25) where n = 1
+ERROR 23503: update or delete on table "p1" violates foreign key constraint "f1_s_fkey" on table "f1"
+DETAIL: Key (s)=((5,v5)) is still referenced from table "f1".
+OBJECTS: schema=public table=f1 constraint=f1_s_fkey
+
+> delete from p1 where n = 2
+-- DELETE 1
+
+> select * from f1
+s:user | n:int4
+(5,v5) | 1
+-- SELECT 1
+
+> create table f1b (s sub)
+-- CREATE TABLE
+
+> insert into f1b values (s(35))
+-- INSERT 0 1
+
+> alter table f1b add foreign key (s) references p1 (s)
+ERROR 23503: insert or update on table "f1b" violates foreign key constraint "f1b_s_fkey"
+DETAIL: Key (s)=((35,v35)) is not present in table "p1".
+OBJECTS: schema=public table=f1b constraint=f1b_s_fkey
+
+> update f1b set s = s(5)
+-- UPDATE 1
+
+> alter table f1b add foreign key (s) references p1 (s)
+-- ALTER TABLE
+
+> create table p5 (s sub primary key, n int)
+-- CREATE TABLE
+
+> insert into p5 values (s(5), 1)
+-- INSERT 0 1
+
+> create table f5 (s sub references p5 on update cascade on delete cascade)
+-- CREATE TABLE
+
+> insert into f5 values (s(15))
+-- INSERT 0 1
+
+> insert into f5 values (s(6))
+ERROR 23503: insert or update on table "f5" violates foreign key constraint "f5_s_fkey"
+DETAIL: Key (s)=((6,v6)) is not present in table "p5".
+OBJECTS: schema=public table=f5 constraint=f5_s_fkey
+
+> update p5 set s = s(7)
+-- UPDATE 1
+
+> select * from f5
+s:user
+(7,v7)
+-- SELECT 1
+
+> delete from p5
+-- DELETE 1
+
+> select * from f5
+s:user
+-- SELECT 0
+
+> create table p6 (s sub)
+-- CREATE TABLE
+
+> create unique index on p6 (s y_ops)
+-- CREATE INDEX
+
+> insert into p6 values (s(5))
+-- INSERT 0 1
+
+> create table f6 (s sub references p6 (s))
+-- CREATE TABLE
+
+> insert into f6 values (s(8))
+-- INSERT 0 1
+
+> insert into f6 values (s(15))
+ERROR 23503: insert or update on table "f6" violates foreign key constraint "f6_s_fkey"
+DETAIL: Key (s)=((15,v15)) is not present in table "p6".
+OBJECTS: schema=public table=f6 constraint=f6_s_fkey
+
+> insert into f6 values (s(11))
+-- INSERT 0 1
+
+> delete from p6
+ERROR 23503: update or delete on table "p6" violates foreign key constraint "f6_s_fkey" on table "f6"
+DETAIL: Key (s)=((5,v5)) is still referenced from table "f6".
+OBJECTS: schema=public table=f6 constraint=f6_s_fkey
+
+> create table f6b (s sub)
+-- CREATE TABLE
+
+> insert into f6b values (s(2)), (s(3))
+-- INSERT 0 2
+
+> alter table f6b add foreign key (s) references p6 (s)
+ERROR 23503: insert or update on table "f6b" violates foreign key constraint "f6b_s_fkey"
+DETAIL: Key (s)=((3,v3)) is not present in table "p6".
+OBJECTS: schema=public table=f6b constraint=f6b_s_fkey
+
+> delete from f6b where s = s(3)
+-- DELETE 1
+
+> alter table f6b add foreign key (s) references p6 (s)
+-- ALTER TABLE
+
+> create type old_t as (a int, b text)
+-- CREATE TYPE
+
+> create function o(int) returns old_t language sql immutable as $$ select row($1, 'v' || $1)::old_t $$
+-- CREATE FUNCTION
+
+> create table p7 (s old_t primary key, n int)
+-- CREATE TABLE
+
+> insert into p7 values (o(5), 1), (o(15), 2)
+-- INSERT 0 2
+
+> create table f7 (s old_t references p7)
+-- CREATE TABLE
+
+> create function o_cmp(old_t, old_t) returns int language sql immutable as $$ select btint4cmp(($1).a % 10, ($2).a % 10) $$
+-- CREATE FUNCTION
+
+> create function o_lt(old_t, old_t) returns bool language sql immutable as $$ select ($1).a % 10 < ($2).a % 10 $$
+-- CREATE FUNCTION
+
+> create function o_eq(old_t, old_t) returns bool language sql immutable as $$ select ($1).a % 10 = ($2).a % 10 $$
+-- CREATE FUNCTION
+
+> create operator <% (leftarg=old_t, rightarg=old_t, function=o_lt)
+-- CREATE OPERATOR
+
+> create operator =% (leftarg=old_t, rightarg=old_t, function=o_eq, commutator = =%)
+-- CREATE OPERATOR
+
+> create operator class o_ops default for type old_t using btree as operator 1 <%, operator 3 =%, function 1 o_cmp(old_t,old_t)
+-- CREATE OPERATOR CLASS
+
+> insert into f7 values (o(5))
+-- INSERT 0 1
+
+> insert into f7 values (o(25))
+ERROR 23503: insert or update on table "f7" violates foreign key constraint "f7_s_fkey"
+DETAIL: Key (s)=((25,v25)) is not present in table "p7".
+OBJECTS: schema=public table=f7 constraint=f7_s_fkey
+
+> delete from p7 where n = 2
+-- DELETE 1
+
+> delete from p7 where n = 1
+ERROR 23503: update or delete on table "p7" violates foreign key constraint "f7_s_fkey" on table "f7"
+DETAIL: Key (s)=((5,v5)) is still referenced from table "f7".
+OBJECTS: schema=public table=f7 constraint=f7_s_fkey
+
+> create table f7b (s old_t)
+-- CREATE TABLE
+
+> insert into f7b values (o(25))
+-- INSERT 0 1
+
+> alter table f7b add foreign key (s) references p7
+ERROR 23503: insert or update on table "f7b" violates foreign key constraint "f7b_s_fkey"
+DETAIL: Key (s)=((25,v25)) is not present in table "p7".
+OBJECTS: schema=public table=f7b constraint=f7b_s_fkey
+
+> create table p2 (b json[] primary key)
+-- CREATE TABLE
+
+> insert into p2 values (array[j(1)])
+-- INSERT 0 1
+
+> create table f2 (b json[] references p2)
+-- CREATE TABLE
+
+> insert into f2 values (array[j(11)])
+-- INSERT 0 1
+
+> insert into f2 values (array[j(12)])
+ERROR 23503: insert or update on table "f2" violates foreign key constraint "f2_b_fkey"
+DETAIL: Key (b)=({"{\"a\" : 12}"}) is not present in table "p2".
+OBJECTS: schema=public table=f2 constraint=f2_b_fkey
+
+> delete from p2
+ERROR 23503: update or delete on table "p2" violates foreign key constraint "f2_b_fkey" on table "f2"
+DETAIL: Key (b)=({"{\"a\" : 1}"}) is still referenced from table "f2".
+OBJECTS: schema=public table=f2 constraint=f2_b_fkey
+
+> create table f2b (b json[])
+-- CREATE TABLE
+
+> insert into f2b values (array[j(21)])
+-- INSERT 0 1
+
+> alter table f2b add foreign key (b) references p2
+-- ALTER TABLE
+
+> create type jr as (o int, j json)
+-- CREATE TYPE
+
+> create table p3 (r jr primary key)
+-- CREATE TABLE
+
+> insert into p3 values (row(1, j(1)))
+-- INSERT 0 1
+
+> create table f3 (r jr references p3)
+-- CREATE TABLE
+
+> insert into f3 values (row(1, j(11)))
+-- INSERT 0 1
+
+> insert into f3 values (row(2, j(11)))
+ERROR 23503: insert or update on table "f3" violates foreign key constraint "f3_r_fkey"
+DETAIL: Key (r)=((2,"{""a"" : 11}")) is not present in table "p3".
+OBJECTS: schema=public table=f3 constraint=f3_r_fkey
+
+> delete from p3
+ERROR 23503: update or delete on table "p3" violates foreign key constraint "f3_r_fkey" on table "f3"
+DETAIL: Key (r)=((1,"{""a"" : 1}")) is still referenced from table "f3".
+OBJECTS: schema=public table=f3 constraint=f3_r_fkey
+
+> create type en2 as enum ('e1', 'e2', 'e11')
+-- CREATE TYPE
+
+> create function ec(en2, en2) returns int language plpgsql immutable as $$ begin return btint4cmp(length($1::text), length($2::text)); end $$
+-- CREATE FUNCTION
+
+> create function el(en2, en2) returns bool language sql immutable as $$ select length($1::text) < length($2::text) $$
+-- CREATE FUNCTION
+
+> create function ee(en2, en2) returns bool language sql immutable as $$ select length($1::text) = length($2::text) $$
+-- CREATE FUNCTION
+
+> create operator <~~~ (leftarg=en2, rightarg=en2, function=el)
+-- CREATE OPERATOR
+
+> create operator =~~~ (leftarg=en2, rightarg=en2, function=ee, commutator = =~~~)
+-- CREATE OPERATOR
+
+> create operator class eo default for type en2 using btree as operator 1 <~~~, operator 3 =~~~, function 1 ec(en2,en2)
+-- CREATE OPERATOR CLASS
+
+> create table p4 (e en2 primary key)
+-- CREATE TABLE
+
+> insert into p4 values ('e1')
+-- INSERT 0 1
+
+> create table f4 (e en2 references p4 on delete set null, n int)
+-- CREATE TABLE
+
+> create index on f4 (e)
+-- CREATE INDEX
+
+> insert into f4 values ('e2', 1)
+-- INSERT 0 1
+
+> insert into f4 values ('e11', 2)
+ERROR 23503: insert or update on table "f4" violates foreign key constraint "f4_e_fkey"
+DETAIL: Key (e)=(e11) is not present in table "p4".
+OBJECTS: schema=public table=f4 constraint=f4_e_fkey
+
+> delete from p4
+-- DELETE 1
+
+> select * from f4
+e:user | n:int4
+NULL | 1
+-- SELECT 1
+
+> select 'union', count(*) from (select v from unnest(array[j(1),j(11)]) v union select v from unnest(array[j(21)]) v) q
+?column?:text | count:int8
+union | 1
+-- SELECT 1
+
+> select 'intersect', count(*) from (select v from unnest(array[j(1),j(11)]) v intersect select v from unnest(array[j(21)]) v) q
+?column?:text | count:int8
+intersect | 1
+-- SELECT 1
+
+> select 'except', count(*) from (select v from unnest(array[j(1),j(2)]) v except select v from unnest(array[j(21)]) v) q
+?column?:text | count:int8
+except | 1
+-- SELECT 1
+
+> select 'nested', count(*) from ((select v from unnest(array[j(1),j(2)]) v union select v from unnest(array[j(12)]) v) except select v from unnest(array[j(21)]) v) q
+?column?:text | count:int8
+nested | 1
+-- SELECT 1
+
+> create table b0 (v json)
+-- CREATE TABLE
+
+> insert into b0 values (j(21))
+-- INSERT 0 1
+
+> select 'function second', count(*) from (select v from b0 union select v from unnest(array[j(1),j(11)]) v) q
+?column?:text | count:int8
+function second | 1
+-- SELECT 1
+
+> select 'function first', count(*) from (select v from unnest(array[j(1),j(11)]) v union select v from b0) q
+?column?:text | count:int8
+function first | 1
+-- SELECT 1
+
+> with c as materialized (select v from b0 union all select j(1)) select 'with', count(*) from (select v from c union select v from c) q
+?column?:text | count:int8
+with | 1
+-- SELECT 1
+
+> with c as materialized (select v from b0 union all select j(1)) select 'with distinct', count(*) from (select distinct v from c) q
+?column?:text | count:int8
+with distinct | 1
+-- SELECT 1
+
+> select 'composite', count(*) from (select v from unnest(array[s(1),s(11)]) v union select v from unnest(array[s(21)]) v) q
+?column?:text | count:int8
+composite | 1
+-- SELECT 1
+
+> explain (costs off) select v from unnest(array[j(1),j(11)]) v union select v from unnest(array[j(21)]) v
+QUERY PLAN:text
+Unique
+  ->  Sort
+        Sort Key: v.v
+        ->  Append
+              ->  Function Scan on unnest v
+              ->  Function Scan on unnest v_1
+-- EXPLAIN
+
+> create collation ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)
+-- CREATE COLLATION
+
+> with recursive r as (select v from unnest(array['a' collate ci, 'A' collate ci, 'b' collate ci]) v union select v from r) select 'collation recursive', count(*) from r
+?column?:text | count:int8
+collation recursive | 2
+-- SELECT 1
+
+> explain (costs off) select v from unnest(array[s(1),s(11)]) v union select v from unnest(array[s(21)]) v
+QUERY PLAN:text
+Unique
+  ->  Sort
+        Sort Key: v.*
+        ->  Append
+              ->  Function Scan on unnest v
+              ->  Function Scan on unnest v_1
+-- EXPLAIN
+
+> select 'char union', count(*) from (select v from unnest(array['a '::char(2),'a'::char(1)]::bpchar[]) v union select v from unnest(array['a  '::char(3)]::bpchar[]) v) q
+?column?:text | count:int8
+char union | 1
+-- SELECT 1
+
+> select 'char distinct', count(*) from (select distinct v from unnest(array['a '::char(2),'a'::char(1)]::bpchar[]) v) q
+?column?:text | count:int8
+char distinct | 1
+-- SELECT 1
+
+> with c as materialized (select v from unnest(array['a '::char(2),'a'::char(1)]::bpchar[]) v) select 'char with', count(*) from (select v from c union select v from c) q
+?column?:text | count:int8
+char with | 1
+-- SELECT 1
+
+> with recursive r as (select v from unnest(array['a '::char(2),'a'::char(1)]::bpchar[]) v union select v from r) select 'char recursive', count(*) from r
+?column?:text | count:int8
+char recursive | 1
+-- SELECT 1
+
+> with c as materialized (select v from unnest(array['a '::char(2),'a'::char(1)]::bpchar[]) v) select 'char intersect', count(*) from (select v from c intersect select v from c) q
+?column?:text | count:int8
+char intersect | 1
+-- SELECT 1
+
+> explain (costs off) select distinct v from unnest(array['a '::char(2),'a'::char(1)]::bpchar[]) v
+QUERY PLAN:text
+Unique
+  ->  Sort
+        Sort Key: v
+        ->  Function Scan on unnest v
+-- EXPLAIN
+
+> explain (costs off) with recursive r as (select v from unnest(array['a '::char(2),'a'::char(1)]::bpchar[]) v union select v from r) select * from r
+QUERY PLAN:text
+CTE Scan on r
+  CTE r
+    ->  Recursive Union
+          ->  Function Scan on unnest v
+          ->  WorkTable Scan on r r_1
+-- EXPLAIN
+
+> select pg_typeof(v) from unnest(array[s(1)]) v
+pg_typeof:regtype
+sub
+-- SELECT 1
+
+> select pg_typeof(v) from unnest(array[s(1)]) with ordinality v
+pg_typeof:regtype
+record
+-- SELECT 1
+
+> select pg_typeof(v) from unnest(array[s(1)]) v(x, y)
+pg_typeof:regtype
+sub
+-- SELECT 1
+
+> create type xr as (a int, x xml)
+-- CREATE TYPE
+
+> with recursive r as (select v from unnest(array[row(1, '<a/>')::xr]) v union select v from r) select count(*) from r
+ERROR 42883: could not identify an equality operator for type xr (at 29)
+
+> with recursive r as (select v from (values (row(1, '<a/>')::xr)) q(v) union select v from r) select count(*) from r
+ERROR 42883: could not identify an equality operator for type xr (at 29)
+
+> with recursive r as (select s(1) as v union select v from r) select count(*) from r
+ERROR 0A000: could not implement recursive UNION
+DETAIL: All column datatypes must be hashable.
+
+> select v from unnest(array[row(1, '<a/>')::xr]) v union select v from unnest(array[row(1, '<a/>')::xr]) v
+ERROR 42883: could not identify an equality operator for type xr (at 8)
+
+> create table ar (n int, b json[], a sub[])
+-- CREATE TABLE
+
+> insert into ar values (1, array[j(1),j(2)], array[s(1),s(2)]), (2, array[j(12)], array[s(12)])
+-- INSERT 0 2
+
+> select n, array_position(b, j(21)), array_positions(b, j(21)), array_position(a, s(21)) from ar order by n
+n:int4 | array_position:int4 | array_positions:int4[] | array_position:int4
+1 | 1 | {1} | 1
+2 | NULL | {} | NULL
+-- SELECT 2
+
+> select array_remove(b, j(22)), array_replace(b, j(22), j(9)) from ar order by n
+array_remove:json[] | array_replace:json[]
+{"{\"a\" : 1}"} | {"{\"a\" : 1}","{\"a\" : 9}"}
+{} | {"{\"a\" : 9}"}
+-- SELECT 2
+
+> select n, b @> array[j(22)], b <@ array[j(22)], b && array[j(22)], a @> array[s(22)], a <@ array[s(22)], a && array[s(22)] from ar order by n
+n:int4 | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
+1 | t | f | t | t | f | t
+2 | t | t | t | t | t | t
+-- SELECT 2
+
+> select array_sort(array[j(13),j(2),j(31)])
+array_sort:json[]
+{"{\"a\" : 31}","{\"a\" : 2}","{\"a\" : 13}"}
+-- SELECT 1
+
+> select array_sort(array[s(13),s(2),s(31)]), array_sort(array[s(13),null,s(2),s(31)], true)
+array_sort:user | array_sort:user
+{"(31,v31)","(2,v2)","(13,v13)"} | {NULL,"(13,v13)","(2,v2)","(31,v31)"}
+-- SELECT 1
+
+> select array_sort(array[array[j(13)],array[j(2)],array[j(31)]])
+array_sort:json[]
+{{"{\"a\" : 31}"},{"{\"a\" : 2}"},{"{\"a\" : 13}"}}
+-- SELECT 1
+
+> select array_sort(array['e11','e2','e1']::en2[])
+array_sort:user
+{e2,e1,e11}
+-- SELECT 1
+
+> select width_bucket(j(13), array[j(1),j(2),j(9)]), width_bucket(s(13), array[s(1),s(2),s(9)])
+width_bucket:int4 | width_bucket:int4
+2 | 2
+-- SELECT 1
+
+> create function jh(json) returns int language sql immutable as $$ select hashint4(($1->>'a')::int % 10) $$
+-- CREATE FUNCTION
+
+> create operator class jh_ops default for type json using hash as operator 1 =~, function 1 jh(json)
+-- CREATE OPERATOR CLASS
+
+> explain (costs off) select v from b0 union select v from b0
+QUERY PLAN:text
+HashAggregate
+  Group Key: b0.v
+  ->  Append
+        ->  Seq Scan on b0
+        ->  Seq Scan on b0 b0_1
+-- EXPLAIN
+
+> explain (costs off) select v, count(*) from b0 group by v
+QUERY PLAN:text
+HashAggregate
+  Group Key: v
+  ->  Seq Scan on b0
+-- EXPLAIN
+
+> with recursive r(v, i) as (select j(1), 1 union select j(1 + 10 * i), 1 from r) select 'recursive', count(*) from r
+?column?:text | count:int8
+recursive | 1
+-- SELECT 1
+
+> select v is not null, count(*) from (select j(g) v from generate_series(1, 2000) g) q group by v order by v
+?column?:bool | count:int8
+t | 200
+t | 200
+t | 200
+t | 200
+t | 200
+t | 200
+t | 200
+t | 200
+t | 200
+t | 200
+-- SELECT 10
+
+> select count(distinct v) from (select j(g) v from generate_series(1, 2000) g) q
+count:int8
+10
+-- SELECT 1
+
+> select count(*) from (select j(g) v from generate_series(1, 2000) g union select v from b0) q
+count:int8
+10
+-- SELECT 1
+
+> select count(*) from (select array[j(g)] v from generate_series(1, 200) g union select array[v] from b0) q
+count:int8
+10
+-- SELECT 1
+
+> select count(*) from b0 a join b0 b on array[a.v] = array[b.v]
+count:int8
+1
+-- SELECT 1
+

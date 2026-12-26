@@ -1172,7 +1172,6 @@ fn ri_triggers_from<'a>(
         for con in &t.constraints {
             let ConstraintKind::ForeignKey {
                 ref_table,
-                ref_columns,
                 on_delete,
                 on_update,
                 ..
@@ -1215,8 +1214,7 @@ fn ri_triggers_from<'a>(
                     constraint: con.oid,
                     fk_table: t.oid,
                     other: if kind == 'c' { *ref_table } else { t.oid },
-                    index: crate::catalog::depend::fk_index(cat, *ref_table, ref_columns)
-                        .unwrap_or(0),
+                    index: crate::catalog::depend::fk_index(cat, con).unwrap_or(0),
                 });
             };
             if !clone && only.is_none_or(|o| o == *ref_table) {

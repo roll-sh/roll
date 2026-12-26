@@ -1539,8 +1539,7 @@ pub(crate) fn class_cmp(
             (false, true) => Ordering::Less,
             (false, false) => match by.get(i).and_then(Option::as_ref) {
                 Some(c) => {
-                    let o = crate::catalog::partition::comparator_cmp(c, x, y);
-                    crate::catalog::partition::compared(Ok(o))?.unwrap_or_else(|| x.cmp_total(y))
+                    crate::catalog::partition::compared(Ok(crate::types::collation::cmp_values(c, x, y)))?
                 }
                 None => {
                     let kc = bix.colls.get(i).and_then(Option::as_ref);
@@ -2546,8 +2545,9 @@ fn check_fk(
     let found = {
         let _owner = ri::as_owner(Asked(con.oid, Query::Check), &parent, ref_columns, Does::Lock, query, ctx)?;
         let look = || {
+            let colls = ri_colls(&parent, ref_columns, Some(con), ctx);
             for (leaf, cols) in &parents {
-                if find_parent(leaf, cols, &vals, &from, xact_snapshot, ctx)? {
+                if find_parent(&colls, leaf, cols, &vals, &from, xact_snapshot, ctx)? {
                     return Ok(true);
                 }
             }
@@ -2727,11 +2727,12 @@ fn period_agg(
     let _coll = period_coll(parent, *cols.last().unwrap_or(&0), ctx);
     let mut all = Vec::new();
     let mut any = false;
-    for (leaf, lcols, rows) in scan_tree(parent, cols, &key, &types, ctx, false)? {
+    let colls = ri_colls(parent, cols, None, ctx);
+    for (leaf, lcols, rows) in scan_tree(&colls, parent, cols, &key, &types, ctx, false)? {
         for (dkey, read) in rows {
             let still = |row: &Row| {
                 let p = &row[lcols[n - 1]];
-                Ok(!p.is_null() && period_overlaps(p, period) && has_key(&leaf, &lcols, &key, &types, row, ctx)?)
+                Ok(!p.is_null() && period_overlaps(p, period) && has_key(&colls, &leaf, &lcols, &key, &types, row, ctx)?)
             };
             // (Another period of the key isn't locked.)
             if !still(&read)? {
@@ -2827,11 +2828,12 @@ fn fk_parent_period(
     let query = |cat: &crate::catalog::Catalog| ri_restrict_period_query(cat, t, child, columns, ref_columns);
     let owner = ri::as_owner(Asked(con.oid, Query::Referenced), child, columns, Does::Lock, query, ctx)?;
     ri::require(Asked(con.oid, Query::Covered), child.owner, t, ref_columns, Does::Lock, query, ctx)?;
-    for (leaf, lcols, rows) in scan_tree(child, columns, &oldvals[..n - 1], &from, ctx, false)? {
+    let colls = ri_colls(&parent, ref_columns, None, ctx);
+    for (leaf, lcols, rows) in scan_tree(&colls, child, columns, &oldvals[..n - 1], &from, ctx, false)? {
         for (dkey, read) in rows {
             let still = |row: &Row| {
                 let p = &row[lcols[n - 1]];
-                Ok(!p.is_null() && period_overlaps(old_period, p) && has_key(&leaf, &lcols, &oldvals[..n - 1], &from, row, ctx)?)
+                Ok(!p.is_null() && period_overlaps(old_period, p) && has_key(&colls, &leaf, &lcols, &oldvals[..n - 1], &from, row, ctx)?)
             };
             if !still(&read)? {
                 continue;
@@ -2998,9 +3000,9 @@ fn fk_parents(parent: &Arc<Table>, cols: &[usize], vals: &[Value], same: bool, c
 }
 
 /// find_parent over a partitioned table's partitions.
-fn find_parent_tree(parent: &Arc<Table>, cols: &[usize], vals: &[Value], from: &[&DataType], xact_snapshot: bool, ctx: &ExecCtx) -> Result<bool> {
+fn find_parent_tree(colls: &KeyColls, parent: &Arc<Table>, cols: &[usize], vals: &[Value], from: &[&DataType], xact_snapshot: bool, ctx: &ExecCtx) -> Result<bool> {
     for (leaf, lcols) in fk_leaves(parent, cols, ctx) {
-        if find_parent(&leaf, &lcols, vals, from, xact_snapshot, ctx)? {
+        if find_parent(colls, &leaf, &lcols, vals, from, xact_snapshot, ctx)? {
             return Ok(true);
         }
     }
@@ -3010,6 +3012,7 @@ fn find_parent_tree(parent: &Arc<Table>, cols: &[usize], vals: &[Value], from: &
 /// scan_matching over a partitioned table's partitions: (partition, its columns, rows).
 #[allow(clippy::type_complexity)]
 fn scan_tree(
+    colls: &KeyColls,
     t: &Arc<Table>,
     cols: &[usize],
     vals: &[Value],
@@ -3019,7 +3022,7 @@ fn scan_tree(
 ) -> Result<Vec<(Arc<Table>, Vec<usize>, Vec<(Vec<u8>, Row)>)>> {
     let mut out = Vec::new();
     for (leaf, lcols) in fk_leaves(t, cols, ctx) {
-        let rows = scan_matching(&leaf, &lcols, vals, from, ctx, first_only)?;
+        let rows = scan_matching(colls, &leaf, &lcols, vals, from, ctx, first_only)?;
         if !rows.is_empty() {
             out.push((leaf, lcols, rows));
             if first_only {
@@ -3080,23 +3083,18 @@ fn share_row(t: &Table, dkey: &[u8], still: impl FnOnce(&Row) -> Result<bool>, c
     }
 }
 
-/// Whether `row` of `t` has the key `vals`, of types `from`, in its columns `cols`, as the RI queries compare it.
-fn has_key(t: &Table, cols: &[usize], vals: &[Value], from: &[&DataType], row: &Row, ctx: &ExecCtx) -> Result<bool> {
-    has_key_under(ri_colls(t, cols, ctx).as_deref(), t, cols, vals, from, row, ctx)
+/// What finds a foreign key's values equal, per column (`collation::key_equality` of the key it references).
+type KeyColls = Option<Vec<Option<Arc<crate::types::collation::Collation>>>>;
+
+/// (`con`: of a PERIOD's check none, whose index is no btree.)
+fn ri_colls(parent: &Table, cols: &[usize], con: Option<&crate::catalog::Constraint>, ctx: &ExecCtx) -> KeyColls {
+    ctx.with_catalog(|cat| crate::types::collation::key_equality(cat, parent, cols, || crate::catalog::depend::fk_index(cat, con?)))
 }
 
-/// `has_key`, the columns' nondeterministic collations looked up (`ri_colls`).
-fn has_key_under(
-    nondet: Option<&[Option<Arc<crate::types::collation::Collation>>]>,
-    t: &Table,
-    cols: &[usize],
-    vals: &[Value],
-    from: &[&DataType],
-    row: &Row,
-    ctx: &ExecCtx,
-) -> Result<bool> {
+/// Whether `row` of `t` has the key `vals`, of types `from`, in its columns `cols`, as the RI queries compare it.
+fn has_key(colls: &KeyColls, t: &Table, cols: &[usize], vals: &[Value], from: &[&DataType], row: &Row, ctx: &ExecCtx) -> Result<bool> {
     for (i, (c, v)) in cols.iter().zip(vals).enumerate() {
-        let coll = nondet.and_then(|n| n[i].as_deref());
+        let coll = colls.as_ref().and_then(|n| n[i].as_deref());
         if !keys_equal(coll, from[i], v, &t.columns[*c].ty, &row[*c], ctx)? {
             return Ok(false);
         }
@@ -3110,6 +3108,7 @@ fn has_key_under(
 /// partitioned: ri_PerformCheck's detectNewRows is false), else over the latest committed
 /// rows.
 fn find_parent(
+    colls: &KeyColls,
     parent: &Table,
     cols: &[usize],
     vals: &[Value],
@@ -3129,7 +3128,7 @@ fn find_parent(
         }
     }
     let vals = keys;
-    let nondet = ri_colls(parent, cols, ctx).is_some();
+    let nondet = colls.is_some();
     let lookup = |dkey: &[u8]| -> Result<bool> {
         if xact_snapshot {
             // A row the snapshot doesn't see isn't there; one changed since is
@@ -3155,14 +3154,11 @@ fn find_parent(
                 Err(e) => Err(e),
             };
         }
-        let has_key = |row: &Row| {
-            Ok(nondet || cols.iter().zip(&vals).all(|(c, v)| row.get(*c).is_some_and(|r| ri_equal(None, &parent.columns[*c].ty, r, v))))
-        };
-        Ok(share_row(parent, dkey, has_key, ctx)?.is_some())
+        Ok(share_row(parent, dkey, |row| has_key(colls, parent, cols, &vals, &types, row, ctx), ctx)?.is_some())
     };
     // Keys under a nondeterministic collation match more than their bytes: scan.
     if nondet {
-        for (dkey, _) in scan_matching(parent, cols, &vals, &types, ctx, false)? {
+        for (dkey, _) in scan_matching(colls, parent, cols, &vals, &types, ctx, false)? {
             if lookup(&dkey)? {
                 return Ok(true);
             }
@@ -3215,7 +3211,7 @@ fn find_parent(
         }
     }
     // No usable unique index: scan (the row found is locked FOR KEY SHARE as well).
-    for (dkey, _) in scan_matching(parent, cols, &vals, &types, ctx, false)? {
+    for (dkey, _) in scan_matching(colls, parent, cols, &vals, &types, ctx, false)? {
         if lookup(&dkey)? {
             return Ok(true);
         }
@@ -3268,6 +3264,10 @@ fn keys_equal(coll: Option<&crate::types::collation::Collation>, pt: &DataType, 
     }
     if p.is_null() || c.is_null() {
         return Ok(false);
+    }
+    // (A made class has its `=` over the key's type alone: PK = PK over the other one cast.)
+    if coll.is_some_and(|c| c.by_function()) {
+        return Ok(cast_key(c, ct, pt, ctx)?.is_some_and(|c| ri_equal(coll, pt, p, &c)));
     }
     if whole(pt) && whole(ct) {
         return Ok(p.as_i64() == c.as_i64());
@@ -3323,29 +3323,15 @@ fn referencing(v: &Value, pt: &DataType, ct: &DataType, ctx: &ExecCtx) -> Result
     })
 }
 
-/// Per column of `cols`, the nondeterministic collation its values compare under (the RI
-/// queries compare keys under the key columns' collation); None when none has one.
-fn ri_colls(
-    t: &Table,
-    cols: &[usize],
-    ctx: &ExecCtx,
-) -> Option<Vec<Option<Arc<crate::types::collation::Collation>>>> {
-    let cat = ctx.catalog();
-    let own = |c: &usize| t.columns.get(*c).is_some_and(|c| c.ty.own_order());
-    if cat.collations.values().all(|d| d.deterministic) && !cols.iter().any(own) {
-        return None;
-    }
-    let v: Vec<_> = cols.iter().map(|c| crate::types::collation::equality(&cat, t.columns.get(*c)?)).collect();
-    v.iter().any(Option::is_some).then_some(v)
-}
-
 /// Whether two non-NULL values of a key column of type `ty` are equal, as the RI queries' `=` has
 /// it: under `coll` where it is nondeterministic, a bpchar without its trailing spaces.
 fn ri_equal(coll: Option<&crate::types::collation::Collation>, ty: &DataType, a: &Value, b: &Value) -> bool {
     if a.is_null() || b.is_null() {
         return false;
     }
-    if let (DataType::Bpchar(_), Value::Text(x), Value::Text(y)) = (ty, a, b) {
+    if let (DataType::Bpchar(_), Value::Text(x), Value::Text(y)) = (ty, a, b)
+        && !coll.is_some_and(|c| c.by_function())
+    {
         let (x, y) = (crate::types::text::bpchar_trim(x), crate::types::text::bpchar_trim(y));
         return x == y || coll.is_some_and(|c| c.strcoll(x, y) == std::cmp::Ordering::Equal);
     }
@@ -3358,6 +3344,7 @@ fn ri_equal(coll: Option<&crate::types::collation::Collation>, ty: &DataType, a:
 /// Rows of `t` whose `cols` equal `vals`, a referenced row's key of types `from` (latest committed
 /// state plus our writes).
 fn scan_matching(
+    colls: &KeyColls,
     t: &Table,
     cols: &[usize],
     vals: &[Value],
@@ -3367,11 +3354,15 @@ fn scan_matching(
 ) -> Result<Vec<(Vec<u8>, Row)>> {
     let cat = ctx.catalog();
     let mut out = Vec::new();
-    let nondet = ri_colls(t, cols, ctx);
-    let matches = |row: &Row| has_key_under(nondet.as_deref(), t, cols, vals, from, row, ctx);
+    let matches = |row: &Row| has_key(colls, t, cols, vals, from, row, ctx);
     // The key as `t`'s columns hold it, for an index on them (None: no index finds it).
     let mut key = Some(smallvec::SmallVec::<[Value; 4]>::new());
-    for ((v, f), c) in vals.iter().zip(from).zip(cols) {
+    for (i, ((v, f), c)) in vals.iter().zip(from).zip(cols).enumerate() {
+        // (A class's function finds other values equal than these: each row is looked at.)
+        if colls.as_ref().and_then(|n| n[i].as_deref()).is_some_and(|c| c.by_function()) {
+            key = None;
+            continue;
+        }
         match referencing(v, f, &t.columns[*c].ty, ctx)? {
             Referencing::Key(v) => {
                 if let Some(k) = &mut key {
@@ -3403,8 +3394,10 @@ fn scan_matching(
         let kcolls = if ix.id == 0 { Vec::new() } else { crate::sql::binder::column_key_colls(&cat, t, &ix) };
         let keyed = |i: usize| kcolls.get(i).and_then(Option::as_ref);
         let ty = |i: usize| &t.columns[cols[i]].ty;
-        if !(0..cols.len()).all(|i| match (keyed(i), nondet.as_ref().is_some_and(|n| n[i].is_some())) {
+        let coll = |i: usize| colls.as_ref().and_then(|n| n[i].as_deref());
+        if !(0..cols.len()).all(|i| match (keyed(i), coll(i).is_some()) {
             (None, true) => false,
+            (Some(_), true) if coll(i).is_some_and(|c| c.by_function()) => false,
             (None, false) => ty(i).equal_keys() || ix.id == 0,
             (Some(k), _) => k.bpchar || ty(i).equal_keys(),
         }) {
@@ -3511,11 +3504,13 @@ fn fk_parent_action(
     if con.is_period() {
         return fk_parent_period(t, child, con, &oldvals, ctx);
     }
+    let Some(root) = cat.tables.get(ref_table) else { return Ok(()) };
+    let colls = ri_colls(root, ref_columns, Some(con), ctx);
     // ri_restrict: whether a row references the key still.
     let referenced = |child: &Arc<Table>, action: FkAction| -> Result<bool> {
         if action == FkAction::NoAction && let Some(parent) = cat.tables.get(ref_table) {
             let _owner = ri::as_owner(Asked(con.oid, Query::Again), t, ref_columns, Does::Lock, |cat| ri_check_query(cat, t, child, columns, ref_columns), ctx)?;
-            if find_parent_tree(parent, ref_columns, &oldvals, &from, false, ctx)? {
+            if find_parent_tree(&colls, parent, ref_columns, &oldvals, &from, false, ctx)? {
                 // Another row has the key now (ri_Check_Pk_Match).
                 return Ok(false);
             }
@@ -3524,9 +3519,9 @@ fn fk_parent_action(
         let _owner = ri::as_owner(Asked(con.oid, Query::Referenced), child, columns, Does::Lock, query, ctx)?;
         // (Mostly the first row found is the answer. One that another transaction was taking away references the key
         // no longer once its lock is held: then the next, if there is one.)
-        while let Some((leaf, lcols, rows)) = scan_tree(child, columns, &oldvals, &from, ctx, true)?.pop() {
+        while let Some((leaf, lcols, rows)) = scan_tree(&colls, child, columns, &oldvals, &from, ctx, true)?.pop() {
             for (dkey, _) in rows {
-                if share_row(&leaf, &dkey, |row| has_key(&leaf, &lcols, &oldvals, &from, row, ctx), ctx)?.is_some() {
+                if share_row(&leaf, &dkey, |row| has_key(&colls, &leaf, &lcols, &oldvals, &from, row, ctx), ctx)?.is_some() {
                     return Ok(true);
                 }
             }
@@ -3566,7 +3561,7 @@ fn fk_parent_action(
         _ => (Does::Update(&set), Query::Update),
     };
     let owner = ri::as_owner(Asked(con.oid, which), &child, columns, does, query, ctx)?;
-    let found = scan_tree(&child, columns, &oldvals, &from, ctx, false)?;
+    let found = scan_tree(&colls, &child, columns, &oldvals, &from, ctx, false)?;
     // The query runs (its statement triggers fire) even when no row references the key.
     ctx.sess.framed(
         query(&cat),
@@ -3641,7 +3636,7 @@ fn fk_parent_action(
                     if !untouched(&dkey, if ev == tt::UPDATE || before { "updated" } else { "deleted" })? {
                         continue;
                     }
-                    let still = |row: &Row| has_key(&leaf, columns, &oldvals, &from, row, ctx);
+                    let still = |row: &Row| has_key(&colls, &leaf, columns, &oldvals, &from, row, ctx);
                     let Some(crow) = lock_current(&leaf, &dkey, read, mark, oper, still, ctx)? else { continue };
                     if ev == tt::DELETE {
                         if before && (!trigger::before_delete(&rules.triggers, &leaf, &crow, ctx)? || !untouched(&dkey, "deleted")?) {
