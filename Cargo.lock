@@ -6174,10 +6174,15 @@ dependencies = [
  "futures",
  "kv-store",
  "mysql-parser",
+ "mysql-proto",
+ "mysql-server",
  "mysql-types",
  "mysql_async",
+ "object_store",
+ "pg-storage",
  "serde",
  "serde_json",
+ "tenant-log",
  "tokio",
 ]
 

@@ -2,7 +2,7 @@ set -e; export LD_LIBRARY_PATH=~/ref/mysql/lib; cd ~/apps/www/pma; export PATH=~
 cat > config.inc.php <<'P'
 <?php $cfg['blowfish_secret'] = '01234567890123456789012345678901'; $cfg['Servers'][1] = ['auth_type' => 'config', 'host' => '127.0.0.1', 'port' => '3307', 'user' => 'pma', 'password' => 'app-pw', 'AllowNoPassword' => true]; $cfg['VersionCheck'] = false; $cfg['SendErrorReports'] = 'never';
 P
-unset LD_LIBRARY_PATH; php -d memory_limit=512M -d error_reporting=0 -S 127.0.0.1:8383 -t . >/dev/null 2>&1 & P=$!; trap "kill $P" EXIT; sleep 4; J=$(mktemp); U=http://127.0.0.1:8383/index.php
+unset LD_LIBRARY_PATH; php -d memory_limit=512M -d error_reporting=0 -S 127.0.0.1:8383 -t . >/dev/null 2>&1 & P=$!; trap "kill $P" EXIT; for i in $(seq 60); do curl -s -m 2 -o /dev/null http://127.0.0.1:8383/ && break; sleep .5; done; J=$(mktemp); U=http://127.0.0.1:8383/index.php
 T=$(curl -s -m 60 -c $J -b $J "$U?route=/" | grep -o 'name="token" value="[^"]*"' | head -1 | sed 's/.*value="//;s/"$//')
 g() { curl -s -m 60 -b $J -o /dev/null -w "%{http_code} $1\n" "$U?route=$1&ajax_request=1&token=$T"; }
 p() { curl -s -m 60 -b $J -o /dev/null -w "%{http_code} POST $1\n" --data-urlencode "token=$T" -d "ajax_request=1&$2" "$U?route=$1"; }

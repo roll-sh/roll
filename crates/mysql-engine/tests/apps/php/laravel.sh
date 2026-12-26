@@ -22,4 +22,4 @@ Cache::put('k', 'v', 60); Cache::get('k'); Cache::add('k', 'w', 5); Cache::incre
 Schema::getTables(); Schema::getColumns('products'); Schema::getIndexes('products'); Schema::getForeignKeys('products'); Schema::getViews(); Schema::hasTable('users'); Schema::hasColumn('users', 'email'); Schema::getColumnListing('users'); Schema::withoutForeignKeyConstraints(fn () => DB::table('users')->truncate()); echo "OK\n";
 P
 A="php artisan"; [ -f .env ] || cp .env.example .env; $A key:generate --force; $A migrate --force; php run.php; $A queue:work --once; $A db:show --counts; $A db:table products; $A model:show Product || true; $A migrate:status; $A migrate:rollback --step=1 --force; $A migrate:fresh --seed --force
-SESSION_DRIVER=database php -S 127.0.0.1:8282 -t public >/dev/null 2>&1 & P=$!; trap "kill $P" EXIT; sleep 4; curl -s -m 30 -o /dev/null -w "%{http_code}\n" http://127.0.0.1:8282/
+SESSION_DRIVER=database php -S 127.0.0.1:8282 -t public >/dev/null 2>&1 & P=$!; trap "kill $P" EXIT; for i in $(seq 60); do curl -s -m 2 -o /dev/null http://127.0.0.1:8282/ && break; sleep .5; done; curl -s -m 30 -o /dev/null -w "%{http_code}\n" http://127.0.0.1:8282/

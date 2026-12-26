@@ -9,7 +9,7 @@ const schema = `import { mysqlTable, int, varchar, timestamp, decimal, json, boo
 export const users = mysqlTable('users', { id: int('id').autoincrement().primaryKey(), email: varchar('email', { length: 255 }).notNull(), name: varchar('name', { length: 100 }), role: mysqlEnum('role', ['admin','user']).default('user').notNull(), active: boolean('active').default(true).notNull(), meta: json('meta'), createdAt: timestamp('created_at').defaultNow().notNull(), updatedAt: timestamp('updated_at').defaultNow().onUpdateNow() }, (t) => [uniqueIndex('users_email').on(t.email)]);
 export const posts = mysqlTable('posts', { id: bigint('id', { mode: 'number' }).autoincrement().primaryKey(), userId: int('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }), title: varchar('title', { length: 200 }).notNull(), body: text('body'), price: decimal('price', { precision: 10, scale: 2 }).default('0.00'), at: datetime('at', { mode: 'string' }) }, (t) => [index('posts_user').on(t.userId, t.title)]);
 `;
-const config = `export default { schema: './schema.ts', out: './out', dialect: 'mysql', dbCredentials: { host: '127.0.0.1', port: 3307, user: 'drizzle', password: 'app-pw', database: 'drizzle' }, strict: false, verbose: true };`;
+const config = `export default { schema: './schema.ts', out: './out', dialect: 'mysql', dbCredentials: { url: 'mysql://drizzle:app-pw@127.0.0.1:3307/drizzle?allowPublicKeyRetrieval=true' }, strict: false, verbose: true };`;
 fs.writeFileSync(dir + '/schema.ts', schema); fs.writeFileSync(dir + '/drizzle.config.ts', config);
 const kit = (a) => console.log(execSync('../node_modules/.bin/drizzle-kit ' + a, { cwd: dir }).toString());
 kit('push --force'); fs.appendFileSync(dir + '/schema.ts', `export const tags = mysqlTable('tags', { id: int('id').primaryKey(), label: varchar('label', { length: 20 }) });\n`);
@@ -18,7 +18,7 @@ kit('push --force'); kit('introspect'); kit('generate');
 const users = mysqlTable('users', { id: int('id').autoincrement().primaryKey(), email: varchar('email', { length: 255 }).notNull(), name: varchar('name', { length: 100 }), role: mysqlEnum('role', ['admin','user']).default('user').notNull(), active: boolean('active').default(true).notNull(), meta: json('meta'), createdAt: timestamp('created_at').defaultNow().notNull() });
 const posts = mysqlTable('posts', { id: bigint('id', { mode: 'number' }).autoincrement().primaryKey(), userId: int('user_id').notNull(), title: varchar('title', { length: 200 }).notNull(), body: text('body'), price: decimal('price', { precision: 10, scale: 2 }) });
 const ur = relations(users, ({ many }) => ({ posts: many(posts) })), pr = relations(posts, ({ one }) => ({ user: one(users, { fields: [posts.userId], references: [users.id] }) }));
-const pool = mysql.createPool({ host: '127.0.0.1', port: 3307, user: 'drizzle', password: 'app-pw', database: 'drizzle', connectionLimit: 1 });
+const pool = mysql.createPool({ host: '127.0.0.1', port: 3307, user: 'drizzle', password: 'app-pw', database: 'drizzle', allowPublicKeyRetrieval: true, connectionLimit: 1 });
 const db = drizzle(pool, { schema: { users, posts, ur, pr }, mode: 'default' });
 await db.insert(users).values([{ email: 'a@x.io', name: 'A', role: 'admin', meta: { k: [1, 'two'] } }, { email: 'b@x.io' }]);
 await db.insert(users).values({ email: 'a@x.io' }).onDuplicateKeyUpdate({ set: { name: 'A2' } });
