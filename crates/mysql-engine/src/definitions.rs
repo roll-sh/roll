@@ -608,7 +608,7 @@ impl Session {
                 return Ok(());
             }
             for (key, stored) in batch.iter() {
-                rows.fill(stored, &wanted, &mut row)?;
+                rows.fill(stored, &wanted, &mut row, &mut Default::default())?;
                 if t.indexes[index].kind == crate::catalog::IndexKind::FullText {
                     for (k, v) in crate::fulltext::entries(&rows, index, &row, key)? {
                         change.tx.load(k.into(), Some(v.into())).await.map_err(from_store)?;
@@ -784,7 +784,7 @@ impl Session {
                 break;
             }
             for n in 0..batch.len() {
-                from.fill(batch.value(n), &all, &mut before)?;
+                from.fill(batch.value(n), &all, &mut before, &mut cx.env.work)?;
                 cx.env.row += 1;
                 let mut row = Vec::with_capacity(to.types.len());
                 for ((c, ty), source) in x.table.columns.iter().zip(to.types.iter()).zip(&sources) {

@@ -220,7 +220,7 @@ pub struct Killer(Arc<KillState>);
 #[derive(Default)]
 struct KillState {
     /// The statement running now. Evaluation reads it between its bounded steps.
-    query: Arc<AtomicBool>,
+    query: AtomicBool,
     connection: AtomicU8,
     wake: Notify,
     /// What the statement waits for, as the process list says it.
@@ -260,10 +260,6 @@ impl Killer {
 
     pub(crate) fn begin(&self) {
         self.0.query.store(false, Ordering::Release);
-    }
-
-    pub(crate) fn flag(&self) -> Arc<AtomicBool> {
-        self.0.query.clone()
     }
 
     pub(crate) fn check(&self) -> Result<()> {

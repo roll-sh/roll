@@ -328,6 +328,50 @@ async fn a_statement_that_needs_too_much_fails_alone() {
     assert_eq!(c.run(&format!("{rows} SELECT COUNT(*) FROM r")).await, "3000");
 }
 
+/// What functions make counts as their statement's memory, wherever it is evaluated, and goes with it. A
+/// call that takes long ends with its statement.
+#[tokio::test(flavor = "multi_thread")]
+async fn functions_take_from_their_statement() {
+    let s = Server::with(|o| o.statement_most = 8 << 20).await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, j JSON); INSERT INTO t VALUES (1, JSON_ARRAY(1, 2)), (2, JSON_ARRAY(3))").await;
+    let list = |one: &str, n: usize| format!("CONCAT('[', REPEAT('{one},', {n}), '{one}]')");
+    let numbers = list("1", 1_000_000);
+    for sql in [
+        format!("SELECT JSON_LENGTH({numbers})"),
+        format!("SELECT id FROM t WHERE JSON_LENGTH({}) > 0", list("1", 1_000_000).replace("1000000", "id * 1000000")),
+        // Not NULL ON ERROR: it isn't the value that is wrong.
+        format!("SELECT JSON_VALUE({numbers}, '$[0]')"),
+        "SELECT REPEAT('a', 3000000), REPEAT('b', 3000000), REPEAT('c', 3000000)".into(),
+        "SELECT REPEAT(id, 3000000), REPEAT(id + 1, 3000000), REPEAT(id + 2, 3000000) FROM t".into(),
+        "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 900) SELECT SUM(JSON_LENGTH(a)) FROM (SELECT JSON_ARRAYAGG(n) OVER (ORDER BY n) AS a FROM r) x".into(),
+    ] {
+        let said = c.run(&sql).await;
+        assert!(said.starts_with("1041 "), "{sql}: {}", &said[..said.len().min(200)]);
+        assert_eq!(s.work.used(), (0, 0), "{sql}");
+    }
+    // One after the other they fit, and so do parts of one value.
+    assert_eq!(c.run("SELECT LENGTH(REPEAT(id, 3000000)), LENGTH(REPEAT(id + 1, 3000000)), LENGTH(REPEAT(id + 2, 3000000)) FROM t").await, "3000000|3000000|3000000\n3000000|3000000|3000000");
+
+    let objects = |k: &str| list(&format!("{{\"{k}\":1}}"), 15_000);
+    for sql in [
+        format!("SELECT JSON_OVERLAPS({}, {})", objects("a"), objects("b")),
+        // (Each is the last one there.)
+        format!("SELECT COUNT(*) FROM t WHERE JSON_CONTAINS(REPLACE({}, '1}}]', '1}},{{\"b\":1}}]'), {}) + id > 5", objects("a"), objects("b")),
+        "SELECT REPEAT('a', 1000000) LIKE CONCAT('%', REPEAT('a', 30000), '_b%')".into(),
+    ] {
+        let (mut c, asked) = (s.connect(Some("test")).await, sql.clone());
+        let killer = c.0.killer();
+        let running = tokio::spawn(async move { c.run(&asked).await });
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(!running.is_finished(), "{sql} is over too soon to say anything");
+        let began = std::time::Instant::now();
+        killer.kill_query();
+        assert!(running.await.unwrap().starts_with("1317 "), "{sql}");
+        assert!(began.elapsed().as_secs() < 2, "{sql} went on for {:?}", began.elapsed());
+    }
+}
+
 /// What a dump does: everybody waits while it begins its transaction, and it reads what was there then.
 #[tokio::test]
 async fn a_dump_reads_one_moment_while_others_go_on_writing() {
