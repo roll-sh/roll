@@ -206,23 +206,35 @@ fn types_of_a_refused_execute_are_counted() {
         let s = server(Config { memory: Budget::new(bytes(1 << 20)), ..quick() }, None).await;
         let mut c = Client::with(TcpStream::connect(s.addr).await.unwrap(), CAPS | cap::QUERY_ATTRIBUTES, "app.my-1", None).await.unwrap();
         let before = LIVE.load(SeqCst);
-        for id in 1..=64u8 {
+        // Small commands: a large one needs room itself, which these leave none of.
+        for id in 1..=600u16 {
             c.command(b"\x16echo ?").await;
             for _ in 0..3 {
                 c.recv().await.unwrap();
             }
-            let count = 65_535u32;
-            let mut body = vec![0x17, id, 0, 0, 0, 8, 1, 0, 0, 0, 0xfd];
+            let count = 2_000u32;
+            let mut body = vec![0x17, id as u8, (id >> 8) as u8, 0, 0, 8, 1, 0, 0, 0, 0xfd];
             body.extend_from_slice(&count.to_le_bytes()[..3]);
             // Not NULL, and then no values.
             body.extend(std::iter::repeat_n(0, count.div_ceil(8) as usize));
             body.push(1);
             body.extend(std::iter::repeat_n([0xfd, 0, 0], count as usize).flatten());
-            assert_eq!(error(&c.ask(&body).await).0, 1835);
+            // In two pieces now and then, as a network brings them.
+            if id % 7 == 0 {
+                let mut sent = Writer::default();
+                sent.packet(|o| o.extend_from_slice(&body));
+                c.seq = 1;
+                c.io.write_all(&sent.out[..1000]).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                c.io.write_all(&sent.out[1000..]).await.unwrap();
+                assert_eq!(error(&c.recv().await.unwrap()).0, 1835);
+            } else {
+                assert_eq!(error(&c.ask(&body).await).0, 1835);
+            }
         }
         let kept = LIVE.load(SeqCst) - before;
-        println!("64 refused executes leave {kept} bytes");
-        assert!(kept < 2 * MB, "{kept} bytes, where the database may hold 1 MB");
+        println!("600 refused executes leave {kept} bytes; their types take 2,400,000");
+        assert!(kept < 3 * MB / 2, "{kept} bytes, where the database may hold 1 MB");
     });
 }
 
