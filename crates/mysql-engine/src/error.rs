@@ -10,6 +10,7 @@ pub fn from_store(e: kv_store::Error) -> Error {
         E::NoWait => Error::new(3572, e.to_string()),
         E::TooManyLocks => Error::new(1206, e.to_string()),
         E::TooLarge(_) => Error::new(1197, e.to_string()),
+        E::NoRoom => Error::new(1021, e.to_string()),
         // The connection goes on with a new transaction, or to where the database lives now.
         E::Ended(_) | E::Finished => Error::new(1213, e.to_string()),
         E::Busy(_) => Error::new(1205, e.to_string()),

@@ -90,7 +90,7 @@ async fn main() {
         let tx = begin(&db);
         tx.get_locked(&index(), &key(shuffled(i)), LockMode::Exclusive, OnLocked::Wait).await.unwrap().unwrap();
         tx.update(key(shuffled(i)), row(i)).await.unwrap();
-        tx.rollback().await;
+        tx.rollback().await.unwrap();
     }
     say("begin, lock, update, roll back", 100_000, t.elapsed());
 

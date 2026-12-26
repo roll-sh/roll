@@ -95,7 +95,7 @@ impl Session {
                 self.completed(c, more, sink).await
             }
             S::Rollback(c) => {
-                self.roll_back().await;
+                self.roll_back().await?;
                 self.completed(c, more, sink).await
             }
             S::Savepoint(name) => {
@@ -454,8 +454,9 @@ impl Session {
         let out = self.select_with(q, params, &mut env, sink).await;
         self.keep_env(env);
         let ended = self.statement_ended(&out).await;
-        self.found_rows = out?;
+        // First: a row the statement failed on may be lost.
         ended?;
+        self.found_rows = out?;
         self.row_count = -1;
         sink.done(&self.done(more)).await
     }
@@ -689,7 +690,7 @@ impl Session {
         let alone = !self.transaction.begun && self.vars.on("autocommit");
         match out {
             Ok(_) if alone => return self.commit().await,
-            Err(e) if alone || matches!(e.code, 1213 | 1053) => self.roll_back().await,
+            Err(e) if alone || matches!(e.code, 1213 | 1053) => return self.roll_back().await,
             _ => {}
         }
         Ok(())

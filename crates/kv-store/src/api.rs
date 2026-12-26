@@ -12,7 +12,8 @@ pub enum Error {
     /// 1205. The statement is to be rolled back ([`crate::Tx::rollback_to`]), the transaction lives.
     #[error("Lock wait timeout exceeded; try restarting transaction")]
     LockWaitTimeout,
-    /// 1213. The transaction was rolled back already and its locks are gone.
+    /// 1213. The transaction was rolled back already and its locks are gone. ([`Error::Gone`] comes
+    /// instead if what it saw could not be stored.)
     #[error("Deadlock found when trying to get lock; try restarting transaction")]
     Deadlock,
     /// 3572: `NOWAIT` met a lock.
@@ -21,10 +22,14 @@ pub enum Error {
     /// 1206. The statement is to be rolled back.
     #[error("The total number of locks exceeds the lock table size")]
     TooManyLocks,
-    /// The transaction wrote more than the node lets one spill, or has room for. It is to be rolled
-    /// back.
-    #[error("the transaction is too large: more than {0} bytes of changes")]
+    /// The open transactions of the database changed more than they may keep. This one is to be
+    /// rolled back.
+    #[error("the changes of open transactions are too large: more than {0} bytes")]
     TooLarge(u64),
+    /// All databases' open transactions together changed more than the node keeps. This one is to be
+    /// rolled back, and may go through later.
+    #[error("this server has no room for a large transaction at the moment")]
+    NoRoom,
     /// The transaction was forgotten: nothing used it for [`StoreOptions::tx_idle`], and it was rolled
     /// back, its locks gone. Never a deadlock, and nothing to try again unasked: the client believes
     /// that it's still in it.
@@ -59,8 +64,10 @@ pub struct StoreOptions {
     pub disk_cache: Option<(PathBuf, u64)>,
     /// A database writes its memory out once it holds this much.
     pub memtable_bytes: usize,
-    /// All databases' unflushed memory: over it, the largest is written out; at twice as much
-    /// commits wait for that.
+    /// All databases' unflushed memory: over it, the largest is written out. At twice as much the
+    /// commits of those databases wait that have more than their share of it, so that one whose
+    /// tables storage doesn't take holds up only itself. (Its uploads end with the storage client's
+    /// own timeout and are tried again.)
     pub memtables_bytes: usize,
     /// Databases whose tables are merged at the same time.
     pub merges: usize,
@@ -68,13 +75,14 @@ pub struct StoreOptions {
     pub tx_memory: usize,
     /// Where large transactions spill. `None`: a transaction is refused at `tx_memory`.
     pub spill_dir: Option<PathBuf>,
-    /// The most one transaction may spill.
+    /// The most the open transactions of one database may have spilled together: well below
+    /// `spill_bytes_all`, or a database could refuse the others theirs.
     pub spill_bytes: u64,
     /// The most all transactions of the node may have spilled.
     pub spill_bytes_all: u64,
-    /// The most locks the transactions of one database may hold together: rows, and stretches of an
-    /// index. (A scan's locks at REPEATABLE READ are one stretch.) About 150 bytes each.
-    pub max_locks: usize,
+    /// Memory for the locks the transactions of one database hold: rows, and stretches of an index.
+    /// (A scan's locks at REPEATABLE READ are one stretch.) Each takes its key and about 150 bytes.
+    pub lock_bytes: usize,
     /// A transaction that nothing used for this long is rolled back. The time starts when the last
     /// call and the last [`crate::InUse`] are over.
     pub tx_idle: Duration,
@@ -101,7 +109,7 @@ impl Default for StoreOptions {
             spill_dir: None,
             spill_bytes: 16 << 30,
             spill_bytes_all: 64 << 30,
-            max_locks: 1 << 20,
+            lock_bytes: 64 << 20,
             tx_idle: Duration::from_secs(600),
             table_bytes: 32 << 20,
             block_bytes: 32 << 10,
