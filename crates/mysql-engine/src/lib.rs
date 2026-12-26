@@ -30,6 +30,7 @@ mod rows;
 mod session;
 mod show;
 mod statement;
+mod temporary;
 mod typing;
 mod upkeep;
 mod userlocks;

@@ -92,6 +92,9 @@ impl Session {
 
     /// The base table of a locked name.
     async fn base_table(&self, n: &Name) -> Result<Table> {
+        if self.temporary.get(n).is_some() {
+            return Err(Error::unsupported("changing the definition of a temporary table"));
+        }
         self.schema(&n.schema).await?;
         match self.engine.catalog.relation(&n.schema, &n.name).await?.as_deref() {
             Some(Relation::Table(t)) => Ok(t.clone()),
@@ -180,15 +183,16 @@ impl Session {
     // -- tables
 
     async fn create_table(&mut self, c: &ast::CreateTable) -> Result<u64> {
-        if c.temporary {
-            return Err(Error::unsupported("CREATE TEMPORARY TABLE"));
-        }
         if c.duplicates.is_some() {
             return Err(Error::unsupported("CREATE TABLE ... IGNORE or REPLACE SELECT"));
         }
         let name = self.full_name(&c.name)?;
         let like = c.like.as_ref().map(|n| self.full_name(n)).transpose()?;
-        let _held = self.lock_names(std::slice::from_ref(&name)).await?;
+        // A temporary table is nobody else's: its name needs no lock, and may be another table's too.
+        let _held = if c.temporary { vec![] } else { self.lock_names(std::slice::from_ref(&name)).await? };
+        if c.temporary && c.elements.iter().any(|e| matches!(e, ast::TableElement::ForeignKey(_))) {
+            return Err(Error::new(1215, "Cannot add foreign key constraint"));
+        }
         // Parents stay as they are until their child is there.
         let parents: Vec<Name> = c.elements.iter().filter_map(|e| match e {
             ast::TableElement::ForeignKey(f) => Some(self.full_name(&f.references.table)),
@@ -200,7 +204,11 @@ impl Session {
             None => None,
         };
         let schema = self.schema(&name.schema).await?;
-        if self.engine.catalog.relation(&name.schema, &name.name).await?.is_some() {
+        let there = match c.temporary {
+            true => self.temporary.get(&name).is_some(),
+            false => self.engine.catalog.relation(&name.schema, &name.name).await?.is_some(),
+        };
+        if there {
             let e = Error::new(1050, format!("Table '{}' already exists", name.name));
             if !c.if_not_exists {
                 return Err(e);
@@ -211,7 +219,10 @@ impl Session {
         let now_ms = now_micros() / 1000;
         let mut table = match &like {
             Some(n) => {
-                let t = self.base_table(n).await?;
+                let t = match self.temporary.table(n) {
+                    Some(t) => t.clone(),
+                    None => self.base_table(n).await?,
+                };
                 let mut t = Table { schema: name.schema.clone(), version: 1, created_ms: now_ms, stats: None, foreign_keys: vec![], ..t };
                 // The names the server made for its checks are made again.
                 for (n, c) in t.checks.iter_mut().enumerate() {
@@ -244,24 +255,47 @@ impl Session {
         }
         self.check_parents(&table, None).await?;
         self.rules_of(&table).await?;
+        if c.temporary {
+            let table = self.add_temporary(name.clone(), table).await?;
+            self.start_counter(&table, c).await?;
+            let Some(q) = &c.query else { return Ok(0) };
+            // Its rows are the session's transaction's, and so is what they are read from.
+            self.open_transaction()?;
+            let tx = self.transaction.tx.take().expect("just opened");
+            let start = tx.statement();
+            let filled = self.fill_table(&tx, &table, q).await;
+            let filled = crate::statement::undone(&tx, start, filled);
+            self.transaction.tx = Some(tx);
+            self.statement_ended(&filled).await?;
+            if filled.is_err() {
+                self.drop_temporary(&name).await?;
+            }
+            return filled;
+        }
         let engine = self.engine.clone();
         let mut change = engine.catalog.change()?;
         table.id = change.new_table_id().await?;
-        let id = table.id;
         let rows = match &c.query {
-            Some(q) => self.fill_table(&mut change, &table, q).await?,
+            Some(q) => self.fill_table(&change.tx, &table, q).await?,
             None => 0,
         };
-        change.put_table(table, None).await?;
+        change.put_table(table.clone(), None).await?;
         change.commit().await?;
-        if let Some(n) = ddl::auto_increment_option(&c.options).filter(|n| *n > 1) {
-            self.engine.db.counter(id as u64).await.map_err(from_store)?.set(n);
-        }
+        self.start_counter(&table, c).await?;
         Ok(rows)
     }
 
+    /// `AUTO_INCREMENT = n` of a new table.
+    async fn start_counter(&self, t: &Table, c: &ast::CreateTable) -> Result<()> {
+        if let Some(n) = ddl::auto_increment_option(&c.options).filter(|n| *n > 1) {
+            let counter = self.engine.db.counter(t.id as u64).await.map_err(from_store)?;
+            counter.set(n.max(counter.next()));
+        }
+        Ok(())
+    }
+
     /// `CREATE TABLE … SELECT`'s rows, in a table nobody sees yet.
-    async fn fill_table(&mut self, change: &mut Change<'_>, t: &Table, q: &ast::Query) -> Result<u64> {
+    async fn fill_table(&mut self, tx: &kv_store::Tx, t: &Table, q: &ast::Query) -> Result<u64> {
         let mut env = self.env();
         env.writing = true;
         let plan = self.bind_query(&env, q).await?;
@@ -272,8 +306,8 @@ impl Session {
         let auto = t.columns.iter().position(|c| c.auto_increment);
         let counter = self.engine.db.counter(t.id as u64).await.map_err(from_store)?;
         let hidden = self.engine.db.counter(t.id as u64 | crate::statement::HIDDEN).await.map_err(from_store)?;
-        let mut cx = Cx::new(&change.tx, &mut env, &mut self.user_vars, &self.killer, &self.engine.work);
-        let w = Writer { rows: &to, tx: &change.tx };
+        let mut cx = Cx::new(tx, &mut env, &mut self.user_vars, &self.killer, &self.engine.work);
+        let w = Writer { rows: &to, tx: tx };
         let mut run = crate::exec::Run::new(&plan);
         let mut count = 0;
         while let Some(rows) = run.next(&mut cx).await? {
@@ -308,18 +342,27 @@ impl Session {
     }
 
     async fn drop_relations(&mut self, names: &[ast::ObjectName], if_exists: bool, temporary: bool, views: bool) -> Result<u64> {
-        if temporary {
-            return Err(Error::unsupported("DROP TEMPORARY TABLE"));
-        }
-        let names = names.iter().map(|n| self.full_name(n)).collect::<Result<Vec<_>>>()?;
+        let mut names = names.iter().map(|n| self.full_name(n)).collect::<Result<Vec<_>>>()?;
         for (n, name) in names.iter().enumerate() {
             if names[..n].contains(name) {
                 return Err(Error::new(1066, format!("Not unique table/alias: '{}'", name.name)));
             }
         }
+        let mut missing = Vec::new();
+        if !views {
+            // A temporary table goes before another of its name does.
+            let mut left = Vec::new();
+            for n in names {
+                match self.temporary.get(&n).is_some() {
+                    true => drop(self.drop_temporary(&n).await?),
+                    false if temporary => missing.push(format!("{}.{}", n.schema, n.name)),
+                    false => left.push(n),
+                }
+            }
+            names = left;
+        }
         let _held = self.lock_names(&names).await?;
         let mut found = Vec::new();
-        let mut missing = Vec::new();
         for n in &names {
             self.schema(&n.schema).await?;
             match self.engine.catalog.relation(&n.schema, &n.name).await? {
@@ -345,6 +388,9 @@ impl Session {
                 }
             }
         }
+        if found.is_empty() {
+            return Ok(0);
+        }
         let mut c = self.engine.catalog.change()?;
         for r in &found {
             match &**r {
@@ -360,6 +406,9 @@ impl Session {
     /// The same definition with a new id: the old rows go as a range, and the counter starts again.
     async fn truncate(&mut self, name: &ast::ObjectName) -> Result<u64> {
         let name = self.full_name(name)?;
+        if self.empty_temporary(&name).await? {
+            return Ok(0);
+        }
         let _held = self.lock_names(std::slice::from_ref(&name)).await?;
         let old = self.base_table(&name).await?;
         if self.vars.on("foreign_key_checks") {

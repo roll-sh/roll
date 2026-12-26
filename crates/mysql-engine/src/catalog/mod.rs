@@ -367,6 +367,8 @@ pub mod keys {
     const COUNTER: u8 = 3;
     const STATS: u8 = 4;
     const CHILD: u8 = 5;
+    /// (6 is stored programs'.)
+    const TEMPORARY: u8 = 7;
     const ROWS: u8 = 16;
 
     pub fn schema(name: &str) -> Vec<u8> {
@@ -398,6 +400,20 @@ pub mod keys {
 
     pub fn children(parent: &crate::names::Name) -> Vec<u8> {
         [&[CHILD], parent.schema.as_bytes(), &[0], parent.name.as_bytes(), &[0]].concat()
+    }
+
+    /// A temporary table that somebody made.
+    pub fn temporary(table: u32) -> Vec<u8> {
+        [&[TEMPORARY][..], &table.to_be_bytes()].concat()
+    }
+
+    pub fn temporaries() -> Vec<u8> {
+        vec![TEMPORARY]
+    }
+
+    /// All indexes of a table.
+    pub fn table(table: u32) -> Vec<u8> {
+        [&[ROWS][..], &table.to_be_bytes()].concat()
     }
 
     pub fn stats(table: u32) -> Vec<u8> {

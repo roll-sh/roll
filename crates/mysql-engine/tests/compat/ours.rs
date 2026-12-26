@@ -28,7 +28,7 @@ impl Server {
         let store = kv_store::Store::new(log, Default::default()).expect("a store");
         store.create("mysql/one", Duration::from_secs(3600)).await.expect("a database");
         let config = Config { default_database: Some("one".into()), ..Config::default() };
-        let node = Node::new(config, Arc::new(Root(Secret::digests("root"))), Mysql { store });
+        let node = Node::new(config, Arc::new(Root(Secret::digests("root"))), Mysql { store, work: mysql_engine::Work::new(Default::default()) });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("a port");
         let url = format!("mysql://root:root@{}", listener.local_addr().unwrap());
         let task = tokio::spawn(async move {

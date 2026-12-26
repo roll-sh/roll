@@ -180,8 +180,15 @@ impl Session {
             | S::DropTable { .. } | S::TruncateTable(_) | S::RenameTable(_) | S::CreateIndex(_) | S::DropIndex { .. }
             | S::CreateView(_) | S::AlterView(_) | S::DropView { .. } => {
                 self.may_write()?;
-                // DDL ends the transaction, whatever becomes of it.
-                self.commit().await?;
+                // DDL ends the transaction, whatever becomes of it. Of temporary tables it doesn't.
+                let own = match &s.kind {
+                    S::CreateTable(c) => c.temporary,
+                    S::DropTable { temporary, .. } => *temporary,
+                    _ => false,
+                };
+                if !own {
+                    self.commit().await?;
+                }
                 let done = self.define(s, text, more).await?;
                 self.row_count = done.affected_rows as i64;
                 sink.done(&done).await
@@ -280,6 +287,9 @@ impl Session {
         }
         if n.schema.eq_ignore_ascii_case("sys") {
             return Err(Error::unsupported(format!("the table {}.{}", n.schema, n.name)));
+        }
+        if let Some(t) = self.temporary.get(n) {
+            return Ok(Some(t.clone()));
         }
         // Between LOCK TABLES and UNLOCK TABLES a session has those tables and no others.
         if !self.locked.is_empty() {
@@ -577,7 +587,8 @@ impl Session {
             if !changes && family.members.contains_key(&me) {
                 continue;
             }
-            let children = if checks && changes { self.engine.catalog.children(&me).await?.to_vec() } else { vec![] };
+            // (A temporary table has no children: they are those of the table it hides.)
+            let children = if checks && changes && self.temporary.get(&me).is_none() { self.engine.catalog.children(&me).await?.to_vec() } else { vec![] };
             if checks {
                 for (n, changes) in children.iter().map(|n| (n.clone(), true)).chain(t.foreign_keys.iter().map(|f| (parent_of(f), false))) {
                     if seen.get(&n).is_some_and(|before| *before || !changes) {
@@ -785,7 +796,7 @@ async fn send_rows(cx: &mut Cx<'_>, plan: &Query, columns: &[Column], results: O
 
 /// A statement that failed did nothing: back to where it began. A deadlock took the whole transaction
 /// with it already, and of a store that is gone there's nothing to undo.
-fn undone<T>(tx: &kv_store::Tx, start: kv_store::Savepoint, out: Result<T>) -> Result<T> {
+pub(crate) fn undone<T>(tx: &kv_store::Tx, start: kv_store::Savepoint, out: Result<T>) -> Result<T> {
     if let Err(e) = &out {
         if !matches!(e.code, 1213 | 1053) {
             tx.rollback_to(start).map_err(from_store)?;

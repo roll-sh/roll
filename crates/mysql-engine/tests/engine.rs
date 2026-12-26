@@ -66,12 +66,31 @@ async fn a_changed_row_is_read_once_by_every_index() {
 }
 
 #[tokio::test]
+async fn temporary_tables_are_one_sessions() {
+    let s = Server::start().await;
+    let (mut a, mut b) = (s.connect(Some("test")).await, s.connect(Some("test")).await);
+    a.run("CREATE TABLE t (id INT PRIMARY KEY, n INT); INSERT INTO t VALUES (1, 1)").await;
+    // Within a transaction, whose rows it is made of and which goes on.
+    assert_eq!(a.run("BEGIN; INSERT INTO t VALUES (2, 2); CREATE TEMPORARY TABLE t (KEY (n)) SELECT id, n * 10 AS n FROM t").await, "ok 0\nok 1\nok 2");
+    assert_eq!(a.run("SELECT * FROM t WHERE n > 0; ROLLBACK").await, "1|10\n2|20\nok 0");
+    assert_eq!(a.run("INSERT INTO t VALUES (7, 70); SELECT * FROM t").await, "ok 1\n7|70");
+    assert_eq!(b.run("SELECT * FROM t; SHOW TABLES").await, "1|1\nt");
+    let (why, session) = *a.0.sleep().err().unwrap();
+    assert_eq!(why, Awake::TemporaryTable);
+    a.0 = session;
+    assert_eq!(a.run("DROP TEMPORARY TABLE t; SELECT * FROM t; DROP TEMPORARY TABLE t").await, "ok 0\n1|1\n1051 Unknown table 'test.t'");
+    a.run("CREATE TEMPORARY TABLE x (id INT AUTO_INCREMENT PRIMARY KEY); INSERT INTO x VALUES (), ()").await;
+    a.0.reset().await.unwrap();
+    assert_eq!(a.run("SELECT * FROM x").await, "1146 Table 'test.x' doesn't exist");
+}
+
+#[tokio::test]
 async fn a_snapshot_never_sees_a_copied_table_as_empty() {
     let s = Server::start().await;
     let (mut a, mut b) = (s.connect(Some("test")).await, s.connect(Some("test")).await);
     a.run("CREATE TABLE t (id INT PRIMARY KEY, n INT); INSERT INTO t VALUES (1, 1); CREATE TABLE u (id INT PRIMARY KEY)").await;
     assert_eq!(a.run("BEGIN; SELECT * FROM u").await, "ok 0");
-    b.run("ALTER TABLE t MODIFY n BIGINT; ALTER TABLE u ADD n INT").await;
+    b.run("ALTER TABLE t MODIFY n BIGINT").await;
     assert_eq!(a.run("SELECT * FROM t").await, "1412 Table definition has changed, please retry transaction");
 }
 

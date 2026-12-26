@@ -76,7 +76,11 @@ impl Session {
                             Some(_) => self.engine.db.counter(t.id as u64).await.map_err(from_store)?.next(),
                             None => 1,
                         };
-                        let row = vec![text(&t.name), text(&create_table(t, next)?)];
+                        let mut sql = create_table(t, next)?;
+                        if self.temporary.get(&n).is_some() {
+                            sql.insert_str("CREATE ".len(), "TEMPORARY ");
+                        }
+                        let row = vec![text(&t.name), text(&sql)];
                         self.table(&[text_column("Table", 64), text_column("Create Table", 1024)], vec![row], more, sink).await
                     }
                     Relation::View(v) => self.show_create_view(v, more, sink).await,
@@ -282,6 +286,9 @@ impl Session {
     async fn relation_named(&mut self, n: &Name) -> Result<Arc<Relation>> {
         if crate::info::is_system(&n.schema) {
             return self.information(n).await.map(Arc::new);
+        }
+        if let Some(t) = self.temporary.get(n) {
+            return Ok(t.clone());
         }
         let _held = self.lock_name(n.clone(), Mode::Use).await?;
         match self.engine.catalog.relation(&n.schema, &n.name).await? {

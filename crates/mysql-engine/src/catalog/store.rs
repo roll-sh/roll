@@ -13,6 +13,7 @@ use mysql_types::{Error, Result};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -28,6 +29,8 @@ pub struct Catalog {
     relations: Mutex<HashMap<String, HashMap<String, Arc<Relation>>>>,
     /// The tables whose foreign keys name a table.
     children: Mutex<HashMap<Name, Arc<[Name]>>>,
+    /// Temporary tables that a crash left are gone.
+    pub swept: AtomicBool,
     /// When a table got other rows or a new index, by name: a snapshot from before hasn't got them. Kept
     /// for as long as the engine is open, which is as long as a transaction can be.
     moved: Mutex<HashMap<Name, Instant>>,
@@ -37,7 +40,7 @@ pub struct Catalog {
 
 impl Catalog {
     pub fn new(db: Db) -> Catalog {
-        Catalog { db, schemas: Mutex::default(), relations: Mutex::default(), children: Mutex::default(), counts: Mutex::default(), moved: Mutex::default() }
+        Catalog { db, schemas: Mutex::default(), relations: Mutex::default(), children: Mutex::default(), counts: Mutex::default(), swept: AtomicBool::new(false), moved: Mutex::default() }
     }
 
     pub async fn schema(&self, name: &str) -> Result<Option<Arc<Schema>>> {
@@ -152,7 +155,7 @@ impl Catalog {
         found.map(|b| parse(&b)).transpose()
     }
 
-    async fn list<T: DeserializeOwned>(&self, prefix: Vec<u8>) -> Result<Vec<T>> {
+    pub async fn list<T: DeserializeOwned>(&self, prefix: Vec<u8>) -> Result<Vec<T>> {
         let tx = self.db.begin(TxOptions::default()).map_err(from_store)?;
         let mut out = Vec::new();
         let mut rows = tx.scan(KeyRange::from(Span::prefix(prefix)), ScanOptions::default()).map_err(from_store)?;
@@ -254,6 +257,11 @@ impl Change<'_> {
         self.drop_rows(t)?;
         self.tx.load(keys::stats(t.id).into(), None).await.map_err(from_store)?;
         self.forget(&t.schema, &t.name).await
+    }
+
+    /// A temporary table's id is known, or no more.
+    pub async fn mark_temporary(&self, table: u32, there: bool) -> Result<()> {
+        self.write(keys::temporary(table), there.then_some(&table)).await
     }
 
     /// Every row and index entry of a table whose id nobody will use again.

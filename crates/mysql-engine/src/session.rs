@@ -4,6 +4,7 @@ use crate::api::{Access, Asleep, Awake, Column, Done, Killer, Login, Param, Prep
 use crate::engine::Engine;
 use crate::error::{from_parser, from_store};
 use crate::names::{Held, Mode, Name};
+use crate::temporary::Temporary;
 use crate::userlocks::UserLocks;
 use crate::vars::Vars;
 use kv_store::{Isolation, Savepoint, Tx, TxOptions};
@@ -27,6 +28,7 @@ pub struct Session {
     /// LOCK TABLES'.
     pub(crate) locked: Vec<Held>,
     pub(crate) user_locks: UserLocks,
+    pub(crate) temporary: Temporary,
     prepared: BTreeMap<u32, Statement>,
     next_statement: u32,
     pub(crate) last_insert_id: u64,
@@ -82,7 +84,7 @@ impl Session {
         }
         let user_locks = UserLocks::new(engine.user_locks.clone(), login.connection_id);
         Session {
-            engine, locked: Vec::new(), user_locks, login, database: None, killer, vars, user_vars: HashMap::new(), transaction: Transaction::default(),
+            engine, locked: Vec::new(), user_locks, temporary: Temporary::default(), login, database: None, killer, vars, user_vars: HashMap::new(), transaction: Transaction::default(),
             prepared: BTreeMap::new(), next_statement: 1, last_insert_id: 0, found_rows: 0, row_count: 0, warnings: Warnings::default(), text: Default::default(),
         }
     }
@@ -206,6 +208,7 @@ impl Session {
     /// `COM_RESET_CONNECTION`: as if just connected, without another login.
     pub async fn reset(&mut self) -> Result<()> {
         self.roll_back();
+        self.drop_all_temporary().await;
         let (login, engine) = (self.login.clone(), self.engine.clone());
         // The current database is the one thing that stays.
         let database = self.database.clone();
@@ -281,6 +284,7 @@ impl Session {
         match () {
             _ if self.in_transaction() => Some(Awake::Transaction),
             _ if !self.locked.is_empty() => Some(Awake::LockTables),
+            _ if !self.temporary.is_empty() => Some(Awake::TemporaryTable),
             _ if !self.user_locks.is_empty() => Some(Awake::UserLock),
             _ => None,
         }
@@ -289,6 +293,7 @@ impl Session {
     /// The connection closed: roll back, let locks and temporary tables go.
     pub async fn end(mut self) {
         self.roll_back();
+        self.drop_all_temporary().await;
     }
 
     // -- a command's beginning
