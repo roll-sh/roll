@@ -1069,8 +1069,11 @@ async fn write_changeset(
     let mut w = write_files(&b)?;
     w.changeset = None;
     let cs = code.write(&r, &caller, &w).await?;
-    // It's written: its answer waits for room rather than fail (a retry would write it again).
-    Ok((StatusCode::CREATED, Json(code.changeset_json(&r, &cs, None).await?)))
+    // The content is stored: not held while the answer is made.
+    drop((b, w));
+    // It's written, so its answer never fails for want of room (a retry would write it again): its
+    // patches are null then.
+    Ok((StatusCode::CREATED, Json(code.changeset_json(&r, &cs, crate::diff_room::WRITTEN).await?)))
 }
 
 /// 200 for a landing, 202 when it was queued.

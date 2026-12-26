@@ -1,7 +1,7 @@
 //! Reading code: refs, trees (with the last change per entry), files, READMEs, history, diffs,
 //! languages and contributors.
 
-use crate::diff_room;
+use crate::diff_room::{self, Full, ROOM};
 use crate::model::RepoRow;
 use crate::render::{self, LinkBase};
 use crate::service::short_ref;
@@ -11,7 +11,6 @@ use code_store::{ChangesetId, ChangesetInfo, DirEntry, EntryKind, FileDiff, File
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
-use std::time::Duration;
 
 /// First-parent changesets scanned to find the last change of each tree entry.
 const LAST_CHANGE_SCAN: usize = 5_000;
@@ -799,8 +798,8 @@ impl Code {
 
     /// Renames with edits among what [`renames`] left apart: added and deleted regular files paired
     /// by their bytes (`Store::similar_pairs`, git's 50% similarity), each added one keeping its place.
-    /// `wait`: for room ([`diff_room`]).
-    async fn similar_renames(&self, r: &RepoRow, diffs: Vec<Renamed>, wait: Option<Duration>) -> Result<Vec<Renamed>> {
+    /// `full`: when there's no room ([`diff_room`]).
+    async fn similar_renames(&self, r: &RepoRow, diffs: Vec<Renamed>, full: Full) -> Result<Vec<Renamed>> {
         let regular = |m: Option<code_store::Mode>| matches!(m, Some(code_store::Mode::Regular | code_store::Mode::Executable));
         let (mut adds, mut dels) = (Vec::new(), Vec::new());
         for (i, (d, from)) in diffs.iter().enumerate() {
@@ -812,9 +811,10 @@ impl Code {
         }
         let a: Vec<_> = adds.iter().map(|&(_, o)| o).collect();
         let d: Vec<_> = dels.iter().map(|&(_, o)| o).collect();
-        let pairs = {
-            let _room = diff_room::ROOM.take(self.store.similar_bytes(&r.id, &a, &d)?, wait).await?;
-            self.store.similar_pairs(&r.id, &a, &d).await?
+        // The room goes along: the comparing holds it to its end, also when the reader went away.
+        let pairs = match ROOM.take(self.store.similar_bytes(&r.id, &a, &d)?, full).await? {
+            Some(room) => self.store.similar_pairs(&r.id, &a, &d, room).await?,
+            None => Vec::new(),
         };
         if pairs.is_empty() {
             return Ok(diffs);
@@ -834,8 +834,8 @@ impl Code {
         Ok(out)
     }
 
-    /// Each file with its patch. `wait`: for room ([`diff_room`]), held until they're all made.
-    async fn file_diffs(&self, r: &RepoRow, diffs: Vec<Renamed>, wait: Option<Duration>) -> Result<Vec<Value>> {
+    /// Each file with its patch. `full`: when there's no room ([`diff_room`]), held until they're all made.
+    async fn file_diffs(&self, r: &RepoRow, diffs: Vec<Renamed>, full: Full) -> Result<Vec<Value>> {
         // The same bytes under a new name: nothing to show but the move (and a mode change).
         let same = |d: &FileDiff, from: &Option<FileDiff>| from.as_ref().is_some_and(|f| f.old_oid == d.new_oid);
         let shown: Vec<FileDiff> = diffs
@@ -848,8 +848,11 @@ impl Code {
                 None => d.clone(),
             })
             .collect();
-        let _room = diff_room::ROOM.take(self.store.diff_bytes(&r.id, &shown, MAX_PATCH_BLOB)?, wait).await?;
-        let mut patches = self.store.unified_diffs(&r.id, &shown, MAX_PATCH_BLOB).await?.into_iter();
+        let mut patches = match ROOM.take(self.store.diff_bytes(&r.id, &shown, MAX_PATCH_BLOB)?, full).await? {
+            Some(room) => self.store.unified_diffs(&r.id, &shown, MAX_PATCH_BLOB, Arc::new(room)).await?,
+            None => Vec::new(),
+        }
+        .into_iter();
         let mut out = Vec::with_capacity(diffs.len());
         for (i, (d, from)) in diffs.iter().enumerate() {
             let m = |m: Option<code_store::Mode>| m.map(|m| String::from_utf8_lossy(m.git()).into_owned());
@@ -900,7 +903,7 @@ impl Code {
 
     pub async fn changeset_view(&self, r: &RepoRow, id: &str) -> Result<Value> {
         let cs = self.resolve_rev(r, id)?;
-        let mut v = self.changeset_json(r, &cs, Some(diff_room::WAIT)).await?;
+        let mut v = self.changeset_json(r, &cs, diff_room::READ).await?;
         // The change it landed as, where one did (GitHub's "This commit was merged in #12"); a
         // pull request a host merged has no `landed_as`, so its head names it.
         let landed = |sql: &str| -> Result<Option<(i64, String, bool)>> {
@@ -915,8 +918,8 @@ impl Code {
         Ok(v)
     }
 
-    /// `wait`: how long for room when the node is busy with other diffs (`None`: its turn).
-    pub(crate) async fn changeset_json(&self, r: &RepoRow, cs: &ChangesetId, wait: Option<Duration>) -> Result<Value> {
+    /// `full`: when the node is busy with other diffs.
+    pub(crate) async fn changeset_json(&self, r: &RepoRow, cs: &ChangesetId, full: Full) -> Result<Value> {
         // Several reads of the database a file, in turn: off the async threads.
         let (store, repo, id) = (self.store.clone(), r.id.clone(), *cs);
         let (info, diffs) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
@@ -927,7 +930,7 @@ impl Code {
         .await
         .map_err(|e| Error::Internal(e.into()))??;
         let info = info.ok_or_else(|| Error::NotFound(format!("changeset {cs:?}")))?;
-        let files = self.file_diffs(r, self.similar_renames(r, renames(diffs), wait).await?, wait).await?;
+        let files = self.file_diffs(r, self.similar_renames(r, renames(diffs), full).await?, full).await?;
         let mut v = summary(&info);
         v["committer"] = serde_json::to_value(&info.committer).unwrap_or_default();
         v["files"] = Value::Array(files);
@@ -1016,11 +1019,10 @@ impl Code {
         })
         .await
         .map_err(|e| Error::Internal(e.into()))??;
-        let wait = Some(diff_room::WAIT);
-        let mut diffs = self.similar_renames(r, renames(diffs), wait).await?;
+        let mut diffs = self.similar_renames(r, renames(diffs), diff_room::READ).await?;
         let total = diffs.len();
         diffs.truncate(MAX_COMPARE_FILES);
-        let files = self.file_diffs(r, diffs, wait).await?;
+        let files = self.file_diffs(r, diffs, diff_room::READ).await?;
         Ok(json!({
             "base": cs_id(&b),
             "head": cs_id(&h),

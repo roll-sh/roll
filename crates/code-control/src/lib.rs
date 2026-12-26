@@ -495,7 +495,7 @@ impl IntoResponse for Error {
                 return r;
             }
             Error::Unavailable(_) => {
-                tracing::warn!(error = %self, "code request: database unavailable");
+                tracing::warn!(error = %self, "code request: unavailable");
                 let mut r = (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": self.to_string() }))).into_response();
                 r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
                 return r;

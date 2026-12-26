@@ -336,7 +336,7 @@ async fn a_diff_of_many_files_reads_them_together() {
     let node = slow();
     let files = node.compare(REPO, &was, &now).unwrap();
     let started = std::time::Instant::now();
-    let patches = node.unified_diffs(REPO, &files, 4_096).await.unwrap();
+    let patches = node.unified_diffs(REPO, &files, 4_096, ()).await.unwrap();
     let took = started.elapsed();
     println!("100 changed files at {READ:?} a read: {took:?}");
     assert!(took < READ * 60, "200 reads took {took:?}");
@@ -356,7 +356,7 @@ async fn a_diff_of_many_files_reads_them_together() {
     let of = |s| files.iter().filter(|d| d.status == s).filter_map(|d| d.new_oid.or(d.old_oid)).collect::<Vec<_>>();
     let (adds, dels) = (of(code_store::FileStatus::Added), of(code_store::FileStatus::Deleted));
     let started = std::time::Instant::now();
-    let pairs = node.similar_pairs(REPO, &adds, &dels).await.unwrap();
+    let pairs = node.similar_pairs(REPO, &adds, &dels, ()).await.unwrap();
     let took = started.elapsed();
     println!("15 edited moves at {READ:?} a read: {took:?}");
     assert_eq!(pairs.len(), 15);

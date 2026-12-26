@@ -526,7 +526,8 @@ Release = {id /* rel_… */, tag, name /* the tag when it has no title */, body 
 
 ```
 POST /changesets {base, message, author?: {name, email}, files: {path: {content?: string, content_b64?: string, delete?: true, mode?: "100644" | "100755" | "120000"}}} → Changeset
-     at most 10,000 files and 32 MiB a file; request bodies up to 64 MiB
+     at most 10,000 files and 32 MiB a file; request bodies up to 64 MiB. 201 once it's written: while the
+     server is busy with other large diffs its files' `patch` is null (`GET /changesets/{id}` has them)
 POST /land  {base, message, files…, ref?, bypass?} | {changeset, ref?, bypass?} →     ref defaults to the default branch
      200 {status: "landed", changeset, git_commit, ref, generation, fast_forward: bool, merged_paths: string[]}
      202 {status: "queued", position, queue_id, change: Change}   land_policy "queue", default branch: the write becomes

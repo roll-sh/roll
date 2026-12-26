@@ -486,7 +486,7 @@ impl Store {
     /// the earlier one on a tie.
     pub async fn similar_source(&self, repo: &str, blob: &Oid, candidates: &[(String, Oid)]) -> anyhow::Result<Option<String>> {
         let oids: Vec<Oid> = candidates.iter().map(|(_, o)| *o).collect();
-        Ok(self.similar_pairs(repo, &[*blob], &oids).await?.first().map(|&(_, j)| candidates[j].0.clone()))
+        Ok(self.similar_pairs(repo, &[*blob], &oids, ()).await?.first().map(|&(_, j)| candidates[j].0.clone()))
     }
 
     /// Added files (`adds`) that are deleted ones (`dels`) renamed with edits, as `(add, del)`
@@ -494,7 +494,8 @@ impl Store {
     /// the most similar first, each file in one pair at most (earlier ones on a tie). Files over
     /// 1 MB, empty or binary ones and ones under half the other's size aren't compared, and neither
     /// is anything past 400 pairs (`adds × dels`; git's `diff.renameLimit` in the same spirit).
-    pub async fn similar_pairs(&self, repo: &str, adds: &[Oid], dels: &[Oid]) -> anyhow::Result<Vec<(usize, usize)>> {
+    /// `keep` is dropped once the files' bytes are: the comparing goes on when the caller doesn't.
+    pub async fn similar_pairs(&self, repo: &str, adds: &[Oid], dels: &[Oid], keep: impl Send + 'static) -> anyhow::Result<Vec<(usize, usize)>> {
         let reads: Vec<_> = self
             .similar_reads(repo, adds, dels)?
             .into_iter()
@@ -504,6 +505,9 @@ impl Store {
         let side = |oids: &[Oid]| oids.iter().map(|o| read.get(o).filter(|b| !b.contains(&0)).cloned()).collect::<Vec<_>>();
         let (a, d) = (side(adds), side(dels));
         tokio::task::spawn_blocking(move || {
+            // Declared before the files, so dropped after them.
+            let _keep = keep;
+            let (a, d) = (a, d);
             // (similarity in thousandths, add, del)
             let mut scored = Vec::new();
             for (j, old) in d.iter().enumerate() {
@@ -597,14 +601,15 @@ impl Store {
 
     /// A unified diff of one file (`Binary files differ` for binary content).
     pub async fn unified_diff(&self, repo: &str, d: &FileDiff) -> anyhow::Result<String> {
-        let one = self.unified_diffs(repo, std::slice::from_ref(d), u64::MAX).await?;
+        let one = self.unified_diffs(repo, std::slice::from_ref(d), u64::MAX, ()).await?;
         one.into_iter().next().flatten().ok_or_else(|| anyhow::anyhow!("no diff of {}", d.path))
     }
 
     /// [`Self::unified_diff`] of each of `files`, in their order; `None` for one with a side over
     /// `max` bytes. The files are read [`DIFF_READS`] at a time (each read is a round trip to object
-    /// storage) and diffed one by one off the async threads.
-    pub async fn unified_diffs(&self, repo: &str, files: &[FileDiff], max: u64) -> anyhow::Result<Vec<Option<String>>> {
+    /// storage) and diffed one by one off the async threads. Each diff holds a clone of `keep` to its
+    /// end: it goes on when the caller doesn't.
+    pub async fn unified_diffs(&self, repo: &str, files: &[FileDiff], max: u64, keep: impl Clone + Send + 'static) -> anyhow::Result<Vec<Option<String>>> {
         let ids: Vec<Oid> = files.iter().flat_map(|d| [d.old_oid, d.new_oid]).flatten().collect();
         let sizes = self.blob_sizes(repo, &ids)?;
         let reads: Vec<_> = files
@@ -627,8 +632,13 @@ impl Store {
             let Some(sides) = reads.next().await else { break };
             out.push(match sides? {
                 Some((old, new)) => {
-                    let d = d.clone();
-                    Some(tokio::task::spawn_blocking(move || patch(&d, &old, &new)).await?)
+                    let (d, keep) = (d.clone(), keep.clone());
+                    let made = tokio::task::spawn_blocking(move || {
+                        let _keep = keep;
+                        let (old, new) = (old, new);
+                        patch(&d, &old, &new)
+                    });
+                    Some(made.await?)
                 }
                 None => None,
             });

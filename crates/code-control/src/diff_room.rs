@@ -14,8 +14,19 @@ const SMALL: u64 = 4 << 20;
 /// What the small ones, and the large ones, may take at once.
 const SMALL_LANE: u64 = 64 << 20;
 const LARGE_LANE: u64 = 256 << 20;
-/// How long a reader waits for room before a 503.
-pub(crate) const WAIT: Duration = Duration::from_secs(5);
+
+/// What happens when there's no room for a while.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Full {
+    /// A 503 after this long (a read: it can be asked again).
+    Refuse(Duration),
+    /// None after this long: the answer to a write that's done goes without its patches, for it
+    /// mustn't fail or hold its repository's handoff.
+    Without(Duration),
+}
+
+pub(crate) const READ: Full = Full::Refuse(Duration::from_secs(5));
+pub(crate) const WRITTEN: Full = Full::Without(Duration::from_secs(5));
 
 /// This node's.
 pub(crate) static ROOM: DiffRoom = DiffRoom::new();
@@ -31,16 +42,16 @@ impl DiffRoom {
         DiffRoom { small: Semaphore::const_new((SMALL_LANE >> 10) as usize), large: Semaphore::const_new((LARGE_LANE >> 10) as usize) }
     }
 
-    /// Room for work on `bytes`, held until it's dropped. `wait`: at most this long, then a 503
-    /// (`None` for the answer to a write that's done: it waits its turn).
-    pub(crate) async fn take(&self, bytes: u64, wait: Option<Duration>) -> Result<SemaphorePermit<'_>> {
+    /// Room for work on `bytes`, held until it's dropped (`None`: there was none, [`Full::Without`]).
+    pub(crate) async fn take(&self, bytes: u64, full: Full) -> Result<Option<SemaphorePermit<'_>>> {
         let (lane, all) = if bytes <= SMALL { (&self.small, SMALL_LANE) } else { (&self.large, LARGE_LANE) };
         let turn = lane.acquire_many((bytes.min(all).div_ceil(1 << 10)) as u32);
-        let got = match wait {
-            Some(d) => tokio::time::timeout(d, turn).await.map_err(|_| Error::Unavailable("this server is busy with other large diffs; try again in a few seconds".into()))?,
-            None => turn.await,
-        };
-        got.map_err(|e| Error::Internal(e.into()))
+        let (Full::Refuse(wait) | Full::Without(wait)) = full;
+        match (tokio::time::timeout(wait, turn).await, full) {
+            (Ok(got), _) => got.map(Some).map_err(|e| Error::Internal(e.into())),
+            (Err(_), Full::Without(_)) => Ok(None),
+            (Err(_), Full::Refuse(_)) => Err(Error::Unavailable("this server is busy with other large diffs; try again in a moment".into())),
+        }
     }
 }
 
@@ -51,15 +62,16 @@ mod tests {
     #[tokio::test]
     async fn large_diffs_wait_their_turn_and_small_ones_never_behind_them() {
         let room = DiffRoom::new();
-        let soon = Some(Duration::from_millis(50));
+        let soon = Full::Refuse(Duration::from_millis(50));
         // Larger than the whole lane: alone in it.
         let huge = room.take(LARGE_LANE * 4, soon).await.unwrap();
         match room.take(SMALL + 1, soon).await {
             Err(Error::Unavailable(_)) => {}
             other => panic!("no room for a second large one: {:?}", other.map(|_| ())),
         }
+        assert!(room.take(SMALL + 1, Full::Without(Duration::from_millis(50))).await.unwrap().is_none(), "a write's answer never fails");
         // With one more large one waiting too, a commit's page goes on.
-        let (next, small) = tokio::join!(room.take(LARGE_LANE, Some(Duration::from_secs(20))), async {
+        let (next, small) = tokio::join!(room.take(LARGE_LANE, Full::Refuse(Duration::from_secs(20))), async {
             let small = room.take(SMALL, soon).await;
             drop(huge);
             small
