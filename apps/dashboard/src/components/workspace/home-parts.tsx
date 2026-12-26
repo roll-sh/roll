@@ -1,9 +1,20 @@
+import { useRouter } from "@tanstack/react-router";
 import { ArrowRight, Check } from "lucide-react";
 import { Suspense, useState, type ReactNode, type Ref } from "react";
 import { Link } from "@/components/link";
 import type { Step } from "@/lib/home-overview";
-import { lastOf, usePlace } from "@/lib/kept-place";
+import { lastOf, placeScript, useEarly, usePlace } from "@/lib/kept-place";
 import { Skeleton } from "../loading";
+
+/** One line of what needs somebody, with the air around it (px): most who come have one. */
+export const NOTES = 64;
+const EARLY = import.meta.env.SSR ? placeScript("wants", NOTES) : "";
+/** Those lines' place in the server's HTML, right behind their list, so nothing under it moves once the page's code is here. Gone by then. */
+export function NotesPlace() {
+  const nonce = useRouter().options?.ssr?.nonce;
+  const early = useEarly();
+  return early && <script nonce={nonce} suppressHydrationWarning dangerouslySetInnerHTML={{ __html: EARLY }} />;
+}
 
 /** A part of Home: its name, something beside it, and its rows straight on the page. */
 export function Section({ title, aside, order = "", ref, children }: { title: string; aside?: ReactNode; /** Its place where the page is one column: an `order-…`. */ order?: string; ref?: Ref<HTMLElement>; children: ReactNode }) {
@@ -66,8 +77,8 @@ export function Again({ run }: { run: () => Promise<void> }) {
 
 /** The numbers' place in one Home, by whose it is. */
 export const daysOf = (scope: string) => `${scope}/days`;
-/** Home's numbers while they, or their code (`home-numbers.tsx`, loaded on its own), are read: as high as they'll be. `payers`: who the first of them is split by. */
-export function NumbersSkeleton({ ref, readings = 1, payers = [] }: { ref?: Ref<HTMLElement>; readings?: number; payers?: readonly string[] }) {
+/** Home's numbers while they, or their code (`home-numbers.tsx`, loaded on its own), are read: as high as they'll be, with the readings most have (two rows of them on a phone). `payers`: who the first of them is split by. */
+export function NumbersSkeleton({ ref, readings = 3, payers = [] }: { ref?: Ref<HTMLElement>; readings?: number; payers?: readonly string[] }) {
   return (
     <section ref={ref} aria-label="Last 30 days" aria-busy className="[container:rb/inline-size]">
       <h2 className="mb-3 flex min-h-8 items-center text-[15px] font-[555] tracking-[-0.025em]">Last 30 days</h2>
@@ -100,7 +111,7 @@ export function NumbersSkeleton({ ref, readings = 1, payers = [] }: { ref?: Ref<
   );
 }
 /** Those, before the code that draws the real ones is here. */
-export const NumbersComing = ({ scope }: { scope: string }) => <NumbersSkeleton ref={usePlace(daysOf(scope), "grey")} />;
+export const NumbersComing = ({ scope }: { scope: string }) => <NumbersSkeleton ref={usePlace(daysOf(scope), "grey", lastOf(daysOf(scope)))} />;
 
 type Act = { label: string; href?: string; run?: () => void };
 const Do = ({ act: a, className, children }: { act: Act; className: string; children: ReactNode }) =>
@@ -177,17 +188,19 @@ export function NextSteps({ steps, act, whole, grey }: { steps: Step[]; act: Rec
 
 /**
  * Those as one line, which has its place while it isn't known yet whether one of them is open (`waits`): where the last
- * visit in this browser had it, or where one is whatever is still being read (`sure`). `lost`: what's missing couldn't
- * be read, so the line goes by the rest.
+ * visit in this browser had it, or where one is whatever is still being read (`sure`). The first visit only has its
+ * room, which stays for that one when every step turns out to be done (`over`). `lost`: what's missing couldn't be read,
+ * so the line goes by the rest.
  */
-export function StepsLine({ part, waits, sure, lost, ...line }: { part: string; waits: boolean; sure: boolean; lost: boolean; steps: Step[]; act: Record<Step["key"], Act> }) {
-  const [before] = useState(() => lastOf(part) === "there");
-  const there = !waits || sure || before;
-  const place = usePlace<HTMLDivElement>(part, !waits ? "here" : there && !lost ? "grey" : "lost", "there");
-  if (!there) return null;
+export function StepsLine({ part, waits, sure, lost, over = false, ...line }: { part: string; waits: boolean; sure: boolean; lost: boolean; over?: boolean; steps: Step[]; act: Record<Step["key"], Act> }) {
+  const [before] = useState(() => lastOf(part));
+  const [held] = useState(waits && !over && before === undefined);
+  const there = !over && (!waits || sure || before === "there");
+  const place = usePlace<HTMLDivElement>(part, !there || (waits && lost) ? "lost" : waits ? "grey" : "here", "there");
+  if (!there && !held) return null;
   return (
-    <div ref={place}>
-      <NextSteps {...line} whole={false} grey={waits && !lost} />
+    <div ref={place} aria-hidden={!there || undefined} className={there ? "" : "invisible"}>
+      <NextSteps key={String(there)} {...line} whole={false} grey={!there || (waits && !lost)} />
     </div>
   );
 }

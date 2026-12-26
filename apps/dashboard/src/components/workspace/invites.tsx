@@ -5,6 +5,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Link } from "@/components/link";
 import { accountsApi, useSession } from "@/lib/accounts-api";
 import { orgsApi, type OrgInvite, type OrgRole } from "@/lib/orgs-api";
+import { invitesRead } from "@/lib/home-waiting";
 import { addOrg, loadOrgs } from "@/lib/org-scope";
 import { useKnown } from "@/lib/known";
 import { showNotice } from "@/lib/notice";
@@ -74,6 +75,7 @@ export function Invites({ token: linked, orgToken: orgLinked }: { token?: string
   }, [signedOut, token]);
   const [list, setList] = useState<Invite[] | null>(null);
   const [orgList, setOrgList] = useState<OrgInvite[] | null>(null);
+  useEffect(() => invitesRead(orgList, list), [orgList, list]);
   const [error, setError] = useState<string | null>(null);
   /** The last time they were read, they weren't. */
   const [failed, setFailed] = useState(false);

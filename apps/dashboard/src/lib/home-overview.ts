@@ -70,15 +70,21 @@ export interface Attention {
 
 const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
 
+/** "Alerts", "Alerts and Invites", "Alerts, Invites and 2 more". */
+const named = (all: readonly string[]) => (all.length < 3 ? all.join(" and ") : `${all[0]}, ${all[1]} and ${all.length - 2} more`);
+
 /**
- * How things are, in a sentence. While a product in these projects is `late` no number is said, or another
- * one would come after it, and one that couldn't be read (`lost`) isn't called working.
+ * How things are, in a sentence. While a product in these projects is `late`, or something that could still add
+ * to the number is (`checking`), no number is said, or another one would come after it, and nothing is called
+ * working. Nor is it with one that couldn't be read (`lost`).
  */
-export function headline(n: number, { more, fresh, needed, late, lost }: { /** Not everything was asked yet, so another number would come after this one. */ more: boolean; fresh: boolean; /** Else it's broken where they may only look. */ needed: boolean; late: readonly string[]; lost: readonly string[] }): string {
-  if (n === 1 || (n && late.length)) return `${more || late.length ? "Something" : "One thing"} ${needed ? "needs you" : "is broken"}`;
+export function headline(n: number, { more, fresh, needed, checking, late, lost }: { /** Not everything was asked yet, so another number would come after this one. */ more: boolean; fresh: boolean; /** Else it's broken where they may only look. */ needed: boolean; checking: boolean; late: readonly string[]; lost: readonly string[] }): string {
+  const early = checking || late.length > 0;
+  if (n === 1 || (n && early)) return `${more || early ? "Something" : "One thing"} ${needed ? "needs you" : "is broken"}`;
   if (n) return `${more ? "At least " : ""}${n} things ${needed ? "need you" : "are broken"}`;
   if (late.length) return `Still reading ${late.length > 1 ? "the rest" : late[0]}`;
-  if (lost.length) return `${lost.length > 1 ? "Some of it" : lost[0]} couldn't be read`;
+  if (checking) return "Checking…";
+  if (lost.length) return `${named(lost)} couldn't be read`;
   return fresh ? "Welcome to roll" : "Everything is working";
 }
 

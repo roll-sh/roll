@@ -203,7 +203,7 @@ function UnreachableNotice() {
     <div role="status" className="fade-in flex items-center gap-2 border-b border-line bg-panel-2/60 px-4 py-1.5 text-[12px] text-muted">
       <i className="size-1.5 shrink-0 rounded-full bg-danger" aria-hidden />
       {/* Only what's true on every page: one that never loaded says so itself (LoadFailed). */}
-      Can&apos;t reach rolld at {ROLL_API}. Trying again.
+      Can&apos;t reach roll{ROLL_API === "https://api.roll.sh" ? "" : ` at ${ROLL_API}`}. Trying again.
     </div>
   );
 }

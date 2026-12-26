@@ -3,7 +3,7 @@ import { createElement } from "react";
 import { beforeEach, expect, it, vi } from "vitest";
 import { act, renderHook } from "@testing-library/react";
 import { ApiError } from "./roll-api";
-import { ahead, forgetKnown, sameEyes, Look, Looking, saving, setKnown, useKnown } from "./known";
+import { ahead, forgetKnown, forgetScope, sameEyes, Look, Looking, saving, setKnown, useKnown } from "./known";
 
 const settle = () => act(async () => void (await new Promise((r) => setTimeout(r, 0))));
 beforeEach(forgetKnown);
@@ -31,6 +31,20 @@ it("shows what was heard last at once, and nothing of the person before", async 
   answers[1]("noa's");
   await settle();
   expect(again.result.current.value).toBe("noa's");
+});
+
+it("keeps what's about the person when they look at another organisation, and hears it anew", async () => {
+  const read = vi.fn(async () => "maya's");
+  const { result } = renderHook(() => [useKnown<string>("/v1/invites", { read, person: true }).value, useKnown<string>("/v1/numbers", { read: async () => "acme's" }).value]);
+  await settle();
+  expect(result.current).toEqual(["maya's", "acme's"]);
+  read.mockClear();
+  act(forgetScope);
+  expect(result.current).toEqual(["maya's", undefined]);
+  await settle();
+  expect(read).toHaveBeenCalledTimes(1);
+  act(forgetKnown);
+  expect(result.current).toEqual([undefined, undefined]);
 });
 
 it("drops what it knew when the answer is no, and keeps it when nobody answers", async () => {

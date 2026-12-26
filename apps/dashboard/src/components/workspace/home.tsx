@@ -3,7 +3,8 @@ import { Suspense, useEffect, useState } from "react";
 import { Link } from "@/components/link";
 import { showAgents } from "@/lib/agents-surface";
 import { type Attention, changePills, headline, KIND_ORDER, nextSteps } from "@/lib/home-overview";
-import { approvalPills, invitePills, NOTHING, pills, reviewPills, useInviteAsks, useNeedsYou, useReviewAsks } from "@/lib/home-waiting";
+import { approvalPills, invitePills, NOTHING, pills, reviewPills, useInviteAsks, useNeedsSaid, useNeedsYou, useReviews } from "@/lib/home-waiting";
+import { type Answer, answerOf } from "@/lib/known";
 import type { ProjectFindings } from "@roll/secrets/types";
 import { toFix } from "@/lib/secrets-health";
 import { loadWorkspace, useWorkspace } from "@/lib/workspace-store";
@@ -12,19 +13,20 @@ import { inContext, projectInScope, useOrgs } from "@/lib/org-scope";
 import { productName } from "@/lib/access-approvals";
 import { KIND_PRODUCT } from "@/lib/workspace-resources";
 import { useContextBilling } from "@/lib/billing-summary";
-import { askHref, useCounted } from "../access/waiting";
+import { useWaiting } from "../access/use-waiting";
+import { askHref } from "../access/waiting";
 import { AppShell } from "../app-shell";
 import { onDemand } from "../on-demand";
 import { cardHref } from "../resource/address";
 import { fixPills, useFindings, useToFix } from "./to-fix";
 import { LoadFailed } from "../loading";
-import { threadsOf, useAgents } from "./agents";
+import { threadsOf, useAgentsSaid } from "./agents";
 import { HomeActions, HomeCrumb } from "./home-bar";
-import { Later, NextSteps, NumbersComing, StepsLine } from "./home-parts";
+import { Later, NextSteps, NOTES, NotesPlace, NumbersComing, StepsLine } from "./home-parts";
 import { openNewProject } from "./new-project-open";
 import { ISSUE_TITLE, resetAt } from "@/lib/secrets-issues";
 import { MODELS, useBotDays, useNumbers } from "@/lib/home-numbers";
-import { billable, mayHaveCost, useMoney } from "@/lib/home-money";
+import { billable, useMoney } from "@/lib/home-money";
 import { useRoster } from "@/lib/bots-roster";
 import { useProjectList } from "@/lib/project-list";
 import { useViewer } from "@/lib/viewer";
@@ -74,7 +76,7 @@ export function Home() {
   const projects = listed.map((r) => r.project);
   const inventory = personal ? ws.inventory : context.inventory;
   const billing = useContextBilling();
-  const agents = useAgents();
+  const { data: agents, said: agentsSaid } = useAgentsSaid();
   const viewer = useViewer();
   const me = viewer.status === "signed_in" ? viewer.handle : null;
   const org = personal ? null : (orgs.orgs.find((o) => o.id === orgs.scope)?.name ?? null);
@@ -92,12 +94,14 @@ export function Home() {
   const silent = (late: boolean) => (known ? [...new Set(KIND_ORDER.flatMap((k) => (ws.unread?.has(k) && !!ws.coming?.has(k) === late && projects.some((p) => p.resources.some((r) => r.kind === k)) ? [productName(KIND_PRODUCT[k])] : [])))] : []);
   const [late, lost] = [silent(true), silent(false)];
   const needs = useNeedsYou();
-  const reviews = useReviewAsks();
-  const invites = useInviteAsks();
+  const told = useNeedsSaid();
+  const reviews = useReviews();
+  const { invites, said: invitesSaid } = useInviteAsks();
   // The same ones the top bar's button counts, so its number is a part of the headline's.
-  const asks = useCounted();
+  const { requests: asks, said: asksSaid } = useWaiting();
   const line = useAskLine(asks.length > 0);
-  const secrets = useSecretsToFix((project) => personal || context.shows(project));
+  const found = useFindings(0);
+  const secrets = secretsToFix(found.value ?? [], (project) => personal || context.shows(project));
   // The same ones a project's header and its row in the sidebar count.
   const fixes = useToFix();
   // What's broken, then what waits for a yes, then the rest: a stable sort keeps each project's order.
@@ -110,7 +114,7 @@ export function Home() {
           ...changePills(projects, inventory),
           ...approvalPills(asks.map((a) => ({ id: a.id, text: line?.(a, ws) ?? `${a.grant_name} needs your approval`, href: askHref(a) }))),
           ...projects.flatMap((p) => pills(p, needs.get(p.id) ?? NOTHING)),
-          ...reviewPills(reviews),
+          ...reviewPills(reviews.value ?? []),
           ...invitePills(invites),
         ].sort((a, b) => ORDER[a.tone] - ORDER[b.tone]),
   );
@@ -119,12 +123,22 @@ export function Home() {
   const worked = !!agents && (agents.machines.size > 0 || agents.threads.size > 0);
   // Nothing was made yet: no numbers either, so no place is kept for them.
   const fresh = known && !projects.some((p) => p.resources.length > 0);
+  // With nothing else on the page yet, each step says what it is, where the projects go.
+  const whole = fresh && !numbers.value?.days.some((d) => d.runs > 0);
+  /** All the headline counts: it says how things are once each was heard, and what it couldn't hear. Where nothing was made yet there's nothing to check. */
+  const reads: [string, Answer][] = whole ? [] : [["Secrets", answerOf(found)], ["Alerts", told.Alerts], ["Previews", told.Previews], ["Requests", told.Requests], ["Requests", asksSaid], ["Reviews", answerOf(reviews)], ["Invites", invitesSaid], ["Agents", agentsSaid]];
+  const unread = [...new Set(reads.flatMap(([name, said]) => (said === "lost" ? [name] : [])))];
+  // Said once, it isn't taken back while something is heard anew.
+  const [sure, setSure] = useState<string>();
+  const all = whole || reads.every(([, said]) => said === "here");
+  if (known && !whole && all && sure !== orgs.scope) setSure(orgs.scope);
+  const checking = sure !== orgs.scope && reads.some(([, said]) => said === "coming");
   // Only looking at somebody's project is no start of their own, and what's broken there is nothing they can mend.
   const theirs = projects.filter((p) => p.role !== "viewer");
   const watched = new Set(projects.flatMap((p) => (p.role === "viewer" ? [`fix:${p.id}`] : [])));
   const theirWants = wants.filter((w) => !watched.has(w.key));
   const needed = waiting > 0 || theirWants.length > 0;
-  const lines = useLinesPlace<HTMLUListElement>(`${orgs.scope}/wants`, [...(waiting ? [waiting] : []), ...wants.map((w) => w.text)].join("\n"), known && !ws.coming);
+  const lines = useLinesPlace<HTMLUListElement>(`${orgs.scope}/wants`, [...(waiting ? [waiting] : []), ...wants.map((w) => w.text)].join("\n"), known && !ws.coming && (all || sure === orgs.scope), fresh ? 0 : NOTES);
   const counted = needed ? theirWants : wants;
   const steps = nextSteps(projects, inventory, worked || !!bots?.length || !!numbers.value?.days.some((d) => d.runs > 0), ws.kinds.has("service"));
   // Only once it's known what's there, so no step that's done stands there open for a moment.
@@ -133,8 +147,6 @@ export function Home() {
   const setUp = useSetUp(orgs.scope, done);
   // An empty project is where the next thing goes.
   const emptiest = theirs.find((p) => !p.resources.length) ?? theirs[0];
-  // With nothing else on the page yet, each step says what it is, where the projects go.
-  const whole = fresh && !numbers.value?.days.some((d) => d.runs > 0);
   const act = {
     project: { label: "New project", run: openNewProject },
     repo: emptiest ? { label: `Add it to ${emptiest.name}`, href: `/dashboard/projects/${emptiest.id}?add=${ws.kinds.has("service") ? "service" : "repo"}` } : { label: "New project", run: openNewProject },
@@ -149,14 +161,14 @@ export function Home() {
             {!known ? (
               <span className="sr-only">Home</span>
             ) : (
-              // Most products answer before anybody could read that they haven't.
-              <span key={String(!!late.length)} className={late.length ? "arrive" : ""} style={{ animationDelay: "0.6s" }}>
-                {headline(counted.reduce((n, w) => n + (w.n ?? 1), waiting), { more: counted.some((w) => w.more), fresh: whole, needed, late, lost })}
+              // Most of it answers before anybody could read that it hasn't.
+              <span key={String(checking || !!late.length)} className={checking || late.length ? "arrive" : ""} style={{ animationDelay: "0.6s" }}>
+                {headline(counted.reduce((n, w) => n + (w.n ?? 1), waiting), { more: counted.some((w) => w.more) || unread.length > 0, fresh: whole, needed, checking, late, lost: [...lost, ...unread] })}
               </span>
             )}
           </h1>
           {/* As high as the last time until everything has answered, so nothing under it moves when it has. */}
-          <ul ref={lines} className="flex flex-wrap content-start gap-2 not-empty:pt-7 not-empty:pb-1">
+          <ul ref={lines} suppressHydrationWarning className="flex flex-wrap content-start gap-2 not-empty:pt-7 not-empty:pb-1">
             {waiting > 0 && (
               <li className="arrive">
                 <button onClick={() => showAgents({ kind: "canvas" })} className={`${PILL} border-accent/35 text-accent`}>
@@ -174,17 +186,18 @@ export function Home() {
               </li>
             ))}
           </ul>
+          <NotesPlace />
         </div>
 
         {/* An open daemon has nobody whose numbers these would be. */}
         {(me || org || viewer.status === "checking") && (
           <Suspense fallback={!fresh && <NumbersComing scope={orgs.scope} />}>
-            <NumbersPanel numbers={numbers} money={money} fresh={fresh} used={ws.status === "loading" || mayHaveCost(ws.days, projects, billing)} scope={orgs.scope} />
+            <NumbersPanel numbers={numbers} money={money} known={known} fresh={fresh} scope={orgs.scope} />
           </Suspense>
         )}
 
-        {known && !whole && !setUp && (
-          <StepsLine key={orgs.scope} part={`${orgs.scope}/steps`} waits={done === undefined} sure={steps.some((s) => !s.done && { project: true, repo: code, agent: ran }[s.key])} lost={code && !!numbers.error && numbers.value === undefined} steps={steps} act={act} />
+        {known && !whole && (
+          <StepsLine key={orgs.scope} part={`${orgs.scope}/steps`} over={setUp} waits={done === undefined} sure={steps.some((s) => !s.done && { project: true, repo: code, agent: ran }[s.key])} lost={code && !!numbers.error && numbers.value === undefined} steps={steps} act={act} />
         )}
 
         {ws.status === "error" && <LoadFailed what="Projects" error={ws.error ?? "unknown error"} onRetry={() => void loadWorkspace()} />}
@@ -259,9 +272,7 @@ const putRight = (project: string, { resource }: ProjectFindings["findings"][num
 const leakedPills = (found: ProjectFindings[]): Attention[] => found.filter((p) => !p.project).flatMap((p) => p.findings.flatMap((f) => (f.resource ? [{ key: `leaked:${f.resource.kind}:${f.key}`, tone: "danger" as const, text: `${f.resource.name}: password leaked`, href: putRight("", f) }] : [])));
 
 /** Secrets that need fixing now (open critical and serious findings: leaked, expired, missing, exposed…), in the projects this context shows. */
-function useSecretsToFix(shows: (project: string) => boolean): ProjectFindings[] {
-  // Nothing while they're read, and when they can't be: that says nothing about any of them.
-  const all = useFindings(0).value ?? [];
+function secretsToFix(all: ProjectFindings[], shows: (project: string) => boolean): ProjectFindings[] {
   return all.map((p) => ({ ...p, findings: toFix(p.findings) })).filter((p) => p.findings.length && (!p.project || shows(p.project)));
 }
 

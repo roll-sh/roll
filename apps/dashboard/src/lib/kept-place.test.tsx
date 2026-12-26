@@ -1,7 +1,9 @@
 import { act, cleanup, render, screen } from "@testing-library/react";
+import { useSyncExternalStore } from "react";
+import { renderToString } from "react-dom/server";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { notifyTokenChanged } from "./code-token";
-import { useInPlace, useLinesPlace, usePlace, type Is } from "./kept-place";
+import { placeScript, useInPlace, useLinesPlace, usePlace, type Is } from "./kept-place";
 
 /** How high what's in it is, and how wide the page. */
 let [high, wide] = [0, 900];
@@ -87,6 +89,58 @@ test("a view that's switched to has its lines' place from the last time, though 
   // One that went away while it was open leaves no room behind.
   expect([at("acme", 2, 3_000), at("acme", 1), at("personal", 1, 3_000)]).toEqual([80, 80, 40]);
   expect([at("acme", 1, 3_000), at("personal", 1, 3_000), at("acme", 1)]).toEqual([40, 40, 40]);
+});
+
+test("lines that were never here have the room of one until they come; without any it stays for that visit, and the next has none", () => {
+  vi.useFakeTimers();
+  function Lines({ view, lines, all }: { view: string; lines: number; all: boolean }) {
+    return <ul ref={useLinesPlace<HTMLUListElement>(`${view}/wants`, "a line\n".repeat(lines), all, 64)} aria-label="wants" />;
+  }
+  /** What stands under them when somebody comes, once the lines came and once everything has. */
+  const come = (view: string, lines: number, known = false) => {
+    high = known ? lines * 40 : 0;
+    const page = render(<Lines view={view} lines={known ? lines : 0} all={known} />);
+    const at = [screen.getByLabelText("wants").offsetHeight];
+    for (const wait of [0, 3_000]) {
+      high = lines * 40;
+      page.rerender(<Lines view={view} lines={lines} all />);
+      act(() => void vi.advanceTimersByTime(wait));
+      at.push(screen.getByLabelText("wants").offsetHeight);
+    }
+    page.unmount();
+    return at;
+  };
+  expect(come("personal", 1)).toEqual([64, 64, 64]);
+  expect(come("acme", 0)).toEqual([64, 64, 64]);
+  expect(come("acme", 0)).toEqual([0, 0, 0]);
+  // Everything is known as they come: there's nothing to keep a place for.
+  expect(come("northwind", 0, true)).toEqual([0, 0, 0]);
+
+  // The same in the server's HTML, before the page's code is here.
+  const early = (view: string | null) => {
+    if (view) localStorage.setItem("roll.app.scope", view);
+    const page = render(<div><ul aria-label="wants" /><b /></div>);
+    vi.spyOn(document, "currentScript", "get").mockReturnValue(page.container.querySelector("b") as unknown as HTMLScriptElement);
+    new Function(placeScript("wants", 64))();
+    const { height } = screen.getByLabelText("wants").style;
+    page.unmount();
+    return height;
+  };
+  localStorage.setItem("roll.home.places", JSON.stringify({ "personal/wants": { of: "", w: 900, h: 104 }, "org_a/wants": { of: "", w: 0, h: 0 }, "org_b/wants": { of: "", w: 390, h: 200 } }));
+  wide = 900;
+  expect([early(null), early("org_a"), early("org_b"), early("org_c")]).toEqual(["104px", "", "64px", "64px"]);
+
+  // Its code takes that over, which starts as the server did: whose Home it is, is known right after.
+  function Home() {
+    return <Lines view={useSyncExternalStore(() => () => {}, () => "org_a", () => "personal")} lines={0} all={false} />;
+  }
+  const container = document.body.appendChild(document.createElement("div"));
+  container.innerHTML = renderToString(<Home />);
+  const changed = new MutationObserver(() => {});
+  changed.observe(container, { subtree: true, attributes: true, attributeOldValue: true });
+  render(<Home />, { container, hydrate: true });
+  expect(changed.takeRecords().filter((r) => r.oldValue?.includes("px"))).toEqual([]);
+  expect(screen.getByLabelText("wants").offsetHeight).toBe(0);
 });
 
 test("a window made wider keeps the height its part has there, not the narrow one's", () => {

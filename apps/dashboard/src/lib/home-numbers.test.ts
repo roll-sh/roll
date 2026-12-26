@@ -26,6 +26,8 @@ test("Home adds up everyone's agents by day, and counts only the viewer's landin
   ]);
   expect(sum(n.days.map((d) => valueOf(d, "landed")))).toBe(7);
   expect(n.models).toEqual([{ model: "m", tokens: 8 }]);
+  // Somebody's usage is missing in the first of them, by a no or a failure.
+  expect([n, numbersOf([me, null], me, today), numbersOf([me], me, today)].map((x) => x.whole)).toEqual([false, false, true]);
 });
 
 test("a full week compares with the one before it, today in neither, and with nothing before it says nothing", () => {

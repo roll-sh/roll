@@ -45,17 +45,50 @@ test("costs that can't be read are said to be, in the same place and without a f
   expect(container.textContent).toBe("");
 });
 
-test("whoever leaves before the costs are here has the chart's place the next time; only once all of it is known to be nothing is none kept", () => {
+/** Everybody's last 30 days without a run. `whole`: all of them were read. */
+const nothing = (whole: boolean) => ({ days: Array.from({ length: 30 }, (_, day) => ({ day, runs: 0, tokens: 0, landed: 0, byAgents: 0 })), models: [], whole });
+
+test("whoever leaves before the costs are here has the chart's place the next time; only once it's known that nothing can be said is none kept", () => {
   const was = { "personal/days": { of: "", w: 1142, h: 315 } };
   localStorage.setItem("roll.home.places", JSON.stringify(was));
   const kept = () => JSON.parse(localStorage.getItem("roll.home.places")!);
   const heard = { at: 0, again: async () => {} };
-  const nobody = { days: Array.from({ length: 30 }, (_, day) => ({ day, runs: 0, tokens: 0, landed: 0, byAgents: 0 })), models: [] };
-  const chart = (byDay: null | undefined) => <NumbersPanel numbers={{ ...heard, value: nobody }} money={{ ...heard, value: undefined, byDay, lost: false, expects }} fresh={false} used={false} scope="personal" />;
-  const { rerender } = render(chart(undefined));
+  const chart = (byDay: null | undefined) => <NumbersPanel numbers={{ ...heard, value: nothing(false) }} money={{ ...heard, value: undefined, byDay, lost: false, expects }} known fresh={false} scope="personal" />;
+  const { rerender, unmount } = render(chart(undefined));
   expect(kept()).toEqual(was);
   rerender(chart(null));
   expect(kept()["personal/days"].h).toBe(0);
+  unmount();
+  // On a first visit its place stood there for nothing, so it stays for that one. The next starts without.
+  localStorage.clear();
+  const visit = () => {
+    const page = render(chart(undefined));
+    page.rerender(chart(null));
+    const said = screen.queryByLabelText("Last 30 days")?.textContent;
+    page.unmount();
+    return said;
+  };
+  expect([visit(), visit()]).toEqual(["Last 30 daysNothing to show yet.", undefined]);
+});
+
+test("with nothing in the last 30 days each number that was read says so, and no other; an account with nothing in it has none", () => {
+  const heard = { at: 0, again: async () => {} };
+  const tiles = ({ whole = true, unread = [], month = 0, lost = false, fresh = false }: { whole?: boolean; unread?: string[]; month?: number; lost?: boolean; fresh?: boolean }) => {
+    const byDay = lost ? undefined : { payers: [], whose: null, partly: false, undated: [], unread, month };
+    const { unmount } = render(<NumbersPanel numbers={{ ...heard, value: nothing(whole) }} money={{ ...heard, value: undefined, byDay, lost, expects }} known fresh={fresh} scope="personal" />);
+    const said = screen.queryAllByRole("button").map((b) => b.textContent);
+    unmount();
+    return said;
+  };
+  expect(tiles({})).toEqual(["Spend$0.00", "Agent runs0", "Tokens0"]);
+  expect(tiles({ whole: false })).toEqual(["Spend$0.00"]);
+  // Something couldn't be read, or cost something this month and can't say on which day.
+  expect([tiles({ unread: ["NoSQL"] }), tiles({ month: 42 })]).toEqual([["Agent runs0", "Tokens0"], ["Agent runs0", "Tokens0"]]);
+  expect(tiles({ lost: true })).toEqual(["Try again", "Agent runs0", "Tokens0"]);
+  expect(tiles({ fresh: true })).toEqual([]);
+  // Once there is, its place stands there from the start, whatever the last visit kept.
+  render(<NumbersPanel numbers={{ ...heard, value: undefined }} money={{ ...heard, value: undefined, byDay: undefined, lost: false, expects }} known fresh={false} scope="personal" />);
+  expect(screen.getByLabelText("Last 30 days").style.display).toBe("");
 });
 
 test("when the projects can't be read nobody waits for what they cost: it's said where the costs would be, and asking again starts with the projects", async () => {
@@ -63,7 +96,7 @@ test("when the projects can't be read nobody waits for what they cost: it's said
   vi.stubGlobal("fetch", fetch);
   const ws = { status: "error", projects: [], inventory: new Map(), kinds: new Set(), spend: new Map() } as unknown as WorkspaceState;
   const days = Array.from({ length: 30 }, (_, day) => ({ day, runs: 2, tokens: 0, landed: 0, byAgents: 0 }));
-  const Chart = () => <NumbersPanel numbers={{ at: 0, again: async () => {}, value: { days, models: [] } }} money={useMoney({ ws, projects: ws.projects, scope: "personal", account: null, orgs: [], owners: [], me: null, billing: { status: "none", why: "off" } })} fresh={false} used={false} scope="personal" />;
+  const Chart = () => <NumbersPanel numbers={{ at: 0, again: async () => {}, value: { days, models: [], whole: true } }} money={useMoney({ ws, projects: ws.projects, scope: "personal", account: null, orgs: [], owners: [], me: null, billing: { status: "none", why: "off" } })} known fresh={false} scope="personal" />;
   render(<Chart />);
   expect(screen.getByLabelText("Last 30 days").textContent).toContain("Spend couldn't be read.");
   act(() => screen.getByRole("button", { name: "Try again" }).click());
@@ -74,7 +107,7 @@ test("when the projects can't be read nobody waits for what they cost: it's said
 test("the first steps have their place before it's known which are done, where one is open in any case or the last visit had them; only what's known can be pressed", () => {
   vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(32);
   const act = { label: "Go", href: "/x" };
-  const line = (waits: boolean, more: { sure?: boolean; lost?: boolean } = {}) => (
+  const line = (waits: boolean, more: { sure?: boolean; lost?: boolean; over?: boolean; part?: string } = {}) => (
     <StepsLine part="personal/steps" waits={waits} sure={false} lost={false} steps={(["project", "repo", "agent"] as const).map((key) => ({ key, title: key, detail: "", done: key === "project" }))} act={{ project: act, repo: act, agent: act }} {...more} />
   );
   const there = () => (screen.queryByRole("list") ? screen.queryAllByRole("link").length : null);
@@ -92,6 +125,13 @@ test("the first steps have their place before it's known which are done, where o
   expect(there()).toBe(0);
   next.rerender(line(true, { lost: true }));
   expect(there()).toBe(2);
+  next.unmount();
+  // Where nobody was yet it only has its room, also when every step turns out to be done. Once they are, there's none.
+  const first = render(line(true, { part: "acme/steps" }));
+  first.rerender(line(false, { part: "acme/steps", over: true }));
+  expect([there(), first.container.childElementCount]).toEqual([null, 1]);
+  first.unmount();
+  expect(render(line(false, { part: "acme/steps", over: true })).container.childElementCount).toBe(0);
   vi.restoreAllMocks();
 });
 

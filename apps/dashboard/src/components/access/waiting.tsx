@@ -19,8 +19,6 @@ const WaitingRows = onDemand(() => import("./waiting-list").then((m) => m.Waitin
 const opens = (project: string) => workspaceState().projects.some((p) => p.id === project);
 /** Where one is answered. */
 export const askHref = (a: Approval) => answerHref(a, opens);
-/** What waits for this person right now in all their projects, which Home names. */
-export const useCounted = () => useWaiting().requests;
 
 /** Whether a request is about this project: a role in it, its own settings and secrets, something on its canvas or something new there. */
 const isOf = (a: Approval, project: string, all: readonly WorkspaceProject[]) =>

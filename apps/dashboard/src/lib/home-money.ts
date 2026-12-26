@@ -44,7 +44,7 @@ export interface Money {
   whose: string | null;
   /** The days are only of what billing counts: the projects' aren't in them. */
   partly: boolean;
-  /** What's in the month and not in the days, by its product's name. */
+  /** What the days are without, as only its month is known: its products' names. */
   undated: string[];
   /** What's still on its way, and in none of the sums yet: its products, and the projects it's in. */
   late?: { products: string[]; projects: ReadonlySet<string> };
@@ -112,12 +112,6 @@ function whoPays(accounts: ReadonlyMap<string, number>, payers: Payer[] | null, 
 type Months = Pick<WorkspaceState, "spend" | "forecast" | "inventory" | "off" | "refused">;
 /** Whether anything in them has a bill of its own. */
 export const billable = (projects: readonly WorkspaceProject[]) => projects.some((p) => p.resources.some((r) => metered(r.kind)));
-/**
- * Whether the days can have costs in them, before they're here: a plan counted something, or what's in a
- * project has a bill, which no plan counts yet. Without the one answer (`days` null) only a plan's are known by day.
- */
-export const mayHaveCost = (days: SpendDays | null | undefined, projects: readonly WorkspaceProject[], billing: ContextBilling) =>
-  billing.status !== "ready" || !!inCents(Number(billing.summary.usage_usd)) || (days !== null && billable(projects));
 type Placed = { kind: ResourceKind; ref: string };
 /** Whether what it costs is asked for here. */
 const costs = (ws: Months, r: Placed) => metered(r.kind) && !ws.off?.has(r.kind) && !ws.refused?.has(r.kind);
@@ -191,7 +185,7 @@ export function moneyByDay(spend: SpendDays, scope: Scope, label: Label, own?: R
     payers,
     ...whoPays(all.accounts, payers, scope, label),
     partly: false,
-    undated: [...new Set(own?.cells.flatMap((c) => (c.cents ? [productSaid(c.product)] : [])))],
+    undated: [...new Set(own?.cells.map((c) => productSaid(c.product)))],
     unread: [...unread.map(productSaid), ...(own?.unread ?? [])],
     unsure: own?.unsure ?? new Set(),
     blank: new Set([...unread, ...(own?.blank ?? [])]),
@@ -208,13 +202,13 @@ export interface Billed {
 const COMPUTERS = "agents' computers";
 type Bills = readonly (Billed | string)[] | null | "lost";
 const known = (billed: Bills) => (billed && billed !== "lost" ? billed.filter((b) => typeof b !== "string") : null);
-/** What the chart shows. */
-export type ByDay = Pick<Money, "payers" | "whose" | "partly" | "undated">;
+/** What the chart shows. `month`: with what isn't in the days, where that's known. */
+export type ByDay = Pick<Money, "payers" | "whose" | "partly" | "undated" | "unread"> & Partial<Pick<Money, "month">>;
 /** All there is by day on a server without the one answer: what billing counts. It's known before what each product says of its month is. */
 export function billedByDay(billed: Bills, scope: Scope, label: Label): ByDay {
   const all = known(billed);
   const payers = all && paid(all.map(({ account, label, days }) => ({ account, label, days, cents: inCents(sum(days)) })));
-  return { payers, whose: whoPays(new Map(payers?.map((p) => [p.account, p.cents])), payers, scope, label).whose, partly: true, undated: [] };
+  return { payers, whose: whoPays(new Map(payers?.map((p) => [p.account, p.cents])), payers, scope, label).whose, partly: true, undated: [], unread: billed && billed !== "lost" ? billed.filter((b) => typeof b === "string") : [] };
 }
 /** From its two parts, on a server without the one answer. `billed`: null where billing is off, `lost` when none of it could be read; one account that couldn't be is only its name. */
 export function moneyInParts(ws: Months, projects: readonly WorkspaceProject[], billed: Bills, scope: Scope, label: Label): Money {

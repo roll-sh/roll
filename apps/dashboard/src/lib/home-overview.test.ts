@@ -44,10 +44,12 @@ describe("Home's overview", () => {
   });
 
   it("says no number and calls nothing working while a product hasn't answered, nor when it couldn't be read", () => {
-    const says = (n: number, late: string[] = [], lost: string[] = []) => headline(n, { more: false, fresh: false, needed: true, late, lost });
+    const says = (n: number, late: string[] = [], lost: string[] = [], checking = false) => headline(n, { more: false, fresh: false, needed: true, checking, late, lost });
     expect([says(0), says(1), says(3)]).toEqual(["Everything is working", "One thing needs you", "3 things need you"]);
     expect([says(0, ["Streams"]), says(0, ["Streams", "Redis"]), says(3, ["Streams"])]).toEqual(["Still reading Streams", "Still reading the rest", "Something needs you"]);
     expect([says(0, [], ["Streams"]), says(3, [], ["Streams"])]).toEqual(["Streams couldn't be read", "3 things need you"]);
+    expect([says(0, [], ["Streams", "Alerts"]), says(0, [], ["Streams", "Alerts", "Invites"])]).toEqual(["Streams and Alerts couldn't be read", "Streams, Alerts and 1 more couldn't be read"]);
+    expect([says(0, [], [], true), says(3, [], [], true)]).toEqual(["Checking…", "Something needs you"]);
   });
 
   it("ticks a setup step from what exists", () => {
