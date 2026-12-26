@@ -1,0 +1,401 @@
+> create table t(a int, b text, x int, z int)
+-- CREATE TABLE
+
+> create table u(x int)
+-- CREATE TABLE
+
+> create function fn(int) returns int language sql as 'select 1'
+-- CREATE FUNCTION
+
+> create operator <<< (function = int4lt, leftarg = int, rightarg = int, commutator = >>>)
+-- CREATE OPERATOR
+
+> create operator >>> (function = int4gt, leftarg = int, rightarg = int)
+-- CREATE OPERATOR
+
+> create operator class ocl for type int using btree as operator 1 <<<, operator 3 =, operator 5 >>>, function 1 btint4cmp(int, int)
+-- CREATE OPERATOR CLASS
+
+> create view v01 as select a, ctid from t
+-- CREATE VIEW
+
+> create view v02 as select ctid, a, b from t where ctid > '(0,2)'
+-- CREATE VIEW
+
+> create view v03 as select count(*) filter (where ctid > '(0,2)') as c from t
+-- CREATE VIEW
+
+> create view v04 as select 'english'::regconfig as c, 'lower(text)'::regprocedure as p, 'pg_class'::regclass as r, 'simple'::regdictionary as d, 'int'::regtype as t, 'fn'::regproc as f, '+(int,int)'::regoperator as o, '"C"'::regcollation as k, 'postgres'::regrole as l, 'public'::regnamespace as n, '||/'::regoper as oo, to_tsvector('english', 'running') as v
+ERROR 0A000: constant of the type regrole cannot be used here
+
+> create view v05 as select a from t order by b using <
+-- CREATE VIEW
+
+> create view v06 as select a from t order by a using <<<
+-- CREATE VIEW
+
+> create view v07 as select a, rank() over (order by a using >>>) from t
+-- CREATE VIEW
+
+> create view v08 as select a from t order by a using >>> nulls last, b using > nulls first
+-- CREATE VIEW
+
+> create view v09 as select a from t order by b using ~<~
+-- CREATE VIEW
+
+> create view v10 as select array_agg(a order by a using <<<, b using >) from t
+-- CREATE VIEW
+
+> create view v11 as select tableoid, xmin, cmax from t where ctid = any ('{(0,1)}')
+ERROR 22P02: invalid input syntax for type tid: "(0" (at 73)
+
+> create view v12 as select tableoid::regclass, t.ctid is null as n from t
+-- CREATE VIEW
+
+> create view v13 as select distinct on (a) a from t order by a using <<<
+-- CREATE VIEW
+
+> create view v14 as select string_agg(b, ',' order by b collate "C" using >) from t
+-- CREATE VIEW
+
+> create function b1() returns setof text[] language sql return regexp_matches('a', 'a', 'g')
+-- CREATE FUNCTION
+
+> create function b2() returns setof int language sql begin atomic select generate_series(1, 2); end
+-- CREATE FUNCTION
+
+> create function b3() returns bigint language sql return (select count(t.x) from u)
+ERROR 42P01: missing FROM-clause entry for table "t" (at 71)
+
+> create function b4() returns bigint language sql begin atomic select (select count(t.x) from u) from t; end
+-- CREATE FUNCTION
+
+> create function b5() returns bigint language sql begin atomic select (select (select count(t.x) from u u2) from u u1 limit 1) from t; end
+-- CREATE FUNCTION
+
+> create function b6() returns int language sql begin atomic select x from t group by x having exists (select 1 from u where sum(t.z) > 0); end
+-- CREATE FUNCTION
+
+> create function b7() returns int language sql begin atomic select 1 where 'fn'::regproc is not null; end
+-- CREATE FUNCTION
+
+> create function b8() returns setof int language sql begin atomic select unnest(array[1, 2]) + 1 as k from t order by 1 limit 3; end
+-- CREATE FUNCTION
+
+> create view v15 as select x from t group by x having exists (select 1 from u where sum(t.z) > 0)
+-- CREATE VIEW
+
+> create view v16 as select (select count(t.x) from u) from t
+-- CREATE VIEW
+
+> create view v17 as select (select sum(t.x + u.x) from u) from t
+-- CREATE VIEW
+
+> create policy p on t using (ctid <> '(0,2)')
+-- CREATE POLICY
+
+> create policy p2 on t using (ctid in ('(0,1)', '(0,2)'))
+-- CREATE POLICY
+
+> create index on t (a) where ctid is null
+ERROR 0A000: index creation on system columns is not supported
+
+> create index i2 on t(a) where a <> 3
+-- CREATE INDEX
+
+> select relname, pg_get_viewdef(oid) from pg_class where relkind = 'v' and relnamespace = 'public'::regnamespace order by 1
+relname:name | pg_get_viewdef:text
+v01 |  SELECT a,
+    ctid
+   FROM t;
+v02 |  SELECT ctid,
+    a,
+    b
+   FROM t
+  WHERE (ctid > '(0,2)'::tid);
+v03 |  SELECT count(*) FILTER (WHERE (ctid > '(0,2)'::tid)) AS c
+   FROM t;
+v05 |  SELECT a
+   FROM t
+  ORDER BY b;
+v06 |  SELECT a
+   FROM t
+  ORDER BY a USING <<< NULLS LAST;
+v07 |  SELECT a,
+    rank() OVER (ORDER BY a USING >>> NULLS FIRST) AS rank
+   FROM t;
+v08 |  SELECT a
+   FROM t
+  ORDER BY a USING >>> NULLS LAST, b DESC;
+v09 |  SELECT a
+   FROM t
+  ORDER BY b USING ~<~ NULLS LAST;
+v10 |  SELECT array_agg(a ORDER BY a USING <<< NULLS LAST, b DESC) AS array_agg
+   FROM t;
+v12 |  SELECT (tableoid)::regclass AS tableoid,
+    (ctid IS NULL) AS n
+   FROM t;
+v13 |  SELECT DISTINCT ON (a) a
+   FROM t
+  ORDER BY a USING <<< NULLS LAST;
+v14 |  SELECT string_agg(b, ','::text ORDER BY (b COLLATE "C") DESC) AS string_agg
+   FROM t;
+v15 |  SELECT x
+   FROM t
+  GROUP BY x
+ HAVING (EXISTS ( SELECT 1
+           FROM u
+          WHERE (sum(t.z) > 0)));
+v16 |  SELECT ( SELECT count(t.x) AS count
+           FROM u) AS count
+   FROM t;
+v17 |  SELECT ( SELECT sum((t.x + u.x)) AS sum
+           FROM u) AS sum
+   FROM t;
+-- SELECT 15
+
+> select proname, pg_get_functiondef(oid) from pg_proc where proname ~ '^b[0-9]$' order by 1
+proname:name | pg_get_functiondef:text
+b1 | CREATE OR REPLACE FUNCTION public.b1()
+ RETURNS SETOF text[]
+ LANGUAGE sql
+RETURN regexp_matches('a'::text, 'a'::text, 'g'::text)
+
+b2 | CREATE OR REPLACE FUNCTION public.b2()
+ RETURNS SETOF integer
+ LANGUAGE sql
+BEGIN ATOMIC
+ SELECT generate_series(1, 2) AS generate_series;
+END
+
+b4 | CREATE OR REPLACE FUNCTION public.b4()
+ RETURNS bigint
+ LANGUAGE sql
+BEGIN ATOMIC
+ SELECT ( SELECT count(t.x) AS count
+            FROM u) AS count
+    FROM t;
+END
+
+b5 | CREATE OR REPLACE FUNCTION public.b5()
+ RETURNS bigint
+ LANGUAGE sql
+BEGIN ATOMIC
+ SELECT ( SELECT ( SELECT count(t.x) AS count
+                    FROM u u2) AS count
+            FROM u u1
+          LIMIT 1) AS count
+    FROM t;
+END
+
+b6 | CREATE OR REPLACE FUNCTION public.b6()
+ RETURNS integer
+ LANGUAGE sql
+BEGIN ATOMIC
+ SELECT t.x
+    FROM t
+   GROUP BY t.x
+  HAVING (EXISTS ( SELECT 1
+            FROM u
+           WHERE (sum(t.z) > 0)));
+END
+
+b7 | CREATE OR REPLACE FUNCTION public.b7()
+ RETURNS integer
+ LANGUAGE sql
+BEGIN ATOMIC
+ SELECT 1
+   WHERE ('fn'::regproc IS NOT NULL);
+END
+
+b8 | CREATE OR REPLACE FUNCTION public.b8()
+ RETURNS SETOF integer
+ LANGUAGE sql
+BEGIN ATOMIC
+ SELECT (unnest(ARRAY[1, 2]) + 1) AS k
+    FROM t
+   ORDER BY (unnest(ARRAY[1, 2]) + 1)
+  LIMIT 3;
+END
+
+-- SELECT 7
+
+> select polname, pg_get_expr(polqual, polrelid) from pg_policy order by 1
+polname:name | pg_get_expr:text
+p | (ctid <> '(0,2)'::tid)
+p2 | (ctid = ANY (ARRAY['(0,1)'::tid, '(0,2)'::tid]))
+-- SELECT 2
+
+> create schema r2
+-- CREATE SCHEMA
+
+> set search_path = r2
+-- SET
+
+> create table t(a int, b text, x int, z int)
+-- CREATE TABLE
+
+> create table u(x int)
+-- CREATE TABLE
+
+> create view w1 as select 'english'::regconfig as c
+-- CREATE VIEW
+
+> create view w2 as select 'lower(text)'::regprocedure as p
+-- CREATE VIEW
+
+> create view w3 as select 'pg_class'::regclass as r
+-- CREATE VIEW
+
+> create view w4 as select 'simple'::regdictionary as d
+-- CREATE VIEW
+
+> create view w5 as select 'int'::regtype as t
+-- CREATE VIEW
+
+> create view w6 as select 't'::regclass as f
+-- CREATE VIEW
+
+> create view w7 as select '+(int,int)'::regoperator as o
+-- CREATE VIEW
+
+> create view w8 as select '"C"'::regcollation as k
+-- CREATE VIEW
+
+> create view w9 as select 'public'::regnamespace as n
+-- CREATE VIEW
+
+> create view wa as select '||/'::regoper as oo
+-- CREATE VIEW
+
+> create view wb as select to_tsvector('english', 'running') as v
+-- CREATE VIEW
+
+> create view wc as select '(0,1)'::tid
+-- CREATE VIEW
+
+> create view wd as select 1 as k where 'r2.t'::regclass is not null
+-- CREATE VIEW
+
+> create view we as select '{pg_class,t}'::regclass[]
+-- CREATE VIEW
+
+> create view wf as select 'boolin'::regproc
+-- CREATE VIEW
+
+> select relname, pg_get_viewdef(oid) from pg_class where relkind = 'v' and relnamespace = 'r2'::regnamespace order by 1
+relname:name | pg_get_viewdef:text
+w1 |  SELECT 'english'::regconfig AS c;
+w2 |  SELECT 'lower(text)'::regprocedure AS p;
+w3 |  SELECT 'pg_class'::regclass AS r;
+w4 |  SELECT 'simple'::regdictionary AS d;
+w5 |  SELECT 'integer'::regtype AS t;
+w6 |  SELECT 't'::regclass AS f;
+w7 |  SELECT '+(integer,integer)'::regoperator AS o;
+w8 |  SELECT '"C"'::regcollation AS k;
+w9 |  SELECT 'public'::regnamespace AS n;
+wa |  SELECT '||/'::regoper AS oo;
+wb |  SELECT to_tsvector('english'::regconfig, 'running'::text) AS v;
+wc |  SELECT '(0,1)'::tid AS tid;
+wd |  SELECT 1 AS k
+  WHERE ('t'::regclass IS NOT NULL);
+we |  SELECT '{pg_class,t}'::regclass[] AS regclass;
+wf |  SELECT 'boolin'::regproc AS regproc;
+-- SELECT 15
+
+> create schema r4
+-- CREATE SCHEMA
+
+> set search_path = r4
+-- SET
+
+> create view gx_v2 as select 1 as a, 2 as b
+-- CREATE VIEW
+
+> create or replace view gx_v2 as select a, b from gx_v2
+-- CREATE VIEW
+
+> select pg_get_viewdef('gx_v2')
+pg_get_viewdef:text
+ SELECT a,
+    b
+   FROM gx_v2;
+-- SELECT 1
+
+> select * from gx_v2
+ERROR 42P17: infinite recursion detected in rules for relation "gx_v2"
+
+> create view x1 as select 1 as a
+-- CREATE VIEW
+
+> create view x2 as select a from x1
+-- CREATE VIEW
+
+> create or replace view x1 as select a from x2
+-- CREATE VIEW
+
+> select pg_get_viewdef('x1'), pg_get_viewdef('x2')
+pg_get_viewdef:text | pg_get_viewdef:text
+ SELECT a
+   FROM x2; |  SELECT a
+   FROM x1;
+-- SELECT 1
+
+> create view x3 as select a from x1
+-- CREATE VIEW
+
+> select pg_get_viewdef('x3')
+pg_get_viewdef:text
+ SELECT a
+   FROM x1;
+-- SELECT 1
+
+> drop view x1 cascade
+NOTICE 00000: drop cascades to 2 other objects
+DETAIL: drop cascades to view x2
+DETAIL: drop cascades to view x3
+-- DROP VIEW
+
+> create schema elems create table e1(a int) create view v1 as select a from e1
+-- CREATE SCHEMA
+
+> select pg_get_viewdef('elems.v1')
+pg_get_viewdef:text
+ SELECT a
+   FROM elems.e1;
+-- SELECT 1
+
+> create schema s1 create table abc(a int, b int) create view v1 as select a + 1 as a, b + 1 as b from abc
+-- CREATE SCHEMA
+
+> select pg_get_viewdef('s1.v1')
+pg_get_viewdef:text
+ SELECT (a + 1) AS a,
+    (b + 1) AS b
+   FROM s1.abc;
+-- SELECT 1
+
+> drop schema s1 cascade
+NOTICE 00000: drop cascades to 2 other objects
+DETAIL: drop cascades to table s1.abc
+DETAIL: drop cascades to view s1.v1
+-- DROP SCHEMA
+
+> create table s0(a int)
+-- CREATE TABLE
+
+> create view s0v as select a from s0
+-- CREATE VIEW
+
+> alter table s0 rename to s00
+-- ALTER TABLE
+
+> create view s0 as select 1
+-- CREATE VIEW
+
+> select pg_get_viewdef('s0v')
+pg_get_viewdef:text
+ SELECT a
+   FROM s00;
+-- SELECT 1
+

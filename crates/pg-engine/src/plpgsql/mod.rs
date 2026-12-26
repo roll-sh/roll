@@ -749,7 +749,10 @@ pub fn call_function_coll(
     // A non-volatile function's queries see the calling query's snapshot; a volatile one's
     // each take their own.
     let start = std::time::Instant::now();
-    let r = ctx.in_function(f.volatility != 'v', || call_function_in(ctx, f, args, coll));
+    // (Its statements are its own, also where a stored definition's constants are folded.)
+    let _open = crate::catalog::seal::seal(false);
+    let run = || ctx.in_function(f.volatility != 'v', || call_function_in(ctx, f, args, coll));
+    let r = crate::types::cast::in_world(crate::types::cast::CastWorld::Catalog, run);
     // pgstat_end_function_usage (not for a call that failed).
     if r.is_ok() {
         let ms = start.elapsed().as_secs_f64() * 1000.0;

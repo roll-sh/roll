@@ -679,6 +679,7 @@ impl Catalog {
         parts: &[String],
         search_path: &[String],
     ) -> Result<Option<ClassInfo>> {
+        super::seal::by_name("operator class", parts.last().map_or("", String::as_str));
         let (schema, name) = self.split_name(parts)?;
         let all = self.opclasses_all();
         let find = |s: u32| {
@@ -726,6 +727,13 @@ impl Catalog {
                 .values()
                 .any(|c| c.method == 405 && c.default && c.intype == oid)
         })
+    }
+
+    /// Whether `op` is the "<" or ">" of `ty`'s default btree operator class: what ORDER BY takes by itself.
+    pub fn is_default_order(&self, op: u32, ty: &crate::types::DataType) -> bool {
+        let Some(class) = self.opclass_info(self.default_opclass(403, ty)) else { return false };
+        (self.opmembers_all(false).iter())
+            .any(|m| (m.object, m.family, m.left, m.right) == (op, class.family, class.intype, class.intype) && matches!(m.number, 1 | 5))
     }
 
     /// GetDefaultOpClass: the default operator class of access method `am` for a key of

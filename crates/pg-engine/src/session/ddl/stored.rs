@@ -23,8 +23,9 @@ use super::Ddl;
 use crate::catalog::{Catalog, ConstraintKind, IndexKey, quote_ident};
 use crate::error::Result;
 use crate::sql::binder::ast;
+use crate::sql::binder::place::Place;
 use crate::sql::binder::refs::{RefLog, RelUse};
-use crate::sql::binder::{Binder, Clause};
+use crate::sql::binder::Binder;
 use crate::sql::expr::Expr;
 use crate::types::Value;
 use std::collections::HashSet;
@@ -349,11 +350,42 @@ fn type_names(cat: &Catalog, oid: u32) -> Option<(String, String)> {
         (r.schema, r.name.clone())
     } else if let Some(b) = cat.base_types.get(&oid) {
         (b.ty.schema, b.ty.name.to_string())
+    } else if let Some(t) = cat.tables.values().find(|t| t.rowtype == oid) {
+        (t.schema, t.name.clone())
+    } else if let Some(v) = cat.views.values().find(|v| v.rowtype == oid) {
+        (v.schema, v.name.clone())
     } else {
         let r = cat.ranges.values().find(|r| r.multi_oid == oid)?;
         (r.schema, r.multi_name.clone())
     };
     Some((cat.schema_name(schema).to_string(), name))
+}
+
+/// Where element `n` of the parenthesized list that opens at (or after) `at` starts.
+fn element_at(text: &str, at: usize, n: usize) -> Option<usize> {
+    let (mut depth, mut left, mut quote) = (0, n, None);
+    let mut chars = text[at..].char_indices().map(|(i, c)| (at + i, c)).peekable();
+    while let Some((i, c)) = chars.next() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '(' | '[') => depth += 1,
+            (None, ')' | ']') => {
+                depth -= 1;
+                if depth <= 0 {
+                    return None;
+                }
+            }
+            (None, ',') if depth == 1 && left > 0 => left -= 1,
+            _ => {}
+        }
+        if left == 0 && depth == 1 && quote.is_none() && matches!(c, '(' | ',') {
+            let rest = &text[i + 1..];
+            return Some(i + 1 + (rest.len() - rest.trim_start().len()));
+        }
+    }
+    None
 }
 
 /// The words a text must contain to possibly name what changed.
@@ -642,11 +674,12 @@ impl Text<'_> {
                 });
             }
         }
-        for &(loc, r, a) in &self.log.targets {
-            if r == rel
-                && a == attnum
-                && let Some(p) = self.pos(loc)
-                && let Some(id) = ident_at(self.text, p)
+        let infers = (self.log.infers.iter())
+            .filter(|i| i.2 == rel && i.3 == attnum)
+            .filter_map(|i| element_at(self.text, self.pos(i.0)?, i.1));
+        let targets = (self.log.targets.iter()).filter(|t| t.1 == rel && t.2 == attnum).filter_map(|t| self.pos(t.0));
+        for p in targets.chain(infers) {
+            if let Some(id) = ident_at(self.text, p)
                 && id.value == old
             {
                 out.push(Edit {
@@ -913,88 +946,52 @@ impl Text<'_> {
     }
 }
 
-/// After names changed in a statement, its output columns keep theirs (Postgres keeps a
-/// target's name in the tree): an unnamed select-list item whose name (FigureColname)
-/// changed is given the one it had.
-fn keep_names(old: &str, new: String) -> String {
-    let (Ok(a), Ok(mut b)) = (ast::parse_stmt(old), ast::parse_stmt(&new)) else {
+/// After names changed in a definition's text (`expr`: an expression's), its output columns and those of
+/// every query in it keep theirs (Postgres keeps a target's name in the tree): an unnamed item whose name
+/// (FigureColname) changed is given the one it had.
+fn keep_names(old: &str, new: String, expr: bool) -> String {
+    use pg_query::protobuf::{Node, SelectStmt};
+    let parse = |s: &str| if expr { ast::parse_written_expr(s) } else { ast::parse_stmt(s) };
+    let (Ok(mut a), Ok(mut b)) = (parse(old), parse(&new)) else {
         return new;
     };
-    let mut changed = false;
-    pair_stmt(&a, &mut b, &mut changed);
-    if !changed {
+    /// Each output list of `n` and of what is in it, in one order.
+    fn lists(n: &mut Node, f: &mut dyn FnMut(&mut Vec<Node>)) {
+        fn select(s: &mut SelectStmt, f: &mut dyn FnMut(&mut Vec<Node>)) {
+            f(&mut s.target_list);
+            for x in [s.larg.as_deref_mut(), s.rarg.as_deref_mut()].into_iter().flatten() {
+                select(x, f);
+            }
+        }
+        use pg_query::NodeEnum as N;
+        crate::sql::nodewalk::node(n, &mut |n| {
+            let returning = match n.node.as_mut() {
+                Some(N::SelectStmt(s)) => return select(s, f),
+                Some(N::InsertStmt(s)) => s.returning_clause.as_mut(),
+                Some(N::UpdateStmt(s)) => s.returning_clause.as_mut(),
+                Some(N::DeleteStmt(s)) => s.returning_clause.as_mut(),
+                Some(N::MergeStmt(s)) => s.returning_clause.as_mut(),
+                _ => None,
+            };
+            if let Some(r) = returning {
+                f(&mut r.exprs);
+            }
+        });
+    }
+    let mut were: Vec<Vec<Node>> = Vec::new();
+    lists(&mut a, &mut |l| were.push(l.clone()));
+    let (mut at, mut changed) = (0, false);
+    lists(&mut b, &mut |l| {
+        if let Some(was) = were.get(at) {
+            pair_targets(was, l, &mut changed);
+        }
+        at += 1;
+    });
+    if !changed || at != were.len() {
         return new;
     }
-    ast::deparse_stmt(&b).unwrap_or(new)
-}
-
-fn pair_stmt(a: &pg_query::protobuf::Node, b: &mut pg_query::protobuf::Node, changed: &mut bool) {
-    use pg_query::NodeEnum as N;
-    match (a.node.as_ref(), b.node.as_mut()) {
-        (Some(N::SelectStmt(x)), Some(N::SelectStmt(y))) => pair_select(x, y, changed),
-        (Some(N::InsertStmt(x)), Some(N::InsertStmt(y))) => {
-            if let (Some(p), Some(q)) = (x.select_stmt.as_deref(), y.select_stmt.as_deref_mut()) {
-                pair_stmt(p, q, changed);
-            }
-            if let (Some(p), Some(q)) = (&x.returning_clause, &mut y.returning_clause) {
-                pair_targets(&p.exprs, &mut q.exprs, changed);
-            }
-        }
-        (Some(N::UpdateStmt(x)), Some(N::UpdateStmt(y))) => {
-            if let (Some(p), Some(q)) = (&x.returning_clause, &mut y.returning_clause) {
-                pair_targets(&p.exprs, &mut q.exprs, changed);
-            }
-        }
-        (Some(N::DeleteStmt(x)), Some(N::DeleteStmt(y))) => {
-            if let (Some(p), Some(q)) = (&x.returning_clause, &mut y.returning_clause) {
-                pair_targets(&p.exprs, &mut q.exprs, changed);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn pair_select(
-    x: &pg_query::protobuf::SelectStmt,
-    y: &mut pg_query::protobuf::SelectStmt,
-    changed: &mut bool,
-) {
-    use pg_query::NodeEnum as N;
-    if let (Some(p), Some(q)) = (&x.with_clause, &mut y.with_clause) {
-        for (c, d) in p.ctes.iter().zip(q.ctes.iter_mut()) {
-            if let (Some(N::CommonTableExpr(c)), Some(N::CommonTableExpr(d))) =
-                (c.node.as_ref(), d.node.as_mut())
-                && let (Some(c), Some(d)) = (c.ctequery.as_deref(), d.ctequery.as_deref_mut())
-            {
-                pair_stmt(c, d, changed);
-            }
-        }
-    }
-    if let (Some(p), Some(q)) = (x.larg.as_deref(), y.larg.as_deref_mut()) {
-        pair_select(p, q, changed);
-    }
-    pair_targets(&x.target_list, &mut y.target_list, changed);
-    fn from(a: &pg_query::protobuf::Node, b: &mut pg_query::protobuf::Node, changed: &mut bool) {
-        use pg_query::NodeEnum as N;
-        match (a.node.as_ref(), b.node.as_mut()) {
-            (Some(N::RangeSubselect(p)), Some(N::RangeSubselect(q))) => {
-                if let (Some(p), Some(q)) = (p.subquery.as_deref(), q.subquery.as_deref_mut()) {
-                    pair_stmt(p, q, changed);
-                }
-            }
-            (Some(N::JoinExpr(p)), Some(N::JoinExpr(q))) => {
-                for (p, q) in [(&p.larg, &mut q.larg), (&p.rarg, &mut q.rarg)] {
-                    if let (Some(p), Some(q)) = (p.as_deref(), q.as_deref_mut()) {
-                        from(p, q, changed);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    for (a, b) in x.from_clause.iter().zip(y.from_clause.iter_mut()) {
-        from(a, b, changed);
-    }
+    let text = if expr { ast::deparse_expr(&b) } else { ast::deparse_stmt(&b) };
+    text.unwrap_or(new)
 }
 
 fn pair_targets(
@@ -1027,7 +1024,7 @@ fn pair_targets(
 
 /// `text` with the names `log` recorded that have no schema qualified (relations,
 /// functions, types, reg* literals). None: nothing to qualify.
-fn qualify_text(text: &str, log: &RefLog, cat: &Catalog, search_path: &[String]) -> Option<String> {
+fn qualify_text(text: &str, log: &RefLog, cat: &Catalog, search_path: &[String], own: bool) -> Option<String> {
     let t = Text {
         text,
         base: 0,
@@ -1077,6 +1074,14 @@ fn qualify_text(text: &str, log: &RefLog, cat: &Catalog, search_path: &[String])
             });
         }
     }
+    // The columns of the table a definition is of go without its name (`t.a`): a copy is of another.
+    for c in log.cols.iter().filter(|c| own && c.quals > 0 && c.src == Some(-1)) {
+        if let Some((ch, _)) = t.chain(c.loc)
+            && let Some(col) = ch.get(c.quals)
+        {
+            edits.push(Edit { start: ch[0].start, end: col.start, text: String::new() });
+        }
+    }
     // A CREATE COLLATION collation: `COLLATE schema.name`.
     for &(loc, oid) in &log.colls {
         if let Some(d) = cat.collations.get(&oid)
@@ -1094,17 +1099,34 @@ fn qualify_text(text: &str, log: &RefLog, cat: &Catalog, search_path: &[String])
         }
     }
     for &(loc, class, oid) in &log.literals {
-        if class == crate::catalog::depend::REL
-            && let Some((schema, name, _)) = rel_names(cat, oid)
+        use crate::catalog::depend as d;
+        use crate::catalog::tsearch::TsKind;
+        let ts = |kind| {
+            let (ns, name) = cat.ts_ident(kind, oid)?;
+            Some((cat.schema_name(ns).to_string(), name))
+        };
+        let named = match class {
+            d::REL => rel_names(cat, oid).map(|(s, n, _)| (s, n)),
+            d::PROC => func_names(cat, oid),
+            d::TYPE => type_names(cat, oid),
+            d::TSCONFIG => ts(TsKind::Config),
+            d::TSDICT => ts(TsKind::Dict),
+            _ => None,
+        };
+        if let Some((schema, name)) = named
+            && schema != "pg_catalog"
             && let Some(p) = t.pos(loc)
             && let Some((start, end, value)) = literal_at(text, p)
-            && !value.contains('.')
         {
-            edits.push(Edit {
-                start,
-                end,
-                text: quote_literal(&qualified(&schema, &name)),
-            });
+            // (A regprocedure's arguments, a type's `[]`, follow the name.)
+            let rest = value.find(['(', '[']).map_or("", |i| &value[i..]);
+            if !value[..value.len() - rest.len()].contains('.') {
+                edits.push(Edit {
+                    start,
+                    end,
+                    text: quote_literal(&format!("{}{rest}", qualified(&schema, &name))),
+                });
+            }
         }
     }
     if edits.is_empty() {
@@ -1208,6 +1230,9 @@ fn expr_log(mut log: RefLog) -> RefLog {
     {
         x.0 -= EXPR_BASE;
     }
+    for c in &mut log.cols {
+        c.loc -= EXPR_BASE;
+    }
     for x in &mut log.literals {
         x.0 -= EXPR_BASE;
     }
@@ -1216,7 +1241,7 @@ fn expr_log(mut log: RefLog) -> RefLog {
 
 impl Ddl<'_, '_> {
     /// Bind with `f`, recording, then rename what changed in `text`. None: unchanged (or not
-    /// bindable).
+    /// bindable: broken before the rename, but for what a table must know).
     fn rewrite_text(
         &self,
         before: &Arc<Catalog>,
@@ -1224,10 +1249,17 @@ impl Ddl<'_, '_> {
         text: &str,
         base: i32,
         f: impl FnOnce(&mut Binder) -> Result<()>,
-    ) -> Option<String> {
-        let mut b = recorder(self.ctx, before);
-        f(&mut b).ok()?;
-        let log = b.refs.take()?;
+    ) -> Result<Option<String>> {
+        let over = self.over(self.ctx, before);
+        let mut b = recorder(&over, before);
+        // (Its own names only: a called function's body may not bind.)
+        b.closed_bodies = true;
+        match f(&mut b) {
+            Err(e) if e.code == crate::error::code::INTERNAL_ERROR => return Err(e),
+            Err(_) => return Ok(None),
+            Ok(()) => {}
+        }
+        let Some(log) = b.refs.take() else { return Ok(None) };
         let t = Text {
             text,
             base,
@@ -1237,10 +1269,7 @@ impl Ddl<'_, '_> {
             search_path: self.search_path(),
         };
         let edits = t.edits(changes);
-        if edits.is_empty() {
-            return None;
-        }
-        Some(apply(text, edits))
+        Ok((!edits.is_empty()).then(|| apply(text, edits)))
     }
 
     /// A view's joins with column aliases after a column was added to (or dropped from) a
@@ -1263,10 +1292,11 @@ impl Ddl<'_, '_> {
         let mut node = ast::parse_stmt(text).ok()?;
         // (Bound as it was: a column added may make it ambiguous until named apart.)
         let tmp = crate::catalog::ViewDef {
-            query: text.to_string(),
+            query: crate::catalog::Def { sql: text.to_string(), uses: v.query.uses.clone() },
             ..v.clone()
         };
-        let mut b = recorder(self.ctx, before);
+        let over = self.over(self.ctx, before);
+        let mut b = recorder(&over, before);
         b.bind_view_query(&tmp).ok()?;
         let log = b.refs.take()?;
         let mut changed = false;
@@ -1330,21 +1360,6 @@ impl Ddl<'_, '_> {
         ast::deparse_stmt(&node).ok()
     }
 
-    /// An expression stored over `table` (a default, a constraint, an index key …).
-    fn rewrite_table_expr(
-        &self,
-        before: &Arc<Catalog>,
-        changes: &[Change],
-        table: &Arc<crate::catalog::Table>,
-        sql: &str,
-        clause: Clause,
-    ) -> Option<String> {
-        let node = ast::parse_expr(sql).ok()?;
-        self.rewrite_text(before, changes, sql, EXPR_BASE, |b| {
-            b.bind_over_table(table, &node, clause).map(|_| ())
-        })
-    }
-
     /// Make every stored definition follow `changes`, already made in the catalog; `before`:
     /// the catalog from before them.
     pub(super) fn follow_renames(&mut self, before: &Arc<Catalog>, changes: &[Change]) -> Result<()> {
@@ -1353,6 +1368,7 @@ impl Ddl<'_, '_> {
             return Ok(());
         }
         let hit = |s: &str| mentions(s, &words);
+        let hit_def = |d: &crate::catalog::Def| hit(&d.sql);
         // Views and materialized views. (Those whose query may name a word: the views map's
         // word index, when it can look all of them up.)
         let mut named_views = std::collections::BTreeSet::new();
@@ -1362,8 +1378,25 @@ impl Ddl<'_, '_> {
             } else {
                 before.views.values().collect()
             };
+        // (Those a view reads before it, so that each is bound over definitions that bind.)
+        let mut ordered: Vec<&Arc<crate::catalog::ViewDef>> = Vec::new();
+        fn order<'v>(cat: &'v Catalog, v: &'v Arc<crate::catalog::ViewDef>, seen: &mut HashSet<u32>, out: &mut Vec<&'v Arc<crate::catalog::ViewDef>>) {
+            if !seen.insert(v.oid) {
+                return;
+            }
+            for (_, oid) in v.query.uses.users() {
+                if let Some(under) = cat.views.get(&oid) {
+                    order(cat, under, seen, out);
+                }
+            }
+            out.push(v);
+        }
+        let mut seen = HashSet::new();
         for v in views {
-            if !hit(&v.query) {
+            order(before, v, &mut seen, &mut ordered);
+        }
+        for v in ordered {
+            if !hit(&v.query.sql) {
                 continue;
             }
             // (A column added only renames what clashes with it: `join_aliases`.)
@@ -1371,12 +1404,12 @@ impl Ddl<'_, '_> {
             let mut q = if added {
                 None
             } else {
-                self.rewrite_text(before, changes, &v.query, 0, |b| {
+                self.rewrite_text(before, changes, &v.query.sql, 0, |b| {
                     b.bind_view_query(v).map(|_| ())
-                })
+                })?
             };
             // Joins with column aliases over a relation whose columns came or went.
-            let text = q.clone().unwrap_or_else(|| v.query.clone());
+            let text = q.clone().unwrap_or_else(|| v.query.sql.clone());
             if let Some(j) = self.join_aliases(before, changes, v, &text) {
                 q = Some(j);
             }
@@ -1387,7 +1420,7 @@ impl Ddl<'_, '_> {
                 && cur.query == v.query
             {
                 let mut nv = (*cur).clone();
-                nv.query = keep_names(&v.query, q);
+                nv.query = self.follow_view(before, v, keep_names(&v.query.sql, q, false))?;
                 self.cat.put_view(nv);
             }
         }
@@ -1415,14 +1448,13 @@ impl Ddl<'_, '_> {
         };
         for t in tables.into_iter().take(exprs) {
             // (Only tables with a text that may name something changed are copied.)
-            let named = t.columns.iter().any(|c| {
-                c.default.as_deref().is_some_and(hit) || c.generated.as_deref().is_some_and(hit)
-            }) || t.constraints.iter().any(
-                |con| matches!(&con.kind, ConstraintKind::Check { expr, .. } if hit(expr)),
-            ) || t
-                .partkey
-                .as_ref()
-                .is_some_and(|pk| pk.cols.iter().any(|k| k.expr.as_deref().is_some_and(hit)));
+            let named = t.columns.iter().any(|c| c.default.iter().chain(&c.generated).any(hit_def))
+                || t.constraints.iter().any(|con| match &con.kind {
+                    ConstraintKind::Check { expr, .. } => hit_def(expr),
+                    ConstraintKind::Exclusion { ops, .. } => ops.iter().any(hit_def),
+                    _ => false,
+                })
+                || t.partkey.iter().any(|pk| pk.cols.iter().any(|k| k.expr.as_ref().is_some_and(hit_def)));
             if !named {
                 continue;
             }
@@ -1431,45 +1463,47 @@ impl Ddl<'_, '_> {
             };
             let mut nt = (*cur).clone();
             let mut changed = false;
-            for (i, c) in t.columns.iter().enumerate() {
-                if let Some(d) = c.default.as_deref().filter(|d| hit(d))
-                    && let Some(new) = self.rewrite_table_expr(before, changes, t, d, Clause::Default)
-                    && nt.columns.get(i).is_some_and(|x| x.default.as_deref() == Some(d))
+            let mut follow = |d: &crate::catalog::Def, was: Place, now: Place, to: Option<&mut crate::catalog::Def>| -> Result<()> {
+                if hit_def(d)
+                    && let Some(to) = to.filter(|to| **to == *d)
+                    && let Some(new) = self.follow_at(before, changes, was, now, d)?
                 {
-                    nt.columns[i].default = Some(new);
+                    *to = new;
                     changed = true;
                 }
-                if let Some(g) = c.generated.as_deref().filter(|g| hit(g))
-                    && let Some(new) =
-                        self.rewrite_table_expr(before, changes, t, g, Clause::Generated)
-                    && nt.columns.get(i).is_some_and(|x| x.generated.as_deref() == Some(g))
-                {
-                    nt.columns[i].generated = Some(new);
-                    changed = true;
+                Ok(())
+            };
+            for (i, c) in t.columns.iter().enumerate() {
+                let Some(now) = cur.columns.get(i) else { continue };
+                if let Some(d) = &c.default {
+                    follow(d, Place::Default(&c.ty, &c.name), Place::Default(&now.ty, &now.name), nt.columns[i].default.as_mut())?;
+                }
+                if let Some(d) = &c.generated {
+                    follow(d, Place::Generated(t, &c.ty, &c.name), Place::Generated(&cur, &now.ty, &now.name), nt.columns[i].generated.as_mut())?;
                 }
             }
             for (i, con) in t.constraints.iter().enumerate() {
                 if let ConstraintKind::Check { expr, .. } = &con.kind
-                    && hit(expr)
-                    && let Some(new) = self.rewrite_table_expr(before, changes, t, expr, Clause::Check)
-                    && let Some(ConstraintKind::Check { expr: cur, .. }) =
-                        nt.constraints.get_mut(i).map(|c| &mut c.kind)
-                    && cur == expr
+                    && let Some(ConstraintKind::Check { expr: to, .. }) = nt.constraints.get_mut(i).map(|c| &mut c.kind)
                 {
-                    *cur = new;
-                    changed = true;
+                    follow(expr, Place::Check(t), Place::Check(&cur), Some(to))?;
+                }
+                if let ConstraintKind::Exclusion { ops, index } = &con.kind
+                    && ops.iter().any(hit_def)
+                    && let Some(ConstraintKind::Exclusion { ops: to, .. }) = nt.constraints.get_mut(i).map(|c| &mut c.kind)
+                {
+                    let types = self.exclusion_types(&cur, *index);
+                    for ((op, to), ty) in ops.iter().zip(to).zip(&types) {
+                        if let Some(ty) = ty {
+                            follow(op, Place::Exclude(ty), Place::Exclude(ty), Some(to))?;
+                        }
+                    }
                 }
             }
-            if let Some(pk) = &t.partkey {
-                for (i, k) in pk.cols.iter().enumerate() {
-                    if let Some(e) = k.expr.as_deref().filter(|e| hit(e))
-                        && let Some(new) =
-                            self.rewrite_table_expr(before, changes, t, e, Clause::IndexExpr)
-                        && let Some(cur) = nt.partkey.as_mut().and_then(|p| p.cols.get_mut(i))
-                        && cur.expr.as_deref() == Some(e)
-                    {
-                        cur.expr = Some(new);
-                        changed = true;
+            if let (Some(pk), Some(npk)) = (&t.partkey, &mut nt.partkey) {
+                for (k, to) in pk.cols.iter().zip(&mut npk.cols) {
+                    if let Some(d) = &k.expr {
+                        follow(d, Place::Key(t), Place::Key(&cur), to.expr.as_mut())?;
                     }
                 }
             }
@@ -1484,36 +1518,29 @@ impl Ddl<'_, '_> {
             None => before.indexes.values().collect(),
         };
         for ix in indexes.into_iter().take(exprs) {
-            let named = ix.predicate.as_deref().is_some_and(hit)
-                || ix
-                    .columns
-                    .iter()
-                    .any(|c| matches!(&c.key, IndexKey::Expr(e) if hit(e)));
-            if !named {
+            if !ix.predicate.as_ref().is_some_and(hit_def) && !ix.columns.iter().any(|c| matches!(&c.key, IndexKey::Expr(d) if hit_def(d))) {
                 continue;
             }
-            let Some(t) = before.index_table(ix.table) else {
-                continue;
-            };
-            let Some(cur) = self.cat.indexes.get(&ix.oid).cloned() else {
+            let (Some(t), Some(now), Some(cur)) =
+                (before.index_table(ix.table), self.cat.index_table(ix.table), self.cat.indexes.get(&ix.oid).cloned())
+            else {
                 continue;
             };
             let mut nix = (*cur).clone();
             let mut changed = false;
-            for (i, c) in ix.columns.iter().enumerate() {
-                if let IndexKey::Expr(e) = &c.key
-                    && hit(e)
-                    && let Some(new) = self.rewrite_table_expr(before, changes, &t, e, Clause::IndexExpr)
-                    && let Some(IndexKey::Expr(cur)) = nix.columns.get_mut(i).map(|c| &mut c.key)
-                    && cur == e
+            for (c, to) in ix.columns.iter().zip(&mut nix.columns) {
+                if let (IndexKey::Expr(d), IndexKey::Expr(to)) = (&c.key, &mut to.key)
+                    && hit_def(d)
+                    && to == d
+                    && let Some(new) = self.follow_at(before, changes, Place::Key(&t), Place::Key(&now), d)?
                 {
-                    *cur = new;
+                    *to = new;
                     changed = true;
                 }
             }
-            if let Some(p) = ix.predicate.as_deref().filter(|p| hit(p))
-                && let Some(new) = self.rewrite_table_expr(before, changes, &t, p, Clause::Check)
-                && nix.predicate.as_deref() == Some(p)
+            if let Some(d) = ix.predicate.as_ref().filter(|d| hit_def(d))
+                && nix.predicate.as_ref() == Some(d)
+                && let Some(new) = self.follow_at(before, changes, Place::Predicate(&t), Place::Predicate(&now), d)?
             {
                 nix.predicate = Some(new);
                 changed = true;
@@ -1524,39 +1551,35 @@ impl Ddl<'_, '_> {
         }
         // Statistics objects' expressions.
         for st in before.statistics.values().take(exprs) {
-            let Some(t) = before.tables.get(&st.table).cloned() else {
+            if !st.exprs.iter().any(hit_def) {
+                continue;
+            }
+            let (Some(t), Some(now), Some(cur)) =
+                (before.index_table(st.table), self.cat.index_table(st.table), self.cat.statistics.get(&st.oid).cloned())
+            else {
                 continue;
             };
-            let mut exprs = st.exprs.clone();
-            let mut changed = false;
-            for e in &mut exprs {
-                if hit(e)
-                    && let Some(new) = self.rewrite_table_expr(before, changes, &t, e, Clause::IndexExpr)
-                {
-                    *e = new;
-                    changed = true;
+            if cur.exprs != st.exprs {
+                continue;
+            }
+            let mut ns = (*cur).clone();
+            for d in ns.exprs.iter_mut().filter(|d| hit_def(d)) {
+                if let Some(new) = self.follow_at(before, changes, Place::Key(&t), Place::Key(&now), d)? {
+                    *d = new;
                 }
             }
-            if changed
-                && let Some(cur) = self.cat.statistics.get(&st.oid).cloned()
-                && cur.exprs == st.exprs
-            {
-                let mut ns = (*cur).clone();
-                ns.exprs = exprs;
-                self.cat.statistics.insert(ns.oid, Arc::new(ns));
-            }
+            self.cat.statistics.insert(ns.oid, Arc::new(ns));
         }
         // Policies.
         for p in before.policies.values() {
-            let Some(t) = before.tables.get(&p.table).cloned() else {
+            let (Some(t), Some(now)) = (before.tables.get(&p.table), self.cat.tables.get(&p.table).cloned()) else {
                 continue;
             };
-            let rw = |s: &Option<String>| {
-                s.as_deref()
-                    .filter(|s| hit(s))
-                    .and_then(|s| self.rewrite_table_expr(before, changes, &t, s, Clause::Where))
+            let rw = |d: &Option<crate::catalog::Def>| match d.as_ref().filter(|d| hit_def(d)) {
+                Some(d) => self.follow_at(before, changes, Place::Policy(t), Place::Policy(&now), d),
+                None => Ok(None),
             };
-            let (qual, check) = (rw(&p.qual), rw(&p.with_check));
+            let (qual, check) = (rw(&p.qual)?, rw(&p.with_check)?);
             if (qual.is_some() || check.is_some())
                 && let Some(cur) = self.cat.policies.get(&p.oid).cloned()
                 && cur.qual == p.qual
@@ -1573,107 +1596,95 @@ impl Ddl<'_, '_> {
             }
         }
         // Trigger WHEN conditions.
+        let table_of = |cat: &Catalog, oid: u32| cat.tables.get(&oid).cloned().or_else(|| cat.views.get(&oid).map(|v| v.as_table()));
         for tg in before.triggers.values().take(exprs) {
-            let Some(w) = tg.when.as_deref().filter(|w| hit(w)) else {
-                continue;
-            };
-            let table = before
-                .tables
-                .get(&tg.table)
-                .cloned()
-                .or_else(|| before.views.get(&tg.table).map(|v| v.as_table()));
-            let Some(table) = table else {
-                continue;
-            };
-            let Some(new) = self.rewrite_text(before, changes, w, EXPR_BASE, |b| {
-                b.bind_trigger_when(&table, w).map(|_| ())
-            }) else {
-                continue;
-            };
-            if let Some(cur) = self.cat.triggers.get(&tg.oid).cloned()
-                && cur.when.as_deref() == Some(w)
+            if let Some(d) = tg.when.as_ref().filter(|d| hit_def(d))
+                && let (Some(t), Some(now)) = (table_of(before, tg.table), table_of(&self.cat, tg.table))
+                && let Some(new) = self.follow_at(before, changes, Place::When(&t), Place::When(&now), d)?
+                && let Some(cur) = self.cat.triggers.get(&tg.oid).cloned()
+                && cur.when.as_ref() == Some(d)
             {
                 let mut nt = (*cur).clone();
                 nt.when = Some(new);
                 self.cat.triggers.insert(nt.oid, Arc::new(nt));
             }
         }
-        // Domain CHECKs.
+        // Domains' defaults and CHECKs.
         for d in before.domains.values() {
-            let mut checks = d.checks.clone();
-            let mut changed = false;
-            for (_, sql) in &mut checks {
-                if !hit(sql) {
-                    continue;
-                }
-                let Ok(node) = ast::parse_expr(sql) else {
-                    continue;
-                };
-                let base = d.base.clone();
-                if let Some(new) = self.rewrite_text(before, changes, sql, EXPR_BASE, |b| {
-                    b.bind_domain_check(&node, &base).map(|_| ())
-                }) {
-                    *sql = new;
-                    changed = true;
+            if !d.default.as_ref().is_some_and(hit_def) && !d.checks.iter().any(|(_, c)| hit_def(c)) {
+                continue;
+            }
+            let Some(cur) = self.cat.domains.get(&d.oid).cloned() else {
+                continue;
+            };
+            if cur.checks != d.checks || cur.default != d.default {
+                continue;
+            }
+            let mut nd = (*cur).clone();
+            for (_, c) in nd.checks.iter_mut().filter(|(_, c)| hit_def(c)) {
+                if let Some(new) = self.follow_at(before, changes, Place::Domain(&d.base), Place::Domain(&cur.base), c)? {
+                    *c = new;
                 }
             }
-            if changed
-                && let Some(cur) = self.cat.domains.get(&d.oid).cloned()
-                && cur.checks == d.checks
+            if let Some(x) = nd.default.as_mut().filter(|x| hit_def(x))
+                && let Some(new) = self.follow_at(before, changes, Place::Default(&d.base, &d.name), Place::Default(&cur.base, &cur.name), x)?
             {
-                let mut nd = (*cur).clone();
-                nd.checks = checks;
-                self.cat.domains.insert(nd.oid, Arc::new(nd));
+                *x = new;
             }
+            self.cat.domains.insert(nd.oid, Arc::new(nd));
         }
         // Rules: the condition and each action.
         for r in before.rules.values() {
-            if !r.qual.as_deref().is_some_and(hit) && !r.actions.iter().any(|a| hit(a)) {
+            if !r.qual.iter().chain(&r.actions).any(hit_def) {
                 continue;
             }
-            let table = before
-                .tables
-                .get(&r.table)
-                .cloned()
-                .or_else(|| before.views.get(&r.table).map(|v| v.as_table()));
-            let Some(table) = table else {
+            let (Some(table), Some(now), Some(cur)) = (table_of(before, r.table), table_of(&self.cat, r.table), self.cat.rules.get(&r.oid).cloned()) else {
                 continue;
             };
-            let mut nr = (**r).clone();
-            let mut changed = false;
-            if let Some(q) = r.qual.as_deref().filter(|q| hit(q))
-                && let Ok(node) = ast::parse_expr(q)
-                && let Some(new) = self.rewrite_text(before, changes, q, EXPR_BASE, |b| {
-                    b.check_rule(&table, r.event, Some(&node), &[], r.instead)
-                        .map(|_| ())
-                })
-            {
-                nr.qual = Some(new);
-                changed = true;
+            if cur.qual != r.qual || cur.actions != r.actions {
+                continue;
             }
-            for (i, a) in r.actions.iter().enumerate() {
-                if !hit(a) {
-                    continue;
+            let on = (r.event, r.instead);
+            let after = Arc::new(self.cat.clone());
+            let renamed = |c: &str| {
+                let i = table.live_columns().find(|(_, x)| x.name == c)?.0;
+                Some(now.columns.get(i)?.name.clone())
+            };
+            // (Each bound without the others, whose positions are in their own texts.)
+            let follow_part = |d: &crate::catalog::Def, qual: bool| -> Result<Option<crate::catalog::Def>> {
+                let parse = |s: &str| if qual { ast::parse_written_expr(s) } else { ast::parse_written_stmt(s) };
+                let old = if qual { d.look_expr()? } else { d.look()? };
+                fn parts(n: &pg_query::protobuf::Node, qual: bool) -> (Option<&pg_query::protobuf::Node>, Option<&pg_query::protobuf::Node>) {
+                    if qual { (Some(n), None) } else { (None, Some(n)) }
                 }
-                let Ok(node) = ast::parse_stmt(a) else {
-                    continue;
+                let (q, a) = parts(&old, qual);
+                let bind = |b: &mut Binder| b.in_def(d, |b| b.check_rule(&table, r.event, q, a.map_or(&[], std::slice::from_ref), r.instead).map(|_| ()));
+                let Some(new) = self.rewrite_text(before, changes, &d.sql, if qual { EXPR_BASE } else { 0 }, bind)? else {
+                    return Ok(None);
                 };
-                // (Bound without the condition, whose positions are in its own text.)
-                if let Some(new) = self.rewrite_text(before, changes, a, 0, |b| {
-                    b.check_rule(&table, r.event, None, std::slice::from_ref(&node), r.instead)
-                        .map(|_| ())
-                }) {
-                    nr.actions[i] = keep_names(a, new);
-                    changed = true;
+                let sql = keep_names(&d.sql, new, qual);
+                let new = parse(&sql)?;
+                let (nq, na) = parts(&new, qual);
+                let uses = follow(
+                    &d.uses,
+                    renamed,
+                    |m| crate::sql::ruleutils::rule_every_way(&self.over(self.ctx, before), before, &table, on, q, a, m).map(|_| ()),
+                    |m| crate::sql::ruleutils::rule_every_way(&self.over(self.ctx, &after), &after, &now, on, nq, na, m).map(|_| ()),
+                )?;
+                Ok(Some(crate::catalog::Def { sql, uses }))
+            };
+            let mut nr = (*cur).clone();
+            if let Some(q) = nr.qual.as_mut().filter(|q| hit_def(q))
+                && let Some(new) = follow_part(q, true)?
+            {
+                *q = new;
+            }
+            for a in nr.actions.iter_mut().filter(|a| hit_def(a)) {
+                if let Some(new) = follow_part(a, false)? {
+                    *a = new;
                 }
             }
-            if changed
-                && let Some(cur) = self.cat.rules.get(&r.oid)
-                && cur.qual == r.qual
-                && cur.actions == r.actions
-            {
-                self.cat.rules.insert(nr.oid, Arc::new(nr));
-            }
+            self.cat.rules.insert(nr.oid, Arc::new(nr));
         }
         // SQL-standard function bodies, statement by statement.
         for f in before.functions.values() {
@@ -1703,8 +1714,9 @@ impl Ddl<'_, '_> {
                     security_definer: false,
                     ..(**f).clone()
                 };
-                let mut b = recorder(self.ctx, before);
-                if b.bind_user_body(&one, &args).is_err() {
+                let over = self.over(self.ctx, before);
+                let mut b = recorder(&over, before);
+                if b.bind_own_body(&one, &args).is_err() {
                     continue;
                 }
                 let Some(log) = b.refs.take() else {
@@ -1725,7 +1737,7 @@ impl Ddl<'_, '_> {
                     edits.push(Edit {
                         start: off,
                         end: off + text.len(),
-                        text: keep_names(text, apply(text, mine)),
+                        text: keep_names(text, apply(text, mine), false),
                     });
                 }
             }
@@ -1738,6 +1750,15 @@ impl Ddl<'_, '_> {
             {
                 let mut nf = (*cur).clone();
                 nf.body = body;
+                if f.uses.is_made() {
+                    let after = Arc::new(self.cat.clone());
+                    nf.uses = follow(
+                        &f.uses,
+                        |_| None,
+                        |m| crate::sql::ruleutils::body_every_way(&self.over(self.ctx, before), before, f, m).map(|_| ()),
+                        |m| crate::sql::ruleutils::body_every_way(&self.over(self.ctx, &after), &after, &nf, m).map(|_| ()),
+                    )?;
+                }
                 self.cat.functions.insert(nf.oid, Arc::new(nf));
             }
         }
@@ -1765,31 +1786,101 @@ fn string_node(s: &str) -> pg_query::protobuf::Node {
 
 impl Normalize<'_> {
     fn stmt(&mut self, n: &mut pg_query::protobuf::Node, named: bool) {
-        if let Some(pg_query::NodeEnum::SelectStmt(s)) = n.node.as_mut() {
-            self.select(s, named);
+        use pg_query::NodeEnum as N;
+        // (A data-modifying statement of a rule or a function's body.)
+        let (with, from, where_, returning) = match n.node.as_mut() {
+            Some(N::SelectStmt(s)) => return self.select(s, named),
+            Some(N::InsertStmt(s)) => {
+                if let Some(q) = s.select_stmt.as_deref_mut() {
+                    self.stmt(q, false);
+                }
+                if let Some(oc) = s.on_conflict_clause.as_deref_mut() {
+                    self.assigned(&mut oc.target_list);
+                }
+                let filter = s.on_conflict_clause.as_deref_mut().and_then(|oc| oc.where_clause.as_deref_mut());
+                (s.with_clause.as_mut(), None, filter, s.returning_clause.as_mut())
+            }
+            Some(N::MergeStmt(s)) => {
+                if let Some(f) = s.source_relation.as_deref_mut() {
+                    self.walk_from_item(f);
+                }
+                for w in &mut s.merge_when_clauses {
+                    if let Some(N::MergeWhenClause(w)) = w.node.as_mut() {
+                        if let Some(c) = w.condition.as_deref_mut() {
+                            self.expr(c);
+                        }
+                        self.assigned(&mut w.target_list);
+                        w.values.iter_mut().for_each(|v| self.expr(v));
+                    }
+                }
+                (s.with_clause.as_mut(), None, s.join_condition.as_deref_mut(), s.returning_clause.as_mut())
+            }
+            Some(N::UpdateStmt(s)) => {
+                self.assigned(&mut s.target_list);
+                (s.with_clause.as_mut(), Some(&mut s.from_clause), s.where_clause.as_deref_mut(), s.returning_clause.as_mut())
+            }
+            Some(N::DeleteStmt(s)) => (s.with_clause.as_mut(), Some(&mut s.using_clause), s.where_clause.as_deref_mut(), s.returning_clause.as_mut()),
+            _ => return,
+        };
+        self.with(with);
+        for f in from.into_iter().flatten() {
+            self.walk_from_item(f);
+        }
+        if let Some(w) = where_ {
+            self.expr(w);
+        }
+        if let Some(r) = returning {
+            self.targets(&mut r.exprs, false);
+        }
+    }
+
+    /// The values of a SET list.
+    fn assigned(&mut self, list: &mut [pg_query::protobuf::Node]) {
+        for t in list {
+            if let Some(pg_query::NodeEnum::ResTarget(rt)) = t.node.as_mut()
+                && let Some(v) = rt.val.as_deref_mut()
+            {
+                self.expr(v);
+            }
+        }
+    }
+
+    fn with(&mut self, w: Option<&mut pg_query::protobuf::WithClause>) {
+        for c in w.into_iter().flat_map(|w| &mut w.ctes) {
+            if let Some(pg_query::NodeEnum::CommonTableExpr(cte)) = c.node.as_mut()
+                && let Some(q) = cte.ctequery.as_deref_mut()
+            {
+                self.stmt(q, true);
+            }
         }
     }
 
     fn select(&mut self, s: &mut pg_query::protobuf::SelectStmt, named: bool) {
-        use pg_query::NodeEnum as N;
-        use pg_query::protobuf as pb;
-        if let Some(w) = s.with_clause.as_mut() {
-            for c in &mut w.ctes {
-                if let Some(N::CommonTableExpr(cte)) = c.node.as_mut()
-                    && let Some(q) = cte.ctequery.as_deref_mut()
-                {
-                    self.stmt(q, true);
-                }
-            }
-        }
+        self.with(s.with_clause.as_mut());
         if let Some(l) = s.larg.as_deref_mut() {
             self.select(l, named);
         }
         if let Some(r) = s.rarg.as_deref_mut() {
             self.select(r, false);
         }
-        let mut targets = Vec::with_capacity(s.target_list.len());
-        for mut t in std::mem::take(&mut s.target_list) {
+        self.targets(&mut s.target_list, named);
+        for f in &mut s.from_clause {
+            self.walk_from_item(f);
+        }
+        for e in [s.where_clause.as_deref_mut(), s.having_clause.as_deref_mut()]
+            .into_iter()
+            .flatten()
+        {
+            self.expr(e);
+        }
+    }
+
+    /// A select or RETURNING list.
+    fn targets(&mut self, list: &mut Vec<pg_query::protobuf::Node>, named: bool) {
+        use pg_query::NodeEnum as N;
+        use pg_query::protobuf as pb;
+        let mut targets = Vec::with_capacity(list.len());
+        for mut t in std::mem::take(list) {
             if let Some(N::ResTarget(rt)) = t.node.as_mut() {
                 // A star: the columns it stands for, under their names.
                 if let Some(N::ColumnRef(c)) = rt.val.as_deref().and_then(|v| v.node.as_ref())
@@ -1828,16 +1919,7 @@ impl Normalize<'_> {
             }
             targets.push(t);
         }
-        s.target_list = targets;
-        for f in &mut s.from_clause {
-            self.walk_from_item(f);
-        }
-        for e in [s.where_clause.as_deref_mut(), s.having_clause.as_deref_mut()]
-            .into_iter()
-            .flatten()
-        {
-            self.expr(e);
-        }
+        *list = targets;
     }
 
     fn walk_from_item(&mut self, n: &mut pg_query::protobuf::Node) {
@@ -1872,6 +1954,9 @@ impl Normalize<'_> {
                 {
                     j.is_natural = false;
                     j.using_clause = cols.iter().map(|c| string_node(c)).collect();
+                    if !cols.is_empty() {
+                        j.using_clause.push(string_node(ast::IMPLICIT_USING));
+                    }
                     // No common columns: a cross join (`ON TRUE` for an outer one).
                     if cols.is_empty() && j.jointype != pg_query::protobuf::JoinType::JoinInner as i32 {
                         j.quals = Some(Box::new(ast::mk(pg_query::NodeEnum::AConst(
@@ -1982,24 +2067,25 @@ impl Normalize<'_> {
 }
 
 impl Ddl<'_, '_> {
-    /// A new view's (or materialized view's) query as stored (`Normalize`); None to keep it as
-    /// written. `cols`: its output columns, as bound. The result must bind to the same columns
-    /// and print the same.
-    pub(super) fn normalized_view_query(
+    /// A new view's (or materialized view's) stored query normalized (`Normalize`); None to keep
+    /// it. `cols`: its output columns, as bound. The result must bind to the same columns and
+    /// print the same.
+    fn normalized_view_query(
         &self,
-        q: &pg_query::protobuf::Node,
+        original: &str,
         cols: &[crate::sql::plan::OutCol],
         names: &[String],
     ) -> Option<String> {
-        let original = ast::deparse_stmt(q).ok()?;
         let cat = Arc::new(self.cat.clone());
+        let bind = |b: &mut Binder, n: &pg_query::protobuf::Node| b.bind_statement(n).map(|_| ());
         // Relations, NATURAL joins, stars, output names.
-        let (mut text, mut changed) = self.normalize_pass(&cat, &original)?;
+        let (mut text, mut changed) = self.normalize_pass(&cat, original, &bind)?;
         // The names Postgres gives USING columns and the columns around them; then the
         // stars they let be written out.
         let mut renamed = false;
-        if let Ok(mut node) = ast::parse_stmt(&text) {
-            let mut b = recorder(self.ctx, &cat);
+        if let Ok(mut node) = ast::parse_written_stmt(&text) {
+            let over = self.over(self.ctx, &cat);
+            let mut b = recorder(&over, &cat);
             if b.bind_statement(&node).is_ok()
                 && let Some(log) = b.refs.take()
                 && using_names(&mut node, &log, &cat)
@@ -2008,7 +2094,7 @@ impl Ddl<'_, '_> {
                 text = t;
                 changed = true;
                 renamed = true;
-                if let Some((t, _)) = self.normalize_pass(&cat, &text) {
+                if let Some((t, _)) = self.normalize_pass(&cat, &text, &bind) {
                     text = t;
                 }
             }
@@ -2021,10 +2107,11 @@ impl Ddl<'_, '_> {
             return None;
         }
         // The same columns …
-        let mut b = Binder::new(self.ctx, Vec::new());
+        let over = self.over(self.ctx, &cat);
+        let mut b = Binder::new(&over, Vec::new());
         b.cat = cat.clone();
         b.unplanned = true;
-        let bound = b.bind_statement(&ast::parse_stmt(&text).ok()?).ok()?;
+        let bound = b.bind_statement(&ast::parse_written_stmt(&text).ok()?).ok()?;
         if bound.cols.len() != cols.len()
             || bound
                 .cols
@@ -2042,7 +2129,7 @@ impl Ddl<'_, '_> {
                 let def = |query: &str| {
                     crate::sql::ruleutils::query_def(&ctx, query, names.to_vec(), pretty)
                 };
-                if def(&original) != def(&text) {
+                if def(original) != def(&text) {
                     return None;
                 }
             }
@@ -2050,11 +2137,12 @@ impl Ddl<'_, '_> {
         Some(text)
     }
 
-    /// One `Normalize` pass over a view query's text: the text, and whether it changed.
-    fn normalize_pass(&self, cat: &Arc<Catalog>, text: &str) -> Option<(String, bool)> {
-        let node = ast::parse_stmt(text).ok()?;
-        let mut b = recorder(self.ctx, cat);
-        b.bind_statement(&node).ok()?;
+    /// One `Normalize` pass over a statement's text, which `bind` binds: the text, and whether it changed.
+    fn normalize_pass(&self, cat: &Arc<Catalog>, text: &str, bind: &dyn Fn(&mut Binder, &pg_query::protobuf::Node) -> Result<()>) -> Option<(String, bool)> {
+        let node = ast::parse_written_stmt(text).ok()?;
+        let over = self.over(self.ctx, cat);
+        let mut b = recorder(&over, cat);
+        bind(&mut b, &node).ok()?;
         let log = b.refs.take()?;
         let natural = std::mem::take(&mut b.natural_using);
         drop(b);
@@ -2079,372 +2167,525 @@ impl Ddl<'_, '_> {
     /// path, as Postgres's stored oids do). None: nothing to qualify.
     fn qualify_names(&self, cat: &Arc<Catalog>, text: &str) -> Option<String> {
         let node = ast::parse_stmt(text).ok()?;
-        let mut b = recorder(self.ctx, cat);
+        let over = self.over(self.ctx, cat);
+        let mut b = recorder(&over, cat);
         b.bind_statement(&node).ok()?;
         let log = b.refs.take()?;
-        qualify_text(text, &log, cat, self.search_path())
+        qualify_text(text, &log, cat, self.search_path(), false)
+    }
+}
+
+/// A definition whose names are found by the running statement's search path: the statement's own
+/// tree, or a text the engine printed under that path to make the definition anew. It is no
+/// stored text: `Ddl::store_expr` (and `store_query`, `store_rule`, `store_body`) bind it once and
+/// make the text the catalog keeps, which names the user's objects with their schemas. Nothing
+/// else may put a definition's text into the catalog.
+pub(super) enum Written<'n> {
+    Tree(&'n pg_query::protobuf::Node),
+    Printed(String),
+}
+
+impl<'n> From<&'n pg_query::protobuf::Node> for Written<'n> {
+    fn from(n: &'n pg_query::protobuf::Node) -> Self {
+        Written::Tree(n)
+    }
+}
+
+/// Where a definition printed under a column's old type goes back (`Ddl::reprints`).
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Reprint {
+    /// The CHECK constraint with this oid.
+    Check(u32),
+    /// An index's nth key.
+    Key(u32, usize),
+    /// An index's predicate.
+    Predicate(u32),
+    /// An exclusion constraint's operator of a key.
+    Operator(u32, usize),
+}
+
+/// The table of a definition whose text a rename changed. `old` binds the text as it was, `new` as it
+/// is, each in the same ways: the questions come up in the same order, and get the same answers
+/// (`Reading::Follow`). `columns`: what the columns of the table it is over are called now.
+fn follow(
+    uses: &Arc<crate::sql::binder::decisions::Decisions>,
+    columns: impl Fn(&str) -> Option<String>,
+    old: impl FnOnce(crate::sql::binder::decisions::Mode) -> Result<()>,
+    new: impl FnOnce(crate::sql::binder::decisions::Mode) -> Result<()>,
+) -> Result<Arc<crate::sql::binder::decisions::Decisions>> {
+    use crate::sql::binder::decisions::{Answer, Decisions, Mode, Reading};
+    let trace = Arc::new(Reading::Trace(uses.clone(), Default::default()));
+    old(Mode::Stored(trace.clone()))?;
+    let Reading::Trace(_, seen) = &*trace else { unreachable!() };
+    let mut trace = std::mem::take(&mut *seen.lock());
+    for (_, a) in &mut trace {
+        if let Answer::Columns(known) = a {
+            *known = known.iter().filter_map(|c| columns(c)).collect();
+        }
+    }
+    let mut table = Decisions::recording();
+    table.casts = uses.casts.clone();
+    let follow = Arc::new(Reading::Follow {
+        trace,
+        at: Default::default(),
+        casts: table.casts.clone(),
+        table: table.into(),
+    });
+    new(Mode::Stored(follow.clone()))?;
+    let Reading::Follow { table, .. } = &*follow else { unreachable!() };
+    let mut table = table.lock().clone();
+    // (What only a look into a called function's body leads to ask.)
+    table.keep(uses);
+    Ok(Arc::new(table))
+}
+
+/// The default of a serial column over sequence `name`, as if written.
+fn sequence_default(schema: &str, name: &str) -> String {
+    format!("pg_catalog.nextval({}::pg_catalog.regclass)", quote_literal(&qualified(schema, name)))
+}
+
+impl Ddl<'_, '_> {
+    /// A context to bind definitions over `cat` in, whose names (regclass input ...) are `cat`'s too.
+    fn over<'x>(&self, ctx: &'x crate::exec::ExecCtx, cat: &Arc<Catalog>) -> crate::exec::ExecCtx<'x> {
+        let ctx = ctx.child_over(cat.clone());
+        #[cfg(test)]
+        super::stored_tests::before_binding(self);
+        ctx
     }
 
-    /// An expression stored over `table`, its names qualified (`qualify_names`); a column's
-    /// default or generation expression (`col`: its type and name) as coerced to the
-    /// column's type, which reg* literals are read as. None: nothing to qualify (or not
-    /// bindable).
-    fn qualified_table_expr(
+    /// The stored text of an expression the statement wrote: bound by `bind` as the statement
+    /// means it, the relations, functions, operators, types, collations and reg* literals it
+    /// names without a schema qualified, so that it keeps naming the same objects under any
+    /// search path, as Postgres's stored trees (which name them by oid) do.
+    pub(super) fn store_expr<'n>(
         &self,
-        cat: &Arc<Catalog>,
-        table: &Arc<crate::catalog::Table>,
-        sql: &str,
-        clause: Clause,
-        col: Option<(&crate::types::DataType, &str)>,
-    ) -> Option<String> {
-        let node = ast::parse_expr(sql).ok()?;
-        // Over the catalog as the statement has it: names (regclass input) of a relation
-        // being created resolve.
-        let nctx = self.ctx.child_over(cat.clone());
-        let mut b = recorder(&nctx, cat);
-        let e = b.bind_over_table(table, &node, clause).ok()?;
-        if let Some((ty, name)) = col {
-            b.coerce_assign(e, ty, name).ok()?;
-        }
-        let log = b.refs.take()?;
-        qualify_text(sql, &expr_log(*log), cat, self.search_path())
+        e: impl Into<Written<'n>>,
+        bind: impl Fn(&mut Binder, &pg_query::protobuf::Node) -> Result<()>,
+    ) -> Result<String> {
+        self.store_text(self.ctx, e.into(), false, bind)
     }
 
-    /// Whether two CHECK expressions over `table` are the same (as Postgres compares their
-    /// trees): equal texts, or equal once their names are qualified (one stored, so
-    /// qualified, the other not yet).
-    pub(super) fn same_check(&self, table: &Arc<crate::catalog::Table>, a: &str, b: &str) -> bool {
-        if a == b {
-            return true;
-        }
-        let cat = Arc::new(self.cat.clone());
-        let q = |s: &str| {
-            self.qualified_table_expr(&cat, table, s, Clause::Check, None)
-                .unwrap_or_else(|| s.to_string())
+    /// `store_expr`, of an expression over a table's columns only if `own`.
+    fn store_text(&self, ctx: &crate::exec::ExecCtx, e: Written, own: bool, bind: impl Fn(&mut Binder, &pg_query::protobuf::Node) -> Result<()>) -> Result<String> {
+        let mut text = match e {
+            Written::Tree(n) => ast::deparse_expr(n)?,
+            Written::Printed(s) => s,
         };
-        q(a) == q(b)
+        // Over the catalog as the statement has it: names (regclass input) of a relation being
+        // created resolve.
+        let cat = Arc::new(self.cat.clone());
+        let nctx = self.over(ctx, &cat);
+        let read = |text: &str| -> Result<(RefLog, std::collections::HashMap<usize, Vec<String>>, pg_query::protobuf::Node)> {
+            let node = ast::parse_written_expr(text)?;
+            let mut b = recorder(&nctx, &cat);
+            bind(&mut b, &node).map_err(|e| e.without_position())?;
+            let natural = std::mem::take(&mut b.natural_using);
+            let log = *b.refs.take().ok_or_else(|| crate::error::internal("definition not recorded"))?;
+            drop(b);
+            Ok((log, natural, node))
+        };
+        let (mut log, natural, mut node) = read(&text)?;
+        // (A policy's sub-selects: their stars and NATURAL joins are the columns there are, as a view's.)
+        let mut n = Normalize { log: &log, natural: &natural, cat: &cat, changed: false };
+        n.expr(&mut node);
+        if n.changed {
+            text = ast::deparse_expr(&node)?;
+            log = read(&text)?.0;
+        }
+        Ok(qualify_text(&text, &expr_log(log), &cat, &ctx.search_path, own).unwrap_or(text))
     }
 
-    /// The expressions this statement stored (those `before` doesn't have) with the
-    /// relations, functions, types and reg* literals they name without a schema qualified,
-    /// so they keep naming the same objects under any search path, as Postgres's stored
-    /// trees (which name objects by oid) do: column defaults and generation expressions,
-    /// CHECK constraints, partition keys, index expressions and predicates, statistics
-    /// expressions, policies, trigger WHEN conditions and domain CHECKs. (Views, rules and
-    /// SQL-standard function bodies are qualified when made.)
-    pub(super) fn qualify_new_exprs(&mut self, before: &Catalog) {
+    /// Whether definition `d` reads its table's row as a whole: it can't be copied to another.
+    pub(super) fn reads_whole_row(&self, place: Place, d: &crate::catalog::Def) -> Result<bool> {
         let cat = Arc::new(self.cat.clone());
-        let ctx = self.ctx;
-        let nctx = ctx.child_over(cat.clone());
-        let mut tables = Vec::new();
-        // (Only the tables the statement changed: the others are as they were.)
-        for (_, old, t) in before.tables.changes(&cat.tables) {
-            let Some(t) = t else { continue };
-            let mut nt = (**t).clone();
-            let mut changed = false;
-            for (i, c) in t.columns.iter().enumerate() {
-                let prev = old.and_then(|o| o.columns.get(i));
-                if let Some(d) = c.default.as_deref()
-                    && prev.is_none_or(|p| p.default.as_deref() != Some(d))
-                    && let Some(q) = self.qualified_table_expr(&cat, t, d, Clause::Default, Some((&c.ty, &c.name)))
-                {
-                    nt.columns[i].default = Some(q);
-                    changed = true;
-                }
-                if let Some(g) = c.generated.as_deref()
-                    && prev.is_none_or(|p| p.generated.as_deref() != Some(g))
-                    && let Some(q) = self.qualified_table_expr(&cat, t, g, Clause::Generated, Some((&c.ty, &c.name)))
-                {
-                    nt.columns[i].generated = Some(q);
-                    changed = true;
-                }
+        let nctx = self.over(self.ctx, &cat);
+        let mut b = recorder(&nctx, &cat);
+        b.bind_def_at(place, d)?;
+        Ok(b.refs.is_some_and(|log| !log.rows.is_empty()))
+    }
+
+    /// constraints_equivalent: whether two tables' CHECKs print the same.
+    pub(super) fn prints_same(&self, a: (&Arc<crate::catalog::Table>, &crate::catalog::Def), b: (&Arc<crate::catalog::Table>, &crate::catalog::Def)) -> Result<bool> {
+        use crate::sql::ruleutils::def_text;
+        Ok(def_text(self.ctx, Place::Check(a.0), a.1, false)? == def_text(self.ctx, Place::Check(b.0), b.1, false)?)
+    }
+
+    /// 18.6's error for a constraint of `table` that `reads_whole_row` as it's copied.
+    pub(super) fn copyable_check(&self, table: &Arc<crate::catalog::Table>, name: &str, d: &crate::catalog::Def) -> Result<()> {
+        if !self.reads_whole_row(Place::Check(table), d)? {
+            return Ok(());
+        }
+        Err(crate::error::Error::new(crate::error::code::FEATURE_NOT_SUPPORTED, "cannot convert whole-row table reference")
+            .detail(format!("Constraint \"{name}\" contains a whole-row reference to table \"{}\".", table.name)))
+    }
+
+    /// The definition the running statement makes of expression `e`: its text, and what its names mean
+    /// by the statement's search path.
+    pub(super) fn store_at<'n>(&self, place: Place, e: impl Into<Written<'n>>) -> Result<crate::catalog::Def> {
+        self.store_in(self.ctx, place, e.into())
+    }
+
+    fn store_in(&self, ctx: &crate::exec::ExecCtx, place: Place, e: Written) -> Result<crate::catalog::Def> {
+        use crate::sql::binder::decisions;
+        let written = match (&e, decisions::compares_written()) {
+            (_, false) => None,
+            (Written::Tree(n), _) => Some((*n).clone()),
+            (Written::Printed(t), _) => Some(ast::parse_written_expr(t)?),
+        };
+        let sql = self.store_text(ctx, e, place.own_columns_only(), |b, n| b.bind_at(place, n).map(|_| ()))?;
+        let def = self.def_in(ctx, place, sql)?;
+        if let Some(n) = written {
+            let cat = Arc::new(self.cat.clone());
+            let nctx = self.over(ctx, &cat);
+            decisions::as_written(
+                &nctx,
+                &cat,
+                &|| def.sql.clone(),
+                &|b| b.bind_at(place, &n).map(|e| format!("{e:?}")),
+                &|b| b.bind_def_at(place, &def).map(|e| format!("{e:?}")),
+            )?;
+        }
+        Ok(def)
+    }
+
+    /// The column that a key of an index, a partitioned table or extended statistics over `t`, written as `x`
+    /// (without its COLLATE), is however it is written: `(t.a)`, `(a::int)` of an integer. None: an expression.
+    /// (Told by what is written, no call inlined: `f(a)` may be `a` today, but the function can be replaced.)
+    pub(super) fn key_column(&self, t: &Arc<crate::catalog::Table>, x: &pg_query::protobuf::Node) -> Result<Option<usize>> {
+        let mut b = self.binder();
+        b.deparse = true;
+        Ok(match b.bind_at(Place::Key(t), x)? {
+            Expr::Col(i, _) if i < t.columns.len() => Some(i),
+            _ => None,
+        })
+    }
+
+    /// The statement's context with no search path: what is printed there names every object of a
+    /// user's with its schema, and means the same read there again.
+    pub(super) fn pathless(&self) -> crate::exec::ExecCtx<'_> {
+        self.ctx.child_with_path(self.ctx.params, Vec::<String>::new())
+    }
+
+    /// `text`, a definition as it printed under the statement's search path, read there again
+    /// (ATPostAlterTypeParse of pg_get_constraintdef_command's text, ...).
+    pub(super) fn store_printed(&self, place: Place, text: String) -> Result<crate::catalog::Def> {
+        self.store_in(self.ctx, place, Written::Printed(text))
+    }
+
+    /// `text`, as a definition printed under no path (`pathless`), stored for `place`: of a definition 18.6 keeps and only coerces to another type. Where it asks what the
+    /// definition it was asked (`was`), it is what that was answered.
+    pub(super) fn store_anew(&self, place: Place, text: String, was: &crate::sql::binder::decisions::Decisions) -> Result<crate::catalog::Def> {
+        use crate::sql::binder::decisions::take_missed;
+        let mut d = self.store_in(&self.pathless(), place, Written::Printed(text))?;
+        if let Some(uses) = d.uses.answered_as(was) {
+            d.uses = Arc::new(uses);
+            let node = ast::parse_written_expr(&d.sql)?;
+            let cat = Arc::new(self.cat.clone());
+            take_missed();
+            crate::sql::ruleutils::bind_expr_every_way(&self.over(self.ctx, &cat), &cat, place, &node, d.mode())?;
+            if let Some(m) = take_missed() {
+                return Err(crate::error::internal(m));
             }
-            for (i, con) in t.constraints.iter().enumerate() {
-                let ConstraintKind::Check { expr, .. } = &con.kind else {
-                    continue;
-                };
-                let known = old.is_some_and(|o| {
-                    o.constraints.iter().any(|x| {
-                        matches!(&x.kind, ConstraintKind::Check { expr: e, .. } if e == expr)
-                    })
-                });
-                if !known
-                    && let Some(q) = self.qualified_table_expr(&cat, t, expr, Clause::Check, None)
-                    && let Some(ConstraintKind::Check { expr: cur, .. }) =
-                        nt.constraints.get_mut(i).map(|c| &mut c.kind)
-                {
-                    *cur = q;
-                    changed = true;
-                }
-            }
-            if let Some(pk) = &t.partkey {
-                let old_pk = old.and_then(|o| o.partkey.as_ref());
-                for (i, k) in pk.cols.iter().enumerate() {
-                    if let Some(e) = k.expr.as_deref()
-                        && old_pk
-                            .and_then(|p| p.cols.get(i))
-                            .is_none_or(|x| x.expr.as_deref() != Some(e))
-                        && let Some(q) = self.qualified_table_expr(&cat, t, e, Clause::IndexExpr, None)
-                        && let Some(cur) = nt.partkey.as_mut().and_then(|p| p.cols.get_mut(i))
+        }
+        Ok(d)
+    }
+
+    /// `store_at` of column `idx`'s generation expression.
+    pub(super) fn store_generated(&self, t: &crate::catalog::Table, idx: usize, e: &pg_query::protobuf::Node) -> Result<crate::catalog::Def> {
+        let (ta, c) = (Arc::new(t.clone()), &t.columns[idx]);
+        self.store_at(Place::Generated(&ta, &c.ty, &c.name), e)
+    }
+
+    /// The default of a serial column over sequence `sq`, which the statement makes.
+    pub(super) fn serial_default(&mut self, sq: &crate::catalog::Sequence, ty: &crate::types::DataType, name: &str) -> Result<crate::catalog::Def> {
+        let was = self.cat.clone();
+        self.cat.put_sequence(sq.clone());
+        let r = self.store_at(Place::Default(ty, name), Written::Printed(sequence_default(self.cat.schema_name(sq.schema), &sq.name)));
+        self.cat = was;
+        r
+    }
+
+    /// The stored text of a statement the running one wrote (a view's query), as `store_expr`.
+    fn store_query(&self, q: &pg_query::protobuf::Node) -> Result<String> {
+        let text = ast::deparse_stmt(q)?;
+        let node = ast::parse_written_stmt(&text)?;
+        let cat = Arc::new(self.cat.clone());
+        let over = self.over(self.ctx, &cat);
+        let mut b = recorder(&over, &cat);
+        b.bind_statement(&node).map_err(|e| e.without_position())?;
+        let log = b.refs.take().ok_or_else(|| crate::error::internal("definition not recorded"))?;
+        Ok(qualify_text(&text, &log, &cat, self.search_path(), false).unwrap_or(text))
+    }
+
+    /// A new view's (or materialized view's) query as stored: `store_query`, normalized when that
+    /// binds to the same columns (`cols`, as bound) and prints the same.
+    pub(super) fn store_view_query(
+        &self,
+        q: &pg_query::protobuf::Node,
+        cols: &[crate::sql::plan::OutCol],
+        names: &[String],
+    ) -> Result<crate::catalog::Def> {
+        use crate::sql::binder::decisions::{Decisions, Mode};
+        let stored = self.store_query(q)?;
+        let sql = self.normalized_view_query(&stored, cols, names).unwrap_or(stored);
+        let node = ast::parse_written_stmt(&sql)?;
+        let cat = Arc::new(self.cat.clone());
+        let Mode::Record(d) = crate::sql::ruleutils::bind_every_way(&self.over(self.ctx, &cat), &cat, &node, names, Mode::Record(Decisions::recording()))? else {
+            return Err(crate::error::internal("definition not recorded"));
+        };
+        let def = crate::catalog::Def { sql, uses: Arc::new(d) };
+        crate::sql::binder::decisions::as_written(
+            self.ctx,
+            &cat,
+            &|| def.sql.clone(),
+            &|b| b.shown_statement(q),
+            &|b| b.in_def(&def, |b| b.shown_statement(&node)),
+        )?;
+        Ok(def)
+    }
+
+    /// The definition whose text is `sql` (as `store_text` made it), with what its names mean by the
+    /// statement's search path.
+    fn def_in(&self, ctx: &crate::exec::ExecCtx, place: Place, sql: String) -> Result<crate::catalog::Def> {
+        use crate::sql::binder::decisions::{Decisions, Mode};
+        let node = ast::parse_written_expr(&sql)?;
+        let cat = Arc::new(self.cat.clone());
+        let nctx = self.over(ctx, &cat);
+        match crate::sql::ruleutils::bind_expr_every_way(&nctx, &cat, place, &node, Mode::Record(Decisions::recording()))? {
+            Mode::Record(d) => Ok(crate::catalog::Def { sql, uses: Arc::new(d) }),
+            _ => Err(crate::error::internal("definition not recorded")),
+        }
+    }
+
+    /// Definition `d` as the renames `changes` leave it (None: they don't touch it). It stood at `was`,
+    /// and stands at `now`.
+    fn follow_at(&self, before: &Arc<Catalog>, changes: &[Change], was: Place, now: Place, d: &crate::catalog::Def) -> Result<Option<crate::catalog::Def>> {
+        use crate::sql::ruleutils::bind_expr_every_way;
+        let Some(sql) = self.rewrite_text(before, changes, &d.sql, EXPR_BASE, |b| b.bind_def_at(was, d).map(|_| ()))? else {
+            return Ok(None);
+        };
+        let sql = keep_names(&d.sql, sql, true);
+        let (old, new) = (d.look_expr()?, ast::parse_written_expr(&sql)?);
+        let after = Arc::new(self.cat.clone());
+        let renamed = |c: &str| {
+            let i = was.table()?.live_columns().find(|(_, x)| x.name == c)?.0;
+            Some(now.table()?.columns.get(i)?.name.clone())
+        };
+        let uses = follow(
+            &d.uses,
+            renamed,
+            |m| bind_expr_every_way(&self.over(self.ctx, before), before, was, &old, m).map(|_| ()),
+            |m| bind_expr_every_way(&self.over(self.ctx, &after), &after, now, &new, m).map(|_| ()),
+        )?;
+        Ok(Some(crate::catalog::Def { sql, uses }))
+    }
+
+    /// View `v`'s definition with the text `sql` a rename made of its own (`before`: the catalog
+    /// from before it): every name means what it meant (`Reading::Follow`).
+    fn follow_view(&self, before: &Arc<Catalog>, v: &crate::catalog::ViewDef, sql: String) -> Result<crate::catalog::Def> {
+        use crate::sql::ruleutils::bind_every_way;
+        let names: Vec<String> = v.columns.iter().map(|c| c.0.clone()).collect();
+        let (old, new) = (v.query.look()?, ast::parse_written_stmt(&sql)?);
+        let after = Arc::new(self.cat.clone());
+        let uses = follow(
+            &v.query.uses,
+            |_| None,
+            |m| bind_every_way(&self.over(self.ctx, before), before, &old, &names, m).map(|_| ()),
+            |m| bind_every_way(&self.over(self.ctx, &after), &after, &new, &names, m).map(|_| ()),
+        )?;
+        Ok(crate::catalog::Def { sql, uses })
+    }
+
+    /// The definitions ALTER COLUMN TYPE printed under the old types, stored over the table as
+    /// it is now (ATPostAlterTypeParse).
+    pub(super) fn store_reprints(&mut self, t: &mut crate::catalog::Table) -> Result<()> {
+        let ta = Arc::new(t.clone());
+        let mut reprints = std::mem::take(&mut self.reprints);
+        // (AT_PASS_OLD_INDEX comes before AT_PASS_OLD_CONSTR.)
+        // (An exclusion constraint's operators once its keys are.)
+        reprints.sort_by_key(|r| match r.0 {
+            Reprint::Key(..) | Reprint::Predicate(_) => 0,
+            Reprint::Operator(..) => 1,
+            Reprint::Check(_) => 2,
+        });
+        for (at, text) in reprints {
+            let place = match at {
+                Reprint::Key(..) => Place::Key(&ta),
+                Reprint::Predicate(_) => Place::Predicate(&ta),
+                Reprint::Check(_) => Place::Check(&ta),
+                Reprint::Operator(oid, k) => {
+                    if let Some(ConstraintKind::Exclusion { index, ops }) = t.constraints.iter_mut().find(|c| c.oid == oid).map(|c| &mut c.kind)
+                        && let Some(Some(ty)) = self.exclusion_types(&ta, *index).get(k)
+                        && let Some(op) = ops.get_mut(k)
                     {
-                        cur.expr = Some(q);
-                        changed = true;
+                        *op = self.store_printed(Place::Exclude(ty), text)?;
+                    }
+                    continue;
+                }
+            };
+            let new = self.store_printed(place, text)?;
+            match at {
+                Reprint::Check(oid) => {
+                    if let Some(c) = t.constraints.iter_mut().find(|c| c.oid == oid)
+                        && let ConstraintKind::Check { expr, .. } = &mut c.kind
+                    {
+                        *expr = new;
                     }
                 }
-            }
-            if changed {
-                tables.push(nt);
-            }
-        }
-        for nt in tables {
-            self.cat.put_storage(nt);
-        }
-        // Index expressions and predicates.
-        let mut indexes = Vec::new();
-        for (_, old, ix) in before.indexes.changes(&cat.indexes) {
-            let Some(ix) = ix else { continue };
-            let Some(t) = cat.index_table(ix.table) else {
-                continue;
-            };
-            let mut nix = (**ix).clone();
-            let mut changed = false;
-            for (i, c) in ix.columns.iter().enumerate() {
-                if let IndexKey::Expr(e) = &c.key
-                    && old
-                        .and_then(|o| o.columns.get(i))
-                        .is_none_or(|x| !matches!(&x.key, IndexKey::Expr(p) if p == e))
-                    && let Some(q) = self.qualified_table_expr(&cat, &t, e, Clause::IndexExpr, None)
-                    && let Some(IndexKey::Expr(cur)) = nix.columns.get_mut(i).map(|c| &mut c.key)
-                {
-                    *cur = q;
-                    changed = true;
+                Reprint::Key(oid, _) | Reprint::Predicate(oid) => {
+                    let Some(mut ix) = self.cat.indexes.get(&oid).map(|x| (**x).clone()) else { continue };
+                    match at {
+                        Reprint::Key(_, k) => ix.columns[k].key = IndexKey::Expr(new),
+                        _ => ix.predicate = Some(new),
+                    }
+                    self.cat.put_index(ix);
                 }
-            }
-            if let Some(p) = ix.predicate.as_deref()
-                && old.is_none_or(|o| o.predicate.as_deref() != Some(p))
-                && let Some(q) = self.qualified_table_expr(&cat, &t, p, Clause::Check, None)
-            {
-                nix.predicate = Some(q);
-                changed = true;
-            }
-            if changed {
-                indexes.push(nix);
+                Reprint::Operator(..) => {}
             }
         }
-        for nix in indexes {
-            self.cat.put_index(nix);
-        }
-        // Statistics objects' expressions.
-        for (oid, st) in &cat.statistics {
-            if before.statistics.get(oid).is_some_and(|o| o.exprs == st.exprs) {
-                continue;
-            }
-            let Some(t) = cat.tables.get(&st.table) else {
-                continue;
-            };
-            let mut exprs = st.exprs.clone();
-            let mut changed = false;
-            for e in &mut exprs {
-                if let Some(q) = self.qualified_table_expr(&cat, t, e, Clause::IndexExpr, None) {
-                    *e = q;
-                    changed = true;
-                }
-            }
-            if changed {
-                let mut ns = (**st).clone();
-                ns.exprs = exprs;
-                self.cat.statistics.insert(ns.oid, Arc::new(ns));
-            }
-        }
-        // Policies.
-        for (oid, p) in &cat.policies {
-            let old = before.policies.get(oid);
-            if old.is_some_and(|o| o.qual == p.qual && o.with_check == p.with_check) {
-                continue;
-            }
-            let Some(t) = cat.tables.get(&p.table) else {
-                continue;
-            };
-            let q = |s: &Option<String>, prev: Option<&Option<String>>| {
-                s.as_deref()
-                    .filter(|_| prev != Some(s))
-                    .and_then(|s| self.qualified_table_expr(&cat, t, s, Clause::Where, None))
-            };
-            let (qual, check) = (
-                q(&p.qual, old.map(|o| &o.qual)),
-                q(&p.with_check, old.map(|o| &o.with_check)),
-            );
-            if qual.is_some() || check.is_some() {
-                let mut np = (**p).clone();
-                if qual.is_some() {
-                    np.qual = qual;
-                }
-                if check.is_some() {
-                    np.with_check = check;
-                }
-                self.cat.policies.insert(np.oid, Arc::new(np));
-            }
-        }
-        // Trigger WHEN conditions.
-        for (oid, tg) in &cat.triggers {
-            let Some(w) = tg.when.as_deref() else {
-                continue;
-            };
-            if before.triggers.get(oid).is_some_and(|o| o.when.as_deref() == Some(w)) {
-                continue;
-            }
-            let table = (cat.tables.get(&tg.table).cloned())
-                .or_else(|| cat.views.get(&tg.table).map(|v| v.as_table()));
-            let Some(table) = table else {
-                continue;
-            };
-            let mut b = recorder(&nctx, &cat);
-            if b.bind_trigger_when(&table, w).is_err() {
-                continue;
-            }
-            let Some(log) = b.refs.take() else {
-                continue;
-            };
-            if let Some(q) = qualify_text(w, &expr_log(*log), &cat, self.search_path()) {
-                let mut nt = (**tg).clone();
-                nt.when = Some(q);
-                self.cat.triggers.insert(nt.oid, Arc::new(nt));
-            }
-        }
-        // Domain CHECKs.
-        for (oid, d) in &cat.domains {
-            let old = before.domains.get(oid);
-            if old.is_some_and(|o| o.checks == d.checks) {
-                continue;
-            }
-            let mut checks = d.checks.clone();
-            let mut changed = false;
-            for (name, sql) in &mut checks {
-                if old.is_some_and(|o| o.checks.iter().any(|(n, s)| n == name && s == sql)) {
-                    continue;
-                }
-                let Ok(node) = ast::parse_expr(sql) else {
-                    continue;
-                };
-                let mut b = recorder(&nctx, &cat);
-                if b.bind_domain_check(&node, &d.base).is_err() {
-                    continue;
-                }
-                let Some(log) = b.refs.take() else {
-                    continue;
-                };
-                if let Some(q) = qualify_text(sql, &expr_log(*log), &cat, self.search_path()) {
-                    *sql = q;
-                    changed = true;
-                }
-            }
-            if changed {
-                let mut nd = (**d).clone();
-                nd.checks = checks;
-                self.cat.domains.insert(nd.oid, Arc::new(nd));
-            }
-        }
+        Ok(())
     }
 
-    /// A new SQL-standard function's body, its statements' names qualified
-    /// (`qualify_names`); as it was when that can't be done.
-    pub(super) fn qualified_body(&self, f: crate::catalog::Function) -> crate::catalog::Function {
-        if f.sql_body.is_none() {
-            return f;
-        }
-        let Ok(stmts) = crate::sql::parse::parse(&f.body) else {
-            return f;
+    /// The types of the keys of an exclusion constraint's index over `t`.
+    pub(super) fn exclusion_types(&self, t: &Arc<crate::catalog::Table>, index: u32) -> Vec<Option<crate::types::DataType>> {
+        let Some(ix) = self.cat.indexes.get(&index) else { return Vec::new() };
+        let ty = |c: &crate::catalog::IndexColumn| match &c.key {
+            IndexKey::Column(i) => t.columns.get(*i).map(|c| c.ty.clone()),
+            IndexKey::Expr(e) => crate::sql::ruleutils::def_tree(self.ctx, Place::Key(t), e).map(|e| e.ty()),
         };
+        ix.columns.iter().map(ty).collect()
+    }
+
+    /// A new SQL-standard function's body, its statements stored as `store_query` does.
+    /// (`f.body`: as written.)
+    pub(super) fn store_body(&self, f: crate::catalog::Function) -> Result<crate::catalog::Function> {
+        use crate::sql::binder::decisions::{Decisions, Mode};
         let cat = Arc::new(self.cat.clone());
         let args: Vec<Expr> = (f.args.iter())
             .map(|(_, t)| Expr::Const(Value::Null, t.clone()))
             .collect();
         let mut edits = Vec::new();
-        for raw in &stmts {
+        for raw in &crate::sql::parse::parse(&f.body)? {
             let start = (raw.stmt_location.max(0) as usize).min(f.body.len());
             let lead = f.body[start..].len() - f.body[start..].trim_start().len();
             let text = crate::sql::parse::stmt_text(&f.body, raw).trim_end_matches(';');
-            let one = crate::catalog::Function {
-                body: text.to_string(),
-                config: Vec::new(),
-                security_definer: false,
-                ..f.clone()
+            let one = crate::catalog::Function { body: text.to_string(), config: Vec::new(), security_definer: false, ..f.clone() };
+            let bind = |b: &mut Binder, n: &pg_query::protobuf::Node| {
+                b.body_here = true;
+                b.bind_written_body(&one, n, &args).map(|_| ())
             };
-            let mut b = recorder(self.ctx, &cat);
-            if b.bind_user_body(&one, &args).is_err() {
-                return f;
-            }
-            let Some(log) = b.refs.take() else {
-                return f;
-            };
-            if let Some(q) = qualify_text(text, &log, &cat, self.search_path()) {
-                edits.push(Edit {
-                    start: start + lead,
-                    end: start + lead + text.len(),
-                    text: q,
-                });
+            let stored = self.store_stmt(&cat, text.to_string(), &bind)?;
+            if stored != text {
+                edits.push(Edit { start: start + lead, end: start + lead + text.len(), text: stored });
             }
         }
-        if edits.is_empty() {
-            return f;
-        }
-        let body = apply(&f.body, edits);
-        crate::catalog::Function { body, ..f }
+        let body = if edits.is_empty() { f.body.clone() } else { apply(&f.body, edits) };
+        let written = f.clone();
+        // (Read as written from here on.)
+        let f = crate::catalog::Function { body, uses: Arc::new(Decisions::recording()), ..f };
+        let Mode::Record(d) = crate::sql::ruleutils::body_every_way(&self.over(self.ctx, &cat), &cat, &f, Mode::Record(Decisions::recording()))? else {
+            return Err(crate::error::internal("definition not recorded"));
+        };
+        let f = crate::catalog::Function { uses: Arc::new(d), ..f };
+        self.body_as_written(&cat, &written, &f, &args)?;
+        Ok(f)
     }
 
-    /// A new rule's condition and actions, their names qualified (`qualify_names`).
-    pub(super) fn qualified_rule(
+    /// A new rule's condition and actions (`actions`: as `Binder::check_rule` gave them, in the
+    /// statement's words) as stored.
+    pub(super) fn store_rule(
         &self,
         table: &Arc<crate::catalog::Table>,
-        event: char,
-        instead: bool,
-        qual: Option<String>,
+        (event, instead): (char, bool),
+        qual: Option<&pg_query::protobuf::Node>,
         actions: Vec<String>,
-    ) -> (Option<String>, Vec<String>) {
+    ) -> Result<(Option<crate::catalog::Def>, Vec<crate::catalog::Def>)> {
+        use crate::sql::binder::decisions::{Decisions, Mode};
         let cat = Arc::new(self.cat.clone());
-        let qual = qual.map(|q| {
-            let Ok(node) = ast::parse_expr(&q) else {
-                return q;
-            };
-            let mut b = recorder(self.ctx, &cat);
-            if b.check_rule(table, event, Some(&node), &[], instead).is_err() {
-                return q;
+        let def = |sql: String, qual: Option<&pg_query::protobuf::Node>, action: Option<&pg_query::protobuf::Node>| {
+            let mode = Mode::Record(Decisions::recording());
+            match crate::sql::ruleutils::rule_every_way(&self.over(self.ctx, &cat), &cat, table, (event, instead), qual, action, mode)? {
+                Mode::Record(d) => Ok(crate::catalog::Def { sql, uses: Arc::new(d) }),
+                _ => Err(crate::error::internal("definition not recorded")),
             }
-            let Some(mut log) = b.refs.take() else {
-                return q;
-            };
-            // (Positions in `SELECT <expr>`.)
-            for r in &mut log.rels {
-                r.loc -= EXPR_BASE;
+        };
+        let qual = match qual {
+            Some(q) => {
+                let sql = self.store_expr(q, |b, n| b.check_rule(table, event, Some(n), &[], instead).map(|_| ()))?;
+                let node = ast::parse_written_expr(&sql)?;
+                let d = def(sql, Some(&node), None)?;
+                self.rule_as_written(&cat, table, event, &d, (Some(q), None), (Some(&node), None))?;
+                Some(d)
             }
-            for x in log.funcs.iter_mut().chain(log.types.iter_mut()) {
-                x.0 -= EXPR_BASE;
-            }
-            for x in &mut log.literals {
-                x.0 -= EXPR_BASE;
-            }
-            qualify_text(&q, &log, &cat, self.search_path()).unwrap_or(q)
-        });
+            None => None,
+        };
         let actions = actions
             .into_iter()
             .map(|a| {
-                let Ok(node) = ast::parse_stmt(&a) else {
-                    return a;
-                };
-                let mut b = recorder(self.ctx, &cat);
-                if b
-                    .check_rule(table, event, None, std::slice::from_ref(&node), instead)
-                    .is_err()
-                {
-                    return a;
-                }
-                let Some(log) = b.refs.take() else {
-                    return a;
-                };
-                qualify_text(&a, &log, &cat, self.search_path()).unwrap_or(a)
+                let bind = |b: &mut Binder, n: &pg_query::protobuf::Node| b.check_rule(table, event, None, std::slice::from_ref(n), instead).map(|_| ());
+                let written = ast::parse_written_stmt(&a)?;
+                let sql = self.store_stmt(&cat, a, &bind)?;
+                let node = ast::parse_written_stmt(&sql)?;
+                let d = def(sql, None, Some(&node))?;
+                self.rule_as_written(&cat, table, event, &d, (None, Some(&written)), (None, Some(&node)))?;
+                Ok(d)
             })
-            .collect();
-        (qual, actions)
+            .collect::<Result<_>>()?;
+        Ok((qual, actions))
+    }
+
+    /// `decisions::as_written` of each statement of a SQL-standard body: `was` as written, `f` as stored.
+    fn body_as_written(&self, cat: &Arc<Catalog>, was: &crate::catalog::Function, f: &crate::catalog::Function, args: &[Expr]) -> Result<()> {
+        use crate::sql::binder::decisions;
+        if !decisions::compares_written() {
+            return Ok(());
+        }
+        let (a, b) = (ast::parse_written_stmts(&was.body)?, ast::parse_written_stmts(&f.body)?);
+        if a.len() != b.len() {
+            return Err(crate::error::internal("a body stored with other statements"));
+        }
+        let one = crate::catalog::Function { config: Vec::new(), security_definer: false, ..f.clone() };
+        let shown = |b: &mut Binder, n: &pg_query::protobuf::Node| {
+            b.body_here = true;
+            b.bind_written_body(&one, n, args).map(|(plan, _)| format!("{plan:?}"))
+        };
+        for (w, s) in a.iter().zip(&b) {
+            decisions::as_written(self.ctx, cat, &|| f.body.clone(), &|b| shown(b, w), &|b| b.with_mode(decisions::Mode::of(&f.uses), |b| shown(b, s)).0)?;
+        }
+        Ok(())
+    }
+
+    /// `decisions::as_written` of a rule's WHERE or action (`d`), by how both print.
+    #[allow(clippy::type_complexity)]
+    fn rule_as_written(
+        &self,
+        cat: &Arc<Catalog>,
+        table: &Arc<crate::catalog::Table>,
+        event: char,
+        d: &crate::catalog::Def,
+        written: (Option<&pg_query::protobuf::Node>, Option<&pg_query::protobuf::Node>),
+        stored: (Option<&pg_query::protobuf::Node>, Option<&pg_query::protobuf::Node>),
+    ) -> Result<()> {
+        use crate::sql::ruleutils::rule_part_text;
+        crate::sql::binder::decisions::as_written(
+            self.ctx,
+            cat,
+            &|| d.sql.clone(),
+            &|b| rule_part_text(b, self.ctx, table, event, written.0, written.1),
+            &|b| b.in_def(d, |b| rule_part_text(b, self.ctx, table, event, stored.0, stored.1)),
+        )
+    }
+
+    /// The stored text of statement `text`, which `bind` binds: what its stars and NATURAL joins stand
+    /// for written out, the names in it qualified.
+    fn store_stmt(&self, cat: &Arc<Catalog>, text: String, bind: &dyn Fn(&mut Binder, &pg_query::protobuf::Node) -> Result<()>) -> Result<String> {
+        let text = self.normalize_pass(cat, &text, bind).map_or(text, |(t, _)| t);
+        let node = ast::parse_written_stmt(&text)?;
+        let over = self.over(self.ctx, cat);
+        let mut b = recorder(&over, cat);
+        bind(&mut b, &node).map_err(|e| e.without_position())?;
+        let log = b.refs.take().ok_or_else(|| crate::error::internal("definition not recorded"))?;
+        Ok(qualify_text(&text, &log, cat, self.search_path(), false).unwrap_or(text))
     }
 
     /// ALTER COLUMN TYPE: what depends on the column and can't follow its new type
@@ -2611,9 +2852,10 @@ fn using_names(node: &mut pg_query::protobuf::Node, log: &RefLog, cat: &Catalog)
                         }
                         names.push(colname);
                     }
-                    let had = ast::names(&j.using_clause);
+                    let had = ast::using(j);
                     if names != had && had.len() == names.len() {
-                        j.using_clause = names.iter().map(|n| string_node(n)).collect();
+                        let mark = ast::natural(j).then(|| string_node(ast::IMPLICIT_USING));
+                        j.using_clause = names.iter().map(|n| string_node(n)).chain(mark).collect();
                         st.changed = true;
                     }
                     parent.extend(names);

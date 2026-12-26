@@ -564,6 +564,11 @@ fn merge_value(b: &Value, m: &Value, c: &Value, at: At) -> Result<Value> {
     if c == b || c == m {
         return Ok(m.clone());
     }
+    // (A stored definition is one value: a side's text with the other's decisions of what its names mean is neither's.)
+    let definition = |v: &Value| v.get("sql").is_some() && v.get("uses").is_some();
+    if definition(m) || definition(c) {
+        return Err(conflict());
+    }
     match (b, m, c) {
         (Value::Object(b), Value::Object(m), Value::Object(c)) => {
             let mut out = Map::new();
@@ -731,8 +736,8 @@ fn touched(base: &Catalog, side: &Catalog, changed: &[(u8, u32)]) -> std::collec
                     all.entry(s.oid).or_default();
                 }
                 if base.views.get(&oid).is_none_or(|b| b.query != v.query) {
-                    for d in &v.deps {
-                        all.entry(*d).or_default().names_columns = true;
+                    for (_, d) in v.query.uses.users() {
+                        all.entry(d).or_default().names_columns = true;
                     }
                 }
             }
@@ -912,6 +917,21 @@ fn unique_names(c: &Catalog) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stored definition both changed is a conflict, though one changed its text alone and the other
+    /// what its names mean alone.
+    #[test]
+    fn a_definition_is_one_value() {
+        let def = |sql: &str, f: u32| serde_json::json!({"name": "c", "kind": {"Check": {"expr": {"sql": sql, "uses": {"version": 2, "answers": [["f", f]]}}}}});
+        let at = At { tag: 2, path: "constraints" };
+        let (b, m, c) = (def("f(a)", 1), def("g(a)", 1), def("f(a)", 2));
+        assert!(merge_value(&b, &m, &c, at).is_err());
+        assert_eq!(merge_value(&b, &m, &b, at).unwrap(), m);
+        assert_eq!(merge_value(&b, &b, &c, at).unwrap(), c);
+        let mut named = b.clone();
+        named["name"] = "d".into();
+        assert_eq!(merge_value(&b, &named, &c, at).unwrap()["kind"], c["kind"]);
+    }
     use crate::catalog::RelStats;
 
     /// Two ALTER SEQUENCEs, this transaction's catalog from before the other committed: its

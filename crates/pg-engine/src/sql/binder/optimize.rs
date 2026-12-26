@@ -2274,7 +2274,7 @@ fn ec_constants(
             return Some((derive(clause, from, to), None));
         }
         let name = |t: DataType| t.without_typmod() == DataType::Name;
-        let r = crate::sql::func::resolve_binop("=", &to.ty(), &k.ty()).ok()?;
+        let r = crate::sql::func::planner_op("=", &to.ty(), &k.ty()).ok()?;
         if name(from.ty()) {
             return Some((Expr::Call(r.def, vec![relabel(to), k.clone()], DataType::Bool), None));
         }
@@ -2753,7 +2753,7 @@ fn oj_class_clauses(above: Vec<Expr>, nleft: usize, all: &[Expr]) -> (Vec<Expr>,
                     continue;
                 }
                 Some(e) => e,
-                None => match crate::sql::func::resolve_binop("=", &a.ty(), &b.ty()) {
+                None => match crate::sql::func::planner_op("=", &a.ty(), &b.ty()) {
                     // (An operator taking the members as they are: no coercion.)
                     Ok(r)
                         if r.arg_types.len() == 2
@@ -4372,7 +4372,7 @@ fn equi_key(e: &Expr, nleft: usize) -> Option<(Expr, Expr)> {
 /// Whether `def` is the built-in `=` for these operand types (the equality their hash and
 /// btree operator classes have), not a CREATE OPERATOR `=` shown under that name.
 fn builtin_eq(def: &crate::sql::func::FuncDef, l: &DataType, r: &DataType) -> bool {
-    crate::sql::func::resolve_binop("=", l, r).is_ok_and(|res| res.def.oid == def.oid)
+    crate::sql::func::planner_op("=", l, r).is_ok_and(|res| res.def.oid == def.oid)
 }
 
 /// Both operands of built-in types: an `=` over them that isn't the built-in one is a user's.

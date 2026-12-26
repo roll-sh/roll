@@ -1,0 +1,7 @@
+-- pg_constraint.conkey and constraint_column_usage of CHECKs: the columns they read.
+create type ct as (a int, b text); create table t(a int, b text, c ct, d int, "e f" int, check (b <> 'a'), constraint c2 check (t is not null), constraint c3 check ((c).a > 0), constraint c4 check (d > 0 and a > d and a < 5), constraint c5 check ("e f" > 1), constraint c6 check (tableoid > 0), constraint c7 check (1 = 1), constraint c8 check (coalesce(b, 'd') is not null), constraint c9 check ((t).a > 0), constraint d1 check (d > 0 or t.* is null));
+select conname, conkey from pg_constraint where conrelid = 't'::regclass order by conname;
+alter table t drop column b; select conname, conkey from pg_constraint where conrelid = 't'::regclass order by conname;
+select constraint_name, column_name from information_schema.constraint_column_usage where table_name = 't' order by 1, 2;
+alter table t rename a to z; alter table t rename d to a; select constraint_name, column_name from information_schema.constraint_column_usage where table_name = 't' order by 1, 2;
+create table p(a int, b int, check (a > 0)) partition by list (a); create table p1(b int, x int, a int, check (a > 0)); alter table p1 drop column x; alter table p attach partition p1 for values in (1); create table p2 partition of p for values in (2); select conrelid::regclass, conname, conkey from pg_constraint where conname like 'p%check' order by 1, 2;

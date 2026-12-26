@@ -5,7 +5,7 @@ use super::rights::{Done, Droppable};
 use crate::catalog::{Policy, Table};
 use crate::error::{Error, Result, code};
 use crate::sql::binder::Clause;
-use crate::sql::binder::ast::{self, inner};
+use crate::sql::binder::ast::inner;
 use crate::types::DataType;
 use pg_query::NodeEnum;
 use pg_query::protobuf as pb;
@@ -70,8 +70,8 @@ impl Ddl<'_, '_> {
         Ok(roles)
     }
 
-    /// Check a USING / WITH CHECK expression over the table; returns its stored text.
-    fn policy_expr(&mut self, t: &Arc<Table>, n: &pb::Node) -> Result<String> {
+    /// Check a USING / WITH CHECK expression over the table; returns what is stored.
+    fn policy_expr(&mut self, t: &Arc<Table>, n: &pb::Node) -> Result<crate::catalog::Def> {
         // Errors here carry no position (they come from the policy, not the statement).
         let unpos = |mut e: Error| {
             e.position = None;
@@ -84,7 +84,7 @@ impl Ddl<'_, '_> {
         if e.ty() != DataType::Bool {
             b.coerce_bool(e, "POLICY").map_err(unpos)?;
         }
-        ast::deparse_expr(n)
+        self.store_at(crate::sql::binder::place::Place::Policy(t), n)
     }
 
     pub(super) fn create_policy(&mut self, s: &pb::CreatePolicyStmt) -> Result<String> {

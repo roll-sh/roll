@@ -1047,7 +1047,7 @@ pub(super) fn made_type_order(cat: &crate::catalog::Catalog, t: &DataType) -> Op
     if cat.opclasses.values().any(|c| c.default && c.method == 403 && c.intype == t.oid()) {
         return None;
     }
-    crate::sql::func::resolve_binop("<", &fam, &fam).ok().map(|r| r.def)
+    crate::sql::func::family_op("<", &fam).ok().map(|r| r.def)
 }
 
 /// A made `=` (CREATE OPERATOR): whether it merges (MERGES, and an equality of a btree
@@ -8038,7 +8038,7 @@ impl Search<'_, '_, '_> {
                             // class's C collation, `Sort Key: tx.i COLLATE "C"`.)
                             let using = if self.ec_name_text(k.ec) && !self.c_ordered(g) {
                                 crate::types::collation::by_name(&self.pl.cat, "C").and_then(|c| {
-                                    let lt = crate::sql::func::resolve_binop("<", &ty, &ty).ok()?.def;
+                                    let lt = crate::sql::func::family_op("<", &ty).ok()?.def;
                                     Some(Arc::new(FuncDef {
                                         coll: Some(c),
                                         ..(*lt).clone()
@@ -8674,9 +8674,9 @@ fn gather(
                 let ty = a.ty();
                 // Rebuild `a = b` with the `=` the binder found for it.
                 let eq = if ty.without_typmod() != b.ty().without_typmod() {
-                    crate::sql::func::resolve_binop("=", &ty, &b.ty()).ok().map(|r| r.def)
+                    crate::sql::func::planner_op("=", &ty, &b.ty()).ok().map(|r| r.def)
                 } else {
-                    equality_for(&ty).or_else(|| crate::sql::func::resolve_binop("=", &ty, &ty).ok().map(|r| r.def))
+                    equality_for(&ty).or_else(|| crate::sql::func::family_op("=", &ty).ok().map(|r| r.def))
                 };
                 if eq.is_none() {
                     GATHER_FAILED.with(|f| f.set(true));
@@ -10506,7 +10506,7 @@ impl Planner<'_, '_> {
                 // it.)
                 let xm_op = template
                     .is_none()
-                    .then(|| crate::sql::func::resolve_binop("=", &tp, &tg).ok())
+                    .then(|| crate::sql::func::planner_op("=", &tp, &tg).ok())
                     .flatten()
                     .filter(|r| r.arg_types.len() == 2 && r.arg_types[0].same_base(&tp) && r.arg_types[1].same_base(&tg));
                 let (def, rt) = match (template, &xm_op) {

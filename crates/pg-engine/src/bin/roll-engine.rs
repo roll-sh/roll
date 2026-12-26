@@ -110,11 +110,6 @@ struct Args {
     /// two-phase commit (PREPARE TRANSACTION). 0, the default as in PostgreSQL, disables it.
     #[arg(long, value_name = "N", default_value_t = 0)]
     max_prepared_transactions: usize,
-    /// Store every database's catalog as builds of catalog format 1 (before round 19's
-    /// comment records) read it, then exit: run it after a clean shutdown, before starting an
-    /// older build on the data directory.
-    #[arg(long)]
-    downgrade_catalog: bool,
     /// List what the databases store of tables and indexes their catalogs don't have, then exit:
     /// a table that was lost, not dropped. Give it a copy of the data directory, made while the
     /// server is stopped: it opens it as a server does, which recovers it and writes to it.
@@ -331,13 +326,6 @@ fn main() -> anyhow::Result<()> {
             ident_file: a.ident_file,
         },
     })?;
-    if a.downgrade_catalog {
-        for name in engine.downgrade_catalogs()? {
-            println!("{name}: catalog stored in format 1");
-        }
-        engine.shutdown();
-        return Ok(());
-    }
     if a.find_lost_tables {
         let lost = engine.lost_tables()?;
         lost.iter().for_each(|l| println!("{l}"));

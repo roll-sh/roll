@@ -103,6 +103,8 @@ fn run_engine(path: &Path) -> String {
         };
         out.push_str(&render(&stmt, &ev));
     }
+    // (The engine's own marks in names never show.)
+    assert!(!out.contains('\0'), "{}: a NUL in the output", path.display());
     out
 }
 

@@ -468,7 +468,7 @@ fn replace_selfjoin_qual(q: Expr) -> Expr {
         // which ruleutils shows as IS DISTINCT FROM NULL.)
         let ty = a.ty();
         if matches!(ty, DataType::Row(_) | DataType::Record)
-            && let Ok(eq) = crate::sql::func::resolve_binop("=", &ty, &ty)
+            && let Ok(eq) = crate::sql::func::family_op("=", &ty)
         {
             return Expr::IsDistinct(Box::new(a.clone()), Box::new(Expr::Const(Value::Null, ty)), false, eq.def);
         }

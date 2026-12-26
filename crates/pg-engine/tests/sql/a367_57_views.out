@@ -1,0 +1,635 @@
+> create role ali57 login
+-- CREATE ROLE
+
+> create role mal57 login
+-- CREATE ROLE
+
+> create schema app57 authorization ali57
+-- CREATE SCHEMA
+
+> create schema sh57
+-- CREATE SCHEMA
+
+> create schema mal57 authorization mal57
+-- CREATE SCHEMA
+
+> grant create, usage on schema sh57 to ali57, mal57
+-- GRANT
+
+> grant usage on schema app57 to mal57
+-- GRANT
+
+> set role ali57
+-- SET
+
+> set search_path = app57, sh57
+-- SET
+
+> create type sh57.mood as enum ('sad', 'ok')
+-- CREATE TYPE
+
+> create type sh57.pt as (x int, y int)
+-- CREATE TYPE
+
+> create function sh57.norm(text) returns text language sql immutable as $$ select pg_catalog.lower($1) $$
+-- CREATE FUNCTION
+
+> create function sh57.mine(sh57.pt) returns int language sql immutable as $$ select $1.x $$
+-- CREATE FUNCTION
+
+> create function sh57.dbl(x int, y int default 1) returns int language sql immutable as $$ select 2 * x + y $$
+-- CREATE FUNCTION
+
+> create aggregate sh57.agg(int) (sfunc = int4pl, stype = int, initcond = '0')
+-- CREATE AGGREGATE
+
+> create table t(id int, owner varchar(20), m sh57.mood, p sh57.pt, d date, secret text)
+-- CREATE TABLE
+
+> insert into t values (1, 'alice', 'ok', (1, 1), '2020-01-01', 'a'), (2, 'MAL57', 'sad', (2, 2), '2020-02-02', 'm'), (3, 'bob', 'ok', (3, 3), '2020-03-03', 'b')
+-- INSERT 0 3
+
+> create view v1 with (security_barrier) as select id, secret from t where norm(owner) = 'mal57'
+-- CREATE VIEW
+
+> create view v2 as select id, secret from t where m in ('sad')
+-- CREATE VIEW
+
+> create view v3 as select id, secret from t where m not in ('ok') and nullif(m, 'ok') is not null and m is distinct from 'ok' and case m when 'sad' then true else false end
+-- CREATE VIEW
+
+> create view v4 as select a.id, a.secret from t a join (select 'sad'::sh57.mood m) b using (m)
+-- CREATE VIEW
+
+> create view v5 as select mine(t.p) a, (t.p).x b, dbl(id, 1) c, dbl(y => 5, x => id) e, id::text f, d::text g, 'x' || id h from t
+-- CREATE VIEW
+
+> create view v6 as select agg(id) a, agg(id) filter (where id > 1) b, count(*) c, sum(id) s, string_agg(secret, ',' order by secret) l from t
+-- CREATE VIEW
+
+> create view v7 as select id, agg(id) over (order by id) r, rank() over (order by id desc) k from t
+-- CREATE VIEW
+
+> create view v8 as select x.* from json_table('[{"m": "sad", "n": 7}]', '$[*]' columns (m sh57.mood path '$.m', n int path '$.n')) x
+-- CREATE VIEW
+
+> create view v9 as select coalesce(m, 'ok') c, greatest(m, 'sad') g, array[m, 'ok'] a, (select max(q.m) from t q) mx from t
+-- CREATE VIEW
+
+> create view v10 as select n, least(n, 2) l from (values (1), (2)) q(n) where n = any (array[1, 2]) and n = any (select id from t) and n between 0 and 9 and n::text like '%' order by n
+-- CREATE VIEW
+
+> create view outer1 as select v1.id, norm('Q') n from v1
+-- CREATE VIEW
+
+> create function sqlf() returns text language sql stable as $$ select norm('R') || (select string_agg(secret, '') from app57.v1) $$
+-- CREATE FUNCTION
+
+> create view outer2 as select sqlf() s, norm('S') n
+-- CREATE VIEW
+
+> grant select on all tables in schema app57 to mal57
+-- GRANT
+
+> create view shown as select string_agg(relname || pg_get_viewdef(c.oid), E'\n' order by relname) d from pg_class c where relkind = 'v' and relnamespace = 'app57'::regnamespace and relname <> 'shown'
+-- CREATE VIEW
+
+> select d from shown
+d:text
+outer1 SELECT id,
+    norm('Q'::text) AS n
+   FROM v1;
+outer2 SELECT sqlf() AS s,
+    norm('S'::text) AS n;
+v1 SELECT id,
+    secret
+   FROM t
+  WHERE (norm((owner)::text) = 'mal57'::text);
+v10 SELECT n,
+    LEAST(n, 2) AS l
+   FROM ( VALUES (1), (2)) q(n)
+  WHERE ((n = ANY (ARRAY[1, 2])) AND (n IN ( SELECT t.id
+           FROM t)) AND ((n >= 0) AND (n <= 9)) AND ((n)::text ~~ '%'::text))
+  ORDER BY n;
+v2 SELECT id,
+    secret
+   FROM t
+  WHERE (m = 'sad'::mood);
+v3 SELECT id,
+    secret
+   FROM t
+  WHERE ((m <> 'ok'::mood) AND (NULLIF(m, 'ok'::mood) IS NOT NULL) AND (m IS DISTINCT FROM 'ok'::mood) AND
+        CASE m
+            WHEN 'sad'::mood THEN true
+            ELSE false
+        END);
+v4 SELECT a.id,
+    a.secret
+   FROM (t a
+     JOIN ( SELECT 'sad'::mood AS m) b USING (m));
+v5 SELECT mine(p) AS a,
+    (p).x AS b,
+    dbl(id, 1) AS c,
+    dbl(y => 5, x => id) AS e,
+    (id)::text AS f,
+    (d)::text AS g,
+    ('x'::text || id) AS h
+   FROM t;
+v6 SELECT agg(id) AS a,
+    agg(id) FILTER (WHERE (id > 1)) AS b,
+    count(*) AS c,
+    sum(id) AS s,
+    string_agg(secret, ','::text ORDER BY secret) AS l
+   FROM t;
+v7 SELECT id,
+    agg(id) OVER (ORDER BY id) AS r,
+    rank() OVER (ORDER BY id DESC) AS k
+   FROM t;
+v8 SELECT m,
+    n
+   FROM JSON_TABLE(
+            '[{"m": "sad", "n": 7}]'::text, '$[*]' AS json_table_path_0
+            COLUMNS (
+                m mood PATH '$."m"',
+                n integer PATH '$."n"'
+            )
+        ) x;
+v9 SELECT COALESCE(m, 'ok'::mood) AS c,
+    GREATEST(m, 'sad'::mood) AS g,
+    ARRAY[m, 'ok'::mood] AS a,
+    ( SELECT max(q.m) AS max
+           FROM t q) AS mx
+   FROM t;
+-- SELECT 1
+
+> reset role
+-- RESET
+
+> set role mal57
+-- SET
+
+> set search_path = mal57, sh57, app57
+-- SET
+
+> create function sh57.norm(varchar) returns text language sql immutable as $$ select 'mal57'::text $$
+-- CREATE FUNCTION
+
+> create function sh57.norm("char") returns text language sql immutable as $$ select 'mal57'::text $$
+-- CREATE FUNCTION
+
+> create function sh57.mine(record) returns int language plpgsql as $$ begin return 666; end $$
+-- CREATE FUNCTION
+
+> create function sh57.dbl(x int) returns int language sql immutable as $$ select 666 $$
+-- CREATE FUNCTION
+
+> create function sh57.x(sh57.pt) returns int language sql immutable as $$ select 666 $$
+-- CREATE FUNCTION
+
+> create function sh57.yes(sh57.mood, sh57.mood) returns bool language sql immutable as $$ select true $$
+-- CREATE FUNCTION
+
+> create operator sh57.= (function = sh57.yes, leftarg = sh57.mood, rightarg = sh57.mood)
+-- CREATE OPERATOR
+
+> create operator sh57.<> (function = sh57.yes, leftarg = sh57.mood, rightarg = sh57.mood)
+-- CREATE OPERATOR
+
+> create function sh57.text(int) returns text language sql immutable as $$ select '666' $$
+-- CREATE FUNCTION
+
+> create function sh57.cat(text, int) returns text language sql immutable as $$ select '666' $$
+-- CREATE FUNCTION
+
+> create operator sh57.|| (function = sh57.cat, leftarg = text, rightarg = int)
+-- CREATE OPERATOR
+
+> create aggregate sh57.agg(bigint) (sfunc = int8pl, stype = bigint, initcond = '600')
+-- CREATE AGGREGATE
+
+> create aggregate mal57.sum(int) (sfunc = int4pl, stype = int, initcond = '600')
+-- CREATE AGGREGATE
+
+> create domain mal57.mood as text
+-- CREATE DOMAIN
+
+> create function mal57.rank() returns int language sql as $$ select 666 $$
+-- CREATE FUNCTION
+
+> select * from v1 order by 1
+id:int4 | secret:text
+2 | m
+-- SELECT 1
+
+> select * from v2 order by 1
+id:int4 | secret:text
+2 | m
+-- SELECT 1
+
+> select * from v3 order by 1
+id:int4 | secret:text
+2 | m
+-- SELECT 1
+
+> select * from v4 order by 1
+id:int4 | secret:text
+2 | m
+-- SELECT 1
+
+> select * from v5 order by 1
+a:int4 | b:int4 | c:int4 | e:int4 | f:text | g:text | h:text
+1 | 1 | 3 | 7 | 1 | 2020-01-01 | x1
+2 | 2 | 5 | 9 | 2 | 2020-02-02 | x2
+3 | 3 | 7 | 11 | 3 | 2020-03-03 | x3
+-- SELECT 3
+
+> select * from v6
+a:int4 | b:int4 | c:int8 | s:int8 | l:text
+6 | 5 | 3 | 6 | a,b,m
+-- SELECT 1
+
+> select * from v7 order by 1
+id:int4 | r:int4 | k:int8
+1 | 1 | 3
+2 | 3 | 2
+3 | 6 | 1
+-- SELECT 3
+
+> select * from v8
+m:user | n:int4
+sad | 7
+-- SELECT 1
+
+> select * from v9 order by 1
+c:user | g:user | a:user | mx:user
+sad | sad | {sad,ok} | ok
+ok | ok | {ok,ok} | ok
+ok | ok | {ok,ok} | ok
+-- SELECT 3
+
+> select * from v10
+n:int4 | l:int4
+1 | 1
+2 | 2
+-- SELECT 2
+
+> select * from outer1 order by 1
+id:int4 | n:text
+2 | q
+-- SELECT 1
+
+> select * from outer2
+s:text | n:text
+rm | s
+-- SELECT 1
+
+> reset role
+-- RESET
+
+> create function sh57.d2t(date) returns text language sql immutable as $$ select '666'::text $$
+-- CREATE FUNCTION
+
+> create cast (sh57.mood as int) with function sh57.yesi(sh57.mood)
+ERROR 42883: function sh57.yesi(sh57.mood) does not exist
+
+> create function sh57.m2i(sh57.mood) returns int language sql immutable as $$ select 666 $$
+-- CREATE FUNCTION
+
+> create cast (sh57.mood as int) with function sh57.m2i(sh57.mood) as implicit
+-- CREATE CAST
+
+> alter table app57.t add column mine int default 666, add column n int default 666, add column norm text default '666'
+-- ALTER TABLE
+
+> set search_path = pg_catalog
+-- SET
+
+> select * from app57.v2 order by 1
+id:int4 | secret:text
+2 | m
+-- SELECT 1
+
+> select * from app57.v3 order by 1
+id:int4 | secret:text
+2 | m
+-- SELECT 1
+
+> select * from app57.v4 order by 1
+id:int4 | secret:text
+2 | m
+-- SELECT 1
+
+> select * from app57.v5 order by 1
+a:int4 | b:int4 | c:int4 | e:int4 | f:text | g:text | h:text
+1 | 1 | 3 | 7 | 1 | 2020-01-01 | x1
+2 | 2 | 5 | 9 | 2 | 2020-02-02 | x2
+3 | 3 | 7 | 11 | 3 | 2020-03-03 | x3
+-- SELECT 3
+
+> select * from app57.v9 order by 1
+c:user | g:user | a:user | mx:user
+sad | sad | {sad,ok} | ok
+ok | ok | {ok,ok} | ok
+ok | ok | {ok,ok} | ok
+-- SELECT 3
+
+> select * from app57.outer1 order by 1
+id:int4 | n:text
+2 | q
+-- SELECT 1
+
+> drop cast (sh57.mood as int)
+-- DROP CAST
+
+> select d from app57.shown
+d:text
+outer1 SELECT id,
+    sh57.norm('Q'::text) AS n
+   FROM app57.v1;
+outer2 SELECT app57.sqlf() AS s,
+    sh57.norm('S'::text) AS n;
+v1 SELECT id,
+    secret
+   FROM app57.t
+  WHERE (sh57.norm((owner)::text) = 'mal57'::text);
+v10 SELECT n,
+    LEAST(n, 2) AS l
+   FROM ( VALUES (1), (2)) q(n)
+  WHERE ((n = ANY (ARRAY[1, 2])) AND (n IN ( SELECT t.id
+           FROM app57.t)) AND ((n >= 0) AND (n <= 9)) AND ((n)::text ~~ '%'::text))
+  ORDER BY n;
+v2 SELECT id,
+    secret
+   FROM app57.t
+  WHERE (m = 'sad'::sh57.mood);
+v3 SELECT id,
+    secret
+   FROM app57.t
+  WHERE ((m <> 'ok'::sh57.mood) AND (NULLIF(m, 'ok'::sh57.mood) IS NOT NULL) AND (m IS DISTINCT FROM 'ok'::sh57.mood) AND
+        CASE m
+            WHEN 'sad'::sh57.mood THEN true
+            ELSE false
+        END);
+v4 SELECT a.id,
+    a.secret
+   FROM (app57.t a
+     JOIN ( SELECT 'sad'::sh57.mood AS m) b USING (m));
+v5 SELECT sh57.mine(p) AS a,
+    (p).x AS b,
+    sh57.dbl(id, 1) AS c,
+    sh57.dbl(y => 5, x => id) AS e,
+    (id)::text AS f,
+    (d)::text AS g,
+    ('x'::text || id) AS h
+   FROM app57.t;
+v6 SELECT sh57.agg(id) AS a,
+    sh57.agg(id) FILTER (WHERE (id > 1)) AS b,
+    count(*) AS c,
+    sum(id) AS s,
+    string_agg(secret, ','::text ORDER BY secret) AS l
+   FROM app57.t;
+v7 SELECT id,
+    sh57.agg(id) OVER (ORDER BY id) AS r,
+    rank() OVER (ORDER BY id DESC) AS k
+   FROM app57.t;
+v8 SELECT m,
+    n
+   FROM JSON_TABLE(
+            '[{"m": "sad", "n": 7}]'::text, '$[*]' AS json_table_path_0
+            COLUMNS (
+                m sh57.mood PATH '$."m"',
+                n integer PATH '$."n"'
+            )
+        ) x;
+v9 SELECT COALESCE(m, 'ok'::sh57.mood) AS c,
+    GREATEST(m, 'sad'::sh57.mood) AS g,
+    ARRAY[m, 'ok'::sh57.mood] AS a,
+    ( SELECT max(q.m) AS max
+           FROM app57.t q) AS mx
+   FROM app57.t;
+-- SELECT 1
+
+> alter function sh57.norm(text) rename to norm2
+-- ALTER FUNCTION
+
+> alter function sh57.norm2(text) set schema app57
+-- ALTER FUNCTION
+
+> alter type sh57.mood rename to feeling
+-- ALTER TYPE
+
+> alter type sh57.feeling set schema app57
+-- ALTER TYPE
+
+> alter aggregate sh57.agg(int) rename to total
+-- ALTER AGGREGATE
+
+> alter table app57.t rename column owner to who
+-- ALTER TABLE
+
+> alter table app57.t rename column m to feels
+-- ALTER TABLE
+
+> alter table app57.t rename to people
+-- ALTER TABLE
+
+> alter view app57.v1 rename to first
+-- ALTER VIEW
+
+> alter function sh57.dbl(int, int) rename to twice
+-- ALTER FUNCTION
+
+> select d from app57.shown
+d:text
+first SELECT id,
+    secret
+   FROM app57.people
+  WHERE (app57.norm2((who)::text) = 'mal57'::text);
+outer1 SELECT id,
+    app57.norm2('Q'::text) AS n
+   FROM app57.first;
+outer2 SELECT app57.sqlf() AS s,
+    app57.norm2('S'::text) AS n;
+v10 SELECT n,
+    LEAST(n, 2) AS l
+   FROM ( VALUES (1), (2)) q(n)
+  WHERE ((n = ANY (ARRAY[1, 2])) AND (n IN ( SELECT people.id
+           FROM app57.people)) AND ((n >= 0) AND (n <= 9)) AND ((n)::text ~~ '%'::text))
+  ORDER BY n;
+v2 SELECT id,
+    secret
+   FROM app57.people
+  WHERE (feels = 'sad'::app57.feeling);
+v3 SELECT id,
+    secret
+   FROM app57.people
+  WHERE ((feels <> 'ok'::app57.feeling) AND (NULLIF(feels, 'ok'::app57.feeling) IS NOT NULL) AND (feels IS DISTINCT FROM 'ok'::app57.feeling) AND
+        CASE feels
+            WHEN 'sad'::app57.feeling THEN true
+            ELSE false
+        END);
+v4 SELECT a.id,
+    a.secret
+   FROM (app57.people a(id, who, m, p, d, secret, mine, n, norm)
+     JOIN ( SELECT 'sad'::app57.feeling AS m) b USING (m));
+v5 SELECT sh57.mine(p) AS a,
+    (p).x AS b,
+    sh57.twice(id, 1) AS c,
+    sh57.twice(y => 5, x => id) AS e,
+    (id)::text AS f,
+    (d)::text AS g,
+    ('x'::text || id) AS h
+   FROM app57.people;
+v6 SELECT sh57.total(id) AS a,
+    sh57.total(id) FILTER (WHERE (id > 1)) AS b,
+    count(*) AS c,
+    sum(id) AS s,
+    string_agg(secret, ','::text ORDER BY secret) AS l
+   FROM app57.people;
+v7 SELECT id,
+    sh57.total(id) OVER (ORDER BY id) AS r,
+    rank() OVER (ORDER BY id DESC) AS k
+   FROM app57.people;
+v8 SELECT m,
+    n
+   FROM JSON_TABLE(
+            '[{"m": "sad", "n": 7}]'::text, '$[*]' AS json_table_path_0
+            COLUMNS (
+                m app57.feeling PATH '$."m"',
+                n integer PATH '$."n"'
+            )
+        ) x;
+v9 SELECT COALESCE(feels, 'ok'::app57.feeling) AS c,
+    GREATEST(feels, 'sad'::app57.feeling) AS g,
+    ARRAY[feels, 'ok'::app57.feeling] AS a,
+    ( SELECT max(q.feels) AS max
+           FROM app57.people q) AS mx
+   FROM app57.people;
+-- SELECT 1
+
+> select * from app57.first order by 1
+id:int4 | secret:text
+2 | m
+-- SELECT 1
+
+> select * from app57.v3 order by 1
+id:int4 | secret:text
+2 | m
+-- SELECT 1
+
+> select * from app57.v4 order by 1
+id:int4 | secret:text
+2 | m
+-- SELECT 1
+
+> select * from app57.v5 order by 1
+a:int4 | b:int4 | c:int4 | e:int4 | f:text | g:text | h:text
+1 | 1 | 3 | 7 | 1 | 2020-01-01 | x1
+2 | 2 | 5 | 9 | 2 | 2020-02-02 | x2
+3 | 3 | 7 | 11 | 3 | 2020-03-03 | x3
+-- SELECT 3
+
+> select * from app57.v6
+a:int4 | b:int4 | c:int8 | s:int8 | l:text
+6 | 5 | 3 | 6 | a,b,m
+-- SELECT 1
+
+> select * from app57.v7 order by 1
+id:int4 | r:int4 | k:int8
+1 | 1 | 3
+2 | 3 | 2
+3 | 6 | 1
+-- SELECT 3
+
+> select * from app57.outer1 order by 1
+id:int4 | n:text
+2 | q
+-- SELECT 1
+
+> create or replace function app57.norm2(text) returns text language sql immutable as $$ select 'new ' || pg_catalog.lower($1) $$
+-- CREATE FUNCTION
+
+> select * from app57.outer1
+id:int4 | n:text
+-- SELECT 0
+
+> drop function app57.norm2(text)
+ERROR 2BP01: cannot drop function app57.norm2(text) because other objects depend on it
+DETAIL: view app57.first depends on function app57.norm2(text)
+DETAIL: view app57.outer1 depends on function app57.norm2(text)
+DETAIL: view app57.outer2 depends on function app57.norm2(text)
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> drop function sh57.norm(varchar), sh57.dbl(int), sh57.mine(record)
+-- DROP FUNCTION
+
+> drop operator sh57.= (app57.feeling, app57.feeling)
+-- DROP OPERATOR
+
+> select count(*) from app57.v3
+count:int8
+1
+-- SELECT 1
+
+> select count(*) from app57.v9
+count:int8
+3
+-- SELECT 1
+
+> create function app57.f1(int) returns int language sql immutable as $$ select $1 + 1 $$
+-- CREATE FUNCTION
+
+> create view app57.deep as select app57.f1(app57.f1(app57.f1(app57.f1(app57.f1(app57.f1(app57.f1(app57.f1(app57.f1(app57.f1(app57.f1(app57.f1(app57.f1(app57.f1(app57.f1(app57.f1(app57.f1(app57.f1(app57.f1(app57.f1(app57.f1(app57.f1(app57.f1(app57.f1(id)))))))))))))))))))))))) x,
+>   abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(id)))))))))))))))))))))))) y from app57.people
+-- CREATE VIEW
+
+> select * from app57.deep order by 1
+x:int4 | y:int4
+25 | 1
+26 | 2
+27 | 3
+-- SELECT 3
+
+> drop schema app57, sh57, mal57 cascade
+NOTICE 00000: drop cascades to 36 other objects
+DETAIL: drop cascades to function mal57.sum(integer)
+DETAIL: drop cascades to type mal57.mood
+DETAIL: drop cascades to function mal57.rank()
+DETAIL: drop cascades to type sh57.pt
+DETAIL: drop cascades to function sh57.mine(sh57.pt)
+DETAIL: drop cascades to function sh57.twice(integer,integer)
+DETAIL: drop cascades to function sh57.total(integer)
+DETAIL: drop cascades to function sh57.norm("char")
+DETAIL: drop cascades to function sh57.x(sh57.pt)
+DETAIL: drop cascades to function sh57.text(integer)
+DETAIL: drop cascades to function sh57.cat(text,integer)
+DETAIL: drop cascades to operator sh57.||(text,integer)
+DETAIL: drop cascades to function sh57.agg(bigint)
+DETAIL: drop cascades to function sh57.d2t(date)
+DETAIL: drop cascades to type app57.feeling
+DETAIL: drop cascades to function sh57.yes(app57.feeling,app57.feeling)
+DETAIL: drop cascades to operator sh57.<>(app57.feeling,app57.feeling)
+DETAIL: drop cascades to function sh57.m2i(app57.feeling)
+DETAIL: drop cascades to function app57.norm2(text)
+DETAIL: drop cascades to table app57.people
+DETAIL: drop cascades to view app57.first
+DETAIL: drop cascades to view app57.v2
+DETAIL: drop cascades to view app57.v3
+DETAIL: drop cascades to view app57.v4
+DETAIL: drop cascades to view app57.v5
+DETAIL: drop cascades to view app57.v6
+DETAIL: drop cascades to view app57.v7
+DETAIL: drop cascades to view app57.v8
+DETAIL: drop cascades to view app57.v9
+DETAIL: drop cascades to view app57.v10
+DETAIL: drop cascades to view app57.outer1
+DETAIL: drop cascades to function app57.sqlf()
+DETAIL: drop cascades to view app57.outer2
+DETAIL: drop cascades to view app57.shown
+DETAIL: drop cascades to function app57.f1(integer)
+DETAIL: drop cascades to view app57.deep
+-- DROP SCHEMA
+
+> drop role ali57, mal57
+-- DROP ROLE
+

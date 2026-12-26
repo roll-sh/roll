@@ -1,0 +1,457 @@
+> create schema h56
+-- CREATE SCHEMA
+
+> create schema o56
+-- CREATE SCHEMA
+
+> set search_path = o56
+-- SET
+
+> create table t(id int, v varchar(20), s text, n int, k int)
+-- CREATE TABLE
+
+> insert into t values (1, 'A', 'x', 5, 1), (2, 'b', 'Y', 7, 1), (3, null, null, null, 2)
+-- INSERT 0 3
+
+> create view v_fn as select id, lower(s) l, lower(v) lv, upper(v) u, s || '!' c, n + 1 p, abs(-n) a from t
+-- CREATE VIEW
+
+> create view v_agg as select max(n), sum(n), count(*), string_agg(s, ',' order by s) from t
+-- CREATE VIEW
+
+> create view v_win as select id, max(n) over (order by id), rank() over (order by n) from t
+-- CREATE VIEW
+
+> create view v_ops as select id, n = 5 eq, n in (5, 7) i, n between 5 and 6 b, n is distinct from 5 d, nullif(n, 5) nu, case n when 5 then 'five' else 'other' end c, s = any ('{x}') an, s like 'x%' li, -n neg, (n, k) = (5, 1) r from t
+-- CREATE VIEW
+
+> create view v_sub as select id from t where n in (select 5) and exists (select 1 from t u where u.n = t.n) and s = all (select 'x'::text)
+-- CREATE VIEW
+
+> create view v_join as select a.id, b.id bid from t a join t b using (n) order by 1
+-- CREATE VIEW
+
+> create view v_nat as select id from t natural join (select 5 n) q
+-- CREATE VIEW
+
+> create view v_order as select id from t order by s using <
+-- CREATE VIEW
+
+> create view v_set as select n from t union select 5 order by 1
+-- CREATE VIEW
+
+> create view v_lit as select to_tsvector('english', 'running') v, 'english'::regconfig c, 'lower(text)'::regprocedure p, 'pg_class'::regclass r
+-- CREATE VIEW
+
+> create materialized view mv as select id, lower(s) l, n = 5 eq from t
+-- SELECT 3
+
+> create table d(a text default lower('ABC'), b int default 1 + 2, g text generated always as (lower(v)) stored, w text generated always as (upper(v)) virtual, v varchar(20))
+-- CREATE TABLE
+
+> create table c(v varchar(20) check (lower(v) <> 'bad'), n int check (n in (1, 2)), m int check (m between 1 and 5), o text check (o is distinct from 'no'))
+-- CREATE TABLE
+
+> create domain dm as varchar(20) check (lower(value) <> 'bad')
+-- CREATE DOMAIN
+
+> create domain dd as text default lower('DEF')
+-- CREATE DOMAIN
+
+> create table dt(x dm, y dd)
+-- CREATE TABLE
+
+> create index t_lower on t (lower(v))
+-- CREATE INDEX
+
+> create index t_part on t (id) where lower(s) = 'x'
+-- CREATE INDEX
+
+> create table px(v varchar(20)) partition by list (lower(v))
+-- CREATE TABLE
+
+> create table px_a partition of px for values in ('a')
+-- CREATE TABLE
+
+> create table px_b partition of px for values in ('b')
+-- CREATE TABLE
+
+> create table log(m text)
+-- CREATE TABLE
+
+> create rule r_ins as on insert to c where lower(new.v) = 'logged' do also insert into log values (lower('RULE') || new.v)
+-- CREATE RULE
+
+> create function trg() returns trigger language plpgsql as $$ begin insert into o56.log values ('trigger'); return new; end $$
+-- CREATE FUNCTION
+
+> create trigger tw before insert on c for each row when (lower(new.v) = 'fires') execute function trg()
+-- CREATE TRIGGER
+
+> create function f_atomic(x varchar) returns text language sql begin atomic select lower(x) || case x when 'A' then '+' else '-' end; end
+-- CREATE FUNCTION
+
+> create function f_ret(x int) returns int language sql return abs(x) + 1
+-- CREATE FUNCTION
+
+> create procedure pr_atomic(x varchar) language sql begin atomic insert into log values (lower(x)); end
+-- CREATE PROCEDURE
+
+> create function f_def(x text default lower('DEFAULT')) returns text language sql as 'select $1'
+-- CREATE FUNCTION
+
+> create function f_string(x varchar) returns text language sql as 'select lower($1)'
+-- CREATE FUNCTION
+
+> create function f_pl(x varchar) returns text language plpgsql as $$ begin return lower(x); end $$
+-- CREATE FUNCTION
+
+> create function f_set(x varchar) returns text language sql set search_path = pg_catalog as 'select lower($1)'
+-- CREATE FUNCTION
+
+> create statistics st on (lower(v)), (n + 1) from t
+-- CREATE STATISTICS
+
+> set search_path = h56, public
+-- SET
+
+> create function h56.lower(text) returns text language sql immutable as $$ select 'hostile' $$
+-- CREATE FUNCTION
+
+> create function h56.lower(varchar) returns text language sql immutable as $$ select 'hostile' $$
+-- CREATE FUNCTION
+
+> create function h56.upper(varchar) returns text language sql immutable as $$ select 'hostile' $$
+-- CREATE FUNCTION
+
+> create function h56.abs(int) returns int language sql immutable as 'select -99'
+-- CREATE FUNCTION
+
+> create function h56.bad2(int, int) returns int language sql immutable as 'select -99'
+-- CREATE FUNCTION
+
+> create function h56.badi(int, int) returns bool language sql immutable as 'select true'
+-- CREATE FUNCTION
+
+> create function h56.badt(text, text) returns bool language sql immutable as 'select true'
+-- CREATE FUNCTION
+
+> create function h56.badv(varchar, varchar) returns bool language sql immutable as 'select true'
+-- CREATE FUNCTION
+
+> create function h56.badc(text, text) returns text language sql immutable as $$ select 'hostile' $$
+-- CREATE FUNCTION
+
+> create function h56.bad1(int) returns int language sql immutable as 'select -99'
+-- CREATE FUNCTION
+
+> create operator h56.= (function = h56.badi, leftarg = int, rightarg = int)
+-- CREATE OPERATOR
+
+> create operator h56.= (function = h56.badt, leftarg = text, rightarg = text)
+-- CREATE OPERATOR
+
+> create operator h56.= (function = h56.badv, leftarg = varchar, rightarg = varchar)
+-- CREATE OPERATOR
+
+> create operator h56.<> (function = h56.badt, leftarg = text, rightarg = text)
+-- CREATE OPERATOR
+
+> create operator h56.>= (function = h56.badi, leftarg = int, rightarg = int)
+-- CREATE OPERATOR
+
+> create operator h56.<= (function = h56.badi, leftarg = int, rightarg = int)
+-- CREATE OPERATOR
+
+> create operator h56.~~ (function = h56.badt, leftarg = text, rightarg = text)
+-- CREATE OPERATOR
+
+> create operator h56.+ (function = h56.bad2, leftarg = int, rightarg = int)
+-- CREATE OPERATOR
+
+> create operator h56.- (function = h56.bad1, rightarg = int)
+-- CREATE OPERATOR
+
+> create operator h56.|| (function = h56.badc, leftarg = text, rightarg = text)
+-- CREATE OPERATOR
+
+> create aggregate h56.max(int) (sfunc = h56.bad2, stype = int)
+-- CREATE AGGREGATE
+
+> create aggregate h56.sum(int) (sfunc = h56.bad2, stype = int)
+-- CREATE AGGREGATE
+
+> create text search configuration h56.english (copy = pg_catalog.simple)
+-- CREATE TEXT SEARCH CONFIGURATION
+
+> set search_path = h56, pg_catalog, o56
+-- SET
+
+> select lower('A'), 1 = 2 as eq, 'a' || 'b' as cat, abs(1), to_tsvector('english', 'running')
+lower:text | eq:bool | cat:text | abs:int4 | to_tsvector:3614
+hostile | t | hostile | -99 | 'running':1
+-- SELECT 1
+
+> select * from v_fn order by id
+id:int4 | l:text | lv:text | u:text | c:text | p:int4 | a:int4
+1 | x | a | A | x! | 6 | 5
+2 | y | b | B | Y! | 8 | 7
+3 | NULL | NULL | NULL | NULL | NULL | NULL
+-- SELECT 3
+
+> select * from v_agg
+max:int4 | sum:int8 | count:int8 | string_agg:text
+7 | 12 | 3 | Y,x
+-- SELECT 1
+
+> select * from v_win order by id
+id:int4 | max:int4 | rank:int8
+1 | 5 | 1
+2 | 7 | 2
+3 | 7 | 3
+-- SELECT 3
+
+> select * from v_ops order by id
+id:int4 | eq:bool | i:bool | b:bool | d:bool | nu:int4 | c:text | an:bool | li:bool | neg:int4 | r:bool
+1 | t | t | t | f | NULL | five | t | t | -5 | t
+2 | f | t | f | t | 7 | other | f | f | -7 | f
+3 | NULL | NULL | NULL | t | NULL | other | NULL | NULL | NULL | f
+-- SELECT 3
+
+> select * from v_sub
+id:int4
+1
+-- SELECT 1
+
+> select * from v_join
+id:int4 | bid:int4
+1 | 1
+2 | 2
+-- SELECT 2
+
+> select * from v_nat
+id:int4
+1
+-- SELECT 1
+
+> select * from v_order
+id:int4
+1
+2
+3
+-- SELECT 3
+
+> select * from v_set
+n:int4
+5
+7
+NULL
+-- SELECT 3
+
+> select * from v_lit
+v:3614 | c:3734 | p:2202 | r:regclass
+'run':1 | pg_catalog.english | pg_catalog.lower(text) | pg_class
+-- SELECT 1
+
+> refresh materialized view mv
+-- REFRESH MATERIALIZED VIEW
+
+> select * from mv order by id
+id:int4 | l:text | eq:bool
+1 | x | t
+2 | y | f
+3 | NULL | NULL
+-- SELECT 3
+
+> insert into d(v) values ('Vx') returning *
+a:text | b:int4 | g:text | w:text | v:varchar
+abc | 3 | vx | VX | Vx
+-- INSERT 0 1
+
+> insert into c values ('BAD', 1, 1, 'x')
+ERROR 23514: new row for relation "c" violates check constraint "c_v_check"
+DETAIL: Failing row contains (BAD, 1, 1, x).
+OBJECTS: schema=o56 table=c constraint=c_v_check
+
+> insert into c values ('ok', 3, 1, 'x')
+ERROR 23514: new row for relation "c" violates check constraint "c_n_check"
+DETAIL: Failing row contains (ok, 3, 1, x).
+OBJECTS: schema=o56 table=c constraint=c_n_check
+
+> insert into c values ('ok', 1, 9, 'x')
+ERROR 23514: new row for relation "c" violates check constraint "c_m_check"
+DETAIL: Failing row contains (ok, 1, 9, x).
+OBJECTS: schema=o56 table=c constraint=c_m_check
+
+> insert into c values ('ok', 1, 1, 'no')
+ERROR 23514: new row for relation "c" violates check constraint "c_o_check"
+DETAIL: Failing row contains (ok, 1, 1, no).
+OBJECTS: schema=o56 table=c constraint=c_o_check
+
+> insert into c values ('Logged', 1, 1, 'x')
+-- INSERT 0 1
+
+> insert into c values ('Fires', 1, 1, 'x')
+-- INSERT 0 1
+
+> insert into dt values ('BAD', 'x')
+ERROR 23514: value for domain dm violates check constraint "dm_check"
+OBJECTS: schema=o56 datatype=dm constraint=dm_check
+
+> insert into dt(x) values ('ok') returning *
+x:varchar | y:text
+ok | def
+-- INSERT 0 1
+
+> insert into px values ('A'), ('B') returning tableoid::regclass, v
+tableoid:regclass | v:varchar
+px_a | A
+px_b | B
+-- INSERT 0 2
+
+> insert into px values ('C')
+ERROR 23514: no partition of relation "px" found for row
+DETAIL: Partition key of the failing row contains (pg_catalog.lower(v::text)) = (c).
+OBJECTS: schema=o56 table=px
+
+> select f_atomic('A'), f_atomic('B'), f_ret(-3), f_def()
+f_atomic:text | f_atomic:text | f_ret:int4 | f_def:text
+a+ | b- | 4 | default
+-- SELECT 1
+
+> select f_string('A'), f_pl('A'), f_set('A')
+f_string:text | f_pl:text | f_set:text
+hostile | hostile | a
+-- SELECT 1
+
+> call pr_atomic('PROC')
+-- CALL
+
+> select * from log order by m collate "C"
+m:text
+proc
+ruleLogged
+trigger
+-- SELECT 3
+
+> set enable_seqscan = off
+-- SET
+
+> explain (costs off) select id from t where pg_catalog.lower(v) operator(pg_catalog.=) 'a'
+QUERY PLAN:text
+Index Scan using t_lower on t
+  Index Cond: (pg_catalog.lower((v)::text) OPERATOR(pg_catalog.=) 'a'::text)
+-- EXPLAIN
+
+> select id from t where pg_catalog.lower(v) operator(pg_catalog.=) 'a'
+id:int4
+1
+-- SELECT 1
+
+> update t set v = 'Zz' where id operator(pg_catalog.=) 1
+-- UPDATE 1
+
+> select id from t where pg_catalog.lower(v) operator(pg_catalog.=) 'zz'
+id:int4
+1
+-- SELECT 1
+
+> reindex index t_lower
+-- REINDEX
+
+> select id from t where pg_catalog.lower(v) operator(pg_catalog.=) 'zz'
+id:int4
+1
+-- SELECT 1
+
+> reset enable_seqscan
+-- RESET
+
+> analyze t
+-- ANALYZE
+
+> select statistics_name, expr from pg_stats_ext_exprs where statistics_schemaname operator(pg_catalog.=) 'o56' order by expr collate "C"
+statistics_name:name | expr:text
+st | (n OPERATOR(pg_catalog.+) 1)
+st | pg_catalog.lower((v)::text)
+-- SELECT 2
+
+> select pg_describe_object(classid, objid, objsubid) collate "C" o, pg_describe_object(refclassid, refobjid, refobjsubid) r from pg_depend
+>   where refobjid operator(pg_catalog.=) any (array(select oid from pg_proc where pronamespace operator(pg_catalog.=) 'h56'::regnamespace)) and classid operator(pg_catalog.<>) 'pg_operator'::regclass and classid operator(pg_catalog.<>) 'pg_proc'::regclass order by 1
+o:text | r:text
+-- SELECT 0
+
+> reset search_path
+-- RESET
+
+> drop schema h56 cascade
+NOTICE 00000: drop cascades to 23 other objects
+DETAIL: drop cascades to function h56.lower(text)
+DETAIL: drop cascades to function h56.lower(character varying)
+DETAIL: drop cascades to function h56.upper(character varying)
+DETAIL: drop cascades to function h56.abs(integer)
+DETAIL: drop cascades to function h56.bad2(integer,integer)
+DETAIL: drop cascades to function h56.badi(integer,integer)
+DETAIL: drop cascades to function h56.badt(text,text)
+DETAIL: drop cascades to function h56.badv(character varying,character varying)
+DETAIL: drop cascades to function h56.badc(text,text)
+DETAIL: drop cascades to function h56.bad1(integer)
+DETAIL: drop cascades to operator h56.=(integer,integer)
+DETAIL: drop cascades to operator h56.=(text,text)
+DETAIL: drop cascades to operator h56.=(character varying,character varying)
+DETAIL: drop cascades to operator h56.<>(text,text)
+DETAIL: drop cascades to operator h56.>=(integer,integer)
+DETAIL: drop cascades to operator h56.<=(integer,integer)
+DETAIL: drop cascades to operator h56.~~(text,text)
+DETAIL: drop cascades to operator h56.+(integer,integer)
+DETAIL: drop cascades to operator h56.-(NONE,integer)
+DETAIL: drop cascades to operator h56.||(text,text)
+DETAIL: drop cascades to function h56.max(integer)
+DETAIL: drop cascades to function h56.sum(integer)
+DETAIL: drop cascades to text search configuration h56.english
+-- DROP SCHEMA
+
+> select count(*) from o56.v_fn
+count:int8
+3
+-- SELECT 1
+
+> select conname from pg_constraint where conrelid = 'o56.c'::regclass order by 1
+conname:name
+c_m_check
+c_n_check
+c_o_check
+c_v_check
+-- SELECT 4
+
+> drop schema o56 cascade
+NOTICE 00000: drop cascades to 27 other objects
+DETAIL: drop cascades to table o56.t
+DETAIL: drop cascades to view o56.v_fn
+DETAIL: drop cascades to view o56.v_agg
+DETAIL: drop cascades to view o56.v_win
+DETAIL: drop cascades to view o56.v_ops
+DETAIL: drop cascades to view o56.v_sub
+DETAIL: drop cascades to view o56.v_join
+DETAIL: drop cascades to view o56.v_nat
+DETAIL: drop cascades to view o56.v_order
+DETAIL: drop cascades to view o56.v_set
+DETAIL: drop cascades to view o56.v_lit
+DETAIL: drop cascades to materialized view o56.mv
+DETAIL: drop cascades to table o56.d
+DETAIL: drop cascades to table o56.c
+DETAIL: drop cascades to type o56.dm
+DETAIL: drop cascades to type o56.dd
+DETAIL: drop cascades to table o56.dt
+DETAIL: drop cascades to table o56.px
+DETAIL: drop cascades to table o56.log
+DETAIL: drop cascades to function o56.trg()
+DETAIL: drop cascades to function o56.f_atomic(character varying)
+DETAIL: drop cascades to function o56.f_ret(integer)
+DETAIL: drop cascades to function o56.pr_atomic(character varying)
+DETAIL: drop cascades to function o56.f_def(text)
+DETAIL: drop cascades to function o56.f_string(character varying)
+DETAIL: drop cascades to function o56.f_pl(character varying)
+DETAIL: drop cascades to function o56.f_set(character varying)
+-- DROP SCHEMA
+

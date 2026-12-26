@@ -13,7 +13,51 @@ pub fn resolve_type_name(
     search_path: &[String],
     tn: &pb::TypeName,
 ) -> Result<(DataType, Option<u32>)> {
-    let r = resolve_type_name_shell(cat, search_path, tn)?;
+    not_a_shell(resolve_type_name_shell(cat, search_path, tn)?, tn)
+}
+
+/// `resolve_type_name`, the type of the name itself (without modifiers and `[]`) being `base`.
+pub(crate) fn resolve_type_name_as(cat: &Catalog, tn: &pb::TypeName, base: (DataType, Option<u32>)) -> Result<(DataType, Option<u32>)> {
+    not_a_shell(resolve_inner(cat, &[], tn, Some(base))?, tn)
+}
+
+/// The answer that names `found`, the type `name` was found to be; checked to give it back.
+pub(crate) fn type_answer(cat: &Catalog, name: &str, found: &(DataType, Option<u32>)) -> Result<super::decisions::Answer> {
+    use super::decisions::Answer;
+    let oid = |t: &DataType| crate::catalog::system::type_oid(cat, t);
+    let answer = match found {
+        (_, Some(d)) => match cat.domain_type(*d) {
+            Some((dom, array)) => Answer::Type { oid: dom.oid, array },
+            None => Answer::Nothing,
+        },
+        (DataType::Array(e), None) if oid(e) >= crate::catalog::FIRST_USER_OID => Answer::Type { oid: oid(e), array: true },
+        (t, None) if oid(t) >= crate::catalog::FIRST_USER_OID || matches!(t, DataType::Row(_)) => Answer::Type { oid: oid(t), array: false },
+        (t, None) => Answer::Builtin(name.to_string(), vec![oid(t)]),
+    };
+    match type_answered(cat, &answer)? == *found {
+        true => Ok(answer),
+        false => Err(crate::error::internal(format!("type {name} can't be kept as {answer:?}"))),
+    }
+}
+
+/// The type (and domain) an answer names.
+pub(crate) fn type_answered(cat: &Catalog, answer: &super::decisions::Answer) -> Result<(DataType, Option<u32>)> {
+    use super::decisions::{Answer, gone};
+    match answer {
+        // (Without a path only pg_catalog's are found, whose names nobody else's object has.)
+        Answer::Builtin(name, _) => type_from_names(cat, &[], std::slice::from_ref(name), -1),
+        Answer::Type { oid, array } => {
+            let (t, d) = match cat.domains.get(oid) {
+                Some(d) => (d.base.clone(), Some(d.oid)),
+                None => (cat.user_data_type(*oid).ok_or_else(|| gone("type", *oid))?, None),
+            };
+            Ok(if *array { (DataType::array_of(t), array_domain(cat, d)) } else { (t, d) })
+        }
+        other => Err(crate::error::internal(format!("a stored definition's type is {other:?}"))),
+    }
+}
+
+fn not_a_shell(r: (DataType, Option<u32>), tn: &pb::TypeName) -> Result<(DataType, Option<u32>)> {
     if let DataType::Base(b) = &r.0
         && b.is_shell()
     {
@@ -39,7 +83,7 @@ pub fn resolve_type_name_shell(
     search_path: &[String],
     tn: &pb::TypeName,
 ) -> Result<(DataType, Option<u32>)> {
-    resolve_inner(cat, search_path, tn).map_err(|mut e| {
+    resolve_inner(cat, search_path, tn, None).map_err(|mut e| {
         // A missing array type is named as written (TypeNameToString).
         if !tn.array_bounds.is_empty() && e.code == code::UNDEFINED_OBJECT {
             let n = names(&tn.names).join(".");
@@ -55,6 +99,7 @@ fn resolve_inner(
     cat: &Catalog,
     search_path: &[String],
     tn: &pb::TypeName,
+    base: Option<(DataType, Option<u32>)>,
 ) -> Result<(DataType, Option<u32>)> {
     let parts = names(&tn.names);
     if tn.pct_type {
@@ -90,7 +135,10 @@ fn resolve_inner(
             (DataType::array_of(ty), array_domain(cat, domain))
         });
     }
-    let (mut ty, domain) = type_from_names(cat, search_path, &parts, tn.location)?;
+    let (mut ty, domain) = match base {
+        Some(b) => b,
+        None => type_from_names(cat, search_path, &parts, tn.location)?,
+    };
     // Modifiers.
     if !tn.typmods.is_empty() {
         if domain.is_some() || matches!(ty, DataType::Enum(..)) {

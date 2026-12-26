@@ -27,9 +27,11 @@ use std::sync::Arc;
 /// format 4 stores the indexes over the relation maps as records too, and the header the
 /// stored maps' shapes, so an open reads neither (`stored_ix`); format 5 stores each
 /// relation's directory record (`reldir`), so pg_class and the statistics views read no
-/// relation's entry. A database stored in an older format is rewritten when first opened
-/// (format 4 gains its directory records alone).
-pub const CATALOG_FORMAT: u32 = 5;
+/// relation's entry; format 6 is 5 with definitions that hold what their names mean
+/// (`binder::decisions`), which no older build can read. A database stored in an older format is
+/// rewritten when first opened (format 4 gains its directory records alone), its definitions before
+/// its first session (`old_defs`).
+pub const CATALOG_FORMAT: u32 = 6;
 
 /// Where the per-object records lie: after `CATALOG_KEY` and the sequences' keys, in the
 /// reserved keyspace of table oid 0.
@@ -524,6 +526,7 @@ stored_fields! {
     header: [
         index_key_format,
         storage_format,
+        names_format,
         version,
         next_oid,
         comment_tick,
@@ -767,10 +770,10 @@ pub fn load(head: &[u8], read: super::pmap::Reader) -> Result<Catalog> {
     Ok(c)
 }
 
-/// Downgrading to a build of catalog format 1 (`roll-engine --downgrade-catalog`, after a
-/// clean shutdown): the writes that store `c` as format 1 had it, comments in the header
+/// Testing the upgrade: the writes that lay `c` out as format 1 did, comments in the header
 /// (as a list in pg_description's order), no comment records, every record whole (format 3
-/// leaves default values out). A format 2 build reads that too.
+/// leaves default values out).
+#[doc(hidden)]
 pub fn downgrade_writes(c: &Catalog) -> Result<Writes> {
     let mut m = header_map(c)?;
     m.insert("catalog_format".into(), 1.into());

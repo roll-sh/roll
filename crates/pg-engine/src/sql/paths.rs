@@ -349,7 +349,7 @@ impl IndexInfo {
         }
         let com = crate::sql::func::oper_row(def.name, def).com;
         let info = crate::sql::func::operator_by_oid(com)?;
-        let cdef = crate::sql::func::resolve_binop(info.name, info.left.as_ref()?, &info.right).ok()?.def;
+        let cdef = crate::sql::func::planner_op(info.name, info.left.as_ref()?, &info.right).ok()?.def;
         Some((com, cdef))
     }
 }
@@ -906,7 +906,7 @@ fn family_clause(ii: &IndexInfo, col: usize, qn: usize, q: &Expr) -> Option<ICla
             if !matches_key(&args[0], key) || !scan_const(&args[1]) {
                 return None;
             }
-            let op = crate::sql::func::resolve_binop("^@", &DataType::Text, &DataType::Text)
+            let op = crate::sql::func::planner_op("^@", &DataType::Text, &DataType::Text)
                 .ok()?
                 .def;
             if !searchable(call_operator(&op)) {
@@ -1148,7 +1148,7 @@ fn rowcompare_clause(
             let c = orient(c);
             match c {
                 Expr::Call(d, a, t) if d.name != op => {
-                    let r = crate::sql::func::resolve_binop(op, &a[0].ty(), &a[1].ty()).ok();
+                    let r = crate::sql::func::planner_op(op, &a[0].ty(), &a[1].ty()).ok();
                     match r {
                         Some(r) => {
                             let mut nd = (*r.def).clone();
@@ -4362,8 +4362,8 @@ fn bounds(ii: &IndexInfo, quals: &[IClause]) -> IndexBounds {
     if ii.order.iter().any(Option::is_some) {
         for (i, (k, c)) in ii.keys.iter().zip(&ii.ix.columns).enumerate() {
             let using = ii.order[i].as_ref().and_then(|(f, _)| {
-                let lt = crate::sql::func::resolve_binop("<", &k.ty(), &k.ty())
-                    .or_else(|_| crate::sql::func::resolve_binop("<", &DataType::Int4, &DataType::Int4))
+                let lt = crate::sql::func::family_op("<", &k.ty())
+                    .or_else(|_| crate::sql::func::planner_op("<", &DataType::Int4, &DataType::Int4))
                     .ok()?
                     .def;
                 Some(Arc::new(FuncDef {
@@ -7206,7 +7206,7 @@ impl Planner<'_, '_> {
         }
         let name = crate::sql::binder::optimize::output_collation(x, j)?;
         let c = crate::types::collation::by_name(&self.cat, &name).filter(|c| !c.bytewise())?;
-        let lt = crate::sql::func::resolve_binop("<", ty, ty).ok()?.def;
+        let lt = crate::sql::func::family_op("<", ty).ok()?.def;
         Some(Arc::new(crate::sql::func::FuncDef { coll: Some(c), ..(*lt).clone() }))
     }
 
@@ -7626,6 +7626,8 @@ pub fn plan_query(ctx: &ExecCtx, plan: &mut Plan) -> usize {
 
 /// `plan_query` for a LIMIT above it (a UNION ALL arm's: `lim`, its count and offset).
 pub fn plan_query_limited(ctx: &ExecCtx, plan: &mut Plan, lim: Option<(f64, f64)>) -> usize {
+    // (What a stored definition means is decided: the operators the planner adds are its own.)
+    let _open = crate::catalog::seal::seal(false);
     let w = crate::sql::binder::plan_width(plan);
     plan_level(ctx, plan, &vec![true; w], lim)
 }
@@ -8374,7 +8376,7 @@ impl Planner<'_, '_> {
             // aggregates them, and `IS NOT NULL` would test their fields besides.)
             if !plain
                 || matches!(ty, DataType::Row(_) | DataType::Record)
-                || crate::sql::func::resolve_binop("<", &ty, &ty).is_err()
+                || crate::sql::func::family_op("<", &ty).is_err()
             {
                 return;
             }

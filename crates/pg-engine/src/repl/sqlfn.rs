@@ -393,6 +393,7 @@ fn get_changes(a: &[Value], c: &FnCtx, confirm: bool, binary: bool) -> Result<Sr
             return Err(Error::new(code::OBJECT_NOT_IN_PREREQUISITE_STATE, format!("can no longer get changes from replication slot \"{slot}\""))
                 .detail(format!("This replication slot has been invalidated due to \"{why}\".")));
         }
+        let mut eval = |rel: &super::log::RelDesc, qual: &crate::catalog::Def, row: &[Value]| super::pgoutput::row_passes(c.exec, rel, qual, row);
         let settings = c.exec.sess.settings.borrow();
         check_plugin_allowed(&plugin, &settings)?;
         let mut dec = Decoder::new(
@@ -411,6 +412,7 @@ fn get_changes(a: &[Value], c: &FnCtx, confirm: bool, binary: bool) -> Result<Sr
             },
         )?;
         drop(settings);
+        dec.ctx.filter = Some(&mut eval);
         if !binary && dec.binary {
             let f = if confirm { "pg_logical_slot_get_changes" } else { "pg_logical_slot_peek_changes" };
             return Err(Error::new(

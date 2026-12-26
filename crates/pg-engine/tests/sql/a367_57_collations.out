@@ -1,0 +1,295 @@
+> create schema a57c
+-- CREATE SCHEMA
+
+> create schema b57c
+-- CREATE SCHEMA
+
+> create collation a57c.ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)
+-- CREATE COLLATION
+
+> create collation b57c.ci (provider = icu, locale = 'und', deterministic = true)
+-- CREATE COLLATION
+
+> set search_path = b57c, a57c, public
+-- SET
+
+> create domain b57c.db as text collate ci
+-- CREATE DOMAIN
+
+> create domain a57c.da as text collate a57c.ci
+-- CREATE DOMAIN
+
+> create type a57c.ra as range (subtype = text, collation = a57c.ci)
+-- CREATE TYPE
+
+> create type a57c.co as (x text collate a57c.ci, y text collate ci)
+-- CREATE TYPE
+
+> create table b57c.t(id int, a text collate a57c.ci, b text collate ci, da a57c.da, db b57c.db, check (a <> 'BAD'), check (b <> 'BAD'))
+-- CREATE TABLE
+
+> create index t_ab on b57c.t (a, b, (a collate ci), (b collate a57c.ci))
+-- CREATE INDEX
+
+> create unique index t_u on b57c.t (id, a)
+-- CREATE INDEX
+
+> create table b57c.p(k text collate a57c.ci) partition by list (k collate "C")
+-- CREATE TABLE
+
+> create table b57c.p2(k text) partition by range (k collate ci, (k || '') collate a57c.ci)
+-- CREATE TABLE
+
+> create view b57c.v as select id, a, b, b collate a57c.ci = 'x' as loose, a collate ci = 'x' as strict, a || '' as c from b57c.t
+-- CREATE VIEW
+
+> create materialized view b57c.mv as select a, b collate a57c.ci as b from b57c.t
+-- SELECT 0
+
+> insert into b57c.t values (1, 'x', 'x', 'q', 'q'), (2, 'X', 'X', 'Q', 'Q')
+-- INSERT 0 2
+
+> insert into b57c.t values (1, 'X', 'y', 'q', 'q')
+ERROR 23505: duplicate key value violates unique constraint "t_u"
+DETAIL: Key (id, a)=(1, X) already exists.
+OBJECTS: schema=b57c table=t constraint=t_u
+
+> insert into b57c.t values (3, 'bad', 'bad', 'q', 'q')
+ERROR 23514: new row for relation "t" violates check constraint "t_a_check"
+DETAIL: Failing row contains (3, bad, bad, q, q).
+OBJECTS: schema=b57c table=t constraint=t_a_check
+
+> insert into b57c.t values (3, 'good', 'bad', 'q', 'q')
+-- INSERT 0 1
+
+> create view public.shown57c as
+>   select 'col ' || attrelid::regclass || '.' || attname as what, collnamespace::regnamespace || '.' || collname as coll from pg_attribute join pg_collation c on c.oid = attcollation
+>     where attrelid in (select oid from pg_class where relnamespace in ('a57c'::regnamespace, 'b57c'::regnamespace)) and attnum > 0
+>   union all select 'type ' || t.oid::regtype, collnamespace::regnamespace || '.' || collname from pg_type t join pg_collation c on c.oid = typcollation where typnamespace in ('a57c'::regnamespace, 'b57c'::regnamespace)
+>   union all select 'range', collnamespace::regnamespace || '.' || collname from pg_range join pg_collation c on c.oid = rngcollation where rngtypid = 'a57c.ra'::regtype
+>   union all select 'key', collnamespace::regnamespace || '.' || collname from pg_partitioned_table, unnest(partcollation) k join pg_collation c on c.oid = k where partrelid = 'b57c.p2'::regclass
+-- CREATE VIEW
+
+> select * from public.shown57c order by 1 collate "C", 2 collate "C"
+ERROR 42804: collations are not supported by type integer (at 42)
+
+> select id, a = 'X' as a, b = 'X' as b, da = 'Q' as da, db = 'Q' as db from b57c.t order by id
+id:int4 | a:bool | b:bool | da:bool | db:bool
+1 | t | f | t | f
+2 | t | t | t | t
+3 | f | f | t | f
+-- SELECT 3
+
+> select id, loose, strict from b57c.v order by id
+id:int4 | loose:bool | strict:bool
+1 | t | t
+2 | t | f
+3 | f | f
+-- SELECT 3
+
+> select 'M'::a57c.ra is null
+ERROR 22P02: malformed range literal: "M" (at 8)
+DETAIL: Missing left parenthesis or bracket.
+
+> select a57c.ra('a', 'c') @> 'B'
+ERROR 22P02: malformed range literal: "B" (at 29)
+DETAIL: Missing left parenthesis or bracket.
+
+> select ('x', 'X')::a57c.co = ('X', 'X')::a57c.co
+?column?:bool
+t
+-- SELECT 1
+
+> select pg_get_indexdef('b57c.t_ab'::regclass)
+pg_get_indexdef:text
+CREATE INDEX t_ab ON b57c.t USING btree (a, b, a COLLATE ci, b COLLATE a57c.ci)
+-- SELECT 1
+
+> select pg_get_viewdef('b57c.v'::regclass)
+pg_get_viewdef:text
+ SELECT id,
+    a,
+    b,
+    ((b COLLATE a57c.ci) = 'x'::text) AS loose,
+    ((a COLLATE ci) = 'x'::text) AS strict,
+    (a || ''::text) AS c
+   FROM t;
+-- SELECT 1
+
+> select pg_get_partkeydef('b57c.p2'::regclass)
+pg_get_partkeydef:text
+RANGE (k COLLATE ci, ((k || ''::text)) COLLATE a57c.ci)
+-- SELECT 1
+
+> set search_path = a57c, public
+-- SET
+
+> select pg_get_indexdef('b57c.t_ab'::regclass)
+pg_get_indexdef:text
+CREATE INDEX t_ab ON b57c.t USING btree (a, b, a COLLATE b57c.ci, b COLLATE ci)
+-- SELECT 1
+
+> select pg_get_viewdef('b57c.v'::regclass)
+pg_get_viewdef:text
+ SELECT id,
+    a,
+    b,
+    ((b COLLATE ci) = 'x'::text) AS loose,
+    ((a COLLATE b57c.ci) = 'x'::text) AS strict,
+    (a || ''::text) AS c
+   FROM b57c.t;
+-- SELECT 1
+
+> set search_path = public
+-- SET
+
+> select pg_get_viewdef('b57c.mv'::regclass)
+pg_get_viewdef:text
+ SELECT a,
+    (b COLLATE a57c.ci) AS b
+   FROM b57c.t;
+-- SELECT 1
+
+> select pg_get_partkeydef('b57c.p2'::regclass)
+pg_get_partkeydef:text
+RANGE (k COLLATE b57c.ci, ((k || ''::text)) COLLATE a57c.ci)
+-- SELECT 1
+
+> explain (costs off) select a from b57c.t order by a, b collate a57c.ci
+QUERY PLAN:text
+Sort
+  Sort Key: a COLLATE ci, ((b)::text) COLLATE ci
+  ->  Seq Scan on t
+-- EXPLAIN
+
+> select a = b from b57c.t
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> select a collate a57c.ci = b collate b57c.ci from b57c.t
+ERROR 42P21: collation mismatch between explicit collations "ci" and "ci" (at 30)
+
+> create table b57c.i1(a text collate a57c.ci)
+-- CREATE TABLE
+
+> create table b57c.i2(a text collate b57c.ci)
+-- CREATE TABLE
+
+> create table b57c.i3() inherits (b57c.i1, b57c.i2)
+NOTICE 00000: merging multiple inherited definitions of column "a"
+ERROR 42P21: inherited column "a" has a collation conflict
+DETAIL: "ci" versus "ci"
+
+> create or replace view b57c.mvv as select a from b57c.t
+-- CREATE VIEW
+
+> create or replace view b57c.mvv as select b as a from b57c.t
+ERROR 42P16: cannot change collation of view column "a" from "ci" to "ci"
+
+> create table b57c.fk(a text collate b57c.ci, id int, foreign key (id, a) references b57c.t (id, a))
+ERROR 42P21: foreign key constraint "fk_id_a_fkey" cannot be implemented
+DETAIL: Key columns "a" of the referencing table and "a" of the referenced table have incompatible collations: "ci" and "ci".  If either collation is nondeterministic, then both collations have to be the same.
+
+> alter table b57c.t add unique (id, a)
+-- ALTER TABLE
+
+> create table b57c.fk(a text collate b57c.ci, id int, foreign key (id, a) references b57c.t (id, a))
+ERROR 42P21: foreign key constraint "fk_id_a_fkey" cannot be implemented
+DETAIL: Key columns "a" of the referencing table and "a" of the referenced table have incompatible collations: "ci" and "ci".  If either collation is nondeterministic, then both collations have to be the same.
+
+> alter collation a57c.ci rename to loose
+-- ALTER COLLATION
+
+> alter collation a57c.loose set schema public
+-- ALTER COLLATION
+
+> select * from public.shown57c order by 1 collate "C", 2 collate "C"
+ERROR 42804: collations are not supported by type integer (at 42)
+
+> select id, a = 'X' as a, b = 'X' as b, da = 'Q' as da, db = 'Q' as db from b57c.t order by id
+id:int4 | a:bool | b:bool | da:bool | db:bool
+1 | t | f | t | f
+2 | t | t | t | t
+3 | f | f | t | f
+-- SELECT 3
+
+> select pg_get_viewdef('b57c.v'::regclass)
+pg_get_viewdef:text
+ SELECT id,
+    a,
+    b,
+    ((b COLLATE loose) = 'x'::text) AS loose,
+    ((a COLLATE b57c.ci) = 'x'::text) AS strict,
+    (a || ''::text) AS c
+   FROM b57c.t;
+-- SELECT 1
+
+> insert into b57c.t values (1, 'X', 'y', 'q', 'q')
+ERROR 23505: duplicate key value violates unique constraint "t_u"
+DETAIL: Key (id, a)=(1, X) already exists.
+OBJECTS: schema=b57c table=t constraint=t_u
+
+> create collation a57c.ci from b57c.ci
+-- CREATE COLLATION
+
+> drop collation a57c.ci
+-- DROP COLLATION
+
+> drop collation b57c.ci
+ERROR 2BP01: cannot drop collation b57c.ci because other objects depend on it
+DETAIL: type b57c.db depends on collation b57c.ci
+DETAIL: column y of composite type a57c.co depends on collation b57c.ci
+DETAIL: column db of table b57c.t depends on collation b57c.ci
+DETAIL: column b of table b57c.t depends on collation b57c.ci
+DETAIL: materialized view b57c.mv depends on column b of table b57c.t
+DETAIL: table b57c.p2 depends on collation b57c.ci
+DETAIL: view shown57c depends on table b57c.p2
+DETAIL: view b57c.v depends on collation b57c.ci
+DETAIL: column a of table b57c.i2 depends on collation b57c.ci
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> drop collation b57c.ci cascade
+NOTICE 00000: drop cascades to 9 other objects
+DETAIL: drop cascades to type b57c.db
+DETAIL: drop cascades to column y of composite type a57c.co
+DETAIL: drop cascades to column db of table b57c.t
+DETAIL: drop cascades to column b of table b57c.t
+DETAIL: drop cascades to materialized view b57c.mv
+DETAIL: drop cascades to table b57c.p2
+DETAIL: drop cascades to view shown57c
+DETAIL: drop cascades to view b57c.v
+DETAIL: drop cascades to column a of table b57c.i2
+-- DROP COLLATION
+
+> select attname from pg_attribute where attrelid = 'b57c.t'::regclass and attnum > 0 and not attisdropped order by attnum
+attname:name
+id
+a
+da
+-- SELECT 3
+
+> select * from public.shown57c order by 1 collate "C", 2 collate "C"
+ERROR 42P01: relation "public.shown57c" does not exist (at 15)
+
+> drop schema b57c cascade
+NOTICE 00000: drop cascades to 5 other objects
+DETAIL: drop cascades to table b57c.t
+DETAIL: drop cascades to table b57c.p
+DETAIL: drop cascades to table b57c.i1
+DETAIL: drop cascades to table b57c.i2
+DETAIL: drop cascades to view b57c.mvv
+-- DROP SCHEMA
+
+> drop schema a57c cascade
+NOTICE 00000: drop cascades to 3 other objects
+DETAIL: drop cascades to type a57c.da
+DETAIL: drop cascades to type a57c.ra
+DETAIL: drop cascades to type a57c.co
+-- DROP SCHEMA
+
+> drop collation public.loose cascade
+-- DROP COLLATION
+
+> drop view public.shown57c
+ERROR 42P01: view "shown57c" does not exist
+

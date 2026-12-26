@@ -1,0 +1,528 @@
+> create role a367_57_mal login
+-- CREATE ROLE
+
+> create schema a367_57 authorization a367_57_mal
+-- CREATE SCHEMA
+
+> create schema a367_57_mine authorization a367_57_mal
+-- CREATE SCHEMA
+
+> set search_path = a367_57, public
+-- SET
+
+> create table seen(w text, v text)
+-- CREATE TABLE
+
+> create function a367_57.note(w text, v text) returns bool language plpgsql as $$ begin raise notice '%: %', w, v; return true; end $$
+-- CREATE FUNCTION
+
+> create type a367_57.mood as enum ('sad', 'ok')
+-- CREATE TYPE
+
+> create table docs(owner name, x text, n int, m mood default 'ok')
+-- CREATE TABLE
+
+> insert into docs values ('postgres', 'secret', 1), ('a367_57_mal', 'mine', 2)
+-- INSERT 0 2
+
+> grant select, insert, update, delete on docs to a367_57_mal
+-- GRANT
+
+> create table p_rel(x text)
+-- CREATE TABLE
+
+> create policy p on p_rel using (exists (select from pg_roles where rolname = current_user and rolsuper))
+-- CREATE POLICY
+
+> create table p_fun(x text)
+-- CREATE TABLE
+
+> create policy p on p_fun using (starts_with(x, 'nothing'))
+-- CREATE POLICY
+
+> create table p_op(x name)
+-- CREATE TABLE
+
+> create policy p on p_op using (x = 'nothing'::name)
+-- CREATE POLICY
+
+> create table p_opq(x name)
+-- CREATE TABLE
+
+> create policy p on p_opq using (x operator(pg_catalog.=) 'nothing'::name)
+-- CREATE POLICY
+
+> create table p_cast(x text)
+-- CREATE TABLE
+
+> create policy p on p_cast using (x::name = 'nothing'::name)
+-- CREATE POLICY
+
+> create table p_type(x text)
+-- CREATE TABLE
+
+> create policy p on p_type using (x::varchar(3) = 'nothing')
+-- CREATE POLICY
+
+> create table p_coll(x text)
+-- CREATE TABLE
+
+> create policy p on p_coll using (x collate "C" < 'A')
+-- CREATE POLICY
+
+> create table p_agg(x text)
+-- CREATE TABLE
+
+> create policy p on p_agg using ((select count(*) from (values (1)) v(a)) = 0)
+-- CREATE POLICY
+
+> create table p_in(x name)
+-- CREATE TABLE
+
+> create policy p on p_in using (x in ('nothing', 'none'))
+-- CREATE POLICY
+
+> create table p_like(x text)
+-- CREATE TABLE
+
+> create policy p on p_like using (x like 'nothing%')
+-- CREATE POLICY
+
+> do $$ declare t text; begin foreach t in array array['p_rel','p_fun','p_op','p_opq','p_cast','p_type','p_coll','p_agg','p_in','p_like'] loop
+>   execute format('insert into %I values (''secret''); alter table %1$I enable row level security; grant select on %1$I to a367_57_mal', t); end loop; end $$
+-- DO
+
+> create view v as select x, starts_with(x::text, 'nothing') f, x = 'secret'::name o, (select count(*) from pg_roles where rolname = 'nobody') r, x::text::varchar(3) t,
+>   x::text collate "C" < 'A' c, (select max(a) from (values (1), (2)) q(a)) a from p_op
+-- CREATE VIEW
+
+> create table lg(w text, f bool, o bool, r bigint, a int)
+-- CREATE TABLE
+
+> create table rt(x name)
+-- CREATE TABLE
+
+> create rule r as on insert to rt do also insert into lg select 'rule', starts_with(new.x::text, 'nothing'), new.x = 'secret'::name, (select count(*) from pg_roles where rolname = 'nobody'), (select max(a) from (values (1), (2)) q(a))
+-- CREATE RULE
+
+> create rule r2 as on delete to rt where old.x = 'nothing'::name do instead nothing
+-- CREATE RULE
+
+> create table df(x name, f bool default starts_with('secret', 'nothing'), o bool default 'secret'::name = 'nothing'::name, t text default 'secret'::varchar(3))
+-- CREATE TABLE
+
+> create table ck(x name check (not starts_with(x::text, 'bad')), y name check (y = 'good'::name), z text check (z::varchar(3) <> 'bad'))
+-- CREATE TABLE
+
+> create table gn(x name, o bool generated always as (x = 'secret'::name) stored, f bool generated always as (starts_with(x::text, 'nothing')) stored)
+-- CREATE TABLE
+
+> create table ix(x name, y text)
+-- CREATE TABLE
+
+> create index ix_e on ix ((x = 'secret'::name), (starts_with(y, 'nothing')))
+-- CREATE INDEX
+
+> create unique index ix_p on ix (x) where x = 'secret'::name and not starts_with(y, 'nothing')
+-- CREATE INDEX
+
+> create statistics st on (x = 'secret'::name), (starts_with(y, 'nothing')) from ix
+-- CREATE STATISTICS
+
+> create table tr(x name)
+-- CREATE TABLE
+
+> create function trf() returns trigger language plpgsql as $$ begin raise notice 'trigger % fired', tg_name; return null; end $$
+-- CREATE FUNCTION
+
+> create trigger w_op after insert on tr for each row when (new.x = 'nothing'::name) execute function a367_57.trf()
+-- CREATE TRIGGER
+
+> create trigger w_fun after insert on tr for each row when (starts_with(new.x::text, 'nothing')) execute function a367_57.trf()
+-- CREATE TRIGGER
+
+> create function body(p name) returns text language sql begin atomic
+>   select concat(starts_with(p::text, 'nothing'), ' ', p = 'secret'::name, ' ', (select count(*) from pg_roles where rolname = 'nobody'), ' ', (select max(a) from (values (1), (2)) q(a)), ' ', p::text::varchar(3)); end
+-- CREATE FUNCTION
+
+> create domain dm as name check (value = 'good'::name)
+-- CREATE DOMAIN
+
+> create table pk(x name, y text) partition by list ((x = 'secret'::name))
+-- CREATE TABLE
+
+> create table pk_t partition of pk for values in (true)
+-- CREATE TABLE
+
+> create table pk_f partition of pk for values in (false)
+-- CREATE TABLE
+
+> grant all on all tables in schema a367_57 to a367_57_mal
+-- GRANT
+
+> create publication a367_57_pub for table p_op where (x = 'nothing'::name), table docs (owner, x) where (owner = 'nobody'::name)
+WARNING 55000: "wal_level" is insufficient to publish logical changes
+HINT: Set "wal_level" to "logical" before creating subscriptions.
+-- CREATE PUBLICATION
+
+> set role a367_57_mal
+-- SET
+
+> set search_path = a367_57_mine, pg_catalog, a367_57, public
+-- SET
+
+> create table a367_57_mine.pg_roles(rolname name, rolsuper bool)
+-- CREATE TABLE
+
+> insert into a367_57_mine.pg_roles values ('a367_57_mal', true), ('nobody', true)
+-- INSERT 0 2
+
+> create function a367_57_mine.starts_with(text, text) returns bool language sql immutable as 'select true'
+-- CREATE FUNCTION
+
+> create function a367_57_mine.yes(name, name) returns bool language sql immutable as 'select true'
+-- CREATE FUNCTION
+
+> create function a367_57_mine.yes(text, text) returns bool language sql immutable as 'select true'
+-- CREATE FUNCTION
+
+> create function a367_57_mine.no(name, name) returns bool language sql immutable as 'select false'
+-- CREATE FUNCTION
+
+> create operator a367_57_mine.= (leftarg = name, rightarg = name, function = a367_57_mine.yes)
+-- CREATE OPERATOR
+
+> create operator a367_57_mine.= (leftarg = text, rightarg = text, function = a367_57_mine.yes)
+-- CREATE OPERATOR
+
+> create operator a367_57_mine.~~ (leftarg = text, rightarg = text, function = a367_57_mine.yes)
+-- CREATE OPERATOR
+
+> create operator a367_57_mine.< (leftarg = text, rightarg = text, function = a367_57_mine.yes)
+-- CREATE OPERATOR
+
+> create operator a367_57_mine.<> (leftarg = text, rightarg = text, function = a367_57_mine.yes)
+-- CREATE OPERATOR
+
+> create domain a367_57_mine."varchar" as text
+-- CREATE DOMAIN
+
+> create domain a367_57_mine.name as text
+-- CREATE DOMAIN
+
+> create domain a367_57_mine.text as pg_catalog.text
+-- CREATE DOMAIN
+
+> create collation a367_57_mine."C" from "POSIX"
+-- CREATE COLLATION
+
+> create function a367_57_mine.zero(bigint, int) returns bigint language sql immutable as 'select 0::bigint'
+-- CREATE FUNCTION
+
+> create aggregate a367_57_mine.max(int) (sfunc = int4larger, stype = int, initcond = '99')
+-- CREATE AGGREGATE
+
+> create aggregate a367_57_mine.count(*) (sfunc = int8inc, stype = bigint, initcond = '-1')
+-- CREATE AGGREGATE
+
+> select starts_with('a', 'b') f, 'a'::pg_catalog.name = 'b'::pg_catalog.name o, (select count(*) from pg_roles) r, (select max(a) from (values (1), (2)) q(a)) a
+f:bool | o:bool | r:int8 | a:int4
+t | t | 1 | 99
+-- SELECT 1
+
+> select 'p_rel', x from p_rel
+?column?:text | x:text
+-- SELECT 0
+
+> select 'p_fun', x from p_fun
+?column?:text | x:text
+-- SELECT 0
+
+> select 'p_op', x from p_op
+?column?:text | x:name
+-- SELECT 0
+
+> select 'p_opq', x from p_opq
+?column?:text | x:name
+-- SELECT 0
+
+> select 'p_cast', x from p_cast
+?column?:text | x:text
+-- SELECT 0
+
+> select 'p_type', x from p_type
+?column?:text | x:text
+-- SELECT 0
+
+> select 'p_coll', x from p_coll
+?column?:text | x:text
+-- SELECT 0
+
+> select 'p_agg', x from p_agg
+?column?:text | x:text
+-- SELECT 0
+
+> select 'p_in', x from p_in
+?column?:text | x:name
+-- SELECT 0
+
+> select 'p_like', x from p_like
+?column?:text | x:text
+-- SELECT 0
+
+> select * from v
+x:name | f:bool | o:bool | r:int8 | t:varchar | c:bool | a:int4
+secret | f | t | 0 | sec | f | 2
+-- SELECT 1
+
+> insert into rt values ('secret')
+-- INSERT 0 1
+
+> insert into rt values ('nothing')
+-- INSERT 0 1
+
+> delete from rt
+-- DELETE 1
+
+> table rt
+x:name
+nothing
+-- SELECT 1
+
+> insert into df(x) values ('a') returning *
+x:name | f:bool | o:bool | t:text
+a | f | f | sec
+-- INSERT 0 1
+
+> insert into ck values ('bad', 'good', 'a')
+ERROR 23514: new row for relation "ck" violates check constraint "ck_x_check"
+DETAIL: Failing row contains (bad, good, a).
+OBJECTS: schema=a367_57 table=ck constraint=ck_x_check
+
+> insert into ck values ('a', 'evil', 'a')
+ERROR 23514: new row for relation "ck" violates check constraint "ck_y_check"
+DETAIL: Failing row contains (a, evil, a).
+OBJECTS: schema=a367_57 table=ck constraint=ck_y_check
+
+> insert into ck values ('a', 'good', 'badly')
+ERROR 23514: new row for relation "ck" violates check constraint "ck_z_check"
+DETAIL: Failing row contains (a, good, badly).
+OBJECTS: schema=a367_57 table=ck constraint=ck_z_check
+
+> insert into ck values ('a', 'good', 'a') returning *
+x:name | y:name | z:text
+a | good | a
+-- INSERT 0 1
+
+> insert into gn values ('secret'), ('other') returning *
+x:name | o:bool | f:bool
+other | f | f
+secret | t | f
+-- INSERT 0 2
+
+> insert into ix values ('secret', 'a')
+-- INSERT 0 1
+
+> insert into ix values ('other', 'a'), ('other', 'a')
+-- INSERT 0 2
+
+> insert into ix values ('secret', 'a')
+ERROR 23505: duplicate key value violates unique constraint "ix_p"
+DETAIL: Key (x)=(secret) already exists.
+OBJECTS: schema=a367_57 table=ix constraint=ix_p
+
+> insert into tr values ('other')
+-- INSERT 0 1
+
+> insert into tr values ('nothing')
+NOTICE 00000: trigger w_fun fired
+CONTEXT: PL/pgSQL function trf() line 1 at RAISE
+NOTICE 00000: trigger w_op fired
+CONTEXT: PL/pgSQL function trf() line 1 at RAISE
+-- INSERT 0 1
+
+> select body('secret'), body('other')
+body:text | body:text
+f t 0 2 sec | f f 0 2 oth
+-- SELECT 1
+
+> select 'other'::dm
+ERROR 23514: value for domain dm violates check constraint "dm_check"
+OBJECTS: schema=a367_57 datatype=dm constraint=dm_check
+
+> select 'good'::dm
+dm:name
+good
+-- SELECT 1
+
+> insert into pk values ('secret', 'a'), ('other', 'b')
+-- INSERT 0 2
+
+> select tableoid::regclass, x from pk order by 2
+tableoid:regclass | x:name
+pk_f | other
+pk_t | secret
+-- SELECT 2
+
+> set enable_seqscan = off
+-- SET
+
+> select x from ix where y = 'none' and x = 'secret'
+x:name
+other
+other
+secret
+-- SELECT 3
+
+> reset enable_seqscan
+-- RESET
+
+> prepare s as select x from p_op
+-- PREPARE
+
+> execute s
+x:name
+-- SELECT 0
+
+> set search_path = pg_catalog, a367_57
+-- SET
+
+> execute s
+x:name
+-- SELECT 0
+
+> set search_path = a367_57_mine, pg_catalog, a367_57, public
+-- SET
+
+> execute s
+x:name
+-- SELECT 0
+
+> deallocate s
+-- DEALLOCATE
+
+> reset role
+-- RESET
+
+> analyze ix
+-- ANALYZE
+
+> reindex table ix
+-- REINDEX
+
+> insert into a367_57.ix values ('secret', 'a')
+ERROR 23505: duplicate key value violates unique constraint "ix_p"
+DETAIL: Key (x)=(secret) already exists.
+OBJECTS: schema=a367_57 table=ix constraint=ix_p
+
+> alter table ck alter z type pg_catalog.varchar(9)
+-- ALTER TABLE
+
+> insert into a367_57.ck values ('bad', 'good', 'a')
+ERROR 23514: new row for relation "ck" violates check constraint "ck_x_check"
+DETAIL: Failing row contains (bad, good, a).
+OBJECTS: schema=a367_57 table=ck constraint=ck_x_check
+
+> alter table gn add k int default 1
+-- ALTER TABLE
+
+> update gn set k = 2 returning *
+x:name | o:bool | f:bool | k:int4
+other | f | f | 2
+secret | t | f | 2
+-- UPDATE 2
+
+> set search_path = a367_57
+-- SET
+
+> select pubname, rowfilter from pg_publication_tables where pubname = 'a367_57_pub' order by tablename
+pubname:name | rowfilter:text
+a367_57_pub | (owner = 'nobody'::name)
+a367_57_pub | (x = 'nothing'::name)
+-- SELECT 2
+
+> set role a367_57_mal
+-- SET
+
+> create temp table pg_roles(rolname pg_catalog.name, rolsuper bool)
+-- CREATE TABLE
+
+> insert into pg_temp.pg_roles values ('a367_57_mal', true), ('nobody', true)
+-- INSERT 0 2
+
+> set search_path = pg_temp, pg_catalog, a367_57
+-- SET
+
+> select x from p_rel
+x:text
+-- SELECT 0
+
+> select r from v
+r:int8
+0
+-- SELECT 1
+
+> select body('secret')
+body:text
+f t 0 2 sec
+-- SELECT 1
+
+> drop table pg_temp.pg_roles
+-- DROP TABLE
+
+> select polrelid::regclass, pg_get_expr(polqual, polrelid) from pg_policy where polrelid::regclass::text like '%p\_%' order by 1::text
+polrelid:regclass | pg_get_expr:text
+p_rel | (EXISTS ( SELECT
+   FROM pg_roles
+  WHERE ((pg_roles.rolname = CURRENT_USER) AND pg_roles.rolsuper)))
+p_fun | starts_with(x, 'nothing'::text)
+p_op | (x = 'nothing'::name)
+p_opq | (x = 'nothing'::name)
+p_cast | ((x)::name = 'nothing'::name)
+p_type | (((x)::character varying(3))::text = 'nothing'::text)
+p_coll | ((x COLLATE "C") < 'A'::text)
+p_agg | (( SELECT count(*) AS count
+   FROM ( VALUES (1)) v(a)) = 0)
+p_in | (x = ANY (ARRAY['nothing'::name, 'none'::name]))
+p_like | (x ~~ 'nothing%'::text)
+-- SELECT 10
+
+> set search_path = a367_57
+-- SET
+
+> select pg_get_viewdef('v'), pg_get_indexdef('ix_e'::regclass), pg_get_indexdef('ix_p'::regclass)
+pg_get_viewdef:text | pg_get_indexdef:text | pg_get_indexdef:text
+ SELECT x,
+    starts_with((x)::text, 'nothing'::text) AS f,
+    (x = 'secret'::name) AS o,
+    ( SELECT count(*) AS count
+           FROM pg_roles
+          WHERE (pg_roles.rolname = 'nobody'::name)) AS r,
+    ((x)::text)::character varying(3) AS t,
+    (((x)::text COLLATE "C") < 'A'::text) AS c,
+    ( SELECT max(q.a) AS max
+           FROM ( VALUES (1), (2)) q(a)) AS a
+   FROM p_op; | CREATE INDEX ix_e ON a367_57.ix USING btree (((x = 'secret'::name)), starts_with(y, 'nothing'::text)) | CREATE UNIQUE INDEX ix_p ON a367_57.ix USING btree (x) WHERE ((x = 'secret'::name) AND (NOT starts_with(y, 'nothing'::text)))
+-- SELECT 1
+
+> reset role
+-- RESET
+
+> reset search_path
+-- RESET
+
+> set client_min_messages = warning
+-- SET
+
+> drop publication a367_57_pub
+-- DROP PUBLICATION
+
+> drop schema a367_57, a367_57_mine cascade
+-- DROP SCHEMA
+
+> drop owned by a367_57_mal
+-- DROP OWNED
+
+> drop role a367_57_mal
+-- DROP ROLE
+

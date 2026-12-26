@@ -1,0 +1,104 @@
+> create function f(int) returns int immutable language sql as 'select $1'
+-- CREATE FUNCTION
+
+> create function f(text) returns text immutable language sql as 'select $1'
+-- CREATE FUNCTION
+
+> create table p1(a int, b text) partition by range (f(a))
+-- CREATE TABLE
+
+> create table p2(a int, b text) partition by range ((a))
+-- CREATE TABLE
+
+> create table p4(a int, b text) partition by list ((b collate "C"))
+-- CREATE TABLE
+
+> create table p5(a int, b text) partition by list (f(b) collate "C")
+-- CREATE TABLE
+
+> select relname, pg_get_partkeydef(oid) from pg_class where relname ~ '^p[0-9]$' order by 1
+relname:name | pg_get_partkeydef:text
+p1 | RANGE (f(a))
+p2 | RANGE (a)
+p4 | LIST (b COLLATE "C")
+p5 | LIST (f(b) COLLATE "C")
+-- SELECT 4
+
+> create table t(a int, b text)
+-- CREATE TABLE
+
+> create index i1 on t (f(a))
+-- CREATE INDEX
+
+> create index i2 on t ((t.a))
+-- CREATE INDEX
+
+> create index i3 on t ((a))
+-- CREATE INDEX
+
+> create index i4 on t ((b collate "C"))
+-- CREATE INDEX
+
+> create index i5 on t (f(b) collate "C")
+-- CREATE INDEX
+
+> create index i6 on t ((public.t.a))
+-- CREATE INDEX
+
+> create index i7 on t ((a::int))
+-- CREATE INDEX
+
+> create index i8 on t ((b::text))
+-- CREATE INDEX
+
+> select pg_get_indexdef(oid) from pg_class where relname ~ '^i[0-9]$' order by relname
+pg_get_indexdef:text
+CREATE INDEX i1 ON public.t USING btree (f(a))
+CREATE INDEX i2 ON public.t USING btree (a)
+CREATE INDEX i3 ON public.t USING btree (a)
+CREATE INDEX i4 ON public.t USING btree (b COLLATE "C")
+CREATE INDEX i5 ON public.t USING btree (f(b) COLLATE "C")
+CREATE INDEX i6 ON public.t USING btree (a)
+CREATE INDEX i7 ON public.t USING btree (a)
+CREATE INDEX i8 ON public.t USING btree (b)
+-- SELECT 8
+
+> create statistics s1 on f(a), b from t
+-- CREATE STATISTICS
+
+> create statistics s2 on (t.a), b from t
+-- CREATE STATISTICS
+
+> create statistics s3 on (a), (b) from t
+-- CREATE STATISTICS
+
+> create statistics s4 on (a::int), b from t
+-- CREATE STATISTICS
+
+> select stxname, pg_get_statisticsobjdef(oid), stxkeys from pg_statistic_ext order by 1
+stxname:name | pg_get_statisticsobjdef:text | stxkeys:22
+s1 | CREATE STATISTICS public.s1 ON b, f(a) FROM t | 2
+s2 | CREATE STATISTICS public.s2 ON a, b FROM t | 1 2
+s3 | CREATE STATISTICS public.s3 ON a, b FROM t | 1 2
+s4 | CREATE STATISTICS public.s4 ON a, b FROM t | 1 2
+-- SELECT 4
+
+> create or replace function f(int) returns int immutable language sql as 'select -$1'
+-- CREATE FUNCTION
+
+> select pg_get_indexdef('i1'::regclass)
+pg_get_indexdef:text
+CREATE INDEX i1 ON public.t USING btree (f(a))
+-- SELECT 1
+
+> create table p1a partition of p1 for values from (-10) to (0)
+-- CREATE TABLE
+
+> insert into p1 values (5, 'x')
+-- INSERT 0 1
+
+> select tableoid::regclass, * from p1
+tableoid:regclass | a:int4 | b:text
+p1a | 5 | x
+-- SELECT 1
+

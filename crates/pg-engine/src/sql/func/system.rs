@@ -7,8 +7,9 @@ use crate::catalog::tsearch::TsKind;
 use crate::catalog::{Catalog, ConstraintKind, IndexKey, Relation, quote_ident};
 use crate::error::{Error, Result, code};
 use crate::exec::ExecCtx;
-use crate::sql::binder::ast::parse_expr;
-use crate::sql::ruleutils::{Stored, bind_stored, column_names, deparse, stored_expr};
+use crate::catalog::Def;
+use crate::sql::binder::place::Place;
+use crate::sql::ruleutils::{def_shown, def_tree, printed_expr};
 use crate::txn::locks::{LockMode, WaitPolicy};
 use crate::txn::CatalogSeen;
 use crate::types::array::ArrayValue;
@@ -965,6 +966,7 @@ pub fn format_type_oid(
     cat: &Catalog,
     search_path: &[String],
 ) -> Option<String> {
+    let _open = crate::catalog::seal::seal(false);
     if let Some((schema, name, array)) = cat.user_type_name(oid) {
         let n = cat.qualified_name(schema, name, search_path);
         // printTypmod without a typmod_out function: `(typmod)` after the name.
@@ -1424,28 +1426,16 @@ fn pg_get_userbyid(a: &[Value], c: &FnCtx) -> Result<Value> {
     ))
 }
 
-/// One index key / predicate as Postgres prints it.
-fn index_expr(
-    ctx: &ExecCtx,
-    t: &Arc<crate::catalog::Table>,
-    e: &str,
-    kind: Stored,
-    pretty: bool,
-) -> (String, bool) {
-    let shown = parse_expr(e)
-        .ok()
-        .and_then(|n| bind_stored(ctx, t, &n, kind))
-        .and_then(|x| {
-            let s = deparse(&x, &column_names(t), ctx, pretty)?;
-            Some((s, crate::sql::ruleutils::looks_like_function(&x)))
-        });
-    shown.unwrap_or_else(|| (e.to_string(), looks_like_function(e)))
+/// One index key as Postgres prints it, and whether it looks like a function call.
+fn key_expr(ctx: &ExecCtx, t: &Arc<crate::catalog::Table>, e: &Def, pretty: bool) -> (String, bool) {
+    let place = Place::Key(t);
+    (def_shown(ctx, place, e, pretty), def_tree(ctx, place, e).as_ref().is_some_and(crate::sql::ruleutils::looks_like_function))
 }
 
 /// An index's key expression as `pg_get_indexdef_columns` shows it (in a key's error
 /// detail): pretty, parenthesized unless it looks like a function call.
-pub fn index_key_text(ctx: &ExecCtx, t: &crate::catalog::Table, e: &str) -> String {
-    match index_expr(ctx, &Arc::new(t.clone()), e, Stored::Plain, true) {
+pub fn index_key_text(ctx: &ExecCtx, t: &crate::catalog::Table, e: &Def) -> String {
+    match key_expr(ctx, &Arc::new(t.clone()), e, true) {
         (s, true) => s,
         (s, false) => format!("({s})"),
     }
@@ -1487,7 +1477,7 @@ fn index_body(
     ctx: &ExecCtx,
     t: &Arc<crate::catalog::Table>,
     ix: &crate::catalog::Index,
-    excl: Option<&[String]>,
+    excl: Option<&[Def]>,
     pretty: bool,
 ) -> String {
     let cols: Vec<String> = ix
@@ -1497,7 +1487,7 @@ fn index_body(
         .map(|(n, c)| {
             let mut s = match &c.key {
                 IndexKey::Column(i) => quote_ident(&t.columns[*i].name),
-                IndexKey::Expr(e) => match index_expr(ctx, t, e, Stored::Plain, pretty) {
+                IndexKey::Expr(e) => match key_expr(ctx, t, e, pretty) {
                     (e, true) => e,
                     (e, false) => format!("({e})"),
                 },
@@ -1510,7 +1500,7 @@ fn index_body(
                 // (A made collation is another collation, even one copying the column's.)
                 let oid = crate::types::collation::def_by_name(&ctx.catalog(), coll).map_or(100, |d| d.oid);
                 if oid != natural {
-                    s.push_str(&format!(" COLLATE {}", quote_ident(coll)));
+                    s.push_str(&format!(" COLLATE {}", crate::types::collation::shown(&ctx.catalog(), &ctx.search_path, coll)));
                 }
             }
             // With options, the class shows even when it is the default.
@@ -1559,7 +1549,12 @@ fn index_body(
                 s.push_str(" NULLS FIRST");
             }
             if let Some(op) = excl.and_then(|o| o.get(n)) {
-                s.push_str(&format!(" WITH {op}"));
+                let ty = match &c.key {
+                    IndexKey::Column(i) => Some(t.columns[*i].ty.clone()),
+                    IndexKey::Expr(e) => def_tree(ctx, Place::Key(t), e).map(|e| e.ty()),
+                };
+                let shown = ty.and_then(|ty| crate::sql::ruleutils::exclusion_operator(ctx, &ty, op)).map_or_else(|| op.operator(), |o| o.1);
+                s.push_str(&format!(" WITH {shown}"));
             }
             s
         })
@@ -1592,7 +1587,7 @@ fn index_body(
         s.push_str(&format!(" WITH ({})", opts.join(", ")));
     }
     if let Some(p) = &ix.predicate {
-        let p = index_expr(ctx, t, p, Stored::Condition, pretty).0;
+        let p = def_shown(ctx, Place::Predicate(t), p, pretty);
         // A constraint shows the predicate parenthesised once more.
         if excl.is_some() {
             s.push_str(&format!(" WHERE ({p})"));
@@ -1629,7 +1624,7 @@ fn pg_get_indexdef(a: &[Value], c: &FnCtx) -> Result<Value> {
         return Ok(match ix.columns.get(col - 1) {
             Some(ic) => text(match &ic.key {
                 IndexKey::Column(i) => quote_ident(&t.columns[*i].name),
-                IndexKey::Expr(e) => match index_expr(c.exec, &t, e, Stored::Plain, pretty) {
+                IndexKey::Expr(e) => match key_expr(c.exec, &t, e, pretty) {
                     (e, true) => e,
                     (e, false) => format!("({e})"),
                 },
@@ -1756,8 +1751,7 @@ pub fn constraint_def(
             s
         }
         ConstraintKind::Check { expr, no_inherit } => {
-            let expr = stored_expr(ctx, table, expr, Stored::Condition, pretty)
-                .unwrap_or_else(|| expr.clone());
+            let expr = def_shown(ctx, Place::Check(table), expr, pretty);
             // Validity doesn't matter for a NOT ENFORCED constraint.
             let state = if !con.enforced {
                 " NOT ENFORCED"
@@ -1906,8 +1900,7 @@ fn pg_get_constraintdef(a: &[Value], c: &FnCtx) -> Result<Value> {
         for (i, (name, sql)) in d.checks.iter().enumerate() {
             if oid == crate::catalog::system::domain_constraint_oid(d, i) {
                 let pretty = a.get(1).is_some_and(|v| matches!(v, Value::Bool(true)));
-                let expr = crate::sql::ruleutils::domain_check(c.exec, &d.base, sql, pretty)
-                    .unwrap_or_else(|| sql.clone());
+                let expr = def_shown(c.exec, Place::Domain(&d.base), sql, pretty);
                 let state = if d.invalid.contains(name) {
                     " NOT VALID"
                 } else {
@@ -1926,7 +1919,7 @@ fn pg_get_ruledef(a: &[Value], c: &FnCtx) -> Result<Value> {
     let pretty = matches!(a.get(1), Some(Value::Bool(true)));
     let cat = c.exec.catalog();
     if let Some(r) = cat.rules.get(&oid) {
-        return Ok(crate::sql::ruleutils::rule_def(c.exec, r, pretty)
+        return Ok(crate::sql::ruleutils::rule_def(c.exec, r, pretty)?
             .map(text)
             .unwrap_or(Value::Null));
     }
@@ -1963,8 +1956,7 @@ fn pg_get_ruledef(a: &[Value], c: &FnCtx) -> Result<Value> {
         format!("CREATE RULE \"_RETURN\" AS\n    ON SELECT TO {rel} DO INSTEAD ")
     };
     if let Some(v) = cat.views.values().find(|v| v.rule_oid() == oid) {
-        let def = crate::sql::ruleutils::view_def(c.exec, v, pretty)
-            .unwrap_or_else(|| format!(" {};", v.query));
+        let def = crate::sql::ruleutils::view_text(c.exec, v, pretty, 0)?;
         return Ok(text(head(cat.schema_name(v.schema), &v.name) + &def));
     }
     Ok(Value::Null)
@@ -1989,16 +1981,10 @@ fn pg_get_viewdef(a: &[Value], c: &FnCtx) -> Result<Value> {
     if let Some(d) = crate::catalog::system::system_view_def(oid) {
         return Ok(text(if pretty { d.pretty.as_str() } else { d.def.as_str() }));
     }
-    Ok(cat
-        .views
-        .get(&oid)
-        .map(|v| {
-            text(
-                crate::sql::ruleutils::view_def_wrap(c.exec, v, pretty, wrap)
-                    .unwrap_or_else(|| format!(" {};", v.query)),
-            )
-        })
-        .unwrap_or(Value::Null))
+    Ok(match cat.views.get(&oid) {
+        Some(v) => text(crate::sql::ruleutils::view_text(c.exec, v, pretty, wrap)?),
+        None => Value::Null,
+    })
 }
 fn pg_get_expr(a: &[Value], c: &FnCtx) -> Result<Value> {
     // Expressions are stored as SQL text; rebind it over the relation and print it like
@@ -2041,30 +2027,51 @@ fn pg_get_expr(a: &[Value], c: &FnCtx) -> Result<Value> {
         t.clone()
     };
     let t = &t;
-    // A column default's (adbin): its tree has the coercion to the column's type, which
-    // shows in pretty mode (parentheses around its argument).
-    if pretty && let Some(rel) = rel {
-        for col in rel.columns.iter().filter(|c| !c.dropped) {
-            let Some(d) = col.generated.as_deref().or(col.default.as_deref()) else {
-                continue;
-            };
-            if stored_expr(c.exec, rel, d, Stored::Default(&col.ty), false).as_deref()
-                == Some(&**t)
-                && let Some(s) = stored_expr(c.exec, rel, d, Stored::Default(&col.ty), true)
-            {
-                return Ok(text(s));
+    // One of the relation's shown as its text (a column default's adbin, what `sql::nodetree` doesn't
+    // model): printed from what it is, a default with its coercion to the column's type (which shows in
+    // pretty mode: parentheses around its argument).
+    if let Some(rel) = rel {
+        for (place, d) in rel_defs(&cat, rel) {
+            if def_shown(c.exec, place, d, false) == **t {
+                return Ok(text(if pretty { def_shown(c.exec, place, d, true) } else { t.to_string() }));
             }
         }
     }
-    let shown = rel.and_then(|rel| stored_expr(c.exec, rel, t, Stored::Plain, pretty));
+    let shown = rel.and_then(|rel| printed_expr(c.exec, rel, t, pretty));
     Ok(text(shown.unwrap_or_else(|| t.to_string())))
 }
-/// What a catalog column showing node tree `tree` (`sql::nodetree`) holds it for, as the
-/// text the column holds beyond what the trees model: one of relation `rel`'s expressions
+
+/// The definitions a catalog shows of a relation, as pg_get_expr is given them.
+fn rel_defs<'c>(cat: &'c Catalog, rel: &'c Arc<crate::catalog::Table>) -> Vec<(Place<'c>, &'c Def)> {
+    let mut out = Vec::new();
+    for (i, col) in rel.live_columns() {
+        out.extend(col.generated.iter().chain(&col.default).map(|d| (Place::column(rel, i), d)));
+    }
+    for con in &rel.constraints {
+        if let ConstraintKind::Check { expr, .. } = &con.kind {
+            out.push((Place::Check(rel), expr));
+        }
+    }
+    for p in cat.policies.values().filter(|p| p.table == rel.oid) {
+        out.extend(p.qual.iter().chain(&p.with_check).map(|d| (Place::Policy(rel), d)));
+    }
+    for ix in rel.indexes.iter().chain(&rel.pkey_index).filter_map(|i| cat.indexes.get(i)) {
+        out.extend(ix.predicate.iter().map(|d| (Place::Predicate(rel), d)));
+    }
+    for r in cat.publications.values().flat_map(|p| &p.rels).filter(|r| r.rel == rel.oid) {
+        out.extend(r.qual.iter().map(|d| (Place::Predicate(rel), d)));
+    }
+    out
+}
+
+/// What a catalog column showing node tree `tree` (`sql::nodetree`) holds it for, as it prints:
+/// one of relation `rel`'s expressions
 /// (policies, CHECK constraints, index keys and predicates, triggers' WHEN), or with no
 /// relation a domain's default or a function's parameter defaults.
 fn tree_source(ctx: &ExecCtx, cat: &Catalog, rel: Option<&Arc<crate::catalog::Table>>, tree: &str) -> Option<String> {
-    use crate::sql::nodetree::{StoredTree, default_exprs_tree, policy_expr_tree, table_expr_tree, trigger_when_tree};
+    use crate::sql::nodetree::{def_node_list, def_node_tree};
+    let is = |place: Place, d: &Def| def_node_tree(ctx, place, d).as_deref() == Some(tree);
+    let all = |defs: &[(Place, &Def)]| defs.iter().map(|(p, d)| def_shown(ctx, *p, d, false)).collect::<Vec<_>>().join(", ");
     let Some(rel) = rel else {
         for d in cat.domains.values() {
             for (name, check) in &d.checks {
@@ -2075,68 +2082,47 @@ fn tree_source(ctx: &ExecCtx, cat: &Catalog, rel: Option<&Arc<crate::catalog::Ta
                             && matches!(r.last(), Some(Value::Text(t)) if **t == *tree)
                     })
                 };
-                if crate::sql::nodetree::domain_check_tree(ctx, &d.base, check).as_deref() == Some(tree)
+                if is(Place::Domain(&d.base), check)
                     || d.oid < crate::catalog::FIRST_USER_OID && initdb()
                 {
-                    return Some(crate::sql::ruleutils::domain_check(ctx, &d.base, check, false).unwrap_or_else(|| check.clone()));
+                    return Some(def_shown(ctx, Place::Domain(&d.base), check, false));
                 }
             }
             if let Some(def) = &d.default
-                && default_exprs_tree(ctx, &[(def, &d.base)], false).as_deref() == Some(tree)
+                && is(Place::Default(&d.base, &d.name), def)
             {
-                return Some(crate::sql::ruleutils::domain_default(ctx, &d.base, def).unwrap_or_else(|| def.clone()));
+                return Some(def_shown(ctx, Place::Default(&d.base, &d.name), def, false));
             }
         }
         for f in cat.functions.values().filter(|f| f.defaults.iter().any(Option::is_some)) {
-            let typed: Vec<(&str, &T)> =
-                f.args.iter().zip(&f.defaults).filter_map(|((_, ty), d)| Some((d.as_deref()?, ty))).collect();
-            if default_exprs_tree(ctx, &typed, true).as_deref() == Some(tree) {
-                return Some(typed.iter().map(|(d, _)| *d).collect::<Vec<_>>().join(", "));
+            let defaults: Vec<(Place, &Def)> =
+                f.defaults.iter().enumerate().filter_map(|(i, d)| Some((Place::arg(f, i), d.as_ref()?))).collect();
+            if def_node_list(ctx, defaults.iter().copied()).as_deref() == Some(tree) {
+                return Some(all(&defaults));
             }
         }
         return None;
     };
-    for p in cat.policies.values().filter(|p| p.table == rel.oid) {
-        for q in p.qual.iter().chain(p.with_check.iter()) {
-            if policy_expr_tree(ctx, rel, q).as_deref() == Some(tree) {
-                return Some(q.clone());
-            }
-        }
-    }
-    for con in &rel.constraints {
-        if let ConstraintKind::Check { expr, .. } = &con.kind
-            && table_expr_tree(ctx, rel, expr, StoredTree::Condition, false).as_deref() == Some(tree)
-        {
-            return Some(stored_expr(ctx, rel, expr, Stored::Condition, false).unwrap_or_else(|| expr.clone()));
-        }
+    if let Some((p, d)) = rel_defs(cat, rel).into_iter().find(|(p, d)| is(*p, d)) {
+        return Some(def_shown(ctx, p, d, false));
     }
     for ix in rel.indexes.iter().chain(rel.pkey_index.iter()).filter_map(|i| cat.indexes.get(i)) {
-        let keys: Vec<&str> = ix
-            .columns
-            .iter()
+        let keys: Vec<(Place, &Def)> = (ix.columns.iter())
             .filter_map(|c| match &c.key {
-                IndexKey::Expr(e) => Some(e.as_str()),
+                IndexKey::Expr(e) => Some((Place::Key(rel), e)),
                 _ => None,
             })
             .collect();
-        if !keys.is_empty() && table_expr_tree(ctx, rel, &keys.join(", "), StoredTree::Key, true).as_deref() == Some(tree) {
-            let shown: Vec<String> = keys
-                .iter()
-                .map(|e| stored_expr(ctx, rel, e, Stored::Plain, false).unwrap_or_else(|| e.to_string()))
-                .collect();
-            return Some(shown.join(", "));
-        }
-        if let Some(p) = &ix.predicate
-            && table_expr_tree(ctx, rel, p, StoredTree::Condition, false).as_deref() == Some(tree)
-        {
-            return Some(stored_expr(ctx, rel, p, Stored::Condition, false).unwrap_or_else(|| p.clone()));
+        if !keys.is_empty() && def_node_list(ctx, keys.iter().copied()).as_deref() == Some(tree) {
+            return Some(all(&keys));
         }
     }
     for x in cat.triggers.values().filter(|x| x.table == rel.oid) {
         if let Some(w) = &x.when
-            && trigger_when_tree(ctx, rel, w).as_deref() == Some(tree)
+            && is(Place::When(rel), w)
         {
-            return Some(w.clone());
+            // (18.6 refuses one: it has Vars of two relations.)
+            return Some(w.sql.clone());
         }
     }
     None
@@ -2211,12 +2197,8 @@ fn builtin_arguments(d: &super::FuncDef) -> String {
 
 /// `print_function_arguments`: modes, names, types and (optionally) defaults; TABLE
 /// columns are part of the result instead.
-fn function_arguments(
-    cat: &Catalog,
-    f: &crate::catalog::Function,
-    defaults: bool,
-    search_path: &[String],
-) -> String {
+fn function_arguments(ctx: &ExecCtx, cat: &Catalog, f: &crate::catalog::Function, defaults: bool) -> String {
+    let search_path = &ctx.search_path;
     // An ordered-set aggregate's aggregated arguments follow ORDER BY (a merged VARIADIC
     // one is printed on both sides).
     let order_by = f
@@ -2272,7 +2254,7 @@ fn function_arguments(
         };
         if mode != 'o' {
             if defaults && let Some(Some(d)) = f.defaults.get(input) {
-                s.push_str(&format!(" DEFAULT {d}"));
+                s.push_str(&format!(" DEFAULT {}", def_shown(ctx, Place::arg(f, input), d, false)));
             }
             input += 1;
         }
@@ -2357,7 +2339,7 @@ fn pg_get_function_arg_default(a: &[Value], c: &FnCtx) -> Result<Value> {
         let is_input = !matches!(mode, 'o' | 't');
         if i as i64 + 1 == n {
             return Ok(match f.defaults.get(input) {
-                Some(Some(d)) if is_input => text(d.as_str()),
+                Some(Some(d)) if is_input => text(def_shown(c.exec, Place::arg(f, input), d, false)),
                 _ => Value::Null,
             });
         }
@@ -2406,7 +2388,7 @@ fn pg_get_function_arguments(a: &[Value], c: &FnCtx) -> Result<Value> {
         return Ok(text(args));
     }
     if let Some(f) = cat.functions.get(&oid) {
-        return Ok(text(function_arguments(&cat, f, true, &c.exec.search_path)));
+        return Ok(text(function_arguments(c.exec, &cat, f, true)));
     }
     if let Some(v) = builtin_proc_text(oid, 0) {
         return Ok(v);
@@ -2423,12 +2405,7 @@ fn pg_get_function_identity_arguments(a: &[Value], c: &FnCtx) -> Result<Value> {
         return Ok(text(args));
     }
     if let Some(f) = cat.functions.get(&oid) {
-        return Ok(text(function_arguments(
-            &cat,
-            f,
-            false,
-            &c.exec.search_path,
-        )));
+        return Ok(text(function_arguments(c.exec, &cat, f, false)));
     }
     if let Some(v) = builtin_proc_text(oid, 1) {
         return Ok(v);
@@ -2619,38 +2596,12 @@ fn pg_describe_object(a: &[Value], c: &FnCtx) -> Result<Value> {
     )
 }
 
-/// A SQL-standard body as stored (`RETURN …` / `BEGIN ATOMIC … END`), printed from its
-/// statements; their text when they don't print.
-fn sql_body(c: &FnCtx, f: &crate::catalog::Function) -> Option<String> {
-    let kind = f.sql_body?;
-    Some(
-        crate::sql::ruleutils::function_body(c.exec, f).unwrap_or_else(|| {
-            if kind == 'r' {
-                format!(
-                    "RETURN {}",
-                    f.body.strip_prefix("SELECT ").unwrap_or(&f.body)
-                )
-            } else {
-                let stmts: String = f
-                    .body
-                    .split(";\n")
-                    .filter(|s| !s.is_empty())
-                    .map(|s| format!(" {s};\n"))
-                    .collect();
-                format!("BEGIN ATOMIC\n{stmts}END")
-            }
-        }),
-    )
-}
-
 fn pg_get_function_sqlbody(a: &[Value], c: &FnCtx) -> Result<Value> {
     let cat = c.exec.catalog();
-    Ok(cat
-        .functions
-        .get(&oid_arg(&a[0]))
-        .and_then(|f| sql_body(c, f))
-        .map(text)
-        .unwrap_or(Value::Null))
+    match cat.functions.get(&oid_arg(&a[0])).filter(|f| f.sql_body.is_some()) {
+        Some(f) => crate::sql::ruleutils::function_body(c.exec, f).map(text),
+        None => Ok(Value::Null),
+    }
 }
 
 /// CREATE OR REPLACE FUNCTION text, laid out like Postgres's `pg_get_functiondef`.
@@ -2706,7 +2657,7 @@ fn pg_get_functiondef(a: &[Value], c: &FnCtx) -> Result<Value> {
         if f.procedure { "PROCEDURE" } else { "FUNCTION" },
         quote_ident(cat.schema_name(f.schema)),
         quote_ident(&f.name),
-        function_arguments(&cat, f, true, &c.exec.search_path),
+        function_arguments(c.exec, &cat, f, true),
     );
     if !f.procedure {
         s.push_str(&format!(
@@ -2794,7 +2745,8 @@ fn pg_get_functiondef(a: &[Value], c: &FnCtx) -> Result<Value> {
         };
         s.push_str(&format!(" SET {} TO {shown}\n", quote_ident(name)));
     }
-    if let Some(body) = sql_body(c, f) {
+    if f.sql_body.is_some() {
+        let body = crate::sql::ruleutils::function_body(c.exec, f)?;
         s.push_str(&body);
         s.push('\n');
         return Ok(text(s));
@@ -3019,8 +2971,7 @@ pub fn trigger_def(ctx: &ExecCtx, oid: u32, pretty: bool) -> Option<String> {
         "FOR EACH STATEMENT "
     });
     if let Some(w) = &x.when {
-        let shown =
-            crate::sql::ruleutils::trigger_when(ctx, &t, w, pretty).unwrap_or_else(|| w.clone());
+        let shown = def_shown(ctx, Place::When(&t), w, pretty);
         s.push_str(&format!("WHEN ({shown}) "));
     }
     s.push_str(&trigger_action(ctx, x));
@@ -3050,7 +3001,7 @@ fn pg_get_statisticsobjdef_expressions(a: &[Value], c: &FnCtx) -> Result<Value> 
     let items = st
         .exprs
         .iter()
-        .map(|e| text(index_expr(c.exec, &t, e, Stored::Plain, false).0))
+        .map(|e| text(def_shown(c.exec, Place::Key(&t), e, false)))
         .collect();
     Ok(Value::Array(Arc::new(ArrayValue::from_vec(T::Text, items))))
 }
@@ -3067,7 +3018,7 @@ pub fn statistics_exprs(ctx: &ExecCtx, oid: u32) -> Option<Vec<String>> {
     Some(
         st.exprs
             .iter()
-            .map(|e| index_expr(ctx, &t, e, Stored::Plain, false).0)
+            .map(|e| def_shown(ctx, Place::Key(&t), e, false))
             .collect(),
     )
 }
@@ -3084,7 +3035,7 @@ pub fn statistics_def(ctx: &ExecCtx, oid: u32, columns_only: bool) -> Option<Str
         .map(|&i| quote_ident(&t.columns[i].name))
         .collect();
     for e in &st.exprs {
-        let (shown, func) = index_expr(ctx, &t, e, Stored::Plain, true);
+        let (shown, func) = key_expr(ctx, &t, e, true);
         items.push(if func { shown } else { format!("({shown})") });
     }
     if columns_only {
@@ -3599,21 +3550,10 @@ fn pg_get_partkeydef(a: &[Value], c: &FnCtx) -> Result<Value> {
         .map(|k| {
             let mut s = match (k.col, &k.expr) {
                 (Some(i), _) => quote_ident(&t.columns[i].name),
-                (_, Some(e)) => {
-                    let shown = stored_expr(c.exec, t, e, Stored::Plain, false)
-                        .unwrap_or_else(|| e.clone());
-                    let bound = crate::sql::binder::ast::parse_expr(e).ok().and_then(|n| {
-                        crate::sql::ruleutils::bind_stored(c.exec, t, &n, Stored::Plain)
-                    });
-                    if bound
-                        .as_ref()
-                        .is_some_and(crate::sql::ruleutils::looks_like_function)
-                    {
-                        shown
-                    } else {
-                        format!("({shown})")
-                    }
-                }
+                (_, Some(e)) => match key_expr(c.exec, t, e, false) {
+                    (e, true) => e,
+                    (e, false) => format!("({e})"),
+                },
                 _ => String::new(),
             };
             // Shown when it isn't the key column's (expression's) own collation.
@@ -3627,7 +3567,7 @@ fn pg_get_partkeydef(a: &[Value], c: &FnCtx) -> Result<Value> {
             if let Some(coll) = &k.collation
                 && coll != own
             {
-                s.push_str(&format!(" COLLATE {}", quote_ident(coll)));
+                s.push_str(&format!(" COLLATE {}", crate::types::collation::shown(&cat, &c.exec.search_path, coll)));
             }
             if let Some(op) = &k.opclass {
                 s.push_str(&format!(" {op}"));
@@ -3645,15 +3585,11 @@ fn pg_get_partkeydef(a: &[Value], c: &FnCtx) -> Result<Value> {
 fn pg_get_partition_constraintdef(a: &[Value], c: &FnCtx) -> Result<Value> {
     let cat = c.exec.catalog();
     let oid = oid_arg(&a[0]);
-    let (Some(t), Some(sql)) = (
-        cat.tables.get(&oid),
-        crate::catalog::partition::constraint_sql(&cat, oid),
-    ) else {
+    let Some(t) = cat.tables.get(&oid) else {
         return Ok(Value::Null);
     };
-    Ok(text(
-        stored_expr(c.exec, t, &sql, Stored::Plain, false).unwrap_or(sql),
-    ))
+    let d = crate::sql::ruleutils::partition_constraint(c.exec, &cat, t, false)?;
+    Ok(d.map_or(Value::Null, |d| text(def_shown(c.exec, Place::Check(t), &d, false))))
 }
 
 /// satisfies_hash_partition(parent, modulus, remainder, key values...)
@@ -4491,7 +4427,7 @@ fn currtid_for_view(
         bail!(FEATURE_NOT_SUPPORTED, "ctid isn't of type TID");
     }
     let cannot = || crate::error::internal("currtid cannot handle this view");
-    let stmts = crate::sql::parse::parse(&v.query)?;
+    let stmts = crate::sql::parse::parse(&v.query.sql)?;
     let Some(N::SelectStmt(sel)) = stmts
         .first()
         .and_then(|s| s.stmt.as_ref())
@@ -5394,18 +5330,6 @@ pub fn register(r: &mut Registry) {
         r.binop(op, AnyEnum, AnyEnum, Bool, f);
     }
     let _ = err!(INTERNAL_ERROR, "");
-}
-
-/// pg_get_indexdef prints function-call expressions without extra parentheses.
-fn looks_like_function(sql: &str) -> bool {
-    use pg_query::NodeEnum as N;
-    match crate::sql::binder::ast::parse_expr(sql) {
-        Ok(n) => matches!(
-            n.node,
-            Some(N::FuncCall(_) | N::CoalesceExpr(_) | N::MinMaxExpr(_) | N::SqlvalueFunction(_))
-        ),
-        Err(_) => false,
-    }
 }
 
 /// pg_collation_actual_version(oid): what the provider reports for the collation's locale.

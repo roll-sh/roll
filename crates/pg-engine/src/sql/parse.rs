@@ -234,12 +234,24 @@ fn with_param_junk<T>(sql: &str, standard: bool, r: Result<T>) -> Result<T> {
     .position(pos as u32))
 }
 
+/// `cached_parse`'s tag of SQL-standard bodies.
+const STORED_BODY: c_int = -5;
+
 /// A routine's body for binding: a `BEGIN ATOMIC` / `RETURN` body is text the engine stored
 /// (standard strings); any other is read under the current settings, its warnings left for
 /// `scs::take_warnings`.
 pub fn parse_body(f: &crate::catalog::Function) -> Result<Vec<RawStmt>> {
     if f.sql_body.is_some() {
+        f.uses.usable()?;
+    }
+    if f.sql_body.is_some() && f.uses.is_made() {
         parse(&f.body)
+    } else if f.sql_body.is_some() {
+        cached_parse(STORED_BODY, &f.body, || {
+            let mut stmts = parse(&f.body)?;
+            crate::stack::with_headroom(crate::stack::tree_headroom(f.body.len()), || crate::sql::binder::pin::pin(&mut stmts));
+            Ok(stmts)
+        })
     } else {
         parse_live(&f.body).map(|(_, s)| s)
     }

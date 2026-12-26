@@ -7,6 +7,7 @@ use super::Ddl;
 use super::rights::Done;
 use crate::catalog::CompositeType;
 use crate::error::{Error, Result, code};
+use crate::sql::binder::place::Place;
 use crate::sql::binder::ast::inner;
 use crate::sql::binder::resolve_type_name;
 use crate::types::{DataType, RowType, Value};
@@ -226,10 +227,10 @@ impl Ddl<'_, '_> {
                 .collect();
             domains.sort_by_key(|d| d.oid);
             for d in domains {
-                for (_, sql) in &d.checks {
+                for (_, c) in &d.checks {
                     // The stored (cooked) expression: its constants keep the types they got.
-                    let cooked = crate::sql::ruleutils::domain_check(self.ctx, &d.base, sql, false);
-                    let node = crate::sql::binder::ast::parse_expr(cooked.as_deref().unwrap_or(sql))?;
+                    let cooked = crate::sql::ruleutils::def_text(self.ctx, Place::Domain(&d.base), c, false)?;
+                    let node = crate::sql::binder::ast::parse_written_expr(&cooked)?;
                     self.binder()
                         .bind_domain_check(&node, &new_base)
                         .map_err(|e| e.without_position())?;
@@ -284,7 +285,7 @@ impl Ddl<'_, '_> {
                 self.typed_cascade = false;
                 r?;
                 self.flush_type_rebuilds(Some(&mut nt))?;
-                self.flush_stat_rebuilds();
+                self.flush_stat_rebuilds(None)?;
                 self.cat.put_table(nt.into_table());
             }
             // Then the typed tables' new TOAST tables and rewrites (ATRewriteTables).
@@ -366,10 +367,7 @@ impl Ddl<'_, '_> {
         let mut domain_deps: Vec<(u32, String)> = Vec::new();
         for d in &domains {
             for (name, sql) in &d.checks {
-                let Ok(node) = crate::sql::binder::ast::parse_expr(sql) else {
-                    continue;
-                };
-                let Ok(e) = self.binder().bind_domain_check(&node, &d.base) else {
+                let Ok(e) = self.binder().bind_def_at(Place::Domain(&d.base), sql) else {
                     continue;
                 };
                 let mut uses = false;
@@ -583,7 +581,7 @@ impl Ddl<'_, '_> {
                     if key.ty().contains_row(oid)
                         && ix_col.as_ref().is_none_or(|x| b.index.oid < x.0)
                     {
-                        let name = crate::sql::binder::ast::parse_expr(e)
+                        let name = e.look_expr()
                             .ok()
                             .and_then(|n| crate::sql::binder::figure_index_colname(&n))
                             .unwrap_or_else(|| "expr".into());

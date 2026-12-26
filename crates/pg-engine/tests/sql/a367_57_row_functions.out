@@ -1,0 +1,536 @@
+> create type en as enum ('a', 'b', 'c')
+-- CREATE TYPE
+
+> create type ct as (a int, e en, t text)
+-- CREATE TYPE
+
+> create table t(id int, c ct)
+-- CREATE TABLE
+
+> insert into t values (1, row(1, 'a', 'x'))
+-- INSERT 0 1
+
+> create function h() returns setof ct language sql as $$ select 1, 'a'::en, 'z' $$
+-- CREATE FUNCTION
+
+> create view v2 as select (c).* from t
+-- CREATE VIEW
+
+> create view v3 as select x.* from (select (c).* from t) x
+-- CREATE VIEW
+
+> create view v6 as select * from h()
+-- CREATE VIEW
+
+> create view v7 as select h.a, h.t from h()
+-- CREATE VIEW
+
+> create view v8 as select h from h()
+-- CREATE VIEW
+
+> create view v9 as select (h()).*
+-- CREATE VIEW
+
+> create view v10 as select id, (h()).* from t
+-- CREATE VIEW
+
+> create view v11 as select x.* from t, h() x
+-- CREATE VIEW
+
+> create view v12 as select x.b from h() x(b)
+-- CREATE VIEW
+
+> create view v13 as select (c).*, (t.c).e as ee from t
+-- CREATE VIEW
+
+> create view v14 as select (row(1,'b','q')::ct).*
+-- CREATE VIEW
+
+> select pg_get_viewdef('v2')
+pg_get_viewdef:text
+ SELECT (c).a AS a,
+    (c).e AS e,
+    (c).t AS t
+   FROM t;
+-- SELECT 1
+
+> select pg_get_viewdef('v3')
+pg_get_viewdef:text
+ SELECT a,
+    e,
+    t
+   FROM ( SELECT (t.c).a AS a,
+            (t.c).e AS e,
+            (t.c).t AS t
+           FROM t) x;
+-- SELECT 1
+
+> select pg_get_viewdef('v6')
+pg_get_viewdef:text
+ SELECT a,
+    e,
+    t
+   FROM h() h(a, e, t);
+-- SELECT 1
+
+> select pg_get_viewdef('v7')
+pg_get_viewdef:text
+ SELECT a,
+    t
+   FROM h() h(a, e, t);
+-- SELECT 1
+
+> select pg_get_viewdef('v8')
+pg_get_viewdef:text
+ SELECT h.*::ct AS h
+   FROM h() h(a, e, t);
+-- SELECT 1
+
+> select pg_get_viewdef('v9')
+pg_get_viewdef:text
+ SELECT (h()).a AS a,
+    (h()).e AS e,
+    (h()).t AS t;
+-- SELECT 1
+
+> select pg_get_viewdef('v10')
+pg_get_viewdef:text
+ SELECT id,
+    (h()).a AS a,
+    (h()).e AS e,
+    (h()).t AS t
+   FROM t;
+-- SELECT 1
+
+> select pg_get_viewdef('v11')
+pg_get_viewdef:text
+ SELECT x.a,
+    x.e,
+    x.t
+   FROM t,
+    h() x(a, e, t);
+-- SELECT 1
+
+> select pg_get_viewdef('v12')
+pg_get_viewdef:text
+ SELECT b
+   FROM h() x(b, e, t);
+-- SELECT 1
+
+> select pg_get_viewdef('v13')
+pg_get_viewdef:text
+ SELECT (c).a AS a,
+    (c).e AS e,
+    (c).t AS t,
+    (c).e AS ee
+   FROM t;
+-- SELECT 1
+
+> select pg_get_viewdef('v14')
+pg_get_viewdef:text
+ SELECT (ROW(1, 'b'::en, 'q'::text)::ct).a AS a,
+    (ROW(1, 'b'::en, 'q'::text)::ct).e AS e,
+    (ROW(1, 'b'::en, 'q'::text)::ct).t AS t;
+-- SELECT 1
+
+> select * from v2
+a:int4 | e:user | t:text
+1 | a | x
+-- SELECT 1
+
+> select * from v3
+a:int4 | e:user | t:text
+1 | a | x
+-- SELECT 1
+
+> select * from v13
+a:int4 | e:user | t:text | ee:user
+1 | a | x | a
+-- SELECT 1
+
+> select * from v9
+a:int4 | e:user | t:text
+1 | a | z
+-- SELECT 1
+
+> select * from v10
+id:int4 | a:int4 | e:user | t:text
+1 | 1 | a | z
+-- SELECT 1
+
+> select * from v14
+a:int4 | e:user | t:text
+1 | b | q
+-- SELECT 1
+
+> create schema two
+-- CREATE SCHEMA
+
+> set search_path = two
+-- SET
+
+> create type en as enum ('a', 'b', 'c')
+-- CREATE TYPE
+
+> create type ct as (a int, e en, t text)
+-- CREATE TYPE
+
+> create function h() returns setof ct language sql as $$ select (1, 'a', 'z')::ct $$
+-- CREATE FUNCTION
+
+> create function one() returns ct language sql as $$ select (2, 'b', 'y')::ct $$
+-- CREATE FUNCTION
+
+> create function pl() returns setof ct language plpgsql as $$ declare r ct; begin r.e = 'c'; return next r; end $$
+-- CREATE FUNCTION
+
+> create view a1 as select * from h() x(k)
+-- CREATE VIEW
+
+> create view a2 as select * from one()
+-- CREATE VIEW
+
+> create view a3 as select * from pl()
+-- CREATE VIEW
+
+> create view a4 as select * from rows from (h(), pl()) with ordinality
+ERROR 42701: column "a" specified more than once
+
+> create view a5 as select x from h() x
+-- CREATE VIEW
+
+> create view a6 as select * from h() join one() using (a)
+ERROR 42701: column "e" specified more than once
+
+> create view a7 as select * from pl() natural join one()
+-- CREATE VIEW
+
+> create view a8 as select x.t from unnest(array[row(1,'a','q')::ct]) x
+-- CREATE VIEW
+
+> create view a9 as select * from unnest(array[row(1,'a','q')::ct]) x
+-- CREATE VIEW
+
+> create view b1 as select (x).* from (select h() as x offset 0) s
+-- CREATE VIEW
+
+> create view b2 as select (array[one()])[1].t
+-- CREATE VIEW
+
+> create view b3 as select * from json_populate_record(null::ct, '{"a": 5}')
+-- CREATE VIEW
+
+> create view w as select pg_get_viewdef(c.oid, true) as d, relname from pg_class c where relkind = 'v' and relname ~ '^[ab][0-9]' order by relname
+-- CREATE VIEW
+
+> alter type ct rename attribute t to txt
+-- ALTER TYPE
+
+> select * from w
+d:text | relname:name
+ SELECT (ARRAY[one()])[1].txt AS t; | b2
+ SELECT (x).a AS a,
+    (x).e AS e,
+    (x).txt AS t
+   FROM ( SELECT h() AS x
+         OFFSET 0) s; | b1
+ SELECT a,
+    e,
+    t
+   FROM json_populate_record(NULL::ct, '{"a": 5}'::json) json_populate_record(a, e, t); | b3
+ SELECT a,
+    e,
+    t
+   FROM one() one(a, e, t); | a2
+ SELECT a,
+    e,
+    t
+   FROM pl() pl(a, e, t); | a3
+ SELECT a,
+    e,
+    t
+   FROM unnest(ARRAY[ROW(1, 'a'::en, 'q'::text)::ct]) x(a, e, t); | a9
+ SELECT k,
+    e,
+    t
+   FROM h() x(k, e, t); | a1
+ SELECT pl.a,
+    pl.e,
+    pl.t
+   FROM pl() pl(a, e, t)
+     JOIN one() one(a, e, t) USING (a, e, t); | a7
+ SELECT t
+   FROM unnest(ARRAY[ROW(1, 'a'::en, 'q'::text)::ct]) x(a, e, t); | a8
+ SELECT x.*::ct AS x
+   FROM h() x(a, e, t); | a5
+-- SELECT 10
+
+> select * from a1
+k:int4 | e:user | t:text
+1 | a | z
+-- SELECT 1
+
+> select * from a2
+a:int4 | e:user | t:text
+2 | b | y
+-- SELECT 1
+
+> select * from a3
+a:int4 | e:user | t:text
+NULL | c | NULL
+-- SELECT 1
+
+> select * from a4
+ERROR 42P01: relation "a4" does not exist (at 15)
+
+> select * from a5
+x:user
+(1,a,z)
+-- SELECT 1
+
+> select * from a6
+ERROR 42P01: relation "a6" does not exist (at 15)
+
+> select * from a7
+a:int4 | e:user | t:text
+-- SELECT 0
+
+> select * from a8
+t:text
+q
+-- SELECT 1
+
+> select * from a9
+a:int4 | e:user | t:text
+1 | a | q
+-- SELECT 1
+
+> select * from b1
+a:int4 | e:user | t:text
+1 | a | z
+-- SELECT 1
+
+> select * from b2
+t:text
+y
+-- SELECT 1
+
+> select * from b3
+a:int4 | e:user | t:text
+5 | NULL | NULL
+-- SELECT 1
+
+> alter type ct add attribute z int
+-- ALTER TYPE
+
+> select * from w
+d:text | relname:name
+ SELECT (ARRAY[one()])[1].txt AS t; | b2
+ SELECT (x).a AS a,
+    (x).e AS e,
+    (x).txt AS t
+   FROM ( SELECT h() AS x
+         OFFSET 0) s; | b1
+ SELECT a,
+    e,
+    t
+   FROM json_populate_record(NULL::ct, '{"a": 5}'::json) json_populate_record(a, e, t); | b3
+ SELECT a,
+    e,
+    t
+   FROM one() one(a, e, t); | a2
+ SELECT a,
+    e,
+    t
+   FROM pl() pl(a, e, t); | a3
+ SELECT a,
+    e,
+    t
+   FROM unnest(ARRAY[ROW(1, 'a'::en, 'q'::text, NULL)::ct]) x(a, e, t); | a9
+ SELECT k,
+    e,
+    t
+   FROM h() x(k, e, t); | a1
+ SELECT pl.a,
+    pl.e,
+    pl.t
+   FROM pl() pl(a, e, t)
+     JOIN one() one(a, e, t) USING (a, e, t); | a7
+ SELECT t
+   FROM unnest(ARRAY[ROW(1, 'a'::en, 'q'::text, NULL)::ct]) x(a, e, t); | a8
+ SELECT x.*::ct AS x
+   FROM h() x(a, e, t); | a5
+-- SELECT 10
+
+> select * from a1
+ERROR 42846: cannot cast type record to ct
+DETAIL: Input has too few columns.
+QUERY:  select (1, 'a', 'z')::ct  (at 22)
+CONTEXT: SQL function "h" statement 1
+
+> select * from a2
+ERROR 42846: cannot cast type record to ct
+DETAIL: Input has too few columns.
+QUERY:  select (2, 'b', 'y')::ct  (at 22)
+CONTEXT: SQL function "one" during inlining
+
+> select * from a3
+a:int4 | e:user | t:text
+NULL | c | NULL
+-- SELECT 1
+
+> select * from a4
+ERROR 42P01: relation "a4" does not exist (at 15)
+
+> select * from a5
+ERROR 42846: cannot cast type record to ct
+DETAIL: Input has too few columns.
+QUERY:  select (1, 'a', 'z')::ct  (at 22)
+CONTEXT: SQL function "h" statement 1
+
+> select * from a6
+ERROR 42P01: relation "a6" does not exist (at 15)
+
+> select * from a7
+ERROR 42846: cannot cast type record to ct
+DETAIL: Input has too few columns.
+QUERY:  select (2, 'b', 'y')::ct  (at 22)
+CONTEXT: SQL function "one" during inlining
+
+> select * from a8
+t:text
+q
+-- SELECT 1
+
+> select * from a9
+a:int4 | e:user | t:text
+1 | a | q
+-- SELECT 1
+
+> select * from b1
+ERROR 42846: cannot cast type record to ct
+DETAIL: Input has too few columns.
+QUERY:  select (1, 'a', 'z')::ct  (at 22)
+CONTEXT: SQL function "h" statement 1
+
+> select * from b2
+ERROR 42846: cannot cast type record to ct
+DETAIL: Input has too few columns.
+QUERY:  select (2, 'b', 'y')::ct  (at 22)
+CONTEXT: SQL function "one" during inlining
+
+> select * from b3
+a:int4 | e:user | t:text
+5 | NULL | NULL
+-- SELECT 1
+
+> drop function h() cascade
+NOTICE 00000: drop cascades to 3 other objects
+DETAIL: drop cascades to view a1
+DETAIL: drop cascades to view a5
+DETAIL: drop cascades to view b1
+-- DROP FUNCTION
+
+> drop function one() cascade
+NOTICE 00000: drop cascades to 3 other objects
+DETAIL: drop cascades to view a2
+DETAIL: drop cascades to view a7
+DETAIL: drop cascades to view b2
+-- DROP FUNCTION
+
+> alter type ct drop attribute e
+ERROR 2BP01: cannot drop column e of composite type ct because other objects depend on it
+DETAIL: view a3 depends on column e of composite type ct
+DETAIL: view a9 depends on column e of composite type ct
+DETAIL: view b3 depends on column e of composite type ct
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> alter type ct drop attribute e cascade
+NOTICE 00000: drop cascades to 3 other objects
+DETAIL: drop cascades to view a3
+DETAIL: drop cascades to view a9
+DETAIL: drop cascades to view b3
+-- ALTER TYPE
+
+> select * from w
+d:text | relname:name
+ SELECT t
+   FROM unnest(ARRAY[ROW(1, 'q'::text, NULL)::ct]) x(a, t); | a8
+-- SELECT 1
+
+> select * from a3
+ERROR 42P01: relation "a3" does not exist (at 15)
+
+> select * from a8
+t:text
+q
+-- SELECT 1
+
+> select * from a9
+ERROR 42P01: relation "a9" does not exist (at 15)
+
+> select * from b3
+ERROR 42P01: relation "b3" does not exist (at 15)
+
+> create schema three
+-- CREATE SCHEMA
+
+> set search_path = three
+-- SET
+
+> create type ct as (a int, t text)
+-- CREATE TYPE
+
+> create function one() returns ct language sql as $$ select (2, 'y')::ct $$
+-- CREATE FUNCTION
+
+> create table t(c ct)
+-- CREATE TABLE
+
+> create view b2 as select (array[one()])[1].t
+-- CREATE VIEW
+
+> create view b3 as select array[one()] is null as x
+-- CREATE VIEW
+
+> create view b4 as select (one()).t
+-- CREATE VIEW
+
+> create view b5 as select row(one()) is null as x
+-- CREATE VIEW
+
+> create view b6 as select (select one()) is null as x
+-- CREATE VIEW
+
+> create view b7 as select coalesce(one(), null) as x
+-- CREATE VIEW
+
+> create view b8 as select x.k from (select one() as k offset 0) x
+-- CREATE VIEW
+
+> create view b9 as select (array[one(), one()]) as x
+-- CREATE VIEW
+
+> select pg_describe_object(classid, objid, objsubid) o, pg_describe_object(refclassid, refobjid, refobjsubid) r, deptype t from pg_depend where refobjid > 16384 and pg_describe_object(classid, objid, objsubid) ~ ' b[0-9]$' and classid = 'pg_rewrite'::regclass order by 1, 2, 3
+o:text | r:text | t:char
+rule _RETURN on view b2 | column t of composite type ct | n
+rule _RETURN on view b2 | function one() | n
+rule _RETURN on view b2 | view b2 | i
+rule _RETURN on view b3 | function one() | n
+rule _RETURN on view b3 | view b3 | i
+rule _RETURN on view b4 | column t of composite type ct | n
+rule _RETURN on view b4 | function one() | n
+rule _RETURN on view b4 | view b4 | i
+rule _RETURN on view b5 | function one() | n
+rule _RETURN on view b5 | view b5 | i
+rule _RETURN on view b6 | function one() | n
+rule _RETURN on view b6 | view b6 | i
+rule _RETURN on view b7 | function one() | n
+rule _RETURN on view b7 | type ct | n
+rule _RETURN on view b7 | view b7 | i
+rule _RETURN on view b8 | function one() | n
+rule _RETURN on view b8 | view b8 | i
+rule _RETURN on view b9 | function one() | n
+rule _RETURN on view b9 | view b9 | i
+-- SELECT 19
+

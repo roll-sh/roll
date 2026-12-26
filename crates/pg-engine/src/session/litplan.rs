@@ -1351,7 +1351,9 @@ impl<'a> Joined<'a> {
                 self.item(j.rarg.as_deref()?, on)?;
                 for c in &j.using_clause {
                     let Some(NodeEnum::String(c)) = &c.node else { return None };
-                    self.using.push(&c.sval);
+                    if c.sval != crate::sql::binder::ast::IMPLICIT_USING {
+                        self.using.push(&c.sval);
+                    }
                 }
                 on.extend(j.quals.as_deref());
                 Some(())
@@ -1520,7 +1522,7 @@ fn value_free_column(cat: &Cat, table: &Table, col: usize) -> bool {
     let name = &table.columns[col].name;
     let implied = |ix: &Arc<crate::catalog::Index>| {
         ix.predicate.as_ref().is_some_and(|p| {
-            let p = p.trim_matches(['(', ')', ' ']);
+            let p = p.sql.trim_matches(['(', ')', ' ']);
             // (A name with a quote is written with two.)
             (p.contains(name.as_str()) || name.contains('"')) && p.strip_suffix(" IS NOT NULL") != Some(name)
         })
@@ -1537,7 +1539,7 @@ fn value_free_column(cat: &Cat, table: &Table, col: usize) -> bool {
     let common = |ix: &Arc<crate::catalog::Index>| {
         ix.columns.iter().enumerate().any(|(i, c)| match &c.key {
             crate::catalog::IndexKey::Expr(e) => {
-                (e.contains(name.as_str()) || name.contains('"'))
+                (e.sql.contains(name.as_str()) || name.contains('"'))
                     && crate::sql::costs::col_stats(cat, ix.oid, i).is_some_and(|s| s.slots.iter().any(|sl| sl.kind == 1))
             }
             _ => false,

@@ -1352,6 +1352,14 @@ impl Session {
         self.with_ctx_path(params, None, f)
     }
 
+    /// Run `f` as a statement in a transaction of its own (a walsender's row filters).
+    pub(crate) fn own_step<T>(&mut self, f: impl FnOnce(&ExecCtx) -> Result<T>) -> Result<T> {
+        self.ensure_txn();
+        let r = crate::stack::grow(|| self.with_ctx(&[], |ctx| ctx.statement(|| f(ctx))));
+        let end = self.finish_txn(r.is_ok());
+        r.and_then(|v| end.map(|_| v))
+    }
+
     /// One change of a logical replication apply worker in its open transaction
     /// (begin_replication_step .. end_replication_step): `f` runs as a statement of its own,
     /// with its snapshot and command id, and no SQL text, plan or command tag. An error fails

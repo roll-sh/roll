@@ -1353,6 +1353,9 @@ impl fmt::Debug for Expr {
             Expr::ArrayOp { left, right, op, all } => write!(f, "({left:?}) {} {}({right:?})", Fun(op), if *all { "ALL" } else { "ANY" }),
             Expr::Subquery(s) => match &s.call {
                 Some(c) => write!(f, "CALL {}({:?}):{}", Fun(&c.def), s.params, Ty(&s.ty)),
+                None if crate::sql::binder::decisions::checking() => {
+                    write!(f, "SUBQUERY#{} {:?} {:?} {:?} {:?} {:?}", s.id, s.kind, s.params, s.left, s.ops.iter().map(|o| Fun(o).to_string()).collect::<Vec<_>>(), s.plan)
+                }
                 None => write!(f, "SUBQUERY#{}", s.id),
             },
             Expr::Array(a, t) => write!(f, "ARRAY:{}{a:?}", Ty(t)),
@@ -2358,30 +2361,6 @@ pub fn cast_immutable(from: &DataType, to: &DataType) -> bool {
     }
 }
 
-/// The named composite types `ROW(...)` expressions in `e` build, with their column types
-/// as they are now (see `Constraint::row_types`).
-pub fn named_row_types(e: &Expr) -> Vec<(u32, Vec<DataType>)> {
-    let mut out: Vec<(u32, Vec<DataType>)> = Vec::new();
-    e.walk(&mut |x| {
-        if let Some(r) = x.named_row()
-            && !out.iter().any(|(o, _)| *o == r.oid)
-        {
-            out.push((r.oid, r.fields.iter().map(|(_, t)| t.clone()).collect()));
-        }
-    });
-    out
-}
-
-/// A stored check expression whose `ROW(...)` no longer fits its composite type (see
-/// `check_row_types`): one failing as Postgres's does when it is first evaluated
-/// (ExecRelCheck initializes the expression then, so a command checking no row is fine).
-pub fn with_row_type_check(e: Expr, recorded: &[(u32, Vec<DataType>)]) -> Expr {
-    match check_row_types(&e, recorded) {
-        Ok(()) => e,
-        Err(err) => raising(err, DataType::Bool),
-    }
-}
-
 /// Whether `e` is a `raising` expression.
 pub fn is_raising(e: &Expr) -> bool {
     matches!(e, Expr::Call(f, _, _) if f.oid == 0 && f.name == "raise_error")
@@ -2501,37 +2480,6 @@ pub fn raising(err: Error, ty: DataType) -> Expr {
         text(err.detail),
     ];
     Expr::Call(Arc::new(def), args, ty)
-}
-
-/// ExecInitExprRec's check of a RowExpr: its arguments (of the column types `recorded`
-/// when the expression was stored) must still have the composite's column types.
-pub fn check_row_types(e: &Expr, recorded: &[(u32, Vec<DataType>)]) -> crate::error::Result<()> {
-    let mut bad = None;
-    e.walk(&mut |x| {
-        let Some(r) = x.named_row() else {
-            return;
-        };
-        // (A column added or dropped since: the columns no longer line up, left alone.)
-        let Some((_, was)) = recorded
-            .iter()
-            .find(|(o, f)| *o == r.oid && f.len() == r.fields.len())
-        else {
-            return;
-        };
-        for (old, (_, now)) in was.iter().zip(&r.fields) {
-            if bad.is_none() && old.oid() != 0 && now.oid() != 0 && old.oid() != now.oid() {
-                bad = Some(format!(
-                    "ROW() column has type {} instead of type {}",
-                    old.without_typmod().display(),
-                    now.without_typmod().display()
-                ));
-            }
-        }
-    });
-    match bad {
-        Some(m) => Err(crate::error::Error::new(crate::error::code::DATATYPE_MISMATCH, m)),
-        None => Ok(()),
-    }
 }
 
 #[cfg(test)]

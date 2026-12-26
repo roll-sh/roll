@@ -133,7 +133,10 @@ fn publication_tables(a: &[Value], c: &FnCtx) -> Result<SrfIter> {
         let mut attrs = pr.and_then(|r| r.cols.clone()).map(int2vector);
         let qual = pr
             .and_then(|r| r.qual.clone())
-            .map_or(Value::Null, |q| Value::Text(Arc::from(q)));
+            .map_or(Value::Null, |q| {
+                let place = crate::sql::binder::place::Place::Predicate(t);
+                Value::Text(Arc::from(crate::sql::ruleutils::def_shown(c.exec, place, &q, false)))
+            });
         if attrs.is_none() {
             let cols: Vec<i16> = t
                 .columns

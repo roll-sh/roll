@@ -1,7 +1,7 @@
 //! Catalog format 2 (round 19, agent 76): comments are a record per object instead of a list
 //! in the catalog header. A database stored in format 1 is rewritten when it is first opened,
-//! its comments unchanged and in pg_description's order; `Engine::downgrade_catalogs`
-//! (`roll-engine --downgrade-catalog`) stores it as format 1 again; and a DDL commit writes
+//! its comments unchanged and in pg_description's order; `Engine::downgrade_catalogs_for_test`
+//! stores it as format 1 again; and a DDL commit writes
 //! the comments of the objects it changed, not every comment.
 //!
 //! Catalog format 3 (round 21, agent 92): a record leaves out the fields at their default
@@ -88,7 +88,7 @@ fn comments_upgrade_from_header_and_downgrade() {
     assert_eq!(expected[4], ["[Int8(0)]"]);
     let records = engine.catalog_records_for_test("postgres").unwrap();
     // Stored as format 1 had it: the comments in the header, none as records.
-    assert!(engine.downgrade_catalogs().unwrap().iter().any(|d| d == "postgres"));
+    assert!(engine.downgrade_catalogs_for_test().unwrap().iter().any(|d| d == "postgres"));
     let downgraded = engine.catalog_records_for_test("postgres").unwrap();
     assert!(downgraded < records, "{downgraded} records after the downgrade, {records} before");
     engine.shutdown();
@@ -154,7 +154,7 @@ fn table_record(engine: &Engine, name: &str) -> (String, usize) {
     (rec, bytes)
 }
 
-/// Format 3 records leave default values out; `downgrade_catalogs` stores every field (what
+/// Format 3 records leave default values out; `downgrade_catalogs_for_test` stores every field (what
 /// a format 2 or older build requires), and opening the database again stores it compactly
 /// once more, the catalog alike throughout.
 #[test]
@@ -172,7 +172,7 @@ fn records_leave_defaults_out_and_downgrade_whole() {
     let (rec, compact) = table_record(&engine, "wide");
     assert!(!rec.contains("\"dropped\"") && !rec.contains("\"identity\""), "{rec}");
     assert!(rec.contains("\"collation\":\"C\""), "{rec}");
-    assert!(engine.downgrade_catalogs().unwrap().iter().any(|d| d == "postgres"));
+    assert!(engine.downgrade_catalogs_for_test().unwrap().iter().any(|d| d == "postgres"));
     let (rec, whole) = table_record(&engine, "wide");
     assert!(rec.contains("\"dropped\":false") && rec.contains("\"islocal\":true"), "{rec}");
     assert!(whole > compact * 3 / 2, "{whole} bytes whole, {compact} compact");

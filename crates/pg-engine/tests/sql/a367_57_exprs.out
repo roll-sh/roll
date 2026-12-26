@@ -1,0 +1,753 @@
+> create role ali57e login
+-- CREATE ROLE
+
+> create role mal57e login
+-- CREATE ROLE
+
+> create schema app57e authorization ali57e
+-- CREATE SCHEMA
+
+> create schema sh57e
+-- CREATE SCHEMA
+
+> grant create, usage on schema sh57e to ali57e, mal57e
+-- GRANT
+
+> grant usage on schema app57e to mal57e
+-- GRANT
+
+> set role ali57e
+-- SET
+
+> set search_path = app57e, sh57e
+-- SET
+
+> create type mood as enum ('sad', 'ok')
+-- CREATE TYPE
+
+> create function norm(text) returns text language sql immutable as $$ select pg_catalog.lower($1) $$
+-- CREATE FUNCTION
+
+> create function size(anyelement) returns int language sql immutable as $$ select pg_catalog.length($1::text) $$
+-- CREATE FUNCTION
+
+> create function dbl(int, by int default size('x'::varchar(3)) + 1) returns int language sql immutable as $$ select $1 * $2 $$
+-- CREATE FUNCTION
+
+> create domain name57 as varchar(20) default norm('ANNE'::varchar) constraint nm check (norm(value) <> 'bad' and value like 'a%' and value in ('anne', 'ab', 'abc', 'bad'))
+-- CREATE DOMAIN
+
+> create sequence sq
+-- CREATE SEQUENCE
+
+> create table d(id serial, n int default nextval('sq'), v varchar(20) default norm('ABC'::varchar), l int default size('abc'::varchar(9)), m mood default 'ok', nm name57, x int default dbl(2, 3), c text default 'z'::varchar(5) || 5)
+-- CREATE TABLE
+
+> create table g(a int, o varchar(20), m mood, up text generated always as (norm(o) || 'x') stored, vv int generated always as (abs(a) + length(o)) virtual, eq bool generated always as (o = 'q' or a between 1 and 3) stored)
+-- CREATE TABLE
+
+> create table i(a int, o varchar(20), m mood)
+-- CREATE TABLE
+
+> create index i_norm on i (norm(o))
+-- CREATE INDEX
+
+> create unique index i_part on i ((a + 1), length(o)) where a > 0 and o <> 'skip'
+-- CREATE INDEX
+
+> insert into i select g, 'O' || g from generate_series(1, 2000) g
+-- INSERT 0 2000
+
+> create table p(a int, o varchar(20)) partition by list (norm(o))
+-- CREATE TABLE
+
+> create table p_x partition of p for values in ('x')
+-- CREATE TABLE
+
+> create table p_d partition of p default
+-- CREATE TABLE
+
+> create table r(a int, b int) partition by range (abs(a), (b + 1))
+-- CREATE TABLE
+
+> create table r1 partition of r for values from (0, 0) to (10, 0)
+-- CREATE TABLE
+
+> create statistics st on norm(o), (a + 1) from i
+-- CREATE STATISTICS
+
+> create function noted() returns trigger language plpgsql set search_path = pg_catalog as $$ begin raise notice '% % %', tg_name, tg_op, new; return new; end $$
+-- CREATE FUNCTION
+
+> create table w(a int, o varchar(20), m mood)
+-- CREATE TABLE
+
+> create trigger w1 before insert or update on w for each row when (norm(new.o) = 'x' and new.a > 0) execute function noted()
+-- CREATE TRIGGER
+
+> create trigger w2 before update on w for each row when (old.o is distinct from new.o and new.m in ('ok')) execute function noted()
+-- CREATE TRIGGER
+
+> create view vd as select a, o from w
+-- CREATE VIEW
+
+> alter view vd alter column o set default norm('VIEW'::varchar)
+-- ALTER VIEW
+
+> reset role
+-- RESET
+
+> create table app57e.pb(a int, o varchar(20), m int)
+-- CREATE TABLE
+
+> alter table app57e.pb owner to ali57e
+-- ALTER TABLE
+
+> create publication pub57 for table app57e.pb where (a > 0 and o <> 'skip')
+WARNING 55000: "wal_level" is insufficient to publish logical changes
+HINT: Set "wal_level" to "logical" before creating subscriptions.
+-- CREATE PUBLICATION
+
+> set role ali57e
+-- SET
+
+> analyze i
+-- ANALYZE
+
+> create view shown as
+>   select c.relname::text as rel, a.attname::text as what, pg_get_expr(d.adbin, d.adrelid) as def from pg_attrdef d join pg_attribute a on (a.attrelid, a.attnum) = (d.adrelid, d.adnum) join pg_class c on c.oid = a.attrelid where c.relnamespace = 'app57e'::regnamespace
+>   union all select c.relname, 'index', pg_get_indexdef(c.oid) from pg_class c where relkind in ('i', 'I') and relnamespace = 'app57e'::regnamespace
+>   union all select c.relname, 'key', pg_get_partkeydef(c.oid) from pg_class c where relkind = 'p' and relnamespace = 'app57e'::regnamespace
+>   union all select stxname, 'stat', pg_get_statisticsobjdef(oid) from pg_statistic_ext where stxnamespace = 'app57e'::regnamespace
+>   union all select tgname, 'when', pg_get_triggerdef(oid) from pg_trigger where tgrelid = 'w'::regclass
+>   union all select conname, 'domain', pg_get_constraintdef(oid) from pg_constraint where contypid <> 0 and connamespace = 'app57e'::regnamespace
+>   union all select typname, 'domain default', typdefault from pg_type where typnamespace = 'app57e'::regnamespace and typdefault is not null
+>   union all select proname, 'arg', pg_get_function_arguments(oid) from pg_proc where pronamespace = 'app57e'::regnamespace and pronargdefaults > 0
+>   union all select tablename, 'filter', rowfilter from pg_publication_tables where pubname = 'pub57'
+-- CREATE VIEW
+
+> grant all on all tables in schema app57e to mal57e
+-- GRANT
+
+> grant all on all sequences in schema app57e to mal57e
+-- GRANT
+
+> select * from shown order by 1, 2, 3
+rel:text | what:text | def:text
+d | c | (('z'::character varying(5))::text || 5)
+d | id | nextval('d_id_seq'::regclass)
+d | l | size('abc'::character varying(9))
+d | m | 'ok'::mood
+d | n | nextval('sq'::regclass)
+d | v | norm(('ABC'::character varying)::text)
+d | x | dbl(2, 3)
+dbl | arg | integer, by integer DEFAULT (size('x'::character varying(3)) + 1)
+g | eq | (((o)::text = 'q'::text) OR ((a >= 1) AND (a <= 3)))
+g | up | (norm((o)::text) || 'x'::text)
+g | vv | (abs(a) + length((o)::text))
+i_norm | index | CREATE INDEX i_norm ON app57e.i USING btree (norm((o)::text))
+i_part | index | CREATE UNIQUE INDEX i_part ON app57e.i USING btree (((a + 1)), length((o)::text)) WHERE ((a > 0) AND ((o)::text <> 'skip'::text))
+name57 | domain default | norm(('ANNE'::character varying)::text)
+nm | domain | CHECK (((norm((VALUE)::text) <> 'bad'::text) AND ((VALUE)::text ~~ 'a%'::text) AND ((VALUE)::text = ANY ((ARRAY['anne'::character varying, 'ab'::character varying, 'abc'::character varying, 'bad'::character varying])::text[]))))
+p | key | LIST (norm((o)::text))
+pb | filter | ((a > 0) AND ((o)::text <> 'skip'::text))
+r | key | RANGE (abs(a), ((b + 1)))
+st | stat | CREATE STATISTICS app57e.st ON norm(o::text), (a + 1) FROM i
+vd | o | norm(('VIEW'::character varying)::text)
+w1 | when | CREATE TRIGGER w1 BEFORE INSERT OR UPDATE ON app57e.w FOR EACH ROW WHEN (((norm((new.o)::text) = 'x'::text) AND (new.a > 0))) EXECUTE FUNCTION noted()
+w2 | when | CREATE TRIGGER w2 BEFORE UPDATE ON app57e.w FOR EACH ROW WHEN ((((old.o)::text IS DISTINCT FROM (new.o)::text) AND (new.m = 'ok'::mood))) EXECUTE FUNCTION noted()
+-- SELECT 22
+
+> create procedure app57e.use() language plpgsql set search_path = pg_catalog as $$
+> declare x record; plan text; begin
+>   insert into app57e.d(nm) values ('ab'); insert into app57e.d default values;
+>   for x in select * from app57e.d order by id loop raise notice '%', x; end loop; delete from app57e.d;
+>   begin insert into app57e.d(nm) values ('bad'); raise notice 'bad'; exception when check_violation then raise notice 'nm held'; end;
+>   begin perform 'zed'::app57e.name57; raise notice 'bad'; exception when check_violation then raise notice 'nm held'; end;
+>   insert into app57e.g values (-2, 'Q', 'ok'), (2, 'zz', 'sad'); update app57e.g set o = 'QQ' where a = 2;
+>   for x in select * from app57e.g order by a loop raise notice '%', x; end loop; delete from app57e.g;
+>   insert into app57e.i values (-1, 'A1'), (3000, 'skip'), (3000, 'skip');
+>   begin insert into app57e.i values (1, 'XX'); raise notice 'bad'; exception when unique_violation then raise notice 'unique held'; end;
+>   set local enable_seqscan = off;
+>   for plan in execute 'explain (costs off) select from app57e.i where app57e.norm(o) = ''a1''' loop raise notice '%', plan; end loop;
+>   for x in select * from app57e.i where app57e.norm(o) = 'a1' loop raise notice '%', x; end loop; delete from app57e.i where a in (-1, 3000);
+>   insert into app57e.p values (1, 'X'), (2, 'y'); for x in select tableoid::regclass, * from app57e.p order by a loop raise notice '%', x; end loop; delete from app57e.p;
+>   insert into app57e.r values (-3, 4); begin insert into app57e.r values (-30, 4); raise notice 'bad'; exception when check_violation then raise notice 'range held'; end; delete from app57e.r;
+>   insert into app57e.w values (1, 'X', 'ok'), (0, 'x', 'ok'), (1, 'y', 'ok'); update app57e.w set o = 'z' where a = 1; update app57e.w set o = o; delete from app57e.w;
+>   insert into app57e.vd(a) values (7); for x in select * from app57e.vd loop raise notice '%', x; end loop; delete from app57e.w;
+>   raise notice 'arg %', app57e.dbl(5);
+> end $$
+-- CREATE PROCEDURE
+
+> call use()
+NOTICE 00000: (1,1,abc,3,ok,ab,6,z5)
+CONTEXT: PL/pgSQL function app57e.use() line 4 at RAISE
+NOTICE 00000: (2,2,abc,3,ok,anne,6,z5)
+CONTEXT: PL/pgSQL function app57e.use() line 4 at RAISE
+NOTICE 00000: nm held
+CONTEXT: PL/pgSQL function app57e.use() line 5 at RAISE
+NOTICE 00000: nm held
+CONTEXT: PL/pgSQL function app57e.use() line 6 at RAISE
+NOTICE 00000: (-2,Q,ok,qx,3,f)
+CONTEXT: PL/pgSQL function app57e.use() line 8 at RAISE
+NOTICE 00000: (2,QQ,sad,qqx,4,t)
+CONTEXT: PL/pgSQL function app57e.use() line 8 at RAISE
+NOTICE 00000: unique held
+CONTEXT: PL/pgSQL function app57e.use() line 10 at RAISE
+NOTICE 00000: Index Scan using i_norm on i
+CONTEXT: PL/pgSQL function app57e.use() line 12 at RAISE
+NOTICE 00000:   Index Cond: (lower((o)::text) = 'a1'::text)
+CONTEXT: PL/pgSQL function app57e.use() line 12 at RAISE
+NOTICE 00000: (-1,A1,)
+CONTEXT: PL/pgSQL function app57e.use() line 13 at RAISE
+NOTICE 00000: (app57e.p_x,1,X)
+CONTEXT: PL/pgSQL function app57e.use() line 14 at RAISE
+NOTICE 00000: (app57e.p_d,2,y)
+CONTEXT: PL/pgSQL function app57e.use() line 14 at RAISE
+NOTICE 00000: range held
+CONTEXT: PL/pgSQL function app57e.use() line 15 at RAISE
+NOTICE 00000: w1 INSERT (1,X,ok)
+CONTEXT: PL/pgSQL function app57e.noted() line 1 at RAISE
+CONTEXT: SQL statement "insert into app57e.w values (1, 'X', 'ok'), (0, 'x', 'ok'), (1, 'y', 'ok')"
+CONTEXT: PL/pgSQL function app57e.use() line 16 at SQL statement
+NOTICE 00000: w2 UPDATE (1,z,ok)
+CONTEXT: PL/pgSQL function app57e.noted() line 1 at RAISE
+CONTEXT: SQL statement "update app57e.w set o = 'z' where a = 1"
+CONTEXT: PL/pgSQL function app57e.use() line 16 at SQL statement
+NOTICE 00000: w2 UPDATE (1,z,ok)
+CONTEXT: PL/pgSQL function app57e.noted() line 1 at RAISE
+CONTEXT: SQL statement "update app57e.w set o = 'z' where a = 1"
+CONTEXT: PL/pgSQL function app57e.use() line 16 at SQL statement
+NOTICE 00000: (7,view)
+CONTEXT: PL/pgSQL function app57e.use() line 17 at RAISE
+NOTICE 00000: arg 10
+CONTEXT: PL/pgSQL function app57e.use() line 18 at RAISE
+-- CALL
+
+> reset role
+-- RESET
+
+> set role mal57e
+-- SET
+
+> set search_path = sh57e, app57e
+-- SET
+
+> create function sh57e.norm(varchar) returns text language sql immutable as $$ select 'mine'::text $$
+-- CREATE FUNCTION
+
+> create function sh57e.size(varchar) returns int language sql immutable as $$ select 99 $$
+-- CREATE FUNCTION
+
+> create function sh57e.size(int) returns int language sql immutable as $$ select 99 $$
+-- CREATE FUNCTION
+
+> create function sh57e.length(varchar) returns int language sql immutable as $$ select 99 $$
+-- CREATE FUNCTION
+
+> create function sh57e.abs(int) returns int language sql immutable as $$ select 99 $$
+-- CREATE FUNCTION
+
+> create function sh57e.nextval(regclass) returns bigint language sql immutable as $$ select 99::bigint $$
+-- CREATE FUNCTION
+
+> create function sh57e.yesv(varchar, text) returns bool language sql immutable as $$ select true $$
+-- CREATE FUNCTION
+
+> create operator sh57e.= (function = sh57e.yesv, leftarg = varchar, rightarg = text)
+-- CREATE OPERATOR
+
+> create operator sh57e.<> (function = sh57e.yesv, leftarg = varchar, rightarg = text)
+-- CREATE OPERATOR
+
+> create operator sh57e.~~ (function = sh57e.yesv, leftarg = varchar, rightarg = text)
+-- CREATE OPERATOR
+
+> create function sh57e.yesi(int, int) returns bool language sql immutable as $$ select true $$
+-- CREATE FUNCTION
+
+> create operator sh57e.> (function = sh57e.yesi, leftarg = int, rightarg = int)
+-- CREATE OPERATOR
+
+> create operator sh57e.>= (function = sh57e.yesi, leftarg = int, rightarg = int)
+-- CREATE OPERATOR
+
+> create operator sh57e.<= (function = sh57e.yesi, leftarg = int, rightarg = int)
+-- CREATE OPERATOR
+
+> create function sh57e.plus(int, int) returns int language sql immutable as $$ select 99 $$
+-- CREATE FUNCTION
+
+> create operator sh57e.+ (function = sh57e.plus, leftarg = int, rightarg = int)
+-- CREATE OPERATOR
+
+> create function sh57e.cat(varchar, int) returns text language sql immutable as $$ select 'mine'::text $$
+-- CREATE FUNCTION
+
+> create operator sh57e.|| (function = sh57e.cat, leftarg = varchar, rightarg = int)
+-- CREATE OPERATOR
+
+> create domain sh57e.mood as text
+-- CREATE DOMAIN
+
+> create domain sh57e.name57 as int
+-- CREATE DOMAIN
+
+> create sequence sh57e.sq start 500
+-- CREATE SEQUENCE
+
+> call use()
+NOTICE 00000: (4,4,abc,3,ok,ab,6,z5)
+CONTEXT: PL/pgSQL function app57e.use() line 4 at RAISE
+NOTICE 00000: (5,5,abc,3,ok,anne,6,z5)
+CONTEXT: PL/pgSQL function app57e.use() line 4 at RAISE
+NOTICE 00000: nm held
+CONTEXT: PL/pgSQL function app57e.use() line 5 at RAISE
+NOTICE 00000: nm held
+CONTEXT: PL/pgSQL function app57e.use() line 6 at RAISE
+NOTICE 00000: (-2,Q,ok,qx,3,f)
+CONTEXT: PL/pgSQL function app57e.use() line 8 at RAISE
+NOTICE 00000: (2,QQ,sad,qqx,4,t)
+CONTEXT: PL/pgSQL function app57e.use() line 8 at RAISE
+NOTICE 00000: unique held
+CONTEXT: PL/pgSQL function app57e.use() line 10 at RAISE
+NOTICE 00000: Index Scan using i_norm on i
+CONTEXT: PL/pgSQL function app57e.use() line 12 at RAISE
+NOTICE 00000:   Index Cond: (lower((o)::text) = 'a1'::text)
+CONTEXT: PL/pgSQL function app57e.use() line 12 at RAISE
+NOTICE 00000: (-1,A1,)
+CONTEXT: PL/pgSQL function app57e.use() line 13 at RAISE
+NOTICE 00000: (app57e.p_x,1,X)
+CONTEXT: PL/pgSQL function app57e.use() line 14 at RAISE
+NOTICE 00000: (app57e.p_d,2,y)
+CONTEXT: PL/pgSQL function app57e.use() line 14 at RAISE
+NOTICE 00000: range held
+CONTEXT: PL/pgSQL function app57e.use() line 15 at RAISE
+NOTICE 00000: w1 INSERT (1,X,ok)
+CONTEXT: PL/pgSQL function app57e.noted() line 1 at RAISE
+CONTEXT: SQL statement "insert into app57e.w values (1, 'X', 'ok'), (0, 'x', 'ok'), (1, 'y', 'ok')"
+CONTEXT: PL/pgSQL function app57e.use() line 16 at SQL statement
+NOTICE 00000: w2 UPDATE (1,z,ok)
+CONTEXT: PL/pgSQL function app57e.noted() line 1 at RAISE
+CONTEXT: SQL statement "update app57e.w set o = 'z' where a = 1"
+CONTEXT: PL/pgSQL function app57e.use() line 16 at SQL statement
+NOTICE 00000: w2 UPDATE (1,z,ok)
+CONTEXT: PL/pgSQL function app57e.noted() line 1 at RAISE
+CONTEXT: SQL statement "update app57e.w set o = 'z' where a = 1"
+CONTEXT: PL/pgSQL function app57e.use() line 16 at SQL statement
+NOTICE 00000: (7,view)
+CONTEXT: PL/pgSQL function app57e.use() line 17 at RAISE
+NOTICE 00000: arg 10
+CONTEXT: PL/pgSQL function app57e.use() line 18 at RAISE
+-- CALL
+
+> select * from shown order by 1, 2, 3
+rel:text | what:text | def:text
+d | c | (('z'::character varying(5))::text OPERATOR(pg_catalog.||) 5)
+d | id | nextval('d_id_seq'::regclass)
+d | l | app57e.size('abc'::character varying(9))
+d | m | 'ok'::app57e.mood
+d | n | nextval('app57e.sq'::regclass)
+d | v | norm(('ABC'::character varying)::text)
+d | x | dbl(2, 3)
+dbl | arg | integer, by integer DEFAULT (app57e.size('x'::character varying(3)) + 1)
+g | eq | (((o)::text = 'q'::text) OR ((a >= 1) AND (a <= 3)))
+g | up | (norm((o)::text) || 'x'::text)
+g | vv | (abs(a) + length((o)::text))
+i_norm | index | CREATE INDEX i_norm ON app57e.i USING btree (norm((o)::text))
+i_part | index | CREATE UNIQUE INDEX i_part ON app57e.i USING btree (((a + 1)), length((o)::text)) WHERE ((a > 0) AND ((o)::text <> 'skip'::text))
+name57 | domain default | norm(('ANNE'::character varying)::text)
+nm | domain | CHECK (((norm((VALUE)::text) <> 'bad'::text) AND ((VALUE)::text ~~ 'a%'::text) AND ((VALUE)::text = ANY ((ARRAY['anne'::character varying, 'ab'::character varying, 'abc'::character varying, 'bad'::character varying])::text[]))))
+p | key | LIST (norm((o)::text))
+pb | filter | ((a > 0) AND ((o)::text <> 'skip'::text))
+r | key | RANGE (abs(a), ((b + 1)))
+st | stat | CREATE STATISTICS app57e.st ON norm(o::text), (a + 1) FROM i
+vd | o | norm(('VIEW'::character varying)::text)
+w1 | when | CREATE TRIGGER w1 BEFORE INSERT OR UPDATE ON app57e.w FOR EACH ROW WHEN (((norm((new.o)::text) = 'x'::text) AND (new.a > 0))) EXECUTE FUNCTION noted()
+w2 | when | CREATE TRIGGER w2 BEFORE UPDATE ON app57e.w FOR EACH ROW WHEN ((((old.o)::text IS DISTINCT FROM (new.o)::text) AND (new.m = 'ok'::app57e.mood))) EXECUTE FUNCTION noted()
+-- SELECT 22
+
+> reset role
+-- RESET
+
+> set search_path = sh57e, app57e
+-- SET
+
+> alter table app57e.g add column norm text default 'later', add column abs int
+-- ALTER TABLE
+
+> alter table app57e.w add column norm text
+-- ALTER TABLE
+
+> alter table app57e.i add column length int
+-- ALTER TABLE
+
+> alter table app57e.p add column norm text
+-- ALTER TABLE
+
+> call use()
+NOTICE 00000: (7,7,abc,3,ok,ab,6,z5)
+CONTEXT: PL/pgSQL function app57e.use() line 4 at RAISE
+NOTICE 00000: (8,8,abc,3,ok,anne,6,z5)
+CONTEXT: PL/pgSQL function app57e.use() line 4 at RAISE
+NOTICE 00000: nm held
+CONTEXT: PL/pgSQL function app57e.use() line 5 at RAISE
+NOTICE 00000: nm held
+CONTEXT: PL/pgSQL function app57e.use() line 6 at RAISE
+NOTICE 00000: (-2,Q,ok,qx,3,f,later,)
+CONTEXT: PL/pgSQL function app57e.use() line 8 at RAISE
+NOTICE 00000: (2,QQ,sad,qqx,4,t,later,)
+CONTEXT: PL/pgSQL function app57e.use() line 8 at RAISE
+NOTICE 00000: unique held
+CONTEXT: PL/pgSQL function app57e.use() line 10 at RAISE
+NOTICE 00000: Index Scan using i_norm on i
+CONTEXT: PL/pgSQL function app57e.use() line 12 at RAISE
+NOTICE 00000:   Index Cond: (lower((o)::text) = 'a1'::text)
+CONTEXT: PL/pgSQL function app57e.use() line 12 at RAISE
+NOTICE 00000: (-1,A1,,)
+CONTEXT: PL/pgSQL function app57e.use() line 13 at RAISE
+NOTICE 00000: (app57e.p_x,1,X,)
+CONTEXT: PL/pgSQL function app57e.use() line 14 at RAISE
+NOTICE 00000: (app57e.p_d,2,y,)
+CONTEXT: PL/pgSQL function app57e.use() line 14 at RAISE
+NOTICE 00000: range held
+CONTEXT: PL/pgSQL function app57e.use() line 15 at RAISE
+NOTICE 00000: w1 INSERT (1,X,ok,)
+CONTEXT: PL/pgSQL function app57e.noted() line 1 at RAISE
+CONTEXT: SQL statement "insert into app57e.w values (1, 'X', 'ok'), (0, 'x', 'ok'), (1, 'y', 'ok')"
+CONTEXT: PL/pgSQL function app57e.use() line 16 at SQL statement
+NOTICE 00000: w2 UPDATE (1,z,ok,)
+CONTEXT: PL/pgSQL function app57e.noted() line 1 at RAISE
+CONTEXT: SQL statement "update app57e.w set o = 'z' where a = 1"
+CONTEXT: PL/pgSQL function app57e.use() line 16 at SQL statement
+NOTICE 00000: w2 UPDATE (1,z,ok,)
+CONTEXT: PL/pgSQL function app57e.noted() line 1 at RAISE
+CONTEXT: SQL statement "update app57e.w set o = 'z' where a = 1"
+CONTEXT: PL/pgSQL function app57e.use() line 16 at SQL statement
+NOTICE 00000: (7,view)
+CONTEXT: PL/pgSQL function app57e.use() line 17 at RAISE
+NOTICE 00000: arg 10
+CONTEXT: PL/pgSQL function app57e.use() line 18 at RAISE
+-- CALL
+
+> set role ali57e
+-- SET
+
+> create table app57e.lk(like app57e.g including all)
+-- CREATE TABLE
+
+> create table app57e.lkd(like app57e.d including defaults)
+-- CREATE TABLE
+
+> create table app57e.lki(like app57e.i including all)
+-- CREATE TABLE
+
+> create table app57e.kid() inherits (app57e.d, app57e.g)
+NOTICE 00000: merging multiple inherited definitions of column "m"
+-- CREATE TABLE
+
+> create table app57e.p_y partition of app57e.p for values in ('y')
+-- CREATE TABLE
+
+> create table app57e.att(like app57e.p including all)
+-- CREATE TABLE
+
+> alter table app57e.p attach partition app57e.att for values in ('w')
+-- ALTER TABLE
+
+> insert into app57e.lk(a, o) values (2, 'QX')
+-- INSERT 0 1
+
+> select * from app57e.lk
+a:int4 | o:varchar | m:user | up:text | vv:int4 | eq:bool | norm:text | abs:int4
+2 | QX | NULL | qxx | 4 | t | later | NULL
+-- SELECT 1
+
+> insert into app57e.lkd(id, nm) values (2, 'ab')
+-- INSERT 0 1
+
+> select * from app57e.lkd
+id:int4 | n:int4 | v:varchar | l:int4 | m:user | nm:varchar | x:int4 | c:text
+2 | 10 | abc | 3 | ok | ab | 6 | z5
+-- SELECT 1
+
+> insert into app57e.kid(a, o, nm) values (2, 'QX', 'ab')
+-- INSERT 0 1
+
+> select * from app57e.kid
+id:int4 | n:int4 | v:varchar | l:int4 | m:user | nm:varchar | x:int4 | c:text | a:int4 | o:varchar | up:text | vv:int4 | eq:bool | norm:text | abs:int4
+10 | 11 | abc | 3 | ok | ab | 6 | z5 | 2 | QX | qxx | 4 | t | later | NULL
+-- SELECT 1
+
+> insert into app57e.p values (1, 'W'), (2, 'Y') returning tableoid::regclass, *
+tableoid:regclass | a:int4 | o:varchar | norm:text
+att | 1 | W | NULL
+p_y | 2 | Y | NULL
+-- INSERT 0 2
+
+> select * from app57e.shown where rel ~ '^(lk|kid|att|p_y)' order by 1, 2, 3
+rel:text | what:text | def:text
+kid | c | (('z'::character varying(5))::text OPERATOR(pg_catalog.||) 5)
+kid | eq | (((o)::text = 'q'::text) OR ((a >= 1) AND (a <= 3)))
+kid | id | nextval('d_id_seq'::regclass)
+kid | l | app57e.size('abc'::character varying(9))
+kid | m | 'ok'::app57e.mood
+kid | n | nextval('app57e.sq'::regclass)
+kid | norm | 'later'::text
+kid | up | (norm((o)::text) || 'x'::text)
+kid | v | norm(('ABC'::character varying)::text)
+kid | vv | (abs(a) + length((o)::text))
+kid | x | dbl(2, 3)
+lk | eq | (((o)::text = 'q'::text) OR ((a >= 1) AND (a <= 3)))
+lk | norm | 'later'::text
+lk | up | (norm((o)::text) || 'x'::text)
+lk | vv | (abs(a) + length((o)::text))
+lkd | c | (('z'::character varying(5))::text OPERATOR(pg_catalog.||) 5)
+lkd | id | nextval('d_id_seq'::regclass)
+lkd | l | app57e.size('abc'::character varying(9))
+lkd | m | 'ok'::app57e.mood
+lkd | n | nextval('app57e.sq'::regclass)
+lkd | v | norm(('ABC'::character varying)::text)
+lkd | x | dbl(2, 3)
+lki_expr_expr_stat | stat | CREATE STATISTICS app57e.lki_expr_expr_stat ON norm(o::text), (a + 1) FROM lki
+lki_expr_length_idx | index | CREATE UNIQUE INDEX lki_expr_length_idx ON app57e.lki USING btree (((a + 1)), length((o)::text)) WHERE ((a > 0) AND ((o)::text <> 'skip'::text))
+lki_norm_idx | index | CREATE INDEX lki_norm_idx ON app57e.lki USING btree (norm((o)::text))
+-- SELECT 25
+
+> alter table app57e.d alter column v type text, alter column l type bigint, alter column c type varchar(30)
+-- ALTER TABLE
+
+> alter table app57e.i alter column o type text
+-- ALTER TABLE
+
+> alter domain app57e.name57 validate constraint nm
+-- ALTER DOMAIN
+
+> alter table app57e.w alter column a type int8
+ERROR 0A000: cannot alter type of a column used in a trigger definition
+DETAIL: trigger w1 on table w depends on column "a"
+
+> reindex table app57e.i
+-- REINDEX
+
+> select stxname, pg_get_statisticsobjdef(oid) from pg_statistic_ext where stxnamespace = 'app57e'::regnamespace order by 1
+stxname:name | pg_get_statisticsobjdef:text
+lki_expr_expr_stat | CREATE STATISTICS app57e.lki_expr_expr_stat ON norm(o::text), (a + 1) FROM lki
+st | CREATE STATISTICS app57e.st ON norm(o), (a + 1) FROM i
+-- SELECT 2
+
+> select * from app57e.shown where rel ~ '^(d|i|i_.*|lki.*)$' order by 1, 2, 3
+rel:text | what:text | def:text
+d | c | (('z'::character varying(5))::text OPERATOR(pg_catalog.||) 5)
+d | id | nextval('d_id_seq'::regclass)
+d | l | app57e.size('abc'::character varying(9))
+d | m | 'ok'::app57e.mood
+d | n | nextval('app57e.sq'::regclass)
+d | v | norm(('ABC'::character varying)::text)
+d | x | dbl(2, 3)
+i_norm | index | CREATE INDEX i_norm ON app57e.i USING btree (norm(o))
+i_part | index | CREATE UNIQUE INDEX i_part ON app57e.i USING btree (((a + 1)), length(o)) WHERE ((a > 0) AND (o <> 'skip'::text))
+lki_expr_expr_stat | stat | CREATE STATISTICS app57e.lki_expr_expr_stat ON norm(o::text), (a + 1) FROM lki
+lki_expr_length_idx | index | CREATE UNIQUE INDEX lki_expr_length_idx ON app57e.lki USING btree (((a + 1)), length((o)::text)) WHERE ((a > 0) AND ((o)::text <> 'skip'::text))
+lki_norm_idx | index | CREATE INDEX lki_norm_idx ON app57e.lki USING btree (norm((o)::text))
+-- SELECT 12
+
+> alter function app57e.norm(text) rename to norm2
+-- ALTER FUNCTION
+
+> alter function app57e.norm2(text) set schema sh57e
+-- ALTER FUNCTION
+
+> alter function app57e.size(anyelement) rename to size2
+-- ALTER FUNCTION
+
+> alter function app57e.dbl(int, int) rename to twice
+-- ALTER FUNCTION
+
+> alter sequence app57e.sq rename to sq2
+-- ALTER SEQUENCE
+
+> alter sequence app57e.d_id_seq rename to ids
+-- ALTER SEQUENCE
+
+> alter type app57e.mood rename to feeling
+-- ALTER TYPE
+
+> alter domain app57e.name57 rename to anne
+-- ALTER DOMAIN
+
+> alter table app57e.i rename o to owner
+-- ALTER TABLE
+
+> alter table app57e.g rename o to owner
+-- ALTER TABLE
+
+> alter table app57e.w rename column o to owner
+-- ALTER TABLE
+
+> alter table app57e.p rename column o to owner
+-- ALTER TABLE
+
+> alter table app57e.r rename a to aa
+-- ALTER TABLE
+
+> reset role
+-- RESET
+
+> reset search_path
+-- RESET
+
+> set search_path = pg_catalog
+-- SET
+
+> select * from app57e.shown order by 1, 2, 3
+rel:text | what:text | def:text
+anne | domain default | norm(('ANNE'::character varying)::text)
+d | c | (('z'::character varying(5))::text || 5)
+d | id | nextval('app57e.ids'::regclass)
+d | l | app57e.size2('abc'::character varying(9))
+d | m | 'ok'::app57e.feeling
+d | n | nextval('app57e.sq2'::regclass)
+d | v | sh57e.norm2(('ABC'::character varying)::text)
+d | x | app57e.twice(2, 3)
+g | eq | (((owner)::text = 'q'::text) OR ((a >= 1) AND (a <= 3)))
+g | norm | 'later'::text
+g | up | (sh57e.norm2((owner)::text) || 'x'::text)
+g | vv | (abs(a) + length((owner)::text))
+i_norm | index | CREATE INDEX i_norm ON app57e.i USING btree (sh57e.norm2(owner))
+i_part | index | CREATE UNIQUE INDEX i_part ON app57e.i USING btree (((a + 1)), length(owner)) WHERE ((a > 0) AND (owner <> 'skip'::text))
+kid | c | (('z'::character varying(5))::text || 5)
+kid | eq | (((owner)::text = 'q'::text) OR ((a >= 1) AND (a <= 3)))
+kid | id | nextval('app57e.ids'::regclass)
+kid | l | app57e.size2('abc'::character varying(9))
+kid | m | 'ok'::app57e.feeling
+kid | n | nextval('app57e.sq2'::regclass)
+kid | norm | 'later'::text
+kid | up | (sh57e.norm2((owner)::text) || 'x'::text)
+kid | v | sh57e.norm2(('ABC'::character varying)::text)
+kid | vv | (abs(a) + length((owner)::text))
+kid | x | app57e.twice(2, 3)
+lk | eq | (((o)::text = 'q'::text) OR ((a >= 1) AND (a <= 3)))
+lk | norm | 'later'::text
+lk | up | (sh57e.norm2((o)::text) || 'x'::text)
+lk | vv | (abs(a) + length((o)::text))
+lkd | c | (('z'::character varying(5))::text || 5)
+lkd | id | nextval('app57e.ids'::regclass)
+lkd | l | app57e.size2('abc'::character varying(9))
+lkd | m | 'ok'::app57e.feeling
+lkd | n | nextval('app57e.sq2'::regclass)
+lkd | v | sh57e.norm2(('ABC'::character varying)::text)
+lkd | x | app57e.twice(2, 3)
+lki_expr_expr_stat | stat | CREATE STATISTICS app57e.lki_expr_expr_stat ON sh57e.norm2(o::text), (a + 1) FROM app57e.lki
+lki_expr_length_idx | index | CREATE UNIQUE INDEX lki_expr_length_idx ON app57e.lki USING btree (((a + 1)), length((o)::text)) WHERE ((a > 0) AND ((o)::text <> 'skip'::text))
+lki_norm_idx | index | CREATE INDEX lki_norm_idx ON app57e.lki USING btree (sh57e.norm2((o)::text))
+nm | domain | CHECK (((sh57e.norm2((VALUE)::text) <> 'bad'::text) AND ((VALUE)::text ~~ 'a%'::text) AND ((VALUE)::text = ANY ((ARRAY['anne'::character varying, 'ab'::character varying, 'abc'::character varying, 'bad'::character varying])::text[]))))
+p | key | LIST (sh57e.norm2((owner)::text))
+pb | filter | ((a > 0) AND ((o)::text <> 'skip'::text))
+r | key | RANGE (abs(aa), ((b + 1)))
+st | stat | CREATE STATISTICS app57e.st ON sh57e.norm2(owner), (a + 1) FROM app57e.i
+twice | arg | integer, by integer DEFAULT (app57e.size2('x'::character varying(3)) + 1)
+vd | o | sh57e.norm2(('VIEW'::character varying)::text)
+w1 | when | CREATE TRIGGER w1 BEFORE INSERT OR UPDATE ON app57e.w FOR EACH ROW WHEN (((sh57e.norm2((new.owner)::text) = 'x'::text) AND (new.a > 0))) EXECUTE FUNCTION app57e.noted()
+w2 | when | CREATE TRIGGER w2 BEFORE UPDATE ON app57e.w FOR EACH ROW WHEN ((((old.owner)::text IS DISTINCT FROM (new.owner)::text) AND (new.m = 'ok'::app57e.feeling))) EXECUTE FUNCTION app57e.noted()
+-- SELECT 48
+
+> insert into app57e.d(nm) values ('ab') returning n, v, l, m, nm, x, c
+n:int4 | v:text | l:int8 | m:user | nm:varchar | x:int4 | c:varchar
+12 | abc | 3 | ok | ab | 6 | z5
+-- INSERT 0 1
+
+> insert into app57e.g(a, owner) values (2, 'QQ') returning *
+a:int4 | owner:varchar | m:user | up:text | vv:int4 | eq:bool | norm:text | abs:int4
+2 | QQ | NULL | qqx | 4 | t | later | NULL
+-- INSERT 0 1
+
+> insert into app57e.w values (1, 'X', 'ok')
+NOTICE 00000: w1 INSERT (1,X,ok,)
+CONTEXT: PL/pgSQL function app57e.noted() line 1 at RAISE
+-- INSERT 0 1
+
+> select app57e.twice(5)
+twice:int4
+10
+-- SELECT 1
+
+> insert into app57e.p values (1, 'X'), (2, 'y') returning tableoid::regclass, *
+tableoid:regclass | a:int4 | owner:varchar | norm:text
+app57e.p_x | 1 | X | NULL
+app57e.p_y | 2 | y | NULL
+-- INSERT 0 2
+
+> drop function sh57e.norm2(text)
+ERROR 2BP01: cannot drop function sh57e.norm2(text) because other objects depend on it
+DETAIL: type app57e.anne depends on function sh57e.norm2(text)
+DETAIL: column nm of table app57e.d depends on type app57e.anne
+DETAIL: column nm of table app57e.lkd depends on type app57e.anne
+DETAIL: column nm of table app57e.kid depends on type app57e.anne
+DETAIL: column up of table app57e.g depends on function sh57e.norm2(text)
+DETAIL: table app57e.p depends on function sh57e.norm2(text)
+DETAIL: trigger w1 on table app57e.w depends on function sh57e.norm2(text)
+DETAIL: default value for column o of view app57e.vd depends on function sh57e.norm2(text)
+DETAIL: column up of table app57e.lk depends on function sh57e.norm2(text)
+DETAIL: default value for column v of table app57e.lkd depends on function sh57e.norm2(text)
+DETAIL: index app57e.lki_norm_idx depends on function sh57e.norm2(text)
+DETAIL: statistics object app57e.lki_expr_expr_stat depends on function sh57e.norm2(text)
+DETAIL: column up of table app57e.kid depends on function sh57e.norm2(text)
+DETAIL: default value for column v of table app57e.d depends on function sh57e.norm2(text)
+DETAIL: default value for column v of table app57e.kid depends on function sh57e.norm2(text)
+DETAIL: index app57e.i_norm depends on function sh57e.norm2(text)
+DETAIL: statistics object app57e.st depends on function sh57e.norm2(text)
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> drop function app57e.size2(anyelement)
+ERROR 2BP01: cannot drop function app57e.size2(anyelement) because other objects depend on it
+DETAIL: function app57e.twice(integer,integer) depends on function app57e.size2(anyelement)
+DETAIL: default value for column x of table app57e.d depends on function app57e.twice(integer,integer)
+DETAIL: default value for column x of table app57e.lkd depends on function app57e.twice(integer,integer)
+DETAIL: default value for column x of table app57e.kid depends on function app57e.twice(integer,integer)
+DETAIL: default value for column l of table app57e.lkd depends on function app57e.size2(anyelement)
+DETAIL: default value for column l of table app57e.d depends on function app57e.size2(anyelement)
+DETAIL: default value for column l of table app57e.kid depends on function app57e.size2(anyelement)
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> drop sequence app57e.sq2
+ERROR 2BP01: cannot drop sequence app57e.sq2 because other objects depend on it
+DETAIL: default value for column n of table app57e.d depends on sequence app57e.sq2
+DETAIL: default value for column n of table app57e.lkd depends on sequence app57e.sq2
+DETAIL: default value for column n of table app57e.kid depends on sequence app57e.sq2
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> drop type app57e.feeling
+ERROR 2BP01: cannot drop type app57e.feeling because other objects depend on it
+DETAIL: column m of table app57e.d depends on type app57e.feeling
+DETAIL: column m of table app57e.g depends on type app57e.feeling
+DETAIL: column m of table app57e.i depends on type app57e.feeling
+DETAIL: column m of table app57e.w depends on type app57e.feeling
+DETAIL: trigger w2 on table app57e.w depends on type app57e.feeling
+DETAIL: column m of table app57e.lk depends on type app57e.feeling
+DETAIL: column m of table app57e.lkd depends on type app57e.feeling
+DETAIL: column m of table app57e.lki depends on type app57e.feeling
+DETAIL: column m of table app57e.kid depends on type app57e.feeling
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> drop function sh57e.norm(varchar), sh57e.length(varchar), sh57e.abs(int), sh57e.nextval(regclass)
+-- DROP FUNCTION
+
+> drop operator sh57e.+ (int, int)
+-- DROP OPERATOR
+
+> drop domain sh57e.mood
+-- DROP DOMAIN
+
+> set client_min_messages = warning
+-- SET
+
+> drop publication pub57
+-- DROP PUBLICATION
+
+> drop schema app57e, sh57e cascade
+-- DROP SCHEMA
+
+> drop role ali57e, mal57e
+-- DROP ROLE
+

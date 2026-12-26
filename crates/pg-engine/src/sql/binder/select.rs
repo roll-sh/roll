@@ -5,7 +5,6 @@ use super::ast::{self, inner, names, with_pos};
 use super::optimize::{self, width};
 use super::{Binder, Clause, CteDef, Scope, ScopeCol, ScopeRel, derived_rel, table_rel};
 use crate::catalog::Relation;
-use crate::catalog::system::SysTable;
 use crate::error::{Error, Result, code};
 use crate::sql::expr::Expr;
 use crate::sql::func::FuncDef;
@@ -826,7 +825,7 @@ impl Binder<'_, '_> {
                         return Err(with_pos(
                             Error::new(
                                 code::COLLATION_MISMATCH,
-                                format!("collation mismatch between implicit collations \"{a}\" and \"{b}\""),
+                                format!("collation mismatch between implicit collations \"{}\" and \"{}\"", crate::types::collation::label(&a), crate::types::collation::label(&b)),
                             )
                             .hint("You can choose the collation by applying the COLLATE clause to one or both expressions."),
                             -1,
@@ -837,7 +836,7 @@ impl Binder<'_, '_> {
                 (_, r) => lc.clone().merge(r)?,
             };
             let coll_name = |c: super::Coll| match c.implicit() {
-                super::Coll::Implicit(n) => n,
+                super::Coll::Implicit(n) => crate::types::collation::label(&n),
                 _ => "(null)".to_string(),
             };
             let (l, o) = (coll_name(lc), coll_name(overall));
@@ -1096,7 +1095,7 @@ impl Binder<'_, '_> {
             };
             let ty = to.ty();
             require_equality(&ty, -1)?;
-            let ne = crate::sql::func::resolve_binop("<>", &ty, &ty)
+            let ne = crate::sql::func::family_op("<>", &ty)
                 .map_err(|e| with_pos(e, cycle.location))?
                 .def;
             sc.cols
@@ -1116,12 +1115,12 @@ impl Binder<'_, '_> {
             // (rewriteSearchAndCycle: array_cat(path, ARRAY[ROW(...)]) and
             // int8inc(depth), function calls.)
             sc.append = Some(
-                crate::sql::func::resolve_function("array_cat", &[record_array.clone(), record_array.clone()])?.def,
+                crate::sql::func::construct_call("array_cat", &[record_array.clone(), record_array.clone()])?.def,
             );
             sc.eq = Some(
-                crate::sql::func::resolve_binop("=", &DataType::Record, &DataType::Record)?.def,
+                crate::sql::func::planner_op("=", &DataType::Record, &DataType::Record)?.def,
             );
-            sc.plus = Some(crate::sql::func::resolve_function("int8inc", &[DataType::Int8])?.def);
+            sc.plus = Some(crate::sql::func::construct_call("int8inc", &[DataType::Int8])?.def);
             sc.names = cols.iter().map(|c| c.name.clone()).collect();
         }
         sc.deferred = deferred;
@@ -1377,7 +1376,7 @@ impl Binder<'_, '_> {
                             Error::new(
                                 code::COLLATION_MISMATCH,
                                 format!(
-                                    "collation mismatch between implicit collations \"{a}\" and \"{b}\""
+                                    "collation mismatch between implicit collations \"{}\" and \"{}\"", crate::types::collation::label(&a), crate::types::collation::label(&b)
                                 ),
                             )
                             .hint("You can choose the collation by applying the COLLATE clause to one or both expressions."),
@@ -1550,7 +1549,7 @@ impl Binder<'_, '_> {
         Err(with_pos(
             Error::new(
                 code::COLLATION_MISMATCH,
-                format!("collation mismatch between implicit collations \"{a}\" and \"{b}\""),
+                format!("collation mismatch between implicit collations \"{}\" and \"{}\"", crate::types::collation::label(&a), crate::types::collation::label(&b)),
             )
             .hint("You can choose the collation by applying the COLLATE clause to one or both expressions."),
             at,
@@ -3364,33 +3363,10 @@ impl Binder<'_, '_> {
                 if self.opaque_record(&e) {
                     return Err(Error::new(code::WRONG_OBJECT_TYPE, "record type has not been registered"));
                 }
-                match e.ty() {
-                    DataType::Row(fields) => {
-                        for i in 0..fields.len() {
-                            self.note_field_select(&e, i);
-                        }
-                        for (i, (n, ty)) in fields.iter().enumerate() {
-                            let fe = match &e {
-                                Expr::Row(items, _) => items[i].clone(),
-                                _ => Expr::Field(Box::new(e.clone()), i, ty.clone()),
-                            };
-                            // (Of the domain the composite declares the field as.)
-                            let domain = self.declared_domain(&fe);
-                            out.push(Target {
-                                name: n.clone(),
-                                expr: fe,
-                                table: 0,
-                                attnum: 0,
-                                domain,
-                            });
-                        }
-                    }
-                    t => {
-                        return Err(Error::new(
-                            code::WRONG_OBJECT_TYPE,
-                            format!("type {} is not composite", t.display()),
-                        ));
-                    }
+                for (name, expr) in self.star_of(e)? {
+                    // (Of the domain the composite declares the field as.)
+                    let domain = self.declared_domain(&expr);
+                    out.push(Target { name, expr, table: 0, attnum: 0, domain });
                 }
                 continue;
             }
@@ -3424,22 +3400,6 @@ impl Binder<'_, '_> {
     /// One item of a VALUES list (transformExpressionList): `x.*` and `(expr).*` stand for
     /// their columns, a relation's or a composite value's (a PL/pgSQL row variable's).
     pub(crate) fn bind_values_item(&mut self, item: &Node) -> Result<Vec<Expr>> {
-        let row_fields = |e: Expr| -> Result<Vec<Expr>> {
-            match e.ty() {
-                DataType::Row(fields) => Ok(fields
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (_, ty))| match &e {
-                        Expr::Row(items, _) => items[i].clone(),
-                        _ => Expr::Field(Box::new(e.clone()), i, ty.clone()),
-                    })
-                    .collect()),
-                t => Err(Error::new(
-                    code::WRONG_OBJECT_TYPE,
-                    format!("type {} is not composite", t.display()),
-                )),
-            }
-        };
         match inner(item) {
             Some(NodeEnum::ColumnRef(c))
                 if c.fields.len() > 1
@@ -3455,7 +3415,7 @@ impl Binder<'_, '_> {
                             location: c.location,
                         }));
                         match self.bind_expr(&row) {
-                            Ok(r) if matches!(r.ty(), DataType::Row(_)) => row_fields(r),
+                            Ok(r) if matches!(r.ty(), DataType::Row(_)) => Ok(self.star_of(r)?.into_iter().map(|x| x.1).collect()),
                             _ => Err(e),
                         }
                     }
@@ -3465,7 +3425,7 @@ impl Binder<'_, '_> {
                 if matches!(ind.indirection.last().and_then(inner), Some(NodeEnum::AStar(_))) =>
             {
                 let e = self.bind_expr(item)?;
-                row_fields(e)
+                Ok(self.star_of(e)?.into_iter().map(|x| x.1).collect())
             }
             _ => Ok(vec![self.bind_expr(item)?]),
         }
@@ -4251,8 +4211,11 @@ impl Binder<'_, '_> {
                     && rv.schemaname.is_empty()
                     && self.rule_src.is_some() =>
             {
-                let (p, scope) = self.rule_from_item().unwrap();
+                let (p, scope) = self.rule_from_item()?;
                 Ok((p, scope, vec![]))
+            }
+            Some(NodeEnum::RangeVar(rv)) if self.rule_through.is_some() && let Some(r) = self.target_from_item(rv) => {
+                r.map(|(p, scope)| (p, scope, vec![]))
             }
             Some(NodeEnum::RangeVar(rv)) => {
                 self.cur_rtindex = self.add_rte();
@@ -4469,7 +4432,7 @@ impl Binder<'_, '_> {
         let schema = (!rv.schemaname.is_empty()).then_some(rv.schemaname.as_str());
         let cte = schema.is_none() && self.ctes.iter().flatten().any(|c| c.name == rv.relname);
         let sampled = !cte
-            && match self.cat.find(schema, &rv.relname, &self.ctx.search_path) {
+            && match self.named_relation(schema, &rv.relname)? {
                 Some(Relation::Table(_)) => true,
                 Some(Relation::View(v)) => v.storage.is_some(),
                 _ => false,
@@ -4485,7 +4448,7 @@ impl Binder<'_, '_> {
             ));
         }
         let method = names(&ts.method).last().cloned().unwrap_or_default();
-        let ext = self.tsm_method(&method);
+        let ext = self.tsm_method(&method)?;
         let method: &'static str = match method.as_str() {
             "bernoulli" => "bernoulli",
             "system" => "system",
@@ -4567,19 +4530,29 @@ impl Binder<'_, '_> {
     /// A TABLESAMPLE method of an extension (tsm_system_rows, tsm_system_time): the handler
     /// function `name(internal) RETURNS tsm_handler` on the search path, which the query then
     /// depends on.
-    fn tsm_method(&mut self, name: &str) -> Option<&'static str> {
+    fn tsm_method(&mut self, name: &str) -> Result<Option<&'static str>> {
+        use super::decisions::{Answer, Ask, Mode, gone};
         if matches!(name, "bernoulli" | "system") {
-            return None;
+            return Ok(None);
         }
-        let path = self.cat.routine_path(&self.ctx.search_path);
-        let f = path.iter().find_map(|sc| {
-            self.cat.functions_named(name).find(|f| {
-                f.schema == *sc
-                    && f.args.len() == 1
-                    && f.args[0].1.typname() == "internal"
-                    && f.ret.typname() == "tsm_handler"
-            })
-        })?;
+        let ask = Ask::Sample { name: name.to_string() };
+        let f = match &self.mode {
+            Mode::Stored(d) => match d.answer(&ask)? {
+                Answer::User(oid) => Some(self.cat.functions.get(oid).cloned().ok_or_else(|| gone("function", *oid))?),
+                _ => None,
+            },
+            _ => self.cat.routine_path(&self.ctx.search_path).iter().find_map(|sc| {
+                let handler = |f: &&Arc<crate::catalog::Function>| {
+                    f.schema == *sc && f.args.len() == 1 && f.args[0].1.typname() == "internal" && f.ret.typname() == "tsm_handler"
+                };
+                self.cat.functions_named(name).find(handler).cloned()
+            }),
+        };
+        self.write_down(ask, f.as_ref().map_or(Answer::Nothing, |f| Answer::User(f.oid)))?;
+        Ok(f.and_then(|f| self.tsm_of(&f)))
+    }
+
+    fn tsm_of(&mut self, f: &crate::catalog::Function) -> Option<&'static str> {
         let lib = crate::ext::native::library(f.probin.as_deref()?);
         let method = crate::ext::tsm::method(lib, &f.body)?;
         let oid = f.oid;
@@ -4648,7 +4621,7 @@ impl Binder<'_, '_> {
                 copies: Vec::new(),
             };
         }
-        let Ok(node) = ast::parse_stmt(&v.query) else {
+        let Ok(node) = v.query.look() else {
             return plan;
         };
         if own_query_level(&node, &plan) || optimize::unsafe_outputs(&plan).iter().any(|u| *u) {
@@ -4674,10 +4647,15 @@ impl Binder<'_, '_> {
         &mut self,
         v: &crate::catalog::ViewDef,
     ) -> Result<(Plan, Vec<OutCol>)> {
+        // (What its names mean is its own table's, whatever it is read from.)
+        self.with_mode(v.query.mode(), |b| b.bind_view_query_in(v)).0
+    }
+
+    fn bind_view_query_in(&mut self, v: &crate::catalog::ViewDef) -> Result<(Plan, Vec<OutCol>)> {
         self.check_view_restricted(v)?;
-        let node = ast::parse_stmt(&v.query)?;
+        let node = v.query.look()?;
         // A view reading ctid / xmin / …: its tables' scans carry them.
-        self.want_sys |= super::mentions_sys_column(&node, Some(v.query.len()));
+        self.want_sys |= super::mentions_sys_column(&node, Some(v.query.sql.len()));
         let mut lvl = super::Level::new();
         lvl.barrier = true;
         self.levels.push(lvl);
@@ -4713,7 +4691,7 @@ impl Binder<'_, '_> {
         r
     }
 
-    fn bind_range_var(
+    pub(crate) fn bind_range_var(
         &mut self,
         rv: &pb::RangeVar,
         locking: Option<&Locking>,
@@ -4898,10 +4876,10 @@ impl Binder<'_, '_> {
         if let Some(s) = schema {
             self.check_schema_usage(s, rv.location)?;
         }
-        let rel = self.cat.find(schema, &rv.relname, &self.ctx.search_path);
+        let rel = self.named_relation(schema, &rv.relname)?;
         let rel = match rel {
             Some(r) => r,
-            None => match SysTable::lookup(schema, &rv.relname, &self.ctx.search_path) {
+            None => match self.named_system(schema, &rv.relname)? {
                 // A system view planned from its definition, as a view of the user's is
                 // (not while collecting dependencies or deparsing: those see the view).
                 Some(st)
@@ -5030,6 +5008,12 @@ impl Binder<'_, '_> {
                         ),
                     ));
                 }
+                // (After its aliases: a definition's have grown with the table, `ddl::stored`.)
+                self.hide_later_columns(
+                    &super::decisions::Ask::Relation { schema: schema.map(str::to_string), name: rv.relname.clone() },
+                    &mut rel,
+                    colnames.len(),
+                )?;
                 let mark = locking.and_then(|l| l.mark_for(&name));
                 let (mark, lock_order) = (mark.map(|(m, w, _)| (m, w)), mark.map_or(0, |(_, _, o)| o));
                 // FOR UPDATE / SHARE needs UPDATE too (of a view's tables, when the view is
@@ -5205,17 +5189,13 @@ impl Binder<'_, '_> {
                             probed: Default::default(),
                         }))
                     }
-                    None if self.view_stack.contains(&v.oid) => {
-                        // A view that (through others) reads itself: Postgres's rewriter
-                        // fails on it; a query that is only analyzed (CREATE VIEW over it)
-                        // never expands it, so it just sees the view's columns.
-                        if self.deps.is_none() && !self.unplanned {
+                    None if self.deparse || self.view_stack.contains(&v.oid) => {
+                        // Parse analysis, and a printer, see a view's columns and never expand it. The
+                        // rewriter fails on one that (through others) reads itself.
+                        if !self.deparse && self.deps.is_none() && !self.unplanned {
                             return Err(Error::new(
                                 code::INVALID_OBJECT_DEFINITION,
-                                format!(
-                                    "infinite recursion detected in rules for relation \"{}\"",
-                                    v.name
-                                ),
+                                format!("infinite recursion detected in rules for relation \"{}\"", v.name),
                             ));
                         }
                         Plan::Empty {
@@ -5243,7 +5223,7 @@ impl Binder<'_, '_> {
                         // A view of a plain SELECT is pulled up (pull_up_simple_subquery): its
                         // level is planned with the query's, its relations in the query's join
                         // search under the query's quals.
-                        let node = ast::parse_stmt(&v.query).ok();
+                        let node = v.query.look().ok();
                         let simple = !self.deparse
                             && !self.unplanned
                             && self.deps.is_none()
@@ -5360,7 +5340,7 @@ impl Binder<'_, '_> {
                     && !self.unplanned
                     && !self.deparse
                     && !self.view_stack.contains(&v.oid)
-                    && let Ok(node) = ast::parse_stmt(&v.query)
+                    && let Ok(node) = v.query.look()
                     && (own_query_level(&node, &plan) || optimize::unsafe_outputs(&plan).iter().any(|u| *u))
                 {
                     // (A view Postgres keeps a query level of its own: its Subquery Scan.)
@@ -5584,6 +5564,7 @@ impl Binder<'_, '_> {
                         }
                     }
                 }
+                b.name_known(&call.ty, &mut fcols)?;
                 calls.push(call);
                 cols.extend(fcols);
             }
@@ -5745,7 +5726,24 @@ impl Binder<'_, '_> {
             return Some((v.oid, (1..=v.columns.len() as i16).collect()));
         }
         let c = self.cat.composites.get(&oid)?;
-        Some((c.relid, (1..=c.fields.len() as i16).collect()))
+        Some((c.relid, (0..c.fields.len()).map(|i| c.attnum(i) as i16).collect()))
+    }
+
+    /// Name the columns of a FROM function's composite result `ty` as the text knows them, those added
+    /// since out of its reach.
+    fn name_known(&mut self, ty: &DataType, cols: &mut [OutCol]) -> Result<()> {
+        let DataType::Row(r) = ty else { return Ok(()) };
+        if r.oid < crate::catalog::FIRST_USER_OID || cols.len() != r.fields.len() {
+            return Ok(());
+        }
+        let known = self.known_fields(r)?;
+        for (i, c) in cols.iter_mut().enumerate() {
+            match known.iter().find(|f| f.now == Some(i)) {
+                Some(f) => c.name.clone_from(&f.name),
+                None => c.name.insert(0, super::LATER),
+            }
+        }
+        Ok(())
     }
 
     /// `process_function_rte_ref`: while collecting dependencies, the columns of a FROM
@@ -5789,8 +5787,13 @@ impl Binder<'_, '_> {
         } else {
             None
         };
-        let has_user = self.cat.functions_named(&name).next().is_some();
-        if !has_user {
+        // (transformRangeFunction: `unnest(a, b)` is an unnest of each argument, whatever function of
+        // that name there is.)
+        if name == "unnest" && f.args.len() > 1 && !f.func_variadic && (fname.len() == 1 || super::pin::is_pinned(&f.funcname)) {
+            return Ok(None);
+        }
+        // (What a stored definition calls is asked with its arguments.)
+        if matches!(self.mode, super::decisions::Mode::Free) && self.cat.functions_named(&name).next().is_none() {
             return Ok(None);
         }
         let (r, params) = self.in_level(|b| {
@@ -5989,6 +5992,7 @@ impl Binder<'_, '_> {
                 .unwrap_or(call);
             Arc::make_mut(fc).call = Some(call);
         }
+        self.name_known(&ret, &mut cols)?;
         let alias = rf.alias.as_ref();
         let colnames = alias.map(|a| names(&a.colnames)).unwrap_or_default();
         let rel_name = alias
@@ -6069,9 +6073,7 @@ impl Binder<'_, '_> {
         let fname = names(&f.funcname);
         let name = fname.last().cloned().unwrap_or_default();
         let schema = (fname.len() > 1).then(|| fname[fname.len() - 2].as_str());
-        if super::super::super::exec::agg::is_aggregate(&name)
-            || !self.user_aggs(schema, &name).is_empty()
-        {
+        if super::super::super::exec::agg::is_aggregate(&name) || !self.aggregates_named(schema, &name)?.1.is_empty() {
             return Err(with_pos(
                 Error::new(
                     code::GROUPING_ERROR,
@@ -6080,13 +6082,14 @@ impl Binder<'_, '_> {
                 f.location,
             ));
         }
-        let (def, args, ret) = match self.resolve_call(&name, &f.args, f.func_variadic, f.location)
+        // (A user's function first: `resolve_routine` leaves a call that a built-in matches better.)
+        if let Ok(Some((fdef, args))) = self.resolve_user_function(schema, &name, f) {
+            return self.user_from_function(&fdef, args, coldefs, f.location, alone);
+        }
+        let (def, args, ret) = match self.resolve_call(schema, &name, &f.args, f.func_variadic, f.location)
         {
             Ok(r) => r,
             Err(e) => {
-                if let Ok(Some((fdef, args))) = self.resolve_user_function(schema, &name, f) {
-                    return self.user_from_function(&fdef, args, coldefs, f.location, alone);
-                }
                 // A user function or expression: evaluate as a one-row value.
                 let ex = self.bind_expr(n).map_err(|_| e)?;
                 let ty = ex.ty();
@@ -6157,11 +6160,8 @@ impl Binder<'_, '_> {
                 let Some(NodeEnum::ColumnDef(c)) = inner(cd) else {
                     continue;
                 };
-                let (t, d) = super::resolve_type_name(
-                    &self.cat,
-                    &self.ctx.search_path,
-                    c.type_name.as_ref().unwrap(),
-                )?;
+                let (t, d) = self.named_type(c.type_name.as_ref().unwrap())?;
+                self.depend_on_type(&t, d);
                 cols.push(OutCol::new(c.colname.clone(), t));
                 coldef_domains.push(d);
             }
@@ -6300,11 +6300,8 @@ impl Binder<'_, '_> {
             let Some(NodeEnum::ColumnDef(c)) = inner(cd) else {
                 continue;
             };
-            let (t, _) = super::resolve_type_name(
-                &self.cat,
-                &self.ctx.search_path,
-                c.type_name.as_ref().unwrap(),
-            )?;
+            let (t, d) = self.named_type(c.type_name.as_ref().unwrap())?;
+            self.depend_on_type(&t, d);
             cols.push(OutCol::new(c.colname.clone(), t));
         }
         let mismatch = self.record_mismatch(&ty, &cols);
@@ -6376,11 +6373,8 @@ impl Binder<'_, '_> {
                 let Some(NodeEnum::ColumnDef(c)) = inner(cd) else {
                     continue;
                 };
-                let (t, d) = super::resolve_type_name(
-                    &self.cat,
-                    &self.ctx.search_path,
-                    c.type_name.as_ref().unwrap(),
-                )?;
+                let (t, d) = self.named_type(c.type_name.as_ref().unwrap())?;
+                self.depend_on_type(&t, d);
                 let mut col = OutCol::new(c.colname.clone(), t);
                 if fdef.language == "plpgsql" {
                     col.domain = d;
@@ -6681,7 +6675,7 @@ impl Binder<'_, '_> {
                 let rnames: Vec<String> = visible_names(&rscope);
                 lnames.into_iter().filter(|n| rnames.contains(n)).collect()
             } else {
-                names(&j.using_clause)
+                ast::using(j)
             };
             if self.deparse && j.is_natural {
                 self.natural_using
@@ -6719,14 +6713,15 @@ impl Binder<'_, '_> {
                     // that. With the left side's only, two columns of one such type had no
                     // `=`: `da1_d[] = character varying[]`. An error of this `=` has no position,
                     // as PostgreSQL's: the columns aren't written beside an operator.)
+                    let scope = if j.rtindex == super::pin::STORED as i32 { super::OpScope::Implied } else { super::OpScope::Path };
                     let eq = if matches!(lc.ty(), DataType::Array(_) | DataType::Range(_) | DataType::Multirange(_)) {
                         let both = Scope { rels: lscope.rels.iter().chain(&rscope.rels).cloned().collect() };
                         let saved = std::mem::replace(&mut self.level().scope, both);
-                        let eq = self.binop("=", lc.clone(), rc.clone(), -1);
+                        let eq = self.in_ops(scope, |b| b.binop("=", lc.clone(), rc.clone(), -1));
                         self.level().scope = saved;
                         eq?
                     } else {
-                        self.binop("=", lc.clone(), rc.clone(), -1)?
+                        self.in_ops(scope, |b| b.binop("=", lc.clone(), rc.clone(), -1))?
                     };
                     // The sides' implicit collations conflicting, `=` has none: it fails
                     // when it compares (or the join hashes).
@@ -8947,28 +8942,33 @@ impl Binder<'_, '_> {
     ) -> Result<(Plan, Vec<OutCol>)> {
         let b = self;
         let name = name.to_string();
+        // A row of its declared columns, for a body that isn't looked into.
+        let declared = || {
+            let decl: Vec<(String, DataType)> = match &fdef.ret {
+                _ if !fdef.out_cols.is_empty() => fdef.out_cols.clone(),
+                DataType::Row(r) if r.oid != 0 => r.fields.clone(),
+                t => vec![(name.clone(), t.clone())],
+            };
+            let plan = Plan::Project {
+                input: Arc::new(Plan::One),
+                exprs: decl.iter().map(|(_, t)| Expr::Const(Value::Null, t.clone())).collect(),
+            };
+            (plan, decl.into_iter().map(|(n, t)| OutCol::new(n, t)).collect())
+        };
         let (body, bcols) = match b.bind_user_body(fdef, args) {
-            Ok(x) => x,
+            Ok(x) if fdef.language != "sql" => x,
+            Ok(x) => match super::check_sql_retval(&b.cat, &b.ctx.search_path, fdef, Some(&x.1)) {
+                Ok(_) => x,
+                // (Its rows are checked as it is planned (inline_set_returning_function), not where
+                // it is only named.)
+                Err(_) if b.unplanned || b.deparse => declared(),
+                Err(e) => return Err(e),
+            },
             // (Collecting dependencies, which a call records whatever its body reads:
-            // a body that doesn't bind under this search path stands as a row of its
-            // declared columns.)
-            Err(_) if b.deps.is_some() => {
-                let decl: Vec<(String, DataType)> = match &fdef.ret {
-                    _ if !fdef.out_cols.is_empty() => fdef.out_cols.clone(),
-                    DataType::Row(r) if r.oid != 0 => r.fields.clone(),
-                    t => vec![(name.clone(), t.clone())],
-                };
-                let plan = Plan::Project {
-                    input: Arc::new(Plan::One),
-                    exprs: decl.iter().map(|(_, t)| Expr::Const(Value::Null, t.clone())).collect(),
-                };
-                (plan, decl.into_iter().map(|(n, t)| OutCol::new(n, t)).collect())
-            }
+            // a body that doesn't bind under this search path.)
+            Err(_) if b.deps.is_some() => declared(),
             Err(e) => return Err(e),
         };
-        if fdef.language == "sql" {
-            super::check_sql_retval(&b.cat, &b.ctx.search_path, fdef, Some(&bcols))?;
-        }
         // Result columns: TABLE/OUT columns, else one column named after the function.
         let mut cols: Vec<OutCol> =
             if !fdef.out_cols.is_empty() && fdef.out_cols.len() == bcols.len() {
@@ -9147,6 +9147,9 @@ impl Binder<'_, '_> {
     ) -> Result<(Plan, Vec<OutCol>)> {
         let b = self;
         let mut cols = cols;
+        if record && (b.closed_bodies || b.deparse) {
+            return Ok((b.bind_user_body(fdef, args)?.0, cols));
+        }
         // PL/pgSQL returns rows of the column definitions: RETURN NEXT / QUERY check
         // theirs against them as it runs.
         if record && fdef.language == "plpgsql" {

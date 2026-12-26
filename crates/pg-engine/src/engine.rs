@@ -662,13 +662,15 @@ impl Engine {
         let engine = Arc::new_cyclic(|me: &Weak<Engine>| {
             let weak = me.clone();
             let oids = Arc::new(OidGen::new(registry.next_oid, move |n| {
-                if let Some(e) = weak.upgrade() {
-                    let mut r = e.registry.lock();
-                    r.next_oid = r.next_oid.max(n);
-                    if let Err(err) = e.save(&r) {
-                        warn!(error = %err, "saving the oid counter failed");
-                    }
+                // (Nobody takes oids of an engine that is gone.)
+                let Some(e) = weak.upgrade() else { return true };
+                let mut r = e.registry.lock();
+                r.next_oid = r.next_oid.max(n);
+                let saved = e.save(&r);
+                if let Err(err) = &saved {
+                    warn!(error = %err, "saving the oid counter failed");
                 }
+                saved.is_ok()
             }));
             let weak = me.clone();
             let oldest_xid = registry.oldest_xid;
@@ -1533,7 +1535,8 @@ impl Engine {
                 .ensure_synced(&db)
                 .and_then(|_| self.upgrade_index_keys(&db))
                 .and_then(|_| self.upgrade_storage(&db))
-                .and_then(|_| self.repair_tids(&db));
+                .and_then(|_| self.repair_tids(&db))
+                .and_then(|_| self.upgrade_names(&db));
             let open = self.open.lock();
             if !open.dbs.get(&entry.oid).is_some_and(|d| Arc::ptr_eq(d, &db)) {
                 continue;
@@ -1922,6 +1925,41 @@ impl Engine {
         Self::set_storage_format(db, crate::storage::keys::STORAGE_FORMAT)
     }
 
+    /// A database from before the current names format: its definitions are given what their names mean
+    /// (`catalog::old_defs`), once, before its first session. All in one commit: a crash leaves them all
+    /// as they were.
+    fn upgrade_names(&self, db: &Arc<Database>) -> Result<()> {
+        use crate::catalog::old_defs::{NAMES_FORMAT, upgrade};
+        if db.catalog().names_format >= NAMES_FORMAT {
+            return Ok(());
+        }
+        let _g = self.index_upgrade.lock();
+        for _ in 0..20 {
+            if db.catalog().names_format >= NAMES_FORMAT {
+                return Ok(());
+            }
+            let mut s = Session::new(SessionState::new(db.clone(), self.arc(), &self.opts.superuser, 0));
+            let (from, (cat, said)) = s.own_step(|ctx| {
+                let from = ctx.catalog();
+                upgrade(ctx, &from).map(|r| (from, r))
+            })?;
+            drop(s);
+            let mut txn = db.begin(Isolation::ReadCommitted, false, Arc::new(AtomicBool::new(false)));
+            txn.set_catalog_from(cat, &from)?;
+            match txn.commit() {
+                Ok(_) => {
+                    for (object, what) in said {
+                        warn!(database = %db.name, object = %object, "a definition an older version stored {what}");
+                    }
+                    return Ok(());
+                }
+                Err(e) if e.code == code::SERIALIZATION_FAILURE => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(internal(format!("could not record the names format of database \"{}\"", db.name)))
+    }
+
     /// Rows that builds before 9a6faba8 stored with a TID another row of their table holds
     /// (or with none) get one of their own (`sizing::duplicate_tids`), so ctids stay unique
     /// and the table's heap model is laid out at its rows' stored TIDs. Once per database,
@@ -2270,12 +2308,10 @@ impl Engine {
         Self::set_storage_format(&db, 0)
     }
 
-    /// Downgrading to a build of catalog format 1 (round 19 and before; `roll-engine
-    /// --downgrade-catalog`): every database's catalog stored as such a build reads it
-    /// (comments in the header again). Run it on a data directory the server last stopped
-    /// cleanly, before any other session; the older build then opens it. (Opening it with
-    /// this build again upgrades it again.) The databases' names.
-    pub fn downgrade_catalogs(&self) -> Result<Vec<String>> {
+    /// Testing the upgrade: every database's catalog laid out as in catalog format 1 (comments in the
+    /// header). The databases' names. (No older build reads it: its definitions are format 6's.)
+    #[doc(hidden)]
+    pub fn downgrade_catalogs_for_test(&self) -> Result<Vec<String>> {
         let entries: Vec<DbEntry> = self.registry.lock().databases.clone();
         let mut out = Vec::new();
         for entry in entries {

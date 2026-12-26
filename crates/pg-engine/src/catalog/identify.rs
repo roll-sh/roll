@@ -391,6 +391,16 @@ pub fn identify(cat: &Catalog, (class, oid, sub): Addr) -> Result<Identity> {
             missing("constraint")
         }
         ATTRDEF => {
+            if let Some((v, (i, ..))) = cat.views.values().find_map(|v| Some((v, v.column_defaults().find(|d| d.1 == oid)?))) {
+                let (schema, col) = (cat.schema_name(v.schema).to_string(), &v.columns[i].0);
+                return Ok(Identity {
+                    kind: "default value".into(),
+                    identity: Some(format!("for {}.{}", qualify(&schema, &v.name), quote_ident(col))),
+                    names: Some(vec![schema, v.name.clone(), col.clone()]),
+                    args: Some(Vec::new()),
+                    ..Identity::default()
+                });
+            }
             for t in cat.tables.values() {
                 for (_, c) in t.live_columns() {
                     if (c.default.is_some() || c.generated.is_some()) && c.def_oid == oid {

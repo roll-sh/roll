@@ -1,0 +1,349 @@
+> create schema q
+-- CREATE SCHEMA
+
+> set search_path = q
+-- SET
+
+> create table a(x int, y text)
+-- CREATE TABLE
+
+> insert into a values (1, 'k')
+-- INSERT 0 1
+
+> create view v1 as select row(1, 'z')::a as r, (row(2, 'w')::q.a).y
+-- CREATE VIEW
+
+> create view v2 as select null::a[] is null as n
+-- CREATE VIEW
+
+> create table w(z int, c a, d a default row(5, 'dd')::a, check ((c::a).x > 0))
+-- CREATE TABLE
+
+> create function f(p a) returns text language sql return (p).y || (row(3, 'b')::a).y
+-- CREATE FUNCTION
+
+> create function g() returns a language sql begin atomic select a from a; end
+-- CREATE FUNCTION
+
+> create view v3 as select f(row(1, 'q')::a), f(a) from a
+ERROR 42701: column "f" specified more than once
+
+> create view v4 as select a from a
+-- CREATE VIEW
+
+> create view v5 as select a.*::a from a
+-- CREATE VIEW
+
+> create policy p on a using (a is not null and (a).x > 0 and row(1,'z')::a is not null)
+-- CREATE POLICY
+
+> create index on a ((row(x, y)::a is null))
+-- CREATE INDEX
+
+> alter table a rename to b
+-- ALTER TABLE
+
+> select pg_get_viewdef('v1')
+pg_get_viewdef:text
+ SELECT ROW(1, 'z'::text)::b AS r,
+    (ROW(2, 'w'::text)::b).y AS y;
+-- SELECT 1
+
+> select pg_get_viewdef('v2')
+pg_get_viewdef:text
+ SELECT (NULL::b[] IS NULL) AS n;
+-- SELECT 1
+
+> select pg_get_viewdef('v3')
+ERROR 42P01: relation "v3" does not exist
+
+> select pg_get_viewdef('v4')
+pg_get_viewdef:text
+ SELECT b.*::b AS a
+   FROM b;
+-- SELECT 1
+
+> select pg_get_viewdef('v5')
+pg_get_viewdef:text
+ SELECT b.*::b AS a
+   FROM b;
+-- SELECT 1
+
+> select pg_get_functiondef('f'::regproc)
+pg_get_functiondef:text
+CREATE OR REPLACE FUNCTION q.f(p b)
+ RETURNS text
+ LANGUAGE sql
+RETURN ((p).y || (ROW(3, 'b'::text)::b).y)
+
+-- SELECT 1
+
+> select pg_get_functiondef('g'::regproc)
+pg_get_functiondef:text
+CREATE OR REPLACE FUNCTION q.g()
+ RETURNS b
+ LANGUAGE sql
+BEGIN ATOMIC
+ SELECT b.*::b AS a
+    FROM b;
+END
+
+-- SELECT 1
+
+> select qual from pg_policies
+qual:text
+((b.* IS NOT NULL) AND (x > 0) AND (ROW(1, 'z'::text)::b IS NOT NULL))
+-- SELECT 1
+
+> select column_default from information_schema.columns where table_name = 'w' and column_name = 'd'
+column_default:varchar
+ROW(5, 'dd'::text)::b
+-- SELECT 1
+
+> select * from v1
+r:user | y:text
+(1,z) | w
+-- SELECT 1
+
+> select * from v2
+n:bool
+t
+-- SELECT 1
+
+> select * from v3
+ERROR 42P01: relation "v3" does not exist (at 15)
+
+> select * from v4
+a:user
+(1,k)
+-- SELECT 1
+
+> select * from v5
+a:user
+(1,k)
+-- SELECT 1
+
+> select g()
+g:user
+(1,k)
+-- SELECT 1
+
+> insert into w values (1, row(1, 'a')) returning *
+z:int4 | c:user | d:user
+1 | (1,a) | (5,dd)
+-- INSERT 0 1
+
+> create table a(x text)
+-- CREATE TABLE
+
+> select * from v1
+r:user | y:text
+(1,z) | w
+-- SELECT 1
+
+> select * from v3
+ERROR 42P01: relation "v3" does not exist (at 15)
+
+> select g()
+g:user
+(1,k)
+-- SELECT 1
+
+> alter table b rename column y to yy
+-- ALTER TABLE
+
+> select pg_get_viewdef('v1')
+pg_get_viewdef:text
+ SELECT ROW(1, 'z'::text)::b AS r,
+    (ROW(2, 'w'::text)::b).yy AS y;
+-- SELECT 1
+
+> select * from v1
+r:user | y:text
+(1,z) | w
+-- SELECT 1
+
+> select pg_get_viewdef('v3')
+ERROR 42P01: relation "v3" does not exist
+
+> select * from v3
+ERROR 42P01: relation "v3" does not exist (at 15)
+
+> select pg_get_functiondef('f'::regproc)
+pg_get_functiondef:text
+CREATE OR REPLACE FUNCTION q.f(p b)
+ RETURNS text
+ LANGUAGE sql
+RETURN ((p).yy || (ROW(3, 'b'::text)::b).yy)
+
+-- SELECT 1
+
+> alter table b add column z int
+-- ALTER TABLE
+
+> select * from v1
+r:user | y:text
+(1,z,) | w
+-- SELECT 1
+
+> select * from v4
+a:user
+(1,k,)
+-- SELECT 1
+
+> select f(b) from b
+f:text
+kb
+-- SELECT 1
+
+> alter table b set schema public
+-- ALTER TABLE
+
+> select pg_get_viewdef('v1')
+pg_get_viewdef:text
+ SELECT ROW(1, 'z'::text, NULL)::public.b AS r,
+    (ROW(2, 'w'::text, NULL)::public.b).yy AS y;
+-- SELECT 1
+
+> select pg_get_viewdef('v4')
+pg_get_viewdef:text
+ SELECT b.*::public.b AS a
+   FROM public.b;
+-- SELECT 1
+
+> select * from v3
+ERROR 42P01: relation "v3" does not exist (at 15)
+
+> create view v6 as select 1 as k
+-- CREATE VIEW
+
+> create view v7 as select v6 from v6
+-- CREATE VIEW
+
+> create view v8 as select row(1)::v6 as l
+-- CREATE VIEW
+
+> alter view v6 rename to vv6
+-- ALTER VIEW
+
+> select pg_get_viewdef('v7'), pg_get_viewdef('v8')
+pg_get_viewdef:text | pg_get_viewdef:text
+ SELECT vv6.*::vv6 AS v6
+   FROM vv6; |  SELECT ROW(1)::vv6 AS l;
+-- SELECT 1
+
+> select * from v7, v8
+v6:user | l:user
+(1) | (1)
+-- SELECT 1
+
+> create type ct as (a int)
+-- CREATE TYPE
+
+> create view v9 as select row(1)::ct as c, (null::ct).a
+-- CREATE VIEW
+
+> alter type ct rename attribute a to aa
+-- ALTER TYPE
+
+> alter type ct rename to ctt
+-- ALTER TYPE
+
+> select pg_get_viewdef('v9')
+pg_get_viewdef:text
+ SELECT ROW(1)::ctt AS c,
+    (NULL::ctt).aa AS a;
+-- SELECT 1
+
+> select * from v9
+c:user | a:int4
+(1) | NULL
+-- SELECT 1
+
+> create sequence s
+-- CREATE SEQUENCE
+
+> create view v10 as select s.last_value, row(1, 0, false)::s as r from s
+ERROR 42704: type "s" does not exist (at 59)
+
+> alter sequence s rename to s2
+-- ALTER SEQUENCE
+
+> select pg_get_viewdef('v10')
+ERROR 42P01: relation "v10" does not exist
+
+> select * from v10
+ERROR 42P01: relation "v10" does not exist (at 15)
+
+> create domain dm as int check (value > 0)
+-- CREATE DOMAIN
+
+> create view v11 as select 1::dm as a, array[1]::dm[] as b
+-- CREATE VIEW
+
+> alter domain dm rename to dn
+-- ALTER DOMAIN
+
+> select pg_get_viewdef('v11')
+pg_get_viewdef:text
+ SELECT (1)::dn AS a,
+    ARRAY[(1)::dn] AS b;
+-- SELECT 1
+
+> select * from v11
+a:int4 | b:user
+1 | {1}
+-- SELECT 1
+
+> create type en as enum ('a', 'b')
+-- CREATE TYPE
+
+> create view v12 as select 'a'::en e, '{a}'::en[] f, 'a'::en = 'b' g
+-- CREATE VIEW
+
+> alter type en rename value 'a' to 'aa'
+-- ALTER TYPE
+
+> alter type en rename to en2
+-- ALTER TYPE
+
+> select pg_get_viewdef('v12')
+pg_get_viewdef:text
+ SELECT 'aa'::en2 AS e,
+    '{aa}'::en2[] AS f,
+    ('aa'::en2 = 'b'::en2) AS g;
+-- SELECT 1
+
+> select * from v12
+e:user | f:user | g:bool
+aa | {aa} | f
+-- SELECT 1
+
+> drop table public.b cascade
+NOTICE 00000: drop cascades to 8 other objects
+DETAIL: drop cascades to view v2
+DETAIL: drop cascades to column d of table w
+DETAIL: drop cascades to column c of table w
+DETAIL: drop cascades to view v1
+DETAIL: drop cascades to function f(public.b)
+DETAIL: drop cascades to function g()
+DETAIL: drop cascades to view v4
+DETAIL: drop cascades to view v5
+-- DROP TABLE
+
+> drop schema q cascade
+NOTICE 00000: drop cascades to 12 other objects
+DETAIL: drop cascades to table w
+DETAIL: drop cascades to table a
+DETAIL: drop cascades to view vv6
+DETAIL: drop cascades to view v7
+DETAIL: drop cascades to view v8
+DETAIL: drop cascades to type ctt
+DETAIL: drop cascades to view v9
+DETAIL: drop cascades to sequence s2
+DETAIL: drop cascades to type dn
+DETAIL: drop cascades to view v11
+DETAIL: drop cascades to type en2
+DETAIL: drop cascades to view v12
+-- DROP SCHEMA
+

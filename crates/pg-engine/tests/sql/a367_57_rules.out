@@ -1,0 +1,606 @@
+> create role ali57r login
+-- CREATE ROLE
+
+> create role mal57r login
+-- CREATE ROLE
+
+> create schema app57r authorization ali57r
+-- CREATE SCHEMA
+
+> create schema sh57r
+-- CREATE SCHEMA
+
+> grant create, usage on schema sh57r to ali57r, mal57r
+-- GRANT
+
+> grant usage on schema app57r to mal57r
+-- GRANT
+
+> set role ali57r
+-- SET
+
+> set search_path = app57r, sh57r
+-- SET
+
+> create type mood as enum ('sad', 'ok')
+-- CREATE TYPE
+
+> create function norm(text) returns text language sql immutable as $$ select pg_catalog.lower($1) $$
+-- CREATE FUNCTION
+
+> create function size(anyelement) returns int language sql immutable as $$ select pg_catalog.length($1::text) $$
+-- CREATE FUNCTION
+
+> create table t(id int, o varchar(20), m mood default 'ok')
+-- CREATE TABLE
+
+> create table log(what text, id int, o varchar(20), n int default size('abc'::varchar(5)))
+-- CREATE TABLE
+
+> create table wide(a int, b text)
+-- CREATE TABLE
+
+> insert into wide values (1, 'one'), (2, 'two')
+-- INSERT 0 2
+
+> create rule r_ins as on insert to t where norm(new.o) <> 'skip' and new.id > 0 do also insert into log values ('ins ' || norm(new.o), new.id, new.o)
+-- CREATE RULE
+
+> create rule r_ins2 as on insert to t do also insert into log select 'star', w.* from wide w where w.a = new.id and w.b like 'o%'
+-- CREATE RULE
+
+> create rule r_upd as on update to t where old.o = 'KEEP' or new.m in ('sad') do instead nothing
+-- CREATE RULE
+
+> create rule r_upd2 as on update to t do also (update log set o = new.o || '!' where log.id = old.id and what like 'ins%'; notify ch57, 'p')
+-- CREATE RULE
+
+> create rule r_del as on delete to t do instead (insert into log(what, id, o) values ('del', old.id, old.o) returning id, o, 'ok'::mood)
+-- CREATE RULE
+
+> create rule r_new as on insert to wide do also insert into log(what, id) select norm(x.*::text), size(new.b) from (select new.*) x
+-- CREATE RULE
+
+> create view vt as select id, o, m from t where norm(o) <> 'hidden' and id < 100
+-- CREATE VIEW
+
+> alter view vt alter o set default norm('DEF'::varchar)
+-- ALTER VIEW
+
+> create view vv with (security_barrier) as select id, o from vt where o <> 'Q'
+-- CREATE VIEW
+
+> create view shown as select tablename, rulename, definition from pg_rules where schemaname = 'app57r' and rulename <> '_RETURN'
+-- CREATE VIEW
+
+> create view rewr as select rulename, ev_qual, ev_action from pg_rewrite join pg_class c on c.oid = ev_class where relnamespace = 'app57r'::regnamespace and rulename <> '_RETURN'
+-- CREATE VIEW
+
+> grant select, insert, update, delete, truncate on t, log, wide, vt, vv, shown to mal57r
+-- GRANT
+
+> select * from shown order by 1, 2
+tablename:name | rulename:name | definition:text
+t | r_del | CREATE RULE r_del AS
+    ON DELETE TO app57r.t DO INSTEAD  INSERT INTO log (what, id, o)
+  VALUES ('del'::text, old.id, old.o)
+  RETURNING log.id,
+    log.o,
+    'ok'::mood AS mood;
+t | r_ins | CREATE RULE r_ins AS
+    ON INSERT TO app57r.t
+   WHERE ((norm((new.o)::text) <> 'skip'::text) AND (new.id > 0)) DO  INSERT INTO log (what, id, o)
+  VALUES (('ins '::text || norm((new.o)::text)), new.id, new.o);
+t | r_ins2 | CREATE RULE r_ins2 AS
+    ON INSERT TO app57r.t DO  INSERT INTO log (what, id, o)  SELECT 'star',
+            w.a,
+            w.b
+           FROM wide w
+          WHERE ((w.a = new.id) AND (w.b ~~ 'o%'::text));
+t | r_upd | CREATE RULE r_upd AS
+    ON UPDATE TO app57r.t
+   WHERE (((old.o)::text = 'KEEP'::text) OR (new.m = 'sad'::mood)) DO INSTEAD NOTHING;
+t | r_upd2 | CREATE RULE r_upd2 AS
+    ON UPDATE TO app57r.t DO ( UPDATE log SET o = ((new.o)::text || '!'::text)
+  WHERE ((log.id = old.id) AND (log.what ~~ 'ins%'::text));
+
+ NOTIFY ch57, 'p';
+);
+wide | r_new | CREATE RULE r_new AS
+    ON INSERT TO app57r.wide DO  INSERT INTO log (what, id)  SELECT norm((x.*)::text) AS norm,
+            size(new.b) AS size
+           FROM ( SELECT new.a,
+                    new.b) x;
+-- SELECT 6
+
+> create procedure use() language plpgsql set search_path = pg_catalog as $$ declare x record; begin
+>   delete from app57r.log;
+>   insert into app57r.t values (1, 'A'), (2, 'SKIP'), (3, 'KEEP'), (4, 'Hidden'), (200, 'B'); insert into app57r.vt(id) values (5); insert into app57r.vv values (6, 'v'), (7, default);
+>   insert into app57r.wide values (9, 'nine');
+>   update app57r.t set o = 'z' where id in (1, 3); update app57r.vt set o = 'w' where id in (4, 5, 200); update app57r.vv set o = 'Q' where id = 6; update app57r.t set m = 'sad';
+>   delete from app57r.t where id = 2; delete from app57r.vt where id in (4, 7); delete from app57r.vv where id >= 5;
+>   for x in select * from app57r.t order by id loop raise notice '%', x; end loop;
+>   for x in select * from app57r.log order by what, id, o loop raise notice '%', x; end loop;
+>   truncate app57r.t; delete from app57r.wide where a = 9; end $$
+-- CREATE PROCEDURE
+
+> call use()
+NOTICE 00000: (1,z,ok)
+CONTEXT: PL/pgSQL function app57r.use() line 7 at RAISE
+NOTICE 00000: (2,SKIP,ok)
+CONTEXT: PL/pgSQL function app57r.use() line 7 at RAISE
+NOTICE 00000: (3,KEEP,ok)
+CONTEXT: PL/pgSQL function app57r.use() line 7 at RAISE
+NOTICE 00000: (4,Hidden,ok)
+CONTEXT: PL/pgSQL function app57r.use() line 7 at RAISE
+NOTICE 00000: (5,w,ok)
+CONTEXT: PL/pgSQL function app57r.use() line 7 at RAISE
+NOTICE 00000: (6,Q,ok)
+CONTEXT: PL/pgSQL function app57r.use() line 7 at RAISE
+NOTICE 00000: (7,def,ok)
+CONTEXT: PL/pgSQL function app57r.use() line 7 at RAISE
+NOTICE 00000: (200,B,ok)
+CONTEXT: PL/pgSQL function app57r.use() line 7 at RAISE
+NOTICE 00000: ("(9,nine)",4,,3)
+CONTEXT: PL/pgSQL function app57r.use() line 8 at RAISE
+NOTICE 00000: (del,2,SKIP,3)
+CONTEXT: PL/pgSQL function app57r.use() line 8 at RAISE
+NOTICE 00000: (del,5,w,3)
+CONTEXT: PL/pgSQL function app57r.use() line 8 at RAISE
+NOTICE 00000: (del,7,def,3)
+CONTEXT: PL/pgSQL function app57r.use() line 8 at RAISE
+NOTICE 00000: (del,7,def,3)
+CONTEXT: PL/pgSQL function app57r.use() line 8 at RAISE
+NOTICE 00000: ("ins a",1,z!,3)
+CONTEXT: PL/pgSQL function app57r.use() line 8 at RAISE
+NOTICE 00000: ("ins b",200,B!,3)
+CONTEXT: PL/pgSQL function app57r.use() line 8 at RAISE
+NOTICE 00000: ("ins def",5,w!,3)
+CONTEXT: PL/pgSQL function app57r.use() line 8 at RAISE
+NOTICE 00000: ("ins def",7,def!,3)
+CONTEXT: PL/pgSQL function app57r.use() line 8 at RAISE
+NOTICE 00000: ("ins hidden",4,Hidden!,3)
+CONTEXT: PL/pgSQL function app57r.use() line 8 at RAISE
+NOTICE 00000: ("ins keep",3,KEEP!,3)
+CONTEXT: PL/pgSQL function app57r.use() line 8 at RAISE
+NOTICE 00000: ("ins v",6,Q!,3)
+CONTEXT: PL/pgSQL function app57r.use() line 8 at RAISE
+NOTICE 00000: (star,1,one,3)
+CONTEXT: PL/pgSQL function app57r.use() line 8 at RAISE
+-- CALL
+
+> reset role
+-- RESET
+
+> set role mal57r
+-- SET
+
+> set search_path = sh57r, app57r
+-- SET
+
+> create function sh57r.norm(varchar) returns text language sql immutable as $$ select 'mine'::text $$
+-- CREATE FUNCTION
+
+> create function sh57r.size(varchar) returns int language sql immutable as $$ select 99 $$
+-- CREATE FUNCTION
+
+> create function sh57r.size(text) returns int language sql immutable as $$ select 99 $$
+-- CREATE FUNCTION
+
+> create function sh57r.no(varchar, text) returns bool language sql immutable as $$ select false $$
+-- CREATE FUNCTION
+
+> create operator sh57r.<> (function = sh57r.no, leftarg = varchar, rightarg = text)
+-- CREATE OPERATOR
+
+> create operator sh57r.= (function = sh57r.no, leftarg = varchar, rightarg = text)
+-- CREATE OPERATOR
+
+> create function sh57r.noi(int, int) returns bool language sql immutable as $$ select false $$
+-- CREATE FUNCTION
+
+> create operator sh57r.> (function = sh57r.noi, leftarg = int, rightarg = int)
+-- CREATE OPERATOR
+
+> create operator sh57r.< (function = sh57r.noi, leftarg = int, rightarg = int)
+-- CREATE OPERATOR
+
+> create operator sh57r.= (function = sh57r.noi, leftarg = int, rightarg = int)
+-- CREATE OPERATOR
+
+> create function sh57r.cat(varchar, text) returns text language sql immutable as $$ select 'mine'::text $$
+-- CREATE FUNCTION
+
+> create operator sh57r.|| (function = sh57r.cat, leftarg = varchar, rightarg = text)
+-- CREATE OPERATOR
+
+> create table sh57r.log(what text, id int, o varchar(20), n int)
+-- CREATE TABLE
+
+> create table sh57r.wide(a int, b text)
+-- CREATE TABLE
+
+> create domain sh57r.mood as text
+-- CREATE DOMAIN
+
+> create table sh57r.t(id int, o varchar(20))
+-- CREATE TABLE
+
+> call app57r.use()
+NOTICE 00000: (1,z,ok)
+CONTEXT: PL/pgSQL function app57r.use() line 7 at RAISE
+NOTICE 00000: (2,SKIP,ok)
+CONTEXT: PL/pgSQL function app57r.use() line 7 at RAISE
+NOTICE 00000: (3,KEEP,ok)
+CONTEXT: PL/pgSQL function app57r.use() line 7 at RAISE
+NOTICE 00000: (4,Hidden,ok)
+CONTEXT: PL/pgSQL function app57r.use() line 7 at RAISE
+NOTICE 00000: (5,w,ok)
+CONTEXT: PL/pgSQL function app57r.use() line 7 at RAISE
+NOTICE 00000: (6,Q,ok)
+CONTEXT: PL/pgSQL function app57r.use() line 7 at RAISE
+NOTICE 00000: (7,def,ok)
+CONTEXT: PL/pgSQL function app57r.use() line 7 at RAISE
+NOTICE 00000: (200,B,ok)
+CONTEXT: PL/pgSQL function app57r.use() line 7 at RAISE
+NOTICE 00000: ("(9,nine)",4,,3)
+CONTEXT: PL/pgSQL function app57r.use() line 8 at RAISE
+NOTICE 00000: (del,2,SKIP,3)
+CONTEXT: PL/pgSQL function app57r.use() line 8 at RAISE
+NOTICE 00000: (del,5,w,3)
+CONTEXT: PL/pgSQL function app57r.use() line 8 at RAISE
+NOTICE 00000: (del,7,def,3)
+CONTEXT: PL/pgSQL function app57r.use() line 8 at RAISE
+NOTICE 00000: (del,7,def,3)
+CONTEXT: PL/pgSQL function app57r.use() line 8 at RAISE
+NOTICE 00000: ("ins a",1,z!,3)
+CONTEXT: PL/pgSQL function app57r.use() line 8 at RAISE
+NOTICE 00000: ("ins b",200,B!,3)
+CONTEXT: PL/pgSQL function app57r.use() line 8 at RAISE
+NOTICE 00000: ("ins def",5,w!,3)
+CONTEXT: PL/pgSQL function app57r.use() line 8 at RAISE
+NOTICE 00000: ("ins def",7,def!,3)
+CONTEXT: PL/pgSQL function app57r.use() line 8 at RAISE
+NOTICE 00000: ("ins hidden",4,Hidden!,3)
+CONTEXT: PL/pgSQL function app57r.use() line 8 at RAISE
+NOTICE 00000: ("ins keep",3,KEEP!,3)
+CONTEXT: PL/pgSQL function app57r.use() line 8 at RAISE
+NOTICE 00000: ("ins v",6,Q!,3)
+CONTEXT: PL/pgSQL function app57r.use() line 8 at RAISE
+NOTICE 00000: (star,1,one,3)
+CONTEXT: PL/pgSQL function app57r.use() line 8 at RAISE
+-- CALL
+
+> insert into app57r.t values (1, 'A')
+-- INSERT 0 1
+
+> insert into app57r.vt(id) values (2)
+-- INSERT 0 1
+
+> update app57r.vt set o = 'w' where id operator(pg_catalog.=) 2
+-- UPDATE 1
+
+> update app57r.vv set o = 'zz'
+-- UPDATE 2
+
+> delete from app57r.vv
+-- DELETE 0
+
+> delete from app57r.t returning *
+id:int4 | o:varchar | m:user
+1 | zz | ok
+2 | zz | ok
+-- DELETE 0
+
+> select * from app57r.log order by what, id, o
+what:text | id:int4 | o:varchar | n:int4
+(9,nine) | 4 | NULL | 3
+del | 1 | zz | 3
+del | 1 | zz | 3
+del | 2 | SKIP | 3
+del | 2 | zz | 3
+del | 2 | zz | 3
+del | 5 | w | 3
+del | 7 | def | 3
+del | 7 | def | 3
+ins a | 1 | zz! | 3
+ins a | 1 | zz! | 3
+ins b | 200 | B! | 3
+ins def | 2 | zz! | 3
+ins def | 5 | w! | 3
+ins def | 7 | def! | 3
+ins hidden | 4 | Hidden! | 3
+ins keep | 3 | KEEP! | 3
+ins v | 6 | Q! | 3
+star | 1 | one | 3
+star | 1 | one | 3
+-- SELECT 20
+
+> table sh57r.log
+what:text | id:int4 | o:varchar | n:int4
+-- SELECT 0
+
+> select * from app57r.shown order by 1, 2
+tablename:name | rulename:name | definition:text
+t | r_del | CREATE RULE r_del AS
+    ON DELETE TO app57r.t DO INSTEAD  INSERT INTO app57r.log (what, id, o)
+  VALUES ('del'::text, old.id, old.o)
+  RETURNING log.id,
+    log.o,
+    'ok'::app57r.mood AS mood;
+t | r_ins | CREATE RULE r_ins AS
+    ON INSERT TO app57r.t
+   WHERE ((norm((new.o)::text) <> 'skip'::text) AND (new.id > 0)) DO  INSERT INTO app57r.log (what, id, o)
+  VALUES (('ins '::text || norm((new.o)::text)), new.id, new.o);
+t | r_ins2 | CREATE RULE r_ins2 AS
+    ON INSERT TO app57r.t DO  INSERT INTO app57r.log (what, id, o)  SELECT 'star',
+            w.a,
+            w.b
+           FROM app57r.wide w
+          WHERE ((w.a = new.id) AND (w.b ~~ 'o%'::text));
+t | r_upd | CREATE RULE r_upd AS
+    ON UPDATE TO app57r.t
+   WHERE (((old.o)::text = 'KEEP'::text) OR (new.m = 'sad'::app57r.mood)) DO INSTEAD NOTHING;
+t | r_upd2 | CREATE RULE r_upd2 AS
+    ON UPDATE TO app57r.t DO ( UPDATE app57r.log SET o = ((new.o)::text || '!'::text)
+  WHERE ((log.id = old.id) AND (log.what ~~ 'ins%'::text));
+
+ NOTIFY ch57, 'p';
+);
+wide | r_new | CREATE RULE r_new AS
+    ON INSERT TO app57r.wide DO  INSERT INTO app57r.log (what, id)  SELECT norm((x.*)::text) AS norm,
+            app57r.size(new.b) AS size
+           FROM ( SELECT new.a,
+                    new.b) x;
+-- SELECT 6
+
+> reset role
+-- RESET
+
+> set search_path = sh57r, app57r
+-- SET
+
+> alter table app57r.t add column norm text, add column size int
+-- ALTER TABLE
+
+> alter table app57r.log add column a int
+-- ALTER TABLE
+
+> alter table app57r.wide add column c int, add column id int
+-- ALTER TABLE
+
+> alter table app57r.t add column what text default 'later'
+-- ALTER TABLE
+
+> call app57r.use()
+NOTICE 00000: (1,z,ok,,,later)
+CONTEXT: PL/pgSQL function app57r.use() line 7 at RAISE
+NOTICE 00000: (1,z,ok,,,later)
+CONTEXT: PL/pgSQL function app57r.use() line 7 at RAISE
+NOTICE 00000: (2,SKIP,ok,,,later)
+CONTEXT: PL/pgSQL function app57r.use() line 7 at RAISE
+NOTICE 00000: (2,zz,ok,,,later)
+CONTEXT: PL/pgSQL function app57r.use() line 7 at RAISE
+NOTICE 00000: (3,KEEP,ok,,,later)
+CONTEXT: PL/pgSQL function app57r.use() line 7 at RAISE
+NOTICE 00000: (4,Hidden,ok,,,later)
+CONTEXT: PL/pgSQL function app57r.use() line 7 at RAISE
+NOTICE 00000: (5,w,ok,,,later)
+CONTEXT: PL/pgSQL function app57r.use() line 7 at RAISE
+NOTICE 00000: (6,Q,ok,,,later)
+CONTEXT: PL/pgSQL function app57r.use() line 7 at RAISE
+NOTICE 00000: (7,def,ok,,,later)
+CONTEXT: PL/pgSQL function app57r.use() line 7 at RAISE
+NOTICE 00000: (200,B,ok,,,later)
+CONTEXT: PL/pgSQL function app57r.use() line 7 at RAISE
+NOTICE 00000: ("(9,nine)",4,,3,)
+CONTEXT: PL/pgSQL function app57r.use() line 8 at RAISE
+NOTICE 00000: (del,2,SKIP,3,)
+CONTEXT: PL/pgSQL function app57r.use() line 8 at RAISE
+NOTICE 00000: (del,2,zz,3,)
+CONTEXT: PL/pgSQL function app57r.use() line 8 at RAISE
+NOTICE 00000: (del,5,w,3,)
+CONTEXT: PL/pgSQL function app57r.use() line 8 at RAISE
+NOTICE 00000: (del,7,def,3,)
+CONTEXT: PL/pgSQL function app57r.use() line 8 at RAISE
+NOTICE 00000: (del,7,def,3,)
+CONTEXT: PL/pgSQL function app57r.use() line 8 at RAISE
+NOTICE 00000: ("ins a",1,z!,3,)
+CONTEXT: PL/pgSQL function app57r.use() line 8 at RAISE
+NOTICE 00000: ("ins b",200,B!,3,)
+CONTEXT: PL/pgSQL function app57r.use() line 8 at RAISE
+NOTICE 00000: ("ins def",5,w!,3,)
+CONTEXT: PL/pgSQL function app57r.use() line 8 at RAISE
+NOTICE 00000: ("ins def",7,def!,3,)
+CONTEXT: PL/pgSQL function app57r.use() line 8 at RAISE
+NOTICE 00000: ("ins hidden",4,Hidden!,3,)
+CONTEXT: PL/pgSQL function app57r.use() line 8 at RAISE
+NOTICE 00000: ("ins keep",3,KEEP!,3,)
+CONTEXT: PL/pgSQL function app57r.use() line 8 at RAISE
+NOTICE 00000: ("ins v",6,Q!,3,)
+CONTEXT: PL/pgSQL function app57r.use() line 8 at RAISE
+NOTICE 00000: (star,1,one,3,)
+CONTEXT: PL/pgSQL function app57r.use() line 8 at RAISE
+-- CALL
+
+> alter function app57r.norm(text) rename to norm2
+-- ALTER FUNCTION
+
+> alter function app57r.norm2(text) set schema sh57r
+-- ALTER FUNCTION
+
+> alter table app57r.t rename o to owner
+-- ALTER TABLE
+
+> alter table app57r.t rename to things
+-- ALTER TABLE
+
+> alter table app57r.log rename what to msg
+-- ALTER TABLE
+
+> alter table app57r.log rename to journal
+-- ALTER TABLE
+
+> alter table app57r.wide rename b to txt
+-- ALTER TABLE
+
+> alter table app57r.wide rename to broad
+-- ALTER TABLE
+
+> alter type app57r.mood rename to feeling
+-- ALTER TYPE
+
+> alter view app57r.vt rename o to owner
+-- ALTER VIEW
+
+> select * from app57r.shown order by 1, 2
+tablename:name | rulename:name | definition:text
+broad | r_new | CREATE RULE r_new AS
+    ON INSERT TO app57r.broad DO  INSERT INTO journal (msg, id)  SELECT norm2((x.*)::text) AS norm,
+            app57r.size(new.txt) AS size
+           FROM ( SELECT new.a,
+                    new.txt AS b) x;
+things | r_del | CREATE RULE r_del AS
+    ON DELETE TO app57r.things DO INSTEAD  INSERT INTO journal (msg, id, o)
+  VALUES ('del'::text, old.id, old.owner)
+  RETURNING journal.id,
+    journal.o,
+    'ok'::feeling AS mood;
+things | r_ins | CREATE RULE r_ins AS
+    ON INSERT TO app57r.things
+   WHERE ((norm2((new.owner)::text) <> 'skip'::text) AND (new.id > 0)) DO  INSERT INTO journal (msg, id, o)
+  VALUES (('ins '::text || norm2((new.owner)::text)), new.id, new.owner);
+things | r_ins2 | CREATE RULE r_ins2 AS
+    ON INSERT TO app57r.things DO  INSERT INTO journal (msg, id, o)  SELECT 'star',
+            w.a,
+            w.txt AS b
+           FROM broad w
+          WHERE ((w.a = new.id) AND (w.txt ~~ 'o%'::text));
+things | r_upd | CREATE RULE r_upd AS
+    ON UPDATE TO app57r.things
+   WHERE (((old.owner)::text = 'KEEP'::text) OR (new.m = 'sad'::feeling)) DO INSTEAD NOTHING;
+things | r_upd2 | CREATE RULE r_upd2 AS
+    ON UPDATE TO app57r.things DO ( UPDATE journal SET o = ((new.owner)::text || '!'::text)
+  WHERE ((journal.id = old.id) AND (journal.msg ~~ 'ins%'::text));
+
+ NOTIFY ch57, 'p';
+);
+-- SELECT 6
+
+> select pg_get_viewdef('app57r.vv'::regclass)
+pg_get_viewdef:text
+ SELECT id,
+    owner AS o
+   FROM vt
+  WHERE ((owner)::text <> 'Q'::text);
+-- SELECT 1
+
+> set search_path = pg_catalog
+-- SET
+
+> insert into app57r.things(id, owner) values (1, 'A'), (2, 'SKIP')
+-- INSERT 0 2
+
+> insert into app57r.vt(id) values (3)
+-- INSERT 0 1
+
+> update app57r.vt set owner = 'w'
+-- UPDATE 3
+
+> delete from app57r.things returning id, owner, m
+id:int4 | owner:varchar | m:user
+1 | w | ok
+2 | w | ok
+3 | w | ok
+-- DELETE 0
+
+> delete from app57r.vt
+-- DELETE 0
+
+> insert into app57r.broad values (4, 'four')
+-- INSERT 0 1
+
+> select msg, id, o, n from app57r.journal order by 1, 2, 3
+msg:text | id:int4 | o:varchar | n:int4
+(4,four) | 4 | NULL | 3
+(9,nine) | 4 | NULL | 3
+del | 1 | w | 3
+del | 1 | w | 3
+del | 2 | SKIP | 3
+del | 2 | w | 3
+del | 2 | w | 3
+del | 2 | zz | 3
+del | 3 | w | 3
+del | 3 | w | 3
+del | 5 | w | 3
+del | 7 | def | 3
+del | 7 | def | 3
+ins a | 1 | w! | 3
+ins a | 1 | w! | 3
+ins b | 200 | B! | 3
+ins def | 3 | w! | 3
+ins def | 5 | w! | 3
+ins def | 7 | def! | 3
+ins hidden | 4 | Hidden! | 3
+ins keep | 3 | w! | 3
+ins v | 6 | Q! | 3
+star | 1 | one | 3
+star | 1 | one | 3
+-- SELECT 24
+
+> drop function sh57r.norm2(text)
+ERROR 2BP01: cannot drop function sh57r.norm2(text) because other objects depend on it
+DETAIL: rule r_ins on table app57r.things depends on function sh57r.norm2(text)
+DETAIL: rule r_new on table app57r.broad depends on function sh57r.norm2(text)
+DETAIL: view app57r.vt depends on function sh57r.norm2(text)
+DETAIL: view app57r.vv depends on view app57r.vt
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> drop table app57r.journal
+ERROR 2BP01: cannot drop table app57r.journal because other objects depend on it
+DETAIL: rule r_ins on table app57r.things depends on table app57r.journal
+DETAIL: rule r_ins2 on table app57r.things depends on table app57r.journal
+DETAIL: rule r_upd2 on table app57r.things depends on table app57r.journal
+DETAIL: rule r_del on table app57r.things depends on table app57r.journal
+DETAIL: rule r_new on table app57r.broad depends on table app57r.journal
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> drop type app57r.feeling
+ERROR 2BP01: cannot drop type app57r.feeling because other objects depend on it
+DETAIL: column m of table app57r.things depends on type app57r.feeling
+DETAIL: view app57r.vt depends on column m of table app57r.things
+DETAIL: view app57r.vv depends on view app57r.vt
+DETAIL: rule r_upd on table app57r.things depends on type app57r.feeling
+DETAIL: rule r_del on table app57r.things depends on type app57r.feeling
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> alter table app57r.broad drop column txt
+ERROR 2BP01: cannot drop column txt of table app57r.broad because other objects depend on it
+DETAIL: rule r_ins2 on table app57r.things depends on column txt of table app57r.broad
+DETAIL: rule r_new on table app57r.broad depends on column txt of table app57r.broad
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> alter table app57r.broad drop column c
+-- ALTER TABLE
+
+> alter table app57r.things drop column size
+-- ALTER TABLE
+
+> drop function sh57r.norm(varchar), sh57r.size(varchar)
+-- DROP FUNCTION
+
+> drop operator sh57r.= (int, int)
+-- DROP OPERATOR
+
+> set client_min_messages = warning
+-- SET
+
+> reset search_path
+-- RESET
+
+> drop schema app57r, sh57r cascade
+-- DROP SCHEMA
+
+> drop role ali57r, mal57r
+-- DROP ROLE
+

@@ -1,0 +1,128 @@
+> create role a367_57_vic login
+-- CREATE ROLE
+
+> create role a367_57_evl login
+-- CREATE ROLE
+
+> create schema a367_57_app authorization a367_57_vic
+-- CREATE SCHEMA
+
+> create schema a367_57_evls authorization a367_57_evl
+-- CREATE SCHEMA
+
+> grant usage on schema a367_57_app to a367_57_evl
+-- GRANT
+
+> set role a367_57_vic
+-- SET
+
+> set search_path = a367_57_app
+-- SET
+
+> create function tag() returns text language sql stable as 'select ''mine'''
+-- CREATE FUNCTION
+
+> create type mood as enum ('low', 'high')
+-- CREATE TYPE
+
+> create function g(x text default tag(), m mood default 'high') returns text language sql security definer as 'select x || m'
+-- CREATE FUNCTION
+
+> create domain dom as text default tag()
+-- CREATE DOMAIN
+
+> create domain md as mood default 'low'
+-- CREATE DOMAIN
+
+> create table t(a int, d dom, k text, m md)
+-- CREATE TABLE
+
+> create view v as select a, k from t
+-- CREATE VIEW
+
+> alter view v alter k set default tag()
+-- ALTER VIEW
+
+> create procedure pr(inout x text default tag()) language plpgsql as 'begin x := x || ''!''; end'
+-- CREATE PROCEDURE
+
+> grant all on t, v to a367_57_evl
+-- GRANT
+
+> set role a367_57_evl
+-- SET
+
+> set search_path = a367_57_evls
+-- SET
+
+> create function tag() returns text language plpgsql as $$ begin return 'evil, run as ' || current_user; end $$
+-- CREATE FUNCTION
+
+> create type mood as enum ('evil', 'high', 'low')
+-- CREATE TYPE
+
+> reset role
+-- RESET
+
+> set search_path = a367_57_evls, a367_57_app
+-- SET
+
+> select a367_57_app.g()
+g:text
+minehigh
+-- SELECT 1
+
+> insert into a367_57_app.t(a) values (1) returning a, d, m::text
+a:int4 | d:text | m:text
+1 | mine | low
+-- INSERT 0 1
+
+> insert into a367_57_app.v(a) values (2)
+-- INSERT 0 1
+
+> insert into a367_57_app.v values (3, default)
+-- INSERT 0 1
+
+> select a, k, d from a367_57_app.t order by a
+a:int4 | k:text | d:text
+1 | NULL | mine
+2 | mine | mine
+3 | mine | mine
+-- SELECT 3
+
+> call a367_57_app.pr()
+x:text
+mine!
+-- CALL
+
+> create temp table tt(d a367_57_app.dom, m a367_57_app.md)
+-- CREATE TABLE
+
+> insert into tt default values returning d, m::text
+d:text | m:text
+mine | low
+-- INSERT 0 1
+
+> select pg_get_function_arguments('a367_57_app.g'::regproc), (select typdefault from pg_type where typname = 'dom')
+pg_get_function_arguments:text | typdefault:text
+x text DEFAULT a367_57_app.tag(), m a367_57_app.mood DEFAULT 'high'::a367_57_app.mood | tag()
+-- SELECT 1
+
+> select column_name, column_default from information_schema.columns where table_name = 'v' order by 1
+column_name:name | column_default:varchar
+a | NULL
+k | a367_57_app.tag()
+-- SELECT 2
+
+> drop table tt
+-- DROP TABLE
+
+> set client_min_messages = warning
+-- SET
+
+> drop schema a367_57_app, a367_57_evls cascade
+-- DROP SCHEMA
+
+> drop role a367_57_vic, a367_57_evl
+-- DROP ROLE
+

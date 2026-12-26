@@ -10,7 +10,9 @@ use super::reldir::RelDir;
 use crate::error::Result;
 use crate::exec::{ExecCtx, Row};
 use crate::sql::func::system::index_def;
-use crate::sql::ruleutils::{Stored, stored_expr};
+use crate::sql::binder::place::Place;
+use crate::sql::nodetree::{def_node_list, def_node_tree};
+use crate::sql::ruleutils::{def_shown, def_tree};
 use crate::types::{DataType, Value};
 use std::sync::{Arc, OnceLock};
 
@@ -306,6 +308,7 @@ impl SysTable {
     /// Find by name: an explicit schema, or pg_catalog (always searched) / information_schema
     /// when it's on the search path.
     pub fn lookup(schema: Option<&str>, name: &str, search_path: &[String]) -> Option<SysTable> {
+        super::seal::by_name("system relation", name);
         let schemas: Vec<u32> = match schema {
             Some("pg_catalog") => vec![PGC],
             Some("information_schema") => vec![INF],
@@ -971,7 +974,8 @@ pub fn collation_name(oid: u32) -> Option<&'static str> {
 }
 
 pub fn collation_oid(name: &str) -> Option<u32> {
-    crate::types::collation::static_by_name(name).map(|d| d.oid)
+    // (A CREATE COLLATION one's identity holds it.)
+    crate::types::collation::identity_oid(name).or_else(|| crate::types::collation::static_by_name(name).map(|d| d.oid))
 }
 
 /// The collation a value of `ty` has by default (0: not collatable).
@@ -984,12 +988,9 @@ pub fn type_collation(ty: &DataType) -> u32 {
     }
 }
 
-/// A collation's oid by name: a CREATE COLLATION one, else a built-in one.
+/// A collation's oid by its identity (`types::collation::identity`), if there is such a one.
 pub fn collation_oid_in(cat: &Catalog, name: &str) -> Option<u32> {
-    match cat.collations.values().find(|d| d.name == name) {
-        Some(d) => Some(d.oid),
-        None => collation_oid(name),
-    }
+    crate::types::collation::def_by_name(cat, name).map(|d| d.oid)
 }
 
 /// pg_attribute.attcollation of key `i` of an index (its indcollation): the key's COLLATE,
@@ -1187,7 +1188,7 @@ pub fn index_att_names(t: &super::Table, ix: &super::Index) -> Vec<String> {
         } else {
             let named = exprs
                 .next()
-                .and_then(|e| crate::sql::binder::ast::parse_expr(e).ok())
+                .and_then(|e| e.look_expr().ok())
                 .and_then(|n| crate::sql::binder::figure_index_colname(&n));
             super::truncate_ident(&named.unwrap_or_else(|| "expr".to_string()))
         };
@@ -1461,17 +1462,7 @@ fn rel_columns(
                 } else {
                     // An expression column: its expression's type.
                     match ix.columns.get(i).map(|c| &c.key) {
-                        Some(super::IndexKey::Expr(e)) => crate::sql::binder::ast::parse_expr(e)
-                            .ok()
-                            .and_then(|n| {
-                                crate::sql::ruleutils::bind_stored(
-                                    ctx,
-                                    &t,
-                                    &n,
-                                    crate::sql::ruleutils::Stored::Plain,
-                                )
-                            })
-                            .map_or(DataType::Text, |x| x.ty()),
+                        Some(super::IndexKey::Expr(e)) => def_tree(ctx, Place::Key(&t), e).map_or(DataType::Text, |x| x.ty()),
                         _ => DataType::Text,
                     }
                 };
@@ -1765,12 +1756,12 @@ fn view_by_definition(t: SysTable, d: &SysViewDef) -> super::ViewDef {
         schema: t.schema(),
         name: t.name().to_string(),
         owner: super::BOOTSTRAP_SUPERUSER_OID,
-        query: d.def.trim().trim_end_matches(';').to_string(),
+        query: super::Def::engine(d.def.trim().trim_end_matches(';')),
         columns,
         materialized: false,
         check_option: None,
         storage: None,
-        deps: Vec::new(),
+        old_deps: Vec::new(),
         rowtype: 0,
         rowarray: 0,
         rule: 0,
@@ -3245,10 +3236,10 @@ impl<'c> TypeRows<'c> {
         if let Some(d) = cat.domains.get(&oid)
             && let Some(def) = &d.default
         {
-            let shown = crate::sql::ruleutils::domain_default(ctx, &d.base, def)
-                .unwrap_or_else(|| def.clone());
-            row[29] = nm(crate::sql::nodetree::default_exprs_tree(ctx, &[(def, &d.base)], false).unwrap_or_else(|| shown.clone()));
-            row[30] = nm(shown);
+            let place = Place::Default(&d.base, &d.name);
+            let shown = def_shown(ctx, place, def, false);
+            row[29] = nm(def_node_tree(ctx, place, def).unwrap_or_else(|| shown.clone()));
+            row[30] = nm(d.default_text.clone().unwrap_or(shown));
         }
         // A made base type's own attributes (its array's alignment follows it).
         if let Some(d) = cat.base_types.get(&oid) {
@@ -4244,20 +4235,12 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                     .collect();
                 let table = cat.index_table(ix.table);
                 let table = table.as_ref();
-                let shown = |e: &str, kind| {
-                    table
-                        .and_then(|t| stored_expr(ctx, t, e, kind, false))
-                        .unwrap_or_else(|| e.to_string())
-                };
-                let exprs: Vec<String> = ix
+                let exprs: Vec<&super::Def> = ix
                     .columns
                     .iter()
-                    .filter_map(|c| {
-                        if let IndexKey::Expr(e) = &c.key {
-                            Some(shown(e, Stored::Plain))
-                        } else {
-                            None
-                        }
+                    .filter_map(|c| match &c.key {
+                        IndexKey::Expr(e) => Some(e),
+                        _ => None,
                     })
                     .collect();
                 // Key types, for the default opclass and collation.
@@ -4266,9 +4249,7 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                     .iter()
                     .map(|c| match (&c.key, table) {
                         (IndexKey::Column(i), Some(t)) => Some(t.columns[*i].ty.clone()),
-                        (IndexKey::Expr(e), Some(t)) => {
-                            crate::sql::ruleutils::stored_expr_type(ctx, t, e, Stored::Plain)
-                        }
+                        (IndexKey::Expr(e), Some(t)) => def_tree(ctx, Place::Key(t), e).map(|e| e.ty()),
                         _ => None,
                     })
                     .collect();
@@ -4331,27 +4312,14 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                     ),
                     vector(DataType::Int2, options),
                     // (As their node trees: a List of the keys, the predicate.)
-                    if exprs.is_empty() {
-                        N
-                    } else {
-                        let raw: Vec<&str> = ix
-                            .columns
-                            .iter()
-                            .filter_map(|c| match &c.key {
-                                IndexKey::Expr(e) => Some(e.as_str()),
-                                _ => None,
-                            })
-                            .collect();
-                        nm(table
-                            .and_then(|t| {
-                                crate::sql::nodetree::table_expr_tree(ctx, t, &raw.join(", "), crate::sql::nodetree::StoredTree::Key, true)
-                            })
-                            .unwrap_or_else(|| exprs.join(", ")))
+                    match table.filter(|_| !exprs.is_empty()) {
+                        Some(t) => nm(def_node_list(ctx, exprs.iter().map(|e| (Place::Key(t), *e)))
+                            .unwrap_or_else(|| exprs.iter().map(|e| def_shown(ctx, Place::Key(t), e, false)).collect::<Vec<_>>().join(", "))),
+                        None => N,
                     },
-                    opt(ix.predicate.as_deref().map(|p| {
-                        table
-                            .and_then(|t| crate::sql::nodetree::table_expr_tree(ctx, t, p, crate::sql::nodetree::StoredTree::Condition, false))
-                            .unwrap_or_else(|| shown(p, Stored::Condition))
+                    opt(ix.predicate.as_ref().zip(table).map(|(p, t)| {
+                        let place = Place::Predicate(t);
+                        def_node_tree(ctx, place, p).unwrap_or_else(|| def_shown(ctx, place, p, false))
                     })),
                 ]);
             }
@@ -4691,12 +4659,7 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                 let exprs: Vec<String> = st
                     .exprs
                     .iter()
-                    .map(|e| {
-                        table
-                            .as_ref()
-                            .and_then(|t| stored_expr(ctx, t, e, Stored::Plain, false))
-                            .unwrap_or_else(|| e.clone())
-                    })
+                    .filter_map(|e| Some(def_shown(ctx, Place::Key(table.as_ref()?), e, false)))
                     .collect();
                 out.push(vec![
                     o(st.oid),
@@ -4773,16 +4736,16 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                             .clone()
                             .unwrap_or_else(|| format!("{}_not_null", d.name)),
                         'n',
-                        String::new(),
+                        None,
                     )
                 });
                 let checks = d
                     .checks
                     .iter()
                     .enumerate()
-                    .map(|(i, (n, e))| (i, n.clone(), 'c', e.clone()));
+                    .map(|(i, (n, e))| (i, n.clone(), 'c', Some(e)));
                 for (i, name, kind, expr) in not_null.into_iter().chain(checks) {
-                    let (name, expr) = (&name, &expr);
+                    let name = &name;
                     out.push(vec![
                         o(domain_constraint_oid(d, i)),
                         nm(name),
@@ -4813,11 +4776,10 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                         N,
                         // (A NOT NULL constraint has no expression; a CHECK's is its node
                         // tree over VALUE.)
-                        if kind == 'n' {
-                            N
-                        } else {
-                            nm(crate::sql::nodetree::domain_check_tree(ctx, &d.base, expr).unwrap_or_else(|| expr.clone()))
-                        },
+                        opt(expr.map(|e| {
+                            let place = Place::Domain(&d.base);
+                            def_node_tree(ctx, place, e).unwrap_or_else(|| def_shown(ctx, place, e, false))
+                        })),
                     ]);
                 }
             }
@@ -4955,18 +4917,11 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                 // proargdefaults: the defaults' expression list, kept as their SQL (as
                 // adbin is), which pg_get_expr prints as Postgres prints the node list.
                 if ndefaults > 0 {
-                    let d: Vec<&str> = f.defaults.iter().flatten().map(String::as_str).collect();
                     // (As their node trees, each coerced to its parameter's type.)
-                    let typed: Vec<(&str, &DataType)> = f
-                        .args
-                        .iter()
-                        .zip(&f.defaults)
-                        .filter_map(|((_, ty), d)| Some((d.as_deref()?, ty)))
-                        .collect();
-                    row[23] = nm((typed.len() == d.len())
-                        .then(|| crate::sql::nodetree::default_exprs_tree(ctx, &typed, true))
-                        .flatten()
-                        .unwrap_or_else(|| d.join(", ")));
+                    let defaults: Vec<(Place, &super::Def)> =
+                        f.defaults.iter().enumerate().filter_map(|(i, d)| Some((Place::arg(f, i), d.as_ref()?))).collect();
+                    row[23] = nm(def_node_list(ctx, defaults.iter().copied())
+                        .unwrap_or_else(|| defaults.iter().map(|(p, d)| def_shown(ctx, *p, d, false)).collect::<Vec<_>>().join(", ")));
                 }
                 row[4] = o(match lang {
                     "sql" => 14,
@@ -5115,12 +5070,11 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
             for p in cat.policies.values() {
                 let roles = p.roles.iter().map(|r| o(*r)).collect();
                 // The expressions as their node trees (the SQL text if unmodelled).
-                let tree = |sql: Option<&String>| match (sql, cat.tables.get(&p.table)) {
+                let tree = |d: Option<&super::Def>| match (d, cat.tables.get(&p.table)) {
                     (Some(q), Some(t)) => {
-                        nm(crate::sql::nodetree::policy_expr_tree(ctx, t, q)
-                            .unwrap_or_else(|| q.clone()))
+                        nm(def_node_tree(ctx, Place::Policy(t), q).unwrap_or_else(|| def_shown(ctx, Place::Policy(t), q, false)))
                     }
-                    (q, _) => opt(q),
+                    _ => N,
                 };
                 out.push(vec![
                     o(p.oid),
@@ -5140,15 +5094,8 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                     continue;
                 };
                 let t = Arc::new((**t).clone());
-                let show = |sql: &Option<String>| match sql {
-                    Some(q) => nm(crate::sql::ruleutils::stored_expr(
-                        ctx,
-                        &t,
-                        q,
-                        Stored::Condition,
-                        false,
-                    )
-                    .unwrap_or_else(|| q.clone())),
+                let show = |d: &Option<super::Def>| match d {
+                    Some(q) => nm(def_shown(ctx, Place::Policy(&t), q, false)),
                     None => N,
                 };
                 let mut roles: Vec<String> = p
@@ -5214,13 +5161,11 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                     ),
                     Value::bytea(args),
                     // (Its node tree over OLD and NEW; its text beyond what that models.)
-                    x.when.as_deref().map_or(N, |w| {
-                        nm(cat
-                            .tables
-                            .get(&x.table)
-                            .and_then(|t| crate::sql::nodetree::trigger_when_tree(ctx, t, w))
-                            .unwrap_or_else(|| w.to_string()))
-                    }),
+                    opt(x.when.as_ref().and_then(|w| {
+                        let t = cat.index_table(x.table).or_else(|| cat.views.get(&x.table).map(|v| v.as_table()))?;
+                        let place = Place::When(&t);
+                        Some(def_node_tree(ctx, place, w).unwrap_or_else(|| def_shown(ctx, place, w, false)))
+                    })),
                     x.old_table.as_deref().map_or(N, nm),
                     x.new_table.as_deref().map_or(N, nm),
                 ]);
@@ -5395,7 +5340,7 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                         .get(p)
                         .is_some_and(|p| p.partbound.as_ref().is_some_and(|b| b.is_default()))
                 });
-                let exprs: Vec<String> = key.cols.iter().filter_map(|k| k.expr.clone()).collect();
+                let exprs: Vec<String> = key.cols.iter().filter_map(|k| k.expr.as_ref()).map(|e| def_shown(ctx, Place::Key(t), e, false)).collect();
                 out.push(vec![
                     o(t.oid),
                     c(key.strategy.code()),
@@ -5491,11 +5436,10 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
             out.extend(super::static_rows::rows(table).iter().cloned());
             let arc = ctx.catalog();
             for v in cat.views.values() {
-                // The rule's action as Postgres stores it (its query's text when that
-                // isn't modelled).
+                // The rule's action as Postgres stores it (printed when that isn't modelled).
                 let names: Vec<String> = v.columns.iter().map(|c| c.0.clone()).collect();
                 let action = crate::sql::nodetree::view_rule_tree(ctx, &arc, &v.query, &names)
-                    .unwrap_or_else(|| v.query.clone());
+                    .unwrap_or_else(|| crate::sql::ruleutils::view_text(ctx, v, false, 0).unwrap_or_default());
                 out.push(vec![
                     o(v.rule_oid()),
                     nm("_RETURN"),
@@ -5509,6 +5453,7 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
             }
             // CREATE RULE rules (their condition and actions as SQL text).
             for r in cat.rules.values() {
+                let (qual, actions) = crate::sql::ruleutils::rule_parts(ctx, r);
                 out.push(vec![
                     o(r.oid),
                     nm(&r.name),
@@ -5516,8 +5461,8 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                     c(r.event),
                     c(r.enabled),
                     b(r.instead),
-                    nm(r.qual.as_deref().unwrap_or("<>")),
-                    nm(format!("({})", r.actions.join("; "))),
+                    nm(qual.as_deref().unwrap_or("<>")),
+                    nm(format!("({})", actions.join("; "))),
                 ]);
             }
         }
@@ -5600,7 +5545,7 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                         o(r.oid),
                         o(p.oid),
                         o(r.rel),
-                        r.qual.as_ref().map_or(N, nm),
+                        opt(r.qual.as_ref().zip(cat.tables.get(&r.rel)).map(|(q, t)| def_shown(ctx, Place::Predicate(t), q, false))),
                         r.cols.as_ref().map_or(N, |cols| {
                             vector(DataType::Int2, cols.iter().map(|a| i2(*a as i64)).collect())
                         }),
@@ -5930,21 +5875,20 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                             o(col.def_oid),
                             o(t.oid),
                             i2(i as i64 + 1),
-                            nm(shown_default(ctx, t, d, &col.ty)),
+                            nm(def_shown(ctx, Place::column(t, i), d, false)),
                         ]);
                     }
                 }
             }
             // ALTER VIEW ... ALTER COLUMN ... SET DEFAULT.
             for v in pick(&cat.views, only).filter(|v| v.defaults.iter().any(Option::is_some)) {
-                let t = v.as_table();
                 for (i, d) in v.defaults.iter().enumerate() {
                     if let (Some(d), Some(col)) = (d, v.columns.get(i)) {
                         out.push(vec![
                             o(v.default_oids.get(i).copied().unwrap_or(0)),
                             o(v.oid),
                             i2(i as i64 + 1),
-                            nm(shown_default(ctx, &t, d, &col.1)),
+                            nm(def_shown(ctx, Place::Default(&col.1, &col.0), d, false)),
                         ]);
                     }
                 }
@@ -6361,8 +6305,7 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                     nm(&v.name),
                     nm(role_name(v.owner)),
                     nm(crate::sql::scs::session_literals(
-                        &crate::sql::ruleutils::view_def(ctx, v, false)
-                            .unwrap_or_else(|| format!(" {};", v.query)),
+                        &crate::sql::ruleutils::view_text(ctx, v, false, 0).unwrap_or_else(|e| e.message.to_string()),
                     )),
                 ]);
             }
@@ -6377,8 +6320,7 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                     b(v.storage.as_ref().is_some_and(|t| !t.indexes.is_empty())),
                     b(v.populated),
                     nm(crate::sql::scs::session_literals(
-                        &crate::sql::ruleutils::view_def(ctx, v, false)
-                            .unwrap_or_else(|| format!(" {};", v.query)),
+                        &crate::sql::ruleutils::view_text(ctx, v, false, 0).unwrap_or_else(|e| e.message.to_string()),
                     )),
                 ]);
             }
@@ -6507,13 +6449,14 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                         c.collation = Some(coll);
                         Some(c)
                     });
-                    let shown = |d: &String| {
-                        cat.tables
-                            .get(&oid)
-                            .map_or_else(|| d.clone(), |t| shown_default(ctx, t, d, &ty))
+                    let shown = |d: &super::Def| Some(def_shown(ctx, Place::column(cat.tables.get(&oid)?, i - 1), d, false));
+                    // (ALTER VIEW .. ALTER .. SET DEFAULT.)
+                    let of_view = || {
+                        let d = cat.views.get(&oid)?.defaults.get(i - 1)?.as_ref()?;
+                        Some(def_shown(ctx, Place::Default(&ty, &cname), d, false))
                     };
-                    let default = col.as_ref().and_then(|c| c.default.as_ref()).map(shown);
-                    let generated = col.as_ref().and_then(|c| c.generated.as_ref()).map(shown);
+                    let default = col.as_ref().and_then(|c| c.default.as_ref()).and_then(shown).or_else(of_view);
+                    let generated = col.as_ref().and_then(|c| c.generated.as_ref()).and_then(shown);
                     let upd = is_table || updatable.get(i - 1).copied().unwrap_or(false);
                     out.push(info_column(
                         cat,
@@ -6707,7 +6650,8 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
         IsConstraintColumnUsage => {
             for t in cat.tables.values() {
                 for con in &t.constraints {
-                    let (tab, cols): (&Table, Vec<usize>) = match &con.kind {
+                    let number = |i: usize| i as i16 + 1;
+                    let (tab, cols): (&Table, Vec<i16>) = match &con.kind {
                         ConstraintKind::Exclusion { index, .. } if con.without_overlaps() => {
                             let Some(ix) = cat.indexes.get(index) else {
                                 continue;
@@ -6717,7 +6661,7 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                                 ix.columns
                                     .iter()
                                     .filter_map(|c| match c.key {
-                                        IndexKey::Column(i) => Some(i),
+                                        IndexKey::Column(i) => Some(number(i)),
                                         _ => None,
                                     })
                                     .collect(),
@@ -6733,7 +6677,7 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                                     .iter()
                                     .filter_map(|c| {
                                         if let IndexKey::Column(i) = c.key {
-                                            Some(i)
+                                            Some(number(i))
                                         } else {
                                             None
                                         }
@@ -6749,16 +6693,14 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                             let Some(p) = cat.tables.get(ref_table) else {
                                 continue;
                             };
-                            (p, ref_columns.clone())
+                            (p, ref_columns.iter().map(|i| number(*i)).collect())
                         }
                         ConstraintKind::Check { expr, .. } => (
                             t,
-                            t.live_columns()
-                                .filter(|(_, c)| expr_mentions(expr, &c.name))
-                                .map(|(i, _)| i)
-                                .collect(),
+                            // (A system column's too; a whole row is none.)
+                            super::depend::check_columns(ctx, t, expr).into_iter().filter(|n| *n != 0).collect(),
                         ),
-                        ConstraintKind::NotNull { column } => (t, vec![*column]),
+                        ConstraintKind::NotNull { column } => (t, vec![number(*column)]),
                         ConstraintKind::Exclusion { .. } => continue,
                     };
                     let mut cols = cols;
@@ -6769,7 +6711,7 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                             nm(&dbname),
                             nm(cat.schema_name(tab.schema)),
                             nm(&tab.name),
-                            nm(&tab.columns[col].name),
+                            nm(super::depend::attribute_name(tab, col).unwrap_or_default()),
                             nm(&dbname),
                             nm(cat.schema_name(t.schema)),
                             nm(&con.name),
@@ -6784,8 +6726,7 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                     let clause = match &con.kind {
                         // pg_get_expr(conbin, conrelid).
                         ConstraintKind::Check { expr, .. } => {
-                            stored_expr(ctx, t, expr, Stored::Condition, false)
-                                .unwrap_or_else(|| expr.clone())
+                            def_shown(ctx, Place::Check(t), expr, false)
                         }
                         ConstraintKind::NotNull { column } => {
                             format!("{} IS NOT NULL", quote_ident(&t.columns[*column].name))
@@ -6814,8 +6755,7 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                     ]);
                 }
                 for (name, sql) in &d.checks {
-                    let expr = crate::sql::ruleutils::domain_check(ctx, &d.base, sql, false)
-                        .unwrap_or_else(|| sql.clone());
+                    let expr = def_shown(ctx, Place::Domain(&d.base), sql, false);
                     out.push(vec![
                         nm(&dbname),
                         nm(cat.schema_name(d.schema)),
@@ -6839,8 +6779,7 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                     nm(cat.schema_name(v.schema)),
                     nm(&v.name),
                     nm(crate::sql::scs::session_literals(
-                        &crate::sql::ruleutils::view_def(ctx, v, false)
-                            .unwrap_or_else(|| format!(" {};", v.query)),
+                        &crate::sql::ruleutils::view_text(ctx, v, false, 0).unwrap_or_else(|e| e.message.to_string()),
                     )),
                     nm(v.check_option
                         .as_deref()
@@ -6877,10 +6816,7 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                 if !seen {
                     continue;
                 }
-                let cond = x.when.as_ref().map(|w| {
-                    crate::sql::ruleutils::trigger_when(ctx, &t, w, false)
-                        .unwrap_or_else(|| w.clone())
-                });
+                let cond = x.when.as_ref().map(|w| def_shown(ctx, Place::When(&t), w, false));
                 let action = crate::sql::func::system::trigger_action(ctx, x);
                 let timing = if x.tgtype & tt::BEFORE != 0 {
                     "BEFORE"
@@ -7408,23 +7344,6 @@ pub(crate) fn align(t: &DataType) -> char {
         },
     }
 }
-
-fn expr_mentions(expr: &str, col: &str) -> bool {
-    let bytes = expr.as_bytes();
-    let mut i = 0;
-    while let Some(p) = expr[i..].find(col) {
-        let s = i + p;
-        let e = s + col.len();
-        let before = s == 0 || !(bytes[s - 1].is_ascii_alphanumeric() || bytes[s - 1] == b'_');
-        let after = e >= bytes.len() || !(bytes[e].is_ascii_alphanumeric() || bytes[e] == b'_');
-        if before && after {
-            return true;
-        }
-        i = e;
-    }
-    false
-}
-
 fn constraint_row(ctx: &ExecCtx, cat: &Catalog, t: &Arc<Table>, con: &super::Constraint) -> Row {
     let action = |a: &FkAction| c(a.code());
     let (deferrable, deferred) = con.deferral();
@@ -7465,16 +7384,10 @@ fn constraint_row(ctx: &ExecCtx, cat: &Catalog, t: &Arc<Table>, con: &super::Con
             (Some(k), None, 0, c(' '), c(' '), c(' '), *index, N)
         }
         ConstraintKind::Check { expr, .. } => {
-            let cols: Vec<i64> = t
-                .live_columns()
-                .filter(|(_, col)| expr_mentions(expr, &col.name))
-                .map(|(i, _)| i as i64 + 1)
-                .collect();
+            let cols: Vec<i64> = super::depend::check_columns(ctx, t, expr).into_iter().map(i64::from).collect();
             // (Its node tree; the expression's text beyond what that models.)
-            let shown = crate::sql::nodetree::table_expr_tree(ctx, t, expr, crate::sql::nodetree::StoredTree::Condition, false)
-                .or_else(|| stored_expr(ctx, t, expr, Stored::Condition, false))
-                .unwrap_or_else(|| expr.clone());
-            (Some(cols), None, 0, c(' '), c(' '), c(' '), 0, nm(shown))
+            let shown = def_node_tree(ctx, Place::Check(t), expr).unwrap_or_else(|| def_shown(ctx, Place::Check(t), expr, false));
+            ((!cols.is_empty()).then_some(cols), None, 0, c(' '), c(' '), c(' '), 0, nm(shown))
         }
         ConstraintKind::NotNull { column } => (
             Some(vec![*column as i64 + 1]),
@@ -7629,7 +7542,7 @@ pub fn exclusion_op_oids(
     ctx: &ExecCtx,
     t: &Arc<Table>,
     ix: &super::Index,
-    ops: &[String],
+    ops: &[super::Def],
 ) -> Vec<u32> {
     ix.columns
         .iter()
@@ -7637,12 +7550,9 @@ pub fn exclusion_op_oids(
         .map(|(c, op)| {
             let ty = match &c.key {
                 IndexKey::Column(i) => Some(t.columns[*i].ty.clone()),
-                IndexKey::Expr(e) => {
-                    crate::sql::ruleutils::stored_expr_type(ctx, t, e, Stored::Plain)
-                }
+                IndexKey::Expr(e) => def_tree(ctx, Place::Key(t), e).map(|e| e.ty()),
             };
-            ty.and_then(|ty| crate::sql::func::resolve_binop(op, &ty, &ty).ok())
-                .map_or(0, |r| crate::sql::func::oper_row(op, &r.def).oid)
+            ty.and_then(|ty| crate::sql::ruleutils::exclusion_operator(ctx, &ty, op)).map_or(0, |o| o.0)
         })
         .collect()
 }
@@ -8126,12 +8036,6 @@ pub fn builtin_shdescription(
         .map(|r| super::static_rows::text_at(r, 2).to_string())
 }
 
-/// A column default as `pg_get_expr(adbin, adrelid)` prints it.
-/// A column default's text as pg_get_expr shows it (`d` under the column's type `ty`).
-pub(crate) fn shown_default(ctx: &ExecCtx, t: &Arc<Table>, d: &str, ty: &DataType) -> String {
-    stored_expr(ctx, t, d, Stored::Default(ty), false).unwrap_or_else(|| d.to_string())
-}
-
 #[allow(clippy::too_many_arguments)]
 /// An interval column's fields (`_pg_interval_type`: intervaltypmodout's), None for all.
 fn interval_fields(ty: &DataType) -> Option<&'static str> {
@@ -8224,7 +8128,7 @@ fn info_column(
                     .unwrap_or_default(),
                 cat.enums
                     .get(oid)
-                    .map_or_else(|| format!("_{n}"), |e| cat.array_typname(e.array_oid, &e.name)),
+                    .map_or_else(|| format!("_{}", &**n), |e| cat.array_typname(e.array_oid, &e.name)),
             )
         }
         t => {

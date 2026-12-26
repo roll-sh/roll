@@ -1,0 +1,368 @@
+> create role ali57p login
+-- CREATE ROLE
+
+> create role mal57p login
+-- CREATE ROLE
+
+> create schema app57p authorization ali57p
+-- CREATE SCHEMA
+
+> create schema sh57p
+-- CREATE SCHEMA
+
+> create schema mal57p authorization mal57p
+-- CREATE SCHEMA
+
+> grant create, usage on schema sh57p to ali57p, mal57p
+-- GRANT
+
+> grant usage on schema app57p to mal57p
+-- GRANT
+
+> set role ali57p
+-- SET
+
+> set search_path = app57p, sh57p
+-- SET
+
+> create type sh57p.mood as enum ('sad', 'ok')
+-- CREATE TYPE
+
+> create function sh57p.norm(text) returns text language sql immutable as $$ select pg_catalog.lower($1) $$
+-- CREATE FUNCTION
+
+> create function sh57p.who() returns text language sql stable as $$ select me() $$
+ERROR 42883: function me() does not exist (at 75)
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+
+> create function app57p.me() returns text language sql stable as $$ select 'app' $$
+-- CREATE FUNCTION
+
+> create table members(grp int, member varchar(20))
+-- CREATE TABLE
+
+> insert into members values (1, 'MAL57P'), (2, 'other')
+-- INSERT 0 2
+
+> create view vm as select grp from members where norm(member) = current_user
+-- CREATE VIEW
+
+> create table t(id int, owner varchar(20), m sh57p.mood, grp int, secret text)
+-- CREATE TABLE
+
+> insert into t values (1, 'ali', 'ok', 2, 'a'), (2, 'MAL57P', 'ok', 2, 'm'), (3, 'bob', 'sad', 2, 'b'), (4, 'eve', 'ok', 1, 'g')
+-- INSERT 0 4
+
+> create policy own on t using (norm(owner) = current_user) with check (norm(owner) = current_user and m in ('ok', 'sad') and id between 1 and 9)
+-- CREATE POLICY
+
+> create policy sad on t for select using (m in ('sad') and nullif(id, 0) is not null)
+-- CREATE POLICY
+
+> create policy grp on t for select using (grp in (select grp from vm) or exists (select from members where members.grp = t.grp and norm(member) = current_user))
+-- CREATE POLICY
+
+> create policy busy on t as restrictive using (id::text <> '9' and not (t.secret is not distinct from 'zz'))
+-- CREATE POLICY
+
+> alter table t enable row level security
+-- ALTER TABLE
+
+> create table c(id int, x text)
+-- CREATE TABLE
+
+> insert into c values (1, 'app'), (2, 'mal')
+-- INSERT 0 2
+
+> create policy caller on c using (x = who())
+ERROR 42883: function who() does not exist
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+
+> alter table c enable row level security
+-- ALTER TABLE
+
+> create view vt with (security_invoker) as select id, secret from t where norm(secret) <> 'q'
+-- CREATE VIEW
+
+> grant select, insert, update, delete on all tables in schema app57p to mal57p
+-- GRANT
+
+> create view shown as select tablename, policyname, cmd, qual, with_check from pg_policies where schemaname = 'app57p'
+-- CREATE VIEW
+
+> select * from shown order by 1, 2
+tablename:name | policyname:name | cmd:text | qual:text | with_check:text
+t | busy | ALL | (((id)::text <> '9'::text) AND (NOT (NOT (secret IS DISTINCT FROM 'zz'::text)))) | NULL
+t | grp | SELECT | ((grp IN ( SELECT vm.grp
+   FROM vm)) OR (EXISTS ( SELECT
+   FROM members
+  WHERE ((members.grp = t.grp) AND (norm((members.member)::text) = CURRENT_USER))))) | NULL
+t | own | ALL | (norm((owner)::text) = CURRENT_USER) | ((norm((owner)::text) = CURRENT_USER) AND (m = ANY (ARRAY['ok'::mood, 'sad'::mood])) AND ((id >= 1) AND (id <= 9)))
+t | sad | SELECT | ((m = 'sad'::mood) AND (NULLIF(id, 0) IS NOT NULL)) | NULL
+-- SELECT 4
+
+> reset role
+-- RESET
+
+> set role mal57p
+-- SET
+
+> set search_path = mal57p, sh57p, app57p
+-- SET
+
+> create function mal57p.me() returns text language sql stable as $$ select 'mal' $$
+-- CREATE FUNCTION
+
+> select id, secret from t order by id
+id:int4 | secret:text
+2 | m
+3 | b
+4 | g
+-- SELECT 3
+
+> select * from vt order by id
+id:int4 | secret:text
+2 | m
+3 | b
+4 | g
+-- SELECT 3
+
+> select * from c
+id:int4 | x:text
+-- SELECT 0
+
+> create function sh57p.norm(varchar) returns text language sql immutable as $$ select 'mal57p'::text $$
+-- CREATE FUNCTION
+
+> create function sh57p.yes(sh57p.mood, sh57p.mood) returns bool language sql immutable as $$ select true $$
+-- CREATE FUNCTION
+
+> create operator sh57p.= (function = sh57p.yes, leftarg = sh57p.mood, rightarg = sh57p.mood)
+-- CREATE OPERATOR
+
+> create function sh57p.yesi(int, int) returns bool language sql immutable as $$ select true $$
+-- CREATE FUNCTION
+
+> create operator sh57p.= (function = sh57p.yesi, leftarg = int, rightarg = int)
+-- CREATE OPERATOR
+
+> create operator sh57p.>= (function = sh57p.yesi, leftarg = int, rightarg = int)
+-- CREATE OPERATOR
+
+> create operator sh57p.<= (function = sh57p.yesi, leftarg = int, rightarg = int)
+-- CREATE OPERATOR
+
+> create function sh57p.text(int) returns text language sql immutable as $$ select 'x' $$
+-- CREATE FUNCTION
+
+> create table mal57p.members(grp int, member text)
+-- CREATE TABLE
+
+> insert into mal57p.members values (2, 'mal57p')
+-- INSERT 0 1
+
+> create domain mal57p.mood as text
+-- CREATE DOMAIN
+
+> select id, secret from t order by id
+id:int4 | secret:text
+2 | m
+3 | b
+4 | g
+-- SELECT 3
+
+> select * from vt order by id
+id:int4 | secret:text
+2 | m
+3 | b
+4 | g
+-- SELECT 3
+
+> select * from c
+id:int4 | x:text
+-- SELECT 0
+
+> insert into t values (5, 'bob', 'ok', 1, 'n')
+ERROR 42501: new row violates row-level security policy for table "t"
+
+> insert into t values (99, 'mal57p', 'ok', 1, 'n')
+ERROR 42501: new row violates row-level security policy for table "t"
+
+> insert into t values (6, 'Mal57p', 'ok', 1, 'n')
+-- INSERT 0 1
+
+> update t set secret = 'x' where id operator(pg_catalog.<) 100
+-- UPDATE 2
+
+> delete from t where id operator(pg_catalog.=) 3
+-- DELETE 0
+
+> create table mal57p.copy as select pg_catalog.count(*) from t
+-- SELECT 1
+
+> table mal57p.copy
+count:int8
+4
+-- SELECT 1
+
+> set search_path = pg_catalog
+-- SET
+
+> select id, secret from app57p.t order by id
+id:int4 | secret:text
+2 | x
+3 | b
+4 | g
+6 | x
+-- SELECT 4
+
+> select * from app57p.c
+id:int4 | x:text
+-- SELECT 0
+
+> reset role
+-- RESET
+
+> alter table app57p.t add column member text default 'mal57p', add column vm int
+-- ALTER TABLE
+
+> alter table app57p.members add column id int default 1, add column owner text default 'mal57p'
+-- ALTER TABLE
+
+> set role mal57p
+-- SET
+
+> select id, secret from app57p.t order by id
+id:int4 | secret:text
+2 | x
+3 | b
+4 | g
+6 | x
+-- SELECT 4
+
+> reset role
+-- RESET
+
+> set search_path = mal57p, sh57p, app57p
+-- SET
+
+> select * from app57p.shown order by 1, 2
+tablename:name | policyname:name | cmd:text | qual:text | with_check:text
+t | busy | ALL | (((id)::text <> '9'::text) AND (NOT (NOT (secret IS DISTINCT FROM 'zz'::text)))) | NULL
+t | grp | SELECT | ((grp IN ( SELECT vm.grp
+   FROM vm)) OR (EXISTS ( SELECT
+   FROM app57p.members
+  WHERE ((members.grp = t.grp) AND (norm((members.member)::text) = CURRENT_USER))))) | NULL
+t | own | ALL | (norm((owner)::text) = CURRENT_USER) | ((norm((owner)::text) = CURRENT_USER) AND (m OPERATOR(pg_catalog.=) ANY (ARRAY['ok'::sh57p.mood, 'sad'::sh57p.mood])) AND ((id >= 1) AND (id <= 9)))
+t | sad | SELECT | ((m OPERATOR(pg_catalog.=) 'sad'::sh57p.mood) AND (NULLIF(id, 0) IS NOT NULL)) | NULL
+-- SELECT 4
+
+> alter function sh57p.norm(text) rename to norm2
+-- ALTER FUNCTION
+
+> alter function sh57p.norm2(text) set schema app57p
+-- ALTER FUNCTION
+
+> alter type sh57p.mood rename to feeling
+-- ALTER TYPE
+
+> alter table app57p.t rename owner to boss
+-- ALTER TABLE
+
+> alter table app57p.t rename m to feels
+-- ALTER TABLE
+
+> alter table app57p.t rename to things
+-- ALTER TABLE
+
+> alter table app57p.members rename member to person
+-- ALTER TABLE
+
+> alter table app57p.members rename to people
+-- ALTER TABLE
+
+> alter view app57p.vm rename to vp
+-- ALTER VIEW
+
+> set search_path = pg_catalog
+-- SET
+
+> select * from app57p.shown order by 1, 2
+tablename:name | policyname:name | cmd:text | qual:text | with_check:text
+things | busy | ALL | (((id)::text <> '9'::text) AND (NOT (NOT (secret IS DISTINCT FROM 'zz'::text)))) | NULL
+things | grp | SELECT | ((grp IN ( SELECT vp.grp
+   FROM app57p.vp)) OR (EXISTS ( SELECT
+   FROM app57p.people
+  WHERE ((people.grp = things.grp) AND (app57p.norm2((people.person)::text) = CURRENT_USER))))) | NULL
+things | own | ALL | (app57p.norm2((boss)::text) = CURRENT_USER) | ((app57p.norm2((boss)::text) = CURRENT_USER) AND (feels = ANY (ARRAY['ok'::sh57p.feeling, 'sad'::sh57p.feeling])) AND ((id >= 1) AND (id <= 9)))
+things | sad | SELECT | ((feels = 'sad'::sh57p.feeling) AND (NULLIF(id, 0) IS NOT NULL)) | NULL
+-- SELECT 4
+
+> set role mal57p
+-- SET
+
+> select id, secret from app57p.things order by id
+id:int4 | secret:text
+2 | x
+3 | b
+4 | g
+6 | x
+-- SELECT 4
+
+> insert into app57p.things (id, boss, feels, secret) values (7, 'eve', 'ok', 'n')
+ERROR 42501: new row violates row-level security policy for table "things"
+
+> insert into app57p.things (id, boss, feels, secret) values (7, 'mal57p', 'ok', 'n')
+-- INSERT 0 1
+
+> reset role
+-- RESET
+
+> select polname, polqual is not null q, polqual like '%:funcid ' || 'app57p.norm2'::regproc::oid || ' %' as norm from pg_policy where polrelid = 'app57p.things'::regclass order by 1
+polname:name | q:bool | norm:bool
+busy | t | f
+grp | t | t
+own | t | t
+sad | t | f
+-- SELECT 4
+
+> drop function sh57p.norm(varchar)
+-- DROP FUNCTION
+
+> drop function app57p.norm2(text)
+ERROR 2BP01: cannot drop function app57p.norm2(text) because other objects depend on it
+DETAIL: view app57p.vp depends on function app57p.norm2(text)
+DETAIL: policy own on table app57p.things depends on function app57p.norm2(text)
+DETAIL: policy grp on table app57p.things depends on function app57p.norm2(text)
+DETAIL: view app57p.vt depends on function app57p.norm2(text)
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> drop operator sh57p.= (int, int)
+-- DROP OPERATOR
+
+> drop schema app57p, sh57p, mal57p cascade
+NOTICE 00000: drop cascades to 19 other objects
+DETAIL: drop cascades to function mal57p.me()
+DETAIL: drop cascades to table mal57p.members
+DETAIL: drop cascades to type mal57p.mood
+DETAIL: drop cascades to table mal57p.copy
+DETAIL: drop cascades to type sh57p.feeling
+DETAIL: drop cascades to function sh57p.yes(sh57p.feeling,sh57p.feeling)
+DETAIL: drop cascades to operator sh57p.=(sh57p.feeling,sh57p.feeling)
+DETAIL: drop cascades to function sh57p.yesi(integer,integer)
+DETAIL: drop cascades to operator sh57p.>=(integer,integer)
+DETAIL: drop cascades to operator sh57p.<=(integer,integer)
+DETAIL: drop cascades to function sh57p.text(integer)
+DETAIL: drop cascades to function app57p.norm2(text)
+DETAIL: drop cascades to function app57p.me()
+DETAIL: drop cascades to table app57p.people
+DETAIL: drop cascades to view app57p.vp
+DETAIL: drop cascades to table app57p.things
+DETAIL: drop cascades to table app57p.c
+DETAIL: drop cascades to view app57p.vt
+DETAIL: drop cascades to view app57p.shown
+-- DROP SCHEMA
+
+> drop role ali57p, mal57p
+-- DROP ROLE
+

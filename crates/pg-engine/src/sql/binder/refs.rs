@@ -82,6 +82,8 @@ pub struct RefLog {
     pub colls: Vec<(i32, u32)>,
     /// Target columns of INSERT / UPDATE SET: (ResTarget location, relation, attnum).
     pub targets: Vec<(i32, u32, i16)>,
+    /// Columns that are conflict targets by name: (InferClause location, which of its elements, relation, attnum).
+    pub infers: Vec<(i32, usize, u32, i16)>,
     /// WITH query names (a relation renamed to one of them must stay qualified).
     pub ctes: Vec<String>,
     /// Select-list stars (ColumnRef location) and the references naming the columns they

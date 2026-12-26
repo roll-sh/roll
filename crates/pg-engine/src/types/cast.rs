@@ -11,7 +11,7 @@ use crate::error::{Error, Result, code};
 use crate::{bail, err};
 use std::sync::Arc;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
 pub enum CastContext {
     Implicit,
     Assignment,
@@ -23,6 +23,40 @@ thread_local! {
     /// against: (source, target, context). See `set_user_casts`.
     static USER_CASTS: std::cell::RefCell<Vec<(u32, u32, CastContext)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Which made casts there are for what is being bound.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum CastWorld {
+    /// The catalog's (`set_user_casts`).
+    #[default]
+    Catalog,
+    /// The catalog's, those found noted: a definition is being made, and its table keeps them.
+    Noting(Vec<(u32, u32, CastContext)>),
+    /// Exactly these: a stored definition's, as they were when it was made. (Which type a CASE
+    /// has, what a polymorphic function takes, depends on them too.)
+    Frozen(Vec<(u32, u32, CastContext)>),
+}
+
+thread_local! {
+    static WORLD: std::cell::RefCell<CastWorld> = const { std::cell::RefCell::new(CastWorld::Catalog) };
+}
+
+/// Run `f` in `world`.
+pub(crate) fn in_world<T>(world: CastWorld, f: impl FnOnce() -> T) -> T {
+    struct Back(CastWorld);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            replace_world(std::mem::take(&mut self.0));
+        }
+    }
+    let _back = Back(replace_world(world));
+    f()
+}
+
+/// `world` from now on; the one before.
+pub(crate) fn replace_world(world: CastWorld) -> CastWorld {
+    WORLD.with(|w| w.replace(world))
 }
 
 /// Make the catalog's made casts the ones `cast_context` knows (a binder over it starts).
@@ -50,15 +84,26 @@ pub fn set_user_casts<'a>(casts: impl Iterator<Item = &'a crate::catalog::userob
 
 /// Whether the catalog the binder runs over has made casts (`set_user_casts`).
 pub fn has_user_casts() -> bool {
-    USER_CASTS.with(|u| !u.borrow().is_empty())
+    WORLD.with(|w| match &*w.borrow() {
+        CastWorld::Frozen(casts) => !casts.is_empty(),
+        _ => USER_CASTS.with(|u| !u.borrow().is_empty()),
+    })
 }
 
 fn user_cast_context(from: u32, to: u32) -> Option<CastContext> {
-    USER_CASTS.with(|u| {
-        u.borrow()
-            .iter()
-            .find(|c| c.0 == from && c.1 == to)
-            .map(|c| c.2)
+    let of = |casts: &[(u32, u32, CastContext)]| casts.iter().find(|c| c.0 == from && c.1 == to).copied();
+    WORLD.with(|w| {
+        let mut w = w.borrow_mut();
+        let found = match &*w {
+            CastWorld::Frozen(casts) => of(casts),
+            _ => USER_CASTS.with(|u| of(&u.borrow())),
+        };
+        if let (CastWorld::Noting(noted), Some(c)) = (&mut *w, found)
+            && !noted.contains(&c)
+        {
+            noted.push(c);
+        }
+        found.map(|c| c.2)
     })
 }
 

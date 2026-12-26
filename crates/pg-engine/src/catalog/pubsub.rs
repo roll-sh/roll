@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 pub struct PubRel {
     pub oid: u32,
     pub rel: u32,
-    /// The row filter (prqual), as SQL over the table's columns.
-    pub qual: Option<String>,
+    /// The row filter (prqual), over the table's columns.
+    pub qual: Option<super::Def>,
     /// The column list (prattrs), as attribute numbers in the order written.
     pub cols: Option<Vec<i16>>,
 }
@@ -93,9 +93,9 @@ pub enum RiCmd {
     Delete,
 }
 
-/// The names of the columns a row filter (stored SQL) mentions.
-fn filter_columns(qual: &str) -> Vec<String> {
-    let Ok(n) = crate::sql::binder::ast::parse_expr(qual) else {
+/// The names of the columns a row filter mentions.
+fn filter_columns(qual: &super::Def) -> Vec<String> {
+    let Ok(n) = qual.look_expr() else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -182,7 +182,7 @@ impl Catalog {
             // pub_rf_contains_invalid_column.
             if !p.all_tables
                 && !full
-                && let Some(q) = entry.and_then(|r| r.qual.as_deref())
+                && let Some(q) = entry.and_then(|r| r.qual.as_ref())
             {
                 let bad = filter_columns(q).iter().any(|c| {
                     t.column_index(c).is_none_or(|i| !key.contains(&i))

@@ -219,7 +219,7 @@ impl Collation {
         };
         Ok(Collation {
             oid: def.oid,
-            name: def.name.clone(),
+            name: identity(def),
             provider: def.provider,
             deterministic: def.deterministic,
             ctype,
@@ -570,12 +570,58 @@ pub fn by_oid(cat: &crate::catalog::Catalog, oid: u32) -> Option<Arc<Collation>>
     def_by_oid(cat, oid).and_then(|d| get(&d).ok())
 }
 
-/// A collation's definition by (unqualified) name.
-pub fn def_by_name(cat: &crate::catalog::Catalog, name: &str) -> Option<CollationDef> {
-    if let Some(d) = cat.collations.values().find(|d| d.name == name) {
-        return Some((**d).clone());
+/// What the engine keeps of a collation (a column's, an index key's, a COLLATE's): a built-in one's
+/// name; a CREATE COLLATION one's oid after a NUL, which no name a user writes can hold. Two
+/// schemas' collations of one name are two, and one that is renamed stays itself.
+pub fn identity(d: &CollationDef) -> String {
+    if d.oid < crate::catalog::FIRST_USER_OID { d.name.clone() } else { format!("\0{}", d.oid) }
+}
+
+pub(crate) fn identity_oid(id: &str) -> Option<u32> {
+    id.strip_prefix('\0')?.parse().ok()
+}
+
+/// The identity of the collation `names` means along the path.
+pub fn named(cat: &crate::catalog::Catalog, search_path: &[String], names: &[String]) -> Option<String> {
+    resolve(cat, search_path, names).map(|d| identity(&d))
+}
+
+/// A collation's definition by its `identity`.
+pub fn def_by_name(cat: &crate::catalog::Catalog, id: &str) -> Option<CollationDef> {
+    match identity_oid(id) {
+        Some(oid) => cat.collations.get(&oid).map(|d| (**d).clone()),
+        None => static_by_name(id).cloned(),
     }
-    static_by_name(name).cloned()
+}
+
+/// get_collation_name of an `identity`: the bare name.
+pub fn plain_name(cat: &crate::catalog::Catalog, id: &str) -> String {
+    match identity_oid(id) {
+        Some(oid) => cat.collations.get(&oid).map_or_else(|| oid.to_string(), |d| d.name.clone()),
+        None => id.to_string(),
+    }
+}
+
+/// `plain_name` over the running statement's catalog, for messages.
+pub fn label(id: &str) -> String {
+    if identity_oid(id).is_none() {
+        return id.to_string();
+    }
+    crate::session::current::with_current(|c| c.txn.try_borrow().ok().map(|t| plain_name(&t.catalog(), id)))
+        .flatten()
+        .unwrap_or_else(|| id.trim_start_matches('\0').to_string())
+}
+
+/// generate_collation_name of an `identity`: quoted, with its schema when the path doesn't find it.
+pub fn shown(cat: &crate::catalog::Catalog, search_path: &[String], id: &str) -> String {
+    let _open = crate::catalog::seal::seal(false);
+    use crate::catalog::quote_ident;
+    match identity_oid(id).and_then(|oid| cat.collations.get(&oid)) {
+        Some(d) if resolve(cat, search_path, std::slice::from_ref(&d.name)).is_none_or(|f| f.oid != d.oid) => {
+            format!("{}.{}", quote_ident(cat.schema_name(d.namespace)), quote_ident(&d.name))
+        }
+        _ => quote_ident(&plain_name(cat, id)),
+    }
 }
 
 /// A collation's definition by oid.
@@ -878,7 +924,7 @@ pub fn nondeterministic_search_error() -> Error {
 /// Whether a (possibly schema-qualified) collation name resolves.
 pub fn exists(cat: &crate::catalog::Catalog, names: &[String]) -> bool {
     match names {
-        [name] => def_by_name(cat, name).is_some(),
+        [name] => static_by_name(name).is_some() || cat.collations.values().any(|d| d.name == *name),
         [_, ..] => resolve(cat, &[], names).is_some(),
         [] => false,
     }
@@ -890,6 +936,7 @@ pub fn resolve(
     search_path: &[String],
     names: &[String],
 ) -> Option<CollationDef> {
+    crate::catalog::seal::by_name("collation", names.last().map_or("", String::as_str));
     let in_schema = |ns: u32, name: &str| -> Option<CollationDef> {
         if ns == crate::catalog::PG_CATALOG_OID
             && let Some(d) = static_by_name(name)

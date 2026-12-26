@@ -1,0 +1,194 @@
+== a pinned transaction reads the definitions as others left them
+s2: BEGIN
+  s2 <- ok
+s2: CREATE TABLE z(i int)
+  s2 <- ok
+s1: ALTER TABLE lst RENAME COLUMN x TO y; ALTER TABLE lst RENAME TO lst2; ALTER FUNCTION f(int) RENAME TO g; CREATE FUNCTION f(int) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT true'; CREATE TABLE lst(x int); INSERT INTO lst VALUES (3)
+  s1 <- ok
+s2: SELECT * FROM v ORDER BY 1
+  s2 <- 1|t ; 2|t
+s2: SET LOCAL ROLE rvo
+  s2 <- ok
+s2: SELECT * FROM t
+  s2 <- 1|1
+s2: RESET ROLE
+  s2 <- ok
+s1: ALTER TABLE t ADD CONSTRAINT d CHECK (g(a))
+  s1 waits
+s2: INSERT INTO t VALUES (50,50)
+  s2 <- ok
+s2: ROLLBACK
+  s1 <- ok
+  s2 <- ok
+F1= c|CHECK ((a < 100)) ; d|CHECK (g(a))
+F2= p|(a IN ( SELECT lst2.y AS x    FROM lst2))
+F3=  SELECT y AS x,     g(y) AS y    FROM lst2;
+== both change the table, one its definitions
+s2: BEGIN
+  s2 <- ok
+s2: CREATE TABLE z(i int)
+  s2 <- ok
+s2: COMMENT ON TABLE t IS 'c'
+  s2 <- ok
+s1: ALTER TABLE lst RENAME TO lst2; ALTER POLICY p ON t USING (a IN (SELECT x FROM lst2 WHERE f(x)))
+  s1 waits
+s2: ALTER TABLE t ADD c int
+  s2 <- ok
+s2: ALTER TABLE t ADD CONSTRAINT d CHECK (f(a))
+  s2 <- ok
+s2: COMMIT
+  s1 <- ok
+  s2 <- ok
+F4= c|CHECK ((a < 100)) ; d|CHECK (f(a))
+F5= p|(a IN ( SELECT lst2.x    FROM lst2   WHERE f(lst2.x)))
+F6=  SELECT x,     f(x) AS y    FROM lst2;
+== what a CHECK calls is dropped meanwhile
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t ADD CONSTRAINT d CHECK (f(a) AND a === a)
+  s1 <- ok
+s2: DROP FUNCTION f(int) CASCADE
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F7= c|CHECK ((a < 100))
+F8= p|(a IN ( SELECT lst.x    FROM lst))
+F9= ERR 42P01 relation "v" does not exist
+== what a policy calls
+s1: BEGIN
+  s1 <- ok
+s1: CREATE POLICY q ON t USING (o.f(b))
+  s1 <- ok
+s2: DROP FUNCTION o.f(int)
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 2BP01 cannot drop function o.f(integer) because other objects depend on it
+F7
+F10= p|(a IN ( SELECT lst.x    FROM lst)) ; q|o.f(b)
+F11=  SELECT x,     f(x) AS y    FROM lst;
+== what an index and a trigger's condition call
+s1: BEGIN
+  s1 <- ok
+s1: CREATE INDEX ON t ((o.f(b))) WHERE b === 1
+  s1 <- ok
+s2: DROP OPERATOR === (int, int)
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 2BP01 cannot drop operator ===(integer,integer) because other objects depend on it
+F7
+F8
+F11
+== what a view and a rule read
+s1: BEGIN
+  s1 <- ok
+s1: CREATE VIEW w AS SELECT o.f(1); CREATE RULE r AS ON INSERT TO lst DO ALSO SELECT o.f(2)
+  s1 <- ok
+s2: DROP FUNCTION o.f(int)
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 2BP01 cannot drop function o.f(integer) because other objects depend on it
+F7
+F8
+F11
+== dropped first
+s1: BEGIN
+  s1 <- ok
+s1: DROP FUNCTION o.f(int)
+  s1 <- ok
+s2: ALTER TABLE t ADD CONSTRAINT d CHECK (o.f(a))
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42704 referenced function was concurrently dropped
+F7
+F8
+F11
+== ALTER TYPE first
+s1: CREATE TYPE ct AS (a int, b int); CREATE TABLE tt OF ct; INSERT INTO tt VALUES (1,2)
+  s1 <- ok
+s2: BEGIN
+  s2 <- ok
+s2: ALTER TYPE ct RENAME ATTRIBUTE b TO bb CASCADE
+  s2 <- ok
+s1: CREATE VIEW w AS SELECT tt.a, NULL::ct AS n FROM tt
+  s1 waits
+s2: COMMIT
+  s1 <- ok
+  s2 <- ok
+s1: SELECT pg_get_viewdef('w')
+  s1 <-  SELECT a,     NULL::ct AS n    FROM tt;
+s1: DROP VIEW w
+  s1 <- ok
+s1: DROP TYPE ct CASCADE
+  s1 <- ok
+F7
+F8
+F11
+== a CHECK over the type, and its DROP
+s1: CREATE TYPE ct AS (a int, b int); CREATE TABLE tt OF ct
+  s1 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t ADD CONSTRAINT d CHECK ((ROW(a,b)::ct).a < 50)
+  s1 <- ok
+s2: DROP TYPE ct CASCADE
+  s2 waits
+s3: ALTER TYPE ct RENAME ATTRIBUTE a TO aa CASCADE
+  s3 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+  s3 <- ok
+s1: DROP TABLE IF EXISTS tt
+  s1 <- ok
+s1: DROP TYPE IF EXISTS ct CASCADE
+  s1 <- ok
+F7
+F8
+F11
+== a view that names a type's attribute, beside an ALTER TYPE that waits for a typed table it reads: a deadlock
+s1: CREATE TYPE ct AS (a int, b int); CREATE TABLE tt OF ct; INSERT INTO tt VALUES (1,2)
+  s1 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: SELECT * FROM tt
+  s1 <- 1|2
+s2: ALTER TYPE ct DROP ATTRIBUTE b CASCADE
+  s2 waits
+s1: +CREATE VIEW w AS SELECT (ROW(1,2)::ct).b FROM tt
+  s1 <- ok
+s1: ROLLBACK
+  s1 <- ok
+  s2 <- ERR 40P01 deadlock detected
+s1: SELECT * FROM tt
+  s1 <- 1|2
+s1: DROP TYPE ct CASCADE
+  s1 <- ok
+F7
+F8
+F11
+== the view reads the typed table alone
+s1: CREATE TYPE ct AS (a int, b int); CREATE TABLE tt OF ct; INSERT INTO tt VALUES (1,2)
+  s1 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: SELECT * FROM tt
+  s1 <- 1|2
+s2: ALTER TYPE ct DROP ATTRIBUTE b CASCADE
+  s2 waits
+s1: CREATE VIEW w AS SELECT a, b FROM tt
+  s1 <- ok
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+s1: SELECT * FROM w
+  s1 <- ERR 42P01 relation "w" does not exist
+s1: DROP TYPE ct CASCADE
+  s1 <- ok
+F7
+F8
+F11

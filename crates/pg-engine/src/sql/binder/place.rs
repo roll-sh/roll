@@ -1,0 +1,163 @@
+//! Where a definition's expression stands: what its names reach, and what its value becomes.
+//!
+//! PostgreSQL stores each as a tree that was analyzed once (cookDefault, cookConstraint,
+//! transformIndexStmt, domainAddCheckConstraint, CreateTriggerFiringOn, ...). Here one is a text and a
+//! table of what its names mean (`catalog::Def`), and `bind_def_at` is the only way to bind it.
+
+use super::{Binder, Clause, Level, Scope, derived_rel, table_rel};
+use crate::catalog::{Def, Table};
+use crate::error::Result;
+use crate::sql::expr::Expr;
+use crate::sql::plan::OutCol;
+use crate::types::DataType;
+use pg_query::protobuf::Node;
+use std::sync::Arc;
+
+#[derive(Clone, Copy)]
+pub enum Place<'t> {
+    /// A table's CHECK.
+    Check(&'t Arc<Table>),
+    /// An index's predicate, a publication's row filter.
+    Predicate(&'t Arc<Table>),
+    /// A key of an index or a partition key, an expression with statistics.
+    Key(&'t Arc<Table>),
+    Policy(&'t Arc<Table>),
+    /// A generated column's expression: the table, the column's type and name.
+    Generated(&'t Arc<Table>, &'t DataType, &'t str),
+    /// A default of a column, domain or parameter: over nothing, assigned to this type and name.
+    Default(&'t DataType, &'t str),
+    /// A CHECK of a domain over this type.
+    Domain(&'t DataType),
+    /// A trigger's WHEN, over OLD and NEW.
+    When(&'t Arc<Table>),
+    /// An exclusion constraint's operator, `a = b` over two values of its key's type.
+    Exclude(&'t DataType),
+}
+
+impl<'t> Place<'t> {
+    /// Column `i` of `t`'s default or generation expression.
+    pub fn column(t: &'t Arc<Table>, i: usize) -> Place<'t> {
+        let c = &t.columns[i];
+        if c.generated.is_some() { Place::Generated(t, &c.ty, &c.name) } else { Place::Default(&c.ty, &c.name) }
+    }
+
+    /// Input parameter `i` of `f`'s default.
+    pub fn arg(f: &'t crate::catalog::Function, i: usize) -> Place<'t> {
+        let (name, ty) = &f.args[i];
+        Place::Default(ty, name.as_deref().unwrap_or_default())
+    }
+
+    /// The table whose columns its names reach.
+    pub fn table(self) -> Option<&'t Arc<Table>> {
+        match self {
+            Place::Check(t) | Place::Predicate(t) | Place::Key(t) | Place::Policy(t) | Place::Generated(t, ..) | Place::When(t) => Some(t),
+            Place::Default(..) | Place::Domain(_) | Place::Exclude(_) => None,
+        }
+    }
+
+    /// Whether every column it names is its table's: written without the table's name then, so that a
+    /// copy means the copy's. (A policy has subqueries, and no copies.)
+    pub fn own_columns_only(self) -> bool {
+        matches!(self, Place::Check(_) | Place::Predicate(_) | Place::Key(_) | Place::Generated(..))
+    }
+
+    pub fn clause(self) -> Clause {
+        match self {
+            Place::Check(_) | Place::Domain(_) => Clause::Check,
+            Place::Predicate(_) => Clause::IndexPredicate,
+            Place::Key(_) => Clause::IndexExpr,
+            Place::Policy(_) => Clause::Policy,
+            Place::Generated(..) => Clause::Generated,
+            Place::Default(..) => Clause::Default,
+            Place::When(_) | Place::Exclude(_) => Clause::Where,
+        }
+    }
+}
+
+/// The text of the operator `names` as a definition at `Place::Exclude`.
+pub fn exclusion_text(names: &[String]) -> String {
+    match names {
+        [schema, op] => format!("a OPERATOR({}.{op}) b", crate::catalog::quote_ident(schema)),
+        _ => format!("a {} b", names.last().map_or("=", String::as_str)),
+    }
+}
+
+impl Binder<'_, '_> {
+    /// Bind the stored definition `d`: its names mean what they meant when it was made.
+    pub(crate) fn bind_def_at(&mut self, place: Place, d: &Def) -> Result<Expr> {
+        if let Some(e) = self.stand_in(place) {
+            return Ok(e);
+        }
+        let node = d.look_expr()?;
+        super::decisions::beside_the_search(self, d, |b| b.bind_at(place, &node).map(|_| ()));
+        self.with_mode(d.mode(), |b| b.bind_at(place, &node)).0
+    }
+
+    /// What another stored definition is while one is followed through a rename: that asks for its own names only,
+    /// and the other may not have been followed yet (a table's CHECK, read for the view over it).
+    fn stand_in(&self, place: Place) -> Option<Expr> {
+        use crate::types::{DataType, Value};
+        self.mode.renames().then(|| {
+            let ty = match place {
+                Place::Generated(_, ty, _) | Place::Default(ty, _) => ty.clone(),
+                Place::Key(_) => DataType::Text,
+                Place::Check(_) | Place::Predicate(_) | Place::Policy(_) | Place::Domain(_) | Place::When(_) | Place::Exclude(_) => DataType::Bool,
+            };
+            Expr::Const(Value::Null, ty)
+        })
+    }
+
+    /// Bind an expression where it stands, its names found by the binder's mode.
+    pub(crate) fn bind_at(&mut self, place: Place, n: &Node) -> Result<Expr> {
+        match place {
+            Place::Check(t) | Place::Predicate(t) => {
+                let e = self.bind_here_over(t, n, place.clause())?;
+                self.coerce_bool(e, if matches!(place, Place::Check(_)) { "CHECK" } else { "WHERE" })
+            }
+            Place::Key(t) => self.bind_here_over(t, n, place.clause()),
+            Place::Policy(t) => self.policy_expr(t, n, Some(t.columns.len())),
+            Place::Generated(t, ty, name) => {
+                let e = self.bind_here_over(t, n, place.clause())?;
+                self.coerce_assign(e, ty, name)
+            }
+            Place::Default(ty, name) => {
+                let e = self.level_of_its_own(Scope::default(), |b| b.in_clause(place.clause(), |b| b.bind_expr(n)))?;
+                self.coerce_default(e, ty, name)
+            }
+            Place::Domain(base) => self.bind_domain_check(n, base),
+            Place::When(t) => self.bind_trigger_when(t, n, false),
+            Place::Exclude(ty) => {
+                let cols = [OutCol::new("a", ty.clone()), OutCol::new("b", ty.clone())];
+                self.level_of_its_own(Scope { rels: vec![derived_rel("", &cols, 0)] }, |b| b.in_clause(place.clause(), |b| b.bind_expr(n)))
+            }
+        }
+    }
+
+    /// `apart`, in a level of its own.
+    pub(crate) fn level_of_its_own<T>(&mut self, scope: Scope, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.levels.push(Level::new());
+        let r = self.apart(scope, f);
+        self.levels.pop();
+        r
+    }
+
+    /// A trigger's WHEN condition: OLD's columns at 0.., NEW's after them. To fire it (`firing`), its
+    /// virtual generated columns read as their expressions over the row, as ExecInitExpr gets them
+    /// expanded (what it depends on is the columns as written).
+    pub(crate) fn bind_trigger_when(&mut self, t: &Arc<Table>, n: &Node, firing: bool) -> Result<Expr> {
+        let mut rels = Vec::new();
+        for (name, at) in [("old", 0), ("new", t.columns.len())] {
+            let mut rel = table_rel(t, name, None);
+            self.own_columns(t, &mut rel)?;
+            if firing {
+                self.virtual_columns(t, &mut rel)?;
+            }
+            rels.append(&mut Scope { rels: vec![rel] }.shifted(at).rels);
+        }
+        // (`OLD.a` in a trigger function's UPDATE isn't ambiguous: a level of its own.)
+        self.level_of_its_own(Scope { rels }, |b| {
+            let e = b.in_clause(Clause::Where, |b| b.bind_expr(n))?;
+            b.coerce_implicit(e, &DataType::Bool)
+        })
+    }
+}

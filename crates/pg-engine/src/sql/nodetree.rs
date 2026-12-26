@@ -13,6 +13,7 @@
 use crate::catalog::system::{SysTable, collation_oid, type_collation};
 use crate::catalog::{Function, Relation, Table};
 use crate::exec::ExecCtx;
+use crate::sql::binder::place::Place;
 use crate::sql::binder::{
     Binder, Clause, Coll, CteDef, Level, Scope, ScopeCol, ScopeRel, ast, derived_rel,
     table_rel,
@@ -29,9 +30,14 @@ use std::sync::{Arc, OnceLock};
 
 /// prosqlbody of `f`, when its statements are all ones this models.
 pub fn sql_body_tree(ctx: &ExecCtx, f: &Function) -> Option<String> {
-    let kind = f.sql_body?;
-    let stmts = crate::sql::parse::parse(&f.body).ok()?;
+    let stmts = crate::sql::parse::parse_body(f).ok()?;
     let mut b = Binder::new(ctx, vec![]);
+    b.with_mode(crate::sql::binder::decisions::Mode::of_body(f), |b| Ok(body_tree(b, f, &stmts))).0.ok()?
+}
+
+/// `sql_body_tree` with a binder, whose mode finds the names.
+pub(crate) fn body_tree(b: &mut Binder, f: &Function, stmts: &[pb::RawStmt]) -> Option<String> {
+    let kind = f.sql_body?;
     b.deparse = true;
     b.level().barrier = true;
     let mut lvl = Level::new();
@@ -47,7 +53,7 @@ pub fn sql_body_tree(ctx: &ExecCtx, f: &Function) -> Option<String> {
     b.levels.push(lvl);
     b.fn_levels.push(1);
     let mut t = Tree {
-        b: &mut b,
+        b,
         qs: HashMap::new(),
         subst: None,
         recursive_flag: false,
@@ -79,25 +85,27 @@ pub fn sql_body_tree(ctx: &ExecCtx, f: &Function) -> Option<String> {
 pub fn view_rule_tree(
     ctx: &ExecCtx,
     cat: &Arc<crate::catalog::Catalog>,
-    query: &str,
+    query: &crate::catalog::Def,
     colnames: &[String],
 ) -> Option<String> {
-    let stmts = crate::sql::parse::parse(query).ok()?;
-    let [stmt] = stmts.as_slice() else {
-        return None;
-    };
-    let NodeEnum::SelectStmt(s) = stmt.stmt.as_deref()?.node.as_ref()? else {
-        return None;
-    };
+    let node = query.look().ok()?;
     let mut b = Binder::new(ctx, vec![]);
     b.cat = cat.clone();
+    b.with_mode(query.mode(), |b| Ok(view_rule_tree_in(b, &node, colnames))).0.ok().flatten()
+}
+
+/// `view_rule_tree` with a binder, whose mode finds the names.
+pub(crate) fn view_rule_tree_in(b: &mut Binder, node: &Node, colnames: &[String]) -> Option<String> {
+    let NodeEnum::SelectStmt(s) = node.node.as_ref()? else {
+        return None;
+    };
     b.deparse = true;
     b.level().barrier = true;
     let mut lvl = Level::new();
     lvl.barrier = true;
     b.levels.push(lvl);
     let mut t = Tree {
-        b: &mut b,
+        b,
         qs: HashMap::new(),
         subst: None,
         recursive_flag: false,
@@ -109,71 +117,31 @@ pub fn view_rule_tree(
     Some(format!("({})", q.text))
 }
 
-/// pg_policy.polqual / polwithcheck: a policy's expression over its table (range-table
-/// entry 1) as nodeToString prints it; None when it uses something this doesn't model.
-pub fn policy_expr_tree(ctx: &ExecCtx, t: &Arc<Table>, sql: &str) -> Option<String> {
-    let n = ast::parse_expr(sql).ok()?;
+/// The definition `d` as nodeToString prints the tree PostgreSQL stores of it: pg_constraint.conbin,
+/// pg_policy.polqual, pg_index.indexprs and indpred, pg_attrdef.adbin, pg_trigger.tgqual,
+/// pg_type.typdefaultbin, pg_proc.proargdefaults, ... None when it uses something this doesn't model.
+pub fn def_node_tree(ctx: &ExecCtx, place: Place, d: &crate::catalog::Def) -> Option<String> {
+    let n = d.look_expr().ok()?;
     let mut b = Binder::new(ctx, vec![]);
+    b.with_mode(d.mode(), |b| Ok(tree_at(b, place, &n))).0.ok().flatten()
+}
+
+/// A List of definitions (indexprs, proargdefaults).
+pub fn def_node_list<'d>(ctx: &ExecCtx, defs: impl IntoIterator<Item = (Place<'d>, &'d crate::catalog::Def)>) -> Option<String> {
+    let trees: Option<Vec<String>> = defs.into_iter().map(|(p, d)| def_node_tree(ctx, p, d)).collect();
+    Some(format!("({})", trees?.join(" ")))
+}
+
+/// `def_node_tree` with a binder, whose mode finds the names.
+pub(crate) fn tree_at(b: &mut Binder, place: Place, n: &Node) -> Option<String> {
     b.deparse = true;
     b.unplanned = true;
     b.level().barrier = true;
-    let mut lvl = Level::new();
-    lvl.barrier = true;
-    b.levels.push(lvl);
+    b.level_of_its_own(Scope::default(), |b| Ok(tree_here(b, place, n))).ok().flatten()
+}
+
+fn tree_here(b: &mut Binder, place: Place, n: &Node) -> Option<String> {
     let mut tr = Tree {
-        b: &mut b,
-        qs: HashMap::new(),
-        subst: None,
-        recursive_flag: false,
-        rename: None,
-        colls: Vec::new(),
-    };
-    tr.qs.insert(1, QState::default());
-    let names: Vec<String> = t
-        .columns
-        .iter()
-        .map(|c| if c.dropped { String::new() } else { c.name.clone() })
-        .collect();
-    let (rte, perm) = tr.relation_rte(t.oid, 'r', None, &t.name, &names, true, 1, 0, false);
-    let (rel, _) = tr.table_item(t, rte, perm, &t.name, None, &names)?;
-    tr.b.level().scope = Scope { rels: vec![rel] };
-    let e = tr
-        .b
-        .in_clause(Clause::Policy, |b| {
-            let e = b.bind_expr(&n)?;
-            b.coerce_bool(e, "POLICY")
-        })
-        .ok()?;
-    let mut out = String::new();
-    tr.expr(&mut out, &e, 1)?;
-    Some(out)
-}
-
-/// What a stored expression over a table was analysed as.
-#[derive(Clone, Copy)]
-pub enum StoredTree<'a> {
-    /// A CHECK constraint or an index's predicate: a boolean condition.
-    Condition,
-    /// An index key, as written.
-    Key,
-    /// A column default or generation expression: assignment-coerced to the column's type.
-    Default(&'a DataType),
-}
-
-/// A binder over no relation, at a query level of its own, and the tree printer over it.
-fn tree_binder<'b, 'a>(ctx: &'b ExecCtx<'a>) -> Binder<'b, 'a> {
-    let mut b = Binder::new(ctx, vec![]);
-    b.deparse = true;
-    b.unplanned = true;
-    b.level().barrier = true;
-    let mut lvl = Level::new();
-    lvl.barrier = true;
-    b.levels.push(lvl);
-    b
-}
-
-fn tree_over<'q, 'b, 'a>(b: &'q mut Binder<'b, 'a>) -> Tree<'q, 'b, 'a> {
-    let mut t = Tree {
         b,
         qs: HashMap::new(),
         subst: None,
@@ -181,90 +149,25 @@ fn tree_over<'q, 'b, 'a>(b: &'q mut Binder<'b, 'a>) -> Tree<'q, 'b, 'a> {
         rename: None,
         colls: Vec::new(),
     };
-    t.qs.insert(1, QState::default());
-    t
-}
-
-/// pg_constraint.conbin, pg_index.indexprs (`list`: a List of them) and indpred,
-/// pg_attrdef.adbin: stored expressions over table `t` (range-table entry 1) as
-/// nodeToString prints them. None when one uses something this doesn't model.
-pub fn table_expr_tree(ctx: &ExecCtx, t: &Arc<Table>, sql: &str, kind: StoredTree, list: bool) -> Option<String> {
-    let nodes = ast::parse_exprs(sql).ok()?;
-    let mut b = tree_binder(ctx);
-    let mut tr = tree_over(&mut b);
-    let names: Vec<String> = t
-        .columns
-        .iter()
-        .map(|c| if c.dropped { String::new() } else { c.name.clone() })
-        .collect();
-    let (rte, perm) = tr.relation_rte(t.oid, 'r', None, &t.name, &names, true, 1, 0, false);
-    let (rel, _) = tr.table_item(t, rte, perm, &t.name, None, &names)?;
-    tr.b.level().scope = Scope { rels: vec![rel] };
-    let clause = match kind {
-        StoredTree::Condition => Clause::Check,
-        StoredTree::Key => Clause::IndexExpr,
-        StoredTree::Default(_) => Clause::Default,
-    };
-    let mut out = Vec::new();
-    for n in &nodes {
-        let e = tr
-            .b
-            .in_clause(clause, |b| {
-                let e = b.bind_expr(n)?;
-                match kind {
-                    StoredTree::Condition => b.coerce_bool(e, "CHECK"),
-                    StoredTree::Key => Ok(e),
-                    StoredTree::Default(ty) => b.coerce_assign(e, ty, ""),
-                }
-            })
-            .ok()?;
-        let mut s = String::new();
-        tr.expr(&mut s, &e, 1)?;
-        out.push(s);
-    }
-    if list {
-        return Some(format!("({})", out.join(" ")));
-    }
-    let [one] = <[String; 1]>::try_from(out).ok()?;
-    Some(one)
-}
-
-/// pg_trigger.tgqual: a trigger's WHEN over its table's OLD (range-table entry 1) and NEW
-/// (entry 2) rows, as CreateTrigger stores it.
-pub fn trigger_when_tree(ctx: &ExecCtx, t: &Arc<Table>, sql: &str) -> Option<String> {
-    let n = ast::parse_expr(sql).ok()?;
-    let mut b = tree_binder(ctx);
-    let mut tr = tree_over(&mut b);
-    let names: Vec<String> = t
-        .columns
-        .iter()
-        .map(|c| if c.dropped { String::new() } else { c.name.clone() })
-        .collect();
+    tr.qs.insert(1, QState::default());
     let mut rels = Vec::new();
-    for refname in ["old", "new"] {
-        let (rte, perm) = tr.relation_rte(t.oid, 'r', None, refname, &names, false, 1, 0, false);
-        rels.push(tr.table_item(t, rte, perm, refname, None, &names)?.0);
+    if let Some(t) = place.table() {
+        let names: Vec<String> = t.columns.iter().map(|c| if c.dropped { String::new() } else { c.name.clone() }).collect();
+        let schema = tr.b.cat.schema_name(t.schema).to_string();
+        // (Its table is range-table entry 1; a trigger's OLD and NEW are 1 and 2.)
+        let entries = match place {
+            Place::When(_) => vec![("old", None, false), ("new", None, false)],
+            _ => vec![(t.name.as_str(), Some(schema), true)],
+        };
+        for (refname, schema, inh) in entries {
+            let (rte, perm) = tr.relation_rte(t.oid, 'r', None, refname, &names, inh, 1, 0, false);
+            let (mut rel, _) = tr.table_item(t, rte, perm, refname, schema, &names)?;
+            tr.b.own_columns(t, &mut rel).ok()?;
+            rels.push(rel);
+        }
     }
-    tr.b.level().scope = Scope { rels };
-    let e = tr
-        .b
-        .in_clause(Clause::Where, |b| {
-            let e = b.bind_expr(&n)?;
-            b.coerce_bool(e, "WHEN")
-        })
-        .ok()?;
-    let mut s = String::new();
-    tr.expr(&mut s, &e, 1)?;
-    Some(s)
-}
-
-/// pg_constraint.conbin of a domain's CHECK: its VALUE a CoerceToDomainValue of the base
-/// type, as domainAddCheckConstraint stores it.
-pub fn domain_check_tree(ctx: &ExecCtx, base: &DataType, sql: &str) -> Option<String> {
-    let n = ast::parse_expr(sql).ok()?;
-    let mut b = tree_binder(ctx);
-    let mut tr = tree_over(&mut b);
-    let col = {
+    if let Place::Domain(base) = place {
+        // (VALUE is a CoerceToDomainValue of the base type.)
         let q = tr.q();
         let c = q.next_col;
         q.next_col += 1;
@@ -275,46 +178,23 @@ pub fn domain_check_tree(ctx: &ExecCtx, base: &DataType, sql: &str) -> Option<St
             type_collation(base)
         );
         q.domain_value = Some((c, node));
-        c
-    };
-    let rel = derived_rel("", &[OutCol::new("value", base.clone())], col);
-    tr.b.level().scope = Scope { rels: vec![rel] };
+        rels.push(derived_rel("", &[OutCol::new("value", base.clone())], c));
+    }
+    tr.b.level().scope = Scope { rels };
     let e = tr
         .b
-        .in_clause(Clause::Check, |b| {
-            let e = b.bind_expr(&n)?;
-            b.coerce_bool(e, "CHECK")
+        .in_clause(place.clause(), |b| {
+            let e = b.bind_expr(n)?;
+            match place {
+                Place::Key(_) => Ok(e),
+                Place::Generated(_, ty, _) | Place::Default(ty, _) => b.coerce_assign(e, ty, ""),
+                _ => b.coerce_bool(e, "CHECK"),
+            }
         })
         .ok()?;
-    let mut s = String::new();
-    tr.expr(&mut s, &e, 1)?;
-    Some(s)
-}
-
-/// pg_type.typdefaultbin and pg_proc.proargdefaults (`list`): defaults over no relation,
-/// each assignment-coerced to its type.
-pub fn default_exprs_tree(ctx: &ExecCtx, defaults: &[(&str, &DataType)], list: bool) -> Option<String> {
-    let mut b = tree_binder(ctx);
-    let mut tr = tree_over(&mut b);
-    let mut out = Vec::new();
-    for (sql, ty) in defaults {
-        let n = ast::parse_expr(sql).ok()?;
-        let e = tr
-            .b
-            .in_clause(Clause::Default, |b| {
-                let e = b.bind_expr(&n)?;
-                b.coerce_assign(e, ty, "")
-            })
-            .ok()?;
-        let mut s = String::new();
-        tr.expr(&mut s, &e, 1)?;
-        out.push(s);
-    }
-    if list {
-        return Some(format!("({})", out.join(" ")));
-    }
-    let [one] = <[String; 1]>::try_from(out).ok()?;
-    Some(one)
+    let mut out = String::new();
+    tr.expr(&mut out, &e, 1)?;
+    Some(out)
 }
 
 // ── output helpers ──
@@ -388,7 +268,7 @@ fn oper_typed(
 /// The operator `name` over two values of `ty`: its oid, and whether it is declared over
 /// polymorphic types.
 pub(crate) fn operator_oid(name: &str, ty: &DataType) -> Option<(u32, bool)> {
-    let res = crate::sql::func::resolve_binop(name, ty, ty).ok()?;
+    let res = crate::sql::func::family_op(name, ty).ok()?;
     let (l, r) = (res.arg_types.first()?, res.arg_types.get(1)?);
     let o = oper_typed(name, l.oid(), r.oid(), l.is_array(), r.is_array())?;
     Some((o.oid, o.left != l.oid() || o.right != r.oid()))
@@ -960,7 +840,7 @@ impl Tree<'_, '_, '_> {
                 return Some((rte, rel, ns));
             }
         }
-        let rel = self.b.cat.find(schema, &rv.relname, &self.b.ctx.search_path);
+        let rel = self.b.named_relation(schema, &rv.relname).ok()?;
         let refname = ast::rv_refname(rv).to_string();
         let schema_of = |b: &Binder, s: u32| {
             alias
@@ -1010,7 +890,7 @@ impl Tree<'_, '_, '_> {
             }
             Some(_) => None,
             None => {
-                let st = SysTable::lookup(schema, &rv.relname, &self.b.ctx.search_path)?;
+                let st = self.b.named_system(schema, &rv.relname).ok()??;
                 let relkind = sys_relkind(st.oid())?;
                 let cols: Vec<OutInfo> = st
                     .columns()
@@ -1211,7 +1091,7 @@ impl Tree<'_, '_, '_> {
                 .filter(|n| rnames.contains(&n.as_str()))
                 .collect()
         } else {
-            ast::names(&j.using_clause)
+            ast::using(j)
         };
         let rtindex = self.q().rtable.len() + 1;
         let mut quals: Vec<Expr> = Vec::new();
@@ -1420,7 +1300,7 @@ impl Tree<'_, '_, '_> {
         let using_text = names_list(&using);
         let node = format!(
             "{{JOINEXPR :jointype {jcode} :isNatural {} :larg {lnode} :rarg {rnode} :usingClause {using_text} :join_using_alias {using_alias} :quals {quals_text} :alias {alias_text} :rtindex {rtindex}}}",
-            j.is_natural
+            ast::natural(j)
         );
         let mut rtes = lrtes;
         rtes.extend(rrtes);
@@ -2808,7 +2688,7 @@ impl Tree<'_, '_, '_> {
     /// The target table of a data-modifying statement.
     fn target_table(&mut self, rv: &pb::RangeVar) -> Option<Arc<Table>> {
         let schema = (!rv.schemaname.is_empty()).then_some(rv.schemaname.as_str());
-        match self.b.cat.find(schema, &rv.relname, &self.b.ctx.search_path)? {
+        match self.b.named_relation(schema, &rv.relname).ok()?? {
             Relation::Table(t) if t.partkey.is_none() => Some(t),
             _ => None,
         }

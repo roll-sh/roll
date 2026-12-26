@@ -842,6 +842,7 @@ impl Ddl<'_, '_> {
             ret_domain: None,
             out_domains: Vec::new(),
             sql_body: None,
+            uses: Default::default(),
             atomic_returns: Vec::new(),
             probin: None,
             support: 0,

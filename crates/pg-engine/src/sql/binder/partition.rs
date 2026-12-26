@@ -3,6 +3,7 @@
 //! (`partprune`, with the values known at plan time or when the executor runs).
 
 use super::Binder;
+use super::place::Place;
 use crate::catalog::Table;
 use crate::error::Result;
 use crate::sql::expr::Expr;
@@ -154,9 +155,7 @@ impl Binder<'_, '_> {
                         over.columns.get(j).map_or(k.ty.clone(), |c| c.ty.clone()),
                     ));
                 }
-                (None, Some(sql)) => match super::ast::parse_expr(sql)
-                    .and_then(|n| self.bind_over_table(p, &n, super::Clause::PartitionKey))
-                {
+                (None, Some(d)) => match self.bind_def_at(Place::Key(p), d) {
                     Ok(e) => out.push(super::inherit::to_child(e, p, over)),
                     Err(e) => {
                         r = Err(e);
@@ -264,22 +263,8 @@ impl Binder<'_, '_> {
                 (Some(i), _) => p.columns[i].name.clone(),
                 // (pg_get_partkeydef_columns, pretty: parenthesized unless a function call.)
                 (_, Some(e)) => {
-                    let shown = crate::sql::ruleutils::stored_expr(
-                        self.ctx,
-                        p,
-                        e,
-                        crate::sql::ruleutils::Stored::Plain,
-                        true,
-                    )
-                    .unwrap_or_else(|| e.clone());
-                    let bound = super::ast::parse_expr(e).ok().and_then(|n| {
-                        crate::sql::ruleutils::bind_stored(
-                            self.ctx,
-                            p,
-                            &n,
-                            crate::sql::ruleutils::Stored::Plain,
-                        )
-                    });
+                    let shown = crate::sql::ruleutils::def_shown(self.ctx, Place::Key(p), e, true);
+                    let bound = crate::sql::ruleutils::def_tree(self.ctx, Place::Key(p), e);
                     if bound
                         .as_ref()
                         .is_some_and(crate::sql::ruleutils::looks_like_function)

@@ -2,6 +2,7 @@
 //! CHECK and domain constraints, index keys) the executor applies to every written row.
 
 use super::ast::{self, inner, with_pos};
+use super::place::Place;
 use super::{Binder, Clause, Scope, ScopeRel, table_rel};
 use crate::catalog::{ConstraintKind, Identity, IndexKey, Relation, Table};
 use crate::error::{Error, Result, code};
@@ -76,18 +77,11 @@ impl Binder<'_, '_> {
             for c in &ix.columns {
                 keys.push(match &c.key {
                     IndexKey::Column(i) => Expr::Col(*i, t.columns[*i].ty.clone()),
-                    IndexKey::Expr(sql) => {
-                        let n = ast::parse_expr(sql)?;
-                        self.bind_over_table(t, &n, Clause::IndexExpr)?
-                    }
+                    IndexKey::Expr(d) => self.bind_def_at(Place::Key(t), d)?,
                 });
             }
             let predicate = match &ix.predicate {
-                Some(sql) => {
-                    let n = ast::parse_expr(sql)?;
-                    let e = self.bind_over_table(t, &n, Clause::IndexPredicate)?;
-                    Some(self.coerce_bool(e, "WHERE")?)
-                }
+                Some(d) => Some(self.bind_def_at(Place::Predicate(t), d)?),
                 None => None,
             };
             let constraint = match t
@@ -101,19 +95,21 @@ impl Binder<'_, '_> {
                             let n = keys.len();
                             let mut out = Vec::with_capacity(n);
                             for (i, op) in ops.iter().enumerate() {
-                                let ty = keys[i].ty();
-                                out.push(self.binop(
-                                    op,
-                                    Expr::Col(i, ty.clone()),
-                                    Expr::Col(n + i, ty),
-                                    -1,
-                                )?);
+                                let e = self.bind_def_at(Place::Exclude(&keys[i].ty()), op)?;
+                                // (Of the row's value and of the one it meets.)
+                                out.push(e.transform(&mut |x| {
+                                    Ok(match x {
+                                        Expr::Col(0, t) => Expr::Col(i, t),
+                                        Expr::Col(_, t) => Expr::Col(n + i, t),
+                                        x => x,
+                                    })
+                                })?);
                             }
                             Some(out)
                         }
                         _ => None,
                     };
-                    let leading_eq = matches!(&con.kind, ConstraintKind::Exclusion { ops, .. } if ops.first().is_some_and(|o| o == "="));
+                    let leading_eq = matches!(exclusion.as_deref(), Some([Expr::Call(d, ..), ..]) if d.name == "=");
                     Some(Arc::new(IndexConstraint {
                         oid: con.oid,
                         name: con.name.clone(),
@@ -169,8 +165,11 @@ impl Binder<'_, '_> {
                 continue;
             };
             let when = match &trig.when {
-                Some(w) => Some(self.bind_trigger_when_as(t, &ast::parse_expr(w)?, true)?),
-                None => None,
+                Some(d) if !self.mode.renames() => {
+                    let n = d.look_expr()?;
+                    Some(self.with_mode(d.mode(), |b| b.bind_trigger_when(t, &n, true)).0?)
+                }
+                _ => None,
             };
             out.push(BoundTrigger {
                 trig,
@@ -186,47 +185,6 @@ impl Binder<'_, '_> {
             out.sort_by(|a, b| a.trig.name.cmp(&b.trig.name));
         }
         Ok(out)
-    }
-
-    /// A trigger's WHEN condition: OLD columns at 0.., NEW columns after them.
-    pub(crate) fn bind_trigger_when(&mut self, t: &Arc<Table>, sql: &str) -> Result<Expr> {
-        let node = ast::parse_expr(sql)?;
-        self.bind_trigger_when_node(t, &node)
-    }
-
-    /// `bind_trigger_when` of the condition as written (errors point into the statement).
-    pub(crate) fn bind_trigger_when_node(&mut self, t: &Arc<Table>, node: &Node) -> Result<Expr> {
-        self.bind_trigger_when_as(t, node, false)
-    }
-
-    /// A trigger's WHEN; to fire it (`firing`), its virtual generated columns read as their
-    /// expressions over the row, as ExecInitExpr gets them expanded (its dependencies are
-    /// the columns as written).
-    fn bind_trigger_when_as(&mut self, t: &Arc<Table>, node: &Node, firing: bool) -> Result<Expr> {
-        let n = t.columns.len();
-        let mut old = table_rel(t, "old", None);
-        let mut new = table_rel(t, "new", None);
-        if firing {
-            self.virtual_columns(t, &mut old)?;
-            self.virtual_columns(t, &mut new)?;
-        }
-        let new = Scope {
-            rels: vec![new],
-        }
-        .shifted(n)
-        .rels
-        .pop()
-        .unwrap();
-        // (A level of its own: nothing of the statement's, nor a PL/pgSQL function's variables
-        // when the statement runs in one, is visible to it; `OLD.a` in a trigger function's
-        // UPDATE isn't ambiguous.)
-        self.levels.push(super::Level::new());
-        let r = self.apart(Scope { rels: vec![old, new] }, |b| {
-            let e = b.in_clause(Clause::Where, |b| b.bind_expr(node))?;
-            b.coerce_implicit(e, &DataType::Bool)
-        });
-        self.levels.pop();
-        r
     }
 
     /// (Constraints and defaults run with no privilege checks of their own.)
@@ -264,32 +222,29 @@ impl Binder<'_, '_> {
                 continue;
             }
             let domain = c.domain.and_then(|d| self.cat.domains.get(&d).cloned());
-            let default_sql = match (&c.default, &c.identity, c.seq) {
+            let default = match (&c.default, &c.identity, c.seq) {
                 (Some(d), _, _) => Some(d.clone()),
                 (None, Some(_), Some(seq)) => self.cat.sequences.get(&seq).map(|s| {
-                    let name = self.cat.qualified_name(s.schema, &s.name, &[]);
-                    format!("nextval('{}'::regclass)", name.replace('\'', "''"))
+                    // (By its oid: nothing to look up.)
+                    crate::catalog::Def::engine(format!("pg_catalog.nextval('{}'::pg_catalog.regclass)", s.oid))
                 }),
                 _ => domain.as_ref().and_then(|d| d.default.clone()),
             };
             // A made base type's typdefault: its text through the type's input function.
             let type_default = match &c.ty {
-                DataType::Base(b) if default_sql.is_none() && c.generated.is_none() => self
+                DataType::Base(b) if default.is_none() && c.generated.is_none() => self
                     .cat
                     .base_types
                     .get(&b.oid)
                     .and_then(|d| d.default.clone()),
                 _ => None,
             };
-            defaults.push(match default_sql {
-                Some(sql) if c.generated.is_none() => {
-                    let n = ast::parse_expr(&sql)?;
+            defaults.push(match default {
+                Some(d) if c.generated.is_none() => {
                     // A default is simplified only when a statement uses it: what fails
                     // folding fails then.
                     let defer = std::mem::replace(&mut self.defer_fold, true);
-                    let e = self
-                        .apart(Scope::default(), |b| b.bind_scalar(&n, Clause::Default))
-                        .and_then(|e| self.coerce_assign(e, &c.ty, &c.name));
+                    let e = self.bind_def_at(Place::Default(&c.ty, &c.name), &d);
                     self.defer_fold = defer;
                     let e = e?;
                     // An identity column's sequence is read without privileges on it.
@@ -318,13 +273,12 @@ impl Binder<'_, '_> {
                 },
             });
             generated.push(match &c.generated {
-                Some(sql) => {
-                    let n = ast::parse_expr(sql)?;
+                Some(d) => {
                     let before = self.perms.funcs.len();
-                    let e = self.bind_over_table(t, &n, Clause::Generated)?;
+                    let e = self.bind_def_at(Place::Generated(t, &c.ty, &c.name), d)?;
                     let called: Vec<u32> = self.perms.funcs[before.min(self.perms.funcs.len())..].to_vec();
                     self.perms.gen_funcs.extend(called);
-                    Some(self.coerce_assign(e, &c.ty, &c.name)?)
+                    Some(e)
                 }
                 None => None,
             });
@@ -337,13 +291,14 @@ impl Binder<'_, '_> {
             });
         }
         let mut checks = Vec::new();
-        for (name, sql) in t.enforced_checks() {
-            let n = ast::parse_expr(sql)?;
-            let mut e = self.bind_over_table(t, &n, Clause::Check)?;
-            if let Some(c) = t.constraints.iter().find(|c| c.name == name && !c.row_types.is_empty()) {
-                e = crate::sql::expr::with_row_type_check(e, &c.row_types);
+        for (name, d) in t.enforced_checks() {
+            self.stale_row = None;
+            let mut e = self.bind_def_at(Place::Check(t), d)?;
+            // (ExecRelCheck initializes the whole expression, once a row is checked.)
+            if let Some(stale) = self.stale_row.take() {
+                e = crate::sql::expr::raising(stale, DataType::Bool);
             }
-            checks.push((name.to_string(), self.coerce_bool(e, "CHECK")?));
+            checks.push((name.to_string(), e));
         }
         // In name order (the relcache sorts them: CheckConstraintFetch).
         checks.sort_by(|a, b| a.0.cmp(&b.0));
@@ -409,12 +364,12 @@ impl Binder<'_, '_> {
             _ => tt::DELETE,
         };
         if self.refs.is_some()
-            && let Some(r) = self.cat.find(schema, &rv.relname, &self.ctx.search_path)
+            && let Some(r) = self.named_relation(schema, &rv.relname)?
         {
             let aliased = rv.alias.is_some();
             self.note_rel_ref(rv.location, r.oid(), super::refs::RelUse::Target, aliased);
         }
-        match self.cat.find(schema, &rv.relname, &self.ctx.search_path) {
+        match self.named_relation(schema, &rv.relname)? {
             Some(Relation::Table(t)) if merge && t.is_foreign() => Err(Error::new(
                 code::WRONG_OBJECT_TYPE,
                 format!("cannot execute MERGE on relation \"{}\"", rv.relname),
@@ -573,12 +528,7 @@ impl Binder<'_, '_> {
                         .strip_prefix("pg_toast_")
                         .is_some_and(|n| n.parse::<u32>().is_ok_and(|o| o < 16384));
                 if catalog_toast
-                    || crate::catalog::system::SysTable::lookup(
-                        schema,
-                        &rv.relname,
-                        &self.ctx.search_path,
-                    )
-                    .is_some()
+                    || self.named_system(schema, &rv.relname)?.is_some()
                 {
                     return Err(Error::new(
                         code::INSUFFICIENT_PRIVILEGE,
@@ -779,11 +729,6 @@ impl Binder<'_, '_> {
     fn bind_insert_body(&mut self, s: &pb::InsertStmt) -> Result<(Plan, Vec<OutCol>)> {
         let rv = s.relation.as_ref().unwrap();
         let (t, view) = self.dml_target(rv, &["insert"], false)?;
-        // Through an updatable view, the view's column defaults apply first.
-        let with_defaults = view
-            .as_ref()
-            .and_then(|v| super::views::with_view_defaults(s, &v.view));
-        let s = with_defaults.as_ref().unwrap_or(s);
         let alias = rv
             .alias
             .as_ref()
@@ -793,9 +738,8 @@ impl Binder<'_, '_> {
                     .map_or_else(|| t.name.clone(), |v| v.view.name.clone())
             });
         let mut rules = self.table_rules(&t)?;
-        if let Some(v) = &view {
-            rules.view_checks = v.checks();
-        }
+        self.apply_view_defaults(&mut rules, view.as_ref())?;
+        rules.view_checks = view.as_ref().map(|v| v.checks()).unwrap_or_default();
         let rules = rules;
         let overriding = pb::OverridingKind::try_from(s.r#override)
             .unwrap_or(pb::OverridingKind::OverridingNotSet);
@@ -898,15 +842,16 @@ impl Binder<'_, '_> {
                         ));
                     }
                     if *width.get_or_insert(row.len()) != row.len() {
-                        return Err(Error::new(
-                            code::SYNTAX_ERROR,
-                            "VALUES lists must all be the same length",
+                        return Err(with_pos(
+                            Error::new(code::SYNTAX_ERROR, "VALUES lists must all be the same length"),
+                            locs.first().copied().unwrap_or(-1),
                         ));
                     }
                     srfs = found;
                     self.insert_locs = locs.clone();
                     let r = self.insert_row(row, &target, &paths, &t, &rules, over_system, over_user);
                     self.insert_locs.clear();
+                self.insert_domains.clear();
                     let (row, cols) = r?;
                     merged = Some(cols);
                     rows.push(row);
@@ -1017,6 +962,7 @@ impl Binder<'_, '_> {
                 while let Some(l) = leaf.larg.as_deref() {
                     leaf = l;
                 }
+                self.insert_domains = cols.iter().map(|c| c.domain).collect();
                 self.insert_locs = leaf
                     .target_list
                     .iter()
@@ -1029,6 +975,7 @@ impl Binder<'_, '_> {
                     .collect();
                 let r = self.insert_row(vals, &target, &paths, &t, &rules, over_system, over_user);
                 self.insert_locs.clear();
+                self.insert_domains.clear();
                 let (exprs, merged) = r?;
                 target = merged;
                 super::optimize::project(plan, exprs)
@@ -1429,6 +1376,10 @@ impl Binder<'_, '_> {
                 };
                 let saved = std::mem::replace(&mut self.level().scope, scope);
                 let saved_conflict = std::mem::replace(&mut self.in_conflict, true);
+                // (EXCLUDED's target list, exclRelTlist, names every column.)
+                if self.deps.is_some() {
+                    t.live_columns().for_each(|(i, _)| self.note_col(t.oid, i as i16 + 1));
+                }
                 let r = (|| -> Result<ConflictAction> {
                     let sets = self.bind_set_list(&oc.target_list, t, view, 0)?;
                     let set_cols: Vec<usize> = sets.iter().map(|s| s.0).collect();
@@ -1506,19 +1457,7 @@ impl Binder<'_, '_> {
         update: bool,
     ) -> Result<Inferred> {
         if !inf.conname.is_empty() {
-            let con = t
-                .constraints
-                .iter()
-                .find(|c| c.name == inf.conname)
-                .ok_or_else(|| {
-                    Error::new(
-                        code::UNDEFINED_OBJECT,
-                        format!(
-                            "constraint \"{}\" for table \"{}\" does not exist",
-                            inf.conname, t.name
-                        ),
-                    )
-                })?;
+            let con = self.arbiter_constraint(t, &inf.conname)?;
             // The constrained columns are read (SELECT), as if named.
             let con_index = match con.kind {
                 ConstraintKind::PrimaryKey { index }
@@ -1554,7 +1493,7 @@ impl Binder<'_, '_> {
         let saved = std::mem::replace(&mut self.level().scope, Scope { rels: vec![rel.clone()] });
         let mut where_ = None;
         let r = (|| -> Result<()> {
-            for e in &inf.index_elems {
+            for (at, e) in inf.index_elems.iter().enumerate() {
                 let Some(NodeEnum::IndexElem(ie)) = inner(e) else {
                     continue;
                 };
@@ -1564,20 +1503,25 @@ impl Binder<'_, '_> {
                         return Err(self.missing_column(None, &ie.name, inf.location));
                     };
                     self.note_col(t.oid, i as i16 + 1);
+                    if let Some(log) = self.ref_log() {
+                        log.infers.push((inf.location, at, t.oid, i as i16 + 1));
+                    }
                     Expr::Col(i, t.columns[i].ty.clone())
                 } else {
                     self.in_clause(Clause::IndexExpr, |b| {
                         b.bind_expr(ie.expr.as_deref().unwrap())
                     })?
                 };
-                let coll = super::ast::names(&ie.collation).last().cloned();
+                let coll = match super::ast::names(&ie.collation) {
+                    n if n.is_empty() => None,
+                    n => self.named_collation(&n)?.map(|c| crate::types::collation::identity(&c)),
+                };
                 let opclass = if ie.opclass.is_empty() {
                     None
                 } else {
                     let parts = super::ast::names(&ie.opclass);
                     let c = self
-                        .cat
-                        .find_opclass(403, &parts, &self.ctx.search_path)?
+                        .named_opclass(&parts)?
                         .ok_or_else(|| {
                             Error::new(
                                 code::UNDEFINED_OBJECT,
@@ -1602,6 +1546,30 @@ impl Binder<'_, '_> {
         Ok(Inferred::Elems(elems, where_))
     }
 
+    /// Constraint `name` of `t`, a conflict target.
+    pub(crate) fn arbiter_constraint<'t>(&mut self, t: &'t Table, name: &str) -> Result<&'t crate::catalog::Constraint> {
+        use super::decisions::{Answer, Ask, Mode, gone};
+        let ask = Ask::Constraint { rel: t.oid, name: name.to_string() };
+        let con = match &self.mode {
+            Mode::Stored(d) => {
+                let Answer::User(oid) = d.answer(&ask)? else {
+                    return Err(crate::error::internal("a stored definition doesn't know its constraint"));
+                };
+                t.constraints.iter().find(|c| c.oid == *oid).ok_or_else(|| gone("constraint", *oid))?
+            }
+            _ => t.constraints.iter().find(|c| c.name == name).ok_or_else(|| {
+                Error::new(code::UNDEFINED_OBJECT, format!("constraint \"{name}\" for table \"{}\" does not exist", t.name))
+            })?,
+        };
+        if matches!(self.mode, Mode::Record(_)) {
+            self.write_down(ask, Answer::User(con.oid))?;
+        }
+        if let Some(deps) = &mut self.deps {
+            deps.push((crate::catalog::depend::CONSTRAINT, con.oid));
+        }
+        Ok(con)
+    }
+
     /// infer_arbiter_indexes: the unique indexes the inference elements and WHERE clause
     /// pick out.
     fn infer_arbiters(
@@ -1610,6 +1578,12 @@ impl Binder<'_, '_> {
         elems: &[InferElem],
         where_: Option<&Expr>,
     ) -> Result<Vec<u32>> {
+        // (By the planner: a statement that is only analyzed, to be stored, printed or for what it depends on, may
+        // have none. `Binder::stand_in` for a rename.)
+        let making = self.rule_validate || matches!(self.mode, super::decisions::Mode::Record(_));
+        if making || self.mode.renames() || self.unplanned || self.deparse {
+            return Ok(Vec::new());
+        }
         let ixs = self.bound_indexes(t)?;
         let infer_cols: std::collections::BTreeSet<usize> = elems
             .iter()
@@ -1981,7 +1955,9 @@ impl Binder<'_, '_> {
                     continue;
                 }
                 if rules.is_none() {
-                    rules = Some(self.table_rules(t)?);
+                    let mut own = self.table_rules(t)?;
+                    self.apply_view_defaults(&mut own, view)?;
+                    rules = Some(own);
                 }
                 rules.as_ref().unwrap().defaults[col]
                     .clone()
@@ -2012,6 +1988,9 @@ impl Binder<'_, '_> {
                     _ => ast::location(val),
                 };
                 Self::record_to_composite(&e, &c.ty).map_err(|x| with_pos(x, at))?;
+                if c.domain.is_some() && self.domain_of(&e) != c.domain {
+                    self.depend_on_type(&c.ty, c.domain);
+                }
                 let out = self.coerce_assign_to(e, &c.ty, c.domain, &c.name).map_err(|err| {
                     if err.position.is_none() && matches!(err.code, code::DATATYPE_MISMATCH | code::CANNOT_COERCE) {
                         with_pos(err, at)
@@ -2063,6 +2042,11 @@ impl Binder<'_, '_> {
                 .unwrap_or_default();
             if path.is_empty() {
                 let at = self.insert_locs.get(k).copied().unwrap_or(-1);
+                let c = &t.columns[col];
+                let is = self.insert_domains.get(k).copied().flatten().or_else(|| self.domain_of(&e));
+                if c.domain.is_some() && c.domain != is && !matches!(e, Expr::Default(_)) {
+                    self.depend_on_type(&c.ty, c.domain);
+                }
                 let v = self
                     .insert_value(e, t, rules, col, over_system, over_user)
                     .map_err(|err| {
@@ -2196,7 +2180,7 @@ impl Binder<'_, '_> {
                     loc,
                 ));
             };
-            let Some(i) = fields.iter().position(|(n, _)| *n == f.sval) else {
+            let Some(i) = self.field_at(fields, &f.sval)? else {
                 return Err(with_pos(
                     Error::new(
                         code::UNDEFINED_COLUMN,
@@ -2667,46 +2651,6 @@ impl Binder<'_, '_> {
                 view.as_ref()
                     .map_or_else(|| t.name.clone(), |v| v.view.name.clone())
             });
-        // Through an updatable view, its column defaults apply to the INSERT actions first.
-        let with_defaults: Option<Vec<pb::MergeWhenClause>> = view.as_ref().and_then(|v| {
-            let mut changed = false;
-            let fixed = whens
-                .iter()
-                .map(|w| {
-                    let mut w = (*w).clone();
-                    if merge_cmd(&w) == pb::CmdType::CmdInsert
-                        && let Some(ns) = super::views::with_view_defaults(
-                            &pb::InsertStmt {
-                                cols: w.target_list.clone(),
-                                select_stmt: Some(Box::new(ast::mk(NodeEnum::SelectStmt(
-                                    Box::new(pb::SelectStmt {
-                                        values_lists: vec![ast::mk(NodeEnum::List(pb::List {
-                                            items: w.values.clone(),
-                                        }))],
-                                        ..Default::default()
-                                    }),
-                                )))),
-                                ..Default::default()
-                            },
-                            &v.view,
-                        )
-                        && let Some(NodeEnum::SelectStmt(sel)) =
-                            ns.select_stmt.as_deref().and_then(inner)
-                        && let Some(NodeEnum::List(l)) = sel.values_lists.first().and_then(inner)
-                    {
-                        w.target_list = ns.cols.clone();
-                        w.values = l.items.clone();
-                        changed = true;
-                    }
-                    w
-                })
-                .collect();
-            changed.then_some(fixed)
-        });
-        let whens: Vec<&pb::MergeWhenClause> = match &with_defaults {
-            Some(f) => f.iter().collect(),
-            None => whens,
-        };
         let saved = std::mem::take(&mut self.level().scope);
         let saved_unreachable = std::mem::take(&mut self.unreachable);
         let saved_merge = std::mem::replace(&mut self.in_merge, true);
@@ -2946,6 +2890,7 @@ impl Binder<'_, '_> {
 
         // WHEN clauses.
         let mut rules = self.table_rules(t)?;
+        self.apply_view_defaults(&mut rules, view)?;
         if let Some(v) = view {
             rules.view_checks = v.checks();
         }
@@ -3376,9 +3321,7 @@ impl Binder<'_, '_> {
                 self.require_view_bodies(v, false);
             }
             let mut rules = self.table_rules(&t)?;
-            if let Some(v) = &view {
-                rules.view_checks = v.checks();
-            }
+            rules.view_checks = view.as_ref().map(|v| v.checks()).unwrap_or_default();
             // The members' rows are checked against the named table's policies.
             let mut source = source;
             self.rls_sys = self.want_sys.then_some(t.columns.len() + 1);

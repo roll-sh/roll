@@ -5041,7 +5041,7 @@ pub(super) fn coll_lt(e: &crate::sql::expr::Expr, below: Option<&crate::sql::pla
     use crate::sql::expr::Expr as E;
     let ty = e.ty();
     if matches!(ty, T::Enum(..)) {
-        return Some(crate::sql::func::resolve_binop("<", &ty, &ty).ok()?.def);
+        return Some(crate::sql::func::family_op("<", &ty).ok()?.def);
     }
     let c = match e {
         E::Col(j, _) if ty.collatable() => {
@@ -5050,7 +5050,7 @@ pub(super) fn coll_lt(e: &crate::sql::expr::Expr, below: Option<&crate::sql::pla
         }
         _ => sort_collations(std::slice::from_ref(e), ctx).pop()??,
     };
-    let lt = crate::sql::func::resolve_binop("<", &ty, &ty).ok()?.def;
+    let lt = crate::sql::func::family_op("<", &ty).ok()?.def;
     Some(Arc::new(FuncDef { coll: Some(c), ..(*lt).clone() }))
 }
 

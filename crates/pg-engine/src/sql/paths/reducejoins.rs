@@ -661,7 +661,7 @@ impl Planner<'_, '_> {
                 let b = b.shift_cols(nl as isize);
                 let flip = meta.key_flipped.get(i) == Some(&true) || meta.hash_swapped.get(i) == Some(&true);
                 let (a, b) = if flip { (b, a) } else { (a, b) };
-                let Ok(r) = crate::sql::func::resolve_binop("=", &a.ty(), &b.ty()) else { return };
+                let Ok(r) = crate::sql::func::planner_op("=", &a.ty(), &b.ty()) else { return };
                 let e = crate::sql::binder::eq_under(Expr::Call(r.def, vec![a, b], DataType::Bool), coll);
                 parts.push(if bad { crate::sql::binder::indeterminate_eq(e) } else { e });
             }

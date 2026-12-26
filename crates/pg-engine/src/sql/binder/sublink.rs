@@ -1937,7 +1937,7 @@ fn row_compare_of(op: &'static str, cmps: Vec<Expr>) -> Option<Expr> {
         .iter()
         .map(|c| {
             let Expr::Call(d, a, t) = c else { return None };
-            let r = crate::sql::func::resolve_binop("=", &a[0].ty(), &a[1].ty()).ok()?;
+            let r = crate::sql::func::planner_op("=", &a[0].ty(), &a[1].ty()).ok()?;
             let mut eq = (*r.def).clone();
             eq.coll = d.coll.clone();
             Some(Expr::Call(Arc::new(eq), a.clone(), t.clone()))

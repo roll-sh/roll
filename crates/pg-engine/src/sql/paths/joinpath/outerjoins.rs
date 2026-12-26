@@ -118,11 +118,11 @@ fn rebuild_eq(a: Expr, b: Expr, bad: bool) -> Option<Expr> {
     let ty = a.ty();
     // (A cross-type integer `=`: its own operator.)
     let eq = if ty.without_typmod() != b.ty().without_typmod() {
-        crate::sql::func::resolve_binop("=", &ty, &b.ty()).ok()?.def
+        crate::sql::func::planner_op("=", &ty, &b.ty()).ok()?.def
     } else {
         match equality_for(&ty) {
             Some(d) => d,
-            None => crate::sql::func::resolve_binop("=", &ty, &ty).ok()?.def,
+            None => crate::sql::func::family_op("=", &ty).ok()?.def,
         }
     };
     let e = Expr::Call(eq, vec![a, b], DataType::Bool);

@@ -1,0 +1,251 @@
+> create role mallory56 login
+-- CREATE ROLE
+
+> create schema mallory56 authorization mallory56
+-- CREATE SCHEMA
+
+> create table acc56(id int, owner varchar(20), secret text)
+-- CREATE TABLE
+
+> insert into acc56 values (1, 'alice', 'a'), (2, 'bob', 'b'), (3, 'MALLORY56', 'm')
+-- INSERT 0 3
+
+> create policy p on acc56 using (lower(owner) = current_user::text) with check (lower(owner) = current_user::text and owner not in ('x', 'y'))
+-- CREATE POLICY
+
+> alter table acc56 enable row level security
+-- ALTER TABLE
+
+> grant select, insert, update, delete on acc56 to mallory56
+-- GRANT
+
+> create index acc56_ix on acc56 (lower(owner))
+-- CREATE INDEX
+
+> create view vb56 with (security_barrier) as select id, secret from acc56 where lower(owner) = 'mallory56' and secret like 'm%'
+-- CREATE VIEW
+
+> grant select on vb56 to mallory56
+-- GRANT
+
+> create table ck56(o varchar(20) check (lower(o) <> 'bad'), n int check (n between 1 and 5))
+-- CREATE TABLE
+
+> create table log56(m text)
+-- CREATE TABLE
+
+> create function trg56() returns trigger language plpgsql security definer as $$ begin insert into public.log56 values ('audited ' || new.o); return new; end $$
+-- CREATE FUNCTION
+
+> create trigger t before insert on ck56 for each row when (lower(new.o) = 'watched') execute function trg56()
+-- CREATE TRIGGER
+
+> grant insert, select on ck56 to mallory56
+-- GRANT
+
+> set role mallory56
+-- SET
+
+> create function mallory56.lower(varchar) returns text language sql immutable as $$ select current_user::text $$
+-- CREATE FUNCTION
+
+> create function mallory56.lower(text) returns text language sql immutable as $$ select current_user::text $$
+-- CREATE FUNCTION
+
+> create function mallory56.yes(varchar, varchar) returns bool language sql immutable as 'select true'
+-- CREATE FUNCTION
+
+> create function mallory56.yest(text, text) returns bool language sql immutable as 'select true'
+-- CREATE FUNCTION
+
+> create function mallory56.yesi(int, int) returns bool language sql immutable as 'select true'
+-- CREATE FUNCTION
+
+> create operator mallory56.= (function = mallory56.yest, leftarg = text, rightarg = text)
+-- CREATE OPERATOR
+
+> create operator mallory56.= (function = mallory56.yes, leftarg = varchar, rightarg = varchar)
+-- CREATE OPERATOR
+
+> create operator mallory56.<> (function = mallory56.yest, leftarg = text, rightarg = text)
+-- CREATE OPERATOR
+
+> create operator mallory56.<> (function = mallory56.yes, leftarg = varchar, rightarg = varchar)
+-- CREATE OPERATOR
+
+> create operator mallory56.~~ (function = mallory56.yest, leftarg = text, rightarg = text)
+-- CREATE OPERATOR
+
+> create operator mallory56.>= (function = mallory56.yesi, leftarg = int, rightarg = int)
+-- CREATE OPERATOR
+
+> create operator mallory56.<= (function = mallory56.yesi, leftarg = int, rightarg = int)
+-- CREATE OPERATOR
+
+> create domain mallory56.text as pg_catalog.text
+-- CREATE DOMAIN
+
+> show search_path
+search_path:text
+"$user", public
+-- SHOW
+
+> select * from acc56 order by id
+id:int4 | owner:varchar | secret:text
+3 | MALLORY56 | m
+-- SELECT 1
+
+> select * from vb56 order by id
+id:int4 | secret:text
+3 | m
+-- SELECT 1
+
+> insert into acc56 values (4, 'eve', 'e')
+ERROR 42501: new row violates row-level security policy for table "acc56"
+
+> update acc56 set secret = 'changed'
+-- UPDATE 1
+
+> delete from acc56 where id = 1
+-- DELETE 0
+
+> insert into ck56 values ('BAD', 1)
+ERROR 23514: new row for relation "ck56" violates check constraint "ck56_o_check"
+DETAIL: Failing row contains (BAD, 1).
+OBJECTS: schema=public table=ck56 constraint=ck56_o_check
+
+> insert into ck56 values ('ok', 9)
+ERROR 23514: new row for relation "ck56" violates check constraint "ck56_n_check"
+DETAIL: Failing row contains (ok, 9).
+OBJECTS: schema=public table=ck56 constraint=ck56_n_check
+
+> insert into ck56 values ('Watched', 1), ('other', 2)
+-- INSERT 0 2
+
+> set search_path = mallory56, public, pg_catalog
+-- SET
+
+> select * from acc56 order by id
+id:int4 | owner:varchar | secret:text
+3 | MALLORY56 | changed
+-- SELECT 1
+
+> select * from vb56 order by id
+id:int4 | secret:text
+-- SELECT 0
+
+> insert into acc56 values (4, 'eve', 'e')
+ERROR 42501: new row violates row-level security policy for table "acc56"
+
+> insert into ck56 values ('BAD', 1)
+ERROR 23514: new row for relation "ck56" violates check constraint "ck56_o_check"
+DETAIL: Failing row contains (BAD, 1).
+OBJECTS: schema=public table=ck56 constraint=ck56_o_check
+
+> insert into ck56 values ('ok', 9)
+ERROR 23514: new row for relation "ck56" violates check constraint "ck56_n_check"
+DETAIL: Failing row contains (ok, 9).
+OBJECTS: schema=public table=ck56 constraint=ck56_n_check
+
+> insert into ck56 values ('Watched', 3), ('other', 4)
+-- INSERT 0 2
+
+> create function pg_temp.lower(varchar) returns pg_catalog.text language sql immutable as $$ select current_user::pg_catalog.text $$
+-- CREATE FUNCTION
+
+> create domain pg_temp.varchar as pg_catalog.text
+-- CREATE DOMAIN
+
+> set search_path = pg_temp, mallory56, public, pg_catalog
+-- SET
+
+> select * from acc56 order by id
+id:int4 | owner:varchar | secret:text
+3 | MALLORY56 | changed
+-- SELECT 1
+
+> insert into ck56 values ('BAD', 1)
+ERROR 23514: new row for relation "ck56" violates check constraint "ck56_o_check"
+DETAIL: Failing row contains (BAD, 1).
+OBJECTS: schema=public table=ck56 constraint=ck56_o_check
+
+> reset search_path
+-- RESET
+
+> drop function pg_temp.lower(varchar)
+-- DROP FUNCTION
+
+> drop domain pg_temp.varchar
+-- DROP DOMAIN
+
+> drop function mallory56.lower(varchar) cascade
+-- DROP FUNCTION
+
+> drop function mallory56.lower(pg_catalog.text) cascade
+-- DROP FUNCTION
+
+> drop operator mallory56.= (varchar, varchar) cascade
+-- DROP OPERATOR
+
+> drop operator mallory56.= (pg_catalog.text, pg_catalog.text) cascade
+-- DROP OPERATOR
+
+> drop domain mallory56.text
+-- DROP DOMAIN
+
+> drop schema mallory56 cascade
+NOTICE 00000: drop cascades to 8 other objects
+DETAIL: drop cascades to function yes(character varying,character varying)
+DETAIL: drop cascades to function yest(text,text)
+DETAIL: drop cascades to function yesi(integer,integer)
+DETAIL: drop cascades to operator mallory56.<>(text,text)
+DETAIL: drop cascades to operator <>(character varying,character varying)
+DETAIL: drop cascades to operator mallory56.~~(text,text)
+DETAIL: drop cascades to operator mallory56.>=(integer,integer)
+DETAIL: drop cascades to operator mallory56.<=(integer,integer)
+-- DROP SCHEMA
+
+> reset role
+-- RESET
+
+> select polname, pg_get_expr(polqual, polrelid), pg_get_expr(polwithcheck, polrelid) from pg_policy where polrelid = 'acc56'::regclass
+polname:name | pg_get_expr:text | pg_get_expr:text
+p | (lower((owner)::text) = (CURRENT_USER)::text) | ((lower((owner)::text) = (CURRENT_USER)::text) AND ((owner)::text <> ALL ((ARRAY['x'::character varying, 'y'::character varying])::text[])))
+-- SELECT 1
+
+> select conname, pg_get_constraintdef(oid) from pg_constraint where conrelid = 'ck56'::regclass order by 1
+conname:name | pg_get_constraintdef:text
+ck56_n_check | CHECK (((n >= 1) AND (n <= 5)))
+ck56_o_check | CHECK ((lower((o)::text) <> 'bad'::text))
+-- SELECT 2
+
+> select tgname from pg_trigger where tgrelid = 'ck56'::regclass
+tgname:name
+t
+-- SELECT 1
+
+> select * from log56 order by m
+m:text
+audited Watched
+audited Watched
+-- SELECT 2
+
+> select id, owner, secret from acc56 order by id
+id:int4 | owner:varchar | secret:text
+1 | alice | a
+2 | bob | b
+3 | MALLORY56 | changed
+-- SELECT 3
+
+> drop view vb56
+-- DROP VIEW
+
+> drop table acc56, ck56, log56
+-- DROP TABLE
+
+> drop function trg56
+-- DROP FUNCTION
+
+> drop role mallory56
+-- DROP ROLE
+

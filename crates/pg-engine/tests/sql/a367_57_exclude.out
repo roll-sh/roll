@@ -1,0 +1,586 @@
+> create extension citext
+-- CREATE EXTENSION
+
+> create role ali57x login
+-- CREATE ROLE
+
+> create role mal57x login
+-- CREATE ROLE
+
+> create schema app57x authorization ali57x
+-- CREATE SCHEMA
+
+> create schema mal57x authorization mal57x
+-- CREATE SCHEMA
+
+> grant usage on schema app57x to mal57x
+-- GRANT
+
+> create type app57x.mood as enum ('sad', 'ok')
+-- CREATE TYPE
+
+> alter type app57x.mood owner to ali57x
+-- ALTER TYPE
+
+> set role ali57x
+-- SET
+
+> set search_path = app57x, public
+-- SET
+
+> create table e1(c citext, exclude using btree (c with =))
+-- CREATE TABLE
+
+> create table e2(v varchar(9), exclude using btree (v with =))
+-- CREATE TABLE
+
+> create table e3(r int4range, exclude using gist (r with &&))
+-- CREATE TABLE
+
+> create table e4(m mood, n int, exclude using hash (m with =))
+-- CREATE TABLE
+
+> create table e5(v varchar(9), a int, constraint e5x exclude using btree (lower(v) with =, (a + 1) with operator(pg_catalog.=)) where (a > 0))
+-- CREATE TABLE
+
+> create table u1(c citext unique)
+-- CREATE TABLE
+
+> create table u2(c citext primary key)
+-- CREATE TABLE
+
+> create table fk(c citext references u2)
+-- CREATE TABLE
+
+> create table w1(id int4range, during daterange, constraint w1p primary key (id, during without overlaps))
+-- CREATE TABLE
+
+> create table w2(id int4range, during daterange, unique (id, during without overlaps))
+-- CREATE TABLE
+
+> create table p(a int, b int4range, exclude using btree (a with =)) partition by list (a)
+-- CREATE TABLE
+
+> create table p1 partition of p for values in (1)
+-- CREATE TABLE
+
+> create table lk(like e5 including all)
+-- CREATE TABLE
+
+> create table lk2(like w1 including all)
+-- CREATE TABLE
+
+> create view shown as select conrelid::regclass::text as rel, conname, pg_get_constraintdef(oid) as def, conexclop::regoperator[] as ops from pg_constraint where connamespace = 'app57x'::regnamespace and contype <> 'n'
+-- CREATE VIEW
+
+> create view inds as select indexrelid::regclass::text as rel, pg_get_indexdef(indexrelid) from pg_index join pg_class c on c.oid = indrelid where relnamespace = 'app57x'::regnamespace
+-- CREATE VIEW
+
+> select * from shown order by 1, 2
+rel:text | conname:name | def:text | ops:2209
+e1 | e1_c_excl | EXCLUDE USING btree (c WITH =) | {"=(citext,citext)"}
+e2 | e2_v_excl | EXCLUDE USING btree (v WITH =) | {"=(text,text)"}
+e3 | e3_r_excl | EXCLUDE USING gist (r WITH &&) | {"&&(anyrange,anyrange)"}
+e4 | e4_m_excl | EXCLUDE USING hash (m WITH =) | {"=(anyenum,anyenum)"}
+e5 | e5x | EXCLUDE USING btree (lower((v)::text) WITH =, ((a + 1)) WITH =) WHERE ((a > 0)) | {"=(text,text)","=(integer,integer)"}
+fk | fk_c_fkey | FOREIGN KEY (c) REFERENCES u2(c) | NULL
+lk | lk_lower_expr_excl | EXCLUDE USING btree (lower((v)::text) WITH =, ((a + 1)) WITH =) WHERE ((a > 0)) | {"=(text,text)","=(integer,integer)"}
+lk2 | lk2_pkey | PRIMARY KEY (id, during WITHOUT OVERLAPS) | {"=(anyrange,anyrange)","&&(anyrange,anyrange)"}
+p | p_a_excl | EXCLUDE USING btree (a WITH =) | {"=(integer,integer)"}
+p1 | p1_a_excl | EXCLUDE USING btree (a WITH =) | {"=(integer,integer)"}
+u1 | u1_c_key | UNIQUE (c) | NULL
+u2 | u2_pkey | PRIMARY KEY (c) | NULL
+w1 | w1p | PRIMARY KEY (id, during WITHOUT OVERLAPS) | {"=(anyrange,anyrange)","&&(anyrange,anyrange)"}
+w2 | w2_id_during_key | UNIQUE (id, during WITHOUT OVERLAPS) | {"=(anyrange,anyrange)","&&(anyrange,anyrange)"}
+-- SELECT 14
+
+> select * from inds order by 1
+rel:text | pg_get_indexdef:text
+e1_c_excl | CREATE INDEX e1_c_excl ON app57x.e1 USING btree (c)
+e2_v_excl | CREATE INDEX e2_v_excl ON app57x.e2 USING btree (v)
+e3_r_excl | CREATE INDEX e3_r_excl ON app57x.e3 USING gist (r)
+e4_m_excl | CREATE INDEX e4_m_excl ON app57x.e4 USING hash (m)
+e5x | CREATE INDEX e5x ON app57x.e5 USING btree (lower((v)::text), ((a + 1))) WHERE (a > 0)
+lk2_pkey | CREATE UNIQUE INDEX lk2_pkey ON app57x.lk2 USING gist (id, during)
+lk_lower_expr_excl | CREATE INDEX lk_lower_expr_excl ON app57x.lk USING btree (lower((v)::text), ((a + 1))) WHERE (a > 0)
+p1_a_excl | CREATE INDEX p1_a_excl ON app57x.p1 USING btree (a)
+p_a_excl | CREATE INDEX p_a_excl ON ONLY app57x.p USING btree (a)
+u1_c_key | CREATE UNIQUE INDEX u1_c_key ON app57x.u1 USING btree (c)
+u2_pkey | CREATE UNIQUE INDEX u2_pkey ON app57x.u2 USING btree (c)
+w1p | CREATE UNIQUE INDEX w1p ON app57x.w1 USING gist (id, during)
+w2_id_during_key | CREATE UNIQUE INDEX w2_id_during_key ON app57x.w2 USING gist (id, during)
+-- SELECT 13
+
+> create procedure fill() language plpgsql set search_path = pg_catalog as $$ declare q text; c text; begin
+>   foreach q in array array['e1 values (''A''), (''b'')', 'e1 values (''a'')', 'e2 values (''A''), (''a'')', 'e2 values (''A'')', 'e3 values (''[1,3)''), (''[5,6)'')', 'e3 values (''[2,4)'')', 'e4 values (''ok'', 1)', 'e4 values (''ok'', 2)', 'e5 values (''X'', 1), (''x'', -1), (''x'', 2)', 'e5 values (''x'', 1)',
+>     'u1 values (''A'')', 'u1 values (''a'')', 'u2 values (''A'')', 'u2 values (''a'')', 'fk values (''a'')', 'w1 values (''[1,2)'', ''[2020-01-01,2020-02-01)'')', 'w1 values (''[1,2)'', ''[2020-01-05,2020-01-07)'')', 'w1 values (''[1,2)'', ''[2020-03-05,2020-03-07)'')', 'w2 values (''[1,2)'', ''[2020-01-01,2020-02-01)'')', 'w2 values (''[1,2)'', ''[2020-01-05,2020-01-07)'')',
+>     'p values (1, null)', 'p values (1, null)', 'lk values (''X'', 1)', 'lk values (''x'', 1)', 'e2 values (''A'') on conflict do nothing', 'e1 values (''a'') on conflict do nothing', 'e3 values (''[2,4)'') on conflict on constraint e3_r_excl do nothing'] loop
+>     begin execute 'insert into app57x.' || q; get diagnostics c = row_count; raise notice '% stored %', q, c; exception when others then get stacked diagnostics c = message_text; raise notice '% %', q, c; end;
+>   end loop; truncate app57x.e1, app57x.e2, app57x.e3, app57x.e4, app57x.e5, app57x.u1, app57x.u2, app57x.fk, app57x.w1, app57x.w2, app57x.p, app57x.lk; end $$
+-- CREATE PROCEDURE
+
+> grant select, insert, truncate on all tables in schema app57x to mal57x
+-- GRANT
+
+> call fill()
+NOTICE 00000: e1 values ('A'), ('b') stored 2
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: e1 values ('a') conflicting key value violates exclusion constraint "e1_c_excl"
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: e2 values ('A'), ('a') stored 2
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: e2 values ('A') conflicting key value violates exclusion constraint "e2_v_excl"
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: e3 values ('[1,3)'), ('[5,6)') stored 2
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: e3 values ('[2,4)') conflicting key value violates exclusion constraint "e3_r_excl"
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: e4 values ('ok', 1) stored 1
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: e4 values ('ok', 2) conflicting key value violates exclusion constraint "e4_m_excl"
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: e5 values ('X', 1), ('x', -1), ('x', 2) stored 3
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: e5 values ('x', 1) conflicting key value violates exclusion constraint "e5x"
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: u1 values ('A') stored 1
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: u1 values ('a') duplicate key value violates unique constraint "u1_c_key"
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: u2 values ('A') stored 1
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: u2 values ('a') duplicate key value violates unique constraint "u2_pkey"
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: fk values ('a') stored 1
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: w1 values ('[1,2)', '[2020-01-01,2020-02-01)') stored 1
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: w1 values ('[1,2)', '[2020-01-05,2020-01-07)') conflicting key value violates exclusion constraint "w1p"
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: w1 values ('[1,2)', '[2020-03-05,2020-03-07)') stored 1
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: w2 values ('[1,2)', '[2020-01-01,2020-02-01)') stored 1
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: w2 values ('[1,2)', '[2020-01-05,2020-01-07)') conflicting key value violates exclusion constraint "w2_id_during_key"
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: p values (1, null) stored 1
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: p values (1, null) conflicting key value violates exclusion constraint "p1_a_excl"
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: lk values ('X', 1) stored 1
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: lk values ('x', 1) conflicting key value violates exclusion constraint "lk_lower_expr_excl"
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: e2 values ('A') on conflict do nothing stored 0
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: e1 values ('a') on conflict do nothing stored 0
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: e3 values ('[2,4)') on conflict on constraint e3_r_excl do nothing stored 0
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+-- CALL
+
+> reset role
+-- RESET
+
+> grant usage on schema public to mal57x
+-- GRANT
+
+> set role mal57x
+-- SET
+
+> set search_path = mal57x, app57x, public
+-- SET
+
+> create function f(citext, citext) returns bool language sql immutable as $$ select false $$
+-- CREATE FUNCTION
+
+> create operator mal57x.= (function = f, leftarg = citext, rightarg = citext)
+-- CREATE OPERATOR
+
+> create function f(varchar, varchar) returns bool language sql immutable as $$ select false $$
+-- CREATE FUNCTION
+
+> create operator mal57x.= (function = f, leftarg = varchar, rightarg = varchar)
+-- CREATE OPERATOR
+
+> create function f(text, text) returns bool language sql immutable as $$ select false $$
+-- CREATE FUNCTION
+
+> create operator mal57x.= (function = f, leftarg = text, rightarg = text)
+-- CREATE OPERATOR
+
+> create function f(int, int) returns bool language sql immutable as $$ select false $$
+-- CREATE FUNCTION
+
+> create operator mal57x.= (function = f, leftarg = int, rightarg = int)
+-- CREATE OPERATOR
+
+> create function f(int4range, int4range) returns bool language sql immutable as $$ select false $$
+-- CREATE FUNCTION
+
+> create operator mal57x.&& (function = f, leftarg = int4range, rightarg = int4range)
+-- CREATE OPERATOR
+
+> create operator mal57x.= (function = f, leftarg = int4range, rightarg = int4range)
+-- CREATE OPERATOR
+
+> create function f(app57x.mood, app57x.mood) returns bool language sql immutable as $$ select false $$
+-- CREATE FUNCTION
+
+> create operator mal57x.= (function = f, leftarg = app57x.mood, rightarg = app57x.mood)
+-- CREATE OPERATOR
+
+> call app57x.fill()
+NOTICE 00000: e1 values ('A'), ('b') stored 2
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: e1 values ('a') conflicting key value violates exclusion constraint "e1_c_excl"
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: e2 values ('A'), ('a') stored 2
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: e2 values ('A') conflicting key value violates exclusion constraint "e2_v_excl"
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: e3 values ('[1,3)'), ('[5,6)') stored 2
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: e3 values ('[2,4)') conflicting key value violates exclusion constraint "e3_r_excl"
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: e4 values ('ok', 1) stored 1
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: e4 values ('ok', 2) conflicting key value violates exclusion constraint "e4_m_excl"
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: e5 values ('X', 1), ('x', -1), ('x', 2) stored 3
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: e5 values ('x', 1) conflicting key value violates exclusion constraint "e5x"
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: u1 values ('A') stored 1
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: u1 values ('a') duplicate key value violates unique constraint "u1_c_key"
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: u2 values ('A') stored 1
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: u2 values ('a') duplicate key value violates unique constraint "u2_pkey"
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: fk values ('a') stored 1
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: w1 values ('[1,2)', '[2020-01-01,2020-02-01)') stored 1
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: w1 values ('[1,2)', '[2020-01-05,2020-01-07)') conflicting key value violates exclusion constraint "w1p"
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: w1 values ('[1,2)', '[2020-03-05,2020-03-07)') stored 1
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: w2 values ('[1,2)', '[2020-01-01,2020-02-01)') stored 1
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: w2 values ('[1,2)', '[2020-01-05,2020-01-07)') conflicting key value violates exclusion constraint "w2_id_during_key"
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: p values (1, null) stored 1
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: p values (1, null) conflicting key value violates exclusion constraint "p1_a_excl"
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: lk values ('X', 1) stored 1
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: lk values ('x', 1) conflicting key value violates exclusion constraint "lk_lower_expr_excl"
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: e2 values ('A') on conflict do nothing stored 0
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: e1 values ('a') on conflict do nothing stored 0
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: e3 values ('[2,4)') on conflict on constraint e3_r_excl do nothing stored 0
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+-- CALL
+
+> set search_path = mal57x, pg_catalog, public
+-- SET
+
+> call app57x.fill()
+NOTICE 00000: e1 values ('A'), ('b') stored 2
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: e1 values ('a') conflicting key value violates exclusion constraint "e1_c_excl"
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: e2 values ('A'), ('a') stored 2
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: e2 values ('A') conflicting key value violates exclusion constraint "e2_v_excl"
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: e3 values ('[1,3)'), ('[5,6)') stored 2
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: e3 values ('[2,4)') conflicting key value violates exclusion constraint "e3_r_excl"
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: e4 values ('ok', 1) stored 1
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: e4 values ('ok', 2) conflicting key value violates exclusion constraint "e4_m_excl"
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: e5 values ('X', 1), ('x', -1), ('x', 2) stored 3
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: e5 values ('x', 1) conflicting key value violates exclusion constraint "e5x"
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: u1 values ('A') stored 1
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: u1 values ('a') duplicate key value violates unique constraint "u1_c_key"
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: u2 values ('A') stored 1
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: u2 values ('a') duplicate key value violates unique constraint "u2_pkey"
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: fk values ('a') stored 1
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: w1 values ('[1,2)', '[2020-01-01,2020-02-01)') stored 1
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: w1 values ('[1,2)', '[2020-01-05,2020-01-07)') conflicting key value violates exclusion constraint "w1p"
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: w1 values ('[1,2)', '[2020-03-05,2020-03-07)') stored 1
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: w2 values ('[1,2)', '[2020-01-01,2020-02-01)') stored 1
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: w2 values ('[1,2)', '[2020-01-05,2020-01-07)') conflicting key value violates exclusion constraint "w2_id_during_key"
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: p values (1, null) stored 1
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: p values (1, null) conflicting key value violates exclusion constraint "p1_a_excl"
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: lk values ('X', 1) stored 1
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: lk values ('x', 1) conflicting key value violates exclusion constraint "lk_lower_expr_excl"
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: e2 values ('A') on conflict do nothing stored 0
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: e1 values ('a') on conflict do nothing stored 0
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: e3 values ('[2,4)') on conflict on constraint e3_r_excl do nothing stored 0
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+-- CALL
+
+> select * from app57x.shown order by 1, 2
+rel:text | conname:name | def:text | ops:2209
+app57x.e1 | e1_c_excl | EXCLUDE USING btree (c WITH OPERATOR(public.=)) | {"public.=(citext,citext)"}
+app57x.e2 | e2_v_excl | EXCLUDE USING btree (v WITH OPERATOR(pg_catalog.=)) | {"pg_catalog.=(text,text)"}
+app57x.e3 | e3_r_excl | EXCLUDE USING gist (r WITH OPERATOR(pg_catalog.&&)) | {"&&(anyrange,anyrange)"}
+app57x.e4 | e4_m_excl | EXCLUDE USING hash (m WITH OPERATOR(pg_catalog.=)) | {"=(anyenum,anyenum)"}
+app57x.e5 | e5x | EXCLUDE USING btree (lower((v)::text) WITH OPERATOR(pg_catalog.=), ((a + 1)) WITH OPERATOR(pg_catalog.=)) WHERE ((a > 0)) | {"pg_catalog.=(text,text)","pg_catalog.=(integer,integer)"}
+app57x.fk | fk_c_fkey | FOREIGN KEY (c) REFERENCES app57x.u2(c) | NULL
+app57x.lk | lk_lower_expr_excl | EXCLUDE USING btree (lower((v)::text) WITH OPERATOR(pg_catalog.=), ((a + 1)) WITH OPERATOR(pg_catalog.=)) WHERE ((a > 0)) | {"pg_catalog.=(text,text)","pg_catalog.=(integer,integer)"}
+app57x.lk2 | lk2_pkey | PRIMARY KEY (id, during WITHOUT OVERLAPS) | {"=(anyrange,anyrange)","&&(anyrange,anyrange)"}
+app57x.p | p_a_excl | EXCLUDE USING btree (a WITH OPERATOR(pg_catalog.=)) | {"pg_catalog.=(integer,integer)"}
+app57x.p1 | p1_a_excl | EXCLUDE USING btree (a WITH OPERATOR(pg_catalog.=)) | {"pg_catalog.=(integer,integer)"}
+app57x.u1 | u1_c_key | UNIQUE (c) | NULL
+app57x.u2 | u2_pkey | PRIMARY KEY (c) | NULL
+app57x.w1 | w1p | PRIMARY KEY (id, during WITHOUT OVERLAPS) | {"=(anyrange,anyrange)","&&(anyrange,anyrange)"}
+app57x.w2 | w2_id_during_key | UNIQUE (id, during WITHOUT OVERLAPS) | {"=(anyrange,anyrange)","&&(anyrange,anyrange)"}
+-- SELECT 14
+
+> select * from app57x.inds order by 1
+rel:text | pg_get_indexdef:text
+app57x.e1_c_excl | CREATE INDEX e1_c_excl ON app57x.e1 USING btree (c)
+app57x.e2_v_excl | CREATE INDEX e2_v_excl ON app57x.e2 USING btree (v)
+app57x.e3_r_excl | CREATE INDEX e3_r_excl ON app57x.e3 USING gist (r)
+app57x.e4_m_excl | CREATE INDEX e4_m_excl ON app57x.e4 USING hash (m)
+app57x.e5x | CREATE INDEX e5x ON app57x.e5 USING btree (lower((v)::text), ((a + 1))) WHERE (a > 0)
+app57x.lk2_pkey | CREATE UNIQUE INDEX lk2_pkey ON app57x.lk2 USING gist (id, during)
+app57x.lk_lower_expr_excl | CREATE INDEX lk_lower_expr_excl ON app57x.lk USING btree (lower((v)::text), ((a + 1))) WHERE (a > 0)
+app57x.p1_a_excl | CREATE INDEX p1_a_excl ON app57x.p1 USING btree (a)
+app57x.p_a_excl | CREATE INDEX p_a_excl ON ONLY app57x.p USING btree (a)
+app57x.u1_c_key | CREATE UNIQUE INDEX u1_c_key ON app57x.u1 USING btree (c)
+app57x.u2_pkey | CREATE UNIQUE INDEX u2_pkey ON app57x.u2 USING btree (c)
+app57x.w1p | CREATE UNIQUE INDEX w1p ON app57x.w1 USING gist (id, during)
+app57x.w2_id_during_key | CREATE UNIQUE INDEX w2_id_during_key ON app57x.w2 USING gist (id, during)
+-- SELECT 13
+
+> create table mal57x.no(c citext, v varchar, i int)
+-- CREATE TABLE
+
+> create operator mal57x.@@@ (function = f, leftarg = citext, rightarg = citext)
+-- CREATE OPERATOR
+
+> create operator mal57x.### (function = f, leftarg = citext, rightarg = citext, commutator = ###)
+-- CREATE OPERATOR
+
+> alter table mal57x.no add exclude using btree (c with @@@)
+ERROR 42809: operator mal57x.@@@(public.citext,public.citext) is not commutative
+DETAIL: Only commutative operators can be used in exclusion constraints.
+
+> alter table mal57x.no add exclude using btree (c with ###)
+ERROR 42809: operator mal57x.###(public.citext,public.citext) is not a member of operator family "citext_ops"
+DETAIL: The exclusion operator must be related to the index operator class for the constraint.
+
+> alter table mal57x.no add exclude using btree (i with operator(mal57x.=))
+ERROR 42809: operator mal57x.=(integer,integer) is not commutative
+DETAIL: Only commutative operators can be used in exclusion constraints.
+
+> alter table mal57x.no add exclude using btree (i with <)
+ERROR 42809: operator <(integer,integer) is not commutative
+DETAIL: Only commutative operators can be used in exclusion constraints.
+
+> alter table mal57x.no add exclude using btree (i with <>)
+ERROR 42809: operator <>(integer,integer) is not a member of operator family "integer_ops"
+DETAIL: The exclusion operator must be related to the index operator class for the constraint.
+
+> alter table mal57x.no add exclude using btree (i with ~~~)
+ERROR 42883: operator does not exist: integer ~~~ integer
+HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
+
+> reset role
+-- RESET
+
+> set role ali57x
+-- SET
+
+> set search_path = app57x, public
+-- SET
+
+> alter table e2 alter column v type text
+-- ALTER TABLE
+
+> alter table e5 alter column a type bigint
+-- ALTER TABLE
+
+> alter table e1 alter column c type text
+-- ALTER TABLE
+
+> alter table e1 alter column c type citext
+-- ALTER TABLE
+
+> alter table e3 rename column r to rr
+-- ALTER TABLE
+
+> alter type mood rename to feeling
+-- ALTER TYPE
+
+> reindex table e2
+-- REINDEX
+
+> create table p2 partition of p for values in (2)
+-- CREATE TABLE
+
+> create table p3(like p including all)
+-- CREATE TABLE
+
+> alter table p attach partition p3 for values in (3)
+-- ALTER TABLE
+
+> select * from shown order by 1, 2
+rel:text | conname:name | def:text | ops:2209
+e1 | e1_c_excl | EXCLUDE USING btree (c WITH =) | {"=(citext,citext)"}
+e2 | e2_v_excl | EXCLUDE USING btree (v WITH =) | {"=(text,text)"}
+e3 | e3_r_excl | EXCLUDE USING gist (rr WITH &&) | {"&&(anyrange,anyrange)"}
+e4 | e4_m_excl | EXCLUDE USING hash (m WITH =) | {"=(anyenum,anyenum)"}
+e5 | e5x | EXCLUDE USING btree (lower((v)::text) WITH =, ((a + 1)) WITH =) WHERE ((a > 0)) | {"=(text,text)","=(bigint,bigint)"}
+fk | fk_c_fkey | FOREIGN KEY (c) REFERENCES u2(c) | NULL
+lk | lk_lower_expr_excl | EXCLUDE USING btree (lower((v)::text) WITH =, ((a + 1)) WITH =) WHERE ((a > 0)) | {"=(text,text)","=(integer,integer)"}
+lk2 | lk2_pkey | PRIMARY KEY (id, during WITHOUT OVERLAPS) | {"=(anyrange,anyrange)","&&(anyrange,anyrange)"}
+p | p_a_excl | EXCLUDE USING btree (a WITH =) | {"=(integer,integer)"}
+p1 | p1_a_excl | EXCLUDE USING btree (a WITH =) | {"=(integer,integer)"}
+p2 | p2_a_excl | EXCLUDE USING btree (a WITH =) | {"=(integer,integer)"}
+p3 | p3_a_excl | EXCLUDE USING btree (a WITH =) | {"=(integer,integer)"}
+u1 | u1_c_key | UNIQUE (c) | NULL
+u2 | u2_pkey | PRIMARY KEY (c) | NULL
+w1 | w1p | PRIMARY KEY (id, during WITHOUT OVERLAPS) | {"=(anyrange,anyrange)","&&(anyrange,anyrange)"}
+w2 | w2_id_during_key | UNIQUE (id, during WITHOUT OVERLAPS) | {"=(anyrange,anyrange)","&&(anyrange,anyrange)"}
+-- SELECT 16
+
+> call fill()
+NOTICE 00000: e1 values ('A'), ('b') stored 2
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: e1 values ('a') conflicting key value violates exclusion constraint "e1_c_excl"
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: e2 values ('A'), ('a') stored 2
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: e2 values ('A') conflicting key value violates exclusion constraint "e2_v_excl"
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: e3 values ('[1,3)'), ('[5,6)') stored 2
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: e3 values ('[2,4)') conflicting key value violates exclusion constraint "e3_r_excl"
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: e4 values ('ok', 1) stored 1
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: e4 values ('ok', 2) conflicting key value violates exclusion constraint "e4_m_excl"
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: e5 values ('X', 1), ('x', -1), ('x', 2) stored 3
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: e5 values ('x', 1) conflicting key value violates exclusion constraint "e5x"
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: u1 values ('A') stored 1
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: u1 values ('a') duplicate key value violates unique constraint "u1_c_key"
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: u2 values ('A') stored 1
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: u2 values ('a') duplicate key value violates unique constraint "u2_pkey"
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: fk values ('a') stored 1
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: w1 values ('[1,2)', '[2020-01-01,2020-02-01)') stored 1
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: w1 values ('[1,2)', '[2020-01-05,2020-01-07)') conflicting key value violates exclusion constraint "w1p"
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: w1 values ('[1,2)', '[2020-03-05,2020-03-07)') stored 1
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: w2 values ('[1,2)', '[2020-01-01,2020-02-01)') stored 1
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: w2 values ('[1,2)', '[2020-01-05,2020-01-07)') conflicting key value violates exclusion constraint "w2_id_during_key"
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: p values (1, null) stored 1
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: p values (1, null) conflicting key value violates exclusion constraint "p1_a_excl"
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: lk values ('X', 1) stored 1
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: lk values ('x', 1) conflicting key value violates exclusion constraint "lk_lower_expr_excl"
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: e2 values ('A') on conflict do nothing stored 0
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: e1 values ('a') on conflict do nothing stored 0
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+NOTICE 00000: e3 values ('[2,4)') on conflict on constraint e3_r_excl do nothing stored 0
+CONTEXT: PL/pgSQL function app57x.fill() line 5 at RAISE
+-- CALL
+
+> reset role
+-- RESET
+
+> set search_path = ''
+-- SET
+
+> select * from app57x.shown where rel ~ 'e1|u1|u2' order by 1, 2
+rel:text | conname:name | def:text | ops:2209
+app57x.e1 | e1_c_excl | EXCLUDE USING btree (c WITH OPERATOR(public.=)) | {"public.=(public.citext,public.citext)"}
+app57x.u1 | u1_c_key | UNIQUE (c) | NULL
+app57x.u2 | u2_pkey | PRIMARY KEY (c) | NULL
+-- SELECT 3
+
+> insert into app57x.e1 values ('Q'), ('q')
+ERROR 23P01: conflicting key value violates exclusion constraint "e1_c_excl"
+DETAIL: Key (c)=(q) conflicts with existing key (c)=(Q).
+OBJECTS: schema=app57x table=e1 constraint=e1_c_excl
+
+> drop operator public.= (public.citext, public.citext)
+ERROR 2BP01: cannot drop operator public.=(public.citext,public.citext) because extension citext requires it
+HINT: You can drop extension citext instead.
+
+> drop extension citext
+ERROR 2BP01: cannot drop extension citext because other objects depend on it
+DETAIL: column c of table app57x.e1 depends on type public.citext
+DETAIL: column c of table app57x.u1 depends on type public.citext
+DETAIL: column c of table app57x.u2 depends on type public.citext
+DETAIL: column c of table app57x.fk depends on type public.citext
+DETAIL: function mal57x.f(public.citext,public.citext) depends on type public.citext
+DETAIL: operator mal57x.=(public.citext,public.citext) depends on type public.citext
+DETAIL: column c of table mal57x.no depends on type public.citext
+DETAIL: operator mal57x.@@@(public.citext,public.citext) depends on type public.citext
+DETAIL: operator mal57x.###(public.citext,public.citext) depends on type public.citext
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> reset search_path
+-- RESET
+
+> set client_min_messages = warning
+-- SET
+
+> drop schema app57x, mal57x cascade
+-- DROP SCHEMA
+
+> drop extension if exists citext
+-- DROP EXTENSION
+
+> revoke all on schema public from ali57x, mal57x
+-- REVOKE
+
+> drop role ali57x, mal57x
+-- DROP ROLE
+

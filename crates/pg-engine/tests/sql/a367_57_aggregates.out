@@ -1,0 +1,115 @@
+> create schema m
+-- CREATE SCHEMA
+
+> create function m.sfn(text,text,text) returns text language sql immutable as $$ select 'mine' $$
+-- CREATE FUNCTION
+
+> create aggregate m.string_agg(text,text) (sfunc = m.sfn, stype = text)
+-- CREATE AGGREGATE
+
+> create function m.s1(text, varchar) returns text language sql immutable as $$ select 'mine1' $$
+-- CREATE FUNCTION
+
+> create aggregate m.max(varchar) (sfunc = m.s1, stype = text)
+-- CREATE AGGREGATE
+
+> create table t(a text, v varchar, n int)
+-- CREATE TABLE
+
+> insert into t values ('x','y',1)
+-- INSERT 0 1
+
+> set search_path = m, pg_catalog, public
+-- SET
+
+> select string_agg(a, ',') from t
+string_agg:text
+mine
+-- SELECT 1
+
+> select string_agg(a, a) from t
+string_agg:text
+mine
+-- SELECT 1
+
+> select string_agg(v, ',') from t
+string_agg:text
+mine
+-- SELECT 1
+
+> select string_agg('a', ',') from t
+string_agg:text
+mine
+-- SELECT 1
+
+> select max(v) from t
+max:text
+mine1
+-- SELECT 1
+
+> select max(a) from t
+max:text
+x
+-- SELECT 1
+
+> select max(n) from t
+max:int4
+1
+-- SELECT 1
+
+> select max('q') from t
+max:text
+q
+-- SELECT 1
+
+> set search_path = pg_catalog, m, public
+-- SET
+
+> select string_agg(a, ',') from t
+string_agg:text
+x
+-- SELECT 1
+
+> select string_agg(a, a) from t
+string_agg:text
+x
+-- SELECT 1
+
+> select max(v) from t
+max:text
+mine1
+-- SELECT 1
+
+> select max('q') from t
+max:text
+q
+-- SELECT 1
+
+> set search_path = m, public
+-- SET
+
+> select string_agg(a, ',') from t
+string_agg:text
+x
+-- SELECT 1
+
+> select m.string_agg(a, ',') from t
+string_agg:text
+mine
+-- SELECT 1
+
+> select pg_catalog.string_agg(a, ',') from t
+string_agg:text
+x
+-- SELECT 1
+
+> select max(v) from t
+max:text
+mine1
+-- SELECT 1
+
+> select max(a) from t
+max:text
+x
+-- SELECT 1
+

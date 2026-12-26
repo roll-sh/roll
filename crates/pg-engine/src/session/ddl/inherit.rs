@@ -121,8 +121,8 @@ impl Ddl<'_, '_> {
                             )
                             .detail(format!(
                                 "\"{}\" versus \"{}\"",
-                                collation_of(c),
-                                collation_of(pc)
+                                crate::types::collation::label(&collation_of(c)),
+                                crate::types::collation::label(&collation_of(pc))
                             )));
                         }
                         let storage = |c: &Column| {
@@ -163,8 +163,11 @@ impl Ddl<'_, '_> {
                             _ => {}
                         }
                         c.not_null |= inh_not_null;
-                        if c.default != pc.default {
-                            conflict_default[i] = true;
+                        // (MergeAttributes: the default of the parents that have one.)
+                        match (&c.default, &pc.default) {
+                            (None, d) => c.default.clone_from(d),
+                            (Some(a), Some(b)) if !a.same_as(b) => conflict_default[i] = true,
+                            _ => {}
                         }
                         // One parent's column generated and another's not: an error now
                         // (two expressions are resolved by the child's own).
@@ -174,7 +177,9 @@ impl Ddl<'_, '_> {
                                 format!("inherited column \"{}\" has a generation conflict", pc.name),
                             ));
                         }
-                        if c.generated != pc.generated {
+                        if let (Some(a), Some(b)) = (&c.generated, &pc.generated)
+                            && !a.same_as(b)
+                        {
                             conflict_generated[i] = true;
                         }
                         c.inhcount += 1;
@@ -219,9 +224,8 @@ impl Ddl<'_, '_> {
                         expr,
                         no_inherit: false,
                     } => {
-                        let tc = Arc::new(t.clone());
                         let same = t.constraints.iter().find(|c| c.name == pc.name).is_some_and(|c| {
-                            matches!(&c.kind, ConstraintKind::Check { expr: e, .. } if self.same_check(&tc, e, expr))
+                            matches!(&c.kind, ConstraintKind::Check { expr: e, .. } if e.same_as(expr))
                         });
                         if let Some(c) = t.constraints.iter_mut().find(|c| c.name == pc.name) {
                             match &c.kind {
@@ -245,6 +249,7 @@ impl Ddl<'_, '_> {
                             }
                             continue;
                         }
+                        self.copyable_check(p, &pc.name, expr)?;
                         // (A new table has no rows: an enforced copy is valid.)
                         let mut c = Constraint::new(
                             self.cat.alloc_oid(),
@@ -360,8 +365,8 @@ impl Ddl<'_, '_> {
             )
             .detail(format!(
                 "\"{}\" versus \"{}\"",
-                collation_of(c),
-                collation_of(&local)
+                crate::types::collation::label(&collation_of(c)),
+                crate::types::collation::label(&collation_of(&local))
             )));
         }
         // MergeChildAttribute: a compression method given must agree. (A STORAGE clause is
@@ -536,14 +541,8 @@ impl Ddl<'_, '_> {
             (Some(i), _) => i == col,
             (_, Some(e)) => {
                 let ta = Arc::new(t.clone());
-                crate::sql::binder::ast::parse_expr(e)
-                    .and_then(|n| {
-                        self.binder().bind_over_table(
-                            &ta,
-                            &n,
-                            crate::sql::binder::Clause::PartitionKey,
-                        )
-                    })
+                self.binder()
+                    .bind_def_at(crate::sql::binder::place::Place::Key(&ta), e)
                     .is_ok_and(|x| x.columns().contains(&col))
             }
             _ => false,
@@ -882,6 +881,10 @@ impl Ddl<'_, '_> {
                     .filter(|c| !before.constraints.iter().any(|b| b.oid == c.oid))
                     .cloned()
                     .collect();
+                let written = match cmd.def.as_deref().and_then(|d| d.node.as_ref()) {
+                    Some(pg_query::NodeEnum::Constraint(c)) => c.raw_expr.as_deref(),
+                    _ => None,
+                };
                 for c in added {
                     if matches!(
                         c.kind,
@@ -890,7 +893,7 @@ impl Ddl<'_, '_> {
                             ..
                         }
                     ) {
-                        self.check_children(t.oid, &c)?;
+                        self.check_children(t.oid, &c, written)?;
                     }
                     // A not-null one reaches the children too.
                     if let ConstraintKind::NotNull { column } = c.kind
@@ -1014,9 +1017,8 @@ impl Ddl<'_, '_> {
                 // it has).
                 for pc in new_cons.iter().filter(|c| matches!(c.kind, ConstraintKind::Check { .. })) {
                     let ConstraintKind::Check { expr, .. } = &pc.kind else { continue };
-                    let tc = Arc::new(Table::clone(&child));
                     let same = child.constraints.iter().find(|c| c.name == pc.name).is_some_and(|c| {
-                        matches!(&c.kind, ConstraintKind::Check { expr: e, .. } if self.same_check(&tc, e, expr))
+                        matches!(&c.kind, ConstraintKind::Check { expr: e, .. } if e.same_as(expr))
                     });
                     if let Some(c) = child.constraints.iter_mut().find(|c| c.name == pc.name) {
                         if same {
@@ -1162,16 +1164,20 @@ impl Ddl<'_, '_> {
     }
 
     /// ADD CONSTRAINT ... CHECK on a parent: each child gets it (or merges its own).
-    fn check_children(&mut self, parent: u32, con: &Constraint) -> Result<()> {
+    fn check_children(&mut self, parent: u32, con: &Constraint, written: Option<&pb::Node>) -> Result<()> {
         let ConstraintKind::Check { expr, .. } = &con.kind else {
             return Ok(());
         };
         for child in self.child_tables(parent) {
             let mut child = self.mine(&child)?;
+            // (Each child analyzes it as written: the parent's name isn't there.)
+            if let Some(n) = written {
+                self.bind_check_written(&child, n).map_err(|e| e.without_position())?;
+            }
             let tc = Arc::new(Table::clone(&child));
             let partition = child.partbound.is_some();
             let same = child.constraints.iter().find(|c| c.name == con.name).is_some_and(|c| {
-                matches!(&c.kind, ConstraintKind::Check { expr: e, .. } if self.same_check(&tc, e, expr))
+                matches!(&c.kind, ConstraintKind::Check { expr: e, .. } if e.same_as(expr))
             });
             if let Some(c) = child.constraints.iter_mut().find(|c| c.name == con.name) {
                 match &c.kind {
@@ -1235,7 +1241,7 @@ impl Ddl<'_, '_> {
             child.constraints.push(c);
             let oid = child.oid;
             self.cat.put_table(child.into_table());
-            self.check_children(oid, con)?;
+            self.check_children(oid, con, written)?;
         }
         Ok(())
     }
@@ -1433,7 +1439,7 @@ impl Ddl<'_, '_> {
             };
             if let (ConstraintKind::Check { expr, .. }, ConstraintKind::Check { expr: e, .. }) =
                 (&pc.kind, &c.kind)
-                && e != expr
+                && !self.prints_same((&Arc::new(parent.clone()), expr), (&Arc::new(t.clone()), e))?
             {
                 return Err(mismatch(format!(
                     "child table \"{}\" has different definition for check constraint \"{}\"",

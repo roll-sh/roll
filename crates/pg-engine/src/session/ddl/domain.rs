@@ -5,8 +5,9 @@ use super::Ddl;
 use super::rights::Done;
 use crate::catalog::Domain;
 use crate::error::{Error, Result, code};
+use crate::sql::binder::place::Place;
 use crate::sql::binder::Clause;
-use crate::sql::binder::ast::{self, inner};
+use crate::sql::binder::ast::{inner};
 use crate::types::Value;
 use pg_query::NodeEnum;
 use pg_query::protobuf as pb;
@@ -158,10 +159,9 @@ impl Ddl<'_, '_> {
         Ok(())
     }
 
-    /// Every stored value of the domain passes CHECK `sql`.
-    fn domain_check_values(&self, d: &Domain, sql: &str) -> Result<()> {
-        let node = ast::parse_expr(sql)?;
-        let e = self.binder().bind_domain_check(&node, &d.base)?;
+    /// Every stored value of the domain passes `check`.
+    fn domain_check_values(&self, d: &Domain, check: &crate::catalog::Def) -> Result<()> {
+        let e = self.binder().bind_def_at(Place::Domain(&d.base), check)?;
         for (t, i) in self.domain_columns(d)? {
             for (_, r) in self.table_rows_at(&t, true)? {
                 if crate::sql::expr::eval(&e, std::slice::from_ref(&r[i]), self.ctx)?
@@ -200,9 +200,12 @@ impl Ddl<'_, '_> {
                     let mut b = self.binder();
                     let x = b.bind_scalar(e, Clause::Default)?;
                     b.coerce_default(x, &d.base, &d.name)?;
-                    nd.default = Some(ast::deparse_expr(e)?);
+                    let place = Place::Default(&d.base, &d.name);
+                    let def = self.store_at(place, e)?;
+                    nd.default_text = Some(crate::sql::ruleutils::def_text(self.ctx, place, &def, false)?);
+                    nd.default = Some(def);
                 }
-                None => nd.default = None,
+                None => (nd.default, nd.default_text) = (None, None),
             },
             "N" => {
                 nd.not_null = false;
@@ -254,11 +257,11 @@ impl Ddl<'_, '_> {
                         self.binder()
                             .bind_domain_check(e, &d.base)
                             .map_err(|e| e.without_position())?;
-                        let sql = ast::deparse_expr(e)?;
                         if !c.skip_validation {
                             nd = self.domain_locked(&d)?;
                         }
                         let taken = |n: &str| nd.checks.iter().any(|(x, _)| x == n) || nd.not_null_name.as_deref() == Some(n);
+                        let sql = self.store_at(Place::Domain(&d.base), e)?;
                         let name = if c.conname.is_empty() {
                             let base = format!("{}_check", d.name);
                             let mut n = base.clone();

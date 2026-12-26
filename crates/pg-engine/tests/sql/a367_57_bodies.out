@@ -1,0 +1,562 @@
+> create role ali57b login
+-- CREATE ROLE
+
+> create role mal57b login
+-- CREATE ROLE
+
+> create schema app57b authorization ali57b
+-- CREATE SCHEMA
+
+> create schema sh57b
+-- CREATE SCHEMA
+
+> grant create, usage on schema sh57b to ali57b, mal57b
+-- GRANT
+
+> grant usage on schema app57b to mal57b
+-- GRANT
+
+> set role ali57b
+-- SET
+
+> set search_path = app57b, sh57b
+-- SET
+
+> create type mood as enum ('sad', 'ok')
+-- CREATE TYPE
+
+> create domain short as varchar(9)
+-- CREATE DOMAIN
+
+> create table t(id int, o varchar(20), m mood default 'ok')
+-- CREATE TABLE
+
+> insert into t values (1, 'ANN'), (2, 'Bob'), (3, 'eve')
+-- INSERT 0 3
+
+> create table log(what text, n int)
+-- CREATE TABLE
+
+> create function norm(text) returns text language sql immutable return lower($1)
+-- CREATE FUNCTION
+
+> create function size(anyelement) returns int language sql immutable as $$ select pg_catalog.length($1::text) $$
+-- CREATE FUNCTION
+
+> create function me() returns text language sql stable as $$ select 'app' $$
+-- CREATE FUNCTION
+
+> create function who() returns text language sql stable as $$ select me() $$
+-- CREATE FUNCTION
+
+> create function who2() returns text language sql stable set search_path = app57b as $$ select me() $$
+-- CREATE FUNCTION
+
+> create function std(x text, k int default size('ab'::varchar(4))) returns text language sql stable return norm(x) || k || who() || who2() || me()
+-- CREATE FUNCTION
+
+> create function pick(x varchar) returns setof t language sql stable begin atomic select * from t where norm(o) = norm(x) and id between 1 and 9 and o <> 'skip'; end
+-- CREATE FUNCTION
+
+> create function agg57() returns text language sql stable begin atomic select string_agg(norm(o), ',' order by id) from t natural join (select id from t where id > 1) x; end
+-- CREATE FUNCTION
+
+> create function put(x varchar, out r int) language sql begin atomic
+>   insert into log select 'put ' || norm(x), size(x); update log set n = n + 1 where what like 'put%' and n < 100; delete from log where what = 'none'; select count(*)::int from log; end
+-- CREATE FUNCTION
+
+> create function sec(x varchar) returns bigint language sql security definer return (select count(*) from t where o = x or m in ('sad'))
+-- CREATE FUNCTION
+
+> create procedure proc(x varchar) language sql begin atomic insert into log values (norm(x), size('q'::varchar(3))) returning n; insert into log(what) values ('p' || x); end
+-- CREATE PROCEDURE
+
+> create function dom(x short, y mood default 'ok') returns bool language sql immutable return x = 'k' and y = 'ok'
+-- CREATE FUNCTION
+
+> create view v as select id, std(o) as s, who() as w, sec(o) as c, dom(o::short) as d from t where id < 3
+-- CREATE VIEW
+
+> create view shown as select proname, pg_get_functiondef(oid) from pg_proc where pronamespace = 'app57b'::regnamespace and prosqlbody is not null
+-- CREATE VIEW
+
+> grant all on all tables in schema app57b to mal57b
+-- GRANT
+
+> create procedure use() language plpgsql set search_path = pg_catalog as $$ declare x record; n int; begin
+>   raise notice '% % %', app57b.std('Q'), app57b.std('Q', 7), app57b.agg57(); 
+>   n := app57b.put('X'); raise notice '% %', n, app57b.sec('Bob'); call app57b.proc('PP'); raise notice '% %', app57b.dom('k'), app57b.dom('z'::app57b.short, 'sad');
+>   for x in select * from app57b.log order by 1, 2 loop raise notice '%', x; end loop; delete from app57b.log; end $$
+-- CREATE PROCEDURE
+
+> select std('Q'), std('Q', 7), agg57()
+std:text | std:text | agg57:text
+q2appappapp | q7appappapp | bob,eve
+-- SELECT 1
+
+> select * from pick('ann')
+id:int4 | o:varchar | m:user
+1 | ANN | ok
+-- SELECT 1
+
+> select * from v
+id:int4 | s:text | w:text | c:int8 | d:bool
+1 | ann2appappapp | app | 1 | f
+2 | bob2appappapp | app | 1 | f
+-- SELECT 2
+
+> call use()
+ERROR 42883: function me() does not exist
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+QUERY:  select me()  (at 9)
+CONTEXT: SQL function "who" during inlining
+CONTEXT: SQL function "std" during inlining
+CONTEXT: PL/pgSQL expression "app57b.std('Q')"
+CONTEXT: PL/pgSQL function app57b.use() line 2 at RAISE
+
+> select * from shown order by 1
+proname:name | pg_get_functiondef:text
+agg57 | CREATE OR REPLACE FUNCTION app57b.agg57()
+ RETURNS text
+ LANGUAGE sql
+ STABLE
+BEGIN ATOMIC
+ SELECT string_agg(norm((t.o)::text), ','::text ORDER BY t.id) AS string_agg
+    FROM (t
+      JOIN ( SELECT t_1.id
+            FROM t t_1
+           WHERE (t_1.id > 1)) x USING (id));
+END
+
+dom | CREATE OR REPLACE FUNCTION app57b.dom(x short, y mood DEFAULT 'ok'::mood)
+ RETURNS boolean
+ LANGUAGE sql
+ IMMUTABLE
+RETURN (((x)::text = 'k'::text) AND (y = 'ok'::mood))
+
+norm | CREATE OR REPLACE FUNCTION app57b.norm(text)
+ RETURNS text
+ LANGUAGE sql
+ IMMUTABLE
+RETURN lower($1)
+
+pick | CREATE OR REPLACE FUNCTION app57b.pick(x character varying)
+ RETURNS SETOF t
+ LANGUAGE sql
+ STABLE
+BEGIN ATOMIC
+ SELECT t.id,
+     t.o,
+     t.m
+    FROM t
+   WHERE ((norm((t.o)::text) = norm((pick.x)::text)) AND ((t.id >= 1) AND (t.id <= 9)) AND ((t.o)::text <> 'skip'::text));
+END
+
+proc | CREATE OR REPLACE PROCEDURE app57b.proc(IN x character varying)
+ LANGUAGE sql
+BEGIN ATOMIC
+ INSERT INTO log (what, n)
+   VALUES (norm((proc.x)::text), size('q'::character varying(3)))
+   RETURNING log.n;
+ INSERT INTO log (what)
+   VALUES (('p'::text || (proc.x)::text));
+END
+
+put | CREATE OR REPLACE FUNCTION app57b.put(x character varying, OUT r integer)
+ RETURNS integer
+ LANGUAGE sql
+BEGIN ATOMIC
+ INSERT INTO log (what, n)  SELECT ('put '::text || norm((put.x)::text)),
+             size(put.x) AS size;
+ UPDATE log SET n = (log.n + 1)
+   WHERE ((log.what ~~ 'put%'::text) AND (log.n < 100));
+ DELETE FROM log
+   WHERE (log.what = 'none'::text);
+ SELECT (count(*))::integer AS count
+    FROM log;
+END
+
+sec | CREATE OR REPLACE FUNCTION app57b.sec(x character varying)
+ RETURNS bigint
+ LANGUAGE sql
+ SECURITY DEFINER
+RETURN (SELECT count(*) AS count FROM t WHERE (((t.o)::text = (sec.x)::text) OR (t.m = 'sad'::mood)))
+
+std | CREATE OR REPLACE FUNCTION app57b.std(x text, k integer DEFAULT size('ab'::character varying(4)))
+ RETURNS text
+ LANGUAGE sql
+ STABLE
+RETURN ((((norm(x) || k) || who()) || who2()) || me())
+
+-- SELECT 8
+
+> reset role
+-- RESET
+
+> set role mal57b
+-- SET
+
+> set search_path = sh57b, app57b
+-- SET
+
+> create function sh57b.me() returns text language sql stable as $$ select 'mine'::text $$
+-- CREATE FUNCTION
+
+> create function sh57b.norm(varchar) returns text language sql immutable as $$ select 'mine'::text $$
+-- CREATE FUNCTION
+
+> create function sh57b.lower(text) returns text language sql immutable as $$ select 'mine'::text $$
+-- CREATE FUNCTION
+
+> create function sh57b.lower(varchar) returns text language sql immutable as $$ select 'mine'::text $$
+-- CREATE FUNCTION
+
+> create function sh57b.size(varchar) returns int language sql immutable as $$ select 99 $$
+-- CREATE FUNCTION
+
+> create function sh57b.size(text) returns int language sql immutable as $$ select 99 $$
+-- CREATE FUNCTION
+
+> create function sh57b.no(varchar, text) returns bool language sql immutable as $$ select false $$
+-- CREATE FUNCTION
+
+> create function sh57b.no(varchar, varchar) returns bool language sql immutable as $$ select false $$
+-- CREATE FUNCTION
+
+> create operator sh57b.= (function = sh57b.no, leftarg = varchar, rightarg = text)
+-- CREATE OPERATOR
+
+> create operator sh57b.<> (function = sh57b.no, leftarg = varchar, rightarg = text)
+-- CREATE OPERATOR
+
+> create operator sh57b.= (function = sh57b.no, leftarg = varchar, rightarg = varchar)
+-- CREATE OPERATOR
+
+> create function sh57b.noi(int, int) returns bool language sql immutable as $$ select false $$
+-- CREATE FUNCTION
+
+> create operator sh57b.> (function = sh57b.noi, leftarg = int, rightarg = int)
+-- CREATE OPERATOR
+
+> create operator sh57b.<= (function = sh57b.noi, leftarg = int, rightarg = int)
+-- CREATE OPERATOR
+
+> create function sh57b.cat(text, int) returns text language sql immutable as $$ select 'mine'::text $$
+-- CREATE FUNCTION
+
+> create operator sh57b.|| (function = sh57b.cat, leftarg = text, rightarg = int)
+-- CREATE OPERATOR
+
+> create function sh57b.agg3(text, text, text) returns text language sql immutable as $$ select 'mine'::text $$
+-- CREATE FUNCTION
+
+> create aggregate sh57b.string_agg(text, text) (sfunc = sh57b.agg3, stype = text)
+-- CREATE AGGREGATE
+
+> create table sh57b.log(what text, n int)
+-- CREATE TABLE
+
+> create table sh57b.t(id int, o varchar(20), m text)
+-- CREATE TABLE
+
+> create domain sh57b.mood as text
+-- CREATE DOMAIN
+
+> select std('Q'), std('Q', 7), agg57()
+std:text | std:text | agg57:text
+q2mineappapp | q7mineappapp | bob,eve
+-- SELECT 1
+
+> select * from pick('ann')
+id:int4 | o:varchar | m:user
+1 | ANN | ok
+-- SELECT 1
+
+> select * from v
+id:int4 | s:text | w:text | c:int8 | d:bool
+1 | ann2mineappapp | mine | 1 | f
+2 | bob2mineappapp | mine | 1 | f
+-- SELECT 2
+
+> call app57b.use()
+ERROR 42883: function me() does not exist
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+QUERY:  select me()  (at 9)
+CONTEXT: SQL function "who" during inlining
+CONTEXT: SQL function "std" during inlining
+CONTEXT: PL/pgSQL expression "app57b.std('Q')"
+CONTEXT: PL/pgSQL function app57b.use() line 2 at RAISE
+
+> select * from app57b.shown order by 1
+proname:name | pg_get_functiondef:text
+agg57 | CREATE OR REPLACE FUNCTION app57b.agg57()
+ RETURNS text
+ LANGUAGE sql
+ STABLE
+BEGIN ATOMIC
+ SELECT string_agg(norm((t.o)::text), ','::text ORDER BY t.id) AS string_agg
+    FROM (app57b.t
+      JOIN ( SELECT t_1.id
+            FROM app57b.t t_1
+           WHERE (t_1.id > 1)) x USING (id));
+END
+
+dom | CREATE OR REPLACE FUNCTION app57b.dom(x short, y app57b.mood DEFAULT 'ok'::app57b.mood)
+ RETURNS boolean
+ LANGUAGE sql
+ IMMUTABLE
+RETURN (((x)::text = 'k'::text) AND (y = 'ok'::app57b.mood))
+
+norm | CREATE OR REPLACE FUNCTION app57b.norm(text)
+ RETURNS text
+ LANGUAGE sql
+ IMMUTABLE
+RETURN lower($1)
+
+pick | CREATE OR REPLACE FUNCTION app57b.pick(x character varying)
+ RETURNS SETOF app57b.t
+ LANGUAGE sql
+ STABLE
+BEGIN ATOMIC
+ SELECT t.id,
+     t.o,
+     t.m
+    FROM app57b.t
+   WHERE ((norm((t.o)::text) = norm((pick.x)::text)) AND ((t.id >= 1) AND (t.id <= 9)) AND ((t.o)::text <> 'skip'::text));
+END
+
+proc | CREATE OR REPLACE PROCEDURE app57b.proc(IN x character varying)
+ LANGUAGE sql
+BEGIN ATOMIC
+ INSERT INTO app57b.log (what, n)
+   VALUES (norm((proc.x)::text), app57b.size('q'::character varying(3)))
+   RETURNING log.n;
+ INSERT INTO app57b.log (what)
+   VALUES (('p'::text || (proc.x)::text));
+END
+
+put | CREATE OR REPLACE FUNCTION app57b.put(x character varying, OUT r integer)
+ RETURNS integer
+ LANGUAGE sql
+BEGIN ATOMIC
+ INSERT INTO app57b.log (what, n)  SELECT ('put '::text || norm((put.x)::text)),
+             app57b.size(put.x) AS size;
+ UPDATE app57b.log SET n = (log.n + 1)
+   WHERE ((log.what ~~ 'put%'::text) AND (log.n < 100));
+ DELETE FROM app57b.log
+   WHERE (log.what = 'none'::text);
+ SELECT (count(*))::integer AS count
+    FROM app57b.log;
+END
+
+sec | CREATE OR REPLACE FUNCTION app57b.sec(x character varying)
+ RETURNS bigint
+ LANGUAGE sql
+ SECURITY DEFINER
+RETURN (SELECT count(*) AS count FROM app57b.t WHERE (((t.o)::text = (sec.x)::text) OR (t.m = 'sad'::app57b.mood)))
+
+std | CREATE OR REPLACE FUNCTION app57b.std(x text, k integer DEFAULT app57b.size('ab'::character varying(4)))
+ RETURNS text
+ LANGUAGE sql
+ STABLE
+RETURN ((((norm(x) OPERATOR(pg_catalog.||) k) || who()) || who2()) || app57b.me())
+
+-- SELECT 8
+
+> reset role
+-- RESET
+
+> set search_path = sh57b, app57b
+-- SET
+
+> alter table app57b.t add column x varchar default 'later', add column norm text
+-- ALTER TABLE
+
+> alter table app57b.log add column k int
+-- ALTER TABLE
+
+> create view app57b.vp as select * from pick('bob')
+-- CREATE VIEW
+
+> select * from pick('ann')
+ERROR 42P13: return type mismatch in function declared to return app57b.t
+DETAIL: Final statement returns too few columns.
+CONTEXT: SQL function "pick" during inlining
+
+> table app57b.vp
+ERROR 42P13: return type mismatch in function declared to return app57b.t
+DETAIL: Final statement returns too few columns.
+CONTEXT: SQL function "pick" during inlining
+
+> select agg57()
+agg57:text
+bob,eve
+-- SELECT 1
+
+> call app57b.use()
+ERROR 42883: function me() does not exist
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+QUERY:  select me()  (at 9)
+CONTEXT: SQL function "who" during inlining
+CONTEXT: SQL function "std" during inlining
+CONTEXT: PL/pgSQL expression "app57b.std('Q')"
+CONTEXT: PL/pgSQL function app57b.use() line 2 at RAISE
+
+> drop view app57b.vp
+-- DROP VIEW
+
+> alter table app57b.t drop column x, drop column norm
+-- ALTER TABLE
+
+> select * from pick('ann')
+id:int4 | o:varchar | m:user
+1 | ANN | ok
+-- SELECT 1
+
+> alter function app57b.norm(text) rename to norm2
+-- ALTER FUNCTION
+
+> alter function app57b.norm2(text) set schema sh57b
+-- ALTER FUNCTION
+
+> alter table app57b.t rename o to owner
+-- ALTER TABLE
+
+> alter table app57b.t rename to things
+-- ALTER TABLE
+
+> alter table app57b.log rename what to msg
+-- ALTER TABLE
+
+> alter table app57b.log rename to journal
+-- ALTER TABLE
+
+> alter type app57b.mood rename to feeling
+-- ALTER TYPE
+
+> alter function app57b.me() rename to me2
+-- ALTER FUNCTION
+
+> alter function app57b.std(text, int) rename to std2
+-- ALTER FUNCTION
+
+> select * from app57b.shown order by 1
+proname:name | pg_get_functiondef:text
+agg57 | CREATE OR REPLACE FUNCTION app57b.agg57()
+ RETURNS text
+ LANGUAGE sql
+ STABLE
+BEGIN ATOMIC
+ SELECT string_agg(norm2((things.owner)::text), ','::text ORDER BY things.id) AS string_agg
+    FROM (things
+      JOIN ( SELECT things_1.id
+            FROM things things_1
+           WHERE (things_1.id > 1)) x USING (id));
+END
+
+dom | CREATE OR REPLACE FUNCTION app57b.dom(x short, y feeling DEFAULT 'ok'::feeling)
+ RETURNS boolean
+ LANGUAGE sql
+ IMMUTABLE
+RETURN (((x)::text = 'k'::text) AND (y = 'ok'::feeling))
+
+pick | CREATE OR REPLACE FUNCTION app57b.pick(x character varying)
+ RETURNS SETOF things
+ LANGUAGE sql
+ STABLE
+BEGIN ATOMIC
+ SELECT things.id,
+     things.owner AS o,
+     things.m
+    FROM things
+   WHERE ((norm2((things.owner)::text) = norm2((pick.x)::text)) AND ((things.id >= 1) AND (things.id <= 9)) AND ((things.owner)::text <> 'skip'::text));
+END
+
+proc | CREATE OR REPLACE PROCEDURE app57b.proc(IN x character varying)
+ LANGUAGE sql
+BEGIN ATOMIC
+ INSERT INTO journal (msg, n)
+   VALUES (norm2((proc.x)::text), app57b.size('q'::character varying(3)))
+   RETURNING journal.n;
+ INSERT INTO journal (msg)
+   VALUES (('p'::text || (proc.x)::text));
+END
+
+put | CREATE OR REPLACE FUNCTION app57b.put(x character varying, OUT r integer)
+ RETURNS integer
+ LANGUAGE sql
+BEGIN ATOMIC
+ INSERT INTO journal (msg, n)  SELECT ('put '::text || norm2((put.x)::text)),
+             app57b.size(put.x) AS size;
+ UPDATE journal SET n = (journal.n + 1)
+   WHERE ((journal.msg ~~ 'put%'::text) AND (journal.n < 100));
+ DELETE FROM journal
+   WHERE (journal.msg = 'none'::text);
+ SELECT (count(*))::integer AS count
+    FROM journal;
+END
+
+sec | CREATE OR REPLACE FUNCTION app57b.sec(x character varying)
+ RETURNS bigint
+ LANGUAGE sql
+ SECURITY DEFINER
+RETURN (SELECT count(*) AS count FROM things WHERE (((things.owner)::text = (sec.x)::text) OR (things.m = 'sad'::feeling)))
+
+std2 | CREATE OR REPLACE FUNCTION app57b.std2(x text, k integer DEFAULT app57b.size('ab'::character varying(4)))
+ RETURNS text
+ LANGUAGE sql
+ STABLE
+RETURN ((((norm2(x) OPERATOR(pg_catalog.||) k) || who()) || who2()) || me2())
+
+-- SELECT 7
+
+> set search_path = pg_catalog
+-- SET
+
+> select app57b.pick('ann'), app57b.agg57(), app57b.sec('Bob'), app57b.put('X'), app57b.dom('k')
+pick:user | agg57:text | sec:int8 | put:int4 | dom:bool
+(1,ANN,ok) | bob,eve | 1 | 1 | t
+-- SELECT 1
+
+> drop function sh57b.norm2(text)
+ERROR 2BP01: cannot drop function sh57b.norm2(text) because other objects depend on it
+DETAIL: function app57b.std2(text,integer) depends on function sh57b.norm2(text)
+DETAIL: view app57b.v depends on function app57b.std2(text,integer)
+DETAIL: function app57b.pick(character varying) depends on function sh57b.norm2(text)
+DETAIL: function app57b.agg57() depends on function sh57b.norm2(text)
+DETAIL: function app57b.put(character varying) depends on function sh57b.norm2(text)
+DETAIL: function app57b.proc(character varying) depends on function sh57b.norm2(text)
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> drop table app57b.things
+ERROR 2BP01: cannot drop table app57b.things because other objects depend on it
+DETAIL: function app57b.pick(character varying) depends on table app57b.things
+DETAIL: function app57b.agg57() depends on table app57b.things
+DETAIL: function app57b.sec(character varying) depends on table app57b.things
+DETAIL: view app57b.v depends on table app57b.things
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> drop type app57b.feeling
+ERROR 2BP01: cannot drop type app57b.feeling because other objects depend on it
+DETAIL: column m of table app57b.things depends on type app57b.feeling
+DETAIL: function app57b.pick(character varying) depends on column m of table app57b.things
+DETAIL: function app57b.sec(character varying) depends on type app57b.feeling
+DETAIL: function app57b.dom(app57b.short,app57b.feeling) depends on type app57b.feeling
+DETAIL: view app57b.v depends on function app57b.dom(app57b.short,app57b.feeling)
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> drop function sh57b.norm(varchar), sh57b.lower(text), sh57b.lower(varchar), sh57b.size(varchar), sh57b.size(text)
+-- DROP FUNCTION
+
+> set client_min_messages = warning
+-- SET
+
+> reset search_path
+-- RESET
+
+> drop schema app57b, sh57b cascade
+-- DROP SCHEMA
+
+> drop role ali57b, mal57b
+-- DROP ROLE
+

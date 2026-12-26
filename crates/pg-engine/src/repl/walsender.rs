@@ -496,8 +496,8 @@ fn stream_acquired(
     )?;
     let pid = s.state.pid;
     let cancel = s.cancel.clone();
-    // Publications' row filters, run by this session as queries over the row.
-    let mut eval = |rel: &super::log::RelDesc, qual: &str, row: &[crate::types::Value]| row_filter(s, rel, qual, row);
+    // Publications' row filters, evaluated by this session.
+    let mut eval = |rel: &super::log::RelDesc, qual: &crate::catalog::Def, row: &[crate::types::Value]| s.own_step(|ctx| super::pgoutput::row_passes(ctx, rel, qual, row));
     dec.ctx.filter = Some(&mut eval);
     // CopyBothResponse.
     w.put(b'W', &[0, 0, 0]);
@@ -661,31 +661,6 @@ fn stream_acquired(
             db.log.wait_commit(seen, Duration::from_millis(30));
         }
     }
-}
-
-/// A publication's row filter over a row (pgoutput_row_filter_exec_expr): the filter's SQL
-/// run over the row's values, cast to the relation's column types. NULL is false.
-fn row_filter(s: &mut Session, rel: &super::log::RelDesc, qual: &str, row: &[crate::types::Value]) -> Result<bool> {
-    use crate::catalog::quote_ident;
-    let fmt = s.format_ctx();
-    let cols: Vec<String> = rel
-        .cols
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| !c.dropped)
-        .map(|(i, c)| {
-            let v = row.get(i).unwrap_or(&crate::types::Value::Null);
-            let lit = if v.is_null() {
-                "NULL".to_string()
-            } else {
-                crate::sql::func::string::quote_literal_str(&crate::types::text::format_value(v, &c.ty, &fmt))
-            };
-            format!("{lit}::{} AS {}", c.ty.sql_name(), quote_ident(&c.name))
-        })
-        .collect();
-    let sql = format!("SELECT ({qual})::boolean FROM (SELECT {}) AS {}", cols.join(", "), quote_ident(&rel.name));
-    let res = s.query(&sql)?;
-    Ok(matches!(res.first().and_then(|r| r.rows.first()).and_then(|r| r.first()), Some(crate::types::Value::Bool(true))))
 }
 
 fn save(r: &Repl, db: &crate::txn::Database, slot: &str, confirmed: u64) {

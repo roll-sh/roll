@@ -79,7 +79,9 @@ impl Binder<'_, '_> {
                                 c.location,
                             ));
                         }
-                        super::resolve_type_name(&b.cat, &b.ctx.search_path, tn)?
+                        let (ty, domain) = b.named_type(tn)?;
+                        b.depend_on_type(&ty, domain);
+                        (ty, domain)
                     };
                     let path = match c.colexpr.as_deref() {
                         Some(pn) => {
@@ -125,7 +127,7 @@ impl Binder<'_, '_> {
                             Some((d, false)) => {
                                 b.cat.qualified_name(d.schema, &d.name, &b.ctx.search_path)
                             }
-                            _ => ty.display(),
+                            _ => b.cat.format_type(&ty, None, &b.ctx.search_path),
                         });
                     // A domain's constraints, applied to each value read: a cast of a NULL
                     // placeholder carries them.

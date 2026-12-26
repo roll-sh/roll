@@ -376,7 +376,8 @@ fn merge_list<K: Ord + Clone, V: Clone + Serialize>(
 /// asking again.
 pub struct OidGen {
     state: Mutex<(u32, u32)>,
-    persist: Box<dyn Fn(u32) + Send + Sync>,
+    /// Reserves the oids below its argument on disk; whether it could.
+    persist: Box<dyn Fn(u32) -> bool + Send + Sync>,
 }
 
 impl std::fmt::Debug for OidGen {
@@ -388,21 +389,26 @@ impl std::fmt::Debug for OidGen {
 }
 
 impl OidGen {
-    pub fn new(next: u32, persist: impl Fn(u32) + Send + Sync + 'static) -> OidGen {
+    pub fn new(next: u32, persist: impl Fn(u32) -> bool + Send + Sync + 'static) -> OidGen {
         OidGen {
             state: Mutex::new((next, next)),
             persist: Box::new(persist),
         }
     }
 
-    /// `n` consecutive oids, the first at least `floor`.
+    /// `n` consecutive oids, the first at least `floor`. An oid is never handed out twice, also
+    /// after its object was dropped: stored definitions name what they use by oid
+    /// (`binder::decisions`). So the counter doesn't start again at its end, as PostgreSQL's
+    /// does: a cluster that has used 2^32 oids makes no more objects. A reservation that couldn't
+    /// be written is tried again at the next call (meanwhile a database's own `next_oid`, stored
+    /// with its objects, keeps the counter past them).
     pub fn take(&self, floor: u32, n: u32) -> u32 {
         let mut s = self.state.lock();
         let o = s.0.max(floor);
-        s.0 = o + n;
-        if s.0 > s.1 {
-            s.1 = s.0 + 1024;
-            (self.persist)(s.1);
+        let next = o.checked_add(n).filter(|n| *n < u32::MAX - 1024).expect("the cluster's object identifiers are used up");
+        s.0 = next;
+        if next > s.1 && (self.persist)(next + 1024) {
+            s.1 = next + 1024;
         }
         o
     }
@@ -410,5 +416,37 @@ impl OidGen {
     /// The next oid to hand out.
     pub fn peek(&self) -> u32 {
         self.state.lock().0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::OidGen;
+
+    #[test]
+    fn an_oid_is_handed_out_once() {
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
+        let (disk, broken) = (std::sync::Arc::new(AtomicU32::new(0)), std::sync::Arc::new(AtomicBool::new(false)));
+        let (d, b) = (disk.clone(), broken.clone());
+        let g = OidGen::new(20_000, move |n| {
+            let ok = !b.load(SeqCst);
+            if ok {
+                d.store(n, SeqCst);
+            }
+            ok
+        });
+        assert_eq!(g.take(0, 3), 20_000);
+        assert!(disk.load(SeqCst) >= 20_003, "reserved before it is used");
+        // A reservation that fails is made at the next call.
+        broken.store(true, SeqCst);
+        assert_eq!(g.take(30_000, 1), 30_000);
+        assert!(disk.load(SeqCst) < 30_000);
+        broken.store(false, SeqCst);
+        assert_eq!(g.take(0, 1), 30_001);
+        assert!(disk.load(SeqCst) > 30_001);
+        // At the end there is no first oid again.
+        let end = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| g.take(u32::MAX - 10, 20)));
+        assert!(end.is_err());
+        assert_eq!(g.take(0, 1), 30_002);
     }
 }

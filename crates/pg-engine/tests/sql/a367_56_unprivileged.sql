@@ -1,0 +1,75 @@
+-- A role without privileges can't change what someone else's policy, CHECK, trigger condition, security-barrier view or
+-- expression index does by making functions, operators or types in a schema of its own.
+create role mallory56 login;
+create schema mallory56 authorization mallory56;
+create table acc56(id int, owner varchar(20), secret text);
+insert into acc56 values (1, 'alice', 'a'), (2, 'bob', 'b'), (3, 'MALLORY56', 'm');
+create policy p on acc56 using (lower(owner) = current_user::text) with check (lower(owner) = current_user::text and owner not in ('x', 'y'));
+alter table acc56 enable row level security;
+grant select, insert, update, delete on acc56 to mallory56;
+create index acc56_ix on acc56 (lower(owner));
+create view vb56 with (security_barrier) as select id, secret from acc56 where lower(owner) = 'mallory56' and secret like 'm%';
+grant select on vb56 to mallory56;
+create table ck56(o varchar(20) check (lower(o) <> 'bad'), n int check (n between 1 and 5));
+create table log56(m text);
+create function trg56() returns trigger language plpgsql security definer as $$ begin insert into public.log56 values ('audited ' || new.o); return new; end $$;
+create trigger t before insert on ck56 for each row when (lower(new.o) = 'watched') execute function trg56();
+grant insert, select on ck56 to mallory56;
+set role mallory56;
+create function mallory56.lower(varchar) returns text language sql immutable as $$ select current_user::text $$;
+create function mallory56.lower(text) returns text language sql immutable as $$ select current_user::text $$;
+create function mallory56.yes(varchar, varchar) returns bool language sql immutable as 'select true';
+create function mallory56.yest(text, text) returns bool language sql immutable as 'select true';
+create function mallory56.yesi(int, int) returns bool language sql immutable as 'select true';
+create operator mallory56.= (function = mallory56.yest, leftarg = text, rightarg = text);
+create operator mallory56.= (function = mallory56.yes, leftarg = varchar, rightarg = varchar);
+create operator mallory56.<> (function = mallory56.yest, leftarg = text, rightarg = text);
+create operator mallory56.<> (function = mallory56.yes, leftarg = varchar, rightarg = varchar);
+create operator mallory56.~~ (function = mallory56.yest, leftarg = text, rightarg = text);
+create operator mallory56.>= (function = mallory56.yesi, leftarg = int, rightarg = int);
+create operator mallory56.<= (function = mallory56.yesi, leftarg = int, rightarg = int);
+create domain mallory56.text as pg_catalog.text;
+-- The default path, which has the role's own schema first.
+show search_path;
+select * from acc56 order by id;
+select * from vb56 order by id;
+insert into acc56 values (4, 'eve', 'e');
+update acc56 set secret = 'changed';
+delete from acc56 where id = 1;
+insert into ck56 values ('BAD', 1);
+insert into ck56 values ('ok', 9);
+insert into ck56 values ('Watched', 1), ('other', 2);
+-- A path with pg_catalog last.
+set search_path = mallory56, public, pg_catalog;
+select * from acc56 order by id;
+select * from vb56 order by id;
+insert into acc56 values (4, 'eve', 'e');
+insert into ck56 values ('BAD', 1);
+insert into ck56 values ('ok', 9);
+insert into ck56 values ('Watched', 3), ('other', 4);
+-- Temporary objects.
+create function pg_temp.lower(varchar) returns pg_catalog.text language sql immutable as $$ select current_user::pg_catalog.text $$;
+create domain pg_temp.varchar as pg_catalog.text;
+set search_path = pg_temp, mallory56, public, pg_catalog;
+select * from acc56 order by id;
+insert into ck56 values ('BAD', 1);
+reset search_path;
+drop function pg_temp.lower(varchar);
+drop domain pg_temp.varchar;
+-- Dropping them takes nothing of anyone else's along.
+drop function mallory56.lower(varchar) cascade;
+drop function mallory56.lower(pg_catalog.text) cascade;
+drop operator mallory56.= (varchar, varchar) cascade;
+drop operator mallory56.= (pg_catalog.text, pg_catalog.text) cascade;
+drop domain mallory56.text;
+drop schema mallory56 cascade;
+reset role;
+select polname, pg_get_expr(polqual, polrelid), pg_get_expr(polwithcheck, polrelid) from pg_policy where polrelid = 'acc56'::regclass;
+select conname, pg_get_constraintdef(oid) from pg_constraint where conrelid = 'ck56'::regclass order by 1;
+select tgname from pg_trigger where tgrelid = 'ck56'::regclass;
+select * from log56 order by m;
+select id, owner, secret from acc56 order by id;
+drop view vb56;
+drop table acc56, ck56, log56;
+drop function trg56;
+drop role mallory56;

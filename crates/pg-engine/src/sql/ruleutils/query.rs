@@ -13,9 +13,11 @@ use pg_query::NodeEnum;
 use pg_query::protobuf as pb;
 
 mod body;
+pub(crate) use body::{bind_body, body_every_way};
 pub(super) use body::function_body;
 mod rule;
-pub(super) use rule::rule_def;
+pub(super) use rule::{rule_def, rule_parts};
+pub(crate) use rule::{rule_every_way, rule_part_text};
 
 /// `PRETTYINDENT_LIMIT`: past it, deeper levels indent less (and wrap around).
 const LIMIT: i32 = 40;
@@ -190,6 +192,8 @@ pub(super) trait Nested {
     ) -> Option<()>;
     /// The query a sublink (subquery `id`) runs, as written.
     fn sublink_node(&self, id: usize) -> Option<pb::Node>;
+    /// The relation a name in the query means.
+    fn rel_named(&mut self, rv: &pb::RangeVar) -> Option<u32>;
     /// A WITH query visible by this name.
     fn is_cte(&self, name: &str) -> bool;
     /// The columns a NATURAL join joins on.
@@ -265,19 +269,24 @@ enum Slot<'n> {
 /// `None` for queries it can't print.
 pub(super) fn view_query(
     ctx: &ExecCtx,
-    sql: &str,
+    (node, mode): (pb::Node, crate::sql::binder::decisions::Mode),
     cols: Vec<String>,
     pretty: bool,
     wrap: usize,
     rowtypes: Option<std::sync::Arc<Vec<(u32, i16, String, DataType)>>>,
 ) -> Option<String> {
-    let node = ast::parse_stmt(sql).ok()?;
     let mut b = Binder::new(ctx, vec![]);
-    b.deparse = true;
     b.view_rowtypes = rowtypes;
+    b.with_mode(mode, |b| Ok(view_query_in(b, ctx, &node, cols, pretty, wrap))).0.ok().flatten()
+}
+
+/// `view_query` with a binder, whose mode finds the names.
+pub(super) fn view_query_in<'v, 'b, 'a>(b: &'v mut Binder<'b, 'a>, ctx: &'v ExecCtx<'a>, node: &pb::Node, cols: Vec<String>, pretty: bool, wrap: usize) -> Option<String> {
+    b.deparse = true;
+    b.want_sys = crate::sql::binder::mentions_sys_column(node, None);
     b.level().barrier = true;
     let mut v = Views {
-        b: &mut b,
+        b,
         ctx,
         pretty,
         wrap,
@@ -285,27 +294,39 @@ pub(super) fn view_query(
         enclosing: Vec::new(),
     };
     let mut buf = String::new();
-    v.query(&node, &mut buf, 0, &[], Nest::Top(cols))?;
+    v.query(node, &mut buf, 0, &[], Nest::Top(cols))?;
     buf.push(';');
     Some(buf)
+}
+
+/// The column of the level's FROM items that `e` is, by the name it shows with.
+fn shown_column(b: &Binder, e: &Expr) -> Option<String> {
+    let Expr::Col(i, _) = e else { return None };
+    if fn_arg(b, e) {
+        return None;
+    }
+    (b.scope().rels.iter())
+        .flat_map(|r| r.cols.iter())
+        .find(|c| !c.hidden && matches!(c.expr, Expr::Col(j, _) if j == *i))
+        .map(|c| c.shown_name())
 }
 
 /// An expression stored over `table` that holds subqueries (a policy's), printed with the
 /// view printer for them: the table's columns unqualified at its level, qualified by its
 /// name inside the subqueries.
-pub(super) fn stored_expr_query(
-    ctx: &ExecCtx,
+pub(super) fn stored_expr_query<'v, 'b, 'a>(
+    b: &'v mut Binder<'b, 'a>,
+    ctx: &'v ExecCtx<'a>,
     table: &std::sync::Arc<crate::catalog::Table>,
     node: &pb::Node,
     pretty: bool,
 ) -> Option<String> {
-    let mut b = Binder::new(ctx, vec![]);
     b.deparse = true;
     let mut lvl = Level::new();
     lvl.barrier = true;
-    lvl.scope = crate::sql::binder::Scope {
-        rels: vec![crate::sql::binder::table_rel(table, &table.name, None)],
-    };
+    let mut rel = crate::sql::binder::table_rel(table, &table.name, Some(b.cat.schema_name(table.schema).to_string()));
+    b.own_columns(table, &mut rel).ok()?;
+    lvl.scope = crate::sql::binder::Scope { rels: vec![rel] };
     b.levels.push(lvl);
     let e = b
         .in_clause(Clause::Where, |b| b.bind_expr(node))
@@ -317,7 +338,7 @@ pub(super) fn stored_expr_query(
         .map(|c| format!("{}.{}", quote_ident(&table.name), quote_ident(&c.name)))
         .collect();
     let mut v = Views {
-        b: &mut b,
+        b,
         ctx,
         pretty,
         wrap: 0,
@@ -335,6 +356,7 @@ pub(super) fn stored_expr_query(
         let _g = crate::scoped::set(&super::RTABLES, super::RTABLES.get() + 1, "ruleutils::RTABLES.expr");
         v.print(&level, 0, &mut buf, &[], |d| d.expr(&e, false))?;
     }
+    v.b.levels.pop();
     Some(buf)
 }
 
@@ -355,6 +377,8 @@ impl Nested for Views<'_, '_, '_> {
             return None;
         };
         crate::stack::check().ok()?;
+        // (Where a sublink stands has been checked: an aggregate in it may be the level's around it.)
+        let clause = std::mem::replace(&mut self.b.level().clause, Clause::Select);
         let saved = if how.new_level() {
             self.enclosing.push(qual.to_vec());
             self.b.levels.push(Level::new());
@@ -385,11 +409,20 @@ impl Nested for Views<'_, '_, '_> {
                 lvl.st = st;
             }
         }
+        self.b.level().clause = clause;
         r
     }
 
     fn sublink_node(&self, id: usize) -> Option<pb::Node> {
         self.b.sublink_nodes.get(&id).cloned()
+    }
+
+    fn rel_named(&mut self, rv: &pb::RangeVar) -> Option<u32> {
+        let schema = (!rv.schemaname.is_empty()).then_some(rv.schemaname.as_str());
+        match self.b.named_relation(schema, &rv.relname).ok()? {
+            Some(r) => Some(r.oid()),
+            None => self.b.named_system(schema, &rv.relname).ok()?.map(|t| t.oid()),
+        }
     }
 
     fn is_cte(&self, name: &str) -> bool {
@@ -453,7 +486,8 @@ impl Views<'_, '_, '_> {
                     ctx: self.ctx,
                     cat: &cat,
                     cols: below,
-                    aggs: &[],
+                    // (An aggregate of the level below, inside its sublink.)
+                    aggs: &self.b.levels[l - 1].st.aggs,
                     pretty: self.pretty,
                     indent: 0,
                     buf: String::new(),
@@ -602,7 +636,7 @@ impl Views<'_, '_, '_> {
             };
             order.push((
                 text,
-                sort_key(Expr::Const(Value::Null, DataType::Unknown), sb)?,
+                sort_key(self.b, Expr::Const(Value::Null, DataType::Unknown), sb)?,
             ));
         }
         let offset = self.bind_opt(s.limit_offset.as_deref(), Clause::Offset)?;
@@ -1158,8 +1192,8 @@ impl Views<'_, '_, '_> {
                     {
                         targets.push(Target {
                             expr: c.expr.clone(),
-                            name: c.name.clone(),
-                            own: Some(c.name.clone()),
+                            name: c.shown_name(),
+                            own: Some(c.shown_name()),
                         });
                     }
                 }
@@ -1172,7 +1206,7 @@ impl Views<'_, '_, '_> {
                         .map(|r| {
                             (r.cols.iter())
                                 .filter(|c| !c.hidden)
-                                .map(|c| c.name.clone())
+                                .map(|c| c.shown_name())
                                 .collect()
                         })?;
                     for c in names {
@@ -1194,6 +1228,16 @@ impl Views<'_, '_, '_> {
                 continue;
             }
             let e = b.in_clause(Clause::Select, |b| b.bind_expr(val)).ok()?;
+            // `(expr).*`
+            if let Some(NodeEnum::AIndirection(ind)) = &val.node
+                && matches!(ind.indirection.last().and_then(|x| x.node.as_ref()), Some(NodeEnum::AStar(_)))
+            {
+                for (name, expr) in b.star_of(e).ok()? {
+                    let own = shown_column(b, &expr);
+                    targets.push(Target { expr, name, own });
+                }
+                continue;
+            }
             let own = match (&e, &val.node) {
                 (
                     Expr::Col(..) | Expr::Outer(..) | Expr::Coalesce(..),
@@ -1201,11 +1245,7 @@ impl Views<'_, '_, '_> {
                 ) if !fn_arg(b, &e) => cr.fields.last().and_then(ast::sval).map(str::to_string),
                 // A column however written (`(t).a`, a cast to its own type): it shows as
                 // itself.
-                (Expr::Col(i, _), _) if !fn_arg(b, &e) => (b.scope().rels.iter())
-                    .flat_map(|r| r.cols.iter())
-                    .find(|c| !c.hidden && matches!(c.expr, Expr::Col(j, _) if j == *i))
-                    .map(|c| c.name.clone()),
-                _ => None,
+                _ => shown_column(b, &e),
             };
             let name = if rt.name.is_empty() {
                 figure_colname(val)
@@ -1277,7 +1317,7 @@ impl Views<'_, '_, '_> {
                 return None;
             };
             let e = output_item(b, sb.node.as_deref()?, &targets, Clause::OrderBy)?;
-            order.push(sort_key(e, sb)?);
+            order.push(sort_key(b, e, sb)?);
         }
         let mut windows = Vec::new();
         for w in &s.window_clause {
@@ -1416,6 +1456,20 @@ fn column_names(
                 };
             }
         }
+        // (Its system columns, past its row's.)
+        if let Some(at) = r.sys_col {
+            for (k, (name, _)) in crate::exec::scan::SYS_COLS.iter().enumerate() {
+                let i = at + k;
+                if cols.len() <= i {
+                    cols.resize(i + 1, String::new());
+                    qual.resize(i + 1, String::new());
+                }
+                if qual[i].is_empty() {
+                    qual[i] = format!("{}.{name}", quote_ident(refname));
+                    cols[i] = if prefix { qual[i].clone() } else { name.to_string() };
+                }
+            }
+        }
     }
     (cols, qual)
 }
@@ -1456,7 +1510,7 @@ fn join_slots<'n>(
     let using = if j.is_natural {
         natural(j)?
     } else {
-        ast::names(&j.using_clause)
+        ast::using(j)
     };
     if !using.is_empty() {
         // The USING alias's columns, then the merged columns.
@@ -1507,22 +1561,9 @@ fn from_slots<'n>(
     }
 }
 
-fn sort_key(e: Expr, sb: &pb::SortBy) -> Option<SortKey> {
-    if sb.sortby_dir == pb::SortByDir::SortbyUsing as i32 {
-        return None;
-    }
-    let desc = sb.sortby_dir == pb::SortByDir::SortbyDesc as i32;
-    let nulls_first = match pb::SortByNulls::try_from(sb.sortby_nulls).ok()? {
-        pb::SortByNulls::SortbyNullsFirst => true,
-        pb::SortByNulls::SortbyNullsLast => false,
-        _ => desc,
-    };
-    Some(SortKey {
-        expr: e,
-        desc,
-        nulls_first,
-        using: None,
-    })
+/// An ORDER BY item over `e`, its operator the definition's.
+fn sort_key(b: &mut Binder, e: Expr, sb: &pb::SortBy) -> Option<SortKey> {
+    b.sort_key_for(e, sb).ok()
 }
 
 /// An ORDER BY / DISTINCT ON item: an output column number or name (a bare name means the
@@ -1641,7 +1682,7 @@ fn bind_spec(b: &mut Binder, w: &pb::WindowDef) -> Option<Spec> {
         let e = b
             .in_clause(Clause::Window, |b| b.bind_expr(sb.node.as_deref().unwrap()))
             .ok()?;
-        order.push(sort_key(e, sb)?);
+        order.push(sort_key(b, e, sb)?);
     }
     let offset = |f: &FrameBound| match f {
         FrameBound::Preceding(e) | FrameBound::Following(e) => Some(e.clone()),
@@ -1658,6 +1699,20 @@ fn bind_spec(b: &mut Binder, w: &pb::WindowDef) -> Option<Spec> {
 }
 
 impl Deparser<'_, '_> {
+    /// get_from_clause_coldeflist: each column with its type, a domain by its name.
+    fn column_defs<'d>(&mut self, defs: impl Iterator<Item = &'d pb::ColumnDef>) -> Option<Vec<String>> {
+        let mut shown = Vec::new();
+        for d in defs {
+            let tn = d.type_name.as_ref()?;
+            let mut found = None;
+            self.nested.as_deref_mut()?.binder(&mut |b| found = b.named_type(tn).ok());
+            let (t, domain) = found?;
+            let ty = if domain.is_some() { self.cat.format_type(&t, domain, &self.ctx.search_path) } else { self.type_name(&t) };
+            shown.push(format!("{} {ty}", quote_ident(&d.colname)));
+        }
+        Some(shown)
+    }
+
     /// A view's sublink (`get_sublink_expr`).
     pub(super) fn sublink(&mut self, sq: &Subquery) -> Option<()> {
         let level = self.view?;
@@ -1747,9 +1802,6 @@ impl Deparser<'_, '_> {
     /// A set-returning call in the select list.
     pub(super) fn srf(&mut self, i: usize) -> Option<()> {
         let c = self.view?.srfs.get(i)?;
-        if c.body.is_some() {
-            return None;
-        }
         self.expr(
             &Expr::Call(c.func.clone(), c.args.clone(), c.ty.clone()),
             false,
@@ -2118,17 +2170,8 @@ impl Deparser<'_, '_> {
     /// A relation's name and alias (`get_rte_alias`): the alias shows when one was written,
     /// the range-table name differs from the relation's, or column aliases follow (`aliased`).
     fn relation(&mut self, rv: &pb::RangeVar, refname: &str, aliased: bool) -> Option<u32> {
-        let full = if rv.schemaname.is_empty() {
-            quote_ident(&rv.relname)
-        } else {
-            format!(
-                "{}.{}",
-                quote_ident(&rv.schemaname),
-                quote_ident(&rv.relname)
-            )
-        };
         let names = self.ctx.fmt().names.clone()?;
-        let oid = names.rel_oid(&full).ok()?;
+        let oid = self.nested.as_deref_mut()?.rel_named(rv)?;
         if !rv.inh {
             self.buf.push_str("ONLY ");
         }
@@ -2155,17 +2198,8 @@ impl Deparser<'_, '_> {
     }
 
     /// The live columns' names of the relation `rv` names.
-    fn rel_column_names(&self, rv: &pb::RangeVar) -> Option<Vec<String>> {
-        let full = if rv.schemaname.is_empty() {
-            quote_ident(&rv.relname)
-        } else {
-            format!(
-                "{}.{}",
-                quote_ident(&rv.schemaname),
-                quote_ident(&rv.relname)
-            )
-        };
-        let oid = self.ctx.fmt().names.clone()?.rel_oid(&full).ok()?;
+    fn rel_column_names(&mut self, rv: &pb::RangeVar) -> Option<Vec<String>> {
+        let oid = self.nested.as_deref_mut()?.rel_named(rv)?;
         self.cat
             .tables
             .get(&oid)
@@ -2392,6 +2426,7 @@ impl Deparser<'_, '_> {
                                 {
                                     for a in &fc.args {
                                         if let Ok(c) = b.resolve_call(
+                                            schema.as_deref(),
                                             name,
                                             std::slice::from_ref(a),
                                             false,
@@ -2406,7 +2441,7 @@ impl Deparser<'_, '_> {
                                 let before = calls.len();
                                 let builtin = if schema.as_deref().is_none_or(|s| s == "pg_catalog")
                                 {
-                                    b.resolve_call(name, &fc.args, fc.func_variadic, fc.location)
+                                    b.resolve_call(schema.as_deref(), name, &fc.args, fc.func_variadic, fc.location)
                                         .ok()
                                 } else {
                                     None
@@ -2438,8 +2473,9 @@ impl Deparser<'_, '_> {
                         cols = r
                             .cols
                             .iter()
-                            .filter(|c| !c.hidden)
-                            .map(|c| (c.name.clone(), c.expr.ty()))
+                            // (One the result's type got since isn't an alias' to name.)
+                            .filter(|c| !c.hidden && !c.name.starts_with(crate::sql::binder::LATER))
+                            .map(|c| (c.shown_name(), c.expr.ty()))
                             .collect();
                     }
                 });
@@ -2477,20 +2513,7 @@ impl Deparser<'_, '_> {
                         self.expr(&Expr::Call(def, args, ret), false)?;
                         let defs = &items[*call_items.get(i)?].3;
                         if !defs.is_empty() {
-                            let mut shown = Vec::new();
-                            for d in defs {
-                                let (t, _) = crate::sql::binder::resolve_type_name(
-                                    self.cat,
-                                    &self.ctx.search_path,
-                                    d.type_name.as_ref()?,
-                                )
-                                .ok()?;
-                                shown.push(format!(
-                                    "{} {}",
-                                    quote_ident(&d.colname),
-                                    self.type_name(&t)
-                                ));
-                            }
+                            let shown = self.column_defs(defs.iter().copied())?;
                             self.buf.push_str(&format!(" AS ({})", shown.join(", ")));
                         }
                     }
@@ -2499,16 +2522,18 @@ impl Deparser<'_, '_> {
                 if rf.ordinality {
                     self.buf.push_str(" WITH ORDINALITY");
                 }
-                let cols: Vec<String> = cols
-                    .iter()
-                    .map(|(n, t)| {
-                        if coldefs {
-                            format!("{} {}", quote_ident(n), self.type_name(t))
-                        } else {
-                            quote_ident(n)
-                        }
-                    })
-                    .collect();
+                let cols: Vec<String> = if !coldefs {
+                    cols.iter().map(|(n, _)| quote_ident(n)).collect()
+                } else if rf.coldeflist.is_empty() {
+                    self.column_defs(items[0].3.iter().copied())?
+                } else {
+                    let def = |n: &'_ pb::Node| match n.node.as_ref() {
+                        Some(NodeEnum::ColumnDef(d)) => Some((**d).clone()),
+                        _ => None,
+                    };
+                    let defs: Vec<pb::ColumnDef> = rf.coldeflist.iter().map(def).collect::<Option<_>>()?;
+                    self.column_defs(defs.iter())?
+                };
                 self.buf
                     .push_str(&format!(" {}({})", quote_ident(&refname), cols.join(", ")));
                 Some(())
@@ -2690,6 +2715,7 @@ impl Deparser<'_, '_> {
                 }
                 let pretty = Some(self.indent);
                 let text = {
+                    let (cat, path) = (self.cat, self.ctx.search_path.clone());
                     let mut show = |e: &Expr| {
                         let saved = std::mem::take(&mut self.buf);
                         let r = self.expr(e, false);
@@ -2699,7 +2725,7 @@ impl Deparser<'_, '_> {
                     super::json_table_text(
                         &calls[0],
                         &mut show,
-                        &|t: &DataType| t.display(),
+                        &|t: &DataType| cat.format_type(t, None, &path),
                         pretty,
                         false,
                     )?
@@ -2724,7 +2750,7 @@ impl Deparser<'_, '_> {
         let using = if j.is_natural {
             self.nested.as_deref()?.natural_using(j)?
         } else {
-            ast::names(&j.using_clause)
+            ast::using(j)
         };
         if !using.is_empty() {
             *rel += 1 + usize::from(j.join_using_alias.is_some());
@@ -2793,7 +2819,7 @@ impl Deparser<'_, '_> {
                 r.cols
                     .iter()
                     .filter(|c| !c.hidden)
-                    .map(|c| c.name.clone())
+                    .map(|c| c.shown_name())
                     .collect()
             });
         });

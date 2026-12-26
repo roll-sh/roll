@@ -47,7 +47,7 @@ impl ViewBase {
     /// relation's name once the rewriter makes it the target.
     pub fn base_alias(&self) -> Option<String> {
         let v = self.layers.last().map_or(&self.view, |l| &l.0);
-        match ast::parse_stmt(&v.query).ok().and_then(|n| n.node) {
+        match v.query.look().ok().and_then(|n| n.node) {
             Some(NodeEnum::SelectStmt(s)) => match s.from_clause.first().and_then(inner) {
                 Some(NodeEnum::RangeVar(rv)) => rv.alias.as_ref().map(|a| a.aliasname.clone()),
                 _ => None,
@@ -59,7 +59,7 @@ impl ViewBase {
     /// Whether the innermost view reads its relation with inheritance (no ONLY).
     pub fn base_inh(&self) -> bool {
         let v = self.layers.last().map_or(&self.view, |l| &l.0);
-        match ast::parse_stmt(&v.query).ok().and_then(|n| n.node) {
+        match v.query.look().ok().and_then(|n| n.node) {
             Some(NodeEnum::SelectStmt(s)) => match s.from_clause.first().and_then(inner) {
                 Some(NodeEnum::RangeVar(rv)) => rv.inh,
                 _ => true,
@@ -206,8 +206,18 @@ impl Binder<'_, '_> {
         cascaded: bool,
         shallow: bool,
     ) -> Result<std::result::Result<ViewBase, NotUpdatable>> {
+        self.with_mode(v.query.mode(), |b| b.view_update_layer_in(v, cols, cascaded, shallow)).0
+    }
+
+    fn view_update_layer_in(
+        &mut self,
+        v: &Arc<ViewDef>,
+        cols: bool,
+        cascaded: bool,
+        shallow: bool,
+    ) -> Result<std::result::Result<ViewBase, NotUpdatable>> {
         let fail = |why: &'static str| Ok(Err((v.name.clone(), why)));
-        let Some(NodeEnum::SelectStmt(s)) = ast::parse_stmt(&v.query)?.node else {
+        let Some(NodeEnum::SelectStmt(s)) = v.query.look()?.node else {
             return fail(SINGLE);
         };
         if !s.distinct_clause.is_empty() {
@@ -253,7 +263,7 @@ impl Binder<'_, '_> {
         let cascade_down = cascaded || v.check_option.as_deref() == Some("cascaded");
         // The base relation: a table, or another automatically updatable view.
         let (base, inner_view, rel) =
-            match self.cat.find(schema, &rv.relname, &self.ctx.search_path) {
+            match self.named_relation(schema, &rv.relname)? {
                 Some(Relation::Table(t)) => {
                     let rel = table_rel(&t, &alias, None);
                     (t, None, rel)
@@ -262,7 +272,7 @@ impl Binder<'_, '_> {
                 // itself (the rewrite stops there).
                 Some(Relation::View(iv))
                     if !iv.materialized
-                        && (shallow || self.instead_triggers_for(iv.oid)) =>
+                        && (shallow || self.rule_target == Some(iv.oid) || self.instead_triggers_for(iv.oid)) =>
                 {
                     let t = iv.as_table();
                     let rel = table_rel(&t, &alias, None);
@@ -503,87 +513,24 @@ impl Binder<'_, '_> {
     }
 }
 
-/// An INSERT ... VALUES on a view with column defaults, as `rewriteTargetListIU` makes it:
-/// DEFAULT items and the columns not given take the view's defaults. None: no change.
-pub(crate) fn with_view_defaults(s: &pb::InsertStmt, v: &ViewDef) -> Option<pb::InsertStmt> {
-    if v.defaults.iter().all(Option::is_none) {
-        return None;
-    }
-    let sel = match s.select_stmt.as_deref().and_then(inner) {
-        Some(NodeEnum::SelectStmt(sel)) if !sel.values_lists.is_empty() => sel,
-        _ => return None,
-    };
-    let width = match sel.values_lists.first().and_then(inner) {
-        Some(NodeEnum::List(l)) => l.items.len(),
-        _ => return None,
-    };
-    // The columns given, and whether only part of each (a subscript or field).
-    let (given, partial): (Vec<usize>, Vec<bool>) = if s.cols.is_empty() {
-        (0..width.min(v.columns.len())).map(|k| (k, false)).unzip()
-    } else {
-        s.cols
-            .iter()
-            .map(|c| match inner(c) {
-                Some(NodeEnum::ResTarget(rt)) => v
-                    .columns
-                    .iter()
-                    .position(|x| x.0 == rt.name)
-                    .map(|k| (k, !rt.indirection.is_empty())),
-                _ => None,
-            })
-            .collect::<Option<Vec<_>>>()?
-            .into_iter()
-            .unzip()
-    };
-    let default = |k: usize| {
-        v.defaults
-            .get(k)
-            .cloned()
-            .flatten()
-            .and_then(|d| ast::parse_expr(&d).ok())
-    };
-    let missing: Vec<usize> = (0..v.columns.len())
-        .filter(|k| !given.contains(k) && default(*k).is_some())
-        .collect();
-    let mut ns = s.clone();
-    let Some(NodeEnum::SelectStmt(nsel)) = ns.select_stmt.as_deref_mut().and_then(|n| n.node.as_mut())
-    else {
-        return None;
-    };
-    for row in &mut nsel.values_lists {
-        let Some(NodeEnum::List(l)) = row.node.as_mut() else {
-            continue;
-        };
-        for (j, item) in l.items.iter_mut().enumerate() {
-            if matches!(inner(item), Some(NodeEnum::SetToDefault(_)))
-                && !partial.get(j).copied().unwrap_or(false)
-                && let Some(d) = given.get(j).and_then(|k| default(*k))
-            {
-                *item = d;
+impl Binder<'_, '_> {
+    /// The defaults of a statement's columns through views (rewriteTargetListIU): each view's own come
+    /// before those of the relation under it, the outermost first. `rules`: the base table's.
+    pub(crate) fn apply_view_defaults(&mut self, rules: &mut crate::sql::plan::TableRules, view: Option<&ViewBase>) -> Result<()> {
+        let layers = view.map_or(&[][..], |v| &v.layers);
+        let mut done = vec![false; rules.defaults.len()];
+        for (k, (v, ..)) in layers.iter().enumerate() {
+            for (c, _, def) in v.column_defaults() {
+                let base = layers[k..].iter().try_fold(c, |c, l| l.1.get(c).copied().flatten());
+                if let Some(i) = base.filter(|i| !std::mem::replace(&mut done[*i], true)) {
+                    let (name, ty) = &v.columns[c];
+                    rules.defaults[i] = Some(self.bind_def_at(super::place::Place::Default(ty, name), def)?);
+                }
             }
         }
-        for k in &missing {
-            l.items.push(default(*k)?);
-        }
+        Ok(())
     }
-    if !missing.is_empty() {
-        let target = |name: &str| {
-            ast::mk(NodeEnum::ResTarget(Box::new(pb::ResTarget {
-                name: name.to_string(),
-                location: -1,
-                ..Default::default()
-            })))
-        };
-        if ns.cols.is_empty() {
-            ns.cols = given.iter().map(|k| target(&v.columns[*k].0)).collect();
-        }
-        ns.cols
-            .extend(missing.iter().map(|k| target(&v.columns[*k].0)));
-    }
-    Some(ns)
-}
 
-impl Binder<'_, '_> {
     /// Whether view `oid` has INSTEAD OF row triggers for every event being written
     /// (`view_events`).
     fn instead_triggers_for(&self, oid: u32) -> bool {
@@ -654,7 +601,7 @@ impl Binder<'_, '_> {
                         .collect(),
                 ),
             };
-            let named = mentioned_columns(&view.query);
+            let named = mentioned_columns(&view.query.sql);
             let idx = self.require_rel(next, crate::catalog::acl::SELECT);
             for (i, c) in under.iter().enumerate() {
                 if let Some(c) = c

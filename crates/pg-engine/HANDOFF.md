@@ -4519,7 +4519,7 @@ Earlier snapshot at `e890fb0` (2026-10-21), plus server-side files and rounds 13
   inner side's keys (`Node::restrict_keys`). pg_type's generation, pg_get_constraintdef and
   obj_description were O(catalog) per row or call. Comments are records of their own
   (catalog format 2: older databases are rewritten when first opened; `roll-engine
-  --downgrade-catalog` stores format 1 again after a clean shutdown). Racing DDL commits:
+  --downgrade-catalog` stored format 1 again after a clean shutdown; removed with format 6). Racing DDL commits:
   no shared-catalog lock for commits that don't change shared catalogs, group commit for
   catalog commits (`Store::commit_grouped`, the next commit merging onto the appended
   catalog), merges copying entries by pointer, `filenodes` / `rel_am` / `rel_tablespace` as
@@ -8509,8 +8509,7 @@ tools/farm/collect.py <dir> take r.jsonl v.jsonl  # <dir>/found.md, worst first
   leaves fields at their defaults out, `catalog::compact`; format 4, round 24 agent 146, stores
   the relation maps' indexes as records and reads large maps on demand, `catalog::stored_ix`;
   format 5, round 26 agent 173, stores each relation's directory record, `catalog::reldir`;
-  `roll-engine --downgrade-catalog`
-  stores format 1 again for an older build). A field given `skip_serializing_if` must have
+  no way back since format 6, a367-57). A field given `skip_serializing_if` must have
   `#[serde(default)]` and use a `compact::` predicate (a downgrade writes it again). A field added to
   `Catalog` must be listed in `persist.rs`'s `stored_fields!` (as a map, a set or in the header;
   the macro's exhaustive destructuring doesn't compile otherwise), with a record tag never used
@@ -14014,6 +14013,65 @@ FETCH and MOVE of a bound portal (cand/a367-47b, the review's finding): a statem
 that failed is 55000 "cannot be run" (it read as no rows). `wire.rs` `fetch_from_a_bound_portal`, answers from 18.6.
 Also open: PREPARE TRANSACTION outside a block through Execute leaves the portals bound; TRUNCATE, DROP or ALTER of
 a table a suspended portal reads isn't refused (18.6: 55006).
+
+## Stored definitions keep what their names meant (cand/a367-57, 2026-12-25)
+SECURITY. Views, policies, CHECKs, defaults, generated columns, index and partition keys, rules, trigger conditions,
+statistics, domains, row filters and SQL-standard bodies are kept as text (`catalog::Def`: `sql`). Bound under the path of
+whoever used the object, a role with a schema of its own could put a better matching function, operator, cast or type in
+and read past someone's policy; with CREATE on the author's schema, also an overload. PostgreSQL keeps oids. So does
+`Def::uses` (`binder/decisions.rs`): every question binding the text asked when it was made, and the answer.
+
+THE RULE: **while a stored definition is bound nothing is looked up by name and nothing is chosen by matching types**: it is
+read from its table. A question without an answer is an internal error, in every build, and so is any search of the
+catalog by name (`catalog/seal.rs`: `by_name`, called by the searches themselves). Never add a search that doesn't say
+so, and never answer a miss by searching. Showing a name (is it visible now?) and the planner's own operators open the seal.
+- `binder::decisions::Mode`: `Free` (a statement, a body written as a string: caller's path or its SET), `Record` (being
+  made), `Stored`. It ends with the definition: `Binder::with_mode`. `Binder::bind_def_at(Place, &Def)` is how to bind one.
+- Definitions are made by `session/ddl/stored.rs` only (`store_at`, `store_view_query`, `store_rule`, `store_body`), which
+  bind the text in every way it is bound later (planned, analyzed, dependencies, printed, node tree). A new way of binding
+  a definition goes in `ruleutils::{bind_every_way, bind_expr_every_way, rule_every_way, body_every_way}`.
+- What is stored is compared with what was written as it is stored (`decisions::as_written`, builds with debug assertions;
+  `ROLL_WRITTEN_CHECK=<file>` in any): both bound, nothing inlined or folded, the same expression or plan. A key is a column by
+  what is written (`Ddl::key_column`): `f(a)` that inlines to `a` was stored as a column, in partition keys since they exist (a
+  directory from before keeps those: the key's text is gone). `ROLL_DECISIONS_SEARCH=<file>`: what the old search would find.
+- Followed through a rename (`Reading::Follow`) a definition asks only what its own text asks, in the same order: every other stored
+  one it meets is a stand-in (`Binder::stand_in`). A tree's columns are renamed together, then followed.
+- By number or oid, whatever they are called now: a table's own columns by name (`Ask::Own`, so a copy works), those of a
+  row type (`Ask::Fields`: `(x).f`, ROW()::t, a composite literal, a FROM function's columns), enum labels (`Ask::Label`).
+  A column added later is out of reach (`LATER`, a NUL before its name). RENAME of anything a text names edits the text.
+- Dependencies (pg_depend, `ViewDef::reads`) come from the table and the bound tree, never from a walk over the text.
+- What can't be printed is an error (`ruleutils::unprintable`), never the text.
+- ALTER COLUMN TYPE makes the definitions 18.6 rebuilds again from their printed text, under the session's path as 18.6
+  does (not an empty one); a default or generated column keeps its answers (`store_anew`).
+- `with_mode` also puts the statement's WITH items, function levels and transition tables aside (cand/a367-61's guard).
+- Beside other sessions' DDL: `catmerge` takes a definition as one value, never one side's text with the other's table; what
+  a new one refers to is locked and checked like PostgreSQL's dependencies (`catalog/defs.rs`, `lock_references`), in one
+  order: ascending (class, oid). 18.6 waits in all these places too (`ddl_scenarios/stored.txt`). A definition that knows a
+  composite type's columns locks the type's relation, as ALTER TYPE does (without it, DROP ATTRIBUTE beside it left a broken
+  view); the type changed meanwhile: 40001, where 18.6 reads it again. On purpose otherwise: a view with a column of the type
+  that names none of its attributes goes through beside such an ALTER TYPE; 18.6 can deadlock there.
+- What is written is made plain before it is stored: stars and NATURAL joins, in sub-selects of bodies and policies too
+  (`Normalize`); a rename keeps every query's output names (`keep_names`).
+- ON CONFLICT's arbiter index is looked for only when a statement is planned (`infer_arbiters`).
+- Bind over the catalog a command is making with `Ddl::over`, always: another context's names follow others' commits.
+- The engine's own definitions (`Def::engine`: system views) are read with `binder/pin.rs`: bare names are built in.
+- Never put a stored text into SQL that is run (the walsender did, with row filters: `Binder::bind_row_filter`).
+- Implied operators (IN, BETWEEN, NULLIF, CASE x WHEN, USING ...): `OpScope::Implied`, the operand type's schema.
+
+A database of an older build (names format 0 or 1) is upgraded once, before its first session, in one commit
+(`catalog/old_defs.rs`): each text is bound as it was read, a name standing for an object of the definition's owner or a
+superuser before anybody else's, and for an older object before a later one; each choice is a warning in the log. What
+can't be told is kept and fails as 55000, with its object's name, wherever it is needed (a policy, CHECK or WHEN is never taken
+for "nothing to check"); it can be dropped and made again. Printed, it is its text with a comment that names it (pg_dump shows no
+warnings); `tools/damaged-tables.sql`
+lists them. So does a definition that comes in later with a
+transaction prepared by the older build. Catalog format 6: an older build refuses the database, and `--downgrade-catalog`
+is gone (dropping the tables would open the hole again). An expression index, stored generated column or materialized view
+written while a wrong function was found still holds what it returned: REINDEX, REFRESH. Nothing does it by itself.
+
+Open: `rel.f` finds users' functions only (18.6: `acc.to_jsonb` too); a row compared by a user's operator other than
+`=` and `<>` with a subquery is refused; an array literal of regclass values with other bounds than 1 is refused.
+Tests: goldens a367_56_* and a367_57_*, `old_defs.rs` (data directories of older builds; no catalog shows the internal form).
 
 ## What a non-volatile function may run (cand/a367-49, 2026-12-24)
 
@@ -49212,8 +49270,8 @@ pg_roles`, got past policies (reads and WITH CHECK), views, definer functions, C
 - `NoTransitions`: called functions, DO blocks, procedures and event triggers start with none.
 CREATE VIEW in a trigger function reads the catalog's relation, a materialized view is refused, and an executed DECLARE CURSOR
 over a transition table fails as in 18.6. Golden `a367_61_reach`.
-Open until -57: a definition's built-in relations and functions are looked up on the caller's search_path, so
-`search_path = mine, pg_catalog` with a table `mine.pg_roles` still gets past a policy.
+(A definition's built-in names on the caller's search_path, `search_path = mine, pg_catalog` with a table `mine.pg_roles`, were
+the third way past a policy: shut by cand/a367-57, golden `a367_57_path`.)
 reads another session's temporary table; foreign keys' queries run as the caller, not the table's owner (a369-0d).
 
 **A transaction that ran DDL goes on with what others commit** (a364-51h, 2026-12-25). It kept the

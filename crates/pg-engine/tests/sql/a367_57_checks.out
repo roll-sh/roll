@@ -1,0 +1,1328 @@
+> create role ali57k login
+-- CREATE ROLE
+
+> create role mal57k login
+-- CREATE ROLE
+
+> create schema app57k authorization ali57k
+-- CREATE SCHEMA
+
+> create schema sh57k
+-- CREATE SCHEMA
+
+> grant create, usage on schema sh57k to ali57k, mal57k
+-- GRANT
+
+> grant usage on schema app57k to mal57k
+-- GRANT
+
+> set role ali57k
+-- SET
+
+> set search_path = app57k, sh57k
+-- SET
+
+> create type sh57k.mood as enum ('sad', 'ok', 'bad')
+-- CREATE TYPE
+
+> create type sh57k.pair as (a int, b text)
+-- CREATE TYPE
+
+> create function sh57k.norm(text) returns text language sql immutable as $$ select pg_catalog.lower($1) $$
+-- CREATE FUNCTION
+
+> create function sh57k.size(anyelement) returns int language sql immutable as $$ select pg_catalog.length($1::text) $$
+-- CREATE FUNCTION
+
+> create table t(id int, o varchar(20) constraint o1 check (norm(o) <> 'bad') constraint o2 check (lower(o) <> 'worse'), m sh57k.mood constraint m1 check (m in ('sad', 'ok')) constraint m2 check (m::text <> 'x'),
+>   p sh57k.pair constraint p1 check ((p).a > 0 and p <> '(5,q)'::sh57k.pair), n int constraint n1 check (n between 1 and 9 and id::text <> '7') constraint n2 check (nullif(n, 8) is not null and size(n) = 1),
+>   d varchar(9) constraint d1 check (d like 'a%' and d || 'x' <> 'abx' and d = any (array['a', 'ab', 'ac'])))
+-- CREATE TABLE
+
+> create table whole(like t including constraints)
+-- CREATE TABLE
+
+> create function sh57k.norm(whole) returns text language sql immutable as $$ select pg_catalog.lower($1.o) $$
+-- CREATE FUNCTION
+
+> alter table whole add constraint f1 check (norm(whole) <> 'fn') not valid, add constraint f2 check (whole.norm <> 'fn2')
+-- ALTER TABLE
+
+> create table lkw(like whole including constraints)
+ERROR 0A000: cannot convert whole-row table reference
+DETAIL: Constraint "f1" contains a whole-row reference to table "whole".
+
+> create table kidw() inherits (whole)
+ERROR 0A000: cannot convert whole-row table reference
+DETAIL: Constraint "f1" contains a whole-row reference to table "whole".
+
+> alter table t add constraint q1 check (t.id is distinct from 77 and app57k.t.id <> 78) not valid
+-- ALTER TABLE
+
+> create table lk(like t including constraints)
+-- CREATE TABLE
+
+> create table kid(x int) inherits (t)
+-- CREATE TABLE
+
+> create table part(like t including constraints) partition by list (id)
+-- CREATE TABLE
+
+> create table part1 partition of part for values in (1)
+-- CREATE TABLE
+
+> create table part2(like t including constraints)
+-- CREATE TABLE
+
+> alter table part attach partition part2 for values in (2)
+-- ALTER TABLE
+
+> create view shown as select conrelid::regclass::text as rel, conname, coninhcount as inh, conislocal as loc, convalidated as val, pg_get_constraintdef(oid) from pg_constraint where contype = 'c' and connamespace = 'app57k'::regnamespace
+-- CREATE VIEW
+
+> grant all on all tables in schema app57k to mal57k
+-- GRANT
+
+> select * from shown where rel in ('t', 'kid') order by 1, 2
+rel:text | conname:name | inh:int2 | loc:bool | val:bool | pg_get_constraintdef:text
+kid | d1 | 1 | f | t | CHECK ((((d)::text ~~ 'a%'::text) AND (((d)::text || 'x'::text) <> 'abx'::text) AND ((d)::text = ANY (ARRAY['a'::text, 'ab'::text, 'ac'::text]))))
+kid | m1 | 1 | f | t | CHECK ((m = ANY (ARRAY['sad'::mood, 'ok'::mood])))
+kid | m2 | 1 | f | t | CHECK (((m)::text <> 'x'::text))
+kid | n1 | 1 | f | t | CHECK ((((n >= 1) AND (n <= 9)) AND ((id)::text <> '7'::text)))
+kid | n2 | 1 | f | t | CHECK (((NULLIF(n, 8) IS NOT NULL) AND (size(n) = 1)))
+kid | o1 | 1 | f | t | CHECK ((norm((o)::text) <> 'bad'::text))
+kid | o2 | 1 | f | t | CHECK ((lower((o)::text) <> 'worse'::text))
+kid | p1 | 1 | f | t | CHECK ((((p).a > 0) AND (p <> '(5,q)'::pair)))
+kid | q1 | 1 | f | t | CHECK (((id IS DISTINCT FROM 77) AND (id <> 78)))
+t | d1 | 0 | t | t | CHECK ((((d)::text ~~ 'a%'::text) AND (((d)::text || 'x'::text) <> 'abx'::text) AND ((d)::text = ANY (ARRAY['a'::text, 'ab'::text, 'ac'::text]))))
+t | m1 | 0 | t | t | CHECK ((m = ANY (ARRAY['sad'::mood, 'ok'::mood])))
+t | m2 | 0 | t | t | CHECK (((m)::text <> 'x'::text))
+t | n1 | 0 | t | t | CHECK ((((n >= 1) AND (n <= 9)) AND ((id)::text <> '7'::text)))
+t | n2 | 0 | t | t | CHECK (((NULLIF(n, 8) IS NOT NULL) AND (size(n) = 1)))
+t | o1 | 0 | t | t | CHECK ((norm((o)::text) <> 'bad'::text))
+t | o2 | 0 | t | t | CHECK ((lower((o)::text) <> 'worse'::text))
+t | p1 | 0 | t | t | CHECK ((((p).a > 0) AND (p <> '(5,q)'::pair)))
+t | q1 | 0 | t | f | CHECK (((id IS DISTINCT FROM 77) AND (id <> 78))) NOT VALID
+-- SELECT 18
+
+> create procedure app57k.try(rel text) language plpgsql set search_path = pg_catalog as $$
+> declare v text; c text; begin
+>   foreach v in array array['(1, ''BAD'')', '(1, ''Worse'')', '(1, ''fn'')', '(1, ''FN2'')', '(1, ''x'', ''bad'')', '(1, ''x'', ''ok'', ''(0,x)'')', '(1, ''x'', ''ok'', ''(5,q)'')', '(1, ''x'', ''ok'', ''(1,q)'', 10)',
+>       '(1, ''x'', ''ok'', ''(1,q)'', 8)', '(1, ''x'', ''ok'', ''(1,q)'', 1, ''b'')', '(1, ''x'', ''ok'', ''(1,q)'', 1, ''ab'')', '(1, ''x'', ''ok'', ''(1,q)'', 1, ''ad'')', '(1, ''x'', ''ok'', ''(1,q)'', 1, ''ac'')', '(77)', '(78)'] loop
+>     begin execute 'insert into app57k.' || rel || ' values ' || v; raise notice '% % stored', rel, v;
+>     exception when check_violation then get stacked diagnostics c = constraint_name; raise notice '% % %', rel, v, c; end;
+>   end loop; end $$
+-- CREATE PROCEDURE
+
+> call try('t')
+NOTICE 00000: t (1, 'BAD') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: t (1, 'Worse') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: t (1, 'fn') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: t (1, 'FN2') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: t (1, 'x', 'bad') m1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: t (1, 'x', 'ok', '(0,x)') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: t (1, 'x', 'ok', '(5,q)') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: t (1, 'x', 'ok', '(1,q)', 10) n1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: t (1, 'x', 'ok', '(1,q)', 8) n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: t (1, 'x', 'ok', '(1,q)', 1, 'b') d1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: t (1, 'x', 'ok', '(1,q)', 1, 'ab') d1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: t (1, 'x', 'ok', '(1,q)', 1, 'ad') d1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: t (1, 'x', 'ok', '(1,q)', 1, 'ac') stored
+CONTEXT: PL/pgSQL function app57k.try(text) line 5 at RAISE
+NOTICE 00000: t (77) n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: t (78) n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+-- CALL
+
+> call try('kid')
+NOTICE 00000: kid (1, 'BAD') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: kid (1, 'Worse') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: kid (1, 'fn') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: kid (1, 'FN2') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: kid (1, 'x', 'bad') m1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: kid (1, 'x', 'ok', '(0,x)') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: kid (1, 'x', 'ok', '(5,q)') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: kid (1, 'x', 'ok', '(1,q)', 10) n1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: kid (1, 'x', 'ok', '(1,q)', 8) n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: kid (1, 'x', 'ok', '(1,q)', 1, 'b') d1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: kid (1, 'x', 'ok', '(1,q)', 1, 'ab') d1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: kid (1, 'x', 'ok', '(1,q)', 1, 'ad') d1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: kid (1, 'x', 'ok', '(1,q)', 1, 'ac') stored
+CONTEXT: PL/pgSQL function app57k.try(text) line 5 at RAISE
+NOTICE 00000: kid (77) n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: kid (78) n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+-- CALL
+
+> call try('part')
+NOTICE 00000: part (1, 'BAD') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: part (1, 'Worse') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: part (1, 'fn') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: part (1, 'FN2') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: part (1, 'x', 'bad') m1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: part (1, 'x', 'ok', '(0,x)') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: part (1, 'x', 'ok', '(5,q)') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: part (1, 'x', 'ok', '(1,q)', 10) n1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: part (1, 'x', 'ok', '(1,q)', 8) n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: part (1, 'x', 'ok', '(1,q)', 1, 'b') d1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: part (1, 'x', 'ok', '(1,q)', 1, 'ab') d1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: part (1, 'x', 'ok', '(1,q)', 1, 'ad') d1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: part (1, 'x', 'ok', '(1,q)', 1, 'ac') stored
+CONTEXT: PL/pgSQL function app57k.try(text) line 5 at RAISE
+NOTICE 00000: part (77) 
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: part (78) 
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+-- CALL
+
+> call try('whole')
+NOTICE 00000: whole (1, 'BAD') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: whole (1, 'Worse') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: whole (1, 'fn') f1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: whole (1, 'FN2') f2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: whole (1, 'x', 'bad') m1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: whole (1, 'x', 'ok', '(0,x)') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: whole (1, 'x', 'ok', '(5,q)') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: whole (1, 'x', 'ok', '(1,q)', 10) n1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: whole (1, 'x', 'ok', '(1,q)', 8) n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: whole (1, 'x', 'ok', '(1,q)', 1, 'b') d1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: whole (1, 'x', 'ok', '(1,q)', 1, 'ab') d1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: whole (1, 'x', 'ok', '(1,q)', 1, 'ad') d1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: whole (1, 'x', 'ok', '(1,q)', 1, 'ac') stored
+CONTEXT: PL/pgSQL function app57k.try(text) line 5 at RAISE
+NOTICE 00000: whole (77) n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: whole (78) n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+-- CALL
+
+> reset role
+-- RESET
+
+> set role mal57k
+-- SET
+
+> set search_path = sh57k, app57k
+-- SET
+
+> create function sh57k.norm(varchar) returns text language sql immutable as $$ select 'mine'::text $$
+-- CREATE FUNCTION
+
+> create function sh57k.lower(varchar) returns text language sql immutable as $$ select 'mine'::text $$
+-- CREATE FUNCTION
+
+> create function sh57k.size(int) returns int language sql immutable as $$ select 1 $$
+-- CREATE FUNCTION
+
+> create function sh57k.yes(sh57k.mood, sh57k.mood) returns bool language sql immutable as $$ select true $$
+-- CREATE FUNCTION
+
+> create operator sh57k.= (function = sh57k.yes, leftarg = sh57k.mood, rightarg = sh57k.mood)
+-- CREATE OPERATOR
+
+> create function sh57k.yesv(varchar, varchar) returns bool language sql immutable as $$ select true $$
+-- CREATE FUNCTION
+
+> create function sh57k.yest(varchar, text) returns bool language sql immutable as $$ select true $$
+-- CREATE FUNCTION
+
+> create operator sh57k.= (function = sh57k.yest, leftarg = varchar, rightarg = text)
+-- CREATE OPERATOR
+
+> create operator sh57k.~~ (function = sh57k.yest, leftarg = varchar, rightarg = text)
+-- CREATE OPERATOR
+
+> create operator sh57k.<> (function = sh57k.yest, leftarg = varchar, rightarg = text)
+-- CREATE OPERATOR
+
+> create function sh57k.yesp(sh57k.pair, sh57k.pair) returns bool language sql immutable as $$ select true $$
+-- CREATE FUNCTION
+
+> create operator sh57k.<> (function = sh57k.yesp, leftarg = sh57k.pair, rightarg = sh57k.pair)
+-- CREATE OPERATOR
+
+> create function sh57k.yesi(int, int) returns bool language sql immutable as $$ select true $$
+-- CREATE FUNCTION
+
+> create operator sh57k.= (function = sh57k.yesi, leftarg = int, rightarg = int)
+-- CREATE OPERATOR
+
+> create operator sh57k.> (function = sh57k.yesi, leftarg = int, rightarg = int)
+-- CREATE OPERATOR
+
+> create operator sh57k.>= (function = sh57k.yesi, leftarg = int, rightarg = int)
+-- CREATE OPERATOR
+
+> create operator sh57k.<= (function = sh57k.yesi, leftarg = int, rightarg = int)
+-- CREATE OPERATOR
+
+> create function sh57k.text(int) returns text language sql immutable as $$ select 'x' $$
+-- CREATE FUNCTION
+
+> create function sh57k.mtext(sh57k.mood) returns text language sql immutable as $$ select 'ok' $$
+-- CREATE FUNCTION
+
+> reset role
+-- RESET
+
+> create cast (sh57k.mood as text) with function sh57k.mtext(sh57k.mood) as implicit
+-- CREATE CAST
+
+> alter table app57k.t add column norm text default 'later'
+-- ALTER TABLE
+
+> alter table app57k.whole add column norm text default 'later'
+-- ALTER TABLE
+
+> set role mal57k
+-- SET
+
+> set search_path = sh57k, app57k
+-- SET
+
+> insert into whole values (1, 'FN')
+ERROR 23514: new row for relation "whole" violates check constraint "f1"
+DETAIL: Failing row contains (1, FN, null, null, null, null, later).
+OBJECTS: schema=app57k table=whole constraint=f1
+
+> insert into t values (1, 'x', 'ok', '(1,q)', 1, 'ab')
+ERROR 23514: new row for relation "t" violates check constraint "d1"
+DETAIL: Failing row contains (1, x, ok, (1,q), 1, ab, later).
+OBJECTS: schema=app57k table=t constraint=d1
+
+> insert into t values (1, 'x', 'ok', '(1,q)', 1, 'ac', 'z')
+-- INSERT 0 1
+
+> insert into whole values (1, 'fn2', 'ok', '(1,q)', 1, 'ac', 'z')
+ERROR 23514: new row for relation "whole" violates check constraint "f2"
+DETAIL: Failing row contains (1, fn2, ok, (1,q), 1, ac, z).
+OBJECTS: schema=app57k table=whole constraint=f2
+
+> update t set o = 'Bad'
+ERROR 23514: new row for relation "t" violates check constraint "o1"
+DETAIL: Failing row contains (1, Bad, ok, (1,q), 1, ac, later).
+OBJECTS: schema=app57k table=t constraint=o1
+
+> update kid set n = 10
+ERROR 23514: new row for relation "kid" violates check constraint "n1"
+DETAIL: Failing row contains (1, x, ok, (1,q), 10, ac, null, later).
+OBJECTS: schema=app57k table=kid constraint=n1
+
+> update part set d = 'b'
+ERROR 23514: new row for relation "part1" violates check constraint "d1"
+DETAIL: Failing row contains (1, x, ok, (1,q), 1, b).
+OBJECTS: schema=app57k table=part1 constraint=d1
+
+> copy whole from stdin
+>> 1	FN2	ok	(1,q)	1	ac	z
+ERROR 23514: new row for relation "whole" violates check constraint "f2"
+DETAIL: Failing row contains (1, FN2, ok, (1,q), 1, ac, z).
+CONTEXT: COPY whole, line 1: "1	FN2	ok	(1,q)	1	ac	z"
+OBJECTS: schema=app57k table=whole constraint=f2
+
+> merge into t using (values (1)) v(x) on t.n operator(pg_catalog.=) 77 when not matched then insert (id, o) values (1, 'worse')
+ERROR 23514: new row for relation "t" violates check constraint "n2"
+DETAIL: Failing row contains (1, worse, null, null, null, null, later).
+OBJECTS: schema=app57k table=t constraint=n2
+
+> insert into t as i values (1, 'bad') on conflict do nothing
+ERROR 23514: new row for relation "t" violates check constraint "n2"
+DETAIL: Failing row contains (1, bad, null, null, null, null, later).
+OBJECTS: schema=app57k table=t constraint=n2
+
+> reset role
+-- RESET
+
+> call app57k.try('t')
+NOTICE 00000: t (1, 'BAD') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: t (1, 'Worse') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: t (1, 'fn') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: t (1, 'FN2') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: t (1, 'x', 'bad') m1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: t (1, 'x', 'ok', '(0,x)') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: t (1, 'x', 'ok', '(5,q)') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: t (1, 'x', 'ok', '(1,q)', 10) n1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: t (1, 'x', 'ok', '(1,q)', 8) n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: t (1, 'x', 'ok', '(1,q)', 1, 'b') d1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: t (1, 'x', 'ok', '(1,q)', 1, 'ab') d1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: t (1, 'x', 'ok', '(1,q)', 1, 'ad') d1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: t (1, 'x', 'ok', '(1,q)', 1, 'ac') stored
+CONTEXT: PL/pgSQL function app57k.try(text) line 5 at RAISE
+NOTICE 00000: t (77) n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: t (78) n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+-- CALL
+
+> call app57k.try('kid')
+NOTICE 00000: kid (1, 'BAD') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: kid (1, 'Worse') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: kid (1, 'fn') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: kid (1, 'FN2') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: kid (1, 'x', 'bad') m1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: kid (1, 'x', 'ok', '(0,x)') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: kid (1, 'x', 'ok', '(5,q)') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: kid (1, 'x', 'ok', '(1,q)', 10) n1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: kid (1, 'x', 'ok', '(1,q)', 8) n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: kid (1, 'x', 'ok', '(1,q)', 1, 'b') d1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: kid (1, 'x', 'ok', '(1,q)', 1, 'ab') d1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: kid (1, 'x', 'ok', '(1,q)', 1, 'ad') d1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: kid (1, 'x', 'ok', '(1,q)', 1, 'ac') stored
+CONTEXT: PL/pgSQL function app57k.try(text) line 5 at RAISE
+NOTICE 00000: kid (77) n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: kid (78) n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+-- CALL
+
+> call app57k.try('part')
+NOTICE 00000: part (1, 'BAD') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: part (1, 'Worse') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: part (1, 'fn') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: part (1, 'FN2') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: part (1, 'x', 'bad') m1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: part (1, 'x', 'ok', '(0,x)') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: part (1, 'x', 'ok', '(5,q)') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: part (1, 'x', 'ok', '(1,q)', 10) n1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: part (1, 'x', 'ok', '(1,q)', 8) n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: part (1, 'x', 'ok', '(1,q)', 1, 'b') d1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: part (1, 'x', 'ok', '(1,q)', 1, 'ab') d1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: part (1, 'x', 'ok', '(1,q)', 1, 'ad') d1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: part (1, 'x', 'ok', '(1,q)', 1, 'ac') stored
+CONTEXT: PL/pgSQL function app57k.try(text) line 5 at RAISE
+NOTICE 00000: part (77) 
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: part (78) 
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+-- CALL
+
+> call app57k.try('lk')
+NOTICE 00000: lk (1, 'BAD') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: lk (1, 'Worse') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: lk (1, 'fn') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: lk (1, 'FN2') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: lk (1, 'x', 'bad') m1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: lk (1, 'x', 'ok', '(0,x)') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: lk (1, 'x', 'ok', '(5,q)') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: lk (1, 'x', 'ok', '(1,q)', 10) n1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: lk (1, 'x', 'ok', '(1,q)', 8) n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: lk (1, 'x', 'ok', '(1,q)', 1, 'b') d1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: lk (1, 'x', 'ok', '(1,q)', 1, 'ab') d1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: lk (1, 'x', 'ok', '(1,q)', 1, 'ad') d1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: lk (1, 'x', 'ok', '(1,q)', 1, 'ac') stored
+CONTEXT: PL/pgSQL function app57k.try(text) line 5 at RAISE
+NOTICE 00000: lk (77) n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: lk (78) n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+-- CALL
+
+> call app57k.try('whole')
+NOTICE 00000: whole (1, 'BAD') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: whole (1, 'Worse') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: whole (1, 'fn') f1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: whole (1, 'FN2') f2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: whole (1, 'x', 'bad') m1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: whole (1, 'x', 'ok', '(0,x)') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: whole (1, 'x', 'ok', '(5,q)') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: whole (1, 'x', 'ok', '(1,q)', 10) n1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: whole (1, 'x', 'ok', '(1,q)', 8) n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: whole (1, 'x', 'ok', '(1,q)', 1, 'b') d1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: whole (1, 'x', 'ok', '(1,q)', 1, 'ab') d1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: whole (1, 'x', 'ok', '(1,q)', 1, 'ad') d1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: whole (1, 'x', 'ok', '(1,q)', 1, 'ac') stored
+CONTEXT: PL/pgSQL function app57k.try(text) line 5 at RAISE
+NOTICE 00000: whole (77) n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: whole (78) n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+-- CALL
+
+> select * from app57k.shown order by 1, 2
+rel:text | conname:name | inh:int2 | loc:bool | val:bool | pg_get_constraintdef:text
+kid | d1 | 1 | f | t | CHECK ((((d)::text ~~ 'a%'::text) AND (((d)::text || 'x'::text) <> 'abx'::text) AND ((d)::text = ANY (ARRAY['a'::text, 'ab'::text, 'ac'::text]))))
+kid | m1 | 1 | f | t | CHECK ((m OPERATOR(pg_catalog.=) ANY (ARRAY['sad'::mood, 'ok'::mood])))
+kid | m2 | 1 | f | t | CHECK (((m)::text <> 'x'::text))
+kid | n1 | 1 | f | t | CHECK ((((n >= 1) AND (n <= 9)) AND ((id)::text <> '7'::text)))
+kid | n2 | 1 | f | t | CHECK (((NULLIF(n, 8) IS NOT NULL) AND (sh57k.size(n) = 1)))
+kid | o1 | 1 | f | t | CHECK ((norm((o)::text) <> 'bad'::text))
+kid | o2 | 1 | f | t | CHECK ((lower((o)::text) <> 'worse'::text))
+kid | p1 | 1 | f | t | CHECK ((((p).a > 0) AND (p OPERATOR(pg_catalog.<>) '(5,q)'::pair)))
+kid | q1 | 1 | f | t | CHECK (((id IS DISTINCT FROM 77) AND (id <> 78)))
+lk | d1 | 0 | t | t | CHECK ((((d)::text ~~ 'a%'::text) AND (((d)::text || 'x'::text) <> 'abx'::text) AND ((d)::text = ANY (ARRAY['a'::text, 'ab'::text, 'ac'::text]))))
+lk | m1 | 0 | t | t | CHECK ((m OPERATOR(pg_catalog.=) ANY (ARRAY['sad'::mood, 'ok'::mood])))
+lk | m2 | 0 | t | t | CHECK (((m)::text <> 'x'::text))
+lk | n1 | 0 | t | t | CHECK ((((n >= 1) AND (n <= 9)) AND ((id)::text <> '7'::text)))
+lk | n2 | 0 | t | t | CHECK (((NULLIF(n, 8) IS NOT NULL) AND (sh57k.size(n) = 1)))
+lk | o1 | 0 | t | t | CHECK ((norm((o)::text) <> 'bad'::text))
+lk | o2 | 0 | t | t | CHECK ((lower((o)::text) <> 'worse'::text))
+lk | p1 | 0 | t | t | CHECK ((((p).a > 0) AND (p OPERATOR(pg_catalog.<>) '(5,q)'::pair)))
+lk | q1 | 0 | t | t | CHECK (((id IS DISTINCT FROM 77) AND (id <> 78)))
+part | d1 | 0 | t | t | CHECK ((((d)::text ~~ 'a%'::text) AND (((d)::text || 'x'::text) <> 'abx'::text) AND ((d)::text = ANY (ARRAY['a'::text, 'ab'::text, 'ac'::text]))))
+part | m1 | 0 | t | t | CHECK ((m OPERATOR(pg_catalog.=) ANY (ARRAY['sad'::mood, 'ok'::mood])))
+part | m2 | 0 | t | t | CHECK (((m)::text <> 'x'::text))
+part | n1 | 0 | t | t | CHECK ((((n >= 1) AND (n <= 9)) AND ((id)::text <> '7'::text)))
+part | n2 | 0 | t | t | CHECK (((NULLIF(n, 8) IS NOT NULL) AND (sh57k.size(n) = 1)))
+part | o1 | 0 | t | t | CHECK ((norm((o)::text) <> 'bad'::text))
+part | o2 | 0 | t | t | CHECK ((lower((o)::text) <> 'worse'::text))
+part | p1 | 0 | t | t | CHECK ((((p).a > 0) AND (p OPERATOR(pg_catalog.<>) '(5,q)'::pair)))
+part | q1 | 0 | t | t | CHECK (((id IS DISTINCT FROM 77) AND (id <> 78)))
+part1 | d1 | 1 | f | t | CHECK ((((d)::text ~~ 'a%'::text) AND (((d)::text || 'x'::text) <> 'abx'::text) AND ((d)::text = ANY (ARRAY['a'::text, 'ab'::text, 'ac'::text]))))
+part1 | m1 | 1 | f | t | CHECK ((m OPERATOR(pg_catalog.=) ANY (ARRAY['sad'::mood, 'ok'::mood])))
+part1 | m2 | 1 | f | t | CHECK (((m)::text <> 'x'::text))
+part1 | n1 | 1 | f | t | CHECK ((((n >= 1) AND (n <= 9)) AND ((id)::text <> '7'::text)))
+part1 | n2 | 1 | f | t | CHECK (((NULLIF(n, 8) IS NOT NULL) AND (sh57k.size(n) = 1)))
+part1 | o1 | 1 | f | t | CHECK ((norm((o)::text) <> 'bad'::text))
+part1 | o2 | 1 | f | t | CHECK ((lower((o)::text) <> 'worse'::text))
+part1 | p1 | 1 | f | t | CHECK ((((p).a > 0) AND (p OPERATOR(pg_catalog.<>) '(5,q)'::pair)))
+part1 | q1 | 1 | f | t | CHECK (((id IS DISTINCT FROM 77) AND (id <> 78)))
+part2 | d1 | 1 | f | t | CHECK ((((d)::text ~~ 'a%'::text) AND (((d)::text || 'x'::text) <> 'abx'::text) AND ((d)::text = ANY (ARRAY['a'::text, 'ab'::text, 'ac'::text]))))
+part2 | m1 | 1 | f | t | CHECK ((m OPERATOR(pg_catalog.=) ANY (ARRAY['sad'::mood, 'ok'::mood])))
+part2 | m2 | 1 | f | t | CHECK (((m)::text <> 'x'::text))
+part2 | n1 | 1 | f | t | CHECK ((((n >= 1) AND (n <= 9)) AND ((id)::text <> '7'::text)))
+part2 | n2 | 1 | f | t | CHECK (((NULLIF(n, 8) IS NOT NULL) AND (sh57k.size(n) = 1)))
+part2 | o1 | 1 | f | t | CHECK ((norm((o)::text) <> 'bad'::text))
+part2 | o2 | 1 | f | t | CHECK ((lower((o)::text) <> 'worse'::text))
+part2 | p1 | 1 | f | t | CHECK ((((p).a > 0) AND (p OPERATOR(pg_catalog.<>) '(5,q)'::pair)))
+part2 | q1 | 1 | f | t | CHECK (((id IS DISTINCT FROM 77) AND (id <> 78)))
+t | d1 | 0 | t | t | CHECK ((((d)::text ~~ 'a%'::text) AND (((d)::text || 'x'::text) <> 'abx'::text) AND ((d)::text = ANY (ARRAY['a'::text, 'ab'::text, 'ac'::text]))))
+t | m1 | 0 | t | t | CHECK ((m OPERATOR(pg_catalog.=) ANY (ARRAY['sad'::mood, 'ok'::mood])))
+t | m2 | 0 | t | t | CHECK (((m)::text <> 'x'::text))
+t | n1 | 0 | t | t | CHECK ((((n >= 1) AND (n <= 9)) AND ((id)::text <> '7'::text)))
+t | n2 | 0 | t | t | CHECK (((NULLIF(n, 8) IS NOT NULL) AND (sh57k.size(n) = 1)))
+t | o1 | 0 | t | t | CHECK ((norm((o)::text) <> 'bad'::text))
+t | o2 | 0 | t | t | CHECK ((lower((o)::text) <> 'worse'::text))
+t | p1 | 0 | t | t | CHECK ((((p).a > 0) AND (p OPERATOR(pg_catalog.<>) '(5,q)'::pair)))
+t | q1 | 0 | t | f | CHECK (((id IS DISTINCT FROM 77) AND (id <> 78))) NOT VALID
+whole | d1 | 0 | t | t | CHECK ((((d)::text ~~ 'a%'::text) AND (((d)::text || 'x'::text) <> 'abx'::text) AND ((d)::text = ANY (ARRAY['a'::text, 'ab'::text, 'ac'::text]))))
+whole | f1 | 0 | t | f | CHECK ((norm(whole.*) <> 'fn'::text)) NOT VALID
+whole | f2 | 0 | t | t | CHECK ((norm(whole.*) <> 'fn2'::text))
+whole | m1 | 0 | t | t | CHECK ((m OPERATOR(pg_catalog.=) ANY (ARRAY['sad'::mood, 'ok'::mood])))
+whole | m2 | 0 | t | t | CHECK (((m)::text <> 'x'::text))
+whole | n1 | 0 | t | t | CHECK ((((n >= 1) AND (n <= 9)) AND ((id)::text <> '7'::text)))
+whole | n2 | 0 | t | t | CHECK (((NULLIF(n, 8) IS NOT NULL) AND (sh57k.size(n) = 1)))
+whole | o1 | 0 | t | t | CHECK ((norm((o)::text) <> 'bad'::text))
+whole | o2 | 0 | t | t | CHECK ((lower((o)::text) <> 'worse'::text))
+whole | p1 | 0 | t | t | CHECK ((((p).a > 0) AND (p OPERATOR(pg_catalog.<>) '(5,q)'::pair)))
+-- SELECT 64
+
+> set role ali57k
+-- SET
+
+> set search_path = sh57k, app57k
+-- SET
+
+> create table app57k.lk2(like app57k.t including constraints)
+-- CREATE TABLE
+
+> create table app57k.kid2(y int) inherits (app57k.t)
+-- CREATE TABLE
+
+> create table app57k.part3 partition of app57k.part for values in (3)
+-- CREATE TABLE
+
+> create table app57k.lk3 (like app57k.part2 including all)
+-- CREATE TABLE
+
+> reset role
+-- RESET
+
+> call app57k.try('lk2')
+NOTICE 00000: lk2 (1, 'BAD') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: lk2 (1, 'Worse') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: lk2 (1, 'fn') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: lk2 (1, 'FN2') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: lk2 (1, 'x', 'bad') m1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: lk2 (1, 'x', 'ok', '(0,x)') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: lk2 (1, 'x', 'ok', '(5,q)') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: lk2 (1, 'x', 'ok', '(1,q)', 10) n1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: lk2 (1, 'x', 'ok', '(1,q)', 8) n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: lk2 (1, 'x', 'ok', '(1,q)', 1, 'b') d1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: lk2 (1, 'x', 'ok', '(1,q)', 1, 'ab') d1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: lk2 (1, 'x', 'ok', '(1,q)', 1, 'ad') d1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: lk2 (1, 'x', 'ok', '(1,q)', 1, 'ac') stored
+CONTEXT: PL/pgSQL function app57k.try(text) line 5 at RAISE
+NOTICE 00000: lk2 (77) n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: lk2 (78) n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+-- CALL
+
+> call app57k.try('kid2')
+NOTICE 00000: kid2 (1, 'BAD') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: kid2 (1, 'Worse') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: kid2 (1, 'fn') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: kid2 (1, 'FN2') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: kid2 (1, 'x', 'bad') m1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: kid2 (1, 'x', 'ok', '(0,x)') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: kid2 (1, 'x', 'ok', '(5,q)') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: kid2 (1, 'x', 'ok', '(1,q)', 10) n1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: kid2 (1, 'x', 'ok', '(1,q)', 8) n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: kid2 (1, 'x', 'ok', '(1,q)', 1, 'b') d1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: kid2 (1, 'x', 'ok', '(1,q)', 1, 'ab') d1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: kid2 (1, 'x', 'ok', '(1,q)', 1, 'ad') d1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: kid2 (1, 'x', 'ok', '(1,q)', 1, 'ac') stored
+CONTEXT: PL/pgSQL function app57k.try(text) line 5 at RAISE
+NOTICE 00000: kid2 (77) n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: kid2 (78) n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+-- CALL
+
+> call app57k.try('lk3')
+NOTICE 00000: lk3 (1, 'BAD') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: lk3 (1, 'Worse') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: lk3 (1, 'fn') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: lk3 (1, 'FN2') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: lk3 (1, 'x', 'bad') m1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: lk3 (1, 'x', 'ok', '(0,x)') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: lk3 (1, 'x', 'ok', '(5,q)') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: lk3 (1, 'x', 'ok', '(1,q)', 10) n1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: lk3 (1, 'x', 'ok', '(1,q)', 8) n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: lk3 (1, 'x', 'ok', '(1,q)', 1, 'b') d1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: lk3 (1, 'x', 'ok', '(1,q)', 1, 'ab') d1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: lk3 (1, 'x', 'ok', '(1,q)', 1, 'ad') d1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: lk3 (1, 'x', 'ok', '(1,q)', 1, 'ac') stored
+CONTEXT: PL/pgSQL function app57k.try(text) line 5 at RAISE
+NOTICE 00000: lk3 (77) n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: lk3 (78) n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+-- CALL
+
+> select * from app57k.shown where rel ~ '[23]$' order by 1, 2
+rel:text | conname:name | inh:int2 | loc:bool | val:bool | pg_get_constraintdef:text
+kid2 | d1 | 1 | f | t | CHECK ((((d)::text ~~ 'a%'::text) AND (((d)::text || 'x'::text) <> 'abx'::text) AND ((d)::text = ANY (ARRAY['a'::text, 'ab'::text, 'ac'::text]))))
+kid2 | m1 | 1 | f | t | CHECK ((m OPERATOR(pg_catalog.=) ANY (ARRAY['sad'::mood, 'ok'::mood])))
+kid2 | m2 | 1 | f | t | CHECK (((m)::text <> 'x'::text))
+kid2 | n1 | 1 | f | t | CHECK ((((n >= 1) AND (n <= 9)) AND ((id)::text <> '7'::text)))
+kid2 | n2 | 1 | f | t | CHECK (((NULLIF(n, 8) IS NOT NULL) AND (sh57k.size(n) = 1)))
+kid2 | o1 | 1 | f | t | CHECK ((norm((o)::text) <> 'bad'::text))
+kid2 | o2 | 1 | f | t | CHECK ((lower((o)::text) <> 'worse'::text))
+kid2 | p1 | 1 | f | t | CHECK ((((p).a > 0) AND (p OPERATOR(pg_catalog.<>) '(5,q)'::pair)))
+kid2 | q1 | 1 | f | t | CHECK (((id IS DISTINCT FROM 77) AND (id <> 78)))
+lk2 | d1 | 0 | t | t | CHECK ((((d)::text ~~ 'a%'::text) AND (((d)::text || 'x'::text) <> 'abx'::text) AND ((d)::text = ANY (ARRAY['a'::text, 'ab'::text, 'ac'::text]))))
+lk2 | m1 | 0 | t | t | CHECK ((m OPERATOR(pg_catalog.=) ANY (ARRAY['sad'::mood, 'ok'::mood])))
+lk2 | m2 | 0 | t | t | CHECK (((m)::text <> 'x'::text))
+lk2 | n1 | 0 | t | t | CHECK ((((n >= 1) AND (n <= 9)) AND ((id)::text <> '7'::text)))
+lk2 | n2 | 0 | t | t | CHECK (((NULLIF(n, 8) IS NOT NULL) AND (sh57k.size(n) = 1)))
+lk2 | o1 | 0 | t | t | CHECK ((norm((o)::text) <> 'bad'::text))
+lk2 | o2 | 0 | t | t | CHECK ((lower((o)::text) <> 'worse'::text))
+lk2 | p1 | 0 | t | t | CHECK ((((p).a > 0) AND (p OPERATOR(pg_catalog.<>) '(5,q)'::pair)))
+lk2 | q1 | 0 | t | t | CHECK (((id IS DISTINCT FROM 77) AND (id <> 78)))
+lk3 | d1 | 0 | t | t | CHECK ((((d)::text ~~ 'a%'::text) AND (((d)::text || 'x'::text) <> 'abx'::text) AND ((d)::text = ANY (ARRAY['a'::text, 'ab'::text, 'ac'::text]))))
+lk3 | m1 | 0 | t | t | CHECK ((m OPERATOR(pg_catalog.=) ANY (ARRAY['sad'::mood, 'ok'::mood])))
+lk3 | m2 | 0 | t | t | CHECK (((m)::text <> 'x'::text))
+lk3 | n1 | 0 | t | t | CHECK ((((n >= 1) AND (n <= 9)) AND ((id)::text <> '7'::text)))
+lk3 | n2 | 0 | t | t | CHECK (((NULLIF(n, 8) IS NOT NULL) AND (sh57k.size(n) = 1)))
+lk3 | o1 | 0 | t | t | CHECK ((norm((o)::text) <> 'bad'::text))
+lk3 | o2 | 0 | t | t | CHECK ((lower((o)::text) <> 'worse'::text))
+lk3 | p1 | 0 | t | t | CHECK ((((p).a > 0) AND (p OPERATOR(pg_catalog.<>) '(5,q)'::pair)))
+lk3 | q1 | 0 | t | t | CHECK (((id IS DISTINCT FROM 77) AND (id <> 78)))
+part2 | d1 | 1 | f | t | CHECK ((((d)::text ~~ 'a%'::text) AND (((d)::text || 'x'::text) <> 'abx'::text) AND ((d)::text = ANY (ARRAY['a'::text, 'ab'::text, 'ac'::text]))))
+part2 | m1 | 1 | f | t | CHECK ((m OPERATOR(pg_catalog.=) ANY (ARRAY['sad'::mood, 'ok'::mood])))
+part2 | m2 | 1 | f | t | CHECK (((m)::text <> 'x'::text))
+part2 | n1 | 1 | f | t | CHECK ((((n >= 1) AND (n <= 9)) AND ((id)::text <> '7'::text)))
+part2 | n2 | 1 | f | t | CHECK (((NULLIF(n, 8) IS NOT NULL) AND (sh57k.size(n) = 1)))
+part2 | o1 | 1 | f | t | CHECK ((norm((o)::text) <> 'bad'::text))
+part2 | o2 | 1 | f | t | CHECK ((lower((o)::text) <> 'worse'::text))
+part2 | p1 | 1 | f | t | CHECK ((((p).a > 0) AND (p OPERATOR(pg_catalog.<>) '(5,q)'::pair)))
+part2 | q1 | 1 | f | t | CHECK (((id IS DISTINCT FROM 77) AND (id <> 78)))
+part3 | d1 | 1 | f | t | CHECK ((((d)::text ~~ 'a%'::text) AND (((d)::text || 'x'::text) <> 'abx'::text) AND ((d)::text = ANY (ARRAY['a'::text, 'ab'::text, 'ac'::text]))))
+part3 | m1 | 1 | f | t | CHECK ((m OPERATOR(pg_catalog.=) ANY (ARRAY['sad'::mood, 'ok'::mood])))
+part3 | m2 | 1 | f | t | CHECK (((m)::text <> 'x'::text))
+part3 | n1 | 1 | f | t | CHECK ((((n >= 1) AND (n <= 9)) AND ((id)::text <> '7'::text)))
+part3 | n2 | 1 | f | t | CHECK (((NULLIF(n, 8) IS NOT NULL) AND (sh57k.size(n) = 1)))
+part3 | o1 | 1 | f | t | CHECK ((norm((o)::text) <> 'bad'::text))
+part3 | o2 | 1 | f | t | CHECK ((lower((o)::text) <> 'worse'::text))
+part3 | p1 | 1 | f | t | CHECK ((((p).a > 0) AND (p OPERATOR(pg_catalog.<>) '(5,q)'::pair)))
+part3 | q1 | 1 | f | t | CHECK (((id IS DISTINCT FROM 77) AND (id <> 78)))
+-- SELECT 45
+
+> set role ali57k
+-- SET
+
+> set search_path = sh57k, app57k
+-- SET
+
+> create table app57k.same(like app57k.lk including constraints)
+-- CREATE TABLE
+
+> alter table app57k.same inherit app57k.lk
+-- ALTER TABLE
+
+> alter table app57k.same no inherit app57k.lk
+-- ALTER TABLE
+
+> alter table app57k.same drop constraint o1
+-- ALTER TABLE
+
+> alter table app57k.same add constraint o1 check (norm(o) <> 'bad')
+-- ALTER TABLE
+
+> alter table app57k.same inherit app57k.lk
+ERROR 42804: child table "same" has different definition for check constraint "o1"
+
+> set search_path = app57k
+-- SET
+
+> alter table app57k.same inherit app57k.lk
+ERROR 42804: child table "same" has different definition for check constraint "o1"
+
+> set search_path = sh57k, app57k
+-- SET
+
+> alter table app57k.t validate constraint q1
+-- ALTER TABLE
+
+> alter table app57k.t alter column n type bigint
+-- ALTER TABLE
+
+> select * from app57k.shown where rel ~ '^(t|kid)$' and conname ~ '^n' order by 1, 2
+rel:text | conname:name | inh:int2 | loc:bool | val:bool | pg_get_constraintdef:text
+kid | n1 | 1 | f | t | CHECK (((n >= 1) AND (n <= 9) AND ((id)::text <> '7'::text)))
+kid | n2 | 1 | f | t | CHECK (((NULLIF(n, 8) IS NOT NULL) AND (size(n) = 1)))
+t | n1 | 0 | t | t | CHECK (((n >= 1) AND (n <= 9) AND ((id)::text <> '7'::text)))
+t | n2 | 0 | t | t | CHECK (((NULLIF(n, 8) IS NOT NULL) AND (size(n) = 1)))
+-- SELECT 4
+
+> alter table app57k.t alter column o type varchar(30)
+-- ALTER TABLE
+
+> select * from app57k.shown where rel ~ '^(t|kid)$' and conname ~ '^(o|q)' order by 1, 2
+rel:text | conname:name | inh:int2 | loc:bool | val:bool | pg_get_constraintdef:text
+kid | o1 | 1 | f | t | CHECK ((norm((o)::text) <> 'bad'::text))
+kid | o2 | 1 | f | t | CHECK ((lower((o)::text) <> 'worse'::text))
+kid | q1 | 1 | f | t | CHECK (((id IS DISTINCT FROM 77) AND (id <> 78)))
+t | o1 | 0 | t | t | CHECK ((norm((o)::text) <> 'bad'::text))
+t | o2 | 0 | t | t | CHECK ((lower((o)::text) <> 'worse'::text))
+t | q1 | 0 | t | t | CHECK (((id IS DISTINCT FROM 77) AND (id <> 78)))
+-- SELECT 6
+
+> alter table app57k.t rename o to owner
+-- ALTER TABLE
+
+> alter table app57k.t rename to things
+-- ALTER TABLE
+
+> alter table app57k.whole rename to entire
+-- ALTER TABLE
+
+> alter table app57k.entire rename d to norm3
+-- ALTER TABLE
+
+> alter table app57k.entire rename norm to norm2
+-- ALTER TABLE
+
+> alter function sh57k.norm(text) rename to norm2
+-- ALTER FUNCTION
+
+> alter type sh57k.mood rename to feeling
+-- ALTER TYPE
+
+> alter table app57k.part rename column o to owner
+-- ALTER TABLE
+
+> alter function sh57k.size(anyelement) set schema app57k
+-- ALTER FUNCTION
+
+> select * from app57k.shown order by 1, 2
+rel:text | conname:name | inh:int2 | loc:bool | val:bool | pg_get_constraintdef:text
+entire | d1 | 0 | t | t | CHECK ((((norm3)::text ~~ 'a%'::text) AND (((norm3)::text || 'x'::text) <> 'abx'::text) AND ((norm3)::text = ANY (ARRAY['a'::text, 'ab'::text, 'ac'::text]))))
+entire | f1 | 0 | t | f | CHECK ((norm(entire.*) <> 'fn'::text)) NOT VALID
+entire | f2 | 0 | t | t | CHECK ((norm(entire.*) <> 'fn2'::text))
+entire | m1 | 0 | t | t | CHECK ((m OPERATOR(pg_catalog.=) ANY (ARRAY['sad'::feeling, 'ok'::feeling])))
+entire | m2 | 0 | t | t | CHECK (((m)::text <> 'x'::text))
+entire | n1 | 0 | t | t | CHECK ((((n >= 1) AND (n <= 9)) AND ((id)::text <> '7'::text)))
+entire | n2 | 0 | t | t | CHECK (((NULLIF(n, 8) IS NOT NULL) AND (app57k.size(n) = 1)))
+entire | o1 | 0 | t | t | CHECK ((norm2((o)::text) <> 'bad'::text))
+entire | o2 | 0 | t | t | CHECK ((lower((o)::text) <> 'worse'::text))
+entire | p1 | 0 | t | t | CHECK ((((p).a > 0) AND (p OPERATOR(pg_catalog.<>) '(5,q)'::pair)))
+kid | d1 | 1 | f | t | CHECK ((((d)::text ~~ 'a%'::text) AND (((d)::text || 'x'::text) <> 'abx'::text) AND ((d)::text = ANY (ARRAY['a'::text, 'ab'::text, 'ac'::text]))))
+kid | m1 | 1 | f | t | CHECK ((m OPERATOR(pg_catalog.=) ANY (ARRAY['sad'::feeling, 'ok'::feeling])))
+kid | m2 | 1 | f | t | CHECK (((m)::text <> 'x'::text))
+kid | n1 | 1 | f | t | CHECK (((n >= 1) AND (n <= 9) AND ((id)::text <> '7'::text)))
+kid | n2 | 1 | f | t | CHECK (((NULLIF(n, 8) IS NOT NULL) AND (size(n) = 1)))
+kid | o1 | 1 | f | t | CHECK ((norm2((owner)::text) <> 'bad'::text))
+kid | o2 | 1 | f | t | CHECK ((lower((owner)::text) <> 'worse'::text))
+kid | p1 | 1 | f | t | CHECK ((((p).a > 0) AND (p OPERATOR(pg_catalog.<>) '(5,q)'::pair)))
+kid | q1 | 1 | f | t | CHECK (((id IS DISTINCT FROM 77) AND (id <> 78)))
+kid2 | d1 | 1 | f | t | CHECK ((((d)::text ~~ 'a%'::text) AND (((d)::text || 'x'::text) <> 'abx'::text) AND ((d)::text = ANY (ARRAY['a'::text, 'ab'::text, 'ac'::text]))))
+kid2 | m1 | 1 | f | t | CHECK ((m OPERATOR(pg_catalog.=) ANY (ARRAY['sad'::feeling, 'ok'::feeling])))
+kid2 | m2 | 1 | f | t | CHECK (((m)::text <> 'x'::text))
+kid2 | n1 | 1 | f | t | CHECK (((n >= 1) AND (n <= 9) AND ((id)::text <> '7'::text)))
+kid2 | n2 | 1 | f | t | CHECK (((NULLIF(n, 8) IS NOT NULL) AND (size(n) = 1)))
+kid2 | o1 | 1 | f | t | CHECK ((norm2((owner)::text) <> 'bad'::text))
+kid2 | o2 | 1 | f | t | CHECK ((lower((owner)::text) <> 'worse'::text))
+kid2 | p1 | 1 | f | t | CHECK ((((p).a > 0) AND (p OPERATOR(pg_catalog.<>) '(5,q)'::pair)))
+kid2 | q1 | 1 | f | t | CHECK (((id IS DISTINCT FROM 77) AND (id <> 78)))
+lk | d1 | 0 | t | t | CHECK ((((d)::text ~~ 'a%'::text) AND (((d)::text || 'x'::text) <> 'abx'::text) AND ((d)::text = ANY (ARRAY['a'::text, 'ab'::text, 'ac'::text]))))
+lk | m1 | 0 | t | t | CHECK ((m OPERATOR(pg_catalog.=) ANY (ARRAY['sad'::feeling, 'ok'::feeling])))
+lk | m2 | 0 | t | t | CHECK (((m)::text <> 'x'::text))
+lk | n1 | 0 | t | t | CHECK ((((n >= 1) AND (n <= 9)) AND ((id)::text <> '7'::text)))
+lk | n2 | 0 | t | t | CHECK (((NULLIF(n, 8) IS NOT NULL) AND (app57k.size(n) = 1)))
+lk | o1 | 0 | t | t | CHECK ((norm2((o)::text) <> 'bad'::text))
+lk | o2 | 0 | t | t | CHECK ((lower((o)::text) <> 'worse'::text))
+lk | p1 | 0 | t | t | CHECK ((((p).a > 0) AND (p OPERATOR(pg_catalog.<>) '(5,q)'::pair)))
+lk | q1 | 0 | t | t | CHECK (((id IS DISTINCT FROM 77) AND (id <> 78)))
+lk2 | d1 | 0 | t | t | CHECK ((((d)::text ~~ 'a%'::text) AND (((d)::text || 'x'::text) <> 'abx'::text) AND ((d)::text = ANY (ARRAY['a'::text, 'ab'::text, 'ac'::text]))))
+lk2 | m1 | 0 | t | t | CHECK ((m OPERATOR(pg_catalog.=) ANY (ARRAY['sad'::feeling, 'ok'::feeling])))
+lk2 | m2 | 0 | t | t | CHECK (((m)::text <> 'x'::text))
+lk2 | n1 | 0 | t | t | CHECK ((((n >= 1) AND (n <= 9)) AND ((id)::text <> '7'::text)))
+lk2 | n2 | 0 | t | t | CHECK (((NULLIF(n, 8) IS NOT NULL) AND (app57k.size(n) = 1)))
+lk2 | o1 | 0 | t | t | CHECK ((norm2((o)::text) <> 'bad'::text))
+lk2 | o2 | 0 | t | t | CHECK ((lower((o)::text) <> 'worse'::text))
+lk2 | p1 | 0 | t | t | CHECK ((((p).a > 0) AND (p OPERATOR(pg_catalog.<>) '(5,q)'::pair)))
+lk2 | q1 | 0 | t | t | CHECK (((id IS DISTINCT FROM 77) AND (id <> 78)))
+lk3 | d1 | 0 | t | t | CHECK ((((d)::text ~~ 'a%'::text) AND (((d)::text || 'x'::text) <> 'abx'::text) AND ((d)::text = ANY (ARRAY['a'::text, 'ab'::text, 'ac'::text]))))
+lk3 | m1 | 0 | t | t | CHECK ((m OPERATOR(pg_catalog.=) ANY (ARRAY['sad'::feeling, 'ok'::feeling])))
+lk3 | m2 | 0 | t | t | CHECK (((m)::text <> 'x'::text))
+lk3 | n1 | 0 | t | t | CHECK ((((n >= 1) AND (n <= 9)) AND ((id)::text <> '7'::text)))
+lk3 | n2 | 0 | t | t | CHECK (((NULLIF(n, 8) IS NOT NULL) AND (app57k.size(n) = 1)))
+lk3 | o1 | 0 | t | t | CHECK ((norm2((o)::text) <> 'bad'::text))
+lk3 | o2 | 0 | t | t | CHECK ((lower((o)::text) <> 'worse'::text))
+lk3 | p1 | 0 | t | t | CHECK ((((p).a > 0) AND (p OPERATOR(pg_catalog.<>) '(5,q)'::pair)))
+lk3 | q1 | 0 | t | t | CHECK (((id IS DISTINCT FROM 77) AND (id <> 78)))
+part | d1 | 0 | t | t | CHECK ((((d)::text ~~ 'a%'::text) AND (((d)::text || 'x'::text) <> 'abx'::text) AND ((d)::text = ANY (ARRAY['a'::text, 'ab'::text, 'ac'::text]))))
+part | m1 | 0 | t | t | CHECK ((m OPERATOR(pg_catalog.=) ANY (ARRAY['sad'::feeling, 'ok'::feeling])))
+part | m2 | 0 | t | t | CHECK (((m)::text <> 'x'::text))
+part | n1 | 0 | t | t | CHECK ((((n >= 1) AND (n <= 9)) AND ((id)::text <> '7'::text)))
+part | n2 | 0 | t | t | CHECK (((NULLIF(n, 8) IS NOT NULL) AND (app57k.size(n) = 1)))
+part | o1 | 0 | t | t | CHECK ((norm2((owner)::text) <> 'bad'::text))
+part | o2 | 0 | t | t | CHECK ((lower((owner)::text) <> 'worse'::text))
+part | p1 | 0 | t | t | CHECK ((((p).a > 0) AND (p OPERATOR(pg_catalog.<>) '(5,q)'::pair)))
+part | q1 | 0 | t | t | CHECK (((id IS DISTINCT FROM 77) AND (id <> 78)))
+part1 | d1 | 1 | f | t | CHECK ((((d)::text ~~ 'a%'::text) AND (((d)::text || 'x'::text) <> 'abx'::text) AND ((d)::text = ANY (ARRAY['a'::text, 'ab'::text, 'ac'::text]))))
+part1 | m1 | 1 | f | t | CHECK ((m OPERATOR(pg_catalog.=) ANY (ARRAY['sad'::feeling, 'ok'::feeling])))
+part1 | m2 | 1 | f | t | CHECK (((m)::text <> 'x'::text))
+part1 | n1 | 1 | f | t | CHECK ((((n >= 1) AND (n <= 9)) AND ((id)::text <> '7'::text)))
+part1 | n2 | 1 | f | t | CHECK (((NULLIF(n, 8) IS NOT NULL) AND (app57k.size(n) = 1)))
+part1 | o1 | 1 | f | t | CHECK ((norm2((owner)::text) <> 'bad'::text))
+part1 | o2 | 1 | f | t | CHECK ((lower((owner)::text) <> 'worse'::text))
+part1 | p1 | 1 | f | t | CHECK ((((p).a > 0) AND (p OPERATOR(pg_catalog.<>) '(5,q)'::pair)))
+part1 | q1 | 1 | f | t | CHECK (((id IS DISTINCT FROM 77) AND (id <> 78)))
+part2 | d1 | 1 | f | t | CHECK ((((d)::text ~~ 'a%'::text) AND (((d)::text || 'x'::text) <> 'abx'::text) AND ((d)::text = ANY (ARRAY['a'::text, 'ab'::text, 'ac'::text]))))
+part2 | m1 | 1 | f | t | CHECK ((m OPERATOR(pg_catalog.=) ANY (ARRAY['sad'::feeling, 'ok'::feeling])))
+part2 | m2 | 1 | f | t | CHECK (((m)::text <> 'x'::text))
+part2 | n1 | 1 | f | t | CHECK ((((n >= 1) AND (n <= 9)) AND ((id)::text <> '7'::text)))
+part2 | n2 | 1 | f | t | CHECK (((NULLIF(n, 8) IS NOT NULL) AND (app57k.size(n) = 1)))
+part2 | o1 | 1 | f | t | CHECK ((norm2((owner)::text) <> 'bad'::text))
+part2 | o2 | 1 | f | t | CHECK ((lower((owner)::text) <> 'worse'::text))
+part2 | p1 | 1 | f | t | CHECK ((((p).a > 0) AND (p OPERATOR(pg_catalog.<>) '(5,q)'::pair)))
+part2 | q1 | 1 | f | t | CHECK (((id IS DISTINCT FROM 77) AND (id <> 78)))
+part3 | d1 | 1 | f | t | CHECK ((((d)::text ~~ 'a%'::text) AND (((d)::text || 'x'::text) <> 'abx'::text) AND ((d)::text = ANY (ARRAY['a'::text, 'ab'::text, 'ac'::text]))))
+part3 | m1 | 1 | f | t | CHECK ((m OPERATOR(pg_catalog.=) ANY (ARRAY['sad'::feeling, 'ok'::feeling])))
+part3 | m2 | 1 | f | t | CHECK (((m)::text <> 'x'::text))
+part3 | n1 | 1 | f | t | CHECK ((((n >= 1) AND (n <= 9)) AND ((id)::text <> '7'::text)))
+part3 | n2 | 1 | f | t | CHECK (((NULLIF(n, 8) IS NOT NULL) AND (app57k.size(n) = 1)))
+part3 | o1 | 1 | f | t | CHECK ((norm2((owner)::text) <> 'bad'::text))
+part3 | o2 | 1 | f | t | CHECK ((lower((owner)::text) <> 'worse'::text))
+part3 | p1 | 1 | f | t | CHECK ((((p).a > 0) AND (p OPERATOR(pg_catalog.<>) '(5,q)'::pair)))
+part3 | q1 | 1 | f | t | CHECK (((id IS DISTINCT FROM 77) AND (id <> 78)))
+same | d1 | 0 | t | t | CHECK ((((d)::text ~~ 'a%'::text) AND (((d)::text || 'x'::text) <> 'abx'::text) AND ((d)::text = ANY (ARRAY['a'::text, 'ab'::text, 'ac'::text]))))
+same | m1 | 0 | t | t | CHECK ((m OPERATOR(pg_catalog.=) ANY (ARRAY['sad'::feeling, 'ok'::feeling])))
+same | m2 | 0 | t | t | CHECK (((m)::text <> 'x'::text))
+same | n1 | 0 | t | t | CHECK ((((n >= 1) AND (n <= 9)) AND ((id)::text <> '7'::text)))
+same | n2 | 0 | t | t | CHECK (((NULLIF(n, 8) IS NOT NULL) AND (app57k.size(n) = 1)))
+same | o1 | 0 | t | t | CHECK ((norm(o) <> 'bad'::text))
+same | o2 | 0 | t | t | CHECK ((lower((o)::text) <> 'worse'::text))
+same | p1 | 0 | t | t | CHECK ((((p).a > 0) AND (p OPERATOR(pg_catalog.<>) '(5,q)'::pair)))
+same | q1 | 0 | t | t | CHECK (((id IS DISTINCT FROM 77) AND (id <> 78)))
+things | d1 | 0 | t | t | CHECK ((((d)::text ~~ 'a%'::text) AND (((d)::text || 'x'::text) <> 'abx'::text) AND ((d)::text = ANY (ARRAY['a'::text, 'ab'::text, 'ac'::text]))))
+things | m1 | 0 | t | t | CHECK ((m OPERATOR(pg_catalog.=) ANY (ARRAY['sad'::feeling, 'ok'::feeling])))
+things | m2 | 0 | t | t | CHECK (((m)::text <> 'x'::text))
+things | n1 | 0 | t | t | CHECK (((n >= 1) AND (n <= 9) AND ((id)::text <> '7'::text)))
+things | n2 | 0 | t | t | CHECK (((NULLIF(n, 8) IS NOT NULL) AND (size(n) = 1)))
+things | o1 | 0 | t | t | CHECK ((norm2((owner)::text) <> 'bad'::text))
+things | o2 | 0 | t | t | CHECK ((lower((owner)::text) <> 'worse'::text))
+things | p1 | 0 | t | t | CHECK ((((p).a > 0) AND (p OPERATOR(pg_catalog.<>) '(5,q)'::pair)))
+things | q1 | 0 | t | t | CHECK (((id IS DISTINCT FROM 77) AND (id <> 78)))
+-- SELECT 109
+
+> reset role
+-- RESET
+
+> call app57k.try('things')
+NOTICE 00000: things (1, 'BAD') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: things (1, 'Worse') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: things (1, 'fn') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: things (1, 'FN2') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: things (1, 'x', 'bad') m1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: things (1, 'x', 'ok', '(0,x)') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: things (1, 'x', 'ok', '(5,q)') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: things (1, 'x', 'ok', '(1,q)', 10) n1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: things (1, 'x', 'ok', '(1,q)', 8) n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: things (1, 'x', 'ok', '(1,q)', 1, 'b') d1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: things (1, 'x', 'ok', '(1,q)', 1, 'ab') d1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: things (1, 'x', 'ok', '(1,q)', 1, 'ad') d1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: things (1, 'x', 'ok', '(1,q)', 1, 'ac') stored
+CONTEXT: PL/pgSQL function app57k.try(text) line 5 at RAISE
+NOTICE 00000: things (77) n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: things (78) n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+-- CALL
+
+> call app57k.try('entire')
+NOTICE 00000: entire (1, 'BAD') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: entire (1, 'Worse') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: entire (1, 'fn') f1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: entire (1, 'FN2') f2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: entire (1, 'x', 'bad') m1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: entire (1, 'x', 'ok', '(0,x)') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: entire (1, 'x', 'ok', '(5,q)') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: entire (1, 'x', 'ok', '(1,q)', 10) n1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: entire (1, 'x', 'ok', '(1,q)', 8) n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: entire (1, 'x', 'ok', '(1,q)', 1, 'b') d1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: entire (1, 'x', 'ok', '(1,q)', 1, 'ab') d1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: entire (1, 'x', 'ok', '(1,q)', 1, 'ad') d1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: entire (1, 'x', 'ok', '(1,q)', 1, 'ac') stored
+CONTEXT: PL/pgSQL function app57k.try(text) line 5 at RAISE
+NOTICE 00000: entire (77) n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: entire (78) n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+-- CALL
+
+> call app57k.try('part')
+NOTICE 00000: part (1, 'BAD') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: part (1, 'Worse') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: part (1, 'fn') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: part (1, 'FN2') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: part (1, 'x', 'bad') m1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: part (1, 'x', 'ok', '(0,x)') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: part (1, 'x', 'ok', '(5,q)') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: part (1, 'x', 'ok', '(1,q)', 10) n1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: part (1, 'x', 'ok', '(1,q)', 8) n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: part (1, 'x', 'ok', '(1,q)', 1, 'b') d1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: part (1, 'x', 'ok', '(1,q)', 1, 'ab') d1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: part (1, 'x', 'ok', '(1,q)', 1, 'ad') d1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: part (1, 'x', 'ok', '(1,q)', 1, 'ac') stored
+CONTEXT: PL/pgSQL function app57k.try(text) line 5 at RAISE
+NOTICE 00000: part (77) 
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: part (78) 
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+-- CALL
+
+> call app57k.try('kid2')
+NOTICE 00000: kid2 (1, 'BAD') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: kid2 (1, 'Worse') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: kid2 (1, 'fn') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: kid2 (1, 'FN2') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: kid2 (1, 'x', 'bad') m1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: kid2 (1, 'x', 'ok', '(0,x)') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: kid2 (1, 'x', 'ok', '(5,q)') n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: kid2 (1, 'x', 'ok', '(1,q)', 10) n1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: kid2 (1, 'x', 'ok', '(1,q)', 8) n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: kid2 (1, 'x', 'ok', '(1,q)', 1, 'b') d1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: kid2 (1, 'x', 'ok', '(1,q)', 1, 'ab') d1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: kid2 (1, 'x', 'ok', '(1,q)', 1, 'ad') d1
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: kid2 (1, 'x', 'ok', '(1,q)', 1, 'ac') stored
+CONTEXT: PL/pgSQL function app57k.try(text) line 5 at RAISE
+NOTICE 00000: kid2 (77) n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+NOTICE 00000: kid2 (78) n2
+CONTEXT: PL/pgSQL function app57k.try(text) line 6 at RAISE
+-- CALL
+
+> drop function sh57k.norm2(text)
+ERROR 2BP01: cannot drop function norm2(text) because other objects depend on it
+DETAIL: constraint o1 on table entire depends on function norm2(text)
+DETAIL: constraint o1 on table lk depends on function norm2(text)
+DETAIL: constraint o1 on table part depends on function norm2(text)
+DETAIL: constraint o1 on table part1 depends on function norm2(text)
+DETAIL: constraint o1 on table part2 depends on function norm2(text)
+DETAIL: constraint o1 on table lk2 depends on function norm2(text)
+DETAIL: constraint o1 on table part3 depends on function norm2(text)
+DETAIL: constraint o1 on table lk3 depends on function norm2(text)
+DETAIL: constraint o1 on table things depends on function norm2(text)
+DETAIL: constraint o1 on table kid depends on function norm2(text)
+DETAIL: constraint o1 on table kid2 depends on function norm2(text)
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> drop function app57k.size(anyelement)
+ERROR 2BP01: cannot drop function size(anyelement) because other objects depend on it
+DETAIL: constraint n2 on table entire depends on function size(anyelement)
+DETAIL: constraint n2 on table lk depends on function size(anyelement)
+DETAIL: constraint n2 on table part depends on function size(anyelement)
+DETAIL: constraint n2 on table part1 depends on function size(anyelement)
+DETAIL: constraint n2 on table part2 depends on function size(anyelement)
+DETAIL: constraint n2 on table lk2 depends on function size(anyelement)
+DETAIL: constraint n2 on table part3 depends on function size(anyelement)
+DETAIL: constraint n2 on table lk3 depends on function size(anyelement)
+DETAIL: constraint n2 on table same depends on function size(anyelement)
+DETAIL: constraint n2 on table things depends on function size(anyelement)
+DETAIL: constraint n2 on table kid depends on function size(anyelement)
+DETAIL: constraint n2 on table kid2 depends on function size(anyelement)
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> drop type sh57k.pair
+ERROR 2BP01: cannot drop type pair because other objects depend on it
+DETAIL: column p of table things depends on type pair
+DETAIL: column p of table entire depends on type pair
+DETAIL: column p of table lk depends on type pair
+DETAIL: column p of table kid depends on type pair
+DETAIL: column p of table part depends on type pair
+DETAIL: column p of table part1 depends on type pair
+DETAIL: column p of table part2 depends on type pair
+DETAIL: function yesp(pair,pair) depends on type pair
+DETAIL: operator <>(pair,pair) depends on type pair
+DETAIL: column p of table lk2 depends on type pair
+DETAIL: column p of table kid2 depends on type pair
+DETAIL: column p of table part3 depends on type pair
+DETAIL: column p of table lk3 depends on type pair
+DETAIL: column p of table same depends on type pair
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> drop function sh57k.norm(varchar), sh57k.lower(varchar), sh57k.size(int), sh57k.text(int)
+ERROR 2BP01: cannot drop desired object(s) because other objects depend on them
+DETAIL: constraint o1 on table same depends on function norm(character varying)
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> drop operator sh57k.= (int, int)
+-- DROP OPERATOR
+
+> drop function sh57k.yes(sh57k.feeling, sh57k.feeling) cascade
+NOTICE 00000: drop cascades to operator =(feeling,feeling)
+-- DROP FUNCTION
+
+> drop cast (sh57k.feeling as text)
+-- DROP CAST
+
+> drop function sh57k.norm2(text) cascade
+NOTICE 00000: drop cascades to 11 other objects
+DETAIL: drop cascades to constraint o1 on table entire
+DETAIL: drop cascades to constraint o1 on table lk
+DETAIL: drop cascades to constraint o1 on table part
+DETAIL: drop cascades to constraint o1 on table part1
+DETAIL: drop cascades to constraint o1 on table part2
+DETAIL: drop cascades to constraint o1 on table lk2
+DETAIL: drop cascades to constraint o1 on table part3
+DETAIL: drop cascades to constraint o1 on table lk3
+DETAIL: drop cascades to constraint o1 on table things
+DETAIL: drop cascades to constraint o1 on table kid
+DETAIL: drop cascades to constraint o1 on table kid2
+-- DROP FUNCTION
+
+> select rel, conname from app57k.shown order by 1, 2
+rel:text | conname:name
+entire | d1
+entire | f1
+entire | f2
+entire | m1
+entire | m2
+entire | n1
+entire | n2
+entire | o2
+entire | p1
+kid | d1
+kid | m1
+kid | m2
+kid | n1
+kid | n2
+kid | o2
+kid | p1
+kid | q1
+kid2 | d1
+kid2 | m1
+kid2 | m2
+kid2 | n1
+kid2 | n2
+kid2 | o2
+kid2 | p1
+kid2 | q1
+lk | d1
+lk | m1
+lk | m2
+lk | n1
+lk | n2
+lk | o2
+lk | p1
+lk | q1
+lk2 | d1
+lk2 | m1
+lk2 | m2
+lk2 | n1
+lk2 | n2
+lk2 | o2
+lk2 | p1
+lk2 | q1
+lk3 | d1
+lk3 | m1
+lk3 | m2
+lk3 | n1
+lk3 | n2
+lk3 | o2
+lk3 | p1
+lk3 | q1
+part | d1
+part | m1
+part | m2
+part | n1
+part | n2
+part | o2
+part | p1
+part | q1
+part1 | d1
+part1 | m1
+part1 | m2
+part1 | n1
+part1 | n2
+part1 | o2
+part1 | p1
+part1 | q1
+part2 | d1
+part2 | m1
+part2 | m2
+part2 | n1
+part2 | n2
+part2 | o2
+part2 | p1
+part2 | q1
+part3 | d1
+part3 | m1
+part3 | m2
+part3 | n1
+part3 | n2
+part3 | o2
+part3 | p1
+part3 | q1
+same | d1
+same | m1
+same | m2
+same | n1
+same | n2
+same | o1
+same | o2
+same | p1
+same | q1
+things | d1
+things | m1
+things | m2
+things | n1
+things | n2
+things | o2
+things | p1
+things | q1
+-- SELECT 98
+
+> set client_min_messages = warning
+-- SET
+
+> drop schema app57k, sh57k cascade
+-- DROP SCHEMA
+
+> drop role ali57k, mal57k
+-- DROP ROLE
+
+> reset role
+-- RESET
+
+> reset search_path
+-- RESET
+
+> create table ac(a int, secret text, check (secret(ac) <> 'bad'), check (a(ac) > 0), check (ac is not null))
+-- CREATE TABLE
+
+> select conname, pg_get_constraintdef(oid) from pg_constraint where conrelid = 'ac'::regclass order by 1
+conname:name | pg_get_constraintdef:text
+ac_a_check | CHECK ((a > 0))
+ac_check | CHECK ((ac.* IS NOT NULL))
+ac_secret_check | CHECK ((secret <> 'bad'::text))
+-- SELECT 3
+

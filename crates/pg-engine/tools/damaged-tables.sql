@@ -22,8 +22,31 @@
 --   entries    a btree index on expressions or with a predicate lacks rows under the keys they give
 --              (REINDEX). An entry too many for its predicate isn't found.
 --
+-- And definitions of a database that an older version made, whose names nobody can tell the meaning of any more
+-- (they were stored without a schema, and none or several objects of the definition's owner or a superuser have
+-- the name; the log named each when the database was first opened by a version that keeps meanings):
+--   undecided  a view, or a table's default, CHECK, index, trigger, rule or policy, a domain or a function's
+--              argument default or BEGIN ATOMIC body that fails when it is used: make it again. Each is planned,
+--              none is run. Policies: those that apply to PUBLIC.
+--
 -- What leaves no trace: columns of one type that changed places without a NOT NULL of their own, and
 -- values lost to a new column's default or NULL. Compare those with what the application wrote.
+--
+-- Indexes, generated columns and domains call their owners' functions: each query over a table runs as the
+-- table's owner, in a SECURITY DEFINER function (a temporary one), where no function can take back the role
+-- of who runs this. They run with an empty search_path: one that relies on another path is a warning.
+CREATE FUNCTION pg_temp.count_as_owner(q text) RETURNS bigint LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+  AS 'DECLARE n bigint; BEGIN EXECUTE q INTO n; RETURN n; END';
+CREATE FUNCTION pg_temp.plan_as_owner(q text) RETURNS json LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+  AS 'DECLARE p json; BEGIN EXECUTE ''EXPLAIN (FORMAT JSON) '' || q INTO p; RETURN p; END';
+CREATE PROCEDURE pg_temp.as_owner(t regclass) LANGUAGE plpgsql AS $$
+DECLARE o name := (SELECT rolname FROM pg_roles JOIN pg_class c ON c.relowner = pg_roles.oid WHERE c.oid = t);
+BEGIN
+  EXECUTE format('ALTER FUNCTION pg_temp.count_as_owner(text) OWNER TO %I', o);
+  EXECUTE format('ALTER FUNCTION pg_temp.plan_as_owner(text) OWNER TO %I', o);
+END $$;
+SELECT set_config('search_path', '', false);
+
 SELECT 'twice' AS found, attrelid::regclass AS table, quote_ident(attname) AS column,
        'positions ' || string_agg(attnum::text, ', ' ORDER BY attnum) AS detail
 FROM pg_attribute a JOIN pg_class c ON c.oid = attrelid
@@ -60,7 +83,8 @@ BEGIN
              AND NOT EXISTS (SELECT FROM pg_attribute o WHERE o.attrelid = a.attrelid AND o.attname = a.attname AND o.attnum <> a.attnum AND NOT o.attisdropped)
            ORDER BY 1, attnum LOOP
     BEGIN
-      EXECUTE format('SELECT count(*) FROM %s WHERE NOT pg_input_is_valid(%s::text, %L)', c.t, c.col, c.ty) INTO n;
+      CALL pg_temp.as_owner(c.t);
+      n := pg_temp.count_as_owner(format('SELECT count(*) FROM %s WHERE NOT pg_input_is_valid(%s::text, %L)', c.t, c.col, c.ty));
     EXCEPTION WHEN OTHERS THEN
       RAISE WARNING 'values: %.% (%): %', c.t, c.col, c.ty, SQLERRM;
       CONTINUE;
@@ -83,20 +107,21 @@ BEGIN
     SELECT string_agg('(' || pg_get_indexdef(i.oid, k, false) || ')', ', '),
            string_agg('(' || pg_get_indexdef(i.oid, k, false) || ') IS NOT NULL', ' AND ') INTO keys, cond FROM generate_series(1, i.n) k;
     PERFORM set_config('enable_indexscan', 'off', true), set_config('enable_indexonlyscan', 'off', true), set_config('enable_bitmapscan', 'off', true), set_config('enable_seqscan', 'on', true);
+    CALL pg_temp.as_owner(i.t);
     IF i.uniq THEN
-      EXECUTE format('SELECT count(*) FROM (SELECT FROM %s WHERE (%s) AND %s GROUP BY %s HAVING count(*) > 1) d', i.t, i.pred, CASE WHEN i.nnd THEN 'true' ELSE cond END, keys) INTO n;
+      n := pg_temp.count_as_owner(format('SELECT count(*) FROM (SELECT FROM %s WHERE (%s) AND %s GROUP BY %s HAVING count(*) > 1) d', i.t, i.pred, CASE WHEN i.nnd THEN 'true' ELSE cond END, keys));
       IF n > 0 THEN
         RAISE WARNING 'duplicate: % of %: % keys more than once', i.ix, i.t, n;
       END IF;
     END IF;
     CONTINUE WHEN i.first = 0;
     cond := format('SELECT count(*) FROM %s WHERE (%s) AND %s IS NOT NULL', i.t, i.pred, pg_get_indexdef(i.oid, 1, false));
-    EXECUTE cond INTO n;
+    n := pg_temp.count_as_owner(cond);
     PERFORM set_config('enable_indexscan', 'on', true), set_config('enable_indexonlyscan', 'on', true), set_config('enable_seqscan', 'off', true);
-    EXECUTE 'EXPLAIN (FORMAT JSON) ' || cond INTO plan;
+    plan := pg_temp.plan_as_owner(cond);
     -- (Another index may be the cheaper one for it: this one is then not looked at.)
     CONTINUE WHEN position(format('"Index Name": "%s"', i.name) IN plan::text) = 0;
-    EXECUTE cond INTO m;
+    m := pg_temp.count_as_owner(cond);
     IF m <> n THEN
       RAISE WARNING 'missing: % of %: % rows of %', i.ix, i.t, m, n;
     END IF;
@@ -110,7 +135,8 @@ BEGIN
            FROM pg_attribute a JOIN pg_class r ON r.oid = attrelid JOIN pg_attrdef d ON adrelid = attrelid AND adnum = attnum
            WHERE relkind = 'r' AND r.oid >= 16384 AND attgenerated = 's' AND NOT attisdropped ORDER BY 1, attnum LOOP
     BEGIN
-      EXECUTE format('SELECT count(*) FROM ONLY %s WHERE %s::text IS DISTINCT FROM (%s)::%s::text', c.t, c.col, c.expr, c.ty) INTO n;
+      CALL pg_temp.as_owner(c.t);
+      n := pg_temp.count_as_owner(format('SELECT count(*) FROM ONLY %s WHERE %s::text IS DISTINCT FROM (%s)::%s::text', c.t, c.col, c.expr, c.ty));
     EXCEPTION WHEN OTHERS THEN
       RAISE WARNING 'generated: %.%: %', c.t, c.col, SQLERRM;
       CONTINUE;
@@ -134,12 +160,13 @@ BEGIN
     q := format('SELECT count(*) FROM (SELECT ctid AS at, %s FROM ONLY %s WHERE (%s) AND %s) o WHERE (SELECT count(*) FROM ONLY %2$s WHERE (%3$s) AND %5$s AND ctid = o.at) = 0',
                 keys, i.t, i.pred, given, same);
     BEGIN
-      EXECUTE 'EXPLAIN (FORMAT JSON) ' || q INTO plan;
+      CALL pg_temp.as_owner(i.t);
+      plan := pg_temp.plan_as_owner(q);
       IF NOT jsonb_path_exists(plan::jsonb, '$.** ? (@."Index Name" == $ix && @."Index Cond" like_regex " = ")', jsonb_build_object('ix', i.name)) THEN
         RAISE NOTICE 'entries: % of % not looked at: another index is cheaper for its keys', i.ix, i.t;
         CONTINUE;
       END IF;
-      EXECUTE q INTO n;
+      n := pg_temp.count_as_owner(q);
     EXCEPTION WHEN OTHERS THEN
       RAISE WARNING 'entries: % of %: %', i.ix, i.t, SQLERRM;
       CONTINUE;
@@ -156,7 +183,8 @@ BEGIN
   FOR r IN SELECT oid::regclass AS t, pg_get_partition_constraintdef(oid) AS bounds FROM pg_class
            WHERE relispartition AND relkind = 'r' AND oid >= 16384 ORDER BY 1 LOOP
     CONTINUE WHEN r.bounds IS NULL;
-    EXECUTE format('SELECT count(*) FROM ONLY %s WHERE (%s) IS FALSE', r.t, r.bounds) INTO n;
+    CALL pg_temp.as_owner(r.t);
+    n := pg_temp.count_as_owner(format('SELECT count(*) FROM ONLY %s WHERE (%s) IS FALSE', r.t, r.bounds));
     IF n > 0 THEN
       RAISE WARNING 'outside: %: % rows its bounds leave out', r.t, n;
     END IF;
@@ -167,9 +195,53 @@ BEGIN
     SELECT string_agg(format('p.%I = c.%I', b.attname, a.attname), ' AND '), string_agg(format('c.%I IS NOT NULL', a.attname), ' AND ') INTO pairs, nulls
       FROM unnest(r.conkey, r.confkey) AS u(k, f)
       JOIN pg_attribute a ON a.attrelid = r.conrelid AND a.attnum = u.k JOIN pg_attribute b ON b.attrelid = r.confrelid AND b.attnum = u.f;
-    EXECUTE format('SELECT count(*) FROM %s c WHERE %s AND NOT EXISTS (SELECT FROM %s p WHERE %s)', r.conrelid::regclass, nulls, r.confrelid::regclass, pairs) INTO n;
+    -- (Two tables, maybe of two owners: as whoever runs this then, if only built-in types are compared.)
+    pairs := format('SELECT count(*) FROM %s c WHERE %s AND NOT EXISTS (SELECT FROM %s p WHERE %s)', r.conrelid::regclass, nulls, r.confrelid::regclass, pairs);
+    IF (SELECT count(DISTINCT relowner) FROM pg_class WHERE oid IN (r.conrelid, r.confrelid)) = 1 THEN
+      CALL pg_temp.as_owner(r.conrelid);
+      n := pg_temp.count_as_owner(pairs);
+    ELSIF EXISTS (SELECT FROM pg_attribute WHERE (attrelid = r.conrelid AND attnum = ANY (r.conkey) OR attrelid = r.confrelid AND attnum = ANY (r.confkey)) AND atttypid >= 16384) THEN
+      RAISE NOTICE 'orphans: % of % not looked at: its tables have two owners, and a key a type of theirs', r.conname, r.conrelid::regclass;
+      CONTINUE;
+    ELSE
+      EXECUTE pairs INTO n;
+    END IF;
     IF n > 0 THEN
       RAISE WARNING 'orphans: % of %: % rows', r.conname, r.conrelid::regclass, n;
     END IF;
   END LOOP;
 END $$;
+DO $$
+DECLARE r record; q text; as_role name; w text;
+BEGIN
+  FOR r IN SELECT c.oid::regclass::text AS t, relkind::text AS kind, relrowsecurity AS rls, rolname AS owner FROM pg_class c JOIN pg_roles o ON o.oid = relowner
+           WHERE relkind IN ('r', 'p', 'v', 'm') AND c.oid >= 16384 AND relpersistence <> 't'
+           UNION ALL
+           SELECT format_type(y.oid, NULL), 'domain', false, rolname FROM pg_type y JOIN pg_roles o ON o.oid = typowner WHERE typtype = 'd' AND y.oid >= 16384
+           UNION ALL
+           SELECT p.oid::regproc || '(' || coalesce((SELECT string_agg('NULL::' || format_type(a, NULL), ', ' ORDER BY n) FROM unnest(proargtypes::oid[]) WITH ORDINALITY u(a, n)
+                    WHERE n <= pronargs - k), '') || ')', 'function', false, rolname
+           FROM pg_proc p JOIN pg_roles o ON o.oid = proowner, generate_series(0, pronargdefaults) k
+           WHERE p.oid >= 16384 AND prokind = 'f' AND prorettype <> ALL ('{trigger,event_trigger,internal}'::regtype[]) AND (prosqlbody IS NOT NULL AND k = 0 OR k > 0)
+             AND NOT EXISTS (SELECT FROM unnest(proargtypes::oid[]) a JOIN pg_type y ON y.oid = a WHERE typtype = 'p')
+           ORDER BY 2, 1 LOOP
+    FOR q, as_role IN SELECT * FROM (VALUES
+        ('SELECT * FROM ' || r.t, r.owner, r.kind IN ('r', 'p', 'v', 'm')), ('INSERT INTO ' || r.t || ' DEFAULT VALUES', r.owner, r.kind IN ('r', 'p', 'v')),
+        ('DELETE FROM ' || r.t, r.owner, r.kind IN ('r', 'p')),
+        ('SELECT * FROM ' || r.t, 'pg_read_all_data', r.rls), ('INSERT INTO ' || r.t || ' DEFAULT VALUES', 'pg_write_all_data', r.rls),
+        ('SELECT NULL::' || r.t, r.owner, r.kind = 'domain'), ('SELECT ' || r.t, r.owner, r.kind = 'function')) v(q, o, yes) WHERE yes LOOP
+      BEGIN
+        EXECUTE format('ALTER FUNCTION pg_temp.plan_as_owner(text) OWNER TO %I', as_role);
+        PERFORM pg_temp.plan_as_owner(q);
+      EXCEPTION
+        WHEN object_not_in_prerequisite_state THEN
+          GET STACKED DIAGNOSTICS w = MESSAGE_TEXT;
+          RAISE WARNING 'undecided: % (%): %', r.t, q, w;
+        WHEN OTHERS THEN NULL;
+      END;
+    END LOOP;
+  END LOOP;
+END $$;
+DROP PROCEDURE pg_temp.as_owner(regclass);
+DROP FUNCTION pg_temp.count_as_owner(text), pg_temp.plan_as_owner(text);
+RESET search_path;

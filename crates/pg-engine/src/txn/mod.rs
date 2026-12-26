@@ -377,8 +377,9 @@ impl Database {
                     // record: a crash leaves format 4 whole or format 5 whole).
                     if c.catalog_format == 4 {
                         crate::catalog::reldir::fill(&mut c);
-                        c.catalog_format = persist::CATALOG_FORMAT;
                     }
+                    // (Format 6 is 5 with definitions a build of before can't read: `old_defs`.)
+                    c.catalog_format = persist::CATALOG_FORMAT;
                     // What `open_upgrades` brought up to date is stored now: later commits
                     // write only what they change.
                     c.open_upgrades();
@@ -417,7 +418,7 @@ impl Database {
         let mut catalog = catalog;
         catalog.oids = Some(Arc::new(crate::catalog::shared::OidGen::new(
             catalog.next_oid,
-            |_| {},
+            |_| true,
         )));
         catalog.freeze();
         let version = catalog.version;

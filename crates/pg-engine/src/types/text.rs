@@ -2169,7 +2169,11 @@ pub fn parse_value_ex(s: &str, ty: &DataType, ctx: &FormatCtx, explicit: bool) -
         T::Range(rt) => super::range::value(super::range::parse(s, rt, ctx)?),
         T::Multirange(rt) => super::range::multi_value(super::range::parse_multi(s, rt, ctx)?),
         T::Enum(oid, name, _) => {
-            if let Some(labels) = ctx.names.as_ref().and_then(|n| n.enum_labels(*oid))
+            // (A stored definition's literal: the label it had then, by what it is called now.)
+            let now = crate::sql::binder::decisions::label_now(*oid, s)?;
+            let s = now.as_deref().unwrap_or(s);
+            if now.is_none()
+                && let Some(labels) = ctx.names.as_ref().and_then(|n| n.enum_labels(*oid))
                 && !labels.iter().any(|l| l == s)
             {
                 // (format_type_be: qualified when its schema isn't on the search path.)
@@ -2607,17 +2611,19 @@ pub fn format_value(v: &Value, ty: &DataType, ctx: &FormatCtx) -> String {
         (Value::Oid(o), T::Regdictionary) => {
             ts_name(*o, ctx, crate::catalog::tsearch::TsKind::Dict)
         }
+        // (A user's, or a built-in one whose name a user's hides.)
+        (Value::Oid(o), T::Regoper | T::Regoperator)
+            if let Some(shown) = ctx.names.as_ref().and_then(|n| n.oper_display(*o, matches!(ty, T::Regoperator))) =>
+        {
+            shown
+        }
         (Value::Oid(o), T::Regoper) => match crate::sql::func::operator_by_oid(*o) {
             // Qualified when the name alone is ambiguous.
             Some(op) if crate::sql::func::operators_named(op.name).len() == 1 => {
                 op.name.to_string()
             }
             Some(op) => format!("pg_catalog.{}", op.name),
-            None => ctx
-                .names
-                .as_ref()
-                .and_then(|n| n.oper_display(*o, false))
-                .unwrap_or_else(|| o.to_string()),
+            None => o.to_string(),
         },
         (Value::Oid(o), T::Regoperator) => match crate::sql::func::operator_by_oid(*o) {
             Some(op) => format!(
@@ -2626,11 +2632,7 @@ pub fn format_value(v: &Value, ty: &DataType, ctx: &FormatCtx) -> String {
                 op.left.as_ref().map_or("NONE".into(), |t| t.display()),
                 op.right.display()
             ),
-            None => ctx
-                .names
-                .as_ref()
-                .and_then(|n| n.oper_display(*o, true))
-                .unwrap_or_else(|| o.to_string()),
+            None => o.to_string(),
         },
         (Value::Oid(0), T::Regcollation) => "-".into(),
         (Value::Oid(o), T::Regcollation) => match ctx
