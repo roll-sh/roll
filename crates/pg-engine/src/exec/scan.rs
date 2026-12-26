@@ -337,7 +337,9 @@ pub fn any_key_column(t: &Table, cat: &crate::catalog::Catalog, mut f: impl FnMu
     }
     for oid in t.indexes.iter().chain(t.pkey_index.iter()) {
         let Some(ix) = cat.index(*oid) else { continue };
-        if !ix.unique
+        // (A key WITHOUT OVERLAPS is an exclusion constraint here, a unique index in PostgreSQL.)
+        let temporal = || t.constraints.iter().any(|c| c.without_overlaps() && c.kind.index() == Some(ix.oid));
+        if !(ix.unique || temporal())
             || ix.predicate.is_some()
             || ix.columns.iter().any(|c| !matches!(c.key, crate::catalog::IndexKey::Column(_)))
         {
@@ -10566,6 +10568,9 @@ impl ScanNode {
     }
 }
 
+/// What a row is once its lock is held. A copy of it from before is good only where this says `Same`:
+/// what waited for the lock let another transaction's change in. To change a row, `lock_current`.
+#[must_use = "a row read before its lock may have changed since"]
 pub enum Locked {
     /// The row is gone (deleted concurrently) or SKIP LOCKED skipped it.
     Skip,
@@ -10646,6 +10651,34 @@ pub const MOVED_TO_PARTITION: &str =
 /// for, named by the CONTEXT of a failed wait for the holder's transaction.
 pub fn lock_row(t: &Table, key: &[u8], mark: RowMark, wait: Wait, oper: Xltw, ctx: &ExecCtx) -> Result<Locked> {
     lock_row_mode(t, key, lock_mode(mark), wait, oper, ctx)
+}
+
+/// Lock row `key` of `t`, read as `read`, to change it, and give it as it is now (EvalPlanQual's part for one
+/// table): its newest version if another transaction changed it meanwhile, when `still` holds for that. None: it is
+/// gone, or no longer one to change.
+pub fn lock_current(
+    t: &Table,
+    key: &[u8],
+    read: Row,
+    mark: RowMark,
+    oper: Xltw,
+    still: impl FnOnce(&Row) -> Result<bool>,
+    ctx: &ExecCtx,
+) -> Result<Option<Row>> {
+    match lock_row(t, key, mark, Wait::Block, oper, ctx)? {
+        Locked::Skip => Ok(None),
+        Locked::Same => Ok(Some(read)),
+        Locked::Newer(b) => {
+            let now = decode_table_row(t, &b)?;
+            Ok(still(&now)?.then_some(now))
+        }
+    }
+}
+
+/// Lock row `key`, which this statement has locked to update already, as an UPDATE of its key columns does (what
+/// foreign key checks' FOR KEY SHARE conflicts with). Nobody else can have changed it since the first lock.
+pub fn lock_row_key(t: &Table, key: &[u8], ctx: &ExecCtx) -> Result<()> {
+    lock_row(t, key, RowMark::Update, Wait::Block, Xltw::Update, ctx).map(|_| ())
 }
 
 /// XLTW_Oper: what a wait for a row's locker or writer was for.

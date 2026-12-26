@@ -2763,6 +2763,22 @@ impl ExecCtx<'_> {
         r
     }
 
+    /// Run `f` as a command after the running statement (CommandCounterIncrement), as the query of a foreign key's
+    /// action is: what it writes is that command's, and a row the statement itself wrote is one like any other to it.
+    /// Its AFTER trigger events are still the statement's (SPI_execute_snapshot without `fire_triggers`).
+    pub fn as_command<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        let (snap, outer_cid) = {
+            let mut t = self.txn.borrow_mut();
+            let cid = t.next_cid();
+            (Rc::new(t.snap_for(cid)), t.set_write_cid(cid))
+        };
+        let outer = self.snap.replace(Some(snap));
+        let r = f();
+        self.txn.borrow_mut().set_write_cid(outer_cid);
+        *self.snap.borrow_mut() = outer;
+        r
+    }
+
     /// A routine's next command, run by `f`: in a volatile one it reads what is committed by now
     /// (GetTransactionSnapshot, under READ COMMITTED a new one each time), not the snapshot of the
     /// statement that called the routine, which that goes on with after it.

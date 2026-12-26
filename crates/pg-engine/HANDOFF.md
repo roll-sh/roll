@@ -49512,6 +49512,15 @@ again (`RelFiles::unlaid`; not remembered over a restart whose estimate was kept
 statement. ANALYZE and REINDEX fail as 18.6's do. User functions still run for other rows in a writer's statement, which 18.6's never do: a369-0g3 reads
 the stored entries instead. Test `tests/index_functions.rs`.
 
+**A row is what it is once its lock is held** (a364-68, 2026-12-26; since the first version). Foreign keys' actions read the referencing rows, locked
+each and waited, and wrote back the copy from before the wait: other sessions' committed updates were lost, rows that had moved to another parent went
+with the old one. **To change a row, take it from `scan::lock_current`** (it is the newest version, rechecked); for a query of a foreign key that locks
+FOR KEY SHARE, `dml::share_row`. `Locked::Same` alone says that a copy from before is still good. NO ACTION and RESTRICT lock the referencing rows now,
+and wait (so they can deadlock, as in 18.6); an action runs as a command of its own (`ExecCtx::as_command`): what a trigger changed under it is 27000;
+a key WITHOUT OVERLAPS is a key to `any_key_column`; pg_trigger_depth() counts the action's trigger. Tests: ddl_scenarios/actions_wait.txt,
+tests/fk_actions.rs (random load: sums, references, indexes). tools/damaged-tables.sql finds what was damaged (`stale`, `orphans`): the lost values are
+still in the index. OPEN (a364-68b): UPDATE .. FROM and DELETE .. USING don't check the join again after a wait; lo_put beside lo_unlink.
+
 **A role in use and its DROP ROLE wait for each other** (a364-61, 2026-12-25). `BEGIN; ALTER TABLE t OWNER
 TO r`, DROP ROLE r in another session, COMMIT: both went through, and t belonged to nobody; the same for
 each kind of owner, ACLs, policies, default privileges, user mappings, settings, large objects, CREATE

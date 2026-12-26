@@ -21,9 +21,16 @@
 --   duplicate  a unique index over rows with the same key: one was written by a transaction that didn't
 --              know the index.
 --   missing    an index without some of the table's rows, for the same reason (REINDEX puts them in).
+--   stale      an index with entries of rows the table doesn't have, or with other values than the rows have.
+--              Before cand/a364-68 a foreign key's action (ON DELETE SET NULL, SET DEFAULT or CASCADE, ON UPDATE)
+--              that waited for another session's UPDATE of the row wrote back what it had read before: that
+--              UPDATE is lost, and its values are what the index still holds. Read them from it before REINDEX:
+--              SET enable_seqscan = off; SET enable_bitmapscan = off; SELECT col FROM t WHERE col IS NOT NULL.
 --   outside    rows in a partition that its bounds don't let in: written by one that didn't know them.
 --   orphans    rows whose foreign key refers to no row. (Before cand/a370-5 a DELETE or UPDATE of the
 --              referenced row didn't find them through an index on a char(n) or an ICU collation's text.)
+--              Of a temporal key (PERIOD): rows whose period the referenced ones don't cover. (Before
+--              cand/a364-68 a reference was accepted to a row whose key another transaction was changing.)
 --   names      a definition that names a type without its schema (a table's row type in a cast, or any type
 --              of yours in a column definition list, XMLTABLE, JSON_TABLE or RETURNING), stored before
 --              cand/a369-4: it means whatever type has that name on the search_path of whoever uses it. Make
@@ -104,7 +111,7 @@ BEGIN
 END $$;
 
 DO $$
-DECLARE i record; keys text; cond text; n bigint; m bigint; plan json;
+DECLARE i record; keys text; cond text; n bigint; m bigint; a numeric; b numeric; plan json;
 BEGIN
   FOR i IN SELECT x.indexrelid::regclass AS ix, x.indrelid::regclass AS t, c.relname AS name, x.indisunique AS uniq, x.indnullsnotdistinct AS nnd,
                   x.indnkeyatts AS n, x.indexrelid AS oid, x.indkey[0] AS first, coalesce(pg_get_expr(indpred, indrelid), 'true') AS pred
@@ -122,15 +129,20 @@ BEGIN
       END IF;
     END IF;
     CONTINUE WHEN i.first = 0;
-    cond := format('SELECT count(*) FROM %s WHERE (%s) AND %s IS NOT NULL', i.t, i.pred, pg_get_indexdef(i.oid, 1, false));
-    EXECUTE cond INTO n;
+    -- (How many rows, and what they hold in the index's first column: an index-only scan says what the entries do.)
+    cond := format('SELECT count(*), sum(hashtextextended(%3$s::text, 0)::numeric) FROM %1$s WHERE (%2$s) AND %3$s IS NOT NULL', i.t, i.pred, pg_get_indexdef(i.oid, 1, false));
+    EXECUTE cond INTO n, a;
     PERFORM set_config('enable_indexscan', 'on', true), set_config('enable_indexonlyscan', 'on', true), set_config('enable_seqscan', 'off', true);
     EXECUTE 'EXPLAIN (FORMAT JSON) ' || cond INTO plan;
     -- (Another index may be the cheaper one for it: this one is then not looked at.)
     CONTINUE WHEN position(format('"Index Name": "%s"', i.name) IN plan::text) = 0;
-    EXECUTE cond INTO m;
-    IF m <> n THEN
+    EXECUTE cond INTO m, b;
+    IF m < n THEN
       RAISE WARNING 'missing: % of %: % rows of %', i.ix, i.t, m, n;
+    ELSIF m > n THEN
+      RAISE WARNING 'stale: % of %: entries of % rows, the table has %', i.ix, i.t, m, n;
+    ELSIF a IS DISTINCT FROM b THEN
+      RAISE WARNING 'stale: % of %: its entries hold other values than the rows', i.ix, i.t;
     END IF;
   END LOOP;
 END $$;
@@ -183,7 +195,7 @@ BEGIN
 END $$;
 
 DO $$
-DECLARE r record; n bigint; pairs text; nulls text;
+DECLARE r record; n bigint; pairs text; nulls text; period text;
 BEGIN
   FOR r IN SELECT oid::regclass AS t, pg_get_partition_constraintdef(oid) AS bounds FROM pg_class
            WHERE relispartition AND relkind = 'r' AND oid >= 16384 ORDER BY 1 LOOP
@@ -194,7 +206,7 @@ BEGIN
     END IF;
   END LOOP;
   FOR r IN SELECT k.* FROM pg_constraint k WHERE contype = 'f' AND convalidated AND conparentid = 0 AND conrelid >= 16384
-             AND NOT coalesce((to_jsonb(k) ->> 'conperiod')::bool, false) AND coalesce((to_jsonb(k) ->> 'conenforced')::bool, true)
+             AND coalesce((to_jsonb(k) ->> 'conenforced')::bool, true)
            ORDER BY conrelid::regclass::text, conname LOOP
     -- (Compared as the foreign key does: by its own operator, under the referenced column's collation.)
     SELECT string_agg(format('p.%I OPERATOR(%s.%s) c.%I', b.attname, o.oprnamespace::regnamespace, o.oprname, a.attname)
@@ -203,7 +215,17 @@ BEGIN
       FROM unnest(r.conkey, r.confkey, r.conpfeqop) AS u(k, f, op) JOIN pg_operator o ON o.oid = u.op
       JOIN pg_attribute a ON a.attrelid = r.conrelid AND a.attnum = u.k JOIN pg_attribute b ON b.attrelid = r.confrelid AND b.attnum = u.f;
     BEGIN
-      EXECUTE format('SELECT count(*) FROM %s c WHERE %s AND NOT EXISTS (SELECT FROM %s p WHERE %s)', r.conrelid::regclass, nulls, r.confrelid::regclass, pairs) INTO n;
+      IF coalesce((to_jsonb(r) ->> 'conperiod')::bool, false) THEN
+        -- (The last column is the period: its rows together have to cover it.)
+        SELECT string_agg(format('p.%I = c.%I', b.attname, a.attname), ' AND ') FILTER (WHERE u.n < cardinality(r.conkey)),
+               format('SELECT count(*) FROM %1$s c WHERE %2$s AND NOT coalesce((SELECT c.%3$I <@ range_agg(p.%4$I) FROM %5$s p WHERE p.%4$I && c.%3$I AND ', r.conrelid::regclass, nulls,
+                      max(a.attname) FILTER (WHERE u.n = cardinality(r.conkey)), max(b.attname) FILTER (WHERE u.n = cardinality(r.conkey)), r.confrelid::regclass) INTO pairs, period
+          FROM unnest(r.conkey, r.confkey) WITH ORDINALITY AS u(k, f, n)
+          JOIN pg_attribute a ON a.attrelid = r.conrelid AND a.attnum = u.k JOIN pg_attribute b ON b.attrelid = r.confrelid AND b.attnum = u.f;
+        EXECUTE period || pairs || '), false)' INTO n;
+      ELSE
+        EXECUTE format('SELECT count(*) FROM %s c WHERE %s AND NOT EXISTS (SELECT FROM %s p WHERE %s)', r.conrelid::regclass, nulls, r.confrelid::regclass, pairs) INTO n;
+      END IF;
     EXCEPTION WHEN OTHERS THEN
       RAISE WARNING 'orphans: % of %: %', r.conname, r.conrelid::regclass, SQLERRM;
       CONTINUE;

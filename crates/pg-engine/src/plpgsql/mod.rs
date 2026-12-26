@@ -1887,10 +1887,11 @@ pub fn trigger_depth() -> i32 {
     TRIGGER_DEPTH.with(|d| d.get())
 }
 
-struct TriggerDepth;
+/// A trigger function runs until this drops.
+pub(crate) struct TriggerDepth;
 
 impl TriggerDepth {
-    fn enter() -> TriggerDepth {
+    pub(crate) fn enter() -> TriggerDepth {
         TRIGGER_DEPTH.with(|d| d.set(d.get() + 1));
         TriggerDepth
     }
