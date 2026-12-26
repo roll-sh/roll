@@ -44,6 +44,28 @@ What `mysql-control` decides:
   today's users.
 - Ids, the trash, restoring and usage are as [roll sqlite's](../sqlite/README.md#how-its-put-together).
 
+## What a statement costs
+
+`cargo run --release -p mysql-server --example bench`, on a shared 4 vCPU cloud machine with the client in the same
+process and object storage in memory (26 December 2026). The machine is noisy: a ping alone was 70 µs in one run and
+240 µs in another, so compare within a run, not between them.
+
+| Medians of one run | Through the socket | In the engine alone |
+| --- | --- | --- |
+| `COM_PING` | 70 µs | |
+| `SELECT 1 + 1` | 113 µs | 15 µs |
+| a row by its primary key, of 100,000 | 188 µs (3,400/s) | 38 µs, 3 of them the parser |
+| the same prepared | 193 µs | 39 µs: it is parsed and planned again each time |
+| an insert, one connection | 52 ms (20/s) | |
+| inserts, 64 connections | 52 ms (1,100/s) | |
+| an insert, the log without its gap | 0.5 ms | 0.2 ms |
+
+A point read's time goes mostly to the network: the server makes one read and one write per statement. Timed inside the
+server in a slower run (430 to 590 µs a read), the statement took 65 to 70 µs, more than alone because the task has just
+been woken, and the write of its answer 80 to 90 µs; the rest was the kernel and the client. An insert's time is the
+log's: at most one upload every 50 ms, which all connections of the node share. Real object storage adds its own time to
+write an object, which isn't in these numbers.
+
 ## Tests
 
 `pnpm test:mysql`. The control plane's are in `mysql-control/tests/api.rs`.
