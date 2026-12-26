@@ -42202,6 +42202,11 @@ sub-select's too). Golden a365_view_reads.
 Golden a365_view_needs. A plain SELECT of a view, INSTEAD OF triggers and rules were right (they bind the view's query whole). Different still: 18.6 doesn't
 ask for an output with a sub-select that a SELECT doesn't read; we refuse the statement.
 
+## DELETE .. RETURNING the columns of a computed relation (agent 365, 2026-12-26)
+
+- **DELETE .. USING a grouped sub-select (or any computed relation) .. RETURNING its columns gave NULLs**: `paths::returned`; the source wasn't told what RETURNING reads (an UPDATE's was, but
+  not by a sub-select in it). Golden a365_delete_returning: 280 writes, 148 of them wrong before.
+
 ## Which row-security policies a write is under (agent 365, cand/a365-31, 2026-12-25)
 
 `tests/sql/a365_row_security.sql` is the table of get_row_security_policies: every policy has a bit of a column for USING and one for

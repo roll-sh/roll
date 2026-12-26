@@ -5378,6 +5378,14 @@ fn sort_group_dirs(input: &Plan, keys: &[SortKey]) -> Option<GroupDirs> {
     Some((out, all))
 }
 
+/// The columns RETURNING reads of the relations joined to an UPDATE's or DELETE's target (its own row, `ncols`
+/// columns and the key, is the write's).
+fn returned(n: &mut [bool], ncols: usize, returning: &[Expr]) {
+    let mut read = vec![false; n.len()];
+    returning.iter().for_each(|e| mark(&mut read, e));
+    n.iter_mut().zip(read).skip(ncols + 1).for_each(|(x, r)| *x |= r);
+}
+
 /// The columns each input of `p` must produce, given those `p`'s consumers need (PG's
 /// reltargets / attr_needed): in the order of the plan's inputs.
 pub fn child_needs(p: &Plan, needed: &[bool]) -> Vec<Vec<bool>> {
@@ -5559,15 +5567,7 @@ pub fn child_needs(p: &Plan, needed: &[bool]) -> Vec<Vec<bool>> {
             if let Some(x) = n.get_mut(ncols) {
                 *x = true;
             }
-            for e in &u.returning {
-                for c in e.columns() {
-                    if c > ncols
-                        && let Some(x) = n.get_mut(c)
-                    {
-                        *x = true;
-                    }
-                }
-            }
+            returned(&mut n, ncols, &u.returning);
             vec![n]
         }
         Plan::Delete(d) => {
@@ -5582,6 +5582,7 @@ pub fn child_needs(p: &Plan, needed: &[bool]) -> Vec<Vec<bool>> {
                     *x = true;
                 }
             }
+            returned(&mut n, ncols, &d.returning);
             vec![n]
         }
         // A MERGE reads the source columns its actions, join condition and RETURNING read,

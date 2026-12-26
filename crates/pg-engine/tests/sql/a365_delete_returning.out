@@ -1,0 +1,441 @@
+> CREATE SCHEMA a365u
+-- CREATE SCHEMA
+
+> SET search_path = a365u
+-- SET
+
+> CREATE TABLE t (id int PRIMARY KEY, a int, b int, v int)
+-- CREATE TABLE
+
+> CREATE TABLE w (id int, a int, b int, v int, c text)
+-- CREATE TABLE
+
+> INSERT INTO w SELECT i, i % 3, i + 100, i, 'w' || i FROM generate_series(1, 9) i
+-- INSERT 0 9
+
+> CREATE FUNCTION fill() RETURNS void LANGUAGE sql AS 'TRUNCATE t; INSERT INTO t SELECT i, i % 3, i % 5, i FROM generate_series(1, 6) i'
+-- CREATE FUNCTION
+
+> CREATE VIEW g AS SELECT a, sum(v) AS s, max(c) AS c, count(*) AS n FROM w GROUP BY a
+-- CREATE VIEW
+
+> CREATE VIEW tv AS SELECT v AS x, id AS i, a FROM t
+-- CREATE VIEW
+
+> CREATE TABLE p (id int, a int, v int) PARTITION BY LIST (a)
+-- CREATE TABLE
+
+> CREATE TABLE p0 PARTITION OF p FOR VALUES IN (0)
+-- CREATE TABLE
+
+> CREATE TABLE p1 (v int, a int, id int)
+-- CREATE TABLE
+
+> ALTER TABLE p ATTACH PARTITION p1 FOR VALUES IN (1, 2)
+-- ALTER TABLE
+
+> CREATE FUNCTION go() RETURNS SETOF text LANGUAGE plpgsql AS $$ DECLARE q text; r text; f text; s text; ret text; x record; BEGIN
+>  FOREACH f IN ARRAY ARRAY['(SELECT a, sum(v) AS s, max(c) AS c, count(*) AS n FROM w GROUP BY a) f', 'g f', 'c f', '(SELECT DISTINCT ON (a) a, v AS s, c, 1 AS n FROM w ORDER BY a, id) f', '(SELECT * FROM (SELECT a, v AS s, c, row_number() OVER (PARTITION BY a ORDER BY id) AS n FROM w) z WHERE n = 2) f', '(g f0 JOIN (SELECT a AS a2, min(b) AS b2 FROM w GROUP BY a) z ON z.a2 = f0.a) f (a, s, c, n)', 'LATERAL (SELECT T.a AS a, sum(w.v) AS s, max(w.c) AS c, count(*) AS n FROM w WHERE w.a = T.a) f', '(SELECT 1 AS a, 5 AS s, ''k''::text AS c, 2 AS n UNION ALL SELECT a, v, c, 0 FROM w WHERE id = 2) f', '(SELECT a, s, c, n FROM g WHERE s > 0 LIMIT 2) f'] LOOP
+>  FOREACH ret IN ARRAY ARRAY['d.id, f.s', 'd.id, f.*', 'd.id, f', 'f.s + d.v, upper(f.c)', '(SELECT f.s + 1), old.id, new.id', 'count_of(f.n), CASE WHEN f.s > 1 THEN f.c END', 'd.*, f.n'] LOOP
+>  FOREACH q IN ARRAY ARRAY['DELETE FROM t d USING F WHERE d.a = f.a RETURNING R', 'UPDATE t d SET b = 1 FROM F WHERE d.a = f.a RETURNING R', 'MERGE INTO t d USING F ON d.a = f.a AND d.id < 4 WHEN MATCHED THEN DELETE RETURNING R', 'DELETE FROM t d USING F WHERE d.a = f.a AND d.id NOT IN (SELECT q.b FROM w q WHERE q.v < d.v) RETURNING R', 'DELETE FROM p d USING F WHERE d.a = f.a RETURNING R'] LOOP
+>   IF f ~ 'LATERAL' AND q ~ 'MERGE|FROM p|UPDATE|DELETE' THEN CONTINUE; END IF;
+>   s := replace(replace(replace(q, 'RETURNING R', 'RETURNING ' || ret), 'USING F', 'USING ' || f), 'FROM F', 'FROM ' || f); IF f = 'c f' THEN s := 'WITH c AS (SELECT a, sum(v) AS s, max(c) AS c, count(*) AS n FROM w GROUP BY a) ' || s; END IF;
+>   PERFORM fill(); TRUNCATE p; INSERT INTO p SELECT id, a, v FROM t; r := ''; BEGIN FOR x IN EXECUTE s LOOP r := r || ' ' || x::text; END LOOP; EXCEPTION WHEN OTHERS THEN r := sqlstate || ' ' || sqlerrm; END;
+>   RETURN NEXT left(q, 28) || ' | ' || left(f, 24) || ' | ' || ret || ' => ' || md5(r) || ' ' || left(r, 90); END LOOP; END LOOP; END LOOP; END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION count_of(bigint) RETURNS bigint LANGUAGE sql AS 'SELECT $1 * 2'
+-- CREATE FUNCTION
+
+> SELECT go()
+go:text
+DELETE FROM p d USING F WHER | (SELECT * FROM (SELECT a | (SELECT f.s + 1), old.id, new.id => 25c4aaca450e58b71cdc7751b6b1cea7  (7,3,) (7,6,) (5,1,) (6,2,) (5,4,) (6,5,)
+DELETE FROM p d USING F WHER | (SELECT * FROM (SELECT a | count_of(f.n), CASE WHEN f.s > 1 THEN f.c END => a8d73199d71ecbc361ea2fccb884f1b8  (4,w6) (4,w6) (4,w4) (4,w5) (4,w4) (4,w5)
+DELETE FROM p d USING F WHER | (SELECT * FROM (SELECT a | d.*, f.n => 8a622f9908a6a48939b529b3620a7dea  (3,0,3,2) (6,0,6,2) (1,1,1,2) (2,2,2,2) (4,1,4,2) (5,2,5,2)
+DELETE FROM p d USING F WHER | (SELECT * FROM (SELECT a | d.id, f => cb0ea1a1da938d37de025b5f015aabec  (3,"(0,6,w6,2)") (6,"(0,6,w6,2)") (1,"(1,4,w4,2)") (2,"(2,5,w5,2)") (4,"(1,4,w4,2)") (5,"
+DELETE FROM p d USING F WHER | (SELECT * FROM (SELECT a | d.id, f.* => eea6846f0346d85a218ed6d49a8025ef  (3,0,6,w6,2) (6,0,6,w6,2) (1,1,4,w4,2) (2,2,5,w5,2) (4,1,4,w4,2) (5,2,5,w5,2)
+DELETE FROM p d USING F WHER | (SELECT * FROM (SELECT a | d.id, f.s => fa8d06604e6aae9eab36ca592d9a7d7a  (3,6) (6,6) (1,4) (2,5) (4,4) (5,5)
+DELETE FROM p d USING F WHER | (SELECT * FROM (SELECT a | f.s + d.v, upper(f.c) => 24f08b4b86b2723c050433b03f6b10fc  (9,W6) (12,W6) (5,W4) (7,W5) (8,W4) (10,W5)
+DELETE FROM p d USING F WHER | (SELECT 1 AS a, 5 AS s,  | (SELECT f.s + 1), old.id, new.id => 83a43155fdef233065111a804bcd1220  (6,1,) (3,2,) (6,4,) (3,5,)
+DELETE FROM p d USING F WHER | (SELECT 1 AS a, 5 AS s,  | count_of(f.n), CASE WHEN f.s > 1 THEN f.c END => e4f64df8cbb13a97b81664522b318a31  (4,k) (0,w2) (4,k) (0,w2)
+DELETE FROM p d USING F WHER | (SELECT 1 AS a, 5 AS s,  | d.*, f.n => 0963938b983920ff1fb7d2282b2a65a6  (1,1,1,2) (2,2,2,0) (4,1,4,2) (5,2,5,0)
+DELETE FROM p d USING F WHER | (SELECT 1 AS a, 5 AS s,  | d.id, f => 98d2320b96791c927566e06fd72fbec6  (1,"(1,5,k,2)") (2,"(2,2,w2,0)") (4,"(1,5,k,2)") (5,"(2,2,w2,0)")
+DELETE FROM p d USING F WHER | (SELECT 1 AS a, 5 AS s,  | d.id, f.* => 31f904b45e3c2404706f1ff12f71c95a  (1,1,5,k,2) (2,2,2,w2,0) (4,1,5,k,2) (5,2,2,w2,0)
+DELETE FROM p d USING F WHER | (SELECT 1 AS a, 5 AS s,  | d.id, f.s => 82647603d6bba829cbe04fc9edff9889  (1,5) (2,2) (4,5) (5,2)
+DELETE FROM p d USING F WHER | (SELECT 1 AS a, 5 AS s,  | f.s + d.v, upper(f.c) => 693d5dcf5453c97f49ac4bde15e95bec  (6,K) (4,W2) (9,K) (7,W2)
+DELETE FROM p d USING F WHER | (SELECT DISTINCT ON (a)  | (SELECT f.s + 1), old.id, new.id => 402af15347fc054a45ed72085ef10e96  (4,3,) (4,6,) (2,1,) (3,2,) (2,4,) (3,5,)
+DELETE FROM p d USING F WHER | (SELECT DISTINCT ON (a)  | count_of(f.n), CASE WHEN f.s > 1 THEN f.c END => 6989fe0ebe85f581347ae7edf271e812  (2,w3) (2,w3) (2,) (2,w2) (2,) (2,w2)
+DELETE FROM p d USING F WHER | (SELECT DISTINCT ON (a)  | d.*, f.n => d9ad90d8659619b98bb4c3e7e0dd2be3  (3,0,3,1) (6,0,6,1) (1,1,1,1) (2,2,2,1) (4,1,4,1) (5,2,5,1)
+DELETE FROM p d USING F WHER | (SELECT DISTINCT ON (a)  | d.id, f => 345cff20c869515ff98aeb7f680c48d8  (3,"(0,3,w3,1)") (6,"(0,3,w3,1)") (1,"(1,1,w1,1)") (2,"(2,2,w2,1)") (4,"(1,1,w1,1)") (5,"
+DELETE FROM p d USING F WHER | (SELECT DISTINCT ON (a)  | d.id, f.* => a0c7f1db7496d1608d3c26e513231df6  (3,0,3,w3,1) (6,0,3,w3,1) (1,1,1,w1,1) (2,2,2,w2,1) (4,1,1,w1,1) (5,2,2,w2,1)
+DELETE FROM p d USING F WHER | (SELECT DISTINCT ON (a)  | d.id, f.s => 24fcba28dc28be389012c917d59b9c8b  (3,3) (6,3) (1,1) (2,2) (4,1) (5,2)
+DELETE FROM p d USING F WHER | (SELECT DISTINCT ON (a)  | f.s + d.v, upper(f.c) => c986c462318049139e6da22f7c8142a0  (6,W3) (9,W3) (2,W1) (4,W2) (5,W1) (7,W2)
+DELETE FROM p d USING F WHER | (SELECT a, s, c, n FROM  | (SELECT f.s + 1), old.id, new.id => ef4888c792b27f1774fce3295c149598  (19,3,) (19,6,) (16,2,) (16,5,)
+DELETE FROM p d USING F WHER | (SELECT a, s, c, n FROM  | count_of(f.n), CASE WHEN f.s > 1 THEN f.c END => 1479191ef4d81c71598e6818ce5ef7e1  (6,w9) (6,w9) (6,w8) (6,w8)
+DELETE FROM p d USING F WHER | (SELECT a, s, c, n FROM  | d.*, f.n => f056c10c7b918811982dbf0d63a9cf8c  (3,0,3,3) (6,0,6,3) (2,2,2,3) (5,2,5,3)
+DELETE FROM p d USING F WHER | (SELECT a, s, c, n FROM  | d.id, f => b6689ff596637cf28c8222bff684ce4a  (3,"(0,18,w9,3)") (6,"(0,18,w9,3)") (2,"(2,15,w8,3)") (5,"(2,15,w8,3)")
+DELETE FROM p d USING F WHER | (SELECT a, s, c, n FROM  | d.id, f.* => a79a02d0efe8da9bc50dda0758297027  (3,0,18,w9,3) (6,0,18,w9,3) (2,2,15,w8,3) (5,2,15,w8,3)
+DELETE FROM p d USING F WHER | (SELECT a, s, c, n FROM  | d.id, f.s => d2b977ad3163b6ab6de612ffbf562ac6  (3,18) (6,18) (2,15) (5,15)
+DELETE FROM p d USING F WHER | (SELECT a, s, c, n FROM  | f.s + d.v, upper(f.c) => 19c0b91859e3f8b0f6fe14cf6820d7a6  (21,W9) (24,W9) (17,W8) (20,W8)
+DELETE FROM p d USING F WHER | (SELECT a, sum(v) AS s,  | (SELECT f.s + 1), old.id, new.id => d9bf5c5c8f0981471d1ff48a3eaafcd7  (19,3,) (19,6,) (13,1,) (16,2,) (13,4,) (16,5,)
+DELETE FROM p d USING F WHER | (SELECT a, sum(v) AS s,  | count_of(f.n), CASE WHEN f.s > 1 THEN f.c END => 924d4c01559677aba583a989dde1df83  (6,w9) (6,w9) (6,w7) (6,w8) (6,w7) (6,w8)
+DELETE FROM p d USING F WHER | (SELECT a, sum(v) AS s,  | d.*, f.n => 92639e47d5bafc1cded952b1133c6dc2  (3,0,3,3) (6,0,6,3) (1,1,1,3) (2,2,2,3) (4,1,4,3) (5,2,5,3)
+DELETE FROM p d USING F WHER | (SELECT a, sum(v) AS s,  | d.id, f => c3e12935339f282a3e41daee3827723a  (3,"(0,18,w9,3)") (6,"(0,18,w9,3)") (1,"(1,12,w7,3)") (2,"(2,15,w8,3)") (4,"(1,12,w7,3)")
+DELETE FROM p d USING F WHER | (SELECT a, sum(v) AS s,  | d.id, f.* => 1ab4205a78f17754c290a6b9459a4b87  (3,0,18,w9,3) (6,0,18,w9,3) (1,1,12,w7,3) (2,2,15,w8,3) (4,1,12,w7,3) (5,2,15,w8,3)
+DELETE FROM p d USING F WHER | (SELECT a, sum(v) AS s,  | d.id, f.s => d179ee37b44635f119e68cc67e7dce6b  (3,18) (6,18) (1,12) (2,15) (4,12) (5,15)
+DELETE FROM p d USING F WHER | (SELECT a, sum(v) AS s,  | f.s + d.v, upper(f.c) => 5758ce085d8663b75fb5f41502c54423  (21,W9) (24,W9) (13,W7) (17,W8) (16,W7) (20,W8)
+DELETE FROM p d USING F WHER | (g f0 JOIN (SELECT a AS  | (SELECT f.s + 1), old.id, new.id => d9bf5c5c8f0981471d1ff48a3eaafcd7  (19,3,) (19,6,) (13,1,) (16,2,) (13,4,) (16,5,)
+DELETE FROM p d USING F WHER | (g f0 JOIN (SELECT a AS  | count_of(f.n), CASE WHEN f.s > 1 THEN f.c END => 924d4c01559677aba583a989dde1df83  (6,w9) (6,w9) (6,w7) (6,w8) (6,w7) (6,w8)
+DELETE FROM p d USING F WHER | (g f0 JOIN (SELECT a AS  | d.*, f.n => 92639e47d5bafc1cded952b1133c6dc2  (3,0,3,3) (6,0,6,3) (1,1,1,3) (2,2,2,3) (4,1,4,3) (5,2,5,3)
+DELETE FROM p d USING F WHER | (g f0 JOIN (SELECT a AS  | d.id, f => 2716f3faaf8bd6a69ac0a152a4505b68  (3,"(0,18,w9,3,0,103)") (6,"(0,18,w9,3,0,103)") (1,"(1,12,w7,3,1,101)") (2,"(2,15,w8,3,2,
+DELETE FROM p d USING F WHER | (g f0 JOIN (SELECT a AS  | d.id, f.* => 9be20af779d15cca26a372160c0df297  (3,0,18,w9,3,0,103) (6,0,18,w9,3,0,103) (1,1,12,w7,3,1,101) (2,2,15,w8,3,2,102) (4,1,12,w
+DELETE FROM p d USING F WHER | (g f0 JOIN (SELECT a AS  | d.id, f.s => d179ee37b44635f119e68cc67e7dce6b  (3,18) (6,18) (1,12) (2,15) (4,12) (5,15)
+DELETE FROM p d USING F WHER | (g f0 JOIN (SELECT a AS  | f.s + d.v, upper(f.c) => 5758ce085d8663b75fb5f41502c54423  (21,W9) (24,W9) (13,W7) (17,W8) (16,W7) (20,W8)
+DELETE FROM p d USING F WHER | c f | (SELECT f.s + 1), old.id, new.id => d9bf5c5c8f0981471d1ff48a3eaafcd7  (19,3,) (19,6,) (13,1,) (16,2,) (13,4,) (16,5,)
+DELETE FROM p d USING F WHER | c f | count_of(f.n), CASE WHEN f.s > 1 THEN f.c END => 924d4c01559677aba583a989dde1df83  (6,w9) (6,w9) (6,w7) (6,w8) (6,w7) (6,w8)
+DELETE FROM p d USING F WHER | c f | d.*, f.n => 92639e47d5bafc1cded952b1133c6dc2  (3,0,3,3) (6,0,6,3) (1,1,1,3) (2,2,2,3) (4,1,4,3) (5,2,5,3)
+DELETE FROM p d USING F WHER | c f | d.id, f => c3e12935339f282a3e41daee3827723a  (3,"(0,18,w9,3)") (6,"(0,18,w9,3)") (1,"(1,12,w7,3)") (2,"(2,15,w8,3)") (4,"(1,12,w7,3)")
+DELETE FROM p d USING F WHER | c f | d.id, f.* => 1ab4205a78f17754c290a6b9459a4b87  (3,0,18,w9,3) (6,0,18,w9,3) (1,1,12,w7,3) (2,2,15,w8,3) (4,1,12,w7,3) (5,2,15,w8,3)
+DELETE FROM p d USING F WHER | c f | d.id, f.s => d179ee37b44635f119e68cc67e7dce6b  (3,18) (6,18) (1,12) (2,15) (4,12) (5,15)
+DELETE FROM p d USING F WHER | c f | f.s + d.v, upper(f.c) => 5758ce085d8663b75fb5f41502c54423  (21,W9) (24,W9) (13,W7) (17,W8) (16,W7) (20,W8)
+DELETE FROM p d USING F WHER | g f | (SELECT f.s + 1), old.id, new.id => d9bf5c5c8f0981471d1ff48a3eaafcd7  (19,3,) (19,6,) (13,1,) (16,2,) (13,4,) (16,5,)
+DELETE FROM p d USING F WHER | g f | count_of(f.n), CASE WHEN f.s > 1 THEN f.c END => 924d4c01559677aba583a989dde1df83  (6,w9) (6,w9) (6,w7) (6,w8) (6,w7) (6,w8)
+DELETE FROM p d USING F WHER | g f | d.*, f.n => 92639e47d5bafc1cded952b1133c6dc2  (3,0,3,3) (6,0,6,3) (1,1,1,3) (2,2,2,3) (4,1,4,3) (5,2,5,3)
+DELETE FROM p d USING F WHER | g f | d.id, f => c3e12935339f282a3e41daee3827723a  (3,"(0,18,w9,3)") (6,"(0,18,w9,3)") (1,"(1,12,w7,3)") (2,"(2,15,w8,3)") (4,"(1,12,w7,3)")
+DELETE FROM p d USING F WHER | g f | d.id, f.* => 1ab4205a78f17754c290a6b9459a4b87  (3,0,18,w9,3) (6,0,18,w9,3) (1,1,12,w7,3) (2,2,15,w8,3) (4,1,12,w7,3) (5,2,15,w8,3)
+DELETE FROM p d USING F WHER | g f | d.id, f.s => d179ee37b44635f119e68cc67e7dce6b  (3,18) (6,18) (1,12) (2,15) (4,12) (5,15)
+DELETE FROM p d USING F WHER | g f | f.s + d.v, upper(f.c) => 5758ce085d8663b75fb5f41502c54423  (21,W9) (24,W9) (13,W7) (17,W8) (16,W7) (20,W8)
+DELETE FROM t d USING F WHER | (SELECT * FROM (SELECT a | (SELECT f.s + 1), old.id, new.id => b711bb6d7fd7f1e47b7cc02cb0c02452  (5,1,) (6,2,) (7,3,) (5,4,) (6,5,) (7,6,)
+DELETE FROM t d USING F WHER | (SELECT * FROM (SELECT a | (SELECT f.s + 1), old.id, new.id => b711bb6d7fd7f1e47b7cc02cb0c02452  (5,1,) (6,2,) (7,3,) (5,4,) (6,5,) (7,6,)
+DELETE FROM t d USING F WHER | (SELECT * FROM (SELECT a | count_of(f.n), CASE WHEN f.s > 1 THEN f.c END => 87b2823e919590ffc546814194b12b86  (4,w4) (4,w5) (4,w6) (4,w4) (4,w5) (4,w6)
+DELETE FROM t d USING F WHER | (SELECT * FROM (SELECT a | count_of(f.n), CASE WHEN f.s > 1 THEN f.c END => 87b2823e919590ffc546814194b12b86  (4,w4) (4,w5) (4,w6) (4,w4) (4,w5) (4,w6)
+DELETE FROM t d USING F WHER | (SELECT * FROM (SELECT a | d.*, f.n => 72eb05a964a537eddba749e613dbe30f  (1,1,1,1,2) (2,2,2,2,2) (3,0,3,3,2) (4,1,4,4,2) (5,2,0,5,2) (6,0,1,6,2)
+DELETE FROM t d USING F WHER | (SELECT * FROM (SELECT a | d.*, f.n => 72eb05a964a537eddba749e613dbe30f  (1,1,1,1,2) (2,2,2,2,2) (3,0,3,3,2) (4,1,4,4,2) (5,2,0,5,2) (6,0,1,6,2)
+DELETE FROM t d USING F WHER | (SELECT * FROM (SELECT a | d.id, f => 6d0ff9f586dbab8d0670ed694ded48f9  (1,"(1,4,w4,2)") (2,"(2,5,w5,2)") (3,"(0,6,w6,2)") (4,"(1,4,w4,2)") (5,"(2,5,w5,2)") (6,"
+DELETE FROM t d USING F WHER | (SELECT * FROM (SELECT a | d.id, f => 6d0ff9f586dbab8d0670ed694ded48f9  (1,"(1,4,w4,2)") (2,"(2,5,w5,2)") (3,"(0,6,w6,2)") (4,"(1,4,w4,2)") (5,"(2,5,w5,2)") (6,"
+DELETE FROM t d USING F WHER | (SELECT * FROM (SELECT a | d.id, f.* => 554441037e7cde00f0bbca1e1ba486f5  (1,1,4,w4,2) (2,2,5,w5,2) (3,0,6,w6,2) (4,1,4,w4,2) (5,2,5,w5,2) (6,0,6,w6,2)
+DELETE FROM t d USING F WHER | (SELECT * FROM (SELECT a | d.id, f.* => 554441037e7cde00f0bbca1e1ba486f5  (1,1,4,w4,2) (2,2,5,w5,2) (3,0,6,w6,2) (4,1,4,w4,2) (5,2,5,w5,2) (6,0,6,w6,2)
+DELETE FROM t d USING F WHER | (SELECT * FROM (SELECT a | d.id, f.s => faa2b1eea1c51fff3647865cda21b44c  (1,4) (2,5) (3,6) (4,4) (5,5) (6,6)
+DELETE FROM t d USING F WHER | (SELECT * FROM (SELECT a | d.id, f.s => faa2b1eea1c51fff3647865cda21b44c  (1,4) (2,5) (3,6) (4,4) (5,5) (6,6)
+DELETE FROM t d USING F WHER | (SELECT * FROM (SELECT a | f.s + d.v, upper(f.c) => 3d5dc8d74715fa4449fbd537e8ef531a  (5,W4) (7,W5) (9,W6) (8,W4) (10,W5) (12,W6)
+DELETE FROM t d USING F WHER | (SELECT * FROM (SELECT a | f.s + d.v, upper(f.c) => 3d5dc8d74715fa4449fbd537e8ef531a  (5,W4) (7,W5) (9,W6) (8,W4) (10,W5) (12,W6)
+DELETE FROM t d USING F WHER | (SELECT 1 AS a, 5 AS s,  | (SELECT f.s + 1), old.id, new.id => 83a43155fdef233065111a804bcd1220  (6,1,) (3,2,) (6,4,) (3,5,)
+DELETE FROM t d USING F WHER | (SELECT 1 AS a, 5 AS s,  | (SELECT f.s + 1), old.id, new.id => 83a43155fdef233065111a804bcd1220  (6,1,) (3,2,) (6,4,) (3,5,)
+DELETE FROM t d USING F WHER | (SELECT 1 AS a, 5 AS s,  | count_of(f.n), CASE WHEN f.s > 1 THEN f.c END => e4f64df8cbb13a97b81664522b318a31  (4,k) (0,w2) (4,k) (0,w2)
+DELETE FROM t d USING F WHER | (SELECT 1 AS a, 5 AS s,  | count_of(f.n), CASE WHEN f.s > 1 THEN f.c END => e4f64df8cbb13a97b81664522b318a31  (4,k) (0,w2) (4,k) (0,w2)
+DELETE FROM t d USING F WHER | (SELECT 1 AS a, 5 AS s,  | d.*, f.n => 8845dfdf82e38c0f9d555565d88e8690  (1,1,1,1,2) (2,2,2,2,0) (4,1,4,4,2) (5,2,0,5,0)
+DELETE FROM t d USING F WHER | (SELECT 1 AS a, 5 AS s,  | d.*, f.n => 8845dfdf82e38c0f9d555565d88e8690  (1,1,1,1,2) (2,2,2,2,0) (4,1,4,4,2) (5,2,0,5,0)
+DELETE FROM t d USING F WHER | (SELECT 1 AS a, 5 AS s,  | d.id, f => 98d2320b96791c927566e06fd72fbec6  (1,"(1,5,k,2)") (2,"(2,2,w2,0)") (4,"(1,5,k,2)") (5,"(2,2,w2,0)")
+DELETE FROM t d USING F WHER | (SELECT 1 AS a, 5 AS s,  | d.id, f => 98d2320b96791c927566e06fd72fbec6  (1,"(1,5,k,2)") (2,"(2,2,w2,0)") (4,"(1,5,k,2)") (5,"(2,2,w2,0)")
+DELETE FROM t d USING F WHER | (SELECT 1 AS a, 5 AS s,  | d.id, f.* => 31f904b45e3c2404706f1ff12f71c95a  (1,1,5,k,2) (2,2,2,w2,0) (4,1,5,k,2) (5,2,2,w2,0)
+DELETE FROM t d USING F WHER | (SELECT 1 AS a, 5 AS s,  | d.id, f.* => 31f904b45e3c2404706f1ff12f71c95a  (1,1,5,k,2) (2,2,2,w2,0) (4,1,5,k,2) (5,2,2,w2,0)
+DELETE FROM t d USING F WHER | (SELECT 1 AS a, 5 AS s,  | d.id, f.s => 82647603d6bba829cbe04fc9edff9889  (1,5) (2,2) (4,5) (5,2)
+DELETE FROM t d USING F WHER | (SELECT 1 AS a, 5 AS s,  | d.id, f.s => 82647603d6bba829cbe04fc9edff9889  (1,5) (2,2) (4,5) (5,2)
+DELETE FROM t d USING F WHER | (SELECT 1 AS a, 5 AS s,  | f.s + d.v, upper(f.c) => 693d5dcf5453c97f49ac4bde15e95bec  (6,K) (4,W2) (9,K) (7,W2)
+DELETE FROM t d USING F WHER | (SELECT 1 AS a, 5 AS s,  | f.s + d.v, upper(f.c) => 693d5dcf5453c97f49ac4bde15e95bec  (6,K) (4,W2) (9,K) (7,W2)
+DELETE FROM t d USING F WHER | (SELECT DISTINCT ON (a)  | (SELECT f.s + 1), old.id, new.id => 04441e50c224d37963b7986c0a02fade  (2,1,) (3,2,) (4,3,) (2,4,) (3,5,) (4,6,)
+DELETE FROM t d USING F WHER | (SELECT DISTINCT ON (a)  | (SELECT f.s + 1), old.id, new.id => 04441e50c224d37963b7986c0a02fade  (2,1,) (3,2,) (4,3,) (2,4,) (3,5,) (4,6,)
+DELETE FROM t d USING F WHER | (SELECT DISTINCT ON (a)  | count_of(f.n), CASE WHEN f.s > 1 THEN f.c END => 80223399fc34fdaccfc7ea109c5f0098  (2,) (2,w2) (2,w3) (2,) (2,w2) (2,w3)
+DELETE FROM t d USING F WHER | (SELECT DISTINCT ON (a)  | count_of(f.n), CASE WHEN f.s > 1 THEN f.c END => 80223399fc34fdaccfc7ea109c5f0098  (2,) (2,w2) (2,w3) (2,) (2,w2) (2,w3)
+DELETE FROM t d USING F WHER | (SELECT DISTINCT ON (a)  | d.*, f.n => 5d3a939bb2d59f34ecceb91e5bd131da  (1,1,1,1,1) (2,2,2,2,1) (3,0,3,3,1) (4,1,4,4,1) (5,2,0,5,1) (6,0,1,6,1)
+DELETE FROM t d USING F WHER | (SELECT DISTINCT ON (a)  | d.*, f.n => 5d3a939bb2d59f34ecceb91e5bd131da  (1,1,1,1,1) (2,2,2,2,1) (3,0,3,3,1) (4,1,4,4,1) (5,2,0,5,1) (6,0,1,6,1)
+DELETE FROM t d USING F WHER | (SELECT DISTINCT ON (a)  | d.id, f => 11bfa65b958e6de377260db84159d0c2  (1,"(1,1,w1,1)") (2,"(2,2,w2,1)") (3,"(0,3,w3,1)") (4,"(1,1,w1,1)") (5,"(2,2,w2,1)") (6,"
+DELETE FROM t d USING F WHER | (SELECT DISTINCT ON (a)  | d.id, f => 11bfa65b958e6de377260db84159d0c2  (1,"(1,1,w1,1)") (2,"(2,2,w2,1)") (3,"(0,3,w3,1)") (4,"(1,1,w1,1)") (5,"(2,2,w2,1)") (6,"
+DELETE FROM t d USING F WHER | (SELECT DISTINCT ON (a)  | d.id, f.* => e3485773d000e49eb2b3f3cf9f6fe6fc  (1,1,1,w1,1) (2,2,2,w2,1) (3,0,3,w3,1) (4,1,1,w1,1) (5,2,2,w2,1) (6,0,3,w3,1)
+DELETE FROM t d USING F WHER | (SELECT DISTINCT ON (a)  | d.id, f.* => e3485773d000e49eb2b3f3cf9f6fe6fc  (1,1,1,w1,1) (2,2,2,w2,1) (3,0,3,w3,1) (4,1,1,w1,1) (5,2,2,w2,1) (6,0,3,w3,1)
+DELETE FROM t d USING F WHER | (SELECT DISTINCT ON (a)  | d.id, f.s => a2d1ebb5a6ce68bb9b5a82660bea10a6  (1,1) (2,2) (3,3) (4,1) (5,2) (6,3)
+DELETE FROM t d USING F WHER | (SELECT DISTINCT ON (a)  | d.id, f.s => a2d1ebb5a6ce68bb9b5a82660bea10a6  (1,1) (2,2) (3,3) (4,1) (5,2) (6,3)
+DELETE FROM t d USING F WHER | (SELECT DISTINCT ON (a)  | f.s + d.v, upper(f.c) => f7d8ecedaa391491262f9fdb10e88516  (2,W1) (4,W2) (6,W3) (5,W1) (7,W2) (9,W3)
+DELETE FROM t d USING F WHER | (SELECT DISTINCT ON (a)  | f.s + d.v, upper(f.c) => f7d8ecedaa391491262f9fdb10e88516  (2,W1) (4,W2) (6,W3) (5,W1) (7,W2) (9,W3)
+DELETE FROM t d USING F WHER | (SELECT a, s, c, n FROM  | (SELECT f.s + 1), old.id, new.id => 2fd1453d46467997afbcceec58c953b7  (16,2,) (19,3,) (16,5,) (19,6,)
+DELETE FROM t d USING F WHER | (SELECT a, s, c, n FROM  | (SELECT f.s + 1), old.id, new.id => 2fd1453d46467997afbcceec58c953b7  (16,2,) (19,3,) (16,5,) (19,6,)
+DELETE FROM t d USING F WHER | (SELECT a, s, c, n FROM  | count_of(f.n), CASE WHEN f.s > 1 THEN f.c END => 4668e4b9f00a93b29e1e795be7e38c28  (6,w8) (6,w9) (6,w8) (6,w9)
+DELETE FROM t d USING F WHER | (SELECT a, s, c, n FROM  | count_of(f.n), CASE WHEN f.s > 1 THEN f.c END => 4668e4b9f00a93b29e1e795be7e38c28  (6,w8) (6,w9) (6,w8) (6,w9)
+DELETE FROM t d USING F WHER | (SELECT a, s, c, n FROM  | d.*, f.n => 78df560629a03d63b246912069f290d1  (2,2,2,2,3) (3,0,3,3,3) (5,2,0,5,3) (6,0,1,6,3)
+DELETE FROM t d USING F WHER | (SELECT a, s, c, n FROM  | d.*, f.n => 78df560629a03d63b246912069f290d1  (2,2,2,2,3) (3,0,3,3,3) (5,2,0,5,3) (6,0,1,6,3)
+DELETE FROM t d USING F WHER | (SELECT a, s, c, n FROM  | d.id, f => 0f750833c18ac38c8c173d8f190352d9  (2,"(2,15,w8,3)") (3,"(0,18,w9,3)") (5,"(2,15,w8,3)") (6,"(0,18,w9,3)")
+DELETE FROM t d USING F WHER | (SELECT a, s, c, n FROM  | d.id, f => 0f750833c18ac38c8c173d8f190352d9  (2,"(2,15,w8,3)") (3,"(0,18,w9,3)") (5,"(2,15,w8,3)") (6,"(0,18,w9,3)")
+DELETE FROM t d USING F WHER | (SELECT a, s, c, n FROM  | d.id, f.* => 72322b651bc635dcc896c9d23b21061a  (2,2,15,w8,3) (3,0,18,w9,3) (5,2,15,w8,3) (6,0,18,w9,3)
+DELETE FROM t d USING F WHER | (SELECT a, s, c, n FROM  | d.id, f.* => 72322b651bc635dcc896c9d23b21061a  (2,2,15,w8,3) (3,0,18,w9,3) (5,2,15,w8,3) (6,0,18,w9,3)
+DELETE FROM t d USING F WHER | (SELECT a, s, c, n FROM  | d.id, f.s => fbf4e19d64174fc18d5d159e84c9913d  (2,15) (3,18) (5,15) (6,18)
+DELETE FROM t d USING F WHER | (SELECT a, s, c, n FROM  | d.id, f.s => fbf4e19d64174fc18d5d159e84c9913d  (2,15) (3,18) (5,15) (6,18)
+DELETE FROM t d USING F WHER | (SELECT a, s, c, n FROM  | f.s + d.v, upper(f.c) => be986ed506c54faeaa29949549bb4246  (17,W8) (21,W9) (20,W8) (24,W9)
+DELETE FROM t d USING F WHER | (SELECT a, s, c, n FROM  | f.s + d.v, upper(f.c) => be986ed506c54faeaa29949549bb4246  (17,W8) (21,W9) (20,W8) (24,W9)
+DELETE FROM t d USING F WHER | (SELECT a, sum(v) AS s,  | (SELECT f.s + 1), old.id, new.id => 935a414a48e462ad255d46edc00f4751  (13,1,) (16,2,) (19,3,) (13,4,) (16,5,) (19,6,)
+DELETE FROM t d USING F WHER | (SELECT a, sum(v) AS s,  | (SELECT f.s + 1), old.id, new.id => 935a414a48e462ad255d46edc00f4751  (13,1,) (16,2,) (19,3,) (13,4,) (16,5,) (19,6,)
+DELETE FROM t d USING F WHER | (SELECT a, sum(v) AS s,  | count_of(f.n), CASE WHEN f.s > 1 THEN f.c END => 5f550677bb9bc06815291383d5704fba  (6,w7) (6,w8) (6,w9) (6,w7) (6,w8) (6,w9)
+DELETE FROM t d USING F WHER | (SELECT a, sum(v) AS s,  | count_of(f.n), CASE WHEN f.s > 1 THEN f.c END => 5f550677bb9bc06815291383d5704fba  (6,w7) (6,w8) (6,w9) (6,w7) (6,w8) (6,w9)
+DELETE FROM t d USING F WHER | (SELECT a, sum(v) AS s,  | d.*, f.n => 64a66f2859526e2f566ce7ffd0f37c46  (1,1,1,1,3) (2,2,2,2,3) (3,0,3,3,3) (4,1,4,4,3) (5,2,0,5,3) (6,0,1,6,3)
+DELETE FROM t d USING F WHER | (SELECT a, sum(v) AS s,  | d.*, f.n => 64a66f2859526e2f566ce7ffd0f37c46  (1,1,1,1,3) (2,2,2,2,3) (3,0,3,3,3) (4,1,4,4,3) (5,2,0,5,3) (6,0,1,6,3)
+DELETE FROM t d USING F WHER | (SELECT a, sum(v) AS s,  | d.id, f => 81bdc3f0c1084688dcb346bd11e24a6e  (1,"(1,12,w7,3)") (2,"(2,15,w8,3)") (3,"(0,18,w9,3)") (4,"(1,12,w7,3)") (5,"(2,15,w8,3)")
+DELETE FROM t d USING F WHER | (SELECT a, sum(v) AS s,  | d.id, f => 81bdc3f0c1084688dcb346bd11e24a6e  (1,"(1,12,w7,3)") (2,"(2,15,w8,3)") (3,"(0,18,w9,3)") (4,"(1,12,w7,3)") (5,"(2,15,w8,3)")
+DELETE FROM t d USING F WHER | (SELECT a, sum(v) AS s,  | d.id, f.* => f46dded526d415eb234e4c6fe5a39e6a  (1,1,12,w7,3) (2,2,15,w8,3) (3,0,18,w9,3) (4,1,12,w7,3) (5,2,15,w8,3) (6,0,18,w9,3)
+DELETE FROM t d USING F WHER | (SELECT a, sum(v) AS s,  | d.id, f.* => f46dded526d415eb234e4c6fe5a39e6a  (1,1,12,w7,3) (2,2,15,w8,3) (3,0,18,w9,3) (4,1,12,w7,3) (5,2,15,w8,3) (6,0,18,w9,3)
+DELETE FROM t d USING F WHER | (SELECT a, sum(v) AS s,  | d.id, f.s => 4fc282e28fe7144a83327afa2175762e  (1,12) (2,15) (3,18) (4,12) (5,15) (6,18)
+DELETE FROM t d USING F WHER | (SELECT a, sum(v) AS s,  | d.id, f.s => 4fc282e28fe7144a83327afa2175762e  (1,12) (2,15) (3,18) (4,12) (5,15) (6,18)
+DELETE FROM t d USING F WHER | (SELECT a, sum(v) AS s,  | f.s + d.v, upper(f.c) => ec6273ec545a98dc08f80e1e1bbfd35d  (13,W7) (17,W8) (21,W9) (16,W7) (20,W8) (24,W9)
+DELETE FROM t d USING F WHER | (SELECT a, sum(v) AS s,  | f.s + d.v, upper(f.c) => ec6273ec545a98dc08f80e1e1bbfd35d  (13,W7) (17,W8) (21,W9) (16,W7) (20,W8) (24,W9)
+DELETE FROM t d USING F WHER | (g f0 JOIN (SELECT a AS  | (SELECT f.s + 1), old.id, new.id => 935a414a48e462ad255d46edc00f4751  (13,1,) (16,2,) (19,3,) (13,4,) (16,5,) (19,6,)
+DELETE FROM t d USING F WHER | (g f0 JOIN (SELECT a AS  | (SELECT f.s + 1), old.id, new.id => 935a414a48e462ad255d46edc00f4751  (13,1,) (16,2,) (19,3,) (13,4,) (16,5,) (19,6,)
+DELETE FROM t d USING F WHER | (g f0 JOIN (SELECT a AS  | count_of(f.n), CASE WHEN f.s > 1 THEN f.c END => 5f550677bb9bc06815291383d5704fba  (6,w7) (6,w8) (6,w9) (6,w7) (6,w8) (6,w9)
+DELETE FROM t d USING F WHER | (g f0 JOIN (SELECT a AS  | count_of(f.n), CASE WHEN f.s > 1 THEN f.c END => 5f550677bb9bc06815291383d5704fba  (6,w7) (6,w8) (6,w9) (6,w7) (6,w8) (6,w9)
+DELETE FROM t d USING F WHER | (g f0 JOIN (SELECT a AS  | d.*, f.n => 64a66f2859526e2f566ce7ffd0f37c46  (1,1,1,1,3) (2,2,2,2,3) (3,0,3,3,3) (4,1,4,4,3) (5,2,0,5,3) (6,0,1,6,3)
+DELETE FROM t d USING F WHER | (g f0 JOIN (SELECT a AS  | d.*, f.n => 64a66f2859526e2f566ce7ffd0f37c46  (1,1,1,1,3) (2,2,2,2,3) (3,0,3,3,3) (4,1,4,4,3) (5,2,0,5,3) (6,0,1,6,3)
+DELETE FROM t d USING F WHER | (g f0 JOIN (SELECT a AS  | d.id, f => 21b6915331b1a8653af69363f2fbace7  (1,"(1,12,w7,3,1,101)") (2,"(2,15,w8,3,2,102)") (3,"(0,18,w9,3,0,103)") (4,"(1,12,w7,3,1,
+DELETE FROM t d USING F WHER | (g f0 JOIN (SELECT a AS  | d.id, f => 21b6915331b1a8653af69363f2fbace7  (1,"(1,12,w7,3,1,101)") (2,"(2,15,w8,3,2,102)") (3,"(0,18,w9,3,0,103)") (4,"(1,12,w7,3,1,
+DELETE FROM t d USING F WHER | (g f0 JOIN (SELECT a AS  | d.id, f.* => f29b0f24a9f7de56ff870eeab69e1dc0  (1,1,12,w7,3,1,101) (2,2,15,w8,3,2,102) (3,0,18,w9,3,0,103) (4,1,12,w7,3,1,101) (5,2,15,w
+DELETE FROM t d USING F WHER | (g f0 JOIN (SELECT a AS  | d.id, f.* => f29b0f24a9f7de56ff870eeab69e1dc0  (1,1,12,w7,3,1,101) (2,2,15,w8,3,2,102) (3,0,18,w9,3,0,103) (4,1,12,w7,3,1,101) (5,2,15,w
+DELETE FROM t d USING F WHER | (g f0 JOIN (SELECT a AS  | d.id, f.s => 4fc282e28fe7144a83327afa2175762e  (1,12) (2,15) (3,18) (4,12) (5,15) (6,18)
+DELETE FROM t d USING F WHER | (g f0 JOIN (SELECT a AS  | d.id, f.s => 4fc282e28fe7144a83327afa2175762e  (1,12) (2,15) (3,18) (4,12) (5,15) (6,18)
+DELETE FROM t d USING F WHER | (g f0 JOIN (SELECT a AS  | f.s + d.v, upper(f.c) => ec6273ec545a98dc08f80e1e1bbfd35d  (13,W7) (17,W8) (21,W9) (16,W7) (20,W8) (24,W9)
+DELETE FROM t d USING F WHER | (g f0 JOIN (SELECT a AS  | f.s + d.v, upper(f.c) => ec6273ec545a98dc08f80e1e1bbfd35d  (13,W7) (17,W8) (21,W9) (16,W7) (20,W8) (24,W9)
+DELETE FROM t d USING F WHER | c f | (SELECT f.s + 1), old.id, new.id => 935a414a48e462ad255d46edc00f4751  (13,1,) (16,2,) (19,3,) (13,4,) (16,5,) (19,6,)
+DELETE FROM t d USING F WHER | c f | (SELECT f.s + 1), old.id, new.id => 935a414a48e462ad255d46edc00f4751  (13,1,) (16,2,) (19,3,) (13,4,) (16,5,) (19,6,)
+DELETE FROM t d USING F WHER | c f | count_of(f.n), CASE WHEN f.s > 1 THEN f.c END => 5f550677bb9bc06815291383d5704fba  (6,w7) (6,w8) (6,w9) (6,w7) (6,w8) (6,w9)
+DELETE FROM t d USING F WHER | c f | count_of(f.n), CASE WHEN f.s > 1 THEN f.c END => 5f550677bb9bc06815291383d5704fba  (6,w7) (6,w8) (6,w9) (6,w7) (6,w8) (6,w9)
+DELETE FROM t d USING F WHER | c f | d.*, f.n => 64a66f2859526e2f566ce7ffd0f37c46  (1,1,1,1,3) (2,2,2,2,3) (3,0,3,3,3) (4,1,4,4,3) (5,2,0,5,3) (6,0,1,6,3)
+DELETE FROM t d USING F WHER | c f | d.*, f.n => 64a66f2859526e2f566ce7ffd0f37c46  (1,1,1,1,3) (2,2,2,2,3) (3,0,3,3,3) (4,1,4,4,3) (5,2,0,5,3) (6,0,1,6,3)
+DELETE FROM t d USING F WHER | c f | d.id, f => 81bdc3f0c1084688dcb346bd11e24a6e  (1,"(1,12,w7,3)") (2,"(2,15,w8,3)") (3,"(0,18,w9,3)") (4,"(1,12,w7,3)") (5,"(2,15,w8,3)")
+DELETE FROM t d USING F WHER | c f | d.id, f => 81bdc3f0c1084688dcb346bd11e24a6e  (1,"(1,12,w7,3)") (2,"(2,15,w8,3)") (3,"(0,18,w9,3)") (4,"(1,12,w7,3)") (5,"(2,15,w8,3)")
+DELETE FROM t d USING F WHER | c f | d.id, f.* => f46dded526d415eb234e4c6fe5a39e6a  (1,1,12,w7,3) (2,2,15,w8,3) (3,0,18,w9,3) (4,1,12,w7,3) (5,2,15,w8,3) (6,0,18,w9,3)
+DELETE FROM t d USING F WHER | c f | d.id, f.* => f46dded526d415eb234e4c6fe5a39e6a  (1,1,12,w7,3) (2,2,15,w8,3) (3,0,18,w9,3) (4,1,12,w7,3) (5,2,15,w8,3) (6,0,18,w9,3)
+DELETE FROM t d USING F WHER | c f | d.id, f.s => 4fc282e28fe7144a83327afa2175762e  (1,12) (2,15) (3,18) (4,12) (5,15) (6,18)
+DELETE FROM t d USING F WHER | c f | d.id, f.s => 4fc282e28fe7144a83327afa2175762e  (1,12) (2,15) (3,18) (4,12) (5,15) (6,18)
+DELETE FROM t d USING F WHER | c f | f.s + d.v, upper(f.c) => ec6273ec545a98dc08f80e1e1bbfd35d  (13,W7) (17,W8) (21,W9) (16,W7) (20,W8) (24,W9)
+DELETE FROM t d USING F WHER | c f | f.s + d.v, upper(f.c) => ec6273ec545a98dc08f80e1e1bbfd35d  (13,W7) (17,W8) (21,W9) (16,W7) (20,W8) (24,W9)
+DELETE FROM t d USING F WHER | g f | (SELECT f.s + 1), old.id, new.id => 935a414a48e462ad255d46edc00f4751  (13,1,) (16,2,) (19,3,) (13,4,) (16,5,) (19,6,)
+DELETE FROM t d USING F WHER | g f | (SELECT f.s + 1), old.id, new.id => 935a414a48e462ad255d46edc00f4751  (13,1,) (16,2,) (19,3,) (13,4,) (16,5,) (19,6,)
+DELETE FROM t d USING F WHER | g f | count_of(f.n), CASE WHEN f.s > 1 THEN f.c END => 5f550677bb9bc06815291383d5704fba  (6,w7) (6,w8) (6,w9) (6,w7) (6,w8) (6,w9)
+DELETE FROM t d USING F WHER | g f | count_of(f.n), CASE WHEN f.s > 1 THEN f.c END => 5f550677bb9bc06815291383d5704fba  (6,w7) (6,w8) (6,w9) (6,w7) (6,w8) (6,w9)
+DELETE FROM t d USING F WHER | g f | d.*, f.n => 64a66f2859526e2f566ce7ffd0f37c46  (1,1,1,1,3) (2,2,2,2,3) (3,0,3,3,3) (4,1,4,4,3) (5,2,0,5,3) (6,0,1,6,3)
+DELETE FROM t d USING F WHER | g f | d.*, f.n => 64a66f2859526e2f566ce7ffd0f37c46  (1,1,1,1,3) (2,2,2,2,3) (3,0,3,3,3) (4,1,4,4,3) (5,2,0,5,3) (6,0,1,6,3)
+DELETE FROM t d USING F WHER | g f | d.id, f => 81bdc3f0c1084688dcb346bd11e24a6e  (1,"(1,12,w7,3)") (2,"(2,15,w8,3)") (3,"(0,18,w9,3)") (4,"(1,12,w7,3)") (5,"(2,15,w8,3)")
+DELETE FROM t d USING F WHER | g f | d.id, f => 81bdc3f0c1084688dcb346bd11e24a6e  (1,"(1,12,w7,3)") (2,"(2,15,w8,3)") (3,"(0,18,w9,3)") (4,"(1,12,w7,3)") (5,"(2,15,w8,3)")
+DELETE FROM t d USING F WHER | g f | d.id, f.* => f46dded526d415eb234e4c6fe5a39e6a  (1,1,12,w7,3) (2,2,15,w8,3) (3,0,18,w9,3) (4,1,12,w7,3) (5,2,15,w8,3) (6,0,18,w9,3)
+DELETE FROM t d USING F WHER | g f | d.id, f.* => f46dded526d415eb234e4c6fe5a39e6a  (1,1,12,w7,3) (2,2,15,w8,3) (3,0,18,w9,3) (4,1,12,w7,3) (5,2,15,w8,3) (6,0,18,w9,3)
+DELETE FROM t d USING F WHER | g f | d.id, f.s => 4fc282e28fe7144a83327afa2175762e  (1,12) (2,15) (3,18) (4,12) (5,15) (6,18)
+DELETE FROM t d USING F WHER | g f | d.id, f.s => 4fc282e28fe7144a83327afa2175762e  (1,12) (2,15) (3,18) (4,12) (5,15) (6,18)
+DELETE FROM t d USING F WHER | g f | f.s + d.v, upper(f.c) => ec6273ec545a98dc08f80e1e1bbfd35d  (13,W7) (17,W8) (21,W9) (16,W7) (20,W8) (24,W9)
+DELETE FROM t d USING F WHER | g f | f.s + d.v, upper(f.c) => ec6273ec545a98dc08f80e1e1bbfd35d  (13,W7) (17,W8) (21,W9) (16,W7) (20,W8) (24,W9)
+MERGE INTO t d USING F ON d. | (SELECT * FROM (SELECT a | (SELECT f.s + 1), old.id, new.id => fca6a129fa164fac3fcb9f045f125c79  (5,1,) (6,2,) (7,3,)
+MERGE INTO t d USING F ON d. | (SELECT * FROM (SELECT a | count_of(f.n), CASE WHEN f.s > 1 THEN f.c END => 95670107e3abc12a1241235f40721923  (4,w4) (4,w5) (4,w6)
+MERGE INTO t d USING F ON d. | (SELECT * FROM (SELECT a | d.*, f.n => cef94c41dcfdeb82b4ea111d9f976efb  (1,1,1,1,2) (2,2,2,2,2) (3,0,3,3,2)
+MERGE INTO t d USING F ON d. | (SELECT * FROM (SELECT a | d.id, f => 0e666ae530c447eb64cc3000df22a733  (1,"(1,4,w4,2)") (2,"(2,5,w5,2)") (3,"(0,6,w6,2)")
+MERGE INTO t d USING F ON d. | (SELECT * FROM (SELECT a | d.id, f.* => f09d52c0d229fbb0d98161284ced91d6  (1,1,4,w4,2) (2,2,5,w5,2) (3,0,6,w6,2)
+MERGE INTO t d USING F ON d. | (SELECT * FROM (SELECT a | d.id, f.s => 2b0eb337ab17d491809f8ce2fedd95b2  (1,4) (2,5) (3,6)
+MERGE INTO t d USING F ON d. | (SELECT * FROM (SELECT a | f.s + d.v, upper(f.c) => 0bea931164e8f1062a67c5858eef22f5  (5,W4) (7,W5) (9,W6)
+MERGE INTO t d USING F ON d. | (SELECT 1 AS a, 5 AS s,  | (SELECT f.s + 1), old.id, new.id => 2600ae392bf7124c763f2f353fe9ef95  (6,1,) (3,2,)
+MERGE INTO t d USING F ON d. | (SELECT 1 AS a, 5 AS s,  | count_of(f.n), CASE WHEN f.s > 1 THEN f.c END => f1bcda5f454a1394d357c6c06785554f  (4,k) (0,w2)
+MERGE INTO t d USING F ON d. | (SELECT 1 AS a, 5 AS s,  | d.*, f.n => eeabdd5080a9895dd82e71890a1bab86  (1,1,1,1,2) (2,2,2,2,0)
+MERGE INTO t d USING F ON d. | (SELECT 1 AS a, 5 AS s,  | d.id, f => e0eea5cc239a99ac8fad5c4192b9982f  (1,"(1,5,k,2)") (2,"(2,2,w2,0)")
+MERGE INTO t d USING F ON d. | (SELECT 1 AS a, 5 AS s,  | d.id, f.* => 86fa45cf9f68514c5c1904cd46f6c4a7  (1,1,5,k,2) (2,2,2,w2,0)
+MERGE INTO t d USING F ON d. | (SELECT 1 AS a, 5 AS s,  | d.id, f.s => 7596709ee37e32b7df51b61d49b1c81d  (1,5) (2,2)
+MERGE INTO t d USING F ON d. | (SELECT 1 AS a, 5 AS s,  | f.s + d.v, upper(f.c) => 2519bcd9cd4eddcb45866fd4941d9894  (6,K) (4,W2)
+MERGE INTO t d USING F ON d. | (SELECT DISTINCT ON (a)  | (SELECT f.s + 1), old.id, new.id => 7cbbd7834753a4421cb3b0048853d0f7  (2,1,) (3,2,) (4,3,)
+MERGE INTO t d USING F ON d. | (SELECT DISTINCT ON (a)  | count_of(f.n), CASE WHEN f.s > 1 THEN f.c END => edc06696b05417c883cf9d526dd0dd04  (2,) (2,w2) (2,w3)
+MERGE INTO t d USING F ON d. | (SELECT DISTINCT ON (a)  | d.*, f.n => 4a8e31022997658b985491e71debf0b0  (1,1,1,1,1) (2,2,2,2,1) (3,0,3,3,1)
+MERGE INTO t d USING F ON d. | (SELECT DISTINCT ON (a)  | d.id, f => c3a0b6a19b2d4ced974412852dc8dddf  (1,"(1,1,w1,1)") (2,"(2,2,w2,1)") (3,"(0,3,w3,1)")
+MERGE INTO t d USING F ON d. | (SELECT DISTINCT ON (a)  | d.id, f.* => 67f3489c6a74233629479fd0b43635c5  (1,1,1,w1,1) (2,2,2,w2,1) (3,0,3,w3,1)
+MERGE INTO t d USING F ON d. | (SELECT DISTINCT ON (a)  | d.id, f.s => 16546a3c7b48fb374c0e89308b441295  (1,1) (2,2) (3,3)
+MERGE INTO t d USING F ON d. | (SELECT DISTINCT ON (a)  | f.s + d.v, upper(f.c) => e2018e11c0494e3233eaa779bb5991ed  (2,W1) (4,W2) (6,W3)
+MERGE INTO t d USING F ON d. | (SELECT a, s, c, n FROM  | (SELECT f.s + 1), old.id, new.id => 91673b7f92d77554fe46872bfa63d6f9  (16,2,) (19,3,)
+MERGE INTO t d USING F ON d. | (SELECT a, s, c, n FROM  | count_of(f.n), CASE WHEN f.s > 1 THEN f.c END => 8247b56bbc68308fba721accf8ad00b2  (6,w8) (6,w9)
+MERGE INTO t d USING F ON d. | (SELECT a, s, c, n FROM  | d.*, f.n => 8e8626c9b99eb2e603eeebdb1608b726  (2,2,2,2,3) (3,0,3,3,3)
+MERGE INTO t d USING F ON d. | (SELECT a, s, c, n FROM  | d.id, f => 28c6d5a8e0847c6a9748ab58e68f4ea5  (2,"(2,15,w8,3)") (3,"(0,18,w9,3)")
+MERGE INTO t d USING F ON d. | (SELECT a, s, c, n FROM  | d.id, f.* => fecb0310bca23196e94718643645ba2b  (2,2,15,w8,3) (3,0,18,w9,3)
+MERGE INTO t d USING F ON d. | (SELECT a, s, c, n FROM  | d.id, f.s => 16dff2ba1a25967be482dd136b29eafa  (2,15) (3,18)
+MERGE INTO t d USING F ON d. | (SELECT a, s, c, n FROM  | f.s + d.v, upper(f.c) => 6b2bcc691951f81e8a0c446939a8d104  (17,W8) (21,W9)
+MERGE INTO t d USING F ON d. | (SELECT a, sum(v) AS s,  | (SELECT f.s + 1), old.id, new.id => 95859e2661facd1f149761a5607a94ba  (13,1,) (16,2,) (19,3,)
+MERGE INTO t d USING F ON d. | (SELECT a, sum(v) AS s,  | count_of(f.n), CASE WHEN f.s > 1 THEN f.c END => 7583cd6fa62d07120ca10a898d6b8a09  (6,w7) (6,w8) (6,w9)
+MERGE INTO t d USING F ON d. | (SELECT a, sum(v) AS s,  | d.*, f.n => 625ad95b4e8c04207380f5841f870a72  (1,1,1,1,3) (2,2,2,2,3) (3,0,3,3,3)
+MERGE INTO t d USING F ON d. | (SELECT a, sum(v) AS s,  | d.id, f => d92301e086300f9bdc528bad2c03383e  (1,"(1,12,w7,3)") (2,"(2,15,w8,3)") (3,"(0,18,w9,3)")
+MERGE INTO t d USING F ON d. | (SELECT a, sum(v) AS s,  | d.id, f.* => e20ff07739f25c9786bf81963b9901a3  (1,1,12,w7,3) (2,2,15,w8,3) (3,0,18,w9,3)
+MERGE INTO t d USING F ON d. | (SELECT a, sum(v) AS s,  | d.id, f.s => 23b1ff063a9dbefe0b0d7d234c64809a  (1,12) (2,15) (3,18)
+MERGE INTO t d USING F ON d. | (SELECT a, sum(v) AS s,  | f.s + d.v, upper(f.c) => 1f487b48cccf52131a330afcfa0b4fde  (13,W7) (17,W8) (21,W9)
+MERGE INTO t d USING F ON d. | (g f0 JOIN (SELECT a AS  | (SELECT f.s + 1), old.id, new.id => 95859e2661facd1f149761a5607a94ba  (13,1,) (16,2,) (19,3,)
+MERGE INTO t d USING F ON d. | (g f0 JOIN (SELECT a AS  | count_of(f.n), CASE WHEN f.s > 1 THEN f.c END => 7583cd6fa62d07120ca10a898d6b8a09  (6,w7) (6,w8) (6,w9)
+MERGE INTO t d USING F ON d. | (g f0 JOIN (SELECT a AS  | d.*, f.n => 625ad95b4e8c04207380f5841f870a72  (1,1,1,1,3) (2,2,2,2,3) (3,0,3,3,3)
+MERGE INTO t d USING F ON d. | (g f0 JOIN (SELECT a AS  | d.id, f => 2a7ad8f02b8ea88b5d5fd61d2ec9c24b  (1,"(1,12,w7,3,1,101)") (2,"(2,15,w8,3,2,102)") (3,"(0,18,w9,3,0,103)")
+MERGE INTO t d USING F ON d. | (g f0 JOIN (SELECT a AS  | d.id, f.* => 9117aaa360dca5170de5747824a85461  (1,1,12,w7,3,1,101) (2,2,15,w8,3,2,102) (3,0,18,w9,3,0,103)
+MERGE INTO t d USING F ON d. | (g f0 JOIN (SELECT a AS  | d.id, f.s => 23b1ff063a9dbefe0b0d7d234c64809a  (1,12) (2,15) (3,18)
+MERGE INTO t d USING F ON d. | (g f0 JOIN (SELECT a AS  | f.s + d.v, upper(f.c) => 1f487b48cccf52131a330afcfa0b4fde  (13,W7) (17,W8) (21,W9)
+MERGE INTO t d USING F ON d. | c f | (SELECT f.s + 1), old.id, new.id => 95859e2661facd1f149761a5607a94ba  (13,1,) (16,2,) (19,3,)
+MERGE INTO t d USING F ON d. | c f | count_of(f.n), CASE WHEN f.s > 1 THEN f.c END => 7583cd6fa62d07120ca10a898d6b8a09  (6,w7) (6,w8) (6,w9)
+MERGE INTO t d USING F ON d. | c f | d.*, f.n => 625ad95b4e8c04207380f5841f870a72  (1,1,1,1,3) (2,2,2,2,3) (3,0,3,3,3)
+MERGE INTO t d USING F ON d. | c f | d.id, f => d92301e086300f9bdc528bad2c03383e  (1,"(1,12,w7,3)") (2,"(2,15,w8,3)") (3,"(0,18,w9,3)")
+MERGE INTO t d USING F ON d. | c f | d.id, f.* => e20ff07739f25c9786bf81963b9901a3  (1,1,12,w7,3) (2,2,15,w8,3) (3,0,18,w9,3)
+MERGE INTO t d USING F ON d. | c f | d.id, f.s => 23b1ff063a9dbefe0b0d7d234c64809a  (1,12) (2,15) (3,18)
+MERGE INTO t d USING F ON d. | c f | f.s + d.v, upper(f.c) => 1f487b48cccf52131a330afcfa0b4fde  (13,W7) (17,W8) (21,W9)
+MERGE INTO t d USING F ON d. | g f | (SELECT f.s + 1), old.id, new.id => 95859e2661facd1f149761a5607a94ba  (13,1,) (16,2,) (19,3,)
+MERGE INTO t d USING F ON d. | g f | count_of(f.n), CASE WHEN f.s > 1 THEN f.c END => 7583cd6fa62d07120ca10a898d6b8a09  (6,w7) (6,w8) (6,w9)
+MERGE INTO t d USING F ON d. | g f | d.*, f.n => 625ad95b4e8c04207380f5841f870a72  (1,1,1,1,3) (2,2,2,2,3) (3,0,3,3,3)
+MERGE INTO t d USING F ON d. | g f | d.id, f => d92301e086300f9bdc528bad2c03383e  (1,"(1,12,w7,3)") (2,"(2,15,w8,3)") (3,"(0,18,w9,3)")
+MERGE INTO t d USING F ON d. | g f | d.id, f.* => e20ff07739f25c9786bf81963b9901a3  (1,1,12,w7,3) (2,2,15,w8,3) (3,0,18,w9,3)
+MERGE INTO t d USING F ON d. | g f | d.id, f.s => 23b1ff063a9dbefe0b0d7d234c64809a  (1,12) (2,15) (3,18)
+MERGE INTO t d USING F ON d. | g f | f.s + d.v, upper(f.c) => 1f487b48cccf52131a330afcfa0b4fde  (13,W7) (17,W8) (21,W9)
+UPDATE t d SET b = 1 FROM F  | (SELECT * FROM (SELECT a | (SELECT f.s + 1), old.id, new.id => c20f6458aad27ac68ef8f3d68c31b4d1  (5,1,1) (6,2,2) (7,3,3) (5,4,4) (6,5,5) (7,6,6)
+UPDATE t d SET b = 1 FROM F  | (SELECT * FROM (SELECT a | count_of(f.n), CASE WHEN f.s > 1 THEN f.c END => 87b2823e919590ffc546814194b12b86  (4,w4) (4,w5) (4,w6) (4,w4) (4,w5) (4,w6)
+UPDATE t d SET b = 1 FROM F  | (SELECT * FROM (SELECT a | d.*, f.n => 21eb0539666c11ebd0497f6868267bdd  (1,1,1,1,2) (2,2,1,2,2) (3,0,1,3,2) (4,1,1,4,2) (5,2,1,5,2) (6,0,1,6,2)
+UPDATE t d SET b = 1 FROM F  | (SELECT * FROM (SELECT a | d.id, f => 6d0ff9f586dbab8d0670ed694ded48f9  (1,"(1,4,w4,2)") (2,"(2,5,w5,2)") (3,"(0,6,w6,2)") (4,"(1,4,w4,2)") (5,"(2,5,w5,2)") (6,"
+UPDATE t d SET b = 1 FROM F  | (SELECT * FROM (SELECT a | d.id, f.* => 554441037e7cde00f0bbca1e1ba486f5  (1,1,4,w4,2) (2,2,5,w5,2) (3,0,6,w6,2) (4,1,4,w4,2) (5,2,5,w5,2) (6,0,6,w6,2)
+UPDATE t d SET b = 1 FROM F  | (SELECT * FROM (SELECT a | d.id, f.s => faa2b1eea1c51fff3647865cda21b44c  (1,4) (2,5) (3,6) (4,4) (5,5) (6,6)
+UPDATE t d SET b = 1 FROM F  | (SELECT * FROM (SELECT a | f.s + d.v, upper(f.c) => 3d5dc8d74715fa4449fbd537e8ef531a  (5,W4) (7,W5) (9,W6) (8,W4) (10,W5) (12,W6)
+UPDATE t d SET b = 1 FROM F  | (SELECT 1 AS a, 5 AS s,  | (SELECT f.s + 1), old.id, new.id => 2ebc3938bc272542eae936e855f90fe2  (6,1,1) (3,2,2) (6,4,4) (3,5,5)
+UPDATE t d SET b = 1 FROM F  | (SELECT 1 AS a, 5 AS s,  | count_of(f.n), CASE WHEN f.s > 1 THEN f.c END => e4f64df8cbb13a97b81664522b318a31  (4,k) (0,w2) (4,k) (0,w2)
+UPDATE t d SET b = 1 FROM F  | (SELECT 1 AS a, 5 AS s,  | d.*, f.n => 24f2c5cb46d31b2015d43b97ed549606  (1,1,1,1,2) (2,2,1,2,0) (4,1,1,4,2) (5,2,1,5,0)
+UPDATE t d SET b = 1 FROM F  | (SELECT 1 AS a, 5 AS s,  | d.id, f => 98d2320b96791c927566e06fd72fbec6  (1,"(1,5,k,2)") (2,"(2,2,w2,0)") (4,"(1,5,k,2)") (5,"(2,2,w2,0)")
+UPDATE t d SET b = 1 FROM F  | (SELECT 1 AS a, 5 AS s,  | d.id, f.* => 31f904b45e3c2404706f1ff12f71c95a  (1,1,5,k,2) (2,2,2,w2,0) (4,1,5,k,2) (5,2,2,w2,0)
+UPDATE t d SET b = 1 FROM F  | (SELECT 1 AS a, 5 AS s,  | d.id, f.s => 82647603d6bba829cbe04fc9edff9889  (1,5) (2,2) (4,5) (5,2)
+UPDATE t d SET b = 1 FROM F  | (SELECT 1 AS a, 5 AS s,  | f.s + d.v, upper(f.c) => 693d5dcf5453c97f49ac4bde15e95bec  (6,K) (4,W2) (9,K) (7,W2)
+UPDATE t d SET b = 1 FROM F  | (SELECT DISTINCT ON (a)  | (SELECT f.s + 1), old.id, new.id => f6f785f832af4f3d4173080063031ac0  (2,1,1) (3,2,2) (4,3,3) (2,4,4) (3,5,5) (4,6,6)
+UPDATE t d SET b = 1 FROM F  | (SELECT DISTINCT ON (a)  | count_of(f.n), CASE WHEN f.s > 1 THEN f.c END => 80223399fc34fdaccfc7ea109c5f0098  (2,) (2,w2) (2,w3) (2,) (2,w2) (2,w3)
+UPDATE t d SET b = 1 FROM F  | (SELECT DISTINCT ON (a)  | d.*, f.n => ac8add61df9f744bda04f8cf6d86138d  (1,1,1,1,1) (2,2,1,2,1) (3,0,1,3,1) (4,1,1,4,1) (5,2,1,5,1) (6,0,1,6,1)
+UPDATE t d SET b = 1 FROM F  | (SELECT DISTINCT ON (a)  | d.id, f => 11bfa65b958e6de377260db84159d0c2  (1,"(1,1,w1,1)") (2,"(2,2,w2,1)") (3,"(0,3,w3,1)") (4,"(1,1,w1,1)") (5,"(2,2,w2,1)") (6,"
+UPDATE t d SET b = 1 FROM F  | (SELECT DISTINCT ON (a)  | d.id, f.* => e3485773d000e49eb2b3f3cf9f6fe6fc  (1,1,1,w1,1) (2,2,2,w2,1) (3,0,3,w3,1) (4,1,1,w1,1) (5,2,2,w2,1) (6,0,3,w3,1)
+UPDATE t d SET b = 1 FROM F  | (SELECT DISTINCT ON (a)  | d.id, f.s => a2d1ebb5a6ce68bb9b5a82660bea10a6  (1,1) (2,2) (3,3) (4,1) (5,2) (6,3)
+UPDATE t d SET b = 1 FROM F  | (SELECT DISTINCT ON (a)  | f.s + d.v, upper(f.c) => f7d8ecedaa391491262f9fdb10e88516  (2,W1) (4,W2) (6,W3) (5,W1) (7,W2) (9,W3)
+UPDATE t d SET b = 1 FROM F  | (SELECT a, s, c, n FROM  | (SELECT f.s + 1), old.id, new.id => 91cf432e885ef84f574993d525a39206  (16,2,2) (19,3,3) (16,5,5) (19,6,6)
+UPDATE t d SET b = 1 FROM F  | (SELECT a, s, c, n FROM  | count_of(f.n), CASE WHEN f.s > 1 THEN f.c END => 4668e4b9f00a93b29e1e795be7e38c28  (6,w8) (6,w9) (6,w8) (6,w9)
+UPDATE t d SET b = 1 FROM F  | (SELECT a, s, c, n FROM  | d.*, f.n => 6e9b20889a7f2e69c298a33214eeea11  (2,2,1,2,3) (3,0,1,3,3) (5,2,1,5,3) (6,0,1,6,3)
+UPDATE t d SET b = 1 FROM F  | (SELECT a, s, c, n FROM  | d.id, f => 0f750833c18ac38c8c173d8f190352d9  (2,"(2,15,w8,3)") (3,"(0,18,w9,3)") (5,"(2,15,w8,3)") (6,"(0,18,w9,3)")
+UPDATE t d SET b = 1 FROM F  | (SELECT a, s, c, n FROM  | d.id, f.* => 72322b651bc635dcc896c9d23b21061a  (2,2,15,w8,3) (3,0,18,w9,3) (5,2,15,w8,3) (6,0,18,w9,3)
+UPDATE t d SET b = 1 FROM F  | (SELECT a, s, c, n FROM  | d.id, f.s => fbf4e19d64174fc18d5d159e84c9913d  (2,15) (3,18) (5,15) (6,18)
+UPDATE t d SET b = 1 FROM F  | (SELECT a, s, c, n FROM  | f.s + d.v, upper(f.c) => be986ed506c54faeaa29949549bb4246  (17,W8) (21,W9) (20,W8) (24,W9)
+UPDATE t d SET b = 1 FROM F  | (SELECT a, sum(v) AS s,  | (SELECT f.s + 1), old.id, new.id => 6a757dfc4b463d7a98783df8c88cf08b  (13,1,1) (16,2,2) (19,3,3) (13,4,4) (16,5,5) (19,6,6)
+UPDATE t d SET b = 1 FROM F  | (SELECT a, sum(v) AS s,  | count_of(f.n), CASE WHEN f.s > 1 THEN f.c END => 5f550677bb9bc06815291383d5704fba  (6,w7) (6,w8) (6,w9) (6,w7) (6,w8) (6,w9)
+UPDATE t d SET b = 1 FROM F  | (SELECT a, sum(v) AS s,  | d.*, f.n => f43031e68105b0bf3abcebf9b076eecf  (1,1,1,1,3) (2,2,1,2,3) (3,0,1,3,3) (4,1,1,4,3) (5,2,1,5,3) (6,0,1,6,3)
+UPDATE t d SET b = 1 FROM F  | (SELECT a, sum(v) AS s,  | d.id, f => 81bdc3f0c1084688dcb346bd11e24a6e  (1,"(1,12,w7,3)") (2,"(2,15,w8,3)") (3,"(0,18,w9,3)") (4,"(1,12,w7,3)") (5,"(2,15,w8,3)")
+UPDATE t d SET b = 1 FROM F  | (SELECT a, sum(v) AS s,  | d.id, f.* => f46dded526d415eb234e4c6fe5a39e6a  (1,1,12,w7,3) (2,2,15,w8,3) (3,0,18,w9,3) (4,1,12,w7,3) (5,2,15,w8,3) (6,0,18,w9,3)
+UPDATE t d SET b = 1 FROM F  | (SELECT a, sum(v) AS s,  | d.id, f.s => 4fc282e28fe7144a83327afa2175762e  (1,12) (2,15) (3,18) (4,12) (5,15) (6,18)
+UPDATE t d SET b = 1 FROM F  | (SELECT a, sum(v) AS s,  | f.s + d.v, upper(f.c) => ec6273ec545a98dc08f80e1e1bbfd35d  (13,W7) (17,W8) (21,W9) (16,W7) (20,W8) (24,W9)
+UPDATE t d SET b = 1 FROM F  | (g f0 JOIN (SELECT a AS  | (SELECT f.s + 1), old.id, new.id => 6a757dfc4b463d7a98783df8c88cf08b  (13,1,1) (16,2,2) (19,3,3) (13,4,4) (16,5,5) (19,6,6)
+UPDATE t d SET b = 1 FROM F  | (g f0 JOIN (SELECT a AS  | count_of(f.n), CASE WHEN f.s > 1 THEN f.c END => 5f550677bb9bc06815291383d5704fba  (6,w7) (6,w8) (6,w9) (6,w7) (6,w8) (6,w9)
+UPDATE t d SET b = 1 FROM F  | (g f0 JOIN (SELECT a AS  | d.*, f.n => f43031e68105b0bf3abcebf9b076eecf  (1,1,1,1,3) (2,2,1,2,3) (3,0,1,3,3) (4,1,1,4,3) (5,2,1,5,3) (6,0,1,6,3)
+UPDATE t d SET b = 1 FROM F  | (g f0 JOIN (SELECT a AS  | d.id, f => 21b6915331b1a8653af69363f2fbace7  (1,"(1,12,w7,3,1,101)") (2,"(2,15,w8,3,2,102)") (3,"(0,18,w9,3,0,103)") (4,"(1,12,w7,3,1,
+UPDATE t d SET b = 1 FROM F  | (g f0 JOIN (SELECT a AS  | d.id, f.* => f29b0f24a9f7de56ff870eeab69e1dc0  (1,1,12,w7,3,1,101) (2,2,15,w8,3,2,102) (3,0,18,w9,3,0,103) (4,1,12,w7,3,1,101) (5,2,15,w
+UPDATE t d SET b = 1 FROM F  | (g f0 JOIN (SELECT a AS  | d.id, f.s => 4fc282e28fe7144a83327afa2175762e  (1,12) (2,15) (3,18) (4,12) (5,15) (6,18)
+UPDATE t d SET b = 1 FROM F  | (g f0 JOIN (SELECT a AS  | f.s + d.v, upper(f.c) => ec6273ec545a98dc08f80e1e1bbfd35d  (13,W7) (17,W8) (21,W9) (16,W7) (20,W8) (24,W9)
+UPDATE t d SET b = 1 FROM F  | c f | (SELECT f.s + 1), old.id, new.id => 6a757dfc4b463d7a98783df8c88cf08b  (13,1,1) (16,2,2) (19,3,3) (13,4,4) (16,5,5) (19,6,6)
+UPDATE t d SET b = 1 FROM F  | c f | count_of(f.n), CASE WHEN f.s > 1 THEN f.c END => 5f550677bb9bc06815291383d5704fba  (6,w7) (6,w8) (6,w9) (6,w7) (6,w8) (6,w9)
+UPDATE t d SET b = 1 FROM F  | c f | d.*, f.n => f43031e68105b0bf3abcebf9b076eecf  (1,1,1,1,3) (2,2,1,2,3) (3,0,1,3,3) (4,1,1,4,3) (5,2,1,5,3) (6,0,1,6,3)
+UPDATE t d SET b = 1 FROM F  | c f | d.id, f => 81bdc3f0c1084688dcb346bd11e24a6e  (1,"(1,12,w7,3)") (2,"(2,15,w8,3)") (3,"(0,18,w9,3)") (4,"(1,12,w7,3)") (5,"(2,15,w8,3)")
+UPDATE t d SET b = 1 FROM F  | c f | d.id, f.* => f46dded526d415eb234e4c6fe5a39e6a  (1,1,12,w7,3) (2,2,15,w8,3) (3,0,18,w9,3) (4,1,12,w7,3) (5,2,15,w8,3) (6,0,18,w9,3)
+UPDATE t d SET b = 1 FROM F  | c f | d.id, f.s => 4fc282e28fe7144a83327afa2175762e  (1,12) (2,15) (3,18) (4,12) (5,15) (6,18)
+UPDATE t d SET b = 1 FROM F  | c f | f.s + d.v, upper(f.c) => ec6273ec545a98dc08f80e1e1bbfd35d  (13,W7) (17,W8) (21,W9) (16,W7) (20,W8) (24,W9)
+UPDATE t d SET b = 1 FROM F  | g f | (SELECT f.s + 1), old.id, new.id => 6a757dfc4b463d7a98783df8c88cf08b  (13,1,1) (16,2,2) (19,3,3) (13,4,4) (16,5,5) (19,6,6)
+UPDATE t d SET b = 1 FROM F  | g f | count_of(f.n), CASE WHEN f.s > 1 THEN f.c END => 5f550677bb9bc06815291383d5704fba  (6,w7) (6,w8) (6,w9) (6,w7) (6,w8) (6,w9)
+UPDATE t d SET b = 1 FROM F  | g f | d.*, f.n => f43031e68105b0bf3abcebf9b076eecf  (1,1,1,1,3) (2,2,1,2,3) (3,0,1,3,3) (4,1,1,4,3) (5,2,1,5,3) (6,0,1,6,3)
+UPDATE t d SET b = 1 FROM F  | g f | d.id, f => 81bdc3f0c1084688dcb346bd11e24a6e  (1,"(1,12,w7,3)") (2,"(2,15,w8,3)") (3,"(0,18,w9,3)") (4,"(1,12,w7,3)") (5,"(2,15,w8,3)")
+UPDATE t d SET b = 1 FROM F  | g f | d.id, f.* => f46dded526d415eb234e4c6fe5a39e6a  (1,1,12,w7,3) (2,2,15,w8,3) (3,0,18,w9,3) (4,1,12,w7,3) (5,2,15,w8,3) (6,0,18,w9,3)
+UPDATE t d SET b = 1 FROM F  | g f | d.id, f.s => 4fc282e28fe7144a83327afa2175762e  (1,12) (2,15) (3,18) (4,12) (5,15) (6,18)
+UPDATE t d SET b = 1 FROM F  | g f | f.s + d.v, upper(f.c) => ec6273ec545a98dc08f80e1e1bbfd35d  (13,W7) (17,W8) (21,W9) (16,W7) (20,W8) (24,W9)
+-- SELECT 280
+
+> SELECT fill()
+fill:void
+NULL
+-- SELECT 1
+
+> DELETE FROM t d USING w, LATERAL (SELECT w.a + 0 AS a, sum(q.v) AS s FROM w q WHERE q.a = w.a) f WHERE d.a = f.a AND w.id < 4 RETURNING d.id, f.s, w.c, f
+id:int4 | s:int8 | c:text | f:record
+1 | 12 | w1 | (1,12)
+2 | 15 | w2 | (2,15)
+3 | 18 | w3 | (0,18)
+4 | 12 | w1 | (1,12)
+5 | 15 | w2 | (2,15)
+6 | 18 | w3 | (0,18)
+-- DELETE 6
+
+> SELECT fill()
+fill:void
+NULL
+-- SELECT 1
+
+> DELETE FROM tv USING g f WHERE f.a = tv.a RETURNING tv.i, tv.x + f.s, f.c
+i:int4 | ?column?:int8 | c:text
+1 | 13 | w7
+2 | 17 | w8
+3 | 21 | w9
+4 | 16 | w7
+5 | 20 | w8
+6 | 24 | w9
+-- DELETE 6
+
+> SELECT fill()
+fill:void
+NULL
+-- SELECT 1
+
+> DELETE FROM tv USING g f WHERE f.a = tv.a AND i < 3 RETURNING *
+x:int4 | i:int4 | a:int4 | a:int4 | s:int8 | c:text | n:int8
+1 | 1 | 1 | 1 | 12 | w7 | 3
+2 | 2 | 2 | 2 | 15 | w8 | 3
+-- DELETE 2
+
+> SELECT fill()
+fill:void
+NULL
+-- SELECT 1
+
+> WITH d AS (DELETE FROM t USING g f WHERE f.a = t.a RETURNING t.id, f.s, f.c) SELECT sum(s), max(c) FROM d
+sum:numeric | max:text
+90 | w9
+-- SELECT 1
+
+> SELECT fill()
+fill:void
+NULL
+-- SELECT 1
+
+> MERGE INTO tv USING g f ON f.a = tv.a AND i < 3 WHEN MATCHED THEN DELETE RETURNING merge_action(), tv.i, f.s, f
+merge_action:text | i:int4 | s:int8 | f:user
+DELETE | 1 | 12 | (1,12,w7,3)
+DELETE | 2 | 15 | (2,15,w8,3)
+-- MERGE 2
+
+> PREPARE d (int) AS DELETE FROM t USING g f WHERE f.a = t.a AND t.id < $1 RETURNING t.id, f.s + $1
+-- PREPARE
+
+> SELECT fill()
+fill:void
+NULL
+-- SELECT 1
+
+> EXECUTE d (3)
+id:int4 | ?column?:int8
+1 | 15
+2 | 18
+-- DELETE 2
+
+> SET plan_cache_mode = force_generic_plan
+-- SET
+
+> SELECT fill()
+fill:void
+NULL
+-- SELECT 1
+
+> EXECUTE d (3)
+id:int4 | ?column?:int8
+1 | 15
+2 | 18
+-- DELETE 2
+
+> RESET plan_cache_mode
+-- RESET
+
+> RESET ALL
+-- RESET
+
+> DROP SCHEMA a365u CASCADE
+NOTICE 00000: drop cascades to 8 other objects
+DETAIL: drop cascades to table a365u.t
+DETAIL: drop cascades to table a365u.w
+DETAIL: drop cascades to function a365u.fill()
+DETAIL: drop cascades to view a365u.g
+DETAIL: drop cascades to view a365u.tv
+DETAIL: drop cascades to table a365u.p
+DETAIL: drop cascades to function a365u.go()
+DETAIL: drop cascades to function a365u.count_of(bigint)
+-- DROP SCHEMA
+
