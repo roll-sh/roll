@@ -446,7 +446,7 @@ impl Secrets {
     /// that person may, never past them.
     pub(crate) fn registration_reaches(&self, by: &str, needs: &[(Action, Scope<'_>)]) -> Result<bool> {
         if let (Some(id), Some(grants)) = (by.strip_prefix("token:"), &self.grants)
-            && let Some(Some(user)) = grants.owner(id)
+            && let Some(Some(user)) = grants.try_owner(id).map_err(|e| crate::write::right_unread(by, "manage it", &e))?
         {
             return self.maker_reaches(&user, needs);
         }

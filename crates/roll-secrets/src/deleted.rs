@@ -202,7 +202,8 @@ impl Secrets {
     }
 
     /// Answer the workspace's deletes (rolld and the tests call it once): refuse one that would
-    /// destroy secrets unless a secrets admin confirms, then keep them for the window. The hooks
+    /// destroy secrets unless a secrets admin confirms, then keep them for the window. And its
+    /// moves: a resource's new home ends the logins its former one made (moves.rs). The hooks
     /// hold the store weakly: the workspace outlives nothing it was handed.
     pub fn watch_workspace(self: &std::sync::Arc<Self>) {
         let weak = std::sync::Arc::downgrade(self);
@@ -219,6 +220,13 @@ impl Secrets {
             let by = s.caller(d.request).unwrap_or_else(|_| Caller::acting("workspace".into(), std::sync::Arc::new(Everything)));
             if let Err(e) = s.forget_project(&d.project.id, &by) {
                 tracing::error!(project = %d.project.id, "keeping a deleted project's secrets for recovery failed: {e}");
+            }
+        }));
+        let weak = std::sync::Arc::downgrade(self);
+        self.workspace.on_homed(Box::new(move |kind, r#ref, _, _| {
+            let Some(s) = weak.upgrade() else { return };
+            if let Err(e) = s.end_moved(Some((kind.as_str(), r#ref))) {
+                tracing::error!(kind = kind.as_str(), "ending the logins a resource's former project made failed (the sweeper tries again): {e}");
             }
         }));
     }

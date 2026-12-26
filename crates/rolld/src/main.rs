@@ -1295,7 +1295,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     products_api.set(router.clone());
     // A product's own credential changes (a password reset, a restore) move live links' digests
     // at once. Layered after the copy above: roll secrets' own rotations say so themselves.
-    router = router.layer(axum::middleware::from_fn_with_state(secrets.clone(), secrets::source_changes));
+    router = router.layer(axum::middleware::from_fn_with_state((secrets.clone(), products_api.clone()), secrets::source_changes));
     // apps' deploy hooks found leaked (`rlk_`) stop working, like tokens.
     if let Some(a) = &apps {
         let apps = a.apps.clone();

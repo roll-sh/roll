@@ -139,6 +139,8 @@ pub fn router(s: Arc<Secrets>) -> Router {
         .route(&format!("{P}/health/reopen"), post(reopen_finding))
         .route(&format!("{P}/adopt"), post(adopt))
         .route("/v1/secrets/findings", get(all_health))
+        .route("/v1/secrets/moves/{kind}/{ref}", get(moves_stop))
+        .route(&format!("{K}/end"), post(end_login))
         .route(&format!("{P}/rotations"), get(rotations))
         .route(&format!("{P}/kms"), get(kms_key).put(set_kms_key).delete(unset_kms_key))
         .route(&format!("{P}/kms/rotate-data-key"), post(rotate_data_key))
@@ -259,6 +261,7 @@ pub fn status_of(e: &Error) -> (StatusCode, Option<&'static str>) {
         Error::Conflict(code, _) => (StatusCode::CONFLICT, Some(*code)),
         Error::TooMany(_) => (StatusCode::TOO_MANY_REQUESTS, Some("rate_limited")),
         Error::Unavailable(_) => (StatusCode::SERVICE_UNAVAILABLE, Some("no_key")),
+        Error::Unread(_) => (StatusCode::SERVICE_UNAVAILABLE, Some("unavailable")),
         Error::KeyDenied(_) => (StatusCode::LOCKED, Some("kms_denied")),
         Error::Frozen(_) => (StatusCode::LOCKED, Some("frozen")),
         Error::Link(_) | Error::Throttled(..) => (StatusCode::BAD_GATEWAY, Some("link")),
@@ -1816,6 +1819,18 @@ async fn scan_only(State(s): S, Who(c): Who, Path(project): Path<String>, b: Byt
     let ScanOnly { candidates, breakglass, pusher, refs } = body(&b)?;
     let push = crate::leaks::Push { breakglass, pusher, refs };
     Ok(ok(blocking(s, move |s| s.scan_only(&project, &candidates, &c, &push)).await?))
+}
+
+/// What stops once a resource moves to another project (docs/secrets.md, "When a resource moves").
+async fn moves_stop(State(s): S, Who(c): Who, Path((kind, r#ref)): Path<(String, String)>) -> crate::Result<Response> {
+    Ok(ok(blocking(s, move |s| s.moves_stop(&kind, &r#ref, &c)).await?))
+}
+
+/// End a login a move left open (one of roll's admins': docs/secrets.md, "When a resource moves").
+async fn end_login(State(s): S, Who(c): Who, Path((project, env, key)): Path<(String, String, String)>, Query(q): Q) -> crate::Result<Response> {
+    let path = path_of(&q);
+    let detail = blocking(s, move |s| s.end_login(&project, &env, &path, &key, &c)).await?;
+    Ok(ok(json!({ "detail": detail })))
 }
 
 async fn all_health(State(s): S, Who(c): Who) -> crate::Result<Response> {

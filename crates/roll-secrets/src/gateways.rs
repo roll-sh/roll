@@ -205,6 +205,8 @@ impl Secrets {
             if caller.principal.starts_with("token:") || caller.principal.starts_with("identity:") {
                 return Err(Error::Forbidden("a token doesn't make a gateway's token: sign in, or make it with \"token\": false and log the gateway in through an identity".into()));
             }
+            // roll-access asks it too, but only once the gateway's row is written.
+            caller.need_fresh_at("making a gateway's token", "in this project")?;
         }
         self.project(project)?;
         let id = names::new_id("gw", 16);

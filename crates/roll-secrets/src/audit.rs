@@ -919,9 +919,12 @@ pub(crate) struct SpoolSink<'a>(pub(crate) &'a Secrets);
 /// Keys a read region read: (secret id, its project's path) pairs, by whom, and when.
 type Read = (Vec<(String, String)>, String, i64);
 
-/// What a merged batch holds, by kind: audit rows by project (in order), and reads to note.
+/// What a merged batch holds, by kind: audit rows by project (in order), and reads to note; and
+/// every project it touched, which a batch of reads alone does too (a read's audit row may come in
+/// the next one).
 #[derive(Default)]
 struct Spooled {
+    projects: std::collections::BTreeSet<String>,
     audit: std::collections::BTreeMap<String, Vec<AuditEntry>>,
     reads: Vec<Read>,
 }
@@ -930,6 +933,7 @@ fn spooled(region: &str, rows: &[serde_json::Value]) -> Spooled {
     let mut out = Spooled::default();
     for row in rows {
         let Some(project) = row["project"].as_str() else { continue };
+        out.projects.insert(project.to_string());
         match row["kind"].as_str() {
             Some("audit") => match serde_json::from_value::<AuditEntry>(row["entry"].clone()) {
                 // The chain numbers and hashes it; the batch it came in names its region.
@@ -962,7 +966,7 @@ impl roll_region::spool::Sink for SpoolSink<'_> {
         let s = self.0;
         let mac = s.keys().map_err(|e| e.to_string())?;
         let got = spooled(region, &batch.rows);
-        let projects: Vec<&String> = got.audit.keys().take(CURSOR_PROJECTS).collect();
+        let projects: Vec<&String> = got.projects.iter().take(CURSOR_PROJECTS).collect();
         let projects = json(&projects);
         let (node, n, hash) = (batch.node.as_str(), batch.batch as i64, batch.hash.as_str());
         let res = s.db.write_with(code_sql::Isolation::ReadCommitted, |c| {
@@ -988,9 +992,13 @@ impl roll_region::spool::Sink for SpoolSink<'_> {
                 .iter()
                 .filter_map(|(b, t, why)| Some(gap_entry(&roll_region::spool::Break { region: region.to_string(), node: node.to_string(), batch: *b as u64, through: *t as u64, why: roll_region::spool::Why::of(why)? }, now)))
                 .collect();
-            for (project, entries) in &got.audit {
+            for project in &got.projects {
                 let told = if before.contains(project) { Vec::new() } else { gaps.clone() };
-                let rows: Vec<New> = told.into_iter().chain(entries.iter().cloned()).map(|e| (e, None, None)).collect();
+                let entries = got.audit.get(project).into_iter().flatten().cloned();
+                let rows: Vec<New> = told.into_iter().chain(entries).map(|e| (e, None, None)).collect();
+                if rows.is_empty() {
+                    continue;
+                }
                 match append(c, mac, project, &rows, None) {
                     // A project deleted since the read: its log is closed, and the row has nowhere to go.
                     Ok(_) | Err(Error::Gone(_)) => {}

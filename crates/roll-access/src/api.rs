@@ -2044,7 +2044,8 @@ async fn set_policy(State(a): S, ext: Extensions, Json(mut p): Json<crate::Polic
     }
     // Guardrails bind admins, so an admin (or whoever holds their session) only adds them: taking
     // one away, changing one, or exempting admins is the operator's own token's, as break-glass.
-    if !break_glass && p.loosens_guardrails(&was) {
+    // Read again: looking up a repo may have taken seconds, and one may have been added meanwhile.
+    if !break_glass && p.loosens_guardrails(&blocking(a.clone(), |a| a.policy_stored()).await?) {
         return Err(Error::Forbidden("only the operator's own token (ROLL_ADMIN_TOKEN) removes or changes a guardrail, or exempts admins from them: an admin can add guardrails".into()));
     }
     // With no accounts, only the operator's token decides: a rule must name it.

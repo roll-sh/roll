@@ -2579,15 +2579,37 @@ impl roll_workspace::Owners for People {
 /// After a product's own route changes a resource's credential (a password reset, a restore),
 /// tell roll secrets, so every folder linking it live moves its digest at once (watches, syncs,
 /// apps' redeploys and conditional reads see it). Without this they'd still see it within
-/// seconds: a digest reads live values' fingerprints. Only the route's pattern is looked at.
-pub async fn source_changes(axum::extract::State(s): axum::extract::State<Arc<Secrets>>, req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
-    let changed = (req.method() == Method::POST).then(|| changed_source(req.uri().path())).flatten();
+/// seconds: a digest reads live values' fingerprints. It also ends what Health says of a leaked
+/// password. Only the route's pattern is looked at, and whether a Postgres branch's role is given
+/// another password (`{"rotate": true}`) or only shown.
+pub async fn source_changes(axum::extract::State((s, api)): axum::extract::State<(Arc<Secrets>, Api)>, mut req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    let post = req.method() == Method::POST;
+    let changed = post.then(|| changed_source(req.uri().path())).flatten();
+    let mut role = post.then(|| branch_role(req.uri().path())).flatten();
+    if role.is_some() {
+        let (parts, body) = req.into_parts();
+        let Ok(body) = axum::body::to_bytes(body, ROLE_BODY_MAX).await else { return axum::response::IntoResponse::into_response(axum::http::StatusCode::PAYLOAD_TOO_LARGE) };
+        role = role.filter(|_| serde_json::from_slice::<Json>(&body).is_ok_and(|b| b["rotate"] == true));
+        req = Request::from_parts(parts, Body::from(body));
+    }
     let resp = next.run(req).await;
-    if let Some((kind, r#ref)) = changed
-        && resp.status().is_success()
-    {
+    if !resp.status().is_success() {
+        return resp;
+    }
+    if let Some((project, branch)) = role {
+        let s = s.clone();
         tokio::task::spawn_blocking(move || {
-            if let Err(e) = s.source_changed(kind, &r#ref) {
+            // The project's own password is its main branch's: another branch's new one leaves a
+            // leaked one working.
+            let main = api.call(Method::GET, &format!("/v1/projects/{}", enc(&project)), None).map(|p| p["branches"].as_array().into_iter().flatten().any(|b| b["name"] == "main" && (branch == "main" || b["id"] == *branch)));
+            if let Err(e) = main.and_then(|main| if main { s.source_changed("postgres", &project) } else { Ok(()) }) {
+                tracing::warn!("telling roll secrets a Postgres password changed failed: {e}");
+            }
+        });
+    }
+    if let Some((kind, r#ref, new)) = changed {
+        tokio::task::spawn_blocking(move || {
+            if let Err(e) = if new { s.source_changed(kind, &r#ref) } else { s.source_may_have_changed(kind, &r#ref) } {
                 tracing::warn!(%kind, "telling roll secrets a credential changed failed: {e}");
             }
         });
@@ -2595,13 +2617,27 @@ pub async fn source_changes(axum::extract::State(s): axum::extract::State<Arc<Se
     resp
 }
 
-/// The link kind and resource a credential-changing product route names.
-fn changed_source(path: &str) -> Option<(&'static str, String)> {
+/// The most of a branch role's request [`source_changes`] reads: its body is one flag.
+const ROLE_BODY_MAX: usize = 64 * 1024;
+
+/// The project and branch whose role a Postgres route shows, or gives another password.
+fn branch_role(path: &str) -> Option<(String, String)> {
+    match path.trim_matches('/').split('/').collect::<Vec<_>>().as_slice() {
+        ["v1", "projects", id, "branches", branch, "app-role"] => Some((id.to_string(), branch.to_string())),
+        _ => None,
+    }
+}
+
+/// The link kind and resource a credential-changing product route names, and whether it always
+/// gives another credential: a restore or a reset may leave the one it had, so a leak of that one
+/// isn't over.
+fn changed_source(path: &str) -> Option<(&'static str, String, bool)> {
     let p: Vec<&str> = path.trim_matches('/').split('/').collect();
     match p.as_slice() {
-        ["v1", "redis", "databases", id, "password" | "restore"] => Some(("redis", id.to_string())),
-        ["v1", "nosql", "databases", id, "password" | "reset" | "restore"] => Some(("nosql", id.to_string())),
-        ["v1", "projects", id, "branches", _, "restore" | "reset"] => Some(("postgres", id.to_string())),
+        ["v1", "redis", "databases", id, how @ ("password" | "restore")] => Some(("redis", id.to_string(), *how == "password")),
+        ["v1", "nosql", "databases", id, how @ ("password" | "reset" | "restore")] => Some(("nosql", id.to_string(), *how == "password")),
+        ["v1", "projects", id, "branches", _, "restore" | "reset"] => Some(("postgres", id.to_string(), false)),
+        ["v1", "apps", "services", _, "links", "postgres", id, "rotate"] => Some(("postgres", id.to_string(), true)),
         _ => None,
     }
 }
@@ -4556,6 +4592,24 @@ impl code_control::ProfileSecrets for ProfileFor {
 
 #[cfg(test)]
 mod tests {
+    /// Which resets end a leaked password's finding: a Postgres project's own page asks its branch.
+    #[test]
+    fn the_products_own_password_resets_are_heard() {
+        let heard = |path: &str| super::changed_source(path).map(|(kind, r, new)| format!("{kind} {r}{}", if new { "" } else { ", maybe" })).or(super::branch_role(path).map(|(p, b)| format!("{b} of {p}"))).unwrap_or_default();
+        for (path, what) in [
+            ("/v1/redis/databases/rdb_1/password", "redis rdb_1"),
+            ("/v1/redis/databases/rdb_1/restore", "redis rdb_1, maybe"),
+            ("/v1/nosql/databases/ndb_1/password", "nosql ndb_1"),
+            ("/v1/nosql/databases/ndb_1/reset", "nosql ndb_1, maybe"),
+            ("/v1/projects/prj_1/branches/br_1/restore", "postgres prj_1, maybe"),
+            ("/v1/projects/prj_1/branches/br_1/app-role", "br_1 of prj_1"),
+            ("/v1/apps/services/svc_1/links/postgres/prj_1/rotate", "postgres prj_1"),
+            ("/v1/redis/databases/rdb_1", ""),
+        ] {
+            assert_eq!(heard(path), what);
+        }
+    }
+
     #[test]
     fn a_postgres_lease_names_only_a_role_issue_makes() {
         assert!(super::issued_role(&format!("roll_{}", super::random(12))));

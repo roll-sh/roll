@@ -2826,6 +2826,9 @@ static ROWS: &[Row] = &[
     // (`Grant::allows`, one check per project inside the request).
     row("GET", "/v1/secrets/search", "secrets", R, Tgt::AnyGrant),
     row("GET", "/v1/secrets/findings", "secrets", R, Tgt::AnyGrant),
+    // What stops when a resource moves: secrets answers only an admin of the project it's at home
+    // in, and names only the keys the grant may read.
+    row("GET", "/v1/secrets/moves/{kind}/{ref}", "secrets", R, Tgt::AnyGrant),
     // Deleted projects in their recovery window: secrets keeps those the caller may recover (an
     // admin of their secrets, asked of the grant per project, or the person whose project it was).
     row("GET", "/v1/secrets/deleted", "secrets", R, Tgt::AnyGrant),
@@ -3132,6 +3135,7 @@ static ROWS: &[Row] = &[
     // Purging a secret's history can't be undone.
     // A rotation rewrites every key sharing the credential: roll-secrets asks write on each.
     row("POST", "/v1/secrets/projects/{project}/environments/{env}/secrets/{key}/rotate", "secrets", W, one(&["project"], "project")).env(EnvFrom::Param("env")).path_query("path").secret_key(),
+    row("POST", "/v1/secrets/projects/{project}/environments/{env}/secrets/{key}/end", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")).path_query("path").secret_key(),
     row("POST", "/v1/secrets/projects/{project}/environments/{env}/secrets/{key}/purge", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")).path_query("path").secret_key(),
     // A change request's current and proposed values, for its approvers.
     row("GET", "/v1/secrets/projects/{project}/environments/{env}/requests/{id}/values", "secrets", REVEAL, one(&["project"], "project")).env(EnvFrom::Param("env")).path_query("path"),
