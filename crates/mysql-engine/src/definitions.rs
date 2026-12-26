@@ -631,7 +631,10 @@ impl Session {
         self.check_children(&name, &x.table).await?;
         let new = x.table.foreign_keys.iter().filter(|f| x.new_keys.contains(&f.name));
         self.asked_about(&name, new)?;
-        self.check_parents(&x.table, Some(&x.new_keys)).await?;
+        // Those of columns that are others now, too.
+        let retyped = |f: &&crate::catalog::ForeignKey| f.columns.iter().any(|c| x.from.iter().any(|(new, _)| new == c));
+        let looked_at: Vec<String> = x.table.foreign_keys.iter().filter(retyped).map(|f| f.name.clone()).chain(x.new_keys.iter().cloned()).collect();
+        self.check_parents(&x.table, Some(&looked_at)).await?;
         let rules = self.define_rules(&mut x.table).await?;
         for i in x.table.indexes.iter().filter(|i| i.id >= old.next_index) {
             let others: Vec<_> = x.table.indexes.iter().filter(|o| o.id < i.id).cloned().collect();

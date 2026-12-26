@@ -8,7 +8,7 @@ use crate::bind::rules::Rules;
 use crate::catalog::{Action, ForeignKey, IndexKind, Table};
 use crate::dml::Writer;
 use crate::error::from_store;
-use crate::exec::Cx;
+use crate::exec::{Cx, Place, place};
 use crate::exec::work::Charge;
 use crate::names::Name;
 use crate::rows::Rows;
@@ -84,14 +84,19 @@ pub fn index_for(t: &Table, columns: &[u32]) -> Option<(usize, Vec<usize>)> {
     })
 }
 
-/// Entries of an index that begin with these values, given in the order of `columns`.
+/// Entries of an index that begin with these values, given in the order of `columns`. `None`: there are
+/// none, as when the index's column can't have the value.
 fn entries(m: &Member, columns: &[u32], values: &[(Value, Type)], cx: &mut Cx<'_>) -> Result<Option<(usize, Vec<u8>)>> {
     let Some((index, order)) = index_for(&m.rows.table, columns) else { return Ok(None) };
     let e = &m.rows.indexes[index];
     let mut key = e.span.start.to_vec();
     for (n, (_, part)) in order.iter().zip(&e.parts) {
         let (v, from) = &values[*n];
-        let v = if *from == part.ty { v.clone() } else { cast::cast(v, from, &part.ty, cx.env)? };
+        let v = match place(v, from, &part.ty, cx.env)? {
+            _ if *from == part.ty => v.clone(),
+            Place::At(v) => v,
+            Place::Under | Place::Over => return Ok(None),
+        };
         encode_key(&v, part, &mut key)?;
     }
     Ok(Some((index, key)))
@@ -138,8 +143,9 @@ fn scan(m: &Member, index: usize, prefix: Vec<u8>, mode: LockMode) -> LockScan {
     }
 }
 
-/// A row was deleted (`new` is `None`) or changed: what its children say to that.
-pub fn tell_children<'s>(family: &'s Family, m: &'s Member, old: &'s [Value], new: Option<&'s [Value]>, depth: usize, cx: &'s mut Cx<'_>) -> Deep<'s, Result<()>> {
+/// A row was deleted (`new` is `None`) or changed: what its children say to that. `above`: the tables of
+/// the changes that led to this one.
+pub fn tell_children<'s>(family: &'s Family, m: &'s Member, old: &'s [Value], new: Option<&'s [Value]>, above: Vec<Name>, cx: &'s mut Cx<'_>) -> Deep<'s, Result<()>> {
     nested(async move {
         if !family.checks {
             return Ok(());
@@ -169,23 +175,35 @@ pub fn tell_children<'s>(family: &'s Family, m: &'s Member, old: &'s [Value], ne
                 if rows.is_empty() {
                     continue;
                 }
-                if matches!(action, Action::NoAction | Action::Restrict) {
+                // An update that comes back to a table it began in or went through is refused, as InnoDB does.
+                let comes_back = new.is_some() && (*name == me || above.contains(name));
+                if comes_back || matches!(action, Action::NoAction | Action::Restrict) {
                     return Err(fails(family, 1451, "delete or update a parent row", &child.rows.table, f));
                 }
-                if depth >= MAX_DEPTH {
+                if above.len() >= MAX_DEPTH {
                     return Err(Error::new(3008, format!("Foreign key cascade delete/update exceeds max depth of {MAX_DEPTH}.")));
                 }
                 let w = Writer { rows: &child.rows, tx: cx.tx };
-                for (row, key) in rows {
-                    cx.killer.check()?;
+                let mut above = above.clone();
+                above.push(me.clone());
+                let places: Vec<usize> = f.columns.iter().filter_map(|id| child.rows.table.columns.iter().position(|c| c.id == *id)).collect();
+                for (n, (mut row, key)) in rows.into_iter().enumerate() {
+                    cx.step().await?;
+                    // What became of the rows before this one may have reached it.
+                    if n > 0 && !child.children.is_empty() {
+                        let Some(now) = w.again(&key).await? else { continue };
+                        if places.iter().any(|at| now[*at] != row[*at]) {
+                            continue;
+                        }
+                        row = now;
+                    }
                     if action == Action::Cascade && new.is_none() {
                         w.delete(&row, &key).await?;
-                        tell_children(family, child, &row, None, depth + 1, cx).await?;
+                        tell_children(family, child, &row, None, above.clone(), cx).await?;
                         continue;
                     }
                     let mut after = row.clone();
-                    for (n, id) in f.columns.iter().enumerate() {
-                        let at = child.rows.table.columns.iter().position(|c| c.id == *id).expect("a foreign key's column");
+                    for (n, &at) in places.iter().enumerate() {
                         after[at] = match (&is, action) {
                             (Some(is), Action::Cascade) => {
                                 let (v, from) = &is[n];
@@ -198,7 +216,7 @@ pub fn tell_children<'s>(family: &'s Family, m: &'s Member, old: &'s [Value], ne
                     if let Err(d) = w.update(&row, &after, &key).await? {
                         return Err(w.duplicate(&d, &after, cx.env));
                     }
-                    tell_children(family, child, &row, Some(&after), depth + 1, cx).await?;
+                    tell_children(family, child, &row, Some(&after), above.clone(), cx).await?;
                 }
             }
         }

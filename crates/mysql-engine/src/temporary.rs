@@ -73,6 +73,10 @@ impl Session {
         let Some(r) = self.temporary.0.remove(name) else { return Ok(false) };
         self.rights.own().write().unwrap().remove(name);
         let Relation::Table(t) = &*r else { return Ok(false) };
+        // Rows of a transaction that isn't over would come after the drop: they go with its commit.
+        if let Some(tx) = &self.transaction.tx {
+            tx.drop_range(&kv_store::Span::prefix(crate::catalog::keys::table(t.id))).map_err(from_store)?;
+        }
         let mut change = self.engine.catalog.change()?;
         forget(&mut change, t).await?;
         change.commit().await?;

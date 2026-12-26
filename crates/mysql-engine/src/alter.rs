@@ -173,7 +173,7 @@ pub fn alter(old: &Table, a: &ast::AlterTable, schema: &str, cx: &mut Context) -
     }
     // The rows move when the index that keeps them is gone, or a primary key is there to.
     let t = &mut x.table;
-    let keeps = t.indexes.iter().any(|i| i.id == clustered);
+    let keeps = t.indexes.iter().any(|i| i.id == clustered && ddl::is_whole(t, i));
     let primary = t.indexes.iter().any(|i| i.kind == IndexKind::Primary && i.id != clustered);
     if !keeps || primary {
         t.indexes.retain(|i| i.kind != IndexKind::Hidden);

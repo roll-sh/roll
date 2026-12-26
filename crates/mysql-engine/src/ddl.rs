@@ -826,11 +826,15 @@ pub fn first_value(c: &Column, ty: &Type, env: &mut Env) -> Result<Value> {
     }
 }
 
+/// Every row has a key of its own in the index: whole columns that are never NULL.
+pub fn is_whole(t: &Table, i: &Index) -> bool {
+    i.parts.iter().all(|p| p.prefix.is_none() && t.column_by_id(p.column).is_some_and(|c| !c.nullable))
+}
+
 /// The index that keeps the rows goes first; a table without a fitting one gets a hidden number.
 pub fn cluster(t: &mut Table) {
-    let whole = |i: &Index| i.parts.iter().all(|p| p.prefix.is_none() && t.column_by_id(p.column).is_some_and(|c| !c.nullable));
     let found = t.indexes.iter().position(|i| i.kind == IndexKind::Primary)
-        .or_else(|| t.indexes.iter().position(|i| i.kind == IndexKind::Unique && whole(i)));
+        .or_else(|| t.indexes.iter().position(|i| i.kind == IndexKind::Unique && is_whole(t, i)));
     let first = match found {
         Some(at) => t.indexes.remove(at),
         None => {
