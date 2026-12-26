@@ -698,6 +698,39 @@ async fn a_scan_notices_commits_that_are_in_tables_already() {
     assert!(waited > 0, "nothing was read from storage");
 }
 
+/// Who waited for an insert that was undone holds the lock on a key without a row. Another one may
+/// lock the gap that key is in, but not insert there before the first is through.
+#[tokio::test]
+async fn a_lock_on_a_row_that_never_was_keeps_others_out() {
+    let (_b, _s, db) = database(StoreOptions::default()).await;
+    fill(&db, 3).await;
+    let undone = begin(&db);
+    insert(&undone, 100, "undone").await.unwrap();
+    let first = std::sync::Arc::new(begin(&db));
+    let waits = tokio::spawn({
+        let first = first.clone();
+        async move { first.get_locked(&index(), &key(100), LockMode::Exclusive, OnLocked::Wait).await.unwrap() }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!waits.is_finished());
+    undone.rollback().await.unwrap();
+    assert_eq!(waits.await.unwrap(), None);
+    let second = begin(&db);
+    let scan = LockScan { index: index(), range: KeyRange::new(key(50), key(200)), direction: Direction::Forward, mode: LockMode::Exclusive, on_locked: OnLocked::Wait, semi_consistent: false };
+    let mut c = second.scan_locked(scan).unwrap();
+    assert!(c.next().await.unwrap().is_none());
+    drop(c);
+    let second = tokio::spawn(async move {
+        insert(&second, 100, "second").await.unwrap();
+        second.commit().await.unwrap();
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!second.is_finished(), "it inserted where another one has a lock");
+    std::sync::Arc::into_inner(first).unwrap().rollback().await.unwrap();
+    second.await.unwrap();
+    assert!(begin(&db).get(&key(100)).await.unwrap().is_some());
+}
+
 #[tokio::test]
 async fn long_keys_count_as_what_they_take() {
     let (_b, _s, db) = database(StoreOptions { lock_bytes: 1 << 20, ..Default::default() }).await;
