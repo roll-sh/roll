@@ -49864,3 +49864,11 @@ one (wide rows), else XX000 "no join passes in column 8". Self-join elimination 
 elimination only: this one stayed a join's, and nothing said that the scan has to give `x`. `restrict_items` runs after it too (remove_self_join_rel). Besides, a clause over one item that is left a join's counts as a need of its columns.
 - An index-only scan asked for a column its index hasn't is an error in every build now, when the level is planned (`paths::uncovered`; only for plans that have such a scan). It was an assertion of checked builds, and no query of the random areas had the shape with rows in it.
 - Golden `a368_self_join_clause`. Not affected (h/sjm.py, 9,636 statements): UNION ALL arms, partitions, FOR UPDATE, UPDATE / DELETE / MERGE.
+
+## A self-join's clause becomes the kept table's own condition (agent 368, cand/a368-21, 2026-12-26)
+
+`g, (SELECT count(*) FROM (SELECT id, g.x x, y FROM tb) q0 JOIN ta q1 ON q1.id = q0.id WHERE q0.id IN (SELECT e.id FROM tb e WHERE e.x = q0.x))` gave 0 for 75, silently and under default settings where an index-only scan on the key is the cheaper
+one (wide rows), else XX000 "no join passes in column 8". Self-join elimination makes e and the tb in q0 one table; the clause reads that table alone then, and a PlaceHolderVar evaluated at it. Clauses over one item were moved into the item before the
+elimination only: this one stayed a join's, and nothing said that the scan has to give `x`. `restrict_items` runs after it too (remove_self_join_rel). Besides, a clause over one item that is left a join's counts as a need of its columns.
+- An index-only scan asked for a column its index hasn't is an error in every build now, when the level is planned (`paths::uncovered`; only for plans that have such a scan). It was an assertion of checked builds, and no query of the random areas had the shape with rows in it.
+- Golden `a368_self_join_clause`. Not affected (h/sjm.py, 9,636 statements): UNION ALL arms, partitions, FOR UPDATE, UPDATE / DELETE / MERGE.
