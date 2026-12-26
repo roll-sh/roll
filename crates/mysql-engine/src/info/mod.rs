@@ -1,4 +1,5 @@
-//! information_schema: tables whose rows are made from the catalog when a statement names them.
+//! information_schema, and what applications read of `mysql` and `performance_schema`: tables whose
+//! rows are made from the catalog and the session when a statement names them.
 
 use crate::catalog::{DefaultValue, Index, IndexKind, Relation, Schema, Table, keys};
 use crate::ddl;
@@ -12,24 +13,34 @@ use mysql_parser::ast::StatementKind;
 use mysql_types::{Charset, Collation, Env, Error, Kind, Result, Row, Type, Value, cast};
 use std::sync::{Arc, LazyLock};
 
-/// Every table there is here, by its name.
-static TABLES: LazyLock<Vec<Table>> = LazyLock::new(|| {
-    let sql = include_bytes!("tables.sql");
+/// information_schema's tables.
+static TABLES: LazyLock<Vec<Table>> = LazyLock::new(|| definitions(include_bytes!("tables.sql")));
+
+/// The other schemas'.
+static SYSTEM: LazyLock<Vec<Table>> = LazyLock::new(|| definitions(include_bytes!("system.sql")));
+
+fn definitions(sql: &[u8]) -> Vec<Table> {
     let mode = Mode::default();
     let mut out = Vec::new();
     let mut at = 0;
     loop {
-        let parsed = mysql_parser::parse(&sql[at..], &mode).expect("tables.sql is ours");
+        let parsed = mysql_parser::parse(&sql[at..], &mode).expect("the file is ours");
         let StatementKind::CreateTable(c) = &parsed.statement.kind else { unreachable!("only tables") };
         let mut env = Env::default();
         let collation = Collation::by_name("utf8mb3_general_ci").expect("a collation there is");
-        out.push(ddl::create_table("information_schema", c, &mut ddl::Context { env: &mut env, collation, now_ms: 0 }).expect("tables.sql is ours"));
+        let schema = c.name.schema.as_ref().map_or("information_schema", |s| &s.name);
+        out.push(ddl::create_table(schema, c, &mut ddl::Context { env: &mut env, collation, now_ms: 0 }).expect("the file is ours"));
         match parsed.next {
             Some(next) => at += next,
             None => return out,
         }
     }
-});
+}
+
+/// A schema of the server's own, whose tables are made here.
+pub fn is_system(schema: &str) -> bool {
+    ["information_schema", "mysql", "performance_schema"].iter().any(|s| s.eq_ignore_ascii_case(schema))
+}
 
 /// What a row is made of before its columns' types are known.
 fn s(v: impl AsRef<str>) -> Value {
@@ -54,12 +65,17 @@ fn time(ms: i64) -> Value {
 }
 
 impl Session {
-    /// A table of information_schema with its rows. 1109 for a name that is none.
+    /// A system table with its rows. 1109 for a name information_schema hasn't got.
     pub(crate) async fn information(&mut self, name: &Name) -> Result<Relation> {
-        let Some(t) = TABLES.iter().find(|t| t.name.eq_ignore_ascii_case(&name.name)) else {
-            return Err(Error::new(1109, format!("Unknown table '{}' in information_schema", name.name.to_uppercase())));
+        let own = name.schema.eq_ignore_ascii_case("information_schema");
+        let all = if own { &TABLES } else { &SYSTEM };
+        let Some(t) = all.iter().find(|t| t.schema.eq_ignore_ascii_case(&name.schema) && t.name.eq_ignore_ascii_case(&name.name)) else {
+            return Err(match own {
+                true => Error::new(1109, format!("Unknown table '{}' in information_schema", name.name.to_uppercase())),
+                false => Error::unsupported(format!("the table {}.{}", name.schema, name.name)),
+            });
         };
-        let made = self.rows_of(&t.name).await?;
+        let made = if own { self.rows_of(&t.name).await? } else { self.system_rows(t) };
         let types = t.columns.iter().map(|c| c.ty.to_type()).collect::<Result<Vec<_>>>()?;
         let mut env = self.env();
         let mut rows = Vec::with_capacity(made.len());
@@ -77,6 +93,44 @@ impl Session {
             rows.push(row);
         }
         Ok(Relation::Made(t.clone(), Arc::new(rows)))
+    }
+
+    /// The rows of `mysql`'s and `performance_schema`'s tables. Most are empty: there are no other
+    /// users than a session's own to be seen, and nothing is instrumented.
+    fn system_rows(&self, t: &Table) -> Vec<Row> {
+        let pairs = |list: Vec<(&'static str, String)>| list.into_iter().map(|(name, v)| vec![s(name), s(v)]).collect();
+        let login = self.login();
+        let full = login.access == crate::api::Access::Full;
+        match (t.schema.as_str(), t.name.as_str()) {
+            ("mysql", "user") => {
+                let row = t.columns.iter().map(|c| match c.name.as_str() {
+                    "Host" => s("%"),
+                    "User" => s(&login.user),
+                    "Select_priv" | "Show_view_priv" | "Show_db_priv" => s("Y"),
+                    // Users and the server itself are roll's to manage.
+                    "Reload_priv" | "Shutdown_priv" | "File_priv" | "Super_priv" | "Repl_slave_priv" | "Repl_client_priv" | "Create_user_priv"
+                    | "Create_tablespace_priv" | "Create_role_priv" | "Drop_role_priv" | "Grant_priv" => s("N"),
+                    name if name.ends_with("_priv") => s(if full { "Y" } else { "N" }),
+                    "plugin" => s("caching_sha2_password"),
+                    "password_expired" | "account_locked" => s("N"),
+                    // The hash is nobody's to read.
+                    _ if c.nullable => Value::Null,
+                    _ if c.ty.kind == "int" => n(0),
+                    _ => s(""),
+                }).collect();
+                vec![row]
+            }
+            ("performance_schema", "session_variables") => pairs(self.vars.all(false)),
+            ("performance_schema", "global_variables") => pairs(self.vars.all(true)),
+            ("performance_schema", "session_status" | "global_status") => pairs(self.status_values()),
+            ("performance_schema", "session_connect_attrs") => login.attributes.iter().enumerate()
+                .map(|(at, (name, v))| vec![n(login.connection_id as u64), s(name), s(v), n(at as u64)]).collect(),
+            ("performance_schema", "processlist") => {
+                let database = self.database().map_or(Value::Null, s);
+                vec![vec![n(login.connection_id as u64), s(&login.user), s(&login.host), database, s("Query"), n(0), s("executing"), Value::Null, s("PRIMARY")]]
+            }
+            _ => vec![],
+        }
     }
 
     /// Every relation of every schema, with the schemas.
@@ -243,6 +297,22 @@ impl Session {
             }
             // There are none of these: triggers, events and stored programs aren't supported, and
             // statistics and files are roll's own matter.
+            // A user's access is for all schemas alike.
+            "SCHEMA_PRIVILEGES" | "TABLE_PRIVILEGES" | "COLUMN_PRIVILEGES" => {}
+            "USER_PRIVILEGES" => {
+                const FULL: [&str; 20] = [
+                    "SELECT", "INSERT", "UPDATE", "DELETE", "CREATE", "DROP", "PROCESS", "REFERENCES", "INDEX", "ALTER", "SHOW DATABASES", "CREATE TEMPORARY TABLES",
+                    "LOCK TABLES", "EXECUTE", "CREATE VIEW", "SHOW VIEW", "CREATE ROUTINE", "ALTER ROUTINE", "EVENT", "TRIGGER",
+                ];
+                let full = self.login().access == crate::api::Access::Full;
+                let grantee = format!("'{}'@'%'", self.login().user);
+                let its = FULL.iter().filter(|p| full || matches!(**p, "SELECT" | "SHOW VIEW" | "SHOW DATABASES"));
+                out.extend(its.map(|p| vec![s(&grantee), s("def"), s(p), s("NO")]));
+            }
+            "PROCESSLIST" => {
+                let database = self.database().map_or(Value::Null, s);
+                out.push(vec![n(self.login().connection_id as u64), s(&self.login().user), s(&self.login().host), database, s("Query"), n(0), s("executing"), Value::Null]);
+            }
             "ROUTINES" | "PARAMETERS" | "TRIGGERS" | "EVENTS" | "FILES" | "PLUGINS" | "COLUMN_STATISTICS" => {}
             other => return Err(Error::unsupported(format!("information_schema.{other}"))),
         }

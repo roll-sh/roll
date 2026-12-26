@@ -30,6 +30,7 @@ mod session;
 mod show;
 mod statement;
 mod typing;
+mod upkeep;
 mod userlocks;
 mod vars;
 mod views;

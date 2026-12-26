@@ -31,7 +31,11 @@ impl Session {
             S::CreateDatabase { if_not_exists, name, options } => self.create_schema(&name.name, options, *if_not_exists).await?,
             S::AlterDatabase { name, options } => self.alter_schema(name.as_ref(), options).await?,
             S::DropDatabase { if_exists, name } => self.drop_schema(&name.name, *if_exists).await?,
-            S::CreateTable(c) => self.create_table(c).await?,
+            S::CreateTable(c) => {
+                let rows = self.create_table(c).await?;
+                let info = if c.query.is_some() { format!("Records: {rows}  Duplicates: 0  Warnings: {}", self.warnings.count) } else { String::new() };
+                return Ok(Done { affected_rows: rows, info, ..self.done(more) });
+            }
             S::DropTable { temporary, if_exists, names, .. } => self.drop_relations(names, *if_exists, *temporary, false).await?,
             S::DropView { if_exists, names, .. } => self.drop_relations(names, *if_exists, false, true).await?,
             S::TruncateTable(name) => self.truncate(name).await?,
@@ -172,8 +176,8 @@ impl Session {
         if c.temporary {
             return Err(Error::unsupported("CREATE TEMPORARY TABLE"));
         }
-        if c.query.is_some() {
-            return Err(Error::unsupported("CREATE TABLE ... SELECT"));
+        if c.duplicates.is_some() {
+            return Err(Error::unsupported("CREATE TABLE ... IGNORE or REPLACE SELECT"));
         }
         let name = self.full_name(&c.name)?;
         let like = c.like.as_ref().map(|n| self.full_name(n)).transpose()?;
@@ -212,7 +216,16 @@ impl Session {
             None => {
                 let mut env = self.env();
                 let collation = Collation::by_id(schema.collation).unwrap_or(Collation::DEFAULT);
-                let made = ddl::create_table(&name.schema, c, &mut ddl::Context { env: &mut env, collation, now_ms });
+                // `CREATE TABLE … SELECT`: what the query answers are columns too.
+                let answers = match &c.query {
+                    Some(q) => {
+                        let columns = self.bind_view(&env, q).await?.0;
+                        self.statement_ended(&Ok(())).await?;
+                        columns
+                    }
+                    None => vec![],
+                };
+                let made = ddl::create_table_with(&name.schema, c, &answers, &mut ddl::Context { env: &mut env, collation, now_ms });
                 for w in env.warnings.kept {
                     self.warnings.push(w.level, w.code, w.message);
                 }
@@ -224,15 +237,67 @@ impl Session {
         }
         self.check_parents(&table, None).await?;
         self.rules_of(&table).await?;
-        let mut change = self.engine.catalog.change()?;
+        let engine = self.engine.clone();
+        let mut change = engine.catalog.change()?;
         table.id = change.new_table_id().await?;
         let id = table.id;
+        let rows = match &c.query {
+            Some(q) => self.fill_table(&mut change, &table, q).await?,
+            None => 0,
+        };
         change.put_table(table, None).await?;
         change.commit().await?;
         if let Some(n) = ddl::auto_increment_option(&c.options).filter(|n| *n > 1) {
             self.engine.db.counter(id as u64).await.map_err(from_store)?.set(n);
         }
-        Ok(0)
+        Ok(rows)
+    }
+
+    /// `CREATE TABLE … SELECT`'s rows, in a table nobody sees yet.
+    async fn fill_table(&mut self, change: &mut Change<'_>, t: &Table, q: &ast::Query) -> Result<u64> {
+        let mut env = self.env();
+        env.writing = true;
+        let plan = self.bind_query(&env, q).await?;
+        let rules = self.rules_of(t).await?;
+        let to = Rows::new(Arc::new(t.clone()))?;
+        let places: Vec<usize> = plan.columns.iter().filter_map(|o| t.columns.iter().position(|c| crate::catalog::same_name(&c.name, &o.name))).collect();
+        let sources: Vec<Option<usize>> = (0..t.columns.len()).map(|at| places.iter().position(|p| *p == at)).collect();
+        let auto = t.columns.iter().position(|c| c.auto_increment);
+        let counter = self.engine.db.counter(t.id as u64).await.map_err(from_store)?;
+        let hidden = self.engine.db.counter(t.id as u64 | crate::statement::HIDDEN).await.map_err(from_store)?;
+        let mut cx = Cx::new(&change.tx, &mut env, &mut self.user_vars, &self.killer, crate::statement::MEMORY);
+        let w = Writer { rows: &to, tx: &change.tx };
+        let mut run = crate::exec::Run::new(&plan);
+        let mut count = 0;
+        while let Some(rows) = run.next(&mut cx).await? {
+            for answer in rows {
+                count += 1;
+                cx.env.row = count;
+                let mut row = Vec::with_capacity(t.columns.len());
+                for ((c, ty), source) in t.columns.iter().zip(&to.types).zip(&sources) {
+                    let v = match source {
+                        Some(n) => cast::store(&answer[*n], &plan.columns[*n].ty, ty, &c.name, cx.env)?,
+                        None if c.generated.is_some() || c.auto_increment => Value::Null,
+                        None => ddl::first_value(c, ty, cx.env)?,
+                    };
+                    if v.is_null() && !c.nullable && c.generated.is_none() && !c.auto_increment {
+                        return Err(Error::new(1048, format!("Column '{}' cannot be null", c.name)));
+                    }
+                    row.push(v);
+                }
+                if let Some(at) = auto {
+                    row[at] = dml::next_number(&row[at], &to.types[at], &counter)?;
+                }
+                dml::fill_defaults(&mut cx, &to, &rules, &sources, &mut row).await?;
+                dml::derive(&mut cx, &to, &rules, &mut row).await?;
+                let key = to.key(&row, hidden.take(1, 1, 1, u64::MAX))?;
+                if let Err(d) = w.insert(&row, key, LockMode::Shared).await? {
+                    return Err(w.duplicate(&d, &row, cx.env));
+                }
+            }
+        }
+        self.keep_env(env);
+        Ok(count)
     }
 
     async fn drop_relations(&mut self, names: &[ast::ObjectName], if_exists: bool, temporary: bool, views: bool) -> Result<u64> {

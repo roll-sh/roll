@@ -106,8 +106,7 @@ impl Session {
                 self.filtered(&columns, rows, filter.as_ref(), more, sink).await
             }
             Show::Status { filter, .. } => {
-                let connections = self.engine.connections().to_string();
-                let rows = [("Threads_connected", connections.as_str()), ("Threads_running", "1")].iter().map(|(n, v)| vec![text(n), text(v)]).collect();
+                let rows = self.status_values().into_iter().map(|(n, v)| vec![text(n), text(&v)]).collect();
                 let mut columns = [text_column("Variable_name", 64), text_column("Value", 1024)];
                 nullable(&mut columns, &["Value"]);
                 self.filtered(&columns, rows, filter.as_ref(), more, sink).await
@@ -213,6 +212,18 @@ impl Session {
         }
     }
 
+    /// SHOW STATUS: what there is to say of a server that shares its node.
+    pub(crate) fn status_values(&self) -> Vec<(&'static str, String)> {
+        vec![
+            ("Threads_connected", self.engine.connections().to_string()),
+            ("Threads_running", "1".into()),
+            ("Max_used_connections", self.engine.connections().to_string()),
+            ("Uptime", self.engine.uptime().to_string()),
+            ("Ssl_cipher", String::new()),
+            ("Ssl_version", String::new()),
+        ]
+    }
+
     pub(crate) async fn describe_table(&mut self, table: &ast::ObjectName, column: Option<&DescribeColumn>, more: bool, sink: &mut dyn Sink) -> Result<()> {
         let t = self.table_named(table).await?;
         let filter = match column {
@@ -267,7 +278,7 @@ impl Session {
 
     /// A relation to look at: its name is locked only while it's read.
     async fn relation_named(&mut self, n: &Name) -> Result<Arc<Relation>> {
-        if n.schema.eq_ignore_ascii_case("information_schema") {
+        if crate::info::is_system(&n.schema) {
             return self.information(n).await.map(Arc::new);
         }
         let _held = self.lock_name(n.clone(), Mode::Use).await?;

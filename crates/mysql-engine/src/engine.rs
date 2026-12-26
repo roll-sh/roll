@@ -28,6 +28,7 @@ pub struct Engine {
     pub(crate) user_locks: Arc<Names>,
     /// The connected sessions, for KILL and the process list.
     sessions: Mutex<HashMap<u32, Killer>>,
+    opened: std::time::Instant,
 }
 
 impl Engine {
@@ -35,7 +36,12 @@ impl Engine {
     pub async fn open(options: Options) -> Result<Arc<Engine>> {
         let db = options.store.open(&options.tenant).await.map_err(from_store)?;
         let catalog = Catalog::new(db.clone());
-        Ok(Arc::new(Engine { tenant: options.tenant, db, catalog, names: Arc::default(), user_locks: Arc::default(), sessions: Mutex::default() }))
+        Ok(Arc::new(Engine { tenant: options.tenant, db, catalog, names: Arc::default(), user_locks: Arc::default(), sessions: Mutex::default(), opened: std::time::Instant::now() }))
+    }
+
+    /// Seconds since it was loaded.
+    pub(crate) fn uptime(&self) -> u64 {
+        self.opened.elapsed().as_secs()
     }
 
     pub fn tenant(&self) -> &str {

@@ -201,7 +201,7 @@ impl Session {
             S::Xa(_) => Err(Error::unsupported("XA")),
             S::Explain(_) => Err(Error::unsupported("EXPLAIN")),
             S::Help(_) => Err(Error::unsupported("HELP")),
-            S::TableMaintenance(_) => Err(Error::unsupported("ANALYZE, OPTIMIZE, CHECK and REPAIR TABLE")),
+            S::TableMaintenance(m) => self.maintain(m, more, sink).await,
             S::CreateTrigger(_) | S::DropTrigger { .. } => Err(Error::unsupported("triggers")),
             S::CreateRoutine(_) | S::AlterRoutine { .. } | S::DropRoutine { .. } => Err(Error::unsupported("stored procedures and functions")),
             S::CreateEvent(_) | S::AlterEvent(_) | S::DropEvent { .. } => Err(Error::unsupported("events")),
@@ -264,10 +264,10 @@ impl Session {
 
     /// A relation, its name locked. 1049 when its database isn't there.
     pub(crate) async fn load(&mut self, n: &Name, mode: Mode) -> Result<Option<Arc<Relation>>> {
-        if n.schema.eq_ignore_ascii_case("information_schema") {
+        if crate::info::is_system(&n.schema) {
             return self.information(n).await.map(|r| Some(Arc::new(r)));
         }
-        if matches!(n.schema.to_ascii_lowercase().as_str(), "performance_schema" | "mysql" | "sys") {
+        if n.schema.eq_ignore_ascii_case("sys") {
             return Err(Error::unsupported(format!("the table {}.{}", n.schema, n.name)));
         }
         // Between LOCK TABLES and UNLOCK TABLES a session has those tables and no others.
@@ -511,6 +511,11 @@ impl Session {
             Meant::Rules(r) => Ok(r),
             _ => unreachable!("rules were bound"),
         }
+    }
+
+    /// A query's plan.
+    pub(crate) async fn bind_query(&mut self, env: &Env, q: &ast::Query) -> Result<Query> {
+        Ok(self.bind(env, &[], Mode::Use, What::Query(q)).await?.query())
     }
 
     /// A view's columns, and what its names are.

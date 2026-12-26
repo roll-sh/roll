@@ -1,6 +1,7 @@
 //! Definitions from statements: what CREATE TABLE makes of its text, and what it refuses.
 
 use crate::catalog::{Action, Check, Column, DefaultValue, ForeignKey, Generated, Index, IndexKind, IndexPart, StoredType, Table, same_name};
+use crate::plan::Output;
 use mysql_parser::print::{self, Style};
 use mysql_parser::ast::{self, ColumnDefault, IndexKey, IntSize, Literal, TableElement, TableOption, TypeKind};
 use mysql_types::types::NOT_FIXED;
@@ -23,6 +24,11 @@ pub struct Context<'a> {
 
 /// A table without an id yet.
 pub fn create_table(schema: &str, c: &ast::CreateTable, cx: &mut Context) -> Result<Table> {
+    create_table_with(schema, c, &[], cx)
+}
+
+/// And with a query's columns after its own, but for those it has by name.
+pub fn create_table_with(schema: &str, c: &ast::CreateTable, answers: &[Output], cx: &mut Context) -> Result<Table> {
     if c.partitioning.is_some() {
         return Err(Error::unsupported("PARTITION BY"));
     }
@@ -54,6 +60,18 @@ pub fn create_table(schema: &str, c: &ast::CreateTable, cx: &mut Context) -> Res
             TableElement::ForeignKey(_) | TableElement::Check(_) => {}
         }
     }
+    let own = t.columns.len();
+    for o in answers {
+        if t.columns[..own].iter().any(|c| same_name(&c.name, &o.name)) {
+            continue;
+        }
+        if t.column(&o.name).is_some() {
+            return Err(Error::new(1060, format!("Duplicate column name '{}'", o.name)));
+        }
+        let c = answered(o, t.next_column, collation)?;
+        t.columns.push(c);
+        t.next_column += 1;
+    }
     if indexes.iter().filter(|i| i.kind == ast::IndexKind::Primary).count() > 1 {
         return Err(Error::new(1068, "Multiple primary key defined"));
     }
@@ -76,6 +94,34 @@ pub fn create_table(schema: &str, c: &ast::CreateTable, cx: &mut Context) -> Res
     cluster(&mut t);
     check_columns(&t)?;
     Ok(t)
+}
+
+/// A column for what a query answers: a table's column as it is (without its AUTO_INCREMENT), or an
+/// expression's type as a column can have it.
+fn answered(o: &Output, id: u32, table: Collation) -> Result<Column> {
+    if let Some(s) = &o.source {
+        let c = s.table.columns[s.column].clone();
+        return Ok(Column { id, name: o.name.clone(), nullable: o.nullable, auto_increment: false, generated: None, absent: None, invisible: false, ..c });
+    }
+    let mut ty = o.ty.clone();
+    match ty.kind {
+        Kind::Null => ty = Type::string(Kind::Char, 0, Collation::BINARY),
+        // As many digits as an INT holds are one.
+        Kind::BigInt if ty.length < 10 => ty = Type::int(Kind::Int, ty.unsigned),
+        Kind::BigInt => ty = Type::int(Kind::BigInt, ty.unsigned),
+        _ => ty.literal_bits = false,
+    }
+    let zero = if ty.is_numeric() { Some("0") } else if ty.is_blob() || matches!(ty.kind, Kind::Json | Kind::Geometry) || ty.is_temporal() { None } else { Some("") };
+    let default = match (o.nullable, zero) {
+        (true, _) => Some(DefaultValue::Null),
+        (false, Some(z)) => {
+            let text = if ty.kind == Kind::Decimal && ty.scale > 0 { format!("0.{}", "0".repeat(ty.scale as usize)) } else { z.to_string() };
+            Some(DefaultValue::Text { text, literal: false })
+        }
+        (false, None) => None,
+    };
+    let inherited = ty.collation == table;
+    Ok(Column { nullable: o.nullable, default, ty: StoredType::of(&ty, inherited), ..Column::plain(id, &o.name, &ty) })
 }
 
 /// What holds for the columns of every table, made or changed.

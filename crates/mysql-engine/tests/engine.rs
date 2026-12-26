@@ -158,6 +158,49 @@ async fn deep_and_empty_texts_are_answered() {
     assert_eq!(c.run("SELECT * FROM v WHERE b = 6").await, "1|5|6");
 }
 
+#[tokio::test]
+async fn joins_change_each_row_once() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE a (id INT PRIMARY KEY, n INT); CREATE TABLE b (id INT PRIMARY KEY, a INT, n INT)").await;
+    c.run("INSERT INTO a VALUES (1, 0), (2, 0), (3, 0); INSERT INTO b VALUES (1, 1, 5), (2, 1, 6), (3, 2, 7)").await;
+    assert_eq!(c.run("UPDATE a JOIN b ON b.a = a.id SET a.n = a.n + 1, b.n = 0 WHERE b.n > 4").await, "ok 5");
+    assert_eq!(c.run("SELECT * FROM a; SELECT * FROM b").await, "1|1\n2|1\n3|0\n1|1|0\n2|1|0\n3|2|0");
+    assert_eq!(c.run("DELETE a, b FROM a LEFT JOIN b ON b.a = a.id WHERE a.id <> 2").await, "ok 4");
+    assert_eq!(c.run("SELECT * FROM a; SELECT * FROM b").await, "2|1\n3|2|0");
+}
+
+#[tokio::test]
+async fn applications_can_ask_what_there_is() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, n VARCHAR(20) NOT NULL DEFAULT 'x''y', UNIQUE (n)); INSERT INTO t (n) VALUES ('a')").await;
+    let created = "CREATE TABLE `t` (\n  `id` int NOT NULL AUTO_INCREMENT,\n  `n` varchar(20) NOT NULL DEFAULT 'x''y',\n  PRIMARY KEY (`id`),\n  UNIQUE KEY `n` (`n`)\n) ENGINE=InnoDB AUTO_INCREMENT=2 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci";
+    assert_eq!(c.run("SHOW CREATE TABLE t").await, format!("t|{created}"));
+    assert_eq!(c.run("SELECT column_name, column_type, column_key FROM information_schema.columns WHERE table_schema = 'test' ORDER BY ordinal_position").await, "id|int|PRI\nn|varchar(20)|UNI");
+    assert_eq!(c.run("SHOW FULL TABLES WHERE Table_type = 'BASE TABLE'").await, "t|BASE TABLE");
+    assert_eq!(c.run("SELECT user, plugin FROM mysql.user").await, "app|caching_sha2_password");
+    assert_eq!(c.run("ANALYZE TABLE t").await, "test.t|analyze|status|OK");
+    assert_eq!(c.run("CREATE TABLE u (k INT PRIMARY KEY) SELECT id AS k, n, 1.5 AS d FROM t; SELECT * FROM u").await, "ok 1\n1|a|1.5");
+}
+
+#[tokio::test]
+async fn locked_tables_and_names_are_waited_for() {
+    let s = Server::start().await;
+    let (mut a, mut b) = (s.connect(Some("test")).await, s.connect(Some("test")).await);
+    a.run("CREATE TABLE t (id INT PRIMARY KEY); CREATE TABLE u (id INT PRIMARY KEY)").await;
+    assert_eq!(a.run("LOCK TABLES t READ; SELECT * FROM t; INSERT INTO t VALUES (1)").await, "ok 0\n1099 Table 't' was locked with a READ lock and can't be updated");
+    assert_eq!(a.run("SELECT * FROM u").await, "1100 Table 'u' was not locked with LOCK TABLES");
+    assert_eq!(b.run("SET lock_wait_timeout = 1; SELECT * FROM t; INSERT INTO t VALUES (1)").await, "ok 0\n1205 Lock wait timeout exceeded; try restarting transaction");
+    a.run("UNLOCK TABLES").await;
+    assert_eq!(b.run("INSERT INTO t VALUES (1)").await, "ok 1");
+
+    assert_eq!(a.run("SELECT GET_LOCK('x', 0), GET_LOCK('X', 0)").await, "1|1");
+    assert_eq!(b.run("SELECT GET_LOCK('x', 0), IS_FREE_LOCK('x'), IS_FREE_LOCK('y'), RELEASE_LOCK('x'), RELEASE_LOCK('y')").await, "0|0|1|0|NULL");
+    assert_eq!(a.run("SELECT RELEASE_LOCK('x'), RELEASE_ALL_LOCKS()").await, "1|1");
+    assert_eq!(b.run("SELECT GET_LOCK('x', 0)").await, "1");
+}
+
 /// The same question by every index, by none, joined by loops and by hashing: one answer.
 #[tokio::test]
 async fn every_plan_gives_the_same_rows() {

@@ -195,7 +195,8 @@ impl<'a> Binder<'a> {
             let t = &self.blocks[at].tables[table];
             let c = &t.columns[column];
             let (slot, ty, nullable) = (t.first_slot + column, c.ty.clone(), c.nullable || t.optional);
-            if let Some(r) = &mut self.resolved {
+            // What `*` became stands nowhere in the text: it is in full already.
+            if let Some(r) = self.resolved.as_mut().filter(|_| name.name.span.end > 0) {
                 r.columns.insert(Resolved::key(name.name.span), (t.alias.clone(), c.name.clone()));
             }
             let up = self.blocks.len() - 1 - at;

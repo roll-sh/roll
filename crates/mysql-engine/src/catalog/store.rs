@@ -3,16 +3,21 @@
 //! Who reads one has a lock on its name (`names`), and DDL has it alone: what is in memory is
 //! what is stored, for as long as the lock is held.
 
-use super::{Relation, Schema, Table, View, keys};
+use super::{Relation, Schema, Stats, Table, View, keys};
 use crate::error::from_store;
 use crate::family::{name_of, parent_of};
 use crate::names::Name;
+use crate::upkeep::{row_estimate, sample};
 use kv_store::{Db, KeyRange, ScanOptions, Span, Tx, TxOptions};
 use mysql_types::{Error, Result};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// How long a count of a table's rows is good for.
+const RECOUNT: Duration = Duration::from_secs(10);
 
 type Known<T> = Mutex<HashMap<String, Arc<T>>>;
 
@@ -23,11 +28,13 @@ pub struct Catalog {
     relations: Mutex<HashMap<String, HashMap<String, Arc<Relation>>>>,
     /// The tables whose foreign keys name a table.
     children: Mutex<HashMap<Name, Arc<[Name]>>>,
+    /// When a table's rows were counted, by its id.
+    counts: Mutex<HashMap<u32, Instant>>,
 }
 
 impl Catalog {
     pub fn new(db: Db) -> Catalog {
-        Catalog { db, schemas: Mutex::default(), relations: Mutex::default(), children: Mutex::default() }
+        Catalog { db, schemas: Mutex::default(), relations: Mutex::default(), children: Mutex::default(), counts: Mutex::default() }
     }
 
     pub async fn schema(&self, name: &str) -> Result<Option<Arc<Schema>>> {
@@ -40,16 +47,62 @@ impl Catalog {
     }
 
     pub async fn relation(&self, schema: &str, name: &str) -> Result<Option<Arc<Relation>>> {
-        if let Some(r) = self.relations.lock().unwrap().get(schema).and_then(|s| s.get(name)) {
-            return Ok(Some(r.clone()));
+        let known = self.relations.lock().unwrap().get(schema).and_then(|s| s.get(name)).cloned();
+        if let Some(r) = known {
+            return self.counted(schema, name, r).await.map(Some);
         }
         let Some(mut r) = self.read::<Relation>(&keys::relation(schema, name)).await? else { return Ok(None) };
         if let Relation::Table(t) = &mut r {
-            t.stats = self.read(&keys::stats(t.id)).await?.map(Arc::new);
+            let mut stats: Stats = self.read(&keys::stats(t.id)).await?.unwrap_or_default();
+            stats.rows = row_estimate(&self.db, t).await?;
+            t.stats = Some(Arc::new(stats));
+            self.counts.lock().unwrap().insert(t.id, Instant::now());
         }
         let r = Arc::new(r);
         self.relations.lock().unwrap().entry(schema.into()).or_default().insert(name.into(), r.clone());
         Ok(Some(r))
+    }
+
+    /// The same relation, its rows counted anew when that was a while ago: a plan for a table of ten
+    /// rows is a bad one for a million.
+    async fn counted(&self, schema: &str, name: &str, r: Arc<Relation>) -> Result<Arc<Relation>> {
+        let Relation::Table(t) = &*r else { return Ok(r) };
+        let Some(stats) = &t.stats else { return Ok(r) };
+        let lately = |at: &Instant| at.elapsed() < RECOUNT;
+        if self.counts.lock().unwrap().get(&t.id).is_some_and(lately) {
+            return Ok(r);
+        }
+        let rows = row_estimate(&self.db, t).await?;
+        self.counts.lock().unwrap().insert(t.id, Instant::now());
+        if rows.abs_diff(stats.rows) * 5 <= stats.rows {
+            return Ok(r);
+        }
+        let new = Arc::new(Relation::Table(Table { stats: Some(Arc::new(Stats { rows, ..(**stats).clone() })), ..t.clone() }));
+        self.replace(schema, name, &r, &new);
+        Ok(new)
+    }
+
+    /// Put a relation in another's place, if that is still the one known.
+    fn replace(&self, schema: &str, name: &str, old: &Arc<Relation>, new: &Arc<Relation>) {
+        let mut all = self.relations.lock().unwrap();
+        if let Some(at) = all.get_mut(schema).and_then(|s| s.get_mut(name)).filter(|r| Arc::ptr_eq(r, old)) {
+            *at = new.clone();
+        }
+    }
+
+    /// ANALYZE TABLE. Its name is locked for use.
+    pub async fn analyze(&self, t: &Table) -> Result<()> {
+        let stats = sample(&self.db, t).await?;
+        let tx = self.db.begin(TxOptions::default()).map_err(from_store)?;
+        let bytes = serde_json::to_vec(&stats).map_err(|e| broken(&e.to_string()))?;
+        tx.load(keys::stats(t.id).into(), Some(bytes.into())).await.map_err(from_store)?;
+        tx.commit().await.map_err(from_store)?;
+        let known = self.relations.lock().unwrap().get(&t.schema).and_then(|s| s.get(&t.name)).cloned();
+        if let Some(old) = known.filter(|r| matches!(&**r, Relation::Table(o) if o.id == t.id && o.version == t.version)) {
+            let new = Arc::new(Relation::Table(Table { stats: Some(Arc::new(stats)), ..t.clone() }));
+            self.replace(&t.schema, &t.name, &old, &new);
+        }
+        Ok(())
     }
 
     /// The tables whose foreign keys name this one, whether it is there or not.
@@ -230,7 +283,8 @@ impl Change<'_> {
         for (schema, name, r) in self.relations {
             let of = relations.entry(schema).or_default();
             of.remove(&name);
-            if let (Ok(_), Some(r)) = (&done, r) {
+            // A table is read again when it's named next, with its count.
+            if let (Ok(_), Some(r @ Relation::View(_))) = (&done, r) {
                 of.insert(name, Arc::new(r));
             }
         }
