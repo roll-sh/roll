@@ -168,20 +168,24 @@ impl Session {
     }
 
     /// SHOW TRIGGERS, SHOW EVENTS, SHOW PROCEDURE STATUS: a query of information_schema with other names
-    /// for its columns. LIKE is for the column `like`.
+    /// for its columns. LIKE is for the column `like`; WHERE knows them by their other names.
     async fn show_from(&mut self, query: &str, like: &str, filter: Option<&ShowFilter>, more: bool, sink: &mut dyn Sink) -> Result<()> {
-        let sql = format!("SELECT * FROM ({query}) AS shown WHERE {like} LIKE ''");
+        let sql = match filter {
+            None => query.to_string(),
+            Some(ShowFilter::Like(_)) => format!("{query} AND {like} LIKE ''"),
+            Some(ShowFilter::Where(_)) => format!("SELECT * FROM ({query}) AS shown WHERE 1"),
+        };
         let parsed = mysql_parser::parse(sql.as_bytes(), &Default::default()).map_err(from_parser)?;
         let StatementKind::Query(mut q) = parsed.statement.kind else { unreachable!("a query") };
         let ast::QueryBody::Select(select) = &mut q.body else { unreachable!("a query of one block") };
-        match filter {
-            None => select.filter = None,
-            Some(ShowFilter::Where(e)) => select.filter = Some(e.clone()),
-            Some(ShowFilter::Like(p)) => {
-                if let Some(ExprKind::Like { pattern, .. }) = select.filter.as_mut().map(|f| &mut f.kind) {
+        match (filter, select.filter.as_mut()) {
+            (Some(ShowFilter::Where(e)), Some(f)) => *f = e.clone(),
+            (Some(ShowFilter::Like(p)), Some(ast::Expr { kind: ExprKind::And(all), .. })) => {
+                if let Some(ExprKind::Like { pattern, .. }) = all.last_mut().map(|e| &mut e.kind) {
                     pattern.kind = ExprKind::Literal(Literal::String { value: p.clone(), charset: None });
                 }
             }
+            _ => {}
         }
         self.select(&q, &[], more, sink).await
     }
@@ -192,7 +196,7 @@ impl Session {
              CREATED AS Created, SQL_MODE AS sql_mode, DEFINER AS Definer, CHARACTER_SET_CLIENT AS character_set_client, COLLATION_CONNECTION AS collation_connection, \
              DATABASE_COLLATION AS `Database Collation` FROM information_schema.TRIGGERS WHERE EVENT_OBJECT_SCHEMA = {}", string(schema),
         );
-        self.show_from(&query, "`Table`", filter, more, sink).await
+        self.show_from(&query, "EVENT_OBJECT_TABLE", filter, more, sink).await
     }
 
     pub(crate) async fn show_events(&mut self, schema: &str, filter: Option<&ShowFilter>, more: bool, sink: &mut dyn Sink) -> Result<()> {
@@ -202,7 +206,7 @@ impl Session {
              CHARACTER_SET_CLIENT AS character_set_client, COLLATION_CONNECTION AS collation_connection, DATABASE_COLLATION AS `Database Collation` \
              FROM information_schema.EVENTS WHERE EVENT_SCHEMA = {}", string(schema),
         );
-        self.show_from(&query, "Name", filter, more, sink).await
+        self.show_from(&query, "EVENT_NAME", filter, more, sink).await
     }
 
     pub(crate) async fn show_routines(&mut self, kind: Kind, filter: Option<&ShowFilter>, more: bool, sink: &mut dyn Sink) -> Result<()> {
@@ -211,7 +215,7 @@ impl Session {
              CREATED AS Created, SECURITY_TYPE AS Security_type, ROUTINE_COMMENT AS Comment, CHARACTER_SET_CLIENT AS character_set_client, \
              COLLATION_CONNECTION AS collation_connection, DATABASE_COLLATION AS `Database Collation` FROM information_schema.ROUTINES WHERE ROUTINE_TYPE = '{}'", kind.sql(),
         );
-        self.show_from(&query, "Name", filter, more, sink).await
+        self.show_from(&query, "ROUTINE_NAME", filter, more, sink).await
     }
 
     // -- information_schema

@@ -427,10 +427,9 @@ impl Compiler {
             }
             S::Set(items) => {
                 for i in items {
-                    if let ast::SetItem::Variable { scope: None, base: None, name, .. } = i {
-                        if self.declared(name).is_err() {
-                            crate::vars::exists(&name.name)?;
-                        }
+                    match i {
+                        ast::SetItem::Variable { scope: None, base: None, name, .. } if self.declared(name).is_err() => crate::vars::exists(&name.name)?,
+                        _ => {}
                     }
                 }
             }

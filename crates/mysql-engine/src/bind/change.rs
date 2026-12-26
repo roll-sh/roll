@@ -62,7 +62,7 @@ pub enum Source {
 
 impl Binder<'_> {
     pub fn insert(&mut self, i: &ast::Insert) -> Bound<Insert> {
-        let Destination { table, alias, names, all, check } = self.into_what(i)?;
+        let Destination { table, alias, names, all, check } = self.insert_target(i)?;
         if !i.partitions.is_empty() {
             return Err(Error::new(1747, "PARTITION () clause on non partitioned table").into());
         }
@@ -310,14 +310,14 @@ impl Binder<'_> {
     }
 
     /// The table an INSERT writes, by its own name or a view's.
-    fn into_what(&mut self, i: &ast::Insert) -> Bound<Destination> {
+    fn insert_target(&mut self, i: &ast::Insert) -> Bound<Destination> {
         let n = self.name(&i.table)?;
         let table = match self.relations.get(&n) {
             None => return Err(Fail::Missing(vec![n])),
             Some(None) => return Err(Error::new(1146, format!("Table '{}.{}' doesn't exist", n.schema, n.name)).into()),
             Some(Some(r)) => match &**r {
                 Relation::Table(t) => Arc::new(t.clone()),
-                Relation::View(v) => return self.into_view(i, v, n),
+                Relation::View(v) => return self.insert_through(i, v, n),
                 Relation::Made(..) => return Err(Error::new(1044, format!("Access denied to database '{}'", n.schema)).into()),
             },
         };
@@ -326,7 +326,7 @@ impl Binder<'_> {
         Ok(Destination { alias: table.name.clone(), table, names, all, check: None })
     }
 
-    fn into_view(&mut self, i: &ast::Insert, v: &catalog::View, name: Name) -> Bound<Destination> {
+    fn insert_through(&mut self, i: &ast::Insert, v: &catalog::View, name: Name) -> Bound<Destination> {
         self.changing = true;
         self.blocks.push(Block::default());
         let bound = self.view(v, name.clone(), name.name.clone(), &mut vec![]);
