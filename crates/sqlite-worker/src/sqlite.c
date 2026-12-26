@@ -100,6 +100,29 @@ sqlite3_int64 roll_sqlite3_rows_read(sqlite3_stmt *s){
   return sum;
 }
 
+/* How many entries of indexes a program wrote. A cursor that it opened to write is an index's, not one of its own temporary
+** tables'; the entries of a WITHOUT ROWID table's own index are its rows, which are counted as changes. */
+static void index_entries(const Op *aOp, int nOp, u64 *inserted, u64 *deleted){
+  int i, j;
+  for(i=0; i<nOp; i++){
+    const Op *op = &aOp[i];
+    if( op->opcode!=OP_IdxInsert && op->opcode!=OP_IdxDelete ) continue;
+    if( op->nExec==0 || (op->opcode==OP_IdxInsert && (op->p5 & OPFLAG_NCHANGE)) ) continue;
+    for(j=0; j<nOp && !(aOp[j].opcode==OP_OpenWrite && aOp[j].p1==op->p1); j++){}
+    if( j<nOp ) *(op->opcode==OP_IdxInsert ? inserted : deleted) += op->nExec;
+  }
+}
+
+/* The same for a statement that ran, with its triggers and foreign keys. One that's moved counts once. */
+sqlite3_int64 roll_sqlite3_index_rows(sqlite3_stmt *s){
+  Vdbe *v = (Vdbe*)s;
+  SubProgram *p;
+  u64 inserted = 0, deleted = 0;
+  index_entries(v->aOp, v->nOp, &inserted, &deleted);
+  for(p=v->pProgram; p; p=p->pNext) index_entries(p->aOp, p->nOp, &inserted, &deleted);
+  return (sqlite3_int64)(inserted>deleted ? inserted : deleted);
+}
+
 /* A function for the tests of the confinement: what a tenant could do had SQLite a bug that ran their code. */
 W(int, sqlite3_create_function_v2, (sqlite3 *db, const char *z, int n, void (*f)(sqlite3_context*, int, sqlite3_value**)), (db, z, n, SQLITE_UTF8, 0, f, 0, 0, 0))
 W(const unsigned char*, sqlite3_value_text, (sqlite3_value *v), (v))

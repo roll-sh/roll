@@ -323,6 +323,21 @@ async fn what_is_read_and_written_is_counted() {
     assert_eq!(run(&mut c, "SELECT * FROM t WHERE n = 7").await.unwrap().ran.rows_read, 500);
     assert_eq!(run(&mut c, "SELECT * FROM t WHERE id = 7").await.unwrap().ran.rows_read, 1);
     assert_eq!(run(&mut c, "SELECT * FROM t WHERE id BETWEEN 10 AND 19").await.unwrap().ran.rows_read, 10);
+    // An index's entries are written too: one for each row, also when the row moves in it.
+    assert_eq!(run(&mut c, "CREATE INDEX by_n ON t(n)").await.unwrap().ran.rows_written, 500);
+    for (sql, written) in [
+        ("INSERT INTO t(n) VALUES (1000), (1001)", 4),
+        ("UPDATE t SET n = n + 5000 WHERE id <= 10", 20),
+        ("DELETE FROM t WHERE id > 490", 24),
+        ("CREATE TABLE w(k PRIMARY KEY, v) WITHOUT ROWID", 0),
+        ("INSERT INTO w SELECT DISTINCT id % 10, 0 FROM t", 10),
+        ("UPDATE w SET v = 1 WHERE k < 5", 5),
+        ("CREATE TRIGGER tr AFTER INSERT ON w BEGIN INSERT INTO t(n) VALUES (new.k); END", 0),
+        ("INSERT INTO w VALUES (77, 0)", 3),
+    ] {
+        assert_eq!(run(&mut c, sql).await.unwrap().ran.rows_written, written, "{sql}");
+    }
+    assert_eq!(one(&mut c, "SELECT sqlite_version()").await, text(sqlite_version()));
     let short = Bounds { answer_bytes: 200, truncate: true, ..BOUNDS };
     let a = c.execute(Statement::new("SELECT * FROM t", vec![]), short).await.unwrap();
     assert!(a.ran.truncated && a.rows.len() < 20, "{} rows", a.rows.len());

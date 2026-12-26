@@ -33,6 +33,14 @@ pub use wire::{Bounds, Column, Description, Done, PAGE, Ran, SqlError, State, St
 #[cfg(unix)]
 pub use worker::{Probe, is_worker, worker_main, worker_main_with};
 
+/// The version of the SQLite that tenants have.
+pub fn sqlite_version() -> &'static str {
+    libsqlite3_sys::SQLITE_VERSION.to_str().unwrap_or_default()
+}
+
+/// What it has beyond SQLite's defaults.
+pub const EXTENSIONS: &[&str] = &["fts3", "fts5", "geopoly", "json", "math", "rtree", "vec"];
+
 /// The variable that makes a process a worker. Its value is the worker's [`Limits`].
 const MARK: &str = "ROLL_SQLITE_WORKER";
 
