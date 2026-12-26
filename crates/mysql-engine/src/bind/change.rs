@@ -312,10 +312,11 @@ impl Binder<'_> {
                 None => None,
             };
 
+            f.local = matches!(self.settings.env.zone, mysql_types::Zone::Named(_));
             self.place_keys(&mut f.items)?;
             let parts = self.part_values(&f.items)?;
-            put_parts(&mut f, &parts);
-            by.iter_mut().for_each(|o| put_part(&mut o.expr, &parts));
+            put_parts(&mut f, &parts, self.types);
+            by.iter_mut().for_each(|o| put_part(&mut o.expr, &parts, self.types));
             let b = self.block();
             let width = b.width;
             let mut tables = Vec::with_capacity(changed.len());

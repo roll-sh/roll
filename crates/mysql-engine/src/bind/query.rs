@@ -312,10 +312,12 @@ impl Binder<'_> {
 
         self.place_keys(&mut from.items)?;
         let parts = self.part_values(&from.items)?;
+        let types = self.types;
         let b = self.blocks.last_mut().unwrap();
         from.width = b.width;
         from.limit = limit.as_ref().map(wanted);
         from.straight = s.options.straight_join;
+        from.local = matches!(self.settings.env.zone, mysql_types::Zone::Named(_));
         let (mut keys, mut aggregates) = (std::mem::take(&mut b.keys), std::mem::take(&mut b.aggregates));
         let mut windows = std::mem::take(&mut b.windows);
 
@@ -326,8 +328,8 @@ impl Binder<'_> {
             over.extend(exprs.iter_mut().chain(&mut having).chain(windows.iter_mut().flat_map(|w| w.exprs_mut())));
         }
         over.iter_mut().for_each(|e| planner::put(e, &merged));
-        over.iter_mut().for_each(|e| put_part(e, &parts));
-        put_parts(&mut from, &parts);
+        over.iter_mut().for_each(|e| put_part(e, &parts, types));
+        put_parts(&mut from, &parts, types);
         planner::unnest(&mut from, &b.subqueries);
         from.used = over.iter().map(|e| &**e).chain(from.conditions()).flat_map(|e| e.slots()).chain(b.lent.iter().copied()).filter(|s| *s < from.width).collect();
         b.width = from.width;

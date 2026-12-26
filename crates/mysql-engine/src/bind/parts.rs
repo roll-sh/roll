@@ -38,17 +38,33 @@ impl Binder<'_> {
     }
 }
 
-pub(super) fn put_parts(from: &mut From, parts: &[Part]) {
-    from.conditions_mut().into_iter().for_each(|e| put_part(e, parts));
+pub(super) fn put_parts(from: &mut From, parts: &[Part], types: typing::Typing<'_>) {
+    from.conditions_mut().into_iter().for_each(|e| put_part(e, parts, types));
 }
 
-pub(super) fn put_part(e: &mut Expr, parts: &[Part]) {
+pub(super) fn put_part(e: &mut Expr, parts: &[Part], types: typing::Typing<'_>) {
     if parts.is_empty() {
         return;
     }
-    e.change(&mut |e| {
-        if let Some((_, slot)) = parts.iter().find(|(p, _)| same(p, e)) {
+    let put = |e: &mut Expr| match parts.iter().find(|(p, _)| same(p, e)) {
+        Some((_, slot)) => {
             e.kind = ExprKind::Slot(*slot);
+            true
+        }
+        None => false,
+    };
+    e.change(&mut |e| {
+        // A constant beside a column is read as the column's type: an index can be asked for it then.
+        let again = match &mut e.kind {
+            ExprKind::Compare(op, a, b, _) => (put(a) | put(b)).then(|| types.compare(*op, (**a).clone(), (**b).clone())),
+            ExprKind::In(a, list, _) => put(a).then(|| types.in_list((**a).clone(), list.iter().map(|(e, _)| e.clone()).collect())),
+            _ => {
+                put(e);
+                None
+            }
+        };
+        if let Some(Ok(new)) = again {
+            *e = new;
         }
     });
 }
@@ -59,13 +75,13 @@ fn same(a: &Expr, b: &Expr) -> bool {
     match (&a.kind, &b.kind) {
         (ExprKind::Const(x), ExprKind::Const(y)) => x == y && a.ty.kind == b.ty.kind,
         (ExprKind::Slot(x), ExprKind::Slot(y)) => x == y,
-        _ if a.ty != b.ty => false,
-        (ExprKind::Cast(x), ExprKind::Cast(y)) => same(x, y),
+        (ExprKind::Cast(x), ExprKind::Cast(y)) => a.ty == b.ty && same(x, y),
         (ExprKind::Call { function: f, args: x }, ExprKind::Call { function: g, args: y }) => match (f.0.name(), g.0.name()) {
             ("json_unquote", "->>") => matches!(&x[..], [Expr { kind: ExprKind::Call { function, args }, .. }] if matches!(function.0.name(), "json_extract" | "->") && all(args, y)),
+            ("cast", _) if a.ty != b.ty => false,
             (f, g) => (f == g || matches!((f, g), ("cast", "date") | ("json_extract", "->"))) && all(x, y),
         },
-        (x, y) => x == y,
+        (x, y) => a.ty == b.ty && x == y,
     }
 }
 

@@ -229,7 +229,8 @@ impl Typing<'_> {
         let nullable = a.nullable || list.iter().any(|e| e.nullable);
         self.common(&std::iter::once(&a).chain(&list).collect::<Vec<_>>(), " IN ")?;
         let list: Vec<_> = list.into_iter().map(|b| {
-            let b = self.fit(b, &a);
+            // (A list of years is compared by rules of its own.)
+            let b = if a.ty.kind == Kind::Year { b } else { self.fit(b, &a) };
             self.by(&a, &b, " IN ").map(|by| (b, by))
         }).collect::<Result<_>>()?;
         let values = self.values(&a, &list)?;

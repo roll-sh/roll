@@ -31,6 +31,12 @@ pub(crate) const HIDDEN: u64 = 1 << 32;
 
 type Params = [(Value, Type)];
 
+/// A statement begins in the transaction. One of a stored function or a trigger reads what the statement
+/// around it reads, also at READ COMMITTED.
+fn begun(tx: &kv_store::Tx, nested: bool) -> kv_store::Savepoint {
+    if nested { tx.savepoint() } else { tx.statement() }
+}
+
 impl Session {
     /// Run one statement and answer it. `text` is its own; `more`: another result follows.
     pub(crate) fn run<'s>(&'s mut self, s: &'s ast::Statement, text: &'s [u8], params: &'s Params, more: bool, sink: &'s mut dyn Sink) -> Deep<'s, Result<()>> {
@@ -105,7 +111,6 @@ impl Session {
                 if *snapshot {
                     self.open_transaction()?;
                     self.transaction.tx.as_ref().expect("just opened").take_snapshot().map_err(from_store)?;
-                    self.takes_snapshot();
                 }
                 self.ok(more, sink).await
             }
@@ -395,10 +400,10 @@ impl Session {
                     What::View(..) | What::Updatable(_) if crate::info::is_system(&n.name.schema) => Some(Arc::new(crate::info::shape(&n.name)?)),
                     _ => self.load(&n.name, mode, n.shared).await?,
                 };
-                if let (Some(at), true) = (self.transaction.snapshot_at, found.is_some()) {
-                self.engine.catalog.seen_since(&n.name, at)?;
-            }
-            relations.insert(n, found);
+                if let (Some(at), true) = (self.transaction.reads_at(), found.is_some()) {
+                    self.engine.catalog.seen_since(&n.name, at)?;
+                }
+                relations.insert(n, found);
             }
         }
     }
@@ -430,15 +435,6 @@ impl Session {
         }
         self.transaction.names.extend(held);
         Ok(found)
-    }
-
-    /// A query that is about to run in the transaction reads its snapshot from now on, at the levels
-    /// that keep one.
-    fn takes_snapshot(&mut self) {
-        let keeps = self.transaction.tx.as_ref().is_some_and(|tx| matches!(tx.isolation(), Isolation::RepeatableRead | Isolation::Serializable));
-        if keeps && self.transaction.snapshot_at.is_none() {
-            self.transaction.snapshot_at = Some(std::time::Instant::now());
-        }
     }
 
     /// Values of expressions beside no table: SET, DO, KILL.
@@ -500,8 +496,9 @@ impl Session {
         let plan = self.bind_with(env, params, Mode::Use, What::Query(q), relations).await?.query();
         self.open_transaction()?;
         let mut inner = self.inside(env, false);
+        let nested = self.programs.nested.is_some();
         let tx = self.transaction.tx.as_deref().expect("just opened");
-        let start = tx.statement();
+        let start = begun(tx, nested);
         let mut cx = Cx::new(tx, env, &mut self.user_vars, &self.killer, &self.engine);
         cx.locks = Some(&mut self.user_locks);
         cx.lock_reads = self.transaction.begun && tx.isolation() == Isolation::Serializable;
@@ -600,8 +597,8 @@ impl Session {
         }
         let results = self.vars.results();
         let columns = columns(&plan, results);
-        self.takes_snapshot();
         let mut inner = self.inside(env, false);
+        let nested = self.programs.nested.is_some();
         let tx = self.transaction.tx.as_deref().expect("just opened");
         let mut cx = Cx::new(tx, env, &mut self.user_vars, &self.killer, &self.engine);
         cx.locks = Some(&mut self.user_locks);
@@ -609,7 +606,7 @@ impl Session {
         cx.lock_reads = self.transaction.begun && tx.isolation() == Isolation::Serializable;
         cx.max_recursion = self.vars.number("cte_max_recursion_depth");
         cx.inner = inner.as_deref_mut();
-        let start = tx.statement();
+        let start = begun(tx, nested);
         let out = deep(send_rows(&mut cx, &plan, &columns, results.map(|c| c.charset()), window, sink)).await;
         let out = undone(tx, start, out);
         self.outside(inner);
@@ -713,8 +710,9 @@ impl Session {
         self.open_transaction()?;
         self.transaction.holds = true;
         let mut inner = self.inside(env, family.members.values().any(|m| m.has_triggers));
+        let nested = self.programs.nested.is_some();
         let tx = self.transaction.tx.as_deref().expect("just opened");
-        let start = tx.statement();
+        let start = begun(tx, nested);
         let mut cx = Cx::new(tx, env, &mut self.user_vars, &self.killer, &self.engine);
         cx.locks = Some(&mut self.user_locks);
         cx.max_recursion = max_recursion;
@@ -727,7 +725,7 @@ impl Session {
                     _ if i.ignore => OnDuplicate::Ignore,
                     _ => OnDuplicate::Fail,
                 };
-                deep(dml::insert(&mut cx, b, &family, &family.members[&name_of(&b.table)], counters.0, counters.1, mode, numbering)).await
+                deep(dml::insert(&mut cx, b, &family, &family.members[&b.table.id], counters.0, counters.1, mode, numbering)).await
             }
             (Meant::Target(t), S::Update(u)) => deep(dml::update(&mut cx, t, &family, u.ignore)).await,
             (Meant::Target(t), S::Delete(d)) => deep(dml::delete(&mut cx, t, &family, d.ignore)).await,
@@ -781,20 +779,21 @@ impl Session {
     /// triggers of `tables` fire: a cascade fires none.
     async fn family(&mut self, env: &Env, tables: Vec<Arc<Table>>) -> Result<Family> {
         let checks = self.vars.on("foreign_key_checks");
-        let changed: Vec<Name> = tables.iter().map(|t| name_of(t)).collect();
+        let changed: Vec<u32> = tables.iter().map(|t| t.id).collect();
+        let is_temporary = |own: &crate::temporary::Temporary, t: &Table| own.table(&name_of(t)).is_some_and(|own| own.id == t.id);
         let mut family = Family { checks, ..Family::default() };
         let hides = |rights: &crate::access::rights::Rights, n: &Name| !rights.sees_table(n);
         // With each, whether its rows change: only then do its own children matter. A table met as a
         // parent first and as a child later is gone through again.
-        let mut seen: std::collections::HashMap<Name, bool> = tables.iter().map(|t| (name_of(t), true)).collect();
+        let mut seen: std::collections::HashMap<Name, bool> = tables.iter().filter(|t| !is_temporary(&self.temporary, t)).map(|t| (name_of(t), true)).collect();
         let mut next: Vec<_> = tables.into_iter().map(|t| (t, true)).collect();
         while let Some((t, changes)) = next.pop() {
             let me = name_of(&t);
-            if !changes && family.members.contains_key(&me) {
+            if !changes && family.members.contains_key(&t.id) {
                 continue;
             }
             // (A temporary table has no children: they are those of the table it hides.)
-            let temporary = self.temporary.table(&me).is_some_and(|own| own.id == t.id);
+            let temporary = is_temporary(&self.temporary, &t);
             let children = if checks && changes && !temporary { self.engine.catalog.children(&me).await?.to_vec() } else { vec![] };
             if checks {
                 for (n, changes) in children.iter().map(|n| (n.clone(), true)).chain(t.foreign_keys.iter().map(|f| (parent_of(f), false))) {
@@ -812,10 +811,13 @@ impl Session {
                 }
             }
             let rules = self.bind_rules(env, &t).await?;
-            let has_triggers = !t.triggers.is_empty() && changed.contains(&me);
+            let has_triggers = !t.triggers.is_empty() && changed.contains(&t.id);
             let mut rows = Rows::new(t)?;
             rows.noted = self.engine.watched.of(rows.table.id, self.login.connection_id);
-            family.members.insert(me, Arc::new(Member { rows, rules, children, has_triggers }));
+            if !temporary {
+                family.named.insert(me, rows.table.id);
+            }
+            family.members.insert(rows.table.id, Arc::new(Member { rows, rules, children, has_triggers }));
         }
         Ok(family)
     }

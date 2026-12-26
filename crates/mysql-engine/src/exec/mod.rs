@@ -33,7 +33,7 @@ use crate::walk::{Deep, nested};
 use kv_store::Tx;
 use mysql_types::codec::{KeyPart, encode_key};
 use mysql_types::compare::As;
-use mysql_types::{Env, Error, Result, Row, Type, Value, cast};
+use mysql_types::{Env, Error, Json, Result, Row, Type, Value, cast};
 use scan::ScanCursor;
 pub use scan::{Place, place};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -682,14 +682,50 @@ pub fn key_part(v: &Value, ty: &Type, by: &By, env: &mut Env, out: &mut Vec<u8>)
 /// Bytes that are equal when two values of the type are: for groups and duplicates, NULL among them.
 fn one_key(v: &Value, ty: &Type, out: &mut Vec<u8>) -> Result<()> {
     if let Value::Json(j) = v {
-        // Equal numbers are written alike, and members are sorted.
-        let text = j.to_string();
+        let mut text = String::new();
+        json_key(j, &mut text);
         out.push(1);
         out.extend_from_slice(&(text.len() as u32).to_be_bytes());
         out.extend_from_slice(text.as_bytes());
         return Ok(());
     }
     encode_key(v, &KeyPart { ty: ty.clone(), prefix: None, desc: false }, out)
+}
+
+/// A document as text that equal ones share: numbers that are equal are written alike, members are sorted.
+fn json_key(j: &Json, out: &mut String) {
+    use std::fmt::Write;
+    match j {
+        Json::Array(list) => {
+            out.push('[');
+            for x in list {
+                json_key(x, out);
+                out.push(',');
+            }
+            out.push(']');
+        }
+        Json::Object(list) => {
+            out.push('{');
+            for (k, x) in list {
+                let _ = write!(out, "{k:?}:");
+                json_key(x, out);
+                out.push(',');
+            }
+            out.push('}');
+        }
+        // A fraction as the shortest text of the nearest DOUBLE, an integer whole.
+        Json::Int(_) | Json::UInt(_) | Json::Decimal(_) | Json::Double(_) => {
+            let text = match j {
+                Json::Double(d) if d.abs() < 1e60 => format!("{}", d + 0.0),
+                _ => j.to_string(),
+            };
+            let short = if text.contains('.') && !text.contains('e') { text.trim_end_matches('0').trim_end_matches('.') } else { &text };
+            out.push_str(if short == "-0" { "0" } else { short });
+        }
+        _ => {
+            let _ = write!(out, "{}:{j}", j.type_name());
+        }
+    }
 }
 
 pub fn row_key(row: &[Value], types: &[Type]) -> Result<Vec<u8>> {

@@ -377,3 +377,21 @@ async fn a_dropped_temporary_table_leaves_no_rows() {
     let mut rows = tx.scan(kv_store::Span::prefix(vec![16]).into(), Default::default()).unwrap();
     assert_eq!(rows.next_batch().await.unwrap().len(), 1);
 }
+
+/// A view reads the table that a temporary one of its name hides: a statement can change either beside the other.
+#[tokio::test]
+async fn a_temporary_table_and_the_one_it_hides_are_two() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE w (id INT PRIMARY KEY, a INT, KEY a (a)); INSERT INTO w VALUES (1, 10), (2, 20); CREATE VIEW v AS SELECT id, a FROM w; CREATE TEMPORARY TABLE w (id INT PRIMARY KEY, a INT, KEY a (a)); INSERT INTO w VALUES (1, 100), (2, 200)").await;
+    for (sql, is) in [
+        ("UPDATE w JOIN v ON v.id = w.id SET w.a = w.a + 1, v.a = v.a + 2", "ok 4"),
+        ("SELECT a FROM w FORCE INDEX (a) WHERE a > 0", "101\n201"),
+        ("SELECT a FROM v ORDER BY a", "12\n22"),
+        ("DELETE w, v FROM w JOIN v ON v.id = w.id WHERE w.id = 1", "ok 2"),
+        ("SELECT id FROM w UNION ALL SELECT id FROM v", "2\n2"),
+        ("DROP TEMPORARY TABLE w; SELECT id, a FROM w FORCE INDEX (a) WHERE a > 0", "ok 0\n2|22"),
+    ] {
+        assert_eq!(c.run(sql).await, is, "{sql}");
+    }
+}

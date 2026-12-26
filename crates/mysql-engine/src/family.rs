@@ -30,10 +30,13 @@ pub struct Member {
     pub has_triggers: bool,
 }
 
-/// By name. The table a statement changes is always one; with `foreign_key_checks = 0` alone.
+/// By the table's id: a temporary table and the one it hides have one name, and a view reads the hidden
+/// one. The table a statement changes is always one; with `foreign_key_checks = 0` alone.
 #[derive(Default)]
 pub struct Family {
-    pub members: HashMap<Name, Arc<Member>>,
+    pub members: HashMap<u32, Arc<Member>>,
+    /// Those that foreign keys can mean, which no temporary table is.
+    pub named: HashMap<Name, u32>,
     /// `foreign_key_checks`
     pub checks: bool,
     /// Tables of it that whoever changes rows knows nothing of: an error doesn't tell of them.
@@ -42,6 +45,12 @@ pub struct Family {
 
 /// Cascades in cascades: the server's limit.
 const MAX_DEPTH: usize = 15;
+
+impl Family {
+    fn named(&self, n: &Name) -> Option<&Member> {
+        self.members.get(self.named.get(n)?).map(|m| &**m)
+    }
+}
 
 pub fn name_of(t: &Table) -> Name {
     Name { schema: t.schema.clone(), name: t.name.clone() }
@@ -95,7 +104,7 @@ fn entries(m: &Member, columns: &[u32], values: &[(Value, Type)], cx: &mut Cx<'_
         let v = match place(v, from, &part.ty, cx.env)? {
             _ if *from == part.ty => v.clone(),
             Place::At(v) => v,
-            Place::Under | Place::Over => return Ok(None),
+            Place::Beside(..) | Place::Under | Place::Over => return Ok(None),
         };
         encode_key(&v, part, &mut key)?;
     }
@@ -121,7 +130,7 @@ pub async fn has_parents(family: &Family, m: &Member, row: &[Value], before: Opt
             continue;
         }
         let failed = || fails(family, 1452, "add or update a child row", &m.rows.table, f);
-        let parent = family.members.get(&parent_of(f)).ok_or_else(failed)?;
+        let parent = family.named(&parent_of(f)).ok_or_else(failed)?;
         let columns = parent_columns(&parent.rows.table, f);
         let (index, key) = entries(parent, &columns, &values, cx)?.ok_or_else(failed)?;
         let mut found = cx.tx.scan_locked(scan(parent, index, key, LockMode::Shared)).map_err(from_store)?;
@@ -152,7 +161,7 @@ pub fn tell_children<'s>(family: &'s Family, m: &'s Member, old: &'s [Value], ne
         }
         let me = name_of(&m.rows.table);
         for name in &m.children {
-            let Some(child) = family.members.get(name) else { continue };
+            let Some(child) = family.named(name) else { continue };
             for f in &child.rows.table.foreign_keys {
                 if parent_of(f) != me {
                     continue;

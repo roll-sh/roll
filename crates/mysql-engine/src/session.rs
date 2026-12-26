@@ -83,8 +83,6 @@ pub(crate) struct Transaction {
     pub holds: bool,
     /// While a statement runs: whatever that waits for, the store doesn't take it for idle.
     pub in_use: Option<InUse>,
-    /// When its first query took the snapshot that all of them read.
-    pub snapshot_at: Option<Instant>,
     /// `SET TRANSACTION`, for the next one only.
     pub next: (Option<Isolation>, Option<bool>),
 }
@@ -103,6 +101,12 @@ impl Statement {
 }
 
 impl Transaction {
+    /// When it took the snapshot that all of its queries read, at the levels that keep one.
+    pub fn reads_at(&self) -> Option<Instant> {
+        let tx = self.tx.as_ref().filter(|tx| matches!(tx.isolation(), Isolation::RepeatableRead | Isolation::Serializable))?;
+        tx.snapshot_at()
+    }
+
     /// It holds a lock on the name that is as good as one in `mode`.
     pub fn has(&self, name: &Name, mode: Mode) -> bool {
         self.names.iter().any(|h| (h.mode() == mode || h.mode() == Mode::Alone || mode == Mode::Use) && h.name() == name)

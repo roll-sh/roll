@@ -344,7 +344,7 @@ pub fn column(d: &ast::ColumnDef, id: u32, table: Collation, cx: &mut Context) -
     if d.primary && d.nullable == Some(true) {
         return Err(Error::new(1171, "All parts of a PRIMARY KEY must be NOT NULL; if you need NULL in a key, use UNIQUE instead"));
     }
-    let numeric = ty.is_integer() && !matches!(ty.kind, Kind::Bit | Kind::Year) || ty.is_real();
+    let numeric = ty.is_integer() && !matches!(ty.kind, Kind::Bit | Kind::Year);
     if d.auto_increment && !numeric {
         return Err(Error::new(1063, format!("Incorrect column specifier for column '{name}'")));
     }

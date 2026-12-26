@@ -2,6 +2,7 @@
 
 use super::sort::{Sorter, compare};
 use super::spill::{Kept, List, Reader};
+use super::work::Charge;
 use super::{Block, Cx, one_key, stored};
 use crate::plan::{Edge, Expr, Order, Window, WindowFunction, WindowKind};
 use crate::typing;
@@ -96,8 +97,10 @@ impl WindowFunction {
 
 /// A whole partition, with its functions' values.
 async fn give(mut rows: Vec<Asked>, w: &Window, out: &mut List, cx: &mut Cx<'_>) -> Result<()> {
+    // Their values are in memory twice for a moment, here and in the list.
+    let mut charge = cx.charge();
     for (n, f) in w.functions.iter().enumerate() {
-        let values = partition(&rows, &w.order, n, f, cx).await?;
+        let values = partition(&rows, &w.order, n, f, &mut charge, cx).await?;
         let ty = match &f.kind {
             WindowKind::Aggregate(a) => &a.func.as_ref().expect("a function").0.ty,
             WindowKind::Ranking(_, _, ty) => ty,
@@ -114,7 +117,7 @@ async fn give(mut rows: Vec<Asked>, w: &Window, out: &mut List, cx: &mut Cx<'_>)
 }
 
 /// One function's value for each row of a partition.
-async fn partition(rows: &[Asked], by: &[Order], n: usize, f: &WindowFunction, cx: &mut Cx<'_>) -> Result<Vec<Value>> {
+async fn partition(rows: &[Asked], by: &[Order], n: usize, f: &WindowFunction, charge: &mut Charge, cx: &mut Cx<'_>) -> Result<Vec<Value>> {
     let mut out = Vec::with_capacity(rows.len());
     let mut peers = 0..0;
     let mut groups = 0u64;
@@ -127,7 +130,7 @@ async fn partition(rows: &[Asked], by: &[Order], n: usize, f: &WindowFunction, c
             peers = at..at + rows[at..].iter().take_while(|r| compare(&r.order, &rows[at].order, by).is_eq()).count();
         }
         let args = &rows[at].args[n].0;
-        out.push(match &f.kind {
+        let value = match &f.kind {
             WindowKind::Aggregate(a) => {
                 let frame = frame(rows, by, n, f, at, &peers, cx)?;
                 let func = &a.func.as_ref().expect("a function").0;
@@ -169,7 +172,9 @@ async fn partition(rows: &[Asked], by: &[Order], n: usize, f: &WindowFunction, c
                     w.number(at as u64, rows.len() as u64, &(peers.start as u64..peers.end as u64), groups, buckets)
                 }
             },
-        });
+        };
+        charge.add(value.heap_size())?;
+        out.push(value);
     }
     Ok(out)
 }

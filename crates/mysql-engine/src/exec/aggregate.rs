@@ -175,7 +175,11 @@ impl Collected {
             return Ok(());
         }
         if self.state.is_none() {
-            self.first.get_or_insert_with(|| row.swap_remove(0));
+            if self.first.is_none() {
+                let v = row.swap_remove(0);
+                charge.add(v.heap_size())?;
+                self.first = Some(v);
+            }
             return Ok(());
         }
         if let Some(seen) = &mut self.seen {
@@ -205,7 +209,14 @@ impl Collected {
         if grows {
             charge.add(args.iter().map(|v| v.heap_size() + 16).sum())?;
         }
-        state.add(&f.0, args, env)
+        // The value it holds on to, a MAX's, takes the place of the one before.
+        let before = if let State::One(v) = state { v.heap_size() } else { 0 };
+        state.add(&f.0, args, env)?;
+        if let State::One(v) = state {
+            charge.give(before);
+            charge.add(v.heap_size())?;
+        }
+        Ok(())
     }
 
     pub fn finish(self, a: &Aggregate, env: &mut Env) -> Result<Value> {

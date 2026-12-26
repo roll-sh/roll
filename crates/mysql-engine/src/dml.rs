@@ -11,7 +11,7 @@ use crate::error::from_store;
 use crate::exec::work::Charge;
 use crate::exec::{Cx, Expressions, Reader};
 use crate::bind::rules::Rules;
-use crate::family::{Family, Member, has_parents, name_of, tell_children};
+use crate::family::{Family, Member, has_parents, tell_children};
 use crate::rows::Rows;
 use bytes::Bytes;
 use std::collections::BTreeMap;
@@ -695,7 +695,7 @@ async fn sides<'a>(cx: &mut Cx<'_>, t: &'a Target, family: &'a Family) -> Result
     let mut out = Vec::with_capacity(t.tables.len());
     for at in &t.tables {
         cx.tx.lock_table(at.table.id as u64, TableLock::IntentionExclusive, kv_store::OnLocked::Wait).await.map_err(from_store)?;
-        out.push(Side { at, me: &family.members[&name_of(&at.table)], seen: Default::default(), charge: cx.charge() });
+        out.push(Side { at, me: &family.members[&at.table.id], seen: Default::default(), charge: cx.charge() });
     }
     Ok(out)
 }

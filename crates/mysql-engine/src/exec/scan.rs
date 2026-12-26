@@ -6,9 +6,10 @@ use crate::error::from_store;
 use crate::plan::{self, Access, Scan, Wait};
 use crate::rows::{Rows, Wanted};
 use bytes::Bytes;
-use kv_store::{Cursor, Direction, KeyRange, LockCursor, LockMode, LockScan, OnLocked, ScanOptions};
+use kv_store::{Cursor, Direction, Isolation, KeyRange, LockCursor, LockMode, LockScan, OnLocked, ScanOptions};
 use mysql_types::codec::{KeyPart, encode_key};
-use mysql_types::{Env, Error, Kind, Result, Row, Type, Value, cast};
+use mysql_types::{Env, Error, Kind, Result, Row, Type, Value, Zone, cast};
+use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::ops::Bound;
 use std::sync::Arc;
@@ -171,7 +172,9 @@ impl ScanCursor {
         let mut out = Vec::with_capacity(batch.len());
         // The snapshot still has the entries of rows this transaction changed itself, beside their new
         // ones: then an entry counts only when it is the one its row has now.
-        let own = self.scan.index != 0 && cx.tx.has_writes();
+        // And what others have written is read as it is, an entry before its row or after it.
+        let uncommitted = self.scan.index != 0 && cx.tx.isolation() == Isolation::ReadUncommitted;
+        let own = self.scan.index != 0 && cx.tx.has_writes() || uncommitted;
         let through = own || self.scan.index != 0 && !self.scan.covering;
         let mut found = VecDeque::new();
         // Rows are fetched by a few megabytes at a time, whatever each of them turns out to have.
@@ -191,7 +194,7 @@ impl ScanCursor {
             let mut row = self.base.clone();
             match found.pop_front() {
                 Some(Some(stored)) if own && !self.is_entry(&stored, key, value)? => continue,
-                Some(None) if own => continue,
+                Some(None) if own || uncommitted => continue,
                 Some(Some(stored)) => self.fill(&stored, &mut row)?,
                 // An entry without its row: both are written in one transaction, and read in one snapshot.
                 Some(None) => return Err(Error::new(1712, format!("Index {} is corrupted", self.scan.table.indexes[self.scan.index].name))),
@@ -282,6 +285,8 @@ fn on_locked(l: plan::Lock) -> OnLocked {
 /// Where a value lies among those a key part can have.
 pub enum Place {
     At(Value),
+    /// The part can't have the value itself. This is the one next to it, and whether it is above.
+    Beside(Value, bool),
     /// Under all of them, above all of them.
     Under,
     Over,
@@ -303,10 +308,28 @@ pub fn place(v: &Value, from: &Type, to: &Type, env: &mut Env) -> Result<Place> 
     Ok(match to.kind {
         Kind::Decimal => {
             let d = cast::to_decimal(v, from, env)?;
-            match d.fits(to.length, to.scale) {
-                true => Place::At(Value::Decimal(d.round(to.scale).unwrap_or(d))),
-                false if d.is_negative() => Place::Under,
-                false => Place::Over,
+            let kept = d.round(to.scale).unwrap_or(d);
+            match kept.cmp(&d) {
+                _ if !kept.fits(to.length, to.scale) => if d.is_negative() { Place::Under } else { Place::Over },
+                Ordering::Equal => Place::At(Value::Decimal(kept)),
+                c => Place::Beside(Value::Decimal(kept), c.is_gt()),
+            }
+        }
+        // With all its digits, and with those the part has.
+        Kind::DateTime | Kind::Timestamp | Kind::Date | Kind::Time if from.is_temporal() => {
+            let kind = if to.kind == Kind::Time { Kind::Time } else { Kind::DateTime };
+            let whole = cast::cast(v, from, &Type::temporal(kind, 6), env)?;
+            let kept = cast::cast(&whole, &Type::temporal(kind, 6), &Type::temporal(kind, to.scale), env)?;
+            let own = cast::cast(&whole, &Type::temporal(kind, 6), to, env)?;
+            let c = match (&kept, &whole) {
+                (Value::DateTime(a), Value::DateTime(b)) => a.cmp(b),
+                (Value::Time(a), Value::Time(b)) => a.cmp(b),
+                _ => Ordering::Equal,
+            };
+            match own {
+                Value::Null => Place::Under,
+                own if c.is_eq() => Place::At(own),
+                own => Place::Beside(own, c.is_gt()),
             }
         }
         _ if to.is_string() => Place::At(Value::Bytes(cast::to_collation(v, from, to.collation, env)?)),
@@ -317,6 +340,16 @@ pub fn place(v: &Value, from: &Type, to: &Type, env: &mut Env) -> Result<Place> 
             v => Place::At(v),
         },
     })
+}
+
+/// A clock that is put back goes through some local times twice: a bound of UTC is as far out as that can
+/// be, and the condition stays.
+fn apart(v: Value, is_low: bool, env: &Env) -> Value {
+    const MOST: i64 = 3 * 3600 * 1_000_000;
+    match (v, &env.zone) {
+        (Value::Timestamp(t), Zone::Named(_)) => Value::Timestamp(if is_low { t - MOST } else { t + MOST }),
+        (v, _) => v,
+    }
 }
 
 /// The key of a range's equal parts; `None` when no entry can have it.
@@ -359,9 +392,17 @@ fn range(prefix: Vec<u8>, part: Option<&KeyPart>, low: Option<(Value, &Type, boo
         }
         Ok(match place(&v, ty, &part.ty, env)? {
             Place::At(v) => {
+                let v = if part.ty.kind == Kind::Timestamp { apart(v, is_low, env) } else { v };
                 let mut k = prefix.clone();
                 encode_key(&v, part, &mut k)?;
                 Some(Some((k, included)))
+            }
+            // What is above the value begins with the next one, or after the one before.
+            Place::Beside(v, above) => {
+                let v = if part.ty.kind == Kind::Timestamp { apart(v, is_low, env) } else { v };
+                let mut k = prefix.clone();
+                encode_key(&v, part, &mut k)?;
+                Some(Some((k, above == is_low)))
             }
             // Under all: no bound for a lower one, and nothing is left for an upper one.
             Place::Under if is_low => Some(None),
