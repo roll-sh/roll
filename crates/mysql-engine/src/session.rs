@@ -698,7 +698,7 @@ impl Session {
 }
 
 /// An isolation level by the name `transaction_isolation` has for it.
-fn level(name: &str) -> Isolation {
+pub(crate) fn level(name: &str) -> Isolation {
     [Isolation::ReadUncommitted, Isolation::ReadCommitted, Isolation::Serializable].into_iter().find(|i| level_name(*i) == name).unwrap_or(Isolation::RepeatableRead)
 }
 

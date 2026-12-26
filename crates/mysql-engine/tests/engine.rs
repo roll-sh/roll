@@ -943,3 +943,42 @@ async fn a_query_ends_when_its_time_is_over() {
     assert!(began.elapsed() < std::time::Duration::from_secs(5));
     assert_eq!(c.run("SET max_execution_time = 50; DO SLEEP(0.2); SELECT 1").await, "ok 0\nok 0\n1");
 }
+
+/// What 8.4.13 answers. Reads of a statement that sets or changes something lock the rows and take no snapshot.
+#[tokio::test]
+async fn reads_for_a_change_lock_and_take_no_snapshot() {
+    let s = Server::start().await;
+    let (mut c, mut other) = (s.connect(Some("test")).await, s.connect(Some("test")).await);
+    c.run("CREATE TABLE a (id INT PRIMARY KEY, v INT); CREATE TABLE b (id INT PRIMARY KEY, v INT); CREATE TABLE z (n INT); INSERT INTO a VALUES (1, 1), (2, 2); INSERT INTO b VALUES (1, 1)").await;
+    other.run("SET innodb_lock_wait_timeout = 1").await;
+    let waits = "1205 Lock wait timeout exceeded; try restarting transaction";
+    for (level, first, locks) in [
+        ("REPEATABLE READ", "SET @n = (SELECT v FROM a WHERE id = 1)", true),
+        ("REPEATABLE READ", "DO (SELECT v FROM a WHERE id = 1)", true),
+        ("REPEATABLE READ", "INSERT INTO z SELECT v FROM a WHERE id = 1", true),
+        ("REPEATABLE READ", "UPDATE b SET v = 5 WHERE id = (SELECT v FROM a WHERE id = 1)", true),
+        ("REPEATABLE READ", "SELECT v FROM a WHERE id = 1 INTO @n", false),
+        ("READ COMMITTED", "SET @n = (SELECT v FROM a WHERE id = 1)", true),
+        ("READ COMMITTED", "INSERT INTO z SELECT v FROM a WHERE id = 1", false),
+        ("READ COMMITTED", "DELETE FROM b WHERE id = (SELECT v FROM a WHERE id = 1)", true),
+    ] {
+        let what = format!("{first} at {level}");
+        c.run(&format!("SET SESSION TRANSACTION ISOLATION LEVEL {level}; BEGIN")).await;
+        assert!(c.run(first).await.starts_with("ok"), "{what}");
+        assert_eq!(other.run("UPDATE a SET v = v WHERE id = 1").await, if locks { waits } else { "ok 0" }, "{what}");
+        other.run("INSERT INTO a VALUES (3, 3)").await;
+        // Seen by the first plain read, unless that was there already.
+        let seen = if first.starts_with("SELECT") { "2" } else { "3" };
+        assert_eq!(c.run("SELECT COUNT(*) FROM a").await, seen, "{what}");
+        c.run("ROLLBACK").await;
+        other.run("DELETE FROM a WHERE id = 3").await;
+    }
+    for (sql, is) in [
+        ("CREATE TABLE p (id INT PRIMARY KEY, up INT, d DATE, KEY d (d)); INSERT INTO p (id, d) VALUES (1, '2024-01-01')", "ok 0\nok 1"),
+        ("UPDATE p x JOIN p y ON y.up = x.id SET x.id = x.id + 1, y.up = 3", "1706 Primary key/partition key update is not allowed since the table is updated both as 'x' and 'y'."),
+        ("UPDATE p x JOIN p y ON y.up = x.id SET x.id = x.id + 1", "ok 0"),
+        ("SELECT id FROM p WHERE d IN ('x', '2024-01-01')", "1"),
+    ] {
+        assert_eq!(c.run(sql).await, is, "{sql}");
+    }
+}

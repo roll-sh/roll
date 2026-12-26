@@ -336,3 +336,13 @@ async fn nothing_panics() {
     let after = run(&mut s, "SELECT * FROM t").await;
     assert!(bad.is_empty(), "{}\nafterwards: {after}", bad.join("\n"));
 }
+
+/// Many texts made of each of many rows, and very many of one: small ones that are much together.
+#[tokio::test(flavor = "multi_thread")]
+async fn many_values_of_a_row() {
+    let n = Node::start().await;
+    let list: Vec<String> = (0..4000).map(|i| format!("REPEAT(CHAR(65 + n % 26), {})", 900 + i % 50)).collect();
+    let (rows, ..) = peak(&n, &format!("{} SELECT {} FROM q", numbers(200), list.join(", "))).await;
+    let (arrays, ..) = peak(&n, &format!("SET cte_max_recursion_depth = 1000000; {} SELECT JSON_LENGTH(JSON_ARRAYAGG(n)) FROM q", numbers(300_000))).await;
+    assert!(rows < MOST && arrays < MOST, "200 rows of 4,000 texts take {rows} MB, an array of 300,000 numbers {arrays} MB");
+}

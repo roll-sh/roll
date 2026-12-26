@@ -233,6 +233,19 @@ impl Binder<'_> {
                 });
                 set.push((n, c, given));
             }
+            // A row that moves by one name of its table can't be found by the other.
+            let block = b.blocks.last().unwrap();
+            for (n, x) in changed.iter().enumerate() {
+                for (m, y) in changed.iter().enumerate().skip(n + 1) {
+                    let (Some(t), Some(u)) = (block.stored(x.table), block.stored(y.table)) else { continue };
+                    let moves = |(side, at, _): &(usize, usize, Given)| (*side == n || *side == m) && keeps_place(t, *at);
+                    if t.id == u.id && set.iter().any(moves) {
+                        let (first, second) = if x.table < y.table { (x, y) } else { (y, x) };
+                        let name = |c: &Changed| block.tables[c.table].alias.clone();
+                        return Err(Error::new(1706, format!("Primary key/partition key update is not allowed since the table is updated both as '{}' and '{}'.", name(first), name(second))).into());
+                    }
+                }
+            }
             Ok(changed)
         })?;
         Ok(Target { tables, query, set })
@@ -524,6 +537,13 @@ impl Binder<'_> {
 struct Changed {
     table: usize,
     view: Option<usize>,
+}
+
+/// Where a row is kept depends on the column: it is in the key that keeps the rows, or tells the partition.
+fn keeps_place(t: &catalog::Table, column: usize) -> bool {
+    let c = &t.columns[column];
+    let in_key = t.clustered().kind != catalog::IndexKind::Hidden && t.clustered().parts.iter().any(|p| p.column == c.id);
+    in_key || t.partitioning.as_ref().is_some_and(|p| p.columns(&t.as_written()).iter().any(|n| same_name(n, &c.name)))
 }
 
 impl Table {

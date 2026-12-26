@@ -207,7 +207,9 @@ impl Collected {
         // Only the ones that keep their rows grow.
         let grows = matches!(state, State::Text { .. } | State::Array(_) | State::Object(_));
         if grows {
-            charge.add(args.iter().map(|v| v.heap_size() + 16).sum())?;
+            // A document's elements are in a list that doubles.
+            let each = if let State::Text { .. } = state { 16 } else { 2 * size_of::<(Box<str>, mysql_types::Json)>() };
+            charge.add(args.iter().map(|v| v.heap_size() + each).sum())?;
         }
         // The value it holds on to, a MAX's, takes the place of the one before.
         let before = if let State::One(v) = state { v.heap_size() } else { 0 };

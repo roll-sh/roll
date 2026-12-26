@@ -228,6 +228,9 @@ impl Binder<'_> {
         }
 
         let items = self.items(&s.items, &star)?;
+        if items.len() > MOST_COLUMNS {
+            return Err(Error::new(1117, "Too many columns").into());
+        }
         self.block().aliases = items.iter().map(|i| (i.name.clone(), i.ast.clone())).collect();
 
         if s.options.no_cache {
@@ -885,6 +888,9 @@ impl Binder<'_> {
         Ok(slots)
     }
 }
+
+/// What a query answers has as many columns as a table can, at most.
+const MOST_COLUMNS: usize = 4096;
 
 pub(super) struct ListItem {
     name: String,

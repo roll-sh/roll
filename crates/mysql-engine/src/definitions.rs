@@ -19,7 +19,7 @@ use crate::online::{self, Maker};
 use crate::engine::Engine;
 use crate::rows::Rows;
 use crate::session::{Session, now_micros, unknown_database};
-use kv_store::{LockMode, ScanOptions};
+use kv_store::{Isolation, LockMode, ScanOptions};
 use mysql_parser::ast::{self, DatabaseOption, StatementKind as S};
 use crate::exec::Cx;
 use mysql_types::{Collation, Env, Error, Kind, Result, Value, cast};
@@ -383,7 +383,10 @@ impl Session {
         let auto = t.columns.iter().position(|c| c.auto_increment);
         let counter = self.engine.db.counter(t.id as u64).await.map_err(from_store)?;
         let hidden = self.engine.db.counter(t.id as u64 | crate::statement::HIDDEN).await.map_err(from_store)?;
+        let level = crate::session::level(&self.vars.text("transaction_isolation")?.unwrap_or_default());
         let mut cx = Cx::new(tx, &mut env, &mut self.user_vars, &self.killer, &self.engine);
+        // As INSERT … SELECT does.
+        cx.lock_reads = matches!(level, Isolation::RepeatableRead | Isolation::Serializable);
         let w = Writer { rows: &to, tx: tx };
         let mut run = crate::exec::Run::new(plan);
         let mut count = 0;

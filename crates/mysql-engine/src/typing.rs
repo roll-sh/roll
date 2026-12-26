@@ -228,10 +228,12 @@ impl Typing<'_> {
         }
         let nullable = a.nullable || list.iter().any(|e| e.nullable);
         self.common(&std::iter::once(&a).chain(&list).collect::<Vec<_>>(), " IN ")?;
+        let several = list.len() > 1;
         let list: Vec<_> = list.into_iter().map(|b| {
             // (A list of years is compared by rules of its own.)
             let b = if a.ty.kind == Kind::Year { b } else { self.fit(b, &a) };
-            self.by(&a, &b, " IN ").map(|by| (b, by))
+            // A text that is no date is an error beside `=`, and in a longer list it is like none.
+            self.by(&a, &b, " IN ").map(|by| (b, if several { By(by.0.lenient()) } else { by }))
         }).collect::<Result<_>>()?;
         let values = self.values(&a, &list)?;
         Ok(truth(ExprKind::In(Box::new(a), list, values), nullable))

@@ -316,6 +316,11 @@ impl Block {
         }
     }
 
+    /// The stored table that one of the block's is.
+    pub(super) fn stored(&self, t: usize) -> Option<&Arc<crate::catalog::Table>> {
+        self.tables[t].columns.first()?.source.as_ref().map(|s| &s.table)
+    }
+
     /// The base table's column that a column is: itself, or what a view's stands for.
     pub(super) fn base(&self, t: usize, c: usize) -> Option<(usize, usize)> {
         let Some(m) = &self.tables[t].merged else { return Some((t, c)) };

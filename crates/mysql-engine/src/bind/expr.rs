@@ -248,7 +248,16 @@ impl Binder<'_> {
                 if name.schema.is_none() && name.name.name.eq_ignore_ascii_case("grouping") {
                     return self.grouping(args);
                 }
-                self.function(name, args)?
+                let mut e = self.function(name, args)?;
+                // `a || b` stands where `a` does. It can only be NULL when they can, which CONCAT() doesn't say.
+                if name.name.name == "concat" && args.len() == 2 && args[0].span == name.name.span {
+                    match &e.kind {
+                        ExprKind::Const(v) => e.nullable = v.is_null(),
+                        ExprKind::Call { args, .. } => e.nullable = args.iter().any(|a| a.nullable),
+                        _ => {}
+                    }
+                }
+                e
             }
             A::Aggregate(a) => self.aggregate(a)?,
             A::Window(w) => self.window_call(w)?,
