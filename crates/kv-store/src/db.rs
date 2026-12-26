@@ -89,7 +89,8 @@ impl Store {
                 // The indexes come while the tenant is being taken over: a round trip less.
                 let levels = Levels::load(&s.state, s.covered, &self.cache);
                 if let Ok(l) = &levels {
-                    for t in l.tables().filter(|t| !t.is_inline()).take(PREFETCH).cloned() {
+                    for t in l.tables().filter(|t| !t.is_inline()).take(PREFETCH) {
+                        let t = t.clone();
                         tokio::spawn(async move { t.index().await.map(drop) });
                     }
                 }

@@ -131,11 +131,7 @@ fn row_conflict(a: LockMode, b: LockMode) -> bool {
 
 fn table_conflict(a: TableLock, b: TableLock) -> bool {
     use TableLock::*;
-    match (a, b) {
-        (Exclusive, _) | (_, Exclusive) => true,
-        (Shared, IntentionExclusive) | (IntentionExclusive, Shared) => true,
-        _ => false,
-    }
+    matches!((a, b), (Exclusive, _) | (_, Exclusive) | (Shared, IntentionExclusive) | (IntentionExclusive, Shared))
 }
 
 fn covers(ranges: &BTreeMap<Cut, Cut>, key: &Bytes) -> bool {

@@ -92,7 +92,7 @@ levels (`level 0` a run a flush, then one run a level, ten times as large each).
 - **A transaction over 8 MiB** spills to sorted files on the node. At commit they are merged into
   tables, uploaded, and named by a small frame; it's acknowledged when the manifest has them.
 - **Locks are InnoDB's**, in memory: `tests/locks/recorded.txt` is what a real 8.4.13 answered to
-  seventy scenarios, and the test compares. Known to differ: less is locked where InnoDB's locks come
+  66 scenarios, and the test compares. Known to differ: less is locked where InnoDB's locks come
   from deleted index entries (REPLACE, and gaps inherited from a rolled back insert).
 - A transaction nobody uses for ten minutes is rolled back (`StoreOptions::tx_idle`): it would keep the
   database awake, and old versions of its rows.
