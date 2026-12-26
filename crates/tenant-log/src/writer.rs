@@ -850,6 +850,9 @@ impl Inner {
                     }
                 }
                 Outcome::Lost => {
+                    // What it told garbage collection is as true in a later one.
+                    self.notes.extend(load.notes.iter().cloned());
+                    self.noting.extend(noting);
                     for b in &load.batches {
                         if let Ok(l) = self.local(&b.id, b.handle) {
                             l.trying = l.trying.max(b.last);
