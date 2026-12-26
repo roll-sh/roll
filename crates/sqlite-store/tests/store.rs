@@ -173,8 +173,71 @@ async fn a_scan_is_read_ahead() {
         assert_eq!(snap.read(&[p]).await.unwrap()[0], image(p as u8), "page {p}");
     }
     let (took, [gets, ..]) = (start.elapsed(), s3.take());
-    assert!(took < TRIP * 45, "{took:?} for 375 blocks");
-    assert!(gets < 60, "{gets} requests");
+    assert!(took < TRIP * 15, "{took:?} for 375 blocks");
+    assert!(gets < 25, "{gets} requests");
+}
+
+/// An inner page of a table's b-tree.
+fn inner(children: &[u32]) -> Bytes {
+    let mut b = vec![0; PAGE];
+    b[0] = 5;
+    let (last, cells) = children.split_last().unwrap();
+    b[3..5].copy_from_slice(&(cells.len() as u16).to_be_bytes());
+    b[8..12].copy_from_slice(&last.to_be_bytes());
+    for (i, child) in cells.iter().enumerate() {
+        let at = PAGE - 5 * (i + 1);
+        b[at..at + 4].copy_from_slice(&child.to_be_bytes());
+        b[12 + 2 * i..14 + 2 * i].copy_from_slice(&(at as u16).to_be_bytes());
+    }
+    b.into()
+}
+
+/// A table's leaves lie between an index's, and sqlite-worker asks for some pages at a time, the next
+/// one and guesses, and keeps what it got: the scan still has several requests on their way, and a
+/// read of one row fetches one leaf.
+#[tokio::test(start_paused = true)]
+async fn a_scan_through_a_tree_is_read_ahead_and_a_point_read_is_not() {
+    let s3 = S3::new(TRIP);
+    let (_store, db) = fresh(&s3, "tree", StoreConfig::default()).await;
+    const COUNT: u32 = 4000;
+    // Pages 3 to 8 lead to the table's leaves: two pages of three from 9 on.
+    let leaves: Vec<u32> = (9..=COUNT).filter(|p| p % 3 > 0).collect();
+    let parts: Vec<&[u32]> = leaves.chunks(leaves.len().div_ceil(6)).collect();
+    let mut pages: Vec<(u32, Bytes)> = (3..).zip(&parts).map(|(p, of)| (p, inner(of))).collect();
+    pages.extend([(1, image(1)), (2, inner(&[3, 4, 5, 6, 7, 8]))]);
+    pages.extend((9..=COUNT).map(|p| (p, image(p as u8))));
+    commit(&db, pages, COUNT).await;
+    db.settled().await;
+    db.close().await.unwrap();
+
+    let store = node(&s3, "tree", StoreConfig::default()).await;
+    let db = store.open("sqlite/a").await.unwrap();
+    let snap = db.snapshot().unwrap();
+    for p in [1, 2, 5] {
+        snap.read(&[p]).await.unwrap();
+    }
+    s3.take();
+    snap.read(&[leaves[1500]]).await.unwrap();
+    tokio::time::sleep(TRIP * 3).await;
+    assert_eq!(s3.take()[0], 1, "one leaf, one request");
+
+    let start = tokio::time::Instant::now();
+    let (mut has, mut expected, mut window) = (std::collections::HashSet::new(), 0, 1);
+    let order = (3..).zip(&parts).flat_map(|(p, of)| [p].into_iter().chain(of.iter().copied()));
+    for p in [2].into_iter().chain(order) {
+        if has.contains(&p) {
+            continue;
+        }
+        window = if p == expected { (window * 2).min(64) } else { (window / 2).max(1) };
+        let want: Vec<u32> = (p..=COUNT).take(window).take_while(|p| !has.contains(p)).collect();
+        expected = p + want.len() as u32;
+        let got = snap.read(&want).await.unwrap();
+        assert!(p < 9 || got[0] == image(p as u8), "page {p}");
+        has.extend(want);
+    }
+    let (took, [gets, ..]) = (start.elapsed(), s3.take());
+    assert!(took < TRIP * 12, "{took:?}");
+    assert!(gets < 25, "{gets} requests");
 }
 
 /// Two thousand small commits: the objects stay few and the storage near the database's size.

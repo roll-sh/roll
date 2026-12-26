@@ -1,7 +1,8 @@
 //! The value of a bound expression for a row.
 
-use crate::plan::{By, Compare, Expr, ExprKind};
-use mysql_types::{Env, Error, Row, Type, Value};
+use crate::plan::{By, Compare, Expr, ExprKind, StoredCall};
+use crate::userlocks::LockCall;
+use mysql_types::{Env, Error, Row, Type, Value, value};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -11,6 +12,10 @@ use std::sync::Arc;
 pub enum Stop {
     /// The answer of this subquery of the block is missing: run it, then evaluate again.
     Needs(usize),
+    /// A lock is to be taken or let go of: its answer is added to [`Scope::called`].
+    Lock(LockCall, Option<String>, f64),
+    /// A stored function is to be called; as with a lock.
+    Call(Arc<StoredCall>, Vec<(Value, Type)>),
     Failed(Error),
 }
 
@@ -34,15 +39,26 @@ pub struct Scope<'a> {
     pub outer: &'a [Row],
     /// By subquery. The executor empties those that aren't `once` at each row.
     pub answers: &'a [Option<Answer>],
+    /// What the calls that had to wait answered so far, in order, and how many of them this
+    /// evaluation met again: it begins anew after each.
+    pub called: &'a [Value],
+    pub met: usize,
 }
 
 type Out<T = Value> = Result<T, Stop>;
 
 impl Scope<'_> {
     pub fn eval(&mut self, e: &Expr, row: &[Value]) -> Out {
+        match &e.kind {
+            ExprKind::Const(v) => Ok(v.clone()),
+            ExprKind::Slot(n) => Ok(row[*n].clone()),
+            _ => crate::walk::deeper(|| self.eval_here(e, row)),
+        }
+    }
+
+    fn eval_here(&mut self, e: &Expr, row: &[Value]) -> Out {
         Ok(match &e.kind {
-            ExprKind::Const(v) => v.clone(),
-            ExprKind::Slot(n) => row[*n].clone(),
+            ExprKind::Const(_) | ExprKind::Slot(_) => unreachable!("answered above"),
             ExprKind::Outer(up, n) => self.outer[self.outer.len() - up][*n].clone(),
             ExprKind::UserVar(name) => self.user_vars.get(name).map_or(Value::Null, |(v, _)| v.clone()),
             ExprKind::AssignUserVar(name, value) => {
@@ -109,6 +125,44 @@ impl Scope<'_> {
                     values.push(self.eval(a, row)?);
                 }
                 function.0.eval(&values, self.env)?
+            }
+            ExprKind::UserLock(call, args) => {
+                if let Some(v) = self.answered() {
+                    return Ok(v);
+                }
+                let mut name = None;
+                let mut seconds = 0.0;
+                if let (LockCall::Sleep, Some(a)) = (call, args.first()) {
+                    let v = self.eval(a, row)?;
+                    seconds = if v.is_null() { -1.0 } else { mysql_types::cast::to_f64(&v, &a.ty, self.env)? };
+                    if seconds < 0.0 {
+                        let bad = "Incorrect arguments to sleep.";
+                        if self.env.mode.strict {
+                            return Err(Error::new(1210, bad).into());
+                        }
+                        self.env.warn(1210, bad);
+                        seconds = 0.0;
+                    }
+                } else if let Some(a) = args.first() {
+                    let v = self.eval(a, row)?;
+                    name = value::text(&v, &a.ty, &self.env.zone).map(|t| a.ty.charset().decode_lossy(&t).into_owned());
+                }
+                if let Some(a) = args.get(1) {
+                    let v = self.eval(a, row)?;
+                    // Whole seconds, rounded; NULL is none.
+                    seconds = if v.is_null() { 0.0 } else { mysql_types::cast::to_i64(&v, &a.ty, self.env)? as f64 };
+                }
+                return Err(Stop::Lock(*call, name, seconds));
+            }
+            ExprKind::Stored(call, args) => {
+                if let Some(v) = self.answered() {
+                    return Ok(v);
+                }
+                let mut given = Vec::with_capacity(args.len());
+                for a in args {
+                    given.push((self.eval(a, row)?, a.ty.clone()));
+                }
+                return Err(Stop::Call(call.clone(), given));
             }
             ExprKind::Scalar(n) => {
                 let rows = self.answer(*n)?;
@@ -210,6 +264,12 @@ impl Scope<'_> {
             }
         }
         Ok(if null { None } else { Some(op.holds(Ordering::Equal)) })
+    }
+
+    /// The answer of the call that is met now, if it was made already.
+    fn answered(&mut self) -> Option<Value> {
+        self.met += 1;
+        self.called.get(self.met - 1).cloned()
     }
 
     fn answer(&self, n: usize) -> Out<Arc<Vec<Row>>> {

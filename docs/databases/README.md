@@ -48,6 +48,8 @@ Each has a test that measures it: "The budget" below.
                     pg_storage::Objects            object storage (S3, or a directory)
 ```
 
+- `tenant-control` is what the two control planes share: the catalog, the trash, branches, restore,
+  usage and leases. It knows neither product: each is a `tenant_control::Engine` to it.
 - `tenant-log` knows neither product: payloads and a manifest's `state` are bytes to it.
 - A crate depends only on those under it. The two products don't depend on each other.
 - No crate here depends on `pg-engine`: its store writes to local disk only (2026-12-26), and its
@@ -87,14 +89,67 @@ dblog/t/<tenant>/b/<child>              a branch was made from it
 - **Branch and restore** copy a manifest at a position: no data is copied. History is kept for the
   tenant's retention.
 
+### What a node gives away
+
+roll sqlite's rule: **everything a client or a worker can make rolld hold is counted against one budget, by
+whoever holds it, until it's let go; every wait has one deadline that nothing extends.** A budget
+(`sqlite_worker::Budget`) has three bounds, so that neither one database nor one owner with many of
+them takes what others need. Over a bound the answer is 503 `busy` with `Retry-After`, before anything
+runs. Nothing is kept for a database that holds nothing.
+
+| Budget | Node | Owner | Database | Where |
+| --- | ---: | ---: | ---: | --- |
+| Bytes in rolld: bodies, values, queued messages, rows, answers not read yet | 1 GiB | 512 MiB | 256 MiB | `sqlite_worker::Config::memory` |
+| Workers: databases in use | 512 | 128 | 4 (1 and those just ending) | `sqlite_worker::Config::workers` |
+| Requests being served | 1,024 | 256 | 128 | `sqlite_server::Config::requests` |
+| Streams of Hrana over HTTP, those between two requests too | 8,192 | 2,048 | 1,024 | `streams` |
+| WebSockets | 50,000 | 10,000 | 5,000 | `sockets` |
+| WebSockets that haven't said who they are | 2,000 | | | `strangers`: 16 KB each |
+
+The owner is what `sqlite_server::Database::owner` and `Db::open_of` say, the same in both; without it each database is its
+own.
+
+| One of them | Bound |
+| --- | --- |
+| Request body, WebSocket message | 32 MiB, of which values take at most 64 MiB in memory |
+| Answer, its column names and errors counted | 32 MiB (`/query` cuts it short and says so); a row 48 MiB |
+| Queue of a WebSocket | 32 MiB and one message, then it isn't read |
+| Worker (`Limits`) | 32 connections, SQLite's heap 128 MiB, page cache 32 MiB, a statement 4 MiB, a value 16 MiB, a transaction 4 GiB |
+
+| Wait | Until |
+| --- | --- |
+| Hello on a WebSocket | 10 s after it opened |
+| A request's body, or a WebSocket's message | 30 s after it began |
+| A statement | 30 s; then it's told to stop, and 2 s later its worker is ended: a function that runs on in one step (a long LIKE) hears nothing else |
+| All statements of a request, or a cursor | 120 s |
+| The write lock in an interactive transaction | 5 s without a request, 30 s in all, within a request too |
+| A write that waits for the one before it | 5 s |
+| A piece of an answer that a client doesn't read | 30 s |
+| Object storage's acknowledgement | 30 s, then the answer is that it isn't known |
+| Import of SQL (it holds the write lock) | 5 min |
+| Import of a SQLite file, a dump | 1 h |
+
+A worker is never believed: rolld counts its rows as it decodes them and ends one that says more than
+the answer may take, that commits for a read-only request, or that doesn't stop. It can make no thread,
+process, file or connection, and when the node's memory ends the kernel picks a worker, not rolld.
+An imported SQLite file is looked at by SQLite in such a worker before it's committed (whole up to
+256 MiB, its schema beyond).
+
 ### kv-store
 
 One ordered map with versions for each mysql database: a memtable fed by the log, and immutable tables in
 levels (`level 0` a run a flush, then one run a level, ten times as large each).
 
 - **A version is a log position.** A commit is one frame; it takes effect in memory when it's in the
-  log's queue, so that others can go on with the rows it had locked, and it's acknowledged, and seen by
-  plain reads, when it's stored. A branch or restore at a position has exactly the commits up to it.
+  log's queue, and its locks go then, so that a contended row isn't held for an upload. A branch or
+  restore at a position has exactly the commits up to it.
+- **What a transaction may know of before it's stored**: a plain read sees what is stored, and what the
+  transaction was let to by a lock. Whatever ends a transaction (COMMIT, ROLLBACK, the error of a
+  deadlock) is answered when all it saw is stored; its own commit comes after that in the log
+  anyway. So a client is never told of a row, or of its absence, that a crash could take back,
+  except in the middle of a transaction that the crash ends too.
+- **Tables a job works on are its alone** (`Tree::claimed`), chosen and claimed in one step. A dropped
+  range is forgotten when no table, claimed ones included, may still have its rows.
 - **Small things live in the manifest**: tables up to 16 KiB, and the indexes of others while they fit in
   128 KiB. A small database is one object. Indexes that aren't there are fetched while the tenant is
   being taken over, so the first row takes three round trips (up to 64 tables, about 2 GB stored; one
@@ -103,8 +158,10 @@ levels (`level 0` a run a flush, then one run a level, ten times as large each).
   tables and uploaded, the manifest refers to them (`Tenant::advance_kept`), and then a small frame
   names them.
 - **Locks are InnoDB's**, in memory: `tests/locks/recorded.txt` is what a real 8.4.13 answered to
-  66 scenarios, and the test compares. Known to differ: less is locked where InnoDB's locks come
+  84 scenarios, and the test compares. Known to differ: less is locked where InnoDB's locks come
   from deleted index entries (REPLACE, and gaps inherited from a rolled back insert).
+  A scan reads, and then locks: the step that gives a lock checks again that nobody has written or
+  committed anything where the scan found nothing (`Ask::relies_on`).
 - A transaction nobody uses for ten minutes is rolled back (`StoreOptions::tx_idle`): it would keep the
   database awake, and old versions of its rows.
 
@@ -141,3 +198,35 @@ that died at once take 127 ms and share one fence. If 2 in 100 uploads take 250 
 - Unsupported SQL is an error that says so, never a wrong answer.
 - Every length or count from a peer is bounded by the bytes present.
 - Tests: one for each behaviour people rely on; answers compared with the real SQLite or MySQL.
+
+## What it costs, and proposed prices
+
+**The prices are proposed, not decided.** They are `tenant_control::PRICING`, and every answer that
+carries them says `"proposed": true`. Nothing is billed yet: the products count usage by database and
+day, and don't report it to billing.
+
+| | Proposed | What roll pays for it (us-east-1, list) |
+| --- | --- | --- |
+| Storage | $0.25 per GB-month | S3 Standard $0.023 per GB-month |
+| Rows written | $1.00 per million | the log's uploads, and merging |
+| Rows read | $0.001 per million | CPU, and reads that miss the caches |
+
+- **Storage.** A GB of data is more than a GB stored: its history, and layers not merged yet. At twice
+  the data, a GB costs roll $0.046 a month, so the price covers it 5 times.
+- **Rows written.** Uploads are shared by the node, at most `1000 / min_gap` = 20 a second, so a node
+  that commits without a break pays 20 × 3,600 × 730 × $0.005 / 1,000 = **$263 a month**, whatever
+  the traffic. 100 rows a second across all its databases (263 million a month) bring that in.
+- **What loses money** is one database alone on a node that commits one row at a time, slower than the
+  gap: a commit is then an upload of its own, $5.00 per million for $1.00. At most it loses 80% of the
+  $263 above. If that turns out to be common, count a commit as at least 5 rows written.
+- **Waking** a database is 2 writes of its manifest, one upload of the log and about 4 reads:
+  3 × $0.005 / 1,000 + 4 × $0.0004 / 1,000 = $0.0166 per thousand. Not charged. One woken every
+  minute of a month costs $0.73, which is why a free database needs a limit on wakes before it's
+  offered.
+- **Rows read.** A core that scans a million rows a second costs about $0.04 an hour, $0.000011 per
+  million; the rest is for reads from object storage: at 100 rows a block, a million rows read one
+  block at a time is 10,000 GETs, $0.004. That case costs more than its price. Caches and scans in
+  order (many blocks a request) are what keep it rare; it has to be measured before the price is
+  decided.
+
+This is arithmetic from the design. `tenant-log`'s cost example prints what is really uploaded.

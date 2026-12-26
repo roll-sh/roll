@@ -1,19 +1,36 @@
 //! Errors and warnings as a MySQL client sees them: a code, an SQLSTATE and a message.
 
 use std::fmt;
+use std::sync::Arc;
 
 /// An error a statement ends with.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Error {
     pub code: u16,
     pub message: String,
+    /// What SIGNAL said of it, when it isn't an error of the server's own.
+    pub signal: Option<Arc<Signal>>,
+}
+
+/// A condition of SIGNAL's: its SQLSTATE and the items it was given (`TABLE_NAME`), by name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Signal {
+    pub state: [u8; 5],
+    pub items: Vec<(&'static str, String)>,
+}
+
+impl Signal {
+    fn state(&self) -> &str {
+        // The parser takes digits and capitals alone.
+        std::str::from_utf8(&self.state).unwrap_or("HY000")
+    }
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 impl Error {
     pub fn new(code: u16, message: impl Into<String>) -> Error {
-        Error { code, message: message.into() }
+        Error { code, message: message.into(), signal: None }
     }
 
     /// 1235: what roll doesn't do yet. Never answer wrongly instead.
@@ -22,8 +39,8 @@ impl Error {
     }
 
     /// The five characters clients read beside the code.
-    pub fn sqlstate(&self) -> &'static str {
-        sqlstate(self.code)
+    pub fn sqlstate(&self) -> &str {
+        self.signal.as_ref().map_or(sqlstate(self.code), |s| s.state())
     }
 }
 
@@ -52,21 +69,28 @@ pub fn sqlstate(code: u16) -> &'static str {
         1222 | 1241 | 1242 => "21000",
         1213 | 1614 => "40001",
         1264 | 1690 => "22003",
-        1292 | 1367 | 1411 | 1441 => "22007",
+        1292 | 1367 => "22007",
+        3156 => "22018",
+        1441 => "22008",
+        1265 => "01000",
         1303 => "2F003",
-        1312 => "0A000",
+        1317 => "70100",
+        1312 | 1314 | 1336 | 1415 => "0A000",
+        1325 | 1326 => "24000",
+        1339 => "20000",
+        1645 => "0K000",
         1329 => "02000",
         1365 => "22012",
         1406 => "22001",
         1416 | 3037 => "22003",
-        3140 | 3141 | 3144 | 3146 => "22032",
+        3140 | 3141 | 3144 | 3146 | 3158 => "22032",
         1792 => "25006",
         1044 | 1049 | 1055..=1057 | 1059 | 1061 | 1063..=1075 | 1083 | 1084 | 1089..=1091 | 1101..=1104 | 1106 | 1107
         | 1110 | 1112 | 1113 | 1115 | 1118 | 1120 | 1121 | 1131..=1133 | 1138..=1145 | 1147..=1149 | 1162..=1164
         | 1166..=1168 | 1170..=1173 | 1177 | 1178 | 1203 | 1211 | 1226..=1228 | 1230..=1232 | 1234 | 1235 | 1239 | 1248
         | 1250 | 1252 | 1253 | 1280 | 1281 | 1286 | 1304 | 1305 | 1308..=1310 | 1313 | 1315 | 1318 | 1322..=1324 | 1327
-        | 1330..=1333 | 1337 | 1338 | 1370 | 1403 | 1407 | 1410 | 1414 | 1425..=1427 | 1437 | 1439 | 1453 | 1458 | 1460
-        | 1461 | 1463 | 1582..=1585 | 1630 | 3065 => "42000",
+        | 1330..=1333 | 1337 | 1338 | 1370 | 1403 | 1407 | 1410 | 1413 | 1414 | 1425..=1427 | 1437 | 1439 | 1453 | 1458 | 1460
+        | 1461 | 1463 | 1582..=1585 | 1630 | 3057 | 3065 | 3143 | 3149 | 3153 | 3154 | 3165 | 4163 => "42000",
         _ => "HY000",
     }
 }
@@ -84,6 +108,15 @@ pub struct Warning {
     pub level: Level,
     pub code: u16,
     pub message: String,
+    /// As [`Error::signal`].
+    pub signal: Option<Arc<Signal>>,
+}
+
+impl Warning {
+    /// As [`Error::sqlstate`].
+    pub fn sqlstate(&self) -> &str {
+        self.signal.as_ref().map_or(sqlstate(self.code), |s| s.state())
+    }
 }
 
 /// What a statement warned of. It keeps `max_error_count` of them and counts them all.
@@ -102,9 +135,13 @@ impl Default for Warnings {
 
 impl Warnings {
     pub fn push(&mut self, level: Level, code: u16, message: impl Into<String>) {
+        self.add(Warning { level, code, message: message.into(), signal: None });
+    }
+
+    pub fn add(&mut self, w: Warning) {
         self.count += 1;
         if self.kept.len() < self.max {
-            self.kept.push(Warning { level, code, message: message.into() });
+            self.kept.push(w);
         }
     }
 

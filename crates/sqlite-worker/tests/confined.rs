@@ -53,7 +53,7 @@ fn pool(change: impl FnOnce(&mut Config)) -> Arc<Pool> {
 }
 
 async fn open(pool: &Arc<Pool>) -> Arc<Db> {
-    Db::open(pool, common::database().await).unwrap()
+    Db::open(pool, common::database().await, |_| {}).unwrap()
 }
 
 async fn run(c: &mut Conn, sql: &str) -> Result<Answer, Error> {
@@ -125,7 +125,9 @@ async fn a_broken_worker_is_only_its_tenants_trouble() {
     let mut c = db.connect().await.unwrap();
     run(&mut c, "BEGIN IMMEDIATE").await.unwrap();
     run(&mut c, "INSERT INTO kept VALUES (1)").await.unwrap();
+    let start = Instant::now();
     assert!(matches!(run(&mut c, "SELECT roll_probe('crash')").await, Err(Error::Lost(_))));
+    assert!(start.elapsed() < Duration::from_secs(5), "it was noticed after {:?}", start.elapsed());
     assert!(matches!(run(&mut c, "SELECT 1").await, Err(Error::Lost(_))));
     // The next connection has a new worker, and the database as it was committed.
     let mut c = db.connect().await.unwrap();
@@ -138,8 +140,9 @@ async fn a_broken_worker_is_only_its_tenants_trouble() {
     #[cfg(target_os = "linux")]
     {
         let got = one(&mut db.connect().await.unwrap(), "SELECT roll_probe('memory')").await;
-        // (About 600 MB on Linux. gVisor only bounds addresses, which are more.)
-        assert!(got.parse::<usize>().unwrap() < 5000, "it got {got} MB");
+        // (About 500 MB on Linux. gVisor only bounds addresses, which are more.) Too little is as wrong: a statement within
+        // SQLite's own limits would end the process, and all its connections with it.
+        assert!((300..5000).contains(&got.parse::<usize>().unwrap()), "it got {got} MB");
         println!("a worker gets at most {got} MB");
     }
     run(&mut theirs, "INSERT INTO t VALUES (1)").await.unwrap();
@@ -200,29 +203,24 @@ async fn read_only_is_refused_by_sqlite() {
     c.execute(Statement::new("SELECT * FROM t", vec![]), only).await.unwrap();
 }
 
-/// A client that leaves after its commit is in the log, but before its connection heard so, leaves a database that goes on from it.
+/// A client that leaves while its commit is stored: the commit goes on to its end, and the database goes on from it.
 #[tokio::test]
 async fn a_client_that_leaves_during_its_commit() {
-    let db = open(&pool(|c| {
-        c.limits.stage_bytes = 64 << 10;
-        c.limits.connection_cache_bytes = 64 << 10;
-    }))
-    .await;
+    let bucket = common::new_bucket(Duration::ZERO);
+    // (A transaction this small has layers of its own, which its commit writes first.)
+    let log = tenant_log::Log::start("test", bucket.objects(), common::bucket::quick()).await.unwrap();
+    let store = sqlite_store::Store::start(log, sqlite_store::StoreConfig { spill_bytes: 16 << 10, ..Default::default() }).unwrap();
+    let db = Db::open(&pool(|_| {}), common::create(&store, "sqlite/a").await, |_| {}).unwrap();
     let mut c = db.connect().await.unwrap();
     run(&mut c, "CREATE TABLE t(b)").await.unwrap();
-    // So large that its transaction has the store's write turn before it commits. The next turn is ours: the commit is done
-    // then, and waits to see what it made.
     let mut leaves = db.connect().await.unwrap();
-    run(&mut leaves, "BEGIN").await.unwrap();
-    run(&mut leaves, "INSERT INTO t VALUES (randomblob(400000))").await.unwrap();
-    let store = db.store().clone();
-    let turn = tokio::spawn(async move { store.write(None, Duration::from_secs(10)).await.unwrap() });
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(tokio::time::timeout(Duration::from_millis(500), run(&mut leaves, "COMMIT")).await.is_err());
+    bucket.hold(Some("/o/"));
+    assert!(tokio::time::timeout(Duration::from_millis(500), run(&mut leaves, "INSERT INTO t VALUES (randomblob(400000))")).await.is_err());
     drop(leaves);
-    drop(turn.await.unwrap());
+    bucket.hold(None);
     run(&mut c, "INSERT INTO t VALUES (0)").await.unwrap();
     assert_eq!(one(&mut c, "SELECT count(*) FROM t").await, "2");
+    assert_eq!(one(&mut c, "PRAGMA integrity_check").await, "ok");
 }
 
 /// What object storage hasn't taken is never said to be stored, and is gone when the node is.
@@ -231,7 +229,7 @@ async fn storage_that_fails() {
     let bucket = common::new_bucket(Duration::from_millis(20));
     let store = common::create(&common::node(&bucket).await, "sqlite/a").await;
     let pool = pool(|c| c.settle = Duration::from_millis(400));
-    let db = Db::open(&pool, store).unwrap();
+    let db = Db::open(&pool, store, |_| {}).unwrap();
     let mut c = db.connect().await.unwrap();
     run(&mut c, "CREATE TABLE t(n)").await.unwrap();
     assert_eq!(db.store().snapshot().unwrap().version(), 0);
@@ -244,7 +242,7 @@ async fn storage_that_fails() {
     // The node is gone. Another finds what was acknowledged.
     drop((c, db));
     bucket.faults.lock().refused = 0.0;
-    let db = Db::open(&pool, common::node(&bucket).await.open("sqlite/a").await.unwrap()).unwrap();
+    let db = Db::open(&pool, common::node(&bucket).await.open("sqlite/a").await.unwrap(), |_| {}).unwrap();
     let mut c = db.connect().await.unwrap();
     let kept = one(&mut c, "SELECT count(*) FROM t").await;
     assert_eq!(one(&mut c, "PRAGMA integrity_check").await, "ok");
@@ -314,7 +312,7 @@ async fn how_long_a_wake_up_takes() {
     let bucket = common::new_bucket(Duration::ZERO);
     let pool = pool(|c| c.warm = Duration::from_secs(5));
     let node = common::node(&bucket).await;
-    let db = Db::open(&pool, common::create(&node, "sqlite/a").await).unwrap();
+    let db = Db::open(&pool, common::create(&node, "sqlite/a").await, |_| {}).unwrap();
     let mut c = db.connect().await.unwrap();
     c.sequence(
         "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, v TEXT); CREATE INDEX by_name ON t(name);
@@ -332,13 +330,17 @@ async fn how_long_a_wake_up_takes() {
     for round in ["never woken", "woken before"] {
         let node = common::node(&bucket).await;
         let start = Instant::now();
-        let db = Db::open(&pool, node.open("sqlite/a").await.unwrap()).unwrap();
+        let db = Db::open(&pool, node.open("sqlite/a").await.unwrap(), |_| {}).unwrap();
         let opened = start.elapsed();
         let mut c = db.connect().await.unwrap();
         assert_eq!(one(&mut c, "SELECT id FROM t WHERE name = 'name 41234'").await, "41234");
-        let first = start.elapsed();
+        let (first, before) = (start.elapsed(), node.log().stats());
         run(&mut c, "SELECT count(*) FROM t WHERE v LIKE 'A%B'").await.unwrap();
-        println!("{round}: opened after {opened:?}, point read after {first:?}, a scan of 11 MB took {:?}", start.elapsed() - first);
+        let (took, after) = (start.elapsed() - first, node.log().stats());
+        println!("{round}: opened after {opened:?}, point read after {first:?} with {} GETs of {} KB in all", before.gets, before.bytes_got >> 10);
+        let again = Instant::now();
+        run(&mut c, "SELECT count(*) FROM t WHERE v LIKE 'A%B'").await.unwrap();
+        println!("    a scan of 11 MB took {took:?} with {} GETs of {} KB, and from memory {:?}", after.gets - before.gets, (after.bytes_got - before.bytes_got) >> 10, again.elapsed());
         drop(c);
         assert!(db.try_close());
         db.store().close().await.unwrap();

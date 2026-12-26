@@ -9,8 +9,8 @@ publish.workspace = true
 [dependencies]
 bytes.workspace = true
 flate2.workspace = true
-# Passwords' digests, nonces, and the RSA exchange of clients without TLS.
-roll-crypto = { workspace = true, features = ["oaep"] }
+# Passwords' digests, and nonces.
+roll-crypto.workspace = true
 thiserror.workspace = true
 zstd.workspace = true
 

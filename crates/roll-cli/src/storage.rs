@@ -487,7 +487,7 @@ fn walk(dir: &Path) -> anyhow::Result<Vec<(PathBuf, String)>> {
 
 impl Api {
     /// A request whose response isn't JSON (uploads and downloads); errors still are.
-    async fn raw(&self, req: reqwest::RequestBuilder) -> anyhow::Result<reqwest::Response> {
+    pub(crate) async fn raw(&self, req: reqwest::RequestBuilder) -> anyhow::Result<reqwest::Response> {
         let mut req = match &self.key {
             Some(k) => req.roll_auth(k),
             None => req,

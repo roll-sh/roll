@@ -2,15 +2,26 @@
 //! sends one request, the worker answers with frames up to its `End`, and in between asks for pages or hands over a commit, each
 //! of which rolld answers before the worker goes on.
 //!
-//! A frame is two lengths (`u32`, little-endian), a message (postcard) and raw bytes: pages, one after the other.
+//! A frame is two lengths (`u32`, little-endian), a message (postcard) and raw bytes: pages, one after the other, or rows.
+//!
+//! Decoding takes many times a message's size (an empty text is a byte on the wire). So a worker's messages are small, and its
+//! rows, which are not, are decoded here by hand, counting ([`rows`]).
 
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 
 /// SQLite's page size here, always.
 pub const PAGE: usize = 4096;
-/// The largest message without its pages.
-pub(crate) const MAX_MESSAGE: usize = 48 << 20;
+/// The largest message to a worker: a statement and its values.
+const MAX_REQUEST: usize = 48 << 20;
+/// The largest message of a worker, without its pages or rows.
+const MAX_REPLY: usize = 512 << 10;
+/// The longest names of an answer's columns together, and the longest error message: they fit in `MAX_REPLY`.
+pub(crate) const MAX_NAMES: usize = 384 << 10;
+pub(crate) const MAX_ERROR: usize = 4 << 10;
+/// The largest row, and frame of rows: one more row than fills a frame.
+pub(crate) const MAX_ROW: usize = 48 << 20;
+pub(crate) const MAX_ROWS: usize = MAX_ROW + (64 << 10);
 /// The most pages asked for at once.
 pub(crate) const MAX_READ: usize = 64;
 
@@ -27,14 +38,29 @@ pub enum Value {
 }
 
 impl Value {
-    /// About what it takes in an answer.
+    /// What it takes in an answer: in memory, and at least what it takes as JSON.
     pub fn size(&self) -> usize {
-        8 + match self {
-            Value::Text(s) => s.len(),
-            Value::Blob(b) => b.len(),
+        size_of::<Value>() + 8 + match self {
+            Value::Text(s) => json_size(s),
+            Value::Blob(b) => b.len() / 3 * 4 + 4,
             _ => 0,
         }
     }
+}
+
+/// How long a text is as a JSON string.
+fn json_size(s: &str) -> usize {
+    s.bytes().map(|b| if b < 0x20 { 6 } else { 1 + (b == b'"' || b == b'\\') as usize }).sum()
+}
+
+/// What a row takes in an answer.
+pub fn row_size(row: &[Value]) -> usize {
+    size_of::<Vec<Value>>() + row.iter().map(Value::size).sum::<usize>()
+}
+
+/// What the names of an answer's columns take in it.
+pub fn columns_size(columns: &[Column]) -> usize {
+    columns.iter().map(|c| 2 * size_of::<Column>() + json_size(&c.name) + c.decltype.as_deref().map_or(0, json_size)).sum()
 }
 
 /// Bytes as bytes, not as a list of numbers.
@@ -114,8 +140,10 @@ pub(crate) enum FromWorker {
     /// The changed pages follow, in this order. `in_use`: the versions that other connections still read.
     Commit { base: Version, count: u32, pages: Vec<u32>, in_use: Vec<Version> },
     Columns(Vec<Column>),
-    Rows { rows: Vec<Vec<Value>>, version: Version },
-    End { result: Result<Done, SqlError>, state: State },
+    /// The rows follow, as [`put_row`] writes them.
+    Rows { version: Version },
+    /// `cost`: of all that ran, also of what failed.
+    End { result: Result<Done, SqlError>, state: State, cost: Cost },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -142,6 +170,13 @@ pub struct Ran {
     pub rows_written: u64,
     /// There were more rows than `answer_bytes` hold.
     pub truncated: bool,
+}
+
+/// What a request made SQLite do.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cost {
+    pub rows_read: u64,
+    pub rows_written: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -178,7 +213,7 @@ pub struct SqlError {
 pub(crate) fn header(message: &impl Serialize, raw: usize) -> io::Result<Vec<u8>> {
     let mut out = postcard::to_extend(message, vec![0; 8]).map_err(io::Error::other)?;
     let len = out.len() - 8;
-    if len > MAX_MESSAGE {
+    if len > MAX_REQUEST {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "the message is too large"));
     }
     out[..4].copy_from_slice(&(len as u32).to_le_bytes());
@@ -186,11 +221,15 @@ pub(crate) fn header(message: &impl Serialize, raw: usize) -> io::Result<Vec<u8>
     Ok(out)
 }
 
-/// The two lengths of a frame's header, if they're within bounds.
-pub(crate) fn lengths(head: [u8; 8], max_raw: usize) -> io::Result<(usize, usize)> {
+/// The two lengths of a worker's frame, if they're within bounds.
+pub(crate) fn reply_lengths(head: [u8; 8], max_raw: usize) -> io::Result<(usize, usize)> {
+    lengths(head, MAX_REPLY, max_raw)
+}
+
+fn lengths(head: [u8; 8], max_message: usize, max_raw: usize) -> io::Result<(usize, usize)> {
     let at = |i: usize| u32::from_le_bytes([head[i], head[i + 1], head[i + 2], head[i + 3]]) as usize;
     let (message, raw) = (at(0), at(4));
-    if message > MAX_MESSAGE || raw > max_raw {
+    if message > max_message || raw > max_raw {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "a frame over its limit"));
     }
     Ok((message, raw))
@@ -198,6 +237,77 @@ pub(crate) fn lengths(head: [u8; 8], max_raw: usize) -> io::Result<(usize, usize
 
 pub(crate) fn decode<'a, T: Deserialize<'a>>(message: &'a [u8]) -> io::Result<T> {
     postcard::from_bytes(message).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+/// Append a row: how many values it has, and each with its kind before it.
+pub(crate) fn put_row(out: &mut Vec<u8>, row: &[Value]) {
+    out.extend((row.len() as u32).to_le_bytes());
+    let bytes = |out: &mut Vec<u8>, kind, b: &[u8]| {
+        out.push(kind);
+        out.extend((b.len() as u32).to_le_bytes());
+        out.extend(b);
+    };
+    for v in row {
+        match v {
+            Value::Null => out.push(0),
+            Value::Integer(n) => {
+                out.push(1);
+                out.extend(n.to_le_bytes());
+            }
+            Value::Real(n) => {
+                out.push(2);
+                out.extend(n.to_le_bytes());
+            }
+            Value::Text(s) => bytes(out, 3, s.as_bytes()),
+            Value::Blob(b) => bytes(out, 4, b),
+        }
+    }
+}
+
+/// The rows of a frame. What they take is taken from `room` before it's allocated; `None`: there isn't so much, or they're broken.
+pub(crate) fn rows(mut raw: &[u8], room: &mut usize) -> Option<Vec<Vec<Value>>> {
+    fn take<'a>(raw: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+        let (taken, rest) = raw.split_at_checked(n)?;
+        *raw = rest;
+        Some(taken)
+    }
+    fn length(raw: &mut &[u8]) -> Option<usize> {
+        Some(u32::from_le_bytes(take(raw, 4)?.try_into().ok()?) as usize)
+    }
+    fn bytes<'a>(raw: &mut &'a [u8]) -> Option<&'a [u8]> {
+        let n = length(raw)?;
+        take(raw, n)
+    }
+    let mut all = vec![];
+    while !raw.is_empty() {
+        let n = length(&mut raw)?;
+        // (A value has a byte at least, and SQLite no row without one.)
+        if n == 0 || n > raw.len() {
+            return None;
+        }
+        *room = room.checked_sub(size_of::<Vec<Value>>() + n * (size_of::<Value>() + 8))?;
+        let mut row = Vec::with_capacity(n);
+        for _ in 0..n {
+            let v = match take(&mut raw, 1)?[0] {
+                0 => Value::Null,
+                1 => Value::Integer(i64::from_le_bytes(take(&mut raw, 8)?.try_into().ok()?)),
+                2 => Value::Real(f64::from_le_bytes(take(&mut raw, 8)?.try_into().ok()?)),
+                3 => Value::Text(std::str::from_utf8(bytes(&mut raw)?).ok()?.to_string()),
+                4 => Value::Blob(bytes(&mut raw)?.to_vec()),
+                _ => return None,
+            };
+            *room = room.checked_sub(v.size() - size_of::<Value>() - 8)?;
+            row.push(v);
+        }
+        all.push(row);
+    }
+    Some(all)
+}
+
+/// The worker's side: blocking.
+pub(crate) fn send_raw(to: &mut impl Write, message: &impl Serialize, raw: &[u8]) -> io::Result<()> {
+    to.write_all(&header(message, raw.len())?)?;
+    to.write_all(raw)
 }
 
 /// The worker's side: blocking.
@@ -209,10 +319,33 @@ pub(crate) fn send(to: &mut impl Write, message: &impl Serialize) -> io::Result<
 pub(crate) fn receive(from: &mut impl Read) -> io::Result<(ToWorker, Vec<u8>)> {
     let mut head = [0; 8];
     from.read_exact(&mut head)?;
-    let (message, raw) = lengths(head, MAX_READ * PAGE)?;
+    let (message, raw) = lengths(head, MAX_REQUEST, MAX_READ * PAGE)?;
     let mut buf = vec![0; message];
     from.read_exact(&mut buf)?;
     let mut pages = vec![0; raw];
     from.read_exact(&mut pages)?;
     Ok((decode(&buf)?, pages))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rows_come_whole_and_never_take_more_than_there_is() {
+        let row = vec![Value::Null, Value::Integer(-5), Value::Real(0.1), Value::Text("é\u{1}\"".into()), Value::Blob(vec![0, 255])];
+        let mut raw = vec![];
+        put_row(&mut raw, &row);
+        put_row(&mut raw, &row);
+        let size = 2 * row_size(&row);
+        let mut room = size;
+        assert_eq!(rows(&raw, &mut room).unwrap(), [row.clone(), row.clone()]);
+        assert_eq!(room, 0);
+        assert!(rows(&raw, &mut (size - 1)).is_none());
+        for cut in (1..raw.len()).filter(|n| *n != raw.len() / 2) {
+            assert!(rows(&raw[..cut], &mut (1 << 20)).is_none(), "{cut}");
+        }
+        // A row without values, and one that promises more than there is.
+        assert!(rows(&[0; 4], &mut (1 << 20)).is_none() && rows(&[255, 255, 255, 255, 0], &mut usize::MAX.clone()).is_none());
+    }
 }

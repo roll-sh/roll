@@ -1119,7 +1119,7 @@ type Plan = {
 };
 
 /** Wired on a node today: postgres (DATABASE_URL and its parts: PGHOST, PGPORT, PGUSER, PGPASSWORD, PGDATABASE, PGOPTIONS, PGSSLMODE), redis (REDIS_URL, REDIS_REST_URL/TOKEN) and search. */
-type LinkKind = "postgres" | "redis" | "bucket" | "stream" | "queue" | "nosql" | "search" | "service" | "tasks";
+type LinkKind = "postgres" | "redis" | "bucket" | "stream" | "queue" | "nosql" | "search" | "service" | "tasks" | "sqlite" | "mysql";
 type Link = { kind: LinkKind; ref: string; prefix: string; vars: string[]; indices?: string[] /* a search link's key's indices */; access?: "read" | "append"; rotates?: true /* a credential of its own, which POST …/rotate replaces (in roll secrets, per environment, once its keys are in the folder) */; revoking?: number /* its earlier credentials (a rotation's) still waiting to be revoked */ };
 // `search`: `ref` is a roll search cluster (id or name). The link makes a data-only credential of
 // its own, once (never the cluster's password): ELASTICSEARCH_URL and ELASTICSEARCH_API_KEY, or on

@@ -12,7 +12,7 @@ use futures::future::try_join_all;
 use parking_lot::Mutex;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed, Ordering::SeqCst};
 use std::time::Duration;
 use tenant_log::Tenant;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot, watch};
@@ -24,8 +24,15 @@ const EAGER: u64 = 8 << 20;
 /// How many pages from the start of a wake-up are remembered for the next one, and in how many blocks.
 const FIRST_PAGES: usize = 256;
 const WARM_BLOCKS: usize = 64;
-/// The most a scan is read ahead.
-const WINDOW: usize = 256;
+/// How far a scan is read ahead at first and at most, in pages. It grows fourfold each time the
+/// reader has used half of it.
+const AHEAD: usize = 16;
+const FAR_AHEAD: usize = 2048;
+/// Pages of one request ahead (2 MiB of images), so that several are on their way to a fast reader.
+const PART: usize = 512;
+/// Scans followed at a time in one version, and inner pages remembered to find their way.
+const WALKS: usize = 8;
+const INNER: usize = 16;
 
 /// An open database. Clones are the same one. Dropping the last without [`Db::close`] is a crash:
 /// nothing acknowledged is lost, the next open replays the log.
@@ -68,6 +75,8 @@ pub(crate) struct Core {
     pub relief: Notify,
     /// The close writes the manifest itself, once.
     last: AtomicBool,
+    /// Pages that may be on their way ahead of this database's scans, a share of the node's.
+    ahead: Arc<Semaphore>,
     /// The first pages read since the open, and whether that's all that are wanted.
     first: Mutex<Vec<u32>>,
     first_full: AtomicBool,
@@ -148,6 +157,7 @@ impl Db {
             merging: false.into(),
             relief: Notify::new(),
             last: false.into(),
+            ahead: Arc::new(Semaphore::new(store.ahead_pages / 4)),
             first: Mutex::default(),
             first_full: false.into(),
             store,
@@ -168,6 +178,15 @@ impl Db {
         core.usable()?;
         let i = core.inner.lock();
         Ok(Snapshot::new(core, &i.stack, i.durable, i.durable_count))
+    }
+
+    /// The newest commit's state, durable or not: what the next writer starts from. Never waits. As with
+    /// [`Writer::read`], a client hears of it only after [`Db::durable`].
+    pub fn newest(&self) -> Result<Snapshot> {
+        let core = &self.0.core;
+        core.usable()?;
+        let i = core.inner.lock();
+        Ok(Snapshot::new(core, &i.stack, i.head, i.count))
     }
 
     /// Become the one writer, after those who asked earlier. `base`: the version the transaction
@@ -582,6 +601,12 @@ impl Core {
         Ok((out, hit))
     }
 
+    /// Leave to have so many more pages on their way ahead of scans.
+    fn room_ahead(&self, pages: usize) -> Option<[OwnedSemaphorePermit; 2]> {
+        let of = |s: &Arc<Semaphore>| s.clone().try_acquire_many_owned(pages as u32).ok();
+        Some([of(&self.ahead)?, of(&self.store.ahead)?])
+    }
+
     /// Remember what a wake-up reads first.
     fn note(&self, page: u32) {
         if self.first_full.load(Relaxed) {
@@ -603,7 +628,7 @@ pub struct Snapshot {
     stack: Arc<Stack>,
     version: Version,
     count: u32,
-    ahead: Arc<Ahead>,
+    ahead: Arc<Mutex<Ahead>>,
 }
 
 impl Snapshot {
@@ -626,132 +651,210 @@ impl Snapshot {
         if let Some(p) = pages.iter().find(|p| **p == 0 || **p > self.count) {
             return Err(Error::Invalid(format!("page {p} of a database of {}", self.count)));
         }
-        let mut out: Vec<Option<Bytes>> = pages.iter().map(|p| self.cached(*p)).collect();
+        let mut out: Vec<Option<Bytes>> = pages.iter().map(|p| self.core.cached(*p, self.version)).collect();
         let missing: Vec<u32> = pages.iter().zip(&out).filter(|(_, i)| i.is_none()).map(|(p, _)| *p).collect();
+        self.follow(pages, !missing.is_empty());
         if !missing.is_empty() {
-            let ahead = self.ahead.missed(&missing, self.count);
-            self.read_ahead(ahead);
             let (images, _) = self.core.images(&self.stack, self.version, &missing, How::Asked).await?;
             let mut images = images.into_iter();
-            for (page, slot) in pages.iter().zip(&mut out).filter(|(_, slot)| slot.is_none()) {
-                let image = images.next().flatten().unwrap_or_else(|| Bytes::from_static(&[0; PAGE]));
-                self.core.note(*page);
-                self.ahead.saw(*page, &image);
-                *slot = Some(image);
+            for slot in out.iter_mut().filter(|slot| slot.is_none()) {
+                *slot = Some(images.next().flatten().unwrap_or_else(|| Bytes::from_static(&[0; PAGE])));
             }
         }
-        Ok(out.into_iter().flatten().collect())
-    }
-
-    /// The page if it is in memory: answers without a task switch.
-    pub fn cached(&self, page: u32) -> Option<Bytes> {
-        let image = self.core.cached(page, self.version)?;
-        self.core.note(page);
-        self.ahead.saw(page, &image);
-        if page == self.ahead.trigger.load(Relaxed) {
-            let next = self.ahead.scan.lock().next();
-            self.ahead.trigger.store(next.first().copied().unwrap_or(0), Relaxed);
-            self.read_ahead(next);
+        let out: Vec<Bytes> = out.into_iter().flatten().collect();
+        for (page, image) in pages.iter().zip(&out) {
+            self.core.note(*page);
+            if is_inner(*page, image) {
+                self.ahead.lock().saw(*page, image);
+            }
         }
-        Some(image)
+        Ok(out)
     }
 
-    fn read_ahead(&self, mut pages: Vec<u32>) {
-        pages.retain(|p| *p > 0 && *p <= self.count && self.core.store.pages.get(self.core.uid, *p).is_none());
-        if pages.is_empty() {
+    /// Whoever scans asks for the next page only once it has the last: fetch what will come.
+    fn follow(&self, pages: &[u32], missed: bool) {
+        let mut ahead = self.ahead.lock();
+        if let Some(walk) = ahead.step(pages, missed) {
+            self.lead(walk);
+        }
+    }
+
+    /// Fetch ahead of a scan, if it has come near the end of what was fetched.
+    fn lead(&self, walk: &mut Walk) {
+        let next = walk.at + 1;
+        if walk.fetched <= next {
+            walk.fetched = next;
+        }
+        if walk.fetched - next >= walk.depth / 2 && walk.depth > 0 {
             return;
         }
-        let s = self.clone();
-        self.core.spawn(async move {
-            // The read that needs one of them meets the error again.
-            let _ = s.core.images(&s.stack, s.version, &pages, How::Ahead).await;
-        });
+        walk.depth = if walk.depth == 0 { AHEAD } else { (walk.depth * 4).min(FAR_AHEAD) };
+        // (Where little memory is, less.)
+        let part = PART.min(self.core.store.ahead_pages / 8);
+        while walk.fetched < next + walk.depth {
+            let pages = walk.way.range(walk.fetched..(next + walk.depth).min(walk.fetched + part), self.count);
+            // A busy node or database reads less far ahead: the scan asks again as it goes on.
+            let Some(room) = self.core.room_ahead(pages.len()).filter(|_| !pages.is_empty()) else { break };
+            walk.fetched += pages.len();
+            let missing: Vec<u32> = pages.into_iter().filter(|p| self.core.store.pages.get(self.core.uid, *p).is_none()).collect();
+            if missing.is_empty() {
+                continue;
+            }
+            let s = self.clone();
+            self.core.spawn(async move {
+                // The read that needs one of them meets the error again.
+                let _ = s.core.images(&s.stack, s.version, &missing, How::Ahead).await;
+                drop(room);
+            });
+        }
+        // Where the way goes on after this inner page's children, the ones beside it say.
+        if let Way::Children { pages, after, reading } = &mut walk.way
+            && pages.len() < next + 2 * walk.depth
+            && !after.is_empty()
+            && !*reading
+        {
+            *reading = true;
+            let inner: Vec<u32> = after.drain(..(walk.depth / 256 + 1).min(after.len())).collect();
+            let (s, number) = (self.clone(), walk.number);
+            self.core.spawn(async move {
+                let Ok((images, _)) = s.core.images(&s.stack, s.version, &inner, How::Ahead).await else { return };
+                let mut ahead = s.ahead.lock();
+                let Some(walk) = ahead.walks.iter_mut().find(|w| w.number == number) else { return };
+                if let Way::Children { pages, reading, .. } = &mut walk.way {
+                    pages.extend(inner.iter().zip(&images).filter_map(|(p, i)| Some(children(*p, i.as_ref()?))).flatten());
+                    *reading = false;
+                    s.lead(walk);
+                }
+            });
+        }
     }
 }
 
-/// Notices scans: SQLite asks for one page after the other, but a b-tree's inner page says which
+/// Notices scans. SQLite asks for one page after the other, but a b-tree's inner page says which
 /// leaves come next.
 #[derive(Default)]
 struct Ahead {
-    scan: Mutex<Scan>,
-    /// When this page is read, the scan has arrived where the last pages were fetched for it.
-    trigger: AtomicU32,
-}
-
-#[derive(Default)]
-struct Scan {
     /// The inner pages read last, the newest first.
     inner: VecDeque<(u32, Bytes)>,
-    missed: u32,
-    /// Fetched for the scan last, what comes after that, and how much of it to fetch next.
-    fetched: Vec<u32>,
-    rest: Rest,
-    window: usize,
+    /// What may be scans, that which was read last first.
+    walks: VecDeque<Walk>,
+    number: u64,
 }
 
-/// The pages a scan still has before it.
-enum Rest {
-    /// An inner page's children.
-    Listed(VecDeque<u32>),
-    /// One after the other: a long value's pages, or a table written in one go.
-    Onward(std::ops::RangeInclusive<u32>),
+/// Reads that follow one another.
+struct Walk {
+    number: u64,
+    way: Way,
+    /// How far along its way it is, how many pages it was asked for there at once, and in how many
+    /// steps it came.
+    at: usize,
+    asked: usize,
+    steps: u32,
+    /// How far along its way pages were fetched ahead, and how far that should be. 0: not a scan yet.
+    fetched: usize,
+    depth: usize,
 }
 
-impl Default for Rest {
-    fn default() -> Self {
-        Rest::Listed(VecDeque::new())
+enum Way {
+    /// The leaves of a b-tree, and the inner pages whose children come after these.
+    Children { pages: Vec<u32>, after: VecDeque<u32>, reading: bool },
+    /// One after the other from this page on: a long value, or a table written in one go.
+    File(u32),
+}
+
+impl Way {
+    fn range(&self, of: std::ops::Range<usize>, count: u32) -> Vec<u32> {
+        match self {
+            Way::Children { pages, .. } => pages[of.start.min(pages.len())..of.end.min(pages.len())].iter().copied().filter(|p| (1..=count).contains(p)).collect(),
+            Way::File(first) => (u64::from(*first) + of.start as u64..u64::from(*first) + of.end as u64).take_while(|p| *p <= count.into()).map(|p| p as u32).collect(),
+        }
     }
-}
 
-impl Scan {
-    fn next(&mut self) -> Vec<u32> {
-        self.fetched = match &mut self.rest {
-            Rest::Listed(pages) => pages.drain(..self.window.min(pages.len())).collect(),
-            Rest::Onward(pages) => pages.take(self.window).collect(),
-        };
-        self.window = (self.window * 2).min(WINDOW);
-        self.fetched.clone()
-    }
-
-    /// The pages after `page` if it follows `last` in a scan.
-    fn after(&self, last: u32, page: u32, count: u32) -> Option<Rest> {
-        let siblings = self.inner.iter().find_map(|(n, image)| {
-            let pages = children(*n, image);
-            let (i, j) = (pages.iter().position(|c| *c == last)?, pages.iter().position(|c| *c == page)?);
-            (i < j && j <= i + 2).then(|| Rest::Listed(pages[j + 1..].iter().copied().collect()))
-        });
-        siblings.or_else(|| (last > 0 && last < page && page - last <= 32).then(|| Rest::Onward(page + 1..=count)))
+    fn find(&self, page: u32, within: std::ops::RangeInclusive<usize>) -> Option<usize> {
+        match self {
+            Way::Children { pages, .. } => {
+                let (from, to) = (*within.start(), (within.end() + 1).min(pages.len()));
+                pages.get(from..to)?.iter().position(|p| *p == page).map(|i| from + i)
+            }
+            Way::File(first) => page.checked_sub(*first).map(|i| i as usize).filter(|i| within.contains(i)),
+        }
     }
 }
 
 impl Ahead {
-    fn saw(&self, page: u32, image: &Bytes) {
-        if is_inner(page, image) {
-            let mut s = self.scan.lock();
-            if s.inner.front().is_none_or(|(p, _)| *p != page) {
-                s.inner.retain(|(p, _)| *p != page);
-                s.inner.push_front((page, image.clone()));
-                s.inner.truncate(4);
-            }
+    fn saw(&mut self, page: u32, image: &Bytes) {
+        if self.inner.front().is_none_or(|(p, _)| *p != page) {
+            self.inner.retain(|(p, _)| *p != page);
+            self.inner.push_front((page, image.clone()));
+            self.inner.truncate(INNER);
         }
     }
 
-    /// Pages that weren't in memory; answers with those to fetch as well.
-    fn missed(&self, pages: &[u32], count: u32) -> Vec<u32> {
-        let [page] = *pages else { return Vec::new() };
-        let mut s = self.scan.lock();
-        let last = std::mem::replace(&mut s.missed, page);
-        // On its way already, unless the scan has caught up with the last of it.
-        if s.fetched.contains(&page) && page != self.trigger.load(Relaxed) {
-            return Vec::new();
+    /// Somebody reads `asked`, wanting the first now and guessing the others; `missed`: not all were
+    /// in memory. Answers with the scan that this is a step of.
+    fn step(&mut self, asked: &[u32], missed: bool) -> Option<&mut Walk> {
+        let page = *asked.first()?;
+        // A tree knows the way better than the file, where another table's pages may lie between.
+        let mut new = None;
+        let found = self.find(page, true).or_else(|| {
+            new = missed.then(|| self.way_from(page));
+            if matches!(new, Some((Way::Children { .. }, _))) { None } else { self.find(page, false) }
+        });
+        let Some((i, at)) = found else {
+            if let Some((way, at)) = new {
+                self.number += 1;
+                self.walks.push_front(Walk { number: self.number, way, at, asked: asked.len(), steps: 0, fetched: 0, depth: 0 });
+                self.walks.truncate(WALKS);
+            }
+            return None;
+        };
+        if at == self.walks[i].at {
+            return None;
         }
-        if page != self.trigger.load(Relaxed) {
-            let Some(rest) = s.after(last, page, count) else { return Vec::new() };
-            (s.rest, s.window) = (rest, 16);
+        let mut w = self.walks.remove(i).expect("just found");
+        (w.at, w.asked, w.steps) = (at, asked.len(), w.steps + 1);
+        // Two leaves of one inner page are a scan. Two pages near each other in the file aren't yet.
+        let enough = if matches!(w.way, Way::File(_)) { 2 } else { 1 };
+        let scan = w.depth > 0 || w.steps >= if missed { enough } else { 4 };
+        w.trim();
+        self.walks.push_front(w);
+        self.walks.front_mut().filter(|_| scan)
+    }
+
+    /// The walk that `page` is on, not far from where that has come, and where on it.
+    fn find(&self, page: u32, tree: bool) -> Option<(usize, usize)> {
+        self.walks.iter().enumerate().filter(|(_, w)| matches!(w.way, Way::File(_)) != tree).find_map(|(i, w)| {
+            // Whoever got several pages at once goes on after those.
+            let slack = if tree { 1 } else { 31 };
+            Some((i, w.way.find(page, w.at..=(w.at + w.asked).max(w.fetched) + slack)?))
+        })
+    }
+
+    /// Where somebody who begins with `page` would go on, and where on that way it is.
+    fn way_from(&self, page: u32) -> (Way, usize) {
+        let above = |page: u32| {
+            self.inner.iter().find_map(|(n, image)| {
+                let pages = children(*n, image);
+                let at = pages.iter().position(|c| *c == page)?;
+                Some((*n, pages, at))
+            })
+        };
+        let Some((parent, pages, at)) = above(page) else { return (Way::File(page), 0) };
+        let after = above(parent).map_or_else(VecDeque::new, |(_, beside, i)| beside[i + 1..].iter().copied().collect());
+        (Way::Children { pages, after, reading: false }, at)
+    }
+}
+
+impl Walk {
+    /// Forget the pages long passed.
+    fn trim(&mut self) {
+        if let Way::Children { pages, .. } = &mut self.way
+            && self.at > 4 * FAR_AHEAD
+        {
+            pages.drain(..self.at);
+            self.fetched = self.fetched.saturating_sub(self.at);
+            self.at = 0;
         }
-        let next = s.next();
-        self.trigger.store(next.first().copied().unwrap_or(0), Relaxed);
-        next
     }
 }
 

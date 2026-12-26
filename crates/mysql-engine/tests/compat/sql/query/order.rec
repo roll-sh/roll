@@ -1,0 +1,243 @@
+>>> fb18f4a1 s1 CREATE TABLE o (id INT PRIMARY KEY, a INT, b VARCHAR(5), c DECIMAL(4,1), KEY ab (a, b), KEY cd (c DE
+  ok 0
+>>> 127aec5c s1 INSERT INTO o VALUES (1, 2, 'b', 1.5), (2, NULL, 'a', NULL), (3, 1, NULL, 2.5), (4, 2, 'a', 1.5), (5
+  ok 7 Records: 7  Duplicates: 0  Warnings: 0
+>>> 4f5ab886 s1 SELECT * FROM o ORDER BY a, b, id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+# a long(11) charset 63 multiple_key part_key from test.o
+# b var_string(20) charset 255 part_key from test.o
+# c newdecimal(6,1) charset 63 multiple_key part_key from test.o
+  = id | a | b | c
+  6 | \N | \N | 0.0
+  2 | \N | a | \N
+  3 | 1 | \N | 2.5
+  5 | 1 | z | -1.0
+  4 | 2 | a | 1.5
+  1 | 2 | b | 1.5
+  7 | 3 |  | 10.5
+  rows 7
+>>> 0279cc37 s1 SELECT * FROM o ORDER BY a DESC, b, id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+# a long(11) charset 63 multiple_key part_key from test.o
+# b var_string(20) charset 255 part_key from test.o
+# c newdecimal(6,1) charset 63 multiple_key part_key from test.o
+  = id | a | b | c
+  7 | 3 |  | 10.5
+  4 | 2 | a | 1.5
+  1 | 2 | b | 1.5
+  3 | 1 | \N | 2.5
+  5 | 1 | z | -1.0
+  6 | \N | \N | 0.0
+  2 | \N | a | \N
+  rows 7
+>>> 9646a28f s1 SELECT * FROM o ORDER BY a DESC, b DESC, id DESC
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+# a long(11) charset 63 multiple_key part_key from test.o
+# b var_string(20) charset 255 part_key from test.o
+# c newdecimal(6,1) charset 63 multiple_key part_key from test.o
+  = id | a | b | c
+  7 | 3 |  | 10.5
+  1 | 2 | b | 1.5
+  4 | 2 | a | 1.5
+  5 | 1 | z | -1.0
+  3 | 1 | \N | 2.5
+  2 | \N | a | \N
+  6 | \N | \N | 0.0
+  rows 7
+>>> 8ec878ff s1 SELECT * FROM o ORDER BY c DESC, id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+# a long(11) charset 63 multiple_key part_key from test.o
+# b var_string(20) charset 255 part_key from test.o
+# c newdecimal(6,1) charset 63 multiple_key part_key from test.o
+  = id | a | b | c
+  7 | 3 |  | 10.5
+  3 | 1 | \N | 2.5
+  1 | 2 | b | 1.5
+  4 | 2 | a | 1.5
+  6 | \N | \N | 0.0
+  5 | 1 | z | -1.0
+  2 | \N | a | \N
+  rows 7
+>>> 147f3d76 s1 SELECT * FROM o ORDER BY c, id LIMIT 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+# a long(11) charset 63 multiple_key part_key from test.o
+# b var_string(20) charset 255 part_key from test.o
+# c newdecimal(6,1) charset 63 multiple_key part_key from test.o
+  = id | a | b | c
+  2 | \N | a | \N
+  5 | 1 | z | -1.0
+  6 | \N | \N | 0.0
+  rows 3
+>>> 631f9c4c s1 SELECT id, a FROM o ORDER BY a IS NULL, a, id LIMIT 2, 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+# a long(11) charset 63 multiple_key part_key from test.o
+  = id | a
+  1 | 2
+  4 | 2
+  7 | 3
+  rows 3
+>>> ce4e4c0c s1 SELECT id, a + 1 AS n FROM o ORDER BY n DESC, id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+# n longlong(12) charset 63 binary
+  = id | n
+  7 | 4
+  1 | 3
+  4 | 3
+  3 | 2
+  5 | 2
+  2 | \N
+  6 | \N
+  rows 7
+>>> 5ced58d5 s1 SELECT id, a AS id2, -id AS id3 FROM o ORDER BY id3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+# id2 long(11) charset 63 multiple_key part_key from test.o (o.a)
+# id3 longlong(11) charset 63 not_null binary
+  = id | id2 | id3
+  7 | 3 | -7
+  6 | \N | -6
+  5 | 1 | -5
+  4 | 2 | -4
+  3 | 1 | -3
+  2 | \N | -2
+  1 | 2 | -1
+  rows 7
+>>> 86531867 s1 SELECT id AS a, a AS id FROM o ORDER BY a
+# a long(11) charset 63 not_null pri_key no_default_value part_key from test.o (o.id)
+# id long(11) charset 63 multiple_key part_key from test.o (o.a)
+  = a | id
+  1 | 2
+  2 | \N
+  3 | 1
+  4 | 2
+  5 | 1
+  6 | \N
+  7 | 3
+  rows 7
+>>> c51fec95 s1 SELECT id FROM o ORDER BY 2
+  error 1054 42S22 Unknown column '2' in 'order clause'
+>>> e0761971 s1 SELECT id FROM o ORDER BY nope
+  error 1054 42S22 Unknown column 'nope' in 'order clause'
+>>> 4bc2b203 s1 SELECT id, b FROM o ORDER BY FIELD(b, 'z', 'a') DESC, id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+# b var_string(20) charset 255 part_key from test.o
+  = id | b
+  2 | a
+  4 | a
+  5 | z
+  1 | b
+  3 | \N
+  6 | \N
+  7 | 
+  rows 7
+>>> 089b11cb s1 SELECT id FROM o ORDER BY LENGTH(b) DESC, id DESC
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  5
+  4
+  2
+  1
+  7
+  6
+  3
+  rows 7
+>>> 5b3c22d7 s1 SELECT DISTINCT a FROM o ORDER BY a DESC
+# a long(11) charset 63 multiple_key part_key from test.o
+  = a
+  3
+  2
+  1
+  \N
+  rows 4
+>>> 41c1f60f s1 SELECT DISTINCT a FROM o ORDER BY b
+  error 3065 HY000 Expression #1 of ORDER BY clause is not in SELECT list, references column 'test.o.b' which is not in SELECT list; this is incompatible with DISTINCT
+>>> f33e46a8 s1 SELECT a, COUNT(*) FROM o GROUP BY a ORDER BY COUNT(*) DESC, a
+# a long(11) charset 63 from test.o
+# COUNT(*) longlong(21) charset 63 not_null
+  = a | COUNT(*)
+  \N | 2
+  1 | 2
+  2 | 2
+  3 | 1
+  rows 4
+>>> eed5cab4 s1 SELECT a, b FROM o WHERE a = 2 ORDER BY b
+# a long(11) charset 63 multiple_key part_key from test.o
+# b var_string(20) charset 255 part_key from test.o
+  = a | b
+  2 | a
+  2 | b
+  rows 2
+>>> 526aa926 s1 SELECT a, b FROM o WHERE a >= 1 AND b > 'a' ORDER BY a, b
+# a long(11) charset 63 multiple_key part_key from test.o
+# b var_string(20) charset 255 part_key from test.o
+  = a | b
+  1 | z
+  2 | b
+  rows 2
+>>> 3edabfcd s1 SELECT MAX(b) FROM o WHERE a = 2
+# MAX(b) var_string(20,31) charset 255
+  = MAX(b)
+  b
+  rows 1
+>>> 648c971b s1 SELECT MIN(c), MAX(c) FROM o WHERE c < 2
+# MIN(c) newdecimal(6,1) charset 63 binary
+# MAX(c) newdecimal(6,1) charset 63 binary
+  = MIN(c) | MAX(c)
+  -1.0 | 1.5
+  rows 1
+>>> 5a46bbc5 s1 SELECT id FROM o WHERE a = 1 OR c = 1.5 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  3
+  4
+  5
+  rows 4
+>>> 3fc608c8 s1 SELECT id FROM o WHERE a IN (1, 3) AND id <> 3 ORDER BY id DESC
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  7
+  5
+  rows 2
+>>> ae90c150 s1 SELECT id FROM o WHERE a <=> NULL ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  2
+  6
+  rows 2
+>>> 21e2c78c s1 SELECT id FROM o WHERE b LIKE 'a%' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  2
+  4
+  rows 2
+>>> 8628f5da s1 SELECT id FROM o USE INDEX (ab) WHERE a = 2 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  4
+  rows 2
+>>> c55f2cc9 s1 SELECT id FROM o FORCE INDEX (nope) WHERE a = 2
+  error 1176 42000 Key 'nope' doesn't exist in table 'o'
+>>> 4ad06eb4 s1 SELECT id FROM o ORDER BY id LIMIT 18446744073709551615 OFFSET 5
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  6
+  7
+  rows 2
+>>> 63113aa6 s1 (SELECT id FROM o ORDER BY a DESC, id LIMIT 2) UNION ALL (SELECT id FROM o ORDER BY id LIMIT 1) ORDE
+# id long(11) charset 63 not_null
+  = id
+  7
+  1
+  1
+  rows 3
+>>> 51733faf s1 SELECT id FROM o ORDER BY RAND(5) LIMIT 0
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  rows 0
+>>> 08be9871 s1 SELECT SQL_NO_CACHE STRAIGHT_JOIN HIGH_PRIORITY id FROM o WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  rows 1
+  warning 1681 'SQL_NO_CACHE' is deprecated and will be removed in a future release.

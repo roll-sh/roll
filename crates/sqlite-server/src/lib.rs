@@ -12,7 +12,9 @@
 
 mod copy;
 mod hrana;
+mod out;
 mod query;
+mod room;
 mod split;
 mod stream;
 
@@ -24,7 +26,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde_json::json;
-use sqlite_worker::{Db, Ran};
+use sqlite_worker::{Budget, Db, Full, Hold, Pool, Share, Who};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -46,23 +48,13 @@ pub struct Caller {
 pub trait Database: Send + Sync + 'static {
     /// The same for every caller of the same database.
     fn id(&self) -> &str;
-    /// The database, woken if it's asleep. It stays open while a connection of it is held, not while this is.
-    async fn open(&self) -> Result<Arc<Db>, Refused>;
-    /// A statement ran: what to bill for it.
-    fn used(&self, usage: Usage);
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Usage {
-    pub queries: u64,
-    pub rows_read: u64,
-    pub rows_written: u64,
-}
-
-impl From<&Ran> for Usage {
-    fn from(r: &Ran) -> Self {
-        Usage { queries: 1, rows_read: r.rows_read, rows_written: r.rows_written }
+    /// Whoever pays for it, the same for all their databases: together they have a share of the node ([`Config`]). [`Db::open_of`]
+    /// is given the same owner and id.
+    fn owner(&self) -> &str {
+        self.id()
     }
+    /// The database, woken if it's asleep. What is done with it is counted there ([`Db::open`]'s `meter`). It stays open while a connection of it is held, not while this is.
+    async fn open(&self) -> Result<Arc<Db>, Refused>;
 }
 
 /// Why a request isn't served: an HTTP status, a code for programs and a sentence for people.
@@ -87,8 +79,18 @@ impl Refused {
         Self::new(StatusCode::BAD_REQUEST, "invalid", message)
     }
 
+    fn late(what: &str) -> Self {
+        Self::new(StatusCode::REQUEST_TIMEOUT, "timeout", what)
+    }
+
     fn too_large(what: &str, limit: usize) -> Self {
         Self::new(StatusCode::PAYLOAD_TOO_LARGE, "too_large", format!("{what} is over the limit of {} MB", limit >> 20))
+    }
+}
+
+impl From<Full> for Refused {
+    fn from(e: Full) -> Self {
+        Self::new(StatusCode::SERVICE_UNAVAILABLE, "busy", e.to_string())
     }
 }
 
@@ -96,9 +98,12 @@ impl Refused {
 impl From<sqlite_worker::Error> for Refused {
     fn from(e: sqlite_worker::Error) -> Self {
         use sqlite_worker::Error::*;
+        if let Start(why) = &e {
+            tracing::error!(error = %why, "a worker didn't start");
+        }
         match &e {
             Sql(_) => Self::new(StatusCode::BAD_REQUEST, "sql", e.to_string()),
-            Busy(_) | Closed => Self::new(StatusCode::SERVICE_UNAVAILABLE, "busy", e.to_string()),
+            Busy(_) | Full(_) | Closed => Self::new(StatusCode::SERVICE_UNAVAILABLE, "busy", e.to_string()),
             Lost(_) => Self::new(StatusCode::INTERNAL_SERVER_ERROR, "connection_lost", e.to_string()),
             Start(_) | Storage(_) | Unsure => Self::new(StatusCode::SERVICE_UNAVAILABLE, "unavailable", e.to_string()),
         }
@@ -110,47 +115,72 @@ impl IntoResponse for Refused {
         // (`message` is where Hrana's clients look for it.)
         let body = axum::Json(json!({ "error": self.message, "message": self.message, "code": self.code }));
         let mut r = (self.status, body).into_response();
-        if self.status == StatusCode::SERVICE_UNAVAILABLE {
+        // (Only what says that nothing ran: to try the rest again might do it twice.)
+        if self.code == "busy" {
             r.headers_mut().insert(header::RETRY_AFTER, "1".parse().unwrap());
         }
         r
     }
 }
 
+/// The bounds of what clients can ask of a node (docs/databases/README.md, "What a node gives away").
 #[derive(Clone, Debug)]
 pub struct Config {
     /// The largest body of a request, and message of a WebSocket. Not of an import, whose size only the database's bounds.
     pub body_bytes: usize,
-    /// The most rows in one answer.
+    /// The most that one answer takes.
     pub answer_bytes: usize,
+
+    /// Until when a request's body has to be here.
+    pub body_time: Duration,
+    /// How long a client may leave a piece of its answer unread.
+    pub read_time: Duration,
     pub statement_time: Duration,
-    /// Requests at a time, for all databases and for one of them.
-    pub requests: usize,
-    pub database_requests: usize,
-    /// WebSockets at a time, for all databases and for one of them. Idle ones cost memory only.
-    pub sockets: usize,
-    pub database_sockets: usize,
+    /// How long the statements of one request may run together.
+    pub request_time: Duration,
+    /// How long a dump, or the import of a SQLite file, may take.
+    pub copy_time: Duration,
+    /// How long an import of SQL may take. It holds the database's write lock.
+    pub load_time: Duration,
+    /// Until when a new WebSocket has to say who it is.
+    pub hello_time: Duration,
     /// A stream that isn't used for this long is closed, and with it the database can go to sleep.
     pub stream_idle: Duration,
     /// The same while it holds the database's write lock, which others wait for.
     pub writer_idle: Duration,
     /// How long an interactive transaction may hold the write lock altogether.
     pub writer_time: Duration,
+
+    /// Requests at a time.
+    pub requests: Share,
+    /// Streams of Hrana over HTTP at a time, also those that wait for their client's next request.
+    pub streams: Share,
+    /// WebSockets at a time. Idle ones cost memory only.
+    pub sockets: Share,
+    /// WebSockets at a time that haven't said who they are.
+    pub strangers: usize,
 }
 
 impl Default for Config {
     fn default() -> Self {
+        let s = Duration::from_secs;
         Config {
             body_bytes: 32 << 20,
             answer_bytes: 32 << 20,
-            statement_time: Duration::from_secs(30),
-            requests: 1024,
-            database_requests: 128,
-            sockets: 50_000,
-            database_sockets: 5000,
-            stream_idle: Duration::from_secs(10),
-            writer_idle: Duration::from_secs(5),
-            writer_time: Duration::from_secs(30),
+            body_time: s(30),
+            read_time: s(30),
+            statement_time: s(30),
+            request_time: s(120),
+            copy_time: s(3600),
+            load_time: s(300),
+            hello_time: s(10),
+            stream_idle: s(10),
+            writer_idle: s(5),
+            writer_time: s(30),
+            requests: Share { node: 1024, owner: 256, database: 128 },
+            streams: Share { node: 8192, owner: 2048, database: 1024 },
+            sockets: Share { node: 50_000, owner: 10_000, database: 5000 },
+            strangers: 2000,
         }
     }
 }
@@ -158,44 +188,37 @@ impl Default for Config {
 pub struct Server {
     databases: Arc<dyn Databases>,
     cfg: Config,
-    requests: Arc<tokio::sync::Semaphore>,
-    sockets: Arc<tokio::sync::Semaphore>,
-    /// What each database has of them now; nothing for one that has none.
-    shares: Arc<parking_lot::Mutex<std::collections::HashMap<(Kind, String), usize>>>,
+    /// The pool's: one budget of bytes for all that rolld holds for these databases.
+    memory: Arc<Budget>,
+    requests: Arc<Budget>,
+    streams: Arc<Budget>,
+    sockets: Arc<Budget>,
+    strangers: Arc<tokio::sync::Semaphore>,
     /// Streams of Hrana over HTTP between two requests, by their baton.
     waiting: parking_lot::Mutex<std::collections::HashMap<String, (stream::Stream, tokio::task::AbortHandle)>>,
 }
 
 type S = axum::extract::State<Arc<Server>>;
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Kind {
-    Request,
-    Socket,
-}
-
-/// One of a database's share, until it's dropped.
-struct Share {
-    of: Arc<parking_lot::Mutex<std::collections::HashMap<(Kind, String), usize>>>,
-    key: (Kind, String),
-}
-
-impl Drop for Share {
-    fn drop(&mut self) {
-        let mut of = self.of.lock();
-        if let Some(n) = of.get_mut(&self.key) {
-            *n -= 1;
-            if *n == 0 {
-                of.remove(&self.key);
-            }
-        }
+impl Caller {
+    fn who(&self) -> Who {
+        Who::new(self.database.owner(), self.database.id())
     }
 }
 
 impl Server {
-    pub fn new(databases: Arc<dyn Databases>, cfg: Config) -> Arc<Self> {
-        let limit = |n| Arc::new(tokio::sync::Semaphore::new(n));
-        Arc::new(Server { databases, requests: limit(cfg.requests), sockets: limit(cfg.sockets), shares: Default::default(), cfg, waiting: Default::default() })
+    /// `pool`: where the databases' workers are from.
+    pub fn new(databases: Arc<dyn Databases>, pool: &Pool, cfg: Config) -> Arc<Self> {
+        Arc::new(Server {
+            databases,
+            memory: pool.memory().clone(),
+            requests: Budget::new(cfg.requests),
+            streams: Budget::new(cfg.streams),
+            sockets: Budget::new(cfg.sockets),
+            strangers: Arc::new(tokio::sync::Semaphore::new(cfg.strangers)),
+            cfg,
+            waiting: Default::default(),
+        })
     }
 
     pub fn router(self: &Arc<Self>) -> Router {
@@ -219,38 +242,45 @@ impl Server {
     }
 
     /// Whose request it is, and its place among those served at a time.
-    async fn admit(&self, headers: &HeaderMap) -> Result<(Caller, (tokio::sync::OwnedSemaphorePermit, Share)), Refused> {
-        let place = self.requests.clone().try_acquire_owned().map_err(|_| Refused::new(StatusCode::SERVICE_UNAVAILABLE, "busy", "too many requests at once"))?;
+    async fn admit(&self, headers: &HeaderMap) -> Result<(Caller, Hold), Refused> {
         let caller = self.databases.find(host(headers), bearer(headers)).await?;
-        let share = self.share(Kind::Request, &caller)?;
-        Ok((caller, (place, share)))
+        let place = self.requests.take(&caller.who(), 1)?;
+        Ok((caller, place))
     }
 
-    /// One database's clients can't take what the others need.
-    fn share(&self, kind: Kind, caller: &Caller) -> Result<Share, Refused> {
-        let most = match kind {
-            Kind::Request => self.cfg.database_requests,
-            Kind::Socket => self.cfg.database_sockets,
-        };
-        let key = (kind, caller.database.id().to_string());
-        let mut of = self.shares.lock();
-        let n = of.entry(key.clone()).or_default();
-        if *n >= most {
-            return Err(Refused::new(StatusCode::SERVICE_UNAVAILABLE, "busy", "too many requests or connections of this database at once"));
-        }
-        *n += 1;
-        drop(of);
-        Ok(Share { of: self.shares.clone(), key })
-    }
-
-    async fn body(&self, body: axum::body::Body) -> Result<bytes::Bytes, Refused> {
+    /// A request's body, counted as it comes.
+    async fn body(&self, who: &Who, body: axum::body::Body) -> Result<(bytes::Bytes, Hold), Refused> {
         use http_body_util::BodyExt;
-        let limited = http_body_util::Limited::new(body, self.cfg.body_bytes);
-        match limited.collect().await {
-            Ok(b) => Ok(b.to_bytes()),
-            Err(e) if e.is::<http_body_util::LengthLimitError>() => Err(Refused::too_large("the request", self.cfg.body_bytes)),
-            Err(_) => Err(Refused::invalid("the request's body didn't arrive whole")),
+        let until = tokio::time::Instant::now() + self.cfg.body_time;
+        let (mut body, mut all, mut held) = (body, Vec::new(), self.memory.take(who, 0)?);
+        loop {
+            let frame = tokio::time::timeout_at(until, body.frame()).await.map_err(|_| Refused::late("the request's body took too long to arrive"))?;
+            let Some(frame) = frame else { break };
+            let Ok(frame) = frame else { return Err(Refused::invalid("the request's body didn't arrive whole")) };
+            let Ok(data) = frame.into_data() else { continue };
+            if all.len() + data.len() > self.cfg.body_bytes {
+                return Err(Refused::too_large("the request", self.cfg.body_bytes));
+            }
+            // (A buffer that grows is up to twice as large as what is in it.)
+            held.grow(2 * data.len())?;
+            all.extend_from_slice(&data);
         }
+        held.shrink_to(all.len());
+        Ok((all.into(), held))
+    }
+
+    /// Read what was sent, counted as what it becomes.
+    fn read<T>(&self, (body, mut held): (bytes::Bytes, Hold), read: impl FnOnce(&[u8]) -> Result<T, String>) -> Result<(T, Hold), Refused> {
+        let room = 2 * self.cfg.body_bytes;
+        // (No byte becomes more than this: an empty request of a pipeline is three.)
+        held.grow(room.min(body.len().saturating_mul(300)))?;
+        let (t, took) = room::within(room, || read(&body)).map_err(|e| match e {
+            room::Bad::TooLarge => Refused::new(StatusCode::PAYLOAD_TOO_LARGE, "too_large", "the request holds too many values or statements: send it in parts"),
+            room::Bad::Invalid(e) => Refused::invalid(format!("the request can't be read: {e}")),
+        })?;
+        // (Texts take what they took in the body.)
+        held.shrink_to(took + body.len());
+        Ok((t, held))
     }
 }
 

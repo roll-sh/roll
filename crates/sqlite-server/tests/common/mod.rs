@@ -7,7 +7,7 @@ mod storage;
 use sqlite_server::*;
 use sqlite_worker::store::Db as Store;
 use storage::bucket::Bucket;
-use sqlite_worker::{Db, Pool, Program};
+use sqlite_worker::{Db, Pool, Program, Who};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -29,8 +29,8 @@ pub struct One {
     pub store: Store,
     pool: Arc<Pool>,
     open: Arc<tokio::sync::Mutex<Option<Arc<Db>>>>,
-    pub read: AtomicU64,
-    pub written: AtomicU64,
+    pub read: Arc<AtomicU64>,
+    pub written: Arc<AtomicU64>,
 }
 
 impl One {
@@ -50,7 +50,12 @@ impl Database for One {
         if let Some(db) = &*open {
             return Ok(db.clone());
         }
-        let db = Db::open(&self.pool, self.store.clone())?;
+        let (read, written) = (self.read.clone(), self.written.clone());
+        let meter = move |u: sqlite_worker::Used| {
+            read.fetch_add(u.rows_read, Relaxed);
+            written.fetch_add(u.rows_written, Relaxed);
+        };
+        let db = Db::open_of(&self.pool, Who::new(self.id, self.id), self.store.clone(), meter)?;
         *open = Some(db.clone());
         let (slot, it) = (self.open.clone(), db.clone());
         tokio::spawn(async move {
@@ -63,11 +68,6 @@ impl Database for One {
             }
         });
         Ok(db)
-    }
-
-    fn used(&self, u: Usage) {
-        self.read.fetch_add(u.rows_read, Relaxed);
-        self.written.fetch_add(u.rows_written, Relaxed);
     }
 }
 
@@ -95,11 +95,11 @@ pub async fn start(change: impl FnOnce(&mut Config)) -> (Arc<Node>, SocketAddr) 
     let bucket = storage::new_bucket(Duration::from_millis(3));
     let store = storage::node(&bucket).await;
     let (first, second) = (storage::create(&store, "sqlite/a").await, storage::create(&store, "sqlite/b").await);
-    let one = |id, store| Arc::new(One { id, store, pool: pool.clone(), open: Arc::default(), read: AtomicU64::new(0), written: AtomicU64::new(0) });
+    let one = |id, store| Arc::new(One { id, store, pool: pool.clone(), open: Arc::default(), read: Arc::default(), written: Arc::default() });
     let node = Arc::new(Node { a: one("a", first), b: one("b", second), bucket, pool: pool.clone(), asked: AtomicUsize::new(0), revoked: Default::default() });
     let mut cfg = Config::default();
     change(&mut cfg);
-    let router = Server::new(node.clone(), cfg).router();
+    let router = Server::new(node.clone(), &pool, cfg).router();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let at = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, router).await });

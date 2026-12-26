@@ -1,0 +1,223 @@
+//! Foreign keys at work. A statement that changes rows holds the table's *family*: the parents its
+//! rows must have, the children that name its rows, and theirs in turn.
+//!
+//! As InnoDB does: each row is checked as it is written, a missing parent is looked for with a
+//! shared lock, and what a cascade changes is no row of the statement's count.
+
+use crate::bind::rules::Rules;
+use crate::catalog::{Action, ForeignKey, IndexKind, Table};
+use crate::dml::Writer;
+use crate::error::from_store;
+use crate::exec::Cx;
+use crate::names::Name;
+use crate::rows::Rows;
+use bytes::Bytes;
+use futures::future::BoxFuture;
+use kv_store::{Direction, KeyRange, LockMode, LockScan, OnLocked, Span};
+use mysql_types::codec::encode_key;
+use mysql_types::{Error, Result, Row, Type, Value, cast};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// A table of the family.
+pub struct Member {
+    pub rows: Rows,
+    pub rules: Rules,
+    /// The tables whose foreign keys name this one.
+    pub children: Vec<Name>,
+    /// The statement changes it itself, and it has triggers.
+    pub has_triggers: bool,
+}
+
+/// By name. The table a statement changes is always one; with `foreign_key_checks = 0` alone.
+#[derive(Default)]
+pub struct Family {
+    pub members: HashMap<Name, Arc<Member>>,
+    /// `foreign_key_checks`
+    pub checks: bool,
+}
+
+/// Cascades in cascades: the server's limit.
+const MAX_DEPTH: usize = 15;
+
+pub fn name_of(t: &Table) -> Name {
+    Name { schema: t.schema.clone(), name: t.name.clone() }
+}
+
+pub fn parent_of(f: &ForeignKey) -> Name {
+    Name { schema: f.parent_schema.clone(), name: f.parent_table.clone() }
+}
+
+/// `CONSTRAINT … FOREIGN KEY … REFERENCES …`, as SHOW CREATE TABLE and the errors have it.
+pub fn definition(t: &Table, f: &ForeignKey) -> String {
+    use crate::show::quoted;
+    let columns: Vec<String> = f.columns.iter().filter_map(|c| t.column_by_id(*c)).map(|c| quoted(&c.name)).collect();
+    let parents: Vec<String> = f.parent_columns.iter().map(|c| quoted(c)).collect();
+    let schema = if f.parent_schema == t.schema { String::new() } else { format!("{}.", quoted(&f.parent_schema)) };
+    let rule = |on: &str, a: Action| if a == Action::NoAction { String::new() } else { format!(" ON {on} {}", a.sql()) };
+    format!(
+        "CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {schema}{} ({}){}{}",
+        quoted(&f.name), columns.join(","), quoted(&f.parent_table), parents.join(","), rule("DELETE", f.on_delete), rule("UPDATE", f.on_update),
+    )
+}
+
+fn fails(code: u16, what: &str, t: &Table, f: &ForeignKey) -> Error {
+    let q = crate::show::quoted;
+    Error::new(code, format!("Cannot {what}: a foreign key constraint fails ({}.{}, {})", q(&t.schema), q(&t.name), definition(t, f)))
+}
+
+/// The index of `t` whose first parts are these columns, in any case of their order (`[a, b]` serves
+/// `(b, a)`), and the order they have in it.
+pub fn index_for(t: &Table, columns: &[u32]) -> Option<(usize, Vec<usize>)> {
+    t.indexes.iter().enumerate().find_map(|(at, i)| {
+        if i.kind == IndexKind::FullText || i.parts.len() < columns.len() {
+            return None;
+        }
+        let order = i.parts[..columns.len()].iter().map(|p| columns.iter().position(|c| *c == p.column && p.prefix.is_none())).collect::<Option<Vec<_>>>()?;
+        Some((at, order))
+    })
+}
+
+/// Entries of an index that begin with these values, given in the order of `columns`.
+fn entries(m: &Member, columns: &[u32], values: &[(Value, Type)], cx: &mut Cx<'_>) -> Result<Option<(usize, Vec<u8>)>> {
+    let Some((index, order)) = index_for(&m.rows.table, columns) else { return Ok(None) };
+    let e = &m.rows.indexes[index];
+    let mut key = e.span.start.to_vec();
+    for (n, (_, part)) in order.iter().zip(&e.parts) {
+        let (v, from) = &values[*n];
+        let v = if *from == part.ty { v.clone() } else { cast::cast(v, from, &part.ty, cx.env)? };
+        encode_key(&v, part, &mut key)?;
+    }
+    Ok(Some((index, key)))
+}
+
+fn values_of(m: &Member, columns: impl Iterator<Item = u32>, row: &[Value]) -> Vec<(Value, Type)> {
+    columns.filter_map(|id| m.rows.table.columns.iter().position(|c| c.id == id)).map(|at| (row[at].clone(), m.rows.types[at].clone())).collect()
+}
+
+fn parent_columns(parent: &Table, f: &ForeignKey) -> Vec<u32> {
+    f.parent_columns.iter().filter_map(|c| parent.column(c)).map(|c| c.id).collect()
+}
+
+/// A row that was written has all its parents. `before`: the row it was, whose keys had theirs.
+pub async fn has_parents(family: &Family, m: &Member, row: &[Value], before: Option<&[Value]>, cx: &mut Cx<'_>) -> Result<()> {
+    if !family.checks {
+        return Ok(());
+    }
+    for f in &m.rows.table.foreign_keys {
+        let values = values_of(m, f.columns.iter().copied(), row);
+        if values.iter().any(|(v, _)| v.is_null()) || before.is_some_and(|b| values_of(m, f.columns.iter().copied(), b) == values) {
+            continue;
+        }
+        let failed = || fails(1452, "add or update a child row", &m.rows.table, f);
+        let parent = family.members.get(&parent_of(f)).ok_or_else(failed)?;
+        let columns = parent_columns(&parent.rows.table, f);
+        let (index, key) = entries(parent, &columns, &values, cx)?.ok_or_else(failed)?;
+        let mut found = cx.tx.scan_locked(scan(parent, index, key, LockMode::Shared)).map_err(from_store)?;
+        if cx.killer.guard(std::pin::pin!(found.next())).await?.map_err(from_store)?.is_none() {
+            return Err(failed());
+        }
+    }
+    Ok(())
+}
+
+fn scan(m: &Member, index: usize, prefix: Vec<u8>, mode: LockMode) -> LockScan {
+    LockScan {
+        index: m.rows.indexes[index].span.clone(),
+        range: KeyRange::from(Span::prefix(prefix)),
+        direction: Direction::Forward,
+        mode,
+        on_locked: OnLocked::Wait,
+        semi_consistent: false,
+    }
+}
+
+/// A row was deleted (`new` is `None`) or changed: what its children say to that.
+pub fn tell_children<'s>(family: &'s Family, m: &'s Member, old: &'s [Value], new: Option<&'s [Value]>, depth: usize, cx: &'s mut Cx<'_>) -> BoxFuture<'s, Result<()>> {
+    Box::pin(async move {
+        if !family.checks {
+            return Ok(());
+        }
+        let me = name_of(&m.rows.table);
+        for name in &m.children {
+            let Some(child) = family.members.get(name) else { continue };
+            for f in &child.rows.table.foreign_keys {
+                if parent_of(f) != me {
+                    continue;
+                }
+                let columns = parent_columns(&m.rows.table, f);
+                let was = values_of(m, columns.iter().copied(), old);
+                let is = new.map(|n| values_of(m, columns.iter().copied(), n));
+                if was.iter().any(|(v, _)| v.is_null()) {
+                    continue;
+                }
+                let Some((index, key)) = entries(child, &f.columns, &was, cx)? else { continue };
+                // 'a' for 'A' is the same key to a collation, and the children keep what they have.
+                if let Some(is) = &is {
+                    if !is.iter().any(|(v, _)| v.is_null()) && entries(child, &f.columns, is, cx)?.is_some_and(|(_, k)| k == key) {
+                        continue;
+                    }
+                }
+                let action = if new.is_some() { f.on_update } else { f.on_delete };
+                let rows = children(child, index, key, cx).await?;
+                if rows.is_empty() {
+                    continue;
+                }
+                if matches!(action, Action::NoAction | Action::Restrict) {
+                    return Err(fails(1451, "delete or update a parent row", &child.rows.table, f));
+                }
+                if depth >= MAX_DEPTH {
+                    return Err(Error::new(3008, format!("Foreign key cascade delete/update exceeds max depth of {MAX_DEPTH}.")));
+                }
+                let w = Writer { rows: &child.rows, tx: cx.tx };
+                for (row, key) in rows {
+                    cx.killer.check()?;
+                    if action == Action::Cascade && new.is_none() {
+                        w.delete(&row, &key).await?;
+                        tell_children(family, child, &row, None, depth + 1, cx).await?;
+                        continue;
+                    }
+                    let mut after = row.clone();
+                    for (n, id) in f.columns.iter().enumerate() {
+                        let at = child.rows.table.columns.iter().position(|c| c.id == *id).expect("a foreign key's column");
+                        after[at] = match (&is, action) {
+                            (Some(is), Action::Cascade) => {
+                                let (v, from) = &is[n];
+                                cast::store(v, from, &child.rows.types[at], &child.rows.table.columns[at].name, cx.env)?
+                            }
+                            _ => Value::Null,
+                        };
+                    }
+                    crate::dml::derive(cx, &child.rows, &child.rules, &mut after).await?;
+                    if let Err(d) = w.update(&row, &after, &key).await? {
+                        return Err(w.duplicate(&d, &after, cx.env));
+                    }
+                    tell_children(family, child, &row, Some(&after), depth + 1, cx).await?;
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+/// The rows behind an index's entries, locked, with their clustered keys.
+async fn children(m: &Member, index: usize, prefix: Vec<u8>, cx: &mut Cx<'_>) -> Result<Vec<(Row, Bytes)>> {
+    let mut found = cx.tx.scan_locked(scan(m, index, prefix, LockMode::Exclusive)).map_err(from_store)?;
+    let all: Vec<usize> = (0..m.rows.types.len()).collect();
+    let mut out = Vec::new();
+    while let Some(entry) = cx.killer.guard(std::pin::pin!(found.next())).await?.map_err(from_store)? {
+        let (key, stored) = if index == 0 {
+            (entry.key, entry.value)
+        } else {
+            let key = m.rows.key_of_entry(&entry.key, &entry.value)?;
+            let row = cx.tx.get_locked(&m.rows.indexes[0].span, &key, LockMode::Exclusive, OnLocked::Wait);
+            let Some(stored) = cx.killer.guard(std::pin::pin!(row)).await?.map_err(from_store)? else { continue };
+            (Bytes::from(key.clone()), stored)
+        };
+        let mut row = vec![Value::Null; m.rows.types.len()];
+        m.rows.decode(&stored, &all, &mut row)?;
+        cx.memory.row(&row)?;
+        out.push((row, key));
+    }
+    Ok(out)
+}

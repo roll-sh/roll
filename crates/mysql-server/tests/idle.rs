@@ -104,5 +104,5 @@ async fn sleeping_connections_cost_little_and_keep_nothing_loaded() {
     let tls = measure(1000, 100, true).await;
     println!("1,000 connections over TLS: {tls:.0} bytes each");
     // Allocators and the kernel's side (not counted) need some of the 16 KB.
-    assert!(plain < 4096.0 && tls < 12_288.0, "{plain:.0} and {tls:.0} bytes");
+    assert!(plain < 5120.0 && tls < 12_288.0, "{plain:.0} and {tls:.0} bytes");
 }

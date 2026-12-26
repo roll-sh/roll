@@ -1,0 +1,598 @@
+>>> bb7cde14 s1 CREATE TABLE t (id INT PRIMARY KEY, a INT)
+  ok 0
+>>> f786f630 s1 INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 9b3d8037 s1 CREATE PROCEDURE one() SELECT 1 AS x
+  ok 0
+>>> 77c3e3ef s1 CREATE PROCEDURE two() BEGIN SELECT 1 AS x; SELECT id FROM t ORDER BY id; UPDATE t SET a = a + 1; EN
+  ok 0
+>>> def707b8 s1 CREATE PROCEDURE upd() UPDATE t SET a = a + 1 WHERE id < 3
+  ok 0
+>>> 8eddb245 s1 CREATE PROCEDURE last_is_set() BEGIN UPDATE t SET a = a + 1; SET @q = 1; END
+  ok 0
+>>> 9ca4b00c s1 CREATE PROCEDURE outs(IN i INT, OUT o INT, INOUT io INT) BEGIN SELECT i, o, io; SET o = i + 1, io = 
+  ok 0
+>>> b00a4c23 s1 CREATE PROCEDURE names(a INT) BEGIN SELECT a, t.a FROM t WHERE id = 1; SELECT id FROM t WHERE a = 1 
+  ok 0
+>>> 63b0c6e5 s1 CREATE PROCEDURE lim(n INT) SELECT id FROM t ORDER BY id LIMIT n
+  ok 0
+>>> 1b4012cc s1 CREATE PROCEDURE into_(k INT) BEGIN DECLARE x, y INT DEFAULT 5; SELECT id, a INTO x, y FROM t WHERE 
+  ok 0
+>>> f11a5bcf s1 CREATE PROCEDURE many() BEGIN DECLARE x INT; SELECT id INTO x FROM t; END
+  ok 0
+>>> 677cf412 s1 CREATE PROCEDURE cnt() BEGIN DECLARE x INT; SELECT id, a INTO x FROM t WHERE id = 1; END
+  ok 0
+>>> 839e8c23 s1 CREATE PROCEDURE types() BEGIN DECLARE i TINYINT; DECLARE s VARCHAR(3); DECLARE d DECIMAL(5,2) DEFAU
+  ok 0
+>>> 32b2649d s1 CREATE PROCEDURE tiny() BEGIN DECLARE i TINYINT; SET i = 300; END
+  ok 0
+>>> 26cc891a s1 CREATE PROCEDURE lax() BEGIN DECLARE i TINYINT; SET sql_mode = ''; SET i = 300; SELECT i, @@sql_mode
+  ok 0
+>>> 62aca633 s1 CREATE PROCEDURE rec(n INT) BEGIN IF n > 0 THEN CALL rec(n - 1); END IF; SELECT n; END
+  ok 0
+>>> 82c0c02e s1 CREATE PROCEDURE cs(n INT) BEGIN CASE n WHEN 1 THEN SELECT 'one'; WHEN 2 THEN SELECT 'two'; END CASE
+  ok 0
+>>> b7406138 s1 CREATE PROCEDURE cs2(n INT) CASE WHEN n > 10 THEN SELECT 'big'; WHEN n IS NULL THEN SELECT 'null'; E
+  ok 0
+>>> 86e59944 s1 CREATE PROCEDURE loops() BEGIN DECLARE i INT DEFAULT 0; DECLARE s VARCHAR(100) DEFAULT ''; a: LOOP S
+  ok 0
+>>> f533f54a s1 CREATE PROCEDURE shadow() BEGIN DECLARE x INT DEFAULT 1; BEGIN DECLARE x INT DEFAULT 2; SET x = x + 
+  ok 0
+>>> d7eaa1e9 s1 CREATE PROCEDURE dyn(n INT) BEGIN SET @s = CONCAT('SELECT id FROM t WHERE id > ? ORDER BY id LIMIT '
+  ok 0
+>>> 9f1f5489 s1 CREATE PROCEDURE dyn2() BEGIN DECLARE v INT DEFAULT 1; PREPARE q FROM 'SELECT v'; EXECUTE q; END
+  ok 0
+>>> 1308be9b s1 CREATE PROCEDURE ddl() BEGIN CREATE TABLE made (a INT); INSERT INTO made VALUES (1); SELECT * FROM m
+  ok 0
+>>> 46bac3cc s1 CREATE PROCEDURE tx() BEGIN START TRANSACTION; UPDATE t SET a = 0; ROLLBACK; SELECT SUM(a) > 0 AS ke
+  ok 0
+>>> 0f0dba69 s1 CREATE PROCEDURE use_() USE test
+  error 1314 0A000 USE is not allowed in stored procedures
+>>> b96ed89b s1 CREATE PROCEDURE bad() SELECT nope FROM t
+  ok 0
+>>> 55bb9298 s1 CREATE PROCEDURE bad2() BEGIN SELECT * FROM nope; END
+  ok 0
+>>> c0c73878 s1 CREATE PROCEDURE one() SELECT 2
+  error 1304 42000 PROCEDURE one already exists
+>>> f3cf2662 s1 CREATE PROCEDURE IF NOT EXISTS one() SELECT 2
+  ok 0
+  note 1304 PROCEDURE one already exists
+>>> 4b1fa8af s1 CREATE PROCEDURE dup(a INT, A INT) SELECT 2
+  error 1330 42000 Duplicate parameter: A
+>>> 09b79e1b s1 CREATE PROCEDURE cur() BEGIN DECLARE v, n INT DEFAULT 0; DECLARE c CURSOR FOR SELECT id FROM t WHERE
+  ok 0
+>>> 37296757 s1 CREATE PROCEDURE cur2() BEGIN DECLARE v INT; DECLARE c CURSOR FOR SELECT id, a FROM t; OPEN c; FETCH
+  ok 0
+>>> 4152f237 s1 CREATE PROCEDURE cur3() BEGIN DECLARE c CURSOR FOR SELECT id FROM t; OPEN c; OPEN c; END
+  ok 0
+>>> ea6c74db s1 CREATE PROCEDURE cur4() BEGIN DECLARE v INT; DECLARE c CURSOR FOR SELECT id FROM t WHERE id > 100; O
+  ok 0
+>>> 6f0f5ca0 s1 CREATE PROCEDURE cur5() BEGIN OPEN nope; END
+  error 1324 42000 Undefined CURSOR: nope
+>>> 73c678fb s1 CALL one()
+# x longlong(2) charset 63 not_null binary
+  = x
+  1
+  rows 1
+  ok 0
+>>> 17f3a9e0 s1 CALL one
+# x longlong(2) charset 63 not_null binary
+  = x
+  1
+  rows 1
+  ok 0
+>>> 58c7b8f1 s1 CALL two()
+# x longlong(2) charset 63 not_null binary
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = x
+  1
+  rows 1
+  = id
+  1
+  2
+  3
+  rows 3
+  ok 3
+>>> bce6d6d4 s1 CALL upd()
+  ok 2
+>>> a2923057 s1 SELECT ROW_COUNT()
+# ROW_COUNT() longlong(21) charset 63 not_null binary
+  = ROW_COUNT()
+  2
+  rows 1
+>>> 9364018d s1 CALL last_is_set()
+  ok 0
+>>> 36b61fb9 s1 SELECT SUM(a) FROM t
+# SUM(a) newdecimal(33) charset 63 binary
+  = SUM(a)
+  68
+  rows 1
+>>> 91157df2 s1 SET @o = 5, @io = 6
+  ok 0
+>>> 642c2bd8 s1 CALL outs(1, @o, @io)
+# i long(11) charset 63
+# o long(11) charset 63
+# io long(11) charset 63
+  = i | o | io
+  1 | \N | 6
+  rows 1
+  ok 0
+>>> 0d284657 s1 SELECT @o, @io
+# @o longlong(21) charset 63 binary
+# @io longlong(21) charset 63 binary
+  = @o | @io
+  2 | 7
+  rows 1
+>>> 1f57a9e3 s1 CALL outs(1, 2, @io)
+  error 1414 42000 OUT or INOUT argument 2 for routine test.outs is not a variable or NEW pseudo-variable in BEFORE trigger
+>>> 2fecf5fe s1 CALL outs(1, @o)
+  error 1318 42000 Incorrect number of arguments for PROCEDURE test.outs; expected 3, got 2
+>>> 462f465a s1 CALL names(1)
+# a long(11) charset 63
+# a long(11) charset 63 from test.t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = a | a
+  1 | 13
+  rows 1
+  = id
+  1
+  2
+  3
+  rows 3
+  ok 0
+>>> e933600f s1 CALL lim(2)
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  rows 2
+  ok 0
+>>> cc85306b s1 CALL lim(-1)
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  rows 3
+  ok 0
+>>> 2be52340 s1 CALL into_(2)
+# x long(11) charset 63
+# y long(11) charset 63
+  = x | y
+  2 | 23
+  rows 1
+  ok 0
+>>> 81526a42 s1 CALL into_(77)
+# x long(11) charset 63
+# y long(11) charset 63
+  = x | y
+  5 | 5
+  rows 1
+  ok 0
+>>> cf1ffd98 s1 CALL many()
+  error 1172 42000 Result consisted of more than one row
+>>> d1f03c4c s1 CALL cnt()
+  error 1222 21000 The used SELECT statements have a different number of columns
+>>> 24eae10a s1 CALL types()
+# d newdecimal(7,2) charset 63
+# dt date(40) charset 255 binary
+  = d | dt
+  1.24 | 2020-02-03
+  rows 1
+>>> 483f50a5 s1 CALL tiny()
+  error 1406 22001 Data too long for column 's' at row 1
+>>> 7b2d0256 s1 CALL lax()
+# i tiny(4) charset 63
+# @@sql_mode var_string(87380,31) charset 255
+  = i | @@sql_mode
+  127 | 
+  rows 1
+  ok 0
+>>> c9288d81 s1 SELECT @@sql_mode = '' AS kept
+# kept longlong(1) charset 63 binary
+  = kept
+  0
+  rows 1
+>>> b27c2309 s1 CALL rec(0)
+# n long(11) charset 63
+  = n
+  0
+  rows 1
+  ok 0
+>>> 24da6464 s1 CALL rec(1)
+  error 1456 HY000 Recursive limit 0 (as set by the max_sp_recursion_depth variable) was exceeded for routine rec
+>>> d8d07234 s1 SET max_sp_recursion_depth = 2
+  ok 0
+>>> 03b83dd7 s1 CALL rec(2)
+# n long(11) charset 63
+# n long(11) charset 63
+# n long(11) charset 63
+  = n
+  0
+  rows 1
+  = n
+  1
+  rows 1
+  = n
+  2
+  rows 1
+  ok 0
+>>> 1c6a4392 s1 CALL rec(3)
+  error 1456 HY000 Recursive limit 2 (as set by the max_sp_recursion_depth variable) was exceeded for routine rec
+>>> a6e2dc57 s1 CALL cs(2)
+# two var_string(12,31) charset 255 not_null
+  = two
+  two
+  rows 1
+  ok 0
+>>> bf94e212 s1 CALL cs(3)
+  error 1339 20000 Case not found for CASE statement
+>>> 73aedb85 s1 CALL cs2(11)
+# big var_string(12,31) charset 255 not_null
+  = big
+  big
+  rows 1
+  ok 0
+>>> b332e73c s1 CALL cs2(NULL)
+# null var_string(16,31) charset 255 not_null
+  = null
+  null
+  rows 1
+  ok 0
+>>> ed4fa23e s1 CALL cs2(1)
+# small var_string(20,31) charset 255 not_null
+  = small
+  small
+  rows 1
+  ok 0
+>>> ffcb5408 s1 CALL loops()
+# s var_string(400) charset 255
+  = s
+  134-4-3-2b
+  rows 1
+  ok 0
+>>> c6159a73 s1 CALL shadow()
+# x long(11) charset 63
+# x long(11) charset 63
+  = x
+  12
+  rows 1
+  = x
+  1
+  rows 1
+  ok 0
+>>> 80dc7ccc s1 CALL dyn(2)
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  rows 2
+  ok 0
+>>> 183d0cd4 s1 CALL dyn2()
+  error 1054 42S22 Unknown column 'v' in 'field list'
+>>> 2cc44153 s1 CALL ddl()
+# a long(11) charset 63 from test.made
+  = a
+  1
+  rows 1
+  ok 0
+>>> 89d1dfdb s1 CALL tx()
+# kept longlong(1) charset 63 binary
+  = kept
+  1
+  rows 1
+  ok 0
+>>> c0517194 s1 CALL bad()
+  error 1054 42S22 Unknown column 'nope' in 'field list'
+>>> 660ccc0c s1 CALL bad2()
+  error 1146 42S02 Table 'test.nope' doesn't exist
+>>> e9634a49 s1 CALL cur()
+# v long(11) charset 63
+  = v
+  2
+  rows 1
+>>> 3d3a773f s1 CALL cur2()
+  error 1326 24000 Cursor is not open
+>>> 7dfc835c s1 CALL cur3()
+  error 1325 24000 Cursor is already open
+>>> 4c898ec9 s1 CALL cur4()
+  error 1329 02000 No data - zero rows fetched, selected, or processed
+>>> 2de0c29c s1 CREATE FUNCTION f(a INT) RETURNS INT DETERMINISTIC RETURN a * 2
+  ok 0
+>>> 86487c84 s1 CREATE FUNCTION s(a VARCHAR(5)) RETURNS VARCHAR(3) NO SQL COMMENT 'it''s' RETURN CONCAT(a, 'x')
+  ok 0
+>>> aab670fc s1 CREATE FUNCTION tot() RETURNS INT READS SQL DATA BEGIN DECLARE x INT; SELECT SUM(a) INTO x FROM t; R
+  ok 0
+>>> 66ffc70a s1 CREATE FUNCTION cnt_() RETURNS INT MODIFIES SQL DATA BEGIN INSERT INTO t VALUES (100 + (SELECT COUNT
+  ok 0
+>>> d2d25656 s1 CREATE FUNCTION none() RETURNS INT BEGIN IF 0 THEN RETURN 1; END IF; END
+  ok 0
+  note 1585 This function 'none' has the same name as a native function
+>>> 5b67ce95 s1 CREATE FUNCTION fr(n INT) RETURNS INT RETURN IF(n > 0, fr(n - 1), 0)
+  ok 0
+>>> 7d1e2cf0 s1 CREATE FUNCTION bad() RETURNS INT BEGIN SELECT 1; RETURN 1; END
+  error 1415 0A000 Not allowed to return a result set from a function
+>>> 263c79e6 s1 CREATE FUNCTION bad() RETURNS INT BEGIN COMMIT; RETURN 1; END
+  error 1422 HY000 Explicit or implicit commit is not allowed in stored function or trigger.
+>>> 4e5ec367 s1 CREATE FUNCTION bad() RETURNS INT BEGIN EXECUTE q; RETURN 1; END
+  error 1336 0A000 Dynamic SQL is not allowed in stored function or trigger
+>>> f5073934 s1 CREATE FUNCTION bad() RETURNS INT BEGIN CREATE TABLE z (a INT); RETURN 1; END
+  error 1422 HY000 Explicit or implicit commit is not allowed in stored function or trigger.
+>>> 8c17fdf7 s1 CREATE FUNCTION viaproc() RETURNS INT BEGIN CALL one(); RETURN 1; END
+  ok 0
+>>> 8453527d s1 CREATE FUNCTION nul(a INT) RETURNS INT RETURN a + 1
+  ok 0
+>>> 5e0421c8 s1 CREATE FUNCTION abs(a INT) RETURNS INT RETURN 1
+  ok 0
+  note 1585 This function 'abs' has the same name as a native function
+>>> be429d2e s1 SELECT f(2), f(NULL), test.f(3), f('4') + 1
+# f(2) long(11) charset 63
+# f(NULL) long(11) charset 63
+# test.f(3) long(11) charset 63
+# f('4') + 1 longlong(12) charset 63 binary
+  = f(2) | f(NULL) | test.f(3) | f('4') + 1
+  4 | \N | 6 | 9
+  rows 1
+>>> 4b101db7 s1 SELECT s('ab')
+# s('ab') var_string(12) charset 255
+  = s('ab')
+  abx
+  rows 1
+>>> 6ec39884 s1 SELECT s('abc')
+# s('abc') var_string(12) charset 255
+  = s('abc')
+  error 1406 22001 Data too long for column 's('abc')' at row 1
+>>> e76957dc s1 SELECT s('abcdefgh')
+# s('abcdefgh') var_string(12) charset 255
+  = s('abcdefgh')
+  error 1406 22001 Data too long for column 'a' at row 1
+>>> 4c3683c0 s1 SELECT id, f(id) AS d FROM t WHERE f(id) > 2 ORDER BY f(id) DESC
+# id long(11) charset 63 not_null no_default_value from test.t
+# d long(11) charset 63
+  = id | d
+  3 | 6
+  2 | 4
+  rows 2
+>>> 76ab5dbe s1 SELECT tot(), tot() + 1
+# tot() long(11) charset 63
+# tot() + 1 longlong(12) charset 63 binary
+  = tot() | tot() + 1
+  68 | 69
+  rows 1
+>>> 94f8915b s1 SELECT cnt_()
+# cnt_() long(11) charset 63
+  = cnt_()
+  0
+  rows 1
+>>> 97b2165c s1 SELECT COUNT(*) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  4
+  rows 1
+>>> 2a4d3bfd s1 SELECT cnt_() FROM t
+# cnt_() long(11) charset 63
+  = cnt_()
+  error 1442 HY000 Can't update table 't' in stored function/trigger because it is already used by statement which invoked this stored function/trigger.
+>>> 75200694 s1 INSERT INTO t VALUES (cnt_(), 1)
+  error 1442 HY000 Can't update table 't' in stored function/trigger because it is already used by statement which invoked this stored function/trigger.
+>>> c855ee35 s1 UPDATE t SET a = f(a) WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> a399b6ff s1 SELECT a FROM t WHERE id = 1
+# a long(11) charset 63 from test.t
+  = a
+  26
+  rows 1
+>>> d53b71d1 s1 SELECT none()
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '()' at line 1
+>>> 670763aa s1 SELECT fr(1)
+# fr(1) long(11) charset 63
+  = fr(1)
+  error 1424 HY000 Recursive stored functions and triggers are not allowed.
+>>> 76abc2ff s1 SELECT viaproc()
+# viaproc() long(11) charset 63
+  = viaproc()
+  error 1415 0A000 Not allowed to return a result set from a function
+>>> 53e207c4 s1 SELECT f(1, 2)
+  error 1318 42000 Incorrect number of arguments for FUNCTION test.f; expected 1, got 2
+>>> 07a2ed02 s1 SELECT nope(1)
+  error 1305 42000 FUNCTION test.nope does not exist
+>>> bc85eeae s1 SELECT nope.f(1)
+  error 1305 42000 FUNCTION nope.f does not exist
+>>> 8a020648 s1 SELECT nul(2147483647)
+# nul(2147483647) long(11) charset 63
+  = nul(2147483647)
+  error 1264 22003 Out of range value for column 'nul(2147483647)' at row 1
+>>> 3eb3869a s1 SELECT abs(-5), test.abs(-5)
+# abs(-5) longlong(2) charset 63 not_null binary
+# test.abs(-5) long(11) charset 63
+  = abs(-5) | test.abs(-5)
+  5 | 1
+  rows 1
+  note 1585 This function 'abs' has the same name as a native function
+>>> 1be153ec s1 SELECT IF(1, 1, none()), COALESCE(2, none())
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '()), COALESCE(2, none())' at line 1
+>>> 4d41db65 s1 SELECT (SELECT MAX(f(id)) FROM t WHERE id < 4) AS m
+# m long(11) charset 63 binary
+  = m
+  6
+  rows 1
+>>> a61a0e06 s1 SELECT f(a) AS k, COUNT(*) FROM t WHERE id < 4 GROUP BY k ORDER BY k
+# k long(11) charset 63 num
+# COUNT(*) longlong(21) charset 63 not_null
+  = k | COUNT(*)
+  46 | 1
+  52 | 1
+  64 | 1
+  rows 3
+>>> 98266ab0 s1 SHOW CREATE FUNCTION s
+# Function var_string(256,31) charset 255 not_null
+# sql_mode var_string(468,31) charset 255 not_null
+# Create Function var_string(4096,31) charset 255
+# character_set_client var_string(128,31) charset 255 not_null
+# collation_connection var_string(128,31) charset 255 not_null
+# Database Collation var_string(128,31) charset 255 not_null
+  = Function | sql_mode | Create Function | character_set_client | collation_connection | Database Collation
+  s | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION | CREATE DEFINER=`root`@`localhost` FUNCTION `s`(a VARCHAR(5)) RETURNS varchar(3) CHARSET utf8mb4\n    NO SQL\n    COMMENT 'it''s'\nRETURN CONCAT(a, 'x') | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci
+  rows 1
+>>> f5a6acb7 s1 SHOW CREATE PROCEDURE outs
+# Procedure var_string(256,31) charset 255 not_null
+# sql_mode var_string(468,31) charset 255 not_null
+# Create Procedure var_string(4096,31) charset 255
+# character_set_client var_string(128,31) charset 255 not_null
+# collation_connection var_string(128,31) charset 255 not_null
+# Database Collation var_string(128,31) charset 255 not_null
+  = Procedure | sql_mode | Create Procedure | character_set_client | collation_connection | Database Collation
+  outs | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION | CREATE DEFINER=`root`@`localhost` PROCEDURE `outs`(IN i INT, OUT o INT, INOUT io INT)\nBEGIN SELECT i, o, io; SET o = i + 1, io = io + i, i = 99; END | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci
+  rows 1
+>>> 8b91e4de s1 SHOW CREATE FUNCTION tot
+# Function var_string(256,31) charset 255 not_null
+# sql_mode var_string(468,31) charset 255 not_null
+# Create Function var_string(4096,31) charset 255
+# character_set_client var_string(128,31) charset 255 not_null
+# collation_connection var_string(128,31) charset 255 not_null
+# Database Collation var_string(128,31) charset 255 not_null
+  = Function | sql_mode | Create Function | character_set_client | collation_connection | Database Collation
+  tot | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION | CREATE DEFINER=`root`@`localhost` FUNCTION `tot`() RETURNS int\n    READS SQL DATA\nBEGIN DECLARE x INT; SELECT SUM(a) INTO x FROM t; RETURN x; END | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci
+  rows 1
+>>> 0a5b5daf s1 SHOW CREATE FUNCTION nope
+  error 1305 42000 FUNCTION nope does not exist
+>>> f196d42b s1 SHOW FUNCTION STATUS WHERE Db = 'test' AND Name = 's'
+# Db var_string(256) charset 255 not_null binary no_default_value
+# Name var_string(256) charset 255 not_null no_default_value
+# Type string(36) charset 255 not_null binary enum no_default_value
+# Language var_string(256) charset 255 not_null binary
+# Definer var_string(1152) charset 255 not_null multiple_key binary no_default_value
+# Modified timestamp(76) charset 255 not_null binary no_default_value
+# Created timestamp(76) charset 255 not_null binary no_default_value
+# Security_type string(28) charset 255 not_null binary enum no_default_value
+# Comment blob(262140) charset 255 not_null blob binary no_default_value
+# character_set_client var_string(256) charset 255 not_null unique_key no_default_value
+# collation_connection var_string(256) charset 255 not_null unique_key no_default_value
+# Database Collation var_string(256) charset 255 not_null unique_key no_default_value
+  = Db | Name | Type | Language | Definer | Modified | Created | Security_type | Comment | character_set_client | collation_connection | Database Collation
+  test | s | FUNCTION | SQL | root@localhost | * | * | DEFINER | it's | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci
+  rows 1
+>>> 437a3bbd s1 SHOW PROCEDURE STATUS LIKE 'one'
+# Db var_string(256) charset 255 not_null binary no_default_value
+# Name var_string(256) charset 255 not_null no_default_value
+# Type string(36) charset 255 not_null binary enum no_default_value
+# Language var_string(256) charset 255 not_null binary
+# Definer var_string(1152) charset 255 not_null binary no_default_value
+# Modified timestamp(19) charset 63 not_null binary no_default_value
+# Created timestamp(19) charset 63 not_null binary no_default_value
+# Security_type string(28) charset 255 not_null binary enum no_default_value
+# Comment blob(262140) charset 255 not_null blob binary no_default_value
+# character_set_client var_string(256) charset 255 not_null no_default_value
+# collation_connection var_string(256) charset 255 not_null no_default_value
+# Database Collation var_string(256) charset 255 not_null no_default_value
+  = Db | Name | Type | Language | Definer | Modified | Created | Security_type | Comment | character_set_client | collation_connection | Database Collation
+  test | one | PROCEDURE | SQL | root@localhost | * | * | DEFINER |  | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci
+  rows 1
+>>> b0993efe s1 ALTER FUNCTION s SQL SECURITY INVOKER COMMENT 'changed'
+  ok 0
+>>> 99266c43 s1 SHOW CREATE FUNCTION s
+# Function var_string(256,31) charset 255 not_null
+# sql_mode var_string(468,31) charset 255 not_null
+# Create Function var_string(4096,31) charset 255
+# character_set_client var_string(128,31) charset 255 not_null
+# collation_connection var_string(128,31) charset 255 not_null
+# Database Collation var_string(128,31) charset 255 not_null
+  = Function | sql_mode | Create Function | character_set_client | collation_connection | Database Collation
+  s | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION | CREATE DEFINER=`root`@`localhost` FUNCTION `s`(a VARCHAR(5)) RETURNS varchar(3) CHARSET utf8mb4\n    NO SQL\n    SQL SECURITY INVOKER\n    COMMENT 'changed'\nRETURN CONCAT(a, 'x') | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci
+  rows 1
+>>> 234aab46 s1 ALTER PROCEDURE nope COMMENT 'x'
+  error 1305 42000 PROCEDURE test.nope does not exist
+>>> a9b960f3 s1 SELECT * FROM information_schema.parameters WHERE specific_name = 's' ORDER BY ordinal_position
+# SPECIFIC_CATALOG var_string(256) charset 255 not_null binary no_default_value
+# SPECIFIC_SCHEMA var_string(256) charset 255 not_null binary no_default_value
+# SPECIFIC_NAME var_string(256) charset 255 not_null no_default_value
+# ORDINAL_POSITION longlong(11) charset 63 not_null unsigned
+# PARAMETER_MODE var_string(20) charset 255 binary
+# PARAMETER_NAME var_string(256) charset 255
+# DATA_TYPE blob(201326580) charset 255 blob binary
+# CHARACTER_MAXIMUM_LENGTH longlong(21) charset 63
+# CHARACTER_OCTET_LENGTH longlong(21) charset 63
+# NUMERIC_PRECISION long(10) charset 63 unsigned
+# NUMERIC_SCALE longlong(10) charset 63
+# DATETIME_PRECISION long(10) charset 63 unsigned
+# CHARACTER_SET_NAME var_string(256) charset 255
+# COLLATION_NAME var_string(256) charset 255
+# DTD_IDENTIFIER blob(67108860) charset 255 not_null blob binary no_default_value
+# ROUTINE_TYPE string(36) charset 255 not_null binary enum no_default_value
+  = SPECIFIC_CATALOG | SPECIFIC_SCHEMA | SPECIFIC_NAME | ORDINAL_POSITION | PARAMETER_MODE | PARAMETER_NAME | DATA_TYPE | CHARACTER_MAXIMUM_LENGTH | CHARACTER_OCTET_LENGTH | NUMERIC_PRECISION | NUMERIC_SCALE | DATETIME_PRECISION | CHARACTER_SET_NAME | COLLATION_NAME | DTD_IDENTIFIER | ROUTINE_TYPE
+  def | test | s | 0 | \N | \N | varchar | 3 | 12 | \N | \N | \N | utf8mb4 | utf8mb4_0900_ai_ci | varchar(3) | FUNCTION
+  def | test | s | 1 | IN | a | varchar | 5 | 20 | \N | \N | \N | utf8mb4 | utf8mb4_0900_ai_ci | varchar(5) | FUNCTION
+  rows 2
+>>> 34bcd3e0 s1 DROP PROCEDURE nope
+  error 1305 42000 PROCEDURE test.nope does not exist
+>>> 15eb033b s1 DROP FUNCTION one
+  error 1305 42000 FUNCTION test.one does not exist
+>>> 876fd0cc s1 DROP PROCEDURE one
+  ok 0
+>>> 72c67768 s1 CALL one()
+  error 1305 42000 PROCEDURE test.one does not exist
+>>> 3fd5d809 s1 CREATE DATABASE d2
+  ok 1
+>>> f2513928 s1 CREATE PROCEDURE d2.p() SELECT DATABASE() AS db
+  ok 0
+>>> 99d4510b s1 CALL d2.p()
+# db var_string(256,31) charset 255
+  = db
+  d2
+  rows 1
+  ok 0
+>>> da7f0daf s1 CREATE TABLE d2.t (id INT)
+  ok 0
+>>> 0ed792a5 s1 CREATE PROCEDURE d2.q() SELECT COUNT(*) FROM t
+  ok 0
+>>> 31193488 s1 CALL d2.q()
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  0
+  rows 1
+  ok 0
+>>> 8ae85fae s1 SELECT DATABASE()
+# DATABASE() var_string(256,31) charset 255
+  = DATABASE()
+  test
+  rows 1
+>>> 8843df30 s1 DROP DATABASE d2
+  ok 1
+>>> 98d44f78 s1 CALL d2.p()
+  error 1305 42000 PROCEDURE d2.p does not exist
+>>> 479edebd s1 CREATE EVENT e ON SCHEDULE EVERY 1 DAY STARTS '2030-01-01 00:00:00' DISABLE COMMENT 'c' DO DELETE FR
+  ok 0
+>>> 28642c40 s1 SHOW CREATE EVENT e
+# Event var_string(256,31) charset 255 not_null
+# sql_mode var_string(468,31) charset 255 not_null
+# time_zone var_string(24,31) charset 255 not_null
+# Create Event var_string(640,31) charset 255 not_null
+# character_set_client var_string(128,31) charset 255 not_null
+# collation_connection var_string(128,31) charset 255 not_null
+# Database Collation var_string(128,31) charset 255 not_null
+  = Event | sql_mode | time_zone | Create Event | character_set_client | collation_connection | Database Collation
+  e | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION | SYSTEM | CREATE DEFINER=`root`@`localhost` EVENT `e` ON SCHEDULE EVERY 1 DAY STARTS '2030-01-01 00:00:00' ON COMPLETION NOT PRESERVE DISABLE COMMENT 'c' DO DELETE FROM t | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci
+  rows 1
+>>> 413d6722 s1 SHOW EVENTS
+# Db var_string(256) charset 255 not_null binary no_default_value
+# Name var_string(256) charset 255 not_null no_default_value
+# Definer var_string(1152) charset 255 not_null multiple_key binary no_default_value
+# Time zone var_string(256) charset 255 not_null binary no_default_value
+# Type var_string(36,31) charset 255 not_null
+# Execute at datetime(76) charset 255 binary
+# Interval value var_string(1024,31) charset 255
+# Interval field string(72) charset 255 binary enum
+# Starts datetime(76) charset 255 binary
+# Ends datetime(76) charset 255 binary
+# Status var_string(84,31) charset 255 not_null binary
+# Originator long(10) charset 63 not_null unsigned no_default_value
+# character_set_client var_string(256) charset 255 not_null unique_key no_default_value
+# collation_connection var_string(256) charset 255 not_null unique_key no_default_value
+# Database Collation var_string(256) charset 255 not_null unique_key no_default_value
+  = Db | Name | Definer | Time zone | Type | Execute at | Interval value | Interval field | Starts | Ends | Status | Originator | character_set_client | collation_connection | Database Collation
+  test | e | root@localhost | SYSTEM | RECURRING | \N | 1 | DAY | * | \N | DISABLED | * | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci
+  rows 1
+>>> d81f8432 s1 DROP EVENT e
+  ok 0
+>>> d91f85c5 s1 DROP EVENT e
+  error 1539 HY000 Unknown event 'e'

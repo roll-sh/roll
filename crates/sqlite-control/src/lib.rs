@@ -1,1 +1,65 @@
-//! roll sqlite's control plane: catalog, /v1/sqlite, cluster ownership, metering (docs/databases/README.md).
+//! roll sqlite's control plane (docs/sqlite/README.md; the HTTP contract is
+//! docs/sqlite/http-api.md): which databases there are ([`tenant_control`]), who may connect to
+//! them ([`tokens`]), `/v1/sqlite` ([`api`]), the databases open on this node ([`engine`]), and the
+//! way to the data API for every request that names a database ([`data`]).
+
+pub mod api;
+pub mod data;
+pub mod engine;
+pub mod tokens;
+
+use engine::Engine;
+use serde_json::{Value, json};
+use std::sync::Arc;
+use std::time::Duration;
+use tenant_control::{Catalog, Control, Database, Product, Result, Usage};
+use tokens::Tokens;
+
+pub const PRODUCT: Product = Product { name: "sqlite", id_prefix: "sq-" };
+
+/// Where clients reach the data API.
+#[derive(Clone, Debug)]
+pub enum Address {
+    /// Behind roll cloud's edge: each database at `<id>.<domain>`, over TLS.
+    Domain(String),
+    /// Every database at one address (`http://127.0.0.1:56390`); the token names it.
+    Shared(String),
+}
+
+pub struct Sqlite {
+    pub control: Arc<Control>,
+    pub engine: Arc<Engine>,
+    address: Address,
+}
+
+impl Sqlite {
+    /// `store` is on the log both products share; `worker` says how SQLite's processes start,
+    /// and `idle` how long a database stays open after its last request ([`engine::IDLE`]).
+    pub fn new(catalog: Catalog, store: Arc<sqlite_store::Store>, worker: sqlite_worker::Config, idle: Duration, region: &str, address: Address) -> Result<Arc<Self>> {
+        let usage = Usage::new(catalog.clone());
+        let engine = Engine::start(store.clone(), worker, usage.clone(), catalog.clone(), idle)?;
+        let control = Control::new(catalog, store.log().clone(), usage, engine.clone(), region);
+        Ok(Arc::new(Self { control, engine, address }))
+    }
+
+    pub fn tokens(&self) -> &Tokens {
+        &self.engine.tokens
+    }
+}
+
+impl tenant_control::api::Product for Sqlite {
+    fn control(&self) -> &Arc<Control> {
+        &self.control
+    }
+
+    fn connection(&self, d: &Database) -> Value {
+        match &self.address {
+            Address::Domain(domain) => json!({ "url": format!("libsql://{}.{domain}", d.id), "http_url": format!("https://{}.{domain}", d.id) }),
+            Address::Shared(url) => json!({ "url": url, "http_url": url }),
+        }
+    }
+
+    fn detail(&self, d: &Database) -> Result<Value> {
+        Ok(json!({ "tokens": self.tokens().count(&d.id)? }))
+    }
+}

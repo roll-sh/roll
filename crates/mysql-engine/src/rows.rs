@@ -14,14 +14,14 @@ use crate::catalog::{Index, IndexKind, IndexPart, Table, keys};
 use bytes::Bytes;
 use kv_store::Span;
 use mysql_types::codec::{self, KeyPart};
-use mysql_types::{Error, Result, Row, Type, Value};
+use mysql_types::{Error, Result, Type, Value};
 use std::sync::Arc;
 
 /// A table with what reading and writing it needs worked out once.
 pub struct Rows {
     pub table: Arc<Table>,
     /// By place in the row a statement sees, which is the definition's order.
-    pub types: Vec<Type>,
+    pub types: Arc<[Type]>,
     /// By column id, the dropped ones too: how a stored row is laid out.
     stored: Vec<Type>,
     pub indexes: Vec<Entries>,
@@ -40,9 +40,9 @@ pub struct Entries {
 
 impl Rows {
     pub fn new(table: Arc<Table>) -> Result<Rows> {
-        let types = table.columns.iter().map(|c| c.ty.to_type()).collect::<Result<Vec<_>>>()?;
+        let types: Arc<[Type]> = table.columns.iter().map(|c| c.ty.to_type()).collect::<Result<_>>()?;
         let mut stored = vec![Type::new(mysql_types::Kind::Null); table.next_column as usize];
-        for (c, t) in table.columns.iter().zip(&types) {
+        for (c, t) in table.columns.iter().zip(types.iter()) {
             stored[c.id as usize] = t.clone();
         }
         for (id, t) in &table.dropped {
@@ -142,26 +142,28 @@ impl Rows {
     pub fn decode_entry(&self, index: usize, key: &[u8], value: &Bytes, columns: &[usize], row: &mut [Value]) -> Result<()> {
         let e = &self.indexes[index];
         let (suffix, kept) = split(key, value)?;
-        let mut missing = columns.len();
+        let mut missing: Vec<usize> = columns.to_vec();
         let mut take = |at: usize, v: Option<Value>, row: &mut [Value]| {
-            if let (Some(v), true) = (v, columns.contains(&at)) {
+            if let (Some(v), Some(n)) = (v, missing.iter().position(|c| *c == at)) {
                 row[at] = v;
-                missing = missing.saturating_sub(1);
+                missing.swap_remove(n);
             }
+            !missing.is_empty()
         };
+        let mut more = true;
         let mut b = &key[e.span.start.len()..];
         for (at, p) in &e.parts {
-            take(*at, codec::decode_key(&mut b, p)?, row);
+            more = take(*at, codec::decode_key(&mut b, p)?, row);
         }
         if !e.kept.is_empty() {
             let mut values = Vec::with_capacity(e.kept.len());
             let all: Vec<usize> = (0..e.kept.len()).collect();
             codec::decode(&value.slice_ref(kept), &e.kept_types, &all, &mut values)?;
             for (p, v) in e.kept.iter().zip(values) {
-                take(e.parts[*p].0, v, row);
+                more = take(e.parts[*p].0, v, row);
             }
         }
-        if missing > 0 && self.table.clustered().kind != IndexKind::Hidden {
+        if more && self.table.clustered().kind != IndexKind::Hidden {
             let mut b = suffix;
             for (at, p) in &self.indexes[0].parts {
                 take(*at, codec::decode_key(&mut b, p)?, row);
@@ -212,6 +214,7 @@ fn split<'a>(key: &'a [u8], value: &'a [u8]) -> Result<(&'a [u8], &'a [u8])> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mysql_types::Row;
     use crate::catalog::{Column, StoredType};
     use mysql_types::{Collation, Kind};
 
@@ -230,7 +233,7 @@ mod tests {
             // `b` was moved before `a`: the row's order isn't the ids'.
             columns: vec![column(1, "b", text.clone()), column(0, "a", Type::new(Kind::Int)), column(2, "c", text)],
             indexes: vec![index(0, IndexKind::Primary, &[(0, false)]), index(1, IndexKind::Unique, &[(1, false)]), index(2, IndexKind::Plain, &[(2, true), (1, false)])],
-            foreign_keys: vec![], checks: vec![], collation: Collation::DEFAULT.id(), comment: String::new(), options: vec![],
+            foreign_keys: vec![], checks: vec![], triggers: vec![], collation: Collation::DEFAULT.id(), comment: String::new(), options: vec![],
             next_column: 3, next_index: 3, version: 1, created_ms: 0, dropped: vec![], stats: None,
         })).unwrap()
     }

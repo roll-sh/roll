@@ -11,7 +11,12 @@ use std::time::Duration;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
-sqlite_worker::test_worker!();
+sqlite_worker::test_worker!(sqlite_worker::worker_main_with(crash));
+
+/// `SELECT roll_probe('')` ends SQLite's process, as a bug in it would.
+fn crash(_: &str) -> String {
+    unsafe { std::ptr::read_volatile(std::ptr::without_provenance::<u8>(16)) }.to_string()
+}
 
 async fn send(at: SocketAddr, method: &str, path: &str, token: &str, kind: &str, body: Vec<u8>) -> (u16, Vec<u8>) {
     let r = reqwest::Client::new().request(method.parse().unwrap(), format!("http://{at}{path}")).bearer_auth(token).header("content-type", kind).body(body).send().await.unwrap();
@@ -72,8 +77,49 @@ async fn plain_queries() {
     }
     // Another token is another database.
     assert_eq!(post(at, "/query", "other", json!({ "sql": "SELECT * FROM t" })).await.1["error"], "no such table: t");
-    assert_eq!(node.a.written.load(Relaxed), 2);
+    // (Also the row that a failed transaction wrote before it failed.)
+    assert_eq!(node.a.written.load(Relaxed), 3);
     assert!(node.a.read.load(Relaxed) >= 2);
+}
+
+/// A commit that isn't stored isn't told as done, also when the connection that made it is gone before the answer.
+#[tokio::test]
+async fn a_lost_connection_settles_what_it_said() {
+    let (node, at) = start(|_| {}).await;
+    query(at, json!({ "sql": "CREATE TABLE t(a)" })).await;
+    let insert = json!({ "baton": null, "requests": [execute("INSERT INTO t VALUES (1)"), execute("SELECT roll_probe('')")] });
+    let (status, a) = post(at, "/v3/pipeline", "full", insert.clone()).await;
+    assert_eq!((status, &a["results"][0]["type"], &a["results"][1]["type"]), (200, &json!("ok"), &json!("error")), "{a}");
+    assert_eq!(query(at, json!({ "sql": "SELECT count(*) FROM t" })).await[0]["rows"], json!([[1]]));
+    node.bucket.faults.lock().refused = 1.0;
+    assert_eq!(post(at, "/v3/pipeline", "full", insert).await.0, 503);
+}
+
+/// What is read is counted, whatever becomes of it: a statement that fails, one whose client leaves, and whole files.
+#[tokio::test]
+async fn nobody_reads_for_free() {
+    let (node, at) = start(|c| c.statement_time = Duration::from_millis(1500)).await;
+    let read = || node.a.read.load(Relaxed);
+    let thousand = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000)";
+    query(at, json!({ "statements": [{ "sql": "CREATE TABLE t(a)" }, { "sql": format!("INSERT INTO t {thousand} SELECT i FROM n") }] })).await;
+    let before = read();
+    // It fails at the last row.
+    assert_eq!(post(at, "/query", "full", json!({ "sql": "SELECT abs(CASE a WHEN 1000 THEN -9223372036854775807 - 1 ELSE a END) FROM t" })).await.0, 400);
+    assert!(read() - before >= 1000, "{}", read() - before);
+    // Its time is over.
+    let (before, endless) = (read(), json!({ "sql": "SELECT count(*) FROM t a, t b, t c, t d" }));
+    assert_eq!(post(at, "/query", "full", endless.clone()).await.0, 400);
+    assert!(read() - before > 10_000, "{}", read() - before);
+    // Its client leaves.
+    let before = read();
+    assert!(tokio::time::timeout(Duration::from_millis(700), post(at, "/query", "full", endless)).await.is_err());
+    let gone = async { while read() - before < 50_000 { tokio::time::sleep(Duration::from_millis(10)).await } };
+    tokio::time::timeout(Duration::from_secs(5), gone).await.expect("a statement whose client left was counted");
+    for format in ["sqlite", "sql"] {
+        let before = read();
+        assert_eq!(send(at, "GET", &format!("/dump?format={format}"), "full", "", vec![]).await.0, 200);
+        assert!(read() - before >= 100, "{format}: {}", read() - before);
+    }
 }
 
 #[tokio::test]
@@ -314,7 +360,7 @@ async fn what_is_too_much_is_refused() {
         c.body_bytes = 1 << 20;
         c.answer_bytes = 1 << 20;
         c.statement_time = Duration::from_millis(500);
-        c.database_requests = 3;
+        c.requests.database = 3;
     })
     .await;
     assert_eq!(post(at, "/query", "full", json!({ "sql": "SELECT ?", "params": ["x".repeat(2 << 20)] })).await.0, 413);

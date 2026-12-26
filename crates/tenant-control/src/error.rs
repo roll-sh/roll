@@ -1,0 +1,91 @@
+use axum::Json;
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use serde_json::{Value, json};
+
+/// What a control request answers when it fails: the codes of docs/sqlite/http-api.md and
+/// docs/mysql/http-api.md.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("{0}")]
+    Invalid(String),
+    #[error("{0}")]
+    OutOfHistory(String),
+    /// The database refused the SQL: `extra` is the product's own code for it.
+    #[error("{message}")]
+    Sql { message: String, extra: Value },
+    #[error("{0}")]
+    Forbidden(String),
+    #[error("{0}")]
+    NotFound(String),
+    /// `409` with this code.
+    #[error("{message}")]
+    Conflict { code: &'static str, message: String },
+    #[error("{0}")]
+    TooLarge(String),
+    #[error("{0}")]
+    Busy(String),
+    #[error(transparent)]
+    Internal(#[from] anyhow::Error),
+}
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+impl Error {
+    pub fn conflict(code: &'static str, message: impl Into<String>) -> Self {
+        Error::Conflict { code, message: message.into() }
+    }
+
+    fn status(&self) -> (StatusCode, &'static str) {
+        match self {
+            Error::Invalid(_) => (StatusCode::BAD_REQUEST, "invalid"),
+            Error::OutOfHistory(_) => (StatusCode::BAD_REQUEST, "out_of_history"),
+            Error::Sql { .. } => (StatusCode::BAD_REQUEST, "sql"),
+            Error::Forbidden(_) => (StatusCode::FORBIDDEN, "forbidden"),
+            Error::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
+            Error::Conflict { code, .. } => (StatusCode::CONFLICT, code),
+            Error::TooLarge(_) => (StatusCode::PAYLOAD_TOO_LARGE, "too_large"),
+            Error::Busy(_) => (StatusCode::SERVICE_UNAVAILABLE, "busy"),
+            Error::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
+        }
+    }
+}
+
+impl From<code_sql::Error> for Error {
+    fn from(e: code_sql::Error) -> Self {
+        Error::Internal(e.into())
+    }
+}
+
+impl From<tenant_log::Error> for Error {
+    fn from(e: tenant_log::Error) -> Self {
+        match e {
+            tenant_log::Error::OutOfHistory(m) => Error::OutOfHistory(m),
+            tenant_log::Error::Fenced(_) => Error::Busy("the database is moving to another node; try again".into()),
+            e => Error::Internal(e.into()),
+        }
+    }
+}
+
+impl IntoResponse for Error {
+    fn into_response(self) -> Response {
+        let (status, code) = self.status();
+        let message = match &self {
+            // Its text can name keys and hosts of the deployment: the log has it.
+            Error::Internal(e) => {
+                tracing::error!(error = format!("{e:#}"), "a database's control request failed");
+                "something went wrong inside roll; try again".to_string()
+            }
+            e => e.to_string(),
+        };
+        let mut body = json!({ "error": message, "code": code });
+        if let Error::Sql { extra: Value::Object(extra), .. } = &self {
+            body.as_object_mut().expect("an object").extend(extra.clone());
+        }
+        let mut r = (status, Json(body)).into_response();
+        if status == StatusCode::SERVICE_UNAVAILABLE {
+            r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+        }
+        r
+    }
+}

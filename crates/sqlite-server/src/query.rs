@@ -1,6 +1,7 @@
 //! Plain JSON: one statement, or several as one transaction (docs/sqlite/http-api.md, "Query" and "SQL values").
 
-use crate::{BASE64, Config, Refused, S, Usage};
+use crate::room::{self, Counted};
+use crate::{BASE64, Config, Refused, S, out};
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
@@ -9,12 +10,15 @@ use base64::Engine;
 use serde::ser::SerializeSeq;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::json;
+use serde_json::value::RawValue;
 use sqlite_worker::{Answer, Bounds, Column, Conn, Db, Error, SqlError, Value};
 use std::sync::Arc;
 use std::time::Instant;
 
 /// The most statements in one request.
 const STATEMENTS: usize = 100;
+/// What the values of a request may take, texts not counted.
+const ROOM: usize = 64 << 20;
 
 #[derive(Debug, Deserialize)]
 pub struct Statement {
@@ -37,21 +41,29 @@ pub struct Query {
 
 impl Query {
     pub fn parse(body: &[u8]) -> Result<Self, Refused> {
+        match room::within(ROOM, || Self::read(body)) {
+            Ok((q, _)) => Ok(q),
+            Err(room::Bad::TooLarge) => Err(Refused::new(StatusCode::PAYLOAD_TOO_LARGE, "too_large", "the request holds too many values: send it in parts")),
+            Err(room::Bad::Invalid(e)) => Err(Refused::invalid(e)),
+        }
+    }
+
+    fn read(body: &[u8]) -> Result<Self, String> {
         #[derive(Deserialize)]
         struct Raw {
             sql: Option<String>,
             #[serde(default)]
             params: Params,
-            statements: Option<Vec<Statement>>,
+            statements: Option<Vec<Counted<Statement>>>,
             #[serde(default)]
             read_only: bool,
         }
-        let raw: Raw = serde_json::from_slice(body).map_err(|e| Refused::invalid(format!("the body can't be read: {e}")))?;
+        let raw: Raw = serde_json::from_slice(body).map_err(|e| format!("the body can't be read: {e}"))?;
         let (statements, transaction) = match (raw.sql, raw.statements) {
             (Some(sql), None) => (vec![Statement { sql, params: raw.params }], false),
-            (None, Some(s)) if (1..=STATEMENTS).contains(&s.len()) => (s, true),
-            (None, Some(_)) => return Err(Refused::invalid(format!("statements: 1 to {STATEMENTS} of them"))),
-            _ => return Err(Refused::invalid("either sql or statements is needed")),
+            (None, Some(s)) if (1..=STATEMENTS).contains(&s.len()) => (s.into_iter().map(|s| s.0).collect(), true),
+            (None, Some(_)) => return Err(format!("statements: 1 to {STATEMENTS} of them")),
+            _ => return Err("either sql or statements is needed".into()),
         };
         Ok(Query { statements, transaction, read_only: raw.read_only })
     }
@@ -59,43 +71,68 @@ impl Query {
 
 impl<'de> Deserialize<'de> for Params {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        use serde::de::Error;
-        match serde_json::Value::deserialize(d)? {
-            serde_json::Value::Null => Ok(Params::default()),
-            serde_json::Value::Array(all) => Ok(Params(all.into_iter().map(value).collect::<Result<_, _>>().map_err(D::Error::custom)?, vec![])),
-            serde_json::Value::Object(all) => {
-                let named = all.into_iter().map(|(k, v)| Ok((k, value(v)?))).collect::<Result<_, String>>().map_err(D::Error::custom)?;
-                Ok(Params(vec![], named))
+        use serde::de::{Error, MapAccess, SeqAccess, Visitor};
+        // (Each value is read from its own text: nothing is built that isn't a value in the end, and a number is what it says.)
+        struct Visit;
+        impl<'de> Visitor<'de> for Visit {
+            type Value = Params;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a list of values, or an object of names and values")
             }
-            _ => Err(D::Error::custom("params is a list, or an object of names")),
+            fn visit_unit<E>(self) -> Result<Params, E> {
+                Ok(Params::default())
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<Params, A::Error> {
+                let mut all = vec![];
+                while let Some(v) = a.next_element::<&RawValue>()? {
+                    room::take::<Value>().map_err(A::Error::custom)?;
+                    all.push(value(v.get()).map_err(A::Error::custom)?);
+                }
+                Ok(Params(all, vec![]))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<Params, A::Error> {
+                let mut all = vec![];
+                while let Some((k, v)) = a.next_entry::<String, &RawValue>()? {
+                    room::take::<(String, Value)>().map_err(A::Error::custom)?;
+                    all.push((k, value(v.get()).map_err(A::Error::custom)?));
+                }
+                Ok(Params(vec![], all))
+            }
         }
+        d.deserialize_any(Visit)
     }
 }
 
-/// A parameter: a JSON value, or an object that says what JSON can't.
-fn value(v: serde_json::Value) -> Result<Value, String> {
-    use serde_json::Value as J;
-    Ok(match v {
-        J::Null => Value::Null,
-        J::Bool(b) => Value::Integer(b as i64),
-        J::String(s) => Value::Text(s),
-        J::Number(n) => match (n.as_i64(), n.as_f64()) {
-            (Some(n), _) => Value::Integer(n),
-            (None, _) if n.is_u64() => return Err(format!("{n} is larger than a 64-bit integer")),
-            (None, Some(n)) => Value::Real(n),
-            _ => return Err("a number can't be read".into()),
-        },
-        J::Object(o) => match o.iter().next().map(|(k, v)| (k.as_str(), v.as_str(), o.len())) {
-            Some(("integer", Some(n), 1)) => Value::Integer(n.parse().map_err(|_| format!("{n} isn't a 64-bit integer"))?),
-            Some(("real", Some(n), 1)) => Value::Real(match n {
+/// A parameter from its JSON: a value, or an object that says what JSON can't.
+fn value(json: &str) -> Result<Value, String> {
+    /// `{"integer": "…"}`, and never more than one of them.
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Typed {
+        integer: Option<String>,
+        real: Option<String>,
+        blob: Option<String>,
+    }
+    let typed = "an object as a value is {\"integer\": \"…\"}, {\"real\": \"inf\"} or {\"blob\": \"<base64>\"}; give JSON as text";
+    Ok(match json.as_bytes()[0] {
+        b'n' => Value::Null,
+        b't' => Value::Integer(1),
+        b'f' => Value::Integer(0),
+        b'"' => Value::Text(serde_json::from_str(json).map_err(|e| e.to_string())?),
+        b'[' => return Err("a list isn't a value; give JSON as text".into()),
+        b'{' => match serde_json::from_str(json).map_err(|_| typed)? {
+            Typed { integer: Some(n), real: None, blob: None } => Value::Integer(n.parse().map_err(|_| format!("{n:.40} isn't an integer of 64 bits"))?),
+            Typed { integer: None, real: Some(n), blob: None } => Value::Real(match n.as_str() {
                 "inf" => f64::INFINITY,
                 "-inf" => f64::NEG_INFINITY,
-                n => n.parse().map_err(|_| format!("{n} isn't a number"))?,
+                n => n.parse().map_err(|_| format!("{n:.40} isn't a number"))?,
             }),
-            Some(("blob", Some(b), 1)) => Value::Blob(BASE64.decode(b).map_err(|_| "a blob isn't base64")?),
-            _ => return Err("an object as a value is {\"integer\": \"…\"}, {\"real\": \"inf\"} or {\"blob\": \"<base64>\"}; give JSON as text".into()),
+            Typed { integer: None, real: None, blob: Some(b) } => Value::Blob(BASE64.decode(b).map_err(|_| "a blob isn't base64")?),
+            _ => return Err(typed.into()),
         },
-        J::Array(_) => return Err("a list isn't a value; give JSON as text".into()),
+        // (Digits alone are an integer, or nothing that SQLite has. Never one that was rounded.)
+        _ if json.contains(['.', 'e', 'E']) => Value::Real(json.parse().map_err(|_| "a number can't be read")?),
+        _ => Value::Integer(json.parse().map_err(|_| format!("{json:.40} isn't an integer of 64 bits: give a larger number as a real, with a point"))?),
     })
 }
 
@@ -143,12 +180,6 @@ pub struct QueryAnswer {
     pub ms: f64,
 }
 
-impl QueryAnswer {
-    pub fn usage(&self) -> Usage {
-        self.results.iter().fold(Usage::default(), |u, a| Usage { queries: u.queries + 1, rows_read: u.rows_read + a.ran.rows_read, rows_written: u.rows_written + a.ran.rows_written })
-    }
-}
-
 impl Serialize for QueryAnswer {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         #[derive(Serialize)]
@@ -186,6 +217,18 @@ impl Serialize for QueryAnswer {
     }
 }
 
+impl IntoResponse for QueryAnswer {
+    /// (What counts its rows goes on counting them until the client has them.)
+    fn into_response(mut self) -> Response {
+        let held = self.results.iter_mut().filter_map(|a| a.hold.take()).reduce(|mut all, one| {
+            all.join(one);
+            all
+        });
+        let body = serde_json::to_vec(&self).expect("into memory");
+        out::whole([(header::CONTENT_TYPE, "application/json"), (header::CACHE_CONTROL, "no-store")], body, held, Config::default().read_time)
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum QueryError {
     /// SQLite refused a statement (`SqlError` of the contract).
@@ -206,9 +249,19 @@ impl IntoResponse for QueryError {
     }
 }
 
-/// Run a query on a connection of its own. What it answers is stored.
+/// Run a query on a connection of its own. What it answers is stored, SQLite's errors included: one may tell of a row that another
+/// connection wrote just now.
 pub async fn query(db: &Arc<Db>, q: Query, cfg: &Config) -> Result<QueryAnswer, QueryError> {
     let start = Instant::now();
+    let mut c = db.connect().await.map_err(Refused::from)?;
+    let answer = run(&mut c, q, cfg, start).await;
+    if matches!(answer, Ok(_) | Err(QueryError::Sql { .. })) {
+        c.settle().await.map_err(Refused::from)?;
+    }
+    Ok(QueryAnswer { results: answer?, ms: (start.elapsed().as_secs_f64() * 1e6).round() / 1e3 })
+}
+
+async fn run(c: &mut Conn, q: Query, cfg: &Config, start: Instant) -> Result<Vec<Answer>, QueryError> {
     let last = q.statements.len() - 1;
     let at = |statement: usize| {
         move |e: Error| match e {
@@ -216,7 +269,6 @@ pub async fn query(db: &Arc<Db>, q: Query, cfg: &Config) -> Result<QueryAnswer, 
             e => QueryError::Refused(e.into()),
         }
     };
-    let mut c = db.connect().await.map_err(at(0))?;
     let mut room = cfg.answer_bytes as u64;
     let until = start + cfg.statement_time;
     let bounds = |room| Bounds { read_only: q.read_only, time_ms: until.saturating_duration_since(Instant::now()).as_millis() as u64, answer_bytes: room, truncate: true };
@@ -233,31 +285,25 @@ pub async fn query(db: &Arc<Db>, q: Query, cfg: &Config) -> Result<QueryAnswer, 
             let says = if q.transaction { "the statements are one transaction already: leave BEGIN, COMMIT and ROLLBACK out" } else { "a transaction doesn't outlive its request: send its statements together, as {\"statements\": […]}" };
             return Err(Refused::invalid(says).into());
         }
-        room -= room.min(a.rows.iter().flatten().map(|v| v.size() as u64).sum());
+        room -= room.min(a.hold.as_ref().map_or(0, |h| h.size() as u64));
         results.push(a);
     }
     if q.transaction {
         c.execute(plain("COMMIT"), bounds(room)).await.map_err(at(last))?;
     }
-    settle(&c).await?;
-    Ok(QueryAnswer { results, ms: (start.elapsed().as_secs_f64() * 1e6).round() / 1e3 })
-}
-
-async fn settle(c: &Conn) -> Result<(), Refused> {
-    c.settle().await.map_err(Refused::from)
+    Ok(results)
 }
 
 pub(crate) async fn route(State(s): S, headers: HeaderMap, body: Body) -> Response {
     let run = async {
         let (caller, _place) = s.admit(&headers).await?;
-        let mut q = Query::parse(&s.body(body).await?)?;
+        let body = s.body(&caller.who(), body).await?;
+        let (mut q, _read) = s.read(body, Query::read)?;
         q.read_only |= caller.read_only;
-        let a = query(&caller.database.open().await?, q, &s.cfg).await?;
-        caller.database.used(a.usage());
-        Ok::<_, QueryError>(a)
+        query(&caller.database.open().await?, q, &s.cfg).await
     };
     match run.await {
-        Ok(a) => ([(header::CACHE_CONTROL, "no-store")], axum::Json(a)).into_response(),
+        Ok(a) => a.into_response(),
         Err(e) => e.into_response(),
     }
 }

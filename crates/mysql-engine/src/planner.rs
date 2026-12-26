@@ -5,7 +5,7 @@
 //! never a row.
 
 use crate::catalog::{IndexKind, Table};
-use crate::plan::{Access, Aggregate, Compare, Expr, ExprKind, HashKey, Join, KeyRange, Limit, Lock, Node, Op, Order, Query, Scan};
+use crate::plan::{Access, Aggregate, Compare, Expr, ExprKind, HashKey, Join, KeyRange, Limit, Lock, Node, Op, Order, Query, Scan, Window};
 use crate::rows::Rows;
 use mysql_parser::ast::{IndexHint, IndexHintKind};
 use mysql_types::compare::As;
@@ -37,6 +37,8 @@ pub enum Item {
     Table { table: Arc<Table>, alias: String, first_slot: usize, lock: Option<Lock>, hints: Vec<IndexHint>, key_slot: Option<usize> },
     Derived { slots: Range<usize>, query: Arc<Query>, lateral: bool },
     Working { slots: Range<usize>, id: usize },
+    /// Rows made already.
+    Rows { slots: Range<usize>, rows: Arc<Vec<mysql_types::Row>> },
 }
 
 pub enum Tree {
@@ -81,7 +83,7 @@ fn never(e: &Expr) -> bool {
 fn item_slots(i: &Item) -> Range<usize> {
     match i {
         Item::Table { table, first_slot, .. } => *first_slot..first_slot + table.columns.len(),
-        Item::Derived { slots, .. } | Item::Working { slots, .. } => slots.clone(),
+        Item::Derived { slots, .. } | Item::Working { slots, .. } | Item::Rows { slots, .. } => slots.clone(),
     }
 }
 
@@ -274,10 +276,10 @@ fn join_pair(f: &From, left: Node, right: Tree, right_slots: &BTreeSet<usize>, o
     let loop_cost = left.cost + left.rows * looked_up.cost.max(1.0);
     match hashed {
         Some((whole, cost)) if cost < loop_cost => {
-            let op = Op::HashJoin { left: Box::new(left), right: Box::new(whole), kind, keys, on: rest };
+            let op = Op::HashJoin { left: Arc::new(left), right: Arc::new(whole), kind, keys, on: rest };
             Node { op, rows, cost: cost + rows }
         }
-        _ => Node { op: Op::NestedLoop { left: Box::new(left), right: Box::new(looked_up), kind, on: stay }, rows, cost: loop_cost + rows },
+        _ => Node { op: Op::NestedLoop { left: Arc::new(left), right: Arc::new(looked_up), kind, on: stay }, rows, cost: loop_cost + rows },
     }
 }
 
@@ -308,7 +310,8 @@ fn clone_tree(t: &Tree) -> Tree {
 /// reason (`RAND()`).
 fn movable(e: &Expr) -> bool {
     !e.any(&mut |e| match &e.kind {
-        ExprKind::AssignUserVar(..) | ExprKind::UserVar(_) => true,
+        ExprKind::AssignUserVar(..) | ExprKind::UserVar(_) | ExprKind::UserLock(..) => true,
+        ExprKind::Stored(call, _) => !call.routine.deterministic,
         ExprKind::Call { function, .. } => function.0.volatility() == mysql_types::func::Volatility::Volatile,
         // It reads this block's row, by slots that aren't seen here.
         ExprKind::Scalar(_) | ExprKind::Exists(_) | ExprKind::Quantified { .. } => true,
@@ -325,6 +328,10 @@ fn item_node(f: &From, i: usize, conditions: Vec<Expr>, known: &BTreeSet<usize>,
         Item::Derived { slots, query, lateral } => {
             let (rows, cost) = (query.root.rows, query.root.cost);
             filter(Node { op: Op::Derived { slots: slots.clone(), query: query.clone(), lateral: *lateral }, rows, cost }, conditions)
+        }
+        Item::Rows { slots, rows } => {
+            let n = rows.len() as f64;
+            filter(Node { op: Op::Rows { first_slot: slots.start, rows: rows.clone() }, rows: n, cost: n }, conditions)
         }
         Item::Working { slots, id } => filter(Node { op: Op::Working { slots: slots.clone(), id: *id }, rows: 100.0, cost: 100.0 }, conditions),
         Item::Table { table, alias, first_slot, lock, hints, key_slot } => {
@@ -359,7 +366,7 @@ fn item_node(f: &From, i: usize, conditions: Vec<Expr>, known: &BTreeSet<usize>,
                 filter,
                 lock: *lock,
             };
-            Node { op: Op::Scan(scan), rows: c.rows, cost: c.cost }
+            Node { op: Op::Scan(Arc::new(scan)), rows: c.rows, cost: c.cost }
         }
     }
 }
@@ -470,7 +477,8 @@ impl Ask<'_> {
             As::DateTime => ty.has_date() && (other.ty.has_date() || other.ty.is_string()) && !(ty.kind == Kind::Date && other.ty.kind != Kind::Date),
             As::Time => ty.kind == Kind::Time && other.ty.kind == Kind::Time,
             As::Real => ty.kind == Kind::Double,
-            As::Null | As::Json => false,
+            // A YEAR is compared by rules of its own for two digits.
+            As::Null | As::Json | As::Year => false,
         };
         (known && same && movable(other)).then_some((op, other))
     }
@@ -638,23 +646,28 @@ pub fn filter(input: Node, on: Vec<Expr>) -> Node {
         return input;
     }
     let (rows, cost) = (input.rows * 0.33, input.cost + input.rows * 0.1);
-    Node { op: Op::Filter { input: Box::new(input), on }, rows, cost }
+    Node { op: Op::Filter { input: Arc::new(input), on }, rows, cost }
 }
 
 pub fn project(input: Node, exprs: Vec<Expr>) -> Node {
     let (rows, cost) = (input.rows, input.cost + input.rows * 0.1);
-    Node { op: Op::Project { input: Box::new(input), exprs }, rows, cost }
+    Node { op: Op::Project { input: Arc::new(input), exprs }, rows, cost }
 }
 
 pub fn distinct(input: Node, columns: usize) -> Node {
     let (rows, cost) = (input.rows, input.cost + input.rows);
-    Node { op: Op::Distinct { input: Box::new(input), columns }, rows, cost }
+    Node { op: Op::Distinct { input: Arc::new(input), columns }, rows, cost }
 }
 
 pub fn aggregate(input: Node, keys: Vec<Expr>, aggregates: Vec<Aggregate>) -> Node {
     let rows = if keys.is_empty() { 1.0 } else { (input.rows * 0.1).max(1.0) };
     let cost = input.cost + input.rows;
-    Node { op: Op::Aggregate { input: Box::new(input), keys, aggregates, rollup: false, ordered: false }, rows, cost }
+    Node { op: Op::Aggregate { input: Arc::new(input), keys, aggregates, rollup: false, ordered: false }, rows, cost }
+}
+
+pub fn window(input: Node, windows: Vec<Window>) -> Node {
+    let (rows, cost) = (input.rows, input.cost + input.rows * windows.len() as f64);
+    Node { op: Op::Window { input: Arc::new(input), windows }, rows, cost }
 }
 
 /// A sort that keeps no more rows than LIMIT lets through.
@@ -662,11 +675,11 @@ pub fn sort_and_limit(input: Node, by: Vec<Order>, limit: Option<Limit>) -> Node
     let mut node = input;
     if !by.is_empty() {
         let (rows, cost) = (node.rows, node.cost + node.rows * node.rows.max(2.0).log2() * 0.1);
-        node = Node { op: Op::Sort { input: Box::new(node), by, top: limit.clone() }, rows, cost };
+        node = Node { op: Op::Sort { input: Arc::new(node), by, top: limit.clone() }, rows, cost };
     }
     if let Some(limit) = limit {
         let (rows, cost) = (node.rows, node.cost);
-        node = Node { op: Op::Limit { input: Box::new(node), limit }, rows, cost };
+        node = Node { op: Op::Limit { input: Arc::new(node), limit }, rows, cost };
     }
     node
 }

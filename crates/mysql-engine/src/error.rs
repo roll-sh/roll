@@ -13,7 +13,8 @@ pub fn from_store(e: kv_store::Error) -> Error {
         // The connection goes on with a new transaction, or to where the database lives now.
         E::Ended(_) | E::Finished => Error::new(1213, e.to_string()),
         E::Busy(_) => Error::new(1205, e.to_string()),
-        E::Gone(_) | E::Log(_) => Error::new(1053, "Server shutdown in progress"),
+        // Of a COMMIT nobody knows here whether it was stored: never say that it failed.
+        E::Gone(_) | E::Log(_) => Error::new(1053, "Server shutdown in progress: the database is moving, and what was just being committed may or may not be stored"),
         // What storage says names objects and hosts: that's for our log, not for a client.
         E::Storage(_) => Error::new(1030, "Got error 168 - 'Unknown (generic) error from engine' from storage engine"),
     }
@@ -21,4 +22,18 @@ pub fn from_store(e: kv_store::Error) -> Error {
 
 pub fn from_parser(e: mysql_parser::ParseError) -> Error {
     Error::new(e.code, e.message)
+}
+
+/// The same for a client's own text: two errors name a function with the current database, which the
+/// parser doesn't know.
+pub fn from_parser_in(e: mysql_parser::ParseError, database: Option<&str>) -> Error {
+    let mut e = from_parser(e);
+    if let (1320 | 1630, Some(d), Some(at)) = (e.code, database, e.message.find("FUNCTION ")) {
+        let at = at + "FUNCTION ".len();
+        let name = e.message[at..].split(' ').next().unwrap_or_default();
+        if !name.contains('.') {
+            e.message.insert_str(at, &format!("{d}."));
+        }
+    }
+    e
 }

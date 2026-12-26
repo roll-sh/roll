@@ -21,7 +21,8 @@ pub enum Error {
     /// 1206. The statement is to be rolled back.
     #[error("The total number of locks exceeds the lock table size")]
     TooManyLocks,
-    /// The transaction wrote more than the node lets one spill. It is to be rolled back.
+    /// The transaction wrote more than the node lets one spill, or has room for. It is to be rolled
+    /// back.
     #[error("the transaction is too large: more than {0} bytes of changes")]
     TooLarge(u64),
     /// The transaction was ended from outside (idle for too long): rolled back, its locks gone.
@@ -56,15 +57,21 @@ pub struct StoreOptions {
     pub disk_cache: Option<(PathBuf, u64)>,
     /// A database writes its memory out once it holds this much.
     pub memtable_bytes: usize,
-    /// All databases' unflushed memory: over it, the largest is written out.
+    /// All databases' unflushed memory: over it, the largest is written out; at twice as much
+    /// commits wait for that.
     pub memtables_bytes: usize,
+    /// Databases whose tables are merged at the same time.
+    pub merges: usize,
     /// A transaction's changes in memory; more spill to `spill_dir`.
     pub tx_memory: usize,
     /// Where large transactions spill. `None`: a transaction is refused at `tx_memory`.
     pub spill_dir: Option<PathBuf>,
     /// The most one transaction may spill.
     pub spill_bytes: u64,
-    /// The most record locks one transaction may hold.
+    /// The most all transactions of the node may have spilled.
+    pub spill_bytes_all: u64,
+    /// The most locks the transactions of one database may hold together: rows, and stretches of an
+    /// index. (A scan's locks at REPEATABLE READ are one stretch.) About 150 bytes each.
     pub max_locks: usize,
     /// A transaction that nothing asked for this long is rolled back.
     pub tx_idle: Duration,
@@ -73,6 +80,8 @@ pub struct StoreOptions {
     pub table_bytes: usize,
     /// Roughly how much is read, unpacked, for one row.
     pub block_bytes: usize,
+    /// A table up to this size is kept in the manifest, and so is a table's index (up to 16 KiB).
+    pub inline_bytes: usize,
     /// Values from this size live outside the tree, and are read only when asked for.
     pub large_value: usize,
 }
@@ -84,13 +93,16 @@ impl Default for StoreOptions {
             disk_cache: None,
             memtable_bytes: 16 << 20,
             memtables_bytes: 256 << 20,
+            merges: 2,
             tx_memory: 8 << 20,
             spill_dir: None,
             spill_bytes: 16 << 30,
+            spill_bytes_all: 64 << 30,
             max_locks: 1 << 20,
             tx_idle: Duration::from_secs(600),
             table_bytes: 32 << 20,
             block_bytes: 32 << 10,
+            inline_bytes: 16 << 10,
             large_value: 32 << 10,
         }
     }
