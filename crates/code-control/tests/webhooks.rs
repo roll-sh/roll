@@ -1070,6 +1070,38 @@ async fn a_readers_stream_never_carries_a_draft_release() {
     assert_eq!((push["ref"].as_str(), push["before"].is_null(), push["after"].is_string(), push["accepted"].as_bool()), (Some("refs/tags/v1.0.0"), true, true, Some(true)), "{push}");
 }
 
+/// A change's preview failed: who can write to the repo reads why on the change. Who only reads it, on
+/// a public repo anybody, is told that it failed: on the change, in the list and on the stream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_preview_says_so_to_everybody() {
+    use code_control::model::{Preview, PreviewState};
+    let why_not = "This preview failed. People who can write to the repository see why.";
+    let a = app(Some("root"));
+    let root = Some("root");
+    a.req("POST", "/v1/code/owners", Some(json!({ "name": "acme", "kind": "org" })), root).await;
+    a.req("POST", "/v1/code/repos", Some(json!({ "owner": "acme", "name": "open", "visibility": "public" })), root).await;
+    let p = "/v1/code/repos/acme/open";
+    a.req("POST", &format!("{p}/land"), Some(json!({ "message": "one", "files": { "a.txt": { "content": "1" } } })), root).await;
+    let (_, c) = a.req("POST", &format!("{p}/changes"), Some(json!({ "title": "two", "message": "two", "base": "main", "files": { "a.txt": { "content": "2" } } })), root).await;
+    let id = c["id"].as_str().unwrap();
+    let mut ev = Sse::open(&a, &format!("{p}/events")).await;
+    let failed = Preview { state: PreviewState::Failed, url: None, postgres: None, redis: None, error: Some("exit 1\n\nwhat the app printed".into()), created_at: 1, environment: None };
+    a.code.report_environment(id, Some(&failed)).unwrap();
+    a.req("PATCH", &format!("/v1/code/changes/{id}"), Some(json!({ "title": "three" })), root).await;
+    for kind in ["preview", "change"] {
+        let got = ev.next(kind).await;
+        assert_eq!((got["preview"]["state"].as_str(), got["preview"]["error"].as_str()), (Some("failed"), Some(why_not)), "{kind}: {got}");
+    }
+    let number = c["number"].as_u64().unwrap();
+    for path in [format!("/v1/code/changes/{id}"), format!("{p}/changes/{number}"), format!("{p}/changes")] {
+        for (who, why) in [(root, "exit 1\n\nwhat the app printed"), (None, why_not)] {
+            let (_, got) = a.req("GET", &path, None, who).await;
+            let got = got.get(0).unwrap_or(&got);
+            assert_eq!((got["preview"]["state"].as_str(), got["preview"]["error"].as_str()), (Some("failed"), Some(why)), "{path} as {who:?}: {got}");
+        }
+    }
+}
+
 /// Every event kind on `GET …/events`, with the shape docs/code/http-api.md gives it, and the
 /// same data in a `"*"` webhook's deliveries (`{event, delivery, webhook, repo, data}`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

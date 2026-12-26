@@ -1226,7 +1226,8 @@ async fn list_changes(
     let filter = crate::db::ChangeFilter { states: &states, before: q.before, q: q.q.as_deref(), author, label, review_requested, draft: q.draft, assignee, unassigned, milestone, sort, offset };
     code.settings(&r).await;
     let list = code.db.change_page(&r.id, &filter, limit)?;
-    Ok(Json(code.changes_view(&r, list).await?))
+    let list = code.changes_view(&r, list).await?;
+    Ok(Json(list.into_iter().map(|c| code.seen_by(&caller, &r, c)).collect()))
 }
 
 async fn create_change(
@@ -1257,7 +1258,7 @@ async fn change_by_number(
     code.settings(&r).await;
     code.prepare_review(&r, &c).await;
     code.prepare_leaks(&r, &c).await;
-    Ok(Json(code.change_view(c)?))
+    Ok(Json(code.seen_by(&caller, &r, code.change_view(c)?)))
 }
 
 async fn get_change(State(code): S, caller: Caller, Path(id): Path<String>) -> Result<Json<Change>> {
@@ -1265,7 +1266,7 @@ async fn get_change(State(code): S, caller: Caller, Path(id): Path<String>) -> R
     code.settings(&r).await;
     code.prepare_review(&r, &c).await;
     code.prepare_leaks(&r, &c).await;
-    Ok(Json(code.change_or_404(&id)?))
+    Ok(Json(code.seen_by(&caller, &r, code.change_or_404(&id)?)))
 }
 
 #[derive(Deserialize)]
@@ -1651,7 +1652,8 @@ async fn events(State(code): S, caller: Caller, parts: Parts, Path((owner, repo)
         Err(resp) => return Ok(*resp),
     };
     let repo_id = r.id.clone();
-    // A draft release is its writers' until it's published: a reader's stream never carries one.
+    // A draft release is its writers' until it's published: a reader's stream never carries one, nor
+    // why a preview failed (`Code::seen_by`).
     let writer = code.check_write(&caller, &r).is_ok();
     let landed = futures::stream::unfold((code.store.subscribe(&r.id), code.clone()), |(mut rx, code)| async move {
         loop {
@@ -1669,7 +1671,14 @@ async fn events(State(code): S, caller: Caller, parts: Parts, Path((owner, repo)
     let control = futures::stream::unfold((code.subscribe(), repo_id), move |(mut rx, repo_id)| async move {
         loop {
             match rx.recv().await {
-                Ok(e) if e.repo_id == repo_id && (writer || !(e.kind == "release" && e.data["release"]["draft"] == true)) => return Some(((e.kind, e.data), (rx, repo_id))),
+                Ok(mut e) if e.repo_id == repo_id && (writer || !(e.kind == "release" && e.data["release"]["draft"] == true)) => {
+                    // A `change` is the change, a `preview` event has the preview beside its id.
+                    if !writer && e.data.pointer("/preview/error").is_some_and(Value::is_string) {
+                        let p = serde_json::from_value::<crate::model::Preview>(e.data["preview"].clone());
+                        e.data["preview"]["error"] = json!(p.map_or(crate::model::WHY_IS_FOR_WRITERS.into(), |p| p.error_for_readers()));
+                    }
+                    return Some(((e.kind, e.data), (rx, repo_id)));
+                }
                 Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(broadcast::error::RecvError::Closed) => return None,
             }

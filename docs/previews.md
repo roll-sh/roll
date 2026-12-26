@@ -630,7 +630,7 @@ state. A pass of the reconciler:
        at its head, with its preview settled there (main's code runs before it settles), the
        rehearsal passed and main's code didn't break on its migrated data (step
        4e; `release` on the change's blockers: "its release hasn't been rehearsed on today's data
-       at its head yet", "its release failed on today's data: …", "main's code breaks on its
+       at its head yet", "its release failed on today's data: see its preview", "main's code breaks on its
        migrated data: /orders (500): expand first, contract in a later change"). Rehearsed at each
        head before it's queued, the blocker never waits on the queue that would ask for it; a
        preview with no Postgres branch has nothing to rehearse, and a check of main's code that
@@ -2965,8 +2965,9 @@ preview = true          # on the change's preview, once it's ready at this head
 - **How it reports.** As any check: its status on the change, its log and summary, its run
   record and cost, and `required_checks` or the queue's rules decide whether it holds the
   change. Its summary ends `on its preview (ready after 41.2s)`.
-  - **The preview failed** at this head: the check fails at once with the preview's error
-    (`not run: its preview failed at this head: …`). Run it again once the preview is up.
+  - **The preview failed** at this head: the check fails at once
+    (`not run: its preview failed at this head`). The reason is on the change, for people who can
+    write to the repo. Run it again once the preview is up.
   - **No preview came up within the check's `timeout`**: it fails, saying what it waited for
     (the preview is `creating`, waits for approval, or the change has none).
   - **No preview is coming**: the project's own filters leave the change out (`skip_authors`,
@@ -7264,20 +7265,23 @@ service's: "Notes on every preview", below).
     - a note from outside the team (a share link's guest, a reader who can't push): nothing of
       it, not its words, its page or its author's name. The comment says a note from outside the
       team is meant and links to it; the person's own `text` is required (400 without);
-    - a failed preview: the last 20 lines of the error the preview shows (300 characters each),
-      as a code block that says it's the preview's own output;
+    - a failed preview: that it failed, at which head and attempt, and that why is on the change,
+      in its preview's error. Never the error itself: everybody who reads the repo reads the
+      comment, and why a preview failed is for who can write to it. A bot that can write reads it
+      on the change (`preview.error`), one that can't gets no more than its asker says. The comment
+      asks it to answer without quoting the error: its answer is a comment too;
     - links to what the preview already serves, never copies: the note's thread in the dashboard
       (its crop and session replay are there), its crop and its replay where it has them, and
       the preview's logs. They're for the people reading the change, and for a bot only where
       its own rights open them.
 
-    What roll takes from the preview (a note's words and place, a failure's lines) is masked as
+    What roll takes from the preview (a note's words and place) is masked as
     the preview's logs are (`Engine::mask_text`: its secrets, variables and branches'
     credentials), and an ask whose masks can't be read fails rather than say it unmasked. The
     links are roll's own ids and stay whole (a preview's id is among what its logs hide, so a
     mask over them would only break them). What the comment holds is what the asker reads
-    themselves: the note is a review on their change, and the error and the logs are the
-    preview's read routes.
+    themselves: the note is a review on their change, and the logs are the preview's
+    read routes.
   - **A fork's preview asks no bot** (403, and its list is empty with why). Everything such a
     preview shows and prints (its pages, its logs, its error, a replay of its pages) is what code
     from outside the repo wrote, and the comment would hand it to a bot as the words of a person
@@ -9169,7 +9173,7 @@ resource that can't take a base or isn't branched in full, masks with no masked 
 a default branch with no head) and what its key leaves out, never that a preview will use it
 ("Seeded once, branched many", In the settings). Then ask a bot: on a note or a failed preview, a
 person asks one of the bots their mention summons on the change, as their own comment through roll
-code, with the note quoted or the failure's last lines masked and links to its crop, replay and
+code, with the note quoted or that it failed (never why) and links to its crop, replay and
 logs; never on a fork's preview ("Ask a bot"). Then a repo's own
 Dockerfile: `[preview] dockerfile` is built once per preview, service and revision into the kept
 image its starts run from, under a build's rules (no secret, its context a copy, a fork's only

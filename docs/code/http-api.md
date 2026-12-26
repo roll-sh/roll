@@ -559,7 +559,8 @@ Check   = {name, status: "queued" | "running" | "success" | "failure" | "cancell
            diagnosis?: {what, cause, look_at: [{path, why}] /* 5 at most */, model}
              /* a model's read of a failed runner check on a trusted change, with the owner's reviewer on: advice only */}
 Preview = {state: "creating" | "running" | "sleeping" | "failed", url: string | null,
-           postgres: {project_id, branch_id} | null, redis: {db_id, parent_id? /* the database it's a copy of, roll code's own previews */} | null, error: string | null, created_at,
+           postgres: {project_id, branch_id} | null, redis: {db_id, parent_id? /* the database it's a copy of, roll code's own previews */} | null,
+           error: string | null /* why it failed, with what the app printed last; to who can't write to the repo: "This preview failed. People who can write to the repository see why.", or "Not all of this preview worked. …" while it runs */, created_at,
            environment?: {id /* pv_… */, slug, state /* roll previews' Preview.state */,
                           services: [{name, url, state}], resources: [{kind, parent, ref: string | null, data?: "none" | "masked" | "real" /* what of the parent's data it gets; real: as it is */}],
                           sleeping_usd_month, active_usd_hour, dashboard_url: string | null,
@@ -2289,7 +2290,8 @@ dashboard_url}`: the repo's workspace project's previews passed that share of th
 columns}]}, dashboard_url}`: how many columns of each of the project's parents its previews masked by
 default (they look like people's data and the rules don't name them), each column counted once
 (docs/previews.md, "Safe by default"); never their names (the repo's readers may not read the
-resource's schema): the dashboard names them. A `preview` event is `{change, preview}`, with `preview: null` once it's gone; a
+resource's schema): the dashboard names them. A `preview` event is `{change, preview}`, with `preview: null` once it's gone
+(a reader's stream never says why a preview failed: `Preview.error`); a
 preview environment that went with the project's `teardown` failing adds `teardown` (what the job
 said: its exit code and its output's tail, the change's code's words), and the pull request's
 comment says so too. `became` lists what the update reached that the change's preview wasn't

@@ -354,7 +354,8 @@ impl Code {
                 let broke: Vec<String> = e.main_on_change.as_ref().map(|m| m.broke.iter().take(3).map(|(path, status, _)| format!("{path} ({})", if *status == 0 { "no answer".to_string() } else { status.to_string() })).collect()).unwrap_or_default();
                 match e.rehearsal.as_ref().filter(|_| current) {
                     None | Some(crate::model::PreviewRehearsal { ok: None, .. }) => Some(Blocker::new("release", "its release hasn't been rehearsed on today's data at its head yet")),
-                    Some(crate::model::PreviewRehearsal { ok: Some(false), error, .. }) => Some(Blocker::new("release", format!("its release failed on today's data: {}", error.as_deref().unwrap_or("see its preview")))),
+                    // Not what it said: a blocker is for every reader.
+                    Some(crate::model::PreviewRehearsal { ok: Some(false), .. }) => Some(Blocker::new("release", "its release failed on today's data: see its preview")),
                     Some(_) if !broke.is_empty() => Some(Blocker::new("release", format!("main's code breaks on its migrated data: {}: expand first, contract in a later change", broke.join(", ")))),
                     Some(_) => None,
                 }

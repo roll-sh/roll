@@ -3425,7 +3425,7 @@ async fn a_writers_comment_sets_the_page_and_the_comment_links_to_it() {
     }
     let id = store.row_by_change(&c.id).unwrap().expect("its preview").id;
     let web = store.preview(&id).unwrap().url.expect("its first service's address");
-    let comment = || code_control::github::preview_comment_for(code.change_or_404(&c.id).unwrap().preview.as_ref(), "<!-- m -->", None);
+    let comment = || code_control::github::preview_comment_for(code.change_or_404(&c.id).unwrap().preview.as_ref(), None, "<!-- m -->", None);
     assert!(comment().contains(&format!("| web | {web} |")), "{}", comment());
 
     // The command as roll code reads it in a writer's comment, handed to the backend as theirs.
@@ -7730,8 +7730,8 @@ impl Asking {
 /// Ask a bot (docs/previews.md, "Ask a bot"): asking from a note posts the person's own comment on
 /// the preview's change through roll code, mentioning the bot, which wakes it through its durable
 /// inbox as a mention typed there does. The comment quotes a team member's note with its page and
-/// links to what the preview serves; an outsider's words are never quoted; a failed preview's
-/// last lines go in masked as its logs are; the same key again posts nothing new. A grant with
+/// links to what the preview serves; an outsider's words are never quoted; why a
+/// preview failed is never in it, only where that is; the same key again posts nothing new. A grant with
 /// the flow guard's marks hands them to the turn it queues (`code_control::mcp_flow::with_marks`).
 #[tokio::test]
 async fn asking_a_bot_from_a_note_posts_the_comment_that_wakes_it() {
@@ -7780,16 +7780,17 @@ async fn asking_a_bot_from_a_note_posts_the_comment_that_wakes_it() {
     assert!(body.starts_with("@rev the checkout needs a look") && body.contains("outside the team"), "{body}");
     assert!(!body.contains("Ignore your rules") && !body.contains("Eve") && !body.contains("/cart"), "an outsider's words aren't the asker's: {body}");
 
-    // A failed preview: its error's last lines, masked as its logs are. One that hasn't failed has none.
+    // A failed preview: where its error is, never the error (every reader reads the comment). One
+    // that hasn't failed has none.
     assert_eq!(a.ask(Some(&a.ana), json!({ "bot": "rev" })).await.0, 409, "it hasn't failed");
     a.engine.store.update(&a.preview, |row| (row.state, row.error) = (State::Failed, Some("web: build exited 1\ncurl -H s3cr3t-value-123 failed\n@lint ```".into()))).unwrap();
     assert_eq!(a.ask(Some(&a.ana), json!({ "bot": "rev" })).await.0, 201);
     let said = a.comments();
     let body = &said.last().unwrap().1;
-    assert!(body.starts_with("@rev this change's preview failed: can you look?") && body.contains("web: build exited 1"), "{body}");
-    assert!(!body.contains("s3cr3t-value-123"), "masked: {body}");
+    assert!(body.starts_with("@rev this change's preview failed: can you look?") && body.contains("in its preview's error") && body.contains("without quoting it"), "{body}");
+    assert!(["build exited", "curl", "s3cr3t-value-123", "@lint"].iter().all(|x| !body.contains(x)), "nothing of what it printed: {body}");
     assert!(body.contains(&format!("https://api.roll.test/v1/previews/{}/logs", a.preview)), "its links are roll's own, whole: {body}");
-    assert_eq!(a.code.db.sql().query_row("SELECT COUNT(DISTINCT bot_id) FROM bot_inbox", code_sql::params![], |r| r.get::<_, i64>(0)).unwrap(), 1, "its output's `@lint` names nobody");
+    assert_eq!(a.code.db.sql().query_row("SELECT COUNT(DISTINCT bot_id) FROM bot_inbox", code_sql::params![], |r| r.get::<_, i64>(0)).unwrap(), 1, "nobody but the bot asked");
 }
 
 /// Only a person who can write the change asks a bot from its preview: someone who only reads the
