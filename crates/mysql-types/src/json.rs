@@ -4,16 +4,19 @@ use crate::decimal::Decimal;
 use crate::error::{Error, Result};
 use crate::temporal::{DateTime, Time};
 use crate::value::real_text;
+use crate::work::{Held, Work};
 use bytes::Bytes;
 use std::cmp::Ordering;
 use std::fmt;
+use std::ops::Deref;
 
 /// How deep documents may nest.
 pub const MAX_DEPTH: usize = 100;
 
 /// A JSON value. Besides JSON's own it holds SQL's dates, decimals and bytes, as MySQL's does.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub enum Json {
+    #[default]
     Null,
     Bool(bool),
     Int(i64),
@@ -31,6 +34,52 @@ pub enum Json {
     Opaque(u8, Bytes),
 }
 
+/// A document as a [`crate::Value`] has it: with what it takes of its statement's memory, which goes back
+/// with its last copy.
+#[derive(Debug, Default)]
+pub struct Doc {
+    json: Json,
+    held: Held,
+}
+
+impl Doc {
+    pub fn new(json: Json, held: Held) -> Doc {
+        Doc { json, held }
+    }
+
+    pub fn into_parts(self) -> (Json, Held) {
+        (self.json, self.held)
+    }
+
+    pub(crate) fn is_held(&self) -> bool {
+        !self.held.is_empty()
+    }
+
+    pub(crate) fn hold(&mut self, held: Held) {
+        self.held = held;
+    }
+}
+
+impl From<Json> for Doc {
+    fn from(json: Json) -> Doc {
+        Doc { json, held: Held::default() }
+    }
+}
+
+impl Deref for Doc {
+    type Target = Json;
+
+    fn deref(&self) -> &Json {
+        &self.json
+    }
+}
+
+impl PartialEq for Doc {
+    fn eq(&self, o: &Doc) -> bool {
+        self.json == o.json
+    }
+}
+
 pub fn key_order(a: &str, b: &str) -> Ordering {
     a.len().cmp(&b.len()).then_with(|| a.cmp(b))
 }
@@ -43,14 +92,14 @@ impl Json {
     /// An object of these members; of a key given twice the last stays.
     pub fn object(mut members: Vec<(Box<str>, Json)>) -> Json {
         members.sort_by(|a, b| key_order(&a.0, &b.0));
-        let mut out: Vec<(Box<str>, Json)> = Vec::with_capacity(members.len());
-        for m in members {
-            match out.last_mut() {
-                Some(last) if last.0 == m.0 => *last = m,
-                _ => out.push(m),
+        members.dedup_by(|next, kept| {
+            let same = next.0 == kept.0;
+            if same {
+                std::mem::swap(next, kept);
             }
-        }
-        Json::Object(out)
+            same
+        });
+        Json::Object(members)
     }
 
     pub fn get(&self, key: &str) -> Option<&Json> {
@@ -134,6 +183,40 @@ impl Json {
         }
     }
 
+    /// [`Json::compare`] says equal. In steps: many large parts may be compared with one another.
+    pub fn is(&self, o: &Json, work: &mut Work) -> Result<bool> {
+        work.step(1)?;
+        Ok(match (self, o) {
+            (Json::Array(a), Json::Array(b)) => {
+                if a.len() != b.len() {
+                    return Ok(false);
+                }
+                for (x, y) in a.iter().zip(b) {
+                    if !x.is(y, work)? {
+                        return Ok(false);
+                    }
+                }
+                true
+            }
+            (Json::Object(a), Json::Object(b)) => {
+                if a.len() != b.len() {
+                    return Ok(false);
+                }
+                for (x, y) in a.iter().zip(b) {
+                    if x.0 != y.0 || !x.1.is(&y.1, work)? {
+                        return Ok(false);
+                    }
+                }
+                true
+            }
+            (Json::String(a), Json::String(b)) if a.len() == b.len() => {
+                work.step(a.len() / 64)?;
+                a == b
+            }
+            _ => self.compare(o).is_eq(),
+        })
+    }
+
     pub fn number(&self) -> Option<Number> {
         Some(match self {
             Json::Int(v) => Number::Decimal((*v).into()),
@@ -146,7 +229,13 @@ impl Json {
 
     /// Reads text. The error is 3140 with the place, as the server words it, without the column.
     pub fn parse(s: &str) -> Result<Json> {
-        let mut p = Parser { s: s.as_bytes(), at: 0 };
+        Json::parse_in(s, &mut Work::default()).map(|d| d.into_parts().0)
+    }
+
+    /// The same, of a statement: a document of small values takes thirty times its text.
+    pub fn parse_in(s: &str, work: &mut Work) -> Result<Doc> {
+        let held = work.nothing();
+        let mut p = Parser { s: s.as_bytes(), at: 0, work, held };
         p.space();
         if p.at == s.len() {
             return Err(invalid("The document is empty.", p.at));
@@ -156,7 +245,57 @@ impl Json {
         if p.at < s.len() {
             return Err(invalid("The document root must not be followed by other values.", p.at));
         }
-        Ok(v)
+        p.held.settle();
+        Ok(Doc::new(v, p.held))
+    }
+
+    /// Its text, taken from the statement's memory before it is made.
+    pub fn text(&self, work: &mut Work) -> Result<(String, Held)> {
+        let n = self.text_size(work)?;
+        let held = work.take(n)?;
+        let mut out = String::with_capacity(n);
+        self.write(&mut out);
+        Ok((out, held))
+    }
+
+    /// [`Json::unquoted`], taken in the same way.
+    pub fn unquoted_text(&self, work: &mut Work) -> Result<(String, Held)> {
+        match self {
+            Json::Array(_) | Json::Object(_) => self.text(work),
+            j => {
+                let n = j.text_size(work)?;
+                let held = work.take(n)?;
+                Ok((j.unquoted(), held))
+            }
+        }
+    }
+
+    /// What [`Json::write`] writes at most.
+    pub fn text_size(&self, work: &mut Work) -> Result<usize> {
+        work.step(4)?;
+        Ok(match self {
+            Json::Null | Json::Bool(_) => 5,
+            Json::Int(_) | Json::UInt(_) => 20,
+            Json::Double(_) => 32,
+            Json::Decimal(_) => 100,
+            Json::Date(_) | Json::Time(_) | Json::DateTime(_) => 32,
+            Json::Opaque(_, b) => b.len().div_ceil(3) * 4 + 32,
+            Json::String(s) => quoted_size(s, work)?,
+            Json::Array(a) => {
+                let mut n = 2;
+                for x in a {
+                    n += x.text_size(work)? + 2;
+                }
+                n
+            }
+            Json::Object(m) => {
+                let mut n = 2;
+                for (k, x) in m {
+                    n += quoted_size(k, work)? + x.text_size(work)? + 4;
+                }
+                n
+            }
+        })
     }
 
     pub fn write(&self, out: &mut String) {
@@ -247,12 +386,22 @@ impl Json {
 
     /// `None` for bytes that [`Json::encode`] didn't write.
     pub fn decode(b: &[u8]) -> Option<Json> {
-        let mut at = b;
-        let v = Json::decode_from(&mut at, 0)?;
-        at.is_empty().then_some(v)
+        Json::decode_in(b, &mut Work::default()).ok()?.map(|d| d.into_parts().0)
     }
 
-    fn decode_from(b: &mut &[u8], depth: usize) -> Option<Json> {
+    /// The same, of a statement.
+    pub fn decode_in(b: &[u8], work: &mut Work) -> Result<Option<Doc>> {
+        let mut to = Decoding { held: work.nothing(), work, failed: None };
+        let mut at = b;
+        let v = Json::decode_from(&mut at, 0, &mut to).filter(|_| at.is_empty());
+        if let Some(e) = to.failed {
+            return Err(e);
+        }
+        to.held.settle();
+        Ok(v.map(|v| Doc::new(v, to.held)))
+    }
+
+    fn decode_from(b: &mut &[u8], depth: usize, to: &mut Decoding<'_>) -> Option<Json> {
         if depth > MAX_DEPTH {
             return None;
         }
@@ -270,21 +419,30 @@ impl Json {
                 *b = &b[n..];
                 Json::Decimal(d)
             }
-            7 => Json::String(std::str::from_utf8(take_bytes(b)?).ok()?.into()),
+            7 => {
+                let s = std::str::from_utf8(take_bytes(b)?).ok()?;
+                to.room(1, s.len())?;
+                Json::String(s.into())
+            }
             8 => {
                 let n = take_len(b)?;
-                let mut a = Vec::with_capacity(n.min(b.len()));
+                let most = n.min(b.len());
+                to.room(most, most * size_of::<Json>())?;
+                let mut a = Vec::with_capacity(most);
                 for _ in 0..n {
-                    a.push(Json::decode_from(b, depth + 1)?);
+                    a.push(Json::decode_from(b, depth + 1, to)?);
                 }
                 Json::Array(a)
             }
             9 => {
                 let n = take_len(b)?;
-                let mut m = Vec::with_capacity(n.min(b.len() / 2));
+                let most = n.min(b.len() / 2);
+                to.room(most, most * size_of::<(Box<str>, Json)>())?;
+                let mut m = Vec::with_capacity(most);
                 for _ in 0..n {
-                    let k = std::str::from_utf8(take_bytes(b)?).ok()?.into();
-                    m.push((k, Json::decode_from(b, depth + 1)?));
+                    let k = std::str::from_utf8(take_bytes(b)?).ok()?;
+                    to.room(0, k.len())?;
+                    m.push((k.into(), Json::decode_from(b, depth + 1, to)?));
                 }
                 Json::Object(m)
             }
@@ -293,9 +451,97 @@ impl Json {
             12 => Json::DateTime(unpack_datetime(u64::from_le_bytes(eight(b)?))),
             13 => {
                 let t = take(b, 1)?[0];
-                Json::Opaque(t, Bytes::copy_from_slice(take_bytes(b)?))
+                let x = take_bytes(b)?;
+                to.room(1, x.len())?;
+                Json::Opaque(t, Bytes::copy_from_slice(x))
             }
             _ => return None,
+        })
+    }
+}
+
+struct Decoding<'a> {
+    work: &'a mut Work,
+    held: Held,
+    failed: Option<Error>,
+}
+
+impl Decoding<'_> {
+    fn room(&mut self, steps: usize, bytes: usize) -> Option<()> {
+        let out = self.work.step(steps).and_then(|_| self.held.grow(bytes));
+        out.map_err(|e| self.failed = Some(e)).ok()
+    }
+}
+
+/// Values to find others in that are equal, without a look at each: scalars alone, by kind. Exact
+/// numbers and doubles stand apart, because two decimals may both equal one double and not each other.
+pub struct Scalars<'a> {
+    exact: Vec<Decimal>,
+    doubles: Vec<f64>,
+    strings: Vec<&'a str>,
+    /// NULL, booleans, dates and bytes: few differ, and they are gone through.
+    rest: Vec<&'a Json>,
+    _held: Held,
+}
+
+impl<'a> Scalars<'a> {
+    pub fn of(all: impl Iterator<Item = &'a Json> + Clone, work: &mut Work) -> Result<Scalars<'a>> {
+        let mut count = [0usize; 4];
+        for j in all.clone() {
+            work.step(1)?;
+            match j {
+                Json::Int(_) | Json::UInt(_) | Json::Decimal(_) => count[0] += 1,
+                Json::Double(_) => count[1] += 1,
+                Json::String(_) => count[2] += 1,
+                Json::Array(_) | Json::Object(_) => {}
+                _ => count[3] += 1,
+            }
+        }
+        let [exact, doubles, strings, rest] = count;
+        let held = work.take(exact * size_of::<Decimal>() + doubles * 8 + strings * 16 + rest * 8)?;
+        let mut s = Scalars { exact: Vec::with_capacity(exact), doubles: Vec::with_capacity(doubles), strings: Vec::with_capacity(strings), rest: Vec::with_capacity(rest), _held: held };
+        for j in all {
+            match (j, j.number()) {
+                (_, Some(Number::Decimal(d))) => s.exact.push(d),
+                (_, Some(Number::Double(d))) => s.doubles.push(d + 0.0),
+                (Json::String(x), _) => s.strings.push(x),
+                (Json::Array(_) | Json::Object(_), _) => {}
+                _ => s.rest.push(j),
+            }
+        }
+        // (Sorting takes the logarithm of so many times as long.)
+        work.step((exact + doubles + strings) * 16)?;
+        s.exact.sort_unstable();
+        s.exact.dedup();
+        s.doubles.sort_unstable_by(f64::total_cmp);
+        s.doubles.dedup();
+        s.strings.sort_unstable();
+        s.strings.dedup();
+        s.rest.dedup_by(|a, b| a == b);
+        Ok(s)
+    }
+
+    pub fn has(&self, j: &Json, work: &mut Work) -> Result<bool> {
+        work.step(16)?;
+        Ok(match (j, j.number()) {
+            (_, Some(Number::Decimal(d))) => {
+                let as_double = d.to_f64();
+                self.exact.binary_search(&d).is_ok() || self.doubles.binary_search_by(|x| x.total_cmp(&as_double)).is_ok()
+            }
+            (_, Some(Number::Double(d))) => {
+                let d = d + 0.0;
+                self.doubles.binary_search_by(|x| x.total_cmp(&d)).is_ok() || self.exact.binary_search_by(|x| x.to_f64().total_cmp(&d)).is_ok()
+            }
+            (Json::String(x), _) => self.strings.binary_search(&&**x).is_ok(),
+            (Json::Array(_) | Json::Object(_), _) => false,
+            _ => {
+                for x in &self.rest {
+                    if x.is(j, work)? {
+                        return Ok(true);
+                    }
+                }
+                false
+            }
         })
     }
 }
@@ -391,6 +637,13 @@ fn take_bytes<'a>(b: &mut &'a [u8]) -> Option<&'a [u8]> {
     take(b, n)
 }
 
+/// The bytes [`quote`] writes at most.
+pub fn quoted_size(s: &str, work: &mut Work) -> Result<usize> {
+    work.step(s.len() / 16)?;
+    let more: usize = s.bytes().map(|b| match b { b'"' | b'\\' => 1, 0..0x20 => 5, _ => 0 }).sum();
+    Ok(s.len() + 2 + more)
+}
+
 /// `s` in quotes, escaped.
 pub fn quote(s: &str, out: &mut String) {
     out.push('"');
@@ -417,6 +670,19 @@ fn invalid(what: &str, at: usize) -> Error {
 struct Parser<'a> {
     s: &'a [u8],
     at: usize,
+    work: &'a mut Work,
+    held: Held,
+}
+
+/// One more of a list, whose room is taken before it grows.
+pub(crate) fn push<T>(list: &mut Vec<T>, one: T, held: &mut Held) -> Result<()> {
+    if list.len() == list.capacity() {
+        let more = list.len().max(4);
+        held.grow(more * size_of::<T>())?;
+        list.reserve_exact(more);
+    }
+    list.push(one);
+    Ok(())
 }
 
 impl Parser<'_> {
@@ -448,6 +714,7 @@ impl Parser<'_> {
         if depth > MAX_DEPTH {
             return Err(Error::new(3157, "The JSON document exceeds the maximum depth."));
         }
+        self.work.step(8)?;
         match self.peek() {
             Some(b'n') => self.word("null", Json::Null),
             Some(b't') => self.word("true", Json::Bool(true)),
@@ -462,7 +729,8 @@ impl Parser<'_> {
                     return Ok(Json::Array(a));
                 }
                 loop {
-                    a.push(self.value(depth + 1)?);
+                    let v = self.value(depth + 1)?;
+                    push(&mut a, v, &mut self.held)?;
                     self.space();
                     match self.peek() {
                         Some(b',') => self.at += 1,
@@ -494,7 +762,8 @@ impl Parser<'_> {
                     }
                     self.at += 1;
                     self.space();
-                    m.push((k.into(), self.value(depth + 1)?));
+                    let v = self.value(depth + 1)?;
+                    push(&mut m, (k.into(), v), &mut self.held)?;
                     self.space();
                     match self.peek() {
                         Some(b',') => self.at += 1,
@@ -565,6 +834,8 @@ impl Parser<'_> {
         let mut out = String::new();
         loop {
             let run = self.s[self.at..].iter().take_while(|&&b| b != b'"' && b != b'\\' && b >= 0x20).count();
+            self.held.grow(run + 4)?;
+            self.work.step(run / 16)?;
             out.push_str(std::str::from_utf8(&self.s[self.at..self.at + run]).unwrap_or(""));
             self.at += run;
             match self.peek() {

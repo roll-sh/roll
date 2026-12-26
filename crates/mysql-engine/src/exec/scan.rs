@@ -195,10 +195,10 @@ impl ScanCursor {
             match found.pop_front() {
                 Some(Some(stored)) if own && !self.is_entry(&stored, key, value)? => continue,
                 Some(None) if own || uncommitted => continue,
-                Some(Some(stored)) => self.fill(&stored, &mut row)?,
+                Some(Some(stored)) => self.fill(&stored, &mut row, cx)?,
                 // An entry without its row: both are written in one transaction, and read in one snapshot.
                 Some(None) => return Err(Error::new(1712, format!("Index {} is corrupted", self.scan.table.indexes[self.scan.index].name))),
-                None => self.fill_from(key, value, &mut row)?,
+                None => self.fill_from(key, value, &mut row, cx)?,
             }
             if let Some(slot) = self.scan.key_slot {
                 row[slot] = Value::bytes(if self.scan.index == 0 { key.to_vec() } else { self.rows.key_of_entry(key, value)? });
@@ -233,13 +233,13 @@ impl ScanCursor {
             let mut row = self.base.clone();
             let mut row_key = entry.key.clone();
             if self.scan.index == 0 {
-                self.fill(&entry.value, &mut row)?;
+                self.fill(&entry.value, &mut row, cx)?;
             } else {
                 // The entry is locked, and then its row, whatever the index has.
                 let key = self.rows.key_of_entry(&entry.key, &entry.value)?;
                 let found = cx.tx.get_locked(&self.rows.indexes[0].span, &key, mode(lock), on_locked(lock));
                 match cx.killer.guard(std::pin::pin!(found)).await?.map_err(from_store)? {
-                    Some(stored) => self.fill(&stored, &mut row)?,
+                    Some(stored) => self.fill(&stored, &mut row, cx)?,
                     None => continue,
                 }
                 row_key = key.into();
@@ -257,15 +257,15 @@ impl ScanCursor {
         Ok(out)
     }
 
-    fn fill(&self, stored: &Bytes, row: &mut Row) -> Result<()> {
-        self.rows.fill(stored, &self.wanted, &mut row[self.scan.first_slot..])
+    fn fill(&self, stored: &Bytes, row: &mut Row, cx: &mut Cx<'_>) -> Result<()> {
+        self.rows.fill(stored, &self.wanted, &mut row[self.scan.first_slot..], &mut cx.env.work)
     }
 
-    fn fill_from(&self, key: &[u8], value: &Bytes, row: &mut Row) -> Result<()> {
+    fn fill_from(&self, key: &[u8], value: &Bytes, row: &mut Row, cx: &mut Cx<'_>) -> Result<()> {
         let own = &mut row[self.scan.first_slot..];
         match self.scan.index {
-            0 => self.rows.fill(value, &self.wanted, own),
-            n => self.rows.decode_entry(n, key, value, &self.scan.columns, own),
+            0 => self.rows.fill(value, &self.wanted, own, &mut cx.env.work),
+            n => self.rows.decode_entry(n, key, value, &self.scan.columns, own, &mut cx.env.work),
         }
     }
 }

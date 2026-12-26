@@ -5,6 +5,7 @@ use crate::access::rights::Rights;
 use crate::walk::{owning, tall};
 use crate::api::{Access, Asleep, Awake, Column, Done, Killer, Login, Param, Prepared, Sink, Status, StoredVariable};
 use crate::engine::Engine;
+use crate::exec;
 use crate::error::{from_parser, from_parser_in, from_store};
 use crate::bind::Grown;
 use crate::kept::{ENTRY, Kept, UserVars, parse};
@@ -526,7 +527,7 @@ impl Session {
         if env.now_utc == 0 {
             env.now_utc = now_micros();
         }
-        env.cancelled = Some(self.killer.flag());
+        env.work = mysql_types::Work::on(Arc::new(exec::work::Evaluation { budget: exec::work::Budget::new(self.engine.work.clone(), self.engine.room.clone()), killer: self.killer.clone() }));
         let i = &mut env.info;
         i.connection_id = self.login.connection_id as u64;
         i.user = format!("{}@{}", self.login.user, self.login.host);

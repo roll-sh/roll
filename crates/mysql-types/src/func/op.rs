@@ -438,7 +438,7 @@ fn xor(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
 fn not(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
     if let Value::Json(j) = &a[0] {
         env.warn(3986, "Evaluating a JSON value in SQL boolean context does an implicit comparison against JSON integer 0; if this is not what you want, consider converting JSON to a SQL numeric type with JSON_VALUE RETURNING");
-        return Ok(Value::bool(**j == crate::json::Json::Int(0)));
+        return Ok(Value::bool(***j == crate::json::Json::Int(0)));
     }
     Ok(Value::bool(cast::to_bool(&a[0], c.arg(0), env)? == Some(false)))
 }
@@ -462,7 +462,7 @@ fn pattern(c: &Call, a: &[Value], env: &mut Env) -> Result<Like> {
     let escape = match c.args.get(2) {
         None => Some('\\'),
         Some(e) => {
-            let s = cast::to_text(&a[2], &e.ty, env);
+            let s = cast::text_of(&a[2], &e.ty, env)?;
             let mut chars = cast::text_collation(&e.ty, env).charset().iter(&s);
             let first = chars.next();
             if chars.next().is_some() {
@@ -471,14 +471,14 @@ fn pattern(c: &Call, a: &[Value], env: &mut Env) -> Result<Like> {
             first
         }
     };
-    Ok(Like::new(&p, escape, c.collation))
+    Like::new_in(&p, escape, c.collation, &mut env.work)
 }
 
 fn like(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
     let s = cast::to_collation(&a[0], c.arg(0), c.collation, env)?;
     Ok(Value::bool(match c.data::<Like>() {
-        Some(p) => p.matches(&s),
-        None => pattern(c, a, env)?.matches(&s),
+        Some(p) => p.matches_in(&s, &mut env.work)?,
+        None => pattern(c, a, env)?.matches_in(&s, &mut env.work)?,
     }))
 }
 
