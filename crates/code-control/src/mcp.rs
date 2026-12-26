@@ -35,7 +35,6 @@ use code_sql::{OptionalExtension, params};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
-use tower::ServiceExt;
 
 /// Protocol versions this server speaks, newest first.
 pub const PROTOCOL_VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -2032,10 +2031,7 @@ impl Call<'_> {
         if let Some(ext) = self.extensions {
             req.extensions_mut().extend(ext.clone());
         }
-        let resp = match self.api.clone().oneshot(req).await {
-            Ok(r) => r,
-            Err(e) => match e {},
-        };
+        let resp = roll_auth::mcp::through_api(self.api.clone(), req).await;
         let status = resp.status();
         let content_type = resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
         let outside = resp.headers().contains_key(roll_auth::lockdown::OUTSIDE_HEADER);
