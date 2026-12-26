@@ -1,0 +1,251 @@
+//! What the engine keeps and how its parts meet: transactions, restarts, sleeping, plans against
+//! each other. Whether single answers are the real server's is `compat`'s.
+
+mod support;
+
+use mysql_engine::{Access, Awake};
+use support::Server;
+
+#[tokio::test]
+async fn rows_are_there_after_the_database_was_unloaded() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    assert_eq!(c.run("CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, n VARCHAR(20) NOT NULL, KEY (n))").await, "ok 0");
+    assert_eq!(c.run("INSERT INTO t (n) VALUES ('b'), ('A'), ('c')").await, "ok 3 id 1");
+    assert_eq!(c.run("UPDATE t SET n = 'z' WHERE id = 1; DELETE FROM t WHERE n = 'C'").await, "ok 1\nok 1");
+    c.0.end().await;
+    let s = s.restart().await;
+    let mut c = s.connect(Some("test")).await;
+    assert_eq!(c.run("SELECT * FROM t ORDER BY n").await, "2|A\n1|z");
+    // The counter goes on: 3 was used, and is gone.
+    assert_eq!(c.run("INSERT INTO t (n) VALUES ('d')").await, "ok 1 id 4");
+}
+
+#[tokio::test]
+async fn a_failed_statement_leaves_nothing_and_its_transaction_goes_on() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, u INT, UNIQUE (u))").await;
+    c.run("BEGIN; INSERT INTO t VALUES (1, 10)").await;
+    assert_eq!(c.run("INSERT INTO t VALUES (2, 20), (3, 10)").await, "1062 Duplicate entry '10' for key 't.u'");
+    assert_eq!(c.run("SAVEPOINT a; INSERT INTO t VALUES (4, 40); ROLLBACK TO a; COMMIT").await, "ok 0\nok 1\nok 0\nok 0");
+    assert_eq!(c.run("SELECT * FROM t").await, "1|10");
+    // The entry of the row that failed is gone from the index too.
+    assert_eq!(c.run("INSERT INTO t VALUES (2, 20)").await, "ok 1");
+}
+
+#[tokio::test]
+async fn sessions_see_commits_as_their_isolation_says() {
+    let s = Server::start().await;
+    let (mut a, mut b) = (s.connect(Some("test")).await, s.connect(Some("test")).await);
+    a.run("CREATE TABLE t (id INT PRIMARY KEY, n INT); INSERT INTO t VALUES (1, 1)").await;
+    assert_eq!(a.run("BEGIN; SELECT n FROM t").await, "ok 0\n1");
+    b.run("UPDATE t SET n = 2").await;
+    assert_eq!(a.run("SELECT n FROM t").await, "1");
+    assert_eq!(a.run("SELECT n FROM t FOR UPDATE").await, "2");
+    assert_eq!(a.run("COMMIT; SELECT n FROM t").await, "ok 0\n2");
+    assert_eq!(a.run("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED; BEGIN; SELECT n FROM t").await, "ok 0\nok 0\n2");
+    b.run("UPDATE t SET n = 3").await;
+    assert_eq!(a.run("SELECT n FROM t").await, "3");
+}
+
+#[tokio::test]
+async fn a_table_in_use_is_not_dropped_under_its_reader() {
+    let s = Server::start().await;
+    let (mut a, mut b) = (s.connect(Some("test")).await, s.connect(Some("test")).await);
+    a.run("CREATE TABLE t (id INT PRIMARY KEY); BEGIN; SELECT * FROM t").await;
+    assert_eq!(b.run("SET lock_wait_timeout = 1; DROP TABLE t").await, "ok 0\n1205 Lock wait timeout exceeded; try restarting transaction");
+    a.run("COMMIT").await;
+    assert_eq!(b.run("DROP TABLE t; SELECT * FROM t").await, "ok 0\n1146 Table 'test.t' doesn't exist");
+}
+
+#[tokio::test]
+async fn a_session_sleeps_and_wakes_as_it_was() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY); SET @a = 'x', sql_mode = 'ANSI_QUOTES'").await;
+    let p = c.0.prepare(b"SELECT id, ? FROM t").await.unwrap();
+    c.run("BEGIN").await;
+    let (why, session) = *c.0.sleep().err().unwrap();
+    assert_eq!(why, Awake::Transaction);
+    c.0 = session;
+    c.run("COMMIT; INSERT INTO t VALUES (7)").await;
+    let asleep = c.0.sleep().ok().unwrap();
+    assert!(asleep.size() < 16 << 10);
+    let bytes = serde_json::to_vec(&asleep).unwrap();
+    let s = s.restart().await;
+    let mut c = support::Client(s.engine.wake(serde_json::from_slice(&bytes).unwrap(), Access::Full).await.unwrap());
+    assert_eq!(c.run("SELECT @a, @@sql_mode").await, "x|ANSI_QUOTES");
+    assert_eq!(c.0.database(), Some("test"));
+    let mut out = support::Text::default();
+    let param = mysql_engine::Param { value: mysql_types::Value::Int(5), ty: mysql_types::Type::int(mysql_types::Kind::BigInt, false) };
+    c.0.execute_prepared(p.id, vec![param], &mut out).await.unwrap();
+    assert_eq!(out.lines, ["7|5"]);
+}
+
+#[tokio::test]
+async fn a_reader_only_reads() {
+    let s = Server::start().await;
+    s.connect(Some("test")).await.run("CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (1)").await;
+    let mut c = s.connect_as(Some("test"), Access::ReadOnly).await;
+    assert_eq!(c.run("SELECT * FROM t").await, "1");
+    for sql in ["INSERT INTO t VALUES (2)", "UPDATE t SET id = 3", "DELETE FROM t", "DROP TABLE t", "CREATE DATABASE x", "SELECT * FROM t FOR UPDATE"] {
+        assert!(c.run(sql).await.starts_with("1142 "), "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn foreign_keys_hold_through_cascades_and_circles() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE a (id INT PRIMARY KEY, k VARCHAR(5) UNIQUE)").await;
+    c.run("CREATE TABLE b (id INT PRIMARY KEY, a INT, k VARCHAR(5), FOREIGN KEY (a) REFERENCES a (id) ON DELETE CASCADE ON UPDATE CASCADE, FOREIGN KEY (k) REFERENCES a (k) ON DELETE SET NULL)").await;
+    c.run("CREATE TABLE c (id INT PRIMARY KEY, b INT, FOREIGN KEY (b) REFERENCES b (id) ON DELETE CASCADE)").await;
+    c.run("CREATE TABLE d (id INT PRIMARY KEY, c INT, CONSTRAINT stop FOREIGN KEY (c) REFERENCES c (id))").await;
+    c.run("INSERT INTO a VALUES (1, 'x'), (2, 'y'); INSERT INTO b VALUES (10, 1, 'y'), (20, 2, 'Y'); INSERT INTO c VALUES (100, 10), (200, 20); INSERT INTO d VALUES (1, 200)").await;
+    // Two cascades down somebody refuses: nothing at all happened.
+    assert!(c.run("DELETE FROM a WHERE id = 2").await.starts_with("1451 "));
+    assert_eq!(c.run("SELECT COUNT(*) FROM b; SELECT COUNT(*) FROM c").await, "2\n2");
+    assert_eq!(c.run("DELETE FROM d; DELETE FROM a WHERE id = 2").await, "ok 1\nok 1");
+    assert_eq!(c.run("SELECT * FROM b; SELECT * FROM c").await, "10|1|NULL\n100|10");
+    assert_eq!(c.run("UPDATE a SET id = 5; SELECT a FROM b").await, "ok 1\n5");
+    assert!(c.run("INSERT INTO b VALUES (30, 9, NULL)").await.starts_with("1452 "));
+    // Two tables that name each other, made with the checks off.
+    c.run("SET foreign_key_checks = 0; CREATE TABLE l (id INT PRIMARY KEY, r INT, FOREIGN KEY (r) REFERENCES r (id) ON DELETE CASCADE)").await;
+    c.run("CREATE TABLE r (id INT PRIMARY KEY, l INT, FOREIGN KEY (l) REFERENCES l (id) ON DELETE CASCADE)").await;
+    c.run("INSERT INTO l VALUES (1, 1); INSERT INTO r VALUES (1, 1); SET foreign_key_checks = 1").await;
+    assert_eq!(c.run("DELETE FROM l; SELECT COUNT(*) FROM r").await, "ok 1\n0");
+}
+
+/// Changes of the definition alone and those that copy, one after the other on the same rows.
+#[tokio::test]
+async fn altered_tables_keep_their_rows() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, a INT, b VARCHAR(10)); INSERT INTO t (a, b) VALUES (1, 'x'), (2, NULL)").await;
+    for (sql, rows) in [
+        ("ADD c INT NOT NULL DEFAULT 7 AFTER id", "1|7|1|x\n2|7|2|NULL"),
+        ("ADD KEY (c, b), MODIFY b VARCHAR(20) FIRST", "x|1|7|1\nNULL|2|7|2"),
+        ("MODIFY a VARCHAR(5)", "x|1|7|1\nNULL|2|7|2"),
+        ("DROP c", "x|1|1\nNULL|2|2"),
+        ("ADD g INT AS (id * 10) VIRTUAL, ADD CHECK (id > 0)", "x|1|1|10\nNULL|2|2|20"),
+        ("DROP PRIMARY KEY, ADD PRIMARY KEY (g, id), ADD KEY (id), CONVERT TO CHARACTER SET latin1", "x|1|1|10\nNULL|2|2|20"),
+        ("RENAME COLUMN b TO bb, ADD d DATETIME(3) NOT NULL DEFAULT '2024-01-02', DROP a", "x|1|10|2024-01-02 00:00:00.000\nNULL|2|20|2024-01-02 00:00:00.000"),
+    ] {
+        let done = c.run(&format!("ALTER TABLE t {sql}")).await;
+        assert!(done.starts_with("ok "), "{sql}: {done}");
+        assert_eq!(c.run("SELECT * FROM t ORDER BY id").await, rows, "{sql}");
+    }
+    assert_eq!(c.run("INSERT INTO t (bb) VALUES ('new')").await, "ok 1 id 3");
+    assert!(c.run("INSERT INTO t (id) VALUES (-1)").await.starts_with("3819 "));
+    assert_eq!(c.run("ALTER TABLE t MODIFY bb VARCHAR(20) NOT NULL").await, "1138 Invalid use of NULL value");
+    let s = s.restart().await;
+    let mut c = s.connect(Some("test")).await;
+    assert_eq!(c.run("SELECT bb, g FROM t FORCE INDEX (PRIMARY) ORDER BY g DESC").await, "new|30\nNULL|20\nx|10");
+}
+
+#[tokio::test]
+async fn deep_and_empty_texts_are_answered() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    assert_eq!(c.run("/* nothing */").await, "ok 0");
+    // In a task, whose stack is a worker's.
+    let deep = format!("SELECT {}1{}", "-(".repeat(200), ")".repeat(200));
+    assert_eq!(tokio::spawn(async move { c.run(&deep).await }).await.unwrap(), "1");
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, a INT); INSERT INTO t VALUES (1, 5)").await;
+    c.run("CREATE VIEW v AS SELECT *, a + 1 AS b FROM t; ALTER TABLE t ADD z INT").await;
+    assert_eq!(c.run("SELECT * FROM v WHERE b = 6").await, "1|5|6");
+}
+
+#[tokio::test]
+async fn joins_change_each_row_once() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE a (id INT PRIMARY KEY, n INT); CREATE TABLE b (id INT PRIMARY KEY, a INT, n INT)").await;
+    c.run("INSERT INTO a VALUES (1, 0), (2, 0), (3, 0); INSERT INTO b VALUES (1, 1, 5), (2, 1, 6), (3, 2, 7)").await;
+    assert_eq!(c.run("UPDATE a JOIN b ON b.a = a.id SET a.n = a.n + 1, b.n = 0 WHERE b.n > 4").await, "ok 5");
+    assert_eq!(c.run("SELECT * FROM a; SELECT * FROM b").await, "1|1\n2|1\n3|0\n1|1|0\n2|1|0\n3|2|0");
+    assert_eq!(c.run("DELETE a, b FROM a LEFT JOIN b ON b.a = a.id WHERE a.id <> 2").await, "ok 4");
+    assert_eq!(c.run("SELECT * FROM a; SELECT * FROM b").await, "2|1\n3|2|0");
+}
+
+#[tokio::test]
+async fn applications_can_ask_what_there_is() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, n VARCHAR(20) NOT NULL DEFAULT 'x''y', UNIQUE (n)); INSERT INTO t (n) VALUES ('a')").await;
+    let created = "CREATE TABLE `t` (\n  `id` int NOT NULL AUTO_INCREMENT,\n  `n` varchar(20) NOT NULL DEFAULT 'x''y',\n  PRIMARY KEY (`id`),\n  UNIQUE KEY `n` (`n`)\n) ENGINE=InnoDB AUTO_INCREMENT=2 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci";
+    assert_eq!(c.run("SHOW CREATE TABLE t").await, format!("t|{created}"));
+    assert_eq!(c.run("SELECT column_name, column_type, column_key FROM information_schema.columns WHERE table_schema = 'test' ORDER BY ordinal_position").await, "id|int|PRI\nn|varchar(20)|UNI");
+    assert_eq!(c.run("SHOW FULL TABLES WHERE Table_type = 'BASE TABLE'").await, "t|BASE TABLE");
+    assert_eq!(c.run("SELECT user, plugin FROM mysql.user").await, "app|caching_sha2_password");
+    assert_eq!(c.run("ANALYZE TABLE t").await, "test.t|analyze|status|OK");
+    assert_eq!(c.run("CREATE TABLE u (k INT PRIMARY KEY) SELECT id AS k, n, 1.5 AS d FROM t; SELECT * FROM u").await, "ok 1\n1|a|1.5");
+}
+
+#[tokio::test]
+async fn locked_tables_and_names_are_waited_for() {
+    let s = Server::start().await;
+    let (mut a, mut b) = (s.connect(Some("test")).await, s.connect(Some("test")).await);
+    a.run("CREATE TABLE t (id INT PRIMARY KEY); CREATE TABLE u (id INT PRIMARY KEY)").await;
+    assert_eq!(a.run("LOCK TABLES t READ; SELECT * FROM t; INSERT INTO t VALUES (1)").await, "ok 0\n1099 Table 't' was locked with a READ lock and can't be updated");
+    assert_eq!(a.run("SELECT * FROM u").await, "1100 Table 'u' was not locked with LOCK TABLES");
+    assert_eq!(b.run("SET lock_wait_timeout = 1; SELECT * FROM t; INSERT INTO t VALUES (1)").await, "ok 0\n1205 Lock wait timeout exceeded; try restarting transaction");
+    a.run("UNLOCK TABLES").await;
+    assert_eq!(b.run("INSERT INTO t VALUES (1)").await, "ok 1");
+
+    assert_eq!(a.run("SELECT GET_LOCK('x', 0), GET_LOCK('X', 0)").await, "1|1");
+    assert_eq!(b.run("SELECT GET_LOCK('x', 0), IS_FREE_LOCK('x'), IS_FREE_LOCK('y'), RELEASE_LOCK('x'), RELEASE_LOCK('y')").await, "0|0|1|0|NULL");
+    assert_eq!(a.run("SELECT RELEASE_LOCK('x'), RELEASE_ALL_LOCKS()").await, "1|1");
+    assert_eq!(b.run("SELECT GET_LOCK('x', 0)").await, "1");
+}
+
+/// The same question by every index, by none, joined by loops and by hashing: one answer.
+#[tokio::test]
+async fn every_plan_gives_the_same_rows() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, a INT, b VARCHAR(10), c TINYINT UNSIGNED, KEY ab (a, b DESC), KEY b (b(2)), KEY ca (c DESC, a))").await;
+    c.run("CREATE TABLE p (id INT, a INT, b VARCHAR(10), c TINYINT UNSIGNED)").await;
+    // A small linear congruence: the same rows every time.
+    let mut x: u64 = 7;
+    let mut next = |n: u64| {
+        x = (x * 1_103_515_245 + 12_345) % (1 << 31);
+        (x >> 8) % n
+    };
+    let mut rows = Vec::new();
+    for id in 0..300 {
+        let a = if next(8) == 0 { "NULL".into() } else { next(12).to_string() };
+        let b = if next(9) == 0 { "NULL".into() } else { format!("'{}'", ["aa", "AA", "ab", "abc", "b", "ba ", "é", ""][next(8) as usize]) };
+        rows.push(format!("({id}, {a}, {b}, {})", next(256)));
+    }
+    for t in ["t", "p"] {
+        assert_eq!(c.run(&format!("INSERT INTO {t} VALUES {}", rows.join(","))).await, "ok 300");
+    }
+    for on in [
+        "a = 3", "a > 3", "a >= 3 AND a < 7", "a IN (1, 1, 5, NULL)", "a IS NULL", "a <=> NULL", "a <=> 4", "a = 3 AND b = 'AB'", "a = 3 AND b > 'aa'",
+        "a = 3 AND b <= 'ab'", "b = 'aa'", "b > 'ab'", "b LIKE 'a%'", "b < 'abc'", "c > 250", "c < 300", "c > 300", "c = 300", "c = -1", "c >= -1", "c = 7.5",
+        "id = 5", "id IN (5, 6, 6)", "id > 290", "id < 0", "id = '12'", "a = 3 OR b = 'b'", "NOT a = 3", "a BETWEEN 2 AND 4", "a = 2 AND a = 3", "c BETWEEN 10 AND 20 AND a = 1",
+        "a > (SELECT AVG(a) FROM p)", "a IN (SELECT a FROM p WHERE c > 240)", "EXISTS (SELECT 1 FROM t x WHERE x.a = t.a AND x.id > t.id + 250)",
+    ] {
+        let plain = c.run(&format!("SELECT id, a, b, c FROM p t WHERE {on} ORDER BY id")).await;
+        assert!(!plain.starts_with("1") || plain.contains('|') || plain.is_empty(), "{on}: {plain}");
+        for hint in ["", "IGNORE INDEX (ab, b, ca)", "FORCE INDEX (ab)", "FORCE INDEX (b)", "FORCE INDEX (ca)", "FORCE INDEX (PRIMARY)"] {
+            assert_eq!(c.run(&format!("SELECT id, a, b, c FROM t {hint} WHERE {on} ORDER BY id")).await, plain, "{on} {hint}");
+        }
+    }
+    for join in ["x.a = y.a", "x.b = y.b", "x.a <=> y.a AND x.c > y.c", "x.a = y.a AND x.b = y.b", "x.c = y.id"] {
+        for kind in ["JOIN", "LEFT JOIN", "RIGHT JOIN"] {
+            let q = |l: &str, r: &str| format!("SELECT COUNT(*), SUM(x.id), SUM(y.id), COUNT(x.b) FROM {l} x {kind} {r} y ON {join} AND y.id < 100 WHERE COALESCE(x.id, 0) < 80");
+            let plain = c.run(&q("p", "p")).await;
+            for (l, r) in [("t", "p"), ("p", "t"), ("t", "t")] {
+                assert_eq!(c.run(&q(l, r)).await, plain, "{kind} {join} {l} {r}");
+            }
+        }
+    }
+    for by in ["a, b DESC", "a DESC, b", "b", "c DESC, a", "c, a DESC", "id DESC"] {
+        let q = |t: &str| format!("SELECT a, b, c FROM {t} ORDER BY {by}, id LIMIT 40");
+        assert_eq!(c.run(&q("t")).await, c.run(&q("p")).await, "{by}");
+    }
+}

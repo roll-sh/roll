@@ -5,9 +5,12 @@ use async_trait::async_trait;
 use mysql_types::{Error, Result, Type, Value};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::task::{Context, Poll};
 use tokio::sync::Notify;
+use tokio::sync::futures::Notified;
 
 /// Who a connection is, once its password was checked.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -147,8 +150,9 @@ pub enum Change {
 pub trait Sink: Send {
     async fn columns(&mut self, columns: &[Column]) -> Result<()>;
 
-    /// Rows of the columns last given, each with a value for every column. Text is already in the
-    /// character set its [`Column::collation`] names.
+    /// Rows of the columns last given, each with a value for every column: `mysql_types::value::text`
+    /// with [`Column::ty`] is its text. Strings are already in the character set
+    /// [`Column::collation`] names, and a TIMESTAMP is a `Value::DateTime` in the session's zone.
     async fn rows(&mut self, rows: &[Vec<Value>]) -> Result<()>;
 
     async fn done(&mut self, done: &Done) -> Result<()>;
@@ -227,6 +231,11 @@ impl Killer {
         }
     }
 
+    /// The same connection's.
+    pub(crate) fn is(&self, o: &Killer) -> bool {
+        Arc::ptr_eq(&self.0, &o.0)
+    }
+
     pub(crate) fn begin(&self) {
         self.0.query.store(false, Ordering::Release);
     }
@@ -240,19 +249,34 @@ impl Killer {
     }
 
     /// `f`, or 1317 as soon as the statement is killed: for waits (locks, storage, the client).
-    pub(crate) async fn guard<T>(&self, f: impl Future<Output = T>) -> Result<T> {
-        tokio::pin!(f);
+    pub(crate) async fn guard<T>(&self, f: Pin<&mut (dyn Future<Output = T> + Send + '_)>) -> Result<T> {
+        let mut f = f;
         loop {
-            let wake = self.0.wake.notified();
-            tokio::pin!(wake);
+            let mut wake = std::pin::pin!(self.0.wake.notified());
             wake.as_mut().enable();
             self.check()?;
-            tokio::select! {
-                biased;
-                out = &mut f => return Ok(out),
-                _ = wake => {}
+            if let Some(out) = (Guarded { f: f.as_mut(), wake }).await {
+                return Ok(out);
             }
         }
+    }
+}
+
+/// A future beside a wake-up: `None` when that came first. By hand, and of no type parameter but the
+/// answer: with `select!` the compiler can't see that a session's future is `Send`.
+struct Guarded<'a, 'f, T> {
+    f: Pin<&'a mut (dyn Future<Output = T> + Send + 'f)>,
+    wake: Pin<&'a mut Notified<'f>>,
+}
+
+impl<T> Future for Guarded<'_, '_, T> {
+    type Output = Option<T>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<T>> {
+        if let Poll::Ready(out) = self.f.as_mut().poll(cx) {
+            return Poll::Ready(Some(out));
+        }
+        self.wake.as_mut().poll(cx).map(|()| None)
     }
 }
 
@@ -325,13 +349,13 @@ mod tests {
     async fn a_kill_ends_a_wait_and_the_next_statement_runs() {
         let k = Killer::default();
         let k2 = k.clone();
-        let waiting = tokio::spawn(async move { k2.guard(std::future::pending::<()>()).await });
+        let waiting = tokio::spawn(async move { k2.guard(std::pin::pin!(std::future::pending::<()>())).await });
         tokio::task::yield_now().await;
         k.kill_query();
         assert_eq!(waiting.await.unwrap().unwrap_err().code, 1317);
         assert!(!k.connection_killed());
         k.begin();
-        assert_eq!(k.guard(async { 7 }).await.unwrap(), 7);
+        assert_eq!(k.guard(std::pin::pin!(async { 7 })).await.unwrap(), 7);
         k.kill_connection();
         k.until_connection_killed().await;
         assert_eq!(k.check().unwrap_err().code, 1317);

@@ -10,10 +10,12 @@
 pub mod change;
 mod expr;
 mod query;
+pub mod rules;
+mod window;
 
 use crate::catalog::{Relation, same_name};
 use crate::names::Name;
-use crate::plan::{Aggregate, Expr, ExprKind, Output, Query, Source, Subquery};
+use crate::plan::{Aggregate, Expr, ExprKind, Output, Query, Source, Subquery, Window};
 use crate::typing::{self, Typing};
 use mysql_parser::ast::{self, Ident};
 use mysql_types::{Env, Error, Type, Value};
@@ -48,6 +50,24 @@ pub struct Settings<'a> {
 /// The relations read so far. `None`: there is none of that name.
 pub type Relations = HashMap<Name, Option<Arc<Relation>>>;
 
+/// What names turned out to be, by where they stand in the text.
+#[derive(Default)]
+pub struct Resolved {
+    /// The table's alias and the column.
+    pub columns: HashMap<(u32, u32), (String, String)>,
+    pub stars: HashMap<(u32, u32), Vec<(String, String)>>,
+    /// The pairs USING and NATURAL compare, by the join's right side.
+    pub joins: HashMap<(u32, u32), Vec<((String, String), (String, String))>>,
+    /// Tables that are common table expressions.
+    pub ctes: BTreeSet<(u32, u32)>,
+}
+
+impl Resolved {
+    pub fn key(s: ast::Span) -> (u32, u32) {
+        (s.start, s.end)
+    }
+}
+
 pub struct Binder<'a> {
     settings: Settings<'a>,
     types: Typing<'a>,
@@ -64,6 +84,8 @@ pub struct Binder<'a> {
     views: u32,
     /// Things met so far that may differ at every evaluation (`RAND()`, `@a := 1`).
     varying: usize,
+    /// Kept for a view, which is stored with its names in full.
+    pub resolved: Option<Resolved>,
 }
 
 struct Cte {
@@ -92,6 +114,9 @@ struct Block {
     keys: Vec<Expr>,
     aggregates: Vec<Aggregate>,
     subqueries: Vec<Subquery>,
+    windows: Vec<Window>,
+    /// `WINDOW w AS (…)`
+    window_names: Vec<(Ident, ast::WindowSpec)>,
     /// The select list, for names in GROUP BY, HAVING and ORDER BY: alias, and what it stands for.
     aliases: Vec<(String, ast::Expr)>,
     /// Blocks further out that something in this one reads.
@@ -129,7 +154,7 @@ struct Column {
 
 impl<'a> Binder<'a> {
     pub fn new(settings: Settings<'a>, relations: &'a Relations, params: &'a [(Value, Type)]) -> Binder<'a> {
-        Binder { settings, types: Typing { env: settings.env }, relations, params, blocks: Vec::new(), ctes: Vec::new(), missing: Vec::new(), views: 0, varying: 0 }
+        Binder { settings, types: Typing { env: settings.env }, relations, params, blocks: Vec::new(), ctes: Vec::new(), missing: Vec::new(), views: 0, varying: 0, resolved: None }
     }
 
     fn block(&mut self) -> &mut Block {
@@ -174,6 +199,10 @@ impl<'a> Binder<'a> {
             let t = &self.blocks[at].tables[table];
             let c = &t.columns[column];
             let (slot, ty, nullable) = (t.first_slot + column, c.ty.clone(), c.nullable || t.optional);
+            // What `*` became stands nowhere in the text: it is in full already.
+            if let Some(r) = self.resolved.as_mut().filter(|_| name.name.span.end > 0) {
+                r.columns.insert(Resolved::key(name.name.span), (t.alias.clone(), c.name.clone()));
+            }
             let up = self.blocks.len() - 1 - at;
             for inner in &mut self.blocks[at + 1..] {
                 inner.reads.insert(at);

@@ -2,10 +2,11 @@
 
 use super::*;
 use crate::plan::{self, Compare, Order};
+use crate::userlocks::LockCall;
 use crate::{typing, walk};
 use mysql_parser::ast::{AggregateFunc, BinaryOp, Literal, UnaryOp};
 use mysql_types::func::Volatility;
-use mysql_types::{Collation, Decimal, Kind, Value};
+use mysql_types::{Charset, Collation, Decimal, Kind, Value};
 
 impl Binder<'_> {
     pub(super) fn exprs(&mut self, list: &[ast::Expr]) -> Bound<Vec<Expr>> {
@@ -14,6 +15,10 @@ impl Binder<'_> {
 
     /// A value: one column. A row is only good for comparisons.
     pub(super) fn expr(&mut self, e: &ast::Expr) -> Bound<Expr> {
+        walk::deeper(|| self.expr_here(e))
+    }
+
+    fn expr_here(&mut self, e: &ast::Expr) -> Bound<Expr> {
         use ast::ExprKind as A;
         if let Some(key) = self.group_key(e)? {
             return Ok(key);
@@ -85,11 +90,9 @@ impl Binder<'_> {
                     None => ExprKind::IsNull(a),
                 }), *not)
             }
-            // `a BETWEEN b AND c` is both comparisons, each by its own two types.
             A::Between { expr, low, high, not } => {
                 let (a, l, h) = (self.expr(expr)?, self.expr(low)?, self.expr(high)?);
-                let (l, h) = (self.types.compare(Compare::Ge, a.clone(), l)?, self.types.compare(Compare::Le, a, h)?);
-                negate(logic(ExprKind::And, vec![l, h]), *not)
+                negate(self.types.between(a, l, h)?, *not)
             }
             A::InList { expr, list, not } => {
                 let found = if let A::Row(_) = expr.kind {
@@ -198,7 +201,7 @@ impl Binder<'_> {
 
             A::Func { name, args } => self.function(name, args)?,
             A::Aggregate(a) => self.aggregate(a)?,
-            A::Window(_) => return Err(Error::unsupported("window functions").into()),
+            A::Window(w) => self.window_call(w)?,
         })
     }
 
@@ -242,7 +245,7 @@ impl Binder<'_> {
             Literal::Null => typing::constant(Value::Null, Type::new(Kind::Null)),
             Literal::Bool(b) => typing::constant(Value::bool(*b), typing::int_type(1)),
             Literal::Int(n) => match i64::try_from(*n) {
-                Ok(i) => typing::constant(Value::Int(i), typing::int_type(digits(*n))),
+                Ok(i) => typing::constant(Value::Int(i), typing::int_type(digits(*n) + 1)),
                 Err(_) => typing::constant(Value::UInt(*n), Type::int(Kind::BigInt, true)),
             },
             Literal::Decimal(s) => {
@@ -255,13 +258,25 @@ impl Binder<'_> {
                 let v = s.parse().map_err(|_| Error::new(1367, format!("Illegal double '{s}' value found during parsing")))?;
                 typing::constant(Value::Real(v), Type::double())
             }
+            Literal::String { value, charset: None } => {
+                // The statement is UTF-8, its strings are in the connection's character set. Bytes that
+                // are no text (a file in an INSERT) stay as they are.
+                let c = self.types.env.collation;
+                match (c.charset(), std::str::from_utf8(value)) {
+                    (Charset::Utf8mb4 | Charset::Binary, _) | (_, Err(_)) => text(value, c),
+                    (cs, Ok(s)) => text(&cs.encode(s), c),
+                }
+            }
             Literal::String { value, charset } => {
                 let c = of(charset, self.types.env.collation)?;
-                if !c.charset().is_valid(value) {
+                if c.charset().valid_len(value) < value.len() {
                     let hex: String = value.iter().take(6).map(|b| format!("{b:02X}")).collect();
                     return Err(Error::new(1300, format!("Invalid {} character string: '{hex}'", c.charset().name())).into());
                 }
                 text(value, c)
+            }
+            Literal::Hex { value, charset: None } | Literal::Bit { value, charset: None, .. } => {
+                typing::constant(Value::bytes(value.clone()), Type::bits_literal(value.len() as u32, matches!(l, Literal::Hex { .. })))
             }
             Literal::Hex { value, charset } | Literal::Bit { value, charset, .. } => text(value, of(charset, Collation::BINARY)?),
             Literal::Temporal { kind, value } => self.types.temporal(*kind, value)?,
@@ -324,6 +339,13 @@ impl Binder<'_> {
     fn function(&mut self, name: &ast::ObjectName, args: &[ast::Expr]) -> Bound<Expr> {
         let args = self.exprs(args)?;
         if name.schema.is_none() {
+            if let Some((call, n)) = LockCall::by_name(&name.name.name) {
+                if args.len() != n {
+                    return Err(Error::new(1582, format!("Incorrect parameter count in the call to native function '{}'", name.name.name)).into());
+                }
+                self.varying += 1;
+                return Ok(typing::of(ExprKind::UserLock(call, args), typing::int_type(1), true));
+            }
             if let Some(found) = self.types.builtin(&name.name.name, args)? {
                 if let ExprKind::Call { function, .. } = &found.kind {
                     self.varying += (function.0.volatility() == Volatility::Volatile) as usize;
@@ -336,8 +358,8 @@ impl Binder<'_> {
     }
 
     fn aggregate(&mut self, a: &ast::Aggregate) -> Bound<Expr> {
-        if a.over.is_some() {
-            return Err(Error::unsupported("window functions").into());
+        if let Some(over) = &a.over {
+            return self.aggregate_over(a, over);
         }
         // Under another aggregate, in WHERE, ON or GROUP BY there are no groups yet.
         if self.block().phase != Phase::Group {
@@ -358,12 +380,12 @@ impl Binder<'_> {
         if reads(|k| matches!(k, ExprKind::Outer(..))) && !reads(|k| matches!(k, ExprKind::Slot(_))) {
             return Err(Error::unsupported("an aggregate function of an outer query's columns alone").into());
         }
-        let ty = self.types.aggregate(a.func, &args)?;
-        let nullable = !matches!(a.func, AggregateFunc::Count | AggregateFunc::BitAnd | AggregateFunc::BitOr | AggregateFunc::BitXor);
+        let func = self.types.collect(a.func, &args, a.separator.as_deref())?;
+        let (ty, nullable) = (func.ty.clone(), func.nullable);
         let separator = a.separator.clone().unwrap_or_else(|| b",".to_vec());
         // Twice the same value changes nothing in these.
         let distinct = a.distinct && !matches!(a.func, AggregateFunc::Min | AggregateFunc::Max);
-        let made = plan::Aggregate { func: Some(a.func), distinct, args, order, separator, ty: ty.clone() };
+        let made = plan::Aggregate { func: Some(plan::Collect(std::sync::Arc::new(func))), distinct, args, order, separator, ty: ty.clone() };
         let b = self.block();
         let n = b.keys.len() + b.aggregate(made);
         Ok(typing::column(n, ty, nullable))

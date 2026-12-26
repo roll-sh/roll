@@ -142,26 +142,28 @@ impl Rows {
     pub fn decode_entry(&self, index: usize, key: &[u8], value: &Bytes, columns: &[usize], row: &mut [Value]) -> Result<()> {
         let e = &self.indexes[index];
         let (suffix, kept) = split(key, value)?;
-        let mut missing = columns.len();
+        let mut missing: Vec<usize> = columns.to_vec();
         let mut take = |at: usize, v: Option<Value>, row: &mut [Value]| {
-            if let (Some(v), true) = (v, columns.contains(&at)) {
+            if let (Some(v), Some(n)) = (v, missing.iter().position(|c| *c == at)) {
                 row[at] = v;
-                missing = missing.saturating_sub(1);
+                missing.swap_remove(n);
             }
+            !missing.is_empty()
         };
+        let mut more = true;
         let mut b = &key[e.span.start.len()..];
         for (at, p) in &e.parts {
-            take(*at, codec::decode_key(&mut b, p)?, row);
+            more = take(*at, codec::decode_key(&mut b, p)?, row);
         }
         if !e.kept.is_empty() {
             let mut values = Vec::with_capacity(e.kept.len());
             let all: Vec<usize> = (0..e.kept.len()).collect();
             codec::decode(&value.slice_ref(kept), &e.kept_types, &all, &mut values)?;
             for (p, v) in e.kept.iter().zip(values) {
-                take(e.parts[*p].0, v, row);
+                more = take(e.parts[*p].0, v, row);
             }
         }
-        if missing > 0 && self.table.clustered().kind != IndexKind::Hidden {
+        if more && self.table.clustered().kind != IndexKind::Hidden {
             let mut b = suffix;
             for (at, p) in &self.indexes[0].parts {
                 take(*at, codec::decode_key(&mut b, p)?, row);

@@ -6176,8 +6176,12 @@ dependencies = [
  "mysql-parser",
  "mysql-types",
  "mysql_async",
+ "pg-storage",
  "serde",
  "serde_json",
+ "stacker",
+ "tempfile",
+ "tenant-log",
  "tokio",
 ]
 
