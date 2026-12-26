@@ -535,6 +535,7 @@ impl Ddl<'_, '_> {
             clustered: false,
             replident: false,
             not_ready: false,
+            dead: false,
             check_xmin: 0,
         };
         if let Some(a) = &made_am {
@@ -6039,7 +6040,7 @@ impl Ddl<'_, '_> {
         self.next_phase(&relock)?;
         self.ctx.txn.borrow_mut().wait_for_lockers(table, LockMode::AccessExclusive)?;
         let (_, ix) = self.phase_objects(table, oid)?;
-        self.cat.put_index(Index { not_ready: true, ..ix });
+        self.cat.put_index(Index { not_ready: true, dead: true, ..ix });
         self.next_phase(&relock)?;
         self.ctx.txn.borrow_mut().wait_for_lockers(table, LockMode::AccessExclusive)?;
         self.phase_objects(table, oid).map(|(_, ix)| Arc::new(ix))

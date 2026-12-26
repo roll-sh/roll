@@ -4,6 +4,8 @@
 # - one that uses it only then makes it wait again, with the index no longer maintained;
 # - a writer of that time is served, and a reader finds its rows without the index;
 # - a statement canceled while it waits leaves the index INVALID: maintained or not, by the phase;
+# - one canceled in the last wait isn't live any more: REINDEX TABLE and LIKE pass it by, REINDEX INDEX
+#   brings it back; REPLICA IDENTITY doesn't make it maintained;
 # - what can't be dropped is refused before anything waits.
 
 setup
@@ -16,6 +18,7 @@ setup
 teardown
 {
   DROP TABLE dc_t;
+  DROP TABLE IF EXISTS dc_l;
 }
 
 session s1
@@ -32,12 +35,18 @@ step s2commit   { COMMIT; }
 session s3
 step s3begin    { BEGIN; INSERT INTO dc_t VALUES (200, 200); }
 step s3commit   { COMMIT; }
+step s3cancel   { SELECT count(pg_cancel_backend(pid)) FROM pg_stat_activity WHERE query LIKE 'DROP INDEX CONCURRENTLY dc_v%' AND state = 'active'; }
 
 session s4
-step s4check    { SELECT c.relname, i.indisvalid, i.indisready FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indrelid = 'dc_t'::regclass ORDER BY 1; }
+step s4check    { SELECT c.relname, i.indisvalid, i.indisready, i.indislive FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indrelid = 'dc_t'::regclass ORDER BY 1; }
 step s4find     { SET enable_seqscan = off; SELECT id FROM dc_t WHERE v IN (5, 200, 1005) ORDER BY id; }
+step s4table    { REINDEX TABLE dc_t; }
+step s4like     { CREATE TABLE dc_l (LIKE dc_t INCLUDING ALL); SELECT count(*) FROM pg_index WHERE indrelid = 'dc_l'::regclass; }
+step s4ident    { ALTER TABLE dc_t REPLICA IDENTITY USING INDEX dc_t_pkey; ALTER TABLE dc_t REPLICA IDENTITY DEFAULT; }
+step s4index    { REINDEX INDEX dc_v; }
 
 permutation s2begin s1drop s4check s4find s2write s2commit s4check s4find
 permutation s2begin s1drop s3begin s2commit s4check s4find s3commit s4check s4find
 permutation s2begin s1timeout s1drop s4check s2commit s4check
+permutation s2begin s1drop s3begin s2commit s4check s3cancel s3commit s4table s4like s4ident s4check s4index s4check s4find
 permutation s2begin s1pkey s2commit s4check

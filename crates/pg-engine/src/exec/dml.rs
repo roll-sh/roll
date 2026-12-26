@@ -1069,7 +1069,11 @@ fn find_conflict(
                 continue;
             }
             if let Some(e) = entering {
-                // Free, but others are queued for it: wait in line.
+                // Free, but others are queued for it: wait in line. (A check that doesn't wait can't
+                // enter the key either. A speculative insertion would only ask again at once.)
+                if dirty == Dirty::Partial && e.token.is_none() {
+                    return Ok(Some(Vec::new()));
+                }
                 taken = ctx.txn.borrow_mut().lock_unique_key_as(
                     lock_key,
                     e.token,

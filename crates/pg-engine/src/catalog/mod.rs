@@ -458,6 +458,11 @@ pub struct Index {
     /// (`bound_indexes`).
     #[serde(default, skip_serializing_if = "compact::falsy")]
     pub not_ready: bool,
+    /// pg_index.indislive false: DROP INDEX CONCURRENTLY and REINDEX CONCURRENTLY give the index
+    /// up, and only its drop is left (index_concurrently_set_dead). What goes over a table's
+    /// indexes passes it by (RelationGetIndexList); REINDEX INDEX brings it back.
+    #[serde(default, skip_serializing_if = "compact::falsy")]
+    pub dead: bool,
     /// pg_index.indcheckxmin, with the xmin of the index's pg_index row (0: not set). CREATE
     /// INDEX sets it when its build found a broken HOT chain (`Heap::broken_hot_chain`),
     /// REINDEX clears it when its build finds none; a snapshot whose xmin isn't past it

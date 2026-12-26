@@ -1633,7 +1633,7 @@ impl Ddl<'_, '_> {
         comments: bool,
     ) -> Result<Table> {
         use crate::catalog::{Constraint, ConstraintKind, Index};
-        for six in self.table_index_list(src) {
+        for six in self.table_index_list(src).into_iter().filter(|x| !x.dead) {
             if six.primary && t.pkey.is_some() {
                 return Err(Error::new(
                     code::INVALID_TABLE_DEFINITION,
