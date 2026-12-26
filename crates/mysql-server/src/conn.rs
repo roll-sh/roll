@@ -309,7 +309,7 @@ impl<E: Engine> Conn<E> {
 
     /// Wait for the next command; the session goes to sleep if it takes long.
     async fn idle(&mut self) -> Next {
-        let until = Instant::now() + self.settings.wait_timeout;
+        let until = Instant::now() + self.settings.wait_timeout.min(self.node.cfg.max_wait);
         let input = self.wire.input.get_mut();
         input.restart();
         // For a frame that is refused before a packet is out of it.

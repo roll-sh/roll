@@ -99,7 +99,6 @@ In capitals: rows that are wrong.
 | 1 | 1 | 1 | 1235 42000 This version of MySQL doesn'…'SHOW INDEX ... WHERE' | apps/pma: `SHOW INDEXES FROM `pma`.`t` WHERE (Non_unique = 0)` |
 | 1 | 1 | 1 | 1235 42000 This version of MySQL doesn'…'sql_notes = 0' | apps/tools: `/*!40111 SET @OLD_SQL_NOTES=@@SQL_NOTES, SQL_NOTES=0 */` |
 | 1 | 1 | 1 | answer: ORDER OF ROWS | apps/nodeorms: `SHOW INDEX FROM `Books`` |
-| 1 | 1 | 1 | answer: extra warning 1292 | apps/rails: `SET NAMES utf8mb4, @@SESSION.sql_mode = CONCAT(CONCAT(@@sql_mode, ',STRICT_ALL_TABLES'), ',NO_AUTO_VALUE_ON_ZE` |
 | 1 | 1 | 1 | column definitions: charset, extra binary | apps/laravel: `select kind, count(*) as n, avg(price) as a from `products` where `products`.`deleted_at` is null group by `ki` |
 | 1 | 1 | 1 | column definitions: charset, extra binary, length of var_string | apps/laravel: `(select * from `users`) union (select * from `users` where `id` = 1)` |
 | 1 | 1 | 1 | column definitions: charset, extra blob, length of blob, … | apps/pma: `SELECT `ROUTINE_SCHEMA` AS `Db`, `SPECIFIC_NAME` AS `Name`, `ROUTINE_TYPE` AS `Type`, `DEFINER` AS `Definer`, ` |
@@ -199,7 +198,7 @@ In capitals: rows that are wrong.
 
 ## Scripts
 
-Applications: 2550 of 2870 answers right (611 of them with other column definitions). Areas: 1582 of 1747 answers right (313 of them with other column definitions).
+Applications: 2551 of 2870 answers right (611 of them with other column definitions). Areas: 1582 of 1747 answers right (313 of them with other column definitions).
 
 ### The programs themselves, on roll mysql
 
@@ -239,7 +238,7 @@ MySQL Connector/J       runs through, with and without server prepared statement
 | apps/nodeorms | 69 | 76 | 20 |
 | apps/pma | 212 | 283 | 66 |
 | apps/prisma | 178 | 188 | 19 |
-| apps/rails | 114 | 124 | 33 |
+| apps/rails | 115 | 124 | 33 |
 | apps/sqlalchemy | 103 | 112 | 20 |
 | apps/tools | 323 | 351 | 36 |
 | apps/typeorm | 86 | 90 | 32 |

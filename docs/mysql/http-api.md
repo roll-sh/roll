@@ -224,8 +224,8 @@ and then follow it. Until then they aren't in the list, and `KILL` with such an 
 
 What limits a connection:
 
-- `wait_timeout` and `interactive_timeout` are at most a day (8 hours unless set). A client that
-  vanished without closing its connection is noticed within about two minutes, and its locks and its
+- A connection that sends nothing for `wait_timeout` closes: 8 hours unless set, and a day at most,
+  however much more it is set to. A client that vanished without closing its connection is noticed within about two minutes, and its locks and its
   transaction go with it.
 - The connections of a database share 256 MB for what they keep between and during statements: the
   statement's own text, user variables, prepared statements, parameters sent ahead, names of locks.

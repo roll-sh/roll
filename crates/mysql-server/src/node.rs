@@ -30,6 +30,9 @@ pub struct Config {
     pub sleep_after: Duration,
     /// A database unloads this long after its last session went to sleep.
     pub unload_after: Duration,
+    /// The longest a connection may stay without a command, whatever its `wait_timeout` says (Rails
+    /// asks for 25 days): one that holds a lock keeps its database loaded.
+    pub max_wait: Duration,
     /// For everything up to the password.
     pub handshake_timeout: Duration,
     /// Clients logging in at once; when one more comes, the oldest is turned away.
@@ -66,6 +69,7 @@ impl Default for Config {
             require_tls: false,
             sleep_after: Duration::from_secs(10),
             unload_after: Duration::from_secs(5),
+            max_wait: Duration::from_secs(86_400),
             handshake_timeout: Duration::from_secs(10),
             max_handshakes: 1024,
             max_handshakes_each: 64,

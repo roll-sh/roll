@@ -484,7 +484,6 @@ apps/rails 74aa3d92 columns
 apps/rails 8313513a columns
 apps/rails 909f9532 columns
 apps/rails 99d6820d answer
-apps/rails a2041f83 answer
 apps/rails a93f3a2a columns
 apps/rails a9f13797 columns
 apps/rails aaab8f4e columns

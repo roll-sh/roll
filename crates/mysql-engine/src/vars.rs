@@ -105,8 +105,7 @@ static VARS: &[Var] = &[
     var("innodb_lock_wait_timeout", "50", Int(1, 1073741824), Both),
     var("innodb_strict_mode", "ON", Bool, Both),
     var("innodb_version", "8.4.13", Fixed, ReadOnly),
-    // A day at most, where MySQL takes a year: a connection that holds a lock keeps the database loaded.
-    var("interactive_timeout", "28800", Int(1, 86400), Both),
+    var("interactive_timeout", "28800", Int(1, 31536000), Both),
     var("join_buffer_size", "262144", Int(128, BIG), Both),
     var("last_insert_id", "0", Fixed, ReadOnly),
     // roll's own, not MySQL's GPL. Connector/J asks for it before anything else.
@@ -181,7 +180,7 @@ static VARS: &[Var] = &[
     var("version_comment", "roll mysql", Fixed, ReadOnly),
     var("version_compile_machine", "x86_64", Fixed, ReadOnly),
     var("version_compile_os", "Linux", Fixed, ReadOnly),
-    var("wait_timeout", "28800", Int(1, 86400), Both),
+    var("wait_timeout", "28800", Int(1, 31536000), Both),
     var("warning_count", "0", Fixed, ReadOnly),
 ];
 
