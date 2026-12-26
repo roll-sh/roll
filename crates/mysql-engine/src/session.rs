@@ -293,7 +293,7 @@ impl Session {
 
     /// `COM_RESET_CONNECTION`: as if just connected, without another login.
     pub async fn reset(&mut self) -> Result<()> {
-        self.roll_back();
+        self.roll_back().await;
         let (login, engine) = (self.login.clone(), self.engine.clone());
         // The current database is the one thing that stays.
         let database = self.database.clone();
@@ -375,7 +375,7 @@ impl Session {
 
     /// The connection closed: roll back, let locks and temporary tables go.
     pub async fn end(mut self) {
-        self.roll_back();
+        self.roll_back().await;
     }
 
     // -- a command's beginning
@@ -479,10 +479,14 @@ impl Session {
     }
 
     /// Of a nested session it's nothing: the statement around it fails too, and ends what there is.
-    pub(crate) fn roll_back(&mut self) {
-        if self.programs.nested.is_none() {
-            // The last one to let go of it rolls it back.
-            drop(self.end_transaction());
+    /// Answered when what the transaction saw is stored: an error may be about a row that isn't yet.
+    pub(crate) async fn roll_back(&mut self) {
+        if self.programs.nested.is_none()
+            && let Some(tx) = self.end_transaction().tx
+            // Else the last one to let go of it rolls it back.
+            && let Some(tx) = Arc::into_inner(tx)
+        {
+            tx.rollback().await;
         }
     }
 

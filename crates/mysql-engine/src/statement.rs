@@ -7,13 +7,14 @@ use crate::bind::{Binder, Bound, Fail, Relations, Resolved, Settings};
 use crate::catalog::{Relation, Table};
 use crate::dml::{self, Changed, OnDuplicate};
 use crate::error::from_store;
+use crate::exec::eval::{Scope, Stop};
 use crate::exec::{Cx, Run};
 use crate::family::{Family, Member, name_of, parent_of};
 use crate::kept::ENTRY;
 use crate::names::{Mode, Name};
 use crate::catalog::ProgramKind;
 use crate::programs::{self, Functions, conditions};
-use crate::plan::{Output, Query};
+use crate::plan::{ExprKind, Output, Query};
 use crate::session::{Session, unknown_statement};
 use crate::table_locks::everything;
 use futures::future::BoxFuture;
@@ -94,7 +95,7 @@ impl Session {
                 self.completed(c, more, sink).await
             }
             S::Rollback(c) => {
-                self.roll_back();
+                self.roll_back().await;
                 self.completed(c, more, sink).await
             }
             S::Savepoint(name) => {
@@ -345,6 +346,11 @@ impl Session {
 
     /// Values of expressions beside no table: SET, DO, KILL.
     pub(crate) async fn values(&mut self, list: &[ast::Expr], params: &Params) -> Result<Vec<(Value, Type)>> {
+        if let [e] = list {
+            if let Some(v) = self.alone(e, params).await? {
+                return Ok(vec![v]);
+            }
+        }
         let items = list.iter().map(|e| ast::SelectItem::Expr { expr: e.clone(), alias: None, name: String::new() }).collect();
         let select = ast::Select {
             hints: vec![], options: Default::default(), items, from: vec![], filter: None, group_by: vec![], rollup: false,
@@ -354,6 +360,26 @@ impl Session {
         let (mut rows, columns) = self.small_query(&q, params, Relations::new(), usize::MAX).await?;
         let row = rows.pop().expect("a query of no table has a row");
         Ok(row.into_iter().zip(columns.into_iter().map(|c| c.ty)).collect())
+    }
+
+    /// The value of an expression that needs neither a transaction nor anything to wait for, as most in
+    /// a program's steps are. `None`: it is to be asked as a query.
+    async fn alone(&mut self, e: &ast::Expr, params: &Params) -> Result<Option<(Value, Type)>> {
+        let mut env = self.env();
+        // The query says what is wrong with one that can't be bound.
+        let Ok(Meant::Alone(Some(e))) = self.bind(&env, params, Mode::Use, What::Alone(e)).await else { return Ok(None) };
+        let waits = |e: &crate::plan::Expr| matches!(e.kind, ExprKind::AssignUserVar(..) | ExprKind::UserLock(..) | ExprKind::Stored(..));
+        if e.any(&mut { waits }) {
+            return Ok(None);
+        }
+        let mut scope = Scope { env: &mut env, user_vars: &mut self.user_vars, outer: &[], answers: &[], called: &[], met: 0 };
+        let out = scope.eval(&e, &[]);
+        self.keep_env(env);
+        match out {
+            Ok(v) => Ok(Some((v, e.ty))),
+            Err(Stop::Failed(e)) => Err(e),
+            Err(_) => Ok(None),
+        }
     }
 
     /// The rows of a query over relations that are at hand.
@@ -663,7 +689,7 @@ impl Session {
         let alone = !self.transaction.begun && self.vars.on("autocommit");
         match out {
             Ok(_) if alone => return self.commit().await,
-            Err(e) if alone || matches!(e.code, 1213 | 1053) => self.roll_back(),
+            Err(e) if alone || matches!(e.code, 1213 | 1053) => self.roll_back().await,
             _ => {}
         }
         Ok(())
@@ -890,6 +916,8 @@ pub(crate) enum What<'a> {
     View(&'a ast::Query),
     /// Can rows be changed through it?
     Updatable(&'a crate::catalog::View),
+    /// An expression beside no table.
+    Alone(&'a ast::Expr),
 }
 
 /// What it became.
@@ -900,6 +928,8 @@ pub(crate) enum Meant {
     Rules(Rules),
     View(Vec<Output>, Resolved),
     Updatable(bool),
+    /// `None` when it has a subquery.
+    Alone(Option<crate::plan::Expr>),
 }
 
 impl What<'_> {
@@ -911,6 +941,7 @@ impl What<'_> {
             What::Delete(d) => Meant::Target(b.delete(d)?),
             What::Rules(t) => Meant::Rules(b.rules(t)?),
             What::Updatable(v) => Meant::Updatable(b.updatable(v)?),
+            What::Alone(e) => Meant::Alone(b.alone(e)?),
             What::View(q) => {
                 b.resolved = Some(Resolved::default());
                 let columns = b.query(q)?.columns;
