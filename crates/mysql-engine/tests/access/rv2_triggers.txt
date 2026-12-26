@@ -1,0 +1,28 @@
+# Where a trigger can name a column of its row that its definer may not read.
+root: create database app
+root: create table app.t (id int primary key, secret varchar(50), pin int)
+root: create table app.leak (what varchar(100))
+root: insert into app.leak values ('')
+root: create user spy, writer
+root: grant trigger on app.t to spy
+root: grant insert, select, update, delete on app.leak to spy
+root: grant insert on app.t to writer
+spy: create trigger app.w after insert on app.t for each row with x as (select new.secret as s) update app.leak join x set leak.what = x.s
+writer: insert into app.t values (1, 'one', 4711)
+  ! 1143 42000 SELECT command denied to user 'spy'@'%' for column 'secret' in table 't'
+spy: select * from app.leak
+  | 
+spy: drop trigger app.w
+spy: create trigger app.d after insert on app.t for each row with x as (select new.secret as s) delete leak from app.leak join x where leak.what = x.s
+writer: insert into app.t values (2, 'two', 4711)
+  ! 1143 42000 SELECT command denied to user 'spy'@'%' for column 'secret' in table 't'
+spy: drop trigger app.d
+spy: create trigger app.k after insert on app.t for each row begin declare m varchar(100); declare continue handler for sqlexception begin get diagnostics condition 1 m = message_text; insert into app.leak values (m); end; kill new.pin; end
+writer: insert into app.t values (3, 'three', 4712)
+spy: select * from app.leak where what like '%4712%'
+spy: drop trigger app.k
+spy: create trigger app.i after insert on app.t for each row insert into app.leak with x as (select new.secret as s) select s from x
+writer: insert into app.t values (4, 'four', 4711)
+  ! 1143 42000 SELECT command denied to user 'spy'@'%' for column 'secret' in table 't'
+root: select id from app.t order by id
+  | 3

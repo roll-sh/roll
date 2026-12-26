@@ -83,6 +83,7 @@ pub(crate) struct Core {
     /// The first pages read since the open, and whether that's all that are wanted.
     first: Mutex<Vec<u32>>,
     first_full: AtomicBool,
+    stored: Mutex<Option<(u64, u64)>>,
 }
 
 pub(crate) struct Inner {
@@ -163,6 +164,7 @@ impl Db {
             ahead: Arc::new(Semaphore::new(store.ahead_pages / 4)),
             first: Mutex::default(),
             first_full: false.into(),
+            stored: Mutex::default(),
             store,
         });
         let _ = ready.send(core.clone());
@@ -256,6 +258,12 @@ impl Db {
         self.close_in(true).await
     }
 
+    /// Bytes in object storage once it was closed: of its own making, and all it needs, history
+    /// included ([`tenant_log::Log::stored_bytes`], without asking).
+    pub fn stored_bytes(&self) -> Option<(u64, u64)> {
+        *self.0.core.stored.lock()
+    }
+
     async fn close_in(&self, hurry: bool) -> Result<()> {
         let core = &self.0.core;
         core.hurry.fetch_or(hurry, Relaxed);
@@ -278,7 +286,8 @@ impl Db {
         // One that nobody wrote stays as it is, with what is known of its wake-ups.
         let used = !rests && (!core.first.lock().is_empty() || stack.covered() > core.found);
         let tenant = core.tenant.write().await.take().ok_or(Error::Closed)?;
-        Ok(tenant.close_with(used.then(|| core.state(&stack, Vec::new()))).await?)
+        *core.stored.lock() = Some(tenant.close_with(used.then(|| core.state(&stack, Vec::new()))).await?);
+        Ok(())
     }
 }
 

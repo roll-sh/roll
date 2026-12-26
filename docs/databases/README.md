@@ -34,6 +34,35 @@ Each has a test that measures it: "The budget" below.
 | First point read of a sleeping database | at most 3 sequential round trips, under 25 ms of our own time | the same files |
 | Commits by 100 busy databases in one second (after the first two of a wake) | at most the uploads one busy database makes | `tenant-log/tests/cost.rs` |
 
+**Measured for roll sqlite** (2026-12-26, a 4 vCPU cloud machine under gVisor, object storage in a
+local directory). `ROLL_IDLE_DATABASES=10000 ROLL_IDLE_SECONDS=60` with `sqlite-control/tests/idle.rs`
+counts every byte the process allocated, and every request to object storage:
+
+| Databases made, used once and asleep | Bytes still held | Requests to object storage in 60 s |
+| ---: | ---: | ---: |
+| 1,000 | 2,333 to 3,608 (three runs) | none in 5 s |
+| 10,000 | 19,156 | none |
+
+What is left doesn't belong to a database: the rooms of the log's map of open databases and of the
+catalog's prepared statements, which depend on how many were open at once. `ROLL_IDLE_WHO=1` lists who
+allocated what is held.
+
+A whole rolld (the `fleet` build, roll sqlite and roll mysql on) that had 10,000 roll sqlite databases,
+beside one started at the same time that never had any, from 100 s after the last one was used:
+
+| | never had one | had 10,000 |
+| --- | ---: | ---: |
+| Resident memory, at the start | 611 MB | 604 MB |
+| Resident memory, asleep | 606 MB | 614 MB |
+| Processor time in 60 s | 1.3 s | 1.5 s |
+| Child processes | 0 | 0 |
+
+The same with 200 databases: 12 MB more, and 0.9 s against 1.2 s. So both differences are the two
+processes' own, not the databases'. (The processor time is the rest of rolld's: a node of only roll
+sqlite takes 10 ms in 60 s, and after 3,000 databases none from the tenth second on.) The first answer of
+one that slept took 205 ms (the median of 20, worst 1.7 s), a process for its SQLite included; what
+object storage adds is in [sqlite-pages.md](sqlite-pages.md).
+
 ## The layers
 
 ```text
@@ -94,7 +123,7 @@ dblog/t/<tenant>/b/<child>              a branch was made from it
   segments are needed by open tenants only, whatever the retention.
 - **Garbage collection** reads notes: who stops needing an object says so in the log first. A pass
   looks at tenants that changed or are open, never at those that sleep.
-  It stops rather than guess: [garbage.md](garbage.md) is for whoever hears of that.
+  What it can't be sure of it leaves alone: [garbage.md](garbage.md) is for whoever hears of that.
 - **Branch and restore** copy a manifest at a position: no data is copied. History is kept for the
   tenant's retention.
 
@@ -262,8 +291,10 @@ levels (`level 0` a run a flush, then one run a level, ten times as large each).
 - **What one database can take from the others of its node** is bounded: 16 GiB of 64 for its large
   transactions on disk, 64 MiB for its locks, keys included, and 64 MiB of commits that aren't in
   tables yet, after which its own commits wait. When the node has 512 MiB of those, only databases
-  with more than their share wait, so one whose uploads hang holds up nobody else. (An upload that
-  hangs ends with the storage client's timeout, and is tried again.)
+  with more than their share wait, so one whose uploads hang holds up only itself. A merge that takes
+  longer than half a minute gives its turn to the next, up to four for each turn: if that many
+  databases' uploads hang at once, the others' tables aren't merged until the storage client gives up
+  (30 seconds for the log and manifests, three minutes for tables), and reads get slower, but nobody waits.
 - A transaction nobody uses for ten minutes is rolled back (`StoreOptions::tx_idle`): it would keep the
   database awake, and old versions of its rows.
 

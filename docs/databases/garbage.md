@@ -1,41 +1,52 @@
-# When garbage collection stops
+# When garbage isn't collected
 
 roll sqlite and roll mysql delete what nobody needs any more once a day at most
 (`tenant-log/src/gc.rs`). A pass that finds two lists that have to agree and don't (the crate's
-documentation, "What has to agree") **stops and deletes nothing**, and so does every pass after it.
+documentation, "What has to agree") **leaves alone what that may concern**, and so does every pass
+after it: a tenant's objects and those of whatever it was branched from, or a node's log. Everything
+else is collected as usual.
 
 ## How you hear of it
 
-- An error in the log of the node that did it, every hour: `garbage collection of roll sqlite and
-  roll mysql stopped until someone has looked`, with `why`. Set an alarm on that line.
-- `Catalog::garbage_stopped_ms` says since when, on any node. It is over with the first pass that ends well.
+- An error in the log of the node that did it, once for each and pass: `garbage of roll sqlite or
+  roll mysql stays until someone has looked`, with `why`. Set an alarm on that line.
+- `Catalog::garbage_stopped_ms` says since when, on any node. It's over with the first pass that
+  leaves nothing alone. A pass that fails because storage does counts too, so let an alarm on this one
+  wait for a day.
 
 ## What it means meanwhile
 
-Databases go on as usual: nothing that serves them reads what a pass writes. But nothing is deleted:
-
-- Storage grows by all that is written and dropped, the log's segments first. A node that commits
-  without a break adds 1.7 million a day.
-- Databases purged from the trash stay in the bucket, so their ids stay taken, and history past its time stays.
-- A pass takes longer every day, since it starts over. Its memory doesn't grow with it.
-
-There is no hurry of hours, but don't leave it for weeks.
+Databases go on as usual: nothing that serves them reads what a pass writes. But of what is left alone
+nothing is deleted, so storage grows: a log by 1.7 million segments a day at most, if that node
+writes without a break, and a tenant by what it writes and drops. A database purged from the trash
+stays in the bucket if it's among them. There is no hurry of hours, but don't leave it for weeks.
 
 ## What to do
 
 **Don't delete anything by hand, and don't delete the book** (`dblog/gc/book.zst`): the next pass then
 finds again what the last ones knew, but notes in segments that are gone are lost.
 
-1. Read `why`. It names the object or the database.
+**Don't put an old `manifest.json` back over one that is readable.** It is the database: every commit since
+that version would be undone, and what those let go of may be gone. A database goes back to a moment
+only through its own restore.
+
+If something must be removed by hand all the same (a log that is held for good, say), be sure first that
+no manifest names it: read `dblog/t/<product>/<database>/manifest.json` of **every** database, those in
+the trash and deleted ones included, and look for the log's name in `run.log` and in `pieces`. Do it
+while no node runs that wrote to the log, and look again after: a manifest may name it a moment
+later. A log that some manifest names is part of that database.
+
+1. Read `why`. It begins with the tenant or the log.
 2. Find out how that came about before you change anything. Something deleted from the bucket by hand, a
    lifecycle rule on it, a copy of the bucket that isn't whole, or a bug in `tenant-log`.
 3. Put it right:
 
 | `why` | Then |
 | --- | --- |
-| `the index of segment … is gone`, `… index … is gone` | Restore `dblog/idx/<log>/<number>.zst` from the bucket's versions, if it has them. Else every database that was open on that node since has to be opened and closed once: then none names that log, but the segments without an index stay, and the pass stops until they are gone. That is for someone who knows the crate. |
-| `… needs segment …, which is gone`, `… needs …, which is gone` | That database has lost data. Restore the object from the bucket's versions. If there are none, restore the database to a moment before (it may work, history has its own objects), and purge the damaged one. |
-| `… was branched from …, which doesn't know that` | Put an empty object at `dblog/t/<parent>/b/<branch>`. If the parent's manifest is gone too, the branch may have lost what they shared: open it and read it whole. |
-| `… has frames in segments, but names no log`, `… which nothing else says`, `… which its owner doesn't know` | A bug. Keep the manifest (`dblog/t/<database>/manifest.json`) and the book, and tell whoever works on `tenant-log`. |
+| `the index of its segment … is gone`, `… index … is gone` | Restore `dblog/idx/<log>/<number>.zst` from the bucket's versions. If it has none, that log stays as it is for good: it costs its storage and nothing else. |
+| `it needs segment …, which is gone`, `it needs …, which is gone` (or `unreadable`) | That database has lost data. Restore the object from the bucket's versions. If there are none, restore the database to a moment before (it may work, history has its own objects), and purge the damaged one. |
+| `its manifest is unreadable` | The one case for an older version of `dblog/t/<database>/manifest.json`: the last that is readable. Commits after it are lost, so compare its time with the database's last use, and tell its owner. |
+| `it was branched from …, which doesn't know that` | Put an empty object at `dblog/t/<parent>/b/<branch>`. If the parent's manifest is gone too, the branch may have lost what they shared: open it and read it whole. |
+| `it has frames in segments, but names no log`, `… which nothing else says`, `… which its owner doesn't know` | A bug. Keep the manifest (`dblog/t/<database>/manifest.json`) and the book, and tell whoever works on `tenant-log`. |
 
-4. The next pass, within an hour, says whether all is well.
+4. The next pass says whether all is well.
