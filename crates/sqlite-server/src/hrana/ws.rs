@@ -30,7 +30,7 @@ use std::task::{Context, Poll, ready};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_tungstenite::WebSocketStream;
@@ -255,6 +255,10 @@ pub async fn upgrade(State(s): S, mut request: axum::extract::Request) -> HttpRe
     let (Some(accept), Some(upgrade)) = (key.and_then(|k| HeaderValue::from_str(&k).ok()), request.extensions_mut().remove::<OnUpgrade>()) else {
         return Refused::invalid("that isn't a WebSocket's opening handshake (version 13)").into_response();
     };
+    let stopping = s.stopping.subscribe();
+    if *stopping.borrow() {
+        return Refused::new(StatusCode::SERVICE_UNAVAILABLE, "busy", "this server is stopping: connect again").into_response();
+    }
     let mut stranger = s.strangers.come();
     let encoding = if protocol == Some("hrana3-protobuf") { Encoding::Protobuf } else { Encoding::Json };
     tokio::spawn(async move {
@@ -273,7 +277,7 @@ pub async fn upgrade(State(s): S, mut request: axum::extract::Request) -> HttpRe
         let (to, from) = socket.split();
         let (answers, told) = mpsc::channel(QUEUE);
         let writing = tokio::spawn(write(to, told, s.cfg.read_time));
-        let mut client = Client { s, from, reading, who, encoding, answers };
+        let mut client = Client { s, from, reading, who, encoding, answers, stopping };
         let mut running = JoinSet::new();
         let end = match client.listen(until, stranger, &mut running).await {
             End::Ours(end) => {
@@ -288,8 +292,10 @@ pub async fn upgrade(State(s): S, mut request: axum::extract::Request) -> HttpRe
             }
         };
         let _ = client.answers.send((end, None)).await;
-        drop(client);
+        let Client { stopping, answers, .. } = client;
+        drop(answers);
         let _ = writing.await;
+        drop(stopping);
     });
     let mut r = StatusCode::SWITCHING_PROTOCOLS.into_response();
     r.headers_mut().extend([(header::CONNECTION, HeaderValue::from_static("upgrade")), (header::UPGRADE, HeaderValue::from_static("websocket")), (header::SEC_WEBSOCKET_ACCEPT, accept)]);
@@ -338,6 +344,16 @@ struct Client {
     who: Arc<Who>,
     encoding: Encoding,
     answers: mpsc::Sender<Told>,
+    /// Becomes true when the server stops, which waits until this is gone.
+    stopping: watch::Receiver<bool>,
+}
+
+/// Returns when the server stops.
+async fn stopped(stopping: &mut watch::Receiver<bool>) {
+    // (One whose server is gone has nobody to stop for.)
+    if stopping.wait_for(|s| *s).await.is_err() {
+        std::future::pending().await
+    }
 }
 
 /// How a socket ends.
@@ -428,6 +444,7 @@ impl Client {
 
     /// Read the socket and hand its requests to their streams, which are `running`; how to end it.
     async fn listen(&mut self, until: Instant, mut stranger: Stranger, running: &mut JoinSet<Option<Frame>>) -> End {
+        let mut stopping = self.stopping.clone();
         let hello = async {
             let b = self.message(None).await?.map(|(b, _)| b).unwrap_or_default();
             let m = match self.encoding {
@@ -441,6 +458,7 @@ impl Client {
         };
         let said = tokio::select! {
             said = tokio::time::timeout_at(until, hello) => said,
+            () = stopped(&mut stopping) => return end(1001, "this server is stopping: connect again"),
             _ = &mut stranger.place => return end(1013, "too many connections at once: try again in a moment"),
         };
         let place = match said {
@@ -463,8 +481,10 @@ impl Client {
             // SQL that's stored isn't kept for a socket that nobody uses.
             let quiet = (!stored.is_empty()).then(|| Instant::now() + self.s.cfg.store_idle);
             let answers = self.answers.clone();
+            let mut stopping = self.stopping.clone();
             let next = tokio::select! {
                 next = self.message(quiet) => next?,
+                () = stopped(&mut stopping) => return Err(end(1001, "this server is stopping: connect again")),
                 // (Nothing is written any more.)
                 _ = answers.closed() => return Err(End::Gone),
                 why = ended(running) => return Err(End::Ours(why)),
@@ -658,8 +678,11 @@ async fn run(s: Arc<Server>, socket: Arc<Who>, mut todo: mpsc::Receiver<Todo>, a
                 loop {
                     let Todo { id, task, held, _queued } = next;
                     closed = matches!(task, Task::Request(Request::Close));
-                    if !matches!(task, Task::FetchCursor { .. }) {
+                    // (While a cursor is open everything is a part of what that began, also what is refused because of it.)
+                    if cursors.is_empty() {
                         st.begin(s.cfg.answer_bytes, &s.cfg);
+                    } else {
+                        st.go_on(s.cfg.answer_bytes, &s.cfg);
                     }
                     let answer = async {
                         if socket.ending.load(Relaxed) {
