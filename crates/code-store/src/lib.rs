@@ -320,7 +320,7 @@ impl Store {
         Ok(Some(self.read_blob(repo, oid, size).await?))
     }
 
-    async fn read_blob(&self, repo: &str, oid: &Oid, size: u64) -> anyhow::Result<Bytes> {
+    pub(crate) async fn read_blob(&self, repo: &str, oid: &Oid, size: u64) -> anyhow::Result<Bytes> {
         let key = (Arc::from(repo), *oid);
         if let Some(b) = self.blob_cache.get(&key) {
             return Ok(b);

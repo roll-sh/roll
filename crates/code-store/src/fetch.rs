@@ -38,6 +38,11 @@ impl Store {
         Ok(rows)
     }
 
+    /// The sizes of those of `ids` that are the repo's blobs, a page of them a round trip.
+    pub(crate) fn blob_sizes(&self, repo: &str, ids: &[Oid]) -> anyhow::Result<HashMap<Oid, u64>> {
+        Ok(self.git_rows::<i64>(repo, ids, "blobs", "size")?.into_iter().map(|(o, n)| (o, n as u64)).collect())
+    }
+
     /// Fetch membership, inline data and blob sizes in one round trip per page.
     /// No object-storage request is made for an id outside the repo.
     pub async fn git_objects(&self, repo: &str, ids: &[Oid], limit: Option<u64>) -> anyhow::Result<Vec<Option<(Kind, Bytes)>>> {

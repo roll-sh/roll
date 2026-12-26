@@ -8,6 +8,7 @@ use crate::tree::Overlay;
 use crate::{Meta, Store, not_found, now_ms};
 use bytes::Bytes;
 use code_sql::{OptionalExtension, params};
+use futures::{StreamExt, TryStreamExt};
 use serde::Serialize;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::path::Path;
@@ -164,6 +165,20 @@ const SIMILAR_CANDIDATES: usize = 8;
 const SIMILAR_MAX_BYTES: u64 = 1 << 20;
 /// Pairs of added and deleted files compared for renames with edits at most.
 const SIMILAR_PAIRS_MAX: usize = 400;
+/// Files a diff reads at a time (a changed file is two reads).
+const DIFF_READS: usize = 16;
+
+fn patch(d: &FileDiff, old: &[u8], new: &[u8]) -> String {
+    if git::is_binary(old) || git::is_binary(new) {
+        return format!("Binary files a/{0} and b/{0} differ\n", d.path);
+    }
+    let (old, new) = (String::from_utf8_lossy(old), String::from_utf8_lossy(new));
+    let a = if d.old_oid.is_some() { format!("a/{}", d.path) } else { "/dev/null".into() };
+    let b = if d.new_oid.is_some() { format!("b/{}", d.path) } else { "/dev/null".into() };
+    let mut opts = diffy::DiffOptions::new();
+    opts.set_original_filename(a).set_modified_filename(b);
+    opts.create_patch(&old, &new).to_string()
+}
 
 /// How often each line is in `a`.
 fn line_counts(a: &[u8]) -> HashMap<&[u8], u32> {
@@ -483,18 +498,15 @@ impl Store {
         if adds.is_empty() || dels.is_empty() || adds.len() * dels.len() > SIMILAR_PAIRS_MAX {
             return Ok(Vec::new());
         }
-        let mut read = HashMap::new();
-        for oid in adds.iter().chain(dels) {
-            if read.contains_key(oid) {
-                continue;
-            }
-            let text = match self.blob_size(repo, oid)? {
-                Some(size) if size > 0 && size <= SIMILAR_MAX_BYTES => self.get_blob(repo, oid).await?.filter(|b| !b.contains(&0)),
-                _ => None,
-            };
-            read.insert(*oid, text);
-        }
-        let side = |oids: &[Oid]| oids.iter().map(|o| read.get(o).cloned().flatten()).collect::<Vec<_>>();
+        let ids: Vec<Oid> = adds.iter().chain(dels).copied().collect();
+        let reads: Vec<_> = self
+            .blob_sizes(repo, &ids)?
+            .into_iter()
+            .filter(|&(_, size)| size > 0 && size <= SIMILAR_MAX_BYTES)
+            .map(|(oid, size)| async move { anyhow::Ok((oid, self.read_blob(repo, &oid, size).await?)) })
+            .collect();
+        let read: HashMap<Oid, Bytes> = futures::stream::iter(reads).buffer_unordered(DIFF_READS * 2).try_collect().await?;
+        let side = |oids: &[Oid]| oids.iter().map(|o| read.get(o).filter(|b| !b.contains(&0)).cloned()).collect::<Vec<_>>();
         let (a, d) = (side(adds), side(dels));
         tokio::task::spawn_blocking(move || {
             // (similarity in thousandths, add, del)
@@ -566,24 +578,52 @@ impl Store {
 
     /// A unified diff of one file (`Binary files differ` for binary content).
     pub async fn unified_diff(&self, repo: &str, d: &FileDiff) -> anyhow::Result<String> {
-        let load = |oid: Option<Oid>, mode: Option<Mode>| async move {
-            match (oid, mode) {
-                (Some(o), Some(m)) if m != Mode::Gitlink => self.get_blob(repo, &o).await.map(|b| b.unwrap_or_default()),
-                (Some(o), Some(_)) => Ok(Bytes::from(format!("Subproject commit {o}\n"))),
-                _ => Ok(Bytes::new()),
-            }
-        };
-        let old = load(d.old_oid, d.old_mode).await?;
-        let new = load(d.new_oid, d.new_mode).await?;
-        if git::is_binary(&old) || git::is_binary(&new) {
-            return Ok(format!("Binary files a/{0} and b/{0} differ\n", d.path));
+        let one = self.unified_diffs(repo, std::slice::from_ref(d), u64::MAX).await?;
+        one.into_iter().next().flatten().ok_or_else(|| anyhow::anyhow!("no diff of {}", d.path))
+    }
+
+    /// [`Self::unified_diff`] of each of `files`, in their order; `None` for one with a side over
+    /// `max` bytes. The files are read [`DIFF_READS`] at a time (each read is a round trip to object
+    /// storage) and diffed one by one off the async threads.
+    pub async fn unified_diffs(&self, repo: &str, files: &[FileDiff], max: u64) -> anyhow::Result<Vec<Option<String>>> {
+        let ids: Vec<Oid> = files.iter().flat_map(|d| [d.old_oid, d.new_oid]).flatten().collect();
+        let sizes = self.blob_sizes(repo, &ids)?;
+        let reads: Vec<_> = files
+            .iter()
+            .map(|d| {
+                let size = |oid: Option<Oid>| oid.and_then(|o| sizes.get(&o).copied());
+                let (old, new) = (size(d.old_oid), size(d.new_oid));
+                async move {
+                    if old.max(new).is_some_and(|n| n > max) {
+                        return Ok(None);
+                    }
+                    let (old, new) = (self.diff_side(repo, d.old_oid, d.old_mode, old), self.diff_side(repo, d.new_oid, d.new_mode, new));
+                    futures::future::try_join(old, new).await.map(Some)
+                }
+            })
+            .collect();
+        let mut reads = futures::stream::iter(reads).buffered(DIFF_READS);
+        let mut out = Vec::with_capacity(files.len());
+        for d in files {
+            let Some(sides) = reads.next().await else { break };
+            out.push(match sides? {
+                Some((old, new)) => {
+                    let d = d.clone();
+                    Some(tokio::task::spawn_blocking(move || patch(&d, &old, &new)).await?)
+                }
+                None => None,
+            });
         }
-        let (old, new) = (String::from_utf8_lossy(&old).into_owned(), String::from_utf8_lossy(&new).into_owned());
-        let a = if d.old_oid.is_some() { format!("a/{}", d.path) } else { "/dev/null".into() };
-        let b = if d.new_oid.is_some() { format!("b/{}", d.path) } else { "/dev/null".into() };
-        let mut opts = diffy::DiffOptions::new();
-        opts.set_original_filename(a).set_modified_filename(b);
-        Ok(opts.create_patch(&old, &new).to_string())
+        Ok(out)
+    }
+
+    /// One side of a file's diff: its bytes, a submodule's commit in words, or nothing.
+    async fn diff_side(&self, repo: &str, oid: Option<Oid>, mode: Option<Mode>, size: Option<u64>) -> anyhow::Result<Bytes> {
+        match (oid, mode, size) {
+            (Some(o), Some(Mode::Gitlink), _) => Ok(Bytes::from(format!("Subproject commit {o}\n"))),
+            (Some(o), Some(_), Some(size)) => self.read_blob(repo, &o, size).await,
+            _ => Ok(Bytes::new()),
+        }
     }
 
     /// Write the tree of a changeset into `dir`, which must be new or empty (for checks and

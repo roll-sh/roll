@@ -304,3 +304,61 @@ async fn a_branch_squashes_to_one_changeset_with_its_heads_files() {
     // Nothing to squash: the base itself.
     assert_eq!(store.squash(REPO, &root, &root, sig(), &sig(), "x".into()).await.unwrap(), Ok(root));
 }
+
+/// A diff's files are read together, not one after another: on object storage, where every read
+/// takes a while, 100 files took 200 reads' time (a compare of 300 answered in 40 s, 2026-12-25).
+/// The patches come in the files' order, and one over the limit has none.
+#[tokio::test]
+async fn a_diff_of_many_files_reads_them_together() {
+    use object_store::throttle::{ThrottleConfig, ThrottledStore};
+    const READ: std::time::Duration = std::time::Duration::from_millis(25);
+    let dir = tempfile::tempdir().unwrap();
+    let bucket = std::sync::Arc::new(object_store::memory::InMemory::new());
+    let store = code_store::Store::open(dir.path(), pg_storage::Objects::over(bucket.clone(), "in memory")).unwrap();
+    store.create_repo(REPO).unwrap();
+    let body = |i: usize, last: &str| lines(40, |l| format!("file {i} line {l}")) + last;
+    let mut edits: Vec<_> = (0..100).map(|i| write(&format!("src/f{i:03}.txt"), &body(i, "old\n"))).collect();
+    edits.push(write("src/large.txt", &"x".repeat(5_000)));
+    let was = commit(&store, REPO, None, "was", edits).await;
+    let mut edits: Vec<_> = (0..100).map(|i| write(&format!("src/f{i:03}.txt"), &body(i, "new\n"))).collect();
+    edits.push(write("src/large.txt", &"y".repeat(5_000)));
+    let now = commit(&store, REPO, Some(was), "now", edits).await;
+    // 15 files moved with an edit: what pairs them reads both sides of each.
+    let moves = (0..15).flat_map(|i| [delete(&format!("src/f{i:03}.txt")), write(&format!("moved/f{i:03}.txt"), &body(i, "moved\n"))]).collect();
+    let moved = commit(&store, REPO, Some(now), "moved", moves).await;
+
+    // Another node, with nothing in its cache.
+    let slow = || {
+        let config = ThrottleConfig { wait_get_per_call: READ, ..Default::default() };
+        let objects = pg_storage::Objects::over(std::sync::Arc::new(ThrottledStore::new(bucket.clone(), config)), "slow");
+        code_store::Store::open_db(store.db().clone(), objects).unwrap()
+    };
+    let node = slow();
+    let files = node.compare(REPO, &was, &now).unwrap();
+    let started = std::time::Instant::now();
+    let patches = node.unified_diffs(REPO, &files, 4_096).await.unwrap();
+    let took = started.elapsed();
+    println!("100 changed files at {READ:?} a read: {took:?}");
+    assert!(took < READ * 60, "200 reads took {took:?}");
+    assert_eq!(patches.len(), files.len());
+    for (d, p) in files.iter().zip(&patches) {
+        match d.path.as_str() {
+            "src/large.txt" => assert!(p.is_none(), "over the limit"),
+            path => {
+                let p = p.as_deref().unwrap();
+                assert!(p.contains(&format!("+++ b/{path}\n")) && p.contains("-old") && p.contains("+new"), "{path}: {p}");
+            }
+        }
+    }
+
+    let node = slow();
+    let files = node.diff(REPO, &moved).unwrap();
+    let of = |s| files.iter().filter(|d| d.status == s).filter_map(|d| d.new_oid.or(d.old_oid)).collect::<Vec<_>>();
+    let (adds, dels) = (of(code_store::FileStatus::Added), of(code_store::FileStatus::Deleted));
+    let started = std::time::Instant::now();
+    let pairs = node.similar_pairs(REPO, &adds, &dels).await.unwrap();
+    let took = started.elapsed();
+    println!("15 edited moves at {READ:?} a read: {took:?}");
+    assert_eq!(pairs.len(), 15);
+    assert!(took < READ * 15, "30 reads took {took:?}");
+}
