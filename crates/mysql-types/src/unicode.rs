@@ -1,0 +1,277 @@
+//! Unicode's collation tables (UCA 4.0.0, 5.2.0 and 9.0.0), case data and the tables of 8-bit
+//! character sets, unpacked on first use.
+//!
+//! `tools/uca.py` makes the data from Unicode's `allkeys.txt` and `UnicodeData.txt` (Unicode-3.0),
+//! the 8-bit ones from what a server answers (`tools/bytes.sh`). Checked against every code point
+//! up to 0x30d40 of a MySQL 8.4.13.
+
+use std::sync::LazyLock;
+
+/// A collation element's primary, secondary and tertiary weight.
+pub type Ce = [u16; 3];
+
+/// Code point to `u32` in pages of 256; pages without an entry share the first.
+struct Pages {
+    index: Vec<u16>,
+    blocks: Vec<[u32; 256]>,
+}
+
+const NONE: u32 = u32::MAX;
+
+impl Pages {
+    fn new() -> Pages {
+        Pages { index: vec![0; 0x1100], blocks: vec![[NONE; 256]] }
+    }
+
+    fn set(&mut self, c: u32, v: u32) {
+        let page = &mut self.index[(c >> 8) as usize];
+        if *page == 0 {
+            *page = self.blocks.len() as u16;
+            self.blocks.push([NONE; 256]);
+        }
+        self.blocks[*page as usize][(c & 255) as usize] = v;
+    }
+
+    fn get(&self, c: u32) -> u32 {
+        self.blocks[self.index[(c >> 8) as usize] as usize][(c & 255) as usize]
+    }
+}
+
+fn unpack(z: &[u8]) -> Vec<u8> {
+    miniz_oxide::inflate::decompress_to_vec_zlib(z).expect("data made by tools/uca.py")
+}
+
+struct Reader(Vec<u8>, usize);
+
+impl Reader {
+    fn take<const N: usize>(&mut self) -> [u8; N] {
+        self.1 += N;
+        self.0[self.1 - N..self.1].try_into().expect("N bytes")
+    }
+
+    fn u8(&mut self) -> u8 {
+        u8::from_le_bytes(self.take())
+    }
+
+    fn u16(&mut self) -> u16 {
+        u16::from_le_bytes(self.take())
+    }
+
+    fn u32(&mut self) -> u32 {
+        u32::from_le_bytes(self.take())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Version {
+    V400,
+    V520,
+    V900,
+}
+
+pub struct Uca {
+    version: Version,
+    /// `offset << 8 | count` into `ces`.
+    single: Pages,
+    ces: Vec<Ce>,
+    /// Primary weights of ASCII, for the fast paths.
+    pub ascii: [u16; 128],
+}
+
+static UCA400: LazyLock<Uca> = LazyLock::new(|| Uca::load(Version::V400, include_bytes!("data/uca400.z")));
+static UCA520: LazyLock<Uca> = LazyLock::new(|| Uca::load(Version::V520, include_bytes!("data/uca520.z")));
+static UCA900: LazyLock<Uca> = LazyLock::new(|| Uca::load(Version::V900, include_bytes!("data/uca900.z")));
+
+/// A character's elements: a table's, or computed (Han, Hangul, unassigned).
+pub enum Elements<'a> {
+    Table(&'a [Ce]),
+    Made([Ce; 3], usize),
+}
+
+impl std::ops::Deref for Elements<'_> {
+    type Target = [Ce];
+    fn deref(&self) -> &[Ce] {
+        match self {
+            Elements::Table(t) => t,
+            Elements::Made(a, n) => &a[..*n],
+        }
+    }
+}
+
+impl Uca {
+    pub fn get(v: Version) -> &'static Uca {
+        match v {
+            Version::V400 => &UCA400,
+            Version::V520 => &UCA520,
+            Version::V900 => &UCA900,
+        }
+    }
+
+    fn load(version: Version, z: &[u8]) -> Uca {
+        let mut r = Reader(unpack(z), 0);
+        let mut u = Uca { version, single: Pages::new(), ces: Vec::new(), ascii: [0; 128] };
+        for _ in 0..r.u32() {
+            let c = r.u32();
+            let at = u.ces.len() as u32;
+            for _ in 0..r.u8() {
+                let ce = [r.u16(), r.u16(), r.u8() as u16];
+                // U+FDFA has 18 elements; MySQL keeps eight.
+                if u.ces.len() < at as usize + 8 {
+                    u.ces.push(ce);
+                }
+            }
+            u.single.set(c, at << 8 | (u.ces.len() as u32 - at));
+        }
+        for c in 0..128 {
+            u.ascii[c as usize] = u.elements(c).iter().map(|e| e[0]).find(|&p| p != 0).unwrap_or(0);
+        }
+        u
+    }
+
+    fn at(&self, place: u32) -> &[Ce] {
+        let from = (place >> 8) as usize;
+        &self.ces[from..from + (place & 255) as usize]
+    }
+
+    pub fn elements(&self, c: u32) -> Elements<'_> {
+        // The oldest table's collations know only the first plane.
+        let c = if self.version == Version::V400 && c > 0xffff { 0xfffd } else { c };
+        match self.single.get(c) {
+            // MySQL's collations know no contractions: a character's elements are its own.
+            NONE if self.version == Version::V900 && (0xac00..=0xd7a3).contains(&c) => self.hangul(c),
+            NONE => self.implicit(c),
+            place => Elements::Table(self.at(place)),
+        }
+    }
+
+    fn hangul(&self, c: u32) -> Elements<'_> {
+        let s = c - 0xac00;
+        let jamo = [0x1100 + s / 588, 0x1161 + s % 588 / 28, 0x11a7 + s % 28];
+        let n = if s % 28 == 0 { 2 } else { 3 };
+        let mut out = [[0; 3]; 3];
+        for (o, j) in out.iter_mut().zip(jamo).take(n) {
+            *o = self.elements(j).first().copied().unwrap_or_default();
+            o[2] = 3;
+        }
+        Elements::Made(out, n)
+    }
+
+    fn implicit(&self, c: u32) -> Elements<'_> {
+        let v9 = self.version == Version::V900;
+        let compat = matches!(c, 0xfa0e | 0xfa0f | 0xfa11 | 0xfa13 | 0xfa14 | 0xfa1f | 0xfa21 | 0xfa23 | 0xfa24 | 0xfa27..=0xfa29);
+        let extended = matches!(c, 0x3400..=0x4db5) || v9 && matches!(c, 0x20000..=0x2a6d6 | 0x2a700..=0x2b734 | 0x2b740..=0x2b81d | 0x2b820..=0x2cea1);
+        let (first, second) = if v9 && matches!(c, 0x17000..=0x187ff | 0x18800..=0x18aff) {
+            (0xfb00, c - 0x17000)
+        } else {
+            let base = if (0x4e00..=if v9 { 0x9fd5 } else { 0x9fa5 }).contains(&c) || compat && self.version != Version::V400 {
+                0xfb40
+            } else if extended {
+                0xfb80
+            } else {
+                0xfbc0
+            };
+            (base + (c >> 15), c & 0x7fff)
+        };
+        Elements::Made([[first as u16, 0x20, 2], [second as u16 | 0x8000, 0, 0], [0; 3]], 2)
+    }
+}
+
+/// Which Unicode a collation's case mapping is: 9.0 for the `_0900_` ones, 3.0 for the others.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaseVersion {
+    V3,
+    V9,
+}
+
+struct Case {
+    pages: Pages,
+    /// Upper and lower case in 9.0, in 3.0, and `general_ci`'s weight.
+    rows: Vec<[u32; 5]>,
+}
+
+static CASE: LazyLock<Case> = LazyLock::new(|| {
+    let mut r = Reader(unpack(include_bytes!("data/case.z")), 0);
+    let mut case = Case { pages: Pages::new(), rows: Vec::new() };
+    for i in 0..r.u32() {
+        let c = r.u32();
+        case.pages.set(c, i);
+        case.rows.push(std::array::from_fn(|_| r.u32()));
+    }
+    case
+});
+
+fn case_row(c: char, which: usize) -> u32 {
+    match CASE.pages.get(c as u32) {
+        NONE => c as u32,
+        i => CASE.rows[i as usize][which],
+    }
+}
+
+pub fn upper(c: char, v: CaseVersion) -> char {
+    if c.is_ascii() {
+        return c.to_ascii_uppercase();
+    }
+    char::from_u32(case_row(c, if v == CaseVersion::V9 { 0 } else { 2 })).unwrap_or(c)
+}
+
+pub fn lower(c: char, v: CaseVersion) -> char {
+    if c.is_ascii() {
+        return c.to_ascii_lowercase();
+    }
+    char::from_u32(case_row(c, if v == CaseVersion::V9 { 1 } else { 3 })).unwrap_or(c)
+}
+
+/// `general_ci`'s weight.
+pub fn general(c: char) -> u32 {
+    match c as u32 {
+        u if u < 128 => c.to_ascii_uppercase() as u32,
+        u if u > 0xffff => 0xfffd,
+        _ => case_row(c, 4),
+    }
+}
+
+/// An 8-bit character set.
+pub struct ByteSet {
+    pub name: String,
+    /// 0xffff where the byte is no character.
+    pub chars: [u16; 256],
+    /// Back from characters past ASCII, sorted.
+    back: Vec<(u16, u8)>,
+    pub upper: [u8; 256],
+    pub lower: [u8; 256],
+}
+
+impl ByteSet {
+    pub fn byte(&self, c: char) -> Option<u8> {
+        if c.is_ascii() {
+            return Some(c as u8);
+        }
+        let c = u16::try_from(c as u32).ok()?;
+        self.back.binary_search_by_key(&c, |x| x.0).ok().map(|i| self.back[i].1)
+    }
+}
+
+pub struct ByteCollation {
+    pub id: u16,
+    pub name: String,
+    pub set: u8,
+    pub default: bool,
+    pub weights: [u8; 256],
+}
+
+pub static BYTES: LazyLock<(Vec<ByteSet>, Vec<ByteCollation>)> = LazyLock::new(|| {
+    let mut r = Reader(unpack(include_bytes!("data/bytes.z")), 0);
+    let name = |r: &mut Reader| (0..r.u8()).map(|_| r.u8() as char).collect::<String>();
+    let sets = (0..r.u8()).map(|_| {
+        let name = name(&mut r);
+        let chars: [u16; 256] = std::array::from_fn(|_| r.u16());
+        let mut back: Vec<(u16, u8)> = (128..=255).map(|b: u8| (chars[b as usize], b)).filter(|x| x.0 >= 128 && x.0 != 0xffff).collect();
+        back.sort();
+        back.dedup_by_key(|x| x.0);
+        ByteSet { name, chars, back, upper: r.take(), lower: r.take() }
+    }).collect();
+    let collations = (0..r.u8()).map(|_| {
+        ByteCollation { id: r.u16(), name: name(&mut r), set: r.u8(), default: r.u8() == 1, weights: r.take() }
+    }).collect();
+    (sets, collations)
+});
