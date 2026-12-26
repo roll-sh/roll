@@ -11256,11 +11256,23 @@ dependencies = [
 name = "sqlite-server"
 version = "0.1.0"
 dependencies = [
- "anyhow",
+ "async-trait",
  "axum",
- "sqlite-store",
+ "base64 0.22.1",
+ "bytes",
+ "futures",
+ "http-body-util",
+ "parking_lot",
+ "reqwest",
+ "roll-crypto",
+ "rusqlite",
+ "serde",
+ "serde_json",
  "sqlite-worker",
+ "tempfile",
+ "thiserror 2.0.21",
  "tokio",
+ "tokio-tungstenite 0.30.0",
 ]
 
 [[package]]
@@ -11308,7 +11320,18 @@ name = "sqlite-worker"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
+ "bytes",
+ "cc",
+ "libc",
+ "libsqlite3-sys",
+ "parking_lot",
+ "postcard",
+ "rand 0.8.8",
  "rusqlite",
+ "rustix 1.1.5",
+ "serde",
+ "thiserror 2.0.21",
  "tokio",
 ]
 
