@@ -68,4 +68,4 @@ root: revoke select on hr.* from both
 root: show grants for both
   ! 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'both' at line 1
 both: select * from hr.pay
-  ! 1045 28000 Access denied for user 'both'@'localhost' (using password: NO)
+  ! 1159 08S01 Got timeout reading communication packets
