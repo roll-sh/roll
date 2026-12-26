@@ -17,7 +17,7 @@ use crate::catalog::ProgramKind;
 use crate::programs::{self, Functions, conditions};
 use crate::plan::{ExprKind, Output, Query};
 use crate::session::{Session, unknown_statement};
-use crate::table_locks::{TableLocks, everything};
+use crate::table_locks::{TableLocks, definitions, everything};
 use futures::future::BoxFuture;
 use kv_store::{Counter, Isolation};
 use mysql_parser::ast::{self, SetItem, StatementKind as S};
@@ -136,6 +136,10 @@ impl Session {
                 apart(|| self.lock_tables(list)).await?;
                 self.ok(more, sink).await
             }
+            S::LockInstance | S::UnlockInstance => {
+                self.lock_instance(matches!(s.kind, S::LockInstance)).await?;
+                self.ok(more, sink).await
+            }
             S::UnlockTables => {
                 self.unlock_tables().await?;
                 self.ok(more, sink).await
@@ -226,9 +230,11 @@ impl Session {
                     _ => false,
                 };
                 let mut _writes = None;
+                let mut _defines = None;
                 if !own {
                     self.may_define(&s.kind)?;
                     self.commit().await?;
+                    _defines = Some(self.lock_name(definitions(), Mode::Write).await?);
                     _writes = Some(self.lock_name(everything(), Mode::Write).await?);
                 }
                 let done = apart(|| self.define(s, text, more)).await?;
@@ -332,6 +338,9 @@ impl Session {
                     Ok(out) => {
                         let notes = std::mem::take(&mut b.notes);
                         drop(b);
+                        if !own && !functions.is_empty() {
+                            self.may_call(functions.keys()).await?;
+                        }
                         if !matches!(what, What::Rules(_)) {
                             self.programs.bound(&relations, &functions, !matches!(what, What::Query(_)));
                         }

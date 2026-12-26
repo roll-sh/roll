@@ -65,7 +65,6 @@ What differs from MySQL:
   sleeping database, so an enabled one is an error that says so.
 - `?` for an OUT parameter is an error in a prepared
   `CALL`; use `@variables`.
-- An INSERT through a join view `WITH CHECK OPTION` is an error.
 
 In a release build on the machine below, a trigger that sets a column adds about 10 µs to a row, a function call
 takes 17 µs, and a turn of a `WHILE` loop with one `SET` 17 µs.

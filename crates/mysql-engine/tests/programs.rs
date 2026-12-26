@@ -115,3 +115,47 @@ async fn an_enabled_event_is_refused_and_says_why() {
     assert_eq!(c.run("CREATE DEFINER=`root`@`%` EVENT d ON SCHEDULE EVERY 1 DAY STARTS '2024-01-01 00:00:00' ON COMPLETION NOT PRESERVE ENABLE DO SELECT 1; DROP EVENT d").await, "ok 0\nok 0");
     assert_eq!(c.run("SELECT EVENT_NAME, STATUS, INTERVAL_VALUE, INTERVAL_FIELD FROM information_schema.EVENTS").await, "e|DISABLED|1|HOUR");
 }
+
+/// Definitions change while others use them: nobody waits for ever, nobody meets half a definition, and no
+/// row is lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn definitions_change_under_those_who_use_them() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    for sql in [
+        "CREATE TABLE t (a INT, b INT)", "CREATE VIEW v AS SELECT a, 0 AS n FROM t", "CREATE FUNCTION f() RETURNS INT DETERMINISTIC RETURN 0",
+        "CREATE TABLE p (a INT, b INT, KEY (b)) PARTITION BY RANGE (a) (PARTITION p0 VALUES LESS THAN (1000))",
+    ] {
+        assert_eq!(c.run(sql).await, "ok 0", "{sql}");
+    }
+    // What each does in a turn, and the errors that are right for it.
+    let work: [(&str, &[&str]); 8] = [
+        ("CREATE OR REPLACE VIEW v AS SELECT a, # AS n FROM t", &[]),
+        ("DROP TRIGGER IF EXISTS g; CREATE TRIGGER g BEFORE INSERT ON t FOR EACH ROW SET NEW.b = f() + #", &[]),
+        ("DROP FUNCTION IF EXISTS f; CREATE FUNCTION f() RETURNS INT DETERMINISTIC RETURN #", &[]),
+        ("ALTER TABLE t ADD COLUMN c INT DEFAULT #; ALTER TABLE t DROP COLUMN c", &[]),
+        ("INSERT INTO t (a) VALUES (#)", &["1305", "1213"]),
+        ("SELECT f(), (SELECT COUNT(*) FROM v)", &["1305", "1213", "1356"]),
+        ("ALTER TABLE p ADD PARTITION (PARTITION q VALUES LESS THAN (2000)); ALTER TABLE p DROP PARTITION q", &[]),
+        ("INSERT INTO p VALUES (#, 1); SELECT COUNT(*) FROM p WHERE b = 1 AND a < 2000", &["1213"]),
+    ];
+    let tasks = work.map(|(sql, fine)| {
+        let mut c = Box::pin(s.connect(Some("test")));
+        async move {
+            let mut c = c.as_mut().await;
+            let mut done = 0;
+            for n in 0..40 {
+                let out = c.run(&sql.replace('#', &n.to_string())).await;
+                for line in out.lines() {
+                    let code = line.split(' ').next().filter(|c| c.len() == 4 && line.contains(' ') && c.parse::<u16>().is_ok());
+                    assert!(code.is_none_or(|c| fine.contains(&c)), "{sql}: {out}");
+                    done += (line == "ok 1") as u64;
+                }
+            }
+            done
+        }
+    });
+    let done = tokio::time::timeout(Duration::from_secs(60), futures::future::join_all(tasks)).await.expect("they all end");
+    assert_eq!(c.run("SELECT COUNT(*) FROM t").await, done[4].to_string());
+    assert_eq!(c.run("SELECT COUNT(*) FROM p WHERE b = 1").await, done[7].to_string());
+}

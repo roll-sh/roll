@@ -22,6 +22,7 @@ pub mod fire;
 mod listed;
 mod run;
 pub mod steps;
+pub(crate) use define::names_of;
 
 use crate::catalog::programs::Kind;
 use crate::catalog::{Made, Routine, Table, same_name};

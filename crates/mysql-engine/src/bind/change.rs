@@ -368,7 +368,8 @@ impl Binder<'_> {
     /// The table an INSERT writes, by its own name or a view's.
     fn insert_target(&mut self, i: &ast::Insert) -> Bound<Destination> {
         let n = self.name(&i.table)?;
-        self.may_use(&n, &n.name, true)?;
+        // (Of a view it is the table behind it that has to be locked to be written.)
+        self.may_use(&n, &n.name, matches!(self.relations.get(&n), Some(Some(r)) if matches!(&**r, Relation::Table(_))))?;
         let table = match self.relations.get(&n) {
             None => return Err(Fail::Missing(vec![n])),
             Some(None) => return Err(Error::new(1146, format!("Table '{}.{}' doesn't exist", n.schema, n.name)).into()),
@@ -432,10 +433,15 @@ impl Binder<'_> {
         if self.settings.env.mode.strict && !i.ignore && table.columns.iter().zip(&names).any(bare) {
             return Err(Error::new(1423, format!("Field of view '{full}' underlying table doesn't have a default value")).into());
         }
-        let check = (!m.check.is_empty()).then(|| ViewCheck { view: full, on: m.check.clone(), subqueries, partitions: None });
+        let mut check = (!m.check.is_empty()).then(|| ViewCheck { view: full, on: m.check.clone(), subqueries, partitions: None });
+        // Through a view of several tables no row passes on a real server either, whatever it holds: there
+        // is only this table's part of it.
+        if let Some(c) = check.as_mut().filter(|_| all.len() > 1) {
+            c.on = vec![typing::constant(Value::Int(0), Type::int(mysql_types::Kind::BigInt, false))];
+        }
         // The conditions are over the view's row, and there's only this table's.
-        if check.is_some() && (all.len() > 1 || base.first_slot != 0) {
-            return Err(Error::unsupported("INSERT through a join view WITH CHECK OPTION").into());
+        if check.is_some() && all.len() == 1 && base.first_slot != 0 {
+            return Err(Error::unsupported("INSERT through this view WITH CHECK OPTION").into());
         }
         Ok(Destination { table, alias: name.name, names, all: listed, check })
     }

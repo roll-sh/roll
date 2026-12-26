@@ -1,6 +1,7 @@
 //! A dump's million rows as `mysql` sends them, and what they cost: rows a second, memory, and what goes
-//! to object storage (in memory here, and taken off what the process has): `cargo run --release -p mysql-server --example load -- [rows] [bytes a statement] [bare]`.
-//! `bare`: without the two indexes beside the primary key, to see what they cost.
+//! to object storage (in memory here, and taken off what the process has): `cargo run --release -p mysql-server --example load -- [rows] [bytes a statement] [bare] [once]`.
+//! `bare`: without the two indexes beside the primary key, to see what they cost. `once`: all in one
+//! transaction, as `mysqldump --no-autocommit` has it.
 
 #[path = "../tests/common/mod.rs"]
 #[allow(dead_code)]
@@ -29,7 +30,8 @@ async fn main() {
     let table = format!("CREATE TABLE orders (id BIGINT NOT NULL AUTO_INCREMENT, customer INT UNSIGNED NOT NULL, total DECIMAL(10,2) NOT NULL, status ENUM('new','paid','sent') NOT NULL DEFAULT 'new', email VARCHAR(190) DEFAULT NULL, made DATETIME NOT NULL, note TEXT, PRIMARY KEY (id){keys})");
     let bucket = pg_storage::Objects::over(Arc::new(object_store::memory::InMemory::new()), "memory");
     let log = Log::start("load", bucket, LogConfig::default()).await.unwrap();
-    let store = kv_store::Store::new(log.clone(), Default::default()).unwrap();
+    let spill = tempfile::tempdir().unwrap();
+    let store = kv_store::Store::new(log.clone(), kv_store::StoreOptions { spill_dir: Some(spill.path().into()), ..Default::default() }).unwrap();
     store.create("mysql/my-1", Duration::from_secs(3600)).await.unwrap();
     let node = Node::new(Config::default(), Arc::new(Users::default()), Mysql { store, work: mysql_engine::Work::new(Default::default()) });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -43,6 +45,9 @@ async fn main() {
     ] {
         c.query(sql).await.unwrap();
     }
+    if std::env::args().any(|a| a == "once") {
+        c.query("SET autocommit = 0").await.unwrap();
+    }
     let before = log.stats();
     println!("{} MB of memory at first", memory(&log));
     let (began, mut sent, mut statements, mut slowest) = (Instant::now(), 0usize, 0, Duration::ZERO);
@@ -54,9 +59,10 @@ async fn main() {
         while id <= rows && sql.len() < statement {
             // Values as they come in a shop: customers and addresses in no order.
             let x = (id as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 20;
+            let comma = if sql.ends_with(')') { "," } else { "" };
             let _ = std::fmt::Write::write_fmt(&mut sql, format_args!(
-                "{}({id},{},{}.{:02},'{}','{x:x}@example.com','2024-{:02}-{:02} {:02}:{:02}:00','a note about order {id}, which has some length')",
-                if sql.ends_with(')') { "," } else { "" }, x % 100_000, x % 900, x % 100, ["new", "paid", "sent"][x as usize % 3], x % 12 + 1, x % 28 + 1, x % 24, x % 60,
+                "{comma}({id},{},{}.{:02},'{}','{x:x}@example.com','2024-{:02}-{:02} {:02}:{:02}:00','a note about order {id}, which has some length')",
+                x % 100_000, x % 900, x % 100, ["new", "paid", "sent"][x as usize % 3], x % 12 + 1, x % 28 + 1, x % 24, x % 60,
             ));
             id += 1;
         }
@@ -70,6 +76,7 @@ async fn main() {
             println!("{id:>9} rows, {:>6.1} s, {} MB of memory", began.elapsed().as_secs_f64(), memory(&log));
         }
     }
+    c.query("COMMIT").await.unwrap();
     c.query("ALTER TABLE orders ENABLE KEYS").await.unwrap();
     c.query("UNLOCK TABLES").await.unwrap();
     let took = began.elapsed().as_secs_f64();

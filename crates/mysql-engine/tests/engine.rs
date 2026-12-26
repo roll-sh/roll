@@ -269,6 +269,12 @@ async fn locked_tables_and_names_are_waited_for() {
     assert_eq!(a.run("SELECT * FROM u").await, "1100 Table 'u' was not locked with LOCK TABLES");
     assert_eq!(b.run("SET lock_wait_timeout = 1; SELECT * FROM t; INSERT INTO t VALUES (1)").await, "ok 0\n1205 Lock wait timeout exceeded; try restarting transaction");
     a.run("UNLOCK TABLES").await;
+    // A backup's lock lets rows change, and no definition.
+    assert_eq!(a.run("LOCK INSTANCE FOR BACKUP; LOCK TABLES t READ; UNLOCK TABLES").await, "ok 0\nok 0\nok 0");
+    assert_eq!(b.run("SET lock_wait_timeout = 1; INSERT INTO t VALUES (77); DELETE FROM t WHERE id = 77").await, "ok 0\nok 1\nok 1");
+    assert!(b.run("CREATE TABLE late (a INT)").await.starts_with("1205 "));
+    assert_eq!(a.run("UNLOCK INSTANCE").await, "ok 0");
+    assert_eq!(b.run("CREATE TABLE late (a INT); DROP TABLE late").await, "ok 0\nok 0");
     assert_eq!(b.run("INSERT INTO t VALUES (1)").await, "ok 1");
 
     assert_eq!(a.run("SELECT GET_LOCK('x', 0), GET_LOCK('X', 0)").await, "1|1");

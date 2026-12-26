@@ -107,6 +107,10 @@ impl Session {
     /// 1831 for the index added last when another is just like it.
     fn warn_of_twins(&mut self, t: &Table) {
         let Some((new, others)) = t.indexes.split_last() else { return };
+        self.warn_of_twin(t, new, others);
+    }
+
+    fn warn_of_twin(&mut self, t: &Table, new: &crate::catalog::Index, others: &[crate::catalog::Index]) {
         if others.iter().any(|o| o.kind == new.kind && o.parts == new.parts) {
             self.warnings.warn(1831, format!("Duplicate index '{}' defined on the table '{}.{}'. This is deprecated and will be disallowed in a future release.", new.name, t.schema, t.name));
         }
@@ -299,9 +303,13 @@ impl Session {
                 for w in env.warnings.kept {
                     self.warnings.push(w.level, w.code, w.message);
                 }
+                let made = made?;
+                for (n, i) in made.indexes.iter().enumerate() {
+                    self.warn_of_twin(&made, i, &made.indexes[..n]);
+                }
                 match &c.partitioning {
-                    Some(p) => self.partitioned(made?, p).await?,
-                    None => made?,
+                    Some(p) => self.partitioned(made, p).await?,
+                    None => made,
                 }
             }
         };

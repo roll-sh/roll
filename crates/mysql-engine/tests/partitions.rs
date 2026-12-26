@@ -78,8 +78,9 @@ async fn both(c: &mut Client, sql: &str, way: &str) {
     let plain = c.run(&sql.replace('@', "plain")).await;
     let parted = c.run(&sql.replace('@', "parted")).await;
     let parted = parted.replace("parted.", "plain.");
+    // (`a` and `A` are equal: which of them is the least, or comes first, is nobody's word.)
     let sorted = |s: &str| {
-        let mut l: Vec<String> = s.lines().map(String::from).collect();
+        let mut l: Vec<String> = s.lines().map(str::to_lowercase).collect();
         if !sql.contains("ORDER BY") {
             l.sort();
         }

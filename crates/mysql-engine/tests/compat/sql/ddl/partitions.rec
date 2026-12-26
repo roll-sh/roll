@@ -891,3 +891,14 @@
   error 1563 HY000 Partition constant is out of partition function domain
 >>> 6fd0686f s1 CREATE TEMPORARY TABLE e (a INT) PARTITION BY HASH (a) PARTITIONS 2
   error 1562 HY000 Cannot create temporary table with partitions
+>>> 3c85bda3 s1 CREATE TABLE names (a INT, id INT, KEY a (a), UNIQUE (a, id), KEY (id), KEY (a))
+  ok 0
+  warning 1831 Duplicate index 'a_3' defined on the table 'test.names'. This is deprecated and will be disallowed in a future release.
+>>> 834a90c7 s1 SHOW CREATE TABLE names
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  names | CREATE TABLE `names` (\n  `a` int DEFAULT NULL,\n  `id` int DEFAULT NULL,\n  UNIQUE KEY `a_2` (`a`,`id`),\n  KEY `a` (`a`),\n  KEY `id` (`id`),\n  KEY `a_3` (`a`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> dbfc945b s1 CREATE TABLE names2 (a INT, id INT, UNIQUE (a, id), KEY a (a))
+  error 1061 42000 Duplicate key name 'a'

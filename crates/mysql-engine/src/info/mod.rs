@@ -47,6 +47,11 @@ pub fn exists(name: &Name) -> bool {
     TABLES.iter().chain(SYSTEM.iter()).any(|t| t.schema.eq_ignore_ascii_case(&name.schema) && t.name.eq_ignore_ascii_case(&name.name))
 }
 
+/// The server's own tables of a schema, by name.
+pub fn tables_of(schema: &str) -> impl Iterator<Item = &'static str> + use<'_> {
+    TABLES.iter().chain(SYSTEM.iter()).filter(move |t| t.schema.eq_ignore_ascii_case(schema)).map(|t| t.name.as_str())
+}
+
 /// As much as pages of 16 KB hold, and one when there is nothing: tools take an index of 0 bytes for
 /// one that is missing.
 fn pages(bytes: u64) -> u64 {
