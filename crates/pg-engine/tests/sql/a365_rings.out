@@ -1,0 +1,1273 @@
+> CREATE FUNCTION public.a365rg_tried(text) RETURNS text LANGUAGE plpgsql AS 'BEGIN EXECUTE $1; RETURN ''ran''; EXCEPTION WHEN OTHERS THEN RETURN SQLSTATE || '' '' || SQLERRM; END'
+-- CREATE FUNCTION
+
+> CREATE SCHEMA a365rg_self_update
+-- CREATE SCHEMA
+
+> SET search_path = a365rg_self_update
+-- SET
+
+> CREATE TABLE a (k int, s int)
+-- CREATE TABLE
+
+> CREATE VIEW v AS SELECT k, s FROM a
+-- CREATE VIEW
+
+> CREATE OR REPLACE VIEW v AS SELECT k, s FROM v
+-- CREATE VIEW
+
+> SELECT * FROM v
+ERROR 42P17: infinite recursion detected in rules for relation "v"
+
+> UPDATE v SET k = 1
+ERROR 42P17: infinite recursion detected in rules for relation "v"
+
+> UPDATE v SET k = 1 WHERE k = 2 RETURNING *
+ERROR 42P17: infinite recursion detected in rules for relation "v"
+
+> EXPLAIN UPDATE v SET k = 1
+ERROR 42P17: infinite recursion detected in rules for relation "v"
+
+> SET client_min_messages = error
+-- SET
+
+> DROP SCHEMA a365rg_self_update CASCADE
+-- DROP SCHEMA
+
+> RESET client_min_messages
+-- RESET
+
+> CREATE SCHEMA a365rg_self_insert
+-- CREATE SCHEMA
+
+> SET search_path = a365rg_self_insert
+-- SET
+
+> CREATE TABLE a (k int, s int)
+-- CREATE TABLE
+
+> CREATE VIEW v AS SELECT k, s FROM a
+-- CREATE VIEW
+
+> CREATE OR REPLACE VIEW v AS SELECT k, s FROM v
+-- CREATE VIEW
+
+> INSERT INTO v VALUES (1, 2)
+ERROR 42P17: infinite recursion detected in rules for relation "v"
+
+> INSERT INTO v SELECT 1, 2
+ERROR 42P17: infinite recursion detected in rules for relation "v"
+
+> INSERT INTO v DEFAULT VALUES
+ERROR 42P17: infinite recursion detected in rules for relation "v"
+
+> INSERT INTO v VALUES (1, 2) ON CONFLICT DO NOTHING
+ERROR 42P17: infinite recursion detected in rules for relation "v"
+
+> INSERT INTO v VALUES (1, 2) ON CONFLICT (k) DO UPDATE SET s = 1
+ERROR 42P17: infinite recursion detected in rules for relation "v"
+
+> PREPARE p AS INSERT INTO v VALUES ($1, 2)
+ERROR 42P17: infinite recursion detected in rules for relation "v"
+
+> COPY v FROM stdin
+>> 1
+ERROR 42809: cannot copy to view "v"
+HINT: To enable copying to a view, provide an INSTEAD OF INSERT trigger.
+
+> COPY v TO stdout
+ERROR 42809: cannot copy from view "v"
+HINT: Try the COPY (SELECT ...) TO variant.
+
+> COPY (SELECT * FROM v) TO stdout
+ERROR 42P17: infinite recursion detected in rules for relation "v"
+
+> SET client_min_messages = error
+-- SET
+
+> DROP SCHEMA a365rg_self_insert CASCADE
+-- DROP SCHEMA
+
+> RESET client_min_messages
+-- RESET
+
+> CREATE SCHEMA a365rg_self_delete
+-- CREATE SCHEMA
+
+> SET search_path = a365rg_self_delete
+-- SET
+
+> CREATE TABLE a (k int, s int)
+-- CREATE TABLE
+
+> CREATE VIEW v AS SELECT k, s FROM a
+-- CREATE VIEW
+
+> CREATE OR REPLACE VIEW v AS SELECT k, s FROM v
+-- CREATE VIEW
+
+> DELETE FROM v
+ERROR 42P17: infinite recursion detected in rules for relation "v"
+
+> DELETE FROM v USING a WHERE a.k = v.k
+ERROR 42P17: infinite recursion detected in rules for relation "v"
+
+> TRUNCATE v
+ERROR 42809: "v" is not a table
+
+> SET client_min_messages = error
+-- SET
+
+> DROP SCHEMA a365rg_self_delete CASCADE
+-- DROP SCHEMA
+
+> RESET client_min_messages
+-- RESET
+
+> CREATE SCHEMA a365rg_self_merge
+-- CREATE SCHEMA
+
+> SET search_path = a365rg_self_merge
+-- SET
+
+> CREATE TABLE a (k int, s int)
+-- CREATE TABLE
+
+> CREATE VIEW v AS SELECT k, s FROM a
+-- CREATE VIEW
+
+> CREATE OR REPLACE VIEW v AS SELECT k, s FROM v
+-- CREATE VIEW
+
+> MERGE INTO v USING (VALUES (1)) x (i) ON v.k = x.i WHEN MATCHED THEN DELETE
+ERROR 42P17: infinite recursion detected in rules for relation "v"
+
+> MERGE INTO v USING (VALUES (1)) x (i) ON v.k = x.i WHEN NOT MATCHED THEN INSERT VALUES (1, 2)
+ERROR 42P17: infinite recursion detected in rules for relation "v"
+
+> MERGE INTO v USING (VALUES (1)) x (i) ON v.k = x.i WHEN MATCHED THEN UPDATE SET s = 1
+ERROR 42P17: infinite recursion detected in rules for relation "v"
+
+> MERGE INTO v USING (VALUES (1)) x (i) ON v.k = x.i WHEN MATCHED THEN DO NOTHING
+ERROR 42P17: infinite recursion detected in rules for relation "v"
+
+> MERGE INTO a USING v ON v.k = a.k WHEN MATCHED THEN DELETE
+ERROR 42P17: infinite recursion detected in rules for relation "v"
+
+> SET client_min_messages = error
+-- SET
+
+> DROP SCHEMA a365rg_self_merge CASCADE
+-- DROP SCHEMA
+
+> RESET client_min_messages
+-- RESET
+
+> CREATE SCHEMA a365rg_self_info
+-- CREATE SCHEMA
+
+> SET search_path = a365rg_self_info
+-- SET
+
+> CREATE TABLE a (k int, s int)
+-- CREATE TABLE
+
+> CREATE VIEW v AS SELECT k, s FROM a
+-- CREATE VIEW
+
+> CREATE OR REPLACE VIEW v AS SELECT k, s FROM v
+-- CREATE VIEW
+
+> SELECT table_name, is_updatable, is_insertable_into, check_option FROM information_schema.views WHERE table_schema = 'a365rg_self_info'
+table_name:name | is_updatable:varchar | is_insertable_into:varchar | check_option:varchar
+v | NO | NO | NONE
+-- SELECT 1
+
+> SELECT is_updatable FROM information_schema.columns WHERE table_name = 'v' AND table_schema = 'a365rg_self_info'
+is_updatable:varchar
+NO
+NO
+-- SELECT 2
+
+> SELECT is_insertable_into FROM information_schema.tables WHERE table_name = 'v' AND table_schema = 'a365rg_self_info'
+is_insertable_into:varchar
+NO
+-- SELECT 1
+
+> SELECT pg_relation_is_updatable('v', false), pg_relation_is_updatable('v', true), pg_column_is_updatable('v', 1::int2, false)
+pg_relation_is_updatable:int4 | pg_relation_is_updatable:int4 | pg_column_is_updatable:bool
+0 | 0 | f
+-- SELECT 1
+
+> SELECT pg_get_viewdef('v')
+pg_get_viewdef:text
+ SELECT k,
+    s
+   FROM v;
+-- SELECT 1
+
+> SET client_min_messages = error
+-- SET
+
+> DROP SCHEMA a365rg_self_info CASCADE
+-- DROP SCHEMA
+
+> RESET client_min_messages
+-- RESET
+
+> CREATE SCHEMA a365rg_self_ddl
+-- CREATE SCHEMA
+
+> SET search_path = a365rg_self_ddl
+-- SET
+
+> CREATE TABLE a (k int, s int)
+-- CREATE TABLE
+
+> CREATE VIEW v AS SELECT k, s FROM a
+-- CREATE VIEW
+
+> CREATE OR REPLACE VIEW v AS SELECT k, s FROM v
+-- CREATE VIEW
+
+> ALTER VIEW v ALTER k SET DEFAULT 3
+-- ALTER VIEW
+
+> INSERT INTO v (s) VALUES (1)
+ERROR 42P17: infinite recursion detected in rules for relation "v"
+
+> ALTER VIEW v RENAME s TO t
+-- ALTER VIEW
+
+> ALTER VIEW v SET (security_invoker = true)
+-- ALTER VIEW
+
+> UPDATE v SET k = 1
+ERROR 42P17: infinite recursion detected in rules for relation "v"
+
+> ALTER VIEW v SET (check_option = cascaded)
+-- ALTER VIEW
+
+> UPDATE v SET k = 1
+ERROR 42P17: infinite recursion detected in rules for relation "v"
+
+> GRANT SELECT ON v TO PUBLIC
+-- GRANT
+
+> CREATE VIEW w AS SELECT * FROM v
+-- CREATE VIEW
+
+> CREATE MATERIALIZED VIEW mw AS SELECT * FROM v
+ERROR 42P17: infinite recursion detected in rules for relation "v"
+
+> CREATE TABLE cw AS SELECT * FROM v
+ERROR 42P17: infinite recursion detected in rules for relation "v"
+
+> CREATE TABLE lw (LIKE v)
+-- CREATE TABLE
+
+> LOCK TABLE v
+ERROR 25P01: LOCK TABLE can only be used in transaction blocks
+
+> COMMENT ON VIEW v IS 'x'
+-- COMMENT
+
+> ALTER TABLE a RENAME TO b
+-- ALTER TABLE
+
+> DROP TABLE b
+-- DROP TABLE
+
+> DROP VIEW v
+ERROR 2BP01: cannot drop view v because other objects depend on it
+DETAIL: view w depends on view v
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> DROP VIEW v CASCADE
+NOTICE 00000: drop cascades to view w
+-- DROP VIEW
+
+> SET client_min_messages = error
+-- SET
+
+> DROP SCHEMA a365rg_self_ddl CASCADE
+-- DROP SCHEMA
+
+> RESET client_min_messages
+-- RESET
+
+> CREATE SCHEMA a365rg_self_security
+-- CREATE SCHEMA
+
+> SET search_path = a365rg_self_security
+-- SET
+
+> CREATE TABLE a (k int, s int)
+-- CREATE TABLE
+
+> CREATE VIEW v AS SELECT k, s FROM a
+-- CREATE VIEW
+
+> CREATE OR REPLACE VIEW v WITH (security_barrier, security_invoker) AS SELECT k, s FROM v WHERE k > 0 WITH LOCAL CHECK OPTION
+-- CREATE VIEW
+
+> UPDATE v SET k = 1
+ERROR 42P17: infinite recursion detected in rules for relation "v"
+
+> INSERT INTO v VALUES (1, 1)
+ERROR 42P17: infinite recursion detected in rules for relation "v"
+
+> CREATE OR REPLACE VIEW v AS SELECT k, s FROM v WHERE k IN (SELECT k FROM v)
+-- CREATE VIEW
+
+> SELECT * FROM v
+ERROR 42P17: infinite recursion detected in rules for relation "v"
+
+> UPDATE v SET k = 1
+ERROR 42P17: infinite recursion detected in rules for relation "v"
+
+> DELETE FROM v
+ERROR 42P17: infinite recursion detected in rules for relation "v"
+
+> SET client_min_messages = error
+-- SET
+
+> DROP SCHEMA a365rg_self_security CASCADE
+-- DROP SCHEMA
+
+> RESET client_min_messages
+-- RESET
+
+> CREATE SCHEMA a365rg_self_sub
+-- CREATE SCHEMA
+
+> SET search_path = a365rg_self_sub
+-- SET
+
+> CREATE TABLE a (k int, s int)
+-- CREATE TABLE
+
+> CREATE VIEW v AS SELECT k, s FROM a
+-- CREATE VIEW
+
+> CREATE OR REPLACE VIEW v AS SELECT k, s FROM a WHERE k IN (SELECT k FROM v)
+-- CREATE VIEW
+
+> SELECT * FROM v
+ERROR 42P17: infinite recursion detected in rules for relation "v"
+
+> UPDATE v SET k = 1
+ERROR 42P17: infinite recursion detected in rules for relation "v"
+
+> DELETE FROM v
+ERROR 42P17: infinite recursion detected in rules for relation "v"
+
+> SELECT pg_relation_is_updatable('v', false)
+pg_relation_is_updatable:int4
+28
+-- SELECT 1
+
+> SET client_min_messages = error
+-- SET
+
+> DROP SCHEMA a365rg_self_sub CASCADE
+-- DROP SCHEMA
+
+> RESET client_min_messages
+-- RESET
+
+> CREATE SCHEMA a365rg_two
+-- CREATE SCHEMA
+
+> SET search_path = a365rg_two
+-- SET
+
+> CREATE TABLE a (k int)
+-- CREATE TABLE
+
+> CREATE VIEW v AS SELECT k FROM a
+-- CREATE VIEW
+
+> CREATE VIEW w AS SELECT k FROM v
+-- CREATE VIEW
+
+> CREATE OR REPLACE VIEW v AS SELECT k FROM w
+-- CREATE VIEW
+
+> SELECT * FROM v
+ERROR 42P17: infinite recursion detected in rules for relation "v"
+
+> SELECT * FROM w
+ERROR 42P17: infinite recursion detected in rules for relation "w"
+
+> UPDATE v SET k = 1
+ERROR 42P17: infinite recursion detected in rules for relation "v"
+
+> UPDATE w SET k = 1
+ERROR 42P17: infinite recursion detected in rules for relation "w"
+
+> INSERT INTO v VALUES (1)
+ERROR 42P17: infinite recursion detected in rules for relation "v"
+
+> INSERT INTO w VALUES (1)
+ERROR 42P17: infinite recursion detected in rules for relation "w"
+
+> DELETE FROM v
+ERROR 42P17: infinite recursion detected in rules for relation "v"
+
+> DELETE FROM w
+ERROR 42P17: infinite recursion detected in rules for relation "w"
+
+> MERGE INTO w USING (VALUES (1)) x (i) ON w.k = x.i WHEN MATCHED THEN DELETE
+ERROR 42P17: infinite recursion detected in rules for relation "w"
+
+> SELECT table_name, is_updatable, is_insertable_into FROM information_schema.views WHERE table_schema = 'a365rg_two' ORDER BY 1
+table_name:name | is_updatable:varchar | is_insertable_into:varchar
+v | NO | NO
+w | NO | NO
+-- SELECT 2
+
+> LOCK v
+ERROR 25P01: LOCK TABLE can only be used in transaction blocks
+
+> COPY v FROM stdin
+>> 1
+ERROR 42809: cannot copy to view "v"
+HINT: To enable copying to a view, provide an INSTEAD OF INSERT trigger.
+
+> SET client_min_messages = error
+-- SET
+
+> DROP SCHEMA a365rg_two CASCADE
+-- DROP SCHEMA
+
+> RESET client_min_messages
+-- RESET
+
+> CREATE SCHEMA a365rg_three
+-- CREATE SCHEMA
+
+> SET search_path = a365rg_three
+-- SET
+
+> CREATE TABLE a (k int)
+-- CREATE TABLE
+
+> CREATE VIEW v1 AS SELECT k FROM a
+-- CREATE VIEW
+
+> CREATE VIEW v2 AS SELECT k FROM v1
+-- CREATE VIEW
+
+> CREATE VIEW v3 AS SELECT k FROM v2
+-- CREATE VIEW
+
+> CREATE OR REPLACE VIEW v1 AS SELECT k FROM v3
+-- CREATE VIEW
+
+> CREATE VIEW top AS SELECT k FROM v2
+-- CREATE VIEW
+
+> SELECT * FROM top
+ERROR 42P17: infinite recursion detected in rules for relation "v2"
+
+> UPDATE top SET k = 1
+ERROR 42P17: infinite recursion detected in rules for relation "v2"
+
+> UPDATE v3 SET k = 1
+ERROR 42P17: infinite recursion detected in rules for relation "v3"
+
+> INSERT INTO v2 VALUES (1)
+ERROR 42P17: infinite recursion detected in rules for relation "v2"
+
+> DELETE FROM v1
+ERROR 42P17: infinite recursion detected in rules for relation "v1"
+
+> SELECT pg_relation_is_updatable('top', true)
+pg_relation_is_updatable:int4
+0
+-- SELECT 1
+
+> SET client_min_messages = error
+-- SET
+
+> DROP SCHEMA a365rg_three CASCADE
+-- DROP SCHEMA
+
+> RESET client_min_messages
+-- RESET
+
+> CREATE SCHEMA a365rg_temp_seq
+-- CREATE SCHEMA
+
+> SET search_path = a365rg_temp_seq
+-- SET
+
+> CREATE SEQUENCE d
+-- CREATE SEQUENCE
+
+> CREATE TEMP VIEW d AS TABLE d
+-- CREATE VIEW
+
+> SELECT * FROM d
+last_value:int8 | log_cnt:int8 | is_called:bool
+1 | 0 | f
+-- SELECT 1
+
+> UPDATE d SET last_value = 2
+ERROR 55000: cannot update view "d"
+DETAIL: Views that do not select from a single table or view are not automatically updatable.
+HINT: To enable updating the view, provide an INSTEAD OF UPDATE trigger or an unconditional ON UPDATE DO INSTEAD rule.
+
+> INSERT INTO d DEFAULT VALUES
+ERROR 55000: cannot insert into view "d"
+DETAIL: Views that do not select from a single table or view are not automatically updatable.
+HINT: To enable inserting into the view, provide an INSTEAD OF INSERT trigger or an unconditional ON INSERT DO INSTEAD rule.
+
+> SELECT nextval('d')
+ERROR 42809: cannot open relation "d"
+DETAIL: This operation is not supported for views.
+
+> DROP VIEW d
+-- DROP VIEW
+
+> SET client_min_messages = error
+-- SET
+
+> DROP SCHEMA a365rg_temp_seq CASCADE
+-- DROP SCHEMA
+
+> RESET client_min_messages
+-- RESET
+
+> CREATE SCHEMA a365rg_temp_table
+-- CREATE SCHEMA
+
+> SET search_path = a365rg_temp_table
+-- SET
+
+> CREATE TABLE d (k int)
+-- CREATE TABLE
+
+> CREATE TEMP VIEW d AS TABLE d
+-- CREATE VIEW
+
+> UPDATE d SET k = 2
+-- UPDATE 0
+
+> SELECT * FROM d
+k:int4
+-- SELECT 0
+
+> CREATE OR REPLACE TEMP VIEW d AS TABLE pg_temp.d
+-- CREATE VIEW
+
+> UPDATE d SET k = 2
+ERROR 42P17: infinite recursion detected in rules for relation "d"
+
+> SELECT * FROM d
+ERROR 42P17: infinite recursion detected in rules for relation "d"
+
+> DROP VIEW pg_temp.d
+-- DROP VIEW
+
+> SET client_min_messages = error
+-- SET
+
+> DROP SCHEMA a365rg_temp_table CASCADE
+-- DROP SCHEMA
+
+> RESET client_min_messages
+-- RESET
+
+> CREATE SCHEMA a365rg_rename_ring
+-- CREATE SCHEMA
+
+> SET search_path = a365rg_rename_ring
+-- SET
+
+> CREATE TABLE a (k int)
+-- CREATE TABLE
+
+> CREATE VIEW v AS SELECT k FROM a
+-- CREATE VIEW
+
+> CREATE VIEW w AS SELECT k FROM v
+-- CREATE VIEW
+
+> ALTER VIEW v RENAME TO x
+-- ALTER VIEW
+
+> ALTER VIEW w RENAME TO v
+-- ALTER VIEW
+
+> UPDATE v SET k = 1
+-- UPDATE 0
+
+> SELECT * FROM v
+k:int4
+-- SELECT 0
+
+> SET client_min_messages = error
+-- SET
+
+> DROP SCHEMA a365rg_rename_ring CASCADE
+-- DROP SCHEMA
+
+> RESET client_min_messages
+-- RESET
+
+> CREATE SCHEMA a365rg_rule_self
+-- CREATE SCHEMA
+
+> SET search_path = a365rg_rule_self
+-- SET
+
+> CREATE TABLE a (k int)
+-- CREATE TABLE
+
+> CREATE VIEW v AS SELECT k FROM a
+-- CREATE VIEW
+
+> CREATE RULE r AS ON UPDATE TO v DO INSTEAD UPDATE v SET k = NEW.k
+-- CREATE RULE
+
+> CREATE RULE i AS ON INSERT TO v DO INSTEAD INSERT INTO v VALUES (NEW.k)
+-- CREATE RULE
+
+> CREATE RULE d AS ON DELETE TO v DO ALSO DELETE FROM v WHERE k = OLD.k
+-- CREATE RULE
+
+> UPDATE v SET k = 1
+ERROR 42P17: infinite recursion detected in rules for relation "v"
+
+> INSERT INTO v VALUES (1)
+ERROR 42P17: infinite recursion detected in rules for relation "v"
+
+> DELETE FROM v
+ERROR 42P17: infinite recursion detected in rules for relation "v"
+
+> SET client_min_messages = error
+-- SET
+
+> DROP SCHEMA a365rg_rule_self CASCADE
+-- DROP SCHEMA
+
+> RESET client_min_messages
+-- RESET
+
+> CREATE SCHEMA a365rg_rule_table
+-- CREATE SCHEMA
+
+> SET search_path = a365rg_rule_table
+-- SET
+
+> CREATE TABLE a (k int)
+-- CREATE TABLE
+
+> INSERT INTO a VALUES (1)
+-- INSERT 0 1
+
+> CREATE RULE r AS ON UPDATE TO a DO ALSO UPDATE a SET k = NEW.k
+-- CREATE RULE
+
+> CREATE RULE i AS ON INSERT TO a DO ALSO INSERT INTO a VALUES (NEW.k + 1)
+-- CREATE RULE
+
+> CREATE RULE d AS ON DELETE TO a DO INSTEAD DELETE FROM a
+-- CREATE RULE
+
+> UPDATE a SET k = 1
+ERROR 42P17: infinite recursion detected in rules for relation "a"
+
+> INSERT INTO a VALUES (1)
+ERROR 42P17: infinite recursion detected in rules for relation "a"
+
+> DELETE FROM a
+ERROR 42P17: infinite recursion detected in rules for relation "a"
+
+> CREATE VIEW v AS SELECT * FROM a
+-- CREATE VIEW
+
+> UPDATE v SET k = 2
+ERROR 42P17: infinite recursion detected in rules for relation "a"
+
+> INSERT INTO v VALUES (1)
+ERROR 42P17: infinite recursion detected in rules for relation "a"
+
+> DELETE FROM v
+ERROR 42P17: infinite recursion detected in rules for relation "a"
+
+> SET client_min_messages = error
+-- SET
+
+> DROP SCHEMA a365rg_rule_table CASCADE
+-- DROP SCHEMA
+
+> RESET client_min_messages
+-- RESET
+
+> CREATE SCHEMA a365rg_rule_two
+-- CREATE SCHEMA
+
+> SET search_path = a365rg_rule_two
+-- SET
+
+> CREATE TABLE a (k int)
+-- CREATE TABLE
+
+> CREATE TABLE b (k int)
+-- CREATE TABLE
+
+> INSERT INTO a VALUES (1)
+-- INSERT 0 1
+
+> CREATE RULE r AS ON UPDATE TO a DO ALSO UPDATE b SET k = NEW.k
+-- CREATE RULE
+
+> CREATE RULE r AS ON UPDATE TO b DO ALSO UPDATE a SET k = NEW.k
+-- CREATE RULE
+
+> UPDATE a SET k = 1
+ERROR 42P17: infinite recursion detected in rules for relation "a"
+
+> UPDATE b SET k = 1
+ERROR 42P17: infinite recursion detected in rules for relation "b"
+
+> CREATE VIEW v AS SELECT * FROM a
+-- CREATE VIEW
+
+> UPDATE v SET k = 1
+ERROR 42P17: infinite recursion detected in rules for relation "a"
+
+> CREATE RULE x AS ON DELETE TO a DO INSTEAD UPDATE v SET k = 0
+-- CREATE RULE
+
+> DELETE FROM a
+ERROR 42P17: infinite recursion detected in rules for relation "a"
+
+> DELETE FROM v
+ERROR 42P17: infinite recursion detected in rules for relation "a"
+
+> SET client_min_messages = error
+-- SET
+
+> DROP SCHEMA a365rg_rule_two CASCADE
+-- DROP SCHEMA
+
+> RESET client_min_messages
+-- RESET
+
+> CREATE SCHEMA a365rg_rule_view_mix
+-- CREATE SCHEMA
+
+> SET search_path = a365rg_rule_view_mix
+-- SET
+
+> CREATE TABLE a (k int)
+-- CREATE TABLE
+
+> CREATE VIEW v AS SELECT k FROM a
+-- CREATE VIEW
+
+> CREATE VIEW w AS SELECT k FROM v
+-- CREATE VIEW
+
+> CREATE RULE r AS ON UPDATE TO a DO ALSO UPDATE w SET k = NEW.k
+-- CREATE RULE
+
+> UPDATE w SET k = 1
+ERROR 42P17: infinite recursion detected in rules for relation "w"
+
+> UPDATE v SET k = 1
+ERROR 42P17: infinite recursion detected in rules for relation "v"
+
+> UPDATE a SET k = 1
+ERROR 42P17: infinite recursion detected in rules for relation "a"
+
+> CREATE RULE i AS ON INSERT TO v DO INSTEAD INSERT INTO w VALUES (NEW.k)
+-- CREATE RULE
+
+> INSERT INTO w VALUES (1)
+ERROR 42P17: infinite recursion detected in rules for relation "w"
+
+> INSERT INTO v VALUES (1)
+ERROR 42P17: infinite recursion detected in rules for relation "v"
+
+> SET client_min_messages = error
+-- SET
+
+> DROP SCHEMA a365rg_rule_view_mix CASCADE
+-- DROP SCHEMA
+
+> RESET client_min_messages
+-- RESET
+
+> CREATE SCHEMA a365rg_rule_with_self_view
+-- CREATE SCHEMA
+
+> SET search_path = a365rg_rule_with_self_view
+-- SET
+
+> CREATE TABLE a (k int)
+-- CREATE TABLE
+
+> CREATE TABLE t (k int)
+-- CREATE TABLE
+
+> INSERT INTO t VALUES (1)
+-- INSERT 0 1
+
+> CREATE VIEW v AS SELECT k FROM a
+-- CREATE VIEW
+
+> CREATE OR REPLACE VIEW v AS SELECT k FROM v
+-- CREATE VIEW
+
+> CREATE RULE r AS ON DELETE TO t DO ALSO DELETE FROM v
+-- CREATE RULE
+
+> DELETE FROM t
+ERROR 42P17: infinite recursion detected in rules for relation "v"
+
+> CREATE RULE r2 AS ON UPDATE TO t DO ALSO SELECT * FROM v
+-- CREATE RULE
+
+> UPDATE t SET k = 2
+ERROR 42P17: infinite recursion detected in rules for relation "v"
+
+> CREATE RULE rr AS ON UPDATE TO v DO INSTEAD NOTHING
+-- CREATE RULE
+
+> UPDATE v SET k = 1
+-- UPDATE 0
+
+> CREATE RULE ri AS ON INSERT TO v DO INSTEAD INSERT INTO t VALUES (NEW.k)
+-- CREATE RULE
+
+> INSERT INTO v VALUES (5)
+-- INSERT 0 1
+
+> SELECT * FROM t
+k:int4
+1
+5
+-- SELECT 2
+
+> CREATE RULE rd AS ON DELETE TO v DO INSTEAD DELETE FROM t WHERE k = OLD.k
+-- CREATE RULE
+
+> DELETE FROM v
+ERROR 42P17: infinite recursion detected in rules for relation "v"
+
+> CREATE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'
+-- CREATE FUNCTION
+
+> DROP RULE rr ON v
+-- DROP RULE
+
+> CREATE TRIGGER z INSTEAD OF UPDATE ON v FOR EACH ROW EXECUTE FUNCTION tf()
+-- CREATE TRIGGER
+
+> UPDATE v SET k = 1
+ERROR 42P17: infinite recursion detected in rules for relation "v"
+
+> SET client_min_messages = error
+-- SET
+
+> DROP SCHEMA a365rg_rule_with_self_view CASCADE
+-- DROP SCHEMA
+
+> RESET client_min_messages
+-- RESET
+
+> CREATE SCHEMA a365rg_policy_self
+-- CREATE SCHEMA
+
+> SET search_path = a365rg_policy_self
+-- SET
+
+> CREATE ROLE a365rg_u
+-- CREATE ROLE
+
+> GRANT ALL ON SCHEMA a365rg_policy_self TO a365rg_u
+-- GRANT
+
+> SET ROLE a365rg_u
+-- SET
+
+> CREATE TABLE a (k int)
+-- CREATE TABLE
+
+> ALTER TABLE a ENABLE ROW LEVEL SECURITY
+-- ALTER TABLE
+
+> ALTER TABLE a FORCE ROW LEVEL SECURITY
+-- ALTER TABLE
+
+> CREATE POLICY p ON a USING (k IN (SELECT k FROM a))
+-- CREATE POLICY
+
+> SELECT * FROM a
+ERROR 42P17: infinite recursion detected in policy for relation "a"
+
+> UPDATE a SET k = 1
+ERROR 42P17: infinite recursion detected in policy for relation "a"
+
+> INSERT INTO a VALUES (1)
+ERROR 42P17: infinite recursion detected in policy for relation "a"
+
+> DELETE FROM a
+ERROR 42P17: infinite recursion detected in policy for relation "a"
+
+> CREATE VIEW v AS SELECT * FROM a
+-- CREATE VIEW
+
+> SELECT * FROM v
+ERROR 42P17: infinite recursion detected in policy for relation "a"
+
+> UPDATE v SET k = 1
+ERROR 42P17: infinite recursion detected in policy for relation "a"
+
+> RESET ROLE
+-- RESET
+
+> DROP OWNED BY a365rg_u CASCADE
+-- DROP OWNED
+
+> DROP ROLE a365rg_u
+-- DROP ROLE
+
+> SET client_min_messages = error
+-- SET
+
+> DROP SCHEMA a365rg_policy_self CASCADE
+-- DROP SCHEMA
+
+> RESET client_min_messages
+-- RESET
+
+> CREATE SCHEMA a365rg_policy_two
+-- CREATE SCHEMA
+
+> SET search_path = a365rg_policy_two
+-- SET
+
+> CREATE ROLE a365rg_u
+-- CREATE ROLE
+
+> GRANT ALL ON SCHEMA a365rg_policy_two TO a365rg_u
+-- GRANT
+
+> SET ROLE a365rg_u
+-- SET
+
+> CREATE TABLE a (k int)
+-- CREATE TABLE
+
+> CREATE TABLE b (k int)
+-- CREATE TABLE
+
+> ALTER TABLE a ENABLE ROW LEVEL SECURITY
+-- ALTER TABLE
+
+> ALTER TABLE a FORCE ROW LEVEL SECURITY
+-- ALTER TABLE
+
+> ALTER TABLE b ENABLE ROW LEVEL SECURITY
+-- ALTER TABLE
+
+> ALTER TABLE b FORCE ROW LEVEL SECURITY
+-- ALTER TABLE
+
+> CREATE VIEW vb AS SELECT * FROM b
+-- CREATE VIEW
+
+> CREATE POLICY p ON a USING (k IN (SELECT k FROM vb))
+-- CREATE POLICY
+
+> CREATE POLICY p ON b USING (EXISTS (SELECT FROM a))
+-- CREATE POLICY
+
+> SELECT * FROM a
+ERROR 42P17: infinite recursion detected in policy for relation "a"
+
+> UPDATE b SET k = 1
+ERROR 42P17: infinite recursion detected in policy for relation "b"
+
+> INSERT INTO a VALUES (1)
+ERROR 42P17: infinite recursion detected in policy for relation "a"
+
+> DELETE FROM vb
+ERROR 42P17: infinite recursion detected in policy for relation "b"
+
+> CREATE VIEW va AS SELECT * FROM a
+-- CREATE VIEW
+
+> CREATE OR REPLACE VIEW va AS SELECT * FROM va
+-- CREATE VIEW
+
+> ALTER POLICY p ON b USING (EXISTS (SELECT FROM va))
+-- ALTER POLICY
+
+> SELECT * FROM b
+ERROR 42P17: infinite recursion detected in rules for relation "va"
+
+> UPDATE b SET k = 1
+ERROR 42P17: infinite recursion detected in rules for relation "va"
+
+> RESET ROLE
+-- RESET
+
+> DROP OWNED BY a365rg_u CASCADE
+-- DROP OWNED
+
+> DROP ROLE a365rg_u
+-- DROP ROLE
+
+> SET client_min_messages = error
+-- SET
+
+> DROP SCHEMA a365rg_policy_two CASCADE
+-- DROP SCHEMA
+
+> RESET client_min_messages
+-- RESET
+
+> CREATE SCHEMA a365rg_fn_inline_set
+-- CREATE SCHEMA
+
+> SET search_path = a365rg_fn_inline_set
+-- SET
+
+> CREATE FUNCTION s(int) RETURNS SETOF int LANGUAGE sql STABLE AS 'SELECT $1'
+-- CREATE FUNCTION
+
+> CREATE OR REPLACE FUNCTION s(int) RETURNS SETOF int LANGUAGE sql STABLE AS 'SELECT * FROM s($1)'
+-- CREATE FUNCTION
+
+> SELECT public.a365rg_tried($$SELECT * FROM s(1)$$)
+a365rg_tried:text
+54001 stack depth limit exceeded
+-- SELECT 1
+
+> SELECT public.a365rg_tried($$SELECT s(1)$$)
+a365rg_tried:text
+54001 stack depth limit exceeded
+-- SELECT 1
+
+> CREATE VIEW v AS SELECT * FROM s(1)
+-- CREATE VIEW
+
+> SELECT public.a365rg_tried($$SELECT * FROM v$$)
+a365rg_tried:text
+54001 stack depth limit exceeded
+-- SELECT 1
+
+> SET client_min_messages = error
+-- SET
+
+> DROP SCHEMA a365rg_fn_inline_set CASCADE
+-- DROP SCHEMA
+
+> RESET client_min_messages
+-- RESET
+
+> CREATE SCHEMA a365rg_default_ring
+-- CREATE SCHEMA
+
+> SET search_path = a365rg_default_ring
+-- SET
+
+> CREATE TABLE t (a int, b int)
+-- CREATE TABLE
+
+> CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'INSERT INTO t (b) VALUES (1) RETURNING a'
+-- CREATE FUNCTION
+
+> ALTER TABLE t ALTER a SET DEFAULT f()
+-- ALTER TABLE
+
+> SELECT public.a365rg_tried($$INSERT INTO t (b) VALUES (1)$$)
+a365rg_tried:text
+54001 stack depth limit exceeded
+-- SELECT 1
+
+> SELECT public.a365rg_tried($$INSERT INTO t DEFAULT VALUES$$)
+a365rg_tried:text
+54001 stack depth limit exceeded
+-- SELECT 1
+
+> CREATE FUNCTION g() RETURNS int LANGUAGE plpgsql AS 'BEGIN INSERT INTO t (b) VALUES (1); RETURN 1; END'
+-- CREATE FUNCTION
+
+> ALTER TABLE t ALTER a SET DEFAULT g()
+-- ALTER TABLE
+
+> SELECT public.a365rg_tried($$INSERT INTO t (b) VALUES (1)$$)
+a365rg_tried:text
+54001 stack depth limit exceeded
+-- SELECT 1
+
+> SET client_min_messages = error
+-- SET
+
+> DROP SCHEMA a365rg_default_ring CASCADE
+-- DROP SCHEMA
+
+> RESET client_min_messages
+-- RESET
+
+> CREATE SCHEMA a365rg_check_ring
+-- CREATE SCHEMA
+
+> SET search_path = a365rg_check_ring
+-- SET
+
+> CREATE TABLE t (a int)
+-- CREATE TABLE
+
+> CREATE FUNCTION f(int) RETURNS bool LANGUAGE plpgsql AS 'BEGIN INSERT INTO t VALUES ($1 + 1); RETURN true; END'
+-- CREATE FUNCTION
+
+> ALTER TABLE t ADD CHECK (f(a))
+-- ALTER TABLE
+
+> SELECT public.a365rg_tried($$INSERT INTO t VALUES (1)$$)
+a365rg_tried:text
+54001 stack depth limit exceeded
+-- SELECT 1
+
+> CREATE TABLE g (a int)
+-- CREATE TABLE
+
+> CREATE FUNCTION gg(g) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 1'
+-- CREATE FUNCTION
+
+> ALTER TABLE g ADD b int GENERATED ALWAYS AS (gg(g)) STORED
+ERROR 42P17: cannot use whole-row variable in column generation expression
+DETAIL: This would cause the generated column to depend on its own value.
+
+> ALTER TABLE g ADD c int
+-- ALTER TABLE
+
+> CREATE FUNCTION g3(int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS 'BEGIN INSERT INTO g VALUES (1); RETURN 1; END'
+-- CREATE FUNCTION
+
+> ALTER TABLE g ADD d int GENERATED ALWAYS AS (g3(a)) STORED
+-- ALTER TABLE
+
+> INSERT INTO g VALUES (1)
+ERROR 0A000: INSERT is not allowed in a non-volatile function
+CONTEXT: SQL statement "INSERT INTO g VALUES (1)"
+CONTEXT: PL/pgSQL function g3(integer) line 1 at SQL statement
+
+> ALTER TABLE g ADD e int GENERATED ALWAYS AS (e + 1) STORED
+ERROR 42P17: cannot use generated column "e" in column generation expression
+DETAIL: A generated column cannot reference another generated column.
+
+> ALTER TABLE g ADD h int GENERATED ALWAYS AS (d + 1) STORED
+ERROR 42P17: cannot use generated column "d" in column generation expression
+DETAIL: A generated column cannot reference another generated column.
+
+> SET client_min_messages = error
+-- SET
+
+> DROP SCHEMA a365rg_check_ring CASCADE
+-- DROP SCHEMA
+
+> RESET client_min_messages
+-- RESET
+
+> CREATE SCHEMA a365rg_trigger_ring
+-- CREATE SCHEMA
+
+> SET search_path = a365rg_trigger_ring
+-- SET
+
+> CREATE TABLE t (a int)
+-- CREATE TABLE
+
+> CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN INSERT INTO t VALUES (NEW.a + 1); RETURN NEW; END'
+-- CREATE FUNCTION
+
+> CREATE TRIGGER z BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f()
+-- CREATE TRIGGER
+
+> SELECT public.a365rg_tried($$INSERT INTO t VALUES (1)$$)
+a365rg_tried:text
+54001 stack depth limit exceeded
+-- SELECT 1
+
+> DROP TRIGGER z ON t
+-- DROP TRIGGER
+
+> CREATE TRIGGER z AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f()
+-- CREATE TRIGGER
+
+> SELECT public.a365rg_tried($$INSERT INTO t VALUES (1)$$)
+a365rg_tried:text
+54001 stack depth limit exceeded
+-- SELECT 1
+
+> SET client_min_messages = error
+-- SET
+
+> DROP SCHEMA a365rg_trigger_ring CASCADE
+-- DROP SCHEMA
+
+> RESET client_min_messages
+-- RESET
+
+> CREATE SCHEMA a365rg_cursor_self
+-- CREATE SCHEMA
+
+> SET search_path = a365rg_cursor_self
+-- SET
+
+> CREATE FUNCTION f() RETURNS SETOF int LANGUAGE plpgsql AS 'BEGIN RETURN QUERY SELECT f(); END'
+-- CREATE FUNCTION
+
+> SELECT public.a365rg_tried($$SELECT f()$$)
+a365rg_tried:text
+54001 stack depth limit exceeded
+-- SELECT 1
+
+> SELECT public.a365rg_tried($$SELECT * FROM f()$$)
+a365rg_tried:text
+54001 stack depth limit exceeded
+-- SELECT 1
+
+> CREATE PROCEDURE pr() LANGUAGE plpgsql AS 'BEGIN CALL pr(); END'
+-- CREATE PROCEDURE
+
+> SELECT public.a365rg_tried($$CALL pr()$$)
+a365rg_tried:text
+54001 stack depth limit exceeded
+-- SELECT 1
+
+> CREATE PROCEDURE ps() LANGUAGE sql AS 'CALL ps()'
+-- CREATE PROCEDURE
+
+> SELECT public.a365rg_tried($$CALL ps()$$)
+a365rg_tried:text
+54001 stack depth limit exceeded
+-- SELECT 1
+
+> SELECT public.a365rg_tried($$DO 'BEGIN CALL ps(); END'$$)
+a365rg_tried:text
+54001 stack depth limit exceeded
+-- SELECT 1
+
+> SET client_min_messages = error
+-- SET
+
+> DROP SCHEMA a365rg_cursor_self CASCADE
+-- DROP SCHEMA
+
+> RESET client_min_messages
+-- RESET
+
+> DROP FUNCTION public.a365rg_tried(text)
+-- DROP FUNCTION
+

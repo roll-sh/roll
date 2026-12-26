@@ -1984,8 +1984,11 @@ impl Engine {
             .values()
             .filter(|t| {
                 let Some(key) = &t.partkey else { return false };
-                key.strategy != partition::PartStrategy::Hash
-                    && !cat.partition_old_order.contains(&t.oid)
+                // (A hash table's rows go by the labels' text: one renamed since is elsewhere.)
+                if key.strategy == partition::PartStrategy::Hash {
+                    return !cat.partition_old_order.contains(&t.oid) && key.cols.iter().any(|k| partition::holds_enum(&k.ty));
+                }
+                !cat.partition_old_order.contains(&t.oid)
                     && partition::key_collations(cat, t).iter().zip(&key.cols).any(|(c, k)| {
                         c.as_ref().is_some_and(|c| partition::comparator_fn(c).is_none())
                             && (!k.ty.collatable()
@@ -2215,7 +2218,19 @@ impl Engine {
             s.apply_begin();
             let agree = s.apply_step(|ctx| {
                 crate::session::maintain::as_owner(ctx, t.owner, |_| Ok(partition::bounds_agree(&cat, t, partition::key_collations(&cat, t))))
-            })?;
+            });
+            let agree = match agree {
+                Ok(agree) => agree,
+                Err(e) if self.passing(&e) => return Err(e),
+                // (Its key's comparison function fails: no statement reads the table before that is
+                // mended. The database opens.)
+                Err(e) => {
+                    warn!(database = %db.name, table = %name(t), error = %e.message, "a partitioned table's bounds could not be compared: it is left in the order builds before gave its key");
+                    s.apply_commit()?;
+                    stay.push(t.oid);
+                    continue;
+                }
+            };
             if agree {
                 for leaf in cat.inheritors(t.oid).into_iter().skip(1).filter_map(|o| cat.table(o)) {
                     if leaf.partkey.is_some() || leaf.foreign.is_some() {
@@ -2236,7 +2251,9 @@ impl Engine {
             }
             s.apply_commit()?;
             if !agree || misplaced > 0 {
+                let hashed = t.partkey.as_ref().is_some_and(|k| k.strategy == partition::PartStrategy::Hash);
                 let how = match agree {
+                    _ if hashed => "a new table made from its dump has each where its value belongs (labels of its enum were renamed)",
                     true => "a new table made from its dump follows the type's order",
                     false => "its bounds cross in the type's order, so a new table needs other ones",
                 };
@@ -2244,10 +2261,38 @@ impl Engine {
                 stay.push(t.oid);
             }
         }
-        if stay.is_empty() {
+        if !stay.is_empty() {
+            Self::change_catalog(db, "the partition order", |c| c.partition_old_order.extend(stay.iter().copied()))?;
+        }
+        // An empty table needn't follow rows of the hash before (`PartKey::hash`): it is as a new one. (What a
+        // prepared transaction put there isn't seen here.)
+        if db.twophase().in_database(db.oid) > 0 {
             return Ok(());
         }
-        Self::change_catalog(db, "the partition order", |c| c.partition_old_order.extend(stay.iter().copied()))
+        let cat = db.catalog();
+        let mut s = self.upgrade_session(db)?;
+        s.apply_begin();
+        let empty = s.apply_step(|ctx| {
+            let mut out = Vec::new();
+            for t in cat.tables.values().filter(|t| partition::with_key_hash(&cat, t).is_some()) {
+                let leaves = cat.inheritors(t.oid).into_iter().filter_map(|o| cat.table(o)).filter(|l| l.partkey.is_none());
+                if crate::exec::dml::hold_no_row(leaves, ctx)? {
+                    out.push(t.oid);
+                }
+            }
+            Ok(out)
+        })?;
+        s.apply_commit()?;
+        if empty.is_empty() {
+            return Ok(());
+        }
+        Self::change_catalog(db, "the hash of empty partitioned tables", |c| {
+            for oid in &empty {
+                if let Some(t) = c.table(*oid).and_then(|t| partition::with_key_hash(c, t)) {
+                    c.put_table(t);
+                }
+            }
+        })
     }
 
     /// Commit `f`'s change of `db`'s catalog.

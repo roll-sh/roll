@@ -208,14 +208,17 @@ impl Binder<'_, '_> {
             .filter(|o| *o != cur.oid)
             .filter_map(|o| self.cat.table(o).and_then(|s| s.partbound.clone()))
             .collect();
+        let colls = crate::catalog::partition::key_collations(&self.cat, parent);
         Ok(Some(PartLevel {
             strategy: key.strategy,
             key: self.partition_key(parent, t)?,
             types: self.partition_types(parent),
             bound,
             siblings,
-            colls: crate::catalog::partition::key_collations(&self.cat, parent),
-            old_order: self.cat.partition_old_order.contains(&parent.oid),
+            // (`partition::keeps_old_places`, the collations at hand.)
+            old_order: self.cat.partition_old_order.contains(&parent.oid) || colls.iter().flatten().any(|c| c.legacy_hash),
+            colls,
+            unhashable: crate::catalog::partition::unhashable(&self.cat, parent, &self.ctx.search_path),
             raw: self.raw_key(parent, t)?,
             parent: parent.clone(),
         }))
@@ -327,14 +330,18 @@ impl Binder<'_, '_> {
             };
             parts.push((bound, target));
         }
+        // (FormPartitionKeyDatum sets the key's expressions up for the rows it routes.)
+        let exprs = self.partition_key(p, root)?;
+        self.note_calls(&exprs);
         Ok(PartRouter {
             table: p.clone(),
             strategy: key.strategy,
-            key: self.partition_key(p, root)?,
+            key: exprs,
             key_names,
             types: self.partition_types(p),
             parts,
             colls: crate::catalog::partition::key_collations(&self.cat, p),
+            unhashable: crate::catalog::partition::unhashable(&self.cat, p, &self.ctx.search_path),
         })
     }
 }
@@ -590,8 +597,9 @@ pub fn check_levels(
 ) -> Result<bool> {
     for l in levels {
         let key = key_of(&l.key)?;
+        crate::catalog::partition::check_hashable(&l.unhashable, &key)?;
         let _g = crate::catalog::partition::under(l.colls.clone());
-        if !crate::catalog::partition::fits(&l.bound, &l.siblings, &key, &l.types) {
+        if !crate::catalog::partition::compared(Ok(crate::catalog::partition::fits(&l.bound, &l.siblings, &key, &l.types)))? {
             return Ok(false);
         }
     }

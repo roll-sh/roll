@@ -6443,7 +6443,13 @@ impl Builder<'_, '_> {
         }
     }
 
+    /// The node of a plan and of everything below it. (A level takes more than 30 KB: a plan
+    /// of nested views, each planned as a subquery, is deeper than a thread's stack.)
     fn convert(&mut self, p: &Arc<Plan>) -> Built {
+        crate::stack::grow(|| self.convert_here(p))
+    }
+
+    fn convert_here(&mut self, p: &Arc<Plan>) -> Built {
         let key = addr(p);
         match &**p {
             Plan::Context { input, .. } => self.convert(input),

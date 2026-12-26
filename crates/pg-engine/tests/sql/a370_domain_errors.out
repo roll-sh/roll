@@ -1,0 +1,292 @@
+> create domain dj as jsonb
+-- CREATE DOMAIN
+
+> create domain di as int
+-- CREATE DOMAIN
+
+> create domain dt as text
+-- CREATE DOMAIN
+
+> create domain da as int[]
+-- CREATE DOMAIN
+
+> create domain dp as point
+-- CREATE DOMAIN
+
+> create table q (j dj, i di, t dt, a da, p dp, n int)
+-- CREATE TABLE
+
+> insert into q values ('1', 1, 'x', '{1}', '(1,1)', 1)
+-- INSERT 0 1
+
+> select min(j) from q
+ERROR 42883: function min(dj) does not exist (at 8)
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+
+> select sum(t) over () from q
+ERROR 42883: function sum(dt) does not exist (at 8)
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+
+> select nofn(i, t, n, a) from q
+ERROR 42883: function nofn(di, dt, integer, da) does not exist (at 8)
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+
+> select lower(i) from q
+ERROR 42883: function lower(di) does not exist (at 8)
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+
+> select nofn(x => i) from q
+ERROR 42883: function nofn(x => di) does not exist (at 8)
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+
+> select i || i from q
+ERROR 42883: operator does not exist: di || di (at 10)
+HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
+
+> select j + 1 from q
+ERROR 42883: operator does not exist: dj + integer (at 10)
+HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
+
+> select -t from q
+ERROR 42883: operator does not exist: - dt (at 8)
+HINT: No operator matches the given name and argument type. You might need to add an explicit type cast.
+
+> select i operator(pg_catalog.||) i from q
+ERROR 42883: operator does not exist: di pg_catalog.|| di (at 10)
+HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
+
+> select nullif(p, p) from q
+ERROR 42883: operator does not exist: dp = dp (at 8)
+HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
+
+> select p is distinct from p from q
+ERROR 42883: operator does not exist: dp = dp (at 10)
+HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
+
+> select date_trunc('day', i) from q
+ERROR 42883: function date_trunc(unknown, di) does not exist (at 8)
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+
+> select nofn(array[i]) from q
+ERROR 42883: function nofn(di[]) does not exist (at 8)
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+
+> select a[1]::dt + 1 from q
+ERROR 42883: operator does not exist: dt + integer (at 17)
+HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
+
+> select nofn('1'::di + 1)
+ERROR 42883: function nofn(integer) does not exist (at 8)
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+
+> select i::jsonb from q
+ERROR 42846: cannot cast type di to jsonb (at 9)
+
+> select p::int from q
+ERROR 42846: cannot cast type dp to integer (at 9)
+
+> select n::point from q
+ERROR 42846: cannot cast type integer to point (at 9)
+
+> insert into q (n) values ('1'::dj)
+ERROR 42804: column "n" is of type integer but expression is of type dj (at 27)
+HINT: You will need to rewrite or cast the expression.
+
+> insert into q (n) select j from q
+ERROR 42804: column "n" is of type integer but expression is of type dj (at 26)
+HINT: You will need to rewrite or cast the expression.
+
+> update q set i = t
+ERROR 42804: column "i" is of type di but expression is of type dt (at 18)
+HINT: You will need to rewrite or cast the expression.
+
+> update q set n = j
+ERROR 42804: column "n" is of type integer but expression is of type dj (at 18)
+HINT: You will need to rewrite or cast the expression.
+
+> select * from q where i
+ERROR 42804: argument of WHERE must be type boolean, not type di (at 23)
+
+> select * from q where t limit 1
+ERROR 42804: argument of WHERE must be type boolean, not type dt (at 23)
+
+> select case when i then 1 end from q
+ERROR 42804: argument of CASE/WHEN must be type boolean, not type di (at 18)
+
+> select * from q limit i
+ERROR 42P10: argument of LIMIT must not contain variables (at 23)
+
+> select i in (j) from q
+ERROR 42883: operator does not exist: di = dj (at 10)
+HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
+
+> select i from q union select j from q
+ERROR 42804: UNION types integer and jsonb cannot be matched (at 30)
+
+> select coalesce(i, a) from q
+ERROR 42804: COALESCE types integer and integer[] cannot be matched (at 20)
+
+> select greatest(i, j) from q
+ERROR 42804: GREATEST types integer and jsonb cannot be matched (at 20)
+
+> select distinct p from q
+ERROR 42883: could not identify an equality operator for type dp (at 17)
+
+> select p from q order by p
+ERROR 42883: could not identify an ordering operator for type dp (at 26)
+HINT: Use an explicit ordering operator or modify the query.
+
+> select p from q group by p
+ERROR 42883: could not identify an equality operator for type dp (at 26)
+
+> select p = p from q
+ERROR 42883: operator does not exist: dp = dp (at 10)
+HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
+
+> select count(distinct p) from q
+ERROR 42883: could not identify an equality operator for type dp (at 23)
+
+> select rank() over (partition by p) from q
+ERROR 42883: could not identify an equality operator for type dp (at 34)
+
+> create function ff(di) returns int language sql as 'select $1'
+-- CREATE FUNCTION
+
+> select ff(t) from q
+ERROR 42883: function ff(dt) does not exist (at 8)
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+
+> select ff(j) from q
+ERROR 42883: function ff(dj) does not exist (at 8)
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+
+> alter table q add nn dj default 5
+ERROR 42804: column "nn" is of type dj but default expression is of type integer
+HINT: You will need to rewrite or cast the expression.
+
+> alter table q alter i type point
+ERROR 42804: column "i" cannot be cast automatically to type point
+HINT: You might need to specify "USING i::point".
+
+> create index on q using gist (t)
+ERROR 42704: data type dt has no default operator class for access method "gist"
+HINT: You must specify an operator class for the index or define a default operator class for the data type.
+
+> create index on q using brin (j)
+ERROR 42704: data type dj has no default operator class for access method "brin"
+HINT: You must specify an operator class for the index or define a default operator class for the data type.
+
+> create index on q (p)
+ERROR 42704: data type dp has no default operator class for access method "btree"
+HINT: You must specify an operator class for the index or define a default operator class for the data type.
+
+> create table z (p dp primary key)
+ERROR 42704: data type dp has no default operator class for access method "btree"
+HINT: You must specify an operator class for the index or define a default operator class for the data type.
+
+> create index on q (i collate "C")
+ERROR 42804: collations are not supported by type public.di
+
+> select sum(i), max(t), i + 1 from q group by i
+sum:int8 | max:text | ?column?:int4
+1 | x | 2
+-- SELECT 1
+
+> create type cc as (a int)
+-- CREATE TYPE
+
+> create domain da as int[]
+ERROR 42710: type "da" already exists
+
+> create table de1 (a dj default 5)
+ERROR 42804: column "a" is of type dj but default expression is of type integer
+HINT: You will need to rewrite or cast the expression.
+
+> create table de2 (a int, b dj generated always as (a) stored)
+ERROR 42804: column "b" is of type dj but default expression is of type integer
+HINT: You will need to rewrite or cast the expression.
+
+> create table de (a int)
+-- CREATE TABLE
+
+> alter table de add b da default 5
+ERROR 42804: column "b" is of type da but default expression is of type integer
+HINT: You will need to rewrite or cast the expression.
+
+> alter table de add c di
+-- ALTER TABLE
+
+> alter table de alter c set default '1'::jsonb
+ERROR 42804: column "c" is of type di but default expression is of type jsonb
+HINT: You will need to rewrite or cast the expression.
+
+> create domain dk as dj default 5
+ERROR 42804: column "dk" is of type dj but default expression is of type integer
+HINT: You will need to rewrite or cast the expression.
+
+> create table de3 (a di default point(1,1))
+ERROR 42804: column "a" is of type di but default expression is of type point
+HINT: You will need to rewrite or cast the expression.
+
+> create table de4 (a dj[] default 7)
+ERROR 42804: column "a" is of type dj[] but default expression is of type integer
+HINT: You will need to rewrite or cast the expression.
+
+> create domain dl as varchar(3) default 5
+-- CREATE DOMAIN
+
+> create domain dm as int default point(1,1)
+ERROR 42804: column "dm" is of type integer but default expression is of type point
+HINT: You will need to rewrite or cast the expression.
+
+> create table iv (k int2vector, n int)
+-- CREATE TABLE
+
+> insert into iv values ('1 2', 1), ('1 3', 2), ('0', 3), ('1 2', 4)
+-- INSERT 0 4
+
+> create index iv_k on iv (k)
+-- CREATE INDEX
+
+> create unique index iv_u on iv (k, n)
+-- CREATE INDEX
+
+> set enable_seqscan = off
+-- SET
+
+> explain (costs off) select k from iv where k = '1 2'
+QUERY PLAN:text
+Index Only Scan using iv_u on iv
+  Index Cond: (k = '1 2'::int2vector)
+-- EXPLAIN
+
+> select n from iv where k = '1 2' order by n
+n:int4
+1
+4
+-- SELECT 2
+
+> select k, n from iv order by k, n
+k:22 | n:int4
+0 | 3
+1 2 | 1
+1 2 | 4
+1 3 | 2
+-- SELECT 4
+
+> select k, count(*) from iv group by k order by k
+k:22 | count:int8
+0 | 1
+1 2 | 2
+1 3 | 1
+-- SELECT 3
+
+> select indexrelid::regclass, opcname from pg_index i join pg_opclass o on o.oid = indclass[0] where indrelid = 'iv'::regclass order by 1
+indexrelid:regclass | opcname:name
+iv_k | array_ops
+iv_u | array_ops
+-- SELECT 2
+
+> create index on iv using hash (k)
+-- CREATE INDEX
+

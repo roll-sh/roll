@@ -775,7 +775,11 @@ impl Session {
                     )
                     .detail(format!("Column \"{}\" is a generated column.", t.columns[i].name)));
                 }
-                Ok(Some(b.coerce_bool(e, "WHERE")?))
+                let e = b.coerce_bool(e, "WHERE")?;
+                // (Its functions; the columns are COPY's own.)
+                b.perms.rels.clear();
+                b.check_perms()?;
+                Ok(Some(e))
             })?;
             let mut cin = CopyIn {
                 table: t,

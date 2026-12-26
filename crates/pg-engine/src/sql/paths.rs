@@ -4483,6 +4483,20 @@ fn fill_bounds(ii: &IndexInfo, quals: &[IClause], from: usize, b: &mut IndexBoun
                 }
                 continue;
             }
+            // (A timestamptz column against a timestamp or a date, or the other way round: ends that
+            // hold every value the comparison can pass, inclusive, as above.)
+            if usable(v)
+                && let Some(lo) = crate::sql::func::ops::tz_bound(&kt, v, false)
+                && let Some(hi) = crate::sql::func::ops::tz_bound(&kt, v, true)
+            {
+                if matches!(*op, ">" | ">=" | "=") {
+                    b.lower = Some((lo, true));
+                }
+                if matches!(*op, "<" | "<=" | "=") {
+                    b.upper = Some((hi, true));
+                }
+                continue;
+            }
             if !usable(v) || !(probe_ok(&kt, &v.ty()) || bpchar_range_ok(ii, col, &kt, &v.ty())) {
                 continue;
             }
@@ -5736,6 +5750,16 @@ impl Planner<'_, '_> {
         }
     }
 
+    /// A filter's quals in the order they are checked (order_qual_clauses).
+    fn order_filter(&self, input: &Plan, pred: &mut Expr) {
+        if matches!(pred, Expr::And(_)) {
+            let mut parts = Vec::new();
+            crate::sql::binder::optimize::conjuncts(pred.clone(), &mut parts);
+            let secured = Some(crate::sql::binder::optimize::level_secured(input));
+            *pred = Expr::And(crate::sql::binder::optimize::order_qual_clauses(parts, secured, self.ctx));
+        }
+    }
+
     fn walk_node(&self, p: &mut Plan, needed: &[bool], lim: Option<(f64, f64)>) {
         // (A filter's cost is for the join right under it only.)
         if !matches!(p, Plan::Join { .. }) {
@@ -5771,12 +5795,15 @@ impl Planner<'_, '_> {
             && matches!(&**input, Plan::Join { params, kind, .. } if params.is_empty() && *kind != JoinKind::Inner)
         {
             self.post_cost.set(costs::qual_cost(pred));
-            if matches!(pred, Expr::And(_)) {
-                let mut parts = Vec::new();
-                crate::sql::binder::optimize::conjuncts(pred.clone(), &mut parts);
-                let secured = Some(crate::sql::binder::optimize::level_secured(input));
-                *pred = Expr::And(crate::sql::binder::optimize::order_qual_clauses(parts, secured, self.ctx));
-            }
+            self.order_filter(input, pred);
+        }
+        // (The quals of a set operation's scan, a VALUES list's, a function's, a CTE's or a sub-select's: create_scan_plan's
+        // order. A table's, a join's and a HAVING's have theirs. One that holds a policy's stays as it was put together.)
+        if let Plan::Filter { input, pred } = p
+            && !matches!(&**input, Plan::Scan(_) | Plan::Join { .. } | Plan::Agg { .. } | Plan::Filter { .. })
+            && !crate::sql::binder::optimize::holds_security_quals(pred)
+        {
+            self.order_filter(input, pred);
         }
         // A Sort over a scan may read an index in order instead.
         if matches!(p, Plan::Sort { .. }) {
@@ -8075,7 +8102,30 @@ fn plan_level_ordered(
     crate::ext::postgres_fdw::pushdown::push_level(ctx, plan);
     #[cfg(debug_assertions)]
     assert!(!passed || passes_params(plan, false), "a scan reads a value no join passes it: {plan:?}");
+    #[cfg(debug_assertions)]
+    covered(plan, needed);
     p.removed.get()
+}
+
+/// Debug builds: every index-only scan's index holds the columns the plan above it reads (check_index_only): one it hasn't is
+/// NULL in its rows. By the finished plan, whatever the scan was chosen by. (Not when it is run: a reader may ask for whole
+/// rows it uses a part of, a scroll cursor's.)
+#[cfg(debug_assertions)]
+fn covered(p: &Plan, needed: &[bool]) {
+    if let Plan::Scan(s) = p
+        && let (Access::Index { only: true, .. }, Some((ix, _))) = (&s.access, &s.index)
+    {
+        let held = |c: usize| ix.include.contains(&c) || ix.columns.iter().any(|k| matches!(k.key, crate::catalog::IndexKey::Column(i) if i == c));
+        for (c, col) in s.table.columns.iter().enumerate() {
+            assert!(!needed.get(c).copied().unwrap_or(false) || held(c), "an index-only scan of {} gives column {}, which its index {} hasn't", s.table.name, col.name, ix.name);
+        }
+    }
+    if let Plan::With { ctes, .. } = p {
+        ctes.iter().for_each(|(_, c)| covered(c, &vec![true; crate::sql::binder::plan_width(c)]));
+    }
+    for (c, n) in crate::sql::explain::plan_inputs(p).into_iter().zip(child_needs(p, needed)) {
+        covered(c, &n);
+    }
 }
 
 /// Debug builds: whether no scan of the level reads a value no nested loop of it passes;

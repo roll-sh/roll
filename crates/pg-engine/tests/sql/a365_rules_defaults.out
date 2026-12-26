@@ -1,0 +1,354 @@
+> CREATE ROLE a365rn_ko1
+-- CREATE ROLE
+
+> CREATE ROLE a365rn_ko2
+-- CREATE ROLE
+
+> CREATE ROLE a365rn_ko3
+-- CREATE ROLE
+
+> CREATE ROLE a365rn_kus
+-- CREATE ROLE
+
+> CREATE SCHEMA a365rn
+-- CREATE SCHEMA
+
+> GRANT ALL ON SCHEMA a365rn TO PUBLIC
+-- GRANT
+
+> SET search_path = a365rn
+-- SET
+
+> CREATE TABLE lg (x text, y text)
+-- CREATE TABLE
+
+> GRANT ALL ON lg TO PUBLIC
+-- GRANT
+
+> CREATE TABLE t (id int, a int, s text DEFAULT 'tbl', h text DEFAULT 'hid')
+-- CREATE TABLE
+
+> ALTER TABLE t OWNER TO a365rn_ko1
+-- ALTER TABLE
+
+> CREATE VIEW p1 AS SELECT s, a, id FROM t
+-- CREATE VIEW
+
+> ALTER VIEW p1 ALTER s SET DEFAULT 'v'
+-- ALTER VIEW
+
+> CREATE VIEW p2 AS SELECT id, s, a FROM p1
+-- CREATE VIEW
+
+> ALTER VIEW p2 ALTER s SET DEFAULT 'vv'
+-- ALTER VIEW
+
+> CREATE RULE i AS ON INSERT TO p1 DO ALSO INSERT INTO lg VALUES (NEW.id, NEW.s)
+-- CREATE RULE
+
+> INSERT INTO p2 (id) SELECT 3
+-- INSERT 0 1
+
+> INSERT INTO p2 (id) VALUES (4)
+-- INSERT 0 1
+
+> SELECT * FROM t ORDER BY 1, 2
+id:int4 | a:int4 | s:text | h:text
+3 | NULL | vv | hid
+4 | NULL | vv | hid
+-- SELECT 2
+
+> SELECT * FROM lg ORDER BY 1, 2
+x:text | y:text
+3 | vv
+4 | vv
+-- SELECT 2
+
+> TRUNCATE lg, t
+-- TRUNCATE TABLE
+
+> DROP RULE i ON p1
+-- DROP RULE
+
+> CREATE RULE i AS ON INSERT TO p1 DO ALSO INSERT INTO lg VALUES (NEW.id, NEW.s)
+-- CREATE RULE
+
+> GRANT INSERT (id) ON t TO a365rn_ko2
+-- GRANT
+
+> ALTER VIEW p1 OWNER TO a365rn_ko2
+-- ALTER VIEW
+
+> ALTER VIEW p2 OWNER TO a365rn_ko2
+-- ALTER VIEW
+
+> GRANT INSERT ON p2, p1 TO a365rn_kus
+-- GRANT
+
+> SET ROLE a365rn_kus
+-- SET
+
+> INSERT INTO p1 (id) VALUES (1)
+-- INSERT 0 1
+
+> INSERT INTO p2 (id) VALUES (2)
+-- INSERT 0 1
+
+> RESET ROLE
+-- RESET
+
+> SELECT * FROM t ORDER BY 1, 2
+id:int4 | a:int4 | s:text | h:text
+1 | NULL | v | hid
+2 | NULL | vv | hid
+-- SELECT 2
+
+> TRUNCATE t
+-- TRUNCATE TABLE
+
+> CREATE VIEW h AS SELECT id FROM t WHERE h > 'a'
+-- CREATE VIEW
+
+> ALTER VIEW h OWNER TO a365rn_ko2
+-- ALTER VIEW
+
+> GRANT INSERT, SELECT ON h TO a365rn_kus
+-- GRANT
+
+> GRANT SELECT (id) ON t TO a365rn_ko2
+-- GRANT
+
+> SET ROLE a365rn_kus
+-- SET
+
+> INSERT INTO h VALUES (5) RETURNING id
+ERROR 42501: permission denied for table t
+
+> RESET ROLE
+-- RESET
+
+> CREATE RULE i AS ON INSERT TO h DO ALSO INSERT INTO lg VALUES (NEW.id, 'h')
+-- CREATE RULE
+
+> SET ROLE a365rn_kus
+-- SET
+
+> INSERT INTO h VALUES (6) RETURNING id
+ERROR 42501: permission denied for table t
+
+> UPDATE h SET id = 1 RETURNING id
+ERROR 42501: permission denied for view h
+
+> DELETE FROM h RETURNING id
+ERROR 42501: permission denied for view h
+
+> RESET ROLE
+-- RESET
+
+> CREATE FUNCTION me() RETURNS text LANGUAGE sql AS 'SELECT ''m''::text'
+-- CREATE FUNCTION
+
+> CREATE VIEW n0 AS SELECT id, s FROM t
+-- CREATE VIEW
+
+> CREATE RULE u AS ON UPDATE TO n0 DO INSTEAD INSERT INTO lg VALUES (NEW.id, 'n0')
+-- CREATE RULE
+
+> CREATE VIEW n1 AS SELECT * FROM n0
+-- CREATE VIEW
+
+> ALTER VIEW n1 ALTER s SET DEFAULT me()
+-- ALTER VIEW
+
+> SET search_path = pg_catalog
+-- SET
+
+> UPDATE a365rn.n1 SET id = 4
+-- UPDATE 0
+
+> UPDATE a365rn.n1 SET s = DEFAULT
+-- UPDATE 0
+
+> SET search_path = a365rn
+-- SET
+
+> UPDATE n1 SET s = DEFAULT, id = 2
+-- UPDATE 0
+
+> SELECT * FROM lg ORDER BY 1, 2
+x:text | y:text
+1 | v
+2 | vv
+-- SELECT 2
+
+> TRUNCATE lg
+-- TRUNCATE TABLE
+
+> CREATE FUNCTION mark() RETURNS text LANGUAGE sql AS 'SELECT ''first''::text'
+-- CREATE FUNCTION
+
+> CREATE VIEW d1 AS SELECT id, s FROM t
+-- CREATE VIEW
+
+> ALTER VIEW d1 ALTER s SET DEFAULT mark() || 'x'::text
+-- ALTER VIEW
+
+> CREATE SCHEMA a365rn2
+-- CREATE SCHEMA
+
+> CREATE FUNCTION a365rn2.mark() RETURNS text LANGUAGE sql AS 'SELECT ''other''::text'
+-- CREATE FUNCTION
+
+> TRUNCATE t
+-- TRUNCATE TABLE
+
+> SET search_path = a365rn2
+-- SET
+
+> INSERT INTO a365rn.d1 (id) VALUES (1)
+-- INSERT 0 1
+
+> SET search_path = pg_catalog
+-- SET
+
+> INSERT INTO a365rn.d1 (id) VALUES (2)
+-- INSERT 0 1
+
+> SET search_path = a365rn
+-- SET
+
+> ALTER FUNCTION mark() RENAME TO stamp
+-- ALTER FUNCTION
+
+> INSERT INTO d1 (id) VALUES (3)
+-- INSERT 0 1
+
+> ALTER FUNCTION stamp() SET SCHEMA a365rn2
+-- ALTER FUNCTION
+
+> INSERT INTO d1 (id) VALUES (4)
+-- INSERT 0 1
+
+> SELECT id, s FROM t ORDER BY 1
+id:int4 | s:text
+1 | firstx
+2 | firstx
+3 | firstx
+4 | firstx
+-- SELECT 4
+
+> SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 'd1'::regclass
+pg_get_expr:text
+(a365rn2.stamp() || 'x'::text)
+-- SELECT 1
+
+> TRUNCATE t
+-- TRUNCATE TABLE
+
+> CREATE VIEW g1 AS SELECT id, a, s FROM t
+-- CREATE VIEW
+
+> ALTER VIEW g1 ALTER s SET DEFAULT 'g'
+-- ALTER VIEW
+
+> ALTER VIEW g1 OWNER TO a365rn_ko2
+-- ALTER VIEW
+
+> GRANT INSERT (id, a), SELECT ON t TO a365rn_ko2
+-- GRANT
+
+> GRANT INSERT (id), SELECT ON g1 TO a365rn_kus
+-- GRANT
+
+> SET ROLE a365rn_kus
+-- SET
+
+> MERGE INTO g1 USING (VALUES (1)) v (k) ON g1.id = v.k WHEN NOT MATCHED THEN INSERT (id) VALUES (v.k)
+-- MERGE 1
+
+> MERGE INTO g1 USING (VALUES (2)) v (k) ON g1.id = v.k WHEN NOT MATCHED THEN INSERT (id, s) VALUES (v.k, 'x')
+ERROR 42501: permission denied for view g1
+
+> MERGE INTO g1 USING (VALUES (3)) v (k) ON g1.id = v.k WHEN NOT MATCHED THEN INSERT (id, s) VALUES (v.k, DEFAULT)
+ERROR 42501: permission denied for view g1
+
+> RESET ROLE
+-- RESET
+
+> SELECT id, s FROM t ORDER BY 1
+id:int4 | s:text
+1 | g
+-- SELECT 1
+
+> CREATE TABLE c (id int PRIMARY KEY, a int)
+-- CREATE TABLE
+
+> CREATE VIEW c1 AS SELECT * FROM c
+-- CREATE VIEW
+
+> CREATE VIEW c2 AS SELECT * FROM c1
+-- CREATE VIEW
+
+> CREATE RULE i AS ON INSERT TO c DO ALSO INSERT INTO lg VALUES (NEW.id, 'c')
+-- CREATE RULE
+
+> INSERT INTO c2 VALUES (1, 1) ON CONFLICT DO NOTHING
+ERROR 0A000: INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules
+
+> ALTER TABLE c DISABLE RULE i
+-- ALTER TABLE
+
+> INSERT INTO c VALUES (1, 1) ON CONFLICT DO NOTHING
+-- INSERT 0 1
+
+> INSERT INTO c1 VALUES (1, 1) ON CONFLICT DO NOTHING
+-- INSERT 0 0
+
+> INSERT INTO c2 VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET a = excluded.a RETURNING *
+id:int4 | a:int4
+1 | 2
+-- INSERT 0 1
+
+> CREATE RULE u AS ON UPDATE TO c DO ALSO INSERT INTO lg VALUES (NEW.id, 'c')
+-- CREATE RULE
+
+> ALTER TABLE c DISABLE RULE u
+-- ALTER TABLE
+
+> INSERT INTO c VALUES (1, 1) ON CONFLICT DO NOTHING
+ERROR 0A000: INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules
+
+> INSERT INTO c1 VALUES (1, 1) ON CONFLICT DO NOTHING
+ERROR 0A000: INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules
+
+> INSERT INTO c2 VALUES (1, 1) ON CONFLICT DO NOTHING
+ERROR 0A000: INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules
+
+> RESET ROLE
+-- RESET
+
+> DROP SCHEMA a365rn, a365rn2 CASCADE
+NOTICE 00000: drop cascades to 15 other objects
+DETAIL: drop cascades to function a365rn2.stamp()
+DETAIL: drop cascades to function a365rn2.mark()
+DETAIL: drop cascades to table lg
+DETAIL: drop cascades to table t
+DETAIL: drop cascades to view p1
+DETAIL: drop cascades to view p2
+DETAIL: drop cascades to view h
+DETAIL: drop cascades to function me()
+DETAIL: drop cascades to view n0
+DETAIL: drop cascades to view n1
+DETAIL: drop cascades to view d1
+DETAIL: drop cascades to view g1
+DETAIL: drop cascades to table c
+DETAIL: drop cascades to view c1
+DETAIL: drop cascades to view c2
+-- DROP SCHEMA
+
+> DROP OWNED BY a365rn_ko1, a365rn_ko2, a365rn_ko3, a365rn_kus CASCADE
+-- DROP OWNED
+
+> DROP ROLE a365rn_ko1, a365rn_ko2, a365rn_ko3, a365rn_kus
+-- DROP ROLE
+

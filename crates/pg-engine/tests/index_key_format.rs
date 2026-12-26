@@ -1120,7 +1120,12 @@ fn an_upgrade_runs_an_owners_functions_as_the_owner() {
                  CREATE OPERATOR CLASS one_ops FOR TYPE int USING btree AS OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, FUNCTION 1 by_one(int, int); \
                  CREATE TABLE o (v e, n int) PARTITION BY RANGE (v, n one_ops); \
                  CREATE TABLE o_1 PARTITION OF o FOR VALUES FROM ('a', 1) TO ('a', 5); CREATE TABLE o_2 PARTITION OF o FOR VALUES FROM ('a', 5) TO ('a', 9); \
-                 INSERT INTO o VALUES ('a', 1), ('a', 8); ALTER TABLE o OWNER TO upg_one; ALTER TABLE p OWNER TO upg_one; ALTER TABLE p_1 OWNER TO upg_two; ALTER TABLE q OWNER TO upg_one",
+                 INSERT INTO o VALUES ('a', 1), ('a', 8); ALTER TABLE o OWNER TO upg_one; \
+                 CREATE FUNCTION by_bad(int, int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RETURN btint4cmp($1, $2); END $$; \
+                 CREATE OPERATOR CLASS bad_ops FOR TYPE int USING btree AS OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, FUNCTION 1 by_bad(int, int); \
+                 CREATE TABLE bad (v e, n int) PARTITION BY RANGE (v, n bad_ops); \
+                 CREATE TABLE bad_1 PARTITION OF bad FOR VALUES FROM ('a', 1) TO ('a', 5); CREATE TABLE bad_2 PARTITION OF bad FOR VALUES FROM ('a', 5) TO ('a', 9); \
+                 INSERT INTO bad VALUES ('a', 1), ('a', 8); ALTER TABLE p OWNER TO upg_one; ALTER TABLE p_1 OWNER TO upg_two; ALTER TABLE q OWNER TO upg_one",
             )
             .unwrap();
         });
@@ -1130,7 +1135,8 @@ fn an_upgrade_runs_an_owners_functions_as_the_owner() {
         s.query(&(f("one", &only("upg_one")) + &f("two", &only("upg_two")))).unwrap();
         // (An operator class's function: what it says to anybody else is wrong, and its table stays in the old order.)
         s.query("CREATE OR REPLACE FUNCTION by_one(int, int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN \
-                 RETURN CASE WHEN current_user = 'upg_one' AND current_setting('search_path') = 'pg_catalog, pg_temp' AND to_regclass('q') IS NULL THEN btint4cmp($1, $2) ELSE btint4cmp($2, $1) END; END $$").unwrap();
+                 RETURN CASE WHEN current_user = 'upg_one' AND current_setting('search_path') = 'pg_catalog, pg_temp' AND to_regclass('q') IS NULL THEN btint4cmp($1, $2) ELSE btint4cmp($2, $1) END; END $$; \
+                 CREATE OR REPLACE FUNCTION by_bad(int, int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RAISE EXCEPTION 'broken comparison'; END $$").unwrap();
     }
     engine.downgrade_index_keys_for_test("postgres").unwrap();
     engine.shutdown();
@@ -1141,6 +1147,121 @@ fn an_upgrade_runs_an_owners_functions_as_the_owner() {
     let wrong: Vec<&str> = text.lines().filter(|l| l.contains("owner function run by")).collect();
     assert!(wrong.is_empty(), "{wrong:#?}");
     assert_eq!(rows(&mut s, "SELECT indisvalid FROM pg_index WHERE indexrelid = 'q_i'::regclass"), ["Bool(true)"]);
-    // (All were looked at and follow the type's order.)
-    assert_eq!(rows(&mut s, "SELECT partrelid::regclass::text FROM pg_partitioned_table WHERE array_length(partclass::oid[], 1) > partnatts"), [""; 0]);
+    // (All were looked at and follow the type's order, but the one whose comparison function fails: it is as it was,
+    // said so, and works once that is mended.)
+    let marked = "SELECT partrelid::regclass::text FROM pg_partitioned_table WHERE array_length(partclass::oid[], 1) > partnatts";
+    assert_eq!(rows(&mut s, marked), [r#"Text("bad")"#]);
+    assert!(text.lines().any(|l| l.contains("public.bad") && l.contains("broken comparison")), "{text}");
+    // (Read whole, it compares nothing.)
+    assert_eq!(rows(&mut s, "SELECT n FROM bad WHERE v = 'a' AND n = 8"), ["Int4(8)"]);
+    assert_eq!(s.query("INSERT INTO bad VALUES ('a', 3)").unwrap_err().message, "broken comparison");
+    s.query("CREATE OR REPLACE FUNCTION by_bad(int, int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RETURN btint4cmp($1, $2); END $$").unwrap();
+    assert_eq!(rows(&mut s, "INSERT INTO bad VALUES ('a', 3) RETURNING tableoid::regclass::text"), [r#"Text("bad_1")"#]);
+}
+
+/// A hash partitioned table made before `partition::KEY_HASH` keeps its rows where they are: new ones
+/// follow them, and one is found wherever an equal value went. A new table's go where they belong.
+#[test]
+fn an_older_tables_hash_partitions_are_all_looked_at() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let table = |t: &str, ty: &str, vals: &str| {
+        format!(
+            "CREATE TABLE {t} (k {ty}, n int) PARTITION BY HASH (k); \
+             CREATE TABLE {t}0 PARTITION OF {t} FOR VALUES WITH (MODULUS 3, REMAINDER 0); \
+             CREATE TABLE {t}1 PARTITION OF {t} FOR VALUES WITH (MODULUS 3, REMAINDER 1); \
+             CREATE TABLE {t}2 PARTITION OF {t} FOR VALUES WITH (MODULUS 3, REMAINDER 2); \
+             INSERT INTO {t} VALUES {vals}"
+        )
+    };
+    let text = "('b', 1), ('b  ', 2), ('B', 3), ('B ', 4), ('c', 5)";
+    let range = "('[1,3)', 1), ('[2,9)', 2), ('[7,)', 3), ('empty', 4)";
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    s.query("CREATE COLLATION nd (provider = icu, locale = 'und-u-ks-level1', deterministic = false)").unwrap();
+    pg_engine::storage::keys::with_legacy_index_keys(|| {
+        s.query(&table("old", "bpchar COLLATE nd", text)).unwrap();
+        s.query(&table("oldr", "int4range", range)).unwrap();
+    });
+    s.query(&table("new", "bpchar COLLATE nd", text)).unwrap();
+    s.query(&table("newr", "int4range", range)).unwrap();
+    drop(s);
+    engine.shutdown();
+    drop(engine);
+    let engine = open(dir.path());
+    let mut s = engine.connect(2, "postgres", "postgres", "t").unwrap();
+    let mut got = |q: &str| rows(&mut s, q);
+    let spread = |t: &str| format!("SELECT count(DISTINCT tableoid) FROM {t} WHERE n < 5");
+    assert_eq!(got(&spread("old")), ["Int8(2)"], "equal values apart, as they were routed");
+    assert_eq!(got(&spread("new")), ["Int8(1)"]);
+    assert_eq!((got(&spread("oldr")), got(&spread("newr"))), (vec!["Int8(1)".to_string()], vec!["Int8(2)".to_string()]));
+    // (pg_dump loads the rows of those through the root: `partitions_in_the_labels_text_order_are_found`.)
+    let dumped = "SELECT string_agg(partrelid::regclass::text, ' ' ORDER BY partrelid) FROM pg_partitioned_table WHERE array_length(partclass::oid[], 1) > partnatts";
+    assert_eq!(got(dumped), [r#"Text("old oldr")"#]);
+    for t in ["old", "new"] {
+        got(&format!("INSERT INTO {t} VALUES ('b', 6)"));
+        for v in ["'b'", "'B  '", "(SELECT 'B'::bpchar)"] {
+            assert_eq!(got(&format!("SELECT string_agg(n::text, ' ' ORDER BY n) FROM {t} WHERE k = {v}")), [r#"Text("1 2 3 4 6")"#], "{t} {v}");
+        }
+        assert_eq!(got(&format!("SELECT count(*) FROM {t} a JOIN {t} b USING (k)")), ["Int8(26)"], "{t}");
+        got(&format!("DELETE FROM {t} WHERE k = 'B'"));
+        assert_eq!(got(&format!("SELECT count(*) FROM {t}")), ["Int8(1)"], "{t}");
+    }
+    for t in ["oldr", "newr"] {
+        got(&format!("INSERT INTO {t} VALUES ('[1,3)', 5)"));
+        assert_eq!(got(&format!("SELECT string_agg(n::text, ' ' ORDER BY n) FROM {t} WHERE k = '(0,2]'")), [r#"Text("1 5")"#], "{t}");
+    }
+    drop(s);
+    engine.shutdown();
+}
+
+/// What the upgrade makes of older hash partitioned tables beside their hash: one whose enum's labels the build before
+/// renamed has rows where the old labels put them, so all its partitions are read; an empty one is as a new
+/// one, and so is one that is truncated.
+#[test]
+fn an_older_hash_table_with_renamed_labels_and_empty_ones() {
+    let log = logged();
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let table = |t: &str, ty: &str| {
+        format!("CREATE TABLE {t} (k {ty}, n int) PARTITION BY HASH (k); ")
+            + &(0..4).map(|i| format!("CREATE TABLE {t}{i} PARTITION OF {t} FOR VALUES WITH (MODULUS 4, REMAINDER {i}); ")).collect::<String>()
+    };
+    {
+        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        s.query("CREATE TYPE ren AS ENUM ('a', 'b', 'c', 'd', 'e', 'f'); CREATE TYPE kept AS ENUM ('a', 'b', 'c')").unwrap();
+        pg_engine::storage::keys::with_legacy_index_keys(|| {
+            s.query(&(table("r", "ren") + &table("k", "kept") + &table("none", "int4range") + &table("cut", "int4range") + &table("part", "int4range"))).unwrap();
+            s.query(
+                "INSERT INTO r SELECT v, 1 FROM unnest(enum_range(NULL::ren)) v; INSERT INTO k SELECT v, 1 FROM unnest(enum_range(NULL::kept)) v; \
+                 INSERT INTO cut SELECT int4range(g, g + 2), g FROM generate_series(1, 20) g; INSERT INTO part SELECT int4range(g, g + 2), g FROM generate_series(1, 20) g; \
+                 ALTER TYPE ren RENAME VALUE 'a' TO 'u'; ALTER TYPE ren RENAME VALUE 'b' TO 'v'; ALTER TYPE ren RENAME VALUE 'c' TO 'w'; ALTER TYPE ren RENAME VALUE 'd' TO 'x'",
+            )
+            .unwrap();
+        });
+    }
+    engine.downgrade_index_keys_for_test("postgres").unwrap();
+    engine.shutdown();
+    drop(engine);
+    let engine = open(dir.path());
+    let mut s = engine.connect(2, "postgres", "postgres", "t").unwrap();
+    let mut got = |q: &str| rows(&mut s, q);
+    let marked = "SELECT string_agg(partrelid::regclass::text, ' ' ORDER BY partrelid) FROM pg_partitioned_table WHERE array_length(partclass::oid[], 1) > partnatts";
+    assert_eq!(got(marked), [r#"Text("r cut part")"#]);
+    for v in ["u", "v", "w", "x", "e", "f"] {
+        assert_eq!(got(&format!("SELECT count(*) FROM r WHERE k = '{v}'")), ["Int8(1)"], "{v}");
+    }
+    let text = String::from_utf8_lossy(&log.lock().unwrap()).to_string();
+    assert!(text.lines().any(|l| l.contains("public.r") && l.contains("were renamed")), "{text}");
+    // Emptied as a whole, or not.
+    got("BEGIN; TRUNCATE cut; ROLLBACK; TRUNCATE part0, part1; SELECT 1");
+    assert_eq!(got(marked), [r#"Text("r cut part")"#]);
+    got("TRUNCATE cut, r; INSERT INTO r VALUES ('u', 1); SELECT 1");
+    assert_eq!(got(marked), [r#"Text("part")"#]);
+    for t in ["none", "cut", "part"] {
+        got(&format!("DELETE FROM {t}; INSERT INTO {t} SELECT int4range(g, g + 2), g FROM generate_series(1, 20) g; SELECT 1"));
+        assert_eq!(got(&format!("SELECT count(DISTINCT tableoid) > 1 FROM {t}")), [if t == "part" { "Bool(false)" } else { "Bool(true)" }], "{t}");
+        assert_eq!(got(&format!("SELECT n FROM {t} WHERE k = '[7,9)'")), ["Int4(7)"], "{t}");
+        let scans = got(&format!("EXPLAIN (COSTS OFF) SELECT n FROM {t} WHERE k = '[7,9)'")).iter().filter(|l| l.contains("Seq Scan")).count();
+        assert_eq!(scans, if t == "part" { 4 } else { 1 }, "{t}");
+    }
 }

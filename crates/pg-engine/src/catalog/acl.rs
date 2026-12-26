@@ -294,6 +294,11 @@ const RESTRICTED_PROCS: &[(u32, u32)] = &[
     (6400, 3373),
 ];
 
+/// Whether PUBLIC may not run a built-in function, as initdb leaves it.
+pub fn restricted_proc(oid: u32) -> bool {
+    RESTRICTED_PROCS.iter().any(|p| p.0 == oid)
+}
+
 /// The initial ACL of a built-in function whose EXECUTE was revoked from PUBLIC.
 pub fn builtin_proc_acl(oid: u32) -> Option<Acl> {
     let (_, extra) = RESTRICTED_PROCS.iter().find(|p| p.0 == oid)?;

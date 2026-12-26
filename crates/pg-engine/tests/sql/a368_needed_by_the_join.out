@@ -1,0 +1,62 @@
+> CREATE TABLE io (id int, y int)
+-- CREATE TABLE
+
+> INSERT INTO io VALUES (1, 1), (2, 2), (3, NULL)
+-- INSERT 0 3
+
+> CREATE TABLE it (id int, x int)
+-- CREATE TABLE
+
+> INSERT INTO it SELECT i, i % 5 FROM generate_series(1, 6) i
+-- INSERT 0 6
+
+> CREATE TABLE iw (id int, x int, y int, pad text)
+-- CREATE TABLE
+
+> INSERT INTO iw SELECT i, i % 7, i % 9, repeat('x', 300) FROM generate_series(1, 3000) i
+-- INSERT 0 3000
+
+> CREATE INDEX ON iw (y)
+-- CREATE INDEX
+
+> VACUUM ANALYZE iw
+-- VACUUM
+
+> ANALYZE io
+-- ANALYZE
+
+> ANALYZE it
+-- ANALYZE
+
+> SELECT count(*) FROM io o JOIN LATERAL (SELECT FROM it t LEFT JOIN LATERAL (SELECT o.y k) k ON NULL FULL JOIN LATERAL (SELECT coalesce(w.x, o.y) x, w.y FROM iw w) s ON t.x = s.x) q ON true
+count:int8
+10287
+-- SELECT 1
+
+> SELECT count(*) FROM io o LEFT JOIN LATERAL (SELECT s.x FROM it t LEFT JOIN LATERAL (SELECT o.y k) k ON t.id > 3 FULL JOIN LATERAL (SELECT coalesce(w.x, o.y) x, w.y FROM iw w) s ON t.x = s.x) q ON true
+count:int8
+10287
+-- SELECT 1
+
+> SELECT count(*) FROM io o JOIN LATERAL (SELECT FROM it t LEFT JOIN LATERAL (SELECT o.y k) k ON NULL FULL JOIN LATERAL (SELECT coalesce(w.x, o.y) x, w.y FROM iw w OFFSET 0) s ON t.x = s.x) q ON true
+count:int8
+10287
+-- SELECT 1
+
+> SELECT count(*) FROM io o JOIN LATERAL (SELECT FROM (SELECT id, max(x) x FROM iw GROUP BY id) w LEFT JOIN LATERAL (SELECT o.y k) k ON NULL FULL JOIN LATERAL (SELECT coalesce(t.x, o.y) x FROM it t) s ON w.x = s.x) q ON true
+count:int8
+10287
+-- SELECT 1
+
+> SELECT count(*) FROM io o JOIN LATERAL (SELECT FROM it t LEFT JOIN LATERAL (SELECT o.y k) k ON t.id > 3 FULL JOIN LATERAL (SELECT coalesce(w.x, o.y) x, w.y FROM iw w) s ON t.x = s.x WHERE s.y > 2 OR k.k IS NULL) q ON true
+count:int8
+9429
+-- SELECT 1
+
+> SELECT o.id, (SELECT count(*) FROM it t LEFT JOIN LATERAL (SELECT o.y k) k ON NULL FULL JOIN LATERAL (SELECT coalesce(w.x, o.y) x, w.y FROM iw w) s ON t.x = s.x) FROM io o ORDER BY 1
+id:int4 | count:int8
+1 | 3429
+2 | 3429
+3 | 3429
+-- SELECT 3
+

@@ -103,6 +103,20 @@ pub fn canon(kind: u16, a: &[u8]) -> Cow<'_, [u8]> {
     }
 }
 
+/// FUNCTION 2 of the type's default hash operator class (citext_hash_extended, ..). None: isn's
+/// classes have only FUNCTION 1, the other types no class.
+pub fn hash_extended(kind: u16, a: &[u8], seed: u64) -> Option<u64> {
+    match kind {
+        LTREE => Some(super::ltree::hash_extended(a, seed)),
+        CITEXT | HSTORE => Some(crate::types::hash::hash_bytes_extended(&canon(kind, a), seed)),
+        _ => None,
+    }
+}
+
+pub fn has_extended_hash(kind: u16) -> bool {
+    matches!(kind, LTREE | CITEXT | HSTORE)
+}
+
 pub fn key(kind: u16, a: &[u8], out: &mut Vec<u8>) {
     match get(kind) {
         Some(t) => (t.key)(a, out),

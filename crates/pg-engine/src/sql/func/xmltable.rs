@@ -48,6 +48,7 @@ pub fn def() -> Arc<FuncDef> {
             spread: false,
             ret: Ret::Fixed(DataType::Record),
             strict: false,
+            closed: false,
             volatility: 's',
             imp: |_, _| Err(crate::error::internal("XMLTABLE in a scalar context")),
             min_args: 0,

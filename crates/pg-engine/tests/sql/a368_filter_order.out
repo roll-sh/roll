@@ -1,0 +1,57 @@
+> CREATE TABLE fa (id int PRIMARY KEY, u int, v text)
+-- CREATE TABLE
+
+> INSERT INTO fa SELECT i, i, 'v' || i FROM generate_series(1, 20) i
+-- INSERT 0 20
+
+> CREATE TABLE fb (id int PRIMARY KEY, u int, v text COLLATE "C")
+-- CREATE TABLE
+
+> INSERT INTO fb SELECT i, i, 'v' || i FROM generate_series(1, 20) i
+-- INSERT 0 20
+
+> ANALYZE fa
+-- ANALYZE
+
+> ANALYZE fb
+-- ANALYZE
+
+> SELECT count(*) FROM (SELECT id, u FROM fa UNION ALL SELECT id, u FROM fb) q WHERE q.u = (SELECT 1 / (z.id - 1) + z.id FROM fb z WHERE z.id = q.id) AND q.id > 1
+count:int8
+36
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT id, u FROM fa UNION SELECT id, u FROM fb) q WHERE q.u = (SELECT 1 / (z.id - 1) + z.id FROM fb z WHERE z.id = q.id) AND q.id > 1
+count:int8
+18
+-- SELECT 1
+
+> SELECT count(*) FROM (VALUES (1, 1), (2, 3), (3, 3)) q(id, u) WHERE q.u = (SELECT 1 / (z.id - 1) + z.id FROM fb z WHERE z.id = q.id) AND q.id > 1
+count:int8
+2
+-- SELECT 1
+
+> SELECT count(*) FROM generate_series(1, 5) q(id) WHERE q.id = (SELECT 1 / (z.id - 1) + z.id FROM fb z WHERE z.id = q.id) AND q.id > 1
+count:int8
+3
+-- SELECT 1
+
+> WITH q AS MATERIALIZED (SELECT id, u FROM fa) SELECT count(*) FROM q WHERE q.u = (SELECT 1 / (z.id - 1) + z.id FROM fb z WHERE z.id = q.id) AND q.id > 1
+count:int8
+18
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT id, u FROM fa ORDER BY id LIMIT 9) q WHERE q.u = (SELECT 1 / (z.id - 1) + z.id FROM fb z WHERE z.id = q.id) AND q.id > 1
+count:int8
+7
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT * FROM (VALUES (1, 1), (2, 3), (3, 3)) q(id, u) WHERE q.u = (SELECT z.u FROM fb z WHERE z.id = q.id) AND q.id > 1
+QUERY PLAN:text
+Values Scan on "*VALUES*"
+  Filter: ((column1 > 1) AND (column2 = (SubPlan 1)))
+  SubPlan 1
+    ->  Seq Scan on fb z
+          Filter: (id = "*VALUES*".column1)
+-- EXPLAIN
+

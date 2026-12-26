@@ -1136,8 +1136,8 @@ impl Binder<'_, '_> {
                 // Capture the named column before a virtual generation expression
                 // or an updatable view's RETURNING expression hides its identity.
                 *origin = used;
-                self.note_col(used.0, used.1);
-                self.target_read |= of_target;
+                self.note_col_of(of_target, used.0, used.1);
+                self.note_target(of_target, loc);
                 self.note_rowtype_col(rowtype_used);
                 if let Some((src, refname)) = hit
                     && loc >= 0
@@ -1287,14 +1287,18 @@ impl Binder<'_, '_> {
             });
             let exists = r.exists_col;
             let row_ty = r.row_ty.clone();
-            self.target_read |= r.target;
+            let of_target = r.target;
+            self.target_read |= of_target;
+            if r.target && let Some(l) = &mut self.target_refs {
+                l.push(loc);
+            }
             if r.scalar_row
                 && !self.deparse
                 && let [(_, e)] = cols.as_slice()
             {
                 let e = e.clone();
                 for (t, a) in used {
-                    self.note_col(t, a);
+                    self.note_col_of(of_target, t, a);
                 }
                 return Ok(Some(self.lift(lvl, e)));
             }
@@ -1319,11 +1323,11 @@ impl Binder<'_, '_> {
                     if oid >= crate::catalog::FIRST_USER_OID
                         && used.iter().all(|(t, _)| *t == oid) =>
                 {
-                    self.note_col(oid, 0)
+                    self.note_col_of(of_target, oid, 0)
                 }
                 _ => {
                     for (t, a) in used {
-                        self.note_col(t, a);
+                        self.note_col_of(of_target, t, a);
                     }
                 }
             }
@@ -1571,8 +1575,9 @@ impl Binder<'_, '_> {
         })
     }
 
-    fn bind_type_cast(&mut self, tc: &pb::TypeCast, origin: &mut (u32, i16)) -> Result<Expr> {
-        let tn = tc.type_name.as_ref().unwrap();
+    /// The type `tn` names (`resolve_type_name`), and the domain; noted as what a stored definition refers to
+    /// (`note_type_ref`). Every type a statement or an expression names is looked up here.
+    pub(crate) fn named_type(&mut self, tn: &pb::TypeName) -> Result<(DataType, Option<u32>)> {
         let (ty, domain) = super::resolve_type_name(&self.cat, &self.ctx.search_path, tn)?;
         if self.refs.is_some() {
             let named = match (&ty, domain) {
@@ -1588,6 +1593,12 @@ impl Binder<'_, '_> {
             };
             self.note_type_ref(tn.location, named);
         }
+        Ok((ty, domain))
+    }
+
+    fn bind_type_cast(&mut self, tc: &pb::TypeCast, origin: &mut (u32, i16)) -> Result<Expr> {
+        let tn = tc.type_name.as_ref().unwrap();
+        let (ty, domain) = self.named_type(tn)?;
         let arg = tc.arg.as_deref().unwrap();
         // ARRAY[]::int2vector / oidvector: an empty array isn't a valid vector.
         if let (Some(NodeEnum::AArrayExpr(a)), DataType::Int2Vector | DataType::OidVector) =
@@ -2276,10 +2287,10 @@ impl Binder<'_, '_> {
         }
         let res = match (resolve_binop(op, &l.ty(), &r.ty()), schema) {
             (Ok(res), None | Some("pg_catalog")) => res,
-            (Err(e), None) => return Err(with_pos(self.qualify_op_error(e, op, &l.ty(), &r.ty()), loc)),
+            (Err(e), None) => return Err(with_pos(self.qualify_op_error(e, op, Some(&l), &r), loc)),
             (_, Some(sc)) => {
                 return Err(with_pos(
-                    Error::new(code::UNDEFINED_FUNCTION, format!("operator does not exist: {} {sc}.{op} {}", l.ty().without_typmod().display(), r.ty().without_typmod().display()))
+                    Error::new(code::UNDEFINED_FUNCTION, format!("operator does not exist: {} {sc}.{op} {}", self.type_shown(&l), self.type_shown(&r)))
                         .hint("No operator matches the given name and argument types. You might need to add explicit type casts."),
                     loc,
                 ));
@@ -2584,7 +2595,7 @@ impl Binder<'_, '_> {
     }
 
     fn prefix_op(&mut self, op: &str, r: Expr, loc: i32) -> Result<Expr> {
-        let res = resolve_prefix(op, &r.ty()).map_err(|e| with_pos(e, loc))?;
+        let res = resolve_prefix(op, &r.ty()).map_err(|e| with_pos(self.qualify_op_error(e, op, None, &r), loc))?;
         self.call_resolved(res, vec![r])
     }
 
@@ -2771,6 +2782,7 @@ impl Binder<'_, '_> {
                 def.name,
                 "=" | "<>" | "<" | "<=" | ">" | ">=" | "btrecordcmp" | "btarraycmp" | "enum_cmp" | "enum_larger"
                     | "enum_smaller" | "array_larger" | "array_smaller" | "record_larger" | "record_smaller" | "width_bucket"
+                    | "hash_record" | "hash_record_extended" | "hash_range" | "hash_range_extended" | "hash_multirange" | "hash_multirange_extended"
             ) && !crate::types::collation::sensitive(&def)
         {
             return def;
@@ -3057,16 +3069,18 @@ impl Binder<'_, '_> {
         Ok(e)
     }
 
-    /// A missing built-in operator's error naming its argument types as format_type_be does:
+    /// A missing or ambiguous built-in operator's error naming its argument types as
+    /// format_type_be does (a domain by its name):
     /// qualified when the search path doesn't see them (`public.user_enum ~~ unknown` in a
     /// postgres_fdw session, whose search_path is pg_catalog).
-    fn qualify_op_error(&self, e: Error, op: &str, l: &DataType, r: &DataType) -> Error {
-        if e.code != code::UNDEFINED_FUNCTION || !e.message.starts_with("operator does not exist: ") {
-            return e;
+    fn qualify_op_error(&self, mut e: Error, op: &str, l: Option<&Expr>, r: &Expr) -> Error {
+        for what in ["operator does not exist: ", "operator is not unique: "] {
+            if matches!(e.code, code::UNDEFINED_FUNCTION | code::AMBIGUOUS_FUNCTION) && e.message.starts_with(what) {
+                let l = l.map_or(String::new(), |l| self.type_shown(l) + " ");
+                e.message = format!("{what}{l}{op} {}", self.type_shown(r));
+                return e;
+            }
         }
-        let shown = |t: &DataType| self.cat.format_type(&t.without_typmod(), None, &self.ctx.search_path);
-        let mut e = e;
-        e.message = format!("operator does not exist: {} {op} {}", shown(l), shown(r));
         e
     }
 
@@ -3077,7 +3091,7 @@ impl Binder<'_, '_> {
         if let Some((def, types)) = self.user_op_def("=", &l.ty(), &r.ty(), loc)? {
             return Ok((def, types));
         }
-        let res = resolve_binop("=", &l.ty(), &r.ty()).map_err(|e| with_pos(self.qualify_op_error(e, "=", &l.ty(), &r.ty()), loc))?;
+        let res = resolve_binop("=", &l.ty(), &r.ty()).map_err(|e| with_pos(self.qualify_op_error(e, "=", Some(l), r), loc))?;
         if let Some(names) = self.poly_domain_conflict(&res.def.args, &[l, r]) {
             return Err(with_pos(
                 Error::new(code::UNDEFINED_FUNCTION, format!("operator does not exist: {} = {}", names[0], names[1]))
@@ -4838,6 +4852,10 @@ impl Binder<'_, '_> {
     /// the operator's location.
     fn bind_sublink_in(&mut self, s: &pb::SubLink, row: Option<(&str, &Node, i32)>) -> Result<Expr> {
         use pb::SubLinkType as T;
+        if let Some(role) = self.marked_role(s.location) {
+            let own = pb::SubLink { location: -1, ..s.clone() };
+            return self.as_view_text(role, |b| b.bind_sublink_in(&own, row));
+        }
         let kind = T::try_from(s.sub_link_type).unwrap_or(T::ExprSublink);
         let loc = s.location;
         // transformSubLink: expression kinds where a subquery can't appear.
@@ -5654,11 +5672,13 @@ impl Binder<'_, '_> {
         if !coercion {
             return Ok(None);
         }
+        let named = domain.unwrap_or_else(|| crate::catalog::system::type_oid(&self.cat, &target));
+        self.note_type_ref(f.location, named);
         let shown = target.display();
         let out = self.coerce_with(e, &target, CastContext::Explicit, &|from| {
             Error::new(
                 code::CANNOT_COERCE,
-                format!("cannot cast type {} to {shown}", from.display()),
+                format!("cannot cast type {} to {shown}", from),
             )
         })?;
         Ok(Some(match domain {
@@ -5764,7 +5784,7 @@ impl Binder<'_, '_> {
                 None => resolve_function(name, &types),
             }
         }
-        .map_err(|e| with_pos(e, loc))?;
+        .map_err(|e| with_pos(self.call_error(e, &args), loc))?;
         if !res.def.variadic
             && res.def.args.iter().filter(|p| p.is_polymorphic()).count() >= 2
             && let Some(names) = self.poly_domain_conflict(&res.def.args, &args.iter().collect::<Vec<_>>())
@@ -5887,8 +5907,8 @@ impl Binder<'_, '_> {
             .iter()
             .zip(&arg_names)
             .map(|(a, n)| match n {
-                Some(n) => format!("{n} => {}", func::type_list(&[a.ty()])),
-                None => func::type_list(&[a.ty()]),
+                Some(n) => format!("{n} => {}", self.type_shown(a)),
+                None => self.type_shown(a),
             })
             .collect();
         let mut e = func::no_function(name, &[]);
@@ -6243,7 +6263,7 @@ impl Binder<'_, '_> {
         }
         let res = match select_candidate(&sigs, &types, false) {
             Ok(Some(r)) => r,
-            Ok(None) => return Err(with_pos(func::no_function(name, &types), loc)),
+            Ok(None) => return Err(with_pos(self.call_error(func::no_function(name, &types), direct.iter().chain(&args)), loc)),
             Err(_) => {
                 return Err(with_pos(
                     Error::new(
@@ -6340,14 +6360,14 @@ impl Binder<'_, '_> {
         if f.agg_distinct && !ordered_set {
             for (a, n) in a2.iter().zip(&f.args) {
                 let ty = a.ty();
-                super::select::require_equality(&ty, super::ast::location(n))?;
+                super::select::require_equality(&ty, super::ast::location(n)).map_err(|e| self.type_error(e, a))?;
                 // (transformDistinctClause for an aggregate: its input is sorted. An anonymous
                 // record has record_ops, whatever its fields: they are compared as it runs.)
                 if unorderable(&ty) && !matches!(&ty, DataType::Row(r) if r.oid == 0) {
                     return Err(with_pos(
                         Error::new(
                             code::UNDEFINED_FUNCTION,
-                            format!("could not identify an ordering operator for type {}", ty.display()),
+                            format!("could not identify an ordering operator for type {}", self.type_shown(a)),
                         )
                         .detail("Aggregates with DISTINCT must be able to sort their inputs."),
                         super::ast::location(n),
@@ -6997,7 +7017,7 @@ impl Binder<'_, '_> {
                     code::UNDEFINED_FUNCTION,
                     format!(
                         "could not identify an ordering operator for type {}",
-                        ty.display()
+                        self.type_shown(&expr)
                     ),
                 )
                 .hint("Use an explicit ordering operator or modify the query."),
@@ -7146,7 +7166,7 @@ impl Binder<'_, '_> {
                             let (u, t) =
                                 self.unify(vec![args[0].clone(), args[2].clone()], "lag").map_err(|_| {
                                     let types: Vec<DataType> = args.iter().map(Expr::ty).collect();
-                                    with_pos(func::no_function(name, &types), loc)
+                                    with_pos(self.call_error(func::no_function(name, &types), &args), loc)
                                 })?;
                             args[0] = u[0].clone();
                             args[2] = u[1].clone();
@@ -7303,7 +7323,7 @@ impl Binder<'_, '_> {
             .iter()
             .map(|p| {
                 let e = self.bind_expr(p)?;
-                super::select::require_equality(&e.ty(), super::ast::location(p))?;
+                super::select::require_equality(&e.ty(), super::ast::location(p)).map_err(|x| self.type_error(x, &e))?;
                 Ok(e)
             })
             .collect::<Result<Vec<_>>>()?;
@@ -7837,13 +7857,16 @@ impl Binder<'_, '_> {
             kept
         };
         // `name(type, n => type)`, as error messages show the call.
+        let declared: Vec<Option<String>> = args.iter().map(|a| self.declared_domain(a).map(|_| self.type_shown(a))).collect();
         let signature = || {
             let parts: Vec<String> = types
                 .iter()
+                .zip(&declared)
+                .map(|(t, d)| d.clone().unwrap_or_else(|| t.display()))
                 .zip(&arg_names)
                 .map(|(t, n)| match n {
-                    Some(n) => format!("{n} => {}", t.display()),
-                    None => t.display(),
+                    Some(n) => format!("{n} => {t}"),
+                    None => t,
                 })
                 .collect();
             // (func_signature_string: the name as written, qualified or not.)
@@ -7890,7 +7913,7 @@ impl Binder<'_, '_> {
                     // Without VARIADIC in the call, a variadic function takes its trailing
                     // arguments as the array's elements (at least one; else the default).
                     let expand = c.is_variadic() && !variadic && types.len() >= ps.len();
-                    Arc::new(FuncDef {
+                    Arc::new(FuncDef { closed: false,
                         oid: c.oid,
                         name: "",
                         args: ps.iter().map(|p| p.1.clone()).collect(),
@@ -8109,7 +8132,7 @@ impl Binder<'_, '_> {
                     // CREATE FUNCTION stored it coerced to the parameter's type (assignment
                     // rules: `int DEFAULT 1.0`).
                     let to = p.1.clone();
-                    let mismatch = |_: &DataType| Error::new(code::CANNOT_COERCE, "");
+                    let mismatch = |_: &str| Error::new(code::CANNOT_COERCE, "");
                     let e = self.coerce_with(e.clone(), &to, CastContext::Assignment, &mismatch).unwrap_or(e);
                     self.mutable_default |= !e.is_immutable_after_planning();
                     e
@@ -8550,7 +8573,7 @@ impl Binder<'_, '_> {
             .flatten()
             .or_else(|| crate::ext::native::lookup(bin, &fdef.body))?;
         let args: Vec<DataType> = fdef.args.iter().map(|a| a.1.clone()).collect();
-        Some(FuncDef {
+        Some(FuncDef { closed: false,
             oid: fdef.oid,
             name: func::intern(&fdef.name),
             min_args: args.len(),
@@ -10659,7 +10682,7 @@ pub fn check_folds(e: &Expr, ctx: &crate::exec::ExecCtx) -> Result<()> {
 /// `(value, key, element)`).
 pub(crate) fn native_subscript_def(imp: func::FnImpl, args: Vec<DataType>, strict: bool) -> Arc<FuncDef> {
     let ret = args[0].clone();
-    Arc::new(FuncDef {
+    Arc::new(FuncDef { closed: false,
         oid: 0,
         name: "subscript",
         min_args: args.len(),

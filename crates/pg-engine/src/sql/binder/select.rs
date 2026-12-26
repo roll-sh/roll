@@ -94,7 +94,7 @@ impl Binder<'_, '_> {
     pub(crate) fn bind_select_node(&mut self, n: &Node) -> Result<(Plan, Vec<OutCol>)> {
         match inner(n) {
             Some(NodeEnum::SelectStmt(s)) => self.bind_select_stmt(s),
-            Some(NodeEnum::InsertStmt(_) | NodeEnum::UpdateStmt(_) | NodeEnum::DeleteStmt(_))
+            Some(NodeEnum::InsertStmt(_) | NodeEnum::UpdateStmt(_) | NodeEnum::DeleteStmt(_) | NodeEnum::MergeStmt(_))
                 if let Some(r) = self.cte_rewritten(n)? =>
             {
                 Ok(r)
@@ -2097,7 +2097,7 @@ impl Binder<'_, '_> {
                 let e = self.in_clause(Clause::DistinctOn, |b| {
                     b.resolve_output_ref(d, &targets, "DISTINCT ON")
                 })?;
-                require_equality(&e.ty(), ast::location(d))?;
+                require_equality(&e.ty(), ast::location(d)).map_err(|x| self.type_error(x, &e))?;
                 distinct_on.push(e);
             }
         }
@@ -2144,7 +2144,7 @@ impl Binder<'_, '_> {
         if distinct_all {
             let locs = target_locations(&s.target_list, targets.len());
             for (t, loc) in targets.iter().zip(locs) {
-                require_equality(&t.expr.ty(), loc)?;
+                require_equality(&t.expr.ty(), loc).map_err(|x| self.type_error(x, &t.expr))?;
             }
             if s.target_list.len() == targets.len() {
                 for (t, n) in targets.iter().zip(&s.target_list) {
@@ -3505,7 +3505,7 @@ impl Binder<'_, '_> {
             let mut rowtype_cols = Vec::new();
             for r in self.scope().rels.iter().filter(|r| !r.qualified_only) {
                 for c in r.cols.iter().filter(|c| !c.hidden && !c.merged) {
-                    rowtype_cols.push(c.rowtype_col);
+                    rowtype_cols.push((c.rowtype_col, r.target));
                     out.push(Target {
                         name: c.name.clone(),
                         expr: c.expr.clone(),
@@ -3521,12 +3521,13 @@ impl Binder<'_, '_> {
                     log.stars.push((loc, items));
                 }
             }
-            self.target_read |= self.scope().rels.iter().any(|r| r.target && !r.qualified_only);
-            for t in &mut out {
-                self.note_col(t.table, t.attnum);
+            let of_target = self.scope().rels.iter().any(|r| r.target && !r.qualified_only);
+            self.note_target(of_target, loc);
+            for (t, (_, of_target)) in out.iter_mut().zip(&rowtype_cols) {
+                self.note_col_of(*of_target, t.table, t.attnum);
                 t.domain = self.declared_domain(&t.expr);
             }
-            for c in rowtype_cols {
+            for (c, _) in rowtype_cols {
                 self.note_rowtype_col(c);
             }
             return Ok(out);
@@ -3565,10 +3566,10 @@ impl Binder<'_, '_> {
                     log.stars.push((loc, items));
                 }
             }
-            self.target_read |= of_target;
+            self.note_target(of_target, loc);
             for c in cols {
                 let e = self.lift(lvl, c.expr.clone());
-                self.note_col(c.table, c.attnum);
+                self.note_col_of(of_target, c.table, c.attnum);
                 self.note_rowtype_col(c.rowtype_col);
                 let domain = self.declared_domain(&e);
                 out.push(Target {
@@ -3731,7 +3732,7 @@ impl Binder<'_, '_> {
             return Ok(out);
         }
         let e = self.group_expr(g, targets)?;
-        require_equality(&e.ty(), ast::location(g))?;
+        require_equality(&e.ty(), ast::location(g)).map_err(|x| self.type_error(x, &e))?;
         let mut tgt = self.group_target(g, targets);
         // findTargetlistEntrySQL99: a key without columns is the first select-list item
         // written as it is (compared as written: folded, other expressions would look equal).
@@ -4724,6 +4725,21 @@ impl Binder<'_, '_> {
         rv: &pb::RangeVar,
         locking: Option<&Locking>,
     ) -> Result<(Plan, ScopeRel)> {
+        if let Some(role) = self.marked_role(rv.location) {
+            let own = pb::RangeVar { location: -1, ..rv.clone() };
+            let before = self.perms.rels.clone();
+            let saved = std::mem::replace(&mut self.check_as, role);
+            let mut r = self.bind_range_var(&own, locking);
+            // (The target's own row: what is asked of it is its `target_as`'.)
+            if let Ok((_, rel)) = &mut r
+                && let Some(oid) = rel.table.as_ref().map(|t| t.oid).or(rel.rel)
+            {
+                rel.target = true;
+                self.noted_aside(oid, before);
+            }
+            self.check_as = saved;
+            return r;
+        }
         // An alias the engine added to a renamed relation (`ast::alias_name`) is the name
         // references use, but the relation shows (and scans) as itself.
         let named = rv.alias.as_ref().map(ast::alias_name);
@@ -4731,7 +4747,7 @@ impl Binder<'_, '_> {
         let implicit = named.as_ref().is_some_and(|a| !a.written);
         let implicit_schema = named.as_ref().and_then(|a| a.schema).map(str::to_string);
         let implicit_cols = named.as_ref().is_some_and(|a| a.implicit_cols);
-        let written = if implicit { None } else { alias.clone() };
+        let written = ast::shown_alias(rv);
         let colnames = rv
             .alias
             .as_ref()
@@ -5006,7 +5022,7 @@ impl Binder<'_, '_> {
                 self.virtual_columns(&t, &mut rel)?;
                 rel.src = Some(rv.location);
                 if implicit {
-                    rel.shown = Some(t.name.clone());
+                    rel.shown = Some(written.clone().unwrap_or_else(|| t.name.clone()));
                 }
                 for c in &mut rel.cols {
                     c.src = Some(rv.location);
@@ -5097,7 +5113,7 @@ impl Binder<'_, '_> {
                             .collect(),
                     ));
                 }
-                let shown = if implicit { t.name.clone() } else { name.clone() };
+                let shown = if implicit { written.clone().unwrap_or_else(|| t.name.clone()) } else { name.clone() };
                 let mut plan =
                     if rv.inh && (!self.cat.children(t.oid).is_empty() || t.partkey.is_some()) {
                         self.expand_inheritance(scan, &shown)?
@@ -5212,14 +5228,8 @@ impl Binder<'_, '_> {
                         // A view that (through others) reads itself: Postgres's rewriter
                         // fails on it; a query that is only analyzed (CREATE VIEW over it)
                         // never expands it, so it just sees the view's columns.
-                        if self.deps.is_none() && !self.unplanned {
-                            return Err(Error::new(
-                                code::INVALID_OBJECT_DEFINITION,
-                                format!(
-                                    "infinite recursion detected in rules for relation \"{}\"",
-                                    v.name
-                                ),
-                            ));
+                        if !self.unplanned && !self.defines() && !self.deparse {
+                            return Err(super::rules::ring(&v.name));
                         }
                         Plan::Empty {
                             ncols: cols.len(),
@@ -5311,6 +5321,8 @@ impl Binder<'_, '_> {
                         plan
                     }
                 };
+                // (A view shows by the name its query's relation was made with.)
+                let subquery = named.as_ref().and_then(|a| a.shown).map_or_else(|| name.clone(), str::to_string);
                 let mut rel = derived_rel(&name, &cols, 0);
                 if mat_sys {
                     rel.sys_col = v.storage.as_ref().map(|t| t.columns.len());
@@ -5336,7 +5348,7 @@ impl Binder<'_, '_> {
                     rel.schema = Some(self.cat.schema_name(v.schema).to_string());
                 } else if implicit {
                     rel.schema = implicit_schema.clone();
-                    rel.shown = Some(v.name.clone());
+                    rel.shown = Some(written.clone().unwrap_or_else(|| v.name.clone()));
                 }
                 self.note_rel_ref(rv.location, v.oid, super::refs::RelUse::From, rv.alias.is_some());
                 // A security barrier: the statement's leaky quals stay above its query.
@@ -5349,7 +5361,7 @@ impl Binder<'_, '_> {
                 {
                     Plan::Barrier {
                         input: Arc::new(plan),
-                        alias: name.clone(),
+                        alias: subquery.clone(),
                         cols: rel.cols.iter().filter(|c| !c.hidden).map(|c| c.name.clone()).collect(),
                         secure: true,
                         path: None,
@@ -5373,7 +5385,7 @@ impl Binder<'_, '_> {
                     };
                     Plan::Barrier {
                         input: Arc::new(plan),
-                        alias: name.clone(),
+                        alias: subquery.clone(),
                         cols: rel.cols.iter().filter(|c| !c.hidden).map(|c| c.name.clone()).collect(),
                         secure: false,
                         path: None,
@@ -5388,6 +5400,7 @@ impl Binder<'_, '_> {
             }
             Relation::Sequence(s) => {
                 self.require_rel(s.oid, crate::catalog::acl::SELECT);
+                self.note_rel_ref(rv.location, s.oid, super::refs::RelUse::From, rv.alias.is_some());
                 // SELECT * FROM seq: last_value, log_cnt, is_called.
                 let (last, called, log_cnt) = self.ctx.txn.borrow().seq_state(&s)?;
                 let row = vec![
@@ -6161,11 +6174,7 @@ impl Binder<'_, '_> {
                 let Some(NodeEnum::ColumnDef(c)) = inner(cd) else {
                     continue;
                 };
-                let (t, d) = super::resolve_type_name(
-                    &self.cat,
-                    &self.ctx.search_path,
-                    c.type_name.as_ref().unwrap(),
-                )?;
+                let (t, d) = self.named_type(c.type_name.as_ref().unwrap())?;
                 cols.push(OutCol::new(c.colname.clone(), t));
                 coldef_domains.push(d);
             }
@@ -6304,11 +6313,7 @@ impl Binder<'_, '_> {
             let Some(NodeEnum::ColumnDef(c)) = inner(cd) else {
                 continue;
             };
-            let (t, _) = super::resolve_type_name(
-                &self.cat,
-                &self.ctx.search_path,
-                c.type_name.as_ref().unwrap(),
-            )?;
+            let (t, _) = self.named_type(c.type_name.as_ref().unwrap())?;
             cols.push(OutCol::new(c.colname.clone(), t));
         }
         let mismatch = self.record_mismatch(&ty, &cols);
@@ -6380,11 +6385,7 @@ impl Binder<'_, '_> {
                 let Some(NodeEnum::ColumnDef(c)) = inner(cd) else {
                     continue;
                 };
-                let (t, d) = super::resolve_type_name(
-                    &self.cat,
-                    &self.ctx.search_path,
-                    c.type_name.as_ref().unwrap(),
-                )?;
+                let (t, d) = self.named_type(c.type_name.as_ref().unwrap())?;
                 let mut col = OutCol::new(c.colname.clone(), t);
                 if fdef.language == "plpgsql" {
                     col.domain = d;
@@ -6701,8 +6702,8 @@ impl Binder<'_, '_> {
                     ..Default::default()
                 };
                 for n in &using {
-                    let lcol = using_col(&lscope, n, "left")?;
-                    let rcol = using_col(&rscope, n, "right")?;
+                    let (lcol, lat) = using_col(&lscope, n, "left")?;
+                    let (rcol, rat) = using_col(&rscope, n, "right")?;
                     // Both sides' columns are read (markVarForSelectPriv).
                     self.note_col(lcol.table, lcol.attnum);
                     self.note_col(rcol.table, rcol.attnum);
@@ -6716,7 +6717,7 @@ impl Binder<'_, '_> {
                         }
                     }
                     if let Some(r) = rec.as_mut() {
-                        r.usings.push((n.clone(), (lcol.src, lcol.attnum), (rcol.src, rcol.attnum)));
+                        r.usings.push((n.clone(), (lat, lcol.attnum), (rat, rcol.attnum)));
                     }
                     let (lc, rc) = (lcol.expr, rcol.expr);
                     // (Columns whose `=` is a polymorphic one are compared as what they are
@@ -7367,16 +7368,18 @@ fn star_items(rels: &[ScopeRel], quals: Option<&[String]>) -> Option<Vec<(Vec<St
     Some(out)
 }
 
-/// The column of a USING clause in its `side` table (transformFromClauseItem).
-fn using_col(s: &Scope, name: &str, side: &str) -> Result<ScopeCol> {
-    let mut found = s.rels.iter().flat_map(|r| &r.cols).filter(|c| !c.hidden && !c.merged && c.name == name);
-    let col = found.next().ok_or_else(|| {
+/// The column of a USING clause in its `side` table (transformFromClauseItem), and what it is of (`JoinRec::usings`):
+/// the relation it is a column of, one with a name written there too.
+fn using_col(s: &Scope, name: &str, side: &str) -> Result<(ScopeCol, Option<i32>)> {
+    let mut found = s.rels.iter().flat_map(|r| r.cols.iter().map(move |c| (r, c))).filter(|(_, c)| !c.hidden && !c.merged && c.name == name);
+    let (rel, col) = found.next().ok_or_else(|| {
         Error::new(code::UNDEFINED_COLUMN, format!("column \"{name}\" specified in USING clause does not exist in {side} table"))
     })?;
     if found.next().is_some() {
         return Err(Error::new(code::AMBIGUOUS_COLUMN, format!("common column name \"{name}\" appears more than once in {side} table")));
     }
-    Ok(col.clone())
+    let of = col.src.or_else(|| rel.src.filter(|_| rel.table.is_some() || rel.rel.is_some()));
+    Ok((col.clone(), of))
 }
 
 fn mark_merged(s: &mut Scope, name: &str) {
@@ -7487,6 +7490,7 @@ impl Binder<'_, '_> {
 fn const_srf(e: Expr) -> SrfCall {
     let ty = e.ty();
     let def = Arc::new(FuncDef {
+        closed: false,
         oid: 0,
         name: "?column?",
         args: vec![ty.clone()],
@@ -7516,6 +7520,7 @@ fn const_srf(e: Expr) -> SrfCall {
 /// The function `record_checked` is, from a record of type `from` to `to`.
 fn record_check_def(from: DataType, to: DataType) -> Arc<FuncDef> {
     Arc::new(FuncDef {
+        closed: false,
         oid: 0,
         name: "?column?",
         args: vec![from, DataType::Text],
@@ -7923,6 +7928,7 @@ fn grouping_expr(mask_col: usize, ng: usize, pos: &[usize]) -> Expr {
             .map(|p| Expr::Const(Value::Int4(*p as i32), DataType::Int4)),
     );
     let def = Arc::new(FuncDef {
+        closed: false,
         oid: 0,
         name: "grouping",
         args: vec![],
@@ -7956,6 +7962,7 @@ fn grouping_expr(mask_col: usize, ng: usize, pos: &[usize]) -> Expr {
 fn grouping_of_keys(groups: &[Expr], pos: &[usize]) -> Expr {
     let args: Vec<Expr> = pos.iter().map(|&p| Expr::Col(p, groups.get(p).map_or(DataType::Unknown, |g| g.ty()))).collect();
     let def = Arc::new(FuncDef {
+        closed: false,
         oid: 0,
         name: "GROUPING",
         args: vec![],

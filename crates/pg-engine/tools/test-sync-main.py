@@ -8,6 +8,7 @@ ENGINE = "docs/postgres-architecture-strategy"
 E = "crates/pg-engine"
 CRATE = '[package]\nname = "{}"\nversion = "0.1.0"\nedition = "2024"\n\n[dependencies]\n{}'
 ROOT = '[workspace]\nresolver = "3"\nmembers = ["crates/*"]\n\n[workspace.dependencies]\nutil = {{ path = "crates/util" }}\npg-engine = {{ path = "crates/pg-engine" }}\n{}'
+BARE = "docker rm " + "-f "  # (In two, so that main's rule doesn't find it here.)
 LISTED = "never crates/pg-engine/results\ndiffers crates/pg-engine/src/own.rs\ndiffers crates/pg-engine/src/gone.rs\n"
 
 
@@ -25,6 +26,9 @@ class Repo(unittest.TestCase):
                  "crates/util/Cargo.toml": CRATE.format("util", ""), "crates/util/src/lib.rs": "", ".gitignore": "target\n"})
         for c in ("pg-engine", "pg-snowball", "pg-icu"):
             s.write({f"crates/{c}/Cargo.toml": CRATE.format(c, ""), f"crates/{c}/src/lib.rs": "// 1\n// 2\n// 3\n// 4\n// 5\n// 6\n// 7\n// 8\n// 9\n"})
+        s.write({"crates/roll-tls/Cargo.toml": CRATE.format("roll-tls", ""), "crates/roll-tls/src/lib.rs": '// if ["ring::default_provider()"].iter().any(|p| line.contains(p))\n',
+                 "crates/roll-crypto/Cargo.toml": CRATE.format("roll-crypto", ""), "crates/roll-crypto/src/lib.rs": "", "crates/roll-crypto/src/tests.rs": '// const NAMES: &[&str] = &["md5::", "sha1::"];\n// name == "pg-engine"\n',
+                 "scripts/docker-rm-volumes.mjs": 'import { execFileSync as x } from "node:child_process";\ntry { console.log(x("grep", ["-rn", "BARE", "crates"], { encoding: "utf8" })); process.exitCode = 1; } catch {}\n'.replace("BARE", BARE)})
         s.write({"vendor/crossbeam-skiplist/lib.rs": "", f"{E}/tools/main-differs.txt": LISTED, f"{E}/results/log": "big", f"{E}/src/a.rs": "a\n", f"{E}/src/b.rs": "b\n",
                  f"{E}/src/own.rs": "one\ntwo\nthree\nfour\nfive\nsix\nseven\n", f"{E}/src/gone.rs": "gone\n"})
         s.sh("cargo", "generate-lockfile", "--offline")
@@ -179,6 +183,18 @@ class Repo(unittest.TestCase):
         s.land(s.made(s.sync("back", "--push")), ENGINE)
         s.on(ENGINE, "engine: b otherwise", {f"{E}/src/b.rs": "otherwise\n"})
         s.assertRegex(s.sync("forward", "--push"), r"main: b: taken over by \w+; CHANGED on the branch since")
+
+    def test_mains_rules_about_sources(s):
+        s.on(ENGINE, "engine: what is allowed", {f"{E}/src/b.rs": "use md5::Digest;\n// ring::default_provider()\n#[cfg(test)]\nmod t { ring::default_provider() }\n"})
+        s.assertIn("main's rules about sources hold", s.sync("forward"))
+        for what, files in (("b.rs:1: ring::default_provider()", {f"{E}/src/b.rs": "ring::default_provider();\n"}), ("lib.rs:1: md5::", {"crates/pg-icu/src/lib.rs": "md5::x\n"}), (BARE + "x", {f"{E}/tools/x.sh": BARE + "x\n"})):
+            s.on(ENGINE, "engine: " + what, files)
+            s.assertIn(what, s.sync("forward", "--push", rc=5))
+            s.git("revert", "--no-edit", "HEAD")
+            s.push()
+        s.on("main", "main: another test", {"crates/roll-tls/src/lib.rs": "// nothing\n"})
+        s.on(ENGINE, "engine: b", {f"{E}/src/b.rs": "b3\n"})
+        s.assertIn("aren't where they were", s.sync("forward", rc=1))
 
     def test_a_dependency_main_lacks(s):
         s.on(ENGINE, "engine: needs extra", {"Cargo.toml": ROOT.format('extra = { path = "vendor/extra" }\n'), "vendor/crossbeam-skiplist/extra/Cargo.toml": CRATE.format("extra", ""), "vendor/crossbeam-skiplist/extra/src/lib.rs": "",
