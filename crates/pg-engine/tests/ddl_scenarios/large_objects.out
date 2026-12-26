@@ -1,0 +1,389 @@
+== lo_unlink beside lo_unlink
+s1: BEGIN
+  s1 <- ok
+s1: SELECT lo_unlink(4242)
+  s1 <- 1
+s2: SELECT lo_unlink(4242)
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42704 large object 4242 does not exist
+F1= 1
+F2= ok
+== lo_unlink beside lo_unlink, rolled back
+s1: BEGIN
+  s1 <- ok
+s1: SELECT lo_unlink(4242)
+  s1 <- 1
+s2: SELECT lo_unlink(4242)
+  s2 waits
+s1: ROLLBACK
+  s1 <- ok
+  s2 <- 1
+F1
+F2
+== lo_put beside lo_unlink
+s1: BEGIN
+  s1 <- ok
+s1: SELECT lo_unlink(4242)
+  s1 <- 1
+s2: SELECT lo_put(4242, 0, 'xyz')
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR XX000 tuple concurrently deleted
+F1
+F2
+== lo_put beside lo_unlink, rolled back
+s1: BEGIN
+  s1 <- ok
+s1: SELECT lo_unlink(4242)
+  s1 <- 1
+s2: SELECT lo_put(4242, 0, 'xyz')
+  s2 waits
+s1: ROLLBACK
+  s1 <- ok
+  s2 <- 
+F3= 2
+F4= 4242|0|2048|eNc260ec45ebNfcce4acf ; 4242|1|2048|b7ea2d21ad2ef3eNdNe0b ; 4242|2|904|27ac949b9e0f7a48cdc7dNcee74
+== lo_put in its last page beside lo_unlink
+s1: BEGIN
+  s1 <- ok
+s1: SELECT lo_unlink(4242)
+  s1 <- 1
+s2: SELECT lo_put(4242, 4500, 'xyz')
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR XX000 tuple concurrently deleted
+F1
+F2
+== lo_put past its end beside lo_unlink
+s1: BEGIN
+  s1 <- ok
+s1: SELECT lo_unlink(4242)
+  s1 <- 1
+s2: SELECT lo_put(4242, 9000, 'xyz')
+  s2 <- 
+s1: COMMIT
+  s1 <- ok
+F1
+F5= 4242|4|811|d51dNca024f1987e40a6444db784
+== lo_put over two pages beside lo_unlink
+s1: BEGIN
+  s1 <- ok
+s1: SELECT lo_unlink(4242)
+  s1 <- 1
+s2: SELECT lo_put(4242, 2040, 'abcdefghijklmnop')
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR XX000 tuple concurrently deleted
+F1
+F2
+== lo_truncate beside lo_unlink
+s1: BEGIN
+  s1 <- ok
+s1: SELECT lo_unlink(4242)
+  s1 <- 1
+s2: SELECT lo_truncate(lo_open(4242, 393216), 100)
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR XX000 tuple concurrently deleted
+F1
+F2
+== lo_truncate beside lo_unlink, rolled back
+s1: BEGIN
+  s1 <- ok
+s1: SELECT lo_unlink(4242)
+  s1 <- 1
+s2: SELECT lo_truncate(lo_open(4242, 393216), 100)
+  s2 waits
+s1: ROLLBACK
+  s1 <- ok
+  s2 <- 0
+F3
+F6= 4242|0|100|36a92cc94a9e0fa21f625f8bfb007adf
+== lo_truncate at a page beside lo_unlink
+s1: BEGIN
+  s1 <- ok
+s1: SELECT lo_unlink(4242)
+  s1 <- 1
+s2: SELECT lo_truncate(lo_open(4242, 393216), 4096)
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR XX000 tuple concurrently deleted
+F1
+F2
+== lo_truncate past its end beside lo_unlink
+s1: BEGIN
+  s1 <- ok
+s1: SELECT lo_unlink(4242)
+  s1 <- 1
+s2: SELECT lo_truncate(lo_open(4242, 393216), 9000)
+  s2 <- 0
+s1: COMMIT
+  s1 <- ok
+F1
+F7= 4242|4|808|a2c8b5101a5b7c68aaf82e8c71da8c1a
+== lo_unlink beside lo_put
+s1: BEGIN
+  s1 <- ok
+s1: SELECT lo_put(4242, 0, 'xyz')
+  s1 <- 
+s2: SELECT lo_unlink(4242)
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR XX000 tuple concurrently updated
+F3
+F4
+== lo_unlink beside lo_put, rolled back
+s1: BEGIN
+  s1 <- ok
+s1: SELECT lo_put(4242, 0, 'xyz')
+  s1 <- 
+s2: SELECT lo_unlink(4242)
+  s2 waits
+s1: ROLLBACK
+  s1 <- ok
+  s2 <- 1
+F1
+F2
+== lo_put beside lo_put, rolled back
+s1: BEGIN
+  s1 <- ok
+s1: SELECT lo_put(4242, 0, 'xyz')
+  s1 <- 
+s2: SELECT lo_put(4242, 0, 'xyz')
+  s2 waits
+s1: ROLLBACK
+  s1 <- ok
+  s2 <- 
+F3
+F4
+== lo_truncate beside lo_put, rolled back
+s1: BEGIN
+  s1 <- ok
+s1: SELECT lo_put(4242, 0, 'xyz')
+  s1 <- 
+s2: SELECT lo_truncate(lo_open(4242, 393216), 100)
+  s2 waits
+s1: ROLLBACK
+  s1 <- ok
+  s2 <- 0
+F3
+F6
+== lo_unlink beside lo_put in its last page
+s1: BEGIN
+  s1 <- ok
+s1: SELECT lo_put(4242, 4500, 'xyz')
+  s1 <- 
+s2: SELECT lo_unlink(4242)
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR XX000 tuple concurrently updated
+F3
+F8= 4242|0|2048|b7ea2d21ad2ef3eNdNe0b ; 4242|1|2048|b7ea2d21ad2ef3eNdNe0b ; 4242|2|904|dNd2dNa736a633d
+== lo_unlink beside lo_put past its end
+s1: BEGIN
+  s1 <- ok
+s1: SELECT lo_put(4242, 9000, 'xyz')
+  s1 <- 
+s2: SELECT lo_unlink(4242)
+  s2 <- 1
+s1: COMMIT
+  s1 <- ok
+F1
+F5
+== lo_truncate past its end beside lo_put past its end
+s1: BEGIN
+  s1 <- ok
+s1: SELECT lo_put(4242, 9000, 'xyz')
+  s1 <- 
+s2: SELECT lo_truncate(lo_open(4242, 393216), 9000)
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 23505 duplicate key value violates unique constraint "pg_largeobject_loid_pn_index"
+F3
+F9= 4242|0|2048|b7ea2d21ad2ef3eNdNe0b ; 4242|1|2048|b7ea2d21ad2ef3eNdNe0b ; 4242|2|904|27ac949b9e0f7a48cdc7dNcee74 ; 4242|4|811|d51dNca024f1987e40a6444db784
+== lo_unlink beside lo_put over two pages
+s1: BEGIN
+  s1 <- ok
+s1: SELECT lo_put(4242, 2040, 'abcdefghijklmnop')
+  s1 <- 
+s2: SELECT lo_unlink(4242)
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR XX000 tuple concurrently updated
+F3
+F10= 4242|0|2048|b8801ac0aNdeNc6a7589d49 ; 4242|1|2048|346cc4772c8f5d255f0ffe7ef6eN ; 4242|2|904|27ac949b9e0f7a48cdc7dNcee74
+== lo_unlink beside lo_truncate
+s1: BEGIN
+  s1 <- ok
+s1: SELECT lo_truncate(lo_open(4242, 393216), 100)
+  s1 <- 0
+s2: SELECT lo_unlink(4242)
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR XX000 tuple concurrently updated
+F3
+F6
+== lo_put in its last page beside lo_truncate
+s1: BEGIN
+  s1 <- ok
+s1: SELECT lo_truncate(lo_open(4242, 393216), 100)
+  s1 <- 0
+s2: SELECT lo_put(4242, 4500, 'xyz')
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR XX000 tuple concurrently deleted
+F3
+F6
+== lo_unlink beside lo_truncate at a page
+s1: BEGIN
+  s1 <- ok
+s1: SELECT lo_truncate(lo_open(4242, 393216), 4096)
+  s1 <- 0
+s2: SELECT lo_unlink(4242)
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR XX000 tuple concurrently updated
+F3
+F11= 4242|0|2048|b7ea2d21ad2ef3eNdNe0b ; 4242|1|2048|b7ea2d21ad2ef3eNdNe0b ; 4242|2|0|d41d8cd98f00b204eNecf8427e
+== lo_unlink beside lo_truncate past its end
+s1: BEGIN
+  s1 <- ok
+s1: SELECT lo_truncate(lo_open(4242, 393216), 9000)
+  s1 <- 0
+s2: SELECT lo_unlink(4242)
+  s2 <- 1
+s1: COMMIT
+  s1 <- ok
+F1
+F7
+== lo_unlink beside GRANT
+s1: BEGIN
+  s1 <- ok
+s1: GRANT SELECT ON LARGE OBJECT 4242 TO PUBLIC
+  s1 <- ok
+s2: SELECT lo_unlink(4242)
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 1
+F1
+F2
+== ALTER OWNER beside GRANT
+s1: BEGIN
+  s1 <- ok
+s1: GRANT SELECT ON LARGE OBJECT 4242 TO PUBLIC
+  s1 <- ok
+s2: ALTER LARGE OBJECT 4242 OWNER TO rvo
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F3
+F12= 4242|0|2048|b7ea2d21ad2ef3eNdNe0b ; 4242|1|2048|b7ea2d21ad2ef3eNdNe0b ; 4242|2|904|27ac949b9e0f7a48cdc7dNcee74
+== lo_unlink beside COMMENT
+s1: BEGIN
+  s1 <- ok
+s1: COMMENT ON LARGE OBJECT 4242 IS 'x'
+  s1 <- ok
+s2: SELECT lo_unlink(4242)
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 1
+F1
+F2
+== lo_unlink beside ALTER OWNER
+s1: BEGIN
+  s1 <- ok
+s1: ALTER LARGE OBJECT 4242 OWNER TO rvo
+  s1 <- ok
+s2: SELECT lo_unlink(4242)
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 1
+F1
+F2
+== empty: lo_unlink beside lo_unlink
+s1: BEGIN
+  s1 <- ok
+s1: SELECT lo_unlink(4243)
+  s1 <- 1
+s2: SELECT lo_unlink(4243)
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42704 large object 4243 does not exist
+F1
+F12
+== empty: lo_put beside lo_unlink
+s1: BEGIN
+  s1 <- ok
+s1: SELECT lo_unlink(4243)
+  s1 <- 1
+s2: SELECT lo_put(4243, 0, 'two')
+  s2 <- 
+s1: COMMIT
+  s1 <- ok
+F1
+F13= 4242|0|2048|b7ea2d21ad2ef3eNdNe0b ; 4242|1|2048|b7ea2d21ad2ef3eNdNe0b ; 4242|2|904|27ac949b9e0f7a48cdc7dNcee74 ; 4243|0|3|b8a9f715dbb64fd5c56e7783c6820a61
+== empty: lo_truncate beside lo_unlink
+s1: BEGIN
+  s1 <- ok
+s1: SELECT lo_unlink(4243)
+  s1 <- 1
+s2: SELECT lo_truncate(lo_open(4243, 393216), 10)
+  s2 <- 0
+s1: COMMIT
+  s1 <- ok
+F1
+F14= 4242|0|2048|b7ea2d21ad2ef3eNdNe0b ; 4242|1|2048|b7ea2d21ad2ef3eNdNe0b ; 4242|2|904|27ac949b9e0f7a48cdc7dNcee74 ; 4243|0|10|a63c90cc3684ad8b0a2176a6a8fe9005
+== empty: lo_unlink beside lo_put
+s1: BEGIN
+  s1 <- ok
+s1: SELECT lo_put(4243, 0, 'one')
+  s1 <- 
+s2: SELECT lo_unlink(4243)
+  s2 <- 1
+s1: COMMIT
+  s1 <- ok
+F1
+F15= 4242|0|2048|b7ea2d21ad2ef3eNdNe0b ; 4242|1|2048|b7ea2d21ad2ef3eNdNe0b ; 4242|2|904|27ac949b9e0f7a48cdc7dNcee74 ; 4243|0|3|f97c5dNbfb1b2fdabNab82
+== empty: lo_put beside lo_put
+s1: BEGIN
+  s1 <- ok
+s1: SELECT lo_put(4243, 0, 'one')
+  s1 <- 
+s2: SELECT lo_put(4243, 0, 'two')
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 23505 duplicate key value violates unique constraint "pg_largeobject_loid_pn_index"
+F3
+F15
+== empty: lo_truncate beside lo_put
+s1: BEGIN
+  s1 <- ok
+s1: SELECT lo_put(4243, 0, 'one')
+  s1 <- 
+s2: SELECT lo_truncate(lo_open(4243, 393216), 10)
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 23505 duplicate key value violates unique constraint "pg_largeobject_loid_pn_index"
+F3
+F15

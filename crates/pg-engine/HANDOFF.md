@@ -49543,6 +49543,20 @@ again (`RelFiles::unlaid`; not remembered over a restart whose estimate was kept
 statement. ANALYZE and REINDEX fail as 18.6's do. User functions still run for other rows in a writer's statement, which 18.6's never do: a369-0g3 reads
 the stored entries instead. Test `tests/index_functions.rs`.
 
+**A statement asks everything again of a row it waited for** (a364-68b, 2026-12-26; since the first version). After a wait, UPDATE and DELETE checked
+only those parts of the WHERE clause that read nothing but the target's own columns: a join, `xmin = <old>` (optimistic locking) and row security
+weren't asked again; MERGE didn't look at the view or the SELECT policies; FOR UPDATE joined the new version with any row of a VALUES, function, CTE or
+sub-select. **One place now, `exec/epq.rs`**: the row's newest version beside the same rows of the others, over the whole condition (`UpdatePlan::recheck`,
+an `Asked`: policies, then the rest). The source's row has all columns the condition reads, so no plan runs again and a statement that meets no changed
+row pays nothing. **An EXISTS or IN that 18.6 makes a join is asked for the same inner row** (`found_again`), found again from the version read, and only
+if what it reads of the row changed. FOR UPDATE does run its plan again, its other sources pinned (`rowmarks::with_copies`, `with_rows`, `pinned`): the
+copies are added when the plan is opened, so EXPLAIN shows the plan as it was; under EXPLAIN ANALYZE they aren't.
+On purpose not as 18.6: NOT EXISTS is asked again over all rows (18.6 changes a row that no longer qualifies), and so are the arms of a UNION ALL.
+Large objects: lo_unlink locks the pages it drops, and everything that changes an object's metadata locks and reads it again (a GRANT brought a dropped
+one back). Tests: ddl_scenarios/asked_again.txt, large_objects.txt; fk_actions.rs `a_row_changed_meanwhile_is_asked_again`; wire.rs `optimistic_locking`.
+OPEN: a row its own transaction wrote before isn't checked by a foreign key again (RI_FKey_fk_upd_check_required); FOR UPDATE beside `IN (SELECT f())`,
+which stays a SubPlan here.
+
 **A row is what it is once its lock is held** (a364-68, 2026-12-26; since the first version). Foreign keys' actions read the referencing rows, locked
 each and waited, and wrote back the copy from before the wait: other sessions' committed updates were lost, rows that had moved to another parent went
 with the old one. **To change a row, take it from `scan::lock_current`** (it is the newest version, rechecked); for a query of a foreign key that locks
@@ -49550,7 +49564,7 @@ FOR KEY SHARE, `dml::share_row`. `Locked::Same` alone says that a copy from befo
 and wait (so they can deadlock, as in 18.6); an action runs as a command of its own (`ExecCtx::as_command`): what a trigger changed under it is 27000;
 a key WITHOUT OVERLAPS is a key to `any_key_column`; pg_trigger_depth() counts the action's trigger. Tests: ddl_scenarios/actions_wait.txt,
 tests/fk_actions.rs (random load: sums, references, indexes). tools/damaged-tables.sql finds what was damaged (`stale`, `orphans`): the lost values are
-still in the index. OPEN (a364-68b): UPDATE .. FROM and DELETE .. USING don't check the join again after a wait; lo_put beside lo_unlink.
+still in the index.
 
 **A role in use and its DROP ROLE wait for each other** (a364-61, 2026-12-25). `BEGIN; ALTER TABLE t OWNER
 TO r`, DROP ROLE r in another session, COMMIT: both went through, and t belonged to nobody; the same for

@@ -1206,10 +1206,16 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
         } => {
             // (Row marks: ExecutorStart takes es_output_cid.)
             ctx.txn.borrow_mut().output_cid();
+            // (Not under EXPLAIN ANALYZE, whose counts are by the plan's own nodes.)
+            let (input, copies) = match ctx.instr.borrow().is_none().then(|| crate::sql::paths::with_copies(input)).flatten() {
+                Some((p, copies)) => (Arc::new(p), copies),
+                None => (input.clone(), Default::default()),
+            };
             Box::new(LockRowsNode {
-                node: open(input, ctx)?,
-                plan: input.clone(),
+                node: open(&input, ctx)?,
+                plan: input,
                 marks: marks.clone(),
+                copies,
                 width: *width,
             })
         }
@@ -1230,87 +1236,42 @@ struct LockRowsNode {
     node: BoxNode,
     plan: Arc<Plan>,
     marks: Arc<Vec<crate::sql::plan::LockMark>>,
+    /// The sources that are no tables, whose rows `plan` returns too: a recheck joins the same ones.
+    copies: crate::sql::paths::Copies,
     width: usize,
-}
-
-/// A row mark's test row for EvalPlanQual: its key, and its newest version when the lock
-/// found one (else the version the statement read).
-type EpqTest = Option<(Vec<u8>, Option<bytes::Bytes>)>;
-
-fn key_table(key: &[u8]) -> u32 {
-    key.get(..4).map_or(0, |b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
-}
-
-impl LockRowsNode {
-    fn recheck(&self, tests: Vec<EpqTest>, ctx: &ExecCtx) -> Result<Option<Row>> {
-        let groups = crate::sql::paths::level_scans(&self.plan);
-        if groups.len() != tests.len() {
-            return Err(crate::error::internal("LockRows: row marks and scans differ"));
-        }
-        let snap = ctx.snapshot();
-        let mut rows = super::EpqRows::default();
-        for (scans, test) in groups.iter().zip(tests) {
-            let test = match test {
-                None => None,
-                Some((k, Some(b))) => Some((k, b)),
-                // (A foreign table's mark is a copy of its row, ROW_MARK_COPY: the key holds
-                // it, `scan::copy_key`; nothing to read.)
-                Some((k, None)) if scans.iter().any(|s| s.table.foreign.is_some() && s.table.oid == key_table(&k)) => {
-                    Some((k, bytes::Bytes::new()))
-                }
-                Some((k, None)) => {
-                    let b = match snap.as_deref() {
-                        Some(s) => ctx.txn.borrow().get_snap(&k, s)?,
-                        None => ctx.txn.borrow().get(&k)?,
-                    };
-                    b.map(|b| (k, b))
-                }
-            };
-            for s in scans {
-                let mine = test.clone().filter(|(k, _)| key_table(k) == s.table.oid);
-                rows.insert(*s as *const crate::sql::plan::ScanPlan as usize, mine);
-            }
-        }
-        let prev = ctx.epq.replace(Some(Rc::new(rows)));
-        // (Not counted in EXPLAIN ANALYZE's numbers.)
-        let instr = ctx.instr.borrow_mut().take();
-        let r = open(&self.plan, ctx).and_then(|mut n| n.next(ctx));
-        *ctx.instr.borrow_mut() = instr;
-        *ctx.epq.borrow_mut() = prev;
-        r
-    }
 }
 
 impl Node for LockRowsNode {
     fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
+        use super::epq::Test;
         use super::scan::{Locked, Xltw, lock_row};
         'rows: loop {
             let Some(row) = self.node.next(ctx)? else {
                 return Ok(None);
             };
-            let mut tests: Vec<EpqTest> = Vec::with_capacity(self.marks.len());
+            let mut tests: Vec<Test> = Vec::with_capacity(self.marks.len());
             let mut changed = false;
             for m in self.marks.iter() {
                 let key = match row.get(m.col) {
                     Some(Value::Bytea(k)) => k.to_vec(),
                     // (The nullable side of an outer join: no row to lock.)
                     _ => {
-                        tests.push(None);
+                        tests.push(Test::Absent);
                         continue;
                     }
                 };
                 let Some((mark, wait)) = m.lock else {
-                    tests.push(Some((key, None)));
+                    tests.push(Test::Row(key, None));
                     continue;
                 };
-                let oid = key_table(&key);
+                let oid = super::epq::key_table(&key);
                 let Some(t) = m.tables.iter().find(|t| t.oid == oid).or(m.tables.first()) else {
-                    tests.push(Some((key, None)));
+                    tests.push(Test::Row(key, None));
                     continue;
                 };
                 // (A foreign table's row: locked by the scan's remote query.)
                 if t.foreign.is_some() {
-                    tests.push(Some((key, None)));
+                    tests.push(Test::Row(key, None));
                     continue;
                 }
                 let locked = lock_row(t, &key, mark, wait, Xltw::Lock, ctx)?;
@@ -1320,15 +1281,15 @@ impl Node for LockRowsNode {
                 match locked {
                     // (ExecLockRows passes over a row a later command of ours wrote, too.)
                     Locked::Gone | Locked::Skipped | Locked::Later => continue 'rows,
-                    Locked::Same => tests.push(Some((key, None))),
+                    Locked::Same => tests.push(Test::Row(key, None)),
                     Locked::Newer(b) => {
                         changed = true;
-                        tests.push(Some((key, Some(b))));
+                        tests.push(Test::Row(key, Some(b)));
                     }
                 }
             }
             let mut row = if changed {
-                match self.recheck(tests, ctx)? {
+                match super::epq::relocked(&self.plan, &self.copies, &row, tests, ctx)? {
                     Some(r) => r,
                     None => continue,
                 }

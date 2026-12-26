@@ -1,0 +1,169 @@
+# A large object beside another session's change of it: its pages are rows, locked and waited for as such.
+S: SELECT lo_from_bytea(4242, convert_to(repeat('a', 5000), 'UTF8')); SELECT lo_from_bytea(4243, ''); CREATE TABLE t(a int)
+F: SELECT count(*) FROM pg_largeobject_metadata
+F: SELECT loid, pageno, length(data), md5(data) FROM pg_largeobject ORDER BY 1, 2
+== lo_unlink beside lo_unlink
+s1: BEGIN
+s1: SELECT lo_unlink(4242)
+s2: SELECT lo_unlink(4242)
+s1: COMMIT
+== lo_unlink beside lo_unlink, rolled back
+s1: BEGIN
+s1: SELECT lo_unlink(4242)
+s2: SELECT lo_unlink(4242)
+s1: ROLLBACK
+== lo_put beside lo_unlink
+s1: BEGIN
+s1: SELECT lo_unlink(4242)
+s2: SELECT lo_put(4242, 0, 'xyz')
+s1: COMMIT
+== lo_put beside lo_unlink, rolled back
+s1: BEGIN
+s1: SELECT lo_unlink(4242)
+s2: SELECT lo_put(4242, 0, 'xyz')
+s1: ROLLBACK
+== lo_put in its last page beside lo_unlink
+s1: BEGIN
+s1: SELECT lo_unlink(4242)
+s2: SELECT lo_put(4242, 4500, 'xyz')
+s1: COMMIT
+== lo_put past its end beside lo_unlink
+s1: BEGIN
+s1: SELECT lo_unlink(4242)
+s2: SELECT lo_put(4242, 9000, 'xyz')
+s1: COMMIT
+== lo_put over two pages beside lo_unlink
+s1: BEGIN
+s1: SELECT lo_unlink(4242)
+s2: SELECT lo_put(4242, 2040, 'abcdefghijklmnop')
+s1: COMMIT
+== lo_truncate beside lo_unlink
+s1: BEGIN
+s1: SELECT lo_unlink(4242)
+s2: SELECT lo_truncate(lo_open(4242, 393216), 100)
+s1: COMMIT
+== lo_truncate beside lo_unlink, rolled back
+s1: BEGIN
+s1: SELECT lo_unlink(4242)
+s2: SELECT lo_truncate(lo_open(4242, 393216), 100)
+s1: ROLLBACK
+== lo_truncate at a page beside lo_unlink
+s1: BEGIN
+s1: SELECT lo_unlink(4242)
+s2: SELECT lo_truncate(lo_open(4242, 393216), 4096)
+s1: COMMIT
+== lo_truncate past its end beside lo_unlink
+s1: BEGIN
+s1: SELECT lo_unlink(4242)
+s2: SELECT lo_truncate(lo_open(4242, 393216), 9000)
+s1: COMMIT
+== lo_unlink beside lo_put
+s1: BEGIN
+s1: SELECT lo_put(4242, 0, 'xyz')
+s2: SELECT lo_unlink(4242)
+s1: COMMIT
+== lo_unlink beside lo_put, rolled back
+s1: BEGIN
+s1: SELECT lo_put(4242, 0, 'xyz')
+s2: SELECT lo_unlink(4242)
+s1: ROLLBACK
+== lo_put beside lo_put, rolled back
+s1: BEGIN
+s1: SELECT lo_put(4242, 0, 'xyz')
+s2: SELECT lo_put(4242, 0, 'xyz')
+s1: ROLLBACK
+== lo_truncate beside lo_put, rolled back
+s1: BEGIN
+s1: SELECT lo_put(4242, 0, 'xyz')
+s2: SELECT lo_truncate(lo_open(4242, 393216), 100)
+s1: ROLLBACK
+== lo_unlink beside lo_put in its last page
+s1: BEGIN
+s1: SELECT lo_put(4242, 4500, 'xyz')
+s2: SELECT lo_unlink(4242)
+s1: COMMIT
+== lo_unlink beside lo_put past its end
+s1: BEGIN
+s1: SELECT lo_put(4242, 9000, 'xyz')
+s2: SELECT lo_unlink(4242)
+s1: COMMIT
+== lo_truncate past its end beside lo_put past its end
+s1: BEGIN
+s1: SELECT lo_put(4242, 9000, 'xyz')
+s2: SELECT lo_truncate(lo_open(4242, 393216), 9000)
+s1: COMMIT
+== lo_unlink beside lo_put over two pages
+s1: BEGIN
+s1: SELECT lo_put(4242, 2040, 'abcdefghijklmnop')
+s2: SELECT lo_unlink(4242)
+s1: COMMIT
+== lo_unlink beside lo_truncate
+s1: BEGIN
+s1: SELECT lo_truncate(lo_open(4242, 393216), 100)
+s2: SELECT lo_unlink(4242)
+s1: COMMIT
+== lo_put in its last page beside lo_truncate
+s1: BEGIN
+s1: SELECT lo_truncate(lo_open(4242, 393216), 100)
+s2: SELECT lo_put(4242, 4500, 'xyz')
+s1: COMMIT
+== lo_unlink beside lo_truncate at a page
+s1: BEGIN
+s1: SELECT lo_truncate(lo_open(4242, 393216), 4096)
+s2: SELECT lo_unlink(4242)
+s1: COMMIT
+== lo_unlink beside lo_truncate past its end
+s1: BEGIN
+s1: SELECT lo_truncate(lo_open(4242, 393216), 9000)
+s2: SELECT lo_unlink(4242)
+s1: COMMIT
+== lo_unlink beside GRANT
+s1: BEGIN
+s1: GRANT SELECT ON LARGE OBJECT 4242 TO PUBLIC
+s2: SELECT lo_unlink(4242)
+s1: COMMIT
+== ALTER OWNER beside GRANT
+s1: BEGIN
+s1: GRANT SELECT ON LARGE OBJECT 4242 TO PUBLIC
+s2: ALTER LARGE OBJECT 4242 OWNER TO rvo
+s1: COMMIT
+== lo_unlink beside COMMENT
+s1: BEGIN
+s1: COMMENT ON LARGE OBJECT 4242 IS 'x'
+s2: SELECT lo_unlink(4242)
+s1: COMMIT
+== lo_unlink beside ALTER OWNER
+s1: BEGIN
+s1: ALTER LARGE OBJECT 4242 OWNER TO rvo
+s2: SELECT lo_unlink(4242)
+s1: COMMIT
+== empty: lo_unlink beside lo_unlink
+s1: BEGIN
+s1: SELECT lo_unlink(4243)
+s2: SELECT lo_unlink(4243)
+s1: COMMIT
+== empty: lo_put beside lo_unlink
+s1: BEGIN
+s1: SELECT lo_unlink(4243)
+s2: SELECT lo_put(4243, 0, 'two')
+s1: COMMIT
+== empty: lo_truncate beside lo_unlink
+s1: BEGIN
+s1: SELECT lo_unlink(4243)
+s2: SELECT lo_truncate(lo_open(4243, 393216), 10)
+s1: COMMIT
+== empty: lo_unlink beside lo_put
+s1: BEGIN
+s1: SELECT lo_put(4243, 0, 'one')
+s2: SELECT lo_unlink(4243)
+s1: COMMIT
+== empty: lo_put beside lo_put
+s1: BEGIN
+s1: SELECT lo_put(4243, 0, 'one')
+s2: SELECT lo_put(4243, 0, 'two')
+s1: COMMIT
+== empty: lo_truncate beside lo_put
+s1: BEGIN
+s1: SELECT lo_put(4243, 0, 'one')
+s2: SELECT lo_truncate(lo_open(4243, 393216), 10)
+s1: COMMIT

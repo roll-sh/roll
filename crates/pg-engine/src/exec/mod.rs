@@ -3,6 +3,7 @@
 pub mod agg;
 pub mod derive;
 pub mod dml;
+pub mod epq;
 pub mod extsort;
 pub mod fasthash;
 pub mod fastsort;
@@ -2903,6 +2904,27 @@ pub fn eval_all(exprs: &[Expr], row: &[Value], ctx: &ExecCtx) -> Result<Row> {
 impl ExecCtx<'_> {
     /// `left op right` over rows: an ordering operator decides at the first column whose
     /// values aren't equal (NULL if a NULL comes first); `<>` is true if any column differs.
+    /// Whether the left operands `left` of an ANY sub-select's comparison match its row `right` (None: NULL).
+    pub fn any_row(&self, s: &crate::sql::expr::Subquery, left: &[Value], right: &[Value]) -> Result<Option<bool>> {
+        let ordering = s.ops.len() > 1 && matches!(s.ops[0].name, "<" | "<=" | ">" | ">=");
+        if ordering || s.ops.len() > 1 && s.ops[0].name == "<>" {
+            return self.row_compare(s, left, right, ordering);
+        }
+        let mut res = Some(true);
+        for (i, op) in s.ops.iter().enumerate() {
+            if left[i].is_null() || right[i].is_null() {
+                res = None;
+                continue;
+            }
+            match crate::sql::func::call2(op, left[i].clone(), right[i].clone(), &s.left[i].ty(), self)? {
+                Value::Bool(true) => {}
+                Value::Bool(false) => return Ok(Some(false)),
+                _ => res = None,
+            }
+        }
+        Ok(res)
+    }
+
     fn row_compare(
         &self,
         s: &crate::sql::expr::Subquery,

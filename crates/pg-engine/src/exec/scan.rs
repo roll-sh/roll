@@ -7056,36 +7056,41 @@ fn scan_row_rest(plan: &ScanPlan, key: &[u8], bytes: &[u8], mut row: Row, ctx: &
         row.push(Value::Bytea(Arc::from(key)));
     }
     if plan.sys {
-        let xmin = row_xmin(bytes)?;
-        let mut sys = sys_values(key, xmin, 0, plan.table.oid);
-        // The heap TID the version was written at, when it was modelled, and the
-        // command id its tuple header holds (cmin and cmax both read t_cid) and its raw
-        // xmax (a deleter's, an updater's, a locker's or a MultiXactId).
-        let modelled = match stored_tid(bytes) {
-            Some((b, o)) => {
-                sys[0] = Value::Tid(b, o);
-                super::sizing::raw_cid(plan.table.oid, (b, o), &ctx.sess.db).map(|(c, xmax)| {
-                    sys[2] = Value::Oid(c);
-                    sys[3] = Value::Oid(xmax as u32);
-                    sys[4] = Value::Oid(c);
-                })
-            }
-            // (Too big to model: where its estimate placed it, for a table keyed by row ids.)
-            None => {
-                let (b, o) = shown_tid(plan.table.oid, key, bytes, ctx);
-                sys[0] = Value::Tid(b, o);
-                None
-            }
-        };
-        // (Too big to model: a lock's xmax is kept apart.)
-        if modelled.is_none()
-            && let Some(x) = super::sizing::estlocks::xmax_of(plan.table.oid, key, xmin, &ctx.sess.db)
-        {
-            sys[3] = Value::Oid(x.raw as u32);
-        }
-        row.extend(sys);
+        row.extend(version_sys(plan.table.oid, key, bytes, ctx)?);
     }
     Ok(row)
+}
+
+/// The system columns of the version `bytes` of table `t`'s row `key`.
+pub(crate) fn version_sys(t: u32, key: &[u8], bytes: &[u8], ctx: &ExecCtx) -> Result<[Value; NUM_SYS_COLS]> {
+    let xmin = row_xmin(bytes)?;
+    let mut sys = sys_values(key, xmin, 0, t);
+    // The heap TID the version was written at, when it was modelled, and the
+    // command id its tuple header holds (cmin and cmax both read t_cid) and its raw
+    // xmax (a deleter's, an updater's, a locker's or a MultiXactId).
+    let modelled = match stored_tid(bytes) {
+        Some((b, o)) => {
+            sys[0] = Value::Tid(b, o);
+            super::sizing::raw_cid(t, (b, o), &ctx.sess.db).map(|(c, xmax)| {
+                sys[2] = Value::Oid(c);
+                sys[3] = Value::Oid(xmax as u32);
+                sys[4] = Value::Oid(c);
+            })
+        }
+        // (Too big to model: where its estimate placed it, for a table keyed by row ids.)
+        None => {
+            let (b, o) = shown_tid(t, key, bytes, ctx);
+            sys[0] = Value::Tid(b, o);
+            None
+        }
+    };
+    // (Too big to model: a lock's xmax is kept apart.)
+    if modelled.is_none()
+        && let Some(x) = super::sizing::estlocks::xmax_of(t, key, xmin, &ctx.sess.db)
+    {
+        sys[3] = Value::Oid(x.raw as u32);
+    }
+    Ok(sys)
 }
 
 /// EvalPlanQual (a LockRows rechecking a row a concurrent update changed): the scan returns

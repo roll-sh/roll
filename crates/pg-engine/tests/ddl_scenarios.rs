@@ -295,7 +295,7 @@ fn unpacked(text: &str) -> BTreeMap<String, String> {
     all
 }
 
-const FILES: [&str; 10] = ["locks", "names", "rights", "drops", "actions", "actions_wait", "nested", "definer", "moved", "bound"];
+const FILES: [&str; 12] = ["locks", "names", "rights", "drops", "actions", "actions_wait", "nested", "definer", "moved", "bound", "asked_again", "large_objects"];
 
 /// Every scenario's transcript, by file.
 fn transcripts(srv: &Server, threads: usize) -> Vec<(&'static str, Vec<(String, String)>)> {

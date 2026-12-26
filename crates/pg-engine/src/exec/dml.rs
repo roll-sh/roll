@@ -6391,7 +6391,7 @@ pub fn assign(
 
 /// Beyond the model, the estimate can hold the written version's TID
 /// instead of the row itself. Use the same place as a subsequent scan.
-fn tid_at(key: &[u8], ctx: &ExecCtx) -> Result<Option<Value>> {
+pub(super) fn tid_at(key: &[u8], ctx: &ExecCtx) -> Result<Option<Value>> {
     let bytes = ctx.txn.borrow().get(key)?;
     Ok(bytes
         .and_then(|b| super::scan::stored_tid(&b).or_else(|| super::sizing::estimated_ctid(key_table(key), key, &ctx.sess.db)))
@@ -6570,6 +6570,11 @@ fn take_capture(after: &mut Vec<AfterRow>) -> Vec<AfterRow> {
 }
 
 impl UpdateNode {
+    fn recheck(&self) -> super::epq::Recheck<'_> {
+        let p = &self.plan;
+        super::epq::Recheck { ncols: p.rules.table.columns.len(), asked: &p.recheck, source: &p.source, sys: p.sys }
+    }
+
     pub fn new(plan: super::planref::PlanRef<UpdatePlan>, ctx: &ExecCtx) -> Result<Self> {
         Self::start(plan, ctx, None, |p, ctx| super::nodes::open(&p.source, ctx))
     }
@@ -7027,25 +7032,13 @@ impl Node for UpdateNode {
                     None => src[..n].to_vec(),
                 },
                 Locked::Newer(bytes) => {
-                    let fresh = decode_table_row(&t, &bytes)?;
-                    let named = match map {
-                        Some(map) => crate::sql::plan::row_as_parent(map, &fresh),
-                        None => fresh.clone(),
+                    let Some(fresh) = self.recheck().newer(&mut src, (&t, map, &dkey), &bytes, ctx)? else {
+                        if let Some(s) = &mut self.seen {
+                            s.remove(&dkey);
+                        }
+                        continue;
                     };
-                    if let Some(f) = &self.plan.recheck
-                        && !eval_bool(f, &named, ctx)?
-                    {
-                        continue;
-                    }
-                    // (A TID scan's condition, on the new version's TID.)
-                    let tid = super::scan::stored_tid(&bytes);
-                    if let Some(tid) = tid
-                        && super::scan::tid_recheck(&self.plan.source, t.oid, tid, ctx)? == Some(false)
-                    {
-                        continue;
-                    }
-                    super::sizing::scanned_for_change(t.oid, &dkey, tid, &ctx.sess.db);
-                    src.splice(0..n, named);
+                    super::sizing::scanned_for_change(t.oid, &dkey, super::scan::stored_tid(&bytes), &ctx.sess.db);
                     fresh
                 }
             };
@@ -7695,6 +7688,11 @@ impl BulkDelete {
 }
 
 impl DeleteNode {
+    fn recheck(&self) -> super::epq::Recheck<'_> {
+        let p = &self.plan;
+        super::epq::Recheck { ncols: p.table.columns.len(), asked: &p.recheck, source: &p.source, sys: p.sys }
+    }
+
     /// Whether nothing the statement runs before it ends can read the deleted rows' index
     /// entries through the transaction's writes (its own snapshot doesn't see them): no
     /// BEFORE ROW trigger, RETURNING or anything volatile, so they can wait for its end
@@ -7952,12 +7950,9 @@ impl DeleteNode {
                         compact.push(placed.get(i - from).copied().filter(|_| i < upto));
                     }
                     Locked::Newer(bytes) => {
-                        let fresh = decode_table_row(&t, &bytes)?;
-                        let keep = match &self.plan.recheck {
-                            Some(f) => eval_bool(f, &fresh, ctx)?,
-                            None => true,
-                        };
-                        if keep {
+                        let mut read = decode_table_row(&t, bulk.row(i).1)?;
+                        let recheck = self.recheck().newer(&mut read, (&t, None, keys[i]), &bytes, ctx)?;
+                        if let Some(fresh) = recheck {
                             newer.push((gone.len(), fresh));
                             gone.push(i);
                             compact.push(placed.get(i - from).copied().filter(|_| i < upto));
@@ -8141,23 +8136,12 @@ impl DeleteNode {
                 None => src[..n].to_vec(),
             },
             Locked::Newer(bytes) => {
-                let fresh = decode_table_row(&t, &bytes)?;
-                let named = match map {
-                    Some(map) => crate::sql::plan::row_as_parent(map, &fresh),
-                    None => fresh.clone(),
+                let Some(fresh) = self.recheck().newer(&mut src, (&t, map, &dkey), &bytes, ctx)? else {
+                    if let Some(s) = &mut self.seen {
+                        s.remove(&dkey);
+                    }
+                    return Ok(None);
                 };
-                if let Some(f) = &self.plan.recheck
-                    && !eval_bool(f, &named, ctx)?
-                {
-                    return Ok(None);
-                }
-                // (A TID scan's condition, on the new version's TID.)
-                if let Some(tid) = super::scan::stored_tid(&bytes)
-                    && super::scan::tid_recheck(&self.plan.source, t.oid, tid, ctx)? == Some(false)
-                {
-                    return Ok(None);
-                }
-                src.splice(0..n, named);
                 fresh
             }
         };

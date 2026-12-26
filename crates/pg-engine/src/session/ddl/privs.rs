@@ -1521,7 +1521,10 @@ impl Ddl<'_, '_> {
         let me = self.me();
         let db_owner = self.db_owner();
         let stored = match t.kind {
-            ObjKind::LargeObject => self.lo_meta(t.oid)?.acl,
+            ObjKind::LargeObject => {
+                crate::largeobj::lock_meta(&mut self.ctx.txn.borrow_mut(), t.oid)?;
+                self.lo_meta(t.oid)?.acl
+            }
             _ => self.cat.acl(t.kind, t.oid, sub).cloned(),
         };
         let old = match &stored {
@@ -3036,6 +3039,12 @@ impl Ddl<'_, '_> {
         }
         // Large objects they own go; the others lose their privileges.
         for (oid, mut m) in self.large_objects()? {
+            if m.acl.as_ref().is_some_and(|a| a.iter().any(|i| roles.contains(&i.grantee))) && !roles.contains(&m.owner) {
+                crate::largeobj::lock_meta(&mut self.ctx.txn.borrow_mut(), oid)?;
+                let now = crate::largeobj::meta(&self.ctx.txn.borrow(), oid, crate::largeobj::Snap::Latest)?;
+                let Some(now) = now else { continue };
+                m = now;
+            }
             if roles.contains(&m.owner) {
                 let mut txn = self.ctx.txn.borrow_mut();
                 txn.lo_close_all(oid);

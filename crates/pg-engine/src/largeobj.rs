@@ -169,9 +169,9 @@ pub fn put_meta(txn: &mut Txn, oid: u32, m: &LoMeta) -> Result<()> {
 }
 
 /// Lock a key until the transaction ends. A committed change made meanwhile by the
-/// transaction we waited for is a conflict.
-fn lock_for_update(txn: &mut Txn, key: &[u8], conflict: impl FnOnce() -> Error) -> Result<()> {
-    if txn.holds_lock(key) {
+/// transaction we waited for is a conflict; whether it left the row there.
+fn lock_for_update(txn: &mut Txn, key: &[u8], conflict: impl FnOnce(bool) -> Result<()>) -> Result<()> {
+    if txn.holds_lock_mode(key, LockMode::Exclusive) {
         return Ok(());
     }
     let before = txn.db.store.visible_ts();
@@ -179,9 +179,32 @@ fn lock_for_update(txn: &mut Txn, key: &[u8], conflict: impl FnOnce() -> Error) 
         "large object".to_string()
     })?;
     if txn.latest_commit_ts(key)?.is_some_and(|t| t > before) {
-        return Err(conflict());
+        let there = matches!(txn.get_latest(key)?, Some((_, Some(_))));
+        return conflict(there);
     }
     Ok(())
+}
+
+/// simple_heap_update's and simple_heap_delete's answer to a row changed meanwhile.
+fn changed(there: bool) -> Result<()> {
+    Err(Error::new(code::INTERNAL_ERROR, if there { "tuple concurrently updated" } else { "tuple concurrently deleted" }))
+}
+
+/// What the insertion of a page that wasn't there says to one made meanwhile (one made and dropped again is no matter).
+fn page_exists(oid: u32, pageno: i32, there: bool) -> Result<()> {
+    if !there {
+        return Ok(());
+    }
+    Err(Error::new(code::UNIQUE_VIOLATION, "duplicate key value violates unique constraint \"pg_largeobject_loid_pn_index\"")
+        .detail(format!("Key (loid, pageno)=({oid}, {pageno}) already exists."))
+        .table("pg_catalog", "pg_largeobject")
+        .constraint("pg_largeobject_loid_pn_index"))
+}
+
+/// Lock an object's metadata to change it (LockDatabaseObject, AccessExclusiveLock): read it after that. (Two GRANTs both
+/// apply, as a table's do here.)
+pub fn lock_meta(txn: &mut Txn, oid: u32) -> Result<()> {
+    lock_for_update(txn, &meta_key(oid), |_| Ok(()))
 }
 
 /// The ACL in effect for a large object.
@@ -223,7 +246,7 @@ pub fn create(txn: &mut Txn, cat: &Catalog, oid: u32, owner: u32) -> Result<u32>
         .constraint("pg_largeobject_metadata_oid_index")
     };
     let key = meta_key(oid);
-    lock_for_update(txn, &key, dup)?;
+    lock_for_update(txn, &key, |there| if there { Err(dup()) } else { Ok(()) })?;
     if meta(txn, oid, Snap::Latest)?.is_some() {
         return Err(dup());
     }
@@ -248,9 +271,7 @@ pub fn create(txn: &mut Txn, cat: &Catalog, oid: u32, owner: u32) -> Result<u32>
 /// LargeObjectDrop: delete a large object's metadata and pages.
 pub fn drop(txn: &mut Txn, oid: u32) -> Result<()> {
     let key = meta_key(oid);
-    lock_for_update(txn, &key, || {
-        Error::new(code::INTERNAL_ERROR, "tuple concurrently deleted")
-    })?;
+    lock_meta(txn, oid)?;
     if meta(txn, oid, Snap::Latest)?.is_none() {
         return Err(does_not_exist(oid));
     }
@@ -261,6 +282,8 @@ pub fn drop(txn: &mut Txn, oid: u32) -> Result<()> {
         .map(|e| e.map(|(k, _)| k))
         .collect::<Result<_>>()?;
     for k in keys {
+        // (A page is a row: another session's lo_put to it is waited for, and it waits for this.)
+        lock_for_update(txn, &k, changed)?;
         txn.delete(k)?;
     }
     Ok(())
@@ -461,16 +484,7 @@ impl Desc {
             let key = page_key(self.oid, pageno);
             let existed = old.get(&pageno);
             let (oid, p, had) = (self.oid, pageno, existed.is_some());
-            let conflict = move || {
-                if had {
-                    Error::new(code::INTERNAL_ERROR, "tuple concurrently updated")
-                } else {
-                    Error::new(code::UNIQUE_VIOLATION, "duplicate key value violates unique constraint \"pg_largeobject_loid_pn_index\"")
-                        .detail(format!("Key (loid, pageno)=({oid}, {p}) already exists."))
-                        .table("pg_catalog", "pg_largeobject")
-                        .constraint("pg_largeobject_loid_pn_index")
-                }
-            };
+            let conflict = move |there| if had { changed(there) } else { page_exists(oid, p, there) };
             lock_for_update(txn, &key, conflict)?;
             let mut page = match existed {
                 Some(d) if d.len() as i64 > LOBLKSIZE => {
@@ -511,9 +525,9 @@ impl Desc {
         let off = (len % LOBLKSIZE) as usize;
         let old = pages(txn, self.oid, pageno, None, txn.db.store.visible_ts(), None)?;
         let key = page_key(self.oid, pageno);
-        lock_for_update(txn, &key, || {
-            Error::new(code::INTERNAL_ERROR, "tuple concurrently updated")
-        })?;
+        let had = old.first().is_some_and(|(p, _)| *p == pageno);
+        let oid = self.oid;
+        lock_for_update(txn, &key, |there| if had { changed(there) } else { page_exists(oid, pageno, there) })?;
         let mut page = match old.first() {
             Some((p, d)) if *p == pageno => {
                 if d.len() as i64 > LOBLKSIZE {
@@ -527,9 +541,7 @@ impl Desc {
         txn.put(key, page)?;
         for (p, _) in old.iter().filter(|(p, _)| *p > pageno) {
             let k = page_key(self.oid, *p);
-            lock_for_update(txn, &k, || {
-                Error::new(code::INTERNAL_ERROR, "tuple concurrently updated")
-            })?;
+            lock_for_update(txn, &k, changed)?;
             txn.delete(k)?;
         }
         Ok(())
