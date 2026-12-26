@@ -381,7 +381,17 @@ impl Collation {
             Order::Weights(t) => same(a.iter().map(|&x| t[x as usize] as u32), b.iter().map(|&x| t[x as usize] as u32)),
             Order::Bytes | Order::CodePoints => same(cs.iter(a).map(|c| c as u32), cs.iter(b).map(|c| c as u32)),
             Order::General => same(cs.iter(a).map(general), cs.iter(b).map(general)),
-            Order::Uca(v, _) => same(Weights::new(Uca::get(v), cs, a, 0), Weights::new(Uca::get(v), cs, b, 0)),
+            Order::Uca(v, _) => {
+                let uca = Uca::get(v);
+                if cs == Charset::Utf8mb4 || cs == Charset::Utf8mb3 {
+                    match ascii_start(uca, &a[..a.len().min(FIRST)], &b[..b.len().min(FIRST)]) {
+                        Err(_) => return false,
+                        Ok(FIRST) => return true,
+                        Ok(_) => {}
+                    }
+                }
+                same(Weights::new(uca, cs, a, 0), Weights::new(uca, cs, b, 0))
+            }
         }
     }
 
