@@ -230,6 +230,9 @@ pub struct RelFiles {
     toast: FastMap<u32, Toast>,
     /// Tables too big to model.
     untracked: FastSet<u32>,
+    /// Those among them that aren't too big: an index's function failed for a row as the model was
+    /// laid out (`index_failed`). VACUUM and an index build try again (`try_again`).
+    unlaid: FastSet<u32>,
     /// Tables whose models this process dropped (a model built for one of the others is
     /// the first since the database was opened).
     dropped: HashSet<u32>,
@@ -2400,6 +2403,33 @@ fn note_btree_read(db: &Database, table: u32, index: u32, watch: heapsim::SizeWa
     })
 }
 
+/// Whether `e` is of an index's own function or expression, computed for rows its statement didn't
+/// ask for: the table does without a model then. (PostgreSQL computes no other row's keys in a
+/// write: one whose function finds another only by its writers' path, or fails for an old row, must
+/// not stop writers.) A cancel, a timeout, a shutdown and no memory or disk are the statement's.
+fn index_failed(e: &Error, ctx: &ExecCtx) -> bool {
+    match &e.code[..2] {
+        "53" | "58" => false,
+        "57" | "40" | "XX" => e.context.is_some() && ctx.check_now().is_ok(),
+        _ => true,
+    }
+}
+
+/// Before VACUUM, or once an index is built: a table left without a model by an index's function gets
+/// another chance to have one.
+fn try_again(t: &Table, ctx: &ExecCtx) {
+    let db = &ctx.sess.db;
+    let mut rf = db.relfiles.of(t.oid).write();
+    if rf.unlaid.remove(&t.oid) {
+        rf.untracked.remove(&t.oid);
+        if rf.estimated.remove(&t.oid).is_some() {
+            estkeep::gone(db, &mut rf, t.oid);
+            db.relfiles.pages.write().forget(t.oid);
+        }
+        forget(&mut rf, t);
+    }
+}
+
 /// Make sure the table's heap and btree indexes are modelled, laying out those that
 /// aren't from the rows there now. False when the table is too big to model.
 fn ensure(t: &Table, indexes: &[BoundIndex], ctx: &ExecCtx) -> Result<bool> {
@@ -2519,12 +2549,19 @@ fn ensure(t: &Table, indexes: &[BoundIndex], ctx: &ExecCtx) -> Result<bool> {
         let (mut tuple, mut stored_bytes) = (0usize, 0usize);
         let mut lens_read = Vec::new();
         let mut i = 0;
+        let mut failed = false;
         for r in it.by_ref() {
             let (k, v) = r?;
             let r = decode_table_row(t, &v)?;
             for (bix, (_, _, ents)) in missing.iter().zip(&mut built) {
-                if let Some(vals) = index_values(bix, &r, ctx)? {
-                    ents.push((index_key(t, bix, &vals, &r, ctx), i));
+                match index_values(bix, &r, ctx) {
+                    Ok(Some(vals)) => ents.push((index_key(t, bix, &vals, &r, ctx), i)),
+                    Ok(None) => {}
+                    Err(e) if index_failed(&e, ctx) => {
+                        failed = true;
+                        break;
+                    }
+                    Err(e) => return Err(e),
                 }
             }
             // (Measured only for a missing heap: one modelled already has its rows' sizes.)
@@ -2541,11 +2578,11 @@ fn ensure(t: &Table, indexes: &[BoundIndex], ctx: &ExecCtx) -> Result<bool> {
                 keys.push(k);
             }
             i += 1;
-            if i > max_versions() {
+            if failed || i > max_versions() {
                 break;
             }
         }
-        if i > max_versions() {
+        if failed || i > max_versions() {
             // The rows read so far are laid out as stored; the rest by their stored length,
             // scaled as the first rows' tuples are to theirs: no decoding, nothing held.
             let mut e = EstHeap::default();
@@ -2558,7 +2595,10 @@ fn ensure(t: &Table, indexes: &[BoundIndex], ctx: &ExecCtx) -> Result<bool> {
                 let (_, v) = r?;
                 e.add((v.len() as f64 * scale).round() as usize, ff);
             }
-            untrack(db, t, Some(e));
+            untrack(db, t, (heap_missing || !failed).then_some(e));
+            if failed {
+                db.relfiles.of(t.oid).write().unlaid.insert(t.oid);
+            }
             return Ok(false);
         }
     }
@@ -5333,6 +5373,7 @@ pub fn modelled_blocks(table: u32, ctx: &ExecCtx) -> Option<u32> {
 pub fn truncated(t: &Table, db: &Database) {
     let mut rf = db.relfiles.of(t.oid).write();
     rf.untracked.remove(&t.oid);
+    rf.unlaid.remove(&t.oid);
     if rf.estimated.remove(&t.oid).is_some() {
         estkeep::gone(db, &mut rf, t.oid);
         db.relfiles.pages.write().forget(t.oid);
@@ -5691,7 +5732,11 @@ fn gin_model(
         let _owner = AsOwner::for_indexes(ctx.sess, t.owner, [bix]);
         for (k, bytes) in &raw {
             let row = decode_table_row(t, bytes)?;
-            let Some(vals) = index_values(bix, &row, ctx)? else {
+            let vals = match index_values(bix, &row, ctx) {
+                Err(e) if index_failed(&e, ctx) => return Ok(None),
+                v => v?,
+            };
+            let Some(vals) = vals else {
                 continue;
             };
             let Some(keys) = vals.first().and_then(|val| gin_keys(val, &ty, opclass)) else {
@@ -6047,7 +6092,11 @@ fn gist_model(
         let _owner = AsOwner::for_indexes(ctx.sess, t.owner, [bix]);
         for (k, bytes) in &raw {
             let row = decode_table_row(t, bytes)?;
-            let Some(vals) = index_values(bix, &row, ctx)? else {
+            let vals = match index_values(bix, &row, ctx) {
+                Err(e) if index_failed(&e, ctx) => return Ok(None),
+                v => v?,
+            };
+            let Some(vals) = vals else {
                 continue;
             };
             let key = match vals.first() {
@@ -6185,6 +6234,7 @@ fn forget_dropped(rf: &mut RelFiles, o: &u32) {
     rf.heaps.remove(o);
     rf.btrees.remove(o);
     rf.untracked.remove(o);
+    rf.unlaid.remove(o);
     if rf.estimated.remove(o).is_some() {
         rf.est_gone.push(*o);
     }
@@ -6403,6 +6453,7 @@ impl<'t> Loading<'t> {
         let xids = ctx.sess.db.xids();
         let mut rf = ctx.sess.db.relfiles.of(t.oid).write();
         rf.untracked.remove(&t.oid);
+        rf.unlaid.remove(&t.oid);
         if rf.estimated.remove(&t.oid).is_some() {
             estkeep::gone(&ctx.sess.db, &mut rf, t.oid);
             ctx.sess.db.relfiles.pages.write().forget(t.oid);
@@ -7107,6 +7158,7 @@ pub fn index_built(t: &Table, index: u32, build: bool, prebuilt: Option<(Btree, 
         rf.hash_est.insert(index, est);
     }
     let indexes = crate::sql::binder::bound_indexes(&Arc::new(t.clone()), ctx)?;
+    try_again(t, ctx);
     ensure(t, &indexes, ctx)?;
     // A BRIN build summarizes every range of the heap's pages (the first even when empty).
     let blocks = heap_blocks(t, ctx)?.unwrap_or(0);
@@ -7386,6 +7438,7 @@ pub(crate) fn truncate_empty(t: &Table, ctx: &ExecCtx) -> Option<VacuumReport> {
 
 /// Lazy VACUUM of a table (and of its TOAST table).
 pub fn vacuum(t: &Table, ctx: &ExecCtx) -> Result<Option<Vacuumed>> {
+    try_again(t, ctx);
     let gin = gin_cleanup_pages(t, ctx)?;
     gin_vacuumed(t, ctx)?;
     brin_vacuumed(t, ctx)?;
@@ -9152,7 +9205,11 @@ fn hash_codes(
     let _owner = AsOwner::for_indexes(ctx.sess, t.owner, [bix]);
     for (k, v) in &raw {
         let row = decode_table_row(t, v)?;
-        let Some(vals) = index_values(bix, &row, ctx)? else {
+        let vals = match index_values(bix, &row, ctx) {
+            Err(e) if index_failed(&e, ctx) => return Ok(None),
+            v => v?,
+        };
+        let Some(vals) = vals else {
             continue;
         };
         let Some(v) = vals.first().filter(|v| !v.is_null()) else {

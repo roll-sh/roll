@@ -49417,3 +49417,12 @@ that way. `self_joins` leaves such a pair now, and every item still LATERAL ther
   values. Golden `a368_memoize_passed`.
 - A scan without parameters checks no clause for a join (`lateral_param_rel`), and a condition moved into a LATERAL item reads the item's row as it comes, which is narrower where a PlaceHolderVar is computed over it.
 - `random-queries.py --areas outer` (from the review's generators), `deep` (sub-selects two to four levels deep reading every level). Golden `a368_outer_values`.
+
+**An index's function that fails while a size model is laid out fails nobody's statement** (a370-10, 2026-12-26; found testing a370-1d). After an
+unclean stop no model is kept, and the first statement that needs one lays it out from every row, computing every index's keys
+(`sizing::ensure`). Since c5d6f35aa1 that runs with the maintenance search_path, so on a table whose index calls a function that finds
+another only by its writers' path (norm_mail -> trim_mail) every INSERT, UPDATE and DELETE failed, for good. A function that raises for a row
+that is there did the same before, too. Now the table goes without a model (`index_failed`: untracked, as a too big one's is), and VACUUM or an index build tries
+again (`RelFiles::unlaid`; not remembered over a restart whose estimate was kept). A cancel, a timeout, no memory or disk still end the
+statement. ANALYZE and REINDEX fail as 18.6's do. User functions still run for other rows in a writer's statement, which 18.6's never do: a369-0g3 reads
+the stored entries instead. Test `tests/index_functions.rs`.
