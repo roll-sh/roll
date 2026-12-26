@@ -82,6 +82,22 @@ review pack): an element whose whole content was a loading line became
 That was 65 lines in 50 files, and the label keeps the words for screen readers. "Load more" and
 "Older entries" buttons, `<option>`s and lines that mix in an error keep their text.
 
+### The files a page is in (`apps/dashboard/chunks.ts`)
+
+Left alone, the bundler writes a file for every set of pages with the same modules in common: 1,180 of them, and
+305 for one opened card. `chunks.ts` says which modules share one. Two sets of modules share a file while what a page then loads for
+nothing weighs less than the requests that saves; what people open most counts most, and the pages with a
+budget (`weight-budget.json`) more than all others.
+
+- What loads nothing later is never in one file with what does. A file has the names of all it loads later in
+  it, so a changed page renames every file on the way to it, and everybody loads those again. The others keep
+  their names from release to release.
+- Files never import each other in a circle (`weight` fails on one). A stylesheet shares a file only with those
+  the very same pages have, and a page gets what it shares first and its own last (`styleOrder`): of two equal
+  rules its own holds.
+- Nothing is listed by hand. A new page or package finds its place, and `pnpm --filter dashboard weight` says
+  whether the first loads still hold.
+
 ### Data before the click (`lib/prefetch.ts`)
 
 A route's `loader` starts the GETs its page makes first: `prefetch(paths)` from `lib/roll-api.ts`,
@@ -127,6 +143,26 @@ delayed 400 ms. Content appears in about 478 ms on main, and 66–101 ms with no
 For a new page whose first GETs are known, add
 `loader: () => prefetch("/v1/…", "/v1/…")` to its route, with the paths exactly as its client
 asks for them.
+
+### A page opened by its address (`lib/html-asks.ts`, `card-code.ts`)
+
+Its HTML came first, then its code, and only that asked the API, so what a page shows waited for both. The three
+go side by side now:
+
+- **The data.** A route's `loader` also runs on the server, where `prefetch` and `prefetchOnce` write the paths
+  down instead of asking. A script in the page's head asks for them, with the person's session, while the code is
+  still on its way. Whoever asks for the same in the page's first moments gets that answer (`fetchRoll`). One that's
+  refused is asked for again, one nobody took is dropped after 10 s, and a change drops them all. Signed out, or
+  with a token in this browser, the HTML asks for nothing.
+- **What changes in the meantime.** An answer asked for early is as old as the code took to come. A page that hears
+  of changes on a live feed calls `forgetAsks()` before it reads again, and reads once more when the feed opens if
+  it began with earlier answers (`beganEarlier`), since a feed tells only what comes after it opened.
+- **A card's data.** `lib/first-asks.ts` has the paths each kind reads first, apart from its page's code: the
+  HTML of an address with `?card=` asks for them, and so does a press on a card whose code isn't here yet.
+  They're what the kind's `before` asks (first-asks.test.tsx), so nothing there wakes a resource, opens what's stored in it or
+  lands in an audit log.
+- **A card's code.** The HTML names the files of the card's page beside its own (`card-code.ts` has them from the
+  browser's build), so they don't wait until all the code before them has run.
 
 ### Failing
 

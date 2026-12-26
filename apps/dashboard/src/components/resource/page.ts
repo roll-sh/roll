@@ -2,6 +2,8 @@ import type { ComponentType } from "react";
 import type { LucideIcon } from "lucide-react";
 import { canDo, type ProjectCan, type ResourceKind, type Role, type WorkspaceProject } from "@/lib/workspace-api";
 import type { ResourceView } from "@/lib/workspace-resources";
+import { cardAsks } from "@/lib/first-asks";
+import { askAhead } from "@/lib/roll-api";
 import { manages } from "@/lib/workspace-members";
 import type { Asked } from "./address";
 
@@ -132,3 +134,10 @@ export async function loadPage(kind: CardKind) {
   if (!code.has(kind)) code.set(kind, (await loads[kind]!()).default);
   return code.get(kind)!;
 }
+/** For a page that's opened now: what it reads first is asked for beside its code, not after. */
+export function comes(kind: CardKind, ref: string) {
+  if (!code.has(kind)) askAhead(...cardAsks(kind, ref));
+  return loadPage(kind);
+}
+/** Somebody follows a link to it, or points at one (a route's `loader`). */
+export const linked = (kind: CardKind, ref: string) => Promise.all([comes(kind, ref), import("./pages")]);

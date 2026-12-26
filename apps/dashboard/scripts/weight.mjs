@@ -33,6 +33,23 @@ const loads = {
   repo: closure(/^src\/routes\/\$owner\/\$repo\/index\.tsx\?tsr-split=component$/),
   change: closure(/^src\/routes\/\$owner\/\$repo\/changes\/\$number\.tsx\?tsr-split=component$/),
 };
+/** A file that needs itself, by way of others: what runs first of them may read what isn't there yet. */
+function circle() {
+  const done = new Set();
+  const walk = (k, way) => {
+    if (way.includes(k)) return [...way.slice(way.indexOf(k)), k];
+    if (done.has(k)) return;
+    for (const i of manifest[k].imports ?? []) {
+      const found = walk(i, [...way, k]);
+      if (found) return found;
+    }
+    done.add(k);
+  };
+  for (const k of Object.keys(manifest)) {
+    const found = walk(k, []);
+    if (found) return found.map((k) => manifest[k].file);
+  }
+}
 let over = false;
 for (const [name, chunks] of Object.entries(loads)) {
   const kib = Math.round(chunks.reduce((n, c) => n + c.bytes, 0) / 1024);
@@ -50,4 +67,6 @@ if (over)
       "or import the small module the part lives in. To see what grew by source: `vite build --manifest --sourcemap`, then\n" +
       "docs/dashboard-polish.md, \"Loading\". Raise the budget in weight-budget.json only for weight a person sees on that page.",
   );
-process.exit(over ? 1 : 0);
+const round = circle();
+if (round) console.log(`CIRCLE ${round.join(" → ")}\nThese files import each other: the grouping in chunks.ts mustn't lead there ("around").`);
+process.exit(over || round ? 1 : 0);

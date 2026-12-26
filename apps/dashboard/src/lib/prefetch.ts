@@ -14,7 +14,11 @@
  * non-GET call) drops every one held and every last answer: a page never shows data from before a
  * change it made. A started answer that fails is dropped, and the page's own call goes to the
  * network as usual (so a 401 asks for sign-in from the page, never from a hover).
+ *
+ * A page opened by its address has no hover: there the loader runs on the server, and the page's HTML
+ * asks for the same paths while its code still comes (lib/html-asks.ts).
  */
+import { forgetAsks, want } from "./html-asks";
 
 /** How long a started answer may be taken. Pages that poll replace it on their next round. */
 export const FRESH_MS = 10_000;
@@ -33,11 +37,12 @@ const remember = (key: string, value: unknown) => {
 
 /**
  * Start `key`'s GET with `run` unless one started within `FRESH_MS` is still held. With `instant`
- * and a last answer younger than `REVISIT_MS`, that answer is what the page takes first. No-op on
- * the server.
+ * and a last answer younger than `REVISIT_MS`, that answer is what the page takes first. On the
+ * server it's the page's HTML that starts it.
  */
 export function startEarly(key: string, run: () => Promise<unknown>, instant = true, now = Date.now()) {
-  if (typeof window === "undefined") return;
+  // What a client adds to its key after the URL is who asks, whom only the browser knows.
+  if (typeof window === "undefined") return want(key.split("|")[0]);
   if (instant) revisitable.add(key);
   const h = held.get(key);
   if (h && now - h.at < FRESH_MS) return;
@@ -87,14 +92,16 @@ export function viaEarly<T>(method: string, key: string, fresh: () => Promise<T>
 export function forgetEarly() {
   held.clear();
   last.clear();
+  forgetAsks();
 }
 
 /**
  * A route loader's prefetch through its product's client, loaded on demand: a client imported by a
  * loader goes into the entry every page downloads, while the page's own chunk needs it anyway. Never
- * waits (the navigation doesn't) and never throws (the page's own call reports a failure).
+ * waits (the navigation doesn't) and never throws (the page's own call reports a failure). A loader
+ * returns it: on the server it's waited for, so what it starts is in the page's HTML.
  */
-export function prefetchVia<M>(load: () => Promise<M>, start: (m: M) => void) {
-  if (typeof window === "undefined") return;
-  load().then(start, () => {});
+export function prefetchVia<M>(load: () => Promise<M>, start: (m: M) => unknown): Promise<unknown> | undefined {
+  const started = load().then(start).catch(() => {});
+  if (typeof window === "undefined") return started;
 }

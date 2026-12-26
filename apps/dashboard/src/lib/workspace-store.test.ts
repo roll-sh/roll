@@ -341,6 +341,29 @@ describe("the live feed", () => {
     liveFeed.stop();
   });
 
+  it("goes on from where the feed was when the page's HTML asked, with projects and lists read after that", async () => {
+    const rolld = fakeRolld();
+    vi.stubGlobal("fetch", rolld.fetch);
+    const { openAsks } = await import("./first-asks");
+    const { askAhead } = await import("./roll-api");
+    const { liveFeed, loadWorkspace, workspaceState } = await import("./workspace-store");
+    askAhead(...openAsks);
+    // A teammate's, while the page's code comes.
+    rolld.redis.push({ id: "rdb_1", name: "sessions" });
+    rolld.placed.push({ kind: "redis", ref: "rdb_1", x: 10, y: 10 });
+    await loadWorkspace();
+    expect(workspaceState().projects[0].resources.map((r) => r.ref)).toEqual(["rdb_1"]);
+    liveFeed.follow();
+    await vi.waitFor(() => expect(rolld.feed.urls).toEqual(["http://127.0.0.1:7070/v1/workspace/feed?after=c7"]));
+    // A list asked for before the event doesn't have what the event is about.
+    askAhead("/v1/redis/databases");
+    await new Promise((go) => setTimeout(go));
+    rolld.redis.push({ id: "rdb_9", name: "queue" });
+    rolld.feed.send("c9", { project: "prj_a", kind: "resource.placed", data: { kind: "redis", ref: "rdb_9", x: 40, y: 0, added_at: 5, moved: false, provisioning: null } });
+    await vi.waitFor(() => expect(workspaceState().inventory.get("redis:rdb_9")?.name).toBe("queue"));
+    liveFeed.stop();
+  });
+
   it("applies flushes in the order their events came, even when the first waits on a product's list", async () => {
     const rolld = fakeRolld();
     vi.stubGlobal("fetch", rolld.fetch);

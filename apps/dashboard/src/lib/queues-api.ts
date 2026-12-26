@@ -1,6 +1,7 @@
 /** Client for the roll queues API (`/v1/queues`, crates/mq-control). See docs/queues/contracts.md. */
 
 import { withSession } from "./code-token";
+import { fetchRoll } from "./html-asks";
 import { forRead, Unanswered } from "./in-time";
 import { viaEarly } from "./prefetch";
 import { reaching } from "./reach";
@@ -344,7 +345,7 @@ const send = <T>(method: string, path: string, body?: unknown, quiet = false, he
 async function sendOnce<T>(method: string, path: string, body: unknown, quiet: boolean, headers?: Record<string, string>, signal?: AbortSignal): Promise<T> {
   let res: Response;
   try {
-    res = await reaching(fetch(
+    res = await reaching(fetchRoll(
       apiUrl(path),
       withSession({
         method,

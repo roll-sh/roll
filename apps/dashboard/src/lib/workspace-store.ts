@@ -11,8 +11,9 @@ import { servicesApi } from "./apps-services";
 import type { FileAccess } from "./linkable";
 import { operatorHeaders } from "./code-token";
 import { inWords } from "./error-text";
+import { forgetAsks } from "./html-asks";
 import { inTime, listed, NoAnswer } from "./in-time";
-import { ApiError, ROLL_API } from "./roll-api";
+import { ApiError, apiUrl, ROLL_API } from "./roll-api";
 import { monthIn } from "./spend-days";
 import { streamSse } from "./sse";
 import { LIVE_FEED, workspaceApi, type LiveEvent, type PlacedResource, type ResourceKind, type SpendDays, type WorkspaceIcon, type WorkspaceProject } from "./workspace-api";
@@ -389,6 +390,8 @@ export function loadWorkspace(): Promise<void> {
         (p) => p.next,
         () => null,
       );
+      // Asked for by the page's HTML they'd be as old as the head, or older.
+      forgetAsks(apiUrl("/v1/workspace/projects"));
       const projects = await inTime(() => workspaceApi.projects());
       const late = Promise.all([begins, new Promise((go) => setTimeout(go, LATE_MS))]).then(([soFar]) => soFar());
       // Read again, it has them all until the new ones are here.
@@ -605,6 +608,8 @@ function readAgain({ read, views }: Awaited<ReturnType<typeof loadKinds>>) {
 async function applyEvents(events: LiveEvent[]): Promise<void> {
   if (!events.length || state.status !== "ready") return;
   const first = applyLive(state.projects, events, (k) => state.inventory.has(k), (k) => touching.has(k));
+  // A list from before the event doesn't have what it's about.
+  forgetAsks();
   const [read, fetched] = await Promise.all([
     first.kinds.size ? loadKinds(first.kinds).catch(() => null) : null,
     Promise.all([...first.read].map((id) => workspaceApi.project(id).catch(() => null))),

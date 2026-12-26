@@ -1,18 +1,18 @@
 {
   "entry": {
-    "kib": 522,
-    "why": "every page, public ones too: 519 KiB on 2026-12-25 with the new project pages: the list of parts that load on demand is longer, and the dates and errors every page writes are said in words; 500 before"
+    "kib": 485,
+    "why": "every page, public ones too: 479 KiB on 2026-12-26 in 5 files, when the bundler was told which modules share a file (chunks.ts); 507 in 41 before, mostly names of files"
   },
   "home": {
-    "kib": 988,
-    "why": "the dashboard's first page: 983 KiB on 2026-12-25, when it began to show what needs you, each project's resources and what they cost; 922 before"
+    "kib": 903,
+    "why": "the dashboard's first page: 895 KiB on 2026-12-26 in 13 files (chunks.ts); 982 in 144 before"
   },
   "repo": {
-    "kib": 614,
-    "why": "a repository's page, public: 611 KiB on 2026-12-25, what every page grew by that day; 590 before"
+    "kib": 578,
+    "why": "a repository's page, public: 570 KiB on 2026-12-26 in 10 files (chunks.ts); 601 in 93 before"
   },
   "change": {
-    "kib": 1014,
-    "why": "a change's page: 1,011 KiB on 2026-12-25, what every page grew by that day; 985 before"
+    "kib": 970,
+    "why": "a change's page: 962 KiB on 2026-12-26 in 24 files (chunks.ts); 998 in 170 before"
   }
 }

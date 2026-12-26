@@ -1,7 +1,6 @@
 /* A function's code: its files, the one that's open, and what it answers. */
 .fn-page {
   height: 100%;
-  min-height: 560px;
 }
 .fn-went {
   display: flex;

@@ -2,6 +2,8 @@ import tailwindcss from "@tailwindcss/vite";
 import { tanstackStart } from "@tanstack/react-start/plugin/vite";
 import viteReact from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
+import { cardCode } from "./card-code.ts";
+import { chunkNames, styleOrder } from "./chunks.ts";
 
 /**
  * Hostnames allowed to load the dev server besides localhost (`ROLL_DEV_ORIGINS`, comma separated,
@@ -22,7 +24,13 @@ export default defineConfig({
   // Native bindings load from node_modules at runtime instead of being bundled (or pre-bundled in dev).
   ssr: { external: ["@resvg/resvg-js"], optimizeDeps: { exclude: ["@resvg/resvg-js"] } },
   optimizeDeps: { exclude: ["@resvg/resvg-js"] },
+  // Which modules share a file in the browser (chunks.ts). A module that isn't named there keeps its place.
+  environments: {
+    client: { build: { rolldownOptions: { output: { codeSplitting: { groups: [{ name: chunkNames(), debugName: "chunks.ts", includeDependenciesRecursively: false }] } } } } },
+  },
   plugins: [
+    cardCode(),
+    styleOrder(),
     tanstackStart({
       // Git smart HTTP (`roll.sh/owner/repo.git/…`) is proxied to rolld by server routes under
       // src/routes/$owner/$repo/ — see lib/git-proxy.ts for why it isn't a rewrite.

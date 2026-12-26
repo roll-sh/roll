@@ -21,7 +21,7 @@ import { useCovers, usePanel } from "./coming";
 import { OpenCard, type User } from "./open";
 import { losesOnce } from "./once";
 import { Opened } from "./opening";
-import { canOf, loadPage, opensIn, opensPage, pageOf, type Action, type PageCard } from "./page";
+import { canOf, comes, loadPage, opensIn, opensPage, pageOf, type Action, type PageCard } from "./page";
 import { Closed, Gone, Off } from "./states";
 import { ADD, labelOf } from "./top-row";
 import { onDemand } from "../on-demand";
@@ -189,8 +189,9 @@ export function ResourcePages({ address, project, cards, services, remove, add }
   drawnNow.current = drawn;
   const [near, setNear] = useState("");
   const draw = useCallback(async (card: PageCard, ask: "" | "near" | "first" = "near") => {
-    const { before } = await loadPage(card.kind);
-    if (before && ask && !(card.state in instead)) ask === "first" ? askFirst(() => before(card.ref)) : before(card.ref);
+    const there = !(card.state in instead);
+    const { before } = await (there && !ask ? comes(card.kind, card.ref) : loadPage(card.kind));
+    if (before && ask && there) ask === "first" ? askFirst(() => before(card.ref)) : before(card.ref);
     startTransition(() => setDrawn((all) => (all.includes(card.key) ? all : [...all, card.key])));
   }, []);
   useEffect(() => {

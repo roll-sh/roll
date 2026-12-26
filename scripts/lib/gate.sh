@@ -17,7 +17,7 @@ CLIPPY_PKGS=("${PKGS[@]:0:${#PKGS[@]}-2}")
 
 # The web part, the same in both gates and sharing one stamp: typecheck (TypeScript 7, ~3 s; Vite's
 # build doesn't type check, so this is the only check), the dashboard's vitest and the desktop's.
-WEB_PATHS=(apps/dashboard/src apps/dashboard/test apps/dashboard/package.json apps/dashboard/vite.config.ts apps/dashboard/vitest.config.mts apps/dashboard/tsconfig.json
+WEB_PATHS=(apps/dashboard/src apps/dashboard/test apps/dashboard/package.json apps/dashboard/vite.config.ts apps/dashboard/chunks.ts apps/dashboard/card-code.ts apps/dashboard/vitest.config.mts apps/dashboard/tsconfig.json
            apps/desktop/src apps/desktop/test apps/desktop/package.json apps/desktop/tsconfig.json apps/desktop/vitest.config.ts
            packages/brand/src packages/brand/package.json package.json pnpm-workspace.yaml pnpm-lock.yaml scripts/typecheck.mjs scripts/lib/gate.sh)
 

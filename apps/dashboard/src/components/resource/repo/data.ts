@@ -3,6 +3,7 @@ import { appLogo } from "@/lib/app-logo";
 import type { Deployment, Service } from "@/lib/apps-api";
 import { env, mainEnvironment, servicesApi } from "@/lib/apps-services";
 import { subscribe, type Change, type ChangesetSummary, type CiView, type Queue, type Repo, type WorkItem } from "@/lib/code-api";
+import { beganEarlier, forgetAsks } from "@/lib/html-asks";
 import { ahead, Looking, setKnown, useKnown, type Heard } from "@/lib/known";
 import type { Logo } from "@/lib/logos";
 import { ApiError, callQuiet } from "@/lib/roll-api";
@@ -98,6 +99,7 @@ function useLive(ref: string, all: Record<"repo" | "open" | "landed" | "log" | "
       which.forEach((w) => due.add(w));
       timer ??= setTimeout(() => {
         timer = undefined;
+        forgetAsks();
         for (const w of due) void latest.current[w].again();
         due.clear();
       }, 600);
@@ -107,6 +109,8 @@ function useLive(ref: string, all: Record<"repo" | "open" | "landed" | "log" | "
       off();
       off = look.now
         ? subscribe(ref, {
+            // What moved while the page's code came is in neither.
+            open: (open) => open && beganEarlier() && soon("repo", "open", "landed", "log"),
             landed: () => soon("repo", "landed", "log", "allLanded", "allLog", "open", "queue"),
             change: () => soon("open", "repo"),
             check: () => soon("open", "ci", "broken"),
