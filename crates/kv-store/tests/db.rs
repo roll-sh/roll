@@ -501,7 +501,7 @@ async fn writers_wait_when_the_node_is_behind() {
         w.await.unwrap();
     }
     // 4 MB were written. Twice the limit, and a transaction of each that came just before.
-    assert!(most < (2 * 300 << 10) + 6 * 2 * 23_000, "{most} bytes");
+    assert!(most < (600 << 10) + 6 * 2 * 23_000, "{most} bytes");
 }
 
 /// KILL QUERY: a wait that is given up leaves the queue, and the transaction goes on.
