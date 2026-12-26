@@ -1,0 +1,173 @@
+> CREATE TABLE a361m_t (id int PRIMARY KEY, v int, n numeric, t text, e int2) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a361m_t SELECT g, CASE WHEN g % 10 < 9 THEN 3 ELSE g END, g % 7 + 0.5, 't' || g, g % 7 FROM generate_series(1, 2000) g
+-- INSERT 0 2000
+
+> CREATE INDEX a361m_v ON a361m_t (v)
+-- CREATE INDEX
+
+> ANALYZE a361m_t
+-- ANALYZE
+
+> CREATE TYPE a361m_pair AS (a int, b numeric)
+-- CREATE TYPE
+
+> CREATE FUNCTION a361m_w() RETURNS int LANGUAGE plpgsql VOLATILE AS $$ BEGIN RETURN 3; END $$
+-- CREATE FUNCTION
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> EXPLAIN SELECT * FROM a361m_t WHERE v = a361m_w()
+QUERY PLAN:text
+Seq Scan on a361m_t  (cost=0.00..538.00 rows=10 width=21)
+  Filter: (v = a361m_w())
+-- EXPLAIN
+
+> EXPLAIN SELECT * FROM a361m_t WHERE id = a361m_w()
+QUERY PLAN:text
+Seq Scan on a361m_t  (cost=0.00..538.00 rows=1 width=21)
+  Filter: (id = a361m_w())
+-- EXPLAIN
+
+> EXPLAIN SELECT * FROM a361m_t WHERE v <> a361m_w()
+QUERY PLAN:text
+Seq Scan on a361m_t  (cost=0.00..538.00 rows=1990 width=21)
+  Filter: (v <> a361m_w())
+-- EXPLAIN
+
+> EXPLAIN SELECT * FROM a361m_t WHERE v < a361m_w()
+QUERY PLAN:text
+Seq Scan on a361m_t  (cost=0.00..538.00 rows=667 width=21)
+  Filter: (v < a361m_w())
+-- EXPLAIN
+
+> EXPLAIN SELECT * FROM a361m_t WHERE v = (random() * 10)::int
+QUERY PLAN:text
+Seq Scan on a361m_t  (cost=0.00..53.00 rows=10 width=21)
+  Filter: (v = ((random() * '10'::double precision))::integer)
+-- EXPLAIN
+
+> EXPLAIN SELECT * FROM a361m_t WHERE a361m_w() = v
+QUERY PLAN:text
+Seq Scan on a361m_t  (cost=0.00..538.00 rows=10 width=21)
+  Filter: (a361m_w() = v)
+-- EXPLAIN
+
+> EXPLAIN SELECT * FROM a361m_t WHERE v = a361m_w() + 1
+QUERY PLAN:text
+Seq Scan on a361m_t  (cost=0.00..543.00 rows=10 width=21)
+  Filter: (v = (a361m_w() + 1))
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE) SELECT (ROW(id, n)::a361m_pair).b FROM a361m_t
+QUERY PLAN:text
+Seq Scan on public.a361m_t  (cost=0.00..33.00 rows=2000 width=6)
+  Output: n
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE) SELECT (ROW(id + 1, n)::a361m_pair).a FROM a361m_t
+QUERY PLAN:text
+Seq Scan on public.a361m_t  (cost=0.00..38.00 rows=2000 width=4)
+  Output: (id + 1)
+-- EXPLAIN
+
+> EXPLAIN SELECT (ROW(id, t)::a361m_pair).b FROM a361m_t
+QUERY PLAN:text
+Seq Scan on a361m_t  (cost=0.00..43.00 rows=2000 width=32)
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE) SELECT (ROW(id, random())::a361m_pair).a FROM a361m_t
+QUERY PLAN:text
+Seq Scan on public.a361m_t  (cost=0.00..33.00 rows=2000 width=4)
+  Output: id
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE) SELECT * FROM a361m_t WHERE (ROW(id, n)::a361m_pair).a = 5
+QUERY PLAN:text
+Index Scan using a361m_t_pkey on public.a361m_t  (cost=0.28..8.29 rows=1 width=21)
+  Output: id, v, n, t, e
+  Index Cond: (a361m_t.id = 5)
+-- EXPLAIN
+
+> SELECT (ROW(id, t)::a361m_pair).a FROM a361m_t WHERE id = 1
+a:int4
+1
+-- SELECT 1
+
+> SELECT (ROW(id, 1 / (id - 1))::a361m_pair).a FROM a361m_t WHERE id = 1
+a:int4
+1
+-- SELECT 1
+
+> EXPLAIN SELECT x, count(*) FROM (SELECT e + 1 AS x FROM a361m_t) s GROUP BY x
+QUERY PLAN:text
+HashAggregate  (cost=48.00..48.09 rows=7 width=12)
+  Group Key: (a361m_t.e + 1)
+  ->  Seq Scan on a361m_t  (cost=0.00..38.00 rows=2000 width=4)
+-- EXPLAIN
+
+> EXPLAIN SELECT x FROM (SELECT e + 1 AS x FROM a361m_t) s GROUP BY x
+QUERY PLAN:text
+HashAggregate  (cost=43.00..43.09 rows=7 width=4)
+  Group Key: (a361m_t.e + 1)
+  ->  Seq Scan on a361m_t  (cost=0.00..38.00 rows=2000 width=4)
+-- EXPLAIN
+
+> EXPLAIN SELECT e + 1 AS x, count(*) FROM a361m_t GROUP BY e + 1
+QUERY PLAN:text
+HashAggregate  (cost=48.00..48.09 rows=7 width=12)
+  Group Key: (e + 1)
+  ->  Seq Scan on a361m_t  (cost=0.00..38.00 rows=2000 width=4)
+-- EXPLAIN
+
+> EXPLAIN SELECT x, y, count(*) FROM (SELECT e + 1 AS x, id % 3 AS y FROM a361m_t) s GROUP BY x, y
+QUERY PLAN:text
+HashAggregate  (cost=58.00..88.00 rows=2000 width=16)
+  Group Key: (a361m_t.e + 1), (a361m_t.id % 3)
+  ->  Seq Scan on a361m_t  (cost=0.00..43.00 rows=2000 width=8)
+-- EXPLAIN
+
+> SET enable_hashagg = off
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT e FROM a361m_t UNION SELECT id FROM a361m_t ORDER BY 1
+QUERY PLAN:text
+Unique
+  ->  Sort
+        Sort Key: (("*SELECT* 1".e)::integer)
+        ->  Append
+              ->  Subquery Scan on "*SELECT* 1"
+                    ->  Seq Scan on a361m_t
+              ->  Seq Scan on a361m_t a361m_t_1
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT id FROM a361m_t UNION SELECT e FROM a361m_t ORDER BY 1
+QUERY PLAN:text
+Unique
+  ->  Sort
+        Sort Key: a361m_t.id
+        ->  Append
+              ->  Seq Scan on a361m_t
+              ->  Subquery Scan on "*SELECT* 2"
+                    ->  Seq Scan on a361m_t a361m_t_1
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT e FROM a361m_t INTERSECT SELECT id + 0 FROM a361m_t ORDER BY 1
+QUERY PLAN:text
+Sort
+  Sort Key: (("*SELECT* 1".e)::integer)
+  ->  SetOp Intersect
+        ->  Sort
+              Sort Key: (("*SELECT* 1".e)::integer)
+              ->  Subquery Scan on "*SELECT* 1"
+                    ->  Seq Scan on a361m_t
+        ->  Sort
+              Sort Key: ((a361m_t_1.id + 0))
+              ->  Seq Scan on a361m_t a361m_t_1
+-- EXPLAIN
+
+> RESET enable_hashagg
+-- RESET
+

@@ -385,9 +385,35 @@ search-control = { path = "crates/search-control" }
 search-yaml = { path = "crates/search-yaml" }
 search-test-support = { path = "crates/search-test-support" }
 
+# Postgres-compatible engine.
+fallible-iterator = "0.2"
+pg-engine = { path = "crates/pg-engine" }
+pg-snowball = { path = "crates/pg-snowball" }
+pg-icu = { path = "crates/pg-icu" }
+
+pg_query = { git = "https://github.com/pganalyze/pg_query.rs", rev = "ad0c87ed59c84ec6b42c970bb42d7985b7b5878b" }
+# On-demand stack growth at recursion points (pg-engine: deep input never overflows a host thread).
+stacker = "0.1"
+psm = "0.1"
+bigdecimal = "0.4"
+# pgcrypto (crates/pg-engine/src/ext/pgcrypto)
+aes = "0.8"
+des = "0.8"
+sha3 = "0.10"
+ripemd = "0.1"
+sm3 = "0.4"
+crossbeam-skiplist = "0.1"
+# ICU4X: pg-engine's `icu4x` fallback where ICU4C 78.1 (crates/pg-icu) can't be built
+icu_casemap = "~2.3.0"
+icu_provider = "2.3"
+icu_segmenter = "~2.3.0"
+# pgcrypto uses the digest 0.10 traits shared by sha1, sha2 and hmac.
+md5 = { package = "md-5", version = "0.10" }
+
 # kafka-protocol 0.18.0 sizes decode buffers from peer-supplied counts; see vendor/kafka-protocol/ROLL.md.
 [patch.crates-io]
 kafka-protocol = { path = "vendor/kafka-protocol" }
+crossbeam-skiplist = { path = "vendor/crossbeam-skiplist" }
 russh = { path = "vendor/russh" }
 
 # The `Debug` canary's source scan reads every credential-holding crate's sources in tests;
@@ -465,3 +491,34 @@ codegen-units = 1
 inherits = "release"
 lto = false
 codegen-units = 16
+
+# Shipping and benchmark build: whole-program optimisation. Slow to build, so tests and
+# day-to-day work use `release`.
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+
+# pg-engine's verification builds (crates/pg-engine/tools/quick-check.sh and
+# verification-train.sh): release's optimisation without its link-time optimisation, which made
+# every test binary a link of minutes (the train's release build of ~65 test binaries took 200 to
+# 450 minutes; running them, 12), and incremental, for an agent's rebuilds after an edit (the
+# train builds afresh with CARGO_INCREMENTAL=0, so 16 codegen units).
+[profile.verify]
+inherits = "release"
+lto = "off"
+codegen-units = 256
+incremental = true
+
+# The same with the debug build's checks (debug assertions, overflow checks) at release speed:
+# the train's debug crate tests ran 90 minutes (golden alone 33).
+[profile.verify-checked]
+inherits = "verify"
+debug-assertions = true
+overflow-checks = true
+
+# verify again, for the train's power cut build (`--features powerloss`: the engine's lib once
+# more). A profile directory of its own, so cargo builds it beside the verify build and not
+# behind that build's lock on target/verify (7 to 12 minutes at the end of a train's build).
+[profile.verify-power]
+inherits = "verify"

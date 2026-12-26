@@ -1,0 +1,157 @@
+> CREATE TABLE a360_sps (id int, p point) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> CREATE INDEX a360_sps_p ON a360_sps USING spgist (p)
+-- CREATE INDEX
+
+> INSERT INTO a360_sps SELECT g, CASE WHEN g = 400 THEN point('NaN', 1) ELSE point(g, g) END FROM generate_series(1, 400) g
+ERROR XX000: getQuadrant: impossible case
+
+> SELECT count(*) FROM a360_sps
+count:int8
+0
+-- SELECT 1
+
+> INSERT INTO a360_sps SELECT g, point(g, g) FROM generate_series(1, 3000) g
+-- INSERT 0 3000
+
+> SELECT count(*) FROM a360_sps
+count:int8
+3000
+-- SELECT 1
+
+> INSERT INTO a360_sps SELECT g, CASE WHEN g = 2999 THEN point(1, 'NaN') ELSE point(g + 0.5, g) END FROM generate_series(1, 3000) g
+ERROR XX000: getQuadrant: impossible case
+
+> SELECT count(*) FROM a360_sps
+count:int8
+3000
+-- SELECT 1
+
+> SET enable_seqscan = off
+-- SET
+
+> SELECT count(*) FROM a360_sps WHERE p <@ box(point(10, 10), point(20, 20))
+count:int8
+11
+-- SELECT 1
+
+> RESET enable_seqscan
+-- RESET
+
+> DROP TABLE a360_sps
+-- DROP TABLE
+
+> CREATE TABLE a360_spb (id int, p point) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> CREATE INDEX a360_spb_p ON a360_spb USING spgist (p)
+-- CREATE INDEX
+
+> INSERT INTO a360_spb SELECT g, CASE WHEN g = 10 THEN point('NaN', 1) ELSE point(g, g) END FROM generate_series(1, 400) g
+ERROR XX000: getQuadrant: impossible case
+
+> INSERT INTO a360_spb SELECT g, point(g, g) FROM generate_series(1, 20) g
+ERROR XX000: getQuadrant: impossible case
+
+> SELECT count(*) FROM a360_spb
+count:int8
+0
+-- SELECT 1
+
+> VACUUM a360_spb
+-- VACUUM
+
+> INSERT INTO a360_spb SELECT g, point(g, g) FROM generate_series(1, 300) g
+-- INSERT 0 300
+
+> SELECT count(*) FROM a360_spb
+count:int8
+300
+-- SELECT 1
+
+> CREATE TABLE a360_spn (id int, p point) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> CREATE INDEX a360_spn_p ON a360_spn USING spgist (p)
+-- CREATE INDEX
+
+> INSERT INTO a360_spn SELECT g, point(g, g) FROM generate_series(1, 200) g
+-- INSERT 0 200
+
+> BEGIN
+-- BEGIN
+
+> INSERT INTO a360_spn VALUES (0, point('NaN', 1))
+-- INSERT 0 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> INSERT INTO a360_spn SELECT g, point(g, g) FROM generate_series(201, 230) g
+ERROR XX000: getQuadrant: impossible case
+
+> SELECT count(*) FROM a360_spn
+count:int8
+200
+-- SELECT 1
+
+> VACUUM a360_spn
+-- VACUUM
+
+> INSERT INTO a360_spn SELECT g, point(g, g) FROM generate_series(201, 230) g
+-- INSERT 0 30
+
+> SELECT count(*) FROM a360_spn
+count:int8
+230
+-- SELECT 1
+
+> CREATE TABLE a360_spd (id int, p point) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> CREATE INDEX a360_spd_p ON a360_spd USING spgist (p)
+-- CREATE INDEX
+
+> INSERT INTO a360_spd SELECT g, point(g, g) FROM generate_series(1, 200) g
+-- INSERT 0 200
+
+> INSERT INTO a360_spd VALUES (0, point('NaN', 1))
+-- INSERT 0 1
+
+> DELETE FROM a360_spd WHERE id = 0
+-- DELETE 1
+
+> INSERT INTO a360_spd SELECT g, point(g, g) FROM generate_series(201, 230) g
+ERROR XX000: getQuadrant: impossible case
+
+> SELECT count(*) FROM a360_spd
+count:int8
+200
+-- SELECT 1
+
+> DELETE FROM a360_spd
+-- DELETE 200
+
+> INSERT INTO a360_spd VALUES (0, point('NaN', 1))
+ERROR XX000: getQuadrant: impossible case
+
+> SELECT count(*) FROM a360_spd
+count:int8
+0
+-- SELECT 1
+
+> TRUNCATE a360_spd
+-- TRUNCATE TABLE
+
+> INSERT INTO a360_spd SELECT g, CASE WHEN g = 1 THEN point('NaN', 1) ELSE point(g, g) END FROM generate_series(1, 200) g
+-- INSERT 0 200
+
+> SELECT count(*) FROM a360_spd
+count:int8
+200
+-- SELECT 1
+
+> DROP TABLE a360_spb, a360_spn, a360_spd
+-- DROP TABLE
+

@@ -1,0 +1,183 @@
+> CREATE TABLE a361e_a (id int, n numeric, t text, e int2) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> CREATE TABLE a361e_b (id int, n numeric, t text, e int2) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a361e_a SELECT g, (g % 7) + CASE g % 3 WHEN 0 THEN 0.0 WHEN 1 THEN 0.00 ELSE 0.000 END, 't' || g % 11, g % 7 FROM generate_series(1, 2000) g
+-- INSERT 0 2000
+
+> INSERT INTO a361e_b SELECT g, (g % 9) + CASE g % 3 WHEN 0 THEN 0.000 WHEN 1 THEN 0.0 ELSE 0.00 END, 't' || g % 13, g % 9 FROM generate_series(1, 3000) g
+-- INSERT 0 3000
+
+> ANALYZE a361e_a
+-- ANALYZE
+
+> ANALYZE a361e_b
+-- ANALYZE
+
+> CREATE TYPE a361e_pair AS (a int, b numeric)
+-- CREATE TYPE
+
+> CREATE DOMAIN a361e_dom AS int
+-- CREATE DOMAIN
+
+> CREATE TABLE a361e_d1 (d a361e_dom, i int) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> CREATE TABLE a361e_d2 (d a361e_dom, i int) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a361e_d1 SELECT g % 9, g FROM generate_series(1, 2000) g
+-- INSERT 0 2000
+
+> INSERT INTO a361e_d2 SELECT g % 8, g FROM generate_series(1, 3000) g
+-- INSERT 0 3000
+
+> ANALYZE a361e_d1
+-- ANALYZE
+
+> ANALYZE a361e_d2
+-- ANALYZE
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> EXPLAIN SELECT ROW(id % 50, n)::a361e_pair FROM a361e_a
+QUERY PLAN:text
+Seq Scan on a361e_a  (cost=0.00..36.00 rows=2000 width=32)
+-- EXPLAIN
+
+> EXPLAIN SELECT ROW(id, t)::a361e_pair FROM a361e_a
+QUERY PLAN:text
+Seq Scan on a361e_a  (cost=0.00..41.00 rows=2000 width=32)
+-- EXPLAIN
+
+> EXPLAIN SELECT ROW(e, 1)::a361e_pair FROM a361e_a
+QUERY PLAN:text
+Seq Scan on a361e_a  (cost=0.00..36.00 rows=2000 width=32)
+-- EXPLAIN
+
+> EXPLAIN SELECT ROW(id % 50, n)::a361e_pair AS p FROM a361e_a INTERSECT SELECT ROW(id % 50, n)::a361e_pair FROM a361e_b ORDER BY 1
+QUERY PLAN:text
+Sort  (cost=217.66..222.66 rows=2000 width=32)
+  Sort Key: (ROW((a361e_a.id % 50), a361e_a.n)::a361e_pair)
+  ->  HashSetOp Intersect  (cost=103.00..108.00 rows=2000 width=32)
+        ->  Seq Scan on a361e_a  (cost=0.00..36.00 rows=2000 width=32)
+        ->  Seq Scan on a361e_b  (cost=0.00..54.50 rows=3000 width=32)
+-- EXPLAIN
+
+> EXPLAIN SELECT ROW(id % 50, n)::a361e_pair AS p FROM a361e_a UNION SELECT ROW(id % 50, n)::a361e_pair FROM a361e_b ORDER BY 1
+QUERY PLAN:text
+Unique  (cost=422.69..447.69 rows=5000 width=32)
+  ->  Sort  (cost=422.69..435.19 rows=5000 width=32)
+        Sort Key: (ROW((a361e_a.id % 50), a361e_a.n)::a361e_pair)
+        ->  Append  (cost=0.00..115.50 rows=5000 width=32)
+              ->  Seq Scan on a361e_a  (cost=0.00..36.00 rows=2000 width=32)
+              ->  Seq Scan on a361e_b  (cost=0.00..54.50 rows=3000 width=32)
+-- EXPLAIN
+
+> EXPLAIN SELECT e + 1 FROM a361e_a INTERSECT SELECT id FROM a361e_b
+QUERY PLAN:text
+HashSetOp Intersect  (cost=95.50..95.52 rows=7 width=4)
+  ->  Seq Scan on a361e_a  (cost=0.00..36.00 rows=2000 width=4)
+  ->  Seq Scan on a361e_b  (cost=0.00..47.00 rows=3000 width=4)
+-- EXPLAIN
+
+> EXPLAIN SELECT e::int4 FROM a361e_a EXCEPT SELECT id % 7 FROM a361e_b
+QUERY PLAN:text
+HashSetOp Except  (cost=103.00..103.02 rows=7 width=4)
+  ->  Seq Scan on a361e_a  (cost=0.00..36.00 rows=2000 width=4)
+  ->  Seq Scan on a361e_b  (cost=0.00..54.50 rows=3000 width=4)
+-- EXPLAIN
+
+> EXPLAIN SELECT id % 10, e + 1 FROM a361e_a INTERSECT SELECT id % 10, e + 1 FROM a361e_b
+QUERY PLAN:text
+HashSetOp Intersect  (cost=128.00..133.00 rows=2000 width=8)
+  ->  Seq Scan on a361e_a  (cost=0.00..41.00 rows=2000 width=8)
+  ->  Seq Scan on a361e_b  (cost=0.00..62.00 rows=3000 width=8)
+-- EXPLAIN
+
+> EXPLAIN SELECT x, count(*) FROM (SELECT e + 1 AS x FROM a361e_a OFFSET 0) s GROUP BY x
+QUERY PLAN:text
+HashAggregate  (cost=46.00..48.00 rows=200 width=12)
+  Group Key: (a361e_a.e + 1)
+  ->  Seq Scan on a361e_a  (cost=0.00..36.00 rows=2000 width=4)
+-- EXPLAIN
+
+> EXPLAIN SELECT DISTINCT x FROM (SELECT e + 1 AS x FROM a361e_a OFFSET 0) s
+QUERY PLAN:text
+HashAggregate  (cost=41.00..43.00 rows=200 width=4)
+  Group Key: (a361e_a.e + 1)
+  ->  Seq Scan on a361e_a  (cost=0.00..36.00 rows=2000 width=4)
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT x, y FROM (SELECT e + 1 AS x, id AS y FROM a361e_a OFFSET 0) s GROUP BY x, y
+QUERY PLAN:text
+HashAggregate
+  Group Key: (a361e_a.e + 1), a361e_a.id
+  ->  Seq Scan on a361e_a
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT x FROM (SELECT e + 1 AS x FROM a361e_a OFFSET 0) s ORDER BY x
+QUERY PLAN:text
+Sort
+  Sort Key: ((a361e_a.e + 1))
+  ->  Seq Scan on a361e_a
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT x FROM (SELECT e + 1 AS x FROM a361e_a LIMIT 5) s GROUP BY x
+QUERY PLAN:text
+HashAggregate
+  Group Key: ((a361e_a.e + 1))
+  ->  Limit
+        ->  Seq Scan on a361e_a
+-- EXPLAIN
+
+> SET enable_hashagg = off
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT d FROM a361e_d1 UNION SELECT d FROM a361e_d2 ORDER BY 1
+QUERY PLAN:text
+Unique
+  ->  Sort
+        Sort Key: a361e_d1.d
+        ->  Append
+              ->  Seq Scan on a361e_d1
+              ->  Seq Scan on a361e_d2
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT d FROM a361e_d1 INTERSECT SELECT d FROM a361e_d2 ORDER BY 1
+QUERY PLAN:text
+Sort
+  Sort Key: a361e_d2.d
+  ->  SetOp Intersect
+        ->  Sort
+              Sort Key: a361e_d2.d
+              ->  Seq Scan on a361e_d2
+        ->  Sort
+              Sort Key: a361e_d1.d
+              ->  Seq Scan on a361e_d1
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT i FROM a361e_d1 UNION SELECT i FROM a361e_d2 ORDER BY 1
+QUERY PLAN:text
+Unique
+  ->  Merge Append
+        Sort Key: a361e_d1.i
+        ->  Sort
+              Sort Key: a361e_d1.i
+              ->  Seq Scan on a361e_d1
+        ->  Sort
+              Sort Key: a361e_d2.i
+              ->  Seq Scan on a361e_d2
+-- EXPLAIN
+
+> SELECT count(*), sum(d) FROM (SELECT d FROM a361e_d1 UNION SELECT d FROM a361e_d2 ORDER BY 1) s
+count:int8 | sum:int8
+9 | 36
+-- SELECT 1
+
+> RESET enable_hashagg
+-- RESET
+

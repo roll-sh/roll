@@ -1,0 +1,204 @@
+> CREATE COLLATION a362_mm_ci (provider = icu, locale = '@colStrength=secondary', deterministic = false)
+NOTICE 00000: using standard form "und-u-ks-level2" for ICU locale "@colStrength=secondary"
+-- CREATE COLLATION
+
+> CREATE TABLE a362_mm (id int, k int, t text, v varchar(20), b bpchar, u text COLLATE "en-x-icu", w text COLLATE a362_mm_ci, n int, f float8)
+-- CREATE TABLE
+
+> INSERT INTO a362_mm
+>   SELECT i, i % 97,
+>          CASE WHEN i % 23 = 0 THEN NULL ELSE 'v' || (i * 7919 % 1000) END,
+>          (ARRAY['apple', 'Banana', 'cherry', 'Apple', 'banana', 'Zed', 'a', ''])[1 + i % 8] || (i % 3),
+>          CASE WHEN i = 3 THEN 'zz' || chr(9) ELSE (ARRAY['ab', 'ab ', 'AB', 'b', 'a', 'zz ', 'zz'])[1 + (i * 5) % 7] END,
+>          (ARRAY['apple', 'Banana', 'cherry', 'Apple', 'banana', 'Zed', 'a', 'B'])[1 + (i * 3) % 8],
+>          (ARRAY['abc', 'ABC', 'Abc', 'def', 'DEF', 'b', 'B'])[1 + (i * 5) % 7],
+>          i % 1000, i / 7.0
+>   FROM generate_series(1, 30000) i
+-- INSERT 0 30000
+
+> ANALYZE a362_mm
+-- ANALYZE
+
+> SELECT max(t), min(t) FROM a362_mm
+max:text | min:text
+v999 | v0
+-- SELECT 1
+
+> SELECT sum(n), count(f), max(t) FROM a362_mm
+sum:int8 | count:int8 | max:text
+14985000 | 30000 | v999
+-- SELECT 1
+
+> SELECT min(v), max(v), count(*), sum(n), min(t), max(t), count(t) FROM a362_mm
+min:text | max:text | count:int8 | sum:int8 | min:text | max:text | count:int8
+0 | cherry2 | 30000 | 14985000 | v0 | v999 | 28696
+-- SELECT 1
+
+> SELECT encode(convert_to(max(b)::text, 'UTF8'), 'hex'), octet_length(max(b)), min(b), octet_length(min(b)) FROM a362_mm
+encode:text | octet_length:int4 | min:bpchar | octet_length:int4
+7a7a09 | 3 | AB | 2
+-- SELECT 1
+
+> SELECT encode(convert_to(max(b)::text, 'UTF8'), 'hex'), min(b) FROM a362_mm WHERE id > 3
+encode:text | min:bpchar
+7a7a | AB
+-- SELECT 1
+
+> SELECT max(b), octet_length(max(b)), min(b) FROM a362_mm WHERE b NOT LIKE '%' || chr(9)
+max:bpchar | octet_length:int4 | min:bpchar
+zz  | 3 | AB
+-- SELECT 1
+
+> SELECT max(b), min(b) FROM a362_mm WHERE b NOT LIKE '%' || chr(9) AND id > 3
+max:bpchar | min:bpchar
+zz | AB
+-- SELECT 1
+
+> SELECT k % 5 AS g, encode(convert_to(max(b)::text, 'UTF8'), 'hex'), min(b), octet_length(max(b)::text), max(v), min(t) FROM a362_mm GROUP BY 1 ORDER BY 1
+g:int4 | encode:text | min:bpchar | octet_length:int4 | max:text | min:text
+0 | 7a7a | AB | 2 | cherry2 | v0
+1 | 7a7a | AB | 2 | cherry2 | v0
+2 | 7a7a | AB | 2 | cherry2 | v0
+3 | 7a7a09 | AB | 3 | cherry2 | v0
+4 | 7a7a | AB | 2 | cherry2 | v0
+-- SELECT 5
+
+> SELECT max(u), min(u), max(w), min(w) FROM a362_mm
+max:text | min:text | max:text | min:text
+Zed | a | DEF | ABC
+-- SELECT 1
+
+> SELECT k % 4 AS g, max(u), min(u), min(w), max(w) FROM a362_mm GROUP BY 1 ORDER BY 1
+g:int4 | max:text | min:text | min:text | max:text
+0 | Zed | a | abc | def
+1 | Zed | a | ABC | def
+2 | Zed | a | abc | def
+3 | Zed | a | abc | DEF
+-- SELECT 4
+
+> SELECT max(u COLLATE "C"), min(u COLLATE "C"), max(t COLLATE "en-x-icu"), min(v COLLATE "en-x-icu") FROM a362_mm
+max:text | min:text | max:text | min:text
+cherry | Apple | v999 | 0
+-- SELECT 1
+
+> SELECT max(t), min(t), count(*) FROM a362_mm WHERE n < 100
+max:text | min:text | count:int8
+v981 | v0 | 3000
+-- SELECT 1
+
+> SELECT max(t), min(t), count(*) FROM a362_mm WHERE f > 2000 AND v LIKE 'a%'
+max:text | min:text | count:int8
+v994 | v0 | 4000
+-- SELECT 1
+
+> SELECT max(v), min(v), count(*) FROM a362_mm WHERE id <= 20 AND v LIKE 'Banana%'
+max:text | min:text | count:int8
+Banana2 | Banana0 | 3
+-- SELECT 1
+
+> SELECT max(v), min(v), count(*) FROM a362_mm WHERE id BETWEEN 3 AND 30 AND v LIKE 'cherry%'
+max:text | min:text | count:int8
+cherry2 | cherry0 | 3
+-- SELECT 1
+
+> SELECT max(t), min(t), count(*) FROM a362_mm WHERE id % 23 = 0
+max:text | min:text | count:int8
+NULL | NULL | 1304
+-- SELECT 1
+
+> SELECT max(t), min(v) FROM a362_mm WHERE id < 0
+max:text | min:text
+NULL | NULL
+-- SELECT 1
+
+> SELECT k, max(t), min(t), min(v), max(v), sum(n) FROM a362_mm GROUP BY k ORDER BY k LIMIT 12
+k:int4 | max:text | min:text | min:text | max:text | sum:int8
+0 | v901 | v1 | 0 | cherry2 | 154815
+1 | v99 | v100 | 0 | cherry2 | 155125
+2 | v999 | v0 | 0 | cherry2 | 154435
+3 | v944 | v186 | 0 | cherry2 | 154745
+4 | v999 | v0 | 0 | cherry2 | 154055
+5 | v924 | v167 | 0 | cherry2 | 154365
+6 | v99 | v100 | 0 | cherry2 | 154675
+7 | v905 | v10 | 0 | cherry2 | 154985
+8 | v99 | v100 | 0 | cherry2 | 155295
+9 | v999 | v0 | 0 | cherry2 | 154605
+10 | v948 | v190 | 0 | cherry2 | 154915
+11 | v999 | v1 | 0 | cherry2 | 154225
+-- SELECT 12
+
+> SELECT count(*), md5(string_agg(k::text || max_t || min_v, ',' ORDER BY k)) FROM (SELECT k, max(t) AS max_t, min(v) AS min_v FROM a362_mm GROUP BY k) g
+count:int8 | md5:text
+97 | 217987e5b2cac5107a74691b489211e4
+-- SELECT 1
+
+> SELECT k % 3 AS g, max(t) FILTER (WHERE n > 500), min(v) FILTER (WHERE id % 2 = 0), max(t || 'x'), min(upper(v)) FROM a362_mm GROUP BY 1 ORDER BY 1
+g:int4 | max:text | min:text | max:text | min:text
+0 | v998 | a0 | v9x | 0
+1 | v998 | a0 | v9x | 0
+2 | v998 | a0 | v9x | 0
+-- SELECT 3
+
+> UPDATE a362_mm SET t = 'zzz' || id, b = 'zz  ' WHERE id % 1000 = 7
+-- UPDATE 30
+
+> DELETE FROM a362_mm WHERE t = 'v999' OR v = 'a0'
+-- DELETE 1279
+
+> SELECT max(t), min(t), max(v), min(v), max(b), octet_length(max(b)), count(*) FROM a362_mm
+max:text | min:text | max:text | min:text | max:bpchar | octet_length:int4 | count:int8
+zzz9007 | v0 | cherry2 | 0 | zz	 | 3 | 28721
+-- SELECT 1
+
+> ALTER TABLE a362_mm ADD COLUMN z text DEFAULT 'zdef'
+-- ALTER TABLE
+
+> ALTER TABLE a362_mm ADD COLUMN y text
+-- ALTER TABLE
+
+> UPDATE a362_mm SET z = 'zz' || id, y = 'y' || (id % 50) WHERE id % 500 = 3
+-- UPDATE 60
+
+> UPDATE a362_mm SET z = NULL WHERE id % 500 = 4
+-- UPDATE 60
+
+> SELECT count(*), count(z), max(z), min(z), count(y), max(y), min(y), count(t), count(v) FROM a362_mm
+count:int8 | count:int8 | max:text | min:text | count:int8 | max:text | min:text | count:int8 | count:int8
+28721 | 28661 | zz9503 | zdef | 60 | y3 | y3 | 27472 | 28721
+-- SELECT 1
+
+> SELECT k % 4 AS g, count(z), max(z), min(z), count(y), max(y), min(y) FROM a362_mm GROUP BY 1 ORDER BY 1
+g:int4 | count:int8 | max:text | min:text | count:int8 | max:text | min:text
+0 | 7385 | zz8503 | zdef | 15 | y3 | y3
+1 | 7094 | zz8003 | zdef | 14 | y3 | y3
+2 | 7089 | zz9503 | zdef | 15 | y3 | y3
+3 | 7093 | zz9003 | zdef | 16 | y3 | y3
+-- SELECT 4
+
+> ALTER TABLE a362_mm DROP COLUMN v
+-- ALTER TABLE
+
+> SELECT count(*), count(t), max(t), min(t), count(b), max(b), min(b), count(u), max(u COLLATE "C"), count(z), max(z), count(y), min(y), count(n), count(f) FROM a362_mm
+count:int8 | count:int8 | max:text | min:text | count:int8 | max:bpchar | min:bpchar | count:int8 | max:text | count:int8 | max:text | count:int8 | min:text | count:int8 | count:int8
+28721 | 27472 | zzz9007 | v0 | 28721 | zz	 | AB | 28721 | cherry | 28661 | zz9503 | 60 | y3 | 28721 | 28721
+-- SELECT 1
+
+> SELECT k % 4 AS g, count(t), max(t), count(b), max(b), count(z), min(z), count(y), count(n) FROM a362_mm GROUP BY 1 ORDER BY 1
+g:int4 | count:int8 | max:text | count:int8 | max:bpchar | count:int8 | min:text | count:int8 | count:int8
+0 | 7080 | zzz5007 | 7402 | zz  | 7385 | zdef | 15 | 7402
+1 | 6799 | zzz8007 | 7108 | zz  | 7094 | zdef | 14 | 7108
+2 | 6795 | zzz6007 | 7103 | zz | 7089 | zdef | 15 | 7103
+3 | 6798 | zzz9007 | 7108 | zz	 | 7093 | zdef | 16 | 7108
+-- SELECT 4
+
+> SELECT count(t), max(t), count(z), max(z) FROM a362_mm WHERE n > 900
+count:int8 | max:text | count:int8 | max:text
+2719 | v997 | 2840 | zdef
+-- SELECT 1
+
+> DROP TABLE a362_mm
+-- DROP TABLE
+
+> DROP COLLATION a362_mm_ci
+-- DROP COLLATION
+

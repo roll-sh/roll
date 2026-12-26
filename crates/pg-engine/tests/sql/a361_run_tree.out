@@ -1,0 +1,212 @@
+> CREATE TABLE a361r_n (id int PRIMARY KEY, g int NOT NULL, f float8, t text) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a361r_n SELECT i, i % 97, ((i * 13) % 1000) / 1000.0, 'r' || (i % 31) FROM generate_series(1, 20000) i
+-- INSERT 0 20000
+
+> CREATE INDEX a361r_n_g ON a361r_n (g)
+-- CREATE INDEX
+
+> CREATE TABLE a361r_m (g int PRIMARY KEY, name text, region int) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a361r_m SELECT i, 'name' || i, i % 5 FROM generate_series(0, 96) i
+-- INSERT 0 97
+
+> VACUUM ANALYZE a361r_n
+-- VACUUM
+
+> VACUUM ANALYZE a361r_m
+-- VACUUM
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> CREATE TEMP TABLE a361r_b AS SELECT relname, seq_scan, idx_scan FROM pg_stat_user_tables WHERE relname LIKE 'a361r%'
+-- SELECT 2
+
+> EXPLAIN (COSTS OFF) SELECT n.g, count(*) FROM a361r_n n JOIN a361r_m m ON m.g = n.g WHERE m.region < 3 GROUP BY n.g
+QUERY PLAN:text
+HashAggregate
+  Group Key: n.g
+  ->  Hash Join
+        Hash Cond: (n.g = m.g)
+        ->  Seq Scan on a361r_n n
+        ->  Hash
+              ->  Seq Scan on a361r_m m
+                    Filter: (region < 3)
+-- EXPLAIN
+
+> SELECT count(*) FROM (SELECT n.g, count(*) FROM a361r_n n JOIN a361r_m m ON m.g = n.g WHERE m.region < 3 GROUP BY n.g) s
+count:int8
+59
+-- SELECT 1
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT s.relname, s.seq_scan - b.seq_scan AS seq, s.idx_scan - b.idx_scan AS idx FROM pg_stat_user_tables s JOIN a361r_b b USING (relname) WHERE s.relname = 'a361r_n'
+relname:name | seq:int8 | idx:int8
+a361r_n | 1 | 0
+-- SELECT 1
+
+> SET enable_hashagg = off
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT n.g, count(*) FROM a361r_n n JOIN a361r_m m ON m.g = n.g WHERE m.region < 3 GROUP BY n.g
+QUERY PLAN:text
+GroupAggregate
+  Group Key: n.g
+  ->  Nested Loop
+        ->  Index Scan using a361r_m_pkey on a361r_m m
+              Filter: (region < 3)
+        ->  Index Only Scan using a361r_n_g on a361r_n n
+              Index Cond: (g = m.g)
+-- EXPLAIN
+
+> SELECT count(*) FROM (SELECT n.g, count(*) FROM a361r_n n JOIN a361r_m m ON m.g = n.g WHERE m.region < 3 GROUP BY n.g) s
+count:int8
+59
+-- SELECT 1
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT s.relname, s.seq_scan - b.seq_scan AS seq, s.idx_scan - b.idx_scan AS idx FROM pg_stat_user_tables s JOIN a361r_b b USING (relname) WHERE s.relname = 'a361r_n'
+relname:name | seq:int8 | idx:int8
+a361r_n | 1 | 59
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT n.g, count(*) FROM a361r_n n JOIN a361r_m m ON m.g = n.g WHERE m.region < 3 GROUP BY n.g LIMIT 3
+QUERY PLAN:text
+Limit
+  ->  GroupAggregate
+        Group Key: n.g
+        ->  Nested Loop
+              ->  Index Scan using a361r_m_pkey on a361r_m m
+                    Filter: (region < 3)
+              ->  Index Only Scan using a361r_n_g on a361r_n n
+                    Index Cond: (g = m.g)
+-- EXPLAIN
+
+> SELECT n.g, count(*) FROM a361r_n n JOIN a361r_m m ON m.g = n.g WHERE m.region < 3 GROUP BY n.g LIMIT 3
+g:int4 | count:int8
+0 | 206
+1 | 207
+2 | 207
+-- SELECT 3
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT s.relname, s.seq_scan - b.seq_scan AS seq, s.idx_scan - b.idx_scan AS idx FROM pg_stat_user_tables s JOIN a361r_b b USING (relname) WHERE s.relname = 'a361r_n'
+relname:name | seq:int8 | idx:int8
+a361r_n | 1 | 63
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT m.g, count(*) FROM a361r_n n JOIN a361r_m m ON m.g = n.g GROUP BY m.g LIMIT 3
+QUERY PLAN:text
+Limit
+  ->  GroupAggregate
+        Group Key: m.g
+        ->  Merge Join
+              Merge Cond: (n.g = m.g)
+              ->  Index Only Scan using a361r_n_g on a361r_n n
+              ->  Index Only Scan using a361r_m_pkey on a361r_m m
+-- EXPLAIN
+
+> SELECT m.g, count(*) FROM a361r_n n JOIN a361r_m m ON m.g = n.g GROUP BY m.g LIMIT 3
+g:int4 | count:int8
+0 | 206
+1 | 207
+2 | 207
+-- SELECT 3
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT s.relname, s.seq_scan - b.seq_scan AS seq, s.idx_scan - b.idx_scan AS idx FROM pg_stat_user_tables s JOIN a361r_b b USING (relname) WHERE s.relname = 'a361r_n'
+relname:name | seq:int8 | idx:int8
+a361r_n | 1 | 64
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT DISTINCT n.g FROM a361r_n n JOIN a361r_m m ON m.g = n.g WHERE m.region < 3
+QUERY PLAN:text
+Unique
+  ->  Nested Loop
+        ->  Index Scan using a361r_m_pkey on a361r_m m
+              Filter: (region < 3)
+        ->  Index Only Scan using a361r_n_g on a361r_n n
+              Index Cond: (g = m.g)
+-- EXPLAIN
+
+> SELECT count(*) FROM (SELECT DISTINCT n.g FROM a361r_n n JOIN a361r_m m ON m.g = n.g WHERE m.region < 3) s
+count:int8
+59
+-- SELECT 1
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT s.relname, s.seq_scan - b.seq_scan AS seq, s.idx_scan - b.idx_scan AS idx FROM pg_stat_user_tables s JOIN a361r_b b USING (relname) WHERE s.relname = 'a361r_n'
+relname:name | seq:int8 | idx:int8
+a361r_n | 1 | 123
+-- SELECT 1
+
+> PREPARE a361r_p(int) AS SELECT n.g, count(*) FROM a361r_n n JOIN a361r_m m ON m.g = n.g WHERE m.region < $1 GROUP BY n.g LIMIT 3
+-- PREPARE
+
+> EXECUTE a361r_p(3)
+g:int4 | count:int8
+0 | 206
+1 | 207
+2 | 207
+-- SELECT 3
+
+> EXECUTE a361r_p(3)
+g:int4 | count:int8
+0 | 206
+1 | 207
+2 | 207
+-- SELECT 3
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT s.relname, s.seq_scan - b.seq_scan AS seq, s.idx_scan - b.idx_scan AS idx FROM pg_stat_user_tables s JOIN a361r_b b USING (relname) WHERE s.relname = 'a361r_n'
+relname:name | seq:int8 | idx:int8
+a361r_n | 1 | 131
+-- SELECT 1
+
+> DEALLOCATE a361r_p
+-- DEALLOCATE
+
+> RESET enable_hashagg
+-- RESET
+
+> RESET max_parallel_workers_per_gather
+-- RESET
+
+> DROP TABLE a361r_b
+-- DROP TABLE
+
+> DROP TABLE a361r_n, a361r_m
+-- DROP TABLE
+

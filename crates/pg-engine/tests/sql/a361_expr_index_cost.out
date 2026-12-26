@@ -1,0 +1,81 @@
+> CREATE TABLE a361y_t (id int, k int, s int) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a361y_t SELECT g, g % 300, g / 40 FROM generate_series(1, 20000) g
+-- INSERT 0 20000
+
+> CREATE INDEX a361y_k1 ON a361y_t ((k + 1))
+-- CREATE INDEX
+
+> CREATE INDEX a361y_s1 ON a361y_t ((s + 1))
+-- CREATE INDEX
+
+> CREATE INDEX a361y_s2 ON a361y_t ((s * 2), id)
+-- CREATE INDEX
+
+> CREATE INDEX a361y_sd ON a361y_t ((s + 3) DESC)
+-- CREATE INDEX
+
+> VACUUM (ANALYZE) a361y_t
+-- VACUUM
+
+> SELECT tablename, correlation FROM pg_stats WHERE tablename LIKE 'a361y\_%' AND attname = 'expr' ORDER BY 1
+tablename:name | correlation:float4
+a361y_k1 | 0.008268406
+a361y_s1 | 1
+a361y_s2 | 1
+a361y_sd | 1
+-- SELECT 4
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> SET enable_seqscan = off
+-- SET
+
+> SET enable_bitmapscan = off
+-- SET
+
+> SET enable_sort = off
+-- SET
+
+> EXPLAIN SELECT k + 1 FROM a361y_t ORDER BY k + 1
+QUERY PLAN:text
+Index Scan using a361y_k1 on a361y_t  (cost=0.29..862.27 rows=20000 width=4)
+-- EXPLAIN
+
+> EXPLAIN SELECT id FROM a361y_t WHERE k + 1 = 5
+QUERY PLAN:text
+Index Scan using a361y_k1 on a361y_t  (cost=0.29..213.45 rows=67 width=4)
+  Index Cond: ((k + 1) = 5)
+-- EXPLAIN
+
+> EXPLAIN SELECT id FROM a361y_t WHERE k + 1 < 50
+QUERY PLAN:text
+Index Scan using a361y_k1 on a361y_t  (cost=0.29..509.10 rows=3248 width=4)
+  Index Cond: ((k + 1) < 50)
+-- EXPLAIN
+
+> EXPLAIN SELECT s + 1 FROM a361y_t ORDER BY s + 1
+QUERY PLAN:text
+Index Scan using a361y_s1 on a361y_t  (cost=0.29..542.29 rows=20000 width=4)
+-- EXPLAIN
+
+> EXPLAIN SELECT id FROM a361y_t WHERE s + 1 < 50
+QUERY PLAN:text
+Index Scan using a361y_s1 on a361y_t  (cost=0.29..56.88 rows=1977 width=4)
+  Index Cond: ((s + 1) < 50)
+-- EXPLAIN
+
+> EXPLAIN SELECT id FROM a361y_t WHERE s * 2 < 100
+QUERY PLAN:text
+Index Scan using a361y_s2 on a361y_t  (cost=0.29..258.23 rows=2018 width=4)
+  Index Cond: ((s * 2) < 100)
+-- EXPLAIN
+
+> EXPLAIN SELECT id FROM a361y_t WHERE s + 3 < 50
+QUERY PLAN:text
+Index Scan using a361y_sd on a361y_t  (cost=0.29..55.43 rows=1894 width=4)
+  Index Cond: ((s + 3) < 50)
+-- EXPLAIN
+

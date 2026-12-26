@@ -1,0 +1,292 @@
+> CREATE SCHEMA a351n_s1
+-- CREATE SCHEMA
+
+> CREATE SCHEMA a351n_s2
+-- CREATE SCHEMA
+
+> CREATE SCHEMA a351n_s3
+-- CREATE SCHEMA
+
+> CREATE TABLE a351n_s1.t (v text)
+-- CREATE TABLE
+
+> CREATE TABLE a351n_s2.t (v text)
+-- CREATE TABLE
+
+> INSERT INTO a351n_s1.t VALUES ('s1')
+-- INSERT 0 1
+
+> INSERT INTO a351n_s2.t VALUES ('s2')
+-- INSERT 0 1
+
+> CREATE ROLE a351n_r
+-- CREATE ROLE
+
+> GRANT USAGE ON SCHEMA a351n_s2, a351n_s3 TO a351n_r
+-- GRANT
+
+> GRANT SELECT ON a351n_s1.t, a351n_s2.t TO a351n_r
+-- GRANT
+
+> SET search_path = a351n_s1
+-- SET
+
+> SELECT v FROM t
+v:text
+s1
+-- SELECT 1
+
+> SET search_path = a351n_s2
+-- SET
+
+> SELECT v FROM t
+v:text
+s2
+-- SELECT 1
+
+> BEGIN
+-- BEGIN
+
+> SET LOCAL search_path = a351n_s1
+-- SET
+
+> SELECT v FROM t
+v:text
+s1
+-- SELECT 1
+
+> COMMIT
+-- COMMIT
+
+> SELECT v FROM t
+v:text
+s2
+-- SELECT 1
+
+> SET search_path = a351n_s1, a351n_s2
+-- SET
+
+> SELECT v FROM t
+v:text
+s1
+-- SELECT 1
+
+> SET ROLE a351n_r
+-- SET
+
+> SELECT v FROM t
+v:text
+s2
+-- SELECT 1
+
+> RESET ROLE
+-- RESET
+
+> SELECT v FROM t
+v:text
+s1
+-- SELECT 1
+
+> SET SESSION AUTHORIZATION a351n_r
+-- SET
+
+> SELECT v FROM t
+v:text
+s2
+-- SELECT 1
+
+> RESET SESSION AUTHORIZATION
+-- RESET
+
+> SELECT v FROM t
+v:text
+s1
+-- SELECT 1
+
+> BEGIN
+-- BEGIN
+
+> SET LOCAL ROLE a351n_r
+-- SET
+
+> SELECT v FROM t
+v:text
+s2
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT v FROM t
+v:text
+s1
+-- SELECT 1
+
+> CREATE FUNCTION a351n_s2.def() RETURNS text LANGUAGE plpgsql SECURITY DEFINER
+>   AS $$ BEGIN RETURN (SELECT v FROM t); END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION a351n_s2.def_path() RETURNS text LANGUAGE plpgsql SECURITY DEFINER
+>   SET search_path = a351n_s1, a351n_s2 AS $$ BEGIN RETURN (SELECT v FROM t); END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION a351n_s2.inv() RETURNS text LANGUAGE plpgsql
+>   AS $$ BEGIN RETURN (SELECT v FROM t); END $$
+-- CREATE FUNCTION
+
+> ALTER FUNCTION a351n_s2.def() OWNER TO a351n_r
+-- ALTER FUNCTION
+
+> ALTER FUNCTION a351n_s2.def_path() OWNER TO a351n_r
+-- ALTER FUNCTION
+
+> SELECT a351n_s2.def(), a351n_s2.inv(), (SELECT v FROM t)
+def:text | inv:text | v:text
+s2 | s1 | s1
+-- SELECT 1
+
+> SELECT a351n_s2.def_path(), (SELECT v FROM t)
+def_path:text | v:text
+s2 | s1
+-- SELECT 1
+
+> SELECT v FROM t
+v:text
+s1
+-- SELECT 1
+
+> SET ROLE a351n_r
+-- SET
+
+> SELECT a351n_s2.inv(), (SELECT v FROM t)
+inv:text | v:text
+s2 | s2
+-- SELECT 1
+
+> RESET ROLE
+-- RESET
+
+> SET search_path = a351n_s3, a351n_s1
+-- SET
+
+> SELECT v FROM t
+v:text
+s1
+-- SELECT 1
+
+> BEGIN
+-- BEGIN
+
+> SELECT 't'::regclass = 'a351n_s1.t'::regclass AS s1_first
+s1_first:bool
+t
+-- SELECT 1
+
+> CREATE TABLE a351n_s3.t (v text)
+-- CREATE TABLE
+
+> INSERT INTO a351n_s3.t VALUES ('s3')
+-- INSERT 0 1
+
+> SELECT v FROM t
+v:text
+s3
+-- SELECT 1
+
+> SELECT 't'::regclass = 'a351n_s3.t'::regclass AS s3_first, 't'::regclass::text AS name
+s3_first:bool | name:text
+t | t
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT v FROM t
+v:text
+s1
+-- SELECT 1
+
+> SELECT 't'::regclass = 'a351n_s1.t'::regclass AS s1_first
+s1_first:bool
+t
+-- SELECT 1
+
+> CREATE TABLE a351n_s3.t (v text)
+-- CREATE TABLE
+
+> INSERT INTO a351n_s3.t VALUES ('s3')
+-- INSERT 0 1
+
+> SELECT v FROM t
+v:text
+s3
+-- SELECT 1
+
+> DROP TABLE a351n_s3.t
+-- DROP TABLE
+
+> SELECT v FROM t
+v:text
+s1
+-- SELECT 1
+
+> SET search_path = a351n_s1, a351n_s2
+-- SET
+
+> SET ROLE a351n_r
+-- SET
+
+> SELECT v FROM t
+v:text
+s2
+-- SELECT 1
+
+> RESET ROLE
+-- RESET
+
+> GRANT USAGE ON SCHEMA a351n_s1 TO a351n_r
+-- GRANT
+
+> SET ROLE a351n_r
+-- SET
+
+> SELECT v FROM t
+v:text
+s1
+-- SELECT 1
+
+> RESET ROLE
+-- RESET
+
+> REVOKE USAGE ON SCHEMA a351n_s1 FROM a351n_r
+-- REVOKE
+
+> SET ROLE a351n_r
+-- SET
+
+> SELECT v FROM t
+v:text
+s2
+-- SELECT 1
+
+> RESET ROLE
+-- RESET
+
+> RESET search_path
+-- RESET
+
+> DROP SCHEMA a351n_s1, a351n_s2, a351n_s3 CASCADE
+NOTICE 00000: drop cascades to 5 other objects
+DETAIL: drop cascades to table a351n_s2.t
+DETAIL: drop cascades to function a351n_s2.def()
+DETAIL: drop cascades to function a351n_s2.def_path()
+DETAIL: drop cascades to function a351n_s2.inv()
+DETAIL: drop cascades to table a351n_s1.t
+-- DROP SCHEMA
+
+> DROP OWNED BY a351n_r
+-- DROP OWNED
+
+> DROP ROLE a351n_r
+-- DROP ROLE
+

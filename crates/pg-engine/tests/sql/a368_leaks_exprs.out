@@ -1,0 +1,178 @@
+> CREATE TABLE t(id int, n numeric, k int, a text)
+-- CREATE TABLE
+
+> INSERT INTO t SELECT i, i*9.9, i, 's' FROM generate_series(1,200) i
+-- INSERT 0 200
+
+> CREATE FUNCTION pol(int) RETURNS bool LANGUAGE plpgsql STABLE AS 'BEGIN RETURN $1<=100; END'
+-- CREATE FUNCTION
+
+> CREATE DOMAIN dle AS int CHECK (VALUE<=100)
+-- CREATE DOMAIN
+
+> CREATE FUNCTION peek(int,int) RETURNS bool LANGUAGE plpgsql COST 1 AS 'BEGIN IF $1>100 THEN RAISE NOTICE ''LEAK %'', $1; END IF; RETURN true; END'
+-- CREATE FUNCTION
+
+> CREATE OPERATOR <<~ (LEFTARG=int, RIGHTARG=int, FUNCTION=peek)
+-- CREATE OPERATOR
+
+> CREATE VIEW v1 WITH (security_barrier) AS SELECT * FROM t WHERE pol(id)
+-- CREATE VIEW
+
+> CREATE VIEW v2 WITH (security_barrier) AS SELECT * FROM v1 WHERE peek(id,1)
+-- CREATE VIEW
+
+> CREATE VIEW v3 AS SELECT * FROM v1 WHERE peek(id,1)
+-- CREATE VIEW
+
+> CREATE TABLE u AS SELECT * FROM t
+-- SELECT 200
+
+> ALTER TABLE u ENABLE ROW LEVEL SECURITY
+-- ALTER TABLE
+
+> CREATE POLICY p ON u USING (pol(id))
+-- CREATE POLICY
+
+> CREATE ROLE a368_lk1
+-- CREATE ROLE
+
+> GRANT ALL ON t,u, v1, v2, v3 TO a368_lk1
+-- GRANT
+
+> SET ROLE a368_lk1
+-- SET
+
+> SELECT count(*) FROM u WHERE n::numeric(3,0) IS NOT NULL
+count:int8
+100
+-- SELECT 1
+
+> SELECT count(*) FROM u WHERE (id::dle) IS NOT NULL
+count:int8
+100
+-- SELECT 1
+
+> SELECT count(*) FROM u WHERE id <<~ ANY (ARRAY[1,2])
+count:int8
+100
+-- SELECT 1
+
+> SELECT count(*) FROM u WHERE id <<~ ALL (ARRAY[1,2])
+count:int8
+100
+-- SELECT 1
+
+> SELECT count(*) FROM u WHERE id <<~ 1
+count:int8
+100
+-- SELECT 1
+
+> SELECT count(*) FROM v1 WHERE n::numeric(3,0) IS NOT NULL
+count:int8
+100
+-- SELECT 1
+
+> SELECT count(*) FROM v1 WHERE id <<~ ANY (ARRAY[1,2])
+count:int8
+100
+-- SELECT 1
+
+> SELECT count(*) FROM v2
+count:int8
+100
+-- SELECT 1
+
+> SELECT count(*) FROM v3
+count:int8
+100
+-- SELECT 1
+
+> UPDATE v1 SET a='x' WHERE id<>5 AND peek(id,1)
+-- UPDATE 99
+
+> UPDATE v2 SET a='x' WHERE id<>5
+-- UPDATE 99
+
+> UPDATE v3 SET a='x' WHERE id<>5
+-- UPDATE 99
+
+> DELETE FROM v2 WHERE id=5
+-- DELETE 1
+
+> DELETE FROM v3 WHERE id=6
+-- DELETE 1
+
+> SELECT count(*) FROM u WHERE (ARRAY[n])::numeric(3,0)[] IS NOT NULL
+count:int8
+100
+-- SELECT 1
+
+> SELECT count(*) FROM u WHERE n::numeric(5,1)::numeric(3,0) IS NOT NULL
+count:int8
+100
+-- SELECT 1
+
+> SELECT count(*) FROM u WHERE xmlparse(CONTENT CASE WHEN id > 100 THEN '<' ELSE 'a' END) IS NOT NULL
+count:int8
+100
+-- SELECT 1
+
+> SELECT count(*) FROM u WHERE id <<~ ANY (ARRAY[k, 1]) AND k > 0
+count:int8
+100
+-- SELECT 1
+
+> SELECT count(*) FROM u WHERE CASE WHEN id > 0 THEN peek(id, 1) END
+count:int8
+100
+-- SELECT 1
+
+> SELECT count(*) FROM u WHERE (peek(id, 1)) IS NOT DISTINCT FROM true
+count:int8
+100
+-- SELECT 1
+
+> SELECT count(*) FROM u WHERE greatest(n::numeric(3,0), 1) > 0
+count:int8
+100
+-- SELECT 1
+
+> SELECT count(*) FROM u WHERE nullif(n::numeric(3,0), 1) IS NULL
+count:int8
+0
+-- SELECT 1
+
+> SELECT count(*) FROM u WHERE (n::numeric(3,0), 1) > (0, 0)
+count:int8
+100
+-- SELECT 1
+
+> SELECT count(*) FROM u WHERE id::bigint IS NOT NULL AND id::bigint < 1000
+count:int8
+100
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT 1 FROM u WHERE coalesce(id, 1) = 3 AND id::bigint = 3 AND a::varchar(9) = 's' AND id IS DISTINCT FROM NULL
+QUERY PLAN:text
+Seq Scan on u
+  Filter: ((id IS NOT NULL) AND ((id)::bigint = 3) AND pol(id) AND (COALESCE(id, 1) = 3) AND (((a)::character varying(9))::text = 's'::text))
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT 1 FROM v1 WHERE n::numeric(3,0) > 0 AND id::bigint = 3 AND a::text = 's' AND id = ANY (ARRAY[3, 4])
+QUERY PLAN:text
+Subquery Scan on v1
+  Filter: ((v1.n)::numeric(3,0) > '0'::numeric)
+  ->  Seq Scan on t
+        Filter: ((id = ANY ('{3,4}'::integer[])) AND (a = 's'::text) AND ((id)::bigint = 3) AND pol(id))
+-- EXPLAIN
+
+> RESET ROLE
+-- RESET
+
+> DROP OWNED BY a368_lk1
+-- DROP OWNED
+
+> DROP ROLE a368_lk1
+-- DROP ROLE
+

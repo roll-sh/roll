@@ -1,0 +1,571 @@
+> CREATE TABLE p35(id int PRIMARY KEY)
+-- CREATE TABLE
+
+> CREATE TABLE c35(id int PRIMARY KEY, v int, p int,
+>     CONSTRAINT fk35 FOREIGN KEY (p) REFERENCES p35 DEFERRABLE INITIALLY DEFERRED,
+>     CONSTRAINT uq35 UNIQUE(v) DEFERRABLE INITIALLY DEFERRED)
+-- CREATE TABLE
+
+> INSERT INTO p35 VALUES(1)
+-- INSERT 0 1
+
+> INSERT INTO c35 VALUES(1,11,1)
+-- INSERT 0 1
+
+> CREATE PROCEDURE reset35() LANGUAGE sql BEGIN ATOMIC
+>   DELETE FROM c35 WHERE id > 1;
+>   DELETE FROM p35 WHERE id > 1;
+>   INSERT INTO p35 VALUES(1) ON CONFLICT (id) DO NOTHING;
+>   INSERT INTO c35 VALUES(1,11,1) ON CONFLICT (id) DO NOTHING;
+> END
+-- CREATE PROCEDURE
+
+> CALL reset35()
+-- CALL
+
+> BEGIN
+-- BEGIN
+
+> INSERT INTO c35 VALUES(2,22,9)
+-- INSERT 0 1
+
+> SAVEPOINT s
+-- SAVEPOINT
+
+> INSERT INTO p35 VALUES(9)
+-- INSERT 0 1
+
+> SET CONSTRAINTS ALL IMMEDIATE
+-- SET CONSTRAINTS
+
+> ROLLBACK TO s
+-- ROLLBACK
+
+> COMMIT
+ERROR 23503: insert or update on table "c35" violates foreign key constraint "fk35"
+DETAIL: Key (p)=(9) is not present in table "p35".
+OBJECTS: schema=public table=c35 constraint=fk35
+
+> SELECT * FROM c35 ORDER BY id
+id:int4 | v:int4 | p:int4
+1 | 11 | 1
+-- SELECT 1
+
+> SELECT * FROM p35 ORDER BY id
+id:int4
+1
+-- SELECT 1
+
+> CALL reset35()
+-- CALL
+
+> BEGIN
+-- BEGIN
+
+> INSERT INTO c35 VALUES(2,11,1)
+-- INSERT 0 1
+
+> SAVEPOINT s
+-- SAVEPOINT
+
+> DELETE FROM c35 WHERE id=2
+-- DELETE 1
+
+> SET CONSTRAINTS uq35 IMMEDIATE
+-- SET CONSTRAINTS
+
+> ROLLBACK TO s
+-- ROLLBACK
+
+> COMMIT
+ERROR 23505: duplicate key value violates unique constraint "uq35"
+DETAIL: Key (v)=(11) already exists.
+OBJECTS: schema=public table=c35 constraint=uq35
+
+> SELECT * FROM c35 ORDER BY id
+id:int4 | v:int4 | p:int4
+1 | 11 | 1
+-- SELECT 1
+
+> CALL reset35()
+-- CALL
+
+> BEGIN
+-- BEGIN
+
+> SAVEPOINT s
+-- SAVEPOINT
+
+> INSERT INTO c35 VALUES(2,22,9)
+-- INSERT 0 1
+
+> ROLLBACK TO s
+-- ROLLBACK
+
+> COMMIT
+-- COMMIT
+
+> CALL reset35()
+-- CALL
+
+> BEGIN
+-- BEGIN
+
+> SAVEPOINT s
+-- SAVEPOINT
+
+> INSERT INTO c35 VALUES(2,11,9)
+-- INSERT 0 1
+
+> SET CONSTRAINTS ALL IMMEDIATE
+ERROR 23503: insert or update on table "c35" violates foreign key constraint "fk35"
+DETAIL: Key (p)=(9) is not present in table "p35".
+OBJECTS: schema=public table=c35 constraint=fk35
+
+> ROLLBACK TO s
+-- ROLLBACK
+
+> SET CONSTRAINTS ALL IMMEDIATE
+-- SET CONSTRAINTS
+
+> COMMIT
+-- COMMIT
+
+> SELECT * FROM c35 ORDER BY id
+id:int4 | v:int4 | p:int4
+1 | 11 | 1
+-- SELECT 1
+
+> CALL reset35()
+-- CALL
+
+> BEGIN
+-- BEGIN
+
+> SAVEPOINT s
+-- SAVEPOINT
+
+> INSERT INTO c35 VALUES(2,22,9)
+-- INSERT 0 1
+
+> RELEASE s
+-- RELEASE
+
+> COMMIT
+ERROR 23503: insert or update on table "c35" violates foreign key constraint "fk35"
+DETAIL: Key (p)=(9) is not present in table "p35".
+OBJECTS: schema=public table=c35 constraint=fk35
+
+> CALL reset35()
+-- CALL
+
+> BEGIN
+-- BEGIN
+
+> INSERT INTO c35 VALUES(2,22,9)
+-- INSERT 0 1
+
+> SAVEPOINT s
+-- SAVEPOINT
+
+> SAVEPOINT t
+-- SAVEPOINT
+
+> INSERT INTO p35 VALUES(9)
+-- INSERT 0 1
+
+> SET CONSTRAINTS ALL IMMEDIATE
+-- SET CONSTRAINTS
+
+> RELEASE t
+-- RELEASE
+
+> ROLLBACK TO s
+-- ROLLBACK
+
+> COMMIT
+ERROR 23503: insert or update on table "c35" violates foreign key constraint "fk35"
+DETAIL: Key (p)=(9) is not present in table "p35".
+OBJECTS: schema=public table=c35 constraint=fk35
+
+> CALL reset35()
+-- CALL
+
+> BEGIN
+-- BEGIN
+
+> SAVEPOINT s
+-- SAVEPOINT
+
+> INSERT INTO c35 VALUES(2,22,9)
+-- INSERT 0 1
+
+> SAVEPOINT t
+-- SAVEPOINT
+
+> INSERT INTO p35 VALUES(9)
+-- INSERT 0 1
+
+> SET CONSTRAINTS ALL IMMEDIATE
+-- SET CONSTRAINTS
+
+> RELEASE t
+-- RELEASE
+
+> RELEASE s
+-- RELEASE
+
+> COMMIT
+-- COMMIT
+
+> SELECT * FROM c35 ORDER BY id
+id:int4 | v:int4 | p:int4
+1 | 11 | 1
+2 | 22 | 9
+-- SELECT 2
+
+> SELECT * FROM p35 ORDER BY id
+id:int4
+1
+9
+-- SELECT 2
+
+> CALL reset35()
+-- CALL
+
+> BEGIN
+-- BEGIN
+
+> INSERT INTO c35 VALUES(2,22,9)
+-- INSERT 0 1
+
+> SAVEPOINT a
+-- SAVEPOINT
+
+> INSERT INTO p35 VALUES(9)
+-- INSERT 0 1
+
+> SAVEPOINT b
+-- SAVEPOINT
+
+> SET CONSTRAINTS ALL IMMEDIATE
+-- SET CONSTRAINTS
+
+> ROLLBACK TO b
+-- ROLLBACK
+
+> COMMIT
+-- COMMIT
+
+> SELECT * FROM c35 ORDER BY id
+id:int4 | v:int4 | p:int4
+1 | 11 | 1
+2 | 22 | 9
+-- SELECT 2
+
+> CALL reset35()
+-- CALL
+
+> BEGIN
+-- BEGIN
+
+> INSERT INTO c35 VALUES(2,22,9)
+-- INSERT 0 1
+
+> SAVEPOINT a
+-- SAVEPOINT
+
+> INSERT INTO p35 VALUES(9)
+-- INSERT 0 1
+
+> SAVEPOINT b
+-- SAVEPOINT
+
+> SET CONSTRAINTS ALL IMMEDIATE
+-- SET CONSTRAINTS
+
+> ROLLBACK TO b
+-- ROLLBACK
+
+> ROLLBACK TO a
+-- ROLLBACK
+
+> COMMIT
+ERROR 23503: insert or update on table "c35" violates foreign key constraint "fk35"
+DETAIL: Key (p)=(9) is not present in table "p35".
+OBJECTS: schema=public table=c35 constraint=fk35
+
+> SELECT * FROM c35 ORDER BY id
+id:int4 | v:int4 | p:int4
+1 | 11 | 1
+-- SELECT 1
+
+> CALL reset35()
+-- CALL
+
+> BEGIN
+-- BEGIN
+
+> SAVEPOINT s
+-- SAVEPOINT
+
+> SET CONSTRAINTS fk35 IMMEDIATE
+-- SET CONSTRAINTS
+
+> ROLLBACK TO s
+-- ROLLBACK
+
+> INSERT INTO c35 VALUES(2,11,9)
+-- INSERT 0 1
+
+> SAVEPOINT t
+-- SAVEPOINT
+
+> INSERT INTO p35 VALUES(9)
+-- INSERT 0 1
+
+> SET CONSTRAINTS fk35 IMMEDIATE
+-- SET CONSTRAINTS
+
+> SET CONSTRAINTS fk35 DEFERRED
+-- SET CONSTRAINTS
+
+> ROLLBACK TO t
+-- ROLLBACK
+
+> UPDATE c35 SET v=12 WHERE id=2
+-- UPDATE 1
+
+> SET CONSTRAINTS uq35 IMMEDIATE
+-- SET CONSTRAINTS
+
+> SET CONSTRAINTS ALL DEFERRED
+-- SET CONSTRAINTS
+
+> COMMIT
+ERROR 23503: insert or update on table "c35" violates foreign key constraint "fk35"
+DETAIL: Key (p)=(9) is not present in table "p35".
+OBJECTS: schema=public table=c35 constraint=fk35
+
+> SELECT * FROM c35 ORDER BY id
+id:int4 | v:int4 | p:int4
+1 | 11 | 1
+-- SELECT 1
+
+> CALL reset35()
+-- CALL
+
+> BEGIN
+-- BEGIN
+
+> INSERT INTO c35 VALUES(2,22,9)
+-- INSERT 0 1
+
+> SAVEPOINT s
+-- SAVEPOINT
+
+> SET CONSTRAINTS ALL IMMEDIATE
+ERROR 23503: insert or update on table "c35" violates foreign key constraint "fk35"
+DETAIL: Key (p)=(9) is not present in table "p35".
+OBJECTS: schema=public table=c35 constraint=fk35
+
+> ROLLBACK TO s
+-- ROLLBACK
+
+> INSERT INTO p35 VALUES(9)
+-- INSERT 0 1
+
+> SAVEPOINT t
+-- SAVEPOINT
+
+> SET CONSTRAINTS ALL IMMEDIATE
+-- SET CONSTRAINTS
+
+> RELEASE t
+-- RELEASE
+
+> COMMIT
+-- COMMIT
+
+> SELECT * FROM c35 ORDER BY id
+id:int4 | v:int4 | p:int4
+1 | 11 | 1
+2 | 22 | 9
+-- SELECT 2
+
+> SELECT * FROM p35 ORDER BY id
+id:int4
+1
+9
+-- SELECT 2
+
+> CALL reset35()
+-- CALL
+
+> BEGIN
+-- BEGIN
+
+> DELETE FROM p35 WHERE id=1
+-- DELETE 1
+
+> SAVEPOINT s
+-- SAVEPOINT
+
+> INSERT INTO p35 VALUES(1)
+-- INSERT 0 1
+
+> SET CONSTRAINTS fk35 IMMEDIATE
+-- SET CONSTRAINTS
+
+> ROLLBACK TO s
+-- ROLLBACK
+
+> COMMIT
+ERROR 23503: update or delete on table "p35" violates foreign key constraint "fk35" on table "c35"
+DETAIL: Key (id)=(1) is still referenced from table "c35".
+OBJECTS: schema=public table=c35 constraint=fk35
+
+> SELECT * FROM p35 ORDER BY id
+id:int4
+1
+-- SELECT 1
+
+> CALL reset35()
+-- CALL
+
+> BEGIN
+-- BEGIN
+
+> DELETE FROM p35 WHERE id=1
+-- DELETE 1
+
+> SAVEPOINT s
+-- SAVEPOINT
+
+> DELETE FROM c35 WHERE id=1
+-- DELETE 1
+
+> SET CONSTRAINTS fk35 IMMEDIATE
+-- SET CONSTRAINTS
+
+> ROLLBACK TO s
+-- ROLLBACK
+
+> DELETE FROM c35 WHERE id=1
+-- DELETE 1
+
+> COMMIT
+-- COMMIT
+
+> SELECT * FROM p35 ORDER BY id
+id:int4
+-- SELECT 0
+
+> SELECT * FROM c35 ORDER BY id
+id:int4 | v:int4 | p:int4
+-- SELECT 0
+
+> CREATE FUNCTION log35() RETURNS trigger LANGUAGE plpgsql AS $$
+> BEGIN RAISE NOTICE '% %', TG_NAME, NEW.id; RETURN NULL; END $$
+-- CREATE FUNCTION
+
+> CREATE CONSTRAINT TRIGGER watch35a AFTER INSERT ON c35
+>     DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION log35()
+-- CREATE TRIGGER
+
+> CREATE CONSTRAINT TRIGGER watch35b AFTER INSERT ON c35
+>     DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION log35()
+-- CREATE TRIGGER
+
+> CALL reset35()
+NOTICE 00000: watch35a 1
+CONTEXT: PL/pgSQL function log35() line 2 at RAISE
+NOTICE 00000: watch35b 1
+CONTEXT: PL/pgSQL function log35() line 2 at RAISE
+-- CALL
+
+> BEGIN
+-- BEGIN
+
+> INSERT INTO c35 VALUES(4,44,1)
+-- INSERT 0 1
+
+> SAVEPOINT s
+-- SAVEPOINT
+
+> INSERT INTO c35 VALUES(5,55,1)
+-- INSERT 0 1
+
+> SAVEPOINT t
+-- SAVEPOINT
+
+> SET CONSTRAINTS watch35b IMMEDIATE
+NOTICE 00000: watch35b 4
+CONTEXT: PL/pgSQL function log35() line 2 at RAISE
+NOTICE 00000: watch35b 5
+CONTEXT: PL/pgSQL function log35() line 2 at RAISE
+-- SET CONSTRAINTS
+
+> ROLLBACK TO t
+-- ROLLBACK
+
+> INSERT INTO c35 VALUES(6,66,1)
+-- INSERT 0 1
+
+> SAVEPOINT u
+-- SAVEPOINT
+
+> SET CONSTRAINTS ALL IMMEDIATE
+NOTICE 00000: watch35a 4
+CONTEXT: PL/pgSQL function log35() line 2 at RAISE
+NOTICE 00000: watch35b 4
+CONTEXT: PL/pgSQL function log35() line 2 at RAISE
+NOTICE 00000: watch35a 5
+CONTEXT: PL/pgSQL function log35() line 2 at RAISE
+NOTICE 00000: watch35b 5
+CONTEXT: PL/pgSQL function log35() line 2 at RAISE
+NOTICE 00000: watch35a 6
+CONTEXT: PL/pgSQL function log35() line 2 at RAISE
+NOTICE 00000: watch35b 6
+CONTEXT: PL/pgSQL function log35() line 2 at RAISE
+-- SET CONSTRAINTS
+
+> ROLLBACK TO u
+-- ROLLBACK
+
+> INSERT INTO c35 VALUES(7,77,1)
+-- INSERT 0 1
+
+> ROLLBACK TO s
+-- ROLLBACK
+
+> INSERT INTO c35 VALUES(8,88,1)
+-- INSERT 0 1
+
+> COMMIT
+NOTICE 00000: watch35a 4
+CONTEXT: PL/pgSQL function log35() line 2 at RAISE
+NOTICE 00000: watch35b 4
+CONTEXT: PL/pgSQL function log35() line 2 at RAISE
+NOTICE 00000: watch35a 8
+CONTEXT: PL/pgSQL function log35() line 2 at RAISE
+NOTICE 00000: watch35b 8
+CONTEXT: PL/pgSQL function log35() line 2 at RAISE
+-- COMMIT
+
+> SELECT * FROM c35 ORDER BY id
+id:int4 | v:int4 | p:int4
+1 | 11 | 1
+4 | 44 | 1
+8 | 88 | 1
+-- SELECT 3
+
+> DROP PROCEDURE reset35()
+-- DROP PROCEDURE
+
+> DROP TABLE c35,p35
+-- DROP TABLE
+
+> DROP FUNCTION log35()
+-- DROP FUNCTION
+

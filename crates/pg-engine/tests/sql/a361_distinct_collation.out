@@ -1,0 +1,416 @@
+> CREATE TYPE a361d_mood AS ENUM ('sad', 'ok', 'happy', 'angry')
+-- CREATE TYPE
+
+> CREATE TABLE a361d_t (id int, y text COLLATE "en-x-icu", c text COLLATE "C", p text, m a361d_mood) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a361d_t SELECT i, (ARRAY['b','A','a','B','c','C'])[1 + i % 6] || (i % 40), (ARRAY['b','A','a','B'])[1 + i % 4] || (i % 9), (ARRAY['b','A','a','B'])[1 + i % 4] || (i % 5), (ARRAY['sad','ok','happy','angry'])[1 + i % 4]::a361d_mood FROM generate_series(1, 3000) i
+-- INSERT 0 3000
+
+> CREATE TABLE a361d_u (id int, y text COLLATE "en-x-icu", c text COLLATE "C") WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a361d_u SELECT i, (ARRAY['b','A','a','B','d','D'])[1 + i % 6] || (i % 30), 'B' || (i % 5) FROM generate_series(1, 2000) i
+-- INSERT 0 2000
+
+> ANALYZE a361d_t
+-- ANALYZE
+
+> ANALYZE a361d_u
+-- ANALYZE
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> SET enable_hashagg = off
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT DISTINCT y FROM a361d_t
+QUERY PLAN:text
+Unique
+  ->  Sort
+        Sort Key: y COLLATE "en-x-icu"
+        ->  Seq Scan on a361d_t
+-- EXPLAIN
+
+> SELECT md5(string_agg(y, ',')) FROM (SELECT DISTINCT y FROM a361d_t) s
+md5:text
+beb1c7b8496a05581cb8c5462210c681
+-- SELECT 1
+
+> SELECT DISTINCT y FROM a361d_t LIMIT 6
+y:text
+A1
+A11
+A13
+a0
+a10
+a12
+-- SELECT 6
+
+> EXPLAIN (COSTS OFF) SELECT DISTINCT y, c FROM a361d_t
+QUERY PLAN:text
+Unique
+  ->  Sort
+        Sort Key: y COLLATE "en-x-icu", c COLLATE "C"
+        ->  Seq Scan on a361d_t
+-- EXPLAIN
+
+> SELECT md5(string_agg(y || c, ',')) FROM (SELECT DISTINCT y, c FROM a361d_t) s
+md5:text
+4ffb492e3b6076aa2ae074ba90e666ae
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT DISTINCT c FROM a361d_t
+QUERY PLAN:text
+Unique
+  ->  Sort
+        Sort Key: c COLLATE "C"
+        ->  Seq Scan on a361d_t
+-- EXPLAIN
+
+> SELECT md5(string_agg(c, ',')) FROM (SELECT DISTINCT c FROM a361d_t) s
+md5:text
+62fa2c23dd5ee4a18c38f498307ec623
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT DISTINCT p FROM a361d_t
+QUERY PLAN:text
+Unique
+  ->  Sort
+        Sort Key: p
+        ->  Seq Scan on a361d_t
+-- EXPLAIN
+
+> SELECT md5(string_agg(p, ',')) FROM (SELECT DISTINCT p FROM a361d_t) s
+md5:text
+c36fed9a7b7ca8315743b6deba90f349
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT DISTINCT y FROM (SELECT y, id FROM a361d_t OFFSET 0) s
+QUERY PLAN:text
+Unique
+  ->  Sort
+        Sort Key: s.y COLLATE "en-x-icu"
+        ->  Subquery Scan on s
+              ->  Seq Scan on a361d_t
+-- EXPLAIN
+
+> SELECT md5(string_agg(y, ',')) FROM (SELECT DISTINCT y FROM (SELECT y, id FROM a361d_t OFFSET 0) s) q
+md5:text
+beb1c7b8496a05581cb8c5462210c681
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT DISTINCT upper(y) FROM a361d_t
+QUERY PLAN:text
+Unique
+  ->  Sort
+        Sort Key: (upper(y)) COLLATE "en-x-icu"
+        ->  Seq Scan on a361d_t
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT DISTINCT y, (id % 3)::numeric FROM a361d_t
+QUERY PLAN:text
+Unique
+  ->  Sort
+        Sort Key: y COLLATE "en-x-icu", (((id % 3))::numeric)
+        ->  Seq Scan on a361d_t
+-- EXPLAIN
+
+> SELECT md5(string_agg(y || n::text, ',')) FROM (SELECT DISTINCT y, (id % 3)::numeric AS n FROM a361d_t) s
+md5:text
+cfde74902460cb80c8c594298ac033ba
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT DISTINCT m FROM a361d_t
+QUERY PLAN:text
+Unique
+  ->  Sort
+        Sort Key: m
+        ->  Seq Scan on a361d_t
+-- EXPLAIN
+
+> SELECT DISTINCT m FROM a361d_t
+m:user
+angry
+happy
+ok
+sad
+-- SELECT 4
+
+> SELECT m FROM a361d_t UNION SELECT 'ok'::a361d_mood
+m:user
+angry
+happy
+ok
+sad
+-- SELECT 4
+
+> SELECT m FROM a361d_t INTERSECT SELECT m FROM a361d_t WHERE id < 3
+m:user
+happy
+ok
+-- SELECT 2
+
+> EXPLAIN (COSTS OFF) SELECT y FROM a361d_t UNION SELECT y FROM a361d_u
+QUERY PLAN:text
+Unique
+  ->  Merge Append
+        Sort Key: a361d_t.y COLLATE "en-x-icu"
+        ->  Sort
+              Sort Key: a361d_t.y COLLATE "en-x-icu"
+              ->  Seq Scan on a361d_t
+        ->  Sort
+              Sort Key: a361d_u.y COLLATE "en-x-icu"
+              ->  Seq Scan on a361d_u
+-- EXPLAIN
+
+> SELECT md5(string_agg(y, ',')) FROM (SELECT y FROM a361d_t UNION SELECT y FROM a361d_u) s
+md5:text
+9b531ce716f28b4c33aa1fa9d2ede540
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT y FROM a361d_t INTERSECT SELECT y FROM a361d_u
+QUERY PLAN:text
+SetOp Intersect
+  ->  Sort
+        Sort Key: a361d_u.y COLLATE "en-x-icu"
+        ->  Seq Scan on a361d_u
+  ->  Sort
+        Sort Key: a361d_t.y COLLATE "en-x-icu"
+        ->  Seq Scan on a361d_t
+-- EXPLAIN
+
+> SELECT md5(string_agg(y, ',')) FROM (SELECT y FROM a361d_t INTERSECT SELECT y FROM a361d_u) s
+md5:text
+dbf13435112d6fade5f6be530606e41e
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT y FROM a361d_t EXCEPT SELECT y FROM a361d_u
+QUERY PLAN:text
+SetOp Except
+  ->  Sort
+        Sort Key: a361d_t.y COLLATE "en-x-icu"
+        ->  Seq Scan on a361d_t
+  ->  Sort
+        Sort Key: a361d_u.y COLLATE "en-x-icu"
+        ->  Seq Scan on a361d_u
+-- EXPLAIN
+
+> SELECT md5(string_agg(y, ',')) FROM (SELECT y FROM a361d_t EXCEPT SELECT y FROM a361d_u) s
+md5:text
+f5937e0ccf4c5861af30d130631974a7
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT y FROM a361d_t UNION SELECT y FROM a361d_u UNION SELECT y FROM a361d_t WHERE id < 10
+QUERY PLAN:text
+Unique
+  ->  Sort
+        Sort Key: a361d_t.y COLLATE "en-x-icu"
+        ->  Append
+              ->  Seq Scan on a361d_t
+              ->  Seq Scan on a361d_u
+              ->  Seq Scan on a361d_t a361d_t_1
+                    Filter: (id < 10)
+-- EXPLAIN
+
+> SELECT md5(string_agg(y, ',')) FROM (SELECT y FROM a361d_t UNION SELECT y FROM a361d_u UNION SELECT y FROM a361d_t WHERE id < 10) s
+md5:text
+9b531ce716f28b4c33aa1fa9d2ede540
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT y, c FROM a361d_t UNION SELECT y, c FROM a361d_u
+QUERY PLAN:text
+Unique
+  ->  Merge Append
+        Sort Key: a361d_t.y COLLATE "en-x-icu", a361d_t.c COLLATE "C"
+        ->  Sort
+              Sort Key: a361d_t.y COLLATE "en-x-icu", a361d_t.c COLLATE "C"
+              ->  Seq Scan on a361d_t
+        ->  Sort
+              Sort Key: a361d_u.y COLLATE "en-x-icu", a361d_u.c COLLATE "C"
+              ->  Seq Scan on a361d_u
+-- EXPLAIN
+
+> SELECT y FROM a361d_t UNION SELECT c FROM a361d_u
+ERROR 42P21: collation mismatch between implicit collations "en-x-icu" and "C" (at 36)
+HINT: You can choose the collation by applying the COLLATE clause to one or both expressions.
+
+> SELECT y FROM a361d_t INTERSECT SELECT c FROM a361d_u
+ERROR 42P21: collation mismatch between implicit collations "en-x-icu" and "C" (at 40)
+HINT: You can choose the collation by applying the COLLATE clause to one or both expressions.
+
+> SELECT md5(string_agg(y, ',')) FROM (SELECT y FROM a361d_t UNION SELECT 'x'::text) s
+md5:text
+0b0bfec5986ee4981c9bfbac923c57fb
+-- SELECT 1
+
+> SELECT md5(string_agg(y, ',')) FROM (SELECT 'x'::text AS y UNION SELECT y FROM a361d_t) s
+md5:text
+0b0bfec5986ee4981c9bfbac923c57fb
+-- SELECT 1
+
+> SELECT md5(string_agg(y, ',')) FROM (SELECT y COLLATE "C" AS y FROM a361d_t UNION SELECT y FROM a361d_t) s
+md5:text
+a4606a73ed8711445ec14cb846b74071
+-- SELECT 1
+
+> SELECT md5(string_agg(y, ',')) FROM (SELECT y FROM a361d_t UNION SELECT y COLLATE "C" FROM a361d_t) s
+md5:text
+a4606a73ed8711445ec14cb846b74071
+-- SELECT 1
+
+> SELECT md5(string_agg(p, ',')) FROM (SELECT p FROM a361d_t UNION SELECT y FROM a361d_t) s
+md5:text
+2df8fce15e9c825e22b9c8eb27652a36
+-- SELECT 1
+
+> SELECT md5(string_agg(y, ',')) FROM (SELECT y FROM a361d_t UNION SELECT p FROM a361d_t) s
+md5:text
+2df8fce15e9c825e22b9c8eb27652a36
+-- SELECT 1
+
+> SELECT md5(string_agg(p, ',')) FROM (SELECT p FROM a361d_t INTERSECT SELECT y FROM a361d_t) s
+md5:text
+1c7d3e11dc707b5e237148a976e90dc5
+-- SELECT 1
+
+> SELECT md5(string_agg(y, ',')) FROM (SELECT y FROM a361d_t EXCEPT SELECT p FROM a361d_t WHERE id < 100) s
+md5:text
+2f1591e27742315ae556854bba2224d9
+-- SELECT 1
+
+> SELECT y COLLATE "C" FROM a361d_t UNION SELECT y COLLATE "en-x-icu" FROM a361d_t
+ERROR 42P21: collation mismatch between explicit collations "C" and "en-x-icu" (at 50)
+
+> EXPLAIN (COSTS OFF) SELECT DISTINCT y FROM a361d_t ORDER BY y
+QUERY PLAN:text
+Unique
+  ->  Sort
+        Sort Key: y COLLATE "en-x-icu"
+        ->  Seq Scan on a361d_t
+-- EXPLAIN
+
+> SELECT y FROM (SELECT DISTINCT y FROM a361d_t ORDER BY y) s LIMIT 5
+y:text
+a0
+A1
+a10
+A11
+a12
+-- SELECT 5
+
+> EXPLAIN (COSTS OFF) SELECT DISTINCT y FROM a361d_t ORDER BY y DESC
+QUERY PLAN:text
+Unique
+  ->  Sort
+        Sort Key: y COLLATE "en-x-icu" DESC
+        ->  Seq Scan on a361d_t
+-- EXPLAIN
+
+> SELECT y FROM (SELECT DISTINCT y FROM a361d_t ORDER BY y DESC) s LIMIT 5
+y:text
+C9
+c8
+C7
+c6
+C5
+-- SELECT 5
+
+> EXPLAIN (COSTS OFF) SELECT DISTINCT y, c FROM a361d_t ORDER BY y DESC, c
+QUERY PLAN:text
+Unique
+  ->  Sort
+        Sort Key: y COLLATE "en-x-icu" DESC, c COLLATE "C"
+        ->  Seq Scan on a361d_t
+-- EXPLAIN
+
+> SELECT md5(string_agg(y || c, ',')) FROM (SELECT DISTINCT y, c FROM a361d_t ORDER BY y DESC, c) s
+md5:text
+0cab82612a23d58ea291e293cdee1578
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT DISTINCT y, id FROM a361d_t ORDER BY y, id LIMIT 5
+QUERY PLAN:text
+Limit
+  ->  Unique
+        ->  Sort
+              Sort Key: y COLLATE "en-x-icu", id
+              ->  Seq Scan on a361d_t
+-- EXPLAIN
+
+> SELECT DISTINCT y, id FROM a361d_t ORDER BY y, id LIMIT 5
+y:text | id:int4
+a0 | 80
+a0 | 200
+a0 | 320
+a0 | 440
+a0 | 560
+-- SELECT 5
+
+> EXPLAIN (COSTS OFF) SELECT y FROM a361d_t UNION SELECT y FROM a361d_u ORDER BY 1
+QUERY PLAN:text
+Unique
+  ->  Merge Append
+        Sort Key: a361d_t.y COLLATE "en-x-icu"
+        ->  Sort
+              Sort Key: a361d_t.y COLLATE "en-x-icu"
+              ->  Seq Scan on a361d_t
+        ->  Sort
+              Sort Key: a361d_u.y COLLATE "en-x-icu"
+              ->  Seq Scan on a361d_u
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT y FROM a361d_t INTERSECT SELECT y FROM a361d_u ORDER BY 1
+QUERY PLAN:text
+SetOp Intersect
+  ->  Sort
+        Sort Key: a361d_u.y COLLATE "en-x-icu"
+        ->  Seq Scan on a361d_u
+  ->  Sort
+        Sort Key: a361d_t.y COLLATE "en-x-icu"
+        ->  Seq Scan on a361d_t
+-- EXPLAIN
+
+> SELECT y FROM a361d_t INTERSECT SELECT y FROM a361d_u ORDER BY 1 LIMIT 5
+y:text
+A1
+A13
+a14
+A19
+a2
+-- SELECT 5
+
+> RESET enable_hashagg
+-- RESET
+
+> EXPLAIN (COSTS OFF) SELECT DISTINCT y FROM a361d_t
+QUERY PLAN:text
+HashAggregate
+  Group Key: y
+  ->  Seq Scan on a361d_t
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT y FROM a361d_t UNION SELECT y FROM a361d_u
+QUERY PLAN:text
+HashAggregate
+  Group Key: a361d_t.y
+  ->  Append
+        ->  Seq Scan on a361d_t
+        ->  Seq Scan on a361d_u
+-- EXPLAIN
+
+> SELECT count(*) FROM (SELECT DISTINCT y FROM a361d_t) s
+count:int8
+120
+-- SELECT 1
+
+> RESET max_parallel_workers_per_gather
+-- RESET
+
+> DROP TABLE a361d_t, a361d_u
+-- DROP TABLE
+
+> DROP TYPE a361d_mood
+-- DROP TYPE
+

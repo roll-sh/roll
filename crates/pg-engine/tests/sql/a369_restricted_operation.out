@@ -1,0 +1,386 @@
+> create role a369_r
+-- CREATE ROLE
+
+> create schema s
+-- CREATE SCHEMA
+
+> grant all on schema s to a369_r
+-- GRANT
+
+> create table s.log(t text)
+-- CREATE TABLE
+
+> grant all on s.log to a369_r
+-- GRANT
+
+> create sequence s.q
+-- CREATE SEQUENCE
+
+> grant all on s.q to a369_r
+-- GRANT
+
+> create function s.t(q text) returns text language plpgsql as $$ begin execute q; return 'ok'; exception when others then return sqlerrm; end $$
+-- CREATE FUNCTION
+
+> create function s.f(int) returns int language plpgsql immutable as $$ declare q text; r text; begin
+>  foreach q in array array['create temp table tt(a int)','create temp view tv as select 1','create temp sequence ts','create table pg_temp.t2(a int)','create temp table t3 as select 1 a','create function pg_temp.f() returns int language sql return 1','create type pg_temp.e as enum (''a'')','prepare p as select 1','deallocate all','listen l','unlisten l','notify n','discard plans','discard all','close all','set role a369_r','set session authorization a369_r','reset role','set local search_path = s','declare c cursor with hold for select 1','create temp table tt5(a int) on commit drop','grant a369_r to a369_r','create table s.n(a int)','drop table s.n','truncate s.log','lock s.log','comment on table s.log is ''x''','select pg_notify(''a'',''b'')','select pg_advisory_lock(1)','select set_config(''role'',''a369_r'',false)','explain select 1','alter table s.log rename to log','select 1'] loop
+>    r := s.t(q); raise notice '% : %', q, r; end loop; return 1; end $$
+-- CREATE FUNCTION
+
+> create function s.wrap(int) returns int language plpgsql volatile as 'begin return s.f($1); end'
+-- CREATE FUNCTION
+
+> create table s.a(a int)
+-- CREATE TABLE
+
+> insert into s.a values (1)
+-- INSERT 0 1
+
+> alter table s.a owner to a369_r
+-- ALTER TABLE
+
+> create materialized view s.m as select s.wrap(1) with no data
+-- CREATE MATERIALIZED VIEW
+
+> alter materialized view s.m owner to a369_r
+-- ALTER MATERIALIZED VIEW
+
+> refresh materialized view s.m
+NOTICE 00000: create temp table tt(a int) : cannot create temporary table within security-restricted operation
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: create temp view tv as select 1 : cannot create temporary table within security-restricted operation
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: create temp sequence ts : cannot create temporary table within security-restricted operation
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: create table pg_temp.t2(a int) : cannot create temporary table within security-restricted operation
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: create temp table t3 as select 1 a : cannot create temporary table within security-restricted operation
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: create function pg_temp.f() returns int language sql return 1 : ok
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: create type pg_temp.e as enum ('a') : ok
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: prepare p as select 1 : cannot execute PREPARE within security-restricted operation
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: deallocate all : cannot execute DEALLOCATE within security-restricted operation
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: listen l : cannot execute LISTEN within security-restricted operation
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: unlisten l : cannot execute UNLISTEN within security-restricted operation
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: notify n : ok
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: discard plans : cannot execute DISCARD within security-restricted operation
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: discard all : cannot execute DISCARD within security-restricted operation
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: close all : cannot execute CLOSE within security-restricted operation
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: set role a369_r : cannot set parameter "role" within security-restricted operation
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: set session authorization a369_r : cannot set parameter "session_authorization" within security-restricted operation
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: reset role : cannot set parameter "role" within security-restricted operation
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: set local search_path = s : ok
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: declare c cursor with hold for select 1 : cannot create a cursor WITH HOLD within security-restricted operation
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: create temp table tt5(a int) on commit drop : cannot create temporary table within security-restricted operation
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: grant a369_r to a369_r : permission denied to grant role "a369_r"
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: create table s.n(a int) : ok
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: drop table s.n : ok
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: truncate s.log : ok
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: lock s.log : ok
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: comment on table s.log is 'x' : must be owner of table log
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: select pg_notify('a','b') : ok
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: select pg_advisory_lock(1) : ok
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: select set_config('role','a369_r',false) : cannot set parameter "role" within security-restricted operation
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: explain select 1 : ok
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: alter table s.log rename to log : must be owner of table log
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: select 1 : ok
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+-- REFRESH MATERIALIZED VIEW
+
+> select relname from pg_class where relpersistence = 't' and relname like 't%' order by 1
+relname:name
+-- SELECT 0
+
+> create materialized view s.tv as select s.wrap(1)
+NOTICE 00000: create temp table tt(a int) : cannot create temporary table within security-restricted operation
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: create temp view tv as select 1 : cannot create temporary table within security-restricted operation
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: create temp sequence ts : cannot create temporary table within security-restricted operation
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: create table pg_temp.t2(a int) : cannot create temporary table within security-restricted operation
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: create temp table t3 as select 1 a : cannot create temporary table within security-restricted operation
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: create function pg_temp.f() returns int language sql return 1 : function "f" already exists with same argument types
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: create type pg_temp.e as enum ('a') : type "e" already exists
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: prepare p as select 1 : cannot execute PREPARE within security-restricted operation
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: deallocate all : cannot execute DEALLOCATE within security-restricted operation
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: listen l : cannot execute LISTEN within security-restricted operation
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: unlisten l : cannot execute UNLISTEN within security-restricted operation
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: notify n : ok
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: discard plans : cannot execute DISCARD within security-restricted operation
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: discard all : cannot execute DISCARD within security-restricted operation
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: close all : cannot execute CLOSE within security-restricted operation
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: set role a369_r : cannot set parameter "role" within security-restricted operation
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: set session authorization a369_r : cannot set parameter "session_authorization" within security-restricted operation
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: reset role : cannot set parameter "role" within security-restricted operation
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: set local search_path = s : ok
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: declare c cursor with hold for select 1 : cannot create a cursor WITH HOLD within security-restricted operation
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: create temp table tt5(a int) on commit drop : cannot create temporary table within security-restricted operation
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: grant a369_r to a369_r : role "a369_r" is a member of role "a369_r"
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: create table s.n(a int) : ok
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: drop table s.n : ok
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: truncate s.log : ok
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: lock s.log : ok
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: comment on table s.log is 'x' : ok
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: select pg_notify('a','b') : ok
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: select pg_advisory_lock(1) : ok
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: select set_config('role','a369_r',false) : cannot set parameter "role" within security-restricted operation
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: explain select 1 : ok
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: alter table s.log rename to log : relation "log" already exists
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+NOTICE 00000: select 1 : ok
+CONTEXT: PL/pgSQL function s.f(integer) line 3 at RAISE
+CONTEXT: PL/pgSQL function s.wrap(integer) line 1 at RETURN
+-- SELECT 1
+
+> create table public.a369_here(a int)
+-- CREATE TABLE
+
+> insert into public.a369_here values (1)
+-- INSERT 0 1
+
+> grant all on public.a369_here to a369_r
+-- GRANT
+
+> create function public.a369_help() returns int language sql as 'select 1'
+-- CREATE FUNCTION
+
+> create function s.pl() returns int language plpgsql as 'begin return (select count(*) from a369_here); end'
+-- CREATE FUNCTION
+
+> create function s.pls() returns int language plpgsql as 'begin insert into a369_here values (2); return 1; end'
+-- CREATE FUNCTION
+
+> create function s.sq() returns bigint language sql as 'select count(*) from a369_here'
+-- CREATE FUNCTION
+
+> create function s.call() returns int language plpgsql as 'begin return a369_help(); end'
+-- CREATE FUNCTION
+
+> select s.pl(), s.sq(), s.call()
+pl:int4 | sq:int8 | call:int4
+1 | 1 | 1
+-- SELECT 1
+
+> create function s.one(q text) returns text language plpgsql as $$ declare r text; begin execute q into r; return coalesce(r, 'null'); exception when others then return sqlerrm; end $$
+-- CREATE FUNCTION
+
+> create function s.look() returns int language plpgsql as $$ declare q text; begin
+>  foreach q in array array['select s.pl()','select s.pls()','select s.sq()','select s.call()','select current_setting(''search_path'')','select set_config(''work_mem'', ''65kB'', false)','select set_config(''search_path'', ''s'', false)','select set_config(''a369.b'', ''left'', false)','select set_config(''row_security'', ''off'', false)','select set_config(''client_encoding'', ''LATIN1'', false)','select set_config(''default_transaction_read_only'', ''on'', false)','select nextval(''s.q'') > 0','select pg_advisory_lock(369)'] loop
+>    raise notice '% : %', q, s.one(q); end loop; return 1; end $$
+-- CREATE FUNCTION
+
+> create materialized view s.ml as select s.look() with no data
+-- CREATE MATERIALIZED VIEW
+
+> alter materialized view s.ml owner to a369_r
+-- ALTER MATERIALIZED VIEW
+
+> refresh materialized view s.ml
+NOTICE 00000: select s.pl() : relation "a369_here" does not exist
+CONTEXT: PL/pgSQL function s.look() line 3 at RAISE
+NOTICE 00000: select s.pls() : relation "a369_here" does not exist
+CONTEXT: PL/pgSQL function s.look() line 3 at RAISE
+NOTICE 00000: select s.sq() : relation "a369_here" does not exist
+CONTEXT: PL/pgSQL function s.look() line 3 at RAISE
+NOTICE 00000: select s.call() : function a369_help() does not exist
+CONTEXT: PL/pgSQL function s.look() line 3 at RAISE
+NOTICE 00000: select current_setting('search_path') : pg_catalog, pg_temp
+CONTEXT: PL/pgSQL function s.look() line 3 at RAISE
+NOTICE 00000: select set_config('work_mem', '65kB', false) : 65kB
+CONTEXT: PL/pgSQL function s.look() line 3 at RAISE
+NOTICE 00000: select set_config('search_path', 's', false) : s
+CONTEXT: PL/pgSQL function s.look() line 3 at RAISE
+NOTICE 00000: select set_config('a369.b', 'left', false) : left
+CONTEXT: PL/pgSQL function s.look() line 3 at RAISE
+NOTICE 00000: select set_config('row_security', 'off', false) : off
+CONTEXT: PL/pgSQL function s.look() line 3 at RAISE
+NOTICE 00000: select set_config('client_encoding', 'LATIN1', false) : LATIN1
+CONTEXT: PL/pgSQL function s.look() line 3 at RAISE
+NOTICE 00000: select set_config('default_transaction_read_only', 'on', false) : on
+CONTEXT: PL/pgSQL function s.look() line 3 at RAISE
+NOTICE 00000: select nextval('s.q') > 0 : true
+CONTEXT: PL/pgSQL function s.look() line 3 at RAISE
+NOTICE 00000: select pg_advisory_lock(369) : 
+CONTEXT: PL/pgSQL function s.look() line 3 at RAISE
+-- REFRESH MATERIALIZED VIEW
+
+> select current_user, session_user, current_setting('search_path'), current_setting('work_mem'), current_setting('a369.b', true), current_setting('row_security'), current_setting('client_encoding'), current_setting('default_transaction_read_only')
+current_user:name | session_user:name | current_setting:text | current_setting:text | current_setting:text | current_setting:text | current_setting:text | current_setting:text
+postgres | postgres | "$user", public | 4MB |  | on | UTF8 | off
+-- SELECT 1
+
+> select count(*) from pg_locks where locktype = 'advisory' and objid = 369
+count:int8
+1
+-- SELECT 1
+
+> select pg_advisory_unlock(369), currval('s.q') > 0
+pg_advisory_unlock:bool | ?column?:bool
+t | t
+-- SELECT 1
+
+> select count(*) from pg_prepared_statements where name like 'a369%'
+count:int8
+0
+-- SELECT 1
+
+> select count(*) from pg_listening_channels()
+count:int8
+0
+-- SELECT 1
+
+> drop table public.a369_here
+-- DROP TABLE
+
+> drop function public.a369_help()
+-- DROP FUNCTION
+
+> drop function pg_temp.f()
+-- DROP FUNCTION
+
+> drop type pg_temp.e
+-- DROP TYPE
+
+> drop schema s cascade
+NOTICE 00000: drop cascades to 15 other objects
+DETAIL: drop cascades to table s.log
+DETAIL: drop cascades to sequence s.q
+DETAIL: drop cascades to function s.t(text)
+DETAIL: drop cascades to function s.f(integer)
+DETAIL: drop cascades to function s.wrap(integer)
+DETAIL: drop cascades to table s.a
+DETAIL: drop cascades to materialized view s.m
+DETAIL: drop cascades to materialized view s.tv
+DETAIL: drop cascades to function s.pl()
+DETAIL: drop cascades to function s.pls()
+DETAIL: drop cascades to function s.sq()
+DETAIL: drop cascades to function s.call()
+DETAIL: drop cascades to function s.one(text)
+DETAIL: drop cascades to function s.look()
+DETAIL: drop cascades to materialized view s.ml
+-- DROP SCHEMA
+
+> drop role a369_r
+-- DROP ROLE
+

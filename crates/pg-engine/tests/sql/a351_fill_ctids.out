@@ -1,0 +1,101 @@
+> CREATE TABLE a351f_ri (id int, v int) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> CREATE TABLE a351f_rp (id int PRIMARY KEY, v int) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a351f_ri SELECT g, g FROM generate_series(1, 3000) g
+-- INSERT 0 3000
+
+> INSERT INTO a351f_rp SELECT g, g FROM generate_series(1, 3000) g
+-- INSERT 0 3000
+
+> SELECT ctid, count(*) FROM a351f_ri GROUP BY ctid HAVING count(*) > 1
+ctid:27 | count:int8
+-- SELECT 0
+
+> SELECT ctid, count(*) FROM a351f_rp GROUP BY ctid HAVING count(*) > 1
+ctid:27 | count:int8
+-- SELECT 0
+
+> UPDATE a351f_ri SET v = v + 1 WHERE id IN (5, 6, 7)
+-- UPDATE 3
+
+> UPDATE a351f_rp SET v = v + 1 WHERE id IN (5, 6, 7)
+-- UPDATE 3
+
+> SELECT ctid, count(*) FROM a351f_ri GROUP BY ctid HAVING count(*) > 1
+ctid:27 | count:int8
+-- SELECT 0
+
+> SELECT ctid, count(*) FROM a351f_rp GROUP BY ctid HAVING count(*) > 1
+ctid:27 | count:int8
+-- SELECT 0
+
+> INSERT INTO a351f_ri SELECT g, g FROM generate_series(3001, 3010) g
+-- INSERT 0 10
+
+> INSERT INTO a351f_rp SELECT g, g FROM generate_series(3001, 3010) g
+-- INSERT 0 10
+
+> SELECT ctid, count(*) FROM a351f_ri GROUP BY ctid HAVING count(*) > 1
+ctid:27 | count:int8
+-- SELECT 0
+
+> SELECT ctid, count(*) FROM a351f_rp GROUP BY ctid HAVING count(*) > 1
+ctid:27 | count:int8
+-- SELECT 0
+
+> UPDATE a351f_ri SET v = v + 1 WHERE id IN (3001, 3002)
+-- UPDATE 2
+
+> UPDATE a351f_rp SET v = v + 1 WHERE id IN (3001, 3002)
+-- UPDATE 2
+
+> INSERT INTO a351f_ri SELECT g, g FROM generate_series(3011, 3015) g
+-- INSERT 0 5
+
+> INSERT INTO a351f_rp SELECT g, g FROM generate_series(3011, 3015) g
+-- INSERT 0 5
+
+> SELECT ctid, count(*) FROM a351f_ri GROUP BY ctid HAVING count(*) > 1
+ctid:27 | count:int8
+-- SELECT 0
+
+> SELECT ctid, count(*) FROM a351f_rp GROUP BY ctid HAVING count(*) > 1
+ctid:27 | count:int8
+-- SELECT 0
+
+> SELECT ctid, id FROM a351f_ri WHERE id IN (5, 3000, 3001, 3010, 3011, 3015) ORDER BY id
+ctid:27 | id:int4
+(13,63) | 5
+(13,62) | 3000
+(13,76) | 3001
+(13,75) | 3010
+(13,78) | 3011
+(13,82) | 3015
+-- SELECT 6
+
+> SELECT ctid, id FROM a351f_rp WHERE id IN (5, 3000, 3001, 3010, 3011, 3015) ORDER BY id
+ctid:27 | id:int4
+(13,63) | 5
+(13,62) | 3000
+(13,76) | 3001
+(13,75) | 3010
+(13,78) | 3011
+(13,82) | 3015
+-- SELECT 6
+
+> SELECT string_agg(id::text, ',') FROM (SELECT id FROM a351f_ri OFFSET 2996) s
+string_agg:text
+3000,5,6,7,3003,3004,3005,3006,3007,3008,3009,3010,3001,3002,3011,3012,3013,3014,3015
+-- SELECT 1
+
+> SELECT string_agg(id::text, ',') FROM (SELECT id FROM a351f_rp OFFSET 2996) s
+string_agg:text
+3000,5,6,7,3003,3004,3005,3006,3007,3008,3009,3010,3001,3002,3011,3012,3013,3014,3015
+-- SELECT 1
+
+> DROP TABLE a351f_ri, a351f_rp
+-- DROP TABLE
+

@@ -1,0 +1,62 @@
+> CREATE TABLE dst (id int, note text)
+-- CREATE TABLE
+
+> CREATE TABLE src (k int, label text, qty int)
+-- CREATE TABLE
+
+> INSERT INTO dst VALUES (1, 'one'), (2, 'two')
+-- INSERT 0 2
+
+> INSERT INTO src VALUES (1, 'matched', 5), (NULL, NULL, NULL)
+-- INSERT 0 2
+
+> MERGE INTO dst t USING src s ON t.id = s.k
+>   WHEN MATCHED THEN UPDATE SET note = s.label
+>   WHEN NOT MATCHED BY SOURCE THEN DELETE
+>   WHEN NOT MATCHED BY TARGET THEN INSERT VALUES (3, 'added')
+>   RETURNING merge_action(), s, label, old, new, *
+merge_action:text | s:user | label:text | old:user | new:user | k:int4 | label:text | qty:int4 | id:int4 | note:text
+DELETE | NULL | NULL | (2,two) | NULL | NULL | NULL | NULL | 2 | two
+INSERT | (,,) | NULL | NULL | (3,added) | NULL | NULL | NULL | 3 | added
+UPDATE | (1,matched,5) | matched | (1,one) | (1,matched) | 1 | matched | 5 | 1 | matched
+-- MERGE 3
+
+> MERGE INTO dst t USING (VALUES (1, 'changed')) s(k, v) ON t.id = s.k
+>   WHEN MATCHED THEN UPDATE SET note = s.v
+>   WHEN NOT MATCHED BY SOURCE THEN UPDATE SET note = 'absent'
+>   RETURNING t.id, s, s::text, s.*
+id:int4 | s:record | s:text | k:int4 | v:text
+1 | (1,changed) | (1,changed) | 1 | changed
+3 | NULL | NULL | NULL | NULL
+-- MERGE 2
+
+> ALTER TABLE src DROP COLUMN label
+-- ALTER TABLE
+
+> ALTER TABLE src ADD COLUMN replacement text
+-- ALTER TABLE
+
+> SELECT column_name, ordinal_position, dtd_identifier
+> FROM information_schema.columns
+> WHERE table_schema = 'public' AND table_name = 'src' ORDER BY ordinal_position
+column_name:name | ordinal_position:int4 | dtd_identifier:name
+k | 1 | 1
+qty | 3 | 3
+replacement | 4 | 4
+-- SELECT 3
+
+> ALTER TABLE src DROP COLUMN k
+-- ALTER TABLE
+
+> ALTER TABLE src ADD COLUMN k int
+-- ALTER TABLE
+
+> SELECT column_name, ordinal_position, dtd_identifier
+> FROM information_schema.columns
+> WHERE table_schema = 'public' AND table_name = 'src' ORDER BY ordinal_position
+column_name:name | ordinal_position:int4 | dtd_identifier:name
+qty | 3 | 3
+replacement | 4 | 4
+k | 5 | 5
+-- SELECT 3
+

@@ -1,0 +1,87 @@
+> create table t (id int, r int4range, v tsvector, p point)
+-- CREATE TABLE
+
+> insert into t select i, case when i % 3 > 0 then int4range(i, i + 3) end, case when i % 4 > 0 then to_tsvector('simple', 'w' || i) end,
+>   case when i % 5 > 0 then point(i, i) end from generate_series(1, 60) i
+-- INSERT 0 60
+
+> create index tr on t using gist (r)
+-- CREATE INDEX
+
+> create index tv on t using gist (v)
+-- CREATE INDEX
+
+> create index tp on t using gist (p)
+-- CREATE INDEX
+
+> analyze t
+-- ANALYZE
+
+> set enable_seqscan = off
+-- SET
+
+> set enable_bitmapscan = off
+-- SET
+
+> explain (costs off) select id from t where r is null
+QUERY PLAN:text
+Index Scan using tr on t
+  Index Cond: (r IS NULL)
+-- EXPLAIN
+
+> select count(*), sum(id) from t where r is null
+count:int8 | sum:int8
+20 | 630
+-- SELECT 1
+
+> select count(*), sum(id) from t where r is not null
+count:int8 | sum:int8
+40 | 1200
+-- SELECT 1
+
+> select count(*), sum(id) from t where r is null and id < 10
+count:int8 | sum:int8
+3 | 18
+-- SELECT 1
+
+> select count(*), sum(id) from t where v is null
+count:int8 | sum:int8
+15 | 480
+-- SELECT 1
+
+> select count(*), sum(id) from t where v is not null
+count:int8 | sum:int8
+45 | 1350
+-- SELECT 1
+
+> select count(*), sum(id) from t where p is null
+count:int8 | sum:int8
+12 | 390
+-- SELECT 1
+
+> select count(*), sum(id) from t where p is not null
+count:int8 | sum:int8
+48 | 1440
+-- SELECT 1
+
+> select count(*), sum(id) from t where r is not null and r && '[1,9)'
+count:int8 | sum:int8
+6 | 27
+-- SELECT 1
+
+> set enable_bitmapscan = on
+-- SET
+
+> set enable_indexscan = off
+-- SET
+
+> select count(*), sum(id) from t where r is null
+count:int8 | sum:int8
+20 | 630
+-- SELECT 1
+
+> select count(*), sum(id) from t where r is not null
+count:int8 | sum:int8
+40 | 1200
+-- SELECT 1
+

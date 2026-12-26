@@ -1,0 +1,235 @@
+> CREATE COLLATION a351d_ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)
+-- CREATE COLLATION
+
+> CREATE TABLE a351d_t (id int, c text COLLATE a351d_ci, d text)
+-- CREATE TABLE
+
+> INSERT INTO a351d_t SELECT g, CASE g % 4 WHEN 0 THEN 'abc' WHEN 1 THEN 'ABC' WHEN 2 THEN 'Abc' ELSE 'xyz' END,
+>   CASE g % 3 WHEN 0 THEN 'q' ELSE 'Q' END FROM generate_series(1, 2000) g
+-- INSERT 0 2000
+
+> CREATE INDEX a351d_t_c ON a351d_t (c)
+-- CREATE INDEX
+
+> VACUUM ANALYZE a351d_t
+-- VACUUM
+
+> EXPLAIN (COSTS OFF) SELECT DISTINCT c FROM a351d_t
+QUERY PLAN:text
+HashAggregate
+  Group Key: c
+  ->  Seq Scan on a351d_t
+-- EXPLAIN
+
+> SELECT count(*) FROM (SELECT DISTINCT c FROM a351d_t) s
+count:int8
+2
+-- SELECT 1
+
+> SELECT lower(c) FROM (SELECT DISTINCT c FROM a351d_t) s ORDER BY 1
+lower:text
+abc
+xyz
+-- SELECT 2
+
+> SELECT count(*) FROM (SELECT DISTINCT c, d FROM a351d_t) s
+count:int8
+4
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT DISTINCT c COLLATE "C" FROM a351d_t) s
+count:int8
+4
+-- SELECT 1
+
+> SET enable_hashagg = off
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT DISTINCT c FROM a351d_t
+QUERY PLAN:text
+Unique
+  ->  Index Only Scan using a351d_t_c on a351d_t
+-- EXPLAIN
+
+> SELECT c FROM (SELECT DISTINCT c FROM a351d_t) s
+c:text
+ABC
+xyz
+-- SELECT 2
+
+> EXPLAIN (COSTS OFF) SELECT c FROM a351d_t GROUP BY c
+QUERY PLAN:text
+Group
+  Group Key: c
+  ->  Index Only Scan using a351d_t_c on a351d_t
+-- EXPLAIN
+
+> SELECT c, count(*) FROM a351d_t GROUP BY c
+c:text | count:int8
+ABC | 1500
+xyz | 500
+-- SELECT 2
+
+> EXPLAIN (COSTS OFF) SELECT DISTINCT c, d FROM a351d_t
+QUERY PLAN:text
+Unique
+  ->  Sort
+        Sort Key: c COLLATE a351d_ci, d
+        ->  Seq Scan on a351d_t
+-- EXPLAIN
+
+> SELECT lower(c), d, count(*) FROM (SELECT DISTINCT c, d COLLATE a351d_ci AS d FROM a351d_t) s GROUP BY 1, 2 ORDER BY 1, 2
+lower:text | d:text | count:int8
+abc | Q | 1
+xyz | q | 1
+-- SELECT 2
+
+> EXPLAIN (COSTS OFF) SELECT DISTINCT c FROM a351d_t WHERE c > 'a'
+QUERY PLAN:text
+Unique
+  ->  Index Only Scan using a351d_t_c on a351d_t
+        Index Cond: (c > 'a'::text)
+-- EXPLAIN
+
+> SELECT c FROM (SELECT DISTINCT c FROM a351d_t WHERE c > 'a') s
+c:text
+ABC
+xyz
+-- SELECT 2
+
+> EXPLAIN (COSTS OFF) SELECT DISTINCT ON (c) c, id FROM a351d_t ORDER BY c, id
+QUERY PLAN:text
+Unique
+  ->  Sort
+        Sort Key: c COLLATE a351d_ci, id
+        ->  Seq Scan on a351d_t
+-- EXPLAIN
+
+> SELECT DISTINCT ON (c) c, id FROM a351d_t ORDER BY c, id
+c:text | id:int4
+ABC | 1
+xyz | 3
+-- SELECT 2
+
+> SET enable_indexscan = off
+-- SET
+
+> SET enable_indexonlyscan = off
+-- SET
+
+> SET enable_bitmapscan = off
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT DISTINCT c FROM a351d_t
+QUERY PLAN:text
+Unique
+  ->  Sort
+        Sort Key: c COLLATE a351d_ci
+        ->  Seq Scan on a351d_t
+-- EXPLAIN
+
+> SELECT c FROM (SELECT DISTINCT c FROM a351d_t) s
+c:text
+ABC
+xyz
+-- SELECT 2
+
+> EXPLAIN (COSTS OFF) SELECT DISTINCT c FROM a351d_t ORDER BY c
+QUERY PLAN:text
+Unique
+  ->  Sort
+        Sort Key: c COLLATE a351d_ci
+        ->  Seq Scan on a351d_t
+-- EXPLAIN
+
+> SELECT DISTINCT c FROM a351d_t ORDER BY c
+c:text
+ABC
+xyz
+-- SELECT 2
+
+> SELECT DISTINCT c, d FROM a351d_t ORDER BY c, d
+c:text | d:text
+Abc | Q
+ABC | q
+xyz | Q
+xyz | q
+-- SELECT 4
+
+> SELECT DISTINCT c FROM a351d_t WHERE id <= 12 ORDER BY c
+c:text
+ABC
+xyz
+-- SELECT 2
+
+> CREATE TABLE a351d_m (id int, c text COLLATE a351d_ci)
+-- CREATE TABLE
+
+> INSERT INTO a351d_m SELECT g, CASE WHEN g % 2 = 0 THEN (ARRAY['ab', 'AB', 'Ab'])[1 + (g / 2) % 3] ELSE (ARRAY['cd', 'CD', 'Cd'])[1 + (g / 2) % 3] END FROM generate_series(1, 60) g
+-- INSERT 0 60
+
+> CREATE TABLE a351d_w (id int, c text COLLATE a351d_ci)
+-- CREATE TABLE
+
+> INSERT INTO a351d_w SELECT g, (ARRAY['zz', 'ab', 'ZZ', 'AB', 'mm', 'Ab', 'MM', 'aB'])[1 + (g * 3) % 8] FROM generate_series(1, 400) g
+-- INSERT 0 400
+
+> EXPLAIN (COSTS OFF) SELECT DISTINCT c FROM a351d_m
+QUERY PLAN:text
+Unique
+  ->  Sort
+        Sort Key: c COLLATE a351d_ci
+        ->  Seq Scan on a351d_m
+-- EXPLAIN
+
+> SELECT c FROM (SELECT DISTINCT c FROM a351d_m) s
+c:text
+Ab
+cd
+-- SELECT 2
+
+> SELECT DISTINCT c FROM a351d_w ORDER BY c
+c:text
+aB
+MM
+zz
+-- SELECT 3
+
+> SELECT c, count(*) FROM a351d_w GROUP BY c ORDER BY c
+c:text | count:int8
+aB | 200
+MM | 100
+zz | 100
+-- SELECT 3
+
+> RESET enable_indexscan
+-- RESET
+
+> RESET enable_indexonlyscan
+-- RESET
+
+> RESET enable_bitmapscan
+-- RESET
+
+> DROP INDEX a351d_t_c
+-- DROP INDEX
+
+> CREATE INDEX a351d_t_cc ON a351d_t (c COLLATE "C")
+-- CREATE INDEX
+
+> EXPLAIN (COSTS OFF) SELECT DISTINCT c FROM a351d_t
+QUERY PLAN:text
+Unique
+  ->  Sort
+        Sort Key: c COLLATE a351d_ci
+        ->  Seq Scan on a351d_t
+-- EXPLAIN
+
+> SELECT count(*) FROM (SELECT DISTINCT c FROM a351d_t) s
+count:int8
+2
+-- SELECT 1
+
+> RESET enable_hashagg
+-- RESET
+

@@ -1,0 +1,8 @@
+# Functions of 18.6 the area `types` leaves out while the engine answers otherwise: a find that is known hides others.
+# Take a name out when it is fixed (F..: tools/farm's found.md).
+overlaps           F25, with intervals
+json_strip_nulls   F29, repeated keys
+interval_smaller   F34
+interval_larger    F34
+right              F26, the smallest int
+left               F26

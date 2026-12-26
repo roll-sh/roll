@@ -1,0 +1,611 @@
+# A user without rights (rvp) is refused as in 18.6: before waiting for a lock, or after one it may wait for; the
+# owner (rvo) who loses the relation while waiting is refused too.
+S: CREATE SCHEMA s1; CREATE SCHEMA s2; GRANT ALL ON SCHEMA public, s1, s2 TO rvo, rvp
+S: CREATE TABLE pk(x int PRIMARY KEY); GRANT REFERENCES ON pk TO rvo, rvp
+S: CREATE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'
+S: CREATE TABLE t(id int PRIMARY KEY, a int, b text, d int, CONSTRAINT ck CHECK (a > 0)); INSERT INTO t VALUES (1,1,'t',1); CREATE INDEX i ON t(a); CREATE TRIGGER tg BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION tf(); CREATE RULE ru AS ON DELETE TO t DO ALSO NOTHING; CREATE POLICY po ON t USING (true)
+S: CREATE TABLE u(d int, id int PRIMARY KEY, b text, a int, CONSTRAINT ck CHECK (a > 0)); INSERT INTO u VALUES (2,2,'u',2),(3,3,'u',3); CREATE INDEX j ON u(a); CREATE TRIGGER tg BEFORE INSERT ON u FOR EACH ROW EXECUTE FUNCTION tf(); CREATE RULE ru AS ON DELETE TO u DO ALSO NOTHING; CREATE POLICY po ON u USING (true)
+S: CREATE TABLE k(x int); CREATE TABLE ch(id int, a int, b text, d int); CREATE SEQUENCE q; ALTER SEQUENCE q OWNER TO rvo
+S: ALTER TABLE t OWNER TO rvo; ALTER TABLE u OWNER TO rvo; ALTER TABLE k OWNER TO rvo; ALTER TABLE ch OWNER TO rvo; SELECT 1
+S: CREATE VIEW v AS SELECT 1 AS a; ALTER VIEW v OWNER TO rvo; CREATE MATERIALIZED VIEW mv AS SELECT 1 AS a; ALTER MATERIALIZED VIEW mv OWNER TO rvo
+F: SELECT relname, relowner::regrole, relnamespace::regnamespace FROM pg_class WHERE relname IN ('t','tt','q','q2','v','v2','mv','i','ii') ORDER BY 1
+== no rights | ALTER TABLE t RENAME TO tt
+s1: BEGIN
+s1: SELECT count(a) FROM t WHERE a = 5
+s2@rvp: SET lock_timeout='100ms'
+s2@rvp: +ALTER TABLE t RENAME TO tt
+LK
+s1: COMMIT
+== no rights | ALTER TABLE t RENAME a TO aa
+s1: BEGIN
+s1: SELECT count(a) FROM t WHERE a = 5
+s2@rvp: SET lock_timeout='100ms'
+s2@rvp: +ALTER TABLE t RENAME a TO aa
+LK
+s1: COMMIT
+== no rights | ALTER TABLE t RENAME CONSTRAINT ck TO ck2
+s1: BEGIN
+s1: SELECT count(a) FROM t WHERE a = 5
+s2@rvp: SET lock_timeout='100ms'
+s2@rvp: +ALTER TABLE t RENAME CONSTRAINT ck TO ck2
+LK
+s1: COMMIT
+== no rights | ALTER TABLE t SET SCHEMA s1
+s1: BEGIN
+s1: SELECT count(a) FROM t WHERE a = 5
+s2@rvp: SET lock_timeout='100ms'
+s2@rvp: +ALTER TABLE t SET SCHEMA s1
+LK
+s1: COMMIT
+== no rights | ALTER TABLE t ADD c int
+s1: BEGIN
+s1: SELECT count(a) FROM t WHERE a = 5
+s2@rvp: SET lock_timeout='100ms'
+s2@rvp: +ALTER TABLE t ADD c int
+LK
+s1: COMMIT
+== no rights | ALTER TABLE t OWNER TO rvo
+s1: BEGIN
+s1: SELECT count(a) FROM t WHERE a = 5
+s2@rvp: SET lock_timeout='100ms'
+s2@rvp: +ALTER TABLE t OWNER TO rvo
+LK
+s1: COMMIT
+== no rights | DROP TABLE t
+s1: BEGIN
+s1: SELECT count(a) FROM t WHERE a = 5
+s2@rvp: SET lock_timeout='100ms'
+s2@rvp: +DROP TABLE t
+LK
+s1: COMMIT
+== no rights | TRUNCATE t
+s1: BEGIN
+s1: SELECT count(a) FROM t WHERE a = 5
+s2@rvp: SET lock_timeout='100ms'
+s2@rvp: +TRUNCATE t
+LK
+s1: COMMIT
+== no rights | CREATE INDEX ON t(d)
+s1: BEGIN
+s1: SELECT count(a) FROM t WHERE a = 5
+s2@rvp: SET lock_timeout='100ms'
+s2@rvp: +CREATE INDEX ON t(d)
+LK
+s1: COMMIT
+== no rights | DROP INDEX i
+s1: BEGIN
+s1: SELECT count(a) FROM t WHERE a = 5
+s2@rvp: SET lock_timeout='100ms'
+s2@rvp: +DROP INDEX i
+LK
+s1: COMMIT
+== no rights | ALTER INDEX i RENAME TO ii
+s1: BEGIN
+s1: SELECT count(a) FROM t WHERE a = 5
+s2@rvp: SET lock_timeout='100ms'
+s2@rvp: +ALTER INDEX i RENAME TO ii
+LK
+s1: COMMIT
+== no rights | ALTER INDEX i SET (fillfactor=50)
+s1: BEGIN
+s1: SELECT count(a) FROM t WHERE a = 5
+s2@rvp: SET lock_timeout='100ms'
+s2@rvp: +ALTER INDEX i SET (fillfactor=50)
+LK
+s1: COMMIT
+== no rights | REINDEX TABLE t
+s1: BEGIN
+s1: SELECT count(a) FROM t WHERE a = 5
+s2@rvp: SET lock_timeout='100ms'
+s2@rvp: +REINDEX TABLE t
+LK
+s1: COMMIT
+== no rights | REINDEX INDEX i
+s1: BEGIN
+s1: SELECT count(a) FROM t WHERE a = 5
+s2@rvp: SET lock_timeout='100ms'
+s2@rvp: +REINDEX INDEX i
+LK
+s1: COMMIT
+== no rights | CLUSTER t USING i
+s1: BEGIN
+s1: SELECT count(a) FROM t WHERE a = 5
+s2@rvp: SET lock_timeout='100ms'
+s2@rvp: +CLUSTER t USING i
+LK
+s1: COMMIT
+== no rights | CREATE POLICY p2 ON t
+s1: BEGIN
+s1: SELECT count(a) FROM t WHERE a = 5
+s2@rvp: SET lock_timeout='100ms'
+s2@rvp: +CREATE POLICY p2 ON t
+LK
+s1: COMMIT
+== no rights | ALTER POLICY po ON t USING (false)
+s1: BEGIN
+s1: SELECT count(a) FROM t WHERE a = 5
+s2@rvp: SET lock_timeout='100ms'
+s2@rvp: +ALTER POLICY po ON t USING (false)
+LK
+s1: COMMIT
+== no rights | ALTER POLICY po ON t RENAME TO pz
+s1: BEGIN
+s1: SELECT count(a) FROM t WHERE a = 5
+s2@rvp: SET lock_timeout='100ms'
+s2@rvp: +ALTER POLICY po ON t RENAME TO pz
+LK
+s1: COMMIT
+== no rights | DROP POLICY po ON t
+s1: BEGIN
+s1: SELECT count(a) FROM t WHERE a = 5
+s2@rvp: SET lock_timeout='100ms'
+s2@rvp: +DROP POLICY po ON t
+LK
+s1: COMMIT
+== no rights | CREATE RULE r2 AS ON DELETE TO t DO ALSO NOTHING
+s1: BEGIN
+s1: SELECT count(a) FROM t WHERE a = 5
+s2@rvp: SET lock_timeout='100ms'
+s2@rvp: +CREATE RULE r2 AS ON DELETE TO t DO ALSO NOTHING
+LK
+s1: COMMIT
+== no rights | ALTER RULE ru ON t RENAME TO rz
+s1: BEGIN
+s1: SELECT count(a) FROM t WHERE a = 5
+s2@rvp: SET lock_timeout='100ms'
+s2@rvp: +ALTER RULE ru ON t RENAME TO rz
+LK
+s1: COMMIT
+== no rights | DROP RULE ru ON t
+s1: BEGIN
+s1: SELECT count(a) FROM t WHERE a = 5
+s2@rvp: SET lock_timeout='100ms'
+s2@rvp: +DROP RULE ru ON t
+LK
+s1: COMMIT
+== no rights | ALTER TRIGGER tg ON t RENAME TO tz
+s1: BEGIN
+s1: SELECT count(a) FROM t WHERE a = 5
+s2@rvp: SET lock_timeout='100ms'
+s2@rvp: +ALTER TRIGGER tg ON t RENAME TO tz
+LK
+s1: COMMIT
+== no rights | DROP TRIGGER tg ON t
+s1: BEGIN
+s1: SELECT count(a) FROM t WHERE a = 5
+s2@rvp: SET lock_timeout='100ms'
+s2@rvp: +DROP TRIGGER tg ON t
+LK
+s1: COMMIT
+== no rights | CREATE TRIGGER g2 AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION tf()
+s1: BEGIN
+s1: SELECT count(a) FROM t WHERE a = 5
+s2@rvp: SET lock_timeout='100ms'
+s2@rvp: +CREATE TRIGGER g2 AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION tf()
+LK
+s1: COMMIT
+== no rights | CREATE STATISTICS st ON a, b FROM t
+s1: BEGIN
+s1: SELECT count(a) FROM t WHERE a = 5
+s2@rvp: SET lock_timeout='100ms'
+s2@rvp: +CREATE STATISTICS st ON a, b FROM t
+LK
+s1: COMMIT
+== no rights | COMMENT ON TABLE t IS 'c'
+s1: BEGIN
+s1: SELECT count(a) FROM t WHERE a = 5
+s2@rvp: SET lock_timeout='100ms'
+s2@rvp: +COMMENT ON TABLE t IS 'c'
+LK
+s1: COMMIT
+== no rights | COMMENT ON COLUMN t.a IS 'c'
+s1: BEGIN
+s1: SELECT count(a) FROM t WHERE a = 5
+s2@rvp: SET lock_timeout='100ms'
+s2@rvp: +COMMENT ON COLUMN t.a IS 'c'
+LK
+s1: COMMIT
+== no rights | COMMENT ON POLICY po ON t IS 'c'
+s1: BEGIN
+s1: SELECT count(a) FROM t WHERE a = 5
+s2@rvp: SET lock_timeout='100ms'
+s2@rvp: +COMMENT ON POLICY po ON t IS 'c'
+LK
+s1: COMMIT
+== no rights | COMMENT ON CONSTRAINT ck ON t IS 'c'
+s1: BEGIN
+s1: SELECT count(a) FROM t WHERE a = 5
+s2@rvp: SET lock_timeout='100ms'
+s2@rvp: +COMMENT ON CONSTRAINT ck ON t IS 'c'
+LK
+s1: COMMIT
+== no rights | LOCK TABLE t
+s1: BEGIN
+s1: SELECT count(a) FROM t WHERE a = 5
+s2@rvp: SET lock_timeout='100ms'
+s2@rvp: +LOCK TABLE t
+LK
+s1: COMMIT
+== no rights | LOCK TABLE t IN ACCESS SHARE MODE
+s1: BEGIN
+s1: SELECT count(a) FROM t WHERE a = 5
+s2@rvp: SET lock_timeout='100ms'
+s2@rvp: +LOCK TABLE t IN ACCESS SHARE MODE
+LK
+s1: COMMIT
+== no rights | CREATE TABLE tc() INHERITS (t)
+s1: BEGIN
+s1: SELECT count(a) FROM t WHERE a = 5
+s2@rvp: SET lock_timeout='100ms'
+s2@rvp: +CREATE TABLE tc() INHERITS (t)
+LK
+s1: COMMIT
+== no rights | CREATE TABLE lk(LIKE t)
+s1: BEGIN
+s1: SELECT count(a) FROM t WHERE a = 5
+s2@rvp: SET lock_timeout='100ms'
+s2@rvp: +CREATE TABLE lk(LIKE t)
+LK
+s1: COMMIT
+== no rights | CREATE VIEW nv AS SELECT a FROM t
+s1: BEGIN
+s1: SELECT count(a) FROM t WHERE a = 5
+s2@rvp: SET lock_timeout='100ms'
+s2@rvp: +CREATE VIEW nv AS SELECT a FROM t
+LK
+s1: COMMIT
+== no rights | CREATE TABLE fk(x int REFERENCES t)
+s1: BEGIN
+s1: SELECT count(a) FROM t WHERE a = 5
+s2@rvp: SET lock_timeout='100ms'
+s2@rvp: +CREATE TABLE fk(x int REFERENCES t)
+LK
+s1: COMMIT
+== no rights | ALTER SEQUENCE q INCREMENT 2
+s1: BEGIN
+s1: SELECT nextval('q')
+s2@rvp: SET lock_timeout='100ms'
+s2@rvp: +ALTER SEQUENCE q INCREMENT 2
+LK
+s1: COMMIT
+== no rights | ALTER SEQUENCE q RENAME TO q2
+s1: BEGIN
+s1: SELECT nextval('q')
+s2@rvp: SET lock_timeout='100ms'
+s2@rvp: +ALTER SEQUENCE q RENAME TO q2
+LK
+s1: COMMIT
+== no rights | ALTER SEQUENCE q OWNER TO rvo
+s1: BEGIN
+s1: SELECT nextval('q')
+s2@rvp: SET lock_timeout='100ms'
+s2@rvp: +ALTER SEQUENCE q OWNER TO rvo
+LK
+s1: COMMIT
+== no rights | DROP SEQUENCE q
+s1: BEGIN
+s1: SELECT nextval('q')
+s2@rvp: SET lock_timeout='100ms'
+s2@rvp: +DROP SEQUENCE q
+LK
+s1: COMMIT
+== no rights | CREATE OR REPLACE VIEW v AS SELECT 2 AS a
+s1: BEGIN
+s1: SELECT count(a) FROM v WHERE a = 5
+s2@rvp: SET lock_timeout='100ms'
+s2@rvp: +CREATE OR REPLACE VIEW v AS SELECT 2 AS a
+LK
+s1: COMMIT
+== no rights | ALTER VIEW v RENAME TO v2
+s1: BEGIN
+s1: SELECT count(a) FROM v WHERE a = 5
+s2@rvp: SET lock_timeout='100ms'
+s2@rvp: +ALTER VIEW v RENAME TO v2
+LK
+s1: COMMIT
+== no rights | ALTER VIEW v SET (security_barrier=true)
+s1: BEGIN
+s1: SELECT count(a) FROM v WHERE a = 5
+s2@rvp: SET lock_timeout='100ms'
+s2@rvp: +ALTER VIEW v SET (security_barrier=true)
+LK
+s1: COMMIT
+== no rights | DROP VIEW v
+s1: BEGIN
+s1: SELECT count(a) FROM v WHERE a = 5
+s2@rvp: SET lock_timeout='100ms'
+s2@rvp: +DROP VIEW v
+LK
+s1: COMMIT
+== no rights | REFRESH MATERIALIZED VIEW mv
+s1: BEGIN
+s1: SELECT count(a) FROM mv WHERE a = 5
+s2@rvp: SET lock_timeout='100ms'
+s2@rvp: +REFRESH MATERIALIZED VIEW mv
+LK
+s1: COMMIT
+== no rights | DROP MATERIALIZED VIEW mv
+s1: BEGIN
+s1: SELECT count(a) FROM mv WHERE a = 5
+s2@rvp: SET lock_timeout='100ms'
+s2@rvp: +DROP MATERIALIZED VIEW mv
+LK
+s1: COMMIT
+== no rights | ALTER MATERIALIZED VIEW mv SET (fillfactor=50)
+s1: BEGIN
+s1: SELECT count(a) FROM mv WHERE a = 5
+s2@rvp: SET lock_timeout='100ms'
+s2@rvp: +ALTER MATERIALIZED VIEW mv SET (fillfactor=50)
+LK
+s1: COMMIT
+== owner lost | ALTER TABLE t RENAME TO tt
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: ALTER TABLE t RENAME TO tt
+s1: COMMIT
+== owner lost | ALTER TABLE t RENAME a TO aa
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: ALTER TABLE t RENAME a TO aa
+s1: COMMIT
+== owner lost | ALTER TABLE t RENAME CONSTRAINT ck TO ck2
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: ALTER TABLE t RENAME CONSTRAINT ck TO ck2
+s1: COMMIT
+== owner lost | ALTER TABLE t SET SCHEMA s1
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: ALTER TABLE t SET SCHEMA s1
+s1: COMMIT
+== owner lost | ALTER TABLE t ADD c int
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: ALTER TABLE t ADD c int
+s1: COMMIT
+== owner lost | ALTER TABLE t OWNER TO rvo
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: ALTER TABLE t OWNER TO rvo
+s1: COMMIT
+== owner lost | DROP TABLE t
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: DROP TABLE t
+s1: COMMIT
+== owner lost | TRUNCATE t
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: TRUNCATE t
+s1: COMMIT
+== owner lost | CREATE INDEX ON t(d)
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: CREATE INDEX ON t(d)
+s1: COMMIT
+== owner lost | DROP INDEX i
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: DROP INDEX i
+s1: COMMIT
+== owner lost | ALTER INDEX i RENAME TO ii
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: ALTER INDEX i RENAME TO ii
+s1: COMMIT
+== owner lost | ALTER INDEX i SET (fillfactor=50)
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: ALTER INDEX i SET (fillfactor=50)
+s1: COMMIT
+== owner lost | REINDEX TABLE t
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: REINDEX TABLE t
+s1: COMMIT
+== owner lost | REINDEX INDEX i
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: REINDEX INDEX i
+s1: COMMIT
+== owner lost | CLUSTER t USING i
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: CLUSTER t USING i
+s1: COMMIT
+== owner lost | CREATE POLICY p2 ON t
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: CREATE POLICY p2 ON t
+s1: COMMIT
+== owner lost | ALTER POLICY po ON t USING (false)
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: ALTER POLICY po ON t USING (false)
+s1: COMMIT
+== owner lost | ALTER POLICY po ON t RENAME TO pz
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: ALTER POLICY po ON t RENAME TO pz
+s1: COMMIT
+== owner lost | DROP POLICY po ON t
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: DROP POLICY po ON t
+s1: COMMIT
+== owner lost | CREATE RULE r2 AS ON DELETE TO t DO ALSO NOTHING
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: CREATE RULE r2 AS ON DELETE TO t DO ALSO NOTHING
+s1: COMMIT
+== owner lost | ALTER RULE ru ON t RENAME TO rz
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: ALTER RULE ru ON t RENAME TO rz
+s1: COMMIT
+== owner lost | DROP RULE ru ON t
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: DROP RULE ru ON t
+s1: COMMIT
+== owner lost | ALTER TRIGGER tg ON t RENAME TO tz
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: ALTER TRIGGER tg ON t RENAME TO tz
+s1: COMMIT
+== owner lost | DROP TRIGGER tg ON t
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: DROP TRIGGER tg ON t
+s1: COMMIT
+== owner lost | CREATE TRIGGER g2 AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION tf()
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: CREATE TRIGGER g2 AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION tf()
+s1: COMMIT
+== owner lost | CREATE STATISTICS st ON a, b FROM t
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: CREATE STATISTICS st ON a, b FROM t
+s1: COMMIT
+== owner lost | COMMENT ON TABLE t IS 'c'
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: COMMENT ON TABLE t IS 'c'
+s1: COMMIT
+== owner lost | COMMENT ON COLUMN t.a IS 'c'
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: COMMENT ON COLUMN t.a IS 'c'
+s1: COMMIT
+== owner lost | COMMENT ON POLICY po ON t IS 'c'
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: COMMENT ON POLICY po ON t IS 'c'
+s1: COMMIT
+== owner lost | COMMENT ON CONSTRAINT ck ON t IS 'c'
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: COMMENT ON CONSTRAINT ck ON t IS 'c'
+s1: COMMIT
+== owner lost | LOCK TABLE t
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: LOCK TABLE t
+s1: COMMIT
+== owner lost | LOCK TABLE t IN ACCESS SHARE MODE
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: LOCK TABLE t IN ACCESS SHARE MODE
+s1: COMMIT
+== owner lost | CREATE TABLE tc() INHERITS (t)
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: CREATE TABLE tc() INHERITS (t)
+s1: COMMIT
+== owner lost | CREATE TABLE lk(LIKE t)
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: CREATE TABLE lk(LIKE t)
+s1: COMMIT
+== owner lost | CREATE VIEW nv AS SELECT a FROM t
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: CREATE VIEW nv AS SELECT a FROM t
+s1: COMMIT
+== owner lost | CREATE TABLE fk(x int REFERENCES t)
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: CREATE TABLE fk(x int REFERENCES t)
+s1: COMMIT
+== owner lost | ALTER SEQUENCE q INCREMENT 2
+s1: BEGIN
+s1: ALTER SEQUENCE q OWNER TO rvp
+s2@rvo: ALTER SEQUENCE q INCREMENT 2
+s1: COMMIT
+== owner lost | ALTER SEQUENCE q RENAME TO q2
+s1: BEGIN
+s1: ALTER SEQUENCE q OWNER TO rvp
+s2@rvo: ALTER SEQUENCE q RENAME TO q2
+s1: COMMIT
+== owner lost | ALTER SEQUENCE q OWNER TO rvo
+s1: BEGIN
+s1: ALTER SEQUENCE q OWNER TO rvp
+s2@rvo: ALTER SEQUENCE q OWNER TO rvo
+s1: COMMIT
+== owner lost | DROP SEQUENCE q
+s1: BEGIN
+s1: ALTER SEQUENCE q OWNER TO rvp
+s2@rvo: DROP SEQUENCE q
+s1: COMMIT
+== owner lost | CREATE OR REPLACE VIEW v AS SELECT 2 AS a
+s1: BEGIN
+s1: ALTER VIEW v OWNER TO rvp
+s2@rvo: CREATE OR REPLACE VIEW v AS SELECT 2 AS a
+s1: COMMIT
+== owner lost | ALTER VIEW v RENAME TO v2
+s1: BEGIN
+s1: ALTER VIEW v OWNER TO rvp
+s2@rvo: ALTER VIEW v RENAME TO v2
+s1: COMMIT
+== owner lost | ALTER VIEW v SET (security_barrier=true)
+s1: BEGIN
+s1: ALTER VIEW v OWNER TO rvp
+s2@rvo: ALTER VIEW v SET (security_barrier=true)
+s1: COMMIT
+== owner lost | DROP VIEW v
+s1: BEGIN
+s1: ALTER VIEW v OWNER TO rvp
+s2@rvo: DROP VIEW v
+s1: COMMIT
+== owner lost | REFRESH MATERIALIZED VIEW mv
+s1: BEGIN
+s1: ALTER MATERIALIZED VIEW mv OWNER TO rvp
+s2@rvo: REFRESH MATERIALIZED VIEW mv
+s1: COMMIT
+== owner lost | DROP MATERIALIZED VIEW mv
+s1: BEGIN
+s1: ALTER MATERIALIZED VIEW mv OWNER TO rvp
+s2@rvo: DROP MATERIALIZED VIEW mv
+s1: COMMIT
+== owner lost | ALTER MATERIALIZED VIEW mv SET (fillfactor=50)
+s1: BEGIN
+s1: ALTER MATERIALIZED VIEW mv OWNER TO rvp
+s2@rvo: ALTER MATERIALIZED VIEW mv SET (fillfactor=50)
+s1: COMMIT
+== right revoked | TRUNCATE t
+s1: GRANT ALL ON t, mv TO rvp
+s1: BEGIN
+s1: LOCK TABLE t
+s1: REVOKE ALL ON t, mv FROM rvp
+s2@rvp: TRUNCATE t
+s1: COMMIT
+== right revoked | SELECT count(*) FROM t
+s1: GRANT ALL ON t, mv TO rvp
+s1: BEGIN
+s1: LOCK TABLE t
+s1: REVOKE ALL ON t, mv FROM rvp
+s2@rvp: SELECT count(*) FROM t
+s1: COMMIT
+== right revoked | LOCK TABLE t
+s1: GRANT ALL ON t, mv TO rvp
+s1: BEGIN
+s1: LOCK TABLE t
+s1: REVOKE ALL ON t, mv FROM rvp
+s2@rvp: LOCK TABLE t
+s1: COMMIT
+== right revoked | REFRESH MATERIALIZED VIEW mv
+s1: GRANT ALL ON t, mv TO rvp
+s1: BEGIN
+s1: LOCK TABLE t
+s1: REFRESH MATERIALIZED VIEW mv
+s1: REVOKE ALL ON t, mv FROM rvp
+s2@rvp: REFRESH MATERIALIZED VIEW mv
+s1: COMMIT
+== right revoked | CREATE VIEW nv AS SELECT a FROM t
+s1: GRANT ALL ON t, mv TO rvp
+s1: BEGIN
+s1: LOCK TABLE t
+s1: REVOKE ALL ON t, mv FROM rvp
+s2@rvp: CREATE VIEW nv AS SELECT a FROM t
+s1: COMMIT

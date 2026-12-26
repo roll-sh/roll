@@ -1,0 +1,91 @@
+> CREATE TABLE a361gp_t (k int NOT NULL, v int, pad text) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a361gp_t SELECT g % 300, g, repeat('x', 60) FROM generate_series(1, 30000) g
+-- INSERT 0 30000
+
+> CREATE INDEX a361gp_k ON a361gp_t (k)
+-- CREATE INDEX
+
+> VACUUM (ANALYZE) a361gp_t
+-- VACUUM
+
+> SET parallel_setup_cost = 0
+-- SET
+
+> SET parallel_tuple_cost = 0
+-- SET
+
+> SET min_parallel_table_scan_size = 0
+-- SET
+
+> SET min_parallel_index_scan_size = 0
+-- SET
+
+> SET enable_seqscan = off
+-- SET
+
+> SET enable_bitmapscan = off
+-- SET
+
+> EXPLAIN SELECT k, count(*) FROM a361gp_t GROUP BY k
+QUERY PLAN:text
+Finalize HashAggregate  (cost=452.39..455.39 rows=300 width=12)
+  Group Key: k
+  ->  Gather  (cost=0.29..448.79 rows=720 width=12)
+        Workers Planned: 2
+        ->  Partial GroupAggregate  (cost=0.29..448.79 rows=300 width=12)
+              Group Key: k
+              ->  Parallel Index Only Scan using a361gp_k on a361gp_t  (cost=0.29..383.29 rows=12500 width=4)
+-- EXPLAIN
+
+> EXPLAIN SELECT k, count(*) FROM a361gp_t GROUP BY k ORDER BY k
+QUERY PLAN:text
+Finalize GroupAggregate  (cost=0.31..462.92 rows=300 width=12)
+  Group Key: k
+  ->  Gather Merge  (cost=0.31..456.32 rows=720 width=12)
+        Workers Planned: 2
+        ->  Partial GroupAggregate  (cost=0.29..448.79 rows=300 width=12)
+              Group Key: k
+              ->  Parallel Index Only Scan using a361gp_k on a361gp_t  (cost=0.29..383.29 rows=12500 width=4)
+-- EXPLAIN
+
+> SET enable_hashagg = off
+-- SET
+
+> EXPLAIN SELECT k, count(*) FROM a361gp_t GROUP BY k
+QUERY PLAN:text
+Finalize GroupAggregate  (cost=0.31..462.92 rows=300 width=12)
+  Group Key: k
+  ->  Gather Merge  (cost=0.31..456.32 rows=720 width=12)
+        Workers Planned: 2
+        ->  Partial GroupAggregate  (cost=0.29..448.79 rows=300 width=12)
+              Group Key: k
+              ->  Parallel Index Only Scan using a361gp_k on a361gp_t  (cost=0.29..383.29 rows=12500 width=4)
+-- EXPLAIN
+
+> RESET enable_hashagg
+-- RESET
+
+> SELECT count(*), sum(c), min(k), max(k) FROM (SELECT k, count(*) AS c FROM a361gp_t GROUP BY k ORDER BY k) s
+count:int8 | sum:numeric | min:int4 | max:int4
+300 | 30000 | 0 | 299
+-- SELECT 1
+
+> RESET enable_seqscan
+-- RESET
+
+> RESET enable_bitmapscan
+-- RESET
+
+> EXPLAIN (COSTS OFF) SELECT k, count(*) FROM a361gp_t GROUP BY k ORDER BY k
+QUERY PLAN:text
+Finalize GroupAggregate
+  Group Key: k
+  ->  Gather Merge
+        Workers Planned: 2
+        ->  Partial GroupAggregate
+              Group Key: k
+              ->  Parallel Index Only Scan using a361gp_k on a361gp_t
+-- EXPLAIN
+

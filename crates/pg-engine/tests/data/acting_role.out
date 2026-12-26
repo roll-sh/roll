@@ -1,0 +1,2683 @@
+\db set
+> create role cal login password 'pw'
+-- CREATE ROLE
+
+> create role mem
+-- CREATE ROLE
+
+> create role noset
+-- CREATE ROLE
+
+> grant mem to cal
+-- GRANT ROLE
+
+> grant noset to cal with set false
+-- GRANT ROLE
+
+> create role own login password 'pw'
+-- CREATE ROLE
+
+> create role bob login superuser password 'pw'
+-- CREATE ROLE
+
+> create schema c authorization cal
+-- CREATE SCHEMA
+
+> grant all on schema public to cal, own, mem
+-- GRANT
+
+> create table secret(x int)
+-- CREATE TABLE
+
+> insert into secret values (42)
+-- INSERT 0 1
+
+\login cal
+
+> select set_config('role', 'postgres', false)
+ERROR 42501: permission denied to set role "postgres"
+
+> select current_user
+current_user:name
+cal
+-- SELECT 1
+
+> select set_config('ROLE', 'postgres', true)
+ERROR 42501: permission denied to set role "postgres"
+
+> select set_config('role', 'nobody_there', false)
+ERROR 22023: role "nobody_there" does not exist
+
+> select set_config('role', 'noset', false)
+ERROR 42501: permission denied to set role "noset"
+
+> select set_config('role', 'mem', false)
+set_config:text
+mem
+-- SELECT 1
+
+> select current_user, session_user
+current_user:name | session_user:name
+mem | cal
+-- SELECT 1
+
+> select set_config('role', 'none', false)
+set_config:text
+none
+-- SELECT 1
+
+> select current_user
+current_user:name
+cal
+-- SELECT 1
+
+> select set_config('role', null, false)
+set_config:text
+none
+-- SELECT 1
+
+> select set_config('role', '', false)
+ERROR 22023: role "" does not exist
+
+> select set_config('session_authorization', 'postgres', false)
+ERROR 42501: permission denied to set session authorization "postgres"
+
+> select set_config('session_authorization', 'mem', false)
+ERROR 42501: permission denied to set session authorization "mem"
+
+> select set_config('session_authorization', 'cal', false)
+set_config:text
+cal
+-- SELECT 1
+
+> select set_config('session_authorization', 'default', false)
+ERROR 22023: role "default" does not exist
+
+> select set_config('session_authorization', null, false)
+set_config:text
+cal
+-- SELECT 1
+
+> select set_config('is_superuser', 'on', false)
+ERROR 55P02: parameter "is_superuser" cannot be changed
+
+> select session_user, current_user, current_setting('is_superuser')
+session_user:name | current_user:name | current_setting:text
+cal | cal | off
+-- SELECT 1
+
+> set role postgres
+ERROR 42501: permission denied to set role "postgres"
+
+> set role nobody_there
+ERROR 22023: role "nobody_there" does not exist
+
+> set role noset
+ERROR 42501: permission denied to set role "noset"
+
+> set role mem
+-- SET
+
+> select current_user
+current_user:name
+mem
+-- SELECT 1
+
+> reset role
+-- RESET
+
+> set local role mem
+WARNING 25P01: SET LOCAL can only be used in transaction blocks
+-- SET
+
+> begin
+-- BEGIN
+
+> set local role mem
+-- SET
+
+> select current_user
+current_user:name
+mem
+-- SELECT 1
+
+> commit
+-- COMMIT
+
+> select current_user
+current_user:name
+cal
+-- SELECT 1
+
+> set session authorization postgres
+ERROR 42501: permission denied to set session authorization "postgres"
+
+> set session authorization mem
+ERROR 42501: permission denied to set session authorization "mem"
+
+> set session authorization cal
+-- SET
+
+> set session authorization default
+-- SET
+
+> reset session authorization
+-- RESET
+
+> set is_superuser = on
+ERROR 55P02: parameter "is_superuser" cannot be changed
+
+> reset is_superuser
+ERROR 55P02: parameter "is_superuser" cannot be changed
+
+> set role = 'postgres'
+ERROR 42501: permission denied to set role "postgres"
+
+> set role to mem
+-- SET
+
+> select current_user
+current_user:name
+mem
+-- SELECT 1
+
+> reset all
+-- RESET
+
+> select current_user
+current_user:name
+mem
+-- SELECT 1
+
+> discard all
+-- DISCARD ALL
+
+> select current_user
+current_user:name
+cal
+-- SELECT 1
+
+> set session_authorization = 'postgres'
+ERROR 42501: permission denied to set session authorization "postgres"
+
+> set role to default
+-- SET
+
+> set "role" = none
+-- SET
+
+> set role none
+-- SET
+
+> select name, setting from pg_settings where name in ('role', 'session_authorization', 'is_superuser')
+name:text | setting:text
+-- SELECT 0
+
+> select current_user
+current_user:name
+cal
+-- SELECT 1
+
+> create function c.f1() returns text language sql set role = postgres as 'select current_user::text'
+NOTICE 42501: permission will be denied to set role "postgres"
+ERROR 42501: permission denied to set role "postgres"
+
+> create function c.f1p() returns text language plpgsql set role = postgres as 'begin return current_user; end'
+NOTICE 42501: permission will be denied to set role "postgres"
+ERROR 42501: permission denied to set role "postgres"
+
+> create function c.f2() returns text language sql set role = mem as 'select current_user::text'
+-- CREATE FUNCTION
+
+> create function c.f3() returns text language sql set session_authorization = postgres as 'select session_user::text'
+NOTICE 42501: permission will be denied to set session authorization "postgres"
+ERROR 42501: permission denied to set session authorization "postgres"
+
+> create function c.f4() returns text language sql set role = nobody_there as 'select 1::text'
+NOTICE 42704: role "nobody_there" does not exist
+ERROR 22023: role "nobody_there" does not exist
+
+> create function c.f5() returns text language sql as 'select current_user::text'
+-- CREATE FUNCTION
+
+> create function c.f6() returns text language sql set is_superuser = on as 'select 1::text'
+ERROR 55P02: parameter "is_superuser" cannot be changed
+
+> select proname, proconfig from pg_proc where pronamespace = 'c'::regnamespace order by 1
+proname:name | proconfig:text[]
+f2 | {role=mem}
+f5 | NULL
+-- SELECT 2
+
+> select c.f1()
+ERROR 42883: function c.f1() does not exist (at 8)
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+
+> select c.f1p()
+ERROR 42883: function c.f1p() does not exist (at 8)
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+
+> select c.f2()
+f2:text
+mem
+-- SELECT 1
+
+> select c.f3()
+ERROR 42883: function c.f3() does not exist (at 8)
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+
+> select c.f4()
+ERROR 42883: function c.f4() does not exist (at 8)
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+
+> select current_user
+current_user:name
+cal
+-- SELECT 1
+
+> alter function c.f5() set role = postgres
+NOTICE 42501: permission will be denied to set role "postgres"
+-- ALTER FUNCTION
+
+> select c.f5()
+ERROR 42501: permission denied to set role "postgres"
+
+> alter function c.f5() set role = mem
+-- ALTER FUNCTION
+
+> select c.f5()
+f5:text
+mem
+-- SELECT 1
+
+> alter function c.f5() reset role
+-- ALTER FUNCTION
+
+> select c.f5()
+f5:text
+cal
+-- SELECT 1
+
+> alter function c.f5() set session_authorization = 'postgres'
+NOTICE 42501: permission will be denied to set session authorization "postgres"
+-- ALTER FUNCTION
+
+> select c.f5()
+ERROR 42501: permission denied to set session authorization "postgres"
+
+> alter function c.f5() reset all
+-- ALTER FUNCTION
+
+> alter function c.f5() set role from current
+-- ALTER FUNCTION
+
+> select proconfig from pg_proc where proname = 'f5'
+proconfig:text[]
+{role=none}
+-- SELECT 1
+
+> set role mem
+-- SET
+
+> create function public.f7() returns text language sql set role from current as 'select current_user::text'
+-- CREATE FUNCTION
+
+> reset role
+-- RESET
+
+> select public.f7()
+f7:text
+mem
+-- SELECT 1
+
+> select proconfig from pg_proc where proname = 'f7'
+proconfig:text[]
+{role=mem}
+-- SELECT 1
+
+> alter function c.f5() set is_superuser = 'on'
+ERROR 55P02: parameter "is_superuser" cannot be changed
+
+> alter function c.f5() set role = nobody_there
+NOTICE 42704: role "nobody_there" does not exist
+-- ALTER FUNCTION
+
+> alter function c.f5() set role to default
+-- ALTER FUNCTION
+
+> alter routine c.f5() set role = postgres
+NOTICE 42501: permission will be denied to set role "postgres"
+-- ALTER ROUTINE
+
+> create procedure c.p1() language plpgsql set role = postgres as 'begin raise notice ''%'', current_user; end'
+NOTICE 42501: permission will be denied to set role "postgres"
+ERROR 42501: permission denied to set role "postgres"
+
+> call c.p1()
+ERROR 42883: procedure c.p1() does not exist (at 6)
+HINT: No procedure matches the given name and argument types. You might need to add explicit type casts.
+
+> create procedure c.p2() language sql set role = mem as 'select current_user'
+-- CREATE PROCEDURE
+
+> call c.p2()
+-- CALL
+
+> create procedure c.p3() language plpgsql set role = mem as 'begin raise notice ''%'', current_user; end'
+-- CREATE PROCEDURE
+
+> call c.p3()
+NOTICE 00000: mem
+CONTEXT: PL/pgSQL function c.p3() line 1 at RAISE
+-- CALL
+
+> select current_user
+current_user:name
+cal
+-- SELECT 1
+
+\db code
+> create role cal login password 'pw'
+-- CREATE ROLE
+
+> create role mem
+-- CREATE ROLE
+
+> create role noset
+-- CREATE ROLE
+
+> grant mem to cal
+-- GRANT ROLE
+
+> grant noset to cal with set false
+-- GRANT ROLE
+
+> create role own login password 'pw'
+-- CREATE ROLE
+
+> create schema c authorization cal
+-- CREATE SCHEMA
+
+> grant all on schema public to cal, own, mem
+-- GRANT
+
+> create role bob login superuser password 'pw'
+-- CREATE ROLE
+
+> grant own to cal
+-- GRANT ROLE
+
+\login cal
+
+> do $$ begin perform set_config('role', 'postgres', false); end $$
+ERROR 42501: permission denied to set role "postgres"
+CONTEXT: SQL statement "SELECT set_config('role', 'postgres', false)"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at PERFORM
+
+> do $$ begin set role postgres; end $$
+ERROR 42501: permission denied to set role "postgres"
+CONTEXT: SQL statement "set role postgres"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at SQL statement
+
+> do $$ begin set local role postgres; end $$
+ERROR 42501: permission denied to set role "postgres"
+CONTEXT: SQL statement "set local role postgres"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at SQL statement
+
+> do $$ begin execute 'set role postgres'; end $$
+ERROR 42501: permission denied to set role "postgres"
+CONTEXT: SQL statement "set role postgres"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at EXECUTE
+
+> do $$ begin set role mem; raise notice '%', current_user; end $$
+NOTICE 00000: mem
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> select current_user
+current_user:name
+mem
+-- SELECT 1
+
+> reset role
+-- RESET
+
+> do $$ begin set local role mem; raise notice '%', current_user; end $$
+NOTICE 00000: mem
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> select current_user
+current_user:name
+cal
+-- SELECT 1
+
+> do $$ begin execute 'set session authorization postgres'; end $$
+ERROR 42501: permission denied to set session authorization "postgres"
+CONTEXT: SQL statement "set session authorization postgres"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at EXECUTE
+
+> do $$ begin set session authorization postgres; end $$
+ERROR 42501: permission denied to set session authorization "postgres"
+CONTEXT: SQL statement "set session authorization postgres"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at SQL statement
+
+> do $$ begin set is_superuser = on; end $$
+ERROR 55P02: parameter "is_superuser" cannot be changed
+CONTEXT: SQL statement "set is_superuser = on"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at SQL statement
+
+> do $$ begin begin perform set_config('role', 'mem', false); raise exception 'x'; exception when others then raise notice '%', current_user; end; end $$
+NOTICE 00000: cal
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> select current_user
+current_user:name
+cal
+-- SELECT 1
+
+> create function c.g1() returns text language sql as $$ select set_config('role', 'postgres', false) $$
+-- CREATE FUNCTION
+
+> select c.g1()
+ERROR 42501: permission denied to set role "postgres"
+
+> create function c.g2() returns text language sql as $$ set role postgres; select current_user::text $$
+-- CREATE FUNCTION
+
+> select c.g2()
+ERROR 42501: permission denied to set role "postgres"
+CONTEXT: SQL function "g2" statement 1
+
+> create function c.g3() returns text language sql as $$ set role mem; select current_user::text $$
+-- CREATE FUNCTION
+
+> select c.g3()
+g3:text
+mem
+-- SELECT 1
+
+> select current_user
+current_user:name
+mem
+-- SELECT 1
+
+> reset role
+-- RESET
+
+> create function c.g4() returns text language plpgsql as $$ begin set role mem; return current_user; end $$
+-- CREATE FUNCTION
+
+> select c.g4()
+g4:text
+mem
+-- SELECT 1
+
+> select current_user
+current_user:name
+mem
+-- SELECT 1
+
+> reset role
+-- RESET
+
+> create function c.g5() returns text language plpgsql set role = mem as $$ begin set role own; return current_user; end $$
+-- CREATE FUNCTION
+
+> select c.g5()
+g5:text
+own
+-- SELECT 1
+
+> select current_user
+current_user:name
+own
+-- SELECT 1
+
+> reset role
+-- RESET
+
+> create procedure c.q1() language plpgsql as $$ begin set role mem; commit; raise notice '%', current_user; set local role own; raise notice '%', current_user; commit; raise notice '%', current_user; end $$
+-- CREATE PROCEDURE
+
+> call c.q1()
+NOTICE 00000: mem
+CONTEXT: PL/pgSQL function c.q1() line 1 at RAISE
+NOTICE 00000: own
+CONTEXT: PL/pgSQL function c.q1() line 1 at RAISE
+NOTICE 00000: mem
+CONTEXT: PL/pgSQL function c.q1() line 1 at RAISE
+-- CALL
+
+> select current_user
+current_user:name
+mem
+-- SELECT 1
+
+> reset role
+-- RESET
+
+> create procedure c.q2() language sql as $$ set role mem $$
+-- CREATE PROCEDURE
+
+> call c.q2()
+-- CALL
+
+> select current_user
+current_user:name
+mem
+-- SELECT 1
+
+> reset role
+-- RESET
+
+> create function c.d1() returns text language sql security definer as $$ select set_config('role', 'mem', false) $$
+-- CREATE FUNCTION
+
+> select c.d1()
+ERROR 42501: cannot set parameter "role" within security-definer function
+CONTEXT: SQL function "d1" statement 1
+
+> create function c.d1s() returns text language sql stable security definer as $$ select set_config('session_authorization', 'cal', false) $$
+-- CREATE FUNCTION
+
+> select c.d1s()
+ERROR 42501: cannot set parameter "session_authorization" within security-definer function
+CONTEXT: SQL function "d1s" statement 1
+
+> select * from c.d1s()
+ERROR 42501: cannot set parameter "session_authorization" within security-definer function
+CONTEXT: SQL function "d1s" statement 1
+
+> select current_user
+current_user:name
+cal
+-- SELECT 1
+
+> create function c.d2() returns text language plpgsql security definer as $$ begin set role mem; return current_user; end $$
+-- CREATE FUNCTION
+
+> select c.d2()
+ERROR 42501: cannot set parameter "role" within security-definer function
+CONTEXT: SQL statement "set role mem"
+CONTEXT: PL/pgSQL function c.d2() line 1 at SQL statement
+
+> create function c.d3() returns text language plpgsql security definer set role = mem as $$ begin return current_user; end $$
+-- CREATE FUNCTION
+
+> select c.d3()
+ERROR 42501: cannot set parameter "role" within security-definer function
+
+> create function c.d4() returns text language plpgsql security definer as $$ begin reset role; return current_user; end $$
+-- CREATE FUNCTION
+
+> select c.d4()
+ERROR 42501: cannot set parameter "role" within security-definer function
+CONTEXT: SQL statement "reset role"
+CONTEXT: PL/pgSQL function c.d4() line 1 at SQL statement
+
+> create function c.d5() returns text language plpgsql security definer as $$ begin perform set_config('session_authorization', 'cal', false); return current_user; end $$
+-- CREATE FUNCTION
+
+> select c.d5()
+ERROR 42501: cannot set parameter "session_authorization" within security-definer function
+CONTEXT: SQL statement "SELECT set_config('session_authorization', 'cal', false)"
+CONTEXT: PL/pgSQL function c.d5() line 1 at PERFORM
+
+> create function c.d6() returns text language plpgsql security definer as $$ begin perform set_config('role', 'none', false); return current_user; end $$
+-- CREATE FUNCTION
+
+> select c.d6()
+ERROR 42501: cannot set parameter "role" within security-definer function
+CONTEXT: SQL statement "SELECT set_config('role', 'none', false)"
+CONTEXT: PL/pgSQL function c.d6() line 1 at PERFORM
+
+> create function c.d7() returns text language plpgsql security definer as $$ begin reset all; return current_user; end $$
+-- CREATE FUNCTION
+
+> select c.d7()
+d7:text
+cal
+-- SELECT 1
+
+> select current_user
+current_user:name
+cal
+-- SELECT 1
+
+> create function c.d8() returns text language sql security definer set role = mem as $$ select current_user::text $$
+-- CREATE FUNCTION
+
+> select c.d8()
+ERROR 42501: cannot set parameter "role" within security-definer function
+
+> create function c.d9() returns text language plpgsql security definer as $$ begin return c.g4(); end $$
+-- CREATE FUNCTION
+
+> select c.d9()
+ERROR 42501: cannot set parameter "role" within security-definer function
+CONTEXT: SQL statement "set role mem"
+CONTEXT: PL/pgSQL function c.g4() line 1 at SQL statement
+CONTEXT: PL/pgSQL function c.d9() line 1 at RETURN
+
+> select current_user
+current_user:name
+cal
+-- SELECT 1
+
+> begin
+-- BEGIN
+
+> set role mem
+-- SET
+
+> savepoint a
+-- SAVEPOINT
+
+> set role own
+-- SET
+
+> select current_user
+current_user:name
+own
+-- SELECT 1
+
+> rollback to a
+-- ROLLBACK
+
+> select current_user, current_setting('is_superuser')
+current_user:name | current_setting:text
+mem | off
+-- SELECT 1
+
+> rollback
+-- ROLLBACK
+
+> select current_user
+current_user:name
+cal
+-- SELECT 1
+
+> begin
+-- BEGIN
+
+> select set_config('role', 'mem', true)
+set_config:text
+mem
+-- SELECT 1
+
+> commit
+-- COMMIT
+
+> select current_user
+current_user:name
+cal
+-- SELECT 1
+
+> begin
+-- BEGIN
+
+> set role mem
+-- SET
+
+> select 1/0
+ERROR 22012: division by zero
+
+> rollback
+-- ROLLBACK
+
+> select current_user
+current_user:name
+cal
+-- SELECT 1
+
+> begin
+-- BEGIN
+
+> set role mem
+-- SET
+
+> commit
+-- COMMIT
+
+> select current_user
+current_user:name
+mem
+-- SELECT 1
+
+> reset role
+-- RESET
+
+> begin
+-- BEGIN
+
+> set role mem
+-- SET
+
+> select set_config('role', 'postgres', false)
+ERROR 42501: permission denied to set role "postgres"
+
+> rollback
+-- ROLLBACK
+
+> select current_user
+current_user:name
+cal
+-- SELECT 1
+
+\login postgres
+
+> alter role own set role = 'postgres'
+-- ALTER ROLE
+
+> alter role own set role = 'mem'
+-- ALTER ROLE
+
+> alter role cal set role = 'postgres'
+-- ALTER ROLE
+
+> alter role cal set session_authorization = 'postgres'
+-- ALTER ROLE
+
+> alter role cal set is_superuser = 'on'
+ERROR 55P02: parameter "is_superuser" cannot be changed
+
+> alter database acting_role set role = 'postgres'
+-- ALTER DATABASE
+
+> select rolname, rolconfig from pg_roles where rolconfig is not null order by 1
+rolname:name | rolconfig:text[]
+cal | {role=postgres,session_authorization=postgres}
+own | {role=mem}
+-- SELECT 2
+
+> select setrole::regrole, setconfig from pg_db_role_setting order by 1
+setrole:4096 | setconfig:text[]
+- | {role=postgres}
+cal | {role=postgres,session_authorization=postgres}
+own | {role=mem}
+-- SELECT 3
+
+> create role later
+-- CREATE ROLE
+
+\login cal
+WARNING 42501: permission denied to set role "postgres"
+WARNING 42501: permission denied to set session authorization "postgres"
+WARNING 42501: permission denied to set role "postgres"
+
+> select current_user, session_user
+current_user:name | session_user:name
+cal | cal
+-- SELECT 1
+
+> reset role
+-- RESET
+
+> select current_user
+current_user:name
+cal
+-- SELECT 1
+
+\login postgres
+
+> alter database acting_role reset role
+-- ALTER DATABASE
+
+> alter role cal reset all
+-- ALTER ROLE
+
+> alter role cal set role = 'mem'
+-- ALTER ROLE
+
+> alter role bob set role = 'mem'
+-- ALTER ROLE
+
+\login cal
+
+> select current_user, session_user, current_setting('role')
+current_user:name | session_user:name | current_setting:text
+mem | cal | mem
+-- SELECT 1
+
+> reset role
+-- RESET
+
+> select current_user
+current_user:name
+mem
+-- SELECT 1
+
+> set role none
+-- SET
+
+> select current_user
+current_user:name
+cal
+-- SELECT 1
+
+> discard all
+-- DISCARD ALL
+
+> select current_user
+current_user:name
+mem
+-- SELECT 1
+
+> reset all
+-- RESET
+
+> select current_user
+current_user:name
+mem
+-- SELECT 1
+
+\login bob
+
+> select current_user, session_user, current_setting('is_superuser')
+current_user:name | session_user:name | current_setting:text
+mem | bob | off
+-- SELECT 1
+
+> reset role
+-- RESET
+
+> select current_user
+current_user:name
+mem
+-- SELECT 1
+
+> set role none
+-- SET
+
+> select current_user, current_setting('is_superuser')
+current_user:name | current_setting:text
+bob | on
+-- SELECT 1
+
+> set session authorization cal
+-- SET
+
+> select current_user, session_user, current_setting('is_superuser')
+current_user:name | session_user:name | current_setting:text
+cal | cal | off
+-- SELECT 1
+
+> set role mem
+-- SET
+
+> select current_user
+current_user:name
+mem
+-- SELECT 1
+
+> set role postgres
+ERROR 42501: permission denied to set role "postgres"
+
+> reset session authorization
+-- RESET
+
+> select current_user, session_user, current_setting('is_superuser')
+current_user:name | session_user:name | current_setting:text
+mem | bob | off
+-- SELECT 1
+
+> alter role cal set role = 'gone'
+ERROR 42501: permission denied to alter role
+DETAIL: Only roles with the CREATEROLE attribute and the ADMIN option on role "cal" may alter this role.
+
+> alter role cal set role = 'later'
+ERROR 42501: permission denied to alter role
+DETAIL: Only roles with the CREATEROLE attribute and the ADMIN option on role "cal" may alter this role.
+
+> drop role later
+ERROR 42501: permission denied to drop role
+DETAIL: Only roles with the CREATEROLE attribute and the ADMIN option on the target roles may drop roles.
+
+\login cal
+
+> select current_user
+current_user:name
+mem
+-- SELECT 1
+
+> alter role cal set role = 'postgres'
+ERROR 42501: permission denied to alter role
+DETAIL: Only roles with the CREATEROLE attribute and the ADMIN option on role "cal" may alter this role.
+
+> alter role cal set role = 'mem'
+ERROR 42501: permission denied to alter role
+DETAIL: Only roles with the CREATEROLE attribute and the ADMIN option on role "cal" may alter this role.
+
+> alter role cal set session_authorization = 'cal'
+ERROR 42501: permission denied to alter role
+DETAIL: Only roles with the CREATEROLE attribute and the ADMIN option on role "cal" may alter this role.
+
+> alter role cal set role = 'nobody'
+ERROR 42501: permission denied to alter role
+DETAIL: Only roles with the CREATEROLE attribute and the ADMIN option on role "cal" may alter this role.
+
+> alter role cal set is_superuser = on
+ERROR 42501: permission denied to alter role
+DETAIL: Only roles with the CREATEROLE attribute and the ADMIN option on role "cal" may alter this role.
+
+> alter role cal reset role
+ERROR 42501: permission denied to alter role
+DETAIL: Only roles with the CREATEROLE attribute and the ADMIN option on role "cal" may alter this role.
+
+\db superusers
+> create role cal login password 'pw'
+-- CREATE ROLE
+
+> create role mem
+-- CREATE ROLE
+
+> create role gr login password 'pw'
+-- CREATE ROLE
+
+> grant mem to cal
+-- GRANT ROLE
+
+> create schema c authorization cal
+-- CREATE SCHEMA
+
+> grant all on schema public to cal, gr
+-- GRANT
+
+> grant set on parameter session_replication_role to gr
+-- GRANT
+
+> create role su login superuser password 'pw'
+-- CREATE ROLE
+
+> create table t(a int)
+-- CREATE TABLE
+
+\login cal
+
+> set session_replication_role = replica
+ERROR 42501: permission denied to set parameter "session_replication_role"
+
+> select set_config('session_replication_role', 'replica', false)
+ERROR 42501: permission denied to set parameter "session_replication_role"
+
+> set log_statement = 'all'
+ERROR 42501: permission denied to set parameter "log_statement"
+
+> show data_directory
+ERROR 42501: permission denied to examine "data_directory"
+DETAIL: Only roles with privileges of the "pg_read_all_settings" role may examine this parameter.
+
+> select current_setting('data_directory')
+ERROR 42501: permission denied to examine "data_directory"
+DETAIL: Only roles with privileges of the "pg_read_all_settings" role may examine this parameter.
+
+> select count(*) from pg_settings where name = 'data_directory'
+count:int8
+0
+-- SELECT 1
+
+> select count(*) > 0 from pg_settings where sourcefile is not null
+?column?:bool
+f
+-- SELECT 1
+
+> alter role cal set session_replication_role = 'replica'
+ERROR 42501: permission denied to set parameter "session_replication_role"
+
+> alter role cal set log_statement = 'all'
+ERROR 42501: permission denied to set parameter "log_statement"
+
+> alter role cal set work_mem = '1MB'
+-- ALTER ROLE
+
+> create function c.a1() returns text language sql set session_replication_role = replica as 'select current_setting(''session_replication_role'')'
+ERROR 42501: permission denied to set parameter "session_replication_role"
+
+> select c.a1()
+ERROR 42883: function c.a1() does not exist (at 8)
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+
+> create function c.a2() returns text language sql as 'select current_setting(''session_replication_role'')'
+-- CREATE FUNCTION
+
+> alter function c.a2() set session_replication_role = replica
+ERROR 42501: permission denied to set parameter "session_replication_role"
+
+> select c.a2()
+a2:text
+origin
+-- SELECT 1
+
+> do $$ begin set session_replication_role = replica; end $$
+ERROR 42501: permission denied to set parameter "session_replication_role"
+CONTEXT: SQL statement "set session_replication_role = replica"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at SQL statement
+
+> do $$ begin perform set_config('log_statement', 'all', false); end $$
+ERROR 42501: permission denied to set parameter "log_statement"
+CONTEXT: SQL statement "SELECT set_config('log_statement', 'all', false)"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at PERFORM
+
+> do $$ begin set log_statement = 'all'; end $$
+ERROR 42501: permission denied to set parameter "log_statement"
+CONTEXT: SQL statement "set log_statement = 'all'"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at SQL statement
+
+> create function c.sd() returns text language plpgsql security definer as $$ declare r text := ''; begin begin set session_replication_role = replica; r := r || 'set '; exception when others then r := r || sqlerrm; end; begin perform set_config('log_statement', 'all', false); r := r || 'conf '; exception when others then r := r || sqlerrm; end; begin perform current_setting('data_directory'); r := r || 'show '; exception when others then r := r || sqlerrm; end; return r || (select count(*) from pg_settings where name = 'data_directory') || current_setting('is_superuser') || current_user; end $$
+-- CREATE FUNCTION
+
+> create function c.sds() returns text language sql security definer as $$ select set_config('session_replication_role', 'replica', false) $$
+-- CREATE FUNCTION
+
+> create function c.sdc() returns text language sql security definer set session_replication_role = replica as 'select 1::text'
+ERROR 42501: permission denied to set parameter "session_replication_role"
+
+> grant execute on all functions in schema c to public
+-- GRANT
+
+> grant usage on schema c to public
+-- GRANT
+
+> select c.sd()
+sd:text
+permission denied to set parameter "session_replication_role"permission denied to set parameter "log_statement"permission denied to examine "data_directory"0offcal
+-- SELECT 1
+
+\login su
+
+> select c.sd()
+sd:text
+permission denied to set parameter "session_replication_role"permission denied to set parameter "log_statement"permission denied to examine "data_directory"0oncal
+-- SELECT 1
+
+> select c.sds()
+ERROR 42501: permission denied to set parameter "session_replication_role"
+CONTEXT: SQL function "sds" statement 1
+
+> select * from c.sds()
+ERROR 42501: permission denied to set parameter "session_replication_role"
+CONTEXT: SQL function "sds" statement 1
+
+> select c.sdc()
+ERROR 42883: function c.sdc() does not exist (at 8)
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+
+> set role cal
+-- SET
+
+> set session_replication_role = replica
+ERROR 42501: permission denied to set parameter "session_replication_role"
+
+> show data_directory
+ERROR 42501: permission denied to examine "data_directory"
+DETAIL: Only roles with privileges of the "pg_read_all_settings" role may examine this parameter.
+
+> select current_setting('is_superuser')
+current_setting:text
+off
+-- SELECT 1
+
+> reset role
+-- RESET
+
+> begin
+-- BEGIN
+
+> set local role cal
+-- SET
+
+> select set_config('log_statement', 'all', true)
+ERROR 42501: permission denied to set parameter "log_statement"
+
+> rollback
+-- ROLLBACK
+
+> create function c.up() returns text language plpgsql security definer as $$ begin set local session_replication_role = replica; return current_setting('session_replication_role') || (current_setting('data_directory') <> '') || current_setting('is_superuser') || current_user; end $$
+-- CREATE FUNCTION
+
+> create function c.upc() returns text language sql security definer set session_replication_role = replica as $$ select current_setting('session_replication_role') $$
+-- CREATE FUNCTION
+
+> create function c.ups() returns text language sql security definer as $$ select set_config('session_replication_role', 'replica', true) $$
+-- CREATE FUNCTION
+
+> create function c.nod() returns text language sql set session_replication_role = replica as $$ select current_setting('session_replication_role') $$
+-- CREATE FUNCTION
+
+\login cal
+
+> select c.up()
+up:text
+replicatrueoffsu
+-- SELECT 1
+
+> select c.upc()
+upc:text
+replica
+-- SELECT 1
+
+> select c.ups()
+ups:text
+replica
+-- SELECT 1
+
+> select * from c.ups()
+ups:text
+replica
+-- SELECT 1
+
+> select c.nod()
+ERROR 42501: permission denied to set parameter "session_replication_role"
+
+> show session_replication_role
+session_replication_role:text
+origin
+-- SHOW
+
+> show data_directory
+ERROR 42501: permission denied to examine "data_directory"
+DETAIL: Only roles with privileges of the "pg_read_all_settings" role may examine this parameter.
+
+\login gr
+
+> set session_replication_role = replica
+-- SET
+
+> show session_replication_role
+session_replication_role:text
+replica
+-- SHOW
+
+> reset session_replication_role
+-- RESET
+
+> select set_config('session_replication_role', 'replica', false)
+set_config:text
+replica
+-- SELECT 1
+
+> reset session_replication_role
+-- RESET
+
+> alter role gr set session_replication_role = 'replica'
+-- ALTER ROLE
+
+> create function g1() returns text language sql set session_replication_role = replica as 'select current_setting(''session_replication_role'')'
+-- CREATE FUNCTION
+
+> select g1()
+g1:text
+replica
+-- SELECT 1
+
+> do $$ begin set local session_replication_role = replica; raise notice '%', current_setting('session_replication_role'); end $$
+NOTICE 00000: replica
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+\login gr
+
+> show session_replication_role
+session_replication_role:text
+replica
+-- SHOW
+
+\db stored
+> create role cal login password 'pw'
+-- CREATE ROLE
+
+\login postgres
+
+> alter role cal set log_statement = 'none'
+-- ALTER ROLE
+
+> alter role cal set work_mem = '2MB'
+-- ALTER ROLE
+
+> alter role cal set role = 'gone_role'
+NOTICE 42704: role "gone_role" does not exist
+-- ALTER ROLE
+
+> alter role cal set work_mem = 'bad'
+ERROR 22023: invalid value for parameter "work_mem": "bad"
+
+> alter role cal set session_authorization = 'gone_role'
+NOTICE 42704: role "gone_role" does not exist
+-- ALTER ROLE
+
+\login cal
+WARNING 22023: role "gone_role" does not exist
+WARNING 22023: role "gone_role" does not exist
+
+> show work_mem
+work_mem:text
+2MB
+-- SHOW
+
+> alter role cal reset log_statement
+ERROR 42501: permission denied to set parameter "log_statement"
+
+> alter role cal set log_statement = default
+ERROR 42501: permission denied to set parameter "log_statement"
+
+> alter role cal reset all
+-- ALTER ROLE
+
+> select rolconfig from pg_roles where rolname = 'cal'
+rolconfig:text[]
+{log_statement=none}
+-- SELECT 1
+
+> alter role cal reset work_mem
+-- ALTER ROLE
+
+> alter role cal reset role
+-- ALTER ROLE
+
+\db login
+> create role cal login password 'pw'
+-- CREATE ROLE
+
+> create role mem
+-- CREATE ROLE
+
+> create role noset
+-- CREATE ROLE
+
+> grant mem to cal
+-- GRANT ROLE
+
+> grant noset to cal with set false
+-- GRANT ROLE
+
+> create role bob login superuser password 'pw'
+-- CREATE ROLE
+
+> create role gr login password 'pw'
+-- CREATE ROLE
+
+> grant set on parameter log_statement to gr
+-- GRANT
+
+\login cal options=-c\ role=postgres
+ERROR 42501: permission denied to set role "postgres"
+
+\login cal role=postgres
+ERROR 42501: permission denied to set role "postgres"
+
+\login cal ROLE=postgres
+ERROR 42501: permission denied to set role "postgres"
+
+\login cal role=noset
+ERROR 42501: permission denied to set role "noset"
+
+\login cal role=nobody
+ERROR 22023: role "nobody" does not exist
+
+\login cal session_authorization=postgres
+ERROR 42501: permission denied to set session authorization "postgres"
+
+\login cal session_authorization=mem
+ERROR 42501: permission denied to set session authorization "mem"
+
+\login cal is_superuser=on
+ERROR 55P02: parameter "is_superuser" cannot be changed
+
+\login cal options=-c\ is_superuser=on
+ERROR 55P02: parameter "is_superuser" cannot be changed
+
+\login cal log_statement=all
+ERROR 42501: permission denied to set parameter "log_statement"
+
+\login cal session_replication_role=replica
+ERROR 42501: permission denied to set parameter "session_replication_role"
+
+\login cal options=-c\ session_replication_role=replica
+ERROR 42501: permission denied to set parameter "session_replication_role"
+
+\login bob role=nobody
+ERROR 22023: role "nobody" does not exist
+
+\login cal role=mem
+
+> select current_user, session_user, current_setting('is_superuser')
+current_user:name | session_user:name | current_setting:text
+mem | cal | off
+-- SELECT 1
+
+> reset role
+-- RESET
+
+> select current_user, session_user, current_setting('is_superuser')
+current_user:name | session_user:name | current_setting:text
+mem | cal | off
+-- SELECT 1
+
+> set role none
+-- SET
+
+> select current_user, session_user, current_setting('is_superuser')
+current_user:name | session_user:name | current_setting:text
+cal | cal | off
+-- SELECT 1
+
+> discard all
+-- DISCARD ALL
+
+> select current_user, session_user, current_setting('is_superuser')
+current_user:name | session_user:name | current_setting:text
+mem | cal | off
+-- SELECT 1
+
+> set session authorization default
+-- SET
+
+> select current_user, session_user, current_setting('is_superuser')
+current_user:name | session_user:name | current_setting:text
+mem | cal | off
+-- SELECT 1
+
+> reset all
+-- RESET
+
+> select current_user, session_user, current_setting('is_superuser')
+current_user:name | session_user:name | current_setting:text
+mem | cal | off
+-- SELECT 1
+
+\login cal session_authorization=cal
+
+> select current_user, session_user, current_setting('is_superuser')
+current_user:name | session_user:name | current_setting:text
+cal | cal | off
+-- SELECT 1
+
+\login cal role=none
+
+> select current_user, session_user, current_setting('is_superuser')
+current_user:name | session_user:name | current_setting:text
+cal | cal | off
+-- SELECT 1
+
+\login cal role=default
+ERROR 22023: role "default" does not exist
+
+\login bob session_authorization=cal
+
+> select current_user, session_user, current_setting('is_superuser')
+current_user:name | session_user:name | current_setting:text
+bob | bob | on
+-- SELECT 1
+
+> set role postgres
+-- SET
+
+> reset session authorization
+-- RESET
+
+> select current_user, session_user, current_setting('is_superuser')
+current_user:name | session_user:name | current_setting:text
+bob | bob | on
+-- SELECT 1
+
+> set session authorization bob
+-- SET
+
+> select current_user, session_user, current_setting('is_superuser')
+current_user:name | session_user:name | current_setting:text
+bob | bob | on
+-- SELECT 1
+
+> set session authorization default
+-- SET
+
+> select current_user, session_user, current_setting('is_superuser')
+current_user:name | session_user:name | current_setting:text
+bob | bob | on
+-- SELECT 1
+
+\login bob role=cal
+
+> select current_user, session_user, current_setting('is_superuser')
+current_user:name | session_user:name | current_setting:text
+cal | bob | off
+-- SELECT 1
+
+> reset role
+-- RESET
+
+> select current_user, session_user, current_setting('is_superuser')
+current_user:name | session_user:name | current_setting:text
+cal | bob | off
+-- SELECT 1
+
+> set role none
+-- SET
+
+> select current_user, session_user, current_setting('is_superuser')
+current_user:name | session_user:name | current_setting:text
+bob | bob | on
+-- SELECT 1
+
+> set log_statement = 'none'
+-- SET
+
+> set session_replication_role = replica
+-- SET
+
+> show session_replication_role
+session_replication_role:text
+replica
+-- SHOW
+
+\login bob role=cal log_statement=none
+
+> select current_user, session_user, current_setting('is_superuser')
+current_user:name | session_user:name | current_setting:text
+cal | bob | off
+-- SELECT 1
+
+> show log_statement
+log_statement:text
+none
+-- SHOW
+
+\login gr log_statement=none
+
+> select current_user, session_user, current_setting('is_superuser')
+current_user:name | session_user:name | current_setting:text
+gr | gr | off
+-- SELECT 1
+
+> set log_statement = 'none'
+-- SET
+
+> show log_statement
+log_statement:text
+none
+-- SHOW
+
+\login bob session_replication_role=replica
+
+> show session_replication_role
+session_replication_role:text
+replica
+-- SHOW
+
+> set role cal
+-- SET
+
+> reset session_replication_role
+ERROR 42501: permission denied to set parameter "session_replication_role"
+
+> show session_replication_role
+session_replication_role:text
+replica
+-- SHOW
+
+\db going on
+> create role cal login password 'pw'
+-- CREATE ROLE
+
+> create role mem
+-- CREATE ROLE
+
+> create role other
+-- CREATE ROLE
+
+> grant mem to cal
+-- GRANT ROLE
+
+> create role bob login superuser password 'pw'
+-- CREATE ROLE
+
+> grant all on schema public to cal, mem
+-- GRANT
+
+> create table rl(o text, x int)
+-- CREATE TABLE
+
+> insert into rl values ('cal', 1), ('mem', 2), ('postgres', 3)
+-- INSERT 0 3
+
+> alter table rl enable row level security
+-- ALTER TABLE
+
+> create policy p on rl using (o = current_user)
+-- CREATE POLICY
+
+> grant select on rl to cal, mem
+-- GRANT
+
+> create table onlymem(x int)
+-- CREATE TABLE
+
+> insert into onlymem values (7)
+-- INSERT 0 1
+
+> grant select on onlymem to mem
+-- GRANT
+
+\login cal
+
+> create function r1() returns text language plpgsql as $$ declare a text; b text; begin select string_agg(x::text, ',') into a from rl; set role mem; select string_agg(x::text, ',') into b from rl; return a || ' ' || b || ' ' || current_user || (select x from onlymem); end $$
+-- CREATE FUNCTION
+
+> select r1()
+r1:text
+1 2 mem7
+-- SELECT 1
+
+> select current_user
+current_user:name
+mem
+-- SELECT 1
+
+> select r1()
+r1:text
+2 2 mem7
+-- SELECT 1
+
+> reset role
+-- RESET
+
+> select r1()
+r1:text
+1 2 mem7
+-- SELECT 1
+
+> reset role
+-- RESET
+
+> create function r2(who text) returns text language plpgsql as $$ begin perform set_config('role', who, true); return current_user || (select string_agg(x::text, ',') from rl); end $$
+-- CREATE FUNCTION
+
+> select r2('mem'), r2('none'), r2('cal')
+r2:text | r2:text | r2:text
+mem2 | cal1 | cal1
+-- SELECT 1
+
+> select r2('postgres')
+ERROR 42501: permission denied to set role "postgres"
+CONTEXT: SQL statement "SELECT set_config('role', who, true)"
+CONTEXT: PL/pgSQL function r2(text) line 1 at PERFORM
+
+> select r2('other')
+ERROR 42501: permission denied to set role "other"
+CONTEXT: SQL statement "SELECT set_config('role', who, true)"
+CONTEXT: PL/pgSQL function r2(text) line 1 at PERFORM
+
+> select current_user
+current_user:name
+cal
+-- SELECT 1
+
+> select r2(w) from (values ('mem'), ('none')) v(w)
+r2:text
+cal1
+mem2
+-- SELECT 2
+
+> prepare q as select current_user, x from rl
+-- PREPARE
+
+> execute q
+current_user:name | x:int4
+cal | 1
+-- SELECT 1
+
+> set role mem
+-- SET
+
+> execute q
+current_user:name | x:int4
+mem | 2
+-- SELECT 1
+
+> select count(*) from onlymem
+count:int8
+1
+-- SELECT 1
+
+> reset role
+-- RESET
+
+> execute q
+current_user:name | x:int4
+cal | 1
+-- SELECT 1
+
+> select count(*) from onlymem
+count:int8
+1
+-- SELECT 1
+
+> deallocate q
+-- DEALLOCATE
+
+> select set_config('role', 'mem', false), current_user
+set_config:text | current_user:name
+mem | mem
+-- SELECT 1
+
+> select current_user
+current_user:name
+mem
+-- SELECT 1
+
+> reset role
+-- RESET
+
+> select set_config('role', 'mem', false), 1 / (select 0)
+ERROR 22012: division by zero
+
+> select current_user
+current_user:name
+cal
+-- SELECT 1
+
+> begin
+-- BEGIN
+
+> select set_config('role', 'mem', false)
+set_config:text
+mem
+-- SELECT 1
+
+> savepoint a
+-- SAVEPOINT
+
+> select set_config('role', 'none', false)
+set_config:text
+none
+-- SELECT 1
+
+> select 1/0
+ERROR 22012: division by zero
+
+> rollback to a
+-- ROLLBACK
+
+> select current_user
+current_user:name
+mem
+-- SELECT 1
+
+> commit
+-- COMMIT
+
+> select current_user
+current_user:name
+mem
+-- SELECT 1
+
+> reset role
+-- RESET
+
+> begin
+-- BEGIN
+
+> set local role mem
+-- SET
+
+> create table ptab(x int)
+-- CREATE TABLE
+
+> prepare transaction 'pt'
+-- PREPARE TRANSACTION
+
+> select current_user
+current_user:name
+cal
+-- SELECT 1
+
+> commit prepared 'pt'
+ERROR 42501: permission denied to finish prepared transaction
+HINT: Must be superuser or the user that prepared the transaction.
+
+> select gid, owner from pg_prepared_xacts
+gid:text | owner:name
+pt | mem
+-- SELECT 1
+
+> set role mem
+-- SET
+
+> commit prepared 'pt'
+-- COMMIT PREPARED
+
+> reset role
+-- RESET
+
+> select relowner::regrole from pg_class where relname = 'ptab'
+relowner:4096
+mem
+-- SELECT 1
+
+> do $$ begin set role mem; begin set role none; perform 1/0; exception when others then null; end; raise notice '%', current_user; end $$
+NOTICE 00000: mem
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> select current_user
+current_user:name
+mem
+-- SELECT 1
+
+> reset role
+-- RESET
+
+\ext select set_config('role', 'postgres', false)
+ERROR 42501: permission denied to set role "postgres"
+set_config:text
+-- 
+
+\ext set role postgres
+ERROR 42501: permission denied to set role "postgres"
+
+\ext set role mem
+-- SET
+
+\ext select current_user
+current_user:name
+mem
+-- SELECT 1
+
+\ext reset role
+-- RESET
+
+\ext set session authorization postgres
+ERROR 42501: permission denied to set session authorization "postgres"
+
+> create function imm(int) returns int language plpgsql immutable as $$ begin perform set_config('role', 'mem', false); return $1; end $$
+-- CREATE FUNCTION
+
+> create table ti(x int)
+-- CREATE TABLE
+
+> insert into ti values (1)
+-- INSERT 0 1
+
+> create index on ti (imm(x))
+ERROR 42501: cannot set parameter "role" within security-restricted operation
+CONTEXT: SQL statement "SELECT set_config('role', 'mem', false)"
+CONTEXT: PL/pgSQL function imm(integer) line 1 at PERFORM
+
+> select current_user
+current_user:name
+cal
+-- SELECT 1
+
+> create materialized view mv as select imm(1) as i with no data
+-- CREATE MATERIALIZED VIEW
+
+> refresh materialized view mv
+ERROR 42501: cannot set parameter "role" within security-restricted operation
+CONTEXT: SQL statement "SELECT set_config('role', 'mem', false)"
+CONTEXT: PL/pgSQL function imm(integer) line 1 at PERFORM
+
+> select current_user
+current_user:name
+cal
+-- SELECT 1
+
+> create function trg() returns trigger language plpgsql as $$ begin set local role mem; new.x := length(current_user); return new; end $$
+-- CREATE FUNCTION
+
+> create table tt(x int)
+-- CREATE TABLE
+
+> create trigger t before insert on tt for each row execute function trg()
+-- CREATE TRIGGER
+
+> insert into tt values (0) returning x, current_user
+x:int4 | current_user:name
+3 | mem
+-- INSERT 0 1
+
+> select current_user
+current_user:name
+cal
+-- SELECT 1
+
+> create view vm as select r2('mem') as r
+-- CREATE VIEW
+
+> select * from vm
+r:text
+mem2
+-- SELECT 1
+
+> select current_user
+current_user:name
+cal
+-- SELECT 1
+
+\login bob
+
+> create role tmp
+-- CREATE ROLE
+
+> grant tmp to cal
+-- GRANT ROLE
+
+> set session authorization cal
+-- SET
+
+> set role tmp
+-- SET
+
+> select current_user
+current_user:name
+tmp
+-- SELECT 1
+
+\second alter role tmp rename to tmp2
+-- ALTER ROLE
+
+> select current_user
+current_user:name
+tmp2
+-- SELECT 1
+
+> show role
+role:text
+tmp
+-- SHOW
+
+> set role tmp2
+-- SET
+
+> select current_user
+current_user:name
+tmp2
+-- SELECT 1
+
+> reset role
+-- RESET
+
+> reset session authorization
+-- RESET
+
+> select current_user, session_user
+current_user:name | session_user:name
+bob | bob
+-- SELECT 1
+
+\db its name taken
+> create role cal login password 'pw'
+-- CREATE ROLE
+
+> create role bob login superuser password 'pw'
+-- CREATE ROLE
+
+> create role mem superuser
+-- CREATE ROLE
+
+> create role own superuser
+-- CREATE ROLE
+
+> create role other
+-- CREATE ROLE
+
+> grant all on schema public to public
+-- GRANT
+
+\login cal
+
+\second alter role cal rename to tmp; create role cal superuser; grant cal to tmp
+-- ALTER ROLE
+-- CREATE ROLE
+-- GRANT ROLE
+
+> set role cal
+-- SET
+
+> select current_user, session_user
+current_user:name | session_user:name
+cal | tmp
+-- SELECT 1
+
+> reset role
+-- RESET
+
+> select current_user, session_user, current_setting('is_superuser')
+current_user:name | session_user:name | current_setting:text
+tmp | tmp | off
+-- SELECT 1
+
+\second revoke cal from tmp
+-- REVOKE ROLE
+
+> select current_user, session_user
+current_user:name | session_user:name
+tmp | tmp
+-- SELECT 1
+
+> set role postgres
+ERROR 42501: permission denied to set role "postgres"
+
+> create role tmp2
+ERROR 42501: permission denied to create role
+DETAIL: Only roles with the CREATEROLE attribute may create roles.
+
+\login bob
+
+> begin
+-- BEGIN
+
+> select 1
+?column?:int4
+1
+-- SELECT 1
+
+\second alter role bob nosuperuser
+-- ALTER ROLE
+
+> set session authorization postgres
+ERROR 42501: permission denied to set session authorization "postgres"
+
+> rollback
+-- ROLLBACK
+
+> select current_user, session_user
+current_user:name | session_user:name
+bob | bob
+-- SELECT 1
+
+\second alter role bob superuser
+-- ALTER ROLE
+
+> set role other
+-- SET
+
+> begin
+-- BEGIN
+
+> set local role mem
+-- SET
+
+> set role own
+-- SET
+
+> commit
+-- COMMIT
+
+> show is_superuser
+is_superuser:text
+on
+-- SHOW
+
+> reset role
+-- RESET
+
+> begin
+-- BEGIN
+
+> set local session authorization tmp
+-- SET
+
+> set role other
+ERROR 42501: permission denied to set role "other"
+
+> commit
+-- ROLLBACK
+
+> select current_user
+current_user:name
+bob
+-- SELECT 1
+
+> show is_superuser
+is_superuser:text
+on
+-- SHOW
+
+\db parameters nobody knows
+> create role cal login password 'pw'
+-- CREATE ROLE
+
+> grant all on schema public to public
+-- GRANT
+
+\login cal
+
+> alter role cal set my.thing = 'x'
+ERROR 42501: permission denied to set parameter "my.thing"
+
+> alter role cal set auto_explain.log_min_duration = 0
+ERROR 42501: permission denied to set parameter "auto_explain.log_min_duration"
+
+> create function f1() returns text language sql set my.thing = 'a' as 'select 1::text'
+ERROR 42501: permission denied to set parameter "my.thing"
+
+> do $$ declare x text; begin execute 'show data_directory' into x; end $$
+ERROR 42501: permission denied to examine "data_directory"
+DETAIL: Only roles with privileges of the "pg_read_all_settings" role may examine this parameter.
+CONTEXT: SQL statement "show data_directory"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at EXECUTE
+
+> set my.thing = 'x'
+-- SET
+
+> show my.thing
+my.thing:text
+x
+-- SHOW
+
+\login postgres
+
+> alter role cal set my.thing = 'y'
+-- ALTER ROLE
+
+\login cal
+
+> show my.thing
+my.thing:text
+y
+-- SHOW
+
+> alter role cal reset my.thing
+ERROR 42501: permission denied to set parameter "my.thing"
+
+> alter role cal reset all
+-- ALTER ROLE
+
+> select rolconfig from pg_roles where rolname = 'cal'
+rolconfig:text[]
+{my.thing=y}
+-- SELECT 1
+
+\db the login decides, the most specific setting wins
+> create role cal login password 'pw'
+-- CREATE ROLE
+
+> create role bob login superuser password 'pw'
+-- CREATE ROLE
+
+> create role mem
+-- CREATE ROLE
+
+> alter role cal in database acting_role set work_mem = '1MB'
+-- ALTER ROLE
+
+> alter role cal set work_mem = '2MB'
+-- ALTER ROLE
+
+> alter role cal set role = 'mem'
+-- ALTER ROLE
+
+> alter role cal in database acting_role set role = 'cal'
+-- ALTER ROLE
+
+> grant mem to cal
+-- GRANT ROLE
+
+> alter database acting_role set work_mem = '3MB'
+-- ALTER DATABASE
+
+> alter database acting_role set log_statement = 'none'
+-- ALTER DATABASE
+
+\login cal
+
+> show work_mem
+work_mem:text
+1MB
+-- SHOW
+
+> show log_statement
+log_statement:text
+none
+-- SHOW
+
+> select current_user
+current_user:name
+cal
+-- SELECT 1
+
+\login bob
+
+> show work_mem
+work_mem:text
+3MB
+-- SHOW
+
+> set session authorization cal
+-- SET
+
+> set session authorization mem
+-- SET
+
+> select current_user, session_user
+current_user:name | session_user:name
+mem | mem
+-- SELECT 1
+
+> set session authorization postgres
+-- SET
+
+> reset session authorization
+-- RESET
+
+> select current_user, session_user
+current_user:name | session_user:name
+bob | bob
+-- SELECT 1
+
+\db after its own changes, rights taken away by others count
+> create role cal login createrole password 'pw'
+-- CREATE ROLE
+
+> create role bob login superuser password 'pw'
+-- CREATE ROLE
+
+> create role mem
+-- CREATE ROLE
+
+> create role own
+-- CREATE ROLE
+
+> grant mem, own to cal
+-- GRANT ROLE
+
+> grant all on schema public to public
+-- GRANT
+
+> grant create on database acting_role to cal
+-- GRANT
+
+> grant set on parameter log_statement to cal
+-- GRANT
+
+\login cal
+
+> begin
+-- BEGIN
+
+> create table t1(a int)
+-- CREATE TABLE
+
+> set role mem
+-- SET
+
+> reset role
+-- RESET
+
+> set local log_statement = 'all'
+-- SET
+
+\second revoke mem from cal; revoke set on parameter log_statement from cal
+-- REVOKE ROLE
+-- REVOKE
+
+> create table t3(a int)
+-- CREATE TABLE
+
+> savepoint a
+-- SAVEPOINT
+
+> set role mem
+ERROR 42501: permission denied to set role "mem"
+
+> rollback to a
+-- ROLLBACK
+
+> select set_config('role', 'mem', false)
+ERROR 42501: permission denied to set role "mem"
+
+> rollback to a
+-- ROLLBACK
+
+> set local log_statement = 'none'
+ERROR 42501: permission denied to set parameter "log_statement"
+
+> rollback to a
+-- ROLLBACK
+
+> select set_config('log_statement', 'none', true)
+ERROR 42501: permission denied to set parameter "log_statement"
+
+> rollback to a
+-- ROLLBACK
+
+> do $$ begin set role mem; end $$
+ERROR 42501: permission denied to set role "mem"
+CONTEXT: SQL statement "set role mem"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at SQL statement
+
+> rollback to a
+-- ROLLBACK
+
+> set role own
+-- SET
+
+> select current_user
+current_user:name
+own
+-- SELECT 1
+
+> rollback
+-- ROLLBACK
+
+\second grant mem to cal
+-- GRANT ROLE
+
+> begin
+-- BEGIN
+
+> create role later
+-- CREATE ROLE
+
+> grant later to cal
+-- GRANT ROLE
+
+> set role later
+-- SET
+
+> select current_user
+current_user:name
+later
+-- SELECT 1
+
+> reset role
+-- RESET
+
+\second revoke mem from cal
+-- REVOKE ROLE
+
+> create temp table t4(a int)
+-- CREATE TABLE
+
+> set role later
+-- SET
+
+> select current_user
+current_user:name
+later
+-- SELECT 1
+
+> reset role
+-- RESET
+
+> savepoint a
+-- SAVEPOINT
+
+> set role mem
+ERROR 42501: permission denied to set role "mem"
+
+> rollback to a
+-- ROLLBACK
+
+> commit
+-- COMMIT
+
+> set role later
+-- SET
+
+> select current_user
+current_user:name
+later
+-- SELECT 1
+
+> reset role
+-- RESET
+
+\login bob
+
+> begin
+-- BEGIN
+
+> create table t2(a int)
+-- CREATE TABLE
+
+\second alter role bob nosuperuser
+-- ALTER ROLE
+
+> savepoint a
+-- SAVEPOINT
+
+> set session authorization postgres
+ERROR 42501: permission denied to set session authorization "postgres"
+
+> rollback to a
+-- ROLLBACK
+
+> set log_statement = 'none'
+ERROR 42501: permission denied to set parameter "log_statement"
+
+> rollback to a
+-- ROLLBACK
+
+> set role mem
+ERROR 42501: permission denied to set role "mem"
+
+> rollback
+-- ROLLBACK
+
+> select current_user, session_user
+current_user:name | session_user:name
+bob | bob
+-- SELECT 1
+
+\db stored within a definer function, libraries, FROM CURRENT
+> create role cal login password 'pw'
+-- CREATE ROLE
+
+> create role mem
+-- CREATE ROLE
+
+> grant mem to cal
+-- GRANT ROLE
+
+> grant all on schema public to public
+-- GRANT
+
+\login cal
+
+> create function d1() returns void language plpgsql security definer as $$ begin alter role cal set role = mem; end $$
+-- CREATE FUNCTION
+
+> select d1()
+ERROR 42501: cannot set parameter "role" within security-definer function
+CONTEXT: SQL statement "alter role cal set role = mem"
+CONTEXT: PL/pgSQL function d1() line 1 at SQL statement
+
+> create function d2() returns void language plpgsql security definer as $$ begin alter role cal reset role; end $$
+-- CREATE FUNCTION
+
+> alter role cal set role = mem
+-- ALTER ROLE
+
+> select d2()
+ERROR 42501: cannot set parameter "role" within security-definer function
+CONTEXT: SQL statement "alter role cal reset role"
+CONTEXT: PL/pgSQL function d2() line 1 at SQL statement
+
+> alter role cal reset role
+-- ALTER ROLE
+
+> select d2()
+d2:void
+
+-- SELECT 1
+
+> create function d3() returns void language plpgsql security definer as $$ begin alter function d1() set role = mem; end $$
+-- CREATE FUNCTION
+
+> select d3()
+ERROR 42501: cannot set parameter "role" within security-definer function
+CONTEXT: SQL statement "alter function d1() set role = mem"
+CONTEXT: PL/pgSQL function d3() line 1 at SQL statement
+
+> select rolconfig from pg_roles where rolname = 'cal'
+rolconfig:text[]
+NULL
+-- SELECT 1
+
+> load 'auto_explain'
+ERROR 42501: access to library "auto_explain" is not allowed
+
+> load '$libdir/auto_explain'
+ERROR 42501: access to library "$libdir/auto_explain" is not allowed
+
+> load '$libdir/plugins/a/b'
+ERROR 42501: access to library "$libdir/plugins/a/b" is not allowed
+
+> create function f1() returns int language sql set data_directory from current as 'select 1'
+ERROR 42501: permission denied to examine "data_directory"
+DETAIL: Only roles with privileges of the "pg_read_all_settings" role may examine this parameter.
+
+> set data_directory from current
+ERROR 42501: permission denied to examine "data_directory"
+DETAIL: Only roles with privileges of the "pg_read_all_settings" role may examine this parameter.
+
+> create function f2() returns int language sql set work_mem = '1MB' as 'select 1'
+-- CREATE FUNCTION
+
+> alter function f2() reset my.thing
+ERROR 42501: permission denied to set parameter "my.thing"
+
+> alter function f2() reset nothing
+ERROR 42704: unrecognized configuration parameter "nothing"
+
+> alter function f2() reset log_statement
+ERROR 42501: permission denied to set parameter "log_statement"
+
+> alter function f2() reset work_mem
+-- ALTER FUNCTION
+
+> alter role cal set work_mem = '1MB'
+-- ALTER ROLE
+
+> alter role cal reset my.thing
+ERROR 42501: permission denied to set parameter "my.thing"
+
+> alter role cal reset nothing
+ERROR 42704: unrecognized configuration parameter "nothing"
+
+> alter role cal reset log_statement
+ERROR 42501: permission denied to set parameter "log_statement"
+
+> alter role all set work_mem = '1MB'
+ERROR 42501: permission denied to alter setting
+DETAIL: Only roles with the SUPERUSER attribute may alter settings globally.
+
+> set auto_explain.log_analyze = on
+-- SET
+
+> show auto_explain.log_analyze
+auto_explain.log_analyze:text
+on
+-- SHOW
+
+\db a library doesn't take what an ordinary role set before it was loaded
+> create role cal login password 'pw'
+-- CREATE ROLE
+
+\login postgres
+
+> set session authorization cal
+-- SET
+
+> set auto_explain.log_level = 'notice'
+-- SET
+
+> reset session authorization
+-- RESET
+
+> begin
+-- BEGIN
+
+> set local auto_explain.log_level = 'debug1'
+-- SET
+
+> commit
+-- COMMIT
+
+> set auto_explain.log_nested_statements = on
+-- SET
+
+> load 'auto_explain'
+WARNING 42501: permission denied to set parameter "auto_explain.log_level"
+-- LOAD
+
+> show auto_explain.log_level
+auto_explain.log_level:text
+log
+-- SHOW
+
+> show auto_explain.log_nested_statements
+auto_explain.log_nested_statements:text
+on
+-- SHOW
+
+\login cal auto_explain.log_min_duration=7
+
+> load '$libdir/plugins/auto_explain'
+WARNING 42501: permission denied to set parameter "auto_explain.log_min_duration"
+-- LOAD
+
+> show auto_explain.log_min_duration
+auto_explain.log_min_duration:text
+-1
+-- SHOW
+
+\login cal auto_explain.log_min_duration=7
+
+> reset auto_explain.log_min_duration
+-- RESET
+
+> load '$libdir/plugins/auto_explain'
+WARNING 42501: permission denied to set parameter "auto_explain.log_min_duration"
+-- LOAD
+
+> show auto_explain.log_min_duration
+auto_explain.log_min_duration:text
+-1
+-- SHOW
+
+\login cal auto_explain.log_min_duration=7
+
+> set auto_explain.log_min_duration = 9
+-- SET
+
+> reset auto_explain.log_min_duration
+-- RESET
+
+> load '$libdir/plugins/auto_explain'
+WARNING 42501: permission denied to set parameter "auto_explain.log_min_duration"
+-- LOAD
+
+> show auto_explain.log_min_duration
+auto_explain.log_min_duration:text
+-1
+-- SHOW
+
+\login cal auto_explain.log_min_duration=7
+
+> set auto_explain.log_min_duration = 9
+-- SET
+
+> load '$libdir/plugins/auto_explain'
+WARNING 42501: permission denied to set parameter "auto_explain.log_min_duration"
+WARNING 42501: permission denied to set parameter "auto_explain.log_min_duration"
+-- LOAD
+
+> show auto_explain.log_min_duration
+auto_explain.log_min_duration:text
+-1
+-- SHOW
+
+\login cal auto_explain.log_min_duration=7
+
+\second alter role cal superuser
+-- ALTER ROLE
+
+> set auto_explain.log_min_duration = 9
+-- SET
+
+\second alter role cal nosuperuser
+-- ALTER ROLE
+
+> load '$libdir/plugins/auto_explain'
+WARNING 42501: permission denied to set parameter "auto_explain.log_min_duration"
+-- LOAD
+
+> show auto_explain.log_min_duration
+auto_explain.log_min_duration:text
+9ms
+-- SHOW
+
+> reset auto_explain.log_min_duration
+ERROR 42501: permission denied to set parameter "auto_explain.log_min_duration"
+
+> show auto_explain.log_min_duration
+auto_explain.log_min_duration:text
+9ms
+-- SHOW
+
+\login cal auto_explain.log_min_duration=7
+
+\second alter role cal superuser
+-- ALTER ROLE
+
+> set auto_explain.log_min_duration = 9
+-- SET
+
+> reset auto_explain.log_min_duration
+-- RESET
+
+\second alter role cal nosuperuser
+-- ALTER ROLE
+
+> load '$libdir/plugins/auto_explain'
+WARNING 42501: permission denied to set parameter "auto_explain.log_min_duration"
+-- LOAD
+
+> show auto_explain.log_min_duration
+auto_explain.log_min_duration:text
+-1
+-- SHOW
+
+\login cal
+
+> set auto_explain.log_min_duration = 9
+-- SET
+
+> reset auto_explain.log_min_duration
+-- RESET
+
+> load '$libdir/plugins/auto_explain'
+-- LOAD
+
+> show auto_explain.log_min_duration
+auto_explain.log_min_duration:text
+-1
+-- SHOW
+
+\login cal
+
+> begin
+-- BEGIN
+
+> set auto_explain.log_min_duration = 9
+-- SET
+
+> commit
+-- COMMIT
+
+> begin
+-- BEGIN
+
+> reset auto_explain.log_min_duration
+-- RESET
+
+> rollback
+-- ROLLBACK
+
+> load '$libdir/plugins/auto_explain'
+WARNING 42501: permission denied to set parameter "auto_explain.log_min_duration"
+-- LOAD
+
+> show auto_explain.log_min_duration
+auto_explain.log_min_duration:text
+-1
+-- SHOW
+
+\login cal auto_explain.log_min_duration=7
+
+> reset all
+-- RESET
+
+> load '$libdir/plugins/auto_explain'
+WARNING 42501: permission denied to set parameter "auto_explain.log_min_duration"
+-- LOAD
+
+> show auto_explain.log_min_duration
+auto_explain.log_min_duration:text
+-1
+-- SHOW
+

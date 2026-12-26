@@ -1,0 +1,158 @@
+> CREATE TABLE a361u (id int PRIMARY KEY, e int NOT NULL, c float8, t text) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a361u SELECT g, (g * 37) % 11, g / 7.0, 'row ' || g FROM generate_series(1, 300) g
+-- INSERT 0 300
+
+> ANALYZE a361u
+-- ANALYZE
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT 1 FROM (SELECT count(*) OVER () FROM a361u) s
+QUERY PLAN:text
+Subquery Scan on s
+  ->  Seq Scan on a361u
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT id FROM (SELECT id, count(*) OVER (PARTITION BY e) c FROM a361u) s
+QUERY PLAN:text
+Subquery Scan on s
+  ->  Seq Scan on a361u
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT id FROM (SELECT id, row_number() OVER (ORDER BY e) rn, count(*) OVER (PARTITION BY e) c FROM a361u) s
+QUERY PLAN:text
+Subquery Scan on s
+  ->  Seq Scan on a361u
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT id, rn FROM (SELECT id, row_number() OVER (ORDER BY e) rn, count(*) OVER (PARTITION BY id) c FROM a361u) s
+QUERY PLAN:text
+Subquery Scan on s
+  ->  WindowAgg
+        Window: w1 AS (ORDER BY a361u.e ROWS UNBOUNDED PRECEDING)
+        ->  Sort
+              Sort Key: a361u.e
+              ->  Seq Scan on a361u
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT id FROM (SELECT id, sum(random()) OVER () c FROM a361u) s
+QUERY PLAN:text
+Subquery Scan on s
+  ->  WindowAgg
+        Window: w1 AS ()
+        ->  Seq Scan on a361u
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM (SELECT id, lag(id) OVER (ORDER BY e) c FROM a361u) s
+QUERY PLAN:text
+Aggregate
+  ->  Seq Scan on a361u
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT x.id FROM a361u x JOIN (SELECT id, count(*) OVER (PARTITION BY e) c FROM a361u) s ON s.id = x.id
+QUERY PLAN:text
+Hash Join
+  Hash Cond: (a361u.id = x.id)
+  ->  Seq Scan on a361u
+  ->  Hash
+        ->  Seq Scan on a361u x
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT r % 3, count(*) FROM (SELECT id, row_number() OVER (ORDER BY c) AS r FROM a361u) s GROUP BY r % 3
+QUERY PLAN:text
+HashAggregate
+  Group Key: (s.r % '3'::bigint)
+  ->  Subquery Scan on s
+        ->  WindowAgg
+              Window: w1 AS (ORDER BY a361u.c ROWS UNBOUNDED PRECEDING)
+              ->  Sort
+                    Sort Key: a361u.c
+                    ->  Seq Scan on a361u
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT sum(r), count(DISTINCT id) FROM (SELECT id, row_number() OVER (ORDER BY c) AS r FROM a361u) s
+QUERY PLAN:text
+Aggregate
+  ->  Sort
+        Sort Key: s.id
+        ->  Subquery Scan on s
+              ->  WindowAgg
+                    Window: w1 AS (ORDER BY a361u.c ROWS UNBOUNDED PRECEDING)
+                    ->  Sort
+                          Sort Key: a361u.c
+                          ->  Seq Scan on a361u
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT id, r FROM (SELECT id, row_number() OVER (ORDER BY c) AS r FROM a361u) s ORDER BY r
+QUERY PLAN:text
+Sort
+  Sort Key: s.r
+  ->  Subquery Scan on s
+        ->  WindowAgg
+              Window: w1 AS (ORDER BY a361u.c ROWS UNBOUNDED PRECEDING)
+              ->  Sort
+                    Sort Key: a361u.c
+                    ->  Seq Scan on a361u
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT id FROM (SELECT id, row_number() OVER (ORDER BY c) AS r FROM a361u) s WHERE r = 5
+QUERY PLAN:text
+Subquery Scan on s
+  Filter: (s.r = 5)
+  ->  WindowAgg
+        Window: w1 AS (ORDER BY a361u.c ROWS UNBOUNDED PRECEDING)
+        Run Condition: (row_number() OVER w1 <= 5)
+        ->  Sort
+              Sort Key: a361u.c
+              ->  Seq Scan on a361u
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT id, r FROM (SELECT id, row_number() OVER (ORDER BY c) AS r FROM a361u) s WHERE id % 2 = 0 ORDER BY r
+QUERY PLAN:text
+Sort
+  Sort Key: s.r
+  ->  Subquery Scan on s
+        Filter: ((s.id % 2) = 0)
+        ->  WindowAgg
+              Window: w1 AS (ORDER BY a361u.c ROWS UNBOUNDED PRECEDING)
+              ->  Sort
+                    Sort Key: a361u.c
+                    ->  Seq Scan on a361u
+-- EXPLAIN
+
+> SELECT id FROM (SELECT id, count(*) OVER (PARTITION BY e) c FROM a361u) s LIMIT 5
+id:int4
+1
+2
+3
+4
+5
+-- SELECT 5
+
+> SELECT id, rn FROM (SELECT id, row_number() OVER (ORDER BY e, id) rn, count(*) OVER (PARTITION BY id) c FROM a361u) s LIMIT 5
+id:int4 | rn:int8
+11 | 1
+22 | 2
+33 | 3
+44 | 4
+55 | 5
+-- SELECT 5
+
+> SELECT count(*), sum(id) FROM (SELECT id, lag(id) OVER (ORDER BY e) c FROM a361u) s
+count:int8 | sum:int8
+300 | 45150
+-- SELECT 1
+
+> SELECT id, c FROM (SELECT id, count(*) OVER (PARTITION BY e) c FROM a361u) s ORDER BY id LIMIT 3
+id:int4 | c:int8
+1 | 28
+2 | 28
+3 | 28
+-- SELECT 3
+
+> DROP TABLE a361u
+-- DROP TABLE
+

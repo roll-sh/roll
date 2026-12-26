@@ -1,0 +1,401 @@
+> CREATE TABLE a361y_t (id int, k int, a int[], j jsonb) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a361y_t SELECT i, i % 5, ARRAY[i, i + 1], jsonb_build_object('a', i) FROM generate_series(1, 400) i
+-- INSERT 0 400
+
+> CREATE TABLE a361y_u (id int PRIMARY KEY, v int, t text) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a361y_u SELECT i, 0, 'x' FROM generate_series(1, 5) i
+-- INSERT 0 5
+
+> SELECT count(*) FILTER (WHERE (ctid::text::point)[0] >= 88) FROM a361y_t
+count:int8
+0
+-- SELECT 1
+
+> SELECT count(*) FILTER (WHERE ctid > '(0,50)') FROM a361y_t
+count:int8
+350
+-- SELECT 1
+
+> SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY id) FILTER (WHERE ctid > '(0,50)') FROM a361y_t
+percentile_disc:int4
+225
+-- SELECT 1
+
+> SELECT count(*) FILTER (WHERE ctid > '(0,50)') OVER (PARTITION BY k) FROM a361y_t ORDER BY id LIMIT 1
+count:int8
+70
+-- SELECT 1
+
+> SELECT max(id) FILTER (WHERE tableoid = 'a361y_t'::regclass AND cmin IS NOT NULL AND xmin IS NOT NULL) FROM a361y_t
+max:int4
+400
+-- SELECT 1
+
+> SELECT string_agg(id::text, ',' ORDER BY id) FILTER (WHERE ctid < '(0,4)') FROM a361y_t
+string_agg:text
+1,2,3
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FILTER (WHERE ctid > '(0,50)') FROM a361y_t
+QUERY PLAN:text
+Aggregate
+  ->  Seq Scan on a361y_t
+-- EXPLAIN
+
+> SELECT ARRAY[ctid] FROM a361y_t ORDER BY id LIMIT 1
+array:1010
+{"(0,1)"}
+-- SELECT 1
+
+> SELECT (ARRAY[ctid::text])[1], ARRAY[[ctid, ctid]] FROM a361y_t ORDER BY id LIMIT 1
+array:text | array:1010
+(0,1) | {{"(0,1)","(0,1)"}}
+-- SELECT 1
+
+> SELECT a[(ctid::text::point)[1]::int] FROM a361y_t ORDER BY id LIMIT 2
+a:int4
+1
+3
+-- SELECT 2
+
+> SELECT a[1:(ctid::text::point)[1]::int] FROM a361y_t ORDER BY id LIMIT 2
+a:int4[]
+{1}
+{2,3}
+-- SELECT 2
+
+> SELECT ROW(ARRAY[ctid], 1)::text, NULLIF(ARRAY[ctid], ARRAY['(0,9)'::tid]) FROM a361y_t ORDER BY id LIMIT 1
+row:text | nullif:1010
+("{""(0,1)""}",1) | {"(0,1)"}
+-- SELECT 1
+
+> SELECT (SELECT ARRAY[t.ctid]) FROM a361y_t t ORDER BY id LIMIT 1
+array:1010
+{"(0,1)"}
+-- SELECT 1
+
+> SELECT CASE ctid WHEN '(0,1)' THEN 1 ELSE 0 END FROM a361y_t ORDER BY id LIMIT 2
+case:int4
+1
+0
+-- SELECT 2
+
+> SELECT id FROM a361y_t WHERE ctid IN (SELECT '(0,2)'::tid) ORDER BY id
+id:int4
+2
+-- SELECT 1
+
+> SELECT id FROM a361y_t WHERE ctid = ANY (SELECT '(0,3)'::tid) ORDER BY id
+id:int4
+3
+-- SELECT 1
+
+> SELECT make_interval(secs => (ctid::text::point)[1]) FROM a361y_t ORDER BY id LIMIT 1
+make_interval:interval
+00:00:01
+-- SELECT 1
+
+> SELECT count(*) FROM a361y_t GROUP BY GROUPING SETS ((ctid > '(0,50)'), ()) ORDER BY 1
+count:int8
+50
+350
+400
+-- SELECT 3
+
+> SELECT GROUPING(ctid), count(*) FROM a361y_t WHERE id < 3 GROUP BY ROLLUP (ctid) ORDER BY 1, 2
+grouping:int4 | count:int8
+0 | 1
+0 | 1
+1 | 2
+-- SELECT 3
+
+> SELECT count(*) FROM a361y_t WHERE id < 3 GROUP BY CUBE (ctid) ORDER BY 1
+count:int8
+1
+1
+2
+-- SELECT 3
+
+> SELECT count(*) FROM a361y_t GROUP BY GROUPING SETS ((k), (k, (ctid::text::point)[0])) ORDER BY 1 DESC LIMIT 1
+count:int8
+80
+-- SELECT 1
+
+> SELECT DISTINCT ON ((ctid::text::point)[0]) id FROM a361y_t ORDER BY (ctid::text::point)[0], id
+id:int4
+1
+89
+177
+265
+353
+-- SELECT 5
+
+> SELECT id FROM a361y_t ORDER BY id LIMIT (SELECT count(ctid) FROM a361y_u WHERE id < 3)
+id:int4
+1
+2
+-- SELECT 2
+
+> SELECT id FROM a361y_t ORDER BY id OFFSET (SELECT count(ctid) FROM a361y_u) LIMIT 1
+id:int4
+6
+-- SELECT 1
+
+> SELECT sum(id) OVER (ORDER BY id ROWS BETWEEN (SELECT count(ctid) FROM a361y_u WHERE id < 3) PRECEDING AND CURRENT ROW) FROM a361y_t ORDER BY id LIMIT 3
+sum:int8
+1
+3
+6
+-- SELECT 3
+
+> SELECT count(*) FROM a361y_t TABLESAMPLE BERNOULLI (100) REPEATABLE ((SELECT count(ctid) FROM a361y_u))
+count:int8
+400
+-- SELECT 1
+
+> VALUES ('v', (SELECT max(ctid) FROM a361y_u))
+column1:text | column2:27
+v | (0,5)
+-- SELECT 1
+
+> SELECT x FROM a361y_t t, LATERAL (VALUES (t.ctid)) v(x) ORDER BY id LIMIT 1
+x:27
+(0,1)
+-- SELECT 1
+
+> SELECT x FROM a361y_t t, LATERAL generate_series(1, (t.ctid::text::point)[1]::int) x ORDER BY id, x LIMIT 3
+x:int4
+1
+1
+2
+-- SELECT 3
+
+> SELECT xmlelement(NAME a, ctid::text), xmlforest(ctid::text AS c) FROM a361y_t ORDER BY id LIMIT 1
+xmlelement:xml | xmlforest:xml
+<a>(0,1)</a> | <c>(0,1)</c>
+-- SELECT 1
+
+> SELECT xmlelement(NAME a, xmlattributes(ctid::text AS c)) FROM a361y_t ORDER BY id LIMIT 1
+xmlelement:xml
+<a c="(0,1)"/>
+-- SELECT 1
+
+> SELECT xmlserialize(CONTENT xmlforest(ctid::text AS c) AS text) FROM a361y_t ORDER BY id LIMIT 1
+xmlserialize:text
+<c>(0,1)</c>
+-- SELECT 1
+
+> SELECT x.* FROM a361y_t t, XMLTABLE('/r' PASSING xmlelement(NAME r, t.ctid::text) COLUMNS c text PATH '.') x ORDER BY id LIMIT 1
+c:text
+(0,1)
+-- SELECT 1
+
+> SELECT x.* FROM a361y_t t, XMLTABLE('/r' PASSING ('<r/>'::xml) COLUMNS c text PATH 'x' DEFAULT t.ctid::text) x ORDER BY id LIMIT 1
+c:text
+(0,1)
+-- SELECT 1
+
+> SELECT JSON_OBJECT('c': ctid::text), JSON_ARRAY(ctid::text, id) FROM a361y_t ORDER BY id LIMIT 1
+json_object:json | json_array:json
+{"c" : "(0,1)"} | ["(0,1)", 1]
+-- SELECT 1
+
+> SELECT JSON_ARRAY(SELECT ctid::text FROM a361y_u ORDER BY id LIMIT 2)
+json_array:json
+["(0,1)", "(0,2)"]
+-- SELECT 1
+
+> SELECT JSON_OBJECTAGG(id: ctid::text), JSON_ARRAYAGG(ctid::text ORDER BY id) FROM a361y_u
+json_objectagg:json | json_arrayagg:json
+{ "1" : "(0,1)", "2" : "(0,2)", "3" : "(0,3)", "4" : "(0,4)", "5" : "(0,5)" } | ["(0,1)", "(0,2)", "(0,3)", "(0,4)", "(0,5)"]
+-- SELECT 1
+
+> SELECT JSON_ARRAYAGG(id ORDER BY ctid DESC), JSON_ARRAYAGG(id) FILTER (WHERE ctid > '(0,2)') FROM a361y_u
+json_arrayagg:json | json_arrayagg:json
+[5, 4, 3, 2, 1] | [5, 4, 3]
+-- SELECT 1
+
+> SELECT JSON_OBJECTAGG(id: v) FILTER (WHERE ctid > '(0,2)') FROM a361y_u
+json_objectagg:json
+{ "3" : 0, "4" : 0, "5" : 0 }
+-- SELECT 1
+
+> SELECT JSON_VALUE(j, '$.a' PASSING ctid::text AS c), JSON_QUERY(jsonb_build_object('c', ctid::text), '$.c') FROM a361y_t ORDER BY id LIMIT 1
+json_value:text | json_query:jsonb
+1 | "(0,1)"
+-- SELECT 1
+
+> SELECT JSON_EXISTS(j, '$.a ? (@ == $x)' PASSING (ctid::text::point)[1]::int AS x) FROM a361y_t ORDER BY id LIMIT 1
+json_exists:bool
+t
+-- SELECT 1
+
+> SELECT ctid::text IS JSON, JSON_SCALAR(ctid::text), JSON_SERIALIZE(JSON_SCALAR(ctid::text)) FROM a361y_t ORDER BY id LIMIT 1
+?column?:bool | json_scalar:json | json_serialize:text
+f | "(0,1)" | "(0,1)"
+-- SELECT 1
+
+> SELECT JSON(('"' || ctid::text || '"')) FROM a361y_t ORDER BY id LIMIT 1
+json:json
+"(0,1)"
+-- SELECT 1
+
+> SELECT x.* FROM a361y_t t, JSON_TABLE(jsonb_build_object('c', t.ctid::text), '$' COLUMNS (c text PATH '$.c')) x ORDER BY id LIMIT 1
+c:text
+(0,1)
+-- SELECT 1
+
+> SELECT x.* FROM a361y_t t, JSON_TABLE(j, '$' PASSING t.ctid::text AS p COLUMNS (c int PATH '$.a')) x ORDER BY id LIMIT 1
+c:int4
+1
+-- SELECT 1
+
+> WITH w AS (SELECT ARRAY[ctid] AS c FROM a361y_u WHERE id = 1) SELECT * FROM w
+c:1010
+{"(0,1)"}
+-- SELECT 1
+
+> PREPARE a361y_p AS SELECT count(*) FILTER (WHERE ctid > '(0,50)') FROM a361y_t
+-- PREPARE
+
+> EXECUTE a361y_p
+count:int8
+350
+-- SELECT 1
+
+> DEALLOCATE a361y_p
+-- DEALLOCATE
+
+> CREATE TABLE a361y_c AS SELECT ARRAY[ctid] AS c FROM a361y_u WHERE id = 1
+-- SELECT 1
+
+> SELECT * FROM a361y_c
+c:1010
+{"(0,1)"}
+-- SELECT 1
+
+> CREATE VIEW a361y_v AS SELECT count(*) FILTER (WHERE ctid > '(0,2)') AS c FROM a361y_u
+-- CREATE VIEW
+
+> SELECT * FROM a361y_v
+c:int8
+3
+-- SELECT 1
+
+> BEGIN
+-- BEGIN
+
+> DECLARE a361y_cur CURSOR FOR SELECT ARRAY[ctid] FROM a361y_u ORDER BY id
+-- DECLARE CURSOR
+
+> FETCH 2 FROM a361y_cur
+array:1010
+{"(0,1)"}
+{"(0,2)"}
+-- FETCH 2
+
+> COMMIT
+-- COMMIT
+
+> COPY (SELECT ARRAY[ctid] FROM a361y_u WHERE id = 1) TO STDOUT
+copy:text
+{"(0,1)"}
+-- COPY 1
+
+> INSERT INTO a361y_u VALUES (11, (SELECT count(ctid)::int FROM a361y_t), 'i') RETURNING v
+v:int4
+400
+-- INSERT 0 1
+
+> WITH w AS (INSERT INTO a361y_u VALUES (12, 0, 'w') RETURNING ARRAY[ctid::text] AS c) SELECT array_length(c, 1) FROM w
+array_length:int4
+1
+-- SELECT 1
+
+> INSERT INTO a361y_u VALUES (1, 1, 'c') ON CONFLICT (id) DO UPDATE SET v = a361y_u.v + 1 WHERE a361y_u.ctid IS NOT NULL RETURNING v
+v:int4
+1
+-- INSERT 0 1
+
+> INSERT INTO a361y_u VALUES (2, 0, 'c') ON CONFLICT (id) DO UPDATE SET t = a361y_u.ctid::text RETURNING t
+t:text
+(0,2)
+-- INSERT 0 1
+
+> INSERT INTO a361y_u VALUES (3, 0, 'c') ON CONFLICT (id) DO UPDATE SET t = 'u' WHERE a361y_u.xmin IS NOT NULL AND a361y_u.cmin IS NOT NULL RETURNING t
+t:text
+u
+-- INSERT 0 1
+
+> INSERT INTO a361y_u VALUES (12, 0, 'c') ON CONFLICT (id) DO UPDATE SET t = 'n' WHERE a361y_u.ctid = '(9,9)' RETURNING t
+t:text
+-- INSERT 0 0
+
+> INSERT INTO a361y_u AS u VALUES (12, 0, 'c') ON CONFLICT (id) DO UPDATE SET v = (u.ctid::text::point)[0]::int + excluded.id, t = u.tableoid::regclass::text RETURNING v, t, (old.ctid::text::point)[0], new.v
+v:int4 | t:text | ctid:float8 | v:int4
+12 | a361y_u | 0 | 12
+-- INSERT 0 1
+
+> INSERT INTO a361y_u VALUES (3, 0, 'c') ON CONFLICT (id) DO UPDATE SET t = 'e' WHERE excluded.ctid IS NULL RETURNING t
+ERROR 42703: column excluded.ctid does not exist (at 85)
+HINT: Perhaps you meant to reference the column "excluded.id".
+
+> UPDATE a361y_u SET (v, t) = (SELECT 5, a361y_u.ctid::text) WHERE id = 4 RETURNING v, t
+v:int4 | t:text
+5 | (0,4)
+-- UPDATE 1
+
+> UPDATE a361y_t SET a[(ctid::text::point)[1]::int] = 0 WHERE id = 2 RETURNING a
+a:int4[]
+{2,0}
+-- UPDATE 1
+
+> DELETE FROM a361y_u WHERE id = 12 AND ARRAY[ctid] IS NOT NULL RETURNING id
+id:int4
+12
+-- DELETE 1
+
+> MERGE INTO a361y_u u USING (SELECT 5 AS id) n ON u.id = n.id WHEN MATCHED THEN UPDATE SET t = u.ctid::text RETURNING t
+t:text
+(0,5)
+-- MERGE 1
+
+> MERGE INTO a361y_u u USING (SELECT 14 AS id, ctid AS c FROM a361y_t WHERE id = 1) n ON u.id = n.id WHEN NOT MATCHED THEN INSERT VALUES (n.id, 0, n.c::text) RETURNING t
+t:text
+(0,1)
+-- MERGE 1
+
+> MERGE INTO a361y_u u USING (SELECT 11 AS id) n ON u.id = n.id AND u.ctid IS NOT NULL WHEN MATCHED THEN DELETE RETURNING u.id
+id:int4
+11
+-- MERGE 1
+
+> MERGE INTO a361y_u u USING (SELECT 4 AS id) n ON u.id = n.id WHEN MATCHED AND u.ctid IS NOT NULL THEN UPDATE SET v = 7
+ERROR 42P10: cannot use system column "ctid" in MERGE WHEN condition (at 79)
+
+> SELECT id, v, t FROM a361y_u ORDER BY id
+id:int4 | v:int4 | t:text
+1 | 1 | x
+2 | 0 | (0,2)
+3 | 0 | u
+4 | 5 | (0,4)
+5 | 0 | (0,5)
+14 | 0 | (0,1)
+-- SELECT 6
+
+> DROP VIEW a361y_v
+-- DROP VIEW
+
+> DROP TABLE a361y_c
+-- DROP TABLE
+
+> DROP TABLE a361y_u
+-- DROP TABLE
+
+> DROP TABLE a361y_t
+-- DROP TABLE
+

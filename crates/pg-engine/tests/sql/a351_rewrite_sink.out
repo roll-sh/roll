@@ -1,0 +1,223 @@
+> CREATE TABLE a351rw (id int NOT NULL, a int, c float8, t text)
+-- CREATE TABLE
+
+> INSERT INTO a351rw SELECT g, g % 1000, g / 8.0, repeat('x', g % 40) FROM generate_series(1, 60000) g
+-- INSERT 0 60000
+
+> CREATE UNIQUE INDEX a351rw_id ON a351rw (id)
+-- CREATE INDEX
+
+> CREATE INDEX a351rw_a ON a351rw (a)
+-- CREATE INDEX
+
+> DELETE FROM a351rw WHERE id % 10 = 3
+-- DELETE 6000
+
+> SET enable_seqscan = off
+-- SET
+
+> SET enable_bitmapscan = off
+-- SET
+
+> BEGIN
+-- BEGIN
+
+> ALTER TABLE a351rw ALTER COLUMN c TYPE numeric
+-- ALTER TABLE
+
+> SELECT count(*), sum(id), sum(c) FROM a351rw WHERE a = 7
+count:int8 | sum:int8 | sum:numeric
+60 | 1770420 | 221302.500
+-- SELECT 1
+
+> SELECT id, c, length(t) FROM a351rw WHERE id = 59999
+id:int4 | c:numeric | length:int4
+59999 | 7499.875 | 39
+-- SELECT 1
+
+> ALTER TABLE a351rw ADD COLUMN d int DEFAULT (random() * 0)::int + 5
+-- ALTER TABLE
+
+> SELECT count(*), sum(d) FROM a351rw WHERE id BETWEEN 1000 AND 2000
+count:int8 | sum:int8
+901 | 4505
+-- SELECT 1
+
+> SELECT ctid, id FROM a351rw WHERE id IN (1, 2, 59999, 60000) ORDER BY id
+ctid:27 | id:int4
+(0,1) | 1
+(0,2) | 2
+(472,23) | 59999
+(472,24) | 60000
+-- SELECT 4
+
+> COMMIT
+-- COMMIT
+
+> SELECT ctid, id FROM a351rw WHERE id IN (1, 2, 59999, 60000) ORDER BY id
+ctid:27 | id:int4
+(0,1) | 1
+(0,2) | 2
+(472,23) | 59999
+(472,24) | 60000
+-- SELECT 4
+
+> SELECT pg_relation_size('a351rw') / 8192 AS pages
+pages:int8
+512
+-- SELECT 1
+
+> SELECT relname, relpages, reltuples FROM pg_class WHERE relname LIKE 'a351rw%' ORDER BY 1
+relname:name | relpages:int4 | reltuples:float4
+a351rw | 512 | 54000
+a351rw_a | 47 | 54000
+a351rw_id | 150 | 54000
+-- SELECT 3
+
+> SELECT pg_relation_size('a351rw_id') / 8192 AS id_pages, pg_relation_size('a351rw_a') / 8192 AS a_pages
+id_pages:int8 | a_pages:int8
+150 | 47
+-- SELECT 1
+
+> ALTER TABLE a351rw ALTER COLUMN c TYPE float8, SET (fillfactor = 50)
+-- ALTER TABLE
+
+> SELECT pg_relation_size('a351rw') / 8192 AS pages
+pages:int8
+1024
+-- SELECT 1
+
+> SELECT ctid, id FROM a351rw WHERE id IN (1, 2, 59999, 60000) ORDER BY id
+ctid:27 | id:int4
+(0,1) | 1
+(0,2) | 2
+(967,40) | 59999
+(967,41) | 60000
+-- SELECT 4
+
+> SELECT count(*), sum(id), sum(d) FROM a351rw
+count:int8 | sum:int8 | sum:int8
+54000 | 1620042000 | 270000
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a351rw WHERE a BETWEEN 10 AND 12
+count:int8 | sum:int8
+180 | 5311980
+-- SELECT 1
+
+> BEGIN
+-- BEGIN
+
+> ALTER TABLE a351rw ALTER COLUMN a TYPE bigint
+-- ALTER TABLE
+
+> SELECT count(*) FROM a351rw WHERE a = 7
+count:int8
+60
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT pg_typeof(a), count(*) FROM a351rw WHERE a = 7 GROUP BY 1
+pg_typeof:regtype | count:int8
+integer | 60
+-- SELECT 1
+
+> BEGIN
+-- BEGIN
+
+> SAVEPOINT s
+-- SAVEPOINT
+
+> ALTER TABLE a351rw ALTER COLUMN a TYPE bigint
+-- ALTER TABLE
+
+> SELECT count(*) FROM a351rw WHERE a = 7
+count:int8
+60
+-- SELECT 1
+
+> ROLLBACK TO s
+-- ROLLBACK
+
+> SELECT pg_typeof(a), count(*) FROM a351rw WHERE a = 7 GROUP BY 1
+pg_typeof:regtype | count:int8
+integer | 60
+-- SELECT 1
+
+> COMMIT
+-- COMMIT
+
+> CLUSTER a351rw USING a351rw_a
+-- CLUSTER
+
+> SELECT count(*), sum(id) FROM a351rw WHERE a BETWEEN 10 AND 20
+count:int8 | sum:int8
+600 | 17709120
+-- SELECT 1
+
+> SELECT id, a FROM a351rw WHERE id = 50001
+id:int4 | a:int4
+50001 | 1
+-- SELECT 1
+
+> SELECT ctid, id, a FROM a351rw WHERE id IN (1000, 2000) ORDER BY id
+ctid:27 | id:int4 | a:int4
+(0,1) | 1000 | 0
+(0,2) | 2000 | 0
+-- SELECT 2
+
+> BEGIN
+-- BEGIN
+
+> CLUSTER a351rw USING a351rw_id
+-- CLUSTER
+
+> SELECT min(id), max(id), count(*) FROM a351rw WHERE id > 59000
+min:int4 | max:int4 | count:int8
+59001 | 60000 | 900
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT count(*), sum(id) FROM a351rw WHERE id > 59000
+count:int8 | sum:int8
+900 | 53550700
+-- SELECT 1
+
+> RESET enable_seqscan
+-- RESET
+
+> RESET enable_bitmapscan
+-- RESET
+
+> CREATE TABLE a351rwu (k float8)
+-- CREATE TABLE
+
+> INSERT INTO a351rwu SELECT g + 0.25 FROM generate_series(1, 30000) g
+-- INSERT 0 30000
+
+> INSERT INTO a351rwu VALUES (7.4)
+-- INSERT 0 1
+
+> CREATE UNIQUE INDEX a351rwu_k ON a351rwu (k)
+-- CREATE INDEX
+
+> ALTER TABLE a351rwu ALTER COLUMN k TYPE int
+ERROR 23505: could not create unique index "a351rwu_k"
+DETAIL: Key (k)=(7) is duplicated.
+OBJECTS: schema=public table=a351rwu constraint=a351rwu_k
+
+> SELECT count(*), min(k), max(k) FROM a351rwu
+count:int8 | min:float8 | max:float8
+30001 | 1.25 | 30000.25
+-- SELECT 1
+
+> DROP TABLE a351rwu
+-- DROP TABLE
+
+> DROP TABLE a351rw
+-- DROP TABLE
+

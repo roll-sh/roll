@@ -1,0 +1,245 @@
+> CREATE TABLE a361h_t (id int PRIMARY KEY, v int, filler char(84)) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a361h_t SELECT i, i, '' FROM generate_series(1, 100000) i
+-- INSERT 0 100000
+
+> ANALYZE a361h_t
+-- ANALYZE
+
+> SELECT pg_relation_size('a361h_t') >= 8 * 1024 * 1024 AS past_min_parallel_table_scan_size
+past_min_parallel_table_scan_size:bool
+t
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT v FROM a361h_t WHERE id = 77
+QUERY PLAN:text
+Index Scan using a361h_t_pkey on a361h_t
+  Index Cond: (id = 77)
+-- EXPLAIN
+
+> SELECT v FROM a361h_t WHERE id = 77
+v:int4
+77
+-- SELECT 1
+
+> SELECT v + 1, filler = '' FROM a361h_t WHERE id = 78 AND v > 0
+?column?:int4 | ?column?:bool
+79 | t
+-- SELECT 1
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT pg_stat_clear_snapshot()
+pg_stat_clear_snapshot:void
+
+-- SELECT 1
+
+> SELECT seq_scan, idx_scan FROM pg_stat_user_tables WHERE relname = 'a361h_t'
+seq_scan:int8 | idx_scan:int8
+1 | 2
+-- SELECT 1
+
+> UPDATE a361h_t SET v = v + 1 WHERE id = 5
+-- UPDATE 1
+
+> INSERT INTO a361h_t VALUES (100001, 1, '')
+-- INSERT 0 1
+
+> DELETE FROM a361h_t WHERE id = 100001
+-- DELETE 1
+
+> UPDATE a361h_t SET v = v + 1 WHERE v % 50000 = 0
+-- UPDATE 2
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT pg_stat_clear_snapshot()
+pg_stat_clear_snapshot:void
+
+-- SELECT 1
+
+> SELECT seq_scan, idx_scan FROM pg_stat_user_tables WHERE relname = 'a361h_t'
+seq_scan:int8 | idx_scan:int8
+2 | 4
+-- SELECT 1
+
+> SET parallel_setup_cost = 0
+-- SET
+
+> SET parallel_tuple_cost = 0
+-- SET
+
+> SET min_parallel_table_scan_size = 0
+-- SET
+
+> SET min_parallel_index_scan_size = 0
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT v FROM a361h_t WHERE id = 77
+QUERY PLAN:text
+Index Scan using a361h_t_pkey on a361h_t
+  Index Cond: (id = 77)
+-- EXPLAIN
+
+> SELECT v FROM a361h_t WHERE id = 77
+v:int4
+77
+-- SELECT 1
+
+> RESET min_parallel_table_scan_size
+-- RESET
+
+> RESET min_parallel_index_scan_size
+-- RESET
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT pg_stat_clear_snapshot()
+pg_stat_clear_snapshot:void
+
+-- SELECT 1
+
+> SELECT seq_scan, idx_scan FROM pg_stat_user_tables WHERE relname = 'a361h_t'
+seq_scan:int8 | idx_scan:int8
+2 | 5
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a361h_t WHERE v % 7 = 1
+QUERY PLAN:text
+Finalize Aggregate
+  ->  Gather
+        Workers Planned: 1
+        ->  Partial Aggregate
+              ->  Parallel Seq Scan on a361h_t
+                    Filter: ((v % 7) = 1)
+-- EXPLAIN
+
+> SELECT count(*) FROM a361h_t WHERE v % 7 = 1
+count:int8
+14286
+-- SELECT 1
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT pg_stat_clear_snapshot()
+pg_stat_clear_snapshot:void
+
+-- SELECT 1
+
+> SELECT seq_scan, idx_scan FROM pg_stat_user_tables WHERE relname = 'a361h_t'
+seq_scan:int8 | idx_scan:int8
+4 | 5
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT v FROM a361h_t WHERE v % 9973 = 1
+QUERY PLAN:text
+Gather
+  Workers Planned: 1
+  ->  Parallel Seq Scan on a361h_t
+        Filter: ((v % 9973) = 1)
+-- EXPLAIN
+
+> SELECT v FROM a361h_t WHERE v % 9973 = 1 ORDER BY v
+v:int4
+1
+9974
+19947
+29920
+39893
+49866
+59839
+69812
+79785
+89758
+99731
+-- SELECT 11
+
+> RESET parallel_setup_cost
+-- RESET
+
+> RESET parallel_tuple_cost
+-- RESET
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT pg_stat_clear_snapshot()
+pg_stat_clear_snapshot:void
+
+-- SELECT 1
+
+> SELECT seq_scan, idx_scan FROM pg_stat_user_tables WHERE relname = 'a361h_t'
+seq_scan:int8 | idx_scan:int8
+6 | 5
+-- SELECT 1
+
+> SET random_page_cost = 0.5
+-- SET
+
+> SET seq_page_cost = 0.5
+-- SET
+
+> SET parallel_setup_cost = 5
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT v FROM a361h_t WHERE id = 77
+QUERY PLAN:text
+Index Scan using a361h_t_pkey on a361h_t
+  Index Cond: (id = 77)
+-- EXPLAIN
+
+> SELECT v FROM a361h_t WHERE id = 77
+v:int4
+77
+-- SELECT 1
+
+> SET parallel_setup_cost = 20
+-- SET
+
+> SELECT v FROM a361h_t WHERE id = 80
+v:int4
+80
+-- SELECT 1
+
+> RESET random_page_cost
+-- RESET
+
+> RESET seq_page_cost
+-- RESET
+
+> RESET parallel_setup_cost
+-- RESET
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT pg_stat_clear_snapshot()
+pg_stat_clear_snapshot:void
+
+-- SELECT 1
+
+> SELECT seq_scan, idx_scan FROM pg_stat_user_tables WHERE relname = 'a361h_t'
+seq_scan:int8 | idx_scan:int8
+6 | 7
+-- SELECT 1
+
+> DROP TABLE a361h_t
+-- DROP TABLE
+

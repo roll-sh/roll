@@ -1,0 +1,566 @@
+> CREATE TABLE a362s_t (id int, g int, pad text)
+-- CREATE TABLE
+
+> INSERT INTO a362s_t SELECT i, i % 100, repeat('x', 40) FROM generate_series(1, 60000) i
+-- INSERT 0 60000
+
+> CREATE TABLE a362s_u (id int, w int)
+-- CREATE TABLE
+
+> INSERT INTO a362s_u SELECT i, i % 7 FROM generate_series(1, 20000) i
+-- INSERT 0 20000
+
+> CREATE TABLE a362s_p (id int, v int) PARTITION BY RANGE (id)
+-- CREATE TABLE
+
+> CREATE TABLE a362s_p1 PARTITION OF a362s_p FOR VALUES FROM (0) TO (5000)
+-- CREATE TABLE
+
+> CREATE TABLE a362s_p2 PARTITION OF a362s_p FOR VALUES FROM (5000) TO (12001)
+-- CREATE TABLE
+
+> INSERT INTO a362s_p SELECT i, i FROM generate_series(1, 12000) i
+-- INSERT 0 12000
+
+> ANALYZE a362s_t
+-- ANALYZE
+
+> ANALYZE a362s_u
+-- ANALYZE
+
+> ANALYZE a362s_p
+-- ANALYZE
+
+> SET parallel_setup_cost = 0
+-- SET
+
+> SET parallel_tuple_cost = 0
+-- SET
+
+> SET min_parallel_table_scan_size = 0
+-- SET
+
+> SET max_parallel_workers_per_gather = 2
+-- SET
+
+> SET enable_mergejoin = off
+-- SET
+
+> SET enable_nestloop = off
+-- SET
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> CREATE TEMP TABLE a362x_b AS SELECT relname, seq_scan, seq_tup_read FROM pg_stat_user_tables WHERE relname LIKE 'a362s%'
+-- SELECT 5
+
+> CREATE TEMP TABLE a362x_at AS SELECT clock_timestamp() AS t0
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a362s_t
+QUERY PLAN:text
+Finalize Aggregate
+  ->  Gather
+        Workers Planned: 2
+        ->  Partial Aggregate
+              ->  Parallel Seq Scan on a362s_t
+-- EXPLAIN
+
+> SELECT count(*) FROM a362s_t
+count:int8
+60000
+-- SELECT 1
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT s.relname, s.seq_scan - b.seq_scan AS scans, s.seq_tup_read - b.seq_tup_read AS read FROM pg_stat_user_tables s JOIN a362x_b b USING (relname) WHERE s.seq_scan <> b.seq_scan OR s.seq_tup_read <> b.seq_tup_read ORDER BY 1
+relname:name | scans:int8 | read:int8
+a362s_t | 3 | 60000
+-- SELECT 1
+
+> DELETE FROM a362x_b
+-- DELETE 5
+
+> INSERT INTO a362x_b SELECT relname, seq_scan, seq_tup_read FROM pg_stat_user_tables WHERE relname LIKE 'a362s%'
+-- INSERT 0 5
+
+> SELECT s.last_seq_scan >= a.t0 AS stamped FROM pg_stat_user_tables s, a362x_at a WHERE s.relname = 'a362s_t'
+stamped:bool
+t
+-- SELECT 1
+
+> SET max_parallel_workers_per_gather = 1
+-- SET
+
+> SELECT count(*) FROM a362s_t
+count:int8
+60000
+-- SELECT 1
+
+> SET max_parallel_workers_per_gather = 2
+-- SET
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT s.relname, s.seq_scan - b.seq_scan AS scans, s.seq_tup_read - b.seq_tup_read AS read FROM pg_stat_user_tables s JOIN a362x_b b USING (relname) WHERE s.seq_scan <> b.seq_scan OR s.seq_tup_read <> b.seq_tup_read ORDER BY 1
+relname:name | scans:int8 | read:int8
+a362s_t | 2 | 60000
+-- SELECT 1
+
+> DELETE FROM a362x_b
+-- DELETE 5
+
+> INSERT INTO a362x_b SELECT relname, seq_scan, seq_tup_read FROM pg_stat_user_tables WHERE relname LIKE 'a362s%'
+-- INSERT 0 5
+
+> SET max_parallel_workers_per_gather = 4
+-- SET
+
+> ALTER TABLE a362s_t SET (parallel_workers = 4)
+-- ALTER TABLE
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a362s_t
+QUERY PLAN:text
+Finalize Aggregate
+  ->  Gather
+        Workers Planned: 4
+        ->  Partial Aggregate
+              ->  Parallel Seq Scan on a362s_t
+-- EXPLAIN
+
+> SELECT count(*) FROM a362s_t
+count:int8
+60000
+-- SELECT 1
+
+> ALTER TABLE a362s_t RESET (parallel_workers)
+-- ALTER TABLE
+
+> SET max_parallel_workers_per_gather = 2
+-- SET
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT s.relname, s.seq_scan - b.seq_scan AS scans, s.seq_tup_read - b.seq_tup_read AS read FROM pg_stat_user_tables s JOIN a362x_b b USING (relname) WHERE s.seq_scan <> b.seq_scan OR s.seq_tup_read <> b.seq_tup_read ORDER BY 1
+relname:name | scans:int8 | read:int8
+a362s_t | 5 | 60000
+-- SELECT 1
+
+> DELETE FROM a362x_b
+-- DELETE 5
+
+> INSERT INTO a362x_b SELECT relname, seq_scan, seq_tup_read FROM pg_stat_user_tables WHERE relname LIKE 'a362s%'
+-- INSERT 0 5
+
+> SET parallel_leader_participation = off
+-- SET
+
+> SELECT count(*) FROM a362s_t
+count:int8
+60000
+-- SELECT 1
+
+> RESET parallel_leader_participation
+-- RESET
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT s.relname, s.seq_scan - b.seq_scan AS scans, s.seq_tup_read - b.seq_tup_read AS read FROM pg_stat_user_tables s JOIN a362x_b b USING (relname) WHERE s.seq_scan <> b.seq_scan OR s.seq_tup_read <> b.seq_tup_read ORDER BY 1
+relname:name | scans:int8 | read:int8
+a362s_t | 3 | 60000
+-- SELECT 1
+
+> DELETE FROM a362x_b
+-- DELETE 5
+
+> INSERT INTO a362x_b SELECT relname, seq_scan, seq_tup_read FROM pg_stat_user_tables WHERE relname LIKE 'a362s%'
+-- INSERT 0 5
+
+> SET max_parallel_workers = 0
+-- SET
+
+> SELECT count(*) FROM a362s_t
+count:int8
+60000
+-- SELECT 1
+
+> RESET max_parallel_workers
+-- RESET
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT s.relname, s.seq_scan - b.seq_scan AS scans, s.seq_tup_read - b.seq_tup_read AS read FROM pg_stat_user_tables s JOIN a362x_b b USING (relname) WHERE s.seq_scan <> b.seq_scan OR s.seq_tup_read <> b.seq_tup_read ORDER BY 1
+relname:name | scans:int8 | read:int8
+a362s_t | 1 | 60000
+-- SELECT 1
+
+> DELETE FROM a362x_b
+-- DELETE 5
+
+> INSERT INTO a362x_b SELECT relname, seq_scan, seq_tup_read FROM pg_stat_user_tables WHERE relname LIKE 'a362s%'
+-- INSERT 0 5
+
+> SET max_parallel_workers = 1
+-- SET
+
+> SELECT count(*) FROM a362s_t
+count:int8
+60000
+-- SELECT 1
+
+> RESET max_parallel_workers
+-- RESET
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT s.relname, s.seq_scan - b.seq_scan AS scans, s.seq_tup_read - b.seq_tup_read AS read FROM pg_stat_user_tables s JOIN a362x_b b USING (relname) WHERE s.seq_scan <> b.seq_scan OR s.seq_tup_read <> b.seq_tup_read ORDER BY 1
+relname:name | scans:int8 | read:int8
+a362s_t | 2 | 60000
+-- SELECT 1
+
+> DELETE FROM a362x_b
+-- DELETE 5
+
+> INSERT INTO a362x_b SELECT relname, seq_scan, seq_tup_read FROM pg_stat_user_tables WHERE relname LIKE 'a362s%'
+-- INSERT 0 5
+
+> SELECT count(*), sum(id) FROM (SELECT id FROM a362s_t WHERE g = 3 OFFSET 0) s
+count:int8 | sum:int8
+600 | 17971800
+-- SELECT 1
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT s.relname, s.seq_scan - b.seq_scan AS scans, s.seq_tup_read - b.seq_tup_read AS read FROM pg_stat_user_tables s JOIN a362x_b b USING (relname) WHERE s.seq_scan <> b.seq_scan OR s.seq_tup_read <> b.seq_tup_read ORDER BY 1
+relname:name | scans:int8 | read:int8
+a362s_t | 3 | 60000
+-- SELECT 1
+
+> DELETE FROM a362x_b
+-- DELETE 5
+
+> INSERT INTO a362x_b SELECT relname, seq_scan, seq_tup_read FROM pg_stat_user_tables WHERE relname LIKE 'a362s%'
+-- INSERT 0 5
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM (SELECT id FROM a362s_t WHERE g < 3 ORDER BY pad, id OFFSET 0) s
+QUERY PLAN:text
+Aggregate
+  ->  Gather Merge
+        Workers Planned: 2
+        ->  Sort
+              Sort Key: a362s_t.pad, a362s_t.id
+              ->  Parallel Seq Scan on a362s_t
+                    Filter: (g < 3)
+-- EXPLAIN
+
+> SELECT count(*) FROM (SELECT id FROM a362s_t WHERE g < 3 ORDER BY pad, id OFFSET 0) s
+count:int8
+1800
+-- SELECT 1
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT s.relname, s.seq_scan - b.seq_scan AS scans, s.seq_tup_read - b.seq_tup_read AS read FROM pg_stat_user_tables s JOIN a362x_b b USING (relname) WHERE s.seq_scan <> b.seq_scan OR s.seq_tup_read <> b.seq_tup_read ORDER BY 1
+relname:name | scans:int8 | read:int8
+a362s_t | 3 | 60000
+-- SELECT 1
+
+> DELETE FROM a362x_b
+-- DELETE 5
+
+> INSERT INTO a362x_b SELECT relname, seq_scan, seq_tup_read FROM pg_stat_user_tables WHERE relname LIKE 'a362s%'
+-- INSERT 0 5
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a362s_t t JOIN a362s_u u ON t.id = u.id
+QUERY PLAN:text
+Finalize Aggregate
+  ->  Gather
+        Workers Planned: 2
+        ->  Partial Aggregate
+              ->  Parallel Hash Join
+                    Hash Cond: (t.id = u.id)
+                    ->  Parallel Seq Scan on a362s_t t
+                    ->  Parallel Hash
+                          ->  Parallel Seq Scan on a362s_u u
+-- EXPLAIN
+
+> SELECT count(*) FROM a362s_t t JOIN a362s_u u ON t.id = u.id
+count:int8
+20000
+-- SELECT 1
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT s.relname, s.seq_scan - b.seq_scan AS scans, s.seq_tup_read - b.seq_tup_read AS read FROM pg_stat_user_tables s JOIN a362x_b b USING (relname) WHERE s.seq_scan <> b.seq_scan OR s.seq_tup_read <> b.seq_tup_read ORDER BY 1
+relname:name | scans:int8 | read:int8
+a362s_t | 3 | 60000
+a362s_u | 3 | 20000
+-- SELECT 2
+
+> DELETE FROM a362x_b
+-- DELETE 5
+
+> INSERT INTO a362x_b SELECT relname, seq_scan, seq_tup_read FROM pg_stat_user_tables WHERE relname LIKE 'a362s%'
+-- INSERT 0 5
+
+> SET enable_parallel_hash = off
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a362s_t t JOIN a362s_u u ON t.id = u.id
+QUERY PLAN:text
+Finalize Aggregate
+  ->  Gather
+        Workers Planned: 2
+        ->  Partial Aggregate
+              ->  Hash Join
+                    Hash Cond: (t.id = u.id)
+                    ->  Parallel Seq Scan on a362s_t t
+                    ->  Hash
+                          ->  Seq Scan on a362s_u u
+-- EXPLAIN
+
+> SELECT count(*) FROM a362s_t t JOIN a362s_u u ON t.id = u.id
+count:int8
+20000
+-- SELECT 1
+
+> RESET enable_parallel_hash
+-- RESET
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT s.relname, s.seq_scan - b.seq_scan AS scans, s.seq_tup_read - b.seq_tup_read AS read FROM pg_stat_user_tables s JOIN a362x_b b USING (relname) WHERE s.seq_scan <> b.seq_scan OR s.seq_tup_read <> b.seq_tup_read ORDER BY 1
+relname:name | scans:int8 | read:int8
+a362s_t | 3 | 60000
+a362s_u | 3 | 60000
+-- SELECT 2
+
+> DELETE FROM a362x_b
+-- DELETE 5
+
+> INSERT INTO a362x_b SELECT relname, seq_scan, seq_tup_read FROM pg_stat_user_tables WHERE relname LIKE 'a362s%'
+-- INSERT 0 5
+
+> SET enable_parallel_hash = off
+-- SET
+
+> SET parallel_leader_participation = off
+-- SET
+
+> SELECT count(*) FROM a362s_t t JOIN a362s_u u ON t.id = u.id
+count:int8
+20000
+-- SELECT 1
+
+> RESET parallel_leader_participation
+-- RESET
+
+> RESET enable_parallel_hash
+-- RESET
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT s.relname, s.seq_scan - b.seq_scan AS scans, s.seq_tup_read - b.seq_tup_read AS read FROM pg_stat_user_tables s JOIN a362x_b b USING (relname) WHERE s.seq_scan <> b.seq_scan OR s.seq_tup_read <> b.seq_tup_read ORDER BY 1
+relname:name | scans:int8 | read:int8
+a362s_t | 3 | 60000
+a362s_u | 2 | 40000
+-- SELECT 2
+
+> DELETE FROM a362x_b
+-- DELETE 5
+
+> INSERT INTO a362x_b SELECT relname, seq_scan, seq_tup_read FROM pg_stat_user_tables WHERE relname LIKE 'a362s%'
+-- INSERT 0 5
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a362s_p
+QUERY PLAN:text
+Finalize Aggregate
+  ->  Gather
+        Workers Planned: 2
+        ->  Partial Aggregate
+              ->  Parallel Append
+                    ->  Parallel Seq Scan on a362s_p2 a362s_p_2
+                    ->  Parallel Seq Scan on a362s_p1 a362s_p_1
+-- EXPLAIN
+
+> SELECT count(*) FROM a362s_p
+count:int8
+12000
+-- SELECT 1
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT s.relname, s.seq_scan - b.seq_scan AS scans, s.seq_tup_read - b.seq_tup_read AS read FROM pg_stat_user_tables s JOIN a362x_b b USING (relname) WHERE s.seq_scan <> b.seq_scan OR s.seq_tup_read <> b.seq_tup_read ORDER BY 1
+relname:name | scans:int8 | read:int8
+a362s_p1 | 3 | 4999
+a362s_p2 | 3 | 7001
+-- SELECT 2
+
+> DELETE FROM a362x_b
+-- DELETE 5
+
+> INSERT INTO a362x_b SELECT relname, seq_scan, seq_tup_read FROM pg_stat_user_tables WHERE relname LIKE 'a362s%'
+-- INSERT 0 5
+
+> BEGIN
+-- BEGIN
+
+> SELECT count(*) FROM a362s_t
+count:int8
+60000
+-- SELECT 1
+
+> SELECT seq_scan FROM pg_stat_xact_user_tables WHERE relname = 'a362s_t'
+seq_scan:int8
+1
+-- SELECT 1
+
+> SELECT s.seq_scan - b.seq_scan AS shared FROM pg_stat_user_tables s JOIN a362x_b b USING (relname) WHERE s.relname = 'a362s_t'
+shared:int8
+2
+-- SELECT 1
+
+> COMMIT
+-- COMMIT
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT s.relname, s.seq_scan - b.seq_scan AS scans, s.seq_tup_read - b.seq_tup_read AS read FROM pg_stat_user_tables s JOIN a362x_b b USING (relname) WHERE s.seq_scan <> b.seq_scan OR s.seq_tup_read <> b.seq_tup_read ORDER BY 1
+relname:name | scans:int8 | read:int8
+a362s_t | 3 | 60000
+-- SELECT 1
+
+> DELETE FROM a362x_b
+-- DELETE 5
+
+> INSERT INTO a362x_b SELECT relname, seq_scan, seq_tup_read FROM pg_stat_user_tables WHERE relname LIKE 'a362s%'
+-- INSERT 0 5
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT count(*) FROM a362s_t
+QUERY PLAN:text
+Finalize Aggregate (actual rows=1.00 loops=1)
+  ->  Gather (actual rows=3.00 loops=1)
+        Workers Planned: 2
+        Workers Launched: 2
+        ->  Partial Aggregate (actual rows=1.00 loops=3)
+              ->  Parallel Seq Scan on a362s_t (actual rows=20000.00 loops=3)
+-- EXPLAIN
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT s.relname, s.seq_scan - b.seq_scan AS scans, s.seq_tup_read - b.seq_tup_read AS read FROM pg_stat_user_tables s JOIN a362x_b b USING (relname) WHERE s.seq_scan <> b.seq_scan OR s.seq_tup_read <> b.seq_tup_read ORDER BY 1
+relname:name | scans:int8 | read:int8
+a362s_t | 3 | 60000
+-- SELECT 1
+
+> DELETE FROM a362x_b
+-- DELETE 5
+
+> INSERT INTO a362x_b SELECT relname, seq_scan, seq_tup_read FROM pg_stat_user_tables WHERE relname LIKE 'a362s%'
+-- INSERT 0 5
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> SELECT count(*) FROM a362s_t
+count:int8
+60000
+-- SELECT 1
+
+> SET max_parallel_workers_per_gather = 2
+-- SET
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT s.relname, s.seq_scan - b.seq_scan AS scans, s.seq_tup_read - b.seq_tup_read AS read FROM pg_stat_user_tables s JOIN a362x_b b USING (relname) WHERE s.seq_scan <> b.seq_scan OR s.seq_tup_read <> b.seq_tup_read ORDER BY 1
+relname:name | scans:int8 | read:int8
+a362s_t | 1 | 60000
+-- SELECT 1
+
+> DELETE FROM a362x_b
+-- DELETE 5
+
+> INSERT INTO a362x_b SELECT relname, seq_scan, seq_tup_read FROM pg_stat_user_tables WHERE relname LIKE 'a362s%'
+-- INSERT 0 5
+
+> RESET max_parallel_workers_per_gather
+-- RESET
+
+> RESET min_parallel_table_scan_size
+-- RESET
+
+> RESET parallel_tuple_cost
+-- RESET
+
+> RESET parallel_setup_cost
+-- RESET
+
+> RESET enable_mergejoin
+-- RESET
+
+> RESET enable_nestloop
+-- RESET
+
+> DROP TABLE a362x_b
+-- DROP TABLE
+
+> DROP TABLE a362x_at
+-- DROP TABLE
+
+> DROP TABLE a362s_p
+-- DROP TABLE
+
+> DROP TABLE a362s_u
+-- DROP TABLE
+
+> DROP TABLE a362s_t
+-- DROP TABLE
+

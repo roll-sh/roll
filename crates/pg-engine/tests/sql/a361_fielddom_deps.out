@@ -1,0 +1,107 @@
+> CREATE DOMAIN a361k_d AS int CHECK (VALUE > 0)
+-- CREATE DOMAIN
+
+> CREATE DOMAIN a361k_e AS text
+-- CREATE DOMAIN
+
+> CREATE TYPE a361k_ct AS (f a361k_d, g varchar(5), h a361k_d[], e a361k_e)
+-- CREATE TYPE
+
+> DROP DOMAIN a361k_d
+ERROR 2BP01: cannot drop type a361k_d because other objects depend on it
+DETAIL: column h of composite type a361k_ct depends on type a361k_d[]
+DETAIL: column f of composite type a361k_ct depends on type a361k_d
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> DROP DOMAIN a361k_e
+ERROR 2BP01: cannot drop type a361k_e because other objects depend on it
+DETAIL: column e of composite type a361k_ct depends on type a361k_e
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> SELECT attname, atttypid::regtype FROM pg_attribute WHERE attrelid = 'a361k_ct'::regclass ORDER BY attnum
+attname:name | atttypid:regtype
+f | a361k_d
+g | character varying
+h | a361k_d[]
+e | a361k_e
+-- SELECT 4
+
+> SELECT objid::regclass, objsubid, refobjid::regtype, deptype FROM pg_depend WHERE classid = 'pg_class'::regclass AND refclassid = 'pg_type'::regclass AND objid = 'a361k_ct'::regclass ORDER BY 2, 3
+objid:regclass | objsubid:int4 | refobjid:regtype | deptype:char
+a361k_ct | 0 | a361k_ct | i
+a361k_ct | 1 | a361k_d | n
+a361k_ct | 3 | a361k_d[] | n
+a361k_ct | 4 | a361k_e | n
+-- SELECT 4
+
+> CREATE TYPE a361k_ct2 AS (a int)
+-- CREATE TYPE
+
+> ALTER TYPE a361k_ct2 ADD ATTRIBUTE b a361k_e
+-- ALTER TYPE
+
+> DROP DOMAIN a361k_e
+ERROR 2BP01: cannot drop type a361k_e because other objects depend on it
+DETAIL: column e of composite type a361k_ct depends on type a361k_e
+DETAIL: column b of composite type a361k_ct2 depends on type a361k_e
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> ALTER TYPE a361k_ct2 ALTER ATTRIBUTE a TYPE a361k_d
+-- ALTER TYPE
+
+> DROP DOMAIN a361k_d
+ERROR 2BP01: cannot drop type a361k_d because other objects depend on it
+DETAIL: column h of composite type a361k_ct depends on type a361k_d[]
+DETAIL: column f of composite type a361k_ct depends on type a361k_d
+DETAIL: column a of composite type a361k_ct2 depends on type a361k_d
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> ALTER TYPE a361k_ct2 RENAME ATTRIBUTE b TO b2
+-- ALTER TYPE
+
+> DROP DOMAIN a361k_e
+ERROR 2BP01: cannot drop type a361k_e because other objects depend on it
+DETAIL: column e of composite type a361k_ct depends on type a361k_e
+DETAIL: column b2 of composite type a361k_ct2 depends on type a361k_e
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> SELECT attname, atttypid::regtype FROM pg_attribute WHERE attrelid = 'a361k_ct2'::regclass ORDER BY attnum
+attname:name | atttypid:regtype
+a | a361k_d
+b2 | a361k_e
+-- SELECT 2
+
+> ALTER TYPE a361k_ct2 DROP ATTRIBUTE b2
+-- ALTER TYPE
+
+> ALTER TYPE a361k_ct DROP ATTRIBUTE e
+-- ALTER TYPE
+
+> DROP DOMAIN a361k_e
+-- DROP DOMAIN
+
+> SELECT attrelid::regclass, attname, atttypid::regtype FROM pg_attribute WHERE attrelid IN ('a361k_ct'::regclass, 'a361k_ct2'::regclass) AND NOT attisdropped AND attnum > 0 ORDER BY 1, attnum
+attrelid:regclass | attname:name | atttypid:regtype
+a361k_ct | f | a361k_d
+a361k_ct | g | character varying
+a361k_ct | h | a361k_d[]
+a361k_ct2 | a | a361k_d
+-- SELECT 4
+
+> DROP TYPE a361k_ct2
+-- DROP TYPE
+
+> DROP DOMAIN a361k_d CASCADE
+NOTICE 00000: drop cascades to 2 other objects
+DETAIL: drop cascades to column h of composite type a361k_ct
+DETAIL: drop cascades to column f of composite type a361k_ct
+-- DROP DOMAIN
+
+> SELECT attname, atttypid::regtype FROM pg_attribute WHERE attrelid = 'a361k_ct'::regclass AND NOT attisdropped ORDER BY attnum
+attname:name | atttypid:regtype
+g | character varying
+-- SELECT 1
+
+> DROP TYPE a361k_ct
+-- DROP TYPE
+

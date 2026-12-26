@@ -1,0 +1,680 @@
+> CREATE TABLE a361o_b (id int PRIMARY KEY, a int, d int)
+-- CREATE TABLE
+
+> INSERT INTO a361o_b SELECT i, i % 2000 + 1, i % 5000 FROM generate_series(1, 20000) i
+-- INSERT 0 20000
+
+> CREATE INDEX a361o_b_a ON a361o_b (a)
+-- CREATE INDEX
+
+> VACUUM ANALYZE a361o_b
+-- VACUUM
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> SET work_mem = '64kB'
+-- SET
+
+> EXPLAIN SELECT d, a, count(*) FROM a361o_b GROUP BY d, a
+QUERY PLAN:text
+GroupAggregate  (cost=0.87..1655.23 rows=5000 width=16)
+  Group Key: a, d
+  ->  Incremental Sort  (cost=0.87..1455.23 rows=20000 width=8)
+        Sort Key: a, d
+        Presorted Key: a
+        ->  Index Scan using a361o_b_a on a361o_b  (cost=0.29..833.03 rows=20000 width=8)
+-- EXPLAIN
+
+> EXPLAIN SELECT a, d, count(*) FROM a361o_b GROUP BY a, d
+QUERY PLAN:text
+GroupAggregate  (cost=0.87..1655.23 rows=5000 width=16)
+  Group Key: a, d
+  ->  Incremental Sort  (cost=0.87..1455.23 rows=20000 width=8)
+        Sort Key: a, d
+        Presorted Key: a
+        ->  Index Scan using a361o_b_a on a361o_b  (cost=0.29..833.03 rows=20000 width=8)
+-- EXPLAIN
+
+> EXPLAIN SELECT DISTINCT d, a FROM a361o_b
+QUERY PLAN:text
+Unique  (cost=0.87..1555.23 rows=5000 width=8)
+  ->  Incremental Sort  (cost=0.87..1455.23 rows=20000 width=8)
+        Sort Key: a, d
+        Presorted Key: a
+        ->  Index Scan using a361o_b_a on a361o_b  (cost=0.29..833.03 rows=20000 width=8)
+-- EXPLAIN
+
+> EXPLAIN SELECT d, a, count(*) FROM a361o_b GROUP BY d, a LIMIT 5
+QUERY PLAN:text
+Limit  (cost=0.87..2.52 rows=5 width=16)
+  ->  GroupAggregate  (cost=0.87..1655.23 rows=5000 width=16)
+        Group Key: a, d
+        ->  Incremental Sort  (cost=0.87..1455.23 rows=20000 width=8)
+              Sort Key: a, d
+              Presorted Key: a
+              ->  Index Scan using a361o_b_a on a361o_b  (cost=0.29..833.03 rows=20000 width=8)
+-- EXPLAIN
+
+> EXPLAIN SELECT d, a, count(*) FROM a361o_b GROUP BY d, a ORDER BY d, a
+QUERY PLAN:text
+Sort  (cost=2049.92..2062.42 rows=5000 width=16)
+  Sort Key: d, a
+  ->  GroupAggregate  (cost=0.87..1655.23 rows=5000 width=16)
+        Group Key: a, d
+        ->  Incremental Sort  (cost=0.87..1455.23 rows=20000 width=8)
+              Sort Key: a, d
+              Presorted Key: a
+              ->  Index Scan using a361o_b_a on a361o_b  (cost=0.29..833.03 rows=20000 width=8)
+-- EXPLAIN
+
+> EXPLAIN SELECT d, a, count(*) FROM a361o_b GROUP BY d, a ORDER BY a, d
+QUERY PLAN:text
+GroupAggregate  (cost=0.87..1655.23 rows=5000 width=16)
+  Group Key: a, d
+  ->  Incremental Sort  (cost=0.87..1455.23 rows=20000 width=8)
+        Sort Key: a, d
+        Presorted Key: a
+        ->  Index Scan using a361o_b_a on a361o_b  (cost=0.29..833.03 rows=20000 width=8)
+-- EXPLAIN
+
+> EXPLAIN SELECT d, a, count(*) FROM a361o_b GROUP BY d, a ORDER BY a
+QUERY PLAN:text
+GroupAggregate  (cost=0.87..1655.23 rows=5000 width=16)
+  Group Key: a, d
+  ->  Incremental Sort  (cost=0.87..1455.23 rows=20000 width=8)
+        Sort Key: a, d
+        Presorted Key: a
+        ->  Index Scan using a361o_b_a on a361o_b  (cost=0.29..833.03 rows=20000 width=8)
+-- EXPLAIN
+
+> EXPLAIN SELECT d, a, count(*) FROM a361o_b GROUP BY d, a HAVING count(*) > 1
+QUERY PLAN:text
+GroupAggregate  (cost=0.87..1667.73 rows=1667 width=16)
+  Group Key: a, d
+  Filter: (count(*) > 1)
+  ->  Incremental Sort  (cost=0.87..1455.23 rows=20000 width=8)
+        Sort Key: a, d
+        Presorted Key: a
+        ->  Index Scan using a361o_b_a on a361o_b  (cost=0.29..833.03 rows=20000 width=8)
+-- EXPLAIN
+
+> EXPLAIN SELECT a, d, sum(id) FROM a361o_b GROUP BY a, d
+QUERY PLAN:text
+GroupAggregate  (cost=0.87..1655.23 rows=5000 width=16)
+  Group Key: a, d
+  ->  Incremental Sort  (cost=0.87..1455.23 rows=20000 width=12)
+        Sort Key: a, d
+        Presorted Key: a
+        ->  Index Scan using a361o_b_a on a361o_b  (cost=0.29..833.03 rows=20000 width=12)
+-- EXPLAIN
+
+> EXPLAIN SELECT d, a, count(*) FROM a361o_b WHERE a < 100 GROUP BY d, a
+QUERY PLAN:text
+HashAggregate  (cost=148.95..159.42 rows=1047 width=16)
+  Group Key: d, a
+  ->  Bitmap Heap Scan on a361o_b  (cost=17.13..140.39 rows=1141 width=8)
+        Recheck Cond: (a < 100)
+        ->  Bitmap Index Scan on a361o_b_a  (cost=0.00..16.84 rows=1141 width=0)
+              Index Cond: (a < 100)
+-- EXPLAIN
+
+> EXPLAIN SELECT a % 10, d, count(*) FROM a361o_b GROUP BY a % 10, d
+QUERY PLAN:text
+HashAggregate  (cost=1534.00..1752.75 rows=5000 width=16)
+  Group Key: (a % 10), d
+  Planned Partitions: 4
+  ->  Seq Scan on a361o_b  (cost=0.00..359.00 rows=20000 width=8)
+-- EXPLAIN
+
+> EXPLAIN SELECT d, a, id, count(*) FROM a361o_b GROUP BY d, a, id
+QUERY PLAN:text
+GroupAggregate  (cost=0.29..940.29 rows=20000 width=20)
+  Group Key: id
+  ->  Index Scan using a361o_b_pkey on a361o_b  (cost=0.29..640.29 rows=20000 width=12)
+-- EXPLAIN
+
+> EXPLAIN SELECT a, id, count(*) FROM a361o_b GROUP BY a, id
+QUERY PLAN:text
+GroupAggregate  (cost=0.29..940.29 rows=20000 width=16)
+  Group Key: id
+  ->  Index Scan using a361o_b_pkey on a361o_b  (cost=0.29..640.29 rows=20000 width=8)
+-- EXPLAIN
+
+> SET enable_group_by_reordering = off
+-- SET
+
+> EXPLAIN SELECT d, a, count(*) FROM a361o_b GROUP BY d, a
+QUERY PLAN:text
+HashAggregate  (cost=1484.00..1690.25 rows=5000 width=16)
+  Group Key: d, a
+  Planned Partitions: 4
+  ->  Seq Scan on a361o_b  (cost=0.00..309.00 rows=20000 width=8)
+-- EXPLAIN
+
+> EXPLAIN SELECT a, d, count(*) FROM a361o_b GROUP BY a, d
+QUERY PLAN:text
+GroupAggregate  (cost=0.87..1655.23 rows=5000 width=16)
+  Group Key: a, d
+  ->  Incremental Sort  (cost=0.87..1455.23 rows=20000 width=8)
+        Sort Key: a, d
+        Presorted Key: a
+        ->  Index Scan using a361o_b_a on a361o_b  (cost=0.29..833.03 rows=20000 width=8)
+-- EXPLAIN
+
+> RESET enable_group_by_reordering
+-- RESET
+
+> SET enable_incremental_sort = off
+-- SET
+
+> EXPLAIN SELECT a, d, count(*) FROM a361o_b GROUP BY a, d
+QUERY PLAN:text
+HashAggregate  (cost=1484.00..1690.25 rows=5000 width=16)
+  Group Key: a, d
+  Planned Partitions: 4
+  ->  Seq Scan on a361o_b  (cost=0.00..309.00 rows=20000 width=8)
+-- EXPLAIN
+
+> RESET enable_incremental_sort
+-- RESET
+
+> SELECT count(*), sum(c), sum(d::bigint * 31 + a) FROM (SELECT d, a, count(*) c FROM a361o_b GROUP BY d, a) s
+count:int8 | sum:numeric | sum:numeric
+10000 | 20000 | 784850000
+-- SELECT 1
+
+> SELECT count(*), sum(d::bigint * 31 + a) FROM (SELECT DISTINCT d, a FROM a361o_b) s
+count:int8 | sum:numeric
+10000 | 784850000
+-- SELECT 1
+
+> SELECT d, a, count(*), sum(id) FROM a361o_b GROUP BY d, a ORDER BY a, d LIMIT 5
+d:int4 | a:int4 | count:int8 | sum:int8
+0 | 1 | 2 | 30000
+1000 | 1 | 2 | 22000
+2000 | 1 | 2 | 14000
+3000 | 1 | 2 | 26000
+4000 | 1 | 2 | 18000
+-- SELECT 5
+
+> SELECT d, a, count(*) FROM a361o_b GROUP BY d, a ORDER BY d, a LIMIT 5
+d:int4 | a:int4 | count:int8
+0 | 1 | 2
+0 | 1001 | 2
+1 | 2 | 2
+1 | 1002 | 2
+2 | 3 | 2
+-- SELECT 5
+
+> SELECT d, a, count(*) FROM a361o_b GROUP BY d, a HAVING count(*) > 4 ORDER BY a, d LIMIT 5
+d:int4 | a:int4 | count:int8
+-- SELECT 0
+
+> RESET work_mem
+-- RESET
+
+> EXPLAIN SELECT d, a, count(*) FROM a361o_b GROUP BY d, a
+QUERY PLAN:text
+HashAggregate  (cost=459.00..509.00 rows=5000 width=16)
+  Group Key: d, a
+  ->  Seq Scan on a361o_b  (cost=0.00..309.00 rows=20000 width=8)
+-- EXPLAIN
+
+> EXPLAIN SELECT d, a, id, count(*) FROM a361o_b GROUP BY d, a, id
+QUERY PLAN:text
+HashAggregate  (cost=409.00..609.00 rows=20000 width=20)
+  Group Key: id
+  ->  Seq Scan on a361o_b  (cost=0.00..309.00 rows=20000 width=12)
+-- EXPLAIN
+
+> SET enable_hashagg = off
+-- SET
+
+> EXPLAIN SELECT d, a, count(*) FROM a361o_b GROUP BY d, a
+QUERY PLAN:text
+GroupAggregate  (cost=0.87..1655.23 rows=5000 width=16)
+  Group Key: a, d
+  ->  Incremental Sort  (cost=0.87..1455.23 rows=20000 width=8)
+        Sort Key: a, d
+        Presorted Key: a
+        ->  Index Scan using a361o_b_a on a361o_b  (cost=0.29..833.03 rows=20000 width=8)
+-- EXPLAIN
+
+> EXPLAIN SELECT a, d, count(*) FROM a361o_b GROUP BY a, d
+QUERY PLAN:text
+GroupAggregate  (cost=0.87..1655.23 rows=5000 width=16)
+  Group Key: a, d
+  ->  Incremental Sort  (cost=0.87..1455.23 rows=20000 width=8)
+        Sort Key: a, d
+        Presorted Key: a
+        ->  Index Scan using a361o_b_a on a361o_b  (cost=0.29..833.03 rows=20000 width=8)
+-- EXPLAIN
+
+> RESET enable_hashagg
+-- RESET
+
+> CREATE TABLE a361o_s (c1 int PRIMARY KEY, c2 int)
+-- CREATE TABLE
+
+> CREATE UNIQUE INDEX a361o_s_c2 ON a361o_s (c2)
+-- CREATE INDEX
+
+> INSERT INTO a361o_s SELECT i, i FROM generate_series(1, 100) i
+-- INSERT 0 100
+
+> ANALYZE a361o_s
+-- ANALYZE
+
+> SET enable_hashagg = off
+-- SET
+
+> SET enable_seqscan = off
+-- SET
+
+> EXPLAIN SELECT array_agg(c1 ORDER BY c2), c2 FROM a361o_s WHERE c2 < 100 GROUP BY c1 ORDER BY 2
+QUERY PLAN:text
+Sort  (cost=22.42..22.67 rows=99 width=40)
+  Sort Key: c2
+  ->  GroupAggregate  (cost=17.16..19.14 rows=99 width=40)
+        Group Key: c1
+        ->  Sort  (cost=17.16..17.40 rows=99 width=8)
+              Sort Key: c1, c2
+              ->  Index Scan using a361o_s_c2 on a361o_s  (cost=0.14..13.88 rows=99 width=8)
+                    Index Cond: (c2 < 100)
+-- EXPLAIN
+
+> EXPLAIN SELECT count(*), c2 FROM a361o_s WHERE c2 < 100 GROUP BY c1, c2
+QUERY PLAN:text
+GroupAggregate  (cost=0.14..15.38 rows=99 width=16)
+  Group Key: c1
+  ->  Index Scan using a361o_s_pkey on a361o_s  (cost=0.14..13.89 rows=99 width=8)
+        Filter: (c2 < 100)
+-- EXPLAIN
+
+> EXPLAIN SELECT count(*), c2 FROM a361o_s WHERE c2 < 100 GROUP BY c2, c1
+QUERY PLAN:text
+GroupAggregate  (cost=0.14..15.38 rows=99 width=16)
+  Group Key: c1
+  ->  Index Scan using a361o_s_pkey on a361o_s  (cost=0.14..13.89 rows=99 width=8)
+        Filter: (c2 < 100)
+-- EXPLAIN
+
+> RESET enable_hashagg
+-- RESET
+
+> RESET enable_seqscan
+-- RESET
+
+> SET work_mem = '64kB'
+-- SET
+
+> EXPLAIN SELECT a, array_agg(id ORDER BY d) FROM a361o_b GROUP BY a
+QUERY PLAN:text
+GroupAggregate  (cost=0.87..1580.23 rows=2000 width=36)
+  Group Key: a
+  ->  Incremental Sort  (cost=0.87..1455.23 rows=20000 width=12)
+        Sort Key: a, d
+        Presorted Key: a
+        ->  Index Scan using a361o_b_a on a361o_b  (cost=0.29..833.03 rows=20000 width=12)
+-- EXPLAIN
+
+> EXPLAIN SELECT a, array_agg(id ORDER BY a) FROM a361o_b GROUP BY a
+QUERY PLAN:text
+GroupAggregate  (cost=0.29..958.03 rows=2000 width=36)
+  Group Key: a
+  ->  Index Scan using a361o_b_a on a361o_b  (cost=0.29..833.03 rows=20000 width=8)
+-- EXPLAIN
+
+> EXPLAIN SELECT d, a, array_agg(id ORDER BY id) FROM a361o_b GROUP BY d, a
+QUERY PLAN:text
+GroupAggregate  (cost=0.87..1667.73 rows=5000 width=40)
+  Group Key: a, d
+  ->  Incremental Sort  (cost=0.87..1455.23 rows=20000 width=12)
+        Sort Key: a, d, id
+        Presorted Key: a
+        ->  Index Scan using a361o_b_a on a361o_b  (cost=0.29..833.03 rows=20000 width=12)
+-- EXPLAIN
+
+> EXPLAIN SELECT a, array_agg(id ORDER BY d) FROM a361o_b GROUP BY a LIMIT 3
+QUERY PLAN:text
+Limit  (cost=0.87..3.24 rows=3 width=36)
+  ->  GroupAggregate  (cost=0.87..1580.23 rows=2000 width=36)
+        Group Key: a
+        ->  Incremental Sort  (cost=0.87..1455.23 rows=20000 width=12)
+              Sort Key: a, d
+              Presorted Key: a
+              ->  Index Scan using a361o_b_a on a361o_b  (cost=0.29..833.03 rows=20000 width=12)
+-- EXPLAIN
+
+> RESET work_mem
+-- RESET
+
+> SET work_mem = '64kB'
+-- SET
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT d, a, count(*) FROM a361o_b GROUP BY d, a
+QUERY PLAN:text
+GroupAggregate (actual rows=10000.00 loops=1)
+  Group Key: a, d
+  ->  Incremental Sort (actual rows=20000.00 loops=1)
+        Sort Key: a, d
+        Presorted Key: a
+        Full-sort Groups: 500  Sort Method: quicksort  Average Memory: 25kB  Peak Memory: 25kB
+        ->  Index Scan using a361o_b_a on a361o_b (actual rows=20000.00 loops=1)
+              Index Searches: 1
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT d, a, count(*) FROM a361o_b GROUP BY d, a LIMIT 5
+QUERY PLAN:text
+Limit (actual rows=5.00 loops=1)
+  ->  GroupAggregate (actual rows=5.00 loops=1)
+        Group Key: a, d
+        ->  Incremental Sort (actual rows=11.00 loops=1)
+              Sort Key: a, d
+              Presorted Key: a
+              Full-sort Groups: 1  Sort Method: quicksort  Average Memory: 25kB  Peak Memory: 25kB
+              ->  Index Scan using a361o_b_a on a361o_b (actual rows=41.00 loops=1)
+                    Index Searches: 1
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT d, a, count(*) FROM a361o_b GROUP BY d, a HAVING count(*) > 1 LIMIT 3
+QUERY PLAN:text
+Limit (actual rows=3.00 loops=1)
+  ->  GroupAggregate (actual rows=3.00 loops=1)
+        Group Key: a, d
+        Filter: (count(*) > 1)
+        ->  Incremental Sort (actual rows=7.00 loops=1)
+              Sort Key: a, d
+              Presorted Key: a
+              Full-sort Groups: 1  Sort Method: quicksort  Average Memory: 25kB  Peak Memory: 25kB
+              ->  Index Scan using a361o_b_a on a361o_b (actual rows=41.00 loops=1)
+                    Index Searches: 1
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT d, a, count(*) FROM a361o_b GROUP BY d, a ORDER BY a LIMIT 100
+QUERY PLAN:text
+Limit (actual rows=100.00 loops=1)
+  ->  GroupAggregate (actual rows=100.00 loops=1)
+        Group Key: a, d
+        ->  Incremental Sort (actual rows=201.00 loops=1)
+              Sort Key: a, d
+              Presorted Key: a
+              Full-sort Groups: 6  Sort Method: quicksort  Average Memory: 25kB  Peak Memory: 25kB
+              ->  Index Scan using a361o_b_a on a361o_b (actual rows=241.00 loops=1)
+                    Index Searches: 1
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT d, a FROM a361o_b GROUP BY d, a LIMIT 7
+QUERY PLAN:text
+Limit (actual rows=7.00 loops=1)
+  ->  Group (actual rows=7.00 loops=1)
+        Group Key: a, d
+        ->  Incremental Sort (actual rows=13.00 loops=1)
+              Sort Key: a, d
+              Presorted Key: a
+              Full-sort Groups: 1  Sort Method: quicksort  Average Memory: 25kB  Peak Memory: 25kB
+              ->  Index Scan using a361o_b_a on a361o_b (actual rows=41.00 loops=1)
+                    Index Searches: 1
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT DISTINCT d, a FROM a361o_b
+QUERY PLAN:text
+Unique (actual rows=10000.00 loops=1)
+  ->  Incremental Sort (actual rows=20000.00 loops=1)
+        Sort Key: a, d
+        Presorted Key: a
+        Full-sort Groups: 500  Sort Method: quicksort  Average Memory: 25kB  Peak Memory: 25kB
+        ->  Index Scan using a361o_b_a on a361o_b (actual rows=20000.00 loops=1)
+              Index Searches: 1
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT DISTINCT d, a FROM a361o_b LIMIT 5
+QUERY PLAN:text
+Limit (actual rows=5.00 loops=1)
+  ->  Unique (actual rows=5.00 loops=1)
+        ->  Incremental Sort (actual rows=9.00 loops=1)
+              Sort Key: a, d
+              Presorted Key: a
+              Full-sort Groups: 1  Sort Method: quicksort  Average Memory: 25kB  Peak Memory: 25kB
+              ->  Index Scan using a361o_b_a on a361o_b (actual rows=41.00 loops=1)
+                    Index Searches: 1
+-- EXPLAIN
+
+> RESET work_mem
+-- RESET
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT a FROM a361o_b GROUP BY a LIMIT 4
+QUERY PLAN:text
+Limit (actual rows=4.00 loops=1)
+  ->  Group (actual rows=4.00 loops=1)
+        Group Key: a
+        ->  Index Only Scan using a361o_b_a on a361o_b (actual rows=31.00 loops=1)
+              Heap Fetches: 0
+              Index Searches: 1
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT DISTINCT a FROM a361o_b LIMIT 5
+QUERY PLAN:text
+Limit (actual rows=5.00 loops=1)
+  ->  Unique (actual rows=5.00 loops=1)
+        ->  Index Only Scan using a361o_b_a on a361o_b (actual rows=41.00 loops=1)
+              Heap Fetches: 0
+              Index Searches: 1
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT DISTINCT id FROM a361o_b LIMIT 3
+QUERY PLAN:text
+Limit (actual rows=3.00 loops=1)
+  ->  Unique (actual rows=3.00 loops=1)
+        ->  Index Only Scan using a361o_b_pkey on a361o_b (actual rows=3.00 loops=1)
+              Heap Fetches: 0
+              Index Searches: 1
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT d, a, count(*) FROM a361o_b GROUP BY d, a LIMIT 7
+QUERY PLAN:text
+Limit (actual rows=7.00 loops=1)
+  ->  GroupAggregate (actual rows=7.00 loops=1)
+        Group Key: a, d
+        ->  Incremental Sort (actual rows=15.00 loops=1)
+              Sort Key: a, d
+              Presorted Key: a
+              Full-sort Groups: 1  Sort Method: quicksort  Average Memory: 25kB  Peak Memory: 25kB
+              ->  Index Scan using a361o_b_a on a361o_b (actual rows=41.00 loops=1)
+                    Index Searches: 1
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT d, a FROM a361o_b GROUP BY d, a LIMIT 7
+QUERY PLAN:text
+Limit (actual rows=7.00 loops=1)
+  ->  Group (actual rows=7.00 loops=1)
+        Group Key: a, d
+        ->  Incremental Sort (actual rows=13.00 loops=1)
+              Sort Key: a, d
+              Presorted Key: a
+              Full-sort Groups: 1  Sort Method: quicksort  Average Memory: 25kB  Peak Memory: 25kB
+              ->  Index Scan using a361o_b_a on a361o_b (actual rows=41.00 loops=1)
+                    Index Searches: 1
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT DISTINCT d, a FROM a361o_b LIMIT 7
+QUERY PLAN:text
+Limit (actual rows=7.00 loops=1)
+  ->  Unique (actual rows=7.00 loops=1)
+        ->  Incremental Sort (actual rows=13.00 loops=1)
+              Sort Key: a, d
+              Presorted Key: a
+              Full-sort Groups: 1  Sort Method: quicksort  Average Memory: 25kB  Peak Memory: 25kB
+              ->  Index Scan using a361o_b_a on a361o_b (actual rows=41.00 loops=1)
+                    Index Searches: 1
+-- EXPLAIN
+
+> EXPLAIN SELECT d, a, count(*) FROM a361o_b GROUP BY d, a HAVING count(*) > 1 LIMIT 5
+QUERY PLAN:text
+Limit  (cost=0.87..5.87 rows=5 width=16)
+  ->  GroupAggregate  (cost=0.87..1667.73 rows=1667 width=16)
+        Group Key: a, d
+        Filter: (count(*) > 1)
+        ->  Incremental Sort  (cost=0.87..1455.23 rows=20000 width=8)
+              Sort Key: a, d
+              Presorted Key: a
+              ->  Index Scan using a361o_b_a on a361o_b  (cost=0.29..833.03 rows=20000 width=8)
+-- EXPLAIN
+
+> EXPLAIN SELECT d + 1, a, count(*) FROM a361o_b GROUP BY d, a LIMIT 7 OFFSET 3
+QUERY PLAN:text
+Limit  (cost=1.87..4.20 rows=7 width=20)
+  ->  GroupAggregate  (cost=0.87..1667.73 rows=5000 width=20)
+        Group Key: a, d
+        ->  Incremental Sort  (cost=0.87..1455.23 rows=20000 width=8)
+              Sort Key: a, d
+              Presorted Key: a
+              ->  Index Scan using a361o_b_a on a361o_b  (cost=0.29..833.03 rows=20000 width=8)
+-- EXPLAIN
+
+> SELECT d, a, count(*) FROM a361o_b GROUP BY d, a HAVING count(*) > 1 LIMIT 5
+d:int4 | a:int4 | count:int8
+0 | 1 | 2
+1000 | 1 | 2
+2000 | 1 | 2
+3000 | 1 | 2
+4000 | 1 | 2
+-- SELECT 5
+
+> SELECT d, a FROM a361o_b GROUP BY d, a LIMIT 7
+d:int4 | a:int4
+0 | 1
+1 | 2
+1000 | 1
+1001 | 2
+2000 | 1
+3000 | 1
+4000 | 1
+-- SELECT 7
+
+> SELECT DISTINCT d, a FROM a361o_b LIMIT 6
+d:int4 | a:int4
+0 | 1
+1 | 2
+1000 | 1
+2000 | 1
+3000 | 1
+4000 | 1
+-- SELECT 6
+
+> SELECT count(*), sum(a), sum(d) FROM (SELECT DISTINCT d, a FROM a361o_b) s
+count:int8 | sum:int8 | sum:int8
+10000 | 10005000 | 24995000
+-- SELECT 1
+
+> SELECT count(*), sum(a) FROM (SELECT a FROM a361o_b GROUP BY a) s
+count:int8 | sum:int8
+2000 | 2001000
+-- SELECT 1
+
+> EXPLAIN SELECT a, count(DISTINCT d) FROM a361o_b GROUP BY a
+QUERY PLAN:text
+GroupAggregate  (cost=0.87..1575.23 rows=2000 width=12)
+  Group Key: a
+  ->  Incremental Sort  (cost=0.87..1455.23 rows=20000 width=8)
+        Sort Key: a, d
+        Presorted Key: a
+        ->  Index Scan using a361o_b_a on a361o_b  (cost=0.29..833.03 rows=20000 width=8)
+-- EXPLAIN
+
+> EXPLAIN SELECT d, count(DISTINCT a) FROM a361o_b GROUP BY d
+QUERY PLAN:text
+GroupAggregate  (cost=1737.77..1937.77 rows=5000 width=12)
+  Group Key: d
+  ->  Sort  (cost=1737.77..1787.77 rows=20000 width=8)
+        Sort Key: d, a
+        ->  Seq Scan on a361o_b  (cost=0.00..309.00 rows=20000 width=8)
+-- EXPLAIN
+
+> EXPLAIN SELECT a, count(DISTINCT d) FROM a361o_b WHERE d < 50 GROUP BY a
+QUERY PLAN:text
+GroupAggregate  (cost=366.73..370.18 rows=193 width=12)
+  Group Key: a
+  ->  Sort  (cost=366.73..367.24 rows=202 width=8)
+        Sort Key: a, d
+        ->  Seq Scan on a361o_b  (cost=0.00..359.00 rows=202 width=8)
+              Filter: (d < 50)
+-- EXPLAIN
+
+> EXPLAIN SELECT a, count(DISTINCT d) FROM a361o_b GROUP BY a LIMIT 10
+QUERY PLAN:text
+Limit  (cost=0.87..8.74 rows=10 width=12)
+  ->  GroupAggregate  (cost=0.87..1575.23 rows=2000 width=12)
+        Group Key: a
+        ->  Incremental Sort  (cost=0.87..1455.23 rows=20000 width=8)
+              Sort Key: a, d
+              Presorted Key: a
+              ->  Index Scan using a361o_b_a on a361o_b  (cost=0.29..833.03 rows=20000 width=8)
+-- EXPLAIN
+
+> EXPLAIN SELECT id, a, array_agg(d ORDER BY d) FROM a361o_b GROUP BY id, a
+QUERY PLAN:text
+GroupAggregate  (cost=0.33..1890.29 rows=20000 width=40)
+  Group Key: id
+  ->  Incremental Sort  (cost=0.33..1540.29 rows=20000 width=12)
+        Sort Key: id, d
+        Presorted Key: id
+        ->  Index Scan using a361o_b_pkey on a361o_b  (cost=0.29..640.29 rows=20000 width=12)
+-- EXPLAIN
+
+> SET enable_incremental_sort = off
+-- SET
+
+> EXPLAIN SELECT a, count(DISTINCT d) FROM a361o_b GROUP BY a
+QUERY PLAN:text
+GroupAggregate  (cost=1737.77..1907.77 rows=2000 width=12)
+  Group Key: a
+  ->  Sort  (cost=1737.77..1787.77 rows=20000 width=8)
+        Sort Key: a, d
+        ->  Seq Scan on a361o_b  (cost=0.00..309.00 rows=20000 width=8)
+-- EXPLAIN
+
+> RESET enable_incremental_sort
+-- RESET
+
+> SET enable_hashagg = off
+-- SET
+
+> SET enable_seqscan = off
+-- SET
+
+> EXPLAIN SELECT array_agg(c2 ORDER BY c1), c2 FROM a361o_s WHERE c1 < 100 GROUP BY c2 ORDER BY 2
+QUERY PLAN:text
+GroupAggregate  (cost=17.16..19.14 rows=99 width=36)
+  Group Key: c2
+  ->  Sort  (cost=17.16..17.40 rows=99 width=8)
+        Sort Key: c2, c1
+        ->  Index Scan using a361o_s_pkey on a361o_s  (cost=0.14..13.88 rows=99 width=8)
+              Index Cond: (c1 < 100)
+-- EXPLAIN
+
+> EXPLAIN SELECT count(DISTINCT c1), c2 FROM a361o_s WHERE c1 < 100 GROUP BY c2
+QUERY PLAN:text
+GroupAggregate  (cost=17.16..18.89 rows=99 width=12)
+  Group Key: c2
+  ->  Sort  (cost=17.16..17.40 rows=99 width=8)
+        Sort Key: c2, c1
+        ->  Index Scan using a361o_s_pkey on a361o_s  (cost=0.14..13.88 rows=99 width=8)
+              Index Cond: (c1 < 100)
+-- EXPLAIN
+
+> RESET enable_hashagg
+-- RESET
+
+> RESET enable_seqscan
+-- RESET
+
+> SELECT sum(c), count(*) FROM (SELECT a, count(DISTINCT d) c FROM a361o_b GROUP BY a) s
+sum:numeric | count:int8
+10000 | 2000
+-- SELECT 1
+
+> DROP TABLE a361o_b, a361o_s
+-- DROP TABLE
+

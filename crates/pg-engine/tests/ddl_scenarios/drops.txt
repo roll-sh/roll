@@ -1,0 +1,68 @@
+# What a drop's cascade locks, and in which order; and what is looked at again after a wait.
+S: CREATE TABLE other(i int)
+F: SELECT string_agg(relname, ' ' ORDER BY relname) FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relkind IN ('r', 'p', 'v')
+== a partition is dropped beside readers of the table its key refers to
+s0: CREATE TABLE a(id int PRIMARY KEY); CREATE TABLE p(k int, r int REFERENCES a) PARTITION BY RANGE (k); CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10)
+s1: BEGIN
+s1: SELECT count(*) FROM a
+s2: BEGIN
+s2: DROP TABLE p1
+s3: SELECT count(*) FROM a
+s2: COMMIT
+s1: COMMIT
+== a table with a key of its own is dropped beside readers of the table it refers to
+s0: CREATE TABLE a(id int PRIMARY KEY); CREATE TABLE b(r int REFERENCES a)
+s1: BEGIN
+s1: SELECT count(*) FROM a
+s2: DROP TABLE b
+s1: COMMIT
+== a partition of the table referred to is detached and dropped beside its readers
+s0: CREATE TABLE a(id int PRIMARY KEY) PARTITION BY RANGE (id); CREATE TABLE a1 PARTITION OF a FOR VALUES FROM (0) TO (10); CREATE TABLE b(r int REFERENCES a)
+s1: BEGIN
+s1: SELECT count(*) FROM b
+s2: ALTER TABLE a DETACH PARTITION a1
+s1: COMMIT
+s2: DROP TABLE a1
+== DROP TYPE CASCADE, a writer goes on from t to u
+s0: CREATE TYPE en AS ENUM ('a'); CREATE TABLE t(a int, e en); CREATE TABLE u(a int, e en)
+s1: BEGIN
+s1: INSERT INTO t(a) VALUES (1)
+s2: DROP TYPE en CASCADE
+s1: INSERT INTO u(a) VALUES (1)
+s1: COMMIT
+== DROP DOMAIN CASCADE, a writer goes on from t to u
+s0: CREATE DOMAIN dm AS int; CREATE TABLE t(a int, e dm); CREATE TABLE u(a int, e dm)
+s1: BEGIN
+s1: INSERT INTO t(a) VALUES (1)
+s2: DROP DOMAIN dm CASCADE
+s1: INSERT INTO u(a) VALUES (1)
+s1: COMMIT
+== DROP SCHEMA CASCADE, a writer goes on from t to u
+s0: CREATE SCHEMA o; CREATE TABLE o.t(a int); CREATE TABLE o.u(a int)
+s1: BEGIN
+s1: INSERT INTO o.t VALUES (1)
+s2: DROP SCHEMA o CASCADE
+s1: INSERT INTO o.u VALUES (1)
+s1: COMMIT
+== DROP TABLE of a partitioned table, a writer goes on from one partition to the next
+s0: CREATE TABLE p(a int) PARTITION BY RANGE (a); CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10); CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (10) TO (20)
+s1: BEGIN
+s1: INSERT INTO p1 VALUES (1)
+s2: DROP TABLE p
+s1: INSERT INTO p2 VALUES (11)
+s1: COMMIT
+== CREATE TABLE AS through a view, the index it would use dropped meanwhile
+s0: CREATE TABLE t(a int, b int); INSERT INTO t SELECT g, g FROM generate_series(1, 20000) g; CREATE INDEX i ON t(a); ANALYZE t; CREATE VIEW v AS SELECT * FROM t WHERE a = 77
+s1: BEGIN
+s1: DROP INDEX i
+s2: CREATE TABLE n AS SELECT * FROM v
+s1: COMMIT
+F: SELECT * FROM n
+== a table takes another's name by changing its schema, its index's name with it
+s0: CREATE SCHEMA o; CREATE TABLE t(a int); CREATE TABLE o.t(a int); CREATE INDEX ON o.t(a)
+s1: BEGIN
+s1: ALTER TABLE t RENAME TO tz; ALTER TABLE o.t SET SCHEMA public
+s2: CREATE TABLE q(x int); CREATE INDEX t_a_idx ON q(x)
+s3: CREATE TABLE t(a int)
+s1: COMMIT
+F: SELECT relname, relnamespace::regnamespace FROM pg_class WHERE relname LIKE 't%' AND relnamespace IN ('public'::regnamespace, 'o'::regnamespace) ORDER BY 1, 2

@@ -1,0 +1,113 @@
+> CREATE DOMAIN a361r_d AS int CHECK (VALUE > 0)
+-- CREATE DOMAIN
+
+> CREATE TABLE a361r_t (f a361r_d, g text, h a361r_d[])
+-- CREATE TABLE
+
+> CREATE TABLE a361r_u (id int, r a361r_t, ra a361r_t[])
+-- CREATE TABLE
+
+> SELECT ROW(1, 'a', '{1}')::a361r_t
+row:user
+(1,a,{1})
+-- SELECT 1
+
+> SELECT ROW(0, 'a', '{1}')::a361r_t
+ERROR 23514: value for domain a361r_d violates check constraint "a361r_d_check"
+OBJECTS: schema=public datatype=a361r_d constraint=a361r_d_check
+
+> SELECT ROW(1, 'a', '{0}')::a361r_t
+ERROR 23514: value for domain a361r_d violates check constraint "a361r_d_check" (at 20)
+OBJECTS: schema=public datatype=a361r_d constraint=a361r_d_check
+
+> SELECT '(0,a,{1})'::a361r_t
+ERROR 23514: value for domain a361r_d violates check constraint "a361r_d_check" (at 8)
+OBJECTS: schema=public datatype=a361r_d constraint=a361r_d_check
+
+> SELECT '(1,a,{-1})'::a361r_t
+ERROR 23514: value for domain a361r_d violates check constraint "a361r_d_check" (at 8)
+OBJECTS: schema=public datatype=a361r_d constraint=a361r_d_check
+
+> INSERT INTO a361r_u VALUES (1, ROW(0, 'a', NULL), NULL)
+ERROR 23514: value for domain a361r_d violates check constraint "a361r_d_check"
+OBJECTS: schema=public datatype=a361r_d constraint=a361r_d_check
+
+> INSERT INTO a361r_u VALUES (2, '(0,a,)', NULL)
+ERROR 23514: value for domain a361r_d violates check constraint "a361r_d_check" (at 32)
+OBJECTS: schema=public datatype=a361r_d constraint=a361r_d_check
+
+> INSERT INTO a361r_u VALUES (3, ROW(1, 'a', NULL), '{"(0,a,)"}')
+ERROR 23514: value for domain a361r_d violates check constraint "a361r_d_check" (at 51)
+OBJECTS: schema=public datatype=a361r_d constraint=a361r_d_check
+
+> INSERT INTO a361r_u VALUES (4, ROW(1, 'a', NULL), ARRAY[ROW(0, 'a', NULL)::a361r_t])
+ERROR 23514: value for domain a361r_d violates check constraint "a361r_d_check"
+OBJECTS: schema=public datatype=a361r_d constraint=a361r_d_check
+
+> INSERT INTO a361r_u VALUES (5, ROW(1, 'a', NULL), NULL)
+-- INSERT 0 1
+
+> UPDATE a361r_u SET r.f = 0 WHERE id = 5
+ERROR 23514: value for domain a361r_d violates check constraint "a361r_d_check"
+OBJECTS: schema=public datatype=a361r_d constraint=a361r_d_check
+
+> UPDATE a361r_u SET r.h = '{0}' WHERE id = 5
+ERROR 23514: value for domain a361r_d violates check constraint "a361r_d_check" (at 26)
+OBJECTS: schema=public datatype=a361r_d constraint=a361r_d_check
+
+> UPDATE a361r_u SET r = ROW(-1, 'a', NULL) WHERE id = 5
+ERROR 23514: value for domain a361r_d violates check constraint "a361r_d_check"
+OBJECTS: schema=public datatype=a361r_d constraint=a361r_d_check
+
+> SELECT pg_typeof((r).f), pg_typeof((r).h) FROM a361r_u
+pg_typeof:regtype | pg_typeof:regtype
+a361r_d | a361r_d[]
+-- SELECT 1
+
+> CREATE VIEW a361r_v AS SELECT ROW(id, 'b', NULL)::a361r_t AS c FROM a361r_u
+-- CREATE VIEW
+
+> SELECT pg_get_viewdef('a361r_v'::regclass)
+pg_get_viewdef:text
+ SELECT ROW((id)::a361r_d, 'b'::text, NULL::a361r_d[])::a361r_t AS c
+   FROM a361r_u;
+-- SELECT 1
+
+> CREATE FUNCTION a361r_f(i int) RETURNS a361r_t LANGUAGE plpgsql AS $$ DECLARE v a361r_t; BEGIN v.f := i; v.g := 'x'; RETURN v; END $$
+-- CREATE FUNCTION
+
+> SELECT a361r_f(1)
+a361r_f:user
+(1,x,)
+-- SELECT 1
+
+> SELECT a361r_f(0)
+ERROR 23514: value for domain a361r_d violates check constraint "a361r_d_check"
+CONTEXT: PL/pgSQL function a361r_f(integer) line 1 at assignment
+OBJECTS: schema=public datatype=a361r_d constraint=a361r_d_check
+
+> CREATE FUNCTION a361r_s(i int) RETURNS a361r_t LANGUAGE sql AS $$ SELECT i, 'a'::text, NULL::int[] $$
+-- CREATE FUNCTION
+
+> SELECT a361r_s(0)
+ERROR 23514: value for domain a361r_d violates check constraint "a361r_d_check"
+CONTEXT: SQL function "a361r_s" statement 1
+OBJECTS: schema=public datatype=a361r_d constraint=a361r_d_check
+
+> SELECT * FROM a361r_u ORDER BY id
+id:int4 | r:user | ra:user
+5 | (1,a,) | NULL
+-- SELECT 1
+
+> DROP FUNCTION a361r_f(int), a361r_s(int)
+-- DROP FUNCTION
+
+> DROP VIEW a361r_v
+-- DROP VIEW
+
+> DROP TABLE a361r_u, a361r_t
+-- DROP TABLE
+
+> DROP DOMAIN a361r_d
+-- DROP DOMAIN
+

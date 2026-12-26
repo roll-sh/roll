@@ -1,0 +1,377 @@
+> create table a367_48(id int primary key, p int, q int, n int, s text)
+-- CREATE TABLE
+
+> insert into a367_48 select g, g % 3, g % 2, nullif(g % 4, 0), chr(97 + g % 3) from generate_series(1, 12) g
+-- INSERT 0 12
+
+> analyze a367_48
+-- ANALYZE
+
+> select id, p, row_number() over (partition by p order by p desc, id) from a367_48
+id:int4 | p:int4 | row_number:int8
+2 | 2 | 1
+5 | 2 | 2
+8 | 2 | 3
+11 | 2 | 4
+1 | 1 | 1
+4 | 1 | 2
+7 | 1 | 3
+10 | 1 | 4
+3 | 0 | 1
+6 | 0 | 2
+9 | 0 | 3
+12 | 0 | 4
+-- SELECT 12
+
+> select id, n, count(*) over (partition by n order by n desc nulls last, id) from a367_48
+id:int4 | n:int4 | count:int8
+3 | 3 | 1
+7 | 3 | 2
+11 | 3 | 3
+2 | 2 | 1
+6 | 2 | 2
+10 | 2 | 3
+1 | 1 | 1
+5 | 1 | 2
+9 | 1 | 3
+4 | NULL | 1
+8 | NULL | 2
+12 | NULL | 3
+-- SELECT 12
+
+> select id, n, count(*) over (partition by n order by n nulls first, id) from a367_48
+id:int4 | n:int4 | count:int8
+4 | NULL | 1
+8 | NULL | 2
+12 | NULL | 3
+1 | 1 | 1
+5 | 1 | 2
+9 | 1 | 3
+2 | 2 | 1
+6 | 2 | 2
+10 | 2 | 3
+3 | 3 | 1
+7 | 3 | 2
+11 | 3 | 3
+-- SELECT 12
+
+> select id, s, sum(id) over (partition by s order by s using operator(pg_catalog.>), id) from a367_48
+id:int4 | s:text | sum:int8
+2 | c | 2
+5 | c | 7
+8 | c | 15
+11 | c | 26
+1 | b | 1
+4 | b | 5
+7 | b | 12
+10 | b | 22
+3 | a | 3
+6 | a | 9
+9 | a | 18
+12 | a | 30
+-- SELECT 12
+
+> select id, p, q, rank() over (partition by p, q order by q desc, id, p desc) from a367_48
+id:int4 | p:int4 | q:int4 | rank:int8
+5 | 2 | 1 | 1
+11 | 2 | 1 | 2
+2 | 2 | 0 | 1
+8 | 2 | 0 | 2
+1 | 1 | 1 | 1
+7 | 1 | 1 | 2
+4 | 1 | 0 | 1
+10 | 1 | 0 | 2
+3 | 0 | 1 | 1
+9 | 0 | 1 | 2
+6 | 0 | 0 | 1
+12 | 0 | 0 | 2
+-- SELECT 12
+
+> select id, p + 1, rank() over (partition by p + 1 order by p + 1 desc, id) from a367_48
+id:int4 | ?column?:int4 | rank:int8
+2 | 3 | 1
+5 | 3 | 2
+8 | 3 | 3
+11 | 3 | 4
+1 | 2 | 1
+4 | 2 | 2
+7 | 2 | 3
+10 | 2 | 4
+3 | 1 | 1
+6 | 1 | 2
+9 | 1 | 3
+12 | 1 | 4
+-- SELECT 12
+
+> explain (costs off) select id, row_number() over (partition by p order by p desc, id) from a367_48
+QUERY PLAN:text
+WindowAgg
+  Window: w1 AS (PARTITION BY p ORDER BY p, id ROWS UNBOUNDED PRECEDING)
+  ->  Sort
+        Sort Key: p DESC, id
+        ->  Seq Scan on a367_48
+-- EXPLAIN
+
+> explain (costs off) select id, row_number() over (partition by p, n order by n desc nulls last, p desc) from a367_48
+QUERY PLAN:text
+WindowAgg
+  Window: w1 AS (PARTITION BY p, n ORDER BY n, p ROWS UNBOUNDED PRECEDING)
+  ->  Sort
+        Sort Key: p DESC, n DESC NULLS LAST
+        ->  Seq Scan on a367_48
+-- EXPLAIN
+
+> select id, p, row_number() over (w order by p desc, id) from a367_48 window w as (partition by p)
+id:int4 | p:int4 | row_number:int8
+3 | 0 | 1
+6 | 0 | 2
+9 | 0 | 3
+12 | 0 | 4
+1 | 1 | 1
+4 | 1 | 2
+7 | 1 | 3
+10 | 1 | 4
+2 | 2 | 1
+5 | 2 | 2
+8 | 2 | 3
+11 | 2 | 4
+-- SELECT 12
+
+> select id, p, row_number() over w2 from a367_48 window w as (partition by p), w2 as (w order by p desc, id)
+id:int4 | p:int4 | row_number:int8
+3 | 0 | 1
+6 | 0 | 2
+9 | 0 | 3
+12 | 0 | 4
+1 | 1 | 1
+4 | 1 | 2
+7 | 1 | 3
+10 | 1 | 4
+2 | 2 | 1
+5 | 2 | 2
+8 | 2 | 3
+11 | 2 | 4
+-- SELECT 12
+
+> select id, p, row_number() over w from a367_48 window w as (partition by p order by p desc, id)
+id:int4 | p:int4 | row_number:int8
+2 | 2 | 1
+5 | 2 | 2
+8 | 2 | 3
+11 | 2 | 4
+1 | 1 | 1
+4 | 1 | 2
+7 | 1 | 3
+10 | 1 | 4
+3 | 0 | 1
+6 | 0 | 2
+9 | 0 | 3
+12 | 0 | 4
+-- SELECT 12
+
+> explain (costs off) select id, row_number() over (w order by p + 1 desc, id) from a367_48 window w as (partition by p + 1)
+QUERY PLAN:text
+WindowAgg
+  Window: w1 AS (PARTITION BY ((p + 1)) ORDER BY ((p + 1)), id ROWS UNBOUNDED PRECEDING)
+  ->  Sort
+        Sort Key: ((p + 1)), id
+        ->  Seq Scan on a367_48
+-- EXPLAIN
+
+> explain (costs off) select sum(id) over (partition by p order by p desc, id), count(*) over (partition by p order by p desc) from a367_48
+QUERY PLAN:text
+WindowAgg
+  Window: w2 AS (PARTITION BY p ORDER BY p)
+  ->  WindowAgg
+        Window: w1 AS (PARTITION BY p ORDER BY p, id)
+        ->  Sort
+              Sort Key: p DESC, id
+              ->  Seq Scan on a367_48
+-- EXPLAIN
+
+> explain (costs off) select sum(id) over (partition by p order by p desc, id), count(*) over (partition by p) from a367_48
+QUERY PLAN:text
+WindowAgg
+  Window: w2 AS (PARTITION BY p)
+  ->  Sort
+        Sort Key: p
+        ->  WindowAgg
+              Window: w1 AS (PARTITION BY p ORDER BY p, id)
+              ->  Sort
+                    Sort Key: p DESC, id
+                    ->  Seq Scan on a367_48
+-- EXPLAIN
+
+> select id, p, sum(id) over (partition by p order by p desc, id), count(*) over (partition by p) from a367_48
+id:int4 | p:int4 | sum:int8 | count:int8
+12 | 0 | 30 | 4
+9 | 0 | 18 | 4
+3 | 0 | 3 | 4
+6 | 0 | 9 | 4
+7 | 1 | 12 | 4
+1 | 1 | 1 | 4
+4 | 1 | 5 | 4
+10 | 1 | 22 | 4
+2 | 2 | 2 | 4
+11 | 2 | 26 | 4
+8 | 2 | 15 | 4
+5 | 2 | 7 | 4
+-- SELECT 12
+
+> explain (costs off) select id, rank() over (partition by p order by p desc, id) from a367_48 order by p desc, id
+QUERY PLAN:text
+WindowAgg
+  Window: w1 AS (PARTITION BY p ORDER BY p, id ROWS UNBOUNDED PRECEDING)
+  ->  Sort
+        Sort Key: p DESC, id
+        ->  Seq Scan on a367_48
+-- EXPLAIN
+
+> explain (costs off) select id, rank() over (partition by p order by p desc, id) from a367_48 order by p, id
+QUERY PLAN:text
+Sort
+  Sort Key: p, id
+  ->  WindowAgg
+        Window: w1 AS (PARTITION BY p ORDER BY p, id ROWS UNBOUNDED PRECEDING)
+        ->  Sort
+              Sort Key: p DESC, id
+              ->  Seq Scan on a367_48
+-- EXPLAIN
+
+> select id, p, q, rank() over (partition by p order by id), rank() over (partition by q order by id) from a367_48 order by p
+id:int4 | p:int4 | q:int4 | rank:int8 | rank:int8
+3 | 0 | 1 | 1 | 2
+6 | 0 | 0 | 2 | 3
+9 | 0 | 1 | 3 | 5
+12 | 0 | 0 | 4 | 6
+1 | 1 | 1 | 1 | 1
+4 | 1 | 0 | 2 | 2
+7 | 1 | 1 | 3 | 4
+10 | 1 | 0 | 4 | 5
+2 | 2 | 0 | 1 | 1
+5 | 2 | 1 | 2 | 3
+8 | 2 | 0 | 3 | 4
+11 | 2 | 1 | 4 | 6
+-- SELECT 12
+
+> select id, p, q, rank() over (partition by p order by id), rank() over (partition by q order by id) from a367_48 order by q
+id:int4 | p:int4 | q:int4 | rank:int8 | rank:int8
+2 | 2 | 0 | 1 | 1
+4 | 1 | 0 | 2 | 2
+6 | 0 | 0 | 2 | 3
+8 | 2 | 0 | 3 | 4
+10 | 1 | 0 | 4 | 5
+12 | 0 | 0 | 4 | 6
+1 | 1 | 1 | 1 | 1
+3 | 0 | 1 | 1 | 2
+5 | 2 | 1 | 2 | 3
+7 | 1 | 1 | 3 | 4
+9 | 0 | 1 | 3 | 5
+11 | 2 | 1 | 4 | 6
+-- SELECT 12
+
+> select p, q, count(*), sum(count(*)) over (partition by q order by p), sum(count(*)) over (partition by p order by q) from a367_48 group by p, q
+p:int4 | q:int4 | count:int8 | sum:numeric | sum:numeric
+0 | 0 | 2 | 2 | 2
+0 | 1 | 2 | 2 | 4
+1 | 0 | 2 | 4 | 2
+1 | 1 | 2 | 4 | 4
+2 | 0 | 2 | 6 | 2
+2 | 1 | 2 | 6 | 4
+-- SELECT 6
+
+> select p, q, count(*), sum(count(*)) over (partition by q order by p), sum(count(*)) over (partition by p order by q) from a367_48 group by q, p
+p:int4 | q:int4 | count:int8 | sum:numeric | sum:numeric
+0 | 0 | 2 | 2 | 2
+1 | 0 | 2 | 4 | 2
+2 | 0 | 2 | 6 | 2
+0 | 1 | 2 | 2 | 4
+1 | 1 | 2 | 4 | 4
+2 | 1 | 2 | 6 | 4
+-- SELECT 6
+
+> select distinct p, q, rank() over (partition by p order by q), rank() over (partition by q order by p) from a367_48 order by p, q
+p:int4 | q:int4 | rank:int8 | rank:int8
+0 | 0 | 1 | 1
+0 | 1 | 3 | 1
+1 | 0 | 1 | 3
+1 | 1 | 3 | 3
+2 | 0 | 1 | 5
+2 | 1 | 3 | 5
+-- SELECT 6
+
+> create index a367_48_ix on a367_48 (p desc, id)
+-- CREATE INDEX
+
+> set enable_seqscan = off
+-- SET
+
+> set enable_sort = off
+-- SET
+
+> explain (costs off) select id, row_number() over (partition by p order by p desc, id) from a367_48
+QUERY PLAN:text
+WindowAgg
+  Window: w1 AS (PARTITION BY p ORDER BY p, id ROWS UNBOUNDED PRECEDING)
+  ->  Index Only Scan using a367_48_ix on a367_48
+-- EXPLAIN
+
+> select id, p, row_number() over (partition by p order by p desc, id) from a367_48
+id:int4 | p:int4 | row_number:int8
+2 | 2 | 1
+5 | 2 | 2
+8 | 2 | 3
+11 | 2 | 4
+1 | 1 | 1
+4 | 1 | 2
+7 | 1 | 3
+10 | 1 | 4
+3 | 0 | 1
+6 | 0 | 2
+9 | 0 | 3
+12 | 0 | 4
+-- SELECT 12
+
+> reset enable_seqscan
+-- RESET
+
+> reset enable_sort
+-- RESET
+
+> select 1 from a367_48 window w as (order by nope)
+ERROR 42703: column "nope" does not exist (at 45)
+
+> select 1 from a367_48 window w as (w2), w2 as (order by id)
+ERROR 42704: window "w2" does not exist (at 35)
+
+> select count(*) over w from a367_48 window w as (partition by p), w3 as (w partition by q)
+ERROR 42P20: cannot override PARTITION BY clause of window "w" (at 73)
+
+> select count(*) over w3 from a367_48 window w as (order by p), w3 as (w order by q)
+ERROR 42P20: cannot override ORDER BY clause of window "w" (at 70)
+
+> select count(*) over (w) from a367_48 window w as (order by p rows current row)
+ERROR 42P20: cannot copy window "w" because it has a frame clause (at 22)
+HINT: Omit the parentheses in this OVER clause.
+
+> create view a367_48_v as select id, row_number() over (partition by p order by p desc, id) r from a367_48
+-- CREATE VIEW
+
+> select pg_get_viewdef('a367_48_v')
+pg_get_viewdef:text
+ SELECT id,
+    row_number() OVER (PARTITION BY p ORDER BY p DESC, id) AS r
+   FROM a367_48;
+-- SELECT 1
+
+> select * from a367_48_v order by id limit 3
+id:int4 | r:int8
+1 | 1
+2 | 1
+3 | 1
+-- SELECT 3
+
+> drop table a367_48 cascade
+NOTICE 00000: drop cascades to view a367_48_v
+-- DROP TABLE
+

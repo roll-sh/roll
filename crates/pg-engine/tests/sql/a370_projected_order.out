@@ -1,0 +1,550 @@
+> create table i (id int primary key, o int, qty int, created date)
+-- CREATE TABLE
+
+> insert into i select g, g % 3, (g * 7 + 3) % 4, date '2024-01-01' + g % 8 from generate_series(1, 60) g
+-- INSERT 0 60
+
+> create table k (a int, b int, c int, d int, pad text)
+-- CREATE TABLE
+
+> insert into k select g % 3, g % 4, g % 5, (g * 7) % 11, repeat('x', 100) from generate_series(1, 120) g
+-- INSERT 0 120
+
+> create index on k (a, b, c)
+-- CREATE INDEX
+
+> create index on k (d desc, a)
+-- CREATE INDEX
+
+> vacuum analyze i, k
+-- VACUUM
+
+> set enable_seqscan = off
+-- SET
+
+> set enable_bitmapscan = off
+-- SET
+
+> select created, qty from i order by id
+created:date | qty:int4
+2024-01-02 | 2
+2024-01-03 | 1
+2024-01-04 | 0
+2024-01-05 | 3
+2024-01-06 | 2
+2024-01-07 | 1
+2024-01-08 | 0
+2024-01-01 | 3
+2024-01-02 | 2
+2024-01-03 | 1
+2024-01-04 | 0
+2024-01-05 | 3
+2024-01-06 | 2
+2024-01-07 | 1
+2024-01-08 | 0
+2024-01-01 | 3
+2024-01-02 | 2
+2024-01-03 | 1
+2024-01-04 | 0
+2024-01-05 | 3
+2024-01-06 | 2
+2024-01-07 | 1
+2024-01-08 | 0
+2024-01-01 | 3
+2024-01-02 | 2
+2024-01-03 | 1
+2024-01-04 | 0
+2024-01-05 | 3
+2024-01-06 | 2
+2024-01-07 | 1
+2024-01-08 | 0
+2024-01-01 | 3
+2024-01-02 | 2
+2024-01-03 | 1
+2024-01-04 | 0
+2024-01-05 | 3
+2024-01-06 | 2
+2024-01-07 | 1
+2024-01-08 | 0
+2024-01-01 | 3
+2024-01-02 | 2
+2024-01-03 | 1
+2024-01-04 | 0
+2024-01-05 | 3
+2024-01-06 | 2
+2024-01-07 | 1
+2024-01-08 | 0
+2024-01-01 | 3
+2024-01-02 | 2
+2024-01-03 | 1
+2024-01-04 | 0
+2024-01-05 | 3
+2024-01-06 | 2
+2024-01-07 | 1
+2024-01-08 | 0
+2024-01-01 | 3
+2024-01-02 | 2
+2024-01-03 | 1
+2024-01-04 | 0
+2024-01-05 | 3
+-- SELECT 60
+
+> select qty, created from i order by id desc
+qty:int4 | created:date
+3 | 2024-01-05
+0 | 2024-01-04
+1 | 2024-01-03
+2 | 2024-01-02
+3 | 2024-01-01
+0 | 2024-01-08
+1 | 2024-01-07
+2 | 2024-01-06
+3 | 2024-01-05
+0 | 2024-01-04
+1 | 2024-01-03
+2 | 2024-01-02
+3 | 2024-01-01
+0 | 2024-01-08
+1 | 2024-01-07
+2 | 2024-01-06
+3 | 2024-01-05
+0 | 2024-01-04
+1 | 2024-01-03
+2 | 2024-01-02
+3 | 2024-01-01
+0 | 2024-01-08
+1 | 2024-01-07
+2 | 2024-01-06
+3 | 2024-01-05
+0 | 2024-01-04
+1 | 2024-01-03
+2 | 2024-01-02
+3 | 2024-01-01
+0 | 2024-01-08
+1 | 2024-01-07
+2 | 2024-01-06
+3 | 2024-01-05
+0 | 2024-01-04
+1 | 2024-01-03
+2 | 2024-01-02
+3 | 2024-01-01
+0 | 2024-01-08
+1 | 2024-01-07
+2 | 2024-01-06
+3 | 2024-01-05
+0 | 2024-01-04
+1 | 2024-01-03
+2 | 2024-01-02
+3 | 2024-01-01
+0 | 2024-01-08
+1 | 2024-01-07
+2 | 2024-01-06
+3 | 2024-01-05
+0 | 2024-01-04
+1 | 2024-01-03
+2 | 2024-01-02
+3 | 2024-01-01
+0 | 2024-01-08
+1 | 2024-01-07
+2 | 2024-01-06
+3 | 2024-01-05
+0 | 2024-01-04
+1 | 2024-01-03
+2 | 2024-01-02
+-- SELECT 60
+
+> select c, b from k order by a, b, c, d limit 12
+c:int4 | b:int4
+0 | 0
+0 | 0
+1 | 0
+1 | 0
+2 | 0
+2 | 0
+3 | 0
+3 | 0
+4 | 0
+4 | 0
+0 | 1
+0 | 1
+-- SELECT 12
+
+> select c, a from k order by a, b, c, d limit 12
+c:int4 | a:int4
+0 | 0
+0 | 0
+1 | 0
+1 | 0
+2 | 0
+2 | 0
+3 | 0
+3 | 0
+4 | 0
+4 | 0
+0 | 0
+0 | 0
+-- SELECT 12
+
+> select b, a from k order by a, b, c limit 12
+b:int4 | a:int4
+0 | 0
+0 | 0
+0 | 0
+0 | 0
+0 | 0
+0 | 0
+0 | 0
+0 | 0
+0 | 0
+0 | 0
+1 | 0
+1 | 0
+-- SELECT 12
+
+> select d from k order by a, b limit 12
+d:int4
+2
+4
+10
+1
+7
+9
+6
+8
+3
+5
+7
+9
+-- SELECT 12
+
+> select c, b from (select * from k order by a, b, c, d offset 0) x limit 12
+c:int4 | b:int4
+0 | 0
+0 | 0
+1 | 0
+1 | 0
+2 | 0
+2 | 0
+3 | 0
+3 | 0
+4 | 0
+4 | 0
+0 | 1
+0 | 1
+-- SELECT 12
+
+> select a, d from k order by d desc, a limit 12
+a:int4 | d:int4
+0 | 10
+0 | 10
+0 | 10
+0 | 10
+1 | 10
+1 | 10
+1 | 10
+2 | 10
+2 | 10
+2 | 10
+2 | 10
+0 | 9
+-- SELECT 12
+
+> select a from k order by d desc, a limit 12
+a:int4
+0
+0
+0
+0
+1
+1
+1
+2
+2
+2
+2
+0
+-- SELECT 12
+
+> select y, x from (select x, y, z from (select c as x, b as y, a as z from k) p order by z, y, x) q limit 12
+y:int4 | x:int4
+0 | 0
+0 | 0
+0 | 1
+0 | 1
+0 | 2
+0 | 2
+0 | 3
+0 | 3
+0 | 4
+0 | 4
+1 | 0
+1 | 0
+-- SELECT 12
+
+> select qty from (select created, qty, id from i order by id) x
+qty:int4
+2
+1
+0
+3
+2
+1
+0
+3
+2
+1
+0
+3
+2
+1
+0
+3
+2
+1
+0
+3
+2
+1
+0
+3
+2
+1
+0
+3
+2
+1
+0
+3
+2
+1
+0
+3
+2
+1
+0
+3
+2
+1
+0
+3
+2
+1
+0
+3
+2
+1
+0
+3
+2
+1
+0
+3
+2
+1
+0
+3
+-- SELECT 60
+
+> select max(qty), count(*) from (select qty, created from i order by id) x
+max:int4 | count:int8
+3 | 60
+-- SELECT 1
+
+> set enable_hashagg = off
+-- SET
+
+> select c, count(*) from k group by c order by c
+c:int4 | count:int8
+0 | 24
+1 | 24
+2 | 24
+3 | 24
+4 | 24
+-- SELECT 5
+
+> select b, c, count(*) from k group by b, c order by b, c limit 8
+b:int4 | c:int4 | count:int8
+0 | 0 | 6
+0 | 1 | 6
+0 | 2 | 6
+0 | 3 | 6
+0 | 4 | 6
+1 | 0 | 6
+1 | 1 | 6
+1 | 2 | 6
+-- SELECT 8
+
+> select c, b, count(*) from (select c, b from k order by a, b, c) x group by c, b order by c, b limit 8
+c:int4 | b:int4 | count:int8
+0 | 0 | 6
+0 | 1 | 6
+0 | 2 | 6
+0 | 3 | 6
+1 | 0 | 6
+1 | 1 | 6
+1 | 2 | 6
+1 | 3 | 6
+-- SELECT 8
+
+> select distinct c from k order by c
+c:int4
+0
+1
+2
+3
+4
+-- SELECT 5
+
+> select distinct c, b from k order by c, b limit 8
+c:int4 | b:int4
+0 | 0
+0 | 1
+0 | 2
+0 | 3
+1 | 0
+1 | 1
+1 | 2
+1 | 3
+-- SELECT 8
+
+> select distinct on (b) b, c, d from k order by b, c, d
+b:int4 | c:int4 | d:int4
+0 | 0 | 2
+1 | 0 | 1
+2 | 0 | 0
+3 | 0 | 0
+-- SELECT 4
+
+> select distinct qty from i order by qty
+qty:int4
+0
+1
+2
+3
+-- SELECT 4
+
+> select distinct created, qty from i order by created, qty limit 8
+created:date | qty:int4
+2024-01-01 | 3
+2024-01-02 | 2
+2024-01-03 | 1
+2024-01-04 | 0
+2024-01-05 | 3
+2024-01-06 | 2
+2024-01-07 | 1
+2024-01-08 | 0
+-- SELECT 8
+
+> select c, row_number() over (order by c, a, b, d) from k order by 2 limit 8
+c:int4 | row_number:int8
+0 | 1
+0 | 2
+0 | 3
+0 | 4
+0 | 5
+0 | 6
+0 | 7
+0 | 8
+-- SELECT 8
+
+> select qty, rank() over (order by qty) r, count(*) over (partition by created) n from i order by r, n, qty limit 8
+qty:int4 | r:int8 | n:int8
+0 | 1 | 7
+0 | 1 | 7
+0 | 1 | 7
+0 | 1 | 7
+0 | 1 | 7
+0 | 1 | 7
+0 | 1 | 7
+0 | 1 | 8
+-- SELECT 8
+
+> set enable_hashjoin = off
+-- SET
+
+> set enable_nestloop = off
+-- SET
+
+> select count(*), sum(x.b * y.qty) from k x join i y on x.c = y.id
+count:int8 | sum:int8
+96 | 216
+-- SELECT 1
+
+> select count(*) from (select c, b from k order by a, b, c) x join (select qty, created from i order by id) y on x.c = y.qty
+count:int8
+1440
+-- SELECT 1
+
+> select x.qty, count(*) from (select qty, created from i order by id) x join k on k.b = x.qty group by x.qty order by x.qty
+qty:int4 | count:int8
+0 | 450
+1 | 450
+2 | 450
+3 | 450
+-- SELECT 4
+
+> set enable_mergejoin = off
+-- SET
+
+> set enable_nestloop = on
+-- SET
+
+> select count(*), min(k.d), max(i.qty) from i join k on k.a = i.o and k.b = i.qty
+count:int8 | min:int4 | max:int4
+600 | 0 | 3
+-- SELECT 1
+
+> select k.c, i.qty from i join k on k.a = i.o and k.b = i.qty where i.id < 4 order by i.id, k.a, k.b, k.c, k.d
+c:int4 | qty:int4
+0 | 2
+0 | 2
+1 | 2
+1 | 2
+2 | 2
+2 | 2
+3 | 2
+3 | 2
+4 | 2
+4 | 2
+0 | 1
+0 | 1
+1 | 1
+1 | 1
+2 | 1
+2 | 1
+3 | 1
+3 | 1
+4 | 1
+4 | 1
+0 | 0
+0 | 0
+1 | 0
+1 | 0
+2 | 0
+2 | 0
+3 | 0
+3 | 0
+4 | 0
+4 | 0
+-- SELECT 30
+
+> select qty from i intersect select c from k order by qty
+qty:int4
+0
+1
+2
+3
+-- SELECT 4
+
+> select c from k except all select qty from i order by c limit 8
+c:int4
+0
+0
+0
+0
+0
+0
+0
+0
+-- SELECT 8
+

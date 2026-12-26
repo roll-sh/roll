@@ -1,0 +1,79 @@
+> CREATE TABLE a356_ct_src (a int, b text)
+-- CREATE TABLE
+
+> INSERT INTO a356_ct_src SELECT g, 'r' || g FROM generate_series(1, 2000) g
+-- INSERT 0 2000
+
+> CREATE TABLE a356_ct_cls AS SELECT relname FROM pg_class WHERE relname LIKE 'a356_ct_%' ORDER BY relname
+-- SELECT 1
+
+> SELECT relname FROM a356_ct_cls ORDER BY relname
+relname:name
+a356_ct_src
+-- SELECT 1
+
+> CREATE TABLE a356_ct_st AS SELECT relname FROM pg_stat_user_tables WHERE relname LIKE 'a356_ct_%'
+-- SELECT 2
+
+> SELECT relname FROM a356_ct_st ORDER BY relname
+relname:name
+a356_ct_cls
+a356_ct_src
+-- SELECT 2
+
+> SELECT relname INTO a356_ct_into FROM pg_class WHERE relname LIKE 'a356_ct_%'
+-- SELECT 3
+
+> SELECT relname FROM a356_ct_into ORDER BY relname
+relname:name
+a356_ct_cls
+a356_ct_src
+a356_ct_st
+-- SELECT 3
+
+> CREATE TABLE a356_ct_att AS SELECT count(*) AS n FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE c.relname = 'a356_ct_att'
+-- SELECT 1
+
+> SELECT n FROM a356_ct_att
+n:int8
+0
+-- SELECT 1
+
+> CREATE TABLE a356_ct_typ AS SELECT count(*) AS n FROM pg_type WHERE typname = 'a356_ct_typ'
+-- SELECT 1
+
+> SELECT n FROM a356_ct_typ
+n:int8
+0
+-- SELECT 1
+
+> CREATE TABLE a356_ct_rows AS SELECT s.a, s.b, (SELECT count(*) FROM pg_class WHERE relname = 'a356_ct_rows') AS seen FROM a356_ct_src s
+-- SELECT 2000
+
+> SELECT count(*), sum(a), max(seen) FROM a356_ct_rows
+count:int8 | sum:int8 | max:int8
+2000 | 2001000 | 0
+-- SELECT 1
+
+> BEGIN
+-- BEGIN
+
+> CREATE TABLE a356_ct_tx AS SELECT relname FROM pg_class WHERE relname LIKE 'a356_ct_t%'
+-- SELECT 1
+
+> SELECT relname FROM a356_ct_tx ORDER BY relname
+relname:name
+a356_ct_typ
+-- SELECT 1
+
+> CREATE TABLE a356_ct_tx2 AS SELECT relname FROM pg_class WHERE relname LIKE 'a356_ct_tx%'
+-- SELECT 1
+
+> SELECT relname FROM a356_ct_tx2 ORDER BY relname
+relname:name
+a356_ct_tx
+-- SELECT 1
+
+> COMMIT
+-- COMMIT
+

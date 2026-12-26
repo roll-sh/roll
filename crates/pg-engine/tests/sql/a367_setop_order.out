@@ -1,0 +1,163 @@
+> CREATE TABLE arms(k int, lo int, hi int, x bool) WITH (autovacuum_enabled=off)
+-- CREATE TABLE
+
+> INSERT INTO arms SELECT i%8, i%57, i%58, true FROM generate_series(1,10000) i
+-- INSERT 0 10000
+
+> ANALYZE arms
+-- ANALYZE
+
+> EXPLAIN SELECT x, count(*) FROM arms GROUP BY x INTERSECT SELECT x, count(*) FROM arms GROUP BY x
+QUERY PLAN:text
+SetOp Intersect  (cost=410.06..410.09 rows=2 width=9)
+  ->  Sort  (cost=205.03..205.03 rows=2 width=9)
+        Sort Key: arms.x, (count(*))
+        ->  HashAggregate  (cost=205.00..205.02 rows=2 width=9)
+              Group Key: arms.x
+              ->  Seq Scan on arms  (cost=0.00..155.00 rows=10000 width=1)
+  ->  Sort  (cost=205.03..205.03 rows=2 width=9)
+        Sort Key: arms_1.x, (count(*))
+        ->  HashAggregate  (cost=205.00..205.02 rows=2 width=9)
+              Group Key: arms_1.x
+              ->  Seq Scan on arms arms_1  (cost=0.00..155.00 rows=10000 width=1)
+-- EXPLAIN
+
+> EXPLAIN SELECT k FROM arms GROUP BY k INTERSECT SELECT k FROM arms GROUP BY k LIMIT 3
+QUERY PLAN:text
+Limit  (cost=360.40..360.44 rows=3 width=4)
+  ->  SetOp Intersect  (cost=360.40..360.50 rows=8 width=4)
+        ->  Sort  (cost=180.20..180.22 rows=8 width=4)
+              Sort Key: arms.k
+              ->  HashAggregate  (cost=180.00..180.08 rows=8 width=4)
+                    Group Key: arms.k
+                    ->  Seq Scan on arms  (cost=0.00..155.00 rows=10000 width=4)
+        ->  Sort  (cost=180.20..180.22 rows=8 width=4)
+              Sort Key: arms_1.k
+              ->  HashAggregate  (cost=180.00..180.08 rows=8 width=4)
+                    Group Key: arms_1.k
+                    ->  Seq Scan on arms arms_1  (cost=0.00..155.00 rows=10000 width=4)
+-- EXPLAIN
+
+> SELECT k FROM arms GROUP BY k INTERSECT SELECT k FROM arms GROUP BY k LIMIT 3
+k:int4
+0
+1
+2
+-- SELECT 3
+
+> SELECT k, count(*) FROM arms GROUP BY k INTERSECT ALL SELECT k, count(*) FROM arms GROUP BY k
+k:int4 | count:int8
+0 | 1250
+1 | 1250
+2 | 1250
+3 | 1250
+4 | 1250
+5 | 1250
+6 | 1250
+7 | 1250
+-- SELECT 8
+
+> SELECT k FROM arms GROUP BY k EXCEPT SELECT k+4 FROM arms GROUP BY k
+k:int4
+0
+1
+2
+3
+-- SELECT 4
+
+> SELECT k FROM arms GROUP BY k EXCEPT ALL SELECT k+4 FROM arms GROUP BY k LIMIT 2
+k:int4
+0
+1
+-- SELECT 2
+
+> EXPLAIN SELECT lo FROM arms GROUP BY lo INTERSECT SELECT lo FROM arms GROUP BY lo
+QUERY PLAN:text
+SetOp Intersect  (cost=364.46..365.18 rows=57 width=4)
+  ->  Sort  (cost=182.23..182.37 rows=57 width=4)
+        Sort Key: arms.lo
+        ->  HashAggregate  (cost=180.00..180.57 rows=57 width=4)
+              Group Key: arms.lo
+              ->  Seq Scan on arms  (cost=0.00..155.00 rows=10000 width=4)
+  ->  Sort  (cost=182.23..182.37 rows=57 width=4)
+        Sort Key: arms_1.lo
+        ->  HashAggregate  (cost=180.00..180.57 rows=57 width=4)
+              Group Key: arms_1.lo
+              ->  Seq Scan on arms arms_1  (cost=0.00..155.00 rows=10000 width=4)
+-- EXPLAIN
+
+> EXPLAIN SELECT hi FROM arms GROUP BY hi INTERSECT SELECT hi FROM arms GROUP BY hi
+QUERY PLAN:text
+HashSetOp Intersect  (cost=361.45..361.60 rows=58 width=4)
+  ->  HashAggregate  (cost=180.00..180.58 rows=58 width=4)
+        Group Key: arms.hi
+        ->  Seq Scan on arms  (cost=0.00..155.00 rows=10000 width=4)
+  ->  HashAggregate  (cost=180.00..180.58 rows=58 width=4)
+        Group Key: arms_1.hi
+        ->  Seq Scan on arms arms_1  (cost=0.00..155.00 rows=10000 width=4)
+-- EXPLAIN
+
+> SELECT lo FROM arms GROUP BY lo INTERSECT SELECT lo FROM arms GROUP BY lo LIMIT 2
+lo:int4
+0
+1
+-- SELECT 2
+
+> EXPLAIN SELECT hi FROM arms GROUP BY hi INTERSECT SELECT hi FROM arms GROUP BY hi LIMIT 2
+QUERY PLAN:text
+Limit  (cost=364.56..364.58 rows=2 width=4)
+  ->  SetOp Intersect  (cost=364.56..365.28 rows=58 width=4)
+        ->  Sort  (cost=182.28..182.42 rows=58 width=4)
+              Sort Key: arms.hi
+              ->  HashAggregate  (cost=180.00..180.58 rows=58 width=4)
+                    Group Key: arms.hi
+                    ->  Seq Scan on arms  (cost=0.00..155.00 rows=10000 width=4)
+        ->  Sort  (cost=182.28..182.42 rows=58 width=4)
+              Sort Key: arms_1.hi
+              ->  HashAggregate  (cost=180.00..180.58 rows=58 width=4)
+                    Group Key: arms_1.hi
+                    ->  Seq Scan on arms arms_1  (cost=0.00..155.00 rows=10000 width=4)
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT hi FROM arms GROUP BY hi INTERSECT SELECT hi FROM arms GROUP BY hi LIMIT 58
+QUERY PLAN:text
+Limit
+  ->  HashSetOp Intersect
+        ->  HashAggregate
+              Group Key: arms.hi
+              ->  Seq Scan on arms
+        ->  HashAggregate
+              Group Key: arms_1.hi
+              ->  Seq Scan on arms arms_1
+-- EXPLAIN
+
+> SELECT hi FROM arms GROUP BY hi INTERSECT SELECT hi FROM arms GROUP BY hi LIMIT 2
+hi:int4
+0
+1
+-- SELECT 2
+
+> SET enable_sort = off
+-- SET
+
+> EXPLAIN SELECT k FROM arms GROUP BY k INTERSECT SELECT k FROM arms GROUP BY k
+QUERY PLAN:text
+HashSetOp Intersect  (cost=360.20..360.22 rows=8 width=4)
+  ->  HashAggregate  (cost=180.00..180.08 rows=8 width=4)
+        Group Key: arms.k
+        ->  Seq Scan on arms  (cost=0.00..155.00 rows=10000 width=4)
+  ->  HashAggregate  (cost=180.00..180.08 rows=8 width=4)
+        Group Key: arms_1.k
+        ->  Seq Scan on arms arms_1  (cost=0.00..155.00 rows=10000 width=4)
+-- EXPLAIN
+
+> SELECT k FROM arms GROUP BY k INTERSECT SELECT k FROM arms GROUP BY k LIMIT 3
+k:int4
+7
+1
+5
+-- SELECT 3
+
+> RESET enable_sort
+-- RESET
+

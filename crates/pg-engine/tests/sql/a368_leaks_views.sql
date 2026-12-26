@@ -1,0 +1,24 @@
+-- Writes through a view over a security barrier view: the barrier's condition comes before the statement's own.
+CREATE TABLE t(id int, d int, t text, a text); INSERT INTO t SELECT i, i%500, CASE WHEN i>2500 THEN 'x' ELSE i::text END, 's' FROM generate_series(1,5000) i; CREATE INDEX ON t(d);
+CREATE FUNCTION pol(int) RETURNS bool LANGUAGE plpgsql STABLE AS 'BEGIN RETURN $1<=2500; END';
+CREATE VIEW v1 WITH (security_barrier) AS SELECT * FROM t WHERE pol(id);
+CREATE VIEW vn AS SELECT * FROM v1;
+CREATE VIEW vs WITH (security_barrier) AS SELECT * FROM t WHERE id IN (SELECT generate_series(1,2500));
+CREATE VIEW vsn AS SELECT * FROM vs;
+CREATE TABLE f(id int, d int); INSERT INTO f SELECT i,i*97 FROM generate_series(1,5) i;
+CREATE TABLE rt(id int); CREATE RULE r AS ON INSERT TO rt DO ALSO UPDATE vn r SET a='r' FROM f WHERE r.d=f.d AND r.t::int+f.id>0;
+VACUUM ANALYZE;
+CREATE ROLE a368_lk2; GRANT ALL ON ALL TABLES IN SCHEMA public TO a368_lk2; SET ROLE a368_lk2;
+EXPLAIN (COSTS OFF) UPDATE vn r SET a='x' FROM f WHERE r.d=f.d AND r.t::int+f.id>0;
+UPDATE vn r SET a='x' FROM f WHERE r.d=f.d AND r.t::int+f.id>0;
+UPDATE vn r SET a='x' FROM f WHERE r.d=f.d AND 1/(CASE WHEN r.id>2500 THEN 0 ELSE f.id END)>=0;
+DELETE FROM vn r USING f WHERE r.d=f.d AND r.t::int+f.id>100000;
+MERGE INTO vn r USING f ON r.d=f.d AND r.t::int+f.id>0 WHEN MATCHED THEN UPDATE SET a='y';
+UPDATE vsn r SET a='x' FROM f WHERE r.d=f.d AND r.t::int+f.id>0;
+UPDATE v1 r SET a='x' FROM f WHERE r.d=f.d AND r.t::int+f.id>0;
+MERGE INTO v1 r USING f ON r.d=f.d AND r.t::int+f.id>0 WHEN MATCHED THEN UPDATE SET a='y';
+SELECT count(*) FROM vn r, f WHERE r.d=f.d AND r.t::int+f.id>0;
+WITH u AS (UPDATE vn r SET a='x' FROM f WHERE r.d=f.d AND r.t::int+f.id>0 RETURNING 1) SELECT count(*) FROM u;
+INSERT INTO rt VALUES (1);
+RESET ROLE;
+DROP OWNED BY a368_lk2; DROP ROLE a368_lk2;

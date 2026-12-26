@@ -1,0 +1,1584 @@
+> CREATE SCHEMA a365p
+-- CREATE SCHEMA
+
+> SET search_path = a365p
+-- SET
+
+> CREATE TABLE o (id int, c int, z int)
+-- CREATE TABLE
+
+> INSERT INTO o VALUES (101, 1, 7), (102, 2, 8), (103, 50, 9)
+-- INSERT 0 3
+
+> CREATE TABLE t (id int, a int, b int)
+-- CREATE TABLE
+
+> INSERT INTO t SELECT i, i % 4, i % 3 FROM generate_series(1, 12) i
+-- INSERT 0 12
+
+> CREATE TABLE u (id int, a int)
+-- CREATE TABLE
+
+> INSERT INTO u SELECT i, i % 4 FROM generate_series(1, 5) i
+-- INSERT 0 5
+
+> CREATE TABLE w (n int)
+-- CREATE TABLE
+
+> INSERT INTO w VALUES (1), (2)
+-- INSERT 0 2
+
+> SELECT 'g1 two values', o.c, (SELECT count(*) FROM (SELECT t.id x, o.id oid FROM w RIGHT JOIN t ON t.b = w.n) r2 LEFT JOIN (SELECT o.c y FROM u) r5 ON r2.x = r5.y) FROM o ORDER BY 2
+?column?:text | c:int4 | count:int8
+g1 two values | 1 | 16
+g1 two values | 2 | 16
+g1 two values | 50 | 12
+-- SELECT 3
+
+> SELECT 'g2 no outer join below', o.c, (SELECT count(*) FROM (SELECT t.id x, o.id oid FROM t) r2 LEFT JOIN (SELECT o.c y FROM u) r5 ON r2.x = r5.y) FROM o ORDER BY 2
+?column?:text | c:int4 | count:int8
+g2 no outer join below | 1 | 16
+g2 no outer join below | 2 | 16
+g2 no outer join below | 50 | 12
+-- SELECT 3
+
+> SELECT 'g3 left below', o.c, (SELECT count(*) FROM (SELECT t.id x, o.id oid FROM t LEFT JOIN w ON t.b = w.n) r2 LEFT JOIN (SELECT o.c y FROM u) r5 ON r2.x = r5.y) FROM o ORDER BY 2
+?column?:text | c:int4 | count:int8
+g3 left below | 1 | 16
+g3 left below | 2 | 16
+g3 left below | 50 | 12
+-- SELECT 3
+
+> SELECT 'g4 inner', o.c, (SELECT count(*) FROM (SELECT t.id x, o.id oid FROM t LEFT JOIN w ON t.b = w.n) r2 JOIN (SELECT o.c y FROM u) r5 ON r2.x = r5.y) FROM o ORDER BY 2
+?column?:text | c:int4 | count:int8
+g4 inner | 1 | 5
+g4 inner | 2 | 5
+g4 inner | 50 | 0
+-- SELECT 3
+
+> SELECT 'g5 read above', o.c, (SELECT count(r5.y) || ',' || sum(r5.y) || ',' || sum(r2.oid) FROM (SELECT t.id x, o.id oid FROM t LEFT JOIN w ON t.b = w.n) r2 LEFT JOIN (SELECT o.c y FROM u) r5 ON r2.x = r5.y) FROM o ORDER BY 2
+?column?:text | c:int4 | ?column?:text
+g5 read above | 1 | 5,5,1616
+g5 read above | 2 | 5,10,1632
+g5 read above | 50 | NULL
+-- SELECT 3
+
+> SELECT 'g6 values item', o.c, (SELECT count(*) FROM (SELECT t.id x, o.id oid FROM (VALUES (4)) v RIGHT JOIN t ON t.b = t.id) r2 LEFT JOIN (SELECT o.c y FROM u) r5 ON r2.x = r5.y) FROM o ORDER BY 2
+?column?:text | c:int4 | count:int8
+g6 values item | 1 | 16
+g6 values item | 2 | 16
+g6 values item | 50 | 12
+-- SELECT 3
+
+> SELECT 'g7 values item, one value', o.c, (SELECT count(*) FROM (SELECT t.id x FROM (VALUES (4)) v RIGHT JOIN t ON t.b = t.id) r2 LEFT JOIN (SELECT o.c y FROM u) r5 ON r2.x = r5.y) FROM o ORDER BY 2
+?column?:text | c:int4 | count:int8
+g7 values item, one value | 1 | 16
+g7 values item, one value | 2 | 16
+g7 values item, one value | 50 | 12
+-- SELECT 3
+
+> SELECT 'g8 value on the left', o.c, (SELECT count(*) FROM (SELECT t.id x, o.id oid FROM (VALUES (4)) v RIGHT JOIN t ON t.b = t.id) r2 LEFT JOIN u r5 ON r2.x = o.c) FROM o ORDER BY 2
+?column?:text | c:int4 | count:int8
+g8 value on the left | 1 | 16
+g8 value on the left | 2 | 16
+g8 value on the left | 50 | 12
+-- SELECT 3
+
+> SELECT 'g9 where', o.c, (SELECT count(*) FROM (SELECT t.id x, o.id oid FROM (VALUES (4)) v RIGHT JOIN t ON t.b = t.id) r2 JOIN u r5 ON r2.x = r5.id WHERE r5.a <> o.c) FROM o ORDER BY 2
+?column?:text | c:int4 | count:int8
+g9 where | 1 | 3
+g9 where | 2 | 4
+g9 where | 50 | 5
+-- SELECT 3
+
+> SELECT 'g10 select 4', o.c, (SELECT count(*) FROM (SELECT t.id x, o.id oid FROM (SELECT 4) v RIGHT JOIN t ON t.b = t.id) r2 LEFT JOIN (SELECT o.c y FROM u) r5 ON r2.x = r5.y) FROM o ORDER BY 2
+?column?:text | c:int4 | count:int8
+g10 select 4 | 1 | 16
+g10 select 4 | 2 | 16
+g10 select 4 | 50 | 12
+-- SELECT 3
+
+> SELECT 'g11 left join values', o.c, (SELECT count(*) FROM (SELECT t.id x, o.id oid FROM t LEFT JOIN (VALUES (4)) v ON t.b = t.id) r2 LEFT JOIN (SELECT o.c y FROM u) r5 ON r2.x = r5.y) FROM o ORDER BY 2
+?column?:text | c:int4 | count:int8
+g11 left join values | 1 | 16
+g11 left join values | 2 | 16
+g11 left join values | 50 | 12
+-- SELECT 3
+
+> SELECT 'g12 three', o.c, (SELECT sum(r7.id) FROM (SELECT t.id x, o.id oid FROM (VALUES (4)) v RIGHT JOIN t ON t.b = t.id) r2 LEFT JOIN (SELECT o.c y FROM u) r5 ON r2.x = r5.y CROSS JOIN u r7) FROM o ORDER BY 2
+?column?:text | c:int4 | sum:int8
+g12 three | 1 | 240
+g12 three | 2 | 240
+g12 three | 50 | 180
+-- SELECT 3
+
+> SELECT 'g13 cross in it', o.c, (SELECT count(*) FROM (SELECT t.id x, o.id oid FROM (VALUES (4)) v JOIN t ON t.b = v.column1 - 3) r2 LEFT JOIN (SELECT o.c y FROM u) r5 ON r2.x = r5.y) FROM o ORDER BY 2
+?column?:text | c:int4 | count:int8
+g13 cross in it | 1 | 8
+g13 cross in it | 2 | 4
+g13 cross in it | 50 | 4
+-- SELECT 3
+
+> DROP TABLE o, t, u, w
+-- DROP TABLE
+
+> CREATE TABLE o (x int, y int)
+-- CREATE TABLE
+
+> INSERT INTO o VALUES (1, 10), (2, 20), (3, 30)
+-- INSERT 0 3
+
+> CREATE TABLE t (id int, a int, b int)
+-- CREATE TABLE
+
+> INSERT INTO t SELECT i, i % 4, i % 3 FROM generate_series(1, 12) i
+-- INSERT 0 12
+
+> CREATE TABLE u (id int, a int)
+-- CREATE TABLE
+
+> INSERT INTO u SELECT i, i % 4 FROM generate_series(1, 5) i
+-- INSERT 0 5
+
+> SELECT 'x1', count(*) FROM t LEFT JOIN LATERAL (WITH w AS MATERIALIZED (SELECT u.a FROM u WHERE u.id = t.a) SELECT p.a x, q.a y FROM w p JOIN w q ON true) l ON t.id = l.y
+?column?:text | count:int8
+x1 | 12
+-- SELECT 1
+
+> SELECT 'x2 full above', count(*) FROM (SELECT t.a x, l.y FROM t LEFT JOIN LATERAL (WITH w AS MATERIALIZED (SELECT u.a FROM u WHERE u.id = t.a) SELECT p.a x, q.a y FROM w p JOIN w q ON true) l ON t.b = l.y) r FULL JOIN o ON r.y = o.x
+?column?:text | count:int8
+x2 full above | 13
+-- SELECT 1
+
+> SELECT 'x3 one cte scan', count(*) FROM (SELECT t.a x, l.y FROM t LEFT JOIN LATERAL (WITH w AS MATERIALIZED (SELECT u.a y FROM u WHERE u.id = t.a) SELECT y FROM w) l ON t.b = l.y) r FULL JOIN o ON r.y = o.x
+?column?:text | count:int8
+x3 one cte scan | 13
+-- SELECT 1
+
+> SELECT 'x4 left above', count(*) FROM (SELECT t.a x, l.y FROM t LEFT JOIN LATERAL (WITH w AS MATERIALIZED (SELECT u.a y FROM u WHERE u.id = t.a) SELECT y FROM w) l ON t.b = l.y) r LEFT JOIN o ON r.y = o.x
+?column?:text | count:int8
+x4 left above | 12
+-- SELECT 1
+
+> SELECT 'x5 inner', count(*) FROM t JOIN LATERAL (WITH w AS MATERIALIZED (SELECT u.a y FROM u WHERE u.id = t.a) SELECT y FROM w) l ON t.b = l.y JOIN o ON o.x = l.y
+?column?:text | count:int8
+x5 inner | 2
+-- SELECT 1
+
+> SELECT 'x6 left, limit', count(*) FROM t LEFT JOIN LATERAL (WITH w AS MATERIALIZED (SELECT u.a y FROM u WHERE u.id = t.a) SELECT y FROM w) l ON true
+?column?:text | count:int8
+x6 left, limit | 12
+-- SELECT 1
+
+> SELECT 'x7 redundant or', id FROM t WHERE (a + 5 = 7 OR a + 5 = 7) ORDER BY 1 LIMIT 5
+?column?:text | id:int4
+x7 redundant or | 2
+x7 redundant or | 6
+x7 redundant or | 10
+-- SELECT 3
+
+> DROP TABLE o, t, u
+-- DROP TABLE
+
+> CREATE TABLE o (x int)
+-- CREATE TABLE
+
+> INSERT INTO o VALUES (1), (2)
+-- INSERT 0 2
+
+> CREATE TABLE t (a int, b int)
+-- CREATE TABLE
+
+> INSERT INTO t VALUES (1, 1), (3, 1), (9, 2)
+-- INSERT 0 3
+
+> SELECT 'k1', x, (SELECT CASE WHEN t.a < (SELECT 5) THEN o.x END FROM t GROUP BY 1 ORDER BY 1 LIMIT 1) FROM o ORDER BY 2
+?column?:text | x:int4 | case:int4
+k1 | 1 | 1
+k1 | 2 | 2
+-- SELECT 2
+
+> SELECT 'k2', CASE WHEN t.a < (SELECT max(x) FROM o) THEN 1 END, count(*) FROM t GROUP BY 2 ORDER BY 2
+?column?:text | case:int4 | count:int8
+k2 | 1 | 1
+k2 | NULL | 2
+-- SELECT 2
+
+> SELECT 'k3', x, (SELECT count(*) FROM (SELECT t.a < (SELECT max(b) FROM t t2) FROM t WHERE t.b = o.x GROUP BY 1) z) FROM o ORDER BY 2
+?column?:text | x:int4 | count:int8
+k3 | 1 | 2
+k3 | 2 | 1
+-- SELECT 2
+
+> SELECT 'k4', x, (SELECT t.a + (SELECT max(b) FROM t) + o.x FROM t GROUP BY 1 ORDER BY 1 LIMIT 1) FROM o ORDER BY 2
+?column?:text | x:int4 | ?column?:int4
+k4 | 1 | 4
+k4 | 2 | 5
+-- SELECT 2
+
+> SELECT 'k5', x, (SELECT t.a + (SELECT max(b) FROM t) FROM t GROUP BY 1 ORDER BY 1 LIMIT 1) FROM o ORDER BY 2
+?column?:text | x:int4 | ?column?:int4
+k5 | 1 | 3
+k5 | 2 | 3
+-- SELECT 2
+
+> SELECT 'k6', x, (SELECT t.a + (SELECT 5) FROM t WHERE t.b = o.x GROUP BY 1 ORDER BY 1 LIMIT 1) FROM o ORDER BY 2
+?column?:text | x:int4 | ?column?:int4
+k6 | 1 | 6
+k6 | 2 | 14
+-- SELECT 2
+
+> DROP TABLE o, t
+-- DROP TABLE
+
+> CREATE TABLE t (a int, b int)
+-- CREATE TABLE
+
+> INSERT INTO t VALUES (1, 1), (3, 1), (9, 2)
+-- INSERT 0 3
+
+> CREATE TABLE u (id int, c int)
+-- CREATE TABLE
+
+> INSERT INTO u VALUES (1,1),(2,3)
+-- INSERT 0 2
+
+> SELECT (SELECT (SELECT t.a)) FROM t GROUP BY 1 ORDER BY 1
+a:int4
+1
+3
+9
+-- SELECT 3
+
+> SELECT (SELECT t.a) FROM t GROUP BY 1 ORDER BY 1
+a:int4
+1
+3
+9
+-- SELECT 3
+
+> SELECT (WITH w AS (SELECT u.id x, t.a y FROM u) SELECT count(*) FROM w p JOIN w q ON q.y > p.x) FROM t GROUP BY 1 ORDER BY 1
+count:int8
+0
+4
+-- SELECT 2
+
+> SELECT (SELECT count(*) FROM u WHERE EXISTS (SELECT 1 FROM u u2 WHERE u2.c = t.b)) FROM t GROUP BY 1 ORDER BY 1
+count:int8
+0
+2
+-- SELECT 2
+
+> SELECT t.b, (SELECT (SELECT t.b)) FROM t GROUP BY t.b, (SELECT (SELECT t.b)) ORDER BY 1
+b:int4 | b:int4
+1 | 1
+2 | 2
+-- SELECT 2
+
+> SELECT (SELECT (SELECT t.a) + sum(u.id) FROM u) FROM t GROUP BY 1 ORDER BY 1
+?column?:int8
+4
+6
+12
+-- SELECT 3
+
+> SELECT (SELECT (SELECT t.a)) FROM t GROUP BY b ORDER BY 1
+ERROR 42803: subquery uses ungrouped column "t.a" from outer query (at 24)
+
+> DROP TABLE t, u
+-- DROP TABLE
+
+> CREATE TABLE o (id int, c int, z int)
+-- CREATE TABLE
+
+> INSERT INTO o VALUES (101, 1, 7), (102, 2, 8), (103, 50, 9)
+-- INSERT 0 3
+
+> CREATE TABLE t (id int, a int, b int)
+-- CREATE TABLE
+
+> INSERT INTO t SELECT i, i % 4, i % 3 FROM generate_series(1, 12) i
+-- INSERT 0 12
+
+> CREATE TABLE u (id int, a int)
+-- CREATE TABLE
+
+> INSERT INTO u SELECT i, i % 4 FROM generate_series(1, 5) i
+-- INSERT 0 5
+
+> CREATE TABLE w (n int)
+-- CREATE TABLE
+
+> INSERT INTO w VALUES (1), (2)
+-- INSERT 0 2
+
+> SELECT 's1', o.id, (SELECT count(*) FROM (SELECT (SELECT o.c) y GROUP BY 1) q JOIN t ON q.y = t.id JOIN u ON t.a < o.z) FROM o ORDER BY 2
+?column?:text | id:int4 | count:int8
+s1 | 101 | 5
+s1 | 102 | 5
+s1 | 103 | 0
+-- SELECT 3
+
+> SELECT 's2', o.id, l.n FROM o CROSS JOIN LATERAL (SELECT count(*) n FROM (SELECT (SELECT o.c) y GROUP BY 1) q JOIN t ON q.y = t.id JOIN u ON t.a < o.z) l ORDER BY 2
+?column?:text | id:int4 | n:int8
+s2 | 101 | 5
+s2 | 102 | 5
+s2 | 103 | 0
+-- SELECT 3
+
+> SELECT 's3', o.id, l.* FROM o CROSS JOIN LATERAL (SELECT u.id, t.a FROM (SELECT max(o.c) OVER () y) q JOIN t ON q.y = t.id JOIN u ON t.a < o.z - 6) l ORDER BY 2, 3, 4
+?column?:text | id:int4 | id:int4 | a:int4
+-- SELECT 0
+
+> SELECT 's4', o.id, l.* FROM o CROSS JOIN LATERAL (SELECT u.id, t.a FROM (SELECT o.c y FROM w GROUP BY 1) q JOIN t ON q.y = t.id JOIN u ON u.a < o.z - 6) l ORDER BY 2, 3, 4
+?column?:text | id:int4 | id:int4 | a:int4
+s4 | 101 | 4 | 1
+s4 | 102 | 1 | 2
+s4 | 102 | 4 | 2
+s4 | 102 | 5 | 2
+-- SELECT 4
+
+> SELECT 's5', o.id, (SELECT count(*) FROM (SELECT o.c y FROM w OFFSET 0) q JOIN t ON q.y = t.id JOIN u ON u.a < o.z - 6) FROM o ORDER BY 2
+?column?:text | id:int4 | count:int8
+s5 | 101 | 2
+s5 | 102 | 6
+s5 | 103 | 0
+-- SELECT 3
+
+> SELECT 's6', o.id, (SELECT count(*) FROM (SELECT o.c + 0 y, count(*) FROM w GROUP BY 1) q JOIN t ON q.y >= t.id JOIN u ON u.a < o.z - 6 AND t.b <> o.c) FROM o ORDER BY 2
+?column?:text | id:int4 | count:int8
+s6 | 101 | 0
+s6 | 102 | 3
+s6 | 103 | 48
+-- SELECT 3
+
+> SELECT 's7', o.id, (SELECT count(*) FROM (SELECT DISTINCT o.c y FROM w) q CROSS JOIN t WHERE t.a < o.z - 6 AND t.id >= q.y) FROM o ORDER BY 2
+?column?:text | id:int4 | count:int8
+s7 | 101 | 3
+s7 | 102 | 5
+s7 | 103 | 0
+-- SELECT 3
+
+> SELECT 's8 as found', o.id, l.* FROM o CROSS JOIN LATERAL (SELECT 0 a, 0 b FROM w WHERE w.n = o.id UNION SELECT u.id, t.a FROM (SELECT (WITH c AS (SELECT o.c y) SELECT q.y FROM c JOIN c q ON q.y = o.c) y GROUP BY 1) q JOIN t ON q.y = t.id JOIN u ON t.a < o.z - 6) l ORDER BY 2, 3, 4
+?column?:text | id:int4 | a:int4 | b:int4
+-- SELECT 0
+
+> DROP TABLE o, t, u, w
+-- DROP TABLE
+
+> CREATE TABLE l (id int, b int)
+-- CREATE TABLE
+
+> INSERT INTO l SELECT i, i % 5 FROM generate_series(1, 20) i
+-- INSERT 0 20
+
+> CREATE INDEX ON l (b)
+-- CREATE INDEX
+
+> CREATE TABLE r (id int, a int, b int)
+-- CREATE TABLE
+
+> INSERT INTO r SELECT i, i + 100, i % 5 FROM generate_series(1, 400) i
+-- INSERT 0 400
+
+> CREATE INDEX ON r (b)
+-- CREATE INDEX
+
+> VACUUM ANALYZE l
+-- VACUUM
+
+> VACUUM ANALYZE r
+-- VACUUM
+
+> SET max_parallel_workers_per_gather=0
+-- SET
+
+> SET random_page_cost = 0.01
+-- SET
+
+> SET cpu_index_tuple_cost = 0.0001
+-- SET
+
+> SELECT 'n1', count(x.y), sum(x.y) FROM l LEFT JOIN (SELECT b, coalesce(a, 7) y FROM r) x ON l.b = x.b
+?column?:text | count:int8 | sum:int8
+n1 | 1600 | 480800
+-- SELECT 1
+
+> SELECT 'n2', count(x.y), sum(x.y) FROM l LEFT JOIN (SELECT b, coalesce(a, 7) y FROM r) x ON l.b = x.b AND l.id < 5
+?column?:text | count:int8 | sum:int8
+n2 | 320 | 96000
+-- SELECT 1
+
+> SELECT 'n3', count(x.y), sum(x.y) FROM l JOIN l l2 ON l.id = l2.id LEFT JOIN (SELECT b, coalesce(a, 7) y FROM r) x ON l.b = x.b
+?column?:text | count:int8 | sum:int8
+n3 | 1600 | 480800
+-- SELECT 1
+
+> SELECT 'n4', count(x.y), sum(x.y) FROM l LEFT JOIN (SELECT r.b, coalesce(r.a, 7) y FROM r LEFT JOIN l l2 ON r.id = l2.id) x ON l.b = x.b
+?column?:text | count:int8 | sum:int8
+n4 | 1600 | 480800
+-- SELECT 1
+
+> SELECT 'n5', count(x.y), sum(x.y) FROM l LEFT JOIN (SELECT r.b, coalesce(r.a, 7) y FROM l l2 LEFT JOIN r ON r.b = l2.id) x ON l.b = x.b
+?column?:text | count:int8 | sum:int8
+n5 | 1280 | 384000
+-- SELECT 1
+
+> SELECT 'n6', count(x.y), sum(x.y) FROM (SELECT r.b, coalesce(r.a, 7) y FROM l l2 LEFT JOIN r ON r.b = l2.id) x FULL JOIN l ON l.b = x.b
+?column?:text | count:int8 | sum:int8
+n6 | 1296 | 384112
+-- SELECT 1
+
+> SET enable_hashjoin=off
+-- SET
+
+> SELECT 'n1', count(x.y), sum(x.y) FROM l LEFT JOIN (SELECT b, coalesce(a, 7) y FROM r) x ON l.b = x.b
+?column?:text | count:int8 | sum:int8
+n1 | 1600 | 480800
+-- SELECT 1
+
+> SELECT 'n4', count(x.y), sum(x.y) FROM l LEFT JOIN (SELECT r.b, coalesce(r.a, 7) y FROM r LEFT JOIN l l2 ON r.id = l2.id) x ON l.b = x.b
+?column?:text | count:int8 | sum:int8
+n4 | 1600 | 480800
+-- SELECT 1
+
+> SELECT 'n5', count(x.y), sum(x.y) FROM l LEFT JOIN (SELECT r.b, coalesce(r.a, 7) y FROM l l2 LEFT JOIN r ON r.b = l2.id) x ON l.b = x.b
+?column?:text | count:int8 | sum:int8
+n5 | 1280 | 384000
+-- SELECT 1
+
+> SET enable_nestloop=off
+-- SET
+
+> SELECT 'n1', count(x.y), sum(x.y) FROM l LEFT JOIN (SELECT b, coalesce(a, 7) y FROM r) x ON l.b = x.b
+?column?:text | count:int8 | sum:int8
+n1 | 1600 | 480800
+-- SELECT 1
+
+> SELECT 'n5', count(x.y), sum(x.y) FROM l LEFT JOIN (SELECT r.b, coalesce(r.a, 7) y FROM l l2 LEFT JOIN r ON r.b = l2.id) x ON l.b = x.b
+?column?:text | count:int8 | sum:int8
+n5 | 1280 | 384000
+-- SELECT 1
+
+> SELECT 'n6', count(x.y), sum(x.y) FROM (SELECT r.b, coalesce(r.a, 7) y FROM l l2 LEFT JOIN r ON r.b = l2.id) x FULL JOIN l ON l.b = x.b
+?column?:text | count:int8 | sum:int8
+n6 | 1296 | 384112
+-- SELECT 1
+
+> RESET ALL
+-- RESET
+
+> SET search_path = a365p
+-- SET
+
+> DROP TABLE l, r
+-- DROP TABLE
+
+> CREATE TABLE lp (id int PRIMARY KEY, a int, b int)
+-- CREATE TABLE
+
+> INSERT INTO lp SELECT i, i % 10, i % 7 FROM generate_series(1, 100) i
+-- INSERT 0 100
+
+> CREATE INDEX ON lp (a)
+-- CREATE INDEX
+
+> CREATE INDEX ON lp ((a + 1))
+-- CREATE INDEX
+
+> ANALYZE lp
+-- ANALYZE
+
+> SELECT count(*) FROM lp WHERE a + 1 = 5 OR a + 1 = 5
+count:int8
+10
+-- SELECT 1
+
+> SELECT count(*) FROM lp WHERE a + 1 = 6 OR a + 1 = 6
+count:int8
+10
+-- SELECT 1
+
+> SELECT count(*) FROM lp WHERE a + 1 = 7 OR a + 1 = 7
+count:int8
+10
+-- SELECT 1
+
+> SELECT count(*) FROM lp WHERE a + 1 = 7 OR a + 1 = 8
+count:int8
+20
+-- SELECT 1
+
+> SELECT count(*) FROM lp WHERE a + 1 = 8 OR a + 1 = 8
+count:int8
+10
+-- SELECT 1
+
+> SELECT count(*) FROM lp WHERE a = 5 OR a = 5
+count:int8
+10
+-- SELECT 1
+
+> SELECT count(*) FROM lp WHERE a = 5 OR a = 6
+count:int8
+20
+-- SELECT 1
+
+> SELECT count(*) FROM lp WHERE a = 5 OR a = 6 OR a = 5
+count:int8
+20
+-- SELECT 1
+
+> SELECT count(*) FROM lp WHERE a = 6 OR a = 6 OR a = 6
+count:int8
+10
+-- SELECT 1
+
+> SELECT count(*) FROM lp WHERE a IN (3, 3) OR a IN (3, 3)
+count:int8
+10
+-- SELECT 1
+
+> SELECT count(*) FROM lp WHERE a IN (4, 5) OR a IN (4, 5)
+count:int8
+20
+-- SELECT 1
+
+> SELECT count(*) FROM lp WHERE a IN (4, 5) OR a IN (4, 6)
+count:int8
+30
+-- SELECT 1
+
+> SELECT count(*) FROM lp WHERE (a = 4 AND b = 1) OR (a = 4 AND b = 2)
+count:int8
+2
+-- SELECT 1
+
+> SELECT count(*) FROM lp WHERE (a = 4 AND b = 1) OR (a = 5 AND b = 2)
+count:int8
+2
+-- SELECT 1
+
+> SELECT count(*) FROM lp WHERE (a = 4 AND b = 1) OR (a = 4 AND b = 1)
+count:int8
+1
+-- SELECT 1
+
+> SELECT count(*) FROM lp WHERE CASE WHEN a = 4 THEN b = 1 OR b = 1 END
+count:int8
+1
+-- SELECT 1
+
+> SELECT count(*) FROM lp WHERE CASE WHEN a = 4 THEN b = 1 OR b = 2 END
+count:int8
+2
+-- SELECT 1
+
+> SELECT count(*) FROM lp WHERE CASE WHEN a = 4 THEN b = 2 OR b = 2 END
+count:int8
+1
+-- SELECT 1
+
+> PREPARE p1(int,int) AS SELECT count(*) FROM lp WHERE a + 1 = $1 OR a + 1 = $2
+-- PREPARE
+
+> EXECUTE p1(5,6)
+count:int8
+20
+-- SELECT 1
+
+> EXECUTE p1(5,7)
+count:int8
+20
+-- SELECT 1
+
+> EXECUTE p1(5,8)
+count:int8
+20
+-- SELECT 1
+
+> EXECUTE p1(5,9)
+count:int8
+20
+-- SELECT 1
+
+> EXECUTE p1(5,5)
+count:int8
+10
+-- SELECT 1
+
+> EXECUTE p1(6,6)
+count:int8
+10
+-- SELECT 1
+
+> EXECUTE p1(6,7)
+count:int8
+20
+-- SELECT 1
+
+> PREPARE p2(int,int,int,int) AS SELECT count(*) FROM lp WHERE (a = $1 AND b = $2) OR (a = $3 AND b = $4)
+-- PREPARE
+
+> EXECUTE p2(4,1,5,2)
+count:int8
+2
+-- SELECT 1
+
+> EXECUTE p2(4,1,5,3)
+count:int8
+2
+-- SELECT 1
+
+> EXECUTE p2(4,1,4,2)
+count:int8
+2
+-- SELECT 1
+
+> EXECUTE p2(4,1,4,1)
+count:int8
+1
+-- SELECT 1
+
+> EXECUTE p2(4,1,5,1)
+count:int8
+3
+-- SELECT 1
+
+> EXECUTE p2(4,1,5,6)
+count:int8
+2
+-- SELECT 1
+
+> EXECUTE p2(4,1,4,2)
+count:int8
+2
+-- SELECT 1
+
+> DROP TABLE lp
+-- DROP TABLE
+
+> SET enable_partitionwise_join=on
+-- SET
+
+> CREATE TABLE pw_a (n1 int, n2 int) PARTITION BY LIST (n1)
+-- CREATE TABLE
+
+> CREATE TABLE pw_a1 PARTITION OF pw_a FOR VALUES IN (0,1,2,3)
+-- CREATE TABLE
+
+> CREATE TABLE pw_a2 PARTITION OF pw_a DEFAULT
+-- CREATE TABLE
+
+> CREATE TABLE pw_b (n1 int, n3 int, a int) PARTITION BY LIST (n1)
+-- CREATE TABLE
+
+> CREATE TABLE pw_b1 PARTITION OF pw_b FOR VALUES IN (0,1,2,3)
+-- CREATE TABLE
+
+> CREATE TABLE pw_b2 PARTITION OF pw_b DEFAULT
+-- CREATE TABLE
+
+> CREATE TABLE pw_t (x int)
+-- CREATE TABLE
+
+> INSERT INTO pw_b VALUES (7,2,1),(62,0,2)
+-- INSERT 0 2
+
+> INSERT INTO pw_a VALUES (62,7)
+-- INSERT 0 1
+
+> ANALYZE pw_a
+-- ANALYZE
+
+> ANALYZE pw_b
+-- ANALYZE
+
+> ANALYZE pw_t
+-- ANALYZE
+
+> SELECT count(*) FROM pw_a r1 JOIN pw_b r2 ON r2.n1 = r1.n2 JOIN pw_b r3 ON r2.n1 = r3.n3 AND r1.n1 = r3.n1 LEFT JOIN pw_t ON r3.a = 1
+count:int8
+0
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM pw_a r1 JOIN pw_b r2 ON r2.n1 = r1.n2 JOIN pw_b r3 ON r2.n1 = r3.n3 AND r1.n1 = r3.n1 LEFT JOIN pw_t ON r3.a = 1
+QUERY PLAN:text
+Aggregate
+  ->  Nested Loop Left Join
+        Join Filter: (r3.a = 1)
+        ->  Nested Loop
+              Join Filter: (r1.n2 = r2.n1)
+              ->  Append
+                    ->  Seq Scan on pw_b1 r2_1
+                    ->  Seq Scan on pw_b2 r2_2
+              ->  Materialize
+                    ->  Append
+                          ->  Nested Loop
+                                Join Filter: ((r1_1.n2 = r3_1.n3) AND (r1_1.n1 = r3_1.n1))
+                                ->  Seq Scan on pw_a1 r1_1
+                                ->  Seq Scan on pw_b1 r3_1
+                          ->  Nested Loop
+                                Join Filter: ((r1_2.n2 = r3_2.n3) AND (r1_2.n1 = r3_2.n1))
+                                ->  Seq Scan on pw_a2 r1_2
+                                ->  Seq Scan on pw_b2 r3_2
+        ->  Seq Scan on pw_t
+-- EXPLAIN
+
+> RESET ALL
+-- RESET
+
+> SET search_path = a365p
+-- SET
+
+> DROP TABLE pw_a, pw_b, pw_t
+-- DROP TABLE
+
+> CREATE TABLE r1 (id int, b int, c int)
+-- CREATE TABLE
+
+> INSERT INTO r1 SELECT i, i * 7 % 9, i * 7 % 4 FROM generate_series(1, 40) i
+-- INSERT 0 40
+
+> CREATE UNIQUE INDEX ON r1 (id)
+-- CREATE INDEX
+
+> CREATE TABLE r2 (a int, c int)
+-- CREATE TABLE
+
+> INSERT INTO r2 SELECT i * 5 % 9, i * 7 % 40 FROM generate_series(1, 40) i
+-- INSERT 0 40
+
+> CREATE TABLE r3 (b int)
+-- CREATE TABLE
+
+> INSERT INTO r3 SELECT i * 5 % 9 FROM generate_series(1, 40) i
+-- INSERT 0 40
+
+> CREATE TABLE r4 (a int, b int, c int) PARTITION BY LIST (a)
+-- CREATE TABLE
+
+> CREATE TABLE r4_1 PARTITION OF r4 FOR VALUES IN (0, 1)
+-- CREATE TABLE
+
+> CREATE TABLE r4_2 PARTITION OF r4 DEFAULT
+-- CREATE TABLE
+
+> INSERT INTO r4 SELECT i % 4, i * 11 % 9, i % 3 FROM generate_series(1, 80) i
+-- INSERT 0 80
+
+> CREATE INDEX ON r4 (b, c)
+-- CREATE INDEX
+
+> CREATE INDEX ON r4 (a, b)
+-- CREATE INDEX
+
+> CREATE TABLE r5 (a int, c int)
+-- CREATE TABLE
+
+> INSERT INTO r5 SELECT i * 3 % 9, i * 11 % 4 FROM generate_series(1, 40) i
+-- INSERT 0 40
+
+> VACUUM ANALYZE r1
+-- VACUUM
+
+> VACUUM ANALYZE r2
+-- VACUUM
+
+> VACUUM ANALYZE r3
+-- VACUUM
+
+> VACUUM ANALYZE r4
+-- VACUUM
+
+> VACUUM ANALYZE r5
+-- VACUUM
+
+> SET enable_seqscan = off
+-- SET
+
+> SELECT count(*), sum(s.b) FROM (SELECT 1 b FROM r3 JOIN r5 ON r3.b = r5.a) q LEFT JOIN (SELECT r4.a id, r2.a a, coalesce(r4.a) b FROM r2 JOIN r1 ON r2.a = r1.b AND r2.a = r1.c JOIN r4 ON r2.c = r4.b) s ON q.b = s.id WHERE s.b = s.a
+count:int8 | sum:int8
+346 | 346
+-- SELECT 1
+
+> RESET ALL
+-- RESET
+
+> SET search_path = a365p
+-- SET
+
+> DROP TABLE r1, r2, r3, r4, r5
+-- DROP TABLE
+
+> CREATE TABLE m1 (a int, c int)
+-- CREATE TABLE
+
+> INSERT INTO m1 SELECT i * 3 % 12, CASE WHEN i % 5 > 0 THEN i * 7 % 5 END FROM generate_series(1, 50) i
+-- INSERT 0 50
+
+> CREATE TABLE m2 (a int, b int)
+-- CREATE TABLE
+
+> INSERT INTO m2 SELECT CASE WHEN i % 6 > 0 THEN i * 5 % 5 END, i % 9 FROM generate_series(1, 50) i
+-- INSERT 0 50
+
+> CREATE INDEX ON m2 (a, b)
+-- CREATE INDEX
+
+> CREATE TABLE m3 (id int, a int, b int, c int) PARTITION BY LIST (a)
+-- CREATE TABLE
+
+> CREATE TABLE m3a PARTITION OF m3 FOR VALUES IN (0, 1, 2)
+-- CREATE TABLE
+
+> CREATE TABLE m3b PARTITION OF m3 DEFAULT
+-- CREATE TABLE
+
+> INSERT INTO m3 SELECT i, i % 5, i % 4, i % 5 FROM generate_series(1, 300) i
+-- INSERT 0 300
+
+> CREATE INDEX ON m3 (a, b)
+-- CREATE INDEX
+
+> ANALYZE m1
+-- ANALYZE
+
+> ANALYZE m2
+-- ANALYZE
+
+> SET random_page_cost = 0.1
+-- SET
+
+> SELECT count(*), count(s.b), sum(s.c) FROM (SELECT m3.b AS id, m3.c AS a, m2.b AS b, m1.a AS c, 0 AS v FROM (m1 FULL JOIN m2 ON m1.c = m2.a) LEFT JOIN m3 ON m2.a = m3.a) s
+count:int8 | count:int8 | sum:int8
+2578 | 2528 | 225
+-- SELECT 1
+
+> RESET random_page_cost
+-- RESET
+
+> DROP TABLE m1, m2, m3
+-- DROP TABLE
+
+> CREATE TABLE a AS SELECT 'a' || i AS p, i % 7 AS n, 's' || i % 20 AS s FROM generate_series(1, 3) i
+-- SELECT 3
+
+> CREATE TABLE b AS SELECT 'b' || i AS p, 's' || i % 40 AS s, 't' || i % 20 AS t FROM generate_series(1, 60) i
+-- SELECT 60
+
+> CREATE TABLE c AS SELECT 't' || i % 20 AS s FROM generate_series(1, 3) i
+-- SELECT 3
+
+> ANALYZE a
+-- ANALYZE
+
+> ANALYZE b
+-- ANALYZE
+
+> ANALYZE c
+-- ANALYZE
+
+> SET parallel_setup_cost = 0
+-- SET
+
+> SET parallel_tuple_cost = 0
+-- SET
+
+> SET min_parallel_table_scan_size = 0
+-- SET
+
+> BEGIN
+-- BEGIN
+
+> DECLARE cu CURSOR FOR SELECT DISTINCT a.n, b.p FROM c JOIN b ON c.s = b.t JOIN a ON a.s = b.s ORDER BY 1 DESC, 2
+-- DECLARE CURSOR
+
+> FETCH 2 FROM cu
+n:int4 | p:text
+3 | b3
+3 | b43
+-- FETCH 2
+
+> FETCH ALL FROM cu
+n:int4 | p:text
+1 | b1
+1 | b41
+2 | b2
+2 | b42
+-- FETCH 4
+
+> COMMIT
+-- COMMIT
+
+> RESET parallel_setup_cost
+-- RESET
+
+> RESET parallel_tuple_cost
+-- RESET
+
+> RESET min_parallel_table_scan_size
+-- RESET
+
+> DROP TABLE a, b, c
+-- DROP TABLE
+
+> CREATE TABLE t (id int, b int)
+-- CREATE TABLE
+
+> INSERT INTO t VALUES (1, 1)
+-- INSERT 0 1
+
+> SELECT o.x, (WITH c AS MATERIALIZED (SELECT o.x y) SELECT (SELECT sum(t.b + (SELECT y FROM c)) FROM t WHERE t.ctid = '(0,1)')) FROM (VALUES (1), (2), (3)) o(x) ORDER BY 1
+x:int4 | sum:int8
+1 | 2
+2 | 3
+3 | 4
+-- SELECT 3
+
+> SELECT o.x, (WITH c AS MATERIALIZED (SELECT o.x y) SELECT sum(l.k) FROM t, LATERAL (WITH d AS MATERIALIZED (SELECT c.y + t.b k FROM c) SELECT k FROM d) l) FROM (VALUES (1), (2), (3)) o(x) ORDER BY 1
+x:int4 | sum:int8
+1 | 2
+2 | 3
+3 | 4
+-- SELECT 3
+
+> SELECT o.x, (WITH c AS MATERIALIZED (SELECT o.x y) SELECT sum(l.k) FROM t, LATERAL (SELECT sum(c.y + t.b) k FROM c) l) FROM (VALUES (1), (2), (3)) o(x) ORDER BY 1
+x:int4 | sum:numeric
+1 | 2
+2 | 3
+3 | 4
+-- SELECT 3
+
+> DROP TABLE t
+-- DROP TABLE
+
+> CREATE TABLE o (id int PRIMARY KEY, x int, z int)
+-- CREATE TABLE
+
+> INSERT INTO o SELECT i, i % 50, i * 3 % 700 FROM generate_series(1, 2000) i
+-- INSERT 0 2000
+
+> CREATE TABLE t (id int PRIMARY KEY, a int, b int)
+-- CREATE TABLE
+
+> INSERT INTO t SELECT i, i % 300, i % 30 FROM generate_series(1, 6000) i
+-- INSERT 0 6000
+
+> CREATE INDEX ON t (a)
+-- CREATE INDEX
+
+> CREATE TABLE u (id int PRIMARY KEY, a int, b int)
+-- CREATE TABLE
+
+> INSERT INTO u SELECT i, i % 40, i % 9 FROM generate_series(1, 900) i
+-- INSERT 0 900
+
+> VACUUM ANALYZE o
+-- VACUUM
+
+> VACUUM ANALYZE t
+-- VACUUM
+
+> VACUUM ANALYZE u
+-- VACUUM
+
+> EXPLAIN (COSTS OFF) SELECT count(*), sum(l.k) FROM o o0 JOIN LATERAL (SELECT r.k FROM u r4 JOIN LATERAL (SELECT r7.a k, r8.b v FROM u r7 JOIN t r8 ON r8.a = r7.a WHERE r8.b = r4.id) r ON r.k < o0.z WHERE r4.a = o0.x) l ON true
+QUERY PLAN:text
+Aggregate
+  ->  Hash Join
+        Hash Cond: (r4.a = o0.x)
+        Join Filter: (r7.a < o0.z)
+        ->  Hash Join
+              Hash Cond: (r8.b = r4.id)
+              ->  Nested Loop
+                    ->  Seq Scan on u r7
+                    ->  Memoize
+                          Cache Key: r7.a
+                          Cache Mode: logical
+                          ->  Index Scan using t_a_idx on t r8
+                                Index Cond: (a = r7.a)
+              ->  Hash
+                    ->  Seq Scan on u r4
+        ->  Hash
+              ->  Seq Scan on o o0
+-- EXPLAIN
+
+> DROP TABLE o, t, u
+-- DROP TABLE
+
+> CREATE TABLE t (id int PRIMARY KEY, a int)
+-- CREATE TABLE
+
+> INSERT INTO t SELECT i, i % 4 FROM generate_series(1, 24) i
+-- INSERT 0 24
+
+> CREATE INDEX ON t (a)
+-- CREATE INDEX
+
+> CREATE TABLE u (id int PRIMARY KEY, a int)
+-- CREATE TABLE
+
+> INSERT INTO u SELECT i, i % 4 FROM generate_series(1, 7) i
+-- INSERT 0 7
+
+> ANALYZE t
+-- ANALYZE
+
+> ANALYZE u
+-- ANALYZE
+
+> SELECT y FROM (SELECT y FROM (SELECT u.a y FROM u JOIN t b ON b.a = u.a ORDER BY 1 LIMIT 2) x) l
+y:int4
+0
+0
+-- SELECT 2
+
+> SELECT y FROM (SELECT y FROM (SELECT u.a y FROM u JOIN t b ON b.a = u.a ORDER BY 1) x) l LIMIT 2
+y:int4
+0
+0
+-- SELECT 2
+
+> SELECT y FROM (SELECT y FROM (SELECT u.a + 1 y FROM u JOIN t b ON b.a = u.a ORDER BY u.a DESC OFFSET 1 LIMIT 2) x WHERE y > 0) l
+y:int4
+4
+4
+-- SELECT 2
+
+> CREATE TABLE o (id int PRIMARY KEY, x int)
+-- CREATE TABLE
+
+> INSERT INTO o SELECT i, i % 50 FROM generate_series(1, 300) i
+-- INSERT 0 300
+
+> CREATE TABLE v (id int PRIMARY KEY, a int, b int)
+-- CREATE TABLE
+
+> INSERT INTO v SELECT i, i % 40, i % 9 FROM generate_series(1, 900) i
+-- INSERT 0 900
+
+> CREATE INDEX ON v (b, a)
+-- CREATE INDEX
+
+> CREATE TABLE w (id int PRIMARY KEY, a int)
+-- CREATE TABLE
+
+> INSERT INTO w SELECT i, i % 300 FROM generate_series(1, 6000) i
+-- INSERT 0 6000
+
+> VACUUM ANALYZE o
+-- VACUUM
+
+> VACUUM ANALYZE v
+-- VACUUM
+
+> VACUUM ANALYZE w
+-- VACUUM
+
+> SELECT o.id, l.* FROM o LEFT JOIN LATERAL (SELECT k, v FROM (SELECT v.a k, v.id v FROM o o2 JOIN v v2 ON v2.b = o2.id JOIN w ON w.id = o2.id JOIN v ON v.a = w.a WHERE v.a = o.x AND w.a < v.id ORDER BY 1, 2 LIMIT 3) y) l ON true WHERE o.id < 4
+id:int4 | k:int4 | v:int4
+1 | 1 | 41
+1 | 1 | 41
+1 | 1 | 41
+2 | 2 | 42
+2 | 2 | 42
+2 | 2 | 42
+3 | 3 | 43
+3 | 3 | 43
+3 | 3 | 43
+-- SELECT 9
+
+> DROP TABLE t, u, o, v, w
+-- DROP TABLE
+
+> CREATE TABLE a (id int, a int, b int, c int, v int)
+-- CREATE TABLE
+
+> INSERT INTO a SELECT i, i % 6, i % 4 + 2, i * 5 % 6, i FROM generate_series(1, 18) i
+-- INSERT 0 18
+
+> CREATE TABLE d (id int, a int, b int, c int, v int)
+-- CREATE TABLE
+
+> INSERT INTO d VALUES (39, 5, 0, 3, 1), (40, 3, 0, 1, 2), (41, 4, 0, 1, 2)
+-- INSERT 0 3
+
+> CREATE TABLE p (id int, a int, b int, c int, v int) PARTITION BY LIST (a)
+-- CREATE TABLE
+
+> CREATE TABLE p1 PARTITION OF p FOR VALUES IN (0, 1)
+-- CREATE TABLE
+
+> CREATE TABLE p2 PARTITION OF p FOR VALUES IN (2, NULL)
+-- CREATE TABLE
+
+> CREATE TABLE p3 PARTITION OF p FOR VALUES IN (3, 4, 5)
+-- CREATE TABLE
+
+> CREATE TABLE p4 PARTITION OF p DEFAULT
+-- CREATE TABLE
+
+> INSERT INTO p SELECT i, i % 8, i * 5 % 8, i * 3 % 8, i FROM generate_series(1, 71) i
+-- INSERT 0 71
+
+> CREATE INDEX ON p (b, c)
+-- CREATE INDEX
+
+> ANALYZE a
+-- ANALYZE
+
+> ANALYZE d
+-- ANALYZE
+
+> ANALYZE p
+-- ANALYZE
+
+> SET enable_nestloop = off
+-- SET
+
+> SET enable_seqscan = off
+-- SET
+
+> SET parallel_setup_cost = 0
+-- SET
+
+> SET parallel_tuple_cost = 0
+-- SET
+
+> SET min_parallel_table_scan_size = 0
+-- SET
+
+> SET join_collapse_limit = 2
+-- SET
+
+> SELECT count(*), sum(d.a) FROM a LEFT JOIN (p JOIN d ON p.b = d.a) ON a.c = d.c AND a.b = p.b
+count:int8 | sum:int8
+50 | 144
+-- SELECT 1
+
+> RESET ALL
+-- RESET
+
+> SET search_path = a365p
+-- SET
+
+> DROP TABLE a, d, p
+-- DROP TABLE
+
+> CREATE TABLE t2 (n1 numeric UNIQUE DEFERRABLE, s1 text)
+-- CREATE TABLE
+
+> INSERT INTO t2 VALUES (4, 'k6')
+-- INSERT 0 1
+
+> VACUUM ANALYZE t2
+-- VACUUM
+
+> CREATE TABLE t6 (n1 numeric PRIMARY KEY DEFERRABLE)
+-- CREATE TABLE
+
+> INSERT INTO t6 SELECT * FROM generate_series(1, 7)
+-- INSERT 0 7
+
+> ANALYZE t6
+-- ANALYZE
+
+> CREATE TABLE h (n1 int2, s1 text, n3 int8)
+-- CREATE TABLE
+
+> CREATE TABLE h1 () INHERITS (h)
+-- CREATE TABLE
+
+> INSERT INTO h1 VALUES (4, 'k6', 4)
+-- INSERT 0 1
+
+> ANALYZE h
+-- ANALYZE
+
+> BEGIN
+-- BEGIN
+
+> DECLARE cu CURSOR FOR SELECT 1 FROM h r1 JOIN t2 r4 ON r1.s1 <= r4.s1 JOIN h r5 ON r5.n1 = r4.n1 WHERE (r5.n1, r1.s1) IN (SELECT r7.n1, r7.s1 FROM t2 r6 JOIN t2 r7 ON r5.n3 = r6.n1 AND r6.n1 IN (SELECT n1 FROM t6))
+-- DECLARE CURSOR
+
+> FETCH ALL FROM cu
+?column?:int4
+1
+-- FETCH 1
+
+> COMMIT
+-- COMMIT
+
+> DROP TABLE t2, t6, h, h1
+-- DROP TABLE
+
+> CREATE TABLE o (id int, x int, z int)
+-- CREATE TABLE
+
+> INSERT INTO o SELECT i, i % 5, i * 3 % 7 FROM generate_series(1, 6) i
+-- INSERT 0 6
+
+> CREATE TABLE t (id int PRIMARY KEY, a int, b int)
+-- CREATE TABLE
+
+> INSERT INTO t SELECT i, i % 4, i % 3 FROM generate_series(1, 24) i
+-- INSERT 0 24
+
+> CREATE INDEX ON t (a)
+-- CREATE INDEX
+
+> CREATE TABLE u (id int PRIMARY KEY, a int)
+-- CREATE TABLE
+
+> INSERT INTO u SELECT i, i % 4 FROM generate_series(1, 7) i
+-- INSERT 0 7
+
+> SELECT sum (l.y) FROM o LEFT JOIN LATERAL (WITH n1 AS MATERIALIZED (SELECT y FROM t n2 LEFT JOIN LATERAL (SELECT n5.a y FROM t n4 JOIN u n5 ON n5.id <= n4.id) n3 ON n3.y = n2.a) SELECT n7.a y FROM t n7 JOIN n1 n8 ON n8.y < o.x ORDER BY 1 LIMIT 2) l ON l.y <> o.x GROUP BY o.id ORDER BY o.id
+sum:int8
+0
+0
+0
+0
+NULL
+0
+-- SELECT 6
+
+> SELECT sum (y) FROM o LEFT JOIN LATERAL (SELECT DISTINCT (SELECT x) y FROM u n1 JOIN LATERAL (WITH n3 AS MATERIALIZED (SELECT max (n8.id) y FROM u n8) SELECT n12.a y FROM n3 n9 LEFT JOIN LATERAL (SELECT y) n10 ON n10.y = 3 JOIN t n12 ON n12.a <= n9.y ORDER BY 1 LIMIT 2) n2 ON n2.y <= o.x LEFT JOIN LATERAL (SELECT y) n13 ON n13.y = id) l ON true GROUP BY id ORDER BY id
+sum:int8
+1
+2
+3
+4
+0
+1
+-- SELECT 6
+
+> ANALYZE u
+-- ANALYZE
+
+> SELECT sum (l.y) FROM o LEFT JOIN LATERAL (SELECT y FROM LATERAL (WITH n2 AS (SELECT n5.id y FROM t n3 JOIN u n5 ON o.z >= n3.a ORDER BY 1 LIMIT 2) SELECT sum (n6.y) y FROM LATERAL (SELECT n18.id y FROM u n17 JOIN u n18 ON n17.a >= n17.id) n6 JOIN n2 n19 ON n19.y <= o.id) n1) l ON true GROUP BY o.id ORDER BY o.id
+sum:numeric
+168
+168
+168
+168
+168
+168
+-- SELECT 6
+
+> SELECT o.id, sum (l.y) FROM o JOIN LATERAL (WITH n1 AS MATERIALIZED (SELECT n15.id y FROM LATERAL (SELECT count (n12.a + n12.a) y FROM t n12) LEFT JOIN t n15 ON n15.a = 2) SELECT n33.id y FROM LATERAL (SELECT o.id y) n16 JOIN LATERAL (SELECT o.z y FROM LATERAL (WITH n22 AS (SELECT max (n27.id) y FROM u n27 LEFT JOIN t n28 ON n28.a = o.id JOIN t n29 ON n29.a = n16.y WHERE n28.a = n27.a) SELECT o.z y FROM t n30 WHERE 2 >= n16.y) n21 JOIN t n31 ON n31.a = o.id WHERE (SELECT count (n32.y) FROM n1 n32 WHERE n32.y <= n31.a) < n31.id) n20 ON n20.y = o.z JOIN t n33 ON n33.a = o.x ORDER BY 1 LIMIT 2) l ON true GROUP BY o.id ORDER BY o.id
+id:int4 | sum:int8
+1 | 2
+2 | 4
+-- SELECT 2
+
+> ANALYZE t
+-- ANALYZE
+
+> SET enable_hashjoin = off
+-- SET
+
+> SET enable_nestloop = off
+-- SET
+
+> SET enable_sort = off
+-- SET
+
+> SELECT x.n FROM t LEFT JOIN (SELECT id, count(*) n FROM u GROUP BY id) x ON x.id = t.id ORDER BY t.id DESC LIMIT 2
+n:int8
+NULL
+NULL
+-- SELECT 2
+
+> SELECT x.n FROM t LEFT JOIN (SELECT id, count(*) n FROM u GROUP BY id) x ON x.id = t.id ORDER BY t.id LIMIT 2
+n:int8
+1
+1
+-- SELECT 2
+
+> RESET ALL
+-- RESET
+
+> SET search_path = a365p
+-- SET
+
+> DROP TABLE o, t, u
+-- DROP TABLE
+
+> CREATE TABLE a (id int PRIMARY KEY, u int, v text COLLATE "C", w text COLLATE "POSIX")
+-- CREATE TABLE
+
+> INSERT INTO a SELECT i, i, 'x', 'x' FROM generate_series(1, 5) i
+-- INSERT 0 5
+
+> CREATE TABLE b (id int, u int)
+-- CREATE TABLE
+
+> INSERT INTO b VALUES (1, 1), (2, NULL)
+-- INSERT 0 2
+
+> ANALYZE a
+-- ANALYZE
+
+> ANALYZE b
+-- ANALYZE
+
+> SET plan_cache_mode = force_generic_plan
+-- SET
+
+> PREPARE nul1(int) AS SELECT 1 FROM a WHERE u < $1 AND 1 / (id - id) = 1
+-- PREPARE
+
+> EXECUTE nul1(NULL)
+?column?:int4
+-- SELECT 0
+
+> PREPARE nul2(int) AS SELECT 1 FROM a WHERE u < $1 AND v = (SELECT max(w) FROM a z WHERE z.id = a.id)
+-- PREPARE
+
+> EXECUTE nul2(NULL)
+?column?:int4
+-- SELECT 0
+
+> EXECUTE nul2(9)
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> PREPARE nul3(int) AS SELECT 1 FROM a WHERE u < $1 AND id = (SELECT 1 / (z.id - z.id) FROM a z WHERE z.id = a.id)
+-- PREPARE
+
+> EXECUTE nul3(NULL)
+?column?:int4
+-- SELECT 0
+
+> EXECUTE nul3(9)
+ERROR 22012: division by zero
+
+> SET enable_seqscan = off
+-- SET
+
+> SET enable_bitmapscan = off
+-- SET
+
+> PREPARE nul4(int) AS SELECT 1 FROM a WHERE id < $1 AND 1 / (u - u) = 1
+-- PREPARE
+
+> EXPLAIN (COSTS OFF) EXECUTE nul4(3)
+QUERY PLAN:text
+Index Scan using a_pkey on a
+  Index Cond: (id < $1)
+  Filter: ((1 / (u - u)) = 1)
+-- EXPLAIN
+
+> EXECUTE nul4(NULL)
+?column?:int4
+-- SELECT 0
+
+> EXECUTE nul4(3)
+ERROR 22012: division by zero
+
+> RESET enable_seqscan
+-- RESET
+
+> RESET enable_bitmapscan
+-- RESET
+
+> SET enable_hashjoin = off
+-- SET
+
+> SET enable_mergejoin = off
+-- SET
+
+> PREPARE nul5(int) AS SELECT 1 FROM a LEFT JOIN b ON a.u < $1 AND 1 / (b.id - b.id + a.u - a.u) = 1
+-- PREPARE
+
+> EXPLAIN (COSTS OFF) EXECUTE nul5(9)
+QUERY PLAN:text
+Nested Loop Left Join
+  Join Filter: ((a.u < $1) AND ((1 / (((b.id - b.id) + a.u) - a.u)) = 1))
+  ->  Seq Scan on a
+  ->  Materialize
+        ->  Seq Scan on b
+-- EXPLAIN
+
+> EXECUTE nul5(NULL)
+?column?:int4
+1
+1
+1
+1
+1
+-- SELECT 5
+
+> EXECUTE nul5(9)
+ERROR 22012: division by zero
+
+> PREPARE nul6(int) AS SELECT 1 FROM a JOIN b ON a.u + b.id < $1 AND 1 / (b.id - b.id + a.u - a.u) = 1
+-- PREPARE
+
+> EXECUTE nul6(NULL)
+?column?:int4
+-- SELECT 0
+
+> EXECUTE nul6(9)
+ERROR 22012: division by zero
+
+> RESET enable_hashjoin
+-- RESET
+
+> RESET enable_mergejoin
+-- RESET
+
+> PREPARE nul7(int) AS SELECT u FROM b GROUP BY u HAVING max(id) < $1 AND 1 / (count(*) - 1) = 1
+-- PREPARE
+
+> EXPLAIN (COSTS OFF) EXECUTE nul7(9)
+QUERY PLAN:text
+HashAggregate
+  Group Key: u
+  Filter: ((max(id) < $1) AND ((1 / (count(*) - 1)) = 1))
+  ->  Seq Scan on b
+-- EXPLAIN
+
+> EXECUTE nul7(NULL)
+u:int4
+-- SELECT 0
+
+> EXECUTE nul7(9)
+ERROR 22012: division by zero
+
+> SET plan_cache_mode = force_custom_plan
+-- SET
+
+> EXECUTE nul1(NULL)
+?column?:int4
+-- SELECT 0
+
+> EXECUTE nul4(NULL)
+?column?:int4
+-- SELECT 0
+
+> EXECUTE nul5(NULL)
+?column?:int4
+1
+1
+1
+1
+1
+-- SELECT 5
+
+> EXECUTE nul6(NULL)
+?column?:int4
+-- SELECT 0
+
+> EXECUTE nul7(NULL)
+u:int4
+-- SELECT 0
+
+> EXECUTE nul7(9)
+ERROR 22012: division by zero
+
+> SET plan_cache_mode = force_generic_plan
+-- SET
+
+> SELECT 1 FROM b WHERE u < 5 AND id = 2 AND 1 / (id - 2) = 1
+?column?:int4
+-- SELECT 0
+
+> SELECT 1 FROM b WHERE u < 5 AND 1 / (id - 2) = 1 AND id = 2
+?column?:int4
+-- SELECT 0
+
+> SELECT (u < 5 AND 1 / (id - 2) = 1) FROM b WHERE id = 2
+ERROR 22012: division by zero
+
+> SELECT 1 FROM a JOIN b ON a.id = b.id AND a.u < b.u AND 1 / (b.id - 2) = 1
+ERROR 22012: division by zero
+
+> SELECT 1 FROM a LEFT JOIN b ON a.id = b.id AND a.u < b.u AND 1 / (b.id - 2 + a.u - a.u) = 1
+?column?:int4
+1
+1
+1
+1
+1
+-- SELECT 5
+
+> SET enable_hashjoin = off
+-- SET
+
+> SELECT 1 FROM a LEFT JOIN b ON a.id = b.id AND a.u < b.u AND 1 / (b.id - 2 + a.u - a.u) = 1
+?column?:int4
+1
+1
+1
+1
+1
+-- SELECT 5
+
+> SET enable_mergejoin = off
+-- SET
+
+> SELECT 1 FROM a LEFT JOIN b ON a.id = b.id AND a.u < b.u AND 1 / (b.id - 2 + a.u - a.u) = 1
+?column?:int4
+1
+1
+1
+1
+1
+-- SELECT 5
+
+> RESET enable_hashjoin
+-- RESET
+
+> RESET enable_mergejoin
+-- RESET
+
+> SELECT u, count(*) FROM b GROUP BY u HAVING max(u) > 0 AND 1 / (count(*) - 1) = 1
+ERROR 22012: division by zero
+
+> SELECT CASE WHEN u < 5 AND 1 / (id - 2) = 1 THEN 1 END FROM b
+ERROR 22012: division by zero
+
+> SELECT count(*) FILTER (WHERE u < 5 AND 1 / (id - 2) = 1) FROM b
+ERROR 22012: division by zero
+
+> SELECT 1 FROM b, LATERAL (SELECT b.u x, 1 OFFSET 0) l WHERE x < 5 AND 1 / (id - 2) = 1
+ERROR 22012: division by zero
+
+> SELECT 1 FROM (SELECT * FROM b UNION ALL SELECT * FROM b OFFSET 0) l WHERE u < 5 AND 1 / (id - 2) = 1
+?column?:int4
+-- SELECT 0
+
+> SELECT 1 FROM b WHERE (u < 5 AND 1 / (id - 2) = 1) OR id = 9
+ERROR 22012: division by zero
+
+> UPDATE b SET u = u WHERE u < 5 AND 1 / (id - 2) = 1
+-- UPDATE 0
+
+> DELETE FROM b WHERE u < 5 AND 1 / (id - 2) = 1
+-- DELETE 0
+
+> SELECT 1 FROM b WHERE u < 5 AND EXISTS (SELECT 1 FROM a WHERE a.id = 1 / (b.id - 2))
+?column?:int4
+-- SELECT 0
+
+> MERGE INTO b USING a ON a.id = b.id WHEN MATCHED AND b.u < 5 AND 1 / (b.id - 2) = 1 THEN DELETE
+-- MERGE 0
+
+> RESET ALL
+-- RESET
+
+> SET search_path = a365p
+-- SET
+
+> DEALLOCATE ALL
+-- DEALLOCATE ALL
+
+> DROP TABLE a, b
+-- DROP TABLE
+
+> DROP SCHEMA a365p CASCADE
+-- DROP SCHEMA
+

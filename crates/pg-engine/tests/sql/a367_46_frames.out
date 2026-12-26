@@ -1,0 +1,238 @@
+> create table f46(i int, g int, s text)
+-- CREATE TABLE
+
+> insert into f46 select k, k % 3, 'k' || k % 2 from generate_series(1, 12) k
+-- INSERT 0 12
+
+> create function say46(what text, v int) returns int language plpgsql volatile as $$ begin raise notice '% %', what, v; return v; end $$
+-- CREATE FUNCTION
+
+> select sum(i) over (rows between say46('first', -1) preceding and current row), sum(i) over (order by g rows say46('second', -1) preceding) from f46
+NOTICE 00000: first -1
+CONTEXT: PL/pgSQL function say46(text,integer) line 1 at RAISE
+ERROR 22013: frame starting offset must not be negative
+
+> select sum(i) over (order by g rows say46('second', -1) preceding), sum(i) over (rows between say46('first', -1) preceding and current row) from f46
+NOTICE 00000: first -1
+CONTEXT: PL/pgSQL function say46(text,integer) line 1 at RAISE
+ERROR 22013: frame starting offset must not be negative
+
+> select sum(i) over (order by i rows -1 preceding), sum(i) over (partition by g order by i rows between null::int preceding and current row) from f46
+ERROR 22013: frame starting offset must not be negative
+
+> select sum(i) over (partition by g order by i rows -1 preceding), sum(i) over (order by i rows between null::int preceding and current row) from f46
+ERROR 22004: frame starting offset must not be null
+
+> select sum(10 / (i - 1)) over (order by i rows say46('bad', -1) preceding) from f46
+NOTICE 00000: bad -1
+CONTEXT: PL/pgSQL function say46(text,integer) line 1 at RAISE
+ERROR 22013: frame starting offset must not be negative
+
+> select sum(i) over (rows say46('no rows', -1) preceding) from f46 where false
+NOTICE 00000: no rows -1
+CONTEXT: PL/pgSQL function say46(text,integer) line 1 at RAISE
+ERROR 22013: frame starting offset must not be negative
+
+> select sum(i) over (rows -1 preceding) from f46 where false
+ERROR 22013: frame starting offset must not be negative
+
+> select sum(i) over (rows say46('not asked', -1) preceding) from f46 limit 0
+sum:int8
+-- SELECT 0
+
+> select row_number() over (order by i rows say46('ignored', -1) preceding) from f46 limit 2
+row_number:int8
+1
+2
+-- SELECT 2
+
+> select i, sum(i) over w, count(*) over w, sum(i) over (partition by g order by i rows say46('other', 2) preceding)
+>   from f46 window w as (order by i rows between say46('start', 1) preceding and say46('end', 1) following) order by i limit 3
+NOTICE 00000: start 1
+CONTEXT: PL/pgSQL function say46(text,integer) line 1 at RAISE
+NOTICE 00000: end 1
+CONTEXT: PL/pgSQL function say46(text,integer) line 1 at RAISE
+NOTICE 00000: other 2
+CONTEXT: PL/pgSQL function say46(text,integer) line 1 at RAISE
+i:int4 | sum:int8 | count:int8 | sum:int8
+1 | 3 | 2 | 1
+2 | 6 | 3 | 2
+3 | 9 | 3 | 3
+-- SELECT 3
+
+> select x, (select string_agg(c::text, ',') from (select sum(i) over (order by i rows x preceding) c from f46 where i < 5) q) from generate_series(0, 2) x
+x:int4 | string_agg:text
+0 | 1,2,3,4
+1 | 1,3,5,7
+2 | 1,3,6,9
+-- SELECT 3
+
+> create collation c46 (provider = icu, locale = 'und-u-ks-level2', deterministic = false)
+-- CREATE COLLATION
+
+> select i, sum(i) over (partition by s collate c46 order by i rows say46('a', 1) preceding), sum(i) over (partition by s collate c46 order by i desc rows say46('b', 2) preceding) from f46 order by i
+NOTICE 00000: a 1
+CONTEXT: PL/pgSQL function say46(text,integer) line 1 at RAISE
+NOTICE 00000: b 2
+CONTEXT: PL/pgSQL function say46(text,integer) line 1 at RAISE
+i:int4 | sum:int8 | sum:int8
+1 | 1 | 9
+2 | 2 | 12
+3 | 4 | 15
+4 | 6 | 18
+5 | 8 | 21
+6 | 10 | 24
+7 | 12 | 27
+8 | 14 | 30
+9 | 16 | 20
+10 | 18 | 22
+11 | 20 | 11
+12 | 22 | 12
+-- SELECT 12
+
+> select i, max(i) over (order by i groups between 0 preceding and 3 preceding), count(*) over (order by i rows between 5 following and 2 following) from f46 where i < 5
+i:int4 | max:int4 | count:int8
+1 | NULL | 0
+2 | NULL | 0
+3 | NULL | 0
+4 | NULL | 0
+-- SELECT 4
+
+> create sequence n46
+-- CREATE SEQUENCE
+
+> create function next46(v int) returns int language sql volatile as $$ select nextval('n46')::int * 0 + v $$
+-- CREATE FUNCTION
+
+> select i, sum(next46(i)) over (order by g range between current row and unbounded following) from f46 order by g, i
+i:int4 | sum:int8
+3 | 78
+6 | 78
+9 | 78
+12 | 78
+1 | 48
+4 | 48
+7 | 48
+10 | 48
+2 | 26
+5 | 26
+8 | 26
+11 | 26
+-- SELECT 12
+
+> select last_value from n46
+last_value:int8
+24
+-- SELECT 1
+
+> alter sequence n46 restart
+-- ALTER SEQUENCE
+
+> select i, array_agg(next46(i)) over (order by g groups between 1 preceding and current row) from f46 order by g, i
+i:int4 | array_agg:int4[]
+3 | {9,6,3,12}
+6 | {9,6,3,12}
+9 | {9,6,3,12}
+12 | {9,6,3,12}
+1 | {9,6,3,12,7,4,1,10}
+4 | {9,6,3,12,7,4,1,10}
+7 | {9,6,3,12,7,4,1,10}
+10 | {9,6,3,12,7,4,1,10}
+2 | {7,4,1,10,5,2,11,8}
+5 | {7,4,1,10,5,2,11,8}
+8 | {7,4,1,10,5,2,11,8}
+11 | {7,4,1,10,5,2,11,8}
+-- SELECT 12
+
+> select last_value from n46
+last_value:int8
+16
+-- SELECT 1
+
+> alter sequence n46 restart
+-- ALTER SEQUENCE
+
+> select i, sum(next46(i)) over (order by i rows between 20 preceding and 1 following) from f46
+i:int4 | sum:int8
+1 | 3
+10 | 66
+11 | 78
+12 | 78
+2 | 6
+3 | 10
+4 | 15
+5 | 21
+6 | 28
+7 | 36
+8 | 45
+9 | 55
+-- SELECT 12
+
+> select last_value from n46
+last_value:int8
+12
+-- SELECT 1
+
+> alter sequence n46 restart
+-- ALTER SEQUENCE
+
+> select i, sum(next46(i)) over (order by i rows between 2 preceding and current row exclude current row) from f46
+i:int4 | sum:int8
+1 | NULL
+10 | 17
+11 | 19
+12 | 21
+2 | 1
+3 | 3
+4 | 5
+5 | 7
+6 | 9
+7 | 11
+8 | 13
+9 | 15
+-- SELECT 12
+
+> select last_value from n46
+last_value:int8
+21
+-- SELECT 1
+
+> alter sequence n46 restart
+-- ALTER SEQUENCE
+
+> set work_mem = '64kB'
+-- SET
+
+> select count(*), sum(s), min(s), max(s) from (select sum(next46(k)) over (order by k / 500 range between current row and unbounded following) s from generate_series(1, 5000) k) q
+count:int8 | sum:numeric | min:int8 | max:int8
+5000 | 44693127500 | 5000 | 12502500
+-- SELECT 1
+
+> select last_value from n46
+last_value:int8
+27510
+-- SELECT 1
+
+> alter sequence n46 restart
+-- ALTER SEQUENCE
+
+> select count(m), sum(c) from (select max(k) over w m, count(*) over w c from generate_series(1, 5000) k window w as (order by k groups between 0 preceding and 3 preceding)) q
+count:int8 | sum:numeric
+0 | 0
+-- SELECT 1
+
+> reset work_mem
+-- RESET
+
+> drop table f46
+-- DROP TABLE
+
+> drop function say46, next46
+-- DROP FUNCTION
+
+> drop sequence n46
+-- DROP SEQUENCE
+
+> drop collation c46
+-- DROP COLLATION
+

@@ -1,0 +1,263 @@
+> CREATE TABLE a360_sk (id int, s text) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a360_sk SELECT g, 'k' || (g % 4) FROM generate_series(1, 12) g
+-- INSERT 0 12
+
+> CREATE INDEX a360_sk_s ON a360_sk (s)
+-- CREATE INDEX
+
+> ANALYZE a360_sk
+-- ANALYZE
+
+> CREATE TABLE a360_sko (v int) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a360_sko VALUES (1), (2)
+-- INSERT 0 2
+
+> ANALYZE a360_sko
+-- ANALYZE
+
+> CREATE FUNCTION a360_t0() RETURNS text STABLE LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE 't0'; RETURN 'k2'; END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION a360_t1(int) RETURNS text STABLE LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE 't1(%)', $1; RETURN 'k' || $1; END $$
+-- CREATE FUNCTION
+
+> SET enable_seqscan = off
+-- SET
+
+> SELECT count(*) FROM a360_sk WHERE s = a360_t0()
+NOTICE 00000: t0
+CONTEXT: PL/pgSQL function a360_t0() line 1 at RAISE
+NOTICE 00000: t0
+CONTEXT: PL/pgSQL function a360_t0() line 1 at RAISE
+count:int8
+3
+-- SELECT 1
+
+> SET enable_indexonlyscan = off
+-- SET
+
+> SET enable_bitmapscan = off
+-- SET
+
+> SELECT id FROM a360_sk WHERE s = a360_t0() ORDER BY id
+NOTICE 00000: t0
+CONTEXT: PL/pgSQL function a360_t0() line 1 at RAISE
+NOTICE 00000: t0
+CONTEXT: PL/pgSQL function a360_t0() line 1 at RAISE
+id:int4
+2
+6
+10
+-- SELECT 3
+
+> RESET enable_bitmapscan
+-- RESET
+
+> SET enable_indexscan = off
+-- SET
+
+> SELECT id FROM a360_sk WHERE s = a360_t0() ORDER BY id
+NOTICE 00000: t0
+CONTEXT: PL/pgSQL function a360_t0() line 1 at RAISE
+NOTICE 00000: t0
+CONTEXT: PL/pgSQL function a360_t0() line 1 at RAISE
+id:int4
+2
+6
+10
+-- SELECT 3
+
+> RESET enable_indexscan
+-- RESET
+
+> RESET enable_indexonlyscan
+-- RESET
+
+> SET enable_hashjoin = off
+-- SET
+
+> SET enable_mergejoin = off
+-- SET
+
+> SET enable_material = off
+-- SET
+
+> SELECT o.v, count(*) FROM a360_sko o JOIN a360_sk k ON k.s = a360_t1(o.v) GROUP BY o.v ORDER BY o.v
+NOTICE 00000: t1(1)
+CONTEXT: PL/pgSQL function a360_t1(integer) line 1 at RAISE
+NOTICE 00000: t1(2)
+CONTEXT: PL/pgSQL function a360_t1(integer) line 1 at RAISE
+v:int4 | count:int8
+1 | 3
+2 | 3
+-- SELECT 2
+
+> RESET enable_material
+-- RESET
+
+> RESET enable_mergejoin
+-- RESET
+
+> RESET enable_hashjoin
+-- RESET
+
+> CREATE TABLE a360_skp (id int, p point) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a360_skp SELECT g, point(g, g) FROM generate_series(1, 12) g
+-- INSERT 0 12
+
+> CREATE INDEX a360_skp_p ON a360_skp USING gist (p)
+-- CREATE INDEX
+
+> ANALYZE a360_skp
+-- ANALYZE
+
+> CREATE FUNCTION a360_b0() RETURNS box STABLE LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE 'b0'; RETURN box '(3,3),(6,6)'; END $$
+-- CREATE FUNCTION
+
+> SET enable_bitmapscan = off
+-- SET
+
+> SET enable_indexonlyscan = off
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT id FROM a360_skp WHERE p <@ a360_b0()
+QUERY PLAN:text
+Index Scan using a360_skp_p on a360_skp
+  Index Cond: (p <@ a360_b0())
+-- EXPLAIN
+
+> SELECT id FROM a360_skp WHERE p <@ a360_b0() ORDER BY id
+NOTICE 00000: b0
+CONTEXT: PL/pgSQL function a360_b0() line 1 at RAISE
+id:int4
+3
+4
+5
+6
+-- SELECT 4
+
+> CREATE INDEX a360_skp_q ON a360_skp USING spgist (p)
+-- CREATE INDEX
+
+> DROP INDEX a360_skp_p
+-- DROP INDEX
+
+> EXPLAIN (COSTS OFF) SELECT id FROM a360_skp WHERE p <@ a360_b0()
+QUERY PLAN:text
+Index Scan using a360_skp_q on a360_skp
+  Index Cond: (p <@ a360_b0())
+-- EXPLAIN
+
+> SELECT id FROM a360_skp WHERE p <@ a360_b0() ORDER BY id
+NOTICE 00000: b0
+CONTEXT: PL/pgSQL function a360_b0() line 1 at RAISE
+id:int4
+3
+4
+5
+6
+-- SELECT 4
+
+> CREATE INDEX a360_sk_h ON a360_sk USING hash (s)
+-- CREATE INDEX
+
+> DROP INDEX a360_sk_s
+-- DROP INDEX
+
+> EXPLAIN (COSTS OFF) SELECT id FROM a360_sk WHERE s = a360_t0()
+NOTICE 00000: t0
+CONTEXT: PL/pgSQL function a360_t0() line 1 at RAISE
+QUERY PLAN:text
+Index Scan using a360_sk_h on a360_sk
+  Index Cond: (s = a360_t0())
+-- EXPLAIN
+
+> SELECT id FROM a360_sk WHERE s = a360_t0() ORDER BY id
+NOTICE 00000: t0
+CONTEXT: PL/pgSQL function a360_t0() line 1 at RAISE
+NOTICE 00000: t0
+CONTEXT: PL/pgSQL function a360_t0() line 1 at RAISE
+NOTICE 00000: t0
+CONTEXT: PL/pgSQL function a360_t0() line 1 at RAISE
+NOTICE 00000: t0
+CONTEXT: PL/pgSQL function a360_t0() line 1 at RAISE
+NOTICE 00000: t0
+CONTEXT: PL/pgSQL function a360_t0() line 1 at RAISE
+id:int4
+2
+6
+10
+-- SELECT 3
+
+> RESET enable_indexonlyscan
+-- RESET
+
+> RESET enable_bitmapscan
+-- RESET
+
+> SET enable_indexscan = off
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT id FROM a360_sk WHERE s = a360_t0()
+NOTICE 00000: t0
+CONTEXT: PL/pgSQL function a360_t0() line 1 at RAISE
+QUERY PLAN:text
+Bitmap Heap Scan on a360_sk
+  Recheck Cond: (s = a360_t0())
+  ->  Bitmap Index Scan on a360_sk_h
+        Index Cond: (s = a360_t0())
+-- EXPLAIN
+
+> SELECT id FROM a360_sk WHERE s = a360_t0() ORDER BY id
+NOTICE 00000: t0
+CONTEXT: PL/pgSQL function a360_t0() line 1 at RAISE
+NOTICE 00000: t0
+CONTEXT: PL/pgSQL function a360_t0() line 1 at RAISE
+NOTICE 00000: t0
+CONTEXT: PL/pgSQL function a360_t0() line 1 at RAISE
+NOTICE 00000: t0
+CONTEXT: PL/pgSQL function a360_t0() line 1 at RAISE
+NOTICE 00000: t0
+CONTEXT: PL/pgSQL function a360_t0() line 1 at RAISE
+id:int4
+2
+6
+10
+-- SELECT 3
+
+> EXPLAIN (COSTS OFF) SELECT id FROM a360_skp WHERE p <@ a360_b0()
+QUERY PLAN:text
+Bitmap Heap Scan on a360_skp
+  Recheck Cond: (p <@ a360_b0())
+  ->  Bitmap Index Scan on a360_skp_q
+        Index Cond: (p <@ a360_b0())
+-- EXPLAIN
+
+> SELECT id FROM a360_skp WHERE p <@ a360_b0() ORDER BY id
+NOTICE 00000: b0
+CONTEXT: PL/pgSQL function a360_b0() line 1 at RAISE
+id:int4
+3
+4
+5
+6
+-- SELECT 4
+
+> RESET enable_indexscan
+-- RESET
+
+> RESET enable_seqscan
+-- RESET
+
+> DROP TABLE a360_sk, a360_sko, a360_skp
+-- DROP TABLE
+
+> DROP FUNCTION a360_t0(), a360_t1(int), a360_b0()
+-- DROP FUNCTION
+

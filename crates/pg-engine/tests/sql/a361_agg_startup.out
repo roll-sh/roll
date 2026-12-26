@@ -1,0 +1,103 @@
+> CREATE TABLE a361g_n (id int PRIMARY KEY, g int NOT NULL, v numeric(12,2), f float8, t text, d date) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a361g_n SELECT i, i % 97, (i * 7 % 1000) / 4.0, ((i * 13) % 1000) / 1000.0, 'r' || (i % 31), date '2020-01-01' + (i % 400) FROM generate_series(1, 20000) i
+-- INSERT 0 20000
+
+> CREATE INDEX a361g_n_g ON a361g_n (g)
+-- CREATE INDEX
+
+> VACUUM ANALYZE a361g_n
+-- VACUUM
+
+> SET max_parallel_workers_per_gather = 2
+-- SET
+
+> SET parallel_setup_cost = 0
+-- SET
+
+> SET parallel_tuple_cost = 0
+-- SET
+
+> SET min_parallel_table_scan_size = 0
+-- SET
+
+> EXPLAIN SELECT sum(n.v) FROM a361g_n n
+QUERY PLAN:text
+Finalize Aggregate  (cost=252.19..252.20 rows=1 width=32)
+  ->  Gather  (cost=252.17..252.18 rows=2 width=32)
+        Workers Planned: 2
+        ->  Partial Aggregate  (cost=252.17..252.18 rows=1 width=32)
+              ->  Parallel Seq Scan on a361g_n n  (cost=0.00..231.33 rows=8333 width=6)
+-- EXPLAIN
+
+> EXPLAIN SELECT sum(n.v), sum(n.v + 1) FROM a361g_n n
+QUERY PLAN:text
+Finalize Aggregate  (cost=293.87..293.88 rows=1 width=64)
+  ->  Gather  (cost=293.84..293.85 rows=2 width=64)
+        Workers Planned: 2
+        ->  Partial Aggregate  (cost=293.84..293.85 rows=1 width=64)
+              ->  Parallel Seq Scan on a361g_n n  (cost=0.00..231.33 rows=8333 width=6)
+-- EXPLAIN
+
+> EXPLAIN SELECT avg(n.f), var_pop(n.f) FROM a361g_n n
+QUERY PLAN:text
+Finalize Aggregate  (cost=252.19..252.20 rows=1 width=16)
+  ->  Gather  (cost=252.17..252.18 rows=2 width=64)
+        Workers Planned: 2
+        ->  Partial Aggregate  (cost=252.17..252.18 rows=1 width=64)
+              ->  Parallel Seq Scan on a361g_n n  (cost=0.00..231.33 rows=8333 width=8)
+-- EXPLAIN
+
+> EXPLAIN SELECT avg(n.f), var_pop(n.f), avg(n.id), sum(n.v) FROM a361g_n n
+QUERY PLAN:text
+Finalize Aggregate  (cost=293.87..293.88 rows=1 width=80)
+  ->  Gather  (cost=293.83..293.84 rows=2 width=128)
+        Workers Planned: 2
+        ->  Partial Aggregate  (cost=293.83..293.84 rows=1 width=128)
+              ->  Parallel Seq Scan on a361g_n n  (cost=0.00..231.33 rows=8333 width=18)
+-- EXPLAIN
+
+> EXPLAIN SELECT sum(n.v), sum(n.v + 1), sum(n.v + 2), sum(n.v + 3) FROM a361g_n n
+QUERY PLAN:text
+Finalize Aggregate  (cost=377.23..377.24 rows=1 width=128)
+  ->  Gather  (cost=377.17..377.18 rows=2 width=128)
+        Workers Planned: 2
+        ->  Partial Aggregate  (cost=377.17..377.18 rows=1 width=128)
+              ->  Parallel Seq Scan on a361g_n n  (cost=0.00..231.33 rows=8333 width=6)
+-- EXPLAIN
+
+> EXPLAIN SELECT count(*), max(n.t), min(n.d) FROM a361g_n n
+QUERY PLAN:text
+Finalize Aggregate  (cost=293.86..293.87 rows=1 width=44)
+  ->  Gather  (cost=293.83..293.84 rows=2 width=44)
+        Workers Planned: 2
+        ->  Partial Aggregate  (cost=293.83..293.84 rows=1 width=44)
+              ->  Parallel Seq Scan on a361g_n n  (cost=0.00..231.33 rows=8333 width=7)
+-- EXPLAIN
+
+> EXPLAIN SELECT avg(n.v), stddev(n.v), sum(n.id), avg(n.id) FROM a361g_n n WHERE n.g < 50
+QUERY PLAN:text
+Finalize Aggregate  (cost=295.21..295.22 rows=1 width=104)
+  ->  Gather  (cost=295.16..295.17 rows=2 width=104)
+        Workers Planned: 2
+        ->  Partial Aggregate  (cost=295.16..295.17 rows=1 width=104)
+              ->  Parallel Seq Scan on a361g_n n  (cost=0.00..252.17 rows=4299 width=10)
+                    Filter: (g < 50)
+-- EXPLAIN
+
+> RESET parallel_setup_cost
+-- RESET
+
+> RESET parallel_tuple_cost
+-- RESET
+
+> RESET min_parallel_table_scan_size
+-- RESET
+
+> RESET max_parallel_workers_per_gather
+-- RESET
+
+> DROP TABLE a361g_n
+-- DROP TABLE
+

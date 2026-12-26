@@ -1,0 +1,627 @@
+//! A transaction that ran DDL before another session's DDL on a table, then changes the same table:
+//! every pair of one change each, before the other's or while it waits for it, and random runs of
+//! several. If it commits, the table is what the same statements give one after the other
+//! (`serial`), column by column, its rows by scan and by each index, before and after a restart; else
+//! it is what the other session left. (Its commit took a table's columns for a set: a column both
+//! had changed was there twice, one changed went to the end, and later rows with it: 57 of 84 pairs
+//! of ALTERs.)
+//!
+//! The same for other objects with lists whose order or positions mean something (an enum's labels,
+//! a composite type's attributes, partitions, publications) or whose items have keys (rights).
+//!
+//! `DDL_MERGE_ALL=1` for every pair (a part of them runs else), `DDL_MERGE_SEED=<n>` for other
+//! random runs, `DDL_MERGE_SHOW=1` for what each case came to.
+
+mod common;
+
+use common::Event;
+use common::pgclient::PgClient;
+use pg_engine::engine::{Engine, EngineOptions};
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+/// What the other session does, and what this one does; `$` is a number of its own.
+const CHANGES: &[&str] = &[
+    "ALTER TABLE t ALTER a SET STATISTICS 5$",
+    "ALTER TABLE t ALTER a SET DEFAULT 7$",
+    "ALTER TABLE t ALTER b TYPE varchar(2$)",
+    "ALTER TABLE t ALTER a TYPE bigint",
+    "ALTER TABLE t ALTER a TYPE text USING a || 'x$'",
+    "ALTER TABLE t ALTER a SET NOT NULL",
+    "ALTER TABLE t DROP a",
+    "ALTER TABLE t RENAME a TO a$",
+    "ALTER TABLE t RENAME b TO b$",
+    "ALTER TABLE t ADD c$ int; UPDATE t SET c$ = id + 10",
+    "ALTER TABLE t ADD d$ int DEFAULT 4$; UPDATE t SET d$ = id WHERE id > 1",
+    "ALTER TABLE t ADD CONSTRAINT k$ CHECK (a > 0)",
+    "ALTER TABLE t ADD CONSTRAINT u$ UNIQUE (a)",
+    "ALTER TABLE t ADD CONSTRAINT f$ FOREIGN KEY (a) REFERENCES r",
+    "ALTER TABLE t VALIDATE CONSTRAINT nv",
+    "ALTER TABLE t RENAME CONSTRAINT nv TO nv$",
+    "ALTER TABLE t DROP CONSTRAINT t_pkey",
+    "ALTER TABLE t SET (fillfactor = 5$)",
+    "ALTER TABLE t ADD g$ int GENERATED ALWAYS AS (a * 2) STORED",
+    "CREATE UNIQUE INDEX i$ ON t (a)",
+    "CREATE INDEX i$ ON t ((a + 1)) WHERE b IS NOT NULL",
+    "DROP INDEX tb",
+    "CREATE TRIGGER g$ BEFORE UPDATE OF b ON t FOR EACH ROW WHEN (old.a > 0) EXECUTE FUNCTION trg()",
+    "CREATE POLICY p$ ON t USING (a > 0)",
+    "CREATE STATISTICS s$ ON a, b FROM t",
+    "CREATE VIEW v$ AS SELECT a, b FROM t",
+    "GRANT SELECT (a) ON t TO PUBLIC",
+    "GRANT INSERT ON t TO ddl_merge_role",
+    "COMMENT ON COLUMN t.a IS 'c$'",
+    "INSERT INTO t VALUES (9$, 9$, 'n')",
+    "UPDATE t SET b = b || '$'",
+    "TRUNCATE t",
+];
+
+/// The same of other objects.
+const OTHERS: &[&str] = &[
+    "ALTER TYPE e ADD VALUE 'v$'",
+    "ALTER TYPE e ADD VALUE 'w$' BEFORE 'b'",
+    "ALTER TYPE e RENAME VALUE 'a' TO 'a$'",
+    "ALTER TYPE ct ADD ATTRIBUTE x$ int",
+    "ALTER TYPE ct DROP ATTRIBUTE p",
+    "ALTER TYPE ct RENAME ATTRIBUTE q TO q$",
+    "ALTER TYPE ct ALTER ATTRIBUTE q TYPE varchar(3$)",
+    "ALTER DOMAIN d ADD CONSTRAINT dc$ CHECK (VALUE > $)",
+    "ALTER DOMAIN d SET DEFAULT 1$",
+    "ALTER DOMAIN d DROP CONSTRAINT d_check",
+    "ALTER FUNCTION fn(int) SET work_mem = '1$MB'",
+    "ALTER FUNCTION fn(int) SET search_path = s$",
+    "CREATE OR REPLACE FUNCTION fn(i int) RETURNS int LANGUAGE sql AS 'SELECT $'",
+    "GRANT EXECUTE ON FUNCTION fn(int) TO ddl_merge_role",
+    "REVOKE ALL ON FUNCTION fn(int) FROM PUBLIC",
+    "GRANT USAGE ON SCHEMA sc TO PUBLIC",
+    "GRANT CREATE ON SCHEMA sc TO ddl_merge_role",
+    "COMMENT ON SCHEMA sc IS '$'",
+    "ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO PUBLIC",
+    "ALTER DEFAULT PRIVILEGES GRANT INSERT ON TABLES TO ddl_merge_role",
+    "ALTER PUBLICATION pb ADD TABLE other",
+    "ALTER PUBLICATION pb ADD TABLE r (x)",
+    "ALTER PUBLICATION pb DROP TABLE t",
+    "ALTER PUBLICATION pb SET (publish = 'insert')",
+    "CREATE TABLE pt$ PARTITION OF pt FOR VALUES IN ($)",
+    "ALTER TABLE pt ADD z$ int DEFAULT 1$; UPDATE pt SET z$ = 3",
+    "ALTER TABLE pt DROP b",
+    "CREATE INDEX px$ ON pt (a)",
+    "ALTER TABLE pt DETACH PARTITION pt0",
+    "ALTER TABLE pt ADD UNIQUE (a, b)",
+    "CREATE TABLE py$ PARTITION OF pt FOR VALUES IN (7)",
+    "INSERT INTO pt VALUES (0, $)",
+    "ALTER TABLE pt0 ADD CONSTRAINT pk$ CHECK (b < 1000)",
+    "ALTER STATISTICS st SET STATISTICS 1$",
+    "ALTER STATISTICS st RENAME TO st$",
+];
+
+/// Pairs that always run: what each guards isn't in the part of the rest that does.
+const ALWAYS: &[(&str, &str)] = &[
+    ("REVOKE ALL ON FUNCTION", "GRANT EXECUTE ON FUNCTION"),
+    ("GRANT EXECUTE ON FUNCTION", "REVOKE ALL ON FUNCTION"),
+    ("ALTER FUNCTION fn(int) SET search_path", "CREATE OR REPLACE FUNCTION"),
+];
+
+/// Both do the same under no lock yet that lets the second see it was done (a364-51b).
+const OPEN: &str = "ALTER DOMAIN d DROP CONSTRAINT d_check | ALTER DOMAIN d DROP CONSTRAINT d_check | waits";
+
+const SETUP: &str = "CREATE TABLE r(x int PRIMARY KEY); INSERT INTO r SELECT generate_series(1, 200); \
+    CREATE TABLE t(id int PRIMARY KEY, a int, b text, CONSTRAINT nv CHECK (id > 0) NOT VALID); \
+    CREATE INDEX tb ON t (b); INSERT INTO t VALUES (1, 11, 'x'), (2, 12, 'y'), (3, 13, 'z'); \
+    CREATE TABLE other(z int); CREATE TABLE first(z int); \
+    CREATE FUNCTION trg() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'; \
+    CREATE TYPE e AS ENUM ('a', 'b', 'c'); CREATE TYPE ct AS (p int, q text, r int); CREATE DOMAIN d AS int CHECK (VALUE > 0); \
+    CREATE FUNCTION fn(i int) RETURNS int LANGUAGE sql AS 'SELECT 0'; CREATE SCHEMA sc; CREATE PUBLICATION pb FOR TABLE t; \
+    CREATE TABLE pt(a int, b int) PARTITION BY LIST (a); CREATE TABLE pt0 PARTITION OF pt FOR VALUES IN (0); INSERT INTO pt VALUES (0, 5); \
+    CREATE STATISTICS st (ndistinct) ON id, b FROM t";
+
+/// What `OTHERS` change.
+const OBJECTS: &[&str] = &[
+    "SELECT enumlabel, enumsortorder FROM pg_enum WHERE enumtypid = 'e'::regtype ORDER BY enumsortorder",
+    "SELECT attnum, attname, atttypid::regtype, atttypmod, attisdropped FROM pg_attribute WHERE attrelid = (SELECT typrelid FROM pg_type WHERE typname = 'ct') ORDER BY 1",
+    "SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE contypid = 'd'::regtype ORDER BY 1",
+    "SELECT typdefault FROM pg_type WHERE typname = 'd'",
+    "SELECT proconfig, proacl, prosrc FROM pg_proc WHERE proname = 'fn'",
+    "SELECT nspacl, obj_description(oid, 'pg_namespace') FROM pg_namespace WHERE nspname = 'sc'",
+    "SELECT defaclobjtype, defaclacl FROM pg_default_acl ORDER BY 1",
+    "SELECT pubinsert, pubupdate, (SELECT string_agg(prrelid::regclass || coalesce(prattrs::text, ''), ' ' ORDER BY prrelid::regclass::text) FROM pg_publication_rel WHERE prpubid = p.oid) FROM pg_publication p",
+    "SELECT attrelid::regclass, attnum, attname, attisdropped FROM pg_attribute WHERE attrelid IN (SELECT 'pt'::regclass UNION SELECT oid FROM pg_class WHERE relname ~ '^p[ty][0-9]') AND attnum > 0 ORDER BY 1::text, 2",
+    "SELECT inhrelid::regclass, inhseqno, pg_get_expr(relpartbound, inhrelid) FROM pg_inherits JOIN pg_class c ON c.oid = inhrelid ORDER BY 1::text",
+    "SELECT indexrelid::regclass, pg_get_indexdef(indexrelid) FROM pg_index WHERE indrelid::regclass::text ~ '^p[ty]' ORDER BY 1::text",
+    "SELECT stxname, stxstattarget FROM pg_statistic_ext ORDER BY 1",
+    "SELECT * FROM pt ORDER BY 1, 2",
+    "INSERT INTO pt(a) VALUES (0), (1), (2)",
+    "INSERT INTO pt(a) VALUES (0)",
+    "SELECT * FROM pt ORDER BY 1, 2",
+    "SELECT 'b'::e < 'c'::e, enum_range(NULL::e)",
+    "SELECT 0::d",
+    "SELECT fn(1)",
+];
+
+/// What the catalog says of the table and what belongs to it, one query a line.
+const TABLE: &[&str] = &[
+    "SELECT attnum, attname, atttypid::regtype, atttypmod, attnotnull, attisdropped, attstattarget, attgenerated, \
+     CASE WHEN NOT attisdropped THEN attacl END, CASE WHEN NOT attisdropped THEN col_description(attrelid, attnum) END, \
+     (SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = attrelid AND adnum = attnum) \
+     FROM pg_attribute WHERE attrelid = 't'::regclass AND attnum > 0 ORDER BY attnum",
+    "SELECT conname, contype, convalidated, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 't'::regclass ORDER BY 1",
+    "SELECT indexrelid::regclass, indisvalid, pg_get_indexdef(indexrelid) FROM pg_index WHERE indrelid = 't'::regclass ORDER BY 1::text",
+    "SELECT reloptions, relacl, relchecks, relhastriggers FROM pg_class WHERE oid = 't'::regclass",
+    "SELECT tgname, pg_get_triggerdef(oid) FROM pg_trigger WHERE tgrelid = 't'::regclass AND NOT tgisinternal ORDER BY 1",
+    "SELECT polname, pg_get_expr(polqual, polrelid) FROM pg_policy WHERE polrelid = 't'::regclass ORDER BY 1",
+    "SELECT stxname, pg_get_statisticsobjdef(oid) FROM pg_statistic_ext WHERE stxrelid = 't'::regclass ORDER BY 1",
+    "SELECT c.relname, pg_get_viewdef(c.oid) FROM pg_class c WHERE relkind = 'v' AND relnamespace = 'public'::regnamespace ORDER BY 1",
+];
+
+fn line(events: &[Event]) -> String {
+    let mut out = Vec::new();
+    for e in events {
+        match e {
+            Event::Error(f) => out.push(format!("ERR {} {}", f.code, f.message)),
+            Event::Result { rows, .. } => {
+                out.extend(rows.iter().map(|r| r.iter().map(|v| v.as_deref().unwrap_or("NULL")).collect::<Vec<_>>().join("|")));
+            }
+            Event::Notice(_) => {}
+        }
+    }
+    out.join("\n    ")
+}
+
+fn ask(c: &mut PgClient, sql: &str) -> String {
+    line(&c.simple_query(sql).unwrap())
+}
+
+fn run(c: &mut PgClient, sql: &str) {
+    let r = ask(c, sql);
+    assert!(!r.contains("ERR "), "{sql}: {r}");
+}
+
+/// The table as the catalog has it, and its rows: each live column by itself, by a sequential scan
+/// and by the indexes.
+fn state(c: &mut PgClient) -> String {
+    let mut out: Vec<String> = TABLE.iter().map(|q| ask(c, q)).collect();
+    let columns = ask(c, "SELECT quote_ident(attname) FROM pg_attribute WHERE attrelid = 't'::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum");
+    for seq in ["on", "off"] {
+        run(c, &format!("SET enable_seqscan = {seq}; SET enable_sort = {seq}"));
+        for column in columns.lines().map(str::trim) {
+            out.push(format!("{column}: {}", ask(c, &format!("SELECT {column} FROM t ORDER BY {column}")).replace("\n    ", " ")));
+            out.push(ask(c, &format!("SELECT count(*) FROM t WHERE {column} IS NOT NULL")));
+        }
+    }
+    run(c, "RESET enable_seqscan; RESET enable_sort");
+    out.push(ask(c, "SELECT * FROM t ORDER BY id"));
+    out.join("\n  ")
+}
+
+/// Whether the table still takes rows: what a new one, a change of all, and a delete come to.
+fn use_it(c: &mut PgClient) -> String {
+    let columns = ask(c, "SELECT quote_ident(attname) FROM pg_attribute WHERE attrelid = 't'::regclass AND attnum > 0 AND NOT attisdropped AND attgenerated = '' ORDER BY attnum");
+    let first = columns.lines().next().unwrap_or("id").trim().to_string();
+    let mut out = vec![ask(c, &format!("INSERT INTO t ({first}) VALUES (77)"))];
+    out.extend(columns.lines().map(|x| ask(c, &format!("UPDATE t SET {0} = {0}", x.trim()))));
+    out.push(ask(c, "INSERT INTO t VALUES (78, 78, 'w')"));
+    out.push(ask(c, "DELETE FROM t WHERE id = 2"));
+    out.push(ask(c, "ANALYZE t"));
+    out.push(state(c));
+    out.join("\n  ")
+}
+
+struct Case {
+    name: String,
+    /// It changes objects of `OTHERS`, not the table.
+    others: bool,
+    /// The other session's transaction, committed before (or while) this one's statements.
+    theirs: Vec<String>,
+    ours: Vec<String>,
+    /// This transaction's first statement on the table waits for the other's end.
+    wait: bool,
+    /// It ends with PREPARE TRANSACTION, then COMMIT PREPARED, which must do it.
+    prepared: bool,
+}
+
+struct Server(String);
+
+impl Server {
+    fn connect(&self, db: &str) -> PgClient {
+        PgClient::connect(&self.0, "postgres", "pw", db).unwrap_or_else(|e| panic!("connect to {db}: {e:?}"))
+    }
+
+    fn fresh(&self, ctl: &mut PgClient, db: &str) {
+        run(ctl, &format!("DROP DATABASE IF EXISTS {db} WITH (FORCE)"));
+        let create = format!("CREATE DATABASE {db} TEMPLATE ddl_merge");
+        while let r = ask(ctl, &create) && !r.is_empty() {
+            assert!(r.starts_with("ERR 55006"), "{create}: {r}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+/// Whether the statements ran, each to its end; a failed one ends its transaction.
+fn all(c: &mut PgClient, sqls: &[String]) -> Result<(), String> {
+    for sql in sqls {
+        let r = ask(c, sql);
+        if r.contains("ERR ") {
+            run(c, "ROLLBACK");
+            return Err(r);
+        }
+    }
+    Ok(())
+}
+
+type Kept = Mutex<Vec<(String, String, String)>>;
+
+/// One case, in database `ddl_merge_<worker>`: how the transaction ended, and what is wrong with
+/// the table. `alone`: what each of the others' transactions comes to by itself. `keep`: the case's
+/// database (one of its own) and the table's state there, for after a restart.
+fn check(srv: &Server, ctl: &mut PgClient, worker: usize, case: &Case, alone: &Mutex<BTreeMap<String, String>>, keep: Option<&Kept>) -> (Result<(), String>, Option<String>) {
+    let own = keep.map(|k| format!("ddl_merge_kept_{}_{worker}", k.lock().unwrap().len()));
+    let scratch = format!("ddl_merge_{worker}");
+    let db = own.as_deref().unwrap_or(&scratch);
+    srv.fresh(ctl, db);
+    let (mut a, mut b) = (srv.connect(db), srv.connect(db));
+    run(&mut a, "BEGIN; COMMENT ON TABLE first IS 'x'");
+    let pid = ask(&mut a, "SELECT pg_backend_pid()");
+    // (Neither waits for the other but where the case says so; if it did, it would for good.)
+    run(&mut b, "SET lock_timeout = '15s'; BEGIN");
+    let theirs = all(&mut b, &case.theirs);
+    assert!(!theirs.as_ref().is_err_and(|e| e.contains("ERR 55P03")), "{}: waits for this transaction", case.name);
+    let mut ours = Ok(());
+    let mut rest = &case.ours[..];
+    if case.wait && theirs.is_ok() {
+        a.send_query(&case.ours[0]).unwrap();
+        rest = &case.ours[1..];
+        let limit = Instant::now() + Duration::from_secs(20);
+        while !a.readable_within(Duration::from_millis(2)).unwrap() && ask(ctl, &format!("SELECT cardinality(pg_blocking_pids({pid}))")) == "0" {
+            assert!(Instant::now() < limit, "{}: neither done nor waiting", case.name);
+        }
+        run(&mut b, "COMMIT");
+        let r = line(&a.results().unwrap());
+        if r.contains("ERR ") {
+            run(&mut a, "ROLLBACK");
+            ours = Err(r);
+        }
+    } else if theirs.is_ok() {
+        run(&mut b, "COMMIT");
+    }
+    if ours.is_ok() {
+        let gid = format!("{db}_{}", case.prepared as u8);
+        let last = if case.prepared { format!("PREPARE TRANSACTION '{gid}'") } else { "COMMIT".into() };
+        ours = all(&mut a, rest).and_then(|()| match ask(&mut a, &last) {
+            r if r.contains("ERR ") => Err(r),
+            _ => Ok(()),
+        });
+        if case.prepared && ours.is_ok() {
+            let r = ask(&mut b, &format!("COMMIT PREPARED '{gid}'"));
+            assert!(r.is_empty(), "{}: prepared, then {r}", case.name);
+        }
+    }
+    let shown = |c: &mut PgClient| match case.others {
+        true => OBJECTS.iter().map(|q| ask(c, q)).collect::<Vec<_>>().join("\n  "),
+        false => state(c) + &use_it(c),
+    };
+    let here = shown(&mut b);
+    if let Some(keep) = keep {
+        keep.lock().unwrap().push((db.to_string(), case.name.clone(), state(&mut b)));
+    }
+    drop((a, b));
+    // The same, one after the other. (Without this one's, as often: kept.)
+    let key = theirs.as_ref().map_or(String::new(), |()| case.theirs.join("; "));
+    let known = if ours.is_err() { alone.lock().unwrap().get(&key).cloned() } else { None };
+    if let Some(serial) = known {
+        return (ours, differs(&here, &serial));
+    }
+    srv.fresh(ctl, &scratch);
+    let mut c = srv.connect(&scratch);
+    let _ = theirs.is_ok().then(|| run(&mut c, &case.theirs.join("; ")));
+    if ours.is_ok() {
+        run(&mut c, "BEGIN; COMMENT ON TABLE first IS 'x'");
+        if let Err(e) = all(&mut c, &case.ours).and_then(|()| match ask(&mut c, "COMMIT") {
+            r if r.contains("ERR ") => Err(r),
+            _ => Ok(()),
+        }) {
+            return (ours, Some(format!("committed, but not after the other: {e}\n    here: {}", here.lines().next().unwrap_or(""))));
+        }
+    }
+    let serial = shown(&mut c);
+    let bad = differs(&here, &serial);
+    if ours.is_err() {
+        alone.lock().unwrap().insert(key, serial);
+    }
+    (ours, bad)
+}
+
+fn differs(here: &str, serial: &str) -> Option<String> {
+    let (h, s): (Vec<&str>, Vec<&str>) = (here.lines().collect(), serial.lines().collect());
+    let i = (0..h.len().max(s.len())).find(|&i| h.get(i) != s.get(i))?;
+    Some(format!("one after the other: {}\n    here:                {}", s.get(i).unwrap_or(&""), h.get(i).unwrap_or(&"")))
+}
+
+struct OnPanic<'a>(&'a str);
+
+impl Drop for OnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!("in {}", self.0);
+        }
+    }
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (self.0 >> 33) as usize % n
+    }
+}
+
+fn open(dir: &std::path::Path) -> (std::sync::Arc<Engine>, Server) {
+    let engine = Engine::open(EngineOptions {
+        data_dir: dir.to_path_buf(),
+        sync: false,
+        idle_close: Duration::from_secs(60),
+        superuser: "postgres".into(),
+        max_prepared_transactions: 20,
+        password: Some("pw".into()),
+        settings: vec![("autovacuum".into(), "off".into())],
+        ..Default::default()
+    })
+    .unwrap();
+    let auth = pg_engine::server::AuthMethod::Trust;
+    let addr = pg_engine::server::spawn(engine.clone(), "127.0.0.1:0", pg_engine::server::ServerOptions { auth }).unwrap();
+    (engine, Server(addr.to_string()))
+}
+
+#[test]
+fn concurrent_changes_of_one_table_go_together_or_fail() {
+    const THREADS: usize = 8;
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, srv) = open(dir.path());
+    let mut ctl = srv.connect("postgres");
+    run(&mut ctl, "CREATE ROLE ddl_merge_role");
+    run(&mut ctl, "CREATE DATABASE ddl_merge");
+    let mut t = srv.connect("ddl_merge");
+    run(&mut t, SETUP);
+    drop(t);
+
+    let split = |s: &str, n: usize| -> Vec<String> { s.replace('$', &n.to_string()).split("; ").map(str::to_string).collect() };
+    let whole = std::env::var_os("DDL_MERGE_ALL").is_some();
+    let mut cases = Vec::new();
+    for (list, others) in [(CHANGES, false), (OTHERS, true)] {
+        for (i, theirs) in list.iter().enumerate() {
+            for (j, ours) in list.iter().enumerate() {
+                // (Every pair of changes of the table's columns, a part of the rest; waiting is
+                // another way to the same merge.)
+                let always = ALWAYS.iter().any(|(a, b)| theirs.starts_with(a) && ours.starts_with(b));
+                let columns = !others && i < 11 && j < 11;
+                for (wait, part) in [(false, if columns { 1 } else { 6 }), (true, 13)] {
+                    if whole && (!wait || (i + j) % 3 == 0) || (i + 2 * j) % part == 0 || always && !wait {
+                        let name = format!("{theirs} | {ours}{}", if wait { " | waits" } else { "" });
+                        if name != OPEN {
+                            let prepared = (i + j) % 4 == 1;
+                            let name = if prepared { name + " | prepared" } else { name };
+                            cases.push(Case { name, others, theirs: split(theirs, 1), ours: split(ours, 2), wait, prepared });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let seed = std::env::var("DDL_MERGE_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(1u64);
+    let mut rng = Rng(seed);
+    for k in 0..if whole { 300 } else { 60 } {
+        let mut some = |n: usize, at: usize| -> Vec<String> {
+            (0..=rng.below(n)).flat_map(|i| split(CHANGES[rng.below(CHANGES.len())], at + i)).collect()
+        };
+        let (theirs, ours) = (some(3, 1), some(3, 5));
+        let name = format!("random {seed}/{k}: {} | {}", theirs.join("; "), ours.join("; "));
+        cases.push(Case { name, others: false, theirs, ours, wait: k % 2 == 1, prepared: k % 3 == 1 });
+    }
+
+    let (next, wrong, ends) = (AtomicUsize::new(0), Mutex::new(Vec::new()), Mutex::new(BTreeMap::<String, usize>::new()));
+    let (alone, kept) = (Mutex::new(BTreeMap::new()), Kept::default());
+    let show = std::env::var_os("DDL_MERGE_SHOW").is_some();
+    std::thread::scope(|s| {
+        for k in 0..THREADS {
+            let (srv, cases, next, wrong, ends, alone, kept) = (&srv, &cases, &next, &wrong, &ends, &alone, &kept);
+            s.spawn(move || {
+                let mut ctl = srv.connect("postgres");
+                while let Some(case) = cases.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let _at = OnPanic(&case.name);
+                    let (end, bad) = check(srv, &mut ctl, k, case, alone, case.name.starts_with("random").then_some(kept));
+                    let end = end.err().map_or("committed".to_string(), |e| e.chars().take(9).collect());
+                    if show {
+                        println!("{end} {}{}", case.name, if bad.is_some() { " WRONG" } else { "" });
+                    }
+                    *ends.lock().unwrap().entry(end).or_default() += 1;
+                    if let Some(bad) = bad {
+                        wrong.lock().unwrap().push(format!("{}\n    {bad}", case.name));
+                    }
+                }
+            });
+        }
+    });
+    println!("{:?}", ends.lock().unwrap());
+    let mut wrong = wrong.into_inner().unwrap();
+    wrong.sort();
+    assert!(wrong.is_empty(), "{} of {} went wrong:\n{}", wrong.len(), cases.len(), wrong.join("\n"));
+    drop(ctl);
+    engine.shutdown();
+    drop(engine);
+    let (engine, srv) = open(dir.path());
+    for (db, name, was) in kept.into_inner().unwrap() {
+        assert_eq!(state(&mut srv.connect(&db)), was, "after a restart: {name}");
+    }
+    engine.shutdown();
+}
+
+/// What another session committed since a transaction's first DDL, and what the transaction then
+/// writes or changes: refused, or right (the count is 0). None is in the changed table's own record.
+#[test]
+fn a_transaction_that_ran_ddl_misses_no_committed_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(EngineOptions { data_dir: dir.path().into(), sync: false, ..Default::default() }).unwrap();
+    let (mut a, mut b) = (engine.connect(1, "postgres", "postgres", "t").unwrap(), engine.connect(2, "postgres", "postgres", "t").unwrap());
+    let cases = [
+        ("ALTER TABLE ch ADD c int; UPDATE ch SET c = 5", "UPDATE t SET id = 11 WHERE id = 1", "SELECT count(*) FROM ch WHERE c IS DISTINCT FROM 5"),
+        ("CREATE UNIQUE INDEX ci ON ch (tid)", "UPDATE t SET id = 11 WHERE id = 1", "SET enable_seqscan = off; SELECT 1 - count(*) FROM ch WHERE tid = 11; RESET enable_seqscan"),
+        ("CREATE TABLE p5 PARTITION OF p FOR VALUES IN (5)", "INSERT INTO p VALUES (5)", "SELECT count(*) FROM pd WHERE a = 5"),
+        ("ALTER TABLE n ADD FOREIGN KEY (tid) REFERENCES t", "DELETE FROM t WHERE id = 3", "SELECT count(*) FROM n WHERE tid NOT IN (SELECT id FROM t)"),
+        ("ALTER TABLE n ADD FOREIGN KEY (tid) REFERENCES u", "TRUNCATE u", "SELECT count(*) FROM n WHERE tid NOT IN (SELECT id FROM u)"),
+        ("CREATE TRIGGER g BEFORE INSERT ON n FOR EACH ROW EXECUTE FUNCTION tf()", "INSERT INTO n VALUES (3, 'x')", "SELECT count(*) FROM n WHERE b = 'x'"),
+        ("ALTER TABLE u DROP CONSTRAINT u_pkey", "ALTER TABLE n ADD FOREIGN KEY (tid) REFERENCES u", "SELECT count(*) FROM pg_constraint WHERE contype = 'f' AND confrelid = 'u'::regclass"),
+        ("ALTER TABLE t ALTER id TYPE bigint", "ALTER TABLE ch DROP CONSTRAINT ch_tid_fkey", "SELECT count(*) FROM pg_constraint WHERE contype = 'f' AND conrelid = 'ch'::regclass"),
+        ("CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'", "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 2'", "SELECT count(*) - 1 FROM pg_proc WHERE proname = 'f'"),
+        ("CREATE TYPE ty AS ENUM ('a')", "CREATE TYPE ty AS (i int)", "SELECT count(*) - 1 FROM pg_type WHERE typname = 'ty'"),
+    ];
+    let mut wrong = Vec::new();
+    let mut done = 0;
+    for (theirs, mine, count) in cases {
+        let all = |s: &mut pg_engine::session::Session, sql: &str| {
+            sql.split("; ").try_fold(String::new(), |_, q| s.query(q).map(|r| format!("{:?}", r.last().map(|r| &r.rows))))
+        };
+        for q in [
+            "DROP SCHEMA IF EXISTS s CASCADE; CREATE SCHEMA s; SET search_path = s",
+            "CREATE TABLE first (i int); CREATE TABLE t (id int PRIMARY KEY); INSERT INTO t VALUES (1), (2), (3)",
+            "CREATE TABLE ch (id int PRIMARY KEY, tid int REFERENCES t ON UPDATE CASCADE); INSERT INTO ch VALUES (1, 1), (2, 2)",
+            "CREATE TABLE u (id int PRIMARY KEY); INSERT INTO u VALUES (3); CREATE TABLE n (tid int, b text); INSERT INTO n VALUES (3, 'y')",
+            "CREATE TABLE p (a int) PARTITION BY LIST (a); CREATE TABLE pd PARTITION OF p DEFAULT",
+        ] {
+            all(&mut a, q).unwrap_or_else(|e| panic!("{q}: {e:?}"));
+        }
+        a.query("CREATE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN new.b = ''t''; RETURN new; END'").unwrap();
+        all(&mut b, "SET search_path = s; BEGIN; COMMENT ON TABLE first IS 'x'").unwrap();
+        all(&mut a, theirs).unwrap_or_else(|e| panic!("{theirs}: {e:?}"));
+        let r = all(&mut b, mine).and_then(|_| all(&mut b, "COMMIT"));
+        let _ = b.query("ROLLBACK");
+        match r {
+            Err(e) if ["40001", "42P01", "42704", "42830", "42710", "42723", "23503", "0A000"].contains(&e.code) => {}
+            Err(e) => wrong.push(format!("{theirs} / {mine}: {e:?}")),
+            // (The last SELECT's row, a RESET after it aside.)
+            Ok(_) => {
+                done += 1;
+                let of: String = count.split("; ").filter_map(|q| a.query(q).unwrap().last().map(|r| format!("{:?}", r.rows))).filter(|r| r != "[]").collect();
+                if of != "[[Int8(0)]]" {
+                    wrong.push(format!("{theirs} / {mine}: {of}"));
+                }
+            }
+        }
+    }
+    eprintln!("{done} of {} went through", cases.len());
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    drop((a, b));
+    engine.shutdown();
+}
+
+/// Two changes of the cluster-wide catalogs that can't both be: a name twice, or a reference to a role
+/// that the other drops. Whatever the one that commits last did in between (its catalog then has the
+/// other's change already, and its commit finds nothing new: it checked nothing), at most one stays.
+#[test]
+fn two_changes_of_the_clusters_catalogs_that_dont_go_together_leave_one() {
+    const APART: &[(&str, &str)] = &[
+        ("CREATE ROLE x", "CREATE ROLE x SUPERUSER"),
+        ("ALTER ROLE y RENAME TO x", "ALTER ROLE z RENAME TO x"),
+        ("CREATE ROLE x", "ALTER ROLE z RENAME TO x"),
+        ("ALTER TABLESPACE s1 RENAME TO sx", "ALTER TABLESPACE s2 RENAME TO sx"),
+        ("ALTER DATABASE one OWNER TO y", "DROP ROLE y"),
+        ("REASSIGN OWNED BY z TO y", "DROP ROLE y"),
+        ("ALTER TABLESPACE s1 OWNER TO y", "DROP ROLE y"),
+        ("GRANT y TO z", "DROP ROLE y"),
+        ("GRANT z TO y", "DROP ROLE y"),
+        ("ALTER ROLE y SET work_mem = '1MB'", "DROP ROLE y"),
+        ("GRANT CREATE ON DATABASE one TO y", "DROP ROLE y"),
+        // (Recorded twice, a REVOKE left one.)
+        ("GRANT y TO z", "GRANT y TO z"),
+        ("GRANT SET ON PARAMETER log_statement TO y", "GRANT SET ON PARAMETER log_statement TO z"),
+    ];
+    const BROKEN: &str = "SELECT (SELECT count(*) - count(DISTINCT rolname) FROM pg_authid) + (SELECT count(*) - count(DISTINCT spcname) FROM pg_tablespace)
+        + (SELECT count(*) - count(DISTINCT (roleid, member, grantor)) FROM pg_auth_members) + (SELECT count(*) - count(DISTINCT parname) FROM pg_parameter_acl)
+        + (SELECT count(*) FROM (SELECT datdba FROM pg_database UNION ALL SELECT spcowner FROM pg_tablespace UNION ALL SELECT roleid FROM pg_auth_members
+           UNION ALL SELECT member FROM pg_auth_members UNION ALL SELECT setrole FROM pg_db_role_setting WHERE setrole <> 0
+           UNION ALL SELECT grantee FROM pg_database, aclexplode(datacl) WHERE grantee <> 0) r(r) WHERE r NOT IN (SELECT oid FROM pg_authid))";
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, srv) = open(dir.path());
+    let mut ctl = srv.connect("postgres");
+    for sql in ["SET allow_in_place_tablespaces = on", "CREATE TABLESPACE s1 LOCATION ''", "CREATE TABLESPACE s2 LOCATION ''", "CREATE DATABASE one", "CREATE DATABASE two"] {
+        run(&mut ctl, sql);
+    }
+    let mut failed = Vec::new();
+    for (mine, theirs) in APART.iter().flat_map(|&(a, b)| [(a, b), (b, a)]) {
+        for (between, last, from) in ["", "SELECT 1", "CREATE TABLE zz(a int)"].iter().flat_map(|b| {
+            ["COMMIT", "PREPARE TRANSACTION 'apart'; COMMIT PREPARED 'apart'"].iter().flat_map(move |l| ["one", "two"].map(|f| (*b, *l, f)))
+        }) {
+            let case = format!("{mine} // {theirs} ({from}) // {between} // {last}");
+            run(&mut ctl, "CREATE ROLE y; CREATE ROLE z; ALTER DATABASE two OWNER TO z");
+            let (mut a, mut b) = (srv.connect("one"), srv.connect(from));
+            run(&mut a, "BEGIN");
+            run(&mut a, mine);
+            let theirs = ask(&mut b, theirs);
+            let mut said = String::new();
+            for sql in std::iter::once(between).chain(last.split("; ")).filter(|s| !s.is_empty()) {
+                let r = ask(&mut a, sql);
+                // (PREPARE TRANSACTION refuses it, or it is committed.)
+                if sql.starts_with("COMMIT PREPARED") && r.contains("ERR") && !r.contains("does not exist") {
+                    failed.push(format!("{case}: prepared, then {r}"));
+                }
+                said += &format!("{r} ; ");
+            }
+            let broken = ask(&mut ctl, BROKEN);
+            if broken != "0" {
+                failed.push(format!("{case}: {broken} broken; theirs {theirs}, mine {said}"));
+            }
+            for sql in ["ROLLBACK", "ROLLBACK PREPARED 'apart'", "DROP TABLE IF EXISTS zz"] {
+                let _ = ask(&mut a, sql);
+            }
+            drop((a, b));
+            for sql in ["ALTER DATABASE one OWNER TO postgres", "ALTER DATABASE two OWNER TO postgres", "ALTER TABLESPACE sx RENAME TO s1", "ALTER TABLESPACE sx RENAME TO s2",
+                "ALTER TABLESPACE s1 OWNER TO postgres", "REVOKE ALL ON DATABASE one FROM y", "REVOKE ALL ON PARAMETER log_statement FROM y", "REVOKE ALL ON PARAMETER log_statement FROM z", "DROP ROLE IF EXISTS x", "DROP ROLE IF EXISTS x", "DROP ROLE IF EXISTS y", "DROP ROLE IF EXISTS z"] {
+                let _ = ask(&mut ctl, sql);
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{} left broken:\n{}", failed.len(), failed.join("\n"));
+    drop(ctl);
+    engine.shutdown();
+}
+
+/// A prepared transaction that refers to a role, dropped before the server starts again: neither its
+/// catalog nor the cluster's has the role any more, and COMMIT PREPARED is refused all the same.
+#[test]
+fn a_prepared_reference_to_a_role_dropped_before_a_restart_is_refused() {
+    const REFS: &[&str] = &[
+        "ALTER DATABASE one OWNER TO y",
+        "ALTER TABLESPACE s1 OWNER TO y",
+        "GRANT y TO z",
+        "GRANT z TO y",
+        "ALTER ROLE y SET work_mem = '1MB'",
+        "GRANT CREATE ON DATABASE one TO y",
+        "GRANT SET ON PARAMETER log_statement TO y",
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, srv) = open(dir.path());
+    let mut c = srv.connect("postgres");
+    for sql in ["SET allow_in_place_tablespaces = on", "CREATE TABLESPACE s1 LOCATION ''", "CREATE DATABASE one", "CREATE ROLE y", "CREATE ROLE z"] {
+        run(&mut c, sql);
+    }
+    for (i, sql) in REFS.iter().enumerate() {
+        run(&mut c, "BEGIN");
+        run(&mut c, sql);
+        run(&mut c, &format!("PREPARE TRANSACTION 'p{i}'"));
+    }
+    run(&mut c, "DROP ROLE y");
+    drop(c);
+    engine.shutdown();
+    drop((engine, srv));
+    let (engine, srv) = open(dir.path());
+    let mut c = srv.connect("postgres");
+    for (i, sql) in REFS.iter().enumerate() {
+        let r = ask(&mut c, &format!("COMMIT PREPARED 'p{i}'"));
+        assert!(r.contains("could not serialize"), "{sql}: {r}");
+        run(&mut c, &format!("ROLLBACK PREPARED 'p{i}'"));
+    }
+    run(&mut c, "CREATE ROLE y; GRANT y TO z; DROP ROLE y");
+    drop(c);
+    engine.shutdown();
+}

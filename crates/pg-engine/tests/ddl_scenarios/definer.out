@@ -1,0 +1,243 @@
+== a column's type changes | reads
+s8@rvp: PREPARE p AS SELECT rd(who()), who(); EXECUTE p
+  s8 <- 2integer rvo rvp| rvp
+s1: BEGIN; ALTER TABLE t ALTER a TYPE bigint
+  s1 <- ok
+s2@rvp: SELECT rd(who()), who()
+  s2 waits
+s3@rvp: SELECT st(whos()), whos()
+  s3 waits
+s4@rvp: SELECT x, who() FROM se() x
+  s4 waits
+s5@rvp: SELECT tw(who()), who()
+  s5 waits
+s6@rvp: SELECT nx(who())
+  s6 waits
+s7@rvp: SELECT string_agg(st(g::text), ',') FROM generate_series(1, 2) g
+  s7 waits
+s8@rvp: EXECUTE p
+  s8 waits
+s9@rvp: SELECT count(*) FROM t
+  s9 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2bigint rvo rvp| rvp
+  s3 <- bigint rvo rvp| rvp
+  s4 <- x rvo| rvp ; y rvo| rvp
+  s5 <- 2 rvo rvp| rvp
+  s6 <- 2bigint rvo rvp rvp rvp
+  s7 <- bigint rvo1,bigint rvo2
+  s8 <- 2bigint rvo rvp| rvp
+  s9 <- ERR 42501 permission denied for table t
+F1= (1,11,x) (2,12,y)
+== a column's type changes | writes
+s1: BEGIN; ALTER TABLE t ALTER a TYPE bigint
+  s1 <- ok
+s2@rvp: SELECT wr(3, who()), who()
+  s2 waits
+s3@rvp: SELECT wr(4, who()), who()
+  s3 waits
+s4@rvp: CALL pr('p')
+  s4 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <-  rvp by rvo rvo| rvp
+  s3 <-  rvp by rvo rvo| rvp
+  s4 <- p by rvo rvo
+F2= (1,11,"p by rvo") (2,12,y) (3,3," rvp by rvo") (4,4," rvp by rvo")
+== a constraint and a column are added | reads
+s8@rvp: PREPARE p AS SELECT rd(who()), who(); EXECUTE p
+  s8 <- 2integer rvo rvp| rvp
+s1: BEGIN; ALTER TABLE t ADD c int DEFAULT 7, ADD CONSTRAINT ck CHECK (id < 4)
+  s1 <- ok
+s2@rvp: SELECT rd(who()), who()
+  s2 waits
+s3@rvp: SELECT st(whos()), whos()
+  s3 waits
+s4@rvp: SELECT x, who() FROM se() x
+  s4 waits
+s5@rvp: SELECT tw(who()), who()
+  s5 waits
+s6@rvp: SELECT nx(who())
+  s6 waits
+s7@rvp: SELECT string_agg(st(g::text), ',') FROM generate_series(1, 2) g
+  s7 waits
+s8@rvp: EXECUTE p
+  s8 waits
+s9@rvp: SELECT count(*) FROM t
+  s9 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2integer rvo rvp| rvp
+  s3 <- integer rvo rvp| rvp
+  s4 <- x rvo| rvp ; y rvo| rvp
+  s5 <- 2 rvo rvp| rvp
+  s6 <- 2integer rvo rvp rvp rvp
+  s7 <- integer rvo1,integer rvo2
+  s8 <- 2integer rvo rvp| rvp
+  s9 <- ERR 42501 permission denied for table t
+F3= (1,11,x,7) (2,12,y,7)
+== a constraint and a column are added | writes
+s1: BEGIN; ALTER TABLE t ADD c int DEFAULT 7, ADD CONSTRAINT ck CHECK (id < 4)
+  s1 <- ok
+s2@rvp: SELECT wr(3, who()), who()
+  s2 waits
+s3@rvp: SELECT wr(4, who()), who()
+  s3 waits
+s4@rvp: CALL pr('p')
+  s4 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <-  rvp by rvo rvo| rvp
+  s3 <- ERR 23514 new row for relation "t" violates check constraint "ck"
+  s4 <- p by rvo rvo
+F4= (1,11,"p by rvo",7) (2,12,y,7) (3,3," rvp by rvo",7)
+== the owner loses the table to the caller | reads
+s8@rvp: PREPARE p AS SELECT rd(who()), who(); EXECUTE p
+  s8 <- 2integer rvo rvp| rvp
+s1: BEGIN; ALTER TABLE t OWNER TO rvp
+  s1 <- ok
+s2@rvp: SELECT rd(who()), who()
+  s2 waits
+s3@rvp: SELECT st(whos()), whos()
+  s3 waits
+s4@rvp: SELECT x, who() FROM se() x
+  s4 waits
+s5@rvp: SELECT tw(who()), who()
+  s5 waits
+s6@rvp: SELECT nx(who())
+  s6 waits
+s7@rvp: SELECT string_agg(st(g::text), ',') FROM generate_series(1, 2) g
+  s7 waits
+s8@rvp: EXECUTE p
+  s8 waits
+s9@rvp: SELECT count(*) FROM t
+  s9 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42501 permission denied for table t
+  s3 <- ERR 42501 permission denied for table t
+  s4 <- ERR 42501 permission denied for table t
+  s5 <- ERR 42501 permission denied for table t
+  s6 <- ERR 42501 permission denied for table t
+  s7 <- ERR 42501 permission denied for table t
+  s8 <- ERR 42501 permission denied for table t
+  s9 <- 2
+F1
+== the owner loses the table to the caller | writes
+s1: BEGIN; ALTER TABLE t OWNER TO rvp
+  s1 <- ok
+s2@rvp: SELECT wr(3, who()), who()
+  s2 waits
+s3@rvp: SELECT wr(4, who()), who()
+  s3 waits
+s4@rvp: CALL pr('p')
+  s4 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42501 permission denied for table t
+  s3 <- ERR 42501 permission denied for table t
+  s4 <- ERR 42501 permission denied for table t
+F1
+== a policy for the owner | reads
+s8@rvp: PREPARE p AS SELECT rd(who()), who(); EXECUTE p
+  s8 <- 2integer rvo rvp| rvp
+s1: BEGIN; ALTER TABLE t ENABLE ROW LEVEL SECURITY; ALTER TABLE t FORCE ROW LEVEL SECURITY; CREATE POLICY po ON t USING (whos() = ' rvo' AND id <> 2)
+  s1 <- ok
+s2@rvp: SELECT rd(who()), who()
+  s2 waits
+s3@rvp: SELECT st(whos()), whos()
+  s3 waits
+s4@rvp: SELECT x, who() FROM se() x
+  s4 waits
+s5@rvp: SELECT tw(who()), who()
+  s5 waits
+s6@rvp: SELECT nx(who())
+  s6 waits
+s7@rvp: SELECT string_agg(st(g::text), ',') FROM generate_series(1, 2) g
+  s7 waits
+s8@rvp: EXECUTE p
+  s8 waits
+s9@rvp: SELECT count(*) FROM t
+  s9 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 1integer rvo rvp| rvp
+  s3 <- integer rvo rvp| rvp
+  s4 <- x rvo| rvp
+  s5 <- 1 rvo rvp| rvp
+  s6 <- 1integer rvo rvp rvp rvp
+  s7 <- integer rvo1,integer rvo2
+  s8 <- 1integer rvo rvp| rvp
+  s9 <- ERR 42501 permission denied for table t
+F1
+== a policy for the owner | writes
+s1: BEGIN; ALTER TABLE t ENABLE ROW LEVEL SECURITY; ALTER TABLE t FORCE ROW LEVEL SECURITY; CREATE POLICY po ON t USING (whos() = ' rvo' AND id <> 2)
+  s1 <- ok
+s2@rvp: SELECT wr(3, who()), who()
+  s2 waits
+s3@rvp: SELECT wr(4, who()), who()
+  s3 waits
+s4@rvp: CALL pr('p')
+  s4 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <-  rvp by rvo rvo| rvp
+  s3 <-  rvp by rvo rvo| rvp
+  s4 <- p by rvo rvo
+F2
+== schemas of their own | reads
+s0: CREATE SCHEMA rvo AUTHORIZATION rvo; CREATE SCHEMA rvp AUTHORIZATION rvp; CREATE TABLE rvo.t(id int, a int, b text); CREATE TABLE rvp.t(id int, a int, b text); INSERT INTO rvo.t VALUES (1, 1, 'of rvo'); INSERT INTO rvp.t VALUES (1, 1, 'of rvp'), (2, 2, 'of rvp'), (3, 3, 'of rvp'); ALTER TABLE rvo.t OWNER TO rvo; ALTER TABLE rvp.t OWNER TO rvp
+  s0 <- ok
+s8@rvp: PREPARE p AS SELECT rd(who()), who(); EXECUTE p
+  s8 <- 1integer rvo rvp| rvp
+s1: BEGIN; ALTER TABLE rvo.t ALTER a TYPE bigint; ALTER TABLE rvp.t ALTER a TYPE numeric
+  s1 <- ok
+s2@rvp: SELECT rd(who()), who()
+  s2 waits
+s3@rvp: SELECT st(whos()), whos()
+  s3 waits
+s4@rvp: SELECT x, who() FROM se() x
+  s4 waits
+s5@rvp: SELECT tw(who()), who()
+  s5 waits
+s6@rvp: SELECT nx(who())
+  s6 waits
+s7@rvp: SELECT string_agg(st(g::text), ',') FROM generate_series(1, 2) g
+  s7 waits
+s8@rvp: EXECUTE p
+  s8 waits
+s9@rvp: SELECT count(*) FROM t
+  s9 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 1bigint rvo rvp| rvp
+  s3 <- bigint rvo rvp| rvp
+  s4 <- of rvo rvo| rvp
+  s5 <- 1 rvo rvp| rvp
+  s6 <- 1bigint rvo rvp rvp rvp
+  s7 <- bigint rvo1,bigint rvo2
+  s8 <- 1bigint rvo rvp| rvp
+  s9 <- 3
+F1
+F5= (1,1,"of rvo")
+F6= (1,1,"of rvp") (2,2,"of rvp") (3,3,"of rvp")
+== schemas of their own | writes
+s0: CREATE SCHEMA rvo AUTHORIZATION rvo; CREATE SCHEMA rvp AUTHORIZATION rvp; CREATE TABLE rvo.t(id int, a int, b text); CREATE TABLE rvp.t(id int, a int, b text); INSERT INTO rvo.t VALUES (1, 1, 'of rvo'); INSERT INTO rvp.t VALUES (1, 1, 'of rvp'), (2, 2, 'of rvp'), (3, 3, 'of rvp'); ALTER TABLE rvo.t OWNER TO rvo; ALTER TABLE rvp.t OWNER TO rvp
+  s0 <- ok
+s1: BEGIN; ALTER TABLE rvo.t ALTER a TYPE bigint; ALTER TABLE rvp.t ALTER a TYPE numeric
+  s1 <- ok
+s2@rvp: SELECT wr(3, who()), who()
+  s2 waits
+s3@rvp: SELECT wr(4, who()), who()
+  s3 waits
+s4@rvp: CALL pr('p')
+  s4 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <-  rvp rvo| rvp
+  s3 <-  rvp rvo| rvp
+  s4 <- p rvo
+F1
+F7= (1,1,p) (3,3," rvp") (4,4," rvp")
+F6

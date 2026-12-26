@@ -1,0 +1,99 @@
+> CREATE TABLE a361o_t (id int PRIMARY KEY, v int, e int2) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a361o_t SELECT g, CASE WHEN g % 10 < 9 THEN 3 ELSE g END, g % 7 FROM generate_series(1, 20000) g
+-- INSERT 0 20000
+
+> ANALYZE a361o_t
+-- ANALYZE
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> EXPLAIN SELECT * FROM a361o_t a JOIN a361o_t b ON a.id = b.e OR a.id = 5 WHERE b.id < 3
+QUERY PLAN:text
+Nested Loop  (cost=13.88..49.98 rows=4 width=20)
+  ->  Index Scan using a361o_t_pkey on a361o_t b  (cost=0.29..8.32 rows=2 width=10)
+        Index Cond: (id < 3)
+  ->  Bitmap Heap Scan on a361o_t a  (cost=13.59..20.81 rows=2 width=10)
+        Recheck Cond: ((id = b.e) OR (id = 5))
+        ->  BitmapOr  (cost=13.59..13.59 rows=2 width=0)
+              ->  Bitmap Index Scan on a361o_t_pkey  (cost=0.00..4.29 rows=1 width=0)
+                    Index Cond: (id = b.e)
+              ->  Bitmap Index Scan on a361o_t_pkey  (cost=0.00..4.29 rows=1 width=0)
+                    Index Cond: (id = 5)
+-- EXPLAIN
+
+> EXPLAIN SELECT * FROM a361o_t a JOIN a361o_t b ON a.id IN (5, 7) OR a.id = b.e WHERE b.id < 3
+QUERY PLAN:text
+Nested Loop  (cost=18.17..65.26 rows=6 width=20)
+  ->  Index Scan using a361o_t_pkey on a361o_t b  (cost=0.29..8.32 rows=2 width=10)
+        Index Cond: (id < 3)
+  ->  Bitmap Heap Scan on a361o_t a  (cost=17.89..28.44 rows=3 width=10)
+        Recheck Cond: ((id = ANY ('{5,7}'::integer[])) OR (id = b.e))
+        ->  BitmapOr  (cost=17.89..17.89 rows=3 width=0)
+              ->  Bitmap Index Scan on a361o_t_pkey  (cost=0.00..8.59 rows=2 width=0)
+                    Index Cond: (id = ANY ('{5,7}'::integer[]))
+              ->  Bitmap Index Scan on a361o_t_pkey  (cost=0.00..4.29 rows=1 width=0)
+                    Index Cond: (id = b.e)
+-- EXPLAIN
+
+> EXPLAIN SELECT * FROM a361o_t a JOIN a361o_t b ON a.id IN (b.e, 5, 7) WHERE b.id < 3
+QUERY PLAN:text
+Nested Loop  (cost=18.17..65.26 rows=6 width=20)
+  ->  Index Scan using a361o_t_pkey on a361o_t b  (cost=0.29..8.32 rows=2 width=10)
+        Index Cond: (id < 3)
+  ->  Bitmap Heap Scan on a361o_t a  (cost=17.89..28.44 rows=3 width=10)
+        Recheck Cond: ((id = ANY ('{5,7}'::integer[])) OR (id = b.e))
+        ->  BitmapOr  (cost=17.89..17.89 rows=3 width=0)
+              ->  Bitmap Index Scan on a361o_t_pkey  (cost=0.00..8.59 rows=2 width=0)
+                    Index Cond: (id = ANY ('{5,7}'::integer[]))
+              ->  Bitmap Index Scan on a361o_t_pkey  (cost=0.00..4.29 rows=1 width=0)
+                    Index Cond: (id = b.e)
+-- EXPLAIN
+
+> EXPLAIN SELECT * FROM a361o_t a JOIN a361o_t b ON a.id = b.e OR a.id = b.v WHERE b.id < 3
+QUERY PLAN:text
+Nested Loop  (cost=8.88..39.98 rows=4 width=20)
+  ->  Index Scan using a361o_t_pkey on a361o_t b  (cost=0.29..8.32 rows=2 width=10)
+        Index Cond: (id < 3)
+  ->  Bitmap Heap Scan on a361o_t a  (cost=8.59..15.81 rows=2 width=10)
+        Recheck Cond: ((id = b.e) OR (id = b.v))
+        ->  BitmapOr  (cost=8.59..8.59 rows=2 width=0)
+              ->  Bitmap Index Scan on a361o_t_pkey  (cost=0.00..4.29 rows=1 width=0)
+                    Index Cond: (id = b.e)
+              ->  Bitmap Index Scan on a361o_t_pkey  (cost=0.00..4.29 rows=1 width=0)
+                    Index Cond: (id = b.v)
+-- EXPLAIN
+
+> EXPLAIN SELECT * FROM a361o_t a JOIN a361o_t b ON a.id = b.e OR a.id = 5 WHERE b.id < 3 AND a.v = 3
+QUERY PLAN:text
+Nested Loop  (cost=13.38..48.99 rows=4 width=20)
+  ->  Index Scan using a361o_t_pkey on a361o_t b  (cost=0.29..8.32 rows=2 width=10)
+        Index Cond: (id < 3)
+  ->  Bitmap Heap Scan on a361o_t a  (cost=13.09..20.31 rows=2 width=10)
+        Recheck Cond: ((id = b.e) OR (id = 5))
+        Filter: (v = 3)
+        ->  BitmapOr  (cost=13.09..13.09 rows=2 width=0)
+              ->  Bitmap Index Scan on a361o_t_pkey  (cost=0.00..4.29 rows=1 width=0)
+                    Index Cond: (id = b.e)
+              ->  Bitmap Index Scan on a361o_t_pkey  (cost=0.00..4.29 rows=1 width=0)
+                    Index Cond: (id = 5)
+-- EXPLAIN
+
+> EXPLAIN SELECT * FROM a361o_t WHERE id IN (5, 7) OR id = 9000
+QUERY PLAN:text
+Bitmap Heap Scan on a361o_t  (cost=12.89..23.44 rows=3 width=10)
+  Recheck Cond: ((id = ANY ('{5,7}'::integer[])) OR (id = 9000))
+  ->  BitmapOr  (cost=12.89..12.89 rows=3 width=0)
+        ->  Bitmap Index Scan on a361o_t_pkey  (cost=0.00..8.59 rows=2 width=0)
+              Index Cond: (id = ANY ('{5,7}'::integer[]))
+        ->  Bitmap Index Scan on a361o_t_pkey  (cost=0.00..4.29 rows=1 width=0)
+              Index Cond: (id = 9000)
+-- EXPLAIN
+
+> SELECT count(*) FROM a361o_t a JOIN a361o_t b ON a.id IN (b.e, 5, 7) WHERE b.id < 3
+count:int8
+6
+-- SELECT 1
+

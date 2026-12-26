@@ -1,0 +1,67 @@
+> create function say46(v int) returns int language plpgsql volatile as $$ begin raise notice 'buckets %', v; return v; end $$
+-- CREATE FUNCTION
+
+> select i, ntile(4 - i) over (order by i), ntile(nullif(i, 1)) over (order by i) from generate_series(1, 8) i
+i:int4 | ntile:int4 | ntile:int4
+1 | 1 | NULL
+2 | 1 | 1
+3 | 1 | 1
+4 | 2 | 1
+5 | 2 | 1
+6 | 2 | 2
+7 | 3 | 2
+8 | 3 | 2
+-- SELECT 8
+
+> select i, g, ntile(say46(g + 1)) over (partition by g order by i) from (select i, i % 3 g from generate_series(1, 9) i) q
+NOTICE 00000: buckets 1
+CONTEXT: PL/pgSQL function say46(integer) line 1 at RAISE
+NOTICE 00000: buckets 2
+CONTEXT: PL/pgSQL function say46(integer) line 1 at RAISE
+NOTICE 00000: buckets 3
+CONTEXT: PL/pgSQL function say46(integer) line 1 at RAISE
+i:int4 | g:int4 | ntile:int4
+3 | 0 | 1
+6 | 0 | 1
+9 | 0 | 1
+1 | 1 | 1
+4 | 1 | 1
+7 | 1 | 2
+2 | 2 | 1
+5 | 2 | 2
+8 | 2 | 3
+-- SELECT 9
+
+> select i, ntile(say46(i - 1)) over (order by i) from generate_series(1, 4) i
+NOTICE 00000: buckets 0
+CONTEXT: PL/pgSQL function say46(integer) line 1 at RAISE
+ERROR 22014: argument of ntile must be greater than zero
+
+> select i, ntile(null::int) over (order by i) from generate_series(1, 2) i
+i:int4 | ntile:int4
+1 | NULL
+2 | NULL
+-- SELECT 2
+
+> set work_mem = '64kB'
+-- SET
+
+> select count(*), sum(n), max(n), count(distinct n) from (select ntile(5001 - k) over (order by k) n from generate_series(1, 5000) k) q
+count:int8 | sum:int8 | max:int4 | count:int8
+5000 | 12502500 | 5000 | 5000
+-- SELECT 1
+
+> select n, count(*) from (select ntile(nullif(k, 1) + 1) over (order by k) n from generate_series(1, 5000) k) q group by n order by n nulls first
+n:int4 | count:int8
+NULL | 1
+1 | 1667
+2 | 1667
+3 | 1665
+-- SELECT 4
+
+> reset work_mem
+-- RESET
+
+> drop function say46
+-- DROP FUNCTION
+

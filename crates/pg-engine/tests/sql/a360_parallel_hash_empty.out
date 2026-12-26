@@ -1,0 +1,139 @@
+> CREATE FUNCTION a360_ph_plan(q text) RETURNS SETOF text LANGUAGE plpgsql AS $$
+> DECLARE l text;
+> BEGIN
+>   FOR l IN EXECUTE 'EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) ' || q LOOP
+>     IF l ~ 'Parallel Seq Scan' THEN
+>       l := regexp_replace(l, 'rows=[0-9.]+ loops=[0-9]+', 'rows=R loops=L');
+>     ELSIF l ~ 'Rows Removed by Filter' THEN
+>       l := regexp_replace(l, '[0-9]+$', 'N');
+>     END IF;
+>     RETURN NEXT l;
+>   END LOOP;
+> END $$
+-- CREATE FUNCTION
+
+> CREATE TABLE a360_ph_x (id int, c float8) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a360_ph_x SELECT i, i FROM generate_series(1, 200000) i
+-- INSERT 0 200000
+
+> CREATE TABLE a360_ph_y (id int, v int) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a360_ph_y SELECT i, i % 7 FROM generate_series(1, 300000) i
+-- INSERT 0 300000
+
+> VACUUM ANALYZE a360_ph_x
+-- VACUUM
+
+> VACUUM ANALYZE a360_ph_y
+-- VACUUM
+
+> SET max_parallel_workers_per_gather = 2
+-- SET
+
+> SET parallel_setup_cost = 0
+-- SET
+
+> SET parallel_tuple_cost = 0
+-- SET
+
+> SET min_parallel_table_scan_size = 0
+-- SET
+
+> SELECT l AS plan FROM a360_ph_plan('SELECT count(*) FROM a360_ph_y y JOIN a360_ph_x x ON x.id = y.id WHERE x.c > 1000000') WITH ORDINALITY AS p(l, n) ORDER BY n
+plan:text
+Finalize Aggregate (actual rows=1.00 loops=1)
+  ->  Gather (actual rows=3.00 loops=1)
+        Workers Planned: 2
+        Workers Launched: 2
+        ->  Partial Aggregate (actual rows=1.00 loops=3)
+              ->  Parallel Hash Join (actual rows=0.00 loops=3)
+                    Hash Cond: (y.id = x.id)
+                    ->  Parallel Seq Scan on a360_ph_y y (never executed)
+                    ->  Parallel Hash (actual rows=0.00 loops=3)
+                          Buckets: 1024  Batches: 1  Memory Usage: 0kB
+                          ->  Parallel Seq Scan on a360_ph_x x (actual rows=R loops=L)
+                                Filter: (c > '1000000'::double precision)
+                                Rows Removed by Filter: N
+-- SELECT 13
+
+> SELECT count(*) FROM a360_ph_y y JOIN a360_ph_x x ON x.id = y.id WHERE x.c > 1000000
+count:int8
+0
+-- SELECT 1
+
+> SELECT l AS plan FROM a360_ph_plan('SELECT count(*) FROM a360_ph_y y WHERE EXISTS (SELECT 1 FROM a360_ph_x x WHERE x.id = y.id AND x.c > 1000000)') WITH ORDINALITY AS p(l, n) ORDER BY n
+plan:text
+Finalize Aggregate (actual rows=1.00 loops=1)
+  ->  Gather (actual rows=3.00 loops=1)
+        Workers Planned: 2
+        Workers Launched: 2
+        ->  Partial Aggregate (actual rows=1.00 loops=3)
+              ->  Parallel Hash Semi Join (actual rows=0.00 loops=3)
+                    Hash Cond: (y.id = x.id)
+                    ->  Parallel Seq Scan on a360_ph_y y (never executed)
+                    ->  Parallel Hash (actual rows=0.00 loops=3)
+                          Buckets: 1024  Batches: 1  Memory Usage: 0kB
+                          ->  Parallel Seq Scan on a360_ph_x x (actual rows=R loops=L)
+                                Filter: (c > '1000000'::double precision)
+                                Rows Removed by Filter: N
+-- SELECT 13
+
+> SELECT l AS plan FROM a360_ph_plan('SELECT count(*) FROM a360_ph_y y LEFT JOIN a360_ph_x x ON x.id = y.id AND x.c > 1000000') WITH ORDINALITY AS p(l, n) ORDER BY n
+plan:text
+Finalize Aggregate (actual rows=1.00 loops=1)
+  ->  Gather (actual rows=3.00 loops=1)
+        Workers Planned: 2
+        Workers Launched: 2
+        ->  Partial Aggregate (actual rows=1.00 loops=3)
+              ->  Parallel Hash Left Join (actual rows=100000.00 loops=3)
+                    Hash Cond: (y.id = x.id)
+                    ->  Parallel Seq Scan on a360_ph_y y (actual rows=R loops=L)
+                    ->  Parallel Hash (actual rows=0.00 loops=3)
+                          Buckets: 1024  Batches: 1  Memory Usage: 8kB
+                          ->  Parallel Seq Scan on a360_ph_x x (actual rows=R loops=L)
+                                Filter: (c > '1000000'::double precision)
+                                Rows Removed by Filter: N
+-- SELECT 13
+
+> SELECT count(*), count(x.id) FROM a360_ph_y y LEFT JOIN a360_ph_x x ON x.id = y.id AND x.c > 1000000
+count:int8 | count:int8
+300000 | 0
+-- SELECT 1
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT count(*) FROM a360_ph_y y JOIN a360_ph_x x ON x.id = y.id WHERE x.c > 1000000
+QUERY PLAN:text
+Aggregate (actual rows=1.00 loops=1)
+  ->  Hash Join (actual rows=0.00 loops=1)
+        Hash Cond: (y.id = x.id)
+        ->  Seq Scan on a360_ph_y y (actual rows=1.00 loops=1)
+        ->  Hash (actual rows=0.00 loops=1)
+              Buckets: 1024  Batches: 1  Memory Usage: 8kB
+              ->  Seq Scan on a360_ph_x x (actual rows=0.00 loops=1)
+                    Filter: (c > '1000000'::double precision)
+                    Rows Removed by Filter: 200000
+-- EXPLAIN
+
+> RESET min_parallel_table_scan_size
+-- RESET
+
+> RESET parallel_tuple_cost
+-- RESET
+
+> RESET parallel_setup_cost
+-- RESET
+
+> RESET max_parallel_workers_per_gather
+-- RESET
+
+> DROP TABLE a360_ph_x, a360_ph_y
+-- DROP TABLE
+
+> DROP FUNCTION a360_ph_plan(text)
+-- DROP FUNCTION
+

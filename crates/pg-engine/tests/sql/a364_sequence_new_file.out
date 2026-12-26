@@ -1,0 +1,822 @@
+> CREATE SEQUENCE a
+-- CREATE SEQUENCE
+
+> SELECT 'a', nextval('a'), nextval('a')
+?column?:text | nextval:int8 | nextval:int8
+a | 1 | 2
+-- SELECT 1
+
+> BEGIN
+-- BEGIN
+
+> ALTER SEQUENCE a RESTART 900
+-- ALTER SEQUENCE
+
+> SELECT nextval('a')
+nextval:int8
+900
+-- SELECT 1
+
+> SELECT last_value,log_cnt,is_called FROM a
+last_value:int8 | log_cnt:int8 | is_called:bool
+900 | 32 | t
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT last_value,log_cnt,is_called FROM a
+last_value:int8 | log_cnt:int8 | is_called:bool
+2 | 31 | t
+-- SELECT 1
+
+> SELECT nextval('a'), currval('a'), lastval()
+nextval:int8 | currval:int8 | lastval:int8
+3 | 3 | 3
+-- SELECT 1
+
+> BEGIN
+-- BEGIN
+
+> SELECT nextval('a')
+nextval:int8
+4
+-- SELECT 1
+
+> SAVEPOINT s1
+-- SAVEPOINT
+
+> ALTER SEQUENCE a RESTART 500
+-- ALTER SEQUENCE
+
+> SELECT nextval('a')
+nextval:int8
+500
+-- SELECT 1
+
+> SAVEPOINT s2
+-- SAVEPOINT
+
+> ALTER SEQUENCE a RESTART 700
+-- ALTER SEQUENCE
+
+> SELECT nextval('a')
+nextval:int8
+700
+-- SELECT 1
+
+> ROLLBACK TO s2
+-- ROLLBACK
+
+> SELECT nextval('a')
+nextval:int8
+501
+-- SELECT 1
+
+> SAVEPOINT s3
+-- SAVEPOINT
+
+> SELECT nextval('a')
+nextval:int8
+502
+-- SELECT 1
+
+> ROLLBACK TO s3
+-- ROLLBACK
+
+> SELECT nextval('a')
+nextval:int8
+503
+-- SELECT 1
+
+> ROLLBACK TO s1
+-- ROLLBACK
+
+> SELECT nextval('a')
+nextval:int8
+5
+-- SELECT 1
+
+> COMMIT
+-- COMMIT
+
+> SELECT nextval('a')
+nextval:int8
+6
+-- SELECT 1
+
+> BEGIN
+-- BEGIN
+
+> SAVEPOINT s1
+-- SAVEPOINT
+
+> ALTER SEQUENCE a RESTART 40
+-- ALTER SEQUENCE
+
+> SELECT nextval('a')
+nextval:int8
+40
+-- SELECT 1
+
+> RELEASE s1
+-- RELEASE
+
+> COMMIT
+-- COMMIT
+
+> SELECT nextval('a')
+nextval:int8
+41
+-- SELECT 1
+
+> SELECT last_value,log_cnt,is_called FROM a
+last_value:int8 | log_cnt:int8 | is_called:bool
+41 | 31 | t
+-- SELECT 1
+
+> BEGIN
+-- BEGIN
+
+> ALTER SEQUENCE a RESTART 10
+-- ALTER SEQUENCE
+
+> SELECT setval('a', 77)
+setval:int8
+77
+-- SELECT 1
+
+> SELECT nextval('a')
+nextval:int8
+78
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT nextval('a')
+nextval:int8
+42
+-- SELECT 1
+
+> BEGIN
+-- BEGIN
+
+> SELECT setval('a', 200)
+setval:int8
+200
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT nextval('a')
+nextval:int8
+201
+-- SELECT 1
+
+> BEGIN
+-- BEGIN
+
+> ALTER SEQUENCE a INCREMENT 10
+-- ALTER SEQUENCE
+
+> SELECT last_value,log_cnt,is_called FROM a
+last_value:int8 | log_cnt:int8 | is_called:bool
+201 | 0 | t
+-- SELECT 1
+
+> SELECT nextval('a'), nextval('a')
+nextval:int8 | nextval:int8
+211 | 221
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT nextval('a')
+nextval:int8
+202
+-- SELECT 1
+
+> SELECT last_value,log_cnt,is_called FROM a
+last_value:int8 | log_cnt:int8 | is_called:bool
+202 | 31 | t
+-- SELECT 1
+
+> BEGIN
+-- BEGIN
+
+> ALTER SEQUENCE a MINVALUE 1 MAXVALUE 1000 CACHE 5
+-- ALTER SEQUENCE
+
+> SELECT nextval('a'), nextval('a')
+nextval:int8 | nextval:int8
+203 | 204
+-- SELECT 1
+
+> SELECT last_value,log_cnt FROM a
+last_value:int8 | log_cnt:int8
+207 | 32
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT nextval('a')
+nextval:int8
+203
+-- SELECT 1
+
+> SELECT seqmin,seqmax,seqcache FROM pg_sequence WHERE seqrelid='a'::regclass
+seqmin:int8 | seqmax:int8 | seqcache:int8
+1 | 9223372036854775807 | 1
+-- SELECT 1
+
+> ALTER SEQUENCE a CACHE 5
+-- ALTER SEQUENCE
+
+> SELECT last_value,log_cnt,is_called FROM a
+last_value:int8 | log_cnt:int8 | is_called:bool
+203 | 0 | t
+-- SELECT 1
+
+> SELECT nextval('a'), nextval('a')
+nextval:int8 | nextval:int8
+204 | 205
+-- SELECT 1
+
+> SELECT last_value,log_cnt FROM a
+last_value:int8 | log_cnt:int8
+208 | 32
+-- SELECT 1
+
+> BEGIN
+-- BEGIN
+
+> ALTER SEQUENCE a RESTART 300
+-- ALTER SEQUENCE
+
+> SELECT nextval('a')
+nextval:int8
+300
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT nextval('a'), nextval('a')
+nextval:int8 | nextval:int8
+209 | 210
+-- SELECT 1
+
+> SELECT last_value,log_cnt FROM a
+last_value:int8 | log_cnt:int8
+213 | 27
+-- SELECT 1
+
+> ALTER SEQUENCE a INCREMENT 2
+-- ALTER SEQUENCE
+
+> SELECT last_value,log_cnt,is_called FROM a
+last_value:int8 | log_cnt:int8 | is_called:bool
+213 | 0 | t
+-- SELECT 1
+
+> SELECT nextval('a')
+nextval:int8
+215
+-- SELECT 1
+
+> ALTER SEQUENCE a CYCLE
+-- ALTER SEQUENCE
+
+> SELECT last_value,log_cnt,is_called FROM a
+last_value:int8 | log_cnt:int8 | is_called:bool
+223 | 0 | t
+-- SELECT 1
+
+> ALTER SEQUENCE a AS int
+-- ALTER SEQUENCE
+
+> SELECT last_value,log_cnt,is_called FROM a
+last_value:int8 | log_cnt:int8 | is_called:bool
+223 | 0 | t
+-- SELECT 1
+
+> CREATE TABLE o (id int)
+-- CREATE TABLE
+
+> SELECT nextval('a')
+nextval:int8
+225
+-- SELECT 1
+
+> SELECT last_value,log_cnt,is_called FROM a
+last_value:int8 | log_cnt:int8 | is_called:bool
+233 | 32 | t
+-- SELECT 1
+
+> BEGIN
+-- BEGIN
+
+> ALTER SEQUENCE a OWNED BY o.id
+-- ALTER SEQUENCE
+
+> SELECT nextval('a')
+nextval:int8
+235
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT nextval('a')
+nextval:int8
+237
+-- SELECT 1
+
+> DROP TABLE o
+-- DROP TABLE
+
+> SELECT nextval('a')
+nextval:int8
+239
+-- SELECT 1
+
+> BEGIN
+-- BEGIN
+
+> CREATE SEQUENCE b START 5
+-- CREATE SEQUENCE
+
+> SELECT nextval('b')
+nextval:int8
+5
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT nextval('b')
+ERROR 42P01: relation "b" does not exist (at 16)
+
+> CREATE SEQUENCE b START 5
+-- CREATE SEQUENCE
+
+> SELECT nextval('b')
+nextval:int8
+5
+-- SELECT 1
+
+> BEGIN
+-- BEGIN
+
+> DROP SEQUENCE b
+-- DROP SEQUENCE
+
+> CREATE SEQUENCE b START 60
+-- CREATE SEQUENCE
+
+> SELECT nextval('b')
+nextval:int8
+60
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT nextval('b')
+nextval:int8
+6
+-- SELECT 1
+
+> BEGIN
+-- BEGIN
+
+> DROP SEQUENCE b
+-- DROP SEQUENCE
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT nextval('b')
+nextval:int8
+7
+-- SELECT 1
+
+> BEGIN
+-- BEGIN
+
+> ALTER SEQUENCE b RESTART 33
+-- ALTER SEQUENCE
+
+> DROP SEQUENCE b
+-- DROP SEQUENCE
+
+> COMMIT
+-- COMMIT
+
+> SELECT nextval('b')
+ERROR 42P01: relation "b" does not exist (at 16)
+
+> CREATE TABLE t (id int GENERATED ALWAYS AS IDENTITY, w int)
+-- CREATE TABLE
+
+> INSERT INTO t(w) VALUES (1),(2)
+-- INSERT 0 2
+
+> BEGIN
+-- BEGIN
+
+> ALTER TABLE t ALTER id RESTART WITH 50
+-- ALTER TABLE
+
+> INSERT INTO t(w) VALUES (3) RETURNING id
+id:int4
+50
+-- INSERT 0 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> INSERT INTO t(w) VALUES (3) RETURNING id
+id:int4
+3
+-- INSERT 0 1
+
+> BEGIN
+-- BEGIN
+
+> ALTER TABLE t ALTER id SET INCREMENT BY 7
+-- ALTER TABLE
+
+> INSERT INTO t(w) VALUES (4) RETURNING id
+id:int4
+10
+-- INSERT 0 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> INSERT INTO t(w) VALUES (4) RETURNING id
+id:int4
+4
+-- INSERT 0 1
+
+> BEGIN
+-- BEGIN
+
+> TRUNCATE t RESTART IDENTITY
+-- TRUNCATE TABLE
+
+> INSERT INTO t(w) VALUES (5) RETURNING id
+id:int4
+1
+-- INSERT 0 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> INSERT INTO t(w) VALUES (5) RETURNING id
+id:int4
+5
+-- INSERT 0 1
+
+> BEGIN
+-- BEGIN
+
+> SAVEPOINT x
+-- SAVEPOINT
+
+> TRUNCATE t RESTART IDENTITY
+-- TRUNCATE TABLE
+
+> INSERT INTO t(w) VALUES (6) RETURNING id
+id:int4
+1
+-- INSERT 0 1
+
+> ROLLBACK TO x
+-- ROLLBACK
+
+> INSERT INTO t(w) VALUES (6) RETURNING id
+id:int4
+6
+-- INSERT 0 1
+
+> COMMIT
+-- COMMIT
+
+> SELECT array_agg(id ORDER BY id) FROM t
+array_agg:int4[]
+{1,2,3,4,5,6}
+-- SELECT 1
+
+> TRUNCATE t RESTART IDENTITY
+-- TRUNCATE TABLE
+
+> INSERT INTO t(w) VALUES (7) RETURNING id
+id:int4
+1
+-- INSERT 0 1
+
+> BEGIN
+-- BEGIN
+
+> ALTER TABLE t ALTER id TYPE bigint
+-- ALTER TABLE
+
+> INSERT INTO t(w) VALUES (8) RETURNING id
+id:int8
+2
+-- INSERT 0 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> INSERT INTO t(w) VALUES (8) RETURNING id
+id:int4
+2
+-- INSERT 0 1
+
+> BEGIN
+-- BEGIN
+
+> ALTER SEQUENCE a SET UNLOGGED
+-- ALTER SEQUENCE
+
+> SELECT nextval('a')
+nextval:int8
+245
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT nextval('a')
+nextval:int8
+245
+-- SELECT 1
+
+> BEGIN
+-- BEGIN
+
+> ALTER SEQUENCE a RESTART 1
+-- ALTER SEQUENCE
+
+> SELECT 1/0
+ERROR 22012: division by zero
+
+> COMMIT
+-- ROLLBACK
+
+> SELECT nextval('a')
+nextval:int8
+255
+-- SELECT 1
+
+> BEGIN ISOLATION LEVEL REPEATABLE READ
+-- BEGIN
+
+> SELECT 1
+?column?:int4
+1
+-- SELECT 1
+
+> ALTER SEQUENCE a RESTART 5
+-- ALTER SEQUENCE
+
+> SELECT nextval('a')
+nextval:int8
+5
+-- SELECT 1
+
+> COMMIT
+-- COMMIT
+
+> SELECT nextval('a')
+nextval:int8
+7
+-- SELECT 1
+
+> BEGIN
+-- BEGIN
+
+> ALTER SEQUENCE a RESTART 0
+ERROR 22023: RESTART value (0) cannot be less than MINVALUE (1)
+
+> COMMIT
+-- ROLLBACK
+
+> SELECT nextval('a')
+nextval:int8
+9
+-- SELECT 1
+
+> SELECT nextval('a')
+nextval:int8
+11
+-- SELECT 1
+
+> SELECT last_value, log_cnt, is_called FROM a
+last_value:int8 | log_cnt:int8 | is_called:bool
+13 | 32 | t
+-- SELECT 1
+
+> ALTER SEQUENCE a SET UNLOGGED
+-- ALTER SEQUENCE
+
+> SELECT last_value, log_cnt, is_called FROM a
+last_value:int8 | log_cnt:int8 | is_called:bool
+13 | 32 | t
+-- SELECT 1
+
+> SELECT nextval('a')
+nextval:int8
+15
+-- SELECT 1
+
+> ALTER SEQUENCE a START 3
+-- ALTER SEQUENCE
+
+> SELECT last_value, log_cnt, is_called FROM a
+last_value:int8 | log_cnt:int8 | is_called:bool
+23 | 32 | t
+-- SELECT 1
+
+> SELECT setval('a', 9)
+setval:int8
+9
+-- SELECT 1
+
+> BEGIN
+-- BEGIN
+
+> CREATE SEQUENCE c
+-- CREATE SEQUENCE
+
+> SELECT nextval('c')
+nextval:int8
+1
+-- SELECT 1
+
+> ALTER SEQUENCE c RESTART 70
+-- ALTER SEQUENCE
+
+> SELECT nextval('c')
+nextval:int8
+70
+-- SELECT 1
+
+> COMMIT
+-- COMMIT
+
+> SELECT nextval('c')
+nextval:int8
+71
+-- SELECT 1
+
+> BEGIN
+-- BEGIN
+
+> ALTER SEQUENCE c RESTART 90
+-- ALTER SEQUENCE
+
+> SELECT nextval('c')
+nextval:int8
+90
+-- SELECT 1
+
+> SELECT last_value FROM pg_sequences WHERE sequencename = 'c'
+last_value:int8
+90
+-- SELECT 1
+
+> SELECT pg_sequence_last_value('c')
+pg_sequence_last_value:int8
+90
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT last_value FROM pg_sequences WHERE sequencename = 'c'
+last_value:int8
+71
+-- SELECT 1
+
+> CREATE TABLE tc (id int GENERATED BY DEFAULT AS IDENTITY (CACHE 10), w int)
+-- CREATE TABLE
+
+> CREATE TABLE tl (v int)
+-- CREATE TABLE
+
+> CREATE FUNCTION tdraw() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN INSERT INTO tl VALUES (nextval('tc_id_seq')); RETURN NULL; END$$
+-- CREATE FUNCTION
+
+> CREATE TRIGGER tg AFTER TRUNCATE ON tc FOR EACH STATEMENT EXECUTE FUNCTION tdraw()
+-- CREATE TRIGGER
+
+> INSERT INTO tc (w) SELECT 1 FROM generate_series(1, 15)
+-- INSERT 0 15
+
+> BEGIN
+-- BEGIN
+
+> TRUNCATE tc RESTART IDENTITY
+-- TRUNCATE TABLE
+
+> SELECT v FROM tl
+v:int4
+1
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT nextval('tc_id_seq'), nextval('tc_id_seq')
+nextval:int8 | nextval:int8
+21 | 22
+-- SELECT 1
+
+> TRUNCATE tc RESTART IDENTITY
+-- TRUNCATE TABLE
+
+> SELECT v FROM tl
+v:int4
+1
+-- SELECT 1
+
+> SELECT nextval('tc_id_seq')
+nextval:int8
+2
+-- SELECT 1
+
+> BEGIN
+-- BEGIN
+
+> ALTER TABLE tc ALTER id RESTART WITH 1, ADD COLUMN x int DEFAULT nextval('tc_id_seq')
+-- ALTER TABLE
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT nextval('tc_id_seq'), nextval('tc_id_seq')
+nextval:int8 | nextval:int8
+11 | 12
+-- SELECT 1
+
+> BEGIN
+-- BEGIN
+
+> TRUNCATE tc RESTART IDENTITY
+-- TRUNCATE TABLE
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT nextval('tc_id_seq')
+nextval:int8
+21
+-- SELECT 1
+
+> BEGIN
+-- BEGIN
+
+> ALTER SEQUENCE tc_id_seq SET UNLOGGED
+-- ALTER SEQUENCE
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT nextval('tc_id_seq')
+nextval:int8
+22
+-- SELECT 1
+
+> CREATE TABLE pp (id int GENERATED ALWAYS AS IDENTITY, k int) PARTITION BY LIST (k)
+-- CREATE TABLE
+
+> CREATE TABLE pp1 PARTITION OF pp FOR VALUES IN (1)
+-- CREATE TABLE
+
+> INSERT INTO pp (k) VALUES (1), (1), (1)
+-- INSERT 0 3
+
+> TRUNCATE pp1 RESTART IDENTITY
+-- TRUNCATE TABLE
+
+> INSERT INTO pp (k) VALUES (1) RETURNING id
+id:int4
+4
+-- INSERT 0 1
+
+> TRUNCATE pp RESTART IDENTITY
+-- TRUNCATE TABLE
+
+> INSERT INTO pp (k) VALUES (1) RETURNING id
+id:int4
+1
+-- INSERT 0 1
+

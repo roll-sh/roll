@@ -1,0 +1,102 @@
+# SECURITY DEFINER SQL functions of rvo, called by rvp, who has no rights on the tables: bound, locked, checked and run as
+# rvo, also when the table they waited for has changed and they are bound again; their arguments are rvp's.
+S: GRANT ALL ON SCHEMA public TO rvo, rvp; CREATE FUNCTION who() RETURNS text LANGUAGE plpgsql AS 'BEGIN RETURN '' '' || current_user; END'; CREATE FUNCTION whos() RETURNS text LANGUAGE plpgsql STABLE AS 'BEGIN RETURN '' '' || current_user; END'
+S: CREATE TABLE t(id int, a int, b text); INSERT INTO t VALUES (1, 11, 'x'), (2, 12, 'y'); ALTER TABLE t OWNER TO rvo; CREATE FUNCTION trg() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN NEW.b := NEW.b || '' by'' || who(); RETURN NEW; END'; CREATE TRIGGER tg BEFORE INSERT OR UPDATE ON t FOR EACH ROW EXECUTE FUNCTION trg()
+S: SET ROLE rvo; CREATE FUNCTION rd(text) RETURNS text LANGUAGE sql SECURITY DEFINER AS 'SELECT count(a) || pg_typeof(max(a))::text || who() || $1 FROM t'; CREATE FUNCTION st(text) RETURNS text LANGUAGE sql STABLE SECURITY DEFINER AS 'SELECT pg_typeof(max(a))::text || whos() || $1 FROM t'; CREATE FUNCTION se() RETURNS SETOF text LANGUAGE sql SECURITY DEFINER AS 'SELECT b || who() FROM t ORDER BY id'; CREATE FUNCTION wr(i int, x text) RETURNS text LANGUAGE sql SECURITY DEFINER AS 'INSERT INTO t(id, a, b) VALUES (i, i, x) RETURNING b || who()'; CREATE FUNCTION tw(text) RETURNS text LANGUAGE sql SECURITY DEFINER AS 'SELECT who(); SELECT count(a) || who() || $1 FROM t'; CREATE FUNCTION nx(text) RETURNS text LANGUAGE sql AS 'SELECT rd(who()) || who() || $1'; CREATE PROCEDURE pr(INOUT x text) LANGUAGE sql SECURITY DEFINER AS 'UPDATE t SET b = x WHERE id = 1 RETURNING b || who()'
+F: SELECT string_agg(z::text, ' ' ORDER BY id) FROM t z
+== a column's type changes | reads
+s8@rvp: PREPARE p AS SELECT rd(who()), who(); EXECUTE p
+s1: BEGIN; ALTER TABLE t ALTER a TYPE bigint
+s2@rvp: SELECT rd(who()), who()
+s3@rvp: SELECT st(whos()), whos()
+s4@rvp: SELECT x, who() FROM se() x
+s5@rvp: SELECT tw(who()), who()
+s6@rvp: SELECT nx(who())
+s7@rvp: SELECT string_agg(st(g::text), ',') FROM generate_series(1, 2) g
+s8@rvp: EXECUTE p
+s9@rvp: SELECT count(*) FROM t
+s1: COMMIT
+== a column's type changes | writes
+s1: BEGIN; ALTER TABLE t ALTER a TYPE bigint
+s2@rvp: SELECT wr(3, who()), who()
+s3@rvp: SELECT wr(4, who()), who()
+s4@rvp: CALL pr('p')
+s1: COMMIT
+== a constraint and a column are added | reads
+s8@rvp: PREPARE p AS SELECT rd(who()), who(); EXECUTE p
+s1: BEGIN; ALTER TABLE t ADD c int DEFAULT 7, ADD CONSTRAINT ck CHECK (id < 4)
+s2@rvp: SELECT rd(who()), who()
+s3@rvp: SELECT st(whos()), whos()
+s4@rvp: SELECT x, who() FROM se() x
+s5@rvp: SELECT tw(who()), who()
+s6@rvp: SELECT nx(who())
+s7@rvp: SELECT string_agg(st(g::text), ',') FROM generate_series(1, 2) g
+s8@rvp: EXECUTE p
+s9@rvp: SELECT count(*) FROM t
+s1: COMMIT
+== a constraint and a column are added | writes
+s1: BEGIN; ALTER TABLE t ADD c int DEFAULT 7, ADD CONSTRAINT ck CHECK (id < 4)
+s2@rvp: SELECT wr(3, who()), who()
+s3@rvp: SELECT wr(4, who()), who()
+s4@rvp: CALL pr('p')
+s1: COMMIT
+== the owner loses the table to the caller | reads
+s8@rvp: PREPARE p AS SELECT rd(who()), who(); EXECUTE p
+s1: BEGIN; ALTER TABLE t OWNER TO rvp
+s2@rvp: SELECT rd(who()), who()
+s3@rvp: SELECT st(whos()), whos()
+s4@rvp: SELECT x, who() FROM se() x
+s5@rvp: SELECT tw(who()), who()
+s6@rvp: SELECT nx(who())
+s7@rvp: SELECT string_agg(st(g::text), ',') FROM generate_series(1, 2) g
+s8@rvp: EXECUTE p
+s9@rvp: SELECT count(*) FROM t
+s1: COMMIT
+== the owner loses the table to the caller | writes
+s1: BEGIN; ALTER TABLE t OWNER TO rvp
+s2@rvp: SELECT wr(3, who()), who()
+s3@rvp: SELECT wr(4, who()), who()
+s4@rvp: CALL pr('p')
+s1: COMMIT
+== a policy for the owner | reads
+s8@rvp: PREPARE p AS SELECT rd(who()), who(); EXECUTE p
+s1: BEGIN; ALTER TABLE t ENABLE ROW LEVEL SECURITY; ALTER TABLE t FORCE ROW LEVEL SECURITY; CREATE POLICY po ON t USING (whos() = ' rvo' AND id <> 2)
+s2@rvp: SELECT rd(who()), who()
+s3@rvp: SELECT st(whos()), whos()
+s4@rvp: SELECT x, who() FROM se() x
+s5@rvp: SELECT tw(who()), who()
+s6@rvp: SELECT nx(who())
+s7@rvp: SELECT string_agg(st(g::text), ',') FROM generate_series(1, 2) g
+s8@rvp: EXECUTE p
+s9@rvp: SELECT count(*) FROM t
+s1: COMMIT
+== a policy for the owner | writes
+s1: BEGIN; ALTER TABLE t ENABLE ROW LEVEL SECURITY; ALTER TABLE t FORCE ROW LEVEL SECURITY; CREATE POLICY po ON t USING (whos() = ' rvo' AND id <> 2)
+s2@rvp: SELECT wr(3, who()), who()
+s3@rvp: SELECT wr(4, who()), who()
+s4@rvp: CALL pr('p')
+s1: COMMIT
+== schemas of their own | reads
+s0: CREATE SCHEMA rvo AUTHORIZATION rvo; CREATE SCHEMA rvp AUTHORIZATION rvp; CREATE TABLE rvo.t(id int, a int, b text); CREATE TABLE rvp.t(id int, a int, b text); INSERT INTO rvo.t VALUES (1, 1, 'of rvo'); INSERT INTO rvp.t VALUES (1, 1, 'of rvp'), (2, 2, 'of rvp'), (3, 3, 'of rvp'); ALTER TABLE rvo.t OWNER TO rvo; ALTER TABLE rvp.t OWNER TO rvp
+s8@rvp: PREPARE p AS SELECT rd(who()), who(); EXECUTE p
+s1: BEGIN; ALTER TABLE rvo.t ALTER a TYPE bigint; ALTER TABLE rvp.t ALTER a TYPE numeric
+s2@rvp: SELECT rd(who()), who()
+s3@rvp: SELECT st(whos()), whos()
+s4@rvp: SELECT x, who() FROM se() x
+s5@rvp: SELECT tw(who()), who()
+s6@rvp: SELECT nx(who())
+s7@rvp: SELECT string_agg(st(g::text), ',') FROM generate_series(1, 2) g
+s8@rvp: EXECUTE p
+s9@rvp: SELECT count(*) FROM t
+s1: COMMIT
+F: SELECT string_agg(z::text, ' ' ORDER BY id) FROM rvo.t z
+F: SELECT string_agg(z::text, ' ' ORDER BY id) FROM rvp.t z
+== schemas of their own | writes
+s0: CREATE SCHEMA rvo AUTHORIZATION rvo; CREATE SCHEMA rvp AUTHORIZATION rvp; CREATE TABLE rvo.t(id int, a int, b text); CREATE TABLE rvp.t(id int, a int, b text); INSERT INTO rvo.t VALUES (1, 1, 'of rvo'); INSERT INTO rvp.t VALUES (1, 1, 'of rvp'), (2, 2, 'of rvp'), (3, 3, 'of rvp'); ALTER TABLE rvo.t OWNER TO rvo; ALTER TABLE rvp.t OWNER TO rvp
+s1: BEGIN; ALTER TABLE rvo.t ALTER a TYPE bigint; ALTER TABLE rvp.t ALTER a TYPE numeric
+s2@rvp: SELECT wr(3, who()), who()
+s3@rvp: SELECT wr(4, who()), who()
+s4@rvp: CALL pr('p')
+s1: COMMIT
+F: SELECT string_agg(z::text, ' ' ORDER BY id) FROM rvo.t z
+F: SELECT string_agg(z::text, ' ' ORDER BY id) FROM rvp.t z

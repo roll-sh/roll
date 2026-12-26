@@ -1,0 +1,360 @@
+> CREATE TABLE a362_mu (id int, k int, t text, f float8)
+-- CREATE TABLE
+
+> INSERT INTO a362_mu SELECT i, i % 1000, 'v' || i, i / 3.0 FROM generate_series(1, 30000) i
+-- INSERT 0 30000
+
+> ANALYZE a362_mu
+-- ANALYZE
+
+> SET enable_sort = off
+-- SET
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT k % 8, string_agg(id::text, ',') FROM a362_mu GROUP BY 1
+QUERY PLAN:text
+HashAggregate (actual rows=8.00 loops=1)
+  Group Key: (k % 8)
+  Batches: 1  Memory Usage: 553kB
+  ->  Seq Scan on a362_mu (actual rows=30000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT k % 8, string_agg(id::text, ',') FROM a362_mu WHERE id <= 800 GROUP BY 1
+QUERY PLAN:text
+HashAggregate (actual rows=8.00 loops=1)
+  Group Key: (k % 8)
+  Batches: 1  Memory Usage: 57kB
+  ->  Seq Scan on a362_mu (actual rows=800.00 loops=1)
+        Filter: (id <= 800)
+        Rows Removed by Filter: 29200
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT k % 8, string_agg(id::text, ',') FROM a362_mu WHERE id <= 80 GROUP BY 1
+QUERY PLAN:text
+HashAggregate (actual rows=8.00 loops=1)
+  Group Key: (k % 8)
+  Batches: 1  Memory Usage: 40kB
+  ->  Seq Scan on a362_mu (actual rows=80.00 loops=1)
+        Filter: (id <= 80)
+        Rows Removed by Filter: 29920
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT k, string_agg(id::text, ',') FROM a362_mu GROUP BY 1
+QUERY PLAN:text
+HashAggregate (actual rows=1000.00 loops=1)
+  Group Key: k
+  Batches: 1  Memory Usage: 1393kB
+  ->  Seq Scan on a362_mu (actual rows=30000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT k, string_agg('x', '') FROM a362_mu GROUP BY 1
+QUERY PLAN:text
+HashAggregate (actual rows=1000.00 loops=1)
+  Group Key: k
+  Batches: 1  Memory Usage: 1393kB
+  ->  Seq Scan on a362_mu (actual rows=30000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT k % 8, string_agg(t, ','), string_agg(id::text, '') FROM a362_mu GROUP BY 1
+QUERY PLAN:text
+HashAggregate (actual rows=8.00 loops=1)
+  Group Key: (k % 8)
+  Batches: 1  Memory Usage: 1065kB
+  ->  Seq Scan on a362_mu (actual rows=30000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT k % 8, bit_and(id), bool_or(id > 5), string_agg(t::bytea, '\x00') FROM a362_mu GROUP BY 1
+QUERY PLAN:text
+HashAggregate (actual rows=8.00 loops=1)
+  Group Key: (k % 8)
+  Batches: 1  Memory Usage: 553kB
+  ->  Seq Scan on a362_mu (actual rows=30000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT k % 8, string_agg(CASE WHEN id % 8 = 3 THEN NULL ELSE t END, ',') FROM a362_mu GROUP BY 1
+QUERY PLAN:text
+HashAggregate (actual rows=8.00 loops=1)
+  Group Key: (k % 8)
+  Batches: 1  Memory Usage: 393kB
+  ->  Seq Scan on a362_mu (actual rows=30000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT k % 64, string_agg(repeat('x', 1023), 'y') FROM a362_mu WHERE id <= 64 GROUP BY 1
+QUERY PLAN:text
+HashAggregate (actual rows=64.00 loops=1)
+  Group Key: (k % 64)
+  Batches: 1  Memory Usage: 280kB
+  ->  Seq Scan on a362_mu (actual rows=64.00 loops=1)
+        Filter: (id <= 64)
+        Rows Removed by Filter: 29936
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT k % 64, string_agg(repeat('x', 1022), 'y') FROM a362_mu WHERE id <= 64 GROUP BY 1
+QUERY PLAN:text
+HashAggregate (actual rows=64.00 loops=1)
+  Group Key: (k % 64)
+  Batches: 1  Memory Usage: 152kB
+  ->  Seq Scan on a362_mu (actual rows=64.00 loops=1)
+        Filter: (id <= 64)
+        Rows Removed by Filter: 29936
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT k % 8, array_agg(id) FROM a362_mu GROUP BY 1
+QUERY PLAN:text
+HashAggregate (actual rows=8.00 loops=1)
+  Group Key: (k % 8)
+  Batches: 1  Memory Usage: 553kB
+  ->  Seq Scan on a362_mu (actual rows=30000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT k, array_agg(id) FROM a362_mu GROUP BY 1
+QUERY PLAN:text
+HashAggregate (actual rows=1000.00 loops=1)
+  Group Key: k
+  Batches: 1  Memory Usage: 881kB
+  ->  Seq Scan on a362_mu (actual rows=30000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT k % 8, array_agg(nullif(id % 3, 0)) FROM a362_mu GROUP BY 1
+QUERY PLAN:text
+HashAggregate (actual rows=8.00 loops=1)
+  Group Key: (k % 8)
+  Batches: 1  Memory Usage: 553kB
+  ->  Seq Scan on a362_mu (actual rows=30000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT k % 8, array_agg(f) FROM a362_mu WHERE id <= 800 GROUP BY 1
+QUERY PLAN:text
+HashAggregate (actual rows=8.00 loops=1)
+  Group Key: (k % 8)
+  Batches: 1  Memory Usage: 73kB
+  ->  Seq Scan on a362_mu (actual rows=800.00 loops=1)
+        Filter: (id <= 800)
+        Rows Removed by Filter: 29200
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT k % 8, array_agg(id) FROM a362_mu WHERE id <= 80 GROUP BY 1
+QUERY PLAN:text
+HashAggregate (actual rows=8.00 loops=1)
+  Group Key: (k % 8)
+  Batches: 1  Memory Usage: 32kB
+  ->  Seq Scan on a362_mu (actual rows=80.00 loops=1)
+        Filter: (id <= 80)
+        Rows Removed by Filter: 29920
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT k % 8, array_agg(t) FROM a362_mu GROUP BY 1
+QUERY PLAN:text
+HashAggregate (actual rows=8.00 loops=1)
+  Group Key: (k % 8)
+  Batches: 1  Memory Usage: 1321kB
+  ->  Seq Scan on a362_mu (actual rows=30000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT k, array_agg(t) FROM a362_mu GROUP BY 1
+QUERY PLAN:text
+HashAggregate (actual rows=1000.00 loops=1)
+  Group Key: k
+  Batches: 1  Memory Usage: 1649kB
+  ->  Seq Scan on a362_mu (actual rows=30000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT k % 8, array_agg(id::numeric) FROM a362_mu GROUP BY 1
+QUERY PLAN:text
+HashAggregate (actual rows=8.00 loops=1)
+  Group Key: (k % 8)
+  Batches: 1  Memory Usage: 1065kB
+  ->  Seq Scan on a362_mu (actual rows=30000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT k % 8, array_agg(t), string_agg(t, ''), count(*) FROM a362_mu GROUP BY 1
+QUERY PLAN:text
+HashAggregate (actual rows=8.00 loops=1)
+  Group Key: (k % 8)
+  Batches: 1  Memory Usage: 1577kB
+  ->  Seq Scan on a362_mu (actual rows=30000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT k % 8, json_agg(id) FROM a362_mu GROUP BY 1
+QUERY PLAN:text
+HashAggregate (actual rows=8.00 loops=1)
+  Group Key: (k % 8)
+  Batches: 1  Memory Usage: 553kB
+  ->  Seq Scan on a362_mu (actual rows=30000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT k % 8, json_agg(t) FROM a362_mu GROUP BY 1
+QUERY PLAN:text
+HashAggregate (actual rows=8.00 loops=1)
+  Group Key: (k % 8)
+  Batches: 1  Memory Usage: 809kB
+  ->  Seq Scan on a362_mu (actual rows=30000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT k % 8, json_agg_strict(nullif(id % 3, 0)) FROM a362_mu GROUP BY 1
+QUERY PLAN:text
+HashAggregate (actual rows=8.00 loops=1)
+  Group Key: (k % 8)
+  Batches: 1  Memory Usage: 297kB
+  ->  Seq Scan on a362_mu (actual rows=30000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT k, json_agg(id) FROM a362_mu GROUP BY 1
+QUERY PLAN:text
+HashAggregate (actual rows=1000.00 loops=1)
+  Group Key: k
+  Batches: 1  Memory Usage: 1393kB
+  ->  Seq Scan on a362_mu (actual rows=30000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT k % 64, json_agg(id % 10) FROM a362_mu WHERE id <= 25600 GROUP BY 1
+QUERY PLAN:text
+HashAggregate (actual rows=64.00 loops=1)
+  Group Key: (k % 64)
+  Batches: 1  Memory Usage: 297kB
+  ->  Seq Scan on a362_mu (actual rows=25600.00 loops=1)
+        Filter: (id <= 25600)
+        Rows Removed by Filter: 4400
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT id % 700, json_agg(1) FROM a362_mu WHERE id <= 700 GROUP BY 1
+QUERY PLAN:text
+HashAggregate (actual rows=700.00 loops=1)
+  Group Key: (id % 700)
+  Batches: 1  Memory Usage: 1089kB
+  ->  Seq Scan on a362_mu (actual rows=700.00 loops=1)
+        Filter: (id <= 700)
+        Rows Removed by Filter: 29300
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT id % 650, json_agg(1) FROM a362_mu WHERE id <= 650 GROUP BY 1
+QUERY PLAN:text
+HashAggregate (actual rows=650.00 loops=1)
+  Group Key: (id % 650)
+  Batches: 1  Memory Usage: 833kB
+  ->  Seq Scan on a362_mu (actual rows=650.00 loops=1)
+        Filter: (id <= 650)
+        Rows Removed by Filter: 29350
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT k % 8, avg(id), sum(f), max(t) FROM a362_mu GROUP BY 1
+QUERY PLAN:text
+HashAggregate (actual rows=8.00 loops=1)
+  Group Key: (k % 8)
+  Batches: 1  Memory Usage: 65kB
+  ->  Seq Scan on a362_mu (actual rows=30000.00 loops=1)
+-- EXPLAIN
+
+> SET work_mem = '1MB'
+-- SET
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT k, string_agg(t, ',') FROM a362_mu GROUP BY 1
+QUERY PLAN:text
+HashAggregate (actual rows=1000.00 loops=1)
+  Group Key: k
+  Batches: 9  Memory Usage: 432kB  Disk Usage: 1424kB
+  ->  Seq Scan on a362_mu (actual rows=30000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT k, array_agg(id) FROM a362_mu GROUP BY 1
+QUERY PLAN:text
+HashAggregate (actual rows=1000.00 loops=1)
+  Group Key: k
+  Batches: 9  Memory Usage: 304kB  Disk Usage: 1416kB
+  ->  Seq Scan on a362_mu (actual rows=30000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT k % 8, string_agg(t, ',') FROM a362_mu GROUP BY 1
+QUERY PLAN:text
+HashAggregate (actual rows=8.00 loops=1)
+  Group Key: (k % 8)
+  Batches: 1  Memory Usage: 473kB
+  ->  Seq Scan on a362_mu (actual rows=30000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT k, json_agg(t) FROM a362_mu GROUP BY 1
+QUERY PLAN:text
+HashAggregate (actual rows=1000.00 loops=1)
+  Group Key: k
+  Batches: 9  Memory Usage: 432kB  Disk Usage: 1424kB
+  ->  Seq Scan on a362_mu (actual rows=30000.00 loops=1)
+-- EXPLAIN
+
+> SELECT count(*), sum(length(s)), md5(string_agg(k::text || ':' || md5(s), ',' ORDER BY k)) FROM (SELECT k, string_agg(t, ',') AS s FROM a362_mu GROUP BY 1) g
+count:int8 | sum:int8 | md5:text
+1000 | 197894 | 65442b319baee5e1d2b6dc8ff6bf7ec5
+-- SELECT 1
+
+> SELECT count(*), sum(cardinality(a)), sum(a[1]), sum(a[30]) FROM (SELECT k, array_agg(id) AS a FROM a362_mu GROUP BY 1) g
+count:int8 | sum:int8 | sum:int8 | sum:int8
+1000 | 30000 | 500500 | 29500500
+-- SELECT 1
+
+> SET work_mem = '64kB'
+-- SET
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT k, string_agg(t, ',') FROM a362_mu GROUP BY 1
+QUERY PLAN:text
+HashAggregate (actual rows=1000.00 loops=1)
+  Group Key: k
+  Batches: 21  Memory Usage: 144kB  Disk Usage: 1560kB
+  ->  Seq Scan on a362_mu (actual rows=30000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT k, array_agg(id) FROM a362_mu GROUP BY 1
+QUERY PLAN:text
+HashAggregate (actual rows=1000.00 loops=1)
+  Group Key: k
+  Batches: 21  Memory Usage: 160kB  Disk Usage: 1288kB
+  ->  Seq Scan on a362_mu (actual rows=30000.00 loops=1)
+-- EXPLAIN
+
+> SELECT k, length(s), md5(s), left(s, 30) FROM (SELECT k, string_agg(t, ',') AS s FROM a362_mu GROUP BY 1 OFFSET 0) g WHERE k % 97 = 0 ORDER BY k
+k:int4 | length:int4 | md5:text | left:text
+0 | 200 | f50aaf9f730bf11f0f9542c4a810622f | v1000,v2000,v4000,v5000,v3000,
+97 | 197 | 6c764bd07167c67e344ad9a016f95383 | v29097,v28097,v5097,v97,v1097,
+194 | 198 | 4647123ccedac30511e4d4e370a2a5f0 | v25194,v26194,v23194,v22194,v2
+291 | 198 | ddfc64ca37313bbe55cb30080bdaed27 | v20291,v18291,v14291,v15291,v1
+388 | 198 | 3c860df61600dd780e5f573deba50415 | v8388,v13388,v12388,v7388,v938
+485 | 198 | 173ad734fe1a002309f2ea82d0bd8ef5 | v485,v1485,v4485,v5485,v2485,v
+582 | 198 | 86b9fc19a3db673656f99d2343a7b455 | v28582,v29582,v5582,v582,v6582
+679 | 198 | c52bb6ab24ae203a23bd8632b2686e1f | v24679,v26679,v25679,v22679,v2
+776 | 198 | 34509286fa5d14dcaf9248bb543c1f0c | v20776,v19776,v17776,v14776,v1
+873 | 198 | a6de4f8a91e3e42a7a162b1918985fc8 | v8873,v12873,v13873,v11873,v78
+970 | 198 | 4ce3d73f87e858331b8ef801f2515937 | v970,v1970,v3970,v4970,v2970,v
+-- SELECT 11
+
+> SELECT k, a[1], a[2], a[30], md5(a::text) FROM (SELECT k, array_agg(id) AS a FROM a362_mu GROUP BY 1 OFFSET 0) g WHERE k % 97 = 5 ORDER BY k
+k:int4 | a:int4 | a:int4 | a:int4 | md5:text
+5 | 29005 | 27005 | 8005 | 9ad436dc6aed7feb381c23156a9e0b91
+102 | 6102 | 102 | 18102 | a0e6ed646b3333daedf76dd1412192b8
+199 | 21199 | 23199 | 29199 | 023e20f9e196ba94e2df171d286636f1
+296 | 29296 | 26296 | 6296 | a0bffd1b86838619d45c47e06ed43af3
+393 | 2393 | 1393 | 21393 | b217b0091150f5d894fa0bda2fd735a2
+490 | 17490 | 16490 | 29490 | f648fc971c594997380fbc9032adc5e1
+587 | 29587 | 26587 | 2587 | 78a6075242004ef2e8afc4a459d9bb0b
+684 | 4684 | 6684 | 17684 | 2d4e4e9d238909aa5719ff188316a44f
+781 | 23781 | 20781 | 29781 | a8c4794e0ffb260143d80eb2fb61048d
+878 | 29878 | 28878 | 4878 | 03878ff8372949c1d863f6ad2ce34d33
+975 | 975 | 1975 | 23975 | e896725b2a779aa9f0deda9a6db23105
+-- SELECT 11
+
+> SELECT count(*) FILTER (WHERE a[1] < a[2] AND a[2] < a[3]) AS first_three_ascending, count(*) FROM (SELECT k, array_agg(id) AS a FROM a362_mu GROUP BY 1 OFFSET 0) g
+first_three_ascending:int8 | count:int8
+1000 | 1000
+-- SELECT 1
+
+> RESET work_mem
+-- RESET
+
+> RESET enable_sort
+-- RESET
+
+> RESET max_parallel_workers_per_gather
+-- RESET
+
+> DROP TABLE a362_mu
+-- DROP TABLE
+
