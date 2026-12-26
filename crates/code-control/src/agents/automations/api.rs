@@ -297,7 +297,15 @@ async fn automation_runs(State(code): S, caller: Caller, Path((owner, id)): Path
 async fn run_detail(State(code): S, caller: Caller, Path((owner, run)): Path<(String, String)>) -> Result<Json<Value>> {
     let o = readable(&code, &caller, &owner)?;
     let r = engine::run_of(code.db.sql(), &run)?.filter(|r| r.owner_id == o.id).ok_or_else(|| Error::NotFound(format!("run {run}")))?;
-    let event = engine::event_of(code.db.sql(), &r.event_id)?.ok_or_else(|| Error::NotFound(format!("run {run}")))?;
+    let mut event = engine::event_of(code.db.sql(), &r.event_id)?.ok_or_else(|| Error::NotFound(format!("run {run}")))?;
+    // One of the owner's bots may only read the event's repo: it isn't told why a preview failed there, as on
+    // the change.
+    if event.source == "code" && matches!(event.kind.as_str(), "change" | "preview") {
+        let repo = event.data["repo_id"].as_str().map(|id| code.db.repo_by_id(id)).transpose()?.flatten();
+        if repo.as_ref().is_none_or(|r| code.check_write(&caller, r).is_err()) {
+            crate::preview_readers::hide_in_event(&mut event.data, repo.as_ref().is_none_or(Code::is_public));
+        }
+    }
     let theirs = outsiders(&event.data);
     let mut v = json!(RunDetail { run: r.run, event });
     // An outsider's issue: its title and body in the event, and the run's summary of it.

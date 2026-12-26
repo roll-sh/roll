@@ -132,6 +132,8 @@ it("tells a change's failed flow from one broken on main", () => {
         { name: "cart", state: "flaky", retried: "step 2: its 20 s were up", steady_on_main: 7 },
         { name: "pay", state: "failed", step: 2, why: "its 20 s were up", retried: "step 2: its 20 s were up" },
         { name: "checkout", engine: "firefox", state: "failed", step: 1, why: "click #add: nothing matched" },
+        // As who may not read why gets one.
+        { name: "refund", state: "failed", step: 4 },
       ]}
     />,
   );
@@ -142,6 +144,7 @@ it("tells a change's failed flow from one broken on main", () => {
   expect(lines[3]).toHaveTextContent("cart flow passed on its second try, so it's flaky and holds nothing (its first try failed on timing at step 2: its 20 s were up); main's last 7 runs of these steps never needed a second, so this change may have made it slower");
   expect(lines[4]).toHaveTextContent("pay flow failed twice at step 2: its 20 s were up");
   expect(lines[5]).toHaveTextContent("checkout flow in Firefox failed at step 1: click #add: nothing matched");
+  expect(lines[6]).toHaveTextContent(/^refund flow failed at step 4$/);
   rerender(<FlowResults branch="main" flows={[{ name: "signup", state: "passed" }]} />);
   expect(screen.queryByRole("list", { name: "Flows" })).toBeNull();
   // One that stops at a sign-in on main too needs one, on its service; one in quarantine in an

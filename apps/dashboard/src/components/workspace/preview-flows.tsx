@@ -507,6 +507,9 @@ const COVERAGE_OFF: Record<CoverageOff, string> = {
   too_many_worker_scripts: "workers ran more scripts than roll follows",
 };
 
+/** Where a flow failed and why: "step 3: click #pay: nothing matched". Only where, for who may not read why. */
+const at = (f: FlowResultLine) => `step ${f.step}${f.why ? `: ${f.why}` : ""}`;
+
 /**
  * Each flow's result at a change's head (docs/previews.md, "Flows"): passed; failed at a step,
  * where main's same steps don't (red: its checkpoint waits for a review); broken on main (it fails
@@ -528,17 +531,17 @@ export function FlowResults({ flows, branch, missed = [] }: { flows: FlowResultL
         <li key={`${f.name}@${f.engine ?? ""}`} className={`break-words ${f.state === "failed" ? "text-danger" : f.state === "passed" ? "text-subtle" : "text-muted"}`}>
           <span className="font-mono">{f.name}</span> flow{inEngine(f.engine)}{" "}
           {f.state === "failed"
-            ? f.retried === `step ${f.step}: ${f.why}`
-              ? `failed twice at step ${f.step}: ${f.why}`
-              : `failed at step ${f.step}: ${f.why}${f.retried ? ` (its first try failed at ${f.retried})` : ""}`
+            ? f.retried === at(f)
+              ? `failed twice at ${at(f)}`
+              : `failed at ${at(f)}${f.retried ? ` (its first try failed at ${f.retried})` : ""}`
             : f.state === "flaky"
               ? `passed on its second try, so it's flaky and holds nothing (its first try failed on timing at ${f.retried})${f.steady_on_main ? `; ${branch}'s last ${plural(f.steady_on_main, "run")} of these steps never needed a second, so this change may have made it slower` : ""}`
               : f.state === "needs_sign_in"
-                ? `stops at a sign-in on ${branch} too (step ${f.step}: ${f.why}): ${f.sign_in ?? "its service"} has no sign-in for its flows, so they run signed out; give it one in the previews settings. It holds nothing`
+                ? `stops at a sign-in on ${branch} too (${at(f)}): ${f.sign_in ?? "its service"} has no sign-in for its flows, so they run signed out; give it one in the previews settings. It holds nothing`
                 : f.state === "broken_on_main"
-                ? `is broken on ${branch}: it fails the same way there (step ${f.step}: ${f.why}), so it isn't this change's and holds nothing`
+                ? `is broken on ${branch}: it fails the same way there (${at(f)}), so it isn't this change's and holds nothing`
                 : f.state === "stopped"
-                  ? `stopped: ${f.why}`
+                  ? `stopped${f.why ? `: ${f.why}` : ""}`
                   : "passed"}
           {f.kept_from && (
             <span className="text-subtle">

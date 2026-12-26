@@ -391,7 +391,7 @@ async fn preview(code: &Code, side: &HostSide, r: &RepoRow, c: &Change) -> Resul
     }
     let state_key = format!("pv-state:{}", c.id);
     let Some(sha) = notify::preview_sha(code, r, c) else { return Ok(()) };
-    let statuses = notify::preview_statuses(c);
+    let statuses = notify::preview_statuses(&crate::preview_readers::on_host(r, c));
     let now = format!("{sha}:{statuses:?}");
     let before = mark(code, &state_key).map_err(wrap)?;
     if before.as_deref() == Some(now.as_str()) {

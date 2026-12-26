@@ -562,11 +562,12 @@ Preview = {state: "creating" | "running" | "sleeping" | "failed", url: string | 
            postgres: {project_id, branch_id} | null, redis: {db_id, parent_id? /* the database it's a copy of, roll code's own previews */} | null,
            error: string | null /* why it failed, with what the app printed last; to who can't write to the repo: "This preview failed. People who can write to the repository see why.", or "Not all of this preview worked. …" while it runs */, created_at,
            environment?: {id /* pv_… */, slug, state /* roll previews' Preview.state */,
+                          open?: true /* anybody with its address opens it (access: public). On a public repo, while it isn't, who can't write to the repo reads what its pages say only as that it's so and how many: no flow's why, no text diff's lines, no first or help of a page_a11y issue, pages[].step empty. slower_routes' grew is never there for them */,
                           services: [{name, url, state}], resources: [{kind, parent, ref: string | null, data?: "none" | "masked" | "real" /* what of the parent's data it gets; real: as it is */}],
                           sleeping_usd_month, active_usd_hour, dashboard_url: string | null,
                           github: {comment, status, deployment},
                           head?: string /* the changeset it's for: statuses are about it (after pushes that touched only ignored paths its services run an earlier one) */,
-                          schema_changes?: string[] /* "+ …"/"- …": its Postgres schema against the parents' */,
+                          schema_changes?: string[] /* "+ …"/"- …": its Postgres schema against the parents'; on a public repo, to who can't write to it, "…" for each value (a default, a check, an enum's labels) */,
                           schema_risks?: string[] /* what in them would hurt production when it lands */,
                           schema_overlaps?: [branch, tables[]][] /* other open changes whose schema changes touch the same tables */,
                           release_checks?: "check" | "required" /* the project's rule for its release at each head */,
@@ -576,7 +577,7 @@ Preview = {state: "creating" | "running" | "sleeping" | "failed", url: string | 
                           expires_at?: number /* ms: when it goes (its TTL, or a keep, running out), once a day away */,
                           browser_checks?: [{service, name, state}] /* production's browser checks on this head: pending, passed or failed */,
                           browser_checks_read?: true /* they were read at this head (absent: not yet, which a required rule waits for; read and empty: production has none) */,
-                          served_secrets?: [{key, path}] /* its secret values its pages serve: names and where, never values */,
+                          served_secrets?: [{key, path}] /* its secret values its pages serve: names and where, never values; on a public repo, to who can't write to it, both empty */,
                           skipped?: {pages, stories, first_stories} /* what its screenshot run left out: pages past a run's ten, stories it didn't take (ids are its code's) */,
                           browser_checks_rule?: "check" | "required" /* the project's rule: the roll/browser-checks status; required also a blocker */,
                           sign_off?: {state: 'pending' | 'nobody' | 'waiting' | 'signed', required: boolean, head, signed?: string[], waiting?: string[]} /* the project's sign_off rule (roll previews' "A sign-off from the people you name"): the roll/sign-off status, who signed off on its preview at head and who is still asked, by roll handle */,
@@ -614,6 +615,7 @@ Change  = {id, repo_id, repo /* full name */, number /* per-repo, from 1 */, tit
            draft: bool,
            labels: string[] /* a GitHub pull request's, or set with PATCH; roll previews reads "preview" and "no-preview" */,
            checks: Check[], preview: Preview | null,
+           preview_teardown?: string /* what the project's teardown said when it failed as the preview went; to who can't write to the repo: "People who can write to the repository see why." */,
            landed_as: string | null, conflict: {paths, head} | null,
            ended_at?: number /* when it landed or was closed (set once as it ends, absent while open and on changes that ended before it was kept) */,
            ended_by?: string /* who closed or landed it by hand, by their name now (absent for an agent, the queue, the server) */,
@@ -946,11 +948,13 @@ Receipt    = {repo, change /* number */, id, head, said /* in a line or two */,
                             judged, right /* findings people judged lately in the repo */,
                             paused: bool /* too few were right: roll writes no tests by itself */},
               preview: {url: string | null, against /* the branch compared with */, new_errors,
-                        errors: [{service, title}], slower_routes: [{name, p50_ms, main_p50_ms}],
+                        errors: [{service, title? /* not on a public repo for a caller who can't write to it */}],
+                        slower_routes: [{name, p50_ms, main_p50_ms}],
                         replay: PreviewReplay | null} | null /* null while it wasn't compared */}
 PreviewReplay = {asked, differs /* requests asked of its preview and main's, and how many answered differently */,
                  differ: [{service, method, path, status /* 0: no answer */, main_status,
-                           removed?: string[] /* fields main's JSON answer has and this one hasn't */}] /* 10 at most */}
+                           removed?: string[] /* fields main's JSON answer has and this one hasn't */}] /* 10 at most; empty on a public repo
+                           for a caller who can't write to it */}
 SecondLook = {id, what: "old_tests" | "new_tests", state: "running" | "done" | "failed", changeset, asked_by,
               created_at, finished_at: number | null, error: string | null,
               result: null | {said /* in one line */, found: bool /* something for a person to look at */,
@@ -2291,10 +2295,10 @@ columns}]}, dashboard_url}`: how many columns of each of the project's parents i
 default (they look like people's data and the rules don't name them), each column counted once
 (docs/previews.md, "Safe by default"); never their names (the repo's readers may not read the
 resource's schema): the dashboard names them. A `preview` event is `{change, preview}`, with `preview: null` once it's gone
-(a reader's stream never says why a preview failed: `Preview.error`); a
+(a reader's stream has what a reader's `Change` has: never why a preview or its teardown failed); a
 preview environment that went with the project's `teardown` failing adds `teardown` (what the job
-said: its exit code and its output's tail, the change's code's words), and the pull request's
-comment says so too. `became` lists what the update reached that the change's preview wasn't
+said: its exit code and its output's tail, the change's code's words), the change has it as
+`preview_teardown`, and the pull request's comment says that it failed and links to the change. `became` lists what the update reached that the change's preview wasn't
 already at, at that head: `ready` (up; once a push, and again only after it went down, never when
 it wakes from sleep or its screenshot or cost changes), `failed` (once a push: its retries stay
 failed) and `visual_change` (a visual change waits for a review). It's absent when there's nothing new, so an automation that posts "the preview is
@@ -2984,7 +2988,8 @@ GET    /v1/code/agents/{owner}/automations/runs?automation=&status=&before=&limi
 GET    /v1/code/agents/{owner}/automations/runs/{run} → RunDetail {run, event}
        (a run for an issue someone who can't push opened, on a trigger that takes `anyone`'s,
        `trusted_author: false` in its data: `event.data` and `run.event` carry `outside: true`, and
-       so does each such run's `event` in the runs lists, for MCP's lockdown)
+       so does each such run's `event` in the runs lists, for MCP's lockdown). The owner's bot that can't
+       write to the event's repo reads a preview in it as on the change: that it failed, not why
 GET    /v1/code/agents/{owner}/automations/notices?before=&limit= → [Notice]
        the notify steps' notices, newest first (the newest 200 per owner are kept), 50 by default, at most
        200; `before` a notice's `at` (the next page). For a dashboard that wasn't open when they came.
