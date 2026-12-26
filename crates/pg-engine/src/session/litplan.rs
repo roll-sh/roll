@@ -391,15 +391,26 @@ impl Session {
                     true => uncounted(|| self.lit_replan(&u, &env.path)),
                     false => self.lit_replan(&u, &env.path),
                 };
-                // (Debug builds: what binding it again gives.)
+                // (Debug builds: what binding it again gives. A table's size that another session changes in between makes
+                // them differ: then both once more.)
                 #[cfg(debug_assertions)]
                 {
-                    let again = uncounted(|| self.lit_bind(&generic, types, &env.path)).0;
-                    match (&b, again) {
-                        (Some(b), Some(again)) => assert!(same_plan(&again.bq, b, &[], &[]), "re-planned {:?}", p.sql),
-                        (None, None) => {}
-                        (b, again) => panic!("re-planned {:?}: {} where binding gives {}", p.sql, b.is_some(), again.is_some()),
+                    let types: Vec<DataType> = types;
+                    let mut b = b.clone();
+                    let mut same = false;
+                    for _ in 0..5 {
+                        let again = uncounted(|| self.lit_bind(&generic, types.clone(), &env.path)).0;
+                        same = match (&b, &again) {
+                            (Some(b), Some(again)) => same_plan(&again.bq, b, &[], &[]),
+                            (None, None) => true,
+                            _ => false,
+                        };
+                        if same {
+                            break;
+                        }
+                        b = uncounted(|| self.lit_replan(&u, &env.path)).0;
                     }
+                    assert!(same, "re-planned {:?}: binding it gives another plan", p.sql);
                 }
                 (b.map(|bq| Bound { bq, unplanned: Some(u) }), reads)
             }

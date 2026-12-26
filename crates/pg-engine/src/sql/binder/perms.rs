@@ -93,11 +93,13 @@ impl Perms {
     }
 
     /// Whether what the statement was bound to is what its locks found: it was bound over the catalog
-    /// of the transaction's last lock, or a later one. (What another session commits after that
-    /// changes no relation the transaction has locked.)
+    /// of the transaction's last lock, or the one it reads now. (What another session commits after that
+    /// changes no relation the transaction has locked. A higher version alone says nothing: it may be of
+    /// DDL that was undone.)
     #[inline]
     pub fn current(&self, ctx: &ExecCtx) -> bool {
-        self.over.get() >= ctx.txn.borrow().locked_at()
+        let (over, txn) = (self.over.get(), ctx.txn.borrow());
+        over == txn.locked_at() || over == txn.catalog_version()
     }
 
     /// Whether it changes a relation's rows.

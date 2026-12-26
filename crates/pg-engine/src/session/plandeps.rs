@@ -166,13 +166,13 @@ impl Read {
 impl Reads {
     /// `b`'s, bound over `cat`, naming `named` besides. None: it is bound again after any DDL.
     pub(super) fn of(cat: &Catalog, b: &BoundQuery, named: Named) -> Option<Reads> {
-        if named.row_types || cat.view.is_some() {
+        if named.row_types || named.sql_bodies || named.absent || cat.view.is_some() {
             return None;
         }
         // (Rows routed to partitions, and an SQL function's own statements, go by the version they were
         // bound over (`PartRouting::over`, their `Perms`): they would be bound again at each execution.)
         let routed = |(o, m): &(u32, LockMode)| *m >= LockMode::RowExclusive && cat.tables.get(o).is_some_and(|t| t.partkey.is_some());
-        if b.perms.locks.iter().any(routed) || b.perms.funcs.iter().any(|f| cat.functions.get(f).is_some_and(|f| f.language == "sql")) {
+        if b.perms.locks.iter().any(routed) {
             return None;
         }
         let mut rels: Vec<u32> = (b.perms.locks.iter().map(|l| l.0)).chain(b.perms.rels.iter().map(|r| r.oid)).chain(named.rels).collect();
