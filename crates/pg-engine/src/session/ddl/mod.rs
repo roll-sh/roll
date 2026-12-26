@@ -43,6 +43,8 @@ mod publication;
 mod subscription;
 mod tblspc;
 mod stored;
+#[cfg(test)]
+mod stored_tests;
 mod tsearch;
 mod vacuum;
 #[doc(hidden)]
@@ -766,7 +768,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
     fn save(&mut self) -> Result<()> {
         self.reserve_names()?;
         self.lock_references()?;
-        self.prepare_save();
+        self.prepare_save()?;
         self.cat.dodge_array_type_names_since(&self.synced);
         self.check_new_type_usage()?;
         self.store(TxnState::set_catalog_from)
@@ -1187,14 +1189,14 @@ impl<'c, 'a> Ddl<'c, 'a> {
     /// Save with in-place catalog updates only (plain VACUUM's), which take no transaction
     /// id.
     fn save_inplace(&mut self) -> Result<()> {
-        self.prepare_save();
+        self.prepare_save()?;
         self.store(TxnState::set_catalog_inplace)
     }
 
-    fn prepare_save(&mut self) {
+    fn prepare_save(&mut self) -> Result<()> {
         extension::prune_members(&mut self.cat);
         let before = self.synced.clone();
-        self.qualify_new_exprs(&before);
+        self.qualify_new_exprs(&before)?;
         self.add_toast_tables(&before);
         self.apply_default_privileges(&before);
         self.prune_acls(&before);
@@ -1288,6 +1290,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
                 );
             }
         }
+        Ok(())
     }
 
     /// RecentXmin: the oldest transaction still running (ours included), or the next one

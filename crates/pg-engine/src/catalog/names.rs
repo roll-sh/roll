@@ -61,6 +61,8 @@ struct NamesAt {
 /// (`follow`: DDL of its own, or what a lock let in).
 pub struct CatalogNames {
     first: NamesAt,
+    /// That catalog's alone: a command's, still being edited (`over`).
+    fixed: bool,
     moved: AtomicBool,
     now: RwLock<Option<NamesAt>>,
 }
@@ -69,9 +71,17 @@ impl CatalogNames {
     pub fn new(catalog: Arc<Catalog>, search_path: impl Into<SearchPath>) -> Self {
         CatalogNames {
             first: NamesAt { catalog, search_path: search_path.into() },
+            fixed: false,
             moved: AtomicBool::new(false),
             now: RwLock::new(None),
         }
+    }
+
+    /// The names of `catalog`, whatever others commit meanwhile: what a command has made and not stored yet
+    /// is in no other. (They followed the transaction's catalog as that moved on: CREATE TABLE beside
+    /// another session's commit didn't find the sequence of its own serial column.)
+    pub fn over(catalog: Arc<Catalog>, search_path: impl Into<SearchPath>) -> Self {
+        CatalogNames { fixed: true, ..CatalogNames::new(catalog, search_path) }
     }
 
     #[inline]
@@ -87,6 +97,9 @@ macro_rules! names_at {
     ($(fn $name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
         impl NameResolver for CatalogNames {
             fn follow(&self, catalog: &Arc<Catalog>) {
+                if self.fixed {
+                    return;
+                }
                 *self.now.write() = Some(NamesAt { catalog: catalog.clone(), search_path: self.first.search_path.clone() });
                 self.moved.store(true, Ordering::Release);
             }
@@ -743,5 +756,23 @@ impl NameResolver for NamesAt {
         }
         let t = cat.tables.values().find(|t| t.rowtype == rowtype)?;
         t.columns.iter().filter(|c| !c.dropped).nth(i)?.domain
+    }
+}
+
+#[cfg(test)]
+mod over_tests {
+    use super::*;
+
+    /// Names over a catalog a command is editing don't follow the transaction's, which others' commits move on.
+    #[test]
+    fn names_over_an_edited_catalog_stay_with_it() {
+        let (mut edited, mut other) = (Catalog::default(), Catalog::default());
+        (edited.version, other.version) = (1, 2);
+        let (edited, other) = (Arc::new(edited), Arc::new(other));
+        let path: SearchPath = Arc::from(Vec::<String>::new());
+        let (of, over) = (CatalogNames::new(edited.clone(), path.clone()), CatalogNames::over(edited, path));
+        of.follow(&other);
+        over.follow(&other);
+        assert_eq!((of.catalog_version(), over.catalog_version()), (Some(2), Some(1)));
     }
 }

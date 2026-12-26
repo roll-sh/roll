@@ -49347,3 +49347,17 @@ key): then each row is looked at. All take the types from the columns, not from 
 `coerce_assign_to`, before the rows (18.6 folds the cast while planning, so 1e30 into bigint fails with no child there).
 `ri_casts`: the casts in the queries' texts (an error's CONTEXT), as generate_operator_clause writes them. Now 80 differ: which keys are
 accepted (18.6 refuses char(n) <- name and text <- "char", and takes cidr <- inet), jsonb 1 and 1.0 (index key format 5), two error positions.
+
+## New definitions keep no name as written (cand/a367-62, 2026-12-26)
+
+Security. A definition's names get their schemas when it is stored (`session/ddl/stored.rs`); where that failed, it was kept
+as written, and meant what its names mean on the search path of whoever uses it. Two ways there:
+- Beside another session's commit (since bc41d73470): the names in the catalog a command is making followed the
+  transaction's own as that moved on, which doesn't have the command's new objects. `CatalogNames::over` doesn't follow;
+  bind over a catalog with `Ddl::over`.
+- Always: a view of `SELECT * FROM f()`, `f` a SQL function that is inlined. Its body's star was recorded as the view's
+  (`RefLog::bodies` tells them apart). Such a view shows its star: `pg_get_viewdef(oid) ~ '\*'`; make it again.
+Now whatever goes wrong on the way fails the command. Not so where nothing is stored (`same_check`), and following a rename:
+a definition over a tree of tables can't be bound between two of its tables' renames (cand/a367-57 does them together).
+Open until -57: defaults of functions' arguments, of domains and of views' columns aren't given schemas.
+Test: `session/ddl/stored_tests.rs`, where another session commits between a command's catalog and the look-up.

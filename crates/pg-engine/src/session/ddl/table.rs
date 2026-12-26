@@ -4842,10 +4842,7 @@ impl Ddl<'_, '_> {
         };
         if matview {
             let names: Vec<String> = t.columns.iter().map(|c| c.name.clone()).collect();
-            let query = match self.normalized_view_query(q, &bq.cols, &names) {
-                Some(text) => text,
-                None => ast::deparse_stmt(q)?,
-            };
+            let query = self.normalized_view_query(q, &bq.cols, &names)?;
             let view = ViewDef {
                 oid,
                 schema,

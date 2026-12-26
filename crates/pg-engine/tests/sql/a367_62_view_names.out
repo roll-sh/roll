@@ -1,0 +1,152 @@
+> create schema a367_62
+-- CREATE SCHEMA
+
+> create schema a367_62_mine
+-- CREATE SCHEMA
+
+> set search_path = a367_62
+-- SET
+
+> create table t(a int, b text)
+-- CREATE TABLE
+
+> insert into t values (1, 'of the owner')
+-- INSERT 0 1
+
+> create function rs() returns setof a367_62.t language sql stable as 'select * from a367_62.t'
+-- CREATE FUNCTION
+
+> create function rt() returns table(x int, y text) language sql stable as 'select * from a367_62.t'
+-- CREATE FUNCTION
+
+> create view v as select * from rs()
+-- CREATE VIEW
+
+> create view v2 as select * from rs() r, lateral (select * from rt() where x = r.a) q
+-- CREATE VIEW
+
+> create view v3 as select (select count(*) from rs()) n, exists (select * from rs()) e
+-- CREATE VIEW
+
+> create materialized view m as select * from rs()
+-- SELECT 1
+
+> create function body() returns bigint begin atomic select count(*) from (select * from rs()) q; end
+-- CREATE FUNCTION
+
+> create table lg(a int, b text)
+-- CREATE TABLE
+
+> create rule r as on delete to lg do also insert into lg select * from rs()
+-- CREATE RULE
+
+> create policy p on lg using (exists (select * from rs() where rs.a = lg.a))
+-- CREATE POLICY
+
+> set search_path = a367_62_mine
+-- SET
+
+> create function rs() returns setof a367_62.t language sql stable as 'select -1, ''of somebody else'''
+-- CREATE FUNCTION
+
+> create function rt() returns table(x int, y text) language sql stable as 'select 1, ''of somebody else'''
+-- CREATE FUNCTION
+
+> select * from a367_62.v
+a:int4 | b:text
+1 | of the owner
+-- SELECT 1
+
+> select * from a367_62.v2
+a:int4 | b:text | x:int4 | y:text
+1 | of the owner | 1 | of the owner
+-- SELECT 1
+
+> select * from a367_62.v3
+n:int8 | e:bool
+1 | t
+-- SELECT 1
+
+> refresh materialized view a367_62.m
+-- REFRESH MATERIALIZED VIEW
+
+> select * from a367_62.m
+a:int4 | b:text
+1 | of the owner
+-- SELECT 1
+
+> select a367_62.body()
+body:int8
+1
+-- SELECT 1
+
+> delete from a367_62.lg
+-- DELETE 1
+
+> select * from a367_62.lg
+a:int4 | b:text
+-- SELECT 0
+
+> select viewname, definition from pg_views where schemaname = 'a367_62' order by 1
+viewname:name | definition:text
+v |  SELECT a,
+    b
+   FROM a367_62.rs() rs(a, b);
+v2 |  SELECT r.a,
+    r.b,
+    q.x,
+    q.y
+   FROM a367_62.rs() r(a, b),
+    LATERAL ( SELECT rt.x,
+            rt.y
+           FROM a367_62.rt() rt(x, y)
+          WHERE (rt.x = r.a)) q;
+v3 |  SELECT ( SELECT count(*) AS count
+           FROM a367_62.rs() rs(a, b)) AS n,
+    (EXISTS ( SELECT rs.a,
+            rs.b
+           FROM a367_62.rs() rs(a, b))) AS e;
+-- SELECT 3
+
+> select pg_get_viewdef('a367_62.m'), pg_get_function_sqlbody('a367_62.body'::regproc)
+pg_get_viewdef:text | pg_get_function_sqlbody:text
+ SELECT a,
+    b
+   FROM a367_62.rs() rs(a, b); | BEGIN ATOMIC
+ SELECT count(*) AS count
+    FROM ( SELECT rs.a,
+             rs.b
+            FROM a367_62.rs() rs(a, b)) q;
+END
+-- SELECT 1
+
+> select pg_get_ruledef(oid) from pg_rewrite where rulename = 'r'
+pg_get_ruledef:text
+CREATE RULE r AS
+    ON DELETE TO a367_62.lg DO  INSERT INTO a367_62.lg (a, b)  SELECT rs.a,
+            rs.b
+           FROM a367_62.rs() rs(a, b);
+-- SELECT 1
+
+> select pg_get_expr(polqual, polrelid) from pg_policy where polname = 'p'
+pg_get_expr:text
+(EXISTS ( SELECT rs.a,
+    rs.b
+   FROM a367_62.rs() rs(a, b)
+  WHERE (rs.a = lg.a)))
+-- SELECT 1
+
+> alter table a367_62.t add c int
+-- ALTER TABLE
+
+> select * from a367_62.v
+a:int4 | b:text
+1 | of the owner
+-- SELECT 1
+
+> set client_min_messages = warning
+-- SET
+
+> drop schema a367_62, a367_62_mine cascade
+-- DROP SCHEMA
+

@@ -1593,7 +1593,7 @@ impl<'a> ExecCtx<'a> {
     /// catalog as a DDL statement has changed it so far.
     pub fn child_over(&self, cat: Arc<Catalog>) -> ExecCtx<'_> {
         let mut c = self.child(self.params);
-        c.fmt.names = Some(Arc::new(CatalogNames::new(cat, self.search_path.clone())));
+        c.fmt.names = Some(Arc::new(CatalogNames::over(cat, self.search_path.clone())));
         c
     }
 

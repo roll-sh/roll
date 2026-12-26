@@ -1353,10 +1353,7 @@ impl Ddl<'_, '_> {
         };
         let deps = self.view_deps(q);
         let names: Vec<String> = cols.iter().map(|c| c.0.clone()).collect();
-        let query = match self.normalized_view_query(q, &bq.cols, &names) {
-            Some(text) => text,
-            None => ast::deparse_stmt(q)?,
-        };
+        let query = self.normalized_view_query(q, &bq.cols, &names)?;
         let view = ViewDef {
             oid,
             schema,
@@ -4155,7 +4152,7 @@ impl Ddl<'_, '_> {
             self.validate_function(&f, true, shape)?;
         }
         // A SQL-standard body names its objects for good (prosqlbody holds their oids).
-        let f = self.qualified_body(f);
+        let f = self.qualified_body(f)?;
         self.store_function(s, f, tag, (!atomic).then_some(shape))
     }
 
