@@ -517,6 +517,7 @@ impl Ddl<'_, '_> {
                 with_pos(err, ast::location(n))
             }
         })?;
+        b.check_perms()?;
         let before = self.ctx.catalog();
         let v = eval(&e, &[], self.ctx).map_err(|err| with_pos(err, ast::location(n)))?;
         // (A function the bound calls may run DDL: what it made stays.)
@@ -736,6 +737,8 @@ impl Ddl<'_, '_> {
             }
             let mut b = self.binder();
             let exprs = b.partition_key(parent, &leaf)?;
+            b.note_calls(&exprs);
+            b.check_perms()?;
             // (ATRewriteTable checks over the latest snapshot: rows a writer it waited
             // for committed count.)
             for (_, row) in self.table_rows_at(&leaf, true)? {

@@ -174,6 +174,7 @@ impl Builder {
             spread: false,
             ret: d.ret.clone(),
             strict: d.strict,
+            closed: false,
             volatility: 'i',
             imp: dummy,
             min_args: d.min_args,

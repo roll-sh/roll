@@ -3234,6 +3234,7 @@ fn binary_coercion_call(e: Expr, to: &DataType) -> Expr {
     }
     let from = e.ty();
     let def = crate::sql::func::FuncDef {
+        closed: false,
         oid: 0,
         name: BINARY_COERCION,
         args: vec![from],

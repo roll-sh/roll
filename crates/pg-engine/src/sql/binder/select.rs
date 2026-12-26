@@ -7493,6 +7493,7 @@ impl Binder<'_, '_> {
 fn const_srf(e: Expr) -> SrfCall {
     let ty = e.ty();
     let def = Arc::new(FuncDef {
+        closed: false,
         oid: 0,
         name: "?column?",
         args: vec![ty.clone()],
@@ -7522,6 +7523,7 @@ fn const_srf(e: Expr) -> SrfCall {
 /// The function `record_checked` is, from a record of type `from` to `to`.
 fn record_check_def(from: DataType, to: DataType) -> Arc<FuncDef> {
     Arc::new(FuncDef {
+        closed: false,
         oid: 0,
         name: "?column?",
         args: vec![from, DataType::Text],
@@ -7929,6 +7931,7 @@ fn grouping_expr(mask_col: usize, ng: usize, pos: &[usize]) -> Expr {
             .map(|p| Expr::Const(Value::Int4(*p as i32), DataType::Int4)),
     );
     let def = Arc::new(FuncDef {
+        closed: false,
         oid: 0,
         name: "grouping",
         args: vec![],
@@ -7962,6 +7965,7 @@ fn grouping_expr(mask_col: usize, ng: usize, pos: &[usize]) -> Expr {
 fn grouping_of_keys(groups: &[Expr], pos: &[usize]) -> Expr {
     let args: Vec<Expr> = pos.iter().map(|&p| Expr::Col(p, groups.get(p).map_or(DataType::Unknown, |g| g.ty()))).collect();
     let def = Arc::new(FuncDef {
+        closed: false,
         oid: 0,
         name: "GROUPING",
         args: vec![],

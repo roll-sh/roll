@@ -207,6 +207,7 @@ pub fn def(name: &str) -> Arc<FuncDef> {
                     spread: false,
                     ret: Ret::Fixed(T::Json),
                     strict: false,
+                    closed: false,
                     volatility: 's',
                     imp,
                     min_args: 0,

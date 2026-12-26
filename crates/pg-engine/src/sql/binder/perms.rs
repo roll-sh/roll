@@ -117,6 +117,11 @@ impl Perms {
         }
     }
 
+    /// The built-ins it calls that not everybody may (`ExecCtx::closed_asked`).
+    pub fn closed(&self) -> impl Iterator<Item = u32> + '_ {
+        self.funcs.iter().copied().filter(|f| *f < crate::catalog::FIRST_USER_OID && acl::restricted_proc(*f))
+    }
+
     /// What `other` needs, too.
     pub fn add(&mut self, other: &Perms) {
         for r in &other.rels {
@@ -428,6 +433,19 @@ impl Binder<'_, '_> {
         }
     }
 
+    /// The built-in functions `exprs` call, bound on their own account, are the statement's to run.
+    pub(crate) fn note_calls(&mut self, exprs: &[crate::sql::expr::Expr]) {
+        for e in exprs {
+            let mut called = Vec::new();
+            e.walk(&mut |x| {
+                if let crate::sql::expr::Expr::Call(d, ..) = x {
+                    called.push(d.oid);
+                }
+            });
+            called.into_iter().for_each(|oid| self.note_builtin_call(oid));
+        }
+    }
+
     pub(crate) fn require_function(&mut self, oid: u32) {
         if !self.perms.funcs.contains(&oid) {
             self.perms.funcs.push(oid);
@@ -698,6 +716,7 @@ pub fn check(perms: &Perms, ctx: &ExecCtx) -> Result<()> {
     // (The catalog by reference: a count every session's statements write, three times
     // a statement with the user and the database owner.)
     ctx.with_catalog(|cat| check_privileges(perms, cat, ctx))?;
+    ctx.closed_asked.borrow_mut().extend(perms.closed());
     check_xact_read_only(perms, ctx)
 }
 
@@ -931,4 +950,9 @@ fn recheck_child(planned: &crate::catalog::Catalog, oid: u32, perms: &Perms, ctx
         }
     }
     Ok(())
+}
+
+/// EXECUTE on function `oid`, of the current user.
+pub(crate) fn may_run(oid: u32, ctx: &ExecCtx) -> Result<()> {
+    check_privileges(&Perms { funcs: vec![oid], ..Perms::default() }, &ctx.catalog(), ctx)
 }

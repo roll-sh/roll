@@ -506,6 +506,7 @@ pub fn register(r: &mut Registry) {
             spread: false,
             ret: Ret::Fixed(res.ret.clone()),
             strict: d.strict,
+            closed: false,
             volatility: d.volatility,
             imp: d.imp,
             min_args: res.arg_types.len(),

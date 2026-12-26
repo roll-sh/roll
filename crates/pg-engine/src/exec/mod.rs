@@ -808,6 +808,9 @@ pub struct ExecCtx<'a> {
     /// (their permission checks note them): a view column Postgres computes with a function
     /// that can fail (pg_relation_is_updatable) fails only when read.
     pub sys_cols: RefCell<HashMap<u32, std::collections::BTreeSet<i16>>>,
+    /// The built-ins not everybody may run (`FuncDef::closed`) that the statement's start allowed: they aren't
+    /// asked for again as they run, whoever is the current user by then (a cursor's: until it is closed).
+    pub closed_asked: RefCell<Vec<u32>>,
     /// Inheritance children the statement planned that were dropped while it waited for
     /// their locks (find_inheritance_children leaves them out): scanned as empty.
     pub gone_rels: RefCell<std::collections::HashSet<u32>>,
@@ -1118,6 +1121,7 @@ pub struct Kept {
     ctes: HashMap<usize, Rc<RefCell<nodes::CteState>>>,
     work: HashMap<usize, Rc<Vec<Row>>>,
     enrs: Vec<Rc<Enr>>,
+    pub closed_asked: Vec<u32>,
 }
 
 /// What correlated SubPlans keep between their runs in a statement (`ExecCtx::subplans`).
@@ -1415,6 +1419,7 @@ impl<'a> ExecCtx<'a> {
             any_hash: RefCell::default(),
             scalar_hash: RefCell::default(),
             sys_cols: RefCell::default(),
+            closed_asked: RefCell::default(),
             gone_rels: RefCell::default(),
             routes_now: RefCell::default(),
             leaves_held: Cell::default(),
@@ -1505,6 +1510,7 @@ impl<'a> ExecCtx<'a> {
             ctes: std::mem::take(&mut *self.ctes.borrow_mut()),
             work: std::mem::take(&mut *self.work.borrow_mut()),
             enrs: self.enrs.borrow().clone(),
+            closed_asked: self.closed_asked.borrow().clone(),
         }
     }
 
@@ -1514,6 +1520,7 @@ impl<'a> ExecCtx<'a> {
         *self.ctes.borrow_mut() = k.ctes;
         *self.work.borrow_mut() = k.work;
         *self.enrs.borrow_mut() = k.enrs;
+        *self.closed_asked.borrow_mut() = k.closed_asked;
     }
 
     /// A context for running a nested statement (PL/pgSQL): same transaction, clock and
@@ -1580,6 +1587,7 @@ impl<'a> ExecCtx<'a> {
             any_hash: RefCell::default(),
             scalar_hash: RefCell::default(),
             sys_cols: RefCell::default(),
+            closed_asked: RefCell::default(),
             gone_rels: RefCell::default(),
             routes_now: RefCell::default(),
             leaves_held: Cell::default(),

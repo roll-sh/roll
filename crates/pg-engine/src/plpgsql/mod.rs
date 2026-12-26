@@ -5276,6 +5276,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                 self.cx().child(&[]).keep(),
             )
             .in_routine(&self.cx())?
+            .allowed(&perms)
             .with_params(vals.clone());
             Ok((Ok(lazy), cols, table, sql.clone(), backward))
         })();
@@ -5352,7 +5353,8 @@ impl<'c, 'a> Interp<'c, 'a> {
             coerce.clone(),
             self.cx().child(&[]).keep(),
         )
-        .in_routine(&self.cx())?;
+        .in_routine(&self.cx())?
+        .allowed(perms);
         Ok((Ok(lazy), cols, table, q.text.clone(), backward))
     }
 

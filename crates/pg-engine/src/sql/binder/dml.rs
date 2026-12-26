@@ -424,6 +424,9 @@ impl Binder<'_, '_> {
         let triggers = self.bound_triggers(t)?;
         let view = self.cat.views.contains_key(&t.oid);
         let part_check = self.partition_levels(t, None)?;
+        for l in part_check.iter().flat_map(|l| l.iter()) {
+            self.note_calls(&l.key);
+        }
         Ok(TableRules {
             table: t.clone(),
             defaults,

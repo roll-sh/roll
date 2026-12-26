@@ -93,6 +93,9 @@ pub struct FuncDef {
     pub spread: bool,
     pub ret: Ret,
     pub strict: bool,
+    /// A built-in PUBLIC may not run (pg_proc's initial ACL): asked for again where it runs, so that no
+    /// statement that forgot what it binds can run one.
+    pub closed: bool,
     /// 'i' immutable, 's' stable, 'v' volatile.
     pub volatility: char,
     pub imp: FnImpl,
@@ -121,6 +124,7 @@ impl FuncDef {
     /// named function and its operators. Only synthetic built-ins keep defaults.
     fn assign_builtin_oid(&mut self, oid: u32) {
         self.oid = oid;
+        self.closed = crate::catalog::acl::restricted_proc(oid);
         if let Some(sig) = builtin_signature(oid) {
             self.volatility = sig.volatility;
             self.strict = sig.strict;
@@ -145,6 +149,7 @@ impl FuncDef {
             spread: true,
             ret: self.ret.clone(),
             strict: self.strict,
+            closed: self.closed,
             volatility: self.volatility,
             imp: self.imp,
             srf: self.srf,
@@ -371,6 +376,7 @@ impl Registry {
             spread: false,
             ret,
             strict: true,
+            closed: false,
             volatility: 'i',
             imp,
             min_args: n,
@@ -438,6 +444,7 @@ impl Registry {
         // Keep explicit OIDs, including information_schema functions outside
         // pg_oids::PROCS. Parallel safety is looked up by this OID.
         d.oid = oid;
+        d.closed = crate::catalog::acl::restricted_proc(oid);
         d.min_args = sig.args.len() - sig.nargdefaults;
         self.add_func(d)
     }
@@ -1620,6 +1627,7 @@ pub fn candidate_def(oid: u32, args: Vec<DataType>, ret: DataType) -> Arc<FuncDe
         spread: false,
         ret: Ret::Fixed(ret),
         strict: true,
+        closed: false,
         volatility: 'i',
         imp: display_only,
         srf: None,
@@ -1643,6 +1651,7 @@ pub fn display_op(name: &str, args: Vec<DataType>, ret: DataType) -> Arc<FuncDef
         spread: false,
         ret: Ret::Fixed(ret),
         strict: true,
+        closed: false,
         volatility: 'i',
         imp: display_only,
         srf: None,
@@ -1662,6 +1671,7 @@ pub fn display_def(f: &crate::catalog::Function) -> Arc<FuncDef> {
         spread: false,
         ret: Ret::Fixed(f.ret.clone()),
         strict: f.strict,
+        closed: false,
         volatility: f.volatility,
         imp: display_only,
         min_args: f.args.len(),

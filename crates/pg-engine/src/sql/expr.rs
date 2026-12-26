@@ -1443,6 +1443,7 @@ fn eval_spread(
         items.len(),
     ));
     vals.extend(items);
+    asked(def, ctx)?;
     (def.imp)(
         &vals,
         &FnCtx {
@@ -1452,6 +1453,15 @@ fn eval_spread(
             coll: def.coll.as_deref(),
         },
     )
+}
+
+/// Whether the current user may run `def`, if it isn't everybody's (`FuncDef::closed`).
+#[inline]
+pub(crate) fn asked(def: &FuncDef, ctx: &ExecCtx) -> Result<()> {
+    if def.closed && !ctx.closed_asked.borrow().contains(&def.oid) {
+        crate::sql::binder::perms::may_run(def.oid, ctx)?;
+    }
+    Ok(())
 }
 
 /// Evaluate `e` over `row`.
@@ -1532,6 +1542,7 @@ fn eval_here(e: &Expr, row: &[Value], ctx: &ExecCtx) -> Result<Value> {
                             .any(|v| matches!(v, Value::Range(_) | Value::Multirange(_)))
                 })
                 .map(|c| crate::types::range::under(Some(c.clone())));
+            asked(def, ctx)?;
             let v = (def.imp)(
                 vals,
                 &FnCtx {
@@ -2444,6 +2455,7 @@ pub fn dropped_column(attnum: i16, sibling: Expr, sibling_name: &str, ty: DataTy
         spread: false,
         ret: super::func::Ret::Fixed(ty.clone()),
         strict: false,
+        closed: false,
         volatility: 'v',
         imp: raise,
         min_args: 3,
@@ -2497,6 +2509,7 @@ pub fn raising(err: Error, ty: DataType) -> Expr {
         spread: false,
         ret: super::func::Ret::Fixed(ty.clone()),
         strict: false,
+        closed: false,
         volatility: 'v',
         imp: raise,
         min_args: 3,

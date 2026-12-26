@@ -327,10 +327,13 @@ impl Binder<'_, '_> {
             };
             parts.push((bound, target));
         }
+        // (FormPartitionKeyDatum sets the key's expressions up for the rows it routes.)
+        let exprs = self.partition_key(p, root)?;
+        self.note_calls(&exprs);
         Ok(PartRouter {
             table: p.clone(),
             strategy: key.strategy,
-            key: self.partition_key(p, root)?,
+            key: exprs,
             key_names,
             types: self.partition_types(p),
             parts,

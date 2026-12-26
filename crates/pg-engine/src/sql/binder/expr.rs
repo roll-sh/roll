@@ -7907,7 +7907,7 @@ impl Binder<'_, '_> {
                     // Without VARIADIC in the call, a variadic function takes its trailing
                     // arguments as the array's elements (at least one; else the default).
                     let expand = c.is_variadic() && !variadic && types.len() >= ps.len();
-                    Arc::new(FuncDef {
+                    Arc::new(FuncDef { closed: false,
                         oid: c.oid,
                         name: "",
                         args: ps.iter().map(|p| p.1.clone()).collect(),
@@ -8567,7 +8567,7 @@ impl Binder<'_, '_> {
             .flatten()
             .or_else(|| crate::ext::native::lookup(bin, &fdef.body))?;
         let args: Vec<DataType> = fdef.args.iter().map(|a| a.1.clone()).collect();
-        Some(FuncDef {
+        Some(FuncDef { closed: false,
             oid: fdef.oid,
             name: func::intern(&fdef.name),
             min_args: args.len(),
@@ -10676,7 +10676,7 @@ pub fn check_folds(e: &Expr, ctx: &crate::exec::ExecCtx) -> Result<()> {
 /// `(value, key, element)`).
 pub(crate) fn native_subscript_def(imp: func::FnImpl, args: Vec<DataType>, strict: bool) -> Arc<FuncDef> {
     let ret = args[0].clone();
-    Arc::new(FuncDef {
+    Arc::new(FuncDef { closed: false,
         oid: 0,
         name: "subscript",
         min_args: args.len(),

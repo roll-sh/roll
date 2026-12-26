@@ -4213,6 +4213,7 @@ pub fn start_srf(call: &SrfCall, row: &[Value], scan: bool, ctx: &ExecCtx) -> Re
         args: &call.args,
         coll: call.func.coll.as_deref(),
     };
+    crate::sql::expr::asked(&call.func, ctx)?;
     match call.func.srf {
         Some(f) => f(&args, &fc),
         None => {

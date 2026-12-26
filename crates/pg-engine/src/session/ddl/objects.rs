@@ -3081,13 +3081,14 @@ impl Ddl<'_, '_> {
                 && !f.procedure
                 && f.args.iter().map(|a| &a.1).eq(args.iter())
         }) {
-            Some(f) => Some((f.ret.clone(), f.volatility)),
+            Some(f) => Some((f.oid, f.ret.clone(), f.volatility)),
             None if parts.len() == 1 || parts[0] == "pg_catalog" => crate::sql::func::registry()
                 .funcs
                 .get(name.as_str())
                 .and_then(|v| v.iter().find(|d| !d.variadic && d.args == args))
                 .map(|d| {
                     (
+                        d.oid,
                         if let crate::sql::func::Ret::Fixed(t) = &d.ret {
                             t.clone()
                         } else {
@@ -3098,7 +3099,7 @@ impl Ddl<'_, '_> {
                 }),
             None => None,
         };
-        let Some((ret, volatility)) = found else {
+        let Some((oid, ret, volatility)) = found else {
             return Err(Error::new(
                 code::UNDEFINED_FUNCTION,
                 format!("function {shown} does not exist"),
@@ -3116,6 +3117,8 @@ impl Ddl<'_, '_> {
                 format!("range subtype diff function {shown} must be immutable"),
             ));
         }
+        // (findRangeSubtypeDiffFunction: ANALYZE and indexes will run it.)
+        self.require_execute(oid, &name)?;
         Ok(name)
     }
 

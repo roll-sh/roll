@@ -42256,6 +42256,16 @@ a ruled statement's WHERE stays a SubPlan where 18.6 joins it. Golden a365_rules
 - A view whose query gives its relation's columns other names (`FROM t q(x, y)`), or names them by schema, or whose relation was renamed since, is written through. Goldens a365_rules_rights, a365_rules_between.
 Open: a SQL function's DELETE on a relation with a DO ALSO rule is refused ("DO ALSO rules are not supported .."), it is bound as a WITH item; 18.6 runs it.
 
+## Built-ins not everybody may run (agent 365, cand/a365-38, 2026-12-26)
+
+- **EXECUTE q (pg_switch_wal()) ran for anybody**, so did any of the 66 built-ins whose EXECUTE initdb takes from PUBLIC, wherever a command bound an expression and didn't ask for what it had
+  noted: EXECUTE's parameters, COPY FROM's WHERE, partition bounds, a partition's check. They ask now (`check_perms`), and the function itself does (`FuncDef::closed`, `expr::asked`): a place
+  that forgets can't run one.
+- As ExecInitFunc, a statement asks at its start, for who is the current user then. What it allowed (`ExecCtx::closed_asked`) isn't asked again as rows come: a cursor a SECURITY DEFINER function
+  opened, SET ROLE between DECLARE and FETCH (`Lazy::allowed`).
+- CREATE TYPE .. AS RANGE asks for EXECUTE on SUBTYPE_DIFF (findRangeSubtypeDiffFunction): ANALYZE and indexes run it, as whoever they run for.
+Golden a365_closed_functions. Open (cand/a365-35b): users' own functions in a partition key, and an IMMUTABLE one over constants, which runs while the statement is planned, before anybody asks.
+
 ## Which row-security policies a write is under (agent 365, cand/a365-31, 2026-12-25)
 
 `tests/sql/a365_row_security.sql` is the table of get_row_security_policies: every policy has a bit of a column for USING and one for
