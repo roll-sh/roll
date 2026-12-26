@@ -426,8 +426,10 @@ impl Client {
             }
             76..92 => {
                 self.soon("BEGIN", c.query_drop("BEGIN")).await?;
-                // Its snapshot is of its first read, whatever happened to the node since.
+                // With a lock (of a row there isn't) it stays where it is, while others go where the
+                // database goes. Its snapshot is of its first plain read, whatever happened since.
                 if self.rng.gen_bool(0.7) {
+                    self.soon("a lock", c.query_drop("SELECT k FROM acc WHERE k = 99 FOR UPDATE")).await?;
                     sleep(MS * self.rng.gen_range(0..2500)).await;
                 }
                 let first = self.read(c, "SELECT k, v, m FROM acc".into()).await?;
