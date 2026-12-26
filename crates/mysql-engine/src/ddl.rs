@@ -437,7 +437,7 @@ fn literal_value(l: &Literal, negative: bool, env: &Env) -> Result<(Value, Type)
         Literal::Decimal(s) => {
             let (d, _) = Decimal::parse(s.as_bytes()).ok_or_else(|| Error::new(1367, format!("Illegal DECIMAL '{s}' value found during parsing")))?;
             let ty = Type::decimal((d.int_digits() + d.scale() as u32).max(1), d.scale());
-            (Value::Decimal(if negative { d.neg() } else { d }), ty)
+            (Value::Decimal(if negative { -d } else { d }), ty)
         }
         Literal::Float(s) => {
             let v: f64 = s.parse().map_err(|_| Error::new(1367, format!("Illegal double '{s}' value found during parsing")))?;

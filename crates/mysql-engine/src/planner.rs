@@ -476,7 +476,8 @@ impl Ask<'_> {
             As::DateTime => ty.has_date() && (other.ty.has_date() || other.ty.is_string()) && !(ty.kind == Kind::Date && other.ty.kind != Kind::Date),
             As::Time => ty.kind == Kind::Time && other.ty.kind == Kind::Time,
             As::Real => ty.kind == Kind::Double,
-            As::Null | As::Json => false,
+            // A YEAR is compared by rules of its own for two digits.
+            As::Null | As::Json | As::Year => false,
         };
         (known && same && movable(other)).then_some((op, other))
     }

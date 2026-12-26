@@ -20,6 +20,7 @@ mod dml;
 mod engine;
 mod error;
 mod exec;
+mod explain;
 mod family;
 mod info;
 mod names;

@@ -56,7 +56,8 @@ impl Binder<'_> {
             Over::Spec(s) => s.clone(),
         };
         let Some(base) = &spec.base else { return Ok(spec) };
-        let base = self.window_spec(&Over::Spec(named(self.block(), base)?), depth + 1)?;
+        let base = Over::Spec(named(self.block(), base)?);
+        let base = self.window_spec(&base, depth + 1)?;
         if !spec.partition_by.is_empty() {
             return Err(Error::new(3581, "A window which depends on another cannot define partitioning.").into());
         }
