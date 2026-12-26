@@ -4,7 +4,7 @@
 //! block* · filter* · index          each sealed: zstd, then a checksum
 //! ```
 //!
-//! - A **block** has about 32 KiB of entries. In it a key leaves out what it shares with the
+//! - A **block** has about 32 KiB of entries ([`crate::StoreOptions::block_bytes`]). In it a key leaves out what it shares with the
 //!   one before; an entry is (key, version, kind, value), keys ascending, a key's versions
 //!   newest first and never in two blocks.
 //! - A **filter** is a Bloom filter over the keys of 64 blocks.
@@ -26,7 +26,6 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use xxhash_rust::xxh3::xxh3_64;
 
-pub const BLOCK_BYTES: usize = 32 << 10;
 const FILTER_BLOCKS: usize = 64;
 /// A table or an index up to this size may be kept in the manifest.
 pub const INLINE: usize = 16 << 10;
@@ -483,9 +482,9 @@ impl Filter {
     }
 }
 
-/// Makes a table in memory: a table is as large as the store lets one get, 32 MiB.
-#[derive(Default)]
+/// Makes a table in memory.
 pub struct TableWriter {
+    block_bytes: usize,
     out: Vec<u8>,
     block: Vec<u8>,
     rows: u32,
@@ -500,6 +499,23 @@ pub struct TableWriter {
 }
 
 impl TableWriter {
+    pub fn new(block_bytes: usize) -> Self {
+        Self {
+            block_bytes,
+            out: Vec::new(),
+            block: Vec::new(),
+            rows: 0,
+            last: Vec::new(),
+            first: Vec::new(),
+            hashes: Vec::new(),
+            filters: Vec::new(),
+            index: Index::default(),
+            total: 0,
+            versions: None,
+            large: BTreeMap::new(),
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.total == 0
     }
@@ -512,7 +528,7 @@ impl TableWriter {
     /// Keys ascending, a key's versions newest first.
     pub fn add(&mut self, key: &[u8], version: u64, value: &Value) -> Result<()> {
         let new_key = self.total == 0 || self.last != key;
-        if new_key && self.block.len() >= BLOCK_BYTES {
+        if new_key && self.block.len() >= self.block_bytes {
             self.end_block()?;
         }
         if self.total == 0 {

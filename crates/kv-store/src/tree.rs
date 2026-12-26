@@ -19,10 +19,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-/// A table's size as stored, about.
-pub const TABLE_BYTES: u64 = 32 << 20;
-/// Level 1 gets this large.
-const LEVEL_BYTES: u64 = 256 << 20;
+/// The first deep level gets as large as this many tables.
+const LEVEL_TABLES: u64 = 8;
 /// Level 0 is merged down once it has this many runs.
 const LEVEL0_RUNS: usize = 4;
 /// Indexes kept in the manifest, all together.
@@ -163,7 +161,7 @@ impl Levels {
     }
 
     /// What to merge next, if anything.
-    pub fn pick(&self, oldest: u64) -> Option<Job> {
+    pub fn pick(&self, oldest: u64, table_bytes: usize) -> Option<Job> {
         let size = |r: &Run| r.iter().map(|t| t.meta.size).sum::<u64>();
         let under = |level: usize, from: &Bytes, to: &Bytes| -> Vec<Arc<Table>> {
             self.deep.get(level).map_or_else(Vec::new, |r| r.iter().filter(|t| t.overlaps(from, to)).cloned().collect())
@@ -182,7 +180,7 @@ impl Levels {
             let (from, to) = (t.meta.first.clone(), crate::after(&t.meta.last));
             Job { above: vec![Arc::new(vec![t.clone()])], under: under(level + 1, &from, &to), level: level + 1, from, to }
         };
-        let mut most = LEVEL_BYTES;
+        let mut most = LEVEL_TABLES * table_bytes as u64;
         for (level, run) in self.deep.iter().enumerate() {
             if size(run) > most {
                 // The table that costs least to move.
@@ -358,8 +356,7 @@ impl Keep {
 pub struct Out<'a> {
     pub cache: &'a Arc<Cache>,
     pub tenant: &'a tenant_log::Tenant,
-    /// Values from this size go to an object of their own.
-    pub large_value: usize,
+    pub options: &'a crate::StoreOptions,
     /// Objects of large values that are mostly unused: what is used of them moves.
     pub sparse: HashSet<String>,
     /// The sizes of the objects of large values the input uses.
@@ -378,7 +375,7 @@ pub async fn write(heads: Vec<Head>, keep: Option<&Keep>, out: &Out<'_>) -> Resu
     let mut merge = Merge::new(heads, false);
     let (mut key, mut versions) = (Vec::new(), Vec::new());
     let mut tables = Vec::new();
-    let mut table = TableWriter::default();
+    let mut table = TableWriter::new(out.options.block_bytes);
     let mut large = LargeWriter { out, object: None, bytes: Vec::new() };
     let mut blocks = 0;
     while merge.next_all(&mut key, &mut versions).await? {
@@ -390,22 +387,22 @@ pub async fn write(heads: Vec<Head>, keep: Option<&Keep>, out: &Out<'_>) -> Resu
         if versions.is_empty() {
             continue;
         }
-        if table.size() as u64 >= TABLE_BYTES {
+        if table.size() >= out.options.table_bytes {
             large.flush().await?;
-            tables.push(store(std::mem::take(&mut table), out).await?);
+            tables.push(store(std::mem::replace(&mut table, TableWriter::new(out.options.block_bytes)), out).await?);
         }
         for (version, value) in versions.drain(..) {
             let version = if out.unversioned { 0 } else { version };
             let value = match value {
-                Value::Put(b) if b.len() >= out.large_value => Value::Large(large.add(&b).await?),
+                Value::Put(b) if b.len() >= out.options.large_value => Value::Large(large.add(&b).await?),
                 Value::Large(l) if out.sparse.contains(&*l.object) => Value::Large(large.add(&read_large(out.cache, &l).await?).await?),
                 v => v,
             };
             table.add(&key, version, &value)?;
         }
         // Packing a block is a good moment to let others run.
-        if table.size() / BLOCK_BYTES != blocks {
-            blocks = table.size() / BLOCK_BYTES;
+        if table.size() >> 15 != blocks {
+            blocks = table.size() >> 15;
             tokio::task::yield_now().await;
         }
     }
@@ -445,7 +442,7 @@ impl LargeWriter<'_> {
         let stored = seal(value)?;
         let l = crate::codec::Large { object, offset: self.bytes.len() as u64, stored: stored.len().try_into()?, raw: value.len().try_into()? };
         self.bytes.extend_from_slice(&stored);
-        if self.bytes.len() as u64 >= TABLE_BYTES {
+        if self.bytes.len() >= self.out.options.table_bytes {
             self.flush().await?;
         }
         Ok(l)

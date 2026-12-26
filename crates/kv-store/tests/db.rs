@@ -1,0 +1,354 @@
+//! What a database costs awake and asleep, and what survives.
+
+mod common;
+use common::*;
+use kv_store::*;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::time::Duration;
+use tokio::time::Instant;
+
+fn begin(db: &Db) -> Tx {
+    db.begin(TxOptions::default()).unwrap()
+}
+
+/// `n` rows of about 100 bytes that don't pack well, in transactions of 1,000.
+async fn fill(db: &Db, n: u32) {
+    for from in (0..n).step_by(1000) {
+        let tx = begin(db);
+        for i in from..(from + 1000).min(n) {
+            tx.load(key(i), Some(noise(i, 100))).await.unwrap();
+        }
+        tx.commit().await.unwrap();
+    }
+}
+
+fn noise(seed: u32, n: usize) -> bytes::Bytes {
+    let mut x = u64::from(seed) + 1;
+    (0..n)
+        .map(|_| {
+            x = x.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+            (x >> 56) as u8
+        })
+        .collect::<Vec<_>>()
+        .into()
+}
+
+/// The clock only moves by the requests to storage that wait for each other.
+#[tokio::test(start_paused = true)]
+async fn a_sleeping_database_answers_after_three_round_trips() {
+    let trip = Duration::from_millis(100);
+    for (rows, options) in [(10, StoreOptions::default()), (60_000, StoreOptions { table_bytes: 1 << 20, ..Default::default() })] {
+        let (bucket, store, db) = database(options.clone()).await;
+        fill(&db, rows).await;
+        db.close().await.unwrap();
+        drop((db, store));
+        let (_, store) = node(&bucket, options).await;
+        bucket.faults.lock().latency = trip;
+        let began = Instant::now();
+        let db = store.open("mysql/a").await.unwrap();
+        assert_eq!(begin(&db).get(&key(7)).await.unwrap(), Some(noise(7, 100)));
+        let trips = began.elapsed().as_millis() / trip.as_millis();
+        assert!(trips <= 3, "{trips} round trips with {rows} rows");
+        // A second row, and a row that isn't there, are one more at most.
+        let began = Instant::now();
+        begin(&db).get(&key(rows / 2)).await.unwrap().unwrap();
+        begin(&db).get(&key(rows + 1)).await.unwrap();
+        assert!(began.elapsed() <= trip, "{:?}", began.elapsed());
+    }
+}
+
+#[tokio::test]
+async fn an_idle_node_has_nothing_and_asks_for_nothing() {
+    let bucket = Bucket::new(1, Faults::default());
+    let (log, store) = node(&bucket, StoreOptions::default()).await;
+    for n in 0..300 {
+        let id = format!("mysql/{n}");
+        store.create(&id, DAY).await.unwrap();
+        let db = store.open(&id).await.unwrap();
+        let tx = begin(&db);
+        insert(&tx, 1, "a").await.unwrap();
+        tx.commit().await.unwrap();
+        assert!(matches!(db.close().await, Ok(())));
+    }
+    let s = store.stats();
+    assert_eq!((s.open_databases, s.unflushed_bytes, s.cache.memory_bytes), (0, 0, 0));
+    let before = log.stats();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(log.stats(), before);
+}
+
+#[tokio::test]
+async fn an_awake_database_that_does_nothing_asks_for_nothing() {
+    let bucket = Bucket::new(1, Faults::default());
+    let (log, store) = node(&bucket, StoreOptions::default()).await;
+    store.create("mysql/a", DAY).await.unwrap();
+    let db = store.open("mysql/a").await.unwrap();
+    fill(&db, 100).await;
+    let before = log.stats();
+    let tx = begin(&db);
+    tx.get(&key(1)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(log.stats(), before);
+}
+
+#[tokio::test]
+async fn counters_are_never_rolled_back() {
+    let (bucket, store, db) = database(StoreOptions::default()).await;
+    let c = db.counter(7).await.unwrap();
+    assert_eq!(c.next(), 1);
+    assert_eq!(c.take(3, 1, 1, u64::MAX), Some(1));
+    let tx = begin(&db);
+    insert(&tx, 1, "a").await.unwrap();
+    tx.rollback();
+    c.at_least(9);
+    assert_eq!(c.take(1, 1, 1, u64::MAX), Some(10));
+    // Only up to what the column holds.
+    assert_eq!(c.take(2, 1, 1, 11), None);
+    assert_eq!(c.take(1, 1, 1, 11), Some(11));
+    // Every tenth, from the third.
+    assert_eq!(c.take(2, 10, 3, u64::MAX), Some(13));
+    assert_eq!(c.next(), 24);
+    // Any commit keeps them; then a crash.
+    let tx = begin(&db);
+    insert(&tx, 1, "a").await.unwrap();
+    tx.commit().await.unwrap();
+    drop((c, db, store));
+    let (_, store) = node(&bucket, StoreOptions::default()).await;
+    let db = store.open("mysql/a").await.unwrap();
+    let c = db.counter(7).await.unwrap();
+    assert_eq!(c.next(), 24);
+    // Without a commit, closing does.
+    c.take(1, 1, 1, u64::MAX);
+    db.close().await.unwrap();
+    let db = store.open("mysql/a").await.unwrap();
+    assert_eq!(db.counter(7).await.unwrap().next(), 25);
+}
+
+#[tokio::test]
+async fn a_transaction_nobody_uses_ends() {
+    let (_b, _s, db) = database(StoreOptions { tx_idle: Duration::from_millis(100), ..Default::default() }).await;
+    let tx = begin(&db);
+    insert(&tx, 1, "a").await.unwrap();
+    assert!(matches!(db.close().await, Err(Error::Busy(1))));
+    // Another waits for it, which isn't being idle.
+    let other = begin(&db);
+    assert_eq!(insert(&other, 1, "b").await.unwrap(), Inserted::Yes);
+    assert!(matches!(tx.get(&key(1)).await, Err(Error::Ended(_))));
+    assert!(matches!(tx.commit().await, Err(Error::Ended(_))));
+    other.commit().await.unwrap();
+    assert_eq!(all(&begin(&db)).await, [(key(1), "b".into())]);
+}
+
+#[tokio::test]
+async fn a_database_taken_over_is_gone_here() {
+    let (bucket, _store, db) = database(StoreOptions::default()).await;
+    fill(&db, 10).await;
+    let (_, there) = node(&bucket, StoreOptions::default()).await;
+    let new = there.open("mysql/a").await.unwrap();
+    let tx = begin(&db);
+    insert(&tx, 100, "lost").await.unwrap();
+    assert!(matches!(tx.commit().await, Err(Error::Gone(_))));
+    tokio::time::timeout(Duration::from_secs(5), db.gone()).await.unwrap();
+    assert!(matches!(db.begin(TxOptions::default()), Err(Error::Gone(_))));
+    assert_eq!(all(&begin(&new)).await.len(), 10);
+}
+
+/// 5 MB of changes with 256 KB of memory: undone in part, seen by itself, locked for others, and
+/// there after a crash.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transaction_larger_than_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = StoreOptions { tx_memory: 256 << 10, spill_dir: Some(dir.path().into()), ..Default::default() };
+    let (bucket, store, db) = database(options.clone()).await;
+    fill(&db, 1000).await;
+    let tx = begin(&db);
+    let n = 40_000;
+    for i in 0..n / 2 {
+        if i < 1000 { tx.update(key(i), noise(i + 1, 100)).await.unwrap() } else { drop(insert(&tx, i, noise(i + 1, 100)).await.unwrap()) }
+    }
+    let half = tx.savepoint();
+    for i in n / 2..n {
+        insert(&tx, i, noise(i, 100)).await.unwrap();
+    }
+    tx.update(key(5), "undone".into()).await.unwrap();
+    assert_eq!(all(&tx).await.len(), n as usize);
+    tx.rollback_to(half).unwrap();
+    assert_eq!(tx.get(&key(5)).await.unwrap(), Some(noise(6, 100)));
+    assert_eq!(all(&tx).await.len(), n as usize / 2);
+    // Others wait for its rows, on disk or not, and see nothing of it.
+    let other = db.begin(TxOptions { lock_wait: Duration::from_millis(20), ..Default::default() }).unwrap();
+    for i in [3, 1500, n / 2 - 1] {
+        assert!(matches!(other.get_locked(&index(), &key(i), LockMode::Shared, OnLocked::NoWait).await, Err(Error::NoWait)), "{i}");
+        assert!(matches!(insert(&other, i, "x").await, Err(Error::LockWaitTimeout)), "{i}");
+    }
+    let mut scan = other
+        .scan_locked(LockScan { index: index(), range: KeyRange::new(key(990), key(5000)), direction: Direction::Forward, mode: LockMode::Shared, on_locked: OnLocked::SkipLocked, semi_consistent: false })
+        .unwrap();
+    assert_eq!(scan.next().await.unwrap(), None);
+    drop(scan);
+    assert_eq!(all(&other).await.len(), 1000);
+    other.rollback();
+    tx.commit().await.unwrap();
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "files are left");
+    drop((db, store));
+    let (_, store) = node(&bucket, options).await;
+    let rows = all(&begin(&store.open("mysql/a").await.unwrap())).await;
+    assert_eq!(rows.len(), n as usize / 2);
+    assert!(rows.iter().enumerate().all(|(i, r)| *r == (key(i as u32), noise(i as u32 + 1, 100))));
+}
+
+#[tokio::test]
+async fn a_transaction_that_may_not_spill_is_refused() {
+    let (_b, _s, db) = database(StoreOptions { tx_memory: 10 << 10, ..Default::default() }).await;
+    let tx = begin(&db);
+    let mut n = 0;
+    let e = loop {
+        match insert(&tx, n, noise(n, 1000)).await {
+            Ok(_) => n += 1,
+            Err(e) => break e,
+        }
+    };
+    assert!(matches!(e, Error::TooLarge(_)), "{e}");
+    tx.rollback();
+    assert_eq!(all(&begin(&db)).await, []);
+}
+
+#[tokio::test]
+async fn large_values_are_read_only_when_asked_for() {
+    let (bucket, store, db) = database(StoreOptions::default()).await;
+    let tx = begin(&db);
+    for i in 0..20 {
+        insert(&tx, i, noise(i, 200_000)).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    db.close().await.unwrap();
+    drop((db, store));
+    let (log, store) = node(&bucket, StoreOptions::default()).await;
+    let db = store.open("mysql/a").await.unwrap();
+    let tx = begin(&db);
+    assert_eq!(rows(&tx, index().into(), ScanOptions { keys_only: true, ..Default::default() }).await.len(), 20);
+    assert!(log.stats().bytes_got < 50_000, "{:?}", log.stats());
+    assert_eq!(tx.get(&key(3)).await.unwrap(), Some(noise(3, 200_000)));
+    assert_eq!(all(&tx).await[19].1, noise(19, 200_000));
+}
+
+#[tokio::test]
+async fn an_estimate_is_near_the_truth_and_reads_no_rows() {
+    let options = StoreOptions { table_bytes: 1 << 20, ..Default::default() };
+    let (bucket, store, db) = database(options.clone()).await;
+    fill(&db, 50_000).await;
+    db.close().await.unwrap();
+    drop((db, store));
+    let (log, store) = node(&bucket, options).await;
+    let db = store.open("mysql/a").await.unwrap();
+    for (from, to) in [(0, 50_000), (10_000, 20_000), (49_000, 60_000)] {
+        let e = db.estimate(&KeyRange::new(key(from), key(to))).await.unwrap();
+        let truth = f64::from(to.min(50_000) - from);
+        assert!((e.rows as f64 / truth - 1.0).abs() < 0.3, "{from}..{to}: {e:?}");
+    }
+    assert!(log.stats().bytes_got < 1 << 20, "{:?}", log.stats());
+}
+
+/// Old versions, deleted rows and dropped tables don't stay.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_nobody_can_see_goes() {
+    let options = StoreOptions { memtable_bytes: 256 << 10, table_bytes: 128 << 10, ..Default::default() };
+    let (_b, _s, db) = database(options).await;
+    // A reader keeps what it began with.
+    fill(&db, 2000).await;
+    let old = begin(&db);
+    let before = all(&old).await;
+    for _ in 0..10 {
+        fill(&db, 2000).await;
+    }
+    let tx = begin(&db);
+    for i in 0..2000 {
+        tx.delete(key(i)).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    db.flush().await.unwrap();
+    assert_eq!(all(&old).await, before);
+    assert_eq!(all(&begin(&db)).await, []);
+    drop(old);
+    let tx = begin(&db);
+    tx.drop_range(&index()).unwrap();
+    tx.load(vec![2, 1].into(), Some("next".into())).await.unwrap();
+    tx.commit().await.unwrap();
+    db.flush().await.unwrap();
+    // Merging goes on in the background.
+    let gone = async {
+        while db.estimate(&KeyRange::new(vec![1], vec![2])).await.unwrap().rows > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), gone).await.unwrap();
+    assert_eq!(begin(&db).get(&[2, 1]).await.unwrap(), Some("next".into()));
+}
+
+/// KILL QUERY: a wait that is given up leaves the queue, and the transaction goes on.
+#[tokio::test]
+async fn a_statement_can_be_dropped_while_it_waits() {
+    let (_b, _s, db) = database(StoreOptions::default()).await;
+    fill(&db, 3).await;
+    let (a, b, c) = (begin(&db), begin(&db), begin(&db));
+    a.update(key(1), "a".into()).await.unwrap();
+    b.update(key(2), "b".into()).await.unwrap();
+    let start = b.statement();
+    assert!(tokio::time::timeout(Duration::from_millis(20), b.update(key(1), "b".into())).await.is_err());
+    b.rollback_to(start).unwrap();
+    // `b` would be in `c`'s way otherwise.
+    let done = AtomicBool::new(false);
+    let waits = async {
+        c.update(key(1), "c".into()).await.unwrap();
+        done.store(true, Relaxed);
+    };
+    let ends = async {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!done.load(Relaxed));
+        a.commit().await.unwrap();
+    };
+    tokio::join!(waits, ends);
+    b.commit().await.unwrap();
+    c.commit().await.unwrap();
+    assert_eq!(all(&begin(&db)).await.into_iter().map(|r| r.1).collect::<Vec<_>>(), [noise(0, 100), "c".into(), "b".into()]);
+}
+
+/// Damaged or missing files of the disk cache cost a request, not an answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_disk_cache_saves_requests_and_is_not_trusted() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = StoreOptions { cache_bytes: 0, disk_cache: Some((dir.path().into(), 64 << 20)), ..Default::default() };
+    let (bucket, store, db) = database(options.clone()).await;
+    fill(&db, 20_000).await;
+    db.close().await.unwrap();
+    drop((db, store));
+    let read = async |bucket: &std::sync::Arc<Bucket>| {
+        let (_, store) = node(bucket, options.clone()).await;
+        let db = store.open("mysql/a").await.unwrap();
+        assert_eq!(all(&begin(&db)).await.len(), 20_000);
+        // Files are written behind the answer's back.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        store.stats().cache.gets
+    };
+    assert!(read(&bucket).await > 0);
+    // Another process finds them.
+    assert_eq!(read(&bucket).await, 0);
+    let mut n = 0;
+    for d in std::fs::read_dir(dir.path()).unwrap().flatten() {
+        for f in std::fs::read_dir(d.path()).unwrap().flatten() {
+            let mut b = std::fs::read(f.path()).unwrap();
+            let middle = b.len() / 2;
+            b[middle] ^= 1;
+            std::fs::write(f.path(), b).unwrap();
+            n += 1;
+        }
+    }
+    assert!(n > 3);
+    assert!(read(&bucket).await > 0);
+}
+
+#[test]
+fn a_span_ends_where_the_next_prefix_begins() {
+    assert_eq!(Span::prefix(vec![1, 0xff]).end, [2][..]);
+    assert_eq!(Span::prefix(vec![1, 2]).end, [1, 3][..]);
+}
