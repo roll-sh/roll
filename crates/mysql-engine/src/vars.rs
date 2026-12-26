@@ -52,6 +52,11 @@ enum VarScope {
 use VarKind::*;
 use VarScope::*;
 
+const AES: &[&str] = &[
+    "aes-128-ecb", "aes-192-ecb", "aes-256-ecb", "aes-128-cbc", "aes-192-cbc", "aes-256-cbc", "aes-128-cfb1", "aes-192-cfb1", "aes-256-cfb1",
+    "aes-128-cfb8", "aes-192-cfb8", "aes-256-cfb8", "aes-128-cfb128", "aes-192-cfb128", "aes-256-cfb128", "aes-128-ofb", "aes-192-ofb", "aes-256-ofb",
+];
+
 const fn var(name: &'static str, default: &'static str, kind: VarKind, scope: VarScope) -> Var {
     Var { name, default, kind, scope }
 }
@@ -63,14 +68,14 @@ const SWITCH: &str = "index_merge=on,index_merge_union=on,index_merge_sort_union
 
 /// By name.
 static VARS: &[Var] = &[
-    var("activate_all_roles_on_login", "OFF", Fixed, Global),
+    var("activate_all_roles_on_login", "OFF", Bool, Global),
     var("auto_increment_increment", "1", Int(1, 65535), Both),
     var("auto_increment_offset", "1", Int(1, 65535), Both),
     var("autocommit", "ON", Bool, Both),
     var("back_log", "151", Fixed, Global),
     var("basedir", "/", Fixed, ReadOnly),
     var("big_tables", "OFF", Bool, Both),
-    var("block_encryption_mode", "aes-128-ecb", Fixed, Both),
+    var("block_encryption_mode", "aes-128-ecb", One(AES), Both),
     var("bulk_insert_buffer_size", "8388608", Int(0, BIG), Both),
     var("character_set_client", "utf8mb4", Charset, Both),
     var("character_set_connection", "utf8mb4", Charset, Both),
@@ -157,6 +162,7 @@ static VARS: &[Var] = &[
     var("low_priority_updates", "OFF", Bool, Both),
     var("lower_case_file_system", "OFF", Fixed, ReadOnly),
     var("lower_case_table_names", "0", Fixed, ReadOnly),
+    var("mandatory_roles", "", Text, Global),
     var("max_allowed_packet", "67108864", Fixed, Both),
     var("max_connect_errors", "100", Fixed, Global),
     var("max_connections", "151", Int(1, 100000), Global),
@@ -193,7 +199,7 @@ static VARS: &[Var] = &[
     var("optimizer_trace_max_mem_size", "1048576", Fixed, Both),
     var("optimizer_trace_offset", "-1", Fixed, Both),
     var("parser_max_mem_size", "18446744073709551615", Int(0, BIG), Both),
-    var("partial_revokes", "OFF", Fixed, Global),
+    var("partial_revokes", "OFF", Bool, Global),
     var("password_history", "0", Fixed, Global),
     var("password_require_current", "OFF", Fixed, Global),
     var("password_reuse_interval", "0", Fixed, Global),
@@ -548,6 +554,7 @@ impl Vars {
         env.collation = self.collation("collation_connection");
         env.div_precision_increment = self.number("div_precision_increment") as u8;
         env.group_concat_max_len = usize::try_from(self.number("group_concat_max_len")).unwrap_or(usize::MAX);
+        env.block_encryption = self.text("block_encryption_mode").ok().flatten().and_then(|m| mysql_types::env::AesMode::parse(&m)).unwrap_or_default();
         env.default_week_format = self.number("default_week_format") as u8;
         env.max_allowed_packet = self.number("max_allowed_packet") as usize;
         env.warnings.max = self.number("max_error_count") as usize;

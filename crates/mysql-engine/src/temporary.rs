@@ -44,6 +44,7 @@ impl Session {
         change.mark_temporary(t.id, true).await?;
         change.commit().await?;
         let t = Arc::new(t);
+        self.rights.own().write().unwrap().insert(name.clone());
         self.temporary.0.insert(name, Arc::new(Relation::Table(t.clone())));
         Ok(t)
     }
@@ -51,6 +52,7 @@ impl Session {
     /// The table of a name, if there is one, with its rows.
     pub(crate) async fn drop_temporary(&mut self, name: &Name) -> Result<bool> {
         let Some(r) = self.temporary.0.remove(name) else { return Ok(false) };
+        self.rights.own().write().unwrap().remove(name);
         let Relation::Table(t) = &*r else { return Ok(false) };
         let mut change = self.engine.catalog.change()?;
         forget(&mut change, t).await?;

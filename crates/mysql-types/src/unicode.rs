@@ -113,12 +113,16 @@ impl Uca {
         for _ in 0..r.u32() {
             let c = r.u32();
             let at = u.ces.len() as u32;
-            for _ in 0..r.u8() {
+            let n = r.u8();
+            for _ in 0..n {
                 let ce = [r.u16(), r.u16(), r.u8() as u16];
-                // U+FDFA has 18 elements; MySQL keeps eight.
+                // Only U+FDFA has more, 18: MySQL keeps eight, and in the oldest table none at all.
                 if u.ces.len() < at as usize + 8 {
                     u.ces.push(ce);
                 }
+            }
+            if n > 8 && version == Version::V400 {
+                continue;
             }
             u.single.set(c, at << 8 | (u.ces.len() as u32 - at));
         }
@@ -140,12 +144,13 @@ impl Uca {
         }
         match self.single.get(c) {
             // MySQL's collations know no contractions: a character's elements are its own.
-            NONE if self.version == Version::V900 && (0xac00..=0xd7a3).contains(&c) => self.hangul(c),
+            NONE if self.version == Version::V900 && (0xac00..=0xd7af).contains(&c) => self.hangul(c),
             NONE => self.implicit(c),
             place => Elements::Table(self.at(place)),
         }
     }
 
+    /// A syllable's jamos. The server goes on twelve code points past the last syllable.
     fn hangul(&self, c: u32) -> Elements<'_> {
         let s = c - 0xac00;
         let jamo = [0x1100 + s / 588, 0x1161 + s % 588 / 28, 0x11a7 + s % 28];
