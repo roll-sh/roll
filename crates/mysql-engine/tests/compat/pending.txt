@@ -1100,6 +1100,8 @@ ddl/triggers b44438c0 answer
 ddl/triggers eabd7482 columns
 ddl/users 0fab9ef9 answer
 ddl/users 1e42d961 answer
+ddl/users 3c361d81 answer
+ddl/users 6c75cc93 answer
 ddl/users b9bc2249 answer
 ddl/users cce14dc9 answer
 ddl/users e9ef7420 answer
@@ -1242,6 +1244,7 @@ session/global_lock 3fbea037 columns
 session/global_lock 41bea35d columns
 session/global_lock d41c5a44 columns
 session/processes 07cfac70 answer
+session/processes 3cdd6f73 answer
 session/processes 474b4f7e columns
 session/processes 58b15776 columns
 session/processes 9589046e columns

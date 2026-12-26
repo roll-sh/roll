@@ -513,6 +513,8 @@ fn column_rows(t: &Table, full: bool) -> Result<Vec<Row>> {
         let ty = c.ty.to_type()?;
         let (key, extra) = key_and_extra(t, c);
         let shown = match &c.default {
+            // Of information_schema's texts it is shown, though none is said to the client.
+            None if !c.nullable && t.schema == "information_schema" && matches!(ty.kind, Kind::Char | Kind::VarChar | Kind::Enum | Kind::Set) => Value::str(""),
             None | Some(DefaultValue::Null) => Value::Null,
             Some(d) => Value::str(&default_text(d)),
         };

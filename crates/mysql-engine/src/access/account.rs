@@ -540,7 +540,7 @@ impl Accounts {
                     }
                 }
             }
-            tx.rollback();
+            tx.rollback().await;
             for m in &managed {
                 let a = managed_or_known(m, &known);
                 known.accounts.insert(a.who.clone(), a);

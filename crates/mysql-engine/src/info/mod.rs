@@ -31,8 +31,9 @@ fn definitions(sql: &[u8]) -> Vec<Table> {
         let collation = Collation::by_name("utf8mb3_general_ci").expect("a collation there is");
         let schema = c.name.schema.as_ref().map_or("information_schema", |s| &s.name);
         let mut t = ddl::create_table(schema, c, &mut ddl::Context { env: &mut env, collation, now_ms: 0 }).expect("the file is ours");
-        // DESCRIBE shows a default for each text that can't be NULL.
-        for c in t.columns.iter_mut().filter(|c| !c.nullable && c.default.is_none()) {
+        // The texts of these have defaults that a client is told of.
+        let told = schema == "mysql" || t.name.ends_with("_PRIVILEGES");
+        for c in t.columns.iter_mut().filter(|c| told && !c.nullable && c.default.is_none()) {
             let text = match c.ty.kind.as_str() {
                 "char" | "varchar" | "set" => "",
                 "enum" if c.ty.members.first().is_some_and(|m| m == b"N") => "N",

@@ -535,6 +535,8 @@ impl Rights {
 
     fn set(&self, scope: Option<Scope>, name: &str) -> Result<()> {
         match scope {
+            // Whoever asks is told that there is no such variable.
+            _ if crate::vars::exists(name).is_err() => Ok(()),
             // roll has the server's settings, but a database's accounts are its own.
             Some(Scope::Global | Scope::Persist | Scope::PersistOnly) if super::is_setting(name) => self.server("SUPER, SYSTEM_VARIABLES_ADMIN or ROLE_ADMIN"),
             Some(Scope::PersistOnly) if !(self.dynamic("SYSTEM_VARIABLES_ADMIN") && self.dynamic("PERSIST_RO_VARIABLES_ADMIN")) => {

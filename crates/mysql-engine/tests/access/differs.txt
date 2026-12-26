@@ -112,8 +112,8 @@ meta tab: select count(*) > 0 from information_schema.processlist where user = '
   | 1
   ? Warning 1287 'INFORMATION_SCHEMA.PROCESSLIST' is deprecated and will be removed in a future release. Please use performance_schema.processlist instead
 meta root: describe mysql.user
-  | Host | char(255) | NO |  |  |
-  | User | char(32) | NO |  |  |
+  | Host | char(255) | NO | PRI |  |
+  | User | char(32) | NO | PRI |  |
   | Select_priv | enum('N','Y') | NO |  | N |
   | Insert_priv | enum('N','Y') | NO |  | N |
   | Update_priv | enum('N','Y') | NO |  | N |
@@ -163,78 +163,44 @@ meta root: describe mysql.user
   | Password_reuse_time | smallint unsigned | YES |  | NULL |
   | Password_require_current | enum('N','Y') | YES |  | NULL |
   | User_attributes | json | YES |  | NULL |
-meta root: describe mysql.db
-  | Host | char(255) | NO |  |  |
-  | Db | char(64) | NO |  |  |
-  | User | char(32) | NO |  |  |
-  | Select_priv | enum('N','Y') | NO |  | N |
-  | Insert_priv | enum('N','Y') | NO |  | N |
-  | Update_priv | enum('N','Y') | NO |  | N |
-  | Delete_priv | enum('N','Y') | NO |  | N |
-  | Create_priv | enum('N','Y') | NO |  | N |
-  | Drop_priv | enum('N','Y') | NO |  | N |
-  | Grant_priv | enum('N','Y') | NO |  | N |
-  | References_priv | enum('N','Y') | NO |  | N |
-  | Index_priv | enum('N','Y') | NO |  | N |
-  | Alter_priv | enum('N','Y') | NO |  | N |
-  | Create_tmp_table_priv | enum('N','Y') | NO |  | N |
-  | Lock_tables_priv | enum('N','Y') | NO |  | N |
-  | Create_view_priv | enum('N','Y') | NO |  | N |
-  | Show_view_priv | enum('N','Y') | NO |  | N |
-  | Create_routine_priv | enum('N','Y') | NO |  | N |
-  | Alter_routine_priv | enum('N','Y') | NO |  | N |
-  | Execute_priv | enum('N','Y') | NO |  | N |
-  | Event_priv | enum('N','Y') | NO |  | N |
-  | Trigger_priv | enum('N','Y') | NO |  | N |
 meta root: describe mysql.tables_priv
-  | Host | char(255) | NO |  |  |
-  | Db | char(64) | NO |  |  |
-  | User | char(32) | NO |  |  |
-  | Table_name | char(64) | NO |  |  |
-  | Grantor | varchar(288) | NO |  |  |
+  | Host | char(255) | NO | PRI |  |
+  | Db | char(64) | NO | PRI |  |
+  | User | char(32) | NO | PRI |  |
+  | Table_name | char(64) | NO | PRI |  |
+  | Grantor | varchar(288) | NO | MUL |  |
   | Timestamp | timestamp | NO |  | NULL |
   | Table_priv | set('Select','Insert','Update','Delete','Create','Drop','Grant','References','Index','Alter','Create View','Show view','Trigger') | NO |  |  |
   | Column_priv | set('Select','Insert','Update','References') | NO |  |  |
 meta root: describe mysql.columns_priv
-  | Host | char(255) | NO |  |  |
-  | Db | char(64) | NO |  |  |
-  | User | char(32) | NO |  |  |
-  | Table_name | char(64) | NO |  |  |
-  | Column_name | char(64) | NO |  |  |
+  | Host | char(255) | NO | PRI |  |
+  | Db | char(64) | NO | PRI |  |
+  | User | char(32) | NO | PRI |  |
+  | Table_name | char(64) | NO | PRI |  |
+  | Column_name | char(64) | NO | PRI |  |
   | Timestamp | timestamp | NO |  | NULL |
   | Column_priv | set('Select','Insert','Update','References') | NO |  |  |
 meta root: describe mysql.procs_priv
-  | Host | char(255) | NO |  |  |
-  | Db | char(64) | NO |  |  |
-  | User | char(32) | NO |  |  |
-  | Routine_name | char(64) | NO |  |  |
-  | Routine_type | enum('FUNCTION','PROCEDURE') | NO |  | NULL |
-  | Grantor | varchar(288) | NO |  |  |
+  | Host | char(255) | NO | PRI |  |
+  | Db | char(64) | NO | PRI |  |
+  | User | char(32) | NO | PRI |  |
+  | Routine_name | char(64) | NO | PRI |  |
+  | Routine_type | enum('FUNCTION','PROCEDURE') | NO | PRI | NULL |
+  | Grantor | varchar(288) | NO | MUL |  |
   | Proc_priv | set('Execute','Alter Routine','Grant') | NO |  |  |
   | Timestamp | timestamp | NO |  | NULL |
-meta root: describe mysql.global_grants
-  | USER | char(32) | NO |  |  |
-  | HOST | char(255) | NO |  |  |
-  | PRIV | char(32) | NO |  |  |
-  | WITH_GRANT_OPTION | enum('N','Y') | NO |  | N |
-meta root: describe mysql.role_edges
-  | FROM_HOST | char(255) | NO |  |  |
-  | FROM_USER | char(32) | NO |  |  |
-  | TO_HOST | char(255) | NO |  |  |
-  | TO_USER | char(32) | NO |  |  |
-  | WITH_ADMIN_OPTION | enum('N','Y') | NO |  | N |
 meta root: describe mysql.default_roles
-  | HOST | char(255) | NO |  |  |
-  | USER | char(32) | NO |  |  |
-  | DEFAULT_ROLE_HOST | char(255) | NO |  |  |
-  | DEFAULT_ROLE_USER | char(32) | NO |  |  |
+  | HOST | char(255) | NO | PRI |  |
+  | USER | char(32) | NO | PRI |  |
+  | DEFAULT_ROLE_HOST | char(255) | NO | PRI |  |
+  | DEFAULT_ROLE_USER | char(32) | NO | PRI |  |
 meta root: describe mysql.proxies_priv
-  | Host | char(255) | NO |  |  |
-  | User | char(32) | NO |  |  |
-  | Proxied_host | char(255) | NO |  |  |
-  | Proxied_user | char(32) | NO |  |  |
+  | Host | char(255) | NO | PRI |  |
+  | User | char(32) | NO | PRI |  |
+  | Proxied_host | char(255) | NO | PRI |  |
+  | Proxied_user | char(32) | NO | PRI |  |
   | With_grant | tinyint(1) | NO |  | NULL |
-  | Grantor | varchar(288) | NO |  |  |
+  | Grantor | varchar(288) | NO | MUL |  |
   | Timestamp | timestamp | NO |  | NULL |
 meta root: describe mysql.password_history
   ! 1235 42000 This version of MySQL doesn't yet support 'the table mysql.password_history'

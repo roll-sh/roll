@@ -1891,3 +1891,537 @@ A commit
   B ok
   | B PRIMARY X,INSERT_INTENTION GRANTED supremum pseudo-record
 
+# an insert into the own gap while another waits for it
+A begin
+  A ok
+A read pk 15 x
+  A ok
+  | A PRIMARY X,GAP GRANTED 20
+B insert 15
+  B waits
+  | A PRIMARY X,GAP GRANTED 20
+  | B PRIMARY X,GAP,INSERT_INTENTION WAITING 20
+A insert 15
+  A ok
+  | A PRIMARY X,GAP GRANTED 15
+  | A PRIMARY X,GAP GRANTED 20
+  | B PRIMARY X,GAP,INSERT_INTENTION WAITING 20
+A commit
+  A ok
+  B error 1062
+
+# a circle through a lock granted meanwhile
+H begin
+  H ok
+H read pk 20 x
+  H ok 20:0
+  | H PRIMARY X,REC_NOT_GAP GRANTED 20
+A begin
+  A ok
+  | H PRIMARY X,REC_NOT_GAP GRANTED 20
+B begin
+  B ok
+  | H PRIMARY X,REC_NOT_GAP GRANTED 20
+T begin
+  T ok
+  | H PRIMARY X,REC_NOT_GAP GRANTED 20
+T update pk 30
+  T ok
+  | H PRIMARY X,REC_NOT_GAP GRANTED 20
+  | T PRIMARY X,REC_NOT_GAP GRANTED 30
+A read pk 20 s
+  A waits
+  | H PRIMARY X,REC_NOT_GAP GRANTED 20
+  | A PRIMARY S,REC_NOT_GAP WAITING 20
+  | T PRIMARY X,REC_NOT_GAP GRANTED 30
+B read pk 20 s
+  B waits
+  | H PRIMARY X,REC_NOT_GAP GRANTED 20
+  | A PRIMARY S,REC_NOT_GAP WAITING 20
+  | B PRIMARY S,REC_NOT_GAP WAITING 20
+  | T PRIMARY X,REC_NOT_GAP GRANTED 30
+T update pk 20
+  T waits
+  | H PRIMARY X,REC_NOT_GAP GRANTED 20
+  | A PRIMARY S,REC_NOT_GAP WAITING 20
+  | B PRIMARY S,REC_NOT_GAP WAITING 20
+  | T PRIMARY X,REC_NOT_GAP WAITING 20
+  | T PRIMARY X,REC_NOT_GAP GRANTED 30
+H commit
+  H ok
+  A ok 20:0
+  B ok 20:0
+  | A PRIMARY S,REC_NOT_GAP GRANTED 20
+  | B PRIMARY S,REC_NOT_GAP GRANTED 20
+  | T PRIMARY X,REC_NOT_GAP WAITING 20
+  | T PRIMARY X,REC_NOT_GAP GRANTED 30
+A update pk 30
+  A error 1213
+  | B PRIMARY S,REC_NOT_GAP GRANTED 20
+  | T PRIMARY X,REC_NOT_GAP WAITING 20
+  | T PRIMARY X,REC_NOT_GAP GRANTED 30
+
+# read committed: a shared lock outlives an update that doesn't match
+A begin rc
+  A ok
+A read pk 20 s
+  A ok 20:0
+  | A PRIMARY S,REC_NOT_GAP GRANTED 20
+A update pk 20 if v=5
+  A ok
+  | A PRIMARY S,REC_NOT_GAP GRANTED 20
+B update pk 20
+  B waits
+  | A PRIMARY S,REC_NOT_GAP GRANTED 20
+  | B PRIMARY X,REC_NOT_GAP WAITING 20
+A commit
+  A ok
+  B ok
+
+# read committed: a lock shows what was done under it
+A begin rc
+  A ok
+A read pk 10 x
+  A ok 10:0
+  | A PRIMARY X,REC_NOT_GAP GRANTED 10
+A insert 15
+  A ok
+  | A PRIMARY X,REC_NOT_GAP GRANTED 10
+B begin rc
+  B ok
+  | A PRIMARY X,REC_NOT_GAP GRANTED 10
+B read pk 10 x
+  B waits
+  | A PRIMARY X,REC_NOT_GAP GRANTED 10
+  | B PRIMARY X,REC_NOT_GAP WAITING 10
+A commit
+  A ok
+  B ok 10:0
+  | B PRIMARY X,REC_NOT_GAP GRANTED 10
+B read pk ..
+  B ok 10:0 15:0 20:0 30:0
+  | B PRIMARY X,REC_NOT_GAP GRANTED 10
+
+# repeatable read: a lock shows what was done under it
+A begin
+  A ok
+A read pk 10 x
+  A ok 10:0
+  | A PRIMARY X,REC_NOT_GAP GRANTED 10
+A insert 15
+  A ok
+  | A PRIMARY X,REC_NOT_GAP GRANTED 10
+B begin
+  B ok
+  | A PRIMARY X,REC_NOT_GAP GRANTED 10
+B read pk 10 x
+  B waits
+  | A PRIMARY X,REC_NOT_GAP GRANTED 10
+  | B PRIMARY X,REC_NOT_GAP WAITING 10
+A commit
+  A ok
+  B ok 10:0
+  | B PRIMARY X,REC_NOT_GAP GRANTED 10
+B read pk ..
+  B ok 10:0 15:0 20:0 30:0
+  | B PRIMARY X,REC_NOT_GAP GRANTED 10
+
+# an insert into the own stretch while another waits for a next-key lock there
+A begin
+  A ok
+A read pk 15..25 x
+  A ok 20:0
+  | A PRIMARY X GRANTED 20
+  | A PRIMARY X,GAP GRANTED 30
+B begin
+  B ok
+  | A PRIMARY X GRANTED 20
+  | A PRIMARY X,GAP GRANTED 30
+B read pk 15..25 x
+  B waits
+  | A PRIMARY X GRANTED 20
+  | A PRIMARY X,GAP GRANTED 30
+  | B PRIMARY X WAITING 20
+A insert 17
+  A ok
+  B error 1213
+  | A PRIMARY X,GAP GRANTED 17
+  | A PRIMARY X,GAP,INSERT_INTENTION GRANTED 20
+  | A PRIMARY X GRANTED 20
+  | A PRIMARY X,GAP GRANTED 30
+A commit
+  A ok
+B commit
+  B ok
+
+# an insert before the own row while another waits for a next-key lock there
+A begin
+  A ok
+A read pk 20 x
+  A ok 20:0
+  | A PRIMARY X,REC_NOT_GAP GRANTED 20
+B begin
+  B ok
+  | A PRIMARY X,REC_NOT_GAP GRANTED 20
+B read pk 15..25 x
+  B waits
+  | A PRIMARY X,REC_NOT_GAP GRANTED 20
+  | B PRIMARY X WAITING 20
+A insert 17
+  A ok
+  B error 1213
+  | A PRIMARY X,GAP,INSERT_INTENTION GRANTED 20
+  | A PRIMARY X,REC_NOT_GAP GRANTED 20
+A commit
+  A ok
+
+# an insert into the own gap while another waits for a next-key lock behind a third
+A begin
+  A ok
+A read pk 15 x
+  A ok
+  | A PRIMARY X,GAP GRANTED 20
+C begin
+  C ok
+  | A PRIMARY X,GAP GRANTED 20
+C read pk 20 x
+  C ok 20:0
+  | A PRIMARY X,GAP GRANTED 20
+  | C PRIMARY X,REC_NOT_GAP GRANTED 20
+B begin
+  B ok
+  | A PRIMARY X,GAP GRANTED 20
+  | C PRIMARY X,REC_NOT_GAP GRANTED 20
+B read pk 15..25 x
+  B waits
+  | A PRIMARY X,GAP GRANTED 20
+  | C PRIMARY X,REC_NOT_GAP GRANTED 20
+  | B PRIMARY X WAITING 20
+A insert 17
+  A waits
+  | A PRIMARY X,GAP GRANTED 20
+  | A PRIMARY X,GAP,INSERT_INTENTION WAITING 20
+  | C PRIMARY X,REC_NOT_GAP GRANTED 20
+  | B PRIMARY X WAITING 20
+C commit
+  C ok
+  B ok 20:0
+  | A PRIMARY X,GAP GRANTED 20
+  | A PRIMARY X,GAP,INSERT_INTENTION WAITING 20
+  | B PRIMARY X GRANTED 20
+  | B PRIMARY X,GAP GRANTED 30
+
+# two inserts of one key wait for a third one's gap
+A begin
+  A ok
+A read pk 15 x
+  A ok
+  | A PRIMARY X,GAP GRANTED 20
+B begin
+  B ok
+  | A PRIMARY X,GAP GRANTED 20
+B insert 15
+  B waits
+  | A PRIMARY X,GAP GRANTED 20
+  | B PRIMARY X,GAP,INSERT_INTENTION WAITING 20
+C begin
+  C ok
+  | A PRIMARY X,GAP GRANTED 20
+  | B PRIMARY X,GAP,INSERT_INTENTION WAITING 20
+C insert 15
+  C waits
+  | A PRIMARY X,GAP GRANTED 20
+  | B PRIMARY X,GAP,INSERT_INTENTION WAITING 20
+  | C PRIMARY X,GAP,INSERT_INTENTION WAITING 20
+A commit
+  A ok
+  B ok
+  | B PRIMARY X,GAP,INSERT_INTENTION GRANTED 20
+  | C PRIMARY X,REC_NOT_GAP GRANTED 15
+  | C PRIMARY S,REC_NOT_GAP WAITING 15
+  | C PRIMARY X,GAP,INSERT_INTENTION GRANTED 20
+B commit
+  B ok
+  C error 1062
+  | C PRIMARY S,REC_NOT_GAP GRANTED 15
+  | C PRIMARY X,GAP,INSERT_INTENTION GRANTED 20
+C commit
+  C ok
+
+# a duplicate, and then the row it was told of
+A begin
+  A ok
+A insert 15
+  A ok
+A commit
+  A ok
+B insert 15
+  B error 1062
+B read pk 15
+  B ok 15:0
+C read pk 15
+  C ok 15:0
+
+# an insert is skipped by who doesn't match it, and let go by who waited for it: read committed
+A begin
+  A ok
+A insert 15
+  A ok
+B begin rc
+  B ok
+B read pk .. x if v=5
+  B waits
+  | B PRIMARY X,REC_NOT_GAP GRANTED 15
+  | B PRIMARY X,REC_NOT_GAP WAITING 15
+A commit
+  A ok
+  B ok
+  | B PRIMARY X,REC_NOT_GAP GRANTED 15
+C read pk .. x nowait
+  C error 3572
+  | B PRIMARY X,REC_NOT_GAP GRANTED 15
+B commit
+  B ok
+
+# a shared lock of its own under a stronger one of its own
+A begin rc
+  A ok
+A read pk 20 s
+  A ok 20:0
+  | A PRIMARY S,REC_NOT_GAP GRANTED 20
+A read pk 20 x if v=5
+  A ok
+  | A PRIMARY X,REC_NOT_GAP GRANTED 20
+  | A PRIMARY S,REC_NOT_GAP GRANTED 20
+B read pk 20 s nowait
+  B error 3572
+  | A PRIMARY X,REC_NOT_GAP GRANTED 20
+  | A PRIMARY S,REC_NOT_GAP GRANTED 20
+B read pk 20 x nowait
+  B error 3572
+  | A PRIMARY X,REC_NOT_GAP GRANTED 20
+  | A PRIMARY S,REC_NOT_GAP GRANTED 20
+A commit
+  A ok
+
+# backwards: an insert that isn't committed is waited for
+A begin
+  A ok
+A insert 25
+  A ok
+B begin
+  B ok
+B read pk 10..30 x desc
+  B waits
+  | B PRIMARY X,REC_NOT_GAP GRANTED 25
+  | B PRIMARY X WAITING 25
+  | B PRIMARY X GRANTED 30
+  | B PRIMARY X GRANTED supremum pseudo-record
+A commit
+  A ok
+  B ok 30:0 25:0 20:0 10:0
+  | B PRIMARY X GRANTED 10
+  | B PRIMARY X GRANTED 20
+  | B PRIMARY X GRANTED 25
+  | B PRIMARY X GRANTED 30
+  | B PRIMARY X GRANTED supremum pseudo-record
+C insert 27
+  C waits
+  | B PRIMARY X GRANTED 10
+  | B PRIMARY X GRANTED 20
+  | B PRIMARY X GRANTED 25
+  | B PRIMARY X GRANTED 30
+  | B PRIMARY X GRANTED supremum pseudo-record
+  | C PRIMARY X,GAP,INSERT_INTENTION WAITING 30
+B commit
+  B ok
+  C ok
+
+# deadlock by a table's worth of shared locks
+A begin
+  A ok
+B begin
+  B ok
+C begin
+  C ok
+A read pk .. s
+  A ok 10:0 20:0 30:0
+  | A PRIMARY S GRANTED 10
+  | A PRIMARY S GRANTED 20
+  | A PRIMARY S GRANTED 30
+  | A PRIMARY S GRANTED supremum pseudo-record
+B read pk .. s
+  B ok 10:0 20:0 30:0
+  | A PRIMARY S GRANTED 10
+  | A PRIMARY S GRANTED 20
+  | A PRIMARY S GRANTED 30
+  | A PRIMARY S GRANTED supremum pseudo-record
+  | B PRIMARY S GRANTED 10
+  | B PRIMARY S GRANTED 20
+  | B PRIMARY S GRANTED 30
+  | B PRIMARY S GRANTED supremum pseudo-record
+C update pk 20
+  C waits
+  | A PRIMARY S GRANTED 10
+  | A PRIMARY S GRANTED 20
+  | A PRIMARY S GRANTED 30
+  | A PRIMARY S GRANTED supremum pseudo-record
+  | B PRIMARY S GRANTED 10
+  | B PRIMARY S GRANTED 20
+  | B PRIMARY S GRANTED 30
+  | B PRIMARY S GRANTED supremum pseudo-record
+  | C PRIMARY X,REC_NOT_GAP WAITING 20
+A update pk 10
+  A waits
+  | A PRIMARY S GRANTED 10
+  | A PRIMARY X,REC_NOT_GAP WAITING 10
+  | A PRIMARY S GRANTED 20
+  | A PRIMARY S GRANTED 30
+  | A PRIMARY S GRANTED supremum pseudo-record
+  | B PRIMARY S GRANTED 10
+  | B PRIMARY S GRANTED 20
+  | B PRIMARY S GRANTED 30
+  | B PRIMARY S GRANTED supremum pseudo-record
+  | C PRIMARY X,REC_NOT_GAP WAITING 20
+B update pk 30
+  B error 1213
+  A ok
+  | A PRIMARY X,REC_NOT_GAP GRANTED 10
+  | A PRIMARY S GRANTED 10
+  | A PRIMARY S GRANTED 20
+  | A PRIMARY S GRANTED 30
+  | A PRIMARY S GRANTED supremum pseudo-record
+  | C PRIMARY X,REC_NOT_GAP WAITING 20
+A commit
+  A ok
+  C ok
+  | C PRIMARY X,REC_NOT_GAP GRANTED 20
+C commit
+  C ok
+
+# an insert waits, and then somebody for a row and that gap: the row's waiter goes first
+A begin
+  A ok
+A read pk 15..25 x
+  A ok 20:0
+B begin
+  B ok
+B insert 17
+  B waits
+C begin
+  C ok
+C read pk 15..25 x
+  C waits
+A commit
+  A ok
+  C ok 20:0
+C commit
+  C ok
+  B ok
+B commit
+  B ok
+
+# backwards: an insert that is waited for and undone leaves no hole
+A begin
+  A ok
+A insert 15
+  A ok
+B begin
+  B ok
+B read pk .. x desc
+  B waits
+  | B PRIMARY X,REC_NOT_GAP GRANTED 15
+  | B PRIMARY X WAITING 15
+  | B PRIMARY X GRANTED 20
+  | B PRIMARY X GRANTED 30
+  | B PRIMARY X GRANTED supremum pseudo-record
+A rollback
+  A ok
+  B ok 30:0 20:0 10:0
+  | A PRIMARY X,GAP GRANTED 20
+  | B PRIMARY X GRANTED 10
+  | B PRIMARY X GRANTED 20
+  | B PRIMARY X GRANTED 30
+  | B PRIMARY X GRANTED supremum pseudo-record
+C insert 12
+  C waits
+  | A PRIMARY X,GAP GRANTED 20
+  | B PRIMARY X GRANTED 10
+  | B PRIMARY X GRANTED 20
+  | B PRIMARY X GRANTED 30
+  | B PRIMARY X GRANTED supremum pseudo-record
+  | C PRIMARY X,GAP,INSERT_INTENTION WAITING 20
+B commit
+  B ok
+  C ok
+
+# backwards: nor one before the first row
+A begin
+  A ok
+A insert 5
+  A ok
+B begin
+  B ok
+B read pk .. x desc
+  B waits
+  | B PRIMARY X GRANTED 10
+  | B PRIMARY X GRANTED 20
+  | B PRIMARY X GRANTED 30
+  | B PRIMARY X,REC_NOT_GAP GRANTED 5
+  | B PRIMARY X WAITING 5
+  | B PRIMARY X GRANTED supremum pseudo-record
+A rollback
+  A ok
+  B ok 30:0 20:0 10:0
+  | A PRIMARY X,GAP GRANTED 10
+  | B PRIMARY X GRANTED 10
+  | B PRIMARY X GRANTED 20
+  | B PRIMARY X GRANTED 30
+  | B PRIMARY X GRANTED supremum pseudo-record
+C insert 3
+  C waits
+  | A PRIMARY X,GAP GRANTED 10
+  | B PRIMARY X GRANTED 10
+  | B PRIMARY X GRANTED 20
+  | B PRIMARY X GRANTED 30
+  | B PRIMARY X GRANTED supremum pseudo-record
+  | C PRIMARY X,GAP,INSERT_INTENTION WAITING 10
+B commit
+  B ok
+  C ok
+
+# backwards: skipped rows and their gaps stay free
+A begin
+  A ok
+A update pk 20
+  A ok
+  | A PRIMARY X,REC_NOT_GAP GRANTED 20
+B begin
+  B ok
+  | A PRIMARY X,REC_NOT_GAP GRANTED 20
+B read pk .. x desc skip
+  B ok 30:0 10:0
+  | A PRIMARY X,REC_NOT_GAP GRANTED 20
+  | B PRIMARY X GRANTED 10
+  | B PRIMARY X GRANTED 30
+  | B PRIMARY X GRANTED supremum pseudo-record
+C insert 25
+  C waits
+  | A PRIMARY X,REC_NOT_GAP GRANTED 20
+  | B PRIMARY X GRANTED 10
+  | B PRIMARY X GRANTED 30
+  | B PRIMARY X GRANTED supremum pseudo-record
+  | C PRIMARY X,GAP,INSERT_INTENTION WAITING 30
+D insert 15
+  D ok
+  | A PRIMARY X,REC_NOT_GAP GRANTED 20
+  | B PRIMARY X GRANTED 10
+  | B PRIMARY X GRANTED 30
+  | B PRIMARY X GRANTED supremum pseudo-record
+  | C PRIMARY X,GAP,INSERT_INTENTION WAITING 30
+B commit
+  B ok
+  C ok
+  | A PRIMARY X,REC_NOT_GAP GRANTED 20
+A commit
+  A ok
