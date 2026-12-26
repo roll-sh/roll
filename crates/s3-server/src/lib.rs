@@ -150,6 +150,8 @@ pub struct Config {
     /// Fetch OIDC providers' keys (`AssumeRoleWithWebIdentity`) over plain HTTP too. Tests
     /// only: in production the keys must come over HTTPS.
     pub oidc_allow_http: bool,
+    /// How long the body of an STS or IAM call may take to come.
+    pub call_time: std::time::Duration,
     /// How Object Lambda functions reach this deployment (`inputS3Url`), e.g.
     /// `https://s3.example.com`; `None`: the request's own host.
     pub public_endpoint: Option<String>,
@@ -180,6 +182,7 @@ impl Default for Config {
             access_log_interval: Some(std::time::Duration::from_secs(300)),
             notify: NotifyConfig::default(),
             oidc_allow_http: false,
+            call_time: std::time::Duration::from_secs(30),
             public_endpoint: None,
             torrent_announce: None,
             saml_audiences: Vec::new(),
@@ -209,6 +212,8 @@ pub struct Server {
     pub notifier: Arc<Notifier>,
     /// Verifies web identity tokens (STS `AssumeRoleWithWebIdentity`).
     pub(crate) oidc: sts::oidc::Oidc,
+    /// Room for the bodies of STS and IAM calls.
+    pub(crate) calls: sts::Calls,
     /// Object Lambda `GetObject`s waiting for their `WriteGetObjectResponse`.
     pub(crate) lambda: accesspoint::lambda::Routes,
     /// RenameObject's recent client tokens (idempotent retries).
@@ -246,7 +251,7 @@ impl Server {
         notifier.spawn();
         let oidc = sts::oidc::Oidc::new(Arc::new(HttpFetch::new(cfg.oidc_allow_http)));
         let images = render::Images::new(cfg.image_concurrency);
-        let server = Arc::new(Self { store, cfg, logs: Default::default(), notifier, oidc, lambda: Default::default(), renames: Default::default(), images, cache, cdn });
+        let server = Arc::new(Self { store, cfg, logs: Default::default(), notifier, oidc, calls: Default::default(), lambda: Default::default(), renames: Default::default(), images, cache, cdn });
         if let (Some(every), Ok(rt)) = (server.cfg.notify.inventory_interval, tokio::runtime::Handle::try_current()) {
             let weak = Arc::downgrade(&server);
             rt.spawn(async move {

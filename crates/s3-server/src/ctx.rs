@@ -1,6 +1,7 @@
 //! One request: addressing, auth, routing and the common response headers.
 
 use crate::auth::{self, Auth};
+use crate::cluster::Asked;
 use crate::response::{self, Reply};
 use crate::{Server, bucket, cors, object, post};
 use axum::body::Body;
@@ -169,8 +170,11 @@ pub(crate) async fn dispatch(server: Arc<Server>, peer: Option<IpAddr>, req: Req
     let (mut parts, body) = req.into_parts();
     let raw_path = parts.uri.path().to_string();
     let mut raw_query = parts.uri.query().unwrap_or_default().to_string();
+    let asked = parts.extensions.remove::<Asked>().is_some();
     // The CDN's usage reports.
     let body = match crate::cdn::intercept(&server, &parts.method, &raw_path, &parts.headers, body).await {
+        // Another method is refused before its secret is looked at.
+        Ok(r) if asked => return Asked::answer(parts.method == Method::POST && r.status() != StatusCode::FORBIDDEN),
         Ok(r) => return r,
         Err(body) => body,
     };
@@ -212,6 +216,10 @@ pub(crate) async fn dispatch(server: Arc<Server>, peer: Option<IpAddr>, req: Req
             ctx.bucket = b;
             ctx.key = k;
             ctx.vhost = vhost;
+            if asked {
+                // Signed, and the signature holds. A form's and an STS call's needs the body.
+                return Asked::answer(crate::accesspoint::resolve(&mut ctx).is_ok() && matches!(auth::authenticate(&ctx), Ok(Some(_))));
+            }
             // Who's asking, for the events the request's changes record.
             let origin = s3_store::Origin { source_ip: peer.map(|p| p.to_string()), request_id: Some(request_id.clone()), ..Default::default() };
             match crate::accesspoint::resolve(&mut ctx) {
@@ -219,6 +227,7 @@ pub(crate) async fn dispatch(server: Arc<Server>, peer: Option<IpAddr>, req: Req
                 Err(e) => Err(e),
             }
         }
+        Err(_) if asked => return Asked::answer(false),
         Err(e) => Err(e),
     };
     // A change may have queued events or replication (durable by now): dispatch them now

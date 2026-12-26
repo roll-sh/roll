@@ -21,7 +21,7 @@ use crate::api::JsonBody;
 use crate::control::Control;
 use axum::Json;
 use axum::body::Body;
-use axum::extract::{ConnectInfo, MatchedPath, Request, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, MatchedPath, Request, State};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -38,9 +38,12 @@ type AppState = Arc<Control>;
 #[derive(Clone)]
 pub(crate) struct Caller(pub Arc<Signed>);
 
+/// Largest body of a sign-in, which anybody may send.
+const MAX_SIGN_IN: usize = 64 << 10;
+
 pub(crate) fn routes() -> axum::Router<AppState> {
     axum::Router::new()
-        .route("/v1/storage/console/signin", post(signin))
+        .route("/v1/storage/console/signin", post(signin).layer(DefaultBodyLimit::max(MAX_SIGN_IN)))
         .route("/v1/storage/console/session", get(session))
         .route("/v1/storage/iam", post(iam))
 }
