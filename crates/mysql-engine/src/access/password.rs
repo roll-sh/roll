@@ -40,7 +40,7 @@ pub fn hidden(text: &str) -> Cow<'_, str> {
 
 fn weakness(password: &[u8], user: &str) -> Option<String> {
     let text = String::from_utf8_lossy(password).to_lowercase();
-    let kinds = [u8::is_ascii_lowercase, u8::is_ascii_uppercase, u8::is_ascii_digit].iter().filter(|is| password.iter().any(|b| is(b))).count()
+    let kinds = [u8::is_ascii_lowercase, u8::is_ascii_uppercase, u8::is_ascii_digit].iter().filter(|is| password.iter().any(is)).count()
         + password.iter().any(|b| !b.is_ascii_alphanumeric()) as usize;
     let different = { let mut c: Vec<char> = text.chars().collect(); c.sort_unstable(); c.dedup(); c.len() };
     let letters: String = text.chars().filter(|c| c.is_alphabetic()).collect();

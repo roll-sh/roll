@@ -6,7 +6,6 @@
 
 use crate::catalog::{Column, DefaultValue, IndexKind, Table, same_name};
 use crate::ddl::{self, Context};
-use crate::names::Name;
 use mysql_parser::ast::{self, AlterAction as A, ColumnPosition};
 use mysql_types::{Collation, Error, Kind, Result, Type, codec};
 
@@ -16,7 +15,6 @@ pub struct Altered {
     pub copy: bool,
     /// Columns that took another's place: the new id, and the id whose values it takes.
     pub from: Vec<(u32, u32)>,
-    pub rename: Option<Name>,
     pub auto_increment: Option<u64>,
     /// The names of foreign keys that are new: their parents are to be looked at.
     pub new_keys: Vec<String>,
@@ -24,8 +22,8 @@ pub struct Altered {
     pub renamed: Vec<String>,
 }
 
-pub fn alter(old: &Table, a: &ast::AlterTable, database: Option<&str>, cx: &mut Context) -> Result<Altered> {
-    let mut x = Altered { table: old.as_written().into_owned(), copy: false, from: vec![], rename: None, auto_increment: None, new_keys: vec![], renamed: vec![] };
+pub fn alter(old: &Table, a: &ast::AlterTable, schema: &str, cx: &mut Context) -> Result<Altered> {
+    let mut x = Altered { table: old.as_written().into_owned(), copy: false, from: vec![], auto_increment: None, new_keys: vec![], renamed: vec![] };
     x.table.version += 1;
     x.table.stats = None;
     let clustered = old.clustered().id;
@@ -102,7 +100,7 @@ pub fn alter(old: &Table, a: &ast::AlterTable, database: Option<&str>, cx: &mut 
             }
 
             A::AddForeignKey(f) => {
-                let name = ddl::add_foreign_key(&mut x.table, f, database)?;
+                let name = ddl::add_foreign_key(&mut x.table, f, Some(schema))?;
                 x.new_keys.push(name);
             }
             A::DropForeignKey(name) => {
@@ -135,11 +133,8 @@ pub fn alter(old: &Table, a: &ast::AlterTable, database: Option<&str>, cx: &mut 
                 c.enforced = *enforced;
             }
 
-            A::Rename(to) => {
-                let schema = to.schema.as_ref().map(|s| s.name.as_str()).or(database).ok_or_else(|| Error::new(1046, "No database selected"))?;
-                ddl::check_name(&to.name.name)?;
-                x.rename = Some(Name { schema: schema.into(), name: to.name.name.clone() });
-            }
+            // Which one it is to be is known where the rights were asked about.
+            A::Rename(to) => ddl::check_name(&to.name.name)?,
             A::Options(list) => {
                 let own = Collation::by_id(x.table.collation).unwrap_or(Collation::DEFAULT);
                 let comment = std::mem::take(&mut x.table.comment);

@@ -206,6 +206,11 @@ impl Decimal {
         self.int_digits() <= precision.saturating_sub(scale as u32)
     }
 
+    /// With zeros up to `scale` digits after the point, if they fit.
+    pub fn padded(self, scale: u8) -> Decimal {
+        if self.scale < scale { self.rescale(scale, true).unwrap_or(self) } else { self }
+    }
+
     /// Rounded half away from zero to `scale` digits after the point. Padding that doesn't fit
     /// 65 digits is an overflow.
     pub fn round(&self, scale: u8) -> Result<Decimal, Overflow> {

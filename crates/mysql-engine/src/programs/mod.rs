@@ -24,6 +24,7 @@ mod run;
 pub mod steps;
 pub(crate) use define::names_of;
 
+use crate::access::privilege::Privileges;
 use crate::access::rights::Rights;
 use crate::catalog::programs::Kind;
 use crate::catalog::{Made, Routine, Table, same_name};
@@ -51,6 +52,8 @@ pub struct Program {
     pub steps: Steps,
     /// The text its statements' spans are places in.
     pub source: Vec<u8>,
+    /// A trigger's: what it does with the columns of its row.
+    row: Vec<(String, Privileges)>,
 }
 
 /// What a session knows of the programs it runs.
@@ -280,7 +283,7 @@ impl State {
     pub fn bound(&mut self, relations: &crate::bind::Relations, functions: &Functions, changes: bool) {
         self.functions = !functions.is_empty();
         if self.functions || changes {
-            self.used = relations.keys().cloned().collect();
+            self.used = relations.keys().map(|c| c.name.clone()).collect();
         }
     }
 

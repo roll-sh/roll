@@ -56,7 +56,6 @@ In capitals: rows that are wrong.
 | 1 | 2 | 3 | column definitions: no timestamp | apps/nodeorms: `select * from `k` where `label` like 'a%' or `n` is null order by `id` asc limit 1` |
 | 1 | 2 | 2 | column definitions: charset, extra no_default_value, length of datetime, … | apps/pma: `SELECT `EVENT_SCHEMA` AS `Db`, `EVENT_NAME` AS `Name`, `DEFINER` AS `Definer`, `TIME_ZONE` AS `Time zone`, `EV` |
 | 1 | 1 | 9 | column definitions: extra on_update_now, extra timestamp | apps/typeorm: `SELECT `User`.`id` AS `User_id`, `User`.`age` AS `User_age`, `User`.`balance` AS `User_balance`, `User`.`kind`` |
-| 1 | 1 | 8 | 1049 42000 Unknown database '…' | apps/pma: `USE `mysql`` |
 | 1 | 1 | 3 | answer: extra warning 1305 | apps/tools: `/*!50106 DROP EVENT IF EXISTS `ev` */` |
 | 1 | 1 | 3 | column definitions: extra binary, length of blob, no blob, … | apps/metabase: `SELECT `c`.`column_name` AS `name`, `c`.`ordinal_position` - 1 AS `database-position`, NULL AS `table-schema`,` |
 | 1 | 1 | 3 | column definitions: extra no_default_value, length of blob | apps/laravel: `select column_name as `name`, data_type as `type_name`, column_type as `type`, collation_name as `collation`, ` |
@@ -126,7 +125,6 @@ In capitals: rows that are wrong.
 | 0 | 1 | 1 | 1265 01000 Data truncated for column '…' at row 2 | types/strict: `INSERT INTO s (ts) VALUES ('2024-01-01 10:20:30.4567'), ('2024-01-01T10:20:30Z')` |
 | 0 | 1 | 1 | 1406 22001 Data too long for column '…' at row 1 | ddl/alter: `ALTER TABLE t CHANGE b bb VARCHAR(2)` |
 | 0 | 1 | 1 | 1539 HY000 Unknown event '…' | ddl/programs: `DROP EVENT e` |
-| 0 | 1 | 1 | 1701 HY000 Cannot truncate a table referenced in a foreign key constraint (`test`.`c`, CONSTRAINT `fk`) | ddl/foreign_keys: `TRUNCATE p` |
 | 0 | 1 | 1 | 3143 42000 Invalid JSON path expression. The error is around character position 0. | types/json: `SELECT JSON_EXTRACT('{"a":1}', 'a')` |
 | 0 | 1 | 1 | 3667 HY000 Every table function must have an alias. | types/json_table: `SELECT * FROM JSON_TABLE('[1]', '$[*]' COLUMNS (a INT PATH '$'))` |
 | 0 | 1 | 1 | 3691 HY000 Mismatched parenthesis in regular expression. | types/compare: `SELECT 'a' REGEXP '^A$', 'ab' RLIKE 'b', NULL REGEXP 'a', 'a' REGEXP '('` |
@@ -151,15 +149,15 @@ In capitals: rows that are wrong.
 | 0 | 1 | 1 | column definitions: extra part_key, extra pri_key | ddl/routines: `SELECT id, f(id) AS d FROM t WHERE f(id) > 2 ORDER BY f(id) DESC` |
 | 0 | 1 | 1 | column definitions: length of double | types/compare: `SELECT 1 + '1', '1' + '1', '1a' + 1, 1.5 + '1.5', 1 + NULL, -'5'` |
 | 0 | 1 | 1 | column definitions: length of double, length of newdecimal | types/compare: `SELECT 1.0, 1.10, .5, 1e3, 1.5e-3, 1e100, 123456789012345678901234567890, -0, -0.0, 0x10 + 0` |
-| 0 | 1 | 1 | column definitions: length of double, length of newdecimal, type long_blob is blob | ddl/programs_more: `SELECT @a, @s, @d, @f, @unset` |
+| 0 | 1 | 1 | column definitions: length of double, type long_blob is blob | ddl/programs_more: `SELECT @a, @s, @d, @f, @unset` |
 | 0 | 1 | 1 | column definitions: length of longlong, no binary | types/json_table: `SELECT JSON_VALUE('{"a": "7"}', '$.a'), JSON_VALUE('{"a": "7"}', '$.a' RETURNING UNSIGNED), JSON_VALUE('{"a": ` |
-| 0 | 1 | 1 | column definitions: length of newdecimal, type long_blob is null | basic/prepared: `SELECT @a, @b, @c, @nope, @n := @n + 1` |
 | 0 | 1 | 1 | column definitions: length of var_string, no binary, table | query/rollup: `SELECT y, c, SUM(n), COUNT(*), SUM(d) FROM s GROUP BY y, c WITH ROLLUP` |
 | 0 | 1 | 1 | column definitions: length of var_string, no no_default_value, type long is longlong | meta/show: `SHOW CHARACTER SET LIKE 'utf8%'` |
 | 0 | 1 | 1 | column definitions: length of var_string, table | query/joins: `SELECT * FROM a, LATERAL (SELECT y FROM b WHERE b.a_id = a.id ORDER BY y DESC LIMIT 1) l` |
 | 0 | 1 | 1 | column definitions: no binary | types/json_table: `SELECT JSON_VALUE('{"a": 7}', '$.b' ERROR ON EMPTY)` |
 | 0 | 1 | 1 | column definitions: no not_null | query/subqueries: `SELECT (SELECT 1), (SELECT n FROM u WHERE id = 9)` |
 | 0 | 1 | 1 | column definitions: type long is longlong, type long_blob is blob | ddl/handlers: `CALL diag()` |
+| 0 | 1 | 1 | column definitions: type long_blob is null | basic/prepared: `SELECT @a, @b, @c, @nope, @n := @n + 1` |
 | 0 | 1 | 1 | column definitions: type longlong is long | basic/prepared: `SELECT @a := id FROM t ORDER BY id` |
 | 0 | 1 | 1 | column definitions: type null is var_string | meta/show: `SELECT * FROM information_schema.schemata WHERE schema_name = 'test'` |
 | 0 | 1 | 1 | column definitions: type var_string is null | basic/prepared: `EXECUTE s USING @b, @n, @n` |
@@ -172,7 +170,7 @@ In capitals: rows that are wrong.
 
 ## Scripts
 
-Applications: 2773 of 2870 answers right (371 of them with other column definitions). Areas: 2062 of 2147 answers right (174 of them with other column definitions).
+Applications: 2781 of 2870 answers right (371 of them with other column definitions). Areas: 2063 of 2147 answers right (174 of them with other column definitions).
 
 ### The programs themselves, on roll mysql
 
@@ -226,7 +224,7 @@ The run before, on d8789d39ec: 168 of 4,686 (3.6%).
 | apps/laravel | 204 | 209 | 11 |
 | apps/metabase | 80 | 82 | 25 |
 | apps/nodeorms | 71 | 76 | 17 |
-| apps/pma | 249 | 283 | 56 |
+| apps/pma | 257 | 283 | 56 |
 | apps/prisma | 188 | 188 | 23 |
 | apps/rails | 120 | 124 | 18 |
 | apps/sqlalchemy | 109 | 112 | 14 |
@@ -241,7 +239,7 @@ The run before, on d8789d39ec: 168 of 4,686 (3.6%).
 | basic/temporary | 38 | 47 | 3 |
 | basic/writes | 46 | 50 | 0 |
 | ddl/alter | 29 | 32 | 0 |
-| ddl/foreign_keys | 33 | 34 | 0 |
+| ddl/foreign_keys | 34 | 34 | 0 |
 | ddl/fulltext | 27 | 30 | 1 |
 | ddl/handlers | 81 | 81 | 5 |
 | ddl/partitions | 214 | 214 | 12 |

@@ -249,7 +249,7 @@ impl Binder<'_> {
                 named.extend(block.tables.iter().position(|t| !t.hidden));
             }
             for name in &d.targets {
-                let its = |t: &Table| !t.hidden && t.alias == name.name.name && name.schema.as_ref().is_none_or(|s| t.schema.as_ref() == Some(&s.name));
+                let its = |t: &Table| !t.hidden && t.alias == name.name.name && name.schema.as_ref().is_none_or(|s| t.schema.as_deref() == Some(canonical(&s.name)));
                 match block.tables.iter().position(its) {
                     Some(t) if !named.contains(&t) => named.push(t),
                     Some(_) => return Err(Error::new(1066, format!("Not unique table/alias: '{}'", name.name.name)).into()),
@@ -413,9 +413,10 @@ impl Binder<'_> {
     fn insert_target(&mut self, i: &ast::Insert) -> Bound<Destination> {
         let n = self.name(&i.table)?;
         // (Of a view it is the table behind it that has to be locked to be written.)
-        self.may_use(&n, &n.name, matches!(self.relations.get(&n), Some(Some(r)) if matches!(&**r, Relation::Table(_))))?;
-        let table = match self.relations.get(&n) {
-            None => return Err(Fail::Missing(vec![n])),
+        let called = self.called(&n);
+        self.may_use(&n, &n.name, matches!(self.relations.get(&called), Some(Some(r)) if matches!(&**r, Relation::Table(_))))?;
+        let table = match self.relations.get(&called) {
+            None => return Err(Fail::Missing(vec![called])),
             Some(None) => return Err(Error::new(1146, format!("Table '{}.{}' doesn't exist", n.schema, n.name)).into()),
             Some(Some(r)) => match &**r {
                 Relation::Table(t) => t.clone(),
