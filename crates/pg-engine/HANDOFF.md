@@ -49764,3 +49764,8 @@ by an UPDATE waiting for a row of one that maintains it). Without 1's second hal
   against its value and returns it once, so an entry more does no harm.
 - CREATE INDEX CONCURRENTLY builds at a snapshot from after its first wait: two rows with one value that a writer it waits for removes don't fail it.
 - OPEN: `pg_index.indislive` isn't stored, so an index a canceled drop left unmaintained shows as live (18.6: not).
+
+## `p IS NULL` through a GiST index of more than one page (agent 371, cand/a371-10, 2026-12-26; found by rv-a371-5)
+
+It found nothing where the NULLs' leaf page has other points too (one `UPDATE .. SET p = NULL` in 1,500 rows): `PointQuery::test` asked an inner page's entry for the leaf's NULL. gistindex_keytest rejects an entry
+for IS NULL on a leaf only: an inner entry is the box of what isn't NULL under it. Golden `a371_gist_null`.

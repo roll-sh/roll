@@ -11097,7 +11097,10 @@ impl PointQuery {
         let k = key.and_then(crate::catalog::gistsim::Gist::key_box);
         for c in &self.conds {
             let ok = match (c, &k) {
-                (PointCond::Null(want), _) => k.is_none() == *want,
+                // (gistindex_keytest: an inner entry has the box of what isn't NULL under it, and is
+                // NULL only where everything is.)
+                (PointCond::Null(true), _) => !leaf || k.is_none(),
+                (PointCond::Null(false), _) => k.is_some(),
                 (_, None) => false,
                 (PointCond::Pos(op, p), Some(k)) => match *op {
                     "<<" => fp_lt(k.lx, p.x),
