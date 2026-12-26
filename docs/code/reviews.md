@@ -333,7 +333,8 @@ A crate with no HTTP routes of its own. code-control drives it (`src/ai/`), and 
   `CLAUDE.md` and `REVIEW.md` are included automatically when present.
 - **Codebase index:** derived data per head changeset, updated incrementally per landed change:
   - symbol definitions and references, extracted lightly per language, no heavy parsers
-  - a trigram index for code search
+  - a trigram index for code search, and the files' text (packed, up to 256 MB a repository), so a
+    search of the default branch reads no file from object storage
   - It also powers the `/search` API and the MCP `search` tool.
 - **Chat and commands:** replying `@roll` in a thread gets an answer in context. Commands:
   `@roll review` · `@roll full review` · `@roll pause` · `@roll resume` · `@roll resolve` ·
