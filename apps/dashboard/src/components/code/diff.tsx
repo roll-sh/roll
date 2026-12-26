@@ -295,7 +295,8 @@ const Spacer = ({ tbody, height }: Pick<BlockProps, "tbody" | "height">) => (
 
 const UnifiedBlock = memo(function UnifiedBlock({ ctx, start, end, live, seen, height, tbody, placement }: BlockProps & { placement: Placement | null }) {
   const slice = useMemo(() => ctx.lines.slice(start, end), [ctx.lines, start, end]);
-  useHighlight(ctx.file.path, slice, live && seen);
+  // All of a small diff, ahead: colours that came once the browser's find went to a line would take its mark away.
+  useHighlight(ctx.file.path, slice, live && (seen || ctx.whole), seen);
   if (!live) return <Spacer tbody={tbody} height={height} />;
   const sel = ctx.review?.compose?.selection ?? null;
   return (
@@ -401,7 +402,7 @@ const SplitBlock = memo(function SplitBlock({
     }
     return [...here];
   }, [rows, start, end]);
-  useHighlight(ctx.file.path, slice, live && seen);
+  useHighlight(ctx.file.path, slice, live && (seen || ctx.whole), seen);
   if (!live) return <Spacer tbody={tbody} height={height} />;
   const sel = ctx.review?.compose?.selection ?? null;
   const cell = (l: Side, side: "old" | "new") => {

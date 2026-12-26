@@ -1,8 +1,8 @@
 /**
  * Big diffs stay cheap: a file's rows go in blocks of BLOCK (one `<tbody>` each), and only the
  * blocks near the scroll viewport hold their rows; the rest are one row of their last measured
- * height. Syntax highlighting happens per block once it's been near the viewport, one block per
- * idle slot, with shiki loaded on first use.
+ * height. Syntax highlighting happens per block once it's been near the viewport (a small diff's
+ * others after those), one block per idle slot, with shiki loaded on first use.
  */
 
 import { startTransition, useCallback, useEffect, useReducer, useRef, useState } from "react";
@@ -208,8 +208,9 @@ async function tokenize(path: string, lines: Line[]) {
   }
 }
 
-/** Highlights `lines` (one block's) once `on`; re-renders the caller when the tokens are in. */
-export function useHighlight(path: string, lines: Line[], on: boolean) {
+/** Highlights `lines` (one block's) once `on`, the ones that aren't `near` the screen after all others;
+ *  re-renders the caller when the tokens are in. */
+export function useHighlight(path: string, lines: Line[], on: boolean, near = true) {
   const [, bump] = useReducer((n: number) => n + 1, 0);
   useEffect(() => {
     if (!on) return;
@@ -222,12 +223,13 @@ export function useHighlight(path: string, lines: Line[], on: boolean) {
         if (!job.cancelled) bump();
       },
     };
-    jobs.push(job);
+    if (near) jobs.push(job);
+    else jobs.unshift(job);
     void pump();
     return () => {
       job.cancelled = true;
     };
-  }, [path, lines, on]);
+  }, [path, lines, on, near]);
 }
 
 /** A line's code: highlighted when its tokens are in, plain text until then. */
