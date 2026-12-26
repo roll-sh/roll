@@ -1,6 +1,6 @@
 //! Date and time functions.
 
-use super::string::{ascii, int, made, small_int, utf8};
+use super::string::{ascii, given, int, made, small_int, word};
 use super::{Call, Def, Volatility, def};
 use crate::cast;
 use crate::decimal::Decimal;
@@ -330,12 +330,15 @@ fn from_unixtime(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
     if a.len() == 1 {
         return Ok(d.round(c.ty.scale, false).map_or(Value::Null, Value::DateTime));
     }
-    Ok(formatted(&d, d.time_part(), &utf8(c, a, 1, env), env, false).map_or(Value::Null, |s| made(c, &s)))
+    Ok({
+        let f = word(c, a, 1, env)?;
+        formatted(&d, d.time_part(), &f, env, false)?.map_or(Value::Null, |s| made(c, &s))
+    })
 }
 
 fn convert_tz(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
     let Some(d) = day_of(c, a, 0, env, Zeros::Refused)? else { return Ok(Value::Null) };
-    let (Ok(from), Ok(to)) = (Zone::parse(&utf8(c, a, 1, env)), Zone::parse(&utf8(c, a, 2, env))) else { return Ok(Value::Null) };
+    let (Ok(from), Ok(to)) = (Zone::parse(&word(c, a, 1, env)?), Zone::parse(&word(c, a, 2, env)?)) else { return Ok(Value::Null) };
     let utc = from.to_utc(&d).0;
     // What a TIMESTAMP can't hold stays as it is.
     if !(MICROS..32_536_771_200 * MICROS).contains(&utc) {
@@ -507,7 +510,7 @@ fn span(c: &Call, a: &[Value], i: usize, u: Unit, env: &mut Env) -> Result<Optio
         }));
     }
     // '1:30', '1 02:03': numbers with anything between them; what's missing is on the left.
-    let s = String::from_utf8_lossy(&cast::to_text(&a[i], t, env)).into_owned();
+    let s = String::from_utf8_lossy(&cast::text_of(&a[i], t, env)?).into_owned();
     let s = s.trim_start();
     let neg = s.starts_with('-');
     let count = if u == Unit::YearMonth { 2 } else { parts.len() };
@@ -750,8 +753,14 @@ fn suffix(day: u8) -> &'static str {
 
 /// `DATE_FORMAT`, and with `time_only` `TIME_FORMAT`, whose hours may pass 23. `None` where a
 /// part the format wants isn't there: a month's name of month 0.
-fn formatted(d: &DateTime, time: i64, format: &str, env: &Env, time_only: bool) -> Option<String> {
-    let _ = env;
+fn formatted(d: &DateTime, time: i64, format: &str, env: &mut Env, time_only: bool) -> Result<Option<String>> {
+    // `%W` is nine letters, `%r` eleven.
+    let parts = format.bytes().filter(|&b| b == b'%').count();
+    env.work.build(format.len() + parts * 10)?;
+    Ok(written(d, time, format, time_only))
+}
+
+fn written(d: &DateTime, time: i64, format: &str, time_only: bool) -> Option<String> {
     let (neg, h, m, s, us) = Time(time).parts();
     let mut out = String::new();
     if time_only && neg {
@@ -813,20 +822,20 @@ fn formatted(d: &DateTime, time: i64, format: &str, env: &Env, time_only: bool) 
 
 fn date_format(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
     let Some(d) = day_of(c, a, 0, env, Zeros::Allowed)? else { return Ok(Value::Null) };
-    let f = utf8(c, a, 1, env);
+    let f = word(c, a, 1, env)?;
     if f.is_empty() {
         return Ok(Value::Null);
     }
-    Ok(formatted(&d, d.time_part(), &f, env, false).map_or(Value::Null, |s| made(c, &s)))
+    formatted(&d, d.time_part(), &f, env, false)?.map_or(Ok(Value::Null), |s| given(c, s, env))
 }
 
 fn time_format(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
     let Some(t) = cast::to_time(&a[0], c.arg(0), env)? else { return Ok(Value::Null) };
-    let f = utf8(c, a, 1, env);
+    let f = word(c, a, 1, env)?;
     if f.is_empty() {
         return Ok(Value::Null);
     }
-    Ok(formatted(&DateTime::ZERO, t.0, &f, env, true).map_or(Value::Null, |s| made(c, &s)))
+    formatted(&DateTime::ZERO, t.0, &f, env, true)?.map_or(Ok(Value::Null), |s| given(c, s, env))
 }
 
 const DATE_PARTS: &str = "YyMbmcdeDWawjUuVvXx";
@@ -867,7 +876,7 @@ struct Read {
 }
 
 fn str_to_date(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
-    let (s, f) = (utf8(c, a, 0, env), utf8(c, a, 1, env));
+    let (s, f) = (word(c, a, 0, env)?, word(c, a, 1, env)?);
     let read = read_format(&s, &f).filter(|(d, t, _)| {
         let mode = &env.mode;
         let whole = c.ty.kind == Kind::Time || if d.is_zero_date() { !mode.no_zero_date } else { !(d.has_zero_part() && mode.no_zero_in_date) };
@@ -1020,7 +1029,7 @@ fn read_parts<'a>(mut s: &'a str, format: &str, r: &mut Read) -> Option<&'a str>
 }
 
 fn get_format(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
-    let (kind, place) = (utf8(c, a, 0, env).to_ascii_uppercase(), utf8(c, a, 1, env).to_ascii_uppercase());
+    let (kind, place) = (word(c, a, 0, env)?.to_ascii_uppercase(), word(c, a, 1, env)?.to_ascii_uppercase());
     let kind = if kind == "TIMESTAMP" { "DATETIME" } else { &kind };
     let f = match (kind, place.as_str()) {
         ("DATE", "USA") => "%m.%d.%Y",
