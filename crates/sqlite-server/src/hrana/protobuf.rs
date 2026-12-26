@@ -100,7 +100,7 @@ fn read_stmt(b: &[u8]) -> R<Stmt> {
     let mut s = Stmt::default();
     fields(b, |n, f| {
         match n {
-            1 => s.sql = Some(f.text()?),
+            1 => s.sql = Some(f.text()?.into()),
             2 => s.sql_id = Some(f.int()?),
             3 => s.args.push(read_value(f.bytes()?)?),
             4 => {
@@ -182,7 +182,7 @@ struct Parts {
     ids: [i32; 2],
     stmt: Stmt,
     batch: BatchIn,
-    sql: Option<String>,
+    sql: Option<super::Sql>,
     sql_id: Option<i32>,
 }
 
@@ -202,7 +202,7 @@ fn parts(b: &[u8], which: &[Part]) -> R<Parts> {
             Some(Part::Id(i)) => p.ids[*i] = f.int()?,
             Some(Part::Stmt) => p.stmt = read_stmt(f.bytes()?)?,
             Some(Part::Batch) => p.batch = read_batch(f.bytes()?)?,
-            Some(Part::Sql) => p.sql = Some(f.text()?),
+            Some(Part::Sql) => p.sql = Some(f.text()?.into()),
             Some(Part::SqlId) => p.sql_id = Some(f.int()?),
             None => {}
         }
@@ -227,7 +227,7 @@ fn read_request(b: &[u8]) -> R<Request> {
             }
             6 => {
                 let p = parts(b, &[Part::SqlId, Part::Sql])?;
-                Request::StoreSql { sql_id: p.sql_id.unwrap_or(0), sql: p.sql.unwrap_or_default() }
+                Request::StoreSql { sql_id: p.sql_id.unwrap_or(0), sql: p.sql.unwrap_or_else(|| "".into()) }
             }
             7 => Request::CloseSql { sql_id: parts(b, &[Part::SqlId])?.sql_id.unwrap_or(0) },
             8 => Request::GetAutocommit,
@@ -323,7 +323,7 @@ fn read_job(n: u64, b: &[u8]) -> R<Job> {
         8 => Job::FetchCursor { cursor_id: stream_id, max_count: second as u32 },
         9 => stream(Request::Sequence { sql, sql_id }),
         10 => stream(Request::Describe { sql, sql_id }),
-        11 => Job::StoreSql { sql_id: sql_id.unwrap_or(0), sql: sql.unwrap_or_default() },
+        11 => Job::StoreSql { sql_id: sql_id.unwrap_or(0), sql: sql.unwrap_or_else(|| "".into()) },
         12 => Job::CloseSql { sql_id: sql_id.unwrap_or(0) },
         _ => stream(Request::GetAutocommit),
     })

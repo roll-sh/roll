@@ -11,7 +11,7 @@ use bytes::Bytes;
 use futures::StreamExt;
 use serde::Deserialize;
 use serde_json::json;
-use sqlite_worker::{Bounds, Conn, Db, Error, Event, PAGE, Rewrite, Statement, Value};
+use sqlite_worker::{Bounds, Conn, Db, Error, Event, Hold, PAGE, Rewrite, Statement, Value};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -101,10 +101,11 @@ async fn dump_while(db: &Arc<Db>, format: DumpFormat, cfg: &Config, held: impl S
             // What can't be told in SQL is refused before the first byte.
             let plan = plan(&mut c).await?;
             c.settle().await?;
+            let db = db.clone();
             tokio::spawn(async move {
                 let _held = held;
                 let mut w = Writer { out, text: String::new() };
-                if let Err(Some(e)) = write_sql(&mut c, plan, &mut w).await {
+                if let Err(Some(e)) = write_sql(&db, &mut c, plan, &mut w).await {
                     w.out.fail(e).await;
                 }
             });
@@ -137,6 +138,8 @@ struct Plan {
     tables: Vec<(String, String, Vec<String>)>,
     sequences: bool,
     after: Vec<String>,
+    /// What counts all of this.
+    _held: Option<Hold>,
 }
 
 async fn plan(c: &mut Conn) -> Result<Plan, Refused> {
@@ -146,8 +149,10 @@ async fn plan(c: &mut Conn) -> Result<Plan, Refused> {
         _ => 0,
     };
     let kinds: std::collections::HashMap<String, String> = rows(c, "SELECT name, type FROM pragma_table_list WHERE schema = 'main'").await?.iter().map(|r| (string(&r[0]), string(&r[1]))).collect();
-    let mut plan = Plan { version, tables: vec![], sequences: false, after: vec![] };
-    for r in rows(c, "SELECT type, name, sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY type <> 'table', rowid").await? {
+    let mut plan = Plan { version, tables: vec![], sequences: false, after: vec![], _held: None };
+    let schema = c.execute(Statement::new("SELECT type, name, sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY type <> 'table', rowid", vec![]), READ).await?;
+    plan._held = schema.hold;
+    for r in schema.rows {
         let (kind, table, sql) = (string(&r[0]), string(&r[1]), string(&r[2]));
         if kind != "table" {
             plan.after.push(sql);
@@ -193,7 +198,7 @@ impl Writer {
     }
 }
 
-async fn write_sql(c: &mut Conn, plan: Plan, w: &mut Writer) -> Result<(), Broken> {
+async fn write_sql(db: &Db, c: &mut Conn, plan: Plan, w: &mut Writer) -> Result<(), Broken> {
     w.text.push_str("PRAGMA foreign_keys=OFF;\nBEGIN TRANSACTION;\n");
     if plan.version != 0 {
         w.text.push_str(&format!("PRAGMA user_version={};\n", plan.version));
@@ -201,12 +206,12 @@ async fn write_sql(c: &mut Conn, plan: Plan, w: &mut Writer) -> Result<(), Broke
     for (create, table, columns) in plan.tables {
         w.text.push_str(&format!("{create};\n"));
         if !columns.is_empty() {
-            write_rows(c, &table, &columns, w).await?;
+            write_rows(db, c, &table, &columns, w).await?;
         }
     }
     if plan.sequences {
         w.text.push_str("DELETE FROM sqlite_sequence;\n");
-        write_rows(c, "sqlite_sequence", &["name".into(), "seq".into()], w).await?;
+        write_rows(db, c, "sqlite_sequence", &["name".into(), "seq".into()], w).await?;
     }
     for sql in plan.after {
         w.text.push_str(&format!("{sql};\n"));
@@ -215,13 +220,16 @@ async fn write_sql(c: &mut Conn, plan: Plan, w: &mut Writer) -> Result<(), Broke
     w.flush(0).await
 }
 
-async fn write_rows(c: &mut Conn, table: &str, columns: &[String], w: &mut Writer) -> Result<(), Broken> {
+async fn write_rows(db: &Db, c: &mut Conn, table: &str, columns: &[String], w: &mut Writer) -> Result<(), Broken> {
+    let (memory, who) = (db.memory(), db.who());
     let columns = columns.join(",");
     c.start(Statement::new(format!("SELECT {columns} FROM {table}"), vec![]), READ).await.map_err(Some)?;
     loop {
         match c.next().await.map_err(Some)? {
             Event::Columns(..) => {}
-            Event::Rows(rows, _held) => {
+            Event::Rows(rows, held) => {
+                // (As SQL a value is up to twice as long.)
+                let _text = memory.take(who, 2 * held.size()).map_err(|e| Some(e.into()))?;
                 for row in rows {
                     w.text.push_str(&format!("INSERT INTO {table}({columns}) VALUES("));
                     for (i, v) in row.iter().enumerate() {

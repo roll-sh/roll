@@ -4,7 +4,7 @@
 //! Every byte of a socket is counted as it's read ([`Counted`]), for its database, from the moment its client has said who it is.
 //! Before that it gets a few KB and a few seconds.
 
-use super::{BatchIn, CURSOR, Encoding, Request, Response, json, protobuf, serve, store};
+use super::{BatchIn, CURSOR, Encoding, Request, Response, Sql, Stored, json, protobuf, serve};
 use crate::room::Counted as Listed;
 use crate::stream::{Entry, Failure, Run, Stream};
 use crate::{Caller, Config, Refused, S, Server};
@@ -56,7 +56,7 @@ pub enum Job {
     OpenCursor { stream_id: i32, cursor_id: i32, batch: BatchIn },
     CloseCursor { cursor_id: i32 },
     FetchCursor { cursor_id: i32, max_count: u32 },
-    StoreSql { sql_id: i32, sql: String },
+    StoreSql { sql_id: i32, sql: Sql },
     CloseSql { sql_id: i32 },
 }
 
@@ -85,7 +85,7 @@ enum Task {
 struct Todo {
     id: i32,
     task: Task,
-    _held: Hold,
+    held: Hold,
     _queued: OwnedSemaphorePermit,
 }
 
@@ -264,6 +264,8 @@ struct Client {
 
 /// How a socket ends.
 type End = Frame;
+/// A socket's place among those of its database, and which that is.
+type Place = (Hold, sqlite_worker::Who);
 
 impl Client {
     async fn tell(&self, a: Answer) -> Result<(), End> {
@@ -301,7 +303,7 @@ impl Client {
     }
 
     /// The client says who it is. What the socket takes is counted for that database from now on.
-    async fn hello(&mut self, token: Option<String>) -> Result<Hold, End> {
+    async fn hello(&mut self, token: Option<String>) -> Result<Place, End> {
         if token.is_some() {
             *self.who.token.lock() = token;
         }
@@ -309,7 +311,7 @@ impl Client {
             let who = find(&self.s, &self.who).await?.who();
             let place = self.s.sockets.take(&who, 1)?;
             self.reading.count(self.s.memory.take(&who, READ)?);
-            Ok::<_, Refused>(place)
+            Ok::<_, Refused>((place, who))
         };
         let place = place.await;
         let told = place.as_ref().map(|_| ()).map_err(|e| Failure::from(e.clone()));
@@ -339,10 +341,10 @@ impl Client {
         self.serve(place).await.unwrap_or_else(|end| end)
     }
 
-    async fn serve(&mut self, mut _place: Hold) -> Result<End, End> {
+    async fn serve(&mut self, (mut _place, mut of): Place) -> Result<End, End> {
         let mut streams: HashMap<i32, mpsc::Sender<Todo>> = HashMap::new();
         let mut cursors: HashMap<i32, i32> = HashMap::new();
-        let mut stored: HashMap<i32, String> = HashMap::new();
+        let mut stored = Stored::default();
         // How much of this socket's may wait for its streams. (In KB.) Beyond it nothing more is read.
         let whole = (self.s.cfg.body_bytes >> 10).max(1) as u32;
         let queue = Arc::new(Semaphore::new(whole as usize));
@@ -359,7 +361,7 @@ impl Client {
             let (message, held) = read.map_err(|e| close(if e.status == StatusCode::BAD_REQUEST { 1002 } else { 1013 }, e.message))?;
             let (request_id, job) = match message {
                 Message::Hello { token } => {
-                    _place = self.hello(token).await?;
+                    (_place, of) = self.hello(token).await?;
                     continue;
                 }
                 Message::Request { request_id, job } => (request_id, job),
@@ -382,12 +384,12 @@ impl Client {
                     continue;
                 }
                 Job::StoreSql { sql_id, sql } => {
-                    let answer = store(&mut stored, sql_id, sql).map(|()| Reply::Stream(Response::StoreSql));
+                    let answer = stored.put(sql_id, sql, &self.s.memory, &of).map(|()| Reply::Stream(Response::StoreSql));
                     self.tell(Answer::Response(request_id, answer)).await?;
                     continue;
                 }
                 Job::CloseSql { sql_id } => {
-                    stored.remove(&sql_id);
+                    stored.remove(sql_id);
                     self.tell(Answer::Response(request_id, Ok(Reply::Stream(Response::CloseSql)))).await?;
                     continue;
                 }
@@ -414,7 +416,7 @@ impl Client {
             let closes = matches!(task, Ok(Task::Request(Request::Close)));
             let failed = match (streams.get(&stream_id), task) {
                 (_, Err(e)) => e,
-                (Some(stream), Ok(task)) => match stream.send(Todo { id: request_id, task, _held: held, _queued: queued }).await {
+                (Some(stream), Ok(task)) => match stream.send(Todo { id: request_id, task, held, _queued: queued }).await {
                     Ok(()) => {
                         if closes {
                             streams.remove(&stream_id);
@@ -437,7 +439,7 @@ impl Client {
 }
 
 /// A request with the SQL that the socket has stored in the place of its id.
-fn with_sql(r: Request, stored: &HashMap<i32, String>) -> Result<Request, Failure> {
+fn with_sql(r: Request, stored: &Stored) -> Result<Request, Failure> {
     let text = |sql, sql_id| super::text(sql, sql_id, stored).map(Some);
     let fill = |s: super::Stmt| Ok::<_, Failure>(super::Stmt { sql: text(s.sql, s.sql_id)?, sql_id: None, ..s });
     Ok(match r {
@@ -449,10 +451,13 @@ fn with_sql(r: Request, stored: &HashMap<i32, String>) -> Result<Request, Failur
     })
 }
 
+/// A stream's cursors, and what counts the batch of each.
+type Cursors = HashMap<i32, (Run, Hold)>;
+
 /// One stream's life. Answers wait until what they tell is stored, all that came together at once.
 async fn run(s: Arc<Server>, who: Arc<Who>, mut todo: mpsc::Receiver<Todo>, answers: mpsc::Sender<Told>, encoding: Encoding) {
     let mut stream: Option<Stream> = None;
-    let mut cursors: HashMap<i32, Run> = HashMap::new();
+    let mut cursors: Cursors = HashMap::new();
     loop {
         let expires = stream.as_ref().filter(|s| s.awake()).map(|st| st.expires(&s.cfg));
         let next = match expires {
@@ -509,13 +514,13 @@ async fn run(s: Arc<Server>, who: Arc<Who>, mut todo: mpsc::Receiver<Todo>, answ
                 };
                 let mut written = 0;
                 loop {
-                    let Todo { id, task, _held, _queued } = next;
+                    let Todo { id, task, held, _queued } = next;
                     closed = matches!(task, Task::Request(Request::Close));
                     st.begin(s.cfg.answer_bytes, &s.cfg);
                     let answer = tokio::select! {
                         // (The client is gone: so is what it asked for.)
                         _ = answers.closed() => return,
-                        answer = one(st, &mut cursors, task, &s.cfg) => answer,
+                        answer = one(st, &mut cursors, task, held, &s.cfg) => answer,
                     };
                     let told = frame(&Answer::Response(id, answer), encoding);
                     written += told.len();
@@ -547,7 +552,7 @@ async fn run(s: Arc<Server>, who: Arc<Who>, mut todo: mpsc::Receiver<Todo>, answ
     }
 }
 
-async fn one(st: &mut Stream, cursors: &mut HashMap<i32, Run>, task: Task, cfg: &Config) -> Result<Reply, Failure> {
+async fn one(st: &mut Stream, cursors: &mut Cursors, task: Task, held: Hold, cfg: &Config) -> Result<Reply, Failure> {
     match task {
         Task::Request(Request::Close) => Ok(Reply::Stream(Response::Close)),
         Task::Request(r) => {
@@ -561,17 +566,17 @@ async fn one(st: &mut Stream, cursors: &mut HashMap<i32, Run>, task: Task, cfg: 
             if !cursors.is_empty() {
                 return Err(Failure::new("CURSOR_OPEN", "the stream has an open cursor: close it first"));
             }
-            cursors.insert(id, *run);
+            cursors.insert(id, (*run, held));
             Ok(Reply::OpenCursor)
         }
         Task::CloseCursor { id } => {
-            if let Some(run) = cursors.remove(&id) {
+            if let Some((run, _)) = cursors.remove(&id) {
                 run.close(st).await;
             }
             Ok(Reply::CloseCursor)
         }
         Task::FetchCursor { id, max } => {
-            let run = cursors.get_mut(&id).ok_or_else(|| Failure::new("CURSOR_NOT_FOUND", "the cursor didn't open, or was closed because nobody read it"))?;
+            let (run, _) = cursors.get_mut(&id).ok_or_else(|| Failure::new("CURSOR_NOT_FOUND", "the cursor didn't open, or was closed because nobody read it"))?;
             st.begin(CURSOR, cfg);
             let (mut entries, mut bytes, mut done) = (vec![], 0, false);
             while entries.len() < max.clamp(1, FETCH.0) && bytes < FETCH.1 {

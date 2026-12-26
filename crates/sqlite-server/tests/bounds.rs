@@ -381,3 +381,20 @@ async fn a_dump_nobody_reads_ends() {
     println!("dump: another database's request after 2 s: {status} {e}");
     assert_eq!(status, 200);
 }
+
+/// SQL that is stored once and named often is held once, and counted as long as it's stored.
+#[tokio::test(flavor = "multi_thread")]
+async fn stored_sql_is_held_once() {
+    let _turn = TURN.lock().await;
+    let (node, at) = start(|_| {}).await;
+    let sql = format!("SELECT 1 /*{}*/", "x".repeat(3 << 20));
+    let step = json!({ "stmt": { "sql_id": 1 }, "condition": { "type": "error", "step": 0 } });
+    let requests = json!([{ "type": "store_sql", "sql_id": 1, "sql": sql }, { "type": "batch", "batch": { "steps": vec![step; 2000] } }]);
+    let before = mark();
+    let (status, a) = post(at, "/v3/pipeline", "full", json!({ "baton": null, "requests": requests })).await;
+    println!("stored: 2,000 steps of 3 MB of SQL took {} MB at once", peak_since(before));
+    assert!(status == 200 && a["results"][1]["type"] == "ok" && peak_since(before) < 200);
+    assert!(node.pool.memory().held() > 3 << 20);
+    post(at, "/v3/pipeline", "full", json!({ "baton": a["baton"], "requests": [{ "type": "close" }] })).await;
+    assert_eq!(node.pool.memory().held(), 0);
+}

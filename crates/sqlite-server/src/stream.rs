@@ -1,8 +1,9 @@
 //! A stream: what Hrana calls a connection. It has one of the database's while it needs it.
 
+use crate::hrana::{Sql, Stored};
 use crate::{Caller, Config, Refused};
-use sqlite_worker::{Answer, Bounds, Budget, Conn, Error, Event, Hold, Ran, SqlError, Statement, Told, columns_size};
-use std::collections::{HashMap, VecDeque};
+use sqlite_worker::{Answer, Bounds, Budget, Conn, Error, Event, Hold, Ran, SqlError, Statement, Told, Value, columns_size};
+use std::collections::VecDeque;
 use std::sync::Arc;
 use tokio::time::Instant;
 
@@ -46,7 +47,7 @@ impl From<Error> for Failure {
 pub struct Stream {
     pub caller: Caller,
     /// SQL texts that a client stored for the stream (Hrana over HTTP).
-    pub stored: HashMap<i32, String>,
+    pub stored: Stored,
     conn: Option<Conn>,
     /// What a connection that was lost had said, until it's stored.
     told: Option<Told>,
@@ -66,7 +67,7 @@ pub struct Stream {
 impl Stream {
     pub fn new(caller: Caller, memory: Arc<Budget>, place: Option<Hold>) -> Self {
         let now = Instant::now();
-        Stream { caller, stored: HashMap::new(), conn: None, told: None, writing: None, dead: None, room: 0, until: now, last_used: now, memory, _place: place }
+        Stream { caller, stored: Stored::default(), conn: None, told: None, writing: None, dead: None, room: 0, until: now, last_used: now, memory, _place: place }
     }
 
     /// Before each request of a client, whose answer may take so much.
@@ -82,6 +83,11 @@ impl Stream {
     /// So much of the answer was written: the rest has what's left.
     pub fn wrote(&mut self, n: usize) {
         self.room = self.room.saturating_sub(n);
+    }
+
+    /// Keep SQL for its client.
+    pub fn store(&mut self, id: i32, sql: Sql) -> Result<(), Failure> {
+        self.stored.put(id, sql, &self.memory, &self.caller.who())
     }
 
     /// Something its answer takes of the node's memory.
@@ -223,7 +229,23 @@ pub struct Batch {
 #[derive(Clone, Debug)]
 pub struct Step {
     pub condition: Option<Condition>,
-    pub statement: Statement,
+    pub asked: Asked,
+}
+
+/// A statement before it runs.
+#[derive(Clone, Debug)]
+pub struct Asked {
+    pub sql: Sql,
+    pub args: Vec<Value>,
+    pub named: Vec<(String, Value)>,
+    pub want_rows: bool,
+}
+
+impl Asked {
+    /// (Only the one that runs has a copy of its SQL.)
+    pub fn statement(self) -> Statement {
+        Statement { sql: self.sql.to_string(), args: self.args, named: self.named, want_rows: self.want_rows }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -293,7 +315,7 @@ impl Run {
             }
             let at = self.ended.len() as u32;
             let started = match stream.ready(cfg).await {
-                Ok((c, bounds)) => c.start(step.statement, bounds).await.map_err(|e| {
+                Ok((c, bounds)) => c.start(step.asked.statement(), bounds).await.map_err(|e| {
                     stream.after(Some(&e));
                     Failure::from(e)
                 }),

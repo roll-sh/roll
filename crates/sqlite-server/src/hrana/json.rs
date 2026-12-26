@@ -110,7 +110,8 @@ struct Any {
     max_count: Option<u32>,
     stmt: Option<Stmt>,
     batch: Option<BatchIn>,
-    sql: Option<String>,
+    #[serde(default, deserialize_with = "super::sql")]
+    sql: Option<super::Sql>,
     sql_id: Option<i32>,
 }
 
