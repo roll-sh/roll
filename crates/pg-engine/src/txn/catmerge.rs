@@ -19,7 +19,7 @@
 //! While the transaction runs, its catalog moves on with the committed one at each statement and
 //! each lock (`advance`), as every backend's does (AcceptInvalidationMessages).
 
-use crate::catalog::acl::{AclItem, ObjAcl, new_owner_acl};
+use crate::catalog::acl::{AclItem, ObjAcl, based_options, new_owner_acl};
 use crate::catalog::{Catalog, Table, persist};
 use crate::error::{Error, Result, code};
 use bytes::Bytes;
@@ -293,8 +293,7 @@ fn given_away(base: &Catalog, mine: &Catalog, cur: &Catalog) -> Option<[Catalog;
     }
     let mut sides: Option<[Catalog; 3]> = None;
     for (class, oid) in acls_changed(base, mine).union(&acls_changed(base, cur)).copied() {
-        let owner = |c: &Catalog| c.owner_by_class(class, oid, 0);
-        let (Some(b), Some(m), Some(c)) = (owner(base), owner(mine), owner(cur)) else { continue };
+        let Some([b, m, c]) = owners_of([base, mine, cur], class, oid) else { continue };
         let to = if m != b { m } else { c };
         if b == m && b == c {
             continue;
@@ -308,23 +307,38 @@ fn given_away(base: &Catalog, mine: &Catalog, cur: &Catalog) -> Option<[Catalog;
     sides
 }
 
-/// No right is left whose grantor has no grant option for it, where both sides changed an object's ACL: one took the
-/// option back while the other granted by it. (REVOKE asks for that itself: 2BP01, or CASCADE.) Not what a side has already.
+/// The owner of an object on each of three sides (None: it isn't there on one, or has none).
+fn owners_of(sides: [&Catalog; 3], class: u32, oid: u32) -> Option<[u32; 3]> {
+    if class == crate::catalog::shdepend::DATABASE {
+        return crate::catalog::shared::SharedCatalog::owners_of(class, oid, sides.map(|c| (&c.databases, &c.tablespaces)));
+    }
+    let of = |c: &Catalog| c.acl_owner(class, oid, 0);
+    Some([of(sides[0])?, of(sides[1])?, of(sides[2])?])
+}
+
+/// No right is left whose grantor's grant option doesn't come from the owner, where both sides changed an object's ACL: one
+/// took the option back while the other granted by it, or each granted it to the other's grantor. (REVOKE and GRANT ask for
+/// that themselves: 2BP01, or CASCADE; 0LP01.) Not what a side has already.
 fn grants_stand(base: &Catalog, mine: &Catalog, cur: &Catalog, out: &Catalog) -> Result<()> {
     if mine.acls.is(&base.acls) || cur.acls.is(&base.acls) {
         return Ok(());
     }
-    let lost = |c: &Catalog, class: u32, oid: u32| -> Vec<(i32, AclItem)> {
-        let Some(owner) = c.owner_by_class(class, oid, 0) else { return Vec::new() };
+    let lost = |c: &Catalog, class: u32, oid: u32| -> BTreeMap<(i32, u32, u32), u32> {
+        let Some(owner) = c.acl_owner(class, oid, 0) else { return BTreeMap::new() };
         let own: Vec<&ObjAcl> = c.acls.iter().filter(|a| a.class == class && a.oid == oid).collect();
-        // (A column's right may rest on the table's option.)
-        let option = |sub: i32, who: u32| own.iter().filter(|a| a.sub == sub || a.sub == 0).flat_map(|a| &a.acl).filter(|i| i.grantee == who).fold(0, |p, i| p | i.goptions);
-        let bare = own.iter().flat_map(|a| a.acl.iter().map(|i| (a.sub, *i)));
-        bare.filter(|(sub, i)| i.grantor != owner && i.privs & !option(*sub, i.grantor) != 0).collect()
+        let mut out = BTreeMap::new();
+        for a in &own {
+            // (A column's right may rest on the table's option.)
+            let all: Vec<&AclItem> = own.iter().filter(|x| x.sub == a.sub || x.sub == 0).flat_map(|x| &x.acl).collect();
+            let held = based_options(&all, owner);
+            let bare = a.acl.iter().map(|i| ((a.sub, i.grantee, i.grantor), i.privs & !held.get(&i.grantor).copied().unwrap_or(0)));
+            out.extend(bare.filter(|x| x.1 != 0));
+        }
+        out
     };
     for (class, oid) in acls_changed(base, mine).intersection(&acls_changed(base, cur)).copied() {
-        let had = [lost(mine, class, oid), lost(cur, class, oid)].concat();
-        if lost(out, class, oid).iter().any(|x| !had.contains(x)) {
+        let had = [lost(mine, class, oid), lost(cur, class, oid)];
+        if lost(out, class, oid).iter().any(|(k, p)| p & !had.iter().fold(0, |m, h| m | h.get(k).copied().unwrap_or(0)) != 0) {
             return Err(conflict());
         }
     }

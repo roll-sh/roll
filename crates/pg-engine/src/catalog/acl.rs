@@ -4,6 +4,7 @@
 use super::{BOOTSTRAP_SUPERUSER_OID, Catalog, PG_DATABASE_OWNER_OID};
 use crate::error::{Error, Result, code};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// initdb's memberships among the predefined roles (system_constraints / pg_auth_members
 /// rows): (role, member), pg_monitor's, inherited and settable.
@@ -758,8 +759,11 @@ impl Catalog {
 }
 
 /// aclupdate: add or remove `privs` (and/or their grant options) for (grantee, grantor), then
-/// revoke what depended on grant options that went away.
+/// revoke what depended on grant options that went away. (`roles`: who is a member of what, and who
+/// owns the database.)
+#[allow(clippy::too_many_arguments)]
 pub fn acl_update(
+    roles: (&Catalog, u32),
     acl: &mut Acl,
     grantee: u32,
     grantor: u32,
@@ -769,6 +773,9 @@ pub fn acl_update(
     owner: u32,
     cascade: bool,
 ) -> Result<()> {
+    if add && goptions != 0 && grantor != owner {
+        check_circularity(roles, acl, grantee, grantor, goptions, owner)?;
+    }
     let pos = match acl
         .iter()
         .position(|i| i.grantee == grantee && i.grantor == grantor)
@@ -802,13 +809,50 @@ pub fn acl_update(
     }
     let lost = old_goptions & !new_goptions;
     if lost != 0 {
-        recursive_revoke(acl, grantee, lost, owner, cascade)?;
+        recursive_revoke(roles, acl, grantee, lost, owner, cascade)?;
     }
     Ok(())
 }
 
+/// check_circularity: `grantor` may hand on only grant options it would have without `grantee`'s. (Else two
+/// roles hold a right each by the other's grant, and the owner's REVOKE reaches neither.)
+fn check_circularity(roles: (&Catalog, u32), acl: &Acl, grantee: u32, grantor: u32, goptions: u32, owner: u32) -> Result<()> {
+    let mut acl = acl.clone();
+    while let Some(i) = acl.iter().find(|i| i.grantee == grantee && i.goptions != 0).copied() {
+        acl_update(roles, &mut acl, grantee, i.grantor, i.privs, i.goptions, false, owner, true)?;
+    }
+    if goptions & !roles.0.aclmask(&acl, grantor, owner, roles.1).1 != 0 {
+        return Err(Error::new(code::INVALID_GRANT_OPERATION, "grant options cannot be granted back to your own grantor"));
+    }
+    Ok(())
+}
+
+/// The grant options `role` holds by a grant that comes from the owner, through whomever.
+pub fn based_options(acl: &[&AclItem], owner: u32) -> BTreeMap<u32, u32> {
+    let mut held = BTreeMap::from([(owner, u32::MAX)]);
+    follow(acl, &mut held);
+    held
+}
+
+/// Hand the options in `held` on, by who granted what to whom, until nobody gets more.
+fn follow(acl: &[&AclItem], held: &mut BTreeMap<u32, u32>) {
+    loop {
+        let mut more = false;
+        for i in acl {
+            let got = i.goptions & held.get(&i.grantor).copied().unwrap_or(0);
+            let has = held.entry(i.grantee).or_default();
+            more |= got & !*has != 0;
+            *has |= got;
+        }
+        if !more {
+            return;
+        }
+    }
+}
+
 /// Revoke what `grantee` granted others with grant options it no longer holds.
 fn recursive_revoke(
+    roles: (&Catalog, u32),
     acl: &mut Acl,
     grantee: u32,
     mut lost: u32,
@@ -818,12 +862,21 @@ fn recursive_revoke(
     if grantee == owner {
         return Ok(());
     }
-    // Still held through another grantor (or PUBLIC)?
-    let still: u32 = acl
-        .iter()
-        .filter(|i| i.grantee == grantee || i.grantee == 0)
-        .fold(0, |m, i| m | i.goptions);
-    lost &= !still;
+    // Still held through another grantor, or as a member of another role?
+    let still = roles.0.aclmask(acl, grantee, owner, roles.1).1 & lost;
+    if still != 0 {
+        // (Not by a grant that goes back to the grantee's own, in a ring PostgreSQL refuses and builds before
+        // cand/a364-70 let through: it falls with its last basis. Who holds an option as a member of a role, or
+        // granted without one, is taken for one who has it, as there.)
+        let mut held = BTreeMap::from([(owner, u32::MAX)]);
+        for r in acl.iter().map(|i| i.grantor).chain([grantee]).filter(|r| *r != owner) {
+            let (own, others): (Acl, Acl) = acl.iter().partition(|i| i.grantee == r);
+            let direct = own.iter().fold(0, |m, i| m | i.goptions);
+            held.insert(r, !direct | roles.0.aclmask(&others, r, owner, roles.1).1);
+        }
+        follow(&acl.iter().collect::<Vec<_>>(), &mut held);
+        lost &= !(still & held[&grantee]);
+    }
     if lost == 0 {
         return Ok(());
     }
@@ -840,7 +893,7 @@ fn recursive_revoke(
             )
             .hint("Use CASCADE to revoke them too."));
         }
-        acl_update(acl, d.grantee, grantee, lost, lost, false, owner, true)?;
+        acl_update(roles, acl, d.grantee, grantee, lost, lost, false, owner, true)?;
     }
     Ok(())
 }

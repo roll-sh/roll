@@ -44,10 +44,13 @@
 --              of yours in a column definition list, XMLTABLE, JSON_TABLE or RETURNING), stored before
 --              cand/a369-4: it means whatever type has that name on the search_path of whoever uses it. Make
 --              it again (CREATE OR REPLACE VIEW, a new index, ALTER .. SET DEFAULT, ..).
---   rights     a right on an object of any kind whose grantor is neither its owner nor may grant it: a GRANT made
---              beside ALTER ... OWNER TO, or beside the REVOKE of the grant option it was made with, before
---              cand/a364-69. The owner's REVOKE doesn't reach it. As a superuser ALTER ... OWNER TO the
---              grantor and back to the owner: it is the owner's then, who can REVOKE it.
+--   rights     a right on an object of any kind that doesn't come from its owner, through whomever: the owner's
+--              REVOKE doesn't reach it. Its grantor may not grant it (a GRANT made beside ALTER ... OWNER TO, or
+--              beside the REVOKE of the grant option it was made with, before cand/a364-69), or has the option by
+--              a grant of their own only, to themselves or in a ring (before cand/a364-70). Listed with the
+--              statements that take it away, to be run as a superuser: one of a ring takes the others with it.
+--              Where that is ALTER .. OWNER TO the grantor and back, the rights the grantor held rightly go too:
+--              the owner has to grant them again, as the listed one if the grantee should have it.
 --
 -- And what a PL/pgSQL function wrote whose variable was named like a column, before cand/a367-61: the
 -- variable stood for the column in the table's own expressions (under `variable_conflict = use_variable`).
@@ -64,25 +67,42 @@
 -- index: those can lack rows too if they were built CONCURRENTLY while others wrote the table (before cand/a371-7;
 -- hnsw and ivfflat before cand/a371-9), and nothing here can tell. GIN, GiST, SP-GiST and BRIN indexes aren't looked at
 -- either, and needn't be for that: their scans read the table's rows. Nor are the indexes of temporary and of TOAST tables.
-WITH objects(kind, name, owner, acl, whole) AS (
-  SELECT CASE relkind WHEN 'S' THEN 'SEQUENCE' ELSE 'TABLE' END, oid::regclass::text, relowner, relacl, NULL::aclitem[] FROM pg_class WHERE relkind NOT IN ('i', 'I', 't', 'c')
-  UNION ALL SELECT 'COLUMN', format('%s (%I)', attrelid::regclass, attname), relowner, attacl, relacl FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE attacl IS NOT NULL
-  UNION ALL SELECT 'SCHEMA', quote_ident(nspname), nspowner, nspacl, NULL FROM pg_namespace
-  UNION ALL SELECT CASE prokind WHEN 'p' THEN 'PROCEDURE' ELSE 'FUNCTION' END, oid::regprocedure::text, proowner, proacl, NULL FROM pg_proc
-  UNION ALL SELECT 'TYPE', oid::regtype::text, typowner, typacl, NULL FROM pg_type
-  UNION ALL SELECT 'LANGUAGE', quote_ident(lanname), lanowner, lanacl, NULL FROM pg_language
-  UNION ALL SELECT 'FOREIGN DATA WRAPPER', quote_ident(fdwname), fdwowner, fdwacl, NULL FROM pg_foreign_data_wrapper
-  UNION ALL SELECT 'FOREIGN SERVER', quote_ident(srvname), srvowner, srvacl, NULL FROM pg_foreign_server
-  UNION ALL SELECT 'LARGE OBJECT', oid::text, lomowner, lomacl, NULL FROM pg_largeobject_metadata
-  UNION ALL SELECT 'DATABASE', quote_ident(datname), datdba, datacl, NULL FROM pg_database
-  UNION ALL SELECT 'TABLESPACE', quote_ident(spcname), spcowner, spcacl, NULL FROM pg_tablespace)
+WITH RECURSIVE objects(kind, name, rel, owner, acl, whole) AS (
+  SELECT CASE relkind WHEN 'S' THEN 'SEQUENCE' ELSE 'TABLE' END, oid::regclass::text, NULL::text, relowner, relacl, NULL::aclitem[] FROM pg_class WHERE relkind NOT IN ('i', 'I', 't', 'c')
+  UNION ALL SELECT 'COLUMN', format('%s (%I)', attrelid::regclass, attname), attrelid::regclass::text, relowner, attacl, relacl FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE attacl IS NOT NULL
+  UNION ALL SELECT 'SCHEMA', quote_ident(nspname), NULL, nspowner, nspacl, NULL FROM pg_namespace
+  UNION ALL SELECT CASE prokind WHEN 'p' THEN 'PROCEDURE' ELSE 'FUNCTION' END, oid::regprocedure::text, NULL, proowner, proacl, NULL FROM pg_proc
+  UNION ALL SELECT 'TYPE', oid::regtype::text, NULL, typowner, typacl, NULL FROM pg_type t WHERE NOT EXISTS (SELECT FROM pg_type e WHERE e.typarray = t.oid)
+  UNION ALL SELECT 'LANGUAGE', quote_ident(lanname), NULL, lanowner, lanacl, NULL FROM pg_language
+  UNION ALL SELECT 'FOREIGN DATA WRAPPER', quote_ident(fdwname), NULL, fdwowner, fdwacl, NULL FROM pg_foreign_data_wrapper
+  UNION ALL SELECT 'FOREIGN SERVER', quote_ident(srvname), NULL, srvowner, srvacl, NULL FROM pg_foreign_server
+  UNION ALL SELECT 'LARGE OBJECT', oid::text, NULL, lomowner, lomacl, NULL FROM pg_largeobject_metadata
+  UNION ALL SELECT 'DATABASE', quote_ident(datname), NULL, datdba, datacl, NULL FROM pg_database
+  UNION ALL SELECT 'TABLESPACE', quote_ident(spcname), NULL, spcowner, spcacl, NULL FROM pg_tablespace
+  UNION ALL SELECT 'PARAMETER', parname, NULL, 10, paracl, NULL FROM pg_parameter_acl
+), rights AS MATERIALIZED (
+  SELECT kind, name, rel, owner, a.* FROM objects, aclexplode(acl) a
+), options AS MATERIALIZED (
+  SELECT kind, name, owner, a.* FROM objects, aclexplode(acl || whole) a WHERE is_grantable
+), based(kind, name, privilege_type, who) AS (
+  SELECT kind, name, privilege_type, grantee FROM options WHERE grantor = owner
+  UNION
+  SELECT o.kind, o.name, o.privilege_type, o.grantee FROM based b JOIN options o USING (kind, name, privilege_type) WHERE o.grantor = b.who
+), loose AS (
+  SELECT kind, name, rel, owner, grantor, CASE grantee WHEN 0 THEN 'PUBLIC' ELSE grantee::regrole::text END AS grantee, string_agg(privilege_type, ', ' ORDER BY privilege_type) AS list,
+         string_agg(privilege_type || CASE kind WHEN 'COLUMN' THEN substr(name, length(rel) + 1) ELSE '' END, ', ' ORDER BY privilege_type) AS what,
+         CASE kind WHEN 'COLUMN' THEN 'TABLE ' || rel ELSE kind || ' ' || name END AS object,
+         CASE kind WHEN 'COLUMN' THEN 'TABLE ' || rel WHEN 'FOREIGN SERVER' THEN 'SERVER ' || name ELSE kind || ' ' || name END AS altered,
+         EXISTS (SELECT FROM options o WHERE (o.kind, o.name, o.grantee) = (r.kind, r.name, r.grantor) AND o.privilege_type = min(r.privilege_type)) AS may
+  FROM rights r
+  WHERE grantor <> owner AND NOT EXISTS (SELECT FROM based b WHERE (b.kind, b.name, b.privilege_type, b.who) = (r.kind, r.name, r.privilege_type, r.grantor))
+  GROUP BY kind, name, rel, owner, grantor, grantee,
+           (SELECT count(*) > 0 FROM options o WHERE (o.kind, o.name, o.grantee, o.privilege_type) = (r.kind, r.name, r.grantor, r.privilege_type)))
 SELECT 'rights' AS found, NULL::regclass AS table, NULL::text AS column,
-       format('%s on %s %s for %s, granted by %s', string_agg(a.privilege_type, ', ' ORDER BY a.privilege_type), kind, name,
-              CASE a.grantee WHEN 0 THEN 'PUBLIC' ELSE a.grantee::regrole::text END, a.grantor::regrole) AS detail
-FROM objects o, aclexplode(o.acl) a
-WHERE a.grantor <> o.owner
-  AND NOT EXISTS (SELECT FROM aclexplode(o.acl || o.whole) g WHERE g.grantee = a.grantor AND g.privilege_type = a.privilege_type AND g.is_grantable)
-GROUP BY kind, name, a.grantee, a.grantor
+       format('%s on %s %s for %s, granted by %s: ', list, kind, name, grantee, grantor::regrole) ||
+       CASE WHEN may THEN format('SET ROLE %s; REVOKE %s ON %s FROM %s CASCADE; RESET ROLE;', grantor::regrole, what, object, grantee)
+            ELSE format('ALTER %1$s OWNER TO %2$s; ALTER %1$s OWNER TO %3$s; REVOKE %4$s ON %5$s FROM %6$s CASCADE;', altered, grantor::regrole, owner::regrole, what, object, grantee) END AS detail
+FROM loose
 ORDER BY 4;
 SELECT 'twice' AS found, attrelid::regclass AS table, quote_ident(attname) AS column,
        'positions ' || string_agg(attnum::text, ', ' ORDER BY attnum) AS detail
