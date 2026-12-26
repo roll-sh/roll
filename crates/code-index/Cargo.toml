@@ -11,12 +11,16 @@ anyhow.workspace = true
 async-trait.workspace = true
 parking_lot.workspace = true
 regex.workspace = true
-rusqlite.workspace = true
+rusqlite = { workspace = true, features = ["backup"] }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 zstd.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+# The room left on the disk.
+rustix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
 tempfile.workspace = true

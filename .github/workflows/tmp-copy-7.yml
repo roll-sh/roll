@@ -1,0 +1,53 @@
+name: tmp-copy-2
+
+on:
+  push:
+    branches: [tmp/index-copy-2]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tmp-copy-2
+  cancel-in-progress: true
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+  MAIN: 58e90af2769c0753a041d2bec67284178693d8f7
+
+jobs:
+  measure:
+    strategy:
+      fail-fast: false
+      matrix:
+        on: [small]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          git fetch -q --depth 1 origin "$MAIN"
+          mkdir -p /tmp/files && git archive FETCH_HEAD | tar x -C /tmp/files
+      - run: |
+          cp .tmp/copy_measure.rs crates/code-control/tests/copy_measure.rs
+          grep -q '^object_store' crates/code-control/Cargo.toml || sed -i 's/^\[dev-dependencies\]$/[dev-dependencies]\nobject_store.workspace = true/' crates/code-control/Cargo.toml
+          cargo test --release -p code-control --test copy_measure --no-run
+          cp "$(find target/release -type f -name 'copy_measure-*' -perm -u+x | head -1)" /tmp/measure
+          cargo test --release -p code-index
+          cargo test --release -p code-control --test cluster a_new_owner_takes_the_index_over
+          mkdir -p "$HOME/work-tmp"; df -h "$HOME/work-tmp"; findmnt -T "$HOME/work-tmp"
+      - name: as it is
+        if: matrix.on == 'whole'
+        timeout-minutes: 60
+        run: MEASURE=/tmp/files taskset -c 0,1 /tmp/measure --nocapture
+      - name: a small server's disk and memory
+        if: matrix.on == 'small'
+        timeout-minutes: 70
+        run: |
+          sudo systemd-run --scope --uid=$(id -u) -p "IOReadBandwidthMax=$HOME 125M" -p "IOWriteBandwidthMax=$HOME 125M" -p "IOReadIOPSMax=$HOME 3000" -p "IOWriteIOPSMax=$HOME 3000" -p MemoryMax=4G -p MemorySwapMax=0 \
+            env TMPDIR=$HOME/work-tmp MEASURE=/tmp/files timeout 65m taskset -c 0,1 /tmp/measure --nocapture

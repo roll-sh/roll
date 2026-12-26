@@ -17,11 +17,13 @@
 //! Java/Kotlin, C/C++, Ruby, PHP), not parsers: cheap, approximate, good enough for review
 //! context and code navigation.
 
+mod copy;
 pub mod extract;
 
+pub use copy::{Beside, Copied, damaged};
 pub use extract::{FileFacts, SymbolDef, is_test_path, language};
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
@@ -29,6 +31,7 @@ use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 /// Files bigger than this aren't indexed (they're usually generated or data).
@@ -47,8 +50,10 @@ const AHEAD: usize = 16;
 const KEEP: usize = 4;
 /// What the write-ahead log beside an index keeps on disk after a big update, in bytes.
 const WAL_KEPT: i64 = 32 << 20;
-/// What an index's file holds. One written with another number is built again.
-const FORMAT: i64 = 2;
+/// What an index's file holds. One written with another number is built again, and never taken over
+/// by a server that writes this one. Raise it with every change to the tables or to what's found in a
+/// file (`extract.rs`, [`indexable`], the trigrams, the limits).
+pub const FORMAT: i64 = 2;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -176,12 +181,17 @@ pub struct Index {
     dir: PathBuf,
     text_room: u64,
     repos: Mutex<HashMap<String, Arc<RepoIndex>>>,
+    /// Numbers the files beside the indexes.
+    next: AtomicU64,
 }
 
 impl Index {
     pub fn open(dir: &Path) -> Result<Index> {
         std::fs::create_dir_all(dir)?;
-        Ok(Index { dir: dir.to_path_buf(), text_room: TEXT_ROOM, repos: Mutex::new(HashMap::new()) })
+        // The repos' own text is in there.
+        #[cfg(unix)]
+        std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+        Ok(Index { dir: dir.to_path_buf(), text_room: TEXT_ROOM, repos: Mutex::new(HashMap::new()), next: AtomicU64::new(1) })
     }
 
     /// Other room for each repo's packed texts than [`TEXT_ROOM`].
@@ -190,7 +200,7 @@ impl Index {
     }
 
     pub fn repo(&self, repo: &str) -> Result<Arc<RepoIndex>> {
-        anyhow::ensure!(!repo.is_empty() && repo.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'), "bad repo id");
+        anyhow::ensure!(is_id(repo), "bad repo id");
         let mut m = self.repos.lock();
         if let Some(r) = m.get(repo) {
             return Ok(r.clone());
@@ -200,22 +210,52 @@ impl Index {
         Ok(r)
     }
 
-    /// Forget a repo's index (it was deleted).
-    pub fn remove(&self, repo: &str) {
-        self.repos.lock().remove(repo);
-        remove_file_of(&self.dir.join(format!("{repo}.db")));
+    /// A repo's index as it is now, for one [`search`].
+    pub fn snapshot(&self, repo: &str) -> Result<Snapshot> {
+        let idx = self.repo(repo)?;
+        match idx.snapshot() {
+            // Another took its place just now ([`Index::put`]).
+            Err(_) if !Arc::ptr_eq(&idx, &self.repo(repo)?) => self.repo(repo)?.snapshot(),
+            snapshot => snapshot,
+        }
     }
 
-    /// The repos with an index on disk.
-    pub fn on_disk(&self) -> Vec<String> {
-        let Ok(rd) = std::fs::read_dir(&self.dir) else { return Vec::new() };
-        let mut v: Vec<String> = rd
-            .filter_map(|e| e.ok()?.file_name().to_str()?.strip_suffix(".db").map(str::to_string))
-            .filter(|r| !r.is_empty() && r.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'))
-            .collect();
-        v.sort();
-        v
+    /// `<repo>.<n>.db`: beside `<repo>.db`, and never used twice.
+    fn new_path(&self, repo: &str) -> Result<PathBuf> {
+        anyhow::ensure!(is_id(repo), "bad repo id");
+        Ok(self.dir.join(format!("{repo}.{}.db", self.next.fetch_add(1, Ordering::Relaxed))))
     }
+
+    /// Forget a repo's index (it was deleted), and every other file of the repo's here.
+    pub fn remove(&self, repo: &str) {
+        self.repos.lock().remove(repo);
+        for (of, path) in self.files() {
+            if of == repo {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
+    /// The repos with a file here.
+    pub fn on_disk(&self) -> Vec<String> {
+        self.files().into_iter().map(|(repo, _)| repo).collect::<BTreeSet<_>>().into_iter().collect()
+    }
+
+    /// Every file here, and the repo it's of: what stands before the name's first dot.
+    fn files(&self) -> Vec<(String, PathBuf)> {
+        let Ok(rd) = std::fs::read_dir(&self.dir) else { return Vec::new() };
+        rd.filter_map(|e| {
+            let e = e.ok()?;
+            let name = e.file_name();
+            let (repo, _) = name.to_str()?.split_once('.')?;
+            is_id(repo).then(|| (repo.to_string(), e.path()))
+        })
+        .collect()
+    }
+}
+
+fn is_id(repo: &str) -> bool {
+    !repo.is_empty() && repo.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 /// An index's file, with what SQLite keeps beside it.
@@ -235,6 +275,8 @@ pub struct RepoIndex {
     read: Mutex<Connection>,
     /// Searches' own, free for the next: one that takes a while holds up nothing else.
     free: Mutex<Vec<Connection>>,
+    /// The file, while it isn't the repo's index yet ([`Index::open_beside`]): it goes with this.
+    beside: Option<Beside>,
 }
 
 /// A text as it's kept: how long it is unpacked, and it packed.
@@ -357,7 +399,7 @@ impl RepoIndex {
             conn.execute_batch(index)?;
         }
         let read = Self::reader(path)?;
-        Ok(RepoIndex { path: path.to_path_buf(), text_room, conn: Mutex::new(conn), read: Mutex::new(read), free: Mutex::new(Vec::new()) })
+        Ok(RepoIndex { path: path.to_path_buf(), text_room, conn: Mutex::new(conn), read: Mutex::new(read), free: Mutex::new(Vec::new()), beside: None })
     }
 
     fn for_writes(conn: &Connection) -> Result<()> {
@@ -369,7 +411,8 @@ impl RepoIndex {
     }
 
     fn reader(path: &Path) -> Result<Connection> {
-        let read = Connection::open(path)?;
+        // Never a new file: this one may just have been removed.
+        let read = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
         read.busy_timeout(std::time::Duration::from_secs(5))?;
         read.pragma_update(None, "query_only", true)?;
         Ok(read)
@@ -415,12 +458,32 @@ impl RepoIndex {
         Ok(true)
     }
 
-    /// Begins an update of more files than one step writes. Other writes wait for its end.
-    pub fn catch_up(&self) -> Result<CatchUp> {
+    /// Notes when every file was read for this index ([`RepoIndex::built`]).
+    pub fn set_built(&self, ms: i64) -> Result<()> {
+        self.conn.lock().execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('built', ?)", [ms.to_string()])?;
+        Ok(())
+    }
+
+    /// When every file was last read for this index, here or where it was taken over from.
+    pub fn built(&self) -> Result<Option<i64>> {
+        let ms: Option<String> = self.read.lock().query_row("SELECT value FROM meta WHERE key = 'built'", [], |r| r.get(0)).optional()?;
+        Ok(ms.and_then(|ms| ms.parse().ok()))
+    }
+
+    /// How many files it holds, and the size of its own.
+    pub fn size(&self) -> Result<(u64, u64)> {
+        let sql = "SELECT (SELECT COUNT(*) FROM files), page_count * page_size FROM pragma_page_count, pragma_page_size";
+        Ok(self.read.lock().query_row(sql, [], |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)))?)
+    }
+
+    /// Begins an update of more files than one step writes, from the head `from` (as it was when they
+    /// were looked for). Other writes wait for its end.
+    pub fn catch_up(&self, from: &str) -> Result<CatchUp> {
         // Never a new file: this one may just have been removed with its repo.
         let conn = Connection::open_with_flags(&self.path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
         Self::for_writes(&conn)?;
         conn.execute_batch("BEGIN IMMEDIATE")?;
+        anyhow::ensure!(Self::head_in(&conn)?.as_deref() == Some(from), "the index was moved meanwhile");
         Ok(CatchUp { conn, text_room: self.text_room })
     }
 
@@ -666,7 +729,7 @@ pub async fn search(index: Option<Snapshot>, q: &Query, look: Look<'_>) -> Resul
                 break 'files;
             }
             let data = match kept {
-                Some((size, body)) => unpack.decompress(&body, size.min(MAX_FILE_BYTES))?,
+                Some((size, body)) => unpack.decompress(&body, size.min(MAX_FILE_BYTES)).context(copy::Damaged)?,
                 None => read.next().ok_or_else(|| anyhow::anyhow!("a file wasn't read"))?,
             };
             out.files_scanned += 1;
