@@ -72,6 +72,35 @@ impl Owner for Leases {
 /// A node's answer to a connection it is given: it serves it, or its database is another's.
 const MINE: u8 = 1;
 const NOT_MINE: u8 = 0;
+/// And the giver's to the first: from here on it's the other's, whatever happens. A connection comes
+/// with a command, and may be given again only while nobody can have begun to run that. So the owner
+/// begins with this, and who has sent it, or tried to, gives the connection to nobody else.
+const YOURS: u8 = 2;
+
+/// The owner's side of that. True: it's this node's now.
+async fn take(io: &mut (impl AsyncRead + AsyncWrite + Unpin), mine: bool) -> std::io::Result<bool> {
+    io.write_all(&[if mine { MINE } else { NOT_MINE }]).await?;
+    io.flush().await?;
+    Ok(mine && io.read_u8().await? == YOURS)
+}
+
+/// The giver's: whether the other node would take it. Nothing of it runs there yet.
+async fn wanted(io: &mut (impl AsyncRead + Unpin)) -> std::io::Result<()> {
+    match io.read_u8().await? {
+        MINE => Ok(()),
+        _ => Err(std::io::Error::other("the database isn't that node's")),
+    }
+}
+
+/// It's the other node's now. Should this fail, that one may have it all the same: the connection is
+/// over then, and nobody else gets it.
+async fn give(io: &mut (impl AsyncWrite + Unpin)) {
+    let given = async {
+        io.write_all(&[YOURS]).await?;
+        io.flush().await
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(10), given).await;
+}
 /// A hand-over is good for this long.
 const FRESH_MS: i64 = 60_000;
 /// More than [`Resume`] sends.
@@ -225,9 +254,7 @@ impl Front {
                     // What this node remembers of the owner is older than what brought it here.
                     m.cluster.forget(&key(&hop.tenant));
                     let mine = matches!(m.cluster.route_async(&key(&hop.tenant)).await, Ok(Route::Local(_)));
-                    io.write_all(&[if mine { MINE } else { NOT_MINE }]).await?;
-                    io.flush().await?;
-                    Ok::<_, std::io::Error>(mine.then_some(resume))
+                    Ok::<_, std::io::Error>(take(&mut io, mine).await?.then_some(resume))
                 };
                 match tokio::time::timeout(Duration::from_secs(10), arriving).await {
                     Ok(Ok(Some(resume))) => me.serve(Box::new(io), resume, hop.hops).await,
@@ -300,15 +327,15 @@ impl Member {
     /// Give a connection to `node`, whose answer it is then to serve it. An error: it didn't take it.
     async fn hand_over(&self, resume: &Resume, node: &str, hops: u8) -> std::io::Result<impl AsyncRead + AsyncWrite + Unpin + use<>> {
         let hop = Hop { product: PRODUCT.into(), tenant: resume.database().into(), client: resume.peer(), sni: None, hops };
-        let given = async {
+        let offered = async {
             let mut owner = splice::connect(node, &self.signer, &hop).await?;
             self.seal.send(resume, node, code_sql::now_ms(), &mut owner).await?;
-            match owner.read_u8().await? {
-                MINE => Ok(owner),
-                _ => Err(std::io::Error::other("the database isn't that node's")),
-            }
+            wanted(&mut owner).await?;
+            Ok::<_, std::io::Error>(owner)
         };
-        tokio::time::timeout(Duration::from_secs(10), given).await.map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?
+        let mut owner = tokio::time::timeout(Duration::from_secs(10), offered).await.map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
+        give(&mut owner).await;
+        Ok(owner)
     }
 }
 
@@ -322,6 +349,23 @@ mod tests {
         let text = |s: &str| [&[s.len() as u8][..], s.as_bytes()].concat();
         let body = [&[3, 7, 0, 0, 0][..], &text("my-1"), &text("app"), &text("127.0.0.1:5"), &[0; 17], &[100, 0, 0, 0], &[0; 4], &[0, 3, 1], &[0, 255, 0], &text(SCHEMA), &[0; 4]].concat();
         [&(body.len() as u32).to_le_bytes()[..], &body].concat()
+    }
+
+    /// It comes with a command. The owner says that it takes it, and that isn't heard: the giver offers
+    /// it again, so the command may not have run.
+    #[tokio::test]
+    async fn a_connection_is_served_by_nobody_or_by_one_node() {
+        let (mut from, mut to) = tokio::io::duplex(64);
+        let (offer, taken) = tokio::join!(async { wanted(&mut from).await.unwrap(); give(&mut from).await }, take(&mut to, true));
+        assert_eq!((offer, taken.unwrap()), ((), true));
+        let (from, mut to) = tokio::io::duplex(64);
+        let gone = async {
+            tokio::task::yield_now().await;
+            drop(from);
+        };
+        assert!(!tokio::join!(take(&mut to, true), gone).0.is_ok_and(|taken| taken), "it runs here, and where it's given next");
+        let (mut from, mut to) = tokio::io::duplex(64);
+        assert!(!take(&mut to, false).await.unwrap() && wanted(&mut from).await.is_err());
     }
 
     /// Lost, held by another node, given back so that nothing is written down of it any more, and taken
