@@ -23,6 +23,12 @@ PGSETS = ["SET enable_self_join_elimination = off", "SET enable_hashjoin = off; 
           "SET enable_seqscan = off; SET enable_hashjoin = off; SET enable_mergejoin = off"]
 
 
+# A query without a row on 18.6 mostly tests nothing: its sub-selects weren't run (in half of the queries of everyday, classes, constructs
+# and passed that had one). This share of them isn't asked of the engine; the seeds, and what comes of them, stay as they were. (The rest
+# is: a condition lost, a wrong NOT IN or anti join shows as rows where there should be none. An error of 18.6 always is.)
+EMPTY = .82
+
+
 def norm(v):
     if v is None:
         return "\0"
@@ -237,6 +243,9 @@ def turns(kind, port, area, seed, end, per, n, tags, out):
                 continue
             if any(len(w[1]) > 20000 for w in want):
                 n["big"] += 1
+                continue
+            if not (q.dml or want[0][0] or any(w[1] for w in want)) and random.Random(f"{area}-{seed}-{i}-none").random() < EMPTY:
+                n["empty"] += 1
                 continue
             n["with-rows"] += bool(want[0][1])
             n["pg-errors"] += bool(want[0][0])

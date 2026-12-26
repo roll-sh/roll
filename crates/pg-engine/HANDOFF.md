@@ -49872,3 +49872,10 @@ one (wide rows), else XX000 "no join passes in column 8". Self-join elimination 
 elimination only: this one stayed a join's, and nothing said that the scan has to give `x`. `restrict_items` runs after it too (remove_self_join_rel). Besides, a clause over one item that is left a join's counts as a need of its columns.
 - An index-only scan asked for a column its index hasn't is an error in every build now, when the level is planned (`paths::uncovered`; only for plans that have such a scan). It was an assertion of checked builds, and no query of the random areas had the shape with rows in it.
 - Golden `a368_self_join_clause`. Not affected (h/sjm.py, 9,636 statements): UNION ALL arms, partitions, FOR UPDATE, UPDATE / DELETE / MERGE.
+
+## Random queries that test something (agent 368, cand/a368-22, tools only, 2026-12-26)
+
+Half of the queries with a sub-select in the areas everyday, classes, constructs and passed never ran it: empty tables (10 to 15 % of them) and conditions no row passes. A fault sat in area `items` with its outer table empty (seed 1798312002/134), and the plain builds "agreed".
+18.6 answers first; of the queries without a row 18 % go on to the engine now (rows too many show there), each that is an error on 18.6 too (`run.py`, EMPTY), the generators and their seeds unchanged. `random-queries/empties.py <18.6's port> <seconds an area> [0]` measures it: rows at all, sub-selects never run, and sub-selects whose value differs between the
+rows outside (one that is the same for all hides a value read from the wrong place). Rows at all / none run / differs, before and now: everyday 36 / 54 / 13 -> 76 / 19 / 28 %, classes 37 / 49 / 15 -> 74 / 33 / 30,
+constructs 44 / 50 / 19 -> 83 / 26 / 35, passed 38 / 53 / 12 -> 71 / 25 / 21.
