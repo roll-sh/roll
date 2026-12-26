@@ -30,7 +30,7 @@ session s2
 step s2note     { INSERT INTO ae_x SELECT 'top', backend_xid FROM pg_stat_activity WHERE backend_xid IS NOT NULL AND pid <> pg_backend_pid() AND datname = current_database(); }
 step s2look     { SELECT who, pg_xact_status(x::xid8), x::xid8 < pg_snapshot_xmin(pg_current_snapshot()) AS past,
                     (SELECT count(*) FROM pg_stat_activity a WHERE a.backend_xid::text = x) AS shown FROM ae_x ORDER BY 1; }
-step s2sub      { SELECT pg_xact_status((x::int8 + 1)::text::xid8) FROM ae_x; }
+step s2sub      { SELECT pg_xact_status((x::int8 + 2)::text::xid8) FROM ae_x; }  # (s2note's own is the one between.)
 step s2swap     { UPDATE ae_t SET p = point(p[1], p[0]); }
 step s2n        { UPDATE ae_t SET n = n + 1; }
 step s2index    { SET enable_seqscan = off; SET enable_bitmapscan = off; SELECT count(*), sum(id) FROM ae_t WHERE p << point(15, 0); RESET enable_seqscan; RESET enable_bitmapscan; }
