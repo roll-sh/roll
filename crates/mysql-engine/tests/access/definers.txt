@@ -1,0 +1,48 @@
+# Definers, prepared statements, roles, and a schema that is closed.
+root: create database app
+root: create table app.t (a int)
+root: insert into app.t values (1)
+root: create user low, maker
+root: grant select on app.t to low
+low: prepare s from 'select * from app.t'
+low: execute s
+  | 1
+root: revoke select on app.t from low
+low: execute s
+  ! 1142 42000 SELECT command denied to user 'low'@'localhost' for table 't'
+root: grant select, create view, create routine on app.* to maker
+maker: create view app.v as select a from app.t
+root: grant select, update on app.v to low
+low: select * from app.v for share
+  | 1
+low: select * from app.v for update
+  | 1
+low: update app.v set a = 2
+  ! 1356 HY000 View 'app.v' references invalid table(s) or column(s) or function(s) or definer/invoker of view lack rights to use them
+root: create role r
+root: grant insert on app.* to r
+root: grant r to maker
+maker: create procedure app.q() insert into app.t values (2)
+root: grant execute on procedure app.q to low
+low: call app.q()
+  ! 1142 42000 INSERT command denied to user 'maker'@'%' for table 't'
+root: set default role r to maker
+low: call app.q()
+low: select * from app.t
+  ! 1142 42000 SELECT command denied to user 'low'@'localhost' for table 't'
+low: show create procedure app.q
+  | q | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION | NULL | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci
+root: set global partial_revokes = 1
+root: create database hr
+root: create procedure hr.pay() select 'body of pay'
+root: create user wide
+root: grant select on *.* to wide
+root: revoke select on hr.* from wide
+root: revoke select on mysql.* from wide
+wide: show create procedure hr.pay
+  ! 1305 42000 PROCEDURE pay does not exist
+wide: select routine_name, routine_definition from information_schema.routines where routine_schema = 'hr'
+wide: select user from mysql.user where user = 'low'
+  ! 1142 42000 SELECT command denied to user 'wide'@'localhost' for table 'user'
+wide: select user from MYSQL.user where user = 'low'
+  ! 1049 42000 Unknown database 'MYSQL'

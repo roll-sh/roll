@@ -1,0 +1,239 @@
+# What an expression of a table's own definition may have: whoever writes a row evaluates it.
+root: create database app
+root: create table app.d0 (a int, c varchar(20), b varchar(300) default (uuid()))
+root: create table app.g0 (a int, c varchar(20), b varchar(300) as (uuid()))
+  ! 3763 HY000 Expression of generated column 'b' contains a disallowed function: uuid.
+root: create table app.c0 (a int, c varchar(20), b int, check ((uuid()) = 1))
+  ! 3814 HY000 An expression of a check constraint 'c0_chk_1' contains disallowed function: uuid.
+root: create table app.d1 (a int, c varchar(20), b varchar(300) default (connection_id()))
+root: create table app.g1 (a int, c varchar(20), b varchar(300) as (connection_id()))
+  ! 3763 HY000 Expression of generated column 'b' contains a disallowed function: connection_id.
+root: create table app.c1 (a int, c varchar(20), b int, check ((connection_id()) = 1))
+  ! 3814 HY000 An expression of a check constraint 'c1_chk_1' contains disallowed function: connection_id.
+root: create table app.d2 (a int, c varchar(20), b varchar(300) default (user()))
+root: create table app.g2 (a int, c varchar(20), b varchar(300) as (user()))
+  ! 3763 HY000 Expression of generated column 'b' contains a disallowed function: user.
+root: create table app.c2 (a int, c varchar(20), b int, check ((user()) = 1))
+  ! 3814 HY000 An expression of a check constraint 'c2_chk_1' contains disallowed function: user.
+root: create table app.d3 (a int, c varchar(20), b varchar(300) default (current_role()))
+root: create table app.g3 (a int, c varchar(20), b varchar(300) as (current_role()))
+  ! 3763 HY000 Expression of generated column 'b' contains a disallowed function: current_role.
+root: create table app.c3 (a int, c varchar(20), b int, check ((current_role()) = 1))
+  ! 3814 HY000 An expression of a check constraint 'c3_chk_1' contains disallowed function: current_role.
+root: create table app.d4 (a int, c varchar(20), b varchar(300) default (database()))
+root: create table app.g4 (a int, c varchar(20), b varchar(300) as (database()))
+  ! 3763 HY000 Expression of generated column 'b' contains a disallowed function: database.
+root: create table app.c4 (a int, c varchar(20), b int, check ((database()) = 1))
+  ! 3814 HY000 An expression of a check constraint 'c4_chk_1' contains disallowed function: database.
+root: create table app.d5 (a int, c varchar(20), b varchar(300) default (rand()))
+root: create table app.g5 (a int, c varchar(20), b varchar(300) as (rand()))
+  ! 3763 HY000 Expression of generated column 'b' contains a disallowed function: rand.
+root: create table app.c5 (a int, c varchar(20), b int, check ((rand()) = 1))
+  ! 3814 HY000 An expression of a check constraint 'c5_chk_1' contains disallowed function: rand.
+root: create table app.d6 (a int, c varchar(20), b varchar(300) default (now()))
+root: create table app.g6 (a int, c varchar(20), b varchar(300) as (now()))
+  ! 3763 HY000 Expression of generated column 'b' contains a disallowed function: now.
+root: create table app.c6 (a int, c varchar(20), b int, check ((now()) = 1))
+  ! 3814 HY000 An expression of a check constraint 'c6_chk_1' contains disallowed function: now.
+root: create table app.d7 (a int, c varchar(20), b varchar(300) default (sysdate()))
+root: create table app.g7 (a int, c varchar(20), b varchar(300) as (sysdate()))
+  ! 3763 HY000 Expression of generated column 'b' contains a disallowed function: sysdate.
+root: create table app.c7 (a int, c varchar(20), b int, check ((sysdate()) = 1))
+root: create table app.d8 (a int, c varchar(20), b varchar(300) default (curdate()))
+root: create table app.g8 (a int, c varchar(20), b varchar(300) as (curdate()))
+  ! 3763 HY000 Expression of generated column 'b' contains a disallowed function: curdate.
+root: create table app.c8 (a int, c varchar(20), b int, check ((curdate()) = 1))
+  ! 3814 HY000 An expression of a check constraint 'c8_chk_1' contains disallowed function: curdate.
+root: create table app.d9 (a int, c varchar(20), b varchar(300) default (utc_time()))
+root: create table app.g9 (a int, c varchar(20), b varchar(300) as (utc_time()))
+  ! 3763 HY000 Expression of generated column 'b' contains a disallowed function: utc_time.
+root: create table app.c9 (a int, c varchar(20), b int, check ((utc_time()) = 1))
+  ! 3814 HY000 An expression of a check constraint 'c9_chk_1' contains disallowed function: utc_time.
+root: create table app.d10 (a int, c varchar(20), b varchar(300) default (unix_timestamp(a)))
+root: create table app.g10 (a int, c varchar(20), b varchar(300) as (unix_timestamp(a)))
+  ! 3763 HY000 Expression of generated column 'b' contains a disallowed function: unix_timestamp.
+root: create table app.c10 (a int, c varchar(20), b int, check ((unix_timestamp(a)) = 1))
+  ! 3814 HY000 An expression of a check constraint 'c10_chk_1' contains disallowed function: unix_timestamp.
+root: create table app.d11 (a int, c varchar(20), b varchar(300) default (random_bytes(3)))
+root: create table app.g11 (a int, c varchar(20), b varchar(300) as (random_bytes(3)))
+  ! 3763 HY000 Expression of generated column 'b' contains a disallowed function: random_bytes.
+root: create table app.c11 (a int, c varchar(20), b int, check ((random_bytes(3)) = 1))
+root: create table app.d12 (a int, c varchar(20), b varchar(300) default (version()))
+  ! 3770 HY000 Default value expression of column 'b' contains a disallowed function: version().
+root: create table app.g12 (a int, c varchar(20), b varchar(300) as (version()))
+  ! 3763 HY000 Expression of generated column 'b' contains a disallowed function: version().
+root: create table app.c12 (a int, c varchar(20), b int, check ((version()) = 1))
+  ! 3814 HY000 An expression of a check constraint 'c12_chk_1' contains disallowed function: version().
+root: create table app.d13 (a int, c varchar(20), b varchar(300) default (last_insert_id()))
+  ! 3770 HY000 Default value expression of column 'b' contains a disallowed function: last_insert_id.
+root: create table app.g13 (a int, c varchar(20), b varchar(300) as (last_insert_id()))
+  ! 3763 HY000 Expression of generated column 'b' contains a disallowed function: last_insert_id.
+root: create table app.c13 (a int, c varchar(20), b int, check ((last_insert_id()) = 1))
+  ! 3814 HY000 An expression of a check constraint 'c13_chk_1' contains disallowed function: last_insert_id.
+root: create table app.d14 (a int, c varchar(20), b varchar(300) default (row_count()))
+  ! 3770 HY000 Default value expression of column 'b' contains a disallowed function: row_count.
+root: create table app.g14 (a int, c varchar(20), b varchar(300) as (row_count()))
+  ! 3763 HY000 Expression of generated column 'b' contains a disallowed function: row_count.
+root: create table app.c14 (a int, c varchar(20), b int, check ((row_count()) = 1))
+  ! 3814 HY000 An expression of a check constraint 'c14_chk_1' contains disallowed function: row_count.
+root: create table app.d15 (a int, c varchar(20), b varchar(300) default (found_rows()))
+  ! 3770 HY000 Default value expression of column 'b' contains a disallowed function: found_rows.
+root: create table app.g15 (a int, c varchar(20), b varchar(300) as (found_rows()))
+  ! 3763 HY000 Expression of generated column 'b' contains a disallowed function: found_rows.
+root: create table app.c15 (a int, c varchar(20), b int, check ((found_rows()) = 1))
+  ! 3814 HY000 An expression of a check constraint 'c15_chk_1' contains disallowed function: found_rows.
+root: create table app.d16 (a int, c varchar(20), b varchar(300) default (load_file('x')))
+  ! 3770 HY000 Default value expression of column 'b' contains a disallowed function: load_file.
+root: create table app.g16 (a int, c varchar(20), b varchar(300) as (load_file('x')))
+  ! 3763 HY000 Expression of generated column 'b' contains a disallowed function: load_file.
+root: create table app.c16 (a int, c varchar(20), b int, check ((load_file('x')) = 1))
+  ! 3814 HY000 An expression of a check constraint 'c16_chk_1' contains disallowed function: load_file.
+root: create table app.d17 (a int, c varchar(20), b varchar(300) default (json_merge('1', '2')))
+  ! 3770 HY000 Default value expression of column 'b' contains a disallowed function: json_merge_preserve.
+root: create table app.g17 (a int, c varchar(20), b varchar(300) as (json_merge('1', '2')))
+  ! 3763 HY000 Expression of generated column 'b' contains a disallowed function: json_merge_preserve.
+root: create table app.c17 (a int, c varchar(20), b int, check ((json_merge('1', '2')) = 1))
+  ! 3814 HY000 An expression of a check constraint 'c17_chk_1' contains disallowed function: json_merge_preserve.
+root: create table app.d18 (a int, c varchar(20), b varchar(300) default (json_merge_preserve('1', '2')))
+root: create table app.g18 (a int, c varchar(20), b varchar(300) as (json_merge_preserve('1', '2')))
+root: create table app.c18 (a int, c varchar(20), b int, check ((json_merge_preserve('1', '2')) = 1))
+root: create table app.d19 (a int, c varchar(20), b varchar(300) default (get_lock('x', 1)))
+  ! 3770 HY000 Default value expression of column 'b' contains a disallowed function: get_lock.
+root: create table app.g19 (a int, c varchar(20), b varchar(300) as (get_lock('x', 1)))
+  ! 3763 HY000 Expression of generated column 'b' contains a disallowed function: get_lock.
+root: create table app.c19 (a int, c varchar(20), b int, check ((get_lock('x', 1)) = 1))
+  ! 3814 HY000 An expression of a check constraint 'c19_chk_1' contains disallowed function: get_lock.
+root: create table app.d20 (a int, c varchar(20), b varchar(300) default (release_lock('x')))
+  ! 3770 HY000 Default value expression of column 'b' contains a disallowed function: release_lock.
+root: create table app.g20 (a int, c varchar(20), b varchar(300) as (release_lock('x')))
+  ! 3763 HY000 Expression of generated column 'b' contains a disallowed function: release_lock.
+root: create table app.c20 (a int, c varchar(20), b int, check ((release_lock('x')) = 1))
+  ! 3814 HY000 An expression of a check constraint 'c20_chk_1' contains disallowed function: release_lock.
+root: create table app.d21 (a int, c varchar(20), b varchar(300) default (release_all_locks()))
+  ! 3770 HY000 Default value expression of column 'b' contains a disallowed function: release_all_locks.
+root: create table app.g21 (a int, c varchar(20), b varchar(300) as (release_all_locks()))
+  ! 3763 HY000 Expression of generated column 'b' contains a disallowed function: release_all_locks.
+root: create table app.c21 (a int, c varchar(20), b int, check ((release_all_locks()) = 1))
+  ! 3814 HY000 An expression of a check constraint 'c21_chk_1' contains disallowed function: release_all_locks.
+root: create table app.d22 (a int, c varchar(20), b varchar(300) default (is_free_lock('x')))
+  ! 3770 HY000 Default value expression of column 'b' contains a disallowed function: is_free_lock.
+root: create table app.g22 (a int, c varchar(20), b varchar(300) as (is_free_lock('x')))
+  ! 3763 HY000 Expression of generated column 'b' contains a disallowed function: is_free_lock.
+root: create table app.c22 (a int, c varchar(20), b int, check ((is_free_lock('x')) = 1))
+  ! 3814 HY000 An expression of a check constraint 'c22_chk_1' contains disallowed function: is_free_lock.
+root: create table app.d23 (a int, c varchar(20), b varchar(300) default (is_used_lock('x')))
+  ! 3770 HY000 Default value expression of column 'b' contains a disallowed function: is_used_lock.
+root: create table app.g23 (a int, c varchar(20), b varchar(300) as (is_used_lock('x')))
+  ! 3763 HY000 Expression of generated column 'b' contains a disallowed function: is_used_lock.
+root: create table app.c23 (a int, c varchar(20), b int, check ((is_used_lock('x')) = 1))
+  ! 3814 HY000 An expression of a check constraint 'c23_chk_1' contains disallowed function: is_used_lock.
+root: create table app.d24 (a int, c varchar(20), b varchar(300) default (sleep(1)))
+  ! 3770 HY000 Default value expression of column 'b' contains a disallowed function: sleep.
+root: create table app.g24 (a int, c varchar(20), b varchar(300) as (sleep(1)))
+  ! 3763 HY000 Expression of generated column 'b' contains a disallowed function: sleep.
+root: create table app.c24 (a int, c varchar(20), b int, check ((sleep(1)) = 1))
+  ! 3814 HY000 An expression of a check constraint 'c24_chk_1' contains disallowed function: sleep.
+root: create table app.d25 (a int, c varchar(20), b varchar(300) default (values(a)))
+  ! 3770 HY000 Default value expression of column 'b' contains a disallowed function: values.
+root: create table app.g25 (a int, c varchar(20), b varchar(300) as (values(a)))
+  ! 3763 HY000 Expression of generated column 'b' contains a disallowed function: values.
+root: create table app.c25 (a int, c varchar(20), b int, check ((values(a)) = 1))
+  ! 3814 HY000 An expression of a check constraint 'c25_chk_1' contains disallowed function: values.
+root: create table app.d26 (a int, c varchar(20), b varchar(300) default (@x))
+  ! 3772 HY000 Default value expression of column 'b' cannot refer user or system variables.
+root: create table app.g26 (a int, c varchar(20), b varchar(300) as (@x))
+  ! 3772 HY000 Default value expression of column 'b' cannot refer user or system variables.
+root: create table app.c26 (a int, c varchar(20), b int, check ((@x) = 1))
+  ! 3816 HY000 An expression of a check constraint 'c26_chk_1' cannot refer to a user or system variable.
+root: create table app.d27 (a int, c varchar(20), b varchar(300) default (@x := 1))
+  ! 3772 HY000 Default value expression of column 'b' cannot refer user or system variables.
+root: create table app.g27 (a int, c varchar(20), b varchar(300) as (@x := 1))
+  ! 3772 HY000 Default value expression of column 'b' cannot refer user or system variables.
+root: create table app.c27 (a int, c varchar(20), b int, check ((@x := 1) = 1))
+  ! 3816 HY000 An expression of a check constraint 'c27_chk_1' cannot refer to a user or system variable.
+root: create table app.d28 (a int, c varchar(20), b varchar(300) default (@@sort_buffer_size))
+  ! 3772 HY000 Default value expression of column 'b' cannot refer user or system variables.
+root: create table app.g28 (a int, c varchar(20), b varchar(300) as (@@sort_buffer_size))
+  ! 3772 HY000 Default value expression of column 'b' cannot refer user or system variables.
+root: create table app.c28 (a int, c varchar(20), b int, check ((@@sort_buffer_size) = 1))
+  ! 3816 HY000 An expression of a check constraint 'c28_chk_1' cannot refer to a user or system variable.
+root: create table app.d29 (a int, c varchar(20), b varchar(300) default ((select 1)))
+  ! 3769 HY000 Default value expression of column 'b' contains a disallowed function.
+root: create table app.g29 (a int, c varchar(20), b varchar(300) as ((select 1)))
+  ! 3102 HY000 Expression of generated column 'b' contains a disallowed function.
+root: create table app.c29 (a int, c varchar(20), b int, check (((select 1)) = 1))
+  ! 3815 HY000 An expression of a check constraint 'c29_chk_1' contains disallowed function.
+root: create table app.d30 (a int, c varchar(20), b varchar(300) default ((select @x)))
+  ! 3772 HY000 Default value expression of column 'b' cannot refer user or system variables.
+root: create table app.g30 (a int, c varchar(20), b varchar(300) as ((select @x)))
+  ! 3772 HY000 Default value expression of column 'b' cannot refer user or system variables.
+root: create table app.c30 (a int, c varchar(20), b int, check (((select @x)) = 1))
+  ! 3816 HY000 An expression of a check constraint 'c30_chk_1' cannot refer to a user or system variable.
+root: create table app.d31 (a int, c varchar(20), b varchar(300) default (a in (select 1)))
+  ! 3769 HY000 Default value expression of column 'b' contains a disallowed function.
+root: create table app.g31 (a int, c varchar(20), b varchar(300) as (a in (select 1)))
+  ! 3102 HY000 Expression of generated column 'b' contains a disallowed function.
+root: create table app.c31 (a int, c varchar(20), b int, check ((a in (select 1)) = 1))
+  ! 3815 HY000 An expression of a check constraint 'c31_chk_1' contains disallowed function.
+root: create table app.d32 (a int, c varchar(20), b varchar(300) default (exists (select 1)))
+  ! 3769 HY000 Default value expression of column 'b' contains a disallowed function.
+root: create table app.g32 (a int, c varchar(20), b varchar(300) as (exists (select 1)))
+  ! 3102 HY000 Expression of generated column 'b' contains a disallowed function.
+root: create table app.c32 (a int, c varchar(20), b int, check ((exists (select 1)) = 1))
+  ! 3815 HY000 An expression of a check constraint 'c32_chk_1' contains disallowed function.
+root: create table app.d33 (a int, c varchar(20), b varchar(300) default (1 = any (select 1)))
+  ! 3769 HY000 Default value expression of column 'b' contains a disallowed function.
+root: create table app.g33 (a int, c varchar(20), b varchar(300) as (1 = any (select 1)))
+  ! 3102 HY000 Expression of generated column 'b' contains a disallowed function.
+root: create table app.c33 (a int, c varchar(20), b int, check ((1 = any (select 1)) = 1))
+  ! 3815 HY000 An expression of a check constraint 'c33_chk_1' contains disallowed function.
+root/app: create table app.d34 (a int, c varchar(20), b varchar(300) default (nowhere(a)))
+  ! 3770 HY000 Default value expression of column 'b' contains a disallowed function: `nowhere`.
+root/app: create table app.g34 (a int, c varchar(20), b varchar(300) as (nowhere(a)))
+  ! 3763 HY000 Expression of generated column 'b' contains a disallowed function: `nowhere`.
+root/app: create table app.c34 (a int, c varchar(20), b int, check ((nowhere(a)) = 1))
+  ! 3814 HY000 An expression of a check constraint 'c34_chk_1' contains disallowed function: `nowhere`.
+root: create table app.d35 (a int, c varchar(20), b varchar(300) default (elsewhere.nowhere(a)))
+  ! 3770 HY000 Default value expression of column 'b' contains a disallowed function: `elsewhere`.`nowhere`.
+root: create table app.g35 (a int, c varchar(20), b varchar(300) as (elsewhere.nowhere(a)))
+  ! 3763 HY000 Expression of generated column 'b' contains a disallowed function: `elsewhere`.`nowhere`.
+root: create table app.c35 (a int, c varchar(20), b int, check ((elsewhere.nowhere(a)) = 1))
+  ! 3814 HY000 An expression of a check constraint 'c35_chk_1' contains disallowed function: `elsewhere`.`nowhere`.
+root: create table app.d36 (a int, c varchar(20), b varchar(300) default (concat(a, sleep(1))))
+  ! 3770 HY000 Default value expression of column 'b' contains a disallowed function: sleep.
+root: create table app.g36 (a int, c varchar(20), b varchar(300) as (concat(a, sleep(1))))
+  ! 3763 HY000 Expression of generated column 'b' contains a disallowed function: sleep.
+root: create table app.c36 (a int, c varchar(20), b int, check ((concat(a, sleep(1))) = 1))
+  ! 3814 HY000 An expression of a check constraint 'c36_chk_1' contains disallowed function: sleep.
+root: create table app.d37 (a int, c varchar(20), b varchar(300) default (last_day(now())))
+root: create table app.g37 (a int, c varchar(20), b varchar(300) as (last_day(now())))
+  ! 3763 HY000 Expression of generated column 'b' contains a disallowed function: now.
+root: create table app.c37 (a int, c varchar(20), b int, check ((last_day(now())) = 1))
+  ! 3814 HY000 An expression of a check constraint 'c37_chk_1' contains disallowed function: now.
+root: create table app.d38 (a int, c varchar(20), b varchar(300) default (from_unixtime(a)))
+root: create table app.g38 (a int, c varchar(20), b varchar(300) as (from_unixtime(a)))
+root: create table app.c38 (a int, c varchar(20), b int, check ((from_unixtime(a)) = 1))
+root: create table app.d39 (a int, c varchar(20), b varchar(300) default (sha2(a, 256)))
+root: create table app.g39 (a int, c varchar(20), b varchar(300) as (sha2(a, 256)))
+root: create table app.c39 (a int, c varchar(20), b int, check ((sha2(a, 256)) = 1))
+root: create table app.d40 (a int, c varchar(20), b varchar(300) default (coercibility(c)))
+root: create table app.g40 (a int, c varchar(20), b varchar(300) as (coercibility(c)))
+root: create table app.c40 (a int, c varchar(20), b int, check ((coercibility(c)) = 1))
+root: create table app.z (a int, b int)
+root: insert into app.z values (1, 2)
+root: alter table app.z alter a set default (sleep(1))
+  ! 3770 HY000 Default value expression of column 'a' contains a disallowed function: sleep.
+root: alter table app.z add c int default ((select 1))
+  ! 3769 HY000 Default value expression of column 'c' contains a disallowed function.
+root: alter table app.z add c int as (get_lock('x', 1))
+  ! 3763 HY000 Expression of generated column 'c' contains a disallowed function: get_lock.
+root: alter table app.z modify b int default (@x)
+  ! 3772 HY000 Default value expression of column 'b' cannot refer user or system variables.
+root: alter table app.z add check (a > @x)
+  ! 3816 HY000 An expression of a check constraint 'z_chk_1' cannot refer to a user or system variable.
+root: alter table app.z add check (a in (select 1))
+  ! 3815 HY000 An expression of a check constraint 'z_chk_1' contains disallowed function.
+root: insert into app.z (a) values (3)
+root: select * from app.z
+  | 1 | 2
+  | 3 | NULL

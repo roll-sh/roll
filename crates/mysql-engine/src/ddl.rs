@@ -29,9 +29,6 @@ pub fn create_table(schema: &str, c: &ast::CreateTable, cx: &mut Context) -> Res
 
 /// And with a query's columns after its own, but for those it has by name.
 pub fn create_table_with(schema: &str, c: &ast::CreateTable, answers: &[Output], cx: &mut Context) -> Result<Table> {
-    if c.partitioning.is_some() {
-        return Err(Error::unsupported("PARTITION BY"));
-    }
     let mut t = Table { schema: schema.into(), name: c.name.name.name.clone(), version: 1, created_ms: cx.now_ms, ..Table::NONE };
     check_name(&t.name)?;
     let collation = options(&mut t, &c.options, cx.collation)?;
@@ -68,12 +65,21 @@ pub fn create_table_with(schema: &str, c: &ast::CreateTable, answers: &[Output],
         if t.column(&o.name).is_some() {
             return Err(Error::new(1060, format!("Duplicate column name '{}'", o.name)));
         }
-        let c = answered(o, t.next_column, collation)?;
+        let c = answered(o, t.next_column)?;
         t.columns.push(c);
         t.next_column += 1;
     }
     if indexes.iter().filter(|i| i.kind == ast::IndexKind::Primary).count() > 1 {
         return Err(Error::new(1068, "Multiple primary key defined"));
+    }
+    // Those without a name get one in the order they were written, from the names before them.
+    let mut names: Vec<String> = Vec::new();
+    for i in indexes.iter_mut().filter(|i| i.kind != ast::IndexKind::Primary) {
+        if let (None, Some(IndexKey::Column { name, .. })) = (i.name.as_ref().or(i.constraint.as_ref()), i.parts.first().map(|p| &p.key)) {
+            let first = t.column(&name.name).map_or(&name.name, |c| &c.name);
+            i.name = Some(ast::Ident { name: crate::catalog::free_index_name(first, |n| names.iter().any(|m| same_name(m, n))), span: name.span });
+        }
+        names.extend(i.name.as_ref().or(i.constraint.as_ref()).map(|n| n.name.clone()));
     }
     indexes.sort_by_key(|i| match i.kind {
         ast::IndexKind::Primary => 0,
@@ -98,10 +104,12 @@ pub fn create_table_with(schema: &str, c: &ast::CreateTable, answers: &[Output],
 
 /// A column for what a query answers: a table's column as it is (without its AUTO_INCREMENT), or an
 /// expression's type as a column can have it.
-fn answered(o: &Output, id: u32, table: Collation) -> Result<Column> {
+fn answered(o: &Output, id: u32) -> Result<Column> {
     if let Some(s) = &o.source {
         let c = s.table.columns[s.column].clone();
-        return Ok(Column { id, name: o.name.clone(), nullable: o.nullable, auto_increment: false, generated: None, absent: None, invisible: false, ..c });
+        // A view's column has its collation from the view, not written.
+        let ty = StoredType { inherited_collation: c.ty.inherited_collation || s.view.is_some(), ..c.ty };
+        return Ok(Column { id, name: o.name.clone(), ty, nullable: o.nullable, auto_increment: false, generated: None, absent: None, invisible: false, ..c });
     }
     let mut ty = o.ty.clone();
     match ty.kind {
@@ -109,7 +117,7 @@ fn answered(o: &Output, id: u32, table: Collation) -> Result<Column> {
         // As many digits as an INT holds are one.
         Kind::BigInt if ty.length < 10 => ty = Type::int(Kind::Int, ty.unsigned),
         Kind::BigInt => ty = Type::int(Kind::BigInt, ty.unsigned),
-        _ => ty.literal_bits = false,
+        _ => (ty.literal_bits, ty.dated) = (false, false),
     }
     let zero = if ty.is_numeric() { Some("0") } else if ty.is_blob() || matches!(ty.kind, Kind::Json | Kind::Geometry) || ty.is_temporal() { None } else { Some("") };
     let default = match (o.nullable, zero) {
@@ -120,8 +128,7 @@ fn answered(o: &Output, id: u32, table: Collation) -> Result<Column> {
         }
         (false, None) => None,
     };
-    let inherited = ty.collation == table;
-    Ok(Column { nullable: o.nullable, default, ty: StoredType::of(&ty, inherited), ..Column::plain(id, &o.name, &ty) })
+    Ok(Column { nullable: o.nullable, default, ty: StoredType::of(&ty, true), ..Column::plain(id, &o.name, &ty) })
 }
 
 /// What holds for the columns of every table, made or changed.
@@ -150,10 +157,7 @@ pub fn auto_increment_option(list: &[TableOption]) -> Option<u64> {
 }
 
 /// An expression as the server keeps it: columns by name alone, strings with their character set.
-fn kept(e: &ast::Expr, condition: bool) -> Result<String> {
-    if crate::walk::any(e, &mut |e| matches!(e.kind, ast::ExprKind::Subquery(_) | ast::ExprKind::Exists(_) | ast::ExprKind::InQuery { .. } | ast::ExprKind::Quantified { .. })) {
-        return Err(Error::unsupported("a subquery in a table's definition"));
-    }
+pub fn kept(e: &ast::Expr, condition: bool) -> Result<String> {
     let mut e = e.clone();
     if condition { mysql_parser::view::condition(&mut e) } else { mysql_parser::view::value(&mut e) }
     Ok(print::expr(&e, Style { charset: Some("utf8mb4"), ..Style::default() }))
@@ -225,6 +229,9 @@ pub fn add_foreign_key(t: &mut Table, f: &ast::ForeignKey, schema: Option<&str>)
 
 /// The parent has what a foreign key names: the columns, of the same types, under a unique key.
 pub fn check_parent(child: &Table, f: &ForeignKey, parent: &Table) -> Result<()> {
+    if parent.partitioning.is_some() {
+        return Err(crate::partitions::no_foreign_keys());
+    }
     let mut ids = Vec::new();
     for (c, p) in f.columns.iter().zip(&f.parent_columns) {
         let Some(p) = parent.column(p) else {
@@ -413,7 +420,11 @@ pub fn default(d: &ColumnDefault, ty: &Type, name: &str, nullable: bool, cx: &mu
     // The value as the column will have it: what doesn't fit is refused here, whatever the mode.
     let (v, from) = literal_value(literal, negative, cx.env)?;
     let before = (cx.env.writing, cx.env.mode);
+    // (A zero date is refused by a strict mode only, and warned of by others.)
+    let strict = cx.env.mode.strict;
     (cx.env.writing, cx.env.mode.strict) = (true, true);
+    cx.env.mode.no_zero_date &= strict;
+    cx.env.mode.no_zero_in_date &= strict;
     let warnings = cx.env.warnings.clone();
     let stored = cast::store(&v, &from, ty, name, cx.env);
     (cx.env.writing, cx.env.mode) = before;

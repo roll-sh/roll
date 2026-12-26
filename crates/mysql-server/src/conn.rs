@@ -4,9 +4,10 @@ use crate::engine::{Database, Engine, Interrupt, Session, Settings, SqlError, St
 use crate::io::{Broken, Input, Io, Wire};
 use crate::login::{CHARSET, denied, protocol};
 use crate::node::{Lease, Node, OpenError};
-use crate::peers::{Asleep, Connections, Entry, Share, Why};
+use crate::peers::{Asleep, Connections, Counted, Entry, Why, no_memory};
 use crate::results::{Results, Stash};
 use crate::resume::{Resume, Rest};
+use budget::Full;
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use mysql_proto::command::{BadExecute, Command, Execute};
@@ -88,19 +89,19 @@ struct Statement {
     types: Vec<ParamType>,
     cursor: Option<Box<Stash>>,
     /// What `types` take.
-    share: Share,
+    share: Counted,
     _place: Place,
 }
 
 impl Statement {
     fn new(params: u16, types: Vec<ParamType>, place: Place) -> Statement {
-        let mut s = Statement { params, types, cursor: None, share: Share::new(&place.0), _place: place };
+        let mut s = Statement { params, types, cursor: None, share: place.0.memory(), _place: place };
         // A few bytes each, which came through the limit before.
         let _ = s.count();
         s
     }
 
-    fn count(&mut self) -> bool {
+    fn count(&mut self) -> Result<(), Full> {
         self.share.set(self.types.capacity() * size_of::<ParamType>())
     }
 }
@@ -113,7 +114,7 @@ struct Long {
     held: usize,
     /// The next execute fails with this: nothing else is ever answered.
     failed: Option<SqlError>,
-    share: Share,
+    share: Counted,
 }
 
 /// A prepared statement's place in its database's limit.
@@ -170,16 +171,17 @@ impl<E: Engine> Node<E> {
     pub async fn serve(self: &Arc<Self>, io: Io, resume: Resume) -> End {
         let close = CancellationToken::new();
         let mut wire = Wire::new(io, close.clone());
-        let Resume { id, db, user, peer, tls, stamp, read_only, max_connections, capabilities, zstd_level, session, command, seq, frames, plain, raw } = resume;
+        let Resume { id, db, who, user, peer, tls, stamp, read_only, max_connections, capabilities, zstd_level, session, command, seq, frames, plain, raw } = resume;
         wire.output.answer(seq, frames);
         let input = wire.input.get_mut();
         (input.plain, input.raw) = (plain, raw);
-        let Some(entry) = self.peers.of(&db).add(id, &user, close, max_connections as usize) else {
+        let Some(entry) = self.peers.of(&db, who).add(id, &user, close, max_connections as usize) else {
             wire.output.packets.packet(|o| response::error(o, 1040, Some("08004"), "Too many connections"));
             Box::pin(wire.farewell()).await;
             return End::Closed;
         };
-        wire.input.get_mut().share = Some(Share::new(&entry.of));
+        wire.input.get_mut().share = Some(entry.of.memory());
+        wire.output.share = Some(entry.of.memory());
         let mut settings = Settings { wait_timeout: Duration::from_secs(28_800), net_write_timeout: Duration::from_secs(60), max_allowed_packet: 64 << 20, status: status::AUTOCOMMIT };
         let (mut known, mut forgotten) = (HashMap::new(), Vec::new());
         let life = match session {
@@ -261,6 +263,7 @@ impl<E: Engine> Conn<E> {
             Next::Go => End::Closed,
             Next::Close(e) => {
                 self.end_session(Life::None).await;
+                let e = if self.wire.output.take_lost() { Some(moved()) } else { e };
                 if let Some(e) = e {
                     self.error(&e);
                     self.wire.farewell().await;
@@ -286,6 +289,7 @@ impl<E: Engine> Conn<E> {
                 let (io, unread) = me.wire.into_io();
                 let resume = Resume {
                     id: me.entry.handle.id,
+                    who: Some(me.entry.of.who()),
                     db: me.db,
                     user: me.user,
                     peer: me.peer,
@@ -309,7 +313,8 @@ impl<E: Engine> Conn<E> {
 
     /// Wait for the next command; the session goes to sleep if it takes long.
     async fn idle(&mut self) -> Next {
-        let until = Instant::now() + self.settings.wait_timeout.min(self.node.cfg.max_wait);
+        let (now, wait) = (Instant::now(), self.settings.wait_timeout);
+        let (until, awake_until) = (now + wait, now + wait.min(self.node.cfg.max_wait));
         let input = self.wire.input.get_mut();
         input.restart();
         // For a frame that is refused before a packet is out of it.
@@ -330,7 +335,7 @@ impl<E: Engine> Conn<E> {
                 r = self.wire.input.get_mut().more(false) => return self.arrived(r),
                 // While a transaction is open, it says when that may last no longer.
                 _ = close.cancelled() => return Next::Close(None),
-                _ = tokio::time::sleep_until(until) => return self.inactive(),
+                _ = tokio::time::sleep_until(awake_until) => return self.inactive(),
                 _ = stopping.cancelled(), if !tried => {}
                 _ = lease.leaving(), if !tried => {}
                 _ = tokio::time::sleep_until(nap) => {}
@@ -378,7 +383,7 @@ impl<E: Engine> Conn<E> {
         Next::Close(match e {
             Broken::Gone => None,
             Broken::Protocol(e) => Some(protocol(e)),
-            Broken::Full => self.wire.input.get_mut().share.as_ref().map(Share::full),
+            Broken::Full(full) => Some(no_memory(full)),
         })
     }
 
@@ -411,6 +416,7 @@ impl<E: Engine> Conn<E> {
                     self.life = Life::Asleep(asleep);
                     self.entry.handle.awake.store(false, Ordering::SeqCst);
                     drop(lease);
+                    self.wire.output.tenure = None;
                     self.statements.shrink_to_fit();
                     self.wire.shrink(true);
                 }
@@ -435,11 +441,12 @@ impl<E: Engine> Conn<E> {
             tracing::warn!(db = self.db, error = %e, "mysql: the catalog couldn't be read");
             SqlError::new(1105, "HY000", "The database's users couldn't be read just now: try again")
         })?;
-        let new = matches!(self.life, Life::New { .. });
-        let Some(account) = account.filter(|a| !new || a.secret.stamp() == self.stamp) else {
+        // (And with another password: `Node::disconnect` closes only what is on its own node.)
+        let Some(account) = account.filter(|a| a.secret.stamp() == self.stamp) else {
             return Err(Stop::Close(Some(denied(&self.user, self.peer, true))));
         };
         (self.read_only, self.max_connections) = (account.read_only, account.max_connections);
+        self.entry.of.belongs_to(account.who);
         let closed = self.entry.handle.close.clone();
         let opened = tokio::select! {
             biased;
@@ -466,6 +473,7 @@ impl<E: Engine> Conn<E> {
         self.obey(session.settings());
         self.entry.handle.awake.store(true, Ordering::SeqCst);
         *self.entry.handle.asleep.lock() = None;
+        self.wire.output.tenure = lease.tenure();
         self.life = Life::Awake { session: Box::new(session), lease };
         // Whoever closed it meanwhile found no statement to interrupt, and none is to begin.
         if closed.is_cancelled() { Err(Stop::Close(None)) } else { Ok(()) }
@@ -733,7 +741,7 @@ impl<E: Engine> Conn<E> {
         let read = Execute::decode(body, capabilities, s.params as usize, &mut s.types, |i| sent.as_ref()?.data.get(&(i as u16)).map(|d| &d[..]));
         // They stay with the statement whatever becomes of this.
         let fits = s.count();
-        if !fits {
+        if fits.is_err() {
             s.types = Vec::new();
             let _ = s.count();
         }
@@ -741,9 +749,7 @@ impl<E: Engine> Conn<E> {
             BadExecute::Malformed => protocol(Error::Malformed),
             BadExecute::Arguments => SqlError::new(1210, "HY000", "Incorrect arguments to mysqld_stmt_execute"),
         })?;
-        if !fits {
-            return Err(s.share.full().into());
-        }
+        fits.map_err(no_memory)?;
         self.statement(Work::Execute { statement: id, params, cursor }).await;
         Ok(())
     }
@@ -753,7 +759,7 @@ impl<E: Engine> Conn<E> {
         let max = self.settings.max_allowed_packet;
         let Some(params) = self.statements.get(&id).map(|s| s.params) else { return };
         let before: usize = self.long.values().map(|l| l.bytes).sum();
-        let long = self.long.entry(id).or_insert_with(|| Long { data: BTreeMap::new(), bytes: 0, held: 0, failed: None, share: Share::new(&self.entry.of) });
+        let long = self.long.entry(id).or_insert_with(|| Long { data: BTreeMap::new(), bytes: 0, held: 0, failed: None, share: self.entry.of.memory() });
         if long.failed.is_some() {
             return;
         }
@@ -766,10 +772,8 @@ impl<E: Engine> Conn<E> {
             Some(SqlError::new(1210, "HY000", "Incorrect arguments to mysql_stmt_precheck"))
         } else if before + data.len() > max {
             Some(SqlError::new(1105, "HY000", "Parameter of prepared statement which is set through mysql_send_long_data() is longer than 'max_allowed_packet' bytes"))
-        } else if !long.share.set(held) {
-            Some(long.share.full())
         } else {
-            None
+            long.share.set(held).err().map(no_memory)
         };
         if long.failed.is_some() {
             (long.bytes, long.held, long.data) = (0, 0, BTreeMap::new());
@@ -854,6 +858,11 @@ fn types_size(all: &HashMap<u32, Statement>) -> usize {
 fn is_select_1(sql: &[u8]) -> bool {
     let sql = sql.trim_ascii();
     sql.strip_suffix(b";").unwrap_or(sql).trim_ascii_end().eq_ignore_ascii_case(b"select 1")
+}
+
+/// The client's pool connects again, and gets to the node that has the database now.
+fn moved() -> SqlError {
+    SqlError::new(1053, "08S01", "Server shutdown in progress: the database moved to another server. A change that wasn't acknowledged may be stored or not")
 }
 
 fn shutdown() -> SqlError {

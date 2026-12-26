@@ -84,6 +84,8 @@ pub enum ExprKind {
     UserLock(LockCall, Vec<Expr>),
     /// A stored function. Its arguments become its parameters' types when it's called.
     Stored(Arc<StoredCall>, Vec<Expr>),
+    /// The number of the partition that the values are in, or 1526.
+    Partition(Arc<crate::partitions::Placed>, Vec<Expr>),
     /// The one value of [`Query::subqueries`]' nth: NULL without a row, 1242 with two.
     Scalar(usize),
     Exists(usize),
@@ -182,6 +184,8 @@ pub struct Subquery {
 pub struct Output {
     pub name: String,
     pub ty: Type,
+    /// How much its collation weighs beside another's.
+    pub strength: Coercibility,
     pub nullable: bool,
     /// The table column it is, unchanged: its alias, its table, and its position there.
     pub source: Option<Source>,
@@ -298,6 +302,8 @@ pub struct Scan {
     /// A place in [`Table::indexes`].
     pub index: usize,
     pub access: Access,
+    /// Of a partitioned table: which of its partitions. The access says nothing of them.
+    pub partitions: Option<crate::partitions::Wanted>,
     /// The index has every column asked for: no look at the row itself.
     pub covering: bool,
     /// Where the row's clustered key goes, for a statement that changes the row.
@@ -420,16 +426,6 @@ impl Query {
     pub fn measure(&mut self) {
         self.depth = 1 + self.subqueries.iter().map(|s| s.query.depth).max().unwrap_or(0).max(self.root.depth());
     }
-
-    /// A subquery of it reads such a table as it goes: one read into a table of its own first doesn't
-    /// count.
-    pub fn reads_in_subquery(&self, its: &impl Fn(&Scan) -> bool) -> bool {
-        self.subqueries.iter().any(|s| s.query.reads(its))
-    }
-
-    pub fn reads(&self, its: &impl Fn(&Scan) -> bool) -> bool {
-        self.root.reads(its) || self.reads_in_subquery(its)
-    }
 }
 
 impl Node {
@@ -442,17 +438,6 @@ impl Node {
             | Op::Distinct { input, .. } | Op::Sort { input, .. } | Op::Limit { input, .. } => input.depth(),
             Op::NestedLoop { left, right, .. } | Op::HashJoin { left, right, .. } => left.depth().max(right.depth()),
             Op::Set { first, rest } => rest.iter().map(|(_, _, q)| q.depth).max().unwrap_or(0).max(first.depth),
-        }
-    }
-
-    fn reads(&self, its: &impl Fn(&Scan) -> bool) -> bool {
-        match &self.op {
-            Op::Scan(s) => its(s),
-            Op::One | Op::Nothing | Op::Rows { .. } | Op::JsonTable { .. } | Op::Derived { .. } | Op::Working { .. } | Op::Recursive { .. } => false,
-            Op::Filter { input, .. } | Op::Project { input, .. } | Op::Aggregate { input, .. } | Op::Window { input, .. }
-            | Op::Distinct { input, .. } | Op::Sort { input, .. } | Op::Limit { input, .. } => input.reads(its),
-            Op::NestedLoop { left, right, .. } | Op::HashJoin { left, right, .. } => left.reads(its) || right.reads(its),
-            Op::Set { first, rest } => first.reads(its) || rest.iter().any(|(_, _, q)| q.reads(its)),
         }
     }
 }
@@ -499,7 +484,7 @@ impl Expr {
         match &self.kind {
             Const(_) | Slot(_) | Outer(..) | UserVar(_) | Scalar(_) | Exists(_) => vec![],
             AssignUserVar(_, e) | Not(e) | IsNull(e) | IsTrue(e) | IsFalse(e) | Cast(e) | JsonValue(e, _) | Match(e, _) => vec![e],
-            And(l) | Or(l) | Call { args: l, .. } | UserLock(_, l) | Stored(_, l) => l.iter().collect(),
+            And(l) | Or(l) | Call { args: l, .. } | UserLock(_, l) | Stored(_, l) | Partition(_, l) => l.iter().collect(),
             Quantified { left, .. } => left.iter().map(|(e, _)| e).collect(),
             Compare(_, a, b, _) => vec![a, b],
             CompareRows(_, pairs) => pairs.iter().flat_map(|(a, b, _)| [a, b]).collect(),
@@ -519,7 +504,7 @@ impl Expr {
         match &mut self.kind {
             Const(_) | Slot(_) | Outer(..) | UserVar(_) | Scalar(_) | Exists(_) => {}
             AssignUserVar(_, e) | Not(e) | IsNull(e) | IsTrue(e) | IsFalse(e) | Cast(e) | JsonValue(e, _) | Match(e, _) => e.change(f),
-            And(l) | Or(l) | Call { args: l, .. } | UserLock(_, l) | Stored(_, l) => l.iter_mut().for_each(|e| e.change(f)),
+            And(l) | Or(l) | Call { args: l, .. } | UserLock(_, l) | Stored(_, l) | Partition(_, l) => l.iter_mut().for_each(|e| e.change(f)),
             Quantified { left, .. } => left.iter_mut().for_each(|(e, _)| e.change(f)),
             Compare(_, a, b, _) => [a, b].into_iter().for_each(|e| e.change(f)),
             CompareRows(_, pairs) => pairs.iter_mut().flat_map(|(a, b, _)| [a, b]).for_each(|e| e.change(f)),

@@ -298,14 +298,15 @@ impl Sql {
             let row = self.row(p)?;
             let size = row_size(&row);
             sent += size as u64;
-            if sent > b.answer_bytes || size > wire::MAX_ROW {
-                if !b.truncate || size > wire::MAX_ROW {
+            let largest = self.connection().shared.limits.answer_bytes;
+            if sent > b.answer_bytes || size as u64 > largest {
+                if !b.truncate || size as u64 > largest {
                     if !readonly {
                         // What it wrote is undone: an error must not leave it there.
                         unsafe { sys::interrupt(self.db) };
                         self.step(p);
                     }
-                    return Err(refuse(ffi::SQLITE_TOOBIG, if size > wire::MAX_ROW { format!("a row is larger than {} MB", wire::MAX_ROW >> 20) } else { format!("the answer is larger than {} MB: ask for fewer rows", b.answer_bytes >> 20) }));
+                    return Err(refuse(ffi::SQLITE_TOOBIG, if size as u64 > largest { format!("a row is larger than {} MB: read a large value in parts, with substr()", largest >> 20) } else { format!("the answer is larger than {} MB: ask for fewer rows", b.answer_bytes >> 20) }));
                 }
                 return Ok(true);
             }

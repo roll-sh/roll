@@ -26,6 +26,8 @@ pub struct Tuning {
     /// A state stays in the history once this many bytes of frames lie between it and the one
     /// before: the most a restore replays, up to a 64th of a long history.
     pub base_gap: u64,
+    /// Garbage collection takes no more notes once the keys it remembers have this many bytes.
+    pub book: usize,
     /// So many pieces of one level are folded into one of the next, the older half of them.
     pub fold: usize,
 }
@@ -42,6 +44,7 @@ impl Tuning {
         object: 4 << 20,
         inline_state: 2 << 10,
         base_gap: 32 << 20,
+        book: 256 << 20,
         fold: 256,
     };
 

@@ -698,6 +698,11 @@ impl Tx {
         matches!(self.0.state.lock().over, Some(Over::Ended(_)))
     }
 
+    /// The memory its changes take: those that aren't on disk.
+    pub fn memory(&self) -> usize {
+        self.0.state.lock().writes.bytes()
+    }
+
     /// Whether it changed anything.
     pub fn has_writes(&self) -> bool {
         !self.0.state.lock().writes.is_empty()
@@ -1100,7 +1105,9 @@ impl LockCursor {
             if gaps && !self.began {
                 // The gap above the first row.
                 let above = self.tx.newest_rows(&self.scan.range.to, &index.end, false, 1).await?.pop_front().map_or_else(|| index.end.clone(), |r| r.0);
-                self.began = self.nothing(free, Some(below), above).await?;
+                // It may have come by a row there and skipped it: then it has begun, below that row.
+                let done = self.nothing(free, Some(below), above).await?;
+                self.began |= done;
                 continue;
             }
             // Up to here everything is locked, or was when it was passed: but where another one had
