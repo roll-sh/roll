@@ -3,7 +3,8 @@
 //! Who reads one has a lock on its name (`names`), and DDL has it alone: what is in memory is
 //! what is stored, for as long as the lock is held.
 
-use super::{Relation, Schema, Stats, Table, View, keys};
+use super::programs::Kind;
+use super::{Event, Relation, Routine, Schema, Stats, Table, View, keys};
 use crate::error::from_store;
 use crate::family::{name_of, parent_of};
 use crate::names::Name;
@@ -28,13 +29,14 @@ pub struct Catalog {
     relations: Mutex<HashMap<String, HashMap<String, Arc<Relation>>>>,
     /// The tables whose foreign keys name a table.
     children: Mutex<HashMap<Name, Arc<[Name]>>>,
+    routines: Mutex<HashMap<Name, Arc<Routine>>>,
     /// When a table's rows were counted, by its id.
     counts: Mutex<HashMap<u32, Instant>>,
 }
 
 impl Catalog {
     pub fn new(db: Db) -> Catalog {
-        Catalog { db, schemas: Mutex::default(), relations: Mutex::default(), children: Mutex::default(), counts: Mutex::default() }
+        Catalog { db, schemas: Mutex::default(), relations: Mutex::default(), children: Mutex::default(), routines: Mutex::default(), counts: Mutex::default() }
     }
 
     pub async fn schema(&self, name: &str) -> Result<Option<Arc<Schema>>> {
@@ -126,6 +128,31 @@ impl Catalog {
         self.list(keys::relations(schema)).await
     }
 
+    /// A procedure or a function, by [`Kind::name`].
+    pub async fn routine(&self, n: &Name) -> Result<Option<Arc<Routine>>> {
+        if let Some(r) = self.routines.lock().unwrap().get(n) {
+            return Ok(Some(r.clone()));
+        }
+        let Some(r) = self.read::<Routine>(&keys::program(n)).await?.map(Arc::new) else { return Ok(None) };
+        self.routines.lock().unwrap().insert(n.clone(), r.clone());
+        Ok(Some(r))
+    }
+
+    pub async fn event(&self, n: &Name) -> Result<Option<Event>> {
+        self.read(&keys::program(n)).await
+    }
+
+    /// The functions, then the procedures of a schema, by name; as [`Catalog::relations`].
+    pub async fn routines(&self, schema: &str) -> Result<Vec<Routine>> {
+        let mut all: Vec<Routine> = self.list(keys::program(&Kind::Function.name(schema, ""))).await?;
+        all.extend(self.list::<Routine>(keys::program(&Kind::Procedure.name(schema, ""))).await?);
+        Ok(all)
+    }
+
+    pub async fn events(&self, schema: &str) -> Result<Vec<Event>> {
+        self.list(keys::program(&Kind::Event.name(schema, ""))).await
+    }
+
     async fn read<T: DeserializeOwned>(&self, key: &[u8]) -> Result<Option<T>> {
         // A transaction of its own: the user's must not get its snapshot from a look at a name.
         let tx = self.db.begin(TxOptions::default()).map_err(from_store)?;
@@ -154,7 +181,7 @@ impl Catalog {
     /// Begin a change of definitions. It holds the names' locks already.
     pub fn change(&self) -> Result<Change<'_>> {
         let tx = self.db.begin(TxOptions::default()).map_err(from_store)?;
-        Ok(Change { catalog: self, tx, schemas: Vec::new(), relations: Vec::new(), parents: Vec::new() })
+        Ok(Change { catalog: self, tx, schemas: Vec::new(), relations: Vec::new(), parents: Vec::new(), routines: Vec::new() })
     }
 }
 
@@ -167,6 +194,7 @@ pub struct Change<'a> {
     relations: Vec<(String, String, Option<Relation>)>,
     /// Tables that got or lost a child.
     parents: Vec<Name>,
+    routines: Vec<Name>,
 }
 
 impl Change<'_> {
@@ -259,6 +287,13 @@ impl Change<'_> {
         Ok(id)
     }
 
+    /// A routine or an event, under [`Kind::name`]; `None` drops it.
+    pub async fn put_program<T: Serialize>(&mut self, n: Name, p: Option<&T>) -> Result<()> {
+        self.write(keys::program(&n), p).await?;
+        self.routines.push(n);
+        Ok(())
+    }
+
     async fn write<T: Serialize>(&self, key: Vec<u8>, value: Option<&T>) -> Result<()> {
         let bytes = value.map(|v| serde_json::to_vec(v).map_err(|e| broken(&e.to_string()))).transpose()?;
         self.tx.load(key.into(), bytes.map(Into::into)).await.map_err(from_store)
@@ -279,6 +314,9 @@ impl Change<'_> {
         let mut children = self.catalog.children.lock().unwrap();
         self.parents.iter().for_each(|p| drop(children.remove(p)));
         drop(children);
+        let mut routines = self.catalog.routines.lock().unwrap();
+        self.routines.iter().for_each(|n| drop(routines.remove(n)));
+        drop(routines);
         let mut relations = self.catalog.relations.lock().unwrap();
         for (schema, name, r) in self.relations {
             let of = relations.entry(schema).or_default();

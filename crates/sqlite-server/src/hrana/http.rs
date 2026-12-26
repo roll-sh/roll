@@ -1,21 +1,15 @@
 //! Hrana over HTTP: a stream goes on from one request to the next by its baton, a random name that is good for one request.
 
-use super::{BatchIn, Encoding, Request, json, protobuf, serve};
+use super::{BatchIn, CURSOR, Encoding, Request, json, protobuf, serve};
+use crate::out::{self, Out, PIECE};
 use crate::stream::{Entry, Failure, Run, Stream};
 use crate::{Refused, S, Server};
-use axum::body::{Body, Bytes};
+use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use std::sync::Arc;
-use std::time::Duration;
-
-/// Streams that wait for their client's next request, of all databases together.
-const WAITING: usize = 8192;
-/// A cursor's body goes out in pieces of about this size.
-const PIECE: usize = 32 << 10;
-/// How long a client may take to read a piece.
-const READ: Duration = Duration::from_secs(30);
+use tokio::time::Instant;
 
 pub async fn pipeline_json(State(s): S, headers: HeaderMap, body: Body) -> Response {
     pipeline(&s, headers, body, Encoding::Json).await.unwrap_or_else(|e| refuse(e, Encoding::Json))
@@ -48,49 +42,61 @@ fn content(encoding: Encoding) -> [(header::HeaderName, &'static str); 2] {
     [(header::CONTENT_TYPE, kind), (header::CACHE_CONTROL, "no-store")]
 }
 
-fn bad(e: String) -> Refused {
-    Refused::invalid(format!("the request can't be read: {e}"))
-}
-
 async fn pipeline(s: &Arc<Server>, headers: HeaderMap, body: Body, encoding: Encoding) -> Result<Response, Refused> {
     let (caller, _place) = s.admit(&headers).await?;
-    let body = s.body(body).await?;
-    let (baton, requests) = match encoding {
-        Encoding::Json => json::pipeline(&body),
-        Encoding::Protobuf => protobuf::pipeline(&body),
-    }
-    .map_err(bad)?;
-    drop(body);
+    let who = caller.who();
+    let body = s.body(&who, body).await?;
+    let ((baton, requests), _read) = s.read(body, |b| match encoding {
+        Encoding::Json => json::pipeline(b),
+        Encoding::Protobuf => protobuf::pipeline(b),
+    })?;
     let mut stream = s.stream(baton, caller)?;
-    stream.begin(&s.cfg);
-    let mut results = Vec::with_capacity(requests.len());
+    stream.begin(s.cfg.answer_bytes, &s.cfg);
+    // Each result is written as soon as it's there, so that an answer is only held once.
+    let (mut out, mut held) = (vec![], s.memory.take(&who, 0)?);
+    if encoding == Encoding::Json {
+        json::begin_results(&mut out);
+    }
     let mut closed = false;
-    for r in requests {
-        if closed {
-            results.push(Err(Failure::new("STREAM_CLOSED", "the stream was closed by an earlier request")));
-            continue;
+    for (i, r) in requests.into_iter().enumerate() {
+        let result = if closed {
+            Err(Failure::new("STREAM_CLOSED", "the stream was closed by an earlier request"))
+        } else if out.len() >= s.cfg.answer_bytes {
+            Err(Failure::new("SQLITE_TOOBIG", "the answer is full: this wasn't run"))
+        } else {
+            closed = matches!(r, Request::Close);
+            stream.begin_next(s.cfg.answer_bytes - out.len());
+            serve(&mut stream, r, &s.cfg).await
+        };
+        let before = out.len();
+        let put = |out: &mut Vec<u8>, result| match encoding {
+            Encoding::Json => json::put_result(out, i == 0, result),
+            Encoding::Protobuf => protobuf::put_result(out, result),
+        };
+        put(&mut out, &result);
+        // (A buffer that grows is up to twice as large as what is in it.)
+        if held.grow(2 * (out.len() - before)).is_err() {
+            out.truncate(before);
+            put(&mut out, &Err(super::untold()));
         }
-        closed = matches!(r, Request::Close);
-        results.push(serve(&mut stream, r, &s.cfg).await);
     }
     // Nothing is answered that could still be lost.
     stream.settle().await.map_err(|e| Refused::new(StatusCode::SERVICE_UNAVAILABLE, "unavailable", e.message))?;
     let baton = if closed { None } else { s.park(stream) };
-    let body = match encoding {
-        Encoding::Json => json::pipeline_answer(baton.as_deref(), &results),
-        Encoding::Protobuf => protobuf::pipeline_answer(baton.as_deref(), &results),
-    };
-    Ok((content(encoding), body).into_response())
+    match encoding {
+        Encoding::Json => json::end_results(&mut out, baton.as_deref()),
+        Encoding::Protobuf => protobuf::end_results(&mut out, baton.as_deref()),
+    }
+    Ok(out::whole(content(encoding), out, Some(held), s.cfg.read_time))
 }
 
 async fn cursor(s: &Arc<Server>, headers: HeaderMap, body: Body, encoding: Encoding) -> Result<Response, Refused> {
     let (caller, place) = s.admit(&headers).await?;
-    let body = s.body(body).await?;
-    let (baton, batch) = match encoding {
-        Encoding::Json => json::cursor(&body),
-        Encoding::Protobuf => protobuf::cursor(&body),
-    }
-    .map_err(bad)?;
+    let body = s.body(&caller.who(), body).await?;
+    let ((baton, batch), read) = s.read(body, |b| match encoding {
+        Encoding::Json => json::cursor(b),
+        Encoding::Protobuf => protobuf::cursor(b),
+    })?;
     let mut stream = s.stream(baton, caller)?;
     let run = Run::new(BatchIn::resolve(batch, &stream.stored).map_err(|e| Refused::invalid(e.message))?);
     // Its name comes first, before what it says.
@@ -99,22 +105,21 @@ async fn cursor(s: &Arc<Server>, headers: HeaderMap, body: Body, encoding: Encod
         Encoding::Json => json::cursor_head(Some(&baton)),
         Encoding::Protobuf => protobuf::cursor_head(Some(&baton)),
     };
-    let (send, receive) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(1);
+    let (out, body) = Out::new(Instant::now() + s.cfg.request_time, s.cfg.read_time);
     let s = s.clone();
     tokio::spawn(async move {
-        let _place = place;
-        stream.begin_cursor();
-        if pour(&s, &mut stream, run, head, encoding, &send).await {
+        let _held = (place, read);
+        stream.begin(CURSOR, &s.cfg);
+        if pour(&s, &mut stream, run, head, encoding, &out).await {
             // (Before the body ends: the client goes on from there.)
             s.park_as(stream, baton);
         }
     });
-    let body = futures::stream::unfold(receive, async |mut r| r.recv().await.map(|piece| (piece, r)));
-    Ok((content(encoding), Body::from_stream(body)).into_response())
+    Ok((content(encoding), body).into_response())
 }
 
 /// Write a batch's entries to a client as they come. False: it's gone.
-async fn pour(s: &Server, stream: &mut Stream, mut run: Run, mut piece: Vec<u8>, encoding: Encoding, to: &tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>) -> bool {
+async fn pour(s: &Server, stream: &mut Stream, mut run: Run, mut piece: Vec<u8>, encoding: Encoding, out: &Out) -> bool {
     loop {
         let entry = run.next(stream, &s.cfg).await;
         let over = entry.is_none();
@@ -133,10 +138,10 @@ async fn pour(s: &Server, stream: &mut Stream, mut run: Run, mut piece: Vec<u8>,
                 // What wasn't sent yet may be lost: it's left out.
                 piece.clear();
                 write(&mut piece, &Entry::Error(e));
-                let _ = tokio::time::timeout(READ, to.send(Ok(piece.into()))).await;
+                out.send(piece).await;
                 return false;
             }
-            if !matches!(tokio::time::timeout(READ, to.send(Ok(std::mem::take(&mut piece).into()))).await, Ok(Ok(()))) {
+            if !out.send(std::mem::take(&mut piece)).await {
                 return false;
             }
         }
@@ -153,7 +158,11 @@ fn new_baton() -> String {
 impl Server {
     /// A new stream, or the one that waits under `baton`, which is its caller's alone.
     fn stream(&self, baton: Option<String>, caller: crate::Caller) -> Result<Stream, Refused> {
-        let Some(baton) = baton else { return Ok(Stream::new(caller)) };
+        let Some(baton) = baton else {
+            // (Its place is taken now: one that has begun a transaction can always be kept.)
+            let place = self.streams.take(&caller.who(), 1)?;
+            return Ok(Stream::new(caller, self.memory.clone(), Some(place)));
+        };
         let mut waiting = self.waiting.lock();
         let theirs = waiting.get(&baton).is_some_and(|w| w.0.caller.database.id() == caller.database.id() && w.0.caller.read_only == caller.read_only);
         if !theirs {
@@ -176,12 +185,9 @@ impl Server {
         if stream.dead() || (!stream.awake() && stream.stored.is_empty()) {
             return false;
         }
-        stream.last_used = tokio::time::Instant::now();
+        stream.last_used = Instant::now();
         let until = stream.expires(&self.cfg);
         let mut waiting = self.waiting.lock();
-        if waiting.len() >= WAITING {
-            return false;
-        }
         let (server, name) = (Arc::downgrade(self), baton.clone());
         let timer = tokio::spawn(async move {
             tokio::time::sleep_until(until).await;

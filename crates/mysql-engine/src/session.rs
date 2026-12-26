@@ -4,7 +4,7 @@ use crate::access::account::{Account, Known, Who, full, read_only};
 use crate::access::rights::Rights;
 use crate::api::{Access, Asleep, Awake, Column, Done, Killer, Login, Param, Prepared, Sink, Status, StoredVariable};
 use crate::engine::Engine;
-use crate::error::{from_parser, from_store};
+use crate::error::{from_parser, from_parser_in, from_store};
 use crate::names::{Held, Mode, Name};
 use crate::processes::{Busy, Process, Running};
 use crate::status::Counts;
@@ -12,6 +12,7 @@ use crate::table_locks::TableLocks;
 use crate::userlocks::UserLocks;
 use crate::vars::Vars;
 use kv_store::{Isolation, Savepoint, Tx, TxOptions};
+use mysql_types::error::{Level, Warning};
 use mysql_types::{Charset, Collation, Decimal, Env, Error, Kind, Result, Type, Value, Warnings};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -37,6 +38,7 @@ pub struct Session {
     pub(crate) transaction: Transaction,
     pub(crate) locked: TableLocks,
     pub(crate) user_locks: UserLocks,
+    pub(crate) programs: crate::programs::State,
     prepared: BTreeMap<u32, Statement>,
     next_statement: u32,
     pub(crate) last_insert_id: u64,
@@ -51,7 +53,8 @@ pub struct Session {
 /// The session's transaction: open from its first statement on.
 #[derive(Default)]
 pub(crate) struct Transaction {
-    pub tx: Option<Tx>,
+    /// Shared with the [`Session::nested`] one of a statement at work.
+    pub tx: Option<Arc<Tx>>,
     /// BEGIN was said: it lasts until COMMIT whatever `autocommit` says.
     pub begun: bool,
     pub read_only: bool,
@@ -92,8 +95,39 @@ impl Session {
         }
         let user_locks = UserLocks::new(engine.user_locks.clone(), login.connection_id);
         Session {
-            engine, rights, accounts: Arc::default(), me, counts: Counts::default(), locked: TableLocks::default(), user_locks, login, database: None, killer, vars, user_vars: HashMap::new(), transaction: Transaction::default(),
-            prepared: BTreeMap::new(), next_statement: 1, last_insert_id: 0, found_rows: 0, row_count: 0, explaining: false, warnings: Warnings::default(),
+            engine, rights, accounts: Arc::default(), me, counts: Counts::default(), locked: TableLocks::default(), user_locks, programs: Default::default(), login, database: None, killer, vars, user_vars: HashMap::new(),
+            transaction: Transaction::default(), prepared: BTreeMap::new(), next_statement: 1, last_insert_id: 0, found_rows: 0, row_count: 0, explaining: false, warnings: Warnings::default(),
+        }
+    }
+
+    /// A session for the stored functions and triggers of one of this one's statements: they run in its
+    /// transaction, with its variables, and have a current database, warnings and savepoints of their own.
+    pub(crate) fn nested(&self, state: crate::programs::State) -> Session {
+        let t = &self.transaction;
+        Session {
+            engine: self.engine.clone(),
+            login: self.login.clone(),
+            rights: self.rights.clone(),
+            accounts: self.accounts.clone(),
+            explaining: false,
+            database: self.database.clone(),
+            killer: self.killer.clone(),
+            me: self.me.clone(),
+            counts: self.counts.clone(),
+            vars: self.vars.clone(),
+            user_vars: HashMap::new(),
+            // Begun: none of its statements ends the transaction.
+            transaction: Transaction { tx: t.tx.clone(), begun: true, read_only: t.read_only, ..Transaction::default() },
+            // LOCK TABLES has what their statements use too, and no name is refused them.
+            locked: TableLocks::default(),
+            user_locks: UserLocks::new(self.engine.user_locks.clone(), self.login.connection_id),
+            programs: state,
+            prepared: BTreeMap::new(),
+            next_statement: 1,
+            last_insert_id: self.last_insert_id,
+            found_rows: self.found_rows,
+            row_count: 0,
+            warnings: Warnings::default(),
         }
     }
 
@@ -124,7 +158,8 @@ impl Session {
         let sql = self.statement_text(sql).into_owned();
         let mut at = 0;
         loop {
-            let parsed = mysql_parser::parse(&sql[at..], &self.parser()).map_err(from_parser).inspect_err(|e| self.note(e))?;
+            let parsed = mysql_parser::parse(&sql[at..], &self.parser());
+            let parsed = parsed.map_err(|e| from_parser_in(e, self.database())).inspect_err(|e| self.note(e))?;
             if parsed.params > 0 {
                 return Err(Error::new(1064, "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '?' at line 1"));
             }
@@ -325,6 +360,7 @@ impl Session {
             return Err(Error::new(1927, "Connection was killed"));
         }
         self.killer.begin();
+        self.leave_programs();
         self.count("questions");
         Ok(self.me.command(command, text))
     }
@@ -358,12 +394,13 @@ impl Session {
         i.last_insert_id = self.last_insert_id;
         i.row_count = self.row_count;
         i.found_rows = self.found_rows;
+        self.programs.apply(&mut env);
         env
     }
 
     /// An error is a row of SHOW WARNINGS too.
     pub(crate) fn note(&mut self, e: &Error) {
-        self.warnings.push(mysql_types::error::Level::Error, e.code, e.message.clone());
+        self.warnings.add(Warning { level: Level::Error, code: e.code, message: e.message.clone(), signal: e.signal.clone() });
     }
 
     // -- whose session it is
@@ -395,9 +432,10 @@ impl Session {
         Ok(())
     }
 
-    /// The accounts as they are now, when they changed.
+    /// The accounts as they are now, when they changed. A stored program goes on with the rights it
+    /// began with.
     pub(crate) async fn renew_rights(&mut self) -> Result<()> {
-        if self.engine.accounts.version() == self.accounts.version {
+        if self.programs.at_work() || self.engine.accounts.version() == self.accounts.version {
             return Ok(());
         }
         // Without its account it is over; what couldn't be read is asked again by the next statement.
@@ -455,7 +493,7 @@ impl Session {
             isolation: isolation.unwrap_or(level),
             lock_wait: Duration::from_secs(self.vars.number("innodb_lock_wait_timeout")),
         };
-        self.transaction.tx = Some(self.engine.db.begin(options).map_err(from_store)?);
+        self.transaction.tx = Some(Arc::new(self.engine.db.begin(options).map_err(from_store)?));
         if !self.transaction.begun {
             self.transaction.read_only = read_only.unwrap_or(self.vars.on("transaction_read_only"));
         }
@@ -464,17 +502,21 @@ impl Session {
 
     /// COMMIT, or the end of a statement by itself.
     pub(crate) async fn commit(&mut self) -> Result<()> {
-        let t = self.end_transaction();
-        match t.tx {
-            // The names stay locked until the commit is stored: DDL waits for it.
-            Some(tx) => tx.commit().await.map(|_| ()).map_err(from_store),
-            None => Ok(()),
+        if self.programs.nested.is_some() {
+            return Err(crate::programs::ends_transaction());
         }
+        let t = self.end_transaction();
+        let Some(tx) = t.tx else { return Ok(()) };
+        let tx = Arc::into_inner(tx).ok_or_else(|| Error::new(1105, "Unknown error: a statement of the transaction is still at work"))?;
+        // The names stay locked until the commit is stored: DDL waits for it.
+        tx.commit().await.map(|_| ()).map_err(from_store)
     }
 
+    /// Of a nested session it's nothing: the statement around it fails too, and ends what there is.
     pub(crate) fn roll_back(&mut self) {
-        if let Some(tx) = self.end_transaction().tx {
-            tx.rollback();
+        if self.programs.nested.is_none() {
+            // The last one to let go of it rolls it back.
+            drop(self.end_transaction());
         }
     }
 
@@ -496,7 +538,9 @@ impl Session {
 impl Drop for Session {
     /// A dropped session is a dropped connection: nobody finds its killer any more.
     fn drop(&mut self) {
-        self.engine.processes.leave(&self.me);
+        if self.programs.nested.is_none() {
+            self.engine.processes.leave(&self.me);
+        }
     }
 }
 

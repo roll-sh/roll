@@ -1,0 +1,99 @@
+//! Stored programs and views where one server's answers don't say it: what stays when a database is
+//! unloaded, what ends an endless program, and what one may not do. Their answers are `compat`'s
+//! (`ddl/triggers`, `ddl/routines`, `ddl/handlers`, `ddl/views_write`).
+
+mod support;
+
+use mysql_engine::Access;
+use std::time::Duration;
+use support::Server;
+
+#[tokio::test]
+async fn a_program_means_what_it_meant_when_it_was_made() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (a INT, b VARCHAR(20))").await;
+    c.run("SET sql_mode = 'ANSI_QUOTES,PIPES_AS_CONCAT'").await;
+    assert_eq!(c.run("CREATE TRIGGER g BEFORE INSERT ON t FOR EACH ROW SET NEW.b = NEW.\"a\" || '-x'").await, "ok 0");
+    assert_eq!(c.run("CREATE PROCEDURE p() SELECT 1 || 2, @@sql_mode").await, "ok 0");
+    assert_eq!(c.run("CREATE FUNCTION f(n INT) RETURNS VARCHAR(9) RETURN n || '!'").await, "ok 0");
+    assert_eq!(c.run("CREATE VIEW v AS SELECT \"a\" || '?' AS q FROM t").await, "ok 0");
+    c.0.end().await;
+    let s = s.restart().await;
+    // Another session, with other settings, from another database.
+    let mut c = s.connect(None).await;
+    c.run("CREATE DATABASE other; USE other; SET sql_mode = ''").await;
+    assert_eq!(c.run("INSERT INTO test.t (a) VALUES (7)").await, "ok 1");
+    assert_eq!(c.run("SELECT b, test.f(a), (SELECT q FROM test.v) FROM test.t").await, "7-x|7!|7?");
+    assert_eq!(c.run("CALL test.p(); SELECT @@sql_mode, DATABASE()").await, "12|PIPES_AS_CONCAT,ANSI_QUOTES\nok 0\n|other");
+}
+
+#[tokio::test]
+async fn an_endless_program_ends_when_it_is_killed() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    let endless = "BEGIN DECLARE CONTINUE HANDLER FOR SQLEXCEPTION BEGIN END; LOOP SET @n = 1; END LOOP; END";
+    c.run(&format!("CREATE PROCEDURE p() {endless}; CREATE FUNCTION f() RETURNS INT {}", endless.replace("LOOP; END", "LOOP; RETURN 1; END"))).await;
+    for call in ["CALL p()", "SELECT f()"] {
+        let killer = c.0.killer();
+        let ends = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            killer.kill_query();
+        });
+        let out = tokio::time::timeout(Duration::from_secs(20), c.run(call)).await.expect("it ends");
+        assert_eq!(out, "1317 Query execution was interrupted", "{call}");
+        ends.await.unwrap();
+    }
+    // The session goes on as if nothing had been.
+    assert_eq!(c.run("SELECT DATABASE(), 1").await, "test|1");
+}
+
+#[tokio::test]
+async fn programs_as_deep_in_each_other_as_they_may_be_have_room() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE PROCEDURE p(n INT, OUT m INT) BEGIN SET m = 0; IF n > 0 THEN CALL p(n - 1, m); SET m = m + 1; END IF; END").await;
+    c.run("SET max_sp_recursion_depth = 255").await;
+    assert_eq!(c.run("CALL p(255, @m); SELECT @m").await, "ok 0\n255");
+    assert_eq!(c.run("CALL p(256, @m)").await, "1456 Recursive limit 255 (as set by the max_sp_recursion_depth variable) was exceeded for routine p");
+    // Each table's trigger writes the next one.
+    for n in 0..60 {
+        c.run(&format!("CREATE TABLE t{n} (a INT)")).await;
+    }
+    for n in 0..59 {
+        assert_eq!(c.run(&format!("CREATE TRIGGER g{n} AFTER INSERT ON t{n} FOR EACH ROW INSERT INTO t{} VALUES (NEW.a + 1)", n + 1)).await, "ok 0");
+    }
+    assert_eq!(c.run("INSERT INTO t0 VALUES (1); SELECT a FROM t59").await, "ok 1\n60");
+}
+
+#[tokio::test]
+async fn a_program_is_part_of_the_statement_that_runs_it() {
+    let s = Server::start().await;
+    let (mut a, mut b) = (s.connect(Some("test")).await, s.connect(Some("test")).await);
+    a.run("CREATE TABLE t (a INT); CREATE TABLE l (a INT)").await;
+    a.run("CREATE TRIGGER g AFTER INSERT ON t FOR EACH ROW INSERT INTO l VALUES (NEW.a)").await;
+    a.run("CREATE FUNCTION f(n INT) RETURNS INT BEGIN INSERT INTO l VALUES (n); RETURN n; END").await;
+    a.run("CREATE PROCEDURE ends() COMMIT; CREATE FUNCTION h() RETURNS INT BEGIN CALL ends(); RETURN 1; END").await;
+    assert_eq!(a.run("BEGIN; INSERT INTO t VALUES (1), (2); SELECT f(3); SELECT COUNT(*) FROM l").await, "ok 0\nok 2\n3\n3");
+    // Nothing of it is anybody else's before the transaction is over, and nothing is left after.
+    assert_eq!(b.run("SELECT COUNT(*) FROM l").await, "0");
+    assert_eq!(a.run("SELECT h()").await, "1422 Explicit or implicit commit is not allowed in stored function or trigger.");
+    assert_eq!(a.run("ROLLBACK; SELECT COUNT(*) FROM l").await, "ok 0\n0");
+    assert_eq!(a.run("SELECT f(4); SELECT a FROM l").await, "4\n4");
+    // What a user may only read is not written through a program either.
+    let mut r = s.connect_as(Some("test"), Access::ReadOnly).await;
+    assert!(r.run("SELECT f(5)").await.starts_with("1142 "));
+    assert!(r.run("CALL ends()").await.starts_with("1370 "));
+    assert_eq!(a.run("SELECT a FROM l").await, "4");
+}
+
+#[tokio::test]
+async fn an_enabled_event_is_refused_and_says_why() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    let refused = c.run("CREATE EVENT e ON SCHEDULE EVERY 1 HOUR DO SELECT 1").await;
+    assert!(refused.starts_with("1235 ") && refused.contains("sleeps"), "{refused}");
+    assert_eq!(c.run("CREATE EVENT e ON SCHEDULE EVERY 1 HOUR DISABLE DO SELECT 1").await, "ok 0");
+    assert!(c.run("ALTER EVENT e ENABLE").await.starts_with("1235 "));
+    assert_eq!(c.run("SELECT EVENT_NAME, STATUS, INTERVAL_VALUE, INTERVAL_FIELD FROM information_schema.EVENTS").await, "e|DISABLED|1|HOUR");
+}

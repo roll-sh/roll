@@ -156,7 +156,7 @@ fn kept(e: &ast::Expr, condition: bool) -> Result<String> {
     }
     let mut e = e.clone();
     if condition { mysql_parser::view::condition(&mut e) } else { mysql_parser::view::value(&mut e) }
-    Ok(print::expr(&e, Style { charset: Some("utf8mb4") }))
+    Ok(print::expr(&e, Style { charset: Some("utf8mb4"), ..Style::default() }))
 }
 
 pub fn add_check(t: &mut Table, c: &ast::Check) -> Result<()> {

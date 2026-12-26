@@ -11342,6 +11342,8 @@ dependencies = [
  "bytes",
  "futures",
  "http-body-util",
+ "hyper 1.12.0",
+ "hyper-util",
  "object_store",
  "parking_lot",
  "pg-storage",
@@ -11358,6 +11360,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite 0.30.0",
+ "tracing",
 ]
 
 [[package]]
@@ -11423,6 +11426,7 @@ dependencies = [
  "tenant-log",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

@@ -11,7 +11,7 @@ In capitals: rows that are wrong.
 | applications | scripts | statements | cause | for example |
 | ---: | ---: | ---: | --- | --- |
 | 11 | 32 | 323 | column definitions: no part_key | apps/django: `SELECT `django_migrations`.`id`, `django_migrations`.`app`, `django_migrations`.`name`, `django_migrations`.`a` |
-| 9 | 21 | 75 | answer: VALUES | apps/django: `SELECT VERSION(), @@sql_mode, @@default_storage_engine, @@sql_auto_is_null, @@lower_case_table_names, CONVERT_` |
+| 9 | 21 | 78 | answer: VALUES | apps/django: `SELECT VERSION(), @@sql_mode, @@default_storage_engine, @@sql_auto_is_null, @@lower_case_table_names, CONVERT_` |
 | 9 | 15 | 49 | answer: affected rows, id or info | apps/django: `CREATE INDEX `django_session_expire_date_a5c62663` ON `django_session` (`expire_date`)` |
 | 7 | 9 | 100 | answer: no warning 1287 | apps/django: `SELECT `shopapp_item`.`id`, `shopapp_item`.`cat_id`, `shopapp_item`.`sku`, `shopapp_item`.`price`, `shopapp_it` |
 | 7 | 9 | 25 | answer: no warning 1681 | apps/jdbc: `CREATE TABLE drivers_java.types (id INT AUTO_INCREMENT PRIMARY KEY, ti TINYINT, b1 TINYINT(1), sm SMALLINT, md` |
@@ -30,7 +30,6 @@ In capitals: rows that are wrong.
 | 3 | 4 | 7 | column definitions: extra no_default_value | apps/django: `SELECT kc.`constraint_name`, kc.`column_name`, kc.`referenced_table_name`, kc.`referenced_column_name`, c.`con` |
 | 3 | 4 | 5 | 1054 42S22 Unknown column '…' in '…' | apps/django: `SELECT `shopapp_cat`.`id`, `shopapp_cat`.`name`, `shopapp_cat`.`up_id`, COUNT(`shopapp_item`.`id`) AS `n`, SUM` |
 | 3 | 3 | 80 | column definitions: charset, no part_key | apps/laravel: `select * from `products` where (`price` > '0.6' or `sku` is null) and `products`.`deleted_at` is null order by` |
-| 3 | 3 | 33 | 1193 HY000 Unknown system variable '…' | apps/jdbc: `/* mysql-connector-j-9.5.0 (Revision: a7b3c94f50efbddb9f0dd69b3e0d1aaa25305cd6) */SELECT @@session.auto_increm` |
 | 3 | 3 | 6 | column definitions: charset, length of var_string, no binary, … | apps/pma: `SHOW TABLES LIKE 't'` |
 | 3 | 3 | 4 | column definitions: extra blob, extra no_default_value, length of blob, … | apps/drizzle: `select * from INFORMATION_SCHEMA.STATISTICS WHERE INFORMATION_SCHEMA.STATISTICS.TABLE_SCHEMA = 'drizzle' and I` |
 | 3 | 3 | 3 | column definitions: extra binary, no auto_increment, no part_key, … | apps/drizzle: `with `sq` as (select `id` from `users`) select `id` from `sq`` |
@@ -38,6 +37,7 @@ In capitals: rows that are wrong.
 | 2 | 3 | 8 | column definitions: length of var_string, no binary, no no_default_value, … | apps/sqlalchemy: `SHOW FULL TABLES FROM `sqlalchemy`` |
 | 2 | 3 | 5 | column definitions: charset, extra blob, length of json, … | apps/drizzle: `select `posts`.`id`, `posts`.`user_id`, `posts`.`title`, `posts`.`body`, `posts`.`price`, `posts_user`.`data` ` |
 | 2 | 3 | 4 | column definitions: no num | apps/django: `SELECT DISTINCT CAST(DATE_FORMAT(`shopapp_item`.`at`, '%Y-%m-01') AS DATE) AS `datefield` FROM `shopapp_item` ` |
+| 2 | 2 | 30 | 1193 HY000 Unknown system variable '…' | apps/pma: `SET lc_messages = 'en_US'` |
 | 2 | 2 | 15 | column definitions: extra auto_increment, extra pri_key | apps/rails: `SELECT DISTINCT `authors`.`id` FROM `authors` LEFT OUTER JOIN `books` ON `books`.`author_id` = `authors`.`id` ` |
 | 2 | 2 | 4 | column definitions: extra no_default_value, length of blob, length of longlong, … | apps/gorm: `SELECT column_name, column_default, is_nullable = 'YES', data_type, character_maximum_length, column_type, col` |
 | 2 | 2 | 4 | column definitions: extra not_null, length of longlong, length of var_string | apps/metabase: `SELECT @@max_allowed_packet,@@system_time_zone,@@time_zone,@@auto_increment_increment` |

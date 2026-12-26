@@ -31,6 +31,7 @@ mod names;
 mod processes;
 mod plan;
 mod planner;
+mod programs;
 mod rows;
 mod session;
 mod show;

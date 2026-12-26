@@ -5,6 +5,7 @@ use super::account::{Account, Draft, Grants, Known, ROLL, RoutineGrant, Settings
 use super::privilege::{DYNAMIC, Privileges as P};
 use super::rights::{Rights, needs_one_of};
 use super::{named, password};
+use crate::catalog::programs::Kind;
 use crate::catalog::{Relation, same_name};
 use crate::names::Name;
 use crate::session::{Session, now_micros};
@@ -444,16 +445,21 @@ impl Session {
         if gone.is_empty() {
             return Ok(());
         }
-        let mut of_views = BTreeSet::new();
-        for s in self.engine.catalog.schemas().await? {
-            for r in self.engine.catalog.relations(&s.name).await? {
-                if let Relation::View(v) = r {
-                    of_views.insert(Who::parse(&v.definer));
+        let catalog = &self.engine.catalog;
+        let mut found = BTreeSet::new();
+        for s in catalog.schemas().await? {
+            for r in catalog.relations(&s.name).await? {
+                match r {
+                    Relation::View(v) => _ = found.insert((Who::parse(&v.definer), "a view")),
+                    Relation::Table(t) => found.extend(t.triggers.iter().map(|t| (Who::parse(&t.made.definer), "a trigger"))),
+                    Relation::Made(..) => {}
                 }
             }
+            found.extend(catalog.routines(&s.name).await?.iter().map(|r| (Who::parse(&r.made.definer), "a stored routine")));
+            found.extend(catalog.events(&s.name).await?.iter().map(|e| (Who::parse(&e.made.definer), "an event")));
         }
-        for who in gone.intersection(&of_views) {
-            self.warnings.push(Level::Warning, 4005, format!("User {} is referenced as a definer account in a view.", who.quoted()));
+        for (who, of) in found.iter().filter(|(who, _)| gone.contains(who)) {
+            self.warnings.push(Level::Warning, 4005, format!("User {} is referenced as a definer account in {of}.", who.quoted()));
         }
         Ok(())
     }
@@ -638,9 +644,39 @@ impl Session {
         Ok(Error::new(code, no_grant(who).message + &more))
     }
 
-    /// Is there a routine of this name? There are none yet.
-    async fn has_routine(&self, _kind: RoutineKind, _n: &Name) -> Result<bool> {
-        Ok(false)
+    async fn has_routine(&self, kind: RoutineKind, n: &Name) -> Result<bool> {
+        Ok(self.engine.catalog.routine(&Kind::from(kind).name(&n.schema, &n.name)).await?.is_some())
+    }
+
+    /// Who makes a routine may call, change and drop it (`automatic_sp_privileges`).
+    pub(crate) async fn routine_made(&mut self, function: bool, n: &Name) -> Result<()> {
+        if self.rights.on_routine(function, n).has(P::OF_ROUTINE) || self.accounts.get(&self.rights.who).is_none() {
+            return Ok(());
+        }
+        let engine = self.engine.clone();
+        let mut d = engine.accounts.change().await?;
+        if let Some(a) = d.get(&self.rights.who) {
+            let privileges = a.grants.on_routine(&n.schema, function, &n.name) | P::OF_ROUTINE;
+            a.grants.routines.replace(RoutineGrant { schema: n.schema.clone(), function, name: n.name.to_lowercase(), privileges });
+        }
+        d.commit().await
+    }
+
+    /// What was granted on a routine goes with it: the next one of its name is another.
+    pub(crate) async fn routine_gone(&mut self, function: bool, n: &Name) -> Result<()> {
+        let engine = self.engine.clone();
+        let known = engine.accounts.known().await?;
+        let of: Vec<Who> = known.accounts.values().filter(|a| !a.grants.on_routine(&n.schema, function, &n.name).is_empty()).map(|a| a.who.clone()).collect();
+        if of.is_empty() {
+            return Ok(());
+        }
+        let mut d = engine.accounts.change().await?;
+        for who in of {
+            if let Some(a) = d.get(&who) {
+                a.grants.routines.retain(|r| r.schema != n.schema || r.function != function || !r.name.eq_ignore_ascii_case(&n.name));
+            }
+        }
+        d.commit().await
     }
 
     /// `SET GLOBAL partial_revokes = …` and the others that are about accounts; `None` is DEFAULT.

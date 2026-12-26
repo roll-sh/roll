@@ -39,6 +39,11 @@ impl TableLocks {
         self.tables.is_empty() && self.all.is_none()
     }
 
+    /// Nothing may be written: FLUSH TABLES WITH READ LOCK.
+    pub fn frozen(&self) -> bool {
+        self.all.is_some()
+    }
+
     /// LOCK TABLES' go. (The lock on all tables stays until UNLOCK TABLES: a dump takes it, begins its
     /// transaction and only then lets the others write again.)
     pub fn release_tables(&mut self) {
@@ -88,7 +93,7 @@ impl TableLocks {
     }
 }
 
-fn conflicting() -> Error {
+pub fn conflicting() -> Error {
     Error::new(1223, "Can't execute the query because you have a conflicting read lock")
 }
 

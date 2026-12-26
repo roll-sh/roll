@@ -23,3 +23,17 @@ pub fn from_store(e: kv_store::Error) -> Error {
 pub fn from_parser(e: mysql_parser::ParseError) -> Error {
     Error::new(e.code, e.message)
 }
+
+/// The same for a client's own text: two errors name a function with the current database, which the
+/// parser doesn't know.
+pub fn from_parser_in(e: mysql_parser::ParseError, database: Option<&str>) -> Error {
+    let mut e = from_parser(e);
+    if let (1320 | 1630, Some(d), Some(at)) = (e.code, database, e.message.find("FUNCTION ")) {
+        let at = at + "FUNCTION ".len();
+        let name = e.message[at..].split(' ').next().unwrap_or_default();
+        if !name.contains('.') {
+            e.message.insert_str(at, &format!("{d}."));
+        }
+    }
+    e
+}

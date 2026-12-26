@@ -104,7 +104,7 @@ fn expressions_of_a_table() {
         ("d.f('it''s')", "`d`.`f`(_utf8mb4'it\\'s')"),
         ("`a``b`", "`a``b`"),
     ] {
-        assert_eq!(print::expr(&expr(sql), print::Style { charset: Some("utf8mb4") }), printed);
+        assert_eq!(print::expr(&expr(sql), print::Style { charset: Some("utf8mb4"), ..Default::default() }), printed);
     }
     let StatementKind::CreateTable(table) = statement(
         "CREATE TABLE t (a BOOL, b INTEGER(5), c INT(5) ZEROFILL, d VARCHAR(3) CHARSET latin1 COLLATE latin1_bin, e DEC,

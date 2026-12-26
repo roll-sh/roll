@@ -124,7 +124,7 @@ async fn query(State(s): Me, Path(id): Path<String>, body: Bytes) -> Result<Resp
     };
     let db = s.engine.db(&d).await?;
     Ok(match sqlite_server::query(&db, q, &s.engine.cfg).await {
-        Ok(answer) => Json(answer).into_response(),
+        Ok(answer) => answer.into_response(),
         Err(e) => e.into_response(),
     })
 }

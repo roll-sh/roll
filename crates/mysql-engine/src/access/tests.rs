@@ -276,9 +276,15 @@ async fn the_first_user_has_what_a_customer_may_have() {
         assert_eq!(code(&mut app, sql).await, want, "{sql}");
     }
     let mut reader = log_in(&s.engine, "reader", None).await.unwrap();
-    for (sql, want) in [("SELECT * FROM app.v", 0), ("INSERT INTO app.t VALUES (2)", 1142), ("CREATE USER x", 1227), ("SHOW CREATE VIEW app.v", 0)] {
+    for (sql, want) in [("SELECT * FROM app.v", 0), ("INSERT INTO app.t VALUES (2)", 1142), ("CREATE USER x", 1227), ("SHOW CREATE VIEW app.v", 0),
+        // It can't stand in the way of those who write either, nor see or end what they do.
+        ("FLUSH TABLES WITH READ LOCK", 1227), ("FLUSH TABLES app.t WITH READ LOCK", 1227), ("LOCK TABLES app.t READ", 1044), ("LOCK TABLES app.t WRITE", 1044),
+    ] {
         assert_eq!(code(&mut reader, sql).await, want, "{sql}");
     }
+    assert_eq!(code(&mut reader, &format!("KILL {}", app.login().connection_id)).await, 1095);
+    assert_eq!(answer(&mut reader, "SELECT COUNT(*) FROM performance_schema.processlist").await, ["| 1"]);
+    assert_eq!(answer(&mut app, "SELECT COUNT(*) FROM performance_schema.processlist").await, ["| 2"]);
     // What SQL grants to a user of the API goes when that user does.
     assert_eq!(code(&mut app, "GRANT INSERT ON app.t TO reader").await, 0);
     assert_eq!(code(&mut reader, "INSERT INTO app.t VALUES (2)").await, 0);

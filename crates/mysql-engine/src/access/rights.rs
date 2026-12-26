@@ -7,7 +7,7 @@
 //! same functions ([`Rights::some_of`], [`Rights::column`], [`Rights::routine`]), as
 //! the one whose rights count: the session, or the definer of the view.
 
-use super::account::{Account, Grants, Known, Who};
+use super::account::{Account, Grants, Known, Who, full};
 use super::privilege::Privileges as P;
 use crate::names::Name;
 use mysql_parser::ast::{self, AlterAction, Flush, MaintenanceTask, PrivilegeLevel, RoutineKind, Scope, SetItem, Show, StatementKind as S, TableElement};
@@ -54,6 +54,21 @@ impl Rights {
     /// Those of an account by itself, whatever the catalog has: roll's own requests.
     pub fn fixed(account: Arc<Account>, client: &str) -> Rights {
         Rights { who: account.who.clone(), client: client.into(), roles: BTreeSet::new(), grants: account.grants.clone(), admin: admin_of(&account).collect(), account, literal: false }
+    }
+
+    /// Those of the definer of a view or a stored program, for one who uses it. 1449 when it is gone,
+    /// and 1045 for those who couldn't have made something run as another.
+    pub fn of_definer(&self, known: &Known, definer: &str) -> Result<Arc<Rights>> {
+        let who = Who::parse(definer);
+        let account = match known.get(&who) {
+            Some(a) => a.clone(),
+            // Users come from a control plane that isn't there: any of them had it all.
+            None if !known.complete => Account { who, grants: full(), ..Account::default() }.into(),
+            None if self.has_one_of("SUPER, SET_ANY_DEFINER") => return Err(Error::new(1449, format!("The user specified as a definer ({}) does not exist", who.quoted()))),
+            None => return Err(self.no_server()),
+        };
+        let client = if account.who == self.who { &self.client } else { &account.who.host };
+        Ok(Rights::new(known, &account, known.roles_at_login(&account), client).into())
     }
 
     /// The account's own, without its roles'.
@@ -586,8 +601,7 @@ impl Rights {
     }
 }
 
-/// What is shown of stored programs, which there are none of yet.
-#[allow(dead_code)]
+/// What is shown of stored programs.
 impl Rights {
     pub fn sees_routine(&self, function: bool, n: &Name) -> bool {
         !(self.on_routine(function, n) & P::OF_ROUTINE).is_empty() || self.schema(&n.schema).has(P::CREATE_ROUTINE) || self.sees_every_body()
