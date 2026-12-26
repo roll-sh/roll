@@ -146,7 +146,7 @@ impl Metric {
         }
         let k = all.all();
         let n = k.requests();
-        let share = |x: u64| (n > 0).then(|| x as f64 * 100.0 / n as f64);
+        let share = |x: u64| (n > 0).then_some(x as f64 * 100.0 / n as f64);
         match self {
             Metric::P99Ms => k.latency.quantile(0.99).map(|us| us / 1000.0),
             Metric::P95Ms => k.latency.quantile(0.95).map(|us| us / 1000.0),

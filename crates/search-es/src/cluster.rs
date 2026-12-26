@@ -790,7 +790,7 @@ impl Cluster {
         // its heap), and what the node's cache budget has room for.
         let request_cache = {
             let heap = config.request_memory.as_ref().map_or_else(|| crate::breaker::Breakers::node_budget(None).limit(), |b| b.limit()).min(i64::MAX as u64) as i64;
-            let size = config.node_setting("indices.requests.cache.size").and_then(|v| crate::breaker::memory_size(v, heap)).unwrap_or_else(|| (heap.max(0) / 100) as u64);
+            let size = config.node_setting("indices.requests.cache.size").and_then(|v| crate::breaker::memory_size(v, heap)).unwrap_or((heap.max(0) / 100) as u64);
             Arc::new(crate::engine::request_cache::Budget::new(size, Some(cache_memory.clone())))
         };
         Ok(Cluster {

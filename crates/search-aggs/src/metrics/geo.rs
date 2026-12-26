@@ -409,7 +409,7 @@ impl Aggregator for GeoMetricAgg {
                             return AggValue::GeoCentroid(Box::new(GeoCentroid { centroid: None, count: 0, shape: None }));
                         }
                         let (lat, lon, w) = (self.lat[o].value, self.lon[o].value, self.weights[o].value);
-                        let centroid = (w > 0.0).then(|| (lat / w, lon / w));
+                        let centroid = (w > 0.0).then_some((lat / w, lon / w));
                         let shape = Some(ShapeData { first: lat, second: lon, weight: w, shape_type: self.types[o] });
                         AggValue::GeoCentroid(Box::new(GeoCentroid { centroid, count: self.counts[o], shape }))
                     }

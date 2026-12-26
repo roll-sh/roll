@@ -348,7 +348,7 @@ impl Aggregator for CartesianAgg {
                             return AggValue::CartesianCentroid(Box::new(CartesianCentroid { centroid: None, count: 0, shape: None }));
                         }
                         let (sx, sy, w) = (self.sums[o].0.value, self.sums[o].1.value, self.weights[o].value);
-                        let centroid = (w > 0.0).then(|| (sx / w, sy / w));
+                        let centroid = (w > 0.0).then_some((sx / w, sy / w));
                         let shape = Some(ShapeData { first: sx, second: sy, weight: w, shape_type: self.types[o] });
                         AggValue::CartesianCentroid(Box::new(CartesianCentroid { centroid, count: self.counts[o], shape }))
                     }

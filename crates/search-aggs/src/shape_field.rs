@@ -425,7 +425,7 @@ pub fn reduce_centroids(parts: impl Iterator<Item = (Option<(f64, f64)>, u64, Op
         }
     }
     if let Some(s) = shape {
-        let c = (s.weight > 0.0).then(|| (s.first / s.weight, s.second / s.weight));
+        let c = (s.weight > 0.0).then_some((s.first / s.weight, s.second / s.weight));
         return (c, shape_count, Some(s));
     }
     let c = if first.is_nan() { None } else { Some((first / total as f64, second / total as f64)) };

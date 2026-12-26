@@ -230,7 +230,7 @@ impl AuditLogs {
             tracing::warn!(cluster, error = %format!("{e:#}"), "writing audit entries failed; retrying with the next batch");
             let mut p = log.pending.lock();
             let mut restored: VecDeque<Line> = lines;
-            restored.extend(p.lines.drain(..));
+            restored.append(&mut p.lines);
             p.bytes = restored.iter().map(|l| l.json.len()).sum();
             p.lines = restored;
             while p.bytes > MAX_PENDING_BYTES {

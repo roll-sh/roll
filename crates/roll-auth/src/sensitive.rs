@@ -483,7 +483,7 @@ fn number(b: &[u8]) -> u64 {
 fn spanish(b: &[u8]) -> Option<usize> {
     const LETTERS: &[u8; 23] = b"TRWAGMYFPDXBNJZSQVHLCKE";
     let (n, at) = match b.first()? {
-        b'X' | b'Y' | b'Z' if b.len() >= 9 && all_digits(&b[1..8]) => (u64::from(b[0] - b'X') * 10_000_000 + number(&b[1..8]), 8),
+        b'X'..=b'Z' if b.len() >= 9 && all_digits(&b[1..8]) => (u64::from(b[0] - b'X') * 10_000_000 + number(&b[1..8]), 8),
         c if c.is_ascii_digit() && b.len() >= 9 && all_digits(&b[..8]) => (number(&b[..8]), 8),
         _ => return None,
     };

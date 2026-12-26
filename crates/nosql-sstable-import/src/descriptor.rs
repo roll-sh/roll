@@ -33,7 +33,7 @@ impl Version {
         let v = Version { name: [b[0], b[1]], format };
         let ok = match format {
             // 3.0 (`ma`) to 5.0 (`oa`); ScyllaDB `md`/`me`/`ms`/`mt` are `m` versions.
-            Format::Big => matches!(b[0], b'm' | b'n' | b'o'),
+            Format::Big => matches!(b[0], b'm'..=b'o'),
             Format::Bti => b[0] == b'd',
         };
         if !ok {

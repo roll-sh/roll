@@ -9350,6 +9350,64 @@ fn delivery_row(r: &code_sql::Row<'_>) -> code_sql::Result<Delivery> {
     })
 }
 
+/// The key names roll apps wrote for each link (kind, ref) in one environment's folder.
+pub type LinkNames = BTreeMap<(LinkKind, String), Vec<String>>;
+
+/// What one link put in a service's roll secrets folder in one environment ([`Store::link_keys`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LinkKeys {
+    /// Every name roll apps wrote or asked to write there for the link, not seen deleted since.
+    pub names: Vec<String>,
+    /// The change request writing or deleting them, while it may be open.
+    pub request: Option<String>,
+    /// Who roll secrets refused writing them (a token's grant id, a person's `usr_…`, `operator`).
+    pub refused: Option<String>,
+}
+
+/// Where an environment's variables live ([`Store::env_store`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnvStore {
+    pub state: EnvStoreState,
+    /// The variables the move took (names only).
+    pub names: Vec<String>,
+    /// The change request it opened, while `requested`.
+    pub request: Option<String>,
+    /// roll secrets' change that wrote them.
+    pub seq: Option<i64>,
+    /// Who moved them (as the audit names them).
+    pub by: String,
+    pub at: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnvStoreState {
+    Requested,
+    Moved,
+    Folder,
+    /// Its change request ended unapplied: roll apps' own, and only an explicit move asks again.
+    Declined,
+}
+
+impl EnvStoreState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EnvStoreState::Requested => "requested",
+            EnvStoreState::Moved => "moved",
+            EnvStoreState::Folder => "folder",
+            EnvStoreState::Declined => "declined",
+        }
+    }
+
+    fn parse(s: &str) -> Self {
+        match s {
+            "requested" => EnvStoreState::Requested,
+            "moved" => EnvStoreState::Moved,
+            "declined" => EnvStoreState::Declined,
+            _ => EnvStoreState::Folder,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9541,63 +9599,5 @@ mod tests {
         assert!(s.switch_active(&sw(None, "dep_new", 2)).unwrap());
         assert!(!s.switch_active(&sw(Some("dep_new"), "dep_old", 1)).unwrap());
         assert!(s.switch_active(&sw(Some("dep_new"), "dep_next", 2)).unwrap());
-    }
-}
-
-/// The key names roll apps wrote for each link (kind, ref) in one environment's folder.
-pub type LinkNames = BTreeMap<(LinkKind, String), Vec<String>>;
-
-/// What one link put in a service's roll secrets folder in one environment ([`Store::link_keys`]).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct LinkKeys {
-    /// Every name roll apps wrote or asked to write there for the link, not seen deleted since.
-    pub names: Vec<String>,
-    /// The change request writing or deleting them, while it may be open.
-    pub request: Option<String>,
-    /// Who roll secrets refused writing them (a token's grant id, a person's `usr_…`, `operator`).
-    pub refused: Option<String>,
-}
-
-/// Where an environment's variables live ([`Store::env_store`]).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EnvStore {
-    pub state: EnvStoreState,
-    /// The variables the move took (names only).
-    pub names: Vec<String>,
-    /// The change request it opened, while `requested`.
-    pub request: Option<String>,
-    /// roll secrets' change that wrote them.
-    pub seq: Option<i64>,
-    /// Who moved them (as the audit names them).
-    pub by: String,
-    pub at: i64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EnvStoreState {
-    Requested,
-    Moved,
-    Folder,
-    /// Its change request ended unapplied: roll apps' own, and only an explicit move asks again.
-    Declined,
-}
-
-impl EnvStoreState {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            EnvStoreState::Requested => "requested",
-            EnvStoreState::Moved => "moved",
-            EnvStoreState::Folder => "folder",
-            EnvStoreState::Declined => "declined",
-        }
-    }
-
-    fn parse(s: &str) -> Self {
-        match s {
-            "requested" => EnvStoreState::Requested,
-            "moved" => EnvStoreState::Moved,
-            "declined" => EnvStoreState::Declined,
-            _ => EnvStoreState::Folder,
-        }
     }
 }
