@@ -16,6 +16,8 @@
     "test:code": "scripts/test-code.sh",
     "test:agents": "scripts/test-agents.sh",
     "test:redis": "scripts/test-redis.sh",
+    "test:sqlite": "scripts/test-databases.sh sqlite",
+    "test:mysql": "scripts/test-databases.sh mysql",
     "test:nosql": "scripts/test-nosql.sh",
     "test:tasks": "scripts/test-tasks.sh",
     "test:apps": "scripts/test-apps.sh",

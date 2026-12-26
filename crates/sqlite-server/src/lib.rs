@@ -24,7 +24,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde_json::json;
-use sqlite_worker::{Db, Ran};
+use sqlite_worker::Db;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -46,23 +46,8 @@ pub struct Caller {
 pub trait Database: Send + Sync + 'static {
     /// The same for every caller of the same database.
     fn id(&self) -> &str;
-    /// The database, woken if it's asleep. It stays open while a connection of it is held, not while this is.
+    /// The database, woken if it's asleep. What is done with it is counted there ([`Db::open`]'s `meter`). It stays open while a connection of it is held, not while this is.
     async fn open(&self) -> Result<Arc<Db>, Refused>;
-    /// A statement ran: what to bill for it.
-    fn used(&self, usage: Usage);
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Usage {
-    pub queries: u64,
-    pub rows_read: u64,
-    pub rows_written: u64,
-}
-
-impl From<&Ran> for Usage {
-    fn from(r: &Ran) -> Self {
-        Usage { queries: 1, rows_read: r.rows_read, rows_written: r.rows_written }
-    }
 }
 
 /// Why a request isn't served: an HTTP status, a code for programs and a sentence for people.

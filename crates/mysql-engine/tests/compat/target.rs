@@ -15,18 +15,31 @@ pub struct Reply {
 pub struct Session(Conn);
 
 pub async fn connect(url: &str, database: &str) -> Result<Session, Error> {
-    let opts = OptsBuilder::from_opts(Opts::from_url(url)?).db_name(Some(database)).prefer_socket(false);
-    let mut conn = Conn::new(opts).await?;
-    // As the mysql client and most drivers of 8.x: utf8mb4 with its default collation.
-    conn.query_drop("SET NAMES utf8mb4").await?;
+    let mut conn = Conn::new(options(url)?.db_name(Some(database))).await?;
+    // As the mysql client and most drivers of 8.x: utf8mb4 with its default collation. (Of an engine
+    // that can't do this yet the script says so.)
+    let _ = conn.query_drop("SET NAMES utf8mb4").await;
     // NOW() is this moment in the whole session, so that records stay true.
     let _ = conn.query_drop("SET timestamp = 1767225600.5").await;
     Ok(Session(conn))
 }
 
+/// With the limits given the driver asks the server nothing by itself.
+fn options(url: &str) -> Result<OptsBuilder, Error> {
+    let opts = OptsBuilder::from_opts(Opts::from_url(url)?);
+    Ok(opts.prefer_socket(false).max_allowed_packet(Some(64 << 20)).wait_timeout(Some(28_800)))
+}
+
+#[allow(dead_code)] // tests/random.rs
+pub async fn execute(url: &str, sql: &str) -> Result<(), Error> {
+    let mut c = Conn::new(options(url)?).await?;
+    c.query_drop(sql).await?;
+    c.disconnect().await
+}
+
 /// The server as a new one: only its own databases and users.
 pub async fn reset(url: &str) -> Result<(), Error> {
-    let mut c = Conn::from_url(url).await?;
+    let mut c = Conn::new(options(url)?).await?;
     let own = "'mysql','sys','information_schema','performance_schema'";
     let databases: Vec<String> =
         c.query(format!("SELECT schema_name FROM information_schema.schemata WHERE schema_name NOT IN ({own})")).await?;
@@ -146,7 +159,7 @@ fn printable(b: &[u8]) -> bool {
     b.iter().all(|b| (0x20..0x7f).contains(b))
 }
 
-fn escape(b: &[u8]) -> String {
+pub fn escape(b: &[u8]) -> String {
     let mut out = String::new();
     for chunk in b.utf8_chunks() {
         for c in chunk.valid().chars() {
@@ -177,7 +190,7 @@ fn describe(c: &mysql_async::Column) -> String {
     }
     // (Which names and key flags the server gives its own views' columns changes with its caches.)
     let own = c.schema_ref().is_empty() || c.schema_str().eq_ignore_ascii_case("information_schema");
-    for (name, _) in c.flags().iter_names().filter(|(name, _)| !(own && *name == "PART_KEY_FLAG")) {
+    for (name, _) in c.flags().iter_names().filter(|(name, _)| !(own && name.ends_with("_KEY_FLAG"))) {
         let _ = write!(s, " {}", name.trim_end_matches("_FLAG").to_lowercase());
     }
     if own {

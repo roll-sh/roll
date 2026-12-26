@@ -485,6 +485,8 @@ pub fn link_target(kind: &str) -> Option<(&'static str, &'static str)> {
         "stream" => ("streams", "stream"),
         "queue" => ("queues", "vhost"),
         "nosql" => ("nosql", "nosql-database"),
+        "sqlite" => ("sqlite", "sqlite-database"),
+        "mysql" => ("mysql", "mysql-database"),
         "search" => ("search", "cluster"),
         // A tasks tenant: an API key of the link's own and its signing keys.
         "tasks" => ("tasks", "tasks"),
@@ -808,6 +810,8 @@ pub fn workspace_kind(product: &str) -> Option<&'static str> {
         "search" => "search",
         "apps" => "service",
         "mcp" => "mcp_upstream",
+        "sqlite" => "sqlite",
+        "mysql" => "mysql",
         _ => return None,
     })
 }
@@ -1074,6 +1078,8 @@ pub fn placement(row: &Row, params: &[(String, String)]) -> Option<(&'static str
         "search" => "search",
         "service" => "apps",
         "mcp_upstream" => "mcp",
+        "sqlite" => "sqlite",
+        "mysql" => "mysql",
         // An unknown kind: the workspace refuses it anyway; check it as the workspace's own.
         _ => "workspace",
     };
@@ -1357,6 +1363,45 @@ fn sql_action(b: &Value) -> Action {
     } else {
         Action::Write
     }
+}
+
+/// What a query's body asks of roll sqlite or roll mysql: `read_only: true` reads (the database
+/// itself refuses to write), a statement with a word in `deletes` deletes, the rest writes. The
+/// words are looked for in the whole text, strings and comments too: a statement can't do it
+/// without the word, and one that only mentions it needs a little more than it should.
+fn statements_action(b: &Value, deletes: &[&str]) -> Action {
+    if b.get("read_only") == Some(&Value::Bool(true)) {
+        return Action::Read;
+    }
+    let several = b.get("statements").and_then(Value::as_array).into_iter().flatten().filter_map(|s| s.get("sql"));
+    let says = |sql: &str| sql.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').any(|w| deletes.iter().any(|d| w.eq_ignore_ascii_case(d)));
+    if b.get("sql").into_iter().chain(several).filter_map(Value::as_str).any(says) { Action::Delete } else { Action::Write }
+}
+
+fn sqlite_action(b: &Value) -> Action {
+    statements_action(b, &["drop"])
+}
+
+/// MySQL's also delete by `TRUNCATE`, and by text a statement puts together (`PREPARE … FROM @x`)
+/// or a stored program holds, and in a comment it runs (`/*!50000DROP …*/`).
+fn mysql_action(b: &Value) -> Action {
+    match statements_action(b, &["drop", "truncate", "prepare", "execute", "call"]) {
+        Action::Write if hides_mysql(b) => Action::Delete,
+        a => a,
+    }
+}
+
+/// Whether a statement has a comment MySQL runs (`/*!`): its version number can touch the word
+/// after it.
+fn hides_mysql(b: &Value) -> bool {
+    let several = b.get("statements").and_then(Value::as_array).into_iter().flatten().filter_map(|s| s.get("sql"));
+    b.get("sql").into_iter().chain(several).filter_map(Value::as_str).any(|s| s.contains("/*!"))
+}
+
+/// A token or user with full access writes, and may drop: making one needs `write` beside the
+/// `reveal` of the credential.
+fn full_access_writes(b: &Value) -> Vec<Action> {
+    if b.get("access").and_then(Value::as_str) == Some("read_only") { Vec::new() } else { vec![Action::Write] }
 }
 
 /// A NoSQL database's settings: `admin` when they loosen what keeps its data safe, a masking
@@ -1839,6 +1884,9 @@ fn topic_change_action(b: &Value) -> Action {
 const PG_SECRETS: &[&str] = &["connection_uri", "app_connection_uri", "password"];
 const REDIS_SECRETS: &[&str] = &["redis_url", "rest_token", "password"];
 const NOSQL_SECRETS: &[&str] = &["password", "http_token", "secret_access_key"];
+/// A new token, whole: `auth.token` of a database just made.
+const SQLITE_SECRETS: &[&str] = &["token"];
+const MYSQL_SECRETS: &[&str] = &["password", "url"];
 const STREAM_SECRETS: &[&str] = &["connect", "secret", "password"];
 /// Tasks: the headers a message, schedule or run forwards to its destination
 /// (`Roll-Forward-Authorization: Bearer …`, or `headers` in the body), stored as given.
@@ -2320,6 +2368,52 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/storage/api/keys/rotate", "storage", ADMIN, Tgt::Product).capable(&[Action::Reveal]),
     // Its answer is `GET /v1/storage/api`'s, keys and all.
     row("PUT", "/v1/storage/api/auth", "storage", ADMIN, Tgt::Product).reveals(STORAGE_SECRETS),
+    // ── roll sqlite ── (docs/sqlite/http-api.md, "Who may do what")
+    row("GET", "/v1/sqlite", "sqlite", R, Tgt::AnyGrant),
+    row("GET", "/v1/sqlite/databases", "sqlite", R, list("id")),
+    row("POST", "/v1/sqlite/databases", "sqlite", Act::Body(made_protected_action), create("sqlite", "id")).raises(Action::Write).reveals(SQLITE_SECRETS).makes_unprotected(),
+    row("GET", "/v1/sqlite/databases/{id}", "sqlite", R, one(PG, "sqlite-database")),
+    row("PATCH", "/v1/sqlite/databases/{id}", "sqlite", W, one(PG, "sqlite-database")).admin_if_field(&["protected"]),
+    row("DELETE", "/v1/sqlite/databases/{id}", "sqlite", D, one(PG, "sqlite-database")),
+    row("POST", "/v1/sqlite/databases/{id}/undelete", "sqlite", W, one(PG, "sqlite-database")),
+    row("GET", "/v1/sqlite/databases/{id}/branches", "sqlite", R, one(PG, "sqlite-database")),
+    row("POST", "/v1/sqlite/databases/{id}/branches", "sqlite", W, one(PG, "sqlite-database")).reveals(SQLITE_SECRETS),
+    row("POST", "/v1/sqlite/databases/{id}/restore", "sqlite", D, one(PG, "sqlite-database")),
+    row("GET", "/v1/sqlite/databases/{id}/tokens", "sqlite", R, one(PG, "sqlite-database")),
+    row("POST", "/v1/sqlite/databases/{id}/tokens", "sqlite", REVEAL, one(PG, "sqlite-database")).needs_too(full_access_writes),
+    // It cuts a client off, as a new Redis password does.
+    row("DELETE", "/v1/sqlite/databases/{id}/tokens/{token}", "sqlite", ADMIN, one(PG, "sqlite-database")),
+    row("GET", "/v1/sqlite/databases/{id}/usage", "sqlite", R, one(PG, "sqlite-database")),
+    row("POST", "/v1/sqlite/databases/{id}/query", "sqlite", Act::Body(sqlite_action), one(PG, "sqlite-database"))
+        .redacts_body(&["sql", "params", "statements"])
+        .reads_with("read_only", "`roll sqlite query --read-only`, the sqlite_query tool, or `\"read_only\": true` in the body")
+        .raises(Action::Write),
+    row("GET", "/v1/sqlite/databases/{id}/schema", "sqlite", R, one(PG, "sqlite-database")),
+    row("GET", "/v1/sqlite/databases/{id}/dump", "sqlite", R, one(PG, "sqlite-database")),
+    // SQL text can drop tables: sqlite asks for `delete` beside it (a file only goes into an empty database).
+    row("POST", "/v1/sqlite/databases/{id}/import", "sqlite", W, one(PG, "sqlite-database")).capable(&[Action::Delete]),
+    // ── roll mysql ── (docs/mysql/http-api.md, "Who may do what")
+    row("GET", "/v1/mysql", "mysql", R, Tgt::AnyGrant),
+    row("GET", "/v1/mysql/databases", "mysql", R, list("id")),
+    row("POST", "/v1/mysql/databases", "mysql", Act::Body(made_protected_action), create("mysql", "id")).raises(Action::Write).reveals(MYSQL_SECRETS).makes_unprotected(),
+    row("GET", "/v1/mysql/databases/{id}", "mysql", R, one(PG, "mysql-database")),
+    row("PATCH", "/v1/mysql/databases/{id}", "mysql", W, one(PG, "mysql-database")).admin_if_field(&["protected"]),
+    row("DELETE", "/v1/mysql/databases/{id}", "mysql", D, one(PG, "mysql-database")),
+    row("POST", "/v1/mysql/databases/{id}/undelete", "mysql", W, one(PG, "mysql-database")),
+    row("GET", "/v1/mysql/databases/{id}/branches", "mysql", R, one(PG, "mysql-database")),
+    row("POST", "/v1/mysql/databases/{id}/branches", "mysql", W, one(PG, "mysql-database")).reveals(MYSQL_SECRETS),
+    row("POST", "/v1/mysql/databases/{id}/restore", "mysql", D, one(PG, "mysql-database")),
+    row("GET", "/v1/mysql/databases/{id}/users", "mysql", R, one(PG, "mysql-database")),
+    row("POST", "/v1/mysql/databases/{id}/users", "mysql", REVEAL, one(PG, "mysql-database")).needs_too(full_access_writes),
+    // A new password cuts every client using the old one, and is in the answer: as Redis'.
+    row("POST", "/v1/mysql/databases/{id}/users/{user}/password", "mysql", ADMIN, one(PG, "mysql-database")).capable(&[Action::Reveal]),
+    row("DELETE", "/v1/mysql/databases/{id}/users/{user}", "mysql", ADMIN, one(PG, "mysql-database")),
+    row("GET", "/v1/mysql/databases/{id}/usage", "mysql", R, one(PG, "mysql-database")),
+    row("POST", "/v1/mysql/databases/{id}/query", "mysql", Act::Body(mysql_action), one(PG, "mysql-database"))
+        .redacts_body(&["sql", "params", "statements"])
+        .reads_with("read_only", "`roll mysql query --read-only`, the mysql_query tool, or `\"read_only\": true` in the body")
+        .raises(Action::Write),
+    row("GET", "/v1/mysql/databases/{id}/schema", "mysql", R, one(PG, "mysql-database")),
     // ── NoSQL ──
     row("GET", "/v1/nosql", "nosql", R, Tgt::AnyGrant),
     row("GET", "/v1/nosql/databases", "nosql", R, list("id")).reveals(NOSQL_SECRETS),
@@ -4026,6 +4120,15 @@ mod tests {
         assert_eq!(nosql_patch_action(&serde_json::json!({ "masking": {} })), Action::Admin);
         assert_eq!(nosql_patch_action(&serde_json::json!({ "read_only": false })), Action::Admin);
         assert_eq!(nosql_patch_action(&serde_json::json!({ "read_only": true, "idle_timeout": 300 })), Action::Write);
+        // roll sqlite and roll mysql: what they're told to only read, else by the words that delete,
+        // in any of several statements and wherever they are.
+        let one = |sql: &str| serde_json::json!({ "sql": sql });
+        assert_eq!(sqlite_action(&serde_json::json!({ "sql": "drop table t", "read_only": true })), Action::Read);
+        assert_eq!((sqlite_action(&one("DELETE FROM t")), sqlite_action(&one("/**/DROP/**/TABLE t")), sqlite_action(&one("SELECT drop_at FROM t"))), (Action::Write, Action::Delete, Action::Write));
+        assert_eq!(sqlite_action(&serde_json::json!({ "statements": [{ "sql": "SELECT 1" }, { "sql": "ALTER TABLE t DROP COLUMN a" }] })), Action::Delete);
+        for (sql, action) in [("insert into t values (1)", Action::Write), ("TRUNCATE t", Action::Delete), ("prepare s from @x", Action::Delete), ("CALL p()", Action::Delete), ("SELECT 1 /*!50000DROP TABLE t*/", Action::Delete)] {
+            assert_eq!(mysql_action(&one(sql)), action, "{sql}");
+        }
         assert_eq!(redis_action(&serde_json::json!({ "command": ["get", "k"] })), Action::Read);
         assert_eq!(redis_action(&serde_json::json!({ "command": ["FLUSHALL"] })), Action::Delete);
         assert_eq!(redis_action(&serde_json::json!({ "command": ["set", "k", "v"] })), Action::Write);

@@ -94,6 +94,8 @@ pub(crate) fn kind(product: &str) -> Option<&'static str> {
         "postgres" => "postgres-project",
         "redis" => "database",
         "nosql" => "nosql-database",
+        "sqlite" => "sqlite-database",
+        "mysql" => "mysql-database",
         "storage" => "bucket",
         "streams" => "stream",
         "queues" => "vhost",

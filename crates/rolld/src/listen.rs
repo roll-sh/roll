@@ -111,8 +111,8 @@ fn take_inherited() -> anyhow::Result<()> {
 
 /// Every listener rolld may open, by its flag's name (the names `--addr-file` reports).
 fn named(a: &mut Args) -> Vec<(&'static str, &mut SocketAddr)> {
-    let Args { api, proxy, redis, redis_http, kafka, s3, storage_api, previews_smtp, previews_egress, queues: q, nosql: n, search, apps, edge: e, code, .. } = a;
-    let mut l = vec![("api", api), ("proxy", proxy), ("redis", redis), ("redis-http", redis_http), ("kafka", kafka), ("s3", s3), ("storage-api", storage_api)];
+    let Args { api, proxy, redis, redis_http, sqlite, mysql, kafka, s3, storage_api, previews_smtp, previews_egress, queues: q, nosql: n, search, apps, edge: e, code, .. } = a;
+    let mut l = vec![("api", api), ("proxy", proxy), ("redis", redis), ("redis-http", redis_http), ("sqlite", sqlite), ("mysql", mysql), ("kafka", kafka), ("s3", s3), ("storage-api", storage_api)];
     l.extend([
         ("queues-amqp", &mut q.amqp),
         ("queues-management", &mut q.management),

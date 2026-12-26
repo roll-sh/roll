@@ -430,8 +430,8 @@
 # CHECK_OPTION string(32) charset 255 binary enum
 # DEFINER var_string(1152) charset 255 binary
 # SECURITY_TYPE var_string(28,31) charset 255 binary
-# CHARACTER_SET_CLIENT var_string(256) charset 255 not_null unique_key no_default_value
-# COLLATION_CONNECTION var_string(256) charset 255 not_null unique_key no_default_value
+# CHARACTER_SET_CLIENT var_string(256) charset 255 not_null no_default_value
+# COLLATION_CONNECTION var_string(256) charset 255 not_null no_default_value
   = CHECK_OPTION | DEFINER | SECURITY_TYPE | CHARACTER_SET_CLIENT | COLLATION_CONNECTION
   NONE | root@localhost | DEFINER | utf8mb4 | utf8mb4_0900_ai_ci
   rows 1
@@ -559,8 +559,8 @@
 # CHECK_OPTION string(32) charset 255 binary enum
 # DEFINER var_string(1152) charset 255 binary
 # SECURITY_TYPE var_string(28,31) charset 255 binary
-# CHARACTER_SET_CLIENT var_string(256) charset 255 not_null unique_key no_default_value
-# COLLATION_CONNECTION var_string(256) charset 255 not_null unique_key no_default_value
+# CHARACTER_SET_CLIENT var_string(256) charset 255 not_null no_default_value
+# COLLATION_CONNECTION var_string(256) charset 255 not_null no_default_value
   = CHECK_OPTION | DEFINER | SECURITY_TYPE | CHARACTER_SET_CLIENT | COLLATION_CONNECTION
   NONE | root@localhost | DEFINER | utf8mb4 | utf8mb4_0900_ai_ci
   rows 1
@@ -1185,9 +1185,9 @@
 >>> 0d2e4893 s14 
   left
 >>> e8a44ee0 s15 
-  has nothing to finish
+  left
 >>> cef04191 s16 
-  has nothing to finish
+  left
 >>> e07cbfbd s17 USE `tools`
   ok 0
 >>> e1df3fd9 s17 select DATABASE(), USER() limit 1

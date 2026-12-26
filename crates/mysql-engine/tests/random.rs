@@ -225,9 +225,9 @@ async fn random_queries_have_the_real_servers_answers() {
     let said = same.session.quiet(PLAIN, true).await;
     assert!(said.starts_with("  ok"), "{said}");
     let until = Instant::now() + Duration::from_secs(number("ROLL_RANDOM_SECS", 30));
-    let (mut seed, mut asked, mut found, mut unsure) = (number("ROLL_RANDOM_SEED", 1), 0, 0, 0);
+    let (mut seed, mut asked, mut found, mut unsure, mut unread) = (number("ROLL_RANDOM_SEED", 1), 0, 0, 0, 0);
     let mut errors: BTreeMap<u16, (usize, String)> = BTreeMap::new();
-    while Instant::now() < until && found < 10 {
+    while Instant::now() < until && found + unread < 10 {
         let mut r = Rng::new(seed);
         let schema = generate::schema(&mut r);
         let mut done = schema.setup.clone();
@@ -236,6 +236,10 @@ async fn random_queries_have_the_real_servers_answers() {
             let q = generate::query(&mut r, &schema);
             let (a, b) = sides.ask(&q).await;
             asked += 1;
+            if let (Answer::Rows(_), Err(e)) = (&a, mysql_parser::parse(q.sql.as_bytes(), &mysql_parser::Mode::default())) {
+                unread += 1;
+                println!("-- the parser refuses it: {e}\n{};\n", q.sql);
+            }
             if let Answer::Error(code, text) = &a {
                 errors.entry(*code).or_insert_with(|| (0, format!("{text}\n    {}", q.sql))).0 += 1;
             }
@@ -261,5 +265,6 @@ async fn random_queries_have_the_real_servers_answers() {
     for (code, (n, text)) in errors {
         println!("  {n} x {code}: {text}");
     }
+    assert_eq!(unread, 0, "statements the parser refuses");
     assert!(itself || found == 0, "{found} differences");
 }
