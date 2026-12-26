@@ -1,0 +1,331 @@
+//! The HTTP API as its clients see it.
+
+mod common;
+
+use common::start;
+use futures::{SinkExt, StreamExt};
+use serde_json::{Value as J, json};
+use std::net::SocketAddr;
+use std::sync::atomic::Ordering::Relaxed;
+use std::time::Duration;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+sqlite_worker::test_worker!();
+
+async fn send(at: SocketAddr, method: &str, path: &str, token: &str, kind: &str, body: Vec<u8>) -> (u16, Vec<u8>) {
+    let r = reqwest::Client::new().request(method.parse().unwrap(), format!("http://{at}{path}")).bearer_auth(token).header("content-type", kind).body(body).send().await.unwrap();
+    (r.status().as_u16(), r.bytes().await.unwrap().to_vec())
+}
+
+async fn post(at: SocketAddr, path: &str, token: &str, body: J) -> (u16, J) {
+    let (status, body) = send(at, "POST", path, token, "application/json", body.to_string().into_bytes()).await;
+    (status, serde_json::from_slice(&body).unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&body))))
+}
+
+async fn query(at: SocketAddr, body: J) -> J {
+    let (status, answer) = post(at, "/query", "full", body).await;
+    assert_eq!(status, 200, "{answer}");
+    answer["results"].clone()
+}
+
+fn execute(sql: &str) -> J {
+    json!({ "type": "execute", "stmt": { "sql": sql } })
+}
+
+async fn pipeline(at: SocketAddr, baton: &J, requests: J) -> J {
+    let (status, answer) = post(at, "/v3/pipeline", "full", json!({ "baton": baton, "requests": requests })).await;
+    assert_eq!(status, 200, "{answer}");
+    answer
+}
+
+#[tokio::test]
+async fn plain_queries() {
+    let (node, at) = start(|_| {}).await;
+    let r = query(at, json!({ "statements": [
+        { "sql": "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT, n)" },
+        { "sql": "INSERT INTO t(v, n) VALUES (:v, :n), ('b', 2)", "params": { "v": "a", "n": { "integer": "9223372036854775807" } } },
+        { "sql": "SELECT * FROM t ORDER BY id" },
+    ] })).await;
+    assert_eq!((&r[1]["changes"], &r[1]["rows_written"], &r[1]["last_insert_rowid"]), (&json!(2), &json!(2), &json!("2")));
+    assert_eq!(r[2]["columns"], json!([{ "name": "id", "type": "INTEGER" }, { "name": "v", "type": "TEXT" }, { "name": "n", "type": null }]));
+    assert_eq!(r[2]["rows"], json!([[1, "a", { "integer": "9223372036854775807" }], [2, "b", 2]]));
+    // Every value, exactly, both ways.
+    let values = json!([null, 9007199254740992i64, { "integer": "-9007199254740993" }, 1.5, 1.0, { "real": "-inf" }, "é\"\u{0}", { "blob": "AAH/" }]);
+    assert_eq!(query(at, json!({ "sql": "SELECT ?, ?, ?, ?, ?, ?, ?, ?", "params": values })).await[0]["rows"][0], values);
+    // SQLite's own words, and nothing of a transaction that failed.
+    let (status, e) = post(at, "/batch", "full", json!({ "statements": [{ "sql": "INSERT INTO t VALUES (3, 'c', 0)" }, { "sql": "INSERT INTO t VALUES (3, 'd', 0)" }] })).await;
+    assert_eq!((status, e), (400, json!({ "error": "UNIQUE constraint failed: t.id", "code": "sql", "sqlite_code": "SQLITE_CONSTRAINT_PRIMARYKEY", "statement": 1 })));
+    assert_eq!(query(at, json!({ "sql": "SELECT count(*) FROM t" })).await[0]["rows"], json!([[2]]));
+    for (token, body, status, code) in [
+        ("nobody", json!({ "sql": "SELECT 1" }), 401, "unauthorized"),
+        ("reader", json!({ "sql": "DELETE FROM t" }), 400, "sql"),
+        ("full", json!({ "sql": "DELETE FROM t", "read_only": true }), 400, "sql"),
+        ("full", json!({ "sql": "BEGIN" }), 400, "invalid"),
+        ("full", json!({ "statements": [{ "sql": "COMMIT" }] }), 400, "invalid"),
+        ("full", json!({ "statements": [] }), 400, "invalid"),
+        ("full", json!({ "sql": "SELECT ?", "params": [18446744073709551615u64] }), 400, "invalid"),
+        ("full", json!({ "nothing": 1 }), 400, "invalid"),
+    ] {
+        let (s, e) = post(at, "/query", token, body.clone()).await;
+        assert_eq!((s, e["code"].as_str().unwrap()), (status, code), "{body}: {e}");
+    }
+    // Another token is another database.
+    assert_eq!(post(at, "/query", "other", json!({ "sql": "SELECT * FROM t" })).await.1["error"], "no such table: t");
+    assert_eq!(node.a.written.load(Relaxed), 2);
+    assert!(node.a.read.load(Relaxed) >= 2);
+}
+
+#[tokio::test]
+async fn hrana_over_http() {
+    let (node, at) = start(|c| {
+        c.stream_idle = Duration::from_secs(8);
+        c.writer_idle = Duration::from_millis(2500);
+        c.answer_bytes = 1 << 20;
+    })
+    .await;
+    for path in ["/v2", "/v3", "/v3-protobuf"] {
+        assert_eq!(send(at, "GET", path, "", "", vec![]).await.0, 200, "{path}");
+    }
+    let a = pipeline(at, &J::Null, json!([
+        { "type": "sequence", "sql": "CREATE TABLE t(n INTEGER UNIQUE); INSERT INTO t VALUES (1)" },
+        { "type": "store_sql", "sql_id": 7, "sql": "SELECT n, 0.5, x'0001ff', 'x', NULL FROM t" },
+        { "type": "execute", "stmt": { "sql_id": 7 } },
+        { "type": "describe", "sql": "INSERT INTO t VALUES (?1)" },
+        { "type": "get_autocommit" },
+        execute("INSERT INTO t VALUES (1)"),
+        { "type": "close" },
+        execute("SELECT 1"),
+    ])).await;
+    assert_eq!(a["baton"], J::Null);
+    let r = &a["results"];
+    assert_eq!(r[2]["response"]["result"]["rows"][0], json!([{ "type": "integer", "value": "1" }, { "type": "float", "value": 0.5 }, { "type": "blob", "base64": "AAH/" }, { "type": "text", "value": "x" }, { "type": "null" }]));
+    assert_eq!(r[2]["response"]["result"]["cols"][0], json!({ "name": "n", "decltype": "INTEGER" }));
+    assert_eq!(r[3]["response"]["result"], json!({ "params": [{ "name": "?1" }], "cols": [], "is_explain": false, "is_readonly": false }));
+    assert_eq!(r[4]["response"]["is_autocommit"], true);
+    assert_eq!(r[5]["error"], json!({ "message": "UNIQUE constraint failed: t.n", "code": "SQLITE_CONSTRAINT", "extended_code": "SQLITE_CONSTRAINT_UNIQUE" }));
+    assert_eq!((&r[6]["type"], &r[7]["type"]), (&json!("ok"), &json!("error")));
+
+    // A transaction over several requests; its baton changes each time, is good once, and only for its own token.
+    let a = pipeline(at, &J::Null, json!([execute("BEGIN IMMEDIATE"), execute("INSERT INTO t VALUES (2)")])).await;
+    let (status, _) = post(at, "/v3/pipeline", "other", json!({ "baton": a["baton"], "requests": [] })).await;
+    assert_eq!(status, 400);
+    let b = pipeline(at, &a["baton"], json!([execute("INSERT INTO t VALUES (3)")])).await;
+    assert_ne!(a["baton"], b["baton"]);
+    assert_eq!(post(at, "/v3/pipeline", "full", json!({ "baton": a["baton"], "requests": [] })).await.1["code"], "STREAM_EXPIRED");
+    pipeline(at, &b["baton"], json!([execute("COMMIT"), { "type": "close" }])).await;
+    assert_eq!(query(at, json!({ "sql": "SELECT count(*) FROM t" })).await[0]["rows"], json!([[3]]));
+
+    // One whose client is away loses the write lock soon, and says so.
+    let gone = pipeline(at, &J::Null, json!([execute("BEGIN IMMEDIATE"), execute("INSERT INTO t VALUES (4)")])).await;
+    query(at, json!({ "sql": "INSERT INTO t VALUES (5)" })).await;
+    assert_eq!(post(at, "/v3/pipeline", "full", json!({ "baton": gone["baton"], "requests": [execute("COMMIT")] })).await.0, 400);
+    assert_eq!(query(at, json!({ "sql": "SELECT group_concat(n) FROM t" })).await[0]["rows"], json!([["1,2,3,5"]]));
+
+    // Steps under conditions, as libSQL's clients write a transaction.
+    let batch = |second: &str| json!({ "steps": [
+        { "stmt": { "sql": "BEGIN" } },
+        { "stmt": { "sql": second }, "condition": { "type": "ok", "step": 0 } },
+        { "stmt": { "sql": "COMMIT" }, "condition": { "type": "ok", "step": 1 } },
+        { "stmt": { "sql": "ROLLBACK" }, "condition": { "type": "and", "conds": [{ "type": "not", "cond": { "type": "ok", "step": 2 } }, { "type": "not", "cond": { "type": "is_autocommit" } }] } },
+    ] });
+    let a = pipeline(at, &J::Null, json!([{ "type": "batch", "batch": batch("INSERT INTO t VALUES (1)") }, { "type": "batch", "batch": batch("INSERT INTO t VALUES (6) RETURNING n") }, { "type": "close" }])).await;
+    let (failed, fine) = (&a["results"][0]["response"]["result"], &a["results"][1]["response"]["result"]);
+    assert_eq!((&failed["step_errors"][1]["code"], &failed["step_results"][2], &failed["step_results"][3]["rows"]), (&json!("SQLITE_CONSTRAINT"), &J::Null, &json!([])));
+    assert_eq!((&fine["step_results"][1]["rows"][0][0]["value"], &fine["step_results"][3], &fine["step_errors"]), (&json!("6"), &J::Null, &json!([null, null, null, null])));
+
+    // A cursor's rows come as they're read, in lines, and more of them than one answer holds.
+    let many = json!({ "baton": null, "batch": { "steps": [
+        { "stmt": { "sql": "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 3000) SELECT i, printf('%0800d', i) FROM s" } },
+        { "stmt": { "sql": "SELECT broken" } },
+        { "stmt": { "sql": "SELECT 'last'" }, "condition": { "type": "error", "step": 1 } },
+    ] } });
+    let (status, body) = send(at, "POST", "/v3/cursor", "full", "application/json", many.to_string().into_bytes()).await;
+    let lines: Vec<J> = body.split(|b| *b == b'\n').filter(|l| !l.is_empty()).map(|l| serde_json::from_slice(l).unwrap()).collect();
+    assert_eq!((status, lines.len()), (200, 1 + 1 + 3000 + 1 + 1 + 3));
+    assert!(body.len() > 2 << 20);
+    let kinds: Vec<_> = lines[3002..].iter().map(|l| l["type"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["step_end", "step_error", "step_begin", "row", "step_end"]);
+    pipeline(at, &lines[0]["baton"], json!([{ "type": "close" }])).await;
+    // What isn't stored isn't said to be.
+    node.bucket.faults.lock().refused = 1.0;
+    let (status, e) = post(at, "/v3/pipeline", "full", json!({ "baton": null, "requests": [execute("INSERT INTO t VALUES (99)")] })).await;
+    assert_eq!((status, &e["code"]), (503, &json!("unavailable")), "{e}");
+}
+
+type Socket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn socket(at: SocketAddr, token: &str) -> Socket {
+    let mut r = format!("ws://{at}/").into_client_request().unwrap();
+    r.headers_mut().insert("sec-websocket-protocol", "hrana2, hrana3".parse().unwrap());
+    let (mut ws, r) = tokio_tungstenite::connect_async(r).await.unwrap();
+    assert_eq!(r.headers()["sec-websocket-protocol"], "hrana3");
+    say(&mut ws, json!({ "type": "hello", "jwt": token })).await;
+    ws
+}
+
+async fn say(ws: &mut Socket, m: J) {
+    ws.send(Message::text(m.to_string())).await.unwrap();
+}
+
+async fn hear(ws: &mut Socket) -> J {
+    match tokio::time::timeout(Duration::from_secs(20), ws.next()).await.expect("an answer").unwrap().unwrap() {
+        Message::Text(t) => serde_json::from_str(&t).unwrap(),
+        Message::Close(c) => json!({ "closed": c.map(|c| c.reason.to_string()) }),
+        other => panic!("{other:?}"),
+    }
+}
+
+async fn ask(ws: &mut Socket, id: i32, request: J) -> J {
+    say(ws, json!({ "type": "request", "request_id": id, "request": request })).await;
+    let a = hear(ws).await;
+    assert_eq!(a["request_id"], id, "{a}");
+    a
+}
+
+#[tokio::test]
+async fn hrana_over_a_websocket() {
+    let (node, at) = start(|c| {
+        c.stream_idle = Duration::from_millis(300);
+        c.writer_idle = Duration::from_millis(300);
+    })
+    .await;
+    let mut no = socket(at, "nobody").await;
+    assert_eq!(hear(&mut no).await["type"], "hello_error");
+    assert!(hear(&mut no).await["closed"].is_string());
+
+    let mut ws = socket(at, "full").await;
+    assert_eq!(hear(&mut ws).await, json!({ "type": "hello_ok" }));
+    let on = |stream: i32, mut r: J| {
+        r["stream_id"] = stream.into();
+        r
+    };
+    assert_eq!(ask(&mut ws, 1, json!({ "type": "open_stream", "stream_id": 1 })).await["type"], "response_ok");
+    ask(&mut ws, 2, on(1, execute("CREATE TABLE t(n)"))).await;
+    ask(&mut ws, 3, json!({ "type": "open_stream", "stream_id": 2 })).await;
+    // One stream waits for the other's transaction, and the socket goes on.
+    ask(&mut ws, 4, on(1, execute("BEGIN IMMEDIATE"))).await;
+    say(&mut ws, json!({ "type": "request", "request_id": 5, "request": on(2, execute("INSERT INTO t VALUES (2)")) })).await;
+    ask(&mut ws, 6, on(1, execute("INSERT INTO t VALUES (1)"))).await;
+    say(&mut ws, json!({ "type": "request", "request_id": 7, "request": on(1, execute("COMMIT")) })).await;
+    let mut ids = [hear(&mut ws).await, hear(&mut ws).await].map(|a| {
+        assert_eq!(a["type"], "response_ok", "{a}");
+        a["request_id"].as_i64().unwrap()
+    });
+    ids.sort();
+    assert_eq!(ids, [5, 7]);
+    // A cursor, some entries at a time.
+    ask(&mut ws, 8, on(1, json!({ "type": "open_cursor", "cursor_id": 1, "batch": { "steps": [{ "stmt": { "sql": "SELECT n FROM t ORDER BY n" } }] } }))).await;
+    let a = ask(&mut ws, 9, json!({ "type": "fetch_cursor", "cursor_id": 1, "max_count": 2 })).await;
+    assert_eq!((a["response"]["entries"].as_array().unwrap().len(), &a["response"]["done"]), (2, &json!(false)));
+    let a = ask(&mut ws, 10, json!({ "type": "fetch_cursor", "cursor_id": 1, "max_count": 100 })).await;
+    assert_eq!((a["response"]["entries"].as_array().unwrap().len(), &a["response"]["done"]), (2, &json!(true)));
+    ask(&mut ws, 11, json!({ "type": "close_cursor", "cursor_id": 1 })).await;
+
+    // Its silence lets the database sleep, with no process left; the socket stays, and wakes it.
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    while node.a.awake().await || node.pool.running() > 0 {
+        assert!(std::time::Instant::now() < until, "still awake");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let a = ask(&mut ws, 12, on(1, execute("SELECT count(*) FROM t"))).await;
+    assert_eq!(a["response"]["result"]["rows"][0][0]["value"], "2");
+    // A transaction that its client left is rolled back, and what comes after isn't run outside of it.
+    ask(&mut ws, 13, on(1, execute("BEGIN IMMEDIATE"))).await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    for id in [14, 15] {
+        assert_eq!(ask(&mut ws, id, on(1, execute("INSERT INTO t VALUES (3)"))).await["error"]["code"], "TRANSACTION_CLOSED");
+    }
+    ask(&mut ws, 16, json!({ "type": "close_stream", "stream_id": 1 })).await;
+    ask(&mut ws, 17, json!({ "type": "open_stream", "stream_id": 1 })).await;
+    let a = ask(&mut ws, 18, on(1, execute("SELECT count(*) FROM t"))).await;
+    assert_eq!(a["response"]["result"]["rows"][0][0]["value"], "2");
+    // A token that's revoked stops at the next request, and with it a transaction: it doesn't go on when the token is good again.
+    ask(&mut ws, 21, on(1, execute("BEGIN IMMEDIATE"))).await;
+    *node.revoked.lock() = Some("full".into());
+    assert_eq!(ask(&mut ws, 19, on(1, execute("SELECT 1"))).await["error"]["code"], "unauthorized");
+    *node.revoked.lock() = None;
+    assert_eq!(ask(&mut ws, 22, on(1, execute("INSERT INTO t VALUES (4)"))).await["error"]["code"], "TRANSACTION_CLOSED");
+    // Breaking the protocol ends the socket.
+    say(&mut ws, json!({ "type": "request", "request_id": 20, "request": { "type": "open_stream", "stream_id": 1 } })).await;
+    assert_eq!(hear(&mut ws).await["closed"], "the stream 1 is open already");
+}
+
+#[tokio::test]
+async fn a_database_out_and_in() {
+    let (_, at) = start(|_| {}).await;
+    let schema = "CREATE TABLE p(id INTEGER PRIMARY KEY AUTOINCREMENT, a TEXT, b, c AS (a || '!')); CREATE TABLE \"q \"\"q\"(k PRIMARY KEY, p REFERENCES p(id)) WITHOUT ROWID;
+        CREATE VIRTUAL TABLE f USING fts5(body); CREATE INDEX i ON p(b); CREATE VIEW v AS SELECT a FROM p;
+        CREATE TRIGGER tr AFTER INSERT ON p BEGIN UPDATE p SET b = b WHERE id = new.id; INSERT INTO f VALUES (new.a); END; PRAGMA user_version = 9;";
+    let fill = "INSERT INTO p(a, b) VALUES ('it''s; -- \"x\"', x'00ff'), ('é', 1e300), ('', -9223372036854775807 - 1), (NULL, 0.1), (CAST(x'610062' AS TEXT), 9e999); DELETE FROM p WHERE a = 'é'; INSERT INTO \"q \"\"q\" VALUES ('k', 1);";
+    let seq = |sql: &str| json!([{ "type": "sequence", "sql": sql }, { "type": "close" }]);
+    let a = pipeline(at, &J::Null, seq(&format!("{schema}{fill}"))).await;
+    assert_eq!(a["results"][0]["type"], "ok", "{a}");
+    let look = json!({ "statements": [
+        { "sql": "SELECT * FROM p" }, { "sql": "SELECT * FROM \"q \"\"q\"" }, { "sql": "SELECT rowid, body FROM f" }, { "sql": "SELECT * FROM sqlite_sequence" },
+        { "sql": "SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY name" }, { "sql": "PRAGMA user_version" }, { "sql": "PRAGMA integrity_check" },
+    ] });
+    let rows = |r: J| r.as_array().unwrap().iter().map(|r| r["rows"].clone()).collect::<Vec<_>>();
+    let before = rows(query(at, look.clone()).await);
+    assert_eq!(before[6], json!([["ok"]]));
+
+    let (status, file) = send(at, "GET", "/dump", "reader", "", vec![]).await;
+    assert!(status == 200 && file.starts_with(b"SQLite format 3\0"));
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("d.db"), &file).unwrap();
+    let real = rusqlite::Connection::open(dir.path().join("d.db")).unwrap();
+    assert_eq!(real.query_row("SELECT count(*) FROM p", [], |r| r.get::<_, i64>(0)).unwrap(), 4);
+    let (_, sql) = send(at, "GET", "/dump?format=sql", "full", "", vec![]).await;
+    // Plain SQLite reads the SQL too.
+    rusqlite::Connection::open_in_memory().unwrap().execute_batch(std::str::from_utf8(&sql).unwrap()).unwrap();
+
+    for (kind, body) in [("application/vnd.sqlite3", &file), ("application/sql", &sql)] {
+        let (_, at) = start(|_| {}).await;
+        let (status, answer) = send(at, "POST", "/import", "full", kind, body.clone()).await;
+        assert_eq!(status, 200, "{kind}: {}", String::from_utf8_lossy(&answer));
+        assert_eq!(rows(query(at, look.clone()).await), before, "{kind}");
+        // A file only goes into a database without tables.
+        if kind.ends_with('3') {
+            assert_eq!(send(at, "POST", "/import", "full", kind, body.clone()).await.0, 409);
+        }
+    }
+
+    // All of it or nothing, and never a file that's broken.
+    let (_, at) = start(|_| {}).await;
+    let mut broken = file.clone();
+    broken[4096 + 5..4096 + 60].fill(0xee);
+    for (kind, body, says) in [
+        ("application/sql", b"CREATE TABLE t(n); INSERT INTO t VALUES (1); INSERT INTO nowhere VALUES (1);".to_vec(), "no such table: nowhere"),
+        ("application/sql", b"CREATE TABLE t(n); ROLLBACK;".to_vec(), "ROLLBACK"),
+        ("application/vnd.sqlite3", b"nonsense".to_vec(), "isn't a SQLite file"),
+        ("application/vnd.sqlite3", broken, "damaged"),
+        ("image/png", vec![], "Content-Type"),
+    ] {
+        let (status, e) = send(at, "POST", "/import", "full", kind, body).await;
+        assert!(status == 400 && String::from_utf8_lossy(&e).contains(says), "{says}: {status} {}", String::from_utf8_lossy(&e));
+        assert_eq!(query(at, json!({ "sql": "SELECT count(*) FROM sqlite_schema" })).await[0]["rows"], json!([[0]]), "{says}");
+    }
+    assert_eq!(send(at, "POST", "/import", "reader", "application/sql", b"CREATE TABLE t(n);".to_vec()).await.0, 403);
+}
+
+#[tokio::test]
+async fn what_is_too_much_is_refused() {
+    let (_, at) = start(|c| {
+        c.body_bytes = 1 << 20;
+        c.answer_bytes = 1 << 20;
+        c.statement_time = Duration::from_millis(500);
+        c.database_requests = 3;
+    })
+    .await;
+    assert_eq!(post(at, "/query", "full", json!({ "sql": "SELECT ?", "params": ["x".repeat(2 << 20)] })).await.0, 413);
+    let big = "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 100000) SELECT printf('%0100d', i) FROM s";
+    let r = query(at, json!({ "sql": big })).await;
+    assert_eq!(r[0]["truncated"], true);
+    let a = pipeline(at, &J::Null, json!([execute(big), { "type": "close" }])).await;
+    assert_eq!(a["results"][0]["error"]["code"], "SQLITE_TOOBIG");
+    let forever = json!({ "sql": "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s) SELECT count(*) FROM s" });
+    let all = futures::future::join_all((0..6).map(|_| post(at, "/query", "full", forever.clone()))).await;
+    assert_eq!(post(at, "/query", "other", json!({ "sql": "SELECT 1" })).await.0, 200);
+    let codes: Vec<_> = all.iter().map(|(_, e)| e["code"].as_str().unwrap()).collect();
+    assert_eq!((codes.iter().filter(|c| **c == "sql").count(), codes.iter().filter(|c| **c == "busy").count()), (3, 3), "{codes:?}");
+}

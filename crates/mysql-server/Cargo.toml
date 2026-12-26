@@ -10,4 +10,19 @@ publish.workspace = true
 mysql-engine = { path = "../mysql-engine" }
 mysql-proto = { path = "../mysql-proto" }
 anyhow.workspace = true
+bytes.workspace = true
+futures.workspace = true
+parking_lot.workspace = true
+roll-crypto = { workspace = true, features = ["oaep"] }
+# The TLS provider (ring here; the FIPS one in a FIPS build).
+roll-tls.workspace = true
+tempfile.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+libc.workspace = true
+mysql_async.workspace = true
+rcgen.workspace = true

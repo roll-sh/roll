@@ -1,0 +1,144 @@
+/* roll sqlite's and roll mysql's pages: what they have besides Redis's layout and the shared SQL parts. */
+.sv-both {
+  display: grid;
+  flex: none;
+  grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr);
+  gap: clamp(34px, 4.7cqw, 82px);
+  margin-top: clamp(18px, 3.6cqh, 60px);
+  padding-top: clamp(18px, 3.4cqh, 54px);
+  border-top: 1px solid var(--line-2);
+}
+:is(.sv-connecting, .sv-cost) h2 {
+  margin-bottom: 10px;
+  font-size: 15px;
+  font-weight: 555;
+  letter-spacing: -0.025em;
+}
+
+/* What it cost */
+.sv-cost > strong {
+  display: block;
+  font-size: 27px;
+  font-weight: 540;
+  letter-spacing: -0.03em;
+}
+.sv-cost dl {
+  margin: 14px 0;
+}
+.sv-cost dl > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto 112px;
+  gap: 2px 14px;
+  padding: 9px 0;
+  border-top: 1px solid var(--line);
+}
+.sv-cost dd {
+  text-align: right;
+  white-space: nowrap;
+}
+.sv-cost dd:nth-of-type(1),
+.sv-cost dl small {
+  color: var(--muted);
+}
+.sv-cost dl small {
+  grid-column: 1 / -1;
+  min-height: 17px;
+  font-size: 12px;
+}
+.sv-cost > p {
+  color: var(--muted);
+  font-size: 12.5px;
+  text-wrap: pretty;
+}
+
+/* What stands under the code says something. Only what went wrong is red. */
+.rd-code.sv-code p {
+  color: var(--muted);
+}
+.rd-code.sv-code p[role="alert"] {
+  color: var(--danger);
+}
+
+/* What an agent is told */
+.sv-says > div {
+  display: grid;
+  grid-template-columns: 124px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 8px 8px 14px;
+  border-top: 1px solid var(--line);
+}
+.sv-says dt {
+  color: var(--muted);
+}
+.sv-says dd {
+  font: 12.5px/18px var(--font-geist-mono);
+  color: var(--soft);
+  overflow-wrap: anywhere;
+}
+
+/* Making what signs in */
+.sv-make {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.sv-make label {
+  display: flex;
+  flex: 1 1 170px;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  padding-left: 6px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.sv-make input {
+  flex: 1;
+  width: 60px;
+  min-width: 0;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--line-2);
+  border-radius: 7px;
+  background: var(--canvas);
+  color: var(--fg);
+  outline: none;
+}
+.sv-make input:focus {
+  border-color: var(--accent);
+}
+.sv-make > p[role="alert"] {
+  flex: 1 0 100%;
+  color: var(--danger);
+}
+.sv-once {
+  margin-bottom: 14px;
+}
+.sv-file {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+@container rb (max-width: 819px) {
+  .sv-both {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@media (pointer: coarse), (max-width: 520px) {
+  .sv-says > div {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .sv-says dt {
+    grid-column: 1 / -1;
+  }
+}
+@media (pointer: coarse) {
+  .sv-make input {
+    height: 40px;
+    font-size: 16px;
+  }
+}

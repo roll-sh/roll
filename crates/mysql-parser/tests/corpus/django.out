@@ -1,0 +1,32 @@
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+1146 42S02 "Table 'ask_django.auth_user' doesn't exist"
+1146 42S02 "Table 'ask_django.auth_user' doesn't exist"
+1146 42S02 "Table 'ask_django.t' doesn't exist"
+1146 42S02 "Table 'ask_django.t' doesn't exist"
+1146 42S02 "Table 'ask_django.t' doesn't exist"
+1146 42S02 "Table 'ask_django.t' doesn't exist"
+1146 42S02 "Table 'ask_django.django_migrations' doesn't exist"
+1146 42S02 "Table 'ask_django.t' doesn't exist"
+1146 42S02 "Table 'ask_django.django_session' doesn't exist"
+1146 42S02 "Table 'ask_django.t' doesn't exist"
+1146 42S02 "Table 'ask_django.t' doesn't exist"
+1146 42S02 "Table 'ask_django.t' doesn't exist"
+ok 0
+ok 0
+ok 0
+1146 42S02 "Table 'ask_django.t' doesn't exist"
+1146 42S02 "Table 'ask_django.t' doesn't exist"
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1146 42S02 "Table 'ask_django.t' doesn't exist"
+ok 0

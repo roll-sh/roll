@@ -1,1 +1,27 @@
-//! roll mysql's engine: catalog, binder, planner, executor, DDL, information_schema (docs/databases/README.md).
+//! roll mysql's engine: catalog, binder, planner, executor, DDL, information_schema
+//! (docs/databases/README.md).
+//!
+//! ```text
+//!   Session::execute(text, sink)
+//!     mysql-parser ─▶ bind (names, types, privileges) ─▶ plan (indexes, joins) ─▶ exec ─▶ Sink
+//!                          │ catalog                        │ statistics            │ kv-store
+//! ```
+//!
+//! An [`Engine`] is one open database server of a tenant's: all of its schemas. A [`Session`] is one
+//! connection. Behaviour comes from the reference manual and from asking a real 8.4.13 server.
+
+mod api;
+mod catalog;
+mod engine;
+mod error;
+mod names;
+mod session;
+
+pub use api::{
+    Access, Asleep, Awake, Change, ClientOptions, Column, ColumnFlags, Done, Killer, Login, Param, Prepared, Sink, Status,
+};
+pub use engine::{Engine, Options};
+pub use session::Session;
+
+/// What `SELECT VERSION()` and the handshake say.
+pub const VERSION: &str = "8.4.13";

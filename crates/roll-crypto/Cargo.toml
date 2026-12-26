@@ -13,6 +13,8 @@ publish.workspace = true
 fips = ["dep:aws-lc-rs", "aws-lc-rs/fips", "jsonwebtoken?/aws_lc_rs"]
 # `roll_crypto::jwt` (jsonwebtoken), for the crates that sign or check JWTs.
 jwt = ["dep:jsonwebtoken"]
+# `legacy::OaepSha1Key`, which roll mysql needs for clients without TLS: on aws-lc in every build.
+oaep = ["dep:aws-lc-rs", "aws-lc-rs/aws-lc-sys"]
 
 [dependencies]
 aes-gcm.workspace = true

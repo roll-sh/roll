@@ -70,7 +70,7 @@ export function Args({ args, names }: { args: unknown; names: Names }) {
       </div>
     );
   }
-  const code = typeof o.sql === "string" ? o.sql : typeof o.query === "string" ? o.query : Array.isArray(o.command) ? (o.command as unknown[]).join(" ") : null;
+  const code = typeof o.sql === "string" ? o.sql : typeof o.query === "string" ? o.query : Array.isArray(o.statements) ? (o.statements as { sql?: unknown }[]).map((s) => String(s?.sql ?? "")).join(";\n") : Array.isArray(o.command) ? (o.command as unknown[]).join(" ") : null;
   if (code !== null) return <pre className={`${BOX} whitespace-pre-wrap text-fg`}>{code}</pre>;
   const fields = fieldsOf(args, (v) => names.project(v) ?? v);
   if (fields.length === 0) return null;

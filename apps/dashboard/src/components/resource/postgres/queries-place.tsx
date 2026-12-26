@@ -13,13 +13,16 @@ import { none, useNumbers } from "../numbers";
 import { AskAdmins } from "../people";
 import { Button, Failed, Heard, Lost, Say } from "../states";
 import { why } from "../why";
-import { Asleep, Bar } from "./asleep";
+import { Bar } from "../sql/bar";
+import { Refused } from "../sql/dialect";
+import { tokens } from "../sql/words";
+import { Asleep } from "./asleep";
 import { BranchMenu } from "./branch-menu";
 import { branchPath, useDb } from "./data";
+import { postgres } from "./dialect";
 import { busy, laid, long, ms, runOf, sessionsOf, slowOf, stopSql, type Busy, type Session, type Slow, type Text } from "./queries";
 import { useAsked, useCompute } from "./read";
-import { Refused, run } from "./run";
-import { tokens } from "./sql-words";
+import { run } from "./run";
 import { COUNTS, runSaid, slowSaid, uncounted, useMissing, useTexts, type Texts } from "./texts";
 import "./queries.css";
 
@@ -238,7 +241,7 @@ function step(e: KeyboardEvent<HTMLElement>) {
 function Statement({ sql }: { sql: string }) {
   return (
     <code className="pg-sql">
-      {tokens(sql).map((t) => (
+      {tokens(postgres, sql).map((t) => (
         <span key={t.from} data-kind={t.text === "…" ? "value" : t.kind}>
           {t.text}
         </span>

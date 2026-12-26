@@ -215,6 +215,10 @@ pub struct Manifest {
     pub state: State,
     /// No frame in `state` is newer.
     pub state_ms: i64,
+    /// `state` becomes history whatever lies between it and the one before
+    /// ([`crate::Tenant::advance_kept`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep: bool,
     /// Every frame after the oldest base (or the state), in order; those in segments come last.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pieces: Vec<Piece>,
@@ -261,6 +265,7 @@ impl Manifest {
             runs: Vec::new(),
             state,
             state_ms,
+            keep: false,
             pieces: Vec::new(),
             bases: Vec::new(),
             dropped: Vec::new(),
@@ -297,12 +302,13 @@ impl Manifest {
         let state_ms = self.pieces.iter().find(|p| p.first <= state.covered && state.covered <= p.last && state.covered > self.state.covered).map_or(self.state_ms, |p| p.ms);
         let old = std::mem::replace(&mut self.state, state);
         let old_ms = std::mem::replace(&mut self.state_ms, state_ms);
+        let keep = std::mem::take(&mut self.keep);
         let between = |pieces: &[Piece], a: Lsn, b: Lsn| pieces.iter().filter(|p| p.last > a && p.first <= b).map(|p| p.bytes).sum::<u64>();
         let far = match self.bases.last() {
             Some(b) => between(&self.pieces, b.covered, old.covered) >= BASE_GAP.max(between(&self.pieces, 0, old.covered) / 64),
             None => true,
         };
-        if self.retention_ms > 0 && old.covered < self.state.covered && far {
+        if self.retention_ms > 0 && old.covered < self.state.covered && (far || keep) {
             let covered = old.covered;
             let state = match pack_json(&old)? {
                 z if z.len() > INLINE_STATE => {
