@@ -444,9 +444,10 @@ fn refused(e: Error) -> Refused {
         Error::Busy(why) => Refused::new(StatusCode::SERVICE_UNAVAILABLE, "busy", why),
         // It was deleted just now: a client isn't told that from a token that opens nothing.
         Error::NotFound(_) | Error::Conflict { .. } => Refused::unauthorized(),
+        Error::Uncertain(why) => Refused::new(StatusCode::INTERNAL_SERVER_ERROR, "uncertain", why),
         e => {
             tracing::error!(error = %e, "a database's request failed");
-            Refused::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", "something went wrong inside roll; try again")
+            Refused::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", "something went wrong inside roll")
         }
     }
 }

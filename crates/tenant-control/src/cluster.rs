@@ -20,6 +20,11 @@ pub fn lease_key(product: Product, id: &str) -> String {
     format!("{}:db:{id}", product.name)
 }
 
+/// Goes with a request whose body may take its time, however short it says it is (an import's): it's read by whoever runs it,
+/// and never kept to be sent again.
+#[derive(Clone, Copy)]
+pub struct Once;
+
 /// Run `req` on the owner of database `id`: here with `local`, or on the node that has its lease.
 /// While the database moves, and while two nodes don't agree yet on whose it is (one just came or
 /// went), nothing of the request ran, and it's tried again for as long as a dead node's lease lasts.
@@ -35,7 +40,7 @@ where
         return send(&cluster, &key, req, local).await;
     }
     let deadline = Instant::now() + cluster.config().lease_ttl + cluster.config().lease_margin;
-    let resp = if req.body().size_hint().exact().is_some_and(|n| n <= KEPT as u64) {
+    let resp = if req.extensions().get::<Once>().is_none() && req.body().size_hint().exact().is_some_and(|n| n <= KEPT as u64) {
         let (parts, body) = req.into_parts();
         let body = match crate::api::in_time(axum::body::to_bytes(body, KEPT)).await {
             Ok(Ok(b)) => b,
