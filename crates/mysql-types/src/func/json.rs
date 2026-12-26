@@ -16,11 +16,11 @@ use std::sync::Arc;
 pub(super) static DEFS: &[Def] = &[
     def("json_array", 0, usize::MAX, made_json, |c, a, e| Ok(json(Json::Array((0..a.len()).map(|i| scalar(c, a, i, e)).collect::<Result<_>>()?)))).nulls(),
     def("json_object", 0, usize::MAX, object_type, object).nulls(),
-    def("json_quote", 1, 1, |c, _| text_type(c), quote),
-    def("json_unquote", 1, 1, |c, _| text_type(c), unquote),
+    def("json_quote", 1, 1, |c, _| { let n = cast::text_width(c.arg(0)).saturating_mul(6).saturating_add(2); text_type(c, n) }, quote),
+    def("json_unquote", 1, 1, |c, _| { let n = cast::text_width(c.arg(0)); text_type(c, n) }, unquote),
     def("json_extract", 2, usize::MAX, json_type, extract),
     def("->", 2, 2, json_type, extract),
-    def("->>", 2, 2, |c, _| text_type(c), |c, a, e| Ok(match extract(c, a, e)? { Value::Json(j) => made(c, &j.unquoted()), v => v })),
+    def("->>", 2, 2, |c, _| text_type(c, u32::MAX), |c, a, e| Ok(match extract(c, a, e)? { Value::Json(j) => made(c, &j.unquoted()), v => v })),
     def("json_contains", 2, 3, yes_or_no, contains),
     def("json_contains_path", 3, usize::MAX, yes_or_no, contains_path),
     def("json_keys", 1, 2, json_type, keys),
@@ -30,7 +30,7 @@ pub(super) static DEFS: &[Def] = &[
         _ => 1,
     })),
     def("json_depth", 1, 1, small_int::<10>, |c, a, e| Ok(Value::Int(doc(c, a, 0, e)?.depth() as i64))),
-    def("json_type", 1, 1, |c, _| { c.ty = Type::varchar(51, Collation::DEFAULT); Ok(()) }, |c, a, e| Ok(made(c, doc(c, a, 0, e)?.type_name()))),
+    def("json_type", 1, 1, |c, _| { text_type(c, 17) }, |c, a, e| Ok(made(c, doc(c, a, 0, e)?.type_name()))),
     def("json_valid", 1, 1, yes_or_no, |c, a, e| Ok(Value::bool(match &a[0] {
         Value::Json(_) => true,
         Value::Bytes(_) if c.arg(0).is_binary() => false,
@@ -47,7 +47,7 @@ pub(super) static DEFS: &[Def] = &[
     def("json_merge_preserve", 2, usize::MAX, json_type, |c, a, e| merged(c, a, e, preserve)),
     def("json_merge", 2, usize::MAX, json_type, |c, a, e| { e.warn(1287, "'JSON_MERGE' is deprecated and will be removed in a future release. Please use JSON_MERGE_PRESERVE/JSON_MERGE_PATCH instead"); merged(c, a, e, preserve) }),
     def("json_merge_patch", 2, usize::MAX, json_type, merge_patch).nulls(),
-    def("json_pretty", 1, 1, |c, _| text_type(c), |c, a, e| { let mut s = String::new(); pretty(&*doc(c, a, 0, e)?, 0, &mut s); Ok(made(c, &s)) }),
+    def("json_pretty", 1, 1, |c, _| text_type(c, 1 << 24), |c, a, e| { let mut s = String::new(); pretty(&*doc(c, a, 0, e)?, 0, &mut s); Ok(made(c, &s)) }),
     def("json_overlaps", 2, 2, yes_or_no, |c, a, e| Ok(Value::bool(overlaps(&*doc(c, a, 0, e)?, &*doc(c, a, 1, e)?)))),
     def("member of", 2, 2, yes_or_no, member_of),
     def("json_storage_free", 1, 1, small_int::<10>, |c, a, e| { doc(c, a, 0, e)?; Ok(Value::Int(0)) }),
@@ -85,8 +85,8 @@ fn paths(c: &mut Call, which: impl Iterator<Item = usize>) -> Result<()> {
     Ok(())
 }
 
-fn text_type(c: &mut Call) -> Result<()> {
-    c.ty = Type::string(Kind::LongText, u32::MAX, Collation::UTF8MB4_BIN);
+fn text_type(c: &mut Call, chars: u32) -> Result<()> {
+    super::string::string(c, chars, Collation::UTF8MB4_BIN)?;
     if c.def.name == "->>" {
         paths(c, 1..2)?;
     }
@@ -110,19 +110,14 @@ fn doc(c: &Call, a: &[Value], i: usize, env: &mut Env) -> Result<Arc<Json>> {
             }
             e
         }),
+        Value::Bytes(_) if t.is_binary() => Err(Error::new(3144, "Cannot create a JSON value from a string with CHARACTER SET 'binary'.")),
         _ => Err(Error::new(3146, format!("Invalid data type for JSON data in argument {} to function {}; a JSON string or JSON type is required.", i + 1, c.def.name))),
     }
 }
 
-/// An SQL value put into a document. A BOOLEAN expression is a JSON one.
+/// An SQL value put into a document.
 fn scalar(c: &Call, a: &[Value], i: usize, env: &mut Env) -> Result<Json> {
-    let t = c.arg(i);
-    if t.kind == Kind::BigInt && t.length == 1 {
-        if let Value::Int(n) = a[i] {
-            return Ok(Json::Bool(n != 0));
-        }
-    }
-    cast::to_json_scalar(&a[i], t, env).map(Arc::unwrap_or_clone)
+    cast::to_json_scalar(&a[i], c.arg(i), env).map(Arc::unwrap_or_clone)
 }
 
 fn path(c: &Call, a: &[Value], i: usize, first: usize, env: &mut Env) -> Result<Path> {
@@ -160,8 +155,11 @@ fn object(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
 }
 
 fn quote(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
+    if c.arg(0).is_binary() {
+        return Err(Error::new(3144, "Cannot create a JSON value from a string with CHARACTER SET 'binary'."));
+    }
     if !c.arg(0).is_string() {
-        return Err(Error::new(1064, "Incorrect type for argument 1 in function json_quote."));
+        return Err(Error::new(3064, "Incorrect type for argument 1 in function json_quote."));
     }
     let mut s = String::new();
     crate::json::quote(&utf8(c, a, 0, env), &mut s);
@@ -283,11 +281,10 @@ fn search(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
     }
     let mut hits = Vec::new();
     walk(&d, &mut String::from("$"), &mut |j, at| {
-        if let Json::String(s) = j {
-            if (all || hits.is_empty()) && like.matches(s.as_bytes()) {
+        if let Json::String(s) = j
+            && (all || hits.is_empty()) && like.matches(s.as_bytes()) {
                 hits.push((std::ptr::from_ref(j), at.to_string()));
             }
-        }
     });
     if !under.is_empty() {
         // Only what a path finds, or is inside of what it finds.
@@ -299,11 +296,10 @@ fn search(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
         }
         hits.clear();
         walk(&d, &mut String::from("$"), &mut |j, at| {
-            if let Json::String(s) = j {
-                if (all || hits.is_empty()) && inside.contains(&std::ptr::from_ref(j)) && like.matches(s.as_bytes()) {
+            if let Json::String(s) = j
+                && (all || hits.is_empty()) && inside.contains(&std::ptr::from_ref(j)) && like.matches(s.as_bytes()) {
                     hits.push((std::ptr::from_ref(j), at.to_string()));
                 }
-            }
         });
     }
     let mut found: Vec<Json> = hits.into_iter().map(|h| Json::string(h.1)).collect();
@@ -335,7 +331,7 @@ fn walk(j: &Json, at: &mut String, f: &mut impl FnMut(&Json, &str)) {
 }
 
 fn pairs_type(c: &mut Call, env: &Env) -> Result<()> {
-    if c.args.len() % 2 == 0 {
+    if c.args.len().is_multiple_of(2) {
         return Err(Error::new(1582, format!("Incorrect parameter count in the call to native function '{}'", c.def.name)));
     }
     json_type(c, env)

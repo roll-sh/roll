@@ -14,10 +14,11 @@ mod string;
 
 pub use date::Unit;
 pub use json::json_value;
+pub(crate) use op::numeric;
 pub use string::mix_all;
 
 use crate::collation::Collation;
-use crate::compare::{Coercibility, mix};
+use crate::compare::{self, Coercibility, mix};
 use crate::env::Env;
 use crate::error::{Error, Result};
 use crate::types::{Kind, Type};
@@ -35,10 +36,17 @@ pub struct Arg {
     pub nullable: bool,
     /// Its value, when it is a constant: `ROUND(x, 2)`'s result has two decimals.
     pub value: Option<Value>,
+    /// It is a table's column: a constant compared with it is read as its type.
+    pub column: bool,
 }
 
 impl Arg {
-    /// A column or a computed value.
+    /// A table's column.
+    pub fn column(ty: Type, nullable: bool) -> Arg {
+        Arg { nullable, column: true, ..Arg::of(ty) }
+    }
+
+    /// A computed value; a [`Call`]'s own is [`Call::as_arg`].
     pub fn of(ty: Type) -> Arg {
         let coercibility = if ty.kind == Kind::Null {
             Coercibility::Ignorable
@@ -47,18 +55,19 @@ impl Arg {
         } else {
             Coercibility::Implicit
         };
-        Arg { ty, coercibility, nullable: true, value: None }
+        Arg { ty, coercibility, nullable: true, value: None, column: false }
     }
 
     /// A literal.
     pub fn constant(value: Value, ty: Type) -> Arg {
         let coercibility = if ty.is_string() { Coercibility::Literal } else { Arg::of(ty.clone()).coercibility };
-        Arg { nullable: value.is_null(), ty, coercibility, value: Some(value) }
+        Arg { nullable: value.is_null(), ty, coercibility, value: Some(value), column: false }
     }
 
     /// The collation it has as a string.
     fn collation(&self, env: &Env) -> (Collation, Coercibility) {
-        (crate::cast::text_collation(&self.ty, env), self.coercibility)
+        let c = if self.ty.kind == Kind::Null { Collation::BINARY } else { crate::cast::text_collation(&self.ty, env) };
+        (c, self.coercibility)
     }
 }
 
@@ -156,12 +165,26 @@ pub fn resolve(name: &str, args: Vec<Arg>, env: &Env) -> Result<Call> {
     Ok(call)
 }
 
-/// `CAST(x AS ty)`.
+/// `CAST(x AS ty)`. A CHAR or BINARY without a length has `u32::MAX`.
 pub fn cast_to(arg: Arg, ty: Type, env: &Env) -> Result<Call> {
-    let nullable = arg.nullable || ty.is_temporal() || ty.kind == Kind::Json;
+    let nullable = arg.nullable || !(ty.is_integer() && ty.kind != Kind::Year || ty.kind == Kind::Decimal);
     let mut call = resolve("cast", vec![arg], env)?;
-    call.coercibility = if ty.is_string() { Coercibility::Implicit } else { Coercibility::Numeric };
-    call.ty = ty;
+    call.coercibility = if ty.is_string() || ty.kind == Kind::Json { Coercibility::Implicit } else { Coercibility::Numeric };
+    call.data = Some(Arc::new(ty.clone()));
+    call.ty = match ty.kind {
+        // CHAR(n) and BINARY(n) are as long as they turn out; without a length as long as the argument.
+        Kind::Char | Kind::VarChar => {
+            let have = crate::cast::text_width(call.arg(0));
+            let n = if ty.length == u32::MAX { have } else { ty.length };
+            string::string(&mut call, n, ty.collation)?;
+            call.ty.clone()
+        }
+        Kind::Json => Type { collation: Collation::UTF8MB4_BIN, ..ty },
+        Kind::Year => Type { zerofill: false, ..ty },
+        Kind::Double => Type { length: 23, ..ty },
+        Kind::Float => Type { length: 23, ..ty },
+        _ => ty,
+    };
     call.nullable = nullable;
     Ok(call)
 }
@@ -212,28 +235,58 @@ impl Call {
         Ok(())
     }
 
+    /// What a function that takes this one's result knows of it. `value` is the result, where the
+    /// arguments are constants and the engine has computed it.
+    pub fn as_arg(&self, value: Option<Value>) -> Arg {
+        Arg { ty: self.ty.clone(), coercibility: self.coercibility, nullable: self.nullable, value, column: false }
+    }
+
     pub(crate) fn arg(&self, i: usize) -> &Type {
         &self.args[i].ty
     }
 
     /// The collation all string arguments of `which` agree on; the result has it too.
     pub(crate) fn mix_args(&mut self, which: &[usize], env: &Env) -> Result<()> {
+        let parts: Vec<(usize, (Collation, Coercibility))> = which.iter().filter_map(|&i| Some((i, self.args.get(i)?.collation(env)))).collect();
+        let name = self.def.name;
+        let clash = || compare::illegal_mix(&parts.iter().map(|p| p.1).collect::<Vec<_>>(), name);
         let mut m: Option<(Collation, Coercibility)> = None;
-        for &i in which {
-            let Some(a) = self.args.get(i) else { continue };
-            let c = a.collation(env);
+        for &(_, c) in &parts {
             m = Some(match m {
                 None => c,
-                Some(have) if a.coercibility >= Coercibility::Numeric && a.ty.kind != Kind::Bit => have,
+                // Numbers and dates follow the strings.
+                Some(have) if c.1 >= Coercibility::Numeric && (have.1 < Coercibility::Numeric || c.1 >= have.1) => have,
                 Some(have) if have.1 >= Coercibility::Numeric => c,
-                Some(have) => mix(have, c, self.def.name).map_err(|e| if which.len() > 2 { several(self, env) } else { e })?,
+                Some(have) => mix(have, c, name).map_err(|_| clash())?,
             });
         }
-        if let Some((c, s)) = m {
-            self.collation = c;
-            self.coercibility = s.min(Coercibility::Literal);
+        let Some((c, s)) = m else { return Ok(()) };
+        // A constant whose characters the chosen set hasn't got doesn't mix.
+        let to = c.charset();
+        for &(i, (from, _)) in &parts {
+            let text = from.charset() != to && from != Collation::BINARY && to != crate::charset::Charset::Binary;
+            if let (true, Some(Value::Bytes(b))) = (text, &self.args[i].value)
+                && from.charset().convert(b, to).1 {
+                    return Err(clash());
+                }
         }
+        self.collation = c;
+        self.coercibility = if s < Coercibility::Numeric || c == Collation::BINARY && s == Coercibility::Ignorable { s } else { Coercibility::Literal };
         Ok(())
+    }
+
+    /// The collation of argument `i` alone: LOCATE looks in its text's, whatever the needle's.
+    pub(crate) fn take_collation(&mut self, i: usize, env: &Env) {
+        (self.collation, self.coercibility) = self.args[i].collation(env);
+        if self.coercibility == Coercibility::Numeric {
+            self.coercibility = Coercibility::Literal;
+        }
+    }
+
+    /// Argument `i` as messages about a wrong one show it: a constant in quotes.
+    pub(crate) fn shown_arg(&self, i: usize, a: &[Value], env: &Env) -> String {
+        let s = crate::cast::shown(&crate::cast::to_text(&a[i], self.arg(i), env), self.arg(i));
+        if self.args[i].value.is_some() && self.arg(i).is_string() { format!("'{s}'") } else { s }
     }
 
     pub(crate) fn data<T: 'static>(&self) -> Option<&T> {
@@ -244,9 +297,4 @@ impl Call {
     pub(crate) fn out_of_range(&self, what: &str) -> Error {
         Error::new(1690, format!("{what} value is out of range in '{}'", self.text))
     }
-}
-
-fn several(call: &Call, env: &Env) -> Error {
-    let _ = env;
-    Error::new(1271, format!("Illegal mix of collations for operation '{}'", call.def.name))
 }

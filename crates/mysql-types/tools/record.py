@@ -3,11 +3,15 @@
 
     record.py HOST PORT FILE…      (user root, no password; the files are rewritten in place)
 
+A case may also be `[loose] <column type> <- <expression>`: what a column of that type keeps of it, in
+strict mode or without one; or `<aggregate of c> <type> <- <a> | <b> | …`: over those values cast to
+the type.
+
 A file has a case a line: the expression, then (after the first tab) the server's answer, which this
 replaces. An answer is `= type flags collation length decimals <tab> value <tab> warnings`, or
 `! code sqlstate message`. Values and messages are escaped as Python's unicode_escape does bytes.
 """
-import socket, struct, sys
+import os, re, socket, struct, sys
 
 class Client:
     def __init__(self, host, port):
@@ -79,13 +83,43 @@ def esc(b):
 
 SETUP = [b"set names utf8mb4", b"set character_set_results=NULL", b"set time_zone='+02:00'", b"set timestamp=1709210096.123456"]
 
+tables = {}
+
+def stored(c, expr):
+    """Puts the value in a table of one column and reads it back."""
+    column, value = expr.split(" <- ")
+    loose = column.startswith("loose ")
+    column = column.removeprefix("loose ")
+    if column not in tables:
+        tables[column] = f"s{len(tables)}_{os.getpid()}"
+        assert len(c.query(f"create table t.{tables[column]}(c {column})".encode())) == 2, column
+    t = tables[column]
+    c.query(f"delete from t.{t}".encode())
+    c.query(b"set sql_mode=" + (b"''" if loose else b"default"))
+    r = c.query(f"insert into t.{t} values({value})".encode())
+    warnings = c.query(b"show warnings")[1]
+    c.query(b"set sql_mode=default")
+    if len(r) == 3:
+        return (r[0], r[1], r[2].replace(t.encode(), b"t")), warnings
+    return c.query(f"select c from t.{t}".encode()), warnings
+
+AGGREGATE = re.compile(r"^([a-z_]+\(c(?:,c)?\)) (.*) <- (.*)$")
+
 def answer(c, expr):
-    r = c.query(b"select " + expr.encode())
+    warnings = None
+    if m := AGGREGATE.match(expr):
+        rows = " union all ".join(f"select cast({v} as {m[2]}) c" for v in m[3].split(" | "))
+        r = c.query(f"select {m[1]} from ({rows}) t".encode())
+    elif " <- " in expr:
+        r, warnings = stored(c, expr)
+    else:
+        r = c.query(b"select " + expr.encode())
     if len(r) == 3:
         return f"! {r[0]} {r[1]} {esc(r[2])}"
     cols, rows = r
     v = rows[0][0]
-    warnings = c.query(b"show warnings")[1]
+    if warnings is None:
+        warnings = c.query(b"show warnings")[1]
     w = "; ".join(f"{a.decode()} {b.decode()} {esc(m)}" for a, b, m in warnings)
     return "= %d %d %d %d %d\t%s\t%s" % (*cols[0], "NULL" if v is None else "'" + esc(v) + "'", w)
 

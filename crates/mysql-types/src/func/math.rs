@@ -1,13 +1,13 @@
 //! Numeric functions.
 
-use super::op::{by_zero, real};
+use super::op::real;
 use super::string::{ascii, int};
 use super::{Call, Def, Volatility, def};
 use crate::cast;
-use crate::decimal::{Decimal, MAX_PRECISION, MAX_SCALE};
+use crate::decimal::{Decimal, MAX_PRECISION};
 use crate::env::Env;
 use crate::error::Result;
-use crate::types::{Kind, NOT_FIXED, Type};
+use crate::types::{Kind, Type};
 use crate::value::Value;
 
 pub(super) static DEFS: &[Def] = &[
@@ -17,7 +17,7 @@ pub(super) static DEFS: &[Def] = &[
     def("floor", 1, 1, whole_type, |c, a, e| whole(c, a, e, f64::floor, Decimal::floor)),
     def("round", 1, 2, round_type, |c, a, e| round(c, a, e, true)),
     def("truncate", 2, 2, round_type, |c, a, e| round(c, a, e, false)),
-    def("sign", 1, 1, |c, _| { c.ty = Type { length: 2, ..Type::new(Kind::BigInt) }; Ok(()) }, sign),
+    def("sign", 1, 1, |c, _| { c.ty = Type { length: 21, ..Type::new(Kind::BigInt) }; Ok(()) }, sign),
     def("sqrt", 1, 1, double, |c, a, e| { let x = num(c, a, 0, e)?; if x < 0.0 { Ok(Value::Null) } else { Ok(Value::Real(x.sqrt())) } }),
     def("pow", 2, 2, double, pow),
     def("power", 2, 2, double, pow),
@@ -45,7 +45,7 @@ pub(super) static DEFS: &[Def] = &[
 ];
 
 fn double(c: &mut Call, _: &Env) -> Result<()> {
-    c.ty = Type::double();
+    c.ty = super::op::real_type();
     Ok(())
 }
 
@@ -53,11 +53,26 @@ fn num(c: &Call, a: &[Value], i: usize, env: &mut Env) -> Result<f64> {
     cast::to_f64(&a[i], c.arg(i), env)
 }
 
-/// A double with `digits` after the point, rounded from its exact value.
+/// A double with `digits` after the point: rounded as ROUND does it, then its shortest digits.
 pub(super) fn fixed(x: f64, digits: u8) -> String {
-    let s = format!("{x:.*}", digits as usize);
-    // A zero that rounding left keeps no sign.
-    if s.starts_with('-') && s.bytes().all(|b| matches!(b, b'-' | b'0' | b'.')) { s[1..].to_string() } else { s }
+    crate::value::fixed_text(round_real(x, digits as i64, true), digits)
+}
+
+/// ROUND (or TRUNCATE) of a double: by way of a power of ten, halves to the even digit.
+fn round_real(x: f64, n: i64, up: bool) -> f64 {
+    if n > 308 || !x.is_finite() {
+        return x;
+    }
+    if n < -308 {
+        return 0.0;
+    }
+    let p = 10f64.powi(n.unsigned_abs() as i32);
+    let scaled = if n >= 0 { x * p } else { x / p };
+    if !scaled.is_finite() {
+        return x;
+    }
+    let w = if up { scaled.round_ties_even() } else { scaled.trunc() };
+    if n >= 0 { w / p } else { w * p }
 }
 
 fn abs_type(c: &mut Call, _: &Env) -> Result<()> {
@@ -66,8 +81,10 @@ fn abs_type(c: &mut Call, _: &Env) -> Result<()> {
         Type { kind: Kind::BigInt, zerofill: false, ..t.clone() }
     } else if t.kind == Kind::Decimal {
         t.clone()
+    } else if t.literal_bits || t.kind == Kind::Null || t.is_temporal() {
+        Type { length: 17 + t.scale as u32, scale: t.scale, unsigned: t.unsigned, ..Type::double() }
     } else {
-        Type::double()
+        super::op::real_type()
     };
     Ok(())
 }
@@ -97,7 +114,7 @@ fn whole_type(c: &mut Call, _: &Env) -> Result<()> {
             Type { length: digits + 2, unsigned: t.unsigned, ..Type::new(Kind::BigInt) }
         }
     } else {
-        Type::double()
+        super::op::real_type()
     };
     Ok(())
 }
@@ -136,18 +153,15 @@ fn round_type(c: &mut Call, _: &Env) -> Result<()> {
         let whole = t.length - t.scale as u32;
         match digits {
             Some(n) => {
-                let scale = n.clamp(0, MAX_SCALE as i64) as u8;
+                // More digits than there are change nothing.
+                let scale = n.clamp(0, t.scale as i64) as u8;
                 let up = c.def.name == "round" && scale < t.scale;
                 Type { unsigned: t.unsigned, ..Type::decimal((whole + scale as u32 + up as u32).clamp(1, MAX_PRECISION), scale) }
             }
             None => t,
         }
     } else {
-        let mut d = Type::double();
-        if let Some(n) = digits.filter(|n| *n < NOT_FIXED as i64) {
-            d.scale = n.max(0) as u8;
-        }
-        d
+        super::op::real_type()
     };
     Ok(())
 }
@@ -156,23 +170,13 @@ fn round(c: &Call, a: &[Value], env: &mut Env, up: bool) -> Result<Value> {
     let n = if a.len() > 1 { int(c, a, 1, env)? } else { 0 };
     if !exact(c.arg(0)) {
         let x = num(c, a, 0, env)?;
-        let r = if n > 308 || !x.is_finite() {
-            x
-        } else if n < -308 {
-            0.0
-        } else {
-            let p = 10f64.powi(n.unsigned_abs() as i32);
-            let scaled = if n >= 0 { x * p } else { x / p };
-            let w = if up { scaled.round_ties_even() } else { scaled.trunc() };
-            if !scaled.is_finite() { x } else if n >= 0 { w / p } else { w * p }
-        };
-        return real(c, r);
+        return real(c, round_real(x, n, up));
     }
     let d = cast::to_decimal(&a[0], c.arg(0), env)?;
     let r = if n < 0 {
         d.round_tens(n.unsigned_abs().min(100) as u32, up)
     } else {
-        let scale = n.min(MAX_SCALE as i64) as u8;
+        let scale = n.min(crate::decimal::MAX_SCALE as i64) as u8;
         // More digits than there are change nothing.
         if scale >= d.scale() { Ok(d) } else if up { d.round(scale) } else { d.truncate(scale) }
     };
@@ -208,7 +212,7 @@ fn log(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
         return log_of(0.0, f64::ln, env);
     }
     if x == 1.0 {
-        return by_zero(env);
+        return log_of(0.0, f64::ln, env);
     }
     Ok(Value::Real(y.ln() / x.ln()))
 }
@@ -242,7 +246,7 @@ fn bit_count(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
     if let (Value::Bytes(b), true, false) = (&a[0], c.arg(0).is_binary(), c.arg(0).literal_bits) {
         return Ok(Value::Int(b.iter().map(|x| x.count_ones() as i64).sum()));
     }
-    Ok(Value::Int((cast::to_i128(&a[0], c.arg(0), env)? as u64).count_ones() as i64))
+    Ok(Value::Int(cast::to_bits(&a[0], c.arg(0), env)?.count_ones() as i64))
 }
 
 fn crc32(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {

@@ -82,6 +82,21 @@ pub fn float_text(v: f32) -> String {
     text_of(v as f64, format!("{v:.5e}"))
 }
 
+/// A double with so many digits after the point: its shortest digits, rounded or filled up.
+pub fn fixed_text(r: f64, digits: u8) -> String {
+    if let Some(Ok(d)) = Decimal::from_f64(r).map(|d| d.round(digits)) {
+        return d.to_string();
+    }
+    // Too large for a decimal.
+    let sci = format!("{r:e}");
+    let (m, e) = sci.split_once('e').unwrap_or((&sci, "0"));
+    let (sign, m) = m.strip_prefix('-').map_or(("", m), |m| ("-", m));
+    let whole = m.replace('.', "");
+    let zeros = (e.parse::<usize>().unwrap_or(0) + 1).saturating_sub(whole.len());
+    let point = if digits > 0 { "." } else { "" };
+    format!("{sign}{whole}{}{point}{}", "0".repeat(zeros), "0".repeat(digits as usize))
+}
+
 fn text_of(v: f64, sci: String) -> String {
     if v == 0.0 {
         return if v.is_sign_negative() { "-0".into() } else { "0".into() };
@@ -128,17 +143,16 @@ pub fn text(v: &Value, ty: &Type, zone: &crate::zone::Zone) -> Option<Bytes> {
             Kind::Enum => return Some(member(ty, *n)),
             Kind::Set => return Some(set_text(ty, *n)),
             Kind::Bit => return Some(bit_bytes(*n, ty.length)),
-            Kind::Year => format!("{n:04}"),
             _ if ty.zerofill => format!("{n:0w$}", w = ty.length as usize),
             _ => n.to_string(),
         },
         Value::Int(n) => n.to_string(),
-        Value::Real(r) if ty.scale != NOT_FIXED => format!("{r:.*}", ty.scale as usize),
+        Value::Real(r) if ty.scale != NOT_FIXED => fixed_text(*r, ty.scale),
         Value::Real(r) if ty.kind == Kind::Float => float_text(*r as f32),
         Value::Real(r) => real_text(*r),
         // A quotient carries more digits than its type shows.
         Value::Decimal(d) => {
-            let d = d.round(ty.scale).unwrap_or(*d).to_string();
+            let d = if d.scale() > ty.scale { d.round(ty.scale).unwrap_or(*d) } else { *d }.to_string();
             let w = if ty.zerofill { ty.length as usize + (ty.scale > 0) as usize } else { 0 };
             format!("{d:0>w$}")
         }
@@ -195,6 +209,6 @@ mod tests {
         }
         assert_eq!(float_text(0.1), "0.1");
         assert_eq!(float_text(1234567.0), "1234570");
-        assert_eq!(float_text(3.14159265), "3.14159");
+        assert_eq!(float_text(2.7654321), "2.76543");
     }
 }

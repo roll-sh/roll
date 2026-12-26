@@ -38,6 +38,17 @@ pub enum Kind {
 /// `scale` of a FLOAT, DOUBLE or string whose number of decimals isn't fixed.
 pub const NOT_FIXED: u8 = 31;
 
+/// A type as the protocol's column definition says it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Wire {
+    pub code: u8,
+    /// NOT_NULL and the key flags are the column's, not the type's: add them.
+    pub flags: u16,
+    pub collation: u16,
+    pub length: u32,
+    pub decimals: u8,
+}
+
 /// What a value is. A [`crate::Value`] means nothing without it: an ENUM's value is its number, a
 /// string's bytes are in its collation's character set.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -81,7 +92,8 @@ impl Type {
             Kind::LongText | Kind::Json | Kind::Geometry => (u32::MAX, 0),
             Kind::Null | Kind::VarChar | Kind::Enum | Kind::Set => (0, 0),
         };
-        Type { kind, unsigned: kind == Kind::Year || kind == Kind::Bit, zerofill: false, length, scale, collation: Collation::BINARY, members: None, literal_bits: false }
+        // A YEAR column is filled up to four digits; one that was computed isn't.
+        Type { kind, unsigned: kind == Kind::Year || kind == Kind::Bit, zerofill: kind == Kind::Year, length, scale, collation: Collation::BINARY, members: None, literal_bits: false }
     }
 
     pub fn int(kind: Kind, unsigned: bool) -> Type {
@@ -118,9 +130,9 @@ impl Type {
         Type::string(Kind::VarChar, length, collation)
     }
 
-    /// The type of `x'…'` and `b'…'` of `bytes` bytes.
-    pub fn bits_literal(bytes: u32) -> Type {
-        Type { literal_bits: true, ..Type::varchar(bytes, Collation::BINARY) }
+    /// The type of `x'…'` (`hex`) and `b'…'` of `bytes` bytes. As a number the first is unsigned.
+    pub fn bits_literal(bytes: u32, hex: bool) -> Type {
+        Type { literal_bits: true, unsigned: hex, ..Type::varchar(bytes, Collation::BINARY) }
     }
 
     /// ENUM or SET. The members are in `collation`'s character set.
@@ -182,6 +194,66 @@ impl Type {
             Kind::TinyText | Kind::Text | Kind::MediumText | Kind::LongText | Kind::Json | Kind::Geometry => Some(self.length as u64),
             _ => None,
         }
+    }
+
+    /// [`Type::wire`] of a table's column, whose text says 0 decimals where a computed one's says 31.
+    pub fn column_wire(&self, results: Option<Collation>) -> Wire {
+        let w = self.wire(results);
+        Wire { decimals: if self.is_string() || self.kind == Kind::Json { 0 } else { w.decimals }, ..w }
+    }
+
+    /// The column definition of a computed value of this type. `results` is `character_set_results`, which text is sent
+    /// in; `None` sends it as it is.
+    pub fn wire(&self, results: Option<Collation>) -> Wire {
+        const BLOB: u16 = 16;
+        const UNSIGNED: u16 = 32;
+        const ZEROFILL: u16 = 64;
+        const BINARY: u16 = 128;
+        let text = (self.is_string() || matches!(self.kind, Kind::Enum | Kind::Set)) && !self.is_binary();
+        // A computed document says utf8mb4_bin, a column's says binary.
+        let json = self.kind == Kind::Json && self.collation != Collation::BINARY;
+        let collation = if json { self.collation } else if text { results.unwrap_or(self.collation) } else { Collation::BINARY };
+        let wide = collation.charset().max_len();
+        let (code, mut flags, length) = match self.kind {
+            Kind::Null => (6, 0, 0),
+            Kind::TinyInt => (1, 0, self.length),
+            Kind::SmallInt => (2, 0, self.length),
+            Kind::MediumInt => (9, 0, self.length),
+            Kind::Int => (3, 0, self.length),
+            Kind::BigInt => (8, 0, self.length),
+            Kind::Decimal => (246, 0, self.length + (self.scale > 0) as u32 + (!self.unsigned) as u32),
+            Kind::Float => (4, 0, self.length),
+            Kind::Double => (5, 0, self.length),
+            Kind::Bit => (16, UNSIGNED, self.length),
+            Kind::Year => (13, UNSIGNED, self.length),
+            Kind::Date => (10, BINARY, self.length),
+            Kind::Time => (11, BINARY, self.length),
+            Kind::DateTime => (12, BINARY, self.length),
+            Kind::Timestamp => (7, BINARY, self.length),
+            Kind::Char => (254, 0, self.length.saturating_mul(wide)),
+            Kind::VarChar => (253, 0, self.length.saturating_mul(wide)),
+            // A computed text too long for a VARCHAR.
+            Kind::LongText if self.length != u32::MAX => (251, 0, self.length),
+            Kind::TinyText | Kind::Text | Kind::MediumText | Kind::LongText => (252, BLOB, self.length),
+            Kind::Enum => (254, 256, self.length.saturating_mul(wide)),
+            Kind::Set => (254, 2048, self.length.saturating_mul(wide)),
+            Kind::Json => (245, if json { BINARY } else { BLOB | BINARY }, self.length),
+            Kind::Geometry => (255, BLOB | BINARY, self.length),
+        };
+        if self.unsigned && self.is_numeric() {
+            flags |= UNSIGNED;
+        }
+        if self.zerofill {
+            flags |= ZEROFILL;
+        }
+        if !text && collation == Collation::BINARY {
+            flags |= BINARY;
+        }
+        let decimals = match self.kind {
+            _ if self.is_string() || self.kind == Kind::Json => 31,
+            _ => self.scale,
+        };
+        Wire { code, flags, collation: collation.id(), length, decimals }
     }
 
     /// Smallest and largest value of an integer type.

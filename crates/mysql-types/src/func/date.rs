@@ -9,7 +9,7 @@ use crate::error::{Error, Result};
 use crate::temporal::{self, DateTime, MAX_TIME, MICROS, Time, date_of_day, day_number, days_in_month};
 use crate::types::{Kind, Type};
 use crate::value::Value;
-use crate::zone::{Zone, unix_micros};
+use crate::zone::Zone;
 use std::sync::Arc;
 
 const DAY: i64 = 86_400 * MICROS;
@@ -27,10 +27,10 @@ pub(super) static DEFS: &[Def] = &[
     def("curtime", 0, 1, now_type, |c, _, e| Ok(Value::Time(Time(cut(e.now(), c.ty.scale).time_part())))).vol(Volatility::Statement),
     def("current_time", 0, 1, now_type, |c, _, e| Ok(Value::Time(Time(cut(e.now(), c.ty.scale).time_part())))).vol(Volatility::Statement),
     def("utc_time", 0, 1, now_type, |c, _, e| Ok(Value::Time(Time(cut(Zone::utc().to_local(e.now_utc), c.ty.scale).time_part())))).vol(Volatility::Statement),
-    def("date", 1, 1, date_type, |c, a, e| Ok(day_of(c, a, 0, e, Zeros::Allowed)?.map_or(Value::Null, |d| Value::DateTime(d.date_part())))),
+    def("date", 1, 1, date_type, |c, a, e| Ok(day_of(c, a, 0, e, Zeros::Refused)?.map_or(Value::Null, |d| Value::DateTime(d.date_part())))),
     def("time", 1, 1, |c, _| { c.ty = Type::temporal(Kind::Time, fsp(c, 0)); Ok(()) }, |c, a, e| Ok(cast::to_time(&a[0], c.arg(0), e)?.map_or(Value::Null, Value::Time))),
     def("timestamp", 1, 2, timestamp_type, timestamp),
-    def("year", 1, 1, |c, _| { c.ty = Type::new(Kind::Year); Ok(()) }, |c, a, e| Ok(day_of(c, a, 0, e, Zeros::Allowed)?.map_or(Value::Null, |d| Value::UInt(d.year as u64)))),
+    def("year", 1, 1, |c, _| { c.ty = Type { zerofill: false, ..Type::new(Kind::Year) }; Ok(()) }, |c, a, e| Ok(day_of(c, a, 0, e, Zeros::Allowed)?.map_or(Value::Null, |d| Value::UInt(d.year as u64)))),
     def("month", 1, 1, small_int::<2>, |c, a, e| part(c, a, e, Zeros::Allowed, |d, _| d.month as i64)),
     def("day", 1, 1, small_int::<2>, |c, a, e| part(c, a, e, Zeros::Allowed, |d, _| d.day as i64)),
     def("dayofmonth", 1, 1, small_int::<2>, |c, a, e| part(c, a, e, Zeros::Allowed, |d, _| d.day as i64)),
@@ -50,11 +50,11 @@ pub(super) static DEFS: &[Def] = &[
     def("last_day", 1, 1, date_type, last_day),
     def("to_days", 1, 1, small_int::<6>, |c, a, e| part(c, a, e, Zeros::Refused, |d, _| d.day_number())),
     def("to_seconds", 1, 1, small_int::<11>, |c, a, e| part(c, a, e, Zeros::Refused, |d, _| d.linear() / MICROS)),
-    def("from_days", 1, 1, date_type, |c, a, e| { let n = int(c, a, 0, e)?; Ok(if n > 3_652_424 { Value::Null } else { Value::DateTime(date_of_day(n).unwrap_or(DateTime::ZERO)) }) }),
+    def("from_days", 1, 1, date_type, |c, a, e| { let n = int(c, a, 0, e)?; Ok(Value::DateTime(date_of_day(n).unwrap_or(DateTime::ZERO))) }),
     def("datediff", 2, 2, small_int::<7>, datediff),
     def("timediff", 2, 2, |c, _| { c.ty = Type::temporal(Kind::Time, fsp(c, 0).max(fsp(c, 1))); Ok(()) }, timediff),
     def("time_to_sec", 1, 1, small_int::<10>, |c, a, e| Ok(cast::to_time(&a[0], c.arg(0), e)?.map_or(Value::Null, |t| Value::Int(t.0 / MICROS)))),
-    def("sec_to_time", 1, 1, |c, _| { c.ty = Type::temporal(Kind::Time, fsp(c, 0)); Ok(()) }, sec_to_time),
+    def("sec_to_time", 1, 1, |c, _| { c.ty = Type::temporal(Kind::Time, if c.arg(0).is_string() && !c.arg(0).literal_bits { 6 } else { fsp(c, 0) }); Ok(()) }, sec_to_time),
     def("makedate", 2, 2, date_type, makedate),
     def("maketime", 3, 3, |c, _| { c.ty = Type::temporal(Kind::Time, fsp(c, 2)); Ok(()) }, maketime),
     def("period_add", 2, 2, small_int::<6>, |c, a, e| { let (p, n) = (int(c, a, 0, e)?, int(c, a, 1, e)?); Ok(Value::Int(match period(p)? { 0 if p == 0 => 0, m => { let m = m.saturating_add(n); of_period(m) } })) }),
@@ -62,15 +62,15 @@ pub(super) static DEFS: &[Def] = &[
     def("unix_timestamp", 0, 1, unix_type, unix_timestamp).vol(Volatility::Statement),
     def("from_unixtime", 1, 2, from_unix_type, from_unixtime),
     def("convert_tz", 3, 3, |c, _| { c.ty = Type::temporal(Kind::DateTime, fsp(c, 0)); Ok(()) }, convert_tz),
-    def("date_add", 3, 3, add_type, |c, a, e| add(c, a, e, 1)),
-    def("date_sub", 3, 3, add_type, |c, a, e| add(c, a, e, -1)),
+    def("date_add", 3, 3, add_type, |c, a, e| add(c, a, e, 1)).nulls(),
+    def("date_sub", 3, 3, add_type, |c, a, e| add(c, a, e, -1)).nulls(),
     def("timestampadd", 3, 3, add_type, timestampadd),
     def("timestampdiff", 3, 3, |c, e| { unit_arg(c, 0)?; small_int::<21>(c, e) }, timestampdiff),
     def("extract", 2, 2, |c, e| { unit_arg(c, 0)?; small_int::<21>(c, e) }, extract),
     def("addtime", 2, 2, addtime_type, |c, a, e| addtime(c, a, e, 1)),
     def("subtime", 2, 2, addtime_type, |c, a, e| addtime(c, a, e, -1)),
-    def("date_format", 2, 2, |c, e| format_type(c, e), date_format),
-    def("time_format", 2, 2, |c, e| format_type(c, e), time_format),
+    def("date_format", 2, 2, format_type, date_format),
+    def("time_format", 2, 2, format_type, time_format),
     def("str_to_date", 2, 2, str_to_date_type, str_to_date),
     def("get_format", 2, 2, |c, e| ascii(c, 17, e), get_format),
 ];
@@ -78,13 +78,22 @@ pub(super) static DEFS: &[Def] = &[
 pub(super) const DAYS: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
 pub(super) const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
 
+/// [`fsp`] where only a date and time will do: a text that is none has six digits.
+fn date_fsp(c: &Call, i: usize) -> u8 {
+    match &c.args[i].value {
+        Some(Value::Bytes(b)) if c.arg(i).is_string() && !temporal::parse_datetime(b).is_some_and(|p| p.value.is_real()) => 6,
+        _ => fsp(c, i),
+    }
+}
+
 /// Digits of fraction argument `i` brings into a result.
 fn fsp(c: &Call, i: usize) -> u8 {
     let t = c.arg(i);
     match (&c.args[i].value, t.kind) {
-        (Some(Value::Bytes(b)), _) if t.is_string() => b.iter().rposition(|x| *x == b'.').map_or(0, |p| b[p + 1..].iter().take_while(|x| x.is_ascii_digit()).count().min(6) as u8),
+        // A constant text says how many; one that says no time has them all.
+        (Some(Value::Bytes(b)), _) if t.is_string() && (temporal::parse_datetime(b).is_some_and(|p| p.value.is_real()) || temporal::parse_time(b).is_some()) => b.iter().rposition(|x| *x == b'.').map_or(0, |p| b[p + 1..].iter().take_while(|x| x.is_ascii_digit()).count().min(6) as u8),
         (_, Kind::Decimal | Kind::Time | Kind::DateTime | Kind::Timestamp) => t.scale.min(6),
-        _ if t.is_integer() || matches!(t.kind, Kind::Date | Kind::Null) => 0,
+        _ if t.is_integer() || t.literal_bits || matches!(t.kind, Kind::Date | Kind::Null) => 0,
         _ => 6,
     }
 }
@@ -135,7 +144,8 @@ enum Zeros {
 fn day_of(c: &Call, a: &[Value], i: usize, env: &mut Env, zeros: Zeros) -> Result<Option<DateTime>> {
     let mode = env.mode;
     if zeros == Zeros::Allowed {
-        env.mode.no_zero_date = false;
+        // The number 0 is the zero date; the text '0000-00-00' only where sql_mode has it.
+        env.mode.no_zero_date &= matches!(a[i], Value::Bytes(_));
         env.mode.no_zero_in_date = false;
     }
     let d = cast::to_datetime(&a[i], c.arg(i), env);
@@ -189,20 +199,29 @@ fn clamp_time(t: i64, env: &mut Env) -> Value {
     Value::Time(Time(t.clamp(-MAX_TIME, MAX_TIME)))
 }
 
-/// Whether a value has a date: a text decides by what it says.
+/// Whether a value is a date and time: a text or number decides by what it says. A DATE isn't.
 fn dated(v: &Value, t: &Type) -> bool {
+    let long = |n: u64| n >= 10_000_000_000;
     match v {
         Value::Bytes(b) => temporal::parse_datetime(b).is_some_and(|p| p.has_time) && b.trim_ascii().len() >= 12,
-        _ => t.has_date(),
+        Value::Int(n) => long(n.max(&0).unsigned_abs()),
+        Value::UInt(n) => long(*n),
+        Value::Decimal(d) => long(d.to_i128().and_then(|n| u64::try_from(n).ok()).unwrap_or(0)),
+        Value::Real(r) => long(*r as u64),
+        _ => matches!(t.kind, Kind::DateTime | Kind::Timestamp),
     }
 }
 
+/// Both must be of a kind: times, dates, or dates with a time.
 fn timediff(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
-    if dated(&a[0], c.arg(0)) != dated(&a[1], c.arg(1)) {
+    let full = [0, 1].map(|i| dated(&a[i], c.arg(i)));
+    let day = [0, 1].map(|i| c.arg(i).kind == Kind::Date);
+    let clock = [0, 1].iter().any(|&i| c.arg(i).kind == Kind::Time);
+    if full[0] != full[1] || (full[0] || clock) && (day[0] || day[1]) {
         return Ok(Value::Null);
     }
-    if dated(&a[0], c.arg(0)) {
-        let (Some(x), Some(y)) = (day_of(c, a, 0, env, Zeros::Allowed)?, day_of(c, a, 1, env, Zeros::Allowed)?) else { return Ok(Value::Null) };
+    if full[0] || day[0] || day[1] {
+        let (Some(x), Some(y)) = (day_of(c, a, 0, env, Zeros::Refused)?, day_of(c, a, 1, env, Zeros::Refused)?) else { return Ok(Value::Null) };
         return Ok(clamp_time(x.linear() - y.linear(), env));
     }
     let (Some(x), Some(y)) = (cast::to_time(&a[0], c.arg(0), env)?, cast::to_time(&a[1], c.arg(1), env)?) else { return Ok(Value::Null) };
@@ -261,7 +280,7 @@ fn of_period(m: i64) -> i64 {
 }
 
 fn unix_type(c: &mut Call, _: &Env) -> Result<()> {
-    let f = if c.args.is_empty() { 0 } else { fsp(c, 0) };
+    let f = if c.args.is_empty() { 0 } else { date_fsp(c, 0) };
     c.ty = if f == 0 { Type { length: 21, ..Type::new(Kind::BigInt) } } else { Type::decimal(13 + f as u32, f) };
     Ok(())
 }
@@ -379,6 +398,10 @@ impl Unit {
         matches!(self, Unit::Day | Unit::Week | Unit::Month | Unit::Quarter | Unit::Year | Unit::YearMonth)
     }
 
+    fn has_day(self) -> bool {
+        self.is_date() || matches!(self, Unit::DayMicrosecond | Unit::DaySecond | Unit::DayMinute | Unit::DayHour)
+    }
+
     fn has_micros(self) -> bool {
         matches!(self, Unit::Microsecond | Unit::SecondMicrosecond | Unit::MinuteMicrosecond | Unit::HourMicrosecond | Unit::DayMicrosecond)
     }
@@ -411,6 +434,7 @@ fn add_type(c: &mut Call, env: &Env) -> Result<()> {
     let stamp = c.def.name == "timestampadd";
     let (d, n, u) = if stamp { (2, 1, unit_arg(c, 0)?) } else { (0, 1, unit_arg(c, 2)?) };
     let t = c.arg(d).clone();
+    c.nullable = true;
     let amount = match u {
         Unit::Second => fsp(c, n),
         _ if u.has_micros() => 6,
@@ -420,10 +444,11 @@ fn add_type(c: &mut Call, env: &Env) -> Result<()> {
         Kind::Date if u.is_date() => Type::new(Kind::Date),
         Kind::Date => Type::temporal(Kind::DateTime, amount),
         Kind::DateTime | Kind::Timestamp => Type::temporal(Kind::DateTime, t.scale.max(amount)),
-        Kind::Time if !stamp && !matches!(u, Unit::Month | Unit::Quarter | Unit::Year | Unit::YearMonth) => Type::temporal(Kind::Time, t.scale.max(amount)),
+        // A TIME stays one while the unit has no day in it.
+        Kind::Time if !stamp && !u.has_day() => Type::temporal(Kind::Time, t.scale.max(amount)),
         Kind::Time => Type::temporal(Kind::DateTime, t.scale.max(amount)),
         // A text or number gives a text: a date's or a date and time's.
-        _ => return ascii(c, 29, env),
+        _ => Type::string(Kind::Char, 29, env.collation),
     };
     Ok(())
 }
@@ -504,19 +529,27 @@ fn overflowed(env: &mut Env, what: &str) -> Result<Value> {
 
 fn add(c: &Call, a: &[Value], env: &mut Env, sign: i128) -> Result<Value> {
     let u = unit(c);
-    let Some(by) = span(c, a, 1, u, env)? else { return overflowed(env, "datetime") };
-    if c.ty.kind == Kind::Time {
-        let Some(t) = cast::to_time(&a[0], c.arg(0), env)? else { return Ok(Value::Null) };
-        let Span::Micros(n) = by else { return Ok(Value::Null) };
-        let v = t.0 as i128 + n * sign;
-        return if v.abs() > MAX_TIME as i128 { overflowed(env, "time") } else { Ok(Value::Time(Time(v as i64))) };
+    if c.ty.kind != Kind::Time {
+        return add_to_date(c, a, (0, 1), sign, u, env);
     }
-    result(c, a, 0, by, sign, u, env)
+    if a.iter().any(Value::is_null) {
+        return Ok(Value::Null);
+    }
+    let Some(t) = cast::to_time(&a[0], c.arg(0), env)? else { return Ok(Value::Null) };
+    let Some(Span::Micros(n)) = span(c, a, 1, u, env)? else { return overflowed(env, "time") };
+    let v = t.0 as i128 + n * sign;
+    if v.abs() > MAX_TIME as i128 { overflowed(env, "time") } else { Ok(Value::Time(Time(v as i64))) }
 }
 
-fn result(c: &Call, a: &[Value], i: usize, by: Span, sign: i128, u: Unit, env: &mut Env) -> Result<Value> {
+/// `which` is where the date and the amount are among the arguments. The date is looked at first,
+/// and says so when it is none.
+fn add_to_date(c: &Call, a: &[Value], which: (usize, usize), sign: i128, u: Unit, env: &mut Env) -> Result<Value> {
+    let (i, n) = which;
     let Some(d) = day_of(c, a, i, env, Zeros::Refused)? else { return Ok(Value::Null) };
-    let Some(r) = moved(&d, by, sign) else { return overflowed(env, "datetime") };
+    if a[n].is_null() {
+        return Ok(Value::Null);
+    }
+    let Some(r) = span(c, a, n, u, env)?.and_then(|by| moved(&d, by, sign)) else { return overflowed(env, "datetime") };
     if !c.ty.is_string() {
         return Ok(Value::DateTime(if c.ty.kind == Kind::Date { r.date_part() } else { r }));
     }
@@ -528,9 +561,7 @@ fn result(c: &Call, a: &[Value], i: usize, by: Span, sign: i128, u: Unit, env: &
 }
 
 fn timestampadd(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
-    let u = unit(c);
-    let Some(by) = span(c, a, 1, u, env)? else { return overflowed(env, "datetime") };
-    result(c, a, 2, by, 1, u, env)
+    add_to_date(c, a, (2, 1), 1, unit(c), env)
 }
 
 fn timestampdiff(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
@@ -598,7 +629,7 @@ fn extract(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
 }
 
 fn timestamp_type(c: &mut Call, _: &Env) -> Result<()> {
-    let f = (0..c.args.len()).map(|i| fsp(c, i)).max().unwrap_or(0);
+    let f = date_fsp(c, 0).max(if c.args.len() == 2 { fsp(c, 1) } else { 0 });
     c.ty = Type::temporal(Kind::DateTime, f);
     Ok(())
 }
@@ -607,6 +638,9 @@ fn timestamp(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
     let Some(d) = cast::to_datetime(&a[0], c.arg(0), env)? else { return Ok(Value::Null) };
     if a.len() == 1 {
         return Ok(Value::DateTime(d));
+    }
+    if !c.arg(1).is_temporal() && dated(&a[1], c.arg(1)) {
+        return Ok(Value::Null);
     }
     let Some(t) = cast::to_time(&a[1], c.arg(1), env)? else { return Ok(Value::Null) };
     Ok(DateTime::from_linear(d.linear() + t.0).map_or(Value::Null, Value::DateTime))
@@ -617,18 +651,18 @@ fn addtime_type(c: &mut Call, env: &Env) -> Result<()> {
     c.ty = match c.arg(0).kind {
         Kind::Time => Type::temporal(Kind::Time, f),
         Kind::Date | Kind::DateTime | Kind::Timestamp => Type::temporal(Kind::DateTime, f),
-        _ => return ascii(c, 29, env),
+        _ => Type::string(Kind::Char, 29, env.collation),
     };
     Ok(())
 }
 
 fn addtime(c: &Call, a: &[Value], env: &mut Env, sign: i64) -> Result<Value> {
-    // The second one must be a time.
-    if dated(&a[1], c.arg(1)) || c.arg(1).has_date() {
+    // The second one must be a time; of a DATETIME it is the time.
+    if !c.arg(1).is_temporal() && dated(&a[1], c.arg(1)) {
         return Ok(Value::Null);
     }
     let Some(by) = cast::to_time(&a[1], c.arg(1), env)? else { return Ok(Value::Null) };
-    if c.arg(0).has_date() || c.arg(0).is_string() && dated(&a[0], c.arg(0)) {
+    if c.arg(0).has_date() || dated(&a[0], c.arg(0)) {
         let Some(d) = day_of(c, a, 0, env, Zeros::Refused)? else { return Ok(Value::Null) };
         let Some(r) = DateTime::from_linear(d.linear() + by.0 * sign) else { return overflowed(env, "datetime") };
         return Ok(if c.ty.is_string() { made(c, &r.text(if r.micros == 0 { 0 } else { 6 })) } else { Value::DateTime(r) });
@@ -711,7 +745,7 @@ fn formatted(d: &DateTime, time: i64, format: &str, env: &Env, time_only: bool) 
             'W' => out.push_str(DAYS[d.weekday() as usize]),
             'a' => out.push_str(&DAYS[d.weekday() as usize][..3]),
             'w' => out.push_str(&((d.weekday() + 1) % 7).to_string()),
-            'j' => out.push_str(&format!("{:03}", d.day_of_year())),
+            'j' => out.push_str(&format!("{:03}", d.day_of_year() as i32)),
             'U' => out.push_str(&format!("{:02}", d.week(0).0)),
             'u' => out.push_str(&format!("{:02}", d.week(1).0)),
             'V' => out.push_str(&format!("{:02}", d.week(2).0)),
@@ -760,7 +794,8 @@ fn str_to_date_type(c: &mut Call, _: &Env) -> Result<()> {
     c.ty = match (has(DATE_PARTS), has(TIME_PARTS)) {
         (true, false) => Type::new(Kind::Date),
         (false, true) => Type::temporal(Kind::Time, fsp),
-        _ => Type::temporal(Kind::DateTime, fsp),
+        (true, true) => Type::temporal(Kind::DateTime, fsp),
+        _ => Type::new(Kind::Date),
     };
     Ok(())
 }
@@ -951,7 +986,3 @@ fn get_format(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
     Ok(made(c, f))
 }
 
-/// Microseconds since 1970 of a date and time in `zone`.
-pub fn to_unix(d: &DateTime, zone: &Zone) -> i64 {
-    if matches!(zone, Zone::Fixed(0, _)) { unix_micros(d) } else { zone.to_utc(d).0 }
-}

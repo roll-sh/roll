@@ -15,8 +15,8 @@ use bytes::Bytes;
 pub(super) static DEFS: &[Def] = &[
     def("ascii", 1, 1, small_int::<3>, |c, a, e| Ok(Value::Int(bytes(c, a, 0, e).first().copied().unwrap_or(0) as i64))),
     def("ord", 1, 1, small_int::<21>, ord),
-    def("bin", 1, 1, |c, e| ascii(c, 64, e), |c, a, e| Ok(Value::str(&format!("{:b}", cast::to_i128(&a[0], c.arg(0), e)? as u64)))),
-    def("oct", 1, 1, |c, e| ascii(c, 64, e), |c, a, e| Ok(Value::str(&format!("{:o}", cast::to_i128(&a[0], c.arg(0), e)? as u64)))),
+    def("bin", 1, 1, |c, e| ascii(c, 64, e), |c, a, e| { let s = number_text(c, a, e); Ok(convert_base(c, &s, 10, 2)) }),
+    def("oct", 1, 1, |c, e| ascii(c, 64, e), |c, a, e| { let s = number_text(c, a, e); Ok(convert_base(c, &s, 10, 8)) }),
     def("hex", 1, 1, |c, e| { let n = width(c, 0); ascii(c, n.saturating_mul(2 * c.arg(0).charset().max_len()), e) }, hex),
     def("unhex", 1, 1, |c, _| { let n = width(c, 0).div_ceil(2); string(c, n, Collation::BINARY) }, unhex),
     def("bit_length", 1, 1, small_int::<11>, |c, a, e| Ok(Value::Int(bytes(c, a, 0, e).len() as i64 * 8))),
@@ -27,16 +27,16 @@ pub(super) static DEFS: &[Def] = &[
     def("char", 1, usize::MAX, |c, _| { let n = c.args.len() as u32 * 4; string(c, n, Collation::BINARY) }, char).nulls(),
     def("concat", 1, usize::MAX, concat_type, concat),
     def("concat_ws", 2, usize::MAX, concat_type, concat_ws).nulls(),
-    def("elt", 2, usize::MAX, |c, e| widest(c, 1, e), elt).nulls(),
+    def("elt", 2, usize::MAX, |c, e| { c.nullable = true; widest(c, 1, e) }, elt).nulls(),
     def("field", 2, usize::MAX, field_type, field).nulls(),
     def("find_in_set", 2, 2, |c, e| { small_int::<3>(c, e)?; c.mix_args(&[0, 1], e) }, find_in_set),
     def("format", 2, 3, |c, e| { let n = width(c, 0); ascii(c, n + n.div_ceil(3) + 31, e) }, format).nulls(),
     def("from_base64", 1, 1, |c, _| { let n = width(c, 0) / 4 * 3; string(c, n, Collation::BINARY) }, from_base64),
     def("to_base64", 1, 1, |c, e| { let n = width(c, 0).saturating_mul(c.arg(0).charset().max_len()); let n = n.div_ceil(3).saturating_mul(4); ascii(c, n.saturating_add(n / 76), e) }, to_base64),
-    def("insert", 4, 4, |c, e| { c.mix_args(&[0, 3], e)?; let n = width(c, 0).saturating_add(width(c, 3)); let k = c.collation; string(c, n, k) }, insert),
-    def("instr", 2, 2, |c, e| { small_int::<11>(c, e)?; c.mix_args(&[0, 1], e) }, |c, a, e| locate_at(c, a, (1, 0), None, e)),
-    def("locate", 2, 3, |c, e| { small_int::<11>(c, e)?; c.mix_args(&[0, 1], e) }, |c, a, e| locate_at(c, a, (0, 1), a.get(2), e)),
-    def("position", 2, 2, |c, e| { small_int::<11>(c, e)?; c.mix_args(&[0, 1], e) }, |c, a, e| locate_at(c, a, (0, 1), None, e)),
+    def("insert", 4, 4, |c, e| { c.take_collation(0, e); let n = width(c, 0).saturating_add(width(c, 3)); let k = c.collation; string(c, n, k) }, insert),
+    def("instr", 2, 2, |c, e| { small_int::<11>(c, e)?; c.take_collation(0, e); Ok(()) }, |c, a, e| locate_at(c, a, (1, 0), None, e)),
+    def("locate", 2, 3, |c, e| { small_int::<11>(c, e)?; c.take_collation(1, e); Ok(()) }, |c, a, e| locate_at(c, a, (0, 1), a.get(2), e)),
+    def("position", 2, 2, |c, e| { small_int::<11>(c, e)?; c.take_collation(1, e); Ok(()) }, |c, a, e| locate_at(c, a, (0, 1), None, e)),
     def("lower", 1, 1, same_string, |c, a, e| Ok(Value::bytes(c.collation.lower(&bytes(c, a, 0, e))))),
     def("lcase", 1, 1, same_string, |c, a, e| Ok(Value::bytes(c.collation.lower(&bytes(c, a, 0, e))))),
     def("upper", 1, 1, same_string, |c, a, e| Ok(Value::bytes(c.collation.upper(&bytes(c, a, 0, e))))),
@@ -60,11 +60,11 @@ pub(super) static DEFS: &[Def] = &[
     def("substring", 2, 3, first_chars, substring),
     def("substr", 2, 3, first_chars, substring),
     def("mid", 2, 3, first_chars, substring),
-    def("substring_index", 3, 3, |c, e| { c.mix_args(&[0, 1], e)?; let (n, k) = (width(c, 0), c.collation); string(c, n, k) }, substring_index),
+    def("substring_index", 3, 3, |c, e| { c.take_collation(0, e); let (n, k) = (width(c, 0), c.collation); string(c, n, k) }, substring_index),
     def("weight_string", 1, 1, |c, e| { c.mix_args(&[0], e)?; let n = width(c, 0).saturating_mul(16); string_only(c, n, Collation::BINARY) }, |c, a, e| Ok(Value::bytes(c.collation.weight_string(&text(c, a, 0, e)?)))),
     def("conv", 3, 3, |c, e| ascii(c, 64, e), conv),
-    def("charset", 1, 1, |c, _| system(c, 64), |c, _, e| Ok(Value::str(c.args[0].collation(e).0.charset().name()))).nulls(),
-    def("collation", 1, 1, |c, _| system(c, 64), |c, _, e| Ok(Value::str(c.args[0].collation(e).0.name()))).nulls(),
+    def("charset", 1, 1, |c, _| system(c, 64), |c, _, e| Ok(Value::str(own_collation(c, e).charset().name()))).nulls(),
+    def("collation", 1, 1, |c, _| system(c, 64), |c, _, e| Ok(Value::str(own_collation(c, e).name()))).nulls(),
     def("coercibility", 1, 1, |c, e| { c.nullable = false; small_int::<10>(c, e) }, |c, _, _| Ok(Value::Int(c.args[0].coercibility as i64))).nulls(),
     def("load_file", 1, 1, |c, _| string(c, u32::MAX, Collation::BINARY), |_, _, _| Ok(Value::Null)).vol(Volatility::Statement),
 ];
@@ -81,20 +81,20 @@ pub(super) fn width(c: &Call, i: usize) -> u32 {
     cast::text_width(c.arg(i))
 }
 
-/// A constant count's value.
+/// A constant count's value; `None` too for a negative one.
 fn known(c: &Call, i: usize) -> Option<u32> {
-    match c.args[i].value {
-        Some(Value::Int(n)) => Some(n.clamp(0, u32::MAX as i64) as u32),
-        Some(Value::UInt(n)) => Some(n.min(u32::MAX as u64) as u32),
-        _ => None,
-    }
+    let a = &c.args[i];
+    let v = a.value.as_ref().filter(|v| !v.is_null())?;
+    let n = cast::to_i64(v, &a.ty, &mut Env::default()).ok()?;
+    u32::try_from(n).ok()
 }
 
 /// The result is a string of at most `chars` characters: VARCHAR while it fits a row, TEXT after.
 pub(super) fn string(c: &mut Call, chars: u32, collation: Collation) -> Result<()> {
     let bytes = chars.saturating_mul(collation.charset().max_len());
-    c.ty = if bytes <= 65_535 { Type::varchar(chars, collation) } else { cast::text_type(bytes, collation) };
-    if c.coercibility > Coercibility::Literal {
+    c.ty = if bytes <= 65_535 { Type::varchar(chars, collation) } else { Type::string(Kind::LongText, bytes.min(u32::MAX - 3), collation) };
+    // Of a NULL it stays ignorable, so that it never decides a collation.
+    if c.coercibility == Coercibility::Numeric {
         c.coercibility = Coercibility::Literal;
     }
     Ok(())
@@ -161,13 +161,13 @@ fn first_chars(c: &mut Call, env: &Env) -> Result<()> {
 }
 
 fn pad_type(c: &mut Call, env: &Env) -> Result<()> {
-    c.mix_args(&[0, 2], env)?;
+    c.take_collation(0, env);
     let (n, k) = (known(c, 1).unwrap_or(u32::MAX), c.collation);
     string(c, n, k)
 }
 
 fn trim_type(c: &mut Call, env: &Env) -> Result<()> {
-    c.mix_args(&[0, 1], env)?;
+    c.take_collation(0, env);
     let (n, k) = (width(c, 0), c.collation);
     string(c, n, k)
 }
@@ -179,7 +179,7 @@ fn repeat_type(c: &mut Call, env: &Env) -> Result<()> {
 }
 
 fn replace_type(c: &mut Call, env: &Env) -> Result<()> {
-    c.mix_args(&[0, 1, 2], env)?;
+    c.take_collation(0, env);
     let (n, by, k) = (width(c, 0), width(c, 2), c.collation);
     string(c, if by > 1 { n.saturating_mul(by) } else { n }, k)
 }
@@ -226,6 +226,11 @@ pub(super) fn too_long(c: &Call, len: usize, env: &mut Env) -> bool {
     true
 }
 
+/// What CHARSET() and COLLATION() say: numbers and dates are `binary`.
+fn own_collation(c: &Call, env: &Env) -> Collation {
+    if c.arg(0).is_numeric() || c.arg(0).is_temporal() { Collation::BINARY } else { c.args[0].collation(env).0 }
+}
+
 // Functions.
 
 fn ord(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
@@ -260,7 +265,7 @@ pub(super) fn from_hex(b: &[u8]) -> Option<Vec<u8>> {
     if let Some(x) = first.first() {
         out.push(digit(x)?);
     }
-    for p in rest.chunks_exact(2) {
+    for p in rest.as_chunks::<2>().0 {
         out.push(digit(&p[0])? << 4 | digit(&p[1])?);
     }
     Some(out)
@@ -271,7 +276,7 @@ fn unhex(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
     match from_hex(&b) {
         Some(v) => Ok(Value::bytes(v)),
         None => {
-            env.strict(1411, format!("Incorrect string value: '{}' for function unhex", cast::shown(&b, c.arg(0))))?;
+            env.strict(1411, format!("Incorrect string value: '{}' for function unhex", c.shown_arg(0, a, env)))?;
             Ok(Value::Null)
         }
     }
@@ -386,13 +391,34 @@ fn find_in_set(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
     }
 }
 
-/// The characters between groups of digits and before the fraction, by locale. `None` for one that
-/// doesn't group.
-fn separators(locale: &str) -> Option<(Option<char>, char)> {
-    Some(match locale.to_ascii_lowercase().as_str() {
-        "en_us" | "en_gb" | "en_au" | "en_ca" | "en_nz" | "en_za" | "en_ph" | "zh_cn" | "zh_tw" | "zh_hk" | "ja_jp" | "ko_kr" | "he_il" | "th_th" | "es_mx" => (Some(','), '.'),
-        "de_de" | "de_be" | "de_lu" | "nl_nl" | "nl_be" | "da_dk" | "id_id" | "tr_tr" | "vi_vn" | "es_ar" => (Some('.'), ','),
-        _ => return None,
+/// How a locale writes numbers: what stands between groups of digits, before the fraction, and
+/// whether groups past the first have two digits (India). `None` for a name that is no locale.
+fn separators(locale: &str) -> Option<(Option<char>, char, bool)> {
+    let has = |list: &str| list.split(' ').any(|l| l.eq_ignore_ascii_case(locale));
+    if locale.len() != 5 {
+        return None;
+    }
+    Some(if has("ca_ES de_AT el_GR eu_ES fr_BE fr_CA fr_CH fr_FR fr_LU gl_ES hr_HR it_IT nl_BE nl_NL pl_PL pt_BR pt_PT sl_SI") {
+        (None, ',', false)
+    } else if has("ar_SA sr_RS") {
+        (None, '.', false)
+    } else if has("it_CH rm_CH") {
+        (Some('\''), ',', false)
+    } else if has("de_CH") {
+        (Some('\''), '.', false)
+    } else if has("be_BY da_DK de_BE de_DE de_LU es_AR es_BO es_CL es_CO es_EC es_ES es_PY es_UY es_VE fo_FO hu_HU id_ID is_IS lt_LT mn_MN nb_NO no_NO ro_RO ru_UA sq_AL tr_TR uk_UA vi_VN") {
+        (Some('.'), ',', false)
+    } else if has("cs_CZ es_CR et_EE fi_FI lv_LV mk_MK ru_RU sk_SK sv_FI sv_SE") {
+        (Some(' '), ',', false)
+    } else if has("en_IN ta_IN te_IN") {
+        (Some(','), '.', true)
+    } else if has("ar_AE ar_BH ar_DZ ar_EG ar_IN ar_IQ ar_JO ar_KW ar_LB ar_LY ar_MA ar_OM ar_QA ar_SD ar_SY ar_TN ar_YE en_AU en_CA en_GB en_NZ en_PH en_US en_ZA en_ZW es_DO es_GT es_HN es_MX es_NI es_PA es_PE es_PR es_SV es_US gu_IN he_IL hi_IN ja_JP ko_KR ms_MY ro_MD th_TH ur_PK zh_CN zh_HK zh_TW") {
+        (Some(','), '.', false)
+    } else if has("bg_BG") {
+        // The server puts a zero byte between its groups.
+        (Some('\0'), ',', false)
+    } else {
+        return None;
     })
 }
 
@@ -401,12 +427,11 @@ fn format(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
         return Ok(Value::Null);
     }
     let digits = int(c, a, 1, env)?.clamp(0, 30) as u8;
-    let mut sep = (Some(','), '.');
+    let mut sep = (Some(','), '.', false);
     if let Some(l) = a.get(2) {
         let name = if l.is_null() { "NULL".into() } else { String::from_utf8_lossy(&bytes(c, a, 2, env)).into_owned() };
         match separators(&name) {
             Some(s) => sep = s,
-            None if name.len() == 5 && name.as_bytes()[2] == b'_' => return Err(Error::unsupported(format_args!("FORMAT with locale {name}"))),
             None => env.warn(1649, format!("Unknown locale: '{name}'")),
         }
     }
@@ -420,7 +445,8 @@ fn format(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
     let (whole, frac) = rest.split_once('.').unwrap_or((rest, ""));
     let mut out = String::from(sign);
     for (i, d) in whole.chars().enumerate() {
-        if i > 0 && (whole.len() - i) % 3 == 0 {
+        let left = whole.len() - i;
+        if i > 0 && (if sep.2 && left > 3 { (left - 3) % 2 } else { left % 3 }) == 0 {
             out.extend(sep.0);
         }
         out.push(d);
@@ -700,7 +726,7 @@ fn soundex(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
     // Vowels don't part two letters of one code.
     let mut last = b'0';
     for ch in cs.iter(&s).filter(|c| c.is_alphabetic()) {
-        let up = crate::unicode::upper(ch, c.collation.case_version());
+        let up = ch.to_ascii_uppercase();
         let k = code(up);
         if out.is_empty() {
             out.push(up);
@@ -757,16 +783,29 @@ fn substring_index(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
 }
 
 fn conv(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
-    let s = String::from_utf8_lossy(&bytes(c, a, 0, env)).trim_start().to_string();
+    let s = number_text(c, a, env);
     let (from, to) = (int(c, a, 1, env)?, int(c, a, 2, env)?);
+    Ok(convert_base(c, &s, from, to))
+}
+
+/// The first argument as the text of a number: CONV, BIN and OCT read its leading digits.
+fn number_text(c: &Call, a: &[Value], env: &Env) -> String {
+    match &a[0] {
+        Value::Bytes(b) if c.arg(0).literal_bits => b[b.len().saturating_sub(8)..].iter().fold(0u64, |n, x| n << 8 | *x as u64).to_string(),
+        _ => String::from_utf8_lossy(&bytes(c, a, 0, env)).trim_start().to_string(),
+    }
+}
+
+/// NULL for no text and for bases outside 2 to 36; a negative base makes the number signed.
+fn convert_base(c: &Call, s: &str, from: i64, to: i64) -> Value {
     let ok = |b: i64| (2..=36).contains(&b.unsigned_abs());
     if !ok(from) || !ok(to) || s.is_empty() {
-        return Ok(Value::Null);
+        return Value::Null;
     }
     let (neg, digits) = match s.as_bytes()[0] {
         b'-' => (true, &s[1..]),
         b'+' => (false, &s[1..]),
-        _ => (false, &s[..]),
+        _ => (false, s),
     };
     let base = from.unsigned_abs() as u32;
     let n = digits.chars().map_while(|d| d.to_digit(base)).fold(0u128, |n, d| (n * base as u128 + d as u128).min(1 << 90));
@@ -788,7 +827,7 @@ fn conv(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
             break;
         }
     }
-    Ok(made(c, &format!("{sign}{}", out.iter().rev().collect::<String>())))
+    made(c, &format!("{sign}{}", out.iter().rev().collect::<String>()))
 }
 
 /// `COLLATE`: 1253 for a collation of another character set.

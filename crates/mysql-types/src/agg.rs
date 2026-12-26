@@ -80,7 +80,9 @@ impl Aggregate {
     /// `separator` is GROUP_CONCAT's, in UTF-8.
     pub fn new(kind: Kinds, args: &[Arg], separator: Option<&str>, env: &Env) -> Result<Aggregate> {
         let types: Vec<Type> = args.iter().map(|a| a.ty.clone()).collect();
-        let one = types.first().cloned().unwrap_or_else(|| Type::new(Kind::Null));
+        // Dates and times are summed as the numbers they are.
+        let sums = matches!(kind, Kinds::Sum | Kinds::Avg);
+        let one = types.first().map_or_else(|| Type::new(Kind::Null), |t| if sums && t.is_temporal() { crate::func::numeric(t) } else { t.clone() });
         let whole = if one.kind == Kind::Decimal { one.length - one.scale as u32 } else { one.length.saturating_sub((!one.unsigned) as u32).clamp(1, 20) };
         let mut nullable = true;
         let mut coercibility = Coercibility::Numeric;
@@ -95,7 +97,7 @@ impl Aggregate {
                 let scale = (one.scale + env.div_precision_increment).min(MAX_SCALE);
                 Type::decimal((whole + scale as u32).min(MAX_PRECISION), scale)
             }
-            Kinds::Sum | Kinds::Avg | Kinds::StdPop | Kinds::StdSamp | Kinds::VarPop | Kinds::VarSamp => Type::double(),
+            Kinds::Sum | Kinds::Avg | Kinds::StdPop | Kinds::StdSamp | Kinds::VarPop | Kinds::VarSamp => Type { length: 23, ..Type::double() },
             Kinds::Min | Kinds::Max | Kinds::AnyValue => {
                 coercibility = args.first().map_or(Coercibility::Ignorable, |a| a.coercibility);
                 one
@@ -109,12 +111,11 @@ impl Aggregate {
                 Type { length: 21, ..Type::int(Kind::BigInt, true) }
             }
             Kinds::GroupConcat => {
-                let parts = args.iter().filter(|a| a.ty.is_string() || matches!(a.ty.kind, Kind::Enum | Kind::Set)).map(|a| (a.ty.collation, a.coercibility));
+                let parts = args.iter().filter(|a| a.ty.is_string() || matches!(a.ty.kind, Kind::Enum | Kind::Set | Kind::Json)).map(|a| (cast::text_collation(&a.ty, env), a.coercibility));
                 let (c, s) = crate::func::mix_all(parts, "group_concat")?.unwrap_or((env.collation, Coercibility::Literal));
                 coercibility = s;
                 sep = c.charset().encode(separator.unwrap_or(","));
-                let bytes = env.group_concat_max_len.min(u32::MAX as usize) as u32;
-                if bytes <= 65_535 && bytes / c.charset().max_len() <= 512 { Type::varchar(bytes / c.charset().max_len(), c) } else { cast::text_type(bytes, c) }
+                Type::string(Kind::LongText, env.group_concat_max_len.saturating_mul(16).min(u32::MAX as usize - 3) as u32, c)
             }
             Kinds::JsonArray | Kinds::JsonObject => Type { collation: Collation::UTF8MB4_BIN, ..Type::new(Kind::Json) },
         };
@@ -124,7 +125,7 @@ impl Aggregate {
     pub fn state(&self) -> State {
         match self.kind {
             Kinds::Count => State::Count(0),
-            Kinds::Sum | Kinds::Avg if self.args.first().is_some_and(exact) => State::Exact { sum: Decimal::ZERO, n: 0 },
+            Kinds::Sum | Kinds::Avg if self.ty.kind == Kind::Decimal => State::Exact { sum: Decimal::ZERO, n: 0 },
             Kinds::Sum | Kinds::Avg => State::Real { sum: 0.0, n: 0 },
             Kinds::StdPop | Kinds::StdSamp | Kinds::VarPop | Kinds::VarSamp => State::Spread { n: 0, mean: 0.0, squares: 0.0 },
             Kinds::BitAnd | Kinds::BitOr | Kinds::BitXor if self.ty.is_string() => State::Bytes(None),
@@ -237,6 +238,9 @@ impl State {
             State::Object(m) => {
                 if args[0].is_null() {
                     return Err(Error::new(3158, "JSON documents may not contain NULL member names."));
+                }
+                if f.args[0].is_binary() {
+                    return Err(Error::new(3144, "Cannot create a JSON value from a string with CHARACTER SET 'binary'."));
                 }
                 let key = cast::to_collation(&args[0], &f.args[0], Collation::UTF8MB4_BIN, env)?;
                 m.push((String::from_utf8_lossy(&key).into(), Arc::unwrap_or_clone(cast::to_json_scalar(&args[1], &f.args[1], env)?)));
@@ -405,7 +409,7 @@ impl Window {
         match self {
             Window::RowNumber | Window::Rank | Window::DenseRank => (Type { length: 21, ..Type::int(Kind::BigInt, true) }, false),
             Window::Ntile => (Type { length: 21, ..Type::int(Kind::BigInt, true) }, args.first().is_some_and(|a| a.nullable)),
-            Window::PercentRank | Window::CumeDist => (Type::double(), false),
+            Window::PercentRank | Window::CumeDist => (Type { length: 23, ..Type::double() }, false),
             Window::Lag | Window::Lead if args.len() > 2 => {
                 let c = if args[0].ty.is_string() { args[0].ty.collation } else { env.collation };
                 (crate::compare::unify([&args[0].ty, &args[2].ty], c).unwrap_or_else(|| args[0].ty.clone()), args[0].nullable || args[2].nullable)

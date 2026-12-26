@@ -2274,7 +2274,8 @@ rolld/fips,roll-cli/fips`) builds aws-lc's FIPS 140-3 module (aws-lc-fips-sys) a
    uses them, and every use names why. A FIPS build keeps the uses that aren't security
    (`legacy::Use`): S3's `Content-MD5`, ETags and checksums (`x-amz-checksum-sha1`, BitTorrent
    pieces), git object ids, Redis scripts' SHA-1 and `DEBUG DIGEST`, Painless, ES|QL and ingest
-   processors' `md5`/`sha1`, CQL's name-based UUIDs and statement ids, STOMP's destination hashing,
+   processors' `md5`/`sha1`, CQL's name-based UUIDs and statement ids, roll mysql's `MD5()` and
+   `SHA1()`, STOMP's destination hashing,
    and identifiers a protocol makes of a key or certificate (IAM's SSH key fingerprints, `x5t`,
    OCSP's CertID, AWS's SAML `namequalifier`). It never uses them for anything that protects data
    (`legacy::Protects`), and refuses those, saying why:

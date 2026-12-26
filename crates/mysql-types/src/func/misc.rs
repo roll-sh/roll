@@ -4,7 +4,7 @@ use super::string::{ascii, bytes, from_hex, hex_text, int, made, small_int, stri
 use super::{Call, Def, Volatility, def};
 use crate::cast;
 use crate::collation::Collation;
-use crate::compare::{As, Comparator, unify};
+use crate::compare::{Comparator, unify};
 use crate::env::Env;
 use crate::error::{Error, Result};
 use crate::types::{Kind, Type};
@@ -31,8 +31,8 @@ pub(super) static DEFS: &[Def] = &[
     def("interval", 2, usize::MAX, |c, e| { c.nullable = false; small_int::<2>(c, e) }, interval).nulls(),
     def("isnull", 1, 1, |c, _| { c.ty = super::op::boolean(); c.nullable = false; Ok(()) }, |_, a, _| Ok(Value::bool(a[0].is_null()))).nulls(),
     def("any_value", 1, 1, |c, e| unified(c, &[0], e), |_, a, _| Ok(a[0].clone())).nulls(),
-    def("cast", 1, 1, |_, _| Ok(()), |c, a, e| cast::cast(&a[0], c.arg(0), &c.ty, e)).nulls(),
-    def("convert using", 1, 1, |_, _| Ok(()), |c, a, e| cast::convert_lossy(&a[0], c.arg(0), c.ty.collation, e).map(Value::Bytes)),
+    def("cast", 1, 1, |_, _| Ok(()), |c, a, e| cast::cast_as(&a[0], c.arg(0), c.data::<Type>().expect("cast_to binds it"), &c.text, e)).nulls(),
+    def("convert using", 1, 1, |_, _| Ok(()), using),
     def("md5", 1, 1, |c, e| ascii(c, 32, e), |c, a, e| Ok(made(c, &hex_text(&md5(Use::Mysql, bytes(c, a, 0, e)), false)))),
     def("sha1", 1, 1, |c, e| ascii(c, 40, e), |c, a, e| Ok(made(c, &hex_text(&sha1(Use::Mysql, bytes(c, a, 0, e)), false)))),
     def("sha", 1, 1, |c, e| ascii(c, 40, e), |c, a, e| Ok(made(c, &hex_text(&sha1(Use::Mysql, bytes(c, a, 0, e)), false)))),
@@ -49,7 +49,7 @@ pub(super) static DEFS: &[Def] = &[
     def("uuid_to_bin", 1, 2, |c, _| string(c, 16, Collation::BINARY), uuid_to_bin),
     def("bin_to_uuid", 1, 2, |c, e| ascii(c, 36, e), bin_to_uuid),
     def("inet_aton", 1, 1, |c, _| { c.ty = Type { length: 21, ..Type::int(Kind::BigInt, true) }; Ok(()) }, inet_aton),
-    def("inet_ntoa", 1, 1, |c, e| ascii(c, 15, e), |c, a, e| { let n = cast::to_i128(&a[0], c.arg(0), e)?; Ok(u32::try_from(n).map_or(Value::Null, |n| made(c, &Ipv4Addr::from(n).to_string()))) }),
+    def("inet_ntoa", 1, 1, |c, e| ascii(c, 15, e), inet_ntoa),
     def("inet6_aton", 1, 1, |c, _| string(c, 16, Collation::BINARY), inet6_aton),
     def("inet6_ntoa", 1, 1, |c, e| ascii(c, 39, e), inet6_ntoa),
     def("is_ipv4", 1, 1, small_int::<1>, |c, a, e| Ok(Value::bool(utf8(c, a, 0, e).parse::<Ipv4Addr>().is_ok()))),
@@ -70,9 +70,16 @@ pub(super) static DEFS: &[Def] = &[
     def("found_rows", 0, 0, |c, e| { c.nullable = false; small_int::<21>(c, e) }, |_, _, e| Ok(Value::Int(e.info.found_rows as i64))).vol(Volatility::Statement),
 ];
 
+/// Bytes that aren't text of the character set give NULL.
+fn using(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
+    let before = env.warnings.count;
+    let b = cast::convert_lossy(&a[0], c.arg(0), c.ty.collation, env)?;
+    Ok(if env.warnings.count > before { Value::Null } else { Value::Bytes(b) })
+}
+
 /// The result has the type these arguments have together.
 fn unified(c: &mut Call, which: &[usize], env: &Env) -> Result<()> {
-    if which.iter().any(|&i| c.arg(i).is_string() || matches!(c.arg(i).kind, Kind::Enum | Kind::Set)) {
+    if which.iter().any(|&i| c.arg(i).is_string() || matches!(c.arg(i).kind, Kind::Enum | Kind::Set | Kind::Json)) {
         c.mix_args(which, env)?;
     }
     c.ty = unify(which.iter().map(|&i| c.arg(i)), c.collation).unwrap_or_else(|| Type::new(Kind::Null));
@@ -85,7 +92,12 @@ fn unified(c: &mut Call, which: &[usize], env: &Env) -> Result<()> {
 
 /// Argument `i` as a value of the result's type.
 fn give(c: &Call, a: &[Value], i: usize, env: &mut Env) -> Result<Value> {
-    if c.arg(i) == &c.ty { Ok(a[i].clone()) } else { cast::cast(&a[i], c.arg(i), &c.ty, env) }
+    // IF and CASE leave a number the digits it has.
+    if c.ty.kind == Kind::Decimal && matches!(c.def.name, "if" | "case") {
+        return if a[i].is_null() { Ok(Value::Null) } else { cast::to_decimal(&a[i], c.arg(i), env).map(Value::Decimal) };
+    }
+    // Bytes among text stay bytes.
+    if c.arg(i) == &c.ty || c.arg(i).is_binary() && c.ty.is_string() { Ok(a[i].clone()) } else { cast::cast(&a[i], c.arg(i), &c.ty, env) }
 }
 
 fn first_of(c: &mut Call, env: &Env) -> Result<()> {
@@ -103,8 +115,15 @@ fn coalesce(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
 
 fn nullif_type(c: &mut Call, env: &Env) -> Result<()> {
     c.mix_args(&[0, 1], env)?;
-    c.data = Some(Arc::new(Comparator::new(c.arg(0), c.arg(1), c.collation)));
+    let k = c.collation;
+    c.data = Some(Arc::new(Comparator::new(&c.args[0], &c.args[1], k)));
     unified(c, &[0], env)?;
+    c.collation = c.ty.collation;
+    if c.ty.is_string() && k != Collation::BINARY && k.charset() != c.ty.charset() {
+        // In the character set it is compared in.
+        super::string::string(c, cast::text_width(c.arg(0)), k)?;
+        c.collation = k;
+    }
     if c.ty.is_integer() && c.ty.kind != Kind::BigInt {
         c.ty.kind = Kind::BigInt;
     }
@@ -117,7 +136,7 @@ fn nullif(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
     if cmp.compare(&a[0], &a[1], env)? == Some(Ordering::Equal) {
         return Ok(Value::Null);
     }
-    Ok(a[0].clone())
+    if c.ty.is_string() { text(c, a, 0, env).map(Value::Bytes) } else { Ok(a[0].clone()) }
 }
 
 /// `case(condition, result, …[, else])`; `CASE x WHEN y` is a condition `x = y`.
@@ -128,7 +147,7 @@ fn case_type(c: &mut Call, env: &Env) -> Result<()> {
         which.push(n - 1);
     }
     unified(c, &which, env)?;
-    c.nullable |= n % 2 == 0;
+    c.nullable |= n.is_multiple_of(2);
     Ok(())
 }
 
@@ -141,41 +160,31 @@ fn case(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
     if a.len() % 2 == 1 { give(c, a, a.len() - 1, env) } else { Ok(Value::Null) }
 }
 
-/// GREATEST and LEAST compare as numbers when every argument is one, as strings when all are
-/// strings, and otherwise as the types together would be.
+/// GREATEST and LEAST: as numbers when every argument is one, as dates when all are dates and
+/// times, otherwise as strings, two at a time, where one with a date is compared as a date.
 fn extreme_type(c: &mut Call, env: &Env) -> Result<()> {
-    let all: Vec<usize> = (0..c.args.len()).collect();
-    let dates = c.args.iter().any(|a| a.ty.has_date()) && c.args.iter().all(|a| a.ty.is_temporal() || a.ty.is_string());
-    unified(c, &all, env)?;
+    unified(c, &(0..c.args.len()).collect::<Vec<_>>(), env)?;
     c.nullable = c.args.iter().any(|a| a.nullable);
-    let by = if dates { Comparator::new(&Type::temporal(Kind::DateTime, 6), &Type::temporal(Kind::DateTime, 6), c.collation) } else { Comparator::same(&c.ty) };
-    c.data = Some(Arc::new(by));
+    c.data = Some(Arc::new(Comparator::same(&c.ty)));
     Ok(())
 }
 
 fn extreme(c: &Call, a: &[Value], env: &mut Env, want: Ordering) -> Result<Value> {
     let by = c.data::<Comparator>().expect("extreme binds it");
-    if by.by == As::DateTime && !c.ty.is_temporal() {
-        // Dates among strings: compared as dates, given as text.
-        let dt = Type::temporal(Kind::DateTime, 6);
-        let mut best: Option<(usize, Value)> = None;
-        for i in 0..a.len() {
-            let v = cast::cast(&a[i], c.arg(i), &dt, env)?;
-            let better = match &best {
-                None => true,
-                Some((_, b)) => by.compare(&v, b, env)? == Some(want),
-            };
-            if better {
-                best = Some((i, v));
-            }
-        }
-        return best.map_or(Ok(Value::Null), |(i, _)| give(c, a, i, env));
-    }
-    let mut best = give(c, a, 0, env)?;
+    let dates = !c.ty.is_temporal() && c.args.iter().any(|a| a.ty.has_date());
+    let (mut best, mut at) = (give(c, a, 0, env)?, 0);
     for i in 1..a.len() {
         let v = give(c, a, i, env)?;
-        if by.compare(&v, &best, env)? == Some(want) {
-            best = v;
+        let order = if dates && (c.arg(i).has_date() || c.arg(at).has_date()) {
+            // What is no date comes before every date.
+            let text = c.ty.clone();
+            let mut date = |v: &Value| cast::to_datetime(v, &text, env).map(Option::unwrap_or_default);
+            Some(date(&v)?.cmp(&date(&best)?))
+        } else {
+            by.compare(&v, &best, env)?
+        };
+        if order == Some(want) {
+            (best, at) = (v, i);
         }
     }
     Ok(best)
@@ -186,8 +195,8 @@ fn interval(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
         return Ok(Value::Int(-1));
     }
     let x = cast::to_f64(&a[0], c.arg(0), env)?;
-    for i in 1..a.len() {
-        if !a[i].is_null() && x < cast::to_f64(&a[i], c.arg(i), env)? {
+    for (i, v) in a.iter().enumerate().skip(1) {
+        if !v.is_null() && x < cast::to_f64(v, c.arg(i), env)? {
             return Ok(Value::Int(i as i64 - 1));
         }
     }
@@ -202,7 +211,10 @@ fn sha2(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
         0 | 256 => hex_text(&Sha256::digest(&b), false),
         384 => hex_text(&Sha384::digest(&b), false),
         512 => hex_text(&Sha512::digest(&b), false),
-        _ => return Ok(Value::Null),
+        _ => {
+            env.warn(1583, "Incorrect parameters in the call to native function 'sha2'");
+            return Ok(Value::Null);
+        }
     }))
 }
 
@@ -326,8 +338,18 @@ fn bin_to_uuid(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
     Ok(made(c, &uuid_text(&u)))
 }
 
+fn inet_ntoa(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
+    let n = cast::to_i128(&a[0], c.arg(0), env)?;
+    let Ok(n) = u32::try_from(n) else {
+        let s = c.shown_arg(0, a, env);
+        env.strict(1411, format!("Incorrect integer value: '{s}' for function inet_ntoa"))?;
+        return Ok(Value::Null);
+    };
+    Ok(made(c, &Ipv4Addr::from(n).to_string()))
+}
+
 fn wrong_address(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
-    let s = cast::shown(&bytes(c, a, 0, env), c.arg(0));
+    let s = c.shown_arg(0, a, env);
     env.strict(1411, format!("Incorrect string value: '{s}' for function {}", c.def.name))?;
     Ok(Value::Null)
 }

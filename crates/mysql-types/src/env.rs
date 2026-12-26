@@ -67,7 +67,9 @@ pub struct Env {
     pub max_allowed_packet: usize,
     pub group_concat_max_len: usize,
     pub default_week_format: u8,
-    /// The row a data-changing statement is at, for "at row N".
+    /// The table a data-changing statement writes, for the errors that name it.
+    pub table: String,
+    /// The row it is at, for "at row N".
     pub row: u64,
     pub info: SessionInfo,
     pub warnings: Warnings,
@@ -91,6 +93,7 @@ impl Default for Env {
             max_allowed_packet: 64 << 20,
             group_concat_max_len: 1024,
             default_week_format: 0,
+            table: String::new(),
             row: 1,
             info: SessionInfo::default(),
             warnings: Warnings::default(),

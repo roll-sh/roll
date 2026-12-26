@@ -5,6 +5,7 @@ use crate::collation::Collation;
 use crate::decimal::Decimal;
 use crate::env::Env;
 use crate::error::{Error, Result};
+use crate::func::Arg;
 use crate::json::Json;
 use crate::types::{Kind, Type};
 use crate::value::{Value, timestamp_local};
@@ -29,24 +30,34 @@ pub enum Coercibility {
     Ignorable = 6,
 }
 
+/// The error of collations that don't mix: 1267, 1270 and 1271 for two, three and more.
+pub fn illegal_mix(parts: &[(Collation, Coercibility)], what: &str) -> Error {
+    let one = |(c, s): &(Collation, Coercibility)| {
+        let s = match s {
+            Coercibility::Explicit => "EXPLICIT",
+            Coercibility::None => "NONE",
+            Coercibility::Implicit => "IMPLICIT",
+            Coercibility::System => "SYSCONST",
+            Coercibility::Literal => "COERCIBLE",
+            Coercibility::Numeric => "NUMERIC",
+            Coercibility::Ignorable => "IGNORABLE",
+        };
+        format!("({},{s})", c.name())
+    };
+    match parts {
+        [a, b] => Error::new(1267, format!("Illegal mix of collations {} and {} for operation '{what}'", one(a), one(b))),
+        [a, b, c] => Error::new(1270, format!("Illegal mix of collations {}, {}, {} for operation '{what}'", one(a), one(b), one(c))),
+        _ => Error::new(1271, format!("Illegal mix of collations for operation '{what}'")),
+    }
+}
+
 /// The collation two strings are compared or joined in. 1267 when they don't mix.
 pub fn mix(a: (Collation, Coercibility), b: (Collation, Coercibility), what: &str) -> Result<(Collation, Coercibility)> {
     use Coercibility::*;
     if a.0 == b.0 {
         return Ok((a.0, a.1.min(b.1)));
     }
-    let clash = || {
-        let name = |c: Coercibility| match c {
-            Explicit => "EXPLICIT",
-            None => "NONE",
-            Implicit => "IMPLICIT",
-            System => "SYSCONST",
-            Literal => "COERCIBLE",
-            Numeric => "NUMERIC",
-            Ignorable => "IGNORABLE",
-        };
-        Error::new(1267, format!("Illegal mix of collations ({},{}) and ({},{}) for operation '{what}'", a.0.name(), name(a.1), b.0.name(), name(b.1)))
-    };
+    let clash = || illegal_mix(&[a, b], what);
     // Binary strings win over text of the same strength or less.
     for (x, y) in [(a, b), (b, a)] {
         if x.0 == Collation::BINARY && x.1 <= y.1 {
@@ -91,7 +102,6 @@ pub enum As {
     Real,
     /// Strings of both sides brought into this collation.
     Str(Collation),
-    /// A string or number against a DATE, DATETIME or TIMESTAMP that isn't text.
     DateTime,
     Time,
     Json,
@@ -103,30 +113,14 @@ pub struct Comparator {
     pub by: As,
     a: Type,
     b: Type,
+    /// That side is a constant: a text there that is no date is an error, not just before all dates.
+    constant: [bool; 2],
 }
 
 impl Comparator {
     /// `collation` is what [`mix`] answered, for when both sides are strings.
-    pub fn new(a: &Type, b: &Type, collation: Collation) -> Comparator {
-        let textual = |t: &Type| t.is_string() || matches!(t.kind, Kind::Enum | Kind::Set);
-        let by = if a.kind == Kind::Null || b.kind == Kind::Null {
-            As::Null
-        } else if a.kind == Kind::Json || b.kind == Kind::Json {
-            As::Json
-        } else if a.has_date() || b.has_date() {
-            As::DateTime
-        } else if a.kind == Kind::Time || b.kind == Kind::Time {
-            As::Time
-        } else if textual(a) && textual(b) || a.kind == Kind::Geometry && b.kind == Kind::Geometry {
-            As::Str(collation)
-        } else if a.is_integer() && b.is_integer() {
-            As::Int
-        } else if (a.is_integer() || a.kind == Kind::Decimal) && (b.is_integer() || b.kind == Kind::Decimal) {
-            As::Decimal
-        } else {
-            As::Real
-        };
-        Comparator { by, a: a.clone(), b: b.clone() }
+    pub fn new(a: &Arg, b: &Arg, collation: Collation) -> Comparator {
+        Comparator { by: by(a, b, collation), a: a.ty.clone(), b: b.ty.clone(), constant: [a.value.is_some(), b.value.is_some()] }
     }
 
     /// Both sides of one type: ORDER BY, GROUP BY, DISTINCT, MIN and MAX.
@@ -142,7 +136,7 @@ impl Comparator {
             _ if t.is_string() || t.kind == Kind::Geometry => As::Str(t.collation),
             _ => As::Int,
         };
-        Comparator { by, a: t.clone(), b: t.clone() }
+        Comparator { by, a: t.clone(), b: t.clone(), constant: [false; 2] }
     }
 
     /// `None` when a side is NULL.
@@ -153,11 +147,10 @@ impl Comparator {
             (Value::Int(x), Value::Int(y)) if self.by == As::Int => return Ok(Some(x.cmp(y))),
             (Value::UInt(x), Value::UInt(y)) if self.by == As::Int => return Ok(Some(x.cmp(y))),
             (Value::Bytes(x), Value::Bytes(y)) => {
-                if let As::Str(c) = self.by {
-                    if self.a.charset() == c.charset() && self.b.charset() == c.charset() {
+                if let As::Str(c) = self.by
+                    && self.a.charset() == c.charset() && self.b.charset() == c.charset() {
                         return Ok(Some(c.compare(x, y)));
                     }
-                }
             }
             (Value::DateTime(x), Value::DateTime(y)) => return Ok(Some(x.cmp(y))),
             (Value::Timestamp(x), Value::Timestamp(y)) => return Ok(Some(x.cmp(y))),
@@ -178,8 +171,8 @@ impl Comparator {
                 c.compare(&x, &y)
             }
             As::DateTime => {
-                let x = date_side(a, &self.a, self.b.kind, env)?;
-                let y = date_side(b, &self.b, self.a.kind, env)?;
+                let x = date_side(a, &self.a, self.b.kind, self.constant[0], env)?;
+                let y = date_side(b, &self.b, self.a.kind, self.constant[1], env)?;
                 x.cmp(&y)
             }
             As::Time => {
@@ -193,12 +186,54 @@ impl Comparator {
     }
 }
 
-fn date_side(v: &Value, t: &Type, other: Kind, env: &mut Env) -> Result<crate::temporal::DateTime> {
+fn by(a: &Arg, b: &Arg, collation: Collation) -> As {
+    let (x, y) = (&a.ty, &b.ty);
+    let textual = |t: &Type| t.is_string() || matches!(t.kind, Kind::Enum | Kind::Set);
+    let exact = |t: &Type| t.is_integer() || t.kind == Kind::Decimal || t.literal_bits;
+    let numbers = if exact(x) && exact(y) || (exact(x) || x.is_temporal()) && (exact(y) || y.is_temporal()) { As::Decimal } else { As::Real };
+    if x.kind == Kind::Null || y.kind == Kind::Null {
+        return As::Null;
+    }
+    if x.kind == Kind::Json || y.kind == Kind::Json {
+        return As::Json;
+    }
+    if x.is_temporal() && y.is_temporal() {
+        return if x.kind == Kind::Time && y.kind == Kind::Time { As::Time } else { As::DateTime };
+    }
+    if x.is_temporal() || y.is_temporal() {
+        let (t, o) = if x.is_temporal() { (a, b) } else { (b, a) };
+        // A constant beside a column is read as the column's type if it can be.
+        let reads = |f: fn(&Value) -> bool| t.column && o.value.as_ref().is_some_and(f);
+        if o.ty.is_numeric() {
+            return match t.ty.kind {
+                Kind::Time if reads(cast::reads_as_time) => As::Time,
+                Kind::Time => numbers,
+                _ if reads(cast::reads_as_date) => As::DateTime,
+                _ => numbers,
+            };
+        }
+        return match t.ty.kind {
+            Kind::Time if reads(cast::reads_as_time) => As::Time,
+            Kind::Time => As::Str(collation),
+            _ => As::DateTime,
+        };
+    }
+    if textual(x) && textual(y) || x.kind == Kind::Geometry && y.kind == Kind::Geometry {
+        return As::Str(collation);
+    }
+    if x.is_integer() && y.is_integer() {
+        return As::Int;
+    }
+    // An integer column and a constant text of an integer: exact, past 2^53 too.
+    let whole = |c: &Arg, k: &Arg| c.column && c.ty.is_integer() && matches!(&k.value, Some(Value::Bytes(v)) if std::str::from_utf8(v).is_ok_and(|s| s.parse::<i128>().is_ok()));
+    if whole(a, b) || whole(b, a) { As::Decimal } else { numbers }
+}
+
+fn date_side(v: &Value, t: &Type, other: Kind, constant: bool, env: &mut Env) -> Result<crate::temporal::DateTime> {
     match v {
         Value::DateTime(d) => Ok(*d),
         Value::Timestamp(x) => Ok(timestamp_local(*x, &env.zone)),
-        // The server refuses a text that is no date here rather than guess (8.0.16 on).
-        _ => cast::to_datetime_checked(v, t, other, env),
+        _ => cast::to_datetime_checked(v, t, other, constant, env),
     }
 }
 
@@ -315,12 +350,14 @@ fn unify2(a: &Type, b: &Type, collation: Collation) -> Type {
     }
     // Anything else is a string wide enough for either's text.
     let chars = |t: &Type| if t.is_blob() { t.length / t.charset().max_len() } else { cast::text_width(t) };
-    let c = if a.is_binary() || b.is_binary() { Collation::BINARY } else { collation };
+    let c = if a.is_string() && b.is_string() || !(a.is_binary() || b.is_binary()) { collation } else { Collation::BINARY };
     if a.is_blob() || b.is_blob() || a.kind == Kind::Json || b.kind == Kind::Json {
         let bytes = [a, b].iter().map(|t| if t.is_blob() { t.length } else { cast::text_width(t).saturating_mul(c.charset().max_len()) }).max().unwrap_or(0);
-        return cast::text_type(bytes, c);
+        return cast::text_type(bytes.min(u32::MAX - 3), c);
     }
-    let n = chars(a).max(chars(b));
+    // Characters of the other set, as bytes.
+    let wide = |t: &Type| if c == Collation::BINARY && t.is_string() { chars(t).saturating_mul(t.charset().max_len()) } else { chars(t) };
+    let n = wide(a).max(wide(b));
     let both_char = a.kind == Kind::Char && b.kind == Kind::Char && a.length == b.length;
     Type::string(if both_char { Kind::Char } else { Kind::VarChar }, n, c)
 }

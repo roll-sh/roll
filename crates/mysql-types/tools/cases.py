@@ -19,7 +19,7 @@ def write(name, cases, most=None):
     cases = list(dict.fromkeys(cases))
     if most and len(cases) > most:
         cases = sorted(rnd.sample(cases, most))
-    open(f"{out}/gen-{name}.txt", "w").write("\n".join(cases) + "\n")
+    open(f"{out}/gen-{name}.txt", "w", encoding="utf-8").write("\n".join(cases) + "\n")
     print(name, len(cases))
 
 pairs = lambda a, b: itertools.product(a, b)
@@ -57,3 +57,35 @@ write("search", [f"{f}({a}, {b})" for f, a, b in itertools.product(["locate", "i
       [f"{a} like {b}" for a, b in pairs(mix, ["'h%'", "'%X%'", "'_é%'", "'%L_'", "''", "null"])])
 some = ["1", "2.50", "1e0", "'10'", "'b'", "date'2024-02-29'", "time'10:00:00'", "null", "18446744073709551615", "cast('[1]' as json)"]
 write("choose", [f"{f}({a}, {b}, {c})" for f, a, b, c in itertools.product(["if", "greatest", "least", "coalesce", "field", "interval", "concat_ws"], some, some, some)], 700)
+
+columns = ["tinyint", "tinyint unsigned", "int", "bigint unsigned", "decimal(5,2)", "decimal(5,2) unsigned", "float", "double", "double(5,2)", "bit(4)", "year", "date", "datetime", "datetime(3)", "timestamp",
+           "time", "time(1)", "char(3)", "varchar(3)", "binary(3)", "varbinary(3)", "tinytext", "varchar(3) character set latin1", "enum('a','b','3')", "set('a','b','c')", "json"]
+values = ["0", "1", "-1", "300", "18446744073709551615", "1.005", "-1234.5678", "999.995", "1.5e0", "2.5e0", "1e40", "''", "'abc'", "'abc  '", "'abcd'", "'12'", "'12x'", "' 7 '", "'1.6'", "'a,c'", "'a,x'", "'B'", "'3'",
+          "'日本'", "x'FF41'", "x'41'", "'2024-02-29'", "'2023-02-30'", "'2024-02-29 23:59:59.9999'", "'0000-00-00'", "'2024-00-10'", "'1969-12-31'", "20240229", "101112", "'10:11:12.55'", "'900:00:00'", "'garbage'",
+          "timestamp'2024-02-29 13:14:15.5'", "time'10:11:12'", "'{\"a\": 1}'", "'{a}'", "cast('[1]' as json)", "cast('5' as json)", "true", "'99'", "'5'", "2155", "70"]
+write("store", [f"{m}{c} <- {v}" for m, c, v in itertools.product(["", "loose "], columns, values)], 1800)
+aggregates = ["count(c)", "sum(c)", "avg(c)", "min(c)", "max(c)", "bit_and(c)", "bit_or(c)", "bit_xor(c)", "std(c)", "stddev_samp(c)", "var_pop(c)", "var_samp(c)", "group_concat(c)", "json_arrayagg(c)", "json_objectagg(c,c)"]
+lists = [("signed", "1 | 2 | 2 | null | -5"), ("unsigned", "18446744073709551615 | 1"), ("decimal(10,3)", "1.5 | 2.25 | 3.001"), ("double", "1.5 | 2.5 | 1e10"), ("char", "'b' | 'A' | 'é' | null"), ("char", "'1' | '2x'"),
+         ("date", "'2024-02-29' | '2023-01-01'"), ("time", "'10:00:00' | '-01:00:00'"), ("datetime(2)", "'2024-02-29 01:02:03.45'"), ("json", "'[1]' | '2' | '\"x\"'"), ("signed", "null | null"), ("binary(2)", "'ab' | 'cd'"), ("signed", "7")]
+write("aggregate", [f"{a} {t} <- {v}" for a, (t, v) in pairs(aggregates, lists)])
+collations = ["utf8mb4_0900_ai_ci", "utf8mb4_0900_as_ci", "utf8mb4_0900_as_cs", "utf8mb4_0900_bin", "utf8mb4_bin", "utf8mb4_general_ci", "utf8mb4_unicode_ci", "utf8mb4_unicode_520_ci"]
+letters = ["a", "A", "á", "ä", "b", "ß", "s", "ss", "S", " ", "  ", "-", "1", "é", "e", "É", "ñ", "n", "ø", "o", "ł", "l", "ı", "i", "İ", "я", "Я", "ё", "е", "ﬁ", "f", "中", "国", "가", "각", "😀", "🍣", "😁", "\u0301", "ا", "أ", "क", "Σ", "ς", "σ", "ｱ", "ア", "あ"]
+word = lambda: "".join(rnd.choice(letters) for _ in range(rnd.randint(0, 3)))
+write("collate", [f"strcmp('{a}' collate {c}, '{b}')" for c in collations for a, b in ((word(), word()) for _ in range(130))] + [f"weight_string('{word()}' collate {c})" for c in collations for _ in range(25)] +
+      [f"'{a}' like '{b}%' collate {c}" for c in collations for a, b in ((word(), word()) for _ in range(12))])
+bytes_ = ["latin1_swedish_ci", "latin1_general_cs", "latin1_german1_ci", "cp1251_general_ci", "cp1250_general_ci", "latin2_general_ci", "greek_general_ci", "koi8r_general_ci", "cp1256_general_ci", "ascii_general_ci"]
+write("bytes", [f"{f}(convert('{w}' using {c.split('_')[0]}) collate {c})" for c in bytes_ for f in ["upper", "lower", "hex", "weight_string", "char_length"] for w in ["aÉß ", "яЖ", "Ωσ", "łŐ", "€a", "ا"]])
+
+# Expressions in expressions: what a function makes of another's result and its type.
+NUM = [lambda d: f"({gen(d)} {rnd.choice('+-*/%')} {gen(d)})", lambda d: f"{rnd.choice(['abs', 'floor', 'ceil', 'round', 'sign', 'length', 'char_length', 'crc32', 'bit_count'])}({gen(d)})",
+       lambda d: f"round({gen(d)}, {rnd.randint(-2, 4)})", lambda d: f"truncate({gen(d)}, {rnd.randint(-2, 4)})", lambda d: f"cast({gen(d)} as {rnd.choice(['signed', 'decimal(12,3)', 'double'])})", lambda d: f"({gen(d)} {rnd.choice(['=', '<', '>=', '<=>', 'and', 'or'])} {gen(d)})"]
+STR = [lambda d: f"concat({gen(d)}, {gen(d)})", lambda d: f"{rnd.choice(['left', 'right', 'substring', 'repeat'])}({gen(d)}, {rnd.randint(0, 5)})", lambda d: f"{rnd.choice(['upper', 'reverse', 'trim', 'hex', 'lower'])}({gen(d)})",
+       lambda d: f"lpad({gen(d)}, {rnd.randint(1, 12)}, '*')", lambda d: f"cast({gen(d)} as char)", lambda d: f"replace({gen(d)}, {gen(d)}, 'x')", lambda d: f"concat_ws('-', {gen(d)}, {gen(d)})"]
+ANY = [lambda d: f"if({gen(d)}, {gen(d)}, {gen(d)})", lambda d: f"coalesce({gen(d)}, {gen(d)})", lambda d: f"ifnull({gen(d)}, {gen(d)})", lambda d: f"case when {gen(d)} then {gen(d)} else {gen(d)} end", lambda d: f"greatest({gen(d)}, {gen(d)})", lambda d: f"nullif({gen(d)}, {gen(d)})"]
+DAY = [lambda d: f"(date'2024-02-29' + interval {rnd.randint(-40, 40)} {rnd.choice(['day', 'month', 'hour'])})", lambda d: f"cast({rnd.choice(TEXTS + DATES[:4])} as date)", lambda d: f"makedate(2024, {rnd.randint(1, 366)})", lambda d: f"sec_to_time({gen(d)})"]
+LEAF = ["0", "1", "2.50", "-3", "7e0", "1.25", "'abc'", "'12'", "'é'", "null", "true", "10", "0.1", "date'2024-01-31'", "time'10:20:30'", "'2024-02-29'"]
+def gen(d):
+    if d <= 0 or rnd.random() < 0.2:
+        return rnd.choice(LEAF)
+    return rnd.choice(rnd.choice([NUM, NUM, STR, STR, ANY, DAY]))(d - 1)
+write("nested", [gen(3) for _ in range(6000)], 2500)

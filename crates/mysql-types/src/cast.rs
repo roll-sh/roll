@@ -104,7 +104,7 @@ pub fn to_f64(v: &Value, t: &Type, env: &mut Env) -> Result<f64> {
         Value::Bytes(b) if t.literal_bits => literal_number(b) as f64,
         Value::Bytes(b) => {
             let (r, all) = parse_real(&ascii(b, t));
-            if !all {
+            if !all && !b.is_empty() {
                 incorrect(env, "DOUBLE", b, t)?;
             }
             r
@@ -135,7 +135,7 @@ pub fn to_decimal(v: &Value, t: &Type, env: &mut Env) -> Result<Decimal> {
         Value::Int(n) => (*n).into(),
         Value::UInt(n) => (*n).into(),
         Value::Decimal(d) => *d,
-        Value::Real(r) => Decimal::from_f64(*r).unwrap_or_else(|| if *r < 0.0 { Decimal::max(65, 0).neg() } else { Decimal::max(65, 0) }),
+        Value::Real(r) => Decimal::from_f64(*r).unwrap_or_else(|| if *r < 0.0 { -Decimal::max(65, 0) } else { Decimal::max(65, 0) }),
         Value::DateTime(d) if t.kind == Kind::Date => d.date_number().into(),
         Value::DateTime(_) | Value::Timestamp(_) => {
             let d = local(v, env);
@@ -180,15 +180,8 @@ pub fn to_i128(v: &Value, t: &Type, env: &mut Env) -> Result<i128> {
         Value::Null => 0,
         Value::Int(n) => *n as i128,
         Value::UInt(n) => *n as i128,
-        Value::Real(r) => {
-            let x = r.round_ties_even();
-            let (lo, hi) = (i64::MIN as i128, u64::MAX as i128);
-            let n = (x as i128).clamp(lo, hi);
-            if x < lo as f64 || x > hi as f64 {
-                env.strict(1292, format!("Truncated incorrect INTEGER value: '{}'", crate::value::real_text(*r)))?;
-            }
-            n
-        }
+        // Past BIGINT's ends a double is its end, without a word.
+        Value::Real(r) => (r.round_ties_even() as i128).clamp(i64::MIN as i128, i64::MAX as i128),
         Value::Decimal(_) | Value::DateTime(_) | Value::Timestamp(_) | Value::Time(_) => {
             let d = to_decimal(v, t, env)?;
             let n = d.to_i128().unwrap_or(if d.is_negative() { i128::MIN } else { i128::MAX });
@@ -221,6 +214,13 @@ pub fn to_i128(v: &Value, t: &Type, env: &mut Env) -> Result<i128> {
     })
 }
 
+/// The 64 bits `&`, `|` and their like work on.
+pub fn to_bits(v: &Value, t: &Type, env: &mut Env) -> Result<u64> {
+    let n = to_i128(v, t, env)?;
+    // A decimal goes through BIGINT.
+    Ok(if matches!(v, Value::Decimal(_)) { n.min(i64::MAX as i128) as u64 } else { n as u64 })
+}
+
 /// As a signed argument of a function (a position, a count): clamped to BIGINT.
 pub fn to_i64(v: &Value, t: &Type, env: &mut Env) -> Result<i64> {
     Ok(to_i128(v, t, env)?.min(i64::MAX as i128) as i64)
@@ -237,11 +237,7 @@ pub fn to_bool(v: &Value, t: &Type, env: &mut Env) -> Result<Option<bool>> {
         Value::DateTime(d) => !d.is_zero(),
         Value::Timestamp(x) => *x != 0,
         Value::Time(x) => x.0 != 0,
-        Value::Json(j) => match &**j {
-            Json::Bool(b) => *b,
-            j => !matches!(j.number(), Some(n) if n.as_f64() == 0.0),
-        },
-        Value::Bytes(_) => to_f64(v, t, env)? != 0.0,
+        Value::Json(_) | Value::Bytes(_) => to_f64(v, t, env)? != 0.0,
     }))
 }
 
@@ -305,7 +301,7 @@ fn local(v: &Value, env: &Env) -> DateTime {
 /// Whether `sql_mode` lets a date be: zero parts, and days a month hasn't got.
 fn allowed(d: &DateTime, env: &Env) -> bool {
     if d.is_zero_date() {
-        return !env.mode.no_zero_date || !d.is_zero();
+        return !env.mode.no_zero_date;
     }
     if d.has_zero_part() {
         return !env.mode.no_zero_in_date && d.month <= 12 && d.day <= 31;
@@ -321,6 +317,7 @@ pub fn to_datetime(v: &Value, t: &Type, env: &mut Env) -> Result<Option<DateTime
 /// [`to_datetime`], where what's after the value is a wrong `kind`.
 fn datetime_for(v: &Value, t: &Type, kind: &str, env: &mut Env) -> Result<Option<DateTime>> {
     match read_datetime(v, t, env) {
+        None if matches!(v, Value::Json(_)) => json_is_no_date(env).map(|_| None),
         Some((d, truncated)) => {
             if truncated {
                 let s = shown(&to_text(v, t, env), t);
@@ -337,19 +334,37 @@ fn datetime_for(v: &Value, t: &Type, kind: &str, env: &mut Env) -> Result<Option
     }
 }
 
-/// For a comparison with a date: what isn't one is an error (1525). `kind` is the date's type.
-pub fn to_datetime_checked(v: &Value, t: &Type, kind: Kind, env: &mut Env) -> Result<DateTime> {
-    let kind = if kind == Kind::Date { "DATE" } else { "DATETIME" };
-    match read_datetime(v, t, env) {
-        Some((d, truncated)) => {
-            if truncated {
-                let s = shown(&to_text(v, t, env), t);
-                env.warn(1292, format!("Incorrect {kind} value: '{s}'"));
-            }
+/// For a comparison with a date: a constant that isn't one is an error (1525), another value
+/// comes before every date. `kind` is the date's type.
+pub fn to_datetime_checked(v: &Value, t: &Type, kind: Kind, constant: bool, env: &mut Env) -> Result<DateTime> {
+    let (upper, lower) = if kind == Kind::Date { ("DATE", "date") } else { ("DATETIME", "datetime") };
+    let read = read_datetime(v, t, env);
+    if let Some((d, false)) = read {
+        return Ok(d);
+    }
+    let s = shown(&to_text(v, t, env), t);
+    match read {
+        Some((d, _)) => {
+            env.warn(1292, format!("Truncated incorrect {lower} value: '{s}'"));
             Ok(d)
         }
-        None => Err(Error::new(1525, format!("Incorrect {kind} value: '{}'", shown(&to_text(v, t, env), t)))),
+        None if constant => Err(Error::new(1525, format!("Incorrect {upper} value: '{s}'"))),
+        None => {
+            env.warn(1292, format!("Incorrect datetime value: '{s}'"));
+            Ok(DateTime::ZERO)
+        }
     }
+}
+
+/// A constant that is a date or a date and time: a comparison with a column reads it so.
+pub(crate) fn reads_as_date(v: &Value) -> bool {
+    let t = Type::varchar(0, Collation::DEFAULT);
+    matches!(read_datetime(v, &t, &mut Env::default()), Some((_, false)))
+}
+
+pub(crate) fn reads_as_time(v: &Value) -> bool {
+    let t = Type::varchar(0, Collation::DEFAULT);
+    matches!(read_time(v, &t, &Env::default()), Some((_, false)))
 }
 
 fn from_parsed(text: &[u8], env: &mut Env) -> Option<(DateTime, bool)> {
@@ -421,6 +436,7 @@ pub fn to_time(v: &Value, t: &Type, env: &mut Env) -> Result<Option<Time>> {
             Ok(Some(c))
         }
         None if v.is_null() => Ok(None),
+        None if matches!(v, Value::Json(_)) => json_is_no_date(env).map(|_| None),
         None => {
             let s = shown(&to_text(v, t, env), t);
             env.strict(1292, format!("Truncated incorrect time value: '{s}'"))?;
@@ -436,7 +452,7 @@ fn read_time(v: &Value, t: &Type, env: &Env) -> Option<(Time, bool)> {
         Value::DateTime(_) | Value::Timestamp(_) => Some((Time(local(v, env).time_part()), false)),
         Value::Bytes(b) => temporal::parse_time(&ascii(b, t)).map(|p| (p.value, p.truncated)),
         Value::Int(n) => temporal::time_of_number(*n).map(|x| (x, false)),
-        Value::UInt(n) => temporal::time_of_number(i64::try_from(*n).ok()?).map(|x| (x, false)),
+        Value::UInt(n) => temporal::time_of_number(*n as i64).map(|x| (x, false)),
         Value::Decimal(_) | Value::Real(_) => {
             let d = match v {
                 Value::Real(r) => Decimal::from_f64(*r)?,
@@ -461,6 +477,8 @@ fn read_time(v: &Value, t: &Type, env: &Env) -> Option<(Time, bool)> {
 pub fn to_json_scalar(v: &Value, t: &Type, env: &mut Env) -> Result<Arc<Json>> {
     Ok(Arc::new(match v {
         Value::Null => Json::Null,
+        // TRUE and FALSE, and what a condition gives.
+        Value::Int(n) if t.kind == Kind::BigInt && t.length == 1 => Json::Bool(*n != 0),
         Value::Int(n) => Json::Int(*n),
         Value::UInt(n) => match t.kind {
             Kind::Bit => Json::Opaque(16, crate::value::bit_bytes(*n, t.length)),
@@ -495,13 +513,10 @@ fn protocol_type(t: &Type) -> u8 {
     }
 }
 
-/// `CAST(text AS JSON)` and storing into a JSON column: a text is parsed.
+/// Storing into a JSON column: a text is parsed, bytes can't be one.
 pub fn to_json(v: &Value, t: &Type, env: &mut Env) -> Result<Arc<Json>> {
     match v {
-        Value::Bytes(b) if t.is_binary() => {
-            let _ = b;
-            Err(Error::new(3144, "Cannot create a JSON value from a string with CHARACTER SET 'binary'."))
-        }
+        Value::Bytes(_) if t.is_binary() => Err(Error::new(3144, "Cannot create a JSON value from a string with CHARACTER SET 'binary'.")),
         Value::Bytes(b) if t.is_string() => Json::parse(&t.charset().decode_lossy(b)).map(Arc::new),
         _ => to_json_scalar(v, t, env),
     }
@@ -524,44 +539,68 @@ pub fn text_type(bytes: u32, c: Collation) -> Type {
         0..=255 => (Kind::TinyText, 255),
         256..=65_535 => (Kind::Text, 65_535),
         65_536..=16_777_215 => (Kind::MediumText, 16_777_215),
-        _ => (Kind::LongText, u32::MAX),
+        _ => (Kind::LongText, bytes),
     };
     Type::string(kind, length, c)
 }
 
 /// `CAST(v AS to)`, and the conversion of results that must be of one type. NULL stays.
 pub fn cast(v: &Value, from: &Type, to: &Type, env: &mut Env) -> Result<Value> {
+    cast_as(v, from, to, "cast", env)
+}
+
+/// [`cast`]; `what` is the expression, for messages that name it.
+pub fn cast_as(v: &Value, from: &Type, to: &Type, what: &str, env: &mut Env) -> Result<Value> {
     if v.is_null() {
         return Ok(Value::Null);
     }
     Ok(match to.kind {
         Kind::Null => Value::Null,
         _ if to.is_integer() && to.kind != Kind::Year && to.kind != Kind::Bit => {
+            let before = env.warnings.count;
             let n = to_i128(v, from, env)?;
+            let whole = env.warnings.count == before;
             if to.unsigned {
-                if n < 0 && matches!(v, Value::Bytes(_)) {
+                if n < 0 && whole && matches!(v, Value::Bytes(_)) {
                     env.warn(1105, "Cast to unsigned converted negative integer to its positive complement");
                 }
                 Value::UInt(n as u64)
             } else {
-                if n > i64::MAX as i128 && matches!(v, Value::Bytes(_)) {
+                if n > i64::MAX as i128 && whole && matches!(v, Value::Bytes(_)) {
                     env.warn(1105, "Cast to signed converted positive out-of-range integer to its negative complement");
+                }
+                if let (Value::Decimal(d), true) = (v, n > i64::MAX as i128) {
+                    if whole {
+                        env.strict(1292, format!("Truncated incorrect DECIMAL value: '{d}'"))?;
+                    }
+                    return Ok(Value::Int(i64::MAX));
                 }
                 Value::Int(n as i64)
             }
         }
         Kind::Year => {
-            let n = match read_datetime(v, from, env) {
-                Some((d, _)) if from.is_temporal() => d.year as i128,
-                _ => to_i128(v, from, env)?,
-            };
-            match year_of(n, matches!(v, Value::Bytes(_))) {
-                Some(y) => Value::UInt(y),
-                None => {
-                    env.warn(1292, format!("Truncated incorrect YEAR value: '{n}'"));
-                    Value::Null
-                }
+            if from.is_temporal() {
+                return Ok(read_datetime(v, from, env).map_or(Value::Null, |(d, _)| Value::UInt(d.year as u64)));
             }
+            let shown = |env: &Env| shown(&to_text(v, from, env), from);
+            let (n, all, text) = match v {
+                Value::Bytes(b) if !from.literal_bits => {
+                    let (n, all) = parse_int(&ascii(b, from));
+                    if n <= 0 && !all {
+                        let s = shown(env);
+                        env.warn(1525, format!("Incorrect YEAR value: '{s}'"));
+                        return Ok(Value::Null);
+                    }
+                    (n, all, true)
+                }
+                _ => (to_i128(v, from, env)?, true, false),
+            };
+            let year = year_of(n, text);
+            if year.is_none() || !all {
+                let s = shown(env);
+                env.warn(1292, format!("Truncated incorrect YEAR value: '{s}'"));
+            }
+            year.map_or(Value::Null, Value::UInt)
         }
         Kind::Bit => Value::UInt(to_i128(v, from, env)? as u64),
         Kind::Decimal => {
@@ -570,12 +609,17 @@ pub fn cast(v: &Value, from: &Type, to: &Type, env: &mut Env) -> Result<Value> {
             if r.fits(to.length, to.scale) && !(to.unsigned && r.is_negative()) {
                 Value::Decimal(r)
             } else {
-                let what = shown(&to_text(v, from, env), from);
                 env.strict(1264, format!("Out of range value for column '{what}' at row {}", env.row))?;
                 Value::Decimal(clamp_decimal(&r, to))
             }
         }
-        Kind::Float => Value::Real(to_f64(v, from, env)? as f32 as f64),
+        Kind::Float => {
+            let r = to_f64(v, from, env)?;
+            if r.abs() > f32::MAX as f64 {
+                return Err(Error::new(1690, format!("DOUBLE value is out of range in '{what}'")));
+            }
+            Value::Real(r as f32 as f64)
+        }
         Kind::Double => Value::Real(to_f64(v, from, env)?),
         Kind::Date => match datetime_for(v, from, "date", env)? {
             Some(d) => Value::DateTime(d.date_part()),
@@ -595,6 +639,8 @@ pub fn cast(v: &Value, from: &Type, to: &Type, env: &mut Env) -> Result<Value> {
             Some(x) => Value::Time(Time(x.round(to.scale, env.mode.time_truncate_fractional).0.clamp(-MAX_TIME, MAX_TIME))),
             None => Value::Null,
         },
+        // Bytes become an opaque value here, which a column refuses.
+        Kind::Json if from.is_binary() => Value::Json(to_json_scalar(v, from, env)?),
         Kind::Json => Value::Json(to_json(v, from, env).map_err(|e| in_function(e, "cast_as_json"))?),
         Kind::Geometry => match v {
             Value::Bytes(_) => v.clone(),
@@ -673,7 +719,7 @@ fn clamp_decimal(d: &Decimal, t: &Type) -> Decimal {
     let max = Decimal::max(t.length, t.scale);
     match (d.is_negative(), t.unsigned) {
         (true, true) => Decimal::from_i128(0, t.scale),
-        (true, false) => max.neg(),
+        (true, false) => -max,
         _ => max,
     }
 }
@@ -715,13 +761,13 @@ pub fn store(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) -> Re
                         env.strict(1366, m)?;
                         0
                     } else {
-                        if !trim(&s[len..]).is_empty() {
+                        let n = Decimal::parse_clamped(&s[..len]).map_or(0, |(d, _, _)| whole(&d));
+                        let (lo, hi) = to.int_range();
+                        // Out of range says more than what was cut off.
+                        if !trim(&s[len..]).is_empty() && (lo as i128..=hi as i128).contains(&n) {
                             cut(env)?;
                         }
-                        match Decimal::parse_clamped(&s[..len]) {
-                            Some((d, _, _)) => whole(&d),
-                            None => 0,
-                        }
+                        n
                     }
                 }
                 Value::Real(r) => r.round_ties_even() as i128,
@@ -735,20 +781,30 @@ pub fn store(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) -> Re
             }
             if to.unsigned { Value::UInt(c as u64) } else { Value::Int(c as i64) }
         }
+        Kind::Year | Kind::Bit if matches!(v, Value::Json(_)) => {
+            return store(&Value::Bytes(to_text(v, from, env)), &Type::varchar(0, Collation::UTF8MB4_BIN), to, name, env);
+        }
         Kind::Year => {
+            let mut zero = false;
             let (n, text) = match v {
                 Value::Bytes(b) => {
-                    let (n, all) = parse_int(&ascii(b, from));
-                    if !all {
+                    let a = ascii(b, from);
+                    let s = a.trim_ascii_start();
+                    let len = number_len(s);
+                    if len == 0 {
                         let m = format!("Incorrect integer value: '{}' {}", shown(b, from), at(env));
                         env.strict(1366, m)?;
+                        zero = true;
+                    } else if !trim(&s[len..]).is_empty() {
+                        cut(env)?;
                     }
-                    (n, trim(b).len() < 4)
+                    (Decimal::parse_clamped(&s[..len]).map_or(0, |(d, _, _)| whole(&d)), trim(b).len() < 4)
                 }
-                Value::DateTime(_) | Value::Timestamp(_) => (local(v, env).year as i128, false),
-                _ => (to_i128(v, from, env)?, false),
+                _ if from.is_temporal() => (read_datetime(v, from, env).map_or(0, |(d, _)| d.year as i128), false),
+                _ => (cut_to_whole(v, from, env)?, false),
             };
             match year_of(n, text) {
+                _ if zero => Value::UInt(0),
                 Some(y) => Value::UInt(y),
                 None => {
                     range(env)?;
@@ -762,14 +818,14 @@ pub fn store(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) -> Re
                     let sig = b.iter().skip_while(|x| **x == 0).count();
                     if sig > 8 { None } else { Some(b[b.len() - sig..].iter().fold(0u64, |n, x| n << 8 | *x as u64)) }
                 }
-                _ => Some(to_i128(v, from, env)? as u64),
+                _ => Some(cut_to_whole(v, from, env)? as u64),
             };
             let max = to.int_range().1;
             match n.filter(|n| *n <= max) {
                 Some(n) => Value::UInt(n),
+                None if env.writing && env.mode.strict => return Err(Error::new(1406, format!("Data too long {}", at(env)))),
                 None => {
-                    let m = format!("Data too long {}", at(env));
-                    env.strict(1406, m)?;
+                    range(env)?;
                     Value::UInt(max)
                 }
             }
@@ -820,7 +876,10 @@ pub fn store(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) -> Re
                         }
                         Some((d, n, false)) => {
                             if !trim(&s[n..]).is_empty() {
-                                cut(env)?;
+                                if env.writing && env.mode.strict {
+                                    return Err(Error::new(1366, format!("Incorrect decimal value: '{}' {}", shown(b, from), at(env))));
+                                }
+                                note(env);
                             }
                             d
                         }
@@ -851,6 +910,17 @@ pub fn store(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) -> Re
             };
             let zero = |to: &Type| if to.kind == Kind::Timestamp { Value::Timestamp(0) } else { Value::DateTime(DateTime::ZERO) };
             let bad = |env: &mut Env| -> Result<()> {
+                if !(env.writing && env.mode.strict) {
+                    // Something like a date is out of range; anything else is cut off.
+                    let like = match v {
+                        Value::Bytes(b) => temporal::parse_datetime(&ascii(b, from)).is_some(),
+                        Value::Int(n) => *n < 0,
+                        Value::Decimal(d) => d.is_negative(),
+                        Value::Real(r) => *r < 0.0,
+                        _ => true,
+                    };
+                    return if like { range(env) } else { cut(env) };
+                }
                 let s = shown(&to_text(v, from, env), from);
                 let m = format!("Incorrect {what} value: '{s}' {}", at(env));
                 env.strict(1292, m)
@@ -858,7 +928,11 @@ pub fn store(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) -> Re
             if let (Value::Timestamp(x), Kind::Timestamp) = (v, to.kind) {
                 return Ok(Value::Timestamp(round_micros(*x, to.scale, env.mode.time_truncate_fractional)));
             }
-            let Some((d, truncated)) = read_datetime(v, from, env) else {
+            let read = read_datetime(v, from, env);
+            if read.is_none() && matches!(v, Value::Json(_)) {
+                return json_is_no_date(env);
+            }
+            let Some((d, truncated)) = read else {
                 bad(env)?;
                 return Ok(zero(to));
             };
@@ -866,10 +940,15 @@ pub fn store(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) -> Re
                 cut(env)?;
             }
             if to.kind == Kind::Date {
-                if d.time_part() != 0 && !matches!(v, Value::Time(_)) {
+                // 23:59:59.9 is the next day.
+                let whole = d.round(0, env.mode.time_truncate_fractional).unwrap_or(d);
+                if from.is_temporal() && from.kind != Kind::Time && d.time_part() != 0 {
+                    let m = format!("Incorrect date value: '{}' {}", whole.text(0), at(env));
+                    env.warnings.push(Level::Note, 1292, m);
+                } else if d.time_part() != 0 && !matches!(v, Value::Time(_)) {
                     note(env);
                 }
-                return Ok(Value::DateTime(d.date_part()));
+                return Ok(Value::DateTime(whole.date_part()));
             }
             let Some(d) = d.round(to.scale, env.mode.time_truncate_fractional) else {
                 bad(env)?;
@@ -893,14 +972,37 @@ pub fn store(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) -> Re
             Value::Timestamp(utc)
         }
         Kind::Time => {
-            let Some((x, truncated)) = read_time(v, from, env) else {
+            if matches!(v, Value::Bytes(b) if b.is_empty()) {
+                return Ok(Value::Time(Time(0)));
+            }
+            let read = read_time(v, from, env);
+            if read.is_none() && matches!(v, Value::Json(_)) {
+                return json_is_no_date(env);
+            }
+            // A number that is no time is past TIME's end.
+            let number = from.is_numeric();
+            let end = Time(MAX_TIME + 1);
+            let (x, truncated) = match read {
+                Some((x, _)) if number && matches!(v, Value::UInt(n) if *n > i64::MAX as u64) => (Time(x.0.abs().max(end.0)), false),
+                Some(r) => r,
+                // '70' has no such minutes: past the end only when it is.
+                None if number && to_f64(v, from, env)?.abs() <= 8_385_959.0 => (Time(0), true),
+                None if number => (end, false),
+                None => (Time(0), true),
+            };
+            if truncated || x.0.abs() > MAX_TIME {
                 let s = shown(&to_text(v, from, env), from);
                 let m = format!("Incorrect time value: '{s}' {}", at(env));
-                env.strict(1292, m)?;
-                return Ok(Value::Time(Time(0)));
-            };
-            if truncated {
-                cut(env)?;
+                if env.writing && env.mode.strict {
+                    return Err(Error::new(1292, m));
+                }
+                if read.is_none() && !number {
+                    env.warn(1292, m);
+                    return Ok(Value::Time(Time(0)));
+                }
+                if truncated {
+                    cut(env)?;
+                }
             }
             if from.has_date() && local(v, env).date_part() != DateTime::ZERO {
                 note(env);
@@ -916,11 +1018,11 @@ pub fn store(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) -> Re
             let members = to.members.as_deref().unwrap_or(&[]);
             let n = match v {
                 Value::Int(_) | Value::UInt(_) | Value::Real(_) | Value::Decimal(_) if !matches!(from.kind, Kind::Enum | Kind::Set) => {
-                    let n = to_i128(v, from, env)?;
+                    let n = cut_to_whole(v, from, env)?;
                     if n >= 1 && n <= members.len() as i128 { Some(n as u64) } else { None }
                 }
                 _ => {
-                    let b = convert_lossy(v, from, to.collation, env)?;
+                    let b = member_text(v, from, to, env)?;
                     let cs = to.charset();
                     let end = trimmed(&b, cs);
                     members.iter().position(|m| to.collation.eq(m, &b[..end])).map(|i| i as u64 + 1).or_else(|| {
@@ -943,11 +1045,11 @@ pub fn store(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) -> Re
             let all = if members.len() >= 64 { u64::MAX } else { (1 << members.len()) - 1 };
             let (bits, ok) = match v {
                 Value::Int(_) | Value::UInt(_) | Value::Real(_) | Value::Decimal(_) if !matches!(from.kind, Kind::Enum | Kind::Set) => {
-                    let n = to_i128(v, from, env)? as u64;
+                    let n = cut_to_whole(v, from, env)? as u64;
                     (n & all, n & !all == 0)
                 }
                 _ => {
-                    let b = convert_lossy(v, from, to.collation, env)?;
+                    let b = member_text(v, from, to, env)?;
                     set_bits(&b, to, members, all)
                 }
             };
@@ -957,18 +1059,18 @@ pub fn store(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) -> Re
             Value::UInt(bits)
         }
         Kind::Json => {
-            if from.is_string() || !matches!(v, Value::Json(_)) {
-                let j = to_json(v, from, env).map_err(|mut e| {
-                    if e.code == 3140 {
-                        e.message.pop();
-                        e.message.push_str(&format!(" in value for column '{name}'."));
-                    }
-                    e
-                })?;
-                Value::Json(j)
-            } else {
-                v.clone()
-            }
+            let read = match v {
+                Value::Json(_) => return Ok(v.clone()),
+                Value::Bytes(_) => to_json(v, from, env),
+                _ => Err(Error::new(3140, "Invalid JSON text: \"not a JSON text, may need CAST\" at position 0.")),
+            };
+            Value::Json(read.map_err(|mut e| {
+                if e.code == 3140 {
+                    e.message.pop();
+                    e.message.push_str(&format!(" in value for column '{}.{name}'.", env.table));
+                }
+                e
+            })?)
         }
         Kind::Geometry => match v {
             Value::Bytes(_) if from.kind == Kind::Geometry => v.clone(),
@@ -976,6 +1078,27 @@ pub fn store(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) -> Re
         },
         _ => Value::Bytes(store_string(v, from, to, name, env)?),
     })
+}
+
+/// A text as ENUM and SET look for it; bytes stay bytes.
+fn member_text(v: &Value, from: &Type, to: &Type, env: &mut Env) -> Result<Bytes> {
+    if from.is_binary() { Ok(to_text(v, from, env)) } else { convert_lossy(v, from, to.collation, env) }
+}
+
+/// A document that is no date: an error, or NULL.
+fn json_is_no_date(env: &mut Env) -> Result<Value> {
+    let row = env.row;
+    env.strict(3156, format!("Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json at row {row}"))?;
+    Ok(Value::Null)
+}
+
+/// A number without its fraction: what ENUM, SET, BIT and YEAR take of it.
+fn cut_to_whole(v: &Value, from: &Type, env: &mut Env) -> Result<i128> {
+    match v {
+        Value::Real(r) => Ok(r.trunc() as i128),
+        Value::Decimal(d) => Ok(whole(&d.truncate(0).unwrap_or(*d))),
+        _ => to_i128(v, from, env),
+    }
 }
 
 fn whole(d: &Decimal) -> i128 {
@@ -1049,7 +1172,7 @@ fn set_bits(b: &[u8], t: &Type, members: &[Arc<[u8]>], all: u64) -> (u64, bool) 
     if !ok && bits == 0 {
         // A number in quotes is the bits themselves.
         if let Some(n) = std::str::from_utf8(b).ok().and_then(|s| s.parse::<u64>().ok()) {
-            return (n & all, n & !all == 0);
+            return if n & !all == 0 { (n, true) } else { (0, false) };
         }
     }
     (bits, ok)
@@ -1059,7 +1182,7 @@ fn store_string(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) ->
     let b = to_text(v, from, env);
     let (cs, target) = (text_collation(from, env).charset(), to.charset());
     let mut out = b.clone();
-    if cs != target && target != crate::charset::Charset::Binary {
+    if cs != target && target != crate::charset::Charset::Binary && cs != crate::charset::Charset::Binary {
         let (conv, lost) = cs.convert(&b, target);
         if lost {
             let bad = first_lost(&b, cs, target);
@@ -1067,7 +1190,7 @@ fn store_string(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) ->
             env.strict(1366, m)?;
         }
         out = Bytes::from(conv);
-    } else if cs == target {
+    } else if target != crate::charset::Charset::Binary {
         let ok = target.valid_len(&out);
         if ok < out.len() {
             let m = format!("Incorrect string value: '{}' for column '{name}' at row {}", hex_shown(&out[ok..]), env.row);
