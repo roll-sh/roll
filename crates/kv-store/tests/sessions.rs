@@ -214,7 +214,7 @@ async fn session(w: Arc<World>, seed: u64, transactions: u32, statements: u32) {
         sleep(Duration::from_millis(rng.gen_range(0..40))).await;
         let repeatable = rng.gen_bool(0.6);
         let isolation = if repeatable { Isolation::RepeatableRead } else { Isolation::ReadCommitted };
-        let tx = w.db.begin(TxOptions { isolation, lock_wait: Duration::from_secs(20) }).unwrap();
+        let tx = w.db.begin(TxOptions { isolation, lock_wait: Duration::from_secs(20), ..Default::default() }).unwrap();
         let n = rng.gen_range(1..=statements);
         let mut s = Session { w: &w, tx, rng: &mut rng, done: Committed::default(), prefix: 0, repeatable, snapshot: 0 };
         let done = async {

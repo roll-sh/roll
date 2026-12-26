@@ -82,7 +82,9 @@ async fn a_program_is_part_of_the_statement_that_runs_it() {
     assert_eq!(a.run("SELECT f(4); SELECT a FROM l").await, "4\n4");
     // What a user may only read is not written through a program either.
     let mut r = s.connect_as(Some("test"), Access::ReadOnly).await;
-    assert!(r.run("SELECT f(5)").await.starts_with("1142 "));
+    assert!(r.run("SELECT f(5)").await.starts_with("1370 "));
+    a.run("CREATE VIEW w AS SELECT f(6) AS x").await;
+    assert!(r.run("SELECT x FROM w").await.starts_with("1142 "));
     assert!(r.run("CALL ends()").await.starts_with("1370 "));
     assert_eq!(a.run("SELECT a FROM l").await, "4");
 }

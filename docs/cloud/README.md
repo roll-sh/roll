@@ -241,7 +241,7 @@ when `ROLL_EDGE=1` (without it rolld is unchanged).
 - **Dev mode**: `ROLL_EDGE_CERT_DIR` serves its `<name>.crt`/`<name>.key` pairs (reloaded when
   they change) and writes a self-signed certificate for every edge name when it has none; origin
   pulls are off unless `ROLL_EDGE_ORIGIN_PULL=1`. Every listener's address is a setting
-  (`ROLL_EDGE_HTTPS`, `ROLL_EDGE_PG`, `ROLL_EDGE_REDIS`, `ROLL_EDGE_KAFKA`, `ROLL_EDGE_NOSQL`,
+  (`ROLL_EDGE_HTTPS`, `ROLL_EDGE_PG`, `ROLL_EDGE_REDIS`, `ROLL_EDGE_MYSQL`, `ROLL_EDGE_KAFKA`, `ROLL_EDGE_NOSQL`,
   `ROLL_EDGE_AMQPS`, `ROLL_EDGE_MQTTS`, `ROLL_EDGE_STOMPS`, `ROLL_EDGE_MQ_STREAM`; `0.0.0.0` and
   the public port by default), so a laptop can run it next to a local Postgres. `ROLL_EDGE_HTTP`
   (unset by default) adds plain HTTP: ACME HTTP-01 answers for roll apps' custom domains

@@ -59,6 +59,8 @@ pub struct EdgeArgs {
     pub pg_listen: SocketAddr,
     #[arg(long = "edge-redis", env = "ROLL_EDGE_REDIS", default_value = "0.0.0.0:6379")]
     pub redis_listen: SocketAddr,
+    #[arg(long = "edge-mysql", env = "ROLL_EDGE_MYSQL", default_value = "0.0.0.0:3306")]
+    pub mysql_listen: SocketAddr,
     #[arg(long = "edge-kafka", env = "ROLL_EDGE_KAFKA", default_value = "0.0.0.0:9092")]
     pub kafka_listen: SocketAddr,
     #[arg(long = "edge-nosql", env = "ROLL_EDGE_NOSQL", default_value = "0.0.0.0:9042")]
@@ -245,6 +247,7 @@ pub struct Products<'a> {
     pub redis: Option<&'a crate::redis::Redis>,
     /// roll sqlite's data API (each request runs on its database's owner).
     pub sqlite: Option<axum::Router>,
+    pub mysql: Option<Arc<mysql_control::cluster::Front>>,
     pub streams: Option<Arc<stream_broker::Broker>>,
     /// Every tasks request (they run on the cell's leader).
     pub tasks: Option<axum::Router>,
@@ -396,6 +399,19 @@ impl Edge {
                 front.clone().serve(tls, a.peer, a.local, a.sni, fd)
             })));
         }
+        // roll mysql: MySQL's protocol starts in the clear and turns to TLS, whose server name
+        // picks the database.
+        if let Some(front) = &p.mysql {
+            let l = bind(e.mysql_listen).await?;
+            let (front, tls, closing) = (front.clone(), tokio_rustls::TlsAcceptor::from(plain.clone()), drain.clone());
+            served.push(io(listener::serve_tcp(l, opts, drain.clone(), move |sock, peer| {
+                let (front, tls, closing) = (front.clone(), tls.clone(), closing.clone());
+                mysql_control::cluster::keep_alive(&sock);
+                async move {
+                    closing.until_closing(front.accept(Box::new(sock), peer, Some(&tls))).await;
+                }
+            })));
+        }
         // Kafka: one virtual broker per hostname: clients are told the name they connected with.
         if let Some(b) = &p.streams {
             let l = bind(e.kafka_listen).await?;
@@ -467,6 +483,10 @@ pub fn splice_routes(cluster: &roll_cluster::Cluster, p: &Products<'_>) -> anyho
     // A Redis connection another node read the TLS handshake (or the first AUTH) of.
     if let Some(r) = p.redis {
         handlers.register(redis_control::cluster::PRODUCT, r.front.handler());
+    }
+    // A MySQL connection another node logged in, for a database this node serves.
+    if let Some(front) = &p.mysql {
+        handlers.register(mysql_control::cluster::PRODUCT, front.handler());
     }
     // A CQL connection whose database this node serves.
     if let Some(n) = p.nosql {
@@ -754,7 +774,7 @@ mod tests {
     async fn every_cluster_node_takes_spliced_connections() {
         let args = crate::Args::parse_from(["rolld"]);
         let auth = crate::auth::Auth::new(&args).unwrap();
-        let products = Products { api: axum::Router::new(), pg: None, redis: None, sqlite: None, streams: None, tasks: None, storage: None, nosql: None, queues: None, apps: None, custom_domains: None, search: None, auth: &auth };
+        let products = Products { api: axum::Router::new(), pg: None, redis: None, sqlite: None, mysql: None, streams: None, tasks: None, storage: None, nosql: None, queues: None, apps: None, custom_domains: None, search: None, auth: &auth };
         let cfg = |id: &str| roll_cluster::ClusterConfig::for_tests(id, "http://127.0.0.1:9", b"splice test cluster secret".to_vec());
         let alone = roll_cluster::Cluster::join(Box::new(roll_cluster::Memory::solo()), cfg("alone")).unwrap();
         assert!(splice_routes(&alone, &products).unwrap().is_none());

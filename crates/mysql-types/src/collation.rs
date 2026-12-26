@@ -249,6 +249,20 @@ impl Collation {
         out
     }
 
+    /// The bytes WEIGHT_STRING of so many characters is said to have at most.
+    pub(crate) fn weight_width(self, chars: u32) -> u32 {
+        let wide = self.charset().max_len();
+        let n = match self.0.order {
+            Order::Uca(Version::V900, levels) => chars.saturating_mul(16 * wide * levels as u32).saturating_add(2 * (levels as u32 - 1)),
+            Order::Uca(..) => chars.saturating_mul(32 * wide),
+            Order::General => chars.saturating_mul(2 * wide),
+            Order::Weights(_) => chars,
+            Order::Bytes | Order::CodePoints if self.0.pad => chars.saturating_mul(3 * wide),
+            Order::Bytes | Order::CodePoints => chars.saturating_mul(wide * wide),
+        };
+        if chars == 0 { 8 } else { n.max(8) }
+    }
+
     /// Two characters are the same to it (LIKE, LOCATE, REPLACE's like).
     pub fn same_char(self, a: char, b: char) -> bool {
         if a == b {

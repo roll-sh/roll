@@ -134,9 +134,10 @@ async fn a_reader_only_reads() {
     s.connect(Some("test")).await.run("CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (1)").await;
     let mut c = s.connect_as(Some("test"), Access::ReadOnly).await;
     assert_eq!(c.run("SELECT * FROM t").await, "1");
-    for sql in ["INSERT INTO t VALUES (2)", "UPDATE t SET id = 3", "DELETE FROM t", "DROP TABLE t", "CREATE DATABASE x", "SELECT * FROM t FOR UPDATE"] {
+    for sql in ["INSERT INTO t VALUES (2)", "UPDATE t SET id = 3", "DELETE FROM t", "DROP TABLE t", "SELECT * FROM t FOR UPDATE"] {
         assert!(c.run(sql).await.starts_with("1142 "), "{sql}");
     }
+    assert!(c.run("CREATE DATABASE x").await.starts_with("1044 "));
 }
 
 #[tokio::test]
@@ -242,7 +243,7 @@ async fn applications_can_ask_what_there_is() {
     assert_eq!(c.run("SHOW CREATE TABLE t").await, format!("t|{created}"));
     assert_eq!(c.run("SELECT column_name, column_type, column_key FROM information_schema.columns WHERE table_schema = 'test' ORDER BY ordinal_position").await, "id|int|PRI\nn|varchar(20)|UNI");
     assert_eq!(c.run("SHOW FULL TABLES WHERE Table_type = 'BASE TABLE'").await, "t|BASE TABLE");
-    assert_eq!(c.run("SELECT user, plugin FROM mysql.user").await, "app|caching_sha2_password");
+    assert_eq!(c.run("SELECT user, plugin FROM mysql.user WHERE user <> 'roll'").await, "app|caching_sha2_password");
     assert_eq!(c.run("ANALYZE TABLE t").await, "test.t|analyze|status|OK");
     assert_eq!(c.run("CREATE TABLE u (k INT PRIMARY KEY) SELECT id AS k, n, 1.5 AS d FROM t; SELECT * FROM u").await, "ok 1\n1|a|1.5");
 }
