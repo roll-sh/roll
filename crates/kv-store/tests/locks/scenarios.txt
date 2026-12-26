@@ -530,9 +530,8 @@ A commit
 # backwards, from a record to a record
 A begin
 A read pk 10..20 x desc
-B begin
 B insert 5
-B insert 25
+C insert 25
 A commit
 
 # backwards at read committed
@@ -541,7 +540,7 @@ A read pk 10<..20 x desc
 B begin
 B read pk 10 x nowait
 B insert 15
-B insert 25
+C insert 25
 A commit
 
 # a non-unique index without a match: the gap
@@ -557,7 +556,7 @@ A begin
 A read k 20 x desc
 B begin
 B read k 10 x nowait
-B insert 25
+C insert 25
 A commit
 
 # a delete of a range

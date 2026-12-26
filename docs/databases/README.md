@@ -77,6 +77,26 @@ dblog/t/<tenant>/o/…                    the product's own immutable objects (l
 - **Branch and restore** copy a manifest at a position: no data is copied. History is kept for the
   tenant's retention.
 
+### kv-store
+
+One ordered map with versions for each mysql database: a memtable fed by the log, and immutable tables in
+levels (`level 0` a run a flush, then one run a level, ten times as large each).
+
+- **A version is a log position.** A commit is one frame; it takes effect in memory when it's in the
+  log's queue, so that others can go on with the rows it had locked, and it's acknowledged, and seen by
+  plain reads, when it's stored. A branch or restore at a position has exactly the commits up to it.
+- **Small things live in the manifest**: tables up to 16 KiB, and the indexes of others while they fit in
+  128 KiB. A small database is one object. Indexes that aren't there are fetched while the tenant is
+  being taken over, so the first row takes three round trips (up to 64 tables, about 2 GB stored; one
+  more beyond).
+- **A transaction over 8 MiB** spills to sorted files on the node. At commit they are merged into
+  tables, uploaded, and named by a small frame; it's acknowledged when the manifest has them.
+- **Locks are InnoDB's**, in memory: `tests/locks/recorded.txt` is what a real 8.4.13 answered to
+  66 scenarios, and the test compares. Known to differ: less is locked where InnoDB's locks come
+  from deleted index entries (REPLACE, and gaps inherited from a rolled back insert).
+- A transaction nobody uses for ten minutes is rolled back (`StoreOptions::tx_idle`): it would keep the
+  database awake, and old versions of its rows.
+
 ### What a write costs
 
 S3 Standard asks $0.005 per 1,000 PUTs and $0.0004 per 1,000 GETs (us-east-1). A node that commits

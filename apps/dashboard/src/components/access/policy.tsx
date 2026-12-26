@@ -272,7 +272,7 @@ function NewLine({ start, any, projects, add, close, children }: { start: Partia
           Cancel
         </button>
       </span>
-      {t.action === "read" && (product === "postgres" || product === "redis") && <p className="w-full max-w-none!">This covers opening its {product === "redis" ? "keys and values" : "rows"} too.</p>}
+      {t.action === "read" && ["postgres", "redis", "sqlite", "mysql"].includes(product) && <p className="w-full max-w-none!">This covers opening its {product === "redis" ? "keys and values" : "rows"} too.</p>}
       {names(t.env).some((e) => /^pv(-|\*)/.test(e)) && envs && <p className="w-full max-w-none!">For previews type preview: it stands for all of them.</p>}
     </form>
   );

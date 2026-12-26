@@ -46,13 +46,15 @@ pub struct Config {
     pub workers: usize,
     /// How long a request waits for one of either.
     pub wait: Duration,
+    /// How long a client waits for object storage to acknowledge what it's told.
+    pub settle: Duration,
     /// The process that workers are forked from stays this long after the last start, so that the next one is quick.
     pub warm: Duration,
 }
 
 impl Config {
     pub fn new(program: Program) -> Self {
-        Config { program, limits: Limits::default(), connections: 32, workers: 512, wait: Duration::from_secs(5), warm: Duration::from_secs(10) }
+        Config { program, limits: Limits::default(), connections: 32, workers: 512, wait: Duration::from_secs(5), settle: Duration::from_secs(30), warm: Duration::from_secs(10) }
     }
 }
 

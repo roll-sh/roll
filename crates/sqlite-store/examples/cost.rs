@@ -148,9 +148,9 @@ async fn point_read(snap: &Snapshot, root: u32, key: u64) -> u32 {
 
 async fn import(db: &Db, leaves: u32) -> u32 {
     let mut w = db.write(None, WAIT).await.unwrap();
-    // Made on a thread of its own, a few at a time.
+    // Made on a thread of its own, a few at a time. Not one of tokio's: virtual time waits for those.
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-    let made = tokio::task::spawn_blocking(move || {
+    let made = std::thread::spawn(move || {
         let mut some = Vec::new();
         let root = Table { leaves }.write(|n, image| {
             some.push((n, Bytes::from(image)));
@@ -171,20 +171,21 @@ async fn import(db: &Db, leaves: u32) -> u32 {
     }
     let v = w.commit(vec![], count).await.unwrap().version;
     db.durable(v).await.unwrap();
-    made.await.unwrap()
+    made.join().unwrap()
 }
 
 /// The first point read of databases that sleep.
 async fn wake() {
     println!("\nThe first point read of a sleeping database (model of S3: 25 ms and 90 MB/s a request)");
-    println!("| database | stored | first ever: round trips | ms | requests | KB read | the next wake-up, another row: ms | requests |");
-    println!("| --- | --- | --- | --- | --- | --- | --- | --- |");
+    println!("| database | stored | first ever: round trips | ms | requests | KB read | our own time, ms | the next wake-up, another row: ms | requests |");
+    println!("| --- | --- | --- | --- | --- | --- | --- | --- | --- |");
     for (name, leaves) in [("40 KB", 9), ("1 MB", 250), ("100 MB", 25_000), ("1 GB", 260_000), ("5 GB", 1_300_000)] {
         let s3 = S3::new(TRIP);
         let store = node(&s3, name, StoreConfig::default()).await;
         store.create("sqlite/a", DAY).await.unwrap();
         let db = store.open("sqlite/a").await.unwrap();
         let root = import(&db, leaves).await;
+        db.settled().await;
         db.close().await.unwrap();
         drop((db, store));
         let keys = u64::from(leaves) * ROWS;
@@ -192,13 +193,15 @@ async fn wake() {
         for (n, key) in [keys / 3 + 1, keys / 7 * 5 + 1].into_iter().enumerate() {
             let store = node(&s3, name, StoreConfig::default()).await;
             s3.take();
-            let start = tokio::time::Instant::now();
+            // Waiting takes no real time here: what does is ours.
+            let (start, ours) = (tokio::time::Instant::now(), std::time::Instant::now());
             let db = store.open("sqlite/a").await.unwrap();
             point_read(&db.snapshot().unwrap(), root, key).await;
+            let ours = ours.elapsed().as_secs_f64() * 1e3;
             let ms = start.elapsed().as_secs_f64() * 1e3;
             let [gets, got, puts, _] = s3.take();
             row += &match n {
-                0 => format!("| {} | {ms:.0} | {gets} GET, {puts} PUT | {} ", (ms / 25.0) as u32, got / 1000),
+                0 => format!("| {} | {ms:.0} | {gets} GET, {puts} PUT | {} | {ours:.1} ", (ms / 25.0) as u32, got / 1000),
                 _ => format!("| {ms:.0} | {gets} GET, {puts} PUT |"),
             };
             db.close().await.unwrap();
@@ -280,21 +283,23 @@ async fn commits() {
 /// Many updates of one database: what is stored after them, and what the requests cost.
 async fn storage() {
     println!("\nA 40 MB database under 60,000 commits of two pages each");
-    println!("| history kept | commits | database, compressed once | stored | of it history and log | PUT per 1,000 commits | $ per million commits, alone |");
-    println!("| --- | --- | --- | --- | --- | --- | --- |");
+    println!("| history kept | stored before | stored after | requests for layers and manifests per 1,000 commits | $ per million commits | $ with an upload of the log for every 100 |");
+    println!("| --- | --- | --- | --- | --- | --- |");
     for (name, retention) in [("none", Duration::ZERO), ("a day", DAY)] {
         let s3 = S3::new(Duration::ZERO);
         let store = node(&s3, name, StoreConfig::default()).await;
         store.create("sqlite/a", retention).await.unwrap();
         let db = store.open("sqlite/a").await.unwrap();
         import(&db, 10_000).await;
+        db.settled().await;
         db.close().await.unwrap();
         for _ in 0..3 {
             store.log().collect_garbage().await.unwrap();
         }
-        let one = s3.stored("dblog/t/sqlite/a/o/").await as f64;
+        let one = s3.stored("dblog/").await as f64;
         let db = store.open("sqlite/a").await.unwrap();
         s3.take();
+        s3.segments.store(0, Relaxed);
         const N: u64 = 60_000;
         let mut images: HashMap<u32, Vec<u8>> = HashMap::new();
         let count = db.snapshot().unwrap().pages();
@@ -319,17 +324,20 @@ async fn storage() {
         }
         db.close().await.unwrap();
         let [gets, _, puts, _] = s3.take();
+        // How many uploads commits share is the log's matter (tenant-log's own measurements).
+        let puts = puts - s3.segments.load(Relaxed);
         for _ in 0..3 {
             store.log().collect_garbage().await.unwrap();
         }
         let all = s3.stored("dblog/").await as f64;
         println!(
-            "| {name} | {N} | {:.1} MB | {:.1} MB | {:.1} MB | {:.1} | {:.2} |",
+            "| {name} | {:.1} MB | {:.1} MB | {:.1} PUT, {:.1} GET | {:.3} | {:.3} |",
             one / 1e6,
             all / 1e6,
-            (all - one) / 1e6,
             puts as f64 * 1000.0 / N as f64,
-            dollars(gets, puts) * 1e6 / N as f64
+            gets as f64 * 1000.0 / N as f64,
+            dollars(gets, puts) * 1e6 / N as f64,
+            dollars(gets, puts + N / 100) * 1e6 / N as f64
         );
         store.branch("sqlite/a", "sqlite/b", At::Now, DAY).await.unwrap();
         println!("a branch of it adds {} bytes", s3.stored("dblog/").await as f64 - all);

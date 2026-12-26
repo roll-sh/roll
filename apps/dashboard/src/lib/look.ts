@@ -19,7 +19,7 @@ export const UNCHECKED = "roll couldn't check it";
 
 const tones = { online: "good", idle: "quiet", starting: "busy", failed: "bad", missing: "bad", off: "quiet", closed: "quiet" } as const;
 /** Their product's list doesn't say whether something is wrong inside: until that's asked, one that's on isn't called fine. */
-const unsaid: ReadonlySet<string> = new Set(["queue", "stream", "nosql", "repo", "tasks"]);
+const unsaid: ReadonlySet<string> = new Set(["queue", "stream", "sqlite", "mysql", "nosql", "repo", "tasks"]);
 
 export function toneOf(v: { kind: string } & Pick<ResourceView, "state" | "look" | "over">): Look["tone"] {
   if (v.look) return v.look.tone;

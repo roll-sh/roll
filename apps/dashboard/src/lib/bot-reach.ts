@@ -7,6 +7,8 @@ const PRODUCT: Record<string, string> = {
   apps: "Services",
   postgres: "Postgres",
   redis: "Redis",
+  sqlite: "SQLite",
+  mysql: "MySQL",
   storage: "Storage",
   streams: "Streams",
   nosql: "NoSQL",

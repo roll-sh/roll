@@ -30,6 +30,8 @@ export const KIND: Record<string, string> = {
   workspace: "a project",
   postgres: "a Postgres database",
   redis: "a Redis database",
+  sqlite: "a SQLite database",
+  mysql: "a MySQL database",
   storage: "a bucket",
   streams: "a stream",
   nosql: "a NoSQL database",
@@ -197,6 +199,17 @@ const SAYS: Record<string, string> = {
   "POST /v1/redis/databases": "make a Redis database{in}",
   "POST /v1/redis/databases/{id}/command": "run a command on {x}",
   "POST /v1/redis/databases/{id}/password": "make a new password for {x}",
+  "POST /v1/sqlite/databases": "make a SQLite database{in}",
+  "POST /v1/sqlite/databases/{id}/query": "run a query on {x}",
+  "POST /v1/sqlite/databases/{id}/tokens": "make a token for {x}",
+  "POST /v1/sqlite/databases/{id}/undelete": "bring back {x}",
+  "GET /v1/sqlite/databases/{id}/dump": "download {x}",
+  "POST /v1/sqlite/databases/{id}/import": "bring a file into {x}",
+  "POST /v1/mysql/databases": "make a MySQL database{in}",
+  "POST /v1/mysql/databases/{id}/query": "run a query on {x}",
+  "POST /v1/mysql/databases/{id}/users": "make a user of {x}",
+  "POST /v1/mysql/databases/{id}/users/{user}/password": "make a new password for a user of {x}",
+  "POST /v1/mysql/databases/{id}/undelete": "bring back {x}",
   "POST /v1/storage/buckets": "make a bucket{in}",
   "GET /v1/storage/buckets/{name}/download": "download a file from {x}",
   "GET /v1/storage/buckets/{name}/object": "open a file in {x}",
@@ -555,7 +568,7 @@ const MAY: [Action, string][] = [
 ];
 
 /** What a product's things are together: "changes apps", "reads Postgres". */
-const MANY: Record<string, string> = { "*": "everything", postgres: "Postgres databases", redis: "Redis databases", nosql: "NoSQL databases", workspace: "projects", storage: "buckets", apps: "apps", code: "code", secrets: "secrets", previews: "previews", agents: "agents", packages: "packages", queues: "queues", streams: "streams", tasks: "tasks", mcp: "MCP servers", access: "tokens", accounts: "accounts", observability: "logs and metrics", search: "search clusters" };
+const MANY: Record<string, string> = { "*": "everything", postgres: "Postgres databases", redis: "Redis databases", sqlite: "SQLite databases", mysql: "MySQL databases", nosql: "NoSQL databases", workspace: "projects", storage: "buckets", apps: "apps", code: "code", secrets: "secrets", previews: "previews", agents: "agents", packages: "packages", queues: "queues", streams: "streams", tasks: "tasks", mcp: "MCP servers", access: "tokens", accounts: "accounts", observability: "logs and metrics", search: "search clusters" };
 const either = new Intl.ListFormat("en-US", { type: "disjunction" });
 
 /** What a rule with no limit at all is, whole: nothing else is left to refuse. */

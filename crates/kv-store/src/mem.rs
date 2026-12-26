@@ -1,0 +1,96 @@
+//! A database's newest commits in memory, until they are written out as a table.
+
+use crate::codec::Value;
+use bytes::Bytes;
+use crossbeam_skiplist::SkipMap;
+use std::cmp::Ordering;
+use std::ops::Bound;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+/// Keys ascending, a key's versions newest first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemKey {
+    pub key: Bytes,
+    pub version: u64,
+}
+
+impl Ord for MemKey {
+    fn cmp(&self, o: &Self) -> Ordering {
+        self.key.cmp(&o.key).then(o.version.cmp(&self.version))
+    }
+}
+
+impl PartialOrd for MemKey {
+    fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
+        Some(self.cmp(o))
+    }
+}
+
+/// What a row costs beside its bytes.
+const OVERHEAD: usize = 112;
+
+#[derive(Default)]
+pub struct Mem {
+    map: SkipMap<MemKey, Value>,
+    bytes: AtomicUsize,
+}
+
+/// (key, version, value)
+pub type Row = (Bytes, u64, Value);
+
+impl Mem {
+    pub fn insert(&self, key: Bytes, version: u64, value: Value) {
+        self.bytes.fetch_add(key.len() + value.size() + OVERHEAD, Relaxed);
+        self.map.insert(MemKey { key, version }, value);
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.bytes.load(Relaxed)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    pub fn last_key(&self) -> Option<Bytes> {
+        self.map.back().map(|e| e.key().key.clone())
+    }
+
+    /// The newest version of `key` up to `snapshot`.
+    pub fn get(&self, key: &[u8], snapshot: u64) -> Option<(u64, Value)> {
+        if self.map.is_empty() {
+            return None;
+        }
+        let from = MemKey { key: Bytes::copy_from_slice(key), version: snapshot };
+        let e = self.map.lower_bound(Bound::Included(&from))?;
+        (e.key().key == key).then(|| (e.key().version, e.value().clone()))
+    }
+
+    /// The next rows of `from..to` in order (all versions), about `n`: a key's versions are never
+    /// parted. Empty: there are none.
+    pub fn batch(&self, from: &Bytes, to: &Bytes, backward: bool, n: usize) -> Vec<Row> {
+        if from >= to {
+            return Vec::new();
+        }
+        let range = (Bound::Included(MemKey { key: from.clone(), version: u64::MAX }), Bound::Excluded(MemKey { key: to.clone(), version: u64::MAX }));
+        let mut it = self.map.range::<MemKey, _>(range);
+        let mut out: Vec<Row> = Vec::new();
+        let mut take = |e: crossbeam_skiplist::map::Entry<'_, MemKey, Value>| {
+            if out.len() >= n && out.last().is_some_and(|l| l.0 != e.key().key) {
+                return false;
+            }
+            out.push((e.key().key.clone(), e.key().version, e.value().clone()));
+            true
+        };
+        if backward { it.rev().all(&mut take) } else { it.all(&mut take) };
+        out
+    }
+
+    /// About how many rows a range has: counted up to a limit, then guessed.
+    pub fn estimate(&self, from: &Bytes, to: &Bytes) -> (u64, u64) {
+        let n = self.batch(from, to, false, 1024).len();
+        let len = self.map.len().max(1);
+        let rows = if n < 1024 { n } else { len };
+        (rows as u64, (self.bytes() / len * rows) as u64)
+    }
+}
