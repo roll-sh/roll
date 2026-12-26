@@ -180,7 +180,14 @@ impl Collation {
             Order::General => by_weight(cs.iter(a).map(general), cs.iter(b).map(general), self.space()),
             Order::Uca(v, levels) => {
                 let uca = Uca::get(v);
-                let (a, b) = if cs == Charset::Utf8mb4 || cs == Charset::Utf8mb3 { skip_equal_ascii(a, b) } else { (a, b) };
+                let (mut a, mut b) = (a, b);
+                if cs == Charset::Utf8mb4 || cs == Charset::Utf8mb3 {
+                    match ascii_start(uca, a, b) {
+                        Ok(n) if levels == 1 => (a, b) = (&a[n..], &b[n..]),
+                        Ok(_) => {}
+                        Err(o) => return o,
+                    }
+                }
                 (0..levels).map(|l| {
                     by_weight(Weights::new(uca, cs, a, l), Weights::new(uca, cs, b, l), if l == 0 { self.space() } else { None })
                 }).find(|o| o.is_ne()).unwrap_or(Ordering::Equal)
@@ -436,10 +443,21 @@ fn padded(weights: impl Iterator<Item = u32>, space: Option<u32>, put: impl Fn(u
     out.push(2);
 }
 
-/// Drops the ASCII both begin with: equal at every level.
-fn skip_equal_ascii<'a>(a: &'a [u8], b: &'a [u8]) -> (&'a [u8], &'a [u8]) {
-    let n = a.iter().zip(b).take_while(|(x, y)| x == y && **x < 128).count();
-    (&a[n..], &b[n..])
+/// Compares the ASCII both begin with: how much of it has equal primary weights, or the order when
+/// one differs. Every such character has one weight of its own (or none: there it stops).
+fn ascii_start(uca: &Uca, a: &[u8], b: &[u8]) -> Result<usize, Ordering> {
+    let weight = |x: u8| uca.ascii.get(x as usize).copied().unwrap_or(0);
+    let n = a.len().min(b.len());
+    for i in 0..n {
+        let (x, y) = (weight(a[i]), weight(b[i]));
+        if x == 0 || y == 0 {
+            return Ok(i);
+        }
+        if x != y {
+            return Err(x.cmp(&y));
+        }
+    }
+    Ok(n)
 }
 
 /// A string's weights of one level under Unicode's algorithm, those that aren't zero.

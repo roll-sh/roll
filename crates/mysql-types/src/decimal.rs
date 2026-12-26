@@ -178,10 +178,6 @@ impl Decimal {
         self.neg
     }
 
-    pub fn neg(self) -> Decimal {
-        Decimal::make(self.mag, !self.neg, self.scale)
-    }
-
     pub fn abs(self) -> Decimal {
         Decimal { neg: false, ..self }
     }
@@ -268,8 +264,8 @@ impl Decimal {
         let scale = self.scale.max(o.scale);
         let (a, b) = (self.rescale(scale, false)?, o.rescale(scale, false)?);
         let mut mag = a.mag;
-        let neg;
-        if a.neg == b.neg {
+        
+        let neg = if a.neg == b.neg {
             let mut carry = false;
             for (l, r) in mag.iter_mut().zip(b.mag) {
                 let (v, c1) = l.overflowing_add(r);
@@ -277,7 +273,7 @@ impl Decimal {
                 *l = v;
                 carry = c1 || c2;
             }
-            neg = a.neg;
+            a.neg
         } else {
             let (big, small, sign) = if cmp_mag(&a.mag, &b.mag) == Ordering::Less { (b.mag, a.mag, b.neg) } else { (a.mag, b.mag, a.neg) };
             mag = big;
@@ -288,14 +284,14 @@ impl Decimal {
                 *l = v;
                 borrow = b1 || b2;
             }
-            neg = sign;
-        }
+            sign
+        };
         let d = Decimal::make(mag, neg, scale);
         if d.int_digits() > MAX_PRECISION { Err(Overflow) } else { Ok(d) }
     }
 
     pub fn sub(&self, o: &Decimal) -> Result<Decimal, Overflow> {
-        self.add(&o.neg())
+        self.add(&-*o)
     }
 
     /// The exact product, rounded to 30 digits after the point.
@@ -363,6 +359,11 @@ impl Decimal {
     }
 
     pub fn to_f64(&self) -> f64 {
+        // Both exact as doubles, so that one division rounds once.
+        if self.mag[1..] == [0; 3] && self.mag[0] < 1 << 53 && self.scale <= 22 {
+            let v = self.mag[0] as f64 / 10f64.powi(self.scale as i32);
+            return if self.neg { -v } else { v };
+        }
         self.to_string().parse().unwrap_or(0.0)
     }
 
@@ -525,6 +526,13 @@ impl Ord for Decimal {
     }
 }
 
+impl std::ops::Neg for Decimal {
+    type Output = Decimal;
+    fn neg(self) -> Decimal {
+        Decimal::make(self.mag, !self.neg, self.scale)
+    }
+}
+
 impl PartialOrd for Decimal {
     fn partial_cmp(&self, o: &Decimal) -> Option<Ordering> {
         Some(self.cmp(o))
@@ -628,6 +636,9 @@ mod tests {
         assert_eq!(d("1250").round_tens(2, true).unwrap().to_string(), "1300");
         assert_eq!(d("-1.1").floor().to_string(), "-2");
         assert_eq!(d("-1.1").ceil().to_string(), "-1");
+        for s in ["-0.1", "123456.789", "9007199254740991", "9007199254740993", "0.3333333333333333333333333"] {
+            assert_eq!(d(s).to_f64(), s.parse::<f64>().unwrap());
+        }
     }
 
     #[test]
