@@ -120,7 +120,7 @@ pub(crate) async fn create(State(a): S, ext: Extensions, body: axum::body::Bytes
     // Its secret is a token: rules that reveal take a fresh session, as a token's do.
     a.step_up_for(&ext, &new.grant.rules)?;
     // A person's, past what the policy lets a person's token have unapproved, waits for an admin.
-    new.grant.pending = person.as_ref().is_some_and(|_| a.policy_now().needs_approval(&new.grant.rules, new.grant.ask_otherwise));
+    new.grant.pending = person.is_some() && a.policy_now()?.needs_approval(&new.grant.rules, new.grant.ask_otherwise);
     // An admin's is theirs too, as their tokens are.
     let (by, user) = match &person {
         Some(u) => (u.user.clone(), Some(u.user.clone())),

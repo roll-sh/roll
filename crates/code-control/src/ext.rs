@@ -367,6 +367,11 @@ pub trait Platform: Send + Sync {
 /// hold (the flow guard on, `flow_guard_acts` `delete`, nothing else) and a request's action is
 /// its method's.
 pub trait FlowPolicy: Send + Sync {
+    /// Whether this server has the policy at all: `false` while it never could read it, and then
+    /// the MCP server answers 503 rather than guess what it says.
+    fn known(&self) -> bool {
+        true
+    }
     /// The policy's `flow_guard` isn't `off`.
     fn on(&self) -> bool;
     /// `action` is one of the policy's `flow_guard_acts`.

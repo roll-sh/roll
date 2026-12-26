@@ -243,6 +243,12 @@ fn postgres() -> Router {
         .route("/v1/tasks/{*rest}", axum::routing::any(|ext: axum::http::Extensions| async move { axum::Json(seen(&ext)) }))
         // roll code's: a command for an owner's machine.
         .route("/v1/code/agents/{owner}/machines/{machine}/commands", post(|ext: axum::http::Extensions| async move { axum::Json(seen(&ext)) }))
+        .route("/v1/code/repos/{owner}/{repo}", axum::routing::patch(|| async { "{}" }))
+        .route("/v1/code/repos/{owner}/{repo}/transfer", post(|| async { "{}" }))
+        .route("/v1/code/repos/{owner}/{repo}/work", post(|| async { "{}" }))
+        .route("/v1/apps/services/{id}/move", post(|| async { "{}" }))
+        .route("/v1/apps/services/{id}/transfer", post(|| async { "{}" }))
+        .route("/v1/apps/transfers/{tid}/accept", post(|| async { "{}" }))
         .route("/internal/tasks", axum::routing::any(|ext: axum::http::Extensions| async move { axum::Json(seen(&ext)) }))
         .route("/git/{owner}/{repo}/git-receive-pack", post(|ext: axum::http::Extensions| async move { axum::Json(seen(&ext)) }))
         .route("/v1/storage/buckets/{name}", get(|| async { axum::Json(json!({ "name": "logs" })) }))
@@ -2043,14 +2049,14 @@ async fn a_tokens_later_work_stops_when_the_gate_would_refuse_it() {
     assert!(reaches(&live) && reaches(&expires));
     // Expired: on a clock the test holds (`standing` is what `grant_reaches` asks).
     let e = d.access.store.get(&expires).unwrap();
-    assert_eq!((d.access.standing(&e, now + 3_599_000), d.access.standing(&e, now + 3_600_000)), (Standing::Honoured, Standing::Unusable));
+    assert_eq!((d.access.standing(&e, now + 3_599_000).unwrap(), d.access.standing(&e, now + 3_600_000).unwrap()), (Standing::Honoured, Standing::Unusable));
     for (why, id) in [("another cluster", other.as_str()), ("ask", &asks), ("not started", &later), ("revoked", &revoked), ("a person's", hers["grant"]["id"].as_str().unwrap()), ("unknown", "grt_none")] {
         assert!(!reaches(id), "{why}");
     }
     // Idle past the policy: the gate's answer and the later work's are one test.
     assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "max_idle_days": 30 }))).await.0, StatusCode::OK);
     let g = d.access.store.get(&live).unwrap();
-    assert_eq!((d.access.standing(&g, now), d.access.standing(&g, now + 31 * 86_400_000)), (Standing::Honoured, Standing::Idle));
+    assert_eq!((d.access.standing(&g, now).unwrap(), d.access.standing(&g, now + 31 * 86_400_000).unwrap()), (Standing::Honoured, Standing::Idle));
     assert!(reaches(&live));
 }
 
@@ -3572,7 +3578,7 @@ async fn two_approvals_at_once_both_count() {
         d.people.set_admin(u, true);
     }
     d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "approval_rules": [{ "product": "postgres", "actions": ["delete"], "approvals": 2 }] }))).await;
-    d.access.policy();
+    d.access.policy().unwrap();
     let (token, _) = d.token(json!([{ "product": "postgres", "resources": "*", "actions": { "delete": "ask" } }]), json!({})).await;
     for round in 0..8 {
         let apr = d.call(&token, Method::DELETE, &format!("/v1/projects/race{round}"), None).await.1["approval"].as_str().unwrap().to_string();
@@ -6480,7 +6486,7 @@ async fn a_rule_that_matches_nothing_is_refused_when_its_written() {
     assert_eq!((c["policy"].as_array().unwrap().len(), c["policy"][0]["list"].as_str(), c["policy"][0]["index"].as_u64()), (1, Some("never"), Some(0)), "{c}");
 
     d.access.store.set_setting("policy", &json!({ "never": [{ "product": "secrets", "actions": ["admin"], "environments": ["pv-12"] }] })).unwrap();
-    d.access.policy();
+    d.access.policy().unwrap();
     for (env, refused) in [("pv-7", true), ("staging", false)] {
         let ask = json!({ "method": "DELETE", "path": format!("/v1/secrets/projects/sp_a/environments/{env}/secrets/API_KEY/hosts"), "rules": [{ "product": "secrets", "resources": "*", "actions": { "admin": "allow" } }] });
         let (_, c) = d.call(OPERATOR, Method::POST, "/v1/access/check", Some(ask)).await;
@@ -6525,6 +6531,294 @@ async fn a_guardrail_on_a_project_holds_while_the_project_cant_be_read() {
     down.store(false, std::sync::atomic::Ordering::SeqCst);
     let listed = d.call(&token, Method::GET, "/v1/projects", None).await.1;
     assert_eq!(ids(&listed), ["pb"], "{listed}");
+}
+
+/// Two of the operator's projects and a guardrail that names the first, about something else than
+/// moving and about agents only; a token that may do everything, and roll's admin, whom the policy
+/// exempts. Neither takes anything out of `shop`.
+struct Shop {
+    d: Daemon,
+    shop: String,
+    blog: String,
+    token: String,
+    down: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Shop {
+    async fn new(product: &str, resolve: impl FnOnce(&mut Resolvers)) -> Shop {
+        let down = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let away = down.clone();
+        let d = Daemon::with_resolvers(50, |_| {}, move |r| {
+            r.workspace = r.workspace.take().map(|w| Arc::new(Away(w, away)) as Arc<dyn Resolver>);
+            resolve(r);
+        });
+        let [shop, blog] = ["shop", "blog"].map(|name| d.workspace.create("", name, "", None).unwrap().id);
+        let all = json!({ "read": "allow", "write": "allow", "deploy": "allow", "delete": "allow", "admin": "allow", "reveal": "allow" });
+        let (token, _) = d.token(json!([{ "product": "*", "resources": "*", "actions": all }]), json!({})).await;
+        d.people.add("usr_root", "root");
+        d.people.set_admin("usr_root", true);
+        let mut never = json!([{ "product": product, "resources": [{ "project": shop }], "actions": ["delete"], "agents_only": true }]);
+        if product == "apps" {
+            never[0]["environments"] = json!(["production"]);
+        }
+        assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "never": never, "exempt_admins": true }))).await.0, StatusCode::OK);
+        Shop { d, shop, blog, token, down }
+    }
+
+    fn card(&self, project: &str, id: &str) {
+        self.d.workspace.place(roll_workspace::Scope::All, project, roll_workspace::Kind::Postgres, id, 0.0, 0.0).unwrap();
+    }
+
+    fn home(&self, project: &str, id: &str) {
+        self.d.workspace.set_home(&roll_workspace::Actor::operator(), project, roll_workspace::Kind::Postgres, id, false).unwrap();
+    }
+
+    /// What the token and the admin are answered.
+    async fn both(&self, method: Method, path: &str, body: Option<Value>) -> [(StatusCode, Value); 2] {
+        [self.d.call(&self.token, method.clone(), path, body.clone()).await, self.d.as_user("usr_root", method, path, body).await]
+    }
+
+    /// Refused for both, naming the entry; the operator's own token does it.
+    async fn stays(&self, method: Method, path: &str, body: Option<Value>) {
+        for (s, out) in self.both(method.clone(), path, body.clone()).await {
+            assert_eq!((s, out["code"].as_str(), out["guardrail"]["index"].as_u64()), (StatusCode::FORBIDDEN, Some("policy_never"), Some(0)), "{method} {path}: {out}");
+            assert!(out["error"].as_str().unwrap().contains("ROLL_ADMIN_TOKEN"), "{out}");
+        }
+        let (s, out) = self.d.call(OPERATOR, method.clone(), path, body).await;
+        assert!(s.is_success(), "the operator's own token, {method} {path}: {s} {out}");
+    }
+
+    /// Nothing leaves `shop`: nothing is asked.
+    async fn goes(&self, method: Method, path: &str, body: Option<Value>) {
+        let (s, out) = self.d.call(&self.token, method.clone(), path, body).await;
+        assert!(s.is_success(), "{method} {path}: {s} {out}");
+    }
+}
+
+/// Taking a card off a guarded project's canvas takes the thing out of the guardrail, unless it's
+/// at home elsewhere and was only shown there.
+#[tokio::test]
+async fn a_card_never_comes_off_the_canvas_of_a_guarded_project() {
+    let s = Shop::new("postgres", |_| {}).await;
+    let card = |id: &str| format!("/v1/workspace/projects/{}/resources/postgres/{id}", s.shop);
+    for id in ["homeless", "homed", "shown"] {
+        s.card(&s.shop, id);
+    }
+    s.home(&s.shop, "homed");
+    s.home(&s.blog, "shown");
+    s.stays(Method::DELETE, &card("homeless"), None).await;
+    s.stays(Method::DELETE, &card("homed"), None).await;
+    s.goes(Method::DELETE, &card("shown"), None).await;
+    let log = s.d.audit_until("/v1/access/audit?decision=deny", |l| l.to_string().matches("\"never\"").count() >= 4).await;
+    assert_eq!(log[0]["rule"]["kind"], "never", "{log}");
+    // A tasks server is in a project by its card alone: linking it to a service asks `reveal` there.
+    let never = json!([{ "product": "tasks", "resources": [{ "project": s.shop }], "actions": ["reveal"] }]);
+    assert_eq!(s.d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "never": never }))).await.0, StatusCode::OK);
+    s.d.workspace.place(roll_workspace::Scope::All, &s.shop, roll_workspace::Kind::Tasks, "jobs", 0.0, 0.0).unwrap();
+    s.stays(Method::DELETE, &format!("/v1/workspace/projects/{}/resources/tasks/jobs", s.shop), None).await;
+}
+
+/// Putting it on another canvas takes it off the guarded project's; into that project, or around
+/// inside it, asks nothing.
+#[tokio::test]
+async fn a_card_never_moves_from_a_guarded_project_to_another() {
+    let s = Shop::new("postgres", |_| {}).await;
+    let card = |project: &str| format!("/v1/workspace/projects/{project}/resources/postgres/pa");
+    let at = Some(json!({ "x": 1.0, "y": 2.0 }));
+    s.goes(Method::PUT, &card(&s.blog), at.clone()).await;
+    s.goes(Method::PUT, &card(&s.shop), at.clone()).await;
+    s.goes(Method::PUT, &card(&s.shop), Some(json!({ "x": 5.0, "y": 5.0 }))).await;
+    s.stays(Method::PUT, &card(&s.blog), at).await;
+}
+
+/// Another project as its home takes it out, and so does a first home elsewhere while its only card
+/// is there: its card would come off without a question next.
+#[tokio::test]
+async fn a_home_never_moves_out_of_a_guarded_project() {
+    let s = Shop::new("postgres", |_| {}).await;
+    let home = |project: &str, id: &str| format!("/v1/workspace/projects/{project}/homes/postgres/{id}");
+    s.home(&s.shop, "homed");
+    s.card(&s.shop, "homeless");
+    s.home(&s.blog, "theirs");
+    s.stays(Method::PUT, &home(&s.blog, "homed"), None).await;
+    s.stays(Method::PUT, &home(&s.blog, "homeless"), None).await;
+    s.goes(Method::PUT, &home(&s.shop, "theirs"), None).await;
+}
+
+/// Deleting the project around what a guardrail holds there takes it out; a project it doesn't
+/// name goes as ever.
+#[tokio::test]
+async fn a_guarded_project_isnt_deleted_around_what_it_holds() {
+    let s = Shop::new("postgres", |_| {}).await;
+    s.card(&s.blog, "pb");
+    s.home(&s.shop, "pa");
+    s.goes(Method::DELETE, &format!("/v1/workspace/projects/{}", s.blog), None).await;
+    s.stays(Method::DELETE, &format!("/v1/workspace/projects/{}", s.shop), None).await;
+}
+
+/// A canvas and a guardrail keep a repo by its name: another owner or another name, its own or its
+/// org's, takes it out. While the project can't be read, nobody can tell: 503.
+#[tokio::test]
+async fn a_repo_never_gets_another_owner_or_name_out_of_a_guarded_project() {
+    let s = Shop::new("code", |_| {}).await;
+    assert_eq!(s.d.call(OPERATOR, Method::POST, "/v1/orgs", Some(json!({ "name": "acme" }))).await.0, StatusCode::CREATED);
+    s.d.workspace.place(roll_workspace::Scope::All, &s.shop, roll_workspace::Kind::Repo, "acme/web", 0.0, 0.0).unwrap();
+    let repo = "/v1/code/repos/acme/web";
+    s.goes(Method::PATCH, repo, Some(json!({ "description": "the shop" }))).await;
+    s.goes(Method::PATCH, repo, Some(json!({ "name": "Web" }))).await;
+    s.goes(Method::PATCH, "/v1/orgs/acme", Some(json!({ "display_name": "Acme" }))).await;
+    s.stays(Method::POST, &format!("{repo}/transfer"), Some(json!({ "owner": "beta" }))).await;
+    s.stays(Method::PATCH, repo, Some(json!({ "name": "site" }))).await;
+    s.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    for (st, out) in s.both(Method::PATCH, repo, Some(json!({ "name": "site" }))).await {
+        assert_eq!((st, out["code"].as_str()), (StatusCode::SERVICE_UNAVAILABLE, Some("unavailable")), "{out}");
+    }
+    s.down.store(false, std::sync::atomic::Ordering::SeqCst);
+    s.stays(Method::PATCH, "/v1/orgs/acme", Some(json!({ "name": "umbrella" }))).await;
+    // Its agents and its packages go by its name too.
+    for (product, id) in [("agents", "umbrella"), ("packages", "Umbrella/web")] {
+        let never = json!([{ "product": product, "resources": [{ "id": id }], "actions": ["delete"] }]);
+        assert_eq!(s.d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "never": never }))).await.0, StatusCode::OK);
+        for (st, out) in s.both(Method::PATCH, "/v1/orgs/umbrella", Some(json!({ "name": "corp" }))).await {
+            assert_eq!((st, out["code"].as_str()), (StatusCode::FORBIDDEN, Some("policy_never")), "{product}: {out}");
+        }
+    }
+}
+
+/// A service goes to another project by a move, or by an offer another owner accepts: each is
+/// refused, the accept for whoever it was offered to as well.
+#[tokio::test]
+async fn a_service_never_goes_out_of_a_guarded_project() {
+    let projects: Arc<std::sync::OnceLock<(String, String)>> = Arc::default();
+    let (of, to, sides) = (projects.clone(), projects.clone(), projects.clone());
+    let s = Shop::new("apps", move |r| {
+        r.project_fn("apps", move |id: &str| Ok(of.get().map(|(shop, blog)| if id == "svc_shop" { shop.clone() } else { blog.clone() })));
+        r.in_projects_fn("apps-transfer", move |tid: &str| to.get().map(|(_, blog)| (tid.to_string(), vec![blog.clone()])));
+        r.in_projects_fn("apps-transfer-sides", move |_: &str| sides.get().map(|(shop, blog)| ("svc_shop".to_string(), vec![shop.clone(), blog.clone()])));
+    })
+    .await;
+    projects.set((s.shop.clone(), s.blog.clone())).unwrap();
+    let (into, out) = (Some(json!({ "project": s.shop })), Some(json!({ "project": s.blog })));
+    s.goes(Method::POST, "/v1/apps/services/svc_blog/move", into).await;
+    s.stays(Method::POST, "/v1/apps/services/svc_shop/move", out.clone()).await;
+    s.stays(Method::POST, "/v1/apps/services/svc_shop/transfer", out).await;
+    s.stays(Method::POST, "/v1/apps/transfers/trf_1/accept", None).await;
+}
+
+/// roll code's names: one repo, `acme/site`, while the flag isn't set; then they can't be read.
+struct Names(Arc<std::sync::atomic::AtomicBool>);
+
+impl Names {
+    fn read(&self, repo: Option<(&str, &str)>) -> Result<Option<(String, String)>, String> {
+        if self.0.load(std::sync::atomic::Ordering::SeqCst) { Err("the database is down".into()) } else { Ok(repo.map(|(id, name)| (id.into(), name.into()))) }
+    }
+}
+
+impl roll_access::follow::Repos for Names {
+    fn called(&self, name: &str, _renamed: bool) -> Result<Option<(String, String)>, String> {
+        self.read((name == "acme/site").then_some(("rep_1", "acme/site")))
+    }
+
+    fn name(&self, id: &str) -> Result<Option<String>, String> {
+        Ok(self.read((id == "rep_1").then_some(("rep_1", "acme/site")))?.map(|(_, name)| name))
+    }
+}
+
+/// roll code's names can't be read while a server starts. With no guardrail that names a repo
+/// everything answers as usual and the server is ready at once. With one, only requests about
+/// repos wait, and so does the server before it's put into service, until they're read.
+#[tokio::test]
+async fn a_server_that_cant_read_repo_names_holds_only_repos() {
+    let down = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let names = Names(down.clone());
+    let d = Daemon::with_resolvers(50, |_| {}, move |r| r.repos(names));
+    let (token, _) = d.token(json!([{ "product": "*", "resources": "*", "actions": { "write": "allow", "delete": "allow" } }]), json!({})).await;
+    let ready = async || tokio::time::timeout(std::time::Duration::from_millis(300), d.access.names_first()).await.is_ok();
+    // A database, a repo no guardrail names, and the one it does.
+    let answers = async || {
+        let mut out = Vec::new();
+        for (method, path) in [(Method::DELETE, "/v1/projects/pa"), (Method::POST, "/v1/code/repos/acme/blog/work"), (Method::POST, "/v1/code/repos/acme/site/work")] {
+            out.push(d.call(&token, method, path, Some(json!({ "title": "x" }))).await.0.as_u16());
+        }
+        out
+    };
+    assert_eq!((ready().await, answers().await), (true, vec![200, 200, 200]));
+
+    // Stored by another server, one that keeps no repos beside the policy.
+    d.access.store.set_setting("policy", &json!({ "never": [{ "product": "code", "resources": [{ "id": "acme/site" }], "actions": ["write"] }] })).unwrap();
+    assert_eq!((ready().await, answers().await), (false, vec![200, 503, 503]));
+    down.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!((ready().await, answers().await), (true, vec![200, 200, 403]));
+}
+
+/// While the policy can't be read, the last one this server read stays in force: a guardrail
+/// refuses as before, nobody approves, and nobody changes the policy.
+#[tokio::test]
+async fn a_policy_that_cant_be_read_stays_in_force() {
+    let d = Daemon::new(50);
+    d.people.add("usr_root", "root");
+    d.people.set_admin("usr_root", true);
+    let never = json!([{ "product": "postgres", "resources": "*", "actions": ["write"] }]);
+    let policy = json!({ "never": never, "approval_rules": [{ "product": "postgres", "actions": ["delete"], "approvals": 2, "approvers": ["operator", "usr_root"] }] });
+    assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(policy)).await.0, StatusCode::OK);
+    let (token, _) = d.token(json!([{ "product": "postgres", "resources": "*", "actions": { "write": "allow", "delete": "ask" } }]), json!({})).await;
+    let asked = d.call(&token, Method::DELETE, "/v1/projects/pa", None).await.1;
+    let approval = format!("/v1/access/approvals/{}", asked["approval"].as_str().unwrap_or_else(|| panic!("{asked}")));
+    let settings = |from: &'static str, to: &'static str| d.access.store.db_for_tests().write(move |c| c.execute(&format!("ALTER TABLE {from} RENAME TO {to}"), ())).unwrap();
+
+    settings("settings", "settings_away");
+    // As the next request does once the last read is 10 seconds old.
+    assert_eq!(json!(d.access.policy().unwrap())["never"], never);
+    for (who, (s, out)) in [("token", d.call(&token, Method::POST, "/v1/projects", None).await), ("admin", d.as_user("usr_root", Method::POST, "/v1/projects", None).await)] {
+        assert_eq!((s, out["code"].as_str()), (StatusCode::FORBIDDEN, Some("policy_never")), "{who}: {out}");
+    }
+    let approve = format!("{approval}/approve");
+    for (what, method, path, body) in [
+        ("reading it", Method::GET, "/v1/access/policy", None),
+        ("changing it", Method::PUT, "/v1/access/policy", Some(json!({}))),
+        ("approving", Method::POST, approve.as_str(), Some(json!({}))),
+    ] {
+        let (s, out) = d.as_user("usr_root", method, path, body).await;
+        assert_eq!((s, out["code"].as_str()), (StatusCode::SERVICE_UNAVAILABLE, Some("unavailable")), "{what}: {out}");
+    }
+
+    settings("settings_away", "settings");
+    assert_eq!(d.call(OPERATOR, Method::GET, &approval, None).await.1["state"], "pending");
+    let (_, stored) = d.call(OPERATOR, Method::GET, "/v1/access/policy", None).await;
+    assert_eq!((&stored["never"][0]["product"], stored["approval_rules"][0]["approvals"].as_u64()), (&json!("postgres"), Some(2)), "{stored}");
+    assert_eq!(d.as_user("usr_root", Method::PUT, "/v1/access/policy", Some(json!({}))).await.0, StatusCode::FORBIDDEN, "an admin never takes a guardrail away");
+    assert_eq!(d.as_user("usr_root", Method::POST, &approve, Some(json!({}))).await.1["state"], "pending", "one of two");
+}
+
+/// A stored policy this server can't understand (a newer roll's) is never "no policy": a server
+/// that never read one answers 503 to tokens and admins, the operator's own token goes on, and
+/// only that token writes over it.
+#[tokio::test]
+async fn a_policy_this_server_never_understood_is_no_yes() {
+    let d = Daemon::new(50);
+    d.people.add("usr_root", "root");
+    d.people.set_admin("usr_root", true);
+    let rules = serde_json::from_value(json!([{ "product": "postgres", "resources": "*", "actions": { "delete": "allow" } }])).unwrap();
+    let new = roll_access::store::NewGrant { name: "ci".into(), rules, ..Default::default() };
+    let (_, token) = d.access.store.create(&new, roll_auth::GrantKind::Token, "operator", None, None).unwrap();
+    let never = json!([{ "product": "postgres", "actions": ["delete"] }]);
+    d.access.store.set_setting("policy", &json!({ "never": never, "from_a_newer_roll": true })).unwrap();
+
+    let pa = "/v1/projects/pa";
+    for (who, (s, out)) in [("token", d.call(&token, Method::DELETE, pa, None).await), ("admin", d.as_user("usr_root", Method::DELETE, pa, None).await)] {
+        assert_eq!((s, out["code"].as_str()), (StatusCode::SERVICE_UNAVAILABLE, Some("unavailable")), "{who}: {out}");
+    }
+    let (s, out) = d.as_user("usr_root", Method::PUT, "/v1/access/policy", Some(json!({}))).await;
+    assert_eq!((s, out["code"].as_str()), (StatusCode::SERVICE_UNAVAILABLE, Some(roll_access::POLICY_UNREADABLE)), "{out}");
+    assert_eq!(d.call(OPERATOR, Method::DELETE, pa, None).await.0, StatusCode::OK);
+    assert_eq!(d.call(OPERATOR, Method::GET, "/v1/access/policy", None).await.1["code"], roll_access::POLICY_UNREADABLE);
+
+    assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "never": never }))).await.0, StatusCode::OK);
+    let (s, out) = d.call(&token, Method::DELETE, pa, None).await;
+    assert_eq!((s, out["code"].as_str()), (StatusCode::FORBIDDEN, Some("policy_never")), "{out}");
+    // Understood once: a newer one stored later doesn't take it away.
+    d.access.store.set_setting("policy", &json!({ "from_a_newer_roll": true })).unwrap();
+    assert!(!d.access.policy().unwrap().never.is_empty());
 }
 
 /// Who can do X on a resource (docs/permissions.md, "Who can do X"): every principal the evaluator
@@ -6742,10 +7036,10 @@ async fn an_elevation_is_rules_on_the_session_for_a_while() {
     // A guardrail refuses it all the same.
     let never = json!({ "never": [{ "product": "secrets", "actions": ["reveal"], "environments": ["production"] }] });
     assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(never)).await.0, StatusCode::OK);
-    d.access.policy();
+    d.access.policy().unwrap();
     assert_eq!(d.as_user("usr_bob", Method::GET, &reveal, None).await.0, StatusCode::FORBIDDEN, "an elevation never passes a guardrail");
     assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({}))).await.0, StatusCode::OK);
-    d.access.policy();
+    d.access.policy().unwrap();
 
     // Ended early (his token may: ending only narrows): the next request is decided without it.
     assert_eq!(d.call(&token, Method::DELETE, &format!("/v1/access/elevations/{apr}"), Some(json!({ "why": "done" }))).await.0, StatusCode::NO_CONTENT);
@@ -6791,7 +7085,7 @@ async fn an_elevation_is_decided_as_change_requests_are() {
     d.people.set_admin("usr_root", true);
     let rule = json!({ "approval_rules": [{ "product": "secrets", "actions": ["reveal"], "environments": ["production"], "approvals": 1 }] });
     assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(rule)).await.0, StatusCode::OK);
-    d.access.policy();
+    d.access.policy().unwrap();
     let (s, e) = d.as_user("usr_bob", Method::POST, "/v1/access/elevations", Some(json!({ "project": id, "role": "admin", "environment": "production", "for": "1h", "reason": "incident 42" }))).await;
     assert_eq!(s, StatusCode::ACCEPTED, "{e}");
     let apr = e["id"].as_str().unwrap().to_string();

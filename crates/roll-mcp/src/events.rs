@@ -771,7 +771,7 @@ async fn one(api: axum::Router, access: Arc<roll_access::Access>, c: roll_access
     let outside = tool(f).map_or(&[][..], |t| t.outside);
     // Lockdown as the subscription asked, or as the policy holds every connection now.
     let a = access.clone();
-    let lockdown = sub.lockdown || tokio::task::spawn_blocking(move || a.policy_now().mcp_lockdown).await.unwrap_or(true);
+    let lockdown = sub.lockdown || tokio::task::spawn_blocking(move || a.policy_now().map_or(true, |p| p.mcp_lockdown)).await.unwrap_or(true);
     let read = page["events"].as_array().cloned().unwrap_or_default();
     let (mut cursor, mut sent, mut error, mut gone, mut cut) = (after, 0, None, false, false);
     let full = read.len() >= PAGE;

@@ -238,6 +238,17 @@ pub const USER_MAX_GRANTS: usize = 100;
 /// exchanged child ([`Store::create_child`]) only until it ends, since it ends within the hour and
 /// nothing else would ever free its place.
 const COUNTED_GRANTS: &str = "revoked_at IS NULL AND kind <> 'workload' AND (parent IS NULL OR expires_at > ?)";
+
+/// The setting that says which repos the policy's guardrails name (follow.rs).
+const POLICY_REPOS: &str = "policy_repos";
+
+/// The policy and which repos its guardrails name, as they're stored: one read, so they belong together.
+fn policy_texts(c: &code_sql::Conn<'_>) -> Result<(Option<String>, Option<String>)> {
+    let mut all: std::collections::HashMap<String, String> =
+        c.query("SELECT key, value FROM settings WHERE key IN (?, ?)", ["policy", POLICY_REPOS], |r| Ok((r.get(0)?, r.get(1)?)))?.into_iter().collect();
+    Ok((all.remove("policy"), all.remove(POLICY_REPOS)))
+}
+
 /// Room for one more grant of `user`'s (`None`: no person's), inside the write that makes it:
 /// everyone's [`MAX_GRANTS`], and a person's [`USER_MAX_GRANTS`] or the policy's
 /// `max_tokens_per_person` when it's lower (docs/permissions.md, "Caps per person"), the policy
@@ -252,7 +263,9 @@ pub(crate) fn check_room(c: &code_sql::Conn<'_>, user: Option<&str>, now: i64) -
     let Some(u) = user else { return Ok(()) };
     let theirs: i64 = c.query_row(&format!("SELECT COUNT(*) FROM grants WHERE user_id = ? AND {COUNTED_GRANTS}"), params![u, now], |r| r.get(0))?;
     let policy: Option<String> = c.query_row("SELECT value FROM settings WHERE key = 'policy'", (), |r| r.get(0)).optional()?;
-    let cap = policy.and_then(|v| serde_json::from_str::<crate::Policy>(&v).ok()).and_then(|p| p.max_tokens_per_person);
+    // Its one field, so a policy a newer roll stored (which this one can't read whole) still caps.
+    let policy = policy.map(|v| serde_json::from_str::<Value>(&v)).transpose().map_err(|_| crate::guardrails::unsure())?;
+    let cap = policy.and_then(|p| p["max_tokens_per_person"].as_u64()).and_then(|n| u32::try_from(n).ok());
     if let Some(cap) = cap.filter(|n| (*n as usize) < USER_MAX_GRANTS)
         && theirs >= i64::from(cap)
     {
@@ -1717,8 +1730,36 @@ impl Store {
 
     /// A setting (JSON), by key: `notify` (where approvals are posted).
     pub fn setting(&self, key: &str) -> Result<Option<Value>> {
-        let v: Option<String> = self.db.read(|c| c.query_row("SELECT value FROM settings WHERE key = ?", [key], |r| r.get(0)).optional())?;
-        Ok(v.and_then(|v| serde_json::from_str(&v).ok()))
+        Ok(self.setting_text(key)?.and_then(|v| serde_json::from_str(&v).ok()))
+    }
+
+    /// [`Store::setting`] as it's stored, for one whose value nobody may take for none when it
+    /// can't be understood (the policy).
+    pub fn setting_text(&self, key: &str) -> Result<Option<String>> {
+        Ok(self.db.read(|c| c.query_row("SELECT value FROM settings WHERE key = ?", [key], |r| r.get(0)).optional())?)
+    }
+
+    /// The policy as it's stored, and which repos its guardrails name (follow.rs), read together.
+    pub fn policy(&self) -> Result<(Option<String>, Option<String>)> {
+        self.db.read(policy_texts)
+    }
+
+    /// Store the policy and which repos its guardrails name, in one write. With `seen`, only while
+    /// both are stored as they were read then: what somebody wrote meanwhile stays.
+    pub fn set_policy(&self, p: &crate::Policy, seen: Option<(&str, Option<&str>)>) -> Result<()> {
+        let (policy, repos) = (json!(p).to_string(), json!(*p.repos).to_string());
+        self.db.write(|c| {
+            if let Some((policy, repos)) = seen {
+                let stored = policy_texts(c)?;
+                if (stored.0.as_deref(), stored.1.as_deref()) != (Some(policy), repos) {
+                    return Ok::<_, Error>(());
+                }
+            }
+            for (key, value) in [("policy", &policy), (POLICY_REPOS, &repos)] {
+                c.execute("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", params![key, value])?;
+            }
+            Ok(())
+        })
     }
 
     /// Claim `day` for a once-a-day job named `key`: true for the first caller of the day, on any

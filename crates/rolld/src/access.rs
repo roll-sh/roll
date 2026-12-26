@@ -51,6 +51,19 @@ fn secrets_env(slot: &std::sync::OnceLock<Arc<roll_secrets::Secrets>>, project: 
     }
 }
 
+/// roll code's repos by name and by their own ids, for the guardrails that name one.
+struct RepoNames(Arc<code_control::Code>);
+
+impl roll_access::follow::Repos for RepoNames {
+    fn called(&self, name: &str, renamed: bool) -> Result<Option<(String, String)>, String> {
+        self.0.repo_called(name, renamed).map_err(|e| e.to_string())
+    }
+
+    fn name(&self, id: &str) -> Result<Option<String>, String> {
+        self.0.repo_name(id).map_err(|e| e.to_string())
+    }
+}
+
 fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Resolvers {
     let mut r = Resolvers { workspace: Some(Arc::new(WorkspaceResolver(workspace))), ..Default::default() };
     let slot = p.secrets.0.clone();
@@ -114,6 +127,7 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
         r.protected_whole_read("search", move |id: &str| search.store.protected_of(id).map_err(|e| e.to_string()));
     }
     if let Some(code) = p.code {
+        r.repos(RepoNames(code.clone()));
         let c = code.clone();
         r.by_fn("default-branch", move |repo: &str| c.default_branch_of(repo));
         // The flow guard's (roll_access::flow): a write to a public repo sends data out, and so
@@ -443,6 +457,40 @@ pub fn open(args: &crate::Args, home: &std::path::Path, auth: &crate::auth::Auth
         }
     });
     Ok(access)
+}
+
+/// This server isn't put into service before it has read roll's policy once: `/healthz` (`drain`)
+/// fails until then, and the next build, held beside the one serving, waits for the answer to turn
+/// `true` before it says it's ready. So a build that can't understand the stored policy stops its
+/// release at the first node, with the build before it still serving, instead of answering 503 to
+/// everyone. Read once, it stays so: when a later read fails the last one stays in force
+/// (`Access::policy_now`), and no node leaves the load balancer for it. Which repos its guardrails
+/// name is waited for too, but for a minute at most: roll code's database never keeps a node away
+/// from everything else (`Access::names_first`).
+pub fn policy_first(access: &Arc<Access>, drain: Option<roll_edge::drain::Drain>) -> tokio::sync::watch::Receiver<bool> {
+    if let Some(d) = &drain {
+        d.set_waiting(Some("reading roll's policy"));
+    }
+    let (read, waits) = tokio::sync::watch::channel(false);
+    let access = access.clone();
+    tokio::spawn(async move {
+        loop {
+            let a = access.clone();
+            let error = match tokio::task::spawn_blocking(move || a.policy_stored()).await {
+                Ok(Ok(_)) => break,
+                Ok(Err(e)) => e.to_string(),
+                Err(e) => e.to_string(),
+            };
+            tracing::error!(%error, "not ready: this server can't read roll's policy, so it isn't put into service; it tries again in 5 s");
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        }
+        access.names_first().await;
+        if let Some(d) = &drain {
+            d.set_waiting(None);
+        }
+        read.send_replace(true);
+    });
+    waits
 }
 
 /// Audit sinks (roll_access::sinks): delivered through roll-net's private-address guard, without
@@ -850,7 +898,8 @@ impl code_control::GrantReach for CodeReach {
     fn reader(&self, ext: &axum::http::Extensions) -> Option<code_control::ext::RepoCheck> {
         use roll_auth::scope::{Action, Outcome, Target};
         let grant = roll_auth::Grant::on(ext)?.scope.clone();
-        let policy = self.0.policy_now();
+        // Never read on this server: no repo is shown, as for one a guardrail might be about.
+        let Ok(policy) = self.0.policy_now() else { return Some(Box::new(|_: &str| false)) };
         let admin = ext.get::<roll_auth::SignedIn>().is_some_and(|p| p.admin);
         let guard = roll_access::guardrails::Guard::new(&policy, ext.get::<roll_auth::AgentCall>().is_some(), policy.exempt_admins && admin);
         let access = self.0.clone();
@@ -882,12 +931,17 @@ impl roll_previews::ports::Gate for PreviewsGate {
 pub struct CodeFlow(pub Arc<Access>);
 
 impl code_control::FlowPolicy for CodeFlow {
+    /// Once read it's always answered (`Access::policy_now`), so what follows is asked of a policy.
+    fn known(&self) -> bool {
+        self.0.policy_now().is_ok()
+    }
+
     fn on(&self) -> bool {
-        self.0.policy_now().flow_guard != roll_access::flow::FlowGuard::Off
+        self.0.policy_now().map_or(true, |p| p.flow_guard != roll_access::flow::FlowGuard::Off)
     }
 
     fn holds(&self, action: roll_auth::scope::Action) -> bool {
-        self.0.policy_now().flow_guard_acts.0.has(action)
+        self.0.policy_now().map_or(true, |p| p.flow_guard_acts.0.has(action))
     }
 
     fn about(&self, method: &str, path: &str, body: Option<&serde_json::Value>) -> Option<(&'static str, Vec<roll_auth::scope::Action>)> {
@@ -901,20 +955,20 @@ impl code_control::FlowPolicy for CodeFlow {
     }
 
     fn lockdown(&self) -> bool {
-        self.0.policy_now().mcp_lockdown
+        self.0.policy_now().map_or(true, |p| p.mcp_lockdown)
     }
 
     fn read_only(&self) -> bool {
-        self.0.policy_now().mcp_read_only
+        self.0.policy_now().map_or(true, |p| p.mcp_read_only)
     }
 
     fn require_grant(&self) -> bool {
-        self.0.policy_now().mcp_require_grant
+        self.0.policy_now().map_or(true, |p| p.mcp_require_grant)
     }
 
     fn agents_ask(&self, product: &str, action: roll_auth::scope::Action) -> bool {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
-        self.0.policy_now().agent_asks(product, action, None, Some(now))
+        self.0.policy_now().map_or(true, |p| p.agent_asks(product, action, None, Some(now)))
     }
 }
 

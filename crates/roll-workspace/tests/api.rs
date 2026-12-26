@@ -2039,3 +2039,30 @@ fn two_nodes_changing_roles_never_leave_a_gap_a_follower_has_passed() {
         assert_eq!(f.join().unwrap(), all);
     }
 }
+
+/// What a guardrail names stays in its project, decided again inside the write: rolld's gate asked
+/// while the thing was somewhere else, and another call moved it in before this one wrote.
+#[tokio::test]
+async fn a_move_is_decided_again_where_its_written() {
+    use roll_workspace::{Actor, Error, Kind, Scope, Way};
+    let api = Api::new();
+    let ws = &api.ws;
+    let [shop, blog] = ["shop", "blog"].map(|n| ws.create("", n, "", None).unwrap().id);
+    let rule: roll_auth::scope::Rule = serde_json::from_value(json!({ "product": "postgres", "resources": [{ "project": shop }], "actions": { "delete": "allow" } })).unwrap();
+    let fixed = roll_auth::Fixed::new(vec![roll_auth::FixedBy { index: 0, rule, text: "never delete postgres".into() }]);
+    let put = |project: &str| ws.place(Scope::All, project, Kind::Postgres, "pa", 0.0, 0.0).map(drop);
+    put(&blog).unwrap();
+    let moved = Way::Onto { project: &blog, kind: Kind::Postgres, r#ref: "pa" };
+    assert_eq!(ws.leaving(moved).unwrap(), [], "the gate asks: nothing leaves shop");
+    put(&shop).unwrap();
+
+    let held = |r: roll_workspace::Result<()>| assert!(matches!(&r, Err(Error::Refused(why)) if why.status == 403 && why.code == "policy_never"), "{r:?}");
+    held(ws.place_unless(Scope::All, &blog, Kind::Postgres, "pa", 0.0, 0.0, &fixed).map(drop));
+    held(ws.remove_unless(Scope::All, &shop, Kind::Postgres, "pa", &fixed));
+    ws.set_home(&Actor::operator(), &shop, Kind::Postgres, "pa", false).unwrap();
+    held(ws.set_home(&Actor { fixed: fixed.clone(), ..Actor::operator() }, &blog, Kind::Postgres, "pa", false));
+    let (parts, ()) = Request::builder().extension(fixed).body(()).unwrap().into_parts();
+    held(ws.delete(Scope::All, &shop, &parts));
+    let p = ws.get(Scope::All, &shop).unwrap();
+    assert_eq!((p.resources.len(), ws.home_of(Kind::Postgres, "pa").unwrap()), (1, Some(shop)), "nothing moved");
+}

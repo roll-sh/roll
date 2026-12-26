@@ -45,10 +45,12 @@ pub mod person_only;
 pub mod roles;
 pub mod scope;
 pub mod sensitive;
+pub mod fixed;
 pub mod stay;
 pub mod tasks;
 pub mod totp;
 
+pub use fixed::{Fixed, FixedBy};
 pub use audit::{Actor, Audit, AuditLog, AuditRow, AuditTo, EnvelopeRow, EventOutcome, McpConnection, ProductEvent};
 use axum::extract::{MatchedPath, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};

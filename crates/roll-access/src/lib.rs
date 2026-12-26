@@ -25,6 +25,7 @@ pub mod dpop;
 pub mod elevation;
 pub mod evaluate;
 pub mod flow;
+pub mod follow;
 pub mod leaks;
 pub mod members;
 mod never_match;
@@ -42,6 +43,7 @@ pub mod client_change;
 pub mod enterprise;
 pub mod exchange;
 pub mod guardrails;
+mod kept;
 
 /// `at` (RFC 3339, `/check`'s and `/reach`'s) in milliseconds since the epoch; `now` without one.
 pub(crate) fn parse_at(at: Option<&str>, now: i64) -> Result<i64> {
@@ -52,6 +54,7 @@ pub(crate) fn parse_at(at: Option<&str>, now: i64) -> Result<i64> {
 mod clients_api;
 pub mod redact;
 pub mod store;
+mod takes_out;
 pub mod sponsors;
 pub mod spool;
 pub mod tighten;
@@ -459,6 +462,8 @@ impl Resolver for WorkspaceResolver {
 pub struct Resolvers {
     pub by_kind: HashMap<&'static str, Arc<dyn Resolver>>,
     pub workspace: Option<Arc<dyn Resolver>>,
+    /// Which repo a name is, for the guardrails that name one (follow.rs).
+    pub repos: Option<Arc<dyn follow::Repos>>,
     /// Per product: what an environment named in a path is.
     pub environments: HashMap<&'static str, EnvironmentFn>,
     /// Per product: whether a resource's environment is protected (`Resource::protected`, for
@@ -573,6 +578,11 @@ impl Resolvers {
 
     pub fn projects_of(&self, workspace_kind: &str, r#ref: &str) -> std::result::Result<Vec<String>, String> {
         self.workspace.as_ref().map_or_else(|| Ok(Vec::new()), |w| w.projects_of(workspace_kind, r#ref))
+    }
+
+    /// Register what roll code says of its repos' names ([`Resolvers::repos`]).
+    pub fn repos(&mut self, repos: impl follow::Repos + 'static) {
+        self.repos = Some(Arc::new(repos));
     }
 
     /// What storage says its default account's id is ([`Resolvers::default_account`]).
@@ -1031,8 +1041,10 @@ pub struct Access {
     pub(crate) device_guesses: std::sync::Mutex<Window>,
     /// DPoP proofs seen lately, per token, on this node (a `jti` works once).
     pub(crate) dpop_seen: dpop::Seen,
-    /// The token policy as last read (`policy_now`).
-    policy_cache: std::sync::Mutex<Option<(std::time::Instant, Policy)>>,
+    /// The policy as this server last read it (`policy_now`).
+    policy_cache: kept::Kept,
+    /// What roll code last said of the repos it names (follow.rs).
+    names: Arc<follow::Names>,
     /// Grants' months for unusual behaviour, as this node read them last (crate::unusual).
     pub(crate) patterns: unusual::Patterns,
     /// A product's own cap on the lifetime of tokens whose rules reach it (rolld: roll secrets'
@@ -1074,7 +1086,12 @@ impl Access {
             code_sql::Target::Sqlite(path) => code_sql::Db::open_sqlite(path, code_sql::SqliteOptions { readers: 4, cache_kib: 4 << 10 })?,
             code_sql::Target::Postgres { url, schema } => code_sql::Db::connect(url, schema, pg)?,
         };
-        Access::with_db(db, config, resolvers)
+        let access = Access::with_db(db, config, resolvers)?;
+        // Read before the first request, so there's one to hold to when a read fails later.
+        if let Err(e) = access.policy() {
+            tracing::error!(error = %e, "roll's policy at start: what needs it answers 503 until it's read");
+        }
+        Ok(access)
     }
 
     /// On a database already open (tests: `code_sql::Db::open_or_test`, so they run on Postgres too).
@@ -1082,7 +1099,7 @@ impl Access {
         let store = Store::with_audit_key(db, config.audit_key.clone())?;
         // Every node says which key it seals with, rotating or not.
         let reseal_heartbeat = reseal::start_heartbeat(&store.db, config.sealer.as_ref());
-        Ok(Arc::new(Access { store, config, resolvers, chat: Default::default(), nodes: Default::default(), revokers: Default::default(), decoy_hooks: Default::default(), person_hooks: Default::default(), elevation_hooks: Default::default(), limiter: Default::default(), sinks: Default::default(), event_hooks: Default::default(), people: Default::default(), workspace: Default::default(), mail_gate: Default::default(), github_keys: Default::default(), registrations: Default::default(), oidc_fetch: Default::default(), oidc_keys: Default::default(), sign_ins: Default::default(), device_starts: Default::default(), device_guesses: Default::default(), dpop_seen: Default::default(), policy_cache: Default::default(), patterns: Default::default(), lifetime_cap: Default::default(), _reseal_heartbeat: reseal_heartbeat, step_up_reach: Default::default(), grant_events: Default::default(), default_account: Default::default() }))
+        Ok(Arc::new(Access { store, config, resolvers, chat: Default::default(), nodes: Default::default(), revokers: Default::default(), decoy_hooks: Default::default(), person_hooks: Default::default(), elevation_hooks: Default::default(), limiter: Default::default(), sinks: Default::default(), event_hooks: Default::default(), people: Default::default(), workspace: Default::default(), mail_gate: Default::default(), github_keys: Default::default(), registrations: Default::default(), oidc_fetch: Default::default(), oidc_keys: Default::default(), sign_ins: Default::default(), device_starts: Default::default(), device_guesses: Default::default(), dpop_seen: Default::default(), policy_cache: Default::default(), names: Default::default(), patterns: Default::default(), lifetime_cap: Default::default(), _reseal_heartbeat: reseal_heartbeat, step_up_reach: Default::default(), grant_events: Default::default(), default_account: Default::default() }))
     }
 
     /// Learn storage's default account before one of its requests is decided, so that naming it is
@@ -1218,9 +1235,11 @@ impl Access {
                 None
             })
         });
+        // A guardrail holds a repo by its own id, whatever it's called by now (follow.rs).
+        let own = if product == "code" { known(self.repo_id(&id), &mut unread, "which repo it is", product, &id) } else { None };
         // Its account may be named in a rule too.
         let also_id = self.default_account.get().filter(|_| product == "storage" && !id.contains('/')).map(|account| format!("{account}/{id}"));
-        Resource { product: product.into(), id: Some(id), also_id, project, also_in: projects, environment: resolved.and_then(|r| r.environment), protected, unread, ..Default::default() }
+        Resource { product: product.into(), id: Some(id), also_id, own, project, also_in: projects, environment: resolved.and_then(|r| r.environment), protected, unread, ..Default::default() }
     }
 
     /// The workspace project `workspace_kind ref` is at home in, if it has one. `Err`: the lookup
@@ -1276,7 +1295,8 @@ impl Access {
     /// revoked or expired, started, not waiting for an admin), not a decoy, not unused past the
     /// policy's `max_idle_days`, and its OAuth client still one the policy lets connect. The one
     /// test of a grant's standing: the gate's, and the one for what a grant set up that acts later.
-    pub fn standing(&self, g: &store::Grant, now: i64) -> Standing {
+    /// `Err` (503): this server never read the policy, so nobody can tell.
+    pub fn standing(&self, g: &store::Grant, now: i64) -> Result<Standing> {
         standing_with(g, now, || self.policy_now())
     }
 
@@ -1292,7 +1312,7 @@ impl Access {
             Err(e) => return Err(e.to_string()),
         };
         let now = code_sql::now_ms();
-        if g.user.is_some() || self.standing(&g, now) != Standing::Honoured {
+        if g.user.is_some() || self.standing(&g, now).map_err(|e| e.to_string())? != Standing::Honoured {
             return Ok(false);
         }
         self.allowed(&g.rules.at(now), self.resource_as(false, product, kind, id), action)
@@ -2186,7 +2206,8 @@ impl Access {
     /// [`Access::announce`]'s mail: to each of [`deciders`], once per token per ten minutes each.
     fn mail_deciders(self: &Arc<Self>, a: &store::Approval, user: Option<&str>) {
         let (Some(people), Ok(rt)) = (self.people.get().cloned(), tokio::runtime::Handle::try_current()) else { return };
-        let gates = self.policy_now().gates(a);
+        // Only who's mailed: who decides is read again when they do.
+        let gates = self.policy_now().map(|p| p.gates(a)).unwrap_or_default();
         let (me, a, user) = (self.clone(), a.clone(), user.map(str::to_string));
         rt.spawn(async move {
             // Admins only when they're who decides: a gate naming nobody counts them, and a token
@@ -2277,14 +2298,14 @@ impl Access {
 
     /// Whether the policy names `user` as an approver of this pending approval (they see and
     /// decide it though it isn't their token's).
-    pub fn names_approver(&self, a: &store::Approval, user: &str) -> bool {
-        if a.method == client_change::CLIENT_CHANGED {
-            return false;
+    pub fn names_approver(&self, a: &store::Approval, user: &str) -> Result<bool> {
+        if a.method == client_change::CLIENT_CHANGED || a.state != "pending" {
+            return Ok(false);
         }
         if a.method == store::ELEVATE {
-            return a.state == "pending" && self.may_approve_elevation(a, user);
+            return self.may_approve_elevation(a, user);
         }
-        a.state == "pending" && self.policy_now().gates(a).iter().any(|g| g.approvers.as_ref().is_some_and(|l| l.iter().any(|x| x == user)))
+        Ok(self.policy_now()?.gates(a).iter().any(|g| g.approvers.as_ref().is_some_and(|l| l.iter().any(|x| x == user))))
     }
 
     /// A pending approval with what the policy asks of it (`gates`), for whoever reads it.
@@ -2295,9 +2316,11 @@ impl Access {
         if a.state == "pending" && a.method == store::ELEVATE {
             a.gates = self.elevation_gated(&a);
         } else if a.state == "pending" {
+            // Only what's shown: deciding reads the policy again, and doesn't go on without it.
             a.gates = self
                 .policy_now()
-                .gates(&a)
+                .map(|p| p.gates(&a))
+                .unwrap_or_default()
                 .into_iter()
                 .map(|g| store::Gate { approved: a.approved_by.iter().filter(|b| self.rule_counts(&g, b)).count(), approvals: g.approvals, approvers: g.approvers })
                 .collect();
@@ -2368,7 +2391,9 @@ impl Access {
         if found.method == store::ELEVATE {
             return self.decide_elevation(id, approve, by, reason);
         }
-        let gates = self.policy().gates(&found);
+        // Approving takes the policy as it's stored now: one that can't be read leaves the request
+        // waiting. Denying asks nothing of it.
+        let gates = if approve { self.policy_stored()?.gates(&found) } else { Vec::new() };
         if approve && !gates.is_empty() {
             let owner = self.store.get(&found.grant_id)?.user;
             if owner.as_deref() == Some(by) {
@@ -2484,20 +2509,20 @@ impl Access {
 
 /// [`Access::standing`] with the policy read only if it's needed (`policy`: read once for a whole
 /// list of grants, `crate::reach`).
-pub(crate) fn standing_with<P: std::borrow::Borrow<Policy>>(g: &store::Grant, now: i64, policy: impl FnOnce() -> P) -> Standing {
+pub(crate) fn standing_with<P: std::borrow::Borrow<Policy>>(g: &store::Grant, now: i64, policy: impl FnOnce() -> Result<P>) -> Result<Standing> {
     if !g.started(now) {
-        return Standing::Unusable;
+        return Ok(Standing::Unusable);
     }
     if g.decoy {
-        return Standing::Decoy;
+        return Ok(Standing::Decoy);
     }
     // Before every rule (docs/permissions.md, "Suspending a grant"): kept whole, refused.
     if g.suspended.is_some() {
-        return Standing::Suspended;
+        return Ok(Standing::Suspended);
     }
-    let policy = policy();
+    let policy = policy()?;
     let policy = policy.borrow();
-    if policy.idle(g, now) {
+    Ok(if policy.idle(g, now) {
         Standing::Idle
     } else if !policy.allows_grant(g) {
         Standing::ClientNotAllowed
@@ -2505,7 +2530,7 @@ pub(crate) fn standing_with<P: std::borrow::Borrow<Policy>>(g: &store::Grant, no
         Standing::ClientChanged
     } else {
         Standing::Honoured
-    }
+    })
 }
 
 /// Whether somebody with a stream open would still be let in ([`Access::would_let_in`]).
@@ -2630,6 +2655,13 @@ pub struct Policy {
     /// sessions and tokens included; only the operator's own token passes, as break-glass.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub never: Vec<guardrails::Never>,
+    /// The repos `never` names, by their own ids (follow.rs): roll's to say, never in the policy.
+    #[serde(skip)]
+    pub repos: Arc<follow::Named>,
+    /// `Some`: these of the names no server has looked up yet, so nobody knows which repo they are
+    /// (follow.rs).
+    #[serde(skip)]
+    pub repos_unread: Option<Arc<Vec<String>>>,
     /// Admins (their sessions and their tokens) pass `never` too, as the operator's token does.
     /// Off: guardrails bind admins (decided 2026-12-01, reversible).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -2995,15 +3027,58 @@ impl Policy {
     }
 }
 
-/// The policy as read a moment ago: a request reads it without a query (a change reaches every
-/// node within `POLICY_FRESH`).
-const POLICY_FRESH: std::time::Duration = std::time::Duration::from_secs(10);
+/// The code of a stored policy this server can't understand (one a newer roll wrote, or a damaged
+/// one). Only the operator's own token writes over it.
+pub const POLICY_UNREADABLE: &str = "policy_unreadable";
 
 impl Access {
-    pub fn policy(&self) -> Policy {
-        let p: Policy = self.store.setting("policy").ok().flatten().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
-        *self.policy_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), p.clone()));
-        p
+    /// The policy as it's stored now; none stored is the default one. `Err` (503): it couldn't be
+    /// read, or this server can't understand it. That's never "no policy", and never kept.
+    /// Approving, and changing the policy, go by this one.
+    pub fn policy_stored(&self) -> Result<Policy> {
+        self.stored(false)
+    }
+
+    /// [`Access::policy_stored`], its guardrails' repos as they're called now: for what is about the
+    /// names themselves, since it waits for roll code (follow.rs).
+    pub(crate) fn policy_followed(&self) -> Result<Policy> {
+        self.stored(true)
+    }
+
+    fn stored(&self, wait: bool) -> Result<Policy> {
+        let began = std::time::Instant::now();
+        let (text, repos) = self.store.policy().map_err(|e| {
+            tracing::warn!(error = %e, "reading roll's policy");
+            guardrails::unsure()
+        })?;
+        let mut p: Policy = match &text {
+            None => Policy::default(),
+            Some(t) => serde_json::from_str(t).map_err(|e| {
+                tracing::error!(error = %e, "roll's stored policy can't be understood by this server");
+                Error::Code(503, POLICY_UNREADABLE, "roll can't understand the policy it has stored (a newer roll may have written it): try again in a few minutes, or set it again with the operator's own token (ROLL_ADMIN_TOKEN)".into())
+            })?,
+        };
+        if let Some(t) = &text {
+            p = self.followed(p, t, repos.as_deref(), wait);
+        }
+        self.policy_cache.keep_read(p.clone(), began);
+        Ok(p)
+    }
+
+    /// Whether a guardrail names a repo, in the policy as this server last read it.
+    pub(crate) fn names_repos(&self) -> bool {
+        self.policy_cache.last(std::time::Instant::now()).is_ok_and(|p| *p.repos != Default::default() || p.repos_unread.is_some())
+    }
+
+    /// `p` is the policy as it's stored now.
+    pub(crate) fn keep_policy(&self, p: Policy) {
+        self.policy_cache.keep(p);
+    }
+
+    /// The policy, read now. While it can't be read the last one this server read stays in force,
+    /// for an hour; `Err` (503 `unavailable`): there's none.
+    pub fn policy(&self) -> Result<Policy> {
+        self.policy_cache.read(|| self.policy_stored())
     }
 
     /// A grant read something the flow guard weighs (crate::flow): its mark, written at once the
@@ -3058,14 +3133,10 @@ impl Access {
         }
     }
 
-    /// The policy, read at most every few seconds (for the evaluator, on every request).
-    pub fn policy_now(&self) -> Policy {
-        if let Some((at, p)) = &*self.policy_cache.lock().unwrap_or_else(|e| e.into_inner())
-            && at.elapsed() < POLICY_FRESH
-        {
-            return p.clone();
-        }
-        self.policy()
+    /// [`Access::policy`], read at most every few seconds and by one request at a time (for the
+    /// evaluator, on every request).
+    pub fn policy_now(&self) -> Result<Policy> {
+        self.policy_cache.now(|| self.policy_stored())
     }
 
     /// Whether a grant with `rules` expiring at `expires_at`, limited to `rate` requests a minute,
@@ -3078,6 +3149,16 @@ impl Access {
     pub fn meets_policy(&self, rules: &roll_auth::scope::Scope, expires_at: Option<i64>, rate: Option<u32>) -> Result<()> {
         self.check_policy(expires_at, rate)?;
         self.check_lifetime_cap(rules, expires_at)
+    }
+
+    /// Whether the policy refuses such a grant ([`Access::meets_policy`]). `Err`: that couldn't be
+    /// told, so nothing ends for it.
+    pub(crate) fn past_policy(&self, rules: &roll_auth::scope::Scope, expires_at: Option<i64>, rate: Option<u32>) -> Result<bool> {
+        match self.meets_policy(rules, expires_at, rate) {
+            Ok(()) => Ok(false),
+            Err(Error::BadRequest(_) | Error::Forbidden(_)) => Ok(true),
+            Err(e) => Err(e),
+        }
     }
 
     /// Step-up (docs/permissions.md, "Step-up"): a person's session (not a token's request, which
@@ -3131,11 +3212,11 @@ impl Access {
     /// `rate` brought within the policy's `max_rate_per_minute`: what a person connects (a
     /// consent, a step-up), an exchanged child and a product's own token get the cap instead of
     /// being refused, as [`Access::within_cap`] does for lifetimes. Unchanged when there's no cap.
-    pub fn within_rate(&self, rate: Option<u32>) -> Option<u32> {
-        match self.policy().max_rate_per_minute {
+    pub fn within_rate(&self, rate: Option<u32>) -> Result<Option<u32>> {
+        Ok(match self.policy()?.max_rate_per_minute {
             Some(cap) => Some(rate.map_or(cap, |r| r.min(cap))),
             None => rate,
-        }
+        })
     }
 
     /// `expires_at` brought within each product's own cap on grants with `rules`
@@ -3167,9 +3248,9 @@ impl Access {
 
     /// The most days a grant with `rules` may live now (roll's `max_days` and each product's cap,
     /// the shorter), for a grant made with no lifetime asked for (an enterprise app's connection).
-    pub(crate) fn lifetime_days(&self, rules: &roll_auth::scope::Scope) -> Option<u32> {
+    pub(crate) fn lifetime_days(&self, rules: &roll_auth::scope::Scope) -> Result<Option<u32>> {
         let cap = self.lifetime_cap.get().and_then(|cap| cap(rules)).map(|(d, _)| d);
-        [self.policy().max_days, cap].into_iter().flatten().min()
+        Ok([self.policy()?.max_days, cap].into_iter().flatten().min())
     }
 
     fn check_lifetime_cap(&self, rules: &roll_auth::scope::Scope, expires_at: Option<i64>) -> Result<()> {
@@ -3182,7 +3263,7 @@ impl Access {
     }
 
     fn check_policy(&self, expires_at: Option<i64>, rate: Option<u32>) -> Result<()> {
-        let p = self.policy();
+        let p = self.policy()?;
         if let Some(cap) = p.max_rate_per_minute
             && rate.is_none_or(|r| r > cap)
         {
@@ -3217,7 +3298,7 @@ impl roll_auth::Grants for Access {
         };
         // Honoured as the evaluator answers its requests ([`Access::standing`]): a decoy reaches
         // nothing, and an idle token or an OAuth client the policy no longer lists stops.
-        if self.standing(&g, code_sql::now_ms()) != Standing::Honoured {
+        if self.standing(&g, code_sql::now_ms()).map_err(|e| e.to_string())? != Standing::Honoured {
             return Ok(None);
         }
         if let Some(user) = g.user.as_deref() {
@@ -3226,7 +3307,8 @@ impl roll_auth::Grants for Access {
                 return Ok(None);
             }
         }
-        Ok(Some(roll_auth::Grant { id: g.id.as_str().into(), name: g.name.as_str().into(), kind: g.kind(), scope: Arc::new(g.effective_rules(code_sql::now_ms(), |r| self.policy_now().asks_again(r))), user: g.user.as_deref().map(Into::into), ask_otherwise: g.ask_otherwise, consented: g.consented }))
+        let policy = self.policy_now().map_err(|e| e.to_string())?;
+        Ok(Some(roll_auth::Grant { id: g.id.as_str().into(), name: g.name.as_str().into(), kind: g.kind(), scope: Arc::new(g.effective_rules(code_sql::now_ms(), |r| policy.asks_again(r))), user: g.user.as_deref().map(Into::into), ask_otherwise: g.ask_otherwise, consented: g.consented }))
     }
 
     /// A person's session grant now (their memberships), for what they made that acts later:

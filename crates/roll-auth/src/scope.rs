@@ -751,6 +751,9 @@ pub struct Resource {
     /// Another id a rule may name it by: a bucket of storage's default account, whose rules say
     /// `logs`, is `<that account>/logs` too.
     pub also_id: Option<String>,
+    /// A repo's own id, which it keeps when it's renamed. Only roll-access's guardrails read it, and
+    /// it's there only while one names a repo: no rule matches it.
+    pub own: Option<String>,
     /// The workspace project it's in, at the time of the request.
     pub project: Option<String>,
     /// Other workspace projects it's in too (each user places resources in their own projects).

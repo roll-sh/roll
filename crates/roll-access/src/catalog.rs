@@ -225,6 +225,26 @@ pub struct Row {
     /// unprotected resources (a developer's default, docs/members.md) may make it
     /// (`Target::Create`'s `unprotected`).
     pub makes_unprotected: bool,
+    /// How it takes something out of a project, or changes the name an entry knows it by: held when
+    /// a guardrail names it there (docs/permissions.md, "Guardrails"; `crate::takes_out`).
+    pub takes_out: Option<TakesOut>,
+}
+
+/// A route that moves something out of a project ([`Row::takes_out`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TakesOut {
+    /// A canvas's `…/resources/{kind}/{ref}`: put on it (off another), or taken off it.
+    Card,
+    /// `…/homes/{kind}/{ref}`: at home in another project.
+    Home,
+    /// The project itself, with everything in it.
+    Project,
+    /// A service to the project the body names, or an offered one (`{tid}`) accepted.
+    Service,
+    /// A repo to another owner (`owner`) or another name (`name`).
+    Repo,
+    /// An org's `name`, which its repos carry.
+    OrgName,
 }
 
 /// Where a request's text lands ([`Row::lands`]). Only targets and visibility are read, never the
@@ -684,7 +704,7 @@ impl Row {
     }
 
     pub fn needs_body(&self) -> bool {
-        self.publishes.is_some() || self.fetches.is_some() || matches!(self.lands, Some(Lands::Subject | Lands::BotProfile | Lands::OutIf(_) | Lands::OutWhen(..) | Lands::BucketOr(..))) || self.admin_if_field.is_some() || self.project_in_body.is_some() || self.path_body.is_some() || matches!(self.env, EnvFrom::Body(_)) || matches!(self.act, Act::Body(_) | Act::Raw(_) | Act::Pinned(_)) || matches!(self.copies_from, Some(CopyFrom::Body(_) | CopyFrom::Each(_))) || matches!(self.lends, Some(Lend::Each(_) | Lend::Own(_)))
+        matches!(self.takes_out, Some(TakesOut::Service | TakesOut::Repo | TakesOut::OrgName)) || self.publishes.is_some() || self.fetches.is_some() || matches!(self.lands, Some(Lands::Subject | Lands::BotProfile | Lands::OutIf(_) | Lands::OutWhen(..) | Lands::BucketOr(..))) || self.admin_if_field.is_some() || self.project_in_body.is_some() || self.path_body.is_some() || matches!(self.env, EnvFrom::Body(_)) || matches!(self.act, Act::Body(_) | Act::Raw(_) | Act::Pinned(_)) || matches!(self.copies_from, Some(CopyFrom::Body(_) | CopyFrom::Each(_))) || matches!(self.lends, Some(Lend::Each(_) | Lend::Own(_)))
     }
 
     /// Whether what it names beside its target is its own product's ([`Lend::Own`]), so nothing of
@@ -768,7 +788,7 @@ impl Row {
 }
 
 const fn row(method: &'static str, route: &'static str, product: &'static str, act: Act, target: Tgt) -> Row {
-    Row { method, route, product, act, target, env: EnvFrom::None, path_query: None, reveals: &[], redacts_body: &[], copies_from: None, index: None, index_prefix: "", lends: None, filters_itself: false, filters_index: false, secret_key: false, filters_keys: false, admin_if: None, admin_if_field: None, raises: None, capable: &[], project_in_body: None, path_body: None, array_body: false, needs_too: None, standing: false, session_only: None, writes_too: None, never_asks: false, reads_with: None, refuses_without_person: None, publishes: None, bucket_policy: false, flow_holds: None, lands: None, own_deploy: false, fetches: None, makes_unprotected: false }
+    Row { method, route, product, act, target, env: EnvFrom::None, path_query: None, reveals: &[], redacts_body: &[], copies_from: None, index: None, index_prefix: "", lends: None, filters_itself: false, filters_index: false, secret_key: false, filters_keys: false, admin_if: None, admin_if_field: None, raises: None, capable: &[], project_in_body: None, path_body: None, array_body: false, needs_too: None, standing: false, session_only: None, writes_too: None, never_asks: false, reads_with: None, refuses_without_person: None, publishes: None, bucket_policy: false, flow_holds: None, lands: None, own_deploy: false, fetches: None, makes_unprotected: false, takes_out: None }
 }
 
 const R: Act = Act::Is(Action::Read);
@@ -804,6 +824,10 @@ impl Row {
     }
     const fn reveals(mut self, f: &'static [&'static str]) -> Row {
         self.reveals = f;
+        self
+    }
+    const fn takes_out(mut self, way: TakesOut) -> Row {
+        self.takes_out = Some(way);
         self
     }
     const fn redacts_body(mut self, f: &'static [&'static str]) -> Row {
@@ -2241,9 +2265,9 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/workspace/projects", "workspace", W, Tgt::Product),
     row("GET", "/v1/workspace/projects/{id}", "workspace", R, one(&["id"], "project")),
     row("PATCH", "/v1/workspace/projects/{id}", "workspace", W, one(&["id"], "project")),
-    row("DELETE", "/v1/workspace/projects/{id}", "workspace", D, one(&["id"], "project")),
-    row("PUT", "/v1/workspace/projects/{id}/resources/{kind}/{ref}", "workspace", W, one(&["id"], "project")),
-    row("DELETE", "/v1/workspace/projects/{id}/resources/{kind}/{ref}", "workspace", W, one(&["id"], "project")),
+    row("DELETE", "/v1/workspace/projects/{id}", "workspace", D, one(&["id"], "project")).takes_out(TakesOut::Project),
+    row("PUT", "/v1/workspace/projects/{id}/resources/{kind}/{ref}", "workspace", W, one(&["id"], "project")).takes_out(TakesOut::Card),
+    row("DELETE", "/v1/workspace/projects/{id}/resources/{kind}/{ref}", "workspace", W, one(&["id"], "project")).takes_out(TakesOut::Card),
     // Only where cards already here stand: a developer's too, by their rule for this one part.
     row("PATCH", "/v1/workspace/projects/{id}/canvas", "workspace", W, one(&["id"], "project")).part(roll_auth::scope::CANVAS),
     // What the caller may do on each card, for a page to know which buttons to show
@@ -2273,7 +2297,7 @@ static ROWS: &[Row] = &[
     row("DELETE", "/v1/workspace/projects/{id}/invites/{invite}", "workspace", ADMIN, one(&["id"], "project")),
     // What stands in the way of deleting it: the workspace answers only who may delete the project.
     row("GET", "/v1/workspace/projects/{id}/homes", "workspace", R, one(&["id"], "project")),
-    row("PUT", "/v1/workspace/projects/{id}/homes/{kind}/{ref}", "workspace", ADMIN, one(&["id"], "project")),
+    row("PUT", "/v1/workspace/projects/{id}/homes/{kind}/{ref}", "workspace", ADMIN, one(&["id"], "project")).takes_out(TakesOut::Home),
     // Groups' roles (docs/members-v1-1.md): seeing which groups hold a role is a read; giving or
     // taking one away is the project's admin (covered by the caller's own rules, and only by one
     // who is in the group, D11). The groups themselves (`/v1/workspace/groups…`) are the
@@ -2293,7 +2317,7 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/orgs", "workspace", R, list("id")),
     row("POST", "/v1/orgs", "workspace", W, Tgt::Product),
     row("GET", "/v1/orgs/{org}", "workspace", R, one(&["org"], "org")),
-    row("PATCH", "/v1/orgs/{org}", "workspace", ADMIN, one(&["org"], "org")),
+    row("PATCH", "/v1/orgs/{org}", "workspace", ADMIN, one(&["org"], "org")).takes_out(TakesOut::OrgName),
     row("DELETE", "/v1/orgs/{org}", "workspace", D, one(&["org"], "org")),
     row("GET", "/v1/orgs/{org}/members", "workspace", R, one(&["org"], "org")),
     // A member's own, whatever their role (a member only reads the org): showing the membership on
@@ -3244,15 +3268,15 @@ static ROWS: &[Row] = &[
     // A restore puts a deleted service's deployments live again, production's too: a deploy.
     row("POST", "/v1/apps/services/{id}/restore", "apps", DEPLOY, one(PG, "service")).env(EnvFrom::Fixed("production")),
     // Moving a service to another project: admin on it (and, asked inside, on it there too).
-    row("POST", "/v1/apps/services/{id}/move", "apps", ADMIN, one(PG, "service")),
+    row("POST", "/v1/apps/services/{id}/move", "apps", ADMIN, one(PG, "service")).takes_out(TakesOut::Service),
     // Offering it to another owner's project is its admin's. Accepting is the target project's
     // admin's, never the service's (its old owner's rule on it would match): rolld resolves a
     // transfer to the project it's offered to (`apps-transfer`). Either side cancels: its id is
     // the service's, in both projects (`apps-transfer-sides`).
-    row("POST", "/v1/apps/services/{id}/transfer", "apps", ADMIN, one(PG, "service")),
+    row("POST", "/v1/apps/services/{id}/transfer", "apps", ADMIN, one(PG, "service")).takes_out(TakesOut::Service),
     row("GET", "/v1/apps/services/{id}/transfers", "apps", R, one(PG, "service")),
     row("GET", "/v1/apps/projects/{project}/transfers", "apps", R, one(&["project"], "project")),
-    row("POST", "/v1/apps/transfers/{tid}/accept", "apps", ADMIN, one(&["tid"], "apps-transfer")),
+    row("POST", "/v1/apps/transfers/{tid}/accept", "apps", ADMIN, one(&["tid"], "apps-transfer")).takes_out(TakesOut::Service),
     row("POST", "/v1/apps/transfers/{tid}/cancel", "apps", ADMIN, one(&["tid"], "apps-transfer-sides")),
     // `variables_from` copies another environment's values into this one: reveal there too.
     // A new heartbeat's ping URL (its token) is in the PUT's answer, once: a credential.
@@ -3628,11 +3652,11 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/code/repos/{owner}/{repo}", "code", R, one(REPO, "repo")),
     row("GET", "/v1/code/repos/{owner}/{repo}/clone-snapshot", "code", R, one(REPO, "repo")),
     row("GET", "/v1/code/clone-files/{owner}/{repo}/{generation}/{file}", "code", R, one(REPO, "repo")),
-    row("PATCH", "/v1/code/repos/{owner}/{repo}", "code", ADMIN, one(REPO, "repo")).publishes("repo", sets_public),
+    row("PATCH", "/v1/code/repos/{owner}/{repo}", "code", ADMIN, one(REPO, "repo")).publishes("repo", sets_public).takes_out(TakesOut::Repo),
     row("DELETE", "/v1/code/repos/{owner}/{repo}", "code", D, one(REPO, "repo")),
     // A repo moves to another owner (docs/orgs.md, "Transfer"): the repo's admin, and roll code
     // checks the caller manages the new owner too.
-    row("POST", "/v1/code/repos/{owner}/{repo}/transfer", "code", ADMIN, one(REPO, "repo")),
+    row("POST", "/v1/code/repos/{owner}/{repo}/transfer", "code", ADMIN, one(REPO, "repo")).takes_out(TakesOut::Repo),
     // A repo's collaborators (docs/code/collaborators.md): its admins invite and take them off;
     // the invited person answers themselves.
     row("PUT", "/v1/code/repos/{owner}/{repo}/collaborators/{name}", "code", ADMIN, one(REPO, "repo")).refuses_without_person(person_only::COLLABORATION),

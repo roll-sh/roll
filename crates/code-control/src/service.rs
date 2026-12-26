@@ -292,6 +292,24 @@ impl Code {
         }
     }
 
+    /// The own id and the name now of the repo called `full_name`, for what keeps to a repo
+    /// whatever it's called (roll's guardrails). One that was renamed away from it is that repo
+    /// only when `renamed` asks so.
+    pub fn repo_called(&self, full_name: &str, renamed: bool) -> Result<Option<(String, String)>> {
+        let Some((owner, name)) = full_name.split_once('/') else { return Ok(None) };
+        let found = if renamed { self.find_repo_following(owner, name) } else { self.find_repo(owner, name) };
+        match found {
+            Ok(r) => Ok(Some((r.id.clone(), r.full_name()))),
+            Err(Error::NotFound(_) | Error::Moved(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// What the repo with this own id is called now (`None`: it's gone).
+    pub fn repo_name(&self, id: &str) -> Result<Option<String>> {
+        Ok(self.db.repo_by_id(id)?.map(|r| r.full_name()))
+    }
+
     /// The change of `r` people call `#number`: the one its host's merge request `number` became,
     /// else the change roll numbered so, when that one isn't a merge request's (which goes by its
     /// host's number, never by roll's).

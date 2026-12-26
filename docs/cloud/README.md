@@ -212,7 +212,12 @@ when `ROLL_EDGE=1` (without it rolld is unchanged).
   holding the `acme` singleton orders what's missing or within 30 days of expiry (backing off an
   hour after a failed order). `roll_edge::certs::Singleton` is the seam for roll-cluster's
   `singleton(name)`; rolld passes `LocalSingleton` until the merge.
-- **Healthy** (`/healthz` 200) once a certificate is loaded and until SIGTERM. Then, in this
+- **Healthy** (`/healthz` 200) once a certificate is loaded and roll's policy was read
+  (docs/permissions.md, "Guardrails"; a build that can't understand the stored one never is, and a
+  swap gives it up), then the repos its guardrails name are known, waited for a minute at most, and
+  until SIGTERM. A read that fails later changes nothing here. The
+  container's own check asks it too (`deploy/cloud/health.sh`), so a task that can't read the policy
+  after it starts is replaced whole, with the products that don't need one. On SIGTERM, in this
   order (`roll_edge::drain`), so a client moves once: `/healthz` fails at once; the public
   listeners keep accepting and serving for `ROLL_EDGE_DRAIN_DELAY` (40 s) while the NLB takes the
   node out, with the dashboard's server beside them until then, and each HTTP answer closes its

@@ -406,6 +406,28 @@ async fn a_build_that_cant_start_leaves_the_one_serving() {
     assert_eq!(node.commit().await, IMAGE);
 }
 
+/// A build that can't understand the policy roll has stored (a field this one doesn't know): it
+/// would answer 503 to everyone, so it never says it's ready, the node goes on serving the build
+/// it had, and the log says why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_build_that_cant_read_the_policy_never_takes_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = start(dir.path(), "code", "", &[("ROLL_SWAP_READY_TIMEOUT", "20".into())]).await;
+    let stored = dir.path().join("stored");
+    std::fs::create_dir_all(&stored).unwrap();
+    let access = roll_access::Access::open(&code_sql::Target::Sqlite(stored.join("access.db")), Default::default(), Default::default(), Default::default()).unwrap();
+    access.store.set_setting("policy", &json!({ "from_a_newer_roll": true })).unwrap();
+    drop(access);
+    // On a fleet the builds share the system database; here each has a home, so it's put there.
+    release(&node.source, "unread", &format!("/bin/cp '{}'/access.db* \"$ROLL_HOME/\" && exec '{}' \"$@\"", stored.display(), env!("CARGO_BIN_EXE_rolld")));
+    desire(&node.source, "unread", None);
+    let r = node.wait("the build to be given up", |r| r["failed"] == "unread").await;
+    assert!(r["error"].as_str().unwrap().contains("not ready after"), "{r}");
+    assert_eq!((&r["serving"], node.commit().await.as_str()), (&json!(IMAGE), IMAGE), "{r}");
+    let log = std::fs::read_to_string(dir.path().join("supervisor.log")).unwrap() + &tail(dir.path());
+    assert!(log.contains("this server can't read roll's policy"), "{log}");
+}
+
 /// A rollback: `serve` naming the build before, which the node kept on disk, so it comes back
 /// with the release gone from the source. A copy on disk that changed is never run: it's fetched
 /// again.
