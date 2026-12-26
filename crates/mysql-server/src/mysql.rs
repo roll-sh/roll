@@ -5,7 +5,7 @@ use crate::engine::{self, Database, Field, Interrupt, Settings, SqlError, Start}
 use crate::peers::Connections;
 use crate::results::{Gone, Results};
 use futures::future::BoxFuture;
-use mysql_engine::{Access, Asleep, Change, ClientOptions, Column, ColumnFlags, Done, Login, Options, Param, Process, Sink, Sleepers, Status};
+use mysql_engine::{Access, Asleep, Change, ClientOptions, Column, ColumnFlags, Done, Login, Options, Param, Process, Room, Sink, Sleepers, Status};
 use mysql_proto::response::{self, Column as WireColumn};
 use mysql_proto::{Value as Wire, cap, status, ty, value};
 use mysql_types::{Charset, Collation, DateTime, Decimal, Error, Kind, Time, Type, Value, Zone};
@@ -23,7 +23,7 @@ pub struct Served(pub Arc<mysql_engine::Engine>);
 
 impl From<Error> for SqlError {
     fn from(e: Error) -> SqlError {
-        SqlError { code: e.code, state: e.sqlstate().into(), message: e.message }
+        SqlError { code: e.code, state: e.sqlstate().to_string().into(), message: e.message }
     }
 }
 
@@ -31,23 +31,66 @@ impl engine::Engine for Mysql {
     type Database = Served;
 
     async fn open(&self, id: &str, connections: Arc<Connections>) -> anyhow::Result<Served> {
-        let options = Options { store: self.store.clone(), tenant: format!("mysql/{id}"), sleepers: Some(Arc::new(Asleeping(connections))) };
+        let server = Arc::new(Others(connections));
+        let options = Options { store: self.store.clone(), tenant: format!("mysql/{id}"), sleepers: Some(server.clone()), room: Some(server) };
         Ok(Served(mysql_engine::Engine::open(options).await?))
     }
 }
 
-/// The connections whose sessions sleep, for the process list and KILL.
-struct Asleeping(Arc<Connections>);
+/// What the engine asks the server about a database's connections.
+struct Others(Arc<Connections>);
 
-impl Sleepers for Asleeping {
+impl Sleepers for Others {
     fn list(&self) -> Vec<Process> {
-        let read = |(since, a): (Duration, Arc<crate::Asleep>)| Some(Process::asleep(&serde_json::from_slice(a.state()).ok()?, since.as_secs()));
+        let read = |(since, a): (Duration, Arc<crate::Asleep>)| {
+            let (who, _) = parts(a.state())?;
+            let (login, database): (Login, Option<String>) = serde_json::from_slice(who).ok()?;
+            Some(Process::asleep(&login, database, since.as_secs()))
+        };
         self.0.asleep().into_iter().filter_map(read).collect()
+    }
+
+    fn count(&self) -> usize {
+        self.0.sleeping()
+    }
+
+    fn user(&self, id: u32) -> Option<String> {
+        self.0.user(id)
+    }
+
+    fn elsewhere(&self) -> bool {
+        self.0.elsewhere()
     }
 
     fn kill(&self, id: u32) {
         self.0.kill(id);
     }
+}
+
+impl Room for Others {
+    fn take(&self, n: usize, must: bool) -> bool {
+        self.0.take(n as u64, must)
+    }
+
+    fn give(&self, n: usize) {
+        self.0.give(n as u64)
+    }
+}
+
+/// A session's state: what the process list shows of it, with its length in front, and the rest, which
+/// may be large and is read only to wake it.
+fn state(asleep: &Asleep) -> serde_json::Result<Vec<u8>> {
+    let mut state = vec![0; 4];
+    serde_json::to_writer(&mut state, &(&asleep.login, asleep.database()))?;
+    let who = state.len() as u32 - 4;
+    state[..4].copy_from_slice(&who.to_le_bytes());
+    serde_json::to_writer(&mut state, asleep)?;
+    Ok(state)
+}
+
+fn parts(state: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (len, rest) = state.split_first_chunk()?;
+    rest.split_at_checked(u32::from_le_bytes(*len) as usize)
 }
 
 fn access(start: &Start<'_>) -> Access {
@@ -81,7 +124,8 @@ impl Database for Served {
     }
 
     async fn wake(&self, start: Start<'_>, state: &[u8]) -> Result<Session, SqlError> {
-        let asleep: Asleep = serde_json::from_slice(state).map_err(|e| {
+        let rest = parts(state).map_or(&[][..], |(_, rest)| rest);
+        let asleep: Asleep = serde_json::from_slice(rest).map_err(|e| {
             tracing::error!(error = %e, "mysql: a sleeping session can't be read");
             internal("the session couldn't be woken")
         })?;
@@ -192,7 +236,7 @@ impl engine::Session for Session {
     async fn sleep(self) -> Result<Vec<u8>, Self> {
         let asleep = self.0.sleep().map_err(|back| Session(back.1))?;
         // Strings, numbers and lists of them: there is nothing JSON can't hold.
-        Ok(serde_json::to_vec(&asleep).unwrap_or_default())
+        Ok(state(&asleep).unwrap_or_default())
     }
 
     async fn end(self) {

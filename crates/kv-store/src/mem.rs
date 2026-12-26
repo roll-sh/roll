@@ -86,6 +86,12 @@ impl Mem {
         out
     }
 
+    /// Whether a commit after `since` changed a key in `from..to`.
+    pub fn changed_since(&self, from: &Bytes, to: &Bytes, since: u64) -> bool {
+        let range = (Bound::Included(MemKey { key: from.clone(), version: u64::MAX }), Bound::Excluded(MemKey { key: to.clone(), version: u64::MAX }));
+        from < to && self.map.range::<MemKey, _>(range).any(|e| e.key().version > since)
+    }
+
     /// About how many rows a range has: counted up to a limit, then guessed.
     pub fn estimate(&self, from: &Bytes, to: &Bytes) -> (u64, u64) {
         let n = self.batch(from, to, false, 1024).len();

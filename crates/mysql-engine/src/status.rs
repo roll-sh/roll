@@ -4,7 +4,6 @@
 //! The global numbers begin when the database is loaded, as a server's do when it starts. A session's
 //! own go with it through its sleep.
 
-use crate::processes::Process;
 use crate::session::Session;
 use mysql_parser::ast::{Show, StatementKind as S};
 use serde::{Deserialize, Serialize};
@@ -148,9 +147,10 @@ impl Session {
 
     pub(crate) fn status_values(&self, global: bool) -> Vec<(String, String)> {
         let counts = if global { self.engine.status.counts.lock().unwrap().clone() } else { self.counts.clone() };
-        let connections: Vec<Process> = self.engine.processes.all();
-        let started = self.engine.processes.started.load(Ordering::Relaxed);
-        let most = self.engine.processes.most.fetch_max(connections.len(), Ordering::Relaxed).max(connections.len());
+        let processes = &self.engine.processes;
+        let (connections, running) = (processes.count(), processes.running());
+        let started = processes.started.load(Ordering::Relaxed);
+        let most = processes.most.fetch_max(connections, Ordering::Relaxed).max(connections);
         let uptime = self.engine.status.loaded.elapsed().as_secs().to_string();
         let (version, cipher) = self.login().tls.clone().unwrap_or_default();
         let all = |name: &str, v: String| (name.to_string(), v);
@@ -162,9 +162,9 @@ impl Session {
             all("Ssl_cipher", cipher),
             all("Ssl_version", version),
             all("Threads_cached", "0".into()),
-            all("Threads_connected", connections.len().to_string()),
+            all("Threads_connected", connections.to_string()),
             all("Threads_created", started.to_string()),
-            all("Threads_running", connections.iter().filter(|p| p.command != "Sleep").count().to_string()),
+            all("Threads_running", running.to_string()),
             all("Uptime", uptime.clone()),
             all("Uptime_since_flush_status", uptime),
         ];

@@ -2,6 +2,7 @@
 //! of them or ends.
 
 use crate::api::Killer;
+use crate::kept::{ENTRY, Kept, Room};
 use crate::names::{Held, Mode, Name, Names};
 use mysql_types::{Error, Kind, Result, Type, Value};
 use std::sync::Arc;
@@ -58,11 +59,15 @@ pub struct UserLocks {
     all: Arc<Names>,
     owner: u32,
     held: Vec<Held>,
+    kept: Kept,
 }
 
+/// What one takes, at most about: its name (64 characters) twice, here and among all of them.
+const EACH: usize = 2 * ENTRY + 512;
+
 impl UserLocks {
-    pub fn new(all: Arc<Names>, owner: u32) -> UserLocks {
-        UserLocks { all, owner, held: Vec::new() }
+    pub fn new(all: Arc<Names>, owner: u32, room: Option<Arc<dyn Room>>) -> UserLocks {
+        UserLocks { all, owner, held: Vec::new(), kept: Kept::new(room) }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -74,6 +79,7 @@ impl UserLocks {
         if call == LockCall::ReleaseAll {
             let n = self.held.len();
             self.held.clear();
+            self.kept.is(0);
             return Ok(Value::UInt(n as u64));
         }
         if call == LockCall::Sleep {
@@ -93,7 +99,10 @@ impl UserLocks {
         Ok(match call {
             LockCall::Get => {
                 let wait = if seconds < 0.0 { Duration::from_secs_f64(FOR_EVER) } else { Duration::from_secs_f64(seconds.min(FOR_EVER)) };
-                match self.all.lock(self.owner, name, Mode::Alone, wait, killer).await {
+                self.kept.set((self.held.len() + 1) * EACH)?;
+                let got = self.all.lock(self.owner, name, Mode::Alone, wait, killer).await;
+                self.kept.is((self.held.len() + got.is_ok() as usize) * EACH);
+                match got {
                     Ok(held) => {
                         self.held.push(held);
                         Value::Int(1)
@@ -108,6 +117,7 @@ impl UserLocks {
             LockCall::Release => match self.held.iter().rposition(|h| *h.name() == name) {
                 Some(at) => {
                     self.held.remove(at);
+                    self.kept.is(self.held.len() * EACH);
                     Value::Int(1)
                 }
                 None if owner.is_some() => Value::Int(0),

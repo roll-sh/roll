@@ -6182,6 +6182,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64 0.22.1",
  "bytes",
  "futures",
  "kv-store",
@@ -6244,6 +6245,7 @@ dependencies = [
  "roll-crypto",
  "roll-tls",
  "serde_json",
+ "socket2 0.6.5",
  "tempfile",
  "tenant-log",
  "tokio",
@@ -11340,6 +11342,8 @@ dependencies = [
  "bytes",
  "futures",
  "http-body-util",
+ "hyper 1.12.0",
+ "hyper-util",
  "object_store",
  "parking_lot",
  "pg-storage",
@@ -11356,6 +11360,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite 0.30.0",
+ "tracing",
 ]
 
 [[package]]
@@ -11421,6 +11426,7 @@ dependencies = [
  "tenant-log",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

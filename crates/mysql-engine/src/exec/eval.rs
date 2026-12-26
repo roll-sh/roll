@@ -1,10 +1,10 @@
 //! The value of a bound expression for a row.
 
-use crate::plan::{By, Compare, Expr, ExprKind};
+use crate::kept::UserVars;
+use crate::plan::{By, Compare, Expr, ExprKind, StoredCall};
 use crate::userlocks::LockCall;
 use mysql_types::{Env, Error, Row, Type, Value, value};
 use std::cmp::Ordering;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Why an expression has no value yet.
@@ -12,8 +12,10 @@ use std::sync::Arc;
 pub enum Stop {
     /// The answer of this subquery of the block is missing: run it, then evaluate again.
     Needs(usize),
-    /// A lock is to be taken or let go of: its answer is added to [`Scope::locks`].
+    /// A lock is to be taken or let go of: its answer is added to [`Scope::called`].
     Lock(LockCall, Option<String>, f64),
+    /// A stored function is to be called; as with a lock.
+    Call(Arc<StoredCall>, Vec<(Value, Type)>),
     Failed(Error),
 }
 
@@ -32,14 +34,15 @@ pub struct Answer {
 /// One block's surroundings while it runs.
 pub struct Scope<'a> {
     pub env: &'a mut Env,
-    pub user_vars: &'a mut HashMap<String, (Value, Type)>,
+    pub user_vars: &'a mut UserVars,
     /// The rows of the enclosing blocks, the next one out last.
     pub outer: &'a [Row],
     /// By subquery. The executor empties those that aren't `once` at each row.
     pub answers: &'a [Option<Answer>],
-    /// What the lock calls of this evaluation answered so far, in order, and how many were met again.
-    pub locks: &'a [Value],
-    pub locks_met: usize,
+    /// What the calls that had to wait answered so far, in order, and how many of them this
+    /// evaluation met again: it begins anew after each.
+    pub called: &'a [Value],
+    pub met: usize,
 }
 
 type Out<T = Value> = Result<T, Stop>;
@@ -60,7 +63,7 @@ impl Scope<'_> {
             ExprKind::UserVar(name) => self.user_vars.get(name).map_or(Value::Null, |(v, _)| v.clone()),
             ExprKind::AssignUserVar(name, value) => {
                 let v = self.eval(value, row)?;
-                self.user_vars.insert(name.clone(), (v.clone(), value.ty.clone()));
+                self.user_vars.insert(name.clone(), (v.clone(), value.ty.clone()))?;
                 v
             }
             // NULL unless one side decides. A side that decides ends it: the rest isn't evaluated.
@@ -124,10 +127,8 @@ impl Scope<'_> {
                 function.0.eval(&values, self.env)?
             }
             ExprKind::UserLock(call, args) => {
-                let met = self.locks_met;
-                self.locks_met += 1;
-                if let Some(v) = self.locks.get(met) {
-                    return Ok(v.clone());
+                if let Some(v) = self.answered() {
+                    return Ok(v);
                 }
                 let mut name = None;
                 let mut seconds = 0.0;
@@ -152,6 +153,16 @@ impl Scope<'_> {
                     seconds = if v.is_null() { 0.0 } else { mysql_types::cast::to_i64(&v, &a.ty, self.env)? as f64 };
                 }
                 return Err(Stop::Lock(*call, name, seconds));
+            }
+            ExprKind::Stored(call, args) => {
+                if let Some(v) = self.answered() {
+                    return Ok(v);
+                }
+                let mut given = Vec::with_capacity(args.len());
+                for a in args {
+                    given.push((self.eval(a, row)?, a.ty.clone()));
+                }
+                return Err(Stop::Call(call.clone(), given));
             }
             ExprKind::Scalar(n) => {
                 let rows = self.answer(*n)?;
@@ -253,6 +264,12 @@ impl Scope<'_> {
             }
         }
         Ok(if null { None } else { Some(op.holds(Ordering::Equal)) })
+    }
+
+    /// The answer of the call that is met now, if it was made already.
+    fn answered(&mut self) -> Option<Value> {
+        self.met += 1;
+        self.called.get(self.met - 1).cloned()
     }
 
     fn answer(&self, n: usize) -> Out<Arc<Vec<Row>>> {

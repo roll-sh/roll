@@ -10,6 +10,7 @@
 //! connection may write, and a worker that doesn't answer in time is killed. Nothing exists for a database that isn't used: the
 //! worker goes with its [`Db`], and the nursery a few seconds after the last start.
 
+mod budget;
 mod codes;
 #[cfg(unix)]
 mod control;
@@ -24,12 +25,13 @@ mod worker;
 /// Where the pages are.
 pub use sqlite_store as store;
 
+pub use budget::{Budget, Full, Hold, Share, Who};
 pub use codes::{code_name, primary_code_name};
 #[cfg(unix)]
 pub use db::{Answer, Conn, Db, Error, Event, Rewrite, Told, Used};
 #[cfg(unix)]
 pub use process::{Config, Pool, Program};
-pub use wire::{Bounds, Column, Description, Done, PAGE, Ran, SqlError, State, Statement, Value, Version};
+pub use wire::{Bounds, Column, Description, Done, PAGE, Ran, SqlError, State, Statement, Value, Version, columns_size, row_size};
 #[cfg(unix)]
 pub use worker::{Probe, is_worker, worker_main, worker_main_with};
 
@@ -47,6 +49,8 @@ const MARK: &str = "ROLL_SQLITE_WORKER";
 /// What one database's worker may use, all its connections together unless said otherwise.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Limits {
+    /// Connections at a time.
+    pub connections: u32,
     /// SQLite's own memory: sorting, temporary tables, its page caches.
     pub heap_bytes: u64,
     /// The pages that connections share.
@@ -70,6 +74,7 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Limits {
+            connections: 32,
             heap_bytes: 128 << 20,
             cache_bytes: 32 << 20,
             connection_cache_bytes: 2 << 20,
@@ -86,13 +91,13 @@ impl Default for Limits {
 impl Limits {
     fn format(&self) -> String {
         let l = self;
-        [l.heap_bytes, l.cache_bytes, l.connection_cache_bytes, l.stage_bytes, l.transaction_bytes, l.value_bytes, l.sql_bytes, l.max_pages as u64, l.lock_wait_ms].map(|n| n.to_string()).join(",")
+        [l.connections as u64, l.heap_bytes, l.cache_bytes, l.connection_cache_bytes, l.stage_bytes, l.transaction_bytes, l.value_bytes, l.sql_bytes, l.max_pages as u64, l.lock_wait_ms].map(|n| n.to_string()).join(",")
     }
 
     fn parse(s: &str) -> Option<Self> {
         let n: Vec<u64> = s.split(',').map(|n| n.parse().ok()).collect::<Option<_>>()?;
-        let [heap_bytes, cache_bytes, connection_cache_bytes, stage_bytes, transaction_bytes, value_bytes, sql_bytes, max_pages, lock_wait_ms] = n[..] else { return None };
-        Some(Limits { heap_bytes, cache_bytes, connection_cache_bytes, stage_bytes, transaction_bytes, value_bytes, sql_bytes, max_pages: max_pages.try_into().ok()?, lock_wait_ms })
+        let [connections, heap_bytes, cache_bytes, connection_cache_bytes, stage_bytes, transaction_bytes, value_bytes, sql_bytes, max_pages, lock_wait_ms] = n[..] else { return None };
+        Some(Limits { connections: connections.try_into().ok()?, heap_bytes, cache_bytes, connection_cache_bytes, stage_bytes, transaction_bytes, value_bytes, sql_bytes, max_pages: max_pages.try_into().ok()?, lock_wait_ms })
     }
 }
 
