@@ -1281,7 +1281,12 @@ fn lift(
                 // parameterized by them.)
                 (r2, Vec::new())
             } else if !params.is_empty() {
-                let (r2, params2) = prune_params(r2, params2);
+                let (mut r2, params2) = prune_params(r2, params2);
+                // (None left: no row comes between the item and the queries around any more, whose values it
+                // still reads, a clause pushed into it say, one row nearer.)
+                if params2.is_empty() {
+                    crate::sql::paths::deepen::without(&mut r2, &[]);
+                }
                 order_lateral_scan(r2, params2)
             } else {
                 (r2, params2)

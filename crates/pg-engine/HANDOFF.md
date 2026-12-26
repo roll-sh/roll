@@ -49402,3 +49402,16 @@ that way. `self_joins` leaves such a pair now, and every item still LATERAL ther
 - 18.6 removes the join there too: we do one index lookup a row more. To do the same, merge_self_join has to turn the item's `Outer` references to the removed relation into
   its own columns, inside its sub-selects' params too.
 - `random-queries.py --areas placed` writes such joins (12 % of its queries). Goldens `a368_self_join_lateral`, `a368_self_join_kept`.
+
+## Values of the row outside in a join group: named, numbered once; a placeholder is where it is evaluated (agent 368, 2026-12-26)
+
+`(SELECT o.x v, y FROM t) s` inside a LATERAL item hands on a value of o's row: a column of the group (o's) or a PlaceHolderVar evaluated at t. Silent wrong rows and XX000 under default settings came from two things:
+- **Which row it is read from.** While the plan was built a value from outside was looked up in lists kept for the nearest nested loop only; what a list missed was read as the inner side's column of that number
+  (F369, `Output: b.x` for o.x), and `outer_value` answered NULL for a number past the row. Now `param_ref` names it by its column (`deepen::OWN + g`), the nested loop that has the column passes it and writes number and level
+  (`deepen::names`, `numbered`), as replace_nestloop_params does. A name left is an error in every build, at planning (`build_whole`) and when run. **Never look a value up by position while building; add it as a name.**
+- **Where it is evaluated.** A PlaceHolderVar evaluated outside the node at hand is passed in as its column (`inline_phvs`): computed again it misses the NULL of an outer join that didn't match (`l2.id` read by the next LATERAL
+  item). `phv_lateral` counts one it reads as where that is evaluated. A condition over one item is of the item its PlaceHolderVars are evaluated at, not of the one their values come from (`l.i IS NULL` was a filter on o); in an
+  ON clause it is the outer join's own (`place_lateral_placeholders`).
+- A Memoize has every value passed by name as a key: `o.y` handed on was none, and rows of another outer row came back (default settings).
+- A scan without parameters checks no clause for a join (`lateral_param_rel`), and a condition moved into a LATERAL item reads the item's row as it comes, which is narrower where a PlaceHolderVar is computed over it.
+- `random-queries.py --areas outer` (from the review's generators), `deep` (sub-selects two to four levels deep reading every level). Golden `a368_outer_values`.

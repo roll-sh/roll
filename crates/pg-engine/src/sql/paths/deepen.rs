@@ -8,33 +8,68 @@
 
 use crate::sql::expr::Expr;
 use crate::sql::plan::Plan;
+use crate::types::DataType;
 use std::sync::Arc;
 
-/// Added to the number of a value of the row a join being built will pass in, which its inner
-/// side's clauses are written over while that side is built (`Search::param_ref`): it is told
-/// apart from the values of the queries around until `plan` has moved those.
+/// A value from outside the part of a join group's plan being built is named by its column of the group's row,
+/// `Outer(1, OWN + g)`, wherever it is read (`Search::param_ref`), as 18.6 makes it a Param with a number of its own
+/// (replace_nestloop_params). The nested loop that has the column passes it in and writes its number and level there
+/// (`numbered`); one that hasn't passes on the name it is given. A name left in the whole group's plan is an error, when it is planned
+/// and when it is run (`ExecCtx::outer_value`).
 pub(crate) const OWN: usize = 1 << 40;
 
 /// What becomes of a value of a row outside.
 #[derive(Clone, Copy)]
 enum To<'a> {
-    /// A join passes values in: `OWN`'s are its row's, and with `true` the others are one row
-    /// further out.
-    Under(bool),
+    /// A row comes between: one further out. Names stay names of the nearest.
+    Under,
+    /// A join passes values in: a name is its row's value of the place given, and with `true` the others are one
+    /// row further out.
+    Numbered(&'a dyn Fn(usize) -> Option<usize>, bool),
     /// The nearest row goes: its values are these.
     Without(&'a [Expr]),
 }
 
 /// `e`, a clause as its query level has it, read one row further in.
 pub(crate) fn expr(mut e: Expr) -> Expr {
-    shift(&mut e, 1, To::Under(true));
+    shift(&mut e, 1, To::Under);
     e
 }
 
-/// `p`, the inner side of a join that passes values in: those written over the join's own row
-/// (`OWN`) are its nearest row's; with `further`, the others are one row further out.
-pub(super) fn plan(p: &mut Plan, further: bool) {
-    walk(p, 1, To::Under(further));
+/// `p`, the inner side of a join that passes values in: the names in it (`OWN`) become the places `at` gives; with
+/// `further` the other values are one row further out, the join's row being new to it.
+pub(super) fn numbered(p: &mut Plan, at: &dyn Fn(usize) -> Option<usize>, further: bool) {
+    walk(p, 1, To::Numbered(at, further));
+}
+
+/// The names (group columns) plan `p` reads values from outside it by, each once, with its type.
+pub(super) fn names(p: &Plan) -> Vec<(usize, DataType)> {
+    fn of(e: &Expr, depth: usize, out: &mut Vec<(usize, DataType)>) {
+        e.walk(&mut |x| match x {
+            Expr::Outer(l, k, t) if *l == depth && *k >= OWN && !out.iter().any(|(g, _)| *g == k - OWN) => out.push((k - OWN, t.clone())),
+            Expr::Subquery(s) => {
+                let below = depth + usize::from(!s.params.is_empty());
+                if crate::exec::reads_enclosing(&s.plan, below - 1) {
+                    plan(&s.plan, below, out);
+                }
+            }
+            _ => {}
+        });
+    }
+    fn plan(p: &Plan, depth: usize, out: &mut Vec<(usize, DataType)>) {
+        crate::sql::nodeexprs::each_expr(p, crate::sql::nodeexprs::Held::Run, &mut |e| of(e, depth, out));
+        if let Plan::Join { left, right, params, .. } = p {
+            plan(left, depth, out);
+            plan(right, depth + usize::from(!params.is_empty()), out);
+            return;
+        }
+        for c in crate::sql::explain::plan_inputs(p) {
+            plan(c, depth, out);
+        }
+    }
+    let mut out = Vec::new();
+    plan(p, 1, &mut out);
+    out
 }
 
 /// The LATERAL item `p`, passed `params`, with those written in: no row is passed to it. (For
@@ -51,8 +86,11 @@ fn shift(e: &mut Expr, depth: usize, to: To) {
     }
     let null = Expr::Const(crate::types::Value::Null, crate::types::DataType::Unknown);
     *e = std::mem::replace(e, null).rewrite(&mut |x| match (x, to) {
-        (Expr::Outer(l, k, t), To::Under(_)) if l == depth && k >= OWN => Expr::Outer(l, k - OWN, t),
-        (Expr::Outer(l, k, t), To::Under(true)) if l >= depth => Expr::Outer(l + 1, k, t),
+        (Expr::Outer(l, k, t), To::Under | To::Numbered(..)) if l == depth && k >= OWN => match to {
+            To::Numbered(at, _) => Expr::Outer(l, at(k - OWN).unwrap_or(k), t),
+            _ => Expr::Outer(l, k, t),
+        },
+        (Expr::Outer(l, k, t), To::Under | To::Numbered(_, true)) if l >= depth => Expr::Outer(l + 1, k, t),
         (Expr::Outer(l, k, t), To::Without(ps)) if l == depth => match ps.get(k) {
             // (Through the rows between it and the item's top.)
             Some(p) if Expr::stands_for(p, &t) => (1..depth).fold(p.clone(), |p, _| expr(p)),

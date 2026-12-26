@@ -722,16 +722,24 @@ pub(super) fn phv_eval_at(phvs: &[(usize, Expr, u32, u32)], leaf_of: &[usize]) -
     out
 }
 
-/// Each PlaceHolderVar's ph_lateral: the items outside its syntactic scope it reads
-/// (directly, or through a PlaceHolderVar it reads).
+/// Each PlaceHolderVar's ph_lateral: the items outside its syntactic scope it reads. (A PlaceHolderVar it reads counts as
+/// where that is evaluated, as in pull_varnos: outside, it is a column passed in from there; inside, computed on the way, it
+/// brings what it reads from outside itself.)
 pub(super) fn phv_lateral(phvs: &[(usize, Expr, u32, u32)], leaf_of: &[usize]) -> Vec<u32> {
+    let at = phv_eval_at(phvs, leaf_of);
     let mut out: Vec<(usize, u32)> = Vec::new();
     for (c, e, scope, _) in phvs {
         let mut m = 0u32;
         for g in e.columns() {
             match leaf_of.get(g) {
                 Some(&l) if l != usize::MAX && l < 32 => m |= (1u32 << l) & !*scope,
-                _ => m |= out.iter().find(|(x, _)| *x == g).map_or(0, |x| x.1),
+                _ => {
+                    let there = at.iter().find(|(x, _)| *x == g).map_or(0, |x| x.1);
+                    m |= there & !*scope;
+                    if there & *scope != 0 {
+                        m |= out.iter().find(|(x, _)| *x == g).map_or(0, |x| x.1);
+                    }
+                }
             }
         }
         out.push((*c, if *scope == 0 { 0 } else { m }));

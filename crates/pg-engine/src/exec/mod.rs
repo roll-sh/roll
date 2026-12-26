@@ -1881,6 +1881,10 @@ impl<'a> ExecCtx<'a> {
             .len()
             .checked_sub(level)
             .ok_or_else(|| crate::error::internal("outer reference without an outer row"))?;
+        // (A value the planner named and no join passes in (`deepen::OWN`): an error, not a NULL.)
+        if i >= crate::sql::paths::deepen::OWN {
+            return Err(crate::error::internal(format!("no join passes in column {}", i - crate::sql::paths::deepen::OWN)));
+        }
         Ok(o[idx].get(i).cloned().unwrap_or(Value::Null))
     }
 
