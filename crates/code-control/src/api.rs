@@ -806,14 +806,16 @@ async fn blob(
     Ok(resp)
 }
 
-/// A file's `Cache-Control`: a full changeset id never changes what it points at; a private repo's
-/// bytes are only ever the reader's browser's to keep, never a shared cache's (a CDN's key holds no
-/// cookie).
+/// A file's `Cache-Control`: a full changeset id never changes what it points at, so a browser that
+/// read it may keep it. Who may read it does change: a shared cache asks again after a minute, and
+/// never answers with an older copy while roll doesn't answer it, so a repo made private is closed
+/// there too. A private repo's bytes are only ever the reader's browser's to keep, never a shared
+/// cache's (a CDN's key holds no cookie).
 fn blob_cache(r: &RepoRow, rev: &str) -> HeaderValue {
     let immutable = rev.trim_start_matches("cs_").len() == 64;
     let public = r.visibility == crate::model::Visibility::Public;
     HeaderValue::from_static(match (public, immutable) {
-        (true, true) => "public, max-age=31536000, immutable",
+        (true, true) => "public, max-age=31536000, s-maxage=60, proxy-revalidate, immutable",
         (true, false) => "no-cache",
         (false, true) => "private, max-age=31536000, immutable",
         (false, false) => "private, no-cache",

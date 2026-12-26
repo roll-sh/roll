@@ -379,6 +379,38 @@ async fn async_results_wake_the_parent_queued_behind_its_turn_or_at_once_when_id
     assert_eq!(w.state().await.runs(&parent)[2].prompt, format!("Delegated task {third} (Docs) [completed]:\ndocs written"));
 }
 
+/// A result the parent had before the daemon stopped doesn't wake it again when somebody opens the
+/// sub-agent after the restart; what the sub-agent does from then on does.
+#[tokio::test]
+async fn a_finished_task_wakes_its_parent_once_over_a_restart() {
+    let codex = manual("codex");
+    let w = world(vec![codex.clone()], "").await;
+    let parent = lead(&w, "codex", RuntimeMode::FullAccess).await;
+    let lead_session = codex.session(0).await;
+    let (_, child) = Mcp::of(&lead_session).await.delegate(json!({ "task": "look around" })).await;
+    answer(&lead_session, "waiting");
+    w.wait_thread(&parent, |t| t.active_run.is_none() && t.run_count == 1).await;
+    answer(&codex.session(1).await, "seen it");
+    w.wait_thread(&parent, |t| t.run_count == 2).await;
+    answer(&lead_session, "done");
+    w.wait_thread(&parent, |t| t.active_run.is_none()).await;
+    w.host.shutdown().await;
+    let World { host, home, dirs, .. } = w;
+    drop(host);
+
+    let codex = manual("codex");
+    let host = open(&home, vec![codex.clone()]).await;
+    assert_eq!(run(&host, Command::ThreadVisit { thread: child.clone() }).await, Reply::Ok);
+    settle().await;
+    assert_eq!(state(&host).await.thread(&parent).unwrap().run_count, 2, "the old result woke the parent");
+    assert!(codex.sessions().is_empty(), "nothing started by itself");
+    let send = Command::MessageSend { thread: child, text: "look again".into(), attachments: Vec::new(), mode: SendMode::Queue, bot_turn: None };
+    assert!(matches!(run(&host, send).await, Reply::Created { .. }));
+    answer(&codex.session(0).await, "seen it twice");
+    wait(&host, |s| s.thread(&parent).filter(|t| t.run_count == 3).map(|_| ()), "the new result's wake").await;
+    drop(dirs);
+}
+
 #[tokio::test]
 async fn a_result_read_first_is_taken_out_of_the_queued_wake() {
     let codex = manual("codex");

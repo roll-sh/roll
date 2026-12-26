@@ -1126,25 +1126,23 @@ impl Scope {
         Some(out)
     }
 
-    /// [`Scope::indices_reaching`] for a token held `within` a person's session (their own token):
-    /// the patterns of each that the other reaches too, so a narrower session pattern
-    /// (`tenant-a-*` within the token's `tenant-*`) is kept, never dropped.
-    pub fn indices_reaching_within(&self, within: Option<&Scope>, r: &Resource, action: Action, approved: bool) -> Option<Vec<String>> {
-        let Some(w) = within else { return self.indices_reaching(r, action, approved) };
-        match (self.indices_reaching(r, action, approved), w.indices_reaching(r, action, approved)) {
-            (mine, None) => mine,
-            (None, theirs) => theirs,
-            (Some(mine), Some(theirs)) => {
-                let reaches = |s: &Scope, p: &String| {
-                    let o = s.outcome(&Target::One(Resource { index: Some(p.clone()), filters_index: false, ..r.clone() }), action);
-                    o == Outcome::Allow || (approved && o == Outcome::Ask)
-                };
-                let mut both: Vec<String> = mine.iter().filter(|p| reaches(w, p)).chain(theirs.iter().filter(|p| reaches(self, p))).cloned().collect();
-                both.sort();
-                both.dedup();
-                Some(both)
-            }
+    /// [`Scope::indices_reaching`] for a token held `within` others (its person's session, the
+    /// token that asked a bot's turn): the patterns of each that all of them reach, so a narrower
+    /// session pattern (`tenant-a-*` within the token's `tenant-*`) is kept, never dropped.
+    pub fn indices_reaching_within<'a>(&'a self, within: impl Iterator<Item = &'a Scope>, r: &Resource, action: Action, approved: bool) -> Option<Vec<String>> {
+        let all: Vec<&Scope> = std::iter::once(self).chain(within).collect();
+        let limits: Vec<Vec<String>> = all.iter().filter_map(|s| s.indices_reaching(r, action, approved)).collect();
+        if limits.is_empty() {
+            return None;
         }
+        let reaches = |s: &Scope, p: &String| {
+            let o = s.outcome(&Target::One(Resource { index: Some(p.clone()), filters_index: false, ..r.clone() }), action);
+            o == Outcome::Allow || (approved && o == Outcome::Ask)
+        };
+        let mut out: Vec<String> = limits.into_iter().flatten().filter(|p| all.iter().all(|s| reaches(s, p))).collect();
+        out.sort();
+        out.dedup();
+        Some(out)
     }
 
     /// Whether any rule names this product with this action (what `tools/list` shows). A rule about
@@ -1619,8 +1617,9 @@ mod tests {
         // A token held within a session: what both reach, a narrower pattern of either kept.
         let token = scope(serde_json::json!([{ "product": "search", "resources": [{ "id": "srch_1", "index": "tenant-*" }, { "id": "srch_1", "index": "other" }], "actions": { "read": "allow" } }]));
         let session = scope(serde_json::json!([{ "product": "search", "resources": [{ "id": "srch_1", "index": "tenant-a-*" }], "actions": { "read": "allow" } }]));
-        assert_eq!(token.indices_reaching_within(Some(&session), &r, Action::Read, false), Some(vec!["tenant-a-*".to_string()]));
-        assert_eq!(token.indices_reaching_within(Some(&whole), &r, Action::Read, false), Some(vec!["other".to_string(), "tenant-*".to_string()]));
+        assert_eq!(token.indices_reaching_within([&session].into_iter(), &r, Action::Read, false), Some(vec!["tenant-a-*".to_string()]));
+        assert_eq!(whole.indices_reaching_within([&token, &session].into_iter(), &r, Action::Read, false), Some(vec!["tenant-a-*".to_string()]), "what every one of them reaches");
+        assert_eq!(token.indices_reaching_within([&whole].into_iter(), &r, Action::Read, false), Some(vec!["other".to_string(), "tenant-*".to_string()]));
     }
 
     /// Resources, environments and paths narrow a rule; the most permissive matching rule wins; a

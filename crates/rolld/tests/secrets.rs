@@ -1267,6 +1267,11 @@ async fn a_database_only_on_the_canvas_keeps_its_project() {
     assert!(status == 409 && said.contains("still home to NoSQL database feed:"), "{status} {said}");
     let homes = format!("/v1/workspace/projects/{}/homes", p.id);
     assert_eq!(r.get(&homes).await, json!([{ "kind": "nosql", "ref": db, "name": "feed" }]));
+    // Also among many that are gone, as a project's previews leave them.
+    for n in 0..60 {
+        r.call(reqwest::Method::PUT, &format!("/v1/workspace/projects/{}/resources/nosql/ndb_gone{n}", p.id), Some(json!({ "x": 0, "y": 0 }))).await;
+    }
+    assert_eq!(r.get(&homes).await, json!([{ "kind": "nosql", "ref": db, "name": "feed" }]));
     r.call(reqwest::Method::DELETE, &format!("/v1/nosql/databases/{db}"), None).await;
     // The deployment's own Tasks server is nobody's to delete, on whatever canvas it is.
     let jobs = r.post("/v1/tasks/servers", json!({ "name": "jobs" })).await["id"].as_str().unwrap().to_string();
