@@ -1942,6 +1942,43 @@ async fn the_machines_client_restarts_for_new_env_and_keeps_its_key() {
     assert!(matches!(machines_client("http://127.0.0.1:1").status("m_1").await, Err(BackendError::Transient(_))));
 }
 
+/// Looking at every sandbox at once can go over roll's request rate on the machines service: a
+/// refused call waits and is asked again, so nobody reads that their sandbox's host is gone. A
+/// service that keeps refusing is still an error, and a plan's own limit isn't waited for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_over_the_machines_request_rate_waits_and_is_asked_again() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    async fn service(refusals: usize, limit: Option<&'static str>) -> (String, Arc<AtomicUsize>) {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let n = asked.clone();
+        let router = Router::new().route(
+            "/v1/machines/{id}",
+            get(move |Path(id): Path<String>| async move {
+                if n.fetch_add(1, Ordering::SeqCst) < refusals {
+                    let body = json!({ "error": { "code": "rate_limited", "message": "too many requests; retry in 1 s", "limit": limit } });
+                    return (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "0")], Json(body)).into_response();
+                }
+                Json(json!({ "id": id, "state": "running", "desired": "running", "image": IMAGE })).into_response()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        (url, asked)
+    }
+    let (url, asked) = service(2, None).await;
+    assert_eq!(machines_client(&url).status("m_1").await.unwrap(), BackendState::Running);
+    assert_eq!(asked.load(Ordering::SeqCst), 3);
+
+    let (url, asked) = service(usize::MAX, None).await;
+    assert!(matches!(machines_client(&url).status("m_1").await, Err(BackendError::Transient(_))));
+    assert_eq!(asked.load(Ordering::SeqCst), 5);
+
+    let (url, asked) = service(usize::MAX, Some("creates_per_minute")).await;
+    assert!(matches!(machines_client(&url).status("m_1").await, Err(BackendError::Limited(..))));
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+}
+
 /// roll's machines' prices are roll billing's list prices (the backend keeps none): a `standard`
 /// is $0.0066 an hour ($4.818 a 730-hour month) and a `vm` $0.0162 (its disk alone, $0.0008, asleep), with no
 /// markup.
