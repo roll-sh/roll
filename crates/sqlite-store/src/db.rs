@@ -1,10 +1,10 @@
 //! An open database: its readers, its one writer, and what is known of its pages.
 
-use crate::fetch::Got;
+use crate::fetch::{Got, WHOLE};
 use crate::frame::{self, Encoder, Spilled};
 use crate::layer::{Index, Layer, children, is_inner, unpack};
 use crate::merge;
-use crate::stack::{Found, Mem, Run, Stack, State, replay};
+use crate::stack::{Found, Mem, Run, Stack, State, Warm, replay};
 use crate::{Error, MAX_PAGES, PAGE, Pages, Result, Store, Version};
 use bytes::Bytes;
 use futures::StreamExt;
@@ -12,7 +12,7 @@ use futures::future::try_join_all;
 use parking_lot::Mutex;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed, Ordering::SeqCst};
 use std::time::Duration;
 use tenant_log::Tenant;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot, watch};
@@ -64,8 +64,8 @@ pub(crate) struct Core {
     tasks: Mutex<JoinSet<()>>,
     pub flushing: AtomicBool,
     pub merging: AtomicBool,
-    /// The log or the stack got shorter.
-    relief: Notify,
+    /// The log or the stack got shorter, or the work on them ended.
+    pub relief: Notify,
     /// The close writes the manifest itself, once.
     last: AtomicBool,
     /// The first pages read since the open, and whether that's all that are wanted.
@@ -208,6 +208,21 @@ impl Db {
         let _ = self.0.core.lost.subscribe().wait_for(Option::is_some).await;
     }
 
+    /// Resolves when no layers are being written or merged. Wait for it before closing a database that
+    /// nobody uses: a large import that is closed at once stays in many layers, and the next wake-up
+    /// has to read an index of each. Requests that come meanwhile are served as ever.
+    pub async fn settled(&self) {
+        let core = &self.0.core;
+        merge::tend(core);
+        loop {
+            let ended = core.relief.notified();
+            if core.usable().is_err() || !core.flushing.load(SeqCst) && !core.merging.load(SeqCst) {
+                return;
+            }
+            ended.await;
+        }
+    }
+
     /// Store what the log holds of it and forget it. Waits for the writer, and for a merge that is
     /// at work; snapshots stay good.
     pub async fn close(&self) -> Result<()> {
@@ -223,6 +238,7 @@ impl Db {
         let core = &self.0.core;
         core.hurry.fetch_or(hurry, Relaxed);
         core.closing.send_replace(true);
+        core.relief.notify_waiters();
         let _turn = core.turn.acquire().await.map_err(|_| Error::Closed)?;
         core.turn.close();
         let mut tasks = std::mem::take(&mut *core.tasks.lock());
@@ -261,31 +277,38 @@ fn begin(store: &Arc<Store>, state: &tenant_log::State) -> Result<Begun> {
 }
 
 /// Fetch the layers' indexes and the blocks the last wake-up read first, all at once.
-async fn prime(store: Arc<Store>, stack: Stack, warm: Vec<(u32, u32, u64, u32)>, core: oneshot::Receiver<Arc<Core>>) {
+async fn prime(store: Arc<Store>, stack: Stack, warm: Vec<Warm>, core: oneshot::Receiver<Arc<Core>>) {
     let layers: Vec<Arc<Layer>> = stack.layers().cloned().collect();
     let mut by_size: Vec<&Arc<Layer>> = layers.iter().collect();
     by_size.sort_by_key(|l| l.meta.size - l.meta.inner);
     let store = &store;
     let mut left = EAGER;
     let mut indexes = Vec::new();
+    // Where in each object the bytes begin that come with its index.
+    let mut tails: Vec<(&Arc<Layer>, u64)> = Vec::new();
     for l in by_size {
         let inner = left.checked_sub(l.meta.size - l.meta.inner);
         left = inner.unwrap_or(0);
+        tails.push((l, if l.meta.size <= WHOLE { 0 } else if inner.is_some() { l.meta.inner } else { l.meta.index }));
         indexes.push(async move { _ = store.fetch.index(l, inner.is_some()).await });
     }
-    let mut of: Vec<(&Arc<Layer>, Vec<(u32, u64, u32)>)> = Vec::new();
-    for (layer, block, start, len) in warm {
-        let Some(l) = layers.get(layer as usize) else { continue };
+    let mut of: Vec<(&Arc<Layer>, Vec<Warm>)> = Vec::new();
+    for w in warm {
+        let Some(l) = layers.get(w.0 as usize) else { continue };
         match of.iter_mut().find(|(o, _)| Arc::ptr_eq(o, l)) {
-            Some((_, blocks)) => blocks.push((block, start, len)),
-            None => of.push((l, vec![(block, start, len)])),
+            Some((_, blocks)) => blocks.push(w),
+            None => of.push((l, vec![w])),
         }
     }
-    let blocks = of.iter().map(|(l, blocks)| async move {
-        let ranges: Vec<_> = blocks.iter().map(|(_, start, len)| *start..*start + u64::from(*len)).collect();
-        let got = store.fetch.ranges(l, &ranges, true).await?;
+    let tails = &tails;
+    let blocks = of.into_iter().map(|(l, blocks)| async move {
+        let tail = tails.iter().find(|t| Arc::ptr_eq(t.0, l)).map_or(u64::MAX, |t| t.1);
+        let (with_index, apart): (Vec<Warm>, Vec<Warm>) = blocks.into_iter().partition(|w| w.2 >= tail);
+        let ranges = |of: &[Warm]| of.iter().map(|w| w.2..w.2 + u64::from(w.3)).collect::<Vec<_>>();
+        let mut got = store.fetch.ranges(l, &ranges(&apart), true).await?;
         let index = store.fetch.index(l, true).await?;
-        blocks.iter().zip(got).map(|((block, ..), got)| Block::new(l, index, *block, got)).collect::<Result<Vec<_>>>()
+        got.extend(store.fetch.ranges(l, &ranges(&with_index), true).await?);
+        apart.iter().chain(&with_index).zip(got).map(|(w, got)| Block::new(l, index, w.1, got)).collect::<Result<Vec<_>>>()
     });
     // A failure here is met again, and answered, by the read that needs it.
     let (_, blocks) = tokio::join!(
@@ -384,6 +407,7 @@ impl Core {
             let _i = self.inner.lock();
             self.closing.send_replace(true);
         }
+        self.relief.notify_waiters();
         self.store.pages.truncate(self.uid, 0);
     }
 

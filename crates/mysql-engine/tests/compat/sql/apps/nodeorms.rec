@@ -1,0 +1,510 @@
+>>> 7d2dfb20 s1 CREATE DATABASE `nodeorms`
+  ok 1
+>>> f8d6c2ea s1 USE `nodeorms`
+  ok 0
+>>> f6f1b9ad s1 select version() as version
+# version var_string(24,31) charset 255 not_null
+  = version
+  8.4.13
+  rows 1
+>>> 20a2e335 s1 create table `k` (`id` int unsigned not null auto_increment primary key, `name` varchar(255) not nul
+  ok 0
+>>> 44236cba s1 alter table `k` add index `k_name_index`(`name`)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 3dc18686 s1 alter table `k` add unique `k_u_unique`(`u`)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> e906b728 s1 select * from information_schema.tables where table_name = 'k' and table_schema = database()
+# TABLE_CATALOG var_string(256) charset 255 not_null unique_key binary no_default_value
+# TABLE_SCHEMA var_string(256) charset 255 not_null binary no_default_value
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# TABLE_TYPE string(44) charset 255 not_null multiple_key binary enum no_default_value
+# ENGINE var_string(256,31) charset 255
+# VERSION longlong(3) charset 63 binary
+# ROW_FORMAT string(40) charset 255 binary enum
+# TABLE_ROWS longlong(21) charset 63 unsigned binary
+# AVG_ROW_LENGTH longlong(21) charset 63 unsigned binary
+# DATA_LENGTH longlong(21) charset 63 unsigned binary
+# MAX_DATA_LENGTH longlong(21) charset 63 unsigned binary
+# INDEX_LENGTH longlong(21) charset 63 unsigned binary
+# DATA_FREE longlong(21) charset 63 unsigned binary
+# AUTO_INCREMENT longlong(21) charset 63 unsigned binary
+# CREATE_TIME timestamp(76) charset 255 not_null binary no_default_value
+# UPDATE_TIME datetime(76) charset 255
+# CHECK_TIME datetime(76) charset 255
+# TABLE_COLLATION var_string(256) charset 255 unique_key no_default_value
+# CHECKSUM longlong(21) charset 63 binary
+# CREATE_OPTIONS var_string(1024,31) charset 255
+# TABLE_COMMENT var_string(8192,31) charset 255
+  = TABLE_CATALOG | TABLE_SCHEMA | TABLE_NAME | TABLE_TYPE | ENGINE | VERSION | ROW_FORMAT | TABLE_ROWS | AVG_ROW_LENGTH | DATA_LENGTH | MAX_DATA_LENGTH | INDEX_LENGTH | DATA_FREE | AUTO_INCREMENT | CREATE_TIME | UPDATE_TIME | CHECK_TIME | TABLE_COLLATION | CHECKSUM | CREATE_OPTIONS | TABLE_COMMENT
+  def | nodeorms | k | BASE TABLE | InnoDB | 10 | Dynamic | * | 0 | 16384 | 0 | 0 | * | 1 | * | * | \N | utf8mb4_0900_ai_ci | \N |  | 
+  rows 1
+>>> d3994cc9 s1 show columns from `k`
+# Field var_string(256) charset 255
+# Type blob(67108860) charset 255 not_null blob binary no_default_value
+# Null var_string(12) charset 255 not_null
+# Key string(12) charset 255 not_null binary enum no_default_value
+# Default blob(262140) charset 255 blob binary
+# Extra var_string(1024) charset 255
+  = Field | Type | Null | Key | Default | Extra
+  id | int unsigned | NO | PRI | \N | auto_increment
+  name | varchar(255) | NO | MUL | \N | 
+  p | decimal(8,2) | YES |  | 0.00 | 
+  j | json | YES |  | \N | 
+  created_at | timestamp | NO |  | CURRENT_TIMESTAMP | DEFAULT_GENERATED
+  updated_at | timestamp | NO |  | CURRENT_TIMESTAMP | DEFAULT_GENERATED
+  e | enum('x','y') | YES |  | \N | 
+  u | char(36) | YES | UNI | \N | 
+  rows 8
+>>> c823c3b9 s1 select * from information_schema.columns where table_name = 'k' and table_schema = 'nodeorms'
+# TABLE_CATALOG var_string(256) charset 255 not_null unique_key binary no_default_value
+# TABLE_SCHEMA var_string(256) charset 255 not_null binary no_default_value
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# COLUMN_NAME var_string(256,31) charset 255
+# ORDINAL_POSITION long(10) charset 63 not_null unsigned no_default_value
+# COLUMN_DEFAULT blob(262140) charset 255 blob binary
+# IS_NULLABLE var_string(12,31) charset 255 not_null
+# DATA_TYPE long_blob(201326580,31) charset 255 binary
+# CHARACTER_MAXIMUM_LENGTH longlong(21) charset 63 binary
+# CHARACTER_OCTET_LENGTH longlong(21) charset 63 binary
+# NUMERIC_PRECISION long(10) charset 63 unsigned binary
+# NUMERIC_SCALE long(10) charset 63 unsigned binary
+# DATETIME_PRECISION long(10) charset 63 unsigned
+# CHARACTER_SET_NAME var_string(256,31) charset 255
+# COLLATION_NAME var_string(256,31) charset 255
+# COLUMN_TYPE blob(67108860) charset 255 not_null blob binary no_default_value
+# COLUMN_KEY string(12) charset 255 not_null binary enum no_default_value
+# EXTRA var_string(1024,31) charset 255
+# PRIVILEGES var_string(616,31) charset 255
+# COLUMN_COMMENT var_string(8192,31) charset 255 not_null binary
+# GENERATION_EXPRESSION blob(4294967295,31) charset 255 not_null binary
+# SRS_ID long(10) charset 63 multiple_key unsigned
+  = TABLE_CATALOG | TABLE_SCHEMA | TABLE_NAME | COLUMN_NAME | ORDINAL_POSITION | COLUMN_DEFAULT | IS_NULLABLE | DATA_TYPE | CHARACTER_MAXIMUM_LENGTH | CHARACTER_OCTET_LENGTH | NUMERIC_PRECISION | NUMERIC_SCALE | DATETIME_PRECISION | CHARACTER_SET_NAME | COLLATION_NAME | COLUMN_TYPE | COLUMN_KEY | EXTRA | PRIVILEGES | COLUMN_COMMENT | GENERATION_EXPRESSION | SRS_ID
+  def | nodeorms | k | created_at | 5 | CURRENT_TIMESTAMP | NO | timestamp | \N | \N | \N | \N | 0 | \N | \N | timestamp |  | DEFAULT_GENERATED | select,insert,update,references |  |  | \N
+  def | nodeorms | k | e | 7 | \N | YES | enum | 1 | 4 | \N | \N | \N | utf8mb4 | utf8mb4_0900_ai_ci | enum('x','y') |  |  | select,insert,update,references |  |  | \N
+  def | nodeorms | k | id | 1 | \N | NO | int | \N | \N | 10 | 0 | \N | \N | \N | int unsigned | PRI | auto_increment | select,insert,update,references |  |  | \N
+  def | nodeorms | k | j | 4 | \N | YES | json | \N | \N | \N | \N | \N | \N | \N | json |  |  | select,insert,update,references |  |  | \N
+  def | nodeorms | k | name | 2 | \N | NO | varchar | 255 | 1020 | \N | \N | \N | utf8mb4 | utf8mb4_0900_ai_ci | varchar(255) | MUL |  | select,insert,update,references |  |  | \N
+  def | nodeorms | k | p | 3 | 0.00 | YES | decimal | \N | \N | 8 | 2 | \N | \N | \N | decimal(8,2) |  |  | select,insert,update,references |  |  | \N
+  def | nodeorms | k | u | 8 | \N | YES | char | 36 | 144 | \N | \N | \N | utf8mb4 | utf8mb4_0900_ai_ci | char(36) | UNI |  | select,insert,update,references |  |  | \N
+  def | nodeorms | k | updated_at | 6 | CURRENT_TIMESTAMP | NO | timestamp | \N | \N | \N | \N | 0 | \N | \N | timestamp |  | DEFAULT_GENERATED | select,insert,update,references |  |  | \N
+  rows 8
+>>> 7aee764b s1 alter table `k` add `n` int unsigned after `id`
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 9afb7113 s1 alter table `k` modify `e` varchar(9)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 156e1e35 s1 show full fields from `k` where field = 'name'
+# Field var_string(256) charset 255
+# Type blob(67108860) charset 255 not_null blob binary no_default_value
+# Collation var_string(256) charset 255
+# Null var_string(12) charset 255 not_null
+# Key string(12) charset 255 not_null binary enum no_default_value
+# Default blob(262140) charset 255 blob binary
+# Extra var_string(1024) charset 255
+# Privileges var_string(616) charset 255
+# Comment blob(24576) charset 255 not_null blob binary
+  = Field | Type | Collation | Null | Key | Default | Extra | Privileges | Comment
+  name | varchar(255) | utf8mb4_0900_ai_ci | NO | MUL | \N |  | select,insert,update,references | 
+  rows 1
+>>> 2d5a2824 s1 SELECT KCU.CONSTRAINT_NAME, KCU.TABLE_NAME, KCU.COLUMN_NAME, KCU.REFERENCED_TABLE_NAME, KCU.REFERENC
+# CONSTRAINT_NAME var_string(256) charset 255
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# COLUMN_NAME var_string(256,31) charset 255
+# REFERENCED_TABLE_NAME var_string(256) charset 255 binary
+# REFERENCED_COLUMN_NAME var_string(256) charset 255
+# UPDATE_RULE string(44) charset 255 not_null binary enum no_default_value
+# DELETE_RULE string(44) charset 255 not_null binary enum no_default_value
+  = CONSTRAINT_NAME | TABLE_NAME | COLUMN_NAME | REFERENCED_TABLE_NAME | REFERENCED_COLUMN_NAME | UPDATE_RULE | DELETE_RULE
+  rows 0
+>>> f9b31308 s1 alter table `k` change `name` `label` varchar(255) NOT NULL COLLATE 'utf8mb4_0900_ai_ci'
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> ba3772fe s1 insert into `k` (`j`, `label`, `n`) values ('{\"a\":1}', 'a', DEFAULT), (DEFAULT, 'b', 2)
+  ok 2 id 1 Records: 2  Duplicates: 0  Warnings: 0
+>>> bda06a78 s1 select * from `k` where `label` like 'a%' or `n` is null order by `id` asc limit 1
+# id long(10) charset 63 not_null pri_key unsigned auto_increment part_key from nodeorms.k
+# n long(10) charset 63 unsigned from nodeorms.k
+# label var_string(1020) charset 255 not_null multiple_key no_default_value part_key from nodeorms.k
+# p newdecimal(10,2) charset 63 from nodeorms.k
+# j json(4294967295) charset 63 blob binary from nodeorms.k
+# created_at timestamp(19) charset 63 not_null binary timestamp from nodeorms.k
+# updated_at timestamp(19) charset 63 not_null binary timestamp from nodeorms.k
+# e var_string(36) charset 255 from nodeorms.k
+# u string(144) charset 255 unique_key part_key from nodeorms.k
+  = id | n | label | p | j | created_at | updated_at | e | u
+  1 | \N | a | 0.00 | {"a": 1} | 2026-01-01 00:00:00 | 2026-01-01 00:00:00 | \N | \N
+  rows 1
+>>> 66605df2 s1 insert into `k` (`id`, `label`) values (1, 'z') on duplicate key update `id` = values(`id`), `label`
+  ok 2 id 1
+  warning 1287 'VALUES function' is deprecated and will be removed in a future release. Please use an alias (INSERT INTO ... VALUES (...) AS alias) and replace VALUES(col) in the ON DUPLICATE KEY UPDATE clause with alias.col instead
+  warning 1287 'VALUES function' is deprecated and will be removed in a future release. Please use an alias (INSERT INTO ... VALUES (...) AS alias) and replace VALUES(col) in the ON DUPLICATE KEY UPDATE clause with alias.col instead
+>>> c2957948 s1 insert ignore into `k` (`id`, `label`) values (1, 'z')
+  ok 0
+  warning 1062 Duplicate entry '1' for key 'k.PRIMARY'
+>>> 389f18f1 s1 BEGIN
+  ok 0
+>>> f5244833 s1 select * from `k` where `id` = 1 for update
+# id long(10) charset 63 not_null pri_key unsigned auto_increment part_key from nodeorms.k
+# n long(10) charset 63 unsigned from nodeorms.k
+# label var_string(1020) charset 255 not_null multiple_key no_default_value part_key from nodeorms.k
+# p newdecimal(10,2) charset 63 from nodeorms.k
+# j json(4294967295) charset 63 blob binary from nodeorms.k
+# created_at timestamp(19) charset 63 not_null binary timestamp from nodeorms.k
+# updated_at timestamp(19) charset 63 not_null binary timestamp from nodeorms.k
+# e var_string(36) charset 255 from nodeorms.k
+# u string(144) charset 255 unique_key part_key from nodeorms.k
+  = id | n | label | p | j | created_at | updated_at | e | u
+  1 | \N | z | 0.00 | {"a": 1} | 2026-01-01 00:00:00 | 2026-01-01 00:00:00 | \N | \N
+  rows 1
+>>> e8fe4b12 s1 update `k` set `n` = `n` + 5 where `id` = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 083a63e9 s1 COMMIT
+  ok 0
+>>> 6d23dc56 s1 drop table `k`
+  ok 0
+>>> 56ec9e5d s1 
+  left
+>>> d38d9515 s2 USE `nodeorms`
+  ok 0
+>>> f289b5fb s2 SET time_zone = '+00:00'
+  ok 0
+>>> 91277110 s2 SELECT VERSION() as `version`
+# version var_string(24,31) charset 255 not_null
+  = version
+  8.4.13
+  rows 1
+>>> 66425cac s2 
+  left
+>>> d825ab78 s3 USE `nodeorms`
+  ok 0
+>>> 6a29d5b2 s3 SET time_zone = '+00:00'
+  ok 0
+>>> 5173bf84 s3 SELECT 1+1 AS result
+# result longlong(3) charset 63 not_null binary
+  = result
+  2
+  rows 1
+>>> cc6f943c s3 SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_TYPE = 'BASE TABLE' AND TABLE_NAME = 'A
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+  = TABLE_NAME
+  rows 0
+>>> 2db95714 s3 CREATE TABLE IF NOT EXISTS `Authors` (`id` INTEGER NOT NULL auto_increment , `name` VARCHAR(40) UNIQ
+  ok 0
+  warning 1681 Integer display width is deprecated and will be removed in a future release.
+>>> 8d0b41f9 s3 SHOW INDEX FROM `Authors`
+# Table var_string(256) charset 255 not_null binary no_default_value
+# Non_unique long(2) charset 63 not_null
+# Key_name var_string(256) charset 255
+# Seq_in_index long(10) charset 63 not_null unsigned no_default_value
+# Column_name var_string(256) charset 255
+# Collation var_string(4) charset 255
+# Cardinality longlong(21) charset 63
+# Sub_part longlong(21) charset 63
+# Packed null(0) binary
+# Null var_string(12) charset 255 not_null
+# Index_type var_string(44) charset 255 not_null binary
+# Comment var_string(32) charset 255 not_null
+# Index_comment var_string(8192) charset 255 not_null binary no_default_value
+# Visible var_string(12) charset 255 not_null
+# Expression blob(4294967295) charset 255 blob binary
+  = Table | Non_unique | Key_name | Seq_in_index | Column_name | Collation | Cardinality | Sub_part | Packed | Null | Index_type | Comment | Index_comment | Visible | Expression
+  Authors | 0 | PRIMARY | 1 | id | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  Authors | 0 | name | 1 | name | A | 0 | \N | \N | YES | BTREE |  |  | YES | \N
+  rows 2
+>>> ea75f57e s3 SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_TYPE = 'BASE TABLE' AND TABLE_NAME = 'B
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+  = TABLE_NAME
+  rows 0
+>>> 403fdec3 s3 CREATE TABLE IF NOT EXISTS `Books` (`id` INTEGER NOT NULL auto_increment , `title` VARCHAR(255), `pr
+  ok 0
+>>> fc126757 s3 SHOW INDEX FROM `Books`
+# Table var_string(256) charset 255 not_null binary no_default_value
+# Non_unique long(2) charset 63 not_null
+# Key_name var_string(256) charset 255
+# Seq_in_index long(10) charset 63 not_null unsigned no_default_value
+# Column_name var_string(256) charset 255
+# Collation var_string(4) charset 255
+# Cardinality longlong(21) charset 63
+# Sub_part longlong(21) charset 63
+# Packed null(0) binary
+# Null var_string(12) charset 255 not_null
+# Index_type var_string(44) charset 255 not_null binary
+# Comment var_string(32) charset 255 not_null
+# Index_comment var_string(8192) charset 255 not_null binary no_default_value
+# Visible var_string(12) charset 255 not_null
+# Expression blob(4294967295) charset 255 blob binary
+  = Table | Non_unique | Key_name | Seq_in_index | Column_name | Collation | Cardinality | Sub_part | Packed | Null | Index_type | Comment | Index_comment | Visible | Expression
+  Books | 0 | PRIMARY | 1 | id | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  Books | 1 | AuthorId | 1 | AuthorId | A | 0 | \N | \N | YES | BTREE |  |  | YES | \N
+  rows 2
+>>> e33647b3 s3 ALTER TABLE `Books` ADD INDEX `books_title` (`title`)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> f583eeb5 s3 SHOW FULL COLUMNS FROM `Authors`
+# Field var_string(256) charset 255
+# Type blob(67108860) charset 255 not_null blob binary no_default_value
+# Collation var_string(256) charset 255
+# Null var_string(12) charset 255 not_null
+# Key string(12) charset 255 not_null binary enum no_default_value
+# Default blob(262140) charset 255 blob binary
+# Extra var_string(1024) charset 255
+# Privileges var_string(616) charset 255
+# Comment blob(24576) charset 255 not_null blob binary
+  = Field | Type | Collation | Null | Key | Default | Extra | Privileges | Comment
+  id | int | \N | NO | PRI | \N | auto_increment | select,insert,update,references | 
+  name | varchar(40) | utf8mb4_0900_ai_ci | YES | UNI | \N |  | select,insert,update,references | 
+  born | date | \N | YES |  | \N |  | select,insert,update,references | 
+  ok | tinyint(1) | \N | YES |  | 1 |  | select,insert,update,references | 
+  x | json | \N | YES |  | \N |  | select,insert,update,references | 
+  createdAt | datetime | \N | NO |  | \N |  | select,insert,update,references | 
+  updatedAt | datetime | \N | NO |  | \N |  | select,insert,update,references | 
+  deletedAt | datetime | \N | YES |  | \N |  | select,insert,update,references | 
+  rows 8
+>>> 1cf51e10 s3 SELECT CONSTRAINT_NAME as constraint_name,CONSTRAINT_NAME as constraintName,CONSTRAINT_SCHEMA as con
+# constraint_name var_string(256) charset 255
+# constraintName var_string(256) charset 255
+# constraintSchema var_string(256) charset 255 not_null binary no_default_value
+# constraintCatalog var_string(256) charset 255 not_null binary no_default_value
+# tableName var_string(256) charset 255 not_null binary no_default_value
+# tableSchema var_string(256) charset 255 not_null binary no_default_value
+# tableCatalog var_string(256) charset 255 not_null binary no_default_value
+# columnName var_string(256,31) charset 255
+# referencedTableSchema var_string(256) charset 255 binary
+# referencedTableCatalog var_string(256) charset 255 binary
+# referencedTableName var_string(256) charset 255 binary
+# referencedColumnName var_string(256) charset 255
+  = constraint_name | constraintName | constraintSchema | constraintCatalog | tableName | tableSchema | tableCatalog | columnName | referencedTableSchema | referencedTableCatalog | referencedTableName | referencedColumnName
+  rows 0
+>>> cc34530d s3 ALTER TABLE `Authors` CHANGE `name` `name` VARCHAR(40) UNIQUE
+  ok 0 Records: 0  Duplicates: 0  Warnings: 1
+  warning 1831 Duplicate index 'name_2' defined on the table 'nodeorms.Authors'. This is deprecated and will be disallowed in a future release.
+>>> fb1e06c4 s3 ALTER TABLE `Authors` CHANGE `born` `born` DATE
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> ae52ac6c s3 ALTER TABLE `Authors` CHANGE `ok` `ok` TINYINT(1) DEFAULT true
+  ok 0 Records: 0  Duplicates: 0  Warnings: 1
+  warning 1681 Integer display width is deprecated and will be removed in a future release.
+>>> e8fa620c s3 ALTER TABLE `Authors` CHANGE `x` `x` JSON
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 7e6373c3 s3 ALTER TABLE `Authors` CHANGE `createdAt` `createdAt` DATETIME NOT NULL
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> b49d34e3 s3 ALTER TABLE `Authors` CHANGE `updatedAt` `updatedAt` DATETIME NOT NULL
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 4eb7e787 s3 ALTER TABLE `Authors` CHANGE `deletedAt` `deletedAt` DATETIME
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 8c0b4066 s3 SHOW INDEX FROM `Authors`
+# Table var_string(256) charset 255 not_null binary no_default_value
+# Non_unique long(2) charset 63 not_null
+# Key_name var_string(256) charset 255
+# Seq_in_index long(10) charset 63 not_null unsigned no_default_value
+# Column_name var_string(256) charset 255
+# Collation var_string(4) charset 255
+# Cardinality longlong(21) charset 63
+# Sub_part longlong(21) charset 63
+# Packed null(0) binary
+# Null var_string(12) charset 255 not_null
+# Index_type var_string(44) charset 255 not_null binary
+# Comment var_string(32) charset 255 not_null
+# Index_comment var_string(8192) charset 255 not_null binary no_default_value
+# Visible var_string(12) charset 255 not_null
+# Expression blob(4294967295) charset 255 blob binary
+  = Table | Non_unique | Key_name | Seq_in_index | Column_name | Collation | Cardinality | Sub_part | Packed | Null | Index_type | Comment | Index_comment | Visible | Expression
+  Authors | 0 | PRIMARY | 1 | id | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  Authors | 0 | name | 1 | name | A | 0 | \N | \N | YES | BTREE |  |  | YES | \N
+  Authors | 0 | name_2 | 1 | name | A | 0 | \N | \N | YES | BTREE |  |  | YES | \N
+  rows 3
+>>> 2fb45adb s3 SHOW FULL COLUMNS FROM `Books`
+# Field var_string(256) charset 255
+# Type blob(67108860) charset 255 not_null blob binary no_default_value
+# Collation var_string(256) charset 255
+# Null var_string(12) charset 255 not_null
+# Key string(12) charset 255 not_null binary enum no_default_value
+# Default blob(262140) charset 255 blob binary
+# Extra var_string(1024) charset 255
+# Privileges var_string(616) charset 255
+# Comment blob(24576) charset 255 not_null blob binary
+  = Field | Type | Collation | Null | Key | Default | Extra | Privileges | Comment
+  id | int | \N | NO | PRI | \N | auto_increment | select,insert,update,references | 
+  title | varchar(255) | utf8mb4_0900_ai_ci | YES | MUL | \N |  | select,insert,update,references | 
+  price | decimal(10,2) | \N | YES |  | \N |  | select,insert,update,references | 
+  k | enum('p','q') | utf8mb4_0900_ai_ci | YES |  | \N |  | select,insert,update,references | 
+  createdAt | datetime | \N | NO |  | \N |  | select,insert,update,references | 
+  updatedAt | datetime | \N | NO |  | \N |  | select,insert,update,references | 
+  AuthorId | int | \N | YES | MUL | \N |  | select,insert,update,references | 
+  rows 7
+>>> 03f0e08a s3 SELECT CONSTRAINT_NAME as constraint_name,CONSTRAINT_NAME as constraintName,CONSTRAINT_SCHEMA as con
+# constraint_name var_string(256) charset 255
+# constraintName var_string(256) charset 255
+# constraintSchema var_string(256) charset 255 not_null binary no_default_value
+# constraintCatalog var_string(256) charset 255 not_null binary no_default_value
+# tableName var_string(256) charset 255 not_null binary no_default_value
+# tableSchema var_string(256) charset 255 not_null binary no_default_value
+# tableCatalog var_string(256) charset 255 not_null binary no_default_value
+# columnName var_string(256,31) charset 255
+# referencedTableSchema var_string(256) charset 255 binary
+# referencedTableCatalog var_string(256) charset 255 binary
+# referencedTableName var_string(256) charset 255 binary
+# referencedColumnName var_string(256) charset 255
+  = constraint_name | constraintName | constraintSchema | constraintCatalog | tableName | tableSchema | tableCatalog | columnName | referencedTableSchema | referencedTableCatalog | referencedTableName | referencedColumnName
+  Books_ibfk_1 | Books_ibfk_1 | nodeorms | nodeorms | Books | nodeorms | nodeorms | AuthorId | nodeorms | nodeorms | Authors | id
+  rows 1
+>>> ea0ebdcc s3 ALTER TABLE `Books` CHANGE `title` `title` VARCHAR(255)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> c1a47d31 s3 ALTER TABLE `Books` CHANGE `price` `price` DECIMAL(10,2)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 85176f45 s3 ALTER TABLE `Books` CHANGE `k` `k` ENUM('p', 'q')
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 7be4ce75 s3 ALTER TABLE `Books` CHANGE `createdAt` `createdAt` DATETIME NOT NULL
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> ae2af82d s3 ALTER TABLE `Books` CHANGE `updatedAt` `updatedAt` DATETIME NOT NULL
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 000c67de s3 SELECT CONSTRAINT_CATALOG AS constraintCatalog, CONSTRAINT_NAME AS constraintName, CONSTRAINT_SCHEMA
+# constraintCatalog var_string(256) charset 255 not_null unique_key binary no_default_value
+# constraintName var_string(256) charset 255
+# constraintSchema var_string(256) charset 255 not_null binary no_default_value
+# constraintType var_string(44) charset 255 not_null binary
+# tableName var_string(256) charset 255 not_null binary no_default_value
+# tableSchema var_string(256) charset 255 not_null binary no_default_value
+  = constraintCatalog | constraintName | constraintSchema | constraintType | tableName | tableSchema
+  def | Books_ibfk_1 | nodeorms | FOREIGN KEY | Books | nodeorms
+  rows 1
+>>> b27aa87b s3 ALTER TABLE `Books` DROP FOREIGN KEY `Books_ibfk_1`
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 2e620a6e s3 ALTER TABLE `Books` ADD FOREIGN KEY (`AuthorId`) REFERENCES `Authors` (`id`) ON DELETE SET NULL ON U
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> fb1265c4 s3 SHOW INDEX FROM `Books`
+# Table var_string(256) charset 255 not_null binary no_default_value
+# Non_unique long(2) charset 63 not_null
+# Key_name var_string(256) charset 255
+# Seq_in_index long(10) charset 63 not_null unsigned no_default_value
+# Column_name var_string(256) charset 255
+# Collation var_string(4) charset 255
+# Cardinality longlong(21) charset 63
+# Sub_part longlong(21) charset 63
+# Packed null(0) binary
+# Null var_string(12) charset 255 not_null
+# Index_type var_string(44) charset 255 not_null binary
+# Comment var_string(32) charset 255 not_null
+# Index_comment var_string(8192) charset 255 not_null binary no_default_value
+# Visible var_string(12) charset 255 not_null
+# Expression blob(4294967295) charset 255 blob binary
+  = Table | Non_unique | Key_name | Seq_in_index | Column_name | Collation | Cardinality | Sub_part | Packed | Null | Index_type | Comment | Index_comment | Visible | Expression
+  Books | 0 | PRIMARY | 1 | id | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  Books | 1 | books_title | 1 | title | A | 0 | \N | \N | YES | BTREE |  |  | YES | \N
+  Books | 1 | AuthorId | 1 | AuthorId | A | 0 | \N | \N | YES | BTREE |  |  | YES | \N
+  rows 3
+>>> d400aa88 s3 SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_TYPE = 'BASE TABLE' AND TABLE_SCHEMA = 
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+  = TABLE_NAME
+  Authors
+  Books
+  rows 2
+>>> 2eb45948 s3 SHOW FULL COLUMNS FROM `Books`
+# Field var_string(256) charset 255
+# Type blob(67108860) charset 255 not_null blob binary no_default_value
+# Collation var_string(256) charset 255
+# Null var_string(12) charset 255 not_null
+# Key string(12) charset 255 not_null binary enum no_default_value
+# Default blob(262140) charset 255 blob binary
+# Extra var_string(1024) charset 255
+# Privileges var_string(616) charset 255
+# Comment blob(24576) charset 255 not_null blob binary
+  = Field | Type | Collation | Null | Key | Default | Extra | Privileges | Comment
+  id | int | \N | NO | PRI | \N | auto_increment | select,insert,update,references | 
+  title | varchar(255) | utf8mb4_0900_ai_ci | YES | MUL | \N |  | select,insert,update,references | 
+  price | decimal(10,2) | \N | YES |  | \N |  | select,insert,update,references | 
+  k | enum('p','q') | utf8mb4_0900_ai_ci | YES |  | \N |  | select,insert,update,references | 
+  createdAt | datetime | \N | NO |  | \N |  | select,insert,update,references | 
+  updatedAt | datetime | \N | NO |  | \N |  | select,insert,update,references | 
+  AuthorId | int | \N | YES | MUL | \N |  | select,insert,update,references | 
+  rows 7
+>>> 84893fdf s3 INSERT INTO `Authors` (`id`,`name`,`born`,`ok`,`x`,`createdAt`,`updatedAt`) VALUES (DEFAULT,'n','199
+  ok 1 id 1
+>>> d1c501f5 s3 INSERT INTO `Books` (`id`,`title`,`price`,`k`,`createdAt`,`updatedAt`,`AuthorId`) VALUES (DEFAULT,'t
+  ok 1 id 1
+>>> 81cbfd47 s3 INSERT INTO `Books` (`id`,`title`,`createdAt`,`updatedAt`,`AuthorId`) VALUES (NULL,'u','2026-12-26 0
+  ok 2 id 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 46bd4c6d s3 SELECT `Author`.*, `Books`.`id` AS `Books.id`, `Books`.`title` AS `Books.title`, `Books`.`price` AS 
+# id long(11) charset 63 not_null from nodeorms.Author (Authors.id)
+# name var_string(160) charset 255 from nodeorms.Author (Authors.name)
+# born date(10) charset 63 binary from nodeorms.Author (Authors.born)
+# ok tiny(1) charset 63 from nodeorms.Author (Authors.ok)
+# x json(4294967295) charset 63 blob binary from nodeorms.Author (Authors.x)
+# createdAt datetime(19) charset 63 not_null binary no_default_value from nodeorms.Author (Authors.createdAt)
+# updatedAt datetime(19) charset 63 not_null binary no_default_value from nodeorms.Author (Authors.updatedAt)
+# deletedAt datetime(19) charset 63 binary from nodeorms.Author (Authors.deletedAt)
+# Books.id long(11) charset 63 pri_key auto_increment part_key from nodeorms.Books (Books.id)
+# Books.title var_string(1020) charset 255 multiple_key part_key from nodeorms.Books (Books.title)
+# Books.price newdecimal(12,2) charset 63 from nodeorms.Books (Books.price)
+# Books.k string(4) charset 255 enum from nodeorms.Books (Books.k)
+# Books.createdAt datetime(19) charset 63 binary no_default_value from nodeorms.Books (Books.createdAt)
+# Books.updatedAt datetime(19) charset 63 binary no_default_value from nodeorms.Books (Books.updatedAt)
+# Books.AuthorId long(11) charset 63 multiple_key part_key from nodeorms.Books (Books.AuthorId)
+  = id | name | born | ok | x | createdAt | updatedAt | deletedAt | Books.id | Books.title | Books.price | Books.k | Books.createdAt | Books.updatedAt | Books.AuthorId
+  1 | n | 1990-01-02 | 1 | {"y": 1} | 2026-12-26 08:42:16 | 2026-12-26 08:42:16 | \N | 1 | t | 1.50 | p | 2026-12-26 08:42:16 | 2026-12-26 08:42:16 | 1
+  rows 1
+>>> a4c98b4a s3 START TRANSACTION
+  ok 0
+>>> f1d47880 s3 SELECT `id`, `name`, `born`, `ok`, `x`, `createdAt`, `updatedAt`, `deletedAt` FROM `Authors` AS `Aut
+# id long(11) charset 63 not_null pri_key auto_increment part_key from nodeorms.Author (Authors.id)
+# name var_string(160) charset 255 unique_key part_key from nodeorms.Author (Authors.name)
+# born date(10) charset 63 binary from nodeorms.Author (Authors.born)
+# ok tiny(1) charset 63 from nodeorms.Author (Authors.ok)
+# x json(4294967295) charset 63 blob binary from nodeorms.Author (Authors.x)
+# createdAt datetime(19) charset 63 not_null binary no_default_value from nodeorms.Author (Authors.createdAt)
+# updatedAt datetime(19) charset 63 not_null binary no_default_value from nodeorms.Author (Authors.updatedAt)
+# deletedAt datetime(19) charset 63 binary from nodeorms.Author (Authors.deletedAt)
+  = id | name | born | ok | x | createdAt | updatedAt | deletedAt
+  rows 0
+>>> 3020387d s3 INSERT INTO `Authors` (`id`,`name`,`ok`,`createdAt`,`updatedAt`) VALUES (DEFAULT,'m',1,'2026-12-26 0
+  ok 1 id 2
+>>> 0451e657 s3 COMMIT
+  ok 0
+>>> 57b11aff s3 SELECT count(`Book`.`id`) AS `count` FROM `Books` AS `Book` LEFT OUTER JOIN `Authors` AS `Author` ON
+# count longlong(21) charset 63 not_null binary
+  = count
+  2
+  rows 1
+>>> 8b31ae79 s3 SELECT `Book`.`id`, `Book`.`title`, `Book`.`price`, `Book`.`k`, `Book`.`createdAt`, `Book`.`updatedA
+# id long(11) charset 63 not_null pri_key auto_increment part_key from nodeorms.Book (Books.id)
+# title var_string(1020) charset 255 multiple_key part_key from nodeorms.Book (Books.title)
+# price newdecimal(12,2) charset 63 from nodeorms.Book (Books.price)
+# k string(4) charset 255 enum from nodeorms.Book (Books.k)
+# createdAt datetime(19) charset 63 not_null binary no_default_value from nodeorms.Book (Books.createdAt)
+# updatedAt datetime(19) charset 63 not_null binary no_default_value from nodeorms.Book (Books.updatedAt)
+# AuthorId long(11) charset 63 multiple_key part_key from nodeorms.Book (Books.AuthorId)
+# Author.id long(11) charset 63 pri_key auto_increment part_key from nodeorms.Author (Authors.id)
+# Author.name var_string(160) charset 255 unique_key part_key from nodeorms.Author (Authors.name)
+# Author.born date(10) charset 63 binary from nodeorms.Author (Authors.born)
+# Author.ok tiny(1) charset 63 from nodeorms.Author (Authors.ok)
+# Author.x json(4294967295) charset 63 blob binary from nodeorms.Author (Authors.x)
+# Author.createdAt datetime(19) charset 63 binary no_default_value from nodeorms.Author (Authors.createdAt)
+# Author.updatedAt datetime(19) charset 63 binary no_default_value from nodeorms.Author (Authors.updatedAt)
+# Author.deletedAt datetime(19) charset 63 binary from nodeorms.Author (Authors.deletedAt)
+  = id | title | price | k | createdAt | updatedAt | AuthorId | Author.id | Author.name | Author.born | Author.ok | Author.x | Author.createdAt | Author.updatedAt | Author.deletedAt
+  1 | t | 1.50 | p | 2026-12-26 08:42:16 | 2026-12-26 08:42:16 | 1 | 1 | n | 1990-01-02 | 1 | {"y": 1} | 2026-12-26 08:42:16 | 2026-12-26 08:42:16 | \N
+  rows 1
+>>> 298035ff s3 INSERT INTO `Authors` (`name`,`ok`,`createdAt`,`updatedAt`) VALUES ('n',0,'2026-12-26 08:42:16','202
+  ok 2 id 1
+  warning 1287 'VALUES function' is deprecated and will be removed in a future release. Please use an alias (INSERT INTO ... VALUES (...) AS alias) and replace VALUES(col) in the ON DUPLICATE KEY UPDATE clause with alias.col instead
+  warning 1287 'VALUES function' is deprecated and will be removed in a future release. Please use an alias (INSERT INTO ... VALUES (...) AS alias) and replace VALUES(col) in the ON DUPLICATE KEY UPDATE clause with alias.col instead
+  warning 1287 'VALUES function' is deprecated and will be removed in a future release. Please use an alias (INSERT INTO ... VALUES (...) AS alias) and replace VALUES(col) in the ON DUPLICATE KEY UPDATE clause with alias.col instead
+>>> 64cd3cac s3 SELECT `k`, COUNT(`id`) AS `n` FROM `Books` AS `Book` GROUP BY `k`
+# k string(4) charset 255 enum num from nodeorms.Book (Books.k)
+# n longlong(21) charset 63 not_null
+  = k | n
+  \N | 2
+  p | 1
+  rows 2
+>>> d769e415 s3 UPDATE `Authors` SET `deletedAt`='2026-12-26 08:42:16',`updatedAt`='2026-12-26 08:42:16' WHERE `id` 
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 5f8fdc25 s3 SELECT `id`, `name`, `born`, `ok`, `x`, `createdAt`, `updatedAt`, `deletedAt` FROM `Authors` AS `Aut
+# id long(11) charset 63 not_null pri_key auto_increment part_key from nodeorms.Author (Authors.id)
+# name var_string(160) charset 255 unique_key part_key from nodeorms.Author (Authors.name)
+# born date(10) charset 63 binary from nodeorms.Author (Authors.born)
+# ok tiny(1) charset 63 from nodeorms.Author (Authors.ok)
+# x json(4294967295) charset 63 blob binary from nodeorms.Author (Authors.x)
+# createdAt datetime(19) charset 63 not_null binary no_default_value from nodeorms.Author (Authors.createdAt)
+# updatedAt datetime(19) charset 63 not_null binary no_default_value from nodeorms.Author (Authors.updatedAt)
+# deletedAt datetime(19) charset 63 binary from nodeorms.Author (Authors.deletedAt)
+  = id | name | born | ok | x | createdAt | updatedAt | deletedAt
+  2 | m | \N | 1 | \N | 2026-12-26 08:42:16 | 2026-12-26 08:42:16 | \N
+  rows 1
+>>> b8f5661f s3 
+  left

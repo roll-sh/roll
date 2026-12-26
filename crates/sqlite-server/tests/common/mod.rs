@@ -1,9 +1,12 @@
 //! A server with two databases in memory and three tokens.
-
 #![allow(dead_code)]
+
+#[path = "../../../sqlite-worker/tests/common/mod.rs"]
+mod storage;
 
 use sqlite_server::*;
 use sqlite_worker::store::Db as Store;
+use storage::bucket::Bucket;
 use sqlite_worker::{Db, Pool, Program};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -12,6 +15,7 @@ use std::time::Duration;
 
 pub struct Node {
     pub pool: Arc<Pool>,
+    pub bucket: Arc<Bucket>,
     pub a: Arc<One>,
     pub b: Arc<One>,
     /// Requests asked about, and a token that was revoked.
@@ -86,9 +90,13 @@ impl Databases for Node {
 pub async fn start(change: impl FnOnce(&mut Config)) -> (Arc<Node>, SocketAddr) {
     let mut worker = sqlite_worker::Config::new(Program::test());
     worker.warm = Duration::ZERO;
+    worker.settle = Duration::from_millis(1500);
     let pool = Pool::new(worker);
-    let one = |id| Arc::new(One { id, store: Store::memory(Duration::from_millis(3)), pool: pool.clone(), open: Arc::default(), read: AtomicU64::new(0), written: AtomicU64::new(0) });
-    let node = Arc::new(Node { a: one("a"), b: one("b"), pool: pool.clone(), asked: AtomicUsize::new(0), revoked: Default::default() });
+    let bucket = storage::new_bucket(Duration::from_millis(3));
+    let store = storage::node(&bucket).await;
+    let (first, second) = (storage::create(&store, "sqlite/a").await, storage::create(&store, "sqlite/b").await);
+    let one = |id, store| Arc::new(One { id, store, pool: pool.clone(), open: Arc::default(), read: AtomicU64::new(0), written: AtomicU64::new(0) });
+    let node = Arc::new(Node { a: one("a", first), b: one("b", second), bucket, pool: pool.clone(), asked: AtomicUsize::new(0), revoked: Default::default() });
     let mut cfg = Config::default();
     change(&mut cfg);
     let router = Server::new(node.clone(), cfg).router();

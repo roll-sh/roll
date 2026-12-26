@@ -1,0 +1,64 @@
+>>> 63039b82 s1 CREATE TABLE p (id INT, d DATE, PRIMARY KEY (id, d)) PARTITION BY RANGE (YEAR(d)) (PARTITION p0 VALU
+  ok 0
+>>> 9ae28b57 s1 INSERT INTO p VALUES (1, '2022-01-01'), (2, '2023-01-01')
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> e1065f77 s1 INSERT INTO p VALUES (3, '2024-01-01')
+  error 1526 HY000 Table has no partition for value 2024
+>>> 63cafa1b s1 ALTER TABLE p ADD PARTITION (PARTITION p2 VALUES LESS THAN MAXVALUE)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> e0065de4 s1 INSERT INTO p VALUES (3, '2024-01-01')
+  ok 1
+>>> d980a402 s1 SELECT * FROM p PARTITION (p1)
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# d date(10) charset 63 not_null pri_key binary no_default_value part_key from test.p
+  = id | d
+  2 | 2023-01-01
+  rows 1
+>>> 7d9e8bb1 s1 ALTER TABLE p DROP PARTITION p0
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 33b86ba4 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# d date(10) charset 63 not_null pri_key binary no_default_value part_key from test.p
+  = id | d
+  2 | 2023-01-01
+  3 | 2024-01-01
+  rows 2
+>>> 7e8d42a7 s1 SHOW CREATE TABLE p
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  p | CREATE TABLE `p` (\n  `id` int NOT NULL,\n  `d` date NOT NULL,\n  PRIMARY KEY (`id`,`d`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci\n/*!50100 PARTITION BY RANGE (year(`d`))\n(PARTITION p1 VALUES LESS THAN (2024) ENGINE = InnoDB,\n PARTITION p2 VALUES LESS THAN MAXVALUE ENGINE = InnoDB) */
+  rows 1
+>>> e16060a6 s1 CREATE TABLE h (id INT, KEY (id)) PARTITION BY HASH (id) PARTITIONS 4
+  ok 0
+>>> 774cb3e1 s1 CREATE TABLE k (id INT PRIMARY KEY, a INT) PARTITION BY KEY (a)
+  error 1503 HY000 A PRIMARY KEY must include all columns in the table's partitioning function (prefixed columns are not considered).
+>>> 7f3ae7b5 s1 CREATE TABLE f (id INT PRIMARY KEY, t VARCHAR(200), b TEXT, FULLTEXT KEY ft (t, b))
+  ok 0
+>>> 8b65840e s1 INSERT INTO f VALUES (1, 'MySQL tutorial', 'database for beginners'), (2, 'Using it well', 'after yo
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> d65d69cf s1 SELECT id FROM f WHERE MATCH (t, b) AGAINST ('database') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.f
+  = id
+  1
+  3
+  rows 2
+>>> ad559c5c s1 SELECT id FROM f WHERE MATCH (t, b) AGAINST ('+tutorial -mysql' IN BOOLEAN MODE)
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.f
+  = id
+  2
+  rows 1
+>>> d4734672 s1 SELECT id FROM f WHERE MATCH (t, b) AGAINST ('data*' IN BOOLEAN MODE) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.f
+  = id
+  1
+  3
+  rows 2
+>>> e1f31ff9 s1 SELECT id FROM f WHERE MATCH (t) AGAINST ('database')
+  error 1191 HY000 Can't find FULLTEXT index matching the column list
+>>> 6e8c7681 s1 SHOW CREATE TABLE f
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  f | CREATE TABLE `f` (\n  `id` int NOT NULL,\n  `t` varchar(200) DEFAULT NULL,\n  `b` text,\n  PRIMARY KEY (`id`),\n  FULLTEXT KEY `ft` (`t`,`b`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1

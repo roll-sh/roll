@@ -1,0 +1,1243 @@
+>>> e5b4c684 s1 CREATE DATABASE `tools`
+  ok 1
+>>> 4a71e852 s1 USE `tools`
+  ok 0
+>>> ae393bde s1 select @@version_comment limit 1
+# @@version_comment var_string(87380,31) charset 255
+  = @@version_comment
+  MySQL Community Server - GPL
+  rows 1
+>>> 7486b917 s1 CREATE TABLE a (id INT AUTO_INCREMENT PRIMARY KEY, s VARCHAR(20) DEFAULT 'x', b BLOB, d DECIMAL(5,2)
+  ok 0
+>>> a5b1c60d s1 INSERT INTO a (s, b, d, f, t, j, e, bt) VALUES ('it''s\n', x'00ff27', 1.5, 0.1, '2024-01-01 00:00:00
+  ok 2 id 1 Records: 2  Duplicates: 0  Warnings: 0
+>>> 6d96c952 s1 CREATE TABLE b (id INT PRIMARY KEY, a_id INT, CONSTRAINT ba FOREIGN KEY (a_id) REFERENCES a (id) ON 
+  ok 0
+>>> 46a509ec s1 INSERT INTO b VALUES (1, 1)
+  ok 1
+>>> f21a3880 s1 CREATE VIEW v AS SELECT a.id, s FROM a JOIN b ON b.a_id = a.id
+  ok 0
+>>> 255680f2 s1 CREATE TRIGGER tr BEFORE INSERT ON b FOR EACH ROW BEGIN SET NEW.a_id = COALESCE(NEW.a_id, 1); END
+  ok 0
+>>> 9040221d s1 CREATE PROCEDURE p(IN x INT) BEGIN SELECT x; END
+  ok 0
+>>> 5d938e4c s1 CREATE FUNCTION fn(x INT) RETURNS INT DETERMINISTIC RETURN x + 1
+  ok 0
+>>> 056c643b s1 CREATE EVENT ev ON SCHEDULE EVERY 1 DAY DISABLE DO DELETE FROM b
+  ok 0
+>>> 56ec9e5d s1 
+  left
+>>> 651f22ee s2 /*!40100 SET @@SQL_MODE='' */
+  ok 0
+>>> 9d06d5d8 s2 /*!40103 SET TIME_ZONE='+00:00' */
+  ok 0
+>>> 5dd233bb s2 /*!80000 SET SESSION information_schema_stats_expiry=0 */
+  ok 0
+>>> f7275894 s2 SET SESSION NET_READ_TIMEOUT= 86400, SESSION NET_WRITE_TIMEOUT= 86400
+  ok 0
+>>> 280bf0c3 s2 SET @@SESSION.terminology_use_previous = NONE
+  ok 0
+  warning 1287 '@@terminology_use_previous' is deprecated and will be removed in a future release.
+>>> c4c3e70e s2 SHOW VARIABLES LIKE 'gtid_mode'
+# Variable_name var_string(256) charset 255 not_null no_default_value from performance_schema.session_variables
+# Value var_string(4096) charset 255 from performance_schema.session_variables
+  = Variable_name | Value
+  gtid_mode | OFF
+  rows 1
+>>> 491e1a72 s2 SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  ok 0
+>>> 7732a24b s2 START TRANSACTION /*!40100 WITH CONSISTENT SNAPSHOT */
+  ok 0
+>>> e2c32ee4 s2 UNLOCK TABLES
+  ok 0
+>>> ce5f5503 s2 SELECT LOGFILE_GROUP_NAME, FILE_NAME, TOTAL_EXTENTS, INITIAL_SIZE, ENGINE, EXTRA FROM INFORMATION_SC
+# LOGFILE_GROUP_NAME var_string(1024) charset 255 num
+# FILE_NAME blob(6168) charset 255 not_null blob binary
+# TOTAL_EXTENTS longlong(21) charset 63 num
+# INITIAL_SIZE longlong(21) charset 63 num
+# ENGINE var_string(256) charset 255 not_null no_default_value
+# EXTRA var_string(1024) charset 255
+  = LOGFILE_GROUP_NAME | FILE_NAME | TOTAL_EXTENTS | INITIAL_SIZE | ENGINE | EXTRA
+  rows 0
+>>> b794d64e s2 SELECT DISTINCT TABLESPACE_NAME, FILE_NAME, LOGFILE_GROUP_NAME, EXTENT_SIZE, INITIAL_SIZE, ENGINE FR
+# TABLESPACE_NAME var_string(1072) charset 255 not_null binary no_default_value
+# FILE_NAME blob(6168) charset 255 not_null blob binary
+# LOGFILE_GROUP_NAME var_string(1024) charset 255
+# EXTENT_SIZE longlong(21) charset 63
+# INITIAL_SIZE longlong(21) charset 63
+# ENGINE var_string(256) charset 255 not_null no_default_value
+  = TABLESPACE_NAME | FILE_NAME | LOGFILE_GROUP_NAME | EXTENT_SIZE | INITIAL_SIZE | ENGINE
+  rows 0
+>>> e278aa81 s2 SHOW VARIABLES LIKE 'ndbinfo\_version'
+# Variable_name var_string(256) charset 255 not_null no_default_value from performance_schema.session_variables
+# Value var_string(4096) charset 255 from performance_schema.session_variables
+  = Variable_name | Value
+  rows 0
+>>> 71202503 s2 USE `tools`
+  ok 0
+>>> cf3f1e57 s2 SAVEPOINT sp
+  ok 0
+>>> d397c063 s2 show tables
+# Tables_in_tools var_string(256) charset 255 not_null binary no_default_value
+  = Tables_in_tools
+  a
+  b
+  v
+  rows 3
+>>> 7f903332 s2 show table status like 'a'
+# Name var_string(256) charset 255 not_null binary no_default_value
+# Engine var_string(256) charset 255
+# Version long(3) charset 63
+# Row_format string(40) charset 255 binary enum
+# Rows longlong(21) charset 63 unsigned
+# Avg_row_length longlong(21) charset 63 unsigned
+# Data_length longlong(21) charset 63 unsigned
+# Max_data_length longlong(21) charset 63 unsigned
+# Index_length longlong(21) charset 63 unsigned
+# Data_free longlong(21) charset 63 unsigned
+# Auto_increment longlong(21) charset 63 unsigned
+# Create_time timestamp(19) charset 63 not_null binary no_default_value
+# Update_time datetime(19) charset 63 binary
+# Check_time datetime(19) charset 63 binary
+# Collation var_string(256) charset 255 no_default_value
+# Checksum longlong(21) charset 63
+# Create_options var_string(1024) charset 255
+# Comment blob(24576) charset 255 blob
+  = Name | Engine | Version | Row_format | Rows | Avg_row_length | Data_length | Max_data_length | Index_length | Data_free | Auto_increment | Create_time | Update_time | Check_time | Collation | Checksum | Create_options | Comment
+  a | InnoDB | 10 | Dynamic | 2 | 8192 | 16384 | 0 | 16384 | * | 3 | * | * | \N | utf8mb4_0900_ai_ci | \N |  | it's
+  rows 1
+>>> 38951171 s2 SET SQL_QUOTE_SHOW_CREATE=1
+  ok 0
+>>> 2ca916fc s2 SET SESSION character_set_results = 'binary'
+  ok 0
+>>> a4ec7a3b s2 show create table `a`
+# Table var_string(64,31) charset 63 not_null
+# Create Table var_string(1024,31) charset 63 not_null
+  = Table | Create Table
+  a | 0x435245415445205441424c452060616020280a20206069646020696e74204e4f54204e554c4c204155544f5f494e4352454d454e542c0a20206073602076617263686172283230292044454641554c54202778272c0a202060626020626c6f622c0a202060646020646563696d616c28352c32292044454641554c54204e554c4c2c0a202060666020666c6f61742044454641554c54204e554c4c2c0a20206074602074696d657374616d70204e554c4c2044454641554c54204e554c4c2c0a2020606a60206a736f6e2044454641554c54204e554c4c2c0a202060656020656e756d282771272c277227292044454641554c54204e554c4c2c0a202060676020696e742047454e45524154454420414c57415953204153202828606460202a20322929205649525455414c2c0a202060627460206269742833292044454641554c54204e554c4c2c0a20205052494d415259204b4559202860696460292c0a20204b4559206073602028607360290a2920454e47494e453d496e6e6f4442204155544f5f494e4352454d454e543d332044454641554c5420434841525345543d757466386d623420434f4c4c4154453d757466386d62345f303930305f61695f636920434f4d4d454e543d27697427277327
+  rows 1
+>>> 7619c953 s2 SET SESSION character_set_results = 'utf8mb4'
+  ok 0
+>>> 8ee96b98 s2 show fields from `a`
+# Field var_string(256) charset 255 not_null
+# Type blob(67108860) charset 255 not_null blob binary no_default_value
+# Null var_string(12) charset 255 not_null
+# Key string(12) charset 255 not_null binary enum no_default_value
+# Default blob(262140) charset 255 blob binary
+# Extra var_string(1024) charset 255 not_null
+  = Field | Type | Null | Key | Default | Extra
+  id | int | NO | PRI | \N | auto_increment
+  s | varchar(20) | YES | MUL | x | 
+  b | blob | YES |  | \N | 
+  d | decimal(5,2) | YES |  | \N | 
+  f | float | YES |  | \N | 
+  t | timestamp | YES |  | \N | 
+  j | json | YES |  | \N | 
+  e | enum('q','r') | YES |  | \N | 
+  g | int | YES |  | \N | VIRTUAL GENERATED
+  bt | bit(3) | YES |  | \N | 
+  rows 10
+>>> 8fe96d2b s2 show fields from `a`
+# Field var_string(256) charset 255 not_null
+# Type blob(67108860) charset 255 not_null blob binary no_default_value
+# Null var_string(12) charset 255 not_null
+# Key string(12) charset 255 not_null binary enum no_default_value
+# Default blob(262140) charset 255 blob binary
+# Extra var_string(1024) charset 255 not_null
+  = Field | Type | Null | Key | Default | Extra
+  id | int | NO | PRI | \N | auto_increment
+  s | varchar(20) | YES | MUL | x | 
+  b | blob | YES |  | \N | 
+  d | decimal(5,2) | YES |  | \N | 
+  f | float | YES |  | \N | 
+  t | timestamp | YES |  | \N | 
+  j | json | YES |  | \N | 
+  e | enum('q','r') | YES |  | \N | 
+  g | int | YES |  | \N | VIRTUAL GENERATED
+  bt | bit(3) | YES |  | \N | 
+  rows 10
+>>> 4ed8f0e7 s2 SELECT /*!40001 SQL_NO_CACHE */ * FROM `a`
+# id long(11) charset 63 not_null pri_key auto_increment part_key from tools.a
+# s var_string(80) charset 255 multiple_key part_key from tools.a
+# b blob(65535) charset 63 blob binary from tools.a
+# d newdecimal(7,2) charset 63 from tools.a
+# f float(12,31) charset 63 from tools.a
+# t timestamp(19) charset 63 binary from tools.a
+# j json(4294967295) charset 63 blob binary from tools.a
+# e string(4) charset 255 enum from tools.a
+# g long(11) charset 63 from tools.a
+# bt bit(3) charset 63 unsigned from tools.a
+  = id | s | b | d | f | t | j | e | g | bt
+  1 | it's\n | 0x00ff27 | 1.50 | 0.1 | 2024-01-01 00:00:00 | {"a": [1, "é"]} | q | 3 | 0x05
+  2 | \N | \N | \N | \N | \N | \N | \N | \N | \N
+  rows 2
+  warning 1681 'SQL_NO_CACHE' is deprecated and will be removed in a future release.
+>>> 2da9188f s2 SET SESSION character_set_results = 'binary'
+  ok 0
+>>> 71e41a23 s2 use `tools`
+  ok 0
+>>> e49c6174 s2 select @@collation_database
+# @@collation_database var_string(21845,31) charset 63
+  = @@collation_database
+  utf8mb4_0900_ai_ci
+  rows 1
+>>> 7078b2df s2 SHOW TRIGGERS LIKE 'a'
+# Trigger var_string(64) charset 63 not_null no_default_value
+# Event string(6) charset 63 not_null binary enum no_default_value
+# Table var_string(64) charset 63 not_null binary no_default_value
+# Statement blob(4294967295) charset 63 not_null blob binary no_default_value
+# Timing string(6) charset 63 not_null binary enum no_default_value
+# Created timestamp(22,2) charset 63 not_null binary no_default_value
+# sql_mode string(520) charset 63 not_null binary set no_default_value
+# Definer var_string(288) charset 63 not_null binary no_default_value
+# character_set_client var_string(64) charset 63 not_null no_default_value
+# collation_connection var_string(64) charset 63 not_null no_default_value
+# Database Collation var_string(64) charset 63 not_null no_default_value
+  = Trigger | Event | Table | Statement | Timing | Created | sql_mode | Definer | character_set_client | collation_connection | Database Collation
+  rows 0
+>>> 7519c7c0 s2 SET SESSION character_set_results = 'utf8mb4'
+  ok 0
+>>> a6975ee3 s2 SELECT COLUMN_NAME, JSON_EXTRACT(HISTOGRAM, '$."number-of-buckets-specified"') FROM information_sche
+# COLUMN_NAME var_string(256) charset 255 not_null no_default_value
+# JSON_EXTRACT(HISTOGRAM, '$."number-of-buckets-specified"') json(4294967292,31) charset 255 binary
+  = COLUMN_NAME | JSON_EXTRACT(HISTOGRAM, '$."number-of-buckets-specified"')
+  rows 0
+>>> 6a3754d8 s2 ROLLBACK TO SAVEPOINT sp
+  ok 0
+>>> ac3a74b5 s2 show table status like 'b'
+# Name var_string(256) charset 255 not_null binary no_default_value
+# Engine var_string(256) charset 255
+# Version long(3) charset 63
+# Row_format string(40) charset 255 binary enum
+# Rows longlong(21) charset 63 unsigned
+# Avg_row_length longlong(21) charset 63 unsigned
+# Data_length longlong(21) charset 63 unsigned
+# Max_data_length longlong(21) charset 63 unsigned
+# Index_length longlong(21) charset 63 unsigned
+# Data_free longlong(21) charset 63 unsigned
+# Auto_increment longlong(21) charset 63 unsigned
+# Create_time timestamp(19) charset 63 not_null binary no_default_value
+# Update_time datetime(19) charset 63 binary
+# Check_time datetime(19) charset 63 binary
+# Collation var_string(256) charset 255 no_default_value
+# Checksum longlong(21) charset 63
+# Create_options var_string(1024) charset 255
+# Comment blob(24576) charset 255 blob
+  = Name | Engine | Version | Row_format | Rows | Avg_row_length | Data_length | Max_data_length | Index_length | Data_free | Auto_increment | Create_time | Update_time | Check_time | Collation | Checksum | Create_options | Comment
+  b | InnoDB | 10 | Dynamic | 0 | 0 | 16384 | 0 | 16384 | * | \N | * | * | \N | utf8mb4_0900_ai_ci | \N |  | 
+  rows 1
+>>> 37950fde s2 SET SQL_QUOTE_SHOW_CREATE=1
+  ok 0
+>>> 010db2c8 s2 show create table `b`
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  b | CREATE TABLE `b` (\n  `id` int NOT NULL,\n  `a_id` int DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  KEY `ba` (`a_id`),\n  CONSTRAINT `ba` FOREIGN KEY (`a_id`) REFERENCES `a` (`id`) ON DELETE CASCADE\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 32c8330b s2 show fields from `b`
+# Field var_string(256) charset 255 not_null
+# Type blob(67108860) charset 255 not_null blob binary no_default_value
+# Null var_string(12) charset 255 not_null
+# Key string(12) charset 255 not_null binary enum no_default_value
+# Default blob(262140) charset 255 blob binary
+# Extra var_string(1024) charset 255 not_null
+  = Field | Type | Null | Key | Default | Extra
+  id | int | NO | PRI | \N | 
+  a_id | int | YES | MUL | \N | 
+  rows 2
+>>> 31c83178 s2 show fields from `b`
+# Field var_string(256) charset 255 not_null
+# Type blob(67108860) charset 255 not_null blob binary no_default_value
+# Null var_string(12) charset 255 not_null
+# Key string(12) charset 255 not_null binary enum no_default_value
+# Default blob(262140) charset 255 blob binary
+# Extra var_string(1024) charset 255 not_null
+  = Field | Type | Null | Key | Default | Extra
+  id | int | NO | PRI | \N | 
+  a_id | int | YES | MUL | \N | 
+  rows 2
+>>> 910fa3b4 s2 SELECT /*!40001 SQL_NO_CACHE */ * FROM `b`
+# id long(11) charset 63 not_null pri_key no_default_value part_key from tools.b
+# a_id long(11) charset 63 multiple_key part_key from tools.b
+  = id | a_id
+  1 | 1
+  rows 1
+  warning 1681 'SQL_NO_CACHE' is deprecated and will be removed in a future release.
+>>> 70e41890 s2 use `tools`
+  ok 0
+>>> e59c6307 s2 select @@collation_database
+# @@collation_database var_string(87380,31) charset 255
+  = @@collation_database
+  utf8mb4_0900_ai_ci
+  rows 1
+>>> 259544a0 s2 SHOW TRIGGERS LIKE 'b'
+# Trigger var_string(256) charset 255 not_null no_default_value
+# Event string(24) charset 255 not_null binary enum no_default_value
+# Table var_string(256) charset 255 not_null binary no_default_value
+# Statement blob(4294967295) charset 255 not_null blob binary no_default_value
+# Timing string(24) charset 255 not_null binary enum no_default_value
+# Created timestamp(22,2) charset 63 not_null binary no_default_value
+# sql_mode string(2080) charset 255 not_null binary set no_default_value
+# Definer var_string(1152) charset 255 not_null binary no_default_value
+# character_set_client var_string(256) charset 255 not_null no_default_value
+# collation_connection var_string(256) charset 255 not_null no_default_value
+# Database Collation var_string(256) charset 255 not_null no_default_value
+  = Trigger | Event | Table | Statement | Timing | Created | sql_mode | Definer | character_set_client | collation_connection | Database Collation
+  tr | INSERT | b | BEGIN SET NEW.a_id = COALESCE(NEW.a_id, 1); END | BEFORE | * | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION | * | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci
+  rows 1
+>>> c2aa196c s2 SHOW CREATE TRIGGER `tr`
+# Trigger var_string(768,31) charset 255 not_null
+# sql_mode var_string(468,31) charset 255 not_null
+# SQL Original Statement var_string(4096,31) charset 255
+# character_set_client var_string(128,31) charset 255 not_null
+# collation_connection var_string(128,31) charset 255 not_null
+# Database Collation var_string(128,31) charset 255 not_null
+# Created timestamp(0) charset 63 not_null binary
+  = Trigger | sql_mode | SQL Original Statement | character_set_client | collation_connection | Database Collation | Created
+  tr | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION | CREATE DEFINER=`root`@`localhost` TRIGGER `tr` BEFORE INSERT ON `b` FOR EACH ROW BEGIN SET NEW.a_id = COALESCE(NEW.a_id, 1); END | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci | *
+  rows 1
+>>> 10718914 s2 SELECT COLUMN_NAME, JSON_EXTRACT(HISTOGRAM, '$."number-of-buckets-specified"') FROM information_sche
+# COLUMN_NAME var_string(256) charset 255 not_null no_default_value
+# JSON_EXTRACT(HISTOGRAM, '$."number-of-buckets-specified"') json(4294967292,31) charset 255 binary
+  = COLUMN_NAME | JSON_EXTRACT(HISTOGRAM, '$."number-of-buckets-specified"')
+  rows 0
+>>> 6b37566b s2 ROLLBACK TO SAVEPOINT sp
+  ok 0
+>>> 36950e4b s2 SET SQL_QUOTE_SHOW_CREATE=1
+  ok 0
+>>> eb629bfc s2 show create table `v`
+# View var_string(256,31) charset 255 not_null
+# Create View var_string(4096,31) charset 255 not_null
+# character_set_client var_string(128,31) charset 255 not_null
+# collation_connection var_string(128,31) charset 255 not_null
+  = View | Create View | character_set_client | collation_connection
+  v | CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `v` AS select `a`.`id` AS `id`,`a`.`s` AS `s` from (`a` join `b` on((`b`.`a_id` = `a`.`id`))) | utf8mb4 | utf8mb4_0900_ai_ci
+  rows 1
+>>> eb828c9f s2 SHOW FIELDS FROM `v`
+# Field var_string(256) charset 255 not_null
+# Type blob(67108860) charset 255 not_null blob binary no_default_value
+# Null var_string(12) charset 255 not_null
+# Key string(12) charset 255 not_null binary enum no_default_value
+# Default blob(262140) charset 255 blob binary
+# Extra var_string(1024) charset 255 not_null
+  = Field | Type | Null | Key | Default | Extra
+  id | int | NO |  | 0 | 
+  s | varchar(20) | YES |  | x | 
+  rows 2
+>>> 73e41d49 s2 use `tools`
+  ok 0
+>>> 6c3757fe s2 ROLLBACK TO SAVEPOINT sp
+  ok 0
+>>> c2c6f59c s2 RELEASE SAVEPOINT sp
+  ok 0
+>>> 72e41bb6 s2 use `tools`
+  ok 0
+>>> 80e57d23 s2 SHOW CREATE EVENT `ev`
+# Event var_string(256,31) charset 255 not_null
+# sql_mode var_string(468,31) charset 255 not_null
+# time_zone var_string(24,31) charset 255 not_null
+# Create Event var_string(596,31) charset 255 not_null
+# character_set_client var_string(128,31) charset 255 not_null
+# collation_connection var_string(128,31) charset 255 not_null
+# Database Collation var_string(128,31) charset 255 not_null
+  = Event | sql_mode | time_zone | Create Event | character_set_client | collation_connection | Database Collation
+  ev | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION | SYSTEM | CREATE DEFINER=`root`@`localhost` EVENT `ev` ON SCHEDULE EVERY 1 DAY STARTS '2026-01-01 00:00:00' ON COMPLETION NOT PRESERVE DISABLE DO DELETE FROM b | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci
+  rows 1
+>>> 75e4206f s2 use `tools`
+  ok 0
+>>> b550fcf1 s2 SHOW FUNCTION STATUS WHERE Db = 'tools'
+# Db var_string(256) charset 255 not_null binary no_default_value
+# Name var_string(256) charset 255 not_null no_default_value
+# Type string(36) charset 255 not_null binary enum no_default_value
+# Language var_string(256) charset 255 not_null binary
+# Definer var_string(1152) charset 255 not_null binary no_default_value
+# Modified timestamp(19) charset 63 not_null binary no_default_value
+# Created timestamp(19) charset 63 not_null binary no_default_value
+# Security_type string(28) charset 255 not_null binary enum no_default_value
+# Comment blob(262140) charset 255 not_null blob binary no_default_value
+# character_set_client var_string(256) charset 255 not_null no_default_value
+# collation_connection var_string(256) charset 255 not_null no_default_value
+# Database Collation var_string(256) charset 255 not_null no_default_value
+  = Db | Name | Type | Language | Definer | Modified | Created | Security_type | Comment | character_set_client | collation_connection | Database Collation
+  tools | fn | FUNCTION | SQL | * | * | * | DEFINER |  | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci
+  rows 1
+>>> b53f4f8a s2 SHOW CREATE FUNCTION `fn`
+# Function var_string(256,31) charset 255 not_null
+# sql_mode var_string(468,31) charset 255 not_null
+# Create Function var_string(4096,31) charset 255
+# character_set_client var_string(128,31) charset 255 not_null
+# collation_connection var_string(128,31) charset 255 not_null
+# Database Collation var_string(128,31) charset 255 not_null
+  = Function | sql_mode | Create Function | character_set_client | collation_connection | Database Collation
+  fn | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION | CREATE DEFINER=`root`@`localhost` FUNCTION `fn`(x INT) RETURNS int\n    DETERMINISTIC\nRETURN x + 1 | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci
+  rows 1
+>>> f0bf3b40 s2 SHOW PROCEDURE STATUS WHERE Db = 'tools'
+# Db var_string(256) charset 255 not_null binary no_default_value
+# Name var_string(256) charset 255 not_null no_default_value
+# Type string(36) charset 255 not_null binary enum no_default_value
+# Language var_string(256) charset 255 not_null binary
+# Definer var_string(1152) charset 255 not_null binary no_default_value
+# Modified timestamp(19) charset 63 not_null binary no_default_value
+# Created timestamp(19) charset 63 not_null binary no_default_value
+# Security_type string(28) charset 255 not_null binary enum no_default_value
+# Comment blob(262140) charset 255 not_null blob binary no_default_value
+# character_set_client var_string(256) charset 255 not_null no_default_value
+# collation_connection var_string(256) charset 255 not_null no_default_value
+# Database Collation var_string(256) charset 255 not_null no_default_value
+  = Db | Name | Type | Language | Definer | Modified | Created | Security_type | Comment | character_set_client | collation_connection | Database Collation
+  tools | p | PROCEDURE | SQL | * | * | * | DEFINER |  | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci
+  rows 1
+>>> 69c9fbaf s2 SHOW CREATE PROCEDURE `p`
+# Procedure var_string(256,31) charset 255 not_null
+# sql_mode var_string(468,31) charset 255 not_null
+# Create Procedure var_string(4096,31) charset 255
+# character_set_client var_string(128,31) charset 255 not_null
+# collation_connection var_string(128,31) charset 255 not_null
+# Database Collation var_string(128,31) charset 255 not_null
+  = Procedure | sql_mode | Create Procedure | character_set_client | collation_connection | Database Collation
+  p | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION | CREATE DEFINER=`root`@`localhost` PROCEDURE `p`(IN x INT)\nBEGIN SELECT x; END | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci
+  rows 1
+>>> 70202370 s2 USE `tools`
+  ok 0
+>>> d297bed0 s2 show tables
+# Tables_in_tools var_string(256) charset 255 not_null binary no_default_value
+  = Tables_in_tools
+  a
+  b
+  v
+  rows 3
+>>> 0c28591b s2 SHOW CREATE TABLE `a`
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  a | CREATE TABLE `a` (\n  `id` int NOT NULL AUTO_INCREMENT,\n  `s` varchar(20) DEFAULT 'x',\n  `b` blob,\n  `d` decimal(5,2) DEFAULT NULL,\n  `f` float DEFAULT NULL,\n  `t` timestamp NULL DEFAULT NULL,\n  `j` json DEFAULT NULL,\n  `e` enum('q','r') DEFAULT NULL,\n  `g` int GENERATED ALWAYS AS ((`d` * 2)) VIRTUAL,\n  `bt` bit(3) DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  KEY `s` (`s`)\n) ENGINE=InnoDB AUTO_INCREMENT=3 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='it''s'
+  rows 1
+>>> e84a5b28 s2 SHOW CREATE TABLE `b`
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  b | CREATE TABLE `b` (\n  `id` int NOT NULL,\n  `a_id` int DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  KEY `ba` (`a_id`),\n  CONSTRAINT `ba` FOREIGN KEY (`a_id`) REFERENCES `a` (`id`) ON DELETE CASCADE\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> ed292ddc s2 SHOW CREATE TABLE `v`
+# View var_string(256,31) charset 255 not_null
+# Create View var_string(4096,31) charset 255 not_null
+# character_set_client var_string(128,31) charset 255 not_null
+# collation_connection var_string(128,31) charset 255 not_null
+  = View | Create View | character_set_client | collation_connection
+  v | CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `v` AS select `a`.`id` AS `id`,`a`.`s` AS `s` from (`a` join `b` on((`b`.`a_id` = `a`.`id`))) | utf8mb4 | utf8mb4_0900_ai_ci
+  rows 1
+>>> e5b94f46 s2 SELECT CHECK_OPTION, DEFINER, SECURITY_TYPE, CHARACTER_SET_CLIENT, COLLATION_CONNECTION FROM informa
+# CHECK_OPTION string(32) charset 255 binary enum
+# DEFINER var_string(1152) charset 255 binary
+# SECURITY_TYPE var_string(28,31) charset 255 binary
+# CHARACTER_SET_CLIENT var_string(256) charset 255 not_null unique_key no_default_value
+# COLLATION_CONNECTION var_string(256) charset 255 not_null unique_key no_default_value
+  = CHECK_OPTION | DEFINER | SECURITY_TYPE | CHARACTER_SET_CLIENT | COLLATION_CONNECTION
+  NONE | root@localhost | DEFINER | utf8mb4 | utf8mb4_0900_ai_ci
+  rows 1
+>>> 66425cac s2 
+  left
+>>> 333d5d99 s3 /*!40100 SET @@SQL_MODE='' */
+  ok 0
+>>> 4628b211 s3 /*!40103 SET TIME_ZONE='+00:00' */
+  ok 0
+>>> c00aa410 s3 /*!80000 SET SESSION information_schema_stats_expiry=0 */
+  ok 0
+>>> 0fe1846f s3 SET SESSION NET_READ_TIMEOUT= 86400, SESSION NET_WRITE_TIMEOUT= 86400
+  ok 0
+>>> e2a6d48e s3 SELECT LOGFILE_GROUP_NAME, FILE_NAME, TOTAL_EXTENTS, INITIAL_SIZE, ENGINE, EXTRA FROM INFORMATION_SC
+# LOGFILE_GROUP_NAME var_string(1024) charset 255 num
+# FILE_NAME blob(6168) charset 255 not_null blob binary
+# TOTAL_EXTENTS longlong(21) charset 63 num
+# INITIAL_SIZE longlong(21) charset 63 num
+# ENGINE var_string(256) charset 255 not_null no_default_value
+# EXTRA var_string(1024) charset 255
+  = LOGFILE_GROUP_NAME | FILE_NAME | TOTAL_EXTENTS | INITIAL_SIZE | ENGINE | EXTRA
+  rows 0
+>>> ba1f65e5 s3 SELECT DISTINCT TABLESPACE_NAME, FILE_NAME, LOGFILE_GROUP_NAME, EXTENT_SIZE, INITIAL_SIZE, ENGINE FR
+# TABLESPACE_NAME var_string(1072) charset 255 not_null binary no_default_value
+# FILE_NAME blob(6168) charset 255 not_null blob binary
+# LOGFILE_GROUP_NAME var_string(1024) charset 255
+# EXTENT_SIZE longlong(21) charset 63
+# INITIAL_SIZE longlong(21) charset 63
+# ENGINE var_string(256) charset 255 not_null no_default_value
+  = TABLESPACE_NAME | FILE_NAME | LOGFILE_GROUP_NAME | EXTENT_SIZE | INITIAL_SIZE | ENGINE
+  rows 0
+>>> d99a969c s3 USE `tools`
+  ok 0
+>>> ac3bc7ef s3 LOCK TABLES `a` READ /*!32311 LOCAL */,`b` READ /*!32311 LOCAL */,`v` READ /*!32311 LOCAL */
+  ok 0
+>>> 21ad1d7e s3 SET SQL_QUOTE_SHOW_CREATE=1
+  ok 0
+>>> f96bb291 s3 SET SESSION character_set_results = 'binary'
+  ok 0
+>>> 3066c050 s3 show create table `a`
+# Table var_string(64,31) charset 63 not_null
+# Create Table var_string(1024,31) charset 63 not_null
+  = Table | Create Table
+  a | 0x435245415445205441424c452060616020280a20206069646020696e74204e4f54204e554c4c204155544f5f494e4352454d454e542c0a20206073602076617263686172283230292044454641554c54202778272c0a202060626020626c6f622c0a202060646020646563696d616c28352c32292044454641554c54204e554c4c2c0a202060666020666c6f61742044454641554c54204e554c4c2c0a20206074602074696d657374616d70204e554c4c2044454641554c54204e554c4c2c0a2020606a60206a736f6e2044454641554c54204e554c4c2c0a202060656020656e756d282771272c277227292044454641554c54204e554c4c2c0a202060676020696e742047454e45524154454420414c57415953204153202828606460202a20322929205649525455414c2c0a202060627460206269742833292044454641554c54204e554c4c2c0a20205052494d415259204b4559202860696460292c0a20204b4559206073602028607360290a2920454e47494e453d496e6e6f4442204155544f5f494e4352454d454e543d332044454641554c5420434841525345543d757466386d623420434f4c4c4154453d757466386d62345f303930305f61695f636920434f4d4d454e543d27697427277327
+  rows 1
+>>> 247e60ec s3 SET SESSION character_set_results = 'utf8mb4'
+  ok 0
+>>> f86bb0fe s3 SET SESSION character_set_results = 'binary'
+  ok 0
+>>> 633e367c s3 use `tools`
+  ok 0
+>>> 257e627f s3 SET SESSION character_set_results = 'utf8mb4'
+  ok 0
+>>> 22ad1f11 s3 SET SQL_QUOTE_SHOW_CREATE=1
+  ok 0
+>>> a7dce043 s3 show create table `b`
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  b | CREATE TABLE `b` (\n  `id` int NOT NULL,\n  `a_id` int DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  KEY `ba` (`a_id`),\n  CONSTRAINT `ba` FOREIGN KEY (`a_id`) REFERENCES `a` (`id`) ON DELETE CASCADE\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 643e380f s3 use `tools`
+  ok 0
+>>> f206082d s3 SHOW CREATE TRIGGER `tr`
+# Trigger var_string(768,31) charset 255 not_null
+# sql_mode var_string(468,31) charset 255 not_null
+# SQL Original Statement var_string(4096,31) charset 255
+# character_set_client var_string(128,31) charset 255 not_null
+# collation_connection var_string(128,31) charset 255 not_null
+# Database Collation var_string(128,31) charset 255 not_null
+# Created timestamp(0) charset 63 not_null binary
+  = Trigger | sql_mode | SQL Original Statement | character_set_client | collation_connection | Database Collation | Created
+  tr | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION | CREATE DEFINER=`root`@`localhost` TRIGGER `tr` BEFORE INSERT ON `b` FOR EACH ROW BEGIN SET NEW.a_id = COALESCE(NEW.a_id, 1); END | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci | *
+  rows 1
+>>> 1fad1a58 s3 SET SQL_QUOTE_SHOW_CREATE=1
+  ok 0
+>>> cb519b37 s3 show create table `v`
+# View var_string(256,31) charset 255 not_null
+# Create View var_string(4096,31) charset 255 not_null
+# character_set_client var_string(128,31) charset 255 not_null
+# collation_connection var_string(128,31) charset 255 not_null
+  = View | Create View | character_set_client | collation_connection
+  v | CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `v` AS select `a`.`id` AS `id`,`a`.`s` AS `s` from (`a` join `b` on((`b`.`a_id` = `a`.`id`))) | utf8mb4 | utf8mb4_0900_ai_ci
+  rows 1
+>>> d7aeb17a s3 SHOW FIELDS FROM `v`
+# Field var_string(256) charset 255 not_null
+# Type blob(67108860) charset 255 not_null blob binary no_default_value
+# Null var_string(12) charset 255 not_null
+# Key string(12) charset 255 not_null binary enum no_default_value
+# Default blob(262140) charset 255 blob binary
+# Extra var_string(1024) charset 255 not_null
+  = Field | Type | Null | Key | Default | Extra
+  id | int | NO |  | 0 | 
+  s | varchar(20) | YES |  | x | 
+  rows 2
+>>> 653e39a2 s3 use `tools`
+  ok 0
+>>> 8d7aab2f s3 UNLOCK TABLES
+  ok 0
+>>> da9a982f s3 USE `tools`
+  ok 0
+>>> ab3bc65c s3 LOCK TABLES `a` READ /*!32311 LOCAL */,`b` READ /*!32311 LOCAL */,`v` READ /*!32311 LOCAL */
+  ok 0
+>>> cd371830 s3 SHOW CREATE TABLE `a`
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  a | CREATE TABLE `a` (\n  `id` int NOT NULL AUTO_INCREMENT,\n  `s` varchar(20) DEFAULT 'x',\n  `b` blob,\n  `d` decimal(5,2) DEFAULT NULL,\n  `f` float DEFAULT NULL,\n  `t` timestamp NULL DEFAULT NULL,\n  `j` json DEFAULT NULL,\n  `e` enum('q','r') DEFAULT NULL,\n  `g` int GENERATED ALWAYS AS ((`d` * 2)) VIRTUAL,\n  `bt` bit(3) DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  KEY `s` (`s`)\n) ENGINE=InnoDB AUTO_INCREMENT=3 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='it''s'
+  rows 1
+>>> c370cd23 s3 SHOW CREATE TABLE `b`
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  b | CREATE TABLE `b` (\n  `id` int NOT NULL,\n  `a_id` int DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  KEY `ba` (`a_id`),\n  CONSTRAINT `ba` FOREIGN KEY (`a_id`) REFERENCES `a` (`id`) ON DELETE CASCADE\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> e6e58817 s3 SHOW CREATE TABLE `v`
+# View var_string(256,31) charset 255 not_null
+# Create View var_string(4096,31) charset 255 not_null
+# character_set_client var_string(128,31) charset 255 not_null
+# collation_connection var_string(128,31) charset 255 not_null
+  = View | Create View | character_set_client | collation_connection
+  v | CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `v` AS select `a`.`id` AS `id`,`a`.`s` AS `s` from (`a` join `b` on((`b`.`a_id` = `a`.`id`))) | utf8mb4 | utf8mb4_0900_ai_ci
+  rows 1
+>>> 390cc75b s3 SELECT CHECK_OPTION, DEFINER, SECURITY_TYPE, CHARACTER_SET_CLIENT, COLLATION_CONNECTION FROM informa
+# CHECK_OPTION string(32) charset 255 binary enum
+# DEFINER var_string(1152) charset 255 binary
+# SECURITY_TYPE var_string(28,31) charset 255 binary
+# CHARACTER_SET_CLIENT var_string(256) charset 255 not_null unique_key no_default_value
+# COLLATION_CONNECTION var_string(256) charset 255 not_null unique_key no_default_value
+  = CHECK_OPTION | DEFINER | SECURITY_TYPE | CHARACTER_SET_CLIENT | COLLATION_CONNECTION
+  NONE | root@localhost | DEFINER | utf8mb4 | utf8mb4_0900_ai_ci
+  rows 1
+>>> 8c7aa99c s3 UNLOCK TABLES
+  ok 0
+>>> b8f5661f s3 
+  left
+>>> 3ce6a710 s4 /*!40100 SET @@SQL_MODE='' */
+  ok 0
+>>> 91668bb6 s4 /*!40103 SET TIME_ZONE='+00:00' */
+  ok 0
+>>> 89db1835 s4 /*!80000 SET SESSION information_schema_stats_expiry=0 */
+  ok 0
+>>> 36d771ae s4 SET SESSION NET_READ_TIMEOUT= 86400, SESSION NET_WRITE_TIMEOUT= 86400
+  ok 0
+>>> ef01b405 s4 USE `tools`
+  ok 0
+>>> 10971751 s4 SHOW TABLES LIKE 'a'
+# Tables_in_tools (a) var_string(256) charset 255 not_null binary no_default_value
+  = Tables_in_tools (a)
+  a
+  rows 1
+>>> ab531294 s4 LOCK TABLES `a` READ /*!32311 LOCAL */
+  ok 0
+>>> 7185f3df s4 SET SQL_QUOTE_SHOW_CREATE=1
+  ok 0
+>>> 89de46ee s4 SET SESSION character_set_results = 'binary'
+  ok 0
+>>> d968d8c5 s4 SET SESSION character_set_results = 'utf8mb4'
+  ok 0
+>>> 7cdaa5a1 s4 SELECT /*!40001 SQL_NO_CACHE */ * FROM `a`
+# id long(11) charset 63 not_null pri_key auto_increment part_key from tools.a
+# s var_string(80) charset 255 multiple_key part_key from tools.a
+# b blob(65535) charset 63 blob binary from tools.a
+# d newdecimal(7,2) charset 63 from tools.a
+# f float(12,31) charset 63 from tools.a
+# t timestamp(19) charset 63 binary from tools.a
+# j json(4294967295) charset 63 blob binary from tools.a
+# e string(4) charset 255 enum from tools.a
+# g long(11) charset 63 from tools.a
+# bt bit(3) charset 63 unsigned from tools.a
+  = id | s | b | d | f | t | j | e | g | bt
+  1 | it's\n | 0x00ff27 | 1.50 | 0.1 | 2024-01-01 00:00:00 | {"a": [1, "é"]} | q | 3 | 0x05
+  2 | \N | \N | \N | \N | \N | \N | \N | \N | \N
+  rows 2
+  warning 1681 'SQL_NO_CACHE' is deprecated and will be removed in a future release.
+>>> 8ade4881 s4 SET SESSION character_set_results = 'binary'
+  ok 0
+>>> 119cf865 s4 use `tools`
+  ok 0
+>>> d868d732 s4 SET SESSION character_set_results = 'utf8mb4'
+  ok 0
+>>> 4af41b7e s4 UNLOCK TABLES
+  ok 0
+>>> bd9d2206 s4 
+  left
+>>> f357fc13 s5 /*!40100 SET @@SQL_MODE='' */
+  ok 0
+>>> de57265f s5 /*!40103 SET TIME_ZONE='+00:00' */
+  ok 0
+>>> 23663cca s5 /*!80000 SET SESSION information_schema_stats_expiry=0 */
+  ok 0
+>>> d8c4f839 s5 SET SESSION NET_READ_TIMEOUT= 86400, SESSION NET_WRITE_TIMEOUT= 86400
+  ok 0
+>>> ab34188e s5 USE `tools`
+  ok 0
+>>> 7b283dd7 s5 SHOW CREATE DATABASE IF NOT EXISTS `tools`
+# Database var_string(256,31) charset 255 not_null
+# Create Database var_string(4096,31) charset 255 not_null
+  = Database | Create Database
+  tools | CREATE DATABASE /*!32312 IF NOT EXISTS*/ `tools` /*!40100 DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci */ /*!80016 DEFAULT ENCRYPTION='N' */
+  rows 1
+>>> 9e9941fc s5 SET SQL_QUOTE_SHOW_CREATE=1
+  ok 0
+>>> eb42c92b s5 SET SESSION character_set_results = 'binary'
+  ok 0
+>>> f13602ae s5 SET SESSION character_set_results = 'utf8mb4'
+  ok 0
+>>> ea42c798 s5 SET SESSION character_set_results = 'binary'
+  ok 0
+>>> 8ae951ee s5 use `tools`
+  ok 0
+>>> f2360441 s5 SET SESSION character_set_results = 'utf8mb4'
+  ok 0
+>>> 9f99438f s5 SET SQL_QUOTE_SHOW_CREATE=1
+  ok 0
+>>> 1437a2d7 s5 SELECT /*!40001 SQL_NO_CACHE */ * FROM `b`
+# id long(11) charset 63 not_null pri_key no_default_value part_key from tools.b
+# a_id long(11) charset 63 multiple_key part_key from tools.b
+  = id | a_id
+  1 | 1
+  rows 1
+  warning 1681 'SQL_NO_CACHE' is deprecated and will be removed in a future release.
+>>> 8be95381 s5 use `tools`
+  ok 0
+>>> a0994522 s5 SET SQL_QUOTE_SHOW_CREATE=1
+  ok 0
+>>> 88e94ec8 s5 use `tools`
+  ok 0
+>>> ac341a21 s5 USE `tools`
+  ok 0
+>>> b4179ba9 s5 
+  left
+>>> b1e893ba s6 /*!40100 SET @@SQL_MODE='' */
+  ok 0
+>>> 0e2d3154 s6 /*!40103 SET TIME_ZONE='+00:00' */
+  ok 0
+>>> bc24782f s6 /*!80000 SET SESSION information_schema_stats_expiry=0 */
+  ok 0
+>>> f5e84310 s6 SET SESSION NET_READ_TIMEOUT= 86400, SESSION NET_WRITE_TIMEOUT= 86400
+  ok 0
+>>> 1cc140df s6 USE `tools`
+  ok 0
+>>> f4e3dc32 s6 LOCK TABLES `a` READ /*!32311 LOCAL */,`b` READ /*!32311 LOCAL */,`v` READ /*!32311 LOCAL */
+  ok 0
+>>> c65134bd s6 SET SQL_QUOTE_SHOW_CREATE=1
+  ok 0
+>>> b6763848 s6 SET SESSION character_set_results = 'binary'
+  ok 0
+>>> aabb2dd7 s6 SET SESSION character_set_results = 'utf8mb4'
+  ok 0
+>>> 886c2918 s6 
+  left
+>>> 060a848c s7 select @@version_comment limit 1
+# @@version_comment var_string(87380,31) charset 255
+  = @@version_comment
+  MySQL Community Server - GPL
+  rows 1
+>>> 4138397c s7 CREATE DATABASE tools_copy
+  ok 1
+>>> 094d9b4b s7 
+  left
+>>> 51d9b223 s8 USE `tools_copy`
+  ok 0
+>>> 7f9db4f2 s8 -- MySQL dump 10.13 Distrib 8.4.13, for Linux (x86_64); s8: --
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 's8: --' at line 2
+>>> 911f8230 s8 -- Host: 127.0.0.1 Database: tools; s8: -- ------------------------------------------------------; s
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 's8: -- ------------------------------------------------------;\ns8: -- Server ver' at line 2
+>>> 43d3f4c7 s8 /*!40101 SET @OLD_CHARACTER_SET_RESULTS=@@CHARACTER_SET_RESULTS */
+  ok 0
+>>> ac992025 s8 /*!40101 SET @OLD_COLLATION_CONNECTION=@@COLLATION_CONNECTION */
+  ok 0
+>>> 4c8508e3 s8 /*!50503 SET NAMES utf8mb4 */
+  ok 0
+>>> 2f6dfc7d s8 /*!40103 SET @OLD_TIME_ZONE=@@TIME_ZONE */
+  ok 0
+>>> 1acb5632 s8 /*!40103 SET TIME_ZONE='+00:00' */
+  ok 0
+>>> 3a4eecac s8 /*!40014 SET @OLD_UNIQUE_CHECKS=@@UNIQUE_CHECKS, UNIQUE_CHECKS=0 */
+  ok 0
+>>> 0bd22223 s8 /*!40014 SET @OLD_FOREIGN_KEY_CHECKS=@@FOREIGN_KEY_CHECKS, FOREIGN_KEY_CHECKS=0 */
+  ok 0
+>>> b31b9d16 s8 /*!40101 SET @OLD_SQL_MODE=@@SQL_MODE, SQL_MODE='NO_AUTO_VALUE_ON_ZERO' */
+  ok 0
+>>> d96baa79 s8 /*!40111 SET @OLD_SQL_NOTES=@@SQL_NOTES, SQL_NOTES=0 */
+  ok 0
+>>> f9131303 s8 --
+  ok 0
+>>> d95cfb9e s8 -- Table structure for table `a`; s8: --
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 's8: --' at line 2
+>>> f430eaf8 s8 DROP TABLE IF EXISTS `a`
+  ok 0
+>>> cc49686d s8 /*!40101 SET @saved_cs_client = @@character_set_client */
+  ok 0
+>>> bd95dc6c s8 /*!50503 SET character_set_client = utf8mb4 */
+  ok 0
+>>> 4ab54191 s8 CREATE TABLE `a` ( `id` int NOT NULL AUTO_INCREMENT, `s` varchar(20) DEFAULT 'x', `b` blob, `d` deci
+  ok 0
+>>> 5efd8da5 s8 /*!40101 SET character_set_client = @saved_cs_client */
+  ok 0
+>>> f8131170 s8 --
+  ok 0
+>>> 9e4a9543 s8 -- Dumping data for table `a`; s8: --
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 's8: --' at line 2
+>>> edb9094d s8 LOCK TABLES `a` WRITE
+  ok 0
+>>> 969893b3 s8 /*!40000 ALTER TABLE `a` DISABLE KEYS */
+  ok 0
+>>> 10d872b0 s8 INSERT INTO `a` (`id`, `s`, `b`, `d`, `f`, `t`, `j`, `e`, `bt`) VALUES (1,'it\'s\n',_binary '\0?\'',
+  ok 2 id 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 876255f8 s8 /*!40000 ALTER TABLE `a` ENABLE KEYS */
+  ok 0
+>>> 3ad93642 s8 UNLOCK TABLES
+  ok 0
+>>> fb131629 s8 --
+  ok 0
+>>> e270cb49 s8 -- Table structure for table `b`; s8: --
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 's8: --' at line 2
+>>> 180ee8eb s8 DROP TABLE IF EXISTS `b`
+  ok 0
+>>> cb4966da s8 /*!40101 SET @saved_cs_client = @@character_set_client */
+  ok 0
+>>> be95ddff s8 /*!50503 SET character_set_client = utf8mb4 */
+  ok 0
+>>> 3fee86b7 s8 CREATE TABLE `b` ( `id` int NOT NULL, `a_id` int DEFAULT NULL, PRIMARY KEY (`id`), KEY `ba` (`a_id`)
+  ok 0
+>>> 5dfd8c12 s8 /*!40101 SET character_set_client = @saved_cs_client */
+  ok 0
+>>> fa131496 s8 --
+  ok 0
+>>> be8bf11c s8 -- Dumping data for table `b`; s8: --
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 's8: --' at line 2
+>>> 634ae3c2 s8 LOCK TABLES `b` WRITE
+  ok 0
+>>> 20b95828 s8 /*!40000 ALTER TABLE `b` DISABLE KEYS */
+  ok 0
+>>> 5b37c339 s8 INSERT INTO `b` VALUES (1,1)
+  ok 1
+>>> b4407ee1 s8 /*!40000 ALTER TABLE `b` ENABLE KEYS */
+  ok 0
+>>> 3bd937d5 s8 UNLOCK TABLES
+  ok 0
+>>> ba12ace1 s8 /*!50003 SET @saved_cs_client = @@character_set_client */
+  ok 0
+>>> 0cc87de9 s8 /*!50003 SET @saved_cs_results = @@character_set_results */
+  ok 0
+>>> 2067ee2c s8 /*!50003 SET @saved_col_connection = @@collation_connection */
+  ok 0
+>>> 1757c3f5 s8 /*!50003 SET character_set_client = utf8mb4 */
+  ok 0
+>>> 26e20904 s8 /*!50003 SET character_set_results = utf8mb4 */
+  ok 0
+>>> 8d3b87b9 s8 /*!50003 SET collation_connection = utf8mb4_0900_ai_ci */
+  ok 0
+>>> 0ac4c9b7 s8 /*!50003 SET @saved_sql_mode = @@sql_mode */
+  ok 0
+>>> 05163444 s8 /*!50003 SET sql_mode = 'ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_F
+  ok 0
+>>> bfac2fe4 s8 /*!50003 CREATE*/ /*!50017 DEFINER=`tools`@`%`*/ /*!50003 TRIGGER `tr` BEFORE INSERT ON `b` FOR EACH
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '' at line 1
+>>> 9281b2d4 s1 END */
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'END */' at line 1
+>>> d4420b8b s8 /*!50003 SET sql_mode = @saved_sql_mode */
+  ok 0
+>>> 9474b0b9 s8 /*!50003 SET character_set_client = @saved_cs_client */
+  ok 0
+>>> 0315f515 s8 /*!50003 SET character_set_results = @saved_cs_results */
+  ok 0
+>>> 412f542e s8 /*!50003 SET collation_connection = @saved_col_connection */
+  ok 0
+>>> fd13194f s8 --
+  ok 0
+>>> 0f65f25c s8 -- Temporary view structure for view `v`; s8: --
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 's8: --' at line 2
+>>> 1c22d53f s8 DROP TABLE IF EXISTS `v`
+  ok 0
+>>> 4c101c8b s8 /*!50001 DROP VIEW IF EXISTS `v`*/
+  ok 0
+>>> 367fc3c4 s8 SET @saved_cs_client = @@character_set_client
+  ok 0
+>>> bf95df92 s8 /*!50503 SET character_set_client = utf8mb4 */
+  ok 0
+>>> 3958bd6b s8 /*!50001 CREATE VIEW `v` AS SELECT 1 AS `id`, 1 AS `s`*/
+  ok 0
+>>> 94d439f4 s8 SET character_set_client = @saved_cs_client
+  ok 0
+>>> fc1317bc s8 --
+  ok 0
+>>> 1b288ca5 s8 -- Dumping events for database 'tools'; s8: --
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 's8: --' at line 2
+>>> fdfc580b s8 /*!50106 SET @save_time_zone= @@TIME_ZONE */
+  ok 0
+>>> 00ee16ed s8 /*!50106 DROP EVENT IF EXISTS `ev` */
+  ok 0
+>>> b912ab4e s8 /*!50003 SET @saved_cs_client = @@character_set_client */
+  ok 0
+>>> 0bc87c56 s8 /*!50003 SET @saved_cs_results = @@character_set_results */
+  ok 0
+>>> 2167efbf s8 /*!50003 SET @saved_col_connection = @@collation_connection */
+  ok 0
+>>> 1657c262 s8 /*!50003 SET character_set_client = utf8mb4 */
+  ok 0
+>>> 27e20a97 s8 /*!50003 SET character_set_results = utf8mb4 */
+  ok 0
+>>> 8c3b8626 s8 /*!50003 SET collation_connection = utf8mb4_0900_ai_ci */
+  ok 0
+>>> 09c4c824 s8 /*!50003 SET @saved_sql_mode = @@sql_mode */
+  ok 0
+>>> 061635d7 s8 /*!50003 SET sql_mode = 'ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_F
+  ok 0
+>>> 69ea0cff s8 /*!50003 SET @saved_time_zone = @@time_zone */
+  ok 0
+>>> 7aca54b4 s8 /*!50003 SET time_zone = 'SYSTEM' */
+  ok 0
+>>> 2688805c s8 /*!50106 CREATE*/ /*!50117 DEFINER=`tools`@`%`*/ /*!50106 EVENT `ev` ON SCHEDULE EVERY 1 DAY STARTS 
+  ok 0
+>>> 17e0f6eb s8 /*!50003 SET time_zone = @saved_time_zone */
+  ok 0
+>>> d34209f8 s8 /*!50003 SET sql_mode = @saved_sql_mode */
+  ok 0
+>>> 9374af26 s8 /*!50003 SET character_set_client = @saved_cs_client */
+  ok 0
+>>> 0215f382 s8 /*!50003 SET character_set_results = @saved_cs_results */
+  ok 0
+>>> 422f55c1 s8 /*!50003 SET collation_connection = @saved_col_connection */
+  ok 0
+>>> c188a007 s8 /*!50106 SET TIME_ZONE= @save_time_zone */
+  ok 0
+>>> ff131c75 s8 --
+  ok 0
+>>> 53058b05 s8 -- Dumping routines for database 'tools'; s8: --
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 's8: --' at line 2
+>>> b50bc8e2 s8 /*!50003 DROP FUNCTION IF EXISTS `fn` */
+  ok 0
+>>> b812a9bb s8 /*!50003 SET @saved_cs_client = @@character_set_client */
+  ok 0
+>>> 0ac87ac3 s8 /*!50003 SET @saved_cs_results = @@character_set_results */
+  ok 0
+>>> 2267f152 s8 /*!50003 SET @saved_col_connection = @@collation_connection */
+  ok 0
+>>> 1557c0cf s8 /*!50003 SET character_set_client = utf8mb4 */
+  ok 0
+>>> 28e20c2a s8 /*!50003 SET character_set_results = utf8mb4 */
+  ok 0
+>>> 8b3b8493 s8 /*!50003 SET collation_connection = utf8mb4_0900_ai_ci */
+  ok 0
+>>> 0cc4ccdd s8 /*!50003 SET @saved_sql_mode = @@sql_mode */
+  ok 0
+>>> 0716376a s8 /*!50003 SET sql_mode = 'ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_F
+  ok 0
+>>> 824eebcb s8 CREATE DEFINER=`tools`@`%` FUNCTION `fn`(x INT) RETURNS int DETERMINISTIC RETURN x + 1
+  ok 0
+>>> d6420eb1 s8 /*!50003 SET sql_mode = @saved_sql_mode */
+  ok 0
+>>> 9274ad93 s8 /*!50003 SET character_set_client = @saved_cs_client */
+  ok 0
+>>> 0115f1ef s8 /*!50003 SET character_set_results = @saved_cs_results */
+  ok 0
+>>> 3f2f5108 s8 /*!50003 SET collation_connection = @saved_col_connection */
+  ok 0
+>>> 4556e7e3 s8 /*!50003 DROP PROCEDURE IF EXISTS `p` */
+  ok 0
+>>> b712a828 s8 /*!50003 SET @saved_cs_client = @@character_set_client */
+  ok 0
+>>> 09c87930 s8 /*!50003 SET @saved_cs_results = @@character_set_results */
+  ok 0
+>>> 2367f2e5 s8 /*!50003 SET @saved_col_connection = @@collation_connection */
+  ok 0
+>>> 1457bf3c s8 /*!50003 SET character_set_client = utf8mb4 */
+  ok 0
+>>> 29e20dbd s8 /*!50003 SET character_set_results = utf8mb4 */
+  ok 0
+>>> 8a3b8300 s8 /*!50003 SET collation_connection = utf8mb4_0900_ai_ci */
+  ok 0
+>>> 0bc4cb4a s8 /*!50003 SET @saved_sql_mode = @@sql_mode */
+  ok 0
+>>> 081638fd s8 /*!50003 SET sql_mode = 'ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_F
+  ok 0
+>>> a391bf78 s8 CREATE DEFINER=`tools`@`%` PROCEDURE `p`(IN x INT) BEGIN SELECT x; END
+  ok 0
+>>> d5420d1e s8 /*!50003 SET sql_mode = @saved_sql_mode */
+  ok 0
+>>> 9174ac00 s8 /*!50003 SET character_set_client = @saved_cs_client */
+  ok 0
+>>> 0015f05c s8 /*!50003 SET character_set_results = @saved_cs_results */
+  ok 0
+>>> 402f529b s8 /*!50003 SET collation_connection = @saved_col_connection */
+  ok 0
+>>> fe131ae2 s8 --
+  ok 0
+>>> f81e5c4b s8 -- Final view structure for view `v`; s8: --
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 's8: --' at line 2
+>>> 4b101af8 s8 /*!50001 DROP VIEW IF EXISTS `v`*/
+  ok 0
+>>> c184fba7 s8 /*!50001 SET @saved_cs_client = @@character_set_client */
+  ok 0
+>>> 47b8e603 s8 /*!50001 SET @saved_cs_results = @@character_set_results */
+  ok 0
+>>> bc1e1172 s8 /*!50001 SET @saved_col_connection = @@collation_connection */
+  ok 0
+>>> f5ef4f6f s8 /*!50001 SET character_set_client = utf8mb4 */
+  ok 0
+>>> e1f117f2 s8 /*!50001 SET character_set_results = utf8mb4 */
+  ok 0
+>>> c0ee5c63 s8 /*!50001 SET collation_connection = utf8mb4_0900_ai_ci */
+  ok 0
+>>> 1b7562ec s8 /*!50001 CREATE ALGORITHM=UNDEFINED */ /*!50013 DEFINER=`tools`@`%` SQL SECURITY DEFINER */ /*!50001
+  ok 0
+>>> 1bba98e7 s8 /*!50001 SET character_set_client = @saved_cs_client */
+  ok 0
+>>> b1b68f3f s8 /*!50001 SET character_set_results = @saved_cs_results */
+  ok 0
+>>> 23890ee0 s8 /*!50001 SET collation_connection = @saved_col_connection */
+  ok 0
+>>> dccd4ec7 s8 /*!40103 SET TIME_ZONE=@OLD_TIME_ZONE */
+  ok 0
+>>> f85f59bf s8 /*!40101 SET SQL_MODE=@OLD_SQL_MODE */
+  ok 0
+>>> de953c1a s8 /*!40014 SET FOREIGN_KEY_CHECKS=@OLD_FOREIGN_KEY_CHECKS */
+  ok 0
+>>> 3b24127e s8 /*!40014 SET UNIQUE_CHECKS=@OLD_UNIQUE_CHECKS */
+  ok 0
+>>> 0e90a437 s8 /*!40101 SET CHARACTER_SET_CLIENT=@OLD_CHARACTER_SET_CLIENT */
+  error 1231 42000 Variable 'character_set_client' can't be set to the value of 'NULL'
+>>> f0e65527 s8 /*!40101 SET CHARACTER_SET_RESULTS=@OLD_CHARACTER_SET_RESULTS */
+  ok 0
+>>> d9ff3e4f s8 /*!40101 SET COLLATION_CONNECTION=@OLD_COLLATION_CONNECTION */
+  ok 0
+>>> ccbc4a1c s8 /*!40111 SET SQL_NOTES=@OLD_SQL_NOTES */
+  ok 0
+>>> 177a8bd3 s8 -- Dump completed on 2026-12-26 8:51:36; s8 leaves
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 's8 leaves' at line 2
+>>> 20ce774f s9 /*!40100 SET @@SQL_MODE='' */
+  ok 0
+>>> 38c2f97b s9 /*!40103 SET TIME_ZONE='+00:00' */
+  ok 0
+>>> ac05945e s9 /*!80000 SET SESSION information_schema_stats_expiry=0 */
+  ok 0
+>>> 9e197cb5 s9 SET SESSION NET_READ_TIMEOUT= 86400, SESSION NET_WRITE_TIMEOUT= 86400
+  ok 0
+>>> f49b27e6 s9 SET @@SESSION.terminology_use_previous = NONE
+  ok 0
+  warning 1287 '@@terminology_use_previous' is deprecated and will be removed in a future release.
+>>> e44e74de s9 USE `tools_copy`
+  ok 0
+>>> 865d470d s9 LOCK TABLES `a` READ /*!32311 LOCAL */,`b` READ /*!32311 LOCAL */,`v` READ /*!32311 LOCAL */
+  error 1449 HY000 The user specified as a definer ('tools'@'%') does not exist
+>>> 4cfb0b88 s9 SET SQL_QUOTE_SHOW_CREATE=1
+  ok 0
+>>> 7133ee27 s9 SET SESSION character_set_results = 'binary'
+  ok 0
+>>> 438aa832 s9 SET SESSION character_set_results = 'utf8mb4'
+  ok 0
+>>> 7033ec94 s9 SET SESSION character_set_results = 'binary'
+  ok 0
+>>> 1fa23e7e s9 use `tools_copy`
+  ok 0
+>>> 448aa9c5 s9 SET SESSION character_set_results = 'utf8mb4'
+  ok 0
+>>> 4dfb0d1b s9 SET SQL_QUOTE_SHOW_CREATE=1
+  ok 0
+>>> 20a24011 s9 use `tools_copy`
+  ok 0
+>>> 4efb0eae s9 SET SQL_QUOTE_SHOW_CREATE=1
+  ok 0
+>>> 1da23b58 s9 use `tools_copy`
+  ok 0
+>>> 1ea23ceb s9 use `tools_copy`
+  ok 0
+>>> 5f3345e0 s9 SHOW CREATE EVENT `ev`
+# Event var_string(256,31) charset 255 not_null
+# sql_mode var_string(468,31) charset 255 not_null
+# time_zone var_string(24,31) charset 255 not_null
+# Create Event var_string(568,31) charset 255 not_null
+# character_set_client var_string(128,31) charset 255 not_null
+# collation_connection var_string(128,31) charset 255 not_null
+# Database Collation var_string(128,31) charset 255 not_null
+  = Event | sql_mode | time_zone | Create Event | character_set_client | collation_connection | Database Collation
+  ev | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION | SYSTEM | CREATE DEFINER=`tools`@`%` EVENT `ev` ON SCHEDULE EVERY 1 DAY STARTS '2026-12-26 08:51:30' ON COMPLETION NOT PRESERVE DISABLE DO DELETE FROM b | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci
+  rows 1
+>>> cb24bf04 s9 LOCK TABLES mysql.proc READ
+  error 1146 42S02 Table 'mysql.proc' doesn't exist
+>>> 23a244ca s9 use `tools_copy`
+  ok 0
+>>> 0eb6256e s9 SHOW FUNCTION STATUS WHERE Db = 'tools_copy'
+# Db var_string(256) charset 255 not_null binary no_default_value
+# Name var_string(256) charset 255 not_null no_default_value
+# Type string(36) charset 255 not_null binary enum no_default_value
+# Language var_string(256) charset 255 not_null binary
+# Definer var_string(1152) charset 255 not_null binary no_default_value
+# Modified timestamp(19) charset 63 not_null binary no_default_value
+# Created timestamp(19) charset 63 not_null binary no_default_value
+# Security_type string(28) charset 255 not_null binary enum no_default_value
+# Comment blob(262140) charset 255 not_null blob binary no_default_value
+# character_set_client var_string(256) charset 255 not_null no_default_value
+# collation_connection var_string(256) charset 255 not_null no_default_value
+# Database Collation var_string(256) charset 255 not_null no_default_value
+  = Db | Name | Type | Language | Definer | Modified | Created | Security_type | Comment | character_set_client | collation_connection | Database Collation
+  tools_copy | fn | FUNCTION | SQL | * | * | * | DEFINER |  | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci
+  rows 1
+>>> 056d352b s9 SHOW CREATE FUNCTION `fn`
+# Function var_string(256,31) charset 255 not_null
+# sql_mode var_string(468,31) charset 255 not_null
+# Create Function var_string(4096,31) charset 255
+# character_set_client var_string(128,31) charset 255 not_null
+# collation_connection var_string(128,31) charset 255 not_null
+# Database Collation var_string(128,31) charset 255 not_null
+  = Function | sql_mode | Create Function | character_set_client | collation_connection | Database Collation
+  fn | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION | CREATE DEFINER=`tools`@`%` FUNCTION `fn`(x INT) RETURNS int\n    DETERMINISTIC\nRETURN x + 1 | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci
+  rows 1
+>>> b925e0b7 s9 SHOW PROCEDURE STATUS WHERE Db = 'tools_copy'
+# Db var_string(256) charset 255 not_null binary no_default_value
+# Name var_string(256) charset 255 not_null no_default_value
+# Type string(36) charset 255 not_null binary enum no_default_value
+# Language var_string(256) charset 255 not_null binary
+# Definer var_string(1152) charset 255 not_null binary no_default_value
+# Modified timestamp(19) charset 63 not_null binary no_default_value
+# Created timestamp(19) charset 63 not_null binary no_default_value
+# Security_type string(28) charset 255 not_null binary enum no_default_value
+# Comment blob(262140) charset 255 not_null blob binary no_default_value
+# character_set_client var_string(256) charset 255 not_null no_default_value
+# collation_connection var_string(256) charset 255 not_null no_default_value
+# Database Collation var_string(256) charset 255 not_null no_default_value
+  = Db | Name | Type | Language | Definer | Modified | Created | Security_type | Comment | character_set_client | collation_connection | Database Collation
+  tools_copy | p | PROCEDURE | SQL | * | * | * | DEFINER |  | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci
+  rows 1
+>>> 9f8f976e s9 SHOW CREATE PROCEDURE `p`
+# Procedure var_string(256,31) charset 255 not_null
+# sql_mode var_string(468,31) charset 255 not_null
+# Create Procedure var_string(4096,31) charset 255
+# character_set_client var_string(128,31) charset 255 not_null
+# collation_connection var_string(128,31) charset 255 not_null
+# Database Collation var_string(128,31) charset 255 not_null
+  = Procedure | sql_mode | Create Procedure | character_set_client | collation_connection | Database Collation
+  p | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION | CREATE DEFINER=`tools`@`%` PROCEDURE `p`(IN x INT)\nBEGIN SELECT x; END | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci
+  rows 1
+>>> d3db9625 s9 UNLOCK TABLES
+  ok 0
+>>> d2db9492 s9 UNLOCK TABLES
+  ok 0
+>>> e54e7671 s9 USE `tools_copy`
+  ok 0
+>>> 855d457a s9 LOCK TABLES `a` READ /*!32311 LOCAL */,`b` READ /*!32311 LOCAL */,`v` READ /*!32311 LOCAL */
+  error 1449 HY000 The user specified as a definer ('tools'@'%') does not exist
+>>> d1db92ff s9 UNLOCK TABLES
+  ok 0
+>>> 2d66f045 s9 
+  left
+>>> dccfbbc1 s10 show databases
+# Database var_string(256) charset 255 not_null binary no_default_value
+  = Database
+  information_schema
+  mysql
+  performance_schema
+  sys
+  test
+  tools
+  tools_copy
+  rows 7
+>>> 685824c7 s10 
+  left
+>>> 3e6372bb s11 USE `tools`
+  ok 0
+>>> 3d637128 s11 USE `tools`
+  ok 0
+>>> da730ed4 s11 
+  left
+>>> 99a0492a s12 USE `tools`
+  ok 0
+>>> 9aa04abd s12 USE `tools`
+  ok 0
+>>> fc31b09c s12 show /*!32332 FULL */ columns from `a`
+# Field var_string(256) charset 255
+# Type blob(67108860) charset 255 not_null blob binary no_default_value
+# Collation var_string(256) charset 255
+# Null var_string(12) charset 255 not_null
+# Key string(12) charset 255 not_null binary enum no_default_value
+# Default blob(262140) charset 255 blob binary
+# Extra var_string(1024) charset 255
+# Privileges var_string(616) charset 255
+# Comment blob(24576) charset 255 not_null blob binary
+  = Field | Type | Collation | Null | Key | Default | Extra | Privileges | Comment
+  id | int | \N | NO | PRI | \N | auto_increment | select,insert,update,references | 
+  s | varchar(20) | utf8mb4_0900_ai_ci | YES | MUL | x |  | select,insert,update,references | 
+  b | blob | \N | YES |  | \N |  | select,insert,update,references | 
+  d | decimal(5,2) | \N | YES |  | \N |  | select,insert,update,references | 
+  f | float | \N | YES |  | \N |  | select,insert,update,references | 
+  t | timestamp | \N | YES |  | \N |  | select,insert,update,references | 
+  j | json | \N | YES |  | \N |  | select,insert,update,references | 
+  e | enum('q','r') | utf8mb4_0900_ai_ci | YES |  | \N |  | select,insert,update,references | 
+  g | int | \N | YES |  | \N | VIRTUAL GENERATED | select,insert,update,references | 
+  bt | bit(3) | \N | YES |  | \N |  | select,insert,update,references | 
+  rows 10
+>>> 67890905 s12 
+  left
+>>> 996d6f11 s13 USE `tools`
+  ok 0
+>>> e0c2538b s13 show table status from `tools`
+# Name var_string(256) charset 255 not_null binary no_default_value
+# Engine var_string(256) charset 255
+# Version long(3) charset 63
+# Row_format string(40) charset 255 binary enum
+# Rows longlong(21) charset 63 unsigned
+# Avg_row_length longlong(21) charset 63 unsigned
+# Data_length longlong(21) charset 63 unsigned
+# Max_data_length longlong(21) charset 63 unsigned
+# Index_length longlong(21) charset 63 unsigned
+# Data_free longlong(21) charset 63 unsigned
+# Auto_increment longlong(21) charset 63 unsigned
+# Create_time timestamp(19) charset 63 not_null binary no_default_value
+# Update_time datetime(19) charset 63 binary
+# Check_time datetime(19) charset 63 binary
+# Collation var_string(256) charset 255 no_default_value
+# Checksum longlong(21) charset 63
+# Create_options var_string(1024) charset 255
+# Comment blob(24576) charset 255 blob
+  = Name | Engine | Version | Row_format | Rows | Avg_row_length | Data_length | Max_data_length | Index_length | Data_free | Auto_increment | Create_time | Update_time | Check_time | Collation | Checksum | Create_options | Comment
+  a | InnoDB | 10 | Dynamic | 2 | 8192 | 16384 | 0 | 16384 | * | 3 | * | * | \N | utf8mb4_0900_ai_ci | \N |  | it's
+  b | InnoDB | 10 | Dynamic | 0 | 0 | 16384 | 0 | 16384 | * | \N | * | * | \N | utf8mb4_0900_ai_ci | \N |  | 
+  v | \N | \N | \N | \N | \N | \N | \N | \N | * | \N | * | * | \N | \N | \N | \N | VIEW
+  rows 3
+>>> 5a783c42 s13 
+  left
+>>> cf0cfc60 s14 USE `tools`
+  ok 0
+>>> cb3b5c7b s14 SHOW /*!50002 FULL*/ TABLES
+# Tables_in_tools var_string(256) charset 255 not_null binary no_default_value
+# Table_type string(44) charset 255 not_null binary enum no_default_value
+  = Tables_in_tools | Table_type
+  a | BASE TABLE
+  b | BASE TABLE
+  v | VIEW
+  rows 3
+>>> d00cfdf3 s14 USE `tools`
+  ok 0
+>>> bb1a13af s14 CHECK TABLE `a`
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  tools.a | check | status | OK
+  rows 1
+>>> 4441c47c s14 CHECK TABLE `b`
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  tools.b | check | status | OK
+  rows 1
+>>> 0d2e4893 s14 
+  left
+>>> e8a44ee0 s15 
+  has nothing to finish
+>>> cef04191 s16 
+  has nothing to finish
+>>> e07cbfbd s17 USE `tools`
+  ok 0
+>>> e1df3fd9 s17 select DATABASE(), USER() limit 1
+# DATABASE() var_string(256,31) charset 255
+# USER() var_string(1152,31) charset 255
+  = DATABASE() | USER()
+  tools | root@localhost
+  rows 1
+>>> 69d1d3aa s17 select @@character_set_client, @@character_set_connection, @@character_set_server, @@character_set_d
+# @@character_set_client var_string(87380,31) charset 255
+# @@character_set_connection var_string(87380,31) charset 255
+# @@character_set_server var_string(87380,31) charset 255
+# @@character_set_database var_string(87380,31) charset 255
+  = @@character_set_client | @@character_set_connection | @@character_set_server | @@character_set_database
+  utf8mb4 | utf8mb4 | utf8mb4 | utf8mb4
+  rows 1
+>>> 23ac9e63 s17 describe a
+# Field var_string(256) charset 255
+# Type blob(67108860) charset 255 not_null blob binary no_default_value
+# Null var_string(12) charset 255 not_null
+# Key string(12) charset 255 not_null binary enum no_default_value
+# Default blob(262140) charset 255 blob binary
+# Extra var_string(1024) charset 255
+  = Field | Type | Null | Key | Default | Extra
+  id | int | NO | PRI | \N | auto_increment
+  s | varchar(20) | YES | MUL | x | 
+  b | blob | YES |  | \N | 
+  d | decimal(5,2) | YES |  | \N | 
+  f | float | YES |  | \N | 
+  t | timestamp | YES |  | \N | 
+  j | json | YES |  | \N | 
+  e | enum('q','r') | YES |  | \N | 
+  g | int | YES |  | \N | VIRTUAL GENERATED
+  bt | bit(3) | YES |  | \N | 
+  rows 10
+>>> 271df7f4 s17 help 'select'
+# name var_string(256,31) charset 255 not_null
+# description var_string(4000,31) charset 255 not_null
+# example var_string(4000,31) charset 255 not_null
+  = name | description | example
+  SELECT | Syntax:\nSELECT\n    [ALL \| DISTINCT \| DISTINCTROW ]\n    [HIGH_PRIORITY]\n    [STRAIGHT_JOIN]\n    [SQL_SMALL_RESULT] [SQL_BIG_RESULT] [SQL_BUFFER_RESULT]\n    [SQL_NO_CACHE] [SQL_CALC_FOUND_ROWS]\n    select_expr [, select_expr] ...\n    [into_option]\n    [FROM table_references\n      [PARTITION partition_list]]\n    [WHERE where_condition]\n    [GROUP BY {col_name \| expr \| position}, ... [WITH ROLLUP]]\n    [HAVING where_condition]\n    [WINDOW window_name AS (window_spec)\n        [, window_name AS (window_spec)] ...]\n    [ORDER BY {col_name \| expr \| position}\n      [ASC \| DESC], ... [WITH ROLLUP]]\n    [LIMIT {[offset,] row_count \| row_count OFFSET offset}]\n    [into_option]\n    [FOR {UPDATE \| SHARE}\n        [OF tbl_name [, tbl_name] ...]\n        [NOWAIT \| SKIP LOCKED]\n      \| LOCK IN SHARE MODE]\n    [into_option]\n\ninto_option: {\n    INTO OUTFILE 'file_name'\n        [CHARACTER SET charset_name]\n        export_options\n  \| INTO DUMPFILE 'file_name'\n  \| INTO var_name [, var_name] ...\n}\n\nSELECT is used to retrieve rows selected from one or more tables, and\ncan include UNION operations and subqueries. INTERSECT and EXCEPT\noperations are also supported. The UNION, INTERSECT, and EXCEPT\noperators are described in more detail later in this section. See also\nhttps://dev.mysql.com/doc/refman/8.4/en/subqueries.html.\n\nA SELECT statement can start with a WITH clause to define common table\nexpressions accessible within the SELECT. See\nhttps://dev.mysql.com/doc/refman/8.4/en/with.html.\n\nThe most commonly used clauses of SELECT statements are these:\n\no Each select_expr indicates a column that you want to retrieve. There\n  must be at least one select_expr.\n\no table_references indicates the table or tables from which to retrieve\n  rows. Its syntax is described in [HELP JOIN].\n\no SELECT supports explicit partition selection using the PARTITION\n  clause with a list of partitions or subpartitions (or both) following\n  the name of the table in a table_reference (see [HELP JOIN]). In this\n  case, rows are selected only from the partitions listed, and any\n  other partitions of the table are ignored. For more information and\n  examples, see\n  https://dev.mysql.com/doc/refman/8.4/en/partitioning-selection.html.\n\no The WHERE clause, if given, indicates the condition or conditions\n  that rows must satisfy to be selected. where_condition is an\n  expression that evaluates to true for each row to be selected. The\n  statement selects all rows if there is no WHERE clause.\n\n  In the WHERE expression, you can use any of the functions and\n  operators that MySQL supports, except for aggregate (group)\n  functions. See\n  https://dev.mysql.com/doc/refman/8.4/en/expressions.html, and\n  https://dev.mysql.com/doc/refman/8.4/en/functions.html.\n\nSELECT can also be used to retrieve rows computed without reference to\nany table.\n\nURL: https://dev.mysql.com/doc/refman/8.4/en/select.html\n\n | 
+  rows 1
+>>> b5198d4e s17 
+  left
+>>> 5cd0c1dc s18 USE `tools`
+  ok 0
+>>> 5dd0c36f s18 USE `tools`
+  ok 0
+>>> 9ba07893 s18 /*!40101 set @@character_set_database=binary */
+  ok 0
+  warning 1681 Updating 'character_set_database' is deprecated. It will be made read-only in a future release.
+>>> 75367bdf s18 
+  left
