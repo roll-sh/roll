@@ -843,7 +843,7 @@ async fn a_check_on_the_preview_waits_for_it_and_gets_its_url_and_key() {
     let ran = run_for(&a, &runner, &c, true).await.unwrap();
     let summary = ran.check.summary.clone().unwrap_or_default();
     assert_eq!(ran.check.status, CheckStatus::Failure);
-    assert!(summary.contains("its preview failed at this head: web: the build exited 1") && iso.attaches.load(SeqCst) == 1, "{summary}");
+    assert!(summary.contains("its preview failed at this head") && !summary.contains("the build exited 1") && iso.attaches.load(SeqCst) == 1, "{summary}");
 }
 
 /// Code from outside the repo never gets the preview's key: a fork's head (approved to run) runs

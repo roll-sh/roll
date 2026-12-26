@@ -1000,6 +1000,17 @@ impl Code {
         self.change_view(c)
     }
 
+    /// `c` (`r`'s) as `caller` sees it: why its preview failed holds what the app printed and may name
+    /// what roll.toml does, so only who can write to the repo reads it.
+    pub(crate) fn seen_by(&self, caller: &Caller, r: &RepoRow, mut c: Change) -> Change {
+        if let Some(p) = c.preview.as_mut().filter(|p| p.error.is_some())
+            && self.check_write(caller, r).is_err()
+        {
+            p.error = Some(p.error_for_readers());
+        }
+        c
+    }
+
     /// A change and its repo, if the caller can read the repo.
     pub fn readable_change(&self, caller: &Caller, id: &str) -> Result<(RepoRow, Change)> {
         let c = self.change_or_404(id)?;
@@ -1007,6 +1018,7 @@ impl Code {
         if !Self::can_read(caller, &r) {
             return Err(Error::NotFound(format!("change {id}")));
         }
+        let c = self.seen_by(caller, &r, c);
         Ok((r, c))
     }
 

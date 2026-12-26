@@ -69,8 +69,8 @@ struct OnPreview {
 /// (roll previews reports it there: `code_control::model::PreviewEnvironment`).
 enum Stands {
     Up { id: String, env: Vec<(String, String)> },
-    /// It failed at this head: why.
-    Failed(String),
+    /// It failed at this head.
+    Failed,
     /// None is coming at this head: why.
     Never(String),
     /// Not yet: what it waits for.
@@ -78,7 +78,7 @@ enum Stands {
 }
 
 fn stands(c: &Change) -> Stands {
-    let Some((p, e)) = c.preview.as_ref().and_then(|p| p.environment.as_ref().map(|e| (p, e))) else {
+    let Some(e) = c.preview.as_ref().and_then(|p| p.environment.as_ref()) else {
         // Its project's own filters left it out at this head: no preview is coming.
         let left = c.preview_hold.as_ref().and_then(|h| h.left_out.values().find(|l| Preview::is_head(&l.head, &c.head)));
         return match left {
@@ -102,7 +102,7 @@ fn stands(c: &Change) -> Stands {
             }
             Stands::Up { id: e.id.clone(), env }
         }
-        "failed" => Stands::Failed(p.error.as_deref().map(one_line).filter(|w| !w.is_empty()).unwrap_or_else(|| "roll previews says no more".into())),
+        "failed" => Stands::Failed,
         "awaiting_approval" => Stands::Waiting("its preview waits for a writer to approve this head".into()),
         state => Stands::Waiting(format!("its preview is {state}")),
     }
@@ -344,7 +344,8 @@ impl CheckRunner {
             };
             let waits = match stands(&c) {
                 Stands::Up { id, env } => return Ok(OnPreview { id, env, waited: begun.elapsed() }),
-                Stands::Failed(why) => return Err(failed(format!("not run: its preview failed at this head: {why}"))),
+                // Not why: a public repo's checks are everybody's to read, the preview's reason isn't.
+                Stands::Failed => return Err(failed("not run: its preview failed at this head. People who can write to the repository see why on the change".into())),
                 Stands::Never(why) => return Err(failed(format!("not run: it runs on the change's preview (preview = true), and {why}"))),
                 Stands::Waiting(what) => what,
             };

@@ -450,12 +450,16 @@ pub struct PreviewRedis {
     pub parent_id: Option<String>,
 }
 
+/// What stands in place of the reason of a failure for who can read the repo but not write to it.
+pub const WHY_IS_FOR_WRITERS: &str = "People who can write to the repository see why.";
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Preview {
     pub state: PreviewState,
     pub url: Option<String>,
     pub postgres: Option<PreviewPostgres>,
     pub redis: Option<PreviewRedis>,
+    /// Why it failed, with what the app printed last: only for who can write to the repo.
     pub error: Option<String>,
     pub created_at: i64,
     /// A preview environment of the change's workspace project (roll previews,
@@ -490,6 +494,12 @@ impl Preview {
             None => self.state == PreviewState::Failed,
         };
         failed.then(|| self.environment.as_ref().and_then(|e| e.head.as_deref()).unwrap_or(""))
+    }
+
+    /// What its `error` says to who can read the repo but not write to it ([`crate::Code::seen_by`]).
+    pub(crate) fn error_for_readers(&self) -> String {
+        let what = if self.failed_at().is_some() { "This preview failed." } else { "Not all of this preview worked." };
+        format!("{what} {WHY_IS_FOR_WRITERS}")
     }
 
     /// The head whose visual change waits for someone to accept it.

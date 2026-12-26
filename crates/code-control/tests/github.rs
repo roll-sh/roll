@@ -988,6 +988,18 @@ async fn connect_import_webhooks_and_mirror() {
     assert_eq!(preview_calls("/issues/5/comments").len(), 1, "one comment, edited in place");
     assert_eq!(preview_calls("/deployments").iter().filter(|(_, p, _)| p.ends_with("/deployments")).count(), 1, "one deployment per head");
 
+    // A failed one says that it failed and where to read why. Neither the reason nor what was printed
+    // leaves roll.
+    let mut failed = env("failed");
+    failed.error = Some("the seed failed with exit code 3\nwhat the seed printed".into());
+    a.code.report_environment(c5_id, Some(&failed)).unwrap();
+    until("the comment and the status say it failed", || async {
+        preview_calls("/issues/comments/").iter().any(|(_, _, b)| b["body"].as_str().is_some_and(|t| t.contains("It couldn't start. [See why in roll](") && t.contains("/acme/app/changes/")))
+            && preview_calls("/statuses/").iter().any(|(_, _, b)| b["context"] == "roll/preview" && b["state"] == "failure")
+    })
+    .await;
+    assert!(!g.mock.calls.lock().iter().any(|(_, _, b)| b.to_string().contains("exit code 3") || b.to_string().contains("what the seed printed")));
+
     // `roll/regressions` follows the comparison with main's preview alone: pending until compared at
     // the head, then failing on a new error, though nothing else about the preview changed.
     let regressions = || preview_calls("/statuses/").iter().filter(|(_, _, b)| b["context"] == "roll/regressions").map(|(_, _, b)| b["state"].as_str().unwrap_or("").to_string()).collect::<Vec<_>>();

@@ -187,7 +187,7 @@ pub(super) async fn preview(code: &Code, hub: &Hub, c: &Change) -> Result<()> {
     let rules = c.preview.as_ref().and_then(|p| p.environment.as_ref()).map(|e| e.github).unwrap_or_default();
     // A preview that went with its teardown failing says so (`Code::report_environment_gone`).
     let teardown = if c.preview.is_none() { mark(code, &format!("pv-teardown:{}", c.id))?.filter(|t| !t.is_empty()) } else { None };
-    let body = preview_comment(c, teardown.as_deref());
+    let body = preview_comment(c, &change_url(code, &r, c), teardown.as_deref());
     // The comment: edited in place once it exists (a removed preview edits it too), and only
     // when its text changed (a preview waking and sleeping doesn't touch it).
     let comment_key = format!("pv-comment:{}", c.id);
@@ -400,6 +400,9 @@ pub(crate) fn fnv(b: &[u8]) -> u64 {
     b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, x| (h ^ *x as u64).wrapping_mul(0x0100_0000_01b3))
 }
 
+/// Whoever reads a commit's statuses on its host isn't roll's to know: they never say why.
+const PREVIEW_FAILED: &str = "The preview failed: see why in roll";
+
 /// The commit status, the deployment status and their description for a preview.
 pub fn preview_states(p: Option<&Preview>) -> (Option<&'static str>, Option<&'static str>, String) {
     let Some(p) = p else { return (None, Some("inactive"), "Preview deleted".into()) };
@@ -413,7 +416,7 @@ pub fn preview_states(p: Option<&Preview>) -> (Option<&'static str>, Option<&'st
         // Asleep or awake it's ready (the first request wakes it): one status for both, so
         // waking and sleeping send nothing.
         "ready" | "sleeping" => (Some("success"), Some("success"), "Preview ready: it sleeps when idle and wakes on the first request".into()),
-        "failed" => (Some("failure"), Some("failure"), p.error.as_deref().and_then(|e| e.lines().next()).unwrap_or("Preview failed").chars().take(130).collect()),
+        "failed" => (Some("failure"), Some("failure"), PREVIEW_FAILED.into()),
         "awaiting_approval" => (Some("pending"), None, "Waiting for a writer to approve running this fork (approve-run)".into()),
         "queued" => (Some("pending"), None, "Waiting for a preview slot".into()),
         "deleting" => (None, Some("inactive"), "Preview deleted".into()),
@@ -1171,8 +1174,24 @@ fn output_fence(text: &str) -> String {
     format!("```\n{}\n```", lines.join("\n"))
 }
 
-fn preview_comment(c: &Change, teardown: Option<&str>) -> String {
-    preview_comment_for(c.preview.as_ref(), &format!("<!-- roll-preview:{} -->", c.id), teardown)
+fn preview_comment(c: &Change, url: &str, teardown: Option<&str>) -> String {
+    preview_comment_for(c.preview.as_ref(), Some(url), &format!("<!-- roll-preview:{} -->", c.id), teardown)
+}
+
+/// The change's page in roll.
+fn change_url(code: &Code, r: &RepoRow, c: &Change) -> String {
+    format!("{}/changes/{}", code.web_url(r), c.number)
+}
+
+/// That a preview failed, for its comment. Never why, nor what the app printed: who reads the host's
+/// pull request isn't roll's to know, a private repo's neither. roll's page at `url` says it to who may.
+fn failed_line(p: &Preview, url: Option<&str>) -> Option<String> {
+    p.error.as_ref()?;
+    let what = if p.failed_at().is_some() { "It couldn't start." } else { "Not all of it worked." };
+    Some(match url {
+        Some(url) => format!("{what} [See why in roll]({url}).\n"),
+        None => format!("{what}\n"),
+    })
 }
 
 /// A change's preview as commit statuses on a host without check runs (every host but GitHub):
@@ -1219,7 +1238,8 @@ fn page_link(url: &str, page: &str) -> Option<String> {
 /// The preview's comment for a host: the pull request's, ended by `marker`.
 pub(crate) fn preview_comment_on_host(code: &Code, c: &Change, marker: &str) -> Result<String> {
     let teardown = if c.preview.is_none() { mark(code, &format!("pv-teardown:{}", c.id))?.filter(|t| !t.is_empty()) } else { None };
-    Ok(preview_comment_for(c.preview.as_ref(), marker, teardown.as_deref()))
+    let url = change_url(code, &code.repo_by_id(&c.repo_id)?, c);
+    Ok(preview_comment_for(c.preview.as_ref(), Some(&url), marker, teardown.as_deref()))
 }
 
 /// The preview's pull request comment, for a change's preview or another one's (a Git URL
@@ -1227,7 +1247,7 @@ pub(crate) fn preview_comment_on_host(code: &Code, c: &Change, marker: &str) -> 
 /// what needs a person (`verdict.rs`: the sheet's strip, in one line), says in full what stopped
 /// it or waits on someone, and only then the details: services, data, the picture, the folded
 /// checks, the cost. Each part is said once.
-pub fn preview_comment_for(p: Option<&Preview>, marker: &str, teardown: Option<&str>) -> String {
+pub fn preview_comment_for(p: Option<&Preview>, why_at: Option<&str>, marker: &str, teardown: Option<&str>) -> String {
     let Some(p) = p else {
         return match teardown {
             // The job's output is the change's code's: one fence nothing in it can close.
@@ -1247,9 +1267,8 @@ pub fn preview_comment_for(p: Option<&Preview>, marker: &str, teardown: Option<&
             if let Some(line) = super::verdict::line(e) {
                 out.push_str(&line);
             }
-            // What stopped it (a failed seed's or release's output) is what there is to read.
-            if let Some(err) = &p.error {
-                out.push_str(&format!("{}\n\n", output_fence(err)));
+            if let Some(line) = failed_line(p, why_at) {
+                out.push_str(&format!("{line}\n"));
             }
             // Each part with whether it waits on someone: said once, above the details or among them.
             let checks = browser_checks_line(&e.browser_checks).map(|l| (l, e.browser_checks.iter().any(|c| c.state == "failed")));
@@ -1343,8 +1362,8 @@ pub fn preview_comment_for(p: Option<&Preview>, marker: &str, teardown: Option<&
             out.push('\n');
         }
     }
-    if let Some(err) = p.error.as_ref().filter(|_| p.environment.is_none()) {
-        out.push_str(&format!("\n{}\n", output_fence(err)));
+    if let Some(line) = failed_line(p, why_at).filter(|_| p.environment.is_none()) {
+        out.push_str(&format!("\n{line}"));
     }
     out.push_str(&format!("\n{marker}"));
     out

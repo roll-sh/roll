@@ -1319,6 +1319,7 @@ export interface Preview {
   /** Branched roll Postgres (project + branch) and roll Redis database, when configured. */
   postgres: { project_id: string; branch_id: string } | null;
   redis: { db_id: string; parent_id?: string } | null;
+  /** Why it failed, with what the app printed last. Somebody who can't write to the repo gets a sentence saying so instead. */
   error: string | null;
   created_at: number;
   /** A preview environment of the change's workspace project (roll previews, docs/previews.md). */
