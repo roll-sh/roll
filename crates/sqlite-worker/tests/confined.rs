@@ -213,8 +213,10 @@ async fn a_node_where_workers_cannot_run_says_why() {
     ] {
         let pool = pool(|c| c.program = Program { path: "/bin/sh".into(), args: args.into_iter().map(std::ffi::OsString::from).collect() });
         let e = open(&pool).await.connect().await.map(|_| ()).unwrap_err();
-        println!("{what}: {e}");
-        assert!(matches!(e, Error::Start(_)) && e.to_string().contains(says), "{what}: {e}");
+        // (For whoever runs the node, not for its clients.)
+        let Error::Start(why) = &e else { panic!("{what}: {e}") };
+        println!("{what}: {e}: {why}");
+        assert!(why.to_string().contains(says) && !e.to_string().contains(says), "{what}: {why}");
     }
 }
 
@@ -293,7 +295,9 @@ async fn a_client_that_leaves_during_its_commit() {
     run(&mut c, "CREATE TABLE t(b)").await.unwrap();
     let mut leaves = db.connect().await.unwrap();
     bucket.hold(Some("/o/"));
-    assert!(tokio::time::timeout(Duration::from_millis(500), run(&mut leaves, "INSERT INTO t VALUES (randomblob(400000))")).await.is_err());
+    assert!(tokio::time::timeout(Duration::from_secs(2), run(&mut leaves, "INSERT INTO t VALUES (randomblob(400000))")).await.is_err());
+    // (Nobody may say that nothing was done.)
+    assert!(leaves.committed().is_some());
     drop(leaves);
     bucket.hold(None);
     run(&mut c, "INSERT INTO t VALUES (0)").await.unwrap();
