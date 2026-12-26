@@ -21,7 +21,7 @@
   = TABLE_SCHEMA | TABLE_NAME | TABLE_COMMENT
   rows 0
 >>> 4d79afaf s1 SELECT * FROM `INFORMATION_SCHEMA`.`COLUMNS` WHERE `TABLE_SCHEMA` = 'typeorm' AND `TABLE_NAME` = 'ty
-# TABLE_CATALOG var_string(256) charset 255 not_null unique_key binary no_default_value
+# TABLE_CATALOG var_string(256) charset 255 not_null binary no_default_value
 # TABLE_SCHEMA var_string(256) charset 255 not_null binary no_default_value
 # TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
 # COLUMN_NAME var_string(256,31) charset 255
@@ -42,7 +42,7 @@
 # PRIVILEGES var_string(616,31) charset 255
 # COLUMN_COMMENT var_string(8192,31) charset 255 not_null binary
 # GENERATION_EXPRESSION blob(4294967295,31) charset 255 not_null binary
-# SRS_ID long(10) charset 63 multiple_key unsigned
+# SRS_ID long(10) charset 63 unsigned
   = TABLE_CATALOG | TABLE_SCHEMA | TABLE_NAME | COLUMN_NAME | ORDINAL_POSITION | COLUMN_DEFAULT | IS_NULLABLE | DATA_TYPE | CHARACTER_MAXIMUM_LENGTH | CHARACTER_OCTET_LENGTH | NUMERIC_PRECISION | NUMERIC_SCALE | DATETIME_PRECISION | CHARACTER_SET_NAME | COLLATION_NAME | COLUMN_TYPE | COLUMN_KEY | EXTRA | PRIVILEGES | COLUMN_COMMENT | GENERATION_EXPRESSION | SRS_ID
   rows 0
 >>> 48c9c2b4 s1 CREATE TABLE `user` (`id` int NOT NULL AUTO_INCREMENT, `email` varchar(190) NOT NULL, `name` varchar
@@ -156,8 +156,8 @@
   rows 5
 >>> 97e4eb3c s2 SELECT `SCHEMA_NAME`, `DEFAULT_CHARACTER_SET_NAME` as `CHARSET`, `DEFAULT_COLLATION_NAME` AS `COLLAT
 # SCHEMA_NAME var_string(256) charset 255 not_null binary no_default_value
-# CHARSET var_string(256) charset 255 not_null unique_key no_default_value
-# COLLATION var_string(256) charset 255 not_null unique_key no_default_value
+# CHARSET var_string(256) charset 255 not_null no_default_value
+# COLLATION var_string(256) charset 255 not_null no_default_value
   = SCHEMA_NAME | CHARSET | COLLATION
   information_schema | utf8mb3 | utf8mb3_general_ci
   mysql | utf8mb4 | utf8mb4_0900_ai_ci
@@ -208,7 +208,7 @@
   typeorm | user_groups_group | FK_8abdfe8f9d78a4f5e821dbf6203 | groupId | typeorm | group | id | CASCADE | CASCADE
   rows 3
 >>> 87aacab6 s2 SELECT * FROM `INFORMATION_SCHEMA`.`COLUMNS` WHERE `TABLE_SCHEMA` = 'typeorm' AND `TABLE_NAME` = 'ty
-# TABLE_CATALOG var_string(256) charset 255 not_null unique_key binary no_default_value
+# TABLE_CATALOG var_string(256) charset 255 not_null binary no_default_value
 # TABLE_SCHEMA var_string(256) charset 255 not_null binary no_default_value
 # TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
 # COLUMN_NAME var_string(256,31) charset 255
@@ -229,7 +229,7 @@
 # PRIVILEGES var_string(616,31) charset 255
 # COLUMN_COMMENT var_string(8192,31) charset 255 not_null binary
 # GENERATION_EXPRESSION blob(4294967295,31) charset 255 not_null binary
-# SRS_ID long(10) charset 63 multiple_key unsigned
+# SRS_ID long(10) charset 63 unsigned
   = TABLE_CATALOG | TABLE_SCHEMA | TABLE_NAME | COLUMN_NAME | ORDINAL_POSITION | COLUMN_DEFAULT | IS_NULLABLE | DATA_TYPE | CHARACTER_MAXIMUM_LENGTH | CHARACTER_OCTET_LENGTH | NUMERIC_PRECISION | NUMERIC_SCALE | DATETIME_PRECISION | CHARACTER_SET_NAME | COLLATION_NAME | COLUMN_TYPE | COLUMN_KEY | EXTRA | PRIVILEGES | COLUMN_COMMENT | GENERATION_EXPRESSION | SRS_ID
   rows 0
 >>> 80f318b6 s2 COMMIT
@@ -252,10 +252,10 @@
   typeorm | user | 
   rows 1
 >>> 9745c03e s2 SELECT * FROM (SELECT * FROM `INFORMATION_SCHEMA`.`KEY_COLUMN_USAGE` `kcu` WHERE `kcu`.`TABLE_SCHEMA
-# CONSTRAINT_CATALOG var_string(256) charset 255 not_null unique_key binary no_default_value
+# CONSTRAINT_CATALOG var_string(256) charset 255 not_null binary no_default_value
 # CONSTRAINT_SCHEMA var_string(256) charset 255 not_null binary no_default_value
 # CONSTRAINT_NAME var_string(256) charset 255
-# TABLE_CATALOG var_string(256) charset 255 not_null unique_key binary no_default_value
+# TABLE_CATALOG var_string(256) charset 255 not_null binary no_default_value
 # TABLE_SCHEMA var_string(256) charset 255 not_null binary no_default_value
 # TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
 # COLUMN_NAME var_string(256,31) charset 255
@@ -269,8 +269,8 @@
   rows 1
 >>> 98e4eccf s2 SELECT `SCHEMA_NAME`, `DEFAULT_CHARACTER_SET_NAME` as `CHARSET`, `DEFAULT_COLLATION_NAME` AS `COLLAT
 # SCHEMA_NAME var_string(256) charset 255 not_null binary no_default_value
-# CHARSET var_string(256) charset 255 not_null unique_key no_default_value
-# COLLATION var_string(256) charset 255 not_null unique_key no_default_value
+# CHARSET var_string(256) charset 255 not_null no_default_value
+# COLLATION var_string(256) charset 255 not_null no_default_value
   = SCHEMA_NAME | CHARSET | COLLATION
   information_schema | utf8mb3 | utf8mb3_general_ci
   mysql | utf8mb4 | utf8mb4_0900_ai_ci
@@ -280,13 +280,13 @@
   typeorm | utf8mb4 | utf8mb4_0900_ai_ci
   rows 6
 >>> f3d50095 s2 SELECT `s`.* FROM (SELECT * FROM `INFORMATION_SCHEMA`.`STATISTICS` WHERE `TABLE_SCHEMA` = 'typeorm' 
-# TABLE_CATALOG var_string(256) charset 255 not_null unique_key binary no_default_value
+# TABLE_CATALOG var_string(256) charset 255 not_null binary no_default_value
 # TABLE_SCHEMA var_string(256) charset 255 not_null binary no_default_value
 # TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
 # NON_UNIQUE longlong(2) charset 63 not_null binary
 # INDEX_SCHEMA var_string(256) charset 255 not_null binary no_default_value
 # INDEX_NAME var_string(256,31) charset 255
-# SEQ_IN_INDEX long(10) charset 63 not_null pri_key unsigned no_default_value
+# SEQ_IN_INDEX long(10) charset 63 not_null unsigned no_default_value
 # COLUMN_NAME var_string(256,31) charset 255
 # COLLATION var_string(4,31) charset 255
 # CARDINALITY longlong(21) charset 63 binary
