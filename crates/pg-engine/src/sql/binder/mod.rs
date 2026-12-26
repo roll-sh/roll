@@ -203,6 +203,14 @@ impl Analyzed {
         self.replannable && !matches!(self.step, Step::Planned)
     }
 
+    /// This analysis over `cat`, whose differences from its own catalog are none of what it reads
+    /// (`session::plandeps::Reads`).
+    pub fn over(&self, cat: &Arc<Catalog>) -> Analyzed {
+        let a = Analyzed { cat: cat.clone(), ..self.clone() };
+        a.perms.bound_over(cat.version);
+        a
+    }
+
     /// Plan the statement (again).
     pub fn plan(&self, ctx: &ExecCtx) -> Result<BoundQuery> {
         // (Debug builds: the choice of a lone scan, the catalog and the sizes planning read,

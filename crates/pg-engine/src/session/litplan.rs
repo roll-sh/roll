@@ -236,7 +236,7 @@ struct Bound {
 }
 
 /// What a binding depends on besides relation sizes.
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(super) struct Env {
     version: u64,
     settings: u64,
@@ -278,6 +278,47 @@ impl Session {
         self.txn.as_ref().is_none_or(|t| t.try_borrow().is_ok_and(|t| t.reads_every_index()))
     }
 
+    /// Whether what was kept under `was` for binding `bq`, analyzed as `u`, stands under `now`: the same
+    /// environment, or one whose catalog changed in nothing the binding reads since (`plandeps::Reads`;
+    /// both are of the new catalog then).
+    fn env_stands(&mut self, was: &mut Env, now: &Env, bq: &BoundQuery, u: &mut Option<Arc<Analyzed>>) -> bool {
+        if *was == *now {
+            return true;
+        }
+        let Some(reads) = bq.reads.get().and_then(|r| r.downcast_ref::<super::plandeps::Reads>()) else { return false };
+        if (was.settings, &was.path, was.who) != (now.settings, &now.path, now.who) || bq.procs.deferred || bq.procs.ends {
+            return false;
+        }
+        let Some(txn) = self.txn.as_ref() else { return false };
+        let cat = txn.borrow().next_catalog();
+        if cat.version != now.version || !reads.hold(&cat, &now.path) {
+            return false;
+        }
+        was.version = now.version;
+        bq.perms.bound_over(now.version);
+        *u = u.as_ref().map(|u| Arc::new(u.over(&cat)));
+        self.passed_over += 1;
+        true
+    }
+
+    /// `env_stands` of the binding kept for `sql` with `oids`.
+    fn param_stands(&mut self, sql: &str, oids: &[u32], env: &Env) -> bool {
+        let Some(e) = self.param_entry(sql, oids) else { return false };
+        if e.env == *env {
+            return true;
+        }
+        let (mut was, bq, mut u) = (e.env.clone(), e.parsed.bq.clone(), e.unplanned.clone());
+        if !self.env_stands(&mut was, env, &bq, &mut u) {
+            return false;
+        }
+        let Some(e) = self.param_entry(sql, oids) else { return false };
+        (e.env, e.unplanned) = (was, u);
+        if let Some(k) = &e.kept {
+            k.bq.perms.bound_over(env.version);
+        }
+        true
+    }
+
     /// How many queries ran with a plan kept for their template.
     pub fn kept_plan_uses(&self) -> u64 {
         self.lit_plans.uses
@@ -291,10 +332,16 @@ impl Session {
         let env = self.lit_env()?;
         let kp = self.lit_plans.map.get(&l.scan.shape)?;
         let at = kp.plans.iter().position(|k| k.fixed.iter().all(|(i, t)| l.lit_text(*i) == &**t))?;
-        let k = &kp.plans[at];
-        if k.env != env {
-            return None;
+        if kp.plans[at].env != env {
+            let k = &kp.plans[at];
+            let (mut was, bq, mut u) = (k.env.clone(), k.bq.clone(), k.unplanned.clone());
+            if !self.env_stands(&mut was, &env, &bq, &mut u) {
+                return None;
+            }
+            let k = &mut self.lit_plans.map.get_mut(&l.scan.shape)?.plans[at];
+            (k.env, k.unplanned) = (was, u);
         }
+        let k = &self.lit_plans.map.get(&l.scan.shape)?.plans[at];
         let mut vals = Vec::with_capacity(k.params.len());
         for (i, neg, ty) in &k.params {
             let (v, t) = l.value(*i, *neg)?;
@@ -363,6 +410,7 @@ impl Session {
         match bound {
             Some(b) => {
                 let k = &mut kp.plans[at];
+                carry_reads(&k.bq, &b.bq);
                 k.bq = Arc::new(b.bq);
                 k.unplanned = b.unplanned;
                 k.reads = Watched::new(reads);
@@ -482,8 +530,8 @@ impl Session {
         let env = self.lit_env()?;
         let types: Vec<DataType> = params.iter().map(|p| p.2.clone()).collect();
         // (The query's own planning read, and counted, the ends of columns already.)
-        let (bound, reads) = uncounted(|| self.lit_bind(&generic, types.clone(), &env.path));
-        let Bound { bq, unplanned } = bound?;
+        let ((bound, reads), named) = crate::catalog::planepoch::naming(|| uncounted(|| self.lit_bind(&generic, types.clone(), &env.path)));
+        let (Bound { bq, unplanned }, named) = (bound?, Some(named));
         if !same_plan(planned, &bq, &types, &vals) {
             return None;
         }
@@ -491,6 +539,9 @@ impl Session {
             .filter(|&k| kept_const[k as usize] || !params.iter().any(|p| p.0 == k))
             .map(|k| (k, Box::from(l.lit_text(k))))
             .collect();
+        if let Some(r) = named.and_then(|n| self.txn.as_ref()?.borrow().with_catalog(|cat| (cat.version == env.version).then(|| super::plandeps::Reads::of(cat, &env.path, &bq, n)).flatten())) {
+            let _ = bq.reads.set(Arc::new(r));
+        }
         Some(Kept { fixed, params, generic, bq: Arc::new(bq), unplanned, env, reads: Watched::new(reads) })
     }
 
@@ -844,9 +895,12 @@ impl Session {
     pub(super) fn param_parsed(&mut self, sql: &str, oids: &[u32]) -> Option<(Parsed, u64, crate::catalog::names::SearchPath, (u32, bool), bool)> {
         self.param_plans.map.get(sql)?;
         let env = self.lit_env()?;
-        let e = self.param_entry(sql, oids)?;
+        let mut e = self.param_entry(sql, oids)?;
         if e.env != env {
-            return None;
+            if !self.param_stands(sql, oids, &env) {
+                return None;
+            }
+            e = self.param_entry(sql, oids)?;
         }
         let custom = e.custom_is_generic == Some(true);
         if e.reads.watched() {
@@ -862,7 +916,9 @@ impl Session {
         // execution plans it, `param_current`).
         let u = self.param_entry(sql, oids)?.unplanned.clone()?;
         let (bq, reads) = uncounted(|| self.lit_replan(&u, &env.path));
-        let parsed = Parsed { bq: Arc::new(bq?), ..parsed };
+        let bq = bq?;
+        carry_reads(&parsed.bq, &bq);
+        let parsed = Parsed { bq: Arc::new(bq), ..parsed };
         let e = self.param_entry(sql, oids)?;
         (e.parsed, e.reads, e.custom_cost, e.kept) = (parsed.clone(), Watched::new(reads), None, None);
         Some((parsed, env.version, env.path, env.who, custom))
@@ -939,8 +995,14 @@ impl Session {
             return None;
         }
         let env = self.lit_env()?;
-        let e = self.param_entry(&p.sql, &oids)?;
-        if e.env != env || e.parsed.param_types != p.param_types {
+        let mut e = self.param_entry(&p.sql, &oids)?;
+        if e.env != env {
+            if !self.param_stands(&p.sql, &oids, &env) {
+                return None;
+            }
+            e = self.param_entry(&p.sql, &oids)?;
+        }
+        if e.parsed.param_types != p.param_types {
             return None;
         }
         let (bq, cost) = self.param_current(&p.sql, &oids, &env, true)?;
@@ -976,7 +1038,9 @@ impl Session {
         }
         let u = self.param_entry(sql, oids)?.unplanned.clone()?;
         let (b, reads) = if count { self.lit_replan(&u, &env.path) } else { uncounted(|| self.lit_replan(&u, &env.path)) };
-        let bq = Arc::new(b?);
+        let b = b?;
+        carry_reads(&bq, &b);
+        let bq = Arc::new(b);
         let e = self.param_entry(sql, oids)?;
         (e.parsed.bq, e.reads, e.custom_cost, e.kept) = (bq.clone(), Watched::new(reads), None, None);
         Some((bq, None))
@@ -1004,7 +1068,14 @@ impl Session {
             return;
         }
         let Some(env) = self.lit_env() else { return };
-        let Some(e) = self.param_entry(&p.sql, &oids) else { return };
+        let Some(mut e) = self.param_entry(&p.sql, &oids) else { return };
+        if e.env != env {
+            if !self.param_stands(&p.sql, &oids, &env) {
+                return;
+            }
+            let Some(now) = self.param_entry(&p.sql, &oids) else { return };
+            e = now;
+        }
         if e.custom_is_generic.is_some() || e.env != env || e.parsed.param_types != p.param_types {
             return;
         }
@@ -1035,8 +1106,14 @@ impl Session {
         };
         self.param_plans.map.get(&*p.sql)?;
         let env = self.lit_env()?;
-        let e = self.param_entry(&p.sql, &oids)?;
-        if e.env != env || e.parsed.param_types != p.param_types || e.values_ok == Some(false) {
+        let mut e = self.param_entry(&p.sql, &oids)?;
+        if e.env != env {
+            if !self.param_stands(&p.sql, &oids, &env) {
+                return None;
+            }
+            e = self.param_entry(&p.sql, &oids)?;
+        }
+        if e.parsed.param_types != p.param_types || e.values_ok == Some(false) {
             return None;
         }
         let (a, checked) = (e.unplanned.clone()?, e.values_ok == Some(true));
@@ -1123,6 +1200,13 @@ pub(super) fn analyzed_bound(a: Analyzed, ctx: &crate::exec::ExecCtx) -> crate::
         Ok((a.plan(ctx)?, Some(Arc::new(a))))
     } else {
         Ok((a.into_bound(ctx)?, None))
+    }
+}
+
+/// `made`, `was` planned again as sizes changed, rests on what that did.
+fn carry_reads(was: &BoundQuery, made: &BoundQuery) {
+    if let Some(r) = was.reads.get() {
+        let _ = made.reads.set(r.clone());
     }
 }
 
