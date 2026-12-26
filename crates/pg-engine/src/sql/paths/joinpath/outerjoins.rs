@@ -387,6 +387,72 @@ fn postpone_lateral_clauses(joins: &mut [RawJoin], items: &dyn Fn(&Expr) -> u32)
     }
 }
 
+/// The conditions over one item that read a PlaceHolderVar of values from outside its item (ph_lateral: `o.id` handed
+/// through a LATERAL item's sub-select over t). The item can't check them by itself, and they aren't of the item the value
+/// comes from: an outer join's own condition is that join's, reading the value itself where no join below has nulled the
+/// PlaceHolderVar's row yet (pullup_replace_vars takes the Var there, not the PlaceHolderVar); one of an inner join inside
+/// an outer join's nullable side is that outer join's too, which leaves out the same rows of it.
+fn place_lateral_placeholders(
+    joins: &mut [RawJoin],
+    phvs: &[(usize, Expr, u32, u32)],
+    phv_at: &[(usize, u32)],
+    lateral: &[u32],
+    items: &dyn Fn(&Expr) -> u32,
+) {
+    if lateral.iter().all(|l| *l == 0) {
+        return;
+    }
+    let reads = |e: &Expr| {
+        let cols = e.columns();
+        (0..phvs.len()).any(|k| lateral[k] & !phv_at[k].1 != 0 && cols.contains(&phvs[k].0)) && items(e).count_ones() == 1
+    };
+    for ji in 0..joins.len() {
+        if joins[ji].kind != JoinKind::Inner || joins[ji].scope == 0 {
+            continue;
+        }
+        let scope = joins[ji].scope;
+        let nullable = |j: &RawJoin| matches!(j.kind, JoinKind::Left | JoinKind::Anti) && scope & !j.r == 0;
+        let Some(o) = (ji + 1..joins.len()).find(|&o| nullable(&joins[o])) else { continue };
+        let (out, keep): (Vec<Expr>, Vec<Expr>) = std::mem::take(&mut joins[ji].conds).into_iter().partition(&reads);
+        joins[ji].conds = keep;
+        joins[ji].swapped.truncate(joins[ji].conds.len());
+        joins[o].swapped.resize(joins[o].conds.len(), false);
+        joins[o].swapped.extend(std::iter::repeat_n(false, out.len()));
+        joins[o].conds.extend(out);
+    }
+    for ji in 0..joins.len() {
+        if !matches!(joins[ji].kind, JoinKind::Left | JoinKind::Anti) {
+            continue;
+        }
+        let side = joins[ji].r;
+        // (Its row nulled by an outer join inside the side: the column, as that join gives it.)
+        let nulled = |at: u32| joins[..ji].iter().any(|j| matches!(j.kind, JoinKind::Left) && at & j.r != 0 && j.scope & !side == 0);
+        let direct: Vec<usize> = (0..phvs.len()).filter(|&k| lateral[k] & joins[ji].l != 0 && phv_at[k].1 & !side == 0 && !nulled(phv_at[k].1)).collect();
+        if direct.is_empty() {
+            continue;
+        }
+        let conds: Vec<Expr> = std::mem::take(&mut joins[ji].conds)
+            .into_iter()
+            .map(|e| {
+                if !reads(&e) {
+                    return e;
+                }
+                e.transform(&mut |x| {
+                    Ok(match x {
+                        Expr::Col(g, t) => match direct.iter().find(|&&k| phvs[k].0 == g) {
+                            Some(&k) => phvs[k].1.clone(),
+                            None => Expr::Col(g, t),
+                        },
+                        x => x,
+                    })
+                })
+                .expect("a value put in")
+            })
+            .collect();
+        joins[ji].conds = conds;
+    }
+}
+
 /// A filter whose clauses can move into a join group: no volatile function, no sublink.
 pub(in crate::sql::paths) fn absorbable(pred: &Expr) -> bool {
     let mut ok = !pred.is_volatile();
@@ -493,6 +559,8 @@ pub(super) fn gather_group(p: &Plan, extra: &[Expr], limit: Limits) -> Option<Gr
     };
     let items = |e: &Expr| e.columns().into_iter().fold(0u32, |m, g| m | item(g));
     postpone_lateral_clauses(&mut joins, &items);
+    let lateral = phv_lateral(&phvs, &leaf_of);
+    place_lateral_placeholders(&mut joins, &phvs, &phv_at, &lateral, &items);
     let mut sjs: Vec<Sj> = Vec::new();
     let mut clauses = Vec::new();
     let mut meta = Vec::new();
@@ -572,9 +640,14 @@ pub(super) fn gather_group(p: &Plan, extra: &[Expr], limit: Limits) -> Option<Gr
             lhs_strict: strict & j.l != 0,
         };
         let me = sjs.len();
+        // (`place_lateral_placeholders`: one still reading the column.)
+        let own = |e: &Expr| {
+            let cols = e.columns();
+            items(e).count_ones() == 1 && (0..phvs.len()).any(|k| lateral[k] & !phv_at[k].1 != 0 && cols.contains(&phvs[k].0))
+        };
         for (k, e) in j.conds.iter().enumerate() {
             let it = items(e);
-            if it & j.l != 0 || it == 0 || e.is_volatile() {
+            if it & j.l != 0 || it == 0 || e.is_volatile() || own(e) {
                 // The join's own condition: checked exactly where it joins (a volatile
                 // one too: the binder kept it out of the nullable side).
                 clauses.push((e.clone(), true));

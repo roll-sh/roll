@@ -9986,9 +9986,12 @@ impl Planner<'_, '_> {
                 let e = &e;
                 let (sj, req, nullable) = clause_meta.get(i).copied().unwrap_or((None, 0, 0));
                 let cols = e.columns();
-                let own = raw_leaves.iter().position(|(lp, off)| {
-                    let w = crate::sql::binder::plan_width(lp);
-                    !cols.is_empty() && cols.iter().all(|&c| c >= *off && c < off + w)
+                // (The item its columns and PlaceHolderVars are evaluated at, when it reads nothing but that
+                // item's columns: not the item a PlaceHolderVar's value comes from (`l.i IS NULL` of
+                // `(SELECT o.id i FROM t) l` is no restriction of o), and the item too when the values are all
+                // of the queries around, or constants.)
+                let own = Some(mask_of(&raw_clauses[i].0).trailing_zeros() as usize).filter(|&l| {
+                    raw_leaves.get(l).is_some_and(|(lp, off)| cols.iter().all(|&c| c >= *off && c < off + crate::sql::binder::plan_width(lp)))
                 });
                 let movable = !*on
                     && sj.is_none()
