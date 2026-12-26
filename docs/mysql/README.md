@@ -47,6 +47,15 @@ What `mysql-control` decides:
 - **In a cluster** any node greets a client and checks its password; the connection then goes on at the
   database's owner, the holder of the lease `mysql:db:<id>`. When a database moves, its connections
   follow at their next command, and the client sees one connection.
+  - A move waits up to 10 seconds for what runs and for open transactions, then ends them; new commands
+    of that database wait as long. So one client that is idle inside a transaction can hold up the others
+    for 10 seconds.
+  - A command goes to one node or none: the old one lets go of it only once the new one has said it takes it,
+    and the new one begins only when told so. If that breaks off in between, the client's connection ends.
+  - When a node dies, its clients' connections end, and the database is served elsewhere once the lease has
+    run out. A commit nobody answered may be stored or not, as with any lost connection.
+  - Storage decides which commits count; the lease decides who may answer. A node whose lease has run out
+    says nothing more, not even what it has just read.
 - Behind the edge MySQL's port is 3306 (`ROLL_EDGE_MYSQL`), and only TLS is let in. rolld's own port
   (`ROLL_MYSQL`, 53306) has none. `ROLL_MYSQL_CACHE_MB` is how much of a node's disk it may use.
 
@@ -241,5 +250,6 @@ reopen it: real statements whose planning alone takes over about 5 ms.
 ## Tests
 
 `pnpm test:mysql`. The control plane's are in `mysql-control/tests/`: `api.rs` (`/v1/mysql`),
-`sql.rs` (clients and the console on the real engine), `cluster.rs` (two nodes) and `idle.rs` (what an
+`sql.rs` (clients and the console on the real engine), `cluster.rs` (two nodes), `nodes.rs` (three nodes that
+freeze, leave and die under many clients, whose every answer is checked afterwards) and `idle.rs` (what an
 unused database costs).
