@@ -1,12 +1,13 @@
 """Concurrent index builds beside writers (area `rebuilds` of run.py; the engine alone: what a sequential scan finds under the same
 snapshot is the test). Sessions insert, update and delete, alone and in transactions with savepoints, while one builds and rebuilds
 the table's indexes with CREATE INDEX CONCURRENTLY and REINDEX CONCURRENTLY, plain, unique, partial and over an expression, and drops
-them. After each build every index has to hold each row once, under the value it has. An entry left behind stays: nothing later
+them. After each build every index has to hold each row once, under the value it has, no two rows may have one value under a valid
+unique index, and an ivfflat index of one list (where the server has pgvector) gives every row. An entry left behind stays: nothing later
 looks for it."""
 import collections, json, random, threading, time
 from conn import Conn
 
-INDEXES = {"bk": "b (k)", "bt": "b (t)", "bu": "UNIQUE b (u)", "bp": "b (k) WHERE n < 3", "be": "b ((k + n))", "bi": "b (t) INCLUDE (k)"}
+INDEXES = {"bk": "b (k)", "bt": "b (t)", "bu": "UNIQUE b (u)", "bp": "b (k) WHERE n < 3", "be": "b ((k + n))", "bi": "b (t) INCLUDE (k)", "bv": "b USING ivfflat (v vector_l2_ops) WITH (lists = 1)"}
 KEYS = {"bk": ("k", ""), "bt": ("t", ""), "bu": ("u", ""), "bp": ("k", " AND n < 3"), "be": ("k + n", ""), "bi": ("t", "")}
 
 
@@ -26,9 +27,11 @@ def main(port, seed, secs, path):
     c.q(f"CREATE DATABASE {db}", 60)
     c.close()
     c = Conn(port, db)
-    rows = R.choice([60, 300, 3000])
-    for q in ("CREATE TABLE b (id serial PRIMARY KEY, k int, n int DEFAULT 0, t text, u int)", f"INSERT INTO b (k, t, u) SELECT i % 200, 'w' || i % 300, i FROM generate_series(1, {rows}) i",
-              *(make(n).replace(" CONCURRENTLY", "") for n in INDEXES), "ANALYZE b"):
+    rows, vector = R.choice([60, 300, 3000]), not failed(c.q("CREATE EXTENSION vector", 60))
+    names = [n for n in INDEXES if vector or n != "bv"]
+    v = lambda x: f", '[{x},{x % 7}]'" if vector else ""
+    for q in (f"CREATE TABLE b (id serial PRIMARY KEY, k int, n int DEFAULT 0, t text, u int, v {'vector(2)' if vector else 'text'})", f"INSERT INTO b (k, t, u, v) SELECT i % 200, 'w' || i % 300, i, {'ARRAY[i % 200, i % 7]::vector' if vector else 'NULL'} FROM generate_series(1, {rows}) i",
+              *(make(n).replace(" CONCURRENTLY", "") for n in names), "ANALYZE b"):
         r = c.q(q, 60)
         assert not failed(r), (q, r)
 
@@ -41,7 +44,7 @@ def main(port, seed, secs, path):
 
         def write():
             i, f, x = r.randrange(1, rows + rows // 10), r.randrange(300), r.random()
-            a = c.q(f"INSERT INTO b (k, t, u) VALUES ({f % 200}, 'w{f}', {r.randrange(10 ** 9)})" if x < .3 else f"UPDATE b SET k = {f % 200} WHERE id = {i}" if x < .5 else f"UPDATE b SET n = (n + 1) % 5 WHERE id = {i}" if x < .6 else
+            a = c.q(f"INSERT INTO b (k, t, u{', v' if vector else ''}) VALUES ({f % 200}, 'w{f}', {r.randrange(rows * 9)}{v(f)})" if x < .3 else f"UPDATE b SET k = {f % 200} WHERE id = {i}" if x < .4 else f"UPDATE b SET v = {v(f)[2:] or 'NULL'} WHERE id = {i}" if x < .5 else f"UPDATE b SET n = (n + 1) % 5 WHERE id = {i}" if x < .6 else
                     f"UPDATE b SET t = 'w{f}', u = {r.randrange(10 ** 9)} WHERE id = {i}" if x < .7 else f"UPDATE b SET u = {f} WHERE id = {i}" if x < .75 else f"DELETE FROM b WHERE id = {i}" if x < .85 else
                     f"UPDATE b SET (k, t) = ({f % 200}, 'w{f}') WHERE id BETWEEN {i} AND {i + 20}", 40)
             with lock:
@@ -72,6 +75,15 @@ def main(port, seed, secs, path):
         c = Conn(port, db)
         c.q("BEGIN ISOLATION LEVEL REPEATABLE READ")
         for name in c.q("SELECT indexrelid::regclass FROM pg_index WHERE indrelid = 'b'::regclass AND indisvalid", 20):
+            if name == "bu":
+                two = c.q("SET LOCAL enable_indexscan = off; SET LOCAL enable_indexonlyscan = off; SET LOCAL enable_bitmapscan = off; SELECT u, count(*) FROM b WHERE u IS NOT NULL GROUP BY u HAVING count(*) > 1 LIMIT 3; RESET enable_indexscan; RESET enable_indexonlyscan; RESET enable_bitmapscan", 60)
+                if two and not failed(two):
+                    bad.append(dict(bucket="damage", what="two rows with one value under a valid unique index", sql=done, got=str(two)))
+            if name == "bv":
+                a = c.q("SET LOCAL enable_seqscan = off; SET LOCAL enable_sort = off; SELECT count(*), count(DISTINCT id), sum(id) FROM (SELECT id FROM b WHERE v IS NOT NULL ORDER BY v <-> '[3,3]' OFFSET 0) z", 60)
+                n = c.q("SET LOCAL enable_seqscan = on; SET LOCAL enable_sort = on; SET LOCAL enable_indexscan = off; SELECT count(*), count(DISTINCT id), sum(id) FROM b WHERE v IS NOT NULL; RESET enable_indexscan", 60)
+                if a != n and not failed(a):
+                    bad.append(dict(bucket="damage", what="index bv isn't its table", sql=done, got=str((a, n))))
             if name not in KEYS:
                 continue
             key, w = KEYS[name]
@@ -96,7 +108,7 @@ def main(port, seed, secs, path):
     def builds():
         c = Conn(port, db)
         while not over():
-            n = R.choice(list(INDEXES))
+            n = R.choice(names)
             qs = R.choice([[f"REINDEX INDEX CONCURRENTLY {n}"], ["REINDEX TABLE CONCURRENTLY b"], [f"DROP INDEX CONCURRENTLY IF EXISTS {n}", make(n)], [f"DROP INDEX CONCURRENTLY IF EXISTS {n}", make(n)]])
             for q in qs:
                 a = c.q(q, 60)
