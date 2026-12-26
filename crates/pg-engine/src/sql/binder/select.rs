@@ -3042,7 +3042,7 @@ impl Binder<'_, '_> {
             && nd_keys.iter().any(|k| {
                 matches!(k, Expr::Call(d, ..) if d.name == super::INDETERMINATE_HASH)
                     || (!self.deparse
-                        && k.ty().holds_composite()
+                        && k.ty().own_order()
                         && crate::types::collation::for_type(&self.cat, &k.ty()).is_some_and(|c| !c.deterministic))
             })
         {
@@ -5078,6 +5078,7 @@ impl Binder<'_, '_> {
                     phv_quals: Vec::new(),
                     phv_proj: false,
                     check_as: self.check_as,
+                    secured: None,
                     rti: self.next_rti(),
                     useful: Default::default(),
                     params: Default::default(),
@@ -5117,19 +5118,14 @@ impl Binder<'_, '_> {
                         }
                         Plan::Scan(Box::new(scan))
                     };
-                // Row-level security: SELECT policies (and UPDATE ones for FOR UPDATE / SHARE).
+                // Row-level security: SELECT policies (for FOR UPDATE / SHARE after UPDATE's).
                 self.rls_sys = rel.sys_col;
-                if let Some(q) = self.rls_using(&t, super::rls::SELECT)? {
-                    let mut quals = vec![q];
-                    if mark.is_some() {
-                        // (list_append_unique: the same quals once.)
-                    if let Some(q) = self.rls_using(&t, super::rls::UPDATE)?
-                        && !quals.iter().any(|x| x.same_as(&q))
-                    {
-                        quals.push(q);
-                    }
-                    }
-                    plan = super::optimize::add_rls_filter(&self.cat, plan, Expr::And(quals));
+                let (cmd, also) = match mark {
+                    Some(_) => (super::rls::UPDATE, Some(super::rls::SELECT)),
+                    None => (super::rls::SELECT, None),
+                };
+                if let Some(levels) = self.rls_using(&t, cmd, also)? {
+                    plan = super::optimize::add_rls_filter(&self.cat, plan, levels);
                 }
                 Ok((plan, rel))
             }
@@ -5201,6 +5197,7 @@ impl Binder<'_, '_> {
                             phv_quals: Vec::new(),
                             phv_proj: false,
                             check_as: self.check_as,
+                            secured: None,
                             rti: self.next_rti(),
                             useful: Default::default(),
                             params: Default::default(),

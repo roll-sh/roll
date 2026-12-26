@@ -579,7 +579,7 @@ impl Ddl<'_, '_> {
                 });
             }
             let cmps: Vec<Box<dyn Fn(&Value, &Value) -> Ordering>> =
-                keys.iter().map(|k| value_cmp(&self.cat, &k.ty)).collect();
+                keys.iter().map(|k| value_cmp(&self.cat, &k.ty, k.coll)).collect();
             // Rows with a value too wide to sort (build_sorted_items leaves them out).
             let wide: Vec<Vec<bool>> = keys
                 .iter()
@@ -746,10 +746,7 @@ impl Ddl<'_, '_> {
         let (eq, lt) = type_ops(&tg.ty);
         // (Values sort and compare under the column's collation, attcollation: a
         // non-byte-order one's groups and order are its own.)
-        let coll = (tg.coll != 0)
-            .then(|| crate::types::collation::by_oid(&self.cat, tg.coll))
-            .flatten()
-            .filter(|c| !c.bytewise() || !c.deterministic);
+        let coll = type_coll(&self.cat, &tg.ty, tg.coll);
         let mut st = if lt != 0 {
             scalar_stats(tg, values, total, eq, lt, &width, &raw, fmt, coll.as_deref())
         } else if eq != 0 {
@@ -760,7 +757,7 @@ impl Ddl<'_, '_> {
         if let (Some(st), DataType::Array(elem)) = (&mut st, &tg.ty) {
             let (eeq, elt) = type_ops(elem);
             if eeq != 0 && elt != 0 && self.cat.type_hashable(elem) {
-                array_stats(tg, elem, eeq, values, st, &raw, fmt);
+                array_stats(tg, elem, eeq, values, st, &raw, fmt, coll.as_deref());
             }
         }
         Ok(st)
@@ -802,6 +799,7 @@ impl Ddl<'_, '_> {
         };
         let num_bins = tg.stattarget as usize;
         let range_ty = DataType::Range(Arc::new(rt.clone()));
+        let _g = crate::types::range::under(rt.coll().or_else(|| crate::types::collation::for_type(&self.cat, &rt.subtype)));
         let mut lengths: Vec<f64> = Vec::new();
         if nonempty.len() >= 2 {
             let mut lowers: Vec<crate::types::range::Bound> =
@@ -1213,28 +1211,31 @@ fn dependency_sets(n: usize, k: usize) -> Vec<Vec<usize>> {
     out
 }
 
-/// The type's default btree ordering (an enum's by its labels' sort order), NULLs last.
+/// How a column of type `ty` and collation `coll` (0: none) sorts and compares, when that isn't
+/// as its values are: under its collation, or by its type's own order (an enum's labels by their
+/// places, a composite's fields under theirs).
+fn type_coll(cat: &crate::catalog::Catalog, ty: &DataType, coll: u32) -> Option<Arc<crate::types::collation::Collation>> {
+    use crate::types::collation;
+    if !ty.collatable() {
+        return collation::for_type(cat, ty);
+    }
+    let c = collation::by_oid(cat, if coll == 0 { collation::DEFAULT_OID } else { coll })?;
+    collation::for_strings(c, ty)
+}
+
+/// The type's default btree ordering under its collation, NULLs last.
 fn value_cmp(
     cat: &crate::catalog::Catalog,
     ty: &DataType,
+    coll: u32,
 ) -> Box<dyn Fn(&Value, &Value) -> Ordering> {
-    if let DataType::Enum(oid, ..) = ty
-        && let Some(e) = cat.enums.get(oid).cloned()
-    {
-        return Box::new(move |a, b| match (a, b) {
-            (Value::Text(x), Value::Text(y)) => {
-                let pos = |l: &str| {
-                    e.labels
-                        .iter()
-                        .position(|z| z == l)
-                        .map_or(f32::MAX, |i| e.sort_order(i))
-                };
-                pos(x).total_cmp(&pos(y))
-            }
-            _ => a.cmp_total(b),
-        });
+    match type_coll(cat, ty, coll) {
+        Some(c) => Box::new(move |a, b| match a.is_null() || b.is_null() {
+            true => a.cmp_total(b),
+            false => crate::types::collation::cmp_values(&c, a, b),
+        }),
+        None => Box::new(|a, b| a.cmp_total(b)),
     }
-    Box::new(|a, b| a.cmp_total(b))
 }
 
 /// Replace a relation's statistics rows for these columns (others are kept).
@@ -1829,6 +1830,7 @@ fn array_stats(
     st: &mut ColStats,
     raw: &dyn Fn(&Value) -> usize,
     fmt: &FormatCtx,
+    coll: Option<&crate::types::collation::Collation>,
 ) {
     let num_mcelem = tg.stattarget as usize * 10;
     let bucket_width = num_mcelem * 1000 / 7;
@@ -1908,7 +1910,10 @@ fn array_stats(
     }
     track.truncate(keep);
     if !track.is_empty() {
-        track.sort_by(|a, b| a.0.cmp_total(&b.0));
+        track.sort_by(|a, b| match coll {
+            Some(c) => crate::types::collation::cmp_values(c, &a.0, &b.0),
+            None => a.0.cmp_total(&b.0),
+        });
         let mut numbers: Vec<f32> = track
             .iter()
             .map(|t| (t.1 as f64 / nonnull_cnt) as f32)

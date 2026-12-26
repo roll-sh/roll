@@ -415,13 +415,10 @@ struct Rel {
     exprs: Vec<(Expr, VarRef)>,
     /// `=` for booleans (a boolean index matches `col` as `col = true`).
     booleq: Option<Arc<FuncDef>>,
+    /// Row security over it: the quals of its lowest security level (`ScanPlan::secured`).
+    secured: Option<Arc<Vec<Expr>>>,
     /// The restriction clauses in baserestrictinfo order (`ScanPlan::written`).
     written: Arc<Vec<Expr>>,
-    /// all_rows_selectable, for functions that aren't leakproof: the whole table (its index
-    /// expressions' statistics), and each column.
-    acl: Arc<(bool, Vec<bool>)>,
-    /// Index expressions with statistics only leakproof functions may see.
-    hidden: Arc<Vec<(Expr, VarRef)>>,
     /// A parameterized path's parameters (`Outer(1, k)`): the outer expressions the nested
     /// loop passes in. Postgres passes only the outer Vars (nestloop params) and the scan
     /// evaluates the rest of a clause, so costs see the clause as written.
@@ -479,6 +476,29 @@ impl Rel {
                 })
             })
             .unwrap_or_else(|_| e.clone())
+    }
+
+    /// restriction_is_securely_promotable: whether clause `q` may find the relation's rows (an index's
+    /// condition, a TID's), before the quals of a lower security level are asked of them.
+    fn promotable(&self, cat: &crate::catalog::Catalog, q: &Expr) -> bool {
+        let ask = |first: &[Expr]| match self.params.is_empty() {
+            true => crate::sql::binder::optimize::promotable(cat, first, q),
+            false => crate::sql::binder::optimize::promotable(cat, first, &self.unparam(q)),
+        };
+        self.secured.as_ref().is_none_or(|first| ask(first))
+    }
+
+    /// The relation as the arms of its clause `c` see it, which are at `c`'s security level
+    /// (make_sub_restrictinfos): None when that says nothing new.
+    fn within(&self, c: &Expr) -> Option<Rel> {
+        let first = self.secured.as_ref().filter(|f| f.iter().any(|x| x.same_as(c)))?;
+        let mut all = first.to_vec();
+        c.walk(&mut |x| {
+            if let Expr::And(l) | Expr::Or(l) = x {
+                all.extend(l.iter().cloned());
+            }
+        });
+        Some(Rel { secured: Some(Arc::new(all)), ..self.shallow_with_quals() })
     }
 
     fn vars(&self) -> impl Fn(usize) -> Option<VarRef> + '_ {
@@ -1504,18 +1524,23 @@ fn bpchar_operand(q: &Expr) -> bool {
     }
 }
 
-/// The index clauses of `quals` for each index column, in index column order.
+/// The index clauses of `rel`'s quals for each index column, in index column order.
 fn match_quals(
     ii: &IndexInfo,
-    quals: &[Expr],
+    rel: &Rel,
     only: Option<&[usize]>,
     booleq: Option<&Arc<FuncDef>>,
     pl: &Planner,
 ) -> Vec<IClause> {
     let mut out = Vec::new();
+    // (match_clause_to_index: not one that must wait for a policy.)
+    let waits: Vec<bool> = match rel.secured {
+        Some(_) => rel.quals.iter().map(|q| !rel.promotable(&pl.cat, q)).collect(),
+        None => Vec::new(),
+    };
     for col in 0..ii.keys.len() {
-        for (qn, q) in quals.iter().enumerate() {
-            if only.is_some_and(|o| !o.contains(&qn)) {
+        for (qn, q) in rel.quals.iter().enumerate() {
+            if only.is_some_and(|o| !o.contains(&qn)) || waits.get(qn) == Some(&true) {
                 continue;
             }
             // (A partial index's indrestrictinfo leaves out what its predicate implies.)
@@ -2483,14 +2508,6 @@ impl Planner<'_, '_> {
             distinct: None,
             user: Some(&costs::UserOps {
                 ctx: self.ctx,
-                acl: &|v: &VarRef| {
-                    if v.expr.is_some() {
-                        rel.acl.0
-                    } else {
-                        rel.acl.1.get(v.col).copied().unwrap_or(true)
-                    }
-                },
-                hidden: &rel.hidden,
             }),
             same_rel: true,
         };
@@ -3174,7 +3191,7 @@ impl Planner<'_, '_> {
                 quals: all.clone(),
                 ..rel.shallow()
             };
-            let cs = match_quals(ii, &tmp.quals, None, rel.booleq.as_ref(), self);
+            let cs = match_quals(ii, &tmp, None, rel.booleq.as_ref(), self);
             if !cs.iter().any(|c| c.qual < ncur) && !useful_pred {
                 continue;
             }
@@ -3229,6 +3246,8 @@ impl Planner<'_, '_> {
         all.extend(other.iter().cloned());
         for c in clauses {
             let Expr::Or(arms) = c else { continue };
+            let within = rel.within(c);
+            let rel = within.as_ref().unwrap_or(rel);
             let mut pathlist = Vec::new();
             let mut ok = true;
             for arm in group_or_args(rel, arms) {
@@ -3384,9 +3403,8 @@ impl Rel {
             loop_count: self.loop_count,
             exprs: self.exprs.clone(),
             booleq: self.booleq.clone(),
+            secured: self.secured.clone(),
             written: self.written.clone(),
-            acl: self.acl.clone(),
-            hidden: self.hidden.clone(),
             params: self.params.clone(),
             fdw: self.fdw,
             sels: SelMemo::default(),
@@ -3438,9 +3456,6 @@ fn index_pathkeys(rel: &Rel, ii: &IndexInfo, backward: bool, w: &Want) -> Vec<Pa
     for (i, k) in ii.keys.iter().enumerate() {
         if eq_const(rel, k) {
             continue;
-        }
-        if !k.ty().keyed_in_order() {
-            break;
         }
         let c = &ii.ix.columns[i];
         let pk = PathKey {
@@ -3674,7 +3689,7 @@ impl Planner<'_, '_> {
             startup,
         );
         // create_tidscan_paths.
-        if let Some((quals, removed)) = tid_quals(rel).filter(|_| skel.is_none()) {
+        if let Some((quals, removed)) = tid_quals(rel, &self.cat).filter(|_| skel.is_none()) {
             let (st, tot) = self.tid_cost(rel, &quals);
             add_path(
                 &mut list,
@@ -3689,7 +3704,7 @@ impl Planner<'_, '_> {
                 startup,
             );
         }
-        let range = if skel.is_some() { Vec::new() } else { tid_range_quals(rel) };
+        let range = if skel.is_some() { Vec::new() } else { tid_range_quals(rel, &self.cat) };
         if !range.is_empty() {
             let (st, tot) = self.tid_range_cost(rel, &range);
             add_path(
@@ -3782,7 +3797,7 @@ impl Planner<'_, '_> {
         if !ii.pred.is_empty() && !pred_ok {
             return None;
         }
-        let cs = match_quals(ii, &rel.quals, None, rel.booleq.as_ref(), self);
+        let cs = match_quals(ii, rel, None, rel.booleq.as_ref(), self);
         if cs.is_empty() && !ii.am.optionalkey() {
             return None;
         }
@@ -3800,7 +3815,7 @@ impl Planner<'_, '_> {
     /// ordering operators, a TID qual, or an index clause not made of its clause as written
     /// (or commuted) alone.
     fn skel(&self, rel: &Rel, want: &Want) -> Option<Skel> {
-        if tid_quals(rel).is_some() || !tid_range_quals(rel).is_empty() {
+        if tid_quals(rel, &self.cat).is_some() || !tid_range_quals(rel, &self.cat).is_empty() {
             return None;
         }
         let mut ixs = Vec::with_capacity(rel.indexes.len());
@@ -4169,8 +4184,6 @@ impl Planner<'_, '_> {
         }
         let mut exprs = Vec::new();
         let mut booleq = None;
-        // examine_variable: an index expression's statistics only for a user who may read
-        // the whole table (or the partitioned table the query names).
         // (As the user the scan checks as: a view's owner.)
         let me = s.check_as.unwrap_or_else(|| self.ctx.current_user());
         let named = s
@@ -4178,61 +4191,34 @@ impl Planner<'_, '_> {
             .as_ref()
             .and_then(|p| p.last())
             .map(|l| l.parent.clone());
-        let expr_stats_ok = {
+        // all_rows_selectable: what functions that aren't leakproof may see of the statistics. Permissions
+        // and policies are the table's the query names.
+        {
             let cat = &self.cat;
             let dbo = self.ctx.db_owner();
-            let can = |oid: u32| {
-                cat.rel_mask(oid, me, dbo)
-                    .is_none_or(|(held, _)| held & crate::catalog::acl::SELECT != 0)
-            };
-            can(t.oid) || named.as_ref().is_some_and(|p| can(p.oid))
-        };
-        let acl = {
-            let cat = &self.cat;
-            let dbo = self.ctx.db_owner();
-            // Permissions and policies are the table's the query names.
             let top = named.clone().unwrap_or_else(|| t.clone());
             let rls = top.rls
                 && !cat.is_superuser(me)
                 && !cat.roles.get(&me).is_some_and(|r| r.bypass_rls)
                 && (self.ctx.sess.forces_rls(&top) || !cat.has_privs_of_role(me, top.owner, dbo));
-            let table = !rls
+            let whole = !rls
                 && cat
                     .rel_mask(top.oid, me, dbo)
                     .is_none_or(|(held, _)| held & crate::catalog::acl::SELECT != 0);
-            let cols = t
-                .columns
-                .iter()
-                .map(|c| {
-                    table
-                        || (!rls
-                            && top.columns.iter().position(|x| x.name == c.name).is_some_and(|i| {
-                                cat.col_mask(top.oid, i as i32 + 1, me, dbo).0
-                                    & crate::catalog::acl::SELECT
-                                    != 0
-                            }))
-                })
-                .collect();
-            Arc::new((table, cols))
-        };
-        let mut hidden = Vec::new();
+            let can = |i: usize| !rls && cat.col_mask(top.oid, i as i32 + 1, me, dbo).0 & crate::catalog::acl::SELECT != 0;
+            let cols = |of: &Table| of.columns.iter().map(|c| top.columns.iter().position(|x| x.name == c.name).is_some_and(can)).collect();
+            // (Nothing to say of a table anybody planning it may read: `costs::readable`.)
+            if whole && (t.rls || top.rls) {
+                costs::note_readable(t.oid, None);
+                costs::note_readable(top.oid, None);
+            } else if !whole {
+                costs::note_readable(t.oid, Some(cols(&t)));
+                costs::note_readable(top.oid, Some(cols(&top)));
+            }
+        }
         for ii in &indexes {
             for (k, key) in ii.keys.iter().enumerate() {
-                if !matches!(key, Expr::Col(..)) && !expr_stats_ok {
-                    hidden.push((
-                        key.clone(),
-                        VarRef {
-                            table: t.clone(),
-                            col: 0,
-                            tuples: size.tuples,
-                            expr: Some((ii.ix.oid, k, key.ty())),
-                            rows: 0.0,
-                            inh: false,
-                            sub: false,
-                        },
-                    ));
-                }
-                if !matches!(key, Expr::Col(..)) && expr_stats_ok {
+                if !matches!(key, Expr::Col(..)) {
                     exprs.push((
                         key.clone(),
                         VarRef {
@@ -4293,9 +4279,8 @@ impl Planner<'_, '_> {
             loop_count: 1.0,
             exprs,
             booleq,
+            secured: s.secured.clone(),
             written: Arc::new(s.written.clone()),
-            acl,
-            hidden: Arc::new(hidden),
             params: s.params.0.clone(),
             fdw: None,
             sels: SelMemo::default(),
@@ -4645,21 +4630,24 @@ fn tid_equal_clause(rel: &Rel, e: &Expr) -> bool {
 /// TidQualFromRestrictInfoList: the first clause usable as TID quals: an equality, or an
 /// OR each of whose arms is one (or ANDs one with other conditions). Returns the quals
 /// (ORed) and the clause, when they stand for it exactly.
-fn tid_quals_from(rel: &Rel, clauses: &[Expr]) -> Option<(Vec<Expr>, bool)> {
+fn tid_quals_from(rel: &Rel, cat: &crate::catalog::Catalog, clauses: &[Expr]) -> Option<(Vec<Expr>, bool)> {
+    // (An OR's arms are asked one by one; one that must wait for a policy finds no row.)
     for c in clauses {
-        if tid_equal_clause(rel, c) {
+        if tid_equal_clause(rel, c) && rel.promotable(cat, c) {
             return Some((vec![c.clone()], true));
         }
         if let Expr::Or(arms) = c {
             let mut out = Vec::new();
             let mut exact = true;
+            let within = rel.within(c);
+            let rel = within.as_ref().unwrap_or(rel);
             for a in arms {
-                if tid_equal_clause(rel, a) {
+                if tid_equal_clause(rel, a) && rel.promotable(cat, a) {
                     out.push(a.clone());
                     continue;
                 }
                 let sub = match a {
-                    Expr::And(items) => tid_quals_from(rel, items),
+                    Expr::And(items) => tid_quals_from(rel, cat, items),
                     _ => None,
                 };
                 match sub {
@@ -4681,8 +4669,8 @@ fn tid_quals_from(rel: &Rel, clauses: &[Expr]) -> Option<(Vec<Expr>, bool)> {
     None
 }
 
-fn tid_quals(rel: &Rel) -> Option<(Vec<Expr>, Vec<Expr>)> {
-    let (quals, exact) = tid_quals_from(rel, &rel.quals)?;
+fn tid_quals(rel: &Rel, cat: &crate::catalog::Catalog) -> Option<(Vec<Expr>, Vec<Expr>)> {
+    let (quals, exact) = tid_quals_from(rel, cat, &rel.quals)?;
     // (create_tidscan_plan drops the clause the quals came from when they are all of it.)
     let removed = if quals.len() == 1 {
         quals.clone()
@@ -4700,7 +4688,7 @@ fn tid_quals(rel: &Rel) -> Option<(Vec<Expr>, Vec<Expr>)> {
 }
 
 /// TidRangeQualFromRestrictInfoList: every `ctid < x` (`<=`, `>`, `>=`, either way round).
-fn tid_range_quals(rel: &Rel) -> Vec<Expr> {
+fn tid_range_quals(rel: &Rel, cat: &crate::catalog::Catalog) -> Vec<Expr> {
     rel.quals
         .iter()
         .filter(|q| match q {
@@ -4712,6 +4700,7 @@ fn tid_range_quals(rel: &Rel) -> Vec<Expr> {
             }
             _ => false,
         })
+        .filter(|q| rel.promotable(cat, q))
         .cloned()
         .collect()
 }
@@ -7200,7 +7189,7 @@ impl Planner<'_, '_> {
 
     /// Choose `rel`'s path for `want` and record it in `s`; whether it delivers the order.
     fn scan_path_applied(&self, rel: &Rel, s: &mut ScanPlan, want: &Want, width: u32) -> bool {
-        if rel.indexes.is_empty() && want.keys.is_empty() && tid_quals(rel).is_none() && tid_range_quals(rel).is_empty() {
+        if rel.indexes.is_empty() && want.keys.is_empty() && tid_quals(rel, &self.cat).is_none() && tid_range_quals(rel, &self.cat).is_empty() {
             s.access = Access::Seq;
             s.index = None;
             // (cost_seqscan, as `paths` costs it.)
@@ -7562,7 +7551,7 @@ pub(crate) fn plan_order_cols(p: &Plan) -> Vec<usize> {
                 .columns
                 .iter()
                 .map_while(|c| match &c.key {
-                    crate::catalog::IndexKey::Column(j) => Some(*j).filter(|j| s.table.columns.get(*j).is_some_and(|c| c.ty.keyed_in_order())),
+                    crate::catalog::IndexKey::Column(j) => Some(*j),
                     _ => None,
                 })
                 .collect(),
@@ -7784,6 +7773,7 @@ impl ScanChoice {
         }
         let mut rel = self.rel.shallow();
         rel.quals = scan_quals(&placed);
+        rel.secured = placed.secured.clone();
         let ScanPlan { filter, written, .. } = *placed;
         let written = Arc::new(written);
         rel.written = written.clone();
@@ -7838,6 +7828,7 @@ fn unchosen(kept: &ScanPlan, filter: Option<Expr>) -> ScanPlan {
         phv_quals,
         phv_proj,
         check_as,
+        secured,
         rti,
         useful,
         params,
@@ -7870,6 +7861,7 @@ fn unchosen(kept: &ScanPlan, filter: Option<Expr>) -> ScanPlan {
         phv_quals: phv_quals.clone(),
         phv_proj: *phv_proj,
         check_as: *check_as,
+        secured: secured.clone(),
         rti: *rti,
         useful: useful.clone(),
         params: params.clone(),
@@ -8568,9 +8560,8 @@ pub fn index_order_collated(ctx: &ExecCtx, s: &ScanPlan) -> Vec<(SortKey, Option
         loop_count: 1.0,
         exprs: Vec::new(),
         booleq: None,
+        secured: None,
         written: Default::default(),
-        acl: Default::default(),
-        hidden: Default::default(),
         params: Default::default(),
         fdw: None,
         sels: SelMemo::default(),
@@ -8579,9 +8570,6 @@ pub fn index_order_collated(ctx: &ExecCtx, s: &ScanPlan) -> Vec<(SortKey, Option
     for (i, k) in b.keys.iter().enumerate() {
         if const_equated(&rel, k) {
             continue;
-        }
-        if !k.ty().keyed_in_order() {
-            break;
         }
         let c = &ix.columns[i];
         let coll = derived_collation(&s.table, k).map(|d| c.collation.clone().unwrap_or(d));

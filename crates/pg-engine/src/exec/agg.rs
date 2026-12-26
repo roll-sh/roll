@@ -2716,7 +2716,7 @@ pub fn feed(call: &AggCall, st: &mut AggState, row: &[Value], ctx: &ExecCtx) -> 
     // normalization (nondeterministic_keys). Keep those on the general path.
     if let Some(last) = &mut x.presorted
         && let [crate::sql::expr::Expr::Col(i, ty)] = call.args.as_slice()
-        && !matches!(ty, T::Bpchar(_)) && !ty.holds_composite()
+        && !matches!(ty, T::Bpchar(_)) && !ty.own_order()
         && let Some(v) = row.get(*i)
     {
         if call.def.skip_nulls && v.is_null() {
@@ -3179,13 +3179,13 @@ impl AggNode {
     }
 
     /// `coll_lt` of `e` over the node's input: a column's kept from the first time it is
-    /// asked (a column whose type neither collates nor is an enum has none, unasked).
+    /// asked (a column whose type neither collates nor has an order of its own has none, unasked).
     #[inline(never)]
     fn lt_of(&self, e: &crate::sql::expr::Expr, ctx: &ExecCtx) -> Option<Arc<FuncDef>> {
         let crate::sql::expr::Expr::Col(j, t) = e else {
             return coll_lt(e, self.below().as_deref(), ctx);
         };
-        if !t.collatable() && !matches!(t, T::Enum(..)) {
+        if !t.collatable() && !t.own_order() {
             return None;
         }
         if let Some((_, lt)) = self.col_lts.borrow().iter().find(|(c, _)| c == j) {
@@ -5034,24 +5034,36 @@ fn unmarked(g: &crate::sql::expr::Expr) -> &crate::sql::expr::Expr {
 /// column of the plan `below` (the grouping's input), that column's as far as the planner
 /// traces it (`optimize::output_collation`: through projections, groupings, joins, a set
 /// operation's first arm, to a table's column). A computed key that isn't marked has none
-/// here. An enum orders by its type's "<" (its labels' places, not their names), as the
-/// binder gives an ORDER BY key of one. None: by the values' own order (`SortKey::using`
-/// unset, the sorts' packed keys).
+/// here. An enum orders by its labels' places, not their names, a composite by its fields under
+/// theirs (`collation::for_type`), as the binder gives an ORDER BY key of one. None: by the
+/// values' own order (`SortKey::using` unset, the sorts' packed keys).
 pub(super) fn coll_lt(e: &crate::sql::expr::Expr, below: Option<&crate::sql::plan::Plan>, ctx: &ExecCtx) -> Option<Arc<FuncDef>> {
     use crate::sql::expr::Expr as E;
     let ty = e.ty();
-    if matches!(ty, T::Enum(..)) {
-        return Some(crate::sql::func::resolve_binop("<", &ty, &ty).ok()?.def);
-    }
     let c = match e {
         E::Col(j, _) if ty.collatable() => {
-            let name = crate::sql::binder::optimize::output_collation(below?, *j)?;
-            crate::types::collation::by_name(&ctx.catalog(), &name).filter(|c| !c.bytewise())?
+            let name = crate::sql::binder::optimize::output_collation(below?, *j);
+            string_order(&ctx.catalog(), name.as_deref(), &ty)?
         }
         _ => sort_collations(std::slice::from_ref(e), ctx).pop()??,
     };
     let lt = crate::sql::func::resolve_binop("<", &ty, &ty).ok()?.def;
     Some(Arc::new(FuncDef { coll: Some(c), ..(*lt).clone() }))
+}
+
+/// The order of a string (or an array of them) of type `ty` under the collation named `name`
+/// (None: none known) when it isn't its bytes'. A bare bpchar's trailing spaces are its
+/// comparisons' own business.
+pub(crate) fn string_order(
+    cat: &crate::catalog::Catalog,
+    name: Option<&str>,
+    ty: &crate::types::DataType,
+) -> Option<Arc<crate::types::collation::Collation>> {
+    use crate::types::collation;
+    if matches!(ty, T::Array(_)) && ty.own_order() {
+        return collation::for_strings(collation::by_name(cat, name.unwrap_or("default"))?, ty);
+    }
+    collation::by_name(cat, name?).filter(|c| !c.bytewise())
 }
 
 fn same_key(a: &SortKey, b: &SortKey) -> bool {
@@ -5813,10 +5825,10 @@ pub(crate) fn nondeterministic_keys(
             let coll = match k {
                 crate::sql::expr::Expr::Collate(_, name, _) => {
                     let cat = cat.get_or_insert_with(|| ctx.catalog());
-                    crate::types::collation::by_name(cat, name).filter(|c| !c.deterministic)
+                    string_order(cat, Some(name), &k.ty()).filter(|c| !c.deterministic)
                 }
                 // Composites with fields under nondeterministic collations.
-                k if k.ty().holds_composite() => {
+                k if k.ty().own_order() => {
                     let cat = cat.get_or_insert_with(|| ctx.catalog());
                     crate::types::collation::for_type(cat, &k.ty()).filter(|c| !c.deterministic)
                 }
@@ -5842,10 +5854,10 @@ pub(crate) fn sort_collations(
         .map(|k| match k {
             crate::sql::expr::Expr::Collate(_, name, _) => {
                 let cat = cat.get_or_insert_with(|| ctx.catalog());
-                crate::types::collation::by_name(cat, name).filter(|c| !c.bytewise())
+                string_order(cat, Some(name), &k.ty())
             }
             // (Composites: their fields under theirs.)
-            k if k.ty().holds_composite() => {
+            k if k.ty().own_order() => {
                 let cat = cat.get_or_insert_with(|| ctx.catalog());
                 crate::types::collation::for_type(cat, &k.ty())
             }

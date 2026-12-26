@@ -212,6 +212,11 @@ pub struct ScanPlan {
     /// The role privileges on the table are checked as (RTEPermissionInfo.checkAsUser: a
     /// view's owner for the tables the view reads); None: the current user.
     pub check_as: Option<u32>,
+    /// The scan is under row security (a policy, or a security barrier view a statement writes
+    /// through), which no clause that can leak may run ahead of (`optimize::promotable`): the quals
+    /// of the lowest security level as they stand in `filter`. A pass that rewrites one of them there
+    /// alone leaves it unknown here: it is used in no index then, never let before its time.
+    pub secured: Option<Arc<Vec<Expr>>>,
     /// The scan's place in the range table: a pulled-up subquery's relations after the
     /// query's own (by query level), then in the order bound; EXPLAIN's names of same-named
     /// relations of one level follow it (0: not known).
@@ -810,6 +815,10 @@ pub struct PartLevel {
     pub siblings: Vec<crate::catalog::PartBound>,
     /// The key's collations (`catalog::partition::key_collations`).
     pub colls: Vec<Option<Arc<crate::types::collation::Collation>>>,
+    /// Its partitions are in the order builds before gave the key, not in the key type's
+    /// (`Catalog::partition_old_order`): no comparison prunes them, they aren't in the key's
+    /// order one after the other, and equal keys may be in two of them.
+    pub old_order: bool,
     /// When a hash key column's operator class has a made support function: the key as
     /// clauses name it (before hashing), for pruning.
     pub raw: Option<Arc<RawPartKey>>,
@@ -1230,6 +1239,10 @@ pub struct TableRules {
     pub checks: Vec<(String, Expr)>,
     /// Indexes with bound key expressions / predicates.
     pub indexes: Vec<BoundIndex>,
+    /// The unique and exclusion indexes an index key upgrade couldn't rebuild
+    /// (`Catalog::unbuilt_indexes`), with the columns each reads: they have no entries, so a row that
+    /// needs one is refused (`dml::refuse_unbuilt`).
+    pub unbuilt: Vec<(Arc<Index>, Vec<usize>)>,
     /// Domain checks per column: (domain name, constraint name, expr over the value as Col(0)).
     pub domain_checks: Vec<Option<Arc<crate::sql::expr::DomainCoerce>>>,
     /// Triggers on the table, in firing (name) order.

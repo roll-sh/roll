@@ -86,7 +86,7 @@ macro_rules! node_walker {
                     // (Over the table's own row, or what the planner costs by.)
                     excl: _, part: _, part_excl: _, useful: _, params: _,
                     table: _, with_key: _, reverse: _, mark: _, lock_order: _, limit: _, sys: _, alias: _, col_aliases: _,
-                    phv_proj: _, check_as: _, rti: _, reltarget: _, rtindex: _, est: _, probed: _,
+                    secured, phv_proj: _, check_as: _, rti: _, reltarget: _, rtindex: _, est: _, probed: _,
                 } = s;
                 filter.into_iter().for_each(&mut *f);
                 if let Some(t) = sample {
@@ -109,6 +109,9 @@ macro_rules! node_walker {
                 current_of.into_iter().for_each(&mut *f);
                 if held == Held::All {
                     written.into_iter().chain(phv_quals).for_each(&mut *f);
+                    if let Some(l) = secured {
+                        $arc(l).into_iter().for_each(&mut *f);
+                    }
                     if let Some(i) = pred_implied {
                         let (_, implied) = $arc(i);
                         implied.into_iter().for_each(&mut *f);

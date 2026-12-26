@@ -3,7 +3,7 @@
 
 use super::ast::{self, inner, with_pos};
 use super::{Binder, Clause, Scope, ScopeRel, table_rel};
-use crate::catalog::{ConstraintKind, Identity, IndexKey, Relation, Table};
+use crate::catalog::{ConstraintKind, Identity, Index, IndexKey, Relation, Table};
 use crate::error::{Error, Result, code};
 use crate::exec::ExecCtx;
 use crate::sql::expr::Expr;
@@ -37,6 +37,14 @@ pub fn partition_routing(
     b.partition_routing(t)
 }
 
+/// ON CONFLICT names nothing that a unique index enforces.
+fn no_arbiter() -> Error {
+    Error::new(
+        code::INVALID_COLUMN_REFERENCE,
+        "there is no unique or exclusion constraint matching the ON CONFLICT specification",
+    )
+}
+
 impl Binder<'_, '_> {
     /// (Constraints and defaults run with no privilege checks of their own.)
     pub(crate) fn bound_indexes(&mut self, t: &Arc<Table>) -> Result<Vec<BoundIndex>> {
@@ -44,6 +52,53 @@ impl Binder<'_, '_> {
         let r = self.bound_indexes_inner(t, false);
         self.perms = saved;
         r.map(|v| self.bound_as_owner(v))
+    }
+
+    /// The key expressions and the predicate of index `ix` of `t` as they are written: calls stay calls,
+    /// so that a SQL function whose body no longer binds hides neither a key's type nor the columns
+    /// it reads.
+    pub(crate) fn index_as_written(&mut self, t: &Arc<Table>, ix: &Index) -> Result<(Vec<Expr>, Option<Expr>)> {
+        let perms = std::mem::take(&mut self.perms);
+        let deparse = std::mem::replace(&mut self.deparse, true);
+        let r = (|| {
+            let mut keys = Vec::with_capacity(ix.columns.len());
+            for c in &ix.columns {
+                keys.push(match &c.key {
+                    IndexKey::Column(i) => Expr::Col(*i, t.columns[*i].ty.clone()),
+                    IndexKey::Expr(sql) => self.bind_over_table(t, &ast::parse_expr(sql)?, Clause::IndexExpr)?,
+                });
+            }
+            let predicate = match &ix.predicate {
+                Some(sql) => Some(self.bind_over_table(t, &ast::parse_expr(sql)?, Clause::IndexPredicate)?),
+                None => None,
+            };
+            Ok((keys, predicate))
+        })();
+        self.perms = perms;
+        self.deparse = deparse;
+        r
+    }
+
+    /// `TableRules::unbuilt` of `t`. An index whose columns aren't known (it doesn't bind, or reads the
+    /// row as a whole) reads all of them.
+    fn unbuilt_indexes(&mut self, t: &Arc<Table>) -> Vec<(Arc<Index>, Vec<usize>)> {
+        if self.cat.unbuilt_indexes.is_empty() {
+            return Vec::new();
+        }
+        let mut all = self.cat.table_indexes(t);
+        all.extend(t.pkey_index.and_then(|p| self.cat.index(p)).cloned());
+        all.retain(|ix| !ix.valid && self.cat.unbuilt_indexes.contains_key(&ix.oid));
+        all.into_iter()
+            .map(|ix| {
+                let of = |(keys, predicate): (Vec<Expr>, Option<Expr>)| {
+                    // (Each expression by itself: `f(t), a` reads more than `a`.)
+                    let each: Vec<Vec<usize>> = keys.iter().chain(&predicate).map(|e| BoundIndex::columns_of(std::slice::from_ref(e), None, &[])).collect();
+                    (!each.iter().any(Vec::is_empty)).then(|| each.concat())
+                };
+                let cols = self.index_as_written(t, &ix).ok().and_then(of).unwrap_or_else(|| (0..t.columns.len()).collect());
+                (ix, cols)
+            })
+            .collect()
     }
 
     /// `bound_indexes`, INVALID ones too (to build them).
@@ -365,6 +420,7 @@ impl Binder<'_, '_> {
         // In name order (the relcache sorts them: CheckConstraintFetch).
         checks.sort_by(|a, b| a.0.cmp(&b.0));
         let indexes = self.bound_indexes(t)?;
+        let unbuilt = self.unbuilt_indexes(t);
         let triggers = self.bound_triggers(t)?;
         let view = self.cat.views.contains_key(&t.oid);
         let part_check = self.partition_levels(t, None)?;
@@ -374,6 +430,7 @@ impl Binder<'_, '_> {
             generated,
             checks,
             indexes,
+            unbuilt,
             domain_checks,
             triggers,
             rls_checks: Vec::new(),
@@ -1553,6 +1610,10 @@ impl Binder<'_, '_> {
                 _ => None,
             };
             if let Some(ix) = con_index.and_then(|o| self.cat.indexes.get(&o).cloned()) {
+                // (infer_arbiter_indexes, the planner's, leaves an INVALID one out.)
+                if !ix.valid && !self.unplanned {
+                    return Err(no_arbiter());
+                }
                 for c in &ix.columns {
                     if let IndexKey::Column(i) = c.key {
                         self.note_col(t.oid, i as i16 + 1);
@@ -1740,10 +1801,7 @@ impl Binder<'_, '_> {
             if self.unplanned {
                 return Ok(out);
             }
-            return Err(Error::new(
-                code::INVALID_COLUMN_REFERENCE,
-                "there is no unique or exclusion constraint matching the ON CONFLICT specification",
-            ));
+            return Err(no_arbiter());
         }
         Ok(out)
     }
@@ -2497,6 +2555,7 @@ impl Binder<'_, '_> {
                     phv_quals: Vec::new(),
                     phv_proj: false,
                     check_as: self.check_as,
+                    secured: None,
                     rti: self.next_rti(),
                     useful: Default::default(),
                     params: Default::default(),
@@ -2889,6 +2948,7 @@ impl Binder<'_, '_> {
                     phv_quals: Vec::new(),
                     phv_proj: false,
                     check_as: self.check_as,
+                    secured: None,
                     rti: self.next_rti(),
                     useful: Default::default(),
                     params: Default::default(),
@@ -2920,7 +2980,7 @@ impl Binder<'_, '_> {
         }
         let rls = self.as_target_role(view, |b| b.rls_enabled(t))?;
         self.rls_sys = trel.sys_col;
-        if rls && reads && let Some(q) = self.as_target_role(view, |b| b.rls_using(t, super::rls::SELECT))? {
+        if rls && reads && let Some(q) = self.as_target_role(view, |b| b.rls_using(t, super::rls::SELECT, None))? {
             // Rows the user can't see never match. (Ahead of a view's quals.)
             tp = super::optimize::add_security_filter(&self.cat, tp, q);
         }
@@ -3411,20 +3471,12 @@ impl Binder<'_, '_> {
             let reads = self.target_read;
             source = self.as_target_role(view.as_ref(), |b| {
                 use super::rls::{SELECT, UPDATE};
-                let Some(q) = b.rls_using(&t, UPDATE)? else { return Ok(source) };
-                let mut quals = vec![q];
-                // (list_append_unique: the same quals once.)
-                if reads
-                    && let Some(q) = b.rls_using(&t, SELECT)?
-                    && !quals.iter().any(|x| x.same_as(&q))
-                {
-                    quals.push(q);
-                }
+                let Some(levels) = b.rls_using(&t, UPDATE, reads.then_some(SELECT))? else { return Ok(source) };
                 b.rls_checks(&t, UPDATE, false, false, &mut rules.rls_checks)?;
                 if reads {
                     b.rls_checks(&t, SELECT, true, false, &mut rules.rls_checks)?;
                 }
-                Ok(super::optimize::add_security_filter(&b.cat, source, Expr::And(quals)))
+                Ok(super::optimize::add_security_filter(&b.cat, source, levels))
             })?;
             let mut members = Vec::new();
             let mut route = None;
@@ -3548,16 +3600,8 @@ impl Binder<'_, '_> {
             self.rls_sys = self.want_sys.then_some(t.columns.len() + 1);
             let reads = self.target_read;
             source = self.as_target_role(view.as_ref(), |b| {
-                let Some(q) = b.rls_using(&t, super::rls::DELETE)? else { return Ok(source) };
-                let mut quals = vec![q];
-                // (list_append_unique: the same quals once.)
-                if reads
-                    && let Some(q) = b.rls_using(&t, super::rls::SELECT)?
-                    && !quals.iter().any(|x| x.same_as(&q))
-                {
-                    quals.push(q);
-                }
-                Ok(super::optimize::add_security_filter(&b.cat, source, Expr::And(quals)))
+                let Some(levels) = b.rls_using(&t, super::rls::DELETE, reads.then_some(super::rls::SELECT))? else { return Ok(source) };
+                Ok(super::optimize::add_security_filter(&b.cat, source, levels))
             })?;
             let indexes = self.bound_indexes(&t)?;
             let triggers = self.bound_triggers(&t)?;
@@ -3770,28 +3814,20 @@ pub(crate) fn key_colls(
                 return None;
             }
             let ty = k.ty();
-            let elem = match &ty {
-                DataType::Array(e) => (**e).clone(),
-                t => t.clone(),
-            };
-            let coll = match &elem {
-                DataType::Range(rt) | DataType::Multirange(rt) if rt.collation != 0 && rt.subtype.collatable() => {
-                    if rt.collation == collation::DEFAULT_OID && rt.coll_def.is_none() {
-                        Some(collation::default_for(cat))
-                    } else {
-                        rt.coll()
-                    }
+            let bpchar = matches!(ty, DataType::Bpchar(_));
+            let coll = if ty.collatable() {
+                let name = c.collation.clone().or_else(|| expr_collation(t, k)).unwrap_or_else(|| "default".into());
+                let coll = collation::by_name(cat, &name)?;
+                match bpchar {
+                    true => Some(coll).filter(|c| !c.bytewise() || !c.deterministic || trims),
+                    false if trims => collation::for_strings(coll, &ty),
+                    false => Some(coll).filter(|c| !c.bytewise() || !c.deterministic),
                 }
-                _ if ty.collatable() => {
-                    let name = c.collation.clone().or_else(|| expr_collation(t, k)).unwrap_or_else(|| "default".into());
-                    collation::by_name(cat, &name)
-                }
-                // Composites by their fields under theirs (index key format 3).
-                _ if ty.holds_composite() => collation::for_type(cat, &ty),
-                _ => None,
-            };
-            let bpchar = matches!(elem, DataType::Bpchar(_));
-            let coll = coll.filter(|c| !c.bytewise() || !c.deterministic || (bpchar && trims))?;
+            } else {
+                // Composites by their fields under theirs (index key format 3); enums by their
+                // labels' order keys, and what holds enums or bpchar values (format 5).
+                collation::for_type(cat, &ty)
+            }?;
             Some(crate::storage::keys::KeyColl { coll, bpchar })
         })
         .collect();

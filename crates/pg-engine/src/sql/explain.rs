@@ -4752,13 +4752,14 @@ fn sort_suffix(k: &SortKey) -> String {
         let _ = write!(s, " USING {op}");
         return s;
     }
-    // A key sorted under its (non-byte-order) collation shows it (not the database default,
-    // its `<` / `>` the type's own: show_sortorder_options).
+    // A key sorted under its (non-byte-order) collation shows it (not the database default, nor
+    // the order of a type that has no collation, an enum's or a composite's, which the engine
+    // carries as one: its `<` / `>` the type's own: show_sortorder_options).
     let default_coll = k
         .using
         .as_ref()
         .and_then(|op| op.coll.as_ref())
-        .is_some_and(|c| c.oid == crate::types::collation::DEFAULT_OID);
+        .is_some_and(|c| c.oid == crate::types::collation::DEFAULT_OID || c.name == "default" || !k.expr.ty().collatable());
     if let Some(coll) = k
         .using
         .as_ref()
@@ -4769,11 +4770,9 @@ fn sort_suffix(k: &SortKey) -> String {
         if k.desc {
             s.push_str(" DESC");
         }
-    // (An enum's own `<` / `>`, which the engine carries to compare its labels: its default
-    // btree class's, so no USING.)
     } else if let Some(op) = k.using.as_ref().filter(|op| {
         !(matches!(op.name, "<" | ">")
-            && (default_coll || matches!(k.expr.ty(), crate::types::DataType::Enum(..))))
+            && default_coll)
     }) {
         let _ = write!(s, " USING {}", op.name);
     } else if k.desc {

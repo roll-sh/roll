@@ -6,6 +6,7 @@ mod rangesel;
 
 use crate::catalog::{Catalog, ColStats, IndexKey, Table};
 use crate::exec::ExecCtx;
+use crate::exec::fasthash::HashMap;
 use crate::sql::expr::Expr;
 use crate::types::text::FormatCtx;
 use crate::types::{DataType, Value};
@@ -435,6 +436,9 @@ fn slot(
     kind: i16,
     fmt: &FormatCtx,
 ) -> Option<(Arc<Vec<Value>>, Vec<f64>)> {
+    if VALUES_HIDDEN.get() {
+        return None;
+    }
     let sl = s.slots.iter().find(|x| x.kind == kind)?;
     let numbers = sl
         .numbers
@@ -450,6 +454,9 @@ fn slot(
 
 /// `slot`'s values alone (no copy of its numbers made).
 fn slot_vals(s: &ColStats, kind: i16, fmt: &FormatCtx) -> Option<Arc<Vec<Value>>> {
+    if VALUES_HIDDEN.get() {
+        return None;
+    }
     let sl = s.slots.iter().find(|x| x.kind == kind)?;
     match &sl.values {
         Some((ty, vals)) => slot_values(sl, ty, vals, fmt),
@@ -567,6 +574,12 @@ fn cmp_as(a: &Value, b: &Value, ty: &DataType) -> Ordering {
         (Value::Timestamp(t) | Value::Timestamptz(t), Value::Date(d)) => return t.cmp(&date_instant(*d)),
         _ => {}
     }
+    // (An enum's, a composite's, an array's or a range's own order: the operator carries it.)
+    if !a.is_null() && !b.is_null() && ty.own_order()
+        && let Some(Some(c)) = OP_COLL.with(|c| c.borrow().clone())
+    {
+        return crate::types::collation::cmp_values(&c, a, b);
+    }
     cmp(a, b)
 }
 
@@ -617,13 +630,68 @@ pub struct Est<'a> {
 /// scalarltsel, ...): selfuncs.c calls the operator's function on the statistics' values.
 pub struct UserOps<'a> {
     pub ctx: &'a ExecCtx<'a>,
-    /// statistic_proc_security_check's acl_ok: whether a column's statistics may reach a
-    /// function that isn't leakproof (SELECT on it as the user the scan checks as, and no
-    /// row-level security policies on its table).
-    pub acl: &'a dyn Fn(&VarRef) -> bool,
-    /// Expressions with statistics only leakproof functions may see (the index expressions
-    /// of a table the user can't read whole).
-    pub hidden: &'a [(Expr, VarRef)],
+}
+
+thread_local! {
+    /// The function being estimated may not see the statistics' values (statistic_proc_security_check):
+    /// `slot` has none for it. An estimate tells of the values it is made from, by EXPLAIN or by the plan.
+    static VALUES_HIDDEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// acl_ok of the statement's tables as `Planner::rel` found it, where it isn't plain: whether statistics may
+    /// reach a function that isn't leakproof (all_rows_selectable: SELECT as the user the scan checks as, and
+    /// no policies): any (None), or those of these columns only.
+    static READABLE: std::cell::RefCell<HashMap<u32, Option<Vec<bool>>>> = std::cell::RefCell::default();
+}
+
+/// Per-statement scratch back at rest (`scoped::reset_statement_scratch`).
+pub(crate) fn reset_scratch() {
+    VALUES_HIDDEN.set(false);
+    READABLE.with_borrow_mut(HashMap::clear);
+}
+
+/// acl_ok of `table` (`READABLE`): named more than once, for each as the least of them may.
+pub(crate) fn note_readable(table: u32, cols: Option<Vec<bool>>) {
+    READABLE.with_borrow_mut(|r| {
+        let had = r.entry(table).or_insert(None);
+        match (had, cols) {
+            (Some(had), Some(cols)) => had.iter_mut().zip(cols).for_each(|(a, b)| *a &= b),
+            (had, Some(cols)) => *had = Some(cols),
+            (_, None) => {}
+        }
+    });
+}
+
+/// Whether `v`'s statistics may reach any function. (Of a table no scan was planned of, a kept plan's: not if
+/// it has policies.)
+pub(crate) fn readable(v: &VarRef) -> bool {
+    READABLE.with_borrow(|r| match r.get(&v.table.oid) {
+        Some(None) => true,
+        Some(Some(cols)) => v.expr.is_none() && cols.get(v.col) == Some(&true),
+        None => !v.table.rls,
+    })
+}
+
+/// `readable` of statistics on several columns of `t`, by a clause that reads `cols` of them.
+pub(crate) fn all_readable(t: &Table, cols: &[usize]) -> bool {
+    READABLE.with_borrow(|r| match r.get(&t.oid) {
+        Some(None) => true,
+        Some(Some(may)) => !cols.is_empty() && cols.iter().all(|c| may.get(*c) == Some(&true)),
+        None => !t.rls,
+    })
+}
+
+/// Whether the comparisons of a type's btree operator class are leakproof (pg_proc.proleakproof of its
+/// operators' functions and of its support function).
+pub(crate) fn compares_leakproof(ty: &DataType) -> bool {
+    !matches!(
+        ty,
+        DataType::Numeric(_) | DataType::Array(_) | DataType::Enum(..) | DataType::Jsonb | DataType::Row(_) | DataType::Record | DataType::Range(..)
+            | DataType::Multirange(..) | DataType::Base(_) | DataType::TsVector | DataType::TsQuery | DataType::GBox | DataType::Line | DataType::Path | DataType::Aclitem
+    )
+}
+
+/// While the guard lives `v`'s values are hidden, if its type's own comparisons may not see them.
+fn compared(v: &VarRef) -> Option<crate::scoped::CellGuard<bool>> {
+    (!VALUES_HIDDEN.get() && !compares_leakproof(v.ty()) && !readable(v)).then(|| crate::scoped::set(&VALUES_HIDDEN, true, "costs::VALUES_HIDDEN"))
 }
 
 fn nullfrac_of(s: Option<&ColStats>) -> f64 {
@@ -983,6 +1051,10 @@ impl Est<'_> {
 
     /// clause_selectivity.
     pub fn clause(&self, e: &Expr) -> f64 {
+        if !VALUES_HIDDEN.get() && self.hides(e) {
+            let _hidden = crate::scoped::set(&VALUES_HIDDEN, true, "costs::VALUES_HIDDEN");
+            return self.clause(e);
+        }
         match e {
             Expr::And(list) => self.clauses(list),
             Expr::Or(list) => {
@@ -1186,6 +1258,22 @@ impl Est<'_> {
     /// (scalarineqsel), the most common values and the histogram's entries tested with the
     /// operator's function (a histogram not sorted by it: the fraction it accepts). Without
     /// acl_ok only a leakproof function sees them. None: another estimator.
+    /// statistic_proc_security_check: whether clause `e`'s operator may not see the values its column's
+    /// statistics hold.
+    fn hides(&self, e: &Expr) -> bool {
+        use crate::sql::binder::optimize::leakproof_call;
+        let asks = |op: &crate::sql::func::FuncDef, a: &Expr, b: &Expr| {
+            let var = self.var(a).or_else(|| self.var(b));
+            var.is_some_and(|v| !readable(&v)) && !leakproof_call(self.cat, op, &[a, b])
+        };
+        match e {
+            Expr::Call(d, args, _) if args.len() == 2 => asks(d, &args[0], &args[1]),
+            Expr::ArrayOp { left, right, op, .. } => asks(op, left, right),
+            Expr::InList(x, items, _) => items.first().is_some_and(|(i, op)| asks(op, x, i)),
+            _ => false,
+        }
+    }
+
     fn user_op(
         &self,
         u: Option<&UserOps<'_>>,
@@ -1213,15 +1301,9 @@ impl Est<'_> {
             (false, false) => DEFAULT_EQ_SEL,
             (false, true) => 1.0 - DEFAULT_EQ_SEL,
         };
-        let var_of = |e: &Expr| {
-            self.var(e).or_else(|| {
-                let e = strip(e);
-                u?.hidden.iter().find(|(x, _)| x.same_as(e)).map(|(_, v)| v.clone())
-            })
-        };
-        let (var, c, varonleft) = match (var_of(l), self.constant(r)) {
+        let (var, c, varonleft) = match (self.var(l), self.constant(r)) {
             (Some(v), Some(c)) => (v, c, true),
-            _ => match (self.constant(l), var_of(r)) {
+            _ => match (self.constant(l), self.var(r)) {
                 (Some(c), Some(v)) => (v, c, false),
                 _ => return Some(default),
             },
@@ -1247,8 +1329,6 @@ impl Est<'_> {
         if c.is_null() {
             return Some(0.0);
         }
-        let leakproof = crate::sql::binder::optimize::leakproof_procs().contains(&o.func)
-            || self.cat.functions.get(&o.func).is_some_and(|f| f.leakproof);
         let stats = var.stats(self.cat);
         // (Without the means to call the function: as if it may not see them.)
         let Some(u) = u else {
@@ -1265,7 +1345,7 @@ impl Est<'_> {
                 if neg { (1.0 - sel - nullfrac_of(stats)).clamp(0.0, 1.0) } else { sel }
             });
         };
-        let allowed = stats.is_some() && (leakproof || (u.acl)(&var));
+        let allowed = stats.is_some() && !VALUES_HIDDEN.get();
         let cty = if varonleft { d.args[1].clone() } else { d.args[0].clone() };
         let vty = if varonleft { d.args[0].clone() } else { d.args[1].clone() };
         let call = |x: &Value| -> Option<bool> {
@@ -1470,6 +1550,8 @@ impl Est<'_> {
             }
         }
         let ty = a.elem.clone();
+        // (Its elements are compared, calc_arraycontsel: by their type's function.)
+        let _seen = compares_leakproof(&ty).then(|| crate::scoped::set(&VALUES_HIDDEN, false, "costs::VALUES_HIDDEN"));
         items.sort_by(|x, y| cmp_as(x, y, &ty));
         // mcelem_array_contain_overlap_selec.
         let stats = v.stats(self.cat);
@@ -1717,18 +1799,22 @@ impl Est<'_> {
             return 1.0 / v.ndistinct(self.cat).0;
         };
         let nullfrac = s.nullfrac as f64;
-        let mcv = slot(s, 1, self.fmt);
         let Some(c) = c else {
             let (nd, _) = v.ndistinct(self.cat);
             let mut sel = (1.0 - nullfrac) / nd;
-            if let Some((_, nums)) = &mcv
-                && let Some(first) = nums.first()
-                && sel > *first
+            // (How often the most common value occurs, not which it is: var_eq_non_const asks nobody.)
+            if let Some(first) = s.slots.iter().find(|x| x.kind == 1).and_then(|x| x.numbers.as_ref()?.first())
+                && sel > *first as f64
             {
-                sel = *first;
+                sel = *first as f64;
             }
             return sel.clamp(0.0, 1.0);
         };
+        let _hidden = compared(v);
+        if VALUES_HIDDEN.get() {
+            return 1.0 / v.ndistinct(self.cat).0;
+        }
+        let mcv = slot(s, 1, self.fmt);
         if let Some((vals, nums)) = &mcv {
             if let Some(i) = vals
                 .iter()
@@ -1768,6 +1854,7 @@ impl Est<'_> {
         if c.is_null() {
             return 0.0;
         }
+        let _hidden = if hist_ok { compared(v) } else { None };
         let holds = |x: &Value| {
             let o = cmp_as(x, c, v.ty());
             match (gt, eq) {
@@ -1795,7 +1882,7 @@ impl Est<'_> {
         };
         let stacoll = s.slots.iter().find(|x| x.kind == 2).map_or(0, |x| x.coll);
         let hist_ok = hist_ok
-            && (stacoll == 0
+            && (stacoll == 0 || v.ty().own_order()
                 || OP_COLL.with(|c| c.borrow().clone()).is_none_or(|op| {
                     order(crate::types::collation::by_oid(self.cat, stacoll)) == order(op)
                 }));
@@ -2253,6 +2340,8 @@ impl Est<'_> {
             }
         };
         let mut result = if status == PrefixStatus::Exact {
+            // (By the text's equality.)
+            let _seen = crate::scoped::set(&VALUES_HIDDEN, false, "costs::VALUES_HIDDEN");
             self.eq_const(v, Some(&Value::Text(prefix.as_str().into())))
         } else {
             // histogram_selectivity (at least 10 entries, the first and last skipped).
@@ -2306,6 +2395,8 @@ impl Est<'_> {
         let Some(s) = v.stats(self.cat) else {
             return DEFAULT_MATCH_SEL;
         };
+        // (By the text's comparisons, leakproof ones.)
+        let _seen = crate::scoped::set(&VALUES_HIDDEN, false, "costs::VALUES_HIDDEN");
         let pv = Value::Text(prefix.into());
         let mut sel = self.hist_ineq(v, s, &pv, true, true);
         if sel < 0.0 {
@@ -2361,6 +2452,10 @@ fn scalars(v: &Value, lo: &Value, hi: &Value, fmt: &FormatCtx) -> Option<(f64, f
     // (convert_string_datum: under a collation other than C, the strings' strxfrm, ICU's
     // sort keys without their terminating NUL.)
     let coll = OP_COLL.with(|c| c.borrow().clone()).flatten().filter(|c| !c.collate_is_c && !c.bytewise());
+    // (convert_to_scalar knows no enums.)
+    if coll.as_ref().is_some_and(|c| c.labels.is_some()) {
+        return None;
+    }
     if let Some(coll) = coll {
         let x = |s: &str| {
             let mut k = coll.sort_key(s);
