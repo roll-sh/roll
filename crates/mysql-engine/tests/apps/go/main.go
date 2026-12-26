@@ -45,7 +45,7 @@ func must(err error) {
 }
 
 func main() {
-	db, err := gorm.Open(mysql.Open("gorm@tcp(127.0.0.1:3307)/gorm?charset=utf8mb4&parseTime=True&loc=UTC"), &gorm.Config{})
+	db, err := gorm.Open(mysql.Open("gorm:app-pw@tcp(127.0.0.1:3307)/gorm?charset=utf8mb4&parseTime=True&loc=UTC"), &gorm.Config{})
 	must(err)
 	raw, _ := db.DB()
 	raw.SetMaxOpenConns(1)

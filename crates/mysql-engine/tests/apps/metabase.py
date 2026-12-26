@@ -1,7 +1,7 @@
 """Metabase connected to a database: its sync, field scans and questions."""
 import json, os, subprocess as sp, time, urllib.request as u, pymysql, shutil
 H = os.path.expanduser("~"); d = H + "/apps/mb"; shutil.rmtree(d, ignore_errors=True); os.makedirs(d)
-c = pymysql.connect(host="127.0.0.1", port=3307, user="metabase", database="metabase", autocommit=True).cursor()
+c = pymysql.connect(host="127.0.0.1", port=3307, user="metabase", password="app-pw", database="metabase", autocommit=True).cursor()
 for q in ("CREATE TABLE people (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(50), born DATE, city VARCHAR(30), active TINYINT(1), score DOUBLE)", "CREATE TABLE orders (id BIGINT PRIMARY KEY, person_id INT, total DECIMAL(10,2), at DATETIME, meta JSON, FOREIGN KEY (person_id) REFERENCES people (id))",
           "INSERT INTO people (name, born, city, active, score) VALUES ('A','1990-01-01','Rome',1,1.5),('B','1985-05-05','Oslo',0,2.5),('C',NULL,NULL,1,NULL)", "INSERT INTO orders VALUES (1,1,10.5,'2024-01-01 10:00:00','{\"a\": 1}'),(2,1,20,'2024-02-01 11:00:00',NULL),(3,2,5,'2024-02-15 12:00:00','{\"a\": 2}')", "CREATE VIEW big AS SELECT * FROM orders WHERE total > 6"): c.execute(q)
 p = sp.Popen([H + "/apps/rt/jre/bin/java", "-Xmx2g", "-Dorg.quartz.scheduler.instanceId=roll1", "-jar", H + "/apps/rt/metabase.jar"], cwd=d, env={**os.environ, "MB_JETTY_PORT": "8484", "MB_JETTY_HOST": "127.0.0.1", "MB_CHECK_FOR_UPDATES": "false", "MB_ANON_TRACKING_ENABLED": "false", "MB_LOAD_SAMPLE_CONTENT": "false", "MB_PASSWORD_COMPLEXITY": "weak"}, stdout=open(d + "/log", "wb"), stderr=sp.STDOUT)
@@ -18,7 +18,7 @@ try:
             time.sleep(2)
     t = api("GET", "/session/properties")["setup-token"]
     s["X-Metabase-Session"] = api("POST", "/setup", {"token": t, "user": {"first_name": "R", "last_name": "X", "email": "r@example.com", "password": "abc12345", "site_name": "t"}, "prefs": {"site_name": "t", "allow_tracking": False}})["id"]
-    db = api("POST", "/database", {"engine": "mysql", "name": "m", "details": {"host": "127.0.0.1", "port": 3307, "dbname": "metabase", "user": "metabase", "password": "", "ssl": False}})["id"]
+    db = api("POST", "/database", {"engine": "mysql", "name": "m", "details": {"host": "127.0.0.1", "port": 3307, "dbname": "metabase", "user": "metabase", "password": "app-pw", "ssl": False}})["id"]
     api("POST", f"/database/{db}/sync_schema"); api("POST", f"/database/{db}/rescan_values")
     for _ in range(60):
         m = api("GET", f"/database/{db}/metadata")

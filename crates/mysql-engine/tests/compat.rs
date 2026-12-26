@@ -8,7 +8,7 @@
 //! ROLL_COMPAT=check                       roll mysql, in this process: right, or in pending.txt
 //! ROLL_COMPAT=accept                      the same, then writes pending.txt and STATUS.md
 //! ROLL_COMPAT_URL=a,b,c                   several servers share the scripts: faster
-//! ROLL_COMPAT_ONLY=ddl/                   only scripts whose path contains this
+//! ROLL_COMPAT_ONLY=ddl/                   only scripts whose path contains one of these (a,b)
 //! ```
 //!
 //! With an URL each of these drops every database and user of that server.
@@ -45,7 +45,7 @@ fn scripts() -> Vec<(String, PathBuf)> {
             } else if path.extension().is_some_and(|e| e == "sql") {
                 let name = path.strip_prefix(root().join("sql")).unwrap().with_extension("");
                 let name = name.to_str().unwrap().to_string();
-                if name.contains(&only) {
+                if only.split(',').any(|o| name.contains(o)) {
                     out.push((name, path));
                 }
             }
@@ -91,7 +91,13 @@ async fn play(url: &str, statements: &[Statement]) -> Vec<Reply> {
             (slot, Kind::Run | Kind::Waits) => {
                 let mut session = match slot {
                     Some(Slot::Idle(session)) => session,
-                    _ => target::connect(url, "test").await.expect("a connection"),
+                    _ => match target::connect(url, "test").await {
+                        Ok(session) => session,
+                        Err(e) => {
+                            out.push(said(&format!("no connection: {e}")));
+                            continue;
+                        }
+                    },
                 };
                 let s = s.clone();
                 tokio::spawn(async move {

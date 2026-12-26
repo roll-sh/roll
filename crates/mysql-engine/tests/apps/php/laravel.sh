@@ -1,4 +1,4 @@
-set -e; cd ~/apps/www/laravel; export PATH=~/apps/rt/php:$PATH DB_CONNECTION=mysql DB_HOST=127.0.0.1 DB_PORT=3307 DB_DATABASE=laravel DB_USERNAME=laravel DB_PASSWORD= SESSION_DRIVER=database CACHE_STORE=database QUEUE_CONNECTION=database
+set -e; cd ~/apps/www/laravel; export PATH=~/apps/rt/php:$PATH DB_CONNECTION=mysql DB_HOST=127.0.0.1 DB_PORT=3307 DB_DATABASE=laravel DB_USERNAME=laravel DB_PASSWORD=app-pw SESSION_DRIVER=database CACHE_STORE=database QUEUE_CONNECTION=database
 rm -f database/migrations/2030_*; cat > database/migrations/2030_01_01_000000_shop.php <<'P'
 <?php use Illuminate\Database\Migrations\Migration; use Illuminate\Database\Schema\Blueprint; use Illuminate\Support\Facades\Schema;
 return new class extends Migration { public function up(): void {

@@ -3,7 +3,7 @@ from sqlalchemy import *
 from sqlalchemy import inspect
 from sqlalchemy.orm import *
 from sqlalchemy.dialects.mysql import insert, LONGTEXT, TINYINT, ENUM
-e = create_engine("mysql+pymysql://sqlalchemy@127.0.0.1:3307/sqlalchemy?charset=utf8mb4", pool_size=1, pool_pre_ping=True)
+e = create_engine("mysql+pymysql://sqlalchemy:app-pw@127.0.0.1:3307/sqlalchemy?charset=utf8mb4", pool_size=1, pool_pre_ping=True)
 class Base(DeclarativeBase): pass
 class U(Base):
     __tablename__ = "users"; __table_args__ = (CheckConstraint("age >= 0", name="ck_age"), Index("ix_name_age", "name", "age"), {"mysql_engine": "InnoDB", "comment": "people"})

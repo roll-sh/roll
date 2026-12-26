@@ -1,4 +1,4 @@
-set -e; rm -rf ~/apps/node/pr; mkdir -p ~/apps/node/pr; cd ~/apps/node/pr; export DATABASE_URL='mysql://prisma@127.0.0.1:3307/prisma?connection_limit=1' PRISMA_HIDE_UPDATE_MESSAGE=1 CHECKPOINT_DISABLE=1
+set -e; rm -rf ~/apps/node/pr; mkdir -p ~/apps/node/pr; cd ~/apps/node/pr; export DATABASE_URL='mysql://prisma:app-pw@127.0.0.1:3307/prisma?connection_limit=1' PRISMA_HIDE_UPDATE_MESSAGE=1 CHECKPOINT_DISABLE=1
 cat > schema.in <<'P'
 generator client {
  provider = "prisma-client-js"

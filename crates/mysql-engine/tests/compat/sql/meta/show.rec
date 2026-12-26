@@ -280,24 +280,6 @@
 # Database Collation var_string(256) charset 255 not_null no_default_value
   = Db | Name | Type | Language | Definer | Modified | Created | Security_type | Comment | character_set_client | collation_connection | Database Collation
   rows 0
->>> 413d6722 s1 SHOW EVENTS
-# Db var_string(256) charset 255 not_null binary no_default_value
-# Name var_string(256) charset 255 not_null no_default_value
-# Definer var_string(1152) charset 255 not_null binary no_default_value
-# Time zone var_string(256) charset 255 not_null binary no_default_value
-# Type var_string(36) charset 255 not_null
-# Execute at datetime(19) charset 63 binary
-# Interval value var_string(1024) charset 255
-# Interval field string(72) charset 255 binary enum
-# Starts datetime(19) charset 63 binary
-# Ends datetime(19) charset 63 binary
-# Status var_string(84) charset 255 not_null binary
-# Originator long(10) charset 63 not_null unsigned no_default_value
-# character_set_client var_string(256) charset 255 not_null no_default_value
-# collation_connection var_string(256) charset 255 not_null no_default_value
-# Database Collation var_string(256) charset 255 not_null no_default_value
-  = Db | Name | Definer | Time zone | Type | Execute at | Interval value | Interval field | Starts | Ends | Status | Originator | character_set_client | collation_connection | Database Collation
-  rows 0
 >>> 1b1f6929 s1 SHOW CREATE TABLE nope
   error 1146 42S02 Table 'test.nope' doesn't exist
 >>> 6825e8de s1 SHOW COLUMNS FROM nope

@@ -8,6 +8,7 @@ s2: SELECT @@socket, @@max_allowed_packet, @@wait_timeout;
 s1 leaves;
 s2: SELECT @@version, @@GLOBAL.version;
 s2: SELECT @@lower_case_table_names;
+s2 leaves;
 s3: USE `prisma`;
 s4: USE `prisma`;
 s3 leaves;
@@ -141,8 +142,10 @@ s4: CREATE TABLE `_PostToTag` (
 s4: ALTER TABLE `Post` ADD CONSTRAINT `Post_authorId_fkey` FOREIGN KEY (`authorId`) REFERENCES `User`(`id`) ON DELETE CASCADE ON UPDATE CASCADE;
 s4: ALTER TABLE `_PostToTag` ADD CONSTRAINT `_PostToTag_A_fkey` FOREIGN KEY (`A`) REFERENCES `Post`(`id`) ON DELETE CASCADE ON UPDATE CASCADE;
 s4: ALTER TABLE `_PostToTag` ADD CONSTRAINT `_PostToTag_B_fkey` FOREIGN KEY (`B`) REFERENCES `Tag`(`id`) ON DELETE CASCADE ON UPDATE CASCADE;
+s4 leaves;
 s5: USE `prisma`;
 s6: USE `prisma`;
+s6 leaves;
 s5 leaves;
 s7: USE `prisma`;
 s8: USE `prisma`;
@@ -159,8 +162,10 @@ s8: CREATE TABLE _prisma_migrations (
     applied_steps_count     INTEGER UNSIGNED NOT NULL DEFAULT 0
 ) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 s8: INSERT INTO `_prisma_migrations` (`id`,`checksum`,`logs`,`started_at`,`finished_at`,`migration_name`) VALUES ('03284f76-e16a-42fb-b85b-759e50c6b247','bebbff4b994614eed02508fe8bc684f6d0a666c53fc84ef14e905d0f42d93691','','2026-12-26 08:42:45.504462','2026-12-26 08:42:45.504462','1_init');
+s8 leaves;
 s9: USE `prisma`;
 s10: USE `prisma`;
+s10 leaves;
 s9 leaves;
 s11: USE `prisma`;
 s12: USE `prisma`;
@@ -288,6 +293,7 @@ s14: SELECT routine_name AS name,
             FROM information_schema.routines
             WHERE ROUTINE_SCHEMA = 'prisma_migrate_shadow_db_848e5232-1afa-49c8-ae81-296af64d8d59'
             AND ROUTINE_TYPE = 'PROCEDURE';
+s14 leaves;
 s12: DROP DATABASE IF EXISTS `prisma_migrate_shadow_db_848e5232-1afa-49c8-ae81-296af64d8d59`;
 s12: CREATE DATABASE `prisma_migrate_shadow_db_c2e2b28f-129e-445a-9ce0-dc14fa664121`;
 s15: USE `prisma_migrate_shadow_db_c2e2b28f-129e-445a-9ce0-dc14fa664121`;
@@ -326,6 +332,7 @@ s16: -- AddForeignKey
 ALTER TABLE `_PostToTag` ADD CONSTRAINT `_PostToTag_A_fkey` FOREIGN KEY (`A`) REFERENCES `Post`(`id`) ON DELETE CASCADE ON UPDATE CASCADE;
 s16: -- AddForeignKey
 ALTER TABLE `_PostToTag` ADD CONSTRAINT `_PostToTag_B_fkey` FOREIGN KEY (`B`) REFERENCES `Tag`(`id`) ON DELETE CASCADE ON UPDATE CASCADE;
+s16 leaves;
 s12: DROP DATABASE IF EXISTS `prisma_migrate_shadow_db_c2e2b28f-129e-445a-9ce0-dc14fa664121`;
 s12: SELECT GET_LOCK('prisma_migrate', 10);
 -- volatile: create_time update_time created last_altered modified definer data_free table_rows starts
@@ -358,17 +365,22 @@ ALTER TABLE `User` ADD COLUMN `nick` VARCHAR(191) NOT NULL DEFAULT 'n',
     MODIFY `name` VARCHAR(120) NULL;
 s12: UPDATE `_prisma_migrations` SET `applied_steps_count` = (`applied_steps_count` + 1) WHERE `id` = '67344149-001e-4ada-b96c-5ad6e509bf81';
 s12: UPDATE `_prisma_migrations` SET `finished_at` = '2026-12-26 08:42:57.723551' WHERE `id` = '67344149-001e-4ada-b96c-5ad6e509bf81';
+s12 leaves;
 s17: USE `prisma`;
 s18: USE `prisma`;
+s18 leaves;
 s17 leaves;
 s19: USE `prisma`;
 s20: USE `prisma`;
+s20 leaves;
 s19 leaves;
 s21: USE `prisma`;
 s22: USE `prisma`;
+s22 leaves;
 s21 leaves;
 s23: USE `prisma`;
 s24: USE `prisma`;
+s24 leaves;
 s23 leaves;
 s25: USE `prisma`;
 s26: USE `prisma`;
@@ -429,13 +441,16 @@ ALTER TABLE `User` ADD COLUMN `nick` VARCHAR(191) NOT NULL DEFAULT 'n',
     MODIFY `name` VARCHAR(120) NULL;
 s26: UPDATE `_prisma_migrations` SET `applied_steps_count` = (`applied_steps_count` + 1) WHERE `id` = 'dd16a287-cd27-4789-8db4-0d61f418e39a';
 s26: UPDATE `_prisma_migrations` SET `finished_at` = '2026-12-26 08:43:33.197463' WHERE `id` = 'dd16a287-cd27-4789-8db4-0d61f418e39a';
+s26 leaves;
 s27: USE `prisma`;
 s28: USE `prisma`;
+s28 leaves;
 s27 leaves;
 s29: USE `prisma`;
 s30: USE `prisma`;
 s29 leaves;
 s30: SELECT GET_LOCK('prisma_migrate', 10);
+s30 leaves;
 s31: USE `prisma`;
 s32: USE `prisma`;
 s31 leaves;
@@ -487,3 +502,4 @@ s32: COMMIT;
 s32: BEGIN;
 s32: INSERT INTO `prisma`.`User` (`id`,`email`,`nick`,`role`,`score`,`balance`,`big`,`createdAt`,`updatedAt`) VALUES (NULL,'b@x.io','n','USER','0','0',0,'2026-12-26 08:43:37.210000','2026-12-26 08:43:37.210000');
 s32: ROLLBACK;
+s32 leaves;

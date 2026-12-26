@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
-"""run.sh's: runs applications at once, each with a user and a database of its own name (no password).
+"""run.sh's: runs applications at once, each with a user and a database of its own name (password app-pw).
 capture.py check|capture PORT OUT_DIR name=command ...   `capture` turns the server's general log on (convert.py reads it)."""
 import os, subprocess as sp, sys
 import pymysql
 mode, port, out, apps = sys.argv[1], int(sys.argv[2]), sys.argv[3], dict(a.split("=", 1) for a in sys.argv[4:])
-c = pymysql.connect(host="127.0.0.1", port=port, user="root", autocommit=True, charset="utf8mb4").cursor()
+c = pymysql.connect(host="127.0.0.1", port=port, user="root", password=os.environ.get("ROLL_ROOT_PASSWORD", ""), autocommit=True, charset="utf8mb4").cursor()
+ours = "ROLL_ROOT_PASSWORD" in os.environ  # Its users aren't made in SQL.
 if mode == "capture":
     for q in ("SET GLOBAL general_log=OFF", "SET GLOBAL log_output='TABLE'", "TRUNCATE mysql.general_log"): c.execute(q)
 for a in apps:
     c.execute(f"DROP DATABASE IF EXISTS `{a}`"); c.execute(f"CREATE DATABASE `{a}`")
-    c.execute(f"DROP USER IF EXISTS '{a}'@'%'"); c.execute(f"CREATE USER '{a}'@'%' IDENTIFIED BY ''"); c.execute(f"GRANT ALL ON *.* TO '{a}'@'%'")
+    if not ours: c.execute(f"DROP USER IF EXISTS '{a}'@'%'"); c.execute(f"CREATE USER '{a}'@'%' IDENTIFIED BY 'app-pw'"); c.execute(f"GRANT ALL ON *.* TO '{a}'@'%'")
 if mode == "capture": c.execute("SET GLOBAL general_log=ON")
 ps = {a: sp.Popen(["bash", "-c", cmd], stdout=open(f"{out}/{a}.out", "wb"), stderr=sp.STDOUT, stdin=sp.DEVNULL) for a, cmd in apps.items()}
 wrong = 0

@@ -1,8 +1,10 @@
 #!/bin/bash
-# Applications people really run, on a MySQL server without a root password at 127.0.0.1:PORT. Linux x86-64; needs node, python3
+# Applications people really run, on the real MySQL without a root password at 127.0.0.1:PORT, or on roll mysql with one. Linux x86-64; needs node, python3
 # and curl, no root. Everything else is downloaded into ~/apps, nothing of it into the repository.
 #   run.sh setup                    the runtimes and the applications (some minutes, 6 GB)
 #   run.sh check PORT [name ...]    runs them against PORT: which work
+#                                   Roll mysql: ROLL_ROOT_PASSWORD=root run.sh check 5180 beside
+#                                   cargo run -p mysql-server --example serve -- 127.0.0.1:5180 $(run.sh users)
 #   run.sh capture PORT [name ...]  the same against the real 8.4.13, then what each sent, from its general log, as scripts for
 #                                   tests/compat/sql/apps in ~/apps/scripts (read them before they go there)
 # The command line tools (`tools`) are the real server's, in ~/ref/mysql (libraries beside them in lib).
@@ -42,8 +44,9 @@ declare -A APPS=(
   [sqlalchemy]="~/apps/py/bin/python $S/py/alchemy.py" [django]="bash $S/py/djangoapp.sh" [gorm]="~/apps/gorm/app" [rails]="ruby_ $R/ruby/bin/ruby $S/ruby/rails.rb"
   [wordpress]="bash $S/php/wordpress.sh" [laravel]="bash $S/php/laravel.sh" [pma]="bash $S/php/pma.sh" [tools]="bash $S/tools.sh" [metabase]="~/apps/py/bin/python $S/metabase.py")
 
+[ "$1" = users ] && { echo -n root:root; printf ' %s:app-pw' "${!APPS[@]}"; echo ' driver:p@ss:w/ord'; exit; }
 [ "$1" = setup ] && { setup; exit; }
-MODE=$1 PORT=$2; shift 2 || { sed -n '2,9p' "$0"; exit 2; }
+MODE=$1 PORT=$2; shift 2 || { sed -n '2,11p' "$0"; exit 2; }
 # The programs name port 3307.
 rm -rf $S && mkdir -p $S ~/apps/out && cp -r . $S/ && grep -rl 3307 $S | xargs sed -i "s/3307/$PORT/g" && cp $S/node/* ~/apps/node/
 [ $# = 0 ] && set -- "${!APPS[@]}"

@@ -1,6 +1,7 @@
 #!/bin/bash
 # Real drivers against a server of ours or the real one, each compared with what it printed against MySQL 8.4.13:
-#   run.sh HOST PORT [record] [node|python|go|java ...]      as root without a password it makes a database for each.
+#   run.sh HOST PORT [record] [node|python|go|java ...]      as root (ROLL_ROOT_PASSWORD) it makes a database for each.
+#   Roll mysql: the example `serve` with the users of ../apps/run.sh users.
 # Downloads the drivers (npm, PyPI, Go's proxy, Maven Central) into ~/.cache/roll-mysql-drivers; needs node, python3, go and java (17+).
 cd "$(dirname "$0")" || exit 1; HERE=$PWD H=$1 P=$2; shift 2; [ "$1" = record ] && { RECORD=1; shift; }
 W=${ROLL_DRIVERS_DIR:-$HOME/.cache/roll-mysql-drivers}; mkdir -p "$W/node" "$W/go" "$W/java" "$W/out"; wrong=0
@@ -11,12 +12,13 @@ java_() { cd "$W/java" && J=mysql-connector-j-9.5.0.jar && { [ -f $J ] || curl -
 [ -x "$W/py/bin/python" ] || { python3 -m venv "$W/py" && "$W/py/bin/pip" -q install pymysql==1.1.2 cryptography mysql-connector-python==9.5.0; }
 names=(${@:-node python go java})
 "$W/py/bin/python" - "$H" "$P" "${names[@]}" <<'S' || exit 1
-import sys, pymysql
-c = pymysql.connect(host=sys.argv[1], port=int(sys.argv[2]), user="root", charset="utf8mb4", autocommit=True).cursor()
+import os, sys, pymysql
+c = pymysql.connect(host=sys.argv[1], port=int(sys.argv[2]), user="root", password=os.environ.get("ROLL_ROOT_PASSWORD", ""), charset="utf8mb4", autocommit=True).cursor()
 for name in sys.argv[3:]:
     for q in open("setup.sql", encoding="utf8").read().replace("drivers", "drivers_" + name).split(";\n"):
-        if q.strip(): c.execute(q)
-c.execute("SET GLOBAL local_infile = 1")
+        if q.strip() and not ("USER" in q[:12] or q.startswith("GRANT")) or "ROLL_ROOT_PASSWORD" not in os.environ and q.strip(): c.execute(q)
+try: c.execute("SET GLOBAL local_infile = 1")
+except pymysql.Error as e: print("local_infile:", e)
 S
 for d in "${names[@]}"; do (D=drivers_$d; ${d}_ >"$W/out/$d.txt" 2>&1 || echo "ended with $?" >>"$W/out/$d.txt") & done; wait
 for d in "${names[@]}"; do

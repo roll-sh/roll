@@ -3,7 +3,7 @@ cat >> site1/__init__.py <<'P'
 import pymysql; pymysql.version_info = (2, 2, 7, "final", 0); pymysql.__version__ = "2.2.7"; pymysql.install_as_MySQLdb()
 P
 cat >> site1/settings.py <<'P'
-INSTALLED_APPS += ["shopapp"]; DATABASES = {"default": {"ENGINE": "django.db.backends.mysql", "NAME": "django", "USER": "django", "HOST": "127.0.0.1", "PORT": "3307"}}; USE_TZ = True
+INSTALLED_APPS += ["shopapp"]; DATABASES = {"default": {"ENGINE": "django.db.backends.mysql", "NAME": "django", "USER": "django", "PASSWORD": "app-pw", "HOST": "127.0.0.1", "PORT": "3307"}}; USE_TZ = True
 P
 cat > shopapp/models.py <<'P'
 from django.db import models

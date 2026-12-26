@@ -173,9 +173,15 @@
   = k
   2
   rows 1
->>> a49dcd3f s2 ALTER TABLE t ADD COLUMN z INT DEFAULT 7
-  no answer in time
 >>> 0a3a670f s1 COMMIT
+  ok 0
+>>> 4f0d04ff s1 START TRANSACTION WITH CONSISTENT SNAPSHOT
+  ok 0
+>>> 3f5cd27f s2 ALTER TABLE t ADD COLUMN z INT DEFAULT 7, ALGORITHM=INPLACE
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> efa31d22 s1 SELECT k FROM t WHERE id = 30
+  error 1412 HY000 Table definition has changed, please retry transaction
+>>> 093a657c s1 COMMIT
   ok 0
 >>> 1402ff0c s1 SELECT * FROM t WHERE id = 30
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
@@ -193,18 +199,18 @@
   8
   rows 1
 >>> ec0c2e85 s2 ALTER TABLE t DROP COLUMN z
-  still waits for its last answer
+  waits
 >>> c1321cc3 s3 SELECT COUNT(*) FROM t
-# COUNT(*) longlong(21) charset 63 not_null binary
-  = COUNT(*)
-  8
-  rows 1
->>> 093a657c s1 COMMIT
+  waits
+>>> 103a7081 s1 COMMIT
   ok 0
 >>> 8570708b s2 
   ok 0 Records: 0  Duplicates: 0  Warnings: 0
 >>> 996e46da s3 
-  has nothing to finish
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  8
+  rows 1
 >>> e34daf70 s1 LOCK TABLES t READ
   ok 0
 >>> 98b217ef s1 SELECT COUNT(*) FROM t
@@ -213,7 +219,7 @@
   8
   rows 1
 >>> 89953d7e s1 INSERT INTO t VALUES (60, 60, 60)
-  error 1136 21S01 Column count doesn't match value count at row 1
+  error 1099 HY000 Table 't' was locked with a READ lock and can't be updated
 >>> f185d4e3 s2 SELECT COUNT(*) FROM t
 # COUNT(*) longlong(21) charset 63 not_null binary
   = COUNT(*)
@@ -224,7 +230,7 @@
 >>> 5170328d s1 UNLOCK TABLES
   ok 0
 >>> 84706ef8 s2 
-  error 1136 21S01 Column count doesn't match value count at row 1
+  ok 1
 >>> 5ff0ed83 s1 LOCK TABLES t WRITE
   ok 0
 >>> b002bc63 s1 CREATE TABLE other (a INT)
@@ -238,7 +244,7 @@
 >>> 83706d65 s2 
 # COUNT(*) longlong(21) charset 63 not_null binary
   = COUNT(*)
-  8
+  9
   rows 1
 >>> e8638189 s2 SELECT GET_LOCK('l', 0), IS_USED_LOCK('l') = CONNECTION_ID()
 # GET_LOCK('l', 0) longlong(1) charset 63 binary

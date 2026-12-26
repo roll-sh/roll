@@ -48,6 +48,10 @@ for a in apps:
             arg = arg.rstrip(";").rstrip()
             if delimited: lines.append(f"DELIMITER //\n{s}: {arg}//\nDELIMITER ")
             else: lines.append(f"{hint}{s}: {arg}")
+    # A program that just ended says no Quit: its connection goes after its last statement, with its locks.
+    for s in names.values():
+        mine = [n for n, l in enumerate(lines) if re.match(rf"(--.*\n|DELIMITER //\n)*{s}(:| leaves)", l)]
+        if mine and not lines[mine[-1]].endswith(" leaves"): lines.insert(mine[-1] + 1, f"{s} leaves")
     body = ";\n".join(lines) + ";\n"
     open(f"{out}/{a}.sql", "w", errors="replace").write(body)
     print(a, len(names), "connections", len(lines), "statements", skipped, "left out", len(body), "bytes")

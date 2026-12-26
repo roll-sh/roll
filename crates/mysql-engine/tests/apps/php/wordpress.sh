@@ -1,5 +1,5 @@
 set -e; cd ~/apps/www/wordpress; rm -f wp-config.php; export PATH=~/apps/rt/php:$PATH; W="php ~/apps/rt/wp.phar --allow-root --skip-packages"; W="php -d memory_limit=512M $HOME/apps/rt/wp.phar"
-$W config create --dbname=wordpress --dbuser=wordpress --dbpass= --dbhost=127.0.0.1:3307 --skip-check --force; $W config set DISABLE_WP_CRON true --raw; $W config set WP_HTTP_BLOCK_EXTERNAL true --raw
+$W config create --dbname=wordpress --dbuser=wordpress --dbpass=app-pw --dbhost=127.0.0.1:3307 --skip-check --force; $W config set DISABLE_WP_CRON true --raw; $W config set WP_HTTP_BLOCK_EXTERNAL true --raw
 $W core install --url=http://127.0.0.1:8181 --title=T --admin_user=root --admin_password=pw --admin_email=r@x.io --skip-email
 for i in 1 2 3; do $W post create --post_title="Post $i" --post_content="body $i" --post_status=publish --tags_input=a,b --post_category=1; done
 $W post meta update 4 k v; $W post update 4 --post_title='It'"'"'s'; $W comment create --comment_post_ID=4 --comment_content=hi --comment_author=me; $W term create category news --slug=news; $W user create bob b@x.io --role=editor; $W option update blogdescription new
