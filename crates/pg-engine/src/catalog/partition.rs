@@ -10,6 +10,13 @@ use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::sync::Arc;
 
+/// Whether rows of partitioned table `t` are where an older build's order or hash put them, new ones
+/// with them: nothing is pruned by its key (`PartLevel::old_order`), and its partitions' own bounds, as
+/// this build reads them, would refuse the rows.
+pub fn keeps_old_places(cat: &super::Catalog, t: &super::Table) -> bool {
+    cat.partition_old_order.contains(&t.oid) || key_collations(cat, t).iter().flatten().any(|c| c.legacy_hash)
+}
+
 /// The collations a partition key's columns compare under (`partcollation`): an explicit
 /// COLLATE, else the column's, or the order of the column's type (`collation::for_type`); None
 /// where values compare as they are.
@@ -18,32 +25,43 @@ pub fn key_collations(cat: &super::Catalog, t: &super::Table) -> Vec<Option<Arc<
         return Vec::new();
     };
     let old_order = crate::storage::keys::legacy_index_keys() || cat.partition_old_order.contains(&t.oid);
+    let coll = |i: usize, k: &PartKeyCol| {
+        // A made btree operator class whose comparison function is a made one: bounds
+        // and keys compare by calling it.
+        if let Some(f) = cat.btree_support_function(t, i) {
+            return comparator(f);
+        }
+        if !k.ty.collatable() {
+            // (Enums, composites, arrays and ranges by their own.)
+            return (!old_order).then(|| crate::types::collation::for_type(cat, &k.ty)).flatten();
+        }
+        // (No collation of its own: the database default's.)
+        let name = k
+            .collation
+            .clone()
+            .or_else(|| k.col.and_then(|i| t.columns.get(i)).and_then(|c| c.collation.clone()))
+            .unwrap_or_else(|| "default".into());
+        let c = crate::types::collation::by_name(cat, &name)?;
+        match &k.ty {
+            // (bpchar without its trailing spaces; a hash key's hash drops them itself.)
+            DataType::Array(_) | DataType::Bpchar(_) if !old_order && key.strategy != PartStrategy::Hash => {
+                crate::types::collation::for_strings(c, &k.ty)
+            }
+            _ => Some(c).filter(|c| !c.bytewise() || !c.deterministic),
+        }
+    };
     key.cols
         .iter()
         .enumerate()
         .map(|(i, k)| {
-            // A made btree operator class whose comparison function is a made one: bounds
-            // and keys compare by calling it.
-            if let Some(f) = cat.btree_support_function(t, i) {
-                return comparator(f);
-            }
-            if !k.ty.collatable() {
-                // (Enums, composites, arrays and ranges by their own.)
-                return (!old_order).then(|| crate::types::collation::for_type(cat, &k.ty)).flatten();
-            }
-            // (No collation of its own: the database default's.)
-            let name = k
-                .collation
-                .clone()
-                .or_else(|| k.col.and_then(|i| t.columns.get(i)).and_then(|c| c.collation.clone()))
-                .unwrap_or_else(|| "default".into());
-            let c = crate::types::collation::by_name(cat, &name)?;
-            match &k.ty {
-                // (bpchar without its trailing spaces; a hash key's hash drops them itself.)
-                DataType::Array(_) | DataType::Bpchar(_) if !old_order && key.strategy != PartStrategy::Hash => {
-                    crate::types::collation::for_strings(c, &k.ty)
+            let c = coll(i, k);
+            // (Hashed as before: said by the collation, which goes wherever the key is hashed.)
+            match key.strategy == PartStrategy::Hash && key.hash < KEY_HASH && rehashed(&k.ty, c.as_ref().is_some_and(|c| !c.deterministic)) {
+                true => {
+                    let c = c.or_else(|| crate::types::collation::by_name(cat, "C"))?;
+                    Some(Arc::new(c.hashed_as_before()))
                 }
-                _ => Some(c).filter(|c| !c.bytewise() || !c.deterministic),
+                false => c,
             }
         })
         .collect()
@@ -292,6 +310,150 @@ pub struct PartKeyCol {
 pub struct PartKey {
     pub strategy: PartStrategy,
     pub cols: Vec<PartKeyCol>,
+    /// How HASH partitions' rows are routed: 1 (`KEY_HASH`) hashes equal values alike and every
+    /// value by what it holds; 0, a table's from before, some types not (`rehashed`): its rows stay
+    /// where they are, new ones follow them, and nothing is pruned by it (`PartLevel::old_order`).
+    #[serde(default)]
+    pub hash: u32,
+}
+
+/// `PartKey::hash` of a new table.
+pub const KEY_HASH: u32 = 1;
+
+/// Whether a hash partition key of type `ty`, under nondeterministic collation `nondet` or none, was
+/// hashed otherwise before `KEY_HASH`: a bpchar with its trailing spaces under such a collation, so
+/// equal ones went to different partitions; a range, a composite and an extension's type not at
+/// all, so all went to one.
+fn rehashed(ty: &DataType, nondet: bool) -> bool {
+    match ty {
+        DataType::Bpchar(_) => nondet,
+        DataType::Array(e) => rehashed(e, nondet),
+        DataType::Range(_) | DataType::Multirange(_) | DataType::Row(_) => true,
+        DataType::Base(b) => b.ext != 0,
+        _ => false,
+    }
+}
+
+/// The hash of `v`, not NULL, of type `ty` compared under `coll`, as PostgreSQL's hash support
+/// functions make it of its parts (hash_range_extended, hash_record_extended, hash_array_extended,
+/// hashbpcharextended). None: a type without one.
+fn deep_hash(v: &Value, ty: &DataType, coll: Option<&Collation>) -> Option<u64> {
+    let rotate = |v: u64| ((v << 1) & 0xffff_fffe_ffff_fffe) | ((v >> 31) & 0x0000_0001_0000_0001);
+    let step = |h: u64, x: u64| (h << 5).wrapping_sub(h).wrapping_add(x);
+    let range = |r: &crate::types::range::Range, sub: &DataType| -> Option<u64> {
+        let flags = match r.empty {
+            true => 0x01,
+            false => {
+                u32::from(r.lower_inc) << 1 | u32::from(r.upper_inc) << 2 | u32::from(r.lower.is_none()) << 3 | u32::from(r.upper.is_none()) << 4
+            }
+        };
+        let bound = |b: &Option<Value>| match b {
+            Some(v) if !r.empty => deep_hash(v, sub, coll),
+            _ => Some(0),
+        };
+        let h = crate::types::hash::hash_uint32_extended(flags, PARTITION_SEED) ^ bound(&r.lower)?;
+        Some(rotate(h) ^ bound(&r.upper)?)
+    };
+    match (v, ty) {
+        (Value::Text(s), _) if let Some(c) = coll.filter(|c| !c.deterministic && c.labels.is_none()) => {
+            let s = if matches!(ty, DataType::Bpchar(_)) { crate::types::text::bpchar_trim(s) } else { s };
+            Some(hash_bytes_extended(&c.key(s), PARTITION_SEED))
+        }
+        (Value::Array(a), DataType::Array(e)) => a.items.iter().try_fold(1, |h, x| {
+            Some(step(h, if x.is_null() { 0 } else { deep_hash(x, e, coll)? }))
+        }),
+        (Value::Range(r), DataType::Range(t)) => range(r, &t.subtype),
+        (Value::Multirange(m), DataType::Multirange(t)) => m.iter().try_fold(1, |h, r| Some(step(h, range(r, &t.subtype)?))),
+        (Value::Record(fields), DataType::Row(t)) => fields.iter().zip(&t.fields).enumerate().try_fold(0, |h, (i, (x, (_, t)))| {
+            let coll = coll.and_then(|c| c.fields.as_ref()).and_then(|f| f.get(i)?.as_deref());
+            Some(step(h, if x.is_null() { 0 } else { deep_hash(x, t, coll)? }))
+        }),
+        (Value::Ext(kind, b), _) => crate::ext::types::hash_extended(*kind, b, PARTITION_SEED),
+        _ => value_hash(v, ty, PARTITION_SEED),
+    }
+}
+
+/// The key columns of HASH partitioned table `t` no value of which can be hashed, each with what
+/// hash_record_extended, hash_array_extended or hash_range_extended says of it: a part of the
+/// type has no extended hash function. (A table hashed as before `KEY_HASH` takes them still.)
+pub fn unhashable(cat: &super::Catalog, t: &super::Table, path: &[String]) -> Vec<(usize, String)> {
+    let Some(key) = t.partkey.as_ref().filter(|k| k.strategy == PartStrategy::Hash && k.hash >= KEY_HASH) else {
+        return Vec::new();
+    };
+    let of = |k: &PartKeyCol| k.opclass.is_none().then(|| lacking_part(cat, &k.ty, k.col.and_then(|i| t.columns.get(i)?.domain), path)).flatten();
+    key.cols.iter().enumerate().filter_map(|(i, k)| Some((i, of(k)?))).collect()
+}
+
+/// `unhashable`'s error for `key`, a row's.
+pub fn check_hashable(lacking: &[(usize, String)], key: &[Value]) -> crate::Result<()> {
+    match lacking.iter().find(|(i, _)| key.get(*i).is_some_and(|v| !v.is_null())) {
+        Some((_, e)) => Err(crate::error::Error::new(crate::error::code::UNDEFINED_FUNCTION, e.clone())),
+        None => Ok(()),
+    }
+}
+
+/// Which part of a value of type `ty`, declared as `domain` (or an array of one), has no extended
+/// hash function.
+fn lacking_part(cat: &super::Catalog, ty: &DataType, domain: Option<u32>, path: &[String]) -> Option<String> {
+    let lacks = |part: &DataType, domain: Option<u32>, what: &str| {
+        // (The type cache looks for a range's hash function, and not through a domain.)
+        let ranged = matches!(part, DataType::Range(_) | DataType::Multirange(_)) && domain.is_some();
+        let hashed = !ranged
+            && match part {
+                DataType::Row(_) | DataType::Array(_) | DataType::Range(_) | DataType::Multirange(_) => lacking_part(cat, part, domain, path).is_none(),
+                DataType::Base(b) if b.ext != 0 => crate::ext::types::has_extended_hash(b.ext),
+                _ => has_hash_class(cat, part),
+            };
+        (!hashed).then(|| format!("could not identify {what} hash function for type {}", cat.format_type(&part.without_typmod(), domain, path)))
+    };
+    match ty {
+        DataType::Row(r) => {
+            let domains = cat.row_field_domains(r).unwrap_or_default();
+            r.fields.iter().enumerate().find_map(|(i, (_, t))| lacks(t, domains.get(i).copied().flatten(), "an extended"))
+        }
+        DataType::Array(e) => {
+            let of = domain.and_then(|d| match cat.domain_type(d)? {
+                (d, true) => Some(d.oid),
+                (d, false) => cat.domain_array_base(d).and_then(|a| Some(cat.domain_type(a)?.0.oid)),
+            });
+            lacks(e, of, "an extended")
+        }
+        DataType::Range(r) | DataType::Multirange(r) => lacks(&r.subtype, r.subtype_domain, "a"),
+        _ => None,
+    }
+}
+
+/// Hash partitioned table `t`, whose rows were where an older build put them and which holds none now,
+/// with the hash of a new one. None: it has that, or its key couldn't be hashed by it.
+pub fn with_key_hash(cat: &super::Catalog, t: &super::Table) -> Option<super::Table> {
+    let key = t.partkey.as_ref().filter(|k| k.strategy == PartStrategy::Hash)?;
+    if !keeps_old_places(cat, t) || key.cols.iter().any(|k| lacks_function_2(&k.ty)) {
+        return None;
+    }
+    let mut new = t.clone();
+    new.partkey = Some(PartKey { hash: KEY_HASH, ..key.clone() });
+    unhashable(cat, &new, &[]).is_empty().then_some(new)
+}
+
+/// Whether type `ty` has a default hash operator class. (int2vector's is array_ops: it is an array.)
+pub fn has_hash_class(cat: &super::Catalog, ty: &DataType) -> bool {
+    matches!(ty, DataType::Int2Vector) || cat.default_opclass(405, ty) != 0
+}
+
+/// Whether the default hash operator class of `ty` has no FUNCTION 2, which hash partitions ask for.
+pub fn lacks_function_2(ty: &DataType) -> bool {
+    matches!(ty, DataType::Base(b) if b.ext != 0 && !crate::ext::types::has_extended_hash(b.ext))
+}
+
+/// Whether a value of type `ty` holds an enum's.
+pub fn holds_enum(ty: &DataType) -> bool {
+    match ty {
+        DataType::Enum(..) => true,
+        DataType::Array(e) => holds_enum(e),
+        DataType::Range(r) | DataType::Multirange(r) => holds_enum(&r.subtype),
+        DataType::Row(r) => r.fields.iter().any(|(_, t)| holds_enum(t)),
+        _ => false,
+    }
 }
 
 impl PartKey {
@@ -426,6 +588,13 @@ pub fn row_hash(key: &[Value], types: &[DataType]) -> u64 {
         if *ty == DataType::Void {
             if let Some(x) = v.as_i64() {
                 h = combine64(h, x as u64);
+            }
+            continue;
+        }
+        let coll = key_coll(i);
+        if !coll.as_ref().is_some_and(|c| c.legacy_hash) && rehashed(ty, coll.as_ref().is_some_and(|c| !c.deterministic)) {
+            if let Some(x) = deep_hash(v, ty, coll.as_deref()) {
+                h = combine64(h, x);
             }
             continue;
         }

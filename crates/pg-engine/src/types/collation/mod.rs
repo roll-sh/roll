@@ -166,6 +166,9 @@ pub struct Collation {
     /// collation's own `deterministic` and oid; this one's `deterministic` is false (equal
     /// values can differ in bytes).
     trims: Option<(bool, u32)>,
+    /// A hash partition key's, of a table made before `partition::PartKey::hash`: its rows were
+    /// routed by the hash before (`partition::row_hash`).
+    pub legacy_hash: bool,
 }
 
 /// `builtin_validate_locale`'s canonical names.
@@ -235,6 +238,7 @@ impl Collation {
             fields: None,
             labels: None,
             trims: None,
+            legacy_hash: false,
         })
     }
 
@@ -266,7 +270,13 @@ impl Collation {
             fields: Some(fields.into()),
             labels: None,
             trims: None,
+            legacy_hash: false,
         }))
+    }
+
+    /// This one, for a hash partition key whose rows went by the hash before (`legacy_hash`).
+    pub fn hashed_as_before(&self) -> Collation {
+        Collation { legacy_hash: true, ..self.clone() }
     }
 
     /// enum_cmp: the values of enum `labels.oid` by their labels' places (`EnumType::order`).
@@ -283,6 +293,7 @@ impl Collation {
             fields: None,
             labels: Some(Arc::new(labels)),
             trims: None,
+            legacy_hash: false,
         }
     }
 

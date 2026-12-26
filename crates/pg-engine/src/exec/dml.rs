@@ -510,6 +510,7 @@ pub fn route_row(routing: &PartRouting, row: &[Value], ctx: &ExecCtx) -> Result<
     loop {
         let r = &*at;
         let key: Vec<Value> = r.key.iter().map(|e| eval(e, row, ctx)).collect::<Result<_>>()?;
+        crate::catalog::partition::check_hashable(&r.unhashable, &key)?;
         let found = {
             let _g = crate::catalog::partition::under(r.colls.clone());
             crate::catalog::partition::compared(Ok(crate::catalog::partition::route(r.parts.iter().map(|(b, _)| b), &key, &r.types)))?
@@ -1191,6 +1192,20 @@ pub(crate) fn misplaced_rows(leaf: &Arc<Table>, parent: u32, ctx: &ExecCtx) -> R
         n += u64::from(!fits);
     }
     Ok(n)
+}
+
+/// Whether none of `tables` has a row, as far as can be told: not of a foreign one.
+pub(crate) fn hold_no_row<'t>(mut tables: impl Iterator<Item = &'t Arc<Table>>, ctx: &ExecCtx) -> Result<bool> {
+    let any = |t: &Arc<Table>| -> Result<bool> {
+        let start = index_prefix(t.oid, 0);
+        Ok(t.foreign.is_some() || ctx.txn.borrow().scan(&start, &prefix_end(&start)).next().transpose()?.is_some())
+    };
+    while let Some(t) = tables.next() {
+        if any(t)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// A committed row (or one this transaction wrote) other than `own` with the unique key.

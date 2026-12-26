@@ -19,7 +19,9 @@
 --              in a varchar(4). UPDATE t SET col = col::text::<the referenced type>::<its own> puts it
 --              right (a value too big for the type has to be changed by hand).
 --   duplicate  a unique index over rows with the same key: one was written by a transaction that didn't
---              know the index.
+--              know the index. Or, in a table partitioned by hash that is listed as `old order`: equal keys
+--              went to two partitions, each with its own index, and still can. Remove the extra rows, then
+--              dump and restore the table, or TRUNCATE and fill it: a new one refuses them.
 --   missing    an index without some of the table's rows, for the same reason (REINDEX puts them in).
 --   stale      an index with entries of rows the table doesn't have, or with other values than the rows have.
 --              Before cand/a364-68 a foreign key's action (ON DELETE SET NULL, SET DEFAULT or CASCADE, ON UPDATE)
@@ -70,7 +72,7 @@ SELECT 'invalid', indrelid::regclass, NULL, 'index ' || indexrelid::regclass || 
 FROM pg_index JOIN pg_class ON oid = indexrelid
 WHERE NOT indisvalid AND relkind = 'i' AND oid >= 16384
 UNION ALL
-SELECT 'old order', partrelid::regclass, NULL, 'left in the order builds before gave its key'
+SELECT 'old order', partrelid::regclass, NULL, 'left in the order, or hashed, as builds before had it'
 FROM pg_partitioned_table WHERE array_length(partclass::oid[], 1) > partnatts;
 
 DO $$
@@ -113,10 +115,10 @@ END $$;
 DO $$
 DECLARE i record; keys text; cond text; n bigint; m bigint; a numeric; b numeric; plan json;
 BEGIN
-  FOR i IN SELECT x.indexrelid::regclass AS ix, x.indrelid::regclass AS t, c.relname AS name, x.indisunique AS uniq, x.indnullsnotdistinct AS nnd,
+  FOR i IN SELECT x.indexrelid::regclass AS ix, x.indrelid::regclass AS t, c.relname AS name, x.indisunique AS uniq, x.indnullsnotdistinct AS nnd, c.relkind = 'I' AS parted,
                   x.indnkeyatts AS n, x.indexrelid AS oid, x.indkey[0] AS first, coalesce(pg_get_expr(indpred, indrelid), 'true') AS pred
            FROM pg_index x JOIN pg_class c ON c.oid = x.indexrelid JOIN pg_am a ON a.oid = c.relam
-           WHERE x.indexrelid >= 16384 AND c.relkind = 'i' AND amname = 'btree' AND indisvalid AND indisready
+           WHERE x.indexrelid >= 16384 AND (c.relkind = 'i' OR c.relkind = 'I' AND indisunique) AND amname = 'btree' AND indisvalid AND indisready
              AND c.relnamespace <> 'pg_toast'::regnamespace AND c.relpersistence <> 't'
            ORDER BY 1 LOOP
     SELECT string_agg('(' || pg_get_indexdef(i.oid, k, false) || ')', ', '),
@@ -128,7 +130,7 @@ BEGIN
         RAISE WARNING 'duplicate: % of %: % keys more than once', i.ix, i.t, n;
       END IF;
     END IF;
-    CONTINUE WHEN i.first = 0;
+    CONTINUE WHEN i.first = 0 OR i.parted;
     -- (How many rows, and what they hold in the index's first column: an index-only scan says what the entries do.)
     cond := format('SELECT count(*), sum(hashtextextended(%3$s::text, 0)::numeric) FROM %1$s WHERE (%2$s) AND %3$s IS NOT NULL', i.t, i.pred, pg_get_indexdef(i.oid, 1, false));
     EXECUTE cond INTO n, a;

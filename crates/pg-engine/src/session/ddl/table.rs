@@ -8860,6 +8860,16 @@ impl Ddl<'_, '_> {
                 self.new_seq_file(&sq, Some(sq.start), false)?;
             }
         }
+        // A hash partitioned table of an older build that lost all of its rows is as a new one.
+        for t in tables.iter().filter(|t| t.partkey.is_some()) {
+            let emptied = |o: &u32| tables.iter().any(|x| x.oid == *o && x.foreign.is_none());
+            if let Some(new) = self.cat.table(t.oid).and_then(|t| crate::catalog::partition::with_key_hash(&self.cat, t))
+                && self.cat.inheritors(t.oid).iter().all(emptied)
+            {
+                self.cat.partition_old_order.remove(&t.oid);
+                self.cat.put_table(new);
+            }
+        }
         for (t, b) in tables.iter().zip(&trigs) {
             crate::exec::trigger::statement(b, t, false, tt::TRUNCATE, &[], self.ctx)?;
         }

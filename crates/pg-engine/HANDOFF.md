@@ -49685,3 +49685,16 @@ nothing leaves (DROP). New code that compares partition keys and doesn't run ins
 Listing partitions (`Catalog::partitions`) ignores it: a scan of all of them, a catalog query and DROP go on. A PREPARE leaves it to the execution, which plans again.
 18.6 checks a row put straight into a partition by the class's operators, so `INSERT INTO p1` works there with a broken function; here it fails.
 A class's own operators don't prune where its function is in C (`k ~<~ 'x'` under citext_pattern_ops): all partitions are read, 18.6 reads one.
+**Hash partitions send equal values to one partition** (a370-9, 2026-12-26; ~/.cache/a370/partgen.py: 3,488 cases over 32 types). A
+`char(n)` key under a nondeterministic collation was hashed with its trailing blanks: `'b'` and `'b  '` went to two partitions, a
+lookup read one and lost rows, a unique key took both. Ranges, multiranges, composites and extension types weren't hashed at all: all
+their rows went to one partition. Money, bit and tsvector have no hash operator class: refused now, as in 18.6.
+`partition::deep_hash` hashes a value by its parts as PostgreSQL's functions do (hash_range_extended, hash_record_extended,
+hashbpcharextended, an extension's own): each row goes where 18.6 puts it, but for enums (18.6 hashes the label's oid). A key with a part
+18.6 has no extended hash function for (isn's types, a domain over a range inside a composite or an array) is refused as there (`partition::unhashable`). A table from before keeps its rows: `PartKey::hash` is 0 there and 1
+(`KEY_HASH`) in a new one; where the type's hash changed (`rehashed`) its key collation says so (`Collation::legacy_hash`), new rows
+follow the old ones, and all its partitions are read (`PartLevel::old_order`). Dump and restore gives it pruning again:
+pg_dump loads such a table through its root (`partition::keeps_old_places`, a370-1d).
+Its unique keys can hold two equal values and still take new ones (each partition has its own index): `damaged-tables.sql` lists them.
+The upgrade also reads the rows of hash tables keyed by an enum: one whose labels an older build renamed has rows where the old text put them
+(`partition_old_order`). An empty table takes the new hash at the upgrade, one that is truncated as a whole then (`partition::with_key_hash`).
