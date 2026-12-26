@@ -17,7 +17,8 @@ impl Server {
         let store = kv_store::Store::new(log, Default::default()).expect("a store");
         store.create("mysql/one", Duration::from_secs(3600)).await.expect("a database");
         let config = Config { default_database: Some("one".into()), ..Config::default() };
-        let users = LocalUsers::new([("root", "root", false)]);
+        // (`tools` is whose programs the recorded dumps have.)
+        let users = LocalUsers::new([("root", "root", false), ("tools", "tools", false)]);
         let work = mysql_engine::Work::new(mysql_engine::WorkOptions::new(std::env::temp_dir())).expect("a directory");
         let node = Node::new(config, users.clone(), Mysql { store, work, directory: Box::new(move |db| users.directory(db)) });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("a port");

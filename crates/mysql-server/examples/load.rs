@@ -4,7 +4,6 @@
 //! transaction, as `mysqldump --no-autocommit` has it.
 
 #[path = "../tests/common/mod.rs"]
-#[allow(dead_code)]
 mod common;
 
 use common::*;

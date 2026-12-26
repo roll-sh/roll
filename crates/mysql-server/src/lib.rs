@@ -34,7 +34,7 @@ pub use engine::{Database, Engine, Field, Prepared, Session, Settings, SqlError,
 pub use io::{Io, Stream};
 pub use local::{LocalUsers, managed_login};
 pub use login::identify;
-pub use mysql::{Mysql, Served};
+pub use mysql::{Directories, Mysql, Served};
 pub use node::{Catalog, Config, Known, Lease, Node, OpenError, Owner, Refused, Tenure, prepare_socket, tls_acceptor};
 pub use peers::{Asleep, Connections};
 pub use results::{Gone, Results};
