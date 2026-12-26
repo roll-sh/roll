@@ -446,10 +446,10 @@ impl Manifest {
         self.number += 1;
         // Each object keeps its size; those that are new were stored by way of this process.
         let mut had: HashMap<&String, (u64, u64)> = old.refs.iter().zip(self.sizes.iter().copied()).collect();
-        let new = self.fresh.lock();
-        let number = self.number;
-        let sizes: Vec<_> = self.state.refs.iter().map(|k| had.remove(k).unwrap_or_else(|| (new.get(k).copied().unwrap_or(0), number))).collect();
-        drop(new);
+        let sizes: Vec<_> = {
+            let new = self.fresh.lock();
+            self.state.refs.iter().map(|k| had.remove(k).unwrap_or_else(|| (new.get(k).copied().unwrap_or(0), self.number))).collect()
+        };
         let gone: Vec<(Weight, u64)> = had.iter().map(|(k, (bytes, since))| (Weight::of(id, k, *bytes), *since)).collect();
         let old_sizes = std::mem::replace(&mut self.sizes, sizes);
         let old_ms = std::mem::replace(&mut self.state_ms, state_ms);
