@@ -79,5 +79,5 @@ async fn serve(State((s, api)): State<Front>, mut req: Request) -> Response {
         req.extensions_mut().insert(OriginalUri(own));
         run(api, req).await
     };
-    s.counted(&id, tenant_control::KEPT, req, |req| run_on_owner(&s.control, &id, req, here)).await
+    s.counted(&id, s.engine.cfg.body_bytes, req, |req| run_on_owner(&s.control, &id, req, here)).await
 }

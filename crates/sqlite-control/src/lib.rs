@@ -10,6 +10,7 @@ pub mod tokens;
 
 use engine::Engine;
 use serde_json::{Value, json};
+use sqlite_server::Takes;
 use axum::extract::Request;
 use axum::response::Response;
 use std::future::Future;
@@ -60,14 +61,15 @@ impl Sqlite {
     }
 
     /// `run` a request for database `id`, counted for whoever pays for it: its place among those served at a
-    /// time, and its body, of which up to `kept` bytes are here before it runs. An import's isn't: it may
-    /// take as long as a whole database does.
-    pub(crate) async fn counted<F: Future<Output = Response>>(&self, id: &str, mut kept: usize, mut req: Request, run: impl FnOnce(Request) -> F) -> Response {
+    /// time, and its body, which is here before it runs and has at most `most` bytes. An import's isn't: it
+    /// may take as long as a whole database does.
+    pub(crate) async fn counted<F: Future<Output = Response>>(&self, id: &str, most: usize, mut req: Request, run: impl FnOnce(Request) -> F) -> Response {
+        let mut takes = Takes::Whole(most);
         if req.uri().path().ends_with("/import") {
-            kept = 0;
+            takes = Takes::Stream;
             req.extensions_mut().insert(tenant_control::Once);
         }
-        self.server.intake().enter(&self.engine.who(id), kept, req, run).await
+        self.server.intake().enter(&self.engine.who(id), takes, req, run).await
     }
 
     pub fn tokens(&self) -> &Tokens {
