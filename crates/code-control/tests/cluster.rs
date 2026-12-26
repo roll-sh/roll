@@ -60,6 +60,8 @@ impl Env {
         let db = match std::env::var(code_sql::TEST_DATABASE_ENV) {
             Ok(url) if !url.is_empty() => {
                 let s = format!("{:x}", rand::random::<u64>());
+                // A schema's name holds no hyphen.
+                let name = name.replace('-', "_");
                 Backend::Postgres { url, store: format!("t_{s}_{name}_st"), control: format!("t_{s}_{name}_ct") }
             }
             _ => {
@@ -1675,12 +1677,12 @@ async fn with_full_access_off_a_turn_that_may_run_in_it_is_lowered_at_boot() {
     let code = net.nodes[0].code.clone();
     until("the link is up", Duration::from_secs(10), || code.agents.online(&mid)).await;
     assert!(!code.lowers_turns(), "off, nothing to guard");
-    for (turn, key, seq) in [("btn_1", "k1", "1"), ("btn_2", "k2", "2")] {
+    for (turn, key, seq) in [("btn_1", "k1", 1), ("btn_2", "k2", 2)] {
         code.db
             .sql()
             .execute(
                 "INSERT INTO bot_turns (id, session_id, seq, key, origin, principal, attended, message, state, created_at, started_at, full_on) VALUES (?, 'bss_1', ?, ?, 'chat', 'own_x', 1, 'm', 'running', 1, 1, ?)",
-                [turn, seq, key, mid.as_str()],
+                code_sql::params![turn, seq, key, mid.as_str()],
             )
             .unwrap();
     }
