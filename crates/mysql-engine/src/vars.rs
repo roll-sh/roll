@@ -47,6 +47,11 @@ enum VarScope {
 use VarKind::*;
 use VarScope::*;
 
+const AES: &[&str] = &[
+    "aes-128-ecb", "aes-192-ecb", "aes-256-ecb", "aes-128-cbc", "aes-192-cbc", "aes-256-cbc", "aes-128-cfb1", "aes-192-cfb1", "aes-256-cfb1",
+    "aes-128-cfb8", "aes-192-cfb8", "aes-256-cfb8", "aes-128-cfb128", "aes-192-cfb128", "aes-256-cfb128", "aes-128-ofb", "aes-192-ofb", "aes-256-ofb",
+];
+
 const fn var(name: &'static str, default: &'static str, kind: VarKind, scope: VarScope) -> Var {
     Var { name, default, kind, scope }
 }
@@ -63,6 +68,7 @@ static VARS: &[Var] = &[
     var("auto_increment_offset", "1", Int(1, 65535), Both),
     var("autocommit", "ON", Bool, Both),
     var("big_tables", "OFF", Bool, Both),
+    var("block_encryption_mode", "aes-128-ecb", One(AES), Both),
     var("bulk_insert_buffer_size", "8388608", Int(0, BIG), Both),
     var("character_set_client", "utf8mb4", Charset, Both),
     var("character_set_connection", "utf8mb4", Charset, Both),
@@ -350,6 +356,7 @@ impl Vars {
         env.collation = self.collation("collation_connection");
         env.div_precision_increment = self.number("div_precision_increment") as u8;
         env.group_concat_max_len = usize::try_from(self.number("group_concat_max_len")).unwrap_or(usize::MAX);
+        env.block_encryption = self.text("block_encryption_mode").ok().flatten().and_then(|m| mysql_types::env::AesMode::parse(&m)).unwrap_or_default();
         env.default_week_format = self.number("default_week_format") as u8;
         env.max_allowed_packet = self.number("max_allowed_packet") as usize;
         env.warnings.max = self.number("max_error_count") as usize;

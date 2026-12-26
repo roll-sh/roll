@@ -97,7 +97,7 @@ impl Rights {
     }
 
     pub fn on_routine(&self, function: bool, n: &Name) -> P {
-        self.schema(&n.schema) & P::OF_ROUTINE | self.grants.on_routine(&n.schema, function, &n.name)
+        self.schema(&n.schema) & (P::OF_ROUTINE | P::GRANT) | self.grants.on_routine(&n.schema, function, &n.name)
     }
 
     /// Of a list of names as the messages write it, at least one: static or dynamic.
@@ -132,23 +132,6 @@ impl Rights {
         self.table(n).has(P::SHOW_VIEW)
     }
 
-    pub fn sees_routine(&self, function: bool, n: &Name) -> bool {
-        !self.on_routine(function, n).is_empty() || self.schema(&n.schema).has(P::CREATE_ROUTINE) || self.sees_every_body()
-    }
-
-    /// Is its body shown, which `definer` wrote?
-    pub fn sees_body(&self, definer: &str) -> bool {
-        self.who.plain() == definer || self.sees_every_body()
-    }
-
-    fn sees_every_body(&self) -> bool {
-        self.global().has(P::SELECT) || self.dynamic("SHOW_ROUTINE")
-    }
-
-    pub fn sees_trigger(&self, table: &Name) -> bool {
-        self.table(table).has(P::TRIGGER)
-    }
-
     /// Grants, passwords' age and all else in the schema `mysql`: those who may read its tables see
     /// other accounts than their own.
     pub fn sees_accounts(&self) -> bool {
@@ -175,7 +158,12 @@ impl Rights {
     /// The whole of a table.
     pub fn on_table(&self, n: &Name, wanted: P) -> Result<()> {
         let missing = wanted - self.table(n);
-        if missing.is_empty() { Ok(()) } else { Err(self.denied(&missing.text(), &n.name)) }
+        match () {
+            _ if missing.is_empty() => Ok(()),
+            // Nobody has more there than to read it.
+            _ if always(&n.schema) => Err(self.no_schema(&n.schema)),
+            _ => Err(self.denied(&missing.text(), &n.name)),
+        }
     }
 
     /// A table a statement names, of which it changes or reads some columns. Where the answer hangs
@@ -269,11 +257,6 @@ impl Rights {
     pub fn show_view(&self, n: &Name) -> Result<()> {
         self.on_table(n, P::SELECT)?;
         self.on_table(n, P::SHOW_VIEW)
-    }
-
-    /// SHOW CREATE TRIGGER, once it is known which table it is on.
-    pub fn show_trigger(&self, table: &Name) -> Result<()> {
-        if self.sees_trigger(table) { Ok(()) } else { Err(needs_one_of("TRIGGER")) }
     }
 
     /// Of what is made to run as somebody: the maker, or anybody else for those who may choose.
@@ -376,7 +359,7 @@ impl Rights {
                 self.on_table(&n, P::DROP)
             }
             S::CreateTrigger(t) => self.on_table(&full(&t.table)?, P::TRIGGER),
-            // On its table: whoever drops it knows which that is ([`Rights::sees_trigger`]).
+            // On its table: whoever drops it knows which that is ([`Rights::show_trigger`]).
             S::DropTrigger { name, .. } => full(name).map(|_| ()),
             S::CreateRoutine(r) => self.on_schema(&full(&r.name)?.schema, P::CREATE_ROUTINE),
             S::AlterRoutine { kind, name, .. } | S::DropRoutine { kind, name, .. } => self.routine(*kind == RoutineKind::Function, &full(name)?, P::ALTER_ROUTINE),
@@ -409,13 +392,13 @@ impl Rights {
             S::Grant(g) => match &**g {
                 ast::Grant::Privileges { privileges, on, .. } => self.pass_on(privileges, on, here),
                 ast::Grant::Roles { roles, .. } => self.pass_on_roles(roles),
-                ast::Grant::Proxy { .. } => Err(self.no_proxy()),
+                ast::Grant::Proxy { .. } => self.proxy(),
             },
             S::Revoke(r) => match &r.what {
                 ast::RevokeWhat::Privileges { privileges, on } => self.pass_on(privileges, on, here),
                 ast::RevokeWhat::Everything => self.server("CREATE USER"),
                 ast::RevokeWhat::Roles(roles) => self.pass_on_roles(roles),
-                ast::RevokeWhat::Proxy(_) => Err(self.no_proxy()),
+                ast::RevokeWhat::Proxy(_) => self.proxy(),
             },
 
             S::Begin { .. } | S::Commit(_) | S::Rollback(_) | S::Savepoint(_) | S::RollbackTo(_) | S::ReleaseSavepoint(_) | S::UnlockTables => Ok(()),
@@ -539,6 +522,9 @@ impl Rights {
         match scope {
             // roll has the server's settings, but a database's accounts are its own.
             Some(Scope::Global | Scope::Persist | Scope::PersistOnly) if super::is_setting(name) => self.server("SUPER, SYSTEM_VARIABLES_ADMIN or ROLE_ADMIN"),
+            Some(Scope::PersistOnly) if !(self.dynamic("SYSTEM_VARIABLES_ADMIN") && self.dynamic("PERSIST_RO_VARIABLES_ADMIN")) => {
+                Err(Error::new(3630, "Access denied; you need SYSTEM_VARIABLES_ADMIN and PERSIST_RO_VARIABLES_ADMIN privileges for this operation"))
+            }
             Some(Scope::Global | Scope::Persist | Scope::PersistOnly) => self.server("SUPER or SYSTEM_VARIABLES_ADMIN"),
             _ => match GUARDED.iter().position(|g| g.eq_ignore_ascii_case(name)) {
                 Some(at) if at < 5 => self.server("SUPER, SYSTEM_VARIABLES_ADMIN or SESSION_VARIABLES_ADMIN"),
@@ -552,8 +538,11 @@ impl Rights {
         super::named(a, &self.who) == self.who
     }
 
-    fn no_proxy(&self) -> Error {
-        Error::new(1698, format!("Access denied for user '{}'@'{}'", self.who.user, self.client))
+    fn proxy(&self) -> Result<()> {
+        match self.global().has(P::GRANT) {
+            true => Ok(()),
+            false => Err(Error::new(1698, format!("Access denied for user '{}'@'{}'", self.who.user, self.client))),
+        }
     }
 
     /// One can give, and take back, what one has WITH GRANT OPTION at that level.
@@ -594,6 +583,32 @@ impl Rights {
             true => Ok(()),
             false => Err(needs_one_of("WITH ADMIN, ROLE_ADMIN, SUPER")),
         }
+    }
+}
+
+/// What is shown of stored programs, which there are none of yet.
+#[allow(dead_code)]
+impl Rights {
+    pub fn sees_routine(&self, function: bool, n: &Name) -> bool {
+        !(self.on_routine(function, n) & P::OF_ROUTINE).is_empty() || self.schema(&n.schema).has(P::CREATE_ROUTINE) || self.sees_every_body()
+    }
+
+    /// Is its body shown, which `definer` wrote?
+    pub fn sees_body(&self, definer: &str) -> bool {
+        self.who.plain() == definer || self.sees_every_body()
+    }
+
+    fn sees_every_body(&self) -> bool {
+        self.global().has(P::SELECT) || self.dynamic("SHOW_ROUTINE")
+    }
+
+    pub fn sees_trigger(&self, table: &Name) -> bool {
+        self.table(table).has(P::TRIGGER)
+    }
+
+    /// SHOW CREATE TRIGGER, once it is known which table it is on.
+    pub fn show_trigger(&self, table: &Name) -> Result<()> {
+        if self.sees_trigger(table) { Ok(()) } else { Err(needs_one_of("TRIGGER")) }
     }
 }
 

@@ -2223,12 +2223,14 @@ rolld/fips,roll-cli/fips`) builds aws-lc's FIPS 140-3 module (aws-lc-fips-sys) a
     `Mac` traits on the module's SHA-2 and HMAC, so every caller reads the same.
   - ring (signatures, HMAC, digests, AEAD, randomness): `roll_crypto::ring` is ring in an ordinary
     build and aws-lc-rs, which mirrors ring's API, in a FIPS build.
-  - HKDF-SHA256, PBKDF2 (Kafka's and MongoDB's SCRAM, Elasticsearch's password hashes),
+  - HKDF, PBKDF2 (Kafka's and MongoDB's SCRAM, Elasticsearch's password hashes),
     AES-256-GCM (every product's sealed values: roll apps, roll code's provider keys, roll accounts'
     TOTP seeds, the edge's certificates, roll search, S3's session tokens and local SSE-C,
     the CLI's fallback files and shares), ECDSA P-256 (roll apps' provenance, cosign checks and
     visitors' tokens), Ed25519, and RSA keys roll makes (its OIDC issuer, Snowflake key pairs:
     parsing and encoding them stays `rsa`'s, which does no cryptography with them).
+  - AES by itself (`roll_crypto::block`), of which roll mysql makes `AES_ENCRYPT`'s modes: a query asked
+    for it by name, and nothing of roll's own is sealed with it.
   - jsonwebtoken: its aws-lc provider (feature `aws_lc_rs`), installed at startup.
   - Randomness: `roll_crypto::random` is the system's in an ordinary build and the module's DRBG in
     a FIPS build. Everything roll secrets makes takes it: data, transit and SSH CA keys, seeds,

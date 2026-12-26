@@ -142,6 +142,18 @@ async fn play(name: &str, text: &str) -> Vec<(String, Vec<String>, Vec<String>)>
     out
 }
 
+const HEADER: &str = "\
+# Lines of the scripts here that roll answers otherwise, and what it says (tests.rs in src/access).
+# On purpose (docs/databases/mysql-users.md):
+# - a weak password is refused (1819), and what of a user's options isn't kept, by name (1235);
+# - what changes of an account is felt at once, by those who are connected too;
+# - who granted what isn't kept, and there are no proxy users.
+# Not there yet, so that this list gets shorter with them:
+# - stored programs, triggers and events, and grants on them;
+# - changes of rows through a view; mysql, performance_schema and sys among the databases that are shown;
+# - keys of the system's tables in DESCRIBE; EXPLAIN's note; the deprecation of PROCESSLIST.
+";
+
 #[tokio::test(flavor = "multi_thread")]
 async fn users_and_privileges_are_the_servers() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/access");
@@ -175,7 +187,7 @@ async fn users_and_privileges_are_the_servers() {
     }
     eprintln!("{lines} lines, {differ} differ from the server's");
     if std::env::var("ROLL_ACCESS").is_ok_and(|v| v == "write") {
-        std::fs::write(dir.join("differs.txt"), list).unwrap();
+        std::fs::write(dir.join("differs.txt"), format!("{HEADER}{list}")).unwrap();
         eprintln!("{}", wrong.join("\n"));
         return;
     }
@@ -304,8 +316,7 @@ async fn a_password_is_only_the_control_planes_and_never_shown() {
     assert!(one("shop").is_none() && one("store").unwrap().verifier == shop.verifier);
     run(&mut root, "ALTER USER store ACCOUNT LOCK").await;
     assert!(one("store").unwrap().locked);
-    run(&mut root, "ALTER USER store ACCOUNT UNLOCK IDENTIFIED BY 'another horse battery'").await;
-    run(&mut root, "ALTER USER store IDENTIFIED BY 'another horse battery'").await;
+    run(&mut root, "ALTER USER store IDENTIFIED BY 'another horse battery' ACCOUNT UNLOCK").await;
     assert!(one("store").unwrap().verifier != shop.verifier);
     run(&mut root, "DROP USER store").await;
     assert!(one("store").is_none());

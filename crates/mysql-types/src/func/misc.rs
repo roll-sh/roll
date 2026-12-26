@@ -39,8 +39,6 @@ pub(super) static DEFS: &[Def] = &[
     def("sha", 1, 1, |c, e| ascii(c, 40, e), |c, a, e| Ok(made(c, &hex_text(&sha1(Use::Mysql, bytes(c, a, 0, e)), false)))),
     def("sha2", 2, 2, |c, e| { let n = match super::string::known(c, 1) { Some(384) => 96, Some(512) | None => 128, Some(224) => 56, _ => 64 }; ascii(c, n, e) }, sha2),
     def("random_bytes", 1, 1, |c, _| string(c, 1024, Collation::BINARY), random_bytes).vol(Volatility::Volatile),
-    def("aes_encrypt", 2, 6, no_aes, |_, _, _| Ok(Value::Null)),
-    def("aes_decrypt", 2, 6, no_aes, |_, _, _| Ok(Value::Null)),
     def("compress", 1, 1, |c, _| { let n = cast::text_width(c.arg(0)).saturating_mul(4).saturating_add(120); string(c, n, Collation::BINARY) }, compress),
     def("uncompress", 1, 1, |c, _| string(c, super::string::LONGEST, Collation::BINARY), uncompress),
     def("uncompressed_length", 1, 1, small_int::<10>, |c, a, e| { let b = bytes(c, a, 0, e); Ok(Value::Int(b.first_chunk::<4>().filter(|_| b.len() > 4).map_or(0, |n| (u32::from_le_bytes(*n) & 0x3fff_ffff) as i64))) }),
@@ -237,11 +235,6 @@ fn random_bytes(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
     let mut out = vec![0; n as usize];
     roll_crypto::random(&mut out);
     Ok(Value::bytes(out))
-}
-
-/// roll-crypto has AES only with authentication, and ECB (MySQL's default) isn't worth adding.
-fn no_aes(c: &mut Call, _: &Env) -> Result<()> {
-    Err(Error::unsupported(c.def.name.to_ascii_uppercase()))
 }
 
 fn compress(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {

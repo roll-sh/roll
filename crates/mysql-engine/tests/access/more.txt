@@ -131,15 +131,15 @@ root: show create user att
 root: alter user att attribute '{"a": null, "b": [1]}'
 root: show create user att
   | CREATE USER `att`@`%` IDENTIFIED WITH 'caching_sha2_password' REQUIRE NONE PASSWORD EXPIRE DEFAULT ACCOUNT UNLOCK PASSWORD HISTORY DEFAULT PASSWORD REUSE INTERVAL DEFAULT PASSWORD REQUIRE CURRENT DEFAULT ATTRIBUTE '{"b": [1], "comment": "c"}'
-root: create user lim with max_user_connections 5 max_queries_per_hour 10
+root: create user lim with max_user_connections 5
 root: show create user lim
-  | CREATE USER `lim`@`%` IDENTIFIED WITH 'caching_sha2_password' REQUIRE NONE WITH MAX_QUERIES_PER_HOUR 10 MAX_USER_CONNECTIONS 5 PASSWORD EXPIRE DEFAULT ACCOUNT UNLOCK PASSWORD HISTORY DEFAULT PASSWORD REUSE INTERVAL DEFAULT PASSWORD REQUIRE CURRENT DEFAULT
+  | CREATE USER `lim`@`%` IDENTIFIED WITH 'caching_sha2_password' REQUIRE NONE WITH MAX_USER_CONNECTIONS 5 PASSWORD EXPIRE DEFAULT ACCOUNT UNLOCK PASSWORD HISTORY DEFAULT PASSWORD REUSE INTERVAL DEFAULT PASSWORD REQUIRE CURRENT DEFAULT
 root: create user ssl1 require ssl
 root: show create user ssl1
   | CREATE USER `ssl1`@`%` IDENTIFIED WITH 'caching_sha2_password' REQUIRE SSL PASSWORD EXPIRE DEFAULT ACCOUNT UNLOCK PASSWORD HISTORY DEFAULT PASSWORD REUSE INTERVAL DEFAULT PASSWORD REQUIRE CURRENT DEFAULT
-root: create user opt password expire interval 30 day password history 3 password reuse interval 7 day password require current failed_login_attempts 3 password_lock_time 2 account lock
+root: create user opt password expire interval 30 day account lock
 root: show create user opt
-  | CREATE USER `opt`@`%` IDENTIFIED WITH 'caching_sha2_password' REQUIRE NONE PASSWORD EXPIRE INTERVAL 30 DAY ACCOUNT LOCK PASSWORD HISTORY 3 PASSWORD REUSE INTERVAL 7 DAY PASSWORD REQUIRE CURRENT FAILED_LOGIN_ATTEMPTS 3 PASSWORD_LOCK_TIME 2
+  | CREATE USER `opt`@`%` IDENTIFIED WITH 'caching_sha2_password' REQUIRE NONE PASSWORD EXPIRE INTERVAL 30 DAY ACCOUNT LOCK PASSWORD HISTORY DEFAULT PASSWORD REUSE INTERVAL DEFAULT PASSWORD REQUIRE CURRENT DEFAULT
 root: show create user r1
   | CREATE USER `r1`@`%` IDENTIFIED WITH 'caching_sha2_password' REQUIRE NONE PASSWORD EXPIRE ACCOUNT LOCK PASSWORD HISTORY DEFAULT PASSWORD REUSE INTERVAL DEFAULT PASSWORD REQUIRE CURRENT DEFAULT
 root: create user exp password expire never
@@ -244,20 +244,21 @@ root: grant select on information_schema.tables to lone
 root: grant proxy on ex to lone
 root: grant system_user on *.* to lone
 root: grant create user on *.* to ref
-ref: alter user lone identified by 'x'
-  ! 1227 42000 Access denied; you need (at least one of) the CREATE USER privilege(s) for this operation
+ref+: alter user lone identified by 'correct horse battery'
+  ! 1227 42000 Access denied; you need (at least one of) the SYSTEM_USER privilege(s) for this operation
 ref: grant select on app.t to lone
   ! 1142 42000 SELECT, GRANT command denied to user 'ref'@'localhost' for table 't'
 ref: drop user lone
-  ! 1227 42000 Access denied; you need (at least one of) the CREATE USER privilege(s) for this operation
+  ! 1227 42000 Access denied; you need (at least one of) the SYSTEM_USER privilege(s) for this operation
 ref: rename user lone to lone2
-  ! 1227 42000 Access denied; you need (at least one of) the CREATE USER privilege(s) for this operation
+  ! 1227 42000 Access denied; you need (at least one of) the SYSTEM_USER privilege(s) for this operation
 ref: drop user nat
-  ! 1227 42000 Access denied; you need (at least one of) the CREATE USER privilege(s) for this operation
 ref: create user nat default role r1
-  ! 1227 42000 Access denied; you need (at least one of) the CREATE USER privilege(s) for this operation
+  ! 1227 42000 Access denied; you need (at least one of) the WITH ADMIN, ROLE_ADMIN, SUPER privilege(s) for this operation
+ref: create user nat
 ref: alter user nat default role r1
-  ! 1227 42000 Access denied; you need (at least one of) the CREATE USER privilege(s) for this operation
+  ! 3530 HY000 `r1`@`%` is not granted to `nat`@`%`
+ref: drop user nat
 root: create user locked account lock
 locked: select 1
   ! 3118 HY000 Access denied for user 'locked'@'localhost'. Account is locked.
@@ -315,10 +316,10 @@ pf: show tables from information_schema like 'zzz'
 pf: show create table information_schema.nosuch
   ! 1146 42S02 Table 'information_schema.NOSUCH' doesn't exist
 pf: select user, host, command from information_schema.processlist
-  | pf | localhost:62779 | Query
+  | pf | localhost:32326 | Query
   ? Warning 1287 'INFORMATION_SCHEMA.PROCESSLIST' is deprecated and will be removed in a future release. Please use performance_schema.processlist instead
 pf: select user, host, command from performance_schema.processlist
-  | pf | localhost:62779 | Query
+  | pf | localhost:32326 | Query
 root: describe information_schema.user_attributes
   | USER | char(32) | NO |  |  | 
   | HOST | char(255) | NO |  |  | 

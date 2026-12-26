@@ -70,7 +70,7 @@ col: show columns from app.t
 col: show create table app.t
   ! 1142 42000 SHOW command denied to user 'col'@'localhost' for table 't'
 col: show index from app.t
-  | t | 0 | PRIMARY | 1 | a | A | 1 | NULL | NULL |  | BTREE |  |  | YES | NULL
+  | t | 0 | PRIMARY | 1 | a | A | 2 | NULL | NULL |  | BTREE |  |  | YES | NULL
 col: describe app.t c
 col: show tables from app
   | t

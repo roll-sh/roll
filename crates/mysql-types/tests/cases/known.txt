@@ -1298,3 +1298,21 @@ value	in Europe/London: unix_timestamp('2038-07-01 00:00:00')	theirs '2161555200
 type	quote(null)	theirs 253 0 255 16 31 ours 253 128 63 2 31
 length	replace('www.mysql.com', 'w', 'Ww')	theirs 253 0 255 52 31 ours 253 0 255 104 31
 value	nosuch(1)	theirs ! 1046 3D000 No database selected ours ! 1305 42000 FUNCTION nosuch does not exist
+warning	hex(aes_encrypt('text', 'a key that is longer than sixteen bytes, and so is folded'))	theirs Warning 3237 AES key size should be 16 bytes length or secure KDF methods hkdf or pbkdf2_hmac should be used, please provide exact AES key size or use KDF methods for better security. ours 
+length	aes_decrypt('nonsense', 'key')	theirs 253 128 63 8 31 ours 253 128 63 32 31
+warning	hex(aes_encrypt('text', 'key', '', 'hkdf'))	theirs  ours Warning 1618 <IV> option ignored
+warning	hex(aes_encrypt('text', 'key', '', 'hkdf', 'salt'))	theirs  ours Warning 1618 <IV> option ignored
+warning	hex(aes_encrypt('text', 'key', '', 'hkdf', 'salt', 'info'))	theirs  ours Warning 1618 <IV> option ignored
+warning	hex(aes_encrypt('text', 'key', '', 'hkdf', '', 'info'))	theirs  ours Warning 1618 <IV> option ignored
+warning	hex(aes_encrypt('text', 'key', '', 'pbkdf2_hmac', 'salt'))	theirs  ours Warning 1618 <IV> option ignored
+warning	hex(aes_encrypt('text', 'key', '', 'pbkdf2_hmac', 'salt', 2000))	theirs  ours Warning 1618 <IV> option ignored
+warning	hex(aes_encrypt('text', 'key', '', 'pbkdf2_hmac', 'salt', '2000'))	theirs  ours Warning 1618 <IV> option ignored
+warning	hex(aes_encrypt('text', 'key', '', 'pbkdf2_hmac'))	theirs  ours Warning 1618 <IV> option ignored
+warning	hex(aes_encrypt('text', 'key', '', 'pbkdf2_hmac', 'salt', 65535))	theirs  ours Warning 1618 <IV> option ignored
+warning	aes_decrypt(aes_encrypt('text', 'key', '', 'hkdf', 'salt'), 'key', '', 'hkdf', 'salt')	theirs  ours Warning 1618 <IV> option ignored; Warning 1618 <IV> option ignored
+warning	aes_decrypt(aes_encrypt('text', 'key', '', 'hkdf', 'salt'), 'key', '', 'hkdf', 'pepper')	theirs  ours Warning 1618 <IV> option ignored; Warning 1618 <IV> option ignored
+type	json_schema_valid(null, '{}')	theirs 6 128 63 0 0 ours 8 128 63 1 0
+value	regexp_like('ab', '(a)\\2')	theirs ! 3694 HY000 Invalid back-reference in regular expression. ours ! 3690 HY000 Back-reference to a non-existent capture group in regular expression.
+value	regexp_substr('abab', '^b', 2)	theirs NULL ours 'b'
+value	regexp_like('straße STRASSE', '(?i)(straße) \\1')	theirs '1' ours '0'
+warning	hex(aes_encrypt('text', 'key', '', 'hkdf', repeat('s', 255)))	theirs  ours Warning 1618 <IV> option ignored

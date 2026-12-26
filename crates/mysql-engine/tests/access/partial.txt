@@ -63,7 +63,7 @@ boss: grant select on *.* to newbie
   ! 1410 42000 You are not allowed to create a user with GRANT
 boss: create user newbie
 boss: drop user newbie
-boss: alter user u2 identified by 'x'
+boss: alter user u2 identified by 'correct horse battery'
 boss: alter user root@localhost account lock
   ! 1227 42000 Access denied; you need (at least one of) the SYSTEM_USER privilege(s) for this operation
 boss: drop user root@localhost

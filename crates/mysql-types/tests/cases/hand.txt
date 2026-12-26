@@ -313,3 +313,143 @@ extract(hour_second from '2024-02-29 13:14:15.5')	= 8 128 63 8 0	'131415'
 extract(hour_minute from '2024-02-29 13:14:15.5')	= 8 128 63 6 0	'1314'	
 extract(day_microsecond from '2024-02-29 13:14:15.5')	= 8 128 63 20 0	'29131415500000'	
 extract(day_minute from '2024-02-29 13:14:15.5')	= 8 128 63 11 0	'291314'	
+# AES in the mode a session begins with, and keys that are derived
+hex(aes_encrypt('text', 'key'))	= 253 0 255 256 31	'15E36637363712FC2E699B9C95B75393'	
+hex(aes_encrypt('', 'key'))	= 253 0 255 128 31	'C717530F41F320757B4AA1BFAF11C42E'	
+hex(aes_encrypt('sixteen bytes ok', 'key'))	= 253 0 255 640 31	'2A7AF32237865E7CAC769D96F5E54121C717530F41F320757B4AA1BFAF11C42E'	
+hex(aes_encrypt('text', 'a key that is longer than sixteen bytes, and so is folded'))	= 253 0 255 256 31	'64F9294D5412375160E83D170D247A15'	Warning 3237 AES key size should be 16 bytes length or secure KDF methods hkdf or pbkdf2_hmac should be used, please provide exact AES key size or use KDF methods for better security.
+aes_decrypt(aes_encrypt('text', 'key'), 'key')	= 253 128 63 32 31	'text'	
+aes_decrypt(aes_encrypt('text', 'key'), 'other')	= 253 128 63 32 31	NULL	
+aes_decrypt('nonsense', 'key')	= 253 128 63 8 31	NULL	
+aes_decrypt('', 'key')	= 253 128 63 0 31	NULL	
+aes_encrypt(null, 'key')	= 253 128 63 16 31	NULL	
+aes_encrypt('text', null)	= 253 128 63 32 31	NULL	
+aes_encrypt(12345, 'key')	= 253 128 63 16 31	'\xdf\x98kw\xce5\xde\xca+u\xc6lT\xf2\x13\xfe'	
+hex(aes_encrypt('text', 'key', '0123456789abcdef'))	= 253 0 255 256 31	'15E36637363712FC2E699B9C95B75393'	Warning 1618 <IV> option ignored
+hex(aes_encrypt('text', 'key', 'short'))	= 253 0 255 256 31	'15E36637363712FC2E699B9C95B75393'	Warning 1618 <IV> option ignored
+hex(aes_encrypt('text', 'key', ''))	= 253 0 255 256 31	'15E36637363712FC2E699B9C95B75393'	Warning 1618 <IV> option ignored
+hex(aes_encrypt('text', 'key', null))	= 253 0 255 256 31	'15E36637363712FC2E699B9C95B75393'	Warning 1618 <IV> option ignored
+hex(aes_encrypt('text', 'key', '', 'hkdf'))	= 253 0 255 256 31	'32C3F31218394082410451D2C9294EB9'	
+hex(aes_encrypt('text', 'key', '', 'HKDF'))	! 3235 HY000 KDF method name is not valid. Please use hkdf or pbkdf2_hmac method name
+hex(aes_encrypt('text', 'key', '', 'hkdf', 'salt'))	= 253 0 255 256 31	'CA1F733174144FEC17986338B386265E'	
+hex(aes_encrypt('text', 'key', '', 'hkdf', 'salt', 'info'))	= 253 0 255 256 31	'F05DF38682631C519A6B9D6D46AE177A'	
+hex(aes_encrypt('text', 'key', '', 'hkdf', '', 'info'))	= 253 0 255 256 31	'DEA199919A1A3EEA21913971F52E59BD'	
+hex(aes_encrypt('text', 'key', '', 'pbkdf2_hmac', 'salt'))	= 253 0 255 256 31	'D32E806B3303F5483CA7CD8ABD4D2675'	
+hex(aes_encrypt('text', 'key', '', 'pbkdf2_hmac', 'salt', 2000))	= 253 0 255 256 31	'C3757B97A505554E1413B15835E21487'	
+hex(aes_encrypt('text', 'key', '', 'pbkdf2_hmac', 'salt', '2000'))	= 253 0 255 256 31	'C3757B97A505554E1413B15835E21487'	
+hex(aes_encrypt('text', 'key', '', 'pbkdf2_hmac'))	= 253 0 255 256 31	'3CE88711504906BFB3A990C55DC0DC5B'	
+hex(aes_encrypt('text', 'key', '', 'pbkdf2_hmac', 'salt', 10))	! 3236 HY000 For KDF method pbkdf2_hmac iterations value less than 1000 or more than 65535 is not allowed due to security reasons. Please provide iterations >= 1000 and iterations < 65535
+hex(aes_encrypt('text', 'key', '', 'pbkdf2_hmac', 'salt', 65535))	= 253 0 255 256 31	'3C1A0516C493C2660300F7A24EC121B1'	
+hex(aes_encrypt('text', 'key', '', 'pbkdf2_hmac', 'salt', 65536))	! 3236 HY000 For KDF method pbkdf2_hmac iterations value less than 1000 or more than 65535 is not allowed due to security reasons. Please provide iterations >= 1000 and iterations < 65535
+hex(aes_encrypt('text', 'key', '', 'md5'))	! 3235 HY000 KDF method name is not valid. Please use hkdf or pbkdf2_hmac method name
+hex(aes_encrypt('text', 'key', '', null))	! 3238 HY000 KDF option size is invalid, please provide valid size < 256 bytes and not NULL
+aes_decrypt(aes_encrypt('text', 'key', '', 'hkdf', 'salt'), 'key', '', 'hkdf', 'salt')	= 253 128 63 32 31	'text'	
+aes_decrypt(aes_encrypt('text', 'key', '', 'hkdf', 'salt'), 'key', '', 'hkdf', 'pepper')	= 253 128 63 32 31	NULL	
+# JSON Schema's draft 4
+json_schema_valid('{"type":"object"}', '{}')	= 8 129 63 1 0	'1'	
+json_schema_valid('{"type":"object"}', '[]')	= 8 129 63 1 0	'0'	
+json_schema_valid('[]', '{}')	! 3853 22032 Invalid JSON type in argument 1 to function json_schema_valid; an object is required.
+json_schema_valid('1', '{}')	! 3853 22032 Invalid JSON type in argument 1 to function json_schema_valid; an object is required.
+json_schema_valid('{', '{}')	! 3141 22032 Invalid JSON text in argument 1 to function json_schema_valid: "Missing a name for object member." at position 1.
+json_schema_valid('{}', '{')	! 3141 22032 Invalid JSON text in argument 2 to function json_schema_valid: "Missing a name for object member." at position 1.
+json_schema_valid(null, '{}')	= 6 128 63 0 0	NULL	
+json_schema_valid('{}', null)	= 8 128 63 1 0	NULL	
+json_schema_valid('{"type":["string","null"]}', 'null')	= 8 129 63 1 0	'1'	
+json_schema_valid('{"type":"integer"}', '1')	= 8 129 63 1 0	'1'	
+json_schema_valid('{"type":"integer"}', '1.0')	= 8 129 63 1 0	'0'	
+json_schema_valid('{"type":"integer"}', '1.5')	= 8 129 63 1 0	'0'	
+json_schema_valid('{"type":"number"}', '1')	= 8 129 63 1 0	'1'	
+json_schema_valid('{"type":"nonsense"}', '1')	= 8 129 63 1 0	'0'	
+json_schema_valid('{"minimum":3}', '3')	= 8 129 63 1 0	'1'	
+json_schema_valid('{"minimum":3,"exclusiveMinimum":true}', '3')	= 8 129 63 1 0	'0'	
+json_schema_valid('{"maximum":3}', '3.5')	= 8 129 63 1 0	'0'	
+json_schema_valid('{"minimum":3}', '"a"')	= 8 129 63 1 0	'1'	
+json_schema_valid('{"multipleOf":0.1}', '0.3')	= 8 129 63 1 0	'1'	
+json_schema_valid('{"multipleOf":3}', '7')	= 8 129 63 1 0	'0'	
+json_schema_valid('{"minLength":2,"maxLength":3}', '"äö"')	= 8 129 63 1 0	'1'	
+json_schema_valid('{"minLength":2,"maxLength":3}', '"abcd"')	= 8 129 63 1 0	'0'	
+json_schema_valid('{"pattern":"b+c"}', '"abbcd"')	= 8 129 63 1 0	'1'	
+json_schema_valid('{"pattern":"^b"}', '"abbcd"')	= 8 129 63 1 0	'0'	
+json_schema_valid('{"pattern":"("}', '"abbcd"')	= 8 129 63 1 0	'1'	
+json_schema_valid('{"enum":[1,"a",null]}', '"a"')	= 8 129 63 1 0	'1'	
+json_schema_valid('{"enum":[1,"a",null]}', '2')	= 8 129 63 1 0	'0'	
+json_schema_valid('{"enum":[1]}', '1.0')	= 8 129 63 1 0	'1'	
+json_schema_valid('{"required":["a"]}', '{"b":1}')	= 8 129 63 1 0	'0'	
+json_schema_valid('{"properties":{"a":{"type":"string"}}}', '{"a":1}')	= 8 129 63 1 0	'0'	
+json_schema_valid('{"properties":{"a":{}},"additionalProperties":false}', '{"a":1,"b":2}')	= 8 129 63 1 0	'0'	
+json_schema_valid('{"patternProperties":{"^x":{"type":"string"}},"additionalProperties":{"type":"number"}}', '{"x1":"a","b":2}')	= 8 129 63 1 0	'1'	
+json_schema_valid('{"patternProperties":{"^x":{"type":"string"}},"additionalProperties":{"type":"number"}}', '{"x1":"a","b":"c"}')	= 8 129 63 1 0	'0'	
+json_schema_valid('{"minProperties":1,"maxProperties":2}', '{}')	= 8 129 63 1 0	'0'	
+json_schema_valid('{"dependencies":{"a":["b"]}}', '{"a":1}')	= 8 129 63 1 0	'0'	
+json_schema_valid('{"dependencies":{"a":{"required":["b"]}}}', '{"a":1}')	= 8 129 63 1 0	'0'	
+json_schema_valid('{"items":{"type":"integer"}}', '[1,"a"]')	= 8 129 63 1 0	'0'	
+json_schema_valid('{"items":[{"type":"integer"}],"additionalItems":false}', '[1,2]')	= 8 129 63 1 0	'0'	
+json_schema_valid('{"minItems":2}', '[1]')	= 8 129 63 1 0	'0'	
+json_schema_valid('{"uniqueItems":true}', '[1,2,1]')	= 8 129 63 1 0	'0'	
+json_schema_valid('{"uniqueItems":true}', '[1,1.0]')	= 8 129 63 1 0	'0'	
+json_schema_valid('{"allOf":[{"type":"integer"},{"minimum":2}]}', '1')	= 8 129 63 1 0	'0'	
+json_schema_valid('{"anyOf":[{"type":"integer"},{"minimum":2}]}', '1')	= 8 129 63 1 0	'1'	
+json_schema_valid('{"oneOf":[{"type":"integer"},{"minimum":2}]}', '3')	= 8 129 63 1 0	'0'	
+json_schema_valid('{"not":{"type":"integer"}}', '3')	= 8 129 63 1 0	'0'	
+json_schema_valid('{"definitions":{"p":{"type":"integer"}},"properties":{"a":{"$ref":"#/definitions/p"}}}', '{"a":"x"}')	= 8 129 63 1 0	'0'	
+json_schema_valid('{"definitions":{"p":{"type":"integer"}},"properties":{"a":{"$ref":"#/definitions/nosuch"}}}', '{"a":"x"}')	= 8 129 63 1 0	'1'	
+json_schema_valid('{"$ref":"http://example.com/schema.json"}', '{}')	! 1235 42000 This version of MySQL doesn't yet support 'references in JSON Schema'
+json_schema_valid('{"const":1}', '2')	= 8 129 63 1 0	'1'	
+json_schema_validation_report('{"type":"object"}', '{}')	= 245 128 46 4294967295 31	'{"valid": true}'	
+json_schema_validation_report('{"type":"object"}', '[]')	= 245 128 46 4294967295 31	'{"valid": false, "reason": "The JSON document location '#' failed requirement 'type' at JSON Schema location '#'", "schema-location": "#", "document-location": "#", "schema-failed-keyword": "type"}'	
+json_schema_validation_report('{"properties":{"lat":{"type":"number","minimum":-90}},"required":["lat"]}', '{"lat":-91}')	= 245 128 46 4294967295 31	'{"valid": false, "reason": "The JSON document location '#/lat' failed requirement 'minimum' at JSON Schema location '#/properties/lat'", "schema-location": "#/properties/lat", "document-location": "#/lat", "schema-failed-keyword": "minimum"}'	
+json_schema_validation_report('{"properties":{"lat":{"type":"number","minimum":-90}},"required":["lat"]}', '{}')	= 245 128 46 4294967295 31	'{"valid": false, "reason": "The JSON document location '#' failed requirement 'required' at JSON Schema location '#'", "schema-location": "#", "document-location": "#", "schema-failed-keyword": "required"}'	
+json_schema_validation_report('{"items":{"type":"integer"}}', '[1,2,"a"]')	= 245 128 46 4294967295 31	'{"valid": false, "reason": "The JSON document location '#/2' failed requirement 'type' at JSON Schema location '#/items'", "schema-location": "#/items", "document-location": "#/2", "schema-failed-keyword": "type"}'	
+json_schema_validation_report('{"allOf":[{"type":"integer"},{"minimum":2}]}', '1')	= 245 128 46 4294967295 31	'{"valid": false, "reason": "The JSON document location '#' failed requirement 'allOf' at JSON Schema location '#'", "schema-location": "#", "document-location": "#", "schema-failed-keyword": "allOf"}'	
+json_schema_validation_report('{"anyOf":[{"type":"string"},{"minimum":2}]}', '1')	= 245 128 46 4294967295 31	'{"valid": false, "reason": "The JSON document location '#' failed requirement 'anyOf' at JSON Schema location '#'", "schema-location": "#", "document-location": "#", "schema-failed-keyword": "anyOf"}'	
+json_schema_validation_report('{"oneOf":[{"type":"integer"},{"minimum":2}]}', '3')	= 245 128 46 4294967295 31	'{"valid": false, "reason": "The JSON document location '#' failed requirement 'oneOf' at JSON Schema location '#'", "schema-location": "#", "document-location": "#", "schema-failed-keyword": "oneOf"}'	
+json_schema_validation_report('{"not":{"type":"integer"}}', '3')	= 245 128 46 4294967295 31	'{"valid": false, "reason": "The JSON document location '#' failed requirement 'not' at JSON Schema location '#'", "schema-location": "#", "document-location": "#", "schema-failed-keyword": "not"}'	
+json_schema_validation_report('{"definitions":{"p":{"type":"integer"}},"properties":{"a/b":{"$ref":"#/definitions/p"}}}', '{"a/b":"x"}')	= 245 128 46 4294967295 31	'{"valid": false, "reason": "The JSON document location '#/a~1b' failed requirement 'type' at JSON Schema location '#/definitions/p'", "schema-location": "#/definitions/p", "document-location": "#/a~1b", "schema-failed-keyword": "type"}'	
+json_schema_validation_report('{"properties":{"a":{}},"additionalProperties":false}', '{"a":1,"b":2}')	= 245 128 46 4294967295 31	'{"valid": false, "reason": "The JSON document location '#/b' failed requirement 'additionalProperties' at JSON Schema location '#'", "schema-location": "#", "document-location": "#/b", "schema-failed-keyword": "additionalProperties"}'	
+json_schema_validation_report('{"dependencies":{"a":["b"]}}', '{"a":1}')	= 245 128 46 4294967295 31	'{"valid": false, "reason": "The JSON document location '#' failed requirement 'dependencies' at JSON Schema location '#'", "schema-location": "#", "document-location": "#", "schema-failed-keyword": "dependencies"}'	
+json_schema_validation_report('{"minLength":2}', '"a"')	= 245 128 46 4294967295 31	'{"valid": false, "reason": "The JSON document location '#' failed requirement 'minLength' at JSON Schema location '#'", "schema-location": "#", "document-location": "#", "schema-failed-keyword": "minLength"}'	
+json_schema_validation_report('{"uniqueItems":true}', '[1,2,1]')	= 245 128 46 4294967295 31	'{"valid": false, "reason": "The JSON document location '#/2' failed requirement 'uniqueItems' at JSON Schema location '#'", "schema-location": "#", "document-location": "#/2", "schema-failed-keyword": "uniqueItems"}'	
+json_schema_validation_report('{"enum":[1]}', '2')	= 245 128 46 4294967295 31	'{"valid": false, "reason": "The JSON document location '#' failed requirement 'enum' at JSON Schema location '#'", "schema-location": "#", "document-location": "#", "schema-failed-keyword": "enum"}'	
+# Regular expressions that look around and refer back
+regexp_substr('foobaz foobar', 'foo(?=bar)')	= 253 0 255 52 31	'foo'	
+regexp_instr('foobaz foobar', 'foo(?=bar)')	= 8 129 63 21 0	'8'	
+regexp_like('foobar', 'foo(?!bar)')	= 8 129 63 1 0	'0'	
+regexp_substr('a1 $42', '(?<=[$])[0-9]+')	= 253 0 255 24 31	'42'	
+regexp_substr('$42 17', '(?<![$])\\b[0-9]+')	= 253 0 255 24 31	'17'	
+regexp_replace('aabbcd', '(.)\\1', '<$1>')	= 251 0 255 16777216 31	'<a><b>cd'	
+regexp_like('abc123', '^(?=.*[0-9])(?=.*[a-z]).{6,}$')	= 8 129 63 1 0	'1'	
+regexp_like('abcdef', '^(?=.*[0-9])(?=.*[a-z]).{6,}$')	= 8 129 63 1 0	'0'	
+regexp_like('aaab', '(?>a+)ab')	= 8 129 63 1 0	'0'	
+regexp_substr('aaab', 'a++b')	= 253 0 255 16 31	'aaab'	
+regexp_substr('xABab', '(ab)\\1', 1, 1, 'i')	= 253 0 255 20 31	'ABab'	
+regexp_like('b', '(?<=a*)b')	! 3695 HY000 The look-behind assertion exceeds the limit in regular expression.
+regexp_like('ab', '(a)\\2')	! 3694 HY000 Invalid back-reference in regular expression.
+regexp_like('a', '(?=a')	! 3691 HY000 Mismatched parenthesis in regular expression.
+regexp_like('a', '(?=a{3,1})')	! 3693 HY000 The maximum is less than the minumum in a {min,max} interval.
+regexp_like('a', '(?=a){x}')	! 3688 HY000 Syntax error in regular expression on line 1, character 6.
+regexp_substr('abab', '(?<=a)b', 2)	= 253 0 255 16 31	'b'	
+regexp_substr('abab', '(?<=a)b', 3)	= 253 0 255 16 31	'b'	
+regexp_substr('abab', '^b', 2)	= 253 0 255 16 31	NULL	
+regexp_instr('abab', '^(?=b)', 2)	= 8 129 63 21 0	'2'	
+regexp_replace('baaac', 'a*', 'X')	= 251 0 255 16777216 31	'XbXXcX'	
+regexp_replace('baaac', '(?=a)', 'X')	= 251 0 255 16777216 31	'bXaXaXac'	
+regexp_replace('a,b,,c', '(?<=,|^)(?=,|$)', '0')	= 251 0 255 16777216 31	'a,b,0,c'	
+regexp_like('say "it" now', '(["]).*?\\1')	= 8 129 63 1 0	'1'	
+regexp_like(concat(repeat('a', 40), '!'), '^(?=(a+)+$)')	! 3699 HY000 Timeout exceeded in regular expression match.
+regexp_like('straße STRASSE', '(?i)(straße) \\1')	= 8 129 63 1 0	'1'	
+regexp_like('a\n', '(?=a)a$')	= 8 129 63 1 0	'1'	
+regexp_like('b\na', '(?m)^(?=a)')	= 8 129 63 1 0	'1'	
+regexp_like('b\na', '^(?=a)', 'm')	= 8 129 63 1 0	'1'	
+regexp_instr('abab', '(?<=a)b', 2)	= 8 129 63 21 0	'4'	
+regexp_instr('abab', '(?<!a)b', 2)	= 8 129 63 21 0	'2'	
+regexp_instr('abab', '\\bb', 2)	= 8 129 63 21 0	'2'	
+hex(aes_encrypt('text', 'key', '', 'hkdf', null))	! 3238 HY000 KDF option size is invalid, please provide valid size < 256 bytes and not NULL
+hex(aes_encrypt('text', 'key', '', 'hkdf', repeat('s', 255)))	= 253 0 255 256 31	'AC4E5D66CFA45208636CF7C3C90C48C6'	
+hex(aes_encrypt('text', 'key', '', 'hkdf', repeat('s', 256)))	! 3238 HY000 KDF option size is invalid, please provide valid size < 256 bytes and not NULL
+regexp_substr('xab', '(?<=x)a', 2)
+regexp_replace('xab', '(?<=x)a', '_', 2)
+regexp_instr('xab', '(?<=x)a', 2)
+regexp_instr('xab', '\\ba', 2)
+regexp_replace('xab', '^a', '_', 2)
+regexp_instr('xab', '^a', 2)
+regexp_like('a', 'a{99999999999}')

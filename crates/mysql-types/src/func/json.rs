@@ -99,7 +99,7 @@ fn yes_or_no(c: &mut Call, _: &Env) -> Result<()> {
 }
 
 /// Argument `i` as a document: a text is parsed (3141), others can't be one (3146).
-fn doc(c: &Call, a: &[Value], i: usize, env: &mut Env) -> Result<Arc<Json>> {
+pub(super) fn doc(c: &Call, a: &[Value], i: usize, env: &mut Env) -> Result<Arc<Json>> {
     let t = c.arg(i);
     match &a[i] {
         Value::Json(j) => Ok(j.clone()),

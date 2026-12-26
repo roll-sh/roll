@@ -124,7 +124,7 @@ nob: alter user nob account lock
   ! 1227 42000 Access denied; you need (at least one of) the CREATE USER privilege(s) for this operation
 nob: alter user nob comment 'x'
   ! 1227 42000 Access denied; you need (at least one of) the CREATE USER privilege(s) for this operation
-nob: alter user user() identified by 'x'
+nob: alter user user() identified by 'correct horse battery'
 nob: alter user nob identified by ''
 nob: drop user one
   ! 1227 42000 Access denied; you need (at least one of) the CREATE USER privilege(s) for this operation

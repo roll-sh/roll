@@ -180,7 +180,10 @@ fn set_options(a: &mut Account, o: &UserOptions) -> Result<()> {
     }
     for (k, v) in more {
         let all = a.attributes.get_or_insert_default();
-        if v.is_null() { drop(all.remove(&k)) } else { drop(all.insert(k, v)) }
+        match v.is_null() {
+            true => _ = all.remove(&k),
+            false => _ = all.insert(k, v),
+        }
     }
     Ok(())
 }
@@ -290,12 +293,12 @@ impl Session {
             S::SetPassword(p) => {
                 let who = p.user.as_ref().map_or(me.clone(), |u| named(u, &me));
                 let auth = AuthOption { plugin: None, secret: Some(p.password.clone()), replace: p.replace.clone(), retain: p.retain };
-                let secret = verifier(&[auth], &who, kept)?;
                 let a = d.get(&who).ok_or_else(|| Error::new(1133, "Can't find any matching row in the user table"))?;
                 if a.managed.is_some() {
                     return Err(of_roll("SET PASSWORD", &who));
                 }
                 self.rights.over(a)?;
+                let secret = verifier(&[auth], &who, kept)?;
                 (a.password_ms, a.expired) = (now_ms(), false);
                 d.login(&who, secret.unwrap_or(Verifier::Unchanged));
             }
@@ -704,7 +707,10 @@ fn take(g: &mut Grants, on: &PrivilegeLevel, at: Option<&Name>, asked: &Asked, p
                 return false;
             }
             let one = RoutineGrant { schema: n.schema.clone(), function, name: n.name.to_lowercase(), privileges: before - asked.privileges };
-            if one.privileges.is_empty() { drop(g.routines.remove(&one)) } else { drop(g.routines.replace(one)) }
+            match one.privileges.is_empty() {
+                true => _ = g.routines.remove(&one),
+                false => _ = g.routines.replace(one),
+            }
         }
         (_, Some(n)) => {
             let own = g.schemas.get(&n.schema).copied();

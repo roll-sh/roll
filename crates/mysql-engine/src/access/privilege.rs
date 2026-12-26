@@ -67,7 +67,6 @@ impl Privileges {
     pub const CREATE: Privileges = Privileges(1 << 4);
     pub const DROP: Privileges = Privileges(1 << 5);
     pub const SHUTDOWN: Privileges = Privileges(1 << 7);
-    pub const PROCESS: Privileges = Privileges(1 << 8);
     pub const FILE: Privileges = Privileges(1 << 9);
     pub const REFERENCES: Privileges = Privileges(1 << 10);
     pub const INDEX: Privileges = Privileges(1 << 11);
@@ -82,7 +81,6 @@ impl Privileges {
     pub const SHOW_VIEW: Privileges = Privileges(1 << 21);
     pub const CREATE_ROUTINE: Privileges = Privileges(1 << 22);
     pub const ALTER_ROUTINE: Privileges = Privileges(1 << 23);
-    pub const CREATE_USER: Privileges = Privileges(1 << 24);
     pub const EVENT: Privileges = Privileges(1 << 25);
     pub const TRIGGER: Privileges = Privileges(1 << 26);
     pub const CREATE_TABLESPACE: Privileges = Privileges(1 << 27);
@@ -198,8 +196,8 @@ mod tests {
         for (p, name) in [
             (Privileges::SELECT, "SELECT"), (Privileges::DROP, "DROP"), (Privileges::FILE, "FILE"), (Privileges::ALTER, "ALTER"), (Privileges::SUPER, "SUPER"),
             (Privileges::LOCK_TABLES, "LOCK TABLES"), (Privileges::CREATE_VIEW, "CREATE VIEW"), (Privileges::ALTER_ROUTINE, "ALTER ROUTINE"),
-            (Privileges::CREATE_USER, "CREATE USER"), (Privileges::TRIGGER, "TRIGGER"), (Privileges::CREATE_TABLESPACE, "CREATE TABLESPACE"), (Privileges::GRANT, "GRANT OPTION"),
-            (Privileges::SHUTDOWN, "SHUTDOWN"), (Privileges::PROCESS, "PROCESS"), (Privileges::EXECUTE, "EXECUTE"), (Privileges::EVENT, "EVENT"),
+            (Privileges::TRIGGER, "TRIGGER"), (Privileges::CREATE_TABLESPACE, "CREATE TABLESPACE"), (Privileges::GRANT, "GRANT OPTION"),
+            (Privileges::SHUTDOWN, "SHUTDOWN"), (Privileges::EXECUTE, "EXECUTE"), (Privileges::EVENT, "EVENT"),
         ] {
             assert_eq!(p.names().collect::<Vec<_>>(), [name]);
             assert_eq!(Privileges::named(name), Some(p));
