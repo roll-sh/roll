@@ -150,6 +150,7 @@ fn read_sys_indexes(t: SysTable, lines: &[(usize, Vec<&str>)]) -> Vec<Arc<Index>
             not_ready: false,
             dead: false,
             check_xmin: 0,
+            first: 0,
         }));
     }
     out

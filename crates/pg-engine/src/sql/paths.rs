@@ -1419,7 +1419,7 @@ fn or_to_saop(ii: &IndexInfo, col: usize, qn: usize, arms: &[Expr]) -> Option<IC
         let Expr::Call(def, args, _) = a else {
             return None;
         };
-        if args.len() != 2 || !btree_op(def.name) || !collation_matches(ii, col, &[&args[0], &args[1]]) {
+        if args.len() != 2 || !btree_op(def.name) || !key_order_op(ii, col, def) || !collation_matches(ii, col, &[&args[0], &args[1]]) {
             return None;
         }
         let (k, v, op) = if matches_key(&args[0], key) && !args[1].is_volatile_call() {
@@ -8837,6 +8837,7 @@ pub fn index_order_collated(ctx: &ExecCtx, s: &ScanPlan) -> Vec<(SortKey, Option
         fdw: None,
         sels: SelMemo::default(),
     };
+    let cat = ctx.catalog();
     let mut out = Vec::new();
     for (i, k) in b.keys.iter().enumerate() {
         if const_equated(&rel, k) {
@@ -8849,13 +8850,38 @@ pub fn index_order_collated(ctx: &ExecCtx, s: &ScanPlan) -> Vec<(SortKey, Option
                 expr: k.clone(),
                 desc: c.desc != s.reverse,
                 nulls_first: c.nulls_first != s.reverse,
-                using: None,
+                using: class_order(&cat, c.opclass, &k.ty()),
             },
             coll,
         ));
     }
     out
 }
+
+/// `SortKey::using` of an index's key by operator class `class` over type `ty`, where made classes order one of them: as a
+/// Sort by the same order has it. An index in the values' own order is `USING <` where a made class is the type's default.
+fn class_order(cat: &crate::catalog::Catalog, class: u32, ty: &DataType) -> Option<Arc<FuncDef>> {
+    if cat.opclasses.is_empty() {
+        return None;
+    }
+    let lt = |coll| Some(Arc::new(FuncDef { coll, ..(*crate::sql::binder::sort_lt(ty).ok()?).clone() }));
+    match user_order(cat, class) {
+        Some((f, _)) if cat.type_made_order(ty) == Some(f) => lt(crate::catalog::partition::comparator(f)),
+        // (An extension's type sorts by its default class as one of its own: citext by the collation.)
+        Some(_) if cat.default_opclass(403, ty) == class => None,
+        Some((f, ops)) => lt(crate::catalog::partition::comparator_for_op(f, ops.iter().find(|o| o.1 == "<").map_or("", |o| &o.0), 0)),
+        None if !cat.sorts_by_class(ty) => None,
+        // (Values with ones of such a type inside: `<` calls the class's function for those, the index has them by their bytes.)
+        None if crate::types::collation::for_operator(cat, ty).is_some_and(|c| c.by_function()) => {
+            let lt = lt(None)?;
+            Some(Arc::new(FuncDef { name: OWN_BYTES, ..(*lt).clone() }))
+        }
+        None => lt(None),
+    }
+}
+
+/// The name of `<` in the order of an index that no operator has.
+const OWN_BYTES: &str = "\u{1}<";
 
 /// The order a sort key wants as a pathkey's (`cmp`, `coll`): a USING key, the order of a
 /// made operator family (by its comparison function) or of a collation that doesn't sort
@@ -8864,6 +8890,10 @@ pub(super) fn key_order(k: &SortKey) -> Option<(u32, u32)> {
     let Some(u) = &k.using else {
         return Some((0, 0));
     };
+    // (`USING <` where a made class is the type's default: the values' own order.)
+    if u.name == "<" && u.coll.is_none() && !k.expr.ty().collatable() {
+        return Some((0, 0));
+    }
     let c = u.coll.as_deref().filter(|_| u.name == "<")?;
     match crate::catalog::partition::comparator_fn(c) {
         Some(f) => Some((f, 0)),

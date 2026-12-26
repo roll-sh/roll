@@ -2735,7 +2735,7 @@ pub fn feed(call: &AggCall, st: &mut AggState, row: &[Value], ctx: &ExecCtx) -> 
     // normalization (nondeterministic_keys). Keep those on the general path.
     if let Some(last) = &mut x.presorted
         && let [crate::sql::expr::Expr::Col(i, ty)] = call.args.as_slice()
-        && !matches!(ty, T::Bpchar(_)) && !ty.own_order()
+        && !matches!(ty, T::Bpchar(_)) && !ty.may_sort_by_class()
         && let Some(v) = row.get(*i)
     {
         if call.def.skip_nulls && v.is_null() {
@@ -3191,7 +3191,7 @@ impl AggNode {
         let crate::sql::expr::Expr::Col(j, t) = e else {
             return coll_lt(e, self.below().as_deref(), ctx);
         };
-        if !t.collatable() && !t.own_order() {
+        if !t.collatable() && !t.may_sort_by_class() {
             return None;
         }
         if let Some((_, lt)) = self.col_lts.borrow().iter().find(|(c, _)| c == j) {
@@ -5058,7 +5058,7 @@ pub(super) fn coll_lt(e: &crate::sql::expr::Expr, below: Option<&crate::sql::pla
         }
         _ => sort_collations(std::slice::from_ref(e), ctx).pop()??,
     };
-    let lt = crate::sql::func::family_op("<", &ty).ok()?.def;
+    let lt = crate::sql::binder::sort_lt(&ty).ok()?;
     Some(Arc::new(FuncDef { coll: Some(c), ..(*lt).clone() }))
 }
 
@@ -5828,11 +5828,36 @@ pub(crate) enum KeyNorm {
     Coll(Arc<crate::types::collation::Collation>),
     /// bpchar: without trailing spaces (bpchareq, hashbpchar), then under the collation.
     Bpchar(Option<Arc<crate::types::collation::Collation>>),
+    /// Under a made default class, or something inside is (`Collation::by_function`): by the first value the
+    /// function found equal. The values so far, in its order.
+    Class(Arc<crate::types::collation::Collation>, Arc<std::sync::Mutex<Vec<Value>>>),
 }
 
 impl KeyNorm {
     pub(crate) fn of(c: Option<Arc<crate::types::collation::Collation>>) -> Option<KeyNorm> {
-        c.map(KeyNorm::Coll)
+        c.map(KeyNorm::coll)
+    }
+
+    pub(crate) fn coll(c: Arc<crate::types::collation::Collation>) -> KeyNorm {
+        match c.by_function() {
+            true => KeyNorm::Class(c, Default::default()),
+            false => KeyNorm::Coll(c),
+        }
+    }
+}
+
+/// The first value of `seen` that `v` equals under `c`, or itself then.
+fn first_equal(c: &crate::types::collation::Collation, seen: &std::sync::Mutex<Vec<Value>>, v: &Value) -> Value {
+    if v.is_null() {
+        return Value::Null;
+    }
+    let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+    match seen.binary_search_by(|s| crate::types::collation::cmp_values(c, s, v)) {
+        Ok(i) => seen[i].clone(),
+        Err(i) => {
+            seen.insert(i, v.clone());
+            v.clone()
+        }
     }
 }
 
@@ -5852,16 +5877,16 @@ pub(crate) fn nondeterministic_keys(
                     string_order(cat, Some(name), &k.ty()).filter(|c| if matches!(k.ty(), T::Bpchar(_)) { !c.exact() } else { !c.deterministic })
                 }
                 // Composites with fields under nondeterministic collations.
-                k if k.ty().own_order() => {
+                k if k.ty().may_sort_by_class() => {
                     let cat = cat.get_or_insert_with(|| ctx.catalog());
-                    crate::types::collation::for_type(cat, &k.ty()).filter(|c| !c.deterministic)
+                    crate::types::collation::for_sort(cat, &k.ty()).filter(|c| !c.deterministic)
                 }
                 _ => None,
             };
             if matches!(k.ty(), T::Bpchar(_)) {
                 Some(KeyNorm::Bpchar(coll))
             } else {
-                coll.map(KeyNorm::Coll)
+                coll.map(KeyNorm::coll)
             }
         })
         .collect()
@@ -5881,9 +5906,9 @@ pub(crate) fn sort_collations(
                 string_order(cat, Some(name), &k.ty())
             }
             // (Composites: their fields under theirs.)
-            k if k.ty().own_order() => {
+            k if k.ty().may_sort_by_class() => {
                 let cat = cat.get_or_insert_with(|| ctx.catalog());
-                crate::types::collation::for_type(cat, &k.ty())
+                crate::types::collation::for_sort(cat, &k.ty())
             }
             _ => None,
         })
@@ -5899,6 +5924,7 @@ pub(crate) fn group_key(key: &[Value], colls: &[Option<KeyNorm>]) -> Vec<Value> 
         .zip(colls.iter().chain(std::iter::repeat(&None)))
         .map(|(v, c)| match c {
             Some(KeyNorm::Coll(c)) => crate::types::collation::key_value(c, v),
+            Some(KeyNorm::Class(c, seen)) => first_equal(c, seen, v),
             Some(KeyNorm::Bpchar(c)) => {
                 let v = match v {
                     Value::Text(s) if s.ends_with(' ') => Value::text(s.trim_end_matches(' ')),

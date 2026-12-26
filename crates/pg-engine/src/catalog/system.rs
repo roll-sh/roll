@@ -7438,7 +7438,7 @@ fn constraint_row(ctx: &ExecCtx, cat: &Catalog, t: &Arc<Table>, con: &super::Con
             match_full,
             ..
         } => {
-            let indid = super::depend::fk_index(cat, *ref_table, ref_columns).unwrap_or(0);
+            let indid = super::depend::fk_index(cat, con).unwrap_or(0);
             if let Some(ops) = fk_eq_ops(cat, t, columns, *ref_table, ref_columns, indid, con.is_period()) {
                 let a = |v: Vec<u32>| arr(DataType::Oid, v.into_iter().map(o).collect());
                 eqops = (a(ops.0), a(ops.1), a(ops.2));

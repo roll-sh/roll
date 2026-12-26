@@ -210,6 +210,14 @@ impl DataType {
         }
     }
 
+    /// Whether a made operator class can be this type's default one (or one of what is inside): Postgres has none for
+    /// the type itself.
+    pub fn may_sort_by_class(&self) -> bool {
+        self.own_order()
+            || !self.has_equality()
+            || matches!(self, DataType::Xid | DataType::Cid | DataType::Aclitem | DataType::Array(_) | DataType::Range(_) | DataType::Multirange(_))
+    }
+
     /// Whether enum `oid` is this type, or an element or (nested) field of it.
     pub fn contains_enum(&self, oid: u32) -> bool {
         match self {

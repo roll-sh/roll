@@ -1786,8 +1786,16 @@ fn eval_here(e: &Expr, row: &[Value], ctx: &ExecCtx) -> Result<Value> {
                 best = Some(match best {
                     None => v,
                     Some(b) => {
-                        // cmp is the type's `>` (greatest) or `<` (least).
-                        if call2(cmp, v.clone(), b.clone(), &a.ty(), ctx)? == Value::Bool(true) {
+                        // cmp is the type's `>` (greatest) or `<` (least), or names a made class's function.
+                        let class = cmp.coll.as_ref().filter(|c| crate::catalog::partition::comparator_fn(c).is_some());
+                        let better = match class {
+                            Some(c) => {
+                                let o = crate::catalog::partition::compared(Ok(crate::types::collation::cmp_values(c, &v, &b)))?;
+                                o == if *greatest { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less }
+                            }
+                            None => call2(cmp, v.clone(), b.clone(), &a.ty(), ctx)? == Value::Bool(true),
+                        };
+                        if better {
                             v
                         } else {
                             b
@@ -1795,7 +1803,6 @@ fn eval_here(e: &Expr, row: &[Value], ctx: &ExecCtx) -> Result<Value> {
                     }
                 });
             }
-            let _ = greatest;
             Ok(best.unwrap_or(Value::Null))
         }
         Expr::NullIf(a, b, eq, _) => {
