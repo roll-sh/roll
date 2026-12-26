@@ -1496,8 +1496,7 @@ pub struct UpdatePlan {
     /// Over (new row ++ source row's extra columns).
     pub returning: Vec<Expr>,
     pub old_new: Option<OldNew>,
-    /// Filter to re-check on a concurrently updated row (READ COMMITTED), over the table row.
-    pub recheck: Option<Expr>,
+    pub recheck: Asked,
     /// The source scan appends system columns after the key.
     pub sys: bool,
     /// A partitioned table (or an inheritance tree with partitioned members) updated: rows
@@ -1539,6 +1538,16 @@ pub struct DeleteMember {
     pub map: Vec<Option<usize>>,
 }
 
+/// The whole of what an UPDATE or DELETE asks of a row, over the source row: checked again with the newest version of a
+/// row another transaction changed (READ COMMITTED, `exec::epq`).
+#[derive(Clone, Debug, Default)]
+pub struct Asked {
+    /// Row security, and the conditions of security barrier views: checked first, their sub-selects run again.
+    pub secure: Vec<Expr>,
+    /// The WHERE clause and the other views' conditions.
+    pub quals: Vec<Expr>,
+}
+
 /// A member's row over its ancestor's columns (`map`: the ancestor's column → the member's).
 pub fn row_as_parent(map: &[Option<usize>], row: &[crate::types::Value]) -> Vec<crate::types::Value> {
     map.iter()
@@ -1556,7 +1565,7 @@ pub struct DeletePlan {
     pub source: Arc<Plan>,
     pub returning: Vec<Expr>,
     pub old_new: Option<OldNew>,
-    pub recheck: Option<Expr>,
+    pub recheck: Asked,
     pub indexes: Vec<BoundIndex>,
     /// The target is a view with INSTEAD OF DELETE triggers.
     pub view: bool,
@@ -1619,6 +1628,9 @@ pub struct MergePlan {
     pub actions: Vec<MergeAction>,
     /// The join condition, re-checked against a concurrently updated target row.
     pub join_cond: Option<Expr>,
+    /// What the target's rows are read under (a view's conditions, the SELECT policies), over the joined row:
+    /// re-checked before `join_cond`.
+    pub visible: Option<Expr>,
     /// Over the joined row with the target's columns replaced by the new (or deleted) row,
     /// then merge_action().
     pub returning: Vec<Expr>,

@@ -1,0 +1,2196 @@
+# A statement asks everything of a row again that it had to wait for: beside the same rows of the others, over the version that is there now.
+S: CREATE TABLE log(n serial, l text)
+S: CREATE TABLE s(k int, m int, x int)
+S: INSERT INTO s VALUES (1,100,1),(1,101,2),(2,200,1),(5,500,1)
+S: CREATE TABLE s2(m int PRIMARY KEY, y text, z int)
+S: INSERT INTO s2 VALUES (100,'a',1),(200,'b',2)
+S: CREATE INDEX ON s(k)
+S: CREATE TABLE wide(k int, m int, p1 int, p2 text, p3 int) PARTITION BY LIST (p1)
+S: CREATE TABLE wide1 PARTITION OF wide FOR VALUES IN (1)
+S: CREATE TABLE wide2 PARTITION OF wide DEFAULT
+S: INSERT INTO wide VALUES (1,100,1,'a',1),(2,200,2,'b',2),(1,111,2,'c',3)
+S: CREATE VIEW vs AS SELECT k, m, x, x + 1 AS y FROM s WHERE m < 400; CREATE VIEW vb WITH (security_barrier) AS SELECT k, m, x, x + 1 AS y FROM s WHERE m < 400
+S: CREATE FUNCTION f(i int) RETURNS TABLE(a int, b int) LANGUAGE sql AS 'SELECT i, i * 2'; CREATE FUNCTION g(i int) RETURNS TABLE(a int, b int) LANGUAGE plpgsql AS 'BEGIN a := i; b := i * 2; RETURN NEXT; END'
+S: CREATE TABLE sp(k int, m int) PARTITION BY LIST (k)
+S: CREATE TABLE sp1 PARTITION OF sp FOR VALUES IN (1)
+S: CREATE TABLE sp2 PARTITION OF sp DEFAULT
+S: INSERT INTO sp SELECT k, m FROM s
+S: CREATE TABLE lim(lo int, hi int)
+S: INSERT INTO lim VALUES (0,15),(5,700),(16,1000)
+S: CREATE TABLE q(id int PRIMARY KEY, state text, tries int)
+S: INSERT INTO q SELECT i, 'new', 0 FROM generate_series(1, 5) i
+F: SELECT tableoid::regclass, * FROM t ORDER BY id, amount
+== UPDATE with a table beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: UPDATE t SET note = t.note || '+' || j.m || '+' || t.amount FROM (SELECT * FROM s OFFSET 0) j WHERE j.k = t.k AND j.x = 1 RETURNING t.*, j.*
+s1: COMMIT
+F: SELECT * FROM s ORDER BY m
+== UPDATE with a table beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: UPDATE t SET note = t.note || '+' || j.m || '+' || t.amount FROM (SELECT * FROM s OFFSET 0) j WHERE j.k = t.k AND j.x = 1 RETURNING t.*, j.*
+s1: COMMIT
+F: SELECT * FROM s ORDER BY m
+== UPDATE with a table beside the join, to nothing
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 9 WHERE id = 1
+s2: UPDATE t SET note = t.note || '+' || j.m || '+' || t.amount FROM (SELECT * FROM s OFFSET 0) j WHERE j.k = t.k AND j.x = 1 RETURNING t.*, j.*
+s1: COMMIT
+F: SELECT * FROM s ORDER BY m
+== UPDATE with a table beside a DELETE
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: DELETE FROM t WHERE id = 1
+s2: UPDATE t SET note = t.note || '+' || j.m || '+' || t.amount FROM (SELECT * FROM s OFFSET 0) j WHERE j.k = t.k AND j.x = 1 RETURNING t.*, j.*
+s1: COMMIT
+F: SELECT * FROM s ORDER BY m
+== UPDATE with a table beside the join and back
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1; UPDATE t SET k = 1, note = 'is' WHERE id = 1
+s2: UPDATE t SET note = t.note || '+' || j.m || '+' || t.amount FROM (SELECT * FROM s OFFSET 0) j WHERE j.k = t.k AND j.x = 1 RETURNING t.*, j.*
+s1: COMMIT
+F: SELECT * FROM s ORDER BY m
+== UPDATE with a table beside the other table too
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1; UPDATE s SET k = 7, m = 111 WHERE k = 1
+s2: UPDATE t SET note = t.note || '+' || j.m || '+' || t.amount FROM (SELECT * FROM s OFFSET 0) j WHERE j.k = t.k AND j.x = 1 RETURNING t.*, j.*
+s1: COMMIT
+F: SELECT * FROM s ORDER BY m
+== UPDATE with a table beside both sides move alike
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 7 WHERE id = 1; UPDATE s SET k = 7 WHERE k = 1
+s2: UPDATE t SET note = t.note || '+' || j.m || '+' || t.amount FROM (SELECT * FROM s OFFSET 0) j WHERE j.k = t.k AND j.x = 1 RETURNING t.*, j.*
+s1: COMMIT
+F: SELECT * FROM s ORDER BY m
+== DELETE with a table beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: DELETE FROM t USING (SELECT * FROM s OFFSET 0) j WHERE j.k = t.k AND j.x = 1 RETURNING t.*, j.*
+s1: COMMIT
+F: SELECT * FROM s ORDER BY m
+== DELETE with a table beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: DELETE FROM t USING (SELECT * FROM s OFFSET 0) j WHERE j.k = t.k AND j.x = 1 RETURNING t.*, j.*
+s1: COMMIT
+F: SELECT * FROM s ORDER BY m
+== UPDATE with a sub-select pulled up beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: UPDATE t SET note = t.note || '+' || j.m || '+' || t.amount FROM (SELECT k, m FROM s WHERE x = 1) j WHERE j.k = t.k RETURNING t.*, j.*
+s1: COMMIT
+F: SELECT * FROM s ORDER BY m
+== DELETE with a sub-select pulled up beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: DELETE FROM t USING (SELECT k, m FROM s WHERE x = 1) j WHERE j.k = t.k RETURNING t.*, j.*
+s1: COMMIT
+F: SELECT * FROM s ORDER BY m
+== UPDATE with a CTE beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: WITH j AS MATERIALIZED (SELECT k, m FROM s WHERE x = 1) UPDATE t SET note = t.note || '+' || j.m || '+' || t.amount FROM j WHERE j.k = t.k RETURNING t.*, j.*
+s1: COMMIT
+F: SELECT * FROM s ORDER BY m
+== UPDATE with VALUES beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: UPDATE t SET note = t.note || '+' || j.m || '+' || t.amount FROM (VALUES (1,100),(2,200)) j(k,m) WHERE j.k = t.k RETURNING t.*, j.*
+s1: COMMIT
+F: SELECT * FROM s ORDER BY m
+== UPDATE with VALUES beside both sides move alike
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 7 WHERE id = 1; UPDATE s SET k = 7 WHERE k = 1
+s2: UPDATE t SET note = t.note || '+' || j.m || '+' || t.amount FROM (VALUES (1,100),(2,200)) j(k,m) WHERE j.k = t.k RETURNING t.*, j.*
+s1: COMMIT
+F: SELECT * FROM s ORDER BY m
+== UPDATE with unnest beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: UPDATE t SET note = t.note || '+' || j.m || '+' || t.amount FROM unnest(ARRAY[1,2], ARRAY[100,200]) j(k,m) WHERE j.k = t.k RETURNING t.*, j.*
+s1: COMMIT
+F: SELECT * FROM s ORDER BY m
+== UPDATE with an outer join beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: UPDATE t SET note = t.note || '+' || coalesce(y, '-') || '+' || t.amount FROM s j LEFT JOIN s2 ON s2.m = j.m WHERE j.k = t.k AND j.x = 1 RETURNING t.*, j.*, s2.*
+s1: COMMIT
+F: SELECT * FROM s ORDER BY m
+== UPDATE with an outer join beside both sides move alike
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 7 WHERE id = 1; UPDATE s SET k = 7 WHERE k = 1
+s2: UPDATE t SET note = t.note || '+' || coalesce(y, '-') || '+' || t.amount FROM s j LEFT JOIN s2 ON s2.m = j.m WHERE j.k = t.k AND j.x = 1 RETURNING t.*, j.*, s2.*
+s1: COMMIT
+F: SELECT * FROM s ORDER BY m
+== DELETE with an outer join beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: DELETE FROM t USING s j LEFT JOIN s2 ON s2.m = j.m WHERE j.k = t.k AND j.x = 1 RETURNING t.*, j.*, s2.*
+s1: COMMIT
+F: SELECT * FROM s ORDER BY m
+== UPDATE with an inner join beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: UPDATE t SET note = t.note || '+' || y || '+' || t.amount FROM s j JOIN s2 ON s2.m = j.m WHERE j.k = t.k RETURNING t.*, j.*, s2.*
+s1: COMMIT
+F: SELECT * FROM s ORDER BY m
+== UPDATE with two tables beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: UPDATE t SET note = t.note || '+' || y || '+' || t.amount FROM s j, s2 WHERE j.k = t.k AND s2.m = j.m RETURNING t.*, j.*, s2.*
+s1: COMMIT
+F: SELECT * FROM s ORDER BY m
+== UPDATE with itself beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: UPDATE t SET note = t.note || '+' || j.id || '+' || t.amount FROM t j WHERE j.k = t.k AND j.id <> t.id RETURNING t.*, j.*
+s1: COMMIT
+F: SELECT * FROM s ORDER BY m
+== DELETE with itself beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: DELETE FROM t USING t j WHERE j.k = t.k AND j.id <> t.id RETURNING t.*, j.*
+s1: COMMIT
+F: SELECT * FROM s ORDER BY m
+== UPDATE with an expression beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: UPDATE t SET note = t.note || '+' || j.m || '+' || t.amount FROM s j WHERE j.k + 1 = t.k + 1 AND j.m - amount BETWEEN 80 AND 200 AND x = 1 RETURNING t.*, j.*
+s1: COMMIT
+F: SELECT * FROM s ORDER BY m
+== UPDATE with an OR beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: UPDATE t SET note = t.note || '+' || j.m || '+' || t.amount FROM s j WHERE (j.k = t.k OR j.m = t.amount + 177) AND j.x = 1 RETURNING t.*, j.*
+s1: COMMIT
+F: SELECT * FROM s ORDER BY m
+== DELETE with an OR beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: DELETE FROM t USING s j WHERE (j.k = t.k OR j.m = t.amount + 177) AND j.x = 1 RETURNING t.*, j.*
+s1: COMMIT
+F: SELECT * FROM s ORDER BY m
+== UPDATE with an aggregate beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: UPDATE t SET note = t.note || '+' || j.m || '+' || t.amount FROM (SELECT k, sum(m) m FROM s GROUP BY k) j WHERE j.k = t.k RETURNING t.*, j.*
+s1: COMMIT
+F: SELECT * FROM s ORDER BY m
+== UPDATE by a hashjoin beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: SET enable_mergejoin = off; SET enable_nestloop = off; UPDATE t SET note = t.note || '+' || j.m FROM s j WHERE j.k = t.k AND j.x = 1 RETURNING t.*, j.m
+s1: COMMIT
+== UPDATE by a mergejoin beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: SET enable_hashjoin = off; SET enable_nestloop = off; UPDATE t SET note = t.note || '+' || j.m FROM s j WHERE j.k = t.k AND j.x = 1 RETURNING t.*, j.m
+s1: COMMIT
+== UPDATE by a nestloop beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: SET enable_hashjoin = off; SET enable_mergejoin = off; UPDATE t SET note = t.note || '+' || j.m FROM s j WHERE j.k = t.k AND j.x = 1 RETURNING t.*, j.m
+s1: COMMIT
+== UPDATE, partitioned, beside the join, away
+s0: CREATE TABLE t(id int, k int, amount int, note text) PARTITION BY RANGE (id); CREATE TABLE t1 PARTITION OF t FOR VALUES FROM (0) TO (2); CREATE TABLE t2 PARTITION OF t FOR VALUES FROM (2) TO (100); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: UPDATE t SET note = t.note || '+' || j.m FROM s j WHERE j.k = t.k AND j.x = 1 RETURNING t.*, j.m
+s1: COMMIT
+== DELETE, partitioned, beside another column
+s0: CREATE TABLE t(id int, k int, amount int, note text) PARTITION BY RANGE (id); CREATE TABLE t1 PARTITION OF t FOR VALUES FROM (0) TO (2); CREATE TABLE t2 PARTITION OF t FOR VALUES FROM (2) TO (100); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: DELETE FROM t USING s j WHERE j.k = t.k AND j.x = 1 RETURNING t.id, j.m
+s1: COMMIT
+== UPDATE, inherited, beside the join, away
+s0: CREATE TABLE t(id int, k int, amount int, note text); CREATE TABLE tc(extra text DEFAULT 'x') INHERITS (t); INSERT INTO tc VALUES (1,1,10,'was'),(2,1,20,'was'); INSERT INTO t VALUES (3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: UPDATE t SET note = t.note || '+' || j.m FROM s j WHERE j.k = t.k AND j.x = 1 RETURNING t.*, j.m
+s1: COMMIT
+== DELETE, inherited, beside another column
+s0: CREATE TABLE t(id int, k int, amount int, note text); CREATE TABLE tc(extra text DEFAULT 'x') INHERITS (t); INSERT INTO tc VALUES (1,1,10,'was'),(2,1,20,'was'); INSERT INTO t VALUES (3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: DELETE FROM t USING s j WHERE j.k = t.k AND j.x = 1 RETURNING t.id, j.m
+s1: COMMIT
+== a generic plan beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s2: SET plan_cache_mode = force_generic_plan; PREPARE u(int) AS UPDATE t SET note = t.note || '+' || j.m FROM s j WHERE j.k = t.k AND j.x = $1 RETURNING t.*, j.m; EXECUTE u(77)
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: EXECUTE u(1)
+s1: COMMIT
+== a generic plan beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s2: SET plan_cache_mode = force_generic_plan; PREPARE u(int) AS UPDATE t SET note = t.note || '+' || j.m FROM s j WHERE j.k = t.k AND j.x = $1 RETURNING t.*, j.m; EXECUTE u(77)
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: EXECUTE u(1)
+s1: COMMIT
+== a row waited for twice
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET note = 'one' WHERE id = 1
+s2: UPDATE t SET note = t.note || '+' || j.m FROM s j WHERE j.k = t.k AND j.x = 1 RETURNING t.*, j.m
+s3: UPDATE t SET k = 2 WHERE id = 1
+s1: COMMIT
+== a volatile condition
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN true; END'
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: UPDATE t SET note = t.note || j.m FROM s j WHERE j.k = t.k AND j.x = 1 AND v(amount) RETURNING t.*
+s1: COMMIT
+F: SELECT count(*) > 3 FROM log
+== UPDATE by xmin
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s0: CREATE TABLE mark AS SELECT xmin::text::bigint x FROM t WHERE id = 1
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: UPDATE t SET note = note || '+' WHERE id = 1 AND xmin = (SELECT xmin FROM t WHERE id = 1) RETURNING id, note
+s1: COMMIT
+== DELETE by xmin
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s0: CREATE TABLE mark AS SELECT xmin::text::bigint x FROM t WHERE id = 1
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: DELETE FROM t WHERE id = 1 AND xmin = (SELECT xmin FROM t WHERE id = 1) RETURNING id, note
+s1: COMMIT
+== FOR UPDATE by xmin
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s0: CREATE TABLE mark AS SELECT xmin::text::bigint x FROM t WHERE id = 1
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: SELECT id, note FROM t WHERE id = 1 AND xmin = (SELECT xmin FROM t WHERE id = 1) FOR UPDATE
+s1: COMMIT
+== UPDATE by ctid
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s0: CREATE TABLE mark AS SELECT xmin::text::bigint x FROM t WHERE id = 1
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: UPDATE t SET note = note || '+' WHERE id = 1 AND ctid = (SELECT ctid FROM t WHERE id = 1) RETURNING id, note
+s1: COMMIT
+== DELETE by ctid
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s0: CREATE TABLE mark AS SELECT xmin::text::bigint x FROM t WHERE id = 1
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: DELETE FROM t WHERE id = 1 AND ctid = (SELECT ctid FROM t WHERE id = 1) RETURNING id, note
+s1: COMMIT
+== FOR UPDATE by ctid
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s0: CREATE TABLE mark AS SELECT xmin::text::bigint x FROM t WHERE id = 1
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: SELECT id, note FROM t WHERE id = 1 AND ctid = (SELECT ctid FROM t WHERE id = 1) FOR UPDATE
+s1: COMMIT
+== UPDATE by a constant ctid
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s0: CREATE TABLE mark AS SELECT xmin::text::bigint x FROM t WHERE id = 1
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: UPDATE t SET note = note || '+' WHERE id = 1 AND ctid = '(0,1)' AND id = 1 RETURNING id, note
+s1: COMMIT
+== DELETE by a constant ctid
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s0: CREATE TABLE mark AS SELECT xmin::text::bigint x FROM t WHERE id = 1
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: DELETE FROM t WHERE id = 1 AND ctid = '(0,1)' AND id = 1 RETURNING id, note
+s1: COMMIT
+== FOR UPDATE by a constant ctid
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s0: CREATE TABLE mark AS SELECT xmin::text::bigint x FROM t WHERE id = 1
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: SELECT id, note FROM t WHERE id = 1 AND ctid = '(0,1)' AND id = 1 FOR UPDATE
+s1: COMMIT
+== UPDATE by xmin kept from before
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s0: CREATE TABLE mark AS SELECT xmin::text::bigint x FROM t WHERE id = 1
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: UPDATE t SET note = note || '+' WHERE id = 1 AND xmin::text::bigint = (SELECT x FROM mark) RETURNING id, note
+s1: COMMIT
+== DELETE by xmin kept from before
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s0: CREATE TABLE mark AS SELECT xmin::text::bigint x FROM t WHERE id = 1
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: DELETE FROM t WHERE id = 1 AND xmin::text::bigint = (SELECT x FROM mark) RETURNING id, note
+s1: COMMIT
+== FOR UPDATE by xmin kept from before
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s0: CREATE TABLE mark AS SELECT xmin::text::bigint x FROM t WHERE id = 1
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: SELECT id, note FROM t WHERE id = 1 AND xmin::text::bigint = (SELECT x FROM mark) FOR UPDATE
+s1: COMMIT
+== FOR UPDATE with VALUES beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: SELECT t.*, j.* FROM t, (VALUES (1,100),(2,200)) j(k,m) WHERE j.k = t.k ORDER BY t.id FOR UPDATE OF t
+s1: COMMIT
+== FOR UPDATE with VALUES beside both sides move alike
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 7 WHERE id = 1; UPDATE s SET k = 7 WHERE k = 1
+s2: SELECT t.*, j.* FROM t, (VALUES (1,100),(2,200)) j(k,m) WHERE j.k = t.k ORDER BY t.id FOR UPDATE OF t
+s1: COMMIT
+== FOR UPDATE with unnest beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: SELECT t.*, j.* FROM t, unnest(ARRAY[1,2], ARRAY[100,200]) j(k,m) WHERE j.k = t.k ORDER BY t.id FOR UPDATE OF t
+s1: COMMIT
+== FOR UPDATE with unnest beside both sides move alike
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 7 WHERE id = 1; UPDATE s SET k = 7 WHERE k = 1
+s2: SELECT t.*, j.* FROM t, unnest(ARRAY[1,2], ARRAY[100,200]) j(k,m) WHERE j.k = t.k ORDER BY t.id FOR UPDATE OF t
+s1: COMMIT
+== FOR UPDATE with a CTE beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: WITH j AS MATERIALIZED (SELECT k, m FROM s WHERE x = 1) SELECT t.*, j.* FROM t, j WHERE j.k = t.k ORDER BY t.id FOR UPDATE OF t
+s1: COMMIT
+== FOR UPDATE with a CTE beside both sides move alike
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 7 WHERE id = 1; UPDATE s SET k = 7 WHERE k = 1
+s2: WITH j AS MATERIALIZED (SELECT k, m FROM s WHERE x = 1) SELECT t.*, j.* FROM t, j WHERE j.k = t.k ORDER BY t.id FOR UPDATE OF t
+s1: COMMIT
+== FOR UPDATE with a table beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: SELECT t.*, j.* FROM t, (SELECT * FROM s OFFSET 0) j WHERE j.k = t.k AND j.x = 1 ORDER BY t.id FOR UPDATE OF t
+s1: COMMIT
+== FOR UPDATE with a table beside both sides move alike
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 7 WHERE id = 1; UPDATE s SET k = 7 WHERE k = 1
+s2: SELECT t.*, j.* FROM t, (SELECT * FROM s OFFSET 0) j WHERE j.k = t.k AND j.x = 1 ORDER BY t.id FOR UPDATE OF t
+s1: COMMIT
+== FOR UPDATE with an aggregate beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: SELECT t.*, j.* FROM t, (SELECT k, sum(m) m FROM s GROUP BY k) j WHERE j.k = t.k ORDER BY t.id FOR UPDATE OF t
+s1: COMMIT
+== FOR UPDATE with an aggregate beside both sides move alike
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 7 WHERE id = 1; UPDATE s SET k = 7 WHERE k = 1
+s2: SELECT t.*, j.* FROM t, (SELECT k, sum(m) m FROM s GROUP BY k) j WHERE j.k = t.k ORDER BY t.id FOR UPDATE OF t
+s1: COMMIT
+== FOR UPDATE with an outer join beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: SELECT t.*, j.*, s2.* FROM t, s j LEFT JOIN s2 ON s2.m = j.m WHERE j.k = t.k AND j.x = 1 ORDER BY t.id FOR UPDATE OF t
+s1: COMMIT
+== FOR UPDATE with an outer join beside both sides move alike
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 7 WHERE id = 1; UPDATE s SET k = 7 WHERE k = 1
+s2: SELECT t.*, j.*, s2.* FROM t, s j LEFT JOIN s2 ON s2.m = j.m WHERE j.k = t.k AND j.x = 1 ORDER BY t.id FOR UPDATE OF t
+s1: COMMIT
+== FOR UPDATE with itself beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: SELECT t.*, j.* FROM t, t j WHERE j.k = t.k AND j.id <> t.id ORDER BY t.id FOR UPDATE OF t
+s1: COMMIT
+== FOR UPDATE with itself beside both sides move alike
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 7 WHERE id = 1; UPDATE s SET k = 7 WHERE k = 1
+s2: SELECT t.*, j.* FROM t, t j WHERE j.k = t.k AND j.id <> t.id ORDER BY t.id FOR UPDATE OF t
+s1: COMMIT
+== UPDATE of a view with a table beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE VIEW v AS SELECT id, k, amount, note FROM t WHERE amount < 100
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: UPDATE v SET note = v.note || '+' || j.m FROM s j WHERE j.k = v.k AND j.x = 1 RETURNING v.*, j.m
+s1: COMMIT
+== UPDATE of a view with a table beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE VIEW v AS SELECT id, k, amount, note FROM t WHERE amount < 100
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: UPDATE v SET note = v.note || '+' || j.m FROM s j WHERE j.k = v.k AND j.x = 1 RETURNING v.*, j.m
+s1: COMMIT
+== row security: UPDATE beside a row that leaves its policy
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); GRANT ALL ON t, s TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (amount < 100) WITH CHECK (true)
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: SET ROLE rvo
+s2: UPDATE t SET note = note || '+' WHERE k = 1 RETURNING id
+s1: COMMIT
+== row security: DELETE beside a row that leaves its policy
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); GRANT ALL ON t, s TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (amount < 100) WITH CHECK (true)
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: SET ROLE rvo
+s2: DELETE FROM t WHERE k = 1 RETURNING id
+s1: COMMIT
+== row security: UPDATE with a table beside a row that leaves its policy
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); GRANT ALL ON t, s TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (amount < 100) WITH CHECK (true)
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: SET ROLE rvo
+s2: UPDATE t SET note = t.note || '+' || j.m FROM s j WHERE j.k = t.k AND j.x = 1 RETURNING t.*, j.m
+s1: COMMIT
+== row security: FOR UPDATE beside a row that leaves its policy
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); GRANT ALL ON t, s TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (amount < 100) WITH CHECK (true)
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: SET ROLE rvo
+s2: SELECT id FROM t WHERE k = 1 ORDER BY id FOR UPDATE
+s1: COMMIT
+== MERGE with VALUES beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: MERGE INTO t USING (VALUES (1,100),(2,200)) j(k,m) ON j.k = t.k WHEN MATCHED AND amount > 700 THEN UPDATE SET note = 'big ' || j.m WHEN MATCHED THEN UPDATE SET note = t.note || '+' || j.m WHEN NOT MATCHED THEN INSERT VALUES (j.k + 50, j.k, j.m, 'new') RETURNING merge_action(), t.*
+s1: COMMIT
+== MERGE with VALUES beside the join, to nothing
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 9 WHERE id = 1
+s2: MERGE INTO t USING (VALUES (1,100),(2,200)) j(k,m) ON j.k = t.k WHEN MATCHED AND amount > 700 THEN UPDATE SET note = 'big ' || j.m WHEN MATCHED THEN UPDATE SET note = t.note || '+' || j.m WHEN NOT MATCHED THEN INSERT VALUES (j.k + 50, j.k, j.m, 'new') RETURNING merge_action(), t.*
+s1: COMMIT
+== MERGE with a table beside the join, to nothing
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 9 WHERE id = 1
+s2: MERGE INTO t USING (SELECT * FROM s OFFSET 0) j ON j.k = t.k AND j.x = 1 WHEN MATCHED AND amount > 700 THEN UPDATE SET note = 'big ' || j.m WHEN MATCHED THEN UPDATE SET note = t.note || '+' || j.m WHEN NOT MATCHED THEN INSERT VALUES (j.k + 50, j.k, j.m, 'new') RETURNING merge_action(), t.*
+s1: COMMIT
+== MERGE with an outer join beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: MERGE INTO t USING (SELECT j.k, j.m, j.x, y FROM s j LEFT JOIN s2 ON s2.m = j.m) j ON j.k = t.k AND j.x = 1 WHEN MATCHED AND amount > 700 THEN UPDATE SET note = 'big ' || j.m WHEN MATCHED THEN UPDATE SET note = t.note || '+' || j.m WHEN NOT MATCHED THEN INSERT VALUES (j.k + 50, j.k, j.m, 'new') RETURNING merge_action(), t.*
+s1: COMMIT
+== MERGE with an aggregate beside the join, to nothing
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 9 WHERE id = 1
+s2: MERGE INTO t USING (SELECT k, sum(m) m FROM s GROUP BY k) j ON j.k = t.k WHEN MATCHED AND amount > 700 THEN UPDATE SET note = 'big ' || j.m WHEN MATCHED THEN UPDATE SET note = t.note || '+' || j.m WHEN NOT MATCHED THEN INSERT VALUES (j.k + 50, j.k, j.m, 'new') RETURNING merge_action(), t.*
+s1: COMMIT
+== UPDATE WHERE a sub-select of itself beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: UPDATE t SET note = note || '+' WHERE amount = (SELECT amount FROM t i WHERE i.id = t.id) RETURNING id, k, amount, note
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== DELETE WHERE a sub-select beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: DELETE FROM t WHERE amount < (SELECT max(x) * 20 FROM s)
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== DELETE RETURNING WHERE a sub-select beside the join and back
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1; UPDATE t SET k = 1, note = 'is' WHERE id = 1
+s2: DELETE FROM t WHERE amount < (SELECT max(x) * 20 FROM s) RETURNING id, k, amount, note
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== DELETE WHERE EXISTS beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: DELETE FROM t WHERE EXISTS (SELECT FROM s WHERE s.k = t.k AND s.m > t.amount + 80)
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== UPDATE WHERE IN beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: UPDATE t SET note = note || '+' WHERE k IN (SELECT k FROM s WHERE x = 1) RETURNING id, k, amount, note
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== UPDATE WHERE NOT IN beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: UPDATE t SET note = note || '+' WHERE amount NOT IN (SELECT x + 776 FROM s) RETURNING id, k, amount, note
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== DELETE WHERE IN of a row beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: DELETE FROM t WHERE (k, amount) IN (SELECT k, m - 90 FROM s)
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== UPDATE WHERE a volatile function beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: UPDATE t SET note = note || '+' WHERE v(amount) RETURNING id, k, amount, note
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== UPDATE WHERE OR with EXISTS beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: UPDATE t SET note = note || '+' WHERE (id = 2 OR EXISTS (SELECT FROM s WHERE s.k = t.k AND x = 1)) RETURNING id, k, amount, note
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== UPDATE WHERE xmin and a sub-select beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: UPDATE t SET note = note || '+' WHERE xmin = (SELECT i.xmin FROM t i WHERE i.id = t.id) AND id = 1 RETURNING id, k, amount, note
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== DELETE WHERE xmin and a sub-select beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: DELETE FROM t WHERE xmin = (SELECT i.xmin FROM t i WHERE i.id = t.id) AND id = 1
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== DELETE RETURNING WHERE xmin and a sub-select beside the join and back
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1; UPDATE t SET k = 1, note = 'is' WHERE id = 1
+s2: DELETE FROM t WHERE xmin = (SELECT i.xmin FROM t i WHERE i.id = t.id) AND id = 1 RETURNING id, k, amount, note
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== DELETE WHERE a ctid range beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: DELETE FROM t WHERE ctid < '(0,3)'
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== UPDATE WHERE ctids beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: UPDATE t SET note = note || '+' WHERE ctid = ANY (ARRAY['(0,1)','(0,2)']::tid[]) RETURNING id, k, amount, note
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== DELETE WHERE ctids beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: DELETE FROM t WHERE ctid = ANY (ARRAY['(0,1)','(0,2)']::tid[])
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== DELETE RETURNING WHERE ctids beside the join and back
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1; UPDATE t SET k = 1, note = 'is' WHERE id = 1
+s2: DELETE FROM t WHERE ctid = ANY (ARRAY['(0,1)','(0,2)']::tid[]) RETURNING id, k, amount, note
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== DELETE WHERE tableoid beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: DELETE FROM t WHERE tableoid = 't'::regclass AND amount < 100
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== DELETE WHERE the whole row beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: DELETE FROM t WHERE t::text LIKE '%was%' AND (t.*) IS NOT NULL
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== DELETE WHERE nothing beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: DELETE FROM t WHERE true
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== UPDATE WHERE a CASE beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: UPDATE t SET note = note || '+' WHERE CASE WHEN amount > 100 THEN false ELSE id < 9 END RETURNING id, k, amount, note
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== a permissive and a restrictive policy: UPDATE beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (amount < 1000); CREATE POLICY b ON t AS RESTRICTIVE USING (k < 5 AND amount <> 777)
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: SET ROLE rvo
+s2: UPDATE t SET note = note || '+' WHERE id < 3 RETURNING id, amount
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== a permissive and a restrictive policy: UPDATE unread beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (amount < 1000); CREATE POLICY b ON t AS RESTRICTIVE USING (k < 5 AND amount <> 777)
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: SET ROLE rvo
+s2: UPDATE t SET note = '+'
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== a permissive and a restrictive policy: DELETE beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (amount < 1000); CREATE POLICY b ON t AS RESTRICTIVE USING (k < 5 AND amount <> 777)
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: SET ROLE rvo
+s2: DELETE FROM t
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== a permissive and a restrictive policy: DELETE WHERE beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (amount < 1000); CREATE POLICY b ON t AS RESTRICTIVE USING (k < 5 AND amount <> 777)
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: SET ROLE rvo
+s2: DELETE FROM t WHERE id < 3 RETURNING id, amount
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== a permissive and a restrictive policy: UPDATE FROM beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (amount < 1000); CREATE POLICY b ON t AS RESTRICTIVE USING (k < 5 AND amount <> 777)
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: SET ROLE rvo
+s2: UPDATE t SET note = t.note || '+' || j.m FROM s j WHERE j.k = t.k AND j.x = 1 RETURNING t.id, j.m
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== a permissive and a restrictive policy: FOR UPDATE beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (amount < 1000); CREATE POLICY b ON t AS RESTRICTIVE USING (k < 5 AND amount <> 777)
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: SET ROLE rvo
+s2: SELECT id, amount FROM t ORDER BY id FOR UPDATE
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== a permissive and a restrictive policy: MERGE beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (amount < 1000); CREATE POLICY b ON t AS RESTRICTIVE USING (k < 5 AND amount <> 777)
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: SET ROLE rvo
+s2: MERGE INTO t USING (VALUES (1),(2)) j(i) ON i = id WHEN MATCHED THEN UPDATE SET note = note || '+' WHEN NOT MATCHED THEN DO NOTHING
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== a permissive and a restrictive policy: UPDATE beside the join, to nothing
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (amount < 1000); CREATE POLICY b ON t AS RESTRICTIVE USING (k < 5 AND amount <> 777)
+s1: BEGIN
+s1: UPDATE t SET k = 9 WHERE id = 1
+s2: SET ROLE rvo
+s2: UPDATE t SET note = note || '+' WHERE id < 3 RETURNING id, amount
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== a permissive and a restrictive policy: UPDATE unread beside the join, to nothing
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (amount < 1000); CREATE POLICY b ON t AS RESTRICTIVE USING (k < 5 AND amount <> 777)
+s1: BEGIN
+s1: UPDATE t SET k = 9 WHERE id = 1
+s2: SET ROLE rvo
+s2: UPDATE t SET note = '+'
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== a permissive and a restrictive policy: DELETE beside the join, to nothing
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (amount < 1000); CREATE POLICY b ON t AS RESTRICTIVE USING (k < 5 AND amount <> 777)
+s1: BEGIN
+s1: UPDATE t SET k = 9 WHERE id = 1
+s2: SET ROLE rvo
+s2: DELETE FROM t
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== a permissive and a restrictive policy: DELETE WHERE beside the join, to nothing
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (amount < 1000); CREATE POLICY b ON t AS RESTRICTIVE USING (k < 5 AND amount <> 777)
+s1: BEGIN
+s1: UPDATE t SET k = 9 WHERE id = 1
+s2: SET ROLE rvo
+s2: DELETE FROM t WHERE id < 3 RETURNING id, amount
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== a permissive and a restrictive policy: UPDATE FROM beside the join, to nothing
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (amount < 1000); CREATE POLICY b ON t AS RESTRICTIVE USING (k < 5 AND amount <> 777)
+s1: BEGIN
+s1: UPDATE t SET k = 9 WHERE id = 1
+s2: SET ROLE rvo
+s2: UPDATE t SET note = t.note || '+' || j.m FROM s j WHERE j.k = t.k AND j.x = 1 RETURNING t.id, j.m
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== a permissive and a restrictive policy: FOR UPDATE beside the join, to nothing
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (amount < 1000); CREATE POLICY b ON t AS RESTRICTIVE USING (k < 5 AND amount <> 777)
+s1: BEGIN
+s1: UPDATE t SET k = 9 WHERE id = 1
+s2: SET ROLE rvo
+s2: SELECT id, amount FROM t ORDER BY id FOR UPDATE
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== a permissive and a restrictive policy: MERGE beside the join, to nothing
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (amount < 1000); CREATE POLICY b ON t AS RESTRICTIVE USING (k < 5 AND amount <> 777)
+s1: BEGIN
+s1: UPDATE t SET k = 9 WHERE id = 1
+s2: SET ROLE rvo
+s2: MERGE INTO t USING (VALUES (1),(2)) j(i) ON i = id WHEN MATCHED THEN UPDATE SET note = note || '+' WHEN NOT MATCHED THEN DO NOTHING
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== another for SELECT: UPDATE beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t FOR SELECT USING (amount < 100); CREATE POLICY b ON t FOR UPDATE USING (true); CREATE POLICY c ON t FOR DELETE USING (true)
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: SET ROLE rvo
+s2: UPDATE t SET note = note || '+' WHERE id < 3 RETURNING id, amount
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== another for SELECT: UPDATE unread beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t FOR SELECT USING (amount < 100); CREATE POLICY b ON t FOR UPDATE USING (true); CREATE POLICY c ON t FOR DELETE USING (true)
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: SET ROLE rvo
+s2: UPDATE t SET note = '+'
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== another for SELECT: DELETE beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t FOR SELECT USING (amount < 100); CREATE POLICY b ON t FOR UPDATE USING (true); CREATE POLICY c ON t FOR DELETE USING (true)
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: SET ROLE rvo
+s2: DELETE FROM t
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== another for SELECT: DELETE WHERE beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t FOR SELECT USING (amount < 100); CREATE POLICY b ON t FOR UPDATE USING (true); CREATE POLICY c ON t FOR DELETE USING (true)
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: SET ROLE rvo
+s2: DELETE FROM t WHERE id < 3 RETURNING id, amount
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== another for SELECT: UPDATE beside the join, to nothing
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t FOR SELECT USING (amount < 100); CREATE POLICY b ON t FOR UPDATE USING (true); CREATE POLICY c ON t FOR DELETE USING (true)
+s1: BEGIN
+s1: UPDATE t SET k = 9 WHERE id = 1
+s2: SET ROLE rvo
+s2: UPDATE t SET note = note || '+' WHERE id < 3 RETURNING id, amount
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== another for SELECT: UPDATE unread beside the join, to nothing
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t FOR SELECT USING (amount < 100); CREATE POLICY b ON t FOR UPDATE USING (true); CREATE POLICY c ON t FOR DELETE USING (true)
+s1: BEGIN
+s1: UPDATE t SET k = 9 WHERE id = 1
+s2: SET ROLE rvo
+s2: UPDATE t SET note = '+'
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== another for SELECT: DELETE beside the join, to nothing
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t FOR SELECT USING (amount < 100); CREATE POLICY b ON t FOR UPDATE USING (true); CREATE POLICY c ON t FOR DELETE USING (true)
+s1: BEGIN
+s1: UPDATE t SET k = 9 WHERE id = 1
+s2: SET ROLE rvo
+s2: DELETE FROM t
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== another for SELECT: DELETE WHERE beside the join, to nothing
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t FOR SELECT USING (amount < 100); CREATE POLICY b ON t FOR UPDATE USING (true); CREATE POLICY c ON t FOR DELETE USING (true)
+s1: BEGIN
+s1: UPDATE t SET k = 9 WHERE id = 1
+s2: SET ROLE rvo
+s2: DELETE FROM t WHERE id < 3 RETURNING id, amount
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== another for SELECT: UPDATE FROM beside the join, to nothing
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t FOR SELECT USING (amount < 100); CREATE POLICY b ON t FOR UPDATE USING (true); CREATE POLICY c ON t FOR DELETE USING (true)
+s1: BEGIN
+s1: UPDATE t SET k = 9 WHERE id = 1
+s2: SET ROLE rvo
+s2: UPDATE t SET note = t.note || '+' || j.m FROM s j WHERE j.k = t.k AND j.x = 1 RETURNING t.id, j.m
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== another for SELECT: FOR UPDATE beside the join, to nothing
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t FOR SELECT USING (amount < 100); CREATE POLICY b ON t FOR UPDATE USING (true); CREATE POLICY c ON t FOR DELETE USING (true)
+s1: BEGIN
+s1: UPDATE t SET k = 9 WHERE id = 1
+s2: SET ROLE rvo
+s2: SELECT id, amount FROM t ORDER BY id FOR UPDATE
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== another for SELECT: MERGE beside the join, to nothing
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t FOR SELECT USING (amount < 100); CREATE POLICY b ON t FOR UPDATE USING (true); CREATE POLICY c ON t FOR DELETE USING (true)
+s1: BEGIN
+s1: UPDATE t SET k = 9 WHERE id = 1
+s2: SET ROLE rvo
+s2: MERGE INTO t USING (VALUES (1),(2)) j(i) ON i = id WHEN MATCHED THEN UPDATE SET note = note || '+' WHEN NOT MATCHED THEN DO NOTHING
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== a policy with a sub-select: UPDATE beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (k IN (SELECT k FROM s WHERE x = 1) AND amount < 700)
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: SET ROLE rvo
+s2: UPDATE t SET note = note || '+' WHERE id < 3 RETURNING id, amount
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== a policy with a sub-select: UPDATE unread beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (k IN (SELECT k FROM s WHERE x = 1) AND amount < 700)
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: SET ROLE rvo
+s2: UPDATE t SET note = '+'
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== a policy with a sub-select: DELETE beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (k IN (SELECT k FROM s WHERE x = 1) AND amount < 700)
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: SET ROLE rvo
+s2: DELETE FROM t
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== a policy with a sub-select: UPDATE FROM beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (k IN (SELECT k FROM s WHERE x = 1) AND amount < 700)
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: SET ROLE rvo
+s2: UPDATE t SET note = t.note || '+' || j.m FROM s j WHERE j.k = t.k AND j.x = 1 RETURNING t.id, j.m
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== a policy with a sub-select: FOR UPDATE beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (k IN (SELECT k FROM s WHERE x = 1) AND amount < 700)
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: SET ROLE rvo
+s2: SELECT id, amount FROM t ORDER BY id FOR UPDATE
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== a policy with a sub-select: MERGE beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (k IN (SELECT k FROM s WHERE x = 1) AND amount < 700)
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: SET ROLE rvo
+s2: MERGE INTO t USING (VALUES (1),(2)) j(i) ON i = id WHEN MATCHED THEN UPDATE SET note = note || '+' WHEN NOT MATCHED THEN DO NOTHING
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== a policy with a sub-select: UPDATE beside the join, to nothing
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (k IN (SELECT k FROM s WHERE x = 1) AND amount < 700)
+s1: BEGIN
+s1: UPDATE t SET k = 9 WHERE id = 1
+s2: SET ROLE rvo
+s2: UPDATE t SET note = note || '+' WHERE id < 3 RETURNING id, amount
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== a policy with a sub-select: UPDATE unread beside the join, to nothing
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (k IN (SELECT k FROM s WHERE x = 1) AND amount < 700)
+s1: BEGIN
+s1: UPDATE t SET k = 9 WHERE id = 1
+s2: SET ROLE rvo
+s2: UPDATE t SET note = '+'
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== a policy with a sub-select: DELETE beside the join, to nothing
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (k IN (SELECT k FROM s WHERE x = 1) AND amount < 700)
+s1: BEGIN
+s1: UPDATE t SET k = 9 WHERE id = 1
+s2: SET ROLE rvo
+s2: DELETE FROM t
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== a policy with a sub-select: DELETE WHERE beside the join, to nothing
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (k IN (SELECT k FROM s WHERE x = 1) AND amount < 700)
+s1: BEGIN
+s1: UPDATE t SET k = 9 WHERE id = 1
+s2: SET ROLE rvo
+s2: DELETE FROM t WHERE id < 3 RETURNING id, amount
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== a policy with a sub-select: UPDATE FROM beside the join, to nothing
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (k IN (SELECT k FROM s WHERE x = 1) AND amount < 700)
+s1: BEGIN
+s1: UPDATE t SET k = 9 WHERE id = 1
+s2: SET ROLE rvo
+s2: UPDATE t SET note = t.note || '+' || j.m FROM s j WHERE j.k = t.k AND j.x = 1 RETURNING t.id, j.m
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== a policy with a sub-select: FOR UPDATE beside the join, to nothing
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (k IN (SELECT k FROM s WHERE x = 1) AND amount < 700)
+s1: BEGIN
+s1: UPDATE t SET k = 9 WHERE id = 1
+s2: SET ROLE rvo
+s2: SELECT id, amount FROM t ORDER BY id FOR UPDATE
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== a policy with a sub-select: MERGE beside the join, to nothing
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (k IN (SELECT k FROM s WHERE x = 1) AND amount < 700)
+s1: BEGIN
+s1: UPDATE t SET k = 9 WHERE id = 1
+s2: SET ROLE rvo
+s2: MERGE INTO t USING (VALUES (1),(2)) j(i) ON i = id WHEN MATCHED THEN UPDATE SET note = note || '+' WHEN NOT MATCHED THEN DO NOTHING
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== a policy with a function: DELETE beside the join, to nothing
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (v(amount))
+s1: BEGIN
+s1: UPDATE t SET k = 9 WHERE id = 1
+s2: SET ROLE rvo
+s2: DELETE FROM t
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== a policy with a function: DELETE WHERE beside the join, to nothing
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (v(amount))
+s1: BEGIN
+s1: UPDATE t SET k = 9 WHERE id = 1
+s2: SET ROLE rvo
+s2: DELETE FROM t WHERE id < 3 RETURNING id, amount
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== a policy with a function: FOR UPDATE beside the join, to nothing
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (v(amount))
+s1: BEGIN
+s1: UPDATE t SET k = 9 WHERE id = 1
+s2: SET ROLE rvo
+s2: SELECT id, amount FROM t ORDER BY id FOR UPDATE
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== a policy that lets it be: UPDATE beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (id < 9)
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: SET ROLE rvo
+s2: UPDATE t SET note = note || '+' WHERE id < 3 RETURNING id, amount
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== a policy that lets it be: DELETE beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (id < 9)
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: SET ROLE rvo
+s2: DELETE FROM t
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== a policy that lets it be: UPDATE FROM beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (id < 9)
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: SET ROLE rvo
+s2: UPDATE t SET note = t.note || '+' || j.m FROM s j WHERE j.k = t.k AND j.x = 1 RETURNING t.id, j.m
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== a policy that lets it be: UPDATE beside the join, to nothing
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (id < 9)
+s1: BEGIN
+s1: UPDATE t SET k = 9 WHERE id = 1
+s2: SET ROLE rvo
+s2: UPDATE t SET note = note || '+' WHERE id < 3 RETURNING id, amount
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== a policy that lets it be: UPDATE unread beside the join, to nothing
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (id < 9)
+s1: BEGIN
+s1: UPDATE t SET k = 9 WHERE id = 1
+s2: SET ROLE rvo
+s2: UPDATE t SET note = '+'
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== a policy that lets it be: DELETE beside the join, to nothing
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (id < 9)
+s1: BEGIN
+s1: UPDATE t SET k = 9 WHERE id = 1
+s2: SET ROLE rvo
+s2: DELETE FROM t
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== a policy that lets it be: DELETE WHERE beside the join, to nothing
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (id < 9)
+s1: BEGIN
+s1: UPDATE t SET k = 9 WHERE id = 1
+s2: SET ROLE rvo
+s2: DELETE FROM t WHERE id < 3 RETURNING id, amount
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== a policy that lets it be: UPDATE FROM beside the join, to nothing
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (id < 9)
+s1: BEGIN
+s1: UPDATE t SET k = 9 WHERE id = 1
+s2: SET ROLE rvo
+s2: UPDATE t SET note = t.note || '+' || j.m FROM s j WHERE j.k = t.k AND j.x = 1 RETURNING t.id, j.m
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== a policy that lets it be: FOR UPDATE beside the join, to nothing
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (id < 9)
+s1: BEGIN
+s1: UPDATE t SET k = 9 WHERE id = 1
+s2: SET ROLE rvo
+s2: SELECT id, amount FROM t ORDER BY id FOR UPDATE
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== a policy that lets it be: MERGE beside the join, to nothing
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (id < 9)
+s1: BEGIN
+s1: UPDATE t SET k = 9 WHERE id = 1
+s2: SET ROLE rvo
+s2: MERGE INTO t USING (VALUES (1),(2)) j(i) ON i = id WHEN MATCHED THEN UPDATE SET note = note || '+' WHEN NOT MATCHED THEN DO NOTHING
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== a policy by xmin: UPDATE beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (xmin IS NOT NULL AND amount < 100)
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: SET ROLE rvo
+s2: UPDATE t SET note = note || '+' WHERE id < 3 RETURNING id, amount
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== a policy by xmin: UPDATE unread beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (xmin IS NOT NULL AND amount < 100)
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: SET ROLE rvo
+s2: UPDATE t SET note = '+'
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== a policy by xmin: DELETE beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (xmin IS NOT NULL AND amount < 100)
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: SET ROLE rvo
+s2: DELETE FROM t
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== a policy by xmin: UPDATE FROM beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (xmin IS NOT NULL AND amount < 100)
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: SET ROLE rvo
+s2: UPDATE t SET note = t.note || '+' || j.m FROM s j WHERE j.k = t.k AND j.x = 1 RETURNING t.id, j.m
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== a policy by xmin: MERGE beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (xmin IS NOT NULL AND amount < 100)
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: SET ROLE rvo
+s2: MERGE INTO t USING (VALUES (1),(2)) j(i) ON i = id WHEN MATCHED THEN UPDATE SET note = note || '+' WHEN NOT MATCHED THEN DO NOTHING
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== a policy by xmin: UPDATE beside the join, to nothing
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (xmin IS NOT NULL AND amount < 100)
+s1: BEGIN
+s1: UPDATE t SET k = 9 WHERE id = 1
+s2: SET ROLE rvo
+s2: UPDATE t SET note = note || '+' WHERE id < 3 RETURNING id, amount
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== a policy by xmin: UPDATE unread beside the join, to nothing
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (xmin IS NOT NULL AND amount < 100)
+s1: BEGIN
+s1: UPDATE t SET k = 9 WHERE id = 1
+s2: SET ROLE rvo
+s2: UPDATE t SET note = '+'
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== a policy by xmin: DELETE beside the join, to nothing
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (xmin IS NOT NULL AND amount < 100)
+s1: BEGIN
+s1: UPDATE t SET k = 9 WHERE id = 1
+s2: SET ROLE rvo
+s2: DELETE FROM t
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== a policy by xmin: DELETE WHERE beside the join, to nothing
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (xmin IS NOT NULL AND amount < 100)
+s1: BEGIN
+s1: UPDATE t SET k = 9 WHERE id = 1
+s2: SET ROLE rvo
+s2: DELETE FROM t WHERE id < 3 RETURNING id, amount
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== a policy by xmin: UPDATE FROM beside the join, to nothing
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (xmin IS NOT NULL AND amount < 100)
+s1: BEGIN
+s1: UPDATE t SET k = 9 WHERE id = 1
+s2: SET ROLE rvo
+s2: UPDATE t SET note = t.note || '+' || j.m FROM s j WHERE j.k = t.k AND j.x = 1 RETURNING t.id, j.m
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== a policy by xmin: FOR UPDATE beside the join, to nothing
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (xmin IS NOT NULL AND amount < 100)
+s1: BEGIN
+s1: UPDATE t SET k = 9 WHERE id = 1
+s2: SET ROLE rvo
+s2: SELECT id, amount FROM t ORDER BY id FOR UPDATE
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== a policy by xmin: MERGE beside the join, to nothing
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE FUNCTION v(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO log(l) VALUES (i::text); RETURN i < 100; END'; GRANT EXECUTE ON FUNCTION v TO public; GRANT ALL ON t, s, log TO rvo; GRANT ALL ON SEQUENCE log_n_seq TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (xmin IS NOT NULL AND amount < 100)
+s1: BEGIN
+s1: UPDATE t SET k = 9 WHERE id = 1
+s2: SET ROLE rvo
+s2: MERGE INTO t USING (VALUES (1),(2)) j(i) ON i = id WHEN MATCHED THEN UPDATE SET note = note || '+' WHEN NOT MATCHED THEN DO NOTHING
+s1: COMMIT
+F: SELECT l FROM log ORDER BY n
+== UPDATE reads the system columns
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: UPDATE t SET note = (t.xmin = (SELECT xmin FROM t i WHERE i.id = t.id))::text WHERE id = 1 RETURNING note
+s1: COMMIT
+== MERGE reads the system columns
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: MERGE INTO t USING (VALUES (1)) j(i) ON i = id WHEN MATCHED AND t.xmin = (SELECT xmin FROM t i WHERE i.id = 1) THEN UPDATE SET note = 'same' WHEN MATCHED THEN UPDATE SET note = 'other' RETURNING note
+s1: COMMIT
+== MERGE by ctid reads the system columns
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: MERGE INTO t USING (VALUES (1)) j(i) ON i = id WHEN MATCHED AND t.ctid = '(0,1)' THEN UPDATE SET note = 'same' WHEN MATCHED THEN DELETE RETURNING note, merge_action()
+s1: COMMIT
+== UPDATE with LATERAL beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: UPDATE t SET note = t.note || '+' || y || '+' || t.amount FROM s j, LATERAL (SELECT y FROM s2 WHERE s2.m = j.m LIMIT 1) l WHERE j.k = t.k AND j.x = 1 RETURNING t.*, j.*, l.*
+s1: COMMIT
+== DELETE with LATERAL beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: DELETE FROM t USING s j, LATERAL (SELECT y FROM s2 WHERE s2.m = j.m LIMIT 1) l WHERE j.k = t.k AND j.x = 1 RETURNING t.*, j.*, l.*
+s1: COMMIT
+== a bulk DELETE beside another column
+s0: CREATE TABLE t(id int, k int, amount int, note text); INSERT INTO t SELECT i, i % 10, i, 'was' FROM generate_series(1, 200) i; ANALYZE t
+s1: BEGIN
+s1: UPDATE t SET amount = -amount WHERE id IN (3, 50, 200)
+s2: DELETE FROM t WHERE k = 3
+s1: COMMIT
+F: SELECT k, note, count(*), sum(amount) FROM t GROUP BY 1, 2 ORDER BY 1, 2
+== a bulk DELETE with IN beside another column
+s0: CREATE TABLE t(id int, k int, amount int, note text); INSERT INTO t SELECT i, i % 10, i, 'was' FROM generate_series(1, 200) i; ANALYZE t
+s1: BEGIN
+s1: UPDATE t SET amount = -amount WHERE id IN (3, 50, 200)
+s2: DELETE FROM t WHERE k IN (SELECT g FROM generate_series(3, 3) g)
+s1: COMMIT
+F: SELECT k, note, count(*), sum(amount) FROM t GROUP BY 1, 2 ORDER BY 1, 2
+== a bulk UPDATE beside another column
+s0: CREATE TABLE t(id int, k int, amount int, note text); INSERT INTO t SELECT i, i % 10, i, 'was' FROM generate_series(1, 200) i; ANALYZE t
+s1: BEGIN
+s1: UPDATE t SET amount = -amount WHERE id IN (3, 50, 200)
+s2: UPDATE t SET note = 'is' WHERE k = 3
+s1: COMMIT
+F: SELECT k, note, count(*), sum(amount) FROM t GROUP BY 1, 2 ORDER BY 1, 2
+== a parallel UPDATE FROM beside another column
+s0: CREATE TABLE t(id int, k int, amount int, note text); INSERT INTO t SELECT i, i % 10, i, 'was' FROM generate_series(1, 200) i; ANALYZE t
+s1: BEGIN
+s1: UPDATE t SET amount = -amount WHERE id IN (3, 50, 200)
+s2: SET parallel_setup_cost = 0; SET parallel_tuple_cost = 0; SET min_parallel_table_scan_size = 0; SET debug_parallel_query = on; UPDATE t SET note = 'is' FROM s j WHERE j.k + 2 = t.k AND j.x = 1
+s1: COMMIT
+F: SELECT k, note, count(*), sum(amount) FROM t GROUP BY 1, 2 ORDER BY 1, 2
+== a bulk DELETE beside the condition, away
+s0: CREATE TABLE t(id int, k int, amount int, note text); INSERT INTO t SELECT i, i % 10, i, 'was' FROM generate_series(1, 200) i; ANALYZE t
+s1: BEGIN
+s1: UPDATE t SET k = 1 WHERE id IN (3, 53, 193)
+s2: DELETE FROM t WHERE k = 3
+s1: COMMIT
+F: SELECT k, note, count(*), sum(amount) FROM t GROUP BY 1, 2 ORDER BY 1, 2
+== a bulk DELETE with IN beside the condition, away
+s0: CREATE TABLE t(id int, k int, amount int, note text); INSERT INTO t SELECT i, i % 10, i, 'was' FROM generate_series(1, 200) i; ANALYZE t
+s1: BEGIN
+s1: UPDATE t SET k = 1 WHERE id IN (3, 53, 193)
+s2: DELETE FROM t WHERE k IN (SELECT g FROM generate_series(3, 3) g)
+s1: COMMIT
+F: SELECT k, note, count(*), sum(amount) FROM t GROUP BY 1, 2 ORDER BY 1, 2
+== a bulk UPDATE beside the condition, away
+s0: CREATE TABLE t(id int, k int, amount int, note text); INSERT INTO t SELECT i, i % 10, i, 'was' FROM generate_series(1, 200) i; ANALYZE t
+s1: BEGIN
+s1: UPDATE t SET k = 1 WHERE id IN (3, 53, 193)
+s2: UPDATE t SET note = 'is' WHERE k = 3
+s1: COMMIT
+F: SELECT k, note, count(*), sum(amount) FROM t GROUP BY 1, 2 ORDER BY 1, 2
+== a parallel UPDATE FROM beside the condition, away
+s0: CREATE TABLE t(id int, k int, amount int, note text); INSERT INTO t SELECT i, i % 10, i, 'was' FROM generate_series(1, 200) i; ANALYZE t
+s1: BEGIN
+s1: UPDATE t SET k = 1 WHERE id IN (3, 53, 193)
+s2: SET parallel_setup_cost = 0; SET parallel_tuple_cost = 0; SET min_parallel_table_scan_size = 0; SET debug_parallel_query = on; UPDATE t SET note = 'is' FROM s j WHERE j.k + 2 = t.k AND j.x = 1
+s1: COMMIT
+F: SELECT k, note, count(*), sum(amount) FROM t GROUP BY 1, 2 ORDER BY 1, 2
+== a prepared UPDATE by the xmin read before
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s2: PREPARE u(xid) AS UPDATE t SET note = 'mine' WHERE id = 1 AND xmin = $1 RETURNING note
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: DO $$ DECLARE x xid; BEGIN SELECT xmin INTO x FROM t WHERE id = 1; UPDATE t SET note = 'mine' WHERE id = 1 AND xmin = x; IF NOT FOUND THEN RAISE 'somebody changed it'; END IF; END $$
+s1: COMMIT
+== waited for twice, the second change ends the condition
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET amount = 11 WHERE id = 1
+s2: BEGIN; UPDATE t SET note = 'two' WHERE id = 2
+s2: UPDATE t SET note = note || '+' WHERE amount < 15 RETURNING id
+s1: COMMIT
+s2: COMMIT
+== MERGE NOT MATCHED BY SOURCE beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: MERGE INTO t USING (SELECT DISTINCT k, x FROM s WHERE x = 1 AND k < 2) j ON j.k = t.k WHEN MATCHED THEN UPDATE SET note = note || '+' WHEN NOT MATCHED BY SOURCE AND amount < 100 THEN UPDATE SET note = 'alone' WHEN NOT MATCHED THEN INSERT VALUES (j.k + 50, j.k, 5, 'new') RETURNING merge_action(), t.*
+s1: COMMIT
+== MERGE NOT MATCHED BY SOURCE beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: MERGE INTO t USING (SELECT DISTINCT k, x FROM s WHERE x = 1 AND k < 2) j ON j.k = t.k WHEN MATCHED THEN UPDATE SET note = note || '+' WHEN NOT MATCHED BY SOURCE AND amount < 100 THEN UPDATE SET note = 'alone' WHEN NOT MATCHED THEN INSERT VALUES (j.k + 50, j.k, 5, 'new') RETURNING merge_action(), t.*
+s1: COMMIT
+== MERGE NOT MATCHED BY SOURCE beside the join, to nothing
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 9 WHERE id = 1
+s2: MERGE INTO t USING (SELECT DISTINCT k, x FROM s WHERE x = 1 AND k < 2) j ON j.k = t.k WHEN MATCHED THEN UPDATE SET note = note || '+' WHEN NOT MATCHED BY SOURCE AND amount < 100 THEN UPDATE SET note = 'alone' WHEN NOT MATCHED THEN INSERT VALUES (j.k + 50, j.k, 5, 'new') RETURNING merge_action(), t.*
+s1: COMMIT
+== MERGE NOT MATCHED BY SOURCE beside a DELETE
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: DELETE FROM t WHERE id = 1
+s2: MERGE INTO t USING (SELECT DISTINCT k, x FROM s WHERE x = 1 AND k < 2) j ON j.k = t.k WHEN MATCHED THEN UPDATE SET note = note || '+' WHEN NOT MATCHED BY SOURCE AND amount < 100 THEN UPDATE SET note = 'alone' WHEN NOT MATCHED THEN INSERT VALUES (j.k + 50, j.k, 5, 'new') RETURNING merge_action(), t.*
+s1: COMMIT
+== UPDATE: a group key beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: UPDATE t SET note = note || '+' FROM (SELECT k, count(*) n, sum(m) m FROM s GROUP BY k) j WHERE j.k = t.k AND j.k = 1
+s1: COMMIT
+== UPDATE: HAVING below beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: UPDATE t SET note = note || '+' FROM (SELECT k, count(*) n, max(m) m FROM s GROUP BY k HAVING count(*) > 1) j WHERE j.k = t.k AND j.m < 150
+s1: COMMIT
+== UPDATE: a window key beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: UPDATE t SET note = note || '+' FROM (SELECT k, m, x, row_number() OVER (PARTITION BY k ORDER BY m) r FROM s) j WHERE j.k = t.k AND j.k < 3
+s1: COMMIT
+== UPDATE: a computed column beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: UPDATE t SET note = note || '+' FROM (SELECT k, x * 2 AS y, m + 1 AS z FROM s) j WHERE j.k = t.k AND y = 2
+s1: COMMIT
+== UPDATE: a computed column, apart beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: UPDATE t SET note = note || '+' FROM (SELECT k, x * 2 AS y, m + 1 AS z FROM s OFFSET 0) j WHERE j.k = t.k AND y = 2 AND z < 400
+s1: COMMIT
+== UPDATE: a constant column beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: UPDATE t SET note = note || '+' FROM (SELECT k, x, 5 AS five FROM s OFFSET 0) j WHERE j.k = t.k AND five = 5 AND x = 1
+s1: COMMIT
+== UPDATE: DISTINCT beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: UPDATE t SET note = note || '+' FROM (SELECT DISTINCT k, x FROM s) j WHERE j.k = t.k AND j.x = 1
+s1: COMMIT
+== UPDATE: UNION ALL beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: UPDATE t SET note = note || '+' FROM (SELECT k, x, m FROM s UNION ALL SELECT k + 10, x, m FROM s) j WHERE j.k = t.k AND j.x = 1
+s1: COMMIT
+== UPDATE: UNION beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: UPDATE t SET note = note || '+' FROM (SELECT k, x, m FROM s UNION SELECT k + 10, x, m FROM s) j WHERE j.k = t.k AND j.x = 1
+s1: COMMIT
+== UPDATE: a left join, unread beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: UPDATE t SET note = note || '+' FROM s j LEFT JOIN s2 ON s2.m = j.m WHERE j.k = t.k AND j.x = 1
+s1: COMMIT
+== UPDATE: a left join, strict beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: UPDATE t SET note = note || '+' FROM s j LEFT JOIN s2 ON s2.m = j.m WHERE j.k = t.k AND s2.z < 9
+s1: COMMIT
+== UPDATE: a left join, coalesced beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: UPDATE t SET note = note || '+' FROM s j LEFT JOIN s2 ON s2.m = j.m WHERE j.k = t.k AND coalesce(s2.z, 9) < 9
+s1: COMMIT
+== UPDATE: a partitioned table beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: UPDATE t SET note = note || '+' FROM wide j WHERE j.k = t.k AND j.p1 = 1
+s1: COMMIT
+== UPDATE: an index condition beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: UPDATE t SET note = note || '+' FROM s j WHERE j.k = t.k AND j.k = 1 AND j.x = 1
+s1: COMMIT
+== UPDATE: a whole row beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: UPDATE t SET note = note || '+' FROM s j WHERE j.k = t.k AND j = ROW(1,100,1)::s
+s1: COMMIT
+== UPDATE: a function in FROM beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: UPDATE t SET note = note || '+' FROM f(1) j WHERE j.a = t.k AND j.b = 2
+s1: COMMIT
+== UPDATE: a PL/pgSQL function in FROM beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: UPDATE t SET note = note || '+' FROM g(1) j WHERE j.a = t.k AND j.b = 2
+s1: COMMIT
+== UPDATE: VALUES with an unread column beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: UPDATE t SET note = note || '+' FROM (VALUES (1, 'a', 3), (2, 'b', 4)) j(k, l, m) WHERE j.k = t.k AND j.l = 'a'
+s1: COMMIT
+== UPDATE: a view beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: UPDATE t SET note = note || '+' FROM vs j WHERE j.k = t.k AND j.y = 2
+s1: COMMIT
+== UPDATE: EXISTS on the other beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: UPDATE t SET note = note || '+' FROM s j WHERE j.k = t.k AND EXISTS (SELECT FROM s2 WHERE s2.m = j.m AND s2.z = 1)
+s1: COMMIT
+== UPDATE: IN on the other beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: UPDATE t SET note = note || '+' FROM s j WHERE j.k = t.k AND j.m IN (SELECT m FROM s2)
+s1: COMMIT
+== UPDATE: a CTE used twice beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: WITH j AS (SELECT * FROM s) UPDATE t SET note = note || '+' FROM j, j j2 WHERE j.k = t.k AND j2.k = j.k AND j2.x = 1 AND j.x = 1
+s1: COMMIT
+== UPDATE: a data-changing CTE beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: WITH j AS (INSERT INTO s SELECT k, m + 1, x FROM s RETURNING *) UPDATE t SET note = note || '+' FROM j WHERE j.k = t.k AND j.x = 1
+s1: COMMIT
+== UPDATE: JSON_TABLE beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: UPDATE t SET note = note || '+' FROM JSON_TABLE('[{"k":1,"l":"a"},{"k":2,"l":"b"}]', '$[*]' COLUMNS (k int, l text)) j WHERE j.k = t.k AND j.l = 'a'
+s1: COMMIT
+== UPDATE: tables in groups beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: UPDATE t SET note = note || '+' FROM (s j JOIN s2 ON s2.m = j.m) JOIN wide w ON w.k = j.k WHERE j.k = t.k AND s2.z = 1 AND w.p3 = 1 AND j.x = 1
+s1: COMMIT
+== MERGE into a view, matched, (VALUES (1),(2)) beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE VIEW v AS SELECT id, k, amount, note FROM t WHERE amount < 100
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: MERGE INTO v USING (VALUES (1),(2)) j(i) ON i = id WHEN MATCHED THEN UPDATE SET note = v.note || '+' RETURNING merge_action(), v.*
+s1: COMMIT
+== MERGE into a view, both, (VALUES (1),(2)) beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE VIEW v AS SELECT id, k, amount, note FROM t WHERE amount < 100
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: MERGE INTO v USING (VALUES (1),(2)) j(i) ON i = id WHEN MATCHED THEN UPDATE SET note = v.note || '+' WHEN NOT MATCHED THEN INSERT VALUES (i + 50, 5, i, 'new') RETURNING merge_action(), v.*
+s1: COMMIT
+== MERGE into a view, by source too, (VALUES (1),(2)) beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE VIEW v AS SELECT id, k, amount, note FROM t WHERE amount < 100
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: MERGE INTO v USING (VALUES (1),(2)) j(i) ON i = id WHEN MATCHED THEN UPDATE SET note = v.note || '+' WHEN NOT MATCHED THEN INSERT VALUES (i + 50, 5, i, 'new') WHEN NOT MATCHED BY SOURCE THEN UPDATE SET note = 'alone' RETURNING merge_action(), v.*
+s1: COMMIT
+== MERGE into a view, by source, (VALUES (1),(2)) beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE VIEW v AS SELECT id, k, amount, note FROM t WHERE amount < 100
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: MERGE INTO v USING (VALUES (1),(2)) j(i) ON i = id WHEN MATCHED THEN DELETE WHEN NOT MATCHED BY SOURCE THEN UPDATE SET note = 'alone' RETURNING merge_action(), v.*
+s1: COMMIT
+== MERGE into a barrier view, by source too, (VALUES (1),(2)) beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE VIEW v WITH (security_barrier) AS SELECT id, k, amount, note FROM t WHERE amount < 100
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: MERGE INTO v USING (VALUES (1),(2)) j(i) ON i = id WHEN MATCHED THEN UPDATE SET note = v.note || '+' WHEN NOT MATCHED THEN INSERT VALUES (i + 50, 5, i, 'new') WHEN NOT MATCHED BY SOURCE THEN UPDATE SET note = 'alone' RETURNING merge_action(), v.*
+s1: COMMIT
+== MERGE into a barrier view, by source too, (VALUES (1),(2)) beside the join, to nothing
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE VIEW v WITH (security_barrier) AS SELECT id, k, amount, note FROM t WHERE amount < 100
+s1: BEGIN
+s1: UPDATE t SET k = 9 WHERE id = 1
+s2: MERGE INTO v USING (VALUES (1),(2)) j(i) ON i = id WHEN MATCHED THEN UPDATE SET note = v.note || '+' WHEN NOT MATCHED THEN INSERT VALUES (i + 50, 5, i, 'new') WHEN NOT MATCHED BY SOURCE THEN UPDATE SET note = 'alone' RETURNING merge_action(), v.*
+s1: COMMIT
+== MERGE into a view of a view, matched, (VALUES (1),(2)) beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE VIEW v0 AS SELECT * FROM t WHERE k < 5; CREATE VIEW v AS SELECT id, k, amount, note FROM v0 WHERE amount < 100
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: MERGE INTO v USING (VALUES (1),(2)) j(i) ON i = id WHEN MATCHED THEN UPDATE SET note = v.note || '+' RETURNING merge_action(), v.*
+s1: COMMIT
+== MERGE into a view of a view, both, (VALUES (1),(2)) beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE VIEW v0 AS SELECT * FROM t WHERE k < 5; CREATE VIEW v AS SELECT id, k, amount, note FROM v0 WHERE amount < 100
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: MERGE INTO v USING (VALUES (1),(2)) j(i) ON i = id WHEN MATCHED THEN UPDATE SET note = v.note || '+' WHEN NOT MATCHED THEN INSERT VALUES (i + 50, 5, i, 'new') RETURNING merge_action(), v.*
+s1: COMMIT
+== MERGE into a view of a view, by source too, (VALUES (1),(2)) beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE VIEW v0 AS SELECT * FROM t WHERE k < 5; CREATE VIEW v AS SELECT id, k, amount, note FROM v0 WHERE amount < 100
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: MERGE INTO v USING (VALUES (1),(2)) j(i) ON i = id WHEN MATCHED THEN UPDATE SET note = v.note || '+' WHEN NOT MATCHED THEN INSERT VALUES (i + 50, 5, i, 'new') WHEN NOT MATCHED BY SOURCE THEN UPDATE SET note = 'alone' RETURNING merge_action(), v.*
+s1: COMMIT
+== MERGE into a view of a view, by source, (VALUES (1),(2)) beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE VIEW v0 AS SELECT * FROM t WHERE k < 5; CREATE VIEW v AS SELECT id, k, amount, note FROM v0 WHERE amount < 100
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: MERGE INTO v USING (VALUES (1),(2)) j(i) ON i = id WHEN MATCHED THEN DELETE WHEN NOT MATCHED BY SOURCE THEN UPDATE SET note = 'alone' RETURNING merge_action(), v.*
+s1: COMMIT
+== MERGE under a policy for SELECT, matched, beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); GRANT ALL ON t, s, log TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t FOR SELECT USING (amount < 100); CREATE POLICY b ON t FOR UPDATE USING (true); CREATE POLICY c ON t FOR DELETE USING (true); CREATE POLICY d ON t FOR INSERT WITH CHECK (true)
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: SET ROLE rvo
+s2: MERGE INTO t v USING (VALUES (1),(2)) j(i) ON i = id WHEN MATCHED THEN UPDATE SET note = v.note || '+' RETURNING merge_action(), v.*
+s1: COMMIT
+== MERGE under a policy for SELECT, both, beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); GRANT ALL ON t, s, log TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t FOR SELECT USING (amount < 100); CREATE POLICY b ON t FOR UPDATE USING (true); CREATE POLICY c ON t FOR DELETE USING (true); CREATE POLICY d ON t FOR INSERT WITH CHECK (true)
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: SET ROLE rvo
+s2: MERGE INTO t v USING (VALUES (1),(2)) j(i) ON i = id WHEN MATCHED THEN UPDATE SET note = v.note || '+' WHEN NOT MATCHED THEN INSERT VALUES (i + 50, 5, i, 'new') RETURNING merge_action(), v.*
+s1: COMMIT
+== MERGE under a policy for SELECT, by source too, beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); GRANT ALL ON t, s, log TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t FOR SELECT USING (amount < 100); CREATE POLICY b ON t FOR UPDATE USING (true); CREATE POLICY c ON t FOR DELETE USING (true); CREATE POLICY d ON t FOR INSERT WITH CHECK (true)
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: SET ROLE rvo
+s2: MERGE INTO t v USING (VALUES (1),(2)) j(i) ON i = id WHEN MATCHED THEN UPDATE SET note = v.note || '+' WHEN NOT MATCHED THEN INSERT VALUES (i + 50, 5, i, 'new') WHEN NOT MATCHED BY SOURCE THEN UPDATE SET note = 'alone' RETURNING merge_action(), v.*
+s1: COMMIT
+== MERGE under a policy for SELECT, by source, beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); GRANT ALL ON t, s, log TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t FOR SELECT USING (amount < 100); CREATE POLICY b ON t FOR UPDATE USING (true); CREATE POLICY c ON t FOR DELETE USING (true); CREATE POLICY d ON t FOR INSERT WITH CHECK (true)
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: SET ROLE rvo
+s2: MERGE INTO t v USING (VALUES (1),(2)) j(i) ON i = id WHEN MATCHED THEN DELETE WHEN NOT MATCHED BY SOURCE THEN UPDATE SET note = 'alone' RETURNING merge_action(), v.*
+s1: COMMIT
+== MERGE under a policy for SELECT, inherited matched, beside another column
+s0: CREATE TABLE t(id int, k int, amount int, note text); CREATE TABLE tc(extra text DEFAULT 'x') INHERITS (t); INSERT INTO tc VALUES (1,1,10,'was'),(2,1,20,'was'); INSERT INTO t VALUES (3,2,30,'was'); GRANT ALL ON t, s, log TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t FOR SELECT USING (amount < 100); CREATE POLICY b ON t FOR UPDATE USING (true); CREATE POLICY c ON t FOR DELETE USING (true); CREATE POLICY d ON t FOR INSERT WITH CHECK (true)
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: SET ROLE rvo
+s2: MERGE INTO t v USING (VALUES (1),(2)) j(i) ON i = id WHEN MATCHED THEN UPDATE SET note = v.note || '+' RETURNING merge_action(), v.*
+s1: COMMIT
+== MERGE under a policy for SELECT, inherited both, beside another column
+s0: CREATE TABLE t(id int, k int, amount int, note text); CREATE TABLE tc(extra text DEFAULT 'x') INHERITS (t); INSERT INTO tc VALUES (1,1,10,'was'),(2,1,20,'was'); INSERT INTO t VALUES (3,2,30,'was'); GRANT ALL ON t, s, log TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t FOR SELECT USING (amount < 100); CREATE POLICY b ON t FOR UPDATE USING (true); CREATE POLICY c ON t FOR DELETE USING (true); CREATE POLICY d ON t FOR INSERT WITH CHECK (true)
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: SET ROLE rvo
+s2: MERGE INTO t v USING (VALUES (1),(2)) j(i) ON i = id WHEN MATCHED THEN UPDATE SET note = v.note || '+' WHEN NOT MATCHED THEN INSERT VALUES (i + 50, 5, i, 'new') RETURNING merge_action(), v.*
+s1: COMMIT
+== MERGE under a policy for SELECT, inherited by source too, beside another column
+s0: CREATE TABLE t(id int, k int, amount int, note text); CREATE TABLE tc(extra text DEFAULT 'x') INHERITS (t); INSERT INTO tc VALUES (1,1,10,'was'),(2,1,20,'was'); INSERT INTO t VALUES (3,2,30,'was'); GRANT ALL ON t, s, log TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t FOR SELECT USING (amount < 100); CREATE POLICY b ON t FOR UPDATE USING (true); CREATE POLICY c ON t FOR DELETE USING (true); CREATE POLICY d ON t FOR INSERT WITH CHECK (true)
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: SET ROLE rvo
+s2: MERGE INTO t v USING (VALUES (1),(2)) j(i) ON i = id WHEN MATCHED THEN UPDATE SET note = v.note || '+' WHEN NOT MATCHED THEN INSERT VALUES (i + 50, 5, i, 'new') WHEN NOT MATCHED BY SOURCE THEN UPDATE SET note = 'alone' RETURNING merge_action(), v.*
+s1: COMMIT
+== MERGE under a policy for SELECT, inherited by source, beside another column
+s0: CREATE TABLE t(id int, k int, amount int, note text); CREATE TABLE tc(extra text DEFAULT 'x') INHERITS (t); INSERT INTO tc VALUES (1,1,10,'was'),(2,1,20,'was'); INSERT INTO t VALUES (3,2,30,'was'); GRANT ALL ON t, s, log TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t FOR SELECT USING (amount < 100); CREATE POLICY b ON t FOR UPDATE USING (true); CREATE POLICY c ON t FOR DELETE USING (true); CREATE POLICY d ON t FOR INSERT WITH CHECK (true)
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: SET ROLE rvo
+s2: MERGE INTO t v USING (VALUES (1),(2)) j(i) ON i = id WHEN MATCHED THEN DELETE WHEN NOT MATCHED BY SOURCE THEN UPDATE SET note = 'alone' RETURNING merge_action(), v.*
+s1: COMMIT
+== MERGE under a policy for UPDATE, matched, beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); GRANT ALL ON t, s, log TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t FOR SELECT USING (true); CREATE POLICY b ON t FOR UPDATE USING (amount < 100); CREATE POLICY c ON t FOR DELETE USING (amount < 100); CREATE POLICY d ON t FOR INSERT WITH CHECK (true)
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: SET ROLE rvo
+s2: MERGE INTO t v USING (VALUES (1),(2)) j(i) ON i = id WHEN MATCHED THEN UPDATE SET note = v.note || '+' RETURNING merge_action(), v.*
+s1: COMMIT
+== MERGE under a policy for UPDATE, both, beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); GRANT ALL ON t, s, log TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t FOR SELECT USING (true); CREATE POLICY b ON t FOR UPDATE USING (amount < 100); CREATE POLICY c ON t FOR DELETE USING (amount < 100); CREATE POLICY d ON t FOR INSERT WITH CHECK (true)
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: SET ROLE rvo
+s2: MERGE INTO t v USING (VALUES (1),(2)) j(i) ON i = id WHEN MATCHED THEN UPDATE SET note = v.note || '+' WHEN NOT MATCHED THEN INSERT VALUES (i + 50, 5, i, 'new') RETURNING merge_action(), v.*
+s1: COMMIT
+== MERGE under a policy for UPDATE, by source too, beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); GRANT ALL ON t, s, log TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t FOR SELECT USING (true); CREATE POLICY b ON t FOR UPDATE USING (amount < 100); CREATE POLICY c ON t FOR DELETE USING (amount < 100); CREATE POLICY d ON t FOR INSERT WITH CHECK (true)
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: SET ROLE rvo
+s2: MERGE INTO t v USING (VALUES (1),(2)) j(i) ON i = id WHEN MATCHED THEN UPDATE SET note = v.note || '+' WHEN NOT MATCHED THEN INSERT VALUES (i + 50, 5, i, 'new') WHEN NOT MATCHED BY SOURCE THEN UPDATE SET note = 'alone' RETURNING merge_action(), v.*
+s1: COMMIT
+== MERGE under a policy for UPDATE, by source, beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); GRANT ALL ON t, s, log TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t FOR SELECT USING (true); CREATE POLICY b ON t FOR UPDATE USING (amount < 100); CREATE POLICY c ON t FOR DELETE USING (amount < 100); CREATE POLICY d ON t FOR INSERT WITH CHECK (true)
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: SET ROLE rvo
+s2: MERGE INTO t v USING (VALUES (1),(2)) j(i) ON i = id WHEN MATCHED THEN DELETE WHEN NOT MATCHED BY SOURCE THEN UPDATE SET note = 'alone' RETURNING merge_action(), v.*
+s1: COMMIT
+== MERGE under a policy for UPDATE, inherited matched, beside another column
+s0: CREATE TABLE t(id int, k int, amount int, note text); CREATE TABLE tc(extra text DEFAULT 'x') INHERITS (t); INSERT INTO tc VALUES (1,1,10,'was'),(2,1,20,'was'); INSERT INTO t VALUES (3,2,30,'was'); GRANT ALL ON t, s, log TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t FOR SELECT USING (true); CREATE POLICY b ON t FOR UPDATE USING (amount < 100); CREATE POLICY c ON t FOR DELETE USING (amount < 100); CREATE POLICY d ON t FOR INSERT WITH CHECK (true)
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: SET ROLE rvo
+s2: MERGE INTO t v USING (VALUES (1),(2)) j(i) ON i = id WHEN MATCHED THEN UPDATE SET note = v.note || '+' RETURNING merge_action(), v.*
+s1: COMMIT
+== MERGE under a policy for UPDATE, inherited both, beside another column
+s0: CREATE TABLE t(id int, k int, amount int, note text); CREATE TABLE tc(extra text DEFAULT 'x') INHERITS (t); INSERT INTO tc VALUES (1,1,10,'was'),(2,1,20,'was'); INSERT INTO t VALUES (3,2,30,'was'); GRANT ALL ON t, s, log TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t FOR SELECT USING (true); CREATE POLICY b ON t FOR UPDATE USING (amount < 100); CREATE POLICY c ON t FOR DELETE USING (amount < 100); CREATE POLICY d ON t FOR INSERT WITH CHECK (true)
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: SET ROLE rvo
+s2: MERGE INTO t v USING (VALUES (1),(2)) j(i) ON i = id WHEN MATCHED THEN UPDATE SET note = v.note || '+' WHEN NOT MATCHED THEN INSERT VALUES (i + 50, 5, i, 'new') RETURNING merge_action(), v.*
+s1: COMMIT
+== MERGE under a policy for UPDATE, inherited by source too, beside another column
+s0: CREATE TABLE t(id int, k int, amount int, note text); CREATE TABLE tc(extra text DEFAULT 'x') INHERITS (t); INSERT INTO tc VALUES (1,1,10,'was'),(2,1,20,'was'); INSERT INTO t VALUES (3,2,30,'was'); GRANT ALL ON t, s, log TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t FOR SELECT USING (true); CREATE POLICY b ON t FOR UPDATE USING (amount < 100); CREATE POLICY c ON t FOR DELETE USING (amount < 100); CREATE POLICY d ON t FOR INSERT WITH CHECK (true)
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: SET ROLE rvo
+s2: MERGE INTO t v USING (VALUES (1),(2)) j(i) ON i = id WHEN MATCHED THEN UPDATE SET note = v.note || '+' WHEN NOT MATCHED THEN INSERT VALUES (i + 50, 5, i, 'new') WHEN NOT MATCHED BY SOURCE THEN UPDATE SET note = 'alone' RETURNING merge_action(), v.*
+s1: COMMIT
+== MERGE under a policy for UPDATE, inherited by source, beside another column
+s0: CREATE TABLE t(id int, k int, amount int, note text); CREATE TABLE tc(extra text DEFAULT 'x') INHERITS (t); INSERT INTO tc VALUES (1,1,10,'was'),(2,1,20,'was'); INSERT INTO t VALUES (3,2,30,'was'); GRANT ALL ON t, s, log TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t FOR SELECT USING (true); CREATE POLICY b ON t FOR UPDATE USING (amount < 100); CREATE POLICY c ON t FOR DELETE USING (amount < 100); CREATE POLICY d ON t FOR INSERT WITH CHECK (true)
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: SET ROLE rvo
+s2: MERGE INTO t v USING (VALUES (1),(2)) j(i) ON i = id WHEN MATCHED THEN DELETE WHEN NOT MATCHED BY SOURCE THEN UPDATE SET note = 'alone' RETURNING merge_action(), v.*
+s1: COMMIT
+== MERGE under a policy for system column, matched, beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); GRANT ALL ON t, s, log TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (xmin IS NOT NULL AND ctid IS NOT NULL AND amount < 100)
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: SET ROLE rvo
+s2: MERGE INTO t v USING (VALUES (1),(2)) j(i) ON i = id WHEN MATCHED THEN UPDATE SET note = v.note || '+' RETURNING merge_action(), v.*
+s1: COMMIT
+== MERGE under a policy for system column, both, beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); GRANT ALL ON t, s, log TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (xmin IS NOT NULL AND ctid IS NOT NULL AND amount < 100)
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: SET ROLE rvo
+s2: MERGE INTO t v USING (VALUES (1),(2)) j(i) ON i = id WHEN MATCHED THEN UPDATE SET note = v.note || '+' WHEN NOT MATCHED THEN INSERT VALUES (i + 50, 5, i, 'new') RETURNING merge_action(), v.*
+s1: COMMIT
+== MERGE under a policy for system column, both, beside nothing
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); GRANT ALL ON t, s, log TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (xmin IS NOT NULL AND ctid IS NOT NULL AND amount < 100)
+s1: BEGIN
+s1: SELECT 1
+s2: SET ROLE rvo
+s2: MERGE INTO t v USING (VALUES (1),(2)) j(i) ON i = id WHEN MATCHED THEN UPDATE SET note = v.note || '+' WHEN NOT MATCHED THEN INSERT VALUES (i + 50, 5, i, 'new') RETURNING merge_action(), v.*
+s1: COMMIT
+== MERGE under a policy for system column, by source too, beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); GRANT ALL ON t, s, log TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (xmin IS NOT NULL AND ctid IS NOT NULL AND amount < 100)
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: SET ROLE rvo
+s2: MERGE INTO t v USING (VALUES (1),(2)) j(i) ON i = id WHEN MATCHED THEN UPDATE SET note = v.note || '+' WHEN NOT MATCHED THEN INSERT VALUES (i + 50, 5, i, 'new') WHEN NOT MATCHED BY SOURCE THEN UPDATE SET note = 'alone' RETURNING merge_action(), v.*
+s1: COMMIT
+== MERGE under a policy for system column, by source, beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); GRANT ALL ON t, s, log TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (xmin IS NOT NULL AND ctid IS NOT NULL AND amount < 100)
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: SET ROLE rvo
+s2: MERGE INTO t v USING (VALUES (1),(2)) j(i) ON i = id WHEN MATCHED THEN DELETE WHEN NOT MATCHED BY SOURCE THEN UPDATE SET note = 'alone' RETURNING merge_action(), v.*
+s1: COMMIT
+== MERGE under a policy for system column, inherited matched, beside another column
+s0: CREATE TABLE t(id int, k int, amount int, note text); CREATE TABLE tc(extra text DEFAULT 'x') INHERITS (t); INSERT INTO tc VALUES (1,1,10,'was'),(2,1,20,'was'); INSERT INTO t VALUES (3,2,30,'was'); GRANT ALL ON t, s, log TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (xmin IS NOT NULL AND ctid IS NOT NULL AND amount < 100)
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: SET ROLE rvo
+s2: MERGE INTO t v USING (VALUES (1),(2)) j(i) ON i = id WHEN MATCHED THEN UPDATE SET note = v.note || '+' RETURNING merge_action(), v.*
+s1: COMMIT
+== MERGE under a policy for system column, inherited both, beside another column
+s0: CREATE TABLE t(id int, k int, amount int, note text); CREATE TABLE tc(extra text DEFAULT 'x') INHERITS (t); INSERT INTO tc VALUES (1,1,10,'was'),(2,1,20,'was'); INSERT INTO t VALUES (3,2,30,'was'); GRANT ALL ON t, s, log TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (xmin IS NOT NULL AND ctid IS NOT NULL AND amount < 100)
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: SET ROLE rvo
+s2: MERGE INTO t v USING (VALUES (1),(2)) j(i) ON i = id WHEN MATCHED THEN UPDATE SET note = v.note || '+' WHEN NOT MATCHED THEN INSERT VALUES (i + 50, 5, i, 'new') RETURNING merge_action(), v.*
+s1: COMMIT
+== MERGE under a policy for system column, inherited both, beside nothing
+s0: CREATE TABLE t(id int, k int, amount int, note text); CREATE TABLE tc(extra text DEFAULT 'x') INHERITS (t); INSERT INTO tc VALUES (1,1,10,'was'),(2,1,20,'was'); INSERT INTO t VALUES (3,2,30,'was'); GRANT ALL ON t, s, log TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (xmin IS NOT NULL AND ctid IS NOT NULL AND amount < 100)
+s1: BEGIN
+s1: SELECT 1
+s2: SET ROLE rvo
+s2: MERGE INTO t v USING (VALUES (1),(2)) j(i) ON i = id WHEN MATCHED THEN UPDATE SET note = v.note || '+' WHEN NOT MATCHED THEN INSERT VALUES (i + 50, 5, i, 'new') RETURNING merge_action(), v.*
+s1: COMMIT
+== MERGE under a policy for system column, inherited by source too, beside another column
+s0: CREATE TABLE t(id int, k int, amount int, note text); CREATE TABLE tc(extra text DEFAULT 'x') INHERITS (t); INSERT INTO tc VALUES (1,1,10,'was'),(2,1,20,'was'); INSERT INTO t VALUES (3,2,30,'was'); GRANT ALL ON t, s, log TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (xmin IS NOT NULL AND ctid IS NOT NULL AND amount < 100)
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: SET ROLE rvo
+s2: MERGE INTO t v USING (VALUES (1),(2)) j(i) ON i = id WHEN MATCHED THEN UPDATE SET note = v.note || '+' WHEN NOT MATCHED THEN INSERT VALUES (i + 50, 5, i, 'new') WHEN NOT MATCHED BY SOURCE THEN UPDATE SET note = 'alone' RETURNING merge_action(), v.*
+s1: COMMIT
+== MERGE under a policy for system column, inherited by source, beside another column
+s0: CREATE TABLE t(id int, k int, amount int, note text); CREATE TABLE tc(extra text DEFAULT 'x') INHERITS (t); INSERT INTO tc VALUES (1,1,10,'was'),(2,1,20,'was'); INSERT INTO t VALUES (3,2,30,'was'); GRANT ALL ON t, s, log TO rvo; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY a ON t USING (xmin IS NOT NULL AND ctid IS NOT NULL AND amount < 100)
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: SET ROLE rvo
+s2: MERGE INTO t v USING (VALUES (1),(2)) j(i) ON i = id WHEN MATCHED THEN DELETE WHEN NOT MATCHED BY SOURCE THEN UPDATE SET note = 'alone' RETURNING merge_action(), v.*
+s1: COMMIT
+== MERGE by k into a view, matched, returning, beside the alone row leaves it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE VIEW v AS SELECT id, k, amount, note FROM t WHERE amount < 100
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 3
+s2: MERGE INTO v USING (VALUES (1),(7)) j(i) ON i = k WHEN MATCHED THEN UPDATE SET note = v.note || '+' RETURNING merge_action(), v.*
+s1: COMMIT
+== MERGE by k into a view, matched, returning, beside a matched row leaves it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE VIEW v AS SELECT id, k, amount, note FROM t WHERE amount < 100
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: MERGE INTO v USING (VALUES (1),(7)) j(i) ON i = k WHEN MATCHED THEN UPDATE SET note = v.note || '+' RETURNING merge_action(), v.*
+s1: COMMIT
+== MERGE by k into a view, both, returning, beside the alone row leaves it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE VIEW v AS SELECT id, k, amount, note FROM t WHERE amount < 100
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 3
+s2: MERGE INTO v USING (VALUES (1),(7)) j(i) ON i = k WHEN MATCHED THEN UPDATE SET note = v.note || '+' WHEN NOT MATCHED THEN INSERT VALUES (i + 50, 5, i, 'new') RETURNING merge_action(), v.*
+s1: COMMIT
+== MERGE by k into a view, both, returning, beside a matched row leaves it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE VIEW v AS SELECT id, k, amount, note FROM t WHERE amount < 100
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: MERGE INTO v USING (VALUES (1),(7)) j(i) ON i = k WHEN MATCHED THEN UPDATE SET note = v.note || '+' WHEN NOT MATCHED THEN INSERT VALUES (i + 50, 5, i, 'new') RETURNING merge_action(), v.*
+s1: COMMIT
+== MERGE by k into a view, by source too, returning, beside the alone row leaves it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE VIEW v AS SELECT id, k, amount, note FROM t WHERE amount < 100
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 3
+s2: MERGE INTO v USING (VALUES (1),(7)) j(i) ON i = k WHEN MATCHED THEN UPDATE SET note = v.note || '+' WHEN NOT MATCHED THEN INSERT VALUES (i + 50, 5, i, 'new') WHEN NOT MATCHED BY SOURCE THEN UPDATE SET note = 'alone' RETURNING merge_action(), v.*
+s1: COMMIT
+== MERGE by k into a view, by source too, returning, beside a matched row leaves it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE VIEW v AS SELECT id, k, amount, note FROM t WHERE amount < 100
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: MERGE INTO v USING (VALUES (1),(7)) j(i) ON i = k WHEN MATCHED THEN UPDATE SET note = v.note || '+' WHEN NOT MATCHED THEN INSERT VALUES (i + 50, 5, i, 'new') WHEN NOT MATCHED BY SOURCE THEN UPDATE SET note = 'alone' RETURNING merge_action(), v.*
+s1: COMMIT
+== MERGE by k into a view, by source, returning, beside the alone row leaves it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE VIEW v AS SELECT id, k, amount, note FROM t WHERE amount < 100
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 3
+s2: MERGE INTO v USING (VALUES (1),(7)) j(i) ON i = k WHEN MATCHED THEN DELETE WHEN NOT MATCHED BY SOURCE THEN UPDATE SET note = 'alone' RETURNING merge_action(), v.*
+s1: COMMIT
+== MERGE by k into a view, by source, returning, beside a matched row leaves it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); CREATE VIEW v AS SELECT id, k, amount, note FROM t WHERE amount < 100
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: MERGE INTO v USING (VALUES (1),(7)) j(i) ON i = k WHEN MATCHED THEN DELETE WHEN NOT MATCHED BY SOURCE THEN UPDATE SET note = 'alone' RETURNING merge_action(), v.*
+s1: COMMIT
+== FOR UPDATE under a data-changing CTE beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: WITH i AS (INSERT INTO log(l) VALUES ('once') RETURNING n) SELECT t.*, (SELECT count(*) FROM i) FROM t WHERE k = 1 ORDER BY id FOR UPDATE
+s1: COMMIT
+F: SELECT count(*) FROM log
+== FOR UPDATE joined to a data-changing CTE beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: WITH i AS (INSERT INTO log(l) SELECT k::text FROM s WHERE x = 1 RETURNING l::int k) SELECT t.* FROM t, i WHERE t.k = i.k ORDER BY id FOR UPDATE OF t
+s1: COMMIT
+F: SELECT count(*) FROM log
+== FOR UPDATE under a data-changing CTE beside the join, to nothing
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 9 WHERE id = 1
+s2: WITH i AS (INSERT INTO log(l) VALUES ('once') RETURNING n) SELECT t.*, (SELECT count(*) FROM i) FROM t WHERE k = 1 ORDER BY id FOR UPDATE
+s1: COMMIT
+F: SELECT count(*) FROM log
+== FOR UPDATE joined to a data-changing CTE beside the join, to nothing
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 9 WHERE id = 1
+s2: WITH i AS (INSERT INTO log(l) SELECT k::text FROM s WHERE x = 1 RETURNING l::int k) SELECT t.* FROM t, i WHERE t.k = i.k ORDER BY id FOR UPDATE OF t
+s1: COMMIT
+F: SELECT count(*) FROM log
+== UPDATE WHERE IN beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: UPDATE t SET note = note || '+' WHERE k IN (SELECT k FROM s) RETURNING id, k, amount
+s1: COMMIT
+== FOR UPDATE WHERE IN beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: SELECT id, k, amount FROM t WHERE k IN (SELECT k FROM s) ORDER BY id FOR UPDATE
+s1: COMMIT
+== UPDATE WHERE IN of an aggregate beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: UPDATE t SET note = note || '+' WHERE k IN (SELECT max(k) FROM s GROUP BY x) RETURNING id, k, amount
+s1: COMMIT
+== FOR UPDATE WHERE IN of an aggregate beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: SELECT id, k, amount FROM t WHERE k IN (SELECT max(k) FROM s GROUP BY x) ORDER BY id FOR UPDATE
+s1: COMMIT
+== UPDATE WHERE IN of DISTINCT beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: UPDATE t SET note = note || '+' WHERE k IN (SELECT DISTINCT k FROM s) RETURNING id, k, amount
+s1: COMMIT
+== UPDATE WHERE IN with LIMIT beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: UPDATE t SET note = note || '+' WHERE k IN (SELECT k FROM s ORDER BY m LIMIT 3) RETURNING id, k, amount
+s1: COMMIT
+== UPDATE WHERE IN of VALUES beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: UPDATE t SET note = note || '+' WHERE k IN (VALUES (1),(2)) RETURNING id, k, amount
+s1: COMMIT
+== UPDATE WHERE IN of a function beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: UPDATE t SET note = note || '+' WHERE k IN (SELECT g FROM generate_series(1, 2) g) RETURNING id, k, amount
+s1: COMMIT
+== FOR UPDATE WHERE IN of a join beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: SELECT id, k, amount FROM t WHERE k IN (SELECT s.k FROM s JOIN s2 USING (m)) ORDER BY id FOR UPDATE
+s1: COMMIT
+== DELETE WHERE EXISTS between beside amount within
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET amount = 12 WHERE id = 1
+s2: DELETE FROM t WHERE EXISTS (SELECT FROM lim WHERE t.amount BETWEEN lo AND hi)
+s1: COMMIT
+== UPDATE WHERE EXISTS less beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: UPDATE t SET note = note || '+' WHERE EXISTS (SELECT FROM lim WHERE hi > t.amount) RETURNING id, k, amount
+s1: COMMIT
+== UPDATE WHERE EXISTS less beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: UPDATE t SET note = note || '+' WHERE EXISTS (SELECT FROM lim WHERE hi > t.amount) RETURNING id, k, amount
+s1: COMMIT
+== DELETE WHERE EXISTS less beside amount within
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET amount = 12 WHERE id = 1
+s2: DELETE FROM t WHERE EXISTS (SELECT FROM lim WHERE hi > t.amount)
+s1: COMMIT
+== UPDATE WHERE EXISTS less, the last beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: UPDATE t SET note = note || '+' WHERE EXISTS (SELECT FROM lim WHERE lo < t.amount AND hi > 600) RETURNING id, k, amount
+s1: COMMIT
+== DELETE WHERE EXISTS less, the last beside amount within
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET amount = 12 WHERE id = 1
+s2: DELETE FROM t WHERE EXISTS (SELECT FROM lim WHERE lo < t.amount AND hi > 600)
+s1: COMMIT
+== UPDATE WHERE EXISTS on two columns beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: UPDATE t SET note = note || '+' WHERE EXISTS (SELECT FROM s WHERE s.k = t.k AND s.m > t.amount) RETURNING id, k, amount
+s1: COMMIT
+== FOR UPDATE WHERE EXISTS on two columns beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: SELECT id, k, amount FROM t WHERE EXISTS (SELECT FROM s WHERE s.k = t.k AND s.m > t.amount) ORDER BY id FOR UPDATE
+s1: COMMIT
+== DELETE WHERE EXISTS on two columns beside amount within
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET amount = 12 WHERE id = 1
+s2: DELETE FROM t WHERE EXISTS (SELECT FROM s WHERE s.k = t.k AND s.m > t.amount)
+s1: COMMIT
+== DELETE WHERE two of them beside amount within
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET amount = 12 WHERE id = 1
+s2: DELETE FROM t WHERE k IN (SELECT k FROM s) AND EXISTS (SELECT FROM lim WHERE t.amount BETWEEN lo AND hi)
+s1: COMMIT
+== UPDATE WHERE one in the other beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: UPDATE t SET note = note || '+' WHERE EXISTS (SELECT FROM s WHERE s.k = t.k AND EXISTS (SELECT FROM s2 WHERE s2.m = s.m)) RETURNING id, k, amount
+s1: COMMIT
+== FOR UPDATE WHERE one in the other beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: SELECT id, k, amount FROM t WHERE EXISTS (SELECT FROM s WHERE s.k = t.k AND EXISTS (SELECT FROM s2 WHERE s2.m = s.m)) ORDER BY id FOR UPDATE
+s1: COMMIT
+== UPDATE WHERE one beside NOT EXISTS beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: UPDATE t SET note = note || '+' WHERE k IN (SELECT k FROM s) AND NOT EXISTS (SELECT FROM s2 WHERE s2.m = t.amount) RETURNING id, k, amount
+s1: COMMIT
+== DELETE WHERE one beside NOT EXISTS beside amount within
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET amount = 12 WHERE id = 1
+s2: DELETE FROM t WHERE k IN (SELECT k FROM s) AND NOT EXISTS (SELECT FROM s2 WHERE s2.m = t.amount)
+s1: COMMIT
+== DELETE WHERE NOT EXISTS between beside amount within
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET amount = 12 WHERE id = 1
+s2: DELETE FROM t WHERE NOT EXISTS (SELECT FROM lim WHERE t.amount BETWEEN lo + 600 AND hi)
+s1: COMMIT
+== UPDATE WHERE under OR beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: UPDATE t SET note = note || '+' WHERE (id = 9 OR k IN (SELECT k FROM s)) RETURNING id, k, amount
+s1: COMMIT
+== UPDATE WHERE itself beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: UPDATE t SET note = note || '+' WHERE EXISTS (SELECT FROM t i WHERE i.k = t.k AND i.id <> t.id) RETURNING id, k, amount
+s1: COMMIT
+== UPDATE WHERE itself beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: UPDATE t SET note = note || '+' WHERE EXISTS (SELECT FROM t i WHERE i.k = t.k AND i.id <> t.id) RETURNING id, k, amount
+s1: COMMIT
+== UPDATE WHERE ctid beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: UPDATE t SET note = note || '+' WHERE ctid IN (SELECT ctid FROM t i WHERE i.k = 1) RETURNING id, k, amount
+s1: COMMIT
+== UPDATE WHERE a scalar one beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: UPDATE t SET note = note || '+' WHERE k = (SELECT min(k) FROM s) RETURNING id, k, amount
+s1: COMMIT
+== UPDATE WHERE IN by a hashjoin beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); ANALYZE t; ANALYZE s
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: SET enable_mergejoin = off; SET enable_nestloop = off; SET enable_hashagg = off; UPDATE t SET note = note || '+' WHERE k IN (SELECT k FROM s) RETURNING id
+s1: COMMIT
+== UPDATE WHERE EXISTS on two columns by a hashjoin beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); ANALYZE t; ANALYZE s
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: SET enable_mergejoin = off; SET enable_nestloop = off; SET enable_hashagg = off; UPDATE t SET note = note || '+' WHERE EXISTS (SELECT FROM s WHERE s.k = t.k AND s.m > t.amount) RETURNING id
+s1: COMMIT
+== UPDATE WHERE EXISTS on two columns by a mergejoin beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); ANALYZE t; ANALYZE s
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: SET enable_hashjoin = off; SET enable_nestloop = off; SET enable_hashagg = off; UPDATE t SET note = note || '+' WHERE EXISTS (SELECT FROM s WHERE s.k = t.k AND s.m > t.amount) RETURNING id
+s1: COMMIT
+== UPDATE WHERE IN of values that repeat by a mergejoin beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); ANALYZE t; ANALYZE s
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: SET enable_hashjoin = off; SET enable_nestloop = off; SET enable_hashagg = off; UPDATE t SET note = note || '+' WHERE k IN (SELECT k FROM s WHERE m > 0) RETURNING id
+s1: COMMIT
+== UPDATE WHERE IN by a nestloop beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); ANALYZE t; ANALYZE s
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: SET enable_hashjoin = off; SET enable_mergejoin = off; SET enable_hashagg = off; UPDATE t SET note = note || '+' WHERE k IN (SELECT k FROM s) RETURNING id
+s1: COMMIT
+== UPDATE WHERE EXISTS on two columns by a nestloop beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); ANALYZE t; ANALYZE s
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: SET enable_hashjoin = off; SET enable_mergejoin = off; SET enable_hashagg = off; UPDATE t SET note = note || '+' WHERE EXISTS (SELECT FROM s WHERE s.k = t.k AND s.m > t.amount) RETURNING id
+s1: COMMIT
+== UPDATE, partitioned, WHERE IN beside the join, away
+s0: CREATE TABLE t(id int, k int, amount int, note text) PARTITION BY RANGE (id); CREATE TABLE t1 PARTITION OF t FOR VALUES FROM (0) TO (2); CREATE TABLE t2 PARTITION OF t FOR VALUES FROM (2) TO (100); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: UPDATE t SET note = note || '+' WHERE k IN (SELECT k FROM s) RETURNING id, k
+s1: COMMIT
+== UPDATE, partitioned, WHERE EXISTS between beside amount within
+s0: CREATE TABLE t(id int, k int, amount int, note text) PARTITION BY RANGE (id); CREATE TABLE t1 PARTITION OF t FOR VALUES FROM (0) TO (2); CREATE TABLE t2 PARTITION OF t FOR VALUES FROM (2) TO (100); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET amount = 12 WHERE id = 1
+s2: UPDATE t SET note = note || '+' WHERE EXISTS (SELECT FROM lim WHERE t.amount BETWEEN lo AND hi) RETURNING id, k
+s1: COMMIT
+== UPDATE, partitioned, WHERE IN of an aggregate beside the join, away
+s0: CREATE TABLE t(id int, k int, amount int, note text) PARTITION BY RANGE (id); CREATE TABLE t1 PARTITION OF t FOR VALUES FROM (0) TO (2); CREATE TABLE t2 PARTITION OF t FOR VALUES FROM (2) TO (100); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: UPDATE t SET note = note || '+' WHERE k IN (SELECT max(k) FROM s GROUP BY x) RETURNING id, k
+s1: COMMIT
+== UPDATE, partitioned, WHERE xmin too beside the join, away
+s0: CREATE TABLE t(id int, k int, amount int, note text) PARTITION BY RANGE (id); CREATE TABLE t1 PARTITION OF t FOR VALUES FROM (0) TO (2); CREATE TABLE t2 PARTITION OF t FOR VALUES FROM (2) TO (100); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: UPDATE t SET note = note || '+' WHERE k IN (SELECT k FROM s) AND xmin IS NOT NULL RETURNING id, k
+s1: COMMIT
+== UPDATE, inherited, WHERE IN beside the join, away
+s0: CREATE TABLE t(id int, k int, amount int, note text); CREATE TABLE tc(extra text DEFAULT 'x') INHERITS (t); INSERT INTO tc VALUES (1,1,10,'was'),(2,1,20,'was'); INSERT INTO t VALUES (3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: UPDATE t SET note = note || '+' WHERE k IN (SELECT k FROM s) RETURNING id, k
+s1: COMMIT
+== UPDATE, inherited, WHERE EXISTS between beside amount within
+s0: CREATE TABLE t(id int, k int, amount int, note text); CREATE TABLE tc(extra text DEFAULT 'x') INHERITS (t); INSERT INTO tc VALUES (1,1,10,'was'),(2,1,20,'was'); INSERT INTO t VALUES (3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET amount = 12 WHERE id = 1
+s2: UPDATE t SET note = note || '+' WHERE EXISTS (SELECT FROM lim WHERE t.amount BETWEEN lo AND hi) RETURNING id, k
+s1: COMMIT
+== UPDATE, inherited, WHERE IN of an aggregate beside the join, away
+s0: CREATE TABLE t(id int, k int, amount int, note text); CREATE TABLE tc(extra text DEFAULT 'x') INHERITS (t); INSERT INTO tc VALUES (1,1,10,'was'),(2,1,20,'was'); INSERT INTO t VALUES (3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: UPDATE t SET note = note || '+' WHERE k IN (SELECT max(k) FROM s GROUP BY x) RETURNING id, k
+s1: COMMIT
+== UPDATE, inherited, WHERE xmin too beside the join, away
+s0: CREATE TABLE t(id int, k int, amount int, note text); CREATE TABLE tc(extra text DEFAULT 'x') INHERITS (t); INSERT INTO tc VALUES (1,1,10,'was'),(2,1,20,'was'); INSERT INTO t VALUES (3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: UPDATE t SET note = note || '+' WHERE k IN (SELECT k FROM s) AND xmin IS NOT NULL RETURNING id, k
+s1: COMMIT
+== UPDATE FROM and IN beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: UPDATE t SET note = t.note || '+' || s2.y FROM s2 WHERE t.k IN (SELECT k FROM s) RETURNING t.id, t.k, s2.*
+s1: COMMIT
+== DELETE USING a left join and IN beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: DELETE FROM t USING s j LEFT JOIN s2 ON s2.m = j.m WHERE j.k = t.k AND t.k IN (SELECT k FROM s) RETURNING t.id, j.*, s2.*
+s1: COMMIT
+== UPDATE FROM and EXISTS between beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: UPDATE t SET note = t.note || '+' || s2.y FROM s2 WHERE EXISTS (SELECT FROM lim WHERE t.amount BETWEEN lo AND hi) RETURNING t.id, t.k, s2.*
+s1: COMMIT
+== UPDATE FROM and one in the other beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: UPDATE t SET note = t.note || '+' || s2.y FROM s2 WHERE EXISTS (SELECT FROM s WHERE s.k = t.k AND EXISTS (SELECT FROM s2 WHERE s2.m = s.m)) RETURNING t.id, t.k, s2.*
+s1: COMMIT
+== a generic plan
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s2: SET plan_cache_mode = force_generic_plan; PREPARE u(int) AS UPDATE t SET note = note || '+' WHERE k IN (SELECT k FROM s WHERE x = $1) RETURNING id; EXECUTE u(77)
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: EXECUTE u(1)
+s1: COMMIT
+== a queue, asked twice beside another taker
+s1: BEGIN
+s1: UPDATE q SET state = 'run', tries = tries + 1 WHERE id IN (SELECT id FROM q WHERE state = 'new' ORDER BY id LIMIT 2 FOR UPDATE) RETURNING id, tries
+s2: UPDATE q SET state = 'run', tries = tries + 1 WHERE id IN (SELECT id FROM q WHERE state = 'new' ORDER BY id LIMIT 2 FOR UPDATE) AND state = 'new' RETURNING id, tries
+s1: COMMIT
+== a queue, asked twice beside a change of the jobs
+s1: BEGIN
+s1: UPDATE q SET tries = 7 WHERE id < 3
+s2: UPDATE q SET state = 'run', tries = tries + 1 WHERE id IN (SELECT id FROM q WHERE state = 'new' ORDER BY id LIMIT 2 FOR UPDATE) AND state = 'new' RETURNING id, tries
+s1: COMMIT
+== a queue, asked twice beside jobs done
+s1: BEGIN
+s1: UPDATE q SET state = 'done' WHERE id < 3
+s2: UPDATE q SET state = 'run', tries = tries + 1 WHERE id IN (SELECT id FROM q WHERE state = 'new' ORDER BY id LIMIT 2 FOR UPDATE) AND state = 'new' RETURNING id, tries
+s1: COMMIT
+== a queue, asked twice beside a job renumbered
+s1: BEGIN
+s1: UPDATE q SET id = 100 WHERE id = 1
+s2: UPDATE q SET state = 'run', tries = tries + 1 WHERE id IN (SELECT id FROM q WHERE state = 'new' ORDER BY id LIMIT 2 FOR UPDATE) AND state = 'new' RETURNING id, tries
+s1: COMMIT
+== a queue beside another taker
+s1: BEGIN
+s1: UPDATE q SET state = 'run', tries = tries + 1 WHERE id IN (SELECT id FROM q WHERE state = 'new' ORDER BY id LIMIT 2 FOR UPDATE) RETURNING id, tries
+s2: UPDATE q SET state = 'run', tries = tries + 1 WHERE id IN (SELECT id FROM q WHERE state = 'new' ORDER BY id LIMIT 2 FOR UPDATE)  RETURNING id, tries
+s1: COMMIT
+== a queue beside a change of the jobs
+s1: BEGIN
+s1: UPDATE q SET tries = 7 WHERE id < 3
+s2: UPDATE q SET state = 'run', tries = tries + 1 WHERE id IN (SELECT id FROM q WHERE state = 'new' ORDER BY id LIMIT 2 FOR UPDATE)  RETURNING id, tries
+s1: COMMIT
+== a queue beside jobs done
+s1: BEGIN
+s1: UPDATE q SET state = 'done' WHERE id < 3
+s2: UPDATE q SET state = 'run', tries = tries + 1 WHERE id IN (SELECT id FROM q WHERE state = 'new' ORDER BY id LIMIT 2 FOR UPDATE)  RETURNING id, tries
+s1: COMMIT
+== a queue beside a job renumbered
+s1: BEGIN
+s1: UPDATE q SET id = 100 WHERE id = 1
+s2: UPDATE q SET state = 'run', tries = tries + 1 WHERE id IN (SELECT id FROM q WHERE state = 'new' ORDER BY id LIMIT 2 FOR UPDATE)  RETURNING id, tries
+s1: COMMIT
+== a queue SKIP LOCKED, asked twice beside another taker
+s1: BEGIN
+s1: UPDATE q SET state = 'run', tries = tries + 1 WHERE id IN (SELECT id FROM q WHERE state = 'new' ORDER BY id LIMIT 2 FOR UPDATE SKIP LOCKED) RETURNING id, tries
+s2: UPDATE q SET state = 'run', tries = tries + 1 WHERE id IN (SELECT id FROM q WHERE state = 'new' ORDER BY id LIMIT 2 FOR UPDATE SKIP LOCKED) AND state = 'new' RETURNING id, tries
+s1: COMMIT
+== a queue SKIP LOCKED, asked twice beside a change of the jobs
+s1: BEGIN
+s1: UPDATE q SET tries = 7 WHERE id < 3
+s2: UPDATE q SET state = 'run', tries = tries + 1 WHERE id IN (SELECT id FROM q WHERE state = 'new' ORDER BY id LIMIT 2 FOR UPDATE SKIP LOCKED) AND state = 'new' RETURNING id, tries
+s1: COMMIT
+== a queue SKIP LOCKED, asked twice beside jobs done
+s1: BEGIN
+s1: UPDATE q SET state = 'done' WHERE id < 3
+s2: UPDATE q SET state = 'run', tries = tries + 1 WHERE id IN (SELECT id FROM q WHERE state = 'new' ORDER BY id LIMIT 2 FOR UPDATE SKIP LOCKED) AND state = 'new' RETURNING id, tries
+s1: COMMIT
+== a queue SKIP LOCKED, asked twice beside a job renumbered
+s1: BEGIN
+s1: UPDATE q SET id = 100 WHERE id = 1
+s2: UPDATE q SET state = 'run', tries = tries + 1 WHERE id IN (SELECT id FROM q WHERE state = 'new' ORDER BY id LIMIT 2 FOR UPDATE SKIP LOCKED) AND state = 'new' RETURNING id, tries
+s1: COMMIT
+== a queue SKIP LOCKED beside another taker
+s1: BEGIN
+s1: UPDATE q SET state = 'run', tries = tries + 1 WHERE id IN (SELECT id FROM q WHERE state = 'new' ORDER BY id LIMIT 2 FOR UPDATE SKIP LOCKED) RETURNING id, tries
+s2: UPDATE q SET state = 'run', tries = tries + 1 WHERE id IN (SELECT id FROM q WHERE state = 'new' ORDER BY id LIMIT 2 FOR UPDATE SKIP LOCKED)  RETURNING id, tries
+s1: COMMIT
+== a queue SKIP LOCKED beside a change of the jobs
+s1: BEGIN
+s1: UPDATE q SET tries = 7 WHERE id < 3
+s2: UPDATE q SET state = 'run', tries = tries + 1 WHERE id IN (SELECT id FROM q WHERE state = 'new' ORDER BY id LIMIT 2 FOR UPDATE SKIP LOCKED)  RETURNING id, tries
+s1: COMMIT
+== a queue SKIP LOCKED beside jobs done
+s1: BEGIN
+s1: UPDATE q SET state = 'done' WHERE id < 3
+s2: UPDATE q SET state = 'run', tries = tries + 1 WHERE id IN (SELECT id FROM q WHERE state = 'new' ORDER BY id LIMIT 2 FOR UPDATE SKIP LOCKED)  RETURNING id, tries
+s1: COMMIT
+== a queue SKIP LOCKED beside a job renumbered
+s1: BEGIN
+s1: UPDATE q SET id = 100 WHERE id = 1
+s2: UPDATE q SET state = 'run', tries = tries + 1 WHERE id IN (SELECT id FROM q WHERE state = 'new' ORDER BY id LIMIT 2 FOR UPDATE SKIP LOCKED)  RETURNING id, tries
+s1: COMMIT
+== MERGE ON IN beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: MERGE INTO t USING (VALUES (1),(2)) j(i) ON i = id AND k IN (SELECT k FROM s) WHEN MATCHED THEN UPDATE SET note = note || '+' RETURNING t.*
+s1: COMMIT
+== MERGE WHEN IN beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: MERGE INTO t USING (VALUES (1),(2)) j(i) ON i = id WHEN MATCHED AND k IN (SELECT k FROM s) THEN UPDATE SET note = note || '+' WHEN MATCHED THEN DELETE RETURNING merge_action(), t.*
+s1: COMMIT
+== MERGE WHEN IN beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: MERGE INTO t USING (VALUES (1),(2)) j(i) ON i = id WHEN MATCHED AND k IN (SELECT k FROM s) THEN UPDATE SET note = note || '+' WHEN MATCHED THEN DELETE RETURNING merge_action(), t.*
+s1: COMMIT
+== MERGE ON EXISTS between beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: MERGE INTO t USING (VALUES (1),(2)) j(i) ON i = id AND EXISTS (SELECT FROM lim WHERE t.amount BETWEEN lo AND hi) WHEN MATCHED THEN UPDATE SET note = note || '+' RETURNING t.*
+s1: COMMIT
+== MERGE WHEN EXISTS between beside the join, away
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: MERGE INTO t USING (VALUES (1),(2)) j(i) ON i = id WHEN MATCHED AND EXISTS (SELECT FROM lim WHERE t.amount BETWEEN lo AND hi) THEN UPDATE SET note = note || '+' WHEN MATCHED THEN DELETE RETURNING merge_action(), t.*
+s1: COMMIT
+== MERGE ON EXISTS between beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: MERGE INTO t USING (VALUES (1),(2)) j(i) ON i = id AND EXISTS (SELECT FROM lim WHERE t.amount BETWEEN lo AND hi) WHEN MATCHED THEN UPDATE SET note = note || '+' RETURNING t.*
+s1: COMMIT
+== MERGE WHEN EXISTS between beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: MERGE INTO t USING (VALUES (1),(2)) j(i) ON i = id WHEN MATCHED AND EXISTS (SELECT FROM lim WHERE t.amount BETWEEN lo AND hi) THEN UPDATE SET note = note || '+' WHEN MATCHED THEN DELETE RETURNING merge_action(), t.*
+s1: COMMIT
+== joined to several rows, and one row changed: the first no longer, the second still
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 5 WHERE id = 1
+s2: UPDATE t SET note = t.note || '+' || j.k FROM (VALUES (1),(2)) j(k) WHERE t.id = 1 AND (j.k = t.k OR j.k = 2 AND t.amount < 25) RETURNING t.*
+s1: COMMIT
+== joined to several rows, and one row deleted: the first no longer, the second still
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 5 WHERE id = 1
+s2: DELETE FROM t USING (VALUES (1),(2)) j(k) WHERE t.id = 1 AND (j.k = t.k OR j.k = 2 AND t.amount < 25) RETURNING t.*, j.k
+s1: COMMIT
+== FOR UPDATE beside another column, the outer join found none and finds none
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET amount = 77 WHERE id > 1 AND amount > 20
+s2: SELECT t.id, t.amount, q.* FROM t LEFT JOIN (SELECT v.k, 7 AS seven FROM (VALUES (1),(4)) v(k)) q ON coalesce(q.k, t.k) = t.k ORDER BY t.id FOR UPDATE OF t
+s1: COMMIT
+== MERGE gives the version's own ctid beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: MERGE INTO t USING (VALUES (1),(2)) j(i) ON i = id WHEN MATCHED THEN DELETE RETURNING merge_action(), t.id, t.amount, t.ctid
+s1: COMMIT
+== DELETE gives the version's own ctid beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: DELETE FROM t WHERE k = 1 RETURNING id, amount, ctid
+s1: COMMIT
+== UPDATE gives the version's own ctid beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET amount = 777 WHERE id = 1
+s2: UPDATE t SET note = t.ctid::text WHERE k = 1 RETURNING id, amount, note, ctid
+s1: COMMIT
