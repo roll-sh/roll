@@ -21,6 +21,13 @@ async fn say(t: &Tenant, what: &str) -> Lsn {
     lsn
 }
 
+/// Until its commits go into the node's log: the first two go into the manifest, the third names it there.
+async fn say_abc(t: &Tenant) {
+    for s in ["a", "b", "c"] {
+        say(t, s).await;
+    }
+}
+
 async fn round_trip(objects: Objects) {
     let log = Log::start("n1", objects.clone(), quick()).await.unwrap();
     assert!(matches!(log.open(T).await, Err(Error::NotFound(_))));
@@ -93,9 +100,16 @@ async fn a_former_owner_cannot_store_a_state_either() {
     one.create(T, state(0, &[]), HOUR).await.unwrap();
     let old = one.open(T).await.unwrap().tenant;
     say(&old, "a").await;
-    let mut o = two.open(T).await.unwrap();
+    // One that only reads doesn't keep it from anything, the first that writes does.
+    let (reader, mut o) = (two.open(T).await.unwrap().tenant, node("n3", &b).await.open(T).await.unwrap());
+    say(&old, "b").await;
+    drop(o);
+    o = two.open(T).await.unwrap();
+    assert_eq!(texts(&mut o).await, ["a", "b"]);
+    reader.fenced().await;
+    assert_eq!(say(&o.tenant, "c").await, 3);
     assert!(matches!(old.advance(state(1, &[])).await, Err(Error::Fenced(_))));
-    assert_eq!(texts(&mut o).await, ["a"]);
+    old.fenced().await;
 }
 
 #[tokio::test]
@@ -103,14 +117,26 @@ async fn opening_again_in_the_same_process_fences_the_first_handle() {
     let b = Bucket::new(4, Faults::default());
     let log = node("n1", &b).await;
     log.create(T, state(0, &[]), HOUR).await.unwrap();
-    let first = log.open(T).await.unwrap().tenant;
-    say(&first, "a").await;
-    let mut o = log.open(T).await.unwrap();
-    assert_eq!(texts(&mut o).await, ["a"]);
-    first.fenced().await;
-    say(&o.tenant, "b").await;
-    drop(first);
-    say(&o.tenant, "c").await;
+    // With its commits in the manifest, and in the log.
+    for (n, had) in [1, 5].into_iter().zip([0, 2]) {
+        let first = log.open(T).await.unwrap().tenant;
+        for i in 0..n {
+            say(&first, &i.to_string()).await;
+        }
+        let mut o = log.open(T).await.unwrap();
+        assert_eq!(texts(&mut o).await.len(), had + n);
+        first.fenced().await;
+        say(&o.tenant, "x").await;
+        drop(first);
+        say(&o.tenant, "y").await;
+        o.tenant.close().await.unwrap();
+        // Two of each round are new to the next.
+        if n == 1 {
+            let mut o = log.open(T).await.unwrap();
+            assert_eq!(texts(&mut o).await, ["0", "x", "y"]);
+            o.tenant.advance(state(1, &[])).await.unwrap();
+        }
+    }
 }
 
 #[tokio::test]
@@ -218,31 +244,34 @@ async fn a_frame_is_acknowledged_only_with_those_before_it() {
         one.create(id, state(0, &[]), HOUR).await.unwrap();
     }
     let (lost, t) = (one.open(T).await.unwrap().tenant, one.open("sqlite/other").await.unwrap().tenant);
+    for t in [&lost, &t] {
+        say_abc(t).await;
+    }
     // The first segment is on its way for long, the second is stored.
     first.hold(Some("/0000000000000001.zst"));
     lost.append(&[b"lost"]).unwrap();
-    t.append(&[b"a"]).unwrap();
+    t.append(&[b"d"]).unwrap();
     tokio::time::sleep(Duration::from_millis(30)).await;
-    let b2 = t.append(&[b"b"]).unwrap();
+    let b2 = t.append(&[b"e"]).unwrap();
     while b.objects().list("dblog/seg/").await.unwrap().is_empty() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     tokio::time::sleep(Duration::from_millis(30)).await;
     assert!(tokio::time::timeout(Duration::from_millis(30), t.durable(b2)).await.is_err(), "acknowledged with a frame before it on its way");
     // Another node takes one tenant: its fence gets the first segment's number.
-    assert_eq!(texts(&mut two.open(T).await.unwrap()).await.len(), 0);
+    assert_eq!(texts(&mut two.open(T).await.unwrap()).await, ["a", "b", "c"]);
     // Were the node to die now, neither frame of the other tenant counts.
     two.branch("sqlite/other", "sqlite/then", At::Now, HOUR).await.unwrap();
-    assert_eq!(texts(&mut two.open("sqlite/then").await.unwrap()).await.len(), 0);
+    assert_eq!(texts(&mut two.open("sqlite/then").await.unwrap()).await, ["a", "b", "c"]);
     // What the fence kept out goes up again, behind the second segment. Until it's there the second's
     // frame isn't acknowledged either.
     first.hold(Some("/0000000000000003.zst"));
     assert!(tokio::time::timeout(Duration::from_millis(100), t.durable(b2)).await.is_err(), "acknowledged with a frame before it on its way again");
     first.hold(None);
     tokio::time::timeout(Duration::from_secs(10), t.durable(b2)).await.unwrap().unwrap();
-    assert!(matches!(lost.durable(1).await, Err(Error::Fenced(_))));
+    assert!(matches!(lost.durable(4).await, Err(Error::Fenced(_))));
     first.die();
-    assert_eq!(texts(&mut two.open("sqlite/other").await.unwrap()).await, ["a", "b"]);
+    assert_eq!(texts(&mut two.open("sqlite/other").await.unwrap()).await, ["a", "b", "c", "d", "e"]);
 }
 
 #[tokio::test]
@@ -254,7 +283,8 @@ async fn a_branch_of_a_tenant_closed_meanwhile_misses_nothing() {
         one.create(id, state(0, &[]), HOUR).await.unwrap();
     }
     let (t, other) = (one.open(T).await.unwrap().tenant, one.open("sqlite/other").await.unwrap().tenant);
-    say(&t, "a").await;
+    say_abc(&t).await;
+    say(&t, "d").await;
     // It has read that the tenant is open, and is about to look into the owner's log.
     slow.hold(Some("dblog/idx"));
     let branch = tokio::spawn(async move { two.branch(T, "sqlite/b", At::Now, HOUR).await.map(|()| two) });
@@ -269,5 +299,38 @@ async fn a_branch_of_a_tenant_closed_meanwhile_misses_nothing() {
     }
     slow.hold(None);
     let two = branch.await.unwrap().unwrap();
-    assert_eq!(texts(&mut two.open("sqlite/b").await.unwrap()).await, ["a"]);
+    assert_eq!(texts(&mut two.open("sqlite/b").await.unwrap()).await, ["a", "b", "c", "d"]);
+}
+
+#[tokio::test]
+async fn a_first_commit_whose_answer_is_lost_is_stored_once() {
+    let b = Bucket::new(9, Faults::default());
+    let (one, two) = (node("n1", &b).await, node("n2", &b).await);
+    one.create(T, state(0, &[]), HOUR).await.unwrap();
+    let t = one.open(T).await.unwrap().tenant;
+    b.faults.lock().unanswered = 1.0;
+    let lsn = t.append(&[b"a"]).unwrap();
+    // It is there, but the owner can't know. Someone changes the retention on top of it.
+    while !String::from_utf8(b.objects().get("dblog/t/sqlite/a/manifest.json").await.unwrap().unwrap().to_vec()).unwrap().contains("pieces") {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let _ = two.set_retention(T, Duration::from_secs(60)).await;
+    b.faults.lock().unanswered = 0.0;
+    t.durable(lsn).await.unwrap();
+    say(&t, "b").await;
+    t.close().await.unwrap();
+    assert_eq!(texts(&mut two.open(T).await.unwrap()).await, ["a", "b"]);
+}
+
+#[tokio::test]
+async fn of_two_that_opened_it_the_first_to_write_has_it() {
+    let b = Bucket::new(10, Faults::default());
+    let (one, two) = (node("n1", &b).await, node("n2", &b).await);
+    one.create(T, state(0, &[]), HOUR).await.unwrap();
+    let (mine, theirs) = (one.open(T).await.unwrap().tenant, two.open(T).await.unwrap().tenant);
+    assert_eq!(say(&theirs, "a").await, 1);
+    let lsn = mine.append(&[b"never"]).unwrap();
+    assert!(matches!(mine.durable(lsn).await, Err(Error::Fenced(_))));
+    theirs.close().await.unwrap();
+    assert_eq!(texts(&mut one.open(T).await.unwrap()).await, ["a"]);
 }

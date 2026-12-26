@@ -43,6 +43,13 @@ async fn a_second_of(n: usize) -> (u64, usize) {
         log.create(&format!("kv/{i}"), state(0, &[]), Duration::ZERO).await.unwrap();
         open.push(log.open(&format!("kv/{i}")).await.unwrap().tenant);
     }
+    // The first commits of a wake go into the manifest, each by itself.
+    futures::future::join_all(open.iter().map(|t| async move {
+        for _ in 0..3 {
+            t.durable(t.append(&[b"a small commit"]).unwrap()).await.unwrap();
+        }
+    }))
+    .await;
     let (before, end) = (log.stats().puts, Instant::now() + Duration::from_secs(1));
     let commits = futures::future::join_all(open.iter().map(|t| async move {
         let mut n = 0;
@@ -65,30 +72,57 @@ async fn a_hundred_busy_databases_upload_no_more_than_one() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_idle_node_asks_nothing_and_waking_takes_two_round_trips() {
+async fn an_idle_node_asks_nothing_and_a_wake_costs_what_it_stores() {
     let b = Bucket::new(2, Faults { jitter: Duration::ZERO, ..S3 });
     let log = node(&b).await;
     log.create("kv/a", state(0, &[]), Duration::ZERO).await.unwrap();
     let t = log.open("kv/a").await.unwrap().tenant;
     // A first commit waits for its own upload only.
-    let began = Instant::now();
+    let (began, puts) = (Instant::now(), log.stats().puts);
     t.durable(t.append(&[b"x"]).unwrap()).await.unwrap();
     assert!(began.elapsed() < Duration::from_millis(30), "{:?}", began.elapsed());
+    assert_eq!(log.stats().puts - puts, 1);
     let before = log.stats();
     tokio::time::sleep(Duration::from_secs(60)).await;
     assert_eq!(log.stats(), before);
     assert_eq!(tokio::runtime::Handle::current().metrics().num_alive_tasks(), 0);
     t.close().await.unwrap();
-    let before = log.stats();
-    let (began, mut found) = (Instant::now(), None);
-    let mut o = log.open_with("kv/a", |_| found = Some(began.elapsed())).await.unwrap();
+    // It had nothing to say.
+    assert_eq!(log.stats(), before);
+    let began = Instant::now();
+    let mut o = log.open("kv/a").await.unwrap();
     let opened = began.elapsed();
     assert_eq!(frames(&mut o).await.len(), 1);
     // What it hadn't stored in objects of its own came with the manifest.
     assert_eq!(began.elapsed(), opened);
-    assert!(found.unwrap() < Duration::from_millis(30) && opened < Duration::from_millis(60), "{found:?} {opened:?}");
+    assert!(opened < Duration::from_millis(30), "{opened:?}");
+    o.tenant.close().await.unwrap();
     let now = log.stats();
-    assert_eq!((now.gets - before.gets, now.puts - before.puts, now.lists - before.lists), (1, 1, 0));
+    assert_eq!((now.gets - before.gets, now.puts - before.puts, now.lists - before.lists), (1, 0, 0));
+}
+
+#[tokio::test]
+async fn collecting_garbage_reads_nothing_of_those_that_sleep() {
+    let b = Bucket::new(4, Faults::default());
+    let log = Log::start("n", b.objects(), LogConfig { quarantine: Duration::ZERO, ..quick() }).await.unwrap();
+    for i in 0..200 {
+        let id = format!("kv/{i}");
+        log.create(&id, state(0, &[]), Duration::ZERO).await.unwrap();
+        let t = log.open(&id).await.unwrap().tenant;
+        // More than one commit's worth, for some of it to have been in the log.
+        for n in 0..1 + i % 5 {
+            t.durable(t.append(&[&[n as u8]]).unwrap()).await.unwrap();
+        }
+        t.close().await.unwrap();
+    }
+    for _ in 0..3 {
+        log.collect_garbage().await.unwrap();
+    }
+    assert_eq!(log.objects().list("dblog/seg/").await.unwrap(), []);
+    let before = log.stats();
+    assert_eq!(log.collect_garbage().await.unwrap(), 0);
+    let now = log.stats();
+    assert_eq!((now.gets - before.gets, now.puts - before.puts, now.lists - before.lists), (1, 0, 2));
 }
 
 #[tokio::test(start_paused = true)]

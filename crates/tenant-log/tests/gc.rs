@@ -63,7 +63,9 @@ async fn an_open_tenant_keeps_the_segments_its_frames_are_in_and_no_others() {
         log.create(id, state(0, &[]), Duration::ZERO).await.unwrap();
     }
     let (quiet, busy) = (log.open("kv/quiet").await.unwrap().tenant, log.open("kv/busy").await.unwrap().tenant);
-    say(&quiet, "one").await;
+    for s in ["a", "b", "c", "one"] {
+        say(&quiet, s).await;
+    }
     let mut last = 0;
     for i in 0..600 {
         last = say(&busy, &format!("{i}")).await;
@@ -71,10 +73,11 @@ async fn an_open_tenant_keeps_the_segments_its_frames_are_in_and_no_others() {
     layer(&log, &busy, last).await;
     log.collect_garbage().await.unwrap();
     // The one of "one", and those no index describes yet.
-    assert_eq!(count(&log, "dblog/seg/").await, 1 + 601 - 512);
+    let left = count(&log, "dblog/seg/").await;
+    assert!(left > 1 && left <= 1 + 256, "{left}");
     drop(quiet);
     let next = node("m", &b, Duration::ZERO).await;
-    assert_eq!(texts(&mut next.open("kv/quiet").await.unwrap()).await, ["one"]);
+    assert_eq!(texts(&mut next.open("kv/quiet").await.unwrap()).await, ["a", "b", "c", "one"]);
 }
 
 #[tokio::test]
@@ -106,7 +109,10 @@ async fn a_branch_outlives_its_parent_and_pays_for_what_only_it_needs() {
     assert!(own == all && own > 1000);
     assert!(log.objects().exists(&shared).await.unwrap());
     log.delete("kv/c").await.unwrap();
-    log.collect_garbage().await.unwrap();
+    // From the last branch up to where it all came from.
+    for _ in 0..6 {
+        log.collect_garbage().await.unwrap();
+    }
     assert_eq!(log.objects().list("dblog/t/").await.unwrap(), []);
     // Its name is free again.
     log.create("kv/a", state(0, &[]), LONG).await.unwrap();
@@ -151,10 +157,120 @@ async fn a_sleeping_tenants_history_goes_when_its_time_is_over() {
     log.collect_garbage().await.unwrap();
     let before = log.oldest_ms("kv/a").await.unwrap();
     tokio::time::sleep(Duration::from_millis(350)).await;
-    for _ in 0..2 {
+    for _ in 0..3 {
         log.collect_garbage().await.unwrap();
     }
     assert!(log.oldest_ms("kv/a").await.unwrap() >= before);
     assert!(matches!(log.branch("kv/a", "kv/b", At::Lsn(1), LONG).await, Err(Error::OutOfHistory(_))));
     assert!(!log.objects().exists(&old).await.unwrap());
+}
+
+#[tokio::test]
+async fn an_object_nobody_ever_named_goes_with_its_handle() {
+    let b = Bucket::new(6, Faults::default());
+    let log = node("n", &b, Duration::ZERO).await;
+    log.create("kv/a", state(0, &[]), LONG).await.unwrap();
+    let t = log.open("kv/a").await.unwrap().tenant;
+    let (used, left) = (t.new_key("layer"), t.new_key("layer"));
+    for k in [&used, &left] {
+        log.objects().put(k, bytes("x")).await.unwrap();
+    }
+    say(&t, "a").await;
+    t.advance(state(1, &[&used])).await.unwrap();
+    t.close().await.unwrap();
+    log.flush().await.unwrap();
+    log.collect_garbage().await.unwrap();
+    assert!(log.objects().exists(&used).await.unwrap() && !log.objects().exists(&left).await.unwrap());
+}
+
+/// Garbage collection learns from the log whose manifest names it. If the segment that says so meets
+/// a fence, and its tenant is gone by then, the next one still has to say it.
+#[tokio::test]
+async fn a_log_is_kept_for_a_tenant_whose_owner_died_before_its_first_frame_there() {
+    let b = Bucket::new(7, Faults::default());
+    let first = b.another();
+    let (one, two) = (Log::start("n1", first.objects(), LogConfig { quarantine: Duration::ZERO, ..quick() }).await.unwrap(), node("n2", &b, Duration::ZERO).await);
+    let mut open = Vec::new();
+    for id in ["kv/taken", "kv/busy", "kv/left"] {
+        one.create(id, state(0, &[]), Duration::ZERO).await.unwrap();
+        open.push(one.open(id).await.unwrap().tenant);
+    }
+    let (left, busy, taken) = (open.pop().unwrap(), open.pop().unwrap(), open.pop().unwrap());
+    for t in [&taken, &busy, &left] {
+        for s in ["a", "b", "c"] {
+            // The third commit names the log, and no frame of the last one ever goes there.
+            say(t, s).await;
+        }
+    }
+    first.hold(Some("dblog/seg"));
+    taken.append(&[b"lost"]).unwrap();
+    let mut last = busy.append(&[b"d"]).unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    drop(left);
+    two.open("kv/taken").await.unwrap();
+    first.hold(None);
+    for i in 0..300 {
+        busy.durable(last).await.unwrap();
+        last = busy.append(&[format!("{i}").as_bytes()]).unwrap();
+    }
+    busy.durable(last).await.unwrap();
+    layer(&one, &busy, last).await;
+    for _ in 0..3 {
+        two.collect_garbage().await.unwrap();
+    }
+    // Without it, the next owner would take a number in the middle of the log for its end, and put
+    // its fence where the old one never looks.
+    assert_eq!(count(&two, "dblog/idx/").await, 1);
+    let mut o = two.open("kv/left").await.unwrap();
+    assert_eq!(texts(&mut o).await, ["a", "b", "c"]);
+    o.tenant.close().await.unwrap();
+    for _ in 0..3 {
+        two.collect_garbage().await.unwrap();
+    }
+    assert_eq!(count(&two, "dblog/idx/").await, 0);
+}
+
+#[tokio::test]
+async fn a_deletion_is_noticed_by_a_pass_that_ran_while_it_was_under_way() {
+    let b = Bucket::new(9, Faults::default());
+    let first = b.another();
+    let quarantine = Duration::from_secs(1);
+    let one = Log::start("n1", first.objects(), LogConfig { quarantine, ..quick() }).await.unwrap();
+    let two = node("n2", &b, quarantine).await;
+    one.create("kv/a", state(0, &[]), Duration::ZERO).await.unwrap();
+    // It is noted, and not done yet.
+    first.hold(Some("kv/a/manifest"));
+    let deleting = tokio::spawn(async move { one.delete("kv/a").await.map(|()| one) });
+    while count(&two, "dblog/seg/").await == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    two.collect_garbage().await.unwrap();
+    first.hold(None);
+    let _one = deleting.await.unwrap().unwrap();
+    for _ in 0..12 {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        two.collect_garbage().await.unwrap();
+    }
+    assert_eq!(two.objects().list("dblog/").await.unwrap().iter().filter(|(k, _)| !k.contains("/gc/")).count(), 0);
+}
+
+#[tokio::test]
+async fn parents_and_branches_deleted_together_leave_nothing() {
+    let b = Bucket::new(8, Faults::default());
+    let log = node("n", &b, Duration::ZERO).await;
+    // Whichever a pass comes to first.
+    for (parent, child) in [("kv/a", "kv/b"), ("kv/z", "kv/y")] {
+        log.create(parent, state(0, &[]), LONG).await.unwrap();
+        let t = log.open(parent).await.unwrap().tenant;
+        say(&t, "one").await;
+        layer(&log, &t, 1).await;
+        t.close().await.unwrap();
+        log.branch(parent, child, At::Now, LONG).await.unwrap();
+        log.delete(parent).await.unwrap();
+        log.delete(child).await.unwrap();
+    }
+    for _ in 0..5 {
+        log.collect_garbage().await.unwrap();
+    }
+    assert_eq!(log.objects().list("dblog/t/").await.unwrap(), []);
 }

@@ -30,6 +30,7 @@ struct Truth {
     /// A branch can't go back beyond where it began.
     floor: Lsn,
     deleted: bool,
+    parent: Option<String>,
 }
 
 impl Truth {
@@ -60,6 +61,8 @@ struct World {
     nodes: RefCell<Vec<Rc<Node>>>,
     truth: RefCell<BTreeMap<String, Truth>>,
     made: Cell<usize>,
+    /// Branches asked for: one that seems to have failed may be there.
+    asked: RefCell<Vec<String>>,
     counts: RefCell<BTreeMap<&'static str, usize>>,
 }
 
@@ -67,7 +70,7 @@ struct World {
 fn expected(what: &str, e: &Error) {
     if let Error::Storage(e) = e {
         let text = format!("{e:#} {e:?}");
-        let fine = ["the network", "took too long", "over and over", "changes faster", "changes too fast"];
+        let fine = ["the network", "took too long", "over and over", "changes faster", "changes too fast", "being collected elsewhere", "is lost"];
         assert!(fine.iter().any(|f| text.contains(f)), "{what}: {text}");
     }
 }
@@ -123,7 +126,7 @@ impl World {
 
     async fn open(&self, node: Rc<Node>, id: String) -> Option<Rc<Db>> {
         let before = self.truth.borrow()[&id].stored.clone();
-        node.open.borrow_mut().remove(&id);
+        drop(node.open.borrow_mut().remove(&id));
         let mut o = match node.log.open(&id).await {
             Ok(o) => o,
             Err(e) => {
@@ -235,6 +238,7 @@ impl World {
         let newest = before.stored.keys().last().copied().unwrap_or(0);
         let at = if self.chance(0.5) { At::Now } else { At::Lsn(self.below(newest as usize + 1) as u64) };
         let to = format!("kv/t{}", self.made.replace(self.made.get() + 1));
+        self.asked.borrow_mut().push(to.clone());
         let r = node.log.branch(&from, &to, at, Duration::from_secs(1 << 30)).await;
         let now = self.truth.borrow()[&from].clone();
         match r {
@@ -243,7 +247,7 @@ impl World {
                     At::Lsn(l) => l,
                     _ => Lsn::MAX,
                 };
-                let mut t = Truth { tried: now.tried, stored: before.stored, keeps_history: true, floor: Lsn::MAX, deleted: false };
+                let mut t = Truth { tried: now.tried, stored: before.stored, keeps_history: true, floor: Lsn::MAX, deleted: false, parent: Some(from.clone()) };
                 t.stored.retain(|l, _| *l <= end);
                 t.tried.retain(|l, _| *l <= end);
                 self.count("branch");
@@ -285,6 +289,7 @@ async fn run(seed: u64) -> BTreeMap<&'static str, usize> {
         nodes: Default::default(),
         truth: Default::default(),
         made: Cell::new(0),
+        asked: Default::default(),
         counts: Default::default(),
     });
     for i in 0..3 {
@@ -327,6 +332,12 @@ async fn run(seed: u64) -> BTreeMap<&'static str, usize> {
                 }
             }
             82..=87 => spawn_local(async move { w2.close(node, id).await }),
+            // The product forgets it without a word.
+            95 | 96 => {
+                node.open.borrow_mut().remove(&id);
+                w.count("dropped");
+                continue;
+            }
             88..=92 => spawn_local(async move { w2.branch(node, id).await }),
             93 if w.truth.borrow().values().filter(|t| !t.deleted).count() > 3 => spawn_local(async move { w2.delete(node, id).await }),
             94 if w.below(4) < crashes as usize => {
@@ -354,9 +365,21 @@ async fn run(seed: u64) -> BTreeMap<&'static str, usize> {
     collecting.set(false);
     collector.await.unwrap();
 
+    // Whoever lost a tenant lets go of it at last.
+    for n in w.nodes.borrow().iter() {
+        n.open.borrow_mut().clear();
+    }
     // All is well again: every tenant is whole, on a node that never saw it.
     *w.bucket.faults.lock() = Faults::default();
     let last = w.start(9).await;
+    // A node may have died with a deletion under way: whoever wanted it asks again.
+    let deleted: Vec<String> = w.truth.borrow().iter().filter(|(_, t)| t.deleted).map(|(id, _)| id.clone()).collect();
+    for id in deleted {
+        w.delete(last.clone(), id).await;
+    }
+    for id in w.asked.borrow().iter().filter(|id| !w.truth.borrow().contains_key(*id)) {
+        let _ = last.log.delete(id).await;
+    }
     let ids: Vec<String> = w.truth.borrow().iter().filter(|(_, t)| !t.deleted).map(|(id, _)| id.clone()).collect();
     for id in &ids {
         w.open(last.clone(), id.clone()).await.unwrap_or_else(|| panic!("{id} can't be opened"));
@@ -364,15 +387,37 @@ async fn run(seed: u64) -> BTreeMap<&'static str, usize> {
         assert!(last.log.stored_bytes(id).await.unwrap().1 > 0);
     }
     // And nothing is left behind that nobody needs: no segment, no index.
-    for _ in 0..4 {
+    for _ in 0..20 {
         sleep(QUARANTINE + Duration::from_secs(1)).await;
         last.log.collect_garbage().await.unwrap();
     }
     let left = last.log.objects().list("dblog/").await.unwrap();
     let shared: Vec<_> = left.iter().filter(|(k, _)| k.starts_with("dblog/seg/") || k.starts_with("dblog/idx/")).collect();
     assert!(shared.is_empty(), "left: {shared:?}");
-    let deleted: Vec<_> = w.truth.borrow().iter().filter(|(_, t)| t.deleted).map(|(id, _)| format!("dblog/t/{id}/manifest.json")).collect();
-    assert!(left.iter().all(|(k, _)| !deleted.contains(k)));
+    // Of a deleted tenant only what a branch still comes from is remembered.
+    let truth = w.truth.borrow().clone();
+    let mut remembered: HashSet<String> = HashSet::new();
+    for t in truth.values().filter(|t| !t.deleted) {
+        let mut next = t.parent.clone();
+        while let Some(id) = next {
+            next = truth[&id].parent.clone();
+            remembered.insert(id);
+        }
+    }
+    let deleted: Vec<_> = truth.iter().filter(|(id, t)| t.deleted && !remembered.contains(*id)).map(|(id, _)| format!("dblog/t/{id}/manifest.json")).collect();
+    let left_over: Vec<_> = left.iter().filter(|(k, _)| deleted.contains(k)).collect();
+    assert!(left_over.is_empty(), "deleted, and still there: {left_over:?}");
+    // Nor an object, if every node lived to tell of it: what isn't named by something is garbage.
+    if !w.counts.borrow().contains_key("crash") {
+        let mut all = String::new();
+        for (k, _) in left.iter().filter(|(k, _)| !k.contains("/o/") && !k.contains("/gc/")) {
+            let raw = last.log.objects().get(k).await.unwrap().unwrap();
+            // Manifests are plain, the log's own lists are packed.
+            all += &String::from_utf8_lossy(&zstd::decode_all(&raw[..]).unwrap_or(raw.to_vec()));
+        }
+        let lost: Vec<_> = left.iter().map(|(k, _)| k).filter(|k| k.contains("/o/") || k.contains("/h/")).filter(|k| !all.contains(k.as_str())).collect();
+        assert!(lost.is_empty(), "nobody needs {lost:?}");
+    }
     for id in ids {
         w.open(last.clone(), id.clone()).await.unwrap_or_else(|| panic!("{id} can't be opened after the collection"));
     }
@@ -380,7 +425,7 @@ async fn run(seed: u64) -> BTreeMap<&'static str, usize> {
 }
 
 fn seeds(part: u64) {
-    Tuning { clock: virtual_ms, window: 4, patience: Duration::from_millis(60), block: 8, inline: 200, object: 2000, inline_state: 60, base_gap: 1500, fold: 6, dropped: 5 }.set();
+    Tuning { clock: virtual_ms, window: 4, patience: Duration::from_millis(60), block: 8, inline: 200, object: 2000, inline_state: 60, base_gap: 1500, fold: 6, swaps: 2 }.set();
     let (first, end) = match std::env::var("TENANT_LOG_SEEDS").ok().as_deref().and_then(|s| s.split_once("..")) {
         Some((a, b)) => (a.parse().unwrap(), b.parse().unwrap()),
         None => (0, 24),

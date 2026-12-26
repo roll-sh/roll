@@ -87,6 +87,12 @@ async fn row(n: usize, every: u64, slow: usize) {
         log.create(&format!("kv/{i}"), state(0, &[]), Duration::ZERO).await.unwrap();
         open.push(log.open(&format!("kv/{i}")).await.unwrap().tenant);
     }
+    // Past the first commits of a wake, which go into the manifests one by one.
+    for t in &open {
+        for _ in 0..3 {
+            t.durable(t.append(&[&[7; 200]]).unwrap()).await.unwrap();
+        }
+    }
     *b.faults.lock() = Faults { slow: slow as f64 / 100.0, ..s3() };
     let took = Duration::from_secs(if every >= 10_000 { 120 } else { 20 });
     let (before, end) = (log.stats(), Instant::now() + took);
@@ -123,27 +129,45 @@ async fn wake() {
     let b = Bucket::new(8, s3());
     let log = Log::start("n", b.objects(), LogConfig::default()).await.unwrap();
     log.create("kv/a", state(0, &[]), Duration::from_secs(86_400)).await.unwrap();
-    let (n, before, began) = (200, log.stats(), Instant::now());
+    let (n, before, began) = (50, log.stats(), Instant::now());
     for _ in 0..n {
         let t = log.open("kv/a").await.unwrap().tenant;
         t.durable(t.append(&[&[7; 200]]).unwrap()).await.unwrap();
         t.close().await.unwrap();
     }
     println!("wake, commit, sleep: {} ms, ${:.2} a million", began.elapsed().as_millis() / n, dollars(before, log.stats()) / n as f64 * 1e6);
-    let ids: Vec<String> = (0..2000).map(|i| format!("kv/crashed-{i}")).collect();
+    let (before, began) = (log.stats(), Instant::now());
+    for _ in 0..n {
+        log.open("kv/a").await.unwrap().tenant.close().await.unwrap();
+    }
+    println!("wake, read, sleep: {} ms, ${:.2} a million", began.elapsed().as_millis() / n, dollars(before, log.stats()) / n as f64 * 1e6);
+    for commits in [2, 3, 5, 20] {
+        let before = log.stats();
+        for _ in 0..10 {
+            let t = log.open("kv/a").await.unwrap().tenant;
+            for _ in 0..commits {
+                t.durable(t.append(&[&[7; 200]]).unwrap()).await.unwrap();
+            }
+            t.close().await.unwrap();
+        }
+        println!("wake, {commits} commits one after the other, sleep, on an idle node: ${:.2} a million wakes", dollars(before, log.stats()) / 10.0 * 1e6);
+    }
+    let ids: Vec<String> = (0..500).map(|i| format!("kv/crashed-{i}")).collect();
     for id in &ids {
         log.create(id, state(0, &[]), Duration::ZERO).await.unwrap();
     }
     let open = futures::future::join_all(ids.iter().map(|id| log.open(id))).await;
-    for t in &open {
-        t.as_ref().unwrap().tenant.append(&[b"x"]).unwrap();
+    for _ in 0..4 {
+        for t in &open {
+            t.as_ref().unwrap().tenant.append(&[b"x"]).unwrap();
+        }
+        log.flush().await.unwrap();
     }
-    log.flush().await.unwrap();
     let next = Log::start("m", b.objects(), LogConfig::default()).await.unwrap();
     let began = Instant::now();
     for o in futures::future::join_all(ids.iter().map(|id| next.open(id))).await {
-        assert_eq!(frames(&mut o.unwrap()).await.len(), 1);
+        assert_eq!(frames(&mut o.unwrap()).await.len(), 4);
     }
     let s = next.stats();
-    println!("2,000 databases taken from a node: {} ms, {} PUTs, {} GETs, {} LISTs", began.elapsed().as_millis(), s.puts, s.gets, s.lists);
+    println!("500 databases taken from a node: {} ms, {} PUTs, {} GETs, {} LISTs", began.elapsed().as_millis(), s.puts, s.gets, s.lists);
 }
