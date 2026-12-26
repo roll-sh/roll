@@ -162,3 +162,62 @@ async fn a_commit_that_the_next_owner_has_is_not_told_as_refused() {
     let told = t.durable(lsn).await;
     assert!(told.is_ok() || has.is_empty(), "stored ({has:?}), and told as {told:?}");
 }
+
+/// As cost.rs's test of a load, but the small one asks `ready` before it appends, as sqlite-store does.
+#[tokio::test(start_paused = true)]
+async fn a_load_does_not_hold_up_those_who_ask_for_room() {
+    let b = Bucket::new(3, Faults { latency: Duration::from_millis(25), jitter: Duration::from_millis(10), speed: 1_600_000, ..Default::default() });
+    let log = Log::start("n", b.objects(), LogConfig { flush_bytes: 80 << 10, max_pending_bytes: 1280 << 10, ..Default::default() }).await.unwrap();
+    for id in ["kv/load", "kv/small"] {
+        log.create(id, state(0, &[]), Duration::ZERO).await.unwrap();
+    }
+    let (load, small) = (log.open("kv/load").await.unwrap().tenant, log.open("kv/small").await.unwrap().tenant);
+    let loading = async {
+        loop {
+            load.ready().await.unwrap();
+            load.append(&[&std::array::from_fn::<u8, 4096, _>(|_| rand::random())]).unwrap();
+        }
+    };
+    let committing = async {
+        let mut worst = Duration::ZERO;
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let began = tokio::time::Instant::now();
+            let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                small.ready().await.unwrap();
+                small.durable(small.append(&[b"a small commit"]).unwrap()).await.unwrap();
+            })
+            .await;
+            worst = worst.max(began.elapsed());
+        }
+        worst
+    };
+    tokio::select! {
+        _ = loading => unreachable!(),
+        worst = committing => assert!(worst < Duration::from_millis(300), "{worst:?}"),
+    }
+}
+
+/// sqlite-control asks `stored_bytes` at every close, also of a database that was only read.
+#[tokio::test]
+async fn letting_go_of_a_branch_does_not_ask_for_all_its_siblings() {
+    let b = Bucket::new(7, Faults::default());
+    let log = Log::start("n", b.objects(), quick()).await.unwrap();
+    log.create("kv/a", state(0, &[]), HOUR).await.unwrap();
+    let t = log.open("kv/a").await.unwrap().tenant;
+    say(&t, "a").await;
+    let key = t.new_key("layer");
+    log.objects().put(&key, bytes("x")).await.unwrap();
+    t.advance(state(1, &[&key])).await.unwrap();
+    for i in 0..100 {
+        log.branch("kv/a", &format!("kv/b{i}"), At::Now, HOUR).await.unwrap();
+    }
+    let before = log.stats();
+    log.open("kv/b0").await.unwrap().tenant.close().await.unwrap();
+    let read = log.stats();
+    log.stored_bytes("kv/b0").await.unwrap();
+    let asked = log.stats();
+    let of = |a: Stats, b: Stats| (b.gets - a.gets, b.puts - a.puts, b.lists - a.lists);
+    println!("a wake that reads: {:?} (GET, PUT, LIST); stored_bytes after it: {:?}", of(before, read), of(read, asked));
+    assert!(asked.lists - read.lists <= 1, "{} lists", asked.lists - read.lists);
+}

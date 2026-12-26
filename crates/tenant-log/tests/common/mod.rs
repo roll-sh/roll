@@ -37,6 +37,9 @@ pub struct Bucket {
     rng: Mutex<StdRng>,
     dead: tokio::sync::watch::Sender<bool>,
     hold: tokio::sync::watch::Sender<Option<String>>,
+    /// Creates on their way, by key. S3 answers 409 to one that meets another (ConditionalRequestConflict).
+    pub conflicts: std::sync::atomic::AtomicBool,
+    creating: Mutex<std::collections::HashSet<String>>,
 }
 
 impl std::fmt::Display for Bucket {
@@ -47,13 +50,13 @@ impl std::fmt::Display for Bucket {
 
 impl Bucket {
     pub fn new(seed: u64, faults: Faults) -> Arc<Self> {
-        Arc::new(Self { inner: Arc::new(InMemory::new()), faults: Arc::new(Mutex::new(faults)), rng: Mutex::new(StdRng::seed_from_u64(seed)), dead: Default::default(), hold: Default::default() })
+        Arc::new(Self { inner: Arc::new(InMemory::new()), faults: Arc::new(Mutex::new(faults)), rng: Mutex::new(StdRng::seed_from_u64(seed)), dead: Default::default(), hold: Default::default(), conflicts: Default::default(), creating: Default::default() })
     }
 
     /// The same objects over a connection of its own, which can [`Bucket::die`].
     pub fn another(&self) -> Arc<Self> {
         let rng = StdRng::seed_from_u64(self.rng.lock().r#gen());
-        Arc::new(Self { inner: self.inner.clone(), faults: self.faults.clone(), rng: Mutex::new(rng), dead: Default::default(), hold: Default::default() })
+        Arc::new(Self { inner: self.inner.clone(), faults: self.faults.clone(), rng: Mutex::new(rng), dead: Default::default(), hold: Default::default(), conflicts: Default::default(), creating: Default::default() })
     }
 
     /// Writes and lists of this connection whose key has `what` in it wait until it's `None`.
@@ -133,6 +136,12 @@ impl ObjectStore for Bucket {
         self.travel().await;
         let f = *self.faults.lock();
         self.held(location).await;
+        let create = matches!(opts.mode, object_store::PutMode::Create) && self.conflicts.load(std::sync::atomic::Ordering::Relaxed);
+        if create && !self.creating.lock().insert(location.to_string()) {
+            self.travel().await;
+            // What object_store makes of a 409 (client/retry.rs, `RetryError::error`).
+            return Err(object_store::Error::AlreadyExists { path: location.to_string(), source: "409 ConditionalRequestConflict".into() });
+        }
         if f.speed > 0 {
             tokio::time::sleep(Duration::from_secs_f64(payload.content_length() as f64 / f.speed as f64)).await;
         }
@@ -146,6 +155,9 @@ impl ObjectStore for Bucket {
             self.alive().await;
         }
         let r = self.inner.put_opts(location, payload, opts).await;
+        if create {
+            self.creating.lock().remove(location.as_ref());
+        }
         self.travel().await;
         if self.fails(f.unanswered) {
             return Err(lost());
