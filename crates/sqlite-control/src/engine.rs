@@ -133,7 +133,9 @@ impl Engine {
     }
 
     /// The epoch of the lease this node serves database `id` under, as far as it knows without asking
-    /// anybody; `None`: it has none. Always 0 on a node of its own.
+    /// anybody; `None`: it has none. Always 0 on a node of its own. It's another one whenever another node
+    /// had the lease in between. (One that is given up is deleted, and begins at 1 again; but only while the
+    /// database isn't open here, when there is nothing from before.)
     fn lease(&self, id: &str) -> Option<i64> {
         match self.cluster() {
             Some(c) => c.epoch(&db_key(id)),
