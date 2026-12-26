@@ -3141,7 +3141,7 @@ impl Ddl<'_, '_> {
             } else {
                 parent.pkey.clone().filter(|_| valid(parent.pkey_index)).ok_or_else(|| {
                     Error::new(
-                        code::INVALID_FOREIGN_KEY,
+                        code::UNDEFINED_OBJECT,
                         format!(
                             "there is no primary key for referenced table \"{}\"",
                             parent.name
@@ -3658,12 +3658,12 @@ impl Ddl<'_, '_> {
                 self.note_lock(p, ref_mode)?;
             }
         }
-        // Keys compare under the referenced columns' collations: a nondeterministic one by
+        // Keys compare by the referenced key's operator classes and its columns' collations: a nondeterministic one by
         // its sort keys.
-        let colls: Vec<_> = ref_cols
-            .iter()
-            .map(|c| crate::types::collation::equality(&self.cat, parent.columns.get(*c)?))
-            .collect();
+        let colls: Vec<_> = match crate::types::collation::key_equality(&self.cat, parent, ref_cols) {
+            Some(colls) => colls.into_iter().map(crate::exec::agg::KeyNorm::of).collect(),
+            None => vec![None; ref_cols.len()],
+        };
         let key_of = |vals: &[Value]| -> Vec<u8> {
             let vals: Vec<Value> = vals
                 .iter()
@@ -3675,10 +3675,7 @@ impl Ddl<'_, '_> {
                         Value::Text(s) if matches!(parent.columns[*r].ty, DataType::Bpchar(_)) => Value::text(crate::types::text::bpchar_trim(s)),
                         v => v.clone(),
                     };
-                    match c {
-                        Some(c) => crate::types::collation::key_value(c, &v),
-                        None => v,
-                    }
+                    crate::exec::agg::group_key(&[v], std::slice::from_ref(c)).swap_remove(0)
                 })
                 .collect();
             key_bytes(&vals)

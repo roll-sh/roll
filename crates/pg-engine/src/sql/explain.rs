@@ -5354,7 +5354,9 @@ impl Builder<'_, '_> {
             // (A view's row, or a composite type's, is no relation scanned: the view's
             // subquery is pulled up, and its whole-row Var becomes a ROW() of the subquery's
             // outputs (pullup_replace_vars), typed as the view's row.)
+            // (But a function's that returns one: `whole_vars` has it.)
             if rt.oid != 0
+                && qual.as_ref().is_none_or(|q| whole_vars.get(q) != Some(&items.len()))
                 && (whole_cat.composites.contains_key(&rt.oid)
                     || whole_cat.views.values().any(|v| v.rowtype == rt.oid && !v.materialized))
             {
@@ -7754,6 +7756,8 @@ impl Builder<'_, '_> {
                         // referenced, unless none can be here.)
                         Expr::Const(Value::Null, _) if UNREAD_NULLS.with(|u| u.borrow().contains(&addr(p))) => n.clone(),
                         Expr::Const(..) if no_phvs => n.clone(),
+                        // (Shown `rel.*`: a Var.)
+                        _ if conv.is_none() && own_whole_row(e) && n.full.ends_with(".*") => n.clone(),
                         _ => conv.as_ref().unwrap_or(n).wrapped(),
                     })
                     .collect();
@@ -9863,7 +9867,7 @@ impl Builder<'_, '_> {
                         let cat = self.ctx.catalog();
                         crate::sql::paths::analyzejoins::col_types(input)
                             .iter()
-                            .all(|t| *t == DataType::Unknown || cat.type_hashable(t))
+                            .all(|t| *t == DataType::Unknown || cat.groups_by_hash(t))
                     };
                     // (create_unique_path: hashed when it is enabled where the sort isn't,
                     // or cheaper in total.)
@@ -9928,9 +9932,9 @@ impl Builder<'_, '_> {
                 // generate_union_paths: hashed when the columns' types hash; else, or when
                 // cheaper, sorted: a Unique over the Append sorted, or over a Merge Append
                 // of the arms each in order.
-                let types = crate::sql::paths::analyzejoins::row_types(arms[0]);
+                let types = crate::sql::paths::analyzejoins::row_types(p);
                 let can_hash = all_hashable(self.ctx, &types);
-                let can_sort = types.iter().all(setop_sortable);
+                let can_sort = types.iter().all(|t| setop_sorts(&self.ctx.catalog(), t));
                 // (Each column under its collation: the first arm's.)
                 let names: Vec<String> = app
                     .exported
@@ -10114,9 +10118,9 @@ impl Builder<'_, '_> {
                 // generate_nonunion_paths: hashed (enable_hashagg, the table fitting in
                 // hash_mem), or both inputs sorted (create_setop_path).
                 let g = crate::sql::paths::Gucs::read(self.ctx);
-                let types = crate::sql::paths::analyzejoins::row_types(left);
+                let types = crate::sql::paths::analyzejoins::row_types(p);
                 let can_hash = all_hashable(self.ctx, &types);
-                let can_sort = types.iter().all(setop_sortable);
+                let can_sort = types.iter().all(|t| setop_sorts(&self.ctx.catalog(), t));
                 let entry = ((n.width as f64 / 8.0).ceil() * 8.0) + 16.0;
                 n.disabled = !g.hashagg || entry * groups > g.work_mem * g.hash_mem_multiplier * 1024.0;
                 let sorted_in = |b: &mut Self, c: &Built, key: usize, sides: &[&Arc<Plan>]| -> ExNode {
@@ -12122,7 +12126,7 @@ impl Builder<'_, '_> {
         let mut hs = ExNode::new("Sort");
         self.sort_costs(&mut hs, &agg);
         hs.disabled = !g.sort;
-        let types = crate::sql::paths::analyzejoins::row_types(arms[0]);
+        let types = crate::sql::paths::analyzejoins::row_types(input);
         let can_hash = all_hashable(self.ctx, &types);
         agg.disabled = !g.hashagg;
         agg.children.push(app.clone().child("Outer"));
@@ -12137,7 +12141,7 @@ impl Builder<'_, '_> {
         let mut led = true;
         // Or a Unique over the Append sorted on the columns (then sorted for the ORDER BY
         // when that isn't its order).
-        if types.iter().all(setop_sortable) && ncols > 0 {
+        if types.iter().all(|t| setop_sorts(&self.ctx.catalog(), t)) && ncols > 0 {
             // (Each column under its collation: the first arm's.)
             let names: Vec<String> =
                 exported.iter().enumerate().map(|(j, k)| self.sort_collated_arms(&arms, &self.pick(k, Cx::Upper), j)).collect();
@@ -12183,7 +12187,7 @@ impl Builder<'_, '_> {
         // (generate_union_paths: make_pathkeys_for_sortclauses of its group list), so
         // `ORDER BY 2, 1` and `ORDER BY 1 DESC` sort above the hashed form.
         let unmerged = setop_unmerged(&types, &built.iter().map(|b| &b.node).collect::<Vec<_>>());
-        if types.iter().all(setop_sortable) && ncols > 0 && built.len() > 1 && !unmerged {
+        if types.iter().all(|t| setop_sorts(&self.ctx.catalog(), t)) && ncols > 0 && built.len() > 1 && !unmerged {
             let mut kids = Vec::new();
             let (mut startup, mut run, mut rows) = (0.0, 0.0, 0.0);
             let mut arm_list = Vec::new();
@@ -16065,7 +16069,7 @@ impl Builder<'_, '_> {
             let ty = |i: usize| groups[i].ty();
             (
                 (0..groups.len()).filter(|&i| cat.default_opclass(403, &ty(i)) == 0).collect(),
-                (0..groups.len()).filter(|&i| !cat.type_hashable(&ty(i))).collect(),
+                (0..groups.len()).filter(|&i| !cat.groups_by_hash(&ty(i))).collect(),
             )
         };
         let must_sort = sets.is_some_and(|ss| ss.iter().any(|s| s.iter().any(|k| unhashable.contains(k))));
@@ -16749,7 +16753,7 @@ impl Builder<'_, '_> {
                     .iter()
                     .enumerate()
                     .filter(|(i, _)| !redundant.get(*i).copied().unwrap_or(false))
-                    .all(|(_, g)| cat.type_hashable(&g.ty()))
+                    .all(|(_, g)| cat.groups_by_hash(&g.ty()))
             };
             // (add_path: the sorted grouping, its pathkeys better, removes the hashed one
             // unless that is fuzzily cheaper in total, or as cheap but cheaper to start;
@@ -22172,11 +22176,28 @@ fn scan_below(p: &Plan) -> Option<&Plan> {
     }
 }
 
-/// Whether a set operation's columns of `types` hash (`Catalog::type_hashable`; a column
+/// Whether `e` is the whole row of a relation read below, not of one outside.
+fn own_whole_row(e: &Expr) -> bool {
+    let e = crate::sql::binder::nullable_whole_row(e).unwrap_or(e);
+    crate::sql::binder::is_whole_row(e) && matches!(e, Expr::Row(items, _) if items.iter().all(|x| matches!(x, Expr::Col(..))))
+}
+
+/// Whether a set operation's columns of `types` hash (`Catalog::groups_by_hash`; a column
 /// whose type the plan doesn't say is taken to).
 fn all_hashable(ctx: &ExecCtx, types: &[DataType]) -> bool {
     let cat = ctx.catalog();
-    types.iter().all(|t| *t == DataType::Unknown || cat.type_hashable(t))
+    types.iter().all(|t| *t == DataType::Unknown || cat.groups_by_hash(t))
+}
+
+/// `setop_sortable`, or by a made default class of the type or of what is inside it.
+fn setop_sorts(cat: &crate::catalog::Catalog, t: &DataType) -> bool {
+    setop_sortable(t)
+        || cat.type_made_order(t).is_some()
+        || match t {
+            DataType::Array(e) => setop_sorts(cat, e),
+            DataType::Row(rt) => rt.fields.iter().all(|(_, f)| setop_sorts(cat, f)),
+            _ => false,
+        }
 }
 
 /// A set operation's column type whose values sort (a btree operator class).

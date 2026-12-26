@@ -1785,6 +1785,9 @@ pub struct SetTree {
     /// every column where one of them has a LIMIT or grouping sets). Of the leaf queries themselves: what a FROM
     /// subquery of theirs has is its own matter.
     pub barred: Vec<bool>,
+    /// The output columns' types, by which rows are told apart. (What an arm reads as it is, a function's rows or a WITH
+    /// query's, says none.)
+    pub types: Vec<DataType>,
 }
 
 #[derive(Clone, Debug)]

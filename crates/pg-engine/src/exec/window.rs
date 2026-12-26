@@ -2262,9 +2262,9 @@ fn partition_collations(
                 super::agg::string_order(cat, Some(name), &k.expr.ty())
             }
             // Composites by their fields' collations.
-            k if k.ty().own_order() => {
+            k if k.ty().may_sort_by_class() => {
                 let cat = cat.get_or_insert_with(|| ctx.catalog());
-                crate::types::collation::for_type(cat, &k.ty())
+                crate::types::collation::for_sort(cat, &k.ty())
             }
             _ => None,
         })
