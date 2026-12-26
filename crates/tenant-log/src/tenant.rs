@@ -2,7 +2,7 @@
 
 use crate::manifest::{self, Manifest, Piece, Run, now_ms};
 use crate::segment::{Batch, Note};
-use crate::tuning::tuning;
+use crate::tuning::{Moment, tuning};
 use crate::writer::{Log, Status};
 use crate::{Error, Lsn, Result, State};
 use parking_lot::Mutex;
@@ -11,7 +11,6 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
-use tokio::time::Instant;
 
 /// One open of a tenant, for its handle and for the commits that are on their way.
 pub(crate) struct Shared {
@@ -32,9 +31,37 @@ pub(crate) struct Spare {
     pub keys: Arc<Mutex<HashSet<String>>>,
 }
 
+impl Spare {
+    pub fn new(log: &Arc<Log>, id: &str) -> Self {
+        Self { log: log.clone(), id: id.into(), keys: Default::default() }
+    }
+
+    /// A key for an object of the product's.
+    pub fn add(&self, key: String) {
+        self.log.sizes.lock().insert(key.clone(), 0);
+        self.keys.lock().insert(key);
+    }
+
+    /// The stored manifest names these.
+    pub fn named(&self, named: impl IntoIterator<Item = String>) {
+        let mut keys = self.keys.lock();
+        if !keys.is_empty() {
+            let mut sizes = self.log.sizes.lock();
+            for k in named.into_iter().filter(|k| keys.remove(k)) {
+                sizes.remove(&k);
+            }
+        }
+    }
+}
+
 impl Drop for Spare {
     fn drop(&mut self) {
         let keys: Vec<String> = std::mem::take(&mut *self.keys.lock()).into_iter().collect();
+        let mut sizes = self.log.sizes.lock();
+        for k in &keys {
+            sizes.remove(k);
+        }
+        drop(sizes);
         if !keys.is_empty() {
             drop(self.log.note(Note { tenant: self.id.to_string(), ms: now_ms(), keys, search: false }));
         }
@@ -64,8 +91,9 @@ impl Held {
 pub(crate) enum Step {
     /// These frames are to be durable.
     Commit(Vec<Batch>),
-    /// A state of the product's, and whether the history always keeps it.
-    Advance(State, bool),
+    /// A state of the product's, and whether the history always keeps it. None: only to leave the log,
+    /// or name it from a later segment on.
+    Advance(Option<(State, bool)>),
     Close(Option<State>),
 }
 
@@ -104,6 +132,20 @@ impl Shared {
         }
     }
 
+    /// The manifest names the log from long ago, and whoever takes the tenant over would read all of
+    /// it since: maybe for days, if it's only read from. Write it anew.
+    pub async fn renew(self: Arc<Self>) {
+        let turn = self.log.turn(&self.id);
+        let _turn = turn.lock.lock().await;
+        let mut held = self.held.lock().await;
+        if self.log.has(&self.id, self.handle)
+            && let Err(e) = self.write(&mut held, &Step::Advance(None)).await
+        {
+            // The next index asks again.
+            tracing::debug!(error = %e, tenant = &*self.id, "a manifest wasn't written anew");
+        }
+    }
+
     /// Change the stored manifest, if nobody took the tenant over.
     ///
     /// The write is conditional on the version this open last saw. If it fails, the mark its last
@@ -115,15 +157,15 @@ impl Shared {
         let (key, mark) = (manifest::manifest_key(&self.id), rand::random());
         let quarantine = self.log.config().quarantine;
         let limit = if quarantine.is_zero() { Duration::MAX } else { quarantine / 4 };
-        let (mut tries, asked) = (0, Instant::now());
+        let (mut tries, asked) = (0, Moment::now());
         'again: loop {
             // What it notes and names is good for a while only (`Log::naming`, `gc`).
-            let began = Instant::now();
+            let began = Moment::now();
             let mut m = held.m.clone();
             if !held.claimed {
                 m.next_owner();
             }
-            m.stored = self.spare.keys.clone();
+            (m.stored, m.fresh) = (self.spare.keys.clone(), self.log.sizes.clone());
             let built = self.build(&mut m, held.swaps, step).await;
             if let Err(e) = built {
                 // Long after a takeover this node knows nothing of, what it goes by may be gone.
@@ -153,12 +195,12 @@ impl Shared {
                 let put = self.log.twice(data.len(), || self.log.objects().put_if(&key, data.clone(), Some(&held.version)));
                 let failed = match put.await {
                     Ok(Some(version)) => {
-                        self.stored(held, m, version, asked);
+                        self.stored(held, m, version);
                         return Ok(());
                     }
                     Ok(None) => match manifest::read_any(self.log.objects(), &self.id).await {
                         Ok(Some((now, version))) if now.deleted_ms.is_none() && now.wrote == mark => {
-                            self.stored(held, now, version, asked);
+                            self.stored(held, now, version);
                             return Ok(());
                         }
                         Ok(Some((now, version))) if now.deleted_ms.is_none() && held.wrote(&now) => {
@@ -180,6 +222,10 @@ impl Shared {
                     },
                     Err(e) => e.into(),
                 };
+                if !quarantine.is_zero() && asked.elapsed() > quarantine / 2 {
+                    tracing::error!(error = %failed, tenant = &*self.id, "gave up storing a manifest, and with it the open tenant");
+                    return Err(self.fenced());
+                }
                 // A commit has nobody to tell: it's stored, or the tenant is lost.
                 if tries >= 5 && !matches!(step, Step::Commit(_)) {
                     return Err(failed);
@@ -202,15 +248,9 @@ impl Shared {
         self.fenced()
     }
 
-    fn stored(&self, held: &mut Held, m: Manifest, version: ObjectVersion, asked: Instant) {
-        let mut spare = self.spare.keys.lock();
-        if !spare.is_empty() {
-            for k in m.keys() {
-                spare.remove(&k);
-            }
-        }
-        drop(spare);
-        self.log.wrote(&self.id, self.handle, &m, asked);
+    fn stored(&self, held: &mut Held, m: Manifest, version: ObjectVersion) {
+        self.spare.named(m.keys());
+        self.log.wrote(&self.id, self.handle, &m);
         (held.m, held.version, held.claimed) = (m, version, true);
         held.tried.clear();
     }
@@ -219,7 +259,7 @@ impl Shared {
     /// log: nothing is left to do when the tenant sleeps, or for its next owner to look for.
     async fn build(&self, m: &mut Manifest, swaps: u32, step: &Step) -> Result<()> {
         let (log, id) = (&self.log, &*self.id);
-        let named = |after| Some(Run { log: log.name().into(), after, epoch: 0 });
+        let named = |(log, after): (Arc<str>, u64)| Some(Run { log: log.to_string(), after, epoch: 0 });
         let mut run = None;
         match step {
             Step::Commit(batches) => {
@@ -237,11 +277,11 @@ impl Shared {
                     m.settle(log.objects(), id, Lsn::MAX).await?;
                 }
             }
-            Step::Advance(state, keep) => {
+            Step::Advance(state) => {
                 if !log.leave(id, self.handle)? {
                     // Later segments than this one say that the tenant is in the log.
                     let after = log.naming(id, self.handle, m.epoch)?;
-                    log.resolved(after).await;
+                    log.resolved(log.started()).await;
                     let (fresh, gap) = log.fresh(id, self.handle)?;
                     m.extend(fresh);
                     // A frame before one of those is on its way again: all are looked for where they were.
@@ -249,8 +289,10 @@ impl Shared {
                 } else {
                     m.extend(log.fresh(id, self.handle)?.0);
                 }
-                m.advance(log.objects(), id, state.clone()).await?;
-                m.keep |= keep;
+                if let Some((state, keep)) = state {
+                    m.advance(log.objects(), id, state.clone()).await?;
+                    m.keep |= keep;
+                }
                 m.settle(log.objects(), id, if run.is_some() { m.state.covered } else { Lsn::MAX }).await?;
             }
             Step::Close(state) => {

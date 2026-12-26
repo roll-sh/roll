@@ -242,11 +242,6 @@ impl tenant_control::Engine for Engine {
         self.node.is_loaded(id)
     }
 
-    /// Its sleeping connections stay where its lease is: closing a user's connections reaches them.
-    fn in_use(&self, id: &str) -> bool {
-        self.node.is_loaded(id) || self.node.connections(id) > 0
-    }
-
     fn wake<'a>(&'a self, d: &'a Database) -> Fut<'a, Result<()>> {
         Box::pin(async move { self.node.open(&d.id).await.map(drop).map_err(unopened) })
     }

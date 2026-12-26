@@ -332,9 +332,18 @@ impl Locks {
         if insert && row.is_some_and(|r| r.writer == Some(tx)) {
             return out;
         }
-        let own = row.and_then(|r| r.holders.iter().find(|h| h.0 == tx)).map(|h| h.1);
-        let own = own.max(self.owners.get(&tx).and_then(|o| o.range_mode(key)));
+        let held = row.and_then(|r| r.holders.iter().find(|h| h.0 == tx)).map(|h| h.1);
+        let own = held.max(self.owners.get(&tx).and_then(|o| o.range_mode(key)));
         if !insert && own >= Some(mode) {
+            if held < Some(mode) {
+                // By its stretch, which is never laid over a row that somebody else has. Over a key
+                // without a row it may be, and others may have a lock on that one (they waited for an
+                // insert that was undone): whoever wants to insert there waits for them.
+                out.holders = self.holders(tx, key, mode);
+                // (A scan asks for rows that are there; an insert may ask for one that isn't.)
+                let is_row = matches!(ask, Ask::Row { free: Some(_), .. }) || row.is_some_and(|r| r.writer.is_some_and(|w| w != tx));
+                debug_assert!(!is_row || out.holders.is_empty(), "{tx} has a stretch over the row {key:?}, which {:?} have", out.holders);
+            }
             return out;
         }
         out.holders = self.holders(tx, key, mode);

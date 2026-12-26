@@ -39,6 +39,8 @@ pub struct Bucket {
     hold: tokio::sync::watch::Sender<Option<String>>,
     /// Creates on their way, by key. S3 answers 409 to one that meets another (ConditionalRequestConflict).
     pub conflicts: std::sync::atomic::AtomicBool,
+    /// So many writes get no answer, ever, and don't happen.
+    pub hangs: std::sync::atomic::AtomicUsize,
     creating: Mutex<std::collections::HashSet<String>>,
 }
 
@@ -50,13 +52,13 @@ impl std::fmt::Display for Bucket {
 
 impl Bucket {
     pub fn new(seed: u64, faults: Faults) -> Arc<Self> {
-        Arc::new(Self { inner: Arc::new(InMemory::new()), faults: Arc::new(Mutex::new(faults)), rng: Mutex::new(StdRng::seed_from_u64(seed)), dead: Default::default(), hold: Default::default(), conflicts: Default::default(), creating: Default::default() })
+        Arc::new(Self { inner: Arc::new(InMemory::new()), faults: Arc::new(Mutex::new(faults)), rng: Mutex::new(StdRng::seed_from_u64(seed)), dead: Default::default(), hold: Default::default(), conflicts: Default::default(), hangs: Default::default(), creating: Default::default() })
     }
 
     /// The same objects over a connection of its own, which can [`Bucket::die`].
     pub fn another(&self) -> Arc<Self> {
         let rng = StdRng::seed_from_u64(self.rng.lock().r#gen());
-        Arc::new(Self { inner: self.inner.clone(), faults: self.faults.clone(), rng: Mutex::new(rng), dead: Default::default(), hold: Default::default(), conflicts: Default::default(), creating: Default::default() })
+        Arc::new(Self { inner: self.inner.clone(), faults: self.faults.clone(), rng: Mutex::new(rng), dead: Default::default(), hold: Default::default(), conflicts: Default::default(), hangs: Default::default(), creating: Default::default() })
     }
 
     /// Writes and lists of this connection whose key has `what` in it wait until it's `None`.
@@ -145,6 +147,9 @@ impl ObjectStore for Bucket {
         self.travel().await;
         let f = *self.faults.lock();
         self.held(location).await;
+        if self.hangs.try_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |n| n.checked_sub(1)).is_ok() {
+            std::future::pending::<()>().await;
+        }
         let create = matches!(opts.mode, object_store::PutMode::Create) && self.conflicts.load(std::sync::atomic::Ordering::Relaxed);
         if create && !self.creating.lock().insert(location.to_string()) {
             self.travel().await;
@@ -205,9 +210,9 @@ impl ObjectStore for Bucket {
     }
 }
 
-/// Uploads as fast as they can go.
+/// Uploads as fast as they can go. Storage may be as slow as a test likes: who commits waits for it.
 pub fn quick() -> LogConfig {
-    LogConfig { min_gap: Duration::ZERO, ..Default::default() }
+    LogConfig { min_gap: Duration::ZERO, answer: Duration::from_secs(3600), ..Default::default() }
 }
 
 pub fn state(covered: Lsn, refs: &[&str]) -> State {

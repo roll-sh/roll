@@ -36,8 +36,6 @@ const OPENING: Duration = Duration::from_secs(30);
 type Slot = Arc<tokio::sync::Mutex<Option<Open>>>;
 
 struct Open {
-    /// Where its data is. A restore puts the database elsewhere.
-    tenant: String,
     /// Changed for another over the same store when its process ends.
     db: Arc<Db>,
     /// Told of each request.
@@ -46,8 +44,6 @@ struct Open {
     payer: Arc<Payer>,
     /// What [`Engine::lease`] said when it was opened.
     lease: i64,
-    /// Something was committed since it was opened: what it stores is worth asking about.
-    changed: Arc<AtomicBool>,
 }
 
 impl Open {
@@ -218,9 +214,8 @@ impl Engine {
             let d = self.tokens.catalog().live(id)?;
             let payer = self.payer(id);
             let store = self.store.open(&d.tenant).await.map_err(stored)?;
-            let changed = Arc::default();
-            let db = self.over(id, &payer, &changed, store)?;
-            Ok(Open { tenant: d.tenant, db, asked: Arc::default(), payer, lease, changed })
+            let db = self.over(id, &payer, store)?;
+            Ok(Open { db, asked: Arc::default(), payer, lease })
         };
         let opened: Result<Open> = opening.await;
         let o = match opened {
@@ -242,11 +237,10 @@ impl Engine {
     }
 
     /// SQL for database `id` over its open `store`. Its process starts with the first request.
-    fn over(&self, id: &str, payer: &Payer, changed: &Arc<AtomicBool>, store: sqlite_store::Db) -> Result<Arc<Db>> {
+    fn over(&self, id: &str, payer: &Payer, store: sqlite_store::Db) -> Result<Arc<Db>> {
         let who = Who::new(&payer.account, id).with_percent(payer.percent);
-        let (usage, id, changed) = (self.usage.clone(), id.to_string(), changed.clone());
+        let (usage, id) = (self.usage.clone(), id.to_string());
         let meter = move |u: sqlite_worker::Used| {
-            changed.fetch_or(u.commits > 0, Relaxed);
             usage.add(&id, Used { queries: count(u.queries), rows_read: count(u.rows_read), rows_written: count(u.rows_written), commits: count(u.commits), ..Default::default() });
         };
         Db::open_of(&self.pool, who, store, meter).map_err(|e| Error::Busy(e.to_string()))
@@ -272,7 +266,7 @@ impl Engine {
                 // It is used again.
                 continue;
             }
-            let next = if lost { None } else { self.over(&id, &o.payer, &o.changed, db.store().clone()).ok() };
+            let next = if lost { None } else { self.over(&id, &o.payer, db.store().clone()).ok() };
             if let Some(next) = next {
                 (o.db, o.asked) = (next.clone(), Arc::default());
                 let asked = o.asked.clone();
@@ -315,11 +309,7 @@ impl Engine {
             tracing::debug!(id, error = %e, "a database was closed without storing its last state: the next open replays its log");
             return;
         }
-        // (It costs requests, which a wake that only read isn't worth.)
-        if !o.changed.load(Relaxed) {
-            return;
-        }
-        let stored_bytes = self.store.log().stored_bytes(&o.tenant).await.ok().map(|(own, _)| own as i64);
+        let stored_bytes = store.stored_bytes().map(|(own, _)| own as i64);
         self.usage.add(id, Used { size_bytes, stored_bytes, ..Default::default() });
     }
 }
