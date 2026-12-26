@@ -247,6 +247,7 @@ impl Binder<'_> {
             let b = self.block();
             let width = b.width;
             let mut tables = Vec::with_capacity(changed.len());
+            let mut written = Vec::with_capacity(changed.len());
             for (n, c) in changed.iter().enumerate() {
                 let t = &b.tables[c.table];
                 let check = c.view.and_then(|v| b.tables[v].merged.as_ref()).filter(|m| !m.check.is_empty())
@@ -256,10 +257,17 @@ impl Binder<'_> {
                 let Some(Item::Table { table, key_slot, lock, .. }) = f.items.iter_mut().find(of) else {
                     return Err(not_updatable(&t.alias, verb).into());
                 };
+                // A view's tables were locked with it, by their own names.
+                let alias = if c.view.is_some() { &table.name } else { &t.alias };
+                written.push((Name { schema: table.schema.clone(), name: table.name.clone() }, alias.clone()));
                 (*key_slot, *lock) = (Some(width + n), Some(Lock { exclusive: true, wait: Wait::Yes }));
                 tables.push(Changing { table: table.clone(), first_slot: place, key_slot: width + n, check });
                 b.used.extend(place..place + table.columns.len());
             }
+            for (name, alias) in &written {
+                self.may_use(name, alias, true)?;
+            }
+            let b = self.block();
             // Rows the change depends on stay as they are until it is stored.
             for i in &mut f.items {
                 if let Item::Table { lock: lock @ None, .. } = i {
@@ -312,6 +320,7 @@ impl Binder<'_> {
     /// The table an INSERT writes, by its own name or a view's.
     fn insert_target(&mut self, i: &ast::Insert) -> Bound<Destination> {
         let n = self.name(&i.table)?;
+        self.may_use(&n, &n.name, true)?;
         let table = match self.relations.get(&n) {
             None => return Err(Fail::Missing(vec![n])),
             Some(None) => return Err(Error::new(1146, format!("Table '{}.{}' doesn't exist", n.schema, n.name)).into()),

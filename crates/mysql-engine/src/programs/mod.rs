@@ -75,6 +75,8 @@ pub struct Nested {
     used: Vec<Name>,
     /// Programs around it.
     above: Vec<Name>,
+    /// The session holds the lock that keeps all writers out: itself too.
+    frozen: bool,
 }
 
 struct Call {
@@ -262,6 +264,9 @@ impl State {
     /// 1442 for a table that a statement around this one uses.
     pub fn may_change(&self, tables: &[Arc<Table>]) -> Result<()> {
         let Some(n) = &self.nested else { return Ok(()) };
+        if n.frozen {
+            return Err(crate::table_locks::conflicting());
+        }
         match tables.iter().find(|t| n.used.contains(&name_of(t))) {
             None => Ok(()),
             Some(t) => Err(Error::new(1442, format!("Can't update table '{}' in stored function/trigger because it is already used by statement which invoked this stored function/trigger.", t.name))),
@@ -305,7 +310,9 @@ impl Session {
         let mut used = self.programs.used.clone();
         used.extend(around.into_iter().flat_map(|n| n.used.iter().cloned()));
         let above = around.into_iter().flat_map(|n| n.above.iter()).chain(self.programs.calls.iter().map(|c| &c.name)).cloned().collect();
-        Some(Box::new(self.nested(State { nested: Some(Nested { now: env.now_utc, user: env.info.current_user.clone(), used, above }), ..State::default() })))
+        let frozen = self.locked.frozen() || around.is_some_and(|n| n.frozen);
+        let nested = Nested { now: env.now_utc, user: env.info.current_user.clone(), used, above, frozen };
+        Some(Box::new(self.nested(State { nested: Some(nested), ..State::default() })))
     }
 
     pub(crate) fn outside(&mut self, inner: Option<Box<Session>>) {
@@ -313,6 +320,7 @@ impl Session {
         // Definitions they used stay as they are until the transaction ends.
         self.transaction.names.append(&mut s.transaction.names);
         self.vars = std::mem::take(&mut s.vars);
+        self.counts = std::mem::take(&mut s.counts);
     }
 
     /// A program's settings in place of the caller's.

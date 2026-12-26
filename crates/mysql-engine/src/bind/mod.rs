@@ -19,6 +19,7 @@ pub use expr::wrong_arguments;
 use crate::catalog::{Relation, same_name};
 use crate::names::Name;
 use crate::programs::{Frame, Functions};
+use crate::table_locks::TableLocks;
 use crate::plan::{Aggregate, Expr, ExprKind, Output, Query, Source, Subquery, Window};
 use crate::typing::{self, Typing};
 use mysql_parser::ast::{self, Ident};
@@ -49,6 +50,8 @@ pub struct Settings<'a> {
     pub user_vars: &'a HashMap<String, (Value, Type)>,
     /// A system variable's value now: 1193 for a name that is none.
     pub system: &'a (dyn Fn(Option<ast::Scope>, &str) -> Result<(Value, Type), Error> + Sync),
+    /// LOCK TABLES'.
+    pub locked: &'a TableLocks,
     /// The variables of the stored program whose statement this is, bound as constants: each run
     /// binds anew.
     pub locals: Option<&'a Frame>,
@@ -180,6 +183,15 @@ impl<'a> Binder<'a> {
 
     fn block(&mut self) -> &mut Block {
         self.blocks.last_mut().expect("an expression is bound in a block")
+    }
+
+    /// Whether LOCK TABLES lets the statement use a table by this name. What a view is made of was
+    /// locked with it.
+    fn may_use(&self, name: &Name, alias: &str, write: bool) -> Bound<()> {
+        if self.views == 0 && !crate::info::is_system(&name.schema) {
+            self.settings.locked.check(name, alias, write)?;
+        }
+        Ok(())
     }
 
     /// The database a name is in: its own, or the session's.

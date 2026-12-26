@@ -175,6 +175,7 @@ impl Session {
         c.commit().await?;
         if self.database.as_deref() == Some(name) {
             self.database = None;
+            self.me.database(None);
         }
         Ok(relations.len() as u64)
     }

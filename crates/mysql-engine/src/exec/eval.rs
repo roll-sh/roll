@@ -135,13 +135,22 @@ impl Scope<'_> {
                 if let (LockCall::Sleep, Some(a)) = (call, args.first()) {
                     let v = self.eval(a, row)?;
                     seconds = if v.is_null() { -1.0 } else { mysql_types::cast::to_f64(&v, &a.ty, self.env)? };
+                    if seconds < 0.0 {
+                        let bad = "Incorrect arguments to sleep.";
+                        if self.env.mode.strict {
+                            return Err(Error::new(1210, bad).into());
+                        }
+                        self.env.warn(1210, bad);
+                        seconds = 0.0;
+                    }
                 } else if let Some(a) = args.first() {
                     let v = self.eval(a, row)?;
                     name = value::text(&v, &a.ty, &self.env.zone).map(|t| a.ty.charset().decode_lossy(&t).into_owned());
                 }
                 if let Some(a) = args.get(1) {
                     let v = self.eval(a, row)?;
-                    seconds = mysql_types::cast::to_f64(&v, &a.ty, self.env)?;
+                    // Whole seconds, rounded; NULL is none.
+                    seconds = if v.is_null() { 0.0 } else { mysql_types::cast::to_i64(&v, &a.ty, self.env)? as f64 };
                 }
                 return Err(Stop::Lock(*call, name, seconds));
             }
