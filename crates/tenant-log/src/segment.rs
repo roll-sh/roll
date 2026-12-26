@@ -8,15 +8,19 @@
 //!
 //! The header says where in which chunk each tenant's frames are, so a reader fetches one tenant's
 //! bytes and not the segment. A segment without frames is a fence: it names the tenants that were
-//! taken over from the log's writer.
+//! taken over from the log's writer. An entry without frames says that the tenant's manifest is about
+//! to name this log. Notes tell garbage collection what changed.
 
 use crate::{Frame, Lsn};
 use anyhow::{Context, bail, ensure};
 use bytes::{Buf, BufMut, Bytes};
+use pg_storage::Objects;
 use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::sync::Arc;
 
+/// Read of a segment at first: its header, and all of a small one.
+const HEAD: u64 = 64 << 10;
 const MAGIC: &[u8; 4] = b"TLS1";
 /// Small tenants share a chunk until it holds this much.
 const CHUNK: usize = 64 << 10;
@@ -45,10 +49,12 @@ pub fn seq_of(key: &str) -> Option<u64> {
     key.rsplit('/').next()?.strip_suffix(".zst")?.parse().ok()
 }
 
-/// Frames of one tenant on their way into a segment.
+/// Frames of one tenant on their way into storage.
 #[derive(Clone, Debug)]
 pub struct Batch<B = Bytes> {
     pub id: Arc<str>,
+    /// Which of this process's opens of the tenant they are from.
+    pub handle: u64,
     pub epoch: u64,
     pub first: Lsn,
     pub last: Lsn,
@@ -97,12 +103,28 @@ pub struct Fence {
     pub epoch: u64,
 }
 
+/// For garbage collection: `tenant` changes. It is in storage before the change is.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Note {
+    #[serde(rename = "t")]
+    pub tenant: String,
+    pub ms: i64,
+    /// What it may not need from then on.
+    #[serde(rename = "k", default, skip_serializing_if = "Vec::is_empty")]
+    pub keys: Vec<String>,
+    /// Its owner died: something nobody ever named may lie there.
+    #[serde(rename = "s", default, skip_serializing_if = "std::ops::Not::not")]
+    pub search: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Header {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub entries: Vec<Entry>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fences: Vec<Fence>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<Note>,
 }
 
 /// The headers of a block of segments in one object, by tenant. Tenants closed in good order before
@@ -112,6 +134,8 @@ pub struct Index {
     pub entries: Vec<(u64, Entry)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fences: Vec<(u64, Fence)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<Note>,
 }
 
 pub fn put_frame(raw: &mut Vec<u8>, ms: i64, len: usize, parts: &[&[u8]]) {
@@ -172,11 +196,11 @@ fn assemble(header: &Header, chunks: &[Vec<u8>]) -> anyhow::Result<Bytes> {
 }
 
 pub fn encode_fence(fences: Vec<Fence>) -> anyhow::Result<Bytes> {
-    assemble(&Header { entries: Vec::new(), fences }, &[])
+    assemble(&Header { fences, ..Default::default() }, &[])
 }
 
 /// A segment, and its entries with offsets into it.
-pub fn encode(batches: &[Batch]) -> anyhow::Result<(Bytes, Vec<Entry>)> {
+pub fn encode(batches: &[Batch], notes: &[Note]) -> anyhow::Result<(Bytes, Vec<Entry>)> {
     let (mut chunks, mut entries): (Vec<Vec<u8>>, Vec<Entry>) = (Vec::new(), Vec::new());
     let (mut offset, mut open) = (0u64, Vec::new());
     let mut of_open = 0;
@@ -202,7 +226,7 @@ pub fn encode(batches: &[Batch]) -> anyhow::Result<(Bytes, Vec<Entry>)> {
     if of_open < entries.len() {
         finish(&mut open, &mut entries[of_open..])?;
     }
-    let mut header = Header { entries, fences: Vec::new() };
+    let mut header = Header { entries, fences: Vec::new(), notes: notes.to_vec() };
     let data = assemble(&header, &chunks)?;
     let body = data.len() as u64 - offset;
     for e in &mut header.entries {
@@ -233,4 +257,18 @@ impl Span {
         let end = self.start.checked_add(self.len).filter(|e| *e <= raw.len() as u64).context("a segment's chunk is too short")?;
         Ok(raw.slice(self.start as usize..end as usize))
     }
+}
+
+/// A segment's header, and all of the segment if it's small.
+pub async fn read_header(objects: &Objects, key: &str) -> anyhow::Result<(Header, Option<Bytes>)> {
+    let gone = || format!("{key} is missing");
+    let (mut data, size) = objects.get_range_sized(key, 0..HEAD).await?.with_context(gone)?;
+    let header = match decode_header(&data)? {
+        Ok(h) => h,
+        Err(need) => {
+            data = objects.get_range(key, 0..need).await?.with_context(gone)?;
+            decode_header(&data)?.ok().with_context(|| format!("{key} is cut off"))?
+        }
+    };
+    Ok((header, (data.len() as u64 == size).then_some(data)))
 }

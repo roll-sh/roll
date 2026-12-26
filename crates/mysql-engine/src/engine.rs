@@ -1,6 +1,7 @@
 //! One tenant's database server, loaded.
 
 use crate::api::{Access, Asleep, Killer, Login};
+use crate::kept::Room;
 use crate::processes::{Processes, Sleepers};
 use crate::status::Status;
 use crate::catalog::store::Catalog;
@@ -25,6 +26,8 @@ pub struct Options {
     pub work: Arc<Work>,
     /// Its connections that sleep, for the process list and KILL. `None`: there are none.
     pub sleepers: Option<Arc<dyn Sleepers>>,
+    /// Where the memory of its sessions is counted; without it they may keep what they like.
+    pub room: Option<Arc<dyn Room>>,
 }
 
 pub struct Engine {
@@ -36,6 +39,7 @@ pub struct Engine {
     /// GET_LOCK's names, which have nothing to do with tables'.
     pub(crate) user_locks: Arc<Names>,
     pub(crate) processes: Processes,
+    pub(crate) room: Option<Arc<dyn Room>>,
     pub(crate) status: Status,
 }
 
@@ -49,6 +53,7 @@ impl Engine {
             names: Arc::new(Names::new("Waiting for table metadata lock")),
             user_locks: Arc::new(Names::new("User lock")),
             processes: Processes::new(options.sleepers),
+            room: options.room,
             status: Status::default(),
         }))
     }

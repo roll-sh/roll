@@ -11,6 +11,7 @@ use crate::error::from_store;
 use crate::exec::eval::{Scope, Stop};
 use crate::exec::{Cx, Run};
 use crate::family::{Family, Member, name_of, parent_of};
+use crate::kept::ENTRY;
 use crate::names::{Mode, Name};
 use crate::catalog::ProgramKind;
 use crate::programs::{self, Functions, conditions};
@@ -43,6 +44,7 @@ impl Session {
                 Ok(()) => deep(self.dispatch(s, text, params, more, sink)).await,
                 Err(e) => Err(e),
             };
+            self.text = Default::default();
             if let Err(e) = &out {
                 // A program's own statement noted it, and RESIGNAL passes one on.
                 if !matches!(s.kind, S::Call { .. } | S::Signal { .. }) || !self.noted(e) {
@@ -103,6 +105,8 @@ impl Session {
             }
             S::Savepoint(name) => {
                 self.open_transaction()?;
+                // One of the same name goes; counted as if it stayed until the statement is over.
+                self.rest.set(self.rest.bytes() + name.name.len() + ENTRY)?;
                 let at = self.transaction.tx.as_ref().expect("just opened").savepoint();
                 let all = &mut self.transaction.savepoints;
                 all.retain(|(n, _)| !crate::catalog::same_name(n, &name.name));
@@ -473,8 +477,7 @@ impl Session {
         match var {
             ast::IntoVar::User(name) => {
                 let kept = kept_type(v, ty, &self.env());
-                self.user_vars.insert(name.name.to_lowercase(), kept);
-                Ok(())
+                self.user_vars.insert(name.name.to_lowercase(), kept)
             }
             ast::IntoVar::Local(name) => self.assign(None, name, &v, &ty),
         }
@@ -814,8 +817,7 @@ impl Session {
             SetItem::UserVar { name, value } => {
                 let (v, ty) = self.values(std::slice::from_ref(value), params).await?.pop().expect("one value");
                 let kept = kept_type(v, ty, &self.env());
-                self.user_vars.insert(name.name.to_lowercase(), kept);
-                Ok(())
+                self.user_vars.insert(name.name.to_lowercase(), kept)
             }
             SetItem::Names { charset, collate } => {
                 let c = match (charset, collate) {

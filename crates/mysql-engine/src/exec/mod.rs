@@ -16,6 +16,7 @@ pub mod work;
 
 use crate::api::Killer;
 use crate::fulltext::{Found, Search};
+use crate::kept::UserVars;
 use crate::plan::{self, By, Limit, Node, Op, Query, SetOp};
 use aggregate::Grouping;
 use dedup::Dedup;
@@ -45,7 +46,7 @@ const BATCH_BYTES: usize = 4 << 20;
 pub struct Cx<'a> {
     pub tx: &'a Tx,
     pub env: &'a mut Env,
-    pub user_vars: &'a mut HashMap<String, (Value, Type)>,
+    pub user_vars: &'a mut UserVars,
     pub killer: &'a Killer,
     /// The session's GET_LOCKs.
     pub locks: Option<&'a mut UserLocks>,
@@ -69,7 +70,7 @@ pub struct Cx<'a> {
 }
 
 impl<'a> Cx<'a> {
-    pub fn new(tx: &'a Tx, env: &'a mut Env, user_vars: &'a mut HashMap<String, (Value, Type)>, killer: &'a Killer, work: &Arc<Work>) -> Cx<'a> {
+    pub fn new(tx: &'a Tx, env: &'a mut Env, user_vars: &'a mut UserVars, killer: &'a Killer, work: &Arc<Work>) -> Cx<'a> {
         Cx {
             tx, env, user_vars, killer, locks: None, inner: None, naps: false, lock_reads: false, budget: Budget::new(work.clone()), max_recursion: 1000,
             outer: Vec::new(), results: HashMap::new(), searches: HashMap::new(), working: HashMap::new(),

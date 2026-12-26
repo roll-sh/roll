@@ -51,7 +51,7 @@ async fn a_lock_shows_what_was_done_under_it(isolation: Isolation) {
     let one = begin_at(&db, isolation);
     one.get_locked(&index(), &key(1), LockMode::Exclusive, OnLocked::Wait).await.unwrap().unwrap();
     insert(&one, 2, "done under the lock").await.unwrap();
-    bucket.hold(Some("dblog/seg"));
+    bucket.hold(Some("dblog/"));
     let stores = tokio::spawn(one.commit());
     let two = begin_at(&db, isolation);
     two.statement();
@@ -373,7 +373,7 @@ async fn a_locking_read_that_found_nothing_waits_for_the_deletion() {
     load(&db, 1, 0..3).await;
     let one = begin(&db);
     one.delete(key(1)).await.unwrap();
-    bucket.hold(Some("dblog/seg"));
+    bucket.hold(Some("dblog/"));
     let stores = tokio::spawn(one.commit());
     sleep(MS * 20).await;
     let two = begin(&db);
@@ -395,6 +395,7 @@ async fn a_damaged_object_is_an_error() {
     }
     tx.commit().await.unwrap();
     let want = all(&begin(&db)).await;
+    db.flush().await.unwrap();
     db.close().await.unwrap();
     drop((db, store));
     let objects = bucket.objects();

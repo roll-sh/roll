@@ -179,6 +179,30 @@ async fn run(seed: u64, steps: usize) {
                 // Another node takes over; or this one crashed. What wasn't acknowledged may be gone.
                 let taken = nodes.choose(&mut rng).unwrap().open(&line.id).await.unwrap();
                 let old = std::mem::replace(&mut line.db, taken);
+                // Whoever writes first has it: the old one may still have something on its way.
+                loop {
+                    let now = line.db.snapshot().unwrap().version();
+                    assert!(now >= line.durable && now <= last, "{} <= {now} <= {last}", line.durable);
+                    let model = line.versions[now as usize].clone();
+                    same(&mut rng, &line.db.snapshot().unwrap(), &model, true).await;
+                    let mut next = model;
+                    next.pages.insert(1, Bytes::from(vec![step as u8; PAGE]));
+                    next.count = next.count.max(1);
+                    let first = async {
+                        let done = line.db.write(None, SOON).await?.commit(vec![(1, next.page(1))], next.count).await?;
+                        line.db.durable(done.version).await
+                    };
+                    match first.await {
+                        Ok(()) => {
+                            line.versions.truncate(now as usize + 1);
+                            line.versions.push(next);
+                            line.durable = now + 1;
+                            break;
+                        }
+                        Err(Error::Fenced) => line.db = nodes.choose(&mut rng).unwrap().open(&line.id).await.unwrap(),
+                        Err(e) => panic!("{e}"),
+                    }
+                }
                 if rng.gen_bool(0.5) {
                     let mut w = match old.write(None, SOON).await {
                         Err(Error::Fenced) => None,
@@ -192,11 +216,7 @@ async fn run(seed: u64, steps: usize) {
                     old.lost().await;
                 }
                 drop(old);
-                let now = line.db.snapshot().unwrap();
-                assert!(now.version() >= line.durable && now.version() <= last, "{} <= {} <= {last}", line.durable, now.version());
-                line.versions.truncate(now.version() as usize + 1);
-                line.durable = now.version();
-                same(&mut rng, &now, line.newest(), true).await;
+                same(&mut rng, &line.db.snapshot().unwrap(), line.newest(), true).await;
             }
             _ if n < 5 => {
                 let (at, version) = if rng.gen_bool(0.5) { (At::Now, None) } else { (At::Lsn(rng.gen_range(line.from..=line.durable)), Some(())) };

@@ -33,7 +33,7 @@ pub use engine::{Database, Engine, Field, Prepared, Session, Settings, SqlError,
 pub use io::{Io, Stream};
 pub use login::identify;
 pub use mysql::{Mysql, Served};
-pub use node::{Account, Catalog, Config, Lease, Node, OpenError, Owner, Refused, Tenure, tls_acceptor};
+pub use node::{Account, Catalog, Config, Lease, Node, OpenError, Owner, Refused, Tenure, prepare_socket, tls_acceptor};
 pub use peers::{Asleep, Connections};
 pub use results::{Gone, Results};
 pub use resume::Resume;

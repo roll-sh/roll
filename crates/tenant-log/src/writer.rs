@@ -2,7 +2,8 @@
 
 use crate::manifest::{Kept, Manifest, Piece, Place, now_ms, put_json};
 use crate::reader::LogReader;
-use crate::segment::{self, Batch, Entry, Fence, Index};
+use crate::segment::{self, Batch, Entry, Fence, Index, Note};
+use crate::tenant::Shared;
 use crate::tuning::tuning;
 use crate::{Error, LogConfig, Lsn, MAX_FRAME, Result, Stats, count};
 use bytes::Bytes;
@@ -14,7 +15,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot, watch};
 use tokio::time::Instant;
 
 /// Stored frames kept in memory for all tenants, so that closing one doesn't read them back.
@@ -41,12 +42,20 @@ pub struct Log {
 #[derive(Default)]
 struct Inner {
     tenants: HashMap<Arc<str>, Local>,
+    /// Opens so far.
+    handles: u64,
     /// Frames that wait for an upload, by tenant, in batches of a quarter of a segment at most.
     pending: HashMap<Arc<str>, VecDeque<Batch<Vec<u8>>>>,
     /// The tenants of `pending`, whose turn is first first.
     turns: VecDeque<Arc<str>>,
     pending_bytes: usize,
-    /// Bytes of frames not stored: pending, and in slots.
+    /// Entries without frames for the next segment there is ([`Log::naming`]), by tenant. Gone with
+    /// a manifest that names no log: that segment may be long in coming.
+    naming: HashMap<Arc<str>, Vec<Batch>>,
+    notes: Vec<Note>,
+    /// Who waits for `notes`.
+    noting: Vec<oneshot::Sender<()>>,
+    /// Bytes of frames not stored: waiting, pending, and in slots.
     unstored: usize,
     /// Segments being uploaded, in order.
     slots: VecDeque<Slot>,
@@ -55,16 +64,35 @@ struct Inner {
     uploading: bool,
     urgent: bool,
     last_start: Option<Instant>,
+    budget: Option<Budget>,
+    /// The number of the last upload with frames, and how many of its tenants haven't come back with
+    /// more. Whoever waits for each commit does so at once.
+    round: u64,
+    away: usize,
     /// What the segments since the last index hold.
     block: HashMap<Arc<str>, Vec<(u64, Entry)>>,
     block_fences: Vec<(u64, Fence)>,
+    block_notes: Vec<Note>,
     indexes: VecDeque<(u64, Index)>,
     indexing: bool,
 }
 
 /// An open tenant.
 struct Local {
+    handle: u64,
+    /// Its owner's number as far as this process knows: this one's, once it has written.
     epoch: u64,
+    /// The stored manifest names this log: frames go there. Otherwise they go into the manifest.
+    logged: bool,
+    /// Frames for the manifest.
+    waiting: VecDeque<Batch<Vec<u8>>>,
+    /// [`Shared::commit`] is at work.
+    committing: bool,
+    /// The stored manifest names no log and has every frame.
+    clean: bool,
+    budget: Option<Budget>,
+    /// The upload it was in last, until it comes back.
+    round: u64,
     next: Lsn,
     /// When its last frame was appended.
     ms: i64,
@@ -77,16 +105,42 @@ struct Local {
     backlog: VecDeque<(Lsn, u64)>,
 }
 
+/// Uploads that may go before `min_gap` is over. It fills up by one every `min_gap`, and every
+/// upload takes one, so over any time there are no more than one every `min_gap` and what it holds.
+/// It's None while full: whoever is quiet has nothing to remember.
+#[derive(Clone, Copy)]
+struct Budget {
+    left: f64,
+    at: Instant,
+}
+
+impl Budget {
+    fn left(of: Option<Self>, most: f64, gap: Duration, now: Instant) -> f64 {
+        of.map_or(most, |b| (b.left + now.duration_since(b.at).as_secs_f64() / gap.as_secs_f64().max(1e-9)).min(most))
+    }
+
+    fn take(of: &mut Option<Self>, most: f64, gap: Duration, now: Instant) {
+        *of = Some(Self { left: (Self::left(*of, most, gap, now) - 1.0).max(0.0), at: now });
+    }
+}
+
 #[derive(Clone, Copy, Default)]
-struct Status {
-    durable: Lsn,
-    gone: bool,
+pub(crate) struct Status {
+    pub durable: Lsn,
+    pub gone: bool,
+}
+
+/// What goes into one segment.
+pub(crate) struct Load {
+    batches: Vec<Batch>,
+    notes: Vec<Note>,
 }
 
 struct Slot {
     seq: u64,
     outcome: Option<Outcome>,
-    batches: Arc<Vec<Batch>>,
+    load: Arc<Load>,
+    noting: Vec<oneshot::Sender<()>>,
     permit: OwnedSemaphorePermit,
 }
 
@@ -94,8 +148,9 @@ enum Outcome {
     Stored(Vec<Entry>),
     /// Other nodes took these tenants over.
     Fenced(Vec<Fence>),
-    /// Another writer has a log of this name. It can't happen.
-    Taken,
+    /// Another writer has a log of this name, which can't happen, or storage hasn't answered for so
+    /// long that garbage collection may have given up on what the segment says.
+    Lost,
 }
 
 impl Log {
@@ -135,7 +190,7 @@ impl Log {
     pub async fn flush(&self) -> Result<()> {
         let waiting: Vec<_> = {
             let mut i = self.inner.lock();
-            i.urgent = i.pending_bytes > 0;
+            i.urgent = i.waits();
             i.tenants.values().filter(|l| l.status.borrow().durable + 1 < l.next).map(|l| (l.next - 1, l.status.subscribe())).collect()
         };
         self.kick.notify_one();
@@ -143,6 +198,9 @@ impl Log {
             // One that was taken over has nothing left to store.
             let _ = status.wait_for(|s| s.durable >= lsn || s.gone).await;
         }
+        self.when(|i| i.notes.is_empty()).await;
+        let seq = self.inner.lock().seq;
+        self.resolved(seq).await;
         Ok(())
     }
 
@@ -170,38 +228,214 @@ impl Log {
         Turn { log: self.clone(), id: id.into(), lock }
     }
 
-    /// From now on this process has `id` as its owner number `epoch`, and no other handle to it.
-    /// Also the last segment that can hold frames of an earlier one.
-    pub(crate) fn claim(self: &Arc<Self>, id: &str, epoch: u64) -> (Claim, u64) {
-        let id: Arc<str> = id.into();
-        let (status, rx) = watch::channel(Status::default());
+    /// An open of `id` begins, with the manifest `m`: its handle.
+    pub(crate) fn opened(&self, id: &Arc<str>, m: &Manifest) -> (u64, watch::Receiver<Status>) {
+        let (status, rx) = watch::channel(Status { durable: m.end(), gone: false });
         let mut i = self.inner.lock();
-        i.gone(&id, u64::MAX);
-        let local = Local { epoch, next: 1, ms: 0, status, fresh: Vec::new(), early: BTreeMap::new(), backlog: VecDeque::new() };
+        i.gone(id);
+        i.handles += 1;
+        let local = Local {
+            handle: i.handles,
+            epoch: m.epoch,
+            logged: false,
+            waiting: VecDeque::new(),
+            committing: false,
+            clean: m.run.is_none(),
+            budget: None,
+            round: 0,
+            next: m.end() + 1,
+            ms: m.end_ms(),
+            status,
+            fresh: Vec::new(),
+            early: BTreeMap::new(),
+            backlog: m.pieces.iter().filter(|p| p.last > m.state.covered).map(|p| (p.last, p.bytes)).collect(),
+        };
         i.tenants.insert(id.clone(), local);
-        (Claim { log: self.clone(), id, epoch, status: rx }, i.seq)
+        (i.handles, rx)
     }
 
-    /// The claim's tenant can append, after the frames of `m`.
-    pub(crate) fn opened(&self, claim: &Claim, m: &Manifest) -> Result<()> {
+    /// The last segment started.
+    pub(crate) fn started(&self) -> u64 {
+        self.inner.lock().seq
+    }
+
+    pub(crate) fn has(&self, id: &str, handle: u64) -> bool {
+        self.inner.lock().local(id, handle).is_ok()
+    }
+
+    /// Forget the tenant, or only that open of it.
+    pub(crate) fn evict(&self, id: &str, handle: Option<u64>) {
         let mut i = self.inner.lock();
-        let l = i.local(&claim.id, claim.epoch)?;
-        l.next = m.end() + 1;
-        l.ms = m.end_ms();
-        l.backlog = m.pieces.iter().filter(|p| p.last > m.state.covered).map(|p| (p.last, p.bytes)).collect();
-        l.status.send_modify(|s| s.durable = m.end());
-        Ok(())
-    }
-
-    /// What the tenant's owner number `epoch`, if it's open here, stored since its manifest.
-    pub(crate) fn fresh(&self, id: &str, epoch: u64) -> Option<Vec<Piece>> {
-        self.inner.lock().local(id, epoch).ok().map(|l| l.fresh.clone())
-    }
-
-    /// Forget the tenant if its epoch is before `epoch`.
-    pub(crate) fn evict(&self, id: &str, epoch: u64) {
-        self.inner.lock().gone(id, epoch);
+        if handle.is_none_or(|h| i.local(id, h).is_ok()) {
+            i.gone(id);
+        }
+        drop(i);
         self.room.notify_waiters();
+    }
+
+    /// The last segment started. The tenant's manifest is about to name this log from there on: the
+    /// next segment, if there ever is one, says so, for garbage collection to know the tenant
+    /// before it judges any segment after that number.
+    pub(crate) fn naming(&self, id: &str, handle: u64, epoch: u64) -> Result<u64> {
+        let mut i = self.inner.lock();
+        i.local(id, handle)?;
+        let of: Arc<str> = id.into();
+        i.naming.entry(of.clone()).or_default().push(Batch { id: of, handle, epoch, first: 1, last: 0, ms: 0, raw: Bytes::new() });
+        Ok(i.seq)
+    }
+
+    /// Stop writing the tenant's frames to the log, unless some are on their way there.
+    pub(crate) fn leave(&self, id: &str, handle: u64) -> Result<bool> {
+        let mut i = self.inner.lock();
+        let l = i.local(id, handle)?;
+        l.logged &= l.status.borrow().durable + 1 < l.next;
+        Ok(!l.logged)
+    }
+
+    /// The pieces stored in the log since the manifest was written, and whether there are more after
+    /// a frame that isn't stored.
+    pub(crate) fn fresh(&self, id: &str, handle: u64) -> Result<(Vec<Piece>, bool)> {
+        let mut i = self.inner.lock();
+        let l = i.local(id, handle)?;
+        Ok((l.fresh.clone(), !l.early.is_empty()))
+    }
+
+    /// The same of whichever open of the tenant writes to the log as its owner number `epoch`.
+    pub(crate) fn fresh_of(&self, id: &str, epoch: u64) -> Option<Vec<Piece>> {
+        let i = self.inner.lock();
+        i.tenants.get(id).filter(|l| l.logged && l.epoch == epoch).map(|l| l.fresh.clone())
+    }
+
+    /// The tenant's manifest is `m` now.
+    pub(crate) fn wrote(&self, id: &str, handle: u64, m: &Manifest) {
+        let mut i = self.inner.lock();
+        let Ok(l) = i.local(id, handle) else { return };
+        l.epoch = m.epoch;
+        l.clean = m.run.is_none();
+        l.fresh.retain(|p| p.last > m.end());
+        while l.backlog.front().is_some_and(|(last, _)| *last <= m.state.covered) {
+            l.backlog.pop_front();
+        }
+        if l.clean {
+            // The log needn't lead anyone to its frames any more.
+            i.block.remove(id);
+            i.naming.remove(id);
+            shrink(&mut i.block);
+            shrink(&mut i.naming);
+        }
+    }
+
+    /// Frames for the manifest. None: there are no more for now.
+    pub(crate) fn waiting(&self, id: &str, handle: u64) -> Option<Vec<Batch>> {
+        let mut i = self.inner.lock();
+        let l = i.local(id, handle).ok()?;
+        let batches: Vec<Batch> = std::mem::take(&mut l.waiting).into_iter().map(Batch::freeze).collect();
+        l.committing = !batches.is_empty();
+        i.unstored -= batches.iter().map(|b| b.raw.len()).sum::<usize>();
+        (!batches.is_empty()).then_some(batches)
+    }
+
+    /// The manifest is `m` now: `batches` are in it, or can go to the log it names.
+    pub(crate) fn committed(self: &Arc<Self>, id: &Arc<str>, handle: u64, batches: Vec<Batch>, m: &Manifest) {
+        let mut guard = self.inner.lock();
+        let i = &mut *guard;
+        let Ok(l) = i.local(id, handle) else { return };
+        l.logged = m.run.is_some();
+        let mut queue = VecDeque::new();
+        let last = batches.last().map_or(0, |b| b.last);
+        if m.end() >= last {
+            l.backlog.push_back((last, batches.iter().map(|b| b.raw.len() as u64).sum()));
+            l.status.send_modify(|s| s.durable = last);
+        } else {
+            queue.extend(batches.into_iter().map(|b| Batch { id: b.id, handle, epoch: m.epoch, first: b.first, last: b.last, ms: b.ms, raw: Vec::from(b.raw) }));
+        }
+        let added = queue.iter().map(|b| b.raw.len()).sum::<usize>();
+        if l.logged {
+            queue.extend(std::mem::take(&mut l.waiting).into_iter().map(|b| Batch { epoch: m.epoch, ..b }));
+        }
+        i.unstored += added;
+        i.pending_bytes += queue.iter().map(|b| b.raw.len()).sum::<usize>();
+        if !queue.is_empty() {
+            i.queue(id).append(&mut queue);
+        }
+        self.stir(i);
+        drop(guard);
+        self.room.notify_waiters();
+    }
+
+    /// Tell garbage collection, in the next segment. The answer comes when that is stored.
+    pub(crate) fn note(self: &Arc<Self>, note: Note) -> oneshot::Receiver<()> {
+        let (heard, rx) = oneshot::channel();
+        let mut i = self.inner.lock();
+        i.notes.push(note);
+        i.noting.push(heard);
+        self.stir(&mut i);
+        rx
+    }
+
+    /// See that what waits is uploaded.
+    fn stir(self: &Arc<Self>, i: &mut Inner) {
+        if !i.waits() {
+            return;
+        }
+        if !std::mem::replace(&mut i.uploading, true) {
+            self.runtime.spawn(self.clone().upload_pending());
+        } else if i.pending_bytes >= self.cfg.flush_bytes || i.all_back(self.cfg.min_gap) {
+            self.kick.notify_one();
+        }
+    }
+
+    pub(crate) fn append(shared: &Arc<Shared>, parts: &[&[u8]]) -> Result<Lsn> {
+        let len: usize = parts.iter().map(|p| p.len()).sum();
+        if len > MAX_FRAME {
+            return Err(Error::Storage(anyhow::anyhow!("a frame of {len} bytes: the most is {MAX_FRAME}")));
+        }
+        let log = &shared.log;
+        let mut guard = log.inner.lock();
+        let i = &mut *guard;
+        let l = i.local(&shared.id, shared.handle)?;
+        let lsn = l.next;
+        l.next += 1;
+        l.ms = l.ms.max(now_ms());
+        let (ms, epoch, logged) = (l.ms, l.epoch, l.logged);
+        let of = if logged {
+            i.queue(&shared.id)
+        } else {
+            if !std::mem::replace(&mut l.committing, true) {
+                log.runtime.spawn(shared.clone().commit());
+            }
+            &mut l.waiting
+        };
+        if of.back().is_none_or(|b| b.raw.len() >= log.cfg.flush_bytes / 4) {
+            of.push_back(Batch { id: shared.id.clone(), handle: shared.handle, epoch, first: lsn, last: lsn, ms, raw: Vec::new() });
+        }
+        let b = of.back_mut().expect("just added");
+        segment::put_frame(&mut b.raw, ms, len, parts);
+        (b.last, b.ms) = (lsn, ms);
+        i.unstored += 12 + len;
+        if logged {
+            i.pending_bytes += 12 + len;
+            log.stir(i);
+        }
+        Ok(lsn)
+    }
+
+    pub(crate) async fn ready(&self) {
+        self.when(|i| i.unstored <= self.cfg.max_pending_bytes).await
+    }
+
+    /// The last frame appended.
+    pub(crate) fn appended(&self, id: &str, handle: u64) -> Result<Lsn> {
+        Ok(self.inner.lock().local(id, handle)?.next - 1)
+    }
+
+    pub(crate) fn backlog(&self, id: &str, handle: u64) -> (u64, usize) {
+        self.inner.lock().local(id, handle).map_or((0, 0), |l| (l.backlog.iter().map(|b| b.1).sum(), l.backlog.len()))
+    }
+
+    /// Whether the stored manifest has everything, and nothing leads from it into a log.
+    pub(crate) fn clean(&self, id: &str, handle: u64) -> bool {
+        self.inner.lock().local(id, handle).is_ok_and(|l| l.clean && l.status.borrow().durable + 1 == l.next)
     }
 
     /// Wait until every segment up to `seq` is stored, or was refused.
@@ -222,7 +456,7 @@ impl Log {
     }
 
     /// Runs while frames wait: one segment for all there are, `min_gap` after the last at the
-    /// earliest. If there are many the next doesn't wait, and the tenants take turns: who loads much
+    /// earliest, or as soon as nobody else is to be expected ([`Inner::all_back`]). If there are many the next doesn't wait, and the tenants take turns: who loads much
     /// holds nobody else up by more than what is on its way.
     async fn upload_pending(self: Arc<Self>) {
         loop {
@@ -230,13 +464,13 @@ impl Log {
             tokio::task::yield_now().await;
             let wait = {
                 let mut i = self.inner.lock();
-                if i.pending.is_empty() {
+                if !i.waits() {
                     i.uploading = false;
                     i.urgent = false;
                     return;
                 }
                 let due = i.last_start.map(|t| t + self.cfg.min_gap).filter(|t| *t > Instant::now());
-                due.filter(|_| !i.urgent && i.pending_bytes < self.cfg.flush_bytes)
+                due.filter(|_| !i.urgent && i.pending_bytes < self.cfg.flush_bytes && !i.all_back(self.cfg.min_gap))
             };
             if let Some(due) = wait {
                 tokio::select! {
@@ -246,58 +480,61 @@ impl Log {
                 continue;
             }
             let permit = self.window.clone().acquire_owned().await.expect("never closed");
-            let (seq, batches) = {
+            let (seq, load) = {
                 let mut i = self.inner.lock();
-                let batches = i.take(self.cfg.flush_bytes);
-                if batches.is_empty() {
+                let load = i.take(self.cfg.flush_bytes);
+                if load.batches.is_empty() && load.notes.is_empty() {
                     continue;
                 }
                 i.urgent &= !i.pending.is_empty();
                 i.last_start = Some(Instant::now());
-                i.start(batches, permit)
+                let noting = std::mem::take(&mut i.noting);
+                let launched = i.launch(load, noting, permit);
+                i.pay(&launched.1, self.cfg.min_gap);
+                launched
             };
-            tokio::spawn(self.clone().upload(seq, batches));
+            tokio::spawn(self.clone().upload(seq, load));
         }
     }
 
-    /// Create `key`, or find what is there instead: `None`. A request that takes long gets company:
-    /// the bytes are the same, so it doesn't matter which one arrives first, or that both do.
-    async fn put_segment(&self, key: &str, data: &Bytes) -> anyhow::Result<Option<()>> {
-        let patience = tuning().patience + Duration::from_micros(data.len() as u64 / 20);
-        let mut sent = FuturesUnordered::from_iter([self.objects.put_new(key, data.clone())]);
+    /// Send a request to write `len` bytes. If it takes long it gets company: writes here are
+    /// conditional and of the same bytes, so it doesn't matter which one arrives first, or that both do.
+    pub(crate) async fn twice<T, F: Future<Output = anyhow::Result<T>>>(&self, len: usize, send: impl Fn() -> F) -> anyhow::Result<T> {
+        let patience = tuning().patience + Duration::from_micros(len as u64 / 20);
+        let mut sent = FuturesUnordered::from_iter([send()]);
         loop {
             let answer = match tokio::time::timeout(patience, sent.next()).await {
                 Ok(a) => a.expect("one is on its way"),
                 Err(_) if sent.len() == 1 => {
-                    sent.push(self.objects.put_new(key, data.clone()));
+                    sent.push(send());
                     continue;
                 }
                 Err(_) => sent.next().await.expect("two are on their way"),
             };
             if answer.is_ok() || sent.is_empty() {
-                return Ok(answer?.map(|_| ()));
+                return answer;
             }
         }
     }
 
     /// Store a segment. It has its number until storage says what's there: the same bytes are sent
     /// again after an error, which may have been one of the answer only.
-    async fn upload(self: Arc<Self>, seq: u64, batches: Arc<Vec<Batch>>) {
-        let bytes: usize = batches.iter().map(|b| b.raw.len()).sum();
-        let of = batches.clone();
-        let encoded = if bytes > 256 << 10 { tokio::task::spawn_blocking(move || segment::encode(&of)).await.expect("encoding a segment") } else { segment::encode(&of) };
+    async fn upload(self: Arc<Self>, seq: u64, load: Arc<Load>) {
+        let bytes: usize = load.batches.iter().map(|b| b.raw.len()).sum();
+        let of = load.clone();
+        let encoded = if bytes > 256 << 10 { tokio::task::spawn_blocking(move || segment::encode(&of.batches, &of.notes)).await.expect("encoding a segment") } else { segment::encode(&of.batches, &of.notes) };
         let (data, entries) = encoded.expect("compressing into memory");
         let key = segment::segment_key(&self.name, seq);
-        let mut wait = Duration::from_millis(50);
+        let (mut wait, began) = (Duration::from_millis(50), Instant::now());
         let outcome = loop {
-            let failed = match self.put_segment(&key, &data).await {
-                Ok(Some(())) => break Outcome::Stored(entries),
+            let failed = match self.twice(data.len(), || self.objects.put_new(&key, data.clone())).await {
+                Ok(Some(_)) => break Outcome::Stored(entries),
                 Ok(None) => match self.objects.get(&key).await {
                     Ok(Some(there)) => match segment::decode_header(&there) {
                         Ok(Ok(h)) if h.entries.is_empty() && !h.fences.is_empty() => break Outcome::Fenced(h.fences),
                         _ => {
                             tracing::error!(key, "another writer has this log");
-                            break Outcome::Taken;
+                            break Outcome::Lost;
                         }
                     },
                     Ok(None) => anyhow::anyhow!("the object there went away"),
@@ -305,6 +542,10 @@ impl Log {
                 },
                 Err(e) => e,
             };
+            if !self.cfg.quarantine.is_zero() && began.elapsed() > self.cfg.quarantine / 2 {
+                tracing::error!(error = %failed, key, "gave up storing a log segment, and with it all open tenants");
+                break Outcome::Lost;
+            }
             tracing::warn!(error = %failed, key, "storing a log segment failed, trying again");
             tokio::time::sleep(wait).await;
             wait = (wait * 2).min(Duration::from_secs(5));
@@ -315,12 +556,13 @@ impl Log {
                 slot.outcome = Some(outcome);
             }
             let again = i.resolve(&self.name, &self.kept);
+            self.stir(&mut i);
             let index = !i.indexes.is_empty() && !std::mem::replace(&mut i.indexing, true);
             (again, index)
         };
         self.room.notify_waiters();
-        for (seq, batches) in again {
-            self.clone().spawn_upload(seq, batches);
+        for (seq, load) in again {
+            self.clone().spawn_upload(seq, load);
         }
         if index {
             tokio::spawn(self.clone().write_indexes());
@@ -328,9 +570,9 @@ impl Log {
     }
 
     /// Outside of `upload` for the compiler's sake: a future can't hold itself.
-    fn spawn_upload(self: Arc<Self>, seq: u64, batches: Arc<Vec<Batch>>) {
+    fn spawn_upload(self: Arc<Self>, seq: u64, load: Arc<Load>) {
         let runtime = self.runtime.clone();
-        runtime.spawn(self.upload(seq, batches));
+        runtime.spawn(self.upload(seq, load));
     }
 
     /// One after the other: whoever reads a log takes the last index there is for the end of all.
@@ -362,34 +604,85 @@ impl Log {
 
 impl Batch<Vec<u8>> {
     fn freeze(self) -> Batch {
-        Batch { id: self.id, epoch: self.epoch, first: self.first, last: self.last, ms: self.ms, raw: Bytes::from(self.raw) }
+        Batch { id: self.id, handle: self.handle, epoch: self.epoch, first: self.first, last: self.last, ms: self.ms, raw: Bytes::from(self.raw) }
+    }
+}
+
+/// Many that were there at a time leave no room behind that nobody needs.
+fn shrink<V>(map: &mut HashMap<Arc<str>, V>) {
+    if map.capacity() > 32 && map.len() < map.capacity() / 8 {
+        map.shrink_to(map.len() * 2);
     }
 }
 
 impl Inner {
-    fn local(&mut self, id: &str, epoch: u64) -> Result<&mut Local> {
-        self.tenants.get_mut(id).filter(|l| l.epoch == epoch).ok_or_else(|| Error::Fenced(id.into()))
+    fn local(&mut self, id: &str, handle: u64) -> Result<&mut Local> {
+        self.tenants.get_mut(id).filter(|l| l.handle == handle).ok_or_else(|| Error::Fenced(id.into()))
     }
 
-    /// The tenant isn't this process's any more, if its epoch is before `epoch`. What of it isn't
-    /// on its way yet stays out of the log.
-    fn gone(&mut self, id: &str, epoch: u64) {
-        if self.tenants.get(id).is_none_or(|l| l.epoch >= epoch) {
+    /// Something is to be uploaded.
+    fn waits(&self) -> bool {
+        !self.pending.is_empty() || !self.notes.is_empty()
+    }
+
+    /// The tenant's frames that wait for an upload, for one more.
+    fn queue(&mut self, id: &Arc<str>) -> &mut VecDeque<Batch<Vec<u8>>> {
+        let of = self.pending.entry(id.clone()).or_default();
+        if of.is_empty() {
+            self.turns.push_back(id.clone());
+        }
+        if let Some(l) = self.tenants.get_mut(id) {
+            self.away -= l.back(self.round);
+        }
+        of
+    }
+
+    /// Whether to go on before `min_gap` is over: everyone who was in the last upload has its answer
+    /// and waits with more, so that waiting for others would gather nobody, and the node and one of
+    /// those who wait still have uploads to spare. Someone who writes alone goes at the speed of
+    /// storage then, and many who write in step do. Those who commit now and then are gathered.
+    fn all_back(&self, gap: Duration) -> bool {
+        let ((node, tenant), now) = (tuning().burst, Instant::now());
+        self.away == 0
+            && self.slots.is_empty()
+            && Budget::left(self.budget, node, gap, now) >= 1.0
+            && self.pending.keys().any(|id| self.tenants.get(id).is_some_and(|l| Budget::left(l.budget, tenant, gap, now) >= 1.0))
+    }
+
+    /// An upload starts: it counts for the node and for everyone who is in it.
+    fn pay(&mut self, load: &Load, gap: Duration) {
+        let ((node, tenant), now) = (tuning().burst, Instant::now());
+        Budget::take(&mut self.budget, node, gap, now);
+        if load.batches.iter().all(|b| b.last < b.first) {
             return;
         }
-        let l = self.tenants.remove(id).expect("just seen");
+        (self.round, self.away) = (self.seq, 0);
+        for b in &load.batches {
+            // Who sends a lot pays more often. It isn't away if it has more waiting already.
+            let Some(l) = self.tenants.get_mut(&b.id).filter(|l| b.last >= b.first && l.round != self.round) else { continue };
+            Budget::take(&mut l.budget, tenant, gap, now);
+            if !self.pending.contains_key(&b.id) {
+                l.round = self.round;
+                self.away += 1;
+            }
+        }
+    }
+
+    /// The tenant isn't this process's any more. What of it isn't on its way yet stays out of storage.
+    fn gone(&mut self, id: &str) {
+        let Some(mut l) = self.tenants.remove(id) else { return };
+        self.away -= l.back(self.round);
         l.status.send_modify(|s| s.gone = true);
+        self.unstored -= l.waiting.iter().map(|b| b.raw.len()).sum::<usize>();
         for b in self.pending.remove(id).into_iter().flatten() {
             self.pending_bytes -= b.raw.len();
             self.unstored -= b.raw.len();
         }
-        if self.tenants.capacity() > 1024 && self.tenants.len() < self.tenants.capacity() / 8 {
-            self.tenants.shrink_to_fit();
-        }
+        shrink(&mut self.tenants);
     }
 
-    /// What goes into the next segment: `limit` bytes, or a batch more.
-    fn take(&mut self, limit: usize) -> Vec<Batch> {
+    /// What goes into the next segment: `limit` bytes of frames, or a batch more.
+    fn take(&mut self, limit: usize) -> Load {
         let (mut batches, mut bytes) = (Vec::new(), 0);
         while bytes < limit
             && let Some(id) = self.turns.pop_front()
@@ -408,26 +701,37 @@ impl Inner {
             self.pending = HashMap::new();
             self.turns = VecDeque::new();
         }
-        batches
+        let notes = std::mem::take(&mut self.notes);
+        if !batches.is_empty() || !notes.is_empty() {
+            batches.extend(std::mem::take(&mut self.naming).into_values().flatten());
+        }
+        Load { batches, notes }
     }
 
-    fn start(&mut self, batches: Vec<Batch>, permit: OwnedSemaphorePermit) -> (u64, Arc<Vec<Batch>>) {
+    fn launch(&mut self, load: Load, noting: Vec<oneshot::Sender<()>>, permit: OwnedSemaphorePermit) -> (u64, Arc<Load>) {
         self.seq += 1;
-        let batches = Arc::new(batches);
-        self.slots.push_back(Slot { seq: self.seq, outcome: None, batches: batches.clone(), permit });
-        (self.seq, batches)
+        let load = Arc::new(load);
+        self.slots.push_back(Slot { seq: self.seq, outcome: None, load: load.clone(), noting, permit });
+        (self.seq, load)
     }
 
     /// Take note of the uploads that ended, in order. Returns those to start in their place.
-    fn resolve(&mut self, log: &str, kept: &Arc<AtomicUsize>) -> Vec<(u64, Arc<Vec<Batch>>)> {
+    fn resolve(&mut self, log: &str, kept: &Arc<AtomicUsize>) -> Vec<(u64, Arc<Load>)> {
         let mut again = Vec::new();
         while self.slots.front().is_some_and(|s| s.outcome.is_some()) {
-            let Slot { seq, outcome, batches, permit } = self.slots.pop_front().expect("just seen");
+            let Slot { seq, outcome, load, noting, permit } = self.slots.pop_front().expect("just seen");
             match outcome.expect("just seen") {
                 Outcome::Stored(entries) => {
-                    for (b, e) in batches.iter().zip(entries) {
+                    for heard in noting {
+                        // Whoever it was may have gone.
+                        let _ = heard.send(());
+                    }
+                    self.block_notes.extend(load.notes.iter().cloned());
+                    for (b, e) in load.batches.iter().zip(entries) {
                         self.unstored -= b.raw.len();
-                        if let Ok(l) = self.local(&b.id, b.epoch) {
+                        if b.last >= b.first
+                            && let Ok(l) = self.local(&b.id, b.handle)
+                        {
                             let place = Place::Segment { log: log.into(), seq, at: e.at };
                             l.stored(Piece { first: b.first, last: b.last, ms: b.ms, bytes: b.raw.len() as u64, place, kept: Kept::new(&b.raw, kept, KEEP) });
                         }
@@ -436,25 +740,29 @@ impl Inner {
                 }
                 Outcome::Fenced(fences) => {
                     for f in fences {
-                        self.gone(&f.tenant, f.epoch);
+                        if self.tenants.get(&*f.tenant).is_some_and(|l| l.epoch < f.epoch) {
+                            self.gone(&f.tenant);
+                        }
                         self.block_fences.push((seq, f));
                     }
-                    let (rest, lost): (Vec<Batch>, Vec<Batch>) = batches.iter().cloned().partition(|b| self.tenants.get(&b.id).is_some_and(|l| l.epoch == b.epoch));
+                    // That a tenant's manifest names this log has to be said even if the tenant is gone.
+                    let (mut rest, lost): (Vec<Batch>, Vec<Batch>) = load.batches.iter().cloned().partition(|b| b.last < b.first || self.tenants.get(&b.id).is_some_and(|l| l.handle == b.handle));
                     self.unstored -= lost.iter().map(|b| b.raw.len()).sum::<usize>();
-                    if !rest.is_empty() {
-                        again.push(self.start(rest, permit));
+                    if !rest.is_empty() || !load.notes.is_empty() {
+                        rest.extend(std::mem::take(&mut self.naming).into_values().flatten());
+                        again.push(self.launch(Load { batches: rest, notes: load.notes.clone() }, noting, permit));
                     }
                 }
-                Outcome::Taken => {
-                    self.unstored -= batches.iter().map(|b| b.raw.len()).sum::<usize>();
+                Outcome::Lost => {
+                    self.unstored -= load.batches.iter().map(|b| b.raw.len()).sum::<usize>();
                     for id in self.tenants.keys().cloned().collect::<Vec<_>>() {
-                        self.gone(&id, u64::MAX);
+                        self.gone(&id);
                     }
                 }
             }
             if seq % tuning().block == 0 {
                 let entries = std::mem::take(&mut self.block).into_values().flatten().collect();
-                self.indexes.push_back((seq, Index { entries, fences: std::mem::take(&mut self.block_fences) }));
+                self.indexes.push_back((seq, Index { entries, fences: std::mem::take(&mut self.block_fences), notes: std::mem::take(&mut self.block_notes) }));
             }
         }
         again
@@ -462,6 +770,11 @@ impl Inner {
 }
 
 impl Local {
+    /// It has more, or is gone: 1 if the upload `round` was still waiting for that.
+    fn back(&mut self, round: u64) -> usize {
+        (std::mem::take(&mut self.round) == round && round > 0) as usize
+    }
+
     fn stored(&mut self, p: Piece) {
         self.early.insert(p.first, p);
         let mut durable = self.status.borrow().durable;
@@ -474,20 +787,6 @@ impl Local {
         if durable > before {
             self.status.send_modify(|s| s.durable = durable);
         }
-    }
-}
-
-/// This process's hold on a tenant. Dropped, the process forgets the tenant.
-pub(crate) struct Claim {
-    log: Arc<Log>,
-    id: Arc<str>,
-    epoch: u64,
-    status: watch::Receiver<Status>,
-}
-
-impl Drop for Claim {
-    fn drop(&mut self) {
-        self.log.evict(&self.id, self.epoch + 1);
     }
 }
 
@@ -506,112 +805,6 @@ impl Drop for Turn {
             opening.remove(&self.id);
             if opening.is_empty() {
                 opening.shrink_to_fit();
-            }
-        }
-    }
-}
-
-impl Claim {
-    pub fn id(&self) -> &str {
-        &self.id
-    }
-
-    pub fn epoch(&self) -> u64 {
-        self.epoch
-    }
-
-    pub fn log(&self) -> &Arc<Log> {
-        &self.log
-    }
-
-    pub fn append(&self, parts: &[&[u8]]) -> Result<Lsn> {
-        let len: usize = parts.iter().map(|p| p.len()).sum();
-        if len > MAX_FRAME {
-            return Err(Error::Storage(anyhow::anyhow!("a frame of {len} bytes: the most is {MAX_FRAME}")));
-        }
-        let mut guard = self.log.inner.lock();
-        let i = &mut *guard;
-        let l = i.tenants.get_mut(&self.id).filter(|l| l.epoch == self.epoch).ok_or_else(|| Error::Fenced(self.id.to_string()))?;
-        let lsn = l.next;
-        l.next += 1;
-        l.ms = l.ms.max(now_ms());
-        let of = i.pending.entry(self.id.clone()).or_default();
-        if of.is_empty() {
-            i.turns.push_back(self.id.clone());
-        }
-        if of.back().is_none_or(|b| b.raw.len() >= self.log.cfg.flush_bytes / 4) {
-            of.push_back(Batch { id: self.id.clone(), epoch: self.epoch, first: lsn, last: lsn, ms: l.ms, raw: Vec::new() });
-        }
-        let b = of.back_mut().expect("just added");
-        segment::put_frame(&mut b.raw, l.ms, len, parts);
-        (b.last, b.ms) = (lsn, l.ms);
-        i.pending_bytes += 12 + len;
-        i.unstored += 12 + len;
-        if !std::mem::replace(&mut i.uploading, true) {
-            self.log.runtime.spawn(self.log.clone().upload_pending());
-        } else if i.pending_bytes >= self.log.cfg.flush_bytes {
-            self.log.kick.notify_one();
-        }
-        Ok(lsn)
-    }
-
-    pub async fn durable(&self, lsn: Lsn) -> Result<()> {
-        let mut status = self.status.clone();
-        let _ = status.wait_for(|s| s.durable >= lsn || s.gone).await;
-        // Stored before the takeover: the new owner has it.
-        if status.borrow().durable >= lsn { Ok(()) } else { Err(Error::Fenced(self.id.to_string())) }
-    }
-
-    pub async fn ready(&self) -> Result<()> {
-        self.log.when(|i| i.unstored <= self.log.cfg.max_pending_bytes).await;
-        self.appended().map(|_| ())
-    }
-
-    pub async fn fenced(&self) {
-        let _ = self.status.clone().wait_for(|s| s.gone).await;
-    }
-
-    /// The last frame appended.
-    pub fn appended(&self) -> Result<Lsn> {
-        Ok(self.log.inner.lock().local(&self.id, self.epoch)?.next - 1)
-    }
-
-    /// The pieces stored since the manifest was written, and the segment up to which these are all.
-    pub fn fresh(&self) -> Result<(Vec<Piece>, u64)> {
-        let mut i = self.log.inner.lock();
-        let resolved = i.slots.front().map_or(i.seq, |s| s.seq - 1);
-        let l = i.local(&self.id, self.epoch)?;
-        let early = l.early.values().filter_map(|p| if let Place::Segment { seq, .. } = p.place { Some(seq - 1) } else { None }).min();
-        Ok((l.fresh.clone(), early.map_or(resolved, |e| e.min(resolved))))
-    }
-
-    /// The first `fresh` of them are in the manifest now, whose state covers `covered`.
-    pub fn written(&self, fresh: usize, covered: Lsn) {
-        if let Ok(l) = self.log.inner.lock().local(&self.id, self.epoch) {
-            l.fresh.drain(..fresh);
-            while l.backlog.front().is_some_and(|(last, _)| *last <= covered) {
-                l.backlog.pop_front();
-            }
-        }
-    }
-
-    pub fn backlog(&self) -> (u64, usize) {
-        self.log.inner.lock().local(&self.id, self.epoch).map_or((0, 0), |l| (l.backlog.iter().map(|b| b.1).sum(), l.backlog.len()))
-    }
-
-    /// Another node owns it.
-    pub fn lost(&self) {
-        self.log.evict(&self.id, self.epoch + 1);
-    }
-
-    /// Its manifest has everything: the log needn't lead anyone to its frames.
-    pub fn closed(&self) {
-        let mut i = self.log.inner.lock();
-        if i.local(&self.id, self.epoch).is_ok() {
-            i.gone(&self.id, u64::MAX);
-            i.block.remove(&self.id);
-            if i.block.is_empty() {
-                i.block.shrink_to_fit();
             }
         }
     }

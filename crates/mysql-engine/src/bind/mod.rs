@@ -18,6 +18,7 @@ pub use view::{ViewCheck, mergeable};
 pub use expr::wrong_arguments;
 
 use crate::catalog::{Relation, same_name};
+use crate::kept::UserVars;
 use crate::names::Name;
 use crate::programs::{Frame, Functions};
 use crate::table_locks::TableLocks;
@@ -51,7 +52,7 @@ pub struct Settings<'a> {
     /// The statement's text and where in it spans begin to count: `BINARY a` and `CAST(a AS BINARY)` are
     /// one tree. Empty when it was warned of before (a prepared statement, a view).
     pub text: (&'a [u8], u32),
-    pub user_vars: &'a HashMap<String, (Value, Type)>,
+    pub user_vars: &'a UserVars,
     /// A system variable's value now: 1193 for a name that is none.
     pub system: &'a (dyn Fn(Option<ast::Scope>, &str) -> Result<(Value, Type), Error> + Sync),
     /// LOCK TABLES'.

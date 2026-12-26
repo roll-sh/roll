@@ -729,7 +729,7 @@ impl Session {
         let mut env = self.env();
         env.writing = true;
         env.row = 0;
-        let mut none = std::collections::HashMap::new();
+        let mut none = crate::kept::UserVars::default();
         let mut cx = Cx::new(&change.tx, &mut env, &mut none, &self.killer, &self.engine.work);
         let w = Writer { rows: &to, tx: &change.tx };
         let mut scan = change.tx.scan(from.indexes[0].span.clone().into(), ScanOptions::default()).map_err(from_store)?;

@@ -504,7 +504,7 @@ fn ordinary_statements_need_little_stack() {
                 ("SELECT IF(1, ", "1", ", 0)"), ("SELECT CASE WHEN 1 THEN ", "1", " END"), ("SELECT COALESCE(NULL, ", "1", ")"), ("SELECT NOT NOT ", "1", ""), ("SELECT 1 + (", "0", ")"),
             ] {
                 let queries = open.contains("SELECT * FROM") || middle.contains("SELECT");
-                for n in [30, 60, 84, 126, 200, 254, 5000] {
+                for n in [11, 30, 60, 84, 126, 200, 254, 5000] {
                     let inner = if queries { open.to_string() } else { open.trim_start_matches("SELECT ").to_string() };
                     let q = format!("{}{}{middle}{}", if queries { "" } else { "SELECT " }, inner.repeat(n), close.repeat(n));
                     let is = c.run(&q).await;
