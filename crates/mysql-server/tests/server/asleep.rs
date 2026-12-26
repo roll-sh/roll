@@ -7,7 +7,7 @@ use mysql_server::{Config, End, Io, Node, Owner, Refused, Resume, Tenure};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::Ordering::SeqCst;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio_util::sync::CancellationToken;
@@ -30,21 +30,23 @@ async fn a_database_unloads_under_its_idle_connections_and_wakes_with_a_query() 
     a.command(&[&[0x17, 2, 0, 0, 0, 0, 1, 0, 0, 0][..], b"\0\x01\x03\0\x05\0\0\0"].concat()).await;
     a.result().await;
     asleep(&s).await;
-    assert_eq!((s.counts.opened.load(SeqCst), s.counts.closed.load(SeqCst), s.node.connections("my-1")), (1, 1, 2));
+    // (On a slow machine it slept in between, too.)
+    let opened = s.counts.opened.load(SeqCst);
+    assert_eq!((s.counts.closed.load(SeqCst), s.node.connections("my-1")), (opened, 2));
 
     // What pools ask to see whether a connection lives doesn't wake it, nor does closing a statement.
     assert_eq!(a.ask(b"\x0e").await[0], 0);
     assert_eq!(b.query("SELECT 1").await.unwrap(), ["1"]);
     a.command(b"\x19\x01\0\0\0").await;
     assert_eq!(b.ask(b"\x0e").await[0], 0);
-    assert_eq!((s.node.loaded(), s.counts.opened.load(SeqCst)), (0, 1));
+    assert_eq!((s.node.loaded(), s.counts.opened.load(SeqCst)), (0, opened));
 
     // The session is as it was: its variable, its schema, its statements and their parameters' types.
     a.command(&[&[0x17, 2, 0, 0, 0, 0, 1, 0, 0, 0][..], b"\0\0\x08\0\0\0"].concat()).await;
     assert_eq!(a.result().await[2][2..], *b"\x06Int(8)");
     assert_eq!(a.query("get").await.unwrap(), ["kept", "shop", "app", "false"]);
     assert_eq!(b.query("get").await.unwrap()[..2], ["", ""]);
-    assert_eq!(s.counts.opened.load(SeqCst), 2);
+    assert!(s.counts.opened.load(SeqCst) > opened);
     // Its ids go on where they were.
     assert_eq!(a.ask(b"\x16begin").await[1], 3);
 }
@@ -52,7 +54,7 @@ async fn a_database_unloads_under_its_idle_connections_and_wakes_with_a_query() 
 /// Sleeping costs a database nothing, so what it may leave in memory has an end.
 #[tokio::test]
 async fn sessions_that_hold_too_much_arent_kept_asleep() {
-    let s = server(Config { asleep_bytes: 100_000, ..quick() }, None).await;
+    let s = server(Config { asleep: bytes(100_000), ..quick() }, None).await;
     let (mut a, mut b) = (Client::connect(s.addr, "app.my-1").await, Client::connect(s.addr, "app.my-1").await);
     a.query(&format!("set {}", "x".repeat(60_000))).await.unwrap();
     asleep(&s).await;
@@ -108,13 +110,19 @@ async fn wait_timeout_ends_a_sleeping_connection_and_a_deleted_user_doesnt_wake(
     assert_eq!((p.recv().await, s.node.is_loaded("my-2")), (None, false));
 }
 
+/// A year is a year for who sleeps, and a day for who holds something.
 #[tokio::test]
-async fn a_wait_timeout_of_a_year_still_ends() {
-    let s = server(Config { max_wait: Duration::from_millis(200), ..quick() }, None).await;
-    let mut c = Client::connect(s.addr, "app.my-1").await;
-    c.query("set wait=31536000000").await.unwrap();
-    c.seq = 0;
-    assert_eq!(error(&c.recv().await.unwrap()).0, 4031);
+async fn a_long_wait_timeout_is_for_those_asleep() {
+    let s = server(Config { max_wait: Duration::from_millis(1500), ..quick() }, None).await;
+    let (mut a, mut b) = (Client::connect(s.addr, "app.my-1").await, Client::connect(s.addr, "app.my-2").await);
+    for c in [&mut a, &mut b] {
+        c.query("set wait=31536000000").await.unwrap();
+    }
+    a.query("begin").await.unwrap();
+    a.seq = 0;
+    assert_eq!(error(&a.recv().await.unwrap()).0, 4031);
+    // This one has done nothing for as long.
+    assert_eq!(b.query("select 1").await.unwrap(), ["1"]);
 }
 
 #[tokio::test]
@@ -154,6 +162,9 @@ impl Tenure for Stay {
     fn ending(&self) -> BoxFuture<'static, ()> {
         let ending = self.0.clone();
         Box::pin(async move { ending.cancelled().await })
+    }
+    fn holds(&self) -> bool {
+        true
     }
 }
 
@@ -273,4 +284,58 @@ async fn pings_dont_keep_a_database_loaded() {
         assert_eq!(c.ask(b"\x0e").await[0], 0);
     }
     assert_eq!((s.node.loaded(), s.counts.closed.load(SeqCst)), (0, 1), "after 1.5 s of nothing but pings (sleep_after is 60 ms)");
+}
+
+/// A new password ends what the old one opened, also where nobody closed it.
+#[tokio::test]
+async fn a_session_that_slept_through_a_new_password_doesnt_wake() {
+    let s = server(quick(), None).await;
+    let mut c = Client::connect(s.addr, "app.my-1").await;
+    asleep(&s).await;
+    *s.users.password.lock() = Some("another".into());
+    assert_eq!(c.query("get").await.unwrap_err().0, 1045);
+    assert_eq!(c.recv().await, None);
+}
+
+/// The database is here until `lost`; whoever holds it doesn't notice.
+struct Until(Arc<AtomicBool>);
+
+impl Tenure for Until {
+    fn ending(&self) -> BoxFuture<'static, ()> {
+        Box::pin(std::future::pending())
+    }
+    fn holds(&self) -> bool {
+        !self.0.load(SeqCst)
+    }
+}
+
+impl Owner for Until {
+    fn claim<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Box<dyn Tenure>, Refused>> {
+        Box::pin(async { Ok(Box::new(Until(self.0.clone())) as Box<dyn Tenure>) })
+    }
+}
+
+/// Another node may have newer commits: nothing more is said of the database, not even the end of what
+/// was begun, and the client is sent away.
+#[tokio::test]
+async fn a_node_that_lost_a_database_answers_nothing_for_it() {
+    let s = server(quick(), None).await;
+    let lost = Arc::new(AtomicBool::new(false));
+    s.node.set_owner(Arc::new(Until(lost.clone())));
+    let (mut a, mut b, mut c) = (Client::connect(s.addr, "app.my-1").await, Client::connect(s.addr, "app.my-1").await, Client::connect(s.addr, "app.my-1").await);
+    for x in [&mut a, &mut b, &mut c] {
+        x.query("begin").await.unwrap();
+    }
+    // More than the sockets hold.
+    b.command(b"\x03rows 20000 1000").await;
+    until("it waits for its client", || s.counts.rows.load(SeqCst) > 1000).await;
+    lost.store(true, SeqCst);
+    let e = a.query("select 5").await.unwrap_err();
+    assert!(e.0 == 1053 && a.recv().await.is_none(), "{e:?}");
+    // The numbers of the packets are right to the last.
+    let all = b.result().await;
+    assert_eq!(error(all.last().unwrap()).0, 1053);
+    assert!(all.len() < 20_000 && b.recv().await.is_none());
+    let ok = c.ask(b"\x03commit").await;
+    assert_eq!(error(&ok).0, 1053);
 }

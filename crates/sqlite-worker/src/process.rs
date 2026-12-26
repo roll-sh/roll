@@ -1,6 +1,6 @@
 //! The worker processes of a node.
 
-use crate::budget::{Budget, Hold, Share, Who};
+use budget::{Budget, Hold, Share, Who};
 use crate::control::{self, Order};
 use crate::db::Error;
 use crate::wire::{FRAME, MAX_ROW};
