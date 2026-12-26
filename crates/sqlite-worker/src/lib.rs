@@ -10,7 +10,6 @@
 //! connection may write, and a worker that doesn't answer in time is killed. Nothing exists for a database that isn't used: the
 //! worker goes with its [`Db`], and the nursery a few seconds after the last start.
 
-mod budget;
 mod codes;
 #[cfg(unix)]
 mod control;
@@ -28,7 +27,7 @@ pub use sqlite_store as store;
 pub use budget::{Budget, Full, Hold, Share, Who};
 pub use codes::{code_name, primary_code_name};
 #[cfg(unix)]
-pub use db::{Answer, Conn, Db, Error, Event, Rewrite, Told, Used};
+pub use db::{Answer, Awake, Conn, Db, Error, Event, Rewrite, Told, Used};
 #[cfg(unix)]
 pub use process::{Config, Pool, Program};
 pub use wire::{Bounds, Column, Description, Done, PAGE, Ran, SqlError, State, Statement, Value, Version, columns_size, row_size};

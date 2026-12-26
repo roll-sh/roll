@@ -99,10 +99,11 @@ dblog/t/<tenant>/b/<child>              a branch was made from it
 
 ### What a node gives away
 
-roll sqlite's rule: **everything a client or a worker can make rolld hold is counted against one budget, by
+The rule of both products: **everything a client or a worker can make rolld hold is counted against one budget, by
 whoever holds it, until it's let go; every wait has one deadline that nothing extends.** A budget
-(`sqlite_worker::Budget`) has three bounds, for the node, an owner and a database. Over a bound the answer
-is 503 `busy` with `Retry-After`, before anything runs. Nothing is kept for a database that holds nothing.
+(crate `budget`) has three bounds, for the node, an owner and a database. Over a bound roll sqlite's answer
+is 503 `busy` with `Retry-After`, before anything runs; roll mysql's budgets and errors are in
+[docs/mysql](../mysql/README.md#what-a-node-gives-away), and this table is roll sqlite's. Nothing is kept for a database that holds nothing.
 
 | Budget | Node | Owner | Database | Where |
 | --- | ---: | ---: | ---: | --- |
@@ -151,11 +152,11 @@ than one database may have. A database that no account pays for, such as the ope
 **The bytes and the workers are for a large node; rolld sizes them by its memory** (`rolld/src/databases.rs`, `Room`): both
 products together may hold about a third of it, whatever clients ask.
 
-| Memory of the node | Bytes for clients: node, owner, database | Workers: node, owner | Each cache (pages, blocks, unflushed commits) | roll mysql's sorts |
-| --- | --- | --- | --- | --- |
-| 4 GB (the fleet's `t4g.medium`, `c7g.large`) | 316, 158, 128 MB | 59, 14 | 79 MB | 237 MB |
-| 8 GB | 666, 333, 166 MB | 125, 31 | 166 MB | 500 MB |
-| 16 GB | 1,024, 512, 256 MB | 250, 62 | 256 MB | 1,000 MB |
+| Memory of the node | Bytes for clients: node, owner, database | Workers: node, owner | Each cache (pages, blocks, unflushed commits) | roll mysql, sessions asleep apart: node, owner, database | … asleep |
+| --- | --- | --- | --- | --- | --- |
+| 4 GB (the fleet's `t4g.medium`, `c7g.large`) | 316, 158, 128 MB | 59, 14 | 79 MB | 237, 96, 96 MB | 59 MB |
+| 8 GB | 666, 333, 166 MB | 125, 31 | 166 MB | 500, 125, 125 MB | 125 MB |
+| 16 GB | 1,024, 512, 256 MB | 250, 62 | 256 MB | 1,000, 192, 192 MB | 250 MB |
 
 A worker counts as 8 MB there, what one of a small database takes; it may take up to its `Limits`. If all that is on a
 4 GB node is in use at once, that is 1.3 GB beside the other products': before roll sqlite and roll mysql are turned on
@@ -225,8 +226,10 @@ levels (`level 0` a run a flush, then one run a level, ten times as large each).
 - **What a transaction may know of before it's stored**: a plain read sees what is stored, and what the
   transaction was let to by a lock. Whatever ends a transaction (COMMIT, ROLLBACK, the error of a
   deadlock) is answered when all it saw is stored; its own commit comes after that in the log
-  anyway. So a client is never told of a row, or of its absence, that a crash could take back,
-  except in the middle of a transaction that the crash ends too.
+  anyway. If that is lost (another node took the database over), the answer is that the connection
+  ends, never what the statement had found. So a client is not told of a row, or of its absence, that
+  a crash could take back. The exceptions: in the middle of a transaction, which the crash ends too,
+  and at READ UNCOMMITTED, which reads what nobody has committed.
 - **Tables a job works on are its alone** (`Tree::claimed`), chosen and claimed in one step. A dropped
   range is forgotten when no table, claimed ones included, may still have its rows.
 - **Small things live in the manifest**: tables up to 16 KiB, and the indexes of others while they fit in
@@ -241,6 +244,11 @@ levels (`level 0` a run a flush, then one run a level, ten times as large each).
   from deleted index entries (REPLACE, and gaps inherited from a rolled back insert).
   A scan reads, and then locks: the step that gives a lock checks again that nobody has written or
   committed anything where the scan found nothing (`Ask::relies_on`).
+- **What one database can take from the others of its node** is bounded: 16 GiB of 64 for its large
+  transactions on disk, 64 MiB for its locks, keys included, and 64 MiB of commits that aren't in
+  tables yet, after which its own commits wait. When the node has 512 MiB of those, only databases
+  with more than their share wait, so one whose uploads hang holds up nobody else. (An upload that
+  hangs ends with the storage client's timeout, and is tried again.)
 - A transaction nobody uses for ten minutes is rolled back (`StoreOptions::tx_idle`): it would keep the
   database awake, and old versions of its rows.
 

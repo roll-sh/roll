@@ -29,7 +29,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde_json::json;
-use sqlite_worker::{Budget, Db, Full, Hold, Pool, Share, Who};
+use sqlite_worker::{Awake, Budget, Full, Hold, Pool, Share, Who};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -52,7 +52,7 @@ pub struct Caller {
 pub trait Database: Send + Sync + 'static {
     /// The same for every caller of the same database.
     fn id(&self) -> &str;
-    /// Whoever pays for it, the same for all their databases: together they have a share of the node ([`Config`]). [`Db::open_of`]
+    /// Whoever pays for it, the same for all their databases: together they have a share of the node ([`Config`]). [`sqlite_worker::Db::open_of`]
     /// is given the same owner and id.
     fn owner(&self) -> &str {
         self.id()
@@ -61,10 +61,10 @@ pub trait Database: Send + Sync + 'static {
     fn percent(&self) -> u8 {
         100
     }
-    /// The database, woken if it's asleep. What is done with it is counted there ([`Db::open`]'s `meter`). It stays open while a connection of it is held, not while this is.
+    /// The database, woken if it's asleep. What is done with it is counted there ([`sqlite_worker::Db::open`]'s `meter`). It stays open while this or a connection of it is held.
     ///
     /// Among several nodes this one has the database's lease then, taken now if nobody had it; or this is refused.
-    async fn open(&self) -> Result<Arc<Db>, Refused>;
+    async fn open(&self) -> Result<Awake, Refused>;
     /// The number of the lease under which this node serves it (its epoch), as far as the node knows without asking anybody. `None`:
     /// it has none any more. Another node may have newer commits then, so nothing that was read here may be told. Asked just before
     /// every answer of a stream goes out, on a WebSocket or over HTTP, and every piece of a cursor's.

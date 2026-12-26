@@ -230,8 +230,8 @@ impl Database for One {
     fn owner(&self) -> &str {
         &self.0[..1]
     }
-    async fn open(&self) -> Result<Arc<Db>, Refused> {
-        Ok(self.1.clone())
+    async fn open(&self) -> Result<sqlite_worker::Awake, Refused> {
+        Ok(self.1.awake()?)
     }
 }
 
