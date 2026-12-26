@@ -72,7 +72,7 @@ const own: Partial<Record<CardKind, ReactNode>> = {
  * mark for the kind, in its own colour. The same on a card, on its page's top row and in a list.
  */
 export function Face({ kind, logo, size = 32 }: { kind: CardKind; logo?: Logo; size?: number }) {
-  const known = logo ?? (kind === "postgres" || kind === "redis" ? kind : undefined);
+  const known = logo ?? (kind === "postgres" || kind === "redis" || kind === "sqlite" || kind === "mysql" ? kind : undefined);
   if (known) {
     const { d, color, title } = logos[known];
     return (

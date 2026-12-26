@@ -12,6 +12,8 @@ const THING: Record<string, string> = {
   apps: "service",
   postgres: "Postgres",
   redis: "Redis",
+  sqlite: "SQLite database",
+  mysql: "MySQL database",
   storage: "bucket",
   streams: "stream",
   nosql: "NoSQL database",
@@ -25,7 +27,7 @@ const THING: Record<string, string> = {
 };
 
 /** A workspace resource kind (a receipt's `<kind>:<id>` link) in a sentence. */
-const KIND: Record<string, string> = { service: "service", bucket: "bucket", stream: "stream", queue: "queue", tasks: "task queue", search: "search cluster", nosql: "NoSQL database", postgres: "Postgres", redis: "Redis", repo: "repo" };
+const KIND: Record<string, string> = { service: "service", bucket: "bucket", stream: "stream", queue: "queue", tasks: "task queue", search: "search cluster", nosql: "NoSQL database", postgres: "Postgres", redis: "Redis", sqlite: "SQLite database", mysql: "MySQL database", repo: "repo" };
 
 const thing = (product: string) => THING[product] ?? product;
 

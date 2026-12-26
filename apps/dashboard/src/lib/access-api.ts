@@ -545,6 +545,8 @@ export function rememberChoices(a: Pick<Approval, "product" | "scope_path" | "al
 const REVEALS: Record<string, string> = {
   postgres: "its connection string and password",
   redis: "its password and REST token",
+  sqlite: "any token it makes there",
+  mysql: "any password it makes there",
   streams: "any key it makes there",
   queues: "any password it makes there",
   nosql: "its password and keys",
@@ -889,7 +891,7 @@ export function waitsForAdmin(me: Me | null, rules: Rule[], askOtherwise: boolea
   return approve.length > 0 && (askOtherwise || rules.some((r) => (Object.keys(r.actions) as Action[]).some((a) => approve.includes(a))));
 }
 
-const DATABASES = ["postgres", "redis", "nosql", "search"];
+const DATABASES = ["postgres", "redis", "sqlite", "mysql", "nosql", "search"];
 /** Words of the presets that speak of one product, left out where it doesn't run. */
 const SPEAKS: [words: string, product: string][] = [
   ["running SQL, ", "postgres"],

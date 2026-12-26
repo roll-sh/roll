@@ -4,8 +4,8 @@
     "why": "every page, public ones too: 519 KiB on 2026-12-25 with the new project pages: the list of parts that load on demand is longer, and the dates and errors every page writes are said in words; 500 before"
   },
   "home": {
-    "kib": 988,
-    "why": "the dashboard's first page: 983 KiB on 2026-12-25, when it began to show what needs you, each project's resources and what they cost; 922 before"
+    "kib": 996,
+    "why": "the dashboard's first page: 994 KiB on 2026-12-26 with SQLite and MySQL databases among what it lists (their marks, names, lists and what a request about one says); 988 before"
   },
   "repo": {
     "kib": 614,

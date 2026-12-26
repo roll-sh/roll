@@ -54,6 +54,10 @@ function losesOf(v: ResourceView): string | undefined {
       return `${size ? `Its ${size}` : "Everything in it"} and its history go with it.`;
     case "bucket":
       return size ? `Its ${size} of files go with it, and no trash keeps them.` : undefined;
+    // Kept for some days, as a search is.
+    case "sqlite":
+    case "mysql":
+      return "What connects to it can't any more.";
     // Kept for some days (the daemon's setting) to be restored: its documents aren't lost at once.
     case "search":
       return "It stops answering at once.";

@@ -262,3 +262,20 @@ fn secrets_randomness_through_roll_crypto() {
     }
     assert!(found.is_empty(), "randomness outside roll_crypto::random where a FIPS build takes it from the module: {found:#?}");
 }
+
+/// roll mysql's clients without TLS seal their password with OAEP over SHA-1.
+#[cfg(all(feature = "oaep", not(feature = "fips")))]
+#[test]
+fn oaep_sha1_opens_what_was_sealed_to_it() {
+    use aws_lc_rs::rsa::{OAEP_SHA1_MGF1SHA1, OaepPublicEncryptingKey, PublicEncryptingKey};
+    use base64::Engine as _;
+    let key = crate::legacy::OaepSha1Key::generate(crate::legacy::Protects::MysqlRsa).unwrap();
+    let body: String = key.public_pem().lines().filter(|l| !l.starts_with("-----")).collect();
+    let der = base64::engine::general_purpose::STANDARD.decode(body).unwrap();
+    let public = OaepPublicEncryptingKey::new(PublicEncryptingKey::from_der(&der).unwrap()).unwrap();
+    let mut sealed = vec![0; public.ciphertext_size()];
+    public.encrypt(&OAEP_SHA1_MGF1SHA1, b"password\0", &mut sealed, None).unwrap();
+    assert_eq!(key.open(&sealed).unwrap(), b"password\0");
+    sealed[5] ^= 1;
+    assert_eq!((key.open(&sealed), key.open(b"short")), (None, None));
+}

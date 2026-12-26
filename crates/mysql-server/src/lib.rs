@@ -1,1 +1,34 @@
-//! roll mysql's connections: authentication, sessions, sleeping databases (docs/databases/README.md).
+//! roll mysql's connections: authentication, sessions, sleeping databases
+//! (docs/databases/README.md).
+//!
+//! - **Any node accepts a connection** ([`Node::accept`]): it greets the client, speaks TLS, finds
+//!   the database (the TLS server name, or a user given as `app.<id>`) and checks the password
+//!   against the catalog. A wrong one never reaches a database, nor wakes it.
+//! - **The owner serves it** ([`Node::serve`]). A node that isn't the database's owner gives the
+//!   connection back with a [`Resume`]: everything the owner needs to go on with it, so that the
+//!   client sees one connection.
+//! - **Sessions sleep.** Applications keep pools of idle connections for days. After
+//!   [`Config::sleep_after`] without a command a session with nothing open becomes a small value
+//!   ([`Session::sleep`]) and its buffers go; once no session of a database is awake it unloads
+//!   ([`Config::unload_after`]). The next command wakes both. `COM_PING`, and the `SELECT 1` pools
+//!   ask instead, are answered asleep.
+//! - **The engine** is behind [`Engine`], [`Database`] and [`Session`]; what it answers it writes
+//!   to [`Results`], whose [`Results::room`] waits for a slow reader.
+
+mod conn;
+pub mod engine;
+mod io;
+mod login;
+mod node;
+mod peers;
+mod results;
+mod resume;
+
+pub use conn::End;
+pub use engine::{Database, Engine, Field, Prepared, Session, Settings, SqlError, Start};
+pub use io::{Io, Stream};
+pub use login::identify;
+pub use node::{Account, Catalog, Config, Lease, Node, OpenError, Owner, Refused, Tenure, tls_acceptor};
+pub use peers::{Connections, Peer};
+pub use results::{Gone, LocalFile, Results};
+pub use resume::Resume;
