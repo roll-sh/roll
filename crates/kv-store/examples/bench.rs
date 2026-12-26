@@ -59,7 +59,7 @@ async fn scan(db: &Db, what: &str) {
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn main() {
-    println!("one row, locked, read again plainly, changed and committed by all sessions, 3 s each; requests to storage take 25 ms +- 10");
+    println!("one row, locked, read again plainly, changed and committed by all sessions, 3 s each; a request to storage takes 20 to 60 ms");
     for sessions in [1, 8, 64, 256] {
         hot_row(sessions).await;
     }
@@ -170,7 +170,7 @@ async fn hot_row(sessions: u32) {
     let tx = begin(&db);
     insert(&tx, 1, 0u64.to_be_bytes().to_vec()).await.unwrap();
     tx.commit().await.unwrap();
-    *bucket.faults.lock() = Faults { latency: ms(25), jitter: ms(10), ..Default::default() };
+    *bucket.faults.lock() = Faults { latency: ms(20), jitter: ms(10), ..Default::default() };
     let end = Instant::now() + ms(3000);
     let tasks: Vec<_> = (0..sessions)
         .map(|_| {
