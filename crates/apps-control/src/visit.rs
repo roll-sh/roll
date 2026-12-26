@@ -495,18 +495,6 @@ fn described(user: &str, login: &str) -> (String, String, Option<String>) {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn a_way_back_never_leaves_the_site() {
-        assert_eq!(super::local_path("/dash?x=1"), "/dash?x=1");
-        assert_eq!(super::local_path("//evil.example/"), "/evil.example/");
-        assert_eq!(super::local_path("/\\evil.example"), "/%5Cevil.example");
-        assert_eq!(super::local_path("\t/evil.example"), "/%09/evil.example");
-        assert_eq!(super::local_path("/\r\nSet-Cookie: x=1"), "/%0D%0ASet-Cookie: x=1");
-    }
-}
-
 /// The most of an answer's body `…/fetch` reads.
 const FETCH_MAX: usize = 256 * 1024;
 /// What `POST …/fetch` sends: these methods, at most this many headers (and shows of the answer's),
@@ -531,4 +519,16 @@ fn check_path(path: &str) -> Result<()> {
         return Err(Error::BadRequest("path is a path on the environment (/…), at most 2048 characters".into()));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_way_back_never_leaves_the_site() {
+        assert_eq!(super::local_path("/dash?x=1"), "/dash?x=1");
+        assert_eq!(super::local_path("//evil.example/"), "/evil.example/");
+        assert_eq!(super::local_path("/\\evil.example"), "/%5Cevil.example");
+        assert_eq!(super::local_path("\t/evil.example"), "/%09/evil.example");
+        assert_eq!(super::local_path("/\r\nSet-Cookie: x=1"), "/%0D%0ASet-Cookie: x=1");
+    }
 }

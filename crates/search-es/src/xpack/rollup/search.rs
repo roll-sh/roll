@@ -696,7 +696,7 @@ fn sort_value(b: &Value, key: &str) -> Option<f64> {
             let subs = sub_aggs(b);
             let (_, v) = find(Some(&subs), agg)?;
             match (num(v, AVG_SUM), v.get(AVG_COUNT).and_then(Value::as_i64)) {
-                (Some(s), Some(c)) => (c > 0).then(|| s / c as f64),
+                (Some(s), Some(c)) => (c > 0).then_some(s / c as f64),
                 _ => num(v, metric),
             }
         }

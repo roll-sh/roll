@@ -771,80 +771,6 @@ impl Builder {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn tag(t: &str) -> String {
-        Loc::from_tag(t).to_java_string()
-    }
-
-    #[test]
-    fn language_tags() {
-        // captured from Elasticsearch 9.5.5's JDK
-        assert_eq!(tag("en_US"), "");
-        assert_eq!(tag("EN-us"), "en_US");
-        assert_eq!(tag("zh-hant-tw"), "zh_TW_#Hant");
-        assert_eq!(tag("de-1996"), "de__1996");
-        assert_eq!(tag("de-DE-1996-x-foo"), "de_DE_1996_#x-foo");
-        assert_eq!(tag("en-US-u-ca-buddhist-nu-thai"), "en_US_#u-ca-buddhist-nu-thai");
-        assert_eq!(tag("i-klingon"), "tlh");
-        assert_eq!(tag("zh-yue-HK"), "yue_HK");
-        assert_eq!(tag("ja-JP-x-lvariant-JP"), "ja_JP_JP_#u-ca-japanese");
-        assert_eq!(tag("und-US"), "_US");
-        assert_eq!(tag(""), "");
-        assert_eq!(tag("sr-Latn-RS-u-nu-latn-x-priv"), "sr_RS_#Latn_u-nu-latn-x-priv");
-        assert_eq!(Loc::from_tag("en-US-u-ca-buddhist-nu-thai").to_tag(), "en-US-u-ca-buddhist-nu-thai");
-        assert_eq!(Loc::from_tag("de-1996").to_tag(), "de-1996");
-        assert_eq!(Loc::new("iw", "", "").to_tag(), "he");
-        assert_eq!(Loc::new("IW", "il", "").to_java_string(), "he_IL");
-        assert_eq!(Loc::new("no", "NO", "NY").to_tag(), "nn-NO");
-        assert_eq!(Loc::new("en", "US", "WIN_x").to_java_string(), "en_US_WIN_x");
-        assert_eq!(Loc::new("en", "US", "WIN_x").to_tag(), "en-US-x-lvariant-WIN-x");
-        assert_eq!(Loc::new("", "US", "").to_tag(), "und-US");
-        assert_eq!(Loc::new("", "", "X").to_tag(), "x-lvariant-X");
-        assert_eq!(Loc::new("ja", "JP", "JP").to_java_string(), "ja_JP_JP_#u-ca-japanese");
-        assert_eq!(Loc::new("ja", "JP", "JP").to_tag(), "ja-JP-u-ca-japanese-x-lvariant-JP");
-        assert_eq!(Loc::new("th", "TH", "TH").to_tag(), "th-TH-u-nu-thai-x-lvariant-TH");
-        assert_eq!(Loc::new("", "", "").to_tag(), "und");
-    }
-
-    #[test]
-    fn round_trip_and_display() {
-        for s in ["sr_RS_#Latn_u-nu-latn-x-priv", "ja_JP_JP_#u-ca-japanese", "hi__#Latn", "de_DE_1996_#x-foo", "en_US_POSIX", "_US"] {
-            assert_eq!(Loc::parse(s).to_java_string(), s);
-            assert_eq!(Loc::parse(s).key(), s);
-        }
-        // parts toString() drops survive in the stored key
-        let x = Loc::from_tag("x-whatever");
-        assert_eq!(x.to_java_string(), "");
-        assert_eq!(Loc::parse(&x.key()).to_tag(), "x-whatever");
-        assert_eq!(Loc::display_key(&x.key()), "");
-        assert_eq!(Loc::parse(&Loc::new("", "", "X").key()).to_tag(), "x-lvariant-X");
-        let l = Loc::from_tag("sr-Latn-RS-u-nu-latn-x-priv");
-        assert_eq!(l.display_name(), "Serbian (Latin, Serbia, Western Digits)");
-        assert_eq!(Loc::new("xx", "YY", "").display_name(), "xx (YY)");
-        assert_eq!(Loc::parse("th_TH_TH_#u-nu-thai").display_name(), "Thai (Thailand, TH, Thai Digits)");
-        assert_eq!(Loc::parse("en_US_POSIX").display_name(), "English (United States, Computer)");
-        assert_eq!(Loc::new("en", "", "").iso3_language().as_deref(), Some("eng"));
-        assert_eq!(Loc::new("xx", "", "").iso3_language(), None);
-        assert_eq!(iso_languages().len(), 188);
-        assert_eq!(iso_countries().len(), 249);
-    }
-
-    #[test]
-    fn builder() {
-        let mut b = Builder::default();
-        b.set_language("sr").unwrap();
-        b.set_script("Latn").unwrap();
-        b.set_region("RS").unwrap();
-        b.set_unicode_keyword("nu", Some("latn")).unwrap();
-        b.add_unicode_attribute("foo").unwrap();
-        assert_eq!(b.build().to_tag(), "sr-Latn-RS-u-foo-nu-latn");
-        assert_eq!(Builder::default().set_language("1"), Err(Illformed { message: "Ill-formed language: 1".into(), index: 0 }));
-    }
-}
-
 // ------------------------------------------------------------------------------ language ranges
 
 /// `Locale.FilteringMode` constants, by ordinal.
@@ -1043,4 +969,78 @@ pub fn lookup_tag(ranges: &[LangRange], tags: &[String]) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tag(t: &str) -> String {
+        Loc::from_tag(t).to_java_string()
+    }
+
+    #[test]
+    fn language_tags() {
+        // captured from Elasticsearch 9.5.5's JDK
+        assert_eq!(tag("en_US"), "");
+        assert_eq!(tag("EN-us"), "en_US");
+        assert_eq!(tag("zh-hant-tw"), "zh_TW_#Hant");
+        assert_eq!(tag("de-1996"), "de__1996");
+        assert_eq!(tag("de-DE-1996-x-foo"), "de_DE_1996_#x-foo");
+        assert_eq!(tag("en-US-u-ca-buddhist-nu-thai"), "en_US_#u-ca-buddhist-nu-thai");
+        assert_eq!(tag("i-klingon"), "tlh");
+        assert_eq!(tag("zh-yue-HK"), "yue_HK");
+        assert_eq!(tag("ja-JP-x-lvariant-JP"), "ja_JP_JP_#u-ca-japanese");
+        assert_eq!(tag("und-US"), "_US");
+        assert_eq!(tag(""), "");
+        assert_eq!(tag("sr-Latn-RS-u-nu-latn-x-priv"), "sr_RS_#Latn_u-nu-latn-x-priv");
+        assert_eq!(Loc::from_tag("en-US-u-ca-buddhist-nu-thai").to_tag(), "en-US-u-ca-buddhist-nu-thai");
+        assert_eq!(Loc::from_tag("de-1996").to_tag(), "de-1996");
+        assert_eq!(Loc::new("iw", "", "").to_tag(), "he");
+        assert_eq!(Loc::new("IW", "il", "").to_java_string(), "he_IL");
+        assert_eq!(Loc::new("no", "NO", "NY").to_tag(), "nn-NO");
+        assert_eq!(Loc::new("en", "US", "WIN_x").to_java_string(), "en_US_WIN_x");
+        assert_eq!(Loc::new("en", "US", "WIN_x").to_tag(), "en-US-x-lvariant-WIN-x");
+        assert_eq!(Loc::new("", "US", "").to_tag(), "und-US");
+        assert_eq!(Loc::new("", "", "X").to_tag(), "x-lvariant-X");
+        assert_eq!(Loc::new("ja", "JP", "JP").to_java_string(), "ja_JP_JP_#u-ca-japanese");
+        assert_eq!(Loc::new("ja", "JP", "JP").to_tag(), "ja-JP-u-ca-japanese-x-lvariant-JP");
+        assert_eq!(Loc::new("th", "TH", "TH").to_tag(), "th-TH-u-nu-thai-x-lvariant-TH");
+        assert_eq!(Loc::new("", "", "").to_tag(), "und");
+    }
+
+    #[test]
+    fn round_trip_and_display() {
+        for s in ["sr_RS_#Latn_u-nu-latn-x-priv", "ja_JP_JP_#u-ca-japanese", "hi__#Latn", "de_DE_1996_#x-foo", "en_US_POSIX", "_US"] {
+            assert_eq!(Loc::parse(s).to_java_string(), s);
+            assert_eq!(Loc::parse(s).key(), s);
+        }
+        // parts toString() drops survive in the stored key
+        let x = Loc::from_tag("x-whatever");
+        assert_eq!(x.to_java_string(), "");
+        assert_eq!(Loc::parse(&x.key()).to_tag(), "x-whatever");
+        assert_eq!(Loc::display_key(&x.key()), "");
+        assert_eq!(Loc::parse(&Loc::new("", "", "X").key()).to_tag(), "x-lvariant-X");
+        let l = Loc::from_tag("sr-Latn-RS-u-nu-latn-x-priv");
+        assert_eq!(l.display_name(), "Serbian (Latin, Serbia, Western Digits)");
+        assert_eq!(Loc::new("xx", "YY", "").display_name(), "xx (YY)");
+        assert_eq!(Loc::parse("th_TH_TH_#u-nu-thai").display_name(), "Thai (Thailand, TH, Thai Digits)");
+        assert_eq!(Loc::parse("en_US_POSIX").display_name(), "English (United States, Computer)");
+        assert_eq!(Loc::new("en", "", "").iso3_language().as_deref(), Some("eng"));
+        assert_eq!(Loc::new("xx", "", "").iso3_language(), None);
+        assert_eq!(iso_languages().len(), 188);
+        assert_eq!(iso_countries().len(), 249);
+    }
+
+    #[test]
+    fn builder() {
+        let mut b = Builder::default();
+        b.set_language("sr").unwrap();
+        b.set_script("Latn").unwrap();
+        b.set_region("RS").unwrap();
+        b.set_unicode_keyword("nu", Some("latn")).unwrap();
+        b.add_unicode_attribute("foo").unwrap();
+        assert_eq!(b.build().to_tag(), "sr-Latn-RS-u-foo-nu-latn");
+        assert_eq!(Builder::default().set_language("1"), Err(Illformed { message: "Ill-formed language: 1".into(), index: 0 }));
+    }
 }
