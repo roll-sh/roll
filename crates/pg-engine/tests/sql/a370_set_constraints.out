@@ -1,0 +1,186 @@
+> create table d (a int unique deferrable initially deferred)
+-- CREATE TABLE
+
+> create function f() returns int language plpgsql as $$ begin insert into d values (1), (1); set constraints all immediate; return 1; end $$
+-- CREATE FUNCTION
+
+> select f()
+ERROR 23505: duplicate key value violates unique constraint "d_a_key"
+DETAIL: Key (a)=(1) already exists.
+CONTEXT: SQL statement "set constraints all immediate"
+CONTEXT: PL/pgSQL function f() line 1 at SQL statement
+OBJECTS: schema=public table=d constraint=d_a_key
+
+> do $$ begin insert into d values (1), (1); execute 'set constraints all immediate'; end $$
+ERROR 23505: duplicate key value violates unique constraint "d_a_key"
+DETAIL: Key (a)=(1) already exists.
+CONTEXT: SQL statement "set constraints all immediate"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at EXECUTE
+OBJECTS: schema=public table=d constraint=d_a_key
+
+> do $$ begin set constraints d_a_key immediate; insert into d values (1), (1); end $$
+ERROR 23505: duplicate key value violates unique constraint "d_a_key"
+DETAIL: Key (a)=(1) already exists.
+CONTEXT: SQL statement "insert into d values (1), (1)"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at SQL statement
+OBJECTS: schema=public table=d constraint=d_a_key
+
+> do $$ begin set constraints nosuch immediate; end $$
+ERROR 42704: constraint "nosuch" does not exist
+CONTEXT: SQL statement "set constraints nosuch immediate"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at SQL statement
+
+> create function g() returns void language sql as 'set constraints all immediate'
+-- CREATE FUNCTION
+
+> select g()
+g:void
+NULL
+-- SELECT 1
+
+> do $$ begin set constraints all immediate; set constraints all deferred; insert into d values (2); end $$
+-- DO
+
+> table d
+a:int4
+2
+-- SELECT 1
+
+> create or replace function chk() returns trigger language plpgsql as $$ begin raise notice 'fired % %', tg_name, new.a; return null; end $$
+-- CREATE FUNCTION
+
+> create constraint trigger ct after insert on d deferrable initially deferred for each row execute function chk()
+-- CREATE TRIGGER
+
+> do $$ begin insert into d values (10); raise notice 'before'; set constraints ct immediate; raise notice 'after'; insert into d values (11); raise notice 'end'; end $$
+NOTICE 00000: before
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: fired ct 10
+CONTEXT: PL/pgSQL function chk() line 1 at RAISE
+CONTEXT: SQL statement "set constraints ct immediate"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at SQL statement
+NOTICE 00000: after
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: fired ct 11
+CONTEXT: PL/pgSQL function chk() line 1 at RAISE
+CONTEXT: SQL statement "insert into d values (11)"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at SQL statement
+NOTICE 00000: end
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> do $$ begin insert into d values (20); begin set constraints all immediate; insert into d values (21); raise exception 'x'; exception when others then raise notice 'undone'; end; insert into d values (22); raise notice 'deferred again'; end $$
+NOTICE 00000: fired ct 20
+CONTEXT: PL/pgSQL function chk() line 1 at RAISE
+CONTEXT: SQL statement "set constraints all immediate"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at SQL statement
+NOTICE 00000: fired ct 21
+CONTEXT: PL/pgSQL function chk() line 1 at RAISE
+CONTEXT: SQL statement "insert into d values (21)"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at SQL statement
+NOTICE 00000: undone
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: deferred again
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: fired ct 20
+CONTEXT: PL/pgSQL function chk() line 1 at RAISE
+NOTICE 00000: fired ct 22
+CONTEXT: PL/pgSQL function chk() line 1 at RAISE
+-- DO
+
+> begin
+-- BEGIN
+
+> set constraints all immediate
+-- SET CONSTRAINTS
+
+> insert into d values (30)
+NOTICE 00000: fired ct 30
+CONTEXT: PL/pgSQL function chk() line 1 at RAISE
+-- INSERT 0 1
+
+> do $$ begin set constraints all deferred; insert into d values (31); raise notice 'end'; end $$
+NOTICE 00000: end
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> insert into d values (32)
+-- INSERT 0 1
+
+> commit
+NOTICE 00000: fired ct 31
+CONTEXT: PL/pgSQL function chk() line 1 at RAISE
+NOTICE 00000: fired ct 32
+CONTEXT: PL/pgSQL function chk() line 1 at RAISE
+-- COMMIT
+
+> do $$ declare c text; begin foreach c in array array['set constraints public.d_a_key deferred', 'set constraints nos.d_a_key deferred', 'set constraints ct, d_a_key immediate'] loop begin execute c; raise notice 'ok %', c; exception when others then raise notice '% %', sqlstate, sqlerrm; end; end loop; end $$
+NOTICE 00000: ok set constraints public.d_a_key deferred
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: 3F000 schema "nos" does not exist
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: ok set constraints ct, d_a_key immediate
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> create table nd (a int constraint ndc unique)
+-- CREATE TABLE
+
+> do $$ begin set constraints ndc deferred; end $$
+ERROR 42809: constraint "ndc" is not deferrable
+CONTEXT: SQL statement "set constraints ndc deferred"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at SQL statement
+
+> create table dd (a int unique deferrable initially deferred)
+-- CREATE TABLE
+
+> create procedure pr0() language plpgsql as $$ begin insert into dd values (40), (40); commit; end $$
+-- CREATE PROCEDURE
+
+> call pr0()
+ERROR 23505: duplicate key value violates unique constraint "dd_a_key"
+DETAIL: Key (a)=(40) already exists.
+CONTEXT: PL/pgSQL function pr0() line 1 at COMMIT
+OBJECTS: schema=public table=dd constraint=dd_a_key
+
+> create procedure pr() language plpgsql as $$ begin set constraints all immediate; insert into d values (41); commit; insert into d values (42), (42); raise notice 'deferred after commit'; delete from d where a = 42; end $$
+-- CREATE PROCEDURE
+
+> call pr()
+NOTICE 00000: fired ct 41
+CONTEXT: PL/pgSQL function chk() line 1 at RAISE
+CONTEXT: SQL statement "insert into d values (41)"
+CONTEXT: PL/pgSQL function pr() line 1 at SQL statement
+NOTICE 00000: deferred after commit
+CONTEXT: PL/pgSQL function pr() line 1 at RAISE
+NOTICE 00000: fired ct 42
+CONTEXT: PL/pgSQL function chk() line 1 at RAISE
+NOTICE 00000: fired ct 42
+CONTEXT: PL/pgSQL function chk() line 1 at RAISE
+-- CALL
+
+> create function sqlf() returns int language sql as 'insert into d values (50); set constraints all immediate; select 1'
+-- CREATE FUNCTION
+
+> select sqlf()
+NOTICE 00000: fired ct 50
+CONTEXT: PL/pgSQL function chk() line 1 at RAISE
+CONTEXT: SQL function "sqlf" statement 2
+sqlf:int4
+1
+-- SELECT 1
+
+> select a from d order by a
+a:int4
+2
+10
+11
+20
+22
+30
+31
+32
+41
+50
+-- SELECT 10
+

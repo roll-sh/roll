@@ -1,0 +1,191 @@
+> create extension citext
+-- CREATE EXTENSION
+
+> create function pair(p text, f text) returns text language plpgsql as $$ declare r text; begin execute format('create table p (k %s primary key)', p); execute format('create table f (k %s references p)', f); select string_agg(a::regoperator::text || ' ' || b::regoperator::text || ' ' || c::regoperator::text, ';') into r from (select unnest(conpfeqop) a, unnest(conppeqop) b, unnest(conffeqop) c from pg_constraint where conname = 'f_k_fkey') x; drop table f, p; return r; exception when others then return sqlstate || ' ' || sqlerrm; end $$
+-- CREATE FUNCTION
+
+> select p, f, pair(p, f) from (values ('text','"char"'),('varchar','"char"'),('varchar(4)','"char"'),('bpchar','"char"'),('char(4)','"char"'),('name','"char"'),('"char"','text'),('"char"','char(1)'),('char(4)','name'),('bpchar','name'),('text','name'),('varchar','name'),('name','text'),('name','varchar'),('name','bpchar'),('name','char(4)'),('cidr','inet'),('inet','cidr'),('oid','int2'),('oid','int4'),('oid','int8'),('oid','regclass'),('regclass','oid'),('regclass','int2'),('regclass','int4'),('regclass','text'),('int4','oid'),('int8','oid'),('text','char(4)'),('char(4)','text'),('varchar','bpchar'),('bpchar','varchar'),('citext','text'),('text','citext'),('citext','varchar'),('citext','bpchar'),('citext','name'),('interval','time'),('time','interval'),('timetz','time'),('time','timetz'),('timestamp','date'),('date','timestamp'),('timestamptz','timestamp'),('money','int4'),('money','numeric'),('numeric','money'),('bit(3)','varbit'),('varbit','bit(3)'),('int8','money'),('macaddr8','macaddr'),('macaddr','macaddr8'),('xid8','xid'),('int4range','int4multirange'),('text','regclass'),('float4','numeric'),('numeric','float4'),('int2','bool'),('text','xml'),('jsonb','json'),('bool','int4'),('int4','bool'),('regtype','oid'),('oid','regtype'),('regproc','oid'),('regrole','regclass'),('int2vector','int2[]'),('oidvector','oid[]'),('text[]','varchar[]'),('varchar[]','text[]'),('text[]','name[]')) v(p, f)
+p:text | f:text | pair:text
+"char" | char(1) | 42804 foreign key constraint "f_k_fkey" cannot be implemented
+"char" | text | 42804 foreign key constraint "f_k_fkey" cannot be implemented
+bit(3) | varbit | =(bit,bit) =(bit,bit) =(bit,bit)
+bool | int4 | 42804 foreign key constraint "f_k_fkey" cannot be implemented
+bpchar | "char" | 42804 foreign key constraint "f_k_fkey" cannot be implemented
+bpchar | name | 42804 foreign key constraint "f_k_fkey" cannot be implemented
+bpchar | varchar | =(character,character) =(character,character) =(character,character)
+char(4) | "char" | 42804 foreign key constraint "f_k_fkey" cannot be implemented
+char(4) | name | 42804 foreign key constraint "f_k_fkey" cannot be implemented
+char(4) | text | =(character,character) =(character,character) =(character,character)
+cidr | inet | =(inet,inet) =(inet,inet) =(inet,inet)
+citext | bpchar | 42804 foreign key constraint "f_k_fkey" cannot be implemented
+citext | name | 42804 foreign key constraint "f_k_fkey" cannot be implemented
+citext | text | 42804 foreign key constraint "f_k_fkey" cannot be implemented
+citext | varchar | 42804 foreign key constraint "f_k_fkey" cannot be implemented
+date | timestamp | =(date,timestamp without time zone) =(date,date) =(timestamp without time zone,timestamp without time zone)
+float4 | numeric | =(real,real) =(real,real) =(real,real)
+inet | cidr | =(inet,inet) =(inet,inet) =(inet,inet)
+int2 | bool | 42804 foreign key constraint "f_k_fkey" cannot be implemented
+int2vector | int2[] | 42804 foreign key constraint "f_k_fkey" cannot be implemented
+int4 | bool | 42804 foreign key constraint "f_k_fkey" cannot be implemented
+int4 | oid | 42804 foreign key constraint "f_k_fkey" cannot be implemented
+int4range | int4multirange | 42804 foreign key constraint "f_k_fkey" cannot be implemented
+int8 | money | 42804 foreign key constraint "f_k_fkey" cannot be implemented
+int8 | oid | 42804 foreign key constraint "f_k_fkey" cannot be implemented
+interval | time | =(interval,interval) =(interval,interval) =(interval,interval)
+jsonb | json | 42804 foreign key constraint "f_k_fkey" cannot be implemented
+macaddr | macaddr8 | =(macaddr,macaddr) =(macaddr,macaddr) =(macaddr,macaddr)
+macaddr8 | macaddr | =(macaddr8,macaddr8) =(macaddr8,macaddr8) =(macaddr8,macaddr8)
+money | int4 | 42804 foreign key constraint "f_k_fkey" cannot be implemented
+money | numeric | 42804 foreign key constraint "f_k_fkey" cannot be implemented
+name | "char" | 42804 foreign key constraint "f_k_fkey" cannot be implemented
+name | bpchar | =(name,name) =(name,name) =(name,name)
+name | char(4) | =(name,name) =(name,name) =(name,name)
+name | text | =(name,text) =(name,name) =(text,text)
+name | varchar | =(name,name) =(name,name) =(name,name)
+numeric | float4 | 42804 foreign key constraint "f_k_fkey" cannot be implemented
+numeric | money | 42804 foreign key constraint "f_k_fkey" cannot be implemented
+oid | int2 | =(oid,oid) =(oid,oid) =(oid,oid)
+oid | int4 | =(oid,oid) =(oid,oid) =(oid,oid)
+oid | int8 | =(oid,oid) =(oid,oid) =(oid,oid)
+oid | regclass | =(oid,oid) =(oid,oid) =(oid,oid)
+oid | regtype | =(oid,oid) =(oid,oid) =(oid,oid)
+oidvector | oid[] | 42804 foreign key constraint "f_k_fkey" cannot be implemented
+regclass | int2 | =(oid,oid) =(oid,oid) =(oid,oid)
+regclass | int4 | =(oid,oid) =(oid,oid) =(oid,oid)
+regclass | oid | =(oid,oid) =(oid,oid) =(oid,oid)
+regclass | text | 42804 foreign key constraint "f_k_fkey" cannot be implemented
+regproc | oid | =(oid,oid) =(oid,oid) =(oid,oid)
+regrole | regclass | =(oid,oid) =(oid,oid) =(oid,oid)
+regtype | oid | =(oid,oid) =(oid,oid) =(oid,oid)
+text | "char" | XX000 key columns are not both collatable
+text | char(4) | =(text,text) =(text,text) =(text,text)
+text | citext | =(text,text) =(text,text) =(text,text)
+text | name | =(text,name) =(text,text) =(name,name)
+text | regclass | 42804 foreign key constraint "f_k_fkey" cannot be implemented
+text | xml | 42804 foreign key constraint "f_k_fkey" cannot be implemented
+text[] | name[] | 42804 foreign key constraint "f_k_fkey" cannot be implemented
+text[] | varchar[] | 42804 foreign key constraint "f_k_fkey" cannot be implemented
+time | interval | 42804 foreign key constraint "f_k_fkey" cannot be implemented
+time | timetz | 42804 foreign key constraint "f_k_fkey" cannot be implemented
+timestamp | date | =(timestamp without time zone,date) =(timestamp without time zone,timestamp without time zone) =(date,date)
+timestamptz | timestamp | =(timestamp with time zone,timestamp without time zone) =(timestamp with time zone,timestamp with time zone) =(timestamp without time zone,timestamp without time zone)
+timetz | time | =(time with time zone,time with time zone) =(time with time zone,time with time zone) =(time with time zone,time with time zone)
+varbit | bit(3) | =(bit varying,bit varying) =(bit varying,bit varying) =(bit varying,bit varying)
+varchar | "char" | XX000 key columns are not both collatable
+varchar | bpchar | =(text,text) =(text,text) =(text,text)
+varchar | name | =(text,name) =(text,text) =(name,name)
+varchar(4) | "char" | XX000 key columns are not both collatable
+varchar[] | text[] | 42804 foreign key constraint "f_k_fkey" cannot be implemented
+xid8 | xid | 42804 foreign key constraint "f_k_fkey" cannot be implemented
+-- SELECT 71
+
+> create table p (k varchar(4) primary key)
+-- CREATE TABLE
+
+> create table f (k "char" references p)
+ERROR XX000: key columns are not both collatable
+
+> create table p1 (k int4 primary key)
+-- CREATE TABLE
+
+> create table f1 (k oid references p1)
+ERROR 42804: foreign key constraint "f1_k_fkey" cannot be implemented
+DETAIL: Key columns "k" of the referencing table and "k" of the referenced table are of incompatible types: oid and integer.
+
+> create table f2 (k numeric references p1)
+ERROR 42804: foreign key constraint "f2_k_fkey" cannot be implemented
+DETAIL: Key columns "k" of the referencing table and "k" of the referenced table are of incompatible types: numeric and integer.
+
+> create table f3 (k int8 references p1)
+-- CREATE TABLE
+
+> alter table f3 alter k type numeric
+ERROR 42804: foreign key constraint "f3_k_fkey" cannot be implemented
+DETAIL: Key columns "k" of the referencing table and "k" of the referenced table are of incompatible types: numeric and integer.
+
+> alter table f3 alter k type int2
+-- ALTER TABLE
+
+> alter table f3 alter k type oid
+ERROR 42804: foreign key constraint "f3_k_fkey" cannot be implemented
+DETAIL: Key columns "k" of the referencing table and "k" of the referenced table are of incompatible types: oid and integer.
+
+> alter table p1 alter k type int8
+-- ALTER TABLE
+
+> alter table p1 alter k type text
+ERROR 42804: foreign key constraint "f3_k_fkey" cannot be implemented
+DETAIL: Key columns "k" of the referencing table and "k" of the referenced table are of incompatible types: smallint and text.
+
+> insert into p1 values (1)
+-- INSERT 0 1
+
+> insert into f3 values (1)
+-- INSERT 0 1
+
+> insert into f3 values (2)
+ERROR 23503: insert or update on table "f3" violates foreign key constraint "f3_k_fkey"
+DETAIL: Key (k)=(2) is not present in table "p1".
+OBJECTS: schema=public table=f3 constraint=f3_k_fkey
+
+> delete from p1
+ERROR 23503: update or delete on table "p1" violates foreign key constraint "f3_k_fkey" on table "f3"
+DETAIL: Key (k)=(1) is still referenced from table "f3".
+OBJECTS: schema=public table=f3 constraint=f3_k_fkey
+
+> create table ip (k cidr primary key)
+-- CREATE TABLE
+
+> create table fi (k inet references ip on update cascade)
+-- CREATE TABLE
+
+> insert into ip values ('1.2.3.4/32'), ('10.0.0.0/8')
+-- INSERT 0 2
+
+> insert into fi values ('1.2.3.4'), ('10.0.0.0/8')
+-- INSERT 0 2
+
+> insert into fi values ('10.0.0.1/8')
+ERROR 23503: insert or update on table "fi" violates foreign key constraint "fi_k_fkey"
+DETAIL: Key (k)=(10.0.0.1/8) is not present in table "ip".
+OBJECTS: schema=public table=fi constraint=fi_k_fkey
+
+> update ip set k = '1.2.3.5' where k = '1.2.3.4'
+-- UPDATE 1
+
+> table fi
+k:inet
+1.2.3.5
+10.0.0.0/8
+-- SELECT 2
+
+> delete from ip where k = '10.0.0.0/8'
+ERROR 23503: update or delete on table "ip" violates foreign key constraint "fi_k_fkey" on table "fi"
+DETAIL: Key (k)=(10.0.0.0/8) is still referenced from table "fi".
+OBJECTS: schema=public table=fi constraint=fi_k_fkey
+
+> create table io (k inet primary key)
+-- CREATE TABLE
+
+> create table fo (k cidr references io on delete cascade)
+-- CREATE TABLE
+
+> insert into io values ('1.2.3.4'), ('10.0.0.0/8')
+-- INSERT 0 2
+
+> insert into fo values ('1.2.3.4'), ('10.0.0.0/8')
+-- INSERT 0 2
+
+> insert into fo values ('11.0.0.0/8')
+ERROR 23503: insert or update on table "fo" violates foreign key constraint "fo_k_fkey"
+DETAIL: Key (k)=(11.0.0.0/8) is not present in table "io".
+OBJECTS: schema=public table=fo constraint=fo_k_fkey
+
+> delete from io where k = '1.2.3.4'
+-- DELETE 1
+
+> table fo
+k:cidr
+10.0.0.0/8
+-- SELECT 1
+
