@@ -907,10 +907,25 @@ fn prepared_plans_stay_beside_ddl_that_is_not_theirs() {
         ("CREATE TABLE kid () INHERITS (t)", false),
         ("DROP TABLE kid", false),
         ("CREATE TRIGGER g BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION suppress_redundant_updates_trigger()", false),
+        // Rights and whom they are of, on whatever.
         ("GRANT SELECT ON t TO r", false),
+        ("REVOKE SELECT ON t FROM r", false),
+        ("GRANT SELECT ON other TO r", false),
+        ("CREATE ROLE m; GRANT r TO m", false),
+        ("ALTER ROLE r BYPASSRLS", false),
+        ("REVOKE r FROM m", false),
+        ("ALTER TABLE other OWNER TO r", false),
+        ("CREATE POLICY p ON other USING (true)", false),
+        ("ALTER TABLE other ENABLE ROW LEVEL SECURITY", false),
+        ("ALTER TABLE other FORCE ROW LEVEL SECURITY", false),
+        ("ALTER TABLE other NO FORCE ROW LEVEL SECURITY; ALTER TABLE other DISABLE ROW LEVEL SECURITY; DROP POLICY p ON other", false),
+        ("CREATE POLICY p ON t USING (true); DROP POLICY p ON t", false),
+        ("ALTER TABLE t ENABLE ROW LEVEL SECURITY; ALTER TABLE t DISABLE ROW LEVEL SECURITY", false),
         // Something any statement may read.
         ("CREATE TABLE par1 PARTITION OF par FOR VALUES FROM (0) TO (9)", false),
         ("CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'", false),
+        ("CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 2'", false),
+        ("ALTER FUNCTION f() SECURITY DEFINER", false),
         ("CREATE TYPE e AS ENUM ('a')", false),
         ("ALTER TABLE other ADD k int", false),
         // A name something else has.
@@ -921,6 +936,9 @@ fn prepared_plans_stay_beside_ddl_that_is_not_theirs() {
     ] {
         after(false, ddl, stays);
     }
+    after(true, "SET search_path = ns, public", false);
+    after(true, "RESET search_path", false);
+    after(true, "SET ROLE postgres", false);
     // Two sessions' temporary tables of one name; one with a table's name is found before that.
     after(false, "CREATE TEMP TABLE tmp (a int)", false);
     after(false, "CREATE TEMP TABLE tmp2 (a int)", true);
