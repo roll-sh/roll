@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::catalog::{self, DefaultValue};
+use crate::walk;
 use mysql_parser::ast::StatementKind;
 
 /// By place in the row, in the columns' order.
@@ -59,6 +60,7 @@ impl Binder<'_> {
     fn kept(&mut self, text: &str, clause: &'static str) -> Bound<Expr> {
         let sql = format!("DO {text}");
         let parsed = mysql_parser::parse(sql.as_bytes(), &mysql_parser::Mode::default()).map_err(crate::error::from_parser)?;
+        walk::check_kept(parsed.height)?;
         let StatementKind::Do(list) = &parsed.statement.kind else { return Err(Error::new(1033, "Incorrect information in the catalog: an expression").into()) };
         self.during(clause, Phase::Input, |b| b.expr(&list[0]))
     }

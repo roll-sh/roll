@@ -5,6 +5,7 @@ use crate::processes::{Processes, Sleepers};
 use crate::status::Status;
 use crate::catalog::store::Catalog;
 use crate::error::from_store;
+use crate::exec::work::Work;
 use crate::names::Names;
 use crate::session::Session;
 use kv_store::{Db, Store};
@@ -19,11 +20,15 @@ pub struct Options {
     pub store: Arc<Store>,
     /// The tenant in the log: `mysql/<id>`. It exists already ([`Store::create`]).
     pub tenant: String,
+    /// The node's too, or its owner's share of that ([`Work::share`]): what all statements work in. The
+    /// database gets a share of its own.
+    pub work: Arc<Work>,
     /// Its connections that sleep, for the process list and KILL. `None`: there are none.
     pub sleepers: Option<Arc<dyn Sleepers>>,
 }
 
 pub struct Engine {
+    pub(crate) work: Arc<Work>,
     tenant: String,
     pub(crate) db: Db,
     pub(crate) catalog: Catalog,
@@ -40,7 +45,7 @@ impl Engine {
         let db = options.store.open(&options.tenant).await.map_err(from_store)?;
         let catalog = Catalog::new(db.clone());
         Ok(Arc::new(Engine {
-            tenant: options.tenant, db, catalog,
+            work: options.work.database(), tenant: options.tenant, db, catalog,
             names: Arc::new(Names::new("Waiting for table metadata lock")),
             user_locks: Arc::new(Names::new("User lock")),
             processes: Processes::new(options.sleepers),

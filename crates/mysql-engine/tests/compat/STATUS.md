@@ -197,8 +197,7 @@ Applications: 2522 of 2870 answers right (609 of them with other column definiti
 ### The programs themselves, on roll mysql
 
 ```text
-2026-12-26, engine at 635886a3ba, on the example `serve` with RUST_MIN_STACK=256M. With the usual 2 MiB (debug build) the process
-aborts on a duplicate key in EXECUTE, on phpMyAdmin's database list and on deep queries.
+2026-12-26, engine at cdd71c6985, on the example `serve` (debug build) with the normal stack: it lived through all of these
 
 TypeORM                 works
 knex, Sequelize         works
@@ -207,7 +206,7 @@ Rails (Active Record)   works
 Laravel                 works
 phpMyAdmin              every page answers 200; what is on them wasn't looked at
 WordPress               works but for tags: SELECT DISTINCT ... ORDER BY another column is 3065
-mysqldump, mysql, ...   stop at triggers, SQL_NOTES=0, HELP
+mysqldump, mysql, ...   run to their end with 3 errors (one of them SET GLOBAL local_infile, which is refused on purpose)
 Django                  stops: HAVING with an aggregate of an unselected column is 1054
 Drizzle                 stops: the same
 SQLAlchemy              stops: the same

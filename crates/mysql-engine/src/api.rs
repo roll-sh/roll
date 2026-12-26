@@ -101,6 +101,7 @@ impl ColumnFlags {
     pub const SET: u16 = 2048;
     pub const NO_DEFAULT_VALUE: u16 = 4096;
     pub const ON_UPDATE_NOW: u16 = 8192;
+    pub const PART_KEY: u16 = 16384;
     pub const NUM: u16 = 32768;
 
     pub fn has(self, bit: u16) -> bool {
@@ -328,6 +329,15 @@ pub struct Asleep {
     /// By id: the text, and the name `PREPARE` gave.
     pub(crate) prepared: Vec<(u32, Option<String>, String)>,
     pub(crate) next_statement: u32,
+    /// BEGIN was said, and nothing since; and what SET TRANSACTION said of the next one.
+    #[serde(default)]
+    pub(crate) begun: bool,
+    #[serde(default)]
+    pub(crate) read_only: bool,
+    #[serde(default)]
+    pub(crate) next: (Option<String>, Option<bool>),
+    #[serde(default)]
+    pub(crate) lost: bool,
     #[serde(default)]
     pub(crate) counts: crate::status::Counts,
     pub(crate) last_insert_id: u64,

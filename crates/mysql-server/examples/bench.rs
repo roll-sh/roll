@@ -152,7 +152,7 @@ async fn node(log: LogConfig) -> (Arc<Node<Mysql>>, Arc<kv_store::Store>, Socket
     let bucket = pg_storage::Objects::over(Arc::new(object_store::memory::InMemory::new()), "memory");
     let store = kv_store::Store::new(Log::start("bench", bucket, log).await.unwrap(), Default::default()).unwrap();
     store.create("mysql/my-1", Duration::from_secs(3600)).await.unwrap();
-    let node = Node::new(Config { sleep_after: Duration::from_secs(60), ..Config::default() }, Arc::new(Users::default()), Mysql { store: store.clone() });
+    let node = Node::new(Config { sleep_after: Duration::from_secs(60), ..Config::default() }, Arc::new(Users::default()), Mysql { store: store.clone(), work: mysql_engine::Work::new(Default::default()) });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(node.clone().serve_listener(listener, None));
@@ -195,7 +195,7 @@ async fn main() {
     socket("insert, the log without a gap", addr, 1, 2000, None, insert).await;
     drop(_node.open("my-1").await.unwrap());
     _node.evict("my-1").await;
-    let engine = mysql_engine::Engine::open(Options { store, tenant: "mysql/my-1".into(), sleepers: None }).await.unwrap();
+    let engine = mysql_engine::Engine::open(Options { store, tenant: "mysql/my-1".into(), work: mysql_engine::Work::new(Default::default()), sleepers: None }).await.unwrap();
     let mut s = engine.connect(login(1)).await.unwrap();
     for _ in 0..2 {
         engine_reads("engine: point reads, text, each after a wake-up", &engine, 1, n, false, true).await;
