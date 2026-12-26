@@ -10,12 +10,12 @@ use crate::rows::Rows;
 use mysql_parser::ast::{IndexHint, IndexHintKind};
 use mysql_types::compare::As;
 use mysql_types::{Kind, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Bound, Range};
 use std::sync::Arc;
 
 /// A block's FROM and WHERE, bound.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct From {
     pub items: Vec<Item>,
     pub tree: Option<Tree>,
@@ -33,6 +33,7 @@ pub struct From {
 }
 
 /// What a name in FROM is.
+#[derive(Clone)]
 pub enum Item {
     Table { table: Arc<Table>, alias: String, first_slot: usize, lock: Option<Lock>, hints: Vec<IndexHint>, key_slot: Option<usize> },
     Derived { slots: Range<usize>, query: Arc<Query>, lateral: bool },
@@ -41,6 +42,7 @@ pub enum Item {
     Rows { slots: Range<usize>, rows: Arc<Vec<mysql_types::Row>> },
 }
 
+#[derive(Clone)]
 pub enum Tree {
     /// A place in [`From::items`].
     Item(usize),
@@ -53,6 +55,9 @@ pub struct Planned {
     /// Its rows come in the order asked for.
     pub ordered: bool,
 }
+
+/// The most tables a join has, as the manual says.
+pub const MAX_TABLES: usize = 61;
 
 /// Rows of a table nobody has counted.
 const UNKNOWN_ROWS: f64 = 1000.0;
@@ -68,11 +73,261 @@ pub fn join(mut f: From) -> Planned {
         return Planned { node: Node { op: Op::Nothing, rows: 0.0, cost: 0.0 }, ordered: true };
     }
     let conditions = std::mem::take(&mut f.filter);
+    let mut rejected = BTreeSet::new();
+    conditions.iter().for_each(|c| rejects(c, &mut rejected));
+    let tree = simplify(&f, tree, &rejected);
     let single = matches!(tree, Tree::Item(_));
     let order = if single { std::mem::take(&mut f.order) } else { vec![] };
     let node = tree_node(&f, tree, conditions, &BTreeSet::new(), &order);
     let ordered = !order.is_empty() && gives_order(&node, &order);
     Planned { node, ordered }
+}
+
+/// Slots of which a NULL makes the condition false or NULL.
+fn rejects(c: &Expr, out: &mut BTreeSet<usize>) {
+    match &c.kind {
+        ExprKind::Compare(op, a, b, _) if *op != Compare::NullSafeEq => {
+            strict(a, out);
+            strict(b, out);
+        }
+        ExprKind::In(a, _) => strict(a, out),
+        ExprKind::Quantified { op, all: false, left, .. } if *op != Compare::NullSafeEq && left.len() == 1 => strict(&left[0].0, out),
+        ExprKind::IsTrue(a) => rejects(a, out),
+        ExprKind::Not(a) => match &a.kind {
+            ExprKind::IsNull(a) => strict(a, out),
+            // NOT of a NULL is NULL.
+            ExprKind::Compare(..) | ExprKind::In(..) => rejects(a, out),
+            _ => {}
+        },
+        ExprKind::Call { function, args } if function.0.name() == "like" => strict(&args[0], out),
+        ExprKind::And(l) => l.iter().for_each(|e| rejects(e, out)),
+        ExprKind::Or(l) => {
+            let mut all: Option<BTreeSet<usize>> = None;
+            for e in l {
+                let mut its = BTreeSet::new();
+                rejects(e, &mut its);
+                all = Some(match all {
+                    None => its,
+                    Some(a) => a.intersection(&its).copied().collect(),
+                });
+            }
+            out.extend(all.unwrap_or_default());
+        }
+        _ => {}
+    }
+}
+
+/// Slots of which a NULL makes the expression NULL.
+fn strict(e: &Expr, out: &mut BTreeSet<usize>) {
+    match &e.kind {
+        ExprKind::Slot(n) => drop(out.insert(*n)),
+        ExprKind::Cast(a) => strict(a, out),
+        ExprKind::Call { function, args } if matches!(function.0.name(), "+" | "-" | "*" | "/" | "%" | "div" | "neg") => args.iter().for_each(|a| strict(a, out)),
+        _ => {}
+    }
+}
+
+/// An outer join whose rows without a match a condition above throws away is an inner join.
+fn simplify(f: &From, t: Tree, rejected: &BTreeSet<usize>) -> Tree {
+    let Tree::Join { left, right, mut kind, on } = t else { return t };
+    if kind == Join::Left {
+        let mut its = BTreeSet::new();
+        tree_slots(f, &right, &mut its);
+        if its.intersection(rejected).next().is_some() {
+            kind = Join::Inner;
+        }
+    }
+    // What the join itself asks counts for its right side, and in an inner join for both.
+    let mut both = rejected.clone();
+    on.iter().for_each(|c| rejects(c, &mut both));
+    let left = simplify(f, *left, if kind == Join::Inner { &both } else { rejected });
+    Tree::Join { left: Box::new(left), right: Box::new(simplify(f, *right, &both)), kind, on }
+}
+
+/// `a = 5 AND a = b` says `b = 5` too: then b's index can be asked for it.
+fn implied(conditions: &mut Vec<Expr>) {
+    let mut more = Vec::new();
+    for c in conditions.iter() {
+        let ExprKind::Compare(Compare::Eq, a, b, by) = &c.kind else { continue };
+        let (ExprKind::Slot(_), ExprKind::Slot(_)) = (&a.kind, &b.kind) else { continue };
+        // One type on both sides: what equals one of them equals the other.
+        if a.ty != b.ty || !matches!(by.0.by, As::Int | As::Str(_)) {
+            continue;
+        }
+        for d in conditions.iter() {
+            let ExprKind::Compare(Compare::Eq, x, v, how) = &d.kind else { continue };
+            if !matches!(v.kind, ExprKind::Const(_)) || how.0.by != by.0.by {
+                continue;
+            }
+            let other = if x.kind == a.kind { b } else if x.kind == b.kind { a } else { continue };
+            let new = Expr { kind: ExprKind::Compare(Compare::Eq, other.clone(), v.clone(), how.clone()), nullable: other.nullable, ..d.clone() };
+            if !conditions.contains(&new) && !more.contains(&new) {
+                more.push(new);
+            }
+        }
+    }
+    conditions.extend(more);
+}
+
+/// Takes the tables of plain derived tables into the block, in place of what they would have made.
+/// What it returns for a slot of such a table is to stand wherever the slot was read; `kept` are
+/// slots that must stay (a subquery reads them by number).
+pub fn merge(f: &mut From, kept: &BTreeSet<usize>) -> BTreeMap<usize, Expr> {
+    let mut out = BTreeMap::new();
+    let Some(tree) = f.tree.take() else { return out };
+    let mut optional = BTreeSet::new();
+    outer_items(&tree, false, &mut optional);
+    let mut trees: BTreeMap<usize, Tree> = BTreeMap::new();
+    for i in 0..f.items.len() {
+        let Item::Derived { slots, query, lateral: false } = &f.items[i] else { continue };
+        let Some(plain) = query.plain.clone().filter(|p| f.items.len() + p.from.items.len() <= MAX_TABLES) else { continue };
+        let columns = slots.clone();
+        // On the side that an outer join may leave out, a constant would be there all the same.
+        let columns_alone = plain.exprs.iter().all(|e| matches!(e.kind, ExprKind::Slot(_)));
+        if columns.clone().any(|s| kept.contains(&s)) || optional.contains(&i) && !(columns_alone && plain.from.filter.is_empty()) {
+            continue;
+        }
+        let shift = f.width;
+        f.width += plain.from.width;
+        let moved = |e: &Expr| {
+            let mut e = e.clone();
+            e.change(&mut |e| if let ExprKind::Slot(n) = &mut e.kind { *n += shift });
+            e
+        };
+        let base = f.items.len();
+        for item in &plain.from.items {
+            let mut item = item.clone();
+            match &mut item {
+                Item::Table { first_slot, .. } => *first_slot += shift,
+                Item::Derived { slots, .. } | Item::Working { slots, .. } | Item::Rows { slots, .. } => *slots = slots.start + shift..slots.end + shift,
+            }
+            f.items.push(item);
+        }
+        fn placed(t: &Tree, base: usize, moved: &impl Fn(&Expr) -> Expr) -> Tree {
+            match t {
+                Tree::Item(i) => Tree::Item(base + i),
+                Tree::Join { left, right, kind, on } => Tree::Join {
+                    left: Box::new(placed(left, base, moved)), right: Box::new(placed(right, base, moved)), kind: *kind, on: on.iter().map(moved).collect(),
+                },
+            }
+        }
+        let Some(t) = &plain.from.tree else { continue };
+        trees.insert(i, placed(t, base, &moved));
+        f.filter.extend(plain.from.filter.iter().map(&moved));
+        for (s, e) in columns.zip(&plain.exprs) {
+            let mut e = moved(e);
+            e.nullable |= optional.contains(&i);
+            out.insert(s, e);
+        }
+    }
+    f.tree = Some(replace(tree, &mut trees));
+    if !out.is_empty() {
+        f.filter.iter_mut().for_each(|e| put(e, &out));
+        if let Some(t) = &mut f.tree {
+            put_in_tree(t, &out);
+        }
+    }
+    out
+}
+
+impl From {
+    /// The conditions, wherever they stand.
+    pub fn conditions(&self) -> Vec<&Expr> {
+        fn on<'t>(t: &'t Tree, out: &mut Vec<&'t Expr>) {
+            if let Tree::Join { left, right, on: its, .. } = t {
+                out.extend(its);
+                on(left, out);
+                on(right, out);
+            }
+        }
+        let mut out: Vec<&Expr> = self.filter.iter().collect();
+        self.tree.iter().for_each(|t| on(t, &mut out));
+        out
+    }
+}
+
+/// Expressions in the place of slots.
+pub fn put(e: &mut Expr, with: &BTreeMap<usize, Expr>) {
+    e.change(&mut |e| {
+        if let ExprKind::Slot(n) = e.kind {
+            if let Some(new) = with.get(&n) {
+                *e = new.clone();
+            }
+        }
+    });
+}
+
+fn put_in_tree(t: &mut Tree, with: &BTreeMap<usize, Expr>) {
+    if let Tree::Join { left, right, on, .. } = t {
+        on.iter_mut().for_each(|e| put(e, with));
+        put_in_tree(left, with);
+        put_in_tree(right, with);
+    }
+}
+
+fn replace(t: Tree, with: &mut BTreeMap<usize, Tree>) -> Tree {
+    match t {
+        Tree::Item(i) => with.remove(&i).unwrap_or(Tree::Item(i)),
+        Tree::Join { left, right, kind, on } => Tree::Join { left: Box::new(replace(*left, with)), right: Box::new(replace(*right, with)), kind, on },
+    }
+}
+
+/// Items on the right of an outer join.
+fn outer_items(t: &Tree, inside: bool, out: &mut BTreeSet<usize>) {
+    match t {
+        Tree::Item(i) if inside => drop(out.insert(*i)),
+        Tree::Item(_) => {}
+        Tree::Join { left, right, kind, .. } => {
+            outer_items(left, inside, out);
+            outer_items(right, inside || *kind == Join::Left, out);
+        }
+    }
+}
+
+/// `a IN (SELECT b …)` that reads nothing around it is a join with its different values: then either
+/// side can lead. The subquery stays where it is, for others may count on its number.
+pub fn unnest(f: &mut From, subqueries: &[crate::plan::Subquery]) {
+    let Some(mut tree) = f.tree.take() else { return };
+    let mut rest = Vec::with_capacity(f.filter.len());
+    for c in std::mem::take(&mut f.filter) {
+        let ExprKind::Quantified { op: Compare::Eq, all: false, left, query } = &c.kind else {
+            rest.push(c);
+            continue;
+        };
+        let (s, [(a, by)]) = (&subqueries[*query], &left[..]) else {
+            rest.push(c);
+            continue;
+        };
+        let to = &s.query.columns[0];
+        // What is one value there has to be one value to the comparison, and the other way round.
+        let same = match by.0.by {
+            As::Str(c) => to.ty.is_string() && to.ty.collation == c,
+            _ => crate::exec::hashes(by, &a.ty, &to.ty),
+        };
+        if !s.once || !s.free || !movable(a) || a.slots().is_empty() || !same {
+            rest.push(c);
+            continue;
+        }
+        let slot = f.width;
+        f.width += 1;
+        let rows = s.query.root.rows;
+        let one = crate::typing::column(0, to.ty.clone(), to.nullable);
+        // Its values, each once.
+        let node = distinct(project(derived(s.query.clone()), vec![one]), 1);
+        let q = Query { plain: None, root: Node { rows, ..node }, width: 1, columns: vec![to.clone()], subqueries: Arc::from([]) };
+        f.items.push(Item::Derived { slots: slot..slot + 1, query: Arc::new(q), lateral: false });
+        let right = crate::typing::column(slot, to.ty.clone(), to.nullable);
+        let on = Expr { kind: ExprKind::Compare(Compare::Eq, Box::new(a.clone()), Box::new(right), by.clone()), ..c.clone() };
+        tree = Tree::Join { left: Box::new(tree), right: Box::new(Tree::Item(f.items.len() - 1)), kind: Join::Inner, on: vec![on] };
+    }
+    f.filter = rest;
+    f.tree = Some(tree);
+}
+
+fn derived(query: Arc<Query>) -> Node {
+    let (rows, cost) = (query.root.rows, query.root.cost);
+    let slots = 0..query.columns.len();
+    Node { op: Op::Derived { slots, query, lateral: false }, rows, cost }
 }
 
 /// A condition that holds for no row.
@@ -108,6 +363,10 @@ struct Piece {
 /// The plan of a tree whose rows meet `conditions`. `known` are the slots of rows to the left of
 /// it, which it may read.
 fn tree_node(f: &From, tree: Tree, conditions: Vec<Expr>, known: &BTreeSet<usize>, order: &[(usize, bool)]) -> Node {
+    crate::walk::deeper(|| tree_node_here(f, tree, conditions, known, order))
+}
+
+fn tree_node_here(f: &From, tree: Tree, conditions: Vec<Expr>, known: &BTreeSet<usize>, order: &[(usize, bool)]) -> Node {
     match tree {
         Tree::Item(i) => item_node(f, i, conditions, known, order),
         Tree::Join { left, right, kind: Join::Left, on } => {
@@ -170,6 +429,7 @@ fn lateral_reads(f: &From, t: &Tree, out: &mut BTreeSet<usize>) {
 /// Joins from the left: the cheapest first piece, then always the one that keeps the most work off
 /// what follows. Greedy, and tried from each of the first pieces: no exponential search.
 fn inner_join(f: &From, pieces: Vec<Piece>, mut conditions: Vec<Expr>, known: &BTreeSet<usize>) -> Node {
+    implied(&mut conditions);
     let order = if f.straight { (0..pieces.len()).collect() } else { join_order(f, &pieces, &conditions, known) };
     let mut slots = known.clone();
     let mut node: Option<Node> = None;
@@ -264,7 +524,7 @@ fn join_pair(f: &From, left: Node, right: Tree, right_slots: &BTreeSet<usize>, o
         }
     }
     let hashed = (!keys.is_empty() && !lateral).then(|| {
-        let whole = tree_node(f, clone_tree(&right), alone, &BTreeSet::new(), &[]);
+        let whole = tree_node(f, right.clone(), alone, &BTreeSet::new(), &[]);
         let cost = left.cost + whole.cost + left.rows + whole.rows * 1.5;
         (whole, cost)
     });
@@ -308,13 +568,6 @@ fn hash_key(c: &Expr, known: &BTreeSet<usize>, right: &BTreeSet<usize>) -> Optio
         _ => return None,
     };
     Some(HashKey { left: (**l).clone(), right: (**r).clone(), by: by.clone(), null_safe: *op == Compare::NullSafeEq })
-}
-
-fn clone_tree(t: &Tree) -> Tree {
-    match t {
-        Tree::Item(i) => Tree::Item(*i),
-        Tree::Join { left, right, kind, on } => Tree::Join { left: Box::new(clone_tree(left)), right: Box::new(clone_tree(right)), kind: *kind, on: on.clone() },
-    }
 }
 
 /// It can be asked where its slots are first known: it changes nothing, and isn't asked anew for a

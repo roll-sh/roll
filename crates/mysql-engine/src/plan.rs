@@ -133,8 +133,23 @@ impl Compare {
 }
 
 /// A whole query, or a subquery.
+/// A query that is a join and nothing more, before it was planned: a block that names it in FROM can
+/// take its tables in, so that its own conditions choose their indexes.
+pub struct Plain {
+    pub from: crate::planner::From,
+    /// What it answers, over the join's row.
+    pub exprs: Vec<Expr>,
+}
+
+impl std::fmt::Debug for Plain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Plain")
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Query {
+    pub plain: Option<Arc<Plain>>,
     pub root: Node,
     /// Slots of the block's rows.
     pub width: usize,
@@ -148,6 +163,8 @@ pub struct Subquery {
     pub query: Arc<Query>,
     /// It reads nothing of the rows around it, and is the same each time: run once.
     pub once: bool,
+    /// Nor of any row further out.
+    pub free: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -385,6 +402,31 @@ impl Node {
             Op::NestedLoop { left, right, .. } | Op::HashJoin { left, right, .. } => left.reads(table) || right.reads(table),
             Op::Set { first, rest } => first.reads(table) || rest.iter().any(|(_, _, q)| q.reads(table)),
         }
+    }
+}
+
+impl Window {
+    /// All it evaluates for a row.
+    pub fn exprs_mut(&mut self) -> Vec<&mut Expr> {
+        let mut out: Vec<&mut Expr> = self.partition.iter_mut().chain(self.order.iter_mut().map(|o| &mut o.expr)).collect();
+        for f in &mut self.functions {
+            match &mut f.kind {
+                WindowKind::Aggregate(a) => out.extend(a.exprs_mut()),
+                WindowKind::Ranking(_, args, _) => out.extend(args),
+            }
+            for e in [&mut f.frame.start, &mut f.frame.end] {
+                if let Edge::Value(e, _) = e {
+                    out.push(e);
+                }
+            }
+        }
+        out
+    }
+}
+
+impl Aggregate {
+    pub fn exprs_mut(&mut self) -> impl Iterator<Item = &mut Expr> {
+        self.args.iter_mut().chain(self.order.iter_mut().map(|o| &mut o.expr))
     }
 }
 

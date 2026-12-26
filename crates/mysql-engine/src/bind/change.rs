@@ -209,7 +209,6 @@ impl Binder<'_> {
                 };
                 (*key_slot, *lock) = (Some(width + n), Some(Lock { exclusive: true, wait: Wait::Yes }));
                 tables.push(Changing { table: table.clone(), first_slot: place, key_slot: width + n });
-                b.used.extend(place..place + table.columns.len());
             }
             // Rows the change depends on stay as they are until it is stored.
             for i in &mut f.items {
@@ -219,12 +218,14 @@ impl Binder<'_> {
             }
             b.width += tables.len();
             f.width = b.width;
-            f.used = std::mem::take(&mut b.used);
+            // Whole rows are changed, and SET may read any of the others.
+            f.used = (0..width).collect();
             f.limited = limit.is_some();
             f.order = by.iter().map(|o| match o.expr.kind {
                 ExprKind::Slot(n) => Some((n, o.desc)),
                 _ => None,
             }).collect::<Option<_>>().unwrap_or_default();
+            planner::unnest(&mut f, &b.subqueries);
             let planned = planner::join(f);
             if planned.ordered {
                 by.clear();
@@ -236,7 +237,7 @@ impl Binder<'_> {
         self.all_found()?;
         // Only how many there are counts here: each slot is a column.
         let column = Output { name: String::new(), ty: Type::new(mysql_types::Kind::Null), nullable: true, source: None };
-        let query = Query { root, width: b.width, columns: vec![column; b.width], subqueries: b.subqueries.into() };
+        let query = Query { plain: None, root, width: b.width, columns: vec![column; b.width], subqueries: b.subqueries.into() };
         if let Some(t) = tables.iter().find(|t| query.reads_in_subquery(t.table.id)) {
             return Err(Error::new(1093, format!("You can't specify target table '{}' for update in FROM clause", t.table.name)).into());
         }

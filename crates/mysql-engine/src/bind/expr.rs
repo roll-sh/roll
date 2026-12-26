@@ -344,9 +344,10 @@ impl Binder<'_> {
         let columns = query.columns.clone();
         let me = self.blocks.len() - 1;
         let once = !reads.contains(&me) && self.varying == before;
+        let free = reads.is_empty();
         let b = self.block();
         b.reads.extend(reads.into_iter().filter(|r| *r < me));
-        b.subqueries.push(Subquery { query: Arc::new(query), once });
+        b.subqueries.push(Subquery { query: Arc::new(query), once, free });
         Ok((b.subqueries.len() - 1, columns))
     }
 

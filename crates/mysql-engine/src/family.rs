@@ -13,7 +13,7 @@ use crate::exec::work::Charge;
 use crate::names::Name;
 use crate::rows::Rows;
 use bytes::Bytes;
-use futures::future::BoxFuture;
+use crate::walk::Deep;
 use kv_store::{Direction, KeyRange, LockMode, LockScan, OnLocked, Span};
 use mysql_types::codec::encode_key;
 use mysql_types::{Error, Result, Row, Type, Value, cast};
@@ -132,8 +132,8 @@ fn scan(m: &Member, index: usize, prefix: Vec<u8>, mode: LockMode) -> LockScan {
 }
 
 /// A row was deleted (`new` is `None`) or changed: what its children say to that.
-pub fn tell_children<'s>(family: &'s Family, m: &'s Member, old: &'s [Value], new: Option<&'s [Value]>, depth: usize, cx: &'s mut Cx<'_>) -> BoxFuture<'s, Result<()>> {
-    Box::pin(async move {
+pub fn tell_children<'s>(family: &'s Family, m: &'s Member, old: &'s [Value], new: Option<&'s [Value]>, depth: usize, cx: &'s mut Cx<'_>) -> Deep<'s, Result<()>> {
+    Deep(Box::pin(async move {
         if !family.checks {
             return Ok(());
         }
@@ -196,7 +196,7 @@ pub fn tell_children<'s>(family: &'s Family, m: &'s Member, old: &'s [Value], ne
             }
         }
         Ok(())
-    })
+    }))
 }
 
 /// The rows behind an index's entries, locked, with their clustered keys.

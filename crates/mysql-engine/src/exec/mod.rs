@@ -25,7 +25,7 @@ use sort::{Sorted, Sorter};
 use spill::{Kept, List};
 pub use spill::Reader;
 use work::{Budget, Charge, Work};
-use futures::future::BoxFuture;
+use crate::walk::Deep;
 use kv_store::Tx;
 use mysql_types::codec::{KeyPart, encode_key};
 use mysql_types::compare::As;
@@ -74,8 +74,8 @@ impl<'a> Cx<'a> {
     }
 
     /// All rows of a query, each as wide as its columns.
-    pub fn all<'s>(&'s mut self, q: &'s Query) -> BoxFuture<'s, Result<Arc<Kept>>> {
-        Box::pin(async move {
+    pub fn all<'s>(&'s mut self, q: &'s Query) -> Deep<'s, Result<Arc<Kept>>> {
+        Deep(Box::pin(async move {
             let mut run = Run::new(q);
             let mut out = List::new(&self.budget);
             while let Some(batch) = run.next(self).await? {
@@ -84,12 +84,12 @@ impl<'a> Cx<'a> {
                 }
             }
             out.finish().await
-        })
+        }))
     }
 
     /// The first rows of a query, in memory, and what they take there. No more are made than asked for.
-    pub fn first<'s>(&'s mut self, q: &'s Query, most: usize) -> BoxFuture<'s, Result<(Vec<Row>, Charge)>> {
-        Box::pin(async move {
+    pub fn first<'s>(&'s mut self, q: &'s Query, most: usize) -> Deep<'s, Result<(Vec<Row>, Charge)>> {
+        Deep(Box::pin(async move {
             let mut run = Run::new(q);
             let (mut out, mut charge) = (Vec::new(), self.charge());
             while out.len() < most {
@@ -100,7 +100,7 @@ impl<'a> Cx<'a> {
                 }
             }
             Ok((out, charge))
-        })
+        }))
     }
 }
 
@@ -258,8 +258,8 @@ impl Cursor {
     }
 
     /// The next rows, at least one; `None` at the end, and after it.
-    fn next<'s>(&'s mut self, cx: &'s mut Cx<'_>, block: &'s mut Block) -> BoxFuture<'s, Result<Option<Vec<Row>>>> {
-        Box::pin(async move {
+    fn next<'s>(&'s mut self, cx: &'s mut Cx<'_>, block: &'s mut Block) -> Deep<'s, Result<Option<Vec<Row>>>> {
+        Deep(Box::pin(async move {
             if let State::New = self.state {
                 self.state = self.start(cx, block).await?;
             }
@@ -268,7 +268,7 @@ impl Cursor {
                 self.state = State::Done;
             }
             Ok(out)
-        })
+        }))
     }
 
     async fn start(&mut self, cx: &mut Cx<'_>, block: &mut Block) -> Result<State> {
@@ -291,7 +291,7 @@ impl Cursor {
                         let rows = rows?;
                         // The plan holds the query, so the address stays its own while the statement runs.
                         if !lateral {
-                            let at = if cx.outer.is_empty() { &mut cx.results } else { &mut block.derived };
+                            let at = if cx.outer.is_empty() && cx.working.is_empty() { &mut cx.results } else { &mut block.derived };
                             at.insert(key, rows.clone());
                         }
                         rows

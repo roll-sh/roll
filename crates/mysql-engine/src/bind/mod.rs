@@ -111,8 +111,8 @@ struct Block {
     tables: Vec<Table>,
     /// Slots of an input row.
     width: usize,
-    /// Slots something reads: a scan fills no others.
-    used: BTreeSet<usize>,
+    /// Slots of the input that queries inside this one read.
+    lent: BTreeSet<usize>,
     phase: Phase,
     /// Inside an aggregate: names are the rows' columns, in HAVING too.
     collecting: bool,
@@ -223,7 +223,9 @@ impl<'a> Binder<'a> {
                 inner.reads.insert(at);
             }
             let b = &mut self.blocks[at];
-            b.used.insert(slot);
+            if up > 0 && b.phase == Phase::Input {
+                b.lent.insert(slot);
+            }
             let input = typing::column(slot, ty, nullable);
             let found = if b.phase == Phase::Group { b.of_group(input, self.settings.only_full_group_by, name)? } else { input };
             return Ok(match (up, found.kind) {

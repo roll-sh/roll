@@ -189,6 +189,24 @@ async fn altered_tables_keep_their_rows() {
     assert_eq!(c.run("SELECT bb, g FROM t FORCE INDEX (PRIMARY) ORDER BY g DESC").await, "new|30\nNULL|20\nx|10");
 }
 
+/// In a task, whose stack is a worker's: overflowing it would end every connection of the node.
+#[tokio::test]
+async fn nested_queries_do_not_end_the_stack() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, a INT); INSERT INTO t VALUES (1, 1)").await;
+    let mut q = "SELECT id, a FROM t".to_string();
+    for n in 0..40 {
+        q = match n % 4 {
+            0 => format!("SELECT MAX(id) AS id, a FROM ({q}) x GROUP BY a"),
+            1 => format!("SELECT x.id, x.a FROM ({q}) x LEFT JOIN t y ON y.id = x.id + 1 LIMIT 5"),
+            2 => format!("SELECT id, a FROM t WHERE EXISTS (SELECT 1 FROM ({q}) x WHERE x.id = t.id)"),
+            _ => format!("SELECT id, (SELECT a FROM ({q}) x LIMIT 1) AS a FROM t"),
+        };
+    }
+    assert_eq!(tokio::spawn(async move { c.run(&q).await }).await.unwrap(), "1|1");
+}
+
 #[tokio::test]
 async fn deep_and_empty_texts_are_answered() {
     let s = Server::start().await;
@@ -337,6 +355,30 @@ async fn every_plan_gives_the_same_rows() {
             assert_eq!(c.run(&format!("SELECT id, a, b, c FROM t {hint} WHERE {on} ORDER BY id")).await, plain, "{on} {hint}");
         }
     }
+    // Through a view and a derived table, whose conditions reach the tables inside; and as a join.
+    c.run("CREATE VIEW vt AS SELECT id, a, b, c, c + 1 AS d, 1 AS one FROM t WHERE c < 200; CREATE VIEW vp AS SELECT id, a, b, c, c + 1 AS d, 1 AS one FROM p WHERE c < 200").await;
+    for q in [
+        "SELECT * FROM V WHERE a = 3 AND d > 20 ORDER BY id",
+        "SELECT x.id, x.d, y.b FROM V x JOIN V y ON y.id = x.a WHERE x.id < 50 ORDER BY x.id",
+        "SELECT x.id, y.id, y.one, y.d FROM T x LEFT JOIN V y ON y.id = x.id + 1 ORDER BY x.id",
+        "SELECT x.id, y.b FROM T x LEFT JOIN (SELECT id, b FROM T) y ON y.id = x.a AND y.b > 'aa' ORDER BY x.id",
+        "SELECT x.id, y.b FROM T x LEFT JOIN T y ON y.id = x.a WHERE y.b > 'aa' ORDER BY x.id",
+        "SELECT x.id FROM T x LEFT JOIN T y ON y.id = x.a WHERE y.b IS NULL OR y.a = 1 ORDER BY x.id",
+        "SELECT d, COUNT(*), MAX(one) FROM V WHERE a IN (1, 2) GROUP BY d ORDER BY d DESC",
+        "SELECT id, ROW_NUMBER() OVER (PARTITION BY a ORDER BY d, id) FROM V WHERE id IN (SELECT a FROM V) ORDER BY id",
+        "SELECT id, (SELECT COUNT(*) FROM T z WHERE z.a = V.a AND z.id < 40) FROM V WHERE b IN (SELECT b FROM T WHERE id < 9) ORDER BY id",
+        "SELECT id FROM T WHERE b IN (SELECT b COLLATE utf8mb4_bin FROM T WHERE id < 30) ORDER BY id",
+        "SELECT x.id FROM T x WHERE x.a IN (SELECT y.a FROM T y WHERE y.id < 5 AND x.id > 100) ORDER BY x.id",
+        "SELECT q.s FROM (SELECT id AS s FROM (SELECT id FROM V WHERE a = 2) i WHERE id > 9) q ORDER BY 1",
+        "SELECT x.id FROM T x WHERE x.id NOT IN (SELECT a FROM T WHERE a IS NOT NULL) AND x.a = 4 ORDER BY 1",
+    ] {
+        let (t, p) = (q.replace("V.", "vt.").replace(" V", " vt").replace(" T", " t"), q.replace("V.", "vp.").replace(" V", " vp").replace(" T", " p"));
+        let plain = c.run(&p).await;
+        assert!(plain.lines().count() > 1, "{p}: {plain}");
+        assert_eq!(c.run(&t).await, plain, "{t}");
+    }
+    // Only the row asked for is read, not the view.
+    assert!(c.run("EXPLAIN SELECT * FROM vt WHERE id = 5").await.contains("|const|PRIMARY|"));
     for join in ["x.a = y.a", "x.b = y.b", "x.a <=> y.a AND x.c > y.c", "x.a = y.a AND x.b = y.b", "x.c = y.id"] {
         for kind in ["JOIN", "LEFT JOIN", "RIGHT JOIN"] {
             let q = |l: &str, r: &str| format!("SELECT COUNT(*), SUM(x.id), SUM(y.id), COUNT(x.b) FROM {l} x {kind} {r} y ON {join} AND y.id < 100 WHERE COALESCE(x.id, 0) < 80");

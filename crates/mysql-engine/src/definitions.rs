@@ -255,15 +255,24 @@ impl Session {
         }
         self.check_parents(&table, None).await?;
         self.rules_of(&table).await?;
+        // What the query names is what there was before.
+        let plan = match &c.query {
+            Some(q) => {
+                let mut env = self.env();
+                env.writing = true;
+                Some(self.bind_query(&env, q).await?)
+            }
+            None => None,
+        };
         if c.temporary {
             let table = self.add_temporary(name.clone(), table).await?;
             self.start_counter(&table, c).await?;
-            let Some(q) = &c.query else { return Ok(0) };
+            let Some(plan) = &plan else { return Ok(0) };
             // Its rows are the session's transaction's, and so is what they are read from.
             self.open_transaction()?;
             let tx = self.transaction.tx.take().expect("just opened");
             let start = tx.statement();
-            let filled = self.fill_table(&tx, &table, q).await;
+            let filled = self.fill_table(&tx, &table, plan).await;
             let filled = crate::statement::undone(&tx, start, filled);
             self.transaction.tx = Some(tx);
             self.statement_ended(&filled).await?;
@@ -275,8 +284,8 @@ impl Session {
         let engine = self.engine.clone();
         let mut change = engine.catalog.change()?;
         table.id = change.new_table_id().await?;
-        let rows = match &c.query {
-            Some(q) => self.fill_table(&change.tx, &table, q).await?,
+        let rows = match &plan {
+            Some(plan) => self.fill_table(&change.tx, &table, plan).await?,
             None => 0,
         };
         change.put_table(table.clone(), None).await?;
@@ -295,10 +304,9 @@ impl Session {
     }
 
     /// `CREATE TABLE … SELECT`'s rows, in a table nobody sees yet.
-    async fn fill_table(&mut self, tx: &kv_store::Tx, t: &Table, q: &ast::Query) -> Result<u64> {
+    async fn fill_table(&mut self, tx: &kv_store::Tx, t: &Table, plan: &crate::plan::Query) -> Result<u64> {
         let mut env = self.env();
         env.writing = true;
-        let plan = self.bind_query(&env, q).await?;
         let rules = self.rules_of(t).await?;
         let to = Rows::new(Arc::new(t.clone()))?;
         let places: Vec<usize> = plan.columns.iter().filter_map(|o| t.columns.iter().position(|c| crate::catalog::same_name(&c.name, &o.name))).collect();
@@ -308,7 +316,7 @@ impl Session {
         let hidden = self.engine.db.counter(t.id as u64 | crate::statement::HIDDEN).await.map_err(from_store)?;
         let mut cx = Cx::new(tx, &mut env, &mut self.user_vars, &self.killer, &self.engine.work);
         let w = Writer { rows: &to, tx: tx };
-        let mut run = crate::exec::Run::new(&plan);
+        let mut run = crate::exec::Run::new(plan);
         let mut count = 0;
         while let Some(rows) = run.next(&mut cx).await? {
             for answer in rows {

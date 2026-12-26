@@ -29,6 +29,8 @@ pub struct Catalog {
     relations: Mutex<HashMap<String, HashMap<String, Arc<Relation>>>>,
     /// The tables whose foreign keys name a table.
     children: Mutex<HashMap<Name, Arc<[Name]>>>,
+    /// The last table id given to anybody.
+    given_id: Mutex<u32>,
     /// Temporary tables that a crash left are gone.
     pub swept: AtomicBool,
     /// When a table got other rows or a new index, by name: a snapshot from before hasn't got them. Kept
@@ -40,7 +42,7 @@ pub struct Catalog {
 
 impl Catalog {
     pub fn new(db: Db) -> Catalog {
-        Catalog { db, schemas: Mutex::default(), relations: Mutex::default(), children: Mutex::default(), counts: Mutex::default(), swept: AtomicBool::new(false), moved: Mutex::default() }
+        Catalog { db, schemas: Mutex::default(), relations: Mutex::default(), children: Mutex::default(), counts: Mutex::default(), swept: AtomicBool::new(false), given_id: Mutex::new(0), moved: Mutex::default() }
     }
 
     pub async fn schema(&self, name: &str) -> Result<Option<Arc<Schema>>> {
@@ -285,6 +287,13 @@ impl Change<'_> {
         let id = match last {
             Some(b) => u32::from_be_bytes(b[..].try_into().map_err(|_| broken("a counter"))?),
             None => 1,
+        };
+        // Another change may have let go of the counter's lock and not be visible yet: two tables of one
+        // id would share their rows.
+        let id = {
+            let mut given = self.catalog.given_id.lock().unwrap();
+            *given = id.max(*given + 1);
+            *given
         };
         let next = id.checked_add(1).ok_or_else(|| Error::new(1005, "Can't create table: no table id is left"))?;
         self.tx.load(key.into(), Some(next.to_be_bytes().to_vec().into())).await.map_err(from_store)?;

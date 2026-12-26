@@ -345,6 +345,12 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
                 break;
             }
             let old = w.read(&d.key).await?;
+            if mode == OnDuplicate::Replace && old == row {
+                // The same row again: nothing is to be done, and it isn't called a duplicate.
+                out.duplicates -= 1;
+                out.affected += 1;
+                break;
+            }
             if mode == OnDuplicate::Replace {
                 w.delete(&old, &d.key).await?;
                 tell_children(family, me, &old, None, 0, cx).await?;
@@ -375,6 +381,8 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
                 tell_children(family, me, &old, Some(&both), 0, cx).await?;
                 out.affected += 2;
                 out.changed += 1;
+            } else {
+                out.duplicates -= 1;
             }
             break;
         }

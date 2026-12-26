@@ -1,11 +1,27 @@
 //! Looking through syntax trees.
 
+use futures::future::BoxFuture;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use mysql_parser::ast::{ColumnName, Expr, ExprKind as A, Join, JoinOn, NamedTable, Over, Query, QueryBody, SelectItem, TableRef, TableRefKind, WindowSpec};
 
 /// Calls `f`, which goes one level deeper into something, on more stack if little is left. A tree is at
 /// most 256 levels high (`mysql_parser::Mode::max_depth`), and some of our frames are large.
 pub fn deeper<T>(f: impl FnOnce() -> T) -> T {
-    stacker::maybe_grow(128 << 10, 1 << 20, f)
+    // More than any of our frames takes, unoptimised, with what it calls before it comes here again.
+    stacker::maybe_grow(384 << 10, 4 << 20, f)
+}
+
+/// A future that polls others inside it to any depth: a plan's steps, cascades. Without it a query of
+/// some nested joins ends a worker's stack, and with it the whole process.
+pub struct Deep<'s, T>(pub BoxFuture<'s, T>);
+
+impl<T> Future for Deep<'_, T> {
+    type Output = T;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
+        deeper(|| self.0.as_mut().poll(cx))
+    }
 }
 
 /// The expressions right under this one. A subquery is a world of its own: only what stands
