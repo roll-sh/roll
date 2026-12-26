@@ -24,3 +24,5 @@ SET ROLE a364_merger;
 MERGE INTO t USING (VALUES (1), (3), (9)) j(i) ON i = id WHEN MATCHED AND i = 1 THEN DELETE WHEN MATCHED THEN UPDATE SET n = n + 1 RETURNING merge_action(), t.*, ctid;
 RESET ROLE;
 SELECT * FROM t ORDER BY id;
+DROP OWNED BY a364_merger;
+DROP ROLE a364_merger;

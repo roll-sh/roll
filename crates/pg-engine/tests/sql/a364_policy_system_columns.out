@@ -253,3 +253,9 @@ id:int4 | v:int4
 > RESET ROLE
 -- RESET
 
+> DROP OWNED BY a364_sys
+-- DROP OWNED
+
+> DROP ROLE a364_sys
+-- DROP ROLE
+

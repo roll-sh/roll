@@ -81,3 +81,9 @@ id:int4 | n:int4
 9 | 9
 -- SELECT 2
 
+> DROP OWNED BY a364_merger
+-- DROP OWNED
+
+> DROP ROLE a364_merger
+-- DROP ROLE
+
