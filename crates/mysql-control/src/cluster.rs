@@ -240,7 +240,7 @@ impl Front {
 
     async fn serve(&self, mut io: Io, mut resume: Resume, hops: u8) {
         let mut ownerless: Option<Instant> = None;
-        while let End::Elsewhere { node, io: mut client, resume: rest } = self.node.serve(io, resume).await {
+        while let End::Elsewhere { node, io: client, resume: rest } = self.node.serve(io, resume).await {
             let Some(m) = self.cluster.as_ref().filter(|_| hops < MAX_HOPS) else {
                 tracing::debug!(db = rest.database(), hops, "mysql: a connection closes: its database moved too often");
                 return;

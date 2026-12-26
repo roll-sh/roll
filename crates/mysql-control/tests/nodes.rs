@@ -44,7 +44,8 @@ struct World {
 }
 
 struct Machine {
-    runtime: Runtime,
+    /// Taken when it ends.
+    runtime: Option<Runtime>,
     node: Arc<Node>,
     cluster: Arc<Cluster>,
     bucket: Arc<Bucket>,
@@ -76,15 +77,28 @@ impl World {
             (Arc::new(node), cluster)
         });
         let (node, cluster) = started.await.unwrap();
-        Machine { runtime, node, cluster, bucket }
+        Machine { runtime: Some(runtime), node, cluster, bucket }
+    }
+}
+
+impl Drop for Machine {
+    fn drop(&mut self) {
+        if let Some(r) = self.runtime.take() {
+            r.shutdown_background();
+        }
     }
 }
 
 impl Machine {
+    /// Run `f` as this machine would.
+    async fn run<T: Send + 'static>(&self, f: impl Future<Output = T> + Send + 'static) -> T {
+        self.runtime.as_ref().expect("it runs").spawn(f).await.unwrap()
+    }
+
     /// A new database, made on this machine: its id and URL.
     async fn create(&self, name: &str) -> (String, String) {
         let (node, name) = (self.node.clone(), name.to_string());
-        self.runtime.spawn(async move { node.create(&name).await }).await.unwrap()
+        self.run(async move { node.create(&name).await }).await
     }
 
     fn has(&self, id: &str) -> bool {
@@ -95,19 +109,17 @@ impl Machine {
     fn die(self) {
         self.bucket.die();
         self.cluster.fault_kill();
-        self.runtime.shutdown_background();
     }
 
     /// The process is asked to stop.
     async fn leave(self) {
         let (node, cluster) = (self.node.clone(), self.cluster.clone());
-        let left = self.runtime.spawn(async move {
+        let left = self.run(async move {
             cluster.drain(MS * 5000).await;
             node.front.shutdown().await;
             node.mysql.control.log.flush().await.unwrap();
         });
-        timeout(MS * 30_000, left).await.expect("a node that is asked to stop does").unwrap();
-        self.runtime.shutdown_background();
+        timeout(MS * 30_000, left).await.expect("a node that is asked to stop does");
     }
 }
 
@@ -186,7 +198,8 @@ async fn what_was_read_under_a_lost_lease_is_not_told() {
     sleep(MS * 200).await;
     // It neither renews its leases nor hears that they are gone.
     all[at].cluster.fault_freeze(true);
-    // The connection that came through the other node ends or goes on; a new one finds the new owner.
+    timeout(MS * 10_000, async { while all[at].has(&id) { sleep(MS * 10).await } }).await.expect("its lease is over");
+    // The connection that came through the other node ended; a new one finds the new owner.
     let insert = async {
         while new.query_drop("INSERT INTO t VALUES (1)").await.is_err() {
             sleep(MS * 50).await;
@@ -242,7 +255,9 @@ async fn a_sleeping_database_needs_no_lease() {
     timeout(MS * 10_000, asleep).await.expect("two sleeping connections keep it in use");
     // As the control plane does after a while.
     let give_back = async || {
-        all.iter().for_each(|m| drop(m.cluster.retire(&lease(&id))));
+        for m in &all {
+            m.cluster.retire(&lease(&id));
+        }
         while all.iter().any(|m| m.has(&id)) {
             sleep(MS * 10).await;
         }
@@ -254,7 +269,7 @@ async fn a_sleeping_database_needs_no_lease() {
     timeout(MS * 10_000, async { while all.iter().any(|m| m.node.engine.in_use(&id)) { sleep(MS * 20).await } }).await.unwrap();
     timeout(MS * 5000, give_back()).await.unwrap();
     let (node, path) = (all[0].node.clone(), format!("/v1/mysql/databases/{id}/users/app/password"));
-    all[0].runtime.spawn(async move { node.ok("POST", &path, serde_json::Value::Null).await }).await.unwrap();
+    all[0].run(async move { node.ok("POST", &path, serde_json::Value::Null).await }).await;
     for c in [&mut a, &mut b] {
         assert!(c.query_drop("DO 1").await.is_err(), "the old password's session goes on");
     }
@@ -289,6 +304,8 @@ struct Txn {
 struct Read {
     began: Instant,
     ended: Instant,
+    /// From when on others have to know as much.
+    told: Instant,
     /// Row, whose change it is, its money.
     rows: Vec<(u32, u64, i64)>,
 }
@@ -332,7 +349,8 @@ impl Client {
     async fn read(&mut self, c: &mut Conn, sql: String) -> Result<Read, Error> {
         let began = Instant::now();
         let rows: Vec<(u32, u64, i64)> = if self.rng.gen_bool(0.3) { soon("a read", c.exec(sql, ())).await? } else { soon("a read", c.query(sql)).await? };
-        Ok(Read { began, ended: Instant::now(), rows })
+        let ended = Instant::now();
+        Ok(Read { began, ended, told: ended, rows })
     }
 
     /// Move money from one row to another.
@@ -404,6 +422,7 @@ impl Client {
             (Err(_), Some(_)) => End::Failed,
         };
         if r.as_ref().err().is_none_or(|e| code(e).is_some_and(|c| c != 1053)) {
+            t.reads.iter_mut().for_each(|r| r.told = Instant::now());
             self.db.reads.lock().unwrap().append(&mut t.reads);
         }
         self.db.txns.lock().unwrap().push(t);
@@ -465,7 +484,7 @@ fn check(txns: &[Txn], reads: &[Read], done: &BTreeSet<u64>, last: &[(u32, u64, 
         }
     }
     for r in reads {
-        r.rows.iter().filter_map(|(k, v, _)| Some((*k, *place.get(&(*k, *v))?))).for_each(|(k, n)| told[k as usize].push((r.ended, n)));
+        r.rows.iter().filter_map(|(k, v, _)| Some((*k, *place.get(&(*k, *v))?))).for_each(|(k, n)| told[k as usize].push((r.told, n)));
     }
     for t in &mut told {
         t.sort_unstable();
