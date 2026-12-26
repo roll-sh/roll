@@ -18,6 +18,7 @@ import { streamSse } from "./sse";
 import { LIVE_FEED, workspaceApi, type LiveEvent, type PlacedResource, type ResourceKind, type SpendDays, type WorkspaceIcon, type WorkspaceProject } from "./workspace-api";
 import { setCards } from "./workspace-cards";
 import { applyLive } from "./workspace-live";
+import { noticeFailed } from "./notice";
 import {
   createResource,
   askedAlone,
@@ -173,13 +174,14 @@ function unheard(p: WorkspaceProject): Record<string, Spot> {
   });
   return Object.fromEntries(left.map(([key, { to }]) => [key, to]));
 }
-/** Puts them there again, and forgets the rest. */
+/** Puts them there again, and forgets the rest. Refused, they go back and it's said: the page that asked first is gone. */
 function moveOn() {
   for (const id of Object.keys(moving())) {
     const p = state.projects.find((p) => p.id === id);
     const left = p ? unheard(p) : {};
     keepMoving(id, (all) => Object.fromEntries(Object.entries(all).filter(([key]) => key in left)));
-    if (Object.keys(left).length) void workspace.arrange(id, left).catch(() => {});
+    const n = Object.keys(left).length;
+    if (p && n) void workspace.arrange(id, left).catch((e) => noticeFailed(n > 1 ? `${n} cards in ${p.name} are back where they were` : `A card in ${p.name} is back where it was`, e));
   }
 }
 async function writing<T>(f: () => Promise<T>, ...keys: string[]): Promise<T> {

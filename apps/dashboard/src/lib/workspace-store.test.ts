@@ -223,6 +223,8 @@ describe("moving cards", () => {
 
   it("has a card where it was put from the first moment the page is read again, though the server hasn't heard of it; not a move that was refused, or a card somebody else moved since", async () => {
     const rolld = fakeRolld();
+    const said = vi.fn();
+    vi.doMock("./notice", () => ({ noticeFailed: said }));
     const tab = new Map<string, string>();
     vi.stubGlobal("sessionStorage", { getItem: (k: string) => tab.get(k) ?? null, setItem: (k: string, v: string) => void tab.set(k, v) });
     const card = { kind: "redis", ref: "rdb_1", x: 10, y: 10 };
@@ -259,6 +261,15 @@ describe("moving cards", () => {
     expect((await page()).at()).toEqual([500, 500]);
     await new Promise((go) => setTimeout(go, 5));
     expect(card.x).toBe(500);
+    // Refused only once the page is read again: back it goes, and that's said.
+    void (await page(false)).move(60);
+    await vi.waitFor(() => expect(unheard).toHaveBeenCalledTimes(4));
+    expect(said).not.toHaveBeenCalled();
+    rolld.refuse(true);
+    const back = await page();
+    await vi.waitFor(() => expect(said).toHaveBeenCalledWith("A card in shop is back where it was", expect.any(Error)));
+    expect(back.at()[1]).toBe(500);
+    vi.doUnmock("./notice");
   });
 
   it("sends a move though the page is left right after it, and a picture too large for that as always", async () => {

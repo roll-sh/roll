@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, type RefObject } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { subscribeToken } from "./code-token";
 
 /**
@@ -57,9 +57,9 @@ export function useInPlace<T extends { key: string }>(all: readonly T[]): T[] {
  * Keeps a part of the page in its place while it's read, so nothing under it moves once it's here:
  * it's as high as the last time in this browser, where the page is as wide and the part is `of` as
  * much, and what comes in never makes it lower than what stood there. What had nothing to show the
- * last time gets no place.
+ * last time gets no place. `says`: what's in it, where more of that may come and still fit in its place.
  */
-export function usePlace<E extends HTMLElement = HTMLElement>(part: string, is: Is, of = ""): RefObject<E | null> {
+export function usePlace<E extends HTMLElement = HTMLElement>(part: string, is: Is, of = "", says = ""): RefObject<E | null> {
   const el = useRef<E>(null);
   const stood = useRef<{ part: string; w: number; h: number; /** Without the place kept for it. */ own: number }>(undefined);
   useLayoutEffect(() => {
@@ -86,6 +86,8 @@ export function usePlace<E extends HTMLElement = HTMLElement>(part: string, is: 
         // It came to the same again, so it was as high on the way.
         const top = Math.max(before?.own ?? 0, same && last.h === most.h ? room : 0);
         if (is === "here") keep(part, { of, ...most, ...(top > most.h && { top }) });
+        // How high it was on the way counts once: what goes away after that takes its room with it.
+        if (is === "here" && before) before.own = 0;
         if (before && before.h > h) style.minHeight = `${before.h}px`;
         return;
       }
@@ -96,6 +98,23 @@ export function usePlace<E extends HTMLElement = HTMLElement>(part: string, is: 
     const seen = new ResizeObserver(lay);
     seen.observe(at);
     return () => seen.disconnect();
-  }, [part, is, of]);
+  }, [part, is, of, says]);
   return el;
+}
+
+/**
+ * The place of a part whose lines come one by one (`says`: all of them so far), the last asked for once
+ * `all` is there: those get two seconds. Another part shown instead (its view was switched to) has its own two.
+ */
+export function useLinesPlace<E extends HTMLElement = HTMLElement>(part: string, says: string, all: boolean): RefObject<E | null> {
+  const [had, set] = useState(all ? part : null);
+  const settled = had === part;
+  useEffect(() => {
+    // Left, so coming back starts anew.
+    if (had !== null && had !== part) return set(null);
+    if (!all || had === part) return;
+    const id = setTimeout(() => set(part), 2_000);
+    return () => clearTimeout(id);
+  }, [all, had, part]);
+  return usePlace<E>(part, says ? (settled ? "here" : "partly") : settled ? "none" : "grey", "", says);
 }
