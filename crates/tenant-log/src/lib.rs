@@ -73,9 +73,9 @@
 //! what the clocks of two nodes that collect garbage may differ.
 //!
 //! *A lost answer.* An owner that finds another's mark in the manifest may have written before that one
-//! without hearing of it. So every manifest has the last marks of the owners before: if its own
-//! last write is there, the commit is stored and the next owner has it; if the one before that is
-//! there, it isn't. What went to the log is stored for certain if it was before the fence, and not
+//! without hearing of it. So every manifest has the last mark of each of the eight owners before: if
+//! its own last write is there, the commit is stored and the next owner has it; if not, and there
+//! weren't more owners since, it isn't. What went to the log is stored for certain if it was before the fence, and not
 //! if the fence was met first. In the cases left the answer is [`Error::Unknown`].
 //!
 //! *Every reader sees the same end.* The first fence in a log that names the tenant with a later epoch than

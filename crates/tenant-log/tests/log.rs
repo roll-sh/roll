@@ -327,12 +327,15 @@ async fn of_two_that_opened_it_the_first_to_write_has_it() {
     let b = Bucket::new(10, Faults::default());
     let (one, two) = (node("n1", &b).await, node("n2", &b).await);
     one.create(T, state(0, &[]), HOUR).await.unwrap();
-    let (mine, theirs) = (one.open(T).await.unwrap().tenant, two.open(T).await.unwrap().tenant);
-    assert_eq!(say(&theirs, "a").await, 1);
+    let theirs = two.open(T).await.unwrap().tenant;
+    assert_eq!(say(&theirs, "0").await, 1);
+    // Also if they had it before, and only go on.
+    let mine = one.open(T).await.unwrap().tenant;
+    assert_eq!(say(&theirs, "a").await, 2);
     let lsn = mine.append(&[b"never"]).unwrap();
     assert!(matches!(mine.durable(lsn).await, Err(Error::Fenced(_))));
     theirs.close().await.unwrap();
-    assert_eq!(texts(&mut one.open(T).await.unwrap()).await, ["a"]);
+    assert_eq!(texts(&mut one.open(T).await.unwrap()).await, ["0", "a"]);
 }
 
 #[tokio::test]

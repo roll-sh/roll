@@ -190,11 +190,13 @@ impl Shared {
         }
     }
 
-    /// Someone else has the tenant, and wrote `now`. Of the commits that got no answer it may tell
-    /// which ones they have.
+    /// Someone else has the tenant, and wrote `now`. Every owner leaves the last mark of the one before
+    /// it: if one of this open's is there, that write is stored; and if none is, and there haven't been
+    /// more owners since than are remembered, none is.
     fn lost(&self, held: &Held, now: Option<&Manifest>) -> Error {
         let had = now.and_then(|m| held.tried.iter().filter(|t| m.past.contains(&t.0)).map(|t| t.1).max());
-        if had.is_some() || now.is_some_and(|m| m.past.contains(&held.m.wrote)) {
+        let mine = held.m.epoch + !held.claimed as u64;
+        if had.is_some() || now.is_some_and(|m| m.epoch <= mine + manifest::PAST as u64) {
             self.log.known(&self.id, self.handle, had);
         }
         self.fenced()
