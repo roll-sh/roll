@@ -798,7 +798,9 @@ impl Session {
             Some(t) => {
                 let t = t.borrow();
                 let xmin = if t.isolation.txn_snapshot() { t.snapshot_xmin() } else { None };
-                (t.xid_if_assigned(), xmin)
+                // (AbortTransaction ended it: ProcArrayEndTransaction.)
+                let ended = self.status == TxnStatus::Failed && self.top_aborted;
+                (t.xid_if_assigned().filter(|_| !ended), xmin.filter(|_| !ended))
             }
             None => (None, None),
         }

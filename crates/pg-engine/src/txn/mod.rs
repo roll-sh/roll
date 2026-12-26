@@ -5951,8 +5951,19 @@ impl TxnState {
     }
 
     /// An error aborted the running (sub)transaction (AbortTransaction /
-    /// AbortSubTransaction): its locks go now, not when the block is rolled back.
+    /// AbortSubTransaction): it has aborted for everyone, and its locks go, now, not when the block is
+    /// rolled back. (The ids first, as ProcArrayEndTransaction comes before the locks' release: whoever
+    /// gets a row's lock next must not take what this one wrote for the row's newest version.)
     pub fn release_aborted_locks(&mut self) {
+        let xids = self.db.xids();
+        let ids = match self.savepoints.last() {
+            Some(sp) => (&sp.committed, sp.xid),
+            None => (&self.sub_committed, self.xid),
+        };
+        // (They stay here for the rollback, which ends them again: no difference.)
+        for &x in ids.0.iter().chain([&ids.1]).filter(|&&x| x != 0) {
+            xids.finish(x, false);
+        }
         self.rollback_rewrites(self.savepoints.len(), self.savepoints.last().map_or(0, |sp| sp.est_undo_len));
         match self.savepoints.len().checked_sub(1) {
             Some(i) => {

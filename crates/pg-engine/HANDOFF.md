@@ -49784,3 +49784,12 @@ chains of two to four): 251 wrong answers in 6,926 queries on d1c80f04e3's code,
 out-of-line values that holds the transaction's own writes of that part. A batch of rows can reach over the end of a part (or of a range), and its rows of the part before then looked for
 their values in the next one's: "an out-of-line value is missing", from 65 rows of its own on, in any statement that read such a column by a table scan. Nothing stored was wrong.
 `txn::toast::Reader::after` keeps the sources before and asks them when a value is missing. Who makes a new `Reader` in the middle of a scan has to use it (`scan::values_from`).
+
+## A failed transaction has aborted at its error (agent 371, cand/a371-12, 2026-12-26; found by rv-a371-5)
+
+An error released the transaction's locks at once, but its xids stayed in progress until the ROLLBACK (`pg_xact_status` said so too). Whoever then got the row locks and updated the same rows took what the failed
+transaction had written for the rows' newest version (`heapsim::locate_row`), and hung the new version onto that: a scan of a GiST index then lost rows or gave rows its condition doesn't hold for, where sessions change
+the same rows and errors come between. `TxnState::release_aborted_locks` ends the ids first now (ProcArrayEndTransaction comes before the locks' release), for a subtransaction its own and its released children's; the
+rollback ends them again, which changes nothing. pg_stat_activity shows no `backend_xid` for it. Isolation spec roll-aborted-at-error.
+This cures the lasting wrong answers. A passing one stays (2 of 6 runs of rv-a371-5's hunt.py: right when asked again): the model of a GiST index a reader makes places a row by its newest version, not by the one its
+snapshot sees. cand/a371-5b has that (8 runs without one).
