@@ -140,9 +140,10 @@ is 503 `busy` with `Retry-After`, before anything runs; roll mysql's budgets and
   those who wait have at most half, so that small answers don't wait for large ones (`Room::waiting`).
 - **Large answers have to be read at a megabyte a second**, after the 30 seconds that any client may pause. So the
   largest is over after 62 s, and its place somebody else's.
-- **One way in.** `sqlite_server::Intake::enter` gives a request its place, reads its body counted and in time
-  (what is longer than its route keeps is counted as it passes), and keeps the place until the answer is read. The server's routes do the same by themselves; whatever reads a
-  request before them, or serves these databases beside them, goes through it.
+- **One way in.** `sqlite_server::Intake::enter` gives a request its place, reads its body counted and in time, and keeps the
+  place until the answer is read. A route `Takes` the whole body, up to a size (a longer one is refused, at once if it says
+  so), or, for an import, a stream that is counted as it passes. The server's routes do the same by themselves; whatever reads
+  a request before them, or serves these databases beside them, goes through it.
 
 **A client may do again what it's told wasn't done**, and some do by themselves. So "try again" (`busy`, `unavailable`) is
 only said of what didn't run:
@@ -155,6 +156,7 @@ only said of what didn't run:
 - A stream asks `sqlite_server::Database::lease` just before each answer, or piece of a cursor's, goes out: if this node didn't
   have the same lease since the stream's first connection, it says `uncertain`, and a WebSocket is closed (1012).
 - A WebSocket that roll ends, for whatever reason, answers first what was asked for on it (`hrana/ws.rs`, `End`).
+  So do all of them when rolld stops: `Server::close_sockets` goes before anything that ends the program.
 - An answer that breaks off looks broken: its last piece is never sent as the last one.
 
 **The owner is who pays**: the account (a person or an org) whose project is the database's home, asked when the
