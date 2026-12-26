@@ -49715,3 +49715,15 @@ A unique check in an INVALID index looks at the row it finds (`index_prefix_conf
 Isolation specs roll-cic-phases and roll-reindex-cc-phases: four permutations more in each (rows changed before the index is maintained; by a transaction that ends after; while the validation has read them;
 by an UPDATE waiting for a row of one that maintains it). Without 1's second half, or without 3, a permutation of each fails.
 `random-sessions/run.py <port> rebuilds <seed> <secs> <out>` (work-a371, for the farm): plain, unique, partial, expression and INCLUDE indexes built beside 2 to 8 writers, each compared with its table.
+
+## Concurrent builds and drops, what was left (agent 371, cand/a371-9, 2026-12-26)
+
+- **DROP INDEX CONCURRENTLY dropped in one transaction**: it waited for the table's users once, then the index was gone. A query planned just before read it empty (10 of 239,000 SELECTs beside such drops counted 0 for
+  100 rows; 18.6 none), and a writer of an ivfflat index got XX000. `Ddl::drop_index_phases` has index_drop's transactions now: INVALID, committed; the table's users waited for; no longer maintained, committed;
+  waited for again; dropped. What can't be dropped is refused before anything waits. Isolation spec roll-drop-index-cc.
+- **A unique index could end valid over two rows with one value**: the validation added an entry without the key's lock, so a writer adding the same key at that moment neither saw it nor was seen. It takes the lock now
+  (`validate_entry`), and never waits while it holds one: a key somebody holds is left for a next round, which begins with it (no writer ends as a deadlock's victim for it).
+- **hnsw and ivfflat lacked the rows written during the build**: validation skipped native access methods. Each changed row is marked updated and its value inserted (`Validate::Native`): a scan checks such a row
+  against its value and returns it once, so an entry more does no harm.
+- CREATE INDEX CONCURRENTLY builds at a snapshot from after its first wait: two rows with one value that a writer it waits for removes don't fail it.
+- OPEN: `pg_index.indislive` isn't stored, so an index a canceled drop left unmaintained shows as live (18.6: not).

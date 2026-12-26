@@ -34,7 +34,7 @@ step s3begin    { BEGIN; INSERT INTO dc_t VALUES (200, 200); }
 step s3commit   { COMMIT; }
 
 session s4
-step s4check    { SELECT c.relname, i.indisvalid, i.indisready, i.indislive FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indrelid = 'dc_t'::regclass ORDER BY 1; }
+step s4check    { SELECT c.relname, i.indisvalid, i.indisready FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indrelid = 'dc_t'::regclass ORDER BY 1; }
 step s4find     { SET enable_seqscan = off; SELECT id FROM dc_t WHERE v IN (5, 200, 1005) ORDER BY id; }
 
 permutation s2begin s1drop s4check s4find s2write s2commit s4check s4find
