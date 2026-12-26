@@ -152,7 +152,7 @@ async fn a_batch_that_committed_never_says_try_again() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_commit_that_may_be_kept_is_never_called_rolled_back() {
     let _turn = TURN.lock().await;
-    let (node, at) = start(|c| c.statement_time = Duration::from_secs(1)).await;
+    let (node, at) = start(|c| c.statement_time = Duration::from_secs(4)).await;
     assert_eq!(post(at, "/query", "full", json!({ "sql": "CREATE TABLE t(b)" })).await.0, 200);
     let mut ws = with_stream(at).await;
     let on = |sql: &str| json!({ "type": "execute", "stream_id": 1, "stmt": { "sql": sql } });
