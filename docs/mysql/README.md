@@ -52,8 +52,11 @@ What `mysql-control` decides:
     (and the transaction), so that it doesn't hold up the others longer (`mysql_server::Config`, `idle_grace`).
   - A command goes to one node or none: the old one lets go of it only once the new one has said it takes it,
     and the new one begins only when told so. If that breaks off in between, the client's connection ends.
+  - A node that stops lets connections that only pass through it end like its own: a statement has the same
+    10 seconds.
   - When a node dies, its clients' connections end, and the database is served elsewhere once the lease has
-    run out. A commit nobody answered may be stored or not, as with any lost connection.
+    run out. If it only stands still, or its network is cut, those who wait for its answer hear of it about then
+    (a `LOOK` every 2 seconds at the list of members, only while an answer is awaited). A commit nobody answered may be stored or not, as with any lost connection.
   - Storage decides which commits count; the lease decides who may answer. A node whose lease has run out
     says nothing more, not even what it has just read.
 - Behind the edge MySQL's port is 3306 (`ROLL_EDGE_MYSQL`), and only TLS is let in. rolld's own port

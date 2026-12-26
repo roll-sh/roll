@@ -6197,6 +6197,7 @@ dependencies = [
  "tenant-log",
  "tokio",
  "tokio-rustls 0.26.6",
+ "tokio-util",
  "tower",
  "tracing",
  "tracing-subscriber",
