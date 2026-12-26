@@ -1,17 +1,20 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { confirmAction } from "@/components/confirm-dialog";
-import { useLeaveGuard } from "@/lib/drafts";
 import { formatJson, idProblem, parseDocument } from "@/lib/search-docs";
 import { Beside } from "../beside";
 import { Button } from "../states";
 import { Changed, changesOf, merged } from "./conflict";
 import { why } from "./data";
 import { read as readable } from "./documents";
+import type { Keep, Typed } from "./unsaved";
 
 type Props = {
   title: string;
   /** What it is now. A new one is given an id. */
   text?: string;
+  /** What was typed in it before. */
+  typed?: Typed;
+  keep: Keep;
   /** Throws why it wasn't taken, and `Changed` when somebody else was first. */
   save: (id: string, text: string) => Promise<void>;
   /** Of one that's changed: how it is now, which the next save is then of. Null when it's deleted. */
@@ -31,17 +34,21 @@ const valid = (text: string) => {
 const shown = (v: string | undefined) => (v === undefined ? <i>no such field</i> : v === "" ? <i>empty</i> : readable(v));
 
 /** One document as JSON, sent exactly as it's typed. */
-export function DocumentEditor({ title, text, save, newest, close }: Props) {
+export function DocumentEditor({ title, text, typed: kept, keep, save, newest, close }: Props) {
   const first = text ?? "{\n  \n}";
-  const [typed, type] = useState(first);
-  const [id, name] = useState("");
+  const [typed, set] = useState(kept?.text ?? first);
+  const [id, name] = useState(kept?.id ?? "");
   const [busy, work] = useState(false);
   const [wrong, say] = useState("");
   const [clash, meet] = useState<Clash>();
   const area = useRef<HTMLTextAreaElement>(null);
   const said = useId();
   const changed = typed !== first || !!id;
-  useLeaveGuard(changed);
+  const put = (text: string, as = id) => {
+    set(text);
+    name(as);
+    keep(text !== first || as ? { id: as, text } : undefined);
+  };
   // Only when it opens: the list it stands beside may be read again meanwhile.
   const new_ = !text;
   useEffect(() => {
@@ -49,7 +56,7 @@ export function DocumentEditor({ title, text, save, newest, close }: Props) {
     if (new_) area.current?.setSelectionRange(4, 4);
   }, [new_]);
   const leave = async () => {
-    if (!busy && (!changed || (await confirmAction("Leave it as it was? What you typed here isn't saved.", { action: "Leave", keep: "Keep typing", danger: false })))) close();
+    if (!busy && (!changed || (await confirmAction("Leave it as it was? What you typed here isn't saved.", { action: "Leave", keep: "Keep typing", danger: false })))) (keep(), close());
   };
   const theirs = clash?.theirs;
   const right = useMemo(() => valid(typed), [typed]);
@@ -71,6 +78,7 @@ export function DocumentEditor({ title, text, save, newest, close }: Props) {
       const not = idProblem(id.trim());
       if (not) throw new Error("An id can't be only dots.");
       await save(id.trim(), doc);
+      keep(undefined, typed);
     } catch (e) {
       if (e instanceof Changed && newest) await look(theirs ?? clash?.base ?? first);
       else say(why(e));
@@ -83,7 +91,7 @@ export function DocumentEditor({ title, text, save, newest, close }: Props) {
         {!text && (
           <label>
             Id
-            <input className="ls-text" placeholder="Made for you when empty" spellCheck={false} autoComplete="off" value={id} onChange={(e) => name(e.target.value)} />
+            <input className="ls-text" placeholder="Made for you when empty" spellCheck={false} autoComplete="off" readOnly={busy} value={id} onChange={(e) => put(typed, e.target.value)} />
           </label>
         )}
         {clash && (
@@ -118,7 +126,7 @@ export function DocumentEditor({ title, text, save, newest, close }: Props) {
                   ))}
                 </ul>
                 {differs.some((d) => !d.both) && (
-                  <Button type="button" onClick={() => type(merged(clash.base, typed, theirs!))}>
+                  <Button type="button" onClick={() => put(merged(clash.base, typed, theirs!))}>
                     Add {differs.filter((d) => !d.both).length === 1 ? "it" : "them"} to yours
                   </Button>
                 )}
@@ -132,8 +140,9 @@ export function DocumentEditor({ title, text, save, newest, close }: Props) {
           aria-invalid={!!wrong}
           aria-describedby={wrong ? said : undefined}
           spellCheck={false}
+          readOnly={busy}
           value={typed}
-          onChange={(e) => (type(e.target.value), say(""))}
+          onChange={(e) => (put(e.target.value), say(""))}
           onKeyDown={(e) => {
             if (e.key !== "Enter" || !(e.metaKey || e.ctrlKey)) return;
             e.preventDefault();

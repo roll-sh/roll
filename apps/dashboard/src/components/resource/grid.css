@@ -132,9 +132,13 @@
 .gr tbody tr[data-here] td {
   background: color-mix(in srgb, var(--accent) 10%, var(--canvas));
 }
-.gr td:focus {
+/* Closing a row brings the keyboard back to its button: the cell shows that, as any other. */
+.gr td:is(:focus, :has(> .gr-open:focus-visible)) {
   outline: 1.5px solid var(--accent);
   outline-offset: -1.5px;
+}
+.gr-open:focus-visible {
+  outline: none;
 }
 
 .gr td:is([data-look="id"], [data-look="data"]) {
@@ -209,6 +213,19 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
+/* Before its first value, where nothing else is: beside it, the words took half of an id. */
+.gr-open > small {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: calc(var(--edge) - 14px);
+  width: 6px;
+  height: 6px;
+  margin: auto 0;
+  border-radius: 50%;
+  background: var(--accent);
+  font-size: 0;
+}
 .gr-open > svg {
   margin-right: -18px;
   opacity: 0;
@@ -219,7 +236,8 @@
   margin: 0 0 0 -18px;
 }
 .gr tr:hover .gr-open > svg,
-.gr td:focus .gr-open > svg {
+.gr td:focus .gr-open > svg,
+.gr-open:focus-visible > svg {
   opacity: 0.75;
 }
 .gr-open:hover {

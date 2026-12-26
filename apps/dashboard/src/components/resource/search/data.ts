@@ -22,6 +22,7 @@ import { useOpenCard } from "../open";
 import { numbersAhead, SPAN, spendAhead, type Series } from "../numbers";
 import { clockAt, dateAt, momentAt } from "../trace";
 import { typedUnsaid } from "./unsaid";
+import { forgetDocuments } from "./unsaved";
 
 export { pathOf };
 export const LIST = "/v1/search/clusters";
@@ -440,6 +441,7 @@ export function useBranches(root: SearchCluster | undefined, heard: () => Promis
         if (!(await confirmAction(`Delete ${what}? ${until}${stay}`, { action: "Delete", danger: true }))) return;
         await act(c, "Deleting", async () => {
           await searchApi.remove(c.id);
+          forgetDocuments(c.id);
           // The server gives a branch a card of its own, which would say "Missing" from now on.
           if (project.resources.some((r) => r.kind === "search" && r.ref === c.id)) await workspace.unplace(project.id, "search", c.id).catch(() => {});
           await goneAgain();

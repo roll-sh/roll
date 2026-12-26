@@ -20,10 +20,10 @@ import { fixPills, useFindings, useToFix } from "./to-fix";
 import { LoadFailed } from "../loading";
 import { threadsOf, useAgents } from "./agents";
 import { HomeActions, HomeCrumb } from "./home-bar";
-import { NextSteps, NumbersComing } from "./home-parts";
+import { Later, NextSteps, NumbersComing } from "./home-parts";
 import { openNewProject } from "./new-project-open";
 import { ISSUE_TITLE, resetAt } from "@/lib/secrets-issues";
-import { useBotDays, useNumbers } from "@/lib/home-numbers";
+import { MODELS, useBotDays, useNumbers } from "@/lib/home-numbers";
 import { billable, mayHaveCost, useMoney } from "@/lib/home-money";
 import { useRoster } from "@/lib/bots-roster";
 import { useProjectList } from "@/lib/project-list";
@@ -81,9 +81,10 @@ export function Home() {
   // Everyone whose agents and spend count here: the org, or the viewer and every org they're in.
   const owners = personal ? (orgs.status === "loading" ? [] : [...(me ? [me] : []), ...orgs.orgs.map((o) => o.name)]) : org ? [org] : [];
   const numbers = useNumbers(owners, me);
+  const models = numbers.value ? numbers.value.models : numbers.error ? null : numbers.value === null || (!owners.length && orgs.status !== "loading" && viewer.status !== "checking") ? [] : undefined;
   const money = useMoney({ ws, projects, scope: orgs.scope, account: viewer.status === "signed_in" ? (viewer.user?.id ?? null) : null, orgs: orgs.orgs, owners, me, billing });
-  const roster = useRoster().bots;
-  const bots = useBotDays(personal ? roster : roster.filter((r) => r.bot.owner === org));
+  const roster = useRoster();
+  const bots = useBotDays(personal ? roster.bots : roster.bots.filter((r) => r.bot.owner === org), roster.read, orgs.scope);
   const known = ws.status === "ready";
   /** The products in these projects that haven't answered yet, and those that couldn't be read: nothing here speaks for them. */
   const silent = (late: boolean) => (known ? [...new Set(KIND_ORDER.flatMap((k) => (ws.unread?.has(k) && !!ws.coming?.has(k) === late && projects.some((p) => p.resources.some((r) => r.kind === k)) ? [productName(KIND_PRODUCT[k])] : [])))] : []);
@@ -124,7 +125,7 @@ export function Home() {
   const settled = useSettled(known && !ws.coming);
   const lines = usePlace<HTMLUListElement>(`${orgs.scope}/wants`, wants.length || waiting ? (settled ? "here" : "partly") : settled ? "none" : "grey");
   const counted = needed ? theirWants : wants;
-  const steps = nextSteps(projects, inventory, worked || bots.length > 0 || !!numbers.value?.days.some((d) => d.runs > 0), ws.kinds.has("service"));
+  const steps = nextSteps(projects, inventory, worked || !!bots?.length || !!numbers.value?.days.some((d) => d.runs > 0), ws.kinds.has("service"));
   // Only once it's known what's there, so no step that's done stands there open for a moment.
   const code = steps.some((s) => s.key === "repo" && s.done) || !(ws.coming?.has("repo") || ws.coming?.has("service"));
   const setUp = useSetUp(orgs.scope, known && code && (numbers.value !== undefined || fresh || worked || !owners.length) ? steps.every((s) => s.done) : undefined);
@@ -182,7 +183,7 @@ export function Home() {
         {/* An open daemon has nobody whose numbers these would be. */}
         {(me || org || viewer.status === "checking") && (
           <Suspense fallback={!fresh && <NumbersComing scope={orgs.scope} />}>
-            <NumbersPanel numbers={numbers} money={money} fresh={fresh} used={mayHaveCost(ws.days, projects, billing)} scope={orgs.scope} />
+            <NumbersPanel numbers={numbers} money={money} fresh={fresh} used={ws.status === "loading" || mayHaveCost(ws.days, projects, billing)} scope={orgs.scope} />
           </Suspense>
         )}
 
@@ -195,15 +196,22 @@ export function Home() {
             <div className="contents min-w-0 flex-col gap-10 empty:hidden @4xl:@container @4xl:flex">
               {whole && first}
               {known && <ProjectsPanel key={orgs.scope} listed={listed} needs={needs} ws={ws} spent={money.lost ? (money.value ?? null) : money.value} lost={money.lost} expects={money.expects} scope={orgs.scope} />}
-              {/* These two come later than the rest, which stays while their code is on its way. */}
-              <Suspense>{bots.length > 0 && <BotsPanel bots={bots} />}</Suspense>
+              {ws.status !== "loading" && (
+                <Later key={`bots ${orgs.scope}`} part={`${orgs.scope}/bots`} title="Your bots" n={bots && bots.length} row="h-13 border-t border-line">
+                  <BotsPanel bots={bots ?? []} />
+                </Later>
+              )}
               {known && <FleetPanel key={`all ${orgs.scope}`} ws={ws} projects={projects} inventory={inventory} branches={ws.coming ? 0 : context.branches} scope={orgs.scope} />}
               {known && <LoosePanel key={`loose ${orgs.scope}`} loose={context.loose} coming={!!ws.coming} scope={orgs.scope} />}
             </div>
             <div className="contents min-w-0 flex-col gap-10 empty:hidden @4xl:flex">
               {/* With the projects, which stand above it where there's one column. */}
               {known && <MonthPanel key={orgs.scope} spent={money.lost ? (money.value ?? null) : money.value} lost={money.lost} again={money.again} expects={money.expects} asked={ws.days !== undefined} billing={billing} scope={orgs.scope} bills={billable(projects)} closed={ws.refused} />}
-              <Suspense>{numbers.value && <ModelsPanel models={numbers.value.models} />}</Suspense>
+              {ws.status !== "loading" && (
+                <Later key={`models ${orgs.scope}`} part={`${orgs.scope}/models`} title="Models" n={models && Math.min(models.length, MODELS)} row="h-[31px] pb-3">
+                  <ModelsPanel models={models ?? []} />
+                </Later>
+              )}
             </div>
           </div>
         </Suspense>

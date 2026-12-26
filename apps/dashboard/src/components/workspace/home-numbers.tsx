@@ -4,7 +4,7 @@ import { duration, modelName } from "@/lib/bot-state";
 import { colorVars, useBotColor } from "@/lib/bot-color";
 import { botAppHref } from "@/lib/bots-panel";
 import { productSaid, type ByDay, type useMoney } from "@/lib/home-money";
-import { METRICS, SPAN, sum, valueOf, weekChange, type BotDays, type Metric, type Numbers } from "@/lib/home-numbers";
+import { METRICS, MODELS, SPAN, sum, valueOf, weekChange, type BotDays, type Metric, type Numbers } from "@/lib/home-numbers";
 import { usePlace } from "@/lib/kept-place";
 import type { Heard } from "@/lib/known";
 import { dayLabel, percent, plural, tokens } from "@/lib/profile";
@@ -74,7 +74,8 @@ export function NumbersPanel({ numbers: n, money: spend, fresh, used, scope }: {
   const lost = [...(n.error && !n.value ? [n] : []), ...(noMoney ? [spend] : [])];
   // Nobody did anything, so there's most likely nothing to wait for.
   const none = fresh || (!used && !!n.value && !readings.length);
-  const place = usePlace(daysOf(scope), waits ? (none ? "none" : "grey") : lost.length ? "lost" : readings.length ? "here" : "none");
+  // Whoever leaves before it's known finds the place the last visit kept.
+  const place = usePlace(daysOf(scope), waits ? (none ? "lost" : "grey") : lost.length ? "lost" : readings.length ? "here" : "none");
   if (waits) return none ? null : <NumbersSkeleton ref={place} readings={1 + (n.value ? readings.filter((r) => r.key !== "spend").length : 0)} payers={spend.expects.whose ? spend.expects.split : []} />;
   const again = () => Promise.all(lost.map((h) => h.again())).then(() => {});
   if (!readings.length)
@@ -186,7 +187,7 @@ export function ModelsPanel({ models }: { models: Numbers["models"] }) {
   if (!models.length) return null;
   const all = sum(models.map((m) => m.tokens));
   // One left over keeps its name.
-  const named = models.length > 5 ? models.slice(0, 4) : models;
+  const named = models.length > MODELS ? models.slice(0, MODELS - 1) : models;
   const rest = models.slice(named.length);
   const rows = [...named, ...(rest.length ? [{ model: `${rest.length} others`, tokens: sum(rest.map((m) => m.tokens)) }] : [])];
   return (

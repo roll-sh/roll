@@ -1,8 +1,8 @@
 import { ArrowRight, Check } from "lucide-react";
-import type { ReactNode, Ref } from "react";
+import { Suspense, useState, type ReactNode, type Ref } from "react";
 import { Link } from "@/components/link";
 import type { Step } from "@/lib/home-overview";
-import { usePlace } from "@/lib/kept-place";
+import { lastOf, usePlace } from "@/lib/kept-place";
 import { Skeleton } from "../loading";
 
 /** A part of Home: its name, something beside it, and its rows straight on the page. */
@@ -15,6 +15,35 @@ export function Section({ title, aside, order = "", ref, children }: { title: st
       </div>
       {children}
     </section>
+  );
+}
+
+/**
+ * A part whose rows, and the code that draws them (`children`), come after the rest of the page: `n` of them, undefined
+ * while they're read and null when they couldn't be. Until they're here it's its name and as many grey rows as the last
+ * time in this browser.
+ */
+export function Later({ part, title, n, row, children }: { part: string; title: string; n: number | null | undefined; /** How high a row is. */ row: string; children: ReactNode }) {
+  const [before] = useState(() => lastOf(part) ?? "");
+  const place = usePlace<HTMLDivElement>(part, n === undefined ? "grey" : n === null ? "lost" : n ? "here" : "none", String(n ?? before));
+  const rows = n === undefined ? Number(before) : n;
+  if (!rows) return null;
+  const grey = (
+    <Section title={title}>
+      <ul aria-busy>
+        {Array.from({ length: rows }, (_, i) => (
+          <li key={i} className={`flex items-center gap-3 ${row}`}>
+            <Skeleton className="h-3 w-28" />
+            <Skeleton className="ml-auto h-3 w-9" />
+          </li>
+        ))}
+      </ul>
+    </Section>
+  );
+  return (
+    <div ref={place} className="min-w-0">
+      {n === undefined ? grey : <Suspense fallback={grey}>{children}</Suspense>}
+    </div>
   );
 }
 

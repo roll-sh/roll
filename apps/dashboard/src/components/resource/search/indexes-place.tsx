@@ -24,6 +24,7 @@ import { madeOf } from "./made";
 import { NewIndex } from "./new-index";
 import { Templates } from "./templates";
 import { TryText } from "./try-text";
+import { forgetDocuments } from "./unsaved";
 import { cutsOf } from "./cut";
 import "../nosql/tables.css";
 import "./indexes.css";
@@ -281,7 +282,7 @@ function One({ of: h, among, again }: { of: Held; among: readonly Held[]; again:
   const remove = async () => {
     const back = c.history_window_s ? ` For ${inWords(c.history_window_s)}, ${calledIn(all, c)} can still go back to before it.` : "";
     if (!(await confirmAction(`Delete ${h.name}? ${h.docs ? `Its ${documents(h.docs)} ${h.docs === 1 ? "goes" : "go"} with it.` : "It's empty."} Branches made before now keep theirs.${back}`, { action: "Delete", danger: true, word: h.name }))) return;
-    if (await act(() => esJson(c.id, "DELETE", h.stream ? `/_data_stream/${encodeURIComponent(h.name)}` : indexPath(h.name)))) go({ index: null }, true);
+    if (await act(() => esJson(c.id, "DELETE", h.stream ? `/_data_stream/${encodeURIComponent(h.name)}` : indexPath(h.name)))) (forgetDocuments(c.id, h.name), go({ index: null }, true));
   };
   // A data stream is taken away through what's an admin's.
   const removes = can.manage && !h.system && (!h.stream || can.contents);

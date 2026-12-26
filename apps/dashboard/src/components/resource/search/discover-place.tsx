@@ -35,6 +35,8 @@ import { gathered, inOrder } from "./indexes";
 import { Saved } from "./saved";
 import { Several, Which } from "./which";
 import { Times } from "./times";
+import { NotSaved, useUnsavedDocuments } from "./unsaved";
+import type { Hit } from "./documents-view";
 import "../service/service.css";
 import "../nosql/tables.css";
 import "./indexes.css";
@@ -78,7 +80,8 @@ function Here() {
   const [typed, type] = useState(state.query);
   const [live, follow] = useDraft("discover-live:" + c.id, () => false);
   const [zone, setZone] = useState(shownZone);
-  const [one, open] = useState<{ hit: string } | { field: string } | { row: number }>();
+  const [one, open] = useState<{ hit: string; /** As it was read, for when no search finds it any more. Not once it's saved. */ was?: Hit } | { field: string } | { row: number }>();
+  const { all: typing, keep: keepTyped, here } = useUnsavedDocuments(c.id, state.view);
   const [listed, list] = useState(false);
   const change = useCallback((to: Partial<DiscoverState>) => (open(undefined), begin(true), setState((s) => ({ ...s, ...to }))), [setState]);
   const table = piped(state.mode);
@@ -202,7 +205,8 @@ function Here() {
     [answered, hits, cells, columns, time, zone],
   );
   const at = !one || "field" in one ? undefined : "row" in one ? one.row : hits.findIndex((h) => hitKey(h) === one.hit);
-  const hit = at !== undefined && at >= 0 && !answered ? hits[at] : undefined;
+  const found = at !== undefined && at >= 0 && !answered ? hits[at] : undefined;
+  const hit = found ?? (one && "hit" in one ? one.was : undefined);
 
   const narrow: Narrow = (field, value, not) => {
     if (!table) return change({ filters: addFilter(state.filters, { field, value, negate: not }) });
@@ -442,7 +446,8 @@ function Here() {
                             }
                       }
                       current={at !== undefined && at >= 0 ? at : around && !one ? around.newer.length : undefined}
-                      open={(y) => open(answered ? { row: y } : { hit: hitKey(hits[y]) })}
+                      open={(y) => open(answered ? { row: y } : { hit: hitKey(hits[y]), was: hits[y] })}
+                      unsaved={answered ? undefined : (y) => hitKey(hits[y]) in typing}
                       items={(y, x): GridItem[] => (answered ? [] : itemsOf(y, x))}
                       end={!following && !around && !answered && now && !now.table && now.more && !asking && !wrong && awake && count_ < MOST ? () => void get(now) : undefined}
                     >
@@ -470,22 +475,28 @@ function Here() {
                 )}
                 {one && "field" in one && all.length > 0 ? (
                   <OneField cluster={c.id} state={state} fields={all} name={one.field} zone={zone} narrow={narrow} within={within} shown={names.includes(one.field)} toggle={() => choose(toggleColumn(names, one.field))} close={() => open(undefined)} />
-                ) : hit ? (
-                  <One
-                    key={hitKey(hit)}
-                    hit={hit}
-                    saved={() => void (following ? undefined : get())}
-                    close={() => open(undefined)}
-                    around={time && !around ? () => (open(undefined), void look(hit)) : undefined}
-                    narrow={(name, value) => {
-                      const field = findable(all, name, value);
-                      return field ? (not) => (leave(), narrow(field, value, not)) : undefined;
-                    }}
-                  />
                 ) : (
                   answered && at !== undefined && rows[at] && <WholeRow title={`Row ${at + 1}`} columns={columns.map((col) => ({ name: col.name, type: "" }))} row={rows[at]} close={() => open(undefined)} />
                 )}
               </>
+            )}
+            {hit && (
+              <One
+                key={hitKey(hit)}
+                hit={hit}
+                typed={typing[hitKey(hit)]}
+                keep={(...to) => keepTyped(hitKey(hit), ...to)}
+                saved={() => {
+                  open((was) => (was && "hit" in was && was.hit === hitKey(hit) ? { hit: was.hit } : was));
+                  if (ready && !following) void get();
+                }}
+                close={() => open(undefined)}
+                around={time && !around && found ? () => (open(undefined), void look(found)) : undefined}
+                narrow={(name, value) => {
+                  const field = findable(all, name, value);
+                  return field ? (not) => (leave(), narrow(field, value, not)) : undefined;
+                }}
+              />
             )}
           </div>
           <footer className="ns-foot">
@@ -496,6 +507,7 @@ function Here() {
               </button>
             )}
             <span role="status">{around ? "" : following ? (rows.length ? `The newest ${formatCount(rows.length)}` : "") : asking && !now ? "Reading" : answered ? `${formatCount(answered.rows.length)} ${answered.rows.length === 1 ? "row" : "rows"}` : now && !now.table ? (now.more ? `${formatCount(count_)} of ${formatCount(now.total)}` : `${formatCount(count_)} ${count_ === 1 ? "document" : "documents"}`) : ""}</span>
+            <NotSaved here={here.filter((k) => typing[k].hit)} current={hit && hitKey(hit)} open={(hit) => open({ hit, was: typing[hit].hit })} />
             {!following && !around && !answered && count_ >= MOST && now && !now.table && now.more && <span>Search to find the others</span>}
             {wrong && now && (
               <span data-bad="" title={wrong}>

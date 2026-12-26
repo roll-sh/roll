@@ -80,3 +80,21 @@ it("opens the document that was clicked and shows what came around it, also when
   await waitFor(() => expect(screen.queryByText("Order 4711 was paid")).toBe(null));
   expect(screen.getAllByText("Order 4711 was sent")[0]).toBeInTheDocument();
 });
+
+it("leads back to what isn't saved before anything is read again", async () => {
+  window.history.replaceState(null, "", appLogsHref({ cluster: "sc_typed", stream: "logs-roll.apps-d1", service: "svc_a", environment: "production" }).replace("&live=1", ""));
+  const page = <Page can={may(true, false)} id="sc_typed" />;
+  const drawn = render(page);
+  fireEvent.click(await screen.findByText("Show the documents"));
+  fireEvent.click((await screen.findAllByTitle("Open row (Enter)"))[0]);
+  fireEvent.click(await screen.findByRole("button", { name: "Change it" }));
+  const field = () => screen.getByRole("textbox", { name: "The document as JSON" });
+  fireEvent.change(field(), { target: { value: '{"message":"Order 4712"}' } });
+  drawn.rerender(<p />);
+  reads = [];
+  drawn.rerender(page);
+  expect(await screen.findByText("Show the documents")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "1 not saved" }));
+  expect(field()).toHaveValue('{"message":"Order 4712"}');
+  expect(reads).toEqual([]);
+});

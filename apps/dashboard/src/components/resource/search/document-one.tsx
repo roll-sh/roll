@@ -12,12 +12,13 @@ import { read as readable } from "./documents";
 import type { Hit } from "./documents-view";
 import { Json } from "./index-made";
 import { Long } from "./long";
+import type { Keep, Typed } from "./unsaved";
 
 /** One document with every value whole, and what can be done with it. */
-export function One({ hit: listed, saved, close, around, narrow }: { hit: Hit; saved: () => void; close: () => void; /** Shows what came just before and after it. */ around?: () => void; /** How to look for a value, or for everything but it, where that can be done. */ narrow?: (name: string, value: string) => ((not: boolean) => void) | undefined }) {
+export function One({ hit: listed, typed, keep, saved, close, around, narrow }: { hit: Hit; /** What somebody typed in it and hasn't saved. */ typed?: Typed; keep: Keep; saved: () => void; close: () => void; /** Shows what came just before and after it. */ around?: () => void; /** How to look for a value, or for everything but it, where that can be done. */ narrow?: (name: string, value: string) => ((not: boolean) => void) | undefined }) {
   const { cluster: c, can } = useSearch();
   /** What somebody is changing, as it was when they began: the list may be read again meanwhile, and what others changed since isn't written over. */
-  const [writing, write] = useState<Hit>();
+  const [writing, write] = useState(can.change ? typed?.hit : undefined);
   const [wrong, say] = useState("");
   // Read again after somebody else changed it, until the list has that one too.
   const [newer, renew] = useState<Hit>();
@@ -44,6 +45,8 @@ export function One({ hit: listed, saved, close, around, narrow }: { hit: Hit; s
       <DocumentEditor
         title={hit._id}
         text={formatJson(writing.source!)}
+        typed={typed}
+        keep={(to, sent) => keep(to && { ...to, hit: writing }, sent)}
         close={() => {
           write(undefined);
           // Somebody else's change is known by now, so the list has it too.
@@ -72,7 +75,7 @@ export function One({ hit: listed, saved, close, around, narrow }: { hit: Hit; s
         reached && (
           <>
             {can.change && (
-              <button className="rp-place rp-more" title="Change it" aria-label="Change it" onClick={() => ((version.current = undefined), say(""), write(hit))}>
+              <button className="rp-place rp-more" title="Change it" aria-label="Change it" onClick={() => ((version.current = undefined), say(""), write(typed?.hit ?? hit))}>
                 <Pencil />
               </button>
             )}

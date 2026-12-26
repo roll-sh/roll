@@ -3,6 +3,7 @@ import { Braces, Plus, RefreshCw, Search, SquareTerminal } from "lucide-react";
 import { formatCount } from "@/lib/format-count";
 import { copyOrSay } from "@/lib/notice";
 import { esJson, esRaw, indexPath } from "@/lib/search-api";
+import { hitKey } from "@/lib/search-tail";
 import { columnsOf, formatJson, hitSources, nextSort, sortField, sourceCells, timeBuckets, timeFieldOf, visibleColumns, writeRequest, type TableSort, type TimeBucket, type TimeRange } from "@/lib/search-docs";
 import { Grid, type GridColumn, type GridItem, type GridRow } from "../grid";
 import { Pick } from "../settings";
@@ -16,6 +17,7 @@ import { cellType, leaves, read as readable, searchFor, searchText, type Asked }
 import type { Held } from "./indexes";
 import type { Made } from "./made";
 import { Times } from "./times";
+import { NotSaved, useUnsavedDocuments } from "./unsaved";
 
 /** More than these are found by searching, not by going on. */
 const MOST = 2000;
@@ -125,6 +127,8 @@ export function Documents({ of: h, made }: { of: Held; made: Made }) {
   /** The document that's open, as it was read. `saved`: it was changed since, so only the list says how it is. */
   const [opened, open] = useState<{ hit: Hit; saved?: boolean }>();
   const [making, make] = useState(false);
+  const { all: typing, keep, here } = useUnsavedDocuments(c.id, h.name);
+  const fresh = `new ${h.name}`;
   const [of, setOf] = useState(asked);
   if (of !== asked) {
     setOf(asked);
@@ -151,7 +155,7 @@ export function Documents({ of: h, made }: { of: Held; made: Made }) {
     set({ ...asked, words: "", range: { last: null } });
   };
   // Read again, it's the same document wherever it stands by now, with what's typed in it. Not among them any more, it stays as it was read.
-  const at = opened && read ? (read.hits.includes(opened.hit) ? read.hits.indexOf(opened.hit) : read.hits.findIndex((h) => h._index === opened.hit._index && h._id === opened.hit._id && h._routing === opened.hit._routing)) : -1;
+  const at = opened && read ? (read.hits.includes(opened.hit) ? read.hits.indexOf(opened.hit) : read.hits.findIndex((h) => hitKey(h) === hitKey(opened.hit))) : -1;
   const found = read?.hits[at];
   if (opened && found && found !== opened.hit) open({ hit: found });
   const one = found ?? (opened?.saved ? undefined : opened?.hit);
@@ -205,6 +209,7 @@ export function Documents({ of: h, made }: { of: Held; made: Made }) {
               if (field) order(nextSort(asked.sort, column, field));
             }}
             current={at < 0 ? undefined : at}
+            unsaved={(y) => hitKey(read.hits[y]) in typing}
             open={(y) => (make(false), open({ hit: read.hits[y] }))}
             items={(y): GridItem[] => [{ name: "Copy as JSON", icon: Braces, run: () => void copyOrSay(formatJson(read.hits[y].source ?? "null")) }]}
             end={read.more && !asking && !error && !asleep && count < MOST ? () => void more() : undefined}
@@ -217,11 +222,12 @@ export function Documents({ of: h, made }: { of: Held; made: Made }) {
             )}
           </Grid>
         )}
-        {making && <DocumentEditor title="New document" close={() => make(false)} save={(id, text) => save(id, text)} />}
-        {one && !making && <One key={JSON.stringify([one._index, one._id, one._routing])} hit={one} saved={() => (open((was) => was && { ...was, saved: true }), void again())} close={() => open(undefined)} />}
+        {making && <DocumentEditor title="New document" typed={typing[fresh]} keep={(...to) => keep(fresh, ...to)} close={() => make(false)} save={(id, text) => save(id, text)} />}
+        {one && !making && <One key={hitKey(one)} hit={one} typed={typing[hitKey(one)]} keep={(...to) => keep(hitKey(one), ...to)} saved={() => (open((was) => (was && hitKey(was.hit) === hitKey(one) ? { ...was, saved: true } : was)), void again())} close={() => open(undefined)} />}
       </div>
       <footer className="ns-foot">
         <span role="status">{read ? (read.more ? `${formatCount(count)} of ${formatCount(read.total)}` : `${formatCount(count)} ${count === 1 ? "document" : "documents"}`) : error || (asleep && !asking) ? "" : "Reading"}</span>
+        <NotSaved here={here} current={making ? fresh : one && hitKey(one)} open={(k) => (make(k === fresh), open(typing[k].hit && { hit: typing[k].hit }))} />
         {read?.more && count >= MOST && <span>Search to find the others</span>}
         {read && error && <span data-bad="" title={error}>{error}</span>}
         <span className="ns-kept">{recorded}</span>

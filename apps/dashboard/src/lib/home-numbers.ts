@@ -11,6 +11,8 @@ import type { OwnerProfile } from "./code-api";
 
 /** The days the numbers cover. */
 export const SPAN = 30;
+/** The most rows the models take. */
+export const MODELS = 5;
 
 export interface NumbersDay {
   /** Unix day, UTC. */
@@ -103,9 +105,14 @@ export interface BotDays {
   minutes: number[];
 }
 
-/** The bots that did something in the last 30 days, the busiest first. One read an owner. */
-export function useBotDays(rows: readonly TeamRow[]): BotDays[] {
-  const [read, setRead] = useState<ReadonlyMap<string, BotsDays>>(new Map());
+/**
+ * The bots in `scope` that did something in the last 30 days, the busiest first: undefined until there's an answer about
+ * each, and null when there's nothing to show because it couldn't be read. `listed`: `rows` are all of them (`useRoster`'s
+ * `read`). One read an owner.
+ */
+export function useBotDays(rows: readonly TeamRow[], listed: boolean | null, scope: string): BotDays[] | null | undefined {
+  const [read, setRead] = useState<ReadonlyMap<string, BotsDays | null>>(new Map());
+  const [whole, setWhole] = useState<string>();
   const asked = useRef(new Set<string>());
   const owners = [...new Set(rows.map((r) => r.bot.owner))].sort();
   const key = owners.join();
@@ -115,16 +122,20 @@ export function useBotDays(rows: readonly TeamRow[]): BotDays[] {
       asked.current.add(o);
       void import("./bots-api")
         .then(({ viewerBots }) => viewerBots.days(o))
-        .then((d) => setRead((had) => new Map(had).set(o, d)))
-        // Left out: nothing here waits on it.
-        .catch(() => null);
+        // One that can't be read is left out.
+        .catch(() => null)
+        .then((d) => setRead((had) => new Map(had).set(o, d)));
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key]);
-  return rows
+  // Once they stood there, a new bot's days are no reason to take them away.
+  if (whole !== scope && listed !== false && owners.every((o) => read.has(o))) setWhole(scope);
+  if (whole !== scope) return undefined;
+  const days = rows
     .flatMap((row) => {
       const d = read.get(row.bot.owner)?.bots.find((b) => b.handle === row.bot.handle);
       return d ? [{ row, turns: d.turns, minutes: d.minutes }] : [];
     })
     .sort((a, b) => sum(b.turns) - sum(a.turns));
+  return days.length || (listed && owners.every((o) => read.get(o))) ? days : null;
 }

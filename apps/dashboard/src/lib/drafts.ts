@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type Dispatch, type SetStateAction } from "react";
+import { useCallback, useEffect, useState, useSyncExternalStore, type Dispatch, type SetStateAction } from "react";
 import { LET_GO } from "./whose-tab";
 
 /**
@@ -51,10 +51,24 @@ const unsaved = new Set<string>();
 const ask = (e: BeforeUnloadEvent) => e.preventDefault();
 /** The same for a draft that outlives its page: closing the tab asks from any page, until what's under `key` is saved. */
 export function useUnsaved(key: string, dirty: boolean) {
-  useEffect(() => {
-    if (dirty) unsaved.add(key);
-    else unsaved.delete(key);
-    if (unsaved.size) window.addEventListener("beforeunload", ask);
-    else window.removeEventListener("beforeunload", ask);
-  }, [key, dirty]);
+  useEffect(() => guard(key, dirty), [key, dirty]);
+}
+function guard(key: string, dirty: boolean) {
+  if (dirty) unsaved.add(key);
+  else unsaved.delete(key);
+  if (unsaved.size) window.addEventListener("beforeunload", ask);
+  else window.removeEventListener("beforeunload", ask);
+}
+
+const watched = new Set<() => void>();
+const watch = (heard: () => void) => (watched.add(heard), () => void watched.delete(heard));
+export const draftAt = <T,>(key: string) => drafts.get(key) as T | undefined;
+/** The draft under `key`, as every page that shows it has it: `keepDraft` is what changes it. */
+export const useDraftAt = <T,>(key: string) => useSyncExternalStore(watch, () => draftAt<T>(key), () => undefined);
+/** Also from a save that ends after its page was left. Closing the tab asks until it's nothing again. */
+export function keepDraft<T>(key: string, value: T | undefined) {
+  if (value === undefined) drafts.delete(key);
+  else drafts.set(key, value);
+  guard(key, value !== undefined);
+  for (const heard of watched) heard();
 }

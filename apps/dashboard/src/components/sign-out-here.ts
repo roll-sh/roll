@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from "react";
 import { signOut } from "@/lib/accounts-session";
+import { getToken, operatorHeaders } from "@/lib/code-token";
 import { errorText, inWords } from "@/lib/error-text";
 import { sayFailed, showNotice } from "@/lib/notice";
 import { unfinished } from "@/lib/whose-tab";
@@ -23,13 +24,15 @@ export const useSigningOut = () => useSyncExternalStore(subscribe, () => going, 
 export async function signOutHere(to?: string, says = sayFailed): Promise<boolean> {
   if (going) return false;
   if (unfinished() && !(await confirmAction("Sign out? Something in this tab isn't saved or finished yet. It's lost when you sign out.", { danger: true, action: "Sign out" }))) return false;
-  tell(true);
+  const token = operatorHeaders().authorization ? "The operator's token" : getToken() && "Your token";
+  const out = signOut(to);
+  tell(true); // After the token has gone, which takes a notice away.
   try {
-    await signOut(to);
+    await out;
   } catch (e) {
     tell(false);
     // The browser's own word for no connection ("Failed to fetch") says nothing to anybody.
-    says(`Couldn't sign you out: ${e instanceof TypeError ? "roll can't be reached" : inWords(errorText(e))}. You may still be signed in.`);
+    says(`Couldn't sign you out: ${e instanceof TypeError ? "roll can't be reached" : inWords(errorText(e))}. ${token ? `${token} is out of this browser, but you` : "You"} may still be signed in.`);
     return false;
   }
   tell(true); // Who's signed in has changed, which took the notice away.

@@ -16,7 +16,7 @@ import { DAYS, monthIn } from "./spend-days";
 import type { ResourceKind, SpendDays, WorkspaceProject } from "./workspace-api";
 import { placedIn } from "./resource-key";
 import { askedAlone, KIND_LABEL, KIND_PRODUCT, metered, monthEnds, monthOf, resourceKey } from "./workspace-resources";
-import { loadSpend, type WorkspaceState } from "./workspace-store";
+import { loadSpend, loadWorkspace, type WorkspaceState } from "./workspace-store";
 
 /** An account's days, `SPAN` of them in dollars, today the last. */
 export interface Payer {
@@ -319,6 +319,8 @@ export function useMoney({ ws, projects, scope, account, orgs, owners, me, billi
     // With nothing left to ask a product for, the days are all there is to it.
     return days && !KINDS.some(askedAlone(days)) ? moneyByDay(days, scope, label) : value;
   }, [days, value, billed, owners.length, scope, label]);
+  // Without the projects nobody asks what they cost.
+  const stuck = ws.status === "error" && days !== null && byDay === undefined;
   // What a plan counts is the agents' computers alone, on a server without the one answer.
   const computers = days === null && billing.status === "ready" && inCents(Number(billing.summary.usage_usd)) ? billing.summary.account : null;
   // eslint-disable-next-line react-hooks/exhaustive-deps -- as for `value`
@@ -328,7 +330,7 @@ export function useMoney({ ws, projects, scope, account, orgs, owners, me, billi
     value: value && (value.month || value.payers?.length || value.unread.length || value.late) ? value : value && null,
     byDay,
     at: days ? (days.start + DAYS) * 86_400_000 : parts.at,
-    again: () => (failed ? parts.again() : loadSpend(true)),
-    lost: failed || (days === undefined && !!ws.daysFailed),
+    again: () => (stuck ? loadWorkspace() : failed ? parts.again() : loadSpend(true)),
+    lost: failed || stuck || (days === undefined && !!ws.daysFailed),
   };
 }
