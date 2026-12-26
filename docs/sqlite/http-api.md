@@ -40,7 +40,7 @@ both databases share is [docs/databases/README.md](../databases/README.md).
 | --- | --- | --- |
 | `GET /v1/sqlite` | | `Info` |
 | `GET /v1/sqlite/databases?q=&deleted=&limit=&after=` | | `Database[]`, newest first. `q`: in the name, or an id. `deleted=true`: the deleted ones instead |
-| `POST /v1/sqlite/databases` | `{ name: string, history_days?: number, protected?: boolean, token?: boolean /* default true */ }` | 201 `Database & { token?: NewToken }`: with a full token unless `token` is false |
+| `POST /v1/sqlite/databases` | `{ name: string, history_days?: number, protected?: boolean, token?: boolean /* default true */ }` | 201 `Database & { auth?: NewToken }`: with a full token unless `token` is false |
 | `GET /v1/sqlite/databases/{id}` | | `DatabaseDetail` |
 | `PATCH /v1/sqlite/databases/{id}` | `{ name?, history_days?, protected? }` | `Database` |
 | `DELETE /v1/sqlite/databases/{id}` | | `Database` with `deleted_ms` and `purge_ms`. Its tokens stop working at once; it can be undeleted until `purge_ms` |
@@ -120,7 +120,7 @@ interface Token {
   hint: string;                      // the token's last 4 characters
   created_ms: number;
   expires_ms: number | null;
-  last_used_ms: number | null;       // to about a minute
+  last_used_ms: number | null;       // to about an hour
 }
 
 interface NewToken extends Token {
@@ -240,5 +240,5 @@ The actions are roll-access's (docs/permissions.md). A member of a database's pr
 | `read` | the lists, one database, its branches, token list, usage and schema; `query` with `read_only: true`; `dump` |
 | `write` | create, branch, change, undelete, `import`; any other `query` |
 | `delete` | delete, restore; a `query` that says `DROP` |
-| `reveal` | make a token. Creating a database or a branch answers its first token only to a caller who may `reveal` too: for another, `token.token` is hidden |
+| `reveal` | make a token. Creating a database or a branch answers its first token only to a caller who may `reveal` too: for another, `auth.token` is `"redacted"` |
 | `admin` | revoke a token; `protected` |
