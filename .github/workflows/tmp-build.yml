@@ -1,0 +1,50 @@
+name: tmp-build
+
+on:
+  push:
+    branches: [tmp/index-build-reads]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tmp-build
+  cancel-in-progress: true
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+  MAIN: 58e90af2769c0753a041d2bec67284178693d8f7
+
+jobs:
+  small:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with: { components: clippy }
+      - run: cargo clippy --locked --no-deps -p code-index --all-targets -- -D warnings
+      - if: always()
+        run: cargo test --locked --no-fail-fast -p code-index
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - run: cargo test --locked --no-fail-fast -p code-control --lib --test index_scale --test webhooks --test mcp --test reviewer --test coverage_map --test cluster --test routes
+      - if: always()
+        run: cargo test --locked --no-fail-fast -p roll-cli --test code
+      - if: always()
+        run: cargo test --locked --no-fail-fast -p roll-mcp --lib
+  clippy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: dtolnay/rust-toolchain@stable
+        with: { components: clippy }
+      - run: cargo clippy --locked --keep-going --no-deps -p code-index -p code-store -p code-control -p roll-cli -p rolld --all-targets -- -D warnings

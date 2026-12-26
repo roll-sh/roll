@@ -372,8 +372,8 @@ export async function readWorkItem(code: CodeApi, repo: string, number: number) 
   return { item: await orNull(code.workItem(repo, number)), now: nowSeconds() };
 }
 
-/** `more`: up to the API's 500 matches rather than its first 100. */
-export type Query = { q: string; regex: boolean; case: boolean; path: string; rev: string; more?: boolean };
+/** `more`: up to the API's 500 matches rather than its first 100. `after`: where an earlier answer stopped. */
+export type Query = { q: string; regex: boolean; case: boolean; path: string; rev: string; more?: boolean; after?: string };
 
 export async function runSearch(code: CodeApi, repo: string, query: Query) {
   try {
@@ -384,6 +384,7 @@ export async function runSearch(code: CodeApi, repo: string, query: Query) {
       path: query.path || undefined,
       rev: query.rev || undefined,
       limit: query.more ? 500 : undefined,
+      after: query.after || undefined,
       // Two lines around each match (GitHub's search shows its surroundings).
       context: 2,
     });
