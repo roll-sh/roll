@@ -207,6 +207,16 @@ pub enum Op {
     Working { slots: Range<usize>, id: usize },
 }
 
+/// An aggregate function bound to its arguments' types: they, its kind and its separator say all.
+#[derive(Clone, Debug)]
+pub struct Collect(pub Arc<mysql_types::agg::Aggregate>);
+
+impl PartialEq for Collect {
+    fn eq(&self, o: &Collect) -> bool {
+        self.0.kind == o.0.kind && self.0.ty == o.0.ty
+    }
+}
+
 /// `left = right`: a pair that compares equal has equal keys once both are brought to what `by`
 /// compares them as.
 #[derive(Clone, Debug)]
@@ -292,7 +302,7 @@ pub enum Wait {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Aggregate {
     /// `None` is the group's first value: of a column that is the same in all of it.
-    pub func: Option<mysql_parser::ast::AggregateFunc>,
+    pub func: Option<Collect>,
     pub distinct: bool,
     /// Empty for `COUNT(*)`.
     pub args: Vec<Expr>,
@@ -323,15 +333,17 @@ pub struct Window {
 
 #[derive(Clone, Debug)]
 pub struct WindowFunction {
-    pub func: WindowKind,
+    pub kind: WindowKind,
     pub frame: Frame,
-    pub ty: Type,
+    /// Where its value goes in the row.
+    pub slot: usize,
 }
 
 #[derive(Clone, Debug)]
 pub enum WindowKind {
     Aggregate(Aggregate),
-    Ranking(mysql_parser::ast::WindowFunc, Vec<Expr>),
+    /// With its arguments, and the type of what it gives.
+    Ranking(mysql_types::agg::Window, Vec<Expr>, Type),
 }
 
 #[derive(Clone, Debug)]
@@ -346,8 +358,10 @@ pub struct Frame {
 pub enum Edge {
     Unbounded,
     Current,
-    Preceding(Expr),
-    Following(Expr),
+    /// So many rows after this one, or before it.
+    Rows(i64),
+    /// Where the order's expression has this value, compared so.
+    Value(Expr, By),
 }
 
 impl Expr {
@@ -367,6 +381,26 @@ impl Expr {
                 .chain(whens.iter().flat_map(|(a, _, b)| [a, b]))
                 .chain(otherwise.as_deref())
                 .collect(),
+        }
+    }
+
+    /// Change this expression, and then those under it.
+    pub fn change(&mut self, f: &mut impl FnMut(&mut Expr)) {
+        use ExprKind::*;
+        f(self);
+        match &mut self.kind {
+            Const(_) | Slot(_) | Outer(..) | UserVar(_) | Scalar(_) | Exists(_) => {}
+            AssignUserVar(_, e) | Not(e) | IsNull(e) | IsTrue(e) | IsFalse(e) | Cast(e) => e.change(f),
+            And(l) | Or(l) | Call { args: l, .. } | UserLock(_, l) => l.iter_mut().for_each(|e| e.change(f)),
+            Quantified { left, .. } => left.iter_mut().for_each(|(e, _)| e.change(f)),
+            Compare(_, a, b, _) => [a, b].into_iter().for_each(|e| e.change(f)),
+            CompareRows(_, pairs) => pairs.iter_mut().flat_map(|(a, b, _)| [a, b]).for_each(|e| e.change(f)),
+            In(e, l) => std::iter::once(&mut **e).chain(l.iter_mut().map(|(e, _)| e)).for_each(|e| e.change(f)),
+            Case { whens, otherwise } => whens.iter_mut().flat_map(|(a, b)| [a, b]).chain(otherwise.as_deref_mut()).for_each(|e| e.change(f)),
+            Switch { operand, whens, otherwise } => std::iter::once(&mut **operand)
+                .chain(whens.iter_mut().flat_map(|(a, _, b)| [a, b]))
+                .chain(otherwise.as_deref_mut())
+                .for_each(|e| e.change(f)),
         }
     }
 

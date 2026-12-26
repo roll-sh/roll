@@ -7,6 +7,7 @@
 pub mod aggregate;
 pub mod eval;
 mod scan;
+mod window;
 
 use crate::api::Killer;
 use crate::plan::{self, HashKey, Join, Limit, Node, Op, Order, Query, SetOp};
@@ -356,7 +357,11 @@ impl Cursor {
                 }
                 ready(groups.finish(cx.env)?)
             }
-            Op::Window { .. } => Err(Error::unsupported("window functions")),
+            Op::Window { input, windows } => {
+                let mut input = self.input(input);
+                let rows = input.drain(cx, block).await?;
+                ready(window::run(windows, rows, cx, block).await?)
+            }
             Op::Distinct { input, .. } => Ok(State::Distinct(self.input(input), HashSet::new())),
             Op::Sort { input, by, top } => {
                 let keep = match top {

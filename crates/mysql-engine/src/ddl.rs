@@ -450,7 +450,7 @@ fn literal_value(l: &Literal, negative: bool, env: &Env) -> Result<(Value, Type)
             };
             (Value::bytes(value.clone()), Type::varchar(c.charset().chars(value) as u32, c))
         }
-        Literal::Hex { value, .. } | Literal::Bit { value, .. } => (Value::bytes(value.clone()), Type::bits_literal(value.len() as u32)),
+        Literal::Hex { value, .. } | Literal::Bit { value, .. } => (Value::bytes(value.clone()), Type::bits_literal(value.len() as u32, matches!(l, Literal::Hex { .. }))),
         Literal::Temporal { value, .. } => (Value::bytes(value.clone()), Type::varchar(value.len() as u32, Collation::DEFAULT)),
     })
 }

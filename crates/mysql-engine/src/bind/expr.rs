@@ -90,11 +90,9 @@ impl Binder<'_> {
                     None => ExprKind::IsNull(a),
                 }), *not)
             }
-            // `a BETWEEN b AND c` is both comparisons, each by its own two types.
             A::Between { expr, low, high, not } => {
                 let (a, l, h) = (self.expr(expr)?, self.expr(low)?, self.expr(high)?);
-                let (l, h) = (self.types.compare(Compare::Ge, a.clone(), l)?, self.types.compare(Compare::Le, a, h)?);
-                negate(logic(ExprKind::And, vec![l, h]), *not)
+                negate(self.types.between(a, l, h)?, *not)
             }
             A::InList { expr, list, not } => {
                 let found = if let A::Row(_) = expr.kind {
@@ -203,7 +201,7 @@ impl Binder<'_> {
 
             A::Func { name, args } => self.function(name, args)?,
             A::Aggregate(a) => self.aggregate(a)?,
-            A::Window(_) => return Err(Error::unsupported("window functions").into()),
+            A::Window(w) => self.window_call(w)?,
         })
     }
 
@@ -278,7 +276,7 @@ impl Binder<'_> {
                 text(value, c)
             }
             Literal::Hex { value, charset: None } | Literal::Bit { value, charset: None, .. } => {
-                typing::constant(Value::bytes(value.clone()), Type::bits_literal(value.len() as u32))
+                typing::constant(Value::bytes(value.clone()), Type::bits_literal(value.len() as u32, matches!(l, Literal::Hex { .. })))
             }
             Literal::Hex { value, charset } | Literal::Bit { value, charset, .. } => text(value, of(charset, Collation::BINARY)?),
             Literal::Temporal { kind, value } => self.types.temporal(*kind, value)?,
@@ -360,8 +358,8 @@ impl Binder<'_> {
     }
 
     fn aggregate(&mut self, a: &ast::Aggregate) -> Bound<Expr> {
-        if a.over.is_some() {
-            return Err(Error::unsupported("window functions").into());
+        if let Some(over) = &a.over {
+            return self.aggregate_over(a, over);
         }
         // Under another aggregate, in WHERE, ON or GROUP BY there are no groups yet.
         if self.block().phase != Phase::Group {
@@ -382,12 +380,12 @@ impl Binder<'_> {
         if reads(|k| matches!(k, ExprKind::Outer(..))) && !reads(|k| matches!(k, ExprKind::Slot(_))) {
             return Err(Error::unsupported("an aggregate function of an outer query's columns alone").into());
         }
-        let ty = self.types.aggregate(a.func, &args)?;
-        let nullable = !matches!(a.func, AggregateFunc::Count | AggregateFunc::BitAnd | AggregateFunc::BitOr | AggregateFunc::BitXor);
+        let func = self.types.collect(a.func, &args, a.separator.as_deref())?;
+        let (ty, nullable) = (func.ty.clone(), func.nullable);
         let separator = a.separator.clone().unwrap_or_else(|| b",".to_vec());
         // Twice the same value changes nothing in these.
         let distinct = a.distinct && !matches!(a.func, AggregateFunc::Min | AggregateFunc::Max);
-        let made = plan::Aggregate { func: Some(a.func), distinct, args, order, separator, ty: ty.clone() };
+        let made = plan::Aggregate { func: Some(plan::Collect(std::sync::Arc::new(func))), distinct, args, order, separator, ty: ty.clone() };
         let b = self.block();
         let n = b.keys.len() + b.aggregate(made);
         Ok(typing::column(n, ty, nullable))

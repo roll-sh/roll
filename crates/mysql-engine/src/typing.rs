@@ -47,7 +47,8 @@ fn arg(e: &Expr) -> Arg {
         ExprKind::Const(v) => Some(v.clone()),
         _ => None,
     };
-    Arg { ty: e.ty.clone(), coercibility: e.strength, nullable: e.nullable, value }
+    let column = matches!(e.kind, ExprKind::Slot(_) | ExprKind::Outer(..));
+    Arg { ty: e.ty.clone(), coercibility: e.strength, nullable: e.nullable, value, column }
 }
 
 impl Typing<'_> {
@@ -83,15 +84,38 @@ impl Typing<'_> {
     }
 
     fn by(self, a: &Expr, b: &Expr, what: &str) -> Result<By> {
-        let text = |e: &Expr| (cast::text_collation(&e.ty, self.env), e.strength);
-        // Numbers and dates never clash: only two texts need one collation.
-        let textual = |e: &Expr| e.strength < Coercibility::Numeric;
-        let collation = match (textual(a), textual(b)) {
-            (true, true) => mix(text(a), text(b), what)?.0,
-            (false, true) => text(b).0,
-            _ => text(a).0,
+        Ok(By(Comparator::new(&arg(a), &arg(b), self.common(&[a, b], what)?)))
+    }
+
+    /// How values of two expressions compare, whatever for.
+    pub fn comparator(self, a: &Expr, b: &Expr) -> Result<By> {
+        self.by(a, b, "=")
+    }
+
+    /// The collation texts are compared in. Numbers and dates never clash: only two texts need one.
+    fn common(self, all: &[&Expr], what: &str) -> Result<Collation> {
+        let mut found: Option<(Collation, Coercibility)> = None;
+        for e in all.iter().filter(|e| e.strength < Coercibility::Numeric) {
+            let its = (cast::text_collation(&e.ty, self.env), e.strength);
+            found = Some(match found {
+                None => its,
+                Some(c) => mix(c, its, what)?,
+            });
+        }
+        Ok(found.map_or(self.env.collation, |c| c.0))
+    }
+
+    /// `x BETWEEN low AND high`, whose three sides decide together what they compare as.
+    pub fn between(self, x: Expr, low: Expr, high: Expr) -> Result<Expr> {
+        let (low, high) = (self.fit(low, &x), self.fit(high, &x));
+        let c = self.common(&[&x, &low, &high], "between")?;
+        let [above, below] = Comparator::between(&arg(&x), &arg(&low), &arg(&high), c);
+        let one = |op, x: Expr, e: Expr, by| {
+            let nullable = x.nullable || e.nullable;
+            truth(ExprKind::Compare(op, Box::new(x), Box::new(e), By(by)), nullable)
         };
-        Ok(By(Comparator::new(&a.ty, &b.ty, collation)))
+        let nullable = x.nullable || low.nullable || high.nullable;
+        Ok(truth(ExprKind::And(vec![one(Compare::Ge, x.clone(), low, above), one(Compare::Le, x, high, below)]), nullable))
     }
 
     /// `a op b`. A constant is brought to the column's type once, when that loses nothing: then
@@ -288,53 +312,41 @@ impl Typing<'_> {
         self.call(name, args)
     }
 
-    pub fn aggregate(self, func: AggregateFunc, args: &[Expr]) -> Result<Type> {
-        use AggregateFunc::*;
-        let Some(a) = args.first() else { return Ok(int_type(21)) };
-        Ok(match func {
-            Count => int_type(21),
-            Min | Max => a.ty.clone(),
-            // An exact sum has 22 digits more; an average so many decimals more.
-            Sum if exact(&a.ty) => {
-                let (p, s) = digits(&a.ty);
-                Type::decimal((p + 22).min(65), s)
-            }
-            Avg if exact(&a.ty) => {
-                let (p, s) = digits(&a.ty);
-                let more = self.env.div_precision_increment;
-                Type::decimal((p + more as u32).min(65), (s + more).min(30))
-            }
-            Sum | Avg | StddevPop | StddevSamp | VarPop | VarSamp => Type::double(),
-            BitAnd | BitOr | BitXor => Type::int(Kind::BigInt, true),
-            GroupConcat => {
-                let c = args.iter().find(|a| a.ty.is_string()).map_or(self.env.collation, |a| a.ty.collation);
-                cast::text_type(self.env.group_concat_max_len.min(u32::MAX as usize) as u32, c)
-            }
-            JsonArrayAgg | JsonObjectAgg => Type::new(Kind::Json),
-        })
+    /// An aggregate function bound to its arguments.
+    pub fn collect(self, func: AggregateFunc, args: &[Expr], separator: Option<&[u8]>) -> Result<mysql_types::agg::Aggregate> {
+        use mysql_types::agg::Kinds as K;
+        let kind = match func {
+            AggregateFunc::Count => K::Count,
+            AggregateFunc::Sum => K::Sum,
+            AggregateFunc::Avg => K::Avg,
+            AggregateFunc::Min => K::Min,
+            AggregateFunc::Max => K::Max,
+            AggregateFunc::BitAnd => K::BitAnd,
+            AggregateFunc::BitOr => K::BitOr,
+            AggregateFunc::BitXor => K::BitXor,
+            AggregateFunc::StddevPop => K::StdPop,
+            AggregateFunc::StddevSamp => K::StdSamp,
+            AggregateFunc::VarPop => K::VarPop,
+            AggregateFunc::VarSamp => K::VarSamp,
+            AggregateFunc::GroupConcat => K::GroupConcat,
+            AggregateFunc::JsonArrayAgg => K::JsonArray,
+            AggregateFunc::JsonObjectAgg => K::JsonObject,
+        };
+        let args: Vec<Arg> = args.iter().map(arg).collect();
+        let separator = separator.map(String::from_utf8_lossy);
+        mysql_types::agg::Aggregate::new(kind, &args, separator.as_deref(), self.env)
+    }
+
+    /// A window function's type, and whether it can be NULL.
+    pub fn window(self, w: mysql_types::agg::Window, args: &[Expr]) -> (Type, bool) {
+        let args: Vec<Arg> = args.iter().map(arg).collect();
+        w.ty(&args, self.env)
     }
 }
 
 /// CHAR(n) of a cast: a VARCHAR, or a text when it is longer than one may be.
 fn sized(length: u32, c: Collation) -> Type {
     if length as u64 * c.charset().max_len() as u64 <= 65_535 { Type::varchar(length, c) } else { Type::string(Kind::LongText, length, c) }
-}
-
-fn exact(t: &Type) -> bool {
-    t.is_integer() || t.kind == Kind::Decimal || t.kind == Kind::Null
-}
-
-/// The digits a value has at most, and those after its point.
-fn digits(t: &Type) -> (u32, u8) {
-    match t.kind {
-        Kind::Decimal => (t.length, t.scale),
-        Kind::TinyInt => (3, 0),
-        Kind::SmallInt => (5, 0),
-        Kind::MediumInt => (if t.unsigned { 8 } else { 7 }, 0),
-        Kind::Int => (10, 0),
-        Kind::Year => (4, 0),
-        _ => (if t.unsigned { 20 } else { t.length.min(19) }, 0),
-    }
 }
 
 fn unit_name(u: IntervalUnit) -> &'static str {

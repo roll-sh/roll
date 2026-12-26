@@ -203,7 +203,8 @@ impl Session {
     pub async fn reset(&mut self) -> Result<()> {
         self.roll_back();
         let (login, engine) = (self.login.clone(), self.engine.clone());
-        let database = login.database.clone();
+        // The current database is the one thing that stays.
+        let database = self.database.clone();
         let killer = self.killer.clone();
         *self = Session::fresh(engine, login);
         // The connection is the same: who holds its killer still can.
@@ -222,6 +223,7 @@ impl Session {
 
     /// `COM_CHANGE_USER`, once the new user's password was checked. The connection id stays.
     pub async fn change_user(&mut self, login: Login) -> Result<()> {
+        self.database = login.database.clone();
         self.login = Login { connection_id: self.login.connection_id, ..login };
         self.reset().await
     }

@@ -201,6 +201,7 @@ impl Binder<'_> {
         let items = self.items(&s.items, &star)?;
         self.block().aliases = items.iter().map(|i| (i.name.clone(), i.ast.clone())).collect();
 
+        self.block().window_names = s.windows.clone();
         let groups = !s.group_by.is_empty()
             || items.iter().any(|i| walk::aggregates(&i.ast))
             || s.having.as_ref().is_some_and(walk::aggregates)
@@ -268,7 +269,7 @@ impl Binder<'_> {
         from.width = b.width;
         from.used = std::mem::take(&mut b.used);
         // An index can give the order when every key is a column as it is stored.
-        if !groups && !s.options.distinct {
+        if !groups && !s.options.distinct && b.windows.is_empty() {
             from.order = by.iter().map(|o| match (&o.expr.kind, o.desc) {
                 (ExprKind::Slot(at), desc) => match exprs[*at].kind {
                     ExprKind::Slot(n) => Some((n, desc)),
@@ -280,12 +281,17 @@ impl Binder<'_> {
         from.limited = limit.is_some();
         from.straight = s.options.straight_join;
         let (keys, aggregates) = (std::mem::take(&mut b.keys), std::mem::take(&mut b.aggregates));
+        let mut windows = std::mem::take(&mut b.windows);
+        window::settle(&mut exprs, &mut windows, if groups { keys.len() + aggregates.len() } else { b.width });
 
         let planner::Planned { mut node, ordered } = planner::join(from);
         if groups {
             node = planner::aggregate(node, keys, aggregates);
         }
         node = planner::filter(node, having);
+        if !windows.is_empty() {
+            node = planner::window(node, windows);
+        }
         node = planner::project(node, exprs);
         if s.options.distinct {
             node = planner::distinct(node, width);

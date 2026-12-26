@@ -21,7 +21,9 @@ pub struct Groups<'q> {
 pub struct Collected {
     /// DISTINCT: what came already.
     seen: Option<HashSet<Vec<u8>>>,
-    state: State,
+    /// `None`: the group's first value, once there is one.
+    state: Option<State>,
+    first: Option<Value>,
     /// Rows that wait to be put in order.
     waiting: Vec<Row>,
 }
@@ -70,11 +72,15 @@ impl<'q> Groups<'q> {
 
 impl Collected {
     pub fn new(a: &Aggregate) -> Collected {
-        Collected { seen: a.distinct.then(HashSet::new), state: a.func.state(), waiting: vec![] }
+        Collected { seen: a.distinct.then(HashSet::new), state: a.func.as_ref().map(|f| f.0.state()), first: None, waiting: vec![] }
     }
 
     /// `row`: the arguments, then what the aggregate orders by.
     pub fn add(&mut self, a: &Aggregate, mut row: Row, env: &mut Env, memory: &mut Memory) -> Result<()> {
+        if self.state.is_none() {
+            self.first.get_or_insert_with(|| row.swap_remove(0));
+            return Ok(());
+        }
         if let Some(seen) = &mut self.seen {
             let mut key = Vec::new();
             for (v, e) in row.iter().zip(&a.args) {
@@ -96,17 +102,19 @@ impl Collected {
     }
 
     fn feed(&mut self, a: &Aggregate, args: &[Value], env: &mut Env, memory: &mut Memory) -> Result<()> {
+        let (Some(state), Some(f)) = (&mut self.state, &a.func) else { return Ok(()) };
         // Only the ones that keep their rows grow.
-        let grows = matches!(self.state, State::Text { .. } | State::Array(_) | State::Object(_));
+        let grows = matches!(state, State::Text { .. } | State::Array(_) | State::Object(_));
         if grows {
             memory.take(args.iter().map(|v| v.heap_size() + 16).sum())?;
         }
-        self.state.add(&a.func, args, env)
+        state.add(&f.0, args, env)
     }
 
-    pub fn finish(mut self, a: &Aggregate, env: &mut Env) -> Result<Value> {
+    pub fn finish(self, a: &Aggregate, env: &mut Env) -> Result<Value> {
+        let (Some(mut state), Some(f)) = (self.state, &a.func) else { return Ok(self.first.unwrap_or(Value::Null)) };
         let from = a.args.len();
-        let mut waiting = std::mem::take(&mut self.waiting);
+        let mut waiting = self.waiting;
         waiting.sort_by(|x, y| {
             let mut each = a.order.iter().enumerate().map(|(n, o)| {
                 let c = order(&x[from + n], &y[from + n], &o.expr.ty);
@@ -115,8 +123,8 @@ impl Collected {
             each.find(|c| c.is_ne()).unwrap_or(Ordering::Equal)
         });
         for r in &waiting {
-            self.state.add(&a.func, &r[..from], env)?;
+            state.add(&f.0, &r[..from], env)?;
         }
-        self.state.finish(&a.func, env)
+        state.finish(&f.0, env)
     }
 }

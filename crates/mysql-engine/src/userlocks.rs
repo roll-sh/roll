@@ -14,6 +14,8 @@ pub enum LockCall {
     ReleaseAll,
     IsFree,
     IsUsed,
+    /// SLEEP: no lock, but a wait like theirs.
+    Sleep,
 }
 
 impl LockCall {
@@ -25,6 +27,7 @@ impl LockCall {
             "release_all_locks" => (LockCall::ReleaseAll, 0),
             "is_free_lock" => (LockCall::IsFree, 1),
             "is_used_lock" => (LockCall::IsUsed, 1),
+            "sleep" => (LockCall::Sleep, 1),
             _ => return None,
         })
     }
@@ -52,6 +55,13 @@ impl UserLocks {
             let n = self.held.len();
             self.held.clear();
             return Ok(Value::Int(n as i64));
+        }
+        if call == LockCall::Sleep {
+            if !(0.0..=31_536_000.0).contains(&seconds) {
+                return Err(Error::new(1210, "Incorrect arguments to sleep."));
+            }
+            killer.guard(std::pin::pin!(tokio::time::sleep(Duration::from_secs_f64(seconds)))).await?;
+            return Ok(Value::Int(0));
         }
         // They compare without case, and are at most 64 characters.
         let name = name.unwrap_or_default().to_lowercase();
@@ -84,7 +94,7 @@ impl UserLocks {
                 None => Value::Null,
             },
             LockCall::IsFree => Value::Int(owner.is_none() as i64),
-            LockCall::IsUsed | LockCall::ReleaseAll => owner.map_or(Value::Null, |o| Value::UInt(o as u64)),
+            LockCall::IsUsed | LockCall::ReleaseAll | LockCall::Sleep => owner.map_or(Value::Null, |o| Value::UInt(o as u64)),
         })
     }
 }
