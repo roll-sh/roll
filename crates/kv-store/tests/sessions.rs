@@ -119,7 +119,7 @@ impl Session<'_> {
 
     /// A change of a row that is locked.
     async fn change(&mut self, key: Bytes) -> Result<()> {
-        let value = if self.rng.gen_bool(0.4) { None } else { Some(self.value()) };
+        let value = if self.rng.gen_bool(if self.w.churn > 50 { 0.7 } else { 0.4 }) { None } else { Some(self.value()) };
         match &value {
             Some(v) => self.tx.update(key.clone(), v.clone()).await?,
             None => self.tx.delete(key.clone()).await?,
@@ -134,7 +134,12 @@ impl Session<'_> {
             self.snapshot += 1;
         }
         let exclusive = if self.rng.gen_bool(0.6) { LockMode::Exclusive } else { LockMode::Shared };
-        let what = if self.rng.gen_range(0..100) < self.w.churn { 100 } else { self.rng.gen_range(0..95) };
+        let what = match self.rng.gen_range(0..100) < self.w.churn {
+            true => 100,
+            // Small deletions between large transactions.
+            false if self.w.churn > 50 && self.rng.gen_bool(0.7) => 30,
+            false => self.rng.gen_range(0..95),
+        };
         match what {
             0..30 => {
                 let range = self.range();
@@ -171,7 +176,8 @@ impl Session<'_> {
                 // Over and over: the transaction spills, and its tables are small.
                 let key = self.key();
                 if !self.locked(KeyRange::point(key.clone()), LockMode::Exclusive, OnLocked::Wait).await?.is_empty() {
-                    for _ in 0..self.rng.gen_range(10..25) {
+                    // Enough of it to spill, whatever it is.
+                    for _ in 0..self.rng.gen_range(25..40) {
                         self.tx.savepoint();
                         self.change(key.clone()).await?;
                     }
@@ -364,7 +370,7 @@ async fn run(seed: u64) -> Vec<&'static str> {
     // Databases of one node share its turn to merge. Crowded ones, and some with one session, whose
     // large transactions come one after the other: (sessions, transactions of each, churn, statements
     // of a transaction at most).
-    let kinds = [(5, 40, 5, 6), (5, 40, 5, 6), (1, 150, 45, 2), (1, 150, 45, 2), (1, 150, 45, 2), (2, 60, 30, 3)];
+    let kinds = [(5, 40, 5, 6), (5, 40, 5, 6), (1, 150, 45, 2), (1, 250, 80, 1), (1, 250, 80, 1), (2, 60, 30, 3)];
     let mut worlds = Vec::new();
     for (n, (_, _, churn, _)) in kinds.into_iter().enumerate() {
         let id = format!("mysql/{n}");
