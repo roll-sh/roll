@@ -17,6 +17,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 
 pub const PASSWORD: &str = "rlmy_correct-horse";
 
@@ -37,7 +38,7 @@ pub struct Counts {
     /// Sessions that were ended, not put to sleep.
     pub ended: AtomicUsize,
     /// Another node takes every database over.
-    pub lost: Notify,
+    pub lost: CancellationToken,
 }
 
 pub struct FakeDb {
@@ -114,7 +115,7 @@ impl Database for FakeDb {
     }
 
     async fn lost(&self) {
-        self.counts.lost.notified().await
+        self.counts.lost.cancelled().await
     }
 }
 

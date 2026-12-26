@@ -233,9 +233,11 @@ async fn a_connection_follows_its_database_from_node_to_node() {
     assert_eq!(c.query("get").await.unwrap()[0], "kept");
     assert_eq!(opened("b"), 2);
 
-    // Storage says somebody else has it: nothing is written any more, and who used it is closed.
+    // Storage says somebody else has it: nothing is written any more, and who used it is closed. (The
+    // transaction keeps it loaded until then.)
+    c.query("begin").await.unwrap();
     let closed = counts["b"].closed.load(SeqCst);
-    counts["b"].lost.notify_waiters();
+    counts["b"].lost.cancel();
     assert_eq!(c.recv().await, None);
     until("it is dropped", || nodes["b"].loaded() == 0).await;
     assert_eq!(counts["b"].closed.load(SeqCst), closed);
