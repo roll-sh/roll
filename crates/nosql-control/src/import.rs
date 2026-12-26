@@ -352,7 +352,7 @@ impl Control {
 
     /// Starts an import (it runs in the background; `GET …/imports` shows its progress).
     pub fn start_import(self: &Arc<Self>, id: &str, r: ImportReq) -> Result<Import> {
-        let d = self.get(id)?;
+        let d = self.get_kept(id)?;
         let from = r.from.trim().to_string();
         if crate::import_sstables::is_backup_url(&from) {
             crate::import_sstables::validate(&from)?;

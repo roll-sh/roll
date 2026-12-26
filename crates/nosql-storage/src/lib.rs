@@ -98,7 +98,7 @@ pub(crate) mod failpoint {
 
     static HELD: parking_lot::Mutex<Vec<(String, std::sync::Arc<Held>)>> = parking_lot::Mutex::new(Vec::new());
 
-    /// Writes of `key` wait from now on, until [`Held::let_all`].
+    /// Writes of `key` wait from now on, until [`Held::let_one`] or [`Held::let_all`].
     pub fn hold(key: &str) -> std::sync::Arc<Held> {
         let held = std::sync::Arc::new(Held::default());
         HELD.lock().push((key.to_string(), held.clone()));
@@ -118,6 +118,11 @@ pub(crate) mod failpoint {
         /// How many writes came so far, let through or not.
         pub fn count(&self) -> usize {
             self.came.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        /// The one that has waited longest.
+        pub fn let_one(&self) {
+            self.go.notify_one();
         }
 
         pub fn let_all(&self) {

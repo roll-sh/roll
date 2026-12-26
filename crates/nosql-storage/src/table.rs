@@ -91,20 +91,22 @@ pub(crate) trait TableHost: Send + Sync {
     fn end_write(&self, lsn: u64);
     fn wait_durable(&self, generation: u64) -> BoxFuture<'_, Result<()>>;
     fn sync_durability(&self) -> bool;
-    /// Every write below this has finished applying.
-    fn low_watermark(&self) -> u64;
     /// Wait until memory (memtables, the commit log buffer) lets a write in
     /// ([`crate::memory::Overloaded`] after the write timeout).
     fn admit(&self) -> BoxFuture<'_, Result<()>>;
-    /// SSTables or the flushed position changed: record a manifest version.
-    fn table_changed(&self, table: TableId, change: Change) -> BoxFuture<'_, Result<()>>;
+    /// The table's SSTables changed: record them as they are by then, in a manifest version.
+    fn table_changed<'a>(&'a self, table: &'a Table, change: Change) -> BoxFuture<'a, Result<()>>;
 }
 
-pub(crate) struct Change {
-    pub sstables: Vec<SstRef>,
-    pub flushed_lsn: Option<u64>,
-    pub base_done: bool,
-    pub truncated: bool,
+/// What changed a table's SSTables.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Change {
+    /// Memtables became SSTables: the log up to them isn't needed any more.
+    Flushed,
+    /// The same rows in other SSTables.
+    Compacted,
+    /// Everything before is gone.
+    Replaced,
 }
 
 #[derive(Clone)]
@@ -185,6 +187,9 @@ pub struct Table {
     /// Another flush was asked for while one was scheduled.
     flush_requested: AtomicBool,
     compaction_scheduled: AtomicBool,
+    /// Rows left the memtables and no manifest says where they are yet. Changes with `state`
+    /// locked, or once the manifest has it.
+    unrecorded: AtomicBool,
     /// Background compaction is off for this table (`nodetool disableautocompaction`).
     auto_compaction_off: AtomicBool,
     /// Wakes a compaction waiting for its turn when compactions stop.
@@ -240,6 +245,7 @@ impl Table {
             flush_scheduled: AtomicBool::new(false),
             flush_requested: AtomicBool::new(false),
             compaction_scheduled: AtomicBool::new(false),
+            unrecorded: AtomicBool::new(false),
             auto_compaction_off: AtomicBool::new(false),
             compactions_stop: tokio::sync::Notify::new(),
             memory,
@@ -585,7 +591,8 @@ impl Table {
             }
             st.frozen.clone()
         };
-        if frozen.is_empty() {
+        // One that was given up before its SSTables were recorded: record them now.
+        if frozen.is_empty() && !self.unrecorded.load(AO::SeqCst) {
             return Ok(());
         }
         for m in &frozen {
@@ -605,27 +612,61 @@ impl Table {
                     next.sstables.push(s.clone());
                 }
                 *st = Arc::new(next);
+                self.unrecorded.store(true, AO::SeqCst);
             }
             self.metrics.flushes.fetch_add(1, AO::Relaxed);
         }
-        self.record(true, false).await?;
+        self.record(Change::Flushed).await?;
         self.schedule_compaction();
         Ok(())
     }
 
-    /// The flushed position: writes below it are all in SSTables (or were discarded).
-    fn flushed_lsn(&self, host: &dyn TableHost) -> u64 {
-        let w = host.low_watermark();
-        let st = self.state();
-        let unflushed = st.memtables().map(|m| m.min_lsn()).min().unwrap_or(u64::MAX);
-        w.min(unflushed).saturating_sub(1)
+    async fn record(&self, change: Change) -> Result<()> {
+        let Some(host) = self.host() else { return Ok(()) };
+        #[cfg(test)]
+        crate::failpoint::turn(&format!("record:{}:{change:?}", self.owner)).await;
+        host.table_changed(self, change).await
     }
 
-    async fn record(&self, flushed: bool, truncated: bool) -> Result<()> {
-        let Some(host) = self.host() else { return Ok(()) };
-        let flushed_lsn = flushed.then(|| self.flushed_lsn(&*host));
-        let sstables = self.state().sstables.iter().map(|s| sst_ref(s)).collect();
-        host.table_changed(self.id, Change { sstables, flushed_lsn, base_done: flushed, truncated }).await
+    /// Write the table as it is now into its manifest entry. Called with the manifest locked: of two
+    /// changes at once, the one written last has both. Every write below `watermark` had been
+    /// applied before the call.
+    pub(crate) fn note_in(&self, e: &mut crate::manifest::TableEntry, change: Change, watermark: u64, now_ms: i64) {
+        let st = self.state.read();
+        e.sstables = st.sstables.iter().map(|s| sst_ref(s)).collect();
+        if change == Change::Compacted {
+            return;
+        }
+        // Writes below this are all in the SSTables, or were discarded.
+        let unflushed = st.memtables().map(|m| m.min_lsn()).min().unwrap_or(u64::MAX);
+        e.flushed_lsn = e.flushed_lsn.max(watermark.min(unflushed).saturating_sub(1));
+        e.base_done = true;
+        if change == Change::Replaced {
+            e.truncated_ms = Some(now_ms);
+        }
+        self.unrecorded.store(false, AO::SeqCst);
+    }
+
+    /// Whether every row is in an SSTable the manifest has.
+    pub(crate) fn all_recorded(&self) -> bool {
+        let st = self.state.read();
+        st.frozen.is_empty() && st.active.is_empty() && !self.unrecorded.load(AO::SeqCst)
+    }
+
+    /// Swap in what a bulk load wrote; what was there before.
+    pub(crate) fn take_in(&self, sstables: &[Arc<SsTable>], replace: bool) -> TableState {
+        let mut st = self.state.write();
+        let old = (**st).clone();
+        let mut next = if replace {
+            let opts = self.opts.read();
+            self.unrecorded.store(true, AO::SeqCst);
+            TableState { active: Arc::new(Memtable::accounted(opts.comparator.clone(), opts.reconcile, self.memory.clone())), frozen: Vec::new(), sstables: Vec::new() }
+        } else {
+            old.clone()
+        };
+        next.sstables.extend(sstables.iter().cloned());
+        *st = Arc::new(next);
+        old
     }
 
     async fn write_memtable(&self, m: &Arc<Memtable>, opts: &TableOptions, run: u64) -> Result<Option<Arc<SsTable>>> {
@@ -695,6 +736,7 @@ impl Table {
                 frozen: Vec::new(),
                 sstables: Vec::new(),
             });
+            self.unrecorded.store(true, AO::SeqCst);
             old
         };
         for m in old.memtables() {
@@ -703,7 +745,7 @@ impl Table {
         for s in &old.sstables {
             self.env.cache.forget(s.uid);
         }
-        self.record(true, true).await
+        self.record(Change::Replaced).await
     }
 
     // ---- compaction ----
@@ -858,7 +900,7 @@ impl Table {
         }
         self.metrics.compactions.fetch_add(1, AO::Relaxed);
         self.metrics.expired_sstables_dropped.fetch_add(expired.len() as u64, AO::Relaxed);
-        self.record(false, false).await
+        self.record(Change::Compacted).await
     }
 
     /// Merge, purge and write (on the blocking pool).

@@ -357,6 +357,29 @@ async fn failed_manifest_writes_are_retried_and_ddl_survives_a_crash() {
 }
 
 #[tokio::test]
+async fn a_branch_that_fails_halfway_leaves_nothing_in_storage() {
+    let objects = crate::test_objects("life-half-branch");
+    let clock = TestClock::new(1_000_000);
+    let s = store(&objects, &clock).await;
+    let db = s.open("hbparent", DbConfig::default()).await.unwrap();
+    db.table(T1, TableOptions::default()).await.unwrap();
+    fill(&db, T1, 0..10, "kept").await;
+    // The branch's manifest is stored, its numbered copy isn't.
+    let armed = manifest::version_key("hbchild", 1);
+    failpoint::arm(&armed);
+    assert!(s.branch("hbparent", "hbchild", None).await.is_err());
+    failpoint::disarm(&armed);
+    assert_eq!(objects.list("nosql/db/hbchild/").await.unwrap(), Vec::new());
+    // Another one of the same name isn't touched by a branch that's refused.
+    s.branch("hbparent", "hbchild", None).await.unwrap();
+    assert!(s.branch("hbparent", "hbchild", None).await.unwrap_err().to_string().contains("already exists"));
+    let child = s.open("hbchild", DbConfig::default()).await.unwrap();
+    child.table(T1, TableOptions::default()).await.unwrap();
+    assert_eq!(values(&child, T1).await.len(), 10);
+    assert_eq!(values(&db, T1).await.len(), 10);
+}
+
+#[tokio::test]
 async fn garbage_collection_ages_candidates_and_keeps_unlisted_log_segments() {
     let objects = crate::test_objects("life-gc");
     let clock = TestClock::new(1_000_000);

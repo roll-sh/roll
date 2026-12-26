@@ -263,7 +263,8 @@ aware_port=${flag[native-shard-aware-transport-port]:-19042}
 export ROLL_NOSQL_CQL=${ROLL_NOSQL_CQL:-0.0.0.0:$cql_port}
 export ROLL_NOSQL_CQL_SHARD_AWARE=${ROLL_NOSQL_CQL_SHARD_AWARE:-0.0.0.0:$aware_port}
 export ROLL_NOSQL_ALTERNATOR=${ROLL_NOSQL_ALTERNATOR:-${flag[alternator-address]:-0.0.0.0}:${flag[alternator-port]:-8000}}
-export ROLL_NOSQL_REST=${ROLL_NOSQL_REST:-${flag[api-address]:-0.0.0.0}:${flag[api-port]:-10000}}
+# As ScyllaDB binds it: this port asks no password, so other containers reach it only with --api-address.
+export ROLL_NOSQL_REST=${ROLL_NOSQL_REST:-${flag[api-address]:-127.0.0.1}:${flag[api-port]:-10000}}
 export ROLL_NOSQL_METRICS=${ROLL_NOSQL_METRICS:-${flag[prometheus-address]:-0.0.0.0}:${flag[prometheus-port]:-9180}}
 if [[ -n ${flag[alternator-https-port]:-} ]]; then
   if [[ -n ${ROLL_NOSQL_TLS_CERT:-} ]]; then
