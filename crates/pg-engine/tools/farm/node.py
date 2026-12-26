@@ -24,7 +24,7 @@ PG_PORT, SHARDS = int(os.environ.get("FARM_PORT", 6000)), int(os.environ.get("FA
 TURN, ENGINE_AGE, MAX_RSS_MB, MAX_DATA_MB = int(os.environ.get("FARM_TURN", 240)), 3600, 2600, 250
 # How often an area comes up. (The sets with one answer a build run once, see ONCE.)
 AREAS = {"everyday": 14, "classes": 4, "constructs": 5, "dml": 4, "passed": 3, "nested": 3, "joins": 3, "wide": 4, "ctes": 2, "images": 3, "kept": 4, "owners": 12,
-         "types": 6, "nodes": 5, "ddl": 3, "beside": 4, "unique": 1,
+         "types": 6, "nodes": 5, "ddl": 3, "beside": 4, "rights": 5, "unique": 1,
          "writers": 3}
 ONCE = ["policies"]  # (On machine 1, or where FARM_ONCE is set.)
 ENV = {**os.environ, "ICU_DATA": FARM + "/pg/icu/78.1", "LANG": "C", "PYTHONDONTWRITEBYTECODE": "1", "PATH": FARM + "/pg/bin:" + os.environ["PATH"],
@@ -190,7 +190,7 @@ def command(area, port, seed, secs, out):
         return py + [TOOLS + "/random-joins.py", "--ports", f"{PG_PORT},{port}", f"{seed}-{seed + 999}", "--seconds", str(secs), "--shapes", area, "--n", "150", "--keep", out]
     if area in ("kept", "owners"):
         return py + [f"{rq}/{area}.py", str(port), str(seed), str(secs), out]
-    if area in ("ddl", "beside", "unique", "writers"):
+    if area in ("ddl", "beside", "rights", "unique", "writers"):
         return py + [rs + "/run.py", str(port), area, str(seed), str(secs), out]
     if area == "policies":
         return py + [rs + "/policies.py", str(port), out]

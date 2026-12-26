@@ -19,7 +19,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 RANK = {"died": 0, "crash": 0, "damage": 1, "hang": 2, "broke": 2, "rows": 3, "state": 4, "internal": 5, "diverge": 6, "order": 7, "error": 8, "slow": 9}
 WORD = {"died": "server dies", "crash": "connection lost", "damage": "catalog or index broken", "hang": "hang", "rows": "wrong rows", "state": "another state after", "internal": "internal error (XX000)",
         "diverge": "another answer or wait", "order": "wrong order", "error": "error", "slow": "slow", "broke": "a turn ended early or compared too little"}
-SESSIONS = ("ddl", "beside")
+SESSIONS = ("ddl", "beside", "rights")
 
 
 def bare(m):
