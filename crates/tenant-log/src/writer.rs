@@ -758,7 +758,9 @@ impl Inner {
         let Some(mut l) = self.tenants.remove(id) else { return };
         self.away -= l.back(self.round);
         let sent = self.slots.iter().flat_map(|s| &s.load.batches).filter(|b| b.handle == l.handle && b.last >= b.first).map(|b| b.last).max();
-        let maybe = l.trying.max(sent.filter(|_| !fenced).unwrap_or(0));
+        // Also what is stored behind a frame that is on its way again.
+        let stored = l.early.values().next_back().map(|p| p.last);
+        let maybe = l.trying.max(sent.max(stored).filter(|_| !fenced).unwrap_or(0));
         l.status.send_modify(|s| (s.gone, s.maybe) = (true, maybe));
         self.unstored -= l.waiting.iter().map(|b| b.raw.len()).sum::<usize>();
         for b in self.pending.remove(id).into_iter().flatten() {

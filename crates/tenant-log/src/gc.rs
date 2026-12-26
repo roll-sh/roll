@@ -46,6 +46,8 @@ struct LogBook {
     segments: Side,
     /// By number of their block, from 1.
     indexes: Side,
+    /// Blocks whose index was deleted, and with it or before all segments in them.
+    gone: Ranges,
 }
 
 /// Objects of a log that are there.
@@ -363,6 +365,12 @@ impl Reader<'_> {
         let mut mine = book.logs.remove(log).unwrap_or_default();
         mine.segments.keep(segments);
         mine.indexes.keep(indexes);
+        // An upload that was given up can still arrive after what it was for is long gone.
+        let (mut late, mut late_indexes) = (Ranges::default(), mine.gone.both(indexes));
+        for s in segments.iter().filter(|s| mine.gone.contains((s - 1) / block + 1)) {
+            late.add(s, s);
+        }
+        let (segments, indexes) = (&segments.without(&late), &indexes.without(&late_indexes));
         // Also those that settled while there was no room for their notes.
         let mut open = mine.segments.open(segments, now, quarantine);
         open.extend(&segments.without(&mine.segments.read));
@@ -415,9 +423,10 @@ impl Reader<'_> {
         for b in indexes.iter().filter(|b| needs.after.is_some_and(|a| b * block > a) || touches(&needs.segments, *b)) {
             blocks.add(b, b);
         }
-        let go = (mine.segments.judge(segments, &needs.segments, now, quarantine), mine.indexes.judge(indexes, &blocks, now, quarantine));
+        late.extend(&mine.segments.judge(segments, &needs.segments, now, quarantine));
+        late_indexes.extend(&mine.indexes.judge(indexes, &blocks, now, quarantine));
         book.logs.insert(log.into(), mine);
-        Ok(go)
+        Ok((late, late_indexes))
     }
 }
 
@@ -487,6 +496,9 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<Collecte
     reader.agree(&logs, &book.doomed).await?;
     let held = reader.held;
     book.doomed.logs.retain(|log, _| !held.logs.contains_key(log));
+    for (log, (_, indexes)) in &book.doomed.logs {
+        book.logs.entry(log.clone()).or_default().gone.extend(indexes);
+    }
 
     // Keys whose time is over, by whose they are: only it and its branches can need them.
     let mut manifests = Manifests { objects, read: HashMap::new(), needs: HashMap::new(), held };

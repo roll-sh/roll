@@ -649,3 +649,40 @@ async fn storage_that_does_not_answer_is_asked_again_and_a_client_is_told() {
     assert!(began.elapsed() < Duration::from_secs(12), "{:?}", began.elapsed());
     assert_eq!(log.waiting_for(), None);
 }
+
+/// Its first frame's segment meets the fence of another tenant and goes up again; the second is stored
+/// behind it, and is not acknowledged before the first. Opened again here, both are there.
+#[tokio::test]
+async fn a_frame_stored_behind_one_on_its_way_again_is_not_told_as_lost() {
+    let b = Bucket::new(20, Faults::default());
+    let first = b.another();
+    let one = Log::start("n1", first.objects(), quick()).await.unwrap();
+    let two = node("n2", &b).await;
+    for id in [T, "sqlite/other"] {
+        one.create(id, state(0, &[]), HOUR).await.unwrap();
+    }
+    let (t, other) = (one.open(T).await.unwrap().tenant, one.open("sqlite/other").await.unwrap().tenant);
+    for t in [&t, &other] {
+        say_abc(t).await;
+    }
+    first.hold(Some("/0000000000000001.zst"));
+    other.append(&[b"lost"]).unwrap();
+    t.append(&[b"d"]).unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let second = t.append(&[b"e"]).unwrap();
+    while b.objects().list("dblog/seg/").await.unwrap().is_empty() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    two.open("sqlite/other").await.unwrap();
+    // The first goes up again as the third, and hangs there.
+    first.hold(Some("/0000000000000003.zst"));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let again = tokio::spawn({
+        let one = one.clone();
+        async move { one.open(T).await.unwrap() }
+    });
+    let told = t.durable(second).await;
+    assert!(matches!(told, Err(Error::Unknown(_))), "{told:?}");
+    first.hold(None);
+    assert_eq!(texts(&mut again.await.unwrap()).await, ["a", "b", "c", "d", "e"]);
+}

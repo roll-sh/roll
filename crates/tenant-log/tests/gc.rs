@@ -494,3 +494,33 @@ async fn what_a_tenant_needs_is_known_without_asking_for_it() {
     let now = log.stats();
     assert_eq!((now.gets - before.gets, now.lists - before.lists), (1, 1), "one for the sizes, one for this test");
 }
+
+/// A request that was given up may arrive days later, when what it was for is gone.
+#[tokio::test]
+async fn an_upload_that_arrives_after_its_segment_was_collected_is_garbage_like_any() {
+    let b = Bucket::new(15, Faults::default());
+    let log = node("n", &b, Duration::ZERO).await;
+    log.create("kv/a", state(0, &[]), Duration::ZERO).await.unwrap();
+    let t = log.open("kv/a").await.unwrap().tenant;
+    let mut last = 0;
+    for i in 0..300 {
+        last = say(&t, &i.to_string()).await;
+    }
+    let early = log.objects().list("dblog/seg/").await.unwrap().into_iter().map(|o| o.0).min().unwrap();
+    let was = log.objects().get(&early).await.unwrap().unwrap();
+    layer(&log, &t, last).await;
+    for i in 0..300 {
+        last = say(&t, &i.to_string()).await;
+    }
+    layer(&log, &t, last).await;
+    for _ in 0..4 {
+        assert_eq!(log.collect_garbage().await.unwrap().held, Vec::<String>::new());
+    }
+    assert!(!log.objects().exists(&early).await.unwrap());
+    log.objects().put(&early, was).await.unwrap();
+    for _ in 0..3 {
+        assert_eq!(log.collect_garbage().await.unwrap().held, Vec::<String>::new());
+    }
+    assert!(!log.objects().exists(&early).await.unwrap());
+    say(&t, "and on").await;
+}
