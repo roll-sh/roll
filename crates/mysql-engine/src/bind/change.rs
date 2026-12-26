@@ -338,7 +338,7 @@ impl Binder<'_> {
             f.width = b.width;
             // Whole rows are changed, and SET may read any of the others.
             f.used = (0..width).collect();
-            f.limited = limit.is_some();
+            f.limit = limit.as_ref().map(query::wanted);
             f.order = by.iter().map(|o| match o.expr.kind {
                 ExprKind::Slot(n) => Some((n, o.desc)),
                 _ => None,

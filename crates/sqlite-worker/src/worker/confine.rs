@@ -32,7 +32,7 @@ pub fn begin(limits: &Limits) -> bool {
         libc::setpriority(libc::PRIO_PROCESS as _, 0, 5);
         // SQLite keeps to `heap_bytes` by itself. This holds if it doesn't.
         // (Linux counts the threads' stacks as data, used or not. gVisor doesn't know the limit: only a test on Linux sees it wrong.)
-        let stacks = super::thread_count(limits) as u64 * super::STACK as u64;
+        let stacks = limits.servers() as u64 * super::STACK as u64;
         let memory = 2 * (limits.heap_bytes + limits.cache_bytes + limits.stage_bytes) + (256 << 20) + stacks;
         // (Addresses are also taken by what is only reserved: the stacks, the allocators' arenas.)
         let space = mapped() + memory + (3 << 30);
