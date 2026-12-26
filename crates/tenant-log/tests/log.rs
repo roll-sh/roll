@@ -686,3 +686,73 @@ async fn a_frame_stored_behind_one_on_its_way_again_is_not_told_as_lost() {
     first.hold(None);
     assert_eq!(texts(&mut again.await.unwrap()).await, ["a", "b", "c", "d", "e"]);
 }
+
+/// A fence in a quiet node's log is collected in time. If the node went on in that log it would store
+/// frames under the fence's number, and a pass that repeats what the last one did would delete them.
+#[tokio::test]
+async fn a_number_of_a_log_is_never_used_twice() {
+    let b = Bucket::new(21, Faults::default());
+    let cfg = LogConfig { quarantine: Duration::from_secs(1), ..quick() };
+    let one = Log::start("n1", b.objects(), cfg.clone()).await.unwrap();
+    let two = Log::start("n2", b.objects(), cfg).await.unwrap();
+    for id in [T, "sqlite/taken"] {
+        one.create(id, state(0, &[]), HOUR).await.unwrap();
+    }
+    let (t, taken) = (one.open(T).await.unwrap().tenant, one.open("sqlite/taken").await.unwrap().tenant);
+    // One that doesn't write to the log yet, and one that does and is taken over.
+    for s in ["a", "b"] {
+        say(&t, s).await;
+    }
+    say_abc(&taken).await;
+    say(&taken, "d").await;
+    let segments = async || b.objects().list("dblog/seg/").await.unwrap().into_iter().map(|o| o.0).collect::<Vec<_>>();
+    let before = segments().await;
+    let new = two.open("sqlite/taken").await.unwrap().tenant;
+    let fence = segments().await.into_iter().find(|k| !before.contains(k)).unwrap();
+    say(&new, "e").await;
+    new.close().await.unwrap();
+    for i in 0.. {
+        assert!(i < 60, "the fence stays");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        two.collect_garbage().await.unwrap();
+        if !b.objects().exists(&fence).await.unwrap() {
+            break;
+        }
+    }
+    for s in ["c", "d", "e"] {
+        say(&t, s).await;
+    }
+    two.collect_garbage().await.unwrap();
+    assert_eq!(texts(&mut two.open(T).await.unwrap()).await, ["a", "b", "c", "d", "e"]);
+}
+
+/// It took a dead node's tenant and hangs before it looks into the log. Meanwhile another node has the
+/// tenant, moves its frames to storage of its own, and the log is collected.
+#[tokio::test]
+async fn an_open_that_hangs_does_not_take_a_collected_log_for_an_empty_one() {
+    let b = Bucket::new(22, Faults::default());
+    let slow = b.another();
+    let cfg = LogConfig { quarantine: Duration::ZERO, ..quick() };
+    let (one, two) = (node("n1", &b).await, Log::start("n2", slow.objects(), cfg.clone()).await.unwrap());
+    let three = Log::start("n3", b.objects(), cfg).await.unwrap();
+    one.create(T, state(0, &[]), HOUR).await.unwrap();
+    let t = one.open(T).await.unwrap().tenant;
+    say_abc(&t).await;
+    for s in ["d", "e"] {
+        say(&t, s).await;
+    }
+    drop((t, one));
+    slow.hold(Some("dblog/idx"));
+    let hangs = tokio::spawn(async move { two.open(T).await.map(|o| (o, two)) });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let new = three.open(T).await.unwrap().tenant;
+    say(&new, "f").await;
+    new.close().await.unwrap();
+    for _ in 0..4 {
+        three.collect_garbage().await.unwrap();
+    }
+    assert_eq!(b.objects().list("dblog/seg/").await.unwrap(), []);
+    slow.hold(None);
+    let (mut o, _two) = hangs.await.unwrap().unwrap();
+    assert_eq!(texts(&mut o).await, ["a", "b", "c", "d", "e", "f"]);
+}

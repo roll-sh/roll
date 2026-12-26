@@ -30,11 +30,13 @@ struct Book {
     dropped: BTreeMap<String, BTreeMap<String, i64>>,
     /// Tenants to look at: when, and whether to list what is stored for them.
     look: BTreeMap<String, (i64, bool)>,
-    /// What the last pass deleted. If it died on the way, the next one goes on.
-    doomed: Doomed,
+    /// What the last pass was about to delete, segments and indexes aside. If it died on the way, the next
+    /// one judges these again.
+    doomed: BTreeSet<String>,
 }
 
-#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+/// What a pass deletes.
+#[derive(Default)]
 struct Doomed {
     keys: BTreeSet<String>,
     /// By log: segments, and blocks whose index goes.
@@ -58,8 +60,8 @@ struct Side {
     /// Nobody needs them, by when that was first found.
     unneeded: BTreeMap<i64, Ranges>,
     /// Found so again half a quarantine later. A manifest that names a log is stored within a quarter
-    /// after it was decided from which segment on, so nobody will need them any more, and
-    /// nobody has to look again.
+    /// after it was decided from which segment on, so nobody will need them any more. They are looked at
+    /// once more before they go.
     settled: BTreeMap<i64, Ranges>,
 }
 
@@ -75,18 +77,23 @@ impl Side {
     }
 
     /// Those of `there` that a pass has to look at: what isn't unneeded, and what has been for long
-    /// enough to settle.
+    /// enough to settle, or to go.
     fn open(&self, there: &Ranges, now: i64, quarantine: i64) -> Ranges {
-        let waits = self.unneeded.range(now - quarantine / 2 + 1..).map(|(_, r)| r);
-        self.settled.values().chain(waits).fold(there.clone(), |left, r| left.without(r))
+        let unneeded = self.unneeded.range(now - quarantine / 2 + 1..);
+        let settled = self.settled.range(now - quarantine + 1..);
+        unneeded.chain(settled).fold(there.clone(), |left, (_, r)| left.without(r))
     }
 
-    /// Take note of what is `needed`. Returns what goes now.
+    /// Take note of what is `needed`, as far as this pass has looked ([`Side::open`]). Returns what goes now.
     fn judge(&mut self, there: &Ranges, needed: &Ranges, now: i64, quarantine: i64) -> Ranges {
         let mut new = self.settled.values().fold(there.without(needed), |left, r| left.without(r));
         self.unneeded.retain(|_, r| {
             *r = r.without(needed);
             new = new.without(r);
+            !r.is_empty()
+        });
+        self.settled.retain(|_, r| {
+            *r = r.without(needed);
             !r.is_empty()
         });
         if !new.is_empty() {
@@ -100,7 +107,7 @@ impl Side {
         for r in self.settled.range(..=now - quarantine).map(|(_, r)| r) {
             go.extend(&r.both(&self.read));
         }
-        // (If this pass dies the next one deletes them: they are among the doomed.)
+        // If this pass dies they are as any that nobody has looked at.
         self.keep(&there.without(&go));
         go
     }
@@ -365,17 +372,17 @@ impl Reader<'_> {
         let mut mine = book.logs.remove(log).unwrap_or_default();
         mine.segments.keep(segments);
         mine.indexes.keep(indexes);
-        // An upload that was given up can still arrive after what it was for is long gone.
-        let (mut late, mut late_indexes) = (Ranges::default(), mine.gone.both(indexes));
-        for s in segments.iter().filter(|s| mine.gone.contains((s - 1) / block + 1)) {
-            late.add(s, s);
-        }
-        let (segments, indexes) = (&segments.without(&late), &indexes.without(&late_indexes));
         // Also those that settled while there was no room for their notes.
         let mut open = mine.segments.open(segments, now, quarantine);
         open.extend(&segments.without(&mine.segments.read));
         let indexed = indexes.last().unwrap_or(0) * block;
-        if let Some(s) = open.iter().take_while(|s| *s <= indexed).find(|s| !indexes.contains((s - 1) / block + 1)) {
+        // What no index describes: the end of the log, and what is there of blocks whose index went (a pass
+        // died just then, or an upload that was given up arrived days late).
+        let (mut bare, mut lost) = (open.after(indexed), None);
+        for s in open.iter().take_while(|s| *s <= indexed).filter(|s| !indexes.contains((s - 1) / block + 1)) {
+            if mine.gone.contains((s - 1) / block + 1) { bare.add(s, s) } else { lost = lost.or(Some(s)) }
+        }
+        if let Some(s) = lost {
             self.held.log(log, format!("the index of its segment {s} is gone, and that alone says who needs it"));
             book.logs.insert(log.into(), mine);
             return Ok(Default::default());
@@ -394,8 +401,7 @@ impl Reader<'_> {
             }
         }
         drop(read);
-        // Those that no index describes yet.
-        let read: Vec<u64> = open.after(indexed).iter().collect();
+        let read: Vec<u64> = bare.iter().collect();
         let mut read = futures::stream::iter(read).map(|seq| async move { anyhow::Ok((seq, segment::read_header(objects, &segment_key(log, seq)).await?.0)) }).buffer_unordered(AT_ONCE);
         while let Some(r) = read.next().await {
             let (seq, header) = r?;
@@ -423,10 +429,9 @@ impl Reader<'_> {
         for b in indexes.iter().filter(|b| needs.after.is_some_and(|a| b * block > a) || touches(&needs.segments, *b)) {
             blocks.add(b, b);
         }
-        late.extend(&mine.segments.judge(segments, &needs.segments, now, quarantine));
-        late_indexes.extend(&mine.indexes.judge(indexes, &blocks, now, quarantine));
+        let go = (mine.segments.judge(segments, &needs.segments, now, quarantine), mine.indexes.judge(indexes, &blocks, now, quarantine));
         book.logs.insert(log.into(), mine);
-        Ok((late, late_indexes))
+        Ok(go)
     }
 }
 
@@ -468,7 +473,7 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<Collecte
         None => Default::default(),
     };
     let mut book = before.clone();
-    std::mem::take(&mut book.doomed).delete(objects).await?;
+    let mut doomed = Doomed::default();
 
     // The logs are listed before any manifest is read: a manifest that names one later does so from
     // after the last segment listed here.
@@ -490,26 +495,33 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<Collecte
     for (log, (segments, indexes)) in &logs {
         let go = reader.log(log, segments, indexes, &mut book, now, quarantine).await?;
         if !go.0.is_empty() || !go.1.is_empty() {
-            book.doomed.logs.insert(log.clone(), go);
+            doomed.logs.insert(log.clone(), go);
         }
     }
-    reader.agree(&logs, &book.doomed).await?;
+    reader.agree(&logs, &doomed).await?;
     let held = reader.held;
-    book.doomed.logs.retain(|log, _| !held.logs.contains_key(log));
-    for (log, (_, indexes)) in &book.doomed.logs {
+    doomed.logs.retain(|log, _| !held.logs.contains_key(log));
+    for (log, (_, indexes)) in &doomed.logs {
         book.logs.entry(log.clone()).or_default().gone.extend(indexes);
     }
 
     // Keys whose time is over, by whose they are: only it and its branches can need them.
     let mut manifests = Manifests { objects, read: HashMap::new(), needs: HashMap::new(), held };
-    let mut due: Vec<(String, Vec<String>)> = Vec::new();
+    // Those of the last pass once more: it may not have got to them.
+    let again = std::mem::take(&mut book.doomed);
+    let mut due: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for k in &again {
+        if let Some((id, ..)) = parse_key(k) {
+            due.entry(id.into()).or_default().push(k.clone());
+        }
+    }
     book.dropped.retain(|id, keys| {
         let over: Vec<String> = keys.iter().filter(|(_, at)| **at <= old).map(|(k, _)| k.clone()).collect();
         for k in &over {
             keys.remove(k);
         }
         if !over.is_empty() {
-            due.push((id.clone(), over.into_iter().map(|k| format!("{TENANTS}{id}/{k}")).collect()));
+            due.entry(id.clone()).or_default().extend(over.into_iter().map(|k| format!("{TENANTS}{id}/{k}")));
         }
         !keys.is_empty()
     });
@@ -538,7 +550,7 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<Collecte
                 let Some((owner, ..)) = parse_key(&k) else { continue };
                 match manifests.needs(owner).await? {
                     Some(needs) if needs.contains(&k) => {}
-                    Some(_) => _ = book.doomed.keys.insert(k),
+                    Some(_) => _ = doomed.keys.insert(k),
                     None => book.drop(k, now),
                 }
             }
@@ -573,7 +585,7 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<Collecte
             let (stay, go): (Vec<&String>, Vec<&String>) = own.partition(|k| needs.contains(*k));
             if !go.is_empty() {
                 book.look(&id, now, false);
-                book.doomed.keys.extend(go.into_iter().cloned());
+                doomed.keys.extend(go.into_iter().cloned());
             } else if stay.is_empty() && children.is_empty() {
                 // Notes of branches that are gone as well.
                 let mut rest: Vec<String> = listed.into_iter().map(|(k, _)| k).filter(|k| *k != manifest_key(&id)).collect();
@@ -621,15 +633,15 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<Collecte
         book.look(&id, now, false);
     }
 
-    let wrong: Vec<(String, String)> = manifests.read.iter().filter_map(|(id, m)| Some((id, m.as_ref()?.0.keys().into_iter().find(|k| book.doomed.keys.contains(k))?))).map(|(id, k)| (id.clone(), k)).collect();
+    let wrong: Vec<(String, String)> = manifests.read.iter().filter_map(|(id, m)| Some((id, m.as_ref()?.0.keys().into_iter().find(|k| doomed.keys.contains(k))?))).map(|(id, k)| (id.clone(), k)).collect();
     for (id, k) in wrong {
         manifests.held.tenant(&id, format!("it needs {k}, which its owner doesn't know"));
     }
     // Whoever can't be told about is looked at in every pass, and nothing that it may need goes.
     let kept = manifests.kept().await?;
     let of = |key: &str| parse_key(key).is_some_and(|k| kept.contains(k.0));
-    let (stay, go): (BTreeSet<String>, BTreeSet<String>) = std::mem::take(&mut book.doomed.keys).into_iter().partition(|k| of(k));
-    book.doomed.keys = go;
+    let (stay, go): (BTreeSet<String>, BTreeSet<String>) = std::mem::take(&mut doomed.keys).into_iter().partition(|k| of(k));
+    doomed.keys = go;
     for k in stay {
         book.drop(k, now);
     }
@@ -642,7 +654,8 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<Collecte
     let held: Vec<String> = held.tenants.iter().chain(&held.logs).map(|(of, why)| format!("{of}: {why}")).take(100).collect();
 
     // First what is known, then what follows from it.
-    let gone = book.doomed.count() + removed.len() as u64;
+    book.doomed = doomed.keys.difference(&again).cloned().collect();
+    let gone = book.doomed.len() as u64 + doomed.logs.values().map(|(s, i)| s.len() + i.len()).sum::<u64>() + removed.len() as u64;
     let next_ms = book.next(now, quarantine);
     if book != before && objects.put_if(BOOK, segment::pack_json(&book)?, version.as_ref()).await?.is_none() {
         return Err(Error::Storage(anyhow::anyhow!("garbage is being collected elsewhere")));
@@ -653,7 +666,7 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<Collecte
             tracing::warn!(tenant = id, error = %e, "dropping history past its retention failed");
         }
     }
-    book.doomed.delete(objects).await?;
+    doomed.delete(objects).await?;
     for (rest, manifest) in removed {
         // Another pass may have been faster, and the name be in use again.
         let still = objects.get(&manifest).await?.is_some_and(|raw| serde_json::from_slice::<Manifest>(&raw).is_ok_and(|m| m.deleted_ms.is_some()));
@@ -667,14 +680,7 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<Collecte
 }
 
 impl Doomed {
-    fn count(&self) -> u64 {
-        self.keys.len() as u64 + self.logs.values().map(|(s, i)| s.len() + i.len()).sum::<u64>()
-    }
-
     async fn delete(self, objects: &Objects) -> anyhow::Result<()> {
-        if self.count() == 0 {
-            return Ok(());
-        }
         let block = tuning().block;
         let logs = self.logs.into_iter().flat_map(move |(log, (segments, blocks))| {
             let of = log.clone();

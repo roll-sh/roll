@@ -65,13 +65,14 @@
 //! tenants of one log at a time share their fences and what they read of it.
 //!
 //! *A fence goes some time, its meaning doesn't.* It is deleted a quarantine after nobody needs it to
-//! read by, and an owner that was quiet since would find number `k` free. So a log counts only as
-//! long as it goes on: if it stored nothing for a quarter of the quarantine, by whichever of this
-//! process's steady and wall clocks says more ([`tuning::Moment`]: one stands still in a suspended
-//! machine, the other may be set back), every tenant that isn't on its way there commits into its manifest again, whose swap
-//! decides, and names the log anew; and what is stored more than half a quarantine after the upload
-//! before it began isn't acknowledged, and the log gives all its tenants up. The other quarter is
-//! what the clocks of two nodes that collect garbage may differ.
+//! read by, and number `k` would be free again. An owner that was quiet since could acknowledge there
+//! what nobody will ever read. So a log goes on only as long as it goes on: if it stored nothing for a
+//! quarter of the quarantine, by whichever of this process's steady and wall clocks says more
+//! ([`tuning::Moment`]: one stands still in a suspended machine, the other may be set back), or gave a
+//! segment up, the process starts a log of a new name. Every tenant commits into its manifest again,
+//! whose swap decides, and names that one. What is stored more than half a quarantine after the upload
+//! before it began isn't acknowledged, and the log and all its tenants are given up. The other quarter
+//! is what the clocks of two nodes may differ.
 //!
 //! *A lost answer.* An owner that finds another's mark in the manifest may have written before that one
 //! without hearing of it. So every manifest has the last mark of each of the eight owners before: if
@@ -130,6 +131,25 @@
 //!   it began.
 //! - *A deleted tenant's* manifest stays, without a state, until nothing branched from it exists.
 //!
+//! **Nothing is deleted on the word of the past alone.** What an earlier pass found is why this one looks,
+//! and says since when. That something isn't needed is what this pass has read itself: the manifests, and
+//! for a segment its entry in the index or its own header. If a pass dies after it wrote the book, what
+//! it hadn't deleted yet is found again, and judged again.
+//!
+//! # No key comes back
+//!
+//! A key that is deleted and written again could be deleted for what it was. So, for every key there is:
+//!
+//! | Key | Why it is never written again, or what if it is |
+//! | --- | --- |
+//! | `seg/<log>/<number>` | A log's name has 64 random bits and is this process's alone. Its writer uses each number once: where a fence was, it meets that, or has left the log before the fence can be gone. Two fences may take turns at one number of a dead log, but the end of a log isn't deleted while a manifest names it from before. An upload that was given up may arrive late: it is judged as any segment that is new. |
+//! | `idx/<log>/<number>` | One task writes it, and again only with the same bytes. Late, it is judged as one that is new. |
+//! | `gc/book.zst` | Only ever swapped for the version that was read. Deleted by hand, it costs the notes it had. |
+//! | `t/<tenant>/manifest.json` | Swapped, or created where nothing is. A deleted tenant's stays until nothing needs it; then the name is free, and who takes it begins with an epoch (the time) later than all before it. A swap that arrives late finds another version, or nothing. |
+//! | `t/<tenant>/o/…` | [`Tenant::new_key`] gives it out: the time, 32 random bits for each handle, and a count. A product writes no other. Sent twice, the bytes are the same. |
+//! | `t/<tenant>/h/…` | The time and 64 random bits, for one object. |
+//! | `t/<tenant>/b/<branch>` | Written again if a branch's name is used again. The new one looks for it after its manifest is stored, and puts it back if the old one's end took it along. |
+//!
 //! # What has to agree
 //!
 //! Who needs an object is written where it's needed, and found from where it lies. For each such pair,
@@ -154,8 +174,7 @@
 //! - *of a tenant*: nothing of its own, and nothing of those it was branched from, step by step, since
 //!   a branch needs only what is its own or its ancestors'. Nor of a tenant that has such a branch.
 //!
-//! ([`Collected::held`] says what and why. What an earlier pass has found and written down is deleted at
-//! the start of the next, if that one died before it could.)
+//! ([`Collected::held`] says what and why.)
 //!
 //! # What it costs while nothing happens
 //!
@@ -327,44 +346,58 @@ impl Log {
         let turn = self.turn(id);
         let _turn = turn.lock.lock().await;
         self.evict(id, None);
-        let started = self.started();
         let (mark, mut tries, mut found) = (rand::random::<u64>(), 0, Some(found));
-        let (mut m, version, claimed) = loop {
+        let (m, version, claimed) = loop {
+            let started = self.started();
             let (m, version) = manifest::read(self.objects(), id).await?;
             if let Some(found) = found.take() {
                 found(&m.state);
             }
-            if m.wrote == mark {
-                break (m, version, true);
-            }
-            if m.run.as_ref().is_none_or(|r| r.log == self.name()) {
-                break (m, version, false);
-            }
-            let mut next = m;
-            next.next_owner();
-            (next.wrote, next.made) = (mark, rand::random());
-            match self.objects().put_if(&manifest::manifest_key(id), next.json()?, Some(&version)).await {
-                Ok(Some(version)) => break (next, version, true),
-                // Someone wrote it meanwhile.
-                Ok(None) if tries < 100 => {}
-                Err(_) if tries < 5 => tokio::time::sleep(Duration::from_millis(50 << tries)).await,
-                Ok(None) => return Err(Error::Storage(anyhow::anyhow!("{id} is being opened over and over"))),
-                Err(e) => return Err(e.into()),
-            }
-            tries += 1;
-        };
-        if let Some(run) = m.run.clone() {
-            let new = if run.log == self.name() {
-                self.resolved(started).await;
-                self.reader(&run.log).read(id, &run).await?
+            // It names a log that this process writes to, or none: nobody has to be kept from writing.
+            let ours = m.run.as_ref().is_none_or(|r| *r.log == *self.name());
+            let (mut m, version, claimed) = if ours || m.wrote == mark {
+                let claimed = m.wrote == mark;
+                (m, version, claimed)
             } else {
-                self.reader(&run.log).seal(id, &run, m.epoch).await?
+                let mut next = m;
+                next.next_owner();
+                (next.wrote, next.made) = (mark, rand::random());
+                let put = self.objects().put_if(&manifest::manifest_key(id), next.json()?, Some(&version)).await;
+                tries += 1;
+                match put {
+                    Ok(Some(version)) => (next, version, true),
+                    // Someone wrote it meanwhile.
+                    Ok(None) if tries < 100 => continue,
+                    Err(_) if tries < 6 => {
+                        tokio::time::sleep(Duration::from_millis(50 << tries)).await;
+                        continue;
+                    }
+                    Ok(None) => return Err(Error::Storage(anyhow::anyhow!("{id} is being opened over and over"))),
+                    Err(e) => return Err(e.into()),
+                }
             };
+            let Some(run) = m.run.clone() else { break (m, version, claimed) };
+            let new = if ours && !claimed {
+                self.resolved(started).await;
+                self.reader(&run.log).read(id, &run).await
+            } else {
+                self.reader(&run.log).seal(id, &run, m.epoch).await
+            };
+            // That may have taken any time. If someone else had the tenant meanwhile and stored a state, what
+            // it had in the log may be gone, and what was read there be too little.
+            if self.objects().version(&manifest::manifest_key(id)).await?.as_ref() != Some(&version) {
+                tries += 1;
+                if tries >= 100 {
+                    return Err(Error::Storage(anyhow::anyhow!("{id} is being opened over and over")));
+                }
+                continue;
+            }
             let end = m.end();
-            reader::join(&mut m.pieces, end, new)?;
+            reader::join(&mut m.pieces, end, new?)?;
             // Its owner may have died between storing an object and naming it.
             drop(self.note(Note { tenant: id.into(), ms: now_ms(), keys: Vec::new(), search: true }));
-        }
+            break (m, version, claimed);
+        };
         let id: Arc<str> = id.into();
         let state = m.state.clone();
         let pieces = m.pieces.iter().filter(|p| p.last > state.covered).cloned().collect();
@@ -399,7 +432,7 @@ impl Log {
             let Some(run) = m.run.clone() else { return Ok(m) };
             let end = m.end();
             // If it's open here: what it has stored since the manifest, unless that was written just now.
-            let here = self.fresh_of(id, run.epoch).filter(|f| run.log == self.name() && f.first().is_none_or(|p| p.first <= end + 1));
+            let here = self.fresh_of(id, run.epoch).filter(|f| *run.log == *self.name() && f.first().is_none_or(|p| p.first <= end + 1));
             let remote = here.is_none();
             let read = match here {
                 Some(fresh) => Ok(fresh),

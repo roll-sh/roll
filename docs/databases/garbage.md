@@ -26,6 +26,16 @@ stays in the bucket if it's among them. There is no hurry of hours, but don't le
 **Don't delete anything by hand, and don't delete the book** (`dblog/gc/book.zst`): the next pass then
 finds again what the last ones knew, but notes in segments that are gone are lost.
 
+**Don't put an old `manifest.json` back over one that is readable.** It is the database: every commit since
+that version would be undone, and what those let go of may be gone. A database goes back to a moment
+only through its own restore.
+
+If something must be removed by hand all the same (a log that is held for good, say), be sure first that
+no manifest names it: read `dblog/t/<product>/<database>/manifest.json` of **every** database, those in
+the trash and deleted ones included, and look for the log's name in `run.log` and in `pieces`. Do it
+while no node runs that wrote to the log, and look again after: a manifest may name it a moment
+later. A log that some manifest names is part of that database.
+
 1. Read `why`. It begins with the tenant or the log.
 2. Find out how that came about before you change anything. Something deleted from the bucket by hand, a
    lifecycle rule on it, a copy of the bucket that isn't whole, or a bug in `tenant-log`.
@@ -35,7 +45,7 @@ finds again what the last ones knew, but notes in segments that are gone are los
 | --- | --- |
 | `the index of its segment … is gone`, `… index … is gone` | Restore `dblog/idx/<log>/<number>.zst` from the bucket's versions. If it has none, that log stays as it is for good: it costs its storage and nothing else. |
 | `it needs segment …, which is gone`, `it needs …, which is gone` (or `unreadable`) | That database has lost data. Restore the object from the bucket's versions. If there are none, restore the database to a moment before (it may work, history has its own objects), and purge the damaged one. |
-| `its manifest is unreadable` | The same for `dblog/t/<database>/manifest.json`: its last version that is readable. |
+| `its manifest is unreadable` | The one case for an older version of `dblog/t/<database>/manifest.json`: the last that is readable. Commits after it are lost, so compare its time with the database's last use, and tell its owner. |
 | `it was branched from …, which doesn't know that` | Put an empty object at `dblog/t/<parent>/b/<branch>`. If the parent's manifest is gone too, the branch may have lost what they shared: open it and read it whole. |
 | `it has frames in segments, but names no log`, `… which nothing else says`, `… which its owner doesn't know` | A bug. Keep the manifest (`dblog/t/<database>/manifest.json`) and the book, and tell whoever works on `tenant-log`. |
 

@@ -195,12 +195,12 @@ impl Shared {
                 let put = self.log.twice(data.len(), || self.log.objects().put_if(&key, data.clone(), Some(&held.version)));
                 let failed = match put.await {
                     Ok(Some(version)) => {
-                        self.stored(held, m, version, asked);
+                        self.stored(held, m, version);
                         return Ok(());
                     }
                     Ok(None) => match manifest::read_any(self.log.objects(), &self.id).await {
                         Ok(Some((now, version))) if now.deleted_ms.is_none() && now.wrote == mark => {
-                            self.stored(held, now, version, asked);
+                            self.stored(held, now, version);
                             return Ok(());
                         }
                         Ok(Some((now, version))) if now.deleted_ms.is_none() && held.wrote(&now) => {
@@ -248,9 +248,9 @@ impl Shared {
         self.fenced()
     }
 
-    fn stored(&self, held: &mut Held, m: Manifest, version: ObjectVersion, asked: Moment) {
+    fn stored(&self, held: &mut Held, m: Manifest, version: ObjectVersion) {
         self.spare.named(m.keys());
-        self.log.wrote(&self.id, self.handle, &m, asked);
+        self.log.wrote(&self.id, self.handle, &m);
         (held.m, held.version, held.claimed) = (m, version, true);
         held.tried.clear();
     }
@@ -259,7 +259,7 @@ impl Shared {
     /// log: nothing is left to do when the tenant sleeps, or for its next owner to look for.
     async fn build(&self, m: &mut Manifest, swaps: u32, step: &Step) -> Result<()> {
         let (log, id) = (&self.log, &*self.id);
-        let named = |after| Some(Run { log: log.name().into(), after, epoch: 0 });
+        let named = |(log, after): (Arc<str>, u64)| Some(Run { log: log.to_string(), after, epoch: 0 });
         let mut run = None;
         match step {
             Step::Commit(batches) => {
@@ -281,7 +281,7 @@ impl Shared {
                 if !log.leave(id, self.handle)? {
                     // Later segments than this one say that the tenant is in the log.
                     let after = log.naming(id, self.handle, m.epoch)?;
-                    log.resolved(after).await;
+                    log.resolved(log.started()).await;
                     let (fresh, gap) = log.fresh(id, self.handle)?;
                     m.extend(fresh);
                     // A frame before one of those is on its way again: all are looked for where they were.
