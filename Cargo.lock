@@ -6233,6 +6233,7 @@ dependencies = [
  "kv-store",
  "libc",
  "mysql-engine",
+ "mysql-parser",
  "mysql-proto",
  "mysql-types",
  "mysql_async",
@@ -6249,6 +6250,7 @@ dependencies = [
  "tokio-rustls 0.26.6",
  "tokio-util",
  "tracing",
+ "zstd 0.14.3",
 ]
 
 [[package]]
@@ -9675,6 +9677,8 @@ dependencies = [
  "serde",
  "serde_json",
  "sqlite-control",
+ "sqlite-store",
+ "sqlite-worker",
  "stream-broker",
  "tasks",
  "tempfile",
@@ -11302,9 +11306,12 @@ name = "sqlite-control"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "code-sql",
+ "futures",
  "hex",
+ "parking_lot",
  "pg-storage",
  "roll-auth",
  "roll-cluster",
@@ -11313,6 +11320,8 @@ dependencies = [
  "serde",
  "serde_json",
  "sqlite-server",
+ "sqlite-store",
+ "sqlite-worker",
  "tempfile",
  "tenant-control",
  "tenant-log",
@@ -11331,6 +11340,8 @@ dependencies = [
  "bytes",
  "futures",
  "http-body-util",
+ "hyper 1.12.0",
+ "hyper-util",
  "object_store",
  "parking_lot",
  "pg-storage",
@@ -11347,6 +11358,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite 0.30.0",
+ "tracing",
 ]
 
 [[package]]
@@ -11412,6 +11424,7 @@ dependencies = [
  "tenant-log",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

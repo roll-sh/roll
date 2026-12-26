@@ -23,6 +23,11 @@ impl Packets {
         Packets { seq, ..Packets::default() }
     }
 
+    /// Bytes of a payload that isn't whole, beside those still in the buffer.
+    pub fn held(&self) -> usize {
+        self.partial.capacity()
+    }
+
     /// The next whole payload in `buf`, of at most `max` bytes (`max_allowed_packet`); `None`
     /// when more bytes are needed. A packet that is too large is refused by its header, before
     /// its bytes come.

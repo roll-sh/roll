@@ -3,17 +3,26 @@
 
 use crate::Limits;
 
-/// First thing in the nursery: what its workers have from it.
-pub fn begin(limits: &Limits) {
+/// First thing in the nursery: what its workers have from it. False: something of it can't be had, and nothing may run.
+pub fn begin(limits: &Limits) -> bool {
     unsafe {
         // Whatever rolld left open.
         #[cfg(target_os = "linux")]
-        libc::syscall(libc::SYS_close_range, 3, u32::MAX, 0);
-        if libc::geteuid() == 0 {
-            // nobody
-            libc::setgroups(0, std::ptr::null());
-            libc::setgid(65534);
-            libc::setuid(65534);
+        if libc::syscall(libc::SYS_close_range, 3, u32::MAX, 0) != 0 {
+            // (Older kernels don't know it.)
+            (3..4096).for_each(|fd| _ = libc::close(fd));
+        }
+        // When the node runs out of memory, the kernel ends a worker, not rolld. (Not fatal: some sandboxes don't have it.)
+        #[cfg(target_os = "linux")]
+        let _ = std::fs::write("/proc/self/oom_score_adj", "1000");
+        // A crash ends the process at once. (Rust's own handler puts this back only when it's called, which `lock` doesn't let it:
+        // the crash would happen again and again.)
+        for signal in [libc::SIGSEGV, libc::SIGBUS] {
+            libc::signal(signal, libc::SIG_DFL);
+        }
+        // nobody
+        if libc::geteuid() == 0 && (libc::setgroups(0, std::ptr::null()) != 0 || libc::setgid(65534) != 0 || libc::setuid(65534) != 0 || libc::setuid(0) == 0) {
+            return false;
         }
         #[cfg(target_os = "linux")]
         libc::prctl(libc::PR_SET_DUMPABLE, 0);
@@ -26,10 +35,19 @@ pub fn begin(limits: &Limits) {
         // (gVisor doesn't know RLIMIT_DATA. Addresses are also taken by what is only reserved: the stacks, the allocators' arenas.)
         let space = mapped() + memory + (3 << 30);
         for (what, most) in [(libc::RLIMIT_CORE, 0), (libc::RLIMIT_FSIZE, 0), (libc::RLIMIT_NOFILE, 256), (libc::RLIMIT_DATA, memory), (libc::RLIMIT_AS, space)] {
-            let l = libc::rlimit { rlim_cur: most as _, rlim_max: most as _ };
-            libc::setrlimit(what, &l);
+            let mut l = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            // (One that is lower already can't be raised, nor needs to be.)
+            if libc::getrlimit(what, &mut l) != 0 {
+                return false;
+            }
+            l.rlim_max = l.rlim_max.min(most as _);
+            l.rlim_cur = l.rlim_max;
+            if libc::setrlimit(what, &l) != 0 {
+                return false;
+            }
         }
     }
+    true
 }
 
 /// Bytes of addresses in use: the program itself, mostly.
@@ -47,7 +65,8 @@ pub fn end_with(nursery: u32) -> bool {
     unsafe { libc::getppid() as u32 == nursery }
 }
 
-/// From here on only what `ALLOWED` lists. False: the kernel refused, and the worker must not run.
+/// From here on only what `ALLOWED` lists, for every thread there is: no process and no thread comes after it. False: the kernel
+/// refused, and the worker must not run.
 #[cfg(target_os = "linux")]
 pub fn lock() -> bool {
     use libc::{BPF_ABS, BPF_JEQ, BPF_JMP, BPF_JSET, BPF_K, BPF_LD, BPF_RET, BPF_W, sock_filter, sock_fprog};
@@ -77,10 +96,6 @@ pub fn lock() -> bool {
     for call in [libc::SYS_mmap, libc::SYS_mprotect] {
         f.extend([jump(BPF_JEQ, call as u32, 0, 4), argument(2), jump(BPF_JSET, libc::PROT_EXEC as u32, 0, 1), denied, ret(ALLOW)]);
     }
-    // Threads, but no processes.
-    f.extend([jump(BPF_JEQ, libc::SYS_clone as u32, 0, 4), argument(0), jump(BPF_JSET, libc::CLONE_THREAD as u32, 1, 0), denied, ret(ALLOW)]);
-    // (Its flags are in memory, where a filter can't look: libc uses `clone` when there's no `clone3`.)
-    f.extend([jump(BPF_JEQ, libc::SYS_clone3 as u32, 0, 1), ret(ERRNO | libc::ENOSYS as u32)]);
     for call in ALLOWED {
         f.extend([jump(BPF_JEQ, call as u32, 0, 1), ret(ALLOW)]);
     }

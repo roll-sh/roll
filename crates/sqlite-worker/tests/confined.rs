@@ -125,7 +125,9 @@ async fn a_broken_worker_is_only_its_tenants_trouble() {
     let mut c = db.connect().await.unwrap();
     run(&mut c, "BEGIN IMMEDIATE").await.unwrap();
     run(&mut c, "INSERT INTO kept VALUES (1)").await.unwrap();
+    let start = Instant::now();
     assert!(matches!(run(&mut c, "SELECT roll_probe('crash')").await, Err(Error::Lost(_))));
+    assert!(start.elapsed() < Duration::from_secs(5), "it was noticed after {:?}", start.elapsed());
     assert!(matches!(run(&mut c, "SELECT 1").await, Err(Error::Lost(_))));
     // The next connection has a new worker, and the database as it was committed.
     let mut c = db.connect().await.unwrap();
@@ -200,29 +202,24 @@ async fn read_only_is_refused_by_sqlite() {
     c.execute(Statement::new("SELECT * FROM t", vec![]), only).await.unwrap();
 }
 
-/// A client that leaves after its commit is in the log, but before its connection heard so, leaves a database that goes on from it.
+/// A client that leaves while its commit is stored: the commit goes on to its end, and the database goes on from it.
 #[tokio::test]
 async fn a_client_that_leaves_during_its_commit() {
-    let db = open(&pool(|c| {
-        c.limits.stage_bytes = 64 << 10;
-        c.limits.connection_cache_bytes = 64 << 10;
-    }))
-    .await;
+    let bucket = common::new_bucket(Duration::ZERO);
+    // (A transaction this small has layers of its own, which its commit writes first.)
+    let log = tenant_log::Log::start("test", bucket.objects(), common::bucket::quick()).await.unwrap();
+    let store = sqlite_store::Store::start(log, sqlite_store::StoreConfig { spill_bytes: 16 << 10, ..Default::default() }).unwrap();
+    let db = Db::open(&pool(|_| {}), common::create(&store, "sqlite/a").await, |_| {}).unwrap();
     let mut c = db.connect().await.unwrap();
     run(&mut c, "CREATE TABLE t(b)").await.unwrap();
-    // So large that its transaction has the store's write turn before it commits. The next turn is ours: the commit is done
-    // then, and waits to see what it made.
     let mut leaves = db.connect().await.unwrap();
-    run(&mut leaves, "BEGIN").await.unwrap();
-    run(&mut leaves, "INSERT INTO t VALUES (randomblob(400000))").await.unwrap();
-    let store = db.store().clone();
-    let turn = tokio::spawn(async move { store.write(None, Duration::from_secs(10)).await.unwrap() });
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(tokio::time::timeout(Duration::from_millis(500), run(&mut leaves, "COMMIT")).await.is_err());
+    bucket.hold(Some("/o/"));
+    assert!(tokio::time::timeout(Duration::from_millis(500), run(&mut leaves, "INSERT INTO t VALUES (randomblob(400000))")).await.is_err());
     drop(leaves);
-    drop(turn.await.unwrap());
+    bucket.hold(None);
     run(&mut c, "INSERT INTO t VALUES (0)").await.unwrap();
     assert_eq!(one(&mut c, "SELECT count(*) FROM t").await, "2");
+    assert_eq!(one(&mut c, "PRAGMA integrity_check").await, "ok");
 }
 
 /// What object storage hasn't taken is never said to be stored, and is gone when the node is.

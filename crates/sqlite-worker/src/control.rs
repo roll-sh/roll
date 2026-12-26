@@ -17,18 +17,18 @@ pub enum Order {
     Start { version: u64, pages: u32 },
     /// A new connection, on the socket that comes along.
     Connect { id: u64 },
-    /// Stop what the connection runs.
-    Interrupt { id: u64 },
+    /// Stop the connection's request of this number, if it still runs.
+    Interrupt { id: u64, request: u64 },
 }
 
 const SIZE: usize = 24;
 
-/// Never waits: a process that doesn't take its orders is as good as gone.
+/// Waits as long as the socket lets it: a process that doesn't take its orders is as good as gone.
 pub fn send(to: &UnixStream, order: Order, socket: Option<BorrowedFd<'_>>) -> io::Result<()> {
     let (kind, a, b) = match order {
         Order::Start { version, pages } => (1, version, pages as u64),
         Order::Connect { id } => (2, id, 0),
-        Order::Interrupt { id } => (3, id, 0),
+        Order::Interrupt { id, request } => (3, id, request),
         Order::Fork { id } => (4, id, 0),
         Order::End { id } => (5, id, 0),
     };
@@ -42,7 +42,7 @@ pub fn send(to: &UnixStream, order: Order, socket: Option<BorrowedFd<'_>>) -> io
     if !sockets.is_empty() {
         along.push(SendAncillaryMessage::ScmRights(&sockets));
     }
-    match sendmsg(to.as_fd(), &[IoSlice::new(&bytes)], &mut along, SendFlags::DONTWAIT)? {
+    match sendmsg(to.as_fd(), &[IoSlice::new(&bytes)], &mut along, SendFlags::empty())? {
         SIZE => Ok(()),
         _ => Err(io::ErrorKind::WriteZero.into()),
     }
@@ -73,7 +73,7 @@ pub fn receive(from: &UnixStream) -> io::Result<(Order, Option<OwnedFd>)> {
     let order = match (next(), next(), next()) {
         (1, version, pages) => Order::Start { version, pages: pages as u32 },
         (2, id, _) => Order::Connect { id },
-        (3, id, _) => Order::Interrupt { id },
+        (3, id, request) => Order::Interrupt { id, request },
         (4, id, _) => Order::Fork { id },
         (5, id, _) => Order::End { id },
         _ => return Err(io::ErrorKind::InvalidData.into()),

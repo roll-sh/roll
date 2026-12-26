@@ -48,7 +48,7 @@ impl<'a> Command<'a> {
             0x09 => Command::Statistics,
             0x0d => Command::Debug,
             0x0e => Command::Ping,
-            0x11 => Command::ChangeUser(ChangeUser::decode(c.rest())?),
+            0x11 => Command::ChangeUser(ChangeUser::decode(c.rest(), capabilities)?),
             0x16 => Command::Prepare(c.rest()),
             0x17 => Command::Execute { statement: c.u32()?, body: c.rest() },
             0x18 => Command::LongData { statement: c.u32()?, param: c.u16()?, data: c.rest() },
@@ -66,10 +66,17 @@ impl<'a> Command<'a> {
     }
 }
 
+/// As many parameters and attributes as one command may bring: MySQL's limit of a statement's.
+const MAX_PARAMS: usize = 65_535;
+
+fn count(c: &mut Cursor<'_>) -> Result<usize, Malformed> {
+    usize::try_from(c.lenenc()?).ok().filter(|n| *n <= MAX_PARAMS).ok_or(Malformed)
+}
+
 /// The attributes in front of a query: a count, how many sets of them (always 1), NULLs, types
 /// with names, values.
 fn skip_attributes(c: &mut Cursor<'_>) -> Result<(), Malformed> {
-    let count = usize::try_from(c.lenenc()?).map_err(|_| Malformed)?;
+    let count = count(c)?;
     if c.lenenc()? != 1 {
         return Err(Malformed);
     }
@@ -130,20 +137,20 @@ impl<'a> Execute<'a> {
         c.u32()?;
         let cursor = flags & 1 != 0;
         let named = capabilities & cap::QUERY_ATTRIBUTES != 0;
-        let mut count = params;
+        let mut given = params;
         if named && (params > 0 || flags & 8 != 0) {
-            count = usize::try_from(c.lenenc()?).map_err(|_| Malformed)?;
-            if count < params {
+            given = count(&mut c)?;
+            if given < params {
                 return Err(BadExecute::Arguments);
             }
         }
-        if count == 0 {
+        if given == 0 {
             return Ok(Execute { cursor, params: Vec::new() });
         }
-        let nulls = c.take(count.div_ceil(8))?;
+        let nulls = c.take(given.div_ceil(8))?;
         if c.u8()? == 1 {
-            *types = param_types(&mut c, count, named)?;
-        } else if types.len() != count {
+            *types = param_types(&mut c, given, named)?;
+        } else if types.len() != given {
             return Err(BadExecute::Malformed);
         }
         let mut values = value::params(&mut c, nulls, types, |i| if i < params { long(i) } else { None })?;

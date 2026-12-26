@@ -10,14 +10,14 @@ In capitals: rows that are wrong.
 
 | applications | scripts | statements | cause | for example |
 | ---: | ---: | ---: | --- | --- |
-| 11 | 28 | 295 | column definitions: no part_key | apps/django: `SELECT `django_migrations`.`id`, `django_migrations`.`app`, `django_migrations`.`name`, `django_migrations`.`a` |
-| 9 | 21 | 75 | answer: VALUES | apps/django: `SELECT VERSION(), @@sql_mode, @@default_storage_engine, @@sql_auto_is_null, @@lower_case_table_names, CONVERT_` |
+| 11 | 32 | 323 | column definitions: no part_key | apps/django: `SELECT `django_migrations`.`id`, `django_migrations`.`app`, `django_migrations`.`name`, `django_migrations`.`a` |
+| 9 | 21 | 78 | answer: VALUES | apps/django: `SELECT VERSION(), @@sql_mode, @@default_storage_engine, @@sql_auto_is_null, @@lower_case_table_names, CONVERT_` |
 | 9 | 15 | 49 | answer: affected rows, id or info | apps/django: `CREATE INDEX `django_session_expire_date_a5c62663` ON `django_session` (`expire_date`)` |
 | 7 | 9 | 100 | answer: no warning 1287 | apps/django: `SELECT `shopapp_item`.`id`, `shopapp_item`.`cat_id`, `shopapp_item`.`sku`, `shopapp_item`.`price`, `shopapp_it` |
 | 7 | 9 | 25 | answer: no warning 1681 | apps/jdbc: `CREATE TABLE drivers_java.types (id INT AUTO_INCREMENT PRIMARY KEY, ti TINYINT, b1 TINYINT(1), sm SMALLINT, md` |
+| 6 | 9 | 23 | column definitions: extra not_null, length of var_string | apps/metabase: `SELECT @@transaction_isolation` |
 | 6 | 9 | 22 | column definitions: length of var_string | apps/django: `SELECT engine FROM information_schema.tables WHERE table_name = 'auth_permission' AND table_schema = DATABASE(` |
-| 6 | 8 | 22 | column definitions: extra not_null, length of var_string | apps/metabase: `SELECT @@transaction_isolation` |
-| 5 | 12 | 43 | answer: HOW MANY ROWS | apps/drizzle: `select * from INFORMATION_SCHEMA.STATISTICS WHERE INFORMATION_SCHEMA.STATISTICS.TABLE_SCHEMA = 'drizzle' and I` |
+| 5 | 13 | 44 | answer: HOW MANY ROWS | apps/drizzle: `select * from INFORMATION_SCHEMA.STATISTICS WHERE INFORMATION_SCHEMA.STATISTICS.TABLE_SCHEMA = 'drizzle' and I` |
 | 5 | 5 | 9 | column definitions: extra not_null, length of longlong | apps/jdbc: `SELECT @@session.transaction_read_only` |
 | 4 | 6 | 14 | column definitions: extra binary | apps/django: `(SELECT `shopapp_item`.`id` AS `id` FROM `shopapp_item`) UNION (SELECT `shopapp_tag`.`id` AS `id` FROM `shopap` |
 | 4 | 5 | 19 | column definitions: length of var_string, type blob is var_string, type string is var_string | apps/nodeorms: `show columns from `k`` |
@@ -30,7 +30,6 @@ In capitals: rows that are wrong.
 | 3 | 4 | 7 | column definitions: extra no_default_value | apps/django: `SELECT kc.`constraint_name`, kc.`column_name`, kc.`referenced_table_name`, kc.`referenced_column_name`, c.`con` |
 | 3 | 4 | 5 | 1054 42S22 Unknown column '…' in '…' | apps/django: `SELECT `shopapp_cat`.`id`, `shopapp_cat`.`name`, `shopapp_cat`.`up_id`, COUNT(`shopapp_item`.`id`) AS `n`, SUM` |
 | 3 | 3 | 80 | column definitions: charset, no part_key | apps/laravel: `select * from `products` where (`price` > '0.6' or `sku` is null) and `products`.`deleted_at` is null order by` |
-| 3 | 3 | 33 | 1193 HY000 Unknown system variable '…' | apps/jdbc: `/* mysql-connector-j-9.5.0 (Revision: a7b3c94f50efbddb9f0dd69b3e0d1aaa25305cd6) */SELECT @@session.auto_increm` |
 | 3 | 3 | 6 | column definitions: charset, length of var_string, no binary, … | apps/pma: `SHOW TABLES LIKE 't'` |
 | 3 | 3 | 4 | column definitions: extra blob, extra no_default_value, length of blob, … | apps/drizzle: `select * from INFORMATION_SCHEMA.STATISTICS WHERE INFORMATION_SCHEMA.STATISTICS.TABLE_SCHEMA = 'drizzle' and I` |
 | 3 | 3 | 3 | column definitions: extra binary, no auto_increment, no part_key, … | apps/drizzle: `with `sq` as (select `id` from `users`) select `id` from `sq`` |
@@ -38,6 +37,7 @@ In capitals: rows that are wrong.
 | 2 | 3 | 8 | column definitions: length of var_string, no binary, no no_default_value, … | apps/sqlalchemy: `SHOW FULL TABLES FROM `sqlalchemy`` |
 | 2 | 3 | 5 | column definitions: charset, extra blob, length of json, … | apps/drizzle: `select `posts`.`id`, `posts`.`user_id`, `posts`.`title`, `posts`.`body`, `posts`.`price`, `posts_user`.`data` ` |
 | 2 | 3 | 4 | column definitions: no num | apps/django: `SELECT DISTINCT CAST(DATE_FORMAT(`shopapp_item`.`at`, '%Y-%m-01') AS DATE) AS `datefield` FROM `shopapp_item` ` |
+| 2 | 2 | 30 | 1193 HY000 Unknown system variable '…' | apps/pma: `SET lc_messages = 'en_US'` |
 | 2 | 2 | 15 | column definitions: extra auto_increment, extra pri_key | apps/rails: `SELECT DISTINCT `authors`.`id` FROM `authors` LEFT OUTER JOIN `books` ON `books`.`author_id` = `authors`.`id` ` |
 | 2 | 2 | 4 | column definitions: extra no_default_value, length of blob, length of longlong, … | apps/gorm: `SELECT column_name, column_default, is_nullable = 'YES', data_type, character_maximum_length, column_type, col` |
 | 2 | 2 | 4 | column definitions: extra not_null, length of longlong, length of var_string | apps/metabase: `SELECT @@max_allowed_packet,@@system_time_zone,@@time_zone,@@auto_increment_increment` |
@@ -116,14 +116,17 @@ In capitals: rows that are wrong.
 | 1 | 1 | 1 | column definitions: extra multiple_key, no part_key, no pri_key | apps/prisma: `SELECT `prisma`.`_PostToTag`.`A`, `prisma`.`_PostToTag`.`B` FROM `prisma`.`_PostToTag` WHERE `prisma`.`_PostTo` |
 | 1 | 1 | 1 | column definitions: length of var_string, no no_default_value | apps/typeorm: `SELECT `kcu`.`TABLE_SCHEMA`, `kcu`.`TABLE_NAME`, `kcu`.`CONSTRAINT_NAME`, `kcu`.`COLUMN_NAME`, `kcu`.`REFERENC` |
 | 1 | 1 | 1 | column definitions: length of var_string, type var_string is string | apps/typeorm: `SELECT `kcu`.`TABLE_SCHEMA`, `kcu`.`TABLE_NAME`, `kcu`.`CONSTRAINT_NAME`, `kcu`.`COLUMN_NAME`, `kcu`.`REFERENC` |
+| 0 | 4 | 5 | column definitions: type long is longlong | meta/show: `SHOW WARNINGS` |
 | 0 | 3 | 20 | 1146 42S02 Table '…' doesn'… | basic/defaults: `SHOW CREATE TABLE types` |
-| 0 | 3 | 4 | column definitions: type long is longlong | meta/show: `SHOW WARNINGS` |
+| 0 | 2 | 3 | 1582 42000 Incorrect parameter count in the call to native function '…' | session/user_locks: `SELECT GET_LOCK('a')` |
 | 0 | 2 | 2 | 1062 23000 Duplicate entry '…' for key '…' | basic/keys: `UPDATE k SET a = a + 1` |
 | 0 | 2 | 2 | 1235 42000 This version of MySQL doesn'…'DEFAULT() here' | basic/defaults: `INSERT INTO d (id, c, a, b) VALUES (2, 2, NULL, DEFAULT(b))` |
 | 0 | 2 | 2 | 1235 42000 This version of MySQL doesn'…'functional indexes' | ddl/alter: `ALTER TABLE t ADD UNIQUE u (a), ADD INDEX (bb, cc DESC), ADD KEY f ((a + 1))` |
+| 0 | 2 | 2 | column definitions: extra binary, no no_default_value, no part_key, … | ddl/views: `SELECT * FROM v ORDER BY i` |
 | 0 | 1 | 6 | column definitions: charset, extra blob, extra not_null, … | types/json: `SELECT JSON_OBJECT('b', 1, 'aa', 'x', 'c', NULL, 'd', 1.50, 'e', TRUE, 'f', DATE '2024-01-01', 'g', 1e0), JSON` |
 | 0 | 1 | 5 | 1235 42000 This version of MySQL doesn'…'CALL' | ddl/programs: `CALL p(4, @s, @x)` |
 | 0 | 1 | 5 | 1235 42000 This version of MySQL doesn'…'XA' | txn/implicit: `XA START 'x'` |
+| 0 | 1 | 3 | 1100 HY000 Table '…' was not locked with LOCK TABLES | session/table_locks: `CREATE TEMPORARY TABLE tt (id INT)` |
 | 0 | 1 | 3 | 1235 42000 This version of MySQL doesn'…'PARTITION BY' | ddl/partitions_fulltext: `CREATE TABLE p (id INT, d DATE, PRIMARY KEY (id, d)) PARTITION BY RANGE (YEAR(d)) (PARTITION p0 VALUES LESS TH` |
 | 0 | 1 | 3 | 1235 42000 This version of MySQL doesn'…'SELECT ... INTO' | basic/prepared: `SELECT id, a INTO @x, @y FROM t WHERE id = 1` |
 | 0 | 1 | 3 | 1288 HY000 The target table v of the UPDATE is not updatable | ddl/views: `UPDATE v SET aa = aa + 1 WHERE i = 2` |
@@ -143,6 +146,9 @@ In capitals: rows that are wrong.
 | 0 | 1 | 1 | 1235 42000 This version of MySQL doesn'…'JSON_STORAGE_SIZE()' | types/json: `SELECT JSON_PRETTY('{"a":[1,{"b":[]}],"c":{}}'), JSON_STORAGE_SIZE('{"a":1}')` |
 | 0 | 1 | 1 | 1235 42000 This version of MySQL doesn'…'JSON_TABLE' | types/json: `SELECT * FROM JSON_TABLE('[{"a":1,"b":[1,2]},{"a":"x"},{"b":[]}]', '$[*]' COLUMNS (i FOR ORDINALITY, a VARCHAR` |
 | 0 | 1 | 1 | 1235 42000 This version of MySQL doesn'…'JSON_VALUE' | types/json: `SELECT JSON_EXTRACT('{"a":1,"b":2}', '$.a', '$.b'), JSON_EXTRACT('[1]', '$[5]'), JSON_VALUE('{"a":"1.5"}', '$.` |
+| 0 | 1 | 1 | 1235 42000 This version of MySQL doesn'…'LOCK INSTANCE FOR BACKUP' | session/table_locks: `LOCK INSTANCE FOR BACKUP` |
+| 0 | 1 | 1 | 1235 42000 This version of MySQL doesn'…'PS_CURRENT_THREAD_ID()' | session/processes: `SELECT PS_CURRENT_THREAD_ID() = PS_THREAD_ID(CONNECTION_ID()), PS_THREAD_ID(0)` |
+| 0 | 1 | 1 | 1235 42000 This version of MySQL doesn'…'UNLOCK INSTANCE' | session/table_locks: `UNLOCK INSTANCE` |
 | 0 | 1 | 1 | 1235 42000 This version of MySQL doesn'…'changing rows through a view' | ddl/views: `INSERT INTO v VALUES (4, 40)` |
 | 0 | 1 | 1 | 1235 42000 This version of MySQL doesn'…'spatial types' | basic/defaults: `CREATE TABLE types (a INTEGER(11), b INT(5) ZEROFILL, c REAL, d NUMERIC, e DOUBLE PRECISION, f BOOL, g CHAR, h` |
 | 0 | 1 | 1 | 1235 42000 This version of MySQL doesn'…'the table mysql.nope' | txn/locks: `SELECT * FROM mysql.nope` |
@@ -151,7 +157,6 @@ In capitals: rows that are wrong.
 | 0 | 1 | 1 | 1406 22001 Data too long for column '…' at row 1 | ddl/alter: `ALTER TABLE t CHANGE b bb VARCHAR(2)` |
 | 0 | 1 | 1 | 1467 HY000 Failed to read auto-increment value from storage engine | basic/auto_increment: `INSERT INTO b VALUES (NULL)` |
 | 0 | 1 | 1 | 1568 25000 Transaction characteristics can'… | txn/implicit: `SET TRANSACTION ISOLATION LEVEL SERIALIZABLE` |
-| 0 | 1 | 1 | 1582 42000 Incorrect parameter count in the call to native function '…' | types/functions: `SELECT CONCAT()` |
 | 0 | 1 | 1 | 1701 HY000 Cannot truncate a table referenced in a foreign key constraint (`test`.`c`, CONSTRAINT `fk`) | ddl/foreign_keys: `TRUNCATE p` |
 | 0 | 1 | 1 | 1747 HY000 PARTITION () clause on non partitioned table | ddl/partitions_fulltext: `SELECT * FROM p PARTITION (p1)` |
 | 0 | 1 | 1 | 3105 HY000 The value specified for generated column '…' in table '…' is not allowed. | ddl/alter: `INSERT INTO t (id, a, cc, g) VALUES (9, 9, 9, 9)` |
@@ -162,8 +167,8 @@ In capitals: rows that are wrong.
 | 0 | 1 | 1 | answer: no warning 3720 | types/compare: `SELECT 'a' 'b', "x", 'it''s', 'tab\there', '\z', x'4142', 0x4142, b'01000001', N'n', _utf8mb4'x' COLLATE utf8m` |
 | 0 | 1 | 1 | column definitions: extra binary, extra pri_key | query/groups: `SELECT id, i, SUM(i) OVER (ORDER BY id), ROW_NUMBER() OVER (PARTITION BY k ORDER BY id), RANK() OVER w, LAG(i,` |
 | 0 | 1 | 1 | column definitions: extra binary, extra pri_key, type longlong is long | query/groups: `SELECT id, SUM(i) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING), FIRST_VALUE(id) OVER (PARTITION` |
-| 0 | 1 | 1 | column definitions: extra binary, no no_default_value, no part_key, … | ddl/views: `SELECT * FROM v ORDER BY i` |
 | 0 | 1 | 1 | column definitions: extra binary, no part_key, table | query/subqueries: `SELECT * FROM (SELECT u, MAX(t) AS m FROM o GROUP BY u) d JOIN u ON u.id = d.u` |
+| 0 | 1 | 1 | column definitions: extra no_default_value, length of blob, length of long, … | session/processes: `SELECT * FROM information_schema.PROCESSLIST WHERE USER = 'root' ORDER BY COMMAND` |
 | 0 | 1 | 1 | column definitions: extra no_default_value, length of long, length of longlong, … | meta/show: `SELECT * FROM information_schema.statistics WHERE table_schema = 'test' ORDER BY index_name, seq_in_index` |
 | 0 | 1 | 1 | column definitions: extra not_null, extra zerofill | types/functions: `SELECT YEAR('2024-02-09'), QUARTER('2024-05-01'), MONTHNAME('2024-05-01'), DAYNAME('2024-05-01'), DAYOFWEEK('2` |
 | 0 | 1 | 1 | column definitions: extra not_null, length of longlong, length of var_string, … | types/functions: `SELECT UNIX_TIMESTAMP('2024-01-01 02:00:00'), FROM_UNIXTIME(0), FROM_UNIXTIME(1.5), FROM_UNIXTIME(1704067200, ` |
@@ -171,7 +176,6 @@ In capitals: rows that are wrong.
 | 0 | 1 | 1 | column definitions: length of double, no not_null | types/compare: `SELECT 1 + '1', '1' + '1', '1a' + 1, 1.5 + '1.5', 1 + NULL, -'5'` |
 | 0 | 1 | 1 | column definitions: length of longlong | types/compare: `SELECT DATE '2024-01-01' = '2024-01-01', DATE '2024-01-01' < '2024-01-02 00:00:00', DATE '2024-01-01' + 1, TIM` |
 | 0 | 1 | 1 | column definitions: length of longlong, no not_null, no part_key | query/order: `SELECT id, a AS id2, -id AS id3 FROM o ORDER BY id3` |
-| 0 | 1 | 1 | column definitions: length of longlong, no not_null, no unsigned | txn/locks: `SELECT RELEASE_ALL_LOCKS()` |
 | 0 | 1 | 1 | column definitions: length of var_string, no no_default_value, type long is longlong | meta/show: `SHOW CHARACTER SET LIKE 'utf8%'` |
 | 0 | 1 | 1 | column definitions: length of var_string, no part_key, table | query/joins: `SELECT * FROM a, LATERAL (SELECT y FROM b WHERE b.a_id = a.id ORDER BY y DESC LIMIT 1) l` |
 | 0 | 1 | 1 | column definitions: no not_null | query/subqueries: `SELECT (SELECT 1), (SELECT n FROM u WHERE id = 9)` |
@@ -180,7 +184,6 @@ In capitals: rows that are wrong.
 | 0 | 1 | 1 | column definitions: type null is var_string | meta/show: `SELECT * FROM information_schema.schemata WHERE schema_name = 'test'` |
 | 0 | 1 | 1 | no error where MySQL has 1054 | ddl/alter: `ALTER TABLE t RENAME COLUMN c TO cc, ALTER bb SET DEFAULT 'y', ALTER cc DROP DEFAULT` |
 | 0 | 1 | 1 | no error where MySQL has 1093 | query/subqueries: `DELETE FROM u WHERE id IN (SELECT id FROM u WHERE id > 10)` |
-| 0 | 1 | 1 | no error where MySQL has 1100 | txn/locks: `CREATE TABLE other (a INT)` |
 | 0 | 1 | 1 | no error where MySQL has 1176 | query/order: `SELECT id FROM o FORCE INDEX (nope) WHERE a = 2` |
 | 0 | 1 | 1 | no error where MySQL has 1412 | txn/locks: `SELECT k FROM t WHERE id = 30` |
 | 0 | 1 | 1 | no error where MySQL has 1478 | ddl/alter: `ALTER TABLE tt ENGINE = MyISAM` |
@@ -189,12 +192,13 @@ In capitals: rows that are wrong.
 
 ## Scripts
 
-Applications: 2522 of 2870 answers right (609 of them with other column definitions). Areas: 758 of 946 answers right (215 of them with other column definitions).
+Applications: 2522 of 2870 answers right (609 of them with other column definitions). Areas: 985 of 1181 answers right (246 of them with other column definitions).
 
 ### The programs themselves, on roll mysql
 
 ```text
-2026-12-26, engine 93d85913c4, on the example `serve` with RUST_MIN_STACK=256M (with 2 MiB a deep query aborts the process)
+2026-12-26, engine at 6e68555c55, on the example `serve` with RUST_MIN_STACK=256M. With the usual 2 MiB (debug build) the process
+aborts on a duplicate key in EXECUTE, on phpMyAdmin's database list and on deep queries.
 
 TypeORM                 works
 knex, Sequelize         works
@@ -249,9 +253,14 @@ MySQL Connector/J       doesn't connect: @@license is unknown (every Java progra
 | query/joins | 35 | 35 | 20 |
 | query/order | 29 | 32 | 23 |
 | query/subqueries | 38 | 40 | 22 |
+| session/global_lock | 34 | 34 | 4 |
+| session/processes | 30 | 31 | 6 |
+| session/status | 20 | 21 | 6 |
+| session/table_locks | 91 | 96 | 16 |
+| session/user_locks | 51 | 53 | 0 |
 | txn/deadlock | 11 | 11 | 1 |
 | txn/implicit | 43 | 49 | 7 |
-| txn/locks | 82 | 92 | 16 |
+| txn/locks | 83 | 92 | 15 |
 | txn/sessions | 47 | 50 | 6 |
 | types/collations | 35 | 38 | 19 |
 | types/compare | 19 | 25 | 6 |
