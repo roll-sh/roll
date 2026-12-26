@@ -7757,7 +7757,7 @@ impl Search<'_, '_, '_> {
                     for q in &mut all {
                         *q = deepen_outer(q).expect("checked by shallow_param");
                     }
-                    let mut all = crate::sql::binder::optimize::order_scan_quals(all, extra, self.secured(), self.pl.ctx);
+                    let mut all = crate::sql::binder::optimize::order_scan_quals(all, extra, s.secured.is_some(), self.secured(), self.pl.ctx);
                     s.filter = Some(if all.len() == 1 {
                         all.pop().unwrap()
                     } else {
@@ -7824,7 +7824,7 @@ impl Search<'_, '_, '_> {
                         for q in &mut all {
                             *q = deepen_outer(q).expect("checked by shallow_param");
                         }
-                        let mut all = crate::sql::binder::optimize::order_scan_quals(all, extra, self.secured(), self.pl.ctx);
+                        let mut all = crate::sql::binder::optimize::order_scan_quals(all, extra, s.secured.is_some(), self.secured(), self.pl.ctx);
                         s.filter = Some(if all.len() == 1 {
                             all.pop().unwrap()
                         } else {

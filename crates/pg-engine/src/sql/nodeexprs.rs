@@ -110,7 +110,7 @@ macro_rules! node_walker {
                 if held == Held::All {
                     written.into_iter().chain(phv_quals).for_each(&mut *f);
                     if let Some(l) = secured {
-                        $arc(l).into_iter().for_each(&mut *f);
+                        $arc(l).into_iter().flatten().for_each(&mut *f);
                     }
                     if let Some(i) = pred_implied {
                         let (_, implied) = $arc(i);

@@ -49929,3 +49929,16 @@ single item goes to that item. IN and = ANY too. The plan has 18.6's `Result / O
   (`b.c = g.b`) are made joins, where 18.6 has an InitPlan (convert_EXISTS_sublink_to_join wants a Var of the parent), and one that has the parent's columns only inside a sub-select of its own stays a SubPlan where 18.6 makes a join. Same rows.
 - Left, plan text (as before): inside an outer join's nullable side EXPLAIN shows a gating qual over an outer or anti join as that join's `Filter`, and no Materialize above it; it runs gated (`GateNode`).
 Golden `a373_semi_outer_value`.
+
+## A scan's conditions never come before its policies (agent 368, cand/a368-24, 2026-12-26)
+
+`SELECT count(*) FROM acc a JOIN acc b ON a.id = b.id WHERE 100 / (a.id - 15) + b.bal > -999` under `POLICY USING (may(owner))`: 22012 for a row the policy hides, 10 on 18.6. A self-join on a key becomes one scan, and its conditions were then
+ordered by cost alone: what the user wrote ran before a policy that costs more, and its error (or a function of the user's that raises its argument) shows hidden rows. By default, on main.
+- A scan keeps the conditions of every security level now (`ScanPlan::secured`, the lowest first; before, the lowest alone), and `optimize::order_restrictions` is the one function that orders them: by level, then cost, a cheap leakproof
+  one at the lowest level (order_qual_clauses). The function that ordered by cost alone (`order_quals`) is gone. Two scans that become one keep both scans' levels.
+- A correlated sub-select's scan with several equalities to values around did the same (`rewrite_level_scan`). And between policies, not for the user's conditions: in UPDATE / DELETE / MERGE a restrictive policy that reads no column came after the
+  permissive ones, whose error could then show a row it hides (`add_security_filter`).
+- If a policy's condition isn't in the filter as it was put there (a pass rewrote it), its level isn't known: the order stays as it was, both scans' own first.
+- Checked builds: `check_security_order` at every scan opened under row security: levels ascend but for leakproof conditions, and an index's or bitmap's conditions are of the lowest level or leakproof. XX000 if not.
+- Golden `a368_security_levels`. Random queries, area `leaks`: joins of a table under a policy with itself on its key.
+- OPEN, not a leak: a policy that reads no column is a One-Time Filter above the scan here, in the scan's Filter on 18.6.

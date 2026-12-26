@@ -59,6 +59,9 @@ class Schema:
             o.append(f"INSERT INTO {t} {row(101 if none else 1)}")
             if kind == "inh":
                 o += [f"CREATE TABLE {t}_c (y int) INHERITS ({t})", f"INSERT INTO {t}_c {row(101 if none else 1)}"]
+            # (A key: a join of the table with itself on it becomes one scan.)
+            if kind in ("plain", "inh") and r.random() < .7:
+                o += [f"CREATE UNIQUE INDEX ON {x} (id)" for x in ([t, t + "_c"] if kind == "inh" else [t])]
             for c in r.sample(["(d)", "(id)", "(d, id)", "(id, d)"], r.choice([0, 1, 1, 2])):
                 o += [f"CREATE INDEX ON {x} {c}" for x in ([t, t + "_c"] if kind == "inh" else [t])]
             for c in r.sample(["((told(id)))", "USING gin ((ARRAY[told(id)]))", "USING brin ((told(id))) WITH (pages_per_range = 1)", "(d, (told(id)))"], r.choice([0, 1, 2])):
@@ -107,9 +110,12 @@ class G:
         r = s.r
         t, writable = r.choice(s.sc.rels)
         on = r.choice(["r.d = f.d"] * 4 + ["r.id = f.id", "r.d < f.d AND r.d > f.d - 3", "r.d + 0 = f.d"])
-        shape = r.choice(["scan", "join", "join", "left", "lefton", "right", "full", "semi", "anti", "anti", "in", "lateral", "lateral0", "three", "having", "window", "distinct", "cte", "union", "scalar", "self", "lock", "exists"] + ["update", "delete", "merge", "plain update", "using sub"] * 2)
+        shape = r.choice(["scan", "join", "join", "left", "lefton", "right", "full", "semi", "anti", "anti", "in", "lateral", "lateral0", "three", "having", "window", "distinct", "cte", "union", "scalar", "self", "selfkey", "selfkey", "selfkey3", "lock", "exists"] + ["update", "delete", "merge", "plain update", "using sub"] * 2)
         if not writable and shape in WRITES:
             shape = "join"
+        if shape.startswith("selfkey"):
+            # (Under a policy: a security barrier view stays two scans.)
+            t = r.choice([x for x, _ in s.sc.rels if x[0] == "r"] or [t])
         w, one, agg = s.where("f.id"), s.where(None), "count(*), sum(r.id)"
         null = w.replace("f.id", "coalesce(f.id, 1)")
         after = f"SELECT count(*), sum(id), count(*) FILTER (WHERE s = 'new') FROM {t}"
@@ -122,7 +128,8 @@ class G:
             "having": f"SELECT r.id, count(*) FROM {t} r GROUP BY r.id, r.d, r.s, r.n, r.k, r.t, r.p, r.l, r.j, r.x HAVING {one}", "window": f"SELECT {agg} FROM (SELECT r.*, row_number() OVER (PARTITION BY r.id) w FROM {t} r) r WHERE {one}",
             "distinct": f"SELECT {agg} FROM (SELECT DISTINCT * FROM {t}) r WHERE {one}", "cte": f"WITH r AS {r.choice(['', 'MATERIALIZED '])}(SELECT * FROM {t}) SELECT {agg} FROM f JOIN r ON {on} WHERE {w}",
             "union": f"SELECT {agg} FROM (SELECT * FROM {t} UNION ALL SELECT * FROM {r.choice(s.sc.rels)[0]}) r WHERE {one}", "scalar": f"SELECT f.id, (SELECT count(*) FROM {t} r WHERE {on} AND {w}) FROM f",
-            "self": f"SELECT {agg} FROM {t} r JOIN {t} f ON {on} WHERE {w}", "lock": f"SELECT r.id FROM f JOIN {t} r ON {on} WHERE {w} FOR UPDATE OF r", "exists": f"SELECT {agg} FROM {t} r WHERE EXISTS (SELECT 1 FROM f WHERE {on} AND {w})",
+            "self": f"SELECT {agg} FROM {t} r JOIN {t} f ON {on} WHERE {w}", "selfkey": f"SELECT {agg}, count(f.s) FROM {t} r JOIN {t} f ON r.id = f.id WHERE {w}",
+            "selfkey3": f"SELECT {agg}, count(q.s) FROM {t} r JOIN {t} f ON r.id = f.id {r.choice(['', 'LEFT '])}JOIN {t} q ON q.id = f.id WHERE {w}", "lock": f"SELECT r.id FROM f JOIN {t} r ON {on} WHERE {w} FOR UPDATE OF r", "exists": f"SELECT {agg} FROM {t} r WHERE EXISTS (SELECT 1 FROM f WHERE {on} AND {w})",
             "update": f"UPDATE {t} r SET s = 'new' FROM f WHERE {on} AND {w}", "delete": f"DELETE FROM {t} r USING f WHERE {on} AND {w}", "merge": f"MERGE INTO {t} r USING f ON {on} AND {w} WHEN MATCHED THEN {r.choice(['DO NOTHING', 'DELETE'])}",
             "plain update": f"UPDATE {t} r SET s = 'new' WHERE {one}", "using sub": f"DELETE FROM {t} r WHERE {r.choice(['', 'NOT '])}EXISTS (SELECT 1 FROM f WHERE {on} AND {w})"}[shape]
         return Query(text, [], {area, shape}, False, after if shape in WRITES else None)

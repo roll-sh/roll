@@ -415,8 +415,8 @@ struct Rel {
     exprs: Vec<(Expr, VarRef)>,
     /// `=` for booleans (a boolean index matches `col` as `col = true`).
     booleq: Option<Arc<FuncDef>>,
-    /// Row security over it: the quals of its lowest security level (`ScanPlan::secured`).
-    secured: Option<Arc<Vec<Expr>>>,
+    /// Row security over it: the quals of its security levels (`ScanPlan::secured`).
+    secured: Option<Arc<Vec<Vec<Expr>>>>,
     /// The restriction clauses in baserestrictinfo order (`ScanPlan::written`).
     written: Arc<Vec<Expr>>,
     /// A parameterized path's parameters (`Outer(1, k)`): the outer expressions the nested
@@ -485,20 +485,21 @@ impl Rel {
             true => crate::sql::binder::optimize::promotable(cat, first, q),
             false => crate::sql::binder::optimize::promotable(cat, first, &self.unparam(q)),
         };
-        self.secured.as_ref().is_none_or(|first| ask(first))
+        self.secured.as_ref().is_none_or(|l| ask(l.first().map_or(&[], |f| &f[..])))
     }
 
     /// The relation as the arms of its clause `c` see it, which are at `c`'s security level
     /// (make_sub_restrictinfos): None when that says nothing new.
     fn within(&self, c: &Expr) -> Option<Rel> {
-        let first = self.secured.as_ref().filter(|f| f.iter().any(|x| x.same_as(c)))?;
-        let mut all = first.to_vec();
+        let levels = self.secured.as_ref().filter(|l| l.first().is_some_and(|f| f.iter().any(|x| x.same_as(c))))?;
+        let mut levels = (**levels).clone();
+        let all = &mut levels[0];
         c.walk(&mut |x| {
             if let Expr::And(l) | Expr::Or(l) = x {
                 all.extend(l.iter().cloned());
             }
         });
-        Some(Rel { secured: Some(Arc::new(all)), ..self.shallow_with_quals() })
+        Some(Rel { secured: Some(Arc::new(levels)), ..self.shallow_with_quals() })
     }
 
     fn vars(&self) -> impl Fn(usize) -> Option<VarRef> + '_ {
@@ -8087,7 +8088,7 @@ fn plan_level_ordered(
     p.push_pw_targets(plan);
     p.minmax_aggs(plan);
     rowmarks::hoist(plan);
-    crate::sql::binder::optimize::subplan_classes(plan);
+    crate::sql::binder::optimize::subplan_classes(&p.cat, plan);
     // A sub-select output a projection reads twice: a copy per place, each run apart
     // (pullup_replace_vars, make_subplan per copy).
     let whole = Arc::new(std::mem::replace(plan, Plan::One));

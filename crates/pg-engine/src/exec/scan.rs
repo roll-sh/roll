@@ -808,6 +808,10 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
     if ctx.gone_rels.borrow().contains(&s.table.oid) {
         return Ok(Box::new(super::nodes::VecNode::new(Vec::new())));
     }
+    #[cfg(debug_assertions)]
+    if s.secured.is_some() {
+        crate::sql::binder::optimize::check_security_order(&ctx.catalog(), s)?;
+    }
     if s.table.foreign.is_some() {
         return open_foreign(s, need, ctx);
     }
