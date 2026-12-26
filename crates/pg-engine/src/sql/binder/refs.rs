@@ -65,6 +65,9 @@ pub struct RowRef {
 pub struct RefLog {
     /// `view_stack` depth of the recorded text.
     pub depth: usize,
+    /// The SQL functions' bodies around the recorded text: its own, if it is one's. (A function's called in
+    /// it and inlined is another text: a star in that was taken for the one at its place in this.)
+    pub bodies: usize,
     pub rels: Vec<RelRef>,
     pub cols: Vec<ColRef>,
     pub rows: Vec<RowRef>,
@@ -126,10 +129,10 @@ pub fn merged_src(join: usize, i: usize) -> i32 {
 impl Binder<'_, '_> {
     /// The log to record into, when binding the recorded text itself.
     pub(crate) fn ref_log(&mut self) -> Option<&mut RefLog> {
-        let depth = self.view_stack.len();
+        let (depth, bodies) = (self.view_stack.len(), self.bodies.len());
         let nested = !self.rls_stack.is_empty() || !self.rule_events.is_empty();
         match self.refs.as_deref_mut() {
-            Some(log) if log.depth == depth && !nested => Some(log),
+            Some(log) if log.depth == depth && log.bodies == bodies && !nested => Some(log),
             _ => None,
         }
     }

@@ -41,6 +41,10 @@ pub trait NameResolver: Send + Sync {
     }
     /// From here on the names are `catalog`'s.
     fn follow(&self, _catalog: &Arc<crate::catalog::Catalog>) {}
+    /// How values of `ty` compare where they don't as they are (`collation::for_type`).
+    fn type_order(&self, _ty: &DataType) -> Option<Arc<super::collation::Collation>> {
+        None
+    }
     /// The version of the catalog names resolve through (None: not a catalog's).
     fn catalog_version(&self) -> Option<u64> {
         None

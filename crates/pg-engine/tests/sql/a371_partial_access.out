@@ -1,0 +1,158 @@
+> CREATE TABLE a371_p (id int PRIMARY KEY, r int4range, b box, p point, t text, v int[], a int)
+-- CREATE TABLE
+
+> INSERT INTO a371_p SELECT i, int4range(i % 300, i % 300 + 9), box(point(i % 300, 0), point(i % 300 + 9, 1)),
+>   point(i % 300, i % 7), 'w' || i % 300, ARRAY[i % 300, 1000 + i % 77], i % 200 FROM generate_series(1, 3000) i
+-- INSERT 0 3000
+
+> CREATE INDEX a371_p_r ON a371_p USING gist (r) WHERE a < 60
+-- CREATE INDEX
+
+> CREATE INDEX a371_p_b ON a371_p USING gist (b) WHERE a < 60
+-- CREATE INDEX
+
+> CREATE INDEX a371_p_p ON a371_p USING gist (p) WHERE a < 60
+-- CREATE INDEX
+
+> CREATE INDEX a371_p_sr ON a371_p USING spgist (r) WHERE a < 50
+-- CREATE INDEX
+
+> CREATE INDEX a371_p_sp ON a371_p USING spgist (p) WHERE a < 50
+-- CREATE INDEX
+
+> CREATE INDEX a371_p_t ON a371_p USING spgist (t) WHERE a < 60
+-- CREATE INDEX
+
+> CREATE INDEX a371_p_v ON a371_p USING gin (v) WHERE a < 60
+-- CREATE INDEX
+
+> CREATE INDEX a371_p_i ON a371_p USING brin (id) WITH (pages_per_range = 1) WHERE a < 60
+-- CREATE INDEX
+
+> ANALYZE a371_p
+-- ANALYZE
+
+> SET enable_seqscan = off
+-- SET
+
+> SET enable_bitmapscan = off
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT count(a), max(a) FROM a371_p WHERE t = 'w58' AND a < 60
+QUERY PLAN:text
+Aggregate
+  ->  Index Scan using a371_p_t on a371_p
+        Index Cond: (t = 'w58'::text)
+-- EXPLAIN
+
+> SELECT count(a), max(a) FROM a371_p WHERE t = 'w58' AND a < 60
+count:int8 | max:int4
+5 | 58
+-- SELECT 1
+
+> SELECT count(a), max(a) FROM a371_p WHERE r && int4range(58, 61) AND a < 60
+count:int8 | max:int4
+50 | 59
+-- SELECT 1
+
+> BEGIN ISOLATION LEVEL SERIALIZABLE
+-- BEGIN
+
+> EXPLAIN (COSTS OFF) SELECT count(a), max(a) FROM a371_p WHERE r && int4range(58, 61) AND a < 60
+QUERY PLAN:text
+Aggregate
+  ->  Index Scan using a371_p_r on a371_p
+        Index Cond: (r && '[58,61)'::int4range)
+-- EXPLAIN
+
+> SELECT count(a), max(a) FROM a371_p WHERE r && int4range(58, 61) AND a < 60
+count:int8 | max:int4
+50 | 59
+-- SELECT 1
+
+> SELECT count(a), max(a) FROM a371_p WHERE r && int4range(58, 61) AND a < 50
+count:int8 | max:int4
+0 | NULL
+-- SELECT 1
+
+> SELECT count(a), max(a) FROM a371_p WHERE b && box '((58,0),(61,1))' AND a < 60
+count:int8 | max:int4
+55 | 59
+-- SELECT 1
+
+> SELECT count(a), max(a) FROM a371_p WHERE p <@ box '((58,0),(61,3))' AND a < 60
+count:int8 | max:int4
+7 | 59
+-- SELECT 1
+
+> SELECT count(a), max(a) FROM a371_p WHERE p <@ box '((58,0),(61,3))' AND a < 50
+count:int8 | max:int4
+0 | NULL
+-- SELECT 1
+
+> SELECT count(a), max(a) FROM a371_p WHERE t = 'w58' AND a < 60
+count:int8 | max:int4
+5 | 58
+-- SELECT 1
+
+> SELECT count(a), max(a) FROM a371_p x JOIN (VALUES ('w58'), ('w158')) y(t) USING (t) WHERE a < 60
+count:int8 | max:int4
+10 | 58
+-- SELECT 1
+
+> COMMIT
+-- COMMIT
+
+> SET enable_bitmapscan = on
+-- SET
+
+> SET enable_indexscan = off
+-- SET
+
+> BEGIN ISOLATION LEVEL SERIALIZABLE
+-- BEGIN
+
+> EXPLAIN (COSTS OFF) SELECT count(a), max(a) FROM a371_p WHERE v @> ARRAY[58] AND a < 60
+QUERY PLAN:text
+Aggregate
+  ->  Bitmap Heap Scan on a371_p
+        Recheck Cond: ((v @> '{58}'::integer[]) AND (a < 60))
+        ->  Bitmap Index Scan on a371_p_v
+              Index Cond: (v @> '{58}'::integer[])
+-- EXPLAIN
+
+> SELECT count(a), max(a) FROM a371_p WHERE v @> ARRAY[58] AND a < 60
+count:int8 | max:int4
+5 | 58
+-- SELECT 1
+
+> SELECT count(a), max(a) FROM a371_p WHERE id BETWEEN 100 AND 300 AND a < 60
+count:int8 | max:int4
+60 | 59
+-- SELECT 1
+
+> SELECT count(a), max(a) FROM a371_p WHERE r && int4range(58, 61) AND a < 60
+count:int8 | max:int4
+50 | 59
+-- SELECT 1
+
+> SELECT count(a), max(a) FROM a371_p WHERE t = 'w58' AND a < 60
+count:int8 | max:int4
+5 | 58
+-- SELECT 1
+
+> COMMIT
+-- COMMIT
+
+> RESET enable_seqscan
+-- RESET
+
+> RESET enable_bitmapscan
+-- RESET
+
+> RESET enable_indexscan
+-- RESET
+
+> DROP TABLE a371_p
+-- DROP TABLE
+

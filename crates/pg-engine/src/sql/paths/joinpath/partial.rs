@@ -362,7 +362,7 @@ impl Search<'_, '_, '_> {
 
     /// Path `p` of the group's top relation as a plan returning the serial plan's row.
     fn alt_plan(&self, p: &JP, layout: &[usize]) -> Option<Plan> {
-        let (plan, alayout) = self.build(p);
+        let (plan, alayout) = self.build_whole(p);
         if !matches!(plan, Plan::Join { .. }) {
             return None;
         }

@@ -1,0 +1,160 @@
+> CREATE EXTENSION fuzzystrmatch
+-- CREATE EXTENSION
+
+> SELECT w, dmetaphone(w), dmetaphone_alt(w)
+>   FROM unnest(ARRAY['', ' ', 'a', 'J', 'aj', 'gnome', 'knight', 'pneumatic', 'wrack', 'psalm',
+>     'Bobby', 'Caesar', 'Chianti', 'bacher', 'Michael', 'character', 'chorus', 'chore', 'architect', 'orchid', 'McHugh',
+>     'church', 'Czerny', 'Lewicz', 'focaccia', 'accident', 'success', 'bacchus', 'McClellan', 'back', 'cio', 'city', 'mac caffrey',
+>     'edge', 'Edgar', 'width', 'ghost', 'ghi', 'laugh', 'bough', 'hugh', 'tough', 'signed', 'agnes', 'tagliaro', 'gyro', 'gem',
+>     'danger', 'ranger', 'van gent', 'schget', 'agier', 'agier ', 'agiere', 'biaggi', 'baggage', 'aha', 'ahb', 'Jose', 'San Jacinto', 'Yankelovich',
+>     'bajador', 'ajkl', 'hajj', 'cabrillo', 'gallegos', 'balle', 'thumb', 'number', 'hammer', 'Campbell', 'phone', 'iraq', 'rogier', 'hochmeier',
+>     'island', 'sugar', 'Sholz', 'Sheila', 'Asia', 'Slavosia', 'Smith', 'Szabo', 'school', 'schooner', 'schermerhorn', 'schenker', 'schlep', 'schwa', 'science',
+>     'artois', 'resnais', 'nation', 'match', 'Thomas', 'thumb', 'attorney', 'Vivian', 'Wasserman', 'Uomo', 'Womo', 'who', 'Arnow', 'Filipowicz', 'Witz', 'Wicz', 'Wiczek',
+>     'Xavier', 'breaux', 'exact', 'Zhao', 'pizza', 'Pozner', 'Kowalzi', 'O''Brien', 'naïve', 'Ça', 'garçon', 'muñoz', 'Я', 'Ǻ', '日本語', '1234'])
+>        WITH ORDINALITY AS t(w, i) ORDER BY i
+w:text | dmetaphone:text | dmetaphone_alt:text
+ |  | 
+  |  | 
+a | A | A
+J | J | A
+aj | AJ | A
+gnome | NM | NM
+knight | NT | NT
+pneumatic | NMTK | NMTK
+wrack | RK | RK
+psalm | SLM | SLM
+Bobby | PP | PP
+Caesar | SSR | SSR
+Chianti | KNT | KNT
+bacher | PKR | PKR
+Michael | MKL | MXL
+character | KRKT | KRKT
+chorus | KRS | KRS
+chore | XR | XR
+architect | ARKT | ARKT
+orchid | ARKT | ARKT
+McHugh | MK | MK
+church | XRX | XRK
+Czerny | SRN | XRN
+Lewicz | LTS | LFX
+focaccia | FKX | FKX
+accident | AKST | AKST
+success | SKSS | SKSS
+bacchus | PKS | PKS
+McClellan | MKLL | MKLL
+back | PK | PK
+cio | S | X
+city | ST | ST
+mac caffrey | MKFR | MKFR
+edge | AJ | AJ
+Edgar | ATKR | ATKR
+width | AT | FT
+ghost | KST | KST
+ghi | J | J
+laugh | LF | LF
+bough | P | P
+hugh | H | H
+tough | TF | TF
+signed | SNT | SKNT
+agnes | AKNS | ANS
+tagliaro | TKLR | TLR
+gyro | KR | JR
+gem | JM | KM
+danger | TNJR | TNKR
+ranger | RNJR | RNKR
+van gent | FNKN | FNKN
+schget | XKT | SKT
+agier | AJ | AJR
+agier  | AJR | AJR
+agiere | AJR | AKR
+biaggi | PJ | PK
+baggage | PKJ | PKK
+aha | AH | AH
+ahb | AP | AP
+Jose | HS | HS
+San Jacinto | SNHS | SNHS
+Yankelovich | ANKL | ANKL
+bajador | PJTR | PHTR
+ajkl | AKL | AKL
+hajj | HJ | HJ
+cabrillo | KPRL | KPR
+gallegos | KLKS | KKS
+balle | PL | P
+thumb | 0M | TM
+number | NMR | NMR
+hammer | HMR | HMR
+Campbell | KMPL | KMPL
+phone | FN | FN
+iraq | ARK | ARK
+rogier | RJ | RJR
+hochmeier | HKMR | HKMR
+island | ALNT | ALNT
+sugar | XKR | SKR
+Sholz | SLS | SLS
+Sheila | XL | XL
+Asia | AS | AX
+Slavosia | SLFS | XLFX
+Smith | SM0 | XMT
+Szabo | SP | XP
+school | SKL | SKL
+schooner | SKNR | SKNR
+schermerhorn | XRMR | SKRM
+schenker | XNKR | SKNK
+schlep | XLP | SLP
+schwa | X | XF
+science | SNS | SNS
+artois | ART | ARTS
+resnais | RSN | RSNS
+nation | NXN | NXN
+match | MX | MX
+Thomas | TMS | TMS
+thumb | 0M | TM
+attorney | ATRN | ATRN
+Vivian | FFN | FFN
+Wasserman | ASRM | FSRM
+Uomo | AM | AM
+Womo | AM | FM
+who | A | A
+Arnow | ARN | ARNF
+Filipowicz | FLPT | FLPF
+Witz | ATS | FFX
+Wicz | ATS | FFX
+Wiczek | ATSK | FFXK
+Xavier | SF | SFR
+breaux | PR | PR
+exact | AKSK | AKSK
+Zhao | J | J
+pizza | PS | PTS
+Pozner | PSNR | PSNR
+Kowalzi | KLS | KLTS
+O'Brien | APRN | APRN
+naïve | NF | NF
+Ça |  | 
+garçon | KRN | KRN
+muñoz | MS | MS
+Я |  | 
+Ǻ | S | S
+日本語 |  | 
+1234 |  | 
+-- SELECT 123
+
+> SELECT dmetaphone(NULL), dmetaphone_alt(NULL)
+dmetaphone:text | dmetaphone_alt:text
+NULL | NULL
+-- SELECT 1
+
+> SELECT length(dmetaphone(repeat('Schwarzenegger', 1000)))
+length:int4
+4
+-- SELECT 1
+
+> WITH g(s) AS (SELECT unnest(string_to_array('a,e,i,o,u,y,b,c,d,f,g,h,j,k,l,m,n,p,q,r,s,t,v,w,x,z,gn,kn,pn,wr,ps,ch,chia,ach,bacher,caesar,chae,harac,hor,chore,orches,cz,wicz,cia,cc,uccee,ck,ci,ce,hu,dg,gh,gli,ges,ger,danger,rgy,ogy,aggi,van ,sch,get,gier,ier,jose,san ,ll,illo,alle,as,umb,er,ph,mer,isl,sugar,sh,heim,sio,sian,sz,sc,ais,tion,tch,th,tth,om,wh,ewski,witz,iaux,zh,zzo,ç,ñ, ', ','))),
+>      w(s) AS (SELECT a.s || b.s FROM g a, g b UNION ALL SELECT a.s || c.s || b.s FROM g a, g b, (VALUES ('a'), ('ie'), ('s'), ('g'), ('c'), (' ')) c(s))
+> SELECT count(*), md5(string_agg(dmetaphone(s), ',' ORDER BY s COLLATE "C")), md5(string_agg(dmetaphone_alt(s), ',' ORDER BY s COLLATE "C")) FROM w
+count:int8 | md5:text | md5:text
+65863 | 376c6e41f4c55201fc79f9d3ca49b30f | 8c5ac6438bc1dc343c8fff849549b51a
+-- SELECT 1
+
+> DROP EXTENSION fuzzystrmatch
+-- DROP EXTENSION
+

@@ -7,7 +7,7 @@ use crate::types::numeric::Numeric;
 use crate::types::{DataType as T, Value};
 use crate::types::decint::DecInt;
 
-fn num(v: &Value) -> Numeric {
+pub(super) fn num(v: &Value) -> Numeric {
     match v {
         Value::Numeric(n) => (**n).clone(),
         v => v
@@ -1005,6 +1005,12 @@ pub fn register(r: &mut Registry) {
         ("timestamptz_larger", "timestamptz_smaller", Timestamptz(-1)),
         ("interval_larger", "interval_smaller", Interval(-1)),
         ("cashlarger", "cashsmaller", Money),
+        ("bytea_larger", "bytea_smaller", Bytea),
+        ("network_larger", "network_smaller", Inet),
+        ("oidlarger", "oidsmaller", Oid),
+        ("pg_lsn_larger", "pg_lsn_smaller", PgLsn),
+        ("tidlarger", "tidsmaller", Tid),
+        ("timetz_larger", "timetz_smaller", Timetz(-1)),
     ] {
         r.func(larger, vec![t.clone(), t.clone()], t.clone(), larger_of);
         r.func(smaller, vec![t.clone(), t.clone()], t, smaller_of);
@@ -1119,6 +1125,17 @@ pub fn register(r: &mut Registry) {
     r.func("log10", vec![Float8], Float8, log10_f);
     r.func("log10", vec![num.clone()], num.clone(), log10_num);
     r.func("log", vec![num.clone(), num.clone()], num.clone(), log_num2);
+    // The names of the functions behind them, in pg_proc too.
+    r.func("dexp", vec![Float8], Float8, exp_f);
+    r.func("dlog1", vec![Float8], Float8, ln_f);
+    r.func("dlog10", vec![Float8], Float8, log10_f);
+    r.func("dround", vec![Float8], Float8, round_f);
+    r.func("dtrunc", vec![Float8], Float8, trunc_f);
+    r.func("numeric_sqrt", vec![num.clone()], num.clone(), sqrt_num);
+    r.func("numeric_exp", vec![num.clone()], num.clone(), exp_num);
+    r.func("numeric_ln", vec![num.clone()], num.clone(), ln_num);
+    r.func("numeric_log", vec![num.clone(), num.clone()], num.clone(), log_num2);
+    r.func("numeric_div_trunc", vec![num.clone(), num.clone()], num.clone(), div_num);
     for name in ["power", "pow"] {
         r.func(name, vec![Float8, Float8], Float8, power_f);
         r.func(name, vec![num.clone(), num.clone()], num.clone(), power_num);
@@ -1200,7 +1217,7 @@ pub fn register(r: &mut Registry) {
     let _ = Ret::Poly;
 }
 
-fn int8inc(a: &[Value], _: &FnCtx) -> Result<Value> {
+pub(super) fn int8inc(a: &[Value], _: &FnCtx) -> Result<Value> {
     let v = a[0].as_i64().unwrap_or(0);
     Ok(Value::Int8(v.checked_add(1).ok_or_else(|| {
         err!(NUMERIC_VALUE_OUT_OF_RANGE, "bigint out of range")
@@ -1231,54 +1248,40 @@ fn int_sum(a: &[Value], _: &FnCtx) -> Result<Value> {
 
 /// text_larger / text_smaller & co. under a collation: the first if it sorts after (before)
 /// the second, else the second.
-fn collated_pick(
-    a: &[Value],
-    c: &FnCtx,
-    coll: &crate::types::collation::Collation,
-    larger: bool,
-) -> Value {
-    let bp = matches!(c.arg_type(0), T::Bpchar(_));
-    let trim = |v: &Value| -> String {
-        let s = super::text_arg(v);
-        if bp { s.trim_end_matches(' ') } else { s }.to_string()
+/// The larger or smaller of two values. Of two equal ones text's and bpchar's functions give
+/// the first (`cmp >= 0 ? arg1 : arg2`), the others the second (`cmp > 0`).
+fn pick(a: &[Value], c: &FnCtx, better: std::cmp::Ordering) -> Value {
+    use std::cmp::Ordering;
+    let ty = c.arg_type(0);
+    let o = match (&a[0], &a[1]) {
+        (Value::Text(x), Value::Text(y)) => {
+            let trim = |s: &'_ str| -> String {
+                if matches!(ty, T::Bpchar(_)) { s.trim_end_matches(' ') } else { s }.to_string()
+            };
+            match c.coll {
+                Some(k) => k.cmp(&trim(x), &trim(y)),
+                None => trim(x).as_bytes().cmp(trim(y).as_bytes()),
+            }
+        }
+        (x, y) => match c.coll {
+            Some(k) => crate::types::collation::cmp_values(k, x, y),
+            None => x.cmp_total(y),
+        },
     };
-    let o = coll.cmp(&trim(&a[0]), &trim(&a[1]));
-    let first = if larger {
-        o == std::cmp::Ordering::Greater
-    } else {
-        o == std::cmp::Ordering::Less
-    };
+    let first = o == better || (o == Ordering::Equal && matches!(ty, T::Text | T::Bpchar(_) | T::Tid));
     if first { a[0].clone() } else { a[1].clone() }
 }
 
 fn larger_of(a: &[Value], c: &FnCtx) -> Result<Value> {
-    if let Some(coll) = c.coll
-        && matches!(a[0], Value::Text(_))
-    {
-        return Ok(collated_pick(a, c, coll, true));
-    }
-    Ok(if a[0].cmp_total(&a[1]) == std::cmp::Ordering::Less {
-        a[1].clone()
-    } else {
-        a[0].clone()
-    })
+    Ok(pick(a, c, std::cmp::Ordering::Greater))
 }
 
 fn smaller_of(a: &[Value], c: &FnCtx) -> Result<Value> {
-    if let Some(coll) = c.coll
-        && matches!(a[0], Value::Text(_))
-    {
-        return Ok(collated_pick(a, c, coll, false));
-    }
-    Ok(if a[1].cmp_total(&a[0]) == std::cmp::Ordering::Less {
-        a[1].clone()
-    } else {
-        a[0].clone()
-    })
+    Ok(pick(a, c, std::cmp::Ordering::Less))
 }
 
 /// The {count, sum} state of int2_avg_accum / int4_avg_accum.
-fn int8_avg_state(v: &Value) -> Result<[i64; 2]> {
+pub(super) fn int8_avg_state(v: &Value) -> Result<[i64; 2]> {
     let items = v
         .as_array()
         .map(|a| a.items.iter().map(|x| x.as_i64()).collect::<Vec<_>>())
@@ -1308,6 +1311,12 @@ fn float8_state(v: &Value, fname: &str) -> Result<[f64; 3]> {
             "{fname}: expected 3-element float8 array"
         )),
     }
+}
+
+/// The {N, Sx, Sxx, Sy, Syy, Sxy} state of float8_regr_accum.
+pub(super) fn float8_regr_state(v: &Value, fname: &str) -> Result<[f64; 6]> {
+    let v = float8_array(v, fname, 6)?;
+    Ok([v[0], v[1], v[2], v[3], v[4], v[5]])
 }
 
 /// check_float8_array: the `n` values of a float8[] transition state.

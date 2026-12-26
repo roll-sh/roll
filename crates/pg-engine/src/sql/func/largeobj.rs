@@ -186,6 +186,7 @@ fn lo_truncate64(a: &[Value], c: &FnCtx) -> Result<Value> {
 fn create(c: &FnCtx, oid: u32) -> Result<u32> {
     let cat = c.exec.catalog();
     let me = c.exec.current_user();
+    crate::session::ddl::lock_role(c.exec, me)?;
     largeobj::create(&mut c.exec.txn.borrow_mut(), &cat, oid, me)
 }
 

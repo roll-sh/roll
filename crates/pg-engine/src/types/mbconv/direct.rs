@@ -9,6 +9,7 @@ use super::{
     WIN1251, invalid_encoding, mule_mblen, untranslatable, verifychar,
 };
 use crate::error::Result;
+use std::sync::OnceLock;
 
 const LC_ISO8859_1: u8 = 0x81;
 const LC_ISO8859_2: u8 = 0x82;
@@ -511,88 +512,40 @@ fn mic2sjis(src: &[u8]) -> Result<Vec<u8>> {
     })
 }
 
-/// big5.c's `BinarySearchRange` over a range table ending in a sentinel row.
-fn binary_search_range(array: &[(u16, u16)], high: i32, code: u16) -> u16 {
-    let (mut low, mut high) = (0i32, high);
-    let mut mid = high >> 1;
-    while low <= high {
-        let (mc, mp) = (array[mid as usize].0 as i32, array[mid as usize].1 as i32);
-        let code = code as i32;
-        if mc <= code && array[mid as usize + 1].0 as i32 > code {
-            if mp == 0 {
-                return 0;
-            }
-            if code >= 0xa140 {
-                // big5 to cns
-                let tmp = ((code & 0xff00) - (mc & 0xff00)) >> 8;
-                let hi = code & 0xff;
-                let lo = mc & 0xff;
-                let distance = tmp * 0x9d + hi - lo
-                    + if hi >= 0xa1 {
-                        if lo >= 0xa1 { 0 } else { -0x22 }
-                    } else if lo >= 0xa1 {
-                        0x22
-                    } else {
-                        0
-                    };
-                let tmp = (mp & 0xff) + distance - 0x21;
-                let tmp = (mp & 0xff00) + ((tmp / 0x5e) << 8) + 0x21 + tmp % 0x5e;
-                return tmp as u16;
-            } else {
-                // cns to big5
-                let tmp = ((code & 0xff00) - (mc & 0xff00)) >> 8;
-                let distance = tmp * 0x5e + ((code & 0xff) - (mc & 0xff));
-                let lo = mp & 0xff;
-                let tmp = lo + distance - if lo >= 0xa1 { 0x62 } else { 0x40 };
-                let lo = tmp % 0x9d;
-                let tmp = (mp & 0xff00) + ((tmp / 0x9d) << 8) + if lo > 0x3e { 0x62 } else { 0x40 } + lo;
-                return tmp as u16;
-            }
-        } else if mc > code {
-            high = mid - 1;
-        } else {
-            low = mid + 1;
-        }
-        mid = (low + high) >> 1;
-    }
-    0
+/// Which CNS 11643 character each BIG5 code is, and back: PostgreSQL 18.6's answers for every code
+/// (gen_big5.py, which says how the table is laid out), not its big5.c, which is partly from lv,
+/// under the GPL.
+fn big5_table() -> &'static [u8] {
+    static T: OnceLock<Vec<u8>> = OnceLock::new();
+    T.get_or_init(|| zstd::decode_all(&include_bytes!("big5_cns.bin.zst")[..]).expect("the BIG5 table decompresses"))
 }
 
-/// `BIG5toCNS`: (CNS code with the high bits set, charset), charset 0 when unmapped.
+/// The CNS 11643 character of a BIG5 code, and its plane's MULE_INTERNAL charset (0: none).
 fn big5_to_cns(big5: u16) -> (u16, u8) {
-    let (cns, lc);
-    if big5 < 0xc940 {
-        if let Some(&(_, c)) = B1C4.iter().find(|r| r.0 == big5) {
-            return (c | 0x8080, LC_CNS11643_4);
-        }
-        cns = binary_search_range(&BIG5_LEVEL1_TO_CNS_PLANE1, 23, big5);
-        lc = LC_CNS11643_1;
-    } else if big5 == 0xc94a {
-        cns = 0x4442;
-        lc = LC_CNS11643_1;
-    } else {
-        if let Some(&(_, c)) = B2C3.iter().find(|r| r.0 == big5) {
-            return (c | 0x8080, LC_CNS11643_3);
-        }
-        cns = binary_search_range(&BIG5_LEVEL2_TO_CNS_PLANE2, 46, big5);
-        lc = LC_CNS11643_2;
-    }
-    if cns == 0 {
-        return (b'?' as u16, 0);
-    }
-    (cns | 0x8080, lc)
+    let at = 3 * (big5 as usize & 0x7fff);
+    let [plane, h, l] = big5_table()[at..at + 3] else { unreachable!() };
+    let lc = match plane {
+        1 => LC_CNS11643_1,
+        2 => LC_CNS11643_2,
+        3 => LC_CNS11643_3,
+        4 => LC_CNS11643_4,
+        _ => 0,
+    };
+    (u16::from_be_bytes([h, l]), lc)
 }
 
-/// `CNStoBIG5` (0 when unmapped).
+/// The BIG5 code of a CNS 11643 character (both bytes from 0x80) of charset `lc`, 0 when it has none.
 fn cns_to_big5(cns: u16, lc: u8) -> u16 {
-    let cns = cns & 0x7f7f;
-    match lc {
-        LC_CNS11643_1 => binary_search_range(&CNS_PLANE1_TO_BIG5_LEVEL1, 24, cns),
-        LC_CNS11643_2 => binary_search_range(&CNS_PLANE2_TO_BIG5_LEVEL2, 47, cns),
-        LC_CNS11643_3 => B2C3.iter().find(|r| r.1 == cns).map_or(0, |r| r.0),
-        LC_CNS11643_4 => B1C4.iter().find(|r| r.1 == cns).map_or(0, |r| r.0),
-        _ => 0,
-    }
+    let plane = match lc {
+        LC_CNS11643_1 => 0,
+        LC_CNS11643_2 => 1,
+        LC_CNS11643_3 => 2,
+        LC_CNS11643_4 => 3,
+        _ => return 0,
+    };
+    let [h, l] = cns.to_be_bytes().map(|b| b as usize & 0x7f);
+    let at = 3 * 0x8000 + 2 * (plane * 0x4000 + h * 0x80 + l);
+    u16::from_be_bytes([big5_table()[at], big5_table()[at + 1]])
 }
 
 fn euc_tw2big5(src: &[u8]) -> Result<Vec<u8>> {
@@ -973,60 +926,6 @@ const ISO88592_2_WIN1250: [u8; 128] = [
     0xd0, 0xd1, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xdb, 0xdc, 0xdd, 0xde, 0xdf,
     0xe0, 0xe1, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xeb, 0xec, 0xed, 0xee, 0xef,
     0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0xfa, 0xfb, 0xfc, 0xfd, 0xfe, 0xff,
-];
-
-// big5Level1ToCnsPlane1: 25 entries
-const BIG5_LEVEL1_TO_CNS_PLANE1: [(u16, u16); 25] = [
-    (0xa140, 0x2121), (0xa1f6, 0x2258), (0xa1f7, 0x2257), (0xa1f8, 0x2259), (0xa2af, 0x2421), (0xa3c0, 0x4221),
-    (0xa3e1, 0x0000), (0xa440, 0x4421), (0xacfe, 0x5753), (0xacff, 0x0000), (0xad40, 0x5323), (0xafd0, 0x5754),
-    (0xbbc8, 0x6b51), (0xbe52, 0x6b50), (0xbe53, 0x6f5c), (0xc1ab, 0x7536), (0xc2cb, 0x7535), (0xc2cc, 0x7737),
-    (0xc361, 0x782e), (0xc3b9, 0x7865), (0xc3ba, 0x7864), (0xc3bb, 0x7866), (0xc456, 0x782d), (0xc457, 0x7962),
-    (0xc67f, 0x0000),
-];
-
-// cnsPlane1ToBig5Level1: 26 entries
-const CNS_PLANE1_TO_BIG5_LEVEL1: [(u16, u16); 26] = [
-    (0x2121, 0xa140), (0x2257, 0xa1f7), (0x2258, 0xa1f6), (0x2259, 0xa1f8), (0x234f, 0x0000), (0x2421, 0xa2af),
-    (0x2571, 0x0000), (0x4221, 0xa3c0), (0x4242, 0x0000), (0x4421, 0xa440), (0x5323, 0xad40), (0x5753, 0xacfe),
-    (0x5754, 0xafd0), (0x6b50, 0xbe52), (0x6b51, 0xbbc8), (0x6f5c, 0xbe53), (0x7535, 0xc2cb), (0x7536, 0xc1ab),
-    (0x7737, 0xc2cc), (0x782d, 0xc456), (0x782e, 0xc361), (0x7864, 0xc3ba), (0x7865, 0xc3b9), (0x7866, 0xc3bb),
-    (0x7962, 0xc457), (0x7d4c, 0x0000),
-];
-
-// big5Level2ToCnsPlane2: 48 entries
-const BIG5_LEVEL2_TO_CNS_PLANE2: [(u16, u16); 48] = [
-    (0xc940, 0x2121), (0xc94a, 0x0000), (0xc94b, 0x212b), (0xc96c, 0x214d), (0xc9be, 0x214c), (0xc9bf, 0x217d),
-    (0xc9ed, 0x224e), (0xcaf7, 0x224d), (0xcaf8, 0x2439), (0xd77a, 0x3f6a), (0xd77b, 0x387e), (0xdba7, 0x3f6b),
-    (0xddfc, 0x4176), (0xddfd, 0x4424), (0xe8a3, 0x554c), (0xe976, 0x5723), (0xeb5b, 0x5a29), (0xebf1, 0x554b),
-    (0xebf2, 0x5b3f), (0xecde, 0x5722), (0xecdf, 0x5c6a), (0xedaa, 0x5d75), (0xeeeb, 0x642f), (0xeeec, 0x6039),
-    (0xf056, 0x5d74), (0xf057, 0x6243), (0xf0cb, 0x5a28), (0xf0cc, 0x6337), (0xf163, 0x6430), (0xf16b, 0x6761),
-    (0xf16c, 0x6438), (0xf268, 0x6934), (0xf269, 0x6573), (0xf2c3, 0x664e), (0xf375, 0x6762), (0xf466, 0x6935),
-    (0xf4b5, 0x664d), (0xf4b6, 0x6962), (0xf4fd, 0x6a4c), (0xf663, 0x6a4b), (0xf664, 0x6c52), (0xf977, 0x7167),
-    (0xf9c4, 0x7166), (0xf9c5, 0x7234), (0xf9c6, 0x7240), (0xf9c7, 0x7235), (0xf9d2, 0x7241), (0xf9d6, 0x0000),
-];
-
-// cnsPlane2ToBig5Level2: 49 entries
-const CNS_PLANE2_TO_BIG5_LEVEL2: [(u16, u16); 49] = [
-    (0x2121, 0xc940), (0x212b, 0xc94b), (0x214c, 0xc9be), (0x214d, 0xc96c), (0x217d, 0xc9bf), (0x224d, 0xcaf7),
-    (0x224e, 0xc9ed), (0x2439, 0xcaf8), (0x387e, 0xd77b), (0x3f6a, 0xd77a), (0x3f6b, 0xdba7), (0x4424, 0x0000),
-    (0x4176, 0xddfc), (0x4177, 0x0000), (0x4424, 0xddfd), (0x554b, 0xebf1), (0x554c, 0xe8a3), (0x5722, 0xecde),
-    (0x5723, 0xe976), (0x5a28, 0xf0cb), (0x5a29, 0xeb5b), (0x5b3f, 0xebf2), (0x5c6a, 0xecdf), (0x5d74, 0xf056),
-    (0x5d75, 0xedaa), (0x6039, 0xeeec), (0x6243, 0xf057), (0x6337, 0xf0cc), (0x642f, 0xeeeb), (0x6430, 0xf163),
-    (0x6438, 0xf16c), (0x6573, 0xf269), (0x664d, 0xf4b5), (0x664e, 0xf2c3), (0x6761, 0xf16b), (0x6762, 0xf375),
-    (0x6934, 0xf268), (0x6935, 0xf466), (0x6962, 0xf4b6), (0x6a4b, 0xf663), (0x6a4c, 0xf4fd), (0x6c52, 0xf664),
-    (0x7166, 0xf9c4), (0x7167, 0xf977), (0x7234, 0xf9c5), (0x7235, 0xf9c7), (0x7240, 0xf9c6), (0x7241, 0xf9d2),
-    (0x7245, 0x0000),
-];
-
-// b1c4: 4 entries
-const B1C4: [(u16, u16); 4] = [
-    (0xc879, 0x2123), (0xc87b, 0x2124), (0xc87d, 0x212a), (0xc8a2, 0x2152),
-];
-
-// b2c3: 7 entries
-const B2C3: [(u16, u16); 7] = [
-    (0xf9d6, 0x4337), (0xf9d7, 0x4f50), (0xf9d8, 0x444e), (0xf9d9, 0x504a), (0xf9da, 0x2c5d), (0xf9db, 0x3d7e),
-    (0xf9dc, 0x4b5c),
 ];
 
 const IBMKANJI: [(u16, u16, u32); 389] = [

@@ -44,6 +44,8 @@ pub struct ViewBase {
     /// The columns of the relation under each of `layers` that its query reads, whichever of its
     /// outputs the statement does.
     pub reads: Vec<BTreeSet<i16>>,
+    /// Where the view's query names the columns, or the row, of the relation under it.
+    pub refs: Vec<i32>,
 }
 
 impl ViewBase {
@@ -198,7 +200,13 @@ impl Binder<'_, '_> {
         cascaded: bool,
     ) -> Result<std::result::Result<ViewBase, NotUpdatable>> {
         self.check_view_restricted(v)?;
-        self.view_update_layer(v, cols, cascaded, false)
+        if self.written_views.contains(&v.oid) {
+            return Err(super::rules::ring(&v.name));
+        }
+        self.written_views.push(v.oid);
+        let r = crate::stack::guard(|| self.view_update_layer(v, cols, cascaded, false));
+        self.written_views.pop();
+        r
     }
 
     /// `auto_update_view`, down to the base table; `shallow`: only this view's own query
@@ -249,11 +257,10 @@ impl Binder<'_, '_> {
         } else {
             Some(rv.schemaname.as_str())
         };
-        let alias = rv
-            .alias
-            .as_ref()
-            .map(|a| a.aliasname.clone())
-            .unwrap_or_else(|| rv.relname.clone());
+        let named = rv.alias.as_ref().map(ast::alias_name);
+        let alias = named.as_ref().map_or(&*rv.relname, |a| a.name).to_string();
+        // Its columns under the names the FROM item gives them.
+        let given = rv.alias.as_ref().map(|a| ast::names(&a.colnames)).unwrap_or_default();
         let cascade_down = cascaded || v.check_option.as_deref() == Some("cascaded");
         // The base relation: a table, or another automatically updatable view.
         let (base, inner_view, rel) =
@@ -283,6 +290,18 @@ impl Binder<'_, '_> {
                 }
                 _ => return fail(SINGLE),
             };
+        let mut rel = rel;
+        for (c, n) in rel.cols.iter_mut().filter(|c| !c.hidden).zip(&given) {
+            c.name = n.clone();
+        }
+        // (By its schema too, where it has no alias.)
+        rel.schema = match &named {
+            Some(a) => a.schema.map(str::to_string),
+            None => {
+                let of = inner_view.as_ref().map_or(base.schema, |iv| iv.view.schema);
+                Some(self.cat.schema_name(of).to_string())
+            }
+        };
         // Select-list items naming a system column of the base table stand in as NULLs:
         // they read, but can't be written.
         let mut targets_list = s.target_list.clone();
@@ -291,12 +310,15 @@ impl Binder<'_, '_> {
         let mut names_under: Vec<Option<usize>> = Vec::new();
         {
             // The columns of the relation right under the view.
-            let under_names: Vec<Option<String>> = match &inner_view {
+            let mut under_names: Vec<Option<String>> = match &inner_view {
                 Some(iv) => iv.view.columns.iter().map(|c| Some(c.0.clone())).collect(),
                 None => (base.columns.iter())
                     .map(|c| (!c.dropped).then(|| c.name.clone()))
                     .collect(),
             };
+            for (c, n) in under_names.iter_mut().flatten().zip(&given) {
+                *c = n.clone();
+            }
             let col_index =
                 |n: &str| under_names.iter().position(|x| x.as_deref() == Some(n));
             let live = under_names.iter().filter(|c| c.is_some()).count();
@@ -348,16 +370,14 @@ impl Binder<'_, '_> {
         let saved_perms = std::mem::take(&mut self.perms);
         let base_oid = inner_view.as_ref().map_or(base.oid, |iv| iv.view.oid);
         let saved_as = self.check_as;
-        self.check_as = if v.option("security_invoker") {
-            self.definer
-        } else {
-            Some(v.owner)
-        };
+        self.check_as = self.view_role(v);
         let mut lvl = Level::new();
         lvl.barrier = true;
-        lvl.scope = Scope { rels: vec![rel] };
+        lvl.scope = Scope { rels: vec![ScopeRel { target: true, ..rel }] };
         self.levels.push(lvl);
         let saved_reach = self.leave_statement();
+        // (What it reads of the relation is the view's to read: noted, whatever is of the statement's target.)
+        let saved_target = (self.target_read, self.target_refs.replace(Vec::new()), std::mem::take(&mut self.target_noted));
         let r = (|| -> Result<_> {
             let (mut targets, mut reads) = (Vec::new(), BTreeSet::new());
             for item in &targets_list {
@@ -377,6 +397,8 @@ impl Binder<'_, '_> {
             };
             Ok((targets, st, cond, reads))
         })();
+        let refs = self.target_refs.take().unwrap_or_default();
+        (self.target_read, self.target_refs, self.target_noted) = saved_target;
         self.back_in_statement(saved_reach);
         self.levels.pop();
         self.check_as = saved_as;
@@ -463,6 +485,7 @@ impl Binder<'_, '_> {
             cond_needs,
             layers,
             reads,
+            refs,
         }))
     }
 
@@ -476,16 +499,16 @@ impl Binder<'_, '_> {
         let r = f(self);
         reads.extend(&self.perms.rels[at].select_cols);
         if let Some(u) = under {
-            self.require_view_outputs(u);
+            let of = self.check_as;
+            self.require_view_outputs(u, of);
         }
         self.perms.rels.retain(|p| p.privs != 0);
         let needs = std::mem::replace(&mut self.perms, outer);
         Ok((r?, needs))
     }
 
-    /// What the outputs of `vb` need that the statement read (`note_col`).
-    fn require_view_outputs(&mut self, vb: &ViewBase) {
-        let as_user = self.check_as;
+    /// What the outputs of `vb` need that the statement read (`note_col`), noted for `as_user`.
+    fn require_view_outputs(&mut self, vb: &ViewBase, as_user: Option<u32>) {
         let Some(read) = self.perms.rels.iter().find(|p| p.oid == vb.view.oid && p.as_user == as_user).map(|p| p.select_cols.clone()) else {
             return;
         };
@@ -502,14 +525,18 @@ impl Binder<'_, '_> {
     /// (`insert`).
     /// A statement that reads the view (needs SELECT on it) reads what is under it, too.
     pub(crate) fn require_view_bodies(&mut self, vb: &ViewBase, insert: bool) {
-        let as_user = self.check_as;
+        let as_user = self.target_as();
         let read = |p: &super::perms::RelPerm| {
             p.oid == vb.view.oid && p.as_user == as_user && (p.privs & crate::catalog::acl::SELECT != 0 || !p.select_cols.is_empty())
         };
-        if self.perms.rels.iter().any(read) {
+        let reads = match self.written_through.needs {
+            Some(_) => self.reads_target(),
+            None => self.perms.rels.iter().any(read),
+        };
+        if reads {
             self.require_view_reads(vb);
         }
-        self.require_view_outputs(vb);
+        self.require_view_outputs(vb, as_user);
         for (c, needs) in vb.conds.iter().zip(&vb.cond_needs) {
             if c.2 || !insert {
                 self.perms.add(needs);
@@ -520,8 +547,9 @@ impl Binder<'_, '_> {
 
 /// An INSERT ... VALUES on a view with column defaults, as `rewriteTargetListIU` makes it:
 /// DEFAULT items and the columns not given take the view's defaults. None: no change.
-pub(crate) fn with_view_defaults(s: &pb::InsertStmt, v: &ViewDef) -> Option<pb::InsertStmt> {
-    if v.defaults.iter().all(Option::is_none) {
+/// `defaults`: `Binder::view_defaults`.
+pub(crate) fn with_view_defaults(s: &pb::InsertStmt, v: &ViewDef, defaults: &[Option<String>]) -> Option<pb::InsertStmt> {
+    if defaults.iter().all(Option::is_none) {
         return None;
     }
     let sel = match s.select_stmt.as_deref().and_then(inner) {
@@ -551,7 +579,7 @@ pub(crate) fn with_view_defaults(s: &pb::InsertStmt, v: &ViewDef) -> Option<pb::
             .unzip()
     };
     let default = |k: usize| {
-        v.defaults
+        defaults
             .get(k)
             .cloned()
             .flatten()
@@ -618,6 +646,37 @@ impl Binder<'_, '_> {
                 })
     }
 
+    /// What view `vb`'s columns take by default (build_column_default at the view): the view's own,
+    /// else that of the column's domain. Not that of the column under it, but for an INSERT: a
+    /// column it leaves out is left out of the relation under the view, where, if that is a view,
+    /// the same is asked again.
+    pub(crate) fn view_defaults(&self, vb: &ViewBase, insert: bool) -> Vec<Option<String>> {
+        let default = |k: usize| {
+            let own = |view: &ViewDef, k: usize| view.defaults.get(k).cloned().flatten();
+            if let Some(d) = own(&vb.view, k) {
+                return Some(d);
+            }
+            let column = vb.cols.get(k).and_then(|c| vb.base.columns.get(c.base?));
+            if let Some(d) = column.and_then(|c| self.cat.domains.get(&c.domain?)?.default.clone()) {
+                return Some(d);
+            }
+            let mut k = k;
+            for (i, (_, under, _)) in vb.layers.iter().enumerate().take_while(|_| insert) {
+                k = under.get(k).copied().flatten()?;
+                if let Some(d) = own(&vb.layers.get(i + 1)?.0, k) {
+                    return Some(d);
+                }
+            }
+            None
+        };
+        (0..vb.view.columns.len()).map(default).collect()
+    }
+
+    /// Whose rights a view's query has: its owner's, or with security_invoker its invoker's.
+    pub(crate) fn view_role(&self, v: &ViewDef) -> Option<u32> {
+        if v.option("security_invoker") { self.definer } else { Some(v.owner) }
+    }
+
     /// The privileges a write through updatable view `vb` needs under it: each relation
     /// under a view needs `privs` as that view's owner (its invoker with security_invoker),
     /// outermost first. `cols`: the top view's columns written (as INSERT or UPDATE
@@ -631,11 +690,7 @@ impl Binder<'_, '_> {
         let saved = self.check_as;
         let mut cur: Vec<usize> = cols.map(|c| c.0.to_vec()).unwrap_or_default();
         for (k, (view, map, _)) in vb.layers.iter().enumerate() {
-            self.check_as = if view.option("security_invoker") {
-                self.definer
-            } else {
-                Some(view.owner)
-            };
+            self.check_as = self.view_role(view);
             let next = vb.layers.get(k + 1).map_or(vb.base.oid, |l| l.0.oid);
             cur = cur
                 .iter()
@@ -655,11 +710,7 @@ impl Binder<'_, '_> {
     pub(crate) fn require_view_reads(&mut self, vb: &ViewBase) {
         let saved = self.check_as;
         for (k, (view, ..)) in vb.layers.iter().enumerate() {
-            self.check_as = if view.option("security_invoker") {
-                self.definer
-            } else {
-                Some(view.owner)
-            };
+            self.check_as = self.view_role(view);
             let next = vb.layers.get(k + 1).map_or(vb.base.oid, |l| l.0.oid);
             let idx = self.require_rel(next, crate::catalog::acl::SELECT);
             self.perms.rels[idx].select_cols.extend(&vb.reads[k]);
@@ -686,19 +737,19 @@ fn relation_events(
     outer: &mut Vec<u32>,
     include_triggers: bool,
     include_cols: Option<&[usize]>,
-) -> i32 {
+) -> Result<i32> {
     use crate::catalog::trigger_type as tt;
     if outer.contains(&oid) {
-        return 0;
+        return Ok(0);
     }
     if b.cat.tables.contains_key(&oid) {
-        return ALL_EVENTS;
+        return Ok(ALL_EVENTS);
     }
     let Some(v) = b.cat.views.get(&oid).cloned() else {
-        return 0;
+        return Ok(0);
     };
     if v.materialized {
-        return 0;
+        return Ok(0);
     }
     let mut events = 0;
     for r in b.cat.rules.values().filter(|r| r.table == oid) {
@@ -712,7 +763,7 @@ fn relation_events(
         }
     }
     if events == ALL_EVENTS {
-        return events;
+        return Ok(events);
     }
     if include_triggers {
         for x in b
@@ -728,7 +779,7 @@ fn relation_events(
             }
         }
         if events == ALL_EVENTS {
-            return events;
+            return Ok(events);
         }
     }
     if let Ok(Ok(vb)) = b.view_update_layer(&v, false, false, true) {
@@ -744,12 +795,12 @@ fn relation_events(
         if b.cat.views.contains_key(&vb.base.oid) {
             let base_cols: Vec<usize> = updatable.iter().filter_map(|k| vb.cols[*k].base).collect();
             outer.push(oid);
-            auto &= relation_events(b, vb.base.oid, outer, include_triggers, Some(&base_cols));
+            auto &= crate::stack::guard(|| relation_events(b, vb.base.oid, outer, include_triggers, Some(&base_cols)))?;
             outer.pop();
         }
         events |= auto;
     }
-    events
+    Ok(events)
 }
 
 /// pg_relation_is_updatable's event mask for a view and, per column, pg_column_is_updatable
@@ -758,17 +809,17 @@ pub fn view_updatability(
     ctx: &crate::exec::ExecCtx,
     v: &Arc<ViewDef>,
     include_triggers: bool,
-) -> (i32, Vec<bool>) {
+) -> Result<(i32, Vec<bool>)> {
     let mut b = Binder::new(ctx, Vec::new());
     // (Only analyzed, never planned: its PL/pgSQL calls don't run, view_query_is_auto_updatable.)
     b.skip_procs = true;
-    let mask = relation_events(&mut b, v.oid, &mut Vec::new(), include_triggers, None);
+    b.unplanned = true;
+    let mask = relation_events(&mut b, v.oid, &mut Vec::new(), include_triggers, None)?;
     let cols = (0..v.columns.len())
         .map(|k| {
-            relation_events(&mut b, v.oid, &mut Vec::new(), include_triggers, Some(&[k]))
-                & (UPDATE | DELETE)
-                == UPDATE | DELETE
+            let events = relation_events(&mut b, v.oid, &mut Vec::new(), include_triggers, Some(&[k]))?;
+            Ok(events & (UPDATE | DELETE) == UPDATE | DELETE)
         })
-        .collect();
-    (mask, cols)
+        .collect::<Result<_>>()?;
+    Ok((mask, cols))
 }

@@ -1,235 +1,141 @@
-//! `metaphone(text, int)` (fuzzystrmatch.c's `_metaphone`, non-traditional variant).
+//! Metaphone (Lawrence Philips' algorithm), for fuzzystrmatch's `metaphone(text, int)`: from Apache
+//! Commons Codec 1.15's `Metaphone` (Apache-2.0, https://commons.apache.org/codec), by way of roll
+//! search's port of it (crates/search-analysis/src/phonetic/metaphone.rs on main), over bytes.
+//!
+//! PostgreSQL 18.6 answers otherwise in many cases (GH is an F, or silent after B, D or H; CH, TCH,
+//! SCHW, GN, DG, a B after an M, the beginnings). Those rules are written from the server's answers
+//! alone (1.5 million words, real and random, compared), not from its source: fuzzystrmatch.c's
+//! metaphone comes from a Perl module under Perl's licence, so don't port from it here.
 
 use crate::Result;
 use crate::error::{Error, code};
 use crate::sql::func::{FnCtx, text_arg};
 use crate::types::Value;
 
-const MAX_METAPHONE_STRLEN: usize = 255;
-const SH: u8 = b'X';
-const TH: u8 = b'0';
-const CODES: [u8; 26] = [1, 16, 4, 16, 9, 2, 4, 16, 9, 2, 0, 2, 2, 2, 1, 4, 0, 2, 4, 4, 1, 0, 0, 0, 8, 0];
-
-fn getcode(c: u8) -> u8 {
-    if c.is_ascii_alphabetic() { CODES[(c.to_ascii_uppercase() - b'A') as usize] } else { 0 }
-}
-fn isvowel(c: u8) -> bool {
-    getcode(c) & 1 != 0
-}
-fn affecth(c: u8) -> bool {
-    getcode(c) & 4 != 0
-}
-fn makesoft(c: u8) -> bool {
-    getcode(c) & 8 != 0
-}
-fn noghtof(c: u8) -> bool {
-    getcode(c) & 16 != 0
-}
+/// The longest word and the longest code, in bytes.
+const MAX: usize = 255;
 
 pub(super) fn metaphone(a: &[Value], _: &FnCtx) -> Result<Value> {
-    let s = text_arg(&a[0]).as_bytes();
-    if s.is_empty() {
-        return Ok(Value::text(""));
+    let word = text_arg(&a[0]);
+    if word.is_empty() {
+        return Ok(Value::text(String::new()));
     }
-    if s.len() > MAX_METAPHONE_STRLEN {
-        return Err(Error::new(
-            code::INVALID_PARAMETER_VALUE,
-            format!("argument exceeds the maximum length of {MAX_METAPHONE_STRLEN} bytes"),
-        ));
+    if word.len() > MAX {
+        return Err(Error::new(code::INVALID_PARAMETER_VALUE, format!("argument exceeds the maximum length of {MAX} bytes")));
     }
-    let req = a[1].as_i64().unwrap_or(0);
-    if req > MAX_METAPHONE_STRLEN as i64 {
-        return Err(Error::new(
-            code::INVALID_PARAMETER_VALUE,
-            format!("output exceeds the maximum length of {MAX_METAPHONE_STRLEN} bytes"),
-        ));
+    let max = a[1].as_i64().unwrap_or(0);
+    if max > MAX as i64 {
+        return Err(Error::new(code::INVALID_PARAMETER_VALUE, format!("output exceeds the maximum length of {MAX} bytes")));
     }
-    if req <= 0 {
+    if max <= 0 {
         return Err(Error::new(code::ZERO_LENGTH_CHARACTER_STRING, "output cannot be empty string"));
     }
-    Ok(Value::text(String::from_utf8_lossy(&encode(s, req as usize)).into_owned()))
+    Ok(Value::text(metaphone_code(word.as_bytes(), max as usize)))
 }
 
-/// `_metaphone` over `word` (a C string: it ends at a NUL).
-fn encode(word: &[u8], max: usize) -> Vec<u8> {
-    let end = word.iter().position(|&c| c == 0).unwrap_or(word.len());
-    let word = &word[..end];
-    let at = |i: usize| word.get(i).copied().unwrap_or(0).to_ascii_uppercase();
-    let mut out: Vec<u8> = Vec::new();
-    let mut w = 0usize;
-    // The first letter.
-    while !at(w).is_ascii_alphabetic() {
-        if at(w) == 0 {
-            return out;
+/// The code of `word`, at most `max` letters.
+fn metaphone_code(word: &[u8], max: usize) -> String {
+    // What comes before the first letter doesn't count.
+    let Some(start) = word.iter().position(|c| c.is_ascii_alphabetic()) else {
+        return String::new();
+    };
+    let w = word[start..].to_ascii_uppercase();
+    let at = |i: usize| w.get(i).copied().unwrap_or(0);
+    let vowel = |c: u8| matches!(c, b'A' | b'E' | b'I' | b'O' | b'U');
+    let front = |c: u8| matches!(c, b'E' | b'I' | b'Y');
+    let region = |i: usize, t: &[u8]| w[i..].starts_with(t);
+    let before = |i: usize, back: usize, of: &[u8]| i >= back && of.contains(&w[i - back]);
+    let mut code = String::new();
+    // The beginnings that are written otherwise than they sound: their code, and their length.
+    let mut n = match (w[0], at(1)) {
+        (b'K' | b'G' | b'P', b'N') | (b'A', b'E') | (b'W', b'R' | b'H') => {
+            code.push(w[1].into());
+            2
         }
-        w += 1;
-    }
-    let next = |w: usize| at(w + 1);
-    match at(w) {
-        b'A' => {
-            if next(w) == b'E' {
-                out.push(b'E');
-                w += 2;
-            } else {
-                out.push(b'A');
-                w += 1;
-            }
+        (b'X', _) => {
+            code.push('S');
+            1
         }
-        b'G' | b'K' | b'P' => {
-            if next(w) == b'N' {
-                out.push(b'N');
-                w += 2;
-            }
+        (c, _) if vowel(c) => {
+            code.push(c.into());
+            1
         }
-        b'W' => {
-            if next(w) == b'H' || next(w) == b'R' {
-                out.push(next(w));
-                w += 2;
-            } else if isvowel(next(w)) {
-                out.push(b'W');
-                w += 2;
-            }
-        }
-        b'X' => {
-            out.push(b'S');
-            w += 1;
-        }
-        c @ (b'E' | b'I' | b'O' | b'U') => {
-            out.push(c);
-            w += 1;
-        }
-        _ => {}
-    }
-    while at(w) != 0 && out.len() < max {
-        let cur = at(w);
-        let back = |n: usize| if w >= n { at(w - n) } else { 0 };
-        let after_next = if next(w) != 0 { at(w + 2) } else { 0 };
-        // Lookahead: the letter `n` ahead, or the string's end.
-        let ahead = |n: usize| {
-            let mut i = 0;
-            while i < n && at(w + i) != 0 {
-                i += 1;
-            }
-            at(w + i)
-        };
-        let mut skip = 0;
-        if !cur.is_ascii_alphabetic() || (cur == back(1) && cur != b'C') {
-            w += 1;
+        _ => 0,
+    };
+    while code.len() < max && n < w.len() {
+        let c = w[n];
+        let prev = if n > 0 { w[n - 1] } else { 0 };
+        let next = at(n + 1);
+        if c != b'C' && prev == c {
+            n += 1;
             continue;
         }
-        let nx = next(w);
-        match cur {
-            b'B' => {
-                if back(1) != b'M' {
-                    out.push(b'B');
-                }
-            }
+        match c {
+            b'B' if prev != b'M' => code.push('B'),
             b'C' => {
-                if makesoft(nx) {
-                    if after_next == b'A' && nx == b'I' {
-                        out.push(SH);
-                    } else if back(1) == b'S' {
-                    } else {
-                        out.push(b'S');
-                    }
-                } else if nx == b'H' {
-                    out.push(if after_next == b'R' || back(1) == b'S' { b'K' } else { SH });
-                    skip += 1;
+                if region(n, b"CIA") {
+                    code.push('X');
+                } else if prev == b'S' && front(next) {
+                } else if front(next) {
+                    code.push('S');
+                } else if prev == b'S' && next == b'H' {
+                    code.push('K');
+                } else if next == b'H' {
+                    code.push(if at(n + 2) == b'R' { 'K' } else { 'X' });
                 } else {
-                    out.push(b'K');
+                    code.push('K');
                 }
             }
             b'D' => {
-                if nx == b'G' && makesoft(after_next) {
-                    out.push(b'J');
-                    skip += 1;
+                if next == b'G' && front(at(n + 2)) {
+                    code.push('J');
+                    n += 1;
                 } else {
-                    out.push(b'T');
+                    code.push('T');
                 }
             }
             b'G' => {
-                if nx == b'H' {
-                    if !(noghtof(back(3)) || back(4) == b'H') {
-                        out.push(b'F');
-                        skip += 1;
+                if next == b'H' {
+                    if !(before(n, 3, b"BDH") || before(n, 4, b"H")) {
+                        code.push('F');
                     }
-                } else if nx == b'N' {
-                    if !after_next.is_ascii_alphabetic() || (after_next == b'E' && ahead(3) == b'D') {
-                    } else {
-                        out.push(b'K');
-                    }
-                } else if makesoft(nx) && back(1) != b'G' {
-                    out.push(b'J');
+                } else if next == b'N' && (!at(n + 2).is_ascii_alphabetic() || region(n, b"GNED")) {
                 } else {
-                    out.push(b'K');
+                    code.push(if front(next) && prev != b'G' { 'J' } else { 'K' });
                 }
             }
-            b'H' => {
-                if isvowel(nx) && !affecth(back(1)) {
-                    out.push(b'H');
-                }
-            }
-            b'K' => {
-                if back(1) != b'C' {
-                    out.push(b'K');
-                }
-            }
-            b'P' => out.push(if nx == b'H' { b'F' } else { b'P' }),
-            b'Q' => out.push(b'K'),
+            b'H' if vowel(next) && !matches!(prev, b'C' | b'S' | b'P' | b'T' | b'G') => code.push('H'),
+            b'F' | b'J' | b'L' | b'M' | b'N' | b'R' => code.push(c.into()),
+            b'K' if prev != b'C' => code.push('K'),
+            b'P' => code.push(if next == b'H' { 'F' } else { 'P' }),
+            b'Q' => code.push('K'),
             b'S' => {
-                if nx == b'I' && (after_next == b'O' || after_next == b'A') {
-                    out.push(SH);
-                } else if nx == b'H' {
-                    out.push(SH);
-                    skip += 1;
-                } else if nx == b'C' && ahead(2) == b'H' && ahead(3) == b'W' {
-                    out.push(SH);
-                    skip += 2;
+                if region(n, b"SCHW") {
+                    code.push('X');
+                    n += 2;
+                } else if region(n, b"SH") || region(n, b"SIO") || region(n, b"SIA") {
+                    code.push('X');
                 } else {
-                    out.push(b'S');
+                    code.push('S');
                 }
             }
             b'T' => {
-                if nx == b'I' && (after_next == b'O' || after_next == b'A') {
-                    out.push(SH);
-                } else if nx == b'H' {
-                    out.push(TH);
-                    skip += 1;
+                if region(n, b"TIA") || region(n, b"TIO") {
+                    code.push('X');
+                } else if next == b'H' {
+                    code.push('0');
                 } else {
-                    out.push(b'T');
+                    code.push('T');
                 }
             }
-            b'V' => out.push(b'F'),
-            b'W' => {
-                if isvowel(nx) {
-                    out.push(b'W');
-                }
-            }
-            b'X' => {
-                out.push(b'K');
-                if out.len() < max {
-                    out.push(b'S');
-                }
-            }
-            b'Y' => {
-                if isvowel(nx) {
-                    out.push(b'Y');
-                }
-            }
-            b'Z' => out.push(b'S'),
-            b'F' | b'J' | b'L' | b'M' | b'N' | b'R' => out.push(cur),
+            b'V' => code.push('F'),
+            b'W' | b'Y' if vowel(next) => code.push(c.into()),
+            b'X' => code.push_str("KS"),
+            b'Z' => code.push('S'),
             _ => {}
         }
-        w += skip + 1;
+        n += 1;
     }
-    out
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn metaphone_vectors() {
-        assert_eq!(super::encode(b"GUMBO", 4), b"KM");
-        assert_eq!(super::encode(b"knight", 10), b"NFT");
-    }
+    code.truncate(max);
+    code
 }

@@ -148,6 +148,7 @@ fn read_sys_indexes(t: SysTable, lines: &[(usize, Vec<&str>)]) -> Vec<Arc<Index>
             clustered: false,
             replident: false,
             not_ready: false,
+            dead: false,
             check_xmin: 0,
         }));
     }
@@ -498,6 +499,7 @@ fn stand_in_scan(table: Arc<Table>, filter: Option<Expr>) -> ScanPlan {
         phv_quals: Vec::new(),
         phv_proj: false,
         check_as: None,
+        secured: None,
         rti: Default::default(),
         useful: Default::default(),
         params: Default::default(),

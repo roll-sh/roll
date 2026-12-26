@@ -224,7 +224,7 @@ impl Search<'_, '_, '_> {
             m.scan.part.as_ref()?.iter().find(|l| l.parent.oid == level.parent.oid).cloned()
         };
         let parent = level.parent.clone();
-        parent.partkey.as_ref()?;
+        parent.partkey.as_ref().filter(|_| !level.old_order)?;
         let mut bounds: Vec<PartBound> = level.siblings.clone();
         bounds.push(level.bound.clone());
         {
@@ -347,7 +347,7 @@ impl Search<'_, '_, '_> {
                     _ => None,
                 };
                 let kcoll = parted[0].colls.get(j).cloned().flatten();
-                let nondet = |x: &Option<Arc<crate::types::collation::Collation>>| x.as_ref().is_some_and(|c| !c.deterministic);
+                let nondet = |x: &Option<Arc<crate::types::collation::Collation>>| x.as_ref().is_some_and(|c| !c.exact());
                 if (nondet(&ccoll) || nondet(&kcoll))
                     && ccoll.as_ref().map(|c| c.name.as_str()) != kcoll.as_ref().map(|c| c.name.as_str())
                 {
@@ -373,7 +373,7 @@ impl Search<'_, '_, '_> {
                     .get(j)
                     .cloned()
                     .flatten()
-                    .filter(|c| !c.deterministic)
+                    .filter(|c| !c.exact())
                     .map(|c| c.name.clone());
                 for a in 0..n {
                     for b in 0..n {
@@ -1216,7 +1216,7 @@ fn lat_groups(side: &LatSide) -> Option<(PartLevel, Vec<PartBound>, Vec<Vec<usiz
             .all(|(_, s, _)| s.part.as_ref().is_some_and(|ls| ls.iter().any(|l| l.parent.oid == oid)))
     };
     let level = side.members[0].1.part.as_ref()?.iter().find(|l| in_all(l.parent.oid))?.clone();
-    level.parent.partkey.as_ref()?;
+    level.parent.partkey.as_ref().filter(|_| !level.old_order)?;
     let mut bounds: Vec<PartBound> = level.siblings.clone();
     bounds.push(level.bound.clone());
     {
@@ -1299,7 +1299,7 @@ impl Planner<'_, '_> {
             || llevel.types.len() != rlevel.types.len()
             || llevel.types.iter().zip(&rlevel.types).any(|(a, b)| a.without_typmod() != b.without_typmod())
             || lbounds != rbounds
-            || llevel.colls.iter().chain(&rlevel.colls).flatten().any(|c| !c.deterministic)
+            || llevel.colls.iter().chain(&rlevel.colls).flatten().any(|c| !c.exact())
             || [llevel.parent.rowtype, rlevel.parent.rowtype]
                 .iter()
                 .any(|r| self.whole_rows.borrow().contains(r))

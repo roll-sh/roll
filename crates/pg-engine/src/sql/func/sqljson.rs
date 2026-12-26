@@ -207,6 +207,7 @@ pub fn def(name: &str) -> Arc<FuncDef> {
                     spread: false,
                     ret: Ret::Fixed(T::Json),
                     strict: false,
+                    closed: false,
                     volatility: 's',
                     imp,
                     min_args: 0,
@@ -977,7 +978,7 @@ pub struct ColSpec {
     pub ty: T,
     /// None: FOR ORDINALITY.
     pub query: Option<ColQuery>,
-    /// The column's declared type as written when it is a domain (`ty` is its base type).
+    /// The column's declared type as it prints when it is a domain (`ty` is its base type) or another type of a user's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub type_shown: Option<String>,
 }

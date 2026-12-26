@@ -135,6 +135,18 @@ pub fn all(txn: &Txn) -> Result<Vec<(u32, LoMeta)>> {
     Ok(out)
 }
 
+/// The roles that the large objects `txn` made or changed refer to: owners, and those with rights.
+pub fn roles_written(txn: &Txn) -> Result<Vec<u32>> {
+    let start = META.to_vec();
+    let mut out = Vec::new();
+    for v in txn.writes_in(&start, &prefix_end(&start))?.values().flatten() {
+        let m = decode_meta(v)?;
+        out.push(m.owner);
+        out.extend(m.acl.iter().flatten().flat_map(|i| [i.grantee, i.grantor]));
+    }
+    Ok(out)
+}
+
 /// Every pg_largeobject row: (loid, pageno, data).
 pub fn all_pages(txn: &Txn) -> Result<Vec<(u32, i32, Bytes)>> {
     let start = DATA.to_vec();

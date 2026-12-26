@@ -3,6 +3,7 @@
 //! same text forms.
 
 use crate::error::{Error, Result, code};
+use crate::sql::costs::PgMulAdd;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
 
@@ -131,6 +132,7 @@ impl Geo {
 }
 
 // ── fuzzy comparisons and checked arithmetic (float.h) ──
+// (Added as geo_decls.h adds them: infinite values compare, and the last digit rounds alike.)
 
 pub fn fp_zero(a: f64) -> bool {
     a.abs() <= EPSILON
@@ -142,16 +144,16 @@ pub fn fp_ne(a: f64, b: f64) -> bool {
     a != b && (a - b).abs() > EPSILON
 }
 pub fn fp_lt(a: f64, b: f64) -> bool {
-    b - a > EPSILON
+    a + EPSILON < b
 }
 pub fn fp_le(a: f64, b: f64) -> bool {
-    a - b <= EPSILON
+    a <= b + EPSILON
 }
 pub fn fp_gt(a: f64, b: f64) -> bool {
-    a - b > EPSILON
+    a > b + EPSILON
 }
 pub fn fp_ge(a: f64, b: f64) -> bool {
-    b - a <= EPSILON
+    a + EPSILON >= b
 }
 
 /// float8_eq & co.: NaN equals NaN and sorts above everything.
@@ -235,7 +237,7 @@ pub fn div(a: f64, b: f64) -> Result<f64> {
 }
 
 /// pg_hypot: sqrt(x² + y²) without needless overflow. `1 + (y/x)²` is one fused
-/// multiply-add, as compilers contract it on the reference (aarch64) builds.
+/// multiply-add on aarch64, where compilers contract it (`pg_mul_add`).
 pub fn hypot(x: f64, y: f64) -> f64 {
     if x.is_infinite() || y.is_infinite() {
         return f64::INFINITY;
@@ -251,7 +253,7 @@ pub fn hypot(x: f64, y: f64) -> f64 {
         return x;
     }
     let yx = y / x;
-    x * yx.mul_add(yx, 1.0).sqrt()
+    x * yx.pg_mul_add(yx, 1.0).sqrt()
 }
 
 // ── text input ──
@@ -633,7 +635,12 @@ pub fn point_eq(a: &Point, b: &Point) -> bool {
 }
 
 pub fn point_dt(a: &Point, b: &Point) -> Result<f64> {
-    Ok(hypot(mi(a.x, b.x)?, mi(a.y, b.y)?))
+    let (x, y) = (mi(a.x, b.x)?, mi(a.y, b.y)?);
+    let d = hypot(x, y);
+    if d.is_infinite() && x.is_finite() && y.is_finite() {
+        return Err(overflow());
+    }
+    Ok(d)
 }
 
 pub fn point_sl(a: &Point, b: &Point) -> Result<f64> {

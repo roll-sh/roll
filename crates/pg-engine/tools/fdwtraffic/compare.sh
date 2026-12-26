@@ -20,7 +20,7 @@ for p in $B $((B + 1)) $((B + 2)) $((B + 3)); do
   ss -ltn | grep -q ":$p " && { echo "port $p busy" >&2; exit 1; }
 done
 mkdir -p "$T"
-docker rm -f "$N-psql" >/dev/null 2>&1
+docker rm -fv "$N-psql" >/dev/null 2>&1
 docker run -d --name "$N-psql" --network host --cpuset-cpus "$CCPUS" -v "$T:$T" \
   -v /sys/fs/cgroup:/hostcg:ro --entrypoint sleep "$PG_IMAGE" infinity >/dev/null
 run() { # side port container
@@ -38,7 +38,7 @@ run() { # side port container
 }
 for side in $SIDES; do
   if [ "$side" = pg ]; then
-    docker rm -f "$N-pg" >/dev/null 2>&1
+    docker rm -fv "$N-pg" >/dev/null 2>&1
     docker run -d --name "$N-pg" --cpuset-cpus "$CPUS" --cpu-shares 2 --shm-size=1g --network host \
       -e POSTGRES_PASSWORD=pw -e POSTGRES_INITDB_ARGS="--locale=C --encoding=UTF8" "$PG_IMAGE" \
       -c port=$B -c listen_addresses=$L -c shared_buffers=2GB -c maintenance_work_mem=256MB \
@@ -46,11 +46,11 @@ for side in $SIDES; do
     i=0; until docker exec "$N-pg" pg_isready -U postgres -h $L -p $B -q 2>/dev/null; do sleep 1; i=$((i + 1)); [ $i -lt 60 ] || break; done
     sleep 2
     run pg $B "$N-pg"
-    docker rm -f -v "$N-pg" >/dev/null
+    docker rm -fv "$N-pg" >/dev/null
   else
     rm -rf "$T/engine"; mkdir -p "$T/engine"
     d=$(dirname "$eng")
-    docker rm -f "$N-eng" >/dev/null 2>&1
+    docker rm -fv "$N-eng" >/dev/null 2>&1
     docker run -d --name "$N-eng" --cpuset-cpus "$CPUS" --cpu-shares 2 --network host \
       --user "$(id -u):$(id -g)" -v "$d:$d:ro" -v "$T/engine:$T/engine" \
       -v /usr/share/zoneinfo:/usr/share/zoneinfo:ro -e TMPDIR="$T/engine" "$ENGINE_IMAGE" \
@@ -59,7 +59,7 @@ for side in $SIDES; do
     i=0; until ss -ltn | grep -q ":$((B + 2)) "; do sleep 0.2; i=$((i + 1)); [ $i -lt 300 ] || break; done
     run engine $((B + 2)) "$N-eng"
     docker logs "$N-eng" > "$T/engine.log" 2>&1
-    docker stop -t 30 "$N-eng" >/dev/null; docker rm -f "$N-eng" >/dev/null
+    docker stop -t 30 "$N-eng" >/dev/null; docker rm -fv "$N-eng" >/dev/null
   fi
 done
-docker rm -f "$N-psql" >/dev/null
+docker rm -fv "$N-psql" >/dev/null

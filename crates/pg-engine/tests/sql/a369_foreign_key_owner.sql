@@ -108,6 +108,14 @@ select (select is_called from s.as_u) as as_u, (select is_called from s.as_other
 
 drop schema s cascade; drop extension btree_gist; drop role a369_o1; drop role a369_o2; drop role a369_u;
 
+-- rights taken away in the middle of a statement: the rows after it are refused
+create role a369_o1; create role a369_o2; create schema s; grant all on schema s to a369_o1, a369_o2; create table s.mp(a int primary key); insert into s.mp select generate_series(1, 9); create table s.mc(a int, n int references s.mp, m int references s.mp on delete cascade); alter table s.mp owner to a369_o2; alter table s.mc owner to a369_o1; grant select on s.mp, s.mc to a369_o1;
+create function s.rv() returns trigger language plpgsql as $$ begin if new.a = 2 then revoke select on s.mp from a369_o2; end if; return null; end $$; create trigger "A" after insert on s.mc for each row execute function s.rv();
+insert into s.mc values (1, 1, 1), (3, 3, 3); insert into s.mc values (1, 4, 4), (2, 5, 5), (3, 6, 6); select count(*) from s.mc;
+create function s.rd() returns trigger language plpgsql as $$ begin if old.a = 1 then revoke delete on s.mc from a369_o1; end if; return old; end $$; update s.mc set n = null; create trigger b before delete on s.mc for each row execute function s.rd();
+delete from s.mp where a in (1, 3); select count(*) from s.mc; delete from s.mp where a = 3; delete from s.mp where a = 1; select count(*) from s.mc;
+drop schema s cascade; drop role a369_o1; drop role a369_o2;
+
 -- what a name finds in what a cascade runs: by the owner's search_path (their "$user", no schema they may not use)
 create role a369_o1; create role a369_o2; create schema a369_o1 authorization a369_o1; create schema s; grant all on schema s to a369_o1, a369_o2; create schema hid; 
 create table public.me(t text); insert into public.me values ('public'); grant select on public.me to public; create table a369_o1.me(t text); insert into a369_o1.me values ('owner''s'); grant select on a369_o1.me to public; create table hid.me(t text); insert into hid.me values ('hidden'); grant select on hid.me to public;

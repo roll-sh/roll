@@ -2,6 +2,7 @@
 //! RANGE) and their multiranges. Values don't carry their type; bounds are plain subtype values.
 
 use super::text::{FormatCtx, format_plain, parse_value};
+use super::collation::Collation;
 use super::{DataType, Value};
 use crate::error::{Error, Result, code};
 use serde::{Deserialize, Serialize};
@@ -54,13 +55,26 @@ impl Hash for RangeType {
 
 impl RangeType {
     /// The subtype's collation (`rng_collation`), when bounds don't compare as their bytes do.
+    /// ("default" is the database's: that of the statement running on this thread; `coll_in`
+    /// outside of one.)
     pub fn coll(&self) -> Option<Arc<crate::types::collation::Collation>> {
+        self.coll_or(crate::types::collation::default)
+    }
+
+    /// `coll` in catalog `cat`'s database.
+    pub fn coll_in(&self, cat: &crate::catalog::Catalog) -> Option<Arc<crate::types::collation::Collation>> {
+        self.coll_or(|| crate::types::collation::default_for(cat))
+    }
+
+    fn coll_or(
+        &self,
+        default: impl FnOnce() -> Arc<crate::types::collation::Collation>,
+    ) -> Option<Arc<crate::types::collation::Collation>> {
         if self.collation == 0 || !self.subtype.collatable() {
             return None;
         }
-        // ("default" is the database's: that of the statement running on this thread.)
         let c = if self.collation == crate::types::collation::DEFAULT_OID && self.coll_def.is_none() {
-            crate::types::collation::default()
+            default()
         } else {
             let def = match &self.coll_def {
                 Some(d) => d.clone(),
@@ -68,7 +82,7 @@ impl RangeType {
             };
             crate::types::collation::get(&def).ok()?
         };
-        Some(c).filter(|c| !c.bytewise() || !c.deterministic)
+        crate::types::collation::for_strings(c, &self.subtype)
     }
 
     /// Whether ranges are canonicalised to `[)` by stepping integer or date bounds.
@@ -82,40 +96,72 @@ impl RangeType {
 }
 
 thread_local! {
-    /// The collation range bounds compare under (see `under`).
-    static COLL: std::cell::RefCell<Option<Arc<crate::types::collation::Collation>>> =
-        const { std::cell::RefCell::new(None) };
+    /// What range bounds compare under (see `under`); null: as the values say.
+    static COLL: std::cell::Cell<*const Collation> = const { std::cell::Cell::new(std::ptr::null()) };
 }
 
 /// While the guard lives, range bounds compare under `c`: the subtype collation of the
 /// range type a function or a sort works on (the binder attaches it to the call).
-pub fn under(c: Option<Arc<crate::types::collation::Collation>>) -> CollGuard {
-    CollGuard(Some(COLL.with(|x| x.replace(c))))
+pub fn under(c: Option<Arc<Collation>>) -> CollGuard<'static> {
+    let p = c.as_ref().map_or(std::ptr::null(), Arc::as_ptr);
+    CollGuard { prev: COLL.replace(p), _held: c, _of: std::marker::PhantomData }
 }
 
-pub struct CollGuard(Option<Option<Arc<crate::types::collation::Collation>>>);
+/// `under` a borrowed one.
+pub fn under_ref(c: &Collation) -> CollGuard<'_> {
+    CollGuard { prev: COLL.replace(c), _held: None, _of: std::marker::PhantomData }
+}
 
-impl Drop for CollGuard {
+/// What the bounds compared under before is put back when it is dropped. (Not `Send`: it holds
+/// a pointer.)
+pub struct CollGuard<'a> {
+    prev: *const Collation,
+    _held: Option<Arc<Collation>>,
+    _of: std::marker::PhantomData<&'a Collation>,
+}
+
+impl Drop for CollGuard<'_> {
     fn drop(&mut self) {
-        if let Some(prev) = self.0.take() {
-            COLL.with(|x| *x.borrow_mut() = prev);
-        }
+        COLL.set(self.prev);
     }
 }
 
-/// Bounds under the range type's own collation, when it has a special one.
-fn scope(rt: &RangeType) -> Option<CollGuard> {
-    rt.coll().map(|c| under(Some(c)))
+/// Bounds under the range type's own collation or its subtype's own order, when it has one
+/// (an enum's or a composite's in the running statement's catalog; `parse` and `binary`'s
+/// input ask their names' for it).
+fn scope(rt: &RangeType) -> Option<CollGuard<'static>> {
+    if rt.subtype.collatable() {
+        return rt.coll().map(|c| under(Some(c)));
+    }
+    if !rt.subtype.own_order() {
+        return None;
+    }
+    crate::session::current::with_current(|ctx| crate::types::collation::for_type(&ctx.catalog(), &rt.subtype))
+        .flatten()
+        .map(|c| under(Some(c)))
+}
+
+/// `scope` for a value read with `ctx`, whose names know the catalog's types.
+pub(super) fn input_scope(rt: &RangeType, ctx: &FormatCtx) -> Option<CollGuard<'static>> {
+    if rt.subtype.collatable() || !rt.subtype.own_order() {
+        return None;
+    }
+    ctx.names.as_ref()?.type_order(&rt.subtype).map(|c| under(Some(c)))
 }
 
 /// `FunctionCall2Coll(rng_cmp_proc_finfo, rng_collation, ...)`: two bound values.
 fn vcmp(a: &Value, b: &Value) -> Ordering {
-    COLL.with(|c| match (&*c.borrow(), a, b) {
-        (Some(c), Value::Text(x), Value::Text(y)) => c.cmp(x, y),
-        // (A composite subtype's fields under theirs: `Collation::record`.)
-        (Some(c), Value::Record(_), Value::Record(_)) => crate::types::collation::cmp_values(c, a, b),
-        _ => a.cmp_total(b),
-    })
+    let c = COLL.get();
+    if c.is_null() {
+        return a.cmp_total(b);
+    }
+    // SAFETY: the guard that put it there holds it, or borrows it, until it is dropped and
+    // puts the one before back.
+    let c = unsafe { &*c };
+    match (a, b) {
+        (Value::Text(x), Value::Text(y)) => c.cmp(x, y),
+        _ => crate::types::collation::cmp_values(c, a, b),
+    }
 }
 
 /// The built-in range types.
@@ -875,6 +921,7 @@ pub fn parse(s: &str, rt: &RangeType, ctx: &FormatCtx) -> Result<Range> {
     let upper = upper
         .map(|v| parse_value(&v, &rt.subtype, ctx))
         .transpose()?;
+    let _g = input_scope(rt, ctx);
     make(
         rt,
         Bound {

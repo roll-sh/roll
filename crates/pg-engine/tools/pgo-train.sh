@@ -89,7 +89,7 @@ stop() {
   [ -z "$CUR" ] || : >"$PROFDIR/.ran"
   CUR=
 }
-cleanup() { [ -z "$EPID" ] || kill -TERM "$EPID" 2>/dev/null || true; docker rm -f "$CLI" >/dev/null 2>&1 || true; }
+cleanup() { [ -z "$EPID" ] || kill -TERM "$EPID" 2>/dev/null || true; docker rm -fv "$CLI" >/dev/null 2>&1 || true; }
 trap cleanup EXIT INT TERM
 
 b() { $(tc) "$BENCH" --target wire --port "$PORT" --password pw --label train "$@" >>"$WORK/out/bench.log" 2>&1 \

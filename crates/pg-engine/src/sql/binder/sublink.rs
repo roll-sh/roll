@@ -1827,7 +1827,8 @@ fn any_join(cat: &Catalog, plan: &Plan, sub: &Subquery, unplanned: &Unplanned) -
     // The select list may read queries further up (their values reach this one as its
     // own outer references), and this query's row: a LATERAL subquery to
     // convert_ANY_sublink_to_join, pulled up, its values in the join's clause (kept as
-    // outer references here, put in place below).
+    // outer references here, put in place below: once. A value of a query further up put in here
+    // is that query's `Outer(1, k)`, which would be read as this sub-select's own value `k` there).
     let exprs = match exprs {
         Some(ex) if ex.iter().any(Expr::has_outer_refs) => {
             let mut ok = true;
@@ -1837,8 +1838,7 @@ fn any_join(cat: &Catalog, plan: &Plan, sub: &Subquery, unplanned: &Unplanned) -
                     e.transform(&mut |x| {
                         Ok(match x {
                             Expr::Outer(1, i, t) => match sub.params.get(i) {
-                                Some(v) if v.columns().is_empty() && !v.is_volatile() => v.clone(),
-                                Some(v) if !v.is_volatile() && !has_sublink(v) => Expr::Outer(1, i, t),
+                                Some(v) if !v.is_volatile() && (v.columns().is_empty() || !has_sublink(v)) => Expr::Outer(1, i, t),
                                 _ => {
                                     ok = false;
                                     Expr::Outer(1, i, t)

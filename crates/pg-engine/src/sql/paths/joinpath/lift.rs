@@ -121,11 +121,13 @@ pub(super) fn subst(e: &Expr, map: &[Expr]) -> Expr {
     })
 }
 
+/// `e`, of the right side of a join that passes it `params`, read by the join itself: what it is passed put in, and the
+/// values of the queries around one row nearer, the join's row not between any more.
 fn subst_outer(e: Expr, params: &[Expr]) -> Expr {
-    e.rewrite(&mut |x| match x {
-        Expr::Outer(1, i, t) => params.get(i).cloned().unwrap_or(Expr::Outer(1, i, t)),
-        x => x,
-    })
+    if params.is_empty() {
+        return e;
+    }
+    crate::sql::paths::deepen::leaving(e, params)
 }
 
 /// Whether the plan reads any value of an enclosing level (a LATERAL join's parameters
@@ -426,6 +428,7 @@ fn flatten_tree(p: &Plan, nulled: u32, anulled: u32, cx: &mut Cx, semi: bool) ->
     {
         return None;
     }
+    let before = (cx.next, cx.nrel, cx.lifted, cx.bad, cx.results, cx.merged, cx.moved.len());
     // (Its sub-select outputs, no outer join nulling them, computed where read: a copy each.)
     note_moved(exprs, &vec![true; exprs.len()], cx);
     let (join, pred) = match &**input {
@@ -442,6 +445,14 @@ fn flatten_tree(p: &Plan, nulled: u32, anulled: u32, cx: &mut Cx, semi: bool) ->
     // PlaceHolderVars for its own outer joins; its outputs are wrapped above for the
     // outer joins over it.)
     let (j2, mj, mut nj) = lift(join, 0, 0, None, cx);
+    // (Asked again with those in it, "is the subquery still simple enough to pull up": `t LEFT JOIN
+    // (SELECT o.x y) s ON s.y <= t.a` has a clause over the row outside now. As the group's it
+    // would be checked where that row joins, above the outer join it belongs to.)
+    if frame.is_some() && outer_quals_read_frame(&j2, &mut vec![None], false) {
+        cx.moved.truncate(before.6);
+        (cx.next, cx.nrel, cx.lifted, cx.bad, cx.results, cx.merged) = (before.0, before.1, before.2, before.3, before.4, before.5);
+        return None;
+    }
     for x in nj.iter_mut() {
         x.0 |= nulled;
     }
@@ -838,6 +849,49 @@ fn hoist_frame_quals(p: &Plan) -> (Plan, Vec<Expr>) {
     }
 }
 
+/// jointree_contains_lateral_outer_refs of a LATERAL subquery's join tree: whether a clause of
+/// an outer join, or of anything under one (`restricted`), reads the row the subquery is passed.
+/// `frames`: the rows passed on the way to `p`, the nearest last; None is the subquery's own, of the
+/// others which values come from it.
+fn outer_quals_read_frame(p: &Plan, frames: &mut Vec<Option<Vec<bool>>>, restricted: bool) -> bool {
+    fn reads(e: &Expr, frames: &[Option<Vec<bool>>]) -> bool {
+        let mut r = (false, false);
+        expr_frame_refs(e, frames.len(), &mut r);
+        e.walk(&mut |x| {
+            if let Expr::Outer(l, k, _) = x
+                && let Some(Some(from)) = frames.len().checked_sub(*l).and_then(|i| frames.get(i))
+            {
+                r.0 |= from.get(*k).copied().unwrap_or(false);
+            }
+        });
+        r.0
+    }
+    match p {
+        Plan::Join { kind, left, right, cond, hash, params, meta, .. } => {
+            let restricted = restricted || meta.written_kind.unwrap_or(*kind) != JoinKind::Inner;
+            if restricted && cond.iter().chain(hash.iter().flat_map(|(l, r)| l.iter().chain(r))).any(|e| reads(e, frames)) {
+                return true;
+            }
+            if outer_quals_read_frame(left, frames, restricted) {
+                return true;
+            }
+            if params.is_empty() {
+                return outer_quals_read_frame(right, frames, restricted);
+            }
+            let from = params.iter().map(|e| reads(e, frames)).collect();
+            frames.push(Some(from));
+            let r = outer_quals_read_frame(right, frames, restricted);
+            frames.pop();
+            r
+        }
+        Plan::Filter { input, pred } => restricted && reads(pred, frames) || outer_quals_read_frame(input, frames, restricted),
+        Plan::Project { input, .. } => outer_quals_read_frame(input, frames, restricted),
+        Plan::Scan(sp) => restricted && sp.filter.as_ref().is_some_and(|f| reads(f, frames)),
+        // (Planned apart: an item of the group.)
+        _ => false,
+    }
+}
+
 /// A scan of the tree still checking a clause over the LATERAL references (one
 /// `hoist_frame_quals` couldn't take out): the tree can't be pulled up without them.
 fn frame_quals_left(p: &Plan) -> bool {
@@ -1229,7 +1283,12 @@ fn lift(
                 // parameterized by them.)
                 (r2, Vec::new())
             } else if !params.is_empty() {
-                let (r2, params2) = prune_params(r2, params2);
+                let (mut r2, params2) = prune_params(r2, params2);
+                // (None left: no row comes between the item and the queries around any more, whose values it
+                // still reads, a clause pushed into it say, one row nearer.)
+                if params2.is_empty() {
+                    crate::sql::paths::deepen::without(&mut r2, &[]);
+                }
                 order_lateral_scan(r2, params2)
             } else {
                 (r2, params2)

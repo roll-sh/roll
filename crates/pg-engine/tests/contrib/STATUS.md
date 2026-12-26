@@ -566,7 +566,7 @@ the same logical.conf settings and max_prepared_transactions=5. Five units now
 match: decoding_in_xact 37, stream 12 and 27, twophase_stream 12 and 23. No unit
 became newly different. These are module measurements, not new main-regression
 counts. Reports and the unit comparison are in
-`/home/meszmate/.cache/a152-resume/{regress,contrib-base}/contrib-report/test_decoding/`
+`~/.cache/a152-resume/{regress,contrib-base}/contrib-report/test_decoding/`
 and `contrib-comparison.tsv`.
 
 The nine remaining mismatches occur on both binaries: toast 30, 31, 32, 35 and
@@ -591,4 +591,4 @@ corrected batch on fresh pinned PostgreSQL 18.6 references. The result remains
 1,033/1,047 on the parent and 1,038/1,047 on the change, with the same five
 improvements and no newly differing units. All nine gaps listed above remain,
 including the same caught toast assertion. Exact commands, reports, and the
-per-unit comparison are in `/home/meszmate/.cache/a152-r2-t3-c12518e0/verification.md`.
+per-unit comparison are in `~/.cache/a152-r2-t3-c12518e0/verification.md`.

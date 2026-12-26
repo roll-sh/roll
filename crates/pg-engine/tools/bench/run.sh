@@ -95,7 +95,7 @@ engine_start() {
   if ss -ltn | grep -q ":$p "; then echo "port $p busy" >&2; exit 1; fi
   mkdir -p "$d"
   if [ -n "${ENGINE_DOCKER:-}" ]; then
-    docker rm -f "$n" >/dev/null 2>&1 || true
+    docker rm -fv "$n" >/dev/null 2>&1 || true
     # shellcheck disable=SC2086
     docker run -d --name "$n" --cpuset-cpus "$SERVER_CPUS" $MEMOPT \
       ${PG_CPU_SHARES:+--cpu-shares "$PG_CPU_SHARES"} --network host --user "$(id -u):$(id -g)" \
@@ -119,7 +119,7 @@ engine_stop() {
     if docker inspect "$n" >/dev/null 2>&1; then
       docker logs "$n" >>"$DATA/logs/$t.log" 2>&1 || true
       docker stop -t 60 "$n" >/dev/null 2>&1 || true
-      docker rm -f "$n" >/dev/null 2>&1 || true
+      docker rm -fv "$n" >/dev/null 2>&1 || true
     fi
     rm -f "$DATA/$t.pid"
   elif [ -f "$DATA/$t.pid" ]; then
@@ -145,16 +145,16 @@ pg-start)
 pgdef-start)
   # PostgreSQL as installed: its stock settings, but for max_connections (the footprint gate's
   # 100 idle sessions and the 100-session workload need more than the stock 100's 97).
-  docker rm -f "$PGDEF_NAME" >/dev/null 2>&1 || true
+  docker rm -fv "$PGDEF_NAME" >/dev/null 2>&1 || true
   docker volume rm "$PGDEF_NAME-data" >/dev/null 2>&1 || true
   pg_start "$PGDEF_NAME" "$PGDEF_PORT" -c max_connections=300
   ;;
 pgdef-stop)
-  docker rm -f "$PGDEF_NAME" >/dev/null 2>&1 || true
+  docker rm -fv "$PGDEF_NAME" >/dev/null 2>&1 || true
   docker volume rm "$PGDEF_NAME-data" >/dev/null 2>&1 || true
   ;;
 pg-stop)
-  docker rm -f "$PG_NAME" >/dev/null 2>&1 || true
+  docker rm -fv "$PG_NAME" >/dev/null 2>&1 || true
   docker volume rm "$PG_NAME-data" >/dev/null 2>&1 || true
   ;;
 pgrust-start)
@@ -162,7 +162,7 @@ pgrust-start)
   # max_stack_depth, io_method=sync) and max_connections for the footprint gate's 100 idle
   # sessions (its default 100 leaves 97). The entrypoint is the official image's: the port is
   # PGPORT's (a `-c port` would hide the entrypoint's temporary server from it).
-  docker rm -f "$PGRUST_NAME" >/dev/null 2>&1 || true
+  docker rm -fv "$PGRUST_NAME" >/dev/null 2>&1 || true
   docker volume rm "$PGRUST_NAME-data" >/dev/null 2>&1 || true
   # shellcheck disable=SC2086
   docker run -d --name "$PGRUST_NAME" --cpuset-cpus "$SERVER_CPUS" --shm-size=1g $MEMOPT \
@@ -183,7 +183,7 @@ pgrust-start)
   docker exec -e PGPASSWORD=pw "$PGRUST_NAME" psql -U postgres -h 127.0.0.1 -p "$PGRUST_PORT" -Atc "select version()"
   ;;
 pgrust-stop)
-  docker rm -f "$PGRUST_NAME" >/dev/null 2>&1 || true
+  docker rm -fv "$PGRUST_NAME" >/dev/null 2>&1 || true
   docker volume rm "$PGRUST_NAME-data" >/dev/null 2>&1 || true
   ;;
 engine-start)

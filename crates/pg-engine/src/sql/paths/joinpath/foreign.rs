@@ -633,7 +633,7 @@ impl Search<'_, '_, '_> {
 
     /// A foreign join's outer plan: its local path's plan returning the columns `out`.
     fn epq_plan(&self, epq: &JP, out: &[usize]) -> Plan {
-        let (plan, layout) = self.build(epq);
+        let (plan, layout) = self.build_whole(epq);
         let exprs = out
             .iter()
             .map(|&g| match layout.iter().position(|&x| x == g) {

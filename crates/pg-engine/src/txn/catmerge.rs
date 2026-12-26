@@ -19,11 +19,12 @@
 //! While the transaction runs, its catalog moves on with the committed one at each statement and
 //! each lock (`advance`), as every backend's does (AcceptInvalidationMessages).
 
+use crate::catalog::acl::{AclItem, ObjAcl, new_owner_acl};
 use crate::catalog::{Catalog, Table, persist};
 use crate::error::{Error, Result, code};
 use bytes::Bytes;
 use serde_json::{Map, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub fn conflict() -> Error {
     Error::new(
@@ -39,6 +40,8 @@ pub fn conflict() -> Error {
 /// values. (It serialized all three catalogs whole, which `pg_restore -j` over thousands of
 /// tables paid for every index and constraint: 20x a serial restore.)
 pub fn merge(base: &Catalog, mine: &Catalog, cur: &Catalog) -> Result<Catalog> {
+    let apart = given_away(base, mine, cur);
+    let (base, mine, cur) = apart.as_ref().map_or((base, mine, cur), |[b, m, c]| (b, m, c));
     shared_apart(base, mine, cur)?;
     let mut out = cur.clone();
     // The header: scalars and lists (comments, ACLs, memberships, ...). Only the fields this
@@ -127,6 +130,7 @@ pub fn merge(base: &Catalog, mine: &Catalog, cur: &Catalog) -> Result<Catalog> {
         same_names(base, mine, cur, &changed, &persist::changed_record_keys_of(base, cur, NAMED))?;
     }
     class_order(mine, moved, &mut out);
+    grants_stand(base, mine, cur, &out)?;
     merge_comments(base, mine, &commented, &mut out);
     out.oids = mine.oids.clone();
     out.catalog_format = cur.catalog_format;
@@ -192,6 +196,8 @@ fn merge_record(base: &Catalog, mine: &Catalog, cur: &Catalog, out: &mut Catalog
 /// Whatever `merge` finds wrong has to be found here too: what came in is part of the new base, and the
 /// commit, merging from that, doesn't look at it again.
 pub fn advance(base: &Catalog, own: &Catalog, cur: &Catalog) -> Result<Catalog> {
+    let apart = given_away(base, own, cur);
+    let (base, own, cur) = apart.as_ref().map_or((base, own, cur), |[b, o, c]| (b, o, c));
     shared_apart(base, own, cur)?;
     let mut out = own.clone();
     // (What this transaction didn't write to is theirs, whole: it stays one with the current catalog's,
@@ -249,6 +255,7 @@ pub fn advance(base: &Catalog, own: &Catalog, cur: &Catalog) -> Result<Catalog> 
             merge_record(base, own, cur, &mut out, tag, oid)?;
         }
     }
+    grants_stand(base, own, cur, &out)?;
     merge_comments(base, own, &commented, &mut out);
     // (Tables both changed something of, under no lock that kept the other off. All this transaction
     // changed is gone through only then.)
@@ -259,6 +266,69 @@ pub fn advance(base: &Catalog, own: &Catalog, cur: &Catalog) -> Result<Catalog> 
     out.reindex_rels(own, &rels)?;
     check_names(&out);
     Ok(out)
+}
+
+/// An object's ACLs that differ between two catalogs, by (class, oid).
+fn acls_changed(a: &Catalog, b: &Catalog) -> BTreeSet<(u32, u32)> {
+    if a.acls.is(&b.acls) {
+        return BTreeSet::new();
+    }
+    // (Mostly alike, in one order: compared from both ends first.)
+    let front = a.acls.iter().zip(b.acls.iter()).take_while(|(x, y)| x == y).count();
+    let (a, b) = (&a.acls[front..], &b.acls[front..]);
+    let back = a.iter().rev().zip(b.iter().rev()).take_while(|(x, y)| x == y).count();
+    let (a, b) = (&a[..a.len() - back], &b[..b.len() - back]);
+    let by = |l: &[ObjAcl]| l.iter().map(|x| ((x.class, x.oid, x.sub), x.acl.clone())).collect::<BTreeMap<_, _>>();
+    let (a, b) = (by(a), by(b));
+    a.iter().filter(|(k, v)| b.get(k) != Some(v)).chain(b.iter().filter(|(k, v)| a.get(k) != Some(v))).map(|(k, _)| (k.0, k.1)).collect()
+}
+
+/// The three catalogs of a merge where one side gave an object to another owner whose rights the other changed: with that
+/// object's ACL as its new owner has it (aclnewowner), on every side. So a GRANT or REVOKE of the old owner's, made beside
+/// an ALTER ... OWNER TO, is as if it had come first. (An ACL says who granted: merged item by item, rights of the old
+/// owner's stayed, which the new one's REVOKE doesn't touch, and what was revoked came back.) None: nothing of the kind.
+fn given_away(base: &Catalog, mine: &Catalog, cur: &Catalog) -> Option<[Catalog; 3]> {
+    if mine.acls.is(&base.acls) && cur.acls.is(&base.acls) {
+        return None;
+    }
+    let mut sides: Option<[Catalog; 3]> = None;
+    for (class, oid) in acls_changed(base, mine).union(&acls_changed(base, cur)).copied() {
+        let owner = |c: &Catalog| c.owner_by_class(class, oid, 0);
+        let (Some(b), Some(m), Some(c)) = (owner(base), owner(mine), owner(cur)) else { continue };
+        let to = if m != b { m } else { c };
+        if b == m && b == c {
+            continue;
+        }
+        for (side, from) in sides.get_or_insert_with(|| [base.clone(), mine.clone(), cur.clone()]).iter_mut().zip([b, m, c]) {
+            for a in side.acls.iter_mut().filter(|a| a.class == class && a.oid == oid) {
+                a.acl = new_owner_acl(&a.acl, from, to);
+            }
+        }
+    }
+    sides
+}
+
+/// No right is left whose grantor has no grant option for it, where both sides changed an object's ACL: one took the
+/// option back while the other granted by it. (REVOKE asks for that itself: 2BP01, or CASCADE.) Not what a side has already.
+fn grants_stand(base: &Catalog, mine: &Catalog, cur: &Catalog, out: &Catalog) -> Result<()> {
+    if mine.acls.is(&base.acls) || cur.acls.is(&base.acls) {
+        return Ok(());
+    }
+    let lost = |c: &Catalog, class: u32, oid: u32| -> Vec<(i32, AclItem)> {
+        let Some(owner) = c.owner_by_class(class, oid, 0) else { return Vec::new() };
+        let own: Vec<&ObjAcl> = c.acls.iter().filter(|a| a.class == class && a.oid == oid).collect();
+        // (A column's right may rest on the table's option.)
+        let option = |sub: i32, who: u32| own.iter().filter(|a| a.sub == sub || a.sub == 0).flat_map(|a| &a.acl).filter(|i| i.grantee == who).fold(0, |p, i| p | i.goptions);
+        let bare = own.iter().flat_map(|a| a.acl.iter().map(|i| (a.sub, *i)));
+        bare.filter(|(sub, i)| i.grantor != owner && i.privs & !option(*sub, i.grantor) != 0).collect()
+    };
+    for (class, oid) in acls_changed(base, mine).intersection(&acls_changed(base, cur)).copied() {
+        let had = [lost(mine, class, oid), lost(cur, class, oid)].concat();
+        if lost(out, class, oid).iter().any(|x| !had.contains(x)) {
+            return Err(conflict());
+        }
+    }
+    Ok(())
 }
 
 /// The cluster-wide catalogs others changed since `base`, which `mine` was made from, against what `mine`
@@ -1086,6 +1156,31 @@ mod tests {
         }
         drop(s);
         eng.shutdown();
+    }
+
+    /// Rights and memberships both sides gave: a step takes the others' lists whole only if this
+    /// transaction has written to neither, else both are there.
+    #[test]
+    fn rights_of_both_sides_stay() {
+        use crate::catalog::acl::{AuthMember, ObjAcl};
+        let base = Catalog::bootstrap("postgres");
+        let give = |c: &mut Catalog, oid: u32| {
+            c.acls.push(ObjAcl { class: 1259, oid, sub: 0, acl: Vec::new() });
+            c.members.push(AuthMember { oid, role: 10, member: oid, grantor: 10, admin: false, inherit: true, set: true });
+            let role = c.roles[&10].clone();
+            c.roles.insert(oid, crate::catalog::Role { oid, name: format!("r{oid}"), ..role });
+        };
+        let (mut own, mut cur) = (base.clone(), base.clone());
+        give(&mut own, 70_000);
+        give(&mut cur, 70_001);
+        for (own, all) in [(&own, 2), (&base, 1)] {
+            let c = advance(&base, own, &cur).unwrap();
+            let has = |o: &u32| (*o - 70_000 + 1) as usize > 2 - all;
+            let new = [70_000, 70_001];
+            assert_eq!(new.map(|o| c.acls.iter().any(|a| a.oid == o)), new.map(|o| has(&o)), "rights");
+            assert_eq!(new.map(|o| c.members.iter().any(|m| m.oid == o)), new.map(|o| has(&o)), "memberships");
+            assert_eq!(new.map(|o| c.roles.contains_key(&o)), new.map(|o| has(&o)), "roles");
+        }
     }
 
     /// One name both sides gave an object that isn't a relation: refused as it comes in, not at the commit.

@@ -492,7 +492,8 @@ impl Planner<'_, '_> {
     /// whose sides are such a pair becomes the one scan.
     /// With outer joins in the group, `sides` are their (left, right) items (the two
     /// scans must be on the same side of each) and `meta` goes along with `clauses`;
-    /// returns the merges made, (removed, kept), in order.
+    /// returns the merges made, (removed, kept), in order. `laterals`: the LATERAL items
+    /// with the values they read.
     pub(super) fn self_joins(
         &self,
         kind: &mut JoinKind,
@@ -502,6 +503,7 @@ impl Planner<'_, '_> {
         sides: &mut [(u32, u32)],
         meta: &mut Vec<(Option<usize>, u32, u32)>,
         min_leaves: usize,
+        laterals: &[(usize, Vec<Expr>)],
     ) -> Vec<(usize, usize)> {
         let mut merges = Vec::new();
         let on = {
@@ -521,6 +523,8 @@ impl Planner<'_, '_> {
             Plan::Scan(s) => s.rti.0,
             _ => 0,
         };
+        // (Where each item was before any went.)
+        let offs: Vec<usize> = leaves.iter().map(|l| l.1).collect();
         let mut tried = 0;
         // (remove_self_joins_recurse runs the group again while a pass removes one: the
         // clauses over the kept relation may pair it with a relation tried before.)
@@ -546,10 +550,18 @@ impl Planner<'_, '_> {
                     (l >> r & 1 == l >> k & 1) && (rr >> r & 1 == rr >> k & 1)
                 })
             };
+            // (A LATERAL item still reading the row outside it, in a sub-select no clause could be made
+            // of, goes into no other, and none it reads goes into it: the value would be its own
+            // row's, which its plan has no way to pass to the sub-select. PostgreSQL removes it.)
+            let of = |i: usize| laterals.iter().find(|(li, _)| offs[*li] == leaves[i].1);
+            let apart = |k: usize| {
+                let (from, to) = (leaves[r].1, leaves[r].1 + plan_width(&leaves[r].0));
+                of(r).is_some() || of(k).is_some_and(|(_, ps)| ps.iter().any(|e| e.columns().iter().any(|&g| alias.get(g).is_some_and(|&a| a >= from && a < to))))
+            };
             let found = by_rti[tried + 1..]
                 .iter()
                 .copied()
-                .find(|&k| same_side(k) && self.self_join_pair(leaves, clauses, r, k));
+                .find(|&k| same_side(k) && !apart(k) && self.self_join_pair(leaves, clauses, r, k));
             match found {
                 Some(k) => {
                     self.merge_self_join(leaves, clauses, alias, r, k, meta);

@@ -382,7 +382,7 @@ fn comparable(v: &Value, key_ty: &DataType) -> bool {
 /// The key's collation is the clause's (PartCollMatchesExprColl), byte-order ones alike.
 fn coll_matches(clause: Option<&std::sync::Arc<crate::types::collation::Collation>>, key: Option<&std::sync::Arc<crate::types::collation::Collation>>) -> bool {
     let norm = |c: Option<&std::sync::Arc<crate::types::collation::Collation>>| {
-        c.filter(|c| !c.bytewise() || !c.deterministic).map(|c| c.oid)
+        c.and_then(|c| c.order_oid())
     };
     norm(clause) == norm(key)
 }
@@ -617,6 +617,9 @@ impl Gen<'_> {
 
     /// match_clause_to_partition_key.
     fn match_clause(&mut self, clause: &Expr, k: usize) -> Match {
+        if self.l.old_order {
+            return Match::Unmatched;
+        }
         // A key column a made support function hashes: clauses name it before hashing.
         let (key, key_ty) = match &self.l.raw {
             Some(r) => (&r.key[k], r.types[k].clone()),
@@ -1222,9 +1225,9 @@ fn matching_hash(bi: &BoundInfo, l: &PartLevel, values: &[Value], nullkeys: u32)
                 };
                 let arg = std::mem::replace(v, Value::Null);
                 match crate::session::current::with_current(|ctx| {
-                    crate::sql::expr::eval(call, &[arg], ctx)
+                    crate::catalog::partition::hashed(crate::sql::expr::eval(call, &[arg], ctx))
                 }) {
-                    Some(Ok(h)) => *v = h,
+                    Some(Some(h)) => *v = h,
                     _ => {
                         r.range(0, n.saturating_sub(1));
                         return r;

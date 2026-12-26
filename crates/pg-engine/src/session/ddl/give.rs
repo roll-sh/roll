@@ -2,7 +2,7 @@
 //! with the object's address, so that a right the one asks for the other can't leave out.
 
 use super::Ddl;
-use super::privs::new_owner_acl;
+use crate::catalog::acl::new_owner_acl;
 use super::rights::Checked;
 use crate::catalog::acl::{self, ObjKind};
 use crate::catalog::depend::{
@@ -261,6 +261,8 @@ impl Ddl<'_, '_> {
                     return Ok(None);
                 }
                 let may = self.may_give(m.owner, new, None, "large object", &oid.to_string())?;
+                // (Written at once, not with the catalog, whose new owners `lock_references` locks.)
+                super::lock_role(self.ctx, new)?;
                 m.acl = m.acl.map(|a| new_owner_acl(&a, m.owner, new));
                 m.owner = new;
                 self.lo_put(oid, &m)?;

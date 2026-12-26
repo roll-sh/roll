@@ -1,0 +1,154 @@
+> CREATE TABLE ig (id int, b int, e int)
+-- CREATE TABLE
+
+> INSERT INTO ig SELECT i, i % 4, i % 3 FROM generate_series(1, 8) i
+-- INSERT 0 8
+
+> CREATE TABLE ip (id int, b int, c int)
+-- CREATE TABLE
+
+> INSERT INTO ip SELECT i, i % 3, i % 4 FROM generate_series(1, 12) i
+-- INSERT 0 12
+
+> CREATE TABLE iq (id int, b int)
+-- CREATE TABLE
+
+> INSERT INTO iq SELECT i, i % 5 FROM generate_series(1, 10) i
+-- INSERT 0 10
+
+> SELECT id, (SELECT count(*) FROM ip WHERE ip.b IN (SELECT ig.b FROM iq WHERE iq.b = ip.c)) n FROM ig ORDER BY 1
+id:int4 | n:int8
+1 | 4
+2 | 4
+3 | 0
+4 | 4
+5 | 4
+6 | 4
+7 | 0
+8 | 4
+-- SELECT 8
+
+> SELECT id, (SELECT count(*) FROM ip JOIN iq s ON ip.b = ANY (SELECT ig.b FROM iq WHERE b = ip.c)) n FROM ig ORDER BY 1
+id:int4 | n:int8
+1 | 40
+2 | 40
+3 | 0
+4 | 40
+5 | 40
+6 | 40
+7 | 0
+8 | 40
+-- SELECT 8
+
+> SELECT id, (SELECT count(*) FROM ip WHERE ip.b <= ANY (SELECT ig.b + iq.b FROM iq WHERE iq.b = ip.c)) n FROM ig ORDER BY 1
+id:int4 | n:int8
+1 | 11
+2 | 12
+3 | 12
+4 | 9
+5 | 11
+6 | 12
+7 | 12
+8 | 9
+-- SELECT 8
+
+> SELECT id, (SELECT count(*) FROM ip WHERE (ip.b, ip.c) IN (SELECT ig.b, ig.e FROM iq WHERE iq.b = ip.c AND iq.id > ip.b)) n FROM ig ORDER BY 1
+id:int4 | n:int8
+1 | 1
+2 | 1
+3 | 0
+4 | 1
+5 | 1
+6 | 1
+7 | 0
+8 | 1
+-- SELECT 8
+
+> SELECT id, (SELECT count(*) FROM ip WHERE ip.b IN (SELECT ig.b FROM iq JOIN iq r ON r.id = iq.id WHERE iq.b = ip.c)) n FROM ig ORDER BY 1
+id:int4 | n:int8
+1 | 4
+2 | 4
+3 | 0
+4 | 4
+5 | 4
+6 | 4
+7 | 0
+8 | 4
+-- SELECT 8
+
+> SELECT id, (SELECT count(*) FROM ip WHERE ip.b NOT IN (SELECT ig.b FROM iq WHERE iq.b = ip.c)) n FROM ig ORDER BY 1
+id:int4 | n:int8
+1 | 8
+2 | 8
+3 | 12
+4 | 8
+5 | 8
+6 | 8
+7 | 12
+8 | 8
+-- SELECT 8
+
+> SELECT id, (SELECT count(*) FROM ip WHERE ip.b IN (SELECT ig.e FROM iq WHERE iq.b = ip.c AND iq.id <> ig.b)) n FROM ig ORDER BY 1
+id:int4 | n:int8
+1 | 4
+2 | 4
+3 | 4
+4 | 4
+5 | 4
+6 | 4
+7 | 4
+8 | 4
+-- SELECT 8
+
+> SELECT ig.id, l.n FROM ig, LATERAL (SELECT count(*) n FROM ip WHERE ip.b IN (SELECT ig.b FROM iq WHERE iq.b = ip.c)) l ORDER BY 1
+id:int4 | n:int8
+1 | 4
+2 | 4
+3 | 0
+4 | 4
+5 | 4
+6 | 4
+7 | 0
+8 | 4
+-- SELECT 8
+
+> SELECT id FROM ig WHERE EXISTS (SELECT 1 FROM ip WHERE ip.c = ig.e AND ip.b IN (SELECT ig.b FROM iq WHERE iq.b = ip.c)) ORDER BY 1
+id:int4
+1
+2
+4
+5
+6
+8
+-- SELECT 6
+
+> CREATE FUNCTION inf(v int, w int) RETURNS bigint LANGUAGE plpgsql AS $$BEGIN RETURN (SELECT count(*) FROM ip WHERE ip.b IN (SELECT w FROM iq WHERE iq.b = ip.c AND iq.id > v)); END$$
+-- CREATE FUNCTION
+
+> SELECT id, inf(id, b) FROM ig ORDER BY 1
+id:int4 | inf:int8
+1 | 4
+2 | 4
+3 | 0
+4 | 4
+5 | 4
+6 | 3
+7 | 0
+8 | 1
+-- SELECT 8
+
+> EXPLAIN (COSTS OFF) SELECT id, (SELECT count(*) FROM ip WHERE ip.b IN (SELECT ig.b FROM iq WHERE iq.b = ip.c)) n FROM ig
+QUERY PLAN:text
+Seq Scan on ig
+  SubPlan 1
+    ->  Aggregate
+          ->  Hash Join
+                Hash Cond: (iq.b = ip.c)
+                ->  HashAggregate
+                      Group Key: iq.b
+                      ->  Seq Scan on iq
+                ->  Hash
+                      ->  Seq Scan on ip
+                            Filter: (b = ig.b)
+-- EXPLAIN
+

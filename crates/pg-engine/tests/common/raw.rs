@@ -185,13 +185,25 @@ impl Raw {
     }
 
     /// Wait until the server has ended its side of the connection (its FIN is here: POLLRDHUP,
-    /// whatever is still unread), `within` at most; whether it has.
-    pub fn end_sent(&self, within: std::time::Duration) -> bool {
+    /// whatever is still unread), `within` at most. The earliest the FIN can have come: the
+    /// start of the last look that didn't find it, or `since`, when it wasn't sent yet; not the
+    /// end of the wait, which this thread, starved, may see long after. None: no end came.
+    /// (A look every 5 ms, each its own poll: gVisor doesn't wake one that waits already.)
+    pub fn end_sent(&self, since: std::time::Instant, within: std::time::Duration) -> Option<std::time::Instant> {
         use std::os::fd::AsRawFd;
-        let mut p = libc::pollfd { fd: self.s.as_raw_fd(), events: libc::POLLRDHUP, revents: 0 };
-        // SAFETY: one pollfd, live for the call.
-        let n = unsafe { libc::poll(&mut p, 1, within.as_millis().min(i32::MAX as u128) as i32) };
-        n > 0 && p.revents & (libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR) != 0
+        let (start, mut earliest) = (std::time::Instant::now(), since);
+        while start.elapsed() < within {
+            let look = std::time::Instant::now();
+            let mut p = libc::pollfd { fd: self.s.as_raw_fd(), events: libc::POLLRDHUP, revents: 0 };
+            // SAFETY: one pollfd, live for the call.
+            let n = unsafe { libc::poll(&mut p, 1, 0) };
+            if n > 0 && p.revents & (libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR) != 0 {
+                return Some(earliest);
+            }
+            earliest = look;
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        None
     }
 
     pub fn read(&mut self) -> Vec<String> {

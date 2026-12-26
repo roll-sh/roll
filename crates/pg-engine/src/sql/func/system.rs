@@ -303,11 +303,9 @@ fn may_signal(pid: i32, c: &FnCtx, terminate: bool) -> Result<bool> {
     }
     Ok(true)
 }
-/// pg_blocking_pids(pid): the backends holding the heavyweight locks `pid` waits for.
-fn pg_blocking_pids(a: &[Value], c: &FnCtx) -> Result<Value> {
-    let pid = int_arg(&a[0]) as i32;
-    // (The backend's locks are in its own database's lock manager: any open one's.)
-    let sess = &c.exec.sess;
+/// The backends holding the heavyweight locks `pid` waits for. (In its own database's lock manager,
+/// any open one's; for a lock on a role, in another's.)
+fn blocking_pids(pid: i32, sess: &crate::session::state::SessionState) -> Vec<i32> {
     let mut pids = sess.db.locks.blocking_pids(pid);
     if pids.is_empty() {
         for db in sess.cluster.opened_databases().iter().filter(|d| !Arc::ptr_eq(d, &sess.db)) {
@@ -317,6 +315,11 @@ fn pg_blocking_pids(a: &[Value], c: &FnCtx) -> Result<Value> {
             }
         }
     }
+    pids
+}
+/// pg_blocking_pids(pid).
+fn pg_blocking_pids(a: &[Value], c: &FnCtx) -> Result<Value> {
+    let pids = blocking_pids(int_arg(&a[0]) as i32, c.exec.sess);
     Ok(Value::Array(Arc::new(ArrayValue::from_vec(
         T::Int4,
         pids.into_iter().map(Value::Int4).collect(),
@@ -343,14 +346,7 @@ fn pg_isolation_test_session_is_blocked(a: &[Value], c: &FnCtx) -> Result<Value>
         return Err(Error::new(code::INTERNAL_ERROR, "array must not contain nulls"));
     }
     let interesting: Vec<i32> = arr.items.iter().map(|v| int_arg(v) as i32).collect();
-    let blocked = c
-        .exec
-        .sess
-        .db
-        .locks
-        .blocking_pids(pid)
-        .iter()
-        .any(|p| interesting.contains(p));
+    let blocked = blocking_pids(pid, c.exec.sess).iter().any(|p| interesting.contains(p));
     // (Or waiting for a safe snapshot, whoever it waits for.)
     Ok(Value::Bool(blocked || !c.exec.sess.db.ssi.safe_snapshot_blockers(pid).is_empty()))
 }
@@ -2832,7 +2828,7 @@ fn relation_updatability(c: &FnCtx, oid: u32, triggers: bool) -> Result<(i32, Ve
         return Ok((28, vec![true; t.columns.len()]));
     }
     Ok(match cat.views.get(&oid) {
-        Some(v) => crate::sql::binder::views::view_updatability(c.exec, v, triggers),
+        Some(v) => crate::sql::binder::views::view_updatability(c.exec, v, triggers)?,
         None => match crate::catalog::system::SysTable::by_oid(oid) {
             Some(st) if oid < crate::catalog::FIRST_USER_OID => sys_updatability(st),
             _ => (0, Vec::new()),
@@ -4599,6 +4595,9 @@ fn enum_last(_: &[Value], c: &FnCtx) -> Result<Value> {
 
 /// Ordering of two enum labels by declaration order.
 fn enum_cmp(a: &[Value], c: &FnCtx) -> Result<std::cmp::Ordering> {
+    if let (Some(k), Value::Text(x), Value::Text(y)) = (c.coll, &a[0], &a[1]) {
+        return Ok(k.cmp(x, y));
+    }
     let ty = c.arg_type(0);
     let pos = |v: &Value| -> Option<usize> {
         let T::Enum(oid, ..) = &ty else { return None };
@@ -4622,9 +4621,14 @@ macro_rules! enum_ops {
     };
 }
 use std::cmp::Ordering;
+/// (A type's labels are distinct: equal values are the same label.)
+fn enum_eq(a: &[Value], _: &FnCtx) -> Result<Value> {
+    Ok(Value::Bool(a[0].cmp_total(&a[1]) == Ordering::Equal))
+}
+fn enum_ne(a: &[Value], _: &FnCtx) -> Result<Value> {
+    Ok(Value::Bool(a[0].cmp_total(&a[1]) != Ordering::Equal))
+}
 enum_ops! {
-    enum_eq => |o| o == Ordering::Equal,
-    enum_ne => |o| o != Ordering::Equal,
     enum_lt => |o| o == Ordering::Less,
     enum_le => |o| o != Ordering::Greater,
     enum_gt => |o| o == Ordering::Greater,
@@ -5025,14 +5029,14 @@ pub fn register(r: &mut Registry) {
         .stable();
     r.func(
         "pg_relation_is_updatable",
-        vec![Oid, Bool],
+        vec![Regclass, Bool],
         Int4,
         pg_relation_is_updatable,
     )
     .stable();
     r.func(
         "pg_column_is_updatable",
-        vec![Oid, Int2, Bool],
+        vec![Regclass, Int2, Bool],
         Bool,
         pg_column_is_updatable,
     )

@@ -1,0 +1,23 @@
+-- A self-join on a unique key where one of the two is a LATERAL item with a sub-select reading the other.
+CREATE TABLE xt (id int PRIMARY KEY, s int UNIQUE, d int);
+INSERT INTO xt SELECT i, i + 20, i % 4 FROM generate_series(1, 12) i;
+CREATE TABLE xq (id int, s int);
+INSERT INTO xq SELECT i, i + 20 FROM generate_series(1, 8) i;
+CREATE TABLE xw (n int, d int);
+INSERT INTO xw SELECT i, i % 4 FROM generate_series(1, 10) i;
+SELECT r2.id, l.id l FROM xt r1 JOIN xq r2 ON r2.s = r1.s AND r1.id = r2.id JOIN LATERAL (SELECT r4.id FROM xt r4 WHERE r2.s = r4.s AND r4.id >= (SELECT w.n FROM xw w WHERE w.d = r1.d ORDER BY 1 LIMIT 1)) l ON true ORDER BY 1;
+SELECT r2.id, l.id l FROM xt r1 JOIN xq r2 ON r2.s = r1.s AND r1.id = r2.id JOIN LATERAL (SELECT r4.id FROM xt r4 WHERE r2.s = r4.s AND r4.id >= (SELECT w.n FROM xw w WHERE w.d = r1.d AND w.n <= r4.s ORDER BY 1 LIMIT 1)) l ON true ORDER BY 1;
+SELECT r2.id, l.id l FROM xt r1 JOIN xq r2 ON r2.s = r1.s AND r1.id = r2.id JOIN LATERAL (SELECT r4.id FROM xt r4 WHERE r2.s = r4.s AND (SELECT count(*) FROM xw w WHERE w.d = r1.d AND w.n <= r4.s) > 2) l ON true ORDER BY 1;
+SELECT r2.id, l.id l FROM xt r1 JOIN xq r2 ON r2.s = r1.s AND r1.id = r2.id JOIN LATERAL (SELECT r4.id FROM xt r4 WHERE r2.s = r4.s AND r4.id >= ANY (SELECT w.n FROM xw w WHERE w.d = r1.d AND w.n > r4.s ORDER BY 1 LIMIT 1)) l ON true ORDER BY 1;
+SELECT r2.id, l.id l FROM xt r1 JOIN xq r2 ON r2.s = r1.s AND r1.id = r2.id JOIN LATERAL (SELECT r4.id FROM xt r4 WHERE r2.s = r4.s AND r4.id > (SELECT (SELECT r1.d + 1) + r4.s * 0)) l ON true ORDER BY 1;
+SELECT r2.id, l.id l FROM xt r1 JOIN xq r2 ON r2.s = r1.s AND r1.id = r2.id JOIN LATERAL (SELECT r4.id FROM xt r4 WHERE r2.s = r4.s AND CASE WHEN r4.id > 2 THEN (SELECT r1.d + r4.s) > 25 END) l ON true ORDER BY 1;
+SELECT r2.id, l.id l FROM xt r1 JOIN xq r2 ON r2.s = r1.s AND r1.id = r2.id JOIN LATERAL (SELECT r4.id FROM xt r4 WHERE r2.s = r4.s AND r4.id > r1.d + 1) l ON true ORDER BY 1;
+SELECT r1.id, l.id l FROM xt r1 JOIN LATERAL (SELECT r4.id, r4.s FROM xt r4 WHERE r4.id = r1.id AND r4.id >= (SELECT w.n FROM xw w WHERE w.d = r1.d ORDER BY 1 LIMIT 1)) l ON true ORDER BY 1;
+SELECT r2.id, l.id l, r3.d FROM xq r2 JOIN LATERAL (SELECT r4.* FROM xt r4 WHERE r2.s = r4.s AND r4.id >= (SELECT w.n FROM xw w WHERE w.d = r2.id ORDER BY 1 LIMIT 1)) l ON true JOIN xt r3 ON r3.id = l.id ORDER BY 1;
+SELECT r2.id, r3.id l FROM xt r1 JOIN xq r2 ON r2.s = r1.s JOIN xt r3 ON r3.id = r1.id JOIN LATERAL (SELECT r4.id FROM xt r4 WHERE r4.id = r3.id AND r4.id >= (SELECT w.n FROM xw w WHERE w.d = r1.d ORDER BY 1 LIMIT 1)) l ON true ORDER BY 1;
+SELECT r1.id, l.id l FROM xt r1 JOIN LATERAL (SELECT r4.id, r4.s FROM xt r4 WHERE r4.id = r1.id AND r4.id >= (SELECT w.n FROM xw w WHERE w.d = r1.d AND w.n <= r4.s ORDER BY 1 LIMIT 1)) l ON true ORDER BY 1;
+SELECT r2.id, l.id l, r3.d FROM xq r2 JOIN LATERAL (SELECT r4.* FROM xt r4 WHERE r2.s = r4.s AND r4.id >= (SELECT w.n FROM xw w WHERE w.d = r2.id AND w.n <= r4.s ORDER BY 1 LIMIT 1)) l ON true JOIN xt r3 ON r3.id = l.id ORDER BY 1;
+SELECT r2.id, r3.id l FROM xt r1 JOIN xq r2 ON r2.s = r1.s JOIN xt r3 ON r3.id = r1.id JOIN LATERAL (SELECT r4.id FROM xt r4 WHERE r4.id = r3.id AND r4.id >= (SELECT w.n FROM xw w WHERE w.d = r1.d AND w.n <= r4.s ORDER BY 1 LIMIT 1)) l ON true ORDER BY 1;
+SELECT r1.id, l.id l FROM xt r1 JOIN LATERAL (SELECT r4.id, r4.s FROM xt r4 WHERE r4.id = r1.id AND (SELECT count(*) FROM xw w WHERE w.d = r1.d AND w.n <= r4.s) > 2) l ON true ORDER BY 1;
+SELECT r2.id, l.id l, r3.d FROM xq r2 JOIN LATERAL (SELECT r4.* FROM xt r4 WHERE r2.s = r4.s AND (SELECT count(*) FROM xw w WHERE w.d = r2.id AND w.n <= r4.s) > 2) l ON true JOIN xt r3 ON r3.id = l.id ORDER BY 1;
+SELECT r2.id, r3.id l FROM xt r1 JOIN xq r2 ON r2.s = r1.s JOIN xt r3 ON r3.id = r1.id JOIN LATERAL (SELECT r4.id FROM xt r4 WHERE r4.id = r3.id AND (SELECT count(*) FROM xw w WHERE w.d = r1.d AND w.n <= r4.s) > 2) l ON true ORDER BY 1;

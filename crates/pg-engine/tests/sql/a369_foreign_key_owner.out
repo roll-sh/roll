@@ -1153,6 +1153,97 @@ DETAIL: drop cascades to function s.wu(integer)
 > create role a369_o2
 -- CREATE ROLE
 
+> create schema s
+-- CREATE SCHEMA
+
+> grant all on schema s to a369_o1, a369_o2
+-- GRANT
+
+> create table s.mp(a int primary key)
+-- CREATE TABLE
+
+> insert into s.mp select generate_series(1, 9)
+-- INSERT 0 9
+
+> create table s.mc(a int, n int references s.mp, m int references s.mp on delete cascade)
+-- CREATE TABLE
+
+> alter table s.mp owner to a369_o2
+-- ALTER TABLE
+
+> alter table s.mc owner to a369_o1
+-- ALTER TABLE
+
+> grant select on s.mp, s.mc to a369_o1
+-- GRANT
+
+> create function s.rv() returns trigger language plpgsql as $$ begin if new.a = 2 then revoke select on s.mp from a369_o2; end if; return null; end $$
+-- CREATE FUNCTION
+
+> create trigger "A" after insert on s.mc for each row execute function s.rv()
+-- CREATE TRIGGER
+
+> insert into s.mc values (1, 1, 1), (3, 3, 3)
+-- INSERT 0 2
+
+> insert into s.mc values (1, 4, 4), (2, 5, 5), (3, 6, 6)
+ERROR 42501: permission denied for table mp
+CONTEXT: SQL statement "SELECT 1 FROM ONLY "s"."mp" x WHERE "a" OPERATOR(pg_catalog.=) $1 FOR KEY SHARE OF x"
+
+> select count(*) from s.mc
+count:int8
+2
+-- SELECT 1
+
+> create function s.rd() returns trigger language plpgsql as $$ begin if old.a = 1 then revoke delete on s.mc from a369_o1; end if; return old; end $$
+-- CREATE FUNCTION
+
+> update s.mc set n = null
+-- UPDATE 2
+
+> create trigger b before delete on s.mc for each row execute function s.rd()
+-- CREATE TRIGGER
+
+> delete from s.mp where a in (1, 3)
+ERROR 42501: permission denied for table mc
+CONTEXT: SQL statement "DELETE FROM ONLY "s"."mc" WHERE $1 OPERATOR(pg_catalog.=) "m""
+
+> select count(*) from s.mc
+count:int8
+2
+-- SELECT 1
+
+> delete from s.mp where a = 3
+-- DELETE 1
+
+> delete from s.mp where a = 1
+-- DELETE 1
+
+> select count(*) from s.mc
+count:int8
+0
+-- SELECT 1
+
+> drop schema s cascade
+NOTICE 00000: drop cascades to 4 other objects
+DETAIL: drop cascades to table s.mp
+DETAIL: drop cascades to table s.mc
+DETAIL: drop cascades to function s.rv()
+DETAIL: drop cascades to function s.rd()
+-- DROP SCHEMA
+
+> drop role a369_o1
+-- DROP ROLE
+
+> drop role a369_o2
+-- DROP ROLE
+
+> create role a369_o1
+-- CREATE ROLE
+
+> create role a369_o2
+-- CREATE ROLE
+
 > create schema a369_o1 authorization a369_o1
 -- CREATE SCHEMA
 

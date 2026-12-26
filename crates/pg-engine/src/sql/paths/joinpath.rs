@@ -767,9 +767,6 @@ struct Search<'s, 'c, 'a> {
     /// A semi join of a group of semi joins was made an inner one (reduce_unique_semijoins):
     /// its classes stay as they were made, its clauses theirs.
     reduced_semi_classes: bool,
-    /// Building a parameterized join path's plan: per enclosing nested loop, the values
-    /// (over the group row) it passes in, which a scan inside reads as `Outer(1, k)`.
-    param_stack: std::cell::RefCell<Vec<Vec<Expr>>>,
     /// Building a LATERAL item as the inner side of the nested loop that passes it its
     /// values itself (else, inside a parameterized join, they come from an enclosing one).
     lateral_supplied: std::cell::Cell<bool>,
@@ -1198,9 +1195,11 @@ impl<'s, 'c, 'a> Search<'s, 'c, 'a> {
     }
 
     /// `e` with the PlaceHolderVars a row of `layout` doesn't have computed in place (their
-    /// expressions: the node evaluating `e` is the one computing them, or a scan below).
-    fn inline_phvs(&self, e: &Expr, layout: &[usize]) -> Expr {
-        self.inline_phvs_by(e, &|p| layout.contains(&p.col))
+    /// expressions: the node evaluating `e`, over the items `set`, is the one computing them, or a scan below).
+    /// One evaluated outside `set` stays the column it is, passed in from there: an outer join may have
+    /// nulled it since, which its expression wouldn't know.
+    fn inline_phvs(&self, e: &Expr, layout: &[usize], set: u32) -> Expr {
+        self.inline_phvs_by(e, &|p| layout.contains(&p.col) || p.eval_at & set == 0)
     }
 
     /// `e` with the PlaceHolderVars `have` says aren't computed yet in place.
@@ -3197,7 +3196,9 @@ impl Search<'_, '_, '_> {
         let mut params = Vec::new();
         let mut enforced = Vec::new();
         self.movable_into(l, req, r.quals.len(), &mut prel, &mut params, &mut enforced);
-        if enforced.is_empty() {
+        // (No parameters: no loop passes it a row, which the clauses here are written for, one row further
+        // in, nor would the scan check them: the joins do.)
+        if enforced.is_empty() || params.is_empty() {
             return None;
         }
         prel.loop_count = self.loop_count(l, req);
@@ -3466,7 +3467,7 @@ impl Search<'_, '_, '_> {
                 if !ii.pred.is_empty() && !implied_by(&ii.pred, &prel.quals) {
                     continue;
                 }
-                let cs = join_clauses_first(match_quals(ii, &prel.quals, None, prel.booleq.as_ref(), self.pl), nrq);
+                let cs = join_clauses_first(match_quals(ii, &prel, None, prel.booleq.as_ref(), self.pl), nrq);
                 if !cs.iter().any(|c| c.qual >= nrq) {
                     continue;
                 }
@@ -3509,7 +3510,7 @@ impl Search<'_, '_, '_> {
                 if !ii.pred.is_empty() && !implied_by(&ii.pred, &prel.quals) {
                     continue;
                 }
-                let cs = join_clauses_first(match_quals(ii, &prel.quals, None, prel.booleq.as_ref(), self.pl), nrq);
+                let cs = join_clauses_first(match_quals(ii, &prel, None, prel.booleq.as_ref(), self.pl), nrq);
                 if cs.iter().any(|c| c.qual >= nrq) {
                     let ip = self.pl.index_path(&prel, ix, cs, Vec::new(), false, false);
                     if ip.index_sel < 1.0 {
@@ -3517,7 +3518,7 @@ impl Search<'_, '_, '_> {
                     }
                 }
                 // (The index on the restriction clauses alone.)
-                let cs = match_quals(ii, &own.quals, None, own.booleq.as_ref(), self.pl);
+                let cs = match_quals(ii, own, None, own.booleq.as_ref(), self.pl);
                 if !cs.is_empty() {
                     let ip = self.pl.index_path(own, ix, cs, Vec::new(), false, false);
                     if ip.index_sel < 1.0 {
@@ -3563,7 +3564,7 @@ impl Search<'_, '_, '_> {
             }
             // create_tidscan_paths' parameterized ones: `ctid = outer value`.
             if tid_cand
-                && let Some((quals, removed)) = tid_quals(&prel)
+                && let Some((quals, removed)) = tid_quals(&prel, &self.pl.cat)
                 && quals.iter().any(|q| q.has_outer_refs())
             {
                 let (st, tot) = self.pl.tid_cost(&prel, &quals);
@@ -3746,7 +3747,7 @@ impl Search<'_, '_, '_> {
                 if !ii.pred.is_empty() && !implied_by(&ii.pred, &prel.quals) {
                     continue;
                 }
-                let cs = join_clauses_first(match_quals(ii, &prel.quals, None, prel.booleq.as_ref(), self.pl), nrq);
+                let cs = join_clauses_first(match_quals(ii, &prel, None, prel.booleq.as_ref(), self.pl), nrq);
                 if !cs.iter().any(|c| c.qual >= nrq) {
                     continue;
                 }
@@ -3784,7 +3785,7 @@ impl Search<'_, '_, '_> {
                 if !ii.pred.is_empty() && !implied_by(&ii.pred, &own.quals) {
                     continue;
                 }
-                let cs = match_quals(ii, &own.quals, None, own.booleq.as_ref(), self.pl);
+                let cs = match_quals(ii, own, None, own.booleq.as_ref(), self.pl);
                 if !cs.is_empty() {
                     let ip = self.pl.index_path(own, ix, cs, Vec::new(), false, false);
                     if ip.index_sel < 1.0 {
@@ -4192,7 +4193,7 @@ impl Search<'_, '_, '_> {
                     if !ii.pred.is_empty() && !implied_by(&ii.pred, &prel.quals) {
                         continue;
                     }
-                    let cs = join_clauses_first(match_quals(ii, &prel.quals, None, prel.booleq.as_ref(), self.pl), nrq);
+                    let cs = join_clauses_first(match_quals(ii, &prel, None, prel.booleq.as_ref(), self.pl), nrq);
                     if !cs.iter().any(|c| c.qual >= nrq) {
                         continue;
                     }
@@ -4225,14 +4226,14 @@ impl Search<'_, '_, '_> {
                     if !ii.pred.is_empty() && !implied_by(&ii.pred, &prel.quals) {
                         continue;
                     }
-                    let cs = join_clauses_first(match_quals(ii, &prel.quals, None, prel.booleq.as_ref(), self.pl), nrq);
+                    let cs = join_clauses_first(match_quals(ii, &prel, None, prel.booleq.as_ref(), self.pl), nrq);
                     if cs.iter().any(|c| c.qual >= nrq) {
                         let ip = self.pl.index_path(&prel, ix, cs, Vec::new(), false, false);
                         if ip.index_sel < 1.0 {
                             bits.push(BPath::Index(ip));
                         }
                     }
-                    let cs = match_quals(ii, &own.quals, None, own.booleq.as_ref(), self.pl);
+                    let cs = match_quals(ii, own, None, own.booleq.as_ref(), self.pl);
                     if !cs.is_empty() {
                         let ip = self.pl.index_path(own, ix, cs, Vec::new(), false, false);
                         if ip.index_sel < 1.0 {
@@ -4425,7 +4426,7 @@ fn distinct_for(p: &Plan, cols: &[usize]) -> bool {
 
 impl Rel {
     /// A copy to add parameterized quals to.
-    fn shallow_with_quals(&self) -> Rel {
+    pub(super) fn shallow_with_quals(&self) -> Rel {
         let mut r = self.shallow();
         r.quals = self.quals.clone();
         r
@@ -4556,8 +4557,10 @@ impl Search<'_, '_, '_> {
             }
             p.expr.walk(&mut |x| {
                 if let Expr::Col(g, _) = x
-                    && self.phv(*g).is_none()
-                    && self.leaf_of.get(*g).is_some_and(|&l| set & (1u32 << l) == 0)
+                    && match self.phv(*g) {
+                        Some(p) => p.eval_at & set == 0,
+                        None => self.leaf_of.get(*g).is_some_and(|&l| set & (1u32 << l) == 0),
+                    }
                     && !out.iter().any(|y| y.same_as(x))
                 {
                     out.push(x.clone());
@@ -5229,6 +5232,8 @@ impl Search<'_, '_, '_> {
         }
         let l = inner.trailing_zeros() as usize;
         let leaf = &self.leaves[l];
+        // (Not a PlaceHolderVar evaluated at the item: no column of its.)
+        let column = |g: usize| (leaf.off..leaf.off + leaf.ncols).contains(&g);
         // A subquery distinct on the columns the join equates (rel_is_distinct_for's
         // query_is_distinct_for: its GROUP BY keys, DISTINCT outputs, or a single row).
         // (Its level's plan as the leaf, or a sub-select an IN made the right side of the
@@ -5264,7 +5269,7 @@ impl Search<'_, '_, '_> {
                     for (x, xl, yl) in [(a, al, bl), (b, bl, al)] {
                         if *xl == inner
                             && *yl & inner == 0
-                            && let Some(g) = key_col(x)
+                            && let Some(g) = key_col(x).filter(|&g| column(g))
                         {
                             cols.push(g - leaf.off);
                         }
@@ -5318,7 +5323,7 @@ impl Search<'_, '_, '_> {
                 for (x, xl, yl) in [(a, al, bl), (b, bl, al)] {
                     if *xl == inner
                         && *yl & inner == 0
-                        && let Some(g) = key_col(x)
+                        && let Some(g) = key_col(x).filter(|&g| column(g))
                     {
                         let col = match proj {
                             None => g - leaf.off,
@@ -7059,6 +7064,18 @@ impl Search<'_, '_, '_> {
         }
     }
 
+    /// CHECK_FOR_INTERRUPTS in the join search, which can take minutes for a dozen relations: None
+    /// ends it, and the statement's planning fails with the cancel or the timeout.
+    fn go_on(&self) -> Option<()> {
+        match self.pl.ctx.check_now() {
+            Ok(()) => Some(()),
+            Err(e) => {
+                self.pl.ctx.fail_estimate(|| e);
+                None
+            }
+        }
+    }
+
     /// standard_join_search over a list's initial relations (base relations, or join
     /// relations of its sub-lists): the join relation of them all.
     fn join_search(&mut self, initial: Vec<usize>, top: bool) -> Option<usize> {
@@ -7072,6 +7089,7 @@ impl Search<'_, '_, '_> {
             let before = self.rels.len();
             let prev = levels[level - 1].clone();
             for (pi, &r) in prev.iter().enumerate() {
+                self.go_on()?;
                 let rs = self.rels[r].set;
                 // (joininfo, has_eclass_joins, has_join_restriction.)
                 let has_join = if self.general {
@@ -7093,6 +7111,7 @@ impl Search<'_, '_, '_> {
                     if rs & bs != 0 {
                         continue;
                     }
+                    self.go_on()?;
                     if has_join {
                         if has_clause(self, rs, bs) {
                             self.make_join_rel(r, b);
@@ -7108,6 +7127,7 @@ impl Search<'_, '_, '_> {
                 let other = level - k;
                 let ks = levels[k].clone();
                 for (ai, &a) in ks.iter().enumerate() {
+                    self.go_on()?;
                     let as_ = self.rels[a].set;
                     let joinable = if self.general {
                         self.clauses.iter().any(|c| c.req & as_ != 0 && c.req & !as_ != 0)
@@ -7125,6 +7145,7 @@ impl Search<'_, '_, '_> {
                     for &b in os.iter().skip(first) {
                         let bs = self.rels[b].set;
                         if as_ & bs == 0 && has_clause(self, as_, bs) {
+                            self.go_on()?;
                             self.make_join_rel(a, b);
                         }
                     }
@@ -7138,6 +7159,7 @@ impl Search<'_, '_, '_> {
                     for &b in &levels[1] {
                         let bs = self.rels[b].set;
                         if rs & bs == 0 {
+                            self.go_on()?;
                             self.make_join_rel(r, b);
                         }
                     }
@@ -7148,6 +7170,7 @@ impl Search<'_, '_, '_> {
             // after their other paths; the topmost one's when the group is planned.)
             if level < n || !top {
                 for ri in before..self.rels.len() {
+                    self.go_on()?;
                     self.pw_rel_path(ri);
                 }
             }
@@ -7417,27 +7440,19 @@ impl Search<'_, '_, '_> {
         g
     }
 
-    /// A parameter (over the group row) as a nested loop over `layout` evaluates it: its
-    /// outer row's column, or a value an enclosing nested loop passed in (`deepen::OWN`, until
-    /// that loop is built).
+    /// `e` (over the group row) as a node over rows of `layout` evaluates it: its row's columns, and the others by name,
+    /// values a nested loop further up passes in (`deepen::OWN`).
     fn param_ref(&self, e: &Expr, layout: &[usize]) -> Expr {
         let pos = |g: usize| layout.iter().position(|&x| x == g);
         if e.columns().iter().all(|&g| pos(g).is_some()) {
             return e.clone().remap_cols(&|g| pos(g).unwrap_or_else(|| self.misplaced(g)));
         }
-        let stack = self.param_stack.borrow();
-        let top = stack.last();
         e.clone()
             .transform(&mut |x| {
                 Ok(match x {
                     Expr::Col(g, t) => match pos(g) {
                         Some(p) => Expr::Col(p, t),
-                        None => match top.and_then(|ps| {
-                            ps.iter().position(|y| matches!(y, Expr::Col(h, _) if *h == g))
-                        }) {
-                            Some(j) => Expr::Outer(1, super::deepen::OWN + j, t),
-                            None => Expr::Col(self.misplaced(g), t),
-                        },
+                        None => Expr::Outer(1, super::deepen::OWN + g, t),
                     },
                     x => x,
                 })
@@ -7562,15 +7577,27 @@ impl Search<'_, '_, '_> {
         }
     }
 
+    /// The plan of the whole group by path `p` (`build`): nothing is above it to pass a value in.
+    fn build_whole(&self, p: &JP) -> (Plan, Vec<usize>) {
+        let (plan, layout) = self.build(p);
+        if let Some((g, _)) = super::deepen::names(&plan).first() {
+            self.misplaced(*g);
+        }
+        (plan, layout)
+    }
+
     fn build(&self, p: &JP) -> (Plan, Vec<usize>) {
+        // (An item passed values by the nested loop right above it: its row is between the item and the queries around.)
+        let passed = self.lateral_supplied.get()
+            && matches!(&p.node, JNode::Scan { params, .. } | JNode::Append { params, .. } | JNode::Opaque { params, .. } if !params.is_empty());
         let (plan, layout) = self.build_node(p);
-        self.with_phvs(plan, layout, p.set)
+        self.with_phvs(plan, layout, p.set, passed)
     }
 
     /// A relation's plan computing the PlaceHolderVars evaluated at it (all the leaves
     /// they read are in it) that are needed above it: a projection adding them to its row
     /// (the join's target list).
-    fn with_phvs(&self, plan: Plan, layout: Vec<usize>, set: u32) -> (Plan, Vec<usize>) {
+    fn with_phvs(&self, plan: Plan, layout: Vec<usize>, set: u32, passed: bool) -> (Plan, Vec<usize>) {
         if self.phvs.is_empty() {
             return (plan, layout);
         }
@@ -7580,15 +7607,20 @@ impl Search<'_, '_, '_> {
             if ph.eval_at & !set != 0 || have.contains(&ph.col) || !self.needed_above(ph.col, set) {
                 continue;
             }
-            let e = self.inline_phvs(&ph.expr, &have);
+            let e = self.inline_phvs(&ph.expr, &have, set);
             // (Its ph_lateral Vars: values a nested loop above passes in.)
             let outside = |g: &usize| {
-                ph.lateral != 0 && self.phv(*g).is_none() && self.leaf_of.get(*g).is_some_and(|&l| set & (1u32 << l) == 0)
+                ph.lateral != 0
+                    && match self.phv(*g) {
+                        Some(p) => p.eval_at & set == 0,
+                        None => self.leaf_of.get(*g).is_some_and(|&l| set & (1u32 << l) == 0),
+                    }
             };
             if !e.columns().iter().all(|g| have.contains(g) || outside(g)) {
                 continue;
             }
-            added.push((ph.col, self.param_ref(&e, &have)));
+            let e = self.param_ref(&e, &have);
+            added.push((ph.col, if passed { super::deepen::expr(e) } else { e }));
             have.push(ph.col);
         }
         if added.is_empty() {
@@ -8020,7 +8052,7 @@ impl Search<'_, '_, '_> {
                         let mut local = true;
                         for &g in &phv_params {
                             let ph = self.phv(g).unwrap();
-                            let e = self.inline_phvs(&ph.expr, &ll);
+                            let e = self.inline_phvs(&ph.expr, &ll, p.set);
                             local &= e.columns().iter().all(|c| ll.contains(c));
                             exprs.push(self.param_ref(&e, &ll));
                         }
@@ -8042,7 +8074,11 @@ impl Search<'_, '_, '_> {
                                 kind: JoinKind::Inner,
                                 left,
                                 nright: exprs.len(),
-                                right: Arc::new(Plan::Project { input: right, exprs }),
+                                // (Inside that join: the values of the queries around are one row further out.)
+                                right: Arc::new(Plan::Project {
+                                    input: right,
+                                    exprs: exprs.into_iter().map(super::deepen::expr).collect(),
+                                }),
                                 cond: None,
                                 hash: None,
                                 params,
@@ -8057,54 +8093,32 @@ impl Search<'_, '_, '_> {
                         ll.extend(phv_params.iter().copied());
                     }
                 }
-                // A parameterized join inside: the values from outside it it reads come in
-                // as this nested loop's parameters.
-                let join_params: Option<Vec<Expr>> = (*method == JoinMethod::NestLoop
-                    && !swapped
-                    && inner.req != 0
-                    && matches!(inner.memoized().node, JNode::Join { .. }))
-                .then(|| self.outer_params(inner.memoized()));
-                if let Some(ps) = &join_params {
-                    self.param_stack.borrow_mut().push(ps.clone());
-                }
-                // (A scan or LATERAL item inside, whose PlaceHolderVars read LATERAL values
-                // (their ph_lateral): those values come in as this nested loop's parameters
-                // too, after the item's own.)
-                let item_params: Vec<Expr> = match &inner.memoized().node {
+                // The values the inner side is passed: an item's own (its `Outer(1, k)`), then those it reads
+                // by name from outside it, a parameterized join's and PlaceHolderVars' ph_lateral.
+                let mut passed: Vec<Expr> = match &inner.memoized().node {
+                    _ if *method != JoinMethod::NestLoop => Vec::new(),
                     JNode::Scan { params, .. } | JNode::Append { params, .. } | JNode::Opaque { params, .. } => params.clone(),
                     _ => Vec::new(),
                 };
-                let phv_extra: Vec<Expr> = if *method == JoinMethod::NestLoop && !swapped && join_params.is_none() && inner.req != 0 {
-                    self.phv_outside(inner.memoized().set)
-                        .into_iter()
-                        .filter(|e| !item_params.iter().any(|y| y.same_as(e)))
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                if !phv_extra.is_empty() {
-                    let mut frame = item_params.clone();
-                    frame.extend(phv_extra.iter().cloned());
-                    self.param_stack.borrow_mut().push(frame);
-                }
-                self.lateral_supplied.set(
-                    *method == JoinMethod::NestLoop
-                        && !swapped
-                        && matches!(
-                            &inner.memoized().node,
-                            JNode::Scan { params, .. } | JNode::Append { params, .. } | JNode::Opaque { params, .. }
-                                if !params.is_empty()
-                        ),
-                );
+                let own = passed.len();
+                self.lateral_supplied.set(*method == JoinMethod::NestLoop && !swapped && own > 0);
                 let (mut rp, rl) = self.build(rnode);
                 self.lateral_supplied.set(false);
-                if join_params.is_some() || !phv_extra.is_empty() {
-                    self.param_stack.borrow_mut().pop();
-                    // (This loop's row is between the inner side and the queries around. An
-                    // item with parameters of its own has been read so already.)
-                    let item = join_params.is_none() && !item_params.is_empty();
-                    let passes = !phv_extra.is_empty() || join_params.as_ref().is_some_and(|p| !p.is_empty());
-                    super::deepen::plan(&mut rp, passes && !item);
+                let mut places: Vec<(usize, usize)> = Vec::new();
+                if *method == JoinMethod::NestLoop && !swapped {
+                    let names = super::deepen::names(&rp);
+                    for (g, t) in names {
+                        let k = passed.iter().position(|e| matches!(e, Expr::Col(h, _) if *h == g)).unwrap_or_else(|| {
+                            passed.push(Expr::Col(g, t.clone()));
+                            passed.len() - 1
+                        });
+                        debug_assert!(Expr::stands_for(&passed[k], &t), "column {g} read as {t:?} is passed as {:?}", passed[k]);
+                        places.push((g, k));
+                    }
+                    if !places.is_empty() {
+                        let at = |g: usize| places.iter().find(|(h, _)| *h == g).map(|p| p.1);
+                        super::deepen::numbered(&mut rp, &at, own == 0);
+                    }
                 }
                 let (ol, il) = if swapped { (&rl, &ll) } else { (&ll, &rl) };
                 let quals = &self.returned_members(quals, outer.set, inner.set, ol, il);
@@ -8113,7 +8127,7 @@ impl Search<'_, '_, '_> {
                 // (A parameterized join's clauses read the values from outside it as the
                 // enclosing nested loop's parameters.)
                 // (A PlaceHolderVar this join computes: its expression in place.)
-                let remap = |e: &Expr, layout: &[usize]| -> Expr { self.param_ref(&self.inline_phvs(e, layout), layout) };
+                let remap = |e: &Expr, layout: &[usize]| -> Expr { self.param_ref(&self.inline_phvs(e, layout, p.set), layout) };
                 let sorted = |plan: Plan, layout: &[usize], ks: &Option<Vec<GKey>>| -> Plan {
                     let Some(ks) = ks else { return plan };
                     let keys = ks
@@ -8185,6 +8199,18 @@ impl Search<'_, '_, '_> {
                         && !(self.semi_classes() && matches!(jt, Jt::Semi | Jt::RightSemi))
                         && (cl.sj.is_none() || self.others_semi(*jt, cl) || (cl.req | cl.leaves) & !p.set != 0)
                 };
+                // (What a clause checked here reads is a column its side returns, not one dropped
+                // as read by nothing above it: a NULL in its place, or an index without it. A
+                // PlaceHolderVar the side doesn't return is computed here.)
+                #[cfg(debug_assertions)]
+                for &c in quals.iter().chain(keys.iter()) {
+                    for g in self.clauses[c].expr.columns() {
+                        let Some(&l) = self.leaf_of.get(g).filter(|l| **l < 32 && self.phv(g).is_none()) else { continue };
+                        for side in [outer.set, inner.set] {
+                            assert!(side >> l & 1 == 0 || self.needed_above(g, side), "a join's clause reads column {g}, which its side {side:b} drops: {:?}", self.clauses[c].expr);
+                        }
+                    }
+                }
                 let post: Vec<usize> = quals.iter().copied().filter(|&c| post_join(c)).collect();
                 let mut cond: Vec<Expr> = quals
                     .iter()
@@ -8201,7 +8227,7 @@ impl Search<'_, '_, '_> {
                 let mut moved_clauses: Vec<usize> = Vec::new();
                 if *method == JoinMethod::NestLoop
                     && !swapped
-                    && phv_extra.is_empty()
+                    && passed.len() == own
                     && let JNode::Opaque {
                         leaf,
                         params: lparams,
@@ -8228,13 +8254,15 @@ impl Search<'_, '_, '_> {
                         let mut ps = lparams.clone();
                         let mut moved = Vec::new();
                         for &c in &movable {
-                            // (A PlaceHolderVar computed at the item: over the item's own row.)
-                            let e = self.inline_phvs_by(&self.clauses[c].expr, &|p| p.eval_at & inner.set == 0);
+                            // (Over the item's row as it comes, `rl`: narrowed to what is read above it where a
+                            // PlaceHolderVar is computed over it, which is a column of it then.)
+                            let e = self.inline_phvs(&self.clauses[c].expr, &rl, inner.set);
+                            if e.columns().iter().any(|&g| g >= lf.off && g < lf.off + lf.ncols && !rl.contains(&g)) {
+                                continue;
+                            }
                             let e = crate::sql::binder::optimize::enclosed(e).transform(&mut |x| {
                                 Ok(match x {
-                                    Expr::Col(g, t) if g >= lf.off && g < lf.off + lf.ncols => {
-                                        Expr::Col(g - lf.off, t)
-                                    }
+                                    Expr::Col(g, t) if let Some(i) = rl.iter().position(|&x| x == g) => Expr::Col(i, t),
                                     Expr::Col(g, t) => {
                                         let k = match ps.iter().position(
                                             |p| matches!(p, Expr::Col(h, _) if *h == g),
@@ -8407,26 +8435,28 @@ impl Search<'_, '_, '_> {
                 }
                 // A parameterized inner scan: the outer values it reads. (A hash or merge
                 // join passes none: its inputs' values come from a nested loop above.)
-                let params = match &inner.memoized().node {
-                    _ if *method != JoinMethod::NestLoop => Vec::new(),
-                    _ if lateral_params.is_some() => lateral_params
-                        .as_ref()
-                        .unwrap()
-                        .iter()
-                        .map(|e| remap(e, &ll))
-                        .collect(),
-                    _ if join_params.is_some() => join_params
-                        .as_ref()
-                        .unwrap()
-                        .iter()
-                        .map(|e| self.param_ref(e, &ll))
-                        .collect(),
-                    JNode::Scan { params, .. }
-                    | JNode::Append { params, .. }
-                    | JNode::Opaque { params, .. } => {
-                        params.iter().chain(&phv_extra).map(|e| self.param_ref(e, &ll)).collect()
+                let params: Vec<Expr> = match &lateral_params {
+                    Some(ps) => ps.iter().map(|e| remap(e, &ll)).collect(),
+                    None => passed.iter().map(|e| self.param_ref(e, &ll)).collect(),
+                };
+                // (A Memoize has every value the inner side reads by name as a key: rows cached under fewer would
+                // be another value's. A key that is an expression of it stands for it only where the clause with
+                // that expression is all that reads it: `o.x / 3` doesn't tell apart what a PlaceHolderVar makes
+                // of o.x.)
+                // (And its keys are told apart by their bytes then: what the inner side makes of such a value isn't
+                // known, extract_lateral_vars_from_PHVs. `1` and `1.0` handed on are two values.)
+                let (more_keys, by_bytes): (Vec<Expr>, bool) = match &inner.node {
+                    JNode::Memoize { keys, .. } => {
+                        let phv = self.phv_outside(inner.memoized().set);
+                        let handed = |e: &Expr| phv.iter().any(|x| x.same_as(e));
+                        let covered = |e: &Expr| {
+                            keys.iter().any(|k| k.same_as(e) || !handed(e) && e.columns().iter().all(|g| k.columns().contains(g)))
+                        };
+                        let read: Vec<Expr> = places.iter().map(|&(_, k)| passed[k].clone()).collect();
+                        let by_bytes = read.iter().any(handed);
+                        (read.into_iter().filter(|e| !covered(e)).collect(), by_bytes)
                     }
-                    _ => Vec::new(),
+                    _ => (Vec::new(), false),
                 };
                 let kind = match jt {
                     Jt::Inner => JoinKind::Inner,
@@ -8481,8 +8511,8 @@ impl Search<'_, '_, '_> {
                                 rescan,
                                 ..
                             } => Some(crate::sql::plan::Memo {
-                                keys: keys.iter().map(|e| remap(e, &ll)).collect(),
-                                binary: *binary,
+                                keys: keys.iter().chain(&more_keys).map(|e| remap(e, &ll)).collect(),
+                                binary: *binary || by_bytes || !more_keys.is_empty(),
                                 singlerow: *singlerow,
                                 rescan: *rescan,
                                 tlist: Some((0..rl.len()).filter(|&i| self.needed_above(rl[i], inner.set)).collect()),
@@ -9409,17 +9439,13 @@ impl Planner<'_, '_> {
         let Some(sorted) = r else {
             // (Empty relations gone, a LATERAL join of what remains: the tree as it
             // became, its sides planned.)
-            if results
-                && let Plan::Join { left, right, params, .. } = &mut lp
-                && !params.is_empty()
-            {
+            if results && matches!(&lp, Plan::Join { params, .. } if !params.is_empty()) {
                 self.absorbed.take();
-                let nl = crate::sql::binder::plan_width(left);
-                let w = crate::sql::binder::plan_width(right);
-                let lneed: Vec<bool> = (0..nl).map(|i| need.get(i).copied().unwrap_or(true) || params.iter().any(|e| e.columns().contains(&i))).collect();
-                let rneed: Vec<bool> = (0..w).map(|i| need.get(nl + i).copied().unwrap_or(true)).collect();
-                self.walk(take(left), &lneed, None);
-                self.walk(take(right), &rneed, None);
+                // (What the join itself reads too, its condition and hash keys.)
+                let mut needs = super::child_needs(&lp, &need).into_iter();
+                let Plan::Join { left, right, .. } = &mut lp else { unreachable!() };
+                self.walk(take(left), &needs.next().expect("a join's left side"), None);
+                self.walk(take(right), &needs.next().expect("a join's right side"), None);
                 self.mark_lifted_join(&mut lp);
                 let input = Arc::new(lp);
                 *p = Plan::Project { input, exprs: map };
@@ -9911,7 +9937,9 @@ impl Planner<'_, '_> {
             return None;
         }
         // distribute_qual_to_rels: a clause of an inner join over one item's columns (a
-        // pulled-up subquery's value put into an ON clause) restricts that item.
+        // pulled-up subquery's value put into an ON clause) restricts that item, whatever else it
+        // reads: a sub-select, a volatile call, the row outside. (One left here is checked at the
+        // group's last join only: above an outer join the clause was written inside of.)
         {
             // (A PlaceHolderVar evaluated at one item: its expression in place.)
             let lw = raw_leaves
@@ -9972,16 +10000,18 @@ impl Planner<'_, '_> {
                 let e = &e;
                 let (sj, req, nullable) = clause_meta.get(i).copied().unwrap_or((None, 0, 0));
                 let cols = e.columns();
-                let own = raw_leaves.iter().position(|(lp, off)| {
-                    let w = crate::sql::binder::plan_width(lp);
-                    !cols.is_empty() && cols.iter().all(|&c| c >= *off && c < off + w)
+                // (The item its columns and PlaceHolderVars are evaluated at, when it reads nothing but that
+                // item's columns: not the item a PlaceHolderVar's value comes from (`l.i IS NULL` of
+                // `(SELECT o.id i FROM t) l` is no restriction of o), and the item too when the values are all
+                // of the queries around, or constants.)
+                let own = Some(mask_of(&raw_clauses[i].0).trailing_zeros() as usize).filter(|&l| {
+                    raw_leaves.get(l).is_some_and(|(lp, off)| cols.iter().all(|&c| c >= *off && c < off + crate::sql::binder::plan_width(lp)))
                 });
                 let movable = !*on
                     && sj.is_none()
                     && nullable == 0
                     && (!general || req.count_ones() <= 1)
-                    && outerjoins::absorbable(e)
-                    && !crate::sql::explain::expr_volatile_deep(e);
+                    && outerjoins::item_clause(e);
                 match own {
                     Some(l) if movable => {
                         let off = raw_leaves[l].1;
@@ -10026,6 +10056,7 @@ impl Planner<'_, '_> {
                 &mut sides,
                 &mut clause_meta,
                 if group_phvs.is_empty() { 1 } else { 2 },
+                &laterals,
             );
             // (remove_self_join_rel: LATERAL items' references to the removed relation read
             // the kept one, ChangeVarNodes over lateral_vars.)
@@ -10205,7 +10236,6 @@ impl Planner<'_, '_> {
             memo: SearchMemo::default(),
             rel_map: Default::default(),
             in_geqo: false,
-            param_stack: Default::default(),
             lateral_supplied: Default::default(),
             loop_rows: self.pw_loop_rows.take(),
             pw_rels: self.pw_rels.take(),
@@ -11321,7 +11351,7 @@ impl Planner<'_, '_> {
         s.memo.set(true);
         #[cfg(debug_assertions)]
         s.assert_classes_checked(&best);
-        let (mut plan, layout) = s.build(&best);
+        let (mut plan, layout) = s.build_whole(&best);
         s.memo.set(false);
         if let Plan::Join { meta, .. } = &mut plan {
             meta.fdw_alt = crate::sql::plan::FdwAlt(s.fdw_alt(&layout).map(Arc::new));

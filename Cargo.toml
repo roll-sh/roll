@@ -38,7 +38,6 @@ snap = "1"
 humantime = "2"
 futures = "0.3"
 async-trait = "0.1"
-syn = { version = "3", default-features = false }
 base64 = "0.22"
 bcrypt = "0.19"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
@@ -116,7 +115,6 @@ ryu = "1.0.23"
 indexmap = "2"
 itoa = "1"
 memchr = "2"
-smallvec = { version = "1.16", features = ["union", "const_generics", "write"] }
 foldhash = "0.2"
 rand = "0.8"
 sha1 = "0.10"
@@ -235,7 +233,6 @@ pg-snowball = { path = "crates/pg-snowball" }
 pg-icu = { path = "crates/pg-icu" }
 
 pg_query = { git = "https://github.com/pganalyze/pg_query.rs", rev = "ad0c87ed59c84ec6b42c970bb42d7985b7b5878b" }
-prost = { version = "0.13", features = ["no-recursion-limit"] }
 # On-demand stack growth at recursion points (pg-engine: deep input never overflows a host thread).
 stacker = "0.1"
 psm = "0.1"
@@ -248,7 +245,6 @@ ripemd = "0.1"
 sm3 = "0.4"
 blake2 = "0.10"
 crossbeam-skiplist = "0.1"
-hashbrown = "0.17"
 # ICU4X: pg-engine's `icu4x` fallback where ICU4C 78.1 (crates/pg-icu) can't be built
 icu_collator = "2.3"
 icu_casemap = "2.3"

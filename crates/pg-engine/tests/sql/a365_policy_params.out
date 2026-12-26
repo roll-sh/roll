@@ -1,0 +1,887 @@
+> CREATE SCHEMA a365pp
+-- CREATE SCHEMA
+
+> SET search_path = a365pp
+-- SET
+
+> SET app.uid = '5'
+-- SET
+
+> CREATE ROLE a365pp_u
+-- CREATE ROLE
+
+> GRANT USAGE ON SCHEMA a365pp TO a365pp_u
+-- GRANT
+
+> CREATE FUNCTION uid() RETURNS int LANGUAGE sql STABLE AS $$ SELECT current_setting('app.uid')::int $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION tells(int) RETURNS int LANGUAGE plpgsql STABLE AS $$ BEGIN RAISE NOTICE 'told %', $1; RETURN $1; END $$
+-- CREATE FUNCTION
+
+> CREATE TABLE doc (id int PRIMARY KEY, owner int, org int, body text)
+-- CREATE TABLE
+
+> INSERT INTO doc SELECT i, i % 1000, i % 50, 'b' || i FROM generate_series(1, 20000) i
+-- INSERT 0 20000
+
+> CREATE INDEX doc_owner ON doc (owner)
+-- CREATE INDEX
+
+> CREATE INDEX doc_org ON doc (org, id)
+-- CREATE INDEX
+
+> CREATE TABLE cur (k int)
+-- CREATE TABLE
+
+> INSERT INTO cur VALUES (7005)
+-- INSERT 0 1
+
+> ANALYZE doc, cur
+-- ANALYZE
+
+> GRANT ALL ON doc, cur TO a365pp_u
+-- GRANT
+
+> ALTER TABLE doc ENABLE ROW LEVEL SECURITY
+-- ALTER TABLE
+
+> CREATE POLICY p ON doc USING (org < 40)
+-- CREATE POLICY
+
+> CREATE FUNCTION plans(what text, but text = '-') RETURNS SETOF text LANGUAGE plpgsql AS $$ DECLARE q text; l text; BEGIN
+>   FOREACH q IN ARRAY ARRAY['SELECT * FROM doc', 'SELECT * FROM doc WHERE id = 7005', 'SELECT id FROM doc WHERE org = 5 AND id > 19000', 'SELECT * FROM doc WHERE id = (SELECT max(k) FROM cur)', 'SELECT * FROM doc WHERE owner = (SELECT uid())', 'SELECT * FROM doc WHERE owner = (SELECT current_setting(''app.uid'')::int)',
+>     'SELECT * FROM doc WHERE id = ANY (ARRAY(SELECT k FROM cur))', 'SELECT * FROM doc WHERE id > (SELECT max(k) + 12900 FROM cur)', 'SELECT * FROM doc WHERE org = 5 AND id = (SELECT max(k) FROM cur)', 'SELECT * FROM doc WHERE id = (SELECT max(id) FROM doc WHERE org = 3)',
+>     'SELECT * FROM doc WHERE id = (SELECT tells(k) FROM cur)', 'SELECT * FROM doc WHERE id = (SELECT k FROM cur WHERE k = org)', 'SELECT * FROM doc WHERE (id, owner) = (SELECT k, 5 FROM cur)', 'SELECT c.k, (SELECT body FROM doc WHERE id = c.k) FROM cur c', 'SELECT c.k, (SELECT body FROM doc WHERE id = (SELECT c.k)) FROM cur c',
+>     'UPDATE doc SET body = ''x'' WHERE id = (SELECT max(k) FROM cur)', 'DELETE FROM doc WHERE id = (SELECT max(k) FROM cur)', 'SELECT * FROM doc WHERE id = (SELECT max(k) FROM cur) FOR UPDATE', 'DELETE FROM doc WHERE ctid = (SELECT ''(0,1)''::tid)'] LOOP
+>     CONTINUE WHEN q LIKE but; RETURN NEXT '== ' || what || ': ' || q; FOR l IN EXECUTE 'EXPLAIN (COSTS OFF) ' || q LOOP RETURN NEXT l; END LOOP; END LOOP; END $$
+-- CREATE FUNCTION
+
+> SET ROLE a365pp_u
+-- SET
+
+> SELECT * FROM plans('a comparison')
+plans:text
+                        Index Cond: ((org < 40) AND (org = 3))
+                  ->  Index Only Scan Backward using doc_org on doc doc_1
+            ->  Limit
+            ->  Result
+          ->  Seq Scan on cur
+          ->  Seq Scan on cur
+          ->  Seq Scan on cur
+          ->  Seq Scan on cur
+          ->  Seq Scan on cur
+          ->  Seq Scan on cur
+          Filter: (k = doc.org)
+          Filter: (org < 40)
+          Filter: (org < 40)
+          Index Cond: (id = (InitPlan 1).col1)
+          Index Cond: (id = c.k)
+          InitPlan 1
+          InitPlan 1
+        Filter: (org < 40)
+        Filter: (org < 40)
+        Filter: (org < 40)
+        Filter: (org < 40)
+        Index Cond: (id = (InitPlan 1).col1)
+        Index Cond: (id = (InitPlan 1).col1)
+        Index Cond: (id = (InitPlan 1).col1)
+        Index Cond: (org < 40)
+        Index Cond: (owner = (InitPlan 1).col1)
+        Index Cond: (owner = (InitPlan 1).col1)
+        TID Cond: (ctid = (InitPlan 1).col1)
+    ->  Aggregate
+    ->  Aggregate
+    ->  Aggregate
+    ->  Aggregate
+    ->  Aggregate
+    ->  Aggregate
+    ->  Index Scan using doc_pkey on doc
+    ->  Index Scan using doc_pkey on doc
+    ->  Result
+    ->  Result
+    ->  Result
+    ->  Result
+    ->  Seq Scan on cur
+    ->  Seq Scan on cur
+    ->  Seq Scan on cur
+    ->  Seq Scan on cur
+  ->  Bitmap Index Scan on doc_org
+  ->  Bitmap Index Scan on doc_owner
+  ->  Bitmap Index Scan on doc_owner
+  ->  Index Scan using doc_pkey on doc
+  ->  Index Scan using doc_pkey on doc
+  ->  Index Scan using doc_pkey on doc
+  ->  Tid Scan on doc
+  Filter: ((org < 40) AND (org = 5))
+  Filter: ((org < 40) AND (owner = (InitPlan 1).col2))
+  Filter: (id = (SubPlan 1))
+  Filter: (org < 40)
+  Filter: (org < 40)
+  Filter: (org < 40)
+  Filter: (org < 40)
+  Filter: (org < 40)
+  Filter: (org < 40)
+  Filter: (org < 40)
+  Filter: (org < 40)
+  Filter: (org < 40)
+  Index Cond: ((org < 40) AND (org = 5) AND (id = (InitPlan 1).col1))
+  Index Cond: (id = (InitPlan 1).col1)
+  Index Cond: (id = (InitPlan 1).col1)
+  Index Cond: (id = (InitPlan 1).col1)
+  Index Cond: (id = (InitPlan 2).col1)
+  Index Cond: (id = 7005)
+  Index Cond: (id = ANY ((InitPlan 1).col1))
+  Index Cond: (id > (InitPlan 1).col1)
+  Index Cond: (id > 19000)
+  InitPlan 1
+  InitPlan 1
+  InitPlan 1
+  InitPlan 1
+  InitPlan 1
+  InitPlan 1
+  InitPlan 1
+  InitPlan 1
+  InitPlan 1
+  InitPlan 1
+  InitPlan 1
+  InitPlan 1
+  InitPlan 2
+  Recheck Cond: (org < 40)
+  Recheck Cond: (owner = (InitPlan 1).col1)
+  Recheck Cond: (owner = (InitPlan 1).col1)
+  SubPlan 1
+  SubPlan 1
+  SubPlan 2
+== a comparison: DELETE FROM doc WHERE ctid = (SELECT '(0,1)'::tid)
+== a comparison: DELETE FROM doc WHERE id = (SELECT max(k) FROM cur)
+== a comparison: SELECT * FROM doc
+== a comparison: SELECT * FROM doc WHERE (id, owner) = (SELECT k, 5 FROM cur)
+== a comparison: SELECT * FROM doc WHERE id = (SELECT k FROM cur WHERE k = org)
+== a comparison: SELECT * FROM doc WHERE id = (SELECT max(id) FROM doc WHERE org = 3)
+== a comparison: SELECT * FROM doc WHERE id = (SELECT max(k) FROM cur)
+== a comparison: SELECT * FROM doc WHERE id = (SELECT max(k) FROM cur) FOR UPDATE
+== a comparison: SELECT * FROM doc WHERE id = (SELECT tells(k) FROM cur)
+== a comparison: SELECT * FROM doc WHERE id = 7005
+== a comparison: SELECT * FROM doc WHERE id = ANY (ARRAY(SELECT k FROM cur))
+== a comparison: SELECT * FROM doc WHERE id > (SELECT max(k) + 12900 FROM cur)
+== a comparison: SELECT * FROM doc WHERE org = 5 AND id = (SELECT max(k) FROM cur)
+== a comparison: SELECT * FROM doc WHERE owner = (SELECT current_setting('app.uid')::int)
+== a comparison: SELECT * FROM doc WHERE owner = (SELECT uid())
+== a comparison: SELECT c.k, (SELECT body FROM doc WHERE id = (SELECT c.k)) FROM cur c
+== a comparison: SELECT c.k, (SELECT body FROM doc WHERE id = c.k) FROM cur c
+== a comparison: SELECT id FROM doc WHERE org = 5 AND id > 19000
+== a comparison: UPDATE doc SET body = 'x' WHERE id = (SELECT max(k) FROM cur)
+Bitmap Heap Scan on doc
+Bitmap Heap Scan on doc
+Bitmap Heap Scan on doc
+Delete on doc
+Delete on doc
+Index Scan using doc_org on doc
+Index Scan using doc_pkey on doc
+Index Scan using doc_pkey on doc
+Index Scan using doc_pkey on doc
+Index Scan using doc_pkey on doc
+Index Scan using doc_pkey on doc
+Index Scan using doc_pkey on doc
+Index Scan using doc_pkey on doc
+Index Scan using doc_pkey on doc
+LockRows
+Seq Scan on cur c
+Seq Scan on cur c
+Seq Scan on doc
+Update on doc
+-- SELECT 129
+
+> SELECT * FROM doc WHERE id = (SELECT max(k) FROM cur)
+id:int4 | owner:int4 | org:int4 | body:text
+7005 | 5 | 5 | b7005
+-- SELECT 1
+
+> SELECT * FROM doc WHERE id = (SELECT tells(k) FROM cur)
+NOTICE 00000: told 7005
+CONTEXT: PL/pgSQL function tells(integer) line 1 at RAISE
+id:int4 | owner:int4 | org:int4 | body:text
+7005 | 5 | 5 | b7005
+-- SELECT 1
+
+> SELECT id FROM doc WHERE id = (SELECT max(k) + 45 FROM cur)
+id:int4
+7050
+-- SELECT 1
+
+> SELECT id FROM doc WHERE id = (SELECT tells(k + 45) FROM cur)
+NOTICE 00000: told 7050
+CONTEXT: PL/pgSQL function tells(integer) line 1 at RAISE
+id:int4
+7050
+-- SELECT 1
+
+> SELECT id FROM doc WHERE owner = (SELECT uid()) AND id < 3000 ORDER BY 1
+id:int4
+5
+1005
+2005
+-- SELECT 3
+
+> RESET ROLE
+-- RESET
+
+> ALTER POLICY p ON doc USING (owner = (SELECT uid()))
+-- ALTER POLICY
+
+> SET ROLE a365pp_u
+-- SET
+
+> SELECT * FROM plans('its own sub-select', '%(SELECT%')
+plans:text
+              Index Cond: ((org = 5) AND (id > 19000))
+              Index Cond: (owner = (InitPlan 1).col1)
+        ->  Bitmap Index Scan on doc_org
+        ->  Bitmap Index Scan on doc_owner
+        Index Cond: (owner = (InitPlan 1).col1)
+    ->  Result
+    ->  Result
+    ->  Result
+  ->  Bitmap Index Scan on doc_owner
+  ->  BitmapAnd
+  Filter: (owner = (InitPlan 1).col1)
+  Index Cond: (id = 7005)
+  InitPlan 1
+  InitPlan 1
+  InitPlan 1
+  Recheck Cond: ((owner = (InitPlan 1).col1) AND (org = 5) AND (id > 19000))
+  Recheck Cond: (owner = (InitPlan 1).col1)
+== its own sub-select: SELECT * FROM doc
+== its own sub-select: SELECT * FROM doc WHERE id = 7005
+== its own sub-select: SELECT id FROM doc WHERE org = 5 AND id > 19000
+Bitmap Heap Scan on doc
+Bitmap Heap Scan on doc
+Index Scan using doc_pkey on doc
+-- SELECT 23
+
+> RESET ROLE
+-- RESET
+
+> CREATE POLICY r ON doc AS RESTRICTIVE USING (org < 40)
+-- CREATE POLICY
+
+> SET ROLE a365pp_u
+-- SET
+
+> SELECT * FROM plans('behind a restrictive one', '%(SELECT%')
+plans:text
+              Index Cond: ((org < 40) AND (org = 5) AND (id > 19000))
+              Index Cond: (owner = (InitPlan 1).col1)
+        ->  Bitmap Index Scan on doc_org
+        ->  Bitmap Index Scan on doc_owner
+        Index Cond: (owner = (InitPlan 1).col1)
+    ->  Result
+    ->  Result
+    ->  Result
+  ->  Bitmap Index Scan on doc_owner
+  ->  BitmapAnd
+  Filter: ((org < 40) AND (owner = (InitPlan 1).col1))
+  Filter: (org < 40)
+  Index Cond: (id = 7005)
+  InitPlan 1
+  InitPlan 1
+  InitPlan 1
+  Recheck Cond: ((owner = (InitPlan 1).col1) AND (org < 40) AND (org = 5) AND (id > 19000))
+  Recheck Cond: (owner = (InitPlan 1).col1)
+== behind a restrictive one: SELECT * FROM doc
+== behind a restrictive one: SELECT * FROM doc WHERE id = 7005
+== behind a restrictive one: SELECT id FROM doc WHERE org = 5 AND id > 19000
+Bitmap Heap Scan on doc
+Bitmap Heap Scan on doc
+Index Scan using doc_pkey on doc
+-- SELECT 24
+
+> SELECT id, owner FROM doc WHERE id < 4000 ORDER BY 1
+id:int4 | owner:int4
+5 | 5
+1005 | 5
+2005 | 5
+3005 | 5
+-- SELECT 4
+
+> RESET ROLE
+-- RESET
+
+> DROP POLICY r ON doc
+-- DROP POLICY
+
+> ALTER POLICY p ON doc USING (tells(org) < 0)
+-- ALTER POLICY
+
+> SET ROLE a365pp_u
+-- SET
+
+> SELECT * FROM plans('a function of the row')
+plans:text
+                        Filter: (tells(org) < 0)
+                        Index Cond: (org = 3)
+                  ->  Index Only Scan Backward using doc_org on doc doc_1
+            ->  Limit
+            ->  Result
+          ->  Seq Scan on cur
+          ->  Seq Scan on cur
+          ->  Seq Scan on cur
+          ->  Seq Scan on cur
+          ->  Seq Scan on cur
+          ->  Seq Scan on cur
+          Filter: (k = doc.org)
+          Filter: (tells(org) < 0)
+          Filter: (tells(org) < 0)
+          Index Cond: (id = (InitPlan 1).col1)
+          Index Cond: (id = c.k)
+          InitPlan 1
+          InitPlan 1
+        Filter: (tells(org) < 0)
+        Filter: (tells(org) < 0)
+        Filter: (tells(org) < 0)
+        Filter: (tells(org) < 0)
+        Index Cond: ((org = 5) AND (id > 19000))
+        Index Cond: (id = (InitPlan 1).col1)
+        Index Cond: (id = (InitPlan 1).col1)
+        Index Cond: (id = (InitPlan 1).col1)
+        Index Cond: (owner = (InitPlan 1).col1)
+        Index Cond: (owner = (InitPlan 1).col1)
+        TID Cond: (ctid = (InitPlan 1).col1)
+    ->  Aggregate
+    ->  Aggregate
+    ->  Aggregate
+    ->  Aggregate
+    ->  Aggregate
+    ->  Aggregate
+    ->  Index Scan using doc_pkey on doc
+    ->  Index Scan using doc_pkey on doc
+    ->  Result
+    ->  Result
+    ->  Result
+    ->  Result
+    ->  Seq Scan on cur
+    ->  Seq Scan on cur
+    ->  Seq Scan on cur
+    ->  Seq Scan on cur
+  ->  Bitmap Index Scan on doc_org
+  ->  Bitmap Index Scan on doc_owner
+  ->  Bitmap Index Scan on doc_owner
+  ->  Index Scan using doc_pkey on doc
+  ->  Index Scan using doc_pkey on doc
+  ->  Index Scan using doc_pkey on doc
+  ->  Tid Scan on doc
+  Filter: ((owner = (InitPlan 1).col2) AND (tells(org) < 0))
+  Filter: ((tells(org) < 0) AND (id = (SubPlan 1)))
+  Filter: (tells(org) < 0)
+  Filter: (tells(org) < 0)
+  Filter: (tells(org) < 0)
+  Filter: (tells(org) < 0)
+  Filter: (tells(org) < 0)
+  Filter: (tells(org) < 0)
+  Filter: (tells(org) < 0)
+  Filter: (tells(org) < 0)
+  Filter: (tells(org) < 0)
+  Filter: (tells(org) < 0)
+  Filter: (tells(org) < 0)
+  Index Cond: ((org = 5) AND (id = (InitPlan 1).col1))
+  Index Cond: (id = (InitPlan 1).col1)
+  Index Cond: (id = (InitPlan 1).col1)
+  Index Cond: (id = (InitPlan 1).col1)
+  Index Cond: (id = (InitPlan 2).col1)
+  Index Cond: (id = 7005)
+  Index Cond: (id = ANY ((InitPlan 1).col1))
+  Index Cond: (id > (InitPlan 1).col1)
+  InitPlan 1
+  InitPlan 1
+  InitPlan 1
+  InitPlan 1
+  InitPlan 1
+  InitPlan 1
+  InitPlan 1
+  InitPlan 1
+  InitPlan 1
+  InitPlan 1
+  InitPlan 1
+  InitPlan 1
+  InitPlan 2
+  Recheck Cond: ((org = 5) AND (id > 19000))
+  Recheck Cond: (owner = (InitPlan 1).col1)
+  Recheck Cond: (owner = (InitPlan 1).col1)
+  SubPlan 1
+  SubPlan 1
+  SubPlan 2
+== a function of the row: DELETE FROM doc WHERE ctid = (SELECT '(0,1)'::tid)
+== a function of the row: DELETE FROM doc WHERE id = (SELECT max(k) FROM cur)
+== a function of the row: SELECT * FROM doc
+== a function of the row: SELECT * FROM doc WHERE (id, owner) = (SELECT k, 5 FROM cur)
+== a function of the row: SELECT * FROM doc WHERE id = (SELECT k FROM cur WHERE k = org)
+== a function of the row: SELECT * FROM doc WHERE id = (SELECT max(id) FROM doc WHERE org = 3)
+== a function of the row: SELECT * FROM doc WHERE id = (SELECT max(k) FROM cur)
+== a function of the row: SELECT * FROM doc WHERE id = (SELECT max(k) FROM cur) FOR UPDATE
+== a function of the row: SELECT * FROM doc WHERE id = (SELECT tells(k) FROM cur)
+== a function of the row: SELECT * FROM doc WHERE id = 7005
+== a function of the row: SELECT * FROM doc WHERE id = ANY (ARRAY(SELECT k FROM cur))
+== a function of the row: SELECT * FROM doc WHERE id > (SELECT max(k) + 12900 FROM cur)
+== a function of the row: SELECT * FROM doc WHERE org = 5 AND id = (SELECT max(k) FROM cur)
+== a function of the row: SELECT * FROM doc WHERE owner = (SELECT current_setting('app.uid')::int)
+== a function of the row: SELECT * FROM doc WHERE owner = (SELECT uid())
+== a function of the row: SELECT c.k, (SELECT body FROM doc WHERE id = (SELECT c.k)) FROM cur c
+== a function of the row: SELECT c.k, (SELECT body FROM doc WHERE id = c.k) FROM cur c
+== a function of the row: SELECT id FROM doc WHERE org = 5 AND id > 19000
+== a function of the row: UPDATE doc SET body = 'x' WHERE id = (SELECT max(k) FROM cur)
+Bitmap Heap Scan on doc
+Bitmap Heap Scan on doc
+Bitmap Heap Scan on doc
+Delete on doc
+Delete on doc
+Index Scan using doc_org on doc
+Index Scan using doc_pkey on doc
+Index Scan using doc_pkey on doc
+Index Scan using doc_pkey on doc
+Index Scan using doc_pkey on doc
+Index Scan using doc_pkey on doc
+Index Scan using doc_pkey on doc
+Index Scan using doc_pkey on doc
+LockRows
+Seq Scan on cur c
+Seq Scan on cur c
+Seq Scan on doc
+Seq Scan on doc
+Update on doc
+-- SELECT 130
+
+> RESET ROLE
+-- RESET
+
+> ALTER POLICY p ON doc USING (owner IN (SELECT k FROM cur) OR org = 5)
+-- ALTER POLICY
+
+> SET ROLE a365pp_u
+-- SET
+
+> SELECT * FROM plans('a list', '%(SELECT%')
+plans:text
+    ->  Seq Scan on cur
+    ->  Seq Scan on cur
+    ->  Seq Scan on cur
+  Filter: ((ANY (owner = (hashed SubPlan 1).col1)) OR (org = 5))
+  Filter: ((ANY (owner = (hashed SubPlan 1).col1)) OR (org = 5))
+  Filter: ((org = 5) AND ((ANY (owner = (hashed SubPlan 1).col1)) OR (org = 5)))
+  Index Cond: (id = 7005)
+  Index Cond: (id > 19000)
+  SubPlan 1
+  SubPlan 1
+  SubPlan 1
+== a list: SELECT * FROM doc
+== a list: SELECT * FROM doc WHERE id = 7005
+== a list: SELECT id FROM doc WHERE org = 5 AND id > 19000
+Index Scan using doc_pkey on doc
+Index Scan using doc_pkey on doc
+Seq Scan on doc
+-- SELECT 17
+
+> RESET ROLE
+-- RESET
+
+> ALTER POLICY p ON doc USING (org < 40)
+-- ALTER POLICY
+
+> CREATE VIEW bv WITH (security_barrier, security_invoker) AS SELECT * FROM doc WHERE owner > 0
+-- CREATE VIEW
+
+> GRANT ALL ON bv TO a365pp_u
+-- GRANT
+
+> SET ROLE a365pp_u
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT * FROM bv WHERE id = (SELECT max(k) FROM cur)
+QUERY PLAN:text
+Index Scan using doc_pkey on doc
+  Index Cond: (id = (InitPlan 1).col1)
+  Filter: ((org < 40) AND (owner > 0))
+  InitPlan 1
+    ->  Aggregate
+          ->  Seq Scan on cur
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) UPDATE bv SET body = 'y' WHERE id = (SELECT max(k) FROM cur)
+QUERY PLAN:text
+Update on doc
+  InitPlan 1
+    ->  Aggregate
+          ->  Seq Scan on cur
+  ->  Index Scan using doc_pkey on doc
+        Index Cond: (id = (InitPlan 1).col1)
+        Filter: ((org < 40) AND (owner > 0))
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) DELETE FROM bv WHERE owner = (SELECT uid())
+QUERY PLAN:text
+Delete on doc
+  InitPlan 1
+    ->  Result
+  ->  Bitmap Heap Scan on doc
+        Recheck Cond: ((owner > 0) AND (owner = (InitPlan 1).col1))
+        Filter: (org < 40)
+        ->  Bitmap Index Scan on doc_owner
+              Index Cond: ((owner > 0) AND (owner = (InitPlan 1).col1))
+-- EXPLAIN
+
+> RESET ROLE
+-- RESET
+
+> ALTER TABLE doc DISABLE ROW LEVEL SECURITY
+-- ALTER TABLE
+
+> ALTER VIEW bv RESET (security_invoker)
+-- ALTER VIEW
+
+> SET ROLE a365pp_u
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT * FROM doc WHERE id = (SELECT max(k) FROM cur)
+QUERY PLAN:text
+Index Scan using doc_pkey on doc
+  Index Cond: (id = (InitPlan 1).col1)
+  InitPlan 1
+    ->  Aggregate
+          ->  Seq Scan on cur
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT * FROM bv WHERE id = (SELECT max(k) FROM cur)
+QUERY PLAN:text
+Index Scan using doc_pkey on doc
+  Index Cond: (id = (InitPlan 1).col1)
+  Filter: (owner > 0)
+  InitPlan 1
+    ->  Aggregate
+          ->  Seq Scan on cur
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) UPDATE bv SET body = 'y' WHERE id = (SELECT max(k) FROM cur)
+QUERY PLAN:text
+Update on doc
+  InitPlan 1
+    ->  Aggregate
+          ->  Seq Scan on cur
+  ->  Index Scan using doc_pkey on doc
+        Index Cond: (id = (InitPlan 1).col1)
+        Filter: (owner > 0)
+-- EXPLAIN
+
+> RESET ROLE
+-- RESET
+
+> CREATE TABLE pt (id int, n numeric, t text, g int) PARTITION BY LIST (g)
+-- CREATE TABLE
+
+> CREATE TABLE pt1 PARTITION OF pt FOR VALUES IN (1)
+-- CREATE TABLE
+
+> CREATE TABLE pt2 (t text, g int, id int, n numeric)
+-- CREATE TABLE
+
+> ALTER TABLE pt ATTACH PARTITION pt2 FOR VALUES IN (2)
+-- ALTER TABLE
+
+> INSERT INTO pt SELECT i, i % 500, 't' || i % 300, 1 + i % 2 FROM generate_series(1, 6000) i
+-- INSERT 0 6000
+
+> CREATE INDEX ON pt (n)
+-- CREATE INDEX
+
+> CREATE INDEX ON pt (id)
+-- CREATE INDEX
+
+> ANALYZE pt
+-- ANALYZE
+
+> GRANT ALL ON pt TO a365pp_u
+-- GRANT
+
+> ALTER TABLE pt ENABLE ROW LEVEL SECURITY
+-- ALTER TABLE
+
+> CREATE POLICY p ON pt USING (n = 5)
+-- CREATE POLICY
+
+> SET ROLE a365pp_u
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT * FROM pt
+QUERY PLAN:text
+Append
+  ->  Bitmap Heap Scan on pt1 pt_1
+        Recheck Cond: (n = '5'::numeric)
+        ->  Bitmap Index Scan on pt1_n_idx
+              Index Cond: (n = '5'::numeric)
+  ->  Bitmap Heap Scan on pt2 pt_2
+        Recheck Cond: (n = '5'::numeric)
+        ->  Bitmap Index Scan on pt2_n_idx
+              Index Cond: (n = '5'::numeric)
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT * FROM pt WHERE t > 't2'
+QUERY PLAN:text
+Append
+  ->  Bitmap Heap Scan on pt1 pt_1
+        Recheck Cond: (n = '5'::numeric)
+        Filter: (t > 't2'::text)
+        ->  Bitmap Index Scan on pt1_n_idx
+              Index Cond: (n = '5'::numeric)
+  ->  Bitmap Heap Scan on pt2 pt_2
+        Recheck Cond: (n = '5'::numeric)
+        Filter: (t > 't2'::text)
+        ->  Bitmap Index Scan on pt2_n_idx
+              Index Cond: (n = '5'::numeric)
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) UPDATE pt SET t = 'x' WHERE t > 't2'
+QUERY PLAN:text
+Update on pt
+  Update on pt1 pt_1
+  Update on pt2 pt_2
+  ->  Append
+        ->  Bitmap Heap Scan on pt1 pt_1
+              Recheck Cond: (n = '5'::numeric)
+              Filter: (t > 't2'::text)
+              ->  Bitmap Index Scan on pt1_n_idx
+                    Index Cond: (n = '5'::numeric)
+        ->  Bitmap Heap Scan on pt2 pt_2
+              Recheck Cond: (n = '5'::numeric)
+              Filter: (t > 't2'::text)
+              ->  Bitmap Index Scan on pt2_n_idx
+                    Index Cond: (n = '5'::numeric)
+-- EXPLAIN
+
+> SELECT count(*), sum(id) FROM pt
+count:int8 | sum:int8
+12 | 33060
+-- SELECT 1
+
+> RESET ROLE
+-- RESET
+
+> CREATE POLICY r ON pt AS RESTRICTIVE USING (n < 7 AND t <> 't3')
+-- CREATE POLICY
+
+> SET ROLE a365pp_u
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT * FROM pt
+QUERY PLAN:text
+Append
+  ->  Seq Scan on pt1 pt_1
+        Filter: ((n < '7'::numeric) AND (t <> 't3'::text) AND (n = '5'::numeric))
+  ->  Seq Scan on pt2 pt_2
+        Filter: ((n < '7'::numeric) AND (t <> 't3'::text) AND (n = '5'::numeric))
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT * FROM pt WHERE id = 505
+QUERY PLAN:text
+Append
+  ->  Index Scan using pt1_id_idx on pt1 pt_1
+        Index Cond: (id = 505)
+        Filter: ((n < '7'::numeric) AND (t <> 't3'::text) AND (n = '5'::numeric))
+  ->  Index Scan using pt2_id_idx on pt2 pt_2
+        Index Cond: (id = 505)
+        Filter: ((n < '7'::numeric) AND (t <> 't3'::text) AND (n = '5'::numeric))
+-- EXPLAIN
+
+> RESET ROLE
+-- RESET
+
+> CREATE FUNCTION say(t text, i int) RETURNS bool LANGUAGE plpgsql COST 1 AS $$ BEGIN RAISE NOTICE '% %', t, i; RETURN i < 3; END $$
+-- CREATE FUNCTION
+
+> CREATE TABLE f (id int)
+-- CREATE TABLE
+
+> INSERT INTO f VALUES (1), (2), (3)
+-- INSERT 0 3
+
+> GRANT ALL ON f TO a365pp_u
+-- GRANT
+
+> ALTER TABLE f ENABLE ROW LEVEL SECURITY
+-- ALTER TABLE
+
+> CREATE POLICY s ON f FOR SELECT USING (say('select', id))
+-- CREATE POLICY
+
+> CREATE POLICY u ON f FOR UPDATE USING (say('update', id))
+-- CREATE POLICY
+
+> CREATE POLICY rs ON f AS RESTRICTIVE FOR SELECT USING (say('select restrictive', id))
+-- CREATE POLICY
+
+> CREATE POLICY ru ON f AS RESTRICTIVE FOR UPDATE USING (say('update restrictive', id))
+-- CREATE POLICY
+
+> SET ROLE a365pp_u
+-- SET
+
+> SELECT * FROM f
+NOTICE 00000: select restrictive 1
+CONTEXT: PL/pgSQL function say(text,integer) line 1 at RAISE
+NOTICE 00000: select 1
+CONTEXT: PL/pgSQL function say(text,integer) line 1 at RAISE
+NOTICE 00000: select restrictive 2
+CONTEXT: PL/pgSQL function say(text,integer) line 1 at RAISE
+NOTICE 00000: select 2
+CONTEXT: PL/pgSQL function say(text,integer) line 1 at RAISE
+NOTICE 00000: select restrictive 3
+CONTEXT: PL/pgSQL function say(text,integer) line 1 at RAISE
+id:int4
+1
+2
+-- SELECT 2
+
+> SELECT * FROM f FOR UPDATE
+NOTICE 00000: update restrictive 1
+CONTEXT: PL/pgSQL function say(text,integer) line 1 at RAISE
+NOTICE 00000: update 1
+CONTEXT: PL/pgSQL function say(text,integer) line 1 at RAISE
+NOTICE 00000: select restrictive 1
+CONTEXT: PL/pgSQL function say(text,integer) line 1 at RAISE
+NOTICE 00000: select 1
+CONTEXT: PL/pgSQL function say(text,integer) line 1 at RAISE
+NOTICE 00000: update restrictive 2
+CONTEXT: PL/pgSQL function say(text,integer) line 1 at RAISE
+NOTICE 00000: update 2
+CONTEXT: PL/pgSQL function say(text,integer) line 1 at RAISE
+NOTICE 00000: select restrictive 2
+CONTEXT: PL/pgSQL function say(text,integer) line 1 at RAISE
+NOTICE 00000: select 2
+CONTEXT: PL/pgSQL function say(text,integer) line 1 at RAISE
+NOTICE 00000: update restrictive 3
+CONTEXT: PL/pgSQL function say(text,integer) line 1 at RAISE
+id:int4
+1
+2
+-- SELECT 2
+
+> SELECT * FROM f FOR KEY SHARE
+NOTICE 00000: update restrictive 1
+CONTEXT: PL/pgSQL function say(text,integer) line 1 at RAISE
+NOTICE 00000: update 1
+CONTEXT: PL/pgSQL function say(text,integer) line 1 at RAISE
+NOTICE 00000: select restrictive 1
+CONTEXT: PL/pgSQL function say(text,integer) line 1 at RAISE
+NOTICE 00000: select 1
+CONTEXT: PL/pgSQL function say(text,integer) line 1 at RAISE
+NOTICE 00000: update restrictive 2
+CONTEXT: PL/pgSQL function say(text,integer) line 1 at RAISE
+NOTICE 00000: update 2
+CONTEXT: PL/pgSQL function say(text,integer) line 1 at RAISE
+NOTICE 00000: select restrictive 2
+CONTEXT: PL/pgSQL function say(text,integer) line 1 at RAISE
+NOTICE 00000: select 2
+CONTEXT: PL/pgSQL function say(text,integer) line 1 at RAISE
+NOTICE 00000: update restrictive 3
+CONTEXT: PL/pgSQL function say(text,integer) line 1 at RAISE
+id:int4
+1
+2
+-- SELECT 2
+
+> EXPLAIN (COSTS OFF) SELECT * FROM f FOR SHARE
+QUERY PLAN:text
+LockRows
+  ->  Seq Scan on f
+        Filter: (say('update restrictive'::text, id) AND say('update'::text, id) AND say('select restrictive'::text, id) AND say('select'::text, id))
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT * FROM f a JOIN f b USING (id) FOR UPDATE OF b
+QUERY PLAN:text
+LockRows
+  ->  Hash Join
+        Hash Cond: (a.id = b.id)
+        ->  Seq Scan on f a
+              Filter: (say('select restrictive'::text, id) AND say('select'::text, id))
+        ->  Hash
+              ->  Seq Scan on f b
+                    Filter: (say('update restrictive'::text, id) AND say('update'::text, id) AND say('select restrictive'::text, id) AND say('select'::text, id))
+-- EXPLAIN
+
+> RESET ROLE
+-- RESET
+
+> CREATE TABLE x (a int, b int, c numeric, d numeric, e int)
+-- CREATE TABLE
+
+> INSERT INTO x SELECT i % 10, i % 10, i % 8, i % 8, i FROM generate_series(1, 4000) i
+-- INSERT 0 4000
+
+> CREATE STATISTICS xs (mcv) ON a, b FROM x
+-- CREATE STATISTICS
+
+> CREATE STATISTICS xn (mcv) ON c, d FROM x
+-- CREATE STATISTICS
+
+> ANALYZE x
+-- ANALYZE
+
+> GRANT SELECT (a, b, c, d) ON x TO a365pp_u
+-- GRANT
+
+> CREATE FUNCTION rows_of(q text) RETURNS text LANGUAGE plpgsql AS $$ DECLARE j json; BEGIN EXECUTE 'EXPLAIN (FORMAT JSON) ' || q INTO j; RETURN j->0->'Plan'->>'Plan Rows'; END $$
+-- CREATE FUNCTION
+
+> SET ROLE a365pp_u
+-- SET
+
+> SELECT rows_of('SELECT a FROM x WHERE a = 1 AND b = 1'), rows_of('SELECT a FROM x WHERE c = 1 AND d = 1'), rows_of('SELECT a FROM x WHERE c = 1 OR d = 1'), rows_of('SELECT a FROM x WHERE c IN (1, 2) AND d IN (1, 2)')
+rows_of:text | rows_of:text | rows_of:text | rows_of:text
+400 | 500 | 500 | 1000
+-- SELECT 1
+
+> RESET ROLE
+-- RESET
+
+> REVOKE SELECT (d) ON x FROM a365pp_u
+-- REVOKE
+
+> ALTER TABLE x ENABLE ROW LEVEL SECURITY
+-- ALTER TABLE
+
+> CREATE POLICY p ON x USING (a >= 0)
+-- CREATE POLICY
+
+> GRANT SELECT (d) ON x TO a365pp_u
+-- GRANT
+
+> SET ROLE a365pp_u
+-- SET
+
+> SELECT rows_of('SELECT a FROM x WHERE a = 1 AND b = 1'), rows_of('SELECT a FROM x WHERE c = 1 AND d = 1')
+rows_of:text | rows_of:text
+400 | 62
+-- SELECT 1
+
+> RESET ROLE
+-- RESET
+
+> DROP SCHEMA a365pp CASCADE
+NOTICE 00000: drop cascades to 11 other objects
+DETAIL: drop cascades to function uid()
+DETAIL: drop cascades to function tells(integer)
+DETAIL: drop cascades to table doc
+DETAIL: drop cascades to table cur
+DETAIL: drop cascades to function plans(text,text)
+DETAIL: drop cascades to view bv
+DETAIL: drop cascades to table pt
+DETAIL: drop cascades to function say(text,integer)
+DETAIL: drop cascades to table f
+DETAIL: drop cascades to table x
+DETAIL: drop cascades to function rows_of(text)
+-- DROP SCHEMA
+
+> DROP OWNED BY a365pp_u
+-- DROP OWNED
+
+> DROP ROLE a365pp_u
+-- DROP ROLE
+
