@@ -14,6 +14,10 @@ use serde::Serialize;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::path::Path;
 
+/// The most files and folders a checkout has, and the most its files hold together.
+const MAX_CHECKOUT_ENTRIES: usize = 1_000_000;
+const MAX_CHECKOUT_BYTES: u64 = 8 << 30;
+
 #[derive(Clone, Debug, Serialize)]
 pub struct RefInfo {
     /// Full name (`refs/heads/main`).
@@ -619,18 +623,29 @@ impl Store {
 
     /// Files that differ between two changesets' trees.
     pub fn compare(&self, repo: &str, base: &ChangesetId, head: &ChangesetId) -> anyhow::Result<Vec<FileDiff>> {
-        self.compare_trees(repo, Some(self.root_tree(repo, base)?), head)
+        self.compare_trees(repo, Some(self.root_tree(repo, base)?), head, None)
+    }
+
+    /// [`compare`](Self::compare), or `None` when what differs takes more than `bytes`
+    /// ([`crate::change_bytes`]): it stops there.
+    pub fn compare_within(&self, repo: &str, base: &ChangesetId, head: &ChangesetId, bytes: usize) -> anyhow::Result<Option<Vec<FileDiff>>> {
+        match self.compare_trees(repo, Some(self.root_tree(repo, base)?), head, Some(bytes)) {
+            Ok(diffs) => Ok(Some(diffs)),
+            Err(e) if e.is::<crate::tree::Past>() => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// Every file of a changeset's tree, as added: a compare against the empty tree.
     pub fn compare_to_empty(&self, repo: &str, head: &ChangesetId) -> anyhow::Result<Vec<FileDiff>> {
-        self.compare_trees(repo, None, head)
+        self.compare_trees(repo, None, head, None)
     }
 
-    fn compare_trees(&self, repo: &str, base: Option<Oid>, head: &ChangesetId) -> anyhow::Result<Vec<FileDiff>> {
+    fn compare_trees(&self, repo: &str, base: Option<Oid>, head: &ChangesetId, within: Option<usize>) -> anyhow::Result<Vec<FileDiff>> {
         let b = self.root_tree(repo, head)?;
         Ok(self
-            .diff_trees(repo, base, Some(b), &Overlay::default())?
+            .diff_trees_within(repo, base, Some(b), &Overlay::default(), within)?
+            .files
             .into_iter()
             .map(|c| file_diff(c.path, c.old.as_ref(), c.new.as_ref().and_then(|e| e.file_mode().map(|m| (m, e.oid)))))
             .collect())
@@ -707,15 +722,21 @@ impl Store {
     }
 
     /// Write the tree of a changeset into `dir`, which must be new or empty (for checks and
-    /// previews). Submodules become empty directories.
+    /// previews). Submodules become empty directories. A revision past a checkout's
+    /// limits is refused.
     pub async fn materialize(&self, repo: &str, cs: &ChangesetId, dir: &Path) -> anyhow::Result<u64> {
         let root = self.root_tree(repo, cs)?;
         tokio::fs::create_dir_all(dir).await?;
         let mut stack = vec![(root, dir.to_path_buf())];
         let mut files = 0;
+        let (mut written, mut bytes) = (0, 0);
         let overlay = Overlay::default();
         while let Some((tree, at)) = stack.pop() {
             let entries = self.load_tree(repo, &tree, &overlay)?;
+            written += entries.len();
+            if written > MAX_CHECKOUT_ENTRIES {
+                return Err(crate::invalid(format!("this revision has more than {MAX_CHECKOUT_ENTRIES} files and folders: too many to check out")));
+            }
             for e in entries.iter() {
                 let p = at.join(e.name());
                 // Every path is created once into a fresh directory. One that already exists
@@ -733,6 +754,10 @@ impl Store {
                     Some(mode) => {
                         let data = self.get_blob(repo, &e.oid).await?.ok_or_else(|| anyhow::anyhow!("blob {} missing", e.oid))?;
                         files += 1;
+                        bytes += data.len() as u64;
+                        if bytes > MAX_CHECKOUT_BYTES {
+                            return Err(crate::invalid(format!("this revision's files are more than {} GiB together: too much to check out", MAX_CHECKOUT_BYTES >> 30)));
+                        }
                         if mode == Mode::Symlink {
                             #[cfg(unix)]
                             {

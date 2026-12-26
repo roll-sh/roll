@@ -6,11 +6,14 @@
 //! allow them. `auto_approve` rules from both apply.
 
 use super::codeowners::{Codeowners, owner_matches};
-use super::pattern::Pattern;
-use super::{Reviewer, ReviewerKind, Verdict};
+use super::pattern::{Pattern, parts};
+use super::{ReviewConfig, Reviewer, ReviewerKind, Verdict};
 use crate::model::Blocker;
+use code_store::ChangesetId;
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::sync::Arc;
 
 pub const FILE: &str = ".roll/review.yaml";
 const MAX_BYTES: usize = 256 << 10;
@@ -217,11 +220,73 @@ pub struct Facts {
     /// The paths aren't known ([`super::MergeBase::TooFar`]): no auto-approval applies, and rules
     /// that read paths block the change ([`super::PATHS_UNKNOWN`]) rather than decide on a part.
     pub unknown: bool,
+    /// The last [`ByPaths`] worked out for these paths, and what for.
+    pub(super) by_paths: Arc<Mutex<Option<KeptByPaths>>>,
 }
+
+/// The default branch's head CODEOWNERS was read at and the auto-approvals, with what they came to.
+type KeptByPaths = ((Option<ChangesetId>, Vec<AutoApprove>), Arc<ByPaths>);
 
 impl Facts {
     pub fn unknown() -> Facts {
-        Facts { paths: Vec::new(), comment_only: Some(false), unknown: true }
+        Facts { comment_only: Some(false), unknown: true, ..Default::default() }
+    }
+
+    /// Never for a config that couldn't be read whole: its CODEOWNERS isn't the one at `at`.
+    pub(super) fn kept(&self, cfg: &ReviewConfig, rules: &Rules) -> Option<Arc<ByPaths>> {
+        let kept = self.by_paths.lock();
+        kept.as_ref().filter(|(k, _)| !cfg.failed && k.0 == cfg.at && k.1 == rules.auto_approve).map(|(_, by)| by.clone())
+    }
+
+    pub(super) fn keep(&self, cfg: &ReviewConfig, rules: &Rules, by: ByPaths) {
+        if !cfg.failed {
+            *self.by_paths.lock() = Some(((cfg.at, rules.auto_approve.clone()), Arc::new(by)));
+        }
+    }
+}
+
+/// Steps of matching paths a request takes on its own thread (a few milliseconds).
+pub(crate) const FEW_STEPS: u64 = 2_000_000;
+/// Steps for one change in all, on a thread for blocking work (a second or two): 5,000 rules on
+/// 3,000 files.
+pub(super) const MOST_STEPS: u64 = 1_000_000_000;
+
+/// What a change's paths decide: who owns them, and which auto-approvals name them all.
+#[derive(Debug, Default)]
+pub struct ByPaths {
+    /// CODEOWNERS' rules and the paths they own ([`Codeowners::owned`]); `None` when the steps ran
+    /// out. That's never "no owners": a rule that needs them blocks.
+    owned: Option<Vec<(usize, Vec<usize>)>>,
+    /// Per auto-approval, whether its paths cover the change (not when the steps ran out).
+    auto: Vec<bool>,
+    /// The steps were enough for all of it.
+    pub(super) done: bool,
+}
+
+impl ByPaths {
+    pub fn new(rules: &Rules, codeowners: &Codeowners, paths: &[String], steps: u64) -> ByPaths {
+        let owned = codeowners.owned(paths, &mut { steps });
+        let (mut left, mut table) = (steps, Vec::new());
+        let mut covers = |a: &AutoApprove| {
+            let pats: Vec<Pattern> = a.paths.iter().filter_map(|p| Pattern::new(p)).collect();
+            for path in paths {
+                let parts = parts(path);
+                let mut hit = false;
+                for p in &pats {
+                    hit = p.matches_parts(&parts, &mut table, &mut left)?;
+                    if hit {
+                        break;
+                    }
+                }
+                if !hit {
+                    return Some(false);
+                }
+            }
+            Some(true)
+        };
+        let auto: Vec<Option<bool>> = rules.auto_approve.iter().map(|a| if a.paths.is_empty() { Some(true) } else { covers(a) }).collect();
+        let done = owned.is_some() && !auto.contains(&None);
+        ByPaths { owned, auto: auto.into_iter().map(|a| a == Some(true)).collect(), done }
     }
 }
 
@@ -286,11 +351,25 @@ pub struct Input<'a> {
     pub pending: &'a [Reviewer],
 }
 
+/// The change's code owners weren't worked out within the steps: it waits, as if nobody had approved.
+const OWNERS_UNKNOWN: &str = "this change's code owners aren't known: it has very many files for the rules in CODEOWNERS. Try again in a moment; if that doesn't help, split the change or use fewer rules";
+/// Patterns, and owners of each, that blockers name; the rest are counted.
+const MAX_NAMED: usize = 20;
+
+fn short(s: &str) -> String {
+    if s.chars().nth(200).is_none() { s.to_string() } else { s.chars().take(200).chain(['…']).collect() }
+}
+
 fn is_ai(r: &Reviewer) -> bool {
     matches!(r.kind, ReviewerKind::App | ReviewerKind::Roll)
 }
 
-pub fn evaluate(i: &Input) -> Status {
+#[cfg(test)]
+fn evaluate(i: &Input) -> Status {
+    evaluate_with(i, &ByPaths::new(i.rules, i.codeowners, &i.facts.paths, FEW_STEPS))
+}
+
+pub fn evaluate_with(i: &Input, by: &ByPaths) -> Status {
     let rules = i.rules;
     // Each reviewer's latest decisive (approve / request changes) review.
     let mut latest: Vec<&Rec> = Vec::new();
@@ -339,33 +418,27 @@ pub fn evaluate(i: &Input) -> Status {
         .iter()
         .filter(|a| !(a.stale && rules.dismiss_stale) && (!self_review(&a.reviewer) || rules.allow_self_approval))
         .collect();
-    let mut groups: Vec<OwnerGroup> = Vec::new();
-    for path in &i.facts.paths {
-        let Some(rule) = i.codeowners.rule_for(path) else { continue };
-        if rule.owners.is_empty() {
-            continue;
-        }
-        match groups.iter_mut().find(|g| g.path_pattern == rule.pattern && g.owners == rule.owners) {
-            Some(g) => g.paths.push(path.clone()),
-            None => groups.push(OwnerGroup {
+    let mut groups: Vec<OwnerGroup> = by
+        .owned
+        .iter()
+        .flatten()
+        .map(|(rule, paths)| {
+            let rule = &i.codeowners.rules[*rule];
+            OwnerGroup {
                 path_pattern: rule.pattern.clone(),
                 owners: rule.owners.clone(),
-                paths: vec![path.clone()],
+                paths: paths.iter().map(|p| i.facts.paths[*p].clone()).collect(),
                 satisfied: false,
-            }),
-        }
-    }
+            }
+        })
+        .collect();
     for g in &mut groups {
         g.satisfied = owner_ok.iter().any(|a| g.owners.iter().any(|o| owner_matches(o, &a.reviewer)));
     }
 
-    let auto = rules.auto_approve.iter().filter(|_| !i.facts.unknown).find(|a| {
-        let paths_ok = a.paths.is_empty() || {
-            let pats: Vec<Pattern> = a.paths.iter().filter_map(|p| Pattern::new(p)).collect();
-            i.facts.paths.iter().all(|p| super::pattern::any_match(&pats, p))
-        };
+    let auto = rules.auto_approve.iter().zip(&by.auto).filter(|_| !i.facts.unknown).find_map(|(a, paths_ok)| {
         let comments_ok = !a.comment_only || i.facts.comment_only == Some(true);
-        paths_ok && comments_ok
+        (*paths_ok && comments_ok).then_some(a)
     });
 
     let counted = approvals.iter().filter(|a| a.counted).count() as u32;
@@ -387,11 +460,19 @@ pub fn evaluate(i: &Input) -> Status {
             ));
         }
         if rules.require_codeowners {
-            for g in groups.iter().filter(|g| !g.satisfied) {
-                blockers.push(Blocker::new(
-                    "needs_codeowner",
-                    format!("needs approval from {} (code owners of {})", g.owners.join(" or "), g.path_pattern),
-                ));
+            if by.owned.is_none() {
+                blockers.push(Blocker::new("needs_codeowner", OWNERS_UNKNOWN));
+            }
+            let open: Vec<&OwnerGroup> = groups.iter().filter(|g| !g.satisfied).collect();
+            for g in open.iter().take(MAX_NAMED) {
+                let mut who = g.owners.iter().take(MAX_NAMED).map(|o| short(o)).collect::<Vec<_>>().join(" or ");
+                if g.owners.len() > MAX_NAMED {
+                    who.push_str(&format!(" or {} more", g.owners.len() - MAX_NAMED));
+                }
+                blockers.push(Blocker::new("needs_codeowner", format!("needs approval from {who} (code owners of {})", short(&g.path_pattern))));
+            }
+            if open.len() > MAX_NAMED {
+                blockers.push(Blocker::new("needs_codeowner", format!("needs approval from the code owners of {} more patterns", open.len() - MAX_NAMED)));
             }
         }
     }
@@ -464,7 +545,7 @@ mod tests {
     }
 
     fn eval(rules: &Rules, owners: &Codeowners, paths: &[&str], reviews: &[Rec]) -> Status {
-        let facts = Facts { paths: paths.iter().map(|s| s.to_string()).collect(), comment_only: Some(false), unknown: false };
+        let facts = Facts { paths: paths.iter().map(|s| s.to_string()).collect(), comment_only: Some(false), ..Default::default() };
         evaluate(&Input { rules, codeowners: owners, facts: &facts, author: "carol", revision: 2, reviews, unresolved_threads: 0, pending: &[] })
     }
 
@@ -508,6 +589,20 @@ mod tests {
     }
 
     #[test]
+    fn paths_not_worked_out_wait() {
+        let rules = Rules { require_codeowners: true, auto_approve: vec![AutoApprove { paths: vec!["src/**".into()], comment_only: false }], ..Default::default() };
+        let owners = Codeowners::parse("CODEOWNERS", "* @acme
+");
+        let facts = Facts { paths: vec!["src/a.rs".into(), "src/b.rs".into()], comment_only: Some(false), ..Default::default() };
+        let input = Input { rules: &rules, codeowners: &owners, facts: &facts, author: "x", revision: 1, reviews: &[], unresolved_threads: 0, pending: &[] };
+        for (steps, state, blocked) in [(5, "pending", vec!["needs_codeowner"]), (1000, "auto_approved", vec![])] {
+            let by = ByPaths::new(&rules, &owners, &facts.paths, steps);
+            let s = evaluate_with(&input, &by);
+            assert_eq!((by.done, s.state, kinds(&s)), (steps == 1000, state, blocked));
+        }
+    }
+
+    #[test]
     fn auto_approve() {
         let rules = Rules {
             required_approvals: 1,
@@ -522,10 +617,10 @@ mod tests {
         assert_eq!(s.auto_approved.unwrap()["rule"], "paths: docs/**, **/*.md");
         assert_eq!(kinds(&eval(&rules, &owners, &["docs/a.md", "src/a.rs"], &[])), vec!["needs_approval", "needs_codeowner"]);
         let comments = Rules { auto_approve: vec![AutoApprove { paths: vec![], comment_only: true }], ..rules.clone() };
-        let facts = Facts { paths: vec!["a.rs".into()], comment_only: Some(true), unknown: false };
+        let facts = Facts { paths: vec!["a.rs".into()], comment_only: Some(true), ..Default::default() };
         let s = evaluate(&Input { rules: &comments, codeowners: &owners, facts: &facts, author: "x", revision: 1, reviews: &[], unresolved_threads: 0, pending: &[] });
         assert_eq!(s.state, "auto_approved");
-        let unknown = Facts { paths: vec!["a.rs".into()], comment_only: None, unknown: false };
+        let unknown = Facts { paths: vec!["a.rs".into()], comment_only: None, ..Default::default() };
         let s = evaluate(&Input { rules: &comments, codeowners: &owners, facts: &unknown, author: "x", revision: 1, reviews: &[], unresolved_threads: 0, pending: &[] });
         assert_eq!(s.state, "pending", "not known to be comment-only: not auto-approved");
         // Requested changes still block an auto-approved change.

@@ -11,6 +11,10 @@ use crate::read::FileDiff;
 use crate::Store;
 use std::path::{Path, PathBuf};
 
+/// The most bytes one move writes: past it the tree is written from scratch, within a checkout's
+/// limits.
+const MAX_MOVE_BYTES: u64 = 1 << 30;
+
 impl Store {
     /// Bring `dir`, which holds exactly the tree of `from` (as [`Store::materialize`] wrote it),
     /// to the tree of `to`. Returns how many files were written or removed. On error `dir` is in
@@ -20,7 +24,7 @@ impl Store {
             return Ok(0);
         }
         let diffs = self.compare(repo, from, to)?;
-        let mut touched = 0;
+        let (mut touched, mut bytes) = (0, 0);
         // Removals first: a file can become a directory and the other way round.
         for d in diffs.iter().filter(|d| d.old_mode.is_some() && kind_changed(d)) {
             let p = parent_dirs_ok(dir, d.path.as_str()).await?;
@@ -51,6 +55,8 @@ impl Store {
                 continue;
             }
             let data = self.get_blob(repo, &oid).await?.ok_or_else(|| anyhow::anyhow!("blob {oid} missing"))?;
+            bytes += data.len() as u64;
+            anyhow::ensure!(bytes <= MAX_MOVE_BYTES, "more than {} GiB differ", MAX_MOVE_BYTES >> 30);
             write_file(&p, mode, &data).await?;
         }
         Ok(touched)

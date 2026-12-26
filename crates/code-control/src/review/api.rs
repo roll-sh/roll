@@ -53,7 +53,9 @@ async fn codeowners(State(code): S, caller: Caller, Path((owner, repo, path)): P
         return Err(Error::Invalid("a file's path is required (no empty, . or .. parts)".into()));
     }
     let cfg = code.review_config(&r).await;
-    let rule = cfg.codeowners.rule_for(path);
+    let Some(rule) = cfg.codeowners.rule_for(path, &mut { super::rules::FEW_STEPS }) else {
+        return Err(Error::Invalid("this file's owners aren't known: CODEOWNERS has too many rules for a path like it".into()));
+    };
     Ok(Json(serde_json::json!({
         "path": path,
         "owners": rule.map(|r| r.owners.clone()).unwrap_or_default(),
