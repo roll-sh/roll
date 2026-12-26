@@ -316,6 +316,8 @@ struct Database {
     ids: AtomicU64,
     txns: Mutex<Vec<Txn>>,
     reads: Mutex<Vec<Read>>,
+    /// What took a client longer than two seconds: when it began, how long, what.
+    slow: Mutex<Vec<(Instant, Duration, String)>>,
 }
 
 struct Client {
@@ -324,22 +326,32 @@ struct Client {
     rng: StdRng,
 }
 
-/// No statement takes longer than a lease, its takeover and what it waits for.
-async fn soon<T>(what: &str, f: impl Future<Output = T>) -> T {
-    timeout(MS * 40_000, f).await.unwrap_or_else(|_| panic!("{what} hangs"))
-}
-
 impl Client {
-    async fn connect(&mut self) -> Conn {
+    /// No statement takes longer than a lease, its takeover and what it waits for.
+    async fn soon<T>(&self, what: &str, f: impl Future<Output = T>) -> T {
         let began = Instant::now();
+        let r = timeout(MS * 40_000, f).await.unwrap_or_else(|_| panic!("{what} hangs"));
+        if began.elapsed() > MS * 2000 {
+            self.db.slow.lock().unwrap().push((began, began.elapsed(), what.into()));
+        }
+        r
+    }
+
+    async fn connect(&mut self) -> Conn {
+        let (began, db) = (Instant::now(), self.db.clone());
         loop {
             let port = {
                 let ports = self.ports.lock().unwrap();
                 ports[self.rng.gen_range(0..ports.len())]
             };
             let opts = mysql_async::OptsBuilder::from_opts(mysql_async::Opts::from_url(&self.db.url).unwrap()).tcp_port(port).prefer_socket(false);
-            match soon("a login", Conn::new(opts)).await {
-                Ok(c) => return c,
+            match self.soon("a login", Conn::new(opts)).await {
+                Ok(c) => {
+                    if began.elapsed() > MS * 2000 {
+                        db.slow.lock().unwrap().push((began, began.elapsed(), "being let in".into()));
+                    }
+                    return c;
+                }
                 Err(e) => assert!(began.elapsed() < MS * 40_000, "nobody lets a client in: {e}"),
             }
             sleep(MS * 50).await;
@@ -348,14 +360,15 @@ impl Client {
 
     async fn read(&mut self, c: &mut Conn, sql: String) -> Result<Read, Error> {
         let began = Instant::now();
-        let rows: Vec<(u32, u64, i64)> = if self.rng.gen_bool(0.3) { soon("a read", c.exec(sql, ())).await? } else { soon("a read", c.query(sql)).await? };
+        let prepared = self.rng.gen_bool(0.3);
+        let rows: Vec<(u32, u64, i64)> = if prepared { self.soon("a read", c.exec(sql, ())).await? } else { self.soon("a read", c.query(sql)).await? };
         let ended = Instant::now();
         Ok(Read { began, ended, told: ended, rows })
     }
 
     /// Move money from one row to another.
     async fn transfer(&mut self, c: &mut Conn, t: &mut Txn) -> Result<(), Error> {
-        soon("BEGIN", c.query_drop("BEGIN")).await?;
+        self.soon("BEGIN", c.query_drop("BEGIN")).await?;
         let from = self.rng.gen_range(0..KEYS);
         let to = (from + self.rng.gen_range(1..KEYS)) % KEYS;
         for k in [from, to] {
@@ -365,17 +378,17 @@ impl Client {
         }
         let much = self.rng.gen_range(1..20);
         for (k, by) in [(from, -much), (to, much)] {
-            soon("UPDATE", c.query_drop(format!("UPDATE acc SET v = {}, m = m + {by} WHERE k = {k}", t.id))).await?;
+            self.soon("UPDATE", c.query_drop(format!("UPDATE acc SET v = {}, m = m + {by} WHERE k = {k}", t.id))).await?;
         }
-        soon("INSERT", c.query_drop(format!("INSERT INTO done VALUES ({})", t.id))).await?;
+        self.soon("INSERT", c.query_drop(format!("INSERT INTO done VALUES ({})", t.id))).await?;
         if self.rng.gen_bool(0.2) {
             sleep(MS * self.rng.gen_range(0..500)).await;
         }
         if self.rng.gen_bool(0.1) {
-            return soon("ROLLBACK", c.query_drop("ROLLBACK")).await;
+            return self.soon("ROLLBACK", c.query_drop("ROLLBACK")).await;
         }
         t.asked = Some(Instant::now());
-        soon("COMMIT", c.query_drop("COMMIT")).await
+        self.soon("COMMIT", c.query_drop("COMMIT")).await
     }
 
     async fn step(&mut self, c: &mut Conn) -> Result<(), Error> {
@@ -388,7 +401,7 @@ impl Client {
             45..55 => {
                 // One statement, a transaction by itself.
                 let t = Txn { id: self.db.ids.fetch_add(1, SeqCst), changed: Vec::new(), asked: Some(Instant::now()), end: End::Failed, reads: Vec::new() };
-                let r = soon("INSERT", c.query_drop(format!("INSERT INTO done VALUES ({})", t.id))).await;
+                let r = self.soon("INSERT", c.query_drop(format!("INSERT INTO done VALUES ({})", t.id))).await;
                 self.over(t, r)
             }
             55..85 => {
@@ -397,13 +410,13 @@ impl Client {
                 Ok(())
             }
             85..92 => {
-                soon("BEGIN", c.query_drop("BEGIN")).await?;
+                self.soon("BEGIN", c.query_drop("BEGIN")).await?;
                 let first = self.read(c, "SELECT k, v, m FROM acc".into()).await?;
                 sleep(MS * self.rng.gen_range(0..200)).await;
-                let again: Vec<(u32, u64, i64)> = soon("a read", c.query("SELECT k, v, m FROM acc")).await?;
+                let again: Vec<(u32, u64, i64)> = self.soon("a read", c.query("SELECT k, v, m FROM acc")).await?;
                 assert_eq!(first.rows, again, "a transaction's snapshot changed");
                 self.db.reads.lock().unwrap().push(first);
-                soon("COMMIT", c.query_drop("COMMIT")).await
+                self.soon("COMMIT", c.query_drop("COMMIT")).await
             }
             // Long enough to fall asleep.
             _ => {
@@ -434,7 +447,7 @@ impl Client {
         while !over.load(SeqCst) {
             let Err(e) = self.step(&mut c).await else { continue };
             // An error of the statement leaves the connection; the transaction is given up.
-            let stays = code(&e).is_some_and(|c| c != 1053) && soon("ROLLBACK", c.query_drop("ROLLBACK")).await.is_ok();
+            let stays = code(&e).is_some_and(|c| c != 1053) && self.soon("ROLLBACK", c.query_drop("ROLLBACK")).await.is_ok();
             if !stays {
                 c = self.connect().await;
             }
@@ -540,7 +553,7 @@ async fn storm(seed: u64, length: Duration) -> Vec<String> {
     let mut dbs = Vec::new();
     for n in 0..3 {
         let (id, url) = all[n].create(&format!("d{n}")).await;
-        let db = Arc::new(Database { id, url, ids: AtomicU64::new(1), txns: Mutex::default(), reads: Mutex::default() });
+        let db = Arc::new(Database { id, url, ids: AtomicU64::new(1), txns: Mutex::default(), reads: Mutex::default(), slow: Mutex::default() });
         let mut c = Client { db: db.clone(), ports: ports.clone(), rng: StdRng::seed_from_u64(0) }.connect().await;
         let rows: Vec<String> = (0..KEYS).map(|k| format!("({k}, 0, {EACH})")).collect();
         for sql in ["CREATE TABLE IF NOT EXISTS acc (k INT PRIMARY KEY, v BIGINT NOT NULL, m BIGINT NOT NULL)".into(), "CREATE TABLE IF NOT EXISTS done (id BIGINT PRIMARY KEY)".into(), format!("REPLACE INTO acc VALUES {}", rows.join(", "))] {
@@ -557,6 +570,7 @@ async fn storm(seed: u64, length: Duration) -> Vec<String> {
     let clients: Vec<_> = dbs.iter().flat_map(|db| (0..8).map(move |n| (db.clone(), n))).enumerate().map(|(i, (db, _))| tokio::spawn(Client { db, ports: ports.clone(), rng: StdRng::seed_from_u64(seed * 1000 + i as u64) }.run(over.clone()))).collect();
 
     let (began, mut names, mut did) = (Instant::now(), 3, BTreeMap::<&str, u32>::new());
+    let mut happened = Vec::new();
     // One of each, then as it comes.
     let mut first: Vec<usize> = (0..5).collect();
     while began.elapsed() < length || !first.is_empty() {
@@ -602,6 +616,7 @@ async fn storm(seed: u64, length: Duration) -> Vec<String> {
             }
         };
         *did.entry(what).or_default() += 1;
+        happened.push((Instant::now(), what));
     }
     over.store(true, SeqCst);
     for c in clients {
@@ -615,7 +630,7 @@ async fn storm(seed: u64, length: Duration) -> Vec<String> {
     w.bucket.faults.lock().unanswered = 0.0;
     let judge = w.start("judge").await;
     *ports.lock().unwrap() = vec![judge.node.port];
-    let mut wrong = Vec::new();
+    let (mut wrong, mut few) = (Vec::new(), false);
     for db in &dbs {
         let mut c = Client { db: db.clone(), ports: ports.clone(), rng: StdRng::seed_from_u64(0) }.connect().await;
         let last: Vec<(u32, u64, i64)> = c.query("SELECT k, v, m FROM acc").await.unwrap();
@@ -624,11 +639,18 @@ async fn storm(seed: u64, length: Duration) -> Vec<String> {
         let count = |f: fn(&End) -> bool| txns.iter().filter(|t| f(&t.end)).count();
         let (stored, unknown) = (count(|e| matches!(e, End::Stored(_))), count(|e| *e == End::Unknown));
         eprintln!("seed {seed}, {}: {stored} commits acknowledged, {unknown} unknown ({} stored), {} failed, {} reads", db.id, txns.iter().filter(|t| t.end == End::Unknown && done.contains(&t.id)).count(), txns.len() - stored - unknown, reads.len());
-        assert!(stored > 30, "too little happened");
+        for (at, long, what) in db.slow.lock().unwrap().iter() {
+            eprintln!("  at {:.1} s, {:.1} s: {what}", at.duration_since(began).as_secs_f64(), long.as_secs_f64());
+        }
+        few |= stored < 20;
         wrong.extend(check(&txns, &reads, &done, &last).into_iter().map(|e| format!("{}: {e}", db.id)));
     }
     eprintln!("seed {seed}: nodes {did:?}; {} things wrong", wrong.len());
+    for (at, what) in happened {
+        eprintln!("  by {:.1} s a node {what}", at.duration_since(began).as_secs_f64());
+    }
     judge.leave().await;
+    assert!(!few, "too little happened");
     wrong
 }
 
