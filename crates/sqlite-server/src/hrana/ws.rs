@@ -20,7 +20,7 @@ use futures::{SinkExt, StreamExt};
 use hyper::upgrade::{OnUpgrade, Upgraded};
 use hyper_util::rt::TokioIo;
 use parking_lot::Mutex;
-use sqlite_worker::Hold;
+use sqlite_worker::{Counts, Hold};
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::future::Future;
@@ -629,8 +629,8 @@ async fn run(s: Arc<Server>, socket: Arc<Who>, mut todo: mpsc::Receiver<Todo>, a
                     if let Some(st) = &mut stream {
                         st.expire();
                     }
-                    // One that lost nothing is as good as new, and needs no memory until then.
-                    stream = stream.filter(|s| s.dead());
+                    // One that has nothing to go on from is as good as new, and needs no memory until then.
+                    stream = stream.filter(|s| s.dead() || s.counts() != Counts::default());
                     cursors.clear();
                     continue;
                 }
@@ -664,7 +664,7 @@ async fn run(s: Arc<Server>, socket: Arc<Who>, mut todo: mpsc::Receiver<Todo>, a
                         st.caller = caller;
                         st
                     }
-                    Some(st) if st.dead() || !st.autocommit() => {
+                    Some(st) if !st.renews() => {
                         cursors.clear();
                         st.expire();
                         st

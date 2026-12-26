@@ -30,7 +30,7 @@ pub use codes::{code_name, primary_code_name};
 pub use db::{Answer, Awake, Conn, Db, Error, Event, Rewrite, Told, Used};
 #[cfg(unix)]
 pub use process::{Config, Pool, Program};
-pub use wire::{Bounds, Column, Description, Done, PAGE, Ran, SqlError, State, Statement, Value, Version, columns_size, row_size};
+pub use wire::{Bounds, Column, Counts, Description, Done, PAGE, Ran, SqlError, State, Statement, Value, Version, columns_size, row_size};
 #[cfg(unix)]
 pub use worker::{Probe, is_worker, worker_main, worker_main_with};
 

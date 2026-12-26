@@ -1,8 +1,12 @@
 //! Hrana over HTTP: a stream goes on from one request to the next by its baton, a random name that is good for one request.
 //!
-//! A stream that isn't there any more is an error if it had a transaction open, or stored SQL. One that had neither is as good as a
-//! new one, which its client then gets, as on a WebSocket: some clients go on with the same baton for ever, and an agent that reads,
-//! thinks for a while and writes would only hear errors. Which it is, its baton says ([`name`]), so that no node has to remember it.
+//! A stream that isn't there any more is an error if a new one would be any different: it had a transaction open, temporary tables,
+//! settings (PRAGMA) or stored SQL ([`Stream::renews`]). Of one that had nothing of this its client gets another, as on a WebSocket:
+//! some clients go on with the same baton for ever, and an agent that reads, thinks for a while and writes would only hear errors.
+//!
+//! No node remembers streams that are gone, so the baton says it itself ([`name`]), as the stream was when its last answer was
+//! given. Every other one that isn't known is an error: after a pause, a restart, or on another node. (A client that makes one up
+//! gets what it would without any.)
 
 use super::{BatchIn, CURSOR, Encoding, Request, json, protobuf, serve};
 use crate::out::{self, Out, PIECE};
@@ -12,7 +16,7 @@ use axum::body::Body;
 use axum::extract::State;
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use sqlite_worker::Hold;
+use sqlite_worker::{Counts, Hold};
 use std::sync::Arc;
 use tokio::time::Instant;
 
@@ -155,7 +159,8 @@ async fn pour(s: &Server, stream: &mut Stream, mut run: Run, encoding: Encoding,
             // The stream's name comes first, before what it says.
             let mut head = vec![];
             if baton.is_none() {
-                let name = name(stream.renews() && run.only_reads());
+                // (Before the batch is over its stream may still change, unless it only reads.)
+                let name = name(stream, over || run.only_reads());
                 head = match encoding {
                     Encoding::Json => json::cursor_head(Some(&name)),
                     Encoding::Protobuf => protobuf::cursor_head(Some(&name)),
@@ -179,31 +184,39 @@ async fn pour(s: &Server, stream: &mut Stream, mut run: Run, encoding: Encoding,
     }
 }
 
-/// What the baton of a stream begins with that is as good as a new one.
-const RENEWS: char = 'r';
+/// A new baton: random, and if the stream is as it says (`known`) and another would do as well, what that one goes on from.
+fn name(stream: &Stream, known: bool) -> String {
+    let random: String = roll_crypto::random_array::<32>().iter().map(|b| format!("{b:02x}")).collect();
+    if !known || !stream.renews() {
+        return random;
+    }
+    let c = stream.counts();
+    format!("{random}.{}.{}.{}", c.last_insert_rowid, c.changes, c.total_changes)
+}
 
-/// A new baton.
-fn name(renews: bool) -> String {
-    let random = roll_crypto::random_array::<32>();
-    std::iter::once(if renews { RENEWS } else { 'k' }.to_string()).chain(random.iter().map(|b| format!("{b:02x}"))).collect()
+/// What a stream goes on from whose own is gone; `None`: it can't.
+fn renewed(baton: &str) -> Option<Counts> {
+    let mut parts = baton.split('.').skip(1).map(|n| n.parse().ok());
+    let counts = Counts { last_insert_rowid: parts.next()??, changes: parts.next()??, total_changes: parts.next()?? };
+    parts.next().is_none().then_some(counts)
 }
 
 impl Server {
     /// A new stream, or the one that waits under `baton`, which is its caller's alone.
     fn stream(&self, baton: Option<String>, caller: crate::Caller) -> Result<Stream, Refused> {
-        let new = |caller: crate::Caller| {
+        let new = |caller: crate::Caller, counts| {
             // (Its place is taken now: one that has begun a transaction can always be kept.)
             let place = self.streams.take(&caller.who(), 1)?;
-            Ok(Stream::new(caller, self.memory.clone(), Some(place)))
+            Ok(Stream::new(caller, self.memory.clone(), Some(place)).go_on_from(counts))
         };
-        let Some(baton) = baton else { return new(caller) };
+        let Some(baton) = baton else { return new(caller, Counts::default()) };
         let mut waiting = self.waiting.lock();
         let theirs = waiting.get(&baton).is_some_and(|w| w.0.caller.database.id() == caller.database.id() && w.0.caller.read_only == caller.read_only);
-        if !theirs && baton.starts_with(RENEWS) {
-            drop(waiting);
-            return new(caller);
-        }
         if !theirs {
+            drop(waiting);
+            if let Some(counts) = renewed(&baton) {
+                return new(caller, counts);
+            }
             return Err(Refused::new(StatusCode::BAD_REQUEST, "STREAM_EXPIRED", "the stream isn't there any more: it was closed, not used for too long, or an answer of it wasn't read to its end"));
         }
         let (mut stream, timer) = waiting.remove(&baton).expect("just seen");
@@ -215,12 +228,13 @@ impl Server {
 
     /// Keep a stream for its client's next request; its baton. `None`: the stream is over.
     fn park(self: &Arc<Self>, stream: Stream) -> Option<String> {
-        let baton = name(stream.renews());
+        let baton = name(&stream, true);
         self.park_as(stream, baton.clone()).then_some(baton)
     }
 
     fn park_as(self: &Arc<Self>, mut stream: Stream, baton: String) -> bool {
-        if stream.dead() || (!stream.awake() && stream.stored.is_empty()) {
+        let empty = !stream.awake() && stream.stored.is_empty() && stream.counts() == Counts::default();
+        if stream.dead() || empty {
             return false;
         }
         stream.last_used = Instant::now();

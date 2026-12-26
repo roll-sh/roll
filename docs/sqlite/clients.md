@@ -20,8 +20,8 @@ What holds for all of them:
   `BEGIN` takes the write lock at its first write, which is `SQLITE_BUSY` if somebody wrote since it read. A transaction that
   is left alone is rolled back, after 5 seconds if it has the write lock and 10 if not, and its next statement says that its
   stream isn't there any more.
-- **A connection that nobody used for 10 seconds** gives up what it had for itself: temporary tables, `last_insert_rowid()`,
-  PRAGMAs. It goes on without them, and the client sees nothing of it.
+- **A connection that nobody used for 10 seconds** goes on as if nothing had happened, unless something was open or set on it: a
+  transaction, a temporary table, a setting (`PRAGMA foreign_keys = OFF`). That's an error then, never a connection without it.
 - **No embedded replicas**: a client that keeps a copy of the database in a file and syncs it (`syncUrl` in JavaScript,
   `sync_url` or `turso.sync` in Python) needs a protocol that roll doesn't have. Connect to the URL itself. For a copy to read
   from, `GET /v1/sqlite/databases/{id}/dump` answers with a SQLite file.
