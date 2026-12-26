@@ -1,0 +1,269 @@
+>>> 3703335c s1 CREATE TABLE a (id INT PRIMARY KEY, x INT, KEY (x))
+  ok 0
+>>> ad836a75 s1 CREATE TABLE b (id INT PRIMARY KEY, a_id INT, y VARCHAR(5), KEY (a_id))
+  ok 0
+>>> 84fbb7e7 s1 CREATE TABLE c (a_id INT, z INT)
+  ok 0
+>>> f3d792a0 s1 INSERT INTO a VALUES (1, 10), (2, 20), (3, NULL), (4, 20)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> ce145bab s1 INSERT INTO b VALUES (1, 1, 'p'), (2, 1, 'q'), (3, 2, 'r'), (4, NULL, 's'), (5, 9, 't')
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> 9126533e s1 INSERT INTO c VALUES (1, 1), (1, 1), (2, 7), (NULL, 0)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 5aaf0486 s1 SELECT * FROM a JOIN b ON b.a_id = a.id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# x long(11) charset 63 multiple_key part_key from test.a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+# a_id long(11) charset 63 multiple_key part_key from test.b
+# y var_string(20) charset 255 from test.b
+  = id | x | id | a_id | y
+  1 | 10 | 1 | 1 | p
+  1 | 10 | 2 | 1 | q
+  2 | 20 | 3 | 2 | r
+  rows 3
+>>> 638430cd s1 SELECT * FROM a LEFT JOIN b ON b.a_id = a.id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# x long(11) charset 63 multiple_key part_key from test.a
+# id long(11) charset 63 pri_key no_default_value part_key from test.b
+# a_id long(11) charset 63 multiple_key part_key from test.b
+# y var_string(20) charset 255 from test.b
+  = id | x | id | a_id | y
+  1 | 10 | 1 | 1 | p
+  1 | 10 | 2 | 1 | q
+  2 | 20 | 3 | 2 | r
+  3 | \N | \N | \N | \N
+  4 | 20 | \N | \N | \N
+  rows 5
+>>> 244bf134 s1 SELECT * FROM a RIGHT JOIN b ON b.a_id = a.id
+# id long(11) charset 63 pri_key no_default_value part_key from test.a
+# x long(11) charset 63 multiple_key part_key from test.a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+# a_id long(11) charset 63 multiple_key part_key from test.b
+# y var_string(20) charset 255 from test.b
+  = id | x | id | a_id | y
+  1 | 10 | 1 | 1 | p
+  1 | 10 | 2 | 1 | q
+  2 | 20 | 3 | 2 | r
+  \N | \N | 4 | \N | s
+  \N | \N | 5 | 9 | t
+  rows 5
+>>> 857c5b3d s1 SELECT * FROM a LEFT JOIN b ON b.a_id = a.id AND b.y = 'q'
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# x long(11) charset 63 multiple_key part_key from test.a
+# id long(11) charset 63 pri_key no_default_value part_key from test.b
+# a_id long(11) charset 63 multiple_key part_key from test.b
+# y var_string(20) charset 255 from test.b
+  = id | x | id | a_id | y
+  1 | 10 | 2 | 1 | q
+  2 | 20 | \N | \N | \N
+  3 | \N | \N | \N | \N
+  4 | 20 | \N | \N | \N
+  rows 4
+>>> 6bbd97e2 s1 SELECT * FROM a LEFT JOIN b ON b.a_id = a.id WHERE b.id IS NULL
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# x long(11) charset 63 multiple_key part_key from test.a
+# id long(11) charset 63 pri_key no_default_value part_key from test.b
+# a_id long(11) charset 63 multiple_key part_key from test.b
+# y var_string(20) charset 255 from test.b
+  = id | x | id | a_id | y
+  3 | \N | \N | \N | \N
+  4 | 20 | \N | \N | \N
+  rows 2
+>>> d751d1da s1 SELECT * FROM a LEFT JOIN b ON b.a_id = a.id WHERE a.x = 20
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# x long(11) charset 63 multiple_key part_key from test.a
+# id long(11) charset 63 pri_key no_default_value part_key from test.b
+# a_id long(11) charset 63 multiple_key part_key from test.b
+# y var_string(20) charset 255 from test.b
+  = id | x | id | a_id | y
+  2 | 20 | 3 | 2 | r
+  4 | 20 | \N | \N | \N
+  rows 2
+>>> dfb869f6 s1 SELECT * FROM a LEFT JOIN (b JOIN c ON c.a_id = b.a_id) ON b.a_id = a.id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# x long(11) charset 63 multiple_key part_key from test.a
+# id long(11) charset 63 pri_key no_default_value part_key from test.b
+# a_id long(11) charset 63 multiple_key part_key from test.b
+# y var_string(20) charset 255 from test.b
+# a_id long(11) charset 63 from test.c
+# z long(11) charset 63 from test.c
+  = id | x | id | a_id | y | a_id | z
+  1 | 10 | 1 | 1 | p | 1 | 1
+  1 | 10 | 1 | 1 | p | 1 | 1
+  1 | 10 | 2 | 1 | q | 1 | 1
+  1 | 10 | 2 | 1 | q | 1 | 1
+  2 | 20 | 3 | 2 | r | 2 | 7
+  3 | \N | \N | \N | \N | \N | \N
+  4 | 20 | \N | \N | \N | \N | \N
+  rows 7
+>>> a72bacd0 s1 SELECT * FROM a, b WHERE a.id = b.id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# x long(11) charset 63 multiple_key part_key from test.a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+# a_id long(11) charset 63 multiple_key part_key from test.b
+# y var_string(20) charset 255 from test.b
+  = id | x | id | a_id | y
+  1 | 10 | 1 | 1 | p
+  2 | 20 | 2 | 1 | q
+  3 | \N | 3 | 2 | r
+  4 | 20 | 4 | \N | s
+  rows 4
+>>> 923afb5a s1 SELECT * FROM a CROSS JOIN c
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# x long(11) charset 63 multiple_key part_key from test.a
+# a_id long(11) charset 63 from test.c
+# z long(11) charset 63 from test.c
+  = id | x | a_id | z
+  1 | 10 | 1 | 1
+  1 | 10 | 1 | 1
+  1 | 10 | 2 | 7
+  1 | 10 | \N | 0
+  2 | 20 | 1 | 1
+  2 | 20 | 1 | 1
+  2 | 20 | 2 | 7
+  2 | 20 | \N | 0
+  3 | \N | 1 | 1
+  3 | \N | 1 | 1
+  3 | \N | 2 | 7
+  3 | \N | \N | 0
+  4 | 20 | 1 | 1
+  4 | 20 | 1 | 1
+  4 | 20 | 2 | 7
+  4 | 20 | \N | 0
+  rows 16
+>>> 1e44ddfb s1 SELECT * FROM b JOIN c USING (a_id)
+# a_id long(11) charset 63 multiple_key part_key from test.b
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+# y var_string(20) charset 255 from test.b
+# z long(11) charset 63 from test.c
+  = a_id | id | y | z
+  1 | 1 | p | 1
+  1 | 1 | p | 1
+  1 | 2 | q | 1
+  1 | 2 | q | 1
+  2 | 3 | r | 7
+  rows 5
+>>> e1fdf6aa s1 SELECT * FROM b LEFT JOIN c USING (a_id)
+# a_id long(11) charset 63 multiple_key part_key from test.b
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+# y var_string(20) charset 255 from test.b
+# z long(11) charset 63 from test.c
+  = a_id | id | y | z
+  1 | 1 | p | 1
+  1 | 1 | p | 1
+  1 | 2 | q | 1
+  1 | 2 | q | 1
+  2 | 3 | r | 7
+  9 | 5 | t | \N
+  \N | 4 | s | \N
+  rows 7
+>>> ceb0df42 s1 SELECT * FROM b NATURAL JOIN c
+# a_id long(11) charset 63 multiple_key part_key from test.b
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+# y var_string(20) charset 255 from test.b
+# z long(11) charset 63 from test.c
+  = a_id | id | y | z
+  1 | 1 | p | 1
+  1 | 1 | p | 1
+  1 | 2 | q | 1
+  1 | 2 | q | 1
+  2 | 3 | r | 7
+  rows 5
+>>> 74094f43 s1 SELECT * FROM a STRAIGHT_JOIN b ON a.id = b.id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# x long(11) charset 63 multiple_key part_key from test.a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+# a_id long(11) charset 63 multiple_key part_key from test.b
+# y var_string(20) charset 255 from test.b
+  = id | x | id | a_id | y
+  1 | 10 | 1 | 1 | p
+  2 | 20 | 2 | 1 | q
+  3 | \N | 3 | 2 | r
+  4 | 20 | 4 | \N | s
+  rows 4
+>>> 82340a8e s1 SELECT a_id FROM b JOIN c USING (a_id)
+# a_id long(11) charset 63 multiple_key part_key from test.b
+  = a_id
+  1
+  1
+  1
+  1
+  2
+  rows 5
+>>> 520d64cd s1 SELECT id FROM a JOIN b ON a.id = b.a_id
+  error 1052 23000 Column 'id' in field list is ambiguous
+>>> 93460722 s1 SELECT * FROM a JOIN a ON 1
+  error 1066 42000 Not unique table/alias: 'a'
+>>> d18111ed s1 SELECT * FROM a JOIN b ON a.id = c.id
+  error 1054 42S22 Unknown column 'c.id' in 'on clause'
+>>> 9d4175ab s1 SELECT p.id, q.id FROM a p JOIN a q ON p.x = q.x AND p.id < q.id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p (a.id)
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.q (a.id)
+  = id | id
+  2 | 4
+  rows 1
+>>> 5cf3f303 s1 SELECT * FROM a FULL JOIN b ON a.id = b.id
+  error 1054 42S22 Unknown column 'a.id' in 'on clause'
+>>> f3d0249e s1 SELECT a.*, y FROM a JOIN b ON a.id = b.a_id ORDER BY y DESC LIMIT 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# x long(11) charset 63 multiple_key part_key from test.a
+# y var_string(20) charset 255 from test.b
+  = id | x | y
+  2 | 20 | r
+  1 | 10 | q
+  rows 2
+>>> 2c8e0171 s1 SELECT * FROM a, b, c WHERE a.id = b.a_id AND c.a_id = a.id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# x long(11) charset 63 multiple_key part_key from test.a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+# a_id long(11) charset 63 multiple_key part_key from test.b
+# y var_string(20) charset 255 from test.b
+# a_id long(11) charset 63 from test.c
+# z long(11) charset 63 from test.c
+  = id | x | id | a_id | y | a_id | z
+  1 | 10 | 1 | 1 | p | 1 | 1
+  1 | 10 | 1 | 1 | p | 1 | 1
+  1 | 10 | 2 | 1 | q | 1 | 1
+  1 | 10 | 2 | 1 | q | 1 | 1
+  2 | 20 | 3 | 2 | r | 2 | 7
+  rows 5
+>>> fcb3d81e s1 SELECT * FROM a, LATERAL (SELECT y FROM b WHERE b.a_id = a.id ORDER BY y DESC LIMIT 1) l
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# x long(11) charset 63 multiple_key part_key from test.a
+# y var_string(20) charset 255 from test.l (b.y)
+  = id | x | y
+  1 | 10 | q
+  2 | 20 | r
+  rows 2
+>>> 08cca7d9 s1 UPDATE a JOIN b ON b.a_id = a.id SET a.x = a.x + 1, b.y = 'u'
+  ok 5 Rows matched: 5  Changed: 5  Warnings: 0
+>>> 3fbea037 s1 SELECT * FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# x long(11) charset 63 multiple_key part_key from test.a
+  = id | x
+  1 | 11
+  2 | 21
+  3 | \N
+  4 | 20
+  rows 4
+>>> d549a984 s1 DELETE a, b FROM a JOIN b ON b.a_id = a.id WHERE a.id = 2
+  ok 2
+>>> fd0c3b10 s1 DELETE b FROM b LEFT JOIN a ON b.a_id = a.id WHERE a.id IS NULL
+  ok 2
+>>> 6a5a6fe2 s1 DELETE FROM c USING c JOIN a ON c.a_id = a.id
+  ok 2
+>>> d41c5a44 s1 SELECT * FROM b
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+# a_id long(11) charset 63 multiple_key part_key from test.b
+# y var_string(20) charset 255 from test.b
+  = id | a_id | y
+  1 | 1 | u
+  2 | 1 | u
+  rows 2
+>>> b264a5af s1 SELECT * FROM c
+# a_id long(11) charset 63 from test.c
+# z long(11) charset 63 from test.c
+  = a_id | z
+  2 | 7
+  \N | 0
+  rows 2

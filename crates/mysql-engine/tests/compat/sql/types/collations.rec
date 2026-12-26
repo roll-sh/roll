@@ -1,0 +1,234 @@
+>>> 8157c120 s1 CREATE TABLE c (id INT PRIMARY KEY, a VARCHAR(10), b VARCHAR(10) COLLATE utf8mb4_bin, g VARCHAR(10) 
+  ok 0
+>>> b51a0972 s1 INSERT INTO c VALUES (1, 'a', 'a', 'a', 'a', 'a', 'a', 'a'), (2, 'A', 'A', 'A', 'A', 'A', 'A', 'A'),
+  ok 10 Records: 10  Duplicates: 0  Warnings: 0
+>>> 76c1ca62 s1 SELECT id FROM c WHERE a = 'a' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.c
+  = id
+  1
+  2
+  3
+  9
+  rows 4
+>>> 3cbb7a0b s1 SELECT id FROM c WHERE b = 'a' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.c
+  = id
+  1
+  5
+  rows 2
+>>> 96d67aa0 s1 SELECT id FROM c WHERE g = 'a' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.c
+  = id
+  1
+  2
+  3
+  5
+  9
+  rows 5
+>>> d7b7663e s1 SELECT id FROM c WHERE u = 'a' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.c
+  = id
+  1
+  2
+  3
+  5
+  9
+  rows 5
+>>> 396bfb34 s1 SELECT id FROM c WHERE s = 'a' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.c
+  = id
+  1
+  rows 1
+>>> d64c966d s1 SELECT id FROM c WHERE l = 'a' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.c
+  = id
+  1
+  2
+  3
+  5
+  rows 4
+>>> dda2cd0f s1 SELECT id FROM c WHERE n = 'a' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.c
+  = id
+  1
+  rows 1
+>>> 0f6f5779 s1 SELECT id FROM c WHERE a = 'ss' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.c
+  = id
+  6
+  7
+  rows 2
+>>> 1d32da9a s1 SELECT id FROM c WHERE g = 's' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.c
+  = id
+  7
+  rows 1
+>>> 7dc6562d s1 SELECT id FROM c WHERE u = 'ss' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.c
+  = id
+  6
+  7
+  rows 2
+>>> 3c6e26c8 s1 SELECT id, a FROM c ORDER BY a, id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.c
+# a var_string(40) charset 255 from test.c
+  = id | a
+  10 | 
+  1 | a
+  2 | A
+  3 | á
+  9 | ä
+  5 | a 
+  4 | b
+  6 | ss
+  7 | ß
+  8 | z
+  rows 10
+>>> 8c411e34 s1 SELECT id, b FROM c ORDER BY b, id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.c
+# b var_string(40) charset 255 binary from test.c
+  = id | b
+  10 | 
+  2 | A
+  1 | a
+  5 | a 
+  4 | b
+  6 | ss
+  8 | z
+  7 | ß
+  3 | á
+  9 | ä
+  rows 10
+>>> 32a552fc s1 SELECT id, g FROM c ORDER BY g, id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.c
+# g var_string(40) charset 255 from test.c
+  = id | g
+  10 | 
+  1 | a
+  2 | A
+  3 | á
+  5 | a 
+  9 | ä
+  4 | b
+  7 | ß
+  6 | ss
+  8 | z
+  rows 10
+>>> 0a6b05e0 s1 SELECT id, u FROM c ORDER BY u, id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.c
+# u var_string(40) charset 255 from test.c
+  = id | u
+  10 | 
+  1 | a
+  2 | A
+  3 | á
+  5 | a 
+  9 | ä
+  4 | b
+  6 | ss
+  7 | ß
+  8 | z
+  rows 10
+>>> b1c9fcac s1 SELECT id, s FROM c ORDER BY s, id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.c
+# s var_string(40) charset 255 from test.c
+  = id | s
+  10 | 
+  1 | a
+  2 | A
+  3 | á
+  9 | ä
+  5 | a 
+  4 | b
+  6 | ss
+  7 | ß
+  8 | z
+  rows 10
+>>> 60768fa8 s1 SELECT id, l FROM c ORDER BY l, id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.c
+# l var_string(40) charset 255 from test.c
+  = id | l
+  10 | 
+  1 | a
+  2 | A
+  3 | á
+  5 | a 
+  4 | b
+  6 | ss
+  8 | z
+  9 | ä
+  7 | ß
+  rows 10
+>>> 7165cd95 s1 SELECT COUNT(DISTINCT a), COUNT(DISTINCT b), COUNT(DISTINCT g), COUNT(DISTINCT u), COUNT(DISTINCT s)
+# COUNT(DISTINCT a) longlong(21) charset 63 not_null binary
+# COUNT(DISTINCT b) longlong(21) charset 63 not_null binary
+# COUNT(DISTINCT g) longlong(21) charset 63 not_null binary
+# COUNT(DISTINCT u) longlong(21) charset 63 not_null binary
+# COUNT(DISTINCT s) longlong(21) charset 63 not_null binary
+# COUNT(DISTINCT l) longlong(21) charset 63 not_null binary
+  = COUNT(DISTINCT a) | COUNT(DISTINCT b) | COUNT(DISTINCT g) | COUNT(DISTINCT u) | COUNT(DISTINCT s) | COUNT(DISTINCT l)
+  6 | 9 | 6 | 5 | 10 | 7
+  rows 1
+>>> dea6410b s1 SELECT COUNT(*) FROM c WHERE g = u
+  error 1267 HY000 Illegal mix of collations (utf8mb4_general_ci,IMPLICIT) and (utf8mb4_unicode_ci,IMPLICIT) for operation '='
+>>> 63f077aa s1 SELECT COUNT(*) FROM c WHERE a = l
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  10
+  rows 1
+>>> d3527730 s1 SELECT COUNT(*) FROM c WHERE a = b
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  10
+  rows 1
+>>> d585af7d s1 SELECT CONCAT(g, u) = 'x' FROM c
+  error 1267 HY000 Illegal mix of collations (utf8mb4_bin,NONE) and (utf8mb4_0900_ai_ci,COERCIBLE) for operation '='
+>>> 27d5704f s1 INSERT INTO c (id, l) VALUES (20, '日')
+  error 1366 HY000 Incorrect string value: '\\xE6\\x97\\xA5' for column 'l' at row 1
+>>> efbddd7a s1 INSERT INTO c (id, n) VALUES (21, x'ff80')
+  ok 1
+>>> eac8db16 s1 INSERT INTO c (id, a) VALUES (22, x'ff80')
+  error 1366 HY000 Incorrect string value: '\\xFF\\x80' for column 'a' at row 1
+>>> 97a77f4f s1 SELECT HEX(WEIGHT_STRING('aB')), HEX(WEIGHT_STRING('a' COLLATE utf8mb4_general_ci)), HEX(WEIGHT_STRI
+# HEX(WEIGHT_STRING('aB')) var_string(1024,31) charset 255
+# HEX(WEIGHT_STRING('a' COLLATE utf8mb4_general_ci)) var_string(64,31) charset 255
+# HEX(WEIGHT_STRING('é' COLLATE utf8mb4_0900_as_cs)) var_string(1568,31) charset 255
+  = HEX(WEIGHT_STRING('aB')) | HEX(WEIGHT_STRING('a' COLLATE utf8mb4_general_ci)) | HEX(WEIGHT_STRING('é' COLLATE utf8mb4_0900_as_cs))
+  1C471C60 | 0041 | 1CAA000000200024000000020002
+  rows 1
+>>> d8fd114f s1 CREATE TABLE cu (a VARCHAR(5) UNIQUE, g VARCHAR(5) COLLATE utf8mb4_general_ci UNIQUE)
+  ok 0
+>>> ec429f3c s1 INSERT INTO cu VALUES ('a', 'a')
+  ok 1
+>>> aab3e65a s1 INSERT INTO cu VALUES ('Á', 'x')
+  error 1062 23000 Duplicate entry 'Á' for key 'cu.a'
+>>> f3e94765 s1 INSERT INTO cu VALUES ('a ', 'x')
+  ok 1
+>>> 5e351094 s1 INSERT INTO cu VALUES ('y', 'a ')
+  error 1062 23000 Duplicate entry 'a ' for key 'cu.g'
+>>> 59e13db5 s1 SET NAMES latin1
+  ok 0
+>>> 322a4177 s1 SELECT @@character_set_client, @@collation_connection, @@character_set_results
+# @@character_set_client var_string(21845,31) charset 8
+# @@collation_connection var_string(21845,31) charset 8
+# @@character_set_results var_string(21845,31) charset 8
+  = @@character_set_client | @@collation_connection | @@character_set_results
+  latin1 | latin1_swedish_ci | latin1
+  rows 1
+>>> f5dda8f1 s1 SELECT a, HEX(a), 'é' FROM c WHERE id = 3
+# a var_string(10) charset 8 from test.c
+# HEX(a) var_string(80,31) charset 8
+# é var_string(2,31) charset 8 not_null
+  = a | HEX(a) | é
+  \xe1 | C3A1 | é
+  rows 1
+>>> 39e5b7c7 s1 SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci
+  ok 0
+>>> e2cb9c36 s1 SELECT COLLATION('a'), 'a' = 'a '
+# COLLATION('a') var_string(256,31) charset 224
+# 'a' = 'a ' longlong(1) charset 63 not_null binary
+  = COLLATION('a') | 'a' = 'a '
+  utf8mb4_unicode_ci | 1
+  rows 1
+>>> 2382d4bc s1 SET NAMES nope
+  error 1115 42000 Unknown character set: 'nope'

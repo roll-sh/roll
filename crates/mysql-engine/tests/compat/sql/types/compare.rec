@@ -1,0 +1,211 @@
+>>> 302a08e1 s1 SELECT 1 = 1, 1 = 2, NULL = NULL, NULL <=> NULL, 1 <=> NULL, 1 <> 2, 1 != 1
+# 1 = 1 longlong(1) charset 63 not_null binary
+# 1 = 2 longlong(1) charset 63 not_null binary
+# NULL = NULL longlong(1) charset 63 binary
+# NULL <=> NULL longlong(1) charset 63 not_null binary
+# 1 <=> NULL longlong(1) charset 63 not_null binary
+# 1 <> 2 longlong(1) charset 63 not_null binary
+# 1 != 1 longlong(1) charset 63 not_null binary
+  = 1 = 1 | 1 = 2 | NULL = NULL | NULL <=> NULL | 1 <=> NULL | 1 <> 2 | 1 != 1
+  1 | 0 | \N | 1 | 0 | 1 | 0
+  rows 1
+>>> 4a6e9c85 s1 SELECT 'abc' = 0, '1abc' = 1, '1' = 1, '1.0' = 1, 'a' = 'A', 'a' = 'a ', 'é' = 'e', _binary'a' = 'A'
+# 'abc' = 0 longlong(1) charset 63 not_null binary
+# '1abc' = 1 longlong(1) charset 63 not_null binary
+# '1' = 1 longlong(1) charset 63 not_null binary
+# '1.0' = 1 longlong(1) charset 63 not_null binary
+# 'a' = 'A' longlong(1) charset 63 not_null binary
+# 'a' = 'a ' longlong(1) charset 63 not_null binary
+# 'é' = 'e' longlong(1) charset 63 not_null binary
+# _binary'a' = 'A' longlong(1) charset 63 not_null binary
+  = 'abc' = 0 | '1abc' = 1 | '1' = 1 | '1.0' = 1 | 'a' = 'A' | 'a' = 'a ' | 'é' = 'e' | _binary'a' = 'A'
+  1 | 1 | 1 | 1 | 1 | 0 | 1 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+  warning 1292 Truncated incorrect DOUBLE value: '1abc'
+>>> 49e685a7 s1 SELECT 9007199254740993 = '9007199254740993', 9007199254740992 = '9007199254740993'
+# 9007199254740993 = '9007199254740993' longlong(1) charset 63 not_null binary
+# 9007199254740992 = '9007199254740993' longlong(1) charset 63 not_null binary
+  = 9007199254740993 = '9007199254740993' | 9007199254740992 = '9007199254740993'
+  1 | 1
+  rows 1
+>>> 1dd381dc s1 SELECT 0.1 + 0.2 = 0.3, 0.1e0 + 0.2e0 = 0.3e0, 1/3, 1/3*3, 10/4, 10 DIV 4, 10 % 4, -7 % 3, -7 DIV 2,
+# 0.1 + 0.2 = 0.3 longlong(1) charset 63 not_null binary
+# 0.1e0 + 0.2e0 = 0.3e0 longlong(1) charset 63 not_null binary
+# 1/3 newdecimal(7,4) charset 63 binary
+# 1/3*3 newdecimal(8,4) charset 63 binary
+# 10/4 newdecimal(8,4) charset 63 binary
+# 10 DIV 4 longlong(3) charset 63 binary
+# 10 % 4 longlong(3) charset 63 binary
+# -7 % 3 longlong(2) charset 63 binary
+# -7 DIV 2 longlong(2) charset 63 binary
+# 5.5 % 2 newdecimal(4,1) charset 63 binary
+  = 0.1 + 0.2 = 0.3 | 0.1e0 + 0.2e0 = 0.3e0 | 1/3 | 1/3*3 | 10/4 | 10 DIV 4 | 10 % 4 | -7 % 3 | -7 DIV 2 | 5.5 % 2
+  1 | 0 | 0.3333 | 1.0000 | 2.5000 | 2 | 2 | -1 | -3 | 1.5
+  rows 1
+>>> 6e04eff8 s1 SELECT 1/0, 1 DIV 0, 1 % 0
+# 1/0 newdecimal(7,4) charset 63 binary
+# 1 DIV 0 longlong(2) charset 63 binary
+# 1 % 0 longlong(2) charset 63 binary
+  = 1/0 | 1 DIV 0 | 1 % 0
+  \N | \N | \N
+  rows 1
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+>>> 64eaec7e s1 SELECT 9223372036854775807 + 1
+# 9223372036854775807 + 1 longlong(21) charset 63 not_null binary
+  = 9223372036854775807 + 1
+  error 1690 22003 BIGINT value is out of range in '(9223372036854775807 + 1)'
+>>> da0bb784 s1 SELECT CAST(18446744073709551615 AS UNSIGNED) + 1
+# CAST(18446744073709551615 AS UNSIGNED) + 1 longlong(22) charset 63 not_null unsigned binary
+  = CAST(18446744073709551615 AS UNSIGNED) + 1
+  error 1690 22003 BIGINT UNSIGNED value is out of range in '(cast(18446744073709551615 as unsigned) + 1)'
+>>> c671e823 s1 SELECT CAST(1 AS UNSIGNED) - 2
+# CAST(1 AS UNSIGNED) - 2 longlong(22) charset 63 not_null unsigned binary
+  = CAST(1 AS UNSIGNED) - 2
+  error 1690 22003 BIGINT UNSIGNED value is out of range in '(cast(1 as unsigned) - 2)'
+>>> 01506a9c s1 SELECT 1 + '1', '1' + '1', '1a' + 1, 1.5 + '1.5', 1 + NULL, -'5'
+# 1 + '1' double(23,31) charset 63 not_null binary
+# '1' + '1' double(23,31) charset 63 not_null binary
+# '1a' + 1 double(23,31) charset 63 not_null binary
+# 1.5 + '1.5' double(23,31) charset 63 not_null binary
+# 1 + NULL double(2) charset 63 binary
+# -'5' double(23,31) charset 63 not_null binary
+  = 1 + '1' | '1' + '1' | '1a' + 1 | 1.5 + '1.5' | 1 + NULL | -'5'
+  2 | 2 | 2 | 3 | \N | -5
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '1a'
+>>> cfa53547 s1 SELECT TRUE AND NULL, FALSE AND NULL, TRUE OR NULL, FALSE OR NULL, NOT NULL, TRUE XOR NULL, !1, NOT 
+# TRUE AND NULL longlong(1) charset 63 binary
+# FALSE AND NULL longlong(1) charset 63 binary
+# TRUE OR NULL longlong(1) charset 63 binary
+# FALSE OR NULL longlong(1) charset 63 binary
+# NOT NULL longlong(1) charset 63 binary
+# TRUE XOR NULL longlong(1) charset 63 binary
+# !1 longlong(1) charset 63 not_null binary
+# NOT 0 longlong(1) charset 63 not_null binary
+  = TRUE AND NULL | FALSE AND NULL | TRUE OR NULL | FALSE OR NULL | NOT NULL | TRUE XOR NULL | !1 | NOT 0
+  \N | 0 | 1 | \N | \N | \N | 0 | 1
+  rows 1
+  warning 1287 '!' is deprecated and will be removed in a future release. Please use NOT instead
+>>> ce95bce9 s1 SELECT 1 IN (1, 2, NULL), 3 IN (1, 2, NULL), 3 NOT IN (1, 2), NULL IN (1), 'a' IN ('A', 'b')
+# 1 IN (1, 2, NULL) longlong(1) charset 63 binary
+# 3 IN (1, 2, NULL) longlong(1) charset 63 binary
+# 3 NOT IN (1, 2) longlong(1) charset 63 not_null binary
+# NULL IN (1) longlong(1) charset 63 binary
+# 'a' IN ('A', 'b') longlong(1) charset 63 not_null binary
+  = 1 IN (1, 2, NULL) | 3 IN (1, 2, NULL) | 3 NOT IN (1, 2) | NULL IN (1) | 'a' IN ('A', 'b')
+  1 | \N | 1 | \N | 1
+  rows 1
+>>> 2f5eeaef s1 SELECT 2 BETWEEN 1 AND 3, 2 NOT BETWEEN 1 AND 3, NULL BETWEEN 1 AND 2, 'b' BETWEEN 'a' AND 'c'
+# 2 BETWEEN 1 AND 3 longlong(1) charset 63 not_null binary
+# 2 NOT BETWEEN 1 AND 3 longlong(1) charset 63 not_null binary
+# NULL BETWEEN 1 AND 2 longlong(1) charset 63 binary
+# 'b' BETWEEN 'a' AND 'c' longlong(1) charset 63 not_null binary
+  = 2 BETWEEN 1 AND 3 | 2 NOT BETWEEN 1 AND 3 | NULL BETWEEN 1 AND 2 | 'b' BETWEEN 'a' AND 'c'
+  1 | 0 | \N | 1
+  rows 1
+>>> c6e62d7c s1 SELECT 'abc' LIKE 'a%', 'abc' LIKE 'A_C', 'a%c' LIKE 'a\%c', 'abc' LIKE 'a\%c', 'a' LIKE 'a ', 'abc'
+# 'abc' LIKE 'a%' longlong(1) charset 63 not_null binary
+# 'abc' LIKE 'A_C' longlong(1) charset 63 not_null binary
+# 'a%c' LIKE 'a\\%c' longlong(1) charset 63 not_null binary
+# 'abc' LIKE 'a\\%c' longlong(1) charset 63 not_null binary
+# 'a' LIKE 'a ' longlong(1) charset 63 not_null binary
+# 'abc' NOT LIKE 'b%' longlong(1) charset 63 not_null binary
+# 'a\|%' LIKE 'a\|\|%' ESCAPE '\|' longlong(1) charset 63 not_null binary
+  = 'abc' LIKE 'a%' | 'abc' LIKE 'A_C' | 'a%c' LIKE 'a\\%c' | 'abc' LIKE 'a\\%c' | 'a' LIKE 'a ' | 'abc' NOT LIKE 'b%' | 'a\|%' LIKE 'a\|\|%' ESCAPE '\|'
+  1 | 1 | 1 | 0 | 0 | 1 | 1
+  rows 1
+>>> 92535dd9 s1 SELECT 5 & 3, 5 | 3, 5 ^ 3, ~0, 1 << 3, 16 >> 2, 1 << 64, -1 >> 1
+# 5 & 3 longlong(21) charset 63 not_null unsigned binary
+# 5 \| 3 longlong(21) charset 63 not_null unsigned binary
+# 5 ^ 3 longlong(21) charset 63 not_null unsigned binary
+# ~0 longlong(21) charset 63 not_null unsigned binary
+# 1 << 3 longlong(21) charset 63 not_null unsigned binary
+# 16 >> 2 longlong(21) charset 63 not_null unsigned binary
+# 1 << 64 longlong(21) charset 63 not_null unsigned binary
+# -1 >> 1 longlong(21) charset 63 not_null unsigned binary
+  = 5 & 3 | 5 \| 3 | 5 ^ 3 | ~0 | 1 << 3 | 16 >> 2 | 1 << 64 | -1 >> 1
+  1 | 7 | 6 | 18446744073709551615 | 8 | 4 | 0 | 9223372036854775807
+  rows 1
+>>> 3176602d s1 SELECT DATE '2024-01-01' = '2024-01-01', DATE '2024-01-01' < '2024-01-02 00:00:00', DATE '2024-01-01
+# DATE '2024-01-01' = '2024-01-01' longlong(1) charset 63 not_null binary
+# DATE '2024-01-01' < '2024-01-02 00:00:00' longlong(1) charset 63 not_null binary
+# DATE '2024-01-01' + 1 longlong(10) charset 63 not_null binary
+# TIMESTAMP '2024-01-01 00:00:00' = 20240101 longlong(1) charset 63 not_null binary
+  = DATE '2024-01-01' = '2024-01-01' | DATE '2024-01-01' < '2024-01-02 00:00:00' | DATE '2024-01-01' + 1 | TIMESTAMP '2024-01-01 00:00:00' = 20240101
+  1 | 1 | 20240102 | 0
+  rows 1
+>>> 1caf048a s1 SELECT IF(NULL, 1, 2), IFNULL(NULL, 'x'), NULLIF(1, 1), NULLIF(1, 2), COALESCE(NULL, NULL, 3), CASE 
+# IF(NULL, 1, 2) longlong(2) charset 63 not_null binary
+# IFNULL(NULL, 'x') var_string(4,31) charset 255 not_null
+# NULLIF(1, 1) longlong(2) charset 63 binary
+# NULLIF(1, 2) longlong(2) charset 63 binary
+# COALESCE(NULL, NULL, 3) longlong(2) charset 63 not_null binary
+# CASE 1 WHEN 1 THEN 'a' ELSE 'b' END var_string(4,31) charset 255 not_null
+# CASE WHEN NULL THEN 1 END longlong(2) charset 63 binary
+  = IF(NULL, 1, 2) | IFNULL(NULL, 'x') | NULLIF(1, 1) | NULLIF(1, 2) | COALESCE(NULL, NULL, 3) | CASE 1 WHEN 1 THEN 'a' ELSE 'b' END | CASE WHEN NULL THEN 1 END
+  2 | x | \N | 1 | 3 | a | \N
+  rows 1
+>>> 8074c461 s1 SELECT GREATEST(1, 2.5, '3'), LEAST('a', 'B'), GREATEST(1, NULL), ISNULL(NULL), INTERVAL(5, 1, 4, 6)
+# GREATEST(1, 2.5, '3') var_string(16,31) charset 255 not_null
+# LEAST('a', 'B') var_string(4,31) charset 255 not_null
+# GREATEST(1, NULL) longlong(2) charset 63 binary
+# ISNULL(NULL) longlong(1) charset 63 not_null binary
+# INTERVAL(5, 1, 4, 6) longlong(2) charset 63 not_null binary
+  = GREATEST(1, 2.5, '3') | LEAST('a', 'B') | GREATEST(1, NULL) | ISNULL(NULL) | INTERVAL(5, 1, 4, 6)
+  3 | a | \N | 1 | 2
+  rows 1
+>>> cd11d6bb s1 SELECT 'a' 'b', "x", 'it''s', 'tab\there', '\z', x'4142', 0x4142, b'01000001', N'n', _utf8mb4'x' COL
+# a var_string(8,31) charset 255 not_null
+# x var_string(4,31) charset 255 not_null
+# it's var_string(16,31) charset 255 not_null
+# tab\u{9}here var_string(32,31) charset 255 not_null
+# z var_string(4,31) charset 255 not_null
+# x'4142' var_string(2) charset 63 not_null unsigned binary
+# 0x4142 var_string(2) charset 63 not_null unsigned binary
+# b'01000001' var_string(1) charset 63 not_null binary
+# n var_string(4,31) charset 255 not_null
+# _utf8mb4'x' COLLATE utf8mb4_bin var_string(4,31) charset 255 binary
+  = a | x | it's | tab\u{9}here | z | x'4142' | 0x4142 | b'01000001' | n | _utf8mb4'x' COLLATE utf8mb4_bin
+  ab | x | it's | tab\u{9}here | z | AB | AB | A | n | x
+  rows 1
+  warning 3720 NATIONAL/NCHAR/NVARCHAR implies the character set UTF8MB3, which will be replaced by UTF8MB4 in a future release. Please consider using CHAR(x) CHARACTER SET UTF8MB4 in order to be unambiguous.
+>>> df1b85d2 s1 SELECT 1.0, 1.10, .5, 1e3, 1.5e-3, 1e100, 123456789012345678901234567890, -0, -0.0, 0x10 + 0
+# 1.0 newdecimal(4,1) charset 63 not_null binary
+# 1.10 newdecimal(5,2) charset 63 not_null binary
+# .5 newdecimal(3,1) charset 63 not_null binary
+# 1e3 double(3,31) charset 63 not_null binary
+# 1.5e-3 double(6,31) charset 63 not_null binary
+# 1e100 double(5,31) charset 63 not_null binary
+# 123456789012345678901234567890 newdecimal(31) charset 63 not_null binary
+# -0 longlong(2) charset 63 not_null binary
+# -0.0 newdecimal(4,1) charset 63 not_null binary
+# 0x10 + 0 longlong(4) charset 63 not_null unsigned binary
+  = 1.0 | 1.10 | .5 | 1e3 | 1.5e-3 | 1e100 | 123456789012345678901234567890 | -0 | -0.0 | 0x10 + 0
+  1.0 | 1.10 | 0.5 | 1000 | 0.0015 | 1e100 | 123456789012345678901234567890 | 0 | 0.0 | 16
+  rows 1
+>>> 77fd9054 s1 SELECT _latin1'a' COLLATE latin1_bin = _latin1'a' COLLATE latin1_swedish_ci
+  error 1267 HY000 Illegal mix of collations (latin1_bin,EXPLICIT) and (latin1_swedish_ci,EXPLICIT) for operation '='
+>>> 8f8c3f75 s1 SELECT 'a' COLLATE nope
+  error 1273 HY000 Unknown collation: 'nope'
+>>> a4ac1232 s1 SELECT 'a' COLLATE latin1_bin
+  error 1253 42000 COLLATION 'latin1_bin' is not valid for CHARACTER SET 'utf8mb4'
+>>> e2b9f1c2 s1 SELECT (1, 2) = (1, 2), (1, 2) < (1, 3), (1, NULL) = (1, 2), (1, 2) IN ((1, 2), (3, 4))
+# (1, 2) = (1, 2) longlong(1) charset 63 not_null binary
+# (1, 2) < (1, 3) longlong(1) charset 63 not_null binary
+# (1, NULL) = (1, 2) longlong(1) charset 63 binary
+# (1, 2) IN ((1, 2), (3, 4)) longlong(1) charset 63 not_null binary
+  = (1, 2) = (1, 2) | (1, 2) < (1, 3) | (1, NULL) = (1, 2) | (1, 2) IN ((1, 2), (3, 4))
+  1 | 1 | \N | 1
+  rows 1
+>>> 10eca6be s1 SELECT (1, 2) = (1, 2, 3)
+  error 1241 21000 Operand should contain 2 column(s)
+>>> 200faa54 s1 SELECT 'a' REGEXP '^A$', 'ab' RLIKE 'b', NULL REGEXP 'a', 'a' REGEXP '('
+# 'a' REGEXP '^A$' longlong(1) charset 63 not_null binary
+# 'ab' RLIKE 'b' longlong(1) charset 63 not_null binary
+# NULL REGEXP 'a' longlong(1) charset 63 binary
+# 'a' REGEXP '(' longlong(1) charset 63 not_null binary
+  = 'a' REGEXP '^A$' | 'ab' RLIKE 'b' | NULL REGEXP 'a' | 'a' REGEXP '('
+  error 3691 HY000 Mismatched parenthesis in regular expression.

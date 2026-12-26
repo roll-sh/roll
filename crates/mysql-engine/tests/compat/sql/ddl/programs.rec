@@ -1,0 +1,208 @@
+>>> dfc15210 s1 CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, a INT, log VARCHAR(100))
+  ok 0
+>>> c60c08aa s1 CREATE TABLE l (what VARCHAR(50))
+  ok 0
+>>> 309410d0 s1 CREATE TRIGGER bi BEFORE INSERT ON t FOR EACH ROW BEGIN IF NEW.a < 0 THEN SET NEW.a = 0; END IF; SET
+  ok 0
+>>> ea0a6369 s1 CREATE TRIGGER ad AFTER DELETE ON t FOR EACH ROW INSERT INTO l VALUES (CONCAT('gone ', OLD.a))
+  ok 0
+>>> 7a0dd648 s1 CREATE TRIGGER bu BEFORE UPDATE ON t FOR EACH ROW IF NEW.a > 100 THEN SIGNAL SQLSTATE '45000' SET ME
+  ok 0
+>>> 94ccdfb2 s1 CREATE PROCEDURE p(IN n INT, OUT s INT, INOUT x INT) BEGIN DECLARE i INT DEFAULT 0; SET s = 0; w: WH
+  ok 0
+>>> 2de0c29c s1 CREATE FUNCTION f(a INT) RETURNS INT DETERMINISTIC RETURN a * 2
+  ok 0
+>>> 7e6a1eed s1 CREATE FUNCTION g(a INT) RETURNS INT RETURN a
+  ok 0
+>>> d7e61d86 s1 CREATE PROCEDURE c() BEGIN DECLARE done INT DEFAULT 0; DECLARE v INT; DECLARE cur CURSOR FOR SELECT 
+  ok 0
+>>> 4a7043e4 s1 CREATE PROCEDURE h() BEGIN DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN GET DIAGNOSTICS CONDITION 1 @
+  ok 0
+>>> e26d65f4 s1 INSERT INTO t (a) VALUES (-5), (7)
+  ok 2 id 1 Records: 2  Duplicates: 0  Warnings: 0
+>>> 66dc0da8 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.t
+# a long(11) charset 63 from test.t
+# log var_string(400) charset 255 from test.t
+  = id | a | log
+  1 | 0 | i0
+  2 | 7 | i7
+  rows 2
+>>> 9baf6aab s1 UPDATE t SET a = 101 WHERE id = 1
+  error 1644 45000 too much
+>>> 991d3efc s1 SET @x = 5
+  ok 0
+>>> 51fc3bb8 s1 CALL p(4, @s, @x)
+# n long(11) charset 63
+# s long(11) charset 63
+  = n | s
+  4 | 7
+  rows 1
+  ok 0
+>>> 2b822b6d s1 SELECT @s, @x, f(21)
+# @s longlong(21) charset 63 binary
+# @x longlong(21) charset 63 binary
+# f(21) long(11) charset 63
+  = @s | @x | f(21)
+  7 | 10 | 42
+  rows 1
+>>> eeb3a4f2 s1 CALL c()
+  ok 0
+>>> 42b2f307 s1 CALL h()
+  ok 0
+>>> bdd12eb5 s1 SELECT @s, @m, (SELECT COUNT(*) FROM t)
+# @s long_blob(201326580,31) charset 255
+# @m long_blob(201326580,31) charset 255
+# (SELECT COUNT(*) FROM t) longlong(21) charset 63 binary
+  = @s | @m | (SELECT COUNT(*) FROM t)
+  42S02 | Table 'test.nope' doesn't exist | 2
+  rows 1
+>>> 0e90ae11 s1 DELETE FROM t
+  ok 2
+>>> 7f198bb6 s1 SELECT * FROM l
+# what var_string(200) charset 255 from test.l
+  = what
+  0
+  7
+  gone 0
+  gone 7
+  rows 4
+>>> bb9effa7 s1 CALL nope()
+  error 1305 42000 PROCEDURE test.nope does not exist
+>>> 70f3af62 s1 CALL p(1)
+  error 1318 42000 Incorrect number of arguments for PROCEDURE test.p; expected 3, got 1
+>>> d4797180 s1 SHOW CREATE TRIGGER bi
+# Trigger var_string(768,31) charset 255 not_null
+# sql_mode var_string(468,31) charset 255 not_null
+# SQL Original Statement var_string(4096,31) charset 255
+# character_set_client var_string(128,31) charset 255 not_null
+# collation_connection var_string(128,31) charset 255 not_null
+# Database Collation var_string(128,31) charset 255 not_null
+# Created timestamp(0) charset 63 not_null binary
+  = Trigger | sql_mode | SQL Original Statement | character_set_client | collation_connection | Database Collation | Created
+  bi | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION | CREATE DEFINER=`root`@`localhost` TRIGGER `bi` BEFORE INSERT ON `t` FOR EACH ROW BEGIN IF NEW.a < 0 THEN SET NEW.a = 0; END IF; SET NEW.log = CONCAT('i', NEW.a); END | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci | 2026-12-26 08:33:29.66
+  rows 1
+>>> 3d0519eb s1 SHOW CREATE PROCEDURE c
+# Procedure var_string(256,31) charset 255 not_null
+# sql_mode var_string(468,31) charset 255 not_null
+# Create Procedure var_string(4096,31) charset 255
+# character_set_client var_string(128,31) charset 255 not_null
+# collation_connection var_string(128,31) charset 255 not_null
+# Database Collation var_string(128,31) charset 255 not_null
+  = Procedure | sql_mode | Create Procedure | character_set_client | collation_connection | Database Collation
+  c | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION | CREATE DEFINER=`root`@`localhost` PROCEDURE `c`()\nBEGIN DECLARE done INT DEFAULT 0; DECLARE v INT; DECLARE cur CURSOR FOR SELECT a FROM t ORDER BY id; DECLARE CONTINUE HANDLER FOR NOT FOUND SET done = 1; OPEN cur; r: LOOP FETCH cur INTO v; IF done THEN LEAVE r; END IF; INSERT INTO l VALUES (v); END LOOP; CLOSE cur; END | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci
+  rows 1
+>>> a112ed77 s1 SHOW CREATE FUNCTION f
+# Function var_string(256,31) charset 255 not_null
+# sql_mode var_string(468,31) charset 255 not_null
+# Create Function var_string(4096,31) charset 255
+# character_set_client var_string(128,31) charset 255 not_null
+# collation_connection var_string(128,31) charset 255 not_null
+# Database Collation var_string(128,31) charset 255 not_null
+  = Function | sql_mode | Create Function | character_set_client | collation_connection | Database Collation
+  f | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION | CREATE DEFINER=`root`@`localhost` FUNCTION `f`(a INT) RETURNS int\n    DETERMINISTIC\nRETURN a * 2 | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci
+  rows 1
+>>> 854e81aa s1 SELECT * FROM information_schema.triggers WHERE trigger_schema = 'test' ORDER BY trigger_name
+# TRIGGER_CATALOG var_string(256) charset 255 not_null binary no_default_value from information_schema.triggers (catalogs.TRIGGER_CATALOG)
+# TRIGGER_SCHEMA var_string(256) charset 255 not_null binary no_default_value from information_schema.triggers (schemata.TRIGGER_SCHEMA)
+# TRIGGER_NAME var_string(256) charset 255 not_null no_default_value from information_schema.triggers
+# EVENT_MANIPULATION string(24) charset 255 not_null binary enum no_default_value from information_schema.triggers
+# EVENT_OBJECT_CATALOG var_string(256) charset 255 not_null binary no_default_value from information_schema.triggers (catalogs.EVENT_OBJECT_CATALOG)
+# EVENT_OBJECT_SCHEMA var_string(256) charset 255 not_null binary no_default_value from information_schema.triggers (schemata.EVENT_OBJECT_SCHEMA)
+# EVENT_OBJECT_TABLE var_string(256) charset 255 not_null binary no_default_value from information_schema.triggers (tables.EVENT_OBJECT_TABLE)
+# ACTION_ORDER long(10) charset 63 not_null unsigned no_default_value from information_schema.triggers
+# ACTION_CONDITION null(0) binary
+# ACTION_STATEMENT blob(4294967295) charset 255 not_null blob binary no_default_value from information_schema.triggers
+# ACTION_ORIENTATION var_string(12,31) charset 255 not_null
+# ACTION_TIMING string(24) charset 255 not_null binary enum no_default_value from information_schema.triggers
+# ACTION_REFERENCE_OLD_TABLE null(0) binary
+# ACTION_REFERENCE_NEW_TABLE null(0) binary
+# ACTION_REFERENCE_OLD_ROW var_string(12,31) charset 255 not_null
+# ACTION_REFERENCE_NEW_ROW var_string(12,31) charset 255 not_null
+# CREATED timestamp(22,2) charset 63 not_null binary no_default_value from information_schema.triggers
+# SQL_MODE string(2080) charset 255 not_null binary set no_default_value from information_schema.triggers
+# DEFINER var_string(1152) charset 255 not_null binary no_default_value from information_schema.triggers
+# CHARACTER_SET_CLIENT var_string(256) charset 255 not_null no_default_value from information_schema.triggers (character_sets.CHARACTER_SET_CLIENT)
+# COLLATION_CONNECTION var_string(256) charset 255 not_null no_default_value from information_schema.triggers (collations.COLLATION_CONNECTION)
+# DATABASE_COLLATION var_string(256) charset 255 not_null no_default_value from information_schema.triggers (collations.DATABASE_COLLATION)
+  = TRIGGER_CATALOG | TRIGGER_SCHEMA | TRIGGER_NAME | EVENT_MANIPULATION | EVENT_OBJECT_CATALOG | EVENT_OBJECT_SCHEMA | EVENT_OBJECT_TABLE | ACTION_ORDER | ACTION_CONDITION | ACTION_STATEMENT | ACTION_ORIENTATION | ACTION_TIMING | ACTION_REFERENCE_OLD_TABLE | ACTION_REFERENCE_NEW_TABLE | ACTION_REFERENCE_OLD_ROW | ACTION_REFERENCE_NEW_ROW | CREATED | SQL_MODE | DEFINER | CHARACTER_SET_CLIENT | COLLATION_CONNECTION | DATABASE_COLLATION
+  def | test | ad | DELETE | def | test | t | 1 | \N | INSERT INTO l VALUES (CONCAT('gone ', OLD.a)) | ROW | AFTER | \N | \N | OLD | NEW | * | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION | root@localhost | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci
+  def | test | bi | INSERT | def | test | t | 1 | \N | BEGIN IF NEW.a < 0 THEN SET NEW.a = 0; END IF; SET NEW.log = CONCAT('i', NEW.a); END | ROW | BEFORE | \N | \N | OLD | NEW | * | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION | root@localhost | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci
+  def | test | bu | UPDATE | def | test | t | 1 | \N | IF NEW.a > 100 THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'too much'; END IF | ROW | BEFORE | \N | \N | OLD | NEW | * | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION | root@localhost | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci
+  rows 3
+>>> ea839302 s1 SELECT * FROM information_schema.routines WHERE routine_schema = 'test' ORDER BY routine_name
+# SPECIFIC_NAME var_string(256) charset 255 not_null no_default_value from information_schema.routines
+# ROUTINE_CATALOG var_string(256) charset 255 not_null binary no_default_value from information_schema.routines (catalogs.ROUTINE_CATALOG)
+# ROUTINE_SCHEMA var_string(256) charset 255 not_null binary no_default_value from information_schema.routines (schemata.ROUTINE_SCHEMA)
+# ROUTINE_NAME var_string(256) charset 255 not_null no_default_value from information_schema.routines
+# ROUTINE_TYPE string(36) charset 255 not_null binary enum no_default_value from information_schema.routines
+# DATA_TYPE blob(201326580) charset 255 blob binary from information_schema.routines (.DATA_TYPE)
+# CHARACTER_MAXIMUM_LENGTH longlong(21) charset 63 from information_schema.routines (.CHARACTER_MAXIMUM_LENGTH)
+# CHARACTER_OCTET_LENGTH longlong(21) charset 63 from information_schema.routines (.CHARACTER_OCTET_LENGTH)
+# NUMERIC_PRECISION long(10) charset 63 unsigned from information_schema.routines
+# NUMERIC_SCALE long(10) charset 63 unsigned from information_schema.routines
+# DATETIME_PRECISION long(10) charset 63 unsigned from information_schema.routines
+# CHARACTER_SET_NAME var_string(256) charset 255 from information_schema.routines (.CHARACTER_SET_NAME)
+# COLLATION_NAME var_string(256) charset 255 from information_schema.routines (.COLLATION_NAME)
+# DTD_IDENTIFIER blob(201326580) charset 255 blob binary from information_schema.routines (.DTD_IDENTIFIER)
+# ROUTINE_BODY var_string(32) charset 255 not_null from information_schema.routines (.ROUTINE_BODY)
+# ROUTINE_DEFINITION blob(4294967295) charset 255 blob binary from information_schema.routines (.ROUTINE_DEFINITION)
+# EXTERNAL_NAME null(0) binary
+# EXTERNAL_LANGUAGE var_string(256) charset 255 not_null binary from information_schema.routines
+# PARAMETER_STYLE var_string(12,31) charset 255 not_null
+# IS_DETERMINISTIC var_string(12) charset 255 not_null from information_schema.routines (.IS_DETERMINISTIC)
+# SQL_DATA_ACCESS string(68) charset 255 not_null binary enum no_default_value from information_schema.routines
+# SQL_PATH null(0) binary
+# SECURITY_TYPE string(28) charset 255 not_null binary enum no_default_value from information_schema.routines
+# CREATED timestamp(19) charset 63 not_null binary no_default_value from information_schema.routines
+# LAST_ALTERED timestamp(19) charset 63 not_null binary no_default_value from information_schema.routines
+# SQL_MODE string(2080) charset 255 not_null binary set no_default_value from information_schema.routines
+# ROUTINE_COMMENT blob(262140) charset 255 not_null blob binary no_default_value from information_schema.routines
+# DEFINER var_string(1152) charset 255 not_null binary no_default_value from information_schema.routines
+# CHARACTER_SET_CLIENT var_string(256) charset 255 not_null no_default_value from information_schema.routines (character_sets.CHARACTER_SET_CLIENT)
+# COLLATION_CONNECTION var_string(256) charset 255 not_null no_default_value from information_schema.routines (collations.COLLATION_CONNECTION)
+# DATABASE_COLLATION var_string(256) charset 255 not_null no_default_value from information_schema.routines (collations.DATABASE_COLLATION)
+  = SPECIFIC_NAME | ROUTINE_CATALOG | ROUTINE_SCHEMA | ROUTINE_NAME | ROUTINE_TYPE | DATA_TYPE | CHARACTER_MAXIMUM_LENGTH | CHARACTER_OCTET_LENGTH | NUMERIC_PRECISION | NUMERIC_SCALE | DATETIME_PRECISION | CHARACTER_SET_NAME | COLLATION_NAME | DTD_IDENTIFIER | ROUTINE_BODY | ROUTINE_DEFINITION | EXTERNAL_NAME | EXTERNAL_LANGUAGE | PARAMETER_STYLE | IS_DETERMINISTIC | SQL_DATA_ACCESS | SQL_PATH | SECURITY_TYPE | CREATED | LAST_ALTERED | SQL_MODE | ROUTINE_COMMENT | DEFINER | CHARACTER_SET_CLIENT | COLLATION_CONNECTION | DATABASE_COLLATION
+  c | def | test | c | PROCEDURE |  | \N | \N | \N | \N | \N | \N | \N | \N | SQL | BEGIN DECLARE done INT DEFAULT 0; DECLARE v INT; DECLARE cur CURSOR FOR SELECT a FROM t ORDER BY id; DECLARE CONTINUE HANDLER FOR NOT FOUND SET done = 1; OPEN cur; r: LOOP FETCH cur INTO v; IF done THEN LEAVE r; END IF; INSERT INTO l VALUES (v); END LOOP; CLOSE cur; END | \N | SQL | SQL | NO | CONTAINS SQL | \N | DEFINER | * | * | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION |  | root@localhost | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci
+  f | def | test | f | FUNCTION | int | \N | \N | 10 | 0 | \N | \N | \N | int | SQL | RETURN a * 2 | \N | SQL | SQL | YES | CONTAINS SQL | \N | DEFINER | * | * | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION |  | root@localhost | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci
+  g | def | test | g | FUNCTION | int | \N | \N | 10 | 0 | \N | \N | \N | int | SQL | RETURN a | \N | SQL | SQL | NO | CONTAINS SQL | \N | DEFINER | * | * | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION |  | root@localhost | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci
+  h | def | test | h | PROCEDURE |  | \N | \N | \N | \N | \N | \N | \N | \N | SQL | BEGIN DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN GET DIAGNOSTICS CONDITION 1 @s = RETURNED_SQLSTATE, @m = MESSAGE_TEXT; ROLLBACK; END; START TRANSACTION; INSERT INTO t (a) VALUES (50); INSERT INTO nope VALUES (1); COMMIT; END | \N | SQL | SQL | NO | CONTAINS SQL | \N | DEFINER | * | * | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION |  | root@localhost | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci
+  p | def | test | p | PROCEDURE |  | \N | \N | \N | \N | \N | \N | \N | \N | SQL | BEGIN DECLARE i INT DEFAULT 0; SET s = 0; w: WHILE i < n DO SET i = i + 1; IF i = 3 THEN ITERATE w; END IF; SET s = s + i; END WHILE; SET x = x * 2; SELECT n, s; END | \N | SQL | SQL | NO | CONTAINS SQL | \N | DEFINER | * | * | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION |  | root@localhost | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci
+  rows 5
+>>> d480377e s1 SELECT * FROM information_schema.parameters WHERE specific_schema = 'test' ORDER BY specific_name, o
+# SPECIFIC_CATALOG var_string(256) charset 255 not_null binary no_default_value from information_schema.parameters (catalogs.SPECIFIC_CATALOG)
+# SPECIFIC_SCHEMA var_string(256) charset 255 not_null binary no_default_value from information_schema.parameters (schemata.SPECIFIC_SCHEMA)
+# SPECIFIC_NAME var_string(256) charset 255 not_null no_default_value from information_schema.parameters (routines.SPECIFIC_NAME)
+# ORDINAL_POSITION longlong(11) charset 63 not_null unsigned from information_schema.parameters (.ORDINAL_POSITION)
+# PARAMETER_MODE var_string(20) charset 255 binary from information_schema.parameters (.PARAMETER_MODE)
+# PARAMETER_NAME var_string(256) charset 255 from information_schema.parameters (.PARAMETER_NAME)
+# DATA_TYPE blob(201326580) charset 255 blob binary from information_schema.parameters (.DATA_TYPE)
+# CHARACTER_MAXIMUM_LENGTH longlong(21) charset 63 from information_schema.parameters (.CHARACTER_MAXIMUM_LENGTH)
+# CHARACTER_OCTET_LENGTH longlong(21) charset 63 from information_schema.parameters (.CHARACTER_OCTET_LENGTH)
+# NUMERIC_PRECISION long(10) charset 63 unsigned from information_schema.parameters
+# NUMERIC_SCALE longlong(10) charset 63 from information_schema.parameters (.NUMERIC_SCALE)
+# DATETIME_PRECISION long(10) charset 63 unsigned from information_schema.parameters
+# CHARACTER_SET_NAME var_string(256) charset 255 from information_schema.parameters (.CHARACTER_SET_NAME)
+# COLLATION_NAME var_string(256) charset 255 from information_schema.parameters (.COLLATION_NAME)
+# DTD_IDENTIFIER blob(67108860) charset 255 not_null blob binary no_default_value from information_schema.parameters
+# ROUTINE_TYPE string(36) charset 255 not_null binary enum no_default_value from information_schema.parameters (routines.ROUTINE_TYPE)
+  = SPECIFIC_CATALOG | SPECIFIC_SCHEMA | SPECIFIC_NAME | ORDINAL_POSITION | PARAMETER_MODE | PARAMETER_NAME | DATA_TYPE | CHARACTER_MAXIMUM_LENGTH | CHARACTER_OCTET_LENGTH | NUMERIC_PRECISION | NUMERIC_SCALE | DATETIME_PRECISION | CHARACTER_SET_NAME | COLLATION_NAME | DTD_IDENTIFIER | ROUTINE_TYPE
+  def | test | f | 0 | \N | \N | int | \N | \N | 10 | 0 | \N | \N | \N | int | FUNCTION
+  def | test | f | 1 | IN | a | int | \N | \N | 10 | 0 | \N | \N | \N | int | FUNCTION
+  def | test | g | 0 | \N | \N | int | \N | \N | 10 | 0 | \N | \N | \N | int | FUNCTION
+  def | test | g | 1 | IN | a | int | \N | \N | 10 | 0 | \N | \N | \N | int | FUNCTION
+  def | test | p | 1 | IN | n | int | \N | \N | 10 | 0 | \N | \N | \N | int | PROCEDURE
+  def | test | p | 2 | OUT | s | int | \N | \N | 10 | 0 | \N | \N | \N | int | PROCEDURE
+  def | test | p | 3 | INOUT | x | int | \N | \N | 10 | 0 | \N | \N | \N | int | PROCEDURE
+  rows 7
+>>> df85d905 s1 CREATE EVENT e ON SCHEDULE EVERY 1 DAY DO DELETE FROM l
+  ok 0
+>>> d81f8432 s1 DROP EVENT e
+  ok 0
+>>> 0c38d832 s1 DROP TRIGGER bi
+  ok 0
+>>> 578f0078 s1 DROP PROCEDURE p
+  ok 0
+>>> 35401d4a s1 DROP FUNCTION IF EXISTS nope
+  ok 0
+  note 1305 FUNCTION test.nope does not exist

@@ -1,0 +1,194 @@
+>>> c9bcf53e s1 CREATE TABLE j (id INT PRIMARY KEY, d JSON, n INT AS (d->'$.n') VIRTUAL, KEY (n))
+  ok 0
+>>> 9c470953 s1 INSERT INTO j (id, d) VALUES (1, '{"n": 1, "a": {"b": [1, 2, {"c": "x"}]}, "longer": null, "é": "ü"}
+  ok 6 Records: 6  Duplicates: 0  Warnings: 0
+>>> 448188ad s1 SELECT id, d, n FROM j ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.j
+# d json(4294967295) charset 63 blob binary from test.j
+# n long(11) charset 63 multiple_key part_key from test.j
+  = id | d | n
+  1 | {"a": {"b": [1, 2, {"c": "x"}]}, "n": 1, "é": "ü", "longer": null} | 1
+  2 | [1, "two", 3.0, true, null, {"n": 2}] | \N
+  3 | {"n": 4} | 4
+  4 | \N | \N
+  5 | 100.0 | \N
+  6 | "é\\n" | \N
+  rows 6
+>>> a8459638 s1 SELECT d->'$.a.b[2].c', d->>'$.a.b[2].c', d->'$.nope', d->'$."é"' FROM j WHERE id = 1
+# d->'$.a.b[2].c' json(4294967292,31) charset 255 binary
+# d->>'$.a.b[2].c' long_blob(4294967295,31) charset 255 binary
+# d->'$.nope' json(4294967292,31) charset 255 binary
+# d->'$."é"' json(4294967292,31) charset 255 binary
+  = d->'$.a.b[2].c' | d->>'$.a.b[2].c' | d->'$.nope' | d->'$."é"'
+  "x" | x | \N | "ü"
+  rows 1
+>>> 5711a0a9 s1 SELECT d->'$[1]', d->>'$[1]', d->'$[last]', d->'$[0 to 1]', d->'$[*].n', d->'$**.n' FROM j WHERE id 
+# d->'$[1]' json(4294967292,31) charset 255 binary
+# d->>'$[1]' long_blob(4294967295,31) charset 255 binary
+# d->'$[last]' json(4294967292,31) charset 255 binary
+# d->'$[0 to 1]' json(4294967292,31) charset 255 binary
+# d->'$[*].n' json(4294967292,31) charset 255 binary
+# d->'$**.n' json(4294967292,31) charset 255 binary
+  = d->'$[1]' | d->>'$[1]' | d->'$[last]' | d->'$[0 to 1]' | d->'$[*].n' | d->'$**.n'
+  "two" | two | {"n": 2} | [1, "two"] | [2] | [2]
+  rows 1
+>>> af903ebf s1 SELECT JSON_EXTRACT('{"a":1,"b":2}', '$.a', '$.b'), JSON_EXTRACT('[1]', '$[5]'), JSON_VALUE('{"a":"1
+# JSON_EXTRACT('{"a":1,"b":2}', '$.a', '$.b') json(4294967292,31) charset 255 binary
+# JSON_EXTRACT('[1]', '$[5]') json(4294967292,31) charset 255 binary
+# JSON_VALUE('{"a":"1.5"}', '$.a' RETURNING DECIMAL(4,2)) newdecimal(6,2) charset 63 binary
+# JSON_UNQUOTE('"a\\\\tb"') var_string(24,31) charset 255 binary
+# JSON_QUOTE('a"b') var_string(80,31) charset 255 binary
+  = JSON_EXTRACT('{"a":1,"b":2}', '$.a', '$.b') | JSON_EXTRACT('[1]', '$[5]') | JSON_VALUE('{"a":"1.5"}', '$.a' RETURNING DECIMAL(4,2)) | JSON_UNQUOTE('"a\\\\tb"') | JSON_QUOTE('a"b')
+  [1, 2] | \N | 1.50 | a\u{9}b | "a\\"b"
+  rows 1
+>>> 12e9df56 s1 SELECT JSON_EXTRACT('{"a":1}', 'a')
+# JSON_EXTRACT('{"a":1}', 'a') json(4294967292,31) charset 255 binary
+  = JSON_EXTRACT('{"a":1}', 'a')
+  error 3143 42000 Invalid JSON path expression. The error is around character position 1.
+>>> 8c5b44cd s1 SELECT JSON_EXTRACT('{a', '$')
+# JSON_EXTRACT('{a', '$') json(4294967292,31) charset 255 binary
+  = JSON_EXTRACT('{a', '$')
+  error 3141 22032 Invalid JSON text in argument 1 to function json_extract: "Missing a name for object member." at position 1.
+>>> 5b866418 s1 SELECT JSON_OBJECT('b', 1, 'aa', 'x', 'c', NULL, 'd', 1.50, 'e', TRUE, 'f', DATE '2024-01-01', 'g', 
+# JSON_OBJECT('b', 1, 'aa', 'x', 'c', NULL, 'd', 1.50, 'e', TRUE, 'f', DATE '2024-01-01', 'g', 1e0) json(4294967292,31) charset 255 binary
+# JSON_ARRAY(1, 'a', NULL, JSON_ARRAY()) json(4294967292,31) charset 255 binary
+# JSON_ARRAY(1.0, 0.1e0, 'q"') json(4294967292,31) charset 255 binary
+  = JSON_OBJECT('b', 1, 'aa', 'x', 'c', NULL, 'd', 1.50, 'e', TRUE, 'f', DATE '2024-01-01', 'g', 1e0) | JSON_ARRAY(1, 'a', NULL, JSON_ARRAY()) | JSON_ARRAY(1.0, 0.1e0, 'q"')
+  {"b": 1, "c": null, "d": 1.50, "e": true, "f": "2024-01-01", "g": 1.0, "aa": "x"} | [1, "a", null, []] | [1.0, 0.1, "q\\""]
+  rows 1
+>>> f065b233 s1 SELECT JSON_OBJECT(NULL, 1)
+# JSON_OBJECT(NULL, 1) json(4294967292,31) charset 255 binary
+  = JSON_OBJECT(NULL, 1)
+  error 3158 22032 JSON documents may not contain NULL member names.
+>>> 1e5c9ef8 s1 SELECT JSON_SET('{"a":1}', '$.b', 2, '$.a', 'x'), JSON_INSERT('{"a":1}', '$.a', 2, '$.c', 3), JSON_R
+# JSON_SET('{"a":1}', '$.b', 2, '$.a', 'x') json(4294967292,31) charset 255 binary
+# JSON_INSERT('{"a":1}', '$.a', 2, '$.c', 3) json(4294967292,31) charset 255 binary
+# JSON_REPLACE('{"a":1}', '$.a', 2, '$.c', 3) json(4294967292,31) charset 255 binary
+# JSON_REMOVE('{"a":1,"b":[1,2]}', '$.b[0]', '$.a') json(4294967292,31) charset 255 binary
+# JSON_ARRAY_APPEND('[1,[2]]', '$[1]', 3, '$[0]', 4) json(4294967292,31) charset 255 binary
+# JSON_ARRAY_INSERT('[1,2]', '$[1]', 'x') json(4294967292,31) charset 255 binary
+  = JSON_SET('{"a":1}', '$.b', 2, '$.a', 'x') | JSON_INSERT('{"a":1}', '$.a', 2, '$.c', 3) | JSON_REPLACE('{"a":1}', '$.a', 2, '$.c', 3) | JSON_REMOVE('{"a":1,"b":[1,2]}', '$.b[0]', '$.a') | JSON_ARRAY_APPEND('[1,[2]]', '$[1]', 3, '$[0]', 4) | JSON_ARRAY_INSERT('[1,2]', '$[1]', 'x')
+  {"a": "x", "b": 2} | {"a": 1, "c": 3} | {"a": 2} | {"b": [2]} | [[1, 4], [2, 3]] | [1, "x", 2]
+  rows 1
+>>> 75131eec s1 SELECT JSON_MERGE_PATCH('{"a":1,"b":2}', '{"a":null,"c":3}'), JSON_MERGE_PRESERVE('{"a":1}', '{"a":2
+# JSON_MERGE_PATCH('{"a":1,"b":2}', '{"a":null,"c":3}') json(4294967292,31) charset 255 binary
+# JSON_MERGE_PRESERVE('{"a":1}', '{"a":2}', '[3]') json(4294967292,31) charset 255 binary
+  = JSON_MERGE_PATCH('{"a":1,"b":2}', '{"a":null,"c":3}') | JSON_MERGE_PRESERVE('{"a":1}', '{"a":2}', '[3]')
+  {"b": 2, "c": 3} | [{"a": [1, 2]}, 3]
+  rows 1
+>>> fdb53b65 s1 SELECT JSON_CONTAINS('[1,2,[3]]', '2'), JSON_CONTAINS('{"a":{"b":1}}', '{"b":1}', '$.a'), JSON_CONTA
+# JSON_CONTAINS('[1,2,[3]]', '2') longlong(21) charset 63 binary
+# JSON_CONTAINS('{"a":{"b":1}}', '{"b":1}', '$.a') longlong(21) charset 63 binary
+# JSON_CONTAINS_PATH('{"a":1}', 'one', '$.a', '$.b') longlong(21) charset 63 binary
+# JSON_CONTAINS_PATH('{"a":1}', 'all', '$.a', '$.b') longlong(21) charset 63 binary
+# JSON_OVERLAPS('[1,2]', '[2,3]') longlong(1) charset 63 not_null binary
+# JSON_SEARCH('["abc","x",{"k":"abc"}]', 'all', 'a%') json(4294967292,31) charset 255 binary
+# 1 MEMBER OF ('[1,2]') longlong(1) charset 63 not_null binary
+  = JSON_CONTAINS('[1,2,[3]]', '2') | JSON_CONTAINS('{"a":{"b":1}}', '{"b":1}', '$.a') | JSON_CONTAINS_PATH('{"a":1}', 'one', '$.a', '$.b') | JSON_CONTAINS_PATH('{"a":1}', 'all', '$.a', '$.b') | JSON_OVERLAPS('[1,2]', '[2,3]') | JSON_SEARCH('["abc","x",{"k":"abc"}]', 'all', 'a%') | 1 MEMBER OF ('[1,2]')
+  1 | 1 | 1 | 0 | 1 | ["$[0]", "$[2].k"] | 1
+  rows 1
+>>> 0e96ace5 s1 SELECT JSON_TYPE('1'), JSON_TYPE('1.5'), JSON_TYPE('"a"'), JSON_TYPE('{}'), JSON_TYPE('null'), JSON_
+# JSON_TYPE('1') var_string(68,31) charset 255 binary
+# JSON_TYPE('1.5') var_string(68,31) charset 255 binary
+# JSON_TYPE('"a"') var_string(68,31) charset 255 binary
+# JSON_TYPE('{}') var_string(68,31) charset 255 binary
+# JSON_TYPE('null') var_string(68,31) charset 255 binary
+# JSON_TYPE(NULL) var_string(68,31) charset 255 binary
+# JSON_TYPE(CAST(18446744073709551615 AS JSON)) var_string(68,31) charset 255 binary
+# JSON_TYPE(CAST(1.5 AS JSON)) var_string(68,31) charset 255 binary
+# JSON_VALID('{') longlong(21) charset 63 binary
+# JSON_VALID('1') longlong(21) charset 63 binary
+# JSON_VALID(NULL) longlong(21) charset 63 binary
+# JSON_LENGTH('[1,2]') longlong(21) charset 63 binary
+# JSON_LENGTH('{"a":[1,2]}', '$.a') longlong(21) charset 63 binary
+# JSON_DEPTH('[[1]]') longlong(21) charset 63 binary
+# JSON_KEYS('{"b":1,"aa":2}') json(4294967292,31) charset 255 binary
+  = JSON_TYPE('1') | JSON_TYPE('1.5') | JSON_TYPE('"a"') | JSON_TYPE('{}') | JSON_TYPE('null') | JSON_TYPE(NULL) | JSON_TYPE(CAST(18446744073709551615 AS JSON)) | JSON_TYPE(CAST(1.5 AS JSON)) | JSON_VALID('{') | JSON_VALID('1') | JSON_VALID(NULL) | JSON_LENGTH('[1,2]') | JSON_LENGTH('{"a":[1,2]}', '$.a') | JSON_DEPTH('[[1]]') | JSON_KEYS('{"b":1,"aa":2}')
+  INTEGER | DOUBLE | STRING | OBJECT | NULL | \N | UNSIGNED INTEGER | DECIMAL | 0 | 1 | \N | 2 | 2 | 3 | ["b", "aa"]
+  rows 1
+>>> 586ba342 s1 SELECT JSON_PRETTY('{"a":[1,{"b":[]}],"c":{}}'), JSON_STORAGE_SIZE('{"a":1}')
+# JSON_PRETTY('{"a":[1,{"b":[]}],"c":{}}') long_blob(268435456,31) charset 255 binary
+# JSON_STORAGE_SIZE('{"a":1}') longlong(21) charset 63 binary
+  = JSON_PRETTY('{"a":[1,{"b":[]}],"c":{}}') | JSON_STORAGE_SIZE('{"a":1}')
+  {\n  "a": [\n    1,\n    {\n      "b": []\n    }\n  ],\n  "c": {}\n} | 13
+  rows 1
+>>> bc621285 s1 SELECT * FROM JSON_TABLE('[{"a":1,"b":[1,2]},{"a":"x"},{"b":[]}]', '$[*]' COLUMNS (i FOR ORDINALITY,
+# i longlong(10) charset 63 from .t (json_table.i)
+# a var_string(20) charset 255 from .t (json_table.a)
+# n long(11) charset 63 from .t (json_table.n)
+# e long(11) charset 63 from .t (json_table.e)
+# b long(11) charset 63 from .t (json_table.b)
+  = i | a | n | e | b
+  1 | 1 | 1 | 1 | 1
+  1 | 1 | 1 | 1 | 2
+  2 | x | \N | 1 | \N
+  3 | none | \N | 0 | \N
+  rows 4
+>>> 8b2c2bcf s1 SELECT id FROM j WHERE d->'$.n' = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.j
+  = id
+  1
+  rows 1
+>>> 7f64c1aa s1 SELECT id FROM j WHERE d = CAST('100' AS JSON)
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.j
+  = id
+  5
+  rows 1
+>>> e7e94a92 s1 SELECT d FROM j ORDER BY d, id
+# d json(4294967295) charset 63 blob binary from test.j
+  = d
+  \N
+  100.0
+  "é\\n"
+  {"n": 4}
+  {"a": {"b": [1, 2, {"c": "x"}]}, "n": 1, "é": "ü", "longer": null}
+  [1, "two", 3.0, true, null, {"n": 2}]
+  rows 6
+  warning 1235 This version of MySQL doesn't yet support 'sorting of non-scalar JSON values'
+>>> 1b5b7615 s1 SELECT CAST('[1, 2]' AS JSON) = CAST('[1,2]' AS JSON), CAST('1' AS JSON) = 1, CAST('"a"' AS JSON) = 
+# CAST('[1, 2]' AS JSON) = CAST('[1,2]' AS JSON) longlong(1) charset 63 binary
+# CAST('1' AS JSON) = 1 longlong(1) charset 63 binary
+# CAST('"a"' AS JSON) = 'a' longlong(1) charset 63 binary
+# CAST('{"a":1}' AS JSON) = '{"a": 1}' longlong(1) charset 63 binary
+# CAST('1' AS JSON) < CAST('"a"' AS JSON) longlong(1) charset 63 binary
+# CAST('1.0' AS JSON) = CAST('1' AS JSON) longlong(1) charset 63 binary
+  = CAST('[1, 2]' AS JSON) = CAST('[1,2]' AS JSON) | CAST('1' AS JSON) = 1 | CAST('"a"' AS JSON) = 'a' | CAST('{"a":1}' AS JSON) = '{"a": 1}' | CAST('1' AS JSON) < CAST('"a"' AS JSON) | CAST('1.0' AS JSON) = CAST('1' AS JSON)
+  1 | 1 | 1 | 0 | 1 | 1
+  rows 1
+>>> 1457aa73 s1 UPDATE j SET d = JSON_SET(d, '$.n', 9) WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 18f9246a s1 SELECT n, d->'$.n' FROM j WHERE n = 9
+# n long(11) charset 63 multiple_key part_key from test.j
+# d->'$.n' json(4294967292,31) charset 255 binary
+  = n | d->'$.n'
+  9 | 9
+  rows 1
+>>> dc2cbdf6 s1 SELECT JSON_ARRAYAGG(id), JSON_OBJECTAGG(id, n) FROM j WHERE id = 1
+# JSON_ARRAYAGG(id) json(4294967292,31) charset 255 binary
+# JSON_OBJECTAGG(id, n) json(4294967292,31) charset 255 binary
+  = JSON_ARRAYAGG(id) | JSON_OBJECTAGG(id, n)
+  [1] | {"1": 9}
+  rows 1
+>>> 4e233630 s1 SELECT JSON_SCHEMA_VALID('{"type":"object","required":["a"]}', '{"b":1}')
+# JSON_SCHEMA_VALID('{"type":"object","required":["a"]}', '{"b":1}') longlong(1) charset 63 not_null binary
+  = JSON_SCHEMA_VALID('{"type":"object","required":["a"]}', '{"b":1}')
+  0
+  rows 1
+>>> 65b243c1 s1 CREATE TABLE jm (id INT PRIMARY KEY, d JSON, KEY z ((CAST(d->'$.z' AS UNSIGNED ARRAY))))
+  ok 0
+>>> b81a654b s1 INSERT INTO jm VALUES (1, '{"z":[1,2]}'), (2, '{"z":[2,3]}')
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 64fe85e6 s1 SELECT id FROM jm WHERE 2 MEMBER OF (d->'$.z')
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.jm
+  = id
+  1
+  2
+  rows 2
+>>> 1823e4c6 s1 INSERT INTO jm VALUES (3, '{"z":["x"]}')
+  error 3903 22018 Invalid JSON value for CAST for functional index 'z'.
+>>> 5bacb190 s1 SHOW CREATE TABLE jm
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  jm | CREATE TABLE `jm` (\n  `id` int NOT NULL,\n  `d` json DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  KEY `z` ((cast(json_extract(`d`,_utf8mb4'$.z') as unsigned array)))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1

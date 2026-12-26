@@ -12,3 +12,6 @@ mysql-parser = { path = "../mysql-parser" }
 mysql-types = { path = "../mysql-types" }
 anyhow.workspace = true
 tokio.workspace = true
+
+[dev-dependencies]
+mysql_async.workspace = true
