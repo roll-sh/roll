@@ -1,6 +1,6 @@
 //! ANALYZE, CHECK, OPTIMIZE and REPAIR TABLE, and the statistics the planner goes by.
 
-use crate::api::Sink;
+use crate::api::{Column, ColumnFlags, Sink};
 use crate::catalog::{IndexKind, Relation, Stats, Table, keys};
 use crate::error::from_store;
 use crate::names::{Mode, Name};
@@ -9,7 +9,7 @@ use crate::statement::text_column;
 use kv_store::{Db, KeyRange, ScanOptions, Span, TxOptions};
 use mysql_parser::ast::{MaintenanceTask as T, TableMaintenance};
 use mysql_types::codec::encode_key;
-use mysql_types::{Error, Result, Value};
+use mysql_types::{Error, Kind, Result, Type, Value};
 use std::sync::Arc;
 
 /// Entries of an index that are looked at: enough for a guess, and a fraction of a second.
@@ -71,7 +71,7 @@ pub async fn sample(db: &Db, t: &Table, most: usize) -> Result<Stats> {
         let scale = if seen < most { 1.0 } else { (rows as f64 / seen as f64).max(1.0) };
         out.distinct.insert(i.id, distinct.into_iter().map(|d| if d as usize * 10 > seen { d as f64 * scale } else { d as f64 }).collect());
     }
-    tx.rollback().await;
+    tx.rollback().await.map_err(from_store)?;
     Ok(out)
 }
 
@@ -124,7 +124,16 @@ impl Session {
                 _ => say("status", "OK"),
             }
         }
-        let columns = [("Table", 128), ("Op", 10), ("Msg_type", 10), ("Msg_text", 98304)].map(|(n, w)| text_column(n, w));
-        self.table(&columns, rows, more, sink).await
+        self.table(&answer(), rows, more, sink).await
     }
+}
+
+/// The columns that maintenance answers.
+pub fn answer() -> [Column; 4] {
+    let mut columns = [("Table", 128), ("Op", 10), ("Msg_type", 10), ("Msg_text", 393_216)].map(|(n, w)| text_column(n, w));
+    columns.iter_mut().for_each(|c| c.flags.set(ColumnFlags::NOT_NULL, false));
+    // As many bytes as characters four times over: more than a VARCHAR has.
+    let text = &mut columns[3];
+    text.ty = Type::string(Kind::MediumText, text.ty.length, text.ty.collation);
+    columns
 }

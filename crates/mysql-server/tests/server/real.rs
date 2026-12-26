@@ -20,7 +20,7 @@ async fn node_with(options: kv_store::StoreOptions) -> (Arc<Node<Mysql>>, Arc<Lo
     for db in ["mysql/my-1", "mysql/my-2"] {
         store.create(db, Duration::from_secs(3600)).await.unwrap();
     }
-    let node = Node::new(quick(), Arc::new(Users::default()), Mysql { store, work: mysql_engine::Work::new(Default::default()) });
+    let node = Node::new(quick(), Arc::new(Users::default()), Mysql { store, work: mysql_engine::Work::new(mysql_engine::WorkOptions::new(std::env::temp_dir())).unwrap() });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(node.clone().serve_listener(listener, None));
@@ -181,7 +181,6 @@ async fn a_kill_is_never_lost() {
 
 /// "A transaction nobody uses for ten minutes is rolled back: it would keep the database awake."
 #[tokio::test]
-#[ignore = "the session still counts a transaction as open that the store ended: mysql-engine's transactions"]
 async fn a_forgotten_transaction_of_the_real_engine_lets_its_database_go() {
     let (node, _log, addr) = node_with(kv_store::StoreOptions { tx_idle: Duration::from_millis(300), ..Default::default() }).await;
     let mut c = Client::connect(addr, "app.my-1").await;
@@ -195,7 +194,6 @@ async fn a_forgotten_transaction_of_the_real_engine_lets_its_database_go() {
 
 /// A user who may only read can't keep the others from writing.
 #[tokio::test]
-#[ignore = "FLUSH TABLES WITH READ LOCK asks for no privilege yet"]
 async fn a_reader_cant_stop_every_write() {
     let (_node, _log, addr) = node().await;
     let (mut a, mut r) = (Client::connect(addr, "app.my-1").await, Client::connect(addr, "reader.my-1").await);

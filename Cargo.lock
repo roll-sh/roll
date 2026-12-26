@@ -1827,6 +1827,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "budget"
+version = "0.1.0"
+dependencies = [
+ "parking_lot",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "built"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6161,6 +6170,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "axum",
+ "budget",
  "code-sql",
  "futures",
  "hex",
@@ -6196,6 +6206,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.22.1",
+ "budget",
  "bytes",
  "futures",
  "kv-store",
@@ -6242,6 +6253,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "budget",
  "bytes",
  "futures",
  "hex",
@@ -9208,6 +9220,7 @@ dependencies = [
  "roll-tls",
  "serde",
  "serde_json",
+ "socket2 0.6.5",
  "tempfile",
  "tokio",
  "tokio-rustls 0.26.6",
@@ -9598,6 +9611,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "bcrypt",
+ "budget",
  "bytes",
  "chrono",
  "clap",
@@ -11427,11 +11441,13 @@ name = "sqlite-worker"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "budget",
  "bytes",
  "cc",
  "futures",
  "libc",
  "libsqlite3-sys",
+ "mimalloc",
  "object_store",
  "parking_lot",
  "pg-storage",

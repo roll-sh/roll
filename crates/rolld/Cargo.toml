@@ -41,6 +41,7 @@ libmimalloc-sys.workspace = true
 mimalloc.workspace = true
 mq-amqp.workspace = true
 kv-store = { path = "../kv-store" }
+budget = { path = "../budget" }
 mysql-control = { path = "../mysql-control" }
 mysql-engine = { path = "../mysql-engine" }
 mysql-server = { path = "../mysql-server" }

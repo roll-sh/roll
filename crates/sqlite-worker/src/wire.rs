@@ -22,7 +22,7 @@ pub(crate) const MAX_NAMES: usize = 96 << 10;
 pub(crate) const MAX_ERROR: usize = 4 << 10;
 /// Rows come in frames of up to this size.
 pub(crate) const FRAME: usize = 64 << 10;
-/// The largest row, and the largest answer that is gathered before it's told.
+/// The largest row, and the largest answer that is gathered before it's told, on a node with room for that.
 pub(crate) const MAX_ROW: usize = 32 << 20;
 /// The most columns that SQLite can be built with.
 const MAX_COLUMNS: usize = 32767;

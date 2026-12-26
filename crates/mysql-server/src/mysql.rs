@@ -77,12 +77,12 @@ impl Sleepers for Others {
 }
 
 impl Room for Others {
-    fn take(&self, n: usize, must: bool) -> bool {
-        self.0.take(n as u64, must)
+    fn hold(&self) -> budget::Hold {
+        self.0.hold()
     }
 
-    fn give(&self, n: usize) {
-        self.0.give(n as u64)
+    fn who(&self) -> budget::Who {
+        self.0.who()
     }
 }
 
@@ -176,6 +176,7 @@ fn bits(s: Status) -> u16 {
         | bit(s.more_results, status::MORE_RESULTS)
         | bit(s.no_backslash_escapes, status::NO_BACKSLASH_ESCAPES)
         | bit(s.no_index_used, status::NO_INDEX_USED)
+        | bit(s.out_params, status::PS_OUT_PARAMS)
         | bit(s.no_good_index_used, status::NO_GOOD_INDEX_USED)
 }
 
@@ -406,6 +407,7 @@ impl Sink for ToClient<'_, '_> {
     }
 
     async fn rows(&mut self, rows: &[Vec<Value>]) -> mysql_types::Result<()> {
+        self.out.given(rows.iter().flatten().map(Value::heap_size).sum());
         for row in rows {
             // A TIMESTAMP comes as a date and time in the session's zone.
             let (columns, zone, as_binary) = (&self.columns, &Zone::utc(), self.out.binary());
@@ -421,6 +423,7 @@ impl Sink for ToClient<'_, '_> {
             })?;
             self.out.room().await.map_err(gone)?;
         }
+        self.out.given(0);
         Ok(())
     }
 

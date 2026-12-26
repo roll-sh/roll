@@ -43,10 +43,10 @@ struct Room {
     workers: sqlite_worker::Share,
     /// Each of roll sqlite's pages, roll mysql's blocks, and its commits that aren't in tables yet.
     cache: usize,
-    /// What roll mysql's statements sort and keep rows in, all together; past its part a statement goes to disk.
-    work: usize,
-    /// What the connections of one mysql database may hold.
-    mysql_database: u64,
+    /// What roll mysql's connections, sessions and statements hold; past its part a statement goes to disk.
+    mysql: budget::Share,
+    /// Its sessions that sleep.
+    mysql_asleep: budget::Share,
 }
 
 impl Room {
@@ -54,13 +54,16 @@ impl Room {
         let mb = memory_mb as usize;
         let node = (mb / 12).clamp(256, 1024);
         let database = (node / 4).max(128);
+        let mysql = (mb / 16).clamp(192, 2048);
+        let mysql_database = (mysql / 4).clamp(96, 192);
+        let asleep = (mb / 64).clamp(32, 512);
         let workers = (mb / 8 / WORKER_MB).clamp(16, 512);
         Room {
             clients: sqlite_worker::Share { node: node << 20, owner: (node / 2).max(database) << 20, database: database << 20 },
             workers: sqlite_worker::Share { node: workers, owner: (workers / 4).max(4), database: 4 },
             cache: (mb / 48).clamp(32, 256) << 20,
-            work: (mb / 16).clamp(128, 1024) << 20,
-            mysql_database: ((mb / 32).clamp(64, 256) as u64) << 20,
+            mysql: budget::Share { node: mysql << 20, owner: (mysql / 8).max(mysql_database) << 20, database: mysql_database << 20 },
+            mysql_asleep: budget::Share { node: asleep << 20, owner: (asleep / 8).max(8) << 20, database: (asleep / 16).max(8) << 20 },
         }
     }
 }
@@ -95,7 +98,12 @@ impl Databases {
         let node = if clustered { cluster.node_id().to_string() } else { args.node.clone() };
         let log = Log::start(&node, pg_storage::Objects::new(storage)?, LogConfig::default()).await?;
         // (Where the kernel doesn't say: a developer's machine.)
-        let room = Room::of(crate::supervise::total_memory_mb().unwrap_or(16 << 10));
+        let memory = crate::supervise::total_memory_mb().unwrap_or(16 << 10);
+        // (8 GB, as a machine with so much says it.)
+        if memory < 7_000 {
+            tracing::warn!(memory_mb = memory, "roll sqlite and roll mysql need a node of 8 GB: with less, a few clients can take the room for all large answers, and those are smaller (docs/databases/README.md)");
+        }
+        let room = Room::of(memory);
         let domain = |product: &str| args.edge.enabled.then(|| args.edge.hostnames().product_domain(product));
         let region = if args.edge.enabled { args.edge.region.as_str() } else { "local" };
 
@@ -122,16 +130,14 @@ impl Databases {
             let scratch = home.join("mysql-scratch");
             std::fs::create_dir_all(&scratch)?;
             let disk = args.mysql_scratch_mb << 20;
+            let part = |node: u64, of: u64| budget::Share { node: node as usize, owner: (node / of) as usize, database: (node / of) as usize };
             let work = mysql_engine::Work::new(mysql_engine::WorkOptions {
-                memory: room.work,
-                statement_memory: (room.work / 8).min(32 << 20),
-                statement_most: (room.work / 2).min(256 << 20),
-                database_memory: (room.work / 2).min(384 << 20),
-                dir: Some(scratch.clone()),
-                disk,
-                statement_disk: disk / 2,
-                database_disk: disk / 2,
-            });
+                disk: part(disk, 4),
+                statement_memory: (room.mysql.database / 6).min(32 << 20),
+                statement_most: room.mysql.database,
+                statement_disk: disk / 4,
+                ..mysql_engine::WorkOptions::new(&scratch)
+            })?;
             let options = kv_store::StoreOptions { spill_bytes: disk / 2, spill_bytes_all: disk, cache_bytes: room.cache, memtables_bytes: room.cache, disk_cache: Some((home.join("mysql-cache"), args.mysql_cache_mb << 20)), spill_dir: Some(home.join("mysql-spill")), ..Default::default() };
             let store = kv_store::Store::new(log.clone(), options)?;
             let address = match domain("mysql") {
@@ -139,12 +145,15 @@ impl Databases {
                 None => mysql_control::Address::Shared { host: args.public_host.clone(), port: args.mysql.port(), tls: false },
             };
             // Behind the edge passwords and data only go over TLS.
-            let cfg = mysql_server::Config { domain: domain("mysql"), require_tls: args.edge.enabled, scratch, scratch_bytes: disk / 2, memory_bytes: room.mysql_database, ..Default::default() };
+            let cfg = mysql_server::Config { domain: domain("mysql"), require_tls: args.edge.enabled, scratch, cursors: part(disk / 2, 8), memory: budget::Budget::new(room.mysql), asleep: room.mysql_asleep, ..Default::default() };
             let users = mysql_control::users::Users::open(catalog.clone(), address.clone())?;
             let engine = mysql_control::engine::Engine::start(log.clone(), store, work, cfg, catalog.clone(), usage.clone(), users);
             mysql_front = Some(Front::new(&engine, clustered.then(|| cluster.clone()))?);
             mysql_listener = Some(crate::listen::bind(args.mysql)?);
-            Some(Mysql::new(catalog, usage, log.clone(), engine, region, address)?)
+            let mysql = Mysql::new(catalog, usage, log.clone(), engine.clone(), region, address)?;
+            let control = Arc::downgrade(&mysql.control);
+            engine.paid_by(move |id| control.upgrade().map_or_else(|| tenant_control::Payer { account: id.into(), percent: 100 }, |c| c.payer(id)));
+            Some(mysql)
         } else {
             None
         };
@@ -395,8 +404,9 @@ mod tests {
     fn what_a_node_gives_away_fits_it() {
         for mb in [3_800, 8_000, 16_000, 64_000] {
             let r = Room::of(mb);
-            let all = (r.clients.node >> 20) + r.workers.node * WORKER_MB + 3 * (r.cache >> 20) + (r.work >> 20);
+            let all = (r.clients.node >> 20) + r.workers.node * WORKER_MB + 3 * (r.cache >> 20) + (r.mysql.node >> 20) + (r.mysql_asleep.node >> 20);
             assert!(all as u64 <= mb * 35 / 100, "{all} MB of {mb}");
+            assert!(r.mysql.database >= 96 << 20 && r.mysql.owner >= r.mysql.database && r.mysql.node >= 2 * r.mysql.owner);
             // The largest request there is, with its values and its answer.
             assert!(r.clients.database >= 128 << 20 && r.clients.owner >= r.clients.database && r.clients.node >= r.clients.owner);
         }

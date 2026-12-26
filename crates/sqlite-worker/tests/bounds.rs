@@ -161,6 +161,49 @@ async fn large_answers_take_turns() {
     run(&mut beside, "COMMIT").await.unwrap();
 }
 
+/// Clients who read slowly don't keep all the others from large answers, nor those who wait for that from smaller ones.
+#[tokio::test(flavor = "multi_thread")]
+async fn slow_readers_leave_room_for_other_answers() {
+    let _turn = TURN.lock().await;
+    async fn answer(db: &Arc<Db>, rows: usize, time_ms: u64) -> Result<Answer, String> {
+        let mut c = db.connect().await.map_err(|e| e.to_string())?;
+        let sql = format!("WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < {rows}) SELECT zeroblob(750000) FROM s");
+        c.execute(Statement::new(sql, vec![]), Bounds { time_ms, truncate: true, ..BOUNDS }).await.map_err(|e| e.to_string())
+    }
+    // Nodes of 4 GB and of 8 GB, as rolld sizes them. On the first two owners are slow (it's less than a node needs); on the
+    // second as many as get a place.
+    for (node, slow) in [(316, 2), (666, 20)] {
+        let pool = pool(|c| c.memory = Share { node: node << 20, owner: (node / 2) << 20, database: (node / 4).max(128) << 20 });
+        let open = async |owner: &str| Db::open_of(&pool, Who::new(owner, owner), common::database().await, |_| {}).unwrap();
+        let mut held = vec![];
+        while held.len() < slow {
+            match answer(&open(&format!("s{}", held.len())).await, 28, 3000).await {
+                Ok(a) => held.push(a),
+                Err(_) => break,
+            }
+        }
+        println!("answers: {node} MB: {} owners hold answers of {} rows of 1 MB", held.len(), held[0].rows.len());
+        assert!((2..12).contains(&held.len()) && held[0].rows.len() >= 5);
+        let z = open("z").await;
+        if slow == 2 {
+            assert_eq!(answer(&z, 5, 5000).await.map(|a| a.rows.len()), Ok(5));
+        }
+        // Others want as much, and hold what is smaller while they wait.
+        let mut waiting = tokio::task::JoinSet::new();
+        for i in 0..20 {
+            let db = open(&format!("o{i}")).await;
+            waiting.spawn(async move { answer(&db, 28, 15_000).await.map(|_| ()) });
+        }
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        while waiting.try_join_next().is_some() {}
+        let wait = waiting.len();
+        let (one, small) = (answer(&z, 1, 3000).await.map(|a| a.rows.len()), run(&mut z.connect().await.unwrap(), "SELECT 1").await.map(|a| a.rows.len()));
+        println!("answers: {node} MB: {wait} more wait; one of 1 MB: {one:?}, SELECT 1: {small:?}");
+        assert!(one.is_ok() && small.is_ok() && (slow == 2 || wait >= 3));
+        waiting.abort_all();
+    }
+}
+
 /// One for which there is no room in time ends alone, with the connection it's on.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_answer_without_room_costs_only_its_connection() {

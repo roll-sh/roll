@@ -264,6 +264,24 @@ pub fn cursor(b: &[u8]) -> R<(Option<String>, BatchIn)> {
     Ok((baton, batch))
 }
 
+/// Which request a `ClientMsg` is, whatever it asks for.
+pub fn request_id(b: &[u8]) -> Option<i32> {
+    let mut id = None;
+    let read = fields(b, |n, f| {
+        if n != 2 {
+            return Ok(());
+        }
+        id = Some(0);
+        fields(f.bytes()?, |n, f| {
+            if n == 1 {
+                id = Some(f.int()?);
+            }
+            Ok(())
+        })
+    });
+    read.ok().and(id)
+}
+
 /// `ClientMsg`.
 pub fn message(b: &[u8]) -> R<Message> {
     let mut m = None;

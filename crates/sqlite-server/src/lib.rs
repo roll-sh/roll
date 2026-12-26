@@ -22,6 +22,7 @@ pub use copy::{DumpFormat, dump, import};
 pub use query::{Query, QueryAnswer, QueryError, Statement, query};
 
 use axum::Router;
+use futures::StreamExt;
 use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::{FromRequestParts, Request};
 use axum::http::request::Parts;
@@ -29,7 +30,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde_json::json;
-use sqlite_worker::{Budget, Db, Full, Hold, Pool, Share, Who};
+use sqlite_worker::{Awake, Budget, Full, Hold, Pool, Share, Who};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -52,7 +53,7 @@ pub struct Caller {
 pub trait Database: Send + Sync + 'static {
     /// The same for every caller of the same database.
     fn id(&self) -> &str;
-    /// Whoever pays for it, the same for all their databases: together they have a share of the node ([`Config`]). [`Db::open_of`]
+    /// Whoever pays for it, the same for all their databases: together they have a share of the node ([`Config`]). [`sqlite_worker::Db::open_of`]
     /// is given the same owner and id.
     fn owner(&self) -> &str {
         self.id()
@@ -61,10 +62,10 @@ pub trait Database: Send + Sync + 'static {
     fn percent(&self) -> u8 {
         100
     }
-    /// The database, woken if it's asleep. What is done with it is counted there ([`Db::open`]'s `meter`). It stays open while a connection of it is held, not while this is.
+    /// The database, woken if it's asleep. What is done with it is counted there ([`sqlite_worker::Db::open`]'s `meter`). It stays open while this or a connection of it is held.
     ///
     /// Among several nodes this one has the database's lease then, taken now if nobody had it; or this is refused.
-    async fn open(&self) -> Result<Arc<Db>, Refused>;
+    async fn open(&self) -> Result<Awake, Refused>;
     /// The number of the lease under which this node serves it (its epoch), as far as the node knows without asking anybody. `None`:
     /// it has none any more. Another node may have newer commits then, so nothing that was read here may be told. Asked just before
     /// every answer of a stream goes out, on a WebSocket or over HTTP, and every piece of a cursor's.
@@ -74,6 +75,11 @@ pub trait Database: Send + Sync + 'static {
 }
 
 /// Why a request isn't served: an HTTP status, a code for programs and a sentence for people.
+///
+/// **The rule for every error, here and in Hrana's answers:** a client may do again what it's told wasn't done. So `busy` and
+/// `unavailable` are only said of what didn't run and left nothing. Once something of a request was committed, an error is about
+/// one statement and says what became of the others (`Stream::failed`), or it's `uncertain`; and what is told after a commit comes
+/// from the commit, never from something that can still fail.
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 #[error("{message}")]
 pub struct Refused {
@@ -175,9 +181,9 @@ struct Entered {
 }
 
 impl Intake {
-    /// `run` a request for `who`'s database, once its body is here if that has at most `kept` bytes; a longer one, or one that
-    /// doesn't say how long it is, stays a stream for `run` to read (an import), or to be sent on. The request keeps its place
-    /// until its client has the answer, or doesn't read on. One that came through here already just runs.
+    /// `run` a request for `who`'s database, once its body is here if that has at most `kept` bytes, whether it says so or not. Of a
+    /// longer one `run` gets a stream (for an import, or to send it on), which is counted and has its time too. The request keeps its
+    /// place until its client has the answer, or doesn't read on. One that came through here already just runs.
     pub async fn enter<F: Future<Output = Response>>(&self, who: &Who, kept: usize, req: Request, run: impl FnOnce(Request) -> F) -> Response {
         if req.extensions().get::<Entered>().is_some() {
             return run(req).await;
@@ -187,32 +193,78 @@ impl Intake {
             Err(full) => return Refused::from(full).into_response(),
         };
         let (mut parts, mut body) = req.into_parts();
-        let whole = body.size_hint().exact().is_some_and(|n| n <= kept as u64);
-        if whole {
-            body = match self.body(who, body, kept).await {
-                Ok((bytes, hold)) => Bytes::from_owner(Held(bytes, hold)).into(),
+        let says = body.size_hint().exact();
+        let mut whole = false;
+        body = if says.is_some_and(|n| n > kept as u64) {
+            self.longer(who, None, body)
+        } else {
+            match self.gather(who, &mut body, kept).await {
+                Ok((bytes, hold, true)) => {
+                    whole = true;
+                    if says.is_none() {
+                        parts.headers.remove(header::TRANSFER_ENCODING);
+                        parts.headers.insert(header::CONTENT_LENGTH, bytes.len().into());
+                    }
+                    Bytes::from_owner(Held(bytes, hold)).into()
+                }
+                Ok((bytes, hold, false)) => self.longer(who, Some(Bytes::from_owner(Held(bytes, hold))), body),
                 Err(e) => return e.into_response(),
-            };
-        }
+            }
+        };
         parts.extensions.insert(Entered { whole });
         let answer = run(Request::from_parts(parts, body)).await;
         out::relayed(answer, place, Instant::now() + self.answer_time, self.read_time)
     }
 
+    /// A body that goes on as it comes, after its `first` bytes: each piece is counted for as long as anything has it.
+    fn longer(&self, who: &Who, first: Option<Bytes>, body: Body) -> Body {
+        use http_body_util::BodyExt;
+        let (memory, who, wait, until) = (self.memory.clone(), who.clone(), self.body_time, Instant::now() + self.answer_time);
+        let rest = futures::stream::unfold(Some(body), move |body| {
+            let (memory, who) = (memory.clone(), who.clone());
+            async move {
+                let mut body = body?;
+                loop {
+                    let data = match tokio::time::timeout_at(until, body.frame()).await {
+                        Ok(None) => return None,
+                        Ok(Some(Ok(frame))) => frame.into_data(),
+                        Ok(Some(Err(e))) => return Some((Err(std::io::Error::other(e)), None)),
+                        Err(_) => return Some((Err(std::io::Error::other("the body took too long to arrive")), None)),
+                    };
+                    let Ok(data) = data else { continue };
+                    return match memory.wait(&who, data.len(), until.min(Instant::now() + wait)).await {
+                        Ok(hold) => Some((Ok(Bytes::from_owner(Held(data, hold))), Some(body))),
+                        Err(full) => Some((Err(std::io::Error::other(full)), None)),
+                    };
+                }
+            }
+        });
+        Body::from_stream(futures::stream::iter(first.map(Ok)).chain(rest))
+    }
+
+    /// A body of at most `most` bytes.
     async fn body(&self, who: &Who, mut body: Body, most: usize) -> Result<(Bytes, Hold), Refused> {
+        match self.gather(who, &mut body, most).await? {
+            (bytes, hold, true) => Ok((bytes, hold)),
+            _ => Err(Refused::too_large("the request", most)),
+        }
+    }
+
+    /// What there is of a body, up to its end (`true`) or until it's more than `most` bytes.
+    async fn gather(&self, who: &Who, body: &mut Body, most: usize) -> Result<(Bytes, Hold, bool), Refused> {
         use http_body_util::BodyExt;
         let until = Instant::now() + self.body_time;
         let says = body.size_hint().exact().and_then(|n| usize::try_from(n).ok()).unwrap_or(usize::MAX);
-        let (mut all, mut held) = (Vec::new(), self.memory.take(who, 0)?);
+        let (mut all, mut held, mut whole) = (Vec::new(), self.memory.take(who, 0)?, false);
         loop {
             let frame = tokio::time::timeout_at(until, body.frame()).await.map_err(|_| Refused::late("the request's body took too long to arrive"))?;
-            let Some(frame) = frame else { break };
+            let Some(frame) = frame else {
+                whole = true;
+                break;
+            };
             let Ok(frame) = frame else { return Err(Refused::invalid("the request's body didn't arrive whole")) };
             let Ok(data) = frame.into_data() else { continue };
             let length = all.len() + data.len();
-            if length > most {
-                return Err(Refused::too_large("the request", most));
-            }
             if length > held.size() {
                 // (The buffer grows by half each time, up to what was announced: never by that alone.)
                 let size = length.max((held.size() / 2 * 3).min(says).min(most));
@@ -220,10 +272,13 @@ impl Intake {
                 all.reserve_exact(size - all.len());
             }
             all.extend_from_slice(&data);
+            if length > most {
+                break;
+            }
         }
         all.shrink_to_fit();
         held.shrink_to(all.len());
-        Ok((all.into(), held))
+        Ok((all.into(), held, whole))
     }
 }
 
@@ -246,12 +301,12 @@ impl<T: Sync> FromRequestParts<T> for Door {
 pub struct Config {
     /// The largest body of a request, and message of a WebSocket. Not of an import, whose size only the database's bounds.
     pub body_bytes: usize,
-    /// The most that one answer takes.
+    /// The most that one answer takes. (Less on a small node: see [`Server::new`].)
     pub answer_bytes: usize,
 
     /// Until when a request's body has to be here.
     pub body_time: Duration,
-    /// How long a client may leave a piece of its answer unread.
+    /// How long a client may leave a piece of its answer unread. All of it has a second more for each megabyte.
     pub read_time: Duration,
     pub statement_time: Duration,
     /// How long the statements of one request may run together.
@@ -329,8 +384,9 @@ impl Caller {
 }
 
 impl Server {
-    /// `pool`: where the databases' workers are from.
-    pub fn new(databases: Arc<dyn Databases>, pool: &Pool, cfg: Config) -> Arc<Self> {
+    /// `pool`: where the databases' workers are from. An answer is never larger than it has room for.
+    pub fn new(databases: Arc<dyn Databases>, pool: &Pool, mut cfg: Config) -> Arc<Self> {
+        cfg.answer_bytes = cfg.answer_bytes.min(pool.limits().answer_bytes as usize);
         Arc::new(Server {
             databases,
             memory: pool.memory().clone(),

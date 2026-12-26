@@ -1,6 +1,6 @@
 //! A database in use, and its connections.
 
-use crate::budget::{Budget, Full, Hold, Who};
+use budget::{Budget, Full, Hold, Who};
 use crate::control::Order;
 use crate::process::{Pool, Worker};
 use crate::store::{self, Snapshot, Writer};
@@ -47,8 +47,8 @@ pub enum Error {
     /// database, maybe with it. Never a reason to do the same again without looking.
     #[error("the last changes weren't confirmed by object storage: whether they are kept isn't known, so look before you make them again")]
     Unsure,
-    /// (What went wrong is for roll's log, not for clients: see [`Error::source`](std::error::Error::source).)
-    #[error("the database can't be started right now: try again in a moment")]
+    /// No statement of any database runs here until that is put right.
+    #[error("the database can't be started on this node: SQLite's process doesn't run: {0}")]
     Start(#[source] io::Error),
     #[error("{}", say(.0))]
     Storage(#[source] store::Error),
@@ -66,7 +66,8 @@ fn say(e: &store::Error) -> String {
     use store::Error::*;
     match e {
         Busy | Stale | TooBig => e.to_string(),
-        Fenced | Closed => "the database is moving to another node: try again in a moment".into(),
+        Fenced | Closed => "the database is moving to another node".into(),
+        Unknown => "the database moved to another node: the last change may be kept or not, look before you make it again".into(),
         NotFound | Exists | OutOfHistory(_) | Invalid(_) | Corrupt(_) | Storage(_) => "the database's storage doesn't work right now: whether the last change is kept isn't known".into(),
     }
 }
@@ -109,6 +110,8 @@ struct In {
     snapshots: BTreeMap<Version, Snapshot>,
     next: u64,
     users: usize,
+    /// How many keep it awake without using it yet ([`Awake`]).
+    awake: usize,
     last_used: Instant,
     closed: bool,
 }
@@ -137,7 +140,7 @@ impl Db {
     /// front of it holds for its clients is counted under the same names.)
     pub fn open_of(pool: &Arc<Pool>, who: Who, store: store::Db, meter: impl Fn(Used) + Send + Sync + 'static) -> Result<Arc<Self>, Error> {
         let newest = store.snapshot()?;
-        let state = In { worker: None, idle: vec![], snapshots: BTreeMap::from([(newest.version(), newest)]), next: 1, users: 0, last_used: Instant::now(), closed: false };
+        let state = In { worker: None, idle: vec![], snapshots: BTreeMap::from([(newest.version(), newest)]), next: 1, users: 0, awake: 0, last_used: Instant::now(), closed: false };
         let slots = Arc::new(Semaphore::new(pool.cfg.limits.connections as usize));
         Ok(Arc::new(Db { pool: pool.clone(), who, store, slots, state: Mutex::new(state), starting: Arc::default(), commits: Default::default(), used: Notify::new(), meter: Box::new(meter) }))
     }
@@ -163,6 +166,18 @@ impl Db {
 
     pub fn limits(&self) -> &crate::Limits {
         &self.pool.cfg.limits
+    }
+
+    /// Keep it open for whoever is about to connect.
+    pub fn awake(self: &Arc<Self>) -> Result<Awake, Error> {
+        let mut s = self.state.lock();
+        if s.closed {
+            return Err(Error::Closed);
+        }
+        s.awake += 1;
+        drop(s);
+        self.used.notify_waiters();
+        Ok(Awake(self.clone()))
     }
 
     /// A connection of one's own, with no transaction open.
@@ -226,7 +241,7 @@ impl Db {
             let used = self.used.notified();
             let (users, last) = {
                 let s = self.state.lock();
-                (s.users, s.last_used)
+                (s.users + s.awake, s.last_used)
             };
             if users > 0 {
                 used.await;
@@ -245,7 +260,7 @@ impl Db {
     /// End its worker and refuse connections from now on, unless it's in use. The store stays open.
     pub fn try_close(&self) -> bool {
         let mut s = self.state.lock();
-        if s.users > 0 {
+        if s.users + s.awake > 0 {
             return false;
         }
         s.closed = true;
@@ -300,6 +315,7 @@ impl Db {
         };
         let version = match writer.commit(pages, count).await {
             Ok(c) => c.version,
+            Err(e @ store::Error::Unknown) => return Err(unsure(e)),
             Err(e) => return Ok(Err(refused(e))),
         };
         (self.meter)(Used { commits: 1, ..Used::default() });
@@ -321,6 +337,27 @@ impl Db {
 fn unsure(e: store::Error) -> Error {
     tracing::warn!(error = %e, "whether a commit is stored isn't known");
     Error::Unsure
+}
+
+/// The database stays open while somebody has this ([`Db::awake`]): what finds it open can still connect a moment later. An import
+/// ([`Db::rewrite`]) doesn't wait for it.
+pub struct Awake(Arc<Db>);
+
+impl std::ops::Deref for Awake {
+    type Target = Arc<Db>;
+    fn deref(&self) -> &Arc<Db> {
+        &self.0
+    }
+}
+
+impl Drop for Awake {
+    fn drop(&mut self) {
+        let mut s = self.0.state.lock();
+        s.awake -= 1;
+        s.last_used = Instant::now();
+        drop(s);
+        self.0.used.notify_waiters();
+    }
 }
 
 /// Counts as using the database.
@@ -424,6 +461,8 @@ pub struct Conn {
     begun: Option<Hold>,
     /// The request that runs has handed a commit over.
     handed: bool,
+    /// The database's size in pages after its last commit.
+    pages: Option<u32>,
     /// Everything it read or wrote, and other connections before it.
     told: Told,
     /// When its worker is told to stop the request, and when it's ended because it didn't.
@@ -438,16 +477,30 @@ pub struct Conn {
 /// What a client can have heard of: the newest version that each connection made for it ([`Db::connect_for`]) read or wrote. They
 /// write it here themselves, so it stays whatever becomes of them.
 #[derive(Clone, Default)]
-pub struct Told(Arc<Mutex<Newest>>);
+pub struct Told(Arc<Mutex<Heard>>);
 
-/// (More than one if the database slept in between, and is another [`Db`] since.)
-type Newest = Vec<(Arc<Db>, Version)>;
+#[derive(Default)]
+struct Heard {
+    /// (More than one if the database slept in between, and is another [`Db`] since.)
+    newest: Vec<(Arc<Db>, Version)>,
+    committed: bool,
+}
 
 impl Told {
+    /// The client's next request begins.
+    pub fn begin(&self) {
+        self.0.lock().committed = false;
+    }
+
+    /// Whether something was committed since then: from there on "nothing was done" isn't true of the request.
+    pub fn committed(&self) -> bool {
+        self.0.lock().committed
+    }
+
     fn add(&self, db: &Arc<Db>, version: Version) {
         // (A worker can say anything. It has read nothing newer than what there is.)
         let version = version.min(db.state.lock().snapshots.last_key_value().map_or(0, |(v, _)| *v));
-        let mut all = self.0.lock();
+        let all = &mut self.0.lock().newest;
         match all.iter_mut().find(|(d, _)| Arc::ptr_eq(d, db)) {
             Some((_, newest)) => *newest = version.max(*newest),
             None => all.push((db.clone(), version)),
@@ -456,11 +509,11 @@ impl Told {
 
     /// Returns once all of it is stored: only then may the client hear of it.
     pub async fn settle(&self) -> Result<(), Error> {
-        let all = self.0.lock().clone();
+        let all = self.0.lock().newest.clone();
         for (db, version) in &all {
             db.stored(*version).await?;
         }
-        self.0.lock().retain(|(db, version)| !all.iter().any(|(d, v)| Arc::ptr_eq(d, db) && v >= version));
+        self.0.lock().newest.retain(|(db, version)| !all.iter().any(|(d, v)| Arc::ptr_eq(d, db) && v >= version));
         Ok(())
     }
 }
@@ -488,7 +541,7 @@ impl Conn {
     fn new(link: Link, user: User, slot: Option<OwnedSemaphorePermit>, told: Told) -> Self {
         let now = Instant::now();
         let state = State { autocommit: true, ..State::default() };
-        Conn { link: Some(link), writer: None, state, busy: false, began: now, counts: false, fresh: true, read_only: true, whole: false, room: 0, purse: None, step: 0, rows: Default::default(), begun: None, handed: false, told, stop_at: now, kill_at: now, stopped: false, user, slot }
+        Conn { link: Some(link), writer: None, state, busy: false, began: now, counts: false, fresh: true, read_only: true, whole: false, room: 0, purse: None, step: 0, rows: Default::default(), begun: None, handed: false, pages: None, told, stop_at: now, kill_at: now, stopped: false, user, slot }
     }
 
     /// How the last request left it.
@@ -496,7 +549,19 @@ impl Conn {
         self.state
     }
 
+    /// What its worker may use.
+    pub fn limits(&self) -> &crate::Limits {
+        self.user.0.limits()
+    }
+
+    /// The database's size in pages after the last commit that this connection made; `None`: it made none.
+    pub fn committed(&self) -> Option<u32> {
+        self.pages
+    }
+
+    /// Run a statement and gather its answer, which has at most `Limits::answer_bytes`.
     pub async fn execute(&mut self, statement: Statement, bounds: Bounds) -> Result<Answer, Error> {
+        let bounds = Bounds { answer_bytes: bounds.answer_bytes.min(self.limits().answer_bytes), ..bounds };
         self.start(statement, bounds).await?;
         let mut answer = Answer::default();
         loop {
@@ -578,9 +643,11 @@ impl Conn {
             return Ok(());
         }
         let db = &self.user.0;
-        let (step, (size, budget)) = db.pool.answers.iter().enumerate().skip(if has.is_some() { self.step + 1 } else { 0 }).find(|(_, (size, _))| *size >= n).ok_or(Error::Full(Full::Database))?;
-        let size = self.room.saturating_add(FRAME).min(*size).max(n);
-        self.purse = Some(budget.wait(&db.who, size, until).await?);
+        let next = if has.is_some() { self.step + 1 } else { 0 };
+        let (step, lane) = db.pool.answers.iter().enumerate().skip(next).find(|(_, lane)| lane.size >= n).ok_or(Error::Full(Full::Database))?;
+        let _waits = has.map(|_| lane.waiting.take(&db.who, 1)).transpose()?;
+        let size = self.room.saturating_add(FRAME).min(lane.size).max(n);
+        self.purse = Some(lane.room.wait(&db.who, size, until).await?);
         self.step = step;
         Ok(())
     }
@@ -769,6 +836,7 @@ impl Conn {
                         let answer = match user.0.commit(writer, base, count, &pages, in_use, raw).await? {
                             Ok(version) => {
                                 told.add(&user.0, version);
+                                told.0.lock().committed = true;
                                 ToWorker::Committed { version }
                             }
                             Err(message) => ToWorker::Refused { message },
@@ -779,6 +847,9 @@ impl Conn {
                     });
                     let (link, handed) = whole.await.map_err(|_| CRASHED)??;
                     (self.link, self.handed) = (Some(link), before || handed);
+                    if handed {
+                        self.pages = Some(count);
+                    }
                     continue;
                 }
                 FromWorker::Columns(columns) => {

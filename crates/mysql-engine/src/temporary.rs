@@ -8,6 +8,7 @@
 use crate::catalog::store::Change;
 use crate::catalog::{Relation, Table};
 use crate::error::from_store;
+use crate::kept::ENTRY;
 use crate::names::Name;
 use crate::session::Session;
 use mysql_types::Result;
@@ -20,6 +21,11 @@ pub struct Temporary(HashMap<Name, Arc<Relation>>);
 impl Temporary {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    /// The memory their definitions take, about.
+    pub fn size(&self) -> usize {
+        self.0.values().map(|r| if let Relation::Table(t) = &**r { size(t) } else { 0 }).sum()
     }
 
     pub fn get(&self, name: &Name) -> Option<&Arc<Relation>> {
@@ -35,8 +41,20 @@ impl Temporary {
 }
 
 impl Session {
+    /// Rows made for the statement that runs, under a name nobody can write; [`Session::forget_lent`] after it.
+    pub(crate) fn lend(&mut self, name: Name, made: Arc<Relation>) {
+        self.rights.own().write().unwrap().insert(name.clone());
+        self.temporary.0.insert(name, made);
+    }
+
+    pub(crate) fn forget_lent(&mut self, name: &Name) {
+        self.rights.own().write().unwrap().remove(name);
+        self.temporary.0.remove(name);
+    }
+
     /// A new one, still empty.
     pub(crate) async fn add_temporary(&mut self, name: Name, mut t: Table) -> Result<Arc<Table>> {
+        self.rest.set(self.rest.bytes() + size(&t))?;
         let engine = self.engine.clone();
         engine.catalog.sweep_temporary().await?;
         let change = engine.catalog.change()?;
@@ -76,6 +94,10 @@ impl Session {
             let _ = self.drop_temporary(&n).await;
         }
     }
+}
+
+fn size(t: &Table) -> usize {
+    8 * ENTRY + t.columns.len() * 3 * ENTRY
 }
 
 async fn forget(change: &mut Change<'_>, t: &Table) -> Result<()> {

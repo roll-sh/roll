@@ -39,7 +39,7 @@ fn probe(what: &str) -> String {
                 }
                 0
             }
-            "environment" => return std::env::vars().filter(|(k, _)| k != "TZ" && k != "ROLL_SQLITE_WORKER").map(|(k, _)| k).collect::<Vec<_>>().join(" "),
+            "environment" => return std::env::vars().filter(|(k, _)| !["TZ", "ROLL_SQLITE_WORKER", "MIMALLOC_ARENA_EAGER_COMMIT"].contains(&k.as_str())).map(|(k, _)| k).collect::<Vec<_>>().join(" "),
             _ => unreachable!(),
         }
     };
@@ -199,6 +199,22 @@ async fn a_worker_as_the_kernel_sees_it() {
             cfg
         });
         assert!(many.most_workers() < 512, "{}", many.most_workers());
+    }
+}
+
+/// Where a worker can't have what it needs, that is said before anybody's statement runs, and what it is.
+#[tokio::test]
+async fn a_node_where_workers_cannot_run_says_why() {
+    let me = std::env::current_exe().unwrap();
+    for (what, args, says) in [
+        // (Addresses for the program, and not for all of its threads.)
+        ("few addresses", vec!["-c".into(), format!("ulimit -v 500000; exec {} --exact sqlite_worker_process --nocapture --test-threads=1", me.display())], "threads can't be made"),
+        ("another program", vec!["-c".into(), "exit 3".into()], "exit status: 3"),
+    ] {
+        let pool = pool(|c| c.program = Program { path: "/bin/sh".into(), args: args.into_iter().map(std::ffi::OsString::from).collect() });
+        let e = open(&pool).await.connect().await.map(|_| ()).unwrap_err();
+        println!("{what}: {e}");
+        assert!(matches!(e, Error::Start(_)) && e.to_string().contains(says), "{what}: {e}");
     }
 }
 

@@ -192,6 +192,8 @@ fn the_parser_reads_what_the_server_reads() {
         for (s, was) in statements.iter().zip(record).filter(|(s, _)| !s.sql.is_empty() && !s.sql.starts_with("PREPARE")) {
             let mode = modes.entry(s.session.clone()).or_default();
             let refused = was.text.strip_prefix("  error 1064 42000 ").map(str::trim_end);
+            // (FULLTEXT's own language has syntax errors of its own, when it runs.)
+            let refused = refused.filter(|e| !e.starts_with("syntax error, unexpected"));
             let ours = mysql_parser::parse(s.sql.as_bytes(), mode).err();
             let said = ours.map(|e| target::escape(e.message.as_bytes()));
             read += 1;
@@ -446,6 +448,10 @@ fn status(wrong: &[Wrong], totals: &BTreeMap<String, usize>) -> String {
     // (Written down after `apps/run.sh check` and `drivers/run.sh` against mysql-server.)
     if let Ok(live) = std::fs::read_to_string(root().join("live.txt")) {
         let _ = write!(out, "\n### The programs themselves, on roll mysql\n\n```text\n{live}```\n");
+    }
+    // (And after `random.rs` ran at length.)
+    if let Ok(random) = std::fs::read_to_string(root().join("random.txt")) {
+        let _ = write!(out, "\n### Random queries\n\n```text\n{random}```\n");
     }
     out.push_str("\n| script | right | of | wrong columns only |\n| --- | ---: | ---: | ---: |\n");
     for (name, total) in totals {

@@ -203,7 +203,7 @@ impl Catalog {
         // A transaction of its own: the user's must not get its snapshot from a look at a name.
         let tx = self.db.begin(TxOptions::default()).map_err(from_store)?;
         let found = tx.get(key).await.map_err(from_store)?;
-        tx.rollback().await;
+        tx.rollback().await.map_err(from_store)?;
         found.map(|b| parse(&b)).transpose()
     }
 
@@ -220,7 +220,7 @@ impl Catalog {
                 out.push(parse(v)?);
             }
         }
-        tx.rollback().await;
+        tx.rollback().await.map_err(from_store)?;
         Ok(out)
     }
 
@@ -267,7 +267,7 @@ impl Change<'_> {
         self.link(&t, true).await?;
         // The same rows under the same indexes are there for a snapshot from before.
         let new_index = |o: &Table| t.indexes.iter().any(|i| !o.indexes.iter().any(|p| p.id == i.id));
-        if old.is_none_or(|o| o.id != t.id || new_index(o)) {
+        if old.is_none_or(|o| o.id != t.id || new_index(o) || o.partitioning != t.partitioning) {
             self.moved.push(name_of(&t));
         }
         self.put(t.schema.clone(), t.name.clone(), Relation::Table(Arc::new(t))).await
@@ -323,6 +323,11 @@ impl Change<'_> {
             self.drop_index(t.id, i.id)?;
         }
         Ok(())
+    }
+
+    /// Every row and index entry of a partition whose number nobody will use again.
+    pub fn drop_partition(&self, t: &Table, partition: u32) -> Result<()> {
+        t.indexes.iter().try_for_each(|i| self.tx.drop_range(&Span::prefix(crate::partitions::prefix(t.id, i.id, partition))).map_err(from_store))
     }
 
     pub fn drop_index(&self, table: u32, index: u32) -> Result<()> {

@@ -70,10 +70,21 @@ pub struct Parsed {
     pub next: Option<usize>,
 }
 
+/// A word of the language's own, reserved or not: the server prints a name like it in quotes in places.
+pub fn is_keyword(word: &str) -> bool {
+    keywords::Kw::find(word.as_bytes()).is_some()
+}
+
 /// Parses the first statement of `sql`. A server that takes several in one text runs this one, then
 /// parses `sql[next..]`: a syntax error stops only the statements from it on.
 pub fn parse(sql: &[u8], mode: &Mode) -> Result<Parsed, ParseError> {
-    parser::parse(sql, mode)
+    parser::parse(sql, mode, None)
+}
+
+/// [`parse`], asking `room` every 32 KB that the statement's tree grows by, about, whether there is
+/// memory for so many bytes: one letter of the text may become hundreds. 1041 if there isn't.
+pub fn parse_within(sql: &[u8], mode: &Mode, room: &mut dyn FnMut(usize) -> bool) -> Result<Parsed, ParseError> {
+    parser::parse(sql, mode, Some(room))
 }
 
 /// Calls `f`, which goes one level deeper into something, on more stack if little is left: levels are

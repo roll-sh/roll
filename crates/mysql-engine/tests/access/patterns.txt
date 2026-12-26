@@ -1,0 +1,37 @@
+# What the first run left open: a pattern that nobody wrote, whole texts out of an index, and whose rights a default has.
+root: create database app_x
+root: create database appzx
+root: create table app_x.t (a int)
+root: create table appzx.t (a int)
+root: insert into appzx.t values (1)
+root: create user chief, pal
+root: grant select on `app\_x`.* to chief with grant option
+chief: grant select on app_x.* to pal
+  ! 1044 42000 Access denied for user 'chief'@'%' to database 'app_x'
+chief/app_x: grant select on * to pal
+  ! 1044 42000 Access denied for user 'chief'@'%' to database 'app_x'
+root: show grants for pal
+  | GRANT USAGE ON *.* TO `pal`@`%`
+root: create database app
+root: create table app.t (id int primary key, secret varchar(100), fulltext key ft (secret))
+root: insert into app.t values (1, 'budget cuts in march'), (2, 'the merger plan')
+root: create user lim
+root: grant select (id) on app.t to lim
+lim: select id from app.t where match (secret) against ('me*' in boolean mode)
+  ! 1143 42000 SELECT command denied to user 'lim'@'localhost' for column 'secret' in table 't'
+lim: select id from app.t where match (secret) against ('"merger plan"' in boolean mode)
+  ! 1143 42000 SELECT command denied to user 'lim'@'localhost' for column 'secret' in table 't'
+root: create database mine
+root: create table app.pay (note varchar(20))
+root: insert into app.pay values ('salary')
+root: create user eve
+root: grant all on mine.* to eve
+eve: create table mine.got (note varchar(20))
+eve: create function mine.steal() returns int modifies sql data sql security invoker begin insert into mine.got select note from app.pay; return 1; end
+eve: create table mine.inbox (a int, b int default (mine.steal()))
+  ! 3770 HY000 Default value expression of column 'b' contains a disallowed function: `mine`.`steal`.
+eve: create trigger mine.g before insert on mine.inbox for each row set new.a = new.a
+  ! 1146 42S02 Table 'mine.inbox' doesn't exist
+root: insert into mine.inbox (a) values (1)
+  ! 1146 42S02 Table 'mine.inbox' doesn't exist
+eve: select note from mine.got

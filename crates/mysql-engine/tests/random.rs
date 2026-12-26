@@ -212,12 +212,15 @@ async fn minimise(sides: &mut Sides, setup: &[String], q: Query, itself: bool) -
     let with = |sql: String| Query { sql, fold, ordered, write };
     let (a, b) = sides.ask(&q).await;
     let what = class(&a, &b);
+    let was = if let Answer::Error(code, _) = &a { Some(*code) } else { None };
     let mut sql = q.sql;
     let sides = tokio::sync::Mutex::new(sides);
     let bad = async |q: &Query| {
         let mut sides = sides.lock().await;
         let (a, b) = sides.ask(q).await;
-        differ(&a, &b) && class(&a, &b) == what && (itself || sides.sure(q, &a).await)
+        // (Also the real server's side stays what it was: rows, or the same error.)
+        let code = |a: &Answer| if let Answer::Error(code, _) = a { Some(*code) } else { None };
+        differ(&a, &b) && class(&a, &b) == what && code(&a) == was && (itself || sides.sure(q, &a).await)
     };
     // The rows first: with fewer of them each try of the query is faster.
     let less = async |statements: Vec<String>, q: Query| {

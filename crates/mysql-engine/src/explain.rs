@@ -32,7 +32,7 @@ impl Session {
             }
             Some(ExplainFormat::Json) => Err(Error::unsupported("EXPLAIN FORMAT=JSON")),
             Some(ExplainFormat::Traditional) | None => {
-                let mut t = Lines { rows: vec![], next_id: 1 };
+                let mut t = Lines { rows: vec![], next_id: 1, partitions: Value::Null };
                 match &plan {
                     Some(q) => t.query(q, kind),
                     // An INSERT of values reads nothing.
@@ -78,12 +78,14 @@ impl Session {
 struct Lines {
     rows: Vec<Row>,
     next_id: u64,
+    /// Of the table whose line comes next.
+    partitions: Value,
 }
 
 impl Lines {
     /// `key`: possible_keys, key, key_len, ref.
     fn push(&mut self, id: u64, kind: &str, table: Value, access: &str, key: Vec<Value>, rows: Option<f64>, extra: String) {
-        let mut row = vec![Value::UInt(id), Value::str(kind), table, Value::Null, if access.is_empty() { Value::Null } else { Value::str(access) }];
+        let mut row = vec![Value::UInt(id), Value::str(kind), table, std::mem::replace(&mut self.partitions, Value::Null), if access.is_empty() { Value::Null } else { Value::str(access) }];
         row.extend(key);
         row.push(rows.map_or(Value::Null, |r| Value::UInt(r.max(1.0).round() as u64)));
         row.push(rows.map_or(Value::Null, |_| Value::str("100.00")));
@@ -153,6 +155,15 @@ impl Lines {
 
     fn scan(&mut self, s: &Scan, n: &Node, id: u64, kind: &str, mut notes: Vec<&'static str>) {
         let i = &s.table.indexes[s.index];
+        let own = s.table.parts(i);
+        let partitions = s.partitions.as_ref().map(|w| {
+            // Known now, or only when the row it is looked up for is.
+            let mut env = mysql_types::Env::default();
+            let given = w.values().into_iter().map(|e| crate::partitions::constant(e, &mut env)).collect();
+            let types: Vec<_> = s.table.columns.iter().filter_map(|c| c.ty.to_type().ok()).collect();
+            s.table.partitioning.as_ref().map_or(String::new(), |p| p.names(&w.ids(given, &types, &mut env)))
+        });
+        self.partitions = partitions.map_or(Value::Null, |p| Value::str(&p));
         let (access, used) = match &s.access {
             Access::Found(search) => {
                 let name = Value::str(&s.table.indexes[search.index].name);
@@ -161,7 +172,7 @@ impl Lines {
                 return self.push(id, kind, Value::str(&s.alias), "fulltext", key, Some(n.rows), notes.join("; "));
             }
             Access::Full if s.index == 0 => ("ALL", None),
-            Access::Full => ("index", Some(i.parts.len())),
+            Access::Full => ("index", Some(own.len())),
             Access::Points(p) if p.len() == 1 => {
                 let constant = p[0].iter().all(|e| e.slots().is_empty());
                 (if constant { "const" } else { "eq_ref" }, Some(p[0].len()))
@@ -177,7 +188,7 @@ impl Lines {
         let key = match used.filter(|_| !hidden) {
             None => vec![Value::Null; 4],
             Some(parts) => {
-                let length: u64 = i.parts.iter().take(parts).filter_map(|p| s.table.column_by_id(p.column).map(|c| (c, p))).map(|(c, p)| {
+                let length: u64 = own.iter().take(parts).filter_map(|p| s.table.column_by_id(p.column).map(|c| (c, p))).map(|(c, p)| {
                     let Ok(ty) = c.ty.to_type() else { return 0 };
                     let bytes = match (p.prefix, ty.max_bytes()) {
                         (Some(n), _) => n as u64 * ty.charset().max_len() as u64 + 2,

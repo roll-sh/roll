@@ -1,0 +1,11 @@
+2026-12-26, engine at 8366aee97c: 6,647 statements over random schemas (seeds from 21000, 22000 and 23000), each asked of MySQL 8.4.13 too.
+238 differ (3.6%); 10 more aren't counted, as MySQL answers them differently with its optimizer off.
+
+ 160  1235: an aggregate function of an outer query's columns alone isn't supported
+  49  collations: 1267, 1270 or 1271 on one side only
+  25  a wrong value: decimals of IF, CASE and COALESCE, BIT, YEAR, dates out of NULLIF
+   2  WRONG ROWS: a BIT inside CONCAT_WS compared as text; a YEAR given 0.5 (BIT and YEAR store a decimal cut off, not rounded)
+   1  affected rows of REPLACE
+   1  1093 is missing
+
+The run before, on d8789d39ec: 168 of 4,686 (3.6%).

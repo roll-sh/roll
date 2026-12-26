@@ -54,7 +54,7 @@ impl Shared {
         let soon = Duration::from_millis(300);
         let cfg = Config { sleep_after: soon, unload_after: soon, scratch: self.dir.path().into(), ..Default::default() };
         let users = Users::open(catalog.clone(), address.clone()).unwrap();
-        let engine = Engine::start(log.clone(), store, Work::new(WorkOptions { dir: Some(self.dir.path().into()), ..Default::default() }), cfg, catalog.clone(), usage.clone(), users);
+        let engine = Engine::start(log.clone(), store, Work::new(WorkOptions::new(self.dir.path())).unwrap(), cfg, catalog.clone(), usage.clone(), users);
         let front = Front::new(&engine, cluster.clone()).unwrap();
         let mysql = Mysql::new(catalog, usage, log, engine.clone(), "local", address).unwrap();
         if let Some(c) = cluster {
