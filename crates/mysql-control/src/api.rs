@@ -129,9 +129,13 @@ fn name_of(user: &str) -> &str {
     user.rsplit_once('@').map_or(user, |(name, _)| name)
 }
 
-async fn query(State(s): Me, Path(id): Path<String>, Body(b): Body<QueryBody>) -> Result<Json<Answer>> {
+/// SQL makes users too, with passwords the caller chose, who stay when the caller's token is gone: that
+/// takes `admin`, as it does on the users' own routes. The gate says through `Capable` who has it, and the
+/// engine holds everybody else's session to it.
+async fn query(State(s): Me, Path(id): Path<String>, ext: axum::http::Extensions, Body(b): Body<QueryBody>) -> Result<Json<Answer>> {
     let d = s.control.catalog.live(&id)?;
     let mut q = b.query()?;
+    q.accounts = roll_auth::Grant::on(&ext).is_none() || ext.get::<roll_auth::Capable>().is_some_and(|c| c.has(roll_auth::scope::Action::Admin));
     if q.statements.iter().any(|s| matches!(s.params, SqlParams::Names(_))) {
         return Err(Error::Invalid("params: a list, one value for each ? of the statement".into()));
     }

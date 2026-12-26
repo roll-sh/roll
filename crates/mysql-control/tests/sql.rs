@@ -85,3 +85,27 @@ async fn a_client_and_the_console_use_the_same_database_through_its_life() {
     let u = n.ok("GET", &format!("/v1/mysql/databases/{previous}/usage"), Value::Null).await;
     assert!(u["wakes"].as_i64() == Some(1) && u["queries"].as_i64() == Some(1), "{u}");
 }
+
+/// Whoever may only write to a database doesn't make people who may: not in plain SQL, and not through a
+/// program that runs with roll's own rights.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_who_administers_a_database_changes_its_users_in_sql() {
+    use mysql_control::Engine as _;
+    use mysql_control::sql::{Query, Statement};
+    let shared = Shared::new("mysql_accounts");
+    let n = shared.node("test", None).await;
+    let (id, _) = n.create("shop").await;
+    let d = n.mysql.control.catalog.live(&id).unwrap();
+    let run = async |accounts: bool, sql: &str| {
+        let q = Query { statements: vec![Statement::new(sql)], read_only: false, accounts, schema: Some("app".into()) };
+        n.engine.run(&d, q).await.map(drop).map_err(|e| e.to_string())
+    };
+    run(false, "CREATE TABLE t (a INT)").await.unwrap();
+    run(false, "CREATE PROCEDURE p() CREATE ROLE sneaky").await.unwrap();
+    for sql in ["CREATE ROLE r", "CALL p()", "GRANT SELECT ON app.* TO app", "SET GLOBAL partial_revokes = ON", "DROP USER app"] {
+        let e = run(false, sql).await.unwrap_err();
+        assert!(e.contains("Access denied"), "{sql}: {e}");
+    }
+    run(true, "CREATE ROLE r").await.unwrap();
+    run(true, "GRANT SELECT ON app.* TO r").await.unwrap();
+}

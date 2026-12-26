@@ -38,7 +38,7 @@ pub trait Engine: tenant_control::Engine {
             // (Backticks quote whatever the session's sql_mode says.)
             let quoted = |s: &str| format!("`{}`", s.replace('`', "``"));
             let drop = sql::Statement::new(format!("DROP USER {}@{}", quoted(name), quoted(host)));
-            self.run(d, Query { statements: vec![drop], read_only: false, schema: None }).await?;
+            self.run(d, Query { statements: vec![drop], read_only: false, accounts: true, schema: None }).await?;
             Ok(())
         })
     }
