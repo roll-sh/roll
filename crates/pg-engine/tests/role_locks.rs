@@ -268,6 +268,12 @@ fn who_may_not_name_a_role_waits_for_nobody() {
         }
         app.q("ROLLBACK");
     }
+    // Nor for the relation of a composite type that isn't theirs.
+    assert_eq!(admin.q("CREATE TYPE co AS (x int); BEGIN; ALTER TYPE co ADD ATTRIBUTE y int"), "");
+    for sql in ["DROP TYPE co", "ALTER TYPE co RENAME TO c2", "ALTER TYPE co OWNER TO low"] {
+        assert_eq!(low.q(sql), "42501", "{sql}");
+    }
+    admin.q("ROLLBACK");
     app.q("BEGIN; SET LOCAL ROLE app; CREATE TABLE work(a int)");
     assert_eq!(low.q("DROP ROLE app"), "42501");
     assert_eq!(admin.q("SET ROLE app; CREATE TABLE more(a int); RESET ROLE"), "");
@@ -477,5 +483,96 @@ fn a_wait_in_a_closing_database_is_shown() {
         assert_eq!(b.get(), "42704");
     });
     drop((a, b, sees));
+    e.shutdown();
+}
+
+/// A command locks the object it names before it asks for rights (get_object_address): who may not change it waits for who does,
+/// and is refused then. (A schema's or a type's RENAME locks only its row.)
+#[test]
+fn who_may_not_change_an_object_waits_for_it_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(dir.path());
+    let (a, b) = (Client::new(&e, 1, "postgres"), Client::new(&e, 2, "postgres"));
+    a.q("CREATE ROLE nobody; CREATE COLLATION cl FROM \"C\"; CREATE FOREIGN DATA WRAPPER fw; CREATE SERVER sv FOREIGN DATA WRAPPER fw;
+        CREATE FUNCTION fe() RETURNS event_trigger LANGUAGE plpgsql AS 'BEGIN END'; CREATE EVENT TRIGGER et ON sql_drop EXECUTE FUNCTION fe();
+        CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'; CREATE PUBLICATION pb; CREATE TABLE t (a int, b int);
+        CREATE STATISTICS st ON a, b FROM t; CREATE SCHEMA sc; CREATE TYPE e AS ENUM ('a')");
+    assert_eq!(b.q("SET ROLE nobody"), "");
+    for object in ["COLLATION cl", "FOREIGN DATA WRAPPER fw", "SERVER sv", "EVENT TRIGGER et", "FUNCTION f()", "PUBLICATION pb", "STATISTICS st", "SCHEMA sc", "TYPE e"] {
+        for second in [format!("ALTER {object} RENAME TO other"), format!("DROP {object}"), format!("COMMENT ON {object} IS 'x'")] {
+            a.q("BEGIN");
+            assert_eq!(a.q(format!("ALTER {object} RENAME TO mine").leak()), "", "{object}");
+            b.send(second.clone().leak());
+            if !matches!(object, "SCHEMA sc" | "TYPE e") {
+                b.waits(second.clone().leak());
+            }
+            a.q("ROLLBACK");
+            assert_eq!(b.get(), "42501", "{second}");
+        }
+    }
+    // A text search configuration's mappings meet its new owner in pg_shdepend, where the built-in superuser has no row.
+    a.q("CREATE ROLE other; CREATE TEXT SEARCH CONFIGURATION tc (COPY = simple)");
+    b.q("RESET ROLE");
+    const MAP: &str = "ALTER TEXT SEARCH CONFIGURATION tc ALTER MAPPING FOR word WITH english_stem";
+    const OWNER: &str = "ALTER TEXT SEARCH CONFIGURATION tc OWNER TO other";
+    for (owner, code) in [("postgres", ""), ("nobody", "XX000")] {
+        a.q(format!("ALTER TEXT SEARCH CONFIGURATION tc OWNER TO {owner}").leak());
+        for (first, second) in [(MAP, OWNER), (OWNER, MAP)] {
+            a.q("BEGIN");
+            assert_eq!(a.q(first), "", "{first}");
+            b.send("BEGIN");
+            assert_eq!(b.get(), "");
+            b.send(second);
+            if code.is_empty() {
+                assert_eq!(b.get(), "", "{owner}'s: {second}");
+                a.q("ROLLBACK");
+            } else {
+                b.waits(second);
+                a.q("COMMIT");
+                assert_eq!(b.get(), code, "{owner}'s: {second}");
+                a.q("ALTER TEXT SEARCH CONFIGURATION tc OWNER TO nobody; ALTER TEXT SEARCH CONFIGURATION tc ALTER MAPPING FOR word WITH simple");
+            }
+            b.q("ROLLBACK");
+        }
+    }
+    drop((a, b));
+    e.shutdown();
+}
+
+/// Two changes of one row of a cluster-wide catalog, from two databases: the second waits, then fails if the
+/// first committed. (One was lost, or failed only at COMMIT.) And a role's comment goes with it.
+#[test]
+fn two_changes_of_one_role_or_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(dir.path());
+    let a = Client::new(&e, 1, "postgres");
+    a.q("CREATE DATABASE one; CREATE ROLE r1; CREATE ROLE r2");
+    let b = Client::new(&e, 2, "one");
+    for (first, second, code) in [
+        ("ALTER ROLE r1 CREATEDB", "ALTER ROLE r1 CONNECTION LIMIT 5", "XX000"),
+        ("ALTER ROLE r1 SET work_mem = '1MB'", "ALTER ROLE r1 SET search_path = 'x'", "23505"),
+        ("CREATE ROLE r3", "CREATE ROLE r3", "23505"),
+        ("ALTER DATABASE one CONNECTION LIMIT 9", "ALTER DATABASE one OWNER TO r2", "XX000"),
+        ("GRANT r1 TO r2", "ALTER ROLE r2 CREATEDB", ""),
+    ] {
+        for (end, then) in [("ROLLBACK", ""), ("COMMIT", code)] {
+            a.q("BEGIN");
+            assert_eq!(a.q(first), "");
+            b.send("BEGIN");
+            assert_eq!(b.get(), "");
+            b.send(second);
+            if code.is_empty() {
+                assert_eq!(b.get(), "", "{second}");
+                a.q(end);
+            } else {
+                b.waits(second);
+                a.q(end);
+                assert_eq!(b.get(), then, "{second} after {first}, {end}");
+            }
+            b.q("ROLLBACK");
+        }
+    }
+    assert_eq!(a.q("COMMENT ON ROLE r3 IS 'c'; DROP ROLE r3; SELECT count(*) FROM pg_description WHERE objoid >= 16384"), "0");
+    drop((a, b));
     e.shutdown();
 }

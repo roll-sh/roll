@@ -241,11 +241,12 @@ fn a_connection_waits_for_its_own_database_only() {
         // (A table so lost leaves its rows in the store: `roll-engine --find-lost-tables`.)
         assert_eq!(e.lost_tables().unwrap(), Vec::<String>::new());
         // A commit that is refused takes its role change with it, and the next one goes on.
-        let f = |n: i32| format!("CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT {n}'");
+        // (Refused as one of two serializable transactions that each read what the other wrote.)
+        let skew = "BEGIN ISOLATION LEVEL SERIALIZABLE; SELECT count(*) FROM skew; INSERT INTO skew VALUES (1)";
         let mut refused = e.connect(20, "held", "postgres", "t").unwrap();
-        rows(&mut refused, &format!("{}; BEGIN; {}; CREATE ROLE refused_role", f(1), f(2)));
+        rows(&mut refused, &format!("CREATE TABLE skew(a int); {skew}; CREATE ROLE refused_role"));
         let mut other = e.connect(21, "held", "postgres", "t").unwrap();
-        rows(&mut other, &f(3));
+        rows(&mut other, &format!("{skew}; COMMIT"));
         assert!(refused.query("COMMIT").is_err_and(|e| e.code == "40001"));
         rows(&mut other, "ALTER ROLE held_role CONNECTION LIMIT 8");
         assert_eq!(rows(&mut other, "SELECT count(*) FROM pg_roles WHERE rolname = 'refused_role'"), ["0"]);

@@ -590,7 +590,7 @@ fn list_of(at: At) -> List {
         (4, Some(path)) => (2, path),
         _ => (at.tag, at.path),
     };
-    // (Tags as `persist::stored_fields` numbers them: 2 tables, 3 indexes, 4 views, 15 extensions,
+    // (Tags as `persist::stored_fields` numbers them: 2 tables, 3 indexes, 4 views, 12 domains, 15 extensions,
     // 19 extended statistics, 30 to 32 foreign wrappers, servers and user mappings, 34 tablespaces,
     // 37 publications, 51 a subscription's tables.)
     match (tag, path) {
@@ -604,6 +604,9 @@ fn list_of(at: At) -> List {
         (2, "indexes" | "inherits") => List::Set,
         (2, "foreign.col_options") => List::Keyed(|x| key(x, &["0"])),
         (2, "options" | "foreign.options") | (3 | 4 | 30..=32 | 34, "options") => List::Keyed(option),
+        // (A domain's constraints: each a row of its own.)
+        (12, "checks" | "con_oids") => List::Keyed(|x| key(x, &["0"])),
+        (12, "invalid") => List::Set,
         (15, "members") => List::Set,
         (15, "config") => List::Keyed(|x| key(x, &["0"])),
         (37, "rels") => List::Keyed(|x| key(x, &["rel"])),

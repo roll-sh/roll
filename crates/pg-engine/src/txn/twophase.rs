@@ -1095,13 +1095,14 @@ pub(super) fn recover(db: &Arc<Database>, info: &Info, b: &[u8]) -> Result<Txn> 
 }
 
 #[cfg(not(test))]
-const fn old_build() -> bool {
+pub(crate) const fn old_build() -> bool {
     false
 }
 
-/// Tests: whether to write and read state records as a build without locks on roles does.
+/// Tests: whether to lock, and to write and read state records, as a build without locks on roles and catalog
+/// rows does.
 #[cfg(test)]
-fn old_build() -> bool {
+pub(crate) fn old_build() -> bool {
     tests::OLD_BUILD.get()
 }
 
@@ -1261,8 +1262,8 @@ mod tests {
         }
     }
 
-    /// What another session committed over the same catalog row can't be merged: every try is
-    /// refused, also after a restart, the rows are kept, and the other's change stays.
+    /// What another session committed over the same catalog row (nothing kept it off a transaction prepared by
+    /// a build without `Ddl::lock_rows`) can't be merged: every try is refused, also after a restart, the rows are kept, and the other's change stays.
     #[test]
     fn a_catalog_conflict_leaves_the_transaction_prepared() {
         for (mine, theirs, check, want) in [
@@ -1272,9 +1273,11 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let mut e = open(dir.path());
             let mut s = connect(&e, 1);
+            OLD_BUILD.set(true);
             s.query(SETUP).unwrap();
             s.query(&format!("BEGIN; INSERT INTO t VALUES (2, 'b'); {mine}; PREPARE TRANSACTION 'p'")).unwrap();
             s.query(theirs).unwrap();
+            OLD_BUILD.set(false);
             for round in 0..4 {
                 let err = s.query("COMMIT PREPARED 'p'").unwrap_err();
                 assert_eq!(err.code, "40001", "{mine}, try {round}");

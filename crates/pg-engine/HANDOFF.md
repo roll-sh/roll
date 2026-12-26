@@ -49750,6 +49750,20 @@ in a rule's condition 18.6 numbers the alias of a table the action reads too (`s
 REVOKE USAGE ON SCHEMA, an EXECUTE in a transaction that has used the table already is refused at once; 18.6 answers it until the transaction ends. Tests: ddl_scenarios/protocol.txt; tools/random-sessions, area
 `parsed` (origin/wip/a371).
 
+**DDL locks the objects, the catalog rows and the unique keys it changes** (a364-51b, 2026-12-26; session/ddl/objlock.rs, catalog/rows.rs).
+Two ALTERs of one function, schema or publication both went through, or one failed at COMMIT (40001). As 18.6 now: (1) `lock_named`: the object a
+command names, in get_object_address's mode, looked up again after a wait; `lock_composites`: a composite type's relation. (2) `lock_rows`, at each
+save: the rows it changed (`rows::updated`, from the catalogs before and after), XX000 "tuple concurrently updated" when another transaction changed
+one and committed. (3) `reserve_keys`: new keys of unique catalog indexes, 23505. **A new kind of object needs its row in `rows::updated`, its key in
+`reserve_keys` and, if its ALTER goes through get_object_address, its kind in `generic`.** What is several rows there and one record here merges by item
+(`catmerge::list_of`; a domain's constraints), except enum labels (`lock_enum`). A text search
+configuration's mappings are one row of their own (any two changes of them meet, as in pg_depend there). 10,504 of tools/ddl-pairs.py's 10,655 pairs are 18.6's (10,024 before). What a new operator, aggregate, cast,
+operator class, event trigger or foreign data wrapper refers to is locked by its pg_depend rows (`references_of_made`). Cost: 0.5 to 0.95% more user
+instructions a DDL command (400 to 34,000 objects).
+Different on purpose: two GRANTs on one relation, sequence or database both apply (the second waits); 18.6 fails it, XX000.
+OPEN: DROP DATABASE leaves its COMMENT in the others' catalogs (pg_description has it as a constraint's); nextval of a sequence dropped while it waited
+gives a value; GRANT on a relation takes a relation lock, 18.6's only the row: it waits behind CREATE INDEX or ALTER TABLE, and can deadlock with them.
+
 **A role in use and its DROP ROLE wait for each other** (a364-61, 2026-12-25). `BEGIN; ALTER TABLE t OWNER
 TO r`, DROP ROLE r in another session, COMMIT: both went through, and t belonged to nobody; the same for
 each kind of owner, ACLs, policies, default privileges, user mappings, settings, large objects, CREATE

@@ -1346,10 +1346,13 @@ fn roles_are_cluster_wide() {
         c4.batch_execute("COMMIT").await.unwrap();
         let n: i64 = c4.query_one("SELECT count(*) FROM pg_roles WHERE rolname IN ('gx_m1', 'gx_m2')", &[]).await.unwrap().get(0);
         assert_eq!(n, 1);
+        // One name twice: the second waits for the first, whose name it is then.
         c4.batch_execute("BEGIN; CREATE ROLE gx_dup").await.unwrap();
-        admin.batch_execute("CREATE ROLE gx_dup").await.unwrap();
-        let err = c4.batch_execute("COMMIT").await.unwrap_err();
-        assert_eq!(err.code().map(|c| c.code()), Some("23505"));
+        let (second, ()) = tokio::join!(admin.batch_execute("CREATE ROLE gx_dup"), async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            c4.batch_execute("COMMIT").await.unwrap();
+        });
+        assert_eq!(second.unwrap_err().code().map(|c| c.code()), Some("23505"));
     });
     s.engine.shutdown();
 }
