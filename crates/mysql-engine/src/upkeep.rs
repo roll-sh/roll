@@ -90,9 +90,18 @@ impl Session {
             let mut say = |kind: &str, message: &str| rows.push([shown.as_str(), op, kind, message].map(Value::str).to_vec());
             let _held = self.lock_name(Name { ..name.clone() }, Mode::Use).await?;
             let found = self.engine.catalog.relation(&name.schema, &name.name).await?;
+            if let (Some(Relation::View(v)), T::Check(_)) = (found.as_deref(), &m.task) {
+                match self.check_view(v).await? {
+                    None => say("status", "OK"),
+                    Some(why) => {
+                        say("Error", &why);
+                        say("error", "Corrupt");
+                    }
+                }
+                continue;
+            }
             let Some(Relation::Table(t)) = found.as_deref() else {
                 match found {
-                    Some(_) if op == "check" => say("status", "OK"),
                     Some(_) => say("Error", &format!("'{shown}' is not BASE TABLE")),
                     None => say("Error", &format!("Table '{shown}' doesn't exist")),
                 }
