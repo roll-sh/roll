@@ -4,6 +4,7 @@ use crate::codec::Value;
 use crate::db::DbInner;
 use crate::locks::{Answer, Ask, Cut, Free, TxId, Verdict};
 use crate::merge::{Head, Merge, NEWEST, Step};
+use crate::room::Counted;
 use crate::tree::{Commit, read_large};
 use crate::writes::{self, Writes};
 use crate::*;
@@ -13,6 +14,7 @@ use futures::stream::FuturesOrdered;
 use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
+use std::time::Instant;
 use tokio::sync::oneshot;
 
 /// Rows and bytes of one [`Batch`].
@@ -38,11 +40,21 @@ enum Over {
     Ended(&'static str),
 }
 
+/// When little of the database's memory is left, a transaction goes to disk with so much of what it may
+/// keep (256 KB of 8 MB).
+const EARLY: usize = 32;
+/// And with so much (64 KB) before it is refused for want of memory.
+const AT_ONCE: usize = 128;
+
 #[derive(Default)]
 struct TxState {
     over: Option<Over>,
     snapshot: Option<Arc<Snapshot>>,
+    /// Just before it was taken.
+    snapshot_at: Option<Instant>,
     writes: Writes,
+    /// The memory `writes` takes.
+    counted: Counted,
 }
 
 pub(crate) struct TxInner {
@@ -167,6 +179,7 @@ impl TxInner {
             }
             st.over = Some(how);
             st.writes = Writes::default();
+            st.counted = Counted::default();
             st.snapshot = None;
         }
         self.db.locks.lock().release(self.id);
@@ -346,7 +359,15 @@ impl TxInner {
         let (rows, n) = {
             let mut st = self.state.lock();
             st.writes.put(key, value);
-            if st.writes.bytes() <= options.tx_memory {
+            let bytes = st.writes.bytes();
+            // Many transactions, each smaller than it may be, are too much together.
+            let may = |part| options.spill_dir.is_some() && bytes >= options.tx_memory / part;
+            let spills = match st.counted.grow(self.db.room.get(), bytes) {
+                Ok(short) => short && may(EARLY),
+                Err(_) if may(AT_ONCE) => true,
+                Err(full) => return Err(Error::NoMemory(full)),
+            };
+            if bytes <= options.tx_memory && !spills {
                 return Ok(());
             }
             (st.writes.sorted(), st.writes.n)
@@ -369,6 +390,7 @@ impl TxInner {
                 return Ok(());
             }
             st.writes.spilled(run);
+            st.counted.shrink(0);
             (st.writes.runs.clone(), st.writes.undone.clone())
         };
         self.db.locks.lock().forget_written(self.id, &keys);
@@ -384,6 +406,9 @@ impl TxInner {
 
     fn snapshot(&self) -> Arc<Snapshot> {
         let mut st = self.state.lock();
+        if st.snapshot.is_none() {
+            st.snapshot_at = Some(Instant::now());
+        }
         st.snapshot.get_or_insert_with(|| self.db.snapshot(self.saw.load(Acquire))).clone()
     }
 }
@@ -467,7 +492,10 @@ impl Tx {
     /// Undo every change made since. As in InnoDB, locks stay.
     pub fn rollback_to(&self, to: Savepoint) -> Result<()> {
         let _call = self.0.call()?;
-        self.0.state.lock().writes.rollback_to(to.0);
+        let mut st = self.0.state.lock();
+        st.writes.rollback_to(to.0);
+        let left = st.writes.bytes();
+        st.counted.shrink(left);
         Ok(())
     }
 
@@ -477,6 +505,12 @@ impl Tx {
         let _call = self.0.call()?;
         self.0.snapshot();
         Ok(())
+    }
+
+    /// When the snapshot that plain reads see was taken, if there is one.
+    pub fn snapshot_at(&self) -> Option<Instant> {
+        let st = self.0.state.lock();
+        st.snapshot.as_ref().and(st.snapshot_at)
     }
 
     /// A plain (consistent) read. At SERIALIZABLE a SELECT outside autocommit is a
@@ -698,11 +732,6 @@ impl Tx {
         matches!(self.0.state.lock().over, Some(Over::Ended(_)))
     }
 
-    /// The memory its changes take: those that aren't on disk.
-    pub fn memory(&self) -> usize {
-        self.0.state.lock().writes.bytes()
-    }
-
     /// Whether it changed anything.
     pub fn has_writes(&self) -> bool {
         !self.0.state.lock().writes.is_empty()
@@ -765,6 +794,8 @@ impl Tx {
         let commit = Commit { rows, drops: ranges, tables: Vec::new() };
         let body = commit.encode()?;
         let lsn = db.append(&body, commit.rows, commit.drops)?;
+        // The log has them in memory until they are stored.
+        let _counted = std::mem::take(&mut tx.state.lock().counted);
         drop(call);
         // Others may go on with what it changed: their commits come after this one in the log.
         tx.end(Over::Finished);

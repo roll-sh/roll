@@ -489,15 +489,19 @@ async fn run(seed: u64) -> BTreeMap<&'static str, usize> {
         assert!(last.log.stored_bytes(id).await.unwrap().1 > 0);
     }
     // And nothing is left behind that nobody needs: no segment, no index.
-    // A pass says itself when the next one has something to do.
-    let mut passes = 0;
+    // A pass says itself when the next one has something to do. That may be often, if many branches of
+    // branches are gone, but not for nothing.
+    let mut idle = 0;
     loop {
         let c = last.log.collect_garbage().await.unwrap();
         assert_eq!(c.held, Vec::<String>::new());
         let Some(at) = c.next_ms.filter(|at| *at < virtual_ms() + 1_000_000_000) else { break };
         sleep(Duration::from_millis((at - virtual_ms()).max(1000) as u64)).await;
-        passes += 1;
-        assert!(passes < 60, "it never ends");
+        idle = if c.gone == 0 { idle + 1 } else { 0 };
+        if idle > 12 {
+            let book = last.log.objects().get("dblog/gc/book.zst").await.unwrap().unwrap();
+            panic!("passes ask for more and delete nothing: {}", String::from_utf8_lossy(&zstd::decode_all(&book[..]).unwrap()));
+        }
     }
     let left = last.log.objects().list("dblog/").await.unwrap();
     let shared: Vec<_> = left.iter().filter(|(k, _)| k.starts_with("dblog/seg/") || k.starts_with("dblog/idx/")).collect();

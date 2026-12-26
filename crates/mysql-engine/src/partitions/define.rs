@@ -292,6 +292,7 @@ impl Session {
                 | A::ReorganizePartitions { .. } | A::ExchangePartition { .. } | A::Partitions { .. })] => action,
             _ => return Ok(false),
         };
+        crate::online::partitions(a, action)?;
         let mut p = old.partitioning.clone().ok_or_else(not_managed)?;
         let written = old.as_written().into_owned();
         let hashes = p.by.hashes();

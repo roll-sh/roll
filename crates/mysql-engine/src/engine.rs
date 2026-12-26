@@ -43,6 +43,8 @@ pub struct Engine {
     pub(crate) catalog: Catalog,
     pub(crate) accounts: Accounts,
     pub(crate) names: Arc<Names>,
+    /// Tables of which an ALTER TABLE makes something while they change.
+    pub(crate) watched: crate::online::Watched,
     /// GET_LOCK's names, which have nothing to do with tables'.
     pub(crate) user_locks: Arc<Names>,
     pub(crate) processes: Processes,
@@ -65,11 +67,15 @@ impl Engine {
     /// Load a tenant. Little is read: the store's manifest, and the catalog when a statement needs it.
     pub async fn open(options: Options) -> Result<Arc<Engine>> {
         let db = options.store.open(&options.tenant).await.map_err(from_store)?;
+        if let Some(room) = options.room.clone() {
+            db.counts_in(move || room.hold());
+        }
         let catalog = Catalog::new(db.clone());
         let accounts = Accounts::new(db.clone(), options.directory);
         Ok(Arc::new(Engine {
             work: options.work, tenant: options.tenant, db, catalog, accounts,
             names: Arc::new(Names::new("Waiting for table metadata lock")),
+            watched: Default::default(),
             user_locks: Arc::new(Names::new("User lock")),
             processes: Processes::new(options.sleepers),
             room: options.room,
@@ -80,6 +86,12 @@ impl Engine {
     /// Tell `f` what every transaction of the database did, as it ends. Set once.
     pub fn meter(&self, f: impl Fn(kv_store::Used) + Send + Sync + 'static) {
         self.db.meter(f)
+    }
+
+    /// So many bytes more came from the database's clients, and went to them.
+    pub fn traffic(&self, received: u64, sent: u64) {
+        self.status.received.fetch_add(received, std::sync::atomic::Ordering::Relaxed);
+        self.status.sent.fetch_add(sent, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn tenant(&self) -> &str {

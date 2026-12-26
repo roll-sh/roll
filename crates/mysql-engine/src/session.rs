@@ -5,6 +5,7 @@ use crate::access::rights::Rights;
 use crate::walk::{owning, tall};
 use crate::api::{Access, Asleep, Awake, Column, Done, Killer, Login, Param, Prepared, Sink, Status, StoredVariable};
 use crate::engine::Engine;
+use crate::exec;
 use crate::error::{from_parser, from_parser_in, from_store};
 use crate::kept::{ENTRY, Kept, UserVars, parse};
 use crate::names::{Held, Mode, Name};
@@ -83,8 +84,6 @@ pub(crate) struct Transaction {
     pub holds: bool,
     /// While a statement runs: whatever that waits for, the store doesn't take it for idle.
     pub in_use: Option<InUse>,
-    /// When its first query took the snapshot that all of them read.
-    pub snapshot_at: Option<Instant>,
     /// `SET TRANSACTION`, for the next one only.
     pub next: (Option<Isolation>, Option<bool>),
 }
@@ -103,6 +102,12 @@ impl Statement {
 }
 
 impl Transaction {
+    /// When it took the snapshot that all of its queries read, at the levels that keep one.
+    pub fn reads_at(&self) -> Option<Instant> {
+        let tx = self.tx.as_ref().filter(|tx| matches!(tx.isolation(), Isolation::RepeatableRead | Isolation::Serializable))?;
+        tx.snapshot_at()
+    }
+
     /// It holds a lock on the name that is as good as one in `mode`.
     pub fn has(&self, name: &Name, mode: Mode) -> bool {
         self.names.iter().any(|h| (h.mode() == mode || h.mode() == Mode::Alone || mode == Mode::Use) && h.name() == name)
@@ -276,7 +281,8 @@ impl Session {
     }
 
     /// Count what the session keeps and nothing else counts: its variables, warnings, savepoints and
-    /// tables' locks, its transaction's changes, and who it is. After every statement a client sends.
+    /// tables' locks, and who it is. After every statement a client sends. (The store counts what a transaction
+    /// changes and locks.)
     pub(crate) fn settle(&mut self) {
         let t = &self.transaction;
         let text = |s: &Option<String>| s.as_ref().map_or(0, String::len);
@@ -285,8 +291,7 @@ impl Session {
         let n = size_of::<Session>() + 2 * login + self.vars.size() + text(&self.database)
             + self.warnings.kept.iter().map(|w| w.message.len() + ENTRY).sum::<usize>()
             + t.savepoints.iter().map(|(n, _)| n.len() + ENTRY).sum::<usize>()
-            + (t.names.len() + self.locked.len()) * 2 * ENTRY + self.temporary.size()
-            + t.tx.as_ref().map_or(0, |tx| tx.memory());
+            + (t.names.len() + self.locked.len()) * 2 * ENTRY + self.temporary.size();
         self.rest.is(n);
     }
 
@@ -518,7 +523,7 @@ impl Session {
         if env.now_utc == 0 {
             env.now_utc = now_micros();
         }
-        env.cancelled = Some(self.killer.flag());
+        env.work = mysql_types::Work::on(Arc::new(exec::work::Evaluation { budget: exec::work::Budget::new(self.engine.work.clone(), self.engine.room.clone()), killer: self.killer.clone() }));
         let i = &mut env.info;
         i.connection_id = self.login.connection_id as u64;
         i.user = format!("{}@{}", self.login.user, self.login.host);
@@ -584,7 +589,7 @@ impl Session {
         let known = self.engine.accounts.known().await?;
         let who = self.login.who();
         let account = match &self.login.access {
-            Access::Full => Account { who, grants: full(), ..Account::default() }.into(),
+            Access::Full | Access::Data => Account { who, grants: full(), ..Account::default() }.into(),
             Access::ReadOnly => Account { who, grants: read_only(), ..Account::default() }.into(),
             Access::Account { id, .. } => {
                 let found = known.get(&who).filter(|a| a.managed.map_or(a.id, |at| at as u64) == *id);
@@ -607,6 +612,14 @@ impl Session {
         self.may_change()?;
         if self.transaction.read_only && self.in_transaction() {
             return Err(Error::new(1792, "Cannot execute statement in a READ ONLY transaction."));
+        }
+        Ok(())
+    }
+
+    /// Before anything about accounts is changed, whoever's rights it is changed with.
+    pub(crate) fn may_change_accounts(&self) -> Result<()> {
+        if matches!(self.login.access, Access::Data | Access::ReadOnly) {
+            return Err(Error::new(1227, "Access denied; users and privileges are changed by who may administer the database"));
         }
         Ok(())
     }
@@ -656,7 +669,9 @@ impl Session {
         let Some(tx) = t.tx else { return Ok(()) };
         let tx = Arc::into_inner(tx).ok_or_else(|| Error::new(1105, "Unknown error: a statement of the transaction is still at work"))?;
         // The names stay locked until the commit is stored: DDL waits for it.
-        tx.commit().await.map(|_| ()).map_err(from_store)
+        let out = tx.commit().await.map(|_| ()).map_err(from_store);
+        self.engine.watched.ended(self.login.connection_id);
+        out
     }
 
     /// Of a nested session it's nothing: the statement around it fails too, and ends what there is.
@@ -668,7 +683,9 @@ impl Session {
             // Else the last one to let go of it rolls it back.
             && let Some(tx) = Arc::into_inner(tx)
         {
-            tx.rollback().await.map_err(from_store)?;
+            let out = tx.rollback().await.map_err(from_store);
+            self.engine.watched.ended(self.login.connection_id);
+            out?;
         }
         Ok(())
     }

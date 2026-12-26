@@ -47,8 +47,9 @@ pub enum Error {
     /// database, maybe with it. Never a reason to do the same again without looking.
     #[error("the last changes weren't confirmed by object storage: whether they are kept isn't known, so look before you make them again")]
     Unsure,
-    /// No statement of any database runs here until that is put right.
-    #[error("the database can't be started on this node: SQLite's process doesn't run: {0}")]
+    /// SQLite's process doesn't run: no statement of any database does here until that is put right. (Why is for roll's log, not for
+    /// clients: see [`Error::source`](std::error::Error::source).)
+    #[error("the database can't be started right now")]
     Start(#[source] io::Error),
     #[error("{}", say(.0))]
     Storage(#[source] store::Error),
@@ -554,7 +555,8 @@ impl Conn {
         self.user.0.limits()
     }
 
-    /// The database's size in pages after the last commit that this connection made; `None`: it made none.
+    /// The database's size in pages after the last commit that this connection made, or that may have been made: one that was handed
+    /// over counts. `None`: there was none.
     pub fn committed(&self) -> Option<u32> {
         self.pages
     }
@@ -829,7 +831,9 @@ impl Conn {
                 FromWorker::Commit { base, count, pages, in_use } => {
                     let writer = self.writer(base).await;
                     let (user, mut link, told) = (User::new(&self.user.0)?, self.link.take().ok_or(CRASHED)?, self.told.clone());
-                    let before = std::mem::replace(&mut self.handed, true);
+                    // (From here on it may be there, also if nobody waits for the answer.)
+                    let before = (self.handed, self.pages);
+                    (self.handed, self.pages) = (true, Some(count));
                     // To its end, even if nobody waits for this connection any more: the worker must hear what became of it.
                     let whole = tokio::spawn(async move {
                         let _held = held;
@@ -846,9 +850,9 @@ impl Conn {
                         Ok::<_, Error>((link, matches!(answer, ToWorker::Committed { .. })))
                     });
                     let (link, handed) = whole.await.map_err(|_| CRASHED)??;
-                    (self.link, self.handed) = (Some(link), before || handed);
-                    if handed {
-                        self.pages = Some(count);
+                    self.link = Some(link);
+                    if !handed {
+                        (self.handed, self.pages) = before;
                     }
                     continue;
                 }
