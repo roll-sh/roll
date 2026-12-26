@@ -1,10 +1,12 @@
 //! Stored programs in SHOW and in information_schema.
 
+use crate::access::privilege::Privileges;
 use crate::api::{Column, Sink};
 use crate::catalog::programs::Kind;
 use crate::catalog::{Event, Made, Relation, Routine, Schedule};
 use crate::error::from_parser;
 use crate::info::type_row;
+use crate::names::Name;
 use crate::session::Session;
 use crate::show::string;
 use crate::statement::{text_column, time_column};
@@ -122,11 +124,15 @@ impl Session {
         let n = self.full_name(name)?;
         let missing = || Error::new(1305, format!("{} {} does not exist", kind.sql(), n.name));
         let r = self.engine.catalog.routine(&kind.name(&n.schema, &n.name)).await?.ok_or_else(missing)?;
+        if !self.rights.sees_routine(kind == Kind::Function, &n) {
+            return Err(missing());
+        }
         let title = if kind == Kind::Function { "Function" } else { "Procedure" };
         let mut columns = vec![text_column(title, 64), text_column("sql_mode", 117), text_column(&format!("Create {title}"), 1024)];
         columns[2].flags.set(crate::api::ColumnFlags::NOT_NULL, false);
         columns.extend(collation_columns());
-        let mut row = vec![s(&r.name), s(&r.made.sql_mode), s(r.create()?)];
+        let text = if self.rights.sees_body(&r.made.definer) { s(r.create()?) } else { Value::Null };
+        let mut row = vec![s(&r.name), s(&r.made.sql_mode), text];
         row.extend(collations(&r.made));
         self.table(&columns, vec![row], more, sink).await
     }
@@ -136,6 +142,7 @@ impl Session {
         for r in self.engine.catalog.relations(&n.schema).await? {
             let Relation::Table(table) = r else { continue };
             let Some(t) = table.triggers.iter().find(|t| crate::catalog::same_name(&t.name, &n.name)) else { continue };
+            self.rights.show_trigger(&Name { schema: table.schema.clone(), name: table.name.clone() })?;
             let sql = format!(
                 "CREATE {} TRIGGER {} {} {} ON {} FOR EACH ROW {}", t.made.by(), t.made.quoted(&t.name), if t.before { "BEFORE" } else { "AFTER" },
                 t.event.sql(), t.made.quoted(&table.name), t.body,
@@ -228,13 +235,19 @@ impl Session {
                 "TRIGGERS" => {
                     for r in self.engine.catalog.relations(&schema.name).await? {
                         let Relation::Table(t) = r else { continue };
-                        triggers(&t, &mut out);
+                        if self.rights.sees_trigger(&Name { schema: t.schema.clone(), name: t.name.clone() }) {
+                            triggers(&t, &mut out);
+                        }
                     }
                 }
+                "EVENTS" if !self.rights.schema(&schema.name).has(Privileges::EVENT) => {}
                 "EVENTS" => out.extend(self.engine.catalog.events(&schema.name).await?.iter().map(event)),
                 _ => {
                     for r in self.engine.catalog.routines(&schema.name).await? {
-                        if table == "ROUTINES" { out.push(routine(&r)?) } else { params(&r, &mut out)? }
+                        if !self.rights.sees_routine(r.kind() == Kind::Function, &Name { schema: r.schema.clone(), name: r.name.clone() }) {
+                            continue;
+                        }
+                        if table == "ROUTINES" { out.push(routine(&r, self.rights.sees_body(&r.made.definer))?) } else { params(&r, &mut out)? }
                     }
                 }
             }
@@ -260,7 +273,8 @@ fn triggers(t: &crate::catalog::Table, out: &mut Vec<Row>) {
     }
 }
 
-fn routine(r: &Routine) -> Result<Row> {
+/// With its body for those who may see that.
+fn routine(r: &Routine, whole: bool) -> Result<Row> {
     let mut row = vec![s(&r.name), s("def"), s(&r.schema), s(&r.name), s(r.kind().sql())];
     match &r.returns {
         Some(t) => row.extend(typed(&t.to_type()?)),
@@ -270,7 +284,7 @@ fn routine(r: &Routine) -> Result<Row> {
         }
     }
     row.extend([
-        s("SQL"), s(&r.body), Value::Null, s("SQL"), s("SQL"), s(if r.deterministic { "YES" } else { "NO" }), s(&r.data), Value::Null,
+        s("SQL"), if whole { s(&r.body) } else { Value::Null }, Value::Null, s("SQL"), s("SQL"), s(if r.deterministic { "YES" } else { "NO" }), s(&r.data), Value::Null,
         s(if r.invoker { "INVOKER" } else { "DEFINER" }), second(r.made.created), second(r.altered), s(&r.made.sql_mode), s(&r.comment), s(&r.made.definer),
     ]);
     row.extend(collations(&r.made));

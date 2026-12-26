@@ -1,10 +1,11 @@
 //! Plain JSON: one statement, or several as one transaction (docs/sqlite/http-api.md, "Query" and "SQL values").
 
 use crate::room::{self, Counted};
-use crate::{BASE64, Config, Refused, S, out};
+use crate::stream::both;
+use crate::{BASE64, Config, Door, Refused, S, out};
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use serde::ser::SerializeSeq;
@@ -17,8 +18,6 @@ use std::time::Instant;
 
 /// The most statements in one request.
 const STATEMENTS: usize = 100;
-/// What the values of a request may take, texts not counted.
-const ROOM: usize = 64 << 20;
 
 #[derive(Debug, Deserialize)]
 pub struct Statement {
@@ -41,11 +40,7 @@ pub struct Query {
 
 impl Query {
     pub fn parse(body: &[u8]) -> Result<Self, Refused> {
-        match room::within(ROOM, || Self::read(body)) {
-            Ok((q, _)) => Ok(q),
-            Err(room::Bad::TooLarge) => Err(Refused::new(StatusCode::PAYLOAD_TOO_LARGE, "too_large", "the request holds too many values: send it in parts")),
-            Err(room::Bad::Invalid(e)) => Err(Refused::invalid(e)),
-        }
+        Ok(room::within(None, || Self::read(body))?.0)
     }
 
     fn read(body: &[u8]) -> Result<Self, String> {
@@ -58,7 +53,7 @@ impl Query {
             #[serde(default)]
             read_only: bool,
         }
-        let raw: Raw = serde_json::from_slice(body).map_err(|e| format!("the body can't be read: {e}"))?;
+        let raw: Raw = serde_json::from_slice(body).map_err(|e| e.to_string())?;
         let (statements, transaction) = match (raw.sql, raw.statements) {
             (Some(sql), None) => (vec![Statement { sql, params: raw.params }], false),
             (None, Some(s)) if (1..=STATEMENTS).contains(&s.len()) => (s.into_iter().map(|s| s.0).collect(), true),
@@ -219,13 +214,17 @@ impl Serialize for QueryAnswer {
 
 impl IntoResponse for QueryAnswer {
     /// (What counts its rows goes on counting them until the client has them.)
-    fn into_response(mut self) -> Response {
-        let held = self.results.iter_mut().filter_map(|a| a.hold.take()).reduce(|mut all, one| {
-            all.join(one);
-            all
-        });
+    fn into_response(self) -> Response {
+        self.with(())
+    }
+}
+
+impl QueryAnswer {
+    /// The same, with something else that is kept as long.
+    fn with(mut self, kept: impl Send + 'static) -> Response {
+        let held = self.results.iter_mut().fold(None, |all, a| both(all, a.hold.take()));
         let body = serde_json::to_vec(&self).expect("into memory");
-        out::whole([(header::CONTENT_TYPE, "application/json"), (header::CACHE_CONTROL, "no-store")], body, held, Config::default().read_time)
+        out::whole([(header::CONTENT_TYPE, "application/json"), (header::CACHE_CONTROL, "no-store")], body, (held, kept), Config::default().read_time)
     }
 }
 
@@ -294,16 +293,17 @@ async fn run(c: &mut Conn, q: Query, cfg: &Config, start: Instant) -> Result<Vec
     Ok(results)
 }
 
-pub(crate) async fn route(State(s): S, headers: HeaderMap, body: Body) -> Response {
+pub(crate) async fn route(State(s): S, door: Door, body: Body) -> Response {
     let run = async {
-        let (caller, _place) = s.admit(&headers).await?;
-        let body = s.body(&caller.who(), body).await?;
+        let (caller, place) = s.admit(&door).await?;
+        let body = s.body(&door, &caller.who(), body).await?;
         let (mut q, _read) = s.read(body, Query::read)?;
         q.read_only |= caller.read_only;
-        query(&caller.database.open().await?, q, &s.cfg).await
+        let db = caller.database.open().await?;
+        Ok::<_, QueryError>(query(&db, q, &s.cfg).await?.with(place))
     };
     match run.await {
-        Ok(a) => a.into_response(),
+        Ok(a) => a,
         Err(e) => e.into_response(),
     }
 }

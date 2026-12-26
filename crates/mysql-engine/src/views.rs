@@ -2,7 +2,7 @@
 //! the session and whatever columns its tables get later.
 
 use crate::api::Sink;
-use crate::bind::{Resolved, mergeable};
+use crate::bind::{Naming, Resolved, mergeable};
 use crate::catalog::{Column, DefaultValue, Relation, Table, View};
 use crate::ddl;
 use crate::error::from_parser;
@@ -146,6 +146,7 @@ fn shown(v: &View, here: Option<&str>, style: Style<'_>) -> Result<String> {
 
 fn parse(text: &str) -> Result<Box<ast::Query>> {
     let parsed = mysql_parser::parse(text.as_bytes(), &Default::default()).map_err(from_parser)?;
+    walk::check_kept(parsed.height)?;
     match parsed.statement.kind {
         StatementKind::Query(q) => Ok(q),
         _ => Err(Error::new(1033, "Incorrect information in the catalog: a view")),
@@ -159,11 +160,11 @@ fn invalid(v: &View) -> String {
     format!("View '{}.{}' references invalid table(s) or column(s) or function(s) or definer/invoker of view lack rights to use them", v.schema, v.name)
 }
 
-/// information_schema's row of a view.
-pub fn row(v: &View) -> Result<Vec<Value>> {
+/// information_schema's row of a view: with its text for those who may see that.
+pub fn row(v: &View, whole: bool) -> Result<Vec<Value>> {
     let text = |s: &str| Value::str(s);
     Ok(vec![
-        text("def"), text(&v.schema), text(&v.name), text(&shown(v, None, Style::default())?), text(v.check_option.as_deref().unwrap_or("NONE")),
+        text("def"), text(&v.schema), text(&v.name), text(&if whole { shown(v, None, Style::default())? } else { String::new() }), text(v.check_option.as_deref().unwrap_or("NONE")),
         text(if v.updatable { "YES" } else { "NO" }), text(&v.definer), text(if v.invoker { "INVOKER" } else { "DEFINER" }), text(&v.client), text(&v.connection),
     ])
 }
@@ -183,7 +184,7 @@ impl Session {
                 if !v.if_not_exists {
                     return Err(e);
                 }
-                self.warnings.push(mysql_types::error::Level::Note, e.code, e.message);
+                self.remark(e.code, e.message);
                 return Ok(0);
             }
             Some(_) => return Err(Error::new(1347, format!("'{}.{}' is not VIEW", name.schema, name.name))),
@@ -197,7 +198,7 @@ impl Session {
             return Err(Error::new(1351, "View's SELECT contains a variable or parameter"));
         }
         let env = self.env();
-        let (columns, found) = self.bind_view(&env, &v.query).await?;
+        let (columns, found) = self.bind_view(&env, &v.query, Naming::Any).await?;
         // It would be made of itself.
         if self.programs.uses(&name) {
             return Err(Error::new(1146, format!("Table '{}.{}' doesn't exist", name.schema, name.name)));
@@ -217,7 +218,7 @@ impl Session {
                 return Err(Error::new(1060, format!("Duplicate column name '{name}'")));
             }
         }
-        let made = self.made(v.definer.as_ref(), self.collation_of(&name.schema).await?);
+        let made = self.made(v.definer.as_ref(), self.collation_of(&name.schema).await?)?;
         let merge = v.algorithm == Some(ast::ViewAlgorithm::Merge) && mergeable("MERGE", &q, true).is_some();
         if v.algorithm == Some(ast::ViewAlgorithm::Merge) && !merge {
             self.warnings.warn(1354, "View merge algorithm can't be used here for now (assumed undefined algorithm)");
@@ -258,7 +259,7 @@ impl Session {
     pub(crate) async fn view_columns(&mut self, v: &View) -> Result<Vec<Output>> {
         let env = self.env();
         let q = parse(&v.query)?;
-        let mut columns = self.bind_view(&env, &q).await?.0;
+        let mut columns = self.bind_view(&env, &q, Naming::Free).await?.0;
         for (c, n) in columns.iter_mut().zip(&v.columns) {
             c.name = n.clone();
         }

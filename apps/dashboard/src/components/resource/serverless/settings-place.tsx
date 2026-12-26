@@ -215,7 +215,7 @@ function Logins({ kept }: { kept: Kept }) {
                       className="ls-button"
                       disabled={!!busy}
                       onClick={async () => {
-                        if (await confirmAction(`A new ${secret} for ${login.name}? The one it has stops working for new connections. Open ones stay open.`, { action: `New ${secret}`, danger: true })) await does(login.id, () => renew(db.id, login).then(keep), `${login.name} has a new ${secret}`);
+                        if (await confirmAction(`A new ${secret} for ${login.name}? The one it has stops working, and what is connected with it is cut off.`, { action: `New ${secret}`, danger: true })) await does(login.id, () => renew(db.id, login).then(keep), `${login.name} has a new ${secret}`);
                       }}
                     >
                       {busy === login.id ? "One moment" : `New ${secret}`}

@@ -7,9 +7,6 @@ use libsqlite3_sys as ffi;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::time::{Duration, Instant};
 
-/// Rows go to rolld in frames of about this size.
-const FRAME: usize = 64 << 10;
-
 /// PRAGMAs a tenant may use besides those the file answers (`vfs::ANSWERED`): about the database, ...
 const TELLING: &[&str] = &[
     "analysis_limit", "application_id", "auto_vacuum", "collation_list", "compile_options", "data_version", "database_list", "encoding", "foreign_key_check", "foreign_key_list", "freelist_count", "function_list",
@@ -130,7 +127,7 @@ impl Sql {
         let text = no_nul(sql)?;
         let s = self.single(&text)?;
         let params: Vec<_> = (1..=unsafe { sys::bind_parameter_count(s.0) }).map(|i| unsafe { sys::text(sys::bind_parameter_name(s.0, i)) }).collect();
-        let columns = self.columns(&s, params.iter().map(|p| 8 + p.as_deref().map_or(0, str::len)).sum())?;
+        let columns = self.columns(&s, params.iter().map(|p| p.as_deref().map_or(1, |p| 4 + p.len())).sum())?;
         let (is_explain, is_readonly) = unsafe { (sys::stmt_isexplain(s.0) != 0, sys::stmt_readonly(s.0) != 0) };
         Ok(Done::Described(Description { params, columns, is_explain, is_readonly }))
     }
@@ -234,7 +231,7 @@ impl Sql {
             .map(|i| unsafe {
                 // (SQLite names the column of a PRAGMA that the file answered after the answer.)
                 let c = Column { name: pragma.clone().or_else(|| sys::text(sys::column_name(p.0, i))).unwrap_or_default(), decltype: sys::text(sys::column_decltype(p.0, i)) };
-                length += 16 + c.name.len() + c.decltype.as_deref().map_or(0, str::len);
+                length += 8 + c.name.len() + c.decltype.as_deref().map_or(0, str::len);
                 if length > wire::MAX_NAMES { Err(refuse(ffi::SQLITE_TOOBIG, "the names of the answer's columns are too long: give them shorter ones with AS")) } else { Ok(c) }
             })
             .collect()
@@ -313,7 +310,7 @@ impl Sql {
                 return Ok(true);
             }
             wire::put_row(rows, &row);
-            if rows.len() >= FRAME {
+            if rows.len() >= wire::FRAME {
                 self.send_rows(rows)?;
                 rows.clear();
             }
@@ -353,7 +350,7 @@ impl Sql {
 
     fn send_rows(&self, rows: &[u8]) -> Result<(), SqlError> {
         let c = self.connection();
-        wire::send_raw(&mut &*c.socket, &FromWorker::Rows { version: c.version }, rows).map_err(|e| refuse(ffi::SQLITE_INTERRUPT, e.to_string()))
+        rows.chunks(wire::FRAME).try_for_each(|piece| wire::send_raw(&mut &*c.socket, &FromWorker::Rows { version: c.version }, piece)).map_err(|e| refuse(ffi::SQLITE_INTERRUPT, e.to_string()))
     }
 
     fn send(&self, message: &FromWorker) -> Result<(), SqlError> {

@@ -41,7 +41,7 @@ export interface ServerlessInfo {
   region: string;
   tls: boolean;
   defaults: { history_days: number };
-  limits: { max_history_days: number; /** How long a deleted one can be brought back. */ recover_days: number; max_answer_bytes: number; max_statement_ms: number };
+  limits: { max_history_days: number; /** How long a deleted one can be brought back. */ recover_days: number; max_answer_bytes: number; max_statement_ms: number; /** Of one database: roll mysql's only. */ max_connections?: number };
   pricing: ServerlessPricing;
 }
 export interface ServerlessUsage {
@@ -50,9 +50,12 @@ export interface ServerlessUsage {
   queries: number;
   rows_read: number;
   rows_written: number;
+  /** Transactions that wrote, and times it was opened from object storage. */
+  commits: number;
+  wakes: number;
   storage_bytes: number;
   /** Days (UTC) without use are left out. */
-  by_day: { day: string; queries: number; rows_read: number; rows_written: number }[];
+  by_day: { day: string; queries: number; rows_read: number; rows_written: number; commits: number; wakes: number }[];
   cost: { storage_usd: number; rows_read_usd: number; rows_written_usd: number; total_usd: number };
 }
 export interface Restored<Db> {

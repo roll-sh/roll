@@ -42,10 +42,13 @@ impl Shared {
     }
 
     pub async fn node_with(&self, name: &str, idle: std::time::Duration) -> Node {
+        self.node_of(name, idle, sqlite_worker::Config::new(Program::test())).await
+    }
+
+    pub async fn node_of(&self, name: &str, idle: std::time::Duration, worker: sqlite_worker::Config) -> Node {
         let catalog = Catalog::open(self.db.clone(), PRODUCT).unwrap();
         let objects = pg_storage::Objects::new(&pg_storage::StorageConfig::Local(self.dir.path().join("objects"))).unwrap();
         let store = Store::start(Log::start(name, objects, Default::default()).await.unwrap(), StoreConfig::default()).unwrap();
-        let worker = sqlite_worker::Config::new(Program::test());
         Node { sqlite: Sqlite::new(catalog, store, worker, idle, "local", Address::Shared("http://127.0.0.1:1".into())).unwrap() }
     }
 }

@@ -4,7 +4,7 @@
 use crate::engine::{Interrupt, SqlError};
 use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
@@ -18,6 +18,8 @@ pub struct Connections {
     pub(crate) statements: AtomicUsize,
     /// Rows their cursors keep.
     pub(crate) cursor_bytes: AtomicU64,
+    /// Blocks of the node's disk those take.
+    pub(crate) cursor_blocks: Arc<AtomicU32>,
     /// What their sleeping sessions hold.
     asleep_bytes: AtomicU64,
     /// Everything they hold in memory: see [`Share`].
@@ -31,8 +33,8 @@ pub struct Connections {
 /// What the connections of one database may hold together, in bytes.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Limits {
-    /// Commands that aren't whole yet, parameters sent ahead, statements' types, cursors' buffers and
-    /// sleeping sessions.
+    /// Commands until their statement is over, parameters sent ahead, statements' types, cursors'
+    /// buffers, and what sessions keep, awake or asleep.
     pub memory: u64,
     /// Sleeping sessions alone.
     pub asleep: u64,
@@ -41,29 +43,34 @@ pub(crate) struct Limits {
 }
 
 /// Every database with a connection or loaded. An entry goes with the last who holds it.
-pub(crate) struct ByDatabase(Mutex<HashMap<String, Weak<Connections>>>, Limits);
+pub(crate) struct ByDatabase {
+    all: Mutex<HashMap<String, Weak<Connections>>>,
+    limits: Limits,
+    /// Databases move between nodes, and their connections may be on several.
+    pub cluster: AtomicBool,
+}
 
 impl ByDatabase {
     pub fn new(limits: Limits) -> ByDatabase {
-        ByDatabase(Mutex::default(), limits)
+        ByDatabase { all: Mutex::default(), limits, cluster: AtomicBool::new(false) }
     }
 
     pub fn of(self: &Arc<Self>, db: &str) -> Arc<Connections> {
-        let mut map = self.0.lock();
+        let mut map = self.all.lock();
         if let Some(c) = map.get(db).and_then(Weak::upgrade) {
             return c;
         }
-        let c = Arc::new(Connections { db: db.to_string(), all: Arc::downgrade(self), by_id: Mutex::default(), statements: AtomicUsize::new(0), cursor_bytes: AtomicU64::new(0), asleep_bytes: AtomicU64::new(0), memory: AtomicU64::new(0), questions: AtomicU64::new(0), since: Instant::now(), limits: self.1 });
+        let c = Arc::new(Connections { db: db.to_string(), all: Arc::downgrade(self), by_id: Mutex::default(), statements: AtomicUsize::new(0), cursor_bytes: AtomicU64::new(0), cursor_blocks: Arc::default(), asleep_bytes: AtomicU64::new(0), memory: AtomicU64::new(0), questions: AtomicU64::new(0), since: Instant::now(), limits: self.limits });
         map.insert(db.to_string(), Arc::downgrade(&c));
         c
     }
 
     pub fn get(&self, db: &str) -> Option<Arc<Connections>> {
-        self.0.lock().get(db)?.upgrade()
+        self.all.lock().get(db)?.upgrade()
     }
 
     pub fn all(&self) -> Vec<Arc<Connections>> {
-        self.0.lock().values().filter_map(Weak::upgrade).collect()
+        self.all.lock().values().filter_map(Weak::upgrade).collect()
     }
 
     /// Connections to every database.
@@ -75,7 +82,7 @@ impl ByDatabase {
 impl Drop for Connections {
     fn drop(&mut self) {
         if let Some(all) = self.all.upgrade() {
-            let mut map = all.0.lock();
+            let mut map = all.all.lock();
             // Somebody may have made a new one meanwhile.
             if map.get(&self.db).is_some_and(|w| w.strong_count() == 0) {
                 map.remove(&self.db);
@@ -100,9 +107,7 @@ impl Share {
     pub fn set(&mut self, n: usize) -> bool {
         let (n, memory) = (n as u64, &self.of.memory);
         if n > self.n {
-            let more = n - self.n;
-            if memory.fetch_add(more, Ordering::Relaxed) + more > self.of.limits.memory {
-                memory.fetch_sub(more, Ordering::Relaxed);
+            if !self.of.take(n - self.n, false) {
                 return false;
             }
         } else {
@@ -113,7 +118,7 @@ impl Share {
     }
 
     pub fn full(&self) -> SqlError {
-        SqlError::new(1041, "HY000", format!("Out of memory: the connections of this database hold over {} MB of unfinished commands, parameters and cursors", self.of.limits.memory >> 20))
+        SqlError::new(1041, "HY000", format!("Out of memory: the connections of this database hold over {} MB of commands, parameters, variables, prepared statements and cursors", self.of.limits.memory >> 20))
     }
 }
 
@@ -180,6 +185,33 @@ impl Connections {
         self.limits.cursors
     }
 
+    /// Count `n` bytes more. `false`: that is over the limit, and they are counted only if they `must` be.
+    pub(crate) fn take(&self, n: u64, must: bool) -> bool {
+        let fits = self.memory.fetch_add(n, Ordering::Relaxed) + n <= self.limits.memory;
+        if !fits && !must {
+            self.memory.fetch_sub(n, Ordering::Relaxed);
+        }
+        fits
+    }
+
+    pub(crate) fn give(&self, n: u64) {
+        self.memory.fetch_sub(n, Ordering::Relaxed);
+    }
+
+    /// Whether others of the database's connections may be on another node.
+    pub(crate) fn elsewhere(&self) -> bool {
+        self.all.upgrade().is_some_and(|a| a.cluster.load(Ordering::Relaxed))
+    }
+
+    /// Whose connection this is.
+    pub(crate) fn user(&self, id: u32) -> Option<String> {
+        Some(self.by_id.lock().get(&id)?.user.lock().clone())
+    }
+
+    pub(crate) fn sleeping(&self) -> usize {
+        self.by_id.lock().values().filter(|h| h.asleep.lock().is_some()).count()
+    }
+
     /// Every session that sleeps, and for how long.
     pub fn asleep(&self) -> Vec<(Duration, Arc<Asleep>)> {
         let all = self.by_id.lock();
@@ -233,7 +265,7 @@ impl Asleep {
     pub(crate) fn new(state: Vec<u8>, more: usize, of: &Arc<Connections>) -> Asleep {
         let bytes = (state.len() + more) as u64;
         of.asleep_bytes.fetch_add(bytes, Ordering::Relaxed);
-        of.memory.fetch_add(bytes, Ordering::Relaxed);
+        of.take(bytes, true);
         Asleep { state: state.into(), bytes, of: of.clone() }
     }
 

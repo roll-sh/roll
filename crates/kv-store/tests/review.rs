@@ -51,7 +51,7 @@ async fn a_lock_shows_what_was_done_under_it(isolation: Isolation) {
     let one = begin_at(&db, isolation);
     one.get_locked(&index(), &key(1), LockMode::Exclusive, OnLocked::Wait).await.unwrap().unwrap();
     insert(&one, 2, "done under the lock").await.unwrap();
-    bucket.hold(Some("dblog/seg"));
+    bucket.hold(Some("dblog/"));
     let stores = tokio::spawn(one.commit());
     let two = begin_at(&db, isolation);
     two.statement();
@@ -327,7 +327,7 @@ async fn an_insert_into_the_own_gap_is_no_deadlock() {
 
 #[tokio::test]
 async fn gap_locks_count_too() {
-    let (_b, _s, db) = database(StoreOptions { max_locks: 100, ..Default::default() }).await;
+    let (_b, _s, db) = database(StoreOptions { lock_bytes: 20_000, ..Default::default() }).await;
     let tx = begin(&db);
     for n in 0..5000 {
         tx.load(key(n * 2), Some("row".into())).await.unwrap();
@@ -338,7 +338,7 @@ async fn gap_locks_count_too() {
     for n in 0..5000 {
         refused |= tx.get_locked(&index(), &key(n * 2 + 1), LockMode::Exclusive, OnLocked::Wait).await.is_err();
     }
-    assert!(refused, "5,000 gaps are locked where 100 locks are allowed");
+    assert!(refused, "5,000 gaps are locked in 20 KB");
 }
 
 #[tokio::test]
@@ -373,7 +373,7 @@ async fn a_locking_read_that_found_nothing_waits_for_the_deletion() {
     load(&db, 1, 0..3).await;
     let one = begin(&db);
     one.delete(key(1)).await.unwrap();
-    bucket.hold(Some("dblog/seg"));
+    bucket.hold(Some("dblog/"));
     let stores = tokio::spawn(one.commit());
     sleep(MS * 20).await;
     let two = begin(&db);
@@ -395,6 +395,7 @@ async fn a_damaged_object_is_an_error() {
     }
     tx.commit().await.unwrap();
     let want = all(&begin(&db)).await;
+    db.flush().await.unwrap();
     db.close().await.unwrap();
     drop((db, store));
     let objects = bucket.objects();

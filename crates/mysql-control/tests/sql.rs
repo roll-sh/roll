@@ -1,0 +1,87 @@
+//! A database made through `/v1/mysql`, used by a MySQL client and by the console, on the real
+//! engine.
+
+mod common;
+
+use axum::http::StatusCode;
+use common::Shared;
+use mysql_async::prelude::Queryable;
+use serde_json::{Value, json};
+
+fn code(e: mysql_async::Error) -> u16 {
+    match e {
+        mysql_async::Error::Server(e) => e.code,
+        e => panic!("{e}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_and_the_console_use_the_same_database_through_its_life() {
+    let shared = Shared::new("mysql_sql");
+    let n = shared.node("test", None).await;
+    let (id, url) = n.create("shop").await;
+    let one = format!("/v1/mysql/databases/{id}");
+    assert!(!n.engine.node.is_loaded(&id), "making it left it open");
+
+    // A wrong password opens nothing.
+    let wrong = url.replace(":rlmy_", ":rlmy_x");
+    assert_eq!(code(n.connect(&wrong).await.unwrap_err()), 1045);
+    // An id in another form is no database: it would be opened twice.
+    assert_eq!(code(n.connect(&url.replace(&id, &id.to_uppercase())).await.unwrap_err()), 1045);
+    assert!(!n.engine.node.is_loaded(&id));
+
+    let mut c = n.connect(&url).await.unwrap();
+    c.query_drop("CREATE TABLE t (id BIGINT PRIMARY KEY AUTO_INCREMENT, s VARCHAR(20))").await.unwrap();
+    c.exec_drop("INSERT INTO t (s) VALUES (?), (?)", ("a", "é")).await.unwrap();
+    assert_eq!(n.console(&id, "SELECT * FROM t ORDER BY id").await, json!([[1, "a"], [2, "é"]]));
+
+    let a = n.ok("POST", &format!("{one}/query"), json!({ "sql": "SELECT s FROM t" })).await;
+    assert_eq!((&a["results"][0]["rows_read"], &a["results"][0]["rows_written"]), (&json!(2), &json!(0)), "{a}");
+
+    // The client keeps its connection; the database is let go under it, and its next query opens it.
+    n.closed().await;
+    assert_eq!(c.query_first::<i64, _>("SELECT COUNT(*) FROM t").await.unwrap(), Some(2));
+
+    // Statements together are one transaction.
+    let many = json!({ "statements": [{ "sql": "INSERT INTO t (s) VALUES (?)", "params": ["c"] }, { "sql": "INSERT INTO nope VALUES (1)" }] });
+    let (status, e) = n.call("POST", &format!("{one}/query"), many).await;
+    assert_eq!((status, &e["errno"], &e["sqlstate"], &e["statement"]), (StatusCode::BAD_REQUEST, &json!(1146), &json!("42S02"), &json!(1)), "{e}");
+    assert_eq!(n.console(&id, "SELECT COUNT(*) FROM t").await, json!([[2]]));
+    // Reading only is the engine's to hold to.
+    let (status, e) = n.call("POST", &format!("{one}/query"), json!({ "sql": "DELETE FROM t", "read_only": true })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{e}");
+    let reader = n.ok("POST", &format!("{one}/users"), json!({ "name": "report", "access": "read_only" })).await;
+    let mut r = n.connect(reader["url"].as_str().unwrap()).await.unwrap();
+    assert_eq!(r.query_first::<i64, _>("SELECT COUNT(*) FROM t").await.unwrap(), Some(2));
+    assert!(r.query_drop("DELETE FROM t").await.is_err());
+
+    // A branch is its own; what it was is there to go back to.
+    let before = code_sql::now_ms();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let b = n.ok("POST", &format!("{one}/branches"), json!({})).await;
+    n.console(&id, "DELETE FROM t").await;
+    let mut branch = n.connect(b["user"]["url"].as_str().unwrap()).await.unwrap();
+    assert_eq!(branch.query_first::<i64, _>("SELECT COUNT(*) FROM t").await.unwrap(), Some(2));
+    let restored = n.ok("POST", &format!("{one}/restore"), json!({ "at_ms": before })).await;
+    assert!(c.query_drop("SELECT COUNT(*) FROM t").await.is_err(), "its connections close");
+    let mut c = n.connect(&url).await.unwrap();
+    assert_eq!(c.query_first::<i64, _>("SELECT COUNT(*) FROM t").await.unwrap(), Some(2));
+
+    // A user that is deleted is gone at once, and a deleted database lets nobody in.
+    n.ok("DELETE", &format!("{one}/users/report"), Value::Null).await;
+    assert!(r.query_drop("SELECT COUNT(*) FROM t").await.is_err());
+    n.ok("DELETE", &one, Value::Null).await;
+    assert!(c.query_drop("SELECT COUNT(*) FROM t").await.is_err());
+    assert_eq!(code(n.connect(&url).await.unwrap_err()), 1045);
+    // What it was before the restore is a database too.
+    let previous = restored["previous"].as_str().unwrap();
+    n.ok("POST", &format!("/v1/mysql/databases/{previous}/undelete"), Value::Null).await;
+    assert_eq!(n.console(previous, "SELECT COUNT(*) FROM t").await, json!([[0]]));
+
+    n.mysql.control.usage.flush().await;
+    let u = n.ok("GET", &format!("{one}/usage"), Value::Null).await;
+    // Ten rows or so went in and out by hand; reading its own definitions is some more.
+    assert!((3..100).contains(&u["rows_written"].as_i64().unwrap()) && (10..500).contains(&u["rows_read"].as_i64().unwrap()) && u["commits"].as_i64().unwrap() >= 3, "{u}");
+    let u = n.ok("GET", &format!("/v1/mysql/databases/{previous}/usage"), Value::Null).await;
+    assert!(u["wakes"].as_i64() == Some(1) && u["queries"].as_i64() == Some(1), "{u}");
+}

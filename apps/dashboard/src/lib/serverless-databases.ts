@@ -18,7 +18,7 @@ type MadeOf = { sqlite: SqliteMade; mysql: MysqlMade };
 export const serverlessPath = (kind: ServerlessKind, id?: string) => `/v1/${kind}/databases${id === undefined ? "" : `/${encodeURIComponent(id)}`}`;
 
 /** What the server writes where this person may not see a password or a token. */
-const REDACTED = "redacted";
+const REDACTED = "[redacted]";
 /** The token or the password in the answer that made it, which is the only one that has it. */
 const secretOf = (made: Partial<SqliteMade> & Partial<MysqlMade>) => {
   const secret = made.auth?.token ?? made.user?.password;
@@ -34,17 +34,18 @@ export async function holding<T extends { id: string }>(make: () => Promise<T>):
 
 export const serverlessApi = {
   /** A page of them, newest first. `deleted`: those that can still be brought back instead. */
-  page: <K extends ServerlessKind>(kind: K, { q, deleted, after, limit = 200 }: { q?: string; deleted?: boolean; after?: string; limit?: number } = {}) => {
-    const asked = new URLSearchParams({ limit: String(limit), ...(q && { q }), ...(deleted && { deleted: "true" }), ...(after && { after }) });
+  page: <K extends ServerlessKind>(kind: K, { q, project, deleted, after, limit = 200 }: { q?: string; project?: string; deleted?: boolean; after?: string; limit?: number } = {}) => {
+    const asked = new URLSearchParams({ limit: String(limit), ...(q && { q }), ...(project && { project }), ...(deleted && { deleted: "true" }), ...(after && { after }) });
     return callPage<DbOf[K][]>(`${serverlessPath(kind)}?${asked}`);
   },
-  /** Every one this person sees. */
-  async list<K extends ServerlessKind>(kind: K): Promise<DbOf[K][]> {
+  /** Every one this person sees, or those of one project. */
+  async list<K extends ServerlessKind>(kind: K, project?: string): Promise<DbOf[K][]> {
     const all: DbOf[K][] = [];
     for (let after: string | undefined; ; ) {
-      const { page, next } = await serverlessApi.page(kind, { after });
+      const { page, next } = await serverlessApi.page(kind, { project, after });
       all.push(...page);
-      if (!next || !page.length) return all;
+      // Those this person may not see are taken out after a page is cut: an empty one isn't the end.
+      if (!next) return all;
       after = next;
     }
   },

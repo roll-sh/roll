@@ -16,4 +16,5 @@ flate2.workspace = true
 memchr.workspace = true
 miniz_oxide.workspace = true
 regex.workspace = true
+regex-syntax.workspace = true
 roll-crypto.workspace = true

@@ -38,6 +38,12 @@ pub struct Entries {
     kept_types: Vec<Type>,
 }
 
+/// Columns to be read of every row: by their ids, which is how a row is laid out, and where each goes.
+pub struct Wanted {
+    ids: Vec<usize>,
+    places: Vec<usize>,
+}
+
 impl Rows {
     pub fn new(table: Arc<Table>) -> Result<Rows> {
         let types: Arc<[Type]> = table.columns.iter().map(|c| c.ty.to_type()).collect::<Result<_>>()?;
@@ -63,18 +69,28 @@ impl Rows {
         out.into()
     }
 
-    /// Fill `columns` (places in a statement's row, rising) of `row`, from `at` on.
-    pub fn decode(&self, stored: &Bytes, columns: &[usize], row: &mut [Value]) -> Result<()> {
+    /// Some columns, by their places in a statement's row, as [`Rows::fill`] finds them.
+    pub fn wanted(&self, columns: &[usize]) -> Wanted {
         // The definition's order is not the ids' once a column was moved or dropped.
-        let mut wanted: Vec<(usize, usize)> = columns.iter().map(|c| (self.table.columns[*c].id as usize, *c)).collect();
-        wanted.sort_unstable();
-        let ids: Vec<usize> = wanted.iter().map(|w| w.0).collect();
-        let mut values = Vec::with_capacity(ids.len());
-        codec::decode(stored, &self.stored, &ids, &mut values)?;
-        for ((_, c), v) in wanted.into_iter().zip(values) {
-            row[c] = match v {
+        let mut all: Vec<(usize, usize)> = columns.iter().map(|c| (self.table.columns[*c].id as usize, *c)).collect();
+        all.sort_unstable();
+        let (ids, places) = all.into_iter().unzip();
+        Wanted { ids, places }
+    }
+
+    /// Fill `columns` (places in a statement's row, rising) of `row`.
+    pub fn decode(&self, stored: &Bytes, columns: &[usize], row: &mut [Value]) -> Result<()> {
+        self.fill(stored, &self.wanted(columns), row)
+    }
+
+    /// [`Rows::decode`] for one row of many.
+    pub fn fill(&self, stored: &Bytes, wanted: &Wanted, row: &mut [Value]) -> Result<()> {
+        let mut values = Vec::with_capacity(wanted.ids.len());
+        codec::decode(stored, &self.stored, &wanted.ids, &mut values)?;
+        for (c, v) in wanted.places.iter().zip(values) {
+            row[*c] = match v {
                 Some(v) => v,
-                None => self.absent(c)?,
+                None => self.absent(*c)?,
             };
         }
         Ok(())
@@ -128,17 +144,7 @@ impl Rows {
         Ok([&self.indexes[0].span.start[..], suffix].concat())
     }
 
-    /// Does the index have all of these columns, their values and not only their sort keys?
-    pub fn covers(&self, index: usize, columns: &[usize]) -> bool {
-        let clustered = &self.indexes[0].parts;
-        let hidden = self.table.clustered().kind == IndexKind::Hidden;
-        columns.iter().all(|c| {
-            self.indexes[index].parts.iter().any(|(at, p)| at == c && p.prefix.is_none())
-                || !hidden && clustered.iter().any(|(at, p)| at == c && codec::key_holds_value(p))
-        })
-    }
-
-    /// Fill `columns` of `row` from an entry that [`Rows::covers`] them.
+    /// Fill `columns` of `row` from an entry that [`covers`] them.
     pub fn decode_entry(&self, index: usize, key: &[u8], value: &Bytes, columns: &[usize], row: &mut [Value]) -> Result<()> {
         let e = &self.indexes[index];
         let (suffix, kept) = split(key, value)?;
@@ -173,6 +179,20 @@ impl Rows {
     }
 }
 
+/// Does the index have all of these columns (places in a statement's row), their values and not only
+/// their sort keys?
+pub fn covers(table: &Table, index: usize, columns: &[usize]) -> bool {
+    let holds = |p: &IndexPart, at: usize| {
+        let c = &table.columns[at];
+        p.column == c.id && c.ty.to_type().is_ok_and(|ty| codec::key_holds_value(&KeyPart { ty, prefix: p.prefix, desc: p.desc }))
+    };
+    let clustered = table.clustered();
+    columns.iter().all(|c| {
+        table.indexes[index].parts.iter().any(|p| p.column == table.columns[*c].id && p.prefix.is_none())
+            || clustered.kind != IndexKind::Hidden && clustered.parts.iter().any(|p| holds(p, *c))
+    })
+}
+
 impl Entries {
     fn new(table: &Table, i: &Index, types: &[Type]) -> Result<Entries> {
         let part = |p: &IndexPart| {
@@ -195,12 +215,12 @@ impl Entries {
     }
 }
 
-fn length(n: usize) -> Result<[u8; 2]> {
+pub(crate) fn length(n: usize) -> Result<[u8; 2]> {
     u16::try_from(n).map(u16::to_be_bytes).map_err(|_| Error::new(1071, "Specified key was too long; max key length is 3072 bytes"))
 }
 
 /// An entry's clustered parts, and what is kept.
-fn split<'a>(key: &'a [u8], value: &'a [u8]) -> Result<(&'a [u8], &'a [u8])> {
+pub(crate) fn split<'a>(key: &'a [u8], value: &'a [u8]) -> Result<(&'a [u8], &'a [u8])> {
     let damaged = || Error::new(1712, "Index entry is corrupted");
     let (head, rest) = value.split_at_checked(3).ok_or_else(damaged)?;
     let n = u16::from_be_bytes([head[1], head[2]]) as usize;
@@ -224,7 +244,7 @@ mod tests {
             auto_increment: false, generated: None, invisible: false, comment: String::new(), absent: None,
         };
         let index = |id, kind, parts: &[(u32, bool)]| Index {
-            id, name: format!("i{id}"), kind, invisible: false, comment: String::new(), using_written: false,
+            id, name: format!("i{id}"), kind, invisible: false, comment: String::new(), using_written: false, implicit: false, ngram: false,
             parts: parts.iter().map(|(column, desc)| IndexPart { column: *column, prefix: None, desc: *desc }).collect(),
         };
         let text = Type::varchar(20, Collation::DEFAULT);
@@ -250,12 +270,12 @@ mod tests {
             let (k, v) = t.entry(index, &row, &key).unwrap();
             assert_eq!(t.key_of_entry(&k, &v).unwrap(), key);
             let columns: &[usize] = if index == 1 { &[0, 1] } else { &[0, 1, 2] };
-            assert!(t.covers(index, columns));
+            assert!(covers(&t.table, index, columns));
             let mut back = vec![Value::Null; 3];
             t.decode_entry(index, &k, &Bytes::from(v), columns, &mut back).unwrap();
             assert_eq!(back, row);
         }
-        assert!(!t.covers(1, &[2]));
+        assert!(!covers(&t.table, 1, &[2]));
     }
 
     #[test]

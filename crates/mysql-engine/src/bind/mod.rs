@@ -9,6 +9,7 @@
 
 pub mod change;
 mod expr;
+mod json;
 mod query;
 pub mod rules;
 mod view;
@@ -16,7 +17,11 @@ mod window;
 pub use view::{ViewCheck, mergeable};
 pub use expr::wrong_arguments;
 
-use crate::catalog::{Relation, same_name};
+use crate::access::account::Known;
+use crate::access::privilege::Privileges;
+use crate::access::rights::Rights;
+use crate::catalog::{Relation, View, same_name};
+use crate::kept::UserVars;
 use crate::names::Name;
 use crate::programs::{Frame, Functions};
 use crate::table_locks::TableLocks;
@@ -24,7 +29,7 @@ use crate::plan::{Aggregate, Expr, ExprKind, Output, Query, Source, Subquery, Wi
 use crate::typing::{self, Typing};
 use mysql_parser::ast::{self, Ident};
 use mysql_types::{Env, Error, Type, Value};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 pub enum Fail {
@@ -45,19 +50,55 @@ pub type Bound<T> = Result<T, Fail>;
 #[derive(Clone, Copy)]
 pub struct Settings<'a> {
     pub env: &'a Env,
+    pub reader: &'a Reader,
     pub database: Option<&'a str>,
     pub only_full_group_by: bool,
-    pub user_vars: &'a HashMap<String, (Value, Type)>,
+    /// The statement's text and where in it spans begin to count: `BINARY a` and `CAST(a AS BINARY)` are
+    /// one tree. Empty when it was warned of before (a prepared statement, a view).
+    pub text: (&'a [u8], u32),
+    pub user_vars: &'a UserVars,
     /// A system variable's value now: 1193 for a name that is none.
     pub system: &'a (dyn Fn(Option<ast::Scope>, &str) -> Result<(Value, Type), Error> + Sync),
     /// LOCK TABLES'.
     pub locked: &'a TableLocks,
+    /// Its temporary tables, which LOCK TABLES says nothing of.
+    pub temporary: &'a crate::temporary::Temporary,
     /// The variables of the stored program whose statement this is, bound as constants: each run
     /// binds anew.
     pub locals: Option<&'a Frame>,
     pub functions: &'a Functions,
     /// `CURRENT_USER()`, where it isn't the session's.
     pub user: Option<&'a str>,
+}
+
+/// Whose rights names are bound with: the session's, and inside a view its definer's.
+pub struct Reader {
+    pub rights: Arc<Rights>,
+    pub known: Arc<Known>,
+    /// In EXPLAIN, which shows what is behind a view: whoever asks, who may read all of that too.
+    pub asker: Option<Arc<Rights>>,
+}
+
+impl Reader {
+    /// Who reads what a view reads.
+    fn inside(&self, v: &View) -> Result<Reader, Error> {
+        let rights = if v.invoker { self.rights.clone() } else { self.rights.of_definer(&self.known, &v.definer)? };
+        Ok(Reader { rights: rights.in_view(), known: self.known.clone(), asker: self.asker.clone() })
+    }
+}
+
+/// What naming a table in FROM asks for.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Naming {
+    /// Nothing: a definition's own expressions, and a view's columns for who may see the view.
+    Free,
+    /// SELECT, on the table or on each column that is read.
+    Read,
+    /// Anything one may do with rows, for the query of a new view: what it reads is asked of its
+    /// definer, whenever it is used.
+    Any,
+    /// The one table an UPDATE or DELETE changes.
+    Change(Privileges),
 }
 
 /// The relations read so far. `None`: there is none of that name.
@@ -97,6 +138,13 @@ pub struct Binder<'a> {
     views: u32,
     /// Things met so far that may differ at every evaluation (`RAND()`, `@a := 1`).
     varying: usize,
+    pub naming: Naming,
+    /// Warnings of what is old in the text, by where it stands: an expression may be bound more than once.
+    pub notes: BTreeMap<u32, (u16, &'static str)>,
+    /// UPDATE or DELETE: a derived table is read whole before a row changes, so it may read the target.
+    rereads: bool,
+    /// `FOR UPDATE` or `FOR SHARE` stands somewhere in it.
+    pub locks: bool,
     /// The tables bound now are those a statement changes, or what it finds their rows by.
     changing: bool,
     /// They are of the side of an outer join that may be missing.
@@ -123,19 +171,27 @@ struct Block {
     tables: Vec<Table>,
     /// Slots of an input row.
     width: usize,
-    /// Slots something reads: a scan fills no others.
-    used: BTreeSet<usize>,
+    /// Slots of the input that queries inside this one read.
+    lent: BTreeSet<usize>,
     phase: Phase,
+    /// Inside an aggregate: names are the rows' columns, in HAVING too.
+    collecting: bool,
     /// The clause names are looked up for, as the server's errors call it.
     clause: &'static str,
     keys: Vec<Expr>,
     aggregates: Vec<Aggregate>,
     subqueries: Vec<Subquery>,
+    /// WITH ROLLUP: any key can be NULL in a sum of groups.
+    rollup: bool,
     windows: Vec<Window>,
     /// `WINDOW w AS (…)`
     window_names: Vec<(Ident, ast::WindowSpec)>,
     /// The select list, for names in GROUP BY, HAVING and ORDER BY: alias, and what it stands for.
     aliases: Vec<(String, ast::Expr)>,
+    /// Tables whose rows a MATCH ranks, by first slot: where the row's clustered key goes. And what
+    /// was searched for so far: the same MATCH twice is one search.
+    row_keys: BTreeMap<usize, usize>,
+    searches: Vec<Arc<crate::fulltext::Search>>,
     /// Blocks further out that something in this one reads.
     reads: BTreeSet<usize>,
     /// The conditions of the views whose tables are its own now, and the join of the last one's.
@@ -152,6 +208,11 @@ enum Phase {
 
 /// A table in FROM.
 struct Table {
+    /// The relation of the catalog that it is.
+    of: Option<Name>,
+    /// The same, when its columns are to be asked about one by one: the reader has SELECT on some of
+    /// them at most.
+    asks: Option<Name>,
     schema: Option<String>,
     alias: String,
     columns: Vec<Column>,
@@ -177,8 +238,14 @@ struct Column {
 }
 
 impl<'a> Binder<'a> {
+    fn note(&mut self, at: ast::Span, code: u16, message: &'static str) {
+        if !self.settings.text.0.is_empty() {
+            self.notes.insert(at.start, (code, message));
+        }
+    }
+
     pub fn new(settings: Settings<'a>, relations: &'a Relations, params: &'a [(Value, Type)]) -> Binder<'a> {
-        Binder { settings, types: Typing { env: settings.env }, relations, params, blocks: Vec::new(), ctes: Vec::new(), missing: Vec::new(), views: 0, varying: 0, changing: false, optional_side: false, resolved: None }
+        Binder { settings, types: Typing { env: settings.env }, relations, params, blocks: Vec::new(), ctes: Vec::new(), missing: Vec::new(), views: 0, varying: 0, naming: Naming::Read, notes: BTreeMap::new(), rereads: false, locks: false, changing: false, optional_side: false, resolved: None }
     }
 
     fn block(&mut self) -> &mut Block {
@@ -188,7 +255,7 @@ impl<'a> Binder<'a> {
     /// Whether LOCK TABLES lets the statement use a table by this name. What a view is made of was
     /// locked with it.
     fn may_use(&self, name: &Name, alias: &str, write: bool) -> Bound<()> {
-        if self.views == 0 && !crate::info::is_system(&name.schema) {
+        if self.views == 0 && !crate::info::is_system(&name.schema) && self.settings.temporary.get(name).is_none() {
             self.settings.locked.check(name, alias, write)?;
         }
         Ok(())
@@ -224,7 +291,7 @@ impl<'a> Binder<'a> {
         let clause = self.block().clause;
         for at in (0..self.blocks.len()).rev() {
             let own = at + 1 == self.blocks.len();
-            if own && matches!(clause, "having clause" | "order clause") {
+            if own && !self.blocks[at].collecting && matches!(clause, "having clause" | "order clause") {
                 if let Some(found) = self.listed(name, clause)? {
                     return Ok(found);
                 }
@@ -233,6 +300,7 @@ impl<'a> Binder<'a> {
                 }
             }
             let Some((table, column)) = find(&self.blocks[at], name, clause)? else { continue };
+            self.may_read(&self.blocks[at].tables[table], column)?;
             let t = &self.blocks[at].tables[table];
             let c = &t.columns[column];
             // What `*` became stands nowhere in the text: it is in full already.
@@ -244,13 +312,61 @@ impl<'a> Binder<'a> {
                 inner.reads.insert(at);
             }
             let b = &mut self.blocks[at];
-            let (input, used) = b.input(table, column);
-            b.used.extend(used);
+            let input = b.input(table, column);
+            if up > 0 && b.phase == Phase::Input {
+                b.lent.extend(input.slots());
+            }
             let found = if b.phase == Phase::Group { b.of_group(input, self.settings.only_full_group_by, name)? } else { input };
             return Ok(if up == 0 { found } else { found.outer(up)? });
         }
+        // Who may not read all of a table isn't told which columns it has.
+        if clause != "having clause" {
+            for n in self.blocks.iter().rev().flat_map(|b| &b.tables).filter_map(|t| t.asks.as_ref()) {
+                self.settings.reader.rights.column(n, &name.name.name, Privileges::SELECT)?;
+            }
+        }
         Err(unknown_column(name, clause).into())
     }
+
+    /// Before anything is said of a table that a query names, its being there too.
+    fn may_name(&self, n: &Name) -> Bound<()> {
+        let r = self.settings.reader;
+        match self.naming {
+            Naming::Free => return Ok(()),
+            Naming::Read => drop(r.rights.some_of(n, Privileges::SELECT)?),
+            Naming::Any => r.rights.some_data(n)?,
+            Naming::Change(p) => drop(r.rights.some_of(n, p)?),
+        }
+        match &r.asker {
+            Some(a) if self.views > 0 && a.some_of(n, Privileges::SELECT).is_err() => Err(behind_view().into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether a table's columns are to be asked about.
+    fn asks(&self, n: &Name) -> bool {
+        let may = |r: &Rights| r.reads(n);
+        let r = self.settings.reader;
+        self.naming != Naming::Free && !(may(&r.rights) && (self.views == 0 || r.asker.as_deref().is_none_or(may)))
+    }
+
+    fn may_read(&self, t: &Table, column: usize) -> Bound<()> {
+        let Some(n) = &t.asks else { return Ok(()) };
+        let r = self.settings.reader;
+        let c = &t.columns[column].name;
+        match self.naming {
+            Naming::Any => r.rights.some_data_in(n, c)?,
+            _ => r.rights.column(n, c, Privileges::SELECT)?,
+        }
+        match &r.asker {
+            Some(a) if self.views > 0 && a.column(n, c, Privileges::SELECT).is_err() => Err(behind_view().into()),
+            _ => Ok(()),
+        }
+    }
+}
+
+fn behind_view() -> Error {
+    Error::new(1345, "EXPLAIN/SHOW can not be issued; lacking privileges for underlying table")
 }
 
 impl Binder<'_> {
@@ -258,18 +374,22 @@ impl Binder<'_> {
     /// the keys of GROUP BY.
     fn listed(&mut self, name: &ast::ColumnName, clause: &'static str) -> Bound<Option<Expr>> {
         let b = self.blocks.last().unwrap();
-        let place = find(b, name, clause)?;
-        let is_key = place.is_some_and(|(t, c)| {
-            let input = b.input(t, c).0.kind;
-            b.keys.iter().any(|k| k.kind == input)
-        });
-        if clause == "having clause" && is_key {
-            return self.during("field list", self.blocks.last().unwrap().phase, |s| s.column(name)).map(Some);
+        let named = |(alias, _): &&(String, ast::Expr)| name.table.is_none() && same_name(alias, &name.name.name);
+        let mut item = if clause == "order clause" { b.aliases.iter().find(named) } else { None };
+        if item.is_none() {
+            let place = find(b, name, clause)?;
+            let is_key = place.is_some_and(|(t, c)| {
+                let input = b.input(t, c).kind;
+                b.keys.iter().any(|k| k.kind == input)
+            });
+            if clause == "having clause" && is_key {
+                let phase = b.phase;
+                return self.during("field list", phase, |s| s.column(name)).map(Some);
+            }
+            item = b.aliases.iter().find(|i| {
+                named(i) || matches!(&i.1.kind, ast::ExprKind::Column(c) if place.is_some() && find(b, c, clause).ok() == Some(place))
+            });
         }
-        let item = b.aliases.iter().find(|(alias, item)| {
-            name.table.is_none() && same_name(alias, &name.name.name)
-                || matches!(&item.kind, ast::ExprKind::Column(c) if place.is_some() && find(b, c, clause).ok() == Some(place))
-        });
         let Some(item) = item.map(|(_, e)| e.clone()) else { return Ok(None) };
         let phase = b.phase;
         // A view keeps the column that is meant.
@@ -287,13 +407,13 @@ impl Block {
     /// An input expression as the groups have it: a key, or the group's first value.
     fn of_group(&mut self, input: Expr, strict: bool, name: &ast::ColumnName) -> Result<Expr, Error> {
         if let Some(n) = self.keys.iter().position(|k| k.kind == input.kind) {
-            return Ok(Expr { kind: ExprKind::Slot(n), ..input });
+            return Ok(Expr { kind: ExprKind::Slot(n), nullable: input.nullable || self.rollup, ..input });
         }
         if strict && !self.depends_on_keys(&input) {
             return Err(self.not_grouped(&input, name));
         }
         let (ty, nullable, strength) = (input.ty.clone(), input.nullable || self.keys.is_empty(), input.strength);
-        let first = Aggregate { func: None, distinct: false, args: vec![input], order: vec![], separator: vec![], ty: ty.clone() };
+        let first = Aggregate { func: None, grouping: vec![], distinct: false, args: vec![input], order: vec![], separator: vec![], ty: ty.clone() };
         Ok(Expr { kind: ExprKind::Slot(self.keys.len() + self.aggregate(first)), ty, nullable, strength })
     }
 
@@ -329,13 +449,16 @@ impl Block {
         })
     }
 
+    /// An input column's name in full.
+    fn name_of(&self, slot: usize) -> String {
+        let t = self.table_of(slot);
+        let schema = t.schema.as_ref().map_or(String::new(), |s| format!("{s}."));
+        format!("{schema}{}.{}", t.alias, t.columns[slot - t.first_slot].name)
+    }
+
     fn not_grouped(&self, e: &Expr, name: &ast::ColumnName) -> Error {
         let column = match e.kind {
-            ExprKind::Slot(slot) => {
-                let t = self.table_of(slot);
-                let schema = t.schema.as_ref().map_or(String::new(), |s| format!("{s}."));
-                format!("{schema}{}.{}", t.alias, t.columns[slot - t.first_slot].name)
-            }
+            ExprKind::Slot(slot) => self.name_of(slot),
             _ => written(name),
         };
         if self.keys.is_empty() {

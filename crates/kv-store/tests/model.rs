@@ -261,6 +261,10 @@ impl World {
         }
         self.open.clear();
         if crash {
+            // Of what it had on its way some arrives, and nothing later.
+            self.bucket.die();
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            self.bucket = self.bucket.another();
             let (log, store) = node(&self.bucket, self.options.clone()).await;
             self.log = log;
             self.store = store;
@@ -318,7 +322,7 @@ impl World {
         }
         if self.open.is_empty() || (what < 80 && self.open.len() < 4) {
             let isolation = if self.rng.gen_bool(0.7) { Isolation::RepeatableRead } else { Isolation::ReadCommitted };
-            let Ok(tx) = self.db.begin(TxOptions { isolation, lock_wait: Duration::from_millis(1) }) else { return };
+            let Ok(tx) = self.db.begin(TxOptions { isolation, lock_wait: Duration::from_millis(1), ..Default::default() }) else { return };
             self.open.push(OpenTx { tx, isolation, snapshot: None, own: BTreeMap::new(), saves: Vec::new() });
             return;
         }

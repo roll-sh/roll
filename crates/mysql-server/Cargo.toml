@@ -21,6 +21,7 @@ roll-crypto.workspace = true
 roll-tls.workspace = true
 # A sleeping session, as the engine gives it.
 serde_json.workspace = true
+socket2.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true

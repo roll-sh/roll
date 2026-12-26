@@ -145,7 +145,8 @@ def call(name, args):
 made = {}
 for name, args in [("workspace_create_project", {"name": "sweep"}), ("storage_create_bucket", {"name": "sweep-bkt"}), ("streams_create", {"name": "sweep"}),
                    ("nosql_create_database", {"name": "sweep"}), ("redis_create_database", {"name": "sweep"}), ("search_create_cluster", {"name": "sweep"}),
-                   ("postgres_create_project", {"name": "sweep"}), ("queues_create_vhost", {"name": "sweep"})]:
+                   ("postgres_create_project", {"name": "sweep"}), ("queues_create_vhost", {"name": "sweep"}),
+                   ("sqlite_create_database", {"name": "sweep"}), ("mysql_create_database", {"name": "sweep"})]:
     made[name] = call(name, args)
     print(("made " if made[name] is not None else "could not make ") + name)
 def by_name(list_tool, args, name):
@@ -185,6 +186,12 @@ if br:
     seen[("postgres", "branch")] = br
 if grant:
     seen[("access", "id")] = grant
+# roll sqlite and roll mysql: a table with a row in each, through their own tools.
+for prod in ("sqlite", "mysql"):
+    db = (made.get(f"{prod}_create_database") or {}).get("id")
+    if db:
+        seen[(prod, "database")] = db
+        call(f"{prod}_execute", {"database": db, "statements": [{"sql": "create table sweep (a int primary key)"}, {"sql": "insert into sweep values (1)"}]})
 def rest(method, path, body):
     req = urllib.request.Request(f"{api}{path}", method=method, data=json.dumps(body).encode(), headers={"authorization": f"Bearer {tok}", "content-type": "application/json"})
     try:
@@ -318,7 +325,7 @@ print(f"{len(reads)} read-only tools, {ran} called ({len(stood_in)} with a stand
 # the catalogue, or a product answering more than its row says). The values are never printed.
 import re
 reader = (rest("POST", "/v1/access/tokens", {"name": "sweep-reader", "rules": [{"product": "*", "resources": "*", "actions": {"read": "allow"}}]}) or {}).get("token")
-SHAPES = [("a roll token", re.compile(r"\brl[a-z]_[a-z2-7]{40}\b")), ("a private key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"))]
+SHAPES = [("a roll token", re.compile(r"\brl[a-z]{1,2}_[a-z2-7]{40}\b")), ("a private key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"))]
 leaks, checked, shown = [], 0, 0
 if reader:
     secrets.discard(reader)
@@ -699,6 +706,9 @@ def journey_ship_from_github():
     pg_id = (pgm or {}).get("id") or ((pgm or {}).get("project") or {}).get("id")
     rd_id = (rd or {}).get("id") or ((rd or {}).get("database") or {}).get("id")
     links = [{"kind": "redis", "ref": rd_id}] + ([{"kind": "postgres", "ref": pg_id}] if pg_id else [])
+    for prod in ("sqlite", "mysql"):
+        db = step(f"{prod}_create_database", {"name": "journey", "workspace_project": pid})
+        links.append({"kind": prod, "ref": (db or {}).get("id"), "prefix": f"{prod.upper()}_"})
     sv = step("apps_create_service", {"project": pid, "name": "journey", "source": {"kind": "image", "image": "registry.invalid/journey:1"}, "links": links}) or {}
     sid = sv.get("id") or (sv.get("service") or {}).get("id")
     if not sid:
