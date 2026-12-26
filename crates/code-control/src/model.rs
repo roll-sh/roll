@@ -545,6 +545,11 @@ pub struct PreviewEnvironment {
     /// `updating`, `failed` or `deleting`.
     pub state: String,
     pub services: Vec<PreviewServiceLink>,
+    /// Whether anybody who has its address opens it (`access: public`). One that needs its link's
+    /// token or a sign-in isn't, nor one whose record doesn't say (from before 2026-12-25): what its
+    /// pages say then stays off a public repo ([`Preview::hide_values`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub open: bool,
     /// The page the change is about, a path of the first service's (roll previews checked it;
     /// still host text to whatever writes it somewhere): where the pull request's link lands.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1084,7 +1089,7 @@ pub struct PreviewServedSecret {
 }
 
 /// Error groups the branch's preview doesn't have: how many, and the most frequent few. A title
-/// is the preview's code's words (untrusted, masked).
+/// is the preview's code's words (untrusted, masked), empty for who may be anybody.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PreviewNewErrors {
     pub branch: String,
@@ -1095,6 +1100,7 @@ pub struct PreviewNewErrors {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PreviewNewError {
     pub service: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub title: String,
 }
 
@@ -1605,6 +1611,11 @@ pub struct Change {
     pub labels: Vec<String>,
     pub checks: Vec<Check>,
     pub preview: Option<Preview>,
+    /// What the project's `teardown` said when it failed as the change's preview went (its exit code
+    /// and its output's tail, the change's code's words). Who can't write to the repo is only told
+    /// that it failed ([`WHY_IS_FOR_WRITERS`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_teardown: Option<String>,
     /// What holds it under its project's previews rules while it has no preview environment.
     #[serde(skip)]
     pub preview_hold: Option<PreviewHold>,

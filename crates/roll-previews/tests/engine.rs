@@ -3425,7 +3425,7 @@ async fn a_writers_comment_sets_the_page_and_the_comment_links_to_it() {
     }
     let id = store.row_by_change(&c.id).unwrap().expect("its preview").id;
     let web = store.preview(&id).unwrap().url.expect("its first service's address");
-    let comment = || code_control::github::preview_comment_for(code.change_or_404(&c.id).unwrap().preview.as_ref(), None, "<!-- m -->", None);
+    let comment = || code_control::github::preview_comment_for(code.change_or_404(&c.id).unwrap().preview.as_ref(), code_control::github::CommentReaders::TheRepos, None, "<!-- m -->", false);
     assert!(comment().contains(&format!("| web | {web} |")), "{}", comment());
 
     // The command as roll code reads it in a writer's comment, handed to the backend as theirs.
@@ -6083,6 +6083,17 @@ async fn a_timing_failure_that_passes_on_its_second_try_is_flaky_and_holds_nothi
     let ran = e.engine.store.flows(&e.project).unwrap()[0].last_run.clone().unwrap();
     assert_eq!((ran.failed.as_ref(), ran.retried.as_ref(), ran.recent_changes.last()), (None, Some(&first), Some(&FlowState::Flaky)), "{ran:?}");
     assert!(!e.pg.branches.lock().iter().any(|b| b.ends_with("-f")), "both runs' copies are gone: {:?}", e.pg.branches.lock());
+
+    // The activity says how a first try failed, never with what the flow typed (too short for a mask).
+    use roll_previews::flows::FlowStep::Type;
+    let flow = e.engine.store.flows(&e.project).unwrap().remove(0);
+    let steps: Vec<_> = flow.steps.iter().map(|s| if let Type(sel, _) = s { Type(sel.clone(), Some("ada".into())) } else { s.clone() }).collect();
+    e.engine.update_flow(&e.project, &flow.id, None, Some(&steps), Some(flow.version), "ada").await.unwrap();
+    let greets = failed_at_1("text \"Hello, ada\" isn't on the page", true);
+    e.apps.flow_reports.lock().insert(id.clone(), vec![[("flow:checkout.1".to_string(), greets)].into(), Default::default()].into());
+    e.code.edit("chg_fk", |c| c.head = "cs_fk3".into());
+    passes_until(&e, "the flow tried twice", || shot_at(&e, &id, "cs_fk3")).await;
+    assert_eq!((said(&e, &id, "failed on timing at step 1: the text it expects isn't on the page"), said(&e, &id, "Hello, ada")), (1, 0));
 }
 
 /// On a preview of two services (web, api), a flow whose first try sent a write to another host
@@ -6488,10 +6499,13 @@ async fn a_flows_given_value_is_masked_in_its_page_and_logs() {
     e.engine.update_flow(&e.project, &flow.id, None, Some(&steps), Some(1), "ada").await.unwrap();
     // The app echoes it on the checkpoint's page.
     e.apps.page_report.lock().insert("flow:checkout.1".into(), roll_previews::PageReport { text: Some(format!("Thanks, {given}")), ..Default::default() });
+    let why = format!("text \"Thanks, {given}\" isn't on the page");
+    e.apps.page_report.lock().entry("flow:checkout.1".into()).and_modify(|r| (r.step, r.step_at) = (Some(why), Some(1)));
     e.code.edit("chg_gv", |c| c.head = "cs_gv2".into());
     passes_until(&e, "the flow replayed", || shot_at(&e, &chg().id, "cs_gv2")).await;
     let page = e.engine.store.kept_page(&chg().id, "flow:checkout.1").unwrap().expect("its checkpoint");
     assert_eq!(page.report.text.as_deref(), Some("Thanks, ***"));
+    assert_eq!(page.report.step.as_deref(), Some("the text it expects isn't on the page"), "nor does why the flow failed quote it");
     let (_, lines) = e.engine.logs(&chg().id, None, 10).await.unwrap();
     assert_eq!(lines, ["signup for ***"]);
 }

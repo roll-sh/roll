@@ -889,6 +889,7 @@ impl Code {
         };
         // How it lands: its own choice while the repo allows it, else the repo's default.
         c.land_method = Some(Self::land_method_of(r, &c));
+        c.preview_teardown = crate::github::failed_teardown(self, &c, reads)?;
         Ok(c)
     }
 
@@ -1000,13 +1001,17 @@ impl Code {
         self.change_view(c)
     }
 
-    /// `c` (`r`'s) as `caller` sees it: why its preview failed holds what the app printed and may name
-    /// what roll.toml does, so only who can write to the repo reads it.
+    /// `c` (`r`'s) as `caller` sees it: why its preview or its teardown failed holds what the app
+    /// printed and may name what roll.toml does, so only who can write to the repo reads it. In a
+    /// public repo nobody else reads its errors' text or its schema changes' values either.
     pub(crate) fn seen_by(&self, caller: &Caller, r: &RepoRow, mut c: Change) -> Change {
-        if let Some(p) = c.preview.as_mut().filter(|p| p.error.is_some())
-            && self.check_write(caller, r).is_err()
-        {
-            p.error = Some(p.error_for_readers());
+        if (c.preview.is_some() || c.preview_teardown.is_some()) && self.check_write(caller, r).is_err() {
+            if let Some(p) = c.preview.as_mut() {
+                p.hide_from_reader(r.visibility == Visibility::Public);
+            }
+            if let Some(said) = c.preview_teardown.as_mut() {
+                *said = WHY_IS_FOR_WRITERS.into();
+            }
         }
         c
     }

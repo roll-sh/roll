@@ -925,6 +925,7 @@ async fn connect_import_webhooks_and_mirror() {
             slug: "pr5-shop".into(),
             state: state.into(),
             services: vec![code_control::model::PreviewServiceLink { name: "web".into(), url: "http://web-pr5-shop.preview.test".into(), state: "sleeping".into() }],
+            open: false,
             page: None,
             resources: Vec::new(),
             sleeping_usd_month: 0.01,
@@ -1017,6 +1018,20 @@ async fn connect_import_webhooks_and_mirror() {
     // accepted for a writer who isn't the change's author, through the preview backend.
     let accepted = Arc::new(Accepted::default());
     a.code.set_preview_backend(accepted.clone());
+    // A flow that failed: at which step, never why (nobody says that its repository is private, and
+    // its preview isn't open to everybody).
+    let mut failing = env("ready");
+    let at = code_control::model::PreviewPageReview { path: "flow:pay.1".into(), percent: 0.0, by: None, unstable: false, failed: Some("step 1: text \"the test account\" isn't on the page".into()) };
+    failing.environment.as_mut().unwrap().visual_review =
+        Some(code_control::model::PreviewVisualReview { state: "changed".into(), branch: "main".into(), percent: 0.0, by: None, required: false, head: Some("cs_seen".into()), pages: vec![at], untaken: 0, reason: None, flows: Vec::new(), engines_missed: Vec::new() });
+    a.code.report_environment(c5_id, Some(&failing)).unwrap();
+    until("the comment and roll/visual say where the flow failed", || async {
+        let said = |text: &str| g.mock.calls.lock().iter().any(|(_, _, b)| b.to_string().contains(text));
+        said("its flow `pay` failed at step 1, where") && said("Flow pay failed at step 1: fix it")
+    })
+    .await;
+    assert!(!g.mock.calls.lock().iter().any(|(_, _, b)| b.to_string().contains("the test account")));
+
     let mut waiting = env("ready");
     waiting.environment.as_mut().unwrap().visual_review =
         Some(code_control::model::PreviewVisualReview { state: "changed".into(), branch: "main".into(), percent: 8.0, by: None, required: false, head: Some("cs_seen".into()), pages: Vec::new(), untaken: 0, reason: None, flows: Vec::new(), engines_missed: Vec::new() });
@@ -1060,13 +1075,14 @@ async fn connect_import_webhooks_and_mirror() {
         preview_calls("/statuses/").iter().any(|(_, _, b)| b["state"] == "success" && b["description"] == "Preview removed before it was ready")
     })
     .await;
-    // Gone with its teardown failing: the comment says so, in a fence its output can't close.
+    // Gone with its teardown failing: the comment says so and links to the change, which has what
+    // the job printed.
     a.code.report_environment(c5_id, Some(&env("ready"))).unwrap();
     a.code.report_environment_gone(c5_id, Some("the teardown command failed with exit code 3\n\n```\nwebhook still registered")).unwrap();
     until("the comment names the failed teardown", || async {
         preview_calls("/issues/comments/").iter().any(|(_, _, b)| {
             let body = b["body"].as_str().unwrap_or("");
-            body.starts_with("**roll preview**: deleted. Its teardown failed:") && body.contains("exit code 3") && body.matches("```").count() == 2
+            body.starts_with("**roll preview**: deleted. Its teardown failed. [See why in roll](") && !body.contains("exit code 3") && !body.contains("webhook still registered")
         })
     })
     .await;
@@ -2702,6 +2718,7 @@ async fn outbound_notifications_once_each() {
     a.code.db.sql().execute("UPDATE changes SET github_pr = 77 WHERE id = ?", [c7["id"].as_str().unwrap()]).unwrap();
     check(c7["id"].as_str().unwrap(), json!({ "name": "later", "status": "running" })).await;
     until("the later check run", || async { g.mock.check_runs.load(Ordering::SeqCst) > n }).await;
+    let c7 = c7["id"].as_str().unwrap().to_string();
     let calls = g.mock.calls.lock().clone();
     assert_eq!(calls.iter().filter(|(_, p, _)| p == "/repos/acme/app/issues/5/comments").count(), 1, "{calls:?}");
     assert_eq!(calls.iter().filter(|(_, p, _)| p == "/repos/acme/app/pulls/5").count(), 1, "{calls:?}");
@@ -2726,6 +2743,23 @@ async fn outbound_notifications_once_each() {
     a.ok("POST", &format!("/v1/code/work/{w12}/complete"), None).await;
     until("issue 12's notification handled", || async { mark(a, &format!("issue-closed:{w12}")).as_deref() == Some("done") }).await;
     assert!(!g.mock.calls.lock().iter().any(|(_, p, _)| p.starts_with("/repos/acme/app/issues/12")));
+
+    // Requests its preview answers differently than main's: `roll` says how many, and which only
+    // where the repository is private on GitHub.
+    let c7 = a.code.change_or_404(&c7).unwrap();
+    let up = json!({ "state": "running", "url": null, "postgres": null, "redis": null, "error": null, "created_at": 1, "environment": {
+        "id": "pv_7", "slug": "pr77", "state": "ready", "services": [], "resources": [], "sleeping_usd_month": 0.0, "active_usd_hour": 0.0, "dashboard_url": null, "head": c7.head, "regressions_compared": true,
+        "replay": { "asked": 3, "differs": 1, "differ": [{ "service": "web", "method": "GET", "path": "/u/ada", "status": 500, "main_status": 200 }] } } });
+    a.code.report_environment(&c7.id, Some(&serde_json::from_value(up).unwrap())).unwrap();
+    let said = |text: &str| g.mock.calls.lock().iter().any(|(_, _, b)| b.to_string().contains(text));
+    a.code.put_check(&c7, Some(&c7.head), &own("unit", "failure")).unwrap();
+    until("roll says how many answer differently", || async { said("the same 3 requests, and 1 answer differently.") }).await;
+    assert!(!said("/u/ada"));
+    g.mock.private.store(true, Ordering::SeqCst);
+    let ev = json!({ "action": "privatized", "repository": repo_json(&g.mock), "sender": { "login": "human", "id": 5 }, "installation": { "id": INSTALLATION } });
+    assert_eq!(hook(a, "repository", "v-1", &ev, SECRET).await, StatusCode::OK);
+    a.code.put_check(&c7, Some(&c7.head), &own("lint", "failure")).unwrap();
+    until("roll says which", || async { said("- GET `/u/ada`: 500 here, 200 there") }).await;
 }
 
 // ── automations (chatops::github) ──

@@ -16,6 +16,7 @@ pub mod checkout;
 pub mod cluster;
 mod clone_packs;
 pub mod prepared;
+mod preview_readers;
 pub mod db;
 mod diff_room;
 mod documents;

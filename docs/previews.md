@@ -624,7 +624,7 @@ state. A pass of the reconciler:
        whatever happened. `rehearsal` (`{head, by, at, ok, ms, error}`, `ok` null while it waits)
        says how it went beside the release's time, at the head it's for only (one asked at an
        earlier head never runs, and an earlier head's outcome isn't shown); a failure is said
-       (masked, one line), never the converge's, and it runs once a head. With
+       (masked, one line; on the change only to who can write to the repo), never the converge's, and it runs once a head. With
        `release_checks` (`check` or `required`, off by default) roll rehearses it at every head of
        a change instead, queued or not, and with `required` the change can't land in roll until,
        at its head, with its preview settled there (main's code runs before it settles), the
@@ -695,8 +695,9 @@ state. A pass of the reconciler:
    when a removal after it is retried (a crash during the job itself runs it again, so make it
    safe to repeat). A failure doesn't keep the preview: it's in rolld's log and the activity, and
    the change is told as the preview goes (`Code::report_environment_gone`): the `preview` event
-   carries `teardown` (its exit code and output's tail) and the pull request's comment reads
-   "deleted. Its teardown failed:" with that output in a fence it can't close.
+   carries `teardown` (its exit code and output's tail), the change shows it to who can write to
+   the repo (`preview_teardown`), and the pull request's comment says that it failed and links
+   to the change. The output itself is never in the comment.
 
 The reconciler passes every 15 s, and right away when something is asked of it or roll code
 says something changed. What a pass costs follows what changed, not how many projects and
@@ -3194,7 +3195,9 @@ rotation"), `unopened` how many no key here opens.
   it as, with where (`served_secrets: [{key, path}]`, for the run's head): on the record, first
   on the sheet's verdict strip ("1 secret value in what it serves") and in a box under it, in
   `roll preview show`, in the activity when it changes, and in the pull request comment
-  ("**Secret values in what it serves:** `STRIPE_KEY` in `/assets/app.js`"), never the value
+  ("**Secret values in what it serves:** `STRIPE_KEY` in `/assets/app.js`") and on the change's
+  page, never the value. On a public repository the comment, and the change for who can't write
+  there, only say how many ("It serves 1 secret value. See which in roll")
   (checked in the screenshot image: a page's document, its script and its fetch answer kept by
   path, the query left out; live: `scripts/preview-cost.sh`'s service serves its environment at
   `/env.txt`, and the record names `DATABASE_URL` there without the password).
@@ -4859,8 +4862,13 @@ backends' own, before previews key them), and keeps the ones main's doesn't have
 (`new_errors`: how many, and the most frequent five by service and title, masked and shown to
 120 characters; their values are read only when that set moved). The verdict strip leads with
 "2 new errors against main" (opening Errors) and the change page lists them; the pull request's
-comment only counts them by service (their lines can hold a branch's data, and anyone reading the
-pull request reads its comment). A change reports the preview again; an error fixed (gone from
+comment only counts them by service and links there (their lines can hold a branch's data, and
+anyone reading the pull request reads its comment). On a public repo the change page has their
+text for who can write to it; everybody else sees how many there are and in which service. The
+same goes for the first page's own errors, on the page and in a public pull request's comment, and
+for the values in the schema changes: a default, a check, an index's condition and an enum's labels
+read `…`, names and types stay (`code-control/src/preview_readers.rs`). A repo whose host didn't
+say that it's private counts as public. A change reports the preview again; an error fixed (gone from
 the last hour) goes. A preview asleep keeps what it last said. An error whose line holds a
 per-preview value reads as new only if it's new without them: a group main's has under another
 fingerprint is the same one when their titles match with each preview's own names (its id and
@@ -4874,7 +4882,9 @@ trace without the span counts as 0) here and on main's preview, and the one that
 sheet's route table ("SELECT orders +280 ms"), the record's `slower_routes`, the change page and
 the pull request's comment (checked live in `scripts/preview-cost.sh`, against main's preview
 running beside the change's, with `ROLL_PREVIEWS_COMPARE_EVERY=5`). Only spans this node keeps compare (main's on its holder); a roll
-apps service's traces have no spans here, so its routes say no reason.
+apps service's traces have no spans here, so its routes say no reason. On a public repo the comment,
+and the change for who can't write there, say the route and its times without the span: its name
+is in the app's traces, on none of its pages.
 `a_slower_routes_time_is_put_on_the_span_that_grew`.
 
 Regressions as a check (Lighthouse CI's budgets, Sentry's regression gates): with the project's
@@ -6689,7 +6699,10 @@ service's: "Notes on every preview", below).
     that can't run (an element that never appears, a key on nothing, a page that left the
     origin, the 20 s spent) or assertion that doesn't hold, and says which: `step_at` (1 on, of
     the flow's steps as listed, checkpoints counted) and why (`step`: `click #pay: nothing
-    matched`, `text "Order placed" isn't on the page`, `path is /orders: it's /cart`). The
+    matched`, `text "Order placed" isn't on the page`, `path is /orders: it's /cart`). A reason
+    never quotes what a flow of its run or their sign-in types, of whatever length: one that
+    would, or that was too long to keep whole, says only what kind of thing wasn't so ("the text
+    it expects isn't on the page"). The
     checkpoint after it is taken where it stopped, and so are the ones after that (the flow
     goes no further). roll stopping it before a typed step without its value isn't a failure:
     that checkpoint says only `step`, and the flow is `stopped`.
@@ -6710,8 +6723,12 @@ service's: "Notes on every preview", below).
       push fixes it. An acceptance carries to a later head only where that head's checkpoint
       didn't fail: a push that still fails there asks someone again, however alike its picture. `roll/visual` fails ("Flow checkout failed at step 1: click #add: nothing
       matched: fix it, or accept it in roll"), the comment says it, and with `required` roll
-      code's landing waits ("its flow checkout failed at step 1: click #add: nothing matched,
-      where main's doesn't: fix it, or someone else accepts it on its preview"). A rule of its own
+      code's landing waits ("its flow checkout failed at step 1, where main's doesn't: fix it, or
+      someone else accepts it on its preview": at which step, not why, since every reader reads a
+      blocker). On a public repository the status, the comment and the change, for who can't
+      write there, say why only while anybody can open the preview (`access: "public"`); else
+      they say at which step too. The same goes for the page's words against main's and an
+      accessibility finding's markup: how many, and a link to roll. A rule of its own
       (`flows: off | check | required`) was the other way; the flows' checkpoints are already
       the visual review's pages, accepted, refused and carried forward there, so a failure joins
       them rather than needing a second rule, status and setting for the same pages.
@@ -8701,8 +8718,8 @@ Ranked by what a person notices first. Done so far:
   column made NOT NULL), on the sheet and unfolded in the pull request comment;
 - replies on a page's notes (Vercel Comments' threads): comment reviews naming the note, listed
   under it on the page, in the sheet (with a reply box) and by `roll preview notes`;
-- a teardown's failure told to the change: the `preview` event's `teardown`, and the pull
-  request comment's "deleted. Its teardown failed:" with the job's output fenced;
+- a teardown's failure told to the change: the `preview` event's `teardown`, the change's
+  `preview_teardown`, and the pull request comment's "deleted. Its teardown failed.";
 - the page's checks (speed, Core Web Vitals, accessibility, SEO, links, words) in a world of
   their own, an isolated world with the page's DOM but none of its JavaScript: a page that
   replaced `JSON.stringify` and locked a fake `window.axe` reported a 1 ms load, its own words

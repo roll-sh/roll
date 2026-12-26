@@ -40,8 +40,9 @@ fn unread(v: &Review) -> bool {
 }
 
 /// The change's preview results at `head` (a changeset's hex), when its preview is at that head
-/// and has any.
-pub(crate) fn preview_facts(c: &Change, head: &str) -> Option<PreviewFacts> {
+/// and has any: as whoever reads the review may read them.
+pub(crate) fn preview_facts(r: &RepoRow, c: &Change, head: &str) -> Option<PreviewFacts> {
+    let c = crate::preview_readers::for_a_review(r, c);
     let e = c.preview.as_ref()?.environment.as_ref()?;
     if e.head.as_deref() != Some(head) {
         return None;
@@ -99,7 +100,7 @@ impl Code {
         }
         let r = self.repo_by_id(&c.repo_id)?;
         let Some(head) = self.store.resolve(&r.id, &c.head)? else { return Ok(None) };
-        let Some(facts) = preview_facts(&c, &head.to_string()) else { return Ok(None) };
+        let Some(facts) = preview_facts(&r, &c, &head.to_string()) else { return Ok(None) };
         if facts.pages.is_empty() {
             return Ok(None);
         }

@@ -52,6 +52,7 @@ export const Route = createFileRoute("/$owner/$repo/changes/$number")({
 const ChangeManage = lazy(() => import("@/components/repo/change-manage"));
 // A preview's panel (its flows, checks and endpoints) loads with a pull request that has one.
 const PreviewEnvironmentView = lazy(() => import("@/components/code/preview-environment").then((m) => ({ default: m.PreviewEnvironmentView })));
+const TeardownFailed = lazy(() => import("@/components/code/preview-environment").then((m) => ({ default: m.TeardownFailed })));
 
 function ChangePage() {
   const repo = Route.useRouteContext().repo.full_name;
@@ -226,7 +227,13 @@ function Aside({ repo, change: c, status, checks }: { repo: string; change: Chan
       )}
       <section>
         <h2 className="text-[13px] font-semibold">Preview</h2>
-        {!p ? (
+        {!p && c.preview_teardown ? (
+          <div className="mt-2">
+            <Suspense fallback={<p className="text-[12px] text-subtle">Loading what its teardown said…</p>}>
+              <TeardownFailed said={c.preview_teardown} />
+            </Suspense>
+          </div>
+        ) : !p ? (
           <p className="mt-2 text-[12px] text-subtle">No preview for this pull request.</p>
         ) : p.environment ? (
           <div className="mt-2">
