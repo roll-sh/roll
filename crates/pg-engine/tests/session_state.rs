@@ -679,6 +679,38 @@ fn only_keys_that_are_the_same_for_everybody_are_computed_for_a_search() {
     });
 }
 
+/// A statement that waits for the size model another session lays out waits for no longer than its timeout; and a model that
+/// can't be made, for a row an older snapshot sees and the index hasn't, is no statement's error.
+#[test]
+fn a_size_model_is_waited_for_no_longer_than_a_timeout_and_fails_no_statement() {
+    on_thread(|| {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let mut s = engine_session(open_store(dir.path()), "b");
+            run(&mut s, "CREATE TABLE t (a int, b int); INSERT INTO t SELECT g, g FROM generate_series(0, 300) g");
+        }
+        let store = open_store(dir.path());
+        let mut s = engine_session(store.clone(), "b");
+        let oid = run(&mut s, "SELECT 't'::regclass::oid::int8");
+        let oid: u32 = oid.lines().nth(2).unwrap().parse().unwrap();
+        let making = pg_engine::exec::sizing::building_for_test(s.state.db.instance, oid);
+        run(&mut s, "SET statement_timeout = '200ms'");
+        let start = std::time::Instant::now();
+        let out = run(&mut s, "INSERT INTO t VALUES (301, 301)");
+        assert!(out.contains("canceling statement due to statement timeout"), "{out}");
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        drop(making);
+        run(&mut s, "RESET statement_timeout; INSERT INTO t VALUES (301, 301)");
+        let mut old = engine_session(store, "b");
+        run(&mut old, "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM t");
+        run(&mut s, "DELETE FROM t WHERE a = 0; CREATE INDEX i ON t USING gin ((ARRAY[1000 / a])); CREATE INDEX h ON t USING gist (point(1000 / a, 0))");
+        for q in ["SELECT pg_relation_size('i') >= 0, pg_relation_size('h') >= 0", "SET enable_seqscan = off; EXPLAIN SELECT * FROM t WHERE ARRAY[1000 / a] @> ARRAY[3]", "SELECT count(*) FROM t"] {
+            let out = run(&mut old, q);
+            assert!(!out.contains("ERROR") && !out.contains("division by zero"), "{q}: {out}");
+        }
+    });
+}
+
 /// An index on a function that reads a table has no search structure: what the table says changes without a write to the
 /// indexed one, and every row is computed as it is read. (18.6's index has what the function gave when the row was
 /// written, so it finds the row by "old" for ever.)

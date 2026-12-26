@@ -27,19 +27,31 @@ pub struct Judged {
     keys: Option<Arc<BoundIndex>>,
     /// Its predicate is, too.
     predicate: bool,
+    /// What it computes, in a number (`form`).
+    form: u64,
 }
 
-/// What a session keeps of an index (`SessionState::judged`), for the catalog's version. (None: it doesn't bind.)
-pub type Kept = (u64, Option<Arc<Judged>>);
+/// What a session keeps of an index (`SessionState::judged`), for the catalog's version and the generation of its
+/// settings: a literal in it is read under them ('2026-07-01 00:00' in the session's TimeZone). (None: it doesn't bind.)
+pub type Kept = ((u64, u64), Option<Arc<Judged>>);
 
 /// Index `bix`, of `t`, to compute its keys for a reader (its predicate aside). None: they may be others for others.
 pub fn keys_of(t: &Table, bix: &BoundIndex, ctx: &ExecCtx) -> Option<Arc<BoundIndex>> {
     judged(t, &bix.index, ctx)?.keys.clone()
 }
 
-/// Index `ix` judged, once per version of the catalog. None: a name in it isn't found.
+/// What index `ix` of `t` computes for this session, in a number: a model of it that sessions share is one for those who
+/// have the same (0: columns alone).
+pub fn form(t: &Table, ix: &Arc<Index>, ctx: &ExecCtx) -> u64 {
+    match ix.predicate.is_none() && ix.columns.iter().all(|c| matches!(c.key, IndexKey::Column(_))) {
+        true => 0,
+        false => judged(t, ix, ctx).map_or(1, |j| j.form),
+    }
+}
+
+/// Index `ix` judged, once per version of the catalog and of the settings. None: a name in it isn't found.
 fn judged(t: &Table, ix: &Arc<Index>, ctx: &ExecCtx) -> Option<Arc<Judged>> {
-    let version = ctx.catalog_version();
+    let version = (ctx.catalog_version(), ctx.sess.settings.borrow().generation());
     if let Some((v, j)) = ctx.sess.judged.borrow().get(&ix.oid)
         && *v == version
     {
@@ -67,7 +79,7 @@ fn judge(t: &Table, ix: &Arc<Index>, ctx: &ExecCtx) -> Option<Judged> {
         e.columns().into_iter().for_each(|c| ok &= t.columns.get(c).is_some_and(|c| c.domain.is_none()));
         ok
     };
-    let mut j = Judged { keys: None, predicate: false, written };
+    let mut j = Judged { keys: None, predicate: false, form: 1, written };
     if j.written.keys.iter().all(clean) {
         // (No function of a user's is in it: binding it looks at none.)
         let mut only = (**ix).clone();
@@ -77,6 +89,12 @@ fn judge(t: &Table, ix: &Arc<Index>, ctx: &ExecCtx) -> Option<Judged> {
         cat.put_index(only);
         b.cat = Arc::new(cat);
         let bix = b.bound_index(&t, ix.oid).ok()??;
+        j.form = {
+            use std::hash::Hasher;
+            let mut h = std::hash::DefaultHasher::new();
+            h.write(format!("{:?}|{:?}", bix.keys, bix.predicate).as_bytes());
+            h.finish().max(2)
+        };
         j.predicate = bix.predicate.is_some() == j.written.predicate.is_some() && bix.predicate.iter().all(same_for_all);
         if bix.keys.iter().all(same_for_all) {
             j.keys = Some(Arc::new(bix));

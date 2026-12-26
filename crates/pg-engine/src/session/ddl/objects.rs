@@ -592,6 +592,17 @@ impl Ddl<'_, '_> {
         let (table, oid) = (t.oid, ix.oid);
         let relock = [(table, SHARE_UPDATE_EXCLUSIVE), (oid, SHARE_UPDATE_EXCLUSIVE)];
         let safe = ix.predicate.is_none() && ix.columns.iter().all(|c| matches!(c.key, IndexKey::Column(_)));
+        // (An SQL function whose body doesn't bind where the build runs it: DefineIndex, which looks for mutable functions
+        // with that search_path, fails before there is an index.)
+        if !safe {
+            self.qualify_index(oid)?;
+            self.as_owner(t.owner, |d| {
+                let mut b = d.binder();
+                b.cat = Arc::new(d.cat.clone());
+                b.skip_procs = true;
+                b.bound_index(&Arc::new(t.clone()), oid).map(drop)
+            })?;
+        }
         let _held = self.session_locks(&relock)?;
         // (pg_stat_progress_create_index for the whole statement: DefineIndex starts it before
         // its first wait. The build's own report goes into it.)

@@ -1280,6 +1280,13 @@ fn claim_build(db: u64, t: u32, ctx: &ExecCtx) -> Result<Option<BuildClaim>> {
     Ok(Some(BuildClaim(key)))
 }
 
+/// Another session laying out table `t`'s model, until what this returns is dropped.
+#[doc(hidden)]
+pub fn building_for_test(db: u64, t: u32) -> impl Drop {
+    BUILDING.0.lock().unwrap_or_else(|e| e.into_inner()).push((db, t));
+    BuildClaim((db, t))
+}
+
 /// Waits for another session's build that gave up after 10 s (and built a copy of their own).
 static BUILD_WAITS_EXPIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -5651,10 +5658,11 @@ fn gin_sizes(
     ctx: &ExecCtx,
 ) -> Result<Option<GinSizes>> {
     let sizes = || Ok(gin_model(t, bix, indexes, ctx)?.map(|g| (g.nblocks(), g.stats())));
-    if let Some(n) = shared_model(t, bix.index.oid, ctx, sizes)? {
+    let form = super::derive::form(t, &bix.index, ctx);
+    if let Some(n) = shared_model(t, bix.index.oid, form, ctx, sizes)? {
         return Ok(n);
     }
-    model_pages(t.oid, bix.index.oid, ctx, sizes)
+    model_pages(t.oid, bix.index.oid, form, ctx, sizes)
 }
 
 /// A GIN index's pages and its metapage's statistics.
@@ -5666,14 +5674,14 @@ type GinSizes = (u64, crate::catalog::ginsim::GinStats);
 /// build history stay as they were.
 struct Shared<T> {
     ts: u64,
-    key: (u64, usize, usize),
+    key: (u64, usize, usize, u64),
     model: T,
 }
 
 /// `build`'s model of index `index` of `t`, shared (`Shared`): built again only when the
-/// table, the catalog or the index's build history changed since. None: not for this
+/// table, the catalog, the index's build history or what it computes for the reader (`derive::form`) changed since. None: not for this
 /// transaction (it has writes of its own, or a snapshot older than the model).
-fn shared_model<T: Clone + Send + 'static>(t: &Table, index: u32, ctx: &ExecCtx, build: impl FnOnce() -> Result<T>) -> Result<Option<T>> {
+fn shared_model<T: Clone + Send + 'static>(t: &Table, index: u32, form: u64, ctx: &ExecCtx, build: impl FnOnce() -> Result<T>) -> Result<Option<T>> {
     let (writes, snap) = {
         let txn = ctx.txn.borrow();
         (txn.journal_pos() > 0 || txn.has_writes(), ctx.snapshot().map_or_else(|| txn.snapshot_ts(), |s| s.ts()))
@@ -5685,7 +5693,7 @@ fn shared_model<T: Clone + Send + 'static>(t: &Table, index: u32, ctx: &ExecCtx,
     let slot = crate::txn::watch::slot(index, true);
     let key = {
         let rf = db.relfiles.of(t.oid).read();
-        (ctx.catalog().version, rf.gin_built.get(&index).map_or(0, |h| h.len()), rf.gist_logs.get(&index).map_or(0, |l| l.version()))
+        (ctx.catalog().version, rf.gin_built.get(&index).map_or(0, |h| h.len()), rf.gist_logs.get(&index).map_or(0, |l| l.version()), form)
     };
     if let Some(st) = db.watch.state(t.oid, slot) {
         let g = super::search::held(&st, ctx)?;
@@ -5898,7 +5906,7 @@ pub type GistModel = Arc<Option<(crate::catalog::gistsim::Gist, Vec<Vec<u8>>)>>;
 /// bytes a row: past a million rows it isn't kept).
 fn gist_model_shared(t: &Arc<Table>, bix: &BoundIndex, indexes: &[BoundIndex], ctx: &ExecCtx) -> Result<GistModel> {
     let small = ctx.catalog().relstats.get(&t.oid).is_none_or(|r| r.tuples <= 1e6);
-    if small && let Some(m) = shared_model(t, bix.index.oid, ctx, || Ok(Arc::new(gist_model(t, bix, indexes, ctx)?)))? {
+    if small && let Some(m) = shared_model(t, bix.index.oid, super::derive::form(t, &bix.index, ctx), ctx, || Ok(Arc::new(gist_model(t, bix, indexes, ctx)?)))? {
         return Ok(m);
     }
     Ok(Arc::new(gist_model(t, bix, indexes, ctx)?))
@@ -5906,14 +5914,14 @@ fn gist_model_shared(t: &Arc<Table>, bix: &BoundIndex, indexes: &[BoundIndex], c
 
 thread_local! {
     /// GIN models' page counts and statistics, by index, with what they were computed from.
-    static MODEL_PAGES: std::cell::RefCell<HashMap<u32, ((u64, u64, u64, u64, usize), Option<GinSizes>)>> = Default::default();
+    static MODEL_PAGES: std::cell::RefCell<HashMap<u32, ((u64, u64, u64, u64, usize, u64), Option<GinSizes>)>> = Default::default();
 }
 
 /// A GIN index's modelled pages and statistics (`pages`, which reads every row of its table):
 /// computed again only when something it depends on may have changed: the snapshot, the
 /// catalog, the index's build history. (Not cached for a transaction with writes of its
 /// own, which a savepoint rollback may undo.) The planner asks for them on every plan.
-fn model_pages(table: u32, index: u32, ctx: &ExecCtx, pages: impl FnOnce() -> Result<Option<GinSizes>>) -> Result<Option<GinSizes>> {
+fn model_pages(table: u32, index: u32, form: u64, ctx: &ExecCtx, pages: impl FnOnce() -> Result<Option<GinSizes>>) -> Result<Option<GinSizes>> {
     let (writes, id) = {
         let txn = ctx.txn.borrow();
         (txn.journal_pos() > 0 || txn.has_writes(), txn.id)
@@ -5929,7 +5937,7 @@ fn model_pages(table: u32, index: u32, ctx: &ExecCtx, pages: impl FnOnce() -> Re
     };
     // (The rows it reads are the snapshot's: `txn.scan`.)
     let snap = ctx.snapshot().map_or_else(|| ctx.txn.borrow().snapshot_ts(), |s| s.ts());
-    let key = (ctx.sess.db.instance, snap, ctx.catalog().version, id, history);
+    let key = (ctx.sess.db.instance, snap, ctx.catalog().version, id, history, form);
     if let Some(n) = MODEL_PAGES.with(|m| m.borrow().get(&index).filter(|(k, _)| *k == key).map(|(_, n)| *n)) {
         return Ok(n);
     }

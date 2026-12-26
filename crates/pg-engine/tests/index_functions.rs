@@ -229,3 +229,27 @@ fn a_row_an_index_function_fails_for_stops_no_other_write() {
     drop(s);
     e.shutdown();
 }
+
+/// A btree on a function has the size its entries give, each its own, also when they are all there is to lay its model out from.
+#[test]
+fn an_index_on_a_function_has_its_size_after_a_crash() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(&dir.path().join("live"));
+    let mut s = connect(&e, 1);
+    s.query(
+        "CREATE FUNCTION pad(a int) RETURNS text LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RETURN lpad(a::text, 6, '0') || repeat('x', a % 7 * 40); END $$; \
+         CREATE TABLE t (a int); INSERT INTO t SELECT generate_series(1, 3000); CREATE INDEX t_pad ON t (pad(a)); CREATE INDEX t_part ON t (pad(a)) WHERE length(pad(a)) > 100",
+    )
+    .unwrap();
+    let size = "SELECT pg_relation_size('t_pad') || ' ' || pg_relation_size('t_part')";
+    let was = first(&mut s, size);
+    copy_dir(&dir.path().join("live"), &dir.path().join("crashed"));
+    let e2 = open_with(&dir.path().join("crashed"), false);
+    let mut s2 = connect(&e2, 2);
+    // (Nothing of the owner's is needed for it.)
+    s2.query("CREATE OR REPLACE FUNCTION pad(a int) RETURNS text LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RAISE EXCEPTION 'pad'; END $$").unwrap();
+    assert_eq!(first(&mut s2, size), was);
+    drop((s, s2));
+    e.shutdown();
+    e2.shutdown();
+}
