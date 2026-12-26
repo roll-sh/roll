@@ -25,6 +25,10 @@ pub enum Redis {
         /// Seconds without clients before scaling to zero; 0 = always on.
         #[arg(long)]
         idle: Option<i64>,
+        /// Make it in this workspace project (id or name): your role there decides. Without it, in
+        /// the project of the app this directory is linked to, if it is to one.
+        #[arg(long)]
+        project: Option<String>,
     },
     /// Show a database: state, connection details, replicas.
     Show { db: String },
@@ -160,6 +164,14 @@ fn print_reply(v: &Value, indent: usize) {
     }
 }
 
+/// How code connects to `d`, or why its password isn't shown.
+fn print_login(d: &Value) {
+    match crate::revealed(&d["redis_url"]) {
+        Ok(url) => println!("\n{url}\nREST {}  token {}", s(&d["rest_url"]), crate::revealed_or_why(&d["rest_token"])),
+        Err(why) => println!("\n{why}"),
+    }
+}
+
 pub async fn run(api: &Api, as_json: bool, cmd: Redis) -> anyhow::Result<()> {
     let out = match cmd {
         Redis::List => {
@@ -172,13 +184,16 @@ pub async fn run(api: &Api, as_json: bool, cmd: Redis) -> anyhow::Result<()> {
             }
             v
         }
-        Redis::Create { name, memory, eviction, durability, idle } => {
+        Redis::Create { name, memory, eviction, durability, idle, project } => {
+            let project = match project {
+                Some(p) => Some(p),
+                None => crate::apps::project_here(api).await,
+            };
             let body = json!({ "name": name, "max_memory_mb": memory, "eviction_policy": eviction, "durability": durability, "idle_timeout_s": idle });
-            let v = api.post("/v1/redis/databases", body).await?;
+            let v = crate::apps::create_in(api, project.as_deref(), "/v1/redis/databases", "redis", body).await?;
             if !as_json {
                 print_db(&v);
-                println!("\n{}", s(&v["redis_url"]));
-                println!("REST {}  token {}", s(&v["rest_url"]), s(&v["rest_token"]));
+                print_login(&v);
                 return Ok(());
             }
             v
@@ -187,8 +202,7 @@ pub async fn run(api: &Api, as_json: bool, cmd: Redis) -> anyhow::Result<()> {
             let v = find(api, &db).await?;
             if !as_json {
                 print_db(&v);
-                println!("\n{}", s(&v["redis_url"]));
-                println!("REST {}  token {}", s(&v["rest_url"]), s(&v["rest_token"]));
+                print_login(&v);
                 println!("restore window {}", s(&v["history_retention_s"]));
                 return Ok(());
             }
@@ -215,12 +229,12 @@ pub async fn run(api: &Api, as_json: bool, cmd: Redis) -> anyhow::Result<()> {
             return Ok(());
         }
         Redis::Url { db } => {
-            println!("{}", s(&find(api, &db).await?["redis_url"]));
+            println!("{}", crate::revealed(&find(api, &db).await?["redis_url"])?);
             return Ok(());
         }
         Redis::Rest { db } => {
             let d = find(api, &db).await?;
-            println!("UPSTASH_REDIS_REST_URL={}\nUPSTASH_REDIS_REST_TOKEN={}", s(&d["rest_url"]), s(&d["rest_token"]));
+            println!("UPSTASH_REDIS_REST_URL={}\nUPSTASH_REDIS_REST_TOKEN={}", s(&d["rest_url"]), crate::revealed(&d["rest_token"])?);
             return Ok(());
         }
         Redis::Branch { db, name, at: when } => {
@@ -229,7 +243,7 @@ pub async fn run(api: &Api, as_json: bool, cmd: Redis) -> anyhow::Result<()> {
             let v = api.post(&format!("/v1/redis/databases/{}/branches", s(&d["id"])), json!({ "name": name, "at": t })).await?;
             if !as_json {
                 println!("branch {} ({}) of {}", s(&v["name"]), s(&v["id"]), s(&d["name"]));
-                println!("{}", s(&v["redis_url"]));
+                println!("{}", crate::revealed_or_why(&v["redis_url"]));
                 return Ok(());
             }
             v
@@ -248,7 +262,7 @@ pub async fn run(api: &Api, as_json: bool, cmd: Redis) -> anyhow::Result<()> {
             let d = find(api, &db).await?;
             let v = api.post(&format!("/v1/redis/databases/{}/replicas", s(&d["id"])), json!({})).await?;
             if !as_json {
-                println!("replica {} (read-only)\n{}", s(&v["id"]), s(&v["redis_url"]));
+                println!("replica {} (read-only)\n{}", s(&v["id"]), crate::revealed_or_why(&v["redis_url"]));
                 return Ok(());
             }
             v
@@ -262,7 +276,7 @@ pub async fn run(api: &Api, as_json: bool, cmd: Redis) -> anyhow::Result<()> {
             let d = find(api, &db).await?;
             let v = api.post(&format!("/v1/redis/databases/{}/password", s(&d["id"])), json!({})).await?;
             if !as_json {
-                println!("{}", s(&v["redis_url"]));
+                println!("{}", crate::revealed_or_why(&v["redis_url"]));
                 return Ok(());
             }
             v

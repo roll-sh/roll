@@ -404,7 +404,7 @@ pub async fn projects(api: &Api, as_json: bool, cmd: Projects) -> anyhow::Result
     Ok(())
 }
 
-fn web(api: &Api) -> String {
+pub(crate) fn web(api: &Api) -> String {
     std::env::var("ROLL_WEB_URL").ok().filter(|u| !u.trim().is_empty()).unwrap_or_else(|| api.base.clone()).trim_end_matches('/').to_string()
 }
 

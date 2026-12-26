@@ -54,9 +54,6 @@ struct FakeInstance {
     /// A UDP service's port (`InstanceSpec::udp`): an echo that answers each datagram with
     /// `<instance> <datagram>`, while running.
     udp: Option<SocketAddr>,
-    /// An app that listens elsewhere: its port held, bound but not listening, so a connection is
-    /// refused and no other test's server on this machine can be handed the port and answer.
-    reserved: Option<tokio::net::TcpSocket>,
     /// When its process last started (unix ms), as `docker inspect`'s `State.StartedAt` says;
     /// [`Fake::age`] moves it back.
     started_at: Option<i64>,
@@ -706,7 +703,7 @@ impl Runtime for Fake {
         }
         let mut m = self.instances.lock();
         anyhow::ensure!(!m.contains_key(&spec.name), "{} exists", spec.name);
-        m.insert(spec.name.clone(), FakeInstance { spec: spec.clone(), state: FakeState::Created, server: None, addr: None, extra: HashMap::new(), udp: None, reserved: None, exited: watch::channel(None).0, killed: Default::default(), started_at: None });
+        m.insert(spec.name.clone(), FakeInstance { spec: spec.clone(), state: FakeState::Created, server: None, addr: None, extra: HashMap::new(), udp: None, exited: watch::channel(None).0, killed: Default::default(), started_at: None });
         Ok(())
     }
 
@@ -867,14 +864,10 @@ impl Runtime for Fake {
             return Ok(None);
         }
         let addr = match spec.port {
-            // An app that binds elsewhere (`FAKE_LISTEN=127.0.0.1:3000`): nothing on its port.
-            Some(_) if var(&spec, "FAKE_LISTEN").is_some() => {
-                let s = tokio::net::TcpSocket::new_v4()?;
-                s.bind(SocketAddr::from(([127, 0, 0, 1], 0)))?;
-                let addr = s.local_addr()?;
-                self.instances.lock().get_mut(name).expect("exists").reserved = Some(s);
-                Some(addr)
-            }
+            // An app that binds elsewhere (`FAKE_LISTEN=127.0.0.1:3000`): nothing on its port. Port 1
+            // refuses at once, and no other test's server is ever handed it. (A port that's bound but
+            // not listening refuses on Linux only: macOS lets a connection to it time out.)
+            Some(_) if var(&spec, "FAKE_LISTEN").is_some() => Some(SocketAddr::from(([127, 0, 0, 1], 1))),
             Some(main) => {
                 let l = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
                 let addr = l.local_addr()?;

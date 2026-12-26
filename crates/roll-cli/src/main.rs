@@ -66,7 +66,7 @@ struct Cli {
     /// trust, local development). Without it, only `https://` or loopback.
     #[arg(long, env = "ROLL_INSECURE_HTTP", global = true)]
     insecure_http: bool,
-    /// roll tasks API (default: `<api>/v1/tasks`, served by rolld).
+    /// A Tasks server's address, with or without its `/v1/tasks` (default: the API's own).
     #[arg(long, env = "ROLL_TASKS_URL", global = true)]
     tasks_url: Option<String>,
     /// roll tasks token (admin token or API key). For `roll code`, an owner or admin token
@@ -221,6 +221,10 @@ enum Db {
         name: String,
         #[arg(long)]
         pg_version: Option<u32>,
+        /// Make it in this workspace project (id or name): your role there decides. Without it, in
+        /// the project of the app this directory is linked to, if it is to one.
+        #[arg(long = "project", value_name = "PROJECT")]
+        place: Option<String>,
     },
     /// Show branches, endpoints and connection strings.
     Show { project: String },
@@ -829,6 +833,21 @@ fn ago(ts: i64) -> String {
     }
 }
 
+/// A connection address or token out of an answer, or why it isn't there: roll hides the password
+/// from whoever can't reveal it (their role in the database's project, or their token) and leaves
+/// the rest of the address (`redis://default:redacted@…`), which would connect nowhere.
+pub(crate) fn revealed(v: &Value) -> anyhow::Result<String> {
+    let text = s(v);
+    let hidden = text == "[redacted]" || url::Url::parse(&text).is_ok_and(|u| matches!(u.password(), Some("redacted" | "[redacted]")));
+    anyhow::ensure!(!hidden, "its password is hidden from you: your role in its project, or the token you use, can't reveal it. Ask one of the project's admins");
+    Ok(text)
+}
+
+/// [`revealed`] for a command that did more than print it: the address, or a line saying why not.
+pub(crate) fn revealed_or_why(v: &Value) -> String {
+    revealed(v).unwrap_or_else(|e| format!("({e})"))
+}
+
 /// Resolve a project by id or name.
 /// The URL code connects to `uri`'s endpoint with (a branch's or one of its replicas'
 /// `connection_uri`): `uri` itself where the project's superuser signs in from outside, else the
@@ -836,11 +855,11 @@ fn ago(ts: i64) -> String {
 /// names no role, and the proxy refuses the superuser's).
 async fn connect_uri(api: &Api, p: &Value, branch: &Value, uri: &str) -> anyhow::Result<String> {
     if p["tenant_superuser"] != false {
-        return Ok(uri.to_string());
+        return revealed(&json!(uri));
     }
-    let app = match branch["app_connection_uri"].as_str() {
-        Some(a) => a.to_string(),
-        None => s(&api.post(&format!("/v1/projects/{}/branches/{}/app-role", s(&p["id"]), s(&branch["id"])), json!({})).await?["app_connection_uri"]),
+    let app = match &branch["app_connection_uri"] {
+        Value::String(_) => revealed(&branch["app_connection_uri"])?,
+        _ => s(&api.post(&format!("/v1/projects/{}/branches/{}/app-role", s(&p["id"]), s(&branch["id"])), json!({})).await?["app_connection_uri"]),
     };
     let (app, mut url) = (url::Url::parse(&app).context("the branch's URL")?, url::Url::parse(uri).context("the endpoint's URL")?);
     url.set_username(app.username()).ok().and(url.set_password(app.password()).ok()).context("the endpoint's URL takes no login")?;
@@ -982,7 +1001,9 @@ async fn run() -> anyhow::Result<()> {
             return Ok(());
         }
         Cmd::Tasks(cmd) => {
-            let base = cli.tasks_url.map(|u| u.trim_end_matches('/').to_string()).unwrap_or(format!("{}/v1/tasks", api.base));
+            // `roll tasks servers create` and a service's variables give it without `/v1/tasks`.
+            let at = cli.tasks_url.as_deref().unwrap_or(&api.base).trim_end_matches('/');
+            let base = format!("{}/v1/tasks", at.strip_suffix("/v1/tasks").unwrap_or(at));
             let tasks_api = Api { base, http: api.http.clone(), key: cli.token.filter(|t| !t.is_empty()).or(admin), headers: Vec::new(), login: None };
             return tasks::run(&tasks_api, *cmd, cli.json).await;
         }
@@ -1041,12 +1062,16 @@ async fn run() -> anyhow::Result<()> {
             }
             v
         }
-        Db::Create { name, pg_version } => {
-            let v = api.post("/v1/projects", json!({ "name": name, "pg_version": pg_version })).await?;
+        Db::Create { name, pg_version, place } => {
+            let place = match place {
+                Some(p) => Some(p),
+                None => apps::project_here(&api).await,
+            };
+            let v = apps::create_in(&api, place.as_deref(), "/v1/projects", "postgres", json!({ "name": name, "pg_version": pg_version })).await?;
             if !cli.json {
                 print_project(&v);
                 let b = &v["branches"][0];
-                println!("\n{}", connect_uri(&api, &v, b, s(&b["connection_uri"]).as_str()).await?);
+                println!("\n{}", connect_uri(&api, &v, b, s(&b["connection_uri"]).as_str()).await.unwrap_or_else(|e| format!("({e:#})")));
                 return Ok(());
             }
             v
@@ -1073,7 +1098,7 @@ async fn run() -> anyhow::Result<()> {
             let v = api.post(&format!("/v1/projects/{}/branches", s(&p["id"])), body).await?;
             if !cli.json {
                 println!("branch {} ({}) in {} ms", s(&v["branch"]["name"]), s(&v["branch"]["id"]), s(&v["took_ms"]));
-                println!("{}", s(&v[if app_role { "app_connection_uri" } else { "connection_uri" }]));
+                println!("{}", revealed_or_why(&v[if app_role { "app_connection_uri" } else { "connection_uri" }]));
                 return Ok(());
             }
             v
@@ -1111,7 +1136,8 @@ async fn run() -> anyhow::Result<()> {
             let v = api.post(&format!("/v1/projects/{}/branches/{branch}/replicas", s(&p["id"])), json!({})).await?;
             if !cli.json {
                 let b = p["branches"].as_array().into_iter().flatten().find(|b| b["name"] == branch.as_str() || b["id"] == branch.as_str()).cloned().unwrap_or_default();
-                println!("replica {} (read-only)\n{}", s(&v["id"]), connect_uri(&api, &p, &b, s(&v["connection_uri"]).as_str()).await?);
+                let uri = connect_uri(&api, &p, &b, s(&v["connection_uri"]).as_str()).await.unwrap_or_else(|e| format!("({e:#})"));
+                println!("replica {} (read-only)\n{uri}", s(&v["id"]));
                 return Ok(());
             }
             v

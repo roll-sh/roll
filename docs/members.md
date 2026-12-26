@@ -544,6 +544,12 @@ roll projects roles
 roll invites list|accept TOKEN|decline TOKEN
 ```
 
+`roll redis create` takes `--project <name or id>`: the database is made in that project, by its
+developers, admins and owners. Without it, it's made in the project of the app this directory is
+linked to; with neither, only roll's admin makes one. On a roll that runs Postgres, `roll db create`
+works the same for a project's admins and owners. `roll up` makes an app's databases in the app's
+project.
+
 The CLI signs in with `roll login` (a person's token). Accepting an invite takes a session, so
 `roll invites accept` opens the browser.
 
