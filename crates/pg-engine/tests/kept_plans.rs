@@ -936,6 +936,48 @@ fn prepared_plans_stay_beside_ddl_that_is_not_theirs() {
     assert_eq!(one(&mut a, "EXECUTE q"), Some(Value::Bool(false)));
 }
 
+/// So do the bindings kept for a text sent again (an unnamed statement) and the plans kept for a simple
+/// query's template: another session's temporary table costs neither a new plan, and what does change
+/// their table is seen. (Debug builds plan each kept template's query again and compare.)
+#[test]
+fn kept_bindings_and_templates_stay_beside_ddl_that_is_not_theirs() {
+    use pg_engine::session::{Session, state::SessionState};
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = engine_session(open_store(dir.path()), "kept");
+    let mut b = Session::new(SessionState::new(a.state.db.clone(), a.state.cluster.clone(), "postgres", 4246));
+    b.query("CREATE TABLE t (id int PRIMARY KEY, v int NOT NULL); INSERT INTO t SELECT g, g FROM generate_series(1, 50) g; CREATE TABLE other (i int)").unwrap();
+    let (sel, upd) = ("SELECT v FROM t WHERE id = $1", "UPDATE t SET v = v + 1 WHERE id = $1");
+    let mut round = |a: &mut Session, i: i32| {
+        let id = i.to_string();
+        let v = ext(a, "", sel, &[Some(&id)]).unwrap();
+        ext(a, "", upd, &[Some(&id)]).unwrap();
+        ext(a, "", &upd.replace("+ 1", "- 1"), &[Some(&id)]).unwrap();
+        assert_eq!(v, format!("{:?}", Value::Int4(i)));
+        assert_eq!(one(a, &format!("SELECT v FROM t WHERE id = {i}")), Some(Value::Int4(i)));
+    };
+    for i in 1..=12 {
+        round(&mut a, i);
+    }
+    let was = (a.passed_over_uses(), a.kept_plan_uses(), a.generic_custom_uses());
+    for i in 13..=22 {
+        b.query(if i % 2 == 0 { "DROP TABLE pg_temp.tmp" } else { "CREATE TEMP TABLE tmp (i int)" }).unwrap();
+        b.query(&format!("ALTER TABLE other ALTER i SET DEFAULT {i}")).unwrap();
+        round(&mut a, i);
+    }
+    let now = (a.passed_over_uses(), a.kept_plan_uses(), a.generic_custom_uses());
+    // (Three texts and a template a round.)
+    assert!(now.0 - was.0 >= 30 && now.1 - was.1 >= 10 && now.2 - was.2 >= 30, "{was:?} {now:?}");
+    // Its own table: a column's type, a new column before the row's end, the key gone.
+    b.query("ALTER TABLE t ALTER v TYPE bigint").unwrap();
+    assert_eq!(ext(&mut a, "", sel, &[Some("7")]).unwrap(), format!("{:?}", Value::Int8(7)));
+    assert_eq!(one(&mut a, "SELECT v FROM t WHERE id = 7"), Some(Value::Int8(7)));
+    b.query("ALTER TABLE t DROP CONSTRAINT t_pkey; INSERT INTO t VALUES (7, 70); DELETE FROM t WHERE v = 7").unwrap();
+    assert_eq!(ext(&mut a, "", sel, &[Some("7")]).unwrap(), format!("{:?}", Value::Int8(70)));
+    assert_eq!(one(&mut a, "SELECT v FROM t WHERE id = 7"), Some(Value::Int8(70)));
+    b.query("DROP TABLE t").unwrap();
+    assert_eq!(ext(&mut a, "", sel, &[Some("7")]).unwrap_err(), "relation \"t\" does not exist");
+}
+
 /// An execution bound again counts its plan once (`Session::planned_again`), as PostgreSQL's
 /// GetCachedPlan does: a prepared statement that waits for its table's lock while another
 /// transaction changes the table is bound under the catalog it finds when it has the lock.
