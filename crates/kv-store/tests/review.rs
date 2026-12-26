@@ -244,6 +244,8 @@ async fn a_locked_range_has_no_phantoms() {
         tx.load(key(n * 2), Some(noise(n, 100))).await.unwrap();
     }
     tx.commit().await.unwrap();
+    // (Closing alone leaves so little in the log, and nothing would be read from storage.)
+    db.flush().await.unwrap();
     db.close().await.unwrap();
     drop((db, store));
     let mut phantoms = Vec::new();

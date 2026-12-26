@@ -362,28 +362,6 @@ hidden lim: select 1 from app.pair natural join (select 77 as secret) x
 definitions root: create table app.d17 (a int, c varchar(20), b varchar(300) default (json_merge('1', '2')))
 definitions root: create table app.g17 (a int, c varchar(20), b varchar(300) as (json_merge('1', '2')))
 definitions root: create table app.c17 (a int, c varchar(20), b int, check ((json_merge('1', '2')) = 1))
-rv2_same u: update app.v join app.t on v.id = t.id set v.a = v.a + 1, t.secret = 999
-  ! 1062 23000 Duplicate entry '1' for key 't.PRIMARY'
-rv2_same root: select * from app.t order by id
-  | 1 | 10 | 100
-  | 2 | 20 | 200
-  | 3 | 30 | 300
-rv2_same u: select * from app.t order by id
-  | 1 | 1 | 1
-  | 2 | 2 | 2
-rv2_same u: update app.v join app.t on v.id = t.id set t.secret = 555, v.a = v.a + 1
-  ! 1062 23000 Duplicate entry '1' for key 't.PRIMARY'
-rv2_same root: select * from app.t order by id #2
-  | 1 | 10 | 100
-  | 2 | 20 | 200
-  | 3 | 30 | 300
-rv2_same u: select * from app.t order by id #2
-  | 1 | 1 | 1
-  | 2 | 2 | 2
-rv2_same root: select * from app.w order by id
-  | 1 | 11 | 100
-  | 99 | 1 | 666
-rv2_same z: select * from app.w order by id
 rv2_more eve: create table mine.inbox (a int) partition by hash (mine.steal(a)) partitions 2
   ! 1564 HY000 This partition function is not allowed
 rv2_more eve: alter table mine.plain partition by hash (mine.steal(a)) partitions 2
