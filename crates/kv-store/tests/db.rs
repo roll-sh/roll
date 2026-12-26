@@ -644,12 +644,13 @@ async fn a_merge_that_hangs_gives_its_turn_away() {
     }
     let rows = async |db: &Db| db.estimate(&dropped.clone().into()).await.unwrap().rows;
     tokio::time::sleep(Duration::from_secs(60)).await;
-    assert!(rows(&dbs[0]).await > 0, "its merge was to hang");
-    assert_eq!(rows(&dbs[1]).await, 0);
+    // (At the edges of a range half a block is counted.)
+    assert!(rows(&dbs[0]).await > 900, "its merge was to hang");
+    assert!(rows(&dbs[1]).await < 200, "the other one waits for it");
     // It goes on when storage does.
     bucket.hold(None);
     tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(rows(&dbs[0]).await, 0);
+    assert!(rows(&dbs[0]).await < 200);
 }
 
 /// A scan reads for seconds; meanwhile a row is inserted into its range, committed, and moved out of
@@ -680,6 +681,7 @@ async fn a_scan_notices_commits_that_are_in_tables_already() {
         tokio::time::sleep(Duration::from_millis(10)).await;
         bucket.faults.lock().latency = Duration::ZERO;
         if reads.is_finished() {
+            eprintln!("DBG {n}: {:?}", store.stats());
             continue;
         }
         waited += 1;

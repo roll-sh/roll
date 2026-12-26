@@ -333,6 +333,9 @@ struct Database {
 }
 
 struct Client {
+    /// It connects anew for everything it does, as functions do: so it finds a new owner at once, when
+    /// those that stay connected still wait for the old one.
+    brief: bool,
     db: Arc<Database>,
     ports: Arc<Mutex<Vec<u16>>>,
     rng: StdRng,
@@ -461,7 +464,12 @@ impl Client {
     async fn run(mut self, over: Arc<AtomicBool>) {
         let mut c = self.connect().await;
         while !over.load(SeqCst) {
-            let Err(e) = self.step(&mut c).await else { continue };
+            let done = self.step(&mut c).await;
+            if self.brief && !over.load(SeqCst) {
+                c = self.connect().await;
+                continue;
+            }
+            let Err(e) = done else { continue };
             // An error of the statement leaves the connection; the transaction is given up.
             let stays = code(&e).is_some_and(|c| c != 1053) && self.soon("ROLLBACK", c.query_drop("ROLLBACK")).await.is_ok();
             if !stays {
@@ -570,7 +578,7 @@ async fn storm(seed: u64, length: Duration) -> Vec<String> {
     for n in 0..3 {
         let (id, url) = all[n].create(&format!("d{n}")).await;
         let db = Arc::new(Database { id, url, ids: AtomicU64::new(1), txns: Mutex::default(), reads: Mutex::default(), slow: Mutex::default() });
-        let mut c = Client { db: db.clone(), ports: ports.clone(), rng: StdRng::seed_from_u64(0) }.connect().await;
+        let mut c = Client { brief: false, db: db.clone(), ports: ports.clone(), rng: StdRng::seed_from_u64(0) }.connect().await;
         let rows: Vec<String> = (0..KEYS).map(|k| format!("({k}, 0, {EACH})")).collect();
         for sql in ["CREATE TABLE IF NOT EXISTS acc (k INT PRIMARY KEY, v BIGINT NOT NULL, m BIGINT NOT NULL)".into(), "CREATE TABLE IF NOT EXISTS done (id BIGINT PRIMARY KEY)".into(), format!("REPLACE INTO acc VALUES {}", rows.join(", "))] {
             // (Object storage may refuse something: that's told, and tried again.)
@@ -583,7 +591,7 @@ async fn storm(seed: u64, length: Duration) -> Vec<String> {
         dbs.push(db);
     }
     let over = Arc::new(AtomicBool::new(false));
-    let clients: Vec<_> = dbs.iter().flat_map(|db| (0..8).map(move |n| (db.clone(), n))).enumerate().map(|(i, (db, _))| tokio::spawn(Client { db, ports: ports.clone(), rng: StdRng::seed_from_u64(seed * 1000 + i as u64) }.run(over.clone()))).collect();
+    let clients: Vec<_> = dbs.iter().flat_map(|db| (0..8).map(move |n| (db.clone(), n))).enumerate().map(|(i, (db, n))| tokio::spawn(Client { brief: n < 3, db, ports: ports.clone(), rng: StdRng::seed_from_u64(seed * 1000 + i as u64) }.run(over.clone()))).collect();
 
     let (began, mut names, mut did) = (Instant::now(), 3, BTreeMap::<&str, u32>::new());
     let mut happened = Vec::new();
@@ -650,7 +658,7 @@ async fn storm(seed: u64, length: Duration) -> Vec<String> {
     *ports.lock().unwrap() = vec![judge.node.port];
     let (mut wrong, mut few) = (Vec::new(), false);
     for db in &dbs {
-        let mut c = Client { db: db.clone(), ports: ports.clone(), rng: StdRng::seed_from_u64(0) }.connect().await;
+        let mut c = Client { brief: false, db: db.clone(), ports: ports.clone(), rng: StdRng::seed_from_u64(0) }.connect().await;
         let last: Vec<(u32, u64, i64)> = c.query("SELECT k, v, m FROM acc").await.unwrap();
         let done: BTreeSet<u64> = c.query::<u64, _>("SELECT id FROM done").await.unwrap().into_iter().collect();
         let (txns, reads) = (db.txns.lock().unwrap(), db.reads.lock().unwrap());
