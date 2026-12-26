@@ -49929,3 +49929,11 @@ single item goes to that item. IN and = ANY too. The plan has 18.6's `Result / O
   (`b.c = g.b`) are made joins, where 18.6 has an InitPlan (convert_EXISTS_sublink_to_join wants a Var of the parent), and one that has the parent's columns only inside a sub-select of its own stays a SubPlan where 18.6 makes a join. Same rows.
 - Left, plan text (as before): inside an outer join's nullable side EXPLAIN shows a gating qual over an outer or anti join as that join's `Filter`, and no Materialize above it; it runs gated (`GateNode`).
 Golden `a373_semi_outer_value`.
+
+## An imported snapshot holds back what it sees (agent 371, cand/a371-18, 2026-12-27; found by rv-a371-15)
+
+SET TRANSACTION SNAPSHOT registered the xmin of the day the importer came, and an export held none of its own (a READ COMMITTED exporter let go of it with the statement). Whatever the snapshot saw and had been
+deleted or updated between the export and the import was free to go: another session's GiST search marked its entries dead, and the importer found 229 of 400 rows by the index, from then on until its end (a scan of the
+table, btree and hash read the store's versions, which its pin keeps). pg_dump with several jobs reads by such snapshots. An export holds its snapshot's xmin until its transaction ends or fails (`Exported::xmin`), the import
+registers that one (ProcArrayInstallImportedXmin: `Xids::import_xmin`). A replication slot's snapshot (CREATE_REPLICATION_SLOT .. EXPORT_SNAPSHOT / USE_SNAPSHOT) holds one from before its consistent point.
+Test app_concurrency::an_imported_snapshot_sees_its_rows (also `against_reference`).

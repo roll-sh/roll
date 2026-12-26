@@ -365,6 +365,9 @@ fn create_slot(
     let db = s.state.db.clone();
     let xid = s.block_txn().and_then(|t| t.borrow().xid_if_assigned());
     let cancel = s.cancel.clone();
+    // (From before the consistent point: nothing its snapshot sees is pruned until the transactions that
+    // read by it are over.)
+    let held = matches!(action, "export" | "use").then(|| db.xids().register_snapshot_of(Some((1u64 << 62) | pid as u64)));
     let made = {
         let settings = s.state.settings.borrow();
         super::sqlfn::create_logical(&db, r, pid, xid, &settings, &name, &plugin, temporary, two_phase, failover, &|| {
@@ -389,7 +392,7 @@ fn create_slot(
                     ts: made.snapshot_ts,
                     serializable: false,
                     read_only: true,
-                    over: false,
+                    xmin: held,
                     pin: db.store.pin(made.snapshot_ts),
                 },
             );
@@ -397,7 +400,7 @@ fn create_slot(
             Some(id)
         }
         "use" => {
-            s.block_txn().expect("a transaction block").borrow_mut().use_snapshot(made.snapshot_ts);
+            s.block_txn().expect("a transaction block").borrow_mut().use_snapshot(made.snapshot_ts, held.as_ref().expect("registered for it"));
             None
         }
         _ => None,

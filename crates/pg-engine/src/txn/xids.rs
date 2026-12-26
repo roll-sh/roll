@@ -63,8 +63,9 @@ pub struct Exported {
     pub ts: u64,
     pub serializable: bool,
     pub read_only: bool,
-    /// The exporting transaction has failed: importing it is refused (its file goes with the ROLLBACK).
-    pub over: bool,
+    /// Its xmin, held back for whoever imports it, whatever the exporter does since. None: the exporting
+    /// transaction has failed, importing it is refused (its file goes with the ROLLBACK).
+    pub xmin: Option<SnapshotXmin>,
     /// Keeps the snapshot's versions while it's exported.
     pub pin: crate::storage::SnapshotPin,
 }
@@ -695,13 +696,35 @@ impl Xids {
     /// Transaction `owner` of database `db` has failed: nobody can import its snapshots any more.
     pub fn exports_over(&self, db: u64, owner: u64) {
         for e in self.exported.lock().values_mut().filter(|e| e.db == db && e.owner == owner) {
-            e.over = true;
+            e.xmin = None;
         }
     }
 
-    /// Whether exported snapshot `id`'s transaction has failed.
-    pub fn export_over(&self, id: &str) -> bool {
-        self.exported.lock().get(id).is_some_and(|e| e.over)
+    /// The xmin of exported snapshot `id`, registered for transaction `owner` too
+    /// (ProcArrayInstallImportedXmin): with one of today's, pruning would go past what the snapshot
+    /// sees. None: its transaction has failed.
+    pub fn import_xmin(self: &std::sync::Arc<Self>, id: &str, slot: Option<&std::sync::Arc<XminSlot>>, owner: Option<u64>) -> Option<SnapshotXmin> {
+        // (The export holds it back until this one does: under the lock it goes by.)
+        let exported = self.exported.lock();
+        let held = exported.get(id)?.xmin.as_ref()?;
+        Some(self.register_as(held, slot, owner))
+    }
+
+    /// The xmin `held` holds back, registered once more, for transaction `owner`.
+    pub fn register_as(self: &std::sync::Arc<Self>, held: &SnapshotXmin, slot: Option<&std::sync::Arc<XminSlot>>, owner: Option<u64>) -> SnapshotXmin {
+        let xmin = held.xmin;
+        let seen = self.completions.load(std::sync::atomic::Ordering::Relaxed);
+        if let Some(slot) = slot.filter(|s| std::sync::Arc::ptr_eq(&s.xids, self)) {
+            slot.add(xmin, owner);
+            return SnapshotXmin { table: None, xmin, owner, seen, slot: Some(slot.clone()) };
+        }
+        let mut s = self.state.lock();
+        *s.snapshots.entry(xmin).or_default() += 1;
+        if let Some(o) = owner {
+            s.owners.entry(o).or_default().push(xmin);
+        }
+        self.publish(&s);
+        SnapshotXmin { table: Some(self.clone()), xmin, owner, seen, slot: None }
     }
 
     /// How many snapshots transaction `owner` of database `db` exported.
