@@ -13,10 +13,11 @@
 //! # Who may commit
 //!
 //! Every process writes a log of its own, numbered create-only objects without gaps: segment `s`
-//! is started before `s - 1` is stored (four at a time), but a frame is acknowledged only when
+//! may be started before `s - 1` is stored (four at a time), but a frame is acknowledged only when
 //! every segment up to its own is resolved, in order, and every frame of its tenant before it is
 //! stored. An upload whose answer is lost is sent again with the same bytes under the same number
-//! until storage says whose they are, so it can't be stored twice or be taken for lost.
+//! until storage says whose they are, so it can't be stored twice or be taken for lost. For the same
+//! reason one that takes long may be sent a second time at once: whichever arrives first counts.
 //!
 //! A new owner B of a tenant
 //! 1. swaps the manifest (compare-and-swap): the epoch goes up, B's log is named beside the logs of
@@ -79,6 +80,7 @@ mod gc;
 mod manifest;
 mod reader;
 mod segment;
+mod tuning;
 mod writer;
 
 use bytes::Bytes;
@@ -87,8 +89,11 @@ use pg_storage::ObjectVersion;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 
+#[doc(hidden)]
+pub use tuning::Tuning;
 pub use writer::Log;
 
 /// A position in a tenant's own stream of frames: 1 for its first, no gaps. 0: before any.
@@ -119,7 +124,7 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 pub struct LogConfig {
     /// The least time between the starts of two uploads while commits keep coming.
     pub min_gap: Duration,
-    /// Upload before the gap is over once this much waits.
+    /// Upload before the gap is over once this much waits. Also what a segment holds, about.
     pub flush_bytes: usize,
     /// Appends wait while more than this isn't stored (object storage is slow).
     pub max_pending_bytes: usize,
@@ -414,6 +419,7 @@ impl Tenant {
     /// Like [`Tenant::advance`], for a state with `refs` that frames after it name. As long as such a
     /// frame can be replayed, so can this state, and what it refers to stays: the history always
     /// keeps it, where it otherwise leaves out states that are close together.
+    /// A state that replaces it at the same position has to refer to the same objects.
     pub async fn advance_kept(&self, state: State) -> Result<()> {
         self.advance_to(state, true).await
     }
@@ -422,8 +428,10 @@ impl Tenant {
         self.durable(state.covered).await?;
         let mut held = self.held.lock().await;
         let (mut m, fresh) = self.current(&held)?;
-        m.advance(self.log().objects(), self.id(), state).await?;
-        m.keep = keep;
+        if let Err(e) = m.advance(self.log().objects(), self.id(), state).await {
+            return Err(self.failed(e).await);
+        }
+        m.keep |= keep;
         self.write(&mut held, m).await?;
         self.claim.written(fresh, held.m.state.covered);
         Ok(())
@@ -445,12 +453,16 @@ impl Tenant {
         self.durable(self.claim.appended()?).await?;
         let mut held = self.held.lock().await;
         let (mut m, _) = self.current(&held)?;
-        if let Some(state) = state {
-            m.advance(self.log().objects(), self.id(), state).await?;
+        if let Some(state) = state
+            && let Err(e) = m.advance(self.log().objects(), self.id(), state).await
+        {
+            return Err(self.failed(e).await);
         }
         m.runs.clear();
         m.trim(now_ms());
-        m.settle(self.log().objects(), self.id(), Lsn::MAX).await?;
+        if let Err(e) = m.settle(self.log().objects(), self.id(), Lsn::MAX).await {
+            return Err(self.failed(e).await);
+        }
         self.write(&mut held, m).await?;
         self.claim.closed();
         Ok(())
@@ -465,14 +477,27 @@ impl Tenant {
         let (fresh, after) = self.claim.fresh()?;
         let (mut m, n) = (held.m.clone(), fresh.len());
         m.pieces.extend(fresh);
+        // What may be deleted already must not be kept again under a later date.
+        let quarantine = self.log().config().quarantine.as_millis() as i64;
+        m.dropped.retain(|d| d.ms > now_ms() - quarantine);
         m.runs = vec![Run { log: self.log().name().into(), after, epoch: self.claim.epoch() }];
         Ok((m, n))
     }
 
+    /// Why its frames couldn't be read back: long after a takeover this node knows nothing of, the
+    /// new owner has them elsewhere and their segments are gone.
+    async fn failed(&self, e: anyhow::Error) -> Error {
+        match manifest::read_any(self.log().objects(), self.id()).await {
+            Ok(now) if now.as_ref().is_none_or(|(m, _)| m.epoch != self.claim.epoch()) => {
+                self.claim.lost();
+                Error::Fenced(self.id().into())
+            }
+            _ => e.into(),
+        }
+    }
+
     /// Store `m` if this node still owns the tenant.
     async fn write(&self, held: &mut Held, mut m: Manifest) -> Result<()> {
-        let quarantine = self.log().config().quarantine.as_millis() as i64;
-        m.dropped.retain(|d| d.ms > now_ms() - quarantine);
         let key = manifest::manifest_key(self.id());
         let mut tries = 0;
         loop {

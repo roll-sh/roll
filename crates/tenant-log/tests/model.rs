@@ -1,0 +1,417 @@
+//! Nodes that crash, linger and take tenants from each other, branches, states, retention and
+//! garbage collection, all at once on a storage that is slow and loses answers, against a plain list
+//! of what each tenant was told is stored. Time is virtual. Seeds: `TENANT_LOG_SEEDS=<first>..<end>`.
+
+mod common;
+
+use common::*;
+use rand::rngs::StdRng;
+use rand::seq::IteratorRandom;
+use rand::{Rng, SeedableRng};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
+use tenant_log::*;
+use tokio::task::{LocalSet, spawn_local};
+use tokio::time::{sleep, timeout};
+
+const QUARANTINE: Duration = Duration::from_secs(120);
+
+/// What is known of a tenant.
+#[derive(Default, Clone)]
+struct Truth {
+    /// Frames somebody was told are stored, or found when they opened it: there for good.
+    stored: BTreeMap<Lsn, String>,
+    /// All that was ever appended under a number.
+    tried: HashMap<Lsn, HashSet<String>>,
+    keeps_history: bool,
+    /// A branch can't go back beyond where it began.
+    floor: Lsn,
+    deleted: bool,
+}
+
+impl Truth {
+    fn store(&mut self, who: &str, lsn: Lsn, what: &str) {
+        assert!(self.tried.get(&lsn).is_some_and(|t| t.contains(what)), "{who}: frame {lsn} is {what}, which nobody appended");
+        let had = self.stored.entry(lsn).or_insert_with(|| what.into());
+        assert_eq!(had, what, "{who}: frame {lsn} was stored as something else");
+    }
+}
+
+/// An open tenant, as a product has it.
+struct Db {
+    id: String,
+    tenant: Tenant,
+    /// Every frame, from the first.
+    content: RefCell<Vec<String>>,
+}
+
+struct Node {
+    log: Arc<Log>,
+    bucket: Arc<Bucket>,
+    open: RefCell<HashMap<String, Rc<Db>>>,
+}
+
+struct World {
+    rng: RefCell<StdRng>,
+    bucket: Arc<Bucket>,
+    nodes: RefCell<Vec<Rc<Node>>>,
+    truth: RefCell<BTreeMap<String, Truth>>,
+    made: Cell<usize>,
+    counts: RefCell<BTreeMap<&'static str, usize>>,
+}
+
+/// An error is the storage's, or a bug.
+fn expected(what: &str, e: &Error) {
+    if let Error::Storage(e) = e {
+        let text = format!("{e:#} {e:?}");
+        let fine = ["the network", "took too long", "over and over", "changes faster", "changes too fast"];
+        assert!(fine.iter().any(|f| text.contains(f)), "{what}: {text}");
+    }
+}
+
+impl World {
+    fn count(&self, what: &'static str) {
+        *self.counts.borrow_mut().entry(what).or_default() += 1;
+    }
+
+    fn chance(&self, p: f64) -> bool {
+        self.rng.borrow_mut().gen_bool(p)
+    }
+
+    fn below(&self, n: usize) -> usize {
+        self.rng.borrow_mut().gen_range(0..n)
+    }
+
+    async fn start(&self, i: usize) -> Rc<Node> {
+        let bucket = self.bucket.another();
+        let cfg = LogConfig { min_gap: Duration::from_millis(20), quarantine: QUARANTINE, ..Default::default() };
+        Rc::new(Node { log: Log::start(&format!("n{i}"), bucket.objects(), cfg).await.unwrap(), bucket, open: Default::default() })
+    }
+
+    fn node(&self) -> Rc<Node> {
+        self.nodes.borrow()[self.below(self.nodes.borrow().len())].clone()
+    }
+
+    fn some_db(&self) -> Option<Rc<Db>> {
+        let node = self.node();
+        let open = node.open.borrow();
+        let mut ids: Vec<_> = open.keys().collect();
+        ids.sort();
+        ids.into_iter().choose(&mut *self.rng.borrow_mut()).map(|id| open[id].clone())
+    }
+
+    fn some_tenant(&self) -> Option<String> {
+        self.truth.borrow().iter().filter(|(_, t)| !t.deleted).map(|(id, _)| id.clone()).choose(&mut *self.rng.borrow_mut())
+    }
+
+    async fn create(&self) {
+        let id = format!("kv/t{}", self.made.replace(self.made.get() + 1));
+        let keeps_history = self.chance(0.6);
+        let retention = Duration::from_secs(if keeps_history { 1 << 30 } else { 0 });
+        // Tried again without knowing what became of it, it may be there.
+        while let Err(e) = self.node().log.create(&id, state(0, &[]), retention).await {
+            expected("create", &e);
+            if matches!(e, Error::Exists(_)) {
+                break;
+            }
+        }
+        self.truth.borrow_mut().insert(id, Truth { keeps_history, ..Default::default() });
+    }
+
+    async fn open(&self, node: Rc<Node>, id: String) -> Option<Rc<Db>> {
+        let before = self.truth.borrow()[&id].stored.clone();
+        node.open.borrow_mut().remove(&id);
+        let mut o = match node.log.open(&id).await {
+            Ok(o) => o,
+            Err(e) => {
+                expected("open", &e);
+                assert!(!matches!(e, Error::NotFound(_)) || self.truth.borrow()[&id].deleted, "{id} is gone");
+                return None;
+            }
+        };
+        let mut content: Vec<String> = Vec::new();
+        for key in &o.state.refs {
+            let raw = loop {
+                match node.log.objects().get(key).await {
+                    Ok(raw) => break raw,
+                    Err(_) => sleep(Duration::from_millis(100)).await,
+                }
+            };
+            if raw.is_none() && self.truth.borrow()[&id].deleted {
+                return None;
+            }
+            content.extend(serde_json::from_slice::<Vec<String>>(&raw.unwrap_or_else(|| panic!("{id} needs {key}"))).unwrap());
+        }
+        assert_eq!(content.len() as u64, o.state.covered, "{id}");
+        while let Some(f) = futures::StreamExt::next(&mut o.replay).await {
+            match f {
+                Ok(f) => {
+                    assert_eq!(f.lsn, content.len() as u64 + 1);
+                    content.push(String::from_utf8(f.payload.to_vec()).unwrap());
+                }
+                Err(e) => {
+                    if !self.truth.borrow()[&id].deleted {
+                        expected("replay", &e);
+                    }
+                    return None;
+                }
+            }
+        }
+        for (lsn, what) in &before {
+            assert_eq!(content.get(*lsn as usize - 1), Some(what), "{id}: opened without frame {lsn}, which was acknowledged; has {}", content.len());
+        }
+        let mut truth = self.truth.borrow_mut();
+        let t = truth.get_mut(&id).unwrap();
+        for (i, what) in content.iter().enumerate() {
+            t.store(&id, i as u64 + 1, what);
+        }
+        self.count("open");
+        let db = Rc::new(Db { id: id.clone(), tenant: o.tenant, content: RefCell::new(content) });
+        node.open.borrow_mut().insert(id, db.clone());
+        Some(db)
+    }
+
+    async fn append(&self, db: Rc<Db>) {
+        let mut last = 0;
+        for _ in 0..1 + self.below(4) {
+            let n = if self.chance(0.1) { 3000 } else { self.below(60) };
+            let what: String = (0..12 + n).map(|_| self.rng.borrow_mut().gen_range('a'..='z')).collect();
+            // Recorded first: the frame is on its way as soon as it's appended.
+            let lsn = db.content.borrow().len() as u64 + 1;
+            self.truth.borrow_mut().get_mut(&db.id).unwrap().tried.entry(lsn).or_default().insert(what.clone());
+            match db.tenant.append(&[&what.as_bytes()[..5], &what.as_bytes()[5..]]) {
+                Ok(got) => assert_eq!(got, lsn),
+                Err(e) => return expected("append", &e),
+            }
+            db.content.borrow_mut().push(what);
+            last = lsn;
+        }
+        match db.tenant.durable(last).await {
+            Ok(()) => {
+                self.count("commit");
+                let content = db.content.borrow()[..last as usize].to_vec();
+                let mut truth = self.truth.borrow_mut();
+                for (i, what) in content.iter().enumerate() {
+                    truth.get_mut(&db.id).unwrap().store(&db.id, i as u64 + 1, what);
+                }
+            }
+            Err(e) => {
+                self.count("fenced");
+                expected("durable", &e)
+            }
+        }
+    }
+
+    async fn advance(&self, node: Rc<Node>, db: Rc<Db>) {
+        let covered = { self.rng.borrow_mut().gen_range(0..=db.content.borrow().len()) };
+        let content = serde_json::to_vec(&db.content.borrow()[..covered]).unwrap();
+        let key = db.tenant.new_key("content");
+        if node.log.objects().put(&key, content.into()).await.is_err() {
+            return;
+        }
+        match db.tenant.advance(state(covered as u64, &[&key])).await {
+            Ok(()) => self.count("advance"),
+            Err(Error::Storage(e)) if format!("{e}").contains("a state up to") => {}
+            Err(e) => expected("advance", &e),
+        }
+    }
+
+    async fn close(&self, node: Rc<Node>, id: String) {
+        let Some(db) = node.open.borrow_mut().remove(&id) else { return };
+        // Someone may still be busy with it: then this is a crash of the tenant.
+        if let Ok(db) = Rc::try_unwrap(db) {
+            match db.tenant.close().await {
+                Ok(()) => self.count("close"),
+                Err(e) => expected("close", &e),
+            }
+        }
+    }
+
+    async fn branch(&self, node: Rc<Node>, from: String) {
+        let before = self.truth.borrow()[&from].clone();
+        let newest = before.stored.keys().last().copied().unwrap_or(0);
+        let at = if self.chance(0.5) { At::Now } else { At::Lsn(self.below(newest as usize + 1) as u64) };
+        let to = format!("kv/t{}", self.made.replace(self.made.get() + 1));
+        let r = node.log.branch(&from, &to, at, Duration::from_secs(1 << 30)).await;
+        let now = self.truth.borrow()[&from].clone();
+        match r {
+            Ok(()) => {
+                let end = match at {
+                    At::Lsn(l) => l,
+                    _ => Lsn::MAX,
+                };
+                let mut t = Truth { tried: now.tried, stored: before.stored, keeps_history: true, floor: Lsn::MAX, deleted: false };
+                t.stored.retain(|l, _| *l <= end);
+                t.tried.retain(|l, _| *l <= end);
+                self.count("branch");
+                self.truth.borrow_mut().insert(to.clone(), t);
+                let Some(db) = self.open(node, to.clone()).await else { return };
+                let n = db.content.borrow().len() as u64;
+                assert!(end == Lsn::MAX || n == end, "{to}: branched at {end}, has {n}");
+                self.truth.borrow_mut().get_mut(&to).unwrap().floor = n;
+            }
+            Err(Error::OutOfHistory(_)) => assert!(matches!(at, At::Lsn(l) if !now.keeps_history || l < now.floor), "{from}: no {at:?}"),
+            Err(Error::NotFound(_)) => assert!(now.deleted, "{from} is gone"),
+            Err(_) if now.deleted => {}
+            Err(e) => expected("branch", &e),
+        }
+    }
+
+    async fn delete(&self, node: Rc<Node>, id: String) {
+        self.truth.borrow_mut().get_mut(&id).unwrap().deleted = true;
+        while let Err(e) = node.log.delete(&id).await {
+            expected("delete", &e);
+            if matches!(e, Error::NotFound(_)) {
+                break;
+            }
+        }
+        self.count("delete");
+    }
+}
+
+async fn run(seed: u64) -> BTreeMap<&'static str, usize> {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let p = if rng.gen_bool(0.3) { 0.0 } else { 0.03 };
+    let faults = Faults { latency: Duration::from_millis(25), jitter: Duration::from_millis(rng.gen_range(0..25)), refused: p, unanswered: p, slow: p, speed: 0 };
+    // How long between two things that happen: from seconds, to all at the same time.
+    let pause = rng.gen_range(5..1500u64);
+    let crashes = rng.gen_range(0..4u32);
+    let w = Rc::new(World {
+        rng: RefCell::new(rng),
+        bucket: Bucket::new(seed, faults),
+        nodes: Default::default(),
+        truth: Default::default(),
+        made: Cell::new(0),
+        counts: Default::default(),
+    });
+    for i in 0..3 {
+        let n = w.start(i).await;
+        w.nodes.borrow_mut().push(n);
+    }
+    for _ in 0..3 {
+        w.create().await;
+    }
+    let collecting = Rc::new(Cell::new(true));
+    let (gc, on) = (w.clone(), collecting.clone());
+    let collector = spawn_local(async move {
+        while on.get() {
+            sleep(Duration::from_secs(45)).await;
+            // A dead node's answer never comes.
+            match timeout(Duration::from_secs(60), gc.node().log.collect_garbage()).await {
+                Ok(Ok(n)) => *gc.counts.borrow_mut().entry("collected").or_default() += n as usize,
+                Ok(Err(e)) => expected("collect", &e),
+                Err(_) => {}
+            }
+        }
+    });
+    let mut busy = Vec::new();
+    for _ in 0..900 {
+        let wait = w.below(pause as usize * 2) as u64;
+        sleep(Duration::from_millis(wait)).await;
+        let (w2, node) = (w.clone(), w.node());
+        let Some(id) = w.some_tenant() else { continue };
+        busy.push(match w.below(100) {
+            0..=11 => spawn_local(async move { _ = w2.open(node, id).await }),
+            12..=71 => match w.some_db() {
+                Some(db) => spawn_local(async move { w2.append(db).await }),
+                None => continue,
+            },
+            72..=81 => {
+                let db = { let open = node.open.borrow(); let mut ids: Vec<_> = open.keys().cloned().collect(); ids.sort(); ids.first().map(|i| open[i].clone()) };
+                match db {
+                    Some(db) => spawn_local(async move { w2.advance(node, db).await }),
+                    None => continue,
+                }
+            }
+            82..=87 => spawn_local(async move { w2.close(node, id).await }),
+            88..=92 => spawn_local(async move { w2.branch(node, id).await }),
+            93 if w.truth.borrow().values().filter(|t| !t.deleted).count() > 3 => spawn_local(async move { w2.delete(node, id).await }),
+            94 if w.below(4) < crashes as usize => {
+                let i = w.below(3);
+                w.count("crash");
+                let new = w.start(i).await;
+                let old = std::mem::replace(&mut w.nodes.borrow_mut()[i], new);
+                old.bucket.die();
+                old.open.borrow_mut().clear();
+                continue;
+            }
+            _ => continue,
+        });
+    }
+    // Everything still going on ends, but for what waits for a dead node.
+    sleep(Duration::from_secs(60)).await;
+    for t in busy {
+        if !t.is_finished() {
+            t.abort();
+        }
+        if let Err(e) = t.await && e.is_panic() {
+            std::panic::resume_unwind(e.into_panic());
+        }
+    }
+    collecting.set(false);
+    collector.await.unwrap();
+
+    // All is well again: every tenant is whole, on a node that never saw it.
+    *w.bucket.faults.lock() = Faults::default();
+    let last = w.start(9).await;
+    let ids: Vec<String> = w.truth.borrow().iter().filter(|(_, t)| !t.deleted).map(|(id, _)| id.clone()).collect();
+    for id in &ids {
+        w.open(last.clone(), id.clone()).await.unwrap_or_else(|| panic!("{id} can't be opened"));
+        w.close(last.clone(), id.clone()).await;
+        assert!(last.log.stored_bytes(id).await.unwrap().1 > 0);
+    }
+    // And nothing is left behind that nobody needs: no segment, no index.
+    for _ in 0..4 {
+        sleep(QUARANTINE + Duration::from_secs(1)).await;
+        last.log.collect_garbage().await.unwrap();
+    }
+    let left = last.log.objects().list("dblog/").await.unwrap();
+    let shared: Vec<_> = left.iter().filter(|(k, _)| k.starts_with("dblog/seg/") || k.starts_with("dblog/idx/")).collect();
+    assert!(shared.is_empty(), "left: {shared:?}");
+    let deleted: Vec<_> = w.truth.borrow().iter().filter(|(_, t)| t.deleted).map(|(id, _)| format!("dblog/t/{id}/manifest.json")).collect();
+    assert!(left.iter().all(|(k, _)| !deleted.contains(k)));
+    for id in ids {
+        w.open(last.clone(), id.clone()).await.unwrap_or_else(|| panic!("{id} can't be opened after the collection"));
+    }
+    w.counts.borrow().clone()
+}
+
+fn seeds(part: u64) {
+    Tuning { clock: virtual_ms, window: 4, patience: Duration::from_millis(60), block: 8, inline: 200, object: 2000, inline_state: 60, base_gap: 1500, fold: 6, dropped: 5 }.set();
+    let (first, end) = match std::env::var("TENANT_LOG_SEEDS").ok().as_deref().and_then(|s| s.split_once("..")) {
+        Some((a, b)) => (a.parse().unwrap(), b.parse().unwrap()),
+        None => (0, 24),
+    };
+    let mut all: BTreeMap<&str, usize> = BTreeMap::new();
+    for seed in (first..end).filter(|s| s % 4 == part) {
+        println!("seed {seed}: TENANT_LOG_SEEDS={seed}..{}", seed + 1);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap();
+        for (k, n) in LocalSet::new().block_on(&rt, run(seed)) {
+            *all.entry(k).or_default() += n;
+        }
+    }
+    println!("{all:?}");
+}
+
+#[test]
+fn nothing_acknowledged_is_lost_0() {
+    seeds(0);
+}
+
+#[test]
+fn nothing_acknowledged_is_lost_1() {
+    seeds(1);
+}
+
+#[test]
+fn nothing_acknowledged_is_lost_2() {
+    seeds(2);
+}
+
+#[test]
+fn nothing_acknowledged_is_lost_3() {
+    seeds(3);
+}
