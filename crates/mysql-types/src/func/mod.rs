@@ -167,6 +167,11 @@ pub fn all() -> impl Iterator<Item = (&'static str, usize, usize)> {
     REGISTRY.values().map(|d| (d.name, d.min, d.max))
 }
 
+/// How often a function must be called; `None` for a name that has none here.
+pub fn volatility(name: &str) -> Option<Volatility> {
+    REGISTRY.get(name).map(|d| d.volatility)
+}
+
 /// Finds a function and binds it. 1305 when there is none, 1235 when roll hasn't got it, 1582 for a
 /// wrong number of arguments.
 pub fn resolve(name: &str, args: Vec<Arg>, env: &Env) -> Result<Call> {
