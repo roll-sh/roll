@@ -411,11 +411,12 @@ async fn marks(db: &Db) -> BTreeSet<Bytes> {
 }
 
 /// Another node opens the database while the first is at work.
-async fn take_over(w: Arc<World>, to: Arc<Store>, after: Duration) {
+async fn take_over(w: Arc<World>, log: Arc<Log>, to: Arc<Store>, after: Duration) {
     sleep(after).await;
     if w.over.load(SeqCst) {
         return;
     }
+    log.fence(&w.id).await.unwrap();
     let db = to.open(&w.id).await.unwrap();
     let (found, version) = (marks(&db).await, db.version());
     let was = w.life();
@@ -518,7 +519,8 @@ fn check(commits: &[Done], ended: &[Done]) -> (Vec<(Version, Map)>, Vec<&'static
         c.locks.iter().for_each(|(k, at, alone)| locks.entry(&k[..]).or_default().push((c.version, *at, *alone)));
     }
     // Who wrote each key last, and every value there ever was.
-    let (mut wrote, mut values): (HashMap<&[u8], Version>, HashSet<(&[u8], &[u8])>) = Default::default();
+    let mut wrote: HashMap<&[u8], Version> = HashMap::new();
+    let mut values: HashSet<(&[u8], &[u8])> = HashSet::new();
     for c in commits {
         let before = states.last().unwrap().1.clone();
         for (own, seen) in &c.seen {
@@ -661,14 +663,14 @@ async fn run(seed: u64) -> Vec<&'static str> {
         }));
         if StdRng::seed_from_u64(seed + 97).gen_bool(0.6) {
             let after = ms(StdRng::seed_from_u64(seed + 96).gen_range(300..8000));
-            helpers.push(tokio::spawn(take_over(w.clone(), new_store.clone(), after)));
+            helpers.push(tokio::spawn(take_over(w.clone(), new_log.clone(), new_store.clone(), after)));
         }
         let (n, transactions, _, statements) = kinds[i];
         sessions.extend((0..n).map(|n| tokio::spawn(session(w.clone(), seed + n, transactions, statements))));
     }
     for (n, s) in sessions.into_iter().enumerate() {
         // By the clock of the test: two minutes are enough for all of it.
-        match tokio::time::timeout(Duration::from_secs(600), s).await {
+        match tokio::time::timeout(Duration::from_secs(300), s).await {
             Ok(done) => done.unwrap(),
             Err(_) => panic!("seed {seed}: session {n} hangs; {:?}", worlds.iter().map(|w| (w.commits.lock().unwrap().len(), w.life().db.open_transactions())).collect::<Vec<_>>()),
         }

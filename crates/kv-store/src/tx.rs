@@ -738,7 +738,8 @@ impl Tx {
                 Ok(lsn)
             })
             .await
-            .map_err(anyhow::Error::from)?;
+            // It broke off, nobody knows where.
+            .unwrap_or_else(|e| Err(db.fail(&format!("a large commit: {e}"))));
         };
         let commit = Commit { rows, drops: ranges, tables: Vec::new() };
         let body = commit.encode()?;

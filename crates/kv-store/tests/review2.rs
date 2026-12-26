@@ -20,14 +20,15 @@ async fn nobody_is_told_of_a_row_that_was_lost() {
     let tx = begin(&db);
     insert(&tx, 1, "stays").await.unwrap();
     tx.commit().await.unwrap();
-    bucket.hold(Some("dblog/seg"));
+    bucket.hold(Some("dblog/"));
     let one = begin(&db);
     insert(&one, 2, "lost").await.unwrap();
     let stores = tokio::spawn(one.commit());
     sleep(MS * 20).await;
     let two = begin(&db);
     assert_eq!(insert(&two, 2, "again").await.unwrap(), Inserted::Duplicate("lost".into()));
-    let (_, there) = node(&bucket.another(), StoreOptions::default()).await;
+    let (log, there) = node(&bucket.another(), StoreOptions::default()).await;
+    log.fence("mysql/a").await.unwrap();
     let new = there.open("mysql/a").await.unwrap();
     bucket.hold(None);
     assert!(matches!(timeout(MS * 5000, stores).await.unwrap().unwrap(), Err(Error::Gone(_))));
@@ -44,7 +45,7 @@ async fn a_deadlock_on_a_lost_commit_says_gone() {
     let tx = begin(&db);
     insert(&tx, 1, "one").await.unwrap();
     tx.commit().await.unwrap();
-    bucket.hold(Some("dblog/seg"));
+    bucket.hold(Some("dblog/"));
     let first = begin(&db);
     insert(&first, 2, "lost").await.unwrap();
     let stores = tokio::spawn(first.commit());
@@ -53,10 +54,11 @@ async fn a_deadlock_on_a_lost_commit_says_gone() {
     let lock = async |tx: &Tx, n: u32| tx.get_locked(&index(), &key(n), LockMode::Exclusive, OnLocked::Wait).await.map(drop);
     lock(&a, 2).await.unwrap();
     lock(&b, 1).await.unwrap();
-    let (_, there) = node(&bucket.another(), StoreOptions::default()).await;
+    let (log, there) = node(&bucket.another(), StoreOptions::default()).await;
     let both = async { tokio::join!(lock(&a, 1), async { sleep(MS * 20).await; lock(&b, 2).await }) };
     let fence = async {
         sleep(MS * 60).await;
+        log.fence("mysql/a").await.unwrap();
         let new = there.open("mysql/a").await.unwrap();
         bucket.hold(None);
         new

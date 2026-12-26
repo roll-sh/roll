@@ -12,8 +12,8 @@ pub enum Error {
     /// 1205. The statement is to be rolled back ([`crate::Tx::rollback_to`]), the transaction lives.
     #[error("Lock wait timeout exceeded; try restarting transaction")]
     LockWaitTimeout,
-    /// 1213. The transaction was rolled back already and its locks are gone. ([`Error::Gone`] comes
-    /// instead if what it saw could not be stored.)
+    /// 1213: the transaction was rolled back already and its locks are gone. If what it saw could not
+    /// be stored, [`Error::Gone`] comes instead.
     #[error("Deadlock found when trying to get lock; try restarting transaction")]
     Deadlock,
     /// 3572: `NOWAIT` met a lock.
@@ -44,7 +44,7 @@ pub enum Error {
     /// The database was closed, or its log failed or was taken over by another node: drop it and
     /// open it again (where it lives now). A commit answered with this may or may not have
     /// happened.
-    #[error("the database is closed here: {0}")]
+    #[error("the database is closed here, and what was being committed may or may not be stored: {0}")]
     Gone(String),
     #[error(transparent)]
     Log(#[from] tenant_log::Error),
