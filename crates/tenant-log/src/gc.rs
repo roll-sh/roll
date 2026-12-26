@@ -1,7 +1,8 @@
 //! Deleting what no manifest names (the crate's documentation, "What is kept, and for whom").
 
-use crate::manifest::{self, Manifest, Place, TENANTS, child_key, keys_in, manifest_key, now_ms};
-use crate::segment::{self, BLOCK, Index};
+use crate::manifest::{self, Manifest, Place, TENANTS, keys_in, manifest_key, now_ms, parse_key};
+use crate::segment::{self, Index};
+use crate::tuning::tuning;
 use crate::{Error, Result};
 use anyhow::Context;
 use futures::{StreamExt, TryStreamExt};
@@ -13,17 +14,17 @@ use std::time::Duration;
 const PENDING: &str = "dblog/gc/pending.zst";
 const AT_ONCE: usize = 64;
 
-/// The tenant whose manifest this is.
-fn tenant_of(key: &str) -> Option<&str> {
-    let id = key.strip_prefix(TENANTS)?.strip_suffix("/manifest.json")?;
-    manifest::check_id(id).is_ok().then_some(id)
-}
-
-/// `keys`, and every key the log's own objects among them name.
-async fn follow(objects: &Objects, keys: impl IntoIterator<Item = String>, seen: &mut HashSet<String>) -> anyhow::Result<()> {
+/// `keys`, and every key the log's own objects among them name. Of keys that were `dropped` some may
+/// be gone, by the clock of the node that collected them.
+async fn follow(objects: &Objects, keys: impl IntoIterator<Item = String>, dropped: bool, seen: &mut HashSet<String>) -> anyhow::Result<()> {
     let mut next: Vec<String> = keys.into_iter().filter(|k| seen.insert(k.clone())).collect();
     while !next.is_empty() {
-        let found: Vec<Vec<String>> = futures::stream::iter(next).map(|k| async move { keys_in(objects, &k).await }).buffer_unordered(AT_ONCE).try_collect().await?;
+        let found: Vec<Vec<String>> = futures::stream::iter(next).map(|k| async move {
+            match keys_in(objects, &k).await {
+                Err(_) if dropped && !objects.exists(&k).await? => Ok(Vec::new()),
+                r => r,
+            }
+        }).buffer_unordered(AT_ONCE).try_collect().await?;
         next = found.into_iter().flatten().filter(|k| seen.insert(k.clone())).collect();
     }
     Ok(())
@@ -41,19 +42,19 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<u64> {
     let (mut needed, mut segments, mut alive, mut doomed) = (HashSet::new(), HashSet::new(), HashSet::new(), Vec::new());
     // By log: the tenants whose frames there may not be in their manifest yet, with epoch and start.
     let mut runs: HashMap<String, Vec<(String, u64, u64)>> = HashMap::new();
-    let ids: Vec<String> = tenants.iter().filter_map(|k| tenant_of(k)).map(String::from).collect();
+    let ids: Vec<String> = tenants.iter().filter_map(|k| parse_key(k)).filter(|k| (k.1, k.2) == ("", "manifest.json")).map(|k| k.0.into()).collect();
     let mut manifests = futures::stream::iter(ids).map(|id| async move { manifest::read_any(objects, &id).await.map(|m| (id, m)) }).buffer_unordered(AT_ONCE);
     while let Some(r) = manifests.next().await {
         let (id, Some((mut m, version))) = r? else { continue };
         let dropped = m.dropped.iter().filter(|d| d.ms > old).flat_map(|d| d.keys.clone());
-        follow(objects, dropped, &mut needed).await?;
+        follow(objects, dropped, true, &mut needed).await?;
         if let Some(at) = m.deleted_ms {
             if at <= old {
                 doomed.push(manifest_key(&id));
             }
             continue;
         }
-        follow(objects, m.keys(), &mut needed).await?;
+        follow(objects, m.keys(), false, &mut needed).await?;
         for p in &m.pieces {
             if let Place::Segment { log, seq, .. } = &p.place {
                 segments.insert(segment::segment_key(log, *seq));
@@ -85,9 +86,11 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<u64> {
             let end = segment::seq_of(end).unwrap_or(u64::MAX);
             return runs.get(log).is_some_and(|r| r.iter().any(|(_, _, after)| *after < end));
         }
-        match key.split_once("/b/") {
-            Some((_, child)) => alive.contains(&child.replace('~', "/")),
-            None => key.ends_with("/manifest.json") || needed.contains(key),
+        match parse_key(key) {
+            Some((_, "b", child)) => alive.contains(child),
+            Some((_, "o" | "h", _)) => needed.contains(key),
+            // A manifest goes only as what is left of a deleted tenant.
+            _ => true,
         }
     };
     let pending: HashMap<String, i64> = match objects.get(PENDING).await? {
@@ -126,7 +129,7 @@ async fn needed_segments(objects: &Objects, log: &str, runs: &[(String, u64, u64
         }
     }
     // A block whose segments are all gone tells nothing.
-    let ends = ends.into_iter().filter(|e| (e - BLOCK + 1..=*e).any(|s| stored.contains(&s))).collect::<Vec<_>>();
+    let ends = ends.into_iter().filter(|e| (e - tuning().block + 1..=*e).any(|s| stored.contains(&s))).collect::<Vec<_>>();
     let mut read = futures::stream::iter(ends).map(|e| async move { manifest::get_json::<Index>(objects, &segment::index_key(log, e)).await }).buffer_unordered(8);
     let mut by_tenant: HashMap<&str, Vec<(u64, u64)>> = HashMap::new();
     for (id, epoch, after) in runs {
@@ -145,23 +148,21 @@ async fn needed_segments(objects: &Objects, log: &str, runs: &[(String, u64, u64
 pub async fn stored_bytes(objects: &Objects, id: &str) -> Result<(u64, u64)> {
     async fn needs(objects: &Objects, m: &Manifest) -> anyhow::Result<HashSet<String>> {
         let mut keys = HashSet::new();
-        follow(objects, m.keys(), &mut keys).await?;
+        follow(objects, m.keys(), false, &mut keys).await?;
         Ok(keys)
     }
     let (m, _) = manifest::read(objects, id).await?;
     let mine = needs(objects, &m).await?;
     // Whoever may share them: those they come from, and all that was branched from those.
-    let owner = |key: &str| key.strip_prefix(TENANTS).and_then(|k| k.match_indices('/').nth(1).map(|(i, _)| k[..i].to_string()));
-    let mut family: Vec<String> = mine.iter().filter_map(|k| owner(k)).chain([id.to_string()]).collect::<HashSet<_>>().into_iter().collect();
+    let mut family: Vec<String> = mine.iter().filter_map(|k| Some(parse_key(k)?.0.to_string())).chain([id.to_string()]).collect::<HashSet<_>>().into_iter().collect();
     let (mut seen, mut sizes, mut others): (HashSet<String>, HashMap<String, u64>, HashSet<String>) = (family.iter().cloned().collect(), HashMap::new(), HashSet::new());
     while let Some(t) = family.pop() {
         let listed = objects.list(&format!("{TENANTS}{t}/")).await?;
-        let children = child_key(&t, "");
         for (key, size) in listed {
-            if let Some(child) = key.strip_prefix(&children).map(|c| c.replace('~', "/"))
-                && seen.insert(child.clone())
+            if let Some((_, "b", child)) = parse_key(&key)
+                && seen.insert(child.into())
             {
-                family.push(child);
+                family.push(child.into());
             }
             sizes.insert(key, size);
         }

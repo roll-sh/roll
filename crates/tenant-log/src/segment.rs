@@ -22,8 +22,6 @@ const MAGIC: &[u8; 4] = b"TLS1";
 const CHUNK: usize = 64 << 10;
 /// The most a header or another of the log's own descriptions may unpack to.
 pub const MAX_JSON: u64 = 256 << 20;
-/// Segment numbers one index object covers.
-pub const BLOCK: u64 = 256;
 
 pub fn segment_prefix(log: &str) -> String {
     format!("dblog/seg/{log}/")
@@ -37,7 +35,7 @@ pub fn index_prefix(log: &str) -> String {
     format!("dblog/idx/{log}/")
 }
 
-/// The index of the segments up to `end` (a multiple of [`BLOCK`]) from the block before.
+/// The index of the segments up to `end` (a multiple of [`crate::Tuning::block`]) from the block before.
 pub fn index_key(log: &str, end: u64) -> String {
     format!("dblog/idx/{log}/{end:016}.zst")
 }
@@ -107,7 +105,7 @@ pub struct Header {
     pub fences: Vec<Fence>,
 }
 
-/// The headers of [`BLOCK`] segments in one object, by tenant. Tenants closed in good order before
+/// The headers of a block of segments in one object, by tenant. Tenants closed in good order before
 /// it was written are left out: nothing of theirs is in the log any more.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Index {

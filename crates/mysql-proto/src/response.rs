@@ -165,9 +165,9 @@ pub fn prepared(out: &mut Vec<u8>, statement: u32, columns: u16, params: u16, wa
 
 /// Ask the client for a file (`LOAD DATA LOCAL`). It answers with the file in as many packets as
 /// it likes and an empty one, whatever the file is.
-pub fn local_file(out: &mut Vec<u8>, name: &str) {
+pub fn local_file(out: &mut Vec<u8>, name: &[u8]) {
     out.push(0xfb);
-    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(name);
 }
 
 #[cfg(test)]
@@ -203,7 +203,7 @@ mod tests {
         assert_eq!(hexed(|o| error(o, 1065, Some("42000"), "Query was empty")), "ff290423343230303051756572792077617320656d707479");
         assert_eq!(hexed(|o| error(o, 1040, None, "Too many connections")), format!("ff1004{}", hex::encode("Too many connections")));
         assert_eq!(hexed(|o| prepared(o, 1, 2, 2, 0)), "000100000002000200000000");
-        assert_eq!(hexed(|o| local_file(o, "/x")), "fb2f78");
+        assert_eq!(hexed(|o| local_file(o, b"/x")), "fb2f78");
         let id = Column { schema: "w".into(), table: "ty".into(), org_table: "ty".into(), name: "id".into(), org_name: "id".into(), charset: 63, length: 11, kind: ty::LONG, flags: flag::NOT_NULL | flag::PRI_KEY | flag::AUTO_INCREMENT | 0x4000, decimals: 0 };
         assert_eq!(hexed(|o| id.encode(o)), "0364656601770274790274790269640269640c3f000b000000030342000000");
     }

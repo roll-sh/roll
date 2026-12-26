@@ -58,22 +58,32 @@ Each has a test that measures it: "The budget" below.
 A **tenant** is one database (`sqlite/<id>`, `mysql/<id>`). The node's one `Log` takes frames from
 every open tenant, and uploads what came while the previous upload ran as one zstd segment,
 create-only. There is no fixed interval: the first commit after a pause goes up at once, and
-`min_gap` spaces uploads under load, which bounds their price whatever the traffic.
+`min_gap` spaces uploads under load, which bounds their price whatever the traffic. A segment holds
+about `flush_bytes`, filled by the tenants in turns, so one that loads much doesn't hold the others up.
 
 ```text
-dblog/seg/<node>.<random>/<seq>.zst     segments: frames of many tenants
-dblog/t/<tenant>/manifest.json          what the tenant is: state, segments after it, fence
+dblog/seg/<node>.<random>/<seq>.zst     segments: frames of many tenants, or a fence
+dblog/idx/<node>.<random>/<seq>.zst     what 256 segments hold, by tenant
+dblog/t/<tenant>/manifest.json          what the tenant is: state, frames after it, history, owner
 dblog/t/<tenant>/o/…                    the product's own immutable objects (layers, SSTs)
+dblog/t/<tenant>/h/…                    the log's own: frames and states kept for the tenant
+dblog/t/<tenant>/b/<child>              a branch was made from it
 ```
 
 - A manifest holds the product's `state` (opaque), `covered` (the log position `state` includes),
   the segments that hold later frames, and `refs`: every object it needs, a branch's parent's
   included. Garbage collection deletes only what no manifest's `refs` or segments name, after a
   quarantine.
-- **Opening** a tenant swaps its manifest (compare-and-swap, `fence + 1`), fences the log its last
-  owner wrote, and returns the frames after `covered`. A former owner's next manifest write or
-  segment fails; what it hasn't acknowledged is an error to its clients, never a silent loss.
-- **Closing** writes a manifest whose log is empty or short, and forgets the tenant.
+- **Opening** a tenant swaps its manifest (compare-and-swap, the epoch goes up), fences it in the log
+  its last owner wrote, and returns the frames after `covered`. A former owner's next manifest
+  write or segment fails; what it hasn't acknowledged is an error to its clients, never a silent
+  loss. The fence is an object at the log's next number that names the tenant: the old owner drops
+  it and goes on in the same log with its others. The argument is in `tenant-log/src/lib.rs`.
+- Opening one that was closed takes two round trips (its manifest, the swap). `Log::open_with` hands
+  the state over after the first, for the product to start on the third.
+- **Closing** writes a manifest that names no segment (frames `state` doesn't cover go into it up to
+  32 KiB packed, into an object beyond), and forgets the tenant. **Advancing** does the same with the
+  frames kept as history. So segments are needed by open tenants only, whatever the retention.
 - **Branch and restore** copy a manifest at a position: no data is copied. History is kept for the
   tenant's retention.
 
@@ -90,7 +100,8 @@ levels (`level 0` a run a flush, then one run a level, ten times as large each).
   being taken over, so the first row takes three round trips (up to 64 tables, about 2 GB stored; one
   more beyond).
 - **A transaction over 8 MiB** spills to sorted files on the node. At commit they are merged into
-  tables, uploaded, and named by a small frame; it's acknowledged when the manifest has them.
+  tables and uploaded, the manifest refers to them (`Tenant::advance_kept`), and then a small frame
+  names them.
 - **Locks are InnoDB's**, in memory: `tests/locks/recorded.txt` is what a real 8.4.13 answered to
   66 scenarios, and the test compares. Known to differ: less is locked where InnoDB's locks come
   from deleted index entries (REPLACE, and gaps inherited from a rolled back insert).
@@ -103,6 +114,22 @@ S3 Standard asks $0.005 per 1,000 PUTs and $0.0004 per 1,000 GETs (us-east-1). A
 without a break uploads at most `1000 / min_gap` times a second; every commit of the gap shares it.
 The products must report their requests to object storage (`Log::stats`), and the benchmarks print
 dollars per million commits at 1, 100 and 10,000 active databases.
+
+`cargo run -p tenant-log --example cost`, on a modelled S3 (25 ms ± 10 a request, virtual time, so
+without the CPU's part; 2026-12-26):
+
+| databases | each commits every | commits/s | p50 | p99 | uploads/s | $ a million commits |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | at once | 20 | 50 ms | 63 ms | 20.1 | 5.01 |
+| 1 | 10 s | 0.1 | 24 ms | 31 ms | 0.1 | 5.00 |
+| 100 | at once | 2,005 | 50 ms | 63 ms | 20.1 | 0.050 |
+| 100 | 10 s | 10 | 30 ms | 76 ms | 9.1 | 4.53 |
+| 10,000 | 1 s | 9,550 | 50 ms | 79 ms | 20.1 | 0.011 |
+| 10,000 | 60 s | 170 | 50 ms | 79 ms | 20.1 | 0.59 |
+
+A wake for one commit and back to sleep is three PUTs and a GET: $15.40 a million. 2,000 databases taken from a node
+that died at once take 127 ms and share one fence. If 2 in 100 uploads take 250 ms, p99 is about
+165 ms: a slow segment is sent a second time after 100 ms (277 ms without).
 
 ## Rules for the code
 

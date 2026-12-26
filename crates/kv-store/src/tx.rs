@@ -629,7 +629,7 @@ impl Tx {
             // It finishes, also if nobody waits for it any more.
             let (me, tx) = (self, tx.clone());
             return tokio::spawn(async move {
-                let _call = tx.call()?;
+                let call = tx.call()?;
                 let heads = {
                     let end = tx.state.lock().writes.end();
                     let mut heads = Vec::new();
@@ -637,8 +637,9 @@ impl Tx {
                     heads
                 };
                 let tables = tx.db.write_unversioned(heads).await?;
-                let lsn = tx.db.commit_tables(tables, Vec::new(), drops).await?;
-                drop(me);
+                let lsn = tx.db.commit_tables(tables, drops).await?;
+                drop((call, me));
+                tx.db.stored(lsn).await?;
                 Ok(lsn)
             })
             .await
@@ -671,7 +672,8 @@ pub struct Cursor {
 }
 
 impl Cursor {
-    /// The next rows, at least one; an empty batch is the end.
+    /// The next rows, at least one; an empty batch is the end. After an error the cursor is of no
+    /// more use.
     pub async fn next_batch(&mut self) -> Result<Batch> {
         let tx = self.tx.clone();
         let _call = tx.call()?;

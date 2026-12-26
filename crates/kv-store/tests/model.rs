@@ -1,4 +1,5 @@
-//! Random transactions, flushes, crashes, branches and drops, compared with a plain map a commit.
+//! Random transactions, flushes, crashes, storage that fails, branches and drops, compared with a
+//! plain map a commit.
 
 mod common;
 use bytes::Bytes;
@@ -52,6 +53,28 @@ impl OpenTx {
     }
 }
 
+/// However often it takes. `None`: the database is gone.
+async fn read_rows(tx: &Tx, range: KeyRange, options: ScanOptions) -> Option<Vec<(Bytes, Bytes)>> {
+    loop {
+        match try_rows(tx, range.clone(), options.clone()).await {
+            Ok(rows) => return Some(rows),
+            Err(Error::Storage(_)) => {}
+            Err(Error::Gone(_)) => return None,
+            Err(e) => panic!("{e}"),
+        }
+    }
+}
+
+/// However often it takes.
+async fn open(store: &Arc<Store>, id: &str) -> Db {
+    for _ in 0..50 {
+        if let Ok(db) = store.open(id).await {
+            return db;
+        }
+    }
+    panic!("{id} can't be opened: {:?}", store.open(id).await.err());
+}
+
 struct World {
     bucket: Arc<Bucket>,
     options: StoreOptions,
@@ -71,13 +94,17 @@ impl World {
     async fn new(seed: u64, spill: &std::path::Path) -> Self {
         let bucket = Bucket::new(seed, Faults::default());
         let mut options = tiny(spill);
+        if seed % 4 >= 2 {
+            // One request in a hundred fails, and as many writes do after they happened.
+            *bucket.faults.lock() = Faults { refused: 0.01, unanswered: 0.01, ..Default::default() };
+        }
         if seed % 2 == 1 {
             options.disk_cache = Some((spill.join("cache"), 200 << 10));
             options.cache_bytes = 0;
         }
         let (log, store) = node(&bucket, options.clone()).await;
-        store.create("mysql/m", DAY).await.unwrap();
-        let db = store.open("mysql/m").await.unwrap();
+        while !matches!(store.create("mysql/m", DAY).await, Ok(()) | Err(Error::Log(tenant_log::Error::Exists(_)))) {}
+        let db = open(&store, "mysql/m").await;
         Self { bucket, options, log, store, db, history: BTreeMap::from([(0, Arc::default())]), open: Vec::new(), rng: StdRng::seed_from_u64(seed), prefix: 1, branches: 0 }
     }
 
@@ -154,10 +181,12 @@ impl World {
                 t.own.insert(key, new);
             }
             Ok(None) => {}
-            Err(Error::LockWaitTimeout | Error::NoWait) => t.tx.rollback_to(start).unwrap(),
+            Err(Error::LockWaitTimeout | Error::NoWait | Error::Storage(_)) => t.tx.rollback_to(start).unwrap(),
             Err(Error::Deadlock) => {
                 self.open.swap_remove(i);
             }
+            // A flush in the background couldn't write the manifest.
+            Err(Error::Gone(_)) => self.reopen(true, None).await,
             Err(e) => panic!("{e}"),
         }
     }
@@ -170,13 +199,18 @@ impl World {
         let t = &mut self.open[i];
         let base = t.snapshot.get_or_insert(newest).clone();
         let view = t.view(&base);
-        assert_eq!(t.tx.get(&key).await.unwrap(), view.get(&key).cloned(), "{key:?}");
+        match t.tx.get(&key).await {
+            Ok(got) => assert_eq!(got, view.get(&key).cloned(), "{key:?}"),
+            Err(Error::Storage(_) | Error::Gone(_)) => {}
+            Err(e) => panic!("{e}"),
+        }
         let mut want: Vec<_> = if range.from < range.to { view.range(range.from.clone()..range.to.clone()).map(|(k, v)| (k.clone(), v.clone())).collect() } else { Vec::new() };
         if direction == Direction::Backward {
             want.reverse();
         }
-        let got = rows(&t.tx, range, ScanOptions { direction, limit_hint, keys_only: false }).await;
-        assert_eq!(got, want);
+        if let Some(got) = read_rows(&t.tx, range, ScanOptions { direction, limit_hint, keys_only: false }).await {
+            assert_eq!(got, want);
+        }
     }
 
     /// Every row with a lock, unless somebody else has one.
@@ -193,7 +227,7 @@ impl World {
             match c.next().await {
                 Ok(Some(r)) => got.push((r.key, r.value)),
                 Ok(None) => break,
-                Err(Error::NoWait) => return,
+                Err(Error::NoWait | Error::Storage(_) | Error::Gone(_)) => return,
                 Err(e) => panic!("{e}"),
             }
         }
@@ -207,14 +241,20 @@ impl World {
     async fn commit(&mut self, i: usize) {
         let t = self.open.swap_remove(i);
         let after = Arc::new(t.view(&self.newest()));
-        let version = t.tx.commit().await.unwrap();
-        self.history.entry(version).or_insert(after);
+        match t.tx.commit().await {
+            Ok(version) => {
+                self.history.entry(version).or_insert(after);
+            }
+            Err(Error::Gone(_)) => self.reopen(true, Some((*after).clone())).await,
+            // It said that nothing was committed.
+            Err(_) => self.reopen(true, None).await,
+        }
     }
 
-    async fn reopen(&mut self, crash: bool) {
+    /// `unknown`: what it may be now, instead of the last known commit.
+    async fn reopen(&mut self, crash: bool, mut unknown: Option<Map>) {
         // A commit nobody waits for: it happened, or it didn't.
-        let mut unknown = None;
-        if crash && !self.open.is_empty() {
+        if crash && unknown.is_none() && !self.open.is_empty() {
             let t = self.open.swap_remove(0);
             unknown = Some(t.view(&self.newest()));
             let _ = tokio::time::timeout(Duration::from_micros(self.rng.gen_range(0..300)), t.tx.commit()).await;
@@ -225,11 +265,16 @@ impl World {
             self.log = log;
             self.store = store;
         } else {
-            self.db.close().await.unwrap();
+            // If that fails it's a crash.
+            let _ = self.db.close().await;
         }
-        self.db = self.store.open("mysql/m").await.unwrap();
-        let tx = self.db.begin(TxOptions::default()).unwrap();
-        let got: Map = rows(&tx, KeyRange::new(vec![1], vec![255]), ScanOptions::default()).await.into_iter().collect();
+        let got: Map = loop {
+            self.db = open(&self.store, "mysql/m").await;
+            let Ok(tx) = self.db.begin(TxOptions::default()) else { continue };
+            if let Some(rows) = read_rows(&tx, KeyRange::new(vec![1], vec![255]), ScanOptions::default()).await {
+                break rows.into_iter().collect();
+            }
+        };
         if got != *self.newest() {
             assert_eq!(Some(&got), unknown.as_ref(), "after a crash");
             self.history.insert(self.db.version(), Arc::new(got));
@@ -240,30 +285,40 @@ impl World {
     async fn branch(&mut self) {
         let i = self.rng.gen_range(0..self.history.len());
         let (version, want) = self.history.iter().nth(i).map(|(v, m)| (*v, m.clone())).unwrap();
-        self.branches += 1;
-        let id = format!("mysql/b{}", self.branches);
-        self.log.branch("mysql/m", &id, At::Lsn(version), DAY).await.unwrap();
-        let db = self.store.open(&id).await.unwrap();
-        let tx = db.begin(TxOptions::default()).unwrap();
-        let got: Map = rows(&tx, KeyRange::new(vec![1], vec![255]), ScanOptions::default()).await.into_iter().collect();
-        assert_eq!(got, *want, "the branch at {version}");
+        let id = loop {
+            self.branches += 1;
+            let id = format!("mysql/b{}", self.branches);
+            if self.log.branch("mysql/m", &id, At::Lsn(version), DAY).await.is_ok() {
+                break id;
+            }
+        };
+        let db = open(&self.store, &id).await;
+        let Ok(tx) = db.begin(TxOptions::default()) else { return };
+        if let Some(rows) = read_rows(&tx, KeyRange::new(vec![1], vec![255]), ScanOptions::default()).await {
+            assert_eq!(rows.into_iter().collect::<Map>(), *want, "the branch at {version}");
+        }
     }
 
     async fn drop_all(&mut self) {
         // As DROP TABLE does: nobody uses it.
         self.open.clear();
-        let tx = self.db.begin(TxOptions::default()).unwrap();
+        let Ok(tx) = self.db.begin(TxOptions::default()) else { return };
         tx.drop_range(&self.span()).unwrap();
-        let version = tx.commit().await.unwrap();
-        self.history.insert(version, Arc::default());
         self.prefix += 1;
+        match tx.commit().await {
+            Ok(version) => drop(self.history.insert(version, Arc::default())),
+            Err(_) => self.reopen(true, Some(Map::new())).await,
+        }
     }
 
     async fn step(&mut self) {
         let what = self.rng.gen_range(0..1000);
+        if let Err(Error::Gone(_)) = self.db.begin(TxOptions::default()) {
+            self.reopen(true, None).await;
+        }
         if self.open.is_empty() || (what < 80 && self.open.len() < 4) {
             let isolation = if self.rng.gen_bool(0.7) { Isolation::RepeatableRead } else { Isolation::ReadCommitted };
-            let tx = self.db.begin(TxOptions { isolation, lock_wait: Duration::from_millis(1) }).unwrap();
+            let Ok(tx) = self.db.begin(TxOptions { isolation, lock_wait: Duration::from_millis(1) }) else { return };
             self.open.push(OpenTx { tx, isolation, snapshot: None, own: BTreeMap::new(), saves: Vec::new() });
             return;
         }
@@ -287,9 +342,12 @@ impl World {
             950..960 => {
                 self.open.swap_remove(i);
             }
-            960..975 => self.db.flush().await.unwrap(),
-            975..982 => self.reopen(true).await,
-            982..986 => self.reopen(false).await,
+            960..975 => {
+                // It's done later if it fails.
+                let _ = self.db.flush().await;
+            }
+            975..982 => self.reopen(true, None).await,
+            982..986 => self.reopen(false, None).await,
             986..996 => self.branch().await,
             996..998 => self.drop_all().await,
             _ => tokio::time::sleep(Duration::from_millis(5)).await,
@@ -303,7 +361,7 @@ async fn run(seed: u64, steps: usize) {
     for _ in 0..steps {
         w.step().await;
     }
-    w.reopen(true).await;
+    w.reopen(true, None).await;
 }
 
 /// `KV_SEEDS=from-to` runs others.

@@ -57,7 +57,7 @@ impl Counted {
         counters.lists.fetch_add(1, Relaxed);
         list.enumerate()
             .map(move |(i, m)| {
-                if i > 0 && i as u64 % PAGE == 0 {
+                if i > 0 && (i as u64).is_multiple_of(PAGE) {
                     counters.lists.fetch_add(1, Relaxed);
                 }
                 m

@@ -99,7 +99,7 @@ pub struct Lexer<'a> {
     at: usize,
     /// In a `/*! … */` whose contents count.
     in_version: bool,
-    /// The last token was a dot, so a word is a name whatever it says.
+    /// The last token was a dot that touches this one, so a word is a name whatever it says.
     after_dot: bool,
     /// The last token was `@@`, after which the server skips no blanks.
     after_system: bool,
@@ -128,7 +128,9 @@ impl<'a> Lexer<'a> {
     }
 
     pub fn next(&mut self) -> Token {
+        let before = self.at;
         let blanks = if self.after_system { Ok(()) } else { self.skip_blanks() };
+        self.after_dot &= self.at == before;
         let start = self.at;
         let kind = match blanks {
             Ok(()) => self.token(),
@@ -252,7 +254,7 @@ impl<'a> Lexer<'a> {
             b';' => (Tok::Semicolon, 1),
             b':' if second == b'=' => (Tok::Assign, 2),
             b':' => (Tok::Colon, 1),
-            b'?' => (Tok::Param, 1),
+            b'?' if !is_word(second) => (Tok::Param, 1),
             b'=' => (Tok::Eq, 1),
             b'<' if second == b'=' && third == b'>' => (Tok::NullSafeEq, 3),
             b'<' if second == b'=' => (Tok::Le, 2),
@@ -285,9 +287,9 @@ impl<'a> Lexer<'a> {
         kind
     }
 
-    /// A name ends right before `at`, so a dot there qualifies: `t.1`.
+    /// An unquoted name ends right before `at`, so a dot there qualifies: `t.1`.
     fn word_before(&self, at: usize) -> bool {
-        at > 0 && (is_word(self.sql[at - 1]) || self.sql[at - 1] == b'`')
+        at > 0 && is_word(self.sql[at - 1])
     }
 
     fn quoted(&mut self, quote: u8, kind: Tok) -> Tok {
