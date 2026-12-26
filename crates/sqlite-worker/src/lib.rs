@@ -10,7 +10,6 @@
 //! connection may write, and a worker that doesn't answer in time is killed. Nothing exists for a database that isn't used: the
 //! worker goes with its [`Db`], and the nursery a few seconds after the last start.
 
-mod budget;
 mod codes;
 #[cfg(unix)]
 mod control;

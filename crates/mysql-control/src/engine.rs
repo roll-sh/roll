@@ -4,6 +4,7 @@
 use crate::users::{self, Access, Users};
 use crate::{SCHEMA, console};
 use crate::sql::{Answer, Query};
+use budget::Who;
 use futures::future::BoxFuture;
 use kv_store::Store;
 use mysql_engine::{Options, Work};
@@ -11,9 +12,9 @@ use mysql_proto::response::Change;
 use mysql_server::engine::Interrupt;
 use mysql_server::{Account, Config, Connections, Field, Node, OpenError, Prepared, Results, Served, Settings, SqlError, Start};
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
-use tenant_control::{Catalog, Database, Error, Fut, Result, Usage, Used, count};
+use tenant_control::{Catalog, Database, Error, Fut, Payer, Result, Usage, Used, count};
 use tenant_log::{At, Log};
 
 /// A database's connections on one node.
@@ -24,24 +25,38 @@ pub struct Engine {
     store: Arc<Store>,
     work: Arc<Work>,
     pub node: Arc<Node<Stored>>,
+    pays: Pays,
 }
+
+/// How a database's payer is found, once there is a [`Control`](tenant_control::Control).
+type Pays = Arc<OnceLock<Box<dyn Fn(&str) -> Payer + Send + Sync>>>;
 
 impl Engine {
     /// `work` is what all statements of the node sort and keep rows in; `cfg` says where clients connect and what they are told; `usage` counts what databases did.
     pub fn start(log: Arc<Log>, store: Arc<Store>, work: Arc<Work>, cfg: Config, catalog: Catalog, usage: Arc<Usage>, users: Users) -> Arc<Self> {
         let stored = Stored { log: log.clone(), store: store.clone(), work: work.clone(), catalog, usage };
-        Arc::new(Self { log, store, work, node: Node::new(cfg, Arc::new(Logins(users)), stored) })
+        let pays = Pays::default();
+        Arc::new(Self { log, store, work, node: Node::new(cfg, Arc::new(Logins { users, pays: pays.clone() }), stored), pays })
+    }
+
+    /// Whose part of the node's memory a database's connections and statements take. Set once.
+    pub fn paid_by(&self, f: impl Fn(&str) -> Payer + Send + Sync + 'static) {
+        let _ = self.pays.set(Box::new(f));
     }
 }
 
 /// Who may connect: the control plane's users.
-struct Logins(Users);
+struct Logins {
+    users: Users,
+    pays: Pays,
+}
 
 impl mysql_server::Catalog for Logins {
     fn lookup<'a>(&'a self, db: &'a str, user: &'a str) -> BoxFuture<'a, anyhow::Result<Option<Account>>> {
         Box::pin(async move {
-            let login = self.0.login(db, user)?;
-            Ok(login.map(|l| Account { secret: l.secret(), read_only: l.access != Access::Full, max_connections: MAX_CONNECTIONS }))
+            let Some(l) = self.users.login(db, user)? else { return Ok(None) };
+            let who = self.pays.get().map(|f| f(db)).map(|p| Who::new(&p.account, db).with_percent(p.percent));
+            Ok(Some(Account { secret: l.secret(), read_only: l.access != Access::Full, who, max_connections: MAX_CONNECTIONS }))
         })
     }
 }

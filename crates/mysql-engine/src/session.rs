@@ -6,7 +6,7 @@ use crate::walk::{owning, tall};
 use crate::api::{Access, Asleep, Awake, Column, Done, Killer, Login, Param, Prepared, Sink, Status, StoredVariable};
 use crate::engine::Engine;
 use crate::error::{from_parser, from_parser_in, from_store};
-use crate::kept::{ENTRY, Kept, UserVars};
+use crate::kept::{ENTRY, Kept, UserVars, parse};
 use crate::names::{Held, Mode, Name};
 use crate::processes::{Busy, Process, Running};
 use crate::status::Counts;
@@ -95,6 +95,13 @@ pub(crate) struct Statement {
 impl Statement {
     fn size(&self) -> usize {
         self.text.len() + self.name.as_ref().map_or(0, String::len) + ENTRY
+    }
+}
+
+impl Transaction {
+    /// It holds a lock on the name that is as good as one in `mode`.
+    pub fn has(&self, name: &Name, mode: Mode) -> bool {
+        self.names.iter().any(|h| (h.mode() == mode || h.mode() == Mode::Alone || mode == Mode::Use) && h.name() == name)
     }
 }
 
@@ -196,8 +203,9 @@ impl Session {
         let _busy = self.begin_command("Query", sql)?;
         let sql = self.statement_text(sql);
         let mut at = 0;
+        let mut tree = Kept::new(self.engine.room.clone());
         loop {
-            let parsed = mysql_parser::parse(&sql[at..], &self.parser());
+            let parsed = parse(&sql[at..], &self.parser(), &mut tree);
             let parsed = parsed.map_err(|e| from_parser_in(e, self.database())).inspect_err(|e| self.note(e))?;
             let height = parsed.height;
             if parsed.params > 0 {
@@ -262,7 +270,7 @@ impl Session {
     }
 
     /// Count what the session keeps and nothing else counts: its variables, warnings, savepoints and
-    /// tables' locks, and who it is. After every statement a client sends.
+    /// tables' locks, its transaction's changes, and who it is. After every statement a client sends.
     pub(crate) fn settle(&mut self) {
         let t = &self.transaction;
         let text = |s: &Option<String>| s.as_ref().map_or(0, String::len);
@@ -271,7 +279,8 @@ impl Session {
         let n = size_of::<Session>() + 2 * login + self.vars.size() + text(&self.database)
             + self.warnings.kept.iter().map(|w| w.message.len() + ENTRY).sum::<usize>()
             + t.savepoints.iter().map(|(n, _)| n.len() + ENTRY).sum::<usize>()
-            + (t.names.len() + self.locked.len()) * 2 * ENTRY;
+            + (t.names.len() + self.locked.len()) * 2 * ENTRY + self.temporary.size()
+            + t.tx.as_ref().map_or(0, |tx| tx.memory());
         self.rest.is(n);
     }
 
@@ -297,7 +306,8 @@ impl Session {
         }
         let text = s.text.clone();
         let text = text.as_bytes();
-        let parsed = mysql_parser::parse(text, &self.parser()).map_err(from_parser)?;
+        let mut tree = Kept::new(self.engine.room.clone());
+        let parsed = parse(text, &self.parser(), &mut tree).map_err(from_parser)?;
         let params: Vec<(Value, Type)> = params.into_iter().map(|p| (p.value, p.ty)).collect();
         // It can't PREPARE or EXECUTE itself again: the parser takes neither as a statement's text here.
         owning(parsed.height, async { let parsed = parsed; self.run(&parsed.statement, text, &params, false, sink).await }).await

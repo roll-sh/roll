@@ -1,4 +1,4 @@
-2026-12-26, engine at d8789d39ec, on the example `serve` (debug build) with the normal stack: it lived through all of these, and
+2026-12-26, engine at 8366aee97c, on the example `serve` (debug build) with the normal stack: it lived through all of these, and
 through derived tables 250 deep.
 
 Django                  works
@@ -12,11 +12,11 @@ Rails (Active Record)   works
 Laravel                 works
 WordPress               works
 phpMyAdmin              every page answers 200; what is on them wasn't looked at
-mysqldump, mysql, ...   run to their end with 2 errors (one is SET GLOBAL local_infile, refused on purpose; the other wasn't looked up)
-Metabase                not run; not shown before, as its driver asks about TLS, which the example server didn't have (it works on MySQL)
+mysqldump, mysql, ...   run to their end with 2 errors: HELP isn't there, and SET GLOBAL local_infile is refused on purpose
+Metabase                stops: can't add the database. Its log ends with TLS, which the example server doesn't have
 
 go-sql-driver           runs through, the same but for the metadata of `?`
 mysql2                  runs through, the same but for 1049 where MySQL has 1044
-PyMySQL                 runs through, but LOAD DATA LOCAL INFILE gets an error (MySQL needs local_infile = 1 for it too)
+PyMySQL                 runs through, but for LOAD DATA, which isn't supported
 mysql-connector-python  runs through, with libmysqlclient and without
 MySQL Connector/J       runs through, 20 lines differ

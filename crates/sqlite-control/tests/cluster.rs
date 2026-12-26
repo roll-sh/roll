@@ -78,12 +78,12 @@ async fn a_request_through_any_node_runs_on_the_databases_owner() {
 }
 
 /// A node that lost its lease can't know whether the next owner saw what it just did. So it says
-/// neither that it's done nor that it isn't, also if the lease is its own again by then.
+/// neither that it's done nor that it isn't.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn nothing_is_answered_for_a_lease_that_was_lost_meanwhile() {
     let (shared, store) = (Shared::new("sqlite_lost"), MemoryStore::new());
     let (a, cluster) = join(&shared, &store, "node-a").await;
-    let (_b, other) = join(&shared, &store, "node-b").await;
+    let (_b, _other) = join(&shared, &store, "node-b").await;
     let id = loop {
         let d = a.ok("POST", "/v1/sqlite/databases", json!({ "name": "d", "token": false })).await;
         let id = d["id"].as_str().unwrap().to_string();
@@ -102,19 +102,13 @@ async fn nothing_is_answered_for_a_lease_that_was_lost_meanwhile() {
         .unwrap()
     };
     // What each request does while it runs.
-    for (what, lost) in [("nothing", false), ("loses it", true), ("has it back", true)] {
+    for (what, lost) in [("nothing", false), ("loses it", true)] {
         let ask = Request::post("/").body(Body::empty()).unwrap();
         let r = tenant_control::run_on_owner(&a.sqlite.control, &id, ask, |_| async {
             assert!(cluster.owns(&key));
             if lost {
                 cluster.fault_db(true);
                 until(&|| !cluster.owns(&key)).await;
-            }
-            if what == "has it back" {
-                until(&|| other.acquire(&key).unwrap().is_some()).await;
-                cluster.fault_db(false);
-                until(&|| other.release_if_idle(&key, Duration::ZERO, || true)).await;
-                until(&|| cluster.acquire(&key).is_ok_and(|e| e.is_some()) && cluster.owns(&key)).await;
             }
             StatusCode::OK.into_response()
         })

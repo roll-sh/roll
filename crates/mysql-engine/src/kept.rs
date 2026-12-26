@@ -2,17 +2,18 @@
 //! may hold together. What a statement can make as large as it likes (variables, prepared statements,
 //! names of locks, savepoints) has to find room before it is kept; the rest is counted afterwards.
 
+use budget::{Full, Hold, Who};
 use mysql_types::{Error, Result, Type, Value};
 use std::collections::HashMap;
 use std::ops::Deref;
 use std::sync::Arc;
 
-/// The memory the connections of a database may hold: the server's to say.
+/// The memory of the node that a database's statements and sessions share with everybody's: the server's
+/// to give, which knows whose the database is.
 pub trait Room: Send + Sync {
-    /// `n` bytes more. `false`: there is no room for them, and they are counted only if they `must`
-    /// be, being there already.
-    fn take(&self, n: usize, must: bool) -> bool;
-    fn give(&self, n: usize);
+    /// Nothing yet, to be grown.
+    fn hold(&self) -> Hold;
+    fn who(&self) -> Who;
 }
 
 /// What an entry of a map or a list takes beside its text, about.
@@ -21,13 +22,14 @@ pub const ENTRY: usize = 128;
 /// The bytes of one part of a session, for as long as it lives.
 #[derive(Default)]
 pub struct Kept {
-    room: Option<Arc<dyn Room>>,
+    /// `None`: nobody limits it.
+    hold: Option<Hold>,
     bytes: usize,
 }
 
 impl Kept {
     pub fn new(room: Option<Arc<dyn Room>>) -> Kept {
-        Kept { room, bytes: 0 }
+        Kept { hold: room.map(|r| r.hold()), bytes: 0 }
     }
 
     pub fn bytes(&self) -> usize {
@@ -36,35 +38,28 @@ impl Kept {
 
     /// It is to be `bytes`. 1041 if there is no room for them, and nothing changed.
     pub fn set(&mut self, bytes: usize) -> Result<()> {
-        if self.change(bytes, false) {
-            return Ok(());
+        if let (Some(h), true) = (&mut self.hold, bytes > self.bytes) {
+            h.grow(bytes - self.bytes).map_err(no_memory)?;
         }
-        Err(Error::new(1041, "Out of memory: the connections of this database keep too much in variables, prepared statements and locks"))
+        self.is(bytes);
+        Ok(())
     }
 
     /// It is `bytes`, whether there is room or not.
     pub fn is(&mut self, bytes: usize) {
-        self.change(bytes, true);
-    }
-
-    fn change(&mut self, bytes: usize, must: bool) -> bool {
-        if let Some(room) = &self.room {
-            match bytes.checked_sub(self.bytes) {
+        self.bytes = bytes;
+        if let Some(h) = &mut self.hold {
+            match bytes.checked_sub(h.size()) {
                 Some(0) => {}
-                Some(more) if !room.take(more, must) && !must => return false,
-                Some(_) => {}
-                None => room.give(self.bytes - bytes),
+                Some(more) => h.must_grow(more),
+                None => h.shrink_to(bytes),
             }
         }
-        self.bytes = bytes;
-        true
     }
 }
 
-impl Drop for Kept {
-    fn drop(&mut self) {
-        self.is(0);
-    }
+pub fn no_memory(full: Full) -> Error {
+    Error::new(1041, format!("Out of memory: {full}"))
 }
 
 /// A session's `@variables`.
@@ -87,6 +82,7 @@ impl UserVars {
     }
 
     pub fn insert(&mut self, name: String, value: (Value, Type)) -> Result<()> {
+        let value = (value.0.own(), value.1);
         let before = self.all.get(&name).map_or(0, |(v, _)| size(&name, v));
         self.kept.set(self.kept.bytes() - before + size(&name, &value.0))?;
         self.all.insert(name, value);
@@ -105,43 +101,61 @@ fn size(name: &str, v: &Value) -> usize {
     name.len() + v.heap_size() + ENTRY
 }
 
+/// A statement takes so many times what its tree does: there are a plan and rows made of it.
+/// (tests/memory.rs of mysql-server measures it.)
+const WITH_PLAN: usize = 3;
+/// A longer text counts itself too: the statement at work has a copy.
+const LONG: usize = 64 << 10;
+
+/// Parse the first statement of `sql`, what becomes of it counted in `tree` for as long as the statement
+/// runs.
+pub fn parse(sql: &[u8], mode: &mysql_parser::Mode, tree: &mut Kept) -> std::result::Result<mysql_parser::Parsed, mysql_parser::ParseError> {
+    tree.is(0);
+    let parsed = mysql_parser::parse_within(sql, mode, &mut |n| tree.set(tree.bytes() + n * WITH_PLAN).is_ok())?;
+    let text = parsed.statement.span.of(sql).len();
+    if text > LONG {
+        tree.set(tree.bytes() + text).map_err(|e| mysql_parser::ParseError { code: e.code, sqlstate: "HY000", message: e.message })?;
+    }
+    Ok(parsed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
+    use budget::{Budget, Share};
 
-    struct Of(usize, Mutex<usize>);
+    struct Of(Arc<Budget>);
 
     impl Room for Of {
-        fn take(&self, n: usize, must: bool) -> bool {
-            let mut held = self.1.lock().unwrap();
-            let fits = *held + n <= self.0;
-            if fits || must {
-                *held += n;
-            }
-            fits
+        fn hold(&self) -> Hold {
+            self.0.nothing(&self.who())
         }
-        fn give(&self, n: usize) {
-            *self.1.lock().unwrap() -= n;
+        fn who(&self) -> Who {
+            Who::new("a", "a")
         }
     }
 
     #[test]
     fn a_variable_is_kept_only_if_there_is_room_and_gives_it_back() {
-        let room = Arc::new(Of(3000, Mutex::default()));
+        let room = Arc::new(Of(Budget::new(Share { node: 3000, owner: 3000, database: 3000 })));
         let mut vars = UserVars::new(Some(room.clone()));
         let text = |n: usize| (Value::bytes(vec![b'x'; n]), Type::double());
         vars.insert("a".into(), text(2000)).unwrap();
         assert_eq!(vars.insert("b".into(), text(1000)).unwrap_err().code, 1041);
-        assert_eq!((vars.len(), *room.1.lock().unwrap()), (1, 2001 + ENTRY));
+        assert_eq!((vars.len(), room.0.held()), (1, 2001 + ENTRY));
         // Another value in its place needs only the difference.
         vars.insert("a".into(), text(2500)).unwrap();
         vars.insert("a".into(), text(10)).unwrap();
+        vars.insert("b".into(), text(1000)).unwrap();
+        // A part of a long text doesn't keep the text.
+        let long = bytes::Bytes::from(vec![b'x'; 5000]);
+        vars.insert("b".into(), (Value::Bytes(long.slice(..9)), Type::double())).unwrap();
+        assert!(long.is_unique());
         vars.insert("b".into(), text(1000)).unwrap();
         // What woke is there already.
         let woken = UserVars::wake([("c".to_string(), text(9000))].into(), Some(room.clone()));
         assert_eq!(vars.insert("a".into(), text(11)).unwrap_err().code, 1041);
         drop((vars, woken));
-        assert_eq!(*room.1.lock().unwrap(), 0);
+        assert_eq!(room.0.held(), 0);
     }
 }

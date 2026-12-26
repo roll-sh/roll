@@ -15,6 +15,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
+/// So many owners back a manifest tells what was the last write of each.
+pub const PAST: usize = 8;
 /// Requests at once when frames are read.
 pub const READ_AHEAD: usize = 16;
 
@@ -318,7 +320,7 @@ impl Manifest {
     /// Someone else goes on from here.
     pub fn next_owner(&mut self) {
         self.past.push(self.wrote);
-        self.past.drain(..self.past.len().saturating_sub(8));
+        self.past.drain(..self.past.len().saturating_sub(PAST));
         self.epoch += 1;
     }
 

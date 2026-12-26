@@ -100,10 +100,11 @@ dblog/t/<tenant>/b/<child>              a branch was made from it
 
 ### What a node gives away
 
-roll sqlite's rule: **everything a client or a worker can make rolld hold is counted against one budget, by
+The rule of both products: **everything a client or a worker can make rolld hold is counted against one budget, by
 whoever holds it, until it's let go; every wait has one deadline that nothing extends.** A budget
-(`sqlite_worker::Budget`) has three bounds, for the node, an owner and a database. Over a bound the answer
-is 503 `busy` with `Retry-After`, before anything runs. Nothing is kept for a database that holds nothing.
+(crate `budget`) has three bounds, for the node, an owner and a database. Over a bound roll sqlite's answer
+is 503 `busy` with `Retry-After`, before anything runs; roll mysql's budgets and errors are in
+[docs/mysql](../mysql/README.md#what-a-node-gives-away), and this table is roll sqlite's. Nothing is kept for a database that holds nothing.
 
 | Budget | Node | Owner | Database | Where |
 | --- | ---: | ---: | ---: | --- |
@@ -152,11 +153,11 @@ than one database may have. A database that no account pays for, such as the ope
 **The bytes and the workers are for a large node; rolld sizes them by its memory** (`rolld/src/databases.rs`, `Room`): both
 products together may hold about a third of it, whatever clients ask.
 
-| Memory of the node | Bytes for clients: node, owner, database | Workers: node, owner | Each cache (pages, blocks, unflushed commits) | roll mysql's sorts |
-| --- | --- | --- | --- | --- |
-| 4 GB (the fleet's `t4g.medium`, `c7g.large`) | 316, 158, 128 MB | 59, 14 | 79 MB | 237 MB |
-| 8 GB | 666, 333, 166 MB | 125, 31 | 166 MB | 500 MB |
-| 16 GB | 1,024, 512, 256 MB | 250, 62 | 256 MB | 1,000 MB |
+| Memory of the node | Bytes for clients: node, owner, database | Workers: node, owner | Each cache (pages, blocks, unflushed commits) | roll mysql, sessions asleep apart: node, owner, database | … asleep |
+| --- | --- | --- | --- | --- | --- |
+| 4 GB (the fleet's `t4g.medium`, `c7g.large`) | 316, 158, 128 MB | 59, 14 | 79 MB | 237, 96, 96 MB | 59 MB |
+| 8 GB | 666, 333, 166 MB | 125, 31 | 166 MB | 500, 125, 125 MB | 125 MB |
+| 16 GB | 1,024, 512, 256 MB | 250, 62 | 256 MB | 1,000, 192, 192 MB | 250 MB |
 
 A worker counts as 8 MB there, what one of a small database takes; it may take up to its `Limits`. If all that is on a
 4 GB node is in use at once, that is 1.3 GB beside the other products': before roll sqlite and roll mysql are turned on

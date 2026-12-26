@@ -5,7 +5,9 @@ use crate::planner::{self, From, Item, Tree};
 use crate::plan::{Join, Plain, Limit, Lock, Node, Op, Order, Output, SetOp, Wait};
 use crate::{typing, walk};
 use mysql_parser::ast::{JoinKind, JoinOn, Literal, QueryBody, SelectItem, TableRefKind};
+use mysql_types::Coercibility;
 use mysql_types::agg::Kinds;
+use mysql_types::compare::mix;
 use mysql_types::{Kind, Value};
 use std::ops::Range;
 
@@ -47,6 +49,13 @@ impl Binder<'_> {
 
     /// WITH's tables, in sight until `ctes` is cut to what it was.
     pub(super) fn common(&mut self, w: &ast::With) -> Bound<()> {
+        self.apart += 1;
+        let out = self.common_tables(w);
+        self.apart -= 1;
+        out
+    }
+
+    fn common_tables(&mut self, w: &ast::With) -> Bound<()> {
         for t in &w.tables {
             if w.tables.iter().filter(|o| same_name(&o.name.name, &t.name.name)).count() > 1 {
                 return Err(Error::new(1066, format!("Not unique table/alias: '{}'", t.name.name)).into());
@@ -190,13 +199,19 @@ impl Binder<'_> {
     }
 
     fn select(&mut self, s: &ast::Select, order: &[ast::OrderItem], limit: Option<&ast::Limit>, locking: &[ast::Locking]) -> Bound<(Query, BTreeSet<usize>)> {
-        self.blocks.push(Block::default());
-        let out = self.select_in(s, order, limit, locking);
-        let b = self.blocks.pop().unwrap();
+        let depth = self.blocks.len();
+        self.blocks.push(Block { select: true, ..Block::default() });
+        let mut out = self.select_in(s, order, limit, locking, false);
+        let mut b = self.blocks.pop().unwrap();
+        if self.regroup.take_if(|at| *at == depth).is_some() {
+            self.blocks.push(Block { select: true, ..Block::default() });
+            out = self.select_in(s, order, limit, locking, true);
+            b = self.blocks.pop().unwrap();
+        }
         out.map(|(root, columns, plain)| (Query { plain, ..Query::new(root, b.width, columns, b.subqueries.into()) }, b.reads))
     }
 
-    fn select_in(&mut self, s: &ast::Select, order: &[ast::OrderItem], limit: Option<&ast::Limit>, locking: &[ast::Locking]) -> Bound<(Node, Vec<Output>, Option<Arc<Plain>>)> {
+    fn select_in(&mut self, s: &ast::Select, order: &[ast::OrderItem], limit: Option<&ast::Limit>, locking: &[ast::Locking], grouped: bool) -> Bound<(Node, Vec<Output>, Option<Arc<Plain>>)> {
         let varying = self.varying;
         if s.options.calc_found_rows {
             return Err(Error::unsupported("SQL_CALC_FOUND_ROWS").into());
@@ -218,13 +233,13 @@ impl Binder<'_> {
             self.note(s.span, 1681, "'SQL_NO_CACHE' is deprecated and will be removed in a future release.");
         }
         self.block().window_names = s.windows.clone();
-        let groups = !s.group_by.is_empty()
-            || items.iter().any(|i| walk::aggregates(&i.ast))
-            || s.having.as_ref().is_some_and(walk::aggregates)
-            || order.iter().any(|o| walk::aggregates(&o.expr));
+        let groups = grouped || !s.group_by.is_empty()
+            || items.iter().any(|i| self.groups(&i.ast))
+            || s.having.as_ref().is_some_and(|h| self.groups(h))
+            || order.iter().any(|o| self.groups(&o.expr));
         for g in &s.group_by {
             let e = match position(g, items.len(), "group statement")? {
-                Some(n) if walk::aggregates(&items[n].ast) => return Err(cant_group(&items[n].name).into()),
+                Some(n) if self.groups(&items[n].ast) => return Err(cant_group(&items[n].name).into()),
                 Some(n) => items[n].ast.clone(),
                 None => self.group_name(g, &items)?,
             };
@@ -448,7 +463,7 @@ impl Binder<'_> {
         if let ast::ExprKind::Column(name) = &e.kind {
             if name.table.is_none() && find(self.blocks.last().unwrap(), name, "group statement")?.is_none() {
                 if let Some(i) = items.iter().find(|i| same_name(&i.name, &name.name.name)) {
-                    if walk::aggregates(&i.ast) {
+                    if self.groups(&i.ast) {
                         return Err(cant_group(&i.name).into());
                     }
                     return Ok(i.ast.clone());
@@ -791,10 +806,12 @@ impl Binder<'_> {
 
     /// Bind a derived table: it sees the block's tables only when it is LATERAL.
     pub(super) fn derived<T>(&mut self, lateral: bool, f: impl FnOnce(&mut Self) -> Bound<T>) -> Bound<T> {
+        self.apart += 1;
         let hidden = if lateral { vec![] } else { self.hide(0..self.blocks.last().unwrap().tables.len()) };
         let b = self.block();
         let phase = std::mem::replace(&mut b.phase, Phase::Input);
         let out = f(self);
+        self.apart -= 1;
         self.block().phase = phase;
         self.show(hidden);
         out
@@ -825,6 +842,7 @@ impl Binder<'_> {
     pub(super) fn add_table(&mut self, table: &Arc<crate::catalog::Table>, alias: String, schema: Option<String>) -> Bound<Range<usize>> {
         let columns = table.columns.iter().enumerate().map(|(at, c)| Ok(Column {
             name: c.name.clone(),
+            strength: typing::strength(&c.ty.to_type()?),
             ty: c.ty.to_type()?,
             nullable: c.nullable,
             source: Some(Source { alias: alias.clone(), table: table.clone(), column: at, view: None }),
@@ -868,13 +886,13 @@ impl Table {
 
 impl Column {
     pub(super) fn of(o: &Output) -> Column {
-        Column { name: o.name.clone(), ty: o.ty.clone(), nullable: o.nullable, source: None, hidden: false, joined: false }
+        Column { name: o.name.clone(), ty: o.ty.clone(), strength: o.strength, nullable: o.nullable, source: None, hidden: false, joined: false }
     }
 }
 
 impl Output {
     fn plain(name: String, e: &Expr) -> Output {
-        Output { name, ty: e.ty.clone(), nullable: e.nullable, source: None }
+        Output { name, ty: e.ty.clone(), strength: e.strength, nullable: e.nullable, source: None }
     }
 }
 
@@ -897,7 +915,7 @@ impl Query {
 }
 
 fn slot(n: usize, o: &Output) -> Expr {
-    typing::column(n, o.ty.clone(), o.nullable)
+    Expr { strength: o.strength, ..typing::column(n, o.ty.clone(), o.nullable) }
 }
 
 /// The arms of a set operation with the types that hold all of theirs. Names are the first's.
@@ -909,6 +927,14 @@ fn one_shape(arms: &mut Vec<Query>, types: Typing) -> Result<Vec<Output>, Error>
     for (n, c) in columns.iter_mut().enumerate() {
         let its: Vec<Expr> = arms.iter().map(|a| slot(n, &a.columns[n])).collect();
         c.ty = types.unify(its.iter(), "UNION")?;
+        // Texts of two columns' collations have none together here.
+        let texts = || its.iter().filter(|e| e.ty.is_string());
+        c.strength = its.iter().map(|e| e.strength).min().unwrap_or(c.strength);
+        let one = |e: &Expr| (e.ty.collation, e.strength);
+        let mixed = texts().map(one).map(Some).reduce(|a, b| mix(a?, b?, "UNION").ok().filter(|m| m.1 != Coercibility::None));
+        if mixed == Some(None) {
+            return Err(Error::new(1271, "Illegal mix of collations for operation 'UNION'"));
+        }
         c.nullable = arms.iter().any(|a| a.columns[n].nullable);
         c.source = None;
     }
