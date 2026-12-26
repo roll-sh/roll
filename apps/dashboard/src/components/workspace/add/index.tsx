@@ -62,7 +62,7 @@ function why(e: unknown, project: string): Trouble {
   return trouble(e, "roll couldn't add it just now. Try again in a moment.");
 }
 /** What a joined store sets, so nobody is asked for it. */
-const sets: Partial<Record<ResourceKind, readonly string[]>> = { postgres: ["DATABASE_URL", "PGHOST", "PGPORT", "PGUSER", "PGPASSWORD", "PGDATABASE"], redis: ["REDIS_URL"] };
+const sets: Partial<Record<ResourceKind, readonly string[]>> = { postgres: ["DATABASE_URL", "PGHOST", "PGPORT", "PGUSER", "PGPASSWORD", "PGDATABASE"], redis: ["REDIS_URL"], sqlite: ["DATABASE_URL", "DATABASE_AUTH_TOKEN"], mysql: ["DATABASE_URL"] };
 
 /** Reads GitHub once it's known whose. */
 function Listens({ owner, q, tell }: { owner: string; q: string; tell: (hub: Hub, again: () => void) => void }) {

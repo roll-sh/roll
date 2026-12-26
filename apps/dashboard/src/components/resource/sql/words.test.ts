@@ -1,11 +1,19 @@
 import { expect, it } from "vitest";
-import { onlyReads } from "./only-reads";
-import { asks, changes, complete, fates, goes, lostAt, meant } from "./sql-words";
+import { postgres } from "../postgres/dialect";
+import { Refused } from "./dialect";
+import * as words from "./words";
 import type { Table } from "./tables";
 
+const { onlyReads } = postgres;
+const changes = (sql: string) => words.changes(postgres, sql);
+const fates = (sql: string) => words.fates(postgres, sql);
+const goes = (sql: string) => words.goes(postgres, sql);
+const lostAt = (sql: string, message: string) => words.lostAt(postgres, sql, message);
+const meant = (sql: string, what: "table" | "column", at: ReturnType<typeof lostAt>, of: readonly Table[]) => words.meant(postgres, sql, new Refused("", "", what), at, of);
+const asks = (sql: string, branch: string, known: Parameters<typeof words.asks>[3]) => words.asks(postgres, sql, branch, known);
 const table = (name: string, columns: string[], schema = "public"): Table => ({ id: name, schema, name, kind: "table", rows: 1, bytes: 1, columns: columns.map((c) => [c, "text"] as const), column_count: columns.length, key: [] });
 const tables = [table("orders", ["id", "email", "placed_at"]), table("customers", ["id", "name", "Plan"]), table("events", ["at"], "analytics")];
-const next = (sql: string) => complete(sql, sql.length, tables)?.all.map((n) => n.text);
+const next = (sql: string) => words.complete(postgres, sql, sql.length, tables)?.all.map((n) => n.text);
 
 it("tells SQL that only reads from SQL that can change something", () => {
   for (const sql of [
@@ -60,10 +68,10 @@ it("finds the word Postgres didn't know, and the one that was meant", () => {
   const sql = "select emial from orders";
   const at = lostAt(sql, 'Column "emial" does not exist');
   expect(at).toEqual({ from: 7, to: 12 });
-  expect(meant(sql, "42703", at, tables)).toBe("email");
+  expect(meant(sql, "column", at, tables)).toBe("email");
   expect(lostAt("select a, a from b", 'Column "a" does not exist')).toBeNull();
-  expect(meant("select * from ordrs", "42P01", { from: 14, to: 19 }, tables)).toBe("orders");
-  expect(meant("select * from invoices", "42P01", { from: 14, to: 22 }, tables)).toBeNull();
+  expect(meant("select * from ordrs", "table", { from: 14, to: 19 }, tables)).toBe("orders");
+  expect(meant("select * from invoices", "table", { from: 14, to: 22 }, tables)).toBeNull();
 });
 
 it("knows what a script without its commit leaves behind", () => {

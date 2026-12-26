@@ -77,10 +77,12 @@ export function unique(name: string, taken: ReadonlySet<string>) {
 
 /** In the order they're reached for. */
 export type Tile = Exclude<ResourceKind, "service"> | "secrets" | "function";
-export const TILES: readonly Tile[] = ["postgres", "redis", "bucket", "queue", "stream", "search", "nosql", "tasks", "secrets", "function", "repo", "mcp_upstream"];
+export const TILES: readonly Tile[] = ["postgres", "redis", "sqlite", "mysql", "bucket", "queue", "stream", "search", "nosql", "tasks", "secrets", "function", "repo", "mcp_upstream"];
 const said: Record<Tile, [title: string, sub: string, words: string]> = {
   postgres: ["Postgres", "Database", "postgresql database sql pg db relational"],
   redis: ["Redis", "Cache", "valkey cache database db key value"],
+  sqlite: ["SQLite", "Small databases", "sqlite libsql turso d1 database sql db file edge"],
+  mysql: ["MySQL", "Database", "mysql mariadb planetscale database sql db relational"],
   bucket: ["Bucket", "File storage", "s3 storage files uploads objects"],
   queue: ["Queue", "Messages, RabbitMQ compatible", "rabbitmq amqp messages jobs"],
   stream: ["Stream", "Events, Kafka compatible", "kafka events topics"],
@@ -236,7 +238,7 @@ export type Held = { name: string; item?: Item; given?: readonly Given[]; /** Li
 const configs = /^(render\.ya?ml|fly\.toml|railway\.(json|toml)|app\.json|roll\.toml|(docker-)?compose[\w.-]*\.ya?ml)$/i;
 /** A connection string goes by the name everybody's code reads it under. */
 const uris: readonly [RegExp, string][] = [
-  [/^(postgres(ql)?|mysql):/, "DATABASE_URL"],
+  [/^(postgres(ql)?|mysql|libsql):/, "DATABASE_URL"],
   [/^rediss?:/, "REDIS_URL"],
   [/^amqps?:/, "AMQP_URL"],
   [/^mongodb(\+srv)?:/, "MONGODB_URL"],

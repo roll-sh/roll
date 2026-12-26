@@ -7,21 +7,17 @@ import { useDraft } from "@/lib/drafts";
 import { formatCount } from "@/lib/format-count";
 import { NoAnswer } from "@/lib/in-time";
 import { destructive, redactSql, toCsv } from "@/lib/sql-console";
-import { usePageAddress } from "../address";
 import { useLate } from "../doing";
 import { Grid } from "../grid";
 import { Button, Say } from "../states";
 import { AnswerRow, type Result } from "./answer";
-import { Bar } from "./asleep";
-import { BranchMenu } from "./branch-menu";
-import { isProtected, useDb } from "./data";
+import { Bar } from "./bar";
+import { Refused, wasStopped, wouldWrite, type Dialect } from "./dialect";
 import { Editor, type EditorHandle } from "./editor";
-import { useCompute, useReach, useTables } from "./read";
-import { onlyReads } from "./only-reads";
-import { counted, Refused, run, stop, wasStopped, wouldWrite } from "./run";
-import { asks, changes, fates, goes, lostAt, meant } from "./sql-words";
-import { word, type Table } from "./tables";
-import { span } from "./words";
+import { useSql } from "./host";
+import { useTables } from "./read";
+import type { Table } from "./tables";
+import { asks, changes, fates, goes, lostAt, meant } from "./words";
 
 /** Statements this browser ran here before, newest first, never with a password in them. */
 const kept = 20;
@@ -54,31 +50,23 @@ function useHistory(scope: string) {
 type Ran = { sql: string; /** It ran as SQL that only reads. */ reads: boolean; results: readonly Result[]; ms: number; notices: readonly string[]; as?: string; cut?: boolean };
 type Wrong = { sql: string; reads: boolean; error: Error; after: number };
 type Said = { ran?: Ran; wrong?: Wrong };
-type Running = { branch: string; endpoint: string; mark: string; from: number; stopping?: boolean };
+type Running = { branch: string; from: number; /** Where it runs, which may not be the branch that's open. */ stop?: () => Promise<unknown>; stopping?: boolean };
 
+type ConsoleProps = {
+  /** It asks before anything that writes, and not only before what takes something away. */
+  guarded?: boolean;
+  /** How long backups can bring back what's lost, as "7 days": null when nothing can, left out while that isn't known. */
+  back?: string | null;
+  /** Where somebody sees what still runs, after an answer was lost. */
+  running?: () => void;
+};
 /** SQL on a branch. It says before it runs whether it can change anything, and only runs when somebody says so. */
-export function Sql() {
-  const { branch } = useDb();
-  if (!branch.endpoint)
-    return (
-      <div className="pg-place">
-        <Bar>
-          <BranchMenu />
-        </Bar>
-        <Say title="Nothing to run it on">{`${branch.name} has no compute.`}</Say>
-      </div>
-    );
-  return <Console endpoint={branch.endpoint.id} />;
-}
-
-function Console({ endpoint }: { endpoint: string }) {
-  const { db, branch, written, again: hear } = useDb();
-  const { asleep } = useCompute();
+export function Console({ guarded, back, running: seeRunning }: ConsoleProps) {
+  const { dialect, id, at: branch, asleep, menu, written, run, stop, count: counted, again: hear } = useSql();
   const { value: { tables } = { tables: none }, again: readTables } = useTables();
-  const { value: reach } = useReach();
-  const [sql, setSql] = useDraft("sql:" + db.id, () => "");
+  const [sql, setSql] = useDraft("sql:" + id, () => "");
   const [picked, pick] = useState("");
-  const [history, remember] = useHistory(db.id);
+  const [history, remember] = useHistory(id);
   const editor = useRef<EditorHandle>(null);
   /** What each branch said last: another's is never shown as this one's. */
   const [said, say] = useState<Readonly<Record<string, Said>>>({});
@@ -108,7 +96,7 @@ function Console({ endpoint }: { endpoint: string }) {
   useEffect(() => openRow(undefined), [branch.id]);
 
   const what = picked.trim() ? picked : sql;
-  const reads = useMemo(() => onlyReads(what), [what]);
+  const reads = useMemo(() => dialect.onlyReads(what), [dialect, what]);
   const empty = !what.trim();
   const busy = !!running;
   /** Counting what would go, before it asks. */
@@ -124,26 +112,25 @@ function Console({ endpoint }: { endpoint: string }) {
   const exec = async (statement: string, asReads: boolean) => {
     if (busy || counting || !statement.trim()) return;
     if (!asReads) {
-      const lost = goes(statement);
-      const harm = destructive(statement).length > 0 || /\b(every row|drops)\b/.test(changes(statement));
-      if (harm || isProtected(db, branch)) {
+      const lost = goes(dialect, statement);
+      const harm = destructive(statement, dialect.syntax).length > 0 || /\b(every row|drops)\b/.test(changes(dialect, statement));
+      if (harm || guarded) {
         count(!!lost);
-        const rows = lost && (await counted(endpoint, lost.count));
+        const rows = lost && (await counted(lost.count));
         count(false);
         if (here.current !== branch.id) return;
-        // A branch without its first backup has nothing to go back to.
-        const { says, finds } = asks(statement, branch.name, { rows, back: reach && (reach.start ? span(reach.retention_s) : null) });
+        const { says, finds } = asks(dialect, statement, branch.name, { rows, back });
         if (!(await confirmAction(says, { action: `Run on ${branch.name}`, danger: harm || !!lost, code: finds }))) return;
       }
     }
     remember(statement);
     const mark = Math.random().toString(36).slice(2, 12);
     const from = performance.now();
-    setRunning({ branch: branch.id, endpoint, mark, from });
+    setRunning({ branch: branch.id, from, stop: stop && (() => stop(mark)) });
     openRow(undefined);
     let next: Said;
     try {
-      const out = await run(endpoint, statement, { reads: asReads, mark });
+      const out = await run(statement, { reads: asReads, mark });
       next = { ran: { sql: statement, reads: asReads, results: out.results, ms: out.took_ms, notices: out.notices ?? [], as: out.ran_as, cut: out.cut } };
       show(Math.max(0, out.results.filter((r) => r.columns.length).length - 1));
     } catch (error) {
@@ -157,25 +144,24 @@ function Console({ endpoint }: { endpoint: string }) {
   };
   const go = () => void exec(what, reads);
   const halt = () => {
-    if (!running) return;
+    if (!running?.stop) return;
     setRunning({ ...running, stopping: true });
     // When it can't be stopped it goes on, and says so by still running.
-    stop(running.endpoint, running.mark).catch(() => setRunning((now) => now && { ...now, stopping: false }));
+    running.stop().catch(() => setRunning((now) => now && { ...now, stopping: false }));
   };
 
-  const at = wrong && !wasStopped(wrong.error) && sql.includes(wrong.sql) ? place(sql, wrong) : null;
-  const instead = wrong && at && wrong.error instanceof Refused ? meant(sql, wrong.error.code, at, tables) : null;
+  const at = wrong && !wasStopped(wrong.error) && sql.includes(wrong.sql) ? place(dialect, sql, wrong) : null;
+  const instead = wrong && at && wrong.error instanceof Refused ? meant(dialect, sql, wrong.error, at, tables) : null;
   const answers = useMemo(() => ran?.results.filter((r) => r.columns.length > 0) ?? [], [ran]);
   const answer = answers[Math.min(shown, answers.length - 1)] as Result | undefined;
   const columns = useMemo(() => answer?.columns.map((name) => ({ name })) ?? [], [answer]);
   const mine = running?.branch === branch.id;
   const late = useLate(running?.from);
-  const { go: to } = usePageAddress();
 
   return (
     <div className="pg-place">
       <Bar>
-        <BranchMenu />
+        {menu}
         <div className="pg-end">
           {late && (
             <span className="pg-does" role="status">
@@ -190,9 +176,9 @@ function Console({ endpoint }: { endpoint: string }) {
           )}
           <Before all={history} put={put} />
           {running ? (
-            <Button className="pg-run" disabled={running.stopping} onClick={halt}>
-              <Square />
-              {running.stopping ? "Stopping" : "Stop"}
+            <Button className="pg-run" disabled={running.stopping || !running.stop} onClick={halt}>
+              {running.stop && <Square />}
+              {!running.stop ? "Running" : running.stopping ? "Stopping" : "Stop"}
               <Clock from={running.from} />
             </Button>
           ) : (
@@ -204,7 +190,7 @@ function Console({ endpoint }: { endpoint: string }) {
           )}
         </div>
       </Bar>
-      <Editor ref={editor} value={sql} change={setSql} run={go} select={pick} lost={at} tables={tables} hint={`select * from ${tables[0] ? named(tables[0]) : "orders"} limit 100;`} />
+      <Editor ref={editor} value={sql} change={setSql} run={go} select={pick} lost={at} tables={tables} hint={`select * from ${tables[0] ? named(dialect, tables[0]) : "orders"} limit 100;`} />
       <div className="pg-answer" data-asking={mine || undefined}>
         {wrong ? (
           <Trouble
@@ -216,7 +202,7 @@ function Console({ endpoint }: { endpoint: string }) {
               requestAnimationFrame(() => editor.current?.focus(at!.from + instead!.length));
             }}
             write={wrong.reads && wouldWrite(wrong.error) ? { name: branch.name, run: () => void exec(wrong.sql, false) } : undefined}
-            look={wrong.error instanceof NoAnswer && !wrong.reads ? () => to({ place: "queries", item: null }) : undefined}
+            look={wrong.error instanceof NoAnswer && !wrong.reads ? seeRunning : undefined}
           />
         ) : ran ? (
           <>
@@ -234,7 +220,7 @@ function Console({ endpoint }: { endpoint: string }) {
                   {!answer.rows.length && <p className="pg-norows">No rows</p>}
                 </Grid>
               ) : (
-                <Say title={fates(ran.sql).every((f) => f === "open") ? "Nothing was kept" : "Done"}>{changed(ran)}</Say>
+                <Say title={fates(dialect, ran.sql).every((f) => f === "open") ? "Nothing was kept" : "Done"}>{changed(dialect, ran)}</Say>
               )}
               {answer && row !== undefined && answer.rows[row] && <AnswerRow columns={answer.columns} row={answer.rows[row]} at={row} close={() => openRow(undefined)} />}
             </div>
@@ -267,7 +253,7 @@ function Console({ endpoint }: { endpoint: string }) {
               {formatCount(answer.rows.length)} {answer.rows.length === 1 ? "row" : "rows"}
             </span>
           )}
-          {ran.results.length > answers.length && answer && <span>{changed(ran)}</span>}
+          {ran.results.length > answers.length && answer && <span>{changed(dialect, ran)}</span>}
           <span>{took(ran.ms)}</span>
           {ran.as && <span title={`The role ${ran.as}`}>As {branch.name}'s own role</span>}
           {!!answer?.rows.length && (
@@ -282,11 +268,11 @@ function Console({ endpoint }: { endpoint: string }) {
   );
 }
 const none: readonly Table[] = [];
-const named = (t: Table) => (t.schema === "public" ? "" : word(t.schema) + ".") + word(t.name);
+const named = (d: Dialect, t: Table) => (t.schema === d.home ? "" : d.word(t.schema) + ".") + d.word(t.name);
 const took = (ms: number) => (ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(1)} s`);
-/** "5 rows changed", and what of it Postgres didn't keep. */
-function changed({ sql, results }: { sql: string; results: readonly Result[] }) {
-  const became = fates(sql);
+/** "5 rows changed", and what of it wasn't kept. */
+function changed(d: Dialect, { sql, results }: { sql: string; results: readonly Result[] }) {
+  const became = fates(d, sql);
   const rows = (what: string, end: string) => {
     const n = results.reduce((sum, r, i) => sum + (r.columns.length || (became[i] ?? "kept") !== what ? 0 : r.affected), 0);
     return n ? `${formatCount(n)} ${n === 1 ? "row" : "rows"} ${end}` : "";
@@ -294,8 +280,8 @@ function changed({ sql, results }: { sql: string; results: readonly Result[] }) 
   const open = rows("open", "not kept");
   return [rows("kept", "changed"), rows("back", "taken back"), became.includes("open") && `${open ? open + ": the" : "The"} transaction has no commit`].filter(Boolean).join(", ");
 }
-function place(sql: string, { sql: ran, error }: Wrong) {
-  const at = lostAt(ran, error.message);
+function place(d: Dialect, sql: string, { sql: ran, error }: Wrong) {
+  const at = lostAt(d, ran, error.message, error instanceof Refused ? error.from : undefined);
   const from = sql.indexOf(ran);
   return at && { from: from + at.from, to: from + at.to };
 }
@@ -374,7 +360,8 @@ function Before({ all, put }: { all: readonly string[]; put: (sql: string) => vo
 }
 /** Under an editor that hasn't run anything: what to begin with. */
 function Start({ history, tables, put }: { history: readonly string[]; tables: readonly Table[]; put: (sql: string) => void }) {
-  const from = history.length ? history.slice(0, 6).map((sql) => ({ sql, name: oneLine(sql) })) : tables.slice(0, 6).map((t) => ({ sql: `select * from ${named(t)} limit 100;`, name: `select * from ${named(t)} limit 100;` }));
+  const { dialect } = useSql();
+  const from = history.length ? history.slice(0, 6).map((sql) => ({ sql, name: oneLine(sql) })) : tables.slice(0, 6).map((t) => ({ sql: `select * from ${named(dialect, t)} limit 100;`, name: `select * from ${named(dialect, t)} limit 100;` }));
   if (!from.length) return null;
   const Icon = history.length ? History : Table2;
   return (

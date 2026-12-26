@@ -231,6 +231,23 @@ const numbers = useNumbers(`/v1/redis/databases/${card.ref}`, window);
   has: what it can't go back to isn't taken, and the field says why. In a sentence it's `momentAt` (`trace.ts`).
 - `postgres/overview.tsx` has all of it.
 
+## SQL: one console and one table browser
+
+`sql/` has both, for every kind with SQL. Never write another. A kind gives them a `SqlHost` (`host.ts`) in
+`<SqlHere value={…}>`: how its tables are listed, how a statement runs and its own `Dialect` (`dialect.ts`: what's a
+name, a quote and a comment, what only reads, how a value is written). `postgres/sql.tsx` and `serverless/sql.tsx` are
+the two there are.
+
+- `run` gets `reads: true` for what only reads by its looks, and the server then has to refuse a change. The looks alone
+  decide nothing.
+- What a database says no with is a `Refused`: with `what` the console offers the way on, and with `from` it marks the
+  right statement of several.
+- `look` is made with `useCallback`: rows are read again whenever it's another one.
+- `stop`, `Asleep` and a table's `bytes` are left out where a database has none of it.
+
+`serverless/` is the whole page of roll sqlite and roll mysql. What the two do differently is a `Product`
+(`product.ts`); a page of theirs has nothing else of its own.
+
 ## Flying from the card
 
 The card's name and tile, its big number and its drawing move into the page. The canvas marks them

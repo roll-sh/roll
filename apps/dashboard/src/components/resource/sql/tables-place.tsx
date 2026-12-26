@@ -2,20 +2,19 @@ import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { ChevronDown, ListFilter, RefreshCw, Search, SquareTerminal, Table2, X } from "lucide-react";
 import { Popover, PopoverPopup, PopoverTrigger } from "@/components/agents/ui/popover";
 import { formatCount } from "@/lib/format-count";
-import { formatBytes, type PgLink } from "@/lib/roll-api";
+import { formatBytes } from "@/lib/roll-api";
 import { usePageAddress } from "../address";
 import { Grid, type GridColumn, type GridItem } from "../grid";
 import { useOpenCard } from "../open";
 import { beside, orderIn, orderOf } from "../order";
 import { Button, Heard, Lost, Say } from "../states";
-import { Asleep, Bar } from "./asleep";
-import { BranchMenu } from "./branch-menu";
-import { useDb } from "./data";
-import { useCompute, useDefinitions, useDetail, useNamed, useRows, useTables, type Definitions, type Tables as All } from "./read";
+import { Bar } from "./bar";
+import { useSql, type Link, type Tables as All } from "./host";
+import { useDefinitions, useDetail, useNamed, useRows, useTables, type Definitions } from "./read";
 import { TableColumns } from "./table-columns";
 import { TableList } from "./table-list";
 import { RowBeside } from "./table-row";
-import { calledOf, CELL, columnsOf, OPS, ownType, rowsSql, SORTABLE, usualSort, writtenSql, type Filter, type Op, type Table } from "./tables";
+import { calledOf, CELL, columnsOf, OPS, rowsSql, SORTABLE, usualSort, writtenSql, type Filter, type Op, type Table } from "./tables";
 
 /** What somebody asked of a table. It isn't in the address, which would carry what they looked for. */
 type Looked = { term: string; filters: readonly Filter[] };
@@ -23,21 +22,18 @@ const everything: Looked = { term: "", filters: [] };
 
 /** A branch's tables. Names and sizes first; rows only of a table somebody opens, never because of a link. */
 export function Tables() {
-  const { branch } = useDb();
+  const { at, asleep, Asleep, write, dialect } = useSql();
   const tables = useTables();
-  const { id, asleep } = useCompute();
   const { asked, go } = usePageAddress();
   const { can } = useOpenCard();
-  const { write } = useDb();
   /** The tables whose rows somebody asked for, by what they're called. */
   const [looked, look] = useState<Readonly<Record<string, Looked>>>({});
   const all = tables.value;
-  const listed = all?.tables.find((t) => calledOf(t) === asked.table);
+  const listed = all?.tables.find((t) => calledOf(dialect, t) === asked.table);
   // Past where the list ends, one is asked for by its name.
   const past = all && !listed && all.total > all.tables.length ? asked.table : undefined;
   const others = useNamed(past ?? null);
-  if (!id) return <Say title="Nothing to read it with">{`${branch.name} has no compute.`}</Say>;
-  if (asleep && (!all || (past && !others.value)))
+  if (asleep && Asleep && (!all || (past && !others.value)))
     return (
       <Shell>
         <Asleep>{all ? `${past} can be read while its compute runs.` : "Its tables can be read while its compute runs."}</Asleep>
@@ -55,19 +51,19 @@ export function Tables() {
         </Heard>
       </Shell>
     );
-  const table = listed ?? others.value?.tables.find((t) => calledOf(t) === past);
+  const table = listed ?? others.value?.tables.find((t) => calledOf(dialect, t) === past);
   if (table) {
-    const called = calledOf(table);
+    const called = calledOf(dialect, table);
     return <One key={table.id} listed={table} all={all} looked={looked[called]} look={(of) => look((was) => ({ ...was, [called]: of }))} open={open} again={listed ? tables.again : others.again} />;
   }
   return (
     <Shell>
-      {asked.table && <Lost clear={() => go({ table: null, sort: null, view: null }, true)}>{`${branch.name} has no such table.${all.total > all.tables.length ? "" : " These are the ones it has."}`}</Lost>}
+      {asked.table && <Lost clear={() => go({ table: null, sort: null, view: null }, true)}>{`${at.name} has no such table.${all.total > all.tables.length ? "" : " These are the ones it has."}`}</Lost>}
       {all.total ? (
-        <TableList of={all} pick={(t) => open(calledOf(t))} />
+        <TableList of={all} pick={(t) => open(calledOf(dialect, t))} />
       ) : (
-        <Say title="No tables yet" action={can.contents && <Button data-main onClick={() => write("create table products (\n  id bigint generated always as identity primary key,\n  name text not null,\n  created_at timestamptz not null default now()\n);")}>Create one in SQL</Button>}>
-          {`They show up here once your code or a migration makes them in ${branch.name}.`}
+        <Say title="No tables yet" action={can.contents && <Button data-main onClick={() => write(dialect.first)}>Create one in SQL</Button>}>
+          {`They show up here once your code or a migration makes them in ${at.name}.`}
         </Say>
       )}
     </Shell>
@@ -76,11 +72,10 @@ export function Tables() {
 
 /** Before a table is open: which branch, and what's in it. */
 function Shell({ children }: { children: React.ReactNode }) {
+  const { menu } = useSql();
   return (
     <div className="pg-place">
-      <Bar>
-        <BranchMenu />
-      </Bar>
+      <Bar>{menu}</Bar>
       {children}
     </div>
   );
@@ -89,8 +84,7 @@ function Shell({ children }: { children: React.ReactNode }) {
 const MOST = 1000;
 type One = { listed: Table; all: All; looked?: Looked; look: (of: Looked) => void; open: (called: string, of?: Looked) => void; again: () => Promise<void> };
 function One({ listed, all, looked, look, open, again }: One) {
-  const { branch, write } = useDb();
-  const { asleep } = useCompute();
+  const { at, asleep, Asleep, write, menu, dialect } = useSql();
   const { asked, go } = usePageAddress();
   const { value: detail, error: unread } = useDetail(listed);
   // The list has only the first of a wide one's columns. Its rows wait for the rest.
@@ -129,7 +123,7 @@ function One({ listed, all, looked, look, open, again }: One) {
   // Asleep: what's on screen stays, and nothing wakes it but a click.
   const [held, hold] = useState(asleep);
   if (!asleep && held) hold(false);
-  const read = useRows(looked && !(held && asleep) && (!wide || detail || unread) ? rowsSql(table, view, limit + 1) : null);
+  const read = useRows(looked && !(held && asleep) && (!wide || detail || unread) ? rowsSql(dialect, table, view, limit + 1) : null);
   const rows = useMemo(() => read.rows?.slice(0, limit), [read.rows, limit]);
   const more = (read.rows?.length ?? 0) > limit;
 
@@ -142,18 +136,18 @@ function One({ listed, all, looked, look, open, again }: One) {
           name,
           type,
           key: table.key.includes(name),
-          to: link && calledOf({ schema: link.schema, name: link.table }),
-          unsorted: large && !indexed.has(name) ? "Without an index it takes too long to sort by this" : /^(json|point|xml|box|path|polygon|circle|line|lseg)$/.test(type) ? "It has no order" : undefined,
+          to: link && calledOf(dialect, { schema: link.schema, name: link.table }),
+          unsorted: large && !indexed.has(name) ? "Without an index it takes too long to sort by this" : dialect.orderless?.test(type) ? "It has no order" : undefined,
         };
       }),
-    [table, detail, indexed, large],
+    [table, detail, indexed, large, dialect],
   );
 
   const filter = (f: Filter) => look({ term, filters: [...filters.filter((o) => o.column !== f.column || o.op !== f.op), f] });
   /** One can lead to a partition, which is no table of its own here. */
-  const has = (called: string) => all.total > all.tables.length || all.tables.some((t) => calledOf(t) === called);
-  const visit = (link: PgLink, values: readonly string[]) => {
-    const called = calledOf({ schema: link.schema, name: link.table });
+  const has = (called: string) => all.total > all.tables.length || all.tables.some((t) => calledOf(dialect, t) === called);
+  const visit = (link: Link, values: readonly string[]) => {
+    const called = calledOf(dialect, { schema: link.schema, name: link.table });
     if (has(called)) open(called, { term: "", filters: link.their_columns.map((column, i) => ({ column, op: "=", value: values[i] })) });
   };
   const items = (y: number, x: number): GridItem[] => {
@@ -172,15 +166,15 @@ function One({ listed, all, looked, look, open, again }: One) {
   return (
     <div className="pg-place">
       <Bar>
-        <BranchMenu />
+        {menu}
         <button className="rp-place pg-up" onClick={() => go({ table: null, sort: null, view: null })}>
           Tables
         </button>
         <span className="pg-slash">/</span>
         <Popover open={picking} onOpenChange={choose}>
-          <PopoverTrigger className="rp-place pg-branch pg-table" aria-label={"Table " + calledOf(table)}>
+          <PopoverTrigger className="rp-place pg-branch pg-table" aria-label={"Table " + calledOf(dialect, table)}>
             <Table2 />
-            <span>{calledOf(table)}</span>
+            <span>{calledOf(dialect, table)}</span>
             <ChevronDown />
           </PopoverTrigger>
           <PopoverPopup align="start" className="pg-pick pg-pick-table">
@@ -190,7 +184,7 @@ function One({ listed, all, looked, look, open, again }: One) {
               value={listed}
               pick={(t) => {
                 choose(false);
-                if (t.id !== listed.id) open(calledOf(t));
+                if (t.id !== listed.id) open(calledOf(dialect, t));
               }}
             />
           </PopoverPopup>
@@ -228,7 +222,7 @@ function One({ listed, all, looked, look, open, again }: One) {
             <FilterButton columns={columns} definitions={definitions} add={filter} />
           </>
         )}
-        {can.contents && <button className="rp-place" title="Write this in SQL" aria-label="Write this in SQL" onClick={() => write(writtenSql(table, view))}>
+        {can.contents && <button className="rp-place" title="Write this in SQL" aria-label="Write this in SQL" onClick={() => write(writtenSql(dialect, table, view))}>
           <SquareTerminal />
           <span>SQL</span>
         </button>}
@@ -271,14 +265,14 @@ function One({ listed, all, looked, look, open, again }: One) {
                 {tooLong(read.error)}
               </Say>
             ) : !rows ? (
-              held && asleep ? (
+              held && asleep && Asleep ? (
                 <Asleep>{`The rows of ${table.name} can be read while its compute runs.`}</Asleep>
               ) : (
                 <Coming columns={table.columns.length} />
               )
             ) : (
               <Grid
-                label={calledOf(table)}
+                label={calledOf(dialect, table)}
                 columns={columns}
                 rows={rows}
                 cut={CELL}
@@ -334,7 +328,7 @@ function One({ listed, all, looked, look, open, again }: One) {
             <span className="pg-size">{table.bytes ? formatBytes(table.bytes) : ""}</span>
             <button
               className="pg-small"
-              title={asleep ? `Read again. Wakes ${branch.name}` : "Read again"}
+              title={asleep ? `Read again. Wakes ${at.name}` : "Read again"}
               aria-label="Read again"
               disabled={read.asking}
               onClick={() => {
@@ -364,13 +358,14 @@ const Coming = ({ columns }: { columns: number }) => (
 );
 
 function FilterButton({ columns, definitions, add }: { columns: readonly GridColumn[]; definitions: Definitions; add: (f: Filter) => void }) {
+  const { dialect } = useSql();
   const [open, show] = useState(false);
   const [column, setColumn] = useState(columns[0]?.name ?? "");
   const [op, setOp] = useState<Op>("=");
   const [value, setValue] = useState("");
   const { value: whole, ask } = definitions;
   const choices = whole?.columns.find((c) => c.name === column)?.labels;
-  const picks = open && ownType(columns.find((c) => c.name === column)?.type ?? "");
+  const picks = open && !!dialect.ownType?.(columns.find((c) => c.name === column)?.type ?? "");
   useEffect(() => {
     if (picks) ask();
   }, [picks, ask]);

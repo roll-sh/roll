@@ -1,5 +1,6 @@
 import { useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type Ref } from "react";
-import { complete, tokens, type Next } from "./sql-words";
+import { useSql } from "./host";
+import { complete, tokens, type Next } from "./words";
 import type { Table } from "./tables";
 
 const LINE = 22;
@@ -12,7 +13,7 @@ type Props = {
   run: () => void;
   /** What's selected, empty when nothing is. */
   select: (sql: string) => void;
-  /** Where Postgres got lost. */
+  /** Where the database got lost. */
   lost: Lost | null;
   tables: readonly Table[];
   hint: string;
@@ -20,10 +21,11 @@ type Props = {
 };
 /** Where SQL is typed: its words in colour, and the names this branch has offered as they're typed. */
 export function Editor({ value, change, run, select, lost, tables, hint, ref }: Props) {
+  const { dialect } = useSql();
   const field = useRef<HTMLTextAreaElement>(null);
   const under = useRef<HTMLPreElement>(null);
   const [offered, offer] = useState<{ from: number; all: readonly Next[]; at: number; x: number; y: number } | null>(null);
-  const parts = useMemo(() => tokens(value), [value]);
+  const parts = useMemo(() => tokens(dialect, value), [dialect, value]);
   useImperativeHandle(ref, () => ({
     focus: (at) => {
       field.current!.focus({ preventScroll: true });
@@ -48,7 +50,7 @@ export function Editor({ value, change, run, select, lost, tables, hint, ref }: 
   const look = (sql: string) => {
     const el = field.current!;
     const at = el.selectionStart;
-    const next = at === el.selectionEnd ? complete(sql, at, tables) : null;
+    const next = at === el.selectionEnd ? complete(dialect, sql, at, tables) : null;
     if (!next) return offer(null);
     // It's all one width, so where a letter stands is a matter of counting.
     const before = sql.slice(0, next.from).split("\n");
