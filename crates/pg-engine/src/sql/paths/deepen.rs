@@ -78,6 +78,12 @@ pub(crate) fn without(p: &mut Plan, params: &[Expr]) {
     walk(p, 1, To::Without(params));
 }
 
+/// `e`, written in an item passed `params`, read outside it, by the join that passes them (`without` for one expression).
+pub(crate) fn leaving(mut e: Expr, params: &[Expr]) -> Expr {
+    shift(&mut e, 1, To::Without(params));
+    e
+}
+
 fn shift(e: &mut Expr, depth: usize, to: To) {
     let mut any = false;
     e.walk(&mut |x| any |= matches!(x, Expr::Outer(..) | Expr::Subquery(_)));

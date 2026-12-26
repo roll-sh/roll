@@ -2014,20 +2014,36 @@ struct SysRowsKey {
 
 pub use super::sysrows::{Out, RowChunk, SysRows};
 
-/// `Database::sys_rows`: the catalogs generated last, for every session of the database.
+/// `Database::sys_rows`: its cache of generated catalogs, and the signal that a generation
+/// `SysRowsCache::generating` lists has ended. (The signal is the database's as the mutex is: a condition
+/// variable that two mutexes meet on panics, which one for all databases did as soon as sessions of two waited.)
+#[derive(Default)]
+pub struct SharedRows {
+    cache: parking_lot::Mutex<SysRowsCache>,
+    generated: parking_lot::Condvar,
+    /// The sessions waiting for the signal, for tests.
+    waiting: std::sync::atomic::AtomicUsize,
+}
+
+impl SharedRows {
+    /// How many sessions wait for rows another one generates.
+    #[doc(hidden)]
+    pub fn waiting(&self) -> usize {
+        self.waiting.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+/// The catalogs generated last, for every session of the database.
 /// (The catalogs whose rows the next version reuses, `sysdelta::spliced`, hold the catalog
 /// they were generated for: what the next version's are spliced from.)
 #[derive(Default)]
-pub struct SysRowsCache {
+struct SysRowsCache {
     entries: std::collections::VecDeque<(SysRowsKey, Arc<SysRows>, Option<Arc<Catalog>>)>,
     /// The keys some session is generating rows for now: the others wanting them wait
     /// (`rows_shared`). 100 sessions starting on a database just opened each made a copy
     /// of pg_attribute's rows at once.
     generating: Vec<SysRowsKey>,
 }
-
-/// Signalled when a generation `SysRowsCache::generating` lists ends.
-static GENERATED_SIGNAL: parking_lot::Condvar = parking_lot::Condvar::new();
 
 thread_local! {
     /// This thread is generating shared rows: rows it needs meanwhile (an information_schema
@@ -2038,17 +2054,17 @@ thread_local! {
 
 /// A claimed generation, released (waking the sessions waiting for it) when dropped.
 struct GenerateClaim<'a> {
-    cache: &'a parking_lot::Mutex<SysRowsCache>,
+    shared: &'a SharedRows,
     key: SysRowsKey,
 }
 
 impl Drop for GenerateClaim<'_> {
     fn drop(&mut self) {
         GENERATING_HERE.with(|g| g.set(false));
-        let mut c = self.cache.lock();
+        let mut c = self.shared.cache.lock();
         c.generating.retain(|k| !k.same(&self.key));
         drop(c);
-        GENERATED_SIGNAL.notify_all();
+        self.shared.generated.notify_all();
     }
 }
 
@@ -2264,6 +2280,7 @@ pub fn rows_cached(table: SysTable, ctx: &ExecCtx) -> Option<Arc<SysRows>> {
     ctx.sess
         .db
         .sys_rows
+        .cache
         .lock()
         .entries
         .iter()
@@ -2277,10 +2294,10 @@ pub fn rows_cached(table: SysTable, ctx: &ExecCtx) -> Option<Arc<SysRows>> {
 pub fn rows_shared(table: SysTable, ctx: &ExecCtx) -> Result<Arc<SysRows>> {
     debug_assert!(rows_cacheable(table));
     let key = rows_key(table, ctx);
-    let cache = &ctx.sess.db.sys_rows;
+    let shared = &ctx.sess.db.sys_rows;
     let mut claim = None;
     let (hit, base) = {
-        let mut c = cache.lock();
+        let mut c = shared.cache.lock();
         // (While another session generates these rows, wait for them: at most 10 s.)
         let nested = GENERATING_HERE.with(|g| g.get());
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -2290,14 +2307,17 @@ pub fn rows_shared(table: SysTable, ctx: &ExecCtx) -> Result<Arc<SysRows>> {
             if hit.is_some() || nested || !c.generating.iter().any(|k| k.same(&key)) {
                 break;
             }
-            if GENERATED_SIGNAL.wait_until(&mut c, deadline).timed_out() {
+            shared.waiting.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            let late = shared.generated.wait_until(&mut c, deadline).timed_out();
+            shared.waiting.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            if late {
                 break;
             }
         }
         if hit.is_none() && !nested {
             c.generating.push(key.clone());
             GENERATING_HERE.with(|g| g.set(true));
-            claim = Some(GenerateClaim { cache, key: key.clone() });
+            claim = Some(GenerateClaim { shared, key: key.clone() });
         }
         // (Rows of an earlier version, and that version, to splice this one's from.)
         let base = (hit.is_none() && super::sysdelta::kept(table))
@@ -2311,6 +2331,9 @@ pub fn rows_shared(table: SysTable, ctx: &ExecCtx) -> Result<Arc<SysRows>> {
     };
     if let Some(r) = hit {
         return Ok(r);
+    }
+    if claim.is_some() {
+        crate::engine::hold_at(|| format!("rows of {} in {}", table.name(), ctx.sess.db.name));
     }
     // (Generated outside the lock: another session may generate the same rows meanwhile,
     // and either copy serves.)
@@ -2370,7 +2393,7 @@ pub fn rows_shared(table: SysTable, ctx: &ExecCtx) -> Result<Arc<SysRows>> {
         }
     };
     let held = super::sysdelta::kept(table).then(|| cat.clone());
-    let mut c = cache.lock();
+    let mut c = shared.cache.lock();
     // (The rows of earlier versions under the same key are superseded: these are what the
     // next version's are spliced from.)
     c.entries.retain(|(k, _, held)| {
@@ -5421,6 +5444,11 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                                     None => default_opclass(method, &k.ty),
                                 })
                             })
+                            // (One more, hash enum_ops, for a table left in the order before index key
+                            // format 5: pg_dump asks for it here, getPartitioningInfo, and then
+                            // loads the rows through the root. By their partitions' own bounds,
+                            // in the type's order, they would be refused.)
+                            .chain(cat.partition_old_order.contains(&t.oid).then(|| o(10070)))
                             .collect(),
                     ),
                     vector(

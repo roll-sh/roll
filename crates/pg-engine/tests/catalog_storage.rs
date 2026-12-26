@@ -479,3 +479,39 @@ fn ddl_writes_dont_grow_with_the_catalog() {
     }
     engine.shutdown();
 }
+
+/// Sessions of two databases that read a system catalog at once: in each one makes its rows and the others
+/// wait for them. (The databases shared the signal waited for, though not its mutex: as soon as sessions of
+/// both waited, their statements failed with an internal error. Two parallel pg_dumps did.)
+#[test]
+fn two_databases_make_a_catalogs_rows_at_once() {
+    let _one = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let mut a = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    run(&mut a, "CREATE DATABASE one;\nCREATE DATABASE two");
+    let dbs = ["one", "two"].map(|db| engine.connect(2, db, "postgres", "t").unwrap());
+    pg_engine::engine::hold_for_test(Some("rows of pg_proc in one|rows of pg_proc in two"));
+    let readers: Vec<_> = (0..8)
+        .map(|n| {
+            let engine = engine.clone();
+            let read = move || {
+                let mut s = engine.connect(10 + n, ["one", "two"][n as usize % 2], "postgres", "t").unwrap();
+                s.query("SELECT count(DISTINCT proname) > 1000 FROM pg_proc").map(|r| format!("{:?}", r[0].rows)).map_err(|e| e.message.clone())
+            };
+            std::thread::Builder::new().stack_size(64 << 20).spawn(read).unwrap()
+        })
+        .collect();
+    let limit = std::time::Instant::now() + Duration::from_secs(30);
+    let state = || (pg_engine::engine::held_for_test(), dbs.each_ref().map(|s| s.state.db.sys_rows.waiting()));
+    while state() != (2, [3, 3]) && !readers.iter().any(|r| r.is_finished()) && std::time::Instant::now() < limit {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let then = state();
+    pg_engine::engine::hold_for_test(None);
+    let read: Vec<_> = readers.into_iter().map(|r| r.join().unwrap_or_else(|_| Err("panicked".into()))).collect();
+    assert_eq!(read, vec![Ok::<_, String>("[[Bool(true)]]".to_string()); 8]);
+    assert_eq!(then, (2, [3, 3]), "one session of each database makes the rows, the others wait");
+    drop((a, dbs));
+    engine.shutdown();
+}

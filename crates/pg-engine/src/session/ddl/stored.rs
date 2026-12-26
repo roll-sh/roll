@@ -349,9 +349,11 @@ fn type_names(cat: &Catalog, oid: u32) -> Option<(String, String)> {
         (r.schema, r.name.clone())
     } else if let Some(b) = cat.base_types.get(&oid) {
         (b.ty.schema, b.ty.name.to_string())
-    } else {
-        let r = cat.ranges.values().find(|r| r.multi_oid == oid)?;
+    } else if let Some(r) = cat.ranges.values().find(|r| r.multi_oid == oid) {
         (r.schema, r.multi_name.clone())
+    } else {
+        // (A table's or a view's row type.)
+        cat.user_type_name(oid).filter(|n| !n.2).map(|(schema, name, _)| (schema, name.to_string()))?
     };
     Some((cat.schema_name(schema).to_string(), name))
 }

@@ -364,6 +364,31 @@ fn check_row_except(
     Ok(())
 }
 
+/// Refuses a new row, or an update (of `old`) of a column that a unique or exclusion index reads which
+/// an index key upgrade couldn't rebuild: it has no entries to find a row in conflict by, and a
+/// duplicate would go in unseen. What doesn't touch it goes on: other updates, deletes, reads.
+fn refuse_unbuilt(rules: &TableRules, old: Option<&[Value]>, new: &[Value], ctx: &ExecCtx) -> Result<()> {
+    for (ix, cols) in &rules.unbuilt {
+        let same = |old: &[Value]| cols.iter().all(|&c| old.get(c).zip(new.get(c)).is_some_and(|(a, b)| same_image(Some(a), Some(b))));
+        if old.is_some_and(same) {
+            continue;
+        }
+        let cat = ctx.catalog();
+        let t = &rules.table;
+        let schema = cat.schema_name(t.schema);
+        let name = format!("{}.{}", crate::catalog::quote_ident(schema), crate::catalog::quote_ident(&ix.name));
+        let why = cat.unbuilt_indexes.get(&ix.oid).cloned().unwrap_or_default();
+        return Err(Error::new(
+            code::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            format!("cannot check the new row of \"{}\" against index \"{}\", which could not be rebuilt", t.name, ix.name),
+        )
+        .detail(format!("The upgrade of the index keys failed for it: {why}"))
+        .hint(format!("Mend what the error names, then REINDEX INDEX {name}, or drop the index."))
+        .table(schema, &t.name));
+    }
+    Ok(())
+}
+
 /// WITH CHECK OPTION of the views written through (on a row an INSTEAD OF trigger of the
 /// view under them returned, too). They fail on NULL too.
 pub fn check_view_options(rules: &TableRules, row: &[Value], ctx: &ExecCtx) -> Result<()> {
@@ -1145,6 +1170,27 @@ pub(crate) fn row_tid(t: &Table, key: &[u8], ctx: &ExecCtx) -> (u32, u16) {
         Value::Tid(b, o) => (b, o),
         _ => (0, 1),
     }
+}
+
+/// How many rows of `leaf` the bounds of the partition of `parent` it is in (or is) don't hold,
+/// as the key's type compares: for the index key format 5 upgrade
+/// (`Engine::check_partition_order`), as `parent`'s owner, whose expressions its key is.
+pub(crate) fn misplaced_rows(leaf: &Arc<Table>, parent: u32, ctx: &ExecCtx) -> Result<u64> {
+    let Some(level) = crate::sql::binder::Binder::new(ctx, Vec::new()).partition_level_in(leaf, parent)? else {
+        return Ok(0);
+    };
+    let start = index_prefix(leaf.oid, 0);
+    let mut n = 0;
+    let rows = ctx.txn.borrow().scan(&start, &prefix_end(&start));
+    for r in rows {
+        ctx.check()?;
+        let row = decode_table_row(leaf, &r?.1)?;
+        let fits = crate::sql::binder::partition::check_levels(std::slice::from_ref(&level), &mut |key| {
+            key.iter().map(|e| crate::sql::expr::eval(e, &row, ctx)).collect()
+        })?;
+        n += u64::from(!fits);
+    }
+    Ok(n)
 }
 
 /// A committed row (or one this transaction wrote) other than `own` with the unique key.
@@ -2346,7 +2392,7 @@ fn period_agg(
     let Some(rt) = cols.last().and_then(|c| period_type(&parent.columns[*c].ty)) else {
         return Ok(None);
     };
-    let _coll = crate::types::range::under(rt.coll());
+    let _coll = crate::types::range::under(crate::types::collation::for_type(&ctx.catalog(), &parent.columns[*cols.last().unwrap_or(&0)].ty));
     let mut all = Vec::new();
     let mut any = false;
     for (leaf, lcols, rows) in scan_tree(parent, cols, &key, &types, ctx, false)? {
@@ -2449,7 +2495,7 @@ fn fk_parent_period(
     let Some(rt) = period_type(&t.columns[ref_columns[n - 1]].ty) else {
         return Ok(());
     };
-    let _coll = crate::types::range::under(rt.coll());
+    let _coll = crate::types::range::under(crate::types::collation::for_type(&cat, &t.columns[ref_columns[n - 1]].ty));
     let old_period = &oldvals[n - 1];
     let from = column_types(t, ref_columns);
     let mut replacement = None;
@@ -2919,16 +2965,11 @@ fn ri_colls(
     ctx: &ExecCtx,
 ) -> Option<Vec<Option<Arc<crate::types::collation::Collation>>>> {
     let cat = ctx.catalog();
-    if cat.collations.values().all(|d| d.deterministic) {
+    let own = |c: &usize| t.columns.get(*c).is_some_and(|c| c.ty.own_order());
+    if cat.collations.values().all(|d| d.deterministic) && !cols.iter().any(own) {
         return None;
     }
-    let v: Vec<_> = cols
-        .iter()
-        .map(|c| {
-            let name = t.columns.get(*c)?.collation.clone()?;
-            crate::types::collation::by_name(&cat, &name).filter(|k| !k.deterministic)
-        })
-        .collect();
+    let v: Vec<_> = cols.iter().map(|c| crate::types::collation::equality(&cat, t.columns.get(*c)?)).collect();
     v.iter().any(Option::is_some).then_some(v)
 }
 
@@ -3709,6 +3750,7 @@ pub fn update_row_rls(
         check_partition(rules, &new, ctx)?;
     }
     check_row_rls(rules, rls, &new, ctx)?;
+    refuse_unbuilt(rules, Some(old), &new, ctx)?;
     if t.foreign.is_some() && crate::ext::postgres_fdw::scan::is_postgres_fdw(&ctx.catalog(), t) {
         return crate::ext::postgres_fdw::modify::update(t, dkey, old, new, ctx);
     }
@@ -4016,6 +4058,7 @@ fn prepare_insert(
         }
     }
     check_row_except(rules, rls, &row, if checked { target } else { &[] }, ctx)?;
+    refuse_unbuilt(rules, None, &row, ctx)?;
     // (ExecInsert checks a foreign partition's row by its server only.)
     if t.foreign.is_none() {
         check_partition(rules, &row, ctx)?;
@@ -4742,6 +4785,7 @@ pub(crate) fn copies_stored(t: &Table, rules: &TableRules, target: &[usize], ctx
     t.has_rowid()
         && !t.temporary
         && rules.indexes.is_empty()
+        && rules.unbuilt.is_empty()
         && rules.triggers.is_empty()
         && rules.checks.is_empty()
         && rules.domain_checks.iter().all(Option::is_none)
@@ -5688,6 +5732,7 @@ impl InsertNode {
         // ExecConstraints does in CopyFrom: the buffer's rows before it never go in.)
         let (row, checked) = new_row_checked(rules, &plan.target, src, Given::of(plan), ctx)?;
         check_row_except(rules, RowRls::of(&[]), &row, if checked { &plan.target } else { &[] }, ctx)?;
+        refuse_unbuilt(rules, None, &row, ctx)?;
         // Opening the sink assigns the XID. Defaults and CHECKs on the
         // first row can still see an unassigned XID until the write.
         if let Some(sink) = open {
