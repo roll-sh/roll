@@ -78,7 +78,7 @@ pub fn parse(sql: &[u8], mode: &Mode) -> Res<Parsed> {
         }
         // Comments alone are a statement that does nothing.
         let statement = Statement { kind: StatementKind::Do(Vec::new()), span: Span::default() };
-        return Ok(Parsed { statement, params: 0, next: None });
+        return Ok(Parsed { statement, params: 0, height: 0, next: None });
     }
     let statement = p.statement()?;
     let mut next = None;
@@ -89,7 +89,7 @@ pub fn parse(sql: &[u8], mode: &Mode) -> Res<Parsed> {
     } else if !p.at(Tok::End) {
         return Err(p.error());
     }
-    Ok(Parsed { statement, params: p.params, next })
+    Ok(Parsed { statement, params: p.params, height: p.high, next })
 }
 
 impl<'a> Parser<'a> {
