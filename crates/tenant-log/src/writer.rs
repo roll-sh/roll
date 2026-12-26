@@ -78,7 +78,7 @@ struct Inner {
     /// fence after it can have come and gone yet ([`Inner::wake`]).
     proved: Option<Moment>,
     budget: Option<Budget>,
-    /// The number of the last upload with frames, and how many of its tenants haven't come back with
+    /// Which upload was the last with frames ([`Slot::nth`]), and how many of its tenants haven't come back with
     /// more. Whoever waits for each commit does so at once.
     round: u64,
     away: usize,
@@ -773,7 +773,7 @@ impl Inner {
         if load.batches.iter().all(|b| b.last < b.first) {
             return;
         }
-        (self.round, self.away) = (self.seq, 0);
+        (self.round, self.away) = (self.started, 0);
         for b in &load.batches {
             // Who sends a lot pays more often. It isn't away if it has more waiting already.
             let Some(l) = self.tenants.get_mut(&b.id).filter(|l| b.last >= b.first && l.round != self.round) else { continue };
