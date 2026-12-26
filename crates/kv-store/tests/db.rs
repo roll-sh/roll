@@ -286,6 +286,33 @@ async fn a_transaction_that_may_not_spill_is_refused() {
 }
 
 #[tokio::test]
+async fn what_a_transaction_did_is_told_once_as_it_ends() {
+    let (_b, _s, db) = database(StoreOptions::default()).await;
+    let told = std::sync::Arc::new(std::sync::Mutex::new(Used::default()));
+    let to = told.clone();
+    db.meter(move |u| {
+        let mut t = to.lock().unwrap();
+        *t = Used { rows_read: t.rows_read + u.rows_read, rows_written: t.rows_written + u.rows_written, commits: t.commits + u.commits };
+    });
+    let so_far = || std::mem::take(&mut *told.lock().unwrap());
+    let tx = begin(&db);
+    for n in 0..5 {
+        insert(&tx, n, noise(n, 10)).await.unwrap();
+    }
+    assert_eq!(so_far(), Used::default(), "it goes on");
+    tx.commit().await.unwrap();
+    assert_eq!(so_far(), Used { rows_read: 0, rows_written: 5, commits: 1 });
+    let tx = begin(&db);
+    assert_eq!(all(&tx).await.len(), 5);
+    drop(tx);
+    assert_eq!(so_far(), Used { rows_read: 5, ..Default::default() });
+    let tx = begin(&db);
+    insert(&tx, 9, noise(9, 10)).await.unwrap();
+    tx.rollback();
+    assert_eq!(so_far(), Used { rows_written: 1, ..Default::default() }, "work that is taken back was done");
+}
+
+#[tokio::test]
 async fn large_values_are_read_only_when_asked_for() {
     let (bucket, store, db) = database(StoreOptions::default()).await;
     let tx = begin(&db);
