@@ -114,3 +114,33 @@ async fn a_segment_that_lands_late_does_not_stop_the_collection() {
     }
     assert_eq!(b.objects().list("dblog/seg/").await.unwrap(), []);
 }
+
+/// An open hangs while it lists the dead owner's log. Meanwhile another node takes the tenant, closes
+/// it, and the log goes. The open then finds an empty log, and answers without what was acknowledged.
+#[tokio::test]
+async fn an_open_that_hung_while_the_log_went_does_not_miss_frames() {
+    let b = Bucket::new(4, Faults::default());
+    let slow = b.another();
+    let cfg = LogConfig { quarantine: Duration::from_millis(400), ..quick() };
+    let one = Log::start("n1", b.objects(), cfg.clone()).await.unwrap();
+    let two = Log::start("n2", slow.objects(), cfg.clone()).await.unwrap();
+    let three = Log::start("n3", b.objects(), cfg).await.unwrap();
+    one.create("kv/a", state(0, &[]), LONG).await.unwrap();
+    let t = one.open("kv/a").await.unwrap().tenant;
+    for s in ["a", "b", "c", "d"] {
+        say(&t, s).await;
+    }
+    drop((t, one));
+    slow.hold(Some("dblog/idx"));
+    let hung = tokio::spawn(async move { two.open("kv/a").await.map(|o| (o, two)) });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    three.open("kv/a").await.unwrap().tenant.close().await.unwrap();
+    for _ in 0..6 {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        three.collect_garbage().await.unwrap();
+    }
+    assert_eq!(b.objects().list("dblog/seg/").await.unwrap(), []);
+    slow.hold(None);
+    let Ok((mut o, _two)) = hung.await.unwrap() else { return };
+    assert_eq!(texts(&mut o).await, ["a", "b", "c", "d"]);
+}
