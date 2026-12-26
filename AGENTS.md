@@ -761,6 +761,20 @@ The product should feel alive: dots react to the cursor and the marks "think". E
   - Put new tests in the matching file: differential scripts in `crates/nosql-server/tests/compat/*.cql`, drivers in `tests/drivers.rs`, persistence in `tests/storage.rs`, `branches.rs` and `restore.rs`, several nodes sharing databases in `crates/nosql-control/tests/cluster.rs`.
   - On a fleet a database is loaded only on the holder of its lease `nosql:db:<id>`, and every manifest write is a compare-and-swap (`nosql_storage::manifest::swap_manifest`): never `put` a manifest. The design is "On a fleet" in `docs/nosql/architecture.md`.
   - SSTable backup imports: format parsers are unit-tested in `crates/nosql-sstable-import`, imports end to end in `crates/nosql-control/tests/import_sstables.rs`. Its fixtures are made by `tests/fixtures/generate.sh` on the references (`imp_` keyspaces; `cleanup.sh` drops them and their snapshots).
+- **roll sqlite and roll mysql (docs/databases/README.md, docs/sqlite/, docs/mysql/):**
+  - "What must hold" there binds every change: an idle database costs its stored bytes and a catalog
+    row, nothing else. No timer, lease, map entry or object request for a database that isn't in use.
+  - MySQL and MariaDB are GPL: never read their source, tests or grammar.
+  - `tenant-log` is the one log a node both write through; `tenant-control` is what their control
+    planes share (trash, branches, restore, usage, leases). `sqlite-*` and `mysql-*` never depend on
+    each other.
+  - A database goes by its id everywhere (names aren't unique). `docs/{sqlite,mysql}/http-api.md` are
+    the contracts with the dashboard, `roll sqlite`/`roll mysql` (`roll-cli/src/databases.rs`) and the
+    MCP tools: change them together. Moments are Unix milliseconds there (`…_ms`).
+  - Tokens and passwords are roll's random ones, stored as hashes, shown once and looked up on every
+    request or connection; one that isn't live wakes nothing and takes no lease.
+  - Neither is in `ROLL_PRODUCTS` of the fleet until it had a security review. Prices are proposed.
+  - After touching one, run `pnpm test:sqlite` or `pnpm test:mysql`.
 - **Search (Elasticsearch / OpenSearch compatible):**
   - The design is in `docs/search/` (start with `README.md` and `architecture.md`; cross-crate
     interfaces in `contracts.md`). The target is 1:1 client-visible behaviour with Elasticsearch

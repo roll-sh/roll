@@ -135,8 +135,8 @@ fn serve(id: u64, socket: Arc<UnixStream>, shared: Arc<vfs::Shared>, cancelled: 
             }
             Ok(sql)
         });
-        let (result, state) = match sql {
-            Err(e) => (Err(e.clone()), State { session: true, autocommit: true, ..State::default() }),
+        let (result, state, cost) = match sql {
+            Err(e) => (Err(e.clone()), State { session: true, autocommit: true, ..State::default() }, Default::default()),
             Ok(sql) => {
                 let result = match request {
                     ToWorker::Execute { statement, bounds, fresh } => sql.execute(&statement, &bounds, fresh),
@@ -144,10 +144,10 @@ fn serve(id: u64, socket: Arc<UnixStream>, shared: Arc<vfs::Shared>, cancelled: 
                     ToWorker::Describe { sql: text } => sql.describe(&text),
                     _ => break,
                 };
-                (result, sql.state())
+                (result, sql.state(), std::mem::take(&mut sql.connection().cost))
             }
         };
-        if wire::send(&mut &*socket, &FromWorker::End { result, state }).is_err() {
+        if wire::send(&mut &*socket, &FromWorker::End { result, state, cost }).is_err() {
             break;
         }
     }

@@ -21,6 +21,7 @@ pub struct Products<'a> {
     pub postgres: Option<Arc<pg_control::Control>>,
     pub redis: Option<Arc<redis_control::Control>>,
     pub nosql: Option<Arc<nosql_control::Control>>,
+    pub databases: Option<&'a crate::databases::Databases>,
     pub streams: Option<Arc<stream_broker::Broker>>,
     pub code: Option<&'a Arc<code_control::Code>>,
     pub secrets: SecretsEnvs,
@@ -90,6 +91,15 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
         // protected (its own mark), and only an admin or owner changes one that is
         // (docs/members.md).
         r.protected_whole_read("redis", move |id: &str| redis.store.protected_of(id).map_err(|e| e.to_string()));
+    }
+    // roll sqlite's and roll mysql's are protected or not as a whole too, and go by their ids alone.
+    if let Some(d) = p.databases {
+        for (product, kind, control) in [("sqlite", "sqlite-database", d.sqlite.as_ref().map(|s| &s.control)), ("mysql", "mysql-database", d.mysql.as_ref().map(|m| &m.control))] {
+            let Some(catalog) = control.map(|c| c.catalog.clone()) else { continue };
+            let c2 = catalog.clone();
+            r.by_fn(kind, move |id: &str| c2.find(id).ok().flatten().map(|d| d.id));
+            r.protected_whole_read(product, move |id: &str| catalog.protected_of(id).map_err(|e| e.to_string()));
+        }
     }
     if let Some(nosql) = p.nosql {
         // NoSQL's `{id}` is "database" too, under its own product: one resolver per product kind.

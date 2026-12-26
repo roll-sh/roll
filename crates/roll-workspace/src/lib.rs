@@ -174,10 +174,14 @@ pub enum Kind {
     /// An upstream MCP server roll's MCP gateway fronts (`mcpu_…`; docs/mcp.md, "Gateway").
     #[serde(rename = "mcp_upstream")]
     McpUpstream,
+    /// A roll sqlite database (`sq-…`).
+    Sqlite,
+    /// A roll mysql database (`my-…`).
+    Mysql,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 11] = [Kind::Postgres, Kind::Redis, Kind::Stream, Kind::Bucket, Kind::Nosql, Kind::Search, Kind::Queue, Kind::Tasks, Kind::Repo, Kind::Service, Kind::McpUpstream];
+    pub const ALL: [Kind; 13] = [Kind::Postgres, Kind::Redis, Kind::Stream, Kind::Bucket, Kind::Nosql, Kind::Search, Kind::Queue, Kind::Tasks, Kind::Repo, Kind::Service, Kind::McpUpstream, Kind::Sqlite, Kind::Mysql];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -192,6 +196,8 @@ impl Kind {
             Kind::Repo => "repo",
             Kind::Service => "service",
             Kind::McpUpstream => "mcp_upstream",
+            Kind::Sqlite => "sqlite",
+            Kind::Mysql => "mysql",
         }
     }
 

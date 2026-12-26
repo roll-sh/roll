@@ -3,14 +3,21 @@
 //! Who reads one has a lock on its name (`names`), and DDL has it alone: what is in memory is
 //! what is stored, for as long as the lock is held.
 
-use super::{Relation, Schema, Table, View, keys};
+use super::{Relation, Schema, Stats, Table, View, keys};
 use crate::error::from_store;
-use kv_store::{Db, Direction, KeyRange, ScanOptions, Span, Tx, TxOptions};
+use crate::family::{name_of, parent_of};
+use crate::names::Name;
+use crate::upkeep::{row_estimate, sample};
+use kv_store::{Db, KeyRange, ScanOptions, Span, Tx, TxOptions};
 use mysql_types::{Error, Result};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// How long a count of a table's rows is good for.
+const RECOUNT: Duration = Duration::from_secs(10);
 
 type Known<T> = Mutex<HashMap<String, Arc<T>>>;
 
@@ -19,11 +26,15 @@ pub struct Catalog {
     schemas: Known<Schema>,
     /// By schema, then name.
     relations: Mutex<HashMap<String, HashMap<String, Arc<Relation>>>>,
+    /// The tables whose foreign keys name a table.
+    children: Mutex<HashMap<Name, Arc<[Name]>>>,
+    /// When a table's rows were counted, by its id.
+    counts: Mutex<HashMap<u32, Instant>>,
 }
 
 impl Catalog {
     pub fn new(db: Db) -> Catalog {
-        Catalog { db, schemas: Mutex::default(), relations: Mutex::default() }
+        Catalog { db, schemas: Mutex::default(), relations: Mutex::default(), children: Mutex::default(), counts: Mutex::default() }
     }
 
     pub async fn schema(&self, name: &str) -> Result<Option<Arc<Schema>>> {
@@ -36,27 +47,83 @@ impl Catalog {
     }
 
     pub async fn relation(&self, schema: &str, name: &str) -> Result<Option<Arc<Relation>>> {
-        if let Some(r) = self.relations.lock().unwrap().get(schema).and_then(|s| s.get(name)) {
-            return Ok(Some(r.clone()));
+        let known = self.relations.lock().unwrap().get(schema).and_then(|s| s.get(name)).cloned();
+        if let Some(r) = known {
+            return self.counted(schema, name, r).await.map(Some);
         }
         let Some(mut r) = self.read::<Relation>(&keys::relation(schema, name)).await? else { return Ok(None) };
         if let Relation::Table(t) = &mut r {
-            t.stats = self.read(&keys::stats(t.id)).await?.map(Arc::new);
+            let mut stats: Stats = self.read(&keys::stats(t.id)).await?.unwrap_or_default();
+            stats.rows = row_estimate(&self.db, t).await?;
+            t.stats = Some(Arc::new(stats));
+            self.counts.lock().unwrap().insert(t.id, Instant::now());
         }
         let r = Arc::new(r);
         self.relations.lock().unwrap().entry(schema.into()).or_default().insert(name.into(), r.clone());
         Ok(Some(r))
     }
 
+    /// The same relation, its rows counted anew when that was a while ago: a plan for a table of ten
+    /// rows is a bad one for a million.
+    async fn counted(&self, schema: &str, name: &str, r: Arc<Relation>) -> Result<Arc<Relation>> {
+        let Relation::Table(t) = &*r else { return Ok(r) };
+        let Some(stats) = &t.stats else { return Ok(r) };
+        let lately = |at: &Instant| at.elapsed() < RECOUNT;
+        if self.counts.lock().unwrap().get(&t.id).is_some_and(lately) {
+            return Ok(r);
+        }
+        let rows = row_estimate(&self.db, t).await?;
+        self.counts.lock().unwrap().insert(t.id, Instant::now());
+        if rows.abs_diff(stats.rows) * 5 <= stats.rows {
+            return Ok(r);
+        }
+        let new = Arc::new(Relation::Table(Table { stats: Some(Arc::new(Stats { rows, ..(**stats).clone() })), ..t.clone() }));
+        self.replace(schema, name, &r, &new);
+        Ok(new)
+    }
+
+    /// Put a relation in another's place, if that is still the one known.
+    fn replace(&self, schema: &str, name: &str, old: &Arc<Relation>, new: &Arc<Relation>) {
+        let mut all = self.relations.lock().unwrap();
+        if let Some(at) = all.get_mut(schema).and_then(|s| s.get_mut(name)).filter(|r| Arc::ptr_eq(r, old)) {
+            *at = new.clone();
+        }
+    }
+
+    /// ANALYZE TABLE. Its name is locked for use.
+    pub async fn analyze(&self, t: &Table) -> Result<()> {
+        let stats = sample(&self.db, t).await?;
+        let tx = self.db.begin(TxOptions::default()).map_err(from_store)?;
+        let bytes = serde_json::to_vec(&stats).map_err(|e| broken(&e.to_string()))?;
+        tx.load(keys::stats(t.id).into(), Some(bytes.into())).await.map_err(from_store)?;
+        tx.commit().await.map_err(from_store)?;
+        let known = self.relations.lock().unwrap().get(&t.schema).and_then(|s| s.get(&t.name)).cloned();
+        if let Some(old) = known.filter(|r| matches!(&**r, Relation::Table(o) if o.id == t.id && o.version == t.version)) {
+            let new = Arc::new(Relation::Table(Table { stats: Some(Arc::new(stats)), ..t.clone() }));
+            self.replace(&t.schema, &t.name, &old, &new);
+        }
+        Ok(())
+    }
+
+    /// The tables whose foreign keys name this one, whether it is there or not.
+    pub async fn children(&self, parent: &Name) -> Result<Arc<[Name]>> {
+        if let Some(c) = self.children.lock().unwrap().get(parent) {
+            return Ok(c.clone());
+        }
+        let found: Arc<[Name]> = self.list::<Name>(keys::children(parent)).await?.into();
+        self.children.lock().unwrap().insert(parent.clone(), found.clone());
+        Ok(found)
+    }
+
     /// Every schema, by name. For information_schema and SHOW: they read what is committed and
     /// take no locks, so nothing is kept of it.
     pub async fn schemas(&self) -> Result<Vec<Schema>> {
-        self.list(vec![keys::schemas()]).await
+        self.list(keys::schemas()).await
     }
 
     /// The tables and views of a schema, by name.
     pub async fn relations(&self, schema: &str) -> Result<Vec<Relation>> {
-        self.list(vec![keys::relations(schema)]).await
+        self.list(keys::relations(schema)).await
     }
 
     async fn read<T: DeserializeOwned>(&self, key: &[u8]) -> Result<Option<T>> {
@@ -67,20 +134,17 @@ impl Catalog {
         found.map(|b| parse(&b)).transpose()
     }
 
-    async fn list<T: DeserializeOwned>(&self, prefixes: Vec<Vec<u8>>) -> Result<Vec<T>> {
+    async fn list<T: DeserializeOwned>(&self, prefix: Vec<u8>) -> Result<Vec<T>> {
         let tx = self.db.begin(TxOptions::default()).map_err(from_store)?;
         let mut out = Vec::new();
-        for p in prefixes {
-            let options = ScanOptions { direction: Direction::Forward, ..ScanOptions::default() };
-            let mut rows = tx.scan(KeyRange::from(Span::prefix(p)), options).map_err(from_store)?;
-            loop {
-                let batch = rows.next_batch().await.map_err(from_store)?;
-                if batch.is_empty() {
-                    break;
-                }
-                for (_, v) in batch.iter() {
-                    out.push(parse(v)?);
-                }
+        let mut rows = tx.scan(KeyRange::from(Span::prefix(prefix)), ScanOptions::default()).map_err(from_store)?;
+        loop {
+            let batch = rows.next_batch().await.map_err(from_store)?;
+            if batch.is_empty() {
+                break;
+            }
+            for (_, v) in batch.iter() {
+                out.push(parse(v)?);
             }
         }
         tx.rollback().await;
@@ -90,7 +154,7 @@ impl Catalog {
     /// Begin a change of definitions. It holds the names' locks already.
     pub fn change(&self) -> Result<Change<'_>> {
         let tx = self.db.begin(TxOptions::default()).map_err(from_store)?;
-        Ok(Change { catalog: self, tx, schemas: Vec::new(), relations: Vec::new() })
+        Ok(Change { catalog: self, tx, schemas: Vec::new(), relations: Vec::new(), parents: Vec::new() })
     }
 }
 
@@ -101,6 +165,8 @@ pub struct Change<'a> {
     pub tx: Tx,
     schemas: Vec<(String, Option<Schema>)>,
     relations: Vec<(String, String, Option<Relation>)>,
+    /// Tables that got or lost a child.
+    parents: Vec<Name>,
 }
 
 impl Change<'_> {
@@ -117,7 +183,13 @@ impl Change<'_> {
         Ok(())
     }
 
-    pub async fn put_table(&mut self, t: Table) -> Result<()> {
+    /// A table's definition, in place of `old`'s when it had one: its foreign keys are known at their
+    /// parents too.
+    pub async fn put_table(&mut self, t: Table, old: Option<&Table>) -> Result<()> {
+        if let Some(o) = old {
+            self.link(o, false).await?;
+        }
+        self.link(&t, true).await?;
         self.put(t.schema.clone(), t.name.clone(), Relation::Table(t)).await
     }
 
@@ -138,7 +210,23 @@ impl Change<'_> {
         Ok(())
     }
 
+    /// Its foreign keys are no longer known at their parents: before a new name, or another table.
+    pub async fn unlink(&mut self, t: &Table) -> Result<()> {
+        self.link(t, false).await
+    }
+
+    async fn link(&mut self, t: &Table, there: bool) -> Result<()> {
+        let me = name_of(t);
+        for f in &t.foreign_keys {
+            let parent = parent_of(f);
+            self.write(keys::child(&parent, &me), there.then_some(&me)).await?;
+            self.parents.push(parent);
+        }
+        Ok(())
+    }
+
     pub async fn drop_table(&mut self, t: &Table) -> Result<()> {
+        self.link(t, false).await?;
         self.drop_rows(t)?;
         self.tx.load(keys::stats(t.id).into(), None).await.map_err(from_store)?;
         self.forget(&t.schema, &t.name).await
@@ -188,11 +276,15 @@ impl Change<'_> {
             }
         }
         drop(schemas);
+        let mut children = self.catalog.children.lock().unwrap();
+        self.parents.iter().for_each(|p| drop(children.remove(p)));
+        drop(children);
         let mut relations = self.catalog.relations.lock().unwrap();
         for (schema, name, r) in self.relations {
             let of = relations.entry(schema).or_default();
             of.remove(&name);
-            if let (Ok(_), Some(r)) = (&done, r) {
+            // A table is read again when it's named next, with its count.
+            if let (Ok(_), Some(r @ Relation::View(_))) = (&done, r) {
                 of.insert(name, Arc::new(r));
             }
         }

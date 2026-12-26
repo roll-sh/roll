@@ -71,6 +71,8 @@ impl code_control::Platform for BotPlatform {
             "streams" => "stream",
             "queues" => "queue",
             "nosql" => "nosql",
+            "sqlite" => "sqlite",
+            "mysql" => "mysql",
             "search" => "search",
             "tasks" => "tasks",
             "apps" => "service",
