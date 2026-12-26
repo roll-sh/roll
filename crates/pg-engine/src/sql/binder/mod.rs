@@ -880,6 +880,8 @@ pub struct Binder<'b, 'a> {
     /// Binding for display (`pg_get_expr` & co.): keep casts and calls as written instead of
     /// folding them, like the trees Postgres stores.
     pub deparse: bool,
+    /// A call was given a parameter's default that isn't immutable (`user_call`, of the calls in a body).
+    pub mutable_default: bool,
     /// While a WITH query that only reads is bound, the first error PostgreSQL raises only
     /// when it plans the query (a FULL JOIN without mergeable / hashable clauses, a key
     /// without a collation): kept with the CTE (`CteDef::deferred`), the statement's only
@@ -1143,6 +1145,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             want_sys: false,
             rls_sys: None,
             deparse: false,
+            mutable_default: false,
             defer_plan: Default::default(),
             lock_pending: None,
             perms: perms::Perms::new(over),
@@ -1976,6 +1979,8 @@ impl<'b, 'a> Binder<'b, 'a> {
                                     Some(crate::catalog::depend::PROC)
                                 }
                                 DataType::Regtype => Some(crate::catalog::depend::TYPE),
+                                DataType::Regconfig => Some(crate::catalog::depend::TSCONFIG),
+                                DataType::Regdictionary => Some(crate::catalog::depend::TSDICT),
                                 _ => None,
                             }
                             && let Some(log) = self.ref_log()

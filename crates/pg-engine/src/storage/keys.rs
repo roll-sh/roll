@@ -495,6 +495,51 @@ pub fn int_key_tail(k: &[u8]) -> Option<u64> {
     }
 }
 
+/// `decode_index_value` of a column keyed under collation `kc`: its string follows its sort key where the collation
+/// is deterministic (`KeyColl::put`).
+pub fn decode_index_key(b: &[u8], pos: &mut usize, ty: &crate::types::DataType, desc: bool, kc: Option<&KeyColl>) -> Option<Value> {
+    use crate::types::DataType as T;
+    let Some(kc) = kc.filter(|k| !k.trims_only()) else { return decode_index_value(b, pos, ty, desc) };
+    let first = *b.get(*pos)?;
+    if first == 0x00 || first == 0xFF {
+        return decode_index_value(b, pos, ty, desc);
+    }
+    if !matches!(ty, T::Text | T::Varchar(_) | T::Name) || !kc.coll.deterministic || kc.coll.fields.is_some() {
+        return None;
+    }
+    let mut at = *pos;
+    let flip = if desc { 0xFF } else { 0 };
+    if first ^ flip != BYTES {
+        return None;
+    }
+    at += 1;
+    // (Its sort key, then the string itself.)
+    unput_bytes(b, &mut at, flip)?;
+    let s = unput_bytes(b, &mut at, flip)?;
+    *pos = at;
+    Some(Value::Text(std::sync::Arc::from(String::from_utf8(s).ok()?)))
+}
+
+/// What `put_bytes` wrote at `p`: a 0 byte as 0 0xFF, the end as 0 1.
+fn unput_bytes(b: &[u8], p: &mut usize, flip: u8) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let c = *b.get(*p)? ^ flip;
+        *p += 1;
+        if c != 0 {
+            out.push(c);
+            continue;
+        }
+        let end = *b.get(*p)? ^ flip;
+        *p += 1;
+        match end {
+            0xFF => out.push(0),
+            0x01 => return Some(out),
+            _ => return None,
+        }
+    }
+}
+
 pub fn decode_index_value(
     b: &[u8],
     pos: &mut usize,
@@ -534,24 +579,7 @@ pub fn decode_index_value(
         }
         (UUID, T::Uuid) => Value::Uuid(crate::types::Uuid128::from_be_bytes(fixed(&mut p, 16)?.try_into().ok()?)),
         (BYTES, T::Text | T::Varchar(_) | T::Bpchar(_) | T::Name) => {
-            // `put_bytes`: a 0 byte as 0 0xFF, the end as 0 1.
-            let mut out = Vec::new();
-            loop {
-                let c = *b.get(p)? ^ flip;
-                p += 1;
-                if c != 0 {
-                    out.push(c);
-                    continue;
-                }
-                match *b.get(p)? ^ flip {
-                    0xFF => out.push(0),
-                    0x01 => break,
-                    _ => return None,
-                }
-                p += 1;
-            }
-            p += 1;
-            let mut s = String::from_utf8(out).ok()?;
+            let mut s = String::from_utf8(unput_bytes(b, &mut p, flip)?).ok()?;
             // (A char(n)'s key has no trailing spaces (index key format 4): its value is the
             // string padded to n characters again, as stored.)
             if let T::Bpchar(m) = ty

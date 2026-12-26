@@ -1,7 +1,6 @@
 //! CREATE INDEX / VIEW / SEQUENCE / SCHEMA / TYPE / DOMAIN / FUNCTION / EXTENSION / ROLE,
 //! COMMENT, and DROP with dependency checks.
 
-use crate::session::maintain::AsOwner;
 use super::table::{rowid_sequence, type_max};
 use super::rights::{Checked, Done, Droppable};
 use super::{Ddl, def_elems, dotted, object_type_word};
@@ -649,6 +648,12 @@ impl Ddl<'_, '_> {
         if ix.predicate.is_none() {
             return Ok(());
         }
+        // (As the table's owner, in a security-restricted operation: index_build's.)
+        self.qualify_index(ix.oid)?;
+        self.as_owner(t.owner, |d| d.fold_predicate(t, ix))
+    }
+
+    fn fold_predicate(&mut self, t: &Table, ix: &crate::catalog::Index) -> Result<()> {
         let ta = Arc::new(t.clone());
         let mut b = self.binder();
         b.cat = Arc::new(self.cat.clone());
@@ -704,8 +709,6 @@ impl Ddl<'_, '_> {
                 _ => false,
             })
         }
-        // (As the table's owner, in a security-restricted operation: index_build's.)
-        let _owner = self.as_owner_of(t);
         fold(&pred, self.ctx).map(drop)
     }
 
@@ -1665,10 +1668,10 @@ impl Ddl<'_, '_> {
             ));
         }
         // The rest runs as the view's owner (a security-restricted operation).
-        let owner = AsOwner::new(self.ctx.sess, v.owner);
-        let bixs = self.binder().bound_indexes(&storage)?;
-        self.refresh_checked(&owner, s, &v, &storage, &bixs)?;
-        drop(owner);
+        self.as_owner(v.owner, |d| {
+            let bixs = d.binder().bound_indexes(&storage)?;
+            d.refresh_checked(s, &v, &storage, &bixs)
+        })?;
         self.save()?;
         Ok("REFRESH MATERIALIZED VIEW".into())
     }
@@ -1677,7 +1680,6 @@ impl Ddl<'_, '_> {
     /// predicate, simplified, may be none), then the new contents.
     fn refresh_checked(
         &mut self,
-        _: &AsOwner,
         s: &pb::RefreshMatViewStmt,
         v: &Arc<crate::catalog::ViewDef>,
         storage: &Arc<Table>,

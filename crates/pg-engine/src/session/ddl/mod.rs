@@ -427,6 +427,41 @@ pub(crate) struct Ddl<'c, 'a> {
     pub targrows: usize,
 }
 
+/// The command `$from` is, with the context `$ctx`.
+macro_rules! moved {
+    ($from:expr, $ctx:expr, $sql:expr) => {
+        Ddl {
+            ctx: $ctx,
+            sql: $sql,
+            lock_nowait: std::mem::take(&mut $from.lock_nowait),
+            cat: std::mem::take(&mut $from.cat),
+            synced: $from.synced.clone(),
+            params: std::mem::take(&mut $from.params),
+            param_domains: std::mem::take(&mut $from.param_domains),
+            typed_cascade: std::mem::take(&mut $from.typed_cascade),
+            altering_attributes: std::mem::take(&mut $from.altering_attributes),
+            seq_oids: std::mem::take(&mut $from.seq_oids),
+            only: std::mem::take(&mut $from.only),
+            rewrites: std::mem::take(&mut $from.rewrites),
+            rewrite_why: std::mem::take(&mut $from.rewrite_why),
+            laid_out: std::mem::take(&mut $from.laid_out),
+            laid_out_rows: std::mem::take(&mut $from.laid_out_rows),
+            type_rebuilds: std::mem::take(&mut $from.type_rebuilds),
+            type_built: std::mem::take(&mut $from.type_built),
+            stat_rebuilds: std::mem::take(&mut $from.stat_rebuilds),
+            creating_foreign: std::mem::take(&mut $from.creating_foreign),
+            defer_generated: std::mem::take(&mut $from.defer_generated),
+            defer_defaults: std::mem::take(&mut $from.defer_defaults),
+            merge_notices: std::mem::take(&mut $from.merge_notices),
+            combined_types: std::mem::take(&mut $from.combined_types),
+            attaching: std::mem::take(&mut $from.attaching),
+            measured_xmin: std::mem::take(&mut $from.measured_xmin),
+            vacuumed: std::mem::take(&mut $from.vacuumed),
+            targrows: std::mem::take(&mut $from.targrows),
+        }
+    };
+}
+
 impl<'c, 'a> Ddl<'c, 'a> {
     fn new(ctx: &'c ExecCtx<'a>, sql: &'c str) -> Self {
         let synced = ctx.catalog();
@@ -1728,9 +1763,22 @@ impl<'c, 'a> Ddl<'c, 'a> {
         Ok(found.unwrap())
     }
 
-    /// See `session::maintain`.
-    fn as_owner_of(&self, t: &Table) -> AsOwner<'a> {
-        AsOwner::new(self.ctx.sess, t.owner)
+    /// Runs `f`, this command's work on what `owner` owns, as its owner (`session::maintain`): what `f` binds and what
+    /// it runs, both. (`f` has a context made inside the operation. The command's own resolves names by the caller's
+    /// search_path: the body of an owner's SQL function bound there called what the caller has under its names.)
+    fn as_owner<R>(&mut self, owner: u32, f: impl for<'x> FnOnce(&mut Ddl<'x, 'x>) -> R) -> R {
+        let caller = self.ctx;
+        let _owner = AsOwner::new(caller.sess, owner);
+        let ctx = caller.resynced();
+        let mut d = moved!(self, &ctx, self.sql);
+        let r = f(&mut d);
+        *self = moved!(d, caller, self.sql);
+        ctx.take_input_notices();
+        caller.notices.borrow_mut().append(&mut ctx.notices.borrow_mut());
+        if ctx.processed.get() != 0 {
+            caller.processed.set(ctx.processed.get());
+        }
+        r
     }
 
     fn rv_schema(rv: &pb::RangeVar) -> Option<&str> {

@@ -1,6 +1,7 @@
 //! The executor: plans run as pull-based iterators over rows.
 
 pub mod agg;
+pub mod derive;
 pub mod dml;
 pub mod extsort;
 pub mod fasthash;
@@ -1853,7 +1854,7 @@ impl<'a> ExecCtx<'a> {
     /// `check`'s look at cancellation and the deadline, every 256th call.
     #[cold]
     #[inline(never)]
-    pub(super) fn check_now(&self) -> Result<()> {
+    pub(crate) fn check_now(&self) -> Result<()> {
         self.txn.borrow().check_cancel()?;
         if let Some(d) = self.deadline
             && Instant::now() > d

@@ -488,6 +488,8 @@ pub struct SessionState {
     pub local_addr: Cell<Option<std::net::SocketAddr>>,
     /// What the server log reads of the connection (addresses, line counters).
     pub log_conn: RefCell<crate::log::Conn>,
+    /// The indexes on expressions, judged whether a reader may compute them (`exec::derive`), by oid.
+    pub judged: RefCell<HashMap<u32, crate::exec::derive::Kept>>,
 }
 
 /// While alive, notices are collected instead of streamed (`SessionState::hold_notices`).
@@ -642,6 +644,7 @@ impl SessionState {
             peer: Cell::new(None),
             local_addr: Cell::new(None),
             log_conn: RefCell::default(),
+            judged: RefCell::default(),
         }
     }
 

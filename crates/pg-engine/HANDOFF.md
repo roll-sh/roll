@@ -49138,6 +49138,25 @@ The foreign key check into a partitioned table locks and reads only the partitio
 is right only because ATTACH and CREATE .. PARTITION OF now lock the tables that refer to the parent, SHARE ROW EXCLUSIVE
 (`partition_fks`, as CloneFkReferenced): keep the two together. tableoid and ctid in a SQL function's body are the row's own.
 
+**No function of an index's owner runs for a reader** (a369-0g3, 2026-12-26). SECURITY, both opened by a369-0e: a search structure or size
+model ran the owner's functions in the READER's session, so a reader's `pg_temp` view, or (bound before the switch) a function on the
+reader's or maintainer's search_path, ran as the table's owner; and a name only the writer's path finds failed the reader's statement.
+- Readers: an index's keys are computed again only where they are the same whoever computes them and whenever (`exec/derive.rs` `judge`):
+  columns, and pg_catalog's IMMUTABLE functions, operators and casts over built-in types, none that shows a setting (float8 or bytea as
+  text). For any other GIN, GiST, SP-GiST or BRIN index there is no structure: every row is read, the reader's own query computes the
+  expression, a size is an estimate. That is slow (a GIN index over the owner's my_tsv(title, body) isn't used) until such indexes store the
+  values the writers computed (a369-0i). btree and hash models read them back from their entries (`sizing::StoredEntries`).
+- Don't compute them "as the owner" somewhere safer: three tries (-0e, -0g twice) each had new holes, and wrong rows: a value depends on
+  the writer's settings, names, time and tables.
+- Commands work in a context made inside the owner's operation, binding included (`Ddl::as_owner`, `maintain::Operation`);
+  `check_bound_as_owner` refuses an expression bound elsewhere; a new index's names are qualified before its build (`qualify_index`).
+Also: an IMMUTABLE SQL function over a STABLE one isn't inlined (`immutable_unaccent` can be indexed); CREATE MATERIALIZED VIEW runs its query as
+stored; regconfig, regdictionary, regproc literals are stored qualified. Goldens `a369_index_names`, `a369_reader_values`,
+`a369_no_structure`; session_state.rs. `tests/immutable_functions.rs` runs every IMMUTABLE function under two sets of settings: pg_proc calls
+some IMMUTABLE that follow TimeZone (age of two timestamptz, timezone(text, ..)); one it finds goes on `derive::FOLLOW_SETTINGS`.
+- Open until a369-3a: DELETE and UPDATE compute a row's OLD index entry with the function as it is now. After replacing an index's function (or one
+  it calls), REINDEX before rows written under the old one are changed: else old entries stay (false duplicates, wrong index-only counts).
+
 **Maintenance of a table runs as its owner** (a369-0e, 2026-12-25). SECURITY: any login could become a superuser by waiting:
 a table with `CREATE STATISTICS ON (own_function(a))` was analyzed by autovacuum's worker, which connects as the bootstrap
 superuser and ran the function as that. Also a superuser's ANALYZE of such a table, and VACUUM FULL of one with an exclusion
@@ -49468,3 +49487,8 @@ roll's main (public, Apache-2.0) gets `crates/pg-engine`, `crates/pg-snowball`, 
 - Not on main, waiting for the same treatment: the direct conversions between BIG5 and EUC_TW / MULE_INTERNAL (big5.c is partly from lv, GPL) and geqo (Genitor's notice allows copies "for free distribution").
 - `tools/sync-main.py` carries the engine to main and main's own changes to it back here (its head says how; `test-sync-main.py`); `tools/main-differs.txt` lists where the two may differ.
 - The scripts remove containers with `docker rm -fv` (main's CI asks for it). The notes name no home directory; a compiled Python file is gone.
+unclean stop no model is kept, and the first statement that needs one lays it out from every row. That computed every index's keys, with the
+maintenance search_path: where an index's function finds another only by its writers' path (norm_mail -> trim_mail), every INSERT, UPDATE and DELETE
+failed, for good. Now btree and hash models read the stored entries (a369-0g3), and one whose values can't be computed isn't made
+(`derive::computing_failed`). A cancel, a timeout, no memory or disk still end the statement. ANALYZE and REINDEX fail as 18.6's do.
+Test `tests/index_functions.rs`.

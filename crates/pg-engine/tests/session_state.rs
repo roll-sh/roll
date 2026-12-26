@@ -587,6 +587,120 @@ fn panic_leaves_no_state() {
     assert!(problems.is_empty(), "{}", problems.join("\n\n"));
 }
 
+/// A search through an index and its size run none of the owner's functions, as in PostgreSQL, which reads the index's
+/// pages (`exec::derive`). (Nothing a statement does would end these.)
+#[test]
+fn a_readers_search_and_sizes_run_no_index_function() {
+    on_thread(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = engine_session(open_store(dir.path()), "b");
+        run(
+            &mut s,
+            "CREATE FUNCTION tags(int) RETURNS text[] LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RETURN ARRAY['x' || $1]; END $$;
+             CREATE FUNCTION tag(int) RETURNS text LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RETURN 'x' || $1; END $$;
+             CREATE TABLE t (a int, l int[]); CREATE INDEX t_g ON t USING gin (l, tags(a)); CREATE INDEX t_s ON t USING gin (tags(a));
+             CREATE INDEX t_b ON t (tag(a)); CREATE INDEX t_h ON t USING hash (tag(a)); CREATE INDEX t_p ON t USING gin (l) WHERE tag(a) <> 'x9';
+             INSERT INTO t VALUES (1, ARRAY[1]), (2, ARRAY[2]); BEGIN; TRUNCATE t; ROLLBACK;
+             CREATE OR REPLACE FUNCTION tags(int) RETURNS text[] LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN LOOP NULL; END LOOP; END $$;
+             CREATE OR REPLACE FUNCTION tag(int) RETURNS text LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN LOOP NULL; END LOOP; END $$;
+             SET enable_seqscan = off; SET statement_timeout = '20s'",
+        );
+        let out = run(&mut s, "SELECT a FROM t WHERE l @> ARRAY[2]; SELECT pg_total_relation_size('t') > 0, pg_relation_size('t_s') > 0, pg_relation_size('t_b'), pg_relation_size('t_h') > 0, pg_relation_size('t_p') > 0");
+        assert!(!out.contains("ERROR") && out.contains("\n2\n") && out.contains("16384"), "{out}");
+    });
+}
+
+/// Which indexes have a search structure made of their rows: those whose keys are the same whoever computes them, of the
+/// table's columns and PostgreSQL's own immutable functions (`exec::derive`). The rows found are the same either way.
+#[test]
+fn only_keys_that_are_the_same_for_everybody_are_computed_for_a_search() {
+    on_thread(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = engine_session(open_store(dir.path()), "b");
+        run(
+            &mut s,
+            "CREATE EXTENSION pg_trgm; CREATE TYPE en AS ENUM ('u', 'v'); CREATE DOMAIN dm AS text; CREATE TEXT SEARCH CONFIGURATION cfg (COPY = english); CREATE SCHEMA x;
+             CREATE FUNCTION inl(text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT pg_catalog.lower($1)'; CREATE FUNCTION pl(text) RETURNS text LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN pg_catalog.lower($1); END';
+             CREATE FUNCTION x.lower(text) RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT 'x' $$; CREATE FUNCTION x.cat(text, text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT $1';
+             CREATE OPERATOR x.|| (LEFTARG = text, RIGHTARG = text, FUNCTION = x.cat); CREATE OPERATOR @@@ (LEFTARG = text, RIGHTARG = text, FUNCTION = x.cat);
+             CREATE TABLE t (a int, t text, f float8, b bytea, j jsonb, e en, d dm);
+             INSERT INTO t SELECT g, 'Word' || g || ' text', g, 'x', jsonb_build_object('a', g), 'u', 'Dom' || g FROM generate_series(1, 40) g; SET enable_seqscan = off",
+        );
+        // (The names not qualified are looked up in x first.)
+        run(&mut s, "SET search_path = x, public, pg_catalog");
+        let cases = [
+            (true, "gin (to_tsvector('pg_catalog.english', t))", "to_tsvector('pg_catalog.english', t) @@ 'word7'::tsquery"),
+            (true, "gin ((ARRAY[pg_catalog.lower(t)]))", "ARRAY[pg_catalog.lower(t)] @> ARRAY['word7 text']"),
+            (true, "gin ((ARRAY[a::text, coalesce(t, '-')]))", "ARRAY[a::text, coalesce(t, '-')] @> ARRAY['7']"),
+            (true, "gin ((j -> 'a'))", "(j -> 'a') @> '7'"),
+            (true, "gin ((pg_catalog.lower(t) OPERATOR(pg_catalog.||) 'z') gin_trgm_ops)", "(pg_catalog.lower(t) OPERATOR(pg_catalog.||) 'z') LIKE '%word7 textz'"),
+            (true, "gist (int4range(a, a + 1))", "int4range(a, a + 1) && int4range(7, 8)"),
+            (true, "spgist (point(a, a))", "point(a, a) <@ box '((6.5,6.5),(7.5,7.5))'"),
+            (true, "gin (string_to_array(t, ' ')) WHERE pl(t) <> 'q'", "string_to_array(t, ' ') @> ARRAY['Word7'] AND pl(t) <> 'q'"),
+            (false, "gin ((ARRAY[inl(t)]))", "ARRAY[inl(t)] @> ARRAY['word7 text']"),
+            (false, "gin (pl(t) gin_trgm_ops)", "pl(t) LIKE '%word7 text'"),
+            (false, "gin ((ARRAY[lower(t)]))", "ARRAY[lower(t)] @> ARRAY['x'] AND a = 7"),
+            (false, "gin ((ARRAY[t || 'q']))", "ARRAY[t || 'q'] @> ARRAY['Word7 text']"),
+            (false, "gin ((ARRAY[t @@@ 'q']))", "ARRAY[t @@@ 'q'] @> ARRAY['Word7 text']"),
+            (false, "gin (to_tsvector('public.cfg', t))", "to_tsvector('public.cfg', t) @@ 'word7'::tsquery"),
+            (false, "gin ((ARRAY[f::text]))", "ARRAY[f::text] @> ARRAY['7']"),
+            (false, "gin ((ARRAY[a::text, b::text]))", "ARRAY[a::text, b::text] @> ARRAY['7']"),
+            (false, "gin ((ARRAY[e]))", "ARRAY[e] @> ARRAY['u'::en] AND a = 7"),
+            (false, "gin ((ARRAY[pg_catalog.lower(d)]))", "ARRAY[pg_catalog.lower(d)] @> ARRAY['dom7']"),
+        ];
+        let mut wrong = Vec::new();
+        for (kept, index, find) in cases {
+            let out = run(&mut s, &format!("CREATE INDEX i ON t USING {index}"));
+            assert!(!out.contains("ERROR"), "{out}");
+            let oids = run(&mut s, "SELECT 't'::regclass::oid::int8, 'i'::regclass::oid::int8");
+            let oids: Vec<u32> = oids.lines().nth(2).unwrap().split(" | ").map(|o| o.parse().unwrap()).collect();
+            let out = run(&mut s, &format!("SELECT a FROM t WHERE {find}"));
+            assert!(out.contains("\n7\n-- SELECT 1"), "{index}: {out}");
+            if pg_engine::exec::search::has_structure_for_test(&s.state.db, oids[0], oids[1]) != kept {
+                wrong.push(index);
+            }
+            run(&mut s, "DROP INDEX i");
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        run(&mut s, "RESET search_path; CREATE INDEX i ON t USING gin ((ARRAY[lower(t)]))");
+        let oids = run(&mut s, "SELECT 't'::regclass::oid::int8, 'i'::regclass::oid::int8");
+        let oids: Vec<u32> = oids.lines().nth(2).unwrap().split(" | ").map(|o| o.parse().unwrap()).collect();
+        let find = "SELECT a FROM t WHERE ARRAY[lower(t)] @> ARRAY['word7 text']";
+        assert!(run(&mut s, find).contains("\n7\n-- SELECT 1"));
+        assert!(pg_engine::exec::search::has_structure_for_test(&s.state.db, oids[0], oids[1]));
+        // While another session makes it, a reader waits for no longer than its timeout.
+        let st = s.state.db.watch.state(oids[0], pg_engine::txn::watch::slot(oids[1], false)).unwrap();
+        let making = st.lock();
+        run(&mut s, "SET statement_timeout = '200ms'");
+        let out = run(&mut s, find);
+        assert!(out.contains("canceling statement due to statement timeout"), "{out}");
+        drop(making);
+        assert!(run(&mut s, find).contains("\n7\n-- SELECT 1"));
+    });
+}
+
+/// An index on a function that reads a table has no search structure: what the table says changes without a write to the
+/// indexed one, and every row is computed as it is read. (18.6's index has what the function gave when the row was
+/// written, so it finds the row by "old" for ever.)
+#[test]
+fn an_index_function_that_reads_a_table_is_computed_for_every_search() {
+    on_thread(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = engine_session(open_store(dir.path()), "b");
+        run(
+            &mut s,
+            "CREATE TABLE cfg (v text); INSERT INTO cfg VALUES ('old');
+             CREATE FUNCTION tags(int) RETURNS text[] LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RETURN ARRAY[(SELECT v FROM public.cfg)]; END $$;
+             CREATE TABLE t (a int); CREATE INDEX t_g ON t USING gin (tags(a)); INSERT INTO t VALUES (1); SET enable_seqscan = off",
+        );
+        let search = |s: &mut Session, v: &str| run(s, &format!("SELECT count(*) FROM t WHERE tags(a) @> ARRAY['{v}']"));
+        assert!(search(&mut s, "old").contains("\n1\n"));
+        run(&mut s, "UPDATE cfg SET v = 'new'");
+        assert!(search(&mut s, "new").contains("\n1\n"));
+        assert!(search(&mut s, "old").contains("\n0\n"));
+    });
+}
+
 /// `Session::query_each`: a SELECT's rows reach the callback as the executor makes them
 /// (the rows before an error too), its result keeps only the tag; RETURNING's rows are
 /// collected as with `query`.

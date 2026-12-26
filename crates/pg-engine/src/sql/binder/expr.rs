@@ -8124,8 +8124,9 @@ impl Binder<'_, '_> {
                     // rules: `int DEFAULT 1.0`).
                     let to = p.1.clone();
                     let mismatch = |_: &DataType| Error::new(code::CANNOT_COERCE, "");
-                    self.coerce_with(e.clone(), &to, CastContext::Assignment, &mismatch)
-                        .unwrap_or(e)
+                    let e = self.coerce_with(e.clone(), &to, CastContext::Assignment, &mismatch).unwrap_or(e);
+                    self.mutable_default |= !e.is_immutable_after_planning();
+                    e
                 }
             };
             written.push(e.ty());
@@ -8812,7 +8813,10 @@ impl Binder<'_, '_> {
         let evaluated = at.is_some_and(|c| c.fold && matches!(c.at, SqlFnAt::Statement(_)));
         let skip = self.skip_procs;
         self.skip_procs |= evaluated;
+        let outside = std::mem::take(&mut self.mutable_default);
         let bound = self.in_sql_fn(&fdef, at, |b| b.scalar_fn_body(&fdef, &coerced));
+        let mutable_default = self.mutable_default;
+        self.mutable_default |= outside;
         self.skip_procs = skip;
         let (plan, cols) = match bound {
             Ok(x) => x,
@@ -8824,6 +8828,14 @@ impl Binder<'_, '_> {
                 return Ok(Expr::Call(func::display_def(&fdef), coerced, ret));
             }
             Err(e) => return Err(e),
+        };
+        // (inline_function: a function declared immutable whose body isn't stays a call, `immutable_unaccent` over
+        // the stable unaccent say. It looks before a call in the body has its defaults: one that isn't immutable is
+        // found once it is inlined.)
+        let truthful = fdef.volatility != 'i' || mutable_default || crate::sql::expr::body_immutable(&plan) != Some(false);
+        let at = match at {
+            Some(c) if !truthful && matches!(c.at, SqlFnAt::Inlining) => Some(SqlFnCall { at: SqlFnAt::Statement(1), fold: false, ..c }),
+            at => at,
         };
         // inline_function: the body's expression in place of the call, the arguments in
         // place of its parameters (so a CASE evaluates only the branch it takes).
@@ -8911,8 +8923,9 @@ impl Binder<'_, '_> {
         // evaluate_function: an immutable call over constants is its value (a composite one
         // a constant of its type). (One that fails runs, and fails, when executed.)
         // (Only a call the planner runs, not one it inlines over the constants; and not of
-        // a domain, whose constant would lose it.)
-        if at.is_some_and(|c| c.fold && matches!(c.at, SqlFnAt::Statement(_)))
+        // a domain, whose constant would lose it. Nor in a statement only analyzed: a view's.)
+        if !self.unplanned
+            && at.is_some_and(|c| c.fold && matches!(c.at, SqlFnAt::Statement(_)))
             && fdef.ret_domain.is_none()
             && let Expr::Subquery(s) = &sub
             && s.params.iter().all(|p| matches!(p, Expr::Const(..)))
