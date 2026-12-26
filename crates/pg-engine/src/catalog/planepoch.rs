@@ -22,6 +22,11 @@ pub struct Named {
     pub rels: Vec<u32>,
     /// It names the row type of a table or view, which goes with that.
     pub row_types: bool,
+    /// It has the body of an SQL function in it, wherever the call stands (a default, a trigger's WHEN, an
+    /// operator, a cast, an aggregate, a policy): a plan of its own, by the catalog it was bound over.
+    pub sql_bodies: bool,
+    /// A regclass constant of it names nothing yet: it is looked up when it runs, and is a constant once there is one.
+    pub absent: bool,
 }
 
 /// `f`, which binds a statement, and what else than the relations it locks it names.
@@ -36,6 +41,16 @@ pub fn note(oid: u32) {
     if oid >= super::FIRST_USER_OID {
         NAMED.with_borrow_mut(|n| n.iter_mut().for_each(|n| n.rels.push(oid)));
     }
+}
+
+/// A name looked up as a relation's is none.
+pub fn note_absent() {
+    NAMED.with_borrow_mut(|n| n.iter_mut().for_each(|n| n.absent = true));
+}
+
+/// The body of an SQL function was bound.
+pub fn note_sql_body() {
+    NAMED.with_borrow_mut(|n| n.iter_mut().for_each(|n| n.sql_bodies = true));
 }
 
 /// Type `ty` was found by its name.

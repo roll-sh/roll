@@ -862,7 +862,7 @@ pub enum PartTarget {
 }
 
 /// A partitioned insert target: the routing tree and the leaf partitions.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct PartRouting {
     pub router: PartRouter,
     /// The leaf partitions as they were when the statement was bound. The statement locks one when it
@@ -876,6 +876,14 @@ pub struct PartRouting {
     pub extra: LeafExtra,
     /// Names it among a statement's routings.
     pub id: u64,
+}
+
+/// (Without its name and its catalog's version, which each binding gives anew: plans are compared by this text.)
+impl std::fmt::Debug for PartRouting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let PartRouting { router, planned, check, extra, over: _, id: _ } = self;
+        f.debug_struct("PartRouting").field("router", router).field("planned", planned).field("check", check).field("extra", extra).finish()
+    }
 }
 
 /// What a statement adds to a leaf's own rules.
