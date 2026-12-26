@@ -24,7 +24,9 @@ impl Binder<'_> {
                     let g = c.generated.as_ref().expect("just seen");
                     let mut e = self.kept(&g.expr, "functional index")?;
                     // One of another type is changed on its way into the column.
-                    if matches!(e.kind, ExprKind::Const(_) | ExprKind::Slot(_)) || e.ty != c.ty.to_type()? {
+                    let ty = c.ty.to_type()?;
+                    let alike = e.ty.kind == ty.kind && e.ty.unsigned == ty.unsigned && e.ty.scale == ty.scale && e.ty.length <= ty.length && (!ty.is_string() || e.ty.collation == ty.collation);
+                    if matches!(e.kind, ExprKind::Const(_) | ExprKind::Slot(_)) || !alike {
                         continue;
                     }
                     e.change(&mut |e| if let ExprKind::Slot(n) = &mut e.kind { *n += first_slot });
