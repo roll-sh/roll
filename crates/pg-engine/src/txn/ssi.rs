@@ -305,12 +305,15 @@ impl State {
 impl Ssi {
     /// GetSerializableTransactionSnapshotInt: transaction `id` of backend `pid` took its
     /// snapshot. False: it needn't be tracked (read only, with no concurrent writable
-    /// serializable transaction).
+    /// serializable transaction). One past `pre_commit` still counts, prepared or in the middle
+    /// of its COMMIT (WritableSxactCount goes down as it ends, SxactIsCommitted comes then):
+    /// this snapshot doesn't see it, and what it wrote may be missing beside what it had read
+    /// before another one's commit.
     pub fn register(&self, id: u64, pid: i32, read_only: bool, snapshot_ts: u64) -> bool {
         let mut st = self.st.lock();
         let writable: Vec<u64> = st
             .active()
-            .filter(|(_, s)| !s.declared_ro && !s.doomed && !s.prepared)
+            .filter(|(_, s)| !s.declared_ro && !s.doomed)
             .map(|(i, _)| *i)
             .collect();
         if read_only && writable.is_empty() {

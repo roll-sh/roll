@@ -49953,3 +49953,10 @@ Open: `costs::eq_const_coll` compares a most common value with its spaces (an es
 existing row's key to a user without SELECT. Golden `a370_hidden_values`: 38 statements by a user with nothing, with SELECT on some columns, on the table, and under a policy, and 19 of an owner's, with FORCE ROW LEVEL SECURITY and without SELECT.
 A partition's DETACH shows them always, as 18.6 does. Another message with a key goes through one of the two.
 Different on purpose: ADD FOREIGN KEY by an owner under a forced policy. 18.6's check reads through the policy, finds no row and calls the constraint valid; ours reads the table and refuses.
+
+## A prepared serializable transaction is a concurrent writer to a READ ONLY one (agent 374, cand/a374-1, 2026-12-26; found by rv-a371-15)
+
+`Ssi::register` left out transactions past `pre_commit` when a READ ONLY transaction took its snapshot: with no other writer open the reader wasn't tracked at all, and a DEFERRABLE one didn't wait. 18.6 counts them
+until COMMIT PREPARED (WritableSxactCount, possibleUnsafeConflicts). A report on a closed batch that a prepared transaction still put a receipt in committed, and a second one after COMMIT PREPARED differed. `finish`
+already handles such a transaction's `possible_unsafe`. Every writer in the middle of its COMMIT was left out the same way. Spec `roll-prepared-reports` (needs max_prepared_transactions), tests/twophase.rs.
+Not cured by it: the races of the snapshot with the end of another transaction (cand/a374-2).
