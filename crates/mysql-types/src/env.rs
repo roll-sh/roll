@@ -51,6 +51,53 @@ pub struct SessionInfo {
     pub found_rows: u64,
 }
 
+/// What AES_ENCRYPT does: `aes-128-ecb`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AesMode {
+    /// Bytes of key: 16, 24 or 32.
+    pub key: usize,
+    pub mode: BlockMode,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockMode {
+    Ecb,
+    Cbc,
+    Cfb1,
+    Cfb8,
+    Cfb128,
+    Ofb,
+}
+
+impl Default for AesMode {
+    fn default() -> AesMode {
+        AesMode { key: 16, mode: BlockMode::Ecb }
+    }
+}
+
+impl AesMode {
+    pub fn parse(name: &str) -> Option<AesMode> {
+        let name = name.to_ascii_lowercase();
+        let (bits, mode) = name.strip_prefix("aes-")?.split_once('-')?;
+        let key = match bits {
+            "128" => 16,
+            "192" => 24,
+            "256" => 32,
+            _ => return None,
+        };
+        let mode = match mode {
+            "ecb" => BlockMode::Ecb,
+            "cbc" => BlockMode::Cbc,
+            "cfb1" => BlockMode::Cfb1,
+            "cfb8" => BlockMode::Cfb8,
+            "cfb128" => BlockMode::Cfb128,
+            "ofb" => BlockMode::Ofb,
+            _ => return None,
+        };
+        Some(AesMode { key, mode })
+    }
+}
+
 /// One statement's evaluation: the session's settings, its clock and its warnings.
 #[derive(Clone, Debug)]
 pub struct Env {
@@ -67,6 +114,8 @@ pub struct Env {
     pub max_allowed_packet: usize,
     pub group_concat_max_len: usize,
     pub default_week_format: u8,
+    /// `block_encryption_mode`
+    pub block_encryption: AesMode,
     /// The table a data-changing statement writes, for the errors that name it.
     pub table: String,
     /// The row it is at, for "at row N".
@@ -93,6 +142,7 @@ impl Default for Env {
             max_allowed_packet: 64 << 20,
             group_concat_max_len: 1024,
             default_week_format: 0,
+            block_encryption: AesMode::default(),
             table: String::new(),
             row: 1,
             info: SessionInfo::default(),

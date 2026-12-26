@@ -318,16 +318,12 @@ pub fn unify<'a>(types: impl IntoIterator<Item = &'a Type>, collation: Collation
     types.into_iter().cloned().reduce(|a, b| unify2(&a, &b, collation))
 }
 
+/// Digits before and after the point an exact number has at most.
 fn digits(t: &Type) -> (u32, u8) {
     match t.kind {
         Kind::Decimal => (t.length - t.scale as u32, t.scale),
-        Kind::TinyInt => (3, 0),
-        Kind::SmallInt => (5, 0),
-        Kind::MediumInt => (if t.unsigned { 8 } else { 7 }, 0),
-        Kind::Int => (10, 0),
-        Kind::Year => (4, 0),
         Kind::Bit => (20, 0),
-        _ => (if t.unsigned { 20 } else { 19 }, 0),
+        _ => (t.length.saturating_sub((!t.unsigned) as u32).max(1), 0),
     }
 }
 
@@ -356,14 +352,14 @@ fn unify2(a: &Type, b: &Type, collation: Collation) -> Type {
         }
         // The signed one must also hold the unsigned one's range.
         let (s, u) = if a.unsigned { (b, a) } else { (a, b) };
-        let rank = nullless(s.kind).max(nullless(u.kind) + 1);
-        return match rank {
-            2 => Type::new(Kind::SmallInt),
-            3 => Type::new(Kind::MediumInt),
-            4 => Type::new(Kind::Int),
-            5 => Type::new(Kind::BigInt),
-            _ => Type::decimal(20, 0),
+        let kind = match nullless(s.kind).max(nullless(u.kind) + 1) {
+            2 => Kind::SmallInt,
+            3 => Kind::MediumInt,
+            4 => Kind::Int,
+            5 => Kind::BigInt,
+            _ => return Type::decimal(20, 0),
         };
+        return Type { length: a.length.max(b.length), ..Type::new(kind) };
     }
     let exact = |t: &Type| t.is_integer() || t.kind == Kind::Decimal;
     if exact(a) && exact(b) {
@@ -375,7 +371,7 @@ fn unify2(a: &Type, b: &Type, collation: Collation) -> Type {
     }
     if a.is_numeric() && b.is_numeric() {
         // A FLOAT holds the integers of few digits.
-        let float = |t: &Type| t.kind == Kind::Float || t.is_integer() && digits(t).0.min(t.length) <= 7;
+        let float = |t: &Type| t.kind == Kind::Float || t.is_integer() && digits(t).0 <= 7;
         let decimals = if a.scale == NOT_FIXED || b.scale == NOT_FIXED { NOT_FIXED } else { a.scale.max(b.scale) };
         return Type { scale: decimals, ..Type::new(if float(a) && float(b) { Kind::Float } else { Kind::Double }) };
     }
@@ -392,8 +388,8 @@ fn unify2(a: &Type, b: &Type, collation: Collation) -> Type {
     let chars = |t: &Type| if t.is_blob() { t.length / t.charset().max_len() } else { cast::text_width(t) };
     let c = if a.is_string() && b.is_string() || !(a.is_binary() || b.is_binary()) { collation } else { Collation::BINARY };
     if a.is_blob() || b.is_blob() || a.kind == Kind::Json || b.kind == Kind::Json {
-        let bytes = [a, b].iter().map(|t| if t.is_blob() { t.length } else { cast::text_width(t).saturating_mul(c.charset().max_len()) }).max().unwrap_or(0);
-        return cast::text_type(bytes.min(u32::MAX - 3), c);
+        let bytes = [a, b].iter().map(|t| if t.kind == Kind::LongText { t.length } else { cast::text_width(t).saturating_mul(c.charset().max_len()) }).max().unwrap_or(0);
+        return if bytes > 65_535 { Type::string(Kind::LongText, bytes.min(u32::MAX - 3), c) } else { cast::text_type(bytes, c) };
     }
     // Characters of the other set, as bytes.
     let wide = |t: &Type| if c == Collation::BINARY && t.is_string() { chars(t).saturating_mul(t.charset().max_len()) } else { chars(t) };

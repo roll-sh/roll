@@ -1,5 +1,6 @@
 //! One tenant's database server, loaded.
 
+use crate::access::account::{Accounts, Directory};
 use crate::api::{Access, Asleep, Killer, Login};
 use crate::catalog::Schema;
 use crate::kept::Room;
@@ -23,6 +24,9 @@ pub struct Options {
     pub store: Arc<Store>,
     /// The tenant in the log: `mysql/<id>`. It exists already ([`Store::create`]).
     pub tenant: String,
+    /// The control plane's side of the database's users. Without one there are no passwords for users
+    /// made in SQL, and the logins that come are all its own ([`Access::Full`], [`Access::ReadOnly`]).
+    pub directory: Option<Arc<dyn Directory>>,
     /// The node's too, or its owner's share of that ([`Work::share`]): what all statements work in. The
     /// database gets a share of its own.
     pub work: Arc<Work>,
@@ -37,6 +41,7 @@ pub struct Engine {
     tenant: String,
     pub(crate) db: Db,
     pub(crate) catalog: Catalog,
+    pub(crate) accounts: Accounts,
     pub(crate) names: Arc<Names>,
     /// GET_LOCK's names, which have nothing to do with tables'.
     pub(crate) user_locks: Arc<Names>,
@@ -61,8 +66,9 @@ impl Engine {
     pub async fn open(options: Options) -> Result<Arc<Engine>> {
         let db = options.store.open(&options.tenant).await.map_err(from_store)?;
         let catalog = Catalog::new(db.clone());
+        let accounts = Accounts::new(db.clone(), options.directory);
         Ok(Arc::new(Engine {
-            work: options.work.database(), tenant: options.tenant, db, catalog,
+            work: options.work.database(), tenant: options.tenant, db, catalog, accounts,
             names: Arc::new(Names::new("Waiting for table metadata lock")),
             user_locks: Arc::new(Names::new("User lock")),
             processes: Processes::new(options.sleepers),
@@ -93,6 +99,12 @@ impl Engine {
     pub async fn wake(self: &Arc<Self>, mut asleep: Asleep, access: Access) -> Result<Session> {
         asleep.login.access = access;
         Session::wake(self.clone(), asleep).await
+    }
+
+    /// The control plane's users changed (one was made or deleted): they are read again. Sessions of
+    /// one that is gone end with their next statement; `mysql-server` closes those asleep.
+    pub fn users_changed(&self) {
+        self.accounts.forget();
     }
 
     /// The connections with a session here, awake.

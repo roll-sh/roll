@@ -134,9 +134,6 @@ impl Session {
         let held = self.lock_name(key.clone(), Mode::Use).await?;
         let r = self.engine.catalog.routine(&key).await?;
         let r = r.ok_or_else(|| Error::new(1305, format!("PROCEDURE {}.{} does not exist", n.schema, n.name)))?;
-        if self.login().access != crate::api::Access::Full {
-            return Err(Error::new(1370, format!("execute command denied to user '{}'@'%' for routine '{}'", self.login().user, r.full_name())));
-        }
         if r.params.len() != args.len() {
             return Err(crate::bind::wrong_arguments(&r, args.len()));
         }
@@ -210,9 +207,21 @@ impl Session {
                 returns: Some((returns, call.text.clone())), held: None,
             };
             let (id, rows) = (self.last_insert_id, self.row_count);
-            self.enter(entry, r.compiled()?, Frame::with(given)?)?;
-            let out = self.steps(&mut Answers::nobody("function")).await;
-            self.leave();
+            // In a view it is the view's definer who calls it.
+            let caller = call.by.as_ref().map(|by| self.rights.of_definer(&self.accounts, by)).transpose()?;
+            let before = caller.map(|c| std::mem::replace(&mut self.rights, c));
+            let entered = r.compiled().and_then(|p| self.enter(entry, p, Frame::with(given)?));
+            let out = match entered {
+                Ok(()) => {
+                    let out = self.steps(&mut Answers::nobody("function")).await;
+                    self.leave();
+                    out
+                }
+                Err(e) => Err(e),
+            };
+            if let Some(b) = before {
+                self.rights = b;
+            }
             (self.last_insert_id, self.row_count) = (id, rows);
             out?.ok_or_else(|| Error::new(1321, format!("FUNCTION {} ended without RETURN", r.name)))
         })
