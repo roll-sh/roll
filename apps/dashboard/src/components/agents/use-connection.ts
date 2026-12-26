@@ -3,6 +3,7 @@ import { codeShell } from "@/lib/code-shell";
 import { apiHost, loadError, STUCK_MS } from "@/lib/agents-load";
 import { getToken, subscribeToken } from "@/lib/code-token";
 import { signedInHandle } from "@/lib/accounts-session";
+import { isNo } from "@/lib/known";
 import { clientFor, DEMO_OWNER, type AgentsClient } from "@/lib/agents-client";
 import { httpServices, type AgentsServices } from "@/lib/agents-services";
 
@@ -137,6 +138,8 @@ export interface AgentsConnection {
   error: string | null;
   /** What would give it one: signing in, or an owner to work as (none exists yet). */
   need?: "sign-in" | "owner" | "pick";
+  /** The server answered that there are none for whoever asks, as on a roll without agents. */
+  none?: boolean;
   /** Signed in as admin: any owner can be shown (the owner switcher). */
   admin?: boolean;
   /** The lookup failed or hasn't answered: ask again (the note's Retry). */
@@ -191,7 +194,7 @@ export function useAgentsConnection({ owner: param, demo: isDemo = false }: { ow
         setConn({ client: clientFor(o), services: (http ??= httpServices()), error: null, admin: r.admin });
       } catch (e) {
         settled = true;
-        if (live) setConn({ client: null, services: null, ...loadError(e), retry });
+        if (live) setConn({ client: null, services: null, ...loadError(e), none: isNo(e), retry });
       }
     })();
     return () => {

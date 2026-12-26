@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type RefObject } from "react";
 import { subscribeToken } from "./code-token";
 
 /**
@@ -39,6 +39,19 @@ function keep(part: string, place: Place) {
 
 /** What a part was `of` the last time in this browser: undefined where it wasn't there yet or isn't known. */
 export const lastOf = (part: string): string | undefined => kept()[part]?.of;
+/** Whether it may come: only what had nothing to show the last time gets no place. */
+export const mayCome = (part: string): boolean => kept()[part]?.h !== 0;
+
+/**
+ * For the server's HTML, right behind such a part of `<view>/<name>`: gives it its place before the page is drawn,
+ * which its own code would do only once that's here. The view is the one `lib/org-scope.ts` keeps.
+ */
+export const placeScript = (name: string, first: number) =>
+  `try{(function(s,u){var p=(JSON.parse(s.getItem("${KEPT}"))||{})[(s.getItem("roll.app.scope")||"personal")+"/${name}"];if(!p||p.h)u.style.height=(p&&[0,p.w].includes(u.offsetWidth)?p.top||p.h:${first})+"px"})(localStorage,document.currentScript.previousElementSibling)}catch(e){}`;
+
+const never = () => () => {};
+/** While the page is still as the server drew it, which knows nothing of this browser: not the last visit, nor whose Home it was. */
+export const useEarly = () => useSyncExternalStore(never, () => false, () => true);
 
 /** Each of them where it stands: what has stood for a second isn't pushed aside by what comes in later, which is put behind it. */
 export function useInPlace<T extends { key: string }>(all: readonly T[]): T[] {
@@ -57,15 +70,23 @@ export function useInPlace<T extends { key: string }>(all: readonly T[]): T[] {
  * Keeps a part of the page in its place while it's read, so nothing under it moves once it's here:
  * it's as high as the last time in this browser, where the page is as wide and the part is `of` as
  * much, and what comes in never makes it lower than what stood there. What had nothing to show the
- * last time gets no place. `says`: what's in it, where more of that may come and still fit in its place.
+ * last time gets no place, unless it was `of` something else. `says`: what's in it, where more of that may come and still fit in its place. `first`: how
+ * high most of them are, for one that was never here. When nothing comes, that room goes with the visit.
  */
-export function usePlace<E extends HTMLElement = HTMLElement>(part: string, is: Is, of = "", says = ""): RefObject<E | null> {
+export function usePlace<E extends HTMLElement = HTMLElement>(part: string, is: Is, of = "", says = "", first = 0): RefObject<E | null> {
   const el = useRef<E>(null);
-  const stood = useRef<{ part: string; w: number; h: number; /** Without the place kept for it. */ own: number }>(undefined);
+  const early = useEarly();
+  const stood = useRef<{ part: string; w: number; h: number; /** Without the place kept for it. */ own: number; /** Some of it was still to come. */ waits: boolean }>(undefined);
   useLayoutEffect(() => {
     const at = el.current;
+    if (early) return;
     if (is === "none") keep(part, { of, w: 0, h: 0 });
-    if (!at || is === "none") return;
+    if (!at) return;
+    if (is === "none") {
+      const { current: was } = stood;
+      if (was?.waits && was.part === part) at.style.minHeight = `${was.h}px`;
+      return;
+    }
     let most = { w: 0, h: 0 };
     const lay = () => {
       const { style } = at;
@@ -74,12 +95,13 @@ export function usePlace<E extends HTMLElement = HTMLElement>(part: string, is: 
       const last = kept()[part];
       const same = !!last && last.of === of && last.w === w;
       const before = stood.current?.part === part && stood.current.w === w ? stood.current : undefined;
-      const room = last?.top ?? last?.h ?? 0;
+      const gone = !!last && !last.h && last.of === of;
+      const room = same ? (last.top ?? last.h) : gone ? 0 : first;
       if (is === "grey") {
-        if (last && !last.h) style.display = "none";
-        else if (same) [style.height, style.overflow] = [`${room}px`, "hidden"];
+        if (gone) style.display = "none";
+        else if (room) [style.height, style.overflow] = [`${room}px`, "hidden"];
       } else if (is === "partly") {
-        if (same && room > h) style.minHeight = `${room}px`;
+        if (room > h) style.minHeight = `${room}px`;
       } else {
         // As high as it got at this width: a narrower window's is another height.
         most = { w, h: most.w === w ? Math.max(most.h, h) : h };
@@ -87,27 +109,30 @@ export function usePlace<E extends HTMLElement = HTMLElement>(part: string, is: 
         const top = Math.max(before?.own ?? 0, same && last.h === most.h ? room : 0);
         if (is === "here") keep(part, { of, ...most, ...(top > most.h && { top }) });
         // How high it was on the way counts once: what goes away after that takes its room with it.
-        if (is === "here" && before) before.own = 0;
+        if (is === "here" && before) [before.own, before.waits] = [0, false];
         if (before && before.h > h) style.minHeight = `${before.h}px`;
         return;
       }
-      stood.current = { part, w, h: at.offsetHeight, own: is === "partly" ? Math.max(before?.own ?? 0, h) : 0 };
+      stood.current = { part, w, h: at.offsetHeight, own: is === "partly" ? Math.max(before?.own ?? 0, h) : 0, waits: true };
     };
     lay();
     // Its width changes with the window, and with what's beside the page.
     const seen = new ResizeObserver(lay);
     seen.observe(at);
     return () => seen.disconnect();
-  }, [part, is, of, says]);
+  }, [early, part, is, of, says, first]);
   return el;
 }
 
 /**
  * The place of a part whose lines come one by one (`says`: all of them so far), the last asked for once
  * `all` is there: those get two seconds. Another part shown instead (its view was switched to) has its own two.
+ * `first`: how high most are, for one that was never here and that has lines to come.
  */
-export function useLinesPlace<E extends HTMLElement = HTMLElement>(part: string, says: string, all: boolean): RefObject<E | null> {
+export function useLinesPlace<E extends HTMLElement = HTMLElement>(part: string, says: string, all: boolean, first = 0): RefObject<E | null> {
   const [had, set] = useState(all ? part : null);
+  const [came, setCame] = useState({ part, all });
+  if (came.part !== part) setCame({ part, all });
   const settled = had === part;
   useEffect(() => {
     // Left, so coming back starts anew.
@@ -116,5 +141,5 @@ export function useLinesPlace<E extends HTMLElement = HTMLElement>(part: string,
     const id = setTimeout(() => set(part), 2_000);
     return () => clearTimeout(id);
   }, [all, had, part]);
-  return usePlace<E>(part, says ? (settled ? "here" : "partly") : settled ? "none" : "grey", "", says);
+  return usePlace<E>(part, says ? (settled ? "here" : "partly") : settled ? "none" : "grey", "", says, came.all ? 0 : first);
 }

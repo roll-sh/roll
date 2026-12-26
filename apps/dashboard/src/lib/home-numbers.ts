@@ -28,6 +28,8 @@ export interface Numbers {
   /** Oldest first, ending today. */
   days: NumbersDay[];
   models: { model: string; tokens: number }[];
+  /** Everybody's usage was read, so a 0 is one. */
+  whole: boolean;
 }
 
 export type Metric = "runs" | "tokens" | "landed";
@@ -39,11 +41,11 @@ export const METRICS: { key: Metric; label: string }[] = [
 export const valueOf = (d: NumbersDay, m: Metric) => (m === "landed" ? d.landed + d.byAgents : d[m]);
 
 /** The profiles as one set of days; `mine` is the viewer's own, whose landings count. */
-export function numbersOf(profiles: readonly OwnerProfile[], mine: OwnerProfile | null, today: number): Numbers {
+export function numbersOf(profiles: readonly (OwnerProfile | null)[], mine: OwnerProfile | null, today: number): Numbers {
   const days = Array.from({ length: SPAN }, (_, i): NumbersDay => ({ day: today - SPAN + 1 + i, runs: 0, tokens: 0, landed: 0, byAgents: 0 }));
   const models = new Map<string, number>();
   for (const p of profiles) {
-    if (!p.usage) continue;
+    if (!p?.usage) continue;
     // Both end today.
     const from = p.usage.days.length - SPAN;
     days.forEach((d, i) => {
@@ -60,7 +62,7 @@ export function numbersOf(profiles: readonly OwnerProfile[], mine: OwnerProfile 
       d.landed = mine.contributions.landings[i] ?? 0;
       d.byAgents = mine.contributions.agent_landings[i] ?? 0;
     }
-  return { days, models: [...models].map(([model, tokens]) => ({ model, tokens })).sort((a, b) => b.tokens - a.tokens) };
+  return { days, models: [...models].map(([model, tokens]) => ({ model, tokens })).sort((a, b) => b.tokens - a.tokens), whole: profiles.every((p) => p?.usage) };
 }
 
 export const sum = (v: readonly number[]) => v.reduce((a, b) => a + b, 0);
@@ -93,7 +95,7 @@ export function useNumbers(owners: readonly string[], me: string | null): Heard<
     read: async () => {
       const { codeApi } = await import("./code-api");
       const read = await ofEach(owners, (o) => codeApi.ownerProfile(o));
-      return read && numbersOf(read.filter((p) => p !== null), read[owners.indexOf(me ?? "")] ?? null, today());
+      return read && numbersOf(read, read[owners.indexOf(me ?? "")] ?? null, today());
     },
   });
 }

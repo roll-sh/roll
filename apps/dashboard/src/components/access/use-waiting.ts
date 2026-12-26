@@ -3,7 +3,7 @@ import type { Approval, Elevation } from "@/lib/access-api";
 import { approvalsApi } from "@/lib/access-approvals";
 import { useSession } from "@/lib/accounts-session";
 import { usePreviewAsks, useSecretAsks } from "@/lib/home-waiting";
-import { setKnown, useKnown } from "@/lib/known";
+import { allOf, answerOf, setKnown, useKnown } from "@/lib/known";
 import { callQuiet } from "@/lib/roll-api";
 import { useMayManage } from "./use-access";
 
@@ -51,9 +51,11 @@ export function useWaiting(every = 5000) {
   const session = useSession();
   const me = session.status === "signed_in" ? session.user : undefined;
   const person = !!me && !me.admin;
-  const heard = useKnown<Approval[]>(useMayManage() ? REQUESTS : null, { every, read: () => approvalsApi.approvals("pending") });
+  const may = useMayManage();
+  const heard = useKnown<Approval[]>(may ? REQUESTS : null, { every, person: true, read: () => approvalsApi.approvals("pending") });
   // An admin's requests have everybody's asks for a role in them.
-  const asks = useKnown<Elevation[]>(person ? ASKS : null, { every: 30_000, read: () => callQuiet(ASKS) }).value;
+  const roles = useKnown<Elevation[]>(person ? ASKS : null, { every: 30_000, person: true, read: () => callQuiet(ASKS) });
+  const asks = roles.value;
   const [requests, others] = useMemo(() => {
     const all = new Map([...(asks ?? []).map(asRequest), ...(heard.value ?? [])].map((a) => [a.id, a]));
     const done = (a: Approval) => !!me && ((a.method === "ELEVATE" && a.grant_id === `session:${me.id}`) || !!a.approved_by?.includes(me.id));
@@ -62,5 +64,7 @@ export function useWaiting(every = 5000) {
   const secrets = useSecretAsks();
   const previews = usePreviewAsks();
   const count = [...secrets, ...previews].reduce((n, p) => n + p.asks.length, requests.length);
-  return { requests, others, secrets, previews, count, known: heard.value !== undefined, error: heard.error, again: heard.again };
+  // Of `requests` alone: whether a project's secrets and previews were heard is lib/home-waiting.ts's to say.
+  const said = allOf(may ? answerOf(heard) : "here", session.status === "loading" ? "coming" : person ? answerOf(roles) : "here");
+  return { requests, others, secrets, previews, count, said, known: heard.value !== undefined, error: heard.error, again: heard.again };
 }

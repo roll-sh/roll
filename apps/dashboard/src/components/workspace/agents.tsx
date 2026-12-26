@@ -1,5 +1,7 @@
+import { useEffect, useState } from "react";
 import type { AgentsData } from "@/lib/agents-store";
 import type { Thread } from "@/lib/agents-api";
+import { type Answer, isNo } from "@/lib/known";
 import { useAgentsSnapshot, useHold } from "../agents/use-agents";
 import { useAgentsConnection, useDemoParam } from "../agents/use-connection";
 
@@ -7,11 +9,30 @@ import { useAgentsConnection, useDemoParam } from "../agents/use-connection";
  * The agents where the work is (docs/code/agents.md): how many work on Home, in the sidebar and
  * in a project (the threads in agent projects whose repository the project holds).
  */
-export function useAgents(): AgentsData | null {
+export const useAgents = (): AgentsData | null => useHeard().data;
+
+/** Those, and whether they were heard. Nobody has any where there's no owner to have them, and on a roll without agents. */
+function useHeard(): { data: AgentsData | null; said: Answer; retry?: () => void } {
   // On `?demo` the header's agents are the demo owner's: the sidebar and Home show the same ones.
   const conn = useAgentsConnection({ demo: useDemoParam() });
   useHold(conn.client);
-  return useAgentsSnapshot(conn.client)?.data ?? null;
+  const snap = useAgentsSnapshot(conn.client);
+  const none = conn.need || conn.none || isNo({ status: snap?.errorStatus });
+  const said = snap?.loaded || none ? "here" : conn.error || snap?.error ? "lost" : "coming";
+  return { data: snap?.data ?? null, said, retry: conn.retry };
+}
+
+/** For Home's sentence: whose they are is looked up again where that failed. They're lost until they're here, and so is what doesn't answer. */
+export function useAgentsSaid(): { data: AgentsData | null; said: Answer } {
+  const { data, said, retry } = useHeard();
+  const [lost, lose] = useState(false);
+  useEffect(() => {
+    if (said !== "coming") lose(said === "lost");
+    if (said === "here") return;
+    const id = setTimeout(() => (said === "lost" ? retry?.() : lose(true)), said === "lost" ? 30_000 : 15_000);
+    return () => clearTimeout(id);
+  }, [said, retry]);
+  return { data, said: said === "coming" && lost ? "lost" : said };
 }
 
 const ORDER: Record<Thread["status"], number> = { waiting: 0, running: 1, starting: 1, error: 2, idle: 3 };

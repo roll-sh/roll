@@ -7,6 +7,7 @@ import type { Attention } from "@/lib/home-overview";
 import { NOTHING, useNeedsYou, type Waiting } from "@/lib/home-waiting";
 import { useKnown } from "@/lib/known";
 import { toneOf } from "@/lib/look";
+import { toFix as open } from "@/lib/secrets-health";
 import { isViewerAdmin, useViewer } from "@/lib/viewer";
 import type { WorkspaceProject } from "@/lib/workspace-api";
 import { missing, resourceKey, withProvisioning } from "@/lib/workspace-resources";
@@ -146,7 +147,7 @@ export function tellSecrets(project: string, n: number, syncs: number, at: numbe
 type Count = typeof import("../resource/secrets/syncs").toDoNow;
 const FINDINGS = "/v1/secrets/findings";
 /** What Health found in every project, asked once for all of them, and again every five minutes while somebody looks. `every: 0` hears it anew when its page opens. */
-export const useFindings = (every = 300_000) => useKnown<ProjectFindings[]>(FINDINGS, { every, read: () => read(FINDINGS) });
+export const useFindings = (every = 300_000) => useKnown<ProjectFindings[]>(FINDINGS, { every, person: true, read: () => read(FINDINGS) });
 
 /**
  * The newer of the two: what its canvas counted, or what Health found since, with the syncs only the canvas knows of.
@@ -155,7 +156,9 @@ export const useFindings = (every = 300_000) => useKnown<ProjectFindings[]>(FIND
 export function secretsOf(project: string, canvas: Counted | undefined, found: { value?: readonly ProjectFindings[]; at: number }, count: Count | undefined, now = Date.now()): Secrets {
   const all = !!canvas && now - canvas.at < FRESH;
   const mine = found.value?.find((f) => f.project === project)?.findings ?? [];
-  if (!found.value || (canvas && canvas.at >= found.at) || (mine.length && !count)) return { n: canvas?.n ?? 0, all };
+  if (!found.value || (canvas && (canvas.at >= found.at || (mine.length && !count)))) return { n: canvas?.n ?? 0, all };
+  // What counts them is on its way: that there are some is known.
+  if (mine.length && !count) return { n: open(mine).length, all: false };
   return { n: (mine.length ? count!(mine, { syncs: [], kinds: [] }).bad.length : 0) + (canvas?.syncs ?? 0), all };
 }
 

@@ -144,7 +144,7 @@ asks for them.
 - The sidebar keeps it short ("Projects didn't load. Try again"; the full reason is in its
   tooltip and on the page).
 - When rolld goes away while a page is open, the page keeps what it last loaded, and the shell says
-  so once under the header: "Can't reach rolld at …. Trying again."
+  so once under the header: "Can't reach roll. Trying again.", with the address where it isn't roll.sh's.
   That's Linear's offline line. `lib/reach.ts` is fed by every API client's requests (`reaching`):
   `roll-api`, roll code, queues, tasks, storage and secrets. A failed connection marks rolld
   unreachable and any answer clears it. The line waits 2 s, so a blip never flashes.

@@ -10,7 +10,7 @@
 
 import { useEffect, useSyncExternalStore } from "react";
 import type { Repo } from "./code-api";
-import { forgetKnown } from "./known";
+import { forgetScope } from "./known";
 import { orgsApi, type Org } from "./orgs-api";
 import type { WorkspaceProject } from "./workspace-api";
 import { placedIn, resourceKey } from "./resource-key";
@@ -72,7 +72,7 @@ export function setScope(scope: Scope) {
   } catch {
     // No storage (a private window): the context lasts until the page closes.
   }
-  forgetKnown();
+  forgetScope();
   set({ scope });
 }
 

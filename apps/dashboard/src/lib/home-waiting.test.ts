@@ -2,7 +2,7 @@
 import { expect, it, vi } from "vitest";
 import type { OpenAlert } from "./apps-api";
 import { act, renderHook, waitFor } from "@testing-library/react";
-import { approvalPills, askNeedsYou, invitePills, pills, refreshNeedsYou, reviewPills, useInviteAsks, useNeedsYou, waitingOf } from "./home-waiting";
+import { approvalPills, askNeedsYou, invitePills, pills, refreshNeedsYou, reviewPills, useInviteAsks, useNeedsYou, useReviews, waitingOf } from "./home-waiting";
 import { ApiError, callQuiet } from "./roll-api";
 import { secretAsksAt } from "./secrets-waiting";
 import type { Preview } from "./previews-api";
@@ -105,6 +105,21 @@ it("says what waits on your review", () => {
   ]);
 });
 
+it("says no review that was given in the meantime to somebody who comes back to Home", async () => {
+  let waits = [{ repo: "acme/web", change: "chg_7", number: 7, title: "Change 7", required: false, requested_at: 7 }];
+  vi.mocked(callQuiet).mockImplementation(async () => waits as never);
+  const visit = () => renderHook(() => useReviews().value?.length);
+  const first = visit();
+  await waitFor(() => expect(first.result.current).toBe(1));
+  first.unmount();
+  waits = [];
+  const now = Date.now;
+  const later = vi.spyOn(Date, "now").mockImplementation(() => now() + 5_000);
+  const { result } = visit();
+  await waitFor(() => expect(result.current).toBe(0));
+  later.mockRestore();
+});
+
 /** The top bar says "4 waiting": its four are in Home's list, and in the number above it. */
 it("says every request that waits for a yes, and counts each once", () => {
   const ask = (id: string) => ({ id, text: `cursor wants to delete ${id}`, href: `/ask/${id}` });
@@ -130,5 +145,5 @@ it("says an organisation's invite too, and one kind where the other can't be rea
     throw new Error("no");
   });
   const { result } = renderHook(() => useInviteAsks());
-  await waitFor(() => expect(invitePills(result.current).map((p) => p.text)).toEqual(["You're invited to acme as member"]));
+  await waitFor(() => expect(invitePills(result.current.invites).map((p) => p.text)).toEqual(["You're invited to acme as member"]));
 });

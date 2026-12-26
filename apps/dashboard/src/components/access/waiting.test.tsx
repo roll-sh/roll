@@ -7,7 +7,8 @@ import { answerHref, asksToBe } from "@/lib/access-approvals";
 import { forgetKnown } from "@/lib/known";
 import type { WorkspaceState } from "@/lib/workspace-store";
 import { Approvals } from "./approvals";
-import { useCounted, WaitingApprovals } from "./waiting";
+import { useWaiting } from "./use-waiting";
+import { WaitingApprovals } from "./waiting";
 
 const pending = vi.hoisted(() => ({ list: [] as object[] }));
 const approve = vi.fn(async (_id: string) => ({}));
@@ -58,7 +59,7 @@ const hand = (n: number) => screen.findByRole("button", { name: new RegExp(`^${n
 /** The top bar's waiting badge opens the requests, to approve or deny them right there. */
 describe("waiting approvals", () => {
   it("tells Home the ones it counts, without the one that was just answered", async () => {
-    const Home = () => <p>{useCounted().map((a) => a.id).join()} on Home</p>;
+    const Home = () => <p>{useWaiting().requests.map((a) => a.id).join()} on Home</p>;
     render(<><WaitingApprovals /><Home /></>);
     expect(await screen.findByText("apr_1,apr_2 on Home")).toBeTruthy();
     await userEvent.click(await hand(2));
@@ -124,7 +125,7 @@ describe("waiting approvals", () => {
     pending.list = [];
     elevations.push({ ...lee, id: "apr_1" });
     there.secrets = [{ project: shop, asks: secrets }];
-    const Home = () => <p>{useCounted().length} on Home</p>;
+    const Home = () => <p>{useWaiting().requests.length} on Home</p>;
     at.pathname = "/dashboard/projects/prj_loyalty";
     const loyalty = render(<><WaitingApprovals /><Home /></>);
     expect(await screen.findByText("1 on Home")).toBeTruthy();

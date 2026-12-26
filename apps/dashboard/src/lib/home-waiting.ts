@@ -8,15 +8,16 @@
  * (`components/access/waiting.tsx`), which Home names too, and bots are the sidebar's.
  */
 
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 import { useSession } from "./accounts-session";
 import type { OpenAlert } from "./apps-api";
 import type { Attention } from "./home-overview";
+import { allOf, type Answer, answerOf, isNo, setKnown, useKnown } from "./known";
 import { useOrgs } from "./org-scope";
 import type { OrgInvite } from "./orgs-api";
 import { needsYou } from "./preview-filter";
 import type { Preview } from "./previews-api";
-import { ApiError, callQuiet } from "./roll-api";
+import { callQuiet } from "./roll-api";
 import { mayApprove, secretAsks, secretAsksAt, type SecretAsk } from "./secrets-waiting";
 import type { Invite, ResourceKind, WorkspaceProject } from "./workspace-api";
 import { useWorkspace } from "./workspace-store";
@@ -93,6 +94,17 @@ const listeners = new Set<() => void>();
 let seen: Set<string> | null = null;
 const EMPTY: ReadonlyMap<string, Waiting> = new Map();
 
+/** Whether what's asked here was heard of every project, by what Home calls it. */
+export type NeedsSaid = Readonly<Record<"Alerts" | "Previews" | "Requests", Answer>>;
+const UNSAID: NeedsSaid = { Alerts: "coming", Previews: "coming", Requests: "coming" };
+let said = UNSAID;
+/** The same for each project, once it was heard or failed before it ever was. */
+const answers = new Map<string, Answer>();
+const answered = (of: keyof NeedsSaid, project: string, ok: boolean) => void ((ok || !answers.has(`${of} ${project}`)) && answers.set(`${of} ${project}`, ok ? "here" : "lost"));
+const saidOf = (of: keyof NeedsSaid, who: (typeof asked)[number][]) => allOf(...who.map((a) => answers.get(`${of} ${a.project.id}`) ?? "coming"));
+/** One list. A no has nothing waiting, and one that failed isn't known. */
+const listAt = <T>(path: string) => callQuiet<T[]>(path).catch((e: unknown) => (isNo(e) ? [] : undefined));
+
 async function load(): Promise<void> {
   const mine = ++generation;
   const projects = asked.filter((a) => a.runs).map((a) => a.project);
@@ -100,12 +112,14 @@ async function load(): Promise<void> {
   const each = await Promise.all(
     projects.map(async (p): Promise<[string, Waiting]> => {
       const id = encodeURIComponent(p.id);
-      // A product this rolld doesn't run, or a call that fails, says nothing.
-      const [alerts, previews] = await Promise.all([
-        callQuiet<OpenAlert[]>(`/v1/apps/projects/${id}/alerts`).catch(() => []),
-        previewed ? callQuiet<Preview[]>(`/v1/previews?project=${id}`).catch(() => []) : [],
-      ]);
-      return [p.id, waitingOf(alerts, previews)];
+      const [alerts, previews] = await Promise.all([listAt<OpenAlert>(`/v1/apps/projects/${id}/alerts`), previewed ? listAt<Preview>(`/v1/previews?project=${id}`) : []]);
+      if (mine === generation) {
+        answered("Alerts", p.id, !!alerts);
+        answered("Previews", p.id, !!previews);
+      }
+      // One that failed says nothing new, so what was heard last stays.
+      const [was, now] = [heard.get(p.id) ?? NOTHING, waitingOf(alerts ?? [], previews ?? [])];
+      return [p.id, { ...now, ...(!alerts && { alerts: was.alerts }), ...(!previews && { looks: was.looks, previews: was.previews }) }];
     }),
   );
   if (mine !== generation) return;
@@ -124,8 +138,10 @@ async function loadAsks(only?: ReadonlySet<string>): Promise<void> {
   await Promise.all(
     ids.map(async (id) => {
       // One that failed says nothing new, so what was heard last stays. Somebody who may not read it any more has nothing waiting.
-      const said = await secretAsks(id).catch((e: unknown) => (e instanceof ApiError && [401, 403, 404].includes(e.status) ? [] : undefined));
-      if (said && asking.get(id) === mine) asks.set(id, said);
+      const got = await secretAsks(id).catch((e: unknown) => (isNo(e) ? [] : undefined));
+      if (asking.get(id) !== mine) return;
+      answered("Requests", id, !!got);
+      if (got) asks.set(id, got);
     }),
   );
   if (ids.length) say();
@@ -133,6 +149,8 @@ async function loadAsks(only?: ReadonlySet<string>): Promise<void> {
 
 function say() {
   state = new Map(asked.map(({ project: { id }, approves }) => [id, { ...(heard.get(id) ?? NOTHING), asks: (approves && asks.get(id)) || [] }]));
+  const runs = asked.filter((a) => a.runs);
+  said = { Alerts: saidOf("Alerts", runs), Previews: saidOf("Previews", runs), Requests: saidOf("Requests", asked.filter((a) => a.approves)) };
   listeners.forEach((l) => l());
 }
 
@@ -151,9 +169,14 @@ export function askNeedsYou(projects: WorkspaceProject[], off?: ReadonlySet<Reso
   asked = next;
   // Another set of projects: their alerts aren't new, only learned.
   seen = null;
-  if (next.length) return Promise.all([load(), loadAsks(asksAt ? new Set(next.filter((a) => !asks.has(a.project.id)).map((a) => a.project.id)) : undefined)]).then(() => {});
+  if (next.length) {
+    // Of a new one nothing was heard yet.
+    say();
+    return Promise.all([load(), loadAsks(asksAt ? new Set(next.filter((a) => !asks.has(a.project.id)).map((a) => a.project.id)) : undefined)]).then(() => {});
+  }
   generation++;
   heard = EMPTY;
+  answers.clear();
   asks.clear();
   asksAt = 0;
   say();
@@ -181,6 +204,7 @@ function tell(projects: WorkspaceProject[]) {
 const tick = () => {
   if ((document.visibilityState === "visible" || mayNotify()) && asked.length && Date.now() - loadedAt >= EVERY_MS) void load();
   if (Date.now() - asksAt >= ASKS_EVERY_MS) void loadAsks();
+  else if (said.Requests === "lost") void loadAsks(new Set(asked.flatMap(({ project: { id } }) => (answers.get(`Requests ${id}`) === "here" ? [] : [id]))));
 };
 /** The tab is in front again. Somebody who only goes back and forth doesn't ask each time. */
 const back = () => {
@@ -215,6 +239,8 @@ export function useNeedsYou(): ReadonlyMap<string, Waiting> {
   }, [ws.status, ws.projects, ws.off, me, orgs]);
   return useSyncExternalStore(subscribe, () => state, () => EMPTY);
 }
+/** Whether all of that was heard, for a page that also says when nothing waits. Read beside `useNeedsYou`, which asks. */
+export const useNeedsSaid = (): NeedsSaid => useSyncExternalStore(subscribe, () => said, () => UNSAID);
 
 // ── what waits for a yes ──
 
@@ -271,23 +297,17 @@ export function reviewPills(asks: ReviewAsk[]): Attention[] {
   return rest.length ? [...first, { key: "review:more", tone: "accent", n: rest.length, text: `${plural(rest.length, "more pull request waits", "more pull requests wait")} on your review`, href: href(rest[0]) }] : first;
 }
 
-/** What waits on your review, read when Home opens and when its tab comes back. Nothing while it
- *  loads, for someone roll code doesn't know, or when the call fails. */
-export function useReviewAsks(): ReviewAsk[] {
-  const [asks, setAsks] = useState<ReviewAsk[]>([]);
-  useEffect(() => {
-    let live = true;
-    const read = () => void callQuiet<ReviewAsk[]>("/v1/code/review-requests").then((a) => live && setAsks(a), () => {});
-    read();
-    const back = () => document.visibilityState === "visible" && read();
-    document.addEventListener("visibilitychange", back);
-    return () => {
-      live = false;
-      document.removeEventListener("visibilitychange", back);
-    };
-  }, []);
-  return asks;
+/** What comes from other people: asked again each time somebody comes to it, as it may be done by then, and every five minutes while it's on screen (sooner where it couldn't be read). */
+function useTheirs<T>(path: string) {
+  const ask = { person: true, read: () => callQuiet<T>(path) };
+  useKnown<T>(path, ask);
+  return useKnown<T>(path, { ...ask, every: 5 * EVERY_MS });
 }
+/** What waits on your review, with whether it was heard. */
+export const useReviews = () => useTheirs<ReviewAsk[]>("/v1/code/review-requests");
+const NONE: ReviewAsk[] = [];
+/** Those alone: nothing while it loads, for someone roll code doesn't know, or when the call fails. */
+export const useReviewAsks = (): ReviewAsk[] => useReviews().value ?? NONE;
 
 // ── invites waiting on you ──
 
@@ -308,16 +328,17 @@ export function invitePills(invites: InviteAsk[]): Attention[] {
     .map((i) => ({ key: `invite:${i.id}`, tone: "accent" as const, text: `You're invited to ${i.to} as ${i.role}`, href: "/dashboard/invites" }));
 }
 
-/** The person's invites, read when Home opens; nothing for someone signed out or when it fails. */
-export function useInviteAsks(): InviteAsk[] {
-  const [invites, setInvites] = useState<InviteAsk[]>([]);
-  useEffect(() => {
-    let live = true;
-    const read = <T extends Omit<InviteAsk, "to">>(path: string, to: (i: T) => string) => callQuiet<T[]>(path).then((l) => l.map((i) => ({ id: i.id, to: to(i), role: i.role, state: i.state })), () => []);
-    void Promise.all([read<OrgInvite>("/v1/org-invites", (i) => i.org_name), read<Invite>("/v1/workspace/invites", (i) => i.project_name)]).then((l) => live && setInvites(l.flat()));
-    return () => {
-      live = false;
-    };
-  }, []);
-  return invites;
+const ORG_INVITES = "/v1/org-invites";
+const PROJECT_INVITES = "/v1/workspace/invites";
+/** The person's invites, and whether they were heard; none for someone signed out. */
+export function useInviteAsks(): { invites: InviteAsk[]; said: Answer } {
+  const orgs = useTheirs<OrgInvite[]>(ORG_INVITES);
+  const projects = useTheirs<Invite[]>(PROJECT_INVITES);
+  const ask = (i: OrgInvite | Invite, to: string): InviteAsk => ({ id: i.id, to, role: i.role, state: i.state });
+  return { invites: [...(orgs.value ?? []).map((i) => ask(i, i.org_name)), ...(projects.value ?? []).map((i) => ask(i, i.project_name))], said: allOf(answerOf(orgs), answerOf(projects)) };
+}
+/** The invites page read them, and one that was answered there waits no more. */
+export function invitesRead(orgs: OrgInvite[] | null, projects: Invite[] | null) {
+  if (orgs) setKnown(ORG_INVITES, () => orgs);
+  if (projects) setKnown(PROJECT_INVITES, () => projects);
 }

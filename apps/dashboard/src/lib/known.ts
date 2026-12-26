@@ -6,7 +6,8 @@ import { ApiError, call, callQuiet } from "./roll-api";
 /**
  * What an opened card's page last heard, by the path it asked: a page shows that in its first frame
  * and asks again behind it. In memory only, and gone with whoever it was for: signing out, another
- * person or organisation, a role taken away, or an answer that says no.
+ * person or organisation (but for what's about the person in any of them), a role taken away, or an
+ * answer that says no.
  *
  * Never for what's stored in a resource (rows, values, messages) or a password. What was opened lives
  * in the component that shows it, and an answer that also holds a password is read without it (`read`).
@@ -29,6 +30,17 @@ const most = 400;
 let era = 0;
 
 const refused = (e: unknown) => e instanceof ApiError && [401, 403, 404, 410].includes(e.status);
+
+/** Whether it's been heard. One that failed after an answer leaves that one standing. */
+export type Answer = "coming" | "here" | "lost";
+/** A no, as from a product this roll doesn't run or a list that isn't theirs to read: an answer like any other. */
+export function isNo(e: unknown): boolean {
+  const status = (e as { status?: unknown } | null | undefined)?.status;
+  return typeof status === "number" && status >= 400 && status < 500 && status !== 408 && status !== 429;
+}
+export const answerOf = ({ value, error }: Known<unknown>): Answer => (value !== undefined || isNo(error) ? "here" : error ? "lost" : "coming");
+/** Of several, as one. */
+export const allOf = (...each: Answer[]): Answer => (each.includes("coming") ? "coming" : each.includes("lost") ? "lost" : "here");
 
 function put(path: string, next: Known<unknown>) {
   const readers = entries.get(path)?.readers ?? new Set();
@@ -78,6 +90,14 @@ export function forgetKnown() {
   // Once the page is drawn for whoever looks now: what goes with it isn't asked for. A hidden tab asks when somebody comes back to it.
   if (looks.size) setTimeout(() => document.hidden || lookAgain());
 }
+/** What's about the person, whichever organisation they look at (`person`). */
+const theirs = new Set<string>();
+/** The same person looks at another organisation: all of that is dropped but what's about them, which stands until it's heard anew. */
+export function forgetScope() {
+  const kept = [...entries].filter(([path]) => theirs.has(path));
+  forgetKnown();
+  for (const [path, { value, error, at }] of kept) put(path, { value, error, at });
+}
 
 const changed = (path: string) => void changes.set(path, (changes.get(path) ?? 0) + 1);
 /** Sends a change that's shown already. What's asked for in the meantime may not know of it, and isn't shown over it: ask again after. */
@@ -109,10 +129,13 @@ type Ask<T> = {
   still?: boolean;
   /** It may take a minute, as going through a whole log does. Else it's given up after 15 seconds without an answer. */
   long?: boolean;
+  /** It's about the person, so it stays when they look at another organisation. */
+  person?: boolean;
 };
 
 /** The answer at `path`, live while it's on screen. `null` asks nothing. */
-export function useKnown<T>(path: string | null, { every = 0, read, still, long }: Ask<T> = {}): Heard<T> {
+export function useKnown<T>(path: string | null, { every = 0, read, still, long, person }: Ask<T> = {}): Heard<T> {
+  if (path && person) theirs.add(path);
   const latest = useRef(read);
   latest.current = read;
   const subscribe = useCallback(
@@ -142,7 +165,8 @@ export function useKnown<T>(path: string | null, { every = 0, read, still, long 
       if (running.has(path)) await running.get(path);
       else if (Date.now() - heard > (every ? every / 2 : 2000)) await again();
       clearTimeout(timer);
-      if (every && !gone) timer = setTimeout(round, every);
+      // What nobody could read yet is tried again sooner: a page says that it's missing.
+      if (every && !gone) timer = setTimeout(round, answerOf(entries.get(path) ?? nothing) === "lost" ? Math.min(every, 30_000) : every);
     };
     void round();
     const see = () => void (!gone && look.now && !running.has(path) && again());
