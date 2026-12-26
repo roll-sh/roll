@@ -6751,6 +6751,44 @@ async fn a_server_that_cant_read_repo_names_holds_only_repos() {
     assert_eq!((ready().await, answers().await), (true, vec![200, 200, 403]));
 }
 
+/// roll code's names while the operator stores this policy through another server: it's there once
+/// a name has been looked up.
+struct SavedMeanwhile(Value, Arc<std::sync::OnceLock<Arc<Access>>>);
+
+impl roll_access::follow::Repos for SavedMeanwhile {
+    fn called(&self, _: &str, _renamed: bool) -> Result<Option<(String, String)>, String> {
+        self.1.get().unwrap().store.set_setting("policy", &self.0).map_err(|e| e.to_string())?;
+        Ok(None)
+    }
+
+    fn name(&self, _: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+}
+
+/// Saving a policy looks up the repos it names, which may take seconds. A guardrail the operator
+/// adds meanwhile stays: an admin who didn't know of it is refused, and one who keeps it isn't.
+#[tokio::test]
+async fn a_guardrail_added_while_an_admin_saves_stays() {
+    let theirs = json!({ "product": "postgres", "resources": "*", "actions": ["delete"] });
+    let access: Arc<std::sync::OnceLock<Arc<Access>>> = Arc::default();
+    let names = SavedMeanwhile(json!({ "never": [theirs] }), access.clone());
+    let d = Daemon::with_resolvers(50, |_| {}, move |r| r.repos(names));
+    assert!(access.set(d.access.clone()).is_ok());
+    d.people.add("usr_root", "root");
+    d.people.set_admin("usr_root", true);
+    let mine = json!({ "product": "code", "resources": [{ "id": "acme/site" }], "actions": ["write"] });
+    let products = async || {
+        let (_, p) = d.call(OPERATOR, Method::GET, "/v1/access/policy", None).await;
+        p["never"].as_array().unwrap_or_else(|| panic!("{p}")).iter().map(|n| n["product"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+    };
+
+    let (s, out) = d.as_user("usr_root", Method::PUT, "/v1/access/policy", Some(json!({ "never": [mine] }))).await;
+    assert_eq!((s, products().await), (StatusCode::FORBIDDEN, vec!["postgres".to_string()]), "{out}");
+    let (s, out) = d.as_user("usr_root", Method::PUT, "/v1/access/policy", Some(json!({ "never": [theirs, mine] }))).await;
+    assert_eq!((s, products().await), (StatusCode::OK, vec!["postgres".to_string(), "code".to_string()]), "{out}");
+}
+
 /// While the policy can't be read, the last one this server read stays in force: a guardrail
 /// refuses as before, nobody approves, and nobody changes the policy.
 #[tokio::test]

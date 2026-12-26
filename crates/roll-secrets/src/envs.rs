@@ -795,6 +795,7 @@ impl Secrets {
         // approvers stand is looked up first, outside the write.
         caller.prime_lasting(project)?;
         let env = self.db.write(|c| {
+            let kept = self.still_reached_all(c, project, &new.slug, &items)?;
             free(c, project, &new.slug)?;
             let base_row = match &new.base {
                 Some(b) => {
@@ -839,13 +840,13 @@ impl Secrets {
                 crate::gated_links::make_base(c, self.keys()?, caller, &env, b, now)?;
             }
             if !items.is_empty() {
-                crate::write::apply(c, &dek, self.keys()?, &env, &items.items, crate::write::Via::Write, "created with the environment", caller, now)?;
+                crate::write::apply(c, &dek, self.keys()?, &env, &kept, crate::write::Via::Write, "created with the environment", caller, now)?;
             }
             one(c, env)
         });
         match &env {
             Ok(_) => self.settle(&items),
-            Err(_) => self.discard(&items),
+            Err(_) => self.discard(project, &items),
         }
         env
     }

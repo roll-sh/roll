@@ -5,6 +5,12 @@
 //! the value's mark (its fingerprint, or a live link's resource generation) and is open while the
 //! key still holds that value: a rotation or a new value resolves it, nothing else does. Someone
 //! may dismiss it with a reason (`dismissals.rs`), for that value only.
+//!
+//! A live link's value is its resource's own password, which opens the resource for whoever has it
+//! now, also after it moved away from the project whose key gave it away. So a resource's leaked
+//! password is kept in `resource_leaks` too, until it's reset, for the project it's at home in
+//! ([`crate::health::Issue::ResourceLeaked`]): never which project's key it was, nor where it was found, only
+//! whether anyone may read it there. A branch with a password of its own has a row of its own.
 
 use crate::Result;
 use code_sql::{Conn, params};
@@ -24,6 +30,14 @@ CREATE TABLE IF NOT EXISTS leak_alerts (
     PRIMARY KEY (env_id, path, key)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS leak_alerts_project ON leak_alerts (project_id);
+CREATE TABLE IF NOT EXISTS resource_leaks (
+    kind TEXT NOT NULL,
+    ref TEXT NOT NULL,
+    branch TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    public INTEGER NOT NULL,
+    PRIMARY KEY (kind, ref, branch)
+) WITHOUT ROWID;
 ";
 
 /// Where and when a value was found, on its `leaked` finding and its key's insight.
@@ -81,6 +95,68 @@ pub(crate) fn open(c: &Conn<'_>, project: &str) -> Result<Vec<Open>> {
         out.push(Open { env_id, path, key, mark, leak: Leak { found, first_at, last_at, rotatable: rotatable != 0 } });
     }
     Ok(out)
+}
+
+/// A resource whose own password leaked and wasn't reset since.
+pub(crate) struct ResourceLeak {
+    /// Its finding's: the resource, or `<resource>/<branch>`.
+    pub key: String,
+    pub kind: String,
+    pub r#ref: String,
+    /// The branch whose password it is; empty: the main one's.
+    pub branch: String,
+    /// Found where anyone may read it.
+    pub public: bool,
+    /// Its credential's mark, as an alert on a key that links it live keeps it.
+    pub mark: String,
+}
+
+/// The kind, resource and generation a live link's mark names.
+pub(crate) fn live_mark(mark: &str) -> Option<(&str, &str, i64)> {
+    let (resource, generation) = mark.strip_prefix("live:")?.rsplit_once(':')?;
+    let (kind, r#ref) = resource.split_once(':')?;
+    Some((kind, r#ref, generation.parse().ok()?))
+}
+
+/// Keep that the password `mark` names (`branch`'s, when not empty) leaked, and whether anyone may
+/// read it where it was found: once public, it stays so for that password.
+pub(crate) fn record_resource(c: &Conn<'_>, mark: &str, branch: &str, public: bool) -> Result<()> {
+    let Some((kind, r#ref, generation)) = live_mark(mark) else { return Ok(()) };
+    c.execute(
+        "INSERT INTO resource_leaks (kind, ref, branch, generation, public) VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT (kind, ref, branch) DO UPDATE SET generation = excluded.generation,
+           public = CASE WHEN resource_leaks.generation = excluded.generation AND resource_leaks.public = 1 THEN 1 ELSE excluded.public END
+         WHERE resource_leaks.generation <= excluded.generation",
+        params![kind, r#ref, branch, generation, public as i64],
+    )?;
+    Ok(())
+}
+
+/// `kind ref`'s next generation may have the password it has: what's open about it now, or was
+/// dismissed, stays so.
+pub(crate) fn carry(c: &Conn<'_>, kind: &str, r#ref: &str) -> Result<()> {
+    let now: i64 = c.query_row("SELECT COALESCE((SELECT generation FROM source_generations WHERE kind = ? AND ref = ?), 0)", [kind, r#ref], |r| r.get(0))?;
+    c.execute("UPDATE resource_leaks SET generation = ? WHERE kind = ? AND ref = ? AND generation = ?", params![now + 1, kind, r#ref, now])?;
+    let mark = |generation: i64| format!("live:{kind}:{ref}:{generation}", ref = r#ref);
+    for table in ["leak_alerts", "finding_dismissals"] {
+        c.execute(&format!("UPDATE {table} SET mark = ? WHERE mark = ?"), params![mark(now + 1), mark(now)])?;
+    }
+    Ok(())
+}
+
+/// The resources whose leaked password is still theirs: a reset moves the generation on. A
+/// branch's own reset isn't heard, so its leak stays until someone dismisses it.
+pub(crate) fn open_resources(c: &Conn<'_>) -> Result<Vec<ResourceLeak>> {
+    Ok(c.query(
+        "SELECT l.kind, l.ref, l.branch, l.generation, l.public FROM resource_leaks l
+         WHERE l.branch <> '' OR l.generation = COALESCE((SELECT g.generation FROM source_generations g WHERE g.kind = l.kind AND g.ref = l.ref), 0) ORDER BY l.kind, l.ref, l.branch",
+        (),
+        |r| {
+            let (kind, r#ref, branch, generation, public): (String, String, String, i64, i64) = (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?);
+            let key = if branch.is_empty() { r#ref.clone() } else { format!("{ref}/{branch}") };
+            Ok(ResourceLeak { key, mark: format!("live:{kind}:{ref}:{generation}"), kind, r#ref, branch, public: public == 1 })
+        },
+    )?)
 }
 
 /// A key's value's mark now, as the leak scan's match keeps it: the stored fingerprint, or a live

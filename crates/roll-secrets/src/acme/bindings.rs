@@ -146,7 +146,8 @@ impl Secrets {
     }
 
     /// Turn pre-authorized names on or off, and choose the device attestations the CA takes
-    /// (admin, audited).
+    /// (admin, audited). What lets more in asks a session for a recent proof, compared with what's
+    /// there in the same write; turning off and narrowing never ask.
     pub fn set_acme(&self, project: &str, ca: &str, change: AcmeChange, caller: &Caller) -> Result<Settings> {
         caller.need(Action::Admin, &Scope::project(project))?;
         self.project(project)?;
@@ -170,6 +171,13 @@ impl Secrets {
         }
         let now = self.db.now_ms()?;
         self.db.write(|c| {
+            let (attest, by_binding): (Option<String>, Option<i64>) = c.query_row("SELECT acme_device_attest, acme_preauthorize FROM cas WHERE id = ?", [ca], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            if device_attest.as_ref().is_some_and(|d| d.lets_more_in(&DeviceAttest::stored(attest.as_deref()))) {
+                caller.need_fresh_at("letting a CA's ACME server take more devices", "in this project")?;
+            }
+            if change.pre_authorize == Some(true) && by_binding.unwrap_or(0) == 0 {
+                caller.need_fresh_at("letting an ACME binding's key alone prove its names", "in this project")?;
+            }
             if let Some(d) = &device_attest {
                 let stored = d.on().then(|| crate::json(d));
                 c.execute("UPDATE cas SET acme_device_attest = ? WHERE id = ?", params![stored, ca])?;
@@ -224,6 +232,7 @@ impl Secrets {
             Some(d) => Some(now + i64::from(d) * 86_400_000),
             None => None,
         };
+        caller.need_fresh_at("making an ACME binding, whose key gets certificates,", "in this project")?;
         let id = names::new_id("eab", 20);
         let mut raw = [0u8; 32];
         roll_crypto::random(&mut raw);

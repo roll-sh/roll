@@ -1109,7 +1109,8 @@ impl Caller {
     }
 
     /// [`Caller::need_fresh`] whether or not step-up is asked anywhere, for what loosens a guard
-    /// against people's own sessions (approved reveals turned off): `place` is said.
+    /// against people's own sessions (approved reveals turned off) or lets a workload log in (an
+    /// identity made or turned on): `place` is said.
     pub(crate) fn need_fresh_at(&self, what: &str, place: &str) -> crate::Result<()> {
         match &self.step_up {
             Some(s) if s.fresh_until <= code_sql::now_ms() => Err(step_up_required(what, place)),
