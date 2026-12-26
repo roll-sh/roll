@@ -1,0 +1,24 @@
+//! Other crates' errors as a client sees them.
+
+use mysql_types::Error;
+
+pub fn from_store(e: kv_store::Error) -> Error {
+    use kv_store::Error as E;
+    match e {
+        E::LockWaitTimeout => Error::new(1205, e.to_string()),
+        E::Deadlock => Error::new(1213, e.to_string()),
+        E::NoWait => Error::new(3572, e.to_string()),
+        E::TooManyLocks => Error::new(1206, e.to_string()),
+        E::TooLarge(_) => Error::new(1197, e.to_string()),
+        // The connection goes on with a new transaction, or to where the database lives now.
+        E::Ended(_) | E::Finished => Error::new(1213, e.to_string()),
+        E::Busy(_) => Error::new(1205, e.to_string()),
+        E::Gone(_) | E::Log(_) => Error::new(1053, "Server shutdown in progress"),
+        // What storage says names objects and hosts: that's for our log, not for a client.
+        E::Storage(_) => Error::new(1030, "Got error 168 - 'Unknown (generic) error from engine' from storage engine"),
+    }
+}
+
+pub fn from_parser(e: mysql_parser::ParseError) -> Error {
+    Error::new(e.code, e.message)
+}
