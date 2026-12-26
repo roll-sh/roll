@@ -313,6 +313,8 @@ struct Launch {
     mcp: Option<McpFile>,
     /// WebFetch and WebSearch disallowed ([`SessionConfig::no_web`]).
     no_web: bool,
+    /// Auto memory off ([`SessionConfig::no_memory`]).
+    no_memory: bool,
     /// roll's own MCP tools never ask (T3 pre-approves its MCP tools the same way).
     allowed_tools: Vec<String>,
     instructions: Option<String>,
@@ -393,6 +395,7 @@ impl Launch {
             mcp,
             allowed_tools: cfg.mcp.iter().map(|s| format!("mcp__{}__*", s.name)).collect(),
             no_web: cfg.no_web,
+            no_memory: cfg.no_memory,
             instructions: cfg.instructions.clone().filter(|i| !i.trim().is_empty()),
             isolated: cfg.isolated,
         })
@@ -427,6 +430,11 @@ impl Launch {
         // T3's `autoCompactWindow` (ClaudeAdapterV2's query settings).
         if let Some(window) = self.auto_compact_window {
             settings["autoCompactWindow"] = json!(window);
+        }
+        // A variable in these settings, not in the process's environment: the home's own
+        // `settings.json` goes over that one, and over `autoMemoryEnabled` here.
+        if self.no_memory {
+            settings["env"] = json!({"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"});
         }
         push(&["--settings", &settings.to_string()]);
         if let Some(model) = &self.model.model {

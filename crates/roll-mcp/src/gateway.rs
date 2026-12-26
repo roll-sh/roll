@@ -1074,7 +1074,9 @@ async fn remove_hook(State(g): G, Path(id): Path<String>, ext: Extensions) -> Re
 /// `POST /v1/mcp/upstreams/{id}/review`: read what the upstream lists and pin it: its tools, and
 /// its prompts and resources. With `{"tools": {"<name>": "<hash>"}, "prompts": {…}, "resources":
 /// {…}}`, exactly those (a kind left out: none of it), each only if it still hashes so (what a
-/// `GET` showed): one that moved in between is a 409, and nothing is pinned.
+/// `GET` showed): one that moved in between is a 409, and nothing is pinned. With `"rest":
+/// "keep"`, only what's named moves: a hash pins it, `null` takes it off, and the rest stays
+/// pinned as it was reviewed (one that changed since is still held).
 async fn review(State(g): G, Path(id): Path<String>, ext: Extensions, body: axum::body::Bytes) -> Result<Response, Error> {
     let wanted: Option<Value> = if body.iter().all(u8::is_ascii_whitespace) { None } else { Some(serde_json::from_slice(&body).map_err(|e| Error::BadRequest(format!("invalid body: {e}")))?) };
     let up = g.must_manage(&id, &ext).await?;
@@ -1091,9 +1093,22 @@ async fn review(State(g): G, Path(id): Path<String>, ext: Extensions, body: axum
         Ok(l) => l,
         Err(f) => return Ok(f.refusal().unwrap_or_else(|| refuse(StatusCode::BAD_GATEWAY, "upstream_unreachable", format!("{} couldn't be reviewed: {}", up.name, f.words())))),
     };
-    if let Some(k) = wanted.as_ref().and_then(Value::as_object).and_then(|w| w.keys().find(|k| !matches!(k.as_str(), "tools" | "prompts" | "resources" | "acknowledge"))) {
+    if let Some(k) = wanted.as_ref().and_then(Value::as_object).and_then(|w| w.keys().find(|k| !matches!(k.as_str(), "tools" | "prompts" | "resources" | "acknowledge" | "rest"))) {
         return Err(Error::BadRequest(format!("unknown field {k:?}: a review names tools, prompts and resources, each by name and the hash it was read with, and acknowledges tools' findings")));
     }
+    let keep_rest = match wanted.as_ref().map(|w| &w["rest"]) {
+        None | Some(Value::Null) => false,
+        Some(v) if v == "keep" => true,
+        Some(_) => return Err(Error::BadRequest("rest is \"keep\": what the review doesn't name stays as it is".into())),
+    };
+    let off = |field: &str| -> Vec<String> {
+        let named = wanted.as_ref().and_then(|w| w[field].as_object());
+        named.into_iter().flatten().filter(|(_, hash)| hash.is_null()).map(|(name, _)| name.clone()).collect()
+    };
+    let unpin = keep_rest.then(|| upstreams::Unpin {
+        tools: off("tools"),
+        items: [(ItemKind::Prompt, "prompts"), (ItemKind::Resource, "resources")].into_iter().flat_map(|(k, field)| off(field).into_iter().map(move |n| (k, n))).collect(),
+    });
     // A tool's findings acknowledged, by its name and the digest of the findings that were read.
     let acknowledged: HashMap<String, String> = match wanted.as_ref().map(|w| &w["acknowledge"]) {
         None | Some(Value::Null) => HashMap::new(),
@@ -1116,7 +1131,7 @@ async fn review(State(g): G, Path(id): Path<String>, ext: Extensions, body: axum
             Value::Null => Ok((Vec::new(), Vec::new())),
             Value::Object(named) => {
                 let (mut out, mut moved) = (Vec::new(), Vec::new());
-                for (name, hash) in named {
+                for (name, hash) in named.iter().filter(|(_, hash)| !(keep_rest && hash.is_null())) {
                     match now(name) {
                         Some((d, h)) if hash.as_str() == Some(h.as_str()) => out.push(d),
                         _ => moved.push(clip(name, 128)),
@@ -1189,7 +1204,7 @@ async fn review(State(g): G, Path(id): Path<String>, ext: Extensions, body: axum
     }
     let protocol = g.session(&lane.key).map_or_else(|| LEGACY[0].to_string(), |s| s.protocol);
     let (a, uid, who) = (g.access.clone(), up.id.clone(), by(&ext));
-    blocking(move || a.pin(&uid, &protocol, &keep, &items, &who)).await?;
+    blocking(move || a.pin(&uid, &protocol, &keep, &items, unpin.as_ref(), &who)).await?;
     g.live.lock().unwrap_or_else(|e| e.into_inner()).remove(&lane.key);
     let (up, pins) = g.read(&up.id).await?;
     let (_, items) = g.read_items(&up.id).await?;

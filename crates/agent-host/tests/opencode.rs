@@ -464,6 +464,7 @@ fn session_config(cwd: &Path) -> SessionConfig {
         isolated: false,
         provider: None,
         no_web: false,
+        no_memory: false,
     }
 }
 

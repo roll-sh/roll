@@ -23,15 +23,15 @@ pub struct Kind {
 
 pub const KINDS: &[Kind] = &[
     Kind { kind: "project", list: "workspace_list_projects", read: "workspace_get_project", param: "id", id: &["id"], page: Some("/dashboard/projects/{}") },
-    Kind { kind: "service", list: "apps_list_services", read: "apps_get_service", param: "service", id: &["id"], page: Some("/dashboard/apps/{}") },
+    Kind { kind: "service", list: "apps_list_services", read: "apps_get_service", param: "service", id: &["id"], page: Some("/dashboard/open/service/{}") },
     Kind { kind: "repo", list: "code_list_repos", read: "code_list_changes", param: "repo", id: &["full_name"], page: Some("/{}") },
-    Kind { kind: "postgres", list: "postgres_list_projects", read: "postgres_get_project", param: "project", id: &["id"], page: Some("/dashboard/databases?project={}") },
-    Kind { kind: "redis", list: "redis_list_databases", read: "redis_get_database", param: "database", id: &["id"], page: Some("/dashboard/redis/{}") },
-    Kind { kind: "nosql", list: "nosql_list_databases", read: "nosql_get_database", param: "database", id: &["id"], page: Some("/dashboard/nosql/{}") },
-    Kind { kind: "search", list: "search_list_clusters", read: "search_get_cluster", param: "cluster", id: &["id"], page: Some("/dashboard/search/{}") },
-    Kind { kind: "bucket", list: "storage_list_buckets", read: "storage_get_bucket", param: "bucket", id: &["name"], page: Some("/dashboard/storage/{}") },
-    Kind { kind: "stream", list: "streams_list", read: "streams_get", param: "stream", id: &["id"], page: Some("/dashboard/streams?stream={}") },
-    Kind { kind: "vhost", list: "queues_list_vhosts", read: "queues_list_queues", param: "vhost", id: &["name"], page: Some("/dashboard/queues/queues?vhost={}") },
+    Kind { kind: "postgres", list: "postgres_list_projects", read: "postgres_get_project", param: "project", id: &["id"], page: Some("/dashboard/open/postgres/{}") },
+    Kind { kind: "redis", list: "redis_list_databases", read: "redis_get_database", param: "database", id: &["id"], page: Some("/dashboard/open/redis/{}") },
+    Kind { kind: "nosql", list: "nosql_list_databases", read: "nosql_get_database", param: "database", id: &["id"], page: Some("/dashboard/open/nosql/{}") },
+    Kind { kind: "search", list: "search_list_clusters", read: "search_get_cluster", param: "cluster", id: &["id"], page: Some("/dashboard/open/search/{}") },
+    Kind { kind: "bucket", list: "storage_list_buckets", read: "storage_get_bucket", param: "bucket", id: &["name"], page: Some("/dashboard/open/bucket/{}") },
+    Kind { kind: "stream", list: "streams_list", read: "streams_get", param: "stream", id: &["id"], page: Some("/dashboard/open/stream/{}") },
+    Kind { kind: "vhost", list: "queues_list_vhosts", read: "queues_list_queues", param: "vhost", id: &["name"], page: Some("/dashboard/open/queue/{}") },
     Kind { kind: "function", list: "tasks_list_functions", read: "tasks_get_function", param: "id", id: &["id"], page: None },
     Kind { kind: "task queue", list: "tasks_list_queues", read: "tasks_get_queue", param: "name", id: &["name"], page: None },
     Kind { kind: "topic", list: "tasks_list_topics", read: "tasks_get_topic", param: "name", id: &["name"], page: None },
@@ -86,10 +86,10 @@ fn text<'a>(v: &'a Value, f: &str) -> Option<&'a str> {
     v[f].as_str().filter(|s| !s.is_empty())
 }
 
-/// A deployment: its service's page in its environment, where the deployments are.
+/// A deployment, opened among its service's in its environment.
 fn deploy_page(d: &Value) -> Option<(String, String, String)> {
     let (id, service, env) = (text(d, "id")?, text(d, "service")?, text(d, "environment")?);
-    Some((format!("/dashboard/apps/{}?env={}", seg(service), seg(env)), id.into(), format!("deploy {id} of {service} ({env})")))
+    Some((format!("/dashboard/open/service/{}?env={}&place=deployments&item={}", seg(service), seg(env), seg(id)), id.into(), format!("deploy {id} of {service} ({env})")))
 }
 
 /// A change: its public page, `/<owner>/<repo>/changes/<n>`.
@@ -136,6 +136,16 @@ pub struct Page {
 pub type Query = std::collections::HashMap<String, String>;
 
 pub static PAGES: &[Page] = &[
+    // One address for each thing, wherever it is (`/dashboard/open/<kind>/<id>`).
+    Page { path: "/dashboard/open/service/", exact: false, kind: "service", read: "apps_get_service", args: |s, _| Some(json!({ "service": s.first()? })), shape: "/dashboard/open/service/<id>", not: &[] },
+    Page { path: "/dashboard/open/postgres/", exact: false, kind: "postgres", read: "postgres_get_project", args: |s, _| Some(json!({ "project": s.first()? })), shape: "/dashboard/open/postgres/<id>", not: &[] },
+    Page { path: "/dashboard/open/redis/", exact: false, kind: "redis", read: "redis_get_database", args: |s, _| Some(json!({ "database": s.first()? })), shape: "/dashboard/open/redis/<id>", not: &[] },
+    Page { path: "/dashboard/open/nosql/", exact: false, kind: "nosql", read: "nosql_get_database", args: |s, _| Some(json!({ "database": s.first()? })), shape: "/dashboard/open/nosql/<id>", not: &[] },
+    Page { path: "/dashboard/open/search/", exact: false, kind: "search", read: "search_get_cluster", args: |s, _| Some(json!({ "cluster": s.first()? })), shape: "/dashboard/open/search/<id>", not: &[] },
+    Page { path: "/dashboard/open/bucket/", exact: false, kind: "bucket", read: "storage_get_bucket", args: |s, _| Some(json!({ "bucket": s.first()? })), shape: "/dashboard/open/bucket/<name>", not: &[] },
+    Page { path: "/dashboard/open/stream/", exact: false, kind: "stream", read: "streams_get", args: |s, _| Some(json!({ "stream": s.first()? })), shape: "/dashboard/open/stream/<id>", not: &[] },
+    Page { path: "/dashboard/open/queue/", exact: false, kind: "vhost", read: "queues_list_queues", args: |s, _| Some(json!({ "vhost": s.first()? })), shape: "/dashboard/open/queue/<vhost>", not: &[] },
+    Page { path: "/dashboard/open/repo/", exact: false, kind: "repo", read: "code_list_changes", args: |s, _| (s.len() >= 2).then(|| json!({ "repo": format!("{}/{}", s[0], s[1]) })), shape: "/dashboard/open/repo/<owner>/<repo>", not: &[] },
     Page { path: "/dashboard/projects/", exact: false, kind: "project", read: "workspace_get_project", args: |s, _| Some(json!({ "id": s.first()? })), shape: "/dashboard/projects/<id>", not: &[] },
     Page { path: "/dashboard/apps/", exact: false, kind: "service", read: "apps_get_service", args: |s, _| Some(json!({ "service": s.first()? })), shape: "/dashboard/apps/<id>", not: &["visit"] },
     Page { path: "/dashboard/redis/", exact: false, kind: "redis", read: "redis_get_database", args: |s, _| Some(json!({ "database": s.first()? })), shape: "/dashboard/redis/<id>", not: &[] },
@@ -199,13 +209,22 @@ pub fn resolve(link: &str) -> Option<(&'static Page, Value)> {
     let url = url::Url::parse(link).ok().filter(|u| matches!(u.scheme(), "http" | "https"))?;
     let path = url.path().trim_end_matches('/');
     let query: Query = url.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).filter(|(_, v)| !v.is_empty()).collect();
+    // Opened on a project's canvas it's the thing itself (`?card=redis:rdb_…`), not the project.
+    let card = query.get("card").filter(|_| path.starts_with("/dashboard/projects/")).and_then(|c| c.split_once(':')).map(|(kind, id)| {
+        let id = if kind == "repo" { id.split('/').map(seg).collect::<Vec<_>>().join("/") } else { seg(id) };
+        format!("/dashboard/open/{kind}/{id}")
+    });
+    card.and_then(|c| page_at(&c, &query)).or_else(|| page_at(path, &query))
+}
+
+fn page_at(path: &str, query: &Query) -> Option<(&'static Page, Value)> {
     PAGES.iter().find_map(|p| {
         let rest = if p.exact { (path == p.path).then_some("")? } else { path.strip_prefix(p.path)? };
         let segments: Vec<String> = rest.split('/').filter(|s| !s.is_empty()).map(|s| percent_encoding::percent_decode_str(s).decode_utf8_lossy().into_owned()).collect();
         if segments.iter().any(String::is_empty) || segments.first().is_some_and(|f| p.not.contains(&f.as_str())) {
             return None;
         }
-        (p.args)(&segments, &query).map(|a| (p, a))
+        (p.args)(&segments, query).map(|a| (p, a))
     })
 }
 
@@ -235,12 +254,12 @@ fn found(k: &Kind, item: &Value, web: &str) -> Option<Value> {
     Some(m)
 }
 
-/// `k`'s dashboard page for `id` on `web`: each part of the id encoded (a repo's `owner/name` keeps
-/// its `/`).
+/// `k`'s dashboard page for `id` on `web`, encoded. Only a repo's `owner/name` keeps its `/`: a vhost
+/// can be named `/`.
 pub fn page_url(k: &Kind, id: &str, web: &str) -> Option<String> {
     let page = k.page.filter(|_| !web.is_empty())?;
-    let id: Vec<String> = id.split('/').map(|p| percent_encoding::utf8_percent_encode(p, crate::tools::SEGMENT).to_string()).collect();
-    Some(format!("{}{}", web.trim_end_matches('/'), page.replace("{}", &id.join("/"))))
+    let id = if k.kind == "repo" { id.split('/').map(seg).collect::<Vec<_>>().join("/") } else { seg(id) };
+    Some(format!("{}{}", web.trim_end_matches('/'), page.replace("{}", &id)))
 }
 
 /// Run `roll_find`: `call(tool, args, quiet)` calls a tool as the caller, `has(tool)` says whether
@@ -379,17 +398,17 @@ mod tests {
                 assert!(k.id.iter().any(|f| schemas[*tool]["properties"].get(*f).is_some()), "{tool}'s answer has no {:?}", k.id);
             }
             let link = page_link("apps_create_service", &json!({ "id": "svc_1", "name": "web" }), "https://roll.sh/").unwrap();
-            assert_eq!(link, json!({ "type": "resource_link", "uri": "https://roll.sh/dashboard/apps/svc_1", "name": "svc_1", "title": "web (service) in the roll dashboard", "mimeType": "text/html" }));
+            assert_eq!(link, json!({ "type": "resource_link", "uri": "https://roll.sh/dashboard/open/service/svc_1", "name": "svc_1", "title": "web (service) in the roll dashboard", "mimeType": "text/html" }));
             assert_eq!(resolve(link["uri"].as_str().unwrap()).map(|(p, a)| (p.read, a)), Some(("apps_get_service", json!({ "service": "svc_1" }))));
             let bucket = page_link("storage_get_bucket", &json!({ "name": "logs" }), "https://roll.sh").unwrap();
-            assert_eq!(bucket["uri"], "https://roll.sh/dashboard/storage/logs");
+            assert_eq!(bucket["uri"], "https://roll.sh/dashboard/open/bucket/logs");
             assert!(page_link("apps_list_services", &json!({ "id": "svc_1" }), "https://roll.sh").is_none());
             assert!(page_link("apps_get_service", &json!({ "error": "no" }), "https://roll.sh").is_none());
             assert!(page_link("apps_get_service", &json!({ "id": "svc_1" }), "").is_none());
-            // A deploy links to its service's page in its environment; a change to its own page, which
+            // A deploy links to itself among its service's; a change to its own page, which
             // reads back as that change.
             let deploy = page_link("apps_rollback", &json!({ "id": "dpl_1", "service": "svc_1", "environment": "pr 7", "status": "building" }), "https://roll.sh").unwrap();
-            assert_eq!((&deploy["uri"], &deploy["name"]), (&json!("https://roll.sh/dashboard/apps/svc_1?env=pr%207"), &json!("dpl_1")));
+            assert_eq!((&deploy["uri"], &deploy["name"]), (&json!("https://roll.sh/dashboard/open/service/svc_1?env=pr%207&place=deployments&item=dpl_1"), &json!("dpl_1")));
             assert_eq!(resolve(deploy["uri"].as_str().unwrap()).map(|(p, a)| (p.read, a)), Some(("apps_get_service", json!({ "service": "svc_1" }))));
             let change = page_link("code_get_change", &json!({ "repo": "acme/api", "number": 12, "title": "x" }), "https://roll.sh").unwrap();
             assert_eq!(change["uri"], "https://roll.sh/acme/api/changes/12");
@@ -407,6 +426,13 @@ mod tests {
         }
         {
             let read = |link: &str| resolve(link).map(|(p, a)| (p.read, a));
+            // By its own address, and by its card open on a canvas; the project's secrets are the project.
+            assert_eq!(read("https://roll.sh/dashboard/open/postgres/prj_1?branch=main&place=tables"), Some(("postgres_get_project", json!({ "project": "prj_1" }))));
+            assert_eq!(read("https://roll.sh/dashboard/projects/prj_shop?card=redis:rdb_1&place=keys"), Some(("redis_get_database", json!({ "database": "rdb_1" }))));
+            assert_eq!(read("https://roll.sh/dashboard/projects/prj_shop?card=repo:acme/api"), Some(("code_list_changes", json!({ "repo": "acme/api" }))));
+            assert_eq!(read("https://roll.sh/dashboard/projects/prj_shop?card=secrets&place=activity"), Some(("workspace_get_project", json!({ "id": "prj_shop" }))));
+            let vhost = KINDS.iter().find(|k| k.kind == "vhost").unwrap();
+            assert_eq!(read(&page_url(vhost, "/", "https://roll.sh").unwrap()), Some(("queues_list_queues", json!({ "vhost": "/" }))));
             assert_eq!(read("https://roll.sh/dashboard/apps/svc_1?env=production"), Some(("apps_get_service", json!({ "service": "svc_1" }))));
             assert_eq!(read("http://127.0.0.1:3000/acme/api/changes/12"), Some(("code_get_change", json!({ "change": "acme/api#12" }))));
             assert_eq!(read("https://roll.sh/acme/api/settings#landing"), Some(("code_list_changes", json!({ "repo": "acme/api" }))));

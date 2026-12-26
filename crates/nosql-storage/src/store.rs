@@ -334,6 +334,49 @@ impl Store {
         if manifest::read_manifest(objects, child).await?.is_some() {
             bail!("database {child} already exists");
         }
+        let m = self.branched(parent, child, at_ms, keep, login).await?;
+        // Create-only: two branches racing for one id can't both be created.
+        match manifest::swap_manifest(objects, child, &m, true, None).await {
+            Err(e) if manifest::is_fenced(&e) => bail!("database {child} already exists"),
+            r => r.map(|_| ()),
+        }
+    }
+
+    /// Make the branch `id` again from `parent`, as [`Store::branch_with`] would. Its new state takes
+    /// the old one's place in one write: whatever stops this, `id` is as it was or as it was to be.
+    /// It can't go back to what was before.
+    pub async fn rebranch(&self, parent: &str, id: &str, at_ms: Option<i64>, keep: Option<&BTreeSet<TableId>>, login: Option<Login>) -> Result<()> {
+        // What an open or an unload that failed left may not write itself out any more.
+        self.clear(id).await?;
+        let _t = self.transitions.lock().await;
+        self.unload_locked(id).await?;
+        let objects = self.objects();
+        let there = manifest::read_manifest_versioned(objects, id).await?;
+        let mut m = self.branched(parent, id, at_ms, keep, login).await?;
+        // None: a server that deleted the old state first stopped before it made the new one.
+        if let Some((current, _)) = &there {
+            goes_on(&mut m, current);
+        }
+        // Copies that a deletion broken off left can have higher numbers than the manifest: numbers
+        // go up with time.
+        if let Some((last, _)) = manifest::list_versions(objects, id).await?.last() {
+            m.version = m.version.max(last + 1);
+        }
+        manifest::swap_manifest(objects, id, &m, false, there.as_ref().map(|(_, read)| read)).await?;
+        // It's done by now, so nothing fails it any more. Without its own copy, going back to right
+        // after it is refused. Only if the old copies are left as well does that find one of them.
+        if let Err(e) = manifest::put_version(objects, id, &m).await {
+            tracing::warn!(db = id, error = %format!("{e:#}"), "a nosql branch was reset, but the copy of its new state isn't stored");
+        }
+        if let Err(e) = gc::forget_before(objects, id, m.version).await {
+            tracing::warn!(db = id, error = %format!("{e:#}"), "a nosql branch's states from before its reset are still there");
+        }
+        Ok(())
+    }
+
+    /// The first manifest of `child` as a branch of `parent`.
+    async fn branched(&self, parent: &str, child: &str, at_ms: Option<i64>, keep: Option<&BTreeSet<TableId>>, login: Option<Login>) -> Result<Manifest> {
+        let objects = self.objects();
         self.sync_to_storage(parent).await?;
         let Some(current) = manifest::read_manifest(objects, parent).await? else { bail!("database {parent} does not exist") };
         let mut m = based_on(objects, parent, &current, at_ms, child).await?;
@@ -347,11 +390,7 @@ impl Store {
             m.structure = Some(m.written_ms);
         }
         m.login = login.or(m.login);
-        // Create-only: two branches racing for one id can't both be created.
-        match manifest::swap_manifest(objects, child, &m, true, None).await {
-            Err(e) if manifest::is_fenced(&e) => bail!("database {child} already exists"),
-            r => r.map(|_| ()),
-        }
+        Ok(m)
     }
 
     /// Restore `id` to its state at `at_ms`. With `into`, as a new database (a branch);
@@ -377,22 +416,10 @@ impl Store {
         let archived = Manifest { node: None, ..current.clone() };
         manifest::swap_manifest(objects, &archive, &archived, true, None).await?;
         let mut m = based_on(objects, id, &current, Some(at_ms), id).await?;
-        // The database keeps its stream; frames of the replaced timeline are never replayed as
-        // its own again.
-        m.stream = current.stream.clone();
-        m.replay_from = current.next_lsn;
-        m.next_lsn = current.next_lsn;
-        for e in m.tables.values_mut() {
-            e.flushed_lsn = current.next_lsn.saturating_sub(1);
-        }
-        m.segments = current.segments.clone();
-        m.history_floor = current.history_floor;
-        m.version = current.version + 1;
+        goes_on(&mut m, &current);
         m.written_ms = now;
         m.origin = Some(Origin { parent: archive.clone(), at_ms, restore: true });
         m.login = login.or(m.login);
-        // A claim like an open's: a node that had the database open can't write over this.
-        m.fence = current.fence + 1;
         manifest::swap_manifest(objects, id, &m, true, Some(&read)).await?;
         Ok(archive)
     }
@@ -471,6 +498,22 @@ async fn maintenance_loop(weak: Weak<Store>, interval: Duration) {
             }
         }
     }
+}
+
+/// Makes the new state `m` the next one of the database whose manifest is `current`. It keeps its
+/// stream; frames of the replaced timeline are never replayed as its own again.
+fn goes_on(m: &mut Manifest, current: &Manifest) {
+    m.stream = current.stream.clone();
+    m.replay_from = current.next_lsn;
+    m.next_lsn = current.next_lsn;
+    for e in m.tables.values_mut() {
+        e.flushed_lsn = current.next_lsn.saturating_sub(1);
+    }
+    m.segments = current.segments.clone();
+    m.history_floor = current.history_floor;
+    m.version = current.version + 1;
+    // A claim like an open's: a node that had the database open can't write over this.
+    m.fence = current.fence + 1;
 }
 
 /// Empties every table of a new state but those in `keep`, as TRUNCATE leaves a table: no

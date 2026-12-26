@@ -2417,6 +2417,20 @@ async fn references_imports_and_personal_values_resolve_and_cycles_are_reported(
     let heard = events(seq).await;
     assert!(heard.len() == 1 && heard[0]["key"] == "OTHER" && !heard[0].to_string().contains("SHARED"), "{heard:?}");
 
+    // Who may set an override and not delete takes their own back in a change: never everybody's
+    // value, nor another person's.
+    api.member("cat", "developer", None).await;
+    let (cats, _) = api.gate.grant("cat's cli", everything(), Some("usr_cat"));
+    api.gate.signed_in(&cats, true);
+    let back = async |t: &str, kind: &str| api.req(Method::POST, "/environments/staging/changes", Some(json!({ "ops": [{ "op": "delete", "key": "SHARED", "type": kind }] })), Some(t)).await.0;
+    let set = async |t: &str, value: &str| api.req(Method::PUT, "/environments/staging/secrets/SHARED", Some(json!({ "value": value, "type": "personal" })), Some(t)).await.0;
+    assert_eq!((back(&cli, "shared").await, back(&cats, "shared").await), (StatusCode::FORBIDDEN, StatusCode::FORBIDDEN));
+    assert_eq!((back(&cats, "personal").await, shared_for("root").await), (StatusCode::NOT_FOUND, json!("again")), "cat has none, and root's stays");
+    assert_eq!((back(&made, "personal").await, shared_for("root").await), (StatusCode::BAD_REQUEST, json!("again")), "nor a token root made");
+    assert_eq!(set(&cats, "cats").await, StatusCode::OK);
+    assert_eq!((back(&cli, "personal").await, shared_for("root").await, shared_for("cat").await), (StatusCode::CREATED, json!("from-staging"), json!("cats")));
+    assert_eq!((back(&cats, "personal").await, shared_for("cat").await, set(&cli, "again").await), (StatusCode::CREATED, json!("from-staging"), StatusCode::OK));
+
     // A revoked connection does nothing; what it set stays its person's.
     roll_secrets::Workloads::revoke(&*api.gate, &cli_id).unwrap();
     assert_eq!(api.req(Method::GET, "/environments/staging/values", None, Some(&cli)).await.0, StatusCode::UNAUTHORIZED);

@@ -97,7 +97,7 @@ async fn start(State(g): G, Path(id): Path<String>, ext: Extensions, body: axum:
     g.begin(&up, &who, return_to).await
 }
 
-/// A sign-in's `return_to`: a path on the dashboard, or the access page.
+/// A sign-in's `return_to`: a path on the dashboard, or Connections.
 pub(super) fn return_to(fields: &serde_json::Map<String, Value>) -> Result<String, Error> {
     match fields.get("return_to") {
         None | Some(Value::Null) => Ok(LANDING.to_string()),
@@ -413,7 +413,7 @@ impl Gateway {
 
     /// Why a person can't use an upstream as themselves now, if they can't.
     pub(super) fn unusable(&self, up: &Upstream, conn: Option<&Connection>) -> Option<Failure> {
-        let connect = "connect signed in to roll (the dashboard's access page)";
+        let connect = "connect signed in to roll (the dashboard's Connections page)";
         match conn {
             None => Some(Failure::Person { code: "not_connected", message: format!("you haven't connected your own account to {}: {connect}", up.name) }),
             Some(c) if !c.connected() => Some(Failure::Person { code: "reconnect", message: format!("your connection to {} stopped working ({}): {connect} again", up.name, c.why.as_deref().unwrap_or("its tokens lapsed")) }),
@@ -474,7 +474,7 @@ impl Gateway {
                 let said = |s: &str, more: &str| roll_access::upstreams::scopes_said(s, more);
                 Failure::StepUp {
                     message: format!(
-                        "{} needs more of your authorization than your connection grants (it asked for {}): connect again signed in to roll (the dashboard's access page) and approve {} there. roll never widens a connection on its own",
+                        "{} needs more of your authorization than your connection grants (it asked for {}): connect again signed in to roll (the dashboard's Connections page) and approve {} there. roll never widens a connection on its own",
                         up.name,
                         said(asked, " more"),
                         said(&wanted, "")

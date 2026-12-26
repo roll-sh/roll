@@ -228,7 +228,7 @@ impl Gateway {
         let protocol = self.session(&lane.key).map_or_else(|| super::LEGACY[0].to_string(), |s| s.protocol);
         let (a, id, by, n) = (self.access.clone(), up.id.clone(), user.to_string(), keep.len());
         let items = listed.items.clone();
-        blocking(move || a.pin(&id, &protocol, &keep, &items, &by)).await.map_err(|e| e.to_string())?;
+        blocking(move || a.pin(&id, &protocol, &keep, &items, None, &by)).await.map_err(|e| e.to_string())?;
         self.live.lock().unwrap_or_else(|e| e.into_inner()).remove(&lane.key);
         tracing::info!(upstream = %up.id, tools = n, "a person's own upstream was pinned as they connected");
         Ok(n)

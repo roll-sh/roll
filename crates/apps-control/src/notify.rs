@@ -1143,7 +1143,7 @@ impl Apps {
     /// send time in seconds, so a retry passes a receiver's replay window, and the delivery's id.
     #[allow(clippy::too_many_arguments)]
     async fn send(self: &Arc<Self>, t: &NotifyTarget, url: &str, secret: Option<&str>, delivery: &str, e: &Event, title: &str, text: &str, escalated: bool) -> Tried {
-        let link = self.cfg.web_url.as_ref().filter(|_| !e.service.is_empty()).map(|w| format!("{w}/dashboard/apps/{}?env={}", e.service, e.environment));
+        let link = self.cfg.web_url.as_ref().filter(|_| !e.service.is_empty()).map(|w| format!("{w}/dashboard/open/service/{}?env={}", e.service, e.environment));
         // An open alert's acknowledge page (signing in required), for people's channels.
         let (alert, ack) = match self.ack_link(&t.project, e).await {
             Some((a, l)) => (Some(a), Some(l)),

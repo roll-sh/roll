@@ -376,4 +376,9 @@ async fn a_pool_turn_runs_on_the_pool_and_not_the_machines_key() {
     // A bot's sessions, its agent's too, have none of the provider's web tools, whatever their mode
     // (this turn's is auto_edit; a running session can be raised in place).
     assert!(session.config.no_web && kid.config.no_web, "a bot's session with the provider's web tools");
+    // Nor the provider's own memory. A person's session here keeps both.
+    assert!(session.config.no_memory && kid.config.no_memory, "a bot's session with the provider's memory");
+    w.thread("claude", Some("hi"), false).await;
+    let person = w.wait("the person's session", |_| claude.sessions().into_iter().nth(2)).await;
+    assert!(!person.config.no_web && !person.config.no_memory);
 }

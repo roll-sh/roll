@@ -239,6 +239,7 @@ fn postgres() -> Router {
         .route("/v1/redis/databases/{id}", delete(|ext: axum::http::Extensions| async move { axum::Json(seen(&ext)) }))
         .route("/v1/apps/plan", post(|| async { axum::Json(json!({ "builder": "node" })) }))
         .route("/v1/storage/iam", post(|| async { "{}" }))
+        .route("/v1/storage/buckets/{name}/presign", post(|| async { axum::Json(json!({ "url": "https://s3.test/logs/a.txt?X-Amz-Signature=0" })) }))
         .route("/v1/storage/api/auth", axum::routing::put(|| async { axum::Json(json!({ "anon_key": "anon-1", "service_key": "service-1", "auth": { "jwt_issuer": "https://id.test" } })) }))
         // As storage answers with the keys asked for, and what the gate told it.
         .route("/v1/storage/cdn/worker", get(|ext: axum::http::Extensions| async move { axum::Json(json!({ "vars": { "ROLL_ORIGIN": "https://s3.test", "ROLL_CDN_PRESIGN_SECRET": "sign-1", "ROLL_CDN_JWT_SECRET": "sign-2" }, "may": ext.get::<roll_auth::Capable>().map(|c| c.0.clone()).unwrap_or_default() })) }))
@@ -2900,6 +2901,39 @@ async fn a_storage_credential_needs_reveal_before_it_is_made() {
         assert_eq!(d.call(OPERATOR, Method::POST, &format!("/v1/access/approvals/{id}/approve"), None).await.0, StatusCode::OK);
         let (s, out) = d.send(&asks, Method::POST, path, body(), &[("x-roll-approval", &id)]).await;
         assert_eq!(s, StatusCode::OK, "{action}: {out}");
+    }
+}
+
+/// A presigned link takes what it does (docs/permissions.md): one to download, `reveal`; one to
+/// upload, `write` too, which waits for a person where the rule asks.
+#[tokio::test]
+async fn a_presigned_upload_needs_write_too() {
+    let d = Daemon::new(50);
+    let path = "/v1/storage/buckets/logs/presign";
+    let rules = |actions: Value| json!([{ "product": "storage", "resources": "*", "actions": actions }]);
+    let (reads, _) = d.token(rules(json!({ "read": "allow", "reveal": "allow" })), json!({})).await;
+    let (writes, _) = d.token(rules(json!({ "read": "allow", "reveal": "allow", "write": "allow" })), json!({})).await;
+    let (asks, _) = d.token(rules(json!({ "read": "allow", "reveal": "allow", "write": "ask" })), json!({})).await;
+    for body in [json!({ "key": "a.txt" }), json!({ "key": "a.txt", "method": null }), json!({ "key": "a.txt", "method": "GET" }), json!({ "key": "a.txt", "method": "get" })] {
+        for token in [&reads, &writes, &asks] {
+            let (s, out) = d.call(token, Method::POST, path, Some(body.clone())).await;
+            assert_eq!(s, StatusCode::OK, "{body}: {out}");
+        }
+    }
+    for method in ["PUT", "put"] {
+        let body = || Some(json!({ "key": "a.txt", "method": method }));
+        let (s, out) = d.call(&reads, Method::POST, path, body()).await;
+        assert_eq!((s, out["needs"]["action"].as_str()), (StatusCode::FORBIDDEN, Some("write")), "{method}: {out}");
+        let (s, out) = d.call(&writes, Method::POST, path, body()).await;
+        assert_eq!(s, StatusCode::OK, "{method}: {out}");
+        let (_, out) = d.call(&asks, Method::POST, path, body()).await;
+        assert_eq!(out["code"], "approval_pending", "{method}: {out}");
+        let id = out["approval"].as_str().unwrap().to_string();
+        let card = d.call(OPERATOR, Method::GET, &format!("/v1/access/approvals/{id}"), None).await.1;
+        assert_eq!(card["action"], "write", "{method}: {card}");
+        assert_eq!(d.call(OPERATOR, Method::POST, &format!("/v1/access/approvals/{id}/approve"), None).await.0, StatusCode::OK);
+        let (s, out) = d.send(&asks, Method::POST, path, body(), &[("x-roll-approval", &id)]).await;
+        assert_eq!(s, StatusCode::OK, "{method}: {out}");
     }
 }
 

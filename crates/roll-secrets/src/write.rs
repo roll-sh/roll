@@ -1734,7 +1734,7 @@ impl Secrets {
             let outside: Vec<&str> = items
                 .iter()
                 .filter(|i| {
-                    let action = if matches!(i.action, ItemAction::Delete { .. }) { Action::Delete } else { Action::Write };
+                    let action = takes(i, caller);
                     let from_ok = match &i.action {
                         ItemAction::Move { from, .. } => [Action::Reveal, Action::Delete].into_iter().all(|a| caller.allows(a, &Scope::at(project, env, from).key(&i.key))),
                         _ => true,
@@ -1750,7 +1750,7 @@ impl Secrets {
         for i in items {
             let at = Scope::at(project, env, &i.path).key(&i.key);
             match &i.action {
-                ItemAction::Delete { .. } => caller.need(Action::Delete, &at)?,
+                ItemAction::Delete { .. } => caller.need(takes(i, caller), &at)?,
                 // Taken from one folder and written in another: write and delete where it is, write
                 // where it goes.
                 ItemAction::Move { from, replace } => {
@@ -2323,6 +2323,13 @@ impl Secrets {
             Ok(out)
         })
     }
+}
+
+/// What `item` takes in its folder. Deleting takes `delete`, except one's own personal value: that
+/// only gives its person everybody's again, so whoever may set one may take it back.
+fn takes(item: &Item, caller: &Caller) -> Action {
+    let own = !item.owner.is_empty() && Some(item.owner.as_str()) == caller.owner();
+    if matches!(item.action, ItemAction::Delete { .. }) && !own { Action::Delete } else { Action::Write }
 }
 
 /// Whether `items` are all the caller's own personal values (and there are some): a write that

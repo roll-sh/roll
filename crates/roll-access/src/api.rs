@@ -2060,7 +2060,7 @@ async fn activity(State(a): S, ext: Extensions, Query(q): Query<ActivityQuery>) 
 /// for a leak, the checkup's news about one).
 async fn alerts(State(a): S, ext: Extensions, Query(q): Query<AlertsQuery>) -> crate::Result<Json<Value>> {
     let theirs = who(&a, &ext)?.mine().map(str::to_string);
-    // The newest few (the access page): oldest first, the caller's own.
+    // The newest few (the Connections page): oldest first, the caller's own.
     if let Some(n) = q.last {
         if q.after.is_some() || q.latest.is_some() || !(1..=100).contains(&n) {
             return Err(Error::BadRequest("last is 1-100, alone".into()));

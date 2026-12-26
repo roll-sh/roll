@@ -341,6 +341,7 @@ fn session_config(cwd: &Path, mode: RuntimeMode) -> SessionConfig {
         isolated: false,
         provider: None,
         no_web: false,
+        no_memory: false,
     }
 }
 

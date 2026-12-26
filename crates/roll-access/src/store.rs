@@ -257,7 +257,7 @@ pub(crate) fn check_room(c: &code_sql::Conn<'_>, user: Option<&str>, now: i64) -
         && theirs >= i64::from(cap)
     {
         return Err(Error::Conflict(format!(
-            "roll's policy: a person holds at most {cap} live tokens and connections, and you have {theirs}: revoke ones you don't use first (the access page, or roll token revoke <id>)"
+            "roll's policy: a person holds at most {cap} live tokens and connections, and you have {theirs}: revoke ones you don't use first (on the Connections page, or with roll token revoke <id>)"
         )));
     }
     if theirs as usize >= USER_MAX_GRANTS {
