@@ -20,7 +20,8 @@ async fn node_with(options: kv_store::StoreOptions) -> (Arc<Node<Mysql>>, Arc<Lo
     for db in ["mysql/my-1", "mysql/my-2"] {
         store.create(db, Duration::from_secs(3600)).await.unwrap();
     }
-    let node = Node::new(quick(), Arc::new(Users::default()), Mysql { store, work: mysql_engine::Work::new(mysql_engine::WorkOptions::new(std::env::temp_dir())).unwrap() });
+    let users = Arc::new(Users::default());
+    let node = Node::new(quick(), users.clone(), mysql(store, &users));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(node.clone().serve_listener(listener, None));
@@ -62,6 +63,10 @@ async fn sleeping_connections_are_listed_and_killed() {
     assert_eq!(a.query(&one(b.id)).await.unwrap(), ["reader", "1", "Sleep", "1"]);
     assert_eq!(a.query(&one(a.id)).await.unwrap(), ["app", "1", "Query", "0"]);
     assert_eq!(a.query("SHOW STATUS LIKE 'Threads_connected'").await.unwrap(), ["Threads_connected", "2"]);
+    for way in ["received", "sent"] {
+        let bytes = a.query(&format!("SHOW STATUS LIKE 'Bytes_{way}'")).await.unwrap();
+        assert!(bytes[1].parse::<u64>().unwrap() > 100, "{bytes:?}");
+    }
     // A user without the privilege sees and ends their own only.
     assert_eq!(b.query("SELECT COUNT(*), MAX(ID) FROM performance_schema.processlist").await.unwrap(), ["1", &b.id.to_string()]);
     assert_eq!(b.query(&format!("KILL {}", a.id)).await.unwrap_err(), (1095, format!("#HY000You are not owner of thread {}", a.id)));
@@ -203,4 +208,52 @@ async fn a_reader_cant_stop_every_write() {
     a.query("SET lock_wait_timeout = 1").await.unwrap();
     let w = a.query("INSERT INTO d.t VALUES (1)").await;
     assert!(w.is_ok(), "the reader's lock: {got:?}; the writer: {w:?}");
+}
+
+/// Users made in SQL log in as the account whose host fits them best, within its limits, and what ends
+/// the account ends its connections, asleep or not.
+#[tokio::test]
+async fn users_made_in_sql_log_in_as_their_account() {
+    let (node, _log, addr) = node().await;
+    let made = "Tr1cky-enough-words";
+    let as_user = async |user: &str| Client::log_in(addr, &format!("{user}.my-1"), made).await.map_err(|p| error(&p));
+    let mut a = Client::connect(addr, "app.my-1").await;
+    a.query("CREATE DATABASE d").await.unwrap();
+    a.query("CREATE TABLE d.t (a INT PRIMARY KEY)").await.unwrap();
+    for sql in [
+        &format!("CREATE USER 'first.last' IDENTIFIED BY '{made}' WITH MAX_USER_CONNECTIONS 2"),
+        "CREATE USER 'first.last'@'10.%' IDENTIFIED BY 'An0ther-long-password'",
+        "GRANT SELECT ON d.* TO 'first.last'",
+        &format!("CREATE USER safe IDENTIFIED BY '{made}' REQUIRE SSL"),
+        "CREATE USER nobody",
+    ] {
+        a.query(sql).await.unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    // A client at 127.0.0.1 is the one at `%`.
+    let mut one = as_user("first.last").await.unwrap();
+    assert_eq!(one.query("SELECT CURRENT_USER()").await.unwrap(), ["first.last@%"]);
+    assert_eq!(one.query("SELECT COUNT(*) FROM d.t").await.unwrap(), ["0"]);
+    assert_eq!(one.query("INSERT INTO d.t VALUES (1)").await.unwrap_err().0, 1142);
+    let two = as_user("first.last").await.unwrap();
+    assert_eq!(as_user("first.last").await.err().unwrap().0, 1226);
+    // Without TLS, without a password, and not there at all look the same.
+    for user in ["safe", "nobody", "stranger"] {
+        assert_eq!(as_user(user).await.err().unwrap().0, 1045, "{user}");
+    }
+    // The database is another's: so are its users.
+    assert_eq!(Client::log_in(addr, "first.last.my-2", made).await.map_err(|p| error(&p)).err().unwrap().0, 1045);
+
+    // Asleep, its password changes: it doesn't wake with the old one.
+    drop(two);
+    until("all sleep", || node.loaded() == 0).await;
+    a.query("ALTER USER 'first.last' IDENTIFIED BY 'A-new-0ne-for-everybody'").await.unwrap();
+    assert_eq!(one.query("SELECT COUNT(*) FROM d.t").await.unwrap_err().0, 1045);
+    assert_eq!(as_user("first.last").await.err().unwrap().0, 1045);
+    // The same name again is another account.
+    a.query(&format!("ALTER USER 'first.last' IDENTIFIED BY '{made}'")).await.unwrap();
+    let mut one = as_user("first.last").await.unwrap();
+    until("all sleep", || node.loaded() == 0).await;
+    a.query("DROP USER 'first.last'").await.unwrap();
+    a.query(&format!("CREATE USER 'first.last' IDENTIFIED BY '{made}'")).await.unwrap();
+    assert_eq!(one.query("SELECT CURRENT_USER()").await.unwrap_err().0, 1045);
 }

@@ -45,7 +45,7 @@ export function serverlessFake({ now = Date.now, answer = () => ({ columns: ["1"
   };
   const shown = ({ schema: _, logins: __, url, http_url, connection, ...d }: Db, kind: Kind): ServerlessDb => ({ ...d, ...(kind === "sqlite" ? { url, http_url } : { connection }) }) as ServerlessDb;
   const login = (db: Db, name: string, access: SqliteToken["access"] = "full") => {
-    const l = { id: `sqt_${++n}`, name, login: name, access, hint: "x7Qa", created_ms: now(), password_ms: now(), expires_ms: null, last_used_ms: null };
+    const l = { id: `sqt_${++n}`, name, login: name, access, host: "%", can_log_in: true, hint: "x7Qa", created_ms: now(), password_ms: now(), expires_ms: null, last_used_ms: null };
     db.logins.unshift(l);
     return l;
   };

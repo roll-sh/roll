@@ -57,6 +57,9 @@ pub trait Database: Send + Sync + 'static {
     /// Resolves when storage says another node has taken the database over: nothing more can be
     /// committed here.
     fn lost(&self) -> impl Future<Output = ()> + Send;
+
+    /// So many bytes more came from its clients, and went to them.
+    fn traffic(&self, _received: u64, _sent: u64) {}
 }
 
 /// Who a session is for.
@@ -64,8 +67,9 @@ pub trait Database: Send + Sync + 'static {
 pub struct Start<'a> {
     pub connection_id: u32,
     pub user: &'a str,
-    /// The engine refuses every write.
-    pub read_only: bool,
+    /// The account of the database's that they are: its host and id.
+    pub host: &'a str,
+    pub account: u64,
     pub peer: SocketAddr,
     /// TLS's version and cipher suite, as OpenSSL names them.
     pub tls: Option<&'a (String, String)>,

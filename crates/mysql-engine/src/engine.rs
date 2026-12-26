@@ -67,6 +67,9 @@ impl Engine {
     /// Load a tenant. Little is read: the store's manifest, and the catalog when a statement needs it.
     pub async fn open(options: Options) -> Result<Arc<Engine>> {
         let db = options.store.open(&options.tenant).await.map_err(from_store)?;
+        if let Some(room) = options.room.clone() {
+            db.counts_in(move || room.hold());
+        }
         let catalog = Catalog::new(db.clone());
         let accounts = Accounts::new(db.clone(), options.directory);
         Ok(Arc::new(Engine {
