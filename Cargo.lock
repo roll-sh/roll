@@ -11685,10 +11685,14 @@ name = "tenant-log"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
+ "base64 0.22.1",
  "bytes",
  "futures",
+ "object_store",
  "parking_lot",
  "pg-storage",
+ "rand 0.8.8",
  "serde",
  "serde_json",
  "tempfile",
