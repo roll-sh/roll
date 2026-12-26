@@ -1,0 +1,341 @@
+//! information_schema: tables whose rows are made from the catalog when a statement names them.
+
+use crate::catalog::{DefaultValue, Index, IndexKind, Relation, Schema, Table, keys};
+use crate::ddl;
+use crate::error::from_store;
+use crate::names::Name;
+use crate::session::Session;
+use crate::show;
+use kv_store::{KeyRange, Span};
+use mysql_parser::Mode;
+use mysql_parser::ast::StatementKind;
+use mysql_types::{Charset, Collation, Env, Error, Kind, Result, Row, Type, Value, cast};
+use std::sync::{Arc, LazyLock};
+
+/// Every table there is here, by its name.
+static TABLES: LazyLock<Vec<Table>> = LazyLock::new(|| {
+    let sql = include_bytes!("tables.sql");
+    let mode = Mode::default();
+    let mut out = Vec::new();
+    let mut at = 0;
+    loop {
+        let parsed = mysql_parser::parse(&sql[at..], &mode).expect("tables.sql is ours");
+        let StatementKind::CreateTable(c) = &parsed.statement.kind else { unreachable!("only tables") };
+        let mut env = Env::default();
+        let collation = Collation::by_name("utf8mb3_general_ci").expect("a collation there is");
+        out.push(ddl::create_table("information_schema", c, &mut ddl::Context { env: &mut env, collation, now_ms: 0 }).expect("tables.sql is ours"));
+        match parsed.next {
+            Some(next) => at += next,
+            None => return out,
+        }
+    }
+});
+
+/// What a row is made of before its columns' types are known.
+fn s(v: impl AsRef<str>) -> Value {
+    Value::str(v.as_ref())
+}
+
+fn n(v: u64) -> Value {
+    Value::UInt(v)
+}
+
+fn opt(v: Option<Value>) -> Value {
+    v.unwrap_or(Value::Null)
+}
+
+fn yes(b: bool) -> Value {
+    s(if b { "YES" } else { "NO" })
+}
+
+/// 1970 for what has no time: `ms` in the session's zone.
+fn time(ms: i64) -> Value {
+    Value::Timestamp(ms / 1000 * 1_000_000)
+}
+
+impl Session {
+    /// A table of information_schema with its rows. 1109 for a name that is none.
+    pub(crate) async fn information(&self, name: &Name) -> Result<Relation> {
+        let Some(t) = TABLES.iter().find(|t| t.name.eq_ignore_ascii_case(&name.name)) else {
+            return Err(Error::new(1109, format!("Unknown table '{}' in information_schema", name.name.to_uppercase())));
+        };
+        let made = self.rows_of(&t.name).await?;
+        let types = t.columns.iter().map(|c| c.ty.to_type()).collect::<Result<Vec<_>>>()?;
+        let mut env = self.env();
+        let mut rows = Vec::with_capacity(made.len());
+        for r in made {
+            debug_assert_eq!(r.len(), types.len(), "{}", t.name);
+            let row = r.into_iter().zip(&types).zip(&t.columns).map(|((v, ty), c)| {
+                let from = match &v {
+                    Value::Bytes(b) => Type::varchar(b.len() as u32, Collation::DEFAULT),
+                    Value::Timestamp(_) => Type::new(Kind::Timestamp),
+                    Value::Int(_) => Type::int(Kind::BigInt, false),
+                    _ => Type::int(Kind::BigInt, true),
+                };
+                cast::store(&v, &from, ty, &c.name, &mut env)
+            }).collect::<Result<Row>>()?;
+            rows.push(row);
+        }
+        Ok(Relation::Made(t.clone(), Arc::new(rows)))
+    }
+
+    /// Every relation of every schema, with the schemas.
+    async fn everything(&self) -> Result<Vec<(Schema, Vec<Relation>)>> {
+        let mut out = Vec::new();
+        for schema in self.engine.catalog.schemas().await? {
+            let relations = self.engine.catalog.relations(&schema.name).await?;
+            out.push((schema, relations));
+        }
+        Ok(out)
+    }
+
+    async fn rows_of(&self, table: &str) -> Result<Vec<Row>> {
+        let mut out = Vec::new();
+        match table {
+            "SCHEMATA" => {
+                out.push(vec![s("def"), s("information_schema"), s("utf8mb3"), s("utf8mb3_general_ci"), Value::Null, s("NO")]);
+                for schema in self.engine.catalog.schemas().await? {
+                    let c = Collation::by_id(schema.collation).unwrap_or(Collation::DEFAULT);
+                    out.push(vec![s("def"), s(&schema.name), s(c.charset().name()), s(c.name()), Value::Null, s("NO")]);
+                }
+            }
+            "TABLES" => {
+                for t in TABLES.iter() {
+                    let mut row = vec![s("def"), s("information_schema"), s(&t.name), s("SYSTEM VIEW"), Value::Null, n(10), Value::Null, n(0), n(0), n(0), n(0), n(0), n(0)];
+                    row.extend([Value::Null, time(0), Value::Null, Value::Null, Value::Null, Value::Null, s(""), s("")]);
+                    out.push(row);
+                }
+                for (schema, relations) in self.everything().await? {
+                    for r in &relations {
+                        out.push(match r {
+                            Relation::Table(t) => self.table_row(t).await?,
+                            _ => {
+                                let mut row = vec![s("def"), s(&schema.name), s(r.name()), s("VIEW")];
+                                row.resize(20, Value::Null);
+                                row[14] = time(0);
+                                row.push(s("VIEW"));
+                                row
+                            }
+                        });
+                    }
+                }
+            }
+            "COLUMNS" => {
+                for t in TABLES.iter() {
+                    columns(t, &mut out)?;
+                }
+                for (_, relations) in self.everything().await? {
+                    for r in &relations {
+                        if let Relation::Table(t) = r {
+                            columns(t, &mut out)?;
+                        }
+                    }
+                }
+            }
+            "STATISTICS" => self.each_index(&mut out, |t, i, out| {
+                for (at, p) in i.parts.iter().enumerate() {
+                    let c = t.column_by_id(p.column);
+                    out.push(vec![
+                        s("def"), s(&t.schema), s(&t.name), n(!i.is_unique() as u64), s(&t.schema), s(&i.name), n(at as u64 + 1),
+                        opt(c.map(|c| s(&c.name))), s(if p.desc { "D" } else { "A" }), n(t.distinct(i.id, at + 1).unwrap_or(0.0) as u64),
+                        opt(p.prefix.map(|p| n(p as u64))), Value::Null, s(if c.is_some_and(|c| c.nullable) { "YES" } else { "" }),
+                        s(if i.kind == IndexKind::FullText { "FULLTEXT" } else { "BTREE" }), s(""), s(&i.comment), yes(!i.invisible), Value::Null,
+                    ]);
+                }
+            }).await?,
+            "KEY_COLUMN_USAGE" => {
+                self.each_index(&mut out, |t, i, out| {
+                    if !i.is_unique() {
+                        return;
+                    }
+                    for (at, p) in i.parts.iter().enumerate() {
+                        let mut row = vec![s("def"), s(&t.schema), s(&i.name), s("def"), s(&t.schema), s(&t.name), opt(t.column_by_id(p.column).map(|c| s(&c.name))), n(at as u64 + 1)];
+                        row.resize(12, Value::Null);
+                        out.push(row);
+                    }
+                }).await?;
+                self.each_table(&mut out, |t, out| {
+                    for f in &t.foreign_keys {
+                        for (at, (c, parent)) in f.columns.iter().zip(&f.parent_columns).enumerate() {
+                            let place = n(at as u64 + 1);
+                            out.push(vec![
+                                s("def"), s(&t.schema), s(&f.name), s("def"), s(&t.schema), s(&t.name), opt(t.column_by_id(*c).map(|c| s(&c.name))),
+                                place.clone(), place, s(&f.parent_schema), s(&f.parent_table), s(parent),
+                            ]);
+                        }
+                    }
+                }).await?;
+            }
+            "TABLE_CONSTRAINTS" => self.each_table(&mut out, |t, out| {
+                let mut one = |name: &str, kind: &str, enforced: bool| {
+                    out.push(vec![s("def"), s(&t.schema), s(name), s(&t.schema), s(&t.name), s(kind), yes(enforced)]);
+                };
+                for i in &t.indexes {
+                    match i.kind {
+                        IndexKind::Primary => one(&i.name, "PRIMARY KEY", true),
+                        IndexKind::Unique => one(&i.name, "UNIQUE", true),
+                        _ => {}
+                    }
+                }
+                t.foreign_keys.iter().for_each(|f| one(&f.name, "FOREIGN KEY", true));
+                t.checks.iter().for_each(|c| one(&c.name, "CHECK", c.enforced));
+            }).await?,
+            "REFERENTIAL_CONSTRAINTS" => {
+                let all = self.everything().await?;
+                let tables = || all.iter().flat_map(|(_, r)| r).filter_map(|r| match r {
+                    Relation::Table(t) => Some(t),
+                    _ => None,
+                });
+                for t in tables() {
+                    for f in &t.foreign_keys {
+                        let parent = tables().find(|p| p.schema == f.parent_schema && p.name == f.parent_table);
+                        let key = parent.and_then(|p| p.indexes.iter().find(|i| {
+                            i.is_unique() && i.parts.iter().map(|x| x.column).eq(f.parent_columns.iter().filter_map(|c| p.column(c)).map(|c| c.id))
+                        }));
+                        out.push(vec![
+                            s("def"), s(&t.schema), s(&f.name), s("def"), s(&f.parent_schema), opt(key.map(|k| s(&k.name))), s("NONE"),
+                            s(f.on_update.sql()), s(f.on_delete.sql()), s(&t.name), s(&f.parent_table),
+                        ]);
+                    }
+                }
+            }
+            "CHECK_CONSTRAINTS" => self.each_table(&mut out, |t, out| {
+                out.extend(t.checks.iter().map(|c| vec![s("def"), s(&t.schema), s(&c.name), s(&c.expr)]));
+            }).await?,
+            "VIEWS" => {
+                for (_, relations) in self.everything().await? {
+                    for r in &relations {
+                        if let Relation::View(v) = r {
+                            out.push(vec![
+                                s("def"), s(&v.schema), s(&v.name), s(&v.query), s(v.check_option.as_deref().unwrap_or("NONE")), s("NO"), s(&v.definer),
+                                s(if v.invoker { "INVOKER" } else { "DEFINER" }), s("utf8mb4"), s("utf8mb4_0900_ai_ci"),
+                            ]);
+                        }
+                    }
+                }
+            }
+            "CHARACTER_SETS" => out.extend(Charset::all().map(|c| vec![s(c.name()), s(Collation::default_of(c).name()), s(show::description(c)), n(c.max_len() as u64)])),
+            "COLLATIONS" => out.extend(Collation::all().iter().map(|c| vec![
+                s(c.name()), s(c.charset().name()), n(c.id() as u64), s(if c.is_default() { "Yes" } else { "" }), s("Yes"),
+                n(c.pads() as u64), s(if c.pads() { "PAD SPACE" } else { "NO PAD" }),
+            ])),
+            "COLLATION_CHARACTER_SET_APPLICABILITY" => out.extend(Collation::all().iter().map(|c| vec![s(c.name()), s(c.charset().name())])),
+            "ENGINES" => out.push(["InnoDB", "DEFAULT", "Supports transactions, row-level locking, and foreign keys", "YES", "NO", "YES"].map(s).to_vec()),
+            "PARTITIONS" => {
+                for (_, relations) in self.everything().await? {
+                    for r in &relations {
+                        if let Relation::Table(t) = r {
+                            let whole = self.table_row(t).await?;
+                            let mut row = vec![s("def"), s(&t.schema), s(&t.name)];
+                            row.resize(12, Value::Null);
+                            row.extend(whole[7..13].iter().cloned());
+                            row.extend([time(t.created_ms), Value::Null, Value::Null, Value::Null, s(""), s(""), Value::Null]);
+                            out.push(row);
+                        }
+                    }
+                }
+            }
+            // There are none of these: triggers, events and stored programs aren't supported, and
+            // statistics and files are roll's own matter.
+            "ROUTINES" | "PARAMETERS" | "TRIGGERS" | "EVENTS" | "FILES" | "PLUGINS" | "COLUMN_STATISTICS" => {}
+            other => return Err(Error::unsupported(format!("information_schema.{other}"))),
+        }
+        Ok(out)
+    }
+
+    async fn each_table(&self, out: &mut Vec<Row>, f: fn(&Table, &mut Vec<Row>)) -> Result<()> {
+        for (_, relations) in self.everything().await? {
+            for r in &relations {
+                if let Relation::Table(t) = r {
+                    f(t, out);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn each_index(&self, out: &mut Vec<Row>, f: fn(&Table, &Index, &mut Vec<Row>)) -> Result<()> {
+        for (_, relations) in self.everything().await? {
+            for r in &relations {
+                if let Relation::Table(t) = r {
+                    t.indexes.iter().filter(|i| i.kind != IndexKind::Hidden).for_each(|i| f(t, i, out));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `information_schema.tables`' row, and SHOW TABLE STATUS's.
+    pub(crate) async fn table_row(&self, t: &Table) -> Result<Row> {
+        let size = |index: &Index| KeyRange::from(Span::prefix(keys::index(t.id, index.id)));
+        let own = self.engine.db.estimate(&size(t.clustered())).await.map_err(from_store)?;
+        let mut others = 0;
+        for i in &t.indexes[1..] {
+            others += self.engine.db.estimate(&size(i)).await.map_err(from_store)?.bytes;
+        }
+        let next = match t.auto_increment() {
+            Some(_) => {
+                let next = self.engine.db.counter(t.id as u64).await.map_err(from_store)?.next();
+                // Before the first row the server says NULL.
+                if next > 1 { n(next) } else { Value::Null }
+            }
+            None => Value::Null,
+        };
+        let format = t.options.iter().find(|(o, _)| o == "ROW_FORMAT").map_or("Dynamic".into(), |(_, f)| {
+            let mut c = f.to_lowercase();
+            c[..1].make_ascii_uppercase();
+            c
+        });
+        let options = t.options.iter().map(|(o, v)| format!("{}={v}", o.to_lowercase())).collect::<Vec<_>>().join(" ");
+        Ok(vec![
+            s("def"), s(&t.schema), s(&t.name), s("BASE TABLE"), s("InnoDB"), n(10), s(format), n(own.rows),
+            n(own.bytes.checked_div(own.rows).unwrap_or(0)), n(own.bytes), n(0), n(others), n(0), next, time(t.created_ms), Value::Null, Value::Null,
+            s(Collation::by_id(t.collation).unwrap_or(Collation::DEFAULT).name()), Value::Null, s(options), s(&t.comment),
+        ])
+    }
+}
+
+/// `information_schema.columns`' rows of a table.
+fn columns(t: &Table, out: &mut Vec<Row>) -> Result<()> {
+    for (at, c) in t.columns.iter().enumerate() {
+        let ty = c.ty.to_type()?;
+        let textual = ty.is_string() && !ty.is_binary() || matches!(ty.kind, Kind::Enum | Kind::Set);
+        let sql = ty.sql();
+        let data_type = sql.split(['(', ' ']).next().unwrap_or_default().to_string();
+        let characters = (ty.is_string() || textual).then(|| match ty.is_blob() && textual {
+            // A TEXT is counted in bytes.
+            true => (ty.length / ty.charset().max_len()) as u64 * if ty.length == u32::MAX { ty.charset().max_len() as u64 } else { 1 },
+            false => ty.length as u64,
+        });
+        let characters = if ty.is_blob() { Some(ty.length as u64) } else { characters };
+        let bytes = characters.map(|n| if ty.is_blob() || !textual { n } else { n * ty.charset().max_len() as u64 });
+        let (precision, scale) = match ty.kind {
+            Kind::TinyInt => (Some(3), Some(0)),
+            Kind::SmallInt => (Some(5), Some(0)),
+            Kind::MediumInt => (Some(7), Some(0)),
+            Kind::Int => (Some(10), Some(0)),
+            Kind::BigInt => (Some(if ty.unsigned { 20 } else { 19 }), Some(0)),
+            Kind::Decimal => (Some(ty.length as u64), Some(ty.scale as u64)),
+            Kind::Float | Kind::Double => {
+                let fixed = ty.scale != mysql_types::types::NOT_FIXED;
+                (Some(ty.length as u64), fixed.then_some(ty.scale as u64))
+            }
+            Kind::Bit => (Some(ty.length as u64), None),
+            _ => (None, None),
+        };
+        let digits = matches!(ty.kind, Kind::Time | Kind::DateTime | Kind::Timestamp).then_some(ty.scale as u64);
+        let (key, extra) = show::key_and_extra(t, c);
+        let default = match &c.default {
+            None | Some(DefaultValue::Null) => Value::Null,
+            Some(d) => s(show::default_text(d)),
+        };
+        out.push(vec![
+            s("def"), s(&t.schema), s(&t.name), s(&c.name), n(at as u64 + 1), default, yes(c.nullable), s(data_type),
+            opt(characters.map(n)), opt(bytes.map(n)), opt(precision.map(n)), opt(scale.map(n)), opt(digits.map(n)),
+            if textual { s(ty.charset().name()) } else { Value::Null }, if textual { s(ty.collation.name()) } else { Value::Null },
+            s(sql), s(key), s(extra), s("select,insert,update,references"), s(&c.comment),
+            s(c.generated.as_ref().map_or("", |g| &g.expr)), Value::Null,
+        ]);
+    }
+    Ok(())
+}

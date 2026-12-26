@@ -190,6 +190,17 @@ pub enum Action {
     SetNull,
 }
 
+impl Action {
+    pub fn sql(self) -> &'static str {
+        match self {
+            Action::NoAction => "NO ACTION",
+            Action::Restrict => "RESTRICT",
+            Action::Cascade => "CASCADE",
+            Action::SetNull => "SET NULL",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Check {
     pub name: String,
@@ -221,6 +232,9 @@ pub struct View {
 pub enum Relation {
     Table(Table),
     View(View),
+    /// A table made for one statement, with its rows: information_schema's.
+    #[serde(skip)]
+    Made(Table, Arc<Vec<mysql_types::Row>>),
 }
 
 const KINDS: [(Kind, &str); 25] = [
@@ -268,10 +282,29 @@ impl Index {
     }
 }
 
+impl Column {
+    /// A column of a table made for a moment.
+    pub fn plain(id: u32, name: &str, ty: &Type) -> Column {
+        Column {
+            id, name: name.into(), ty: StoredType::of(ty, false), nullable: true, default: Some(DefaultValue::Null), on_update_now: None,
+            auto_increment: false, generated: None, invisible: false, comment: String::new(), absent: None,
+        }
+    }
+}
+
+impl Table {
+    /// A table of nothing.
+    pub const NONE: Table = Table {
+        id: 0, schema: String::new(), name: String::new(), columns: Vec::new(), indexes: Vec::new(), foreign_keys: Vec::new(), checks: Vec::new(),
+        collation: 255, comment: String::new(), options: Vec::new(), next_column: 0, next_index: 0, version: 0, created_ms: 0,
+        dropped: Vec::new(), stats: None,
+    };
+}
+
 impl Relation {
     pub fn name(&self) -> &str {
         match self {
-            Relation::Table(t) => &t.name,
+            Relation::Table(t) | Relation::Made(t, _) => &t.name,
             Relation::View(v) => &v.name,
         }
     }

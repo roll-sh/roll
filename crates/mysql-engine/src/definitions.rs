@@ -74,7 +74,7 @@ impl Session {
         match self.engine.catalog.relation(&n.schema, &n.name).await?.as_deref() {
             Some(Relation::Table(t)) => Ok(t.clone()),
             Some(Relation::View(_)) => Err(Error::new(1347, format!("'{}.{}' is not BASE TABLE", n.schema, n.name))),
-            None => Err(Error::new(1146, format!("Table '{}.{}' doesn't exist", n.schema, n.name))),
+            Some(Relation::Made(..)) | None => Err(Error::new(1146, format!("Table '{}.{}' doesn't exist", n.schema, n.name))),
         }
     }
 
@@ -144,7 +144,7 @@ impl Session {
         for r in &relations {
             match r {
                 Relation::Table(t) => c.drop_table(t).await?,
-                Relation::View(v) => c.forget(name, &v.name).await?,
+                r => c.forget(name, r.name()).await?,
             }
         }
         c.drop_schema(name).await?;
@@ -247,6 +247,7 @@ impl Session {
             match &**r {
                 Relation::Table(t) => c.drop_table(t).await?,
                 Relation::View(v) => c.forget(&v.schema, &v.name).await?,
+                Relation::Made(..) => {}
             }
         }
         c.commit().await?;
@@ -289,14 +290,14 @@ impl Session {
             let r = match r {
                 Relation::Table(t) => Relation::Table(Table { schema: to.schema.clone(), name: to.name.clone(), version: t.version + 1, ..t }),
                 Relation::View(v) if from.schema == to.schema => Relation::View(View { name: to.name.clone(), version: v.version + 1, ..v }),
-                Relation::View(_) => return Err(Error::new(1450, format!("Changing schema from '{}' to '{}' is not allowed.", from.schema, to.schema))),
+                _ => return Err(Error::new(1450, format!("Changing schema from '{}' to '{}' is not allowed.", from.schema, to.schema))),
             };
             there.insert(to.clone(), Some(r));
         }
         let mut c = self.engine.catalog.change()?;
         for (n, r) in there {
             match r {
-                None => c.forget(&n.schema, &n.name).await?,
+                None | Some(Relation::Made(..)) => c.forget(&n.schema, &n.name).await?,
                 Some(Relation::Table(t)) => c.put_table(t).await?,
                 Some(Relation::View(v)) => c.put_view(v).await?,
             }
@@ -334,7 +335,7 @@ impl Session {
         let mut scan = change.tx.scan(rows.indexes[0].span.clone().into(), ScanOptions::default()).map_err(from_store)?;
         let mut row = vec![Value::Null; t.columns.len()];
         loop {
-            let batch = self.killer.guard(scan.next_batch()).await?.map_err(from_store)?;
+            let batch = self.killer.guard(std::pin::pin!(scan.next_batch())).await?.map_err(from_store)?;
             if batch.is_empty() {
                 return Ok(());
             }

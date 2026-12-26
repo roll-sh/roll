@@ -30,7 +30,7 @@ pub struct Insert {
     pub source: Source,
     /// ON DUPLICATE KEY UPDATE. Slots: the row there is, then the row that would have been.
     pub on_duplicate: Vec<(usize, Given)>,
-    pub subqueries: Vec<Subquery>,
+    pub subqueries: Arc<[Subquery]>,
 }
 
 pub enum Source {
@@ -115,7 +115,7 @@ impl Binder<'_> {
         let (source, on_duplicate) = bound?;
         debug_assert!(b.width == 0 || b.width == 2 * width);
         self.all_found()?;
-        Ok(Insert { table, columns, source, on_duplicate, subqueries: b.subqueries })
+        Ok(Insert { table, columns, source, on_duplicate, subqueries: b.subqueries.into() })
     }
 
     pub fn update(&mut self, u: &ast::Update) -> Bound<Target> {
@@ -173,7 +173,7 @@ impl Binder<'_> {
         self.all_found()?;
         let mut columns: Vec<Output> = b.tables[0].columns.iter().map(|c| Output { name: c.name.clone(), ty: c.ty.clone(), nullable: c.nullable, source: None }).collect();
         columns.push(Output { name: String::new(), ty: Type::varchar(0, mysql_types::Collation::BINARY), nullable: false, source: None });
-        Ok(Target { table, query: Query { root, width: width + 1, columns, subqueries: b.subqueries }, set })
+        Ok(Target { table, query: Query { root, width: width + 1, columns, subqueries: b.subqueries.into() }, set })
     }
 
     fn assignments(&mut self, table: &catalog::Table, set: &[ast::Assignment]) -> Bound<Vec<(usize, Given)>> {
@@ -211,6 +211,7 @@ impl Binder<'_> {
             Some(Some(r)) => match &**r {
                 Relation::Table(t) => Ok(Arc::new(t.clone())),
                 Relation::View(_) => Err(Error::unsupported("changing rows through a view").into()),
+                Relation::Made(..) => Err(Error::new(1044, format!("Access denied to database '{}'", n.schema)).into()),
             },
         }
     }

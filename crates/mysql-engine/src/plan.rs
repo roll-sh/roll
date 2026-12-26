@@ -137,7 +137,7 @@ pub struct Query {
     pub width: usize,
     /// The columns it answers, from slot 0 on. The row may have more after them (sort keys).
     pub columns: Vec<Output>,
-    pub subqueries: Vec<Subquery>,
+    pub subqueries: Arc<[Subquery]>,
 }
 
 #[derive(Clone, Debug)]
@@ -177,26 +177,26 @@ pub enum Op {
     One,
     /// No row: a filter that can't be true.
     Nothing,
-    Scan(Scan),
+    Scan(Arc<Scan>),
     /// A list of rows: VALUES, and tables made in memory (information_schema).
     Rows { first_slot: usize, rows: Arc<Vec<Vec<Value>>> },
     /// A derived table, view or CTE, filling `slots`.
     Derived { slots: Range<usize>, query: Arc<Query>, lateral: bool },
-    Filter { input: Box<Node>, on: Vec<Expr> },
+    Filter { input: Arc<Node>, on: Vec<Expr> },
     /// For each row of `left`, the rows of `right`, which may read the left row's slots (an index
     /// lookup, a lateral table).
-    NestedLoop { left: Box<Node>, right: Box<Node>, kind: Join, on: Vec<Expr> },
+    NestedLoop { left: Arc<Node>, right: Arc<Node>, kind: Join, on: Vec<Expr> },
     /// `right` is read whole, into a table by its keys.
-    HashJoin { left: Box<Node>, right: Box<Node>, kind: Join, keys: Vec<HashKey>, on: Vec<Expr> },
+    HashJoin { left: Arc<Node>, right: Arc<Node>, kind: Join, keys: Vec<HashKey>, on: Vec<Expr> },
     /// Out: the keys, then the aggregates. `ordered`: the input comes grouped already.
-    Aggregate { input: Box<Node>, keys: Vec<Expr>, aggregates: Vec<Aggregate>, rollup: bool, ordered: bool },
+    Aggregate { input: Arc<Node>, keys: Vec<Expr>, aggregates: Vec<Aggregate>, rollup: bool, ordered: bool },
     /// Adds a slot for each function, after the input's.
-    Window { input: Box<Node>, windows: Vec<Window> },
-    Project { input: Box<Node>, exprs: Vec<Expr> },
+    Window { input: Arc<Node>, windows: Vec<Window> },
+    Project { input: Arc<Node>, exprs: Vec<Expr> },
     /// Rows that differ in their first `columns` slots.
-    Distinct { input: Box<Node>, columns: usize },
-    Sort { input: Box<Node>, by: Vec<Order>, top: Option<Limit> },
-    Limit { input: Box<Node>, limit: Limit },
+    Distinct { input: Arc<Node>, columns: usize },
+    Sort { input: Arc<Node>, by: Vec<Order>, top: Option<Limit> },
+    Limit { input: Arc<Node>, limit: Limit },
     /// Its arms are blocks beside this one, not inside it: they see the same rows around them.
     Set { first: Arc<Query>, rest: Vec<(SetOp, bool, Arc<Query>)> },
     /// `WITH RECURSIVE`: `step` reads what the round before gave through [`Op::Working`].

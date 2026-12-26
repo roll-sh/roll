@@ -25,24 +25,7 @@ pub fn create_table(schema: &str, c: &ast::CreateTable, cx: &mut Context) -> Res
     if c.partitioning.is_some() {
         return Err(Error::unsupported("PARTITION BY"));
     }
-    let mut t = Table {
-        id: 0,
-        schema: schema.into(),
-        name: c.name.name.name.clone(),
-        columns: vec![],
-        indexes: vec![],
-        foreign_keys: vec![],
-        checks: vec![],
-        collation: 0,
-        comment: String::new(),
-        options: vec![],
-        next_column: 0,
-        next_index: 0,
-        version: 1,
-        created_ms: cx.now_ms,
-        dropped: vec![],
-        stats: None,
-    };
+    let mut t = Table { schema: schema.into(), name: c.name.name.name.clone(), version: 1, created_ms: cx.now_ms, ..Table::NONE };
     check_name(&t.name)?;
     let collation = options(&mut t, &c.options, cx)?;
     t.collation = collation.id();

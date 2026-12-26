@@ -11,6 +11,9 @@ use std::ops::Range;
 /// The most tables a join has, as the manual says.
 const MAX_TABLES: usize = 61;
 
+/// Its names are the same in any case.
+const INFORMATION: &str = "information_schema";
+
 /// Views in views: more is one that names itself.
 const MAX_VIEWS: u32 = 64;
 
@@ -103,7 +106,7 @@ impl Binder<'_> {
                 }).collect::<Vec<_>>();
                 let rows = first.root.rows + rest.iter().map(|(_, _, q)| q.root.rows).sum::<f64>();
                 let root = Node { op: Op::Set { first, rest }, rows, cost: rows };
-                self.ordered(Query { root, width: 0, columns, subqueries: vec![] }, reads, order, limit)
+                self.ordered(Query { root, width: 0, columns, subqueries: Arc::from([]) }, reads, order, limit)
             }
         }
     }
@@ -138,9 +141,9 @@ impl Binder<'_> {
             // Its expressions number their own subqueries: it stays a query of its own.
             let rows = q.root.rows;
             let op = Op::Set { first: Arc::new(q), rest: vec![] };
-            q = Query { root: Node { op, rows, cost: rows }, width: 0, columns, subqueries: vec![] };
+            q = Query { root: Node { op, rows, cost: rows }, width: 0, columns, subqueries: Arc::from([]) };
         }
-        q.subqueries = b.subqueries;
+        q.subqueries = b.subqueries.into();
         q.root = planner::sort_and_limit(q.root, by, limit);
         let mut reads = reads;
         reads.extend(b.reads);
@@ -162,21 +165,21 @@ impl Binder<'_> {
             let columns = exprs.iter().enumerate().map(|(i, e)| Output::plain(format!("column_{i}"), e)).collect();
             reads.extend(b.reads);
             let one = Node { op: Op::One, rows: 1.0, cost: 0.0 };
-            arms.push(Query { root: planner::project(one, exprs), width: 0, columns, subqueries: b.subqueries });
+            arms.push(Query { root: planner::project(one, exprs), width: 0, columns, subqueries: b.subqueries.into() });
         }
         let columns = one_shape(&mut arms, self.types)?;
         let mut arms = arms.into_iter().map(Arc::new);
         let first = arms.next().unwrap();
         let rest: Vec<_> = arms.map(|q| (SetOp::Union, true, q)).collect();
         let n = (rest.len() + 1) as f64;
-        Ok((Query { root: Node { op: Op::Set { first, rest }, rows: n, cost: n }, width: 0, columns, subqueries: vec![] }, reads))
+        Ok((Query { root: Node { op: Op::Set { first, rest }, rows: n, cost: n }, width: 0, columns, subqueries: Arc::from([]) }, reads))
     }
 
     fn select(&mut self, s: &ast::Select, order: &[ast::OrderItem], limit: Option<&ast::Limit>, locking: &[ast::Locking]) -> Bound<(Query, BTreeSet<usize>)> {
         self.blocks.push(Block::default());
         let out = self.select_in(s, order, limit, locking);
         let b = self.blocks.pop().unwrap();
-        out.map(|(root, columns)| (Query { root, width: b.width, columns, subqueries: b.subqueries }, b.reads))
+        out.map(|(root, columns)| (Query { root, width: b.width, columns, subqueries: b.subqueries.into() }, b.reads))
     }
 
     fn select_in(&mut self, s: &ast::Select, order: &[ast::OrderItem], limit: Option<&ast::Limit>, locking: &[ast::Locking]) -> Bound<(Node, Vec<Output>)> {
@@ -238,6 +241,10 @@ impl Binder<'_> {
             let mut o = Output::plain(i.name.clone(), e);
             if let ast::ExprKind::Column(name) = &i.ast.kind {
                 o.source = self.source(name);
+                // information_schema's columns are called what they are, however they're written.
+                if let Some(s) = o.source.as_ref().filter(|s| !i.aliased && s.table.schema == INFORMATION) {
+                    o.name = s.table.columns[s.column].name.clone();
+                }
             }
             columns.push(o);
         }
@@ -306,8 +313,8 @@ impl Binder<'_> {
         let mut out = Vec::with_capacity(items.len());
         for i in items {
             let (schema, table) = match i {
-                SelectItem::Expr { expr, name, .. } => {
-                    out.push(ListItem { name: name.clone(), ast: expr.clone() });
+                SelectItem::Expr { expr, name, alias } => {
+                    out.push(ListItem { name: name.clone(), ast: expr.clone(), aliased: alias.is_some() });
                     continue;
                 }
                 SelectItem::Wildcard { schema, table, .. } => (schema, table),
@@ -538,6 +545,10 @@ impl Binder<'_> {
                 let hints = n.index_hints.clone();
                 Ok(self.item(items, Item::Table { table, alias, first_slot: slots.start, lock: None, hints, key_slot: None }))
             }
+            Relation::Made(t, rows) => {
+                let slots = self.add_table(&Arc::new(t.clone()), alias, Some(name.schema))?;
+                Ok(self.item(items, Item::Rows { slots, rows: rows.clone() }))
+            }
             Relation::View(v) => {
                 let parsed = mysql_parser::parse(v.query.as_bytes(), &mysql_parser::Mode::default()).map_err(crate::error::from_parser)?;
                 let ast::StatementKind::Query(q) = parsed.statement.kind else {
@@ -605,7 +616,7 @@ impl Binder<'_> {
         let columns = base.columns.clone();
         let rows = base.root.rows * 10.0;
         let op = Op::Recursive { base: Arc::new(base), step: Arc::new(step), distinct: !s.rest[split].all, id };
-        Ok(Some((Query { root: Node { op, rows, cost: rows }, width: 0, columns, subqueries: vec![] }, reads)))
+        Ok(Some((Query { root: Node { op, rows, cost: rows }, width: 0, columns, subqueries: Arc::from([]) }, reads)))
     }
 
     /// Bind a derived table: it sees the block's tables only when it is LATERAL.
@@ -672,6 +683,7 @@ impl Binder<'_> {
 struct ListItem {
     name: String,
     ast: ast::Expr,
+    aliased: bool,
 }
 
 impl Table {
@@ -680,7 +692,7 @@ impl Table {
         let ident = |n: &str| Ident { name: n.into(), span: Default::default() };
         let name = self.columns[c].name.clone();
         let column = ast::ColumnName { schema: self.schema.as_deref().map(ident), table: Some(ident(&self.alias)), name: ident(&name) };
-        ListItem { name, ast: ast::Expr { kind: ast::ExprKind::Column(column), span: Default::default() } }
+        ListItem { name, ast: ast::Expr { kind: ast::ExprKind::Column(column), span: Default::default() }, aliased: false }
     }
 }
 

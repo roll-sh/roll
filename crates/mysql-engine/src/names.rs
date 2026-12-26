@@ -168,7 +168,7 @@ impl Names {
         };
         if let Some(granted) = granted {
             let mut w = Waiting { names: self, name: &name, owner, mode, granted };
-            match killer.guard(tokio::time::timeout(timeout, &mut w.granted)).await? {
+            match killer.guard(std::pin::pin!(tokio::time::timeout(timeout, &mut w.granted))).await? {
                 Ok(Ok(())) => {}
                 _ => return Err(Error::new(1205, "Lock wait timeout exceeded; try restarting transaction")),
             }

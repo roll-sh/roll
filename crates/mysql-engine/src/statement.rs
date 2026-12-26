@@ -1,7 +1,7 @@
 //! One statement: what kind it is, the transaction around it, and its answer.
 
 use crate::api::{Change, Column, ColumnFlags, Done, Sink};
-use crate::bind::change::Insert;
+use crate::bind::change::{Insert, Target};
 use crate::bind::{Binder, Bound, Fail, Relations, Settings};
 use crate::catalog::Relation;
 use crate::dml::{self, Changed, OnDuplicate};
@@ -209,8 +209,11 @@ impl Session {
 
     /// Bind, loading what is named until all of it is there. Its names are locked in `mode` until
     /// the transaction ends.
-    pub(crate) async fn bind<T>(&mut self, env: &Env, params: &Params, mode: Mode, f: impl Fn(&mut Binder) -> Bound<T>) -> Result<T> {
-        let mut relations = Relations::new();
+    pub(crate) async fn bind(&mut self, env: &Env, params: &Params, mode: Mode, what: What<'_>) -> Result<Meant> {
+        self.bind_with(env, params, mode, what, Relations::new()).await
+    }
+
+    async fn bind_with(&mut self, env: &Env, params: &Params, mode: Mode, what: What<'_>, mut relations: Relations) -> Result<Meant> {
         loop {
             let missing = {
                 let vars = &self.vars;
@@ -228,7 +231,7 @@ impl Session {
                     user_vars: &self.user_vars,
                     system: &system,
                 };
-                match f(&mut Binder::new(settings, &relations, params)) {
+                match what.bind(&mut Binder::new(settings, &relations, params)) {
                     Ok(out) => return Ok(out),
                     Err(Fail::Error(e)) => return Err(e),
                     Err(Fail::Missing(names)) => names,
@@ -243,7 +246,10 @@ impl Session {
 
     /// A relation, its name locked. 1049 when its database isn't there.
     pub(crate) async fn load(&mut self, n: &Name, mode: Mode) -> Result<Option<std::sync::Arc<Relation>>> {
-        if matches!(n.schema.to_ascii_lowercase().as_str(), "information_schema" | "performance_schema" | "mysql" | "sys") {
+        if n.schema.eq_ignore_ascii_case("information_schema") {
+            return self.information(n).await.map(|r| Some(std::sync::Arc::new(r)));
+        }
+        if matches!(n.schema.to_ascii_lowercase().as_str(), "performance_schema" | "mysql" | "sys") {
             return Err(Error::unsupported(format!("the table {}.{}", n.schema, n.name)));
         }
         let held = self.lock_name(n.clone(), mode).await?;
@@ -263,18 +269,30 @@ impl Session {
             having: None, windows: vec![], span: Default::default(),
         };
         let q = ast::Query { with: None, body: ast::QueryBody::Select(Box::new(select)), order_by: vec![], limit: None, locking: vec![], into: None, span: Default::default() };
+        let (mut rows, columns) = self.small_query(&q, params, Relations::new()).await?;
+        let row = rows.pop().expect("a query of no table has a row");
+        Ok(row.into_iter().zip(columns.into_iter().map(|c| c.ty)).collect())
+    }
+
+    /// The rows of a query over relations that are at hand.
+    pub(crate) async fn all_rows(&mut self, q: &ast::Query, relations: Relations) -> Result<Vec<Row>> {
+        self.small_query(q, &[], relations).await.map(|(rows, _)| rows)
+    }
+
+    async fn small_query(&mut self, q: &ast::Query, params: &Params, relations: Relations) -> Result<(Vec<Row>, Vec<Output>)> {
         let mut env = self.env();
-        let out = async {
-            let plan = self.bind(&env, params, Mode::Use, |b| b.query(&q)).await?;
-            self.open_transaction()?;
-            let tx = self.transaction.tx.as_ref().expect("just opened");
-            let mut cx = Cx::new(tx, &mut env, &mut self.user_vars, &self.killer, MEMORY);
-            let row = cx.all(&plan).await?.pop().expect("a query of no table has a row");
-            Ok(row.into_iter().zip(plan.columns.into_iter().map(|c| c.ty)).collect())
-        }.await;
+        let out = self.small_query_with(q, params, relations, &mut env).await;
         self.keep_env(env);
         self.statement_ended(&out).await?;
         out
+    }
+
+    async fn small_query_with(&mut self, q: &ast::Query, params: &Params, relations: Relations, env: &mut Env) -> Result<(Vec<Row>, Vec<Output>)> {
+        let plan = self.bind_with(env, params, Mode::Use, What::Query(q), relations).await?.query();
+        self.open_transaction()?;
+        let tx = self.transaction.tx.as_ref().expect("just opened");
+        let mut cx = Cx::new(tx, env, &mut self.user_vars, &self.killer, MEMORY);
+        Ok((cx.all(&plan).await?, plan.columns))
     }
 
     // -- queries
@@ -294,7 +312,7 @@ impl Session {
         if q.locking.iter().any(|l| l.strength == ast::LockStrength::Update) {
             self.may_write()?;
         }
-        let plan = self.bind(env, params, Mode::Use, |b| b.query(q)).await?;
+        let plan = self.bind(env, params, Mode::Use, What::Query(q)).await?.query();
         self.open_transaction()?;
         let limit = match self.vars.number("sql_select_limit") {
             // It is for a SELECT that has no LIMIT of its own.
@@ -319,7 +337,7 @@ impl Session {
                     shown(v, &o.ty, c, results, cx.env);
                 }
             }
-            self.killer.guard(sink.rows(&rows)).await??;
+            self.killer.guard(std::pin::pin!(sink.rows(&rows))).await??;
         }
         Ok(sent)
     }
@@ -336,10 +354,10 @@ impl Session {
         let mut columns = vec![];
         if let S::Query(q) = &parsed.statement.kind {
             let env = self.env();
-            let plan = self.bind(&env, &[], Mode::Use, |b| b.query(q)).await;
+            let plan = self.bind(&env, &[], Mode::Use, What::Query(q)).await;
             // The definitions it looked at are nobody's again: each run looks anew.
             self.statement_ended(&plan).await?;
-            columns = self::columns(&plan?, self.vars.charset("character_set_results"));
+            columns = self::columns(&plan?.query(), self.vars.charset("character_set_results"));
         }
         Ok((parsed.params, columns))
     }
@@ -369,48 +387,52 @@ impl Session {
         Ok(Done { affected_rows: affected, last_insert_id: c.made_id.or(c.given_id).unwrap_or(0), info, ..self.done(more) })
     }
 
+    /// Bind it and run it in the transaction; undo all of it when it fails.
     async fn change_with(&mut self, s: &ast::Statement, params: &Params, env: &mut Env) -> Result<Changed> {
-        match &s.kind {
-            S::Insert(i) => {
-                env.writing = !i.ignore;
-                let bound: Insert = self.bind(env, params, Mode::Write, |b| b.insert(i)).await?;
+        let what = match &s.kind {
+            S::Insert(i) => What::Insert(i),
+            S::Update(u) => What::Update(u),
+            S::Delete(d) => What::Delete(d),
+            _ => unreachable!("a statement that changes rows"),
+        };
+        env.writing = match &s.kind {
+            S::Insert(i) => !i.ignore,
+            S::Update(u) => !u.ignore,
+            _ => true,
+        };
+        let meant = self.bind(env, params, Mode::Write, what).await?;
+        let mut counters = (None, None);
+        if let Meant::Insert(i) = &meant {
+            let id = i.table.id as u64;
+            if i.table.auto_increment().is_some() {
+                counters.0 = Some(self.counter(id).await?);
+            }
+            if i.table.clustered().kind == crate::catalog::IndexKind::Hidden {
+                counters.1 = Some(self.counter(id | HIDDEN).await?);
+            }
+        }
+        let step = (self.vars.number("auto_increment_increment"), self.vars.number("auto_increment_offset"));
+        let max_recursion = self.vars.number("cte_max_recursion_depth");
+
+        self.open_transaction()?;
+        let tx = self.transaction.tx.as_ref().expect("just opened");
+        let start = tx.statement();
+        let mut cx = Cx::new(tx, env, &mut self.user_vars, &self.killer, MEMORY);
+        cx.max_recursion = max_recursion;
+        let out = match (&meant, &s.kind) {
+            (Meant::Insert(b), S::Insert(i)) => {
                 let mode = match () {
                     _ if i.replace => OnDuplicate::Replace,
                     _ if !i.on_duplicate.is_empty() => OnDuplicate::Update,
                     _ if i.ignore => OnDuplicate::Ignore,
                     _ => OnDuplicate::Fail,
                 };
-                let id = bound.table.id as u64;
-                let auto = if bound.table.auto_increment().is_some() { Some(self.counter(id).await?) } else { None };
-                let hidden = if bound.table.clustered().kind == crate::catalog::IndexKind::Hidden { Some(self.counter(id | HIDDEN).await?) } else { None };
-                let step = (self.vars.number("auto_increment_increment"), self.vars.number("auto_increment_offset"));
-                self.in_statement(env, async |cx| dml::insert(cx, &bound, auto.clone(), hidden.clone(), mode, step).await).await
+                dml::insert(&mut cx, b, counters.0, counters.1, mode, step).await
             }
-            S::Update(u) => {
-                env.writing = !u.ignore;
-                let bound = self.bind(env, params, Mode::Write, |b| b.update(u)).await?;
-                self.in_statement(env, async |cx| dml::update(cx, &bound, u.ignore).await).await
-            }
-            S::Delete(d) => {
-                let bound = self.bind(env, params, Mode::Write, |b| b.delete(d)).await?;
-                self.in_statement(env, async |cx| dml::delete(cx, &bound).await).await
-            }
-            _ => unreachable!("a statement that changes rows"),
-        }
-    }
-
-    async fn counter(&self, id: u64) -> Result<Counter> {
-        self.engine.db.counter(id).await.map_err(from_store)
-    }
-
-    /// Run in the transaction; undo all of it when it fails.
-    async fn in_statement<T>(&mut self, env: &mut Env, f: impl AsyncFnOnce(&mut Cx<'_>) -> Result<T>) -> Result<T> {
-        self.open_transaction()?;
-        let tx = self.transaction.tx.as_ref().expect("just opened");
-        let start = tx.statement();
-        let mut cx = Cx::new(tx, env, &mut self.user_vars, &self.killer, MEMORY);
-        cx.max_recursion = self.vars.number("cte_max_recursion_depth");
-        let out = f(&mut cx).await;
+            (Meant::Target(t), S::Update(u)) => dml::update(&mut cx, t, u.ignore).await,
+            (Meant::Target(t), _) => dml::delete(&mut cx, t).await,
+            _ => unreachable!("bound as what it is"),
+        };
         if let Err(e) = &out {
             // A deadlock took the whole transaction with it already.
             if !matches!(e.code, 1213 | 1053) {
@@ -418,6 +440,10 @@ impl Session {
             }
         }
         out
+    }
+
+    async fn counter(&self, id: u64) -> Result<Counter> {
+        self.engine.db.counter(id).await.map_err(from_store)
     }
 
     /// A statement is over: by itself it's a transaction. A deadlock (1213) and a store that is
@@ -554,6 +580,42 @@ impl Session {
             sink.rows(part).await?;
         }
         sink.done(&self.done(more)).await
+    }
+}
+
+/// What there is to bind.
+#[derive(Clone, Copy)]
+pub(crate) enum What<'a> {
+    Query(&'a ast::Query),
+    Insert(&'a ast::Insert),
+    Update(&'a ast::Update),
+    Delete(&'a ast::Delete),
+}
+
+/// What it became.
+pub(crate) enum Meant {
+    Query(Query),
+    Insert(Insert),
+    Target(Target),
+}
+
+impl What<'_> {
+    fn bind(self, b: &mut Binder) -> Bound<Meant> {
+        Ok(match self {
+            What::Query(q) => Meant::Query(b.query(q)?),
+            What::Insert(i) => Meant::Insert(b.insert(i)?),
+            What::Update(u) => Meant::Target(b.update(u)?),
+            What::Delete(d) => Meant::Target(b.delete(d)?),
+        })
+    }
+}
+
+impl Meant {
+    fn query(self) -> Query {
+        match self {
+            Meant::Query(q) => q,
+            _ => unreachable!("a query was bound"),
+        }
     }
 }
 

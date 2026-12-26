@@ -66,7 +66,11 @@ impl Client {
     /// error as `1062 Duplicate entry …`.
     pub async fn run(&mut self, sql: &str) -> String {
         let mut sink = Text::default();
-        if let Err(e) = self.0.execute(sql.as_bytes(), &mut sink).await {
+        // The server spawns its connections.
+        fn sent<F: Future + Send>(f: F) -> F {
+            f
+        }
+        if let Err(e) = sent(self.0.execute(sql.as_bytes(), &mut sink)).await {
             sink.lines.push(format!("{} {}", e.code, e.message));
         }
         sink.lines.join("\n")

@@ -19,6 +19,7 @@ mod dml;
 mod engine;
 mod error;
 mod exec;
+mod info;
 mod names;
 mod plan;
 mod planner;

@@ -212,13 +212,13 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, counter: Option<Counter>, hidde
     let w = Writer { rows: Rows::new(table.clone())?, tx };
     let types = w.rows.types.clone();
     let defaults = Defaults::new(&table, &types, cx.env)?;
-    let mut expressions = Expressions::new(&i.subqueries);
+    let mut expressions = Expressions::new(i.subqueries.clone());
     let mut out = Changed::default();
     let auto = table.columns.iter().position(|c| c.auto_increment);
     let single = matches!(&i.source, Source::Values(rows) if rows.len() == 1);
 
     // SELECT's rows are read whole before the first is written: the table may be its own source.
-    let (mut queried, from_types) = match &i.source {
+    let (mut queried, from_types): (std::vec::IntoIter<Row>, Vec<Type>) = match &i.source {
         Source::Query(q) => (cx.all(q).await?.into_iter(), q.columns.iter().map(|c| c.ty.clone()).collect()),
         Source::Values(_) => (vec![].into_iter(), vec![]),
     };
@@ -232,27 +232,25 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, counter: Option<Counter>, hidde
         let mut row: Row = vec![Value::Null; table.columns.len()];
         let mut given = vec![false; table.columns.len()];
         let mut explicit_null = vec![false; table.columns.len()];
-        let mut put = |at: usize, v: Value, from: &Type, env: &mut Env| -> Result<()> {
-            given[at] = true;
-            explicit_null[at] = v.is_null();
-            row[at] = cast::store(&v, from, &types[at], &table.columns[at].name, env)?;
-            Ok(())
-        };
+        // What the statement gives the row, with its types.
+        let mut values: Vec<(usize, Value, &Type)> = Vec::with_capacity(i.columns.len());
         match &i.source {
             Source::Query(_) => {
-                let values = queried.next().expect("as many as counted");
-                for ((at, v), from) in i.columns.iter().zip(values).zip(&from_types) {
-                    put(*at, v, from, cx.env)?;
-                }
+                let its = queried.next().expect("as many as counted");
+                values.extend(i.columns.iter().zip(its).zip(&from_types).map(|((at, v), from)| (*at, v, from)));
             }
             Source::Values(rows) => {
                 for (at, g) in i.columns.iter().zip(&rows[n]) {
                     if let Given::Value(e) = g {
-                        let v = expressions.value(cx, e, &[]).await?;
-                        put(*at, v, &e.ty, cx.env)?;
+                        values.push((*at, expressions.value(cx, e, &[]).await?, &e.ty));
                     }
                 }
             }
+        }
+        for (at, v, from) in values {
+            given[at] = true;
+            explicit_null[at] = v.is_null();
+            row[at] = cast::store(&v, from, &types[at], &table.columns[at].name, cx.env)?;
         }
         for at in 0..row.len() {
             let c = &table.columns[at];
@@ -346,7 +344,7 @@ fn number(v: &Value, ty: &Type, counter: &Counter, (increment, offset): (u64, u6
 }
 
 /// Assignments from left to right: each sees what those before it made.
-async fn assign(cx: &mut Cx<'_>, expressions: &mut Expressions<'_>, set: &[(usize, Given)], row: &mut Row, w: &Writer<'_>, defaults: &Defaults) -> Result<()> {
+async fn assign(cx: &mut Cx<'_>, expressions: &mut Expressions, set: &[(usize, Given)], row: &mut Row, w: &Writer<'_>, defaults: &Defaults) -> Result<()> {
     let table = &w.rows.table;
     for (at, g) in set {
         let (c, ty) = (&table.columns[*at], &w.rows.types[*at]);
@@ -380,7 +378,7 @@ pub async fn update(cx: &mut Cx<'_>, t: &Target, ignore: bool) -> Result<Changed
     tx.lock_table(t.table.id as u64, TableLock::IntentionExclusive, kv_store::OnLocked::Wait).await.map_err(from_store)?;
     let w = Writer { rows: Rows::new(t.table.clone())?, tx };
     let defaults = Defaults::new(&t.table, &w.rows.types, cx.env)?;
-    let mut expressions = Expressions::new(&t.query.subqueries);
+    let mut expressions = Expressions::new(t.query.subqueries.clone());
     let mut out = Changed::default();
     let rows = cx.all(&t.query).await?;
     for mut old in rows {

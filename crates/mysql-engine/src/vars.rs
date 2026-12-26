@@ -31,6 +31,7 @@ enum VarKind {
     Collation,
     SqlMode,
     Zone,
+    Clock,
     /// Only the value it has.
     Fixed,
 }
@@ -160,6 +161,8 @@ static VARS: &[Var] = &[
     var("table_open_cache", "4000", Int(1, 524288), Global),
     var("thread_cache_size", "9", Int(0, 16384), Global),
     var("time_zone", "SYSTEM", Zone, Both),
+    // Seconds since 1970 that NOW() stands at; 0 lets it go on.
+    var("timestamp", "0", Clock, Session),
     var("tls_version", "TLSv1.2,TLSv1.3", Fixed, ReadOnly),
     var("tmp_table_size", "16777216", Int(1024, BIG), Both),
     var("transaction_isolation", "REPEATABLE-READ", One(LEVELS), Both),
@@ -338,6 +341,9 @@ impl Vars {
             time_truncate_fractional: self.has_mode("TIME_TRUNCATE_FRACTIONAL"),
         };
         env.zone = self.text("time_zone").ok().flatten().filter(|z| z != "SYSTEM").and_then(|z| Zone::parse(&z).ok()).unwrap_or_else(Zone::utc);
+        if let Some(at) = self.text("timestamp").ok().flatten().and_then(|t| t.parse::<f64>().ok()).filter(|t| *t > 0.0) {
+            env.now_utc = (at * 1e6).round() as i64;
+        }
         env.collation = self.collation("collation_connection");
         env.div_precision_increment = self.number("div_precision_increment") as u8;
         env.group_concat_max_len = usize::try_from(self.number("group_concat_max_len")).unwrap_or(usize::MAX);
@@ -397,6 +403,14 @@ fn checked(v: &Var, given: Option<String>, ty: &Type, env: &mut Env) -> Result<O
             } else {
                 mysql_types::Zone::parse(&given).map_err(|_| Error::new(1298, format!("Unknown or incorrect time zone: '{given}'")))?.name()
             }
+        }
+        Clock => {
+            let n: f64 = given.parse().map_err(|_| wrong())?;
+            // The last second a TIMESTAMP can have.
+            if !(0.0..=2_147_483_647.0).contains(&n) {
+                return Err(wrong());
+            }
+            given
         }
         Fixed if same(v.default) || flag() == Some(v.default) => v.default.to_string(),
         Fixed => return Err(Error::unsupported(format!("{} = {given}", v.name))),
