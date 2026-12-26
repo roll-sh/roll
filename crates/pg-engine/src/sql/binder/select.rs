@@ -6179,11 +6179,7 @@ impl Binder<'_, '_> {
                 let Some(NodeEnum::ColumnDef(c)) = inner(cd) else {
                     continue;
                 };
-                let (t, d) = super::resolve_type_name(
-                    &self.cat,
-                    &self.ctx.search_path,
-                    c.type_name.as_ref().unwrap(),
-                )?;
+                let (t, d) = self.named_type(c.type_name.as_ref().unwrap())?;
                 cols.push(OutCol::new(c.colname.clone(), t));
                 coldef_domains.push(d);
             }
@@ -6322,11 +6318,7 @@ impl Binder<'_, '_> {
             let Some(NodeEnum::ColumnDef(c)) = inner(cd) else {
                 continue;
             };
-            let (t, _) = super::resolve_type_name(
-                &self.cat,
-                &self.ctx.search_path,
-                c.type_name.as_ref().unwrap(),
-            )?;
+            let (t, _) = self.named_type(c.type_name.as_ref().unwrap())?;
             cols.push(OutCol::new(c.colname.clone(), t));
         }
         let mismatch = self.record_mismatch(&ty, &cols);
@@ -6398,11 +6390,7 @@ impl Binder<'_, '_> {
                 let Some(NodeEnum::ColumnDef(c)) = inner(cd) else {
                     continue;
                 };
-                let (t, d) = super::resolve_type_name(
-                    &self.cat,
-                    &self.ctx.search_path,
-                    c.type_name.as_ref().unwrap(),
-                )?;
+                let (t, d) = self.named_type(c.type_name.as_ref().unwrap())?;
                 let mut col = OutCol::new(c.colname.clone(), t);
                 if fdef.language == "plpgsql" {
                     col.domain = d;

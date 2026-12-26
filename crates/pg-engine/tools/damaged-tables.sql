@@ -24,6 +24,10 @@
 --   outside    rows in a partition that its bounds don't let in: written by one that didn't know them.
 --   orphans    rows whose foreign key refers to no row. (Before cand/a370-5 a DELETE or UPDATE of the
 --              referenced row didn't find them through an index on a char(n) or an ICU collation's text.)
+--   names      a definition that names a type without its schema (a table's row type in a cast, or any type
+--              of yours in a column definition list, XMLTABLE, JSON_TABLE or RETURNING), stored before
+--              cand/a369-4: it means whatever type has that name on the search_path of whoever uses it. Make
+--              it again (CREATE OR REPLACE VIEW, a new index, ALTER .. SET DEFAULT, ..).
 --
 -- And what a PL/pgSQL function wrote whose variable was named like a column, before cand/a367-61: the
 -- variable stood for the column in the table's own expressions (under `variable_conflict = use_variable`).
@@ -207,5 +211,36 @@ BEGIN
     IF n > 0 THEN
       RAISE WARNING 'orphans: % of %: % rows', r.conname, r.conrelid::regclass, n;
     END IF;
+  END LOOP;
+END $$;
+
+DO $$
+DECLARE d record; m text;
+BEGIN
+  -- (What is stored with its schema shows it where only pg_catalog is on the path.)
+  PERFORM set_config('search_path', 'pg_catalog', true);
+  FOR d IN SELECT 'index ' || indexrelid::regclass AS what, pg_get_indexdef(indexrelid) AS def FROM pg_index WHERE indexrelid >= 16384
+           UNION ALL SELECT 'view ' || oid::regclass, pg_get_viewdef(oid) FROM pg_class WHERE relkind IN ('v', 'm') AND oid >= 16384
+           UNION ALL SELECT 'constraint ' || quote_ident(conname) || coalesce(' of ' || nullif(conrelid, 0)::regclass, ' of ' || contypid::regtype), pg_get_constraintdef(oid) FROM pg_constraint WHERE contype = 'c' AND oid >= 16384
+           UNION ALL SELECT format('default of %s.%I', adrelid::regclass, attname), pg_get_expr(adbin, adrelid) FROM pg_attrdef JOIN pg_attribute ON attrelid = adrelid AND attnum = adnum WHERE adrelid >= 16384
+           UNION ALL SELECT format('policy %I of %s', polname, polrelid::regclass), concat_ws(' ', pg_get_expr(polqual, polrelid), pg_get_expr(polwithcheck, polrelid)) FROM pg_policy
+           UNION ALL SELECT format('trigger %I of %s', tgname, tgrelid::regclass), pg_get_triggerdef(oid) FROM pg_trigger WHERE NOT tgisinternal
+           UNION ALL SELECT format('rule %I of %s', rulename, ev_class::regclass), pg_get_ruledef(oid) FROM pg_rewrite WHERE rulename <> '_RETURN' AND oid >= 16384
+           UNION ALL SELECT format('statistics %s.%I', stxnamespace::regnamespace, stxname), pg_get_statisticsobjdef(oid) FROM pg_statistic_ext
+           UNION ALL SELECT 'function ' || oid::regprocedure, pg_get_functiondef(oid) FROM pg_proc WHERE prosqlbody IS NOT NULL AND oid >= 16384 LOOP
+    SELECT string_agg(DISTINCT x[1], ', ') INTO m FROM regexp_matches(d.def, '::("[^"]+"|[a-z_][a-z0-9_$]*)(?![a-z0-9_$."])', 'g') x
+      WHERE to_regtype(x[1]) IS NULL AND EXISTS (SELECT FROM pg_type WHERE typname = btrim(x[1], '"') AND oid >= 16384);
+    IF m IS NOT NULL THEN
+      RAISE WARNING 'names: % names the type % without its schema', d.what, m;
+    ELSIF d.def IS NULL THEN
+      RAISE WARNING 'names: % can''t be shown: a name in it isn''t found', d.what;
+    END IF;
+  END LOOP;
+  FOR d IN SELECT oid::regclass AS v FROM pg_class WHERE relkind IN ('v', 'm') AND oid >= 16384 ORDER BY 1 LOOP
+    BEGIN
+      EXECUTE format('EXPLAIN SELECT * FROM %s', d.v);
+    EXCEPTION WHEN undefined_object OR undefined_function OR undefined_table OR undefined_column THEN
+      RAISE WARNING 'names: view %: %', d.v, SQLERRM;
+    END;
   END LOOP;
 END $$;

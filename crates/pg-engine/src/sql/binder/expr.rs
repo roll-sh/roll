@@ -1575,8 +1575,9 @@ impl Binder<'_, '_> {
         })
     }
 
-    fn bind_type_cast(&mut self, tc: &pb::TypeCast, origin: &mut (u32, i16)) -> Result<Expr> {
-        let tn = tc.type_name.as_ref().unwrap();
+    /// The type `tn` names (`resolve_type_name`), and the domain; noted as what a stored definition refers to
+    /// (`note_type_ref`). Every type a statement or an expression names is looked up here.
+    pub(crate) fn named_type(&mut self, tn: &pb::TypeName) -> Result<(DataType, Option<u32>)> {
         let (ty, domain) = super::resolve_type_name(&self.cat, &self.ctx.search_path, tn)?;
         if self.refs.is_some() {
             let named = match (&ty, domain) {
@@ -1592,6 +1593,12 @@ impl Binder<'_, '_> {
             };
             self.note_type_ref(tn.location, named);
         }
+        Ok((ty, domain))
+    }
+
+    fn bind_type_cast(&mut self, tc: &pb::TypeCast, origin: &mut (u32, i16)) -> Result<Expr> {
+        let tn = tc.type_name.as_ref().unwrap();
+        let (ty, domain) = self.named_type(tn)?;
         let arg = tc.arg.as_deref().unwrap();
         // ARRAY[]::int2vector / oidvector: an empty array isn't a valid vector.
         if let (Some(NodeEnum::AArrayExpr(a)), DataType::Int2Vector | DataType::OidVector) =
@@ -5662,6 +5669,8 @@ impl Binder<'_, '_> {
         if !coercion {
             return Ok(None);
         }
+        let named = domain.unwrap_or_else(|| crate::catalog::system::type_oid(&self.cat, &target));
+        self.note_type_ref(f.location, named);
         let shown = target.display();
         let out = self.coerce_with(e, &target, CastContext::Explicit, &|from| {
             Error::new(

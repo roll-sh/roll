@@ -79,7 +79,7 @@ impl Binder<'_, '_> {
                                 c.location,
                             ));
                         }
-                        super::resolve_type_name(&b.cat, &b.ctx.search_path, tn)?
+                        b.named_type(tn)?
                     };
                     let path = match c.colexpr.as_deref() {
                         Some(pn) => {
@@ -121,12 +121,7 @@ impl Binder<'_, '_> {
                     spec.not_null.push(c.is_not_null);
                     spec.types.push(ty.clone());
                     spec.type_names
-                        .push(match domain.and_then(|d| b.cat.domain_type(d)) {
-                            Some((d, false)) => {
-                                b.cat.qualified_name(d.schema, &d.name, &b.ctx.search_path)
-                            }
-                            _ => ty.display(),
-                        });
+                        .push(b.cat.format_type(&ty, domain, &b.ctx.search_path));
                     // A domain's constraints, applied to each value read: a cast of a NULL
                     // placeholder carries them.
                     let carrier = match domain {

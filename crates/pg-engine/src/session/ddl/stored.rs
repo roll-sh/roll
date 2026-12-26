@@ -27,6 +27,7 @@ use crate::sql::binder::refs::{RefLog, RelUse};
 use crate::sql::binder::{Binder, Clause};
 use crate::sql::expr::Expr;
 use crate::types::Value;
+use crate::types::text::NameResolver;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -607,6 +608,26 @@ impl Text<'_> {
                     out.extend(self.rename_chain(loc, &old.1, &new.0, &new.1, bare));
                 }
             }
+            self.typed_literals(out);
+        }
+    }
+
+    /// The regtype literals and the regprocedures with their arguments, as they print after the change: a type in them
+    /// was renamed or moved.
+    fn typed_literals(&self, out: &mut Vec<Edit>) {
+        use crate::catalog::depend;
+        for &(loc, class, oid) in &self.log.literals {
+            let show: fn(&dyn NameResolver, u32) -> Option<String> = match class {
+                depend::TYPE => |n, o| n.type_name(o),
+                depend::PROC if self.pos(loc).and_then(|p| literal_at(self.text, p)).is_some_and(|l| l.2.contains('(')) => |n, o| n.proc_signature(o),
+                _ => continue,
+            };
+            let (old, new) = (with_schemas(self.before, oid, show), with_schemas(self.after, oid, show));
+            if old != new
+                && let Some(new) = new
+            {
+                out.extend(self.literal_edit(loc, |_| new));
+            }
         }
     }
 
@@ -817,11 +838,7 @@ impl Text<'_> {
                 out.extend(self.rename_chain(loc, &old.1, &new.0, &new.1, bare));
             }
         }
-        for &(loc, class, o) in &self.log.literals {
-            if class == crate::catalog::depend::TYPE && o == oid {
-                out.extend(self.literal_edit(loc, |_| qualified(&new.0, &new.1)));
-            }
-        }
+        self.typed_literals(out);
     }
 
     fn schema(&self, oid: u32, out: &mut Vec<Edit>) {
@@ -911,7 +928,15 @@ impl Text<'_> {
                     }
                 }));
             }
+            if class == crate::catalog::depend::PROC
+                && let Some((schema, name)) = func_names(self.after, o)
+                && schema == new
+                && self.pos(loc).and_then(|p| literal_at(self.text, p)).is_some_and(|l| !l.2.contains('(') && l.2.contains('.'))
+            {
+                out.extend(self.literal_edit(loc, |_| qualified(&schema, &name)));
+            }
         }
+        self.typed_literals(out);
     }
 }
 
@@ -1027,9 +1052,15 @@ fn pair_targets(
     }
 }
 
+/// What a regtype or a regprocedure of `oid` prints (`show`) where only pg_catalog is on the path: the types in it with
+/// their schemas.
+fn with_schemas(cat: &Catalog, oid: u32, show: fn(&dyn NameResolver, u32) -> Option<String>) -> Option<String> {
+    show(&crate::catalog::names::CatalogNames::new(Arc::new(cat.clone()), Arc::from(["pg_catalog".to_string()])), oid)
+}
+
 /// `text` with the names `log` recorded that have no schema qualified (relations,
 /// functions, types, reg* literals). None: nothing to qualify.
-fn qualify_text(text: &str, log: &RefLog, cat: &Catalog, search_path: &[String]) -> Option<String> {
+fn qualify_text(text: &str, log: &RefLog, cat: &Arc<Catalog>, search_path: &[String]) -> Option<String> {
     let t = Text {
         text,
         base: 0,
@@ -1098,6 +1129,7 @@ fn qualify_text(text: &str, log: &RefLog, cat: &Catalog, search_path: &[String])
     for &(loc, class, oid) in &log.literals {
         use crate::catalog::{depend, tsearch::TsKind};
         let ts = |kind| cat.ts_ident(kind, oid).map(|(ns, name)| (cat.schema_name(ns).to_string(), name));
+        let shown = |f: fn(&dyn NameResolver, u32) -> Option<String>| with_schemas(cat, oid, f);
         let named = match class {
             depend::REL => rel_names(cat, oid).map(|(schema, name, _)| (schema, name)),
             depend::PROC => func_names(cat, oid),
@@ -1109,15 +1141,22 @@ fn qualify_text(text: &str, log: &RefLog, cat: &Catalog, search_path: &[String])
             && let Some(p) = t.pos(loc)
             && let Some((start, end, value)) = literal_at(text, p)
         {
-            // (A regprocedure's argument types stay as they are.)
-            let args = value.find('(').unwrap_or(value.len());
-            if !value[..args].contains('.') {
-                edits.push(Edit {
-                    start,
-                    end,
-                    text: quote_literal(&format!("{}{}", qualified(&schema, &name), &value[args..])),
-                });
+            // (A regprocedure: its argument types too.)
+            let signature = value.contains('(').then(|| shown(|n, o| n.proc_signature(o))).flatten();
+            if let Some(s) = signature {
+                if s != value {
+                    edits.push(Edit { start, end, text: quote_literal(&s) });
+                }
+            } else if !value.contains('.') {
+                edits.push(Edit { start, end, text: quote_literal(&qualified(&schema, &name)) });
             }
+        }
+        if class == depend::TYPE
+            && let Some(p) = t.pos(loc)
+            && let Some((start, end, value)) = literal_at(text, p)
+            && let Some(s) = shown(|n, o| n.type_name(o)).filter(|s| s.contains('.') && *s != value)
+        {
+            edits.push(Edit { start, end, text: quote_literal(&s) });
         }
     }
     if edits.is_empty() {

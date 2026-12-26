@@ -49612,3 +49612,11 @@ with the join's row counted that isn't between any more. `deepen::leaving` does 
 - Golden `a368_placeholder_rules`: statements that need `nulled`, the "stays its column" rule of `inline_phvs`, and `place_lateral_placeholders` or `own`. Those two cover for each other: with one off no rows change in 721 statements under two
   settings, with both off 16 do; the EXPLAIN there holds the first (the join's condition reads `o.id`, as in 18.6).
 - OPEN, old, silent, default settings: an Index Only Scan on an index without a column a handed-on expression reads (found.md of agent 368, `ios.py`); next.
+
+**Every type a stored definition names is stored with its schema** (a369-4, 2026-12-26). SECURITY, and a fault a369-0g3 made visible. The names in
+a definition get their schemas when it is stored, but a table's (or view's) row type didn't, `row(a, b)::xw`, nor any type outside a cast: in a
+column definition list, XMLTABLE, JSON_TABLE, RETURNING, XMLSERIALIZE, `en(x)`, a `'xw'::regtype` or a regprocedure's arguments. Such a
+name meant the type of whoever used it; and since a369-0g3 builds an index with only pg_catalog on the path, CREATE INDEX and CREATE MATERIALIZED
+VIEW with such a cast failed. The binder looks every named type up through `Binder::named_type`, which notes it: use it, not
+`resolve_type_name`, for a type a statement names. A definition stored before stays as it is until it is made again:
+`tools/damaged-tables.sql` lists them ("names"). Not covered: an array type by its own name (`_xw`), a regoper literal. Golden `a369_type_names`.
