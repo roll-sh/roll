@@ -9,7 +9,10 @@
 --   partition  a partition without an index its parent has.
 --   values     a column holds values that aren't of its type: it was moved to the end, and the columns
 --              after it one to the left. (A column of any text type takes any value, so it is its
---              neighbours that show it.)
+--              neighbours that show it.) Or the ON UPDATE CASCADE of a foreign key between two types
+--              wrote it, before cand/a370-8: 105.4 in a bigint, a time of day in a date, six letters
+--              in a varchar(4). UPDATE t SET col = col::text::<the referenced type>::<its own> puts it
+--              right (a value too big for the type has to be changed by hand).
 --   duplicate  a unique index over rows with the same key: one was written by a transaction that didn't
 --              know the index.
 --   missing    an index without some of the table's rows, for the same reason (REINDEX puts them in).
@@ -54,20 +57,29 @@ BEGIN
              UNION ALL
              SELECT of, typbasetype FROM base JOIN pg_type ON oid = typ WHERE typtype = 'd')
            SELECT a.attrelid::regclass AS t, quote_ident(attname) AS col,
-                  CASE WHEN y.oid = atttypid THEN format_type(atttypid, atttypmod) ELSE format_type(y.oid, NULL) END AS ty
+                  CASE WHEN y.oid = atttypid THEN format_type(atttypid, atttypmod) ELSE format_type(y.oid, NULL) END AS ty,
+                  CASE WHEN y.typname IN ('int2', 'int4', 'int8') THEN 'numeric' WHEN y.typname = 'float4' THEN 'float8' WHEN y.typname = 'date' THEN 'timestamp' END AS near
            FROM pg_attribute a JOIN pg_class r ON r.oid = attrelid JOIN base b ON b.of = atttypid JOIN pg_type y ON y.oid = b.typ AND y.typtype <> 'd'
-           WHERE relkind IN ('r', 'm') AND r.oid >= 16384 AND attnum > 0 AND NOT attisdropped AND y.typcategory <> 'S'
+           WHERE relkind IN ('r', 'm') AND r.oid >= 16384 AND attnum > 0 AND NOT attisdropped AND (y.typcategory <> 'S' OR y.typname IN ('varchar', 'bpchar') AND atttypmod > 4)
              AND y.typtype <> 'c' AND NOT EXISTS (SELECT FROM pg_type e WHERE e.oid = y.typelem AND y.typcategory = 'A' AND e.typtype IN ('c', 'd'))
              AND NOT EXISTS (SELECT FROM pg_attribute o WHERE o.attrelid = a.attrelid AND o.attname = a.attname AND o.attnum <> a.attnum AND NOT o.attisdropped)
            ORDER BY 1, attnum LOOP
     BEGIN
-      EXECUTE format('SELECT count(*) FROM %s WHERE NOT pg_input_is_valid(%s::text, %L)', c.t, c.col, c.ty) INTO n;
+      -- (What it holds as text, read as the column's type, is the same text again.)
+      EXECUTE format('SELECT count(*) FROM %s WHERE CASE WHEN pg_input_is_valid(%2$s::text, %3$L) THEN %2$s::text::%3$s::text <> %2$s::text ELSE %2$s IS NOT NULL END', c.t, c.col, c.ty) INTO n;
     EXCEPTION WHEN OTHERS THEN
       RAISE WARNING 'values: %.% (%): %', c.t, c.col, c.ty, SQLERRM;
       CONTINUE;
     END;
     IF n > 0 THEN
       RAISE WARNING 'values: %.% (%): % rows hold something else', c.t, c.col, c.ty, n;
+    ELSIF c.near IS NOT NULL THEN
+      -- (A numeric 7 in a bigint reads as 7: a cast that takes the column's type at its word fails on it.)
+      BEGIN
+        EXECUTE format('SELECT count(%s::%s) FROM %s', c.col, c.near, c.t) INTO n;
+      EXCEPTION WHEN OTHERS THEN
+        RAISE WARNING 'values: %.% (%): some rows hold a value of another type that looks the same: %', c.t, c.col, c.ty, SQLERRM;
+      END;
     END IF;
   END LOOP;
 END $$;
