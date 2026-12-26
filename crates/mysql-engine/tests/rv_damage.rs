@@ -1,0 +1,271 @@
+//! Review rv-engine: does every index agree with its table after a write? Each test that fails is a finding.
+
+mod support;
+
+use std::fmt::Write;
+use support::*;
+
+async fn sorted(c: &mut Client, q: &str) -> Vec<String> {
+    let mut l: Vec<String> = c.run(q).await.lines().map(String::from).collect();
+    l.sort();
+    l
+}
+
+/// What an index alone answers, beside what the table does: the differences.
+async fn disagreements(c: &mut Client, table: &str, pk: &str, indexes: &[(&str, &str)]) -> String {
+    let mut out = String::new();
+    for (index, columns) in indexes {
+        let ask = |hint: &str| format!("SELECT {pk}, {columns} FROM {table} FORCE INDEX ({hint})");
+        let (by_index, by_table) = (sorted(c, &ask(index)).await, sorted(c, &ask("PRIMARY")).await);
+        if by_index != by_table {
+            let _ = writeln!(out, "{table}.{index}: the index has {by_index:?}, the table {by_table:?}");
+        }
+    }
+    out
+}
+
+async fn all(c: &mut Client, sql: &str) {
+    for s in sql.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        let said = c.run(s).await;
+        assert!(!said.lines().any(|l| l.split(' ').next().is_some_and(|w| w.len() == 4 && w.parse::<u32>().is_ok())), "{s}: {said}");
+    }
+}
+
+/// Run `setup`, then `change` (which may be refused), and hold the indexes against the table.
+async fn case(setup: &str, change: &str, table: &str, indexes: &[(&str, &str)]) {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    all(&mut c, setup).await;
+    let said = c.run(change).await;
+    let rows = c.run(&format!("SELECT * FROM {table} FORCE INDEX (PRIMARY)")).await;
+    println!("{change}\n  {said}\n  rows: {rows:?}");
+    let wrong = disagreements(&mut c, table, "id", indexes).await;
+    assert!(wrong.is_empty(), "after {change} ({said}):\n{wrong}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn d1_delete_with_a_self_reference_set_null() {
+    case(
+        "CREATE TABLE t (id INT PRIMARY KEY, parent INT, KEY parent (parent), FOREIGN KEY (parent) REFERENCES t (id) ON DELETE SET NULL);
+         INSERT INTO t VALUES (1, NULL), (2, 1), (3, 2), (4, 3)",
+        "DELETE FROM t WHERE id IN (1, 2)", "t", &[("parent", "parent")],
+    ).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn d2_update_with_a_self_reference_cascade() {
+    case(
+        "CREATE TABLE t (id INT PRIMARY KEY, parent INT, KEY parent (parent), FOREIGN KEY (parent) REFERENCES t (id) ON UPDATE CASCADE);
+         INSERT INTO t VALUES (1, NULL), (2, 1), (3, 2)",
+        "UPDATE t SET id = id + 100", "t", &[("parent", "parent")],
+    ).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn d3_update_of_a_parent_joined_with_its_child() {
+    case(
+        "CREATE TABLE p (id INT PRIMARY KEY); CREATE TABLE t (id INT PRIMARY KEY, pid INT, v INT, KEY pid (pid), FOREIGN KEY (pid) REFERENCES p (id) ON UPDATE CASCADE);
+         INSERT INTO p VALUES (1), (2); INSERT INTO t VALUES (10, 1, 0), (20, 2, 0)",
+        "UPDATE p JOIN t ON t.pid = p.id SET p.id = p.id + 100, t.v = t.v + 1", "t", &[("pid", "pid")],
+    ).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn d4_update_of_one_table_by_two_names() {
+    case(
+        "CREATE TABLE t (id INT PRIMARY KEY, x INT, y INT, KEY x (x), KEY y (y)); INSERT INTO t VALUES (1, 10, 10), (2, 20, 20)",
+        "UPDATE t a JOIN t b ON a.id = b.id SET a.x = a.x + 1, b.y = b.y + 1", "t", &[("x", "x"), ("y", "y")],
+    ).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn d5_a_trigger_whose_cascade_takes_the_row() {
+    case(
+        "CREATE TABLE p (id INT PRIMARY KEY); CREATE TABLE t (id INT PRIMARY KEY, pid INT, v INT, KEY pid (pid), KEY v (v), FOREIGN KEY (pid) REFERENCES p (id) ON DELETE CASCADE);
+         INSERT INTO p VALUES (1), (2); INSERT INTO t VALUES (10, 1, 5), (20, 2, 6);
+         CREATE TRIGGER g BEFORE UPDATE ON t FOR EACH ROW DELETE FROM p WHERE id = OLD.pid",
+        "UPDATE t SET pid = NULL WHERE id = 10", "t", &[("pid", "pid"), ("v", "v")],
+    ).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn d6_a_trigger_whose_cascade_changes_the_row() {
+    case(
+        "CREATE TABLE p (id INT PRIMARY KEY); CREATE TABLE t (id INT PRIMARY KEY, pid INT, KEY pid (pid), FOREIGN KEY (pid) REFERENCES p (id) ON DELETE SET NULL);
+         INSERT INTO p VALUES (1), (2); INSERT INTO t VALUES (10, 1), (20, 2);
+         CREATE TRIGGER g BEFORE DELETE ON t FOR EACH ROW DELETE FROM p WHERE id = OLD.pid",
+        "DELETE FROM t WHERE id = 10", "t", &[("pid", "pid")],
+    ).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn d8_two_self_references_one_cascades_one_sets_null() {
+    case(
+        "CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT, KEY a (a), KEY b (b), FOREIGN KEY (a) REFERENCES t (id) ON DELETE CASCADE, FOREIGN KEY (b) REFERENCES t (id) ON DELETE SET NULL);
+         INSERT INTO t VALUES (1, NULL, NULL), (2, 1, NULL), (3, 1, 2), (4, NULL, 3)",
+        "DELETE FROM t WHERE id = 1", "t", &[("a", "a"), ("b", "b")],
+    ).await;
+}
+
+/// The unique key that keeps the rows becomes nullable, and NULLs are then one key.
+#[tokio::test(flavor = "multi_thread")]
+async fn d7_the_clustered_unique_key_becomes_nullable() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    all(&mut c, "CREATE TABLE t (a INT NOT NULL, b INT, UNIQUE KEY a (a)); INSERT INTO t VALUES (1, 1); ALTER TABLE t MODIFY a INT NULL").await;
+    let (one, two) = (c.run("INSERT INTO t VALUES (NULL, 2)").await, c.run("INSERT INTO t VALUES (NULL, 3)").await);
+    c.run("REPLACE INTO t VALUES (NULL, 4)").await;
+    let rows = c.run("SELECT * FROM t ORDER BY b").await;
+    assert_eq!((one.as_str(), two.as_str(), rows.as_str()), ("ok 1", "ok 1", "1|1\nNULL|2\nNULL|3\nNULL|4"), "MySQL keeps every row with a NULL");
+}
+
+/// The foreign key holds after what the engine accepted.
+#[tokio::test(flavor = "multi_thread")]
+async fn d9_no_child_without_its_parent() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    all(&mut c, "CREATE TABLE t (id INT PRIMARY KEY, parent INT, FOREIGN KEY (parent) REFERENCES t (id) ON UPDATE CASCADE); INSERT INTO t VALUES (1, NULL), (2, 1), (3, 2)").await;
+    let said = c.run("UPDATE t SET id = id + 100").await;
+    let orphans = c.run("SELECT COUNT(*) FROM t c LEFT JOIN t p ON p.id = c.parent WHERE c.parent IS NOT NULL AND p.id IS NULL").await;
+    assert_eq!(orphans, "0", "after UPDATE t SET id = id + 100 ({said})");
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn n(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % n
+    }
+    fn of<'a>(&mut self, list: &[&'a str]) -> &'a str {
+        list[self.n(list.len() as u64) as usize]
+    }
+    fn id(&mut self) -> String {
+        if self.n(8) == 0 { "NULL".into() } else { self.n(12).to_string() }
+    }
+    fn text(&mut self) -> &'static str {
+        self.of(&["'a'", "'A'", "'á'", "'ab'", "'ab '", "'abcd'", "'ABCE'", "''", "NULL", "'ß'", "'ss'", "'b'"])
+    }
+    fn real(&mut self) -> &'static str {
+        self.of(&["1.005", "1.115", "2.675", "-0.0", "0", "0.1", "NULL", "12345.678", "1e-3", "-3.335"])
+    }
+}
+
+const INDEXES: &[(&str, &str)] = &[("u", "u"), ("pid", "pid"), ("s", "s"), ("fd", "f, d"), ("dt", "dt, s"), ("g", "g"), ("me", "me")];
+
+/// Writes at random; after each, every index is held against its table. `ROLL_RV_SEEDS=from..to`.
+async fn random(seed: u64, steps: usize, triggers: bool, own: bool) -> Option<String> {
+    let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    let rule = |r: &mut Rng| r.of(&["CASCADE", "SET NULL", "RESTRICT"]);
+    let (a, b, d, e) = (rule(&mut r), rule(&mut r), rule(&mut r), rule(&mut r));
+    let own = if own { format!(", FOREIGN KEY (me) REFERENCES t (id) ON DELETE {d} ON UPDATE {e}") } else { String::new() };
+    let mut script = vec![
+        "CREATE TABLE p (id INT PRIMARY KEY, n INT)".to_string(),
+        format!("CREATE TABLE t (id INT PRIMARY KEY, u INT, pid INT, s VARCHAR(20), f FLOAT(7,2), d DECIMAL(8,2), dt DATETIME(1), me INT, g INT AS (u * 2 + id) STORED,
+            UNIQUE KEY u (u), KEY pid (pid), KEY s (s), KEY fd (f, d DESC), KEY dt (dt, s), KEY g (g), KEY me (me), KEY pre (s(2)),
+            FOREIGN KEY (pid) REFERENCES p (id) ON DELETE {a} ON UPDATE {b}{own})"),
+        "INSERT INTO p SELECT n, n FROM (WITH RECURSIVE q AS (SELECT 0 AS n UNION ALL SELECT n + 1 FROM q WHERE n < 11) SELECT n FROM q) x".to_string(),
+    ];
+    if triggers {
+        script.push("CREATE TRIGGER t1 BEFORE UPDATE ON t FOR EACH ROW SET NEW.s = CONCAT(LEFT(NEW.s, 3), 'x')".into());
+        script.push("CREATE TRIGGER t2 AFTER DELETE ON t FOR EACH ROW UPDATE p SET n = n + 1 WHERE id = OLD.pid".into());
+    }
+    for q in &script {
+        let said = c.run(q).await;
+        assert!(said.starts_with("ok"), "{q}: {said}");
+    }
+    for _ in 0..steps {
+        let row = |r: &mut Rng| format!("({}, {}, {}, {}, {}, {}, '2024-01-0{} 00:00:00.{}', {})", r.n(12), r.id(), r.id(), r.text(), r.real(), r.real(), 1 + r.n(3), r.n(100), r.id());
+        let set = |r: &mut Rng| match r.n(9) {
+            0 => format!("id = id + {}", r.n(5)),
+            1 => format!("u = {}", r.id()),
+            2 => format!("pid = {}", r.id()),
+            3 => format!("s = {}", r.text()),
+            4 => format!("f = {}, d = {}", r.real(), r.real()),
+            5 => format!("me = {}", r.id()),
+            6 => "u = u + 1".into(),
+            7 => "id = 11 - id".into(),
+            _ => "dt = dt + INTERVAL 150000 MICROSECOND".into(),
+        };
+        let filter = |r: &mut Rng| match r.n(5) {
+            0 => String::new(),
+            1 => format!(" WHERE id < {}", r.n(12)),
+            2 => format!(" WHERE s >= {}", r.text()),
+            3 => format!(" WHERE pid = {} OR u > {}", r.n(12), r.n(12)),
+            _ => format!(" WHERE id = {}", r.n(12)),
+        };
+        let columns = "(id, u, pid, s, f, d, dt, me)";
+        let order = |r: &mut Rng| r.of(&["", "", " ORDER BY id DESC", " ORDER BY u LIMIT 3"]);
+        let q = match r.n(26) {
+            0..=4 => format!("INSERT INTO t {columns} VALUES {}", row(&mut r)),
+            5 => format!("INSERT IGNORE INTO t {columns} VALUES {}, {}", row(&mut r), row(&mut r)),
+            6..=8 => format!("REPLACE INTO t {columns} VALUES {}, {}", row(&mut r), row(&mut r)),
+            9..=10 => { let s = set(&mut r); format!("INSERT INTO t {columns} VALUES {} ON DUPLICATE KEY UPDATE {}", row(&mut r), s.replace("= id", "= t.id")) }
+            11..=14 => { let (s, f, o) = (set(&mut r), filter(&mut r), order(&mut r)); format!("UPDATE t SET {s}{f}{o}") }
+            15 => { let (s, f) = (set(&mut r), filter(&mut r)); format!("UPDATE IGNORE t SET {s}{f}") }
+            16..=17 => { let (f, o) = (filter(&mut r), order(&mut r)); format!("DELETE FROM t{f}{o}") }
+            18 => format!("DELETE FROM p WHERE id = {}", r.n(12)),
+            19 => format!("UPDATE p SET id = id + 12 WHERE id = {}", r.n(12)),
+            20 => format!("INSERT IGNORE INTO p VALUES ({}, 0), ({}, 0)", r.n(12), r.n(12)),
+            21 => "BEGIN".into(),
+            22 => r.of(&["COMMIT", "ROLLBACK", "SAVEPOINT a", "ROLLBACK TO a"]).into(),
+            23 => format!("DELETE t FROM t JOIN p ON p.id = t.pid WHERE p.id > {}", r.n(12)),
+            24 => r.of(&[
+                "ALTER TABLE t DROP KEY s, ADD KEY s (s, id)", "ALTER TABLE t MODIFY s VARCHAR(30)", "ALTER TABLE t MODIFY s VARCHAR(30) COLLATE utf8mb4_bin",
+                "ALTER TABLE t MODIFY s CHAR(20) COLLATE utf8mb4_general_ci", "ALTER TABLE t ADD COLUMN z INT NOT NULL DEFAULT 7 FIRST", "ALTER TABLE t DROP COLUMN z",
+                "ALTER TABLE t ADD UNIQUE KEY tmp (s)", "ALTER TABLE t DROP KEY tmp", "ALTER TABLE t MODIFY d DECIMAL(9,1)", "ALTER TABLE t MODIFY u BIGINT",
+                "ALTER TABLE t MODIFY dt DATETIME", "ALTER TABLE t DROP PRIMARY KEY, ADD PRIMARY KEY (id)",
+            ]).into(),
+            _ => { let s = set(&mut r); format!("UPDATE t JOIN p ON p.id = t.pid SET {}, p.n = p.n + 1", s.replace("id = ", "t.id = ").replace("pt.id", "pid").replace("+ id", "+ t.id").replace("= id", "= t.id").replace("- id", "- t.id")) }
+        };
+        let said = c.run(&q).await;
+        script.push(format!("{q};  -- {}", said.lines().next().unwrap_or("")));
+        let mut wrong = disagreements(&mut c, "t", "id", INDEXES).await;
+        if said.contains("1712") || said.contains("1105") {
+            wrong += &said;
+        }
+        if !wrong.is_empty() {
+            return Some(format!("seed {seed}\n{}\n=> {wrong}", script.join("\n")));
+        }
+    }
+    None
+}
+
+async fn seeds(name: &str, triggers: bool, own: bool) {
+    let range = std::env::var("ROLL_RV_SEEDS").unwrap_or("1..60".into());
+    let (from, to) = range.split_once("..").unwrap();
+    let mut found = Vec::new();
+    let all: Vec<u64> = (from.parse().unwrap()..to.parse().unwrap()).collect();
+    for some in all.chunks(4) {
+        let runs: Vec<_> = some.iter().map(|s| tokio::spawn(random(*s, 60, triggers, own))).collect();
+        for (seed, r) in some.iter().zip(runs) {
+            match r.await {
+                Ok(None) => {}
+                Ok(Some(f)) => found.push(f),
+                Err(e) => found.push(format!("seed {seed} panicked: {e}")),
+            }
+        }
+    }
+    found.sort_by_key(|f| f.lines().count());
+    println!("{name}: {} of {} seeds disagree", found.len(), all.len());
+    assert!(found.is_empty(), "the shortest:\n{}", found[0]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r1_random_writes() {
+    seeds("plain", false, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r2_random_writes_with_triggers() {
+    seeds("triggers", true, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r3_random_writes_with_a_self_reference() {
+    seeds("self reference", false, true).await;
+}
