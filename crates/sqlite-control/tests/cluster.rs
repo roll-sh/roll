@@ -5,7 +5,10 @@ mod common;
 
 sqlite_worker::test_worker!();
 
+use axum::body::Body;
+use axum::extract::Request;
 use axum::http::StatusCode;
+use axum::response::IntoResponse;
 use common::{Node, Shared};
 use roll_cluster::{Cluster, ClusterConfig, Memory, MemoryStore};
 use serde_json::{Value, json};
@@ -98,6 +101,55 @@ async fn a_stream_doesnt_outlive_its_databases_lease() {
     let r = a.stream(token, &begun["baton"], "INSERT INTO t VALUES (1)").await;
     assert_ne!(r["results"][0]["type"], "ok", "{r}");
     assert_eq!(a.data(token, "SELECT COUNT(*) FROM t").await.1["results"][0]["rows"][0][0], 0);
+}
+
+/// A node that lost its lease can't know whether the next owner saw what it just did. So it says
+/// neither that it's done nor that it isn't.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_is_answered_for_a_lease_that_was_lost_meanwhile() {
+    let (shared, store) = (Shared::new("sqlite_lost"), MemoryStore::new());
+    let (a, cluster) = join(&shared, &store, "node-a").await;
+    let (_b, _other) = join(&shared, &store, "node-b").await;
+    let id = loop {
+        let d = a.ok("POST", "/v1/sqlite/databases", json!({ "name": "d", "token": false })).await;
+        let id = d["id"].as_str().unwrap().to_string();
+        if cluster.preferred(&format!("sqlite:db:{id}")).is_some_and(|n| n.id == "node-a") {
+            break id;
+        }
+    };
+    let key = format!("sqlite:db:{id}");
+    let until = async |what: &dyn Fn() -> bool| {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while !what() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap()
+    };
+    // What each request does while it runs.
+    for (what, lost) in [("nothing", false), ("loses it", true)] {
+        let ask = Request::post("/").body(Body::empty()).unwrap();
+        let r = tenant_control::run_on_owner(&a.sqlite.control, &id, ask, |_| async {
+            assert!(cluster.owns(&key));
+            if lost {
+                cluster.fault_db(true);
+                until(&|| !cluster.owns(&key)).await;
+            }
+            StatusCode::OK.into_response()
+        })
+        .await;
+        cluster.fault_db(false);
+        let (status, retry) = (r.status(), r.headers().contains_key("retry-after"));
+        let body = axum::body::to_bytes(r.into_body(), 10_000).await.unwrap();
+        if lost {
+            let said: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!((status, &said["code"], retry), (StatusCode::INTERNAL_SERVER_ERROR, &json!("uncertain"), false), "{what}");
+        } else {
+            assert_eq!(status, StatusCode::OK, "{what}");
+        }
+        until(&|| cluster.acquire(&key).is_ok_and(|e| e.is_some()) && cluster.owns(&key)).await;
+    }
 }
 
 /// The databases a node had open when it died are opened and let go by the nodes that get their

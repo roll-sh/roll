@@ -1,0 +1,90 @@
+//! A dump's million rows as `mysql` sends them, and what they cost: rows a second, memory, and what goes
+//! to object storage (in memory here, and taken off what the process has): `cargo run --release -p mysql-server --example load -- [rows] [bytes a statement] [bare] [once]`.
+//! `bare`: without the two indexes beside the primary key, to see what they cost. `once`: all in one
+//! transaction, as `mysqldump --no-autocommit` has it.
+
+#[path = "../tests/common/mod.rs"]
+#[allow(dead_code)]
+mod common;
+
+use common::*;
+use mysql_server::{Config, Mysql, Node};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tenant_log::{Log, LogConfig};
+use tokio::net::TcpListener;
+
+/// This process's memory in MB, without the objects: none of them is deleted this soon.
+fn memory(log: &Log) -> i64 {
+    let s = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let kb = s.lines().find_map(|l| l.strip_prefix("VmRSS:")).and_then(|l| l.split_whitespace().next()?.parse::<i64>().ok()).unwrap_or(0);
+    kb / 1024 - (log.stats().bytes_put >> 20) as i64
+}
+
+#[tokio::main(flavor = "multi_thread", worker_threads = 4)]
+async fn main() {
+    let bare = std::env::args().any(|a| a == "bare");
+    let mut args = std::env::args().skip(1).filter_map(|a| a.parse::<usize>().ok());
+    let (rows, statement) = (args.next().unwrap_or(1_000_000), args.next().unwrap_or(1 << 20));
+    let keys = if bare { "" } else { ", UNIQUE KEY email (email), KEY customer (customer, made)" };
+    let table = format!("CREATE TABLE orders (id BIGINT NOT NULL AUTO_INCREMENT, customer INT UNSIGNED NOT NULL, total DECIMAL(10,2) NOT NULL, status ENUM('new','paid','sent') NOT NULL DEFAULT 'new', email VARCHAR(190) DEFAULT NULL, made DATETIME NOT NULL, note TEXT, PRIMARY KEY (id){keys})");
+    let bucket = pg_storage::Objects::over(Arc::new(object_store::memory::InMemory::new()), "memory");
+    let log = Log::start("load", bucket, LogConfig::default()).await.unwrap();
+    let spill = tempfile::tempdir().unwrap();
+    let store = kv_store::Store::new(log.clone(), kv_store::StoreOptions { spill_dir: Some(spill.path().into()), ..Default::default() }).unwrap();
+    store.create("mysql/my-1", Duration::from_secs(3600)).await.unwrap();
+    let node = Node::new(Config::default(), Arc::new(Users::default()), Mysql { store, work: mysql_engine::Work::new(mysql_engine::WorkOptions::new(std::env::temp_dir())).unwrap() });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(node.clone().serve_listener(listener, None));
+    let mut c = Client::connect(addr, "app.my-1").await;
+    for sql in [
+        "CREATE DATABASE shop", "USE shop", "SET unique_checks = 0, foreign_key_checks = 0, sql_mode = 'NO_AUTO_VALUE_ON_ZERO'",
+        &table,
+        "LOCK TABLES orders WRITE", "ALTER TABLE orders DISABLE KEYS",
+    ] {
+        c.query(sql).await.unwrap();
+    }
+    if std::env::args().any(|a| a == "once") {
+        c.query("SET autocommit = 0").await.unwrap();
+    }
+    let before = log.stats();
+    println!("{} MB of memory at first", memory(&log));
+    let (began, mut sent, mut statements, mut slowest) = (Instant::now(), 0usize, 0, Duration::ZERO);
+    let mut id = 1;
+    let mut most = 0;
+    while id <= rows {
+        let mut sql = String::with_capacity(statement + 512);
+        sql += "INSERT INTO `orders` VALUES ";
+        while id <= rows && sql.len() < statement {
+            // Values as they come in a shop: customers and addresses in no order.
+            let x = (id as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 20;
+            let comma = if sql.ends_with(')') { "," } else { "" };
+            let _ = std::fmt::Write::write_fmt(&mut sql, format_args!(
+                "{comma}({id},{},{}.{:02},'{}','{x:x}@example.com','2024-{:02}-{:02} {:02}:{:02}:00','a note about order {id}, which has some length')",
+                x % 100_000, x % 900, x % 100, ["new", "paid", "sent"][x as usize % 3], x % 12 + 1, x % 28 + 1, x % 24, x % 60,
+            ));
+            id += 1;
+        }
+        sent += sql.len();
+        statements += 1;
+        let at = Instant::now();
+        c.query(&sql).await.unwrap();
+        slowest = slowest.max(at.elapsed());
+        most = most.max(memory(&log));
+        if statements % 32 == 0 {
+            println!("{id:>9} rows, {:>6.1} s, {} MB of memory", began.elapsed().as_secs_f64(), memory(&log));
+        }
+    }
+    c.query("COMMIT").await.unwrap();
+    c.query("ALTER TABLE orders ENABLE KEYS").await.unwrap();
+    c.query("UNLOCK TABLES").await.unwrap();
+    let took = began.elapsed().as_secs_f64();
+    let after = log.stats();
+    println!("{rows} rows in {took:.1} s: {:.0} rows/s, {:.1} MB/s of SQL; {statements} statements, the slowest {slowest:?}", rows as f64 / took, sent as f64 / 1e6 / took);
+    println!("{most} MB of memory at most");
+    println!("{} PUTs of {:.0} MB, for {:.0} MB of SQL", after.puts - before.puts, (after.bytes_put - before.bytes_put) as f64 / 1e6, sent as f64 / 1e6);
+    let at = Instant::now();
+    let r = c.query("SELECT COUNT(*), COUNT(DISTINCT email), SUM(customer) FROM orders").await.unwrap();
+    println!("counted in {:?}: {r:?}", at.elapsed());
+}

@@ -69,6 +69,7 @@ impl From<tenant_log::Error> for Error {
     fn from(e: tenant_log::Error) -> Self {
         match e {
             tenant_log::Error::OutOfHistory(m) => Error::OutOfHistory(m),
+            e @ tenant_log::Error::Unknown(_) => Error::Uncertain(e.to_string()),
             tenant_log::Error::Fenced(_) => Error::Busy("the database is moving to another node; try again".into()),
             e => Error::Internal(e.into()),
         }

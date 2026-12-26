@@ -217,6 +217,10 @@ impl<'a> Lexer<'a> {
             // An open `/*!80000` is an error at the end of the text.
             return if self.in_version { Tok::Bad } else { Tok::End };
         };
+        // Some clients send the NUL that ends their string (mysqlslap).
+        if first == 0 && self.sql[start..].iter().all(|b| *b == 0) {
+            return if self.in_version { Tok::Bad } else { Tok::End };
+        }
         let second = self.byte(start + 1);
         let third = self.byte(start + 2);
         let (kind, len) = match first {

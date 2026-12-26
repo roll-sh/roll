@@ -67,6 +67,7 @@ fn say(e: &store::Error) -> String {
     match e {
         Busy | Stale | TooBig => e.to_string(),
         Fenced | Closed => "the database is moving to another node: try again in a moment".into(),
+        Unknown => "the database moved to another node: the last change may be kept or not, look before you make it again".into(),
         NotFound | Exists | OutOfHistory(_) | Invalid(_) | Corrupt(_) | Storage(_) => "the database's storage doesn't work right now: whether the last change is kept isn't known".into(),
     }
 }

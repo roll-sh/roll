@@ -10,7 +10,7 @@
 use super::account::{Account, Grants, Known, Who, full};
 use super::privilege::Privileges as P;
 use crate::names::Name;
-use mysql_parser::ast::{self, AlterAction, Flush, MaintenanceTask, PrivilegeLevel, RoutineKind, Scope, SetItem, Show, StatementKind as S, TableElement};
+use mysql_parser::ast::{self, AlterAction, Flush, MaintenanceTask, PartitionTask, PrivilegeLevel, RoutineKind, Scope, SetItem, Show, StatementKind as S, TableElement};
 use mysql_types::{Error, Result};
 use std::collections::BTreeSet;
 use std::sync::{Arc, RwLock};
@@ -377,8 +377,17 @@ impl Rights {
                     None => self.on_table(&n, P::ALTER)?,
                 }
                 for a in &a.actions {
-                    if let AlterAction::AddForeignKey(f) = a {
-                        self.parent(&full(&f.references.table)?, &n)?;
+                    match a {
+                        AlterAction::AddForeignKey(f) => self.parent(&full(&f.references.table)?, &n)?,
+                        AlterAction::DropPartitions(_) | AlterAction::Partitions { what: PartitionTask::Truncate, .. } => self.on_table(&n, P::DROP)?,
+                        AlterAction::Partitions { what: PartitionTask::Check, .. } => self.on_table(&n, P::SELECT)?,
+                        AlterAction::Partitions { what: PartitionTask::Analyze | PartitionTask::Optimize | PartitionTask::Repair, .. } => self.on_table(&n, P::SELECT | P::INSERT)?,
+                        // The rows of each become the other's.
+                        AlterAction::ExchangePartition { table, .. } => {
+                            self.on_table(&n, P::INSERT | P::CREATE | P::DROP)?;
+                            self.on_table(&full(table)?, P::ALTER | P::INSERT | P::CREATE | P::DROP)?;
+                        }
+                        _ => {}
                     }
                 }
                 Ok(())
@@ -452,6 +461,7 @@ impl Rights {
                 }
                 _ => Ok(()),
             },
+            S::LockInstance | S::UnlockInstance => self.server("BACKUP_ADMIN"),
             S::LockTables(list) => list.iter().try_for_each(|l| {
                 let n = full(&l.table)?;
                 self.on_schema(&n.schema, P::LOCK_TABLES)?;
@@ -570,6 +580,8 @@ impl Rights {
             Some(Scope::PersistOnly) if !(self.dynamic("SYSTEM_VARIABLES_ADMIN") && self.dynamic("PERSIST_RO_VARIABLES_ADMIN")) => {
                 Err(Error::new(3630, "Access denied; you need SYSTEM_VARIABLES_ADMIN and PERSIST_RO_VARIABLES_ADMIN privileges for this operation"))
             }
+            // A dump's `SET @@GLOBAL.gtid_purged`, which changes nothing here.
+            Some(Scope::Global) if crate::vars::is_taken(name) && self.dynamic("SESSION_VARIABLES_ADMIN") => Ok(()),
             Some(Scope::Global | Scope::Persist | Scope::PersistOnly) => self.server("SUPER or SYSTEM_VARIABLES_ADMIN"),
             _ => match GUARDED.iter().position(|g| g.eq_ignore_ascii_case(name)) {
                 Some(at) if at < 5 => self.server("SUPER, SYSTEM_VARIABLES_ADMIN or SESSION_VARIABLES_ADMIN"),

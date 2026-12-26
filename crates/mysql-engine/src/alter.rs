@@ -25,7 +25,7 @@ pub struct Altered {
 }
 
 pub fn alter(old: &Table, a: &ast::AlterTable, database: Option<&str>, cx: &mut Context) -> Result<Altered> {
-    let mut x = Altered { table: old.clone(), copy: false, from: vec![], rename: None, auto_increment: None, new_keys: vec![], renamed: vec![] };
+    let mut x = Altered { table: old.as_written().into_owned(), copy: false, from: vec![], rename: None, auto_increment: None, new_keys: vec![], renamed: vec![] };
     x.table.version += 1;
     x.table.stats = None;
     let clustered = old.clustered().id;
@@ -157,8 +157,16 @@ pub fn alter(old: &Table, a: &ast::AlterTable, database: Option<&str>, cx: &mut 
             // Rows have the order of their key, whatever is asked; and nothing is kept in files.
             A::OrderBy(_) | A::Force | A::EnableKeys | A::DisableKeys => {}
             A::DiscardTablespace | A::ImportTablespace | A::SecondaryLoad | A::SecondaryUnload => return Err(Error::unsupported("tablespaces and secondary engines")),
-            A::PartitionBy(_) | A::RemovePartitioning | A::AddPartitions(_) | A::AddPartitionCount(_) | A::DropPartitions(_)
-            | A::CoalescePartitions(_) | A::ReorganizePartitions { .. } | A::ExchangePartition { .. } | A::Partitions { .. } => return Err(Error::unsupported("partitions")),
+            // The new one comes when the columns are what they will be.
+            A::RemovePartitioning if old.partitioning.is_none() => return Err(crate::partitions::not_managed()),
+            A::PartitionBy(_) | A::RemovePartitioning => {
+                x.table.partitioning = None;
+                x.copy = true;
+            }
+            A::AddPartitions(_) | A::AddPartitionCount(_) | A::DropPartitions(_)
+            | A::CoalescePartitions(_) | A::ReorganizePartitions { .. } | A::ExchangePartition { .. } | A::Partitions { .. } => {
+                return Err(Error::unsupported("a change of partitions beside others"));
+            }
         }
     }
     if indexes.iter().any(|i| i.kind == ast::IndexKind::Primary) && x.table.indexes.iter().any(|i| i.kind == IndexKind::Primary) {
@@ -183,6 +191,7 @@ pub fn alter(old: &Table, a: &ast::AlterTable, database: Option<&str>, cx: &mut 
         t.dropped.clear();
         t.columns.iter_mut().for_each(|c| c.absent = None);
     }
+    x.table = std::mem::replace(&mut x.table, Table::NONE).divided(Some((old, x.copy)))?;
     Ok(x)
 }
 
@@ -362,7 +371,6 @@ fn convert(x: &mut Altered, charset: Option<&ast::Ident>, collate: Option<&ast::
         if !textual {
             continue;
         }
-        c.ty.inherited_collation = true;
         if ty.collation == to {
             continue;
         }
