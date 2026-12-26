@@ -11,6 +11,17 @@ use mysql_types::func::Volatility;
 use mysql_types::{Charset, Collation, Decimal, Kind, Value};
 
 impl Binder<'_> {
+    /// An expression of no table and no subquery; `None` when it has one.
+    pub fn alone(&mut self, e: &ast::Expr) -> Bound<Option<Expr>> {
+        self.blocks.push(Block { clause: "field list", ..Block::default() });
+        let bound = self.expr(e);
+        let b = self.blocks.pop().unwrap();
+        match std::mem::take(&mut self.missing) {
+            names if names.is_empty() => Ok(Some(bound?).filter(|_| b.subqueries.is_empty())),
+            names => Err(Fail::Missing(names)),
+        }
+    }
+
     pub(super) fn exprs(&mut self, list: &[ast::Expr]) -> Bound<Vec<Expr>> {
         list.iter().map(|e| self.expr(e)).collect()
     }
