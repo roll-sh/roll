@@ -197,7 +197,8 @@ Applications: 2522 of 2870 answers right (609 of them with other column definiti
 ### The programs themselves, on roll mysql
 
 ```text
-2026-12-26, engine 93d85913c4, on the example `serve` with RUST_MIN_STACK=256M (with 2 MiB a deep query aborts the process)
+2026-12-26, engine at 6e68555c55, on the example `serve` with RUST_MIN_STACK=256M. With the usual 2 MiB (debug build) the process
+aborts on a duplicate key in EXECUTE, on phpMyAdmin's database list and on deep queries.
 
 TypeORM                 works
 knex, Sequelize         works
