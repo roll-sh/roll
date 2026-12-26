@@ -22,7 +22,12 @@ thiserror.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+object_store.workspace = true
+pg-storage.workspace = true
+rand.workspace = true
 reqwest.workspace = true
 rusqlite.workspace = true
+sqlite-store = { path = "../sqlite-store" }
 tempfile.workspace = true
+tenant-log = { path = "../tenant-log" }
 tokio-tungstenite.workspace = true

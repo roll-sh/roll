@@ -235,11 +235,14 @@ pub(crate) struct State {
     pub runs: Vec<Meta>,
     #[serde(default)]
     pub parts: Vec<Meta>,
-    /// What the last wake-up read first: the layer (counted over `runs`, then `parts`), the block, and
-    /// where that is in the object.
+    /// What the last wake-up read first.
     #[serde(default)]
-    pub warm: Vec<(u32, u32, u64, u32)>,
+    pub warm: Vec<Warm>,
 }
+
+/// The layer (counted over `runs`, then `parts`), the block, and where that starts in the object and
+/// how long it is.
+pub(crate) type Warm = (u32, u32, u64, u32);
 
 pub(crate) const FORMAT: u32 = 1;
 

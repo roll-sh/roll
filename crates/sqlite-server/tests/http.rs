@@ -147,9 +147,10 @@ async fn hrana_over_http() {
     let kinds: Vec<_> = lines[3002..].iter().map(|l| l["type"].as_str().unwrap()).collect();
     assert_eq!(kinds, ["step_end", "step_error", "step_begin", "row", "step_end"]);
     pipeline(at, &lines[0]["baton"], json!([{ "type": "close" }])).await;
-    node.a.store.break_storage(true);
     // What isn't stored isn't said to be.
-    assert_eq!(post(at, "/v3/pipeline", "full", json!({ "baton": null, "requests": [execute("INSERT INTO t VALUES (99)")] })).await.1["results"][0]["type"], "error");
+    node.bucket.faults.lock().refused = 1.0;
+    let (status, e) = post(at, "/v3/pipeline", "full", json!({ "baton": null, "requests": [execute("INSERT INTO t VALUES (99)")] })).await;
+    assert_eq!((status, &e["code"]), (503, &json!("unavailable")), "{e}");
 }
 
 type Socket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;

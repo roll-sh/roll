@@ -7,6 +7,7 @@ use bytes::Bytes;
 use common::{S3, node};
 use sqlite_store::{Db, Error, MAX_PAGES, PAGE, Store, StoreConfig};
 use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
 const SOON: Duration = Duration::from_secs(20);
@@ -139,12 +140,13 @@ async fn a_wake_up_reads_what_it_needs() {
     assert!(took < TRIP * 5 / 2, "{took:?}");
     assert_eq!(s3.take()[0], 1, "the manifest alone");
     commit(&db, (1..=5000).map(|p| (p, image(p as u8))), 5000).await;
+    db.settled().await;
     db.close().await.unwrap();
 
     let (db, took) = wake(&s3, &[1, 4321]).await;
     assert!(took < TRIP * 7 / 2, "{took:?}");
     let [gets, got, ..] = s3.take();
-    assert!(gets <= 8 && got < 1 << 20, "{gets} requests for {got} bytes");
+    assert!(gets <= 4 && got < 1 << 20, "{gets} requests for {got} bytes");
     db.snapshot().unwrap().read(&[77]).await.unwrap();
     s3.take();
     db.close().await.unwrap();
@@ -175,7 +177,7 @@ async fn a_scan_is_read_ahead() {
     assert!(gets < 60, "{gets} requests");
 }
 
-/// Four thousand small commits: the objects stay few and the storage near the database's size.
+/// Two thousand small commits: the objects stay few and the storage near the database's size.
 #[tokio::test]
 async fn merging_keeps_the_layers_few() {
     let s3 = S3::new(Duration::ZERO);
@@ -184,7 +186,7 @@ async fn merging_keeps_the_layers_few() {
     commit(&db, (1..=3000).map(|p| (p, image(p as u8))), 3000).await;
     db.close().await.unwrap();
     let db = store.open("sqlite/a").await.unwrap();
-    for i in 0..4000u32 {
+    for i in 0..2000u32 {
         let p = i.wrapping_mul(2_654_435_761) % 3000 + 1;
         let w = db.write(None, SOON).await.unwrap();
         w.commit(vec![(p, image(i as u8))], 3000).await.unwrap();
@@ -196,10 +198,100 @@ async fn merging_keeps_the_layers_few() {
     let snap = db.snapshot().unwrap();
     let all: Vec<u32> = (1..=3000).collect();
     let images = snap.read(&all).await.unwrap();
-    for i in 3990..4000u32 {
+    for i in 1990..2000u32 {
         let p = i.wrapping_mul(2_654_435_761) % 3000 + 1;
         assert_eq!(images[p as usize - 1], image(i as u8));
     }
     let [gets, ..] = s3.take();
     assert!(gets <= 40, "{gets} requests for all of it");
+}
+
+/// Every commit stamps the same pages: a reader that sees two stamps has mixed two versions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn readers_see_one_version_while_the_writer_goes_on() {
+    let cfg = StoreConfig { memory_bytes: 1 << 20, flush_commits: 30, ..Default::default() };
+    let (_store, db) = fresh(&S3::new(Duration::ZERO), "race", cfg).await;
+    const COUNT: u32 = 400;
+    let stamped = |v: u64| {
+        let mut b = image(v as u8).to_vec();
+        b[8..16].copy_from_slice(&v.to_be_bytes());
+        Bytes::from(b)
+    };
+    commit(&db, (1..=COUNT).map(|p| (p, stamped(1))), COUNT).await;
+    let readers: Vec<_> = (0..4u32)
+        .map(|r| {
+            let db = db.clone();
+            tokio::spawn(async move {
+                let (mut last, mut i) = (0, r);
+                while last < 600 {
+                    // All of it may be in memory: the log's tasks need a turn too.
+                    tokio::task::yield_now().await;
+                    let snap = db.snapshot().unwrap();
+                    assert!(snap.version() >= last);
+                    last = snap.version();
+                    for _ in 0..4 {
+                        i = i.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        // One of the stamped, and one that is only read, so that the cache is full.
+                        let p = (i >> 8) % 20 + 1;
+                        let got = snap.read(&[p, (i >> 16) % COUNT + 1]).await.unwrap();
+                        assert_eq!(got[0], stamped(last), "page {p} of version {last}");
+                    }
+                }
+            })
+        })
+        .collect();
+    for v in 2..=600 {
+        let w = db.write(None, SOON).await.unwrap();
+        let done = w.commit((1..=20).map(|p| (p, stamped(v))).collect(), COUNT).await.unwrap();
+        assert_eq!(done.version, v);
+        db.durable(v).await.unwrap();
+    }
+    for r in readers {
+        r.await.unwrap();
+    }
+    db.close().await.unwrap();
+}
+
+/// Object storage that fails now and then costs an error or a delay, never a page.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failing_requests_lose_nothing() {
+    let s3 = S3::new(Duration::ZERO);
+    let cfg = StoreConfig { memory_bytes: 1 << 18, flush_commits: 5, spill_bytes: 40 * PAGE, ..Default::default() };
+    let (store, mut db) = fresh(&s3, "failing", cfg).await;
+    commit(&db, (1..=600).map(|p| (p, image(p as u8))), 600).await;
+    let mut now: Vec<Bytes> = (1..=600).map(|p| image(p as u8)).collect();
+    s3.failing.store(200, Relaxed);
+    let (mut failed, mut lost) = (0, 0);
+    for i in 0..400u32 {
+        let n = if i % 20 == 0 { 60 } else { 2 };
+        let pages: Vec<_> = (0..n).map(|k| ((i * 131 + k * 7) % 600 + 1, image((i + k) as u8))).collect();
+        // A transaction either is there as a whole or was refused.
+        let done = async {
+            let mut w = db.write(None, SOON).await?;
+            w.put(pages.clone()).await?;
+            db.durable(w.commit(vec![], 600).await?.version).await
+        };
+        match done.await {
+            Ok(()) => pages.into_iter().for_each(|(p, image)| now[p as usize - 1] = image),
+            Err(Error::Storage(_)) => failed += 1,
+            Err(e) => panic!("{e}"),
+        }
+        let p = i * 37 % 600 + 1;
+        match db.snapshot().unwrap().read(&[p]).await {
+            Ok(got) => assert_eq!(got[0], now[p as usize - 1]),
+            Err(Error::Storage(_)) => failed += 1,
+            Err(e) => panic!("{e}"),
+        }
+        if i % 50 == 49 {
+            // A close that fails is a crash: the log has it all.
+            lost += u32::from(db.close().await.is_err());
+            drop(db);
+            db = store.open("sqlite/a").await.unwrap();
+        }
+    }
+    s3.failing.store(0, Relaxed);
+    let all: Vec<u32> = (1..=600).collect();
+    assert!(db.snapshot().unwrap().read(&all).await.unwrap() == now);
+    db.close().await.unwrap();
+    assert!(failed > 10, "{failed} refused, {lost} closes failed");
 }

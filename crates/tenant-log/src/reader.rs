@@ -2,7 +2,8 @@
 //! that tenant (the crate's documentation, "Who may commit").
 
 use crate::manifest::{Piece, Place, READ_AHEAD, Run};
-use crate::segment::{self, BLOCK, Entry, Fence, Header, Index};
+use crate::segment::{self, Entry, Fence, Header, Index};
+use crate::tuning::tuning;
 use crate::{Error, Lsn, Result};
 use anyhow::Context;
 use bytes::Bytes;
@@ -106,7 +107,7 @@ impl LogReader {
     /// Read what was added to the log.
     async fn refresh(&self, v: &mut View, after: u64) -> Result<()> {
         let from = v.from.map_or(after, |f| f.min(after));
-        let known = segment::index_key(&self.log, v.indexed.max(from / BLOCK * BLOCK));
+        let known = segment::index_key(&self.log, v.indexed.max(from / tuning().block * tuning().block));
         let blocks = self.objects.list_after(&segment::index_prefix(&self.log), &known).await?;
         v.indexed = blocks.iter().filter_map(|(k, _)| segment::seq_of(k)).max().unwrap_or(0).max(v.indexed);
         let base = v.indexed.max(from);
@@ -121,7 +122,7 @@ impl LogReader {
     }
 
     async fn load_blocks(&self, v: &mut View, after: u64) -> Result<()> {
-        let missing = (after / BLOCK + 1..=v.indexed / BLOCK).map(|b| b * BLOCK).filter(|b| !v.blocks.contains_key(b));
+        let missing = (after / tuning().block + 1..=v.indexed / tuning().block).map(|b| b * tuning().block).filter(|b| !v.blocks.contains_key(b));
         let read = futures::stream::iter(missing.collect::<Vec<_>>().into_iter().map(|end| async move {
             let key = segment::index_key(&self.log, end);
             let index: Index = crate::manifest::get_json(&self.objects, &key).await?;
@@ -152,7 +153,7 @@ impl LogReader {
 
     fn end(&self, v: &View, tenant: &str, run: &Run) -> End {
         let ends = |f: &Fence| f.tenant == tenant && f.epoch > run.epoch;
-        let indexed = (run.after / BLOCK + 1..=v.indexed / BLOCK).filter_map(|b| v.blocks.get(&(b * BLOCK)));
+        let indexed = (run.after / tuning().block + 1..=v.indexed / tuning().block).filter_map(|b| v.blocks.get(&(b * tuning().block)));
         if let Some(seq) = indexed.flat_map(|b| &b.fences).filter(|(s, f)| *s > run.after && ends(f)).map(|(s, _)| *s).min() {
             return End::Fenced(seq);
         }
@@ -171,7 +172,7 @@ impl LogReader {
 
     /// The tenant's frames in the segments of `run` before `end`.
     fn pieces(&self, v: &View, tenant: &str, run: &Run, end: u64) -> Result<Vec<Piece>> {
-        let blocks = (run.after / BLOCK + 1..=v.indexed / BLOCK).filter_map(|b| v.blocks.get(&(b * BLOCK)));
+        let blocks = (run.after / tuning().block + 1..=v.indexed / tuning().block).filter_map(|b| v.blocks.get(&(b * tuning().block)));
         let indexed = blocks.filter_map(|b| b.entries.get(tenant)).flatten().map(|(s, e)| (*s, e, None));
         let tail = v.tail.iter().flat_map(|(s, seg)| seg.header.entries.iter().filter(|e| e.tenant == tenant).map(|e| (*s, e, seg.data.as_ref())));
         let mut pieces = Vec::new();

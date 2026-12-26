@@ -24,13 +24,19 @@ pub struct Faults {
     pub refused: f64,
     /// A write happens and its answer is lost.
     pub unanswered: f64,
+    /// A write takes 250 ms.
+    pub slow: f64,
+    /// Bytes a second of one write. 0: no limit.
+    pub speed: usize,
 }
 
 #[derive(Debug)]
 pub struct Bucket {
     inner: Arc<InMemory>,
-    pub faults: Mutex<Faults>,
+    pub faults: Arc<Mutex<Faults>>,
     rng: Mutex<StdRng>,
+    dead: tokio::sync::watch::Sender<bool>,
+    hold: tokio::sync::watch::Sender<Option<String>>,
 }
 
 impl std::fmt::Display for Bucket {
@@ -41,7 +47,34 @@ impl std::fmt::Display for Bucket {
 
 impl Bucket {
     pub fn new(seed: u64, faults: Faults) -> Arc<Self> {
-        Arc::new(Self { inner: Arc::new(InMemory::new()), faults: Mutex::new(faults), rng: Mutex::new(StdRng::seed_from_u64(seed)) })
+        Arc::new(Self { inner: Arc::new(InMemory::new()), faults: Arc::new(Mutex::new(faults)), rng: Mutex::new(StdRng::seed_from_u64(seed)), dead: Default::default(), hold: Default::default() })
+    }
+
+    /// The same objects over a connection of its own, which can [`Bucket::die`].
+    pub fn another(&self) -> Arc<Self> {
+        let rng = StdRng::seed_from_u64(self.rng.lock().r#gen());
+        Arc::new(Self { inner: self.inner.clone(), faults: self.faults.clone(), rng: Mutex::new(rng), dead: Default::default(), hold: Default::default() })
+    }
+
+    /// Writes and lists of this connection whose key has `what` in it wait until it's `None`.
+    pub fn hold(&self, what: Option<&str>) {
+        self.hold.send_replace(what.map(String::from));
+    }
+
+    async fn held(&self, key: &Path) {
+        let _ = self.hold.subscribe().wait_for(|h| h.as_ref().is_none_or(|h| !key.as_ref().contains(h.as_str()))).await;
+    }
+
+    /// Whoever uses this connection is no more: no answer comes, and of the requests on their way
+    /// some arrive.
+    pub fn die(&self) {
+        self.dead.send_replace(true);
+    }
+
+    async fn alive(&self) {
+        if *self.dead.borrow() {
+            std::future::pending::<()>().await;
+        }
     }
 
     /// One view of it, for one node.
@@ -49,12 +82,40 @@ impl Bucket {
         Objects::over(self.clone(), "test bucket")
     }
 
+    /// To the bucket: half the time of a request.
     async fn travel(&self) {
+        self.alive().await;
         let f = *self.faults.lock();
         if !f.latency.is_zero() {
             let ms = f.jitter.as_secs_f64() * (self.rng.lock().r#gen::<f64>() * 2.0 - 1.0);
-            tokio::time::sleep(Duration::from_secs_f64((f.latency.as_secs_f64() + ms).max(0.0))).await;
+            tokio::time::sleep(Duration::from_secs_f64((f.latency.as_secs_f64() + ms).max(0.0) / 2.0)).await;
         }
+    }
+
+    /// What is there half a round trip from now.
+    fn slowly(&self, inner: Arc<InMemory>, prefix: Option<Path>, offset: Option<Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+        let (half, dead, mut hold) = (self.faults.lock().latency / 2, *self.dead.borrow(), self.hold.subscribe());
+        futures::stream::once(async move {
+            let key = prefix.as_ref().map_or(String::new(), |p| p.to_string());
+            let _ = hold.wait_for(|h| h.as_ref().is_none_or(|h| !key.contains(h.as_str()))).await.map(drop);
+            if dead {
+                std::future::pending::<()>().await;
+            }
+            if !half.is_zero() {
+                tokio::time::sleep(half).await;
+            }
+            let listed = match &offset {
+                Some(o) => inner.list_with_offset(prefix.as_ref(), o),
+                None => inner.list(prefix.as_ref()),
+            };
+            let all: Vec<_> = listed.collect().await;
+            if !half.is_zero() {
+                tokio::time::sleep(half).await;
+            }
+            futures::stream::iter(all)
+        })
+        .flatten()
+        .boxed()
     }
 
     fn fails(&self, p: f64) -> bool {
@@ -71,10 +132,21 @@ impl ObjectStore for Bucket {
     async fn put_opts(&self, location: &Path, payload: PutPayload, opts: PutOptions) -> Result<PutResult> {
         self.travel().await;
         let f = *self.faults.lock();
+        self.held(location).await;
+        if f.speed > 0 {
+            tokio::time::sleep(Duration::from_secs_f64(payload.content_length() as f64 / f.speed as f64)).await;
+        }
+        if self.fails(f.slow) {
+            tokio::time::sleep(Duration::from_millis(225)).await;
+        }
         if self.fails(f.refused) {
             return Err(lost());
         }
+        if *self.dead.borrow() && self.fails(0.5) {
+            self.alive().await;
+        }
         let r = self.inner.put_opts(location, payload, opts).await;
+        self.travel().await;
         if self.fails(f.unanswered) {
             return Err(lost());
         }
@@ -87,7 +159,9 @@ impl ObjectStore for Bucket {
 
     async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
         self.travel().await;
-        self.inner.get_opts(location, options).await
+        let r = self.inner.get_opts(location, options).await;
+        self.travel().await;
+        if self.fails(self.faults.lock().refused) { Err(lost()) } else { r }
     }
 
     fn delete_stream(&self, locations: BoxStream<'static, Result<Path>>) -> BoxStream<'static, Result<Path>> {
@@ -95,11 +169,11 @@ impl ObjectStore for Bucket {
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
-        self.inner.list(prefix)
+        self.slowly(self.inner.clone(), prefix.cloned(), None)
     }
 
     fn list_with_offset(&self, prefix: Option<&Path>, offset: &Path) -> BoxStream<'static, Result<ObjectMeta>> {
-        self.inner.list_with_offset(prefix, offset)
+        self.slowly(self.inner.clone(), prefix.cloned(), Some(offset.clone()))
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
@@ -135,4 +209,12 @@ pub async fn texts(o: &mut Opened) -> Vec<String> {
 
 pub fn bytes(s: &str) -> Bytes {
     Bytes::copy_from_slice(s.as_bytes())
+}
+
+/// Unix ms that go by tokio's clock, which tests stop and which then runs only while all wait.
+pub fn virtual_ms() -> i64 {
+    static START: std::sync::OnceLock<tokio::time::Instant> = std::sync::OnceLock::new();
+    let start = *START.get_or_init(tokio::time::Instant::now);
+    // Runtimes started before the first asked are a little behind it.
+    1_800_000_000_000 + (tokio::time::Instant::now() + Duration::from_secs(3600) - start).as_millis() as i64
 }

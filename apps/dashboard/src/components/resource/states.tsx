@@ -65,9 +65,11 @@ export function Gone() {
     </Say>
   );
   if (card.moved) return <Suspense><MovedRepo off={off} /></Suspense>;
+  if (card.kind === "sqlite" || card.kind === "mysql") return <Suspense><GoneServerless off={off} fallback={says} /></Suspense>;
   return card.kind === "search" ? <Suspense><GoneSearch off={off} fallback={says} /></Suspense> : says;
 }
 const MovedRepo = onDemand(() => import("./repo/moved").then((m) => m.MovedRepo));
+const GoneServerless = onDemand(() => import("./serverless/deleted").then((m) => m.GoneServerless));
 const GoneSearch = onDemand(() => import("../workspace/lost-card").then((m) => m.GoneSearch));
 
 /** Its product isn't on here: what it stood for may well be there still, so the card stays. */

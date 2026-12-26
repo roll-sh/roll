@@ -1,0 +1,523 @@
+//! What a database is made of at one moment, and how tables are written.
+//!
+//! ```text
+//! mem                 the newest commits
+//! frozen, newest first   on their way out; a large transaction's tables come with one
+//! level 0, newest first  runs, one a flush; they overlap
+//! levels 1..          one run each, about ten times the one before
+//! ```
+
+use crate::codec::{Reader, Value, put_bytes, seal, unseal};
+use crate::cache::Cache;
+use crate::mem::Mem;
+use crate::merge::*;
+use crate::table::*;
+use anyhow::{Context, Result, bail};
+use bytes::Bytes;
+use hashbrown::HashSet;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+/// The first deep level gets as large as this many tables.
+const LEVEL_TABLES: u64 = 8;
+/// Level 0 is merged down once it has this many runs.
+const LEVEL0_RUNS: usize = 4;
+/// Indexes kept in the manifest, all together.
+const INLINE_INDEXES: usize = 128 << 10;
+
+#[derive(Clone, Default)]
+pub struct Levels {
+    pub level0: Vec<Run>,
+    pub deep: Vec<Run>,
+    /// Every commit up to here is in the tables.
+    pub covered: u64,
+    pub drops: Vec<Dropped>,
+    /// Counts changes, for who writes the manifest.
+    pub change: u64,
+}
+
+pub struct Frozen {
+    pub mem: Arc<Mem>,
+    /// The last commit in it.
+    pub covered: u64,
+    /// Written by the commit `covered`, newer than all of `mem` they share a key with.
+    pub tables: Option<Run>,
+}
+
+#[derive(Clone)]
+pub struct Tree {
+    pub mem: Arc<Mem>,
+    pub frozen: Vec<Arc<Frozen>>,
+    pub levels: Arc<Levels>,
+    /// All of them, those of `levels` too.
+    pub drops: Arc<Vec<Dropped>>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Manifest {
+    format: u32,
+    level0: Vec<Vec<TableRef>>,
+    levels: Vec<Vec<TableRef>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    drops: Vec<Dropped>,
+}
+
+const FORMAT: u32 = 1;
+
+impl Levels {
+    pub fn runs(&self) -> impl Iterator<Item = &Run> {
+        self.level0.iter().chain(&self.deep)
+    }
+
+    pub fn tables(&self) -> impl Iterator<Item = &Arc<Table>> {
+        self.runs().flat_map(|r| r.iter())
+    }
+
+    pub fn load(state: &serde_json::Value, covered: u64, cache: &Arc<Cache>) -> Result<Self> {
+        if state.is_null() {
+            return Ok(Self { covered, ..Self::default() });
+        }
+        let m: Manifest = serde_json::from_value(state.clone()).context("the database's manifest")?;
+        if m.format != FORMAT {
+            bail!("the database's format {} isn't known here", m.format);
+        }
+        let run = |r: Vec<TableRef>| Arc::new(r.into_iter().map(|t| Table::new(cache, t, None)).collect::<Vec<_>>());
+        Ok(Self { level0: m.level0.into_iter().map(run).collect(), deep: m.levels.into_iter().map(run).collect(), covered, drops: m.drops, change: 0 })
+    }
+
+    pub fn state(&self) -> Result<tenant_log::State> {
+        let mut room = INLINE_INDEXES;
+        let mut run = |r: &Run| -> Vec<TableRef> {
+            r.iter()
+                .map(|t| {
+                    let mut m = t.meta.clone();
+                    if t.is_inline() || m.index.len() > room {
+                        m.index = Bytes::new();
+                    }
+                    room -= m.index.len();
+                    m
+                })
+                .collect()
+        };
+        let m = Manifest { format: FORMAT, level0: self.level0.iter().map(&mut run).collect(), levels: self.deep.iter().map(&mut run).collect(), drops: self.drops.clone() };
+        let mut refs: HashSet<&str> = HashSet::new();
+        for t in self.tables() {
+            refs.extend(t.meta.large.keys().map(String::as_str));
+            if !t.is_inline() {
+                refs.insert(&t.meta.object);
+            }
+        }
+        let mut refs: Vec<String> = refs.into_iter().map(String::from).collect();
+        refs.sort_unstable();
+        Ok(tenant_log::State { state: serde_json::to_value(&m)?, covered: self.covered, refs })
+    }
+
+    /// Objects of large values of which less than half is used: worth moving.
+    pub fn sparse(&self) -> HashSet<String> {
+        let mut all: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
+        for (o, l) in self.tables().flat_map(|t| &t.meta.large) {
+            let a = all.entry(o).or_default();
+            *a = (a.0 + l.used, l.size);
+        }
+        all.into_iter().filter(|(_, (used, size))| used * 2 < *size).map(|(o, _)| o.to_string()).collect()
+    }
+
+    pub fn remove(&mut self, ids: &HashSet<u64>) {
+        for run in self.level0.iter_mut().chain(&mut self.deep) {
+            if run.iter().any(|t| ids.contains(&t.id)) {
+                *run = Arc::new(run.iter().filter(|t| !ids.contains(&t.id)).cloned().collect());
+            }
+        }
+        self.level0.retain(|r| !r.is_empty());
+    }
+
+    /// Put `tables` into a deep level, where nothing overlaps them.
+    pub fn insert(&mut self, level: usize, tables: Vec<Arc<Table>>) {
+        while self.deep.len() <= level {
+            self.deep.push(Run::default());
+        }
+        let mut run: Vec<_> = self.deep[level].iter().cloned().chain(tables).collect();
+        run.sort_by(|a, b| a.meta.first.cmp(&b.meta.first));
+        self.deep[level] = run.into();
+    }
+
+    /// Forget dropped tables, and drops that have nothing left to hide from anyone.
+    pub fn tidy(&mut self, oldest: u64) {
+        let due: Vec<Dropped> = self.drops.iter().filter(|d| d.version <= oldest).cloned().collect();
+        if due.is_empty() {
+            return;
+        }
+        for run in self.level0.iter_mut().chain(&mut self.deep) {
+            let gone = |t: &Arc<Table>| due.iter().any(|d| t.meta.versions.1 < d.version && t.meta.first >= d.from && t.meta.last < d.to);
+            if run.iter().any(gone) {
+                *run = Arc::new(run.iter().filter(|t| !gone(t)).cloned().collect());
+            }
+        }
+        self.level0.retain(|r| !r.is_empty());
+        let mut drops = std::mem::take(&mut self.drops);
+        drops.retain(|d| d.version > oldest || self.tables().any(|t| t.is_cut_by(&d.from, &d.to, d.version)));
+        self.drops = drops;
+    }
+
+    /// What to merge next, if anything.
+    pub fn pick(&self, oldest: u64, table_bytes: usize) -> Option<Job> {
+        let size = |r: &Run| r.iter().map(|t| t.meta.size).sum::<u64>();
+        let under = |level: usize, from: &Bytes, to: &Bytes| -> Vec<Arc<Table>> {
+            self.deep.get(level).map_or_else(Vec::new, |r| r.iter().filter(|t| t.overlaps(from, to)).cloned().collect())
+        };
+        // Level 0 only goes down whole.
+        let level0 = || {
+            let all = || self.level0.iter().flat_map(|r| r.iter());
+            let from = all().map(|t| &t.meta.first).min()?.clone();
+            let to = crate::after(all().map(|t| &t.meta.last).max()?);
+            Some(Job { above: self.level0.clone(), under: under(0, &from, &to), level: 0, from, to })
+        };
+        if self.level0.len() >= LEVEL0_RUNS {
+            return level0();
+        }
+        let down = |level: usize, t: &Arc<Table>| {
+            let (from, to) = (t.meta.first.clone(), crate::after(&t.meta.last));
+            Job { above: vec![Arc::new(vec![t.clone()])], under: under(level + 1, &from, &to), level: level + 1, from, to }
+        };
+        let mut most = LEVEL_TABLES * table_bytes as u64;
+        for (level, run) in self.deep.iter().enumerate() {
+            if size(run) > most {
+                // The table that costs least to move.
+                return run.iter().map(|t| down(level, t)).min_by_key(|j| j.under.iter().map(|t| t.meta.size).sum::<u64>() * 16 / j.above[0][0].meta.size.max(1));
+            }
+            most = most.saturating_mul(10);
+        }
+        // Tables a drop has cut through keep it from being forgotten.
+        let d = self.drops.iter().find(|d| d.version <= oldest)?;
+        let cut = |t: &&Arc<Table>| t.is_cut_by(&d.from, &d.to, d.version);
+        if self.level0.iter().flat_map(|r| r.iter()).any(|t| cut(&t)) {
+            return level0();
+        }
+        self.deep.iter().enumerate().find_map(|(level, run)| {
+            let t = run.iter().find(cut)?;
+            let (from, to) = (t.meta.first.clone(), crate::after(&t.meta.last));
+            Some(Job { above: Vec::new(), under: vec![t.clone()], level, from, to })
+        })
+    }
+}
+
+/// Merge `above` and `under` into level `level` (of the deep ones).
+pub struct Job {
+    pub above: Vec<Run>,
+    pub under: Vec<Arc<Table>>,
+    pub level: usize,
+    pub from: Bytes,
+    pub to: Bytes,
+}
+
+impl Job {
+    /// Nothing to merge with: the table only moves.
+    pub fn is_move(&self, drops: &[Dropped]) -> bool {
+        self.under.is_empty() && self.above.len() == 1 && self.level > 0 && !drops.iter().any(|d| d.from < self.to && self.from < d.to)
+    }
+}
+
+impl Tree {
+    /// Everything it holds from `from` to `to`, a head each.
+    pub fn heads(&self, from: &Bytes, to: &Bytes, backward: bool, rows: usize, window: usize) -> Vec<Head> {
+        let mut out = Vec::new();
+        let mut mem = |m: &Arc<Mem>| {
+            if !m.is_empty() {
+                out.push(Head::mem(m.clone(), from, to, backward, rows));
+            }
+        };
+        mem(&self.mem);
+        self.frozen.iter().for_each(|f| mem(&f.mem));
+        for r in self.frozen.iter().filter_map(|f| f.tables.as_ref()).chain(self.levels.runs()) {
+            if r.iter().any(|t| t.overlaps(from, to)) {
+                out.push(Head::run(r.clone(), from, to, backward, window));
+            }
+        }
+        out
+    }
+
+    /// The version of `key` that `snapshot` sees.
+    pub async fn get(&self, key: &[u8], snapshot: u64) -> Result<Option<Value>> {
+        let seen = |hit: Option<(u64, Value)>| hit.filter(|(v, x)| *x != Value::Delete && !hidden(&self.drops, key, *v, snapshot)).map(|h| h.1);
+        if let Some(hit) = self.mem.get(key, snapshot) {
+            return Ok(seen(Some(hit)));
+        }
+        let mut unread = Vec::new();
+        // Newest first, so the first that has it is right. From the first that has to be read on,
+        // all are read together.
+        let mut look = |run: &Run| -> Result<Option<(u64, Value)>> {
+            let i = partition(run.len(), |i| run[i].meta.last < key);
+            let Some(t) = run.get(i) else { return Ok(None) };
+            match t.peek(key, snapshot)? {
+                Known::Absent => {}
+                Known::Found(v, x) if unread.is_empty() => return Ok(Some((v, x))),
+                _ => unread.push(t.clone()),
+            }
+            Ok(None)
+        };
+        let mut found = None;
+        for f in &self.frozen {
+            if let Some(r) = &f.tables {
+                found = look(r)?;
+            }
+            if found.is_none() {
+                found = f.mem.get(key, snapshot);
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        if found.is_none() {
+            for r in self.levels.runs() {
+                found = look(r)?;
+                if found.is_some() {
+                    break;
+                }
+            }
+        }
+        if unread.is_empty() {
+            return Ok(seen(found));
+        }
+        let read = futures::future::try_join_all(unread.iter().map(|t| t.get(key, snapshot))).await?;
+        // `found` may be from a frozen memtable older than an unread table.
+        Ok(seen(read.into_iter().flatten().chain(found).max_by_key(|h| h.0)))
+    }
+
+    /// Rows and bytes from `from` to `to`, by the indexes.
+    pub async fn estimate(&self, from: &Bytes, to: &Bytes) -> Result<(u64, u64)> {
+        let (mut rows, mut bytes) = (0, 0);
+        for m in std::iter::once(&self.mem).chain(self.frozen.iter().map(|f| &f.mem)) {
+            let (r, b) = m.estimate(from, to);
+            rows += r;
+            bytes += b;
+        }
+        for t in self.frozen.iter().filter_map(|f| f.tables.as_ref()).chain(self.levels.runs()).flat_map(|r| r.iter()) {
+            if !t.overlaps(from, to) {
+                continue;
+            }
+            if t.meta.first >= *from && t.meta.last < *to {
+                rows += t.meta.rows;
+                bytes += t.meta.size;
+                continue;
+            }
+            let index = t.index().await?;
+            let n = index.blocks.len();
+            let (lo, hi) = (index.block_of(from).unwrap_or(n), index.block_of(to).unwrap_or(n));
+            if lo == hi {
+                // Within a block: look, if it costs nothing.
+                let Some(e) = index.blocks.get(lo) else { continue };
+                let part = t.block_cached(&index, lo).map_or(u64::from(e.rows) / 8 + 1, |b| (b.lower_bound(to) - b.lower_bound(from)) as u64);
+                rows += part;
+                bytes += part * u64::from(e.raw) / u64::from(e.rows.max(1));
+            } else {
+                let half = |i: usize| index.blocks.get(i).map_or(0, |b| u64::from(b.rows) / 2);
+                rows += index.blocks[lo..hi].iter().map(|b| u64::from(b.rows)).sum::<u64>() - half(lo) + half(hi);
+                bytes += index.blocks[lo..hi].iter().map(|b| u64::from(b.raw)).sum::<u64>();
+            }
+        }
+        Ok((rows, bytes))
+    }
+}
+
+/// Which versions a merge keeps.
+pub struct Keep {
+    /// The moments somebody may read at, newest first: the last commit plain reads saw when the
+    /// merge began, and every open snapshot. Later commits may each become such a moment.
+    pub snapshots: Vec<u64>,
+    pub drops: Vec<Dropped>,
+    /// Nothing older lies below what is written: a deletion nobody has to see can go.
+    pub bottom: bool,
+}
+
+impl Keep {
+    fn oldest(&self) -> u64 {
+        self.snapshots[self.snapshots.len() - 1]
+    }
+
+    /// `versions`, newest first, without those nobody can see.
+    fn filter(&self, key: &[u8], versions: &mut Vec<(u64, Value)>) {
+        let (settled, oldest) = (self.snapshots[0], self.oldest());
+        if versions.len() > 1 || !self.drops.is_empty() {
+            let mut keep: Vec<bool> = versions.iter().map(|v| v.0 > settled).collect();
+            for s in &self.snapshots {
+                if let Some(i) = versions.iter().position(|v| v.0 <= *s)
+                    && !hidden(&self.drops, key, versions[i].0, *s)
+                {
+                    keep[i] = true;
+                }
+            }
+            let mut keep = keep.into_iter();
+            versions.retain(|_| keep.next() == Some(true));
+        }
+        if self.bottom && versions.last().is_some_and(|v| v.1 == Value::Delete && v.0 <= oldest) {
+            versions.pop();
+        }
+    }
+}
+
+/// How new tables are written.
+pub struct Out<'a> {
+    pub cache: &'a Arc<Cache>,
+    pub tenant: &'a tenant_log::Tenant,
+    pub options: &'a crate::StoreOptions,
+    /// Objects of large values that are mostly unused: what is used of them moves.
+    pub sparse: HashSet<String>,
+    /// The sizes of the objects of large values the input uses.
+    pub sizes: BTreeMap<String, u64>,
+    /// Entries don't say their version.
+    pub unversioned: bool,
+}
+
+/// The sizes of the objects of large values `tables` use.
+pub fn large_sizes<'a>(tables: impl Iterator<Item = &'a Arc<Table>>) -> BTreeMap<String, u64> {
+    tables.flat_map(|t| t.meta.large.iter().map(|(o, l)| (o.clone(), l.size))).collect()
+}
+
+/// Merge `heads` into new tables, in object storage when this returns.
+pub async fn write(heads: Vec<Head>, keep: Option<&Keep>, out: &Out<'_>) -> Result<Vec<Arc<Table>>> {
+    let mut merge = Merge::new(heads, false);
+    let (mut key, mut versions) = (Vec::new(), Vec::new());
+    let mut tables = Vec::new();
+    let mut table = TableWriter::new(out.options.block_bytes);
+    let mut large = LargeWriter { out, object: None, bytes: Vec::new() };
+    // Every drop that is so old that nobody sees behind it has been carried out in what is written.
+    let dropped = keep.map_or(0, |k| k.drops.iter().map(|d| d.version).filter(|v| *v <= k.oldest()).max().unwrap_or(0));
+    let mut blocks = 0;
+    while merge.next_all(&mut key, &mut versions).await? {
+        match keep {
+            Some(k) => k.filter(&key, &mut versions),
+            // Only the newest: a transaction's own changes.
+            None => versions.truncate(1),
+        }
+        if versions.is_empty() {
+            continue;
+        }
+        if table.size() >= out.options.table_bytes {
+            large.flush().await?;
+            tables.push(store(std::mem::replace(&mut table, TableWriter::new(out.options.block_bytes)), dropped, out).await?);
+        }
+        for (version, value) in versions.drain(..) {
+            let version = if out.unversioned { 0 } else { version };
+            let value = match value {
+                Value::Put(b) if b.len() >= out.options.large_value => Value::Large(large.add(&b).await?),
+                Value::Large(l) if out.sparse.contains(&*l.object) => Value::Large(large.add(&read_large(out.cache, &l).await?).await?),
+                v => v,
+            };
+            table.add(&key, version, &value)?;
+        }
+        // Packing a block is a good moment to let others run.
+        if table.size() >> 15 != blocks {
+            blocks = table.size() >> 15;
+            tokio::task::yield_now().await;
+        }
+    }
+    large.flush().await?;
+    if !table.is_empty() {
+        tables.push(store(table, dropped, out).await?);
+    }
+    Ok(tables)
+}
+
+async fn store(table: TableWriter, dropped: u64, out: &Out<'_>) -> Result<Arc<Table>> {
+    let (bytes, mut meta) = table.finish()?;
+    meta.dropped = dropped;
+    for (o, l) in &mut meta.large {
+        // A new one is all this table's.
+        l.size = out.sizes.get(o).copied().unwrap_or(l.used);
+    }
+    if bytes.len() <= INLINE {
+        meta.inline = bytes;
+        meta.index = Bytes::new();
+    } else {
+        meta.object = out.tenant.new_key("table");
+        out.cache.objects().put(&meta.object, bytes).await?;
+    }
+    Ok(Table::new(out.cache, meta, None))
+}
+
+/// Large values, together in objects of about a table's size.
+struct LargeWriter<'a> {
+    out: &'a Out<'a>,
+    object: Option<Arc<str>>,
+    bytes: Vec<u8>,
+}
+
+impl LargeWriter<'_> {
+    async fn add(&mut self, value: &[u8]) -> Result<crate::codec::Large> {
+        let object = self.object.get_or_insert_with(|| self.out.tenant.new_key("large").into()).clone();
+        let stored = seal(value)?;
+        let l = crate::codec::Large { object, offset: self.bytes.len() as u64, stored: stored.len().try_into()?, raw: value.len().try_into()? };
+        self.bytes.extend_from_slice(&stored);
+        if self.bytes.len() >= self.out.options.table_bytes {
+            self.flush().await?;
+        }
+        Ok(l)
+    }
+
+    async fn flush(&mut self) -> Result<()> {
+        if let Some(object) = self.object.take() {
+            self.out.cache.objects().put(&object, std::mem::take(&mut self.bytes).into()).await?;
+        }
+        Ok(())
+    }
+}
+
+pub async fn read_large(cache: &Cache, l: &crate::codec::Large) -> Result<Bytes> {
+    let stored = cache.read_large(&l.object, l.offset..l.offset + u64::from(l.stored)).await?;
+    unseal(&stored, l.raw as usize).with_context(|| format!("a large value in {}", l.object))
+}
+
+/// A commit in the log: records one after the other, each a kind and what it has. The kinds of
+/// [`Value`] are rows, then there are:
+const DROP: u8 = 16;
+/// Tables written ahead of the commit, as JSON.
+const TABLES: u8 = 17;
+
+#[derive(Default)]
+pub struct Commit {
+    pub rows: Vec<(Bytes, Value)>,
+    pub drops: Vec<(Bytes, Bytes)>,
+    pub tables: Vec<TableRef>,
+}
+
+impl Commit {
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let size: usize = self.rows.iter().map(|(k, v)| k.len() + v.size() + 12).sum();
+        let mut out = Vec::with_capacity(size);
+        for (k, v) in &self.rows {
+            out.push(v.kind());
+            put_bytes(&mut out, k);
+            if *v != Value::Delete {
+                put_bytes(&mut out, &v.payload());
+            }
+        }
+        for (from, to) in &self.drops {
+            out.push(DROP);
+            put_bytes(&mut out, from);
+            put_bytes(&mut out, to);
+        }
+        if !self.tables.is_empty() {
+            out.push(TABLES);
+            put_bytes(&mut out, &serde_json::to_vec(&self.tables)?);
+        }
+        Ok(out)
+    }
+
+    pub fn decode(frame: &Bytes) -> Result<Self> {
+        let mut r = Reader::new(frame);
+        let mut c = Self::default();
+        while r.left() > 0 {
+            match r.u8()? {
+                DROP => c.drops.push((r.bytes()?, r.bytes()?)),
+                TABLES => c.tables = serde_json::from_slice(&r.bytes()?)?,
+                kind => {
+                    let key = r.bytes()?;
+                    let payload = if kind == Value::Delete.kind() { Bytes::new() } else { r.bytes()? };
+                    c.rows.push((key, Value::from_parts(kind, payload)?));
+                }
+            }
+        }
+        Ok(c)
+    }
+}

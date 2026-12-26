@@ -25,8 +25,9 @@ use tokio::task::JoinSet;
 const SMALL: u64 = 16 << 10;
 /// A layer up to this size is kept in the manifest.
 const INLINE: usize = 32 << 10;
-/// How many layers one merge reads.
-const FAN_IN: usize = 32;
+/// How many layers one merge reads. It holds the blocks of [`CHUNK`] pages at a time, whatever their
+/// number: this bounds one merge's work, not its memory.
+const FAN_IN: usize = 256;
 /// Pages read and written at a time.
 const CHUNK: usize = 1024;
 /// An object longer than this is uploaded while it's being made.
@@ -51,6 +52,7 @@ pub(crate) fn tend(core: &Arc<Core>) {
                 // The next commit tries again: the log has it all.
                 Err(e) => tracing::warn!("gathering a database's commits: {e}"),
             }
+            c.relief.notify_waiters();
         });
     }
     if merge_due(&core.inner.lock().stack).is_some() && !core.merging.swap(true, SeqCst) {
@@ -63,6 +65,7 @@ pub(crate) fn tend(core: &Arc<Core>) {
                 Err(Error::Closed) => {}
                 Err(e) => tracing::warn!("merging a database's layers: {e}"),
             }
+            c.relief.notify_waiters();
         });
     }
 }
@@ -399,6 +402,6 @@ mod tests {
         assert!(written < 6 * 2000 * 900, "{written}");
         assert_eq!(plan(&[], 0), None);
         assert_eq!(plan(&[1], 0), Some((0..1, true)), "the first pages are the first part");
-        assert_eq!(plan(&[500; 200], 1 << 20), Some((168..200, false)), "a big commit's layers, some at a time");
+        assert_eq!(plan(&[500; 600], 1 << 21), Some((344..600, false)), "a big commit's layers, some at a time");
     }
 }
