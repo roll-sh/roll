@@ -65,6 +65,27 @@ fn local_cas_lock() -> &'static tokio::sync::Mutex<()> {
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
+/// The S3 client of every [`Objects`], before it's built: for whoever looks at what goes over the wire
+/// (`storage-check`).
+pub fn s3_builder(bucket: &str, region: Option<&str>, endpoint: Option<&str>) -> anyhow::Result<AmazonS3Builder> {
+    let mut b = AmazonS3Builder::from_env().with_bucket_name(bucket);
+    // AWS reserves the `--x-s3` suffix for S3 Express One Zone directory buckets,
+    // which need session authentication and zonal endpoints.
+    if bucket.ends_with("--x-s3") {
+        b = b.with_s3_express(true);
+    }
+    if let Some(r) = region {
+        b = b.with_region(r);
+    }
+    if let Some(e) = endpoint {
+        b = b.with_endpoint(e).with_allow_http(e.starts_with("http://"));
+    }
+    if let Some(c) = crate::container_credentials::ContainerCredentials::from_env()? {
+        b = b.with_credentials(Arc::new(c));
+    }
+    Ok(b)
+}
+
 const PART_SIZE: usize = 8 * 1024 * 1024;
 
 /// An upload in parts that is ended when it fails and when whoever makes it goes away: S3 keeps the
@@ -161,22 +182,7 @@ impl Objects {
                 Self { store: Arc::new(store), signer: None, description: format!("file://{}", dir.display()), durable: fsync, local: true }
             }
             StorageConfig::S3 { bucket, region, endpoint, prefix } => {
-                let mut b = AmazonS3Builder::from_env().with_bucket_name(bucket);
-                // AWS reserves the `--x-s3` suffix for S3 Express One Zone directory buckets,
-                // which need session authentication and zonal endpoints.
-                if bucket.ends_with("--x-s3") {
-                    b = b.with_s3_express(true);
-                }
-                if let Some(r) = region {
-                    b = b.with_region(r);
-                }
-                if let Some(e) = endpoint {
-                    b = b.with_endpoint(e).with_allow_http(e.starts_with("http://"));
-                }
-                if let Some(c) = crate::container_credentials::ContainerCredentials::from_env()? {
-                    b = b.with_credentials(Arc::new(c));
-                }
-                let s3 = b.build()?;
+                let s3 = s3_builder(bucket, region.as_deref(), endpoint.as_deref())?.build()?;
                 let description = match prefix {
                     Some(p) => format!("s3://{bucket}/{p}"),
                     None => format!("s3://{bucket}"),
