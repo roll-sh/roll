@@ -181,7 +181,6 @@ impl Session {
             }
             // Nothing of these is here, and a list of nothing says so.
             Show::Plugins => self.table(&["Name", "Status", "Type", "Library", "License"].map(|n| text_column(n, 64)), vec![], more, sink).await,
-            Show::OpenTables { .. } => self.table(&["Database", "Table", "In_use", "Name_locked"].map(|n| text_column(n, 64)), vec![], more, sink).await,
             Show::TableStatus { schema, filter } => {
                 let schema = self.schema_of(schema.as_ref()).await?;
                 let mut rows = Vec::new();

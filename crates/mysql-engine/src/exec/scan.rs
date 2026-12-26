@@ -25,12 +25,21 @@ pub struct ScanCursor {
     ranges: VecDeque<KeyRange>,
     open: Option<Open>,
     lock: Option<plan::Lock>,
+    /// The other partitions, one after the other.
+    others: Option<Others>,
     /// The rows given last, if they are many bytes.
     flight: Option<Charge>,
 }
 
 /// A batch of more bytes is counted.
 const LONG: usize = 256 << 10;
+
+/// The same ranges as in the first partition, for each of these.
+struct Others {
+    first: Vec<u8>,
+    ranges: Vec<KeyRange>,
+    heads: VecDeque<Vec<u8>>,
+}
 
 enum Open {
     Plain(Cursor),
@@ -57,7 +66,7 @@ impl ScanCursor {
             }
         }
         let Some(head) = heads.first().cloned() else {
-            return Ok(ScanCursor { wanted: rows.wanted(&scan.columns), flight: None, scan, rows, base, ranges: VecDeque::new(), open: None, lock: None });
+            return Ok(ScanCursor { wanted: rows.wanted(&scan.columns), flight: None, scan, rows, base, ranges: VecDeque::new(), others: None, open: None, lock: None });
         };
         let parts = &e.parts[scan.partitions.is_some() as usize..];
         let mut ranges = Vec::new();
@@ -96,15 +105,12 @@ impl ScanCursor {
             ranges.sort_by(|a, b| a.from.cmp(&b.from));
             ranges.dedup();
         }
-        if heads.len() > 1 {
-            let its = std::mem::take(&mut ranges);
-            ranges = heads.iter().flat_map(|h| its.iter().map(|r| under(r, &head, h))).collect();
-        }
+        let others = (heads.len() > 1).then(|| Others { first: head, ranges: ranges.clone(), heads: heads.split_off(1).into() });
         if scan.reverse {
             ranges.reverse();
         }
         let lock = scan.lock.or(cx.lock_reads.then_some(plan::Lock { exclusive: false, wait: Wait::Yes }));
-        Ok(ScanCursor { wanted: rows.wanted(&scan.columns), scan, rows, base, ranges: ranges.into(), open: None, lock, flight: None })
+        Ok(ScanCursor { wanted: rows.wanted(&scan.columns), scan, rows, base, ranges: ranges.into(), others, open: None, lock, flight: None })
     }
 
     /// The next rows, at least one; `None` at the end.
@@ -113,6 +119,10 @@ impl ScanCursor {
             cx.killer.check()?;
             let out = match &mut self.open {
                 None => {
+                    if let (true, Some(o)) = (self.ranges.is_empty(), &mut self.others) {
+                        let Some(next) = o.heads.pop_front() else { return Ok(None) };
+                        self.ranges = o.ranges.iter().map(|r| under(r, &o.first, &next)).collect();
+                    }
                     let Some(range) = self.ranges.pop_front() else { return Ok(None) };
                     self.open = Some(self.begin(range, cx)?);
                     continue;

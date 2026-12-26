@@ -15,7 +15,7 @@ use async_trait::async_trait;
 use futures::future::BoxFuture;
 use mysql_parser::ast::{self, ExprKind, Ident, IntoVar, StatementKind};
 use mysql_types::error::{Level, Warning};
-use mysql_types::{Error, Result, Row, Type, Value, cast};
+use mysql_types::{Coercibility, Error, Result, Row, Type, Value, cast};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -184,7 +184,7 @@ impl Session {
                 Target::Local(base, name) => self.assign(base, name, &value, &ty)?,
                 Target::Param(n) => match using.as_ref().map(|u| u.get(n as usize)) {
                     Some(v) => self.give(&IntoVar::User(v.ok_or_else(broken)?.clone()), value, ty)?,
-                    None => for_client.push((Output { name, ty, nullable: true, source: None }, value)),
+                    None => for_client.push((Output { name, strength: Coercibility::Implicit, ty, nullable: true, source: None }, value)),
                 },
             }
         }
