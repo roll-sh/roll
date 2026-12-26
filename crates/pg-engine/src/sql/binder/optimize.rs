@@ -1206,7 +1206,7 @@ fn add_filter_as(cat: &Catalog, plan: Plan, pred: Expr, index: bool) -> Plan {
                 let info = Some(Arc::new(crate::sql::plan::DummyInfo { rels, ec, table: None, ..Default::default() }));
                 return Plan::Empty { ncols, cols, info };
             }
-            Plan::Append { inputs, inh, alias: None, pw: None }
+            Plan::Append { inputs, inh, alias: None, pw: None, tree: None }
         }
         // reconsider_full_join_clause: `COALESCE(l, r) = constant` over a full join on
         // `l = r` (a USING column) holds the constant on both sides: each side is restricted
@@ -1622,7 +1622,7 @@ fn add_filter_as(cat: &Catalog, plan: Plan, pred: Expr, index: bool) -> Plan {
 /// projection (its outputs' expressions put in), sort and DISTINCT, and below its
 /// grouping when they read only its group keys (a HAVING without aggregates is a WHERE
 /// clause there); a clause over aggregates stays over the grouping (its HAVING).
-fn push_into_level(cat: &Catalog, plan: Plan, parts: Vec<Expr>) -> Plan {
+pub(crate) fn push_into_level(cat: &Catalog, plan: Plan, parts: Vec<Expr>) -> Plan {
     if parts.is_empty() {
         return plan;
     }
@@ -1989,7 +1989,8 @@ pub(crate) fn distinct_on_unsafe(p: &Plan) -> Option<Vec<bool>> {
                     .iter()
                     .map(|e| match e {
                         Expr::Col(j, _) => below.get(*j).copied().unwrap_or(true),
-                        e => e.columns().iter().any(|j| below.get(*j).copied().unwrap_or(true)),
+                        // (A constant is no DISTINCT ON key either.)
+                        e => e.columns().is_empty() || e.columns().iter().any(|j| below.get(*j).copied().unwrap_or(true)),
                     })
                     .collect(),
             )
@@ -2064,7 +2065,8 @@ pub(crate) fn window_unsafe(p: &Plan) -> Option<Vec<bool>> {
                     .iter()
                     .map(|e| match e {
                         Expr::Col(j, _) => below.get(*j).copied().unwrap_or(true),
-                        e => !e.columns().is_empty(),
+                        // (A constant is no PARTITION BY key either.)
+                        _ => true,
                     })
                     .collect(),
             )
@@ -4253,7 +4255,7 @@ fn push_lateral_union(cat: &Catalog, right: Plan, parts: &[Expr], nonnull: &[boo
     if !nonnull.iter().any(|b| *b) {
         return Err(right);
     }
-    let Plan::Append { inputs, inh: None, alias, .. } = &right else {
+    let Plan::Append { inputs, inh: None, alias, tree, .. } = &right else {
         return Err(right);
     };
     let safe = parts.iter().all(|p| {
@@ -4311,7 +4313,7 @@ fn push_lateral_union(cat: &Catalog, right: Plan, parts: &[Expr], nonnull: &[boo
     Ok(match out.len() {
         0 => Plan::Empty { ncols, cols: None, info: None },
         1 => Arc::try_unwrap(out.pop().unwrap()).unwrap_or_else(|a| (*a).clone()),
-        _ => Plan::Append { inputs: out, inh: None, alias: alias.clone(), pw: None },
+        _ => Plan::Append { inputs: out, inh: None, alias: alias.clone(), pw: None, tree: tree.clone() },
     })
 }
 

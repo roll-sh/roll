@@ -49953,6 +49953,26 @@ elimination only: this one stayed a join's, and nothing said that the scan has t
 - An index-only scan asked for a column its index hasn't is an error in every build now, when the level is planned (`paths::uncovered`; only for plans that have such a scan). It was an assertion of checked builds, and no query of the random areas had the shape with rows in it.
 - Golden `a368_self_join_clause`. Not affected (h/sjm.py, 9,636 statements): UNION ALL arms, partitions, FOR UPDATE, UPDATE / DELETE / MERGE.
 
+## A condition over a set operation goes into its arms only where 18.6 lets it (agent 373, cand/a373-3c, 2026-12-27)
+
+`SELECT * FROM (SELECT n FROM l EXCEPT SELECT n FROM r) s WHERE n::text = '1.0'` gave the 1.0 that r's 1.00 takes away: `push_qual_setop` put the condition into both arms, and r's row went. Since the engine's first commit. Found by the wide
+joins, 1798320335/1521, as an error (42P22: the arms' sizes with the condition inside turned an INTERSECT round, and its other arm compares two collations). `push_into_union_all` asks clause by clause now, as subquery_is_pushdown_safe and
+qual_is_pushdown_safe (`setop_takes`; `setop_arm_takes` for a UNION ALL that is an append relation): in a tree that compares rows anywhere none goes in where there is an EXCEPT, an arm with a LIMIT or grouping sets, or, for a column the clause reads, a leaf query of another type than the
+operation's (`k INTERSECT 1.00`), a volatile or set-returning output, one that is no DISTINCT ON key or no window's partition key (a constant is none). A UNION ALL of leaves of its own types gives each arm what it takes, the rest is filtered above
+that arm; a clause goes below an arm's windows, grouping or DISTINCT ON (`push_into_level`).
+- The binder says it, where it still has the statement (`plan::SetTree`, on SetOp and Append): whether the node is an operand of the operation above it, which columns some leaf has in another type (by oid: a length is none), and 18.6's unsafeFlags of the leaf
+  queries themselves. Don't read any of it off the plan: a view's UNION ALL is the same Append, the cast of `char(3)` to `char(2)`'s column looks like one to another type, and a LIMIT may be the arm's or its FROM sub-select's (that one doesn't bar the
+  clause: it stands above it, in the arm). cand/a373-3 did, and lost rows and indexes that were right before (rv-a368-4).
+- An INTERSECT's arms, the one of fewer groups first, were turned when the sub-select was bound, by their sizes without the condition, and two of one size stayed turned: another spelling of equal values came out (1.00 for 1.0). `Plan::SetOp::turned`
+  keeps the order written.
+- Open, the order of an INTERSECT's arms (which spelling of equal values comes out): an expression without statistics compared by `=` is estimated at 1/200 on a table of fewer than 200 rows, in 18.6 at 1/rows, and a set operation over a set-returning
+  select list at 1 group (cand/a373-4).
+- Open, a plan alone: an arm that is a UNION ALL of its own (`(..) UNION ALL (SELECT s.v FROM (a UNION ALL (SELECT DISTINCT ON ..)) s)` under an INTERSECT) is merged into the outer one before it is asked, and its DISTINCT ON keeps the clause above the whole tree.
+- `random-queries/setops.py` compares rows and WHERE the condition stands, against 18.6: cand/a373-3 differed there in 655 of 5,007 queries without a wrong row in most of them, now 4 of 5,332.
+- 18.6 loses a WHERE clause itself where it removes a LEFT JOIN: `FROM (p LEFT JOIN t ON t.id = p.id) LEFT JOIN (SELECT 2 x) s ON true WHERE s.x = p.x` with t.id a key returns every row of p (18.7: right). The engine doesn't follow it (coordinator, 12-26):
+  `random_joins.rs`, `a_removed_left_join_leaves_the_clauses_above_it`, has the rows written out. `random-queries/run.py` counts a difference as this (`pg-wrong`) only where 18.6 itself gives the engine's answer with its unique keys dropped.
+Golden `a373_except_filter`.
+
 ## Random queries that test something (agent 368, cand/a368-22, tools only, 2026-12-26)
 
 Half of the queries with a sub-select in the areas everyday, classes, constructs and passed never ran it: empty tables (10 to 15 % of them) and conditions no row passes. A fault sat in area `items` with its outer table empty (seed 1798312002/134), and the plain builds "agreed".
@@ -49970,6 +49990,7 @@ single item goes to that item. IN and = ANY too. The plan has 18.6's `Result / O
 - Left: a semi join of two items alone (no other join in the group) still checks such a clause per pair, where 18.6 gates it (same rows); EXISTS and NOT EXISTS whose WHERE names no column of the query they are in
   (`b.c = g.b`) are made joins, where 18.6 has an InitPlan (convert_EXISTS_sublink_to_join wants a Var of the parent), and one that has the parent's columns only inside a sub-select of its own stays a SubPlan where 18.6 makes a join. Same rows.
 - Left, plan text (as before): inside an outer join's nullable side EXPLAIN shows a gating qual over an outer or anti join as that join's `Filter`, and no Materialize above it; it runs gated (`GateNode`).
+- Left (its reviewer's find): such a condition can raise where 18.6 never asks it, because one side is provably empty there: `a.x IN (SELECT x FROM d WHERE 1 = 2) AND EXISTS (SELECT 1 FROM t WHERE t.x = a.x AND 10 / (g.c - 1) > 0)`.
 Golden `a373_semi_outer_value`.
 
 ## A scan's conditions never come before its policies (agent 368, cand/a368-24, 2026-12-26)

@@ -7858,6 +7858,7 @@ impl Search<'_, '_, '_> {
                         inh: inh.clone(),
                         alias: None,
                         pw: None,
+                        tree: None,
                     },
                     (l.off..l.off + l.ncols).collect(),
                 )
@@ -11282,7 +11283,7 @@ impl Planner<'_, '_> {
                 let id = super::next_pw_id();
                 self.pw_joins.borrow_mut().push((id, pw_join.clone()));
                 *p = Plan::Sort {
-                    input: Arc::new(Plan::Append { inputs, inh: None, alias: None, pw: Some(id) }),
+                    input: Arc::new(Plan::Append { inputs, inh: None, alias: None, pw: Some(id), tree: None }),
                     keys,
                 };
                 return Some(true);
@@ -11359,7 +11360,7 @@ impl Planner<'_, '_> {
                     // (A join above may join this one partitionwise in turn.)
                     let id = super::next_pw_id();
                     self.pw_joins.borrow_mut().push((id, pw_join));
-                    Plan::Append { inputs, inh: None, alias: None, pw: Some(id) }
+                    Plan::Append { inputs, inh: None, alias: None, pw: Some(id), tree: None }
                 };
                 return Some(false);
             }

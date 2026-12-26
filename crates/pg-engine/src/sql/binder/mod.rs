@@ -29,7 +29,7 @@ mod sqljson;
 mod sublink;
 mod xml;
 mod xmltable;
-pub(crate) use select::{figure_colname, figure_index_colname};
+pub(crate) use select::{figure_colname, figure_index_colname, grouping_sets_subquery};
 mod types;
 pub(crate) mod unread;
 pub mod views;
