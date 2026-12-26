@@ -341,7 +341,7 @@ pub fn numeric_terms(ctx: &QueryCtx, f: &FieldInfo, values: &[Value]) -> EsResul
 /// The formatter of a range or term on a date field (`format` overrides the mapping's).
 fn date_formatter(f: &FieldInfo, format: Option<&str>) -> EsResult<Arc<DateFormatter>> {
     match format {
-        Some(fmt) => DateFormatter::new(fmt).map(Arc::new).map_err(EsError::illegal_argument),
+        Some(fmt) => DateFormatter::of_request(fmt).map(Arc::new).map_err(EsError::illegal_argument),
         None => f.date_format.clone().ok_or_else(|| EsError::illegal_argument(format!("field [{}] has no date format", f.name))),
     }
 }

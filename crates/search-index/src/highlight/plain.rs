@@ -8,7 +8,8 @@ use search_analysis::Analyzer;
 
 use crate::error::Result;
 use crate::highlight::breaks::Content;
-use crate::highlight::{Fragmenter, HighlightOptions, HighlightTerms, HlToken, analyze};
+use crate::highlight::spans::{cover, covers};
+use crate::highlight::{Fragmenter, HighlightOptions, HighlightTerms, HlToken, Steps, analyze};
 
 struct Frag {
     start: usize,
@@ -21,25 +22,30 @@ struct Frag {
 /// its matches, as Lucene's `WeightedSpanTermExtractor` records them.
 struct PhraseSpans {
     terms: HashSet<Vec<u8>>,
+    /// By start.
     spans: Vec<(u32, u32)>,
+    /// The positions the spans cover ([`cover`]).
+    covered: Vec<(i64, i64)>,
 }
 
 /// Lucene's `WeightedSpanTermExtractor` on phrases: a phrase is a `SpanNearQuery` of its
 /// terms (a multi-phrase: of a `SpanOrQuery` per position) with the phrase's slop plus its
 /// position gaps, in order only when the slop is 0; every match span is recorded. That is
 /// not phrase matching: an unordered span near accepts any order and lets one position serve
-/// two clauses, and Elasticsearch's plain highlighter shows exactly that.
-fn phrase_spans(tokens: &[HlToken], q: &HighlightTerms) -> Vec<PhraseSpans> {
+/// two clauses, and Elasticsearch's plain highlighter shows exactly that. `None` past the
+/// field's `steps`.
+fn phrase_spans(tokens: &[HlToken], q: &HighlightTerms, steps: &mut Steps) -> Option<Vec<PhraseSpans>> {
     let mut out = Vec::new();
     for (slots, slop) in &q.phrases {
         if slots.is_empty() {
             continue;
         }
         let terms: HashSet<Vec<u8>> = slots.iter().flat_map(|(_, ts)| ts.iter().cloned()).collect();
-        let positions_of = |ts: &[Vec<u8>]| -> Vec<u32> {
+        let mut positions_of = |ts: &[Vec<u8>]| -> Option<Vec<u32>> {
             let mut p: Vec<u32> = tokens.iter().filter(|t| ts.contains(&t.term)).map(|t| t.position).collect();
+            steps.take(p.len())?;
             p.sort_unstable();
-            p
+            Some(p)
         };
         let mut rels: Vec<u32> = slots.iter().map(|(r, _)| *r).collect();
         rels.sort_unstable();
@@ -50,7 +56,7 @@ fn phrase_spans(tokens: &[HlToken], q: &HighlightTerms) -> Vec<PhraseSpans> {
             sorted.sort_by_key(|(r, _)| *r);
             let n = sorted.len() as i64;
             let gaps = (sorted[sorted.len() - 1].0 as i64 - sorted[0].0 as i64 - n + 1).max(0);
-            (sorted.iter().map(|(_, ts)| positions_of(ts)).collect(), gaps)
+            (sorted.iter().map(|(_, ts)| positions_of(ts)).collect::<Option<_>>()?, gaps)
         } else {
             // MultiPhraseQuery: a span or per distinct position; empty positions are gaps.
             let max = rels[rels.len() - 1];
@@ -61,28 +67,29 @@ fn phrase_spans(tokens: &[HlToken], q: &HighlightTerms) -> Vec<PhraseSpans> {
                 if ts.is_empty() {
                     gaps += 1;
                 } else {
-                    clauses.push(positions_of(&ts));
+                    clauses.push(positions_of(&ts)?);
                 }
             }
             (clauses, gaps)
         };
-        let spans = if clauses.len() == 1 {
+        let spans: Vec<(u32, u32)> = if clauses.len() == 1 {
             // A single span term (or span or): every position of it.
             clauses[0].iter().map(|&p| (p, p)).collect()
         } else {
-            span_near(&clauses, *slop as i64 + gaps, *slop == 0)
+            span_near(&clauses, *slop as i64 + gaps, *slop == 0, steps)?
         };
-        out.push(PhraseSpans { terms, spans });
+        let covered = cover(spans.iter().map(|&(s, e)| (s as i64, e as i64 + 1)).collect());
+        out.push(PhraseSpans { terms, spans, covered });
     }
-    out
+    Some(out)
 }
 
 /// Lucene's `NearSpansOrdered` / `NearSpansUnordered` over clauses whose spans are single
 /// positions (`[p, p + 1)`, sorted): `(start, end)` (inclusive) of every match, in order.
-fn span_near(clauses: &[Vec<u32>], slop: i64, ordered: bool) -> Vec<(u32, u32)> {
+fn span_near(clauses: &[Vec<u32>], slop: i64, ordered: bool, steps: &mut Steps) -> Option<Vec<(u32, u32)>> {
     let mut out = Vec::new();
     if clauses.iter().any(|c| c.is_empty()) {
-        return out;
+        return Some(out);
     }
     let n = clauses.len();
     // Per clause: its current position and the index of the next one.
@@ -102,6 +109,7 @@ fn span_near(clauses: &[Vec<u32>], slop: i64, ordered: bool) -> Vec<(u32, u32)> 
         // Each later clause starts at or after the previous one's end; the gaps between them
         // add up to the width.
         'lead: while step(0, &mut cur) {
+            steps.take(n)?;
             let start = cur[0];
             let mut prev_end = start + 1;
             let mut width = 0;
@@ -118,7 +126,7 @@ fn span_near(clauses: &[Vec<u32>], slop: i64, ordered: bool) -> Vec<(u32, u32)> 
                 out.push((start as u32, (prev_end - 1) as u32));
             }
         }
-        return out;
+        return Some(out);
     }
     // A window of one span per clause, in (start, end) order: it matches when the window's
     // length minus the clauses' lengths is at most the slop; then its first span moves on.
@@ -131,6 +139,7 @@ fn span_near(clauses: &[Vec<u32>], slop: i64, ordered: bool) -> Vec<(u32, u32)> 
     // Ties keep the earlier clause first (a heap's top among equal spans).
     let top = |cur: &[i64]| (0..n).min_by_key(|&i| (cur[i], i)).unwrap();
     loop {
+        steps.take(n)?;
         let t = top(&cur);
         if max_end - cur[t] - total <= slop {
             out.push((cur[t] as u32, (max_end - 1) as u32));
@@ -140,19 +149,26 @@ fn span_near(clauses: &[Vec<u32>], slop: i64, ordered: bool) -> Vec<(u32, u32)> 
         }
         max_end = max_end.max(cur[t] + 1);
     }
-    out
+    Some(out)
 }
 
-fn fragments_of(text: &str, analyzer: Option<&Analyzer>, q: &HighlightTerms, opts: &HighlightOptions, num_base: usize) -> Vec<(String, f32, usize)> {
+/// `None` past the field's `steps`.
+fn fragments_of(
+    text: &str,
+    analyzer: Option<&Analyzer>,
+    q: &HighlightTerms,
+    opts: &HighlightOptions,
+    num_base: usize,
+    steps: &mut Steps,
+) -> Option<Vec<(String, f32, usize)>> {
     let content = Content::new(text);
     let len = content.len16() as usize;
     let tokens = analyze(&[text], analyzer, opts.max_analyzed_offset, opts.tokenized);
-    let phrases = phrase_spans(&tokens, q);
-    let span_ranges: Vec<Vec<(i64, i64)>> = q.spans.iter().map(|n| super::spans::matches_ranges(n, &tokens)).collect();
+    let phrases = phrase_spans(&tokens, q, steps)?;
+    let span_ranges: Vec<Vec<(i64, i64)>> = q.spans.iter().map(|n| super::spans::matches_ranges(n, &tokens, steps)).collect::<Option<_>>()?;
     // Lucene's QueryScorer: phrase (and span) terms only score inside a match.
     let token_score = |t: &HlToken| -> f32 {
-        let in_phrase =
-            || phrases.iter().any(|p| p.terms.contains(&t.term) && p.spans.iter().any(|&(s, e)| s <= t.position && t.position <= e));
+        let in_phrase = || phrases.iter().any(|p| p.terms.contains(&t.term) && covers(&p.covered, t.position as i64));
         let in_span = || q.spans.iter().zip(&span_ranges).any(|(n, r)| super::spans::in_match_range(n, r, t));
         if q.terms.contains(&t.term) || q.multi.iter().any(|m| m(&t.term)) || in_phrase() || in_span() {
             1.0
@@ -221,7 +237,7 @@ fn fragments_of(text: &str, analyzer: Option<&Analyzer>, q: &HighlightTerms, opt
                         if let Some(&(_, e)) = phrases
                             .iter()
                             .filter(|p| p.terms.contains(&t.term))
-                            .flat_map(|p| p.spans.iter())
+                            .filter_map(|p| p.spans.get(p.spans.partition_point(|&(s, _)| (s as i64) < position)))
                             .find(|&&(s, _)| s as i64 == position)
                         {
                             wait_for = e as i64 + 1;
@@ -267,14 +283,20 @@ fn fragments_of(text: &str, analyzer: Option<&Analyzer>, q: &HighlightTerms, opt
     order.truncate(n);
     order.retain(|f| f.score > 0.0);
     order.sort_by_key(|f| f.num);
-    order.into_iter().map(|f| (out[f.start..f.end].to_string(), f.score, f.num + num_base)).collect()
+    Some(order.into_iter().map(|f| (out[f.start..f.end].to_string(), f.score, f.num + num_base)).collect())
 }
 
 pub fn highlight(values: &[&str], analyzer: Option<&Analyzer>, q: &HighlightTerms, opts: &HighlightOptions) -> Result<Vec<String>> {
     let mut all: Vec<(String, f32, usize)> = Vec::new();
     let mut base = 0;
+    let mut steps = Steps::new(opts);
     for v in values {
-        let fr = fragments_of(v, analyzer, q, opts, base);
+        let Some(fr) = fragments_of(v, analyzer, q, opts, base, &mut steps) else {
+            steps.check(opts)?;
+            // Only the field's single terms are marked.
+            let single = HighlightTerms { terms: q.terms.clone(), multi: q.multi.clone(), ..Default::default() };
+            return highlight(values, analyzer, &single, opts);
+        };
         base += fr.len().max(1);
         all.extend(fr);
     }

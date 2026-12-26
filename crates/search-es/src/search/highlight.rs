@@ -434,8 +434,9 @@ pub fn highlight_hit(
     }
 }
 
-/// An internal error: a browser key's highlighting past its limits (never answered).
-const HIGHLIGHT_LIMIT: &str = "roll_highlight_limit";
+/// An internal error: a browser key's highlighting past its limits (never answered), the
+/// highlighter's own among them.
+const HIGHLIGHT_LIMIT: &str = search_index::highlight::OVER_STEPS;
 
 /// What a search answers in `highlight_skipped` when it dropped its highlights.
 pub const HIGHLIGHTS_SKIPPED: &str = "highlighting skipped: too many fields or too much text; name up to 10 fields in highlight";
@@ -566,13 +567,16 @@ fn hit_highlights(
             }
             let mut o = options(&HlField::of(&f), &fs.opts, &spec.global, qctx.idx)?;
             o.weight_matches = spec.weight_matches && o.require_field_match && qctx.idx.settings.get("index.highlight.weight_matches_mode.enabled") != Some("false");
+            o.fail_over_steps = sec.is_some();
             // The unified highlighter names the Lucene doc in its errors, the others the `_id`.
             o.doc_id = match (o.kind, doc.and_then(|d| searcher.segment_of(d))) {
                 (search_index::highlight::HighlighterType::Unified, Some((_, local))) => local.to_string(),
                 _ => doc_id.to_string(),
             };
             if let Some(Value::Arr(mf)) = get(&fs.opts, &spec.global, "matched_fields") {
-                let mfs: Vec<_> = mf.iter().filter_map(|v| v.as_str()).filter_map(|n| qctx.field(n)).collect();
+                // Each field once: they are a set (`HighlightBuilder.matchedFields`).
+                let mut seen = std::collections::HashSet::new();
+                let mfs: Vec<_> = mf.iter().filter_map(|v| v.as_str()).filter_map(|n| qctx.field(n)).filter(|x| seen.insert(x.number)).collect();
                 o.matched_fields = mfs.iter().map(|x| x.number).collect();
                 o.matched_analyzers = mfs.iter().map(|x| x.analyzer.clone()).collect();
             }
@@ -658,9 +662,10 @@ fn hit_highlights(
                 continue;
             }
             if let Some(sec) = sec {
-                // The highlighter analyzes the values once, whatever the fragments, checking
-                // each token against the exact terms (one lookup) and each multi-term query.
-                let bytes: i64 = values.iter().map(|v| v.len() as i64).sum();
+                // The highlighter analyzes the values once for the field and once for each of its
+                // `matched_fields`, whatever the fragments, checking each token against the exact
+                // terms (one lookup) and each multi-term query.
+                let bytes: i64 = values.iter().map(|v| v.len() as i64).sum::<i64>().saturating_mul(1 + o.matched_fields.len() as i64);
                 let per_byte = 1 + crate::xpack::security::browser::MULTI_TERM_WEIGHT.saturating_mul(cost.multi);
                 sec.spend_highlight(bytes.saturating_mul(per_byte)).map_err(|_| limit())?;
             }
