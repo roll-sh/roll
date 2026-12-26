@@ -32,9 +32,10 @@ where
     let deadline = Instant::now() + cluster.config().lease_ttl + cluster.config().lease_margin;
     let resp = if req.body().size_hint().exact().is_some_and(|n| n <= KEPT as u64) {
         let (parts, body) = req.into_parts();
-        let body = match axum::body::to_bytes(body, KEPT).await {
-            Ok(b) => b,
-            Err(e) => return crate::Error::Invalid(format!("reading the request's body: {e}")).into_response(),
+        let body = match crate::api::in_time(axum::body::to_bytes(body, KEPT)).await {
+            Ok(Ok(b)) => b,
+            Err(late) => return late.into_response(),
+            Ok(Err(e)) => return crate::Error::Invalid(format!("reading the request's body: {e}")).into_response(),
         };
         loop {
             let again = Request::from_parts(parts.clone(), Body::from(body.clone()));
@@ -82,24 +83,54 @@ fn nothing_ran(r: &Response) -> bool {
     r.status() == StatusCode::LOOP_DETECTED || r.headers().contains_key("x-roll-code-unavailable")
 }
 
-/// Close a database here once its lease went to another node. That node fences this one's writes
-/// whether this happened in time or not.
-pub(crate) async fn let_go_of_lost(control: Weak<Control>, mut events: tokio::sync::mpsc::UnboundedReceiver<Ownership>) {
+/// What leases say about databases. One whose lease went to another node is closed here: that node
+/// fences this one's writes whether this happened in time or not. One whose lease came from a node
+/// that died is opened and let go, unless a request does it first: until then the dead node's log
+/// keeps every segment that has something of it. A few at a time, and only those it held.
+pub(crate) async fn follow_leases(control: Weak<Control>, mut events: tokio::sync::mpsc::UnboundedReceiver<Ownership>) {
+    let (inherited, mut waiting) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let c = control.clone();
+    tokio::spawn(async move {
+        while let Some(id) = waiting.recv().await {
+            let Some(control) = c.upgrade() else { return };
+            let ours = control.cluster().is_some_and(|c| c.owns(&format!("{}:db:{id}", control.product().name)));
+            if !ours || control.engine().is_open(&id) {
+                continue;
+            }
+            let Ok(Some(d)) = control.catalog.find(&id) else { continue };
+            if d.deleted_ms.is_none()
+                && let Err(e) = control.engine().wake(&d).await
+            {
+                tracing::warn!(id, error = %e, "opening a database that a node left behind failed; its next request does it");
+            }
+        }
+    });
     while let Some(event) = events.recv().await {
         let Some(control) = control.upgrade() else { return };
-        let Ownership::Lost { key } = event else { continue };
-        let Some(id) = key.strip_prefix(&format!("{}:db:", control.product().name)).map(str::to_string) else { continue };
-        if control.engine().is_open(&id) {
-            tokio::spawn(async move {
-                if let Err(e) = control.engine().close(&id).await {
-                    tracing::warn!(id, error = %e, "closing a database that moved to another node failed");
+        let prefix = format!("{}:db:", control.product().name);
+        match event {
+            // (The first holder of a lease has the epoch 1: nobody was there before.)
+            Ownership::Acquired { key, epoch } if epoch > 1 => {
+                if let Some(id) = key.strip_prefix(&prefix) {
+                    let _ = inherited.send(id.to_string());
                 }
-            });
+            }
+            Ownership::Acquired { .. } => {}
+            Ownership::Lost { key } => {
+                let Some(id) = key.strip_prefix(&prefix).map(str::to_string) else { continue };
+                if control.engine().is_open(&id) {
+                    tokio::spawn(async move {
+                        if let Err(e) = control.engine().leave(&id).await {
+                            tracing::warn!(id, error = %e, "closing a database that moved to another node failed");
+                        }
+                    });
+                }
+            }
         }
     }
 }
 
-/// Give back the leases of databases that aren't open here, so that the lease table holds only
+/// Give back the leases of databases that aren't in use here, so that the lease table holds only
 /// what is in use. Looks at this node's own leases, in memory.
 pub(crate) async fn release_idle_leases(control: Weak<Control>) {
     const IDLE: Duration = Duration::from_secs(30);
@@ -111,7 +142,7 @@ pub(crate) async fn release_idle_leases(control: Weak<Control>) {
         for key in cluster.idle(IDLE) {
             let Some(id) = key.strip_prefix(&prefix).map(str::to_string) else { continue };
             let (cluster, engine) = (cluster.clone(), control.engine().clone());
-            let _ = tokio::task::spawn_blocking(move || cluster.release_if_idle(&key, IDLE, || !engine.is_open(&id))).await;
+            let _ = tokio::task::spawn_blocking(move || cluster.release_if_idle(&key, IDLE, || !engine.in_use(&id))).await;
         }
     }
 }

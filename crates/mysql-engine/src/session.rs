@@ -10,7 +10,7 @@ use crate::status::Counts;
 use crate::table_locks::TableLocks;
 use crate::userlocks::UserLocks;
 use crate::vars::Vars;
-use kv_store::{Isolation, Savepoint, Tx, TxOptions};
+use kv_store::{Isolation, Savepoint, Tally, Tx, TxOptions, Used};
 use mysql_types::error::{Level, Warning};
 use mysql_types::{Charset, Collation, Decimal, Env, Error, Kind, Result, Type, Value, Warnings};
 use std::borrow::Cow;
@@ -46,6 +46,7 @@ pub struct Session {
     pub(crate) row_count: i64,
     /// The last statement's, for SHOW WARNINGS.
     pub(crate) warnings: Warnings,
+    tally: Arc<Tally>,
 }
 
 /// The session's transaction: open from its first statement on.
@@ -98,7 +99,7 @@ impl Session {
         let kept = || Kept::new(engine.room.clone());
         Session {
             texts: kept(), rest: kept(), user_vars: UserVars::new(engine.room.clone()), engine, me, counts: Counts::default(), locked: TableLocks::default(), user_locks, programs: Default::default(), login, database: None, killer, vars, transaction: Transaction::default(),
-            prepared: BTreeMap::new(), next_statement: 1, last_insert_id: 0, found_rows: 0, row_count: 0, warnings: Warnings::default(),
+            prepared: BTreeMap::new(), next_statement: 1, last_insert_id: 0, found_rows: 0, row_count: 0, warnings: Warnings::default(), tally: Arc::default(),
         }
     }
 
@@ -112,6 +113,8 @@ impl Session {
             database: self.database.clone(),
             killer: self.killer.clone(),
             me: self.me.clone(),
+            // What a trigger does, the statement that fired it did.
+            tally: self.tally.clone(),
             counts: self.counts.clone(),
             vars: self.vars.clone(),
             user_vars: UserVars::default(),
@@ -333,6 +336,11 @@ impl Session {
         }
     }
 
+    /// The rows it read and wrote until now: what a statement did is the difference.
+    pub fn used(&self) -> Used {
+        self.tally.used()
+    }
+
     pub fn login(&self) -> &Login {
         &self.login
     }
@@ -458,6 +466,7 @@ impl Session {
         let options = TxOptions {
             isolation: isolation.unwrap_or(level),
             lock_wait: Duration::from_secs(self.vars.number("innodb_lock_wait_timeout")),
+            tally: self.tally.clone(),
         };
         self.transaction.tx = Some(Arc::new(self.engine.db.begin(options).map_err(from_store)?));
         if !self.transaction.begun {

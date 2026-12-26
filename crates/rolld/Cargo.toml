@@ -40,7 +40,9 @@ libc.workspace = true
 libmimalloc-sys.workspace = true
 mimalloc.workspace = true
 mq-amqp.workspace = true
+kv-store = { path = "../kv-store" }
 mysql-control = { path = "../mysql-control" }
+mysql-server = { path = "../mysql-server" }
 mysql_async.workspace = true
 hickory-resolver.workspace = true
 tiberius.workspace = true

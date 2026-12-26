@@ -1,6 +1,7 @@
 //! One tenant's database server, loaded.
 
 use crate::api::{Access, Asleep, Killer, Login};
+use crate::catalog::Schema;
 use crate::kept::Room;
 use crate::processes::{Processes, Sleepers};
 use crate::status::Status;
@@ -9,9 +10,10 @@ use crate::error::from_store;
 use crate::names::Names;
 use crate::session::Session;
 use kv_store::{Db, Store};
-use mysql_types::Result;
+use mysql_types::{Collation, Result};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 /// What an engine is opened with.
 #[derive(Clone)]
@@ -39,6 +41,17 @@ pub struct Engine {
 }
 
 impl Engine {
+    /// Make a tenant that holds one empty schema. Its history is kept for `retention`.
+    pub async fn create(options: &Options, schema: &str, retention: Duration) -> Result<()> {
+        options.store.create(&options.tenant, retention).await.map_err(from_store)?;
+        let db = options.store.open(&options.tenant).await.map_err(from_store)?;
+        let catalog = Catalog::new(db.clone());
+        let mut change = catalog.change()?;
+        change.put_schema(Schema { name: schema.into(), collation: Collation::DEFAULT.id(), read_only: false }).await?;
+        change.commit().await?;
+        db.close().await.map_err(from_store)
+    }
+
     /// Load a tenant. Little is read: the store's manifest, and the catalog when a statement needs it.
     pub async fn open(options: Options) -> Result<Arc<Engine>> {
         let db = options.store.open(&options.tenant).await.map_err(from_store)?;
@@ -51,6 +64,11 @@ impl Engine {
             room: options.room,
             status: Status::default(),
         }))
+    }
+
+    /// Tell `f` what every transaction of the database did, as it ends. Set once.
+    pub fn meter(&self, f: impl Fn(kv_store::Used) + Send + Sync + 'static) {
+        self.db.meter(f)
     }
 
     pub fn tenant(&self) -> &str {

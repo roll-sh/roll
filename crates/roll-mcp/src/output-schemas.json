@@ -7133,6 +7133,12 @@
    "by_day": {
     "items": {
      "properties": {
+      "commits": {
+       "type": [
+        "number",
+        "null"
+       ]
+      },
       "day": {
        "type": [
         "string",
@@ -7156,6 +7162,12 @@
         "number",
         "null"
        ]
+      },
+      "wakes": {
+       "type": [
+        "number",
+        "null"
+       ]
       }
      },
      "type": [
@@ -7165,6 +7177,12 @@
     },
     "type": [
      "array",
+     "null"
+    ]
+   },
+   "commits": {
+    "type": [
+     "number",
      "null"
     ]
    },
@@ -7231,6 +7249,12 @@
     ]
    },
    "storage_bytes": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "wakes": {
     "type": [
      "number",
      "null"
@@ -20573,6 +20597,12 @@
    "by_day": {
     "items": {
      "properties": {
+      "commits": {
+       "type": [
+        "number",
+        "null"
+       ]
+      },
       "day": {
        "type": [
         "string",
@@ -20596,6 +20626,12 @@
         "number",
         "null"
        ]
+      },
+      "wakes": {
+       "type": [
+        "number",
+        "null"
+       ]
       }
      },
      "type": [
@@ -20605,6 +20641,12 @@
     },
     "type": [
      "array",
+     "null"
+    ]
+   },
+   "commits": {
+    "type": [
+     "number",
      "null"
     ]
    },
@@ -20671,6 +20713,12 @@
     ]
    },
    "storage_bytes": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "wakes": {
     "type": [
      "number",
      "null"

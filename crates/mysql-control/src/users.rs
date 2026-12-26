@@ -3,6 +3,7 @@
 //! user up. Passwords are roll's own random ones, and only what checks one is stored.
 
 use crate::Address;
+use mysql_proto::auth::Secret;
 use code_sql::{OptionalExtension, Row, now_ms, params};
 use serde::{Deserialize, Serialize};
 use tenant_control::{Catalog, Database, Error, Result};
@@ -53,6 +54,14 @@ pub struct Login {
     pub access: Access,
     /// `SHA256(SHA256(password))`: what caching_sha2_password's fast exchange is checked with.
     pub verifier: [u8; 32],
+}
+
+impl Login {
+    /// What mysql-server checks a password with. (Clients that only know mysql_native_password, from
+    /// before 2018, would need a SHA-1 of it.)
+    pub fn secret(&self) -> Secret {
+        Secret { sha2: self.verifier, sha1: None }
+    }
 }
 
 const SCHEMA: &str = "

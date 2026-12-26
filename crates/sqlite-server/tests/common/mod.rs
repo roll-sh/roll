@@ -7,7 +7,7 @@ mod storage;
 use sqlite_server::*;
 use sqlite_worker::store::Db as Store;
 use storage::bucket::Bucket;
-use sqlite_worker::{Db, Pool, Program, Who};
+use sqlite_worker::{Awake, Db, Pool, Program, Who};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};

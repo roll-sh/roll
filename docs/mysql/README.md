@@ -44,6 +44,22 @@ What `mysql-control` decides:
   today's users.
 - Ids, the trash, restoring and usage are as [roll sqlite's](../sqlite/README.md#how-its-put-together).
 
+- **In a cluster** any node greets a client and checks its password; the connection then goes on at the
+  database's owner, the holder of the lease `mysql:db:<id>`. When a database moves, its connections
+  follow at their next command, and the client sees one connection.
+- Behind the edge MySQL's port is 3306 (`ROLL_EDGE_MYSQL`), and only TLS is let in. rolld's own port
+  (`ROLL_MYSQL`, 53306) has none. `ROLL_MYSQL_CACHE_MB` is how much of a node's disk it may use.
+
+- **`KILL` and the process list** (`SHOW PROCESSLIST`) cover the database's connections at the node that
+  serves it, which is all that are in use. One that fell asleep on another node before the database moved
+  isn't listed until its next command brings it over.
+- A client that vanished is noticed within two minutes (TCP keepalive after 60 quiet seconds), and its
+  locks are let go.
+- **Going to sleep**: a session with nothing open is put away 10 seconds after its last command, and a
+  database is let go 5 seconds after its last session was (`mysql_server::Config`, `sleep_after` and
+  `unload_after`). There is no process of its own. Usage is written once a minute: a node that crashes
+  takes up to a minute of it along, which nobody is billed for.
+
 ## Views and stored programs
 
 Views, triggers, procedures and functions are made and run as MySQL does it, and are kept as text beside the
@@ -94,4 +110,6 @@ write an object, which isn't in these numbers.
 
 ## Tests
 
-`pnpm test:mysql`. The control plane's are in `mysql-control/tests/api.rs`.
+`pnpm test:mysql`. The control plane's are in `mysql-control/tests/`: `api.rs` (`/v1/mysql`),
+`sql.rs` (clients and the console on the real engine), `cluster.rs` (two nodes) and `idle.rs` (what an
+unused database costs).
