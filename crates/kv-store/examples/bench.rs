@@ -59,6 +59,14 @@ async fn scan(db: &Db, what: &str) {
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn main() {
+    println!("one row, locked, read again plainly, changed and committed by all sessions, 3 s each; requests to storage take 25 ms +- 10");
+    for sessions in [1, 8, 64, 256] {
+        hot_row(sessions).await;
+    }
+    if std::env::args().any(|a| a == "hot") {
+        return;
+    }
+    println!();
     let options = StoreOptions { cache_bytes: 512 << 20, ..Default::default() };
     let (bucket, store, db) = database(options.clone()).await;
 
@@ -150,4 +158,49 @@ async fn commits(databases: u32, writers: u32, options: StoreOptions) {
     }
     let puts = log.stats().puts - before;
     println!("{databases:>4} databases, {writers:>3} writers each: {:>7.0} commits/s, {puts} PUTs, ${:.2} a million commits", n as f64 / 3.0, puts as f64 * 5.0 / n as f64);
+}
+
+async fn hot_row(sessions: u32) {
+    let ms = Duration::from_millis;
+    let bucket = Bucket::new(1, Faults::default());
+    let log = Log::start("bench", bucket.objects(), LogConfig::default()).await.unwrap();
+    let store = Store::new(log, StoreOptions::default()).unwrap();
+    store.create("mysql/a", DAY).await.unwrap();
+    let db = store.open("mysql/a").await.unwrap();
+    let tx = begin(&db);
+    insert(&tx, 1, 0u64.to_be_bytes().to_vec()).await.unwrap();
+    tx.commit().await.unwrap();
+    *bucket.faults.lock() = Faults { latency: ms(25), jitter: ms(10), ..Default::default() };
+    let end = Instant::now() + ms(3000);
+    let tasks: Vec<_> = (0..sessions)
+        .map(|_| {
+            let db = db.clone();
+            tokio::spawn(async move {
+                let (mut n, mut locked) = (0u64, Duration::ZERO);
+                while Instant::now() < end {
+                    let tx = db.begin(TxOptions { isolation: Isolation::ReadCommitted, ..Default::default() }).unwrap();
+                    let t = Instant::now();
+                    let v = tx.get_locked(&index(), &key(1), LockMode::Exclusive, OnLocked::Wait).await.unwrap().unwrap();
+                    tx.statement();
+                    // What came with the lock is there for a plain read too.
+                    assert_eq!(tx.get(&key(1)).await.unwrap(), Some(v.clone()));
+                    locked += t.elapsed();
+                    let v = u64::from_be_bytes(v[..].try_into().unwrap()) + 1;
+                    tx.update(key(1), v.to_be_bytes().to_vec().into()).await.unwrap();
+                    tx.commit().await.unwrap();
+                    n += 1;
+                }
+                (n, locked)
+            })
+        })
+        .collect();
+    let (mut n, mut locked) = (0, Duration::ZERO);
+    for t in tasks {
+        let r = t.await.unwrap();
+        n += r.0;
+        locked += r.1;
+    }
+    let v = begin(&db).get(&key(1)).await.unwrap().unwrap();
+    assert_eq!(u64::from_be_bytes(v[..].try_into().unwrap()), n, "an update was lost");
+    println!("{sessions:>4} sessions: {:>7.0} transactions/s, {:>6.0} us each until the row was locked and read", n as f64 / 3.0, locked.as_secs_f64() * 1e6 / n as f64);
 }
