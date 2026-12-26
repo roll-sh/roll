@@ -2788,8 +2788,8 @@ async fn a_previews_seed_runs_once_after_its_first_deploy() {
     assert_eq!(deploy(pv4.clone()).await["status"], "active");
     let e = get_until(&w.api, &pv4, |e| e["preview_seed"]["status"] == "failed").await;
     assert!(e["preview_seed"]["error"].as_str().unwrap().contains("exit 3"), "{e}");
-    let log = call(&w.api, "GET", &format!("{pv4}/logs"), None).await.1.to_string();
-    assert!(log.contains("preview seed failed"), "{log}");
+    // The line comes right after the status.
+    get_until(&w.api, &format!("{pv4}/logs"), |log| log.to_string().contains("preview seed failed")).await;
     // A service whose data is its own volume skips it, saying why: a job doesn't mount it.
     let (vol, _) = image_service(&w, "files", json!({"port": 80, "preview_seed": "exit 0", "volume": {"mount": "/data", "size_gb": 1}})).await;
     let vid = vol["id"].as_str().unwrap().to_string();
@@ -12411,7 +12411,7 @@ async fn a_compose_file_is_read_as_a_project_without_making_anything() {
     assert_eq!(all, json!([]));
     let (st, v) = call(&w.api, "POST", "/v1/apps/import", Some(json!({ "roll_toml": "[apps.web]\nimage = \"a\"\nrepo = \"b/c\"\n" }))).await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
-    assert!(v["error"].as_str().unwrap().contains("app web"), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("app 1 (in name order)"), "{v}");
     // Another platform's file (Render's Blueprint): its services and database, as a project.
     let render = "services:\n  - type: web\n    name: api\n    rootDir: server\n    startCommand: node index.js\n    envVars:\n      - key: DATABASE_URL\n        fromDatabase: { name: main, property: connectionString }\n      - key: SECRET\n        generateValue: true\ndatabases:\n  - name: main\n";
     let (st, v) = call(&w.api, "POST", "/v1/apps/import", Some(json!({ "render": render }))).await;

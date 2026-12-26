@@ -158,8 +158,13 @@ fn products() -> Router {
             }
             r
         }))
-        // A run still going the first two times it's waited on (each wait answers at its limit).
-        .route("/v1/tasks/runs/{id}/wait", get(|| async {
+        // A run still going the first two times it's waited on (each wait answers at its limit);
+        // `run_slow` is over after 22 s.
+        .route("/v1/tasks/runs/{id}/wait", get(|axum::extract::Path(id): axum::extract::Path<String>| async move {
+            if id == "run_slow" {
+                tokio::time::sleep(std::time::Duration::from_secs(22)).await;
+                return axum::Json(json!({ "id": id, "status": "completed", "output": { "ok": true } }));
+            }
             static WAITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
             let n = WAITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             axum::Json(json!({ "id": "run_1", "status": if n < 2 { "running" } else { "completed" }, "output": if n < 2 { json!(null) } else { json!({ "ok": true }) } }))
@@ -847,6 +852,97 @@ async fn a_call_waiting_for_approval_is_a_task_polled_to_its_result() {
     }
     assert_eq!((got["result"]["status"].as_str(), got["result"]["result"]["isError"].as_bool()), (Some("completed"), Some(false)), "{got}");
     assert!(got["result"]["_meta"].get("io.modelcontextprotocol/authorization").is_none(), "done: {got}");
+}
+
+/// Renames a column of the tasks' table: while it's away, what names it fails.
+fn rename_task_column(d: &Daemon) -> impl Fn(&str, &str) {
+    let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(d._dir.path().join("access.db")), "access").unwrap();
+    move |from, to| db.write(|c| c.execute_batch(&format!("ALTER TABLE mcp_tasks RENAME COLUMN {from} TO {to}"))).unwrap()
+}
+
+/// A task whose store fails for a moment isn't cancelled by it: where a person decides, and how the
+/// call ended, are saved once the store takes them again.
+#[tokio::test]
+async fn a_task_outlasts_a_store_that_fails_for_a_moment() {
+    let d = Daemon::new();
+    let _ = d.access.sinks.set(Arc::new(TestSealer));
+    let rename = rename_task_column(&d);
+    // Every save of a task names this column; making one doesn't.
+    let fails = |on: bool| if on { rename("status_message", "away") } else { rename("away", "status_message") };
+    let asker = d.token(json!([{ "product": "postgres", "resources": "*", "actions": { "read": "allow", "delete": "ask" } }])).await;
+    let send = |method: &'static str, mut params: Value| {
+        let (d, token) = (&d, asker.clone());
+        async move {
+            params["_meta"] = json!({ "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": { "elicitation": { "url": {} }, "extensions": { "io.modelcontextprotocol/tasks": {} } } });
+            let name = params.get("name").or_else(|| params.get("taskId")).and_then(Value::as_str).unwrap_or_default().to_string();
+            let mut h = vec![("mcp-protocol-version", "2026-07-28".to_string()), ("mcp-method", method.to_string()), ("mcp-name", name)];
+            h.extend(param_headers(&params));
+            let h: Vec<(&str, &str)> = h.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            d.http_with(&token, Method::POST, "/v1/mcp", Some(json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params })), &h).await.2
+        }
+    };
+    let until = async |id: &str, status: &str| {
+        let mut got = json!(null);
+        for _ in 0..600 {
+            got = send("tasks/get", json!({ "taskId": id })).await;
+            if got["result"]["status"] == status {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(got["result"]["status"], status, "{got}");
+        got
+    };
+    let moment = std::time::Duration::from_millis(700);
+
+    fails(true);
+    let made = send("tools/call", json!({ "name": "postgres_delete_project", "arguments": { "project": "pa" } })).await;
+    let id = made["result"]["taskId"].as_str().unwrap_or_else(|| panic!("{made}")).to_string();
+    tokio::time::sleep(moment).await;
+    fails(false);
+    until(&id, "input_required").await;
+
+    let (_, _, pending) = d.http(OPERATOR, Method::GET, "/v1/access/approvals", None).await;
+    let approval = pending.as_array().unwrap().iter().find(|a| a["state"] == "pending").unwrap()["id"].as_str().unwrap().to_string();
+    fails(true);
+    assert_eq!(d.http(OPERATOR, Method::POST, &format!("/v1/access/approvals/{approval}/approve"), None).await.0, StatusCode::OK);
+    tokio::time::sleep(moment).await;
+    fails(false);
+    let got = until(&id, "completed").await;
+    assert_eq!(got["result"]["result"]["isError"], false, "{got}");
+}
+
+/// A task says every 15 s that it's still running. One of those that can't be written doesn't
+/// stop the call: it goes on to its answer.
+#[tokio::test(start_paused = true)]
+async fn a_task_outlasts_a_sign_of_life_that_fails() {
+    let d = Daemon::with_products(vec!["tasks".into()]);
+    let _ = d.access.sinks.set(Arc::new(TestSealer));
+    let rename = rename_task_column(&d);
+    let send = |method: &'static str, mut params: Value| {
+        let d = &d;
+        async move {
+            params["_meta"] = json!({ "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": { "extensions": { "io.modelcontextprotocol/tasks": {} } } });
+            let name = params.get("name").or_else(|| params.get("taskId")).and_then(Value::as_str).unwrap_or_default().to_string();
+            let h = [("mcp-protocol-version", "2026-07-28"), ("mcp-method", method), ("mcp-name", name.as_str())];
+            d.http_with(OPERATOR, Method::POST, "/v1/mcp", Some(json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params })), &h).await.2
+        }
+    };
+    // Made a task after 3 s, its first sign of life is due at 18 s and its answer at 22 s.
+    let made = send("tools/call", json!({ "name": "tasks_wait_run", "arguments": { "id": "run_slow" } })).await;
+    let id = made["result"]["taskId"].as_str().unwrap_or_else(|| panic!("{made}")).to_string();
+    rename("updated_at", "away");
+    tokio::time::sleep(std::time::Duration::from_secs(16)).await;
+    rename("away", "updated_at");
+    let mut got = json!(null);
+    for _ in 0..100 {
+        got = send("tasks/get", json!({ "taskId": id })).await;
+        if got["result"]["status"] == "completed" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(got["result"]["result"]["structuredContent"]["status"], "completed", "{got}");
 }
 
 /// A tool that waits for something (a run) up to its limit per request waits on as a task, asked

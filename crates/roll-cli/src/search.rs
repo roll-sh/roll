@@ -2085,10 +2085,7 @@ pub async fn run(api: &Api, as_json: bool, cmd: Search) -> anyhow::Result<()> {
                 if no_backups {
                     body["backups"] = json!(false);
                 }
-                let v = match project {
-                    Some(p) => crate::preview::in_project(api, &crate::preview::project_id(api, &p).await?).post("/v1/search/clusters", body).await?,
-                    None => api.post("/v1/search/clusters", body).await?,
-                };
+                let v = crate::apps::create_in(api, project.as_deref(), "/v1/search/clusters", "search", body).await?;
                 if !as_json {
                     print_cluster(&v);
                     print_credentials(&v);

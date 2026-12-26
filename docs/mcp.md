@@ -3758,6 +3758,9 @@ https://roll.sh/oauth/authorize?client_id=https://acme.com&redirect_uri=https://
       `ROLL_SECRET_KEY`.
     - **Limits:** a task lives an hour, a token runs at most 16 at once, and a working task its
       node stopped touching for a minute reads as `failed`. Results are cut past 4 MiB.
+    - **The database failing for a moment** cancels nothing: the call runs on, and how it ended is
+      saved again for about a minute. If it still can't be, the task reads as `failed` and says
+      to look whether it was done before calling the tool again.
 - **Early pieces of 2027-03-30, experimental** (`roll_mcp::early`): what MCP's roadmap
   (modelcontextprotocol.io/development/roadmap, updated 2026-11-16) puts in the next release
   (2027-03-30, soft freeze about 2027-01-15), built before its drafts settle. A client sees none of

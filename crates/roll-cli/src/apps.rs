@@ -2117,6 +2117,26 @@ fn find_link(dir: &Path) -> Option<Value> {
     dir.ancestors().find_map(read_link)
 }
 
+/// This directory's link when it's this computer's own. One that came with the repo was written by
+/// somebody else, and doesn't say where a command that names no project goes. Inside a repo it's only
+/// this computer's when git says it doesn't track one.
+fn own_link() -> Option<Value> {
+    let here = std::env::current_dir().ok()?;
+    let (dir, link) = here.ancestors().find_map(|d| Some((d, read_link(d)?)))?;
+    let at = |p: &str| std::fs::symlink_metadata(dir.join(p));
+    // A symlink, or a folder that's a repo of its own (a submodule), isn't in git under the file's name.
+    if !at(".roll").is_ok_and(|m| m.is_dir()) || !at(LINK).is_ok_and(|m| m.is_file()) || at(".roll/.git").is_ok() {
+        return None;
+    }
+    if !dir.ancestors().any(|d| std::fs::symlink_metadata(d.join(".git")).is_ok()) {
+        return Some(link);
+    }
+    // In any case: a disk that ignores it reads `.Roll/app.json` as this file.
+    let tracked = std::process::Command::new("git").arg("-C").arg(dir).args(["ls-files", "--", &format!(":(icase){LINK}")]).output().ok()?;
+    let committed = !tracked.status.success() || !tracked.stdout.is_empty();
+    (!committed).then_some(link)
+}
+
 fn write_link(dir: &Path, v: &Value) -> anyhow::Result<()> {
     let path = dir.join(LINK);
     std::fs::create_dir_all(path.parent().expect("a parent"))?;
@@ -2190,6 +2210,80 @@ async fn project_id(api: &Api, p: &str) -> anyhow::Result<String> {
 async fn find_project(api: &Api, name: &str) -> anyhow::Result<Option<String>> {
     let all = api.get("/v1/workspace/projects").await?;
     Ok(all.as_array().into_iter().flatten().find(|x| x["name"] == name).map(|x| s(&x["id"])))
+}
+
+/// A new service in `project`, on the project's own route: `POST /v1/apps/services` is about every
+/// project, which only roll's admins' roles are (docs/members.md). Every command that makes one
+/// makes it here.
+async fn make_service(api: &Api, project: &str, body: Value) -> anyhow::Result<Value> {
+    api.post(&format!("/v1/apps/projects/{}/services", enc(project)), body).await
+}
+
+/// A new database (`route`, a `kind` of the canvas) in `project` (an id or a name): what a person's
+/// role there allows, at home there and on its canvas. None: in no project.
+pub(crate) async fn create_in(api: &Api, project: Option<&str>, route: &str, kind: &str, body: Value) -> anyhow::Result<Value> {
+    let Some(project) = project else {
+        // A person's role is a project's: without one only roll's admin makes a database.
+        return api.post(route, body).await.map_err(|e| match ApiStatus::code_of(&e) {
+            Some("forbidden") => anyhow::anyhow!("{e:#}\nto make it in a project, where your role decides, add --project <name or id>"),
+            _ => e,
+        });
+    };
+    let project = project_id(api, project).await?;
+    let made = crate::preview::in_project(api, &project).post(route, body).await?;
+    put_in(api, &project, kind, &s(&made["id"]), None).await;
+    Ok(made)
+}
+
+/// Puts `r`, just made in `project`, where the project's people find it: at home there, without
+/// which they'd see a card and not reach what's in it, and on the canvas, at `at` when a command
+/// lays out several. Whatever a command makes in a project goes through here. roll does it itself
+/// for what a person makes; the operator's token isn't decided by a project, so it's done here.
+/// `r` is made either way: a failure is said, with what's left to do, and the command goes on.
+async fn put_in(api: &Api, project: &str, kind: &str, r: &str, at: Option<(i64, i64)>) {
+    const ADD: &str = "add it there (Add, then type its name)";
+    const LET_IN: &str = "add it there (Add, then type its name), then pick \"Let the members in\" in its card's menu";
+    let on = format!("/v1/workspace/projects/{}", enc(project));
+    // A bucket goes by its name, which can be made again, so it has no home.
+    let homed = kind != "bucket";
+    let put = async {
+        // The menu has that only for the products members can open (docs/members.md).
+        let left = if matches!(kind, "postgres" | "redis" | "search") { LET_IN } else { ADD };
+        let there = match api.get(&on).await {
+            Ok(p) => p["resources"].as_array().into_iter().flatten().any(|x| x["kind"] == kind && x["ref"] == r),
+            // Not theirs to read, so it isn't the operator's token: roll put it there.
+            Err(e) if matches!(ApiStatus::status_of(&e), Some(reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::NOT_FOUND)) => true,
+            Err(e) => return Err((e, left)),
+        };
+        // Its home first, so nobody finds a card they can't open.
+        if !there && homed {
+            api.call(reqwest::Method::PUT, &format!("{on}/homes/{kind}/{}", enc(r)), None).await.map_err(|e| (e, left))?;
+        }
+        if there && at.is_none() {
+            return Ok(());
+        }
+        // At 0, 0 the canvas finds it a free place.
+        let (x, y) = at.unwrap_or_default();
+        match api.call(reqwest::Method::PUT, &format!("{on}/resources/{kind}/{}", enc(r)), Some(json!({ "x": x, "y": y }))).await {
+            // It's in the project: only its place in the row, which is worth no word.
+            Err(e) if !there => Err((e, ADD)),
+            _ => Ok(()),
+        }
+    };
+    if let Err((e, left)) = put.await {
+        eprintln!("made {r}, but it couldn't be put in the project: {e:#}\nDon't make it again. Open {}/dashboard/projects/{} and {left}.", crate::members::web(api), enc(project));
+    }
+}
+
+/// Where a new database goes without `--project`: the project of the service this directory is
+/// linked to, as roll has it now (a service can move), said on stderr. None without one, or with
+/// one that came with the repo ([`own_link`]).
+pub(crate) async fn project_here(api: &Api) -> Option<String> {
+    let link = own_link()?;
+    let svc = api.get(&format!("/v1/apps/services/{}", enc(link["service"].as_str()?))).await.ok()?;
+    let project = svc["project"].as_str().filter(|p| !p.is_empty())?.to_string();
+    eprintln!("in {project}, the project of {} (`--project` names another)", s(&svc["name"]));
+    Some(project)
 }
 
 /// The service a target names: `--service` (id or name), else this directory's link.
@@ -2396,7 +2490,7 @@ async fn function(api: &Api, json_out: bool, file: &Path, name: Option<String>, 
                     None => s(&api.post("/v1/workspace/projects", json!({ "name": name })).await?["id"]),
                 },
             };
-            let svc = api.post("/v1/apps/services", json!({ "project": project, "name": name, "source": { "kind": "upload", "function": true }, "build": { "builder": "functions" }, "run": { "port": 8080 } })).await?;
+            let svc = make_service(api, &project, json!({ "name": name, "source": { "kind": "upload", "function": true }, "build": { "builder": "functions" }, "run": { "port": 8080 } })).await?;
             eprintln!("made the function {name} in project {project}");
             svc
         }
@@ -3456,7 +3550,7 @@ pub async fn up(api: &Api, json_out: bool, u: Up) -> anyhow::Result<()> {
                     None => s(&api.post("/v1/workspace/projects", json!({ "name": name })).await?["id"]),
                 },
             };
-            let svc = api.post("/v1/apps/services", json!({ "project": project, "name": name, "source": { "kind": "upload" } })).await.map_err(|e| match ApiStatus::code_of(&e) {
+            let svc = make_service(api, &project, json!({ "name": name, "source": { "kind": "upload" } })).await.map_err(|e| match ApiStatus::code_of(&e) {
                 // Another machine already made it: link to it rather than make a second.
                 Some("name_taken") => anyhow::anyhow!("{e:#}\nif that's this directory's service made from another machine, `roll apps use {name} -p {project}` links it here"),
                 _ => e,
@@ -3469,15 +3563,16 @@ pub async fn up(api: &Api, json_out: bool, u: Up) -> anyhow::Result<()> {
                 let postgres = store == apps_build::Datastore::Postgres;
                 let (kind, db) = if postgres { ("postgres", format!("{name}-db")) } else { ("redis", format!("{name}-cache")) };
                 if tty && ask(&format!("the code uses {} ({why}): make {db} and link it? [Y/n] ", store.label()), true)? {
-                    let made = if postgres { api.post("/v1/projects", json!({ "name": db })).await? } else { api.post("/v1/redis/databases", json!({ "name": db })).await? };
+                    // Made in the project: what a person's role there allows, and at home there.
+                    let made = crate::preview::in_project(api, &project).post(if postgres { "/v1/projects" } else { "/v1/redis/databases" }, json!({ "name": db })).await?;
                     let r = s(&made["id"]);
-                    let _ = api.call(reqwest::Method::PUT, &format!("/v1/workspace/projects/{}/resources/{kind}/{}", enc(&project), enc(&r)), Some(json!({ "x": 48 + 320 * i as i64, "y": 340 }))).await;
+                    put_in(api, &project, kind, &r, Some((48 + 320 * i as i64, 340))).await;
                     api.call(reqwest::Method::PUT, &format!("/v1/apps/services/{}/links/{kind}/{}", enc(&s(&svc["id"])), enc(&r)), Some(json!({}))).await?;
                     eprintln!("made {} {db} and linked it: its URL is in the first deploy", store.label());
                     provided.extend(if postgres { &["DATABASE_URL", "PGHOST", "PGPORT", "PGUSER", "PGPASSWORD", "PGDATABASE"][..] } else { &["REDIS_URL"][..] });
                     continue;
                 }
-                let make = if postgres { format!("roll db create {db}") } else { format!("roll redis create {db}") };
+                let make = format!("roll {} create {db} --project {project}", if postgres { "db" } else { "redis" });
                 eprintln!("the code uses {} ({why}): `{make}`, then `roll apps link {kind} <its id>` puts its URL in", store.label());
             }
             if tty {
@@ -3776,22 +3871,24 @@ async fn up_all(api: &Api, json_out: bool, dir: &Path, u: &Up) -> anyhow::Result
         Some(p) => p,
         None => s(&api.post("/v1/workspace/projects", json!({ "name": pname })).await?["id"]),
     };
-    // Databases first (their variables are in the services' first deploys), placed on the
-    // project's canvas in a row.
+    // Databases first (their variables are in the services' first deploys), made in the project
+    // (what a person's role there allows, and at home there), placed on its canvas in a row.
+    let in_it = crate::preview::in_project(api, &project);
     for (i, (n, d)) in f.databases.iter().enumerate() {
         if dbs.contains_key(&(d.kind.clone(), n.clone())) {
             continue;
         }
-        let made = match d.kind.as_str() {
-            "postgres" => api.post("/v1/projects", json!({ "name": n })).await?,
-            "redis" => api.post("/v1/redis/databases", json!({ "name": n })).await?,
-            "bucket" => api.post("/v1/storage/buckets", json!({ "name": n })).await?,
-            "stream" => api.post("/v1/streams", json!({ "name": n })).await?,
-            "search" => api.post("/v1/search/clusters", json!({ "name": n })).await?,
-            _ => api.post("/v1/nosql/databases", json!({ "name": n })).await?,
+        let route = match d.kind.as_str() {
+            "postgres" => "/v1/projects",
+            "redis" => "/v1/redis/databases",
+            "bucket" => "/v1/storage/buckets",
+            "stream" => "/v1/streams",
+            "search" => "/v1/search/clusters",
+            _ => "/v1/nosql/databases",
         };
+        let made = in_it.post(route, json!({ "name": n })).await?;
         let r = if d.kind == "bucket" { s(&made["name"]) } else { s(&made["id"]) };
-        let _ = api.call(reqwest::Method::PUT, &format!("/v1/workspace/projects/{}/resources/{}/{}", enc(&project), d.kind, enc(&r)), Some(json!({ "x": 48 + 320 * i as i64, "y": 340 }))).await;
+        put_in(api, &project, &d.kind, &r, Some((48 + 320 * i as i64, 340))).await;
         eprintln!("made {} {n}", match d.kind.as_str() {
             "bucket" | "stream" => d.kind.clone(),
             "search" => "search cluster".into(),
@@ -3811,7 +3908,7 @@ async fn up_all(api: &Api, json_out: bool, dir: &Path, u: &Up) -> anyhow::Result
             None => {
                 let source = entry_source(a);
                 let made_links: Vec<Value> = db_links(a).iter().map(|l| json!({ "kind": f.databases[l].kind, "ref": dbs[&(f.databases[l].kind.clone(), l.clone())] })).collect();
-                let mut body = json!({ "project": project, "name": n, "source": source, "links": made_links });
+                let mut body = json!({ "name": n, "source": source, "links": made_links });
                 // A template (MySQL, MongoDB, RabbitMQ) fills in its run settings and generated, sealed variables.
                 if let Some(t) = &a.template {
                     body["template"] = json!(t);
@@ -3841,7 +3938,7 @@ async fn up_all(api: &Api, json_out: bool, dir: &Path, u: &Up) -> anyhow::Result
                     }
                     body["variables"] = Value::Object(vars);
                 }
-                let svc = api.post("/v1/apps/services", body).await?;
+                let svc = make_service(api, &project, body).await?;
                 eprintln!("made service {n}");
                 svc
             }
@@ -5282,7 +5379,7 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                 run.insert("schedule".into(), sch.into());
             }
             let project = project_id(api, &project).await?;
-            let mut body = json!({ "project": project, "name": name, "source": source, "run": run });
+            let mut body = json!({ "name": name, "source": source, "run": run });
             if let Some(t) = template {
                 body["template"] = json!(t);
             }
@@ -5292,7 +5389,7 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             if let Some(b) = branch {
                 body["branch"] = json!(b);
             }
-            let v = api.post("/v1/apps/services", body).await?;
+            let v = make_service(api, &project, body).await?;
             if !json_out {
                 print_service(&v);
                 return Ok(());
@@ -5588,14 +5685,14 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                 }
             }
             let links: Vec<Value> = links.as_array().into_iter().flatten().map(|l| json!({ "kind": l["kind"], "ref": l["ref"], "prefix": l["prefix"] })).collect();
-            let mut body = json!({ "project": svc["project"], "name": name, "source": svc["source"], "build": svc["build"], "run": svc["run"] });
+            let mut body = json!({ "name": name, "source": svc["source"], "build": svc["build"], "run": svc["run"] });
             if !copied.is_empty() {
                 body["variables"] = Value::Object(copied);
             }
             if !links.is_empty() {
                 body["links"] = json!(links);
             }
-            let made = api.post("/v1/apps/services", body).await?;
+            let made = make_service(api, &s(&svc["project"]), body).await?;
             if !json_out {
                 println!("{}  {}", s(&made["id"]), s(&made["name"]));
                 if !sealed.is_empty() {
@@ -6701,7 +6798,7 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             let name: String = format!("{}-fn", s(&svc["name"])).chars().take(40).collect();
             let mut build = svc["build"].clone();
             build["builder"] = json!("functions");
-            let fns = api.post("/v1/apps/services", json!({ "project": svc["project"], "name": name, "source": svc["source"], "build": build, "run": { "port": 8080 }, "functions_for": svc["id"] })).await?;
+            let fns = make_service(api, &s(&svc["project"]), json!({ "name": name, "source": svc["source"], "build": build, "run": { "port": 8080 }, "functions_for": svc["id"] })).await?;
             let wanted: Vec<&str> = dirs.iter().filter_map(|d| match d.as_str() { "netlify/functions" => Some("/.netlify/functions/*"), "api" => Some("/api/*"), _ => None }).collect();
             let mut routes: Vec<Value> = env["routes"].as_array().cloned().unwrap_or_default().into_iter().filter(|r| !wanted.contains(&r["path"].as_str().unwrap_or(""))).collect();
             routes.extend(wanted.iter().map(|p| json!({ "path": p, "service": name })));
