@@ -369,7 +369,9 @@ FileDiff = {path, old_path: string | null /* a renamed file's old name */, chang
       similar pairs first, files of 1 MB at most and not binary, 400 pairs compared at most): one entry, its patch
       the old file's against the new one's */,
             mode: string | null, old_mode: string | null, binary: bool,
-            additions, deletions, patch: string | null /* unified diff */}
+            additions, deletions, patch: string | null /* unified diff; null for a binary file and one too large to
+      show: over the size limit, or over 20,000 lines removed and added together in it, or left once the
+      answer's files took 10 s to compare. A renamed file's is "" when only its name changed */}
 ```
 
 ## Saved replies

@@ -84,7 +84,20 @@ impl Store {
                 break;
             };
             let old_text = String::from_utf8_lossy(&old.data).into_owned();
-            let map = line_map(&old_text, &cur_text);
+            // Off the async threads: two versions can take a while to compare.
+            let (old_text, map) = tokio::task::spawn_blocking(move || {
+                let map = line_map(&old_text, &cur_text);
+                (old_text, map)
+            })
+            .await?;
+            let Some(map) = map else {
+                // Too different to say which lines are older than this changeset.
+                complete = false;
+                for (orig, _) in tracked.drain(..) {
+                    owner[orig] = Some(id);
+                }
+                break;
+            };
             let mut next = Vec::with_capacity(tracked.len());
             for (orig, line) in tracked.drain(..) {
                 match map.get(line).copied().flatten() {
@@ -123,9 +136,13 @@ fn split_lines(s: &str) -> Vec<&str> {
 }
 
 /// For each line of `new`, the line of `old` it's unchanged from (a Myers line diff), if any.
-pub(crate) fn line_map(old: &str, new: &str) -> Vec<Option<usize>> {
+/// `None` when the two are too different to compare.
+pub(crate) fn line_map(old: &str, new: &str) -> Option<Vec<Option<usize>>> {
     let new_len = split_lines(new).len();
     let mut map = vec![None; new_len];
+    if !crate::apart::comparable(old.as_bytes(), new.as_bytes()) {
+        return None;
+    }
     let patch = diffy::create_patch(old, new);
     let (mut o, mut n) = (0usize, 0usize);
     for h in patch.hunks() {
@@ -155,12 +172,14 @@ pub(crate) fn line_map(old: &str, new: &str) -> Vec<Option<usize>> {
         o += 1;
         n += 1;
     }
-    map
+    Some(map)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::line_map;
+    fn line_map(old: &str, new: &str) -> Vec<Option<usize>> {
+        super::line_map(old, new).unwrap()
+    }
 
     #[test]
     fn maps_unchanged_lines() {

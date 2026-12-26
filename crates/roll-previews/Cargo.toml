@@ -17,6 +17,7 @@ base64.workspace = true
 axum = { workspace = true, features = ["ws"] }
 bytes.workspace = true
 code-control.workspace = true
+code-store.workspace = true
 code-preview.workspace = true
 code-review.workspace = true
 roll-net.workspace = true
@@ -54,7 +55,6 @@ url.workspace = true
 tempfile.workspace = true
 
 [dev-dependencies]
-code-store.workspace = true
 cssparser.workspace = true
 pg-storage.workspace = true
 tokio-tungstenite.workspace = true

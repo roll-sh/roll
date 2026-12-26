@@ -1,5 +1,6 @@
 //! 3-way merge of one file, when a change and what landed since its base touch the same path.
 
+use crate::apart::comparable;
 use crate::git::{self, TreeEntry};
 use crate::ids::Oid;
 use crate::lander::ConflictKind;
@@ -98,11 +99,14 @@ impl Store {
         if git::is_binary(&b) || git::is_binary(&o) || git::is_binary(&t) {
             return Ok(Outcome::Conflict(ConflictKind::Content));
         }
-        // Small files merge inline; big ones off the lander's thread.
-        let merged = if b.len() + o.len() + t.len() < 256 << 10 {
-            diffy::merge_bytes(&b, &o, &t).ok()
+        // Small files merge inline; big ones off the lander's thread. A side too different from the
+        // base to compare is a conflict.
+        let lines = |f: &[u8]| f.iter().filter(|&&c| c == b'\n').count();
+        let merge = |b: &[u8], o: &[u8], t: &[u8]| (comparable(b, o) && comparable(b, t)).then(|| diffy::merge_bytes(b, o, t).ok()).flatten();
+        let merged = if b.len() + o.len() + t.len() < 256 << 10 && lines(&b) + lines(&o) + lines(&t) < 10_000 {
+            merge(&b, &o, &t)
         } else {
-            tokio::task::spawn_blocking(move || diffy::merge_bytes(&b, &o, &t).ok()).await?
+            tokio::task::spawn_blocking(move || merge(&b, &o, &t)).await?
         };
         match merged {
             Some(m) => {

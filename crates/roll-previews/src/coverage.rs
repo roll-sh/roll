@@ -362,8 +362,12 @@ impl Function {
     }
 }
 
-/// Where `new` differs from `old`, in `old`'s lines (a Myers line diff).
+/// Where `new` differs from `old`, in `old`'s lines (a Myers line diff): everywhere when they're
+/// too different to compare.
 pub fn regions(old: &str, new: &str) -> Vec<Region> {
+    if !code_store::apart::comparable(old.as_bytes(), new.as_bytes()) {
+        return vec![Region::Lines(1, old.lines().count())];
+    }
     let patch = diffy::create_patch(old, new);
     let mut out = Vec::new();
     for h in patch.hunks() {
