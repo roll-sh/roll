@@ -96,7 +96,8 @@ impl Usage {
 
     /// Write what was counted. What can't be written is kept for the next time.
     pub async fn flush(self: &Arc<Self>) {
-        let used: Vec<(String, Used)> = self.pending.lock().used.drain().collect();
+        // (Taken, not drained: that would keep room for as many as there ever were.)
+        let used: Vec<(String, Used)> = std::mem::take(&mut self.pending.lock().used).into_iter().collect();
         if used.is_empty() {
             return;
         }
