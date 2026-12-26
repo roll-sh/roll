@@ -1,6 +1,16 @@
 //! The bodies of procedures, functions, triggers and events.
 
+use std::collections::HashSet;
+
 use super::*;
+
+/// The names a block has declared so far, in lower case.
+#[derive(Default)]
+struct Declared {
+    variables: HashSet<String>,
+    conditions: HashSet<String>,
+    cursors: HashSet<String>,
+}
 
 /// What holds in the body being parsed.
 #[derive(Default)]
@@ -8,8 +18,8 @@ pub struct Scope {
     function: bool,
     /// The labels around the statement being parsed, and whether each is of a loop.
     labels: Vec<(String, bool)>,
-    /// The conditions declared around it.
-    conditions: Vec<String>,
+    /// The blocks around it.
+    blocks: Vec<Declared>,
     /// A function has a RETURN somewhere.
     returns: bool,
 }
@@ -49,6 +59,14 @@ impl Parser<'_> {
 
     fn scope(&mut self) -> &mut Scope {
         self.program.get_or_insert_default()
+    }
+
+    /// What the innermost block has declared.
+    fn declared(&mut self) -> &mut Declared {
+        // `block` pushed it.
+        let blocks = &mut self.scope().blocks;
+        let last = blocks.len() - 1;
+        &mut blocks[last]
     }
 
     /// `statement; statement; …` up to a word that ends them.
@@ -240,13 +258,13 @@ impl Parser<'_> {
             handlers: Vec::new(),
             body: Vec::new(),
         };
+        self.scope().blocks.push(Declared::default());
         while self.eat_kw(Kw::DECLARE) {
             self.declare(&mut block)?;
             self.expect(Tok::Semicolon)?;
         }
         block.body = self.statements(&[Kw::END])?;
-        let left = self.scope().conditions.len() - block.conditions.len();
-        self.scope().conditions.truncate(left);
+        self.scope().blocks.pop();
         Ok(block)
     }
 
@@ -273,11 +291,10 @@ impl Parser<'_> {
             if !block.cursors.is_empty() || !block.handlers.is_empty() {
                 return Err(after_cursors());
             }
-            if block.conditions.iter().any(|(name, _)| same(name, &first)) {
+            if !self.declared().conditions.insert(first.name.to_lowercase()) {
                 return Err(ParseError::new(1332, "42000", format!("Duplicate condition: {}", first.name)));
             }
             let value = self.condition(false)?;
-            self.scope().conditions.push(first.name.to_lowercase());
             block.conditions.push((first, value));
             return Ok(());
         }
@@ -285,7 +302,7 @@ impl Parser<'_> {
             if !block.handlers.is_empty() {
                 return Err(ParseError::new(1338, "42000", "Cursor declaration after handler declaration"));
             }
-            if block.cursors.iter().any(|c| same(&c.name, &first)) {
+            if !self.declared().cursors.insert(first.name.to_lowercase()) {
                 return Err(ParseError::new(1333, "42000", format!("Duplicate cursor: {}", first.name)));
             }
             if !self.at_query() && !self.at(Tok::LParen) {
@@ -307,9 +324,8 @@ impl Parser<'_> {
         if !block.cursors.is_empty() || !block.handlers.is_empty() {
             return Err(after_cursors());
         }
-        for (i, name) in names.iter().enumerate() {
-            let before = block.variables.iter().flat_map(|v| &v.names);
-            if before.chain(&names[..i]).any(|other| same(other, name)) {
+        for name in &names {
+            if !self.declared().variables.insert(name.name.to_lowercase()) {
                 return Err(ParseError::new(1331, "42000", format!("Duplicate variable: {}", name.name)));
             }
         }
@@ -362,7 +378,8 @@ impl Parser<'_> {
     /// The name of a condition some block around declared.
     fn named_condition(&mut self) -> Res<ConditionValue> {
         let name = self.ident()?;
-        let known = self.program.as_ref().is_some_and(|p| p.conditions.contains(&name.name.to_lowercase()));
+        let lower = name.name.to_lowercase();
+        let known = self.program.iter().flat_map(|p| &p.blocks).any(|b| b.conditions.contains(&lower));
         if !known {
             return Err(ParseError::new(1319, "42000", format!("Undefined CONDITION: {}", name.name)));
         }
@@ -437,10 +454,6 @@ impl Parser<'_> {
         };
         Ok(StatementKind::GetDiagnostics(Box::new(GetDiagnostics { stacked, what })))
     }
-}
-
-fn same(a: &Ident, b: &Ident) -> bool {
-    a.name.to_lowercase() == b.name.to_lowercase()
 }
 
 const SIGNAL_ITEMS: &[(Kw, SignalItem)] = &[

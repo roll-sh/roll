@@ -36,6 +36,13 @@ pub enum Paren {
 
 impl Parser<'_> {
     pub fn expr(&mut self) -> Res<Expr> {
+        // A literal alone, as nearly all of a long VALUES or IN are, has nothing to climb for.
+        let literal = matches!(self.tok.kind, Tok::Int | Tok::Decimal | Tok::Float | Tok::String | Tok::Kw(Kw::NULL));
+        if literal && matches!(self.peek(1), Tok::Comma | Tok::RParen) {
+            let span = self.tok.span();
+            self.high = self.high.max(1);
+            return Ok(Expr { kind: ExprKind::Literal(self.literal()?), span });
+        }
         self.expr_at(OR, None)
     }
 
@@ -377,7 +384,11 @@ impl Parser<'_> {
                 };
                 first = Some(Expr { kind, span: p.since(start) });
             }
-            let mut list = vec![p.expr_at(OR, first)?];
+            let first = match first {
+                None => p.expr()?,
+                first => p.expr_at(OR, first)?,
+            };
+            let mut list = vec![first];
             while p.eat(Tok::Comma) {
                 list.push(p.expr()?);
             }

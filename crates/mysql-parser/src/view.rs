@@ -7,6 +7,8 @@
 //! CHAR)` takes from the connection, the digits of `TIME(x)` and `TIMESTAMP(x)` (which the server prints
 //! as casts), and those of `JSON_VALUE` without RETURNING.
 
+use std::collections::{HashMap, HashSet};
+
 use crate::ast::*;
 use crate::parser::binary;
 
@@ -25,25 +27,27 @@ pub fn canonical(view: &mut Query) {
 /// A view's columns need names of their own that can be a table's: where an expression's text can't,
 /// or another column has it, the server makes one up.
 fn name_columns(items: &mut [SelectItem]) {
-    let mut taken: Vec<String> = Vec::with_capacity(items.len());
+    let mut taken: HashSet<String> = HashSet::with_capacity(items.len());
+    // How often a made-up name was wanted: `Name_exp_1`, `Name_exp_1_1`, `Name_exp_1_2`.
+    let mut wanted: HashMap<String, usize> = HashMap::new();
     for (i, item) in items.iter_mut().enumerate() {
         let SelectItem::Expr { expr, alias, name } = item else { continue };
         if alias.is_none() && !matches!(expr.kind, ExprKind::Column(_)) {
-            let has = |name: &str| taken.iter().any(|t| t.to_lowercase() == name.to_lowercase());
+            let has = |name: &str| taken.contains(&name.to_lowercase());
             let fits = !name.is_empty() && name.chars().count() <= 64 && !name.ends_with(char::is_whitespace);
             if !fits || has(name) {
                 let made = if fits { format!("Name_exp_{name}") } else { format!("Name_exp_{}", i + 1) };
-                let mut other = made.clone();
-                for n in 1.. {
-                    if !has(&other) {
-                        break;
-                    }
-                    other = format!("{made}_{n}");
+                let next = wanted.entry(made.to_lowercase()).or_insert(0);
+                let mut other = if *next == 0 { made.clone() } else { format!("{made}_{next}") };
+                *next += 1;
+                while has(&other) {
+                    other = format!("{made}_{next}");
+                    *next += 1;
                 }
                 *name = other;
             }
         }
-        taken.push(name.clone());
+        taken.insert(name.to_lowercase());
     }
 }
 
