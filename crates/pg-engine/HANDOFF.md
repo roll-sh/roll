@@ -49327,3 +49327,9 @@ condition of the ON or WHERE has the class's two columns in that order. A join s
   (restrictions, scans' and joins' clauses, constants). Items it can't read (sub-selects planned apart, partitionwise and foreign joins) count as comparing.
 - `random-queries.py --areas equal` (in the default areas and the farm): classes of three to nine columns over two to four tables beside other operators between the same columns. Golden `a368_class_beside`. (Open: `br LEFT JOIN bt ON x = id AND id > a WHERE x = a` joins on bt.a and filters `a = id` here, on bt.id with `id = a` in 18.6, since something between 82f4a7f9f3 and 7e382556b0: a tie between two members of one class, the same rows.)
 - OPEN: the clauses of a join sent to another server come in another order than 18.6 sends them (the class's equality first).
+
+## An IN sub-select that returns a value of a query further out (agent 368, cand/a368-8, 2026-12-26)
+
+Silent wrong rows under default settings since the first version (2026-10-20; F238): `SELECT (SELECT count(*) FROM p WHERE p.b IN (SELECT g.b FROM q WHERE q.b = p.c)) FROM g` compared p.b with p.c, not with g.b; the same with a
+PL/pgSQL variable in the sub-select's list, `= ANY`, other operators and rows. `any_join` put the sub-select's parameters into its select list twice: once where it checks them, where `Outer(1, i)` became the value itself, for a query
+further out `Outer(1, k)` of the level around; then again for the join's clause, where that was taken for the sub-select's parameter k. Put in once now. Golden `a368_in_outer_value`.
