@@ -145,9 +145,18 @@ struct AtReq {
     at: Option<i64>,
 }
 
+#[derive(Deserialize, Default)]
+struct RotateReq {
+    /// A branch's: none of its parent's logins opens it from now on ([`Control::own_logins`]).
+    #[serde(default)]
+    own_logins: bool,
+}
+
 async fn reset(State(c): State<AppState>, Path(id): Path<String>, Body(r): Body<AtReq>) -> ApiResult<Value> {
-    let d = c.reset(&id, r.at).await?;
-    Ok(Json(c.view(&d)))
+    let (d, hidden) = c.reset(&id, r.at).await?;
+    let mut v = c.view(&d);
+    v["masks_added"] = json!(hidden);
+    Ok(Json(v))
 }
 
 async fn restore(State(c): State<AppState>, Path(id): Path<String>, Body(r): Body<AtReq>) -> ApiResult<Value> {
@@ -183,11 +192,12 @@ async fn rotate(
     Path(id): Path<String>,
     grant: Option<axum::Extension<roll_auth::Grant>>,
     capable: Option<axum::Extension<roll_auth::Capable>>,
+    Body(r): Body<RotateReq>,
 ) -> ApiResult<Value> {
     if grant.is_some() && !capable.is_some_and(|axum::Extension(c)| c.has(roll_auth::scope::Action::Reveal)) {
         return Err(ControlError::Forbidden(format!("a new password for {id} is a credential: it needs reveal allowed on the database as well as admin")));
     }
-    let d = c.rotate_password(&id).await?;
+    let d = if r.own_logins { c.own_logins(&id).await? } else { c.rotate_password(&id).await? };
     Ok(Json(c.view(&d)))
 }
 

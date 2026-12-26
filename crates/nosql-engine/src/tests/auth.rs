@@ -440,6 +440,70 @@ async fn roles_grants_and_levels_survive_a_reopen() {
     }
 }
 
+/// A copy given logins of its own: the superuser has the new password, nobody else has one, and the
+/// old hashes aren't found under the new ones either. It holds for a state made from it, too.
+#[tokio::test]
+async fn logins_of_its_own_leave_none_of_the_old() {
+    use nosql_storage::manifest::Login;
+    for d in BOTH {
+        let mut cfg = auth_config("db", d);
+        cfg.settings.role_password_update_min_interval_ms = 0;
+        let (db, store) = open(cfg.clone()).await;
+        let mut su = login(&db, "cassandra", "cassandra").await;
+        ok(&mut su, "CREATE ROLE reader WITH PASSWORD = 'readerpw' AND LOGIN = true").await;
+        ok(&mut su, "CREATE ROLE team").await;
+        login(&db, "reader", "readerpw").await;
+        let mut old = Vec::new();
+        for role in ["cassandra", "reader"] {
+            old.push(auth::salted_hash(&db, role).await.unwrap().unwrap());
+        }
+        let kept = async |su: &mut Session| {
+            let mut kept = String::new();
+            for role in ["cassandra", "reader"] {
+                let all = format!("SELECT * FROM MUTATION_FRAGMENTS(system.roles) WHERE role = '{role}'");
+                kept += &format!("{:?}", rows(su, &all).await);
+            }
+            kept
+        };
+        // In a file, as a branch has them, where a later write only shadows them.
+        db.flush().await.unwrap();
+        if d.is_scylla() {
+            let kept = kept(&mut su).await;
+            assert!(old.iter().all(|h| kept.contains(h)), "{kept}");
+        }
+        drop((su, db));
+
+        let hash = auth::new_hash("n3w", d, cfg.settings.auth_bcrypt_log2_rounds).await;
+        let own = Login { role: "cassandra".into(), hash, own: true };
+        store.sign_in_with("db", own.clone()).await.unwrap();
+        // A copy of it that's made before anybody opened it, with another password.
+        let hash = auth::new_hash("c0py", d, cfg.settings.auth_bcrypt_log2_rounds).await;
+        let shared = Login { role: "cassandra".into(), hash, own: false };
+        store.branch_with("db", "copy", None, None, Some(shared)).await.unwrap();
+        for (id, new) in [("db", "n3w"), ("copy", "c0py")] {
+            let handle = store.open(id, nosql_storage::db::DbConfig::default()).await.unwrap();
+            let db = Database::open(cfg.clone(), handle).await.unwrap();
+            assert_eq!(db.store().login(), None, "{d}, {id}");
+            for (role, password) in [("cassandra", "cassandra"), ("reader", "readerpw"), ("reader", "")] {
+                let e = db.connect(Default::default()).authenticate(&plain(role, password)).await.unwrap_err();
+                assert_eq!(e.code, ErrorCode::BadCredentials, "{d}, {id}: {role}");
+            }
+            let mut su = login(&db, "cassandra", new).await;
+            if d.is_scylla() {
+                let kept = kept(&mut su).await;
+                assert!(old.iter().all(|h| !kept.contains(h)), "{id}: {kept}");
+            }
+            // The superuser makes it a password again, and it's there after the next start.
+            ok(&mut su, "ALTER ROLE reader WITH PASSWORD = 'again'").await;
+            drop((su, db));
+            store.unload(id).await.unwrap();
+            let handle = store.open(id, nosql_storage::db::DbConfig::default()).await.unwrap();
+            let db = Database::open(cfg.clone(), handle).await.unwrap();
+            login(&db, "reader", "again").await;
+        }
+    }
+}
+
 /// A state put back opens with the login it was given, also when a server died in the middle of
 /// that open, and a password set later isn't undone by the next one.
 #[tokio::test]
@@ -476,6 +540,7 @@ async fn a_state_put_back_opens_with_the_login_it_was_given() {
         let now = Login {
             role: "roll".into(),
             hash: auth::salted_hash(&db, "roll").await.unwrap().unwrap(),
+            own: false,
         };
         assert_ne!(
             now.hash, leaked,

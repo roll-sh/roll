@@ -17,7 +17,6 @@ use nosql_types::Dialect;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -183,8 +182,8 @@ pub struct Control {
     /// Owned storage bytes last seen per database (list views don't read manifests).
     sizes: Mutex<HashMap<String, i64>>,
     pub(crate) running_imports: Mutex<HashSet<String>>,
-    /// Databases a change left half done here ([`Control::closed_unless`]).
-    closed: Closed,
+    /// One at a time gives an open database what's stored ([`Control::update`]).
+    applying: Mutex<()>,
     seen: Mutex<HashMap<String, Seen>>,
     turns: [Arc<tokio::sync::Mutex<()>>; 64],
     /// The single-mode database's id.
@@ -282,29 +281,33 @@ pub struct BranchReq {
     pub expires_at: Option<i64>,
     #[serde(default)]
     pub read_only: bool,
+    /// Give it logins of its own: a new superuser password, and no other role gets in until it's
+    /// given a password there. Without it a branch opens with its parent's.
+    #[serde(default)]
+    pub own_logins: bool,
 }
-
-/// Databases nobody may open, and why.
-type Closed = Arc<Mutex<HashMap<String, String>>>;
 
 /// Serves the node's catalog from the store.
 struct StoreCatalog {
     store: Arc<Store>,
     cfg: NosqlConfig,
-    closed: Closed,
 }
 
 impl Catalog for StoreCatalog {
     fn lookup(&self, id: &str) -> BoxFuture<'_, Option<DbSpec>> {
-        let closed = self.closed.lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned();
         let d = self.store.db(id).ok().flatten();
-        let spec = d.and_then(|d| spec_for(&self.cfg, &d).ok()).map(|s| DbSpec { closed, ..s });
+        let spec = d.and_then(|d| spec_for(&self.cfg, &d).ok());
         Box::pin(async move { spec })
     }
 }
 
 fn dialect_of(name: &str) -> Result<Dialect> {
     Dialect::parse(name).ok_or_else(|| ControlError::Invalid(format!("unknown dialect {name} (scylla or cassandra)")))
+}
+
+/// Whether `d` as of `at` (default now) still has its parent's logins, though it has its own since.
+fn before_own_logins(d: &NosqlDb, at: Option<i64>) -> bool {
+    at.zip(d.own_logins_at).is_some_and(|(at, own)| at <= own)
 }
 
 /// What the node serves a database as.
@@ -333,6 +336,9 @@ pub fn spec_for(cfg: &NosqlConfig, d: &NosqlDb) -> Result<DbSpec> {
     spec.idle_timeout = Some(Duration::from_secs(d.idle_timeout_s.max(0) as u64));
     spec.read_only = d.read_only;
     spec.structure_only = d.schema_only;
+    if d.deleting.is_some() {
+        spec.closed = Some("deleting it isn't finished yet: roll goes on with it, or delete it again".into());
+    }
     Ok(spec)
 }
 
@@ -387,9 +393,8 @@ impl Control {
             shard_aware_port_ssl: cfg.cql_shard_aware_port_ssl.or(cfg.cql_shard_aware_port.filter(|_| cfg.tls)),
             ..Default::default()
         };
-        let closed = Closed::default();
         let node = Node::new(
-            Arc::new(StoreCatalog { store: store.clone(), cfg: cfg.clone(), closed: closed.clone() }),
+            Arc::new(StoreCatalog { store: store.clone(), cfg: cfg.clone() }),
             storage.clone(),
             NodeConfig {
                 idle_timeout: Some(Duration::from_secs(cfg.defaults.idle_timeout.max(0) as u64)),
@@ -406,7 +411,7 @@ impl Control {
             storage,
             sizes: Mutex::default(),
             running_imports: Mutex::default(),
-            closed,
+            applying: Mutex::default(),
             seen: Mutex::default(),
             turns: std::array::from_fn(|_| Default::default()),
             single_id,
@@ -414,6 +419,8 @@ impl Control {
         });
         if let Some(id) = &control.single_id
             && let Some(d) = control.store.db(id)?
+            // Nobody opens one that's being deleted; the loops go on with that.
+            && d.deleting.is_none()
             && manifest::read_manifest(control.objects(), id).await?.is_none()
         {
             // Its first (numbered) manifest and initial superuser.
@@ -492,6 +499,15 @@ impl Control {
             return Ok(d);
         }
         self.store.db_by_name(id_or_name)?.ok_or_else(|| ControlError::NotFound(format!("no nosql database {id_or_name}")))
+    }
+
+    /// [`Control::get`] for a change: one that's being deleted takes none.
+    pub(crate) fn get_kept(&self, id_or_name: &str) -> Result<NosqlDb> {
+        let d = self.get(id_or_name)?;
+        if d.deleting.is_some() {
+            return Err(ControlError::Conflict(format!("{} is being deleted", d.name)));
+        }
+        Ok(d)
     }
 
     pub fn list(&self) -> Result<Vec<NosqlDb>> {
@@ -577,13 +593,14 @@ impl Control {
         let sni = self.cfg.tls && self.cfg.domain.is_some();
         let username = if sni { d.superuser.clone() } else { format!("{}@{}", d.superuser, d.id) };
         let loaded = self.node.get_loaded(&d.id);
-        let closed = self.closed.lock().unwrap_or_else(|e| e.into_inner()).get(&d.id).cloned();
         let metrics = self.node.metrics(&d.id).unwrap_or_default();
         let spec = self.spec(d).ok();
+        let closed = spec.as_ref().and_then(|s| s.closed.clone());
         let mut v = serde_json::to_value(d).unwrap_or_else(|_| json!({}));
         let extra = json!({
             "state": if closed.is_some() { "closed" } else if loaded.is_some() { "running" } else { "idle" },
             "closed": closed,
+            "own_logins_at": d.own_logins_at,
             "endpoints": {
                 "cql": hp(self.cfg.cql_port),
                 "cql_shard_aware": self.cfg.cql_shard_aware_port.map(hp),
@@ -699,6 +716,8 @@ impl Control {
             superuser: df.superuser.clone(),
             password: new_password(),
             created_at: now(),
+            own_logins_at: None,
+            deleting: None,
         };
         self.check(&d)?;
         self.name_free(&d.name, None)?;
@@ -732,8 +751,9 @@ impl Control {
     /// `Database::set_settings`) apply at once; the settings the engine reads when it opens
     /// (`nosql_engine::live::RELOAD_SETTINGS`, `num_tokens`) reload it — connected drivers see
     /// `STATUS_CHANGE DOWN` and reconnect.
-    pub async fn update(&self, id: &str, p: PatchReq) -> Result<NosqlDb> {
-        let old = self.get(id)?;
+    /// One that's being loaded gets them as soon as it's there, also if the caller hangs up.
+    pub async fn update(self: &Arc<Self>, id: &str, p: PatchReq) -> Result<NosqlDb> {
+        let old = self.get_kept(id)?;
         let mut d = old.clone();
         if let Some(n) = p.name {
             d.name = n;
@@ -767,7 +787,21 @@ impl Control {
         self.check(&d)?;
         self.name_free(&d.name, Some(&d.id))?;
         self.store.update_db(&d)?;
-        if let Some(l) = self.node.get_loaded(&d.id) {
+        let c = self.clone();
+        to_its_end(format!("changing nosql database {}", d.id), async move { c.apply(&old).await }).await
+    }
+
+    /// Give a database that's loaded, or loading, what's stored; `old` is from before the change.
+    async fn apply(&self, old: &NosqlDb) -> Result<NosqlDb> {
+        // By its id alone: another database can be named like one that's gone.
+        let stored = || self.store.db(&old.id)?.ok_or_else(|| ControlError::NotFound(format!("no nosql database {}", old.id)));
+        // A load that's running has read the settings from before.
+        self.node.settled(&old.id).await;
+        let Some(l) = self.node.get_loaded(&old.id) else { return stored() };
+        let d = {
+            // Of two changes at once, the older one mustn't be the last to go live.
+            let _turn = self.applying.lock().unwrap_or_else(|e| e.into_inner());
+            let d = stored()?;
             let spec = self.spec(&d)?;
             let live = d.settings == old.settings || {
                 // Only `Settings` and the masking policy can change live; the rest of the
@@ -778,41 +812,64 @@ impl Control {
                 opened.masking = spec.config.masking.clone();
                 opened == spec.config && l.db.set_settings(spec.config.settings.clone()).is_ok()
             };
-            if !live {
-                self.node.evict(&d.id).await?;
+            // Also before a reload: it answers until it's closed, and after if that fails.
+            l.db.set_masking(spec.config.masking.clone());
+            self.node.set_read_only(&d.id, d.read_only);
+            if live {
+                l.db.store().set_config(spec.storage_config());
+                self.node.set_idle_timeout(&d.id, spec.idle_timeout);
                 return Ok(d);
             }
-            l.db.set_masking(spec.config.masking.clone());
-            l.db.store().set_config(spec.storage_config());
-            self.node.set_read_only(&d.id, d.read_only);
-            self.node.set_idle_timeout(&d.id, spec.idle_timeout);
-        }
+            d
+        };
+        self.node.evict(&d.id).await?;
         Ok(d)
     }
 
     /// Delete a database: its clients are disconnected, its manifests (and restore archives)
     /// deleted; its objects go once garbage collection finds nothing (no branch) uses them.
     pub async fn delete(self: &Arc<Self>, id: &str) -> Result<()> {
+        self.delete_if(id, |_, _| true).await.map(drop)
+    }
+
+    /// Deletes `id` if `wanted` still says so once nobody can open it any more, of the database and its
+    /// state in storage ([`Control::stored_state`]). Whether it's gone.
+    async fn delete_if(self: &Arc<Self>, id: &str, wanted: impl FnOnce(&NosqlDb, Option<&str>) -> bool + Send + 'static) -> Result<bool> {
         let d = self.get(id)?;
         let held = self.node.evict_held(&d.id).await?;
         let c = self.clone();
         to_its_end(format!("deleting nosql database {}", d.id), async move {
             // Until it's out of the catalog: whoever waits is refused then.
             let _held = held;
+            // Another deletion may have ended while this waited.
+            let Some(d) = c.store.db(&d.id)? else { return Ok(true) };
+            let stored = c.stored_state(&d.id).await?;
+            if !wanted(&d, stored.as_deref()) {
+                if d.deleting.is_some() {
+                    c.store.set_deleting(&d.id, None)?;
+                    tracing::warn!(db = d.id, name = d.name, "a deletion had stopped, and a server from before opened the database since: it's kept until somebody deletes it again");
+                }
+                return Ok(false);
+            }
             // The archives first: if one can't go, the database is as it was.
             for archive in c.archives(Some(&d.id)).await? {
                 nosql_storage::gc::delete_database(c.objects(), &archive.0).await?;
             }
-            c.closed_unless(&d.id, "deleting it didn't finish: delete it again", async {
-                c.storage.delete_database(&d.id).await?;
-                Ok(c.store.delete_db(&d.id)?)
-            })
-            .await?;
+            // Without its manifests it would open as a new, empty one: from here on it opens on no server.
+            c.store.set_deleting(&d.id, Some(stored.as_deref().unwrap_or_default()))?;
+            c.storage.delete_database(&d.id).await?;
+            c.store.delete_db(&d.id)?;
             c.sizes.lock().unwrap_or_else(|e| e.into_inner()).remove(&d.id);
             c.retire(&d.id);
-            Ok(())
+            Ok(true)
         })
         .await
+    }
+
+    /// Which state of `id` is stored now, if any. It's another one as soon as somebody opens it: that
+    /// writes its manifest.
+    async fn stored_state(&self, id: &str) -> Result<Option<String>> {
+        Ok(self.objects().version(&manifest::manifest_key(id)).await?.map(|v| v.e_tag.unwrap_or_default()))
     }
 
     /// Restore archives (`<id>.<unix ms>`) with their time, of one database or all.
@@ -865,10 +922,10 @@ impl Control {
     /// A new database with `parent`'s data as of `at` (Unix seconds, default now). Instant and
     /// zero-copy: the branch references its parent's SSTables and log. It inherits the dialect,
     /// datacenter and cluster names, settings, masking policy, roles and the superuser's
-    /// credentials as they are now, also with `at`.
+    /// credentials as they are now, also with `at`, unless it's asked for logins of its own.
     pub async fn branch(self: &Arc<Self>, parent: &str, r: BranchReq) -> Result<NosqlDb> {
         let turn = self.turn(parent).await;
-        let p = self.get(parent)?;
+        let p = self.get_kept(parent)?;
         if let Some(t) = r.at {
             self.check_window(&p, t).await?;
         }
@@ -877,7 +934,7 @@ impl Control {
         {
             return Err(ControlError::Invalid("expires_at is in the past".into()));
         }
-        let d = NosqlDb {
+        let mut d = NosqlDb {
             id: new_db_id(),
             name: r.name.clone(),
             parent_id: Some(p.id.clone()),
@@ -886,25 +943,39 @@ impl Control {
             read_only: r.read_only,
             expires_at: r.expires_at,
             created_at: now(),
+            own_logins_at: None,
             ..p.clone()
         };
         self.check(&d)?;
         self.name_free(&d.name, None)?;
         self.ensure_stored(&p).await?;
+        // One from before its parent had its own would come with the logins that stopped then.
+        let own = r.own_logins || before_own_logins(&p, r.at);
+        if own {
+            d.password = new_password();
+        }
         let c = self.clone();
         to_its_end(format!("branching nosql database {}", p.id), async move {
             let _turn = turn;
             let login = match r.at {
+                _ if own => Some(Login { own, ..c.login_shown(&d).await? }),
                 Some(_) => Some(c.login_now(&p).await?),
                 None => None,
             };
             c.branch_storage(&p, &d, r.at, login).await?;
-            // In the catalog once it's there.
-            if let Err(e) = c.insert(&d) {
+            let there = async {
+                if own {
+                    c.settle_login(&d).await?;
+                    d.own_logins_at = Some(now());
+                }
+                // In the catalog once it's there.
+                c.insert(&d)
+            };
+            if let Err(e) = there.await {
                 let _ = c.storage.delete_database(&d.id).await;
                 return Err(e);
             }
-            Ok(d)
+            c.get(&d.id)
         })
         .await
     }
@@ -916,30 +987,39 @@ impl Control {
         self.storage.branch_with(&p.id, &d.id, at.map(|t| t * 1000), kept_tables(p, d)?.as_ref(), login).await.map_err(history_err)
     }
 
-    /// Does what leaves database `id` with nothing, or with what isn't to be seen, if it ends
-    /// halfway. This node opens it to nobody then and says `why`, until such a change is through.
-    async fn closed_unless(&self, id: &str, why: &str, change: impl Future<Output = Result<()>>) -> Result<()> {
-        let done = change.await;
-        let mut closed = self.closed.lock().unwrap_or_else(|e| e.into_inner());
-        match &done {
-            Ok(()) => closed.remove(id),
-            Err(e) => {
-                tracing::error!(db = id, error = %e, "nosql database closed: {why}");
-                closed.insert(id.to_string(), why.to_string())
-            }
-        };
-        done
+    /// Opens `d` once and stores the login it still has to be given ([`Manifest::login`]) in its roles.
+    /// Past the node, which would hand it to every client: a server from before logins of a branch's own
+    /// wouldn't take the others' away.
+    ///
+    /// [`Manifest::login`]: nosql_storage::manifest::Manifest::login
+    async fn settle_login(&self, d: &NosqlDb) -> Result<()> {
+        let spec = self.spec(d)?;
+        let storage = self.storage.open(&d.id, spec.storage_config()).await?;
+        let opened = eng::Database::open(spec.config, storage).await.map(drop);
+        let closed = self.storage.unload(&d.id).await;
+        opened?;
+        closed?;
+        Ok(())
+    }
+
+    /// [`Control::settle_login`] of a database that's there already: whoever opens it next does it, if
+    /// this fails.
+    async fn settle_later(&self, d: &NosqlDb) {
+        if let Err(e) = self.settle_login(d).await {
+            tracing::warn!(db = d.id, error = %e, "a nosql database's own login is stored when it's next opened");
+        }
     }
 
     /// Re-branch from the parent's latest state, or its state at `at`, keeping the id,
     /// endpoint and credentials (the stable preview endpoint). The branch's own changes are
     /// discarded, in the same write that puts the parent's state in their place: one that fails, or
-    /// whose server stops, leaves the branch as it was.
-    pub async fn reset(self: &Arc<Self>, id: &str, at: Option<i64>) -> Result<NosqlDb> {
+    /// whose server stops, leaves the branch as it was. It gets the parent's rows, so it hides what the parent hides
+    /// now too, beside what it hid itself: the columns whose mask is new are the second answer.
+    pub async fn reset(self: &Arc<Self>, id: &str, at: Option<i64>) -> Result<(NosqlDb, Vec<String>)> {
         let turn = self.turn(id).await;
-        let mut d = self.get(id)?;
+        let d = self.get_kept(id)?;
         let Some(pid) = d.parent_id.clone() else { return Err(ControlError::Conflict(format!("{} is not a branch", d.name))) };
-        let Some(p) = self.store.db(&pid)? else { return Err(ControlError::Conflict(format!("the parent of {} ({pid}) was deleted", d.name))) };
+        let p = self.parent_of(&d, &pid)?;
         if let Some(t) = at {
             self.check_window(&p, t).await?;
         }
@@ -958,31 +1038,53 @@ impl Control {
         to_its_end(format!("resetting nosql database {}", d.id), async move {
             // Until it's ready: whoever waits gets it as it was asked for.
             let (_turn, _held) = (turn, held);
+            let d = c.get_kept(&d.id)?;
+            // Logins of its own stay its own: the parent's roles that come along have none. The same for
+            // the logins its parent stopped, if it goes back to before that, which may have been while this waited.
+            let p = c.parent_of(&d, &p.id)?;
+            let own = d.own_logins_at.is_some() || before_own_logins(&p, at);
+            let login = Login { own, ..login };
+            // Before the parent's rows are there, in case the server stops before the end.
+            let mut hidden = c.store.reset_db(&d.id, &p.id, None)?;
             c.storage.rebranch(&p.id, &d.id, at.map(|t| t * 1000), kept_tables(&p, &d)?.as_ref(), Some(login)).await.map_err(history_err)?;
-            // A deletion that didn't finish had closed it.
-            c.closed.lock().unwrap_or_else(|e| e.into_inner()).remove(&d.id);
-            d.parent_at = Some(at.unwrap_or_else(now));
-            // The branch is reset: an error would say its own rows are still there.
-            if let Err(e) = c.store.update_db(&d) {
-                tracing::warn!(db = d.id, error = %format!("{e:#}"), "a nosql branch was reset, but not the time it's from");
+            // Everything else in its row may have been changed meanwhile, and its parent's masks too.
+            let more = c.store.reset_db(&d.id, &p.id, Some(at.unwrap_or_else(now)));
+            if own {
+                c.settle_later(&d).await;
             }
-            Ok(d)
+            hidden.extend(more.map_err(|e| e.context(format!("{} was reset, but not what {} hid meanwhile: reset it again", d.name, p.name)))?);
+            hidden.sort();
+            hidden.dedup();
+            Ok((c.get(&d.id)?, hidden))
         })
         .await
+    }
+
+    /// `d`'s parent, unless it's deleted, or about to be.
+    fn parent_of(&self, d: &NosqlDb, pid: &str) -> Result<NosqlDb> {
+        let gone = || ControlError::Conflict(format!("the parent of {} ({pid}) was deleted", d.name));
+        self.store.db(pid)?.filter(|p| p.deleting.is_none()).ok_or_else(gone)
     }
 
     /// Restore in place to `at` (Unix seconds). Clients are disconnected and reconnect to the
     /// restored state. Returns the archive id holding the replaced state. Roles come back as they
     /// were then, except the superuser's password: that stays the one of now, so one that was
-    /// changed because somebody else had it isn't valid again.
+    /// changed because somebody else had it isn't valid again. From before a branch had logins of its
+    /// own, its parent's don't come back with the rest.
     pub async fn restore(&self, id: &str, at: i64) -> Result<String> {
         let _turn = self.turn(id).await;
-        let d = self.get(id)?;
+        let d = self.get_kept(id)?;
         self.check_window(&d, at).await?;
         self.ensure_stored(&d).await?;
-        let login = self.login_now(&d).await?;
+        let own = before_own_logins(&d, Some(at));
+        let login = Login { own, ..self.login_now(&d).await? };
         let _held = self.node.evict_held(&d.id).await?;
-        self.storage.restore_with(&d.id, at * 1000, Some(login)).await.map_err(history_err)
+        self.get_kept(&d.id)?;
+        let archive = self.storage.restore_with(&d.id, at * 1000, Some(login)).await.map_err(history_err)?;
+        if own {
+            self.settle_later(&d).await;
+        }
+        Ok(archive)
     }
 
     /// Going back in time, branching and a new password wait for each other on one database, so
@@ -1006,14 +1108,17 @@ impl Control {
                 None
             }
         };
-        let hash = match stored {
-            Some(h) => h,
-            None => {
-                let c = self.spec(d)?.config;
-                eng::auth::new_hash(&d.password, c.dialect, c.settings.auth_bcrypt_log2_rounds).await
-            }
-        };
-        Ok(Login { role: d.superuser.clone(), hash })
+        match stored {
+            Some(hash) => Ok(Login { role: d.superuser.clone(), hash, own: false }),
+            None => self.login_shown(d).await,
+        }
+    }
+
+    /// The password roll shows for `d`'s superuser.
+    async fn login_shown(&self, d: &NosqlDb) -> Result<Login> {
+        let c = self.spec(d)?.config;
+        let hash = eng::auth::new_hash(&d.password, c.dialect, c.settings.auth_bcrypt_log2_rounds).await;
+        Ok(Login { role: d.superuser.clone(), hash, own: false })
     }
 
     async fn apply_password(&self, d: &NosqlDb) -> Result<()> {
@@ -1028,12 +1133,45 @@ impl Control {
     /// it (the old one stops working at once, through the platform credential and the role).
     pub async fn rotate_password(&self, id: &str) -> Result<NosqlDb> {
         let _turn = self.turn(id).await;
-        let mut d = self.get(id)?;
+        self.give_password(self.get_kept(id)?).await
+    }
+
+    async fn give_password(&self, mut d: NosqlDb) -> Result<NosqlDb> {
         d.password = new_password();
-        self.store.update_db(&d)?;
+        self.store.set_password(&d.id, &d.password)?;
         // An internal write: read-only databases take it too.
         self.apply_password(&d).await?;
         Ok(d)
+    }
+
+    /// Gives a branch logins of its own, as one made with them has: a new password for its
+    /// superuser and none for its other roles, and everybody connected signs in again. One that has them
+    /// gets a new password for its superuser.
+    pub async fn own_logins(self: &Arc<Self>, id: &str) -> Result<NosqlDb> {
+        let turn = self.turn(id).await;
+        let mut d = self.get_kept(id)?;
+        if d.parent_id.is_none() {
+            return Err(ControlError::Invalid(format!("{} is not a branch: its logins are its own", d.name)));
+        }
+        if d.own_logins_at.is_some() {
+            return self.give_password(d).await;
+        }
+        self.ensure_stored(&d).await?;
+        d.password = new_password();
+        let login = Login { own: true, ..self.login_shown(&d).await? };
+        let held = self.node.evict_held(&d.id).await?;
+        let c = self.clone();
+        to_its_end(format!("giving nosql database {} logins of its own", d.id), async move {
+            let (_turn, _held) = (turn, held);
+            c.get_kept(&d.id)?;
+            // First what opens it, then what's shown: if the second fails, asking again mends it.
+            c.storage.sign_in_with(&d.id, login).await?;
+            d.own_logins_at = Some(now());
+            c.store.set_own_logins(&d)?;
+            c.settle_later(&d).await;
+            Ok(d)
+        })
+        .await
     }
 
     /// Scale to zero now (clients are disconnected).
@@ -1066,18 +1204,27 @@ impl Control {
         Ok(tables.len())
     }
 
-    /// Delete databases whose `expires_at` has passed. Returns how many. In a cluster each is
+    /// Delete databases whose `expires_at` has passed, and finish deletions that stopped halfway.
+    /// Returns how many. In a cluster each is
     /// deleted by its owner (or, when nobody owns it, by the node it belongs on).
+    ///
+    /// A server from before [`NosqlDb::deleting`] opens one whose deletion stopped, and runs beside this
+    /// one while a release goes out. What's written there isn't what somebody asked to delete: a
+    /// database that was opened since is kept.
     pub async fn expire_now(self: &Arc<Self>) -> Result<usize> {
         let mut n = 0;
         for d in self.store.expired(now())? {
             let Some(_guard) = self.take_for_work(&d.id).await else { continue };
-            match self.delete(&d.id).await {
-                Ok(()) => {
-                    tracing::info!(db = d.id, name = d.name, "nosql database expired");
+            let wanted = |d: &NosqlDb, stored: Option<&str>| {
+                d.expires_at.is_some_and(|t| t <= now()) || d.deleting.as_deref().is_some_and(|then| stored.is_none_or(|s| s == then))
+            };
+            match self.delete_if(&d.id, wanted).await {
+                Ok(false) => {}
+                Ok(true) => {
+                    tracing::info!(db = d.id, name = d.name, "nosql database deleted: it expired, or its deletion had stopped halfway");
                     n += 1;
                 }
-                Err(e) => tracing::warn!(db = d.id, error = %e, "deleting an expired nosql database failed"),
+                Err(e) => tracing::warn!(db = d.id, error = %e, "deleting an expired nosql database, or one whose deletion had stopped, failed"),
             }
         }
         Ok(n)
@@ -1353,6 +1500,8 @@ fn ensure_single(cfg: &NosqlConfig, store: &Store, name: &str) -> anyhow::Result
         superuser: df.superuser.clone(),
         password: cfg.single_password.clone().filter(|p| !p.is_empty()).unwrap_or_else(new_password),
         created_at: now(),
+        own_logins_at: None,
+        deleting: None,
     };
     store.insert_db(&d)?;
     Ok(d.id)

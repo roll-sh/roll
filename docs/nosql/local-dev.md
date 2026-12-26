@@ -32,10 +32,15 @@ docker exec -it nosql cqlsh                                            # cqlsh i
 | 9042 | CQL |
 | 19042 | CQL, ScyllaDB's shard-aware port (advertised in SUPPORTED) |
 | 8000 | Alternator, the DynamoDB API (always on; ScyllaDB enables it only with `--alternator-port`) |
-| 10000 | ScyllaDB's REST API (`nodetool`), bound to `0.0.0.0` (ScyllaDB binds `127.0.0.1` unless `--api-address`) |
+| 10000 | ScyllaDB's REST API (`nodetool`), on `127.0.0.1` inside the container as ScyllaDB's, unless `--api-address` |
 | 9180 | Prometheus metrics, under ScyllaDB's names |
 | 7070 | the roll API (`/v1/nosql`), for `roll nosql …` and the dashboard; it needs the operator token (`Authorization: Bearer`, see below) |
 
+- **Port 10000 has no password.** Whoever reaches ScyllaDB's REST API can turn CQL off, flush and
+  compact the tables, delete snapshots and switch the slow query log on, whatever `--authenticator`
+  says. So it answers only inside the container (`docker exec`). `--api-address 0.0.0.0` opens it to
+  every container on its network, and with `-p` to the host: publish it only as
+  `-p 127.0.0.1:10000:10000`, never on every address.
 - **Data** lives in the volume `/var/lib/roll`. It survives restarts and new containers on the
   same volume.
 - **The roll API's token.** Set `ROLL_ADMIN_TOKEN` (32 characters or more), or the image makes
@@ -109,7 +114,7 @@ Flags take both the `--flag value` and the `--flag=value` form.
 | `--enable-user-defined-functions` | Lua UDFs and UDAs |
 | `--experimental-features` | Accepted; roll has no experimental gates |
 | `--broadcast-rpc-address`, `--broadcast-address` | The address in `system.local` and Alternator's `/localnodes` |
-| `--api-address`, `--api-port` | The REST listener (default `0.0.0.0:10000`) |
+| `--api-address`, `--api-port` | The REST listener (default `127.0.0.1:10000`) |
 | `--alternator-port`, `--alternator-address` | The Alternator listener (default `0.0.0.0:8000`) |
 | `--alternator-https-port` | Needs `ROLL_NOSQL_TLS_CERT` / `ROLL_NOSQL_TLS_KEY`; otherwise a warning |
 | `--alternator-write-isolation` | Alternator's default write isolation |

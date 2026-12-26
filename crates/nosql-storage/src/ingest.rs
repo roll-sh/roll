@@ -15,12 +15,12 @@
 
 use crate::clip::{Item, Slices};
 use crate::db::Database;
-use crate::manifest::{self, Manifest, SstRef, TableEntry, TableId};
+use crate::manifest::{self, Manifest, TableEntry, TableId};
 use crate::memtable::{MemCursor, Memtable};
 use crate::model::{DeletionTime, PartitionKey, PartitionUpdate, Row};
 use crate::sstable::SsTable;
 use crate::sstable::writer::{SstWriter, WriterOptions};
-use crate::table::{Sink, Table, TableState, sst_ref};
+use crate::table::{Change, Sink, Table, sst_ref};
 use crate::tombstones::Marker;
 use anyhow::{Result, bail};
 use bytes::Bytes;
@@ -165,22 +165,9 @@ impl Database {
                 guards.push((t.flush_lock.lock().await, t.compaction_lock.lock().await));
             }
         }
-        let mut changes: Vec<(TableId, Vec<SstRef>, bool)> = Vec::with_capacity(batches.len());
+        let mut changes: Vec<(&Table, Change)> = Vec::with_capacity(batches.len());
         for (t, b) in tables.iter().zip(&batches) {
-            let old = {
-                let mut st = t.state.write();
-                let old = (**st).clone();
-                let next = if b.replace {
-                    let opts = t.options();
-                    TableState { active: Arc::new(Memtable::new(opts.comparator.clone(), opts.reconcile)), frozen: Vec::new(), sstables: b.sstables.clone() }
-                } else {
-                    let mut next = old.clone();
-                    next.sstables.extend(b.sstables.iter().cloned());
-                    next
-                };
-                *st = Arc::new(next);
-                old
-            };
+            let old = t.take_in(&b.sstables, b.replace);
             if b.replace {
                 for m in std::iter::once(&old.active).chain(old.frozen.iter()) {
                     m.freeze();
@@ -189,10 +176,11 @@ impl Database {
                     self.env.cache.forget(s.uid);
                 }
             }
-            changes.push((t.id, t.state().sstables.iter().map(|s| sst_ref(s)).collect(), b.replace));
+            // Rows more in SSTables, nothing less in memtables: as a compaction leaves a table.
+            changes.push((t, if b.replace { Change::Replaced } else { Change::Compacted }));
         }
         drop(guards);
-        self.record_ingest(changes).await?;
+        self.record_tables(&changes).await?;
         for t in &tables {
             t.schedule_compaction();
         }

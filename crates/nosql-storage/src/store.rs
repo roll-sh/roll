@@ -17,14 +17,24 @@ use crate::manifest::{self, BaseLog, Login, Manifest, Origin, SegRef, TableEntry
 use crate::table::{Clock, Env, system_clock};
 use anyhow::{Result, bail};
 use parking_lot::Mutex;
-use pg_storage::Objects;
+use pg_storage::{ObjectVersion, Objects};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
+use tokio::sync::OwnedMutexGuard;
 
 /// How long [`Store::open`] waits for storage to take back an unload that failed.
 const REOPEN_WAIT: Duration = Duration::from_secs(3);
+
+/// Databases read from storage at the same moment: each holds what it replays in memory.
+const LOADS: usize = 8;
+
+/// Turns kept before those nobody holds or waits for are forgotten.
+const TURNS_KEPT: usize = 1024;
+
+/// How often a copy starts over because the owner of its source wrote the manifest meanwhile.
+const COPY_TRIES: usize = 8;
 
 #[derive(Clone)]
 pub struct StoreConfig {
@@ -79,8 +89,9 @@ pub struct Store {
     pub shipper: Arc<Shipper>,
     cfg: StoreConfig,
     dbs: Mutex<HashMap<String, Arc<Database>>>,
-    /// Serialises open / unload / branch / restore.
-    transitions: tokio::sync::Mutex<()>,
+    /// By database id: one open, unload, branch, restore or deletion at a time ([`Store::turn`]).
+    turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    loads: tokio::sync::Semaphore,
 }
 
 impl Store {
@@ -102,7 +113,7 @@ impl Store {
             write_timeout: cfg.write_timeout,
         });
         let shipper = Shipper::start(cfg.node.clone(), objects, cfg.log.clone()).await?;
-        let store = Arc::new(Self { env, shipper, cfg, dbs: Mutex::new(HashMap::new()), transitions: tokio::sync::Mutex::new(()) });
+        let store = Arc::new(Self { env, shipper, cfg, dbs: Mutex::new(HashMap::new()), turns: Mutex::default(), loads: tokio::sync::Semaphore::new(LOADS) });
         let weak = Arc::downgrade(&store);
         let interval = store.cfg.maintenance_interval;
         tokio::spawn(async move { maintenance_loop(weak, interval).await });
@@ -205,16 +216,37 @@ impl Store {
         self.env.now_ms()
     }
 
+    /// Wait for `id`'s turn and keep it until the guard goes. No other database waits, however long
+    /// storage takes for this one.
+    async fn turn(&self, id: &str) -> OwnedMutexGuard<()> {
+        let turn = {
+            let mut turns = self.turns.lock();
+            if turns.len() >= TURNS_KEPT {
+                // Handed out under this lock only, so one with no other holder has nobody waiting.
+                turns.retain(|_, t| Arc::strong_count(t) > 1);
+            }
+            turns.entry(id.to_string()).or_default().clone()
+        };
+        turn.lock_owned().await
+    }
+
+    /// Both databases' turns, always in the same order, so two callers never wait for each other.
+    async fn turns_of(&self, a: &str, b: &str) -> (OwnedMutexGuard<()>, Option<OwnedMutexGuard<()>>) {
+        let (first, second) = if a <= b { (a, b) } else { (b, a) };
+        let held = self.turn(first).await;
+        (held, if first == second { None } else { Some(self.turn(second).await) })
+    }
+
     /// Load a database (or return it if loaded: one an unload left closed takes writes again, or
     /// it's an error).
     pub async fn open(&self, id: &str, cfg: DbConfig) -> Result<Arc<Database>> {
         if let Some(db) = self.get(id).filter(|db| !db.is_closed()) {
             return Ok(db);
         }
-        let _t = self.transitions.lock().await;
+        let _t = self.turn(id).await;
         if let Some(db) = self.get(id) {
             if db.is_closed() {
-                // Not for as long as storage takes: every other database waits for this lock.
+                // Not for as long as storage takes: whoever asks for this database waits meanwhile.
                 match tokio::time::timeout(REOPEN_WAIT, db.reopen()).await {
                     Ok(r) => r?,
                     Err(_) => bail!("database {id} is closing, and storage doesn't answer; retry"),
@@ -222,6 +254,7 @@ impl Store {
             }
             return Ok(db);
         }
+        let _load = self.loads.acquire().await?;
         let db = Database::open(self.env.clone(), self.shipper.clone(), id, cfg, self.cfg.memtable_db_bytes).await?;
         self.dbs.lock().insert(id.to_string(), db.clone());
         tracing::info!(db = id, "nosql database loaded");
@@ -239,7 +272,7 @@ impl Store {
     /// Unload a database: flush its memtables, write its manifest, release it. `false` when it
     /// wasn't loaded.
     pub async fn unload(&self, id: &str) -> Result<bool> {
-        let _t = self.transitions.lock().await;
+        let _t = self.turn(id).await;
         self.unload_locked(id).await
     }
 
@@ -291,7 +324,7 @@ impl Store {
         // Before it stops hearing of stored segments: a manifest written after that would lead the
         // next load past those it doesn't list.
         db.retire().await;
-        let _t = self.transitions.lock().await;
+        let _t = self.turn(id).await;
         if !self.get(id).is_some_and(|d| Arc::ptr_eq(&d, &db)) {
             return false;
         }
@@ -327,19 +360,29 @@ impl Store {
     }
 
     /// [`Store::branch`], or with `keep` [`Store::branch_structure`], that opens with `login`
-    /// whatever the parent's roles said then ([`Manifest::login`]).
+    /// whatever the parent's roles said then ([`Manifest::login`]). One that fails leaves nothing in
+    /// storage.
     pub async fn branch_with(&self, parent: &str, child: &str, at_ms: Option<i64>, keep: Option<&BTreeSet<TableId>>, login: Option<Login>) -> Result<()> {
-        let _t = self.transitions.lock().await;
+        let _t = self.turns_of(parent, child).await;
         let objects = self.objects();
         if manifest::read_manifest(objects, child).await?.is_some() {
             bail!("database {child} already exists");
         }
         let m = self.branched(parent, child, at_ms, keep, login).await?;
         // Create-only: two branches racing for one id can't both be created.
-        match manifest::swap_manifest(objects, child, &m, true, None).await {
-            Err(e) if manifest::is_fenced(&e) => bail!("database {child} already exists"),
-            r => r.map(|_| ()),
+        let Err(e) = manifest::swap_manifest(objects, child, &m, true, None).await else { return Ok(()) };
+        if manifest::is_fenced(&e) {
+            bail!("database {child} already exists");
         }
+        // Storage may have it all the same: the manifest without its numbered copy, or both and
+        // the answer got lost. Whoever asked is told it isn't there, so nobody would ever delete it,
+        // and it'd keep what its parent deletes for good.
+        if manifest::read_manifest(objects, child).await.is_ok_and(|stored| stored.as_ref() == Some(&m))
+            && let Err(e) = gc::delete_database(objects, child).await
+        {
+            tracing::warn!(db = child, parent, error = %format!("{e:#}"), "a nosql branch that failed is still in storage");
+        }
+        Err(e)
     }
 
     /// Make the branch `id` again from `parent`, as [`Store::branch_with`] would. Its new state takes
@@ -348,7 +391,7 @@ impl Store {
     pub async fn rebranch(&self, parent: &str, id: &str, at_ms: Option<i64>, keep: Option<&BTreeSet<TableId>>, login: Option<Login>) -> Result<()> {
         // What an open or an unload that failed left may not write itself out any more.
         self.clear(id).await?;
-        let _t = self.transitions.lock().await;
+        let _t = self.turns_of(parent, id).await;
         self.unload_locked(id).await?;
         let objects = self.objects();
         let there = manifest::read_manifest_versioned(objects, id).await?;
@@ -378,10 +421,10 @@ impl Store {
     async fn branched(&self, parent: &str, child: &str, at_ms: Option<i64>, keep: Option<&BTreeSet<TableId>>, login: Option<Login>) -> Result<Manifest> {
         let objects = self.objects();
         self.sync_to_storage(parent).await?;
-        let Some(current) = manifest::read_manifest(objects, parent).await? else { bail!("database {parent} does not exist") };
-        let mut m = based_on(objects, parent, &current, at_ms, child).await?;
+        let Some(source) = Source::read(objects, parent).await? else { bail!("database {parent} does not exist") };
+        let mut m = based_on(objects, parent, &source, at_ms, child).await?;
         if let Some(keep) = keep {
-            leave_out_rows(&mut m, &current, keep);
+            leave_out_rows(&mut m, &source.m, keep);
         }
         m.origin = Some(Origin { parent: parent.to_string(), at_ms: at_ms.unwrap_or_else(|| self.now_ms()), restore: false });
         m.version = 1;
@@ -389,7 +432,7 @@ impl Store {
         if keep.is_some() {
             m.structure = Some(m.written_ms);
         }
-        m.login = login.or(m.login);
+        m.login = opens_with(login, m.login);
         Ok(m)
     }
 
@@ -407,26 +450,44 @@ impl Store {
     /// Restore `id` in place to its state at `at_ms`, to open with `login` whatever its roles
     /// said then ([`Manifest::login`]). The id the replaced state is archived under.
     pub async fn restore_with(&self, id: &str, at_ms: i64, login: Option<Login>) -> Result<String> {
-        let _t = self.transitions.lock().await;
+        let _t = self.turn(id).await;
+        self.unload_locked(id).await?;
+        let objects = self.objects();
+        let Some(source) = Source::read(objects, id).await? else { bail!("database {id} does not exist") };
+        let now = self.now_ms();
+        let archive = format!("{id}.{now}");
+        let archived = Manifest { node: None, opening: None, ..source.m.clone() };
+        manifest::swap_manifest(objects, &archive, &archived, true, None).await?;
+        let mut m = based_on(objects, id, &source, Some(at_ms), id).await?;
+        goes_on(&mut m, &source.m);
+        m.written_ms = now;
+        m.origin = Some(Origin { parent: archive.clone(), at_ms, restore: true });
+        m.login = opens_with(login, m.login);
+        manifest::swap_manifest(objects, id, &m, true, Some(&source.read)).await?;
+        Ok(archive)
+    }
+
+    /// Whoever opens `id` next gives it `login` first ([`Manifest::login`]); what it holds stays. It's
+    /// one write: whatever stops this, `id` opens as before or with `login`.
+    pub async fn sign_in_with(&self, id: &str, login: Login) -> Result<()> {
+        // What an open or an unload that failed left may not write itself out any more.
+        self.clear(id).await?;
+        let _t = self.turn(id).await;
         self.unload_locked(id).await?;
         let objects = self.objects();
         let Some((current, read)) = manifest::read_manifest_versioned(objects, id).await? else { bail!("database {id} does not exist") };
-        let now = self.now_ms();
-        let archive = format!("{id}.{now}");
-        let archived = Manifest { node: None, ..current.clone() };
-        manifest::swap_manifest(objects, &archive, &archived, true, None).await?;
-        let mut m = based_on(objects, id, &current, Some(at_ms), id).await?;
-        goes_on(&mut m, &current);
-        m.written_ms = now;
-        m.origin = Some(Origin { parent: archive.clone(), at_ms, restore: true });
-        m.login = login.or(m.login);
-        manifest::swap_manifest(objects, id, &m, true, Some(&read)).await?;
-        Ok(archive)
+        let m = Manifest { version: current.version + 1, fence: current.fence + 1, written_ms: self.now_ms(), login: Some(login), opening: None, ..current };
+        manifest::swap_manifest(objects, id, &m, false, Some(&read)).await?;
+        // It's done by now, so nothing fails it any more.
+        if let Err(e) = manifest::put_version(objects, id, &m).await {
+            tracing::warn!(db = id, error = %format!("{e:#}"), "a nosql database has its new login, but the copy of that state isn't stored");
+        }
+        Ok(())
     }
 
     /// Delete a database's manifests (control plane). Unloads it first.
     pub async fn delete_database(&self, id: &str) -> Result<usize> {
-        let _t = self.transitions.lock().await;
+        let _t = self.turn(id).await;
         if let Some(db) = self.dbs.lock().remove(id) {
             self.shipper.unregister(&db.id);
         }
@@ -500,6 +561,13 @@ async fn maintenance_loop(weak: Weak<Store>, interval: Duration) {
     }
 }
 
+/// The login of a state that's given `now` and was made from one that still had `was` to give: the
+/// logins that one was to leave out stay out.
+fn opens_with(now: Option<Login>, was: Option<Login>) -> Option<Login> {
+    let own = was.as_ref().is_some_and(|l| l.own);
+    now.or(was).map(|l| Login { own: l.own || own, ..l })
+}
+
 /// Makes the new state `m` the next one of the database whose manifest is `current`. It keeps its
 /// stream; frames of the replaced timeline are never replayed as its own again.
 fn goes_on(m: &mut Manifest, current: &Manifest) {
@@ -534,30 +602,65 @@ fn leave_out_rows(m: &mut Manifest, current: &Manifest, keep: &BTreeSet<TableId>
     }
 }
 
-/// The manifest of a new state equal to `source`'s at `at_ms`: `source`'s SSTables of the
-/// newest version written by then, and its frames from there up to `at_ms` as a base log.
-async fn based_on(objects: &Objects, source: &str, current: &Manifest, at_ms: Option<i64>, new_id: &str) -> Result<Manifest> {
-    let v = match at_ms {
-        None => current.clone(),
-        Some(t) => match manifest::manifest_at(objects, source, current, t).await? {
-            Some(v) => v,
-            None => bail!("{source}: the requested point is older than the retained history"),
-        },
-    };
-    let until_lsn = current.next_lsn.saturating_sub(1);
-    // Segments the base needs: the current manifest's (complete within retention), plus any
-    // the owning node shipped after it.
-    let mut segments: Vec<SegRef> = current.segments.iter().filter(|s| s.last_lsn >= v.replay_from && s.first_lsn <= until_lsn).cloned().collect();
-    if let Some(node) = &current.node {
-        for (k, _) in objects.list(&format!("nosql/log/{node}/")).await? {
-            if let Some(seq) = manifest::segment_seq(&k)
-                && seq > current.after_seq
-                && !segments.iter().any(|s| s.node == *node && s.seq == seq)
-            {
-                segments.push(SegRef { node: node.clone(), seq, first_lsn: 0, last_lsn: u64::MAX, last_ms: 0 });
+/// A database as storage has it: its manifest, and what its owner logged after writing that.
+struct Source {
+    m: Manifest,
+    read: ObjectVersion,
+    /// Segments of the owner's that the manifest doesn't list yet.
+    later: Vec<SegRef>,
+    /// The last frame that counts.
+    until_lsn: u64,
+}
+
+impl Source {
+    async fn read(objects: &Objects, id: &str) -> Result<Option<Self>> {
+        let mut tries = 0;
+        loop {
+            let Some((m, read)) = manifest::read_manifest_versioned(objects, id).await? else { return Ok(None) };
+            #[cfg(test)]
+            crate::failpoint::turn(&format!("source:{id}")).await;
+            let mut later = Vec::new();
+            let mut until_lsn = m.next_lsn.saturating_sub(1);
+            if let Some(node) = &m.node {
+                for (k, _) in objects.list(&manifest::log_prefix(node)).await? {
+                    if let Some(seq) = manifest::segment_seq(&k)
+                        && seq > m.after_seq
+                        && !m.segments.iter().any(|s| s.node == *node && s.seq == seq)
+                    {
+                        later.push(SegRef { node: node.clone(), seq, first_lsn: 0, last_lsn: u64::MAX, last_ms: 0 });
+                    }
+                }
+                // Their frames count as long as the manifest is still the same: a table emptied
+                // since would otherwise get its old rows and the new ones. An owner that never
+                // stops writing manifests leaves the state of the last one.
+                tries += 1;
+                let now = objects.version(&manifest::manifest_key(id)).await?;
+                if now.is_some_and(|v| v.e_tag == read.e_tag) {
+                    until_lsn = u64::MAX;
+                } else if tries < COPY_TRIES {
+                    continue;
+                }
             }
+            return Ok(Some(Self { m, read, later, until_lsn }));
         }
     }
+}
+
+/// The manifest of a new state equal to `source`'s at `at_ms`: `source`'s SSTables of the
+/// newest version written by then, and its frames from there up to `at_ms` as a base log.
+async fn based_on(objects: &Objects, id: &str, source: &Source, at_ms: Option<i64>, new_id: &str) -> Result<Manifest> {
+    let current = &source.m;
+    let v = match at_ms {
+        None => current.clone(),
+        Some(t) => match manifest::manifest_at(objects, id, current, t).await? {
+            Some(v) => v,
+            None => bail!("{id}: the requested point is older than the retained history"),
+        },
+    };
+    // Segments the base needs: the current manifest's (complete within retention), plus any
+    // the owning node shipped after it.
+    let listed = current.segments.iter().filter(|s| s.last_lsn >= v.replay_from && s.first_lsn <= source.until_lsn);
+    let segments: Vec<SegRef> = listed.chain(&source.later).cloned().collect();
     let mut bases: Vec<BaseLog> = v
         .bases
         .iter()
@@ -575,7 +678,7 @@ async fn based_on(objects: &Objects, source: &str, current: &Manifest, at_ms: Op
         stream: v.stream.clone(),
         segments,
         min_lsn: v.replay_from,
-        until_lsn,
+        until_lsn: source.until_lsn,
         until_ms: at_ms.unwrap_or(i64::MAX),
         flushed: v.tables.iter().map(|(t, e)| (*t, e.flushed_lsn)).collect(),
         skip: Default::default(),
