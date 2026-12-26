@@ -1,70 +1,176 @@
 //! One connection: its database, variables, prepared statements and transaction.
 
-use crate::api::{Asleep, Awake, Killer, Login, Param, Prepared, Sink, Status};
+use crate::api::{Access, Asleep, Awake, Column, Done, Killer, Login, Param, Prepared, Sink, Status, StoredVariable};
 use crate::engine::Engine;
-use mysql_types::{Error, Result};
-use std::collections::BTreeMap;
+use crate::error::{from_parser, from_store};
+use crate::names::{Held, Mode, Name};
+use crate::userlocks::UserLocks;
+use crate::vars::Vars;
+use kv_store::{Isolation, Savepoint, Tx, TxOptions};
+use mysql_types::{Charset, Collation, Decimal, Env, Error, Kind, Result, Type, Value, Warnings};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// The most prepared statements a session has, as `max_prepared_stmt_count` bounds a server's.
+const MAX_PREPARED: usize = 16_382;
 
 pub struct Session {
-    engine: Arc<Engine>,
-    login: Login,
-    database: Option<String>,
-    killer: Killer,
-    status: Status,
+    pub(crate) engine: Arc<Engine>,
+    pub(crate) login: Login,
+    pub(crate) database: Option<String>,
+    pub(crate) killer: Killer,
+    pub(crate) vars: Vars,
+    pub(crate) user_vars: HashMap<String, (Value, Type)>,
+    pub(crate) transaction: Transaction,
+    /// LOCK TABLES'.
+    pub(crate) locked: Vec<Held>,
+    pub(crate) user_locks: UserLocks,
     prepared: BTreeMap<u32, Statement>,
     next_statement: u32,
+    pub(crate) last_insert_id: u64,
+    pub(crate) found_rows: u64,
+    pub(crate) row_count: i64,
+    /// The last statement's, for SHOW WARNINGS.
+    pub(crate) warnings: Warnings,
+}
+
+/// The session's transaction: open from its first statement on.
+#[derive(Default)]
+pub(crate) struct Transaction {
+    pub tx: Option<Tx>,
+    /// BEGIN was said: it lasts until COMMIT whatever `autocommit` says.
+    pub begun: bool,
+    pub read_only: bool,
+    pub savepoints: Vec<(String, Savepoint)>,
+    /// Definitions it uses: they stay as they are until it ends.
+    pub names: Vec<Held>,
+    /// `SET TRANSACTION`, for the next one only.
+    pub next: (Option<Isolation>, Option<bool>),
 }
 
 /// A prepared statement: its text, and the name when SQL's PREPARE made it.
-struct Statement {
-    name: Option<String>,
-    text: String,
+pub(crate) struct Statement {
+    pub name: Option<String>,
+    pub text: String,
+    pub params: u32,
 }
 
 impl Session {
     pub(crate) async fn start(engine: Arc<Engine>, login: Login) -> Result<Session> {
+        let database = login.database.clone();
+        let mut s = Session::fresh(engine, login);
+        if let Some(name) = database {
+            s.use_database(&name).await?;
+        }
+        Ok(s)
+    }
+
+    fn fresh(engine: Arc<Engine>, login: Login) -> Session {
         let killer = Killer::default();
         engine.enter(login.connection_id, killer.clone());
-        Ok(Session {
-            engine,
-            database: login.database.clone(),
-            login,
-            killer,
-            status: Status { autocommit: true, ..Status::default() },
-            prepared: BTreeMap::new(),
-            next_statement: 1,
-        })
+        let mut vars = Vars::default();
+        if let Some(c) = Collation::by_id(login.collation) {
+            if c.charset().is_ascii_based() {
+                vars.set_names(c);
+            }
+        }
+        let user_locks = UserLocks::new(engine.user_locks.clone(), login.connection_id);
+        Session {
+            engine, locked: Vec::new(), user_locks, login, database: None, killer, vars, user_vars: HashMap::new(), transaction: Transaction::default(),
+            prepared: BTreeMap::new(), next_statement: 1, last_insert_id: 0, found_rows: 0, row_count: 0, warnings: Warnings::default(),
+        }
     }
 
     pub(crate) async fn wake(engine: Arc<Engine>, asleep: Asleep) -> Result<Session> {
-        let mut s = Session::start(engine, asleep.login).await?;
+        let mut s = Session::fresh(engine, asleep.login);
+        s.vars = Vars::from_stored(asleep.variables);
         s.database = asleep.database;
-        s.prepared = asleep.prepared.into_iter().map(|(id, name, text)| (id, Statement { name, text })).collect();
+        s.user_vars = asleep.user_variables.into_iter().map(|(n, v)| (n, v.wake())).collect();
+        for (id, name, text) in asleep.prepared {
+            // It was parsed once: how many parameters it has is in the text.
+            let params = mysql_parser::parse(text.as_bytes(), &s.parser()).map(|p| p.params).map_err(from_parser)?;
+            s.prepared.insert(id, Statement { name, text, params });
+        }
         s.next_statement = asleep.next_statement;
+        (s.last_insert_id, s.found_rows, s.row_count) = (asleep.last_insert_id, asleep.found_rows, asleep.row_count);
         Ok(s)
     }
 
     /// `COM_QUERY`. `sql` is in `character_set_client`. Several statements run in turn when the
     /// client may send them; the first error ends the text and is returned (what ran before it
     /// stays done). Dropping the future cancels the statement and rolls it back.
-    pub async fn execute(&mut self, sql: &[u8], _sink: &mut dyn Sink) -> Result<()> {
-        self.killer.begin();
-        let _ = sql;
-        Err(Error::unsupported("statements"))
+    pub async fn execute(&mut self, sql: &[u8], sink: &mut dyn Sink) -> Result<()> {
+        self.begin_command()?;
+        let sql = self.statement_text(sql).into_owned();
+        let mut at = 0;
+        loop {
+            let parsed = mysql_parser::parse(&sql[at..], &self.parser()).map_err(from_parser).inspect_err(|e| self.note(e))?;
+            if parsed.params > 0 {
+                return Err(Error::new(1064, "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '?' at line 1"));
+            }
+            if parsed.next.is_some() && !self.login.options.multi_statements {
+                let rest = &sql[at + parsed.next.unwrap()..];
+                let near: String = String::from_utf8_lossy(rest).chars().take(80).collect();
+                return Err(Error::new(1064, format!("You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '{near}' at line 1")));
+            }
+            let text = parsed.statement.span.of(&sql[at..]).to_vec();
+            self.run(&parsed.statement, &text, &[], parsed.next.is_some(), sink).await?;
+            match parsed.next {
+                Some(next) => at += next,
+                None => return Ok(()),
+            }
+        }
     }
 
     /// `COM_STMT_PREPARE`.
-    pub async fn prepare(&mut self, _sql: &[u8]) -> Result<Prepared> {
-        self.killer.begin();
-        Err(Error::unsupported("PREPARE"))
+    pub async fn prepare(&mut self, sql: &[u8]) -> Result<Prepared> {
+        self.begin_command()?;
+        let text = self.statement_text(sql).into_owned();
+        let (params, columns) = self.describe(&text).await?;
+        let id = self.keep(None, text, params)?;
+        let param = || {
+            // The server says VAR_STRING of a parameter it can't type better; clients send what they have.
+            let ty = Type::varchar(0, self.vars.collation("collation_connection"));
+            Column { schema: String::new(), table: String::new(), org_table: String::new(), name: "?".into(), org_name: String::new(), ty, length: 0, collation: 63, decimals: 31, flags: Default::default() }
+        };
+        Ok(Prepared { id, params: (0..params).map(|_| param()).collect(), columns, warnings: 0 })
+    }
+
+    pub(crate) fn keep(&mut self, name: Option<String>, text: Vec<u8>, params: u32) -> Result<u32> {
+        let text = String::from_utf8(text).map_err(|_| Error::new(1300, "Invalid utf8mb4 character string in a prepared statement"))?;
+        self.prepared.retain(|_, s| name.is_none() || s.name != name);
+        if self.prepared.len() >= MAX_PREPARED {
+            return Err(Error::new(1461, format!("Can't create more than max_prepared_stmt_count statements (current value: {MAX_PREPARED})")));
+        }
+        let id = self.next_statement;
+        self.next_statement = self.next_statement.wrapping_add(1).max(1);
+        self.prepared.insert(id, Statement { name, text, params });
+        Ok(id)
+    }
+
+    pub(crate) fn named(&self, name: &str) -> Option<u32> {
+        self.prepared.iter().find(|(_, s)| s.name.as_deref().is_some_and(|n| crate::catalog::same_name(n, name))).map(|(id, _)| *id)
     }
 
     /// `COM_STMT_EXECUTE`. 1243 for an id that isn't there, 1210 for a wrong number of parameters.
     /// A cursor is the server's: it keeps the rows or stops reading them.
-    pub async fn execute_prepared(&mut self, id: u32, _params: Vec<Param>, _sink: &mut dyn Sink) -> Result<()> {
-        self.killer.begin();
-        Err(unknown_statement(id, "mysqld_stmt_execute"))
+    pub async fn execute_prepared(&mut self, id: u32, params: Vec<Param>, sink: &mut dyn Sink) -> Result<()> {
+        self.begin_command()?;
+        self.run_prepared(id, params, "mysqld_stmt_execute", sink).await
+    }
+
+    pub(crate) async fn run_prepared(&mut self, id: u32, params: Vec<Param>, by: &str, sink: &mut dyn Sink) -> Result<()> {
+        let Some(s) = self.prepared.get(&id) else { return Err(unknown_statement(&id.to_string(), by)) };
+        if s.params as usize != params.len() {
+            return Err(Error::new(1210, format!("Incorrect arguments to {by}")));
+        }
+        let text = s.text.clone().into_bytes();
+        let parsed = mysql_parser::parse(&text, &self.parser()).map_err(from_parser)?;
+        let params: Vec<(Value, Type)> = params.into_iter().map(|p| (p.value, p.ty)).collect();
+        // It can't PREPARE or EXECUTE itself again: the parser takes neither as a statement's text here.
+        Box::pin(self.run(&parsed.statement, &text, &params, false, sink)).await
     }
 
     /// `COM_STMT_CLOSE`: no answer, and no error for an id that isn't there.
@@ -74,6 +180,16 @@ impl Session {
 
     /// `COM_INIT_DB`, and `USE`.
     pub async fn use_database(&mut self, name: &str) -> Result<()> {
+        let held = self.lock_name(Name { schema: name.into(), name: String::new() }, Mode::Use).await?;
+        let collation = match name.to_ascii_lowercase().as_str() {
+            "information_schema" => Collation::by_name("utf8mb3_general_ci")?,
+            _ => {
+                let schema = self.engine.catalog.schema(name).await?.ok_or_else(|| unknown_database(name))?;
+                Collation::by_id(schema.collation).unwrap_or(Collation::DEFAULT)
+            }
+        };
+        drop(held);
+        self.vars.set_database(collation);
         self.database = Some(name.to_string());
         Ok(())
     }
@@ -85,14 +201,29 @@ impl Session {
 
     /// `COM_RESET_CONNECTION`: as if just connected, without another login.
     pub async fn reset(&mut self) -> Result<()> {
-        self.prepared.clear();
-        self.database = self.login.database.clone();
-        self.status = Status { autocommit: true, ..Status::default() };
+        self.roll_back();
+        let (login, engine) = (self.login.clone(), self.engine.clone());
+        // The current database is the one thing that stays.
+        let database = self.database.clone();
+        let killer = self.killer.clone();
+        *self = Session::fresh(engine, login);
+        // The connection is the same: who holds its killer still can.
+        self.killer = killer.clone();
+        self.engine.enter(self.login.connection_id, killer);
+        if let Some(name) = database {
+            self.use_database(&name).await?;
+        }
         Ok(())
+    }
+
+    /// `COM_SET_OPTION`: several statements in one text, or not.
+    pub fn set_multi_statements(&mut self, on: bool) {
+        self.login.options.multi_statements = on;
     }
 
     /// `COM_CHANGE_USER`, once the new user's password was checked. The connection id stays.
     pub async fn change_user(&mut self, login: Login) -> Result<()> {
+        self.database = login.database.clone();
         self.login = Login { connection_id: self.login.connection_id, ..login };
         self.reset().await
     }
@@ -103,7 +234,13 @@ impl Session {
     }
 
     pub fn status(&self) -> Status {
-        self.status
+        Status {
+            in_transaction: self.in_transaction(),
+            read_only_transaction: self.in_transaction() && self.transaction.read_only,
+            autocommit: self.vars.on("autocommit"),
+            no_backslash_escapes: self.vars.has_mode("NO_BACKSLASH_ESCAPES"),
+            ..Status::default()
+        }
     }
 
     pub fn login(&self) -> &Login {
@@ -112,8 +249,8 @@ impl Session {
 
     /// A session variable as text (`wait_timeout`, `net_write_timeout`, `max_allowed_packet`,
     /// `character_set_results`…), or `None` for one there isn't.
-    pub fn variable(&self, _name: &str) -> Option<String> {
-        None
+    pub fn variable(&self, name: &str) -> Option<String> {
+        self.vars.text(name).ok().flatten()
     }
 
     /// Let the database go, if nothing holds it ([`Session::awake`]): the small value that
@@ -122,31 +259,199 @@ impl Session {
         if let Some(why) = self.awake() {
             return Err(Box::new((why, self)));
         }
-        self.engine.leave(self.login.connection_id);
         Ok(Asleep {
             login: self.login.clone(),
             database: self.database.clone(),
-            variables: BTreeMap::new(),
-            user_variables: Vec::new(),
+            variables: self.vars.to_stored(),
+            user_variables: self.user_vars.iter().map(|(n, (v, ty))| (n.clone(), StoredVariable::of(v, ty))).collect(),
             prepared: self.prepared.iter().map(|(id, s)| (*id, s.name.clone(), s.text.clone())).collect(),
             next_statement: self.next_statement,
-            last_insert_id: 0,
-            found_rows: 0,
-            row_count: 0,
+            last_insert_id: self.last_insert_id,
+            found_rows: self.found_rows,
+            row_count: self.row_count,
         })
     }
 
     /// Why it can't sleep now.
     pub fn awake(&self) -> Option<Awake> {
-        self.status.in_transaction.then_some(Awake::Transaction)
+        match () {
+            _ if self.in_transaction() => Some(Awake::Transaction),
+            _ if !self.locked.is_empty() => Some(Awake::LockTables),
+            _ if !self.user_locks.is_empty() => Some(Awake::UserLock),
+            _ => None,
+        }
     }
 
     /// The connection closed: roll back, let locks and temporary tables go.
-    pub async fn end(self) {
-        self.engine.leave(self.login.connection_id);
+    pub async fn end(mut self) {
+        self.roll_back();
+    }
+
+    // -- a command's beginning
+
+    fn begin_command(&mut self) -> Result<()> {
+        if self.killer.connection_killed() {
+            return Err(Error::new(1927, "Connection was killed"));
+        }
+        self.killer.begin();
+        Ok(())
+    }
+
+    /// The statement's text in UTF-8, whatever the client's character set.
+    fn statement_text<'a>(&self, sql: &'a [u8]) -> Cow<'a, [u8]> {
+        match self.vars.charset("character_set_client") {
+            None | Some(Charset::Utf8mb4 | Charset::Utf8mb3 | Charset::Binary | Charset::ASCII) => Cow::Borrowed(sql),
+            Some(c) => Cow::Owned(c.decode_lossy(sql).to_string().into_bytes()),
+        }
+    }
+
+    pub(crate) fn parser(&self) -> mysql_parser::Mode {
+        self.vars.parser(self.login.options.ignore_space)
+    }
+
+    /// A statement's settings, its clock and its warnings.
+    pub(crate) fn env(&self) -> Env {
+        let mut env = Env { now_utc: now_micros(), cancelled: Some(self.killer.flag()), ..Env::default() };
+        self.vars.apply(&mut env);
+        let i = &mut env.info;
+        i.connection_id = self.login.connection_id as u64;
+        i.user = format!("{}@{}", self.login.user, self.login.host);
+        i.current_user = format!("{}@%", self.login.user);
+        i.current_role = "NONE".into();
+        i.database = self.database.clone();
+        i.version = crate::VERSION.into();
+        i.last_insert_id = self.last_insert_id;
+        i.row_count = self.row_count;
+        i.found_rows = self.found_rows;
+        env
+    }
+
+    /// An error is a row of SHOW WARNINGS too.
+    pub(crate) fn note(&mut self, e: &Error) {
+        self.warnings.push(mysql_types::error::Level::Error, e.code, e.message.clone());
+    }
+
+    pub(crate) fn may_write(&self) -> Result<()> {
+        if self.login.access != Access::Full {
+            return Err(Error::new(1142, format!("command denied to user '{}'@'{}': it may only read", self.login.user, self.login.host)));
+        }
+        if self.transaction.read_only && self.in_transaction() {
+            return Err(Error::new(1792, "Cannot execute statement in a READ ONLY transaction."));
+        }
+        Ok(())
+    }
+
+    // -- the transaction
+
+    /// What a client is told: a transaction that began and has done something, or BEGIN.
+    fn in_transaction(&self) -> bool {
+        self.transaction.begun || self.transaction.tx.is_some()
+    }
+
+    /// The transaction, begun if there's none: for a statement that reads or writes rows.
+    pub(crate) fn open_transaction(&mut self) -> Result<()> {
+        if self.transaction.tx.is_some() {
+            return Ok(());
+        }
+        let level = match self.vars.text("transaction_isolation")?.as_deref() {
+            Some("READ-UNCOMMITTED") => Isolation::ReadUncommitted,
+            Some("READ-COMMITTED") => Isolation::ReadCommitted,
+            Some("SERIALIZABLE") => Isolation::Serializable,
+            _ => Isolation::RepeatableRead,
+        };
+        let (isolation, read_only) = std::mem::take(&mut self.transaction.next);
+        let options = TxOptions {
+            isolation: isolation.unwrap_or(level),
+            lock_wait: Duration::from_secs(self.vars.number("innodb_lock_wait_timeout")),
+        };
+        self.transaction.tx = Some(self.engine.db.begin(options).map_err(from_store)?);
+        if !self.transaction.begun {
+            self.transaction.read_only = read_only.unwrap_or(self.vars.on("transaction_read_only"));
+        }
+        Ok(())
+    }
+
+    /// COMMIT, or the end of a statement by itself.
+    pub(crate) async fn commit(&mut self) -> Result<()> {
+        let t = self.end_transaction();
+        match t.tx {
+            // The names stay locked until the commit is stored: DDL waits for it.
+            Some(tx) => tx.commit().await.map(|_| ()).map_err(from_store),
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) fn roll_back(&mut self) {
+        if let Some(tx) = self.end_transaction().tx {
+            tx.rollback();
+        }
+    }
+
+    fn end_transaction(&mut self) -> Transaction {
+        let next = std::mem::take(&mut self.transaction.next);
+        std::mem::replace(&mut self.transaction, Transaction { next, ..Transaction::default() })
+    }
+
+    pub(crate) async fn lock_name(&self, name: Name, mode: Mode) -> Result<Held> {
+        let timeout = Duration::from_secs(self.vars.number("lock_wait_timeout"));
+        self.engine.names.lock(self.login.connection_id, name, mode, timeout, &self.killer).await
+    }
+
+    pub(crate) fn done(&self, more: bool) -> Done {
+        Done { warnings: self.warnings.count.min(u16::MAX as u64) as u16, status: Status { more_results: more, ..self.status() }, ..Done::default() }
     }
 }
 
-fn unknown_statement(id: u32, by: &str) -> Error {
-    Error::new(1243, format!("Unknown prepared statement handler ({id}) given to {by}"))
+impl Drop for Session {
+    /// A dropped session is a dropped connection: nobody finds its killer any more.
+    fn drop(&mut self) {
+        self.engine.leave(self.login.connection_id, &self.killer);
+    }
+}
+
+impl StoredVariable {
+    fn of(v: &Value, ty: &Type) -> StoredVariable {
+        match v {
+            Value::Null => StoredVariable::Null,
+            Value::Int(n) => StoredVariable::Int(*n),
+            Value::UInt(n) => StoredVariable::Unsigned(*n),
+            Value::Real(r) => StoredVariable::Double(*r),
+            Value::Decimal(d) => StoredVariable::Decimal(d.to_string()),
+            // A date in a variable is its text already: assignment made it so.
+            v => StoredVariable::Text {
+                bytes: mysql_types::value::text(v, ty, &mysql_types::Zone::utc()).unwrap_or_default().to_vec(),
+                collation: if ty.is_string() { ty.collation.id() } else { Collation::DEFAULT.id() },
+            },
+        }
+    }
+
+    fn wake(self) -> (Value, Type) {
+        match self {
+            StoredVariable::Null => (Value::Null, Type::new(Kind::Null)),
+            StoredVariable::Int(n) => (Value::Int(n), Type::int(Kind::BigInt, false)),
+            StoredVariable::Unsigned(n) => (Value::UInt(n), Type::int(Kind::BigInt, true)),
+            StoredVariable::Double(r) => (Value::Real(r), Type::double()),
+            StoredVariable::Decimal(s) => match Decimal::parse(s.as_bytes()) {
+                Some((d, _)) => (Value::Decimal(d), Type::decimal(65, d.scale())),
+                None => (Value::Null, Type::new(Kind::Null)),
+            },
+            StoredVariable::Text { bytes, collation } => {
+                let c = Collation::by_id(collation).unwrap_or(Collation::DEFAULT);
+                let ty = Type::string(Kind::LongText, u32::MAX, c);
+                (Value::bytes(bytes), ty)
+            }
+        }
+    }
+}
+
+pub(crate) fn now_micros() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_micros() as i64)
+}
+
+pub(crate) fn unknown_database(name: &str) -> Error {
+    Error::new(1049, format!("Unknown database '{name}'"))
+}
+
+pub(crate) fn unknown_statement(name: &str, by: &str) -> Error {
+    Error::new(1243, format!("Unknown prepared statement handler ({name}) given to {by}"))
 }

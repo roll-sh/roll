@@ -1,7 +1,8 @@
 //! The value of a bound expression for a row.
 
 use crate::plan::{By, Compare, Expr, ExprKind};
-use mysql_types::{Env, Error, Row, Type, Value};
+use crate::userlocks::LockCall;
+use mysql_types::{Env, Error, Row, Type, Value, value};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -11,6 +12,8 @@ use std::sync::Arc;
 pub enum Stop {
     /// The answer of this subquery of the block is missing: run it, then evaluate again.
     Needs(usize),
+    /// A lock is to be taken or let go of: its answer is added to [`Scope::locks`].
+    Lock(LockCall, Option<String>, f64),
     Failed(Error),
 }
 
@@ -34,15 +37,25 @@ pub struct Scope<'a> {
     pub outer: &'a [Row],
     /// By subquery. The executor empties those that aren't `once` at each row.
     pub answers: &'a [Option<Answer>],
+    /// What the lock calls of this evaluation answered so far, in order, and how many were met again.
+    pub locks: &'a [Value],
+    pub locks_met: usize,
 }
 
 type Out<T = Value> = Result<T, Stop>;
 
 impl Scope<'_> {
     pub fn eval(&mut self, e: &Expr, row: &[Value]) -> Out {
+        match &e.kind {
+            ExprKind::Const(v) => Ok(v.clone()),
+            ExprKind::Slot(n) => Ok(row[*n].clone()),
+            _ => crate::walk::deeper(|| self.eval_here(e, row)),
+        }
+    }
+
+    fn eval_here(&mut self, e: &Expr, row: &[Value]) -> Out {
         Ok(match &e.kind {
-            ExprKind::Const(v) => v.clone(),
-            ExprKind::Slot(n) => row[*n].clone(),
+            ExprKind::Const(_) | ExprKind::Slot(_) => unreachable!("answered above"),
             ExprKind::Outer(up, n) => self.outer[self.outer.len() - up][*n].clone(),
             ExprKind::UserVar(name) => self.user_vars.get(name).map_or(Value::Null, |(v, _)| v.clone()),
             ExprKind::AssignUserVar(name, value) => {
@@ -109,6 +122,27 @@ impl Scope<'_> {
                     values.push(self.eval(a, row)?);
                 }
                 function.0.eval(&values, self.env)?
+            }
+            ExprKind::UserLock(call, args) => {
+                let met = self.locks_met;
+                self.locks_met += 1;
+                if let Some(v) = self.locks.get(met) {
+                    return Ok(v.clone());
+                }
+                let mut name = None;
+                let mut seconds = 0.0;
+                if let (LockCall::Sleep, Some(a)) = (call, args.first()) {
+                    let v = self.eval(a, row)?;
+                    seconds = if v.is_null() { -1.0 } else { mysql_types::cast::to_f64(&v, &a.ty, self.env)? };
+                } else if let Some(a) = args.first() {
+                    let v = self.eval(a, row)?;
+                    name = value::text(&v, &a.ty, &self.env.zone).map(|t| a.ty.charset().decode_lossy(&t).into_owned());
+                }
+                if let Some(a) = args.get(1) {
+                    let v = self.eval(a, row)?;
+                    seconds = mysql_types::cast::to_f64(&v, &a.ty, self.env)?;
+                }
+                return Err(Stop::Lock(*call, name, seconds));
             }
             ExprKind::Scalar(n) => {
                 let rows = self.answer(*n)?;

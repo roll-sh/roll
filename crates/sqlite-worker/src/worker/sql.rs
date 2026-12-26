@@ -245,7 +245,33 @@ impl Sql {
             return Err(refuse(ffi::SQLITE_READONLY, "attempt to write a readonly database"));
         }
         let before = unsafe { sys::total_changes64(self.db) };
-        let (mut rows, mut waiting, mut sent, mut first, mut truncated) = (vec![], 0, 0u64, true, false);
+        let mut rows = vec![];
+        let pulled = self.pull(p, s, b, readonly, &mut rows);
+        let (rows_read, entries) = unsafe { (sys::rows_read(p.0).max(0) as u64, if readonly { 0 } else { sys::index_rows(p.0).max(0) as u64 }) };
+        self.connection().cost.rows_read += rows_read;
+        let truncated = pulled?;
+        // (Ends a statement that has more rows, and commits what it wrote.)
+        let rc = unsafe { sys::reset(p.0) };
+        if rc != ffi::SQLITE_OK {
+            return Err(self.error(rc));
+        }
+        if !rows.is_empty() {
+            self.send(&FromWorker::Rows { rows, version: self.connection().version })?;
+        }
+        let changed = (unsafe { sys::total_changes64(self.db) } - before).max(0) as u64;
+        self.connection().cost.rows_written += changed + entries;
+        Ok(Ran {
+            changes: if changed > 0 { unsafe { sys::changes64(self.db) as u64 } } else { 0 },
+            last_insert_rowid: unsafe { sys::last_insert_rowid(self.db) },
+            rows_read,
+            rows_written: changed + entries,
+            truncated,
+        })
+    }
+
+    /// Step a statement to its end and send its rows, all but the last few. True: there were more than `b` lets through.
+    fn pull(&self, p: &Prepared, s: &Statement, b: &Bounds, readonly: bool, rows: &mut Vec<Vec<Value>>) -> Result<bool, SqlError> {
+        let (mut waiting, mut sent, mut first) = (0, 0u64, true);
         loop {
             let rc = self.step(p);
             if rc != ffi::SQLITE_ROW && rc != ffi::SQLITE_DONE {
@@ -258,7 +284,7 @@ impl Sql {
                 }
             }
             if rc == ffi::SQLITE_DONE {
-                break;
+                return Ok(false);
             }
             if !s.want_rows {
                 continue;
@@ -275,33 +301,15 @@ impl Sql {
                     }
                     return Err(refuse(ffi::SQLITE_TOOBIG, format!("the answer is larger than {} MB: ask for fewer rows", b.answer_bytes >> 20)));
                 }
-                truncated = true;
-                break;
+                return Ok(true);
             }
             rows.push(row);
             waiting += size;
             if waiting >= FRAME {
-                self.send(&FromWorker::Rows { rows: std::mem::take(&mut rows), version: self.connection().version })?;
+                self.send(&FromWorker::Rows { rows: std::mem::take(rows), version: self.connection().version })?;
                 waiting = 0;
             }
         }
-        let (rows_read, entries) = unsafe { (sys::rows_read(p.0).max(0) as u64, if readonly { 0 } else { sys::index_rows(p.0).max(0) as u64 }) };
-        // (Ends a statement that has more rows, and commits what it wrote.)
-        let rc = unsafe { sys::reset(p.0) };
-        if rc != ffi::SQLITE_OK {
-            return Err(self.error(rc));
-        }
-        if !rows.is_empty() {
-            self.send(&FromWorker::Rows { rows, version: self.connection().version })?;
-        }
-        let changed = (unsafe { sys::total_changes64(self.db) } - before).max(0) as u64;
-        Ok(Ran {
-            changes: if changed > 0 { unsafe { sys::changes64(self.db) as u64 } } else { 0 },
-            last_insert_rowid: unsafe { sys::last_insert_rowid(self.db) },
-            rows_read,
-            rows_written: changed + entries,
-            truncated,
-        })
     }
 
     fn row(&self, p: &Prepared) -> Result<Vec<Value>, SqlError> {

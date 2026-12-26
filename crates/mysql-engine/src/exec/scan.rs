@@ -10,9 +10,10 @@ use mysql_types::codec::{KeyPart, encode_key};
 use mysql_types::{Env, Error, Kind, Result, Row, Type, Value, cast};
 use std::collections::VecDeque;
 use std::ops::Bound;
+use std::sync::Arc;
 
-pub struct ScanCursor<'q> {
-    scan: &'q Scan,
+pub struct ScanCursor {
+    scan: Arc<Scan>,
     rows: Rows,
     base: Row,
     /// What is still to be read, in the order it is given.
@@ -26,8 +27,8 @@ enum Open {
     Locked(LockCursor),
 }
 
-impl<'q> ScanCursor<'q> {
-    pub async fn open(scan: &'q Scan, base: &Row, cx: &mut Cx<'_>, block: &mut Block<'q>) -> Result<ScanCursor<'q>> {
+impl ScanCursor {
+    pub async fn open(scan: Arc<Scan>, base: &Row, cx: &mut Cx<'_>, block: &mut Block) -> Result<ScanCursor> {
         let rows = Rows::new(scan.table.clone())?;
         let base = base.clone();
         let e = &rows.indexes[scan.index];
@@ -69,7 +70,7 @@ impl<'q> ScanCursor<'q> {
     }
 
     /// The next rows, at least one; `None` at the end.
-    pub async fn next(&mut self, cx: &mut Cx<'_>, block: &mut Block<'q>) -> Result<Option<Vec<Row>>> {
+    pub async fn next(&mut self, cx: &mut Cx<'_>, block: &mut Block) -> Result<Option<Vec<Row>>> {
         loop {
             cx.killer.check()?;
             let out = match &mut self.open {
@@ -79,7 +80,7 @@ impl<'q> ScanCursor<'q> {
                     continue;
                 }
                 Some(Open::Plain(c)) => {
-                    let batch = cx.killer.guard(c.next_batch()).await?.map_err(from_store)?;
+                    let batch = cx.killer.guard(std::pin::pin!(c.next_batch())).await?.map_err(from_store)?;
                     if batch.is_empty() {
                         self.open = None;
                         continue;
@@ -110,14 +111,15 @@ impl<'q> ScanCursor<'q> {
         }).map(Open::Locked).map_err(from_store)
     }
 
-    async fn plain(&self, batch: kv_store::Batch, cx: &mut Cx<'_>, block: &mut Block<'q>) -> Result<Vec<Row>> {
+    async fn plain(&self, batch: kv_store::Batch, cx: &mut Cx<'_>, block: &mut Block) -> Result<Vec<Row>> {
         let mut out = Vec::with_capacity(batch.len());
         let mut found = Vec::new();
         if self.scan.index != 0 && !self.scan.covering {
             let keys = batch.iter().map(|(k, v)| self.rows.key_of_entry(k, v).map(Bytes::from)).collect::<Result<Vec<_>>>()?;
-            found = cx.killer.guard(cx.tx.multi_get(&keys)).await?.map_err(from_store)?;
+            found = cx.killer.guard(std::pin::pin!(cx.tx.multi_get(&keys))).await?.map_err(from_store)?;
         }
-        for (n, (key, value)) in batch.iter().enumerate() {
+        for n in 0..batch.len() {
+            let (key, value) = (batch.key(n), batch.value(n));
             let mut row = self.base.clone();
             match found.get(n) {
                 Some(Some(stored)) => self.fill(stored, &mut row)?,
@@ -136,12 +138,12 @@ impl<'q> ScanCursor<'q> {
     }
 
     /// Rows one at a time: none is locked that nobody asks for.
-    async fn locked(&mut self, cx: &mut Cx<'_>, block: &mut Block<'q>) -> Result<Vec<Row>> {
+    async fn locked(&mut self, cx: &mut Cx<'_>, block: &mut Block) -> Result<Vec<Row>> {
         let lock = self.lock.expect("a locking scan");
         let mut out = Vec::new();
         while out.len() < BATCH {
             let Some(Open::Locked(c)) = &mut self.open else { unreachable!("a locking scan") };
-            let Some(entry) = cx.killer.guard(c.next()).await?.map_err(from_store)? else {
+            let Some(entry) = cx.killer.guard(std::pin::pin!(c.next())).await?.map_err(from_store)? else {
                 self.open = None;
                 break;
             };
@@ -153,7 +155,7 @@ impl<'q> ScanCursor<'q> {
                 // The entry is locked, and then its row, whatever the index has.
                 let key = self.rows.key_of_entry(&entry.key, &entry.value)?;
                 let found = cx.tx.get_locked(&self.rows.indexes[0].span, &key, mode(lock), on_locked(lock));
-                match cx.killer.guard(found).await?.map_err(from_store)? {
+                match cx.killer.guard(std::pin::pin!(found)).await?.map_err(from_store)? {
                     Some(stored) => self.fill(&stored, &mut row)?,
                     None => continue,
                 }

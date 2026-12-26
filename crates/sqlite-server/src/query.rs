@@ -1,6 +1,6 @@
 //! Plain JSON: one statement, or several as one transaction (docs/sqlite/http-api.md, "Query" and "SQL values").
 
-use crate::{BASE64, Config, Refused, S, Usage};
+use crate::{BASE64, Config, Refused, S};
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
@@ -143,12 +143,6 @@ pub struct QueryAnswer {
     pub ms: f64,
 }
 
-impl QueryAnswer {
-    pub fn usage(&self) -> Usage {
-        self.results.iter().fold(Usage::default(), |u, a| Usage { queries: u.queries + 1, rows_read: u.rows_read + a.ran.rows_read, rows_written: u.rows_written + a.ran.rows_written })
-    }
-}
-
 impl Serialize for QueryAnswer {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         #[derive(Serialize)]
@@ -206,9 +200,19 @@ impl IntoResponse for QueryError {
     }
 }
 
-/// Run a query on a connection of its own. What it answers is stored.
+/// Run a query on a connection of its own. What it answers is stored, SQLite's errors included: one may tell of a row that another
+/// connection wrote just now.
 pub async fn query(db: &Arc<Db>, q: Query, cfg: &Config) -> Result<QueryAnswer, QueryError> {
     let start = Instant::now();
+    let mut c = db.connect().await.map_err(Refused::from)?;
+    let answer = run(&mut c, q, cfg, start).await;
+    if matches!(answer, Ok(_) | Err(QueryError::Sql { .. })) {
+        c.settle().await.map_err(Refused::from)?;
+    }
+    Ok(QueryAnswer { results: answer?, ms: (start.elapsed().as_secs_f64() * 1e6).round() / 1e3 })
+}
+
+async fn run(c: &mut Conn, q: Query, cfg: &Config, start: Instant) -> Result<Vec<Answer>, QueryError> {
     let last = q.statements.len() - 1;
     let at = |statement: usize| {
         move |e: Error| match e {
@@ -216,7 +220,6 @@ pub async fn query(db: &Arc<Db>, q: Query, cfg: &Config) -> Result<QueryAnswer, 
             e => QueryError::Refused(e.into()),
         }
     };
-    let mut c = db.connect().await.map_err(at(0))?;
     let mut room = cfg.answer_bytes as u64;
     let until = start + cfg.statement_time;
     let bounds = |room| Bounds { read_only: q.read_only, time_ms: until.saturating_duration_since(Instant::now()).as_millis() as u64, answer_bytes: room, truncate: true };
@@ -239,12 +242,7 @@ pub async fn query(db: &Arc<Db>, q: Query, cfg: &Config) -> Result<QueryAnswer, 
     if q.transaction {
         c.execute(plain("COMMIT"), bounds(room)).await.map_err(at(last))?;
     }
-    settle(&c).await?;
-    Ok(QueryAnswer { results, ms: (start.elapsed().as_secs_f64() * 1e6).round() / 1e3 })
-}
-
-async fn settle(c: &Conn) -> Result<(), Refused> {
-    c.settle().await.map_err(Refused::from)
+    Ok(results)
 }
 
 pub(crate) async fn route(State(s): S, headers: HeaderMap, body: Body) -> Response {
@@ -252,9 +250,7 @@ pub(crate) async fn route(State(s): S, headers: HeaderMap, body: Body) -> Respon
         let (caller, _place) = s.admit(&headers).await?;
         let mut q = Query::parse(&s.body(body).await?)?;
         q.read_only |= caller.read_only;
-        let a = query(&caller.database.open().await?, q, &s.cfg).await?;
-        caller.database.used(a.usage());
-        Ok::<_, QueryError>(a)
+        query(&caller.database.open().await?, q, &s.cfg).await
     };
     match run.await {
         Ok(a) => ([(header::CACHE_CONTROL, "no-store")], axum::Json(a)).into_response(),

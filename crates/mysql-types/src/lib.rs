@@ -9,11 +9,14 @@
 //! - [`compare::Comparator`] (two types), [`compare::order`] (one type: sorting), [`compare::unify`]
 //!   (the type of a UNION's column).
 //! - [`codec`]: a row as bytes, and keys whose bytes sort as the values do.
-//! - [`func::resolve`]: functions and operators by name, bound to their arguments' types.
+//! - [`func::resolve`]: functions and operators by name, bound to their arguments' types;
+//!   [`func::cast_to`], [`func::using`] and [`func::collate`] for what has syntax of its own.
+//! - [`agg`]: aggregates and window functions.
 //!
 //! What roll hasn't got is an error (1235) that says so. Answers are compared with a MySQL 8.4.13's
 //! (`tests/server.rs`); nothing is taken from MySQL's source.
 
+pub mod agg;
 pub mod cast;
 pub mod charset;
 pub mod codec;
@@ -24,6 +27,7 @@ pub mod env;
 pub mod error;
 pub mod func;
 pub mod json;
+pub mod json_path;
 pub mod temporal;
 pub mod types;
 mod unicode;

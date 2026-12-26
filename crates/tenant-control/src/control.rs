@@ -1,0 +1,317 @@
+//! Making, changing, branching, restoring and deleting databases.
+
+use crate::catalog::no_such;
+use crate::{Catalog, DAY_MS, Database, Error, HISTORY_DAYS, MAX_HISTORY_DAYS, Page, Product, Result, Usage, check_name, random_name};
+use code_sql::now_ms;
+use roll_cluster::Cluster;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, OnceLock, Weak};
+use std::time::Duration;
+use tenant_log::{At, Log};
+
+pub type Fut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// What the product does with the data: the shared part never looks inside.
+pub trait Engine: Send + Sync + 'static {
+    /// Store a new, empty `tenant`, whose history is kept for `keep`.
+    fn create<'a>(&'a self, tenant: &'a str, keep: Duration) -> Fut<'a, Result<()>>;
+    /// Store `to` as `from` was at a moment. `from` may be in use, here or elsewhere.
+    fn branch<'a>(&'a self, from: &'a str, to: &'a str, at: At, keep: Duration) -> Fut<'a, Result<()>>;
+    /// Let database `id` go on this node: its requests end, and what it acknowledged is stored.
+    /// Nothing if it isn't open here.
+    fn close<'a>(&'a self, id: &'a str) -> Fut<'a, anyhow::Result<()>>;
+    fn is_open(&self, id: &str) -> bool;
+    /// Delete the product's own rows of a database that is gone for good (tokens, users).
+    fn forget(&self, c: &code_sql::Conn<'_>, id: &str) -> code_sql::Result<()>;
+}
+
+/// Told `(parent, branch)` of each branch made; an error undoes it.
+pub type OnBranch = Box<dyn Fn(&Database, &Database) -> std::result::Result<(), String> + Send + Sync>;
+
+/// Told the id of each database that is gone for good.
+pub type OnPurged = Box<dyn Fn(&str) + Send + Sync>;
+
+/// What a caller may set.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+pub struct Settings {
+    pub name: Option<String>,
+    pub history_days: Option<i64>,
+    pub protected: Option<bool>,
+}
+
+pub struct Control {
+    pub catalog: Catalog,
+    pub log: Arc<Log>,
+    pub usage: Arc<Usage>,
+    engine: Arc<dyn Engine>,
+    region: String,
+    cluster: OnceLock<Arc<Cluster>>,
+    on_branch: OnceLock<OnBranch>,
+    on_purged: OnceLock<OnPurged>,
+}
+
+/// How long a database may take to be made. One whose maker died before it was done is purged then.
+const MAKING_MS: i64 = 3_600_000;
+
+fn history(days: i64) -> Duration {
+    Duration::from_millis((days * DAY_MS) as u64)
+}
+
+impl Control {
+    /// `usage` is made first, from the same catalog, so that the engine can count in it.
+    pub fn new(catalog: Catalog, log: Arc<Log>, usage: Arc<Usage>, engine: Arc<dyn Engine>, region: &str) -> Arc<Self> {
+        Arc::new(Self { catalog, log, usage, engine, region: region.to_string(), cluster: OnceLock::new(), on_branch: OnceLock::new(), on_purged: OnceLock::new() })
+    }
+
+    pub fn product(&self) -> Product {
+        self.catalog.product()
+    }
+
+    pub fn region(&self) -> &str {
+        &self.region
+    }
+
+    pub fn engine(&self) -> &Arc<dyn Engine> {
+        &self.engine
+    }
+
+    /// Serve databases only while this node holds their leases. Once, before any request.
+    pub fn join(self: &Arc<Self>, cluster: Arc<Cluster>) {
+        if self.cluster.set(cluster.clone()).is_ok() {
+            tokio::spawn(crate::cluster::release_idle_leases(Arc::downgrade(self)));
+            tokio::spawn(crate::cluster::let_go_of_lost(Arc::downgrade(self), cluster.subscribe_ownership()));
+        }
+    }
+
+    pub fn cluster(&self) -> Option<&Arc<Cluster>> {
+        self.cluster.get()
+    }
+
+    /// Tell `f` of each branch made (rolld puts it in its parent's workspace project). Set once.
+    pub fn on_branch(&self, f: OnBranch) {
+        let _ = self.on_branch.set(f);
+    }
+
+    /// Tell `f` of each database purged (rolld takes it off its project). Set once.
+    pub fn on_purged(&self, f: OnPurged) {
+        let _ = self.on_purged.set(f);
+    }
+
+    fn check(&self, d: &Database) -> Result<()> {
+        check_name(&d.name)?;
+        if !(0..=MAX_HISTORY_DAYS).contains(&d.history_days) {
+            return Err(Error::Invalid(format!("history_days: 0 to {MAX_HISTORY_DAYS}")));
+        }
+        if d.protected && d.parent_id.is_some() {
+            return Err(Error::Invalid("protected: a branch is never protected".into()));
+        }
+        Ok(())
+    }
+
+    /// Make `d` with `data`. It is in the trash until its data is there, so one left half made by a
+    /// crash is purged like any deleted database, and nobody can use it before.
+    async fn make(&self, d: Database, data: impl Future<Output = Result<()>>) -> Result<Database> {
+        self.check(&d)?;
+        let now = now_ms();
+        self.catalog.insert(&Database { deleted_ms: Some(now), purge_ms: Some(now + MAKING_MS), ..d.clone() })?;
+        if let Err(e) = data.await {
+            self.purge(&d).await;
+            return Err(e);
+        }
+        Ok(d)
+    }
+
+    /// Give up on a database that was just made. What can't be undone now, housekeeping does.
+    async fn purge(&self, d: &Database) {
+        if let Err(e) = self.purge_now(d).await {
+            tracing::warn!(id = d.id, error = %e, "undoing a database that couldn't be made failed; it is purged later");
+        }
+    }
+
+    async fn purge_now(&self, d: &Database) -> Result<()> {
+        match self.log.delete(&d.tenant).await {
+            Ok(()) | Err(tenant_log::Error::NotFound(_)) => {}
+            Err(e) => return Err(e.into()),
+        }
+        self.catalog.forget(&d.id, |c| self.engine.forget(c, &d.id))?;
+        if let Some(f) = self.on_purged.get() {
+            f(&d.id);
+        }
+        Ok(())
+    }
+
+    fn new_row(&self, name: String, history_days: i64) -> Database {
+        let id = format!("{}{}", self.product().id_prefix, random_name(12));
+        Database {
+            tenant: format!("{}/{id}", self.product().name),
+            id,
+            name,
+            region: self.region.clone(),
+            parent_id: None,
+            parent_at_ms: None,
+            history_days,
+            protected: false,
+            size_bytes: 0,
+            created_ms: now_ms(),
+            last_used_ms: None,
+            deleted_ms: None,
+            purge_ms: None,
+        }
+    }
+
+    pub async fn create(&self, s: Settings) -> Result<Database> {
+        let name = s.name.ok_or_else(|| Error::Invalid("name: a database needs one".into()))?;
+        let mut d = self.new_row(name, s.history_days.unwrap_or(HISTORY_DAYS));
+        d.protected = s.protected.unwrap_or(false);
+        let (tenant, keep) = (d.tenant.clone(), history(d.history_days));
+        let d = self.make(d, async { self.engine.create(&tenant, keep).await }).await?;
+        self.catalog.undelete(&d.id)?;
+        Ok(d)
+    }
+
+    /// A copy of `d` as it was at `at_ms` (now without one), still in the trash.
+    async fn copy(&self, d: &Database, name: String, at_ms: Option<i64>) -> Result<Database> {
+        let mut b = self.new_row(name, d.history_days);
+        b.parent_id = Some(d.id.clone());
+        b.parent_at_ms = Some(at_ms.unwrap_or(b.created_ms));
+        b.size_bytes = d.size_bytes;
+        let (tenant, keep) = (b.tenant.clone(), history(b.history_days));
+        self.make(b, async { self.engine.branch(&d.tenant, &tenant, at_ms.map_or(At::Now, At::Ms), keep).await }).await
+    }
+
+    /// A new database with what `id` held at `at_ms`. No data is copied.
+    pub async fn branch(&self, id: &str, name: Option<String>, at_ms: Option<i64>) -> Result<Database> {
+        let d = self.catalog.live(id)?;
+        let b = self.copy(&d, name.unwrap_or_else(|| suffixed(&d.name, "-branch")), at_ms).await?;
+        if let Some(Err(e)) = self.on_branch.get().map(|f| f(&d, &b)) {
+            self.purge(&b).await;
+            return Err(Error::Internal(anyhow::anyhow!("the branch couldn't go in its parent's project, so it wasn't made: {e}")));
+        }
+        self.catalog.undelete(&b.id)?;
+        Ok(b)
+    }
+
+    /// Put database `id` back to what it held at `at_ms`. Answers it, and the id of the deleted
+    /// database that holds what it was. Runs on its owner.
+    pub async fn restore(&self, id: &str, at_ms: i64) -> Result<(Database, String)> {
+        let d = self.catalog.live(id)?;
+        let copy = self.copy(&d, suffixed(&d.name, "-before-restore"), Some(at_ms)).await?;
+        // At home beside it, so that who may undelete it can.
+        let placed = self.on_branch.get().map_or(Ok(()), |f| f(&d, &copy)).map_err(|e| Error::Internal(anyhow::anyhow!("nothing was restored: {e}")));
+        let swapped = placed.and_then(|()| self.catalog.swap(&d, &copy));
+        if !matches!(swapped, Ok(true)) {
+            self.purge(&copy).await;
+            return swapped.and(Err(Error::Busy(format!("{} was changed by another restore just now; look at it, then try again", d.name))));
+        }
+        // It is done: from here on requests find the restored data. Whoever still has the old open
+        // lets it go: this node now, and one that wrongly believes it owns the database when it
+        // next writes, since opening the old data here refuses it.
+        if let Err(e) = self.engine.close(&d.id).await {
+            tracing::warn!(id, error = %e, "closing a database after its restore failed");
+        }
+        if self.cluster().is_some() {
+            let fenced = async { self.log.open(&d.tenant).await?.tenant.close().await };
+            if let Err(e) = fenced.await {
+                tracing::warn!(id, error = %e, "taking over what a database was before its restore failed");
+            }
+        }
+        Ok((self.catalog.live(id)?, copy.id))
+    }
+
+    /// The oldest moment `d` can be restored to.
+    pub async fn restorable_from_ms(&self, d: &Database) -> Result<i64> {
+        Ok(self.log.oldest_ms(&d.tenant).await?)
+    }
+
+    pub async fn update(&self, id: &str, s: Settings) -> Result<Database> {
+        let old = self.catalog.live(id)?;
+        let mut d = old.clone();
+        d.name = s.name.unwrap_or(d.name);
+        d.history_days = s.history_days.unwrap_or(d.history_days);
+        d.protected = s.protected.unwrap_or(d.protected);
+        self.check(&d)?;
+        if d.history_days != old.history_days {
+            self.log.set_retention(&d.tenant, history(d.history_days)).await?;
+        }
+        self.catalog.update(&d)?;
+        Ok(d)
+    }
+
+    /// To the trash. Its credentials are refused from here on. Runs on its owner.
+    pub async fn delete(&self, id: &str) -> Result<Database> {
+        self.catalog.live(id)?;
+        self.catalog.delete(id)?;
+        self.engine.close(id).await?;
+        self.catalog.find(id)?.ok_or_else(|| no_such(id))
+    }
+
+    pub fn undelete(&self, id: &str) -> Result<Database> {
+        let d = self.catalog.find(id)?.ok_or_else(|| no_such(id))?;
+        if d.deleted_ms.is_none() {
+            return Err(Error::conflict("not_deleted", format!("{} isn't deleted", d.name)));
+        }
+        if !self.catalog.undelete(id)? {
+            return Err(no_such(id));
+        }
+        self.catalog.live(id)
+    }
+
+    pub fn branches(&self, id: &str) -> Result<Vec<Database>> {
+        self.catalog.live(id)?;
+        Ok(self.catalog.list(&Page { parent: Some(id.to_string()), ..Default::default() }, 200, |_| true)?.0)
+    }
+
+    /// Before the process ends: what databases did is written. What they acknowledged is stored.
+    pub async fn shutdown(&self) {
+        self.usage.flush().await;
+    }
+
+    /// Purge what has been in the trash long enough, and collect garbage if anything was written.
+    /// Asks only the catalog when there is nothing to do.
+    pub async fn housekeeping(&self) -> Result<()> {
+        loop {
+            let due = self.catalog.due(100)?;
+            if due.is_empty() {
+                break;
+            }
+            for d in &due {
+                self.purge_now(d).await?;
+            }
+        }
+        if self.catalog.garbage_due()? {
+            let objects = self.log.collect_garbage().await?;
+            self.catalog.mark("garbage")?;
+            tracing::info!(product = self.product().name, objects, "garbage collected");
+        }
+        Ok(())
+    }
+}
+
+/// [`Control::housekeeping`] of both products every hour, on one node of a cluster and one after
+/// the other: they share the log whose garbage they collect.
+pub fn spawn_housekeeping(controls: Vec<Arc<Control>>) {
+    let controls: Vec<Weak<Control>> = controls.iter().map(Arc::downgrade).collect();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+            for c in &controls {
+                let Some(c) = c.upgrade() else { return };
+                if let Some(cluster) = c.cluster().cloned()
+                    && !tokio::task::spawn_blocking(move || cluster.singleton("databases-housekeeping")).await.unwrap_or(false)
+                {
+                    break;
+                }
+                if let Err(e) = c.housekeeping().await {
+                    tracing::warn!(product = c.product().name, error = %e, "housekeeping failed; trying again in an hour");
+                }
+            }
+        }
+    });
+}
+
+/// `name` with `suffix`, cut to a name's length.
+fn suffixed(name: &str, suffix: &str) -> String {
+    let keep = name.len().min(63 - suffix.len());
+    format!("{}{suffix}", &name[..keep])
+}

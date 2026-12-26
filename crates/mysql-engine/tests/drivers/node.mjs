@@ -1,6 +1,6 @@
 // mysql2 (node): text and binary protocol, pool, errors, streaming, multiple statements, big packets.
 import mysql from 'mysql2/promise'; import raw from 'mysql2';
-const [host, port, database] = process.argv.slice(2), at = { host, port: +port, user: 'driver', password: 'p@ss:w/ord', database };
+const [host, port, database] = process.argv.slice(2), at = { host, port: +port, user: 'driver', password: 'p@ss:w/ord', database, allowPublicKeyRetrieval: true }; // (From 3.2x on it refuses to ask for the RSA key without this or TLS.)
 const show = (name, v) => console.log(name, JSON.stringify(v, (k, x) => typeof x === 'bigint' ? `${x}n` : x?.type === 'Buffer' ? 'hex:' + Buffer.from(x.data).toString('hex') : x));
 const err = async (name, f) => { try { await f(); show(name, 'no error'); } catch (e) { show(name, [e.errno, e.sqlState, e.code, e.message]); } };
 await err('wrong password', () => mysql.createConnection({ ...at, password: 'no' })); await err('unknown database', () => mysql.createConnection({ ...at, database: 'nope' }));

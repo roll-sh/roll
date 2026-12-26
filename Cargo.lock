@@ -6160,8 +6160,20 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "code-sql",
+ "hex",
  "mysql-server",
+ "pg-storage",
+ "roll-auth",
+ "roll-crypto",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tenant-control",
+ "tenant-log",
  "tokio",
+ "tower",
+ "tracing",
 ]
 
 [[package]]
@@ -6174,10 +6186,17 @@ dependencies = [
  "futures",
  "kv-store",
  "mysql-parser",
+ "mysql-proto",
+ "mysql-server",
  "mysql-types",
  "mysql_async",
+ "object_store",
+ "pg-storage",
  "serde",
  "serde_json",
+ "stacker",
+ "tempfile",
+ "tenant-log",
  "tokio",
 ]
 
@@ -6207,17 +6226,25 @@ name = "mysql-server"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "bytes",
  "futures",
+ "hex",
+ "kv-store",
  "libc",
  "mysql-engine",
  "mysql-proto",
+ "mysql-types",
  "mysql_async",
+ "object_store",
  "parking_lot",
+ "pg-storage",
  "rcgen",
  "roll-crypto",
  "roll-tls",
+ "serde_json",
  "tempfile",
+ "tenant-log",
  "tokio",
  "tokio-rustls 0.26.6",
  "tokio-util",
@@ -6232,8 +6259,12 @@ dependencies = [
  "bytes",
  "chrono",
  "chrono-tz",
+ "crc32fast",
+ "flate2",
  "memchr",
  "miniz_oxide 0.9.1",
+ "regex",
+ "roll-crypto",
 ]
 
 [[package]]
@@ -9585,6 +9616,7 @@ dependencies = [
  "mq-stomp",
  "mq-storage",
  "mq-stream",
+ "mysql-control",
  "mysql_async",
  "nosql-alternator",
  "nosql-control",
@@ -9642,9 +9674,12 @@ dependencies = [
  "search-store",
  "serde",
  "serde_json",
+ "sqlite-control",
  "stream-broker",
  "tasks",
  "tempfile",
+ "tenant-control",
+ "tenant-log",
  "tiberius",
  "tokio",
  "tokio-postgres",
@@ -11268,8 +11303,22 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "code-sql",
+ "hex",
+ "pg-storage",
+ "roll-auth",
+ "roll-cluster",
+ "roll-crypto",
+ "rusqlite",
+ "serde",
+ "serde_json",
  "sqlite-server",
+ "tempfile",
+ "tenant-control",
+ "tenant-log",
  "tokio",
+ "tower",
+ "tracing",
 ]
 
 [[package]]
@@ -11759,6 +11808,28 @@ dependencies = [
  "once_cell",
  "rustix 1.1.5",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "tenant-control"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "code-sql",
+ "parking_lot",
+ "pg-storage",
+ "roll-auth",
+ "roll-cluster",
+ "roll-crypto",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tenant-log",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

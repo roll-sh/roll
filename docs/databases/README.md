@@ -48,6 +48,8 @@ Each has a test that measures it: "The budget" below.
                     pg_storage::Objects            object storage (S3, or a directory)
 ```
 
+- `tenant-control` is what the two control planes share: the catalog, the trash, branches, restore,
+  usage and leases. It knows neither product: each is a `tenant_control::Engine` to it.
 - `tenant-log` knows neither product: payloads and a manifest's `state` are bytes to it.
 - A crate depends only on those under it. The two products don't depend on each other.
 - No crate here depends on `pg-engine`: its store writes to local disk only (2026-12-26), and its
@@ -100,7 +102,8 @@ levels (`level 0` a run a flush, then one run a level, ten times as large each).
   being taken over, so the first row takes three round trips (up to 64 tables, about 2 GB stored; one
   more beyond).
 - **A transaction over 8 MiB** spills to sorted files on the node. At commit they are merged into
-  tables, uploaded, and named by a small frame; it's acknowledged when the manifest has them.
+  tables and uploaded, the manifest refers to them (`Tenant::advance_kept`), and then a small frame
+  names them.
 - **Locks are InnoDB's**, in memory: `tests/locks/recorded.txt` is what a real 8.4.13 answered to
   66 scenarios, and the test compares. Known to differ: less is locked where InnoDB's locks come
   from deleted index entries (REPLACE, and gaps inherited from a rolled back insert).
@@ -140,3 +143,35 @@ that died at once take 127 ms and share one fence. If 2 in 100 uploads take 250 
 - Unsupported SQL is an error that says so, never a wrong answer.
 - Every length or count from a peer is bounded by the bytes present.
 - Tests: one for each behaviour people rely on; answers compared with the real SQLite or MySQL.
+
+## What it costs, and proposed prices
+
+**The prices are proposed, not decided.** They are `tenant_control::PRICING`, and every answer that
+carries them says `"proposed": true`. Nothing is billed yet: the products count usage by database and
+day, and don't report it to billing.
+
+| | Proposed | What roll pays for it (us-east-1, list) |
+| --- | --- | --- |
+| Storage | $0.25 per GB-month | S3 Standard $0.023 per GB-month |
+| Rows written | $1.00 per million | the log's uploads, and merging |
+| Rows read | $0.001 per million | CPU, and reads that miss the caches |
+
+- **Storage.** A GB of data is more than a GB stored: its history, and layers not merged yet. At twice
+  the data, a GB costs roll $0.046 a month, so the price covers it 5 times.
+- **Rows written.** Uploads are shared by the node, at most `1000 / min_gap` = 20 a second, so a node
+  that commits without a break pays 20 × 3,600 × 730 × $0.005 / 1,000 = **$263 a month**, whatever
+  the traffic. 100 rows a second across all its databases (263 million a month) bring that in.
+- **What loses money** is one database alone on a node that commits one row at a time, slower than the
+  gap: a commit is then an upload of its own, $5.00 per million for $1.00. At most it loses 80% of the
+  $263 above. If that turns out to be common, count a commit as at least 5 rows written.
+- **Waking** a database is 2 writes of its manifest, one upload of the log and about 4 reads:
+  3 × $0.005 / 1,000 + 4 × $0.0004 / 1,000 = $0.0166 per thousand. Not charged. One woken every
+  minute of a month costs $0.73, which is why a free database needs a limit on wakes before it's
+  offered.
+- **Rows read.** A core that scans a million rows a second costs about $0.04 an hour, $0.000011 per
+  million; the rest is for reads from object storage: at 100 rows a block, a million rows read one
+  block at a time is 10,000 GETs, $0.004. That case costs more than its price. Caches and scans in
+  order (many blocks a request) are what keep it rare; it has to be measured before the price is
+  decided.
+
+This is arithmetic from the design. `tenant-log`'s cost example prints what is really uploaded.

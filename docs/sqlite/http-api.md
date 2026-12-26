@@ -57,6 +57,10 @@ both databases share is [docs/databases/README.md](../databases/README.md).
 | `GET /v1/sqlite/databases/{id}/dump?format=` | `sqlite` (default) or `sql` | the database, streamed: `application/vnd.sqlite3`, or `application/sql` |
 | `POST /v1/sqlite/databases/{id}/import` | a SQLite file (`application/vnd.sqlite3`, into a database without tables only) or SQL text (`application/sql`) | `{ "size_bytes": number }`. All of it or nothing |
 
+**Usage** counts every statement, those that fail and those that run out of time too. One whose client
+leaves counts a row for each microsecond it ran. A SQLite file that is dumped or imported counts 40
+rows for each of its 4 KiB pages.
+
 Creating a branch or a database is instant: a row, and one small object.
 
 **Restoring** keeps what the database held before as a deleted database of its own, named
@@ -239,6 +243,6 @@ The actions are roll-access's (docs/permissions.md). A member of a database's pr
 | --- | --- |
 | `read` | the lists, one database, its branches, token list, usage and schema; `query` with `read_only: true`; `dump` |
 | `write` | create, branch, change, undelete, `import`; any other `query` |
-| `delete` | delete, restore; a `query` that says `DROP` |
-| `reveal` | make a token. Creating a database or a branch answers its first token only to a caller who may `reveal` too: for another, `auth.token` is `"redacted"` |
+| `delete` | delete, restore; a `query` that says `DROP`; `import` of SQL text (with `write`) |
+| `reveal` | make a token (one with full access needs `write` too). Creating a database or a branch answers its first token only to a caller who may `reveal` too: for another, `auth.token` is `"[redacted]"` |
 | `admin` | revoke a token; `protected` |

@@ -1445,7 +1445,7 @@ impl Resources for RollResources {
                 })
                 .await
             }
-            LinkKind::Bucket | LinkKind::Stream | LinkKind::Nosql | LinkKind::Search | LinkKind::Queue => match self.provided(kind, r#ref, None, Default::default()).await? {
+            LinkKind::Bucket | LinkKind::Stream | LinkKind::Nosql | LinkKind::Search | LinkKind::Queue | LinkKind::Sqlite | LinkKind::Mysql => match self.provided(kind, r#ref, None, Default::default()).await? {
                 Some(p) => Ok(p.vars),
                 None => anyhow::bail!("links to {} aren't wired on this node yet", kind.as_str()),
             },
@@ -1500,7 +1500,7 @@ impl Resources for RollResources {
             // Kept (sealed, as every link's) with its token: the tenant's routes take its own keys.
             return Ok(Some(apps_control::integrations::Minted { vars: vec![("ROLL_TASKS_TOKEN".into(), token.to_string())], kept: serde_json::json!({ "tasks_key": id, "token": token }).to_string() }));
         }
-        if !matches!(kind, LinkKind::Bucket | LinkKind::Stream | LinkKind::Nosql | LinkKind::Search | LinkKind::Queue) {
+        if !matches!(kind, LinkKind::Bucket | LinkKind::Stream | LinkKind::Nosql | LinkKind::Search | LinkKind::Queue | LinkKind::Sqlite | LinkKind::Mysql) {
             return Ok(None);
         }
         // Its options (a search key's indices and access) go to the product's provider as roll

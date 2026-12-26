@@ -12,13 +12,15 @@
 //!   ([`Session::sleep`]) and its buffers go; once no session of a database is awake it unloads
 //!   ([`Config::unload_after`]). The next command wakes both. `COM_PING`, and the `SELECT 1` pools
 //!   ask instead, are answered asleep.
-//! - **The engine** is behind [`Engine`], [`Database`] and [`Session`]; what it answers it writes
-//!   to [`Results`], whose [`Results::room`] waits for a slow reader.
+//! - **The engine** is behind [`Engine`], [`Database`] and [`Session`], which [`Mysql`] implements
+//!   with `mysql-engine`; what it answers it writes to [`Results`], whose [`Results::room`] waits for
+//!   a slow reader.
 
 mod conn;
 pub mod engine;
 mod io;
 mod login;
+mod mysql;
 mod node;
 mod peers;
 mod results;
@@ -28,7 +30,8 @@ pub use conn::End;
 pub use engine::{Database, Engine, Field, Prepared, Session, Settings, SqlError, Start};
 pub use io::{Io, Stream};
 pub use login::identify;
+pub use mysql::{Mysql, Served};
 pub use node::{Account, Catalog, Config, Lease, Node, OpenError, Owner, Refused, Tenure, tls_acceptor};
 pub use peers::{Connections, Peer};
-pub use results::{Gone, LocalFile, Results};
+pub use results::{Gone, Results};
 pub use resume::Resume;
