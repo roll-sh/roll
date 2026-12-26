@@ -213,7 +213,9 @@ own commits):
 | `ADD KEY (m), LOCK=EXCLUSIVE` | 13 s | 8, 35 MB | 10 MB | 13 s |
 | `MODIFY m BIGINT` (a copy, with four indexes) | 77 s | 1,553, 74 MB | 55 MB | 0.56 s |
 
-These are the first numbers, and too slow for a copy: where the time goes is to be looked at.
+MySQL 8.4.13 on the same machine, with nobody else writing and a transaction log on its disk, took 4.5 s for `ADD KEY`,
+4.7 s for `ADD UNIQUE` and 45 s for `MODIFY`. The index build is the one to improve: a profile of 300,000 rows has 1.5 s of
+processor time in 5 s, 43% of it in the store's sorting of what is loaded, 23% in freeing memory.
 `cargo run --release -p mysql-server --example busy -- alter` measures it again.
 
 ## What a node gives away
@@ -251,6 +253,25 @@ an owner or a database.
 
 A statement gives its thread back every 5 ms of work, and sorts of more than 2,000 rows run beside the threads that
 serve connections. One call of a function isn't divided. `max_execution_time` and its hint end a `SELECT` (3024).
+
+Under load (`busy -- mixed`): 64 connections for a minute on 200,000 rows, half of what they ask point reads, the rest
+sorted reads of 100 rows, joins, aggregates of 5,000 rows, and 28% writes, each its own commit:
+
+| | Half take less than | 99% less than | Longest |
+| --- | ---: | ---: | ---: |
+| Point read | 24 ms | 184 ms | 528 ms |
+| 100 rows by an index, sorted; a join of 100 rows | 25 ms, 26 ms | 220 ms, 264 ms | 674 ms |
+| Aggregate of 5,000 rows | 120 ms | 692 ms | 1,289 ms |
+| Insert, update by key, delete | 107 ms | 400 ms | 708 ms |
+
+That is 980 statements a second, which says more of the test machine than of the engine: clients and server share four
+processors there, of which a busy loop gets 65 to 87%, and one `send` with its `recv` takes 50 to 100 µs. In a profile of the same
+load (2,117 samples) 64% is `send` and `recv`, the clients' among them, and 27% the engine, about 50 µs of processor
+time a statement. Reads alone are no faster, so writes don't hold them up. On hardware of its own it wasn't measured.
+
+The longest that one statement kept a thread there (`busy -- holds`) was 0.05 to 0.25 s for sorts, joins, groups,
+windows, changes of all rows and ALTER TABLE, with the machine's own pauses in it; a `MATCH` that finds every one of
+200,000 rows kept it 1.0 s, and `MD5(REPEAT('a', 50000000))` 0.24 s.
 
 `cargo run --release -p mysql-server --example bench`, on a shared 4 vCPU cloud machine with the client in the same
 process and object storage in memory (26 December 2026). The machine is noisy: the same point read had a median of 207 µs
