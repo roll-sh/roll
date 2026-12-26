@@ -554,7 +554,7 @@ fn field_format(f: &FieldInfo, format: Option<&str>, numeric_type: Option<&str>)
                 Some(p) => Some(Arc::new(
                     match &f.date_format {
                         Some(d) => d.derive(p),
-                        None => crate::time::DateFormatter::new(p),
+                        None => crate::time::DateFormatter::of_request(p),
                     }
                     .map_err(EsError::illegal_argument)?,
                 )),

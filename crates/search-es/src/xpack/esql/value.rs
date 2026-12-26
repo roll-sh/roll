@@ -944,7 +944,7 @@ pub fn scalar(name: &str, args: &[V], arg_types: &[DataType]) -> Option<EsResult
         "date_format" => {
             let (fmt, ms) = if args.len() == 2 { (args[0].to_text(), args[1].as_i64()) } else { ("strict_date_optional_time".to_string(), a0.as_i64()) };
             let Some(ms) = ms else { return Some(Ok(V::Null)) };
-            match crate::time::DateFormatter::new(&fmt) {
+            match crate::time::DateFormatter::of_request(&fmt) {
                 Ok(f) => V::Str(f.format_millis(ms)),
                 Err(e) => return Some(Err(EsError::illegal_argument(e))),
             }
@@ -954,7 +954,7 @@ pub fn scalar(name: &str, args: &[V], arg_types: &[DataType]) -> Option<EsResult
             if s.is_null() {
                 V::Null
             } else {
-                match crate::time::DateFormatter::new(&fmt).ok().and_then(|f| f.parse_millis(&s.to_text()).ok()) {
+                match crate::time::DateFormatter::of_request(&fmt).ok().and_then(|f| f.parse_millis(&s.to_text()).ok()) {
                     Some(ms) => V::Date(ms),
                     None => V::Null,
                 }

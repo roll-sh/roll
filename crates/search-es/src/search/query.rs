@@ -922,7 +922,7 @@ impl<'a> QueryCtx<'a> {
             Q::Kql(k) => self.to_query(&super::kql::rewrite(self, k)?),
             Q::Wrapper(w) => {
                 let v = crate::json::parse(&w.source)?.unwrap_or(Value::Null);
-                let (inner, _) = crate::query::parse_query(&v, None, &[])?;
+                let (inner, _) = crate::query::parse_query_at(w.depth, &v, None, &[])?;
                 self.to_query(&inner)
             }
             other => super::extra::to_query(self, other),

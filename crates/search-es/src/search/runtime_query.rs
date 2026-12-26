@@ -93,7 +93,7 @@ fn geo_exact(f: &RtField) -> EsError {
 /// math against the request's `now`.
 fn date_millis(ctx: &QueryCtx, f: &RtField, v: &Value, format: Option<&str>, zone: Option<&crate::time::Zone>, round_up: bool) -> EsResult<i64> {
     let fmt = match format {
-        Some(p) => Arc::new(crate::time::DateFormatter::new(p).map_err(EsError::illegal_argument)?),
+        Some(p) => Arc::new(crate::time::DateFormatter::of_request(p).map_err(EsError::illegal_argument)?),
         None => f.format.clone(),
     };
     let text = match v {

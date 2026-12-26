@@ -13,6 +13,7 @@
 //! both fit.
 
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike};
+use std::rc::Rc;
 
 /// A UTC instant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -317,7 +318,11 @@ enum Tok {
     ZoneId,
     /// `{Z}`: any zone or offset (parsing); prints like `XXX`.
     AnyZone,
-    Optional(Vec<Tok>),
+    /// `[`: an optional section, up to its `OptionalEnd` at this index. Sections lie flat among the
+    /// tokens, so one inside many others needs no deeper stack to read, print or drop.
+    Optional(usize),
+    /// `]`
+    OptionalEnd,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -325,6 +330,14 @@ enum OffsetMinutes {
     /// `+HH` or `+HHMM` (X).
     Optional,
     Required,
+}
+
+/// The longest pattern a request may bring, its alternatives (`||`) included.
+const MAX_REQUEST_PATTERN: usize = 4096;
+
+/// Whether a request's pattern is longer than one may be. Stored patterns have no such limit.
+pub fn pattern_too_long(pattern: &str) -> Option<String> {
+    pattern.chars().nth(MAX_REQUEST_PATTERN).map(|_| format!("Date pattern is longer than {MAX_REQUEST_PATTERN} characters"))
 }
 
 const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
@@ -338,7 +351,9 @@ fn compile_pattern(p: &str, lenient: bool) -> Result<Vec<Tok>, String> {
 /// `iso`: week letters mean ISO weeks (the named `week*` formats are built on `IsoFields`).
 fn compile_pattern_in(p: &str, lenient: bool, iso: bool) -> Result<Vec<Tok>, String> {
     let chars: Vec<char> = p.chars().collect();
-    let mut stack: Vec<Vec<Tok>> = vec![Vec::new()];
+    let mut toks: Vec<Tok> = Vec::new();
+    // where the open sections begin
+    let mut open: Vec<usize> = Vec::new();
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
@@ -358,7 +373,7 @@ fn compile_pattern_in(p: &str, lenient: bool, iso: bool) -> Result<Vec<Tok>, Str
                 "Y" => Tok::Num { field: Field::Year, min: 4, max: 4, signed: true },
                 _ => return Err("Pattern includes reserved character: '{'".into()),
             };
-            stack.last_mut().unwrap().push(tok);
+            toks.push(tok);
             i = end.unwrap() + 1;
             continue;
         }
@@ -368,7 +383,7 @@ fn compile_pattern_in(p: &str, lenient: bool, iso: bool) -> Result<Vec<Tok>, Str
                 n += 1;
             }
             let tok = letter_token(c, n, lenient, iso)?;
-            stack.last_mut().unwrap().push(tok);
+            toks.push(tok);
             i += n;
             continue;
         }
@@ -394,33 +409,34 @@ fn compile_pattern_in(p: &str, lenient: bool, iso: bool) -> Result<Vec<Tok>, Str
                 if lit.is_empty() && j == i + 1 {
                     lit.push('\'');
                 }
-                stack.last_mut().unwrap().push(Tok::Lit(lit));
+                toks.push(Tok::Lit(lit));
                 i = j + 1;
             }
             '[' => {
-                stack.push(Vec::new());
+                open.push(toks.len());
+                toks.push(Tok::Optional(0));
                 i += 1;
             }
             ']' => {
-                if stack.len() == 1 {
+                let Some(at) = open.pop() else {
                     return Err("Pattern invalid as it contains ] without previous [".into());
-                }
-                let inner = stack.pop().unwrap();
-                stack.last_mut().unwrap().push(Tok::Optional(inner));
+                };
+                toks[at] = Tok::Optional(toks.len());
+                toks.push(Tok::OptionalEnd);
                 i += 1;
             }
             '#' | '}' => return Err(format!("Pattern includes reserved character: '{c}'")),
             _ => {
-                stack.last_mut().unwrap().push(Tok::Lit(c.to_string()));
+                toks.push(Tok::Lit(c.to_string()));
                 i += 1;
             }
         }
     }
-    while stack.len() > 1 {
-        let inner = stack.pop().unwrap();
-        stack.last_mut().unwrap().push(Tok::Optional(inner));
+    while let Some(at) = open.pop() {
+        toks[at] = Tok::Optional(toks.len());
+        toks.push(Tok::OptionalEnd);
     }
-    Ok(stack.pop().unwrap())
+    Ok(toks)
 }
 
 fn letter_token(c: char, n: usize, lenient: bool, iso: bool) -> Result<Tok, String> {
@@ -841,10 +857,18 @@ impl DateFormatter {
         Ok(DateFormatter { pattern: pattern.to_string(), alts, locale: DateLocale::Root })
     }
 
+    /// [`DateFormatter::new`] of a pattern that a request brings.
+    pub fn of_request(pattern: &str) -> Result<DateFormatter, String> {
+        match pattern_too_long(pattern) {
+            Some(e) => Err(e),
+            None => DateFormatter::new(pattern),
+        }
+    }
+
     /// A request's `format` over a date field with this formatter: the pattern in the field's
     /// locale (`DateFieldType.docValueFormat`).
     pub fn derive(&self, pattern: &str) -> Result<DateFormatter, String> {
-        DateFormatter::new(pattern).map(|f| f.with_locale(self.locale))
+        DateFormatter::of_request(pattern).map(|f| f.with_locale(self.locale))
     }
 
     /// `DateFormatter.withLocale`.
@@ -1085,9 +1109,54 @@ fn parse_epoch(alt: &Alt, text: &str) -> Option<Instant> {
     Some(Instant { secs, nanos: n })
 }
 
+/// An optional section being read: where it ends, and what holds again when it doesn't match.
+struct OpenSection {
+    end: usize,
+    pos: usize,
+    before: Rc<Parsed>,
+}
+
 /// Matches tokens at `pos`, returning the end position, or the index where matching failed
 /// (java-time's error index: the start of the token that didn't match).
 fn match_toks(toks: &[Tok], s: &[u8], mut pos: usize, p: &mut Parsed, locale: DateLocale) -> Result<usize, usize> {
+    let mut open: Vec<OpenSection> = Vec::new();
+    // What `p` holds, shared by the sections that begin before anything more is read into it.
+    let mut held: Option<Rc<Parsed>> = None;
+    let mut i = 0;
+    loop {
+        let run = toks[i..].iter().take_while(|t| !matches!(t, Tok::Optional(_) | Tok::OptionalEnd)).count();
+        match match_run(&toks[i..i + run], s, pos, p, locale) {
+            Ok(end) => {
+                if run > 0 {
+                    held = None;
+                }
+                pos = end;
+                i += run;
+                match toks.get(i) {
+                    Some(Tok::Optional(end)) => {
+                        let before = held.get_or_insert_with(|| Rc::new(clone_parsed(p))).clone();
+                        open.push(OpenSection { end: *end, pos, before });
+                    }
+                    Some(_) => {
+                        open.pop();
+                    }
+                    None => return Ok(pos),
+                }
+            }
+            Err(at) => {
+                let Some(section) = open.pop() else { return Err(at) };
+                *p = clone_parsed(&section.before);
+                held = Some(section.before);
+                pos = section.pos;
+                i = section.end;
+            }
+        }
+        i += 1;
+    }
+}
+
+/// [`match_toks`] of tokens without a section among them.
+fn match_run(toks: &[Tok], s: &[u8], mut pos: usize, p: &mut Parsed, locale: DateLocale) -> Result<usize, usize> {
     for (i, t) in toks.iter().enumerate() {
         let at = pos;
         match t {
@@ -1207,17 +1276,7 @@ fn match_toks(toks: &[Tok], s: &[u8], mut pos: usize, p: &mut Parsed, locale: Da
                 }
                 pos += len;
             }
-            Tok::Optional(inner) => {
-                let snapshot = std::mem::take(p);
-                let mut trial = Parsed { ..clone_parsed(&snapshot) };
-                match match_toks(inner, s, pos, &mut trial, locale) {
-                    Ok(end) => {
-                        *p = trial;
-                        pos = end;
-                    }
-                    Err(_) => *p = snapshot,
-                }
-            }
+            Tok::Optional(_) | Tok::OptionalEnd => {}
         }
     }
     Ok(pos)
@@ -1760,7 +1819,7 @@ fn print_toks(toks: &[Tok], local: NaiveDateTime, off: i32, zone: &Zone, locale:
                 Zone::Offset(0) => out.push('Z'),
                 Zone::Offset(o) => print_offset(out, *o, true, true, OffsetMinutes::Required),
             },
-            Tok::Optional(inner) => print_toks(inner, local, off, zone, locale, out),
+            Tok::Optional(_) | Tok::OptionalEnd => {}
         }
     }
 }
@@ -1971,6 +2030,22 @@ mod tests {
 
     fn ms(f: &str, s: &str) -> i64 {
         DateFormatter::new(f).unwrap().parse_millis(s).unwrap_or_else(|e| panic!("{f} {s}: {e}"))
+    }
+
+    #[test]
+    fn optional_sections_give_back_what_they_read() {
+        let day = |f: &str, s: &str| DateFormatter::new(f).unwrap().parse(s, None, false).map(|i| i.millis());
+        let f = "yyyy[-MM[-dd['T'HH]]]";
+        assert_eq!(day(f, "2026"), Ok(1_767_225_600_000));
+        assert_eq!(day(f, "2026-02"), Ok(1_769_904_000_000));
+        assert_eq!(day(f, "2026-02-03"), Ok(1_770_076_800_000));
+        assert_eq!(day(f, "2026-02-03T04"), Ok(1_770_091_200_000));
+        // a section that doesn't match gives back what it read, the ones after it still read
+        assert!(day(f, "2026-02-0").is_err());
+        assert_eq!(day("yyyy[-MM[-dd]x]['-'MM]", "2026-02"), Ok(1_769_904_000_000));
+        assert_eq!(day("uuuu[[-MM]-dd][-DDD]", "2026-034"), Ok(1_770_076_800_000));
+        assert_eq!(DateFormatter::new("yyyy[-MM[-dd]]").unwrap().format_millis(1_770_076_800_000), "2026-02-03");
+        assert!(DateFormatter::new("yyyy[-MM]]").is_err());
     }
 
     #[test]

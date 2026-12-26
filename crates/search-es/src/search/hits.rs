@@ -228,7 +228,7 @@ pub fn format_numeric(f: &FieldInfo, v: i64, format: Option<&str>) -> EsResult<V
             let fmt = match format {
                 Some(p) => std::sync::Arc::new(match &f.date_format {
                     Some(d) => d.derive(p),
-                    None => crate::time::DateFormatter::new(p),
+                    None => crate::time::DateFormatter::of_request(p),
                 }
                 .map_err(EsError::illegal_argument)?),
                 None => f.date_format.clone().ok_or_else(|| EsError::illegal_state("date field without format"))?,
