@@ -707,3 +707,91 @@ async fn nobody_is_told_what_isnt_so_whatever_happens_to_nodes() {
 async fn nobody_is_told_what_isnt_so_by_a_node_that_freezes() {
     storms(10, 11, &[2, 2, 2]).await
 }
+
+// -- a review's reproductions: each says what should hold
+
+/// `POST …/query`, sent on the owner, whose uploads hang: what it was told, and whether the row is there
+/// in the end. `moves`: its database is handed over meanwhile.
+async fn query_that_hangs(name: &str, moves: bool) -> (axum::http::StatusCode, serde_json::Value, bool) {
+    let (_w, all, id, url) = pair(name).await;
+    let at = owner(&all, &id).await;
+    all[at].bucket.hold(Some("dblog/"));
+    let (node, path) = (all[at].node.clone(), format!("/v1/mysql/databases/{id}/query"));
+    let asks = all[at].runtime.as_ref().unwrap().spawn(async move { node.call("POST", &path, serde_json::json!({ "sql": "INSERT INTO t VALUES (1)" })).await });
+    sleep(MS * 500).await;
+    if moves {
+        assert!(all[at].cluster.handoff(&lease(&id)));
+    }
+    let (status, said) = timeout(MS * 45_000, asks).await.expect("an answer").unwrap();
+    all[at].bucket.hold(None);
+    sleep(MS * 1000).await;
+    let there = async {
+        loop {
+            if let Ok(mut c) = all[1 - at].node.connect(&url).await
+                && let Ok(r) = c.query::<i64, _>("SELECT a FROM t").await
+            {
+                return r == [1];
+            }
+            sleep(MS * 50).await;
+        }
+    };
+    (status, said, timeout(MS * 15_000, there).await.unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_query_whose_database_moves_isnt_told_to_try_again() {
+    let (status, said, stored) = query_that_hangs("mysql_query_moves", true).await;
+    assert!(!stored || status.is_success() || said["code"] == "uncertain", "the row is stored, and the answer was {status} {said}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_query_that_takes_too_long_isnt_told_that_it_was_interrupted() {
+    let (status, said, stored) = query_that_hangs("mysql_query_long", false).await;
+    assert!(!stored || status.is_success() || said["code"] == "uncertain", "the row is stored, and the answer was {status} {said}");
+}
+
+/// A node that leaves, and through which a client of another node's database is connected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_that_leaves_lets_what_goes_through_it_end() {
+    let (_w, mut all, id, url) = pair("mysql_leaves_between").await;
+    let at = owner(&all, &id).await;
+    let mut c = all[1 - at].node.connect(&url).await.unwrap();
+    c.query_drop("DO 1").await.unwrap();
+    let runs = tokio::spawn(async move { c.query_first::<i64, _>("SELECT SLEEP(1.5)").await });
+    sleep(MS * 300).await;
+    all.remove(1 - at).leave().await;
+    let r = timeout(MS * 5000, runs).await.unwrap().unwrap();
+    assert!(r.is_ok(), "a statement that had 3 s of grace was cut: {r:?}");
+}
+
+/// The owner's process stands still (its machine is paused, or its network gone): no connection to it
+/// breaks. Another node has the database soon; who came through that one, and asked something?
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_of_a_node_that_stands_still_is_told() {
+    let (_w, all, id, url) = pair("mysql_stands_still").await;
+    let at = owner(&all, &id).await;
+    let other = &all[1 - at];
+    let mut through = other.node.connect(&url).await.unwrap();
+    through.query_drop("DO 1").await.unwrap();
+    all[at].cluster.fault_freeze(true);
+    all[at].bucket.die();
+    let r = all[at].runtime.as_ref().unwrap();
+    for _ in 0..2 {
+        r.spawn(async { std::thread::sleep(MS * 25_000) });
+    }
+    let began = Instant::now();
+    let asks = tokio::spawn(async move { (through.query_drop("DO 1").await.is_ok(), Instant::now()) });
+    let (mut tries, mut new) = (0, None);
+    while new.is_none() && began.elapsed() < MS * 20_000 {
+        tries += 1;
+        if let Ok(Ok(mut c)) = timeout(MS * 15_000, other.node.connect(&url)).await
+            && c.query_drop("DO 1").await.is_ok()
+        {
+            new = Some(began.elapsed());
+        }
+    }
+    let r = timeout((began + MS * 20_000).saturating_duration_since(Instant::now()), asks).await;
+    let old = r.map(|r| r.unwrap()).map(|(ok, at)| (ok, at.duration_since(began)));
+    eprintln!("STILL: a new client is served after {new:?} ({tries} tries); the one that was connected: {old:?}");
+    assert!(old.is_ok(), "20 s later the client that was connected still waits; new ones are served since {new:?}");
+}

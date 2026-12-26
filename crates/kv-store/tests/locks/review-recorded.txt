@@ -133,3 +133,198 @@ B read pk ..
   B ok 10:0 15:0 20:0 30:0
   | B PRIMARY X,REC_NOT_GAP GRANTED 10
 
+
+# a lock on a row that never was, in another's gap: its insert waits
+A begin
+  A ok
+A insert 25
+  A ok
+B begin
+  B ok
+B read pk 25 x
+  B waits
+  | B PRIMARY X,REC_NOT_GAP GRANTED 25
+  | B PRIMARY X,REC_NOT_GAP WAITING 25
+A rollback
+  A ok
+  B ok
+  | A PRIMARY X,GAP GRANTED 30
+C begin
+  C ok
+  | A PRIMARY X,GAP GRANTED 30
+C read pk 21..29 x
+  C ok
+  | A PRIMARY X,GAP GRANTED 30
+  | C PRIMARY X,GAP GRANTED 30
+C read pk 25 x
+  C ok
+  | A PRIMARY X,GAP GRANTED 30
+  | C PRIMARY X,GAP GRANTED 30
+C insert 25
+  C waits
+  | A PRIMARY X,GAP GRANTED 30
+  | C PRIMARY X,GAP GRANTED 30
+  | C PRIMARY X,GAP,INSERT_INTENTION WAITING 30
+B commit
+  B ok
+  C ok
+  | C PRIMARY X,GAP GRANTED 25
+  | C PRIMARY X,GAP,INSERT_INTENTION GRANTED 30
+  | C PRIMARY X,GAP GRANTED 30
+C commit
+  C ok
+
+# a lock on a row that never was, in another's gap: both insert
+A begin
+  A ok
+A insert 25
+  A ok
+B begin
+  B ok
+B read pk 25 x
+  B waits
+  | B PRIMARY X,REC_NOT_GAP GRANTED 25
+  | B PRIMARY X,REC_NOT_GAP WAITING 25
+A rollback
+  A ok
+  B ok
+  | A PRIMARY X,GAP GRANTED 30
+C begin
+  C ok
+  | A PRIMARY X,GAP GRANTED 30
+C read pk 21..29 x
+  C ok
+  | A PRIMARY X,GAP GRANTED 30
+  | C PRIMARY X,GAP GRANTED 30
+C insert 25
+  C waits
+  | A PRIMARY X,GAP GRANTED 30
+  | C PRIMARY X,GAP GRANTED 30
+  | C PRIMARY X,GAP,INSERT_INTENTION WAITING 30
+B insert 25
+  B ok
+  C error 1213
+  | A PRIMARY X,GAP GRANTED 25
+  | A PRIMARY X,GAP GRANTED 30
+  | B PRIMARY X,GAP,INSERT_INTENTION GRANTED 30
+C commit
+  C ok
+  | A PRIMARY X,GAP GRANTED 25
+  | A PRIMARY X,GAP GRANTED 30
+  | B PRIMARY X,GAP,INSERT_INTENTION GRANTED 30
+
+# a shared lock on a row that never was, in another's shared gap
+A begin
+  A ok
+A insert 25
+  A ok
+B begin
+  B ok
+B read pk 25 s
+  B waits
+  | B PRIMARY X,REC_NOT_GAP GRANTED 25
+  | B PRIMARY S,REC_NOT_GAP WAITING 25
+A rollback
+  A ok
+  B ok
+  | A PRIMARY S,GAP GRANTED 30
+C begin
+  C ok
+  | A PRIMARY S,GAP GRANTED 30
+C read pk 21..29 s
+  C ok
+  | A PRIMARY S,GAP GRANTED 30
+  | C PRIMARY S,GAP GRANTED 30
+C read pk 25 s
+  C ok
+  | A PRIMARY S,GAP GRANTED 30
+  | C PRIMARY S,GAP GRANTED 30
+C insert 25
+  C waits
+  | A PRIMARY S,GAP GRANTED 30
+  | C PRIMARY S,GAP GRANTED 30
+  | C PRIMARY X,GAP,INSERT_INTENTION WAITING 30
+B commit
+  B ok
+  C ok
+  | C PRIMARY S,GAP GRANTED 25
+  | C PRIMARY X,GAP,INSERT_INTENTION GRANTED 30
+  | C PRIMARY S,GAP GRANTED 30
+C commit
+  C ok
+
+# a lock on a row that never was, in another's gap: upsert waits
+A begin
+  A ok
+A insert 25
+  A ok
+B begin
+  B ok
+B read pk 25 x
+  B waits
+  | B PRIMARY X,REC_NOT_GAP GRANTED 25
+  | B PRIMARY X,REC_NOT_GAP WAITING 25
+A rollback
+  A ok
+  B ok
+  | A PRIMARY X,GAP GRANTED 30
+C begin
+  C ok
+  | A PRIMARY X,GAP GRANTED 30
+C read pk 21..29 x
+  C ok
+  | A PRIMARY X,GAP GRANTED 30
+  | C PRIMARY X,GAP GRANTED 30
+C upsert 25
+  C waits
+  | A PRIMARY X,GAP GRANTED 30
+  | C PRIMARY X,GAP GRANTED 30
+  | C PRIMARY X,GAP,INSERT_INTENTION WAITING 30
+B commit
+  B ok
+  C ok
+  | C PRIMARY X,GAP GRANTED 25
+  | C PRIMARY X,GAP,INSERT_INTENTION GRANTED 30
+  | C PRIMARY X,GAP GRANTED 30
+C commit
+  C ok
+
+# a lock on a row that never was: its holder inserts beside it, in another's gap
+A begin
+  A ok
+A insert 25
+  A ok
+B begin
+  B ok
+B read pk 25 x
+  B waits
+  | B PRIMARY X,REC_NOT_GAP GRANTED 25
+  | B PRIMARY X,REC_NOT_GAP WAITING 25
+A rollback
+  A ok
+  B ok
+  | A PRIMARY X,GAP GRANTED 30
+C begin
+  C ok
+  | A PRIMARY X,GAP GRANTED 30
+C read pk 21..29 x
+  C ok
+  | A PRIMARY X,GAP GRANTED 30
+  | C PRIMARY X,GAP GRANTED 30
+C insert 25
+  C waits
+  | A PRIMARY X,GAP GRANTED 30
+  | C PRIMARY X,GAP GRANTED 30
+  | C PRIMARY X,GAP,INSERT_INTENTION WAITING 30
+B insert 27
+  B ok
+  C error 1213
+  | A PRIMARY X,GAP GRANTED 27
+  | A PRIMARY X,GAP GRANTED 30
+  | B PRIMARY X,GAP,INSERT_INTENTION GRANTED 30
+C commit
+  C ok
+  | A PRIMARY X,GAP GRANTED 27
+  | A PRIMARY X,GAP GRANTED 30
+  | B PRIMARY X,GAP,INSERT_INTENTION GRANTED 30
+
