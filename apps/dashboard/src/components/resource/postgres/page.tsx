@@ -13,10 +13,9 @@ import { servicesOf } from "./holders";
 import { Overview } from "./overview";
 import { Queries } from "./queries-place";
 import { Settings } from "./settings-place";
-import { Sql } from "./sql-place";
-import { Tables } from "./tables-place";
+import { Sql, Tables } from "./sql";
 import "./postgres.css";
-import "./tables.css";
+import "../sql/sql.css";
 
 const STATE = { running: "Running", suspended: "Asleep", starting: "Waking" } as const;
 const TONE = { running: "good", suspended: "quiet", starting: "busy" } as const;

@@ -1,0 +1,91 @@
+>>> 3eb3bee3 s1 CREATE TABLE p (id INT PRIMARY KEY, code VARCHAR(5) UNIQUE)
+  ok 0
+>>> f3b7f2fa s1 CREATE TABLE c (id INT PRIMARY KEY, p_id INT, CONSTRAINT fk FOREIGN KEY (p_id) REFERENCES p (id))
+  ok 0
+>>> dd9468cd s1 CREATE TABLE cc (id INT PRIMARY KEY, p_id INT, code VARCHAR(5), FOREIGN KEY (p_id) REFERENCES p (id)
+  ok 0
+>>> c9798733 s1 CREATE TABLE bad (a BIGINT, FOREIGN KEY (a) REFERENCES p (id))
+  error 3780 HY000 Referencing column 'a' and referenced column 'id' in foreign key constraint 'bad_ibfk_1' are incompatible.
+>>> 88200b85 s1 CREATE TABLE bad (a INT, FOREIGN KEY (a) REFERENCES nope (id))
+  error 1824 HY000 Failed to open the referenced table 'nope'
+>>> 3af375fa s1 CREATE TABLE bad (a INT, b INT, FOREIGN KEY (a, b) REFERENCES p (id))
+  error 1239 42000 Incorrect foreign key definition for 'foreign key without name': Key reference and table reference don't match
+>>> a53be8ac s1 INSERT INTO p VALUES (1, 'a'), (2, 'b'), (3, 'c')
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 620904b3 s1 INSERT INTO c VALUES (1, 1), (2, NULL)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 4103b1c5 s1 INSERT INTO c VALUES (3, 9)
+  error 1452 23000 Cannot add or update a child row: a foreign key constraint fails (`test`.`c`, CONSTRAINT `fk` FOREIGN KEY (`p_id`) REFERENCES `p` (`id`))
+>>> c037aaed s1 INSERT IGNORE INTO c VALUES (3, 9)
+  ok 0
+  warning 1452 Cannot add or update a child row: a foreign key constraint fails (`test`.`c`, CONSTRAINT `fk` FOREIGN KEY (`p_id`) REFERENCES `p` (`id`))
+>>> 4fb7695e s1 INSERT INTO cc VALUES (1, 2, 'c'), (2, 3, 'b')
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 6020f71b s1 DELETE FROM p WHERE id = 1
+  error 1451 23000 Cannot delete or update a parent row: a foreign key constraint fails (`test`.`c`, CONSTRAINT `fk` FOREIGN KEY (`p_id`) REFERENCES `p` (`id`))
+>>> a55775d3 s1 UPDATE p SET id = 11 WHERE id = 1
+  error 1451 23000 Cannot delete or update a parent row: a foreign key constraint fails (`test`.`c`, CONSTRAINT `fk` FOREIGN KEY (`p_id`) REFERENCES `p` (`id`))
+>>> 8d33d0b9 s1 UPDATE p SET id = 12, code = 'bb' WHERE id = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 8fa3f13e s1 SELECT * FROM cc ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.cc
+# p_id long(11) charset 63 multiple_key part_key from test.cc
+# code var_string(20) charset 255 multiple_key part_key from test.cc
+  = id | p_id | code
+  1 | 12 | c
+  2 | 3 | bb
+  rows 2
+>>> 3e8cc591 s1 DELETE FROM p WHERE id = 3
+  ok 1
+>>> 90a3f2d1 s1 SELECT * FROM cc ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.cc
+# p_id long(11) charset 63 multiple_key part_key from test.cc
+# code var_string(20) charset 255 multiple_key part_key from test.cc
+  = id | p_id | code
+  1 | 12 | \N
+  rows 1
+>>> c1005110 s1 UPDATE c SET p_id = 77 WHERE id = 2
+  error 1452 23000 Cannot add or update a child row: a foreign key constraint fails (`test`.`c`, CONSTRAINT `fk` FOREIGN KEY (`p_id`) REFERENCES `p` (`id`))
+>>> a8db2875 s1 DROP TABLE p
+  error 3730 HY000 Cannot drop table 'p' referenced by a foreign key constraint 'fk' on table 'c'.
+>>> 43ff4c66 s1 TRUNCATE p
+  error 1701 42000 Cannot truncate a table referenced in a foreign key constraint (`test`.`c`, CONSTRAINT `fk`)
+>>> 344bc75a s1 ALTER TABLE p DROP COLUMN id
+  error 1829 HY000 Cannot drop column 'id': needed in a foreign key constraint 'fk' of table 'c'
+>>> 0927d749 s1 ALTER TABLE c DROP INDEX fk
+  error 1553 HY000 Cannot drop index 'fk': needed in a foreign key constraint
+>>> 2b409062 s1 SHOW CREATE TABLE c
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  c | CREATE TABLE `c` (\n  `id` int NOT NULL,\n  `p_id` int DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  KEY `fk` (`p_id`),\n  CONSTRAINT `fk` FOREIGN KEY (`p_id`) REFERENCES `p` (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> d087037b s1 SHOW CREATE TABLE cc
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  cc | CREATE TABLE `cc` (\n  `id` int NOT NULL,\n  `p_id` int DEFAULT NULL,\n  `code` varchar(5) DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  KEY `p_id` (`p_id`),\n  KEY `code` (`code`),\n  CONSTRAINT `cc_ibfk_1` FOREIGN KEY (`p_id`) REFERENCES `p` (`id`) ON DELETE CASCADE ON UPDATE CASCADE,\n  CONSTRAINT `cc_ibfk_2` FOREIGN KEY (`code`) REFERENCES `p` (`code`) ON DELETE SET NULL ON UPDATE CASCADE\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> d424019c s1 ALTER TABLE c DROP FOREIGN KEY fk
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 688a5973 s1 SET foreign_key_checks = 0
+  ok 0
+>>> af2f100f s1 INSERT INTO cc VALUES (9, 99, 'zz')
+  ok 1
+>>> a7db26e2 s1 DROP TABLE p
+  ok 0
+>>> 8a420e08 s1 SET foreign_key_checks = 1
+  ok 0
+>>> 29f07c67 s1 INSERT INTO cc VALUES (10, 99, 'zz')
+  error 1452 23000 Cannot add or update a child row: a foreign key constraint fails (`test`.`cc`, CONSTRAINT `cc_ibfk_1` FOREIGN KEY (`p_id`) REFERENCES `p` (`id`) ON DELETE CASCADE ON UPDATE CASCADE)
+>>> 0489185b s1 CREATE TABLE tree (id INT PRIMARY KEY, up INT, FOREIGN KEY (up) REFERENCES tree (id) ON DELETE CASCA
+  ok 0
+>>> 08765756 s1 INSERT INTO tree VALUES (1, NULL), (2, 1), (3, 2)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 9fd251b5 s1 DELETE FROM tree WHERE id = 1
+  ok 1
+>>> 1bdb81c8 s1 SELECT COUNT(*) FROM tree
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  0
+  rows 1

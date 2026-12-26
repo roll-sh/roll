@@ -1,104 +1,886 @@
-use crate::{Pages, Result, Version};
+//! An open database: its readers, its one writer, and what is known of its pages.
+
+use crate::fetch::Got;
+use crate::frame::{self, Encoder, Spilled};
+use crate::layer::{Index, Layer, children, is_inner, unpack};
+use crate::merge;
+use crate::stack::{Found, Mem, Run, Stack, State, replay};
+use crate::{Error, MAX_PAGES, PAGE, Pages, Result, Store, Version};
 use bytes::Bytes;
+use futures::StreamExt;
+use futures::future::try_join_all;
+use parking_lot::Mutex;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::time::Duration;
+use tenant_log::Tenant;
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot, watch};
+use tokio::task::JoinSet;
+use tokio::time::{Instant, timeout_at};
+
+/// A wake-up fetches the inner pages of the b-trees with the indexes, up to this much in all.
+const EAGER: u64 = 8 << 20;
+/// How many pages from the start of a wake-up are remembered for the next one, and in how many blocks.
+const FIRST_PAGES: usize = 256;
+const WARM_BLOCKS: usize = 64;
+/// The most a scan is read ahead.
+const WINDOW: usize = 256;
 
 /// An open database. Clones are the same one. Dropping the last without [`Db::close`] is a crash:
 /// nothing acknowledged is lost, the next open replays the log.
 #[derive(Clone)]
-pub struct Db {
-    _private: (),
+pub struct Db(Arc<Handle>);
+
+struct Handle {
+    core: Arc<Core>,
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        self.core.forget();
+        self.core.tasks.lock().abort_all();
+    }
+}
+
+pub(crate) struct Core {
+    id: String,
+    pub store: Arc<Store>,
+    /// Its number in the page cache.
+    uid: u64,
+    /// What the manifest covered when it was opened.
+    found: Version,
+    /// `None` once closed.
+    tenant: tokio::sync::RwLock<Option<Tenant>>,
+    pub inner: Mutex<Inner>,
+    turn: Arc<Semaphore>,
+    publishing: tokio::sync::Mutex<()>,
+    /// Held by whoever replaces layers: not by a flush that only adds one.
+    pub layers: tokio::sync::Mutex<()>,
+    lost: watch::Sender<Option<Error>>,
+    pub closing: watch::Sender<bool>,
+    /// It's closing and nobody has time for a merge.
+    pub hurry: AtomicBool,
+    tasks: Mutex<JoinSet<()>>,
+    pub flushing: AtomicBool,
+    pub merging: AtomicBool,
+    /// The log or the stack got shorter.
+    relief: Notify,
+    /// The close writes the manifest itself, once.
+    last: AtomicBool,
+    /// The first pages read since the open, and whether that's all that are wanted.
+    first: Mutex<Vec<u32>>,
+    first_full: AtomicBool,
+}
+
+pub(crate) struct Inner {
+    /// Its first run is always the [`Mem`] that commits go to.
+    pub stack: Arc<Stack>,
+    pub head: Version,
+    count: u32,
+    durable: Version,
+    durable_count: u32,
+    /// Commits that aren't durable yet, and the database's size after them.
+    waiting: VecDeque<(Version, u32)>,
+    /// Layers of a commit that isn't in the log yet: the manifest names them first, so that they
+    /// aren't taken for garbage while only the log does.
+    pending: Vec<String>,
+    /// What the manifest covers.
+    pub published: Version,
+}
+
+/// Why pages are read.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum How {
+    Asked,
+    Ahead,
+    /// For a merge, which leaves the caches as they are.
+    Merge,
 }
 
 impl Db {
+    pub(crate) async fn open(store: Arc<Store>, id: &str) -> Result<Db> {
+        // What the first reads need is on its way while the log still takes the database over.
+        let mut early = None;
+        let mut opened = store.log.open_with(id, |state| early = Some((state.clone(), begin(&store, state)))).await?;
+        let Begun { mut stack, tasks, ready } = match early {
+            Some((state, begun)) if state == opened.state => begun?,
+            // Its last owner stored another one at that very moment.
+            _ => begin(&store, &opened.state)?,
+        };
+
+        let mut head = stack.covered();
+        let mut count = stack.runs.first().and_then(Run::layer).map_or(stack.base_count, |l| l.meta.ceil);
+        while let Some(f) = opened.replay.next().await {
+            let f = f?;
+            if f.lsn != head + 1 {
+                return Err(Error::Corrupt(format!("the log goes on with commit {} after {head}", f.lsn)));
+            }
+            count = replay(&mut stack, f.lsn, count, frame::decode(&f.payload)?)?;
+            head = f.lsn;
+        }
+        if stack.runs.first().is_none_or(|r| r.mem().is_none()) {
+            stack.runs.insert(0, Run::Mem(Arc::default()));
+        }
+        let core = Arc::new(Core {
+            id: id.into(),
+            uid: store.next.fetch_add(1, Relaxed),
+            found: opened.state.covered,
+            tenant: tokio::sync::RwLock::new(Some(opened.tenant)),
+            inner: Mutex::new(Inner {
+                stack: Arc::new(stack),
+                head,
+                count,
+                durable: head,
+                durable_count: count,
+                waiting: VecDeque::new(),
+                pending: Vec::new(),
+                published: opened.state.covered,
+            }),
+            turn: Arc::new(Semaphore::new(1)),
+            publishing: Default::default(),
+            layers: Default::default(),
+            lost: watch::Sender::new(None),
+            closing: watch::Sender::new(false),
+            hurry: false.into(),
+            tasks: Mutex::new(tasks),
+            flushing: false.into(),
+            merging: false.into(),
+            relief: Notify::new(),
+            last: false.into(),
+            first: Mutex::default(),
+            first_full: false.into(),
+            store,
+        });
+        let _ = ready.send(core.clone());
+        let watched = core.clone();
+        core.spawn(async move { watched.watch().await });
+        Ok(Db(Arc::new(Handle { core })))
+    }
+
     pub fn id(&self) -> &str {
-        todo!()
+        &self.0.core.id
     }
 
     /// The newest durable state. Never waits, and holds nobody up while it lives.
     pub fn snapshot(&self) -> Result<Snapshot> {
-        todo!()
+        let core = &self.0.core;
+        core.usable()?;
+        let i = core.inner.lock();
+        Ok(Snapshot::new(core, &i.stack, i.durable, i.durable_count))
     }
 
     /// Become the one writer, after those who asked earlier. `base`: the version the transaction
     /// has read already ([`crate::Error::Stale`] if there is a newer one), `None` to start from
     /// the newest. [`crate::Error::Busy`] after `wait`.
-    pub async fn write(&self, _base: Option<Version>, _wait: Duration) -> Result<Writer> {
-        todo!()
+    pub async fn write(&self, base: Option<Version>, wait: Duration) -> Result<Writer> {
+        let core = &self.0.core;
+        let deadline = Instant::now() + wait;
+        core.usable()?;
+        let turn = timeout_at(deadline, core.turn.clone().acquire_owned()).await.map_err(|_| Error::Busy)?.map_err(|_| Error::Closed)?;
+        // Commits that outrun the merges would fill the memory.
+        loop {
+            let relief = core.relief.notified();
+            core.usable()?;
+            if !merge::pressed(core) {
+                break;
+            }
+            merge::tend(core);
+            timeout_at(deadline, relief).await.map_err(|_| Error::Busy)?;
+        }
+        let i = core.inner.lock();
+        if base.is_some_and(|b| b != i.head) {
+            return Err(Error::Stale);
+        }
+        let snapshot = Snapshot::new(core, &i.stack, i.head, i.count);
+        drop(i);
+        Ok(Writer { snapshot, pages: HashMap::new(), spilled: Stack::default(), spill_at: core.store.cfg.spill_bytes, _turn: turn, db: self.clone() })
     }
 
     /// Returns once `version` and all before it are in object storage: the acknowledgement.
-    pub async fn durable(&self, _version: Version) -> Result<()> {
-        todo!()
+    pub async fn durable(&self, version: Version) -> Result<()> {
+        self.0.core.durable(version).await
     }
 
     /// Resolves when the database can't go on here (taken over, or a write of unknown fate):
     /// drop it and tell its clients to try again.
     pub async fn lost(&self) {
-        todo!()
+        let _ = self.0.core.lost.subscribe().wait_for(Option::is_some).await;
     }
 
-    /// Store what the log holds of it and forget it. Waits for the writer; snapshots stay good.
+    /// Store what the log holds of it and forget it. Waits for the writer, and for a merge that is
+    /// at work; snapshots stay good.
     pub async fn close(&self) -> Result<()> {
-        todo!()
+        self.close_in(false).await
+    }
+
+    /// As [`Db::close`], for a node that goes down: a merge at work is given up.
+    pub async fn close_soon(&self) -> Result<()> {
+        self.close_in(true).await
+    }
+
+    async fn close_in(&self, hurry: bool) -> Result<()> {
+        let core = &self.0.core;
+        core.hurry.fetch_or(hurry, Relaxed);
+        core.closing.send_replace(true);
+        let _turn = core.turn.acquire().await.map_err(|_| Error::Closed)?;
+        core.turn.close();
+        let mut tasks = std::mem::take(&mut *core.tasks.lock());
+        while tasks.join_next().await.is_some() {}
+        if let Some(e) = core.lost.borrow().clone() {
+            return Err(e);
+        }
+        core.last.store(true, Relaxed);
+        while merge::flush(core, true).await? {}
+        core.forget();
+        let stack = core.inner.lock().stack.clone();
+        // One that nobody read or wrote stays as it is, with what is known of its wake-ups.
+        let used = !core.first.lock().is_empty() || stack.covered() > core.found;
+        let tenant = core.tenant.write().await.take().ok_or(Error::Closed)?;
+        Ok(tenant.close_with(used.then(|| core.state(&stack, Vec::new()))).await?)
+    }
+}
+
+/// A database that is being opened.
+struct Begun {
+    stack: Stack,
+    tasks: JoinSet<()>,
+    ready: oneshot::Sender<Arc<Core>>,
+}
+
+fn begin(store: &Arc<Store>, state: &tenant_log::State) -> Result<Begun> {
+    let of = State::read(&state.state)?;
+    let stack = of.stack()?;
+    if stack.covered() != state.covered {
+        return Err(Error::Corrupt("the database's state is of another version than its manifest".into()));
+    }
+    let mut tasks = JoinSet::new();
+    let (ready, core) = oneshot::channel();
+    tasks.spawn(prime(store.clone(), stack.clone(), of.warm, core));
+    Ok(Begun { stack, tasks, ready })
+}
+
+/// Fetch the layers' indexes and the blocks the last wake-up read first, all at once.
+async fn prime(store: Arc<Store>, stack: Stack, warm: Vec<(u32, u32, u64, u32)>, core: oneshot::Receiver<Arc<Core>>) {
+    let layers: Vec<Arc<Layer>> = stack.layers().cloned().collect();
+    let mut by_size: Vec<&Arc<Layer>> = layers.iter().collect();
+    by_size.sort_by_key(|l| l.meta.size - l.meta.inner);
+    let store = &store;
+    let mut left = EAGER;
+    let mut indexes = Vec::new();
+    for l in by_size {
+        let inner = left.checked_sub(l.meta.size - l.meta.inner);
+        left = inner.unwrap_or(0);
+        indexes.push(async move { _ = store.fetch.index(l, inner.is_some()).await });
+    }
+    let mut of: Vec<(&Arc<Layer>, Vec<(u32, u64, u32)>)> = Vec::new();
+    for (layer, block, start, len) in warm {
+        let Some(l) = layers.get(layer as usize) else { continue };
+        match of.iter_mut().find(|(o, _)| Arc::ptr_eq(o, l)) {
+            Some((_, blocks)) => blocks.push((block, start, len)),
+            None => of.push((l, vec![(block, start, len)])),
+        }
+    }
+    let blocks = of.iter().map(|(l, blocks)| async move {
+        let ranges: Vec<_> = blocks.iter().map(|(_, start, len)| *start..*start + u64::from(*len)).collect();
+        let got = store.fetch.ranges(l, &ranges, true).await?;
+        let index = store.fetch.index(l, true).await?;
+        blocks.iter().zip(got).map(|((block, ..), got)| Block::new(l, index, *block, got)).collect::<Result<Vec<_>>>()
+    });
+    // A failure here is met again, and answered, by the read that needs it.
+    let (_, blocks) = tokio::join!(
+        futures::stream::iter(indexes).buffer_unordered(64).collect::<()>(),
+        futures::future::join_all(blocks)
+    );
+    let Ok(core) = core.await else { return };
+    let (stack, head) = {
+        let i = core.inner.lock();
+        (i.stack.clone(), i.head)
+    };
+    let pages = blocks.iter().flatten().flatten().flat_map(|b| b.current(&stack, head)).collect();
+    core.keep(head, pages, false);
+}
+
+/// A block as it was read. The bytes' [`Got`] lives until its pages are in the cache.
+struct Block {
+    layer: Arc<Layer>,
+    number: u32,
+    pages: Vec<u32>,
+    raw: Vec<u8>,
+    got: Got,
+}
+
+impl Block {
+    fn new(layer: &Arc<Layer>, index: &Index, number: u32, got: Got) -> Result<Self> {
+        let pages: Vec<u32> = index.pages_of(number).collect();
+        let raw = unpack(&got.data, pages.len(), &layer.meta)?;
+        Ok(Self { layer: layer.clone(), number, pages, raw, got })
+    }
+
+    fn image(&self, slot: usize) -> &[u8] {
+        &self.raw[slot * PAGE..][..PAGE]
+    }
+
+    /// Its pages that are the database's at version `at`, as they are here.
+    fn current(&self, stack: &Stack, at: Version) -> Pages {
+        let mut deltas = Vec::new();
+        let mut out = Vec::new();
+        for (slot, page) in self.pages.iter().enumerate() {
+            deltas.clear();
+            let found = stack.find(*page, at, &mut deltas);
+            let here = matches!(found, Found::In { layer, block, .. } if block == self.number && Arc::ptr_eq(&layer, &self.layer));
+            if here && deltas.is_empty() {
+                out.push((*page, Bytes::copy_from_slice(self.image(slot))));
+            }
+        }
+        out
+    }
+}
+
+impl Core {
+    fn usable(&self) -> Result<()> {
+        if let Some(e) = &*self.lost.borrow() {
+            return Err(e.clone());
+        }
+        if *self.closing.borrow() { Err(Error::Closed) } else { Ok(()) }
+    }
+
+    /// Run something for as long as the database is open.
+    pub fn spawn(&self, f: impl Future<Output = ()> + Send + 'static) {
+        let mut tasks = self.tasks.lock();
+        while tasks.try_join_next().is_some() {}
+        if !*self.closing.borrow() {
+            tasks.spawn(f);
+        }
+    }
+
+    /// Nothing goes on here after `e`: what was written last may or may not be stored.
+    fn fail(&self, e: Error) -> Error {
+        self.lost.send_if_modified(|lost| {
+            let first = lost.is_none();
+            if first {
+                *lost = Some(e.clone());
+            }
+            first
+        });
+        self.relief.notify_waiters();
+        e
+    }
+
+    async fn watch(&self) {
+        let mut closing = self.closing.subscribe();
+        let tenant = self.tenant.read().await;
+        let Some(t) = tenant.as_ref() else { return };
+        tokio::select! {
+            _ = t.fenced() => { self.fail(Error::Fenced); }
+            _ = closing.wait_for(|c| *c) => {}
+        }
+    }
+
+    /// Keep nothing in memory for it from now on.
+    fn forget(&self) {
+        {
+            // Whoever holds this may be putting pages in the cache.
+            let _i = self.inner.lock();
+            self.closing.send_replace(true);
+        }
+        self.store.pages.truncate(self.uid, 0);
+    }
+
+    pub async fn durable(&self, version: Version) -> Result<()> {
+        {
+            let i = self.inner.lock();
+            if version <= i.durable {
+                return Ok(());
+            }
+            if version > i.head {
+                return Err(Error::Invalid(format!("there is no version {version}")));
+            }
+        }
+        let tenant = self.tenant.read().await;
+        tenant.as_ref().ok_or(Error::Closed)?.durable(version).await.map_err(|e| self.fail(e.into()))?;
+        let mut i = self.inner.lock();
+        while let Some((v, count)) = i.waiting.front().copied().filter(|w| w.0 <= version) {
+            (i.durable, i.durable_count) = (v, count);
+            i.waiting.pop_front();
+        }
+        Ok(())
+    }
+
+    pub async fn new_key(&self) -> Result<String> {
+        Ok(self.tenant.read().await.as_ref().ok_or(Error::Closed)?.new_key("layer"))
+    }
+
+    /// Change the stack, in the manifest first. `edit` is asked twice: commits go on meanwhile.
+    pub async fn publish(&self, edit: &(dyn Fn(&Stack) -> Stack + Send + Sync)) -> Result<()> {
+        let _one = self.publishing.lock().await;
+        let (next, pending) = {
+            let i = self.inner.lock();
+            (edit(&i.stack), i.pending.clone())
+        };
+        let covered = next.covered();
+        self.durable(covered).await?;
+        if !self.last.load(Relaxed) {
+            // The log names layers that this state doesn't have yet: it must stay for them.
+            let ahead = !pending.is_empty() || next.layers().count() > next.stored().len() + next.parts.len();
+            let state = self.state(&next, pending);
+            let tenant = self.tenant.read().await;
+            let tenant = tenant.as_ref().ok_or(Error::Closed)?;
+            let advanced = if ahead { tenant.advance_kept(state).await } else { tenant.advance(state).await };
+            advanced.map_err(|e| match Error::from(e) {
+                Error::Fenced => self.fail(Error::Fenced),
+                e => e,
+            })?;
+        }
+        let mut i = self.inner.lock();
+        i.stack = Arc::new(edit(&i.stack));
+        i.published = covered;
+        drop(i);
+        self.relief.notify_waiters();
+        Ok(())
+    }
+
+    /// What the manifest says of `stack`. `refs`: layers that it isn't made of yet.
+    fn state(&self, stack: &Stack, mut refs: Vec<String>) -> tenant_log::State {
+        refs.extend(stack.layers().filter(|l| l.meta.data.is_none()).map(|l| l.meta.key.clone()));
+        let stored = Stack { runs: stack.stored().to_vec(), parts: stack.parts.clone(), ..Default::default() };
+        let layers: Vec<&Arc<Layer>> = stored.layers().collect();
+        let mut warm = Vec::new();
+        for page in self.first.lock().iter() {
+            let Found::In { layer, block, .. } = stored.find(*page, Version::MAX, &mut Vec::new()) else { continue };
+            let Some(number) = layers.iter().position(|l| Arc::ptr_eq(l, &layer)) else { continue };
+            let Some(index) = layer.index.get().filter(|_| layer.meta.data.is_none()) else { continue };
+            let e = index.extent(block);
+            let entry = (number as u32, block, e.start, (e.end - e.start) as u32);
+            if warm.len() < WARM_BLOCKS && !warm.contains(&entry) {
+                warm.push(entry);
+            }
+        }
+        let state = State {
+            v: crate::stack::FORMAT,
+            base: stack.base,
+            count: stack.base_count,
+            runs: stored.runs.iter().filter_map(Run::layer).map(|l| l.meta.clone()).collect(),
+            parts: stored.parts.iter().map(|l| l.meta.clone()).collect(),
+            warm,
+        };
+        tenant_log::State { state: serde_json::to_value(state).expect("plain data"), covered: stack.covered(), refs }
+    }
+
+    fn cached(&self, page: u32, at: Version) -> Option<Bytes> {
+        let (from, image) = self.store.pages.get(self.uid, page)?;
+        (from <= at).then_some(image)
+    }
+
+    /// Cache images read at version `at`, those that are still the newest.
+    fn keep(&self, at: Version, pages: Pages, asked: bool) {
+        let i = self.inner.lock();
+        if *self.closing.borrow() {
+            return;
+        }
+        for (page, image) in pages {
+            if i.stack.is_newest(page, at) {
+                self.store.pages.put(self.uid, page, at, image, asked);
+            }
+        }
+    }
+
+    /// The pages of `stack` at version `at`: `None` for one that nobody wrote. And whether all
+    /// were on this node already. Doesn't ask the memory cache.
+    pub async fn images(&self, stack: &Stack, at: Version, pages: &[u32], how: How) -> Result<(Vec<Option<Bytes>>, bool)> {
+        let found = loop {
+            let mut unknown: Vec<Arc<Layer>> = Vec::new();
+            let mut found = Vec::with_capacity(pages.len());
+            for page in pages {
+                let mut deltas = Vec::new();
+                match stack.find(*page, at, &mut deltas) {
+                    Found::Unknown(l) if unknown.iter().any(|u| Arc::ptr_eq(u, &l)) => {}
+                    Found::Unknown(l) => unknown.push(l),
+                    f => found.push((f, deltas)),
+                }
+            }
+            if unknown.is_empty() {
+                break found;
+            }
+            try_join_all(unknown.iter().map(|l| self.store.fetch.index(l, how != How::Merge))).await?;
+        };
+
+        let mut wanted: Vec<(Arc<Layer>, Vec<u32>)> = Vec::new();
+        let mut place: HashMap<(u128, u32), usize> = HashMap::new();
+        for (f, _) in &found {
+            let Found::In { layer, block, .. } = f else { continue };
+            if place.insert((layer.hash, *block), 0).is_some() {
+                continue;
+            }
+            match wanted.iter_mut().find(|(l, _)| l.hash == layer.hash) {
+                Some((_, blocks)) => blocks.push(*block),
+                None => wanted.push((layer.clone(), vec![*block])),
+            }
+        }
+        let read = wanted.iter().map(|(layer, blocks)| async move {
+            let index = self.store.fetch.index(layer, false).await?;
+            let ranges: Vec<_> = blocks.iter().map(|b| index.extent(*b)).collect();
+            let got = self.store.fetch.ranges(layer, &ranges, how != How::Merge).await?;
+            blocks.iter().zip(got).map(|(b, got)| Block::new(layer, index, *b, got)).collect::<Result<Vec<_>>>()
+        });
+        let blocks: Vec<Block> = try_join_all(read).await?.into_iter().flatten().collect();
+        for (i, b) in blocks.iter().enumerate() {
+            place.insert((b.layer.hash, b.number), i);
+        }
+
+        let mut out = Vec::with_capacity(pages.len());
+        for (f, deltas) in found {
+            let base = match &f {
+                Found::Image(image) if deltas.is_empty() => Some(image.clone()),
+                Found::Zero if deltas.is_empty() => None,
+                f => {
+                    let mut image = match f {
+                        Found::Image(image) => image.to_vec(),
+                        Found::In { layer, block, slot } => blocks[place[&(layer.hash, *block)]].image(*slot).to_vec(),
+                        Found::Zero | Found::Unknown(_) => vec![0; PAGE],
+                    };
+                    for d in deltas.iter().rev() {
+                        frame::apply(&mut image, d)?;
+                    }
+                    Some(Bytes::from(image))
+                }
+            };
+            out.push(base);
+        }
+        let hit = blocks.iter().all(|b| b.got.hit);
+        if how != How::Merge {
+            let beside = blocks.iter().flat_map(|b| b.current(stack, at)).collect();
+            self.keep(at, beside, false);
+            // Copies: an image from the log would keep its whole commit in memory.
+            let asked = pages.iter().zip(&out).filter_map(|(p, i)| Some((*p, Bytes::copy_from_slice(i.as_ref()?)))).collect();
+            self.keep(at, asked, how == How::Asked);
+        }
+        Ok((out, hit))
+    }
+
+    /// Remember what a wake-up reads first.
+    fn note(&self, page: u32) {
+        if self.first_full.load(Relaxed) {
+            return;
+        }
+        let mut first = self.first.lock();
+        if !first.contains(&page) {
+            first.push(page);
+            self.first_full.store(first.len() >= FIRST_PAGES, Relaxed);
+        }
     }
 }
 
 /// A database at one version. Cheap to make and to clone; drop it when the transaction ends (it
-/// keeps the version's pages).
+/// keeps the version's pages, and what it needs is stored for a day at least, not for ever).
 #[derive(Clone)]
 pub struct Snapshot {
-    _private: (),
+    core: Arc<Core>,
+    stack: Arc<Stack>,
+    version: Version,
+    count: u32,
+    ahead: Arc<Ahead>,
 }
 
 impl Snapshot {
+    fn new(core: &Arc<Core>, stack: &Arc<Stack>, version: Version, count: u32) -> Self {
+        Self { core: core.clone(), stack: stack.clone(), version, count, ahead: Arc::default() }
+    }
+
     pub fn version(&self) -> Version {
-        todo!()
+        self.version
     }
 
     /// The database's size in pages at this version.
     pub fn pages(&self) -> u32 {
-        todo!()
+        self.count
     }
 
     /// The images of `pages`, in that order. A number past [`Snapshot::pages`] is
     /// [`crate::Error::Invalid`]. Ask for all you know you need at once: they are fetched together.
-    pub async fn read(&self, _pages: &[u32]) -> Result<Vec<Bytes>> {
-        todo!()
+    pub async fn read(&self, pages: &[u32]) -> Result<Vec<Bytes>> {
+        if let Some(p) = pages.iter().find(|p| **p == 0 || **p > self.count) {
+            return Err(Error::Invalid(format!("page {p} of a database of {}", self.count)));
+        }
+        let mut out: Vec<Option<Bytes>> = pages.iter().map(|p| self.cached(*p)).collect();
+        let missing: Vec<u32> = pages.iter().zip(&out).filter(|(_, i)| i.is_none()).map(|(p, _)| *p).collect();
+        if !missing.is_empty() {
+            let ahead = self.ahead.missed(&missing, self.count);
+            self.read_ahead(ahead);
+            let (images, _) = self.core.images(&self.stack, self.version, &missing, How::Asked).await?;
+            let mut images = images.into_iter();
+            for (page, slot) in pages.iter().zip(&mut out).filter(|(_, slot)| slot.is_none()) {
+                let image = images.next().flatten().unwrap_or_else(|| Bytes::from_static(&[0; PAGE]));
+                self.core.note(*page);
+                self.ahead.saw(*page, &image);
+                *slot = Some(image);
+            }
+        }
+        Ok(out.into_iter().flatten().collect())
     }
 
     /// The page if it is in memory: answers without a task switch.
-    pub fn cached(&self, _page: u32) -> Option<Bytes> {
-        todo!()
+    pub fn cached(&self, page: u32) -> Option<Bytes> {
+        let image = self.core.cached(page, self.version)?;
+        self.core.note(page);
+        self.ahead.saw(page, &image);
+        if page == self.ahead.trigger.load(Relaxed) {
+            let next = self.ahead.scan.lock().next();
+            self.ahead.trigger.store(next.first().copied().unwrap_or(0), Relaxed);
+            self.read_ahead(next);
+        }
+        Some(image)
+    }
+
+    fn read_ahead(&self, mut pages: Vec<u32>) {
+        pages.retain(|p| *p > 0 && *p <= self.count && self.core.store.pages.get(self.core.uid, *p).is_none());
+        if pages.is_empty() {
+            return;
+        }
+        let s = self.clone();
+        self.core.spawn(async move {
+            // The read that needs one of them meets the error again.
+            let _ = s.core.images(&s.stack, s.version, &pages, How::Ahead).await;
+        });
+    }
+}
+
+/// Notices scans: SQLite asks for one page after the other, but a b-tree's inner page says which
+/// leaves come next.
+#[derive(Default)]
+struct Ahead {
+    scan: Mutex<Scan>,
+    /// When this page is read, the scan has arrived where the last pages were fetched for it.
+    trigger: AtomicU32,
+}
+
+#[derive(Default)]
+struct Scan {
+    /// The inner pages read last, the newest first.
+    inner: VecDeque<(u32, Bytes)>,
+    missed: u32,
+    /// Fetched for the scan last, what comes after that, and how much of it to fetch next.
+    fetched: Vec<u32>,
+    rest: Rest,
+    window: usize,
+}
+
+/// The pages a scan still has before it.
+enum Rest {
+    /// An inner page's children.
+    Listed(VecDeque<u32>),
+    /// One after the other: a long value's pages, or a table written in one go.
+    Onward(std::ops::RangeInclusive<u32>),
+}
+
+impl Default for Rest {
+    fn default() -> Self {
+        Rest::Listed(VecDeque::new())
+    }
+}
+
+impl Scan {
+    fn next(&mut self) -> Vec<u32> {
+        self.fetched = match &mut self.rest {
+            Rest::Listed(pages) => pages.drain(..self.window.min(pages.len())).collect(),
+            Rest::Onward(pages) => pages.take(self.window).collect(),
+        };
+        self.window = (self.window * 2).min(WINDOW);
+        self.fetched.clone()
+    }
+
+    /// The pages after `page` if it follows `last` in a scan.
+    fn after(&self, last: u32, page: u32, count: u32) -> Option<Rest> {
+        let siblings = self.inner.iter().find_map(|(n, image)| {
+            let pages = children(*n, image);
+            let (i, j) = (pages.iter().position(|c| *c == last)?, pages.iter().position(|c| *c == page)?);
+            (i < j && j <= i + 2).then(|| Rest::Listed(pages[j + 1..].iter().copied().collect()))
+        });
+        siblings.or_else(|| (last > 0 && last < page && page - last <= 32).then(|| Rest::Onward(page + 1..=count)))
+    }
+}
+
+impl Ahead {
+    fn saw(&self, page: u32, image: &Bytes) {
+        if is_inner(page, image) {
+            let mut s = self.scan.lock();
+            if s.inner.front().is_none_or(|(p, _)| *p != page) {
+                s.inner.retain(|(p, _)| *p != page);
+                s.inner.push_front((page, image.clone()));
+                s.inner.truncate(4);
+            }
+        }
+    }
+
+    /// Pages that weren't in memory; answers with those to fetch as well.
+    fn missed(&self, pages: &[u32], count: u32) -> Vec<u32> {
+        let [page] = *pages else { return Vec::new() };
+        let mut s = self.scan.lock();
+        let last = std::mem::replace(&mut s.missed, page);
+        // On its way already, unless the scan has caught up with the last of it.
+        if s.fetched.contains(&page) && page != self.trigger.load(Relaxed) {
+            return Vec::new();
+        }
+        if page != self.trigger.load(Relaxed) {
+            let Some(rest) = s.after(last, page, count) else { return Vec::new() };
+            (s.rest, s.window) = (rest, 16);
+        }
+        let next = s.next();
+        self.trigger.store(next.first().copied().unwrap_or(0), Relaxed);
+        next
     }
 }
 
 /// The one write transaction. Dropping it is the rollback.
 pub struct Writer {
-    _private: (),
+    snapshot: Snapshot,
+    /// Its changes that are in memory, over those in layers of its own.
+    pages: HashMap<u32, Bytes>,
+    spilled: Stack,
+    spill_at: usize,
+    _turn: OwnedSemaphorePermit,
+    db: Db,
 }
 
 impl Writer {
     /// What the transaction started from (without its own writes).
     pub fn snapshot(&self) -> &Snapshot {
-        todo!()
+        &self.snapshot
     }
 
     /// As [`Snapshot::read`], with what was [`Writer::put`] so far. Pages the transaction added
     /// can be read once put.
-    pub async fn read(&self, _pages: &[u32]) -> Result<Vec<Bytes>> {
-        todo!()
+    pub async fn read(&self, pages: &[u32]) -> Result<Vec<Bytes>> {
+        let mut out: Vec<Option<Bytes>> = pages.iter().map(|p| self.pages.get(p).cloned()).collect();
+        if !self.spilled.runs.is_empty() {
+            let missing: Vec<usize> = (0..pages.len()).filter(|i| out[*i].is_none()).collect();
+            let asked: Vec<u32> = missing.iter().map(|i| pages[*i]).collect();
+            let (images, _) = self.snapshot.core.images(&self.spilled, 0, &asked, How::Merge).await?;
+            for (i, image) in missing.into_iter().zip(images) {
+                out[i] = image;
+            }
+        }
+        let missing: Vec<usize> = (0..pages.len()).filter(|i| out[*i].is_none()).collect();
+        let asked: Vec<u32> = missing.iter().map(|i| pages[*i]).collect();
+        for (i, image) in missing.into_iter().zip(self.snapshot.read(&asked).await?) {
+            out[i] = Some(image);
+        }
+        Ok(out.into_iter().flatten().collect())
     }
 
     /// Hand in changed pages before the commit, so that a transaction may be larger than memory.
     /// A page put again replaces the earlier one.
-    pub async fn put(&mut self, _pages: Pages) -> Result<()> {
-        todo!()
+    pub async fn put(&mut self, pages: Pages) -> Result<()> {
+        for (page, image) in pages {
+            if page == 0 || image.len() != PAGE {
+                return Err(Error::Invalid(format!("page {page} with {} bytes", image.len())));
+            }
+            if page > MAX_PAGES {
+                return Err(Error::TooBig);
+            }
+            self.pages.insert(page, image);
+            if self.pages.len() * PAGE >= self.spill_at {
+                self.spill().await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Write the changes to a layer of the transaction's own.
+    async fn spill(&mut self) -> Result<()> {
+        let core = &self.snapshot.core;
+        core.usable_for_writer()?;
+        let mut pages: Pages = self.pages.iter().map(|(p, i)| (*p, i.clone())).collect();
+        pages.sort_unstable_by_key(|p| p.0);
+        let layer = merge::write_pages(core, pages).await?;
+        self.spilled.runs.insert(0, Run::Layer(layer));
+        self.pages.clear();
+        // Fewer, larger layers for a transaction that turns out large.
+        self.spill_at = (self.spill_at * 2).min(core.store.cfg.spill_bytes * 8);
+        Ok(())
     }
 
     /// The transaction's last pages and the database's new size in pages. When this returns the
     /// next writer goes on from [`Commit::version`]; the client hears of it after [`Db::durable`].
-    pub async fn commit(self, _pages: Pages, _count: u32) -> Result<Commit> {
-        todo!()
+    pub async fn commit(mut self, pages: Pages, count: u32) -> Result<Commit> {
+        if count > MAX_PAGES {
+            return Err(Error::TooBig);
+        }
+        if let Some((p, _)) = pages.iter().find(|p| p.0 > count) {
+            return Err(Error::Invalid(format!("page {p} of a database of {count}")));
+        }
+        self.put(pages).await?;
+        // Pages handed in earlier, which the transaction then cut off.
+        self.pages.retain(|p, _| *p <= count);
+        let core = self.snapshot.core.clone();
+        let was = self.snapshot.count;
+        let mut changed: Pages = Vec::new();
+        let frame = if self.spilled.runs.is_empty() {
+            changed = self.pages.drain().map(|(p, i)| (p, Bytes::copy_from_slice(&i))).collect();
+            changed.sort_unstable_by_key(|p| p.0);
+            let mut e = Encoder::new(count);
+            for (page, image) in &changed {
+                // The writer is alone, so what is cached is what this commit changes.
+                let old = (*page <= was).then(|| core.store.pages.get(core.uid, *page)).flatten();
+                e.page(*page, old.as_ref().map(|o| &o.1[..]), image);
+            }
+            e.finish()
+        } else {
+            if !self.pages.is_empty() {
+                self.spill().await?;
+            }
+            let layers: Vec<_> = self.spilled.layers().map(|l| l.meta.clone()).collect();
+            core.inner.lock().pending = layers.iter().map(|m| m.key.clone()).collect();
+            core.publish(&Stack::clone).await?;
+            frame::encode_layers(&Spilled { count, layers })
+        };
+        let decoded = frame::decode(&frame)?;
+        let tenant = core.tenant.read().await;
+        let tenant = tenant.as_ref().ok_or(Error::Closed)?;
+        tenant.ready().await.map_err(|e| core.fail(e.into()))?;
+        core.usable_for_writer()?;
+
+        let mut i = core.inner.lock();
+        let version = tenant.append(&[&frame]).map_err(|e| core.fail(e.into()))?;
+        if version != i.head + 1 {
+            return Err(core.fail(Error::Corrupt(format!("commit {version} came after {}", i.head))));
+        }
+        match decoded {
+            frame::Frame::Pages { pages, .. } => {
+                if count < was {
+                    core.store.pages.truncate(core.uid, count);
+                }
+                i.stack.runs[0].mem().expect("commits go to the first run").commit(version, was, count, pages);
+                for (page, image) in changed {
+                    core.store.pages.put(core.uid, page, version, image, true);
+                }
+            }
+            frame::Frame::Layers(_) => {
+                let mut stack = Stack::clone(&i.stack);
+                if stack.runs[0].mem().is_some_and(|m| m.size().commits == 0) {
+                    stack.runs.remove(0);
+                }
+                // The layers themselves, not the frame's: their indexes are known.
+                let layers: Vec<_> = self.spilled.layers().cloned().collect();
+                stack.commit(&layers, version, was, count);
+                stack.runs.insert(0, Run::Mem(Arc::new(Mem::default())));
+                i.stack = Arc::new(stack);
+                i.pending.clear();
+                core.store.pages.truncate(core.uid, 0);
+            }
+        }
+        (i.head, i.count) = (version, count);
+        i.waiting.push_back((version, count));
+        drop(i);
+        merge::tend(&self.db.0.core);
+        Ok(Commit { version, bytes: frame.len() })
+    }
+}
+
+impl Core {
+    /// The writer may finish while the database is closing.
+    fn usable_for_writer(&self) -> Result<()> {
+        self.lost.borrow().clone().map_or(Ok(()), Err)
     }
 }
 

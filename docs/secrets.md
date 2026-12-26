@@ -2286,6 +2286,8 @@ rolld/fips,roll-cli/fips`) builds aws-lc's FIPS 140-3 module (aws-lc-fips-sys) a
      again. A roll secrets TOTP secret with `algorithm=SHA1` is refused.
    - SAML responses signed with RSA-SHA1 or with SHA-1 digests.
    - MD5-crypt (`$1$`) password hashes in roll nosql, and CQL's `mask_hash` with MD2, MD5 or SHA-1.
+   - roll mysql's `mysql_native_password`, and a password sent without TLS under the server's RSA key
+     (OAEP over SHA-1).
 
    A test (`md5_and_sha1_only_through_legacy`) fails on MD5 or SHA-1 anywhere else in the crates.
 2. **Passwords: PBKDF2 in a FIPS build.** `roll_crypto::password` hashes new passwords with

@@ -1,0 +1,230 @@
+//! Idle connections keep no database loaded, wake with the next command, and follow their database
+//! to another node.
+
+use crate::common::*;
+use futures::future::BoxFuture;
+use mysql_server::{Config, End, Io, Node, Owner, Refused, Resume, Tenure};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::Ordering::SeqCst;
+use std::time::Duration;
+use tokio::net::{TcpListener, TcpStream};
+use tokio_util::sync::CancellationToken;
+
+async fn asleep(s: &Server) {
+    until("every database is unloaded", || s.node.loaded() == 0).await;
+}
+
+#[tokio::test]
+async fn a_database_unloads_under_its_idle_connections_and_wakes_with_a_query() {
+    let s = server(quick(), None).await;
+    let (mut a, mut b) = (Client::connect(s.addr, "app.my-1").await, Client::connect(s.addr, "app.my-1").await);
+    a.query("set kept").await.unwrap();
+    a.ask(b"\x02shop").await;
+    a.ask(b"\x16begin").await;
+    a.command(b"\x16echo ?").await;
+    for _ in 0..3 {
+        a.recv().await.unwrap();
+    }
+    a.command(&[&[0x17, 2, 0, 0, 0, 0, 1, 0, 0, 0][..], b"\0\x01\x03\0\x05\0\0\0"].concat()).await;
+    a.result().await;
+    asleep(&s).await;
+    assert_eq!((s.counts.opened.load(SeqCst), s.counts.closed.load(SeqCst), s.node.connections("my-1")), (1, 1, 2));
+
+    // What pools ask to see whether a connection lives doesn't wake it, nor does closing a statement.
+    assert_eq!(a.ask(b"\x0e").await[0], 0);
+    assert_eq!(b.query("SELECT 1").await.unwrap(), ["1"]);
+    a.command(b"\x19\x01\0\0\0").await;
+    assert_eq!(b.ask(b"\x0e").await[0], 0);
+    assert_eq!((s.node.loaded(), s.counts.opened.load(SeqCst)), (0, 1));
+
+    // The session is as it was: its variable, its schema, its statements and their parameters' types.
+    a.command(&[&[0x17, 2, 0, 0, 0, 0, 1, 0, 0, 0][..], b"\0\0\x08\0\0\0"].concat()).await;
+    assert_eq!(a.result().await[2][2..], *b"\x06Int(8)");
+    assert_eq!(a.query("get").await.unwrap(), ["kept", "shop", "app", "false"]);
+    assert_eq!(b.query("get").await.unwrap()[..2], ["", ""]);
+    assert_eq!(s.counts.opened.load(SeqCst), 2);
+    // Its ids go on where they were.
+    assert_eq!(a.ask(b"\x16begin").await[1], 3);
+}
+
+#[tokio::test]
+async fn a_transaction_or_a_cursor_keeps_the_session_awake() {
+    let s = server(quick(), None).await;
+    let mut a = Client::connect(s.addr, "app.my-1").await;
+    a.query("begin").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!((s.node.loaded(), s.counts.closed.load(SeqCst)), (1, 0));
+    a.query("commit").await.unwrap();
+    asleep(&s).await;
+    a.command(b"\x16rows 3 1").await;
+    for _ in 0..2 {
+        a.recv().await.unwrap();
+    }
+    a.command(b"\x17\x01\0\0\0\x01\x01\0\0\0").await;
+    for _ in 0..3 {
+        a.recv().await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(s.node.loaded(), 1);
+    assert_eq!(a.ask(b"\x1a\x01\0\0\0").await[0], 0);
+    asleep(&s).await;
+}
+
+#[tokio::test]
+async fn wait_timeout_ends_a_sleeping_connection_and_a_deleted_user_doesnt_wake() {
+    let s = server(quick(), None).await;
+    let (mut a, mut b) = (Client::connect(s.addr, "app.my-1").await, Client::connect(s.addr, "reader.my-1").await);
+    a.query("set wait=200").await.unwrap();
+    a.seq = 0;
+    let (code, message) = error(&a.recv().await.unwrap());
+    assert!(code == 4031 && message.starts_with("#HY000The client was disconnected by the server because of inactivity."));
+    assert_eq!(a.recv().await, None);
+    asleep(&s).await;
+    s.users.gone.lock().push("reader".into());
+    assert_eq!(b.ask(b"\x0e").await[0], 0);
+    let opened = s.counts.opened.load(SeqCst);
+    assert_eq!(b.query("get").await.unwrap_err().0, 1045);
+    assert_eq!((b.recv().await, s.counts.opened.load(SeqCst)), (None, opened));
+    // One user's connections, closed from outside.
+    let (mut a, mut p) = (Client::connect(s.addr, "app.my-1").await, Client::connect(s.addr, "app.my-2").await);
+    s.node.disconnect("my-1", Some("app"));
+    assert_eq!(a.recv().await, None);
+    assert_eq!(p.query("select 1").await.unwrap(), ["1"]);
+    s.node.evict("my-2").await;
+    assert_eq!((p.recv().await, s.node.is_loaded("my-2")), (None, false));
+}
+
+#[tokio::test]
+async fn a_node_that_stops_ends_what_must_end() {
+    let s = server(quick(), None).await;
+    let mut idle = Client::connect(s.addr, "app.my-1").await;
+    asleep(&s).await;
+    let (mut running, mut open, mut soon) = (Client::connect(s.addr, "app.my-2").await, Client::connect(s.addr, "app.my-2").await, Client::connect(s.addr, "app.my-2").await);
+    running.command(b"\x03sleep 15000").await;
+    open.query("begin").await.unwrap();
+    soon.command(b"\x03sleep 200").await;
+    while open.query("list").await.unwrap()[0].matches(":Query:sleep").count() < 2 {}
+    let node = s.node.clone();
+    let stop = tokio::spawn(async move { node.shutdown().await });
+    assert_eq!(idle.recv().await, None);
+    // Within the grace a statement ends well, and a transaction may.
+    assert_eq!(soon.recv().await.unwrap()[0], 0);
+    assert_eq!(open.query("select 1").await.unwrap(), ["1"]);
+    assert_eq!(error(&running.recv().await.unwrap()), (1053, "#08S01Server shutdown in progress".into()));
+    assert_eq!((running.recv().await, open.recv().await, soon.recv().await), (None, None, None));
+    tokio::time::timeout(Duration::from_secs(5), stop).await.unwrap().unwrap();
+    assert_eq!((s.node.loaded(), s.counts.opened.load(SeqCst), s.counts.closed.load(SeqCst)), (0, 2, 2));
+    assert!(TcpStream::connect(s.addr).await.is_err());
+}
+
+/// A cluster in one process: who owns which database, and the nodes by name.
+#[derive(Clone)]
+struct Cluster {
+    places: Places,
+    ending: Arc<parking_lot::Mutex<HashMap<String, CancellationToken>>>,
+}
+
+struct Member(String, Cluster);
+struct Stay(CancellationToken);
+
+impl Tenure for Stay {
+    fn ending(&self) -> BoxFuture<'static, ()> {
+        let ending = self.0.clone();
+        Box::pin(async move { ending.cancelled().await })
+    }
+}
+
+impl Owner for Member {
+    fn claim<'a>(&'a self, db: &'a str) -> BoxFuture<'a, Result<Box<dyn Tenure>, Refused>> {
+        Box::pin(async move {
+            let owner = self.1.places.lock()[db].clone();
+            if owner != self.0 {
+                return Err(Refused::Elsewhere(owner));
+            }
+            let ending = CancellationToken::new();
+            self.1.ending.lock().insert(db.into(), ending.clone());
+            Ok(Box::new(Stay(ending)) as Box<dyn Tenure>)
+        })
+    }
+}
+
+/// What the control plane does between accepting and serving: hand the connection on to its owner
+/// over a stream between the nodes.
+fn go_on(nodes: Arc<HashMap<String, Arc<Node<Fake>>>>, at: String, io: Io, resume: Resume) -> BoxFuture<'static, ()> {
+    Box::pin(async move {
+        if let End::Elsewhere { node, mut io, resume } = nodes[&at].serve(io, resume).await {
+            let (mut here, mut there) = tokio::io::duplex(1 << 16);
+            let nodes = nodes.clone();
+            tokio::spawn(async move {
+                let resume = Resume::receive(&mut there).await.unwrap();
+                go_on(nodes, node, Box::new(there), resume).await
+            });
+            resume.send(&mut here).await.unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut io, &mut here).await;
+        }
+    })
+}
+
+#[tokio::test]
+async fn a_connection_follows_its_database_from_node_to_node() {
+    let cluster = Cluster { places: Places::default(), ending: Arc::default() };
+    cluster.places.lock().insert("my-1".into(), "b".into());
+    let mut nodes = HashMap::new();
+    let mut counts = HashMap::new();
+    for name in ["a", "b"] {
+        let engine = Fake::default();
+        counts.insert(name, engine.0.clone());
+        let node = Node::new(Config { grace: Duration::from_secs(5), ..quick() }, Arc::new(Users::default()), engine);
+        node.set_owner(Arc::new(Member(name.into(), cluster.clone())));
+        nodes.insert(name.to_string(), node);
+    }
+    let nodes = Arc::new(nodes);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let front = nodes.clone();
+    tokio::spawn(async move {
+        loop {
+            let (socket, peer) = listener.accept().await.unwrap();
+            let front = front.clone();
+            tokio::spawn(async move {
+                if let Some((io, resume)) = front["a"].accept(Box::new(socket), peer, None).await {
+                    go_on(front, "a".into(), io, resume).await;
+                }
+            });
+        }
+    });
+    let opened = |n: &str| counts[n].opened.load(SeqCst);
+    let mut c = Client::connect(addr, "app.my-1").await;
+    c.query("set kept").await.unwrap();
+    assert_eq!((opened("a"), opened("b")), (0, 1));
+    // The connection's id is the one it was greeted with, wherever it is.
+    assert_eq!(nodes["b"].connections("my-1"), 1);
+
+    // The database moves while the connection sleeps: the next query finds it.
+    until("it sleeps", || nodes["b"].loaded() == 0).await;
+    cluster.places.lock().insert("my-1".into(), "a".into());
+    assert_eq!(c.query("get").await.unwrap()[0], "kept");
+    assert_eq!((opened("a"), opened("b")), (1, 1));
+
+    // It moves while in use: what is open may end first, then the session sleeps and follows.
+    c.query("begin").await.unwrap();
+    cluster.places.lock().insert("my-1".into(), "b".into());
+    cluster.ending.lock()["my-1"].cancel();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(c.query("get").await.unwrap()[0], "kept");
+    assert_eq!((counts["a"].closed.load(SeqCst), opened("b")), (0, 1));
+    c.query("commit").await.unwrap();
+    until("the old owner lets go", || nodes["a"].loaded() == 0).await;
+    assert_eq!(counts["a"].closed.load(SeqCst), 1);
+    assert_eq!(c.query("get").await.unwrap()[0], "kept");
+    assert_eq!(opened("b"), 2);
+
+    // Storage says somebody else has it: nothing is written any more, and who used it is closed.
+    let closed = counts["b"].closed.load(SeqCst);
+    counts["b"].lost.notify_waiters();
+    assert_eq!(c.recv().await, None);
+    until("it is dropped", || nodes["b"].loaded() == 0).await;
+    assert_eq!(counts["b"].closed.load(SeqCst), closed);
+}

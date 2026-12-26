@@ -22,7 +22,7 @@ type Card = Pick<PlacedResource, "kind" | "ref" | "provisioning"> & { name: stri
  * whatever it says. The same as roll-auth's `roles::rules`, where a cluster is only open to whoever is let in nowhere by name.
  */
 function opens(kind: ResourceKind, named: boolean, usual: Usual): "mark" | "yes" | "no" | undefined {
-  if (kind === "redis" || kind === "tasks") return usual === "none" ? "no" : "mark";
+  if (kind === "redis" || kind === "sqlite" || kind === "mysql" || kind === "tasks") return usual === "none" ? "no" : "mark";
   if (kind === "search") return named || usual === "none" ? "no" : usual === "all" ? "yes" : "mark";
   return kind === "postgres" ? "no" : undefined;
 }

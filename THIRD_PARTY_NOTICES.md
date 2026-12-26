@@ -28,6 +28,7 @@ A file that is copied or ported says so at its top. When you add one, keep its n
 | libpg_query's deparser (ported) | `crates/pg-engine/src/sql/deparse` | BSD-3-Clause, [text](licenses/libpg-query.txt) |
 | libxml2 2.13 (ported) | `crates/pg-engine/src/types/xml` | MIT, [text](licenses/libxml2.txt) |
 | libxslt 1.1.43 (ported) | `crates/pg-engine/src/ext/xslt` | MIT, [text](licenses/libxslt.txt) |
+| sqlite-vec 0.1.9 | `crates/sqlite-worker/vendor/sqlite-vec` | MIT or Apache-2.0, [text](licenses/sqlite-vec.txt) |
 | crossbeam-skiplist (patched) | `vendor/crossbeam-skiplist` | MIT or Apache-2.0, texts beside it |
 | kafka-protocol (patched) | `vendor/kafka-protocol` | MIT or Apache-2.0, texts beside it |
 | russh (patched) | `vendor/russh` | Apache-2.0 |

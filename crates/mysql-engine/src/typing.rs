@@ -1,0 +1,362 @@
+//! Types of bound expressions: the one place that asks mysql-types' registry of functions.
+
+use crate::plan::{By, Compare, Expr, ExprKind, Function};
+use mysql_parser::ast::{self, AggregateFunc, IntervalUnit, TemporalKind};
+use mysql_types::compare::{Comparator, mix};
+use mysql_types::func::{self, Arg, Volatility};
+use mysql_types::temporal::{parse_datetime, parse_time};
+use mysql_types::{Charset, Coercibility, Collation, Env, Error, Kind, Result, Type, Value, cast, compare};
+use std::sync::Arc;
+
+/// Types expressions as a statement's settings say.
+#[derive(Clone, Copy)]
+pub struct Typing<'a> {
+    pub env: &'a Env,
+}
+
+/// The type of a truth, and of an integer literal of so many characters.
+pub fn int_type(length: u32) -> Type {
+    Type { length, ..Type::new(Kind::BigInt) }
+}
+
+pub fn constant(value: Value, ty: Type) -> Expr {
+    let a = Arg::constant(value.clone(), ty);
+    Expr { kind: ExprKind::Const(value), ty: a.ty, nullable: a.nullable, strength: a.coercibility }
+}
+
+pub fn column(slot: usize, ty: Type, nullable: bool) -> Expr {
+    let strength = Arg::of(ty.clone()).coercibility;
+    Expr { kind: ExprKind::Slot(slot), ty, nullable, strength }
+}
+
+/// An expression of this type and no more known about it.
+pub fn of(kind: ExprKind, ty: Type, nullable: bool) -> Expr {
+    Expr { kind, ..column(0, ty, nullable) }
+}
+
+pub fn truth(kind: ExprKind, nullable: bool) -> Expr {
+    of(kind, int_type(1), nullable)
+}
+
+pub fn charset(name: &str) -> Result<Charset> {
+    Charset::by_name(name).ok_or_else(|| Error::new(1115, format!("Unknown character set: '{name}'")))
+}
+
+fn arg(e: &Expr) -> Arg {
+    let value = match &e.kind {
+        ExprKind::Const(v) => Some(v.clone()),
+        _ => None,
+    };
+    Arg { ty: e.ty.clone(), coercibility: e.strength, nullable: e.nullable, value }
+}
+
+impl Typing<'_> {
+    /// A function or an operator. One of constants alone is a constant, unless it fails: then it
+    /// fails (or not) when a row gets there.
+    pub fn call(self, name: &str, args: Vec<Expr>) -> Result<Expr> {
+        let bound = func::resolve(name, args.iter().map(arg).collect(), self.env)?;
+        let constants = args.iter().map(|a| match &a.kind {
+            ExprKind::Const(v) => Some(v.clone()),
+            _ => None,
+        }).collect::<Option<Vec<_>>>();
+        let (ty, nullable, strength) = (bound.ty.clone(), bound.nullable, bound.coercibility);
+        if let (Some(values), Volatility::Immutable) = (constants, bound.volatility()) {
+            let mut env = self.env.clone();
+            env.warnings.clear();
+            if let Ok(v) = bound.eval(&values, &mut env) {
+                if env.warnings.count == 0 {
+                    return Ok(Expr { nullable: v.is_null(), kind: ExprKind::Const(v), ty, strength });
+                }
+            }
+        }
+        Ok(Expr { kind: ExprKind::Call { function: Function(Arc::new(bound)), args }, ty, nullable, strength })
+    }
+
+    /// A built-in by the name it was called by; `None` when there is none.
+    pub fn builtin(self, name: &str, args: Vec<Expr>) -> Result<Option<Expr>> {
+        // Operators have names in the registry that no call can have.
+        let word = name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        if !word || !func::exists(name) || matches!(name, "and" | "or" | "xor" | "not" | "in" | "between" | "like" | "div" | "neg") {
+            return Ok(None);
+        }
+        self.call(name, args).map(Some)
+    }
+
+    fn by(self, a: &Expr, b: &Expr, what: &str) -> Result<By> {
+        let text = |e: &Expr| (cast::text_collation(&e.ty, self.env), e.strength);
+        // Numbers and dates never clash: only two texts need one collation.
+        let textual = |e: &Expr| e.strength < Coercibility::Numeric;
+        let collation = match (textual(a), textual(b)) {
+            (true, true) => mix(text(a), text(b), what)?.0,
+            (false, true) => text(b).0,
+            _ => text(a).0,
+        };
+        Ok(By(Comparator::new(&a.ty, &b.ty, collation)))
+    }
+
+    /// `a op b`. A constant is brought to the column's type once, when that loses nothing: then
+    /// an index of the column can be asked for it.
+    pub fn compare(self, op: Compare, a: Expr, b: Expr) -> Result<Expr> {
+        let (a, b) = (self.fit(a, &b), self.fit(b, &a));
+        let by = self.by(&a, &b, op.sql())?;
+        let nullable = op != Compare::NullSafeEq && (a.nullable || b.nullable);
+        Ok(truth(ExprKind::Compare(op, Box::new(a), Box::new(b), by), nullable))
+    }
+
+    /// `date = '2024-01-01'` and `int = '5'`: a text beside a column of dates or integers compares as
+    /// what it says, when it says that and nothing else.
+    fn fit(self, e: Expr, beside: &Expr) -> Expr {
+        let (ExprKind::Const(Value::Bytes(text)), ExprKind::Slot(_)) = (&e.kind, &beside.kind) else { return e };
+        if !e.ty.is_string() || !e.ty.charset().is_ascii_based() || !text.is_ascii() {
+            return e;
+        }
+        let ty = &beside.ty;
+        if ty.has_date() {
+            let Some(p) = parse_datetime(text).filter(|p| !p.truncated && p.offset.is_none() && p.odd.is_none() && !p.value.has_zero_part()) else { return e };
+            let day = p.value.time_part() == 0;
+            let ty = if day && ty.kind == Kind::Date { Type::new(Kind::Date) } else { Type::temporal(Kind::DateTime, p.fsp) };
+            return constant(Value::DateTime(p.value), ty);
+        }
+        if ty.is_integer() && ty.kind != Kind::Year && ty.kind != Kind::Bit {
+            let n = std::str::from_utf8(text).ok().filter(|t| t.len() <= 15).and_then(|t| t.parse::<i64>().ok());
+            return n.map_or(e, |n| constant(Value::Int(n), Type::int(Kind::BigInt, false)));
+        }
+        e
+    }
+
+    pub fn compare_rows(self, op: Compare, pairs: Vec<(Expr, Expr)>) -> Result<Expr> {
+        let nullable = op != Compare::NullSafeEq && pairs.iter().any(|(a, b)| a.nullable || b.nullable);
+        let pairs = pairs.into_iter()
+            .map(|(a, b)| self.by(&a, &b, op.sql()).map(|by| (a, b, by)))
+            .collect::<Result<_>>()?;
+        Ok(truth(ExprKind::CompareRows(op, pairs), nullable))
+    }
+
+    pub fn in_list(self, a: Expr, list: Vec<Expr>) -> Result<Expr> {
+        let nullable = a.nullable || list.iter().any(|e| e.nullable);
+        let list = list.into_iter().map(|b| self.by(&a, &b, " IN ").map(|by| (b, by))).collect::<Result<_>>()?;
+        Ok(truth(ExprKind::In(Box::new(a), list), nullable))
+    }
+
+    /// `(left…) op ANY or ALL (query)`, whose columns are `right`.
+    pub fn quantified(self, op: Compare, all: bool, left: Vec<Expr>, right: &[Expr], query: usize) -> Result<Expr> {
+        // An empty answer decides without a value; one that isn't can meet a NULL.
+        let nullable = left.iter().chain(right).any(|e| e.nullable);
+        let left = left.into_iter().zip(right).map(|(a, b)| self.by(&a, b, op.sql()).map(|by| (a, by))).collect::<Result<_>>()?;
+        Ok(truth(ExprKind::Quantified { op, all, left, query }, nullable))
+    }
+
+    pub fn case(self, operand: Option<Expr>, whens: Vec<(Expr, Expr)>, otherwise: Option<Expr>) -> Result<Expr> {
+        let results = || whens.iter().map(|(_, r)| r).chain(&otherwise);
+        let ty = self.unify(results(), "case")?;
+        let nullable = otherwise.is_none() || results().any(|r| r.nullable);
+        let strength = results().map(|r| r.strength).min().unwrap_or(Coercibility::Ignorable);
+        let otherwise = otherwise.map(Box::new);
+        let kind = match operand {
+            None => ExprKind::Case { whens, otherwise },
+            Some(o) => {
+                let whens = whens.into_iter().map(|(w, r)| self.by(&o, &w, "case").map(|by| (w, by, r))).collect::<Result<_>>()?;
+                ExprKind::Switch { operand: Box::new(o), whens, otherwise }
+            }
+        };
+        Ok(Expr { kind, ty, nullable, strength })
+    }
+
+    /// The type that holds all of theirs.
+    pub fn unify<'e>(self, all: impl Iterator<Item = &'e Expr>, what: &str) -> Result<Type> {
+        let mut types = Vec::new();
+        let mut collation: Option<(Collation, Coercibility)> = None;
+        for e in all {
+            if e.ty.is_string() || matches!(e.ty.kind, Kind::Enum | Kind::Set) {
+                let its = (e.ty.collation, e.strength);
+                collation = Some(match collation {
+                    None => its,
+                    Some(c) => mix(c, its, what)?,
+                });
+            }
+            types.push(&e.ty);
+        }
+        compare::unify(types, collation.map_or(self.env.collation, |c| c.0)).ok_or_else(|| Error::unsupported("an expression without a type"))
+    }
+
+    pub fn cast(self, e: Expr, ty: Type) -> Result<Expr> {
+        if e.ty == ty {
+            return Ok(e);
+        }
+        let strength = Arg::of(ty.clone()).coercibility;
+        // A text that is no date casts to NULL.
+        let nullable = e.nullable || ty.is_temporal() || ty.kind == Kind::Json;
+        Ok(Expr { kind: ExprKind::Cast(Box::new(e)), ty, nullable, strength })
+    }
+
+    /// `CONVERT(e USING …)`
+    pub fn convert(self, e: Expr, c: Collation) -> Result<Expr> {
+        let ty = Type { collation: c, ..self.as_text(&e) };
+        self.cast(e, ty)
+    }
+
+    /// `e COLLATE c`: 1253 when the collation is another character set's.
+    pub fn collate(self, e: Expr, c: Collation) -> Result<Expr> {
+        let text = self.as_text(&e);
+        if text.charset() != c.charset() {
+            return Err(Error::new(1253, format!("COLLATION '{}' is not valid for CHARACTER SET '{}'", c.name(), text.charset().name())));
+        }
+        let mut out = self.cast(e, Type { collation: c, ..text })?;
+        out.strength = Coercibility::Explicit;
+        Ok(out)
+    }
+
+    /// An ENUM or a SET as its text; anything else as it is.
+    pub fn text(self, e: Expr) -> Result<Expr> {
+        if !matches!(e.ty.kind, Kind::Enum | Kind::Set) {
+            return Ok(e);
+        }
+        let ty = Type::varchar(e.ty.length, e.ty.collation);
+        self.cast(e, ty)
+    }
+
+    fn as_text(self, e: &Expr) -> Type {
+        if e.ty.is_string() { e.ty.clone() } else { Type::varchar(cast::text_width(&e.ty), self.env.collation) }
+    }
+
+    /// `CAST(… AS ty)`
+    pub fn cast_type(self, ty: &ast::CastType) -> Result<Type> {
+        use ast::CastType as C;
+        let fsp = |n: &Option<u32>| match n.unwrap_or(0) {
+            n @ 0..=6 => Ok(n as u8),
+            n => Err(Error::new(1426, format!("Too-big precision {n} specified for 'CAST'. Maximum is 6."))),
+        };
+        let long = |n: &Option<u64>| n.map_or(Ok(u32::MAX), |n| u32::try_from(n).map_err(|_| Error::new(1439, "Display width out of range for column 'cast as char' (max = 4294967295)")));
+        Ok(match ty {
+            C::Binary(n) => sized(long(n)?, Collation::BINARY),
+            C::Char { length, charset: cs } => sized(long(length)?, match cs {
+                None => self.env.collation,
+                Some(ast::Charset::Named(c)) => Collation::default_of(charset(&c.name)?),
+                Some(ast::Charset::Short(c)) => Collation::default_of(charset(c)?),
+                Some(ast::Charset::NamedBinary(Some(c))) => Collation::bin_of(charset(&c.name)?),
+                Some(ast::Charset::NamedBinary(None)) => Collation::bin_of(self.env.collation.charset()),
+            }),
+            C::Signed => Type::int(Kind::BigInt, false),
+            C::Unsigned => Type::int(Kind::BigInt, true),
+            C::Date => Type::new(Kind::Date),
+            C::Year => Type::new(Kind::Year),
+            C::Time(n) => Type::temporal(Kind::Time, fsp(n)?),
+            C::DateTime(n) => Type::temporal(Kind::DateTime, fsp(n)?),
+            C::Decimal { precision, scale } => {
+                let (p, s) = (precision.unwrap_or(10), scale.unwrap_or(0));
+                match () {
+                    _ if s > 30 => return Err(Error::new(1425, format!("Too big scale {s} specified for column 'cast'. Maximum is 30."))),
+                    _ if p > 65 => return Err(Error::new(1426, format!("Too-big precision {p} specified for 'cast'. Maximum is 65."))),
+                    _ if s > p => return Err(Error::new(1427, "For float(M,D), double(M,D) or decimal(M,D), M must be >= D (column 'cast').")),
+                    _ => Type::decimal(p.max(1), s as u8),
+                }
+            }
+            C::Float => Type::new(Kind::Float),
+            C::Double => Type::double(),
+            C::Json => Type::new(Kind::Json),
+            C::Geometry(_) => return Err(Error::unsupported("spatial types")),
+        })
+    }
+
+    /// `DATE '2024-01-01'` and its like: 1525 for a text that is none.
+    pub fn temporal(self, kind: TemporalKind, text: &[u8]) -> Result<Expr> {
+        let written = String::from_utf8_lossy(text);
+        let wrong = |what| Error::new(1525, format!("Incorrect {what} value: '{written}'"));
+        Ok(match kind {
+            TemporalKind::Date => {
+                let p = parse_datetime(text).filter(|p| !p.truncated && !p.has_time).ok_or_else(|| wrong("DATE"))?;
+                constant(Value::DateTime(p.value.date_part()), Type::new(Kind::Date))
+            }
+            TemporalKind::Time => {
+                let p = parse_time(text).filter(|p| !p.truncated).ok_or_else(|| wrong("TIME"))?;
+                constant(Value::Time(p.value), Type::temporal(Kind::Time, p.fsp))
+            }
+            TemporalKind::Timestamp => {
+                let p = parse_datetime(text).filter(|p| !p.truncated).ok_or_else(|| wrong("DATETIME"))?;
+                constant(Value::DateTime(p.value), Type::temporal(Kind::DateTime, p.fsp))
+            }
+        })
+    }
+
+    /// A function whose first argument is a unit, as a word: `extract`, `timestampdiff`,
+    /// `date_add`, `date_sub`.
+    pub fn with_unit(self, name: &str, unit: IntervalUnit, mut args: Vec<Expr>) -> Result<Expr> {
+        let word = unit_name(unit);
+        args.insert(0, constant(Value::str(word), Type::varchar(word.len() as u32, Collation::DEFAULT)));
+        self.call(name, args)
+    }
+
+    pub fn aggregate(self, func: AggregateFunc, args: &[Expr]) -> Result<Type> {
+        use AggregateFunc::*;
+        let Some(a) = args.first() else { return Ok(int_type(21)) };
+        Ok(match func {
+            Count => int_type(21),
+            Min | Max => a.ty.clone(),
+            // An exact sum has 22 digits more; an average so many decimals more.
+            Sum if exact(&a.ty) => {
+                let (p, s) = digits(&a.ty);
+                Type::decimal((p + 22).min(65), s)
+            }
+            Avg if exact(&a.ty) => {
+                let (p, s) = digits(&a.ty);
+                let more = self.env.div_precision_increment;
+                Type::decimal((p + more as u32).min(65), (s + more).min(30))
+            }
+            Sum | Avg | StddevPop | StddevSamp | VarPop | VarSamp => Type::double(),
+            BitAnd | BitOr | BitXor => Type::int(Kind::BigInt, true),
+            GroupConcat => {
+                let c = args.iter().find(|a| a.ty.is_string()).map_or(self.env.collation, |a| a.ty.collation);
+                cast::text_type(self.env.group_concat_max_len.min(u32::MAX as usize) as u32, c)
+            }
+            JsonArrayAgg | JsonObjectAgg => Type::new(Kind::Json),
+        })
+    }
+}
+
+/// CHAR(n) of a cast: a VARCHAR, or a text when it is longer than one may be.
+fn sized(length: u32, c: Collation) -> Type {
+    if length as u64 * c.charset().max_len() as u64 <= 65_535 { Type::varchar(length, c) } else { Type::string(Kind::LongText, length, c) }
+}
+
+fn exact(t: &Type) -> bool {
+    t.is_integer() || t.kind == Kind::Decimal || t.kind == Kind::Null
+}
+
+/// The digits a value has at most, and those after its point.
+fn digits(t: &Type) -> (u32, u8) {
+    match t.kind {
+        Kind::Decimal => (t.length, t.scale),
+        Kind::TinyInt => (3, 0),
+        Kind::SmallInt => (5, 0),
+        Kind::MediumInt => (if t.unsigned { 8 } else { 7 }, 0),
+        Kind::Int => (10, 0),
+        Kind::Year => (4, 0),
+        _ => (if t.unsigned { 20 } else { t.length.min(19) }, 0),
+    }
+}
+
+fn unit_name(u: IntervalUnit) -> &'static str {
+    use IntervalUnit::*;
+    match u {
+        Microsecond => "MICROSECOND",
+        Second => "SECOND",
+        Minute => "MINUTE",
+        Hour => "HOUR",
+        Day => "DAY",
+        Week => "WEEK",
+        Month => "MONTH",
+        Quarter => "QUARTER",
+        Year => "YEAR",
+        SecondMicrosecond => "SECOND_MICROSECOND",
+        MinuteMicrosecond => "MINUTE_MICROSECOND",
+        MinuteSecond => "MINUTE_SECOND",
+        HourMicrosecond => "HOUR_MICROSECOND",
+        HourSecond => "HOUR_SECOND",
+        HourMinute => "HOUR_MINUTE",
+        DayMicrosecond => "DAY_MICROSECOND",
+        DaySecond => "DAY_SECOND",
+        DayMinute => "DAY_MINUTE",
+        DayHour => "DAY_HOUR",
+        YearMonth => "YEAR_MONTH",
+    }
+}

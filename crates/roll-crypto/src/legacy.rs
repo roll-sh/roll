@@ -53,6 +53,10 @@ pub enum Protects {
     Md5Crypt,
     /// CQL's `mask_hash` with MD5 or SHA-1.
     Masking,
+    /// MySQL's `mysql_native_password`: a password's double SHA-1, and the exchange over it.
+    MysqlNativePassword,
+    /// The password a MySQL client without TLS sends under the server's RSA key (OAEP with SHA-1).
+    MysqlRsa,
 }
 
 impl Protects {
@@ -63,6 +67,8 @@ impl Protects {
             Protects::Saml => "SAML signed with RSA-SHA1 or SHA-1 digests: have the identity provider sign with SHA-256",
             Protects::Md5Crypt => "MD5-crypt password hashes",
             Protects::Masking => "mask_hash with MD5 or SHA-1: use SHA-256",
+            Protects::MysqlNativePassword => "mysql_native_password: use caching_sha2_password",
+            Protects::MysqlRsa => "a MySQL password under RSA-OAEP with SHA-1: connect over TLS",
         }
     }
 }
@@ -168,4 +174,42 @@ pub fn hmac_sha1(why: Protects, key: &[u8], data: &[u8]) -> Result<[u8; 20], Ref
 pub fn rsa_pkcs1_sha1(why: Protects) -> Result<&'static crate::ring::signature::RsaParameters, Refused> {
     allowed(why)?;
     Ok(&crate::ring::signature::RSA_PKCS1_2048_8192_SHA1_FOR_LEGACY_USE_ONLY)
+}
+
+/// An RSA key that opens what was sealed to it with OAEP over SHA-1: only [`Protects::MysqlRsa`]
+/// needs it. On aws-lc, whose decryption takes the same time whatever the message (RustCrypto's
+/// `rsa` doesn't). A FIPS build refuses to make one.
+#[cfg(feature = "oaep")]
+pub struct OaepSha1Key {
+    private: aws_lc_rs::rsa::OaepPrivateDecryptingKey,
+    pem: String,
+}
+
+#[cfg(feature = "oaep")]
+impl OaepSha1Key {
+    /// A new 2048-bit key (some tens of milliseconds of CPU).
+    pub fn generate(why: Protects) -> Result<OaepSha1Key, String> {
+        use aws_lc_rs::encoding::AsDer as _;
+        use aws_lc_rs::rsa::{KeySize, OaepPrivateDecryptingKey, PrivateDecryptingKey};
+        use base64::Engine as _;
+        allowed(why).map_err(|e| e.to_string())?;
+        let failed = |_| "making an RSA key".to_string();
+        let private = PrivateDecryptingKey::generate(KeySize::Rsa2048).map_err(failed)?;
+        let spki = private.public_key().as_der().map_err(failed)?;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(spki.as_ref());
+        let lines: String = b64.as_bytes().chunks(64).map(|l| format!("{}\n", String::from_utf8_lossy(l))).collect();
+        let pem = format!("-----BEGIN PUBLIC KEY-----\n{lines}-----END PUBLIC KEY-----\n");
+        Ok(OaepSha1Key { private: OaepPrivateDecryptingKey::new(private).map_err(failed)?, pem })
+    }
+
+    pub fn public_pem(&self) -> &str {
+        &self.pem
+    }
+
+    pub fn open(&self, sealed: &[u8]) -> Option<Vec<u8>> {
+        let mut out = vec![0; self.private.min_output_size()];
+        let n = self.private.decrypt(&aws_lc_rs::rsa::OAEP_SHA1_MGF1SHA1, sealed, &mut out, None).ok()?.len();
+        out.truncate(n);
+        Some(out)
+    }
 }

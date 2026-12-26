@@ -2,16 +2,16 @@
 
 export type Look = "id" | "number" | "time" | "yes-no" | "data" | "word" | "text";
 
-const NUMBER = /^(smallint|int|integer|int[248]|bigint|varint|tinyint|counter|numeric|decimal|real|float|float[48]|double)\b/;
-const DATA = /^(jsonb?|map<|list<|set<|frozen<)|\[\]$/;
+const NUMBER = /^(smallint|mediumint|int|integer|int[248]|bigint|varint|tinyint|counter|numeric|decimal|real|float|float[48]|double)\b/i;
+const DATA = /^(jsonb?|map<|list<|set<|frozen<)|\[\]$/i;
 
 /** Of a column's name, its type and the values on screen. */
 export function lookOf(name: string, type: string, values: (string | null)[]): Look {
-  if (/^(id|key|uuid)$|_id$/i.test(name) || /^(time)?uuid$/.test(type)) return "id";
+  if (/^(id|key|uuid)$|_id$/i.test(name) || /^(time)?uuid$/i.test(type)) return "id";
   if (DATA.test(type)) return "data";
   if (NUMBER.test(type)) return "number";
-  if (/^(timestamp|date)/.test(type)) return "time";
-  if (/^bool/.test(type)) return "yes-no";
+  if (/^(timestamp|date)/i.test(type)) return "time";
+  if (/^bool/i.test(type)) return "yes-no";
   // A query's answer comes without types: what every value looks like says enough.
   const said = type ? [] : values.filter((v): v is string => !!v);
   if (said.length && said.every((v) => /^-?[$€£]?(\d+|\d{1,3}(,\d{3})+)(\.\d+)?$/.test(v))) return "number";

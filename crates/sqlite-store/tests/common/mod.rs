@@ -1,0 +1,101 @@
+//! Object storage in memory that answers as S3 does: after a while, and counting.
+#![allow(dead_code)]
+
+use futures::stream::BoxStream;
+use object_store::memory::InMemory;
+use object_store::path::Path;
+use object_store::*;
+use pg_storage::Objects;
+use sqlite_store::{Store, StoreConfig};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::Duration;
+use tenant_log::{Log, LogConfig};
+
+/// Bytes a second of one connection.
+const THROUGHPUT: u64 = 90 << 20;
+
+#[derive(Debug, Default)]
+pub struct S3 {
+    inner: InMemory,
+    /// To the first byte of an answer.
+    pub latency: Duration,
+    pub gets: AtomicU64,
+    pub got: AtomicU64,
+    pub puts: AtomicU64,
+    pub put: AtomicU64,
+    /// Bytes written under `dblog/seg/`: the log.
+    pub logged: AtomicU64,
+}
+
+impl std::fmt::Display for S3 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a model of S3")
+    }
+}
+
+impl S3 {
+    pub fn new(latency: Duration) -> Arc<Self> {
+        Arc::new(Self { latency, ..Default::default() })
+    }
+
+    /// Requests and bytes since the last call: gets, bytes got, puts, bytes put.
+    pub fn take(&self) -> [u64; 4] {
+        [&self.gets, &self.got, &self.puts, &self.put].map(|c| c.swap(0, Relaxed))
+    }
+
+    async fn wait(&self, bytes: u64) {
+        if !self.latency.is_zero() {
+            tokio::time::sleep(self.latency + Duration::from_micros(bytes * 1_000_000 / THROUGHPUT)).await;
+        }
+    }
+
+    /// Bytes in the bucket under `prefix`.
+    pub async fn stored(self: &Arc<Self>, prefix: &str) -> u64 {
+        Objects::over(self.clone(), "").list(prefix).await.unwrap().iter().map(|o| o.1).sum()
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for S3 {
+    async fn put_opts(&self, to: &Path, body: PutPayload, opts: PutOptions) -> Result<PutResult> {
+        let n = body.content_length() as u64;
+        self.puts.fetch_add(1, Relaxed);
+        self.put.fetch_add(n, Relaxed);
+        if to.as_ref().starts_with("dblog/seg") {
+            self.logged.fetch_add(n, Relaxed);
+        }
+        self.wait(n).await;
+        self.inner.put_opts(to, body, opts).await
+    }
+    async fn put_multipart_opts(&self, to: &Path, opts: PutMultipartOptions) -> Result<Box<dyn MultipartUpload>> {
+        self.puts.fetch_add(2, Relaxed);
+        self.inner.put_multipart_opts(to, opts).await
+    }
+    async fn get_opts(&self, from: &Path, opts: GetOptions) -> Result<GetResult> {
+        self.gets.fetch_add(1, Relaxed);
+        let r = self.inner.get_opts(from, opts).await;
+        let n = r.as_ref().map_or(0, |r| r.range.end - r.range.start);
+        self.got.fetch_add(n, Relaxed);
+        self.wait(n).await;
+        r
+    }
+    fn delete_stream(&self, paths: BoxStream<'static, Result<Path>>) -> BoxStream<'static, Result<Path>> {
+        self.inner.delete_stream(paths)
+    }
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+    async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> Result<()> {
+        self.inner.copy_opts(from, to, opts).await
+    }
+}
+
+/// A node over the bucket. Nodes of one bucket have its name.
+pub async fn node(s3: &Arc<S3>, bucket: &str, cfg: StoreConfig) -> Arc<Store> {
+    let log = Log::start("test", Objects::over(s3.clone(), bucket), LogConfig { min_gap: Duration::ZERO, quarantine: Duration::ZERO, ..Default::default() }).await.unwrap();
+    Store::start(log, cfg).unwrap()
+}

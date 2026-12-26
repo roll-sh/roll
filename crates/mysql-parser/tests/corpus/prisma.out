@@ -1,0 +1,27 @@
+ok 0
+ok 0
+ok 0
+ok 0
+1049 42000 "Unknown database 'main'"
+1146 42S02 "Table 'ask_prisma.User' doesn't exist"
+1146 42S02 "Table 'ask_prisma.User' doesn't exist"
+1049 42000 "Unknown database 'main'"
+1049 42000 "Unknown database 'main'"
+1049 42000 "Unknown database 'main'"
+1146 42S02 "Table 'ask_prisma.User' doesn't exist"
+1146 42S02 "Table 'ask_prisma.User' doesn't exist"
+ok 1
+ok 1
+ok 1
+ok 0
+ok 0
+ok 0
+1146 42S02 "Table 'ask_prisma.users' doesn't exist"
+1146 42S02 "Table 'ask_prisma.users' doesn't exist"
+1146 42S02 "Table 'ask_prisma.user' doesn't exist"
+1146 42S02 "Table 'ask_prisma.user' doesn't exist"
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+ok 0
+ok 0
+ok 0
+ok 0

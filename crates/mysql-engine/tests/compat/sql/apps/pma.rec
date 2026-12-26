@@ -1,0 +1,2536 @@
+>>> d180da67 s1 CREATE DATABASE `pma`
+  ok 1
+>>> 29731a29 s1 USE `pma`
+  ok 0
+>>> ae393bde s1 select @@version_comment limit 1
+# @@version_comment var_string(87380,31) charset 255
+  = @@version_comment
+  MySQL Community Server - GPL
+  rows 1
+>>> abab91c0 s1 CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, a VARCHAR(20), b DECIMAL(5,2), KEY (a))
+  ok 0
+>>> 9d50707e s1 INSERT INTO t (a, b) VALUES ('x', 1.5), ('y', 2)
+  ok 2 id 1 Records: 2  Duplicates: 0  Warnings: 0
+>>> c2167720 s1 CREATE TABLE c (id INT PRIMARY KEY, t_id INT, FOREIGN KEY (t_id) REFERENCES t (id))
+  ok 0
+>>> 056f5008 s1 CREATE VIEW v AS SELECT a FROM t
+  ok 0
+>>> 56ec9e5d s1 
+  left
+>>> f51e250b s2 SELECT @@version, @@version_comment
+# @@version var_string(87380,31) charset 255
+# @@version_comment var_string(87380,31) charset 255
+  = @@version | @@version_comment
+  8.4.13 | MySQL Community Server - GPL
+  rows 1
+>>> cbc83883 s2 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_general_ci'
+  ok 0
+>>> f4b7e814 s2 SET lc_messages = 'en_US'
+  ok 0
+>>> ac62f3a7 s3 SHOW TABLES FROM `phpmyadmin`
+  error 1049 42000 Unknown database 'phpmyadmin'
+>>> 96cf2e35 s2 SET collation_connection = 'utf8mb4_unicode_ci'
+  ok 0
+>>> ab62f214 s3 SHOW TABLES FROM `phpmyadmin`
+  error 1049 42000 Unknown database 'phpmyadmin'
+>>> 936664e7 s2 SELECT 1 FROM mysql.user LIMIT 1
+# 1 longlong(2) charset 63 not_null binary
+  = 1
+  1
+  rows 1
+>>> f058f35c s2 USE `mysql`
+  ok 0
+>>> 31dd9ebf s2 SELECT CURRENT_USER()
+# CURRENT_USER() var_string(1152,31) charset 45
+  = CURRENT_USER()
+  root@localhost
+  rows 1
+>>> 56b7f00d s2 SHOW GRANTS
+# Grants for root@localhost var_string(4096,31) charset 45 not_null
+  = Grants for root@localhost
+  GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, RELOAD, SHUTDOWN, PROCESS, FILE, REFERENCES, INDEX, ALTER, SHOW DATABASES, SUPER, CREATE TEMPORARY TABLES, LOCK TABLES, EXECUTE, REPLICATION SLAVE, REPLICATION CLIENT, CREATE VIEW, SHOW VIEW, CREATE ROUTINE, ALTER ROUTINE, CREATE USER, EVENT, TRIGGER, CREATE TABLESPACE, CREATE ROLE, DROP ROLE ON *.* TO `root`@`localhost` WITH GRANT OPTION
+  GRANT ALLOW_NONEXISTENT_DEFINER,APPLICATION_PASSWORD_ADMIN,AUDIT_ABORT_EXEMPT,AUDIT_ADMIN,AUTHENTICATION_POLICY_ADMIN,BACKUP_ADMIN,BINLOG_ADMIN,BINLOG_ENCRYPTION_ADMIN,CLONE_ADMIN,CONNECTION_ADMIN,ENCRYPTION_KEY_ADMIN,FIREWALL_EXEMPT,FLUSH_OPTIMIZER_COSTS,FLUSH_PRIVILEGES,FLUSH_STATUS,FLUSH_TABLES,FLUSH_USER_RESOURCES,GROUP_REPLICATION_ADMIN,GROUP_REPLICATION_STREAM,INNODB_REDO_LOG_ARCHIVE,INNODB_REDO_LOG_ENABLE,OPTIMIZE_LOCAL_TABLE,PASSWORDLESS_USER_ADMIN,PERSIST_RO_VARIABLES_ADMIN,REPLICATION_APPLIER,REPLICATION_SLAVE_ADMIN,RESOURCE_GROUP_ADMIN,RESOURCE_GROUP_USER,ROLE_ADMIN,SENSITIVE_VARIABLES_OBSERVER,SERVICE_CONNECTION_ADMIN,SESSION_VARIABLES_ADMIN,SET_ANY_DEFINER,SHOW_ROUTINE,SYSTEM_USER,SYSTEM_VARIABLES_ADMIN,TABLE_ENCRYPTION_ADMIN,TELEMETRY_LOG_ADMIN,TRANSACTION_GTID_TAG,XA_RECOVER_ADMIN ON *.* TO `root`@`localhost` WITH GRANT OPTION
+  GRANT PROXY ON ``@`` TO `root`@`localhost` WITH GRANT OPTION
+  rows 3
+>>> 89865378 s2 SELECT `CHARACTER_SET_NAME` AS `Charset`, `DEFAULT_COLLATE_NAME` AS `Default collation`, `DESCRIPTIO
+# Charset var_string(256) charset 45 not_null unique_key no_default_value
+# Default collation var_string(256) charset 45 not_null unique_key no_default_value
+# Description var_string(8192) charset 45 not_null no_default_value
+# Maxlen long(10) charset 63 not_null unsigned no_default_value
+  = Charset | Default collation | Description | Maxlen
+  armscii8 | armscii8_general_ci | ARMSCII-8 Armenian | 1
+  ascii | ascii_general_ci | US ASCII | 1
+  big5 | big5_chinese_ci | Big5 Traditional Chinese | 2
+  binary | binary | Binary pseudo charset | 1
+  cp1250 | cp1250_general_ci | Windows Central European | 1
+  cp1251 | cp1251_general_ci | Windows Cyrillic | 1
+  cp1256 | cp1256_general_ci | Windows Arabic | 1
+  cp1257 | cp1257_general_ci | Windows Baltic | 1
+  cp850 | cp850_general_ci | DOS West European | 1
+  cp852 | cp852_general_ci | DOS Central European | 1
+  cp866 | cp866_general_ci | DOS Russian | 1
+  cp932 | cp932_japanese_ci | SJIS for Windows Japanese | 2
+  dec8 | dec8_swedish_ci | DEC West European | 1
+  eucjpms | eucjpms_japanese_ci | UJIS for Windows Japanese | 3
+  euckr | euckr_korean_ci | EUC-KR Korean | 2
+  gb18030 | gb18030_chinese_ci | China National Standard GB18030 | 4
+  gb2312 | gb2312_chinese_ci | GB2312 Simplified Chinese | 2
+  gbk | gbk_chinese_ci | GBK Simplified Chinese | 2
+  geostd8 | geostd8_general_ci | GEOSTD8 Georgian | 1
+  greek | greek_general_ci | ISO 8859-7 Greek | 1
+  hebrew | hebrew_general_ci | ISO 8859-8 Hebrew | 1
+  hp8 | hp8_english_ci | HP West European | 1
+  keybcs2 | keybcs2_general_ci | DOS Kamenicky Czech-Slovak | 1
+  koi8r | koi8r_general_ci | KOI8-R Relcom Russian | 1
+  koi8u | koi8u_general_ci | KOI8-U Ukrainian | 1
+  latin1 | latin1_swedish_ci | cp1252 West European | 1
+  latin2 | latin2_general_ci | ISO 8859-2 Central European | 1
+  latin5 | latin5_turkish_ci | ISO 8859-9 Turkish | 1
+  latin7 | latin7_general_ci | ISO 8859-13 Baltic | 1
+  macce | macce_general_ci | Mac Central European | 1
+  macroman | macroman_general_ci | Mac West European | 1
+  sjis | sjis_japanese_ci | Shift-JIS Japanese | 2
+  swe7 | swe7_swedish_ci | 7bit Swedish | 1
+  tis620 | tis620_thai_ci | TIS620 Thai | 1
+  ucs2 | ucs2_general_ci | UCS-2 Unicode | 2
+  ujis | ujis_japanese_ci | EUC-JP Japanese | 3
+  utf16 | utf16_general_ci | UTF-16 Unicode | 4
+  utf16le | utf16le_general_ci | UTF-16LE Unicode | 4
+  utf32 | utf32_general_ci | UTF-32 Unicode | 4
+  utf8mb3 | utf8mb3_general_ci | UTF-8 Unicode | 3
+  utf8mb4 | utf8mb4_0900_ai_ci | UTF-8 Unicode | 4
+  rows 41
+>>> df0f79b3 s2 SELECT `COLLATION_NAME` AS `Collation`, `CHARACTER_SET_NAME` AS `Charset`, `ID` AS `Id`, `IS_DEFAULT
+# Collation var_string(256) charset 45 not_null no_default_value
+# Charset var_string(256) charset 45 not_null no_default_value
+# Id longlong(20) charset 63 not_null unsigned
+# Default var_string(12) charset 45 not_null
+# Compiled var_string(12) charset 45 not_null
+# Sortlen long(10) charset 63 not_null unsigned no_default_value
+  = Collation | Charset | Id | Default | Compiled | Sortlen
+  armscii8_bin | armscii8 | 64 |  | Yes | 1
+  armscii8_general_ci | armscii8 | 32 | Yes | Yes | 1
+  ascii_bin | ascii | 65 |  | Yes | 1
+  ascii_general_ci | ascii | 11 | Yes | Yes | 1
+  big5_bin | big5 | 84 |  | Yes | 1
+  big5_chinese_ci | big5 | 1 | Yes | Yes | 1
+  binary | binary | 63 | Yes | Yes | 1
+  cp1250_bin | cp1250 | 66 |  | Yes | 1
+  cp1250_croatian_ci | cp1250 | 44 |  | Yes | 1
+  cp1250_czech_cs | cp1250 | 34 |  | Yes | 2
+  cp1250_general_ci | cp1250 | 26 | Yes | Yes | 1
+  cp1250_polish_ci | cp1250 | 99 |  | Yes | 1
+  cp1251_bin | cp1251 | 50 |  | Yes | 1
+  cp1251_bulgarian_ci | cp1251 | 14 |  | Yes | 1
+  cp1251_general_ci | cp1251 | 51 | Yes | Yes | 1
+  cp1251_general_cs | cp1251 | 52 |  | Yes | 1
+  cp1251_ukrainian_ci | cp1251 | 23 |  | Yes | 1
+  cp1256_bin | cp1256 | 67 |  | Yes | 1
+  cp1256_general_ci | cp1256 | 57 | Yes | Yes | 1
+  cp1257_bin | cp1257 | 58 |  | Yes | 1
+  cp1257_general_ci | cp1257 | 59 | Yes | Yes | 1
+  cp1257_lithuanian_ci | cp1257 | 29 |  | Yes | 1
+  cp850_bin | cp850 | 80 |  | Yes | 1
+  cp850_general_ci | cp850 | 4 | Yes | Yes | 1
+  cp852_bin | cp852 | 81 |  | Yes | 1
+  cp852_general_ci | cp852 | 40 | Yes | Yes | 1
+  cp866_bin | cp866 | 68 |  | Yes | 1
+  cp866_general_ci | cp866 | 36 | Yes | Yes | 1
+  cp932_bin | cp932 | 96 |  | Yes | 1
+  cp932_japanese_ci | cp932 | 95 | Yes | Yes | 1
+  dec8_bin | dec8 | 69 |  | Yes | 1
+  dec8_swedish_ci | dec8 | 3 | Yes | Yes | 1
+  eucjpms_bin | eucjpms | 98 |  | Yes | 1
+  eucjpms_japanese_ci | eucjpms | 97 | Yes | Yes | 1
+  euckr_bin | euckr | 85 |  | Yes | 1
+  euckr_korean_ci | euckr | 19 | Yes | Yes | 1
+  gb18030_bin | gb18030 | 249 |  | Yes | 1
+  gb18030_chinese_ci | gb18030 | 248 | Yes | Yes | 2
+  gb18030_unicode_520_ci | gb18030 | 250 |  | Yes | 8
+  gb2312_bin | gb2312 | 86 |  | Yes | 1
+  gb2312_chinese_ci | gb2312 | 24 | Yes | Yes | 1
+  gbk_bin | gbk | 87 |  | Yes | 1
+  gbk_chinese_ci | gbk | 28 | Yes | Yes | 1
+  geostd8_bin | geostd8 | 93 |  | Yes | 1
+  geostd8_general_ci | geostd8 | 92 | Yes | Yes | 1
+  greek_bin | greek | 70 |  | Yes | 1
+  greek_general_ci | greek | 25 | Yes | Yes | 1
+  hebrew_bin | hebrew | 71 |  | Yes | 1
+  hebrew_general_ci | hebrew | 16 | Yes | Yes | 1
+  hp8_bin | hp8 | 72 |  | Yes | 1
+  hp8_english_ci | hp8 | 6 | Yes | Yes | 1
+  keybcs2_bin | keybcs2 | 73 |  | Yes | 1
+  keybcs2_general_ci | keybcs2 | 37 | Yes | Yes | 1
+  koi8r_bin | koi8r | 74 |  | Yes | 1
+  koi8r_general_ci | koi8r | 7 | Yes | Yes | 1
+  koi8u_bin | koi8u | 75 |  | Yes | 1
+  koi8u_general_ci | koi8u | 22 | Yes | Yes | 1
+  latin1_bin | latin1 | 47 |  | Yes | 1
+  latin1_danish_ci | latin1 | 15 |  | Yes | 1
+  latin1_general_ci | latin1 | 48 |  | Yes | 1
+  latin1_general_cs | latin1 | 49 |  | Yes | 1
+  latin1_german1_ci | latin1 | 5 |  | Yes | 1
+  latin1_german2_ci | latin1 | 31 |  | Yes | 2
+  latin1_spanish_ci | latin1 | 94 |  | Yes | 1
+  latin1_swedish_ci | latin1 | 8 | Yes | Yes | 1
+  latin2_bin | latin2 | 77 |  | Yes | 1
+  latin2_croatian_ci | latin2 | 27 |  | Yes | 1
+  latin2_czech_cs | latin2 | 2 |  | Yes | 4
+  latin2_general_ci | latin2 | 9 | Yes | Yes | 1
+  latin2_hungarian_ci | latin2 | 21 |  | Yes | 1
+  latin5_bin | latin5 | 78 |  | Yes | 1
+  latin5_turkish_ci | latin5 | 30 | Yes | Yes | 1
+  latin7_bin | latin7 | 79 |  | Yes | 1
+  latin7_estonian_cs | latin7 | 20 |  | Yes | 1
+  latin7_general_ci | latin7 | 41 | Yes | Yes | 1
+  latin7_general_cs | latin7 | 42 |  | Yes | 1
+  macce_bin | macce | 43 |  | Yes | 1
+  macce_general_ci | macce | 38 | Yes | Yes | 1
+  macroman_bin | macroman | 53 |  | Yes | 1
+  macroman_general_ci | macroman | 39 | Yes | Yes | 1
+  sjis_bin | sjis | 88 |  | Yes | 1
+  sjis_japanese_ci | sjis | 13 | Yes | Yes | 1
+  swe7_bin | swe7 | 82 |  | Yes | 1
+  swe7_swedish_ci | swe7 | 10 | Yes | Yes | 1
+  tis620_bin | tis620 | 89 |  | Yes | 1
+  tis620_thai_ci | tis620 | 18 | Yes | Yes | 4
+  ucs2_bin | ucs2 | 90 |  | Yes | 1
+  ucs2_croatian_ci | ucs2 | 149 |  | Yes | 8
+  ucs2_czech_ci | ucs2 | 138 |  | Yes | 8
+  ucs2_danish_ci | ucs2 | 139 |  | Yes | 8
+  ucs2_esperanto_ci | ucs2 | 145 |  | Yes | 8
+  ucs2_estonian_ci | ucs2 | 134 |  | Yes | 8
+  ucs2_general_ci | ucs2 | 35 | Yes | Yes | 1
+  ucs2_general_mysql500_ci | ucs2 | 159 |  | Yes | 1
+  ucs2_german2_ci | ucs2 | 148 |  | Yes | 8
+  ucs2_hungarian_ci | ucs2 | 146 |  | Yes | 8
+  ucs2_icelandic_ci | ucs2 | 129 |  | Yes | 8
+  ucs2_latvian_ci | ucs2 | 130 |  | Yes | 8
+  ucs2_lithuanian_ci | ucs2 | 140 |  | Yes | 8
+  ucs2_persian_ci | ucs2 | 144 |  | Yes | 8
+  ucs2_polish_ci | ucs2 | 133 |  | Yes | 8
+  ucs2_roman_ci | ucs2 | 143 |  | Yes | 8
+  ucs2_romanian_ci | ucs2 | 131 |  | Yes | 8
+  ucs2_sinhala_ci | ucs2 | 147 |  | Yes | 8
+  ucs2_slovak_ci | ucs2 | 141 |  | Yes | 8
+  ucs2_slovenian_ci | ucs2 | 132 |  | Yes | 8
+  ucs2_spanish2_ci | ucs2 | 142 |  | Yes | 8
+  ucs2_spanish_ci | ucs2 | 135 |  | Yes | 8
+  ucs2_swedish_ci | ucs2 | 136 |  | Yes | 8
+  ucs2_turkish_ci | ucs2 | 137 |  | Yes | 8
+  ucs2_unicode_520_ci | ucs2 | 150 |  | Yes | 8
+  ucs2_unicode_ci | ucs2 | 128 |  | Yes | 8
+  ucs2_vietnamese_ci | ucs2 | 151 |  | Yes | 8
+  ujis_bin | ujis | 91 |  | Yes | 1
+  ujis_japanese_ci | ujis | 12 | Yes | Yes | 1
+  utf16_bin | utf16 | 55 |  | Yes | 1
+  utf16_croatian_ci | utf16 | 122 |  | Yes | 8
+  utf16_czech_ci | utf16 | 111 |  | Yes | 8
+  utf16_danish_ci | utf16 | 112 |  | Yes | 8
+  utf16_esperanto_ci | utf16 | 118 |  | Yes | 8
+  utf16_estonian_ci | utf16 | 107 |  | Yes | 8
+  utf16_general_ci | utf16 | 54 | Yes | Yes | 1
+  utf16_german2_ci | utf16 | 121 |  | Yes | 8
+  utf16_hungarian_ci | utf16 | 119 |  | Yes | 8
+  utf16_icelandic_ci | utf16 | 102 |  | Yes | 8
+  utf16_latvian_ci | utf16 | 103 |  | Yes | 8
+  utf16_lithuanian_ci | utf16 | 113 |  | Yes | 8
+  utf16_persian_ci | utf16 | 117 |  | Yes | 8
+  utf16_polish_ci | utf16 | 106 |  | Yes | 8
+  utf16_roman_ci | utf16 | 116 |  | Yes | 8
+  utf16_romanian_ci | utf16 | 104 |  | Yes | 8
+  utf16_sinhala_ci | utf16 | 120 |  | Yes | 8
+  utf16_slovak_ci | utf16 | 114 |  | Yes | 8
+  utf16_slovenian_ci | utf16 | 105 |  | Yes | 8
+  utf16_spanish2_ci | utf16 | 115 |  | Yes | 8
+  utf16_spanish_ci | utf16 | 108 |  | Yes | 8
+  utf16_swedish_ci | utf16 | 109 |  | Yes | 8
+  utf16_turkish_ci | utf16 | 110 |  | Yes | 8
+  utf16_unicode_520_ci | utf16 | 123 |  | Yes | 8
+  utf16_unicode_ci | utf16 | 101 |  | Yes | 8
+  utf16_vietnamese_ci | utf16 | 124 |  | Yes | 8
+  utf16le_bin | utf16le | 62 |  | Yes | 1
+  utf16le_general_ci | utf16le | 56 | Yes | Yes | 1
+  utf32_bin | utf32 | 61 |  | Yes | 1
+  utf32_croatian_ci | utf32 | 181 |  | Yes | 8
+  utf32_czech_ci | utf32 | 170 |  | Yes | 8
+  utf32_danish_ci | utf32 | 171 |  | Yes | 8
+  utf32_esperanto_ci | utf32 | 177 |  | Yes | 8
+  utf32_estonian_ci | utf32 | 166 |  | Yes | 8
+  utf32_general_ci | utf32 | 60 | Yes | Yes | 1
+  utf32_german2_ci | utf32 | 180 |  | Yes | 8
+  utf32_hungarian_ci | utf32 | 178 |  | Yes | 8
+  utf32_icelandic_ci | utf32 | 161 |  | Yes | 8
+  utf32_latvian_ci | utf32 | 162 |  | Yes | 8
+  utf32_lithuanian_ci | utf32 | 172 |  | Yes | 8
+  utf32_persian_ci | utf32 | 176 |  | Yes | 8
+  utf32_polish_ci | utf32 | 165 |  | Yes | 8
+  utf32_roman_ci | utf32 | 175 |  | Yes | 8
+  utf32_romanian_ci | utf32 | 163 |  | Yes | 8
+  utf32_sinhala_ci | utf32 | 179 |  | Yes | 8
+  utf32_slovak_ci | utf32 | 173 |  | Yes | 8
+  utf32_slovenian_ci | utf32 | 164 |  | Yes | 8
+  utf32_spanish2_ci | utf32 | 174 |  | Yes | 8
+  utf32_spanish_ci | utf32 | 167 |  | Yes | 8
+  utf32_swedish_ci | utf32 | 168 |  | Yes | 8
+  utf32_turkish_ci | utf32 | 169 |  | Yes | 8
+  utf32_unicode_520_ci | utf32 | 182 |  | Yes | 8
+  utf32_unicode_ci | utf32 | 160 |  | Yes | 8
+  utf32_vietnamese_ci | utf32 | 183 |  | Yes | 8
+  utf8mb3_bin | utf8mb3 | 83 |  | Yes | 1
+  utf8mb3_croatian_ci | utf8mb3 | 213 |  | Yes | 8
+  utf8mb3_czech_ci | utf8mb3 | 202 |  | Yes | 8
+  utf8mb3_danish_ci | utf8mb3 | 203 |  | Yes | 8
+  utf8mb3_esperanto_ci | utf8mb3 | 209 |  | Yes | 8
+  utf8mb3_estonian_ci | utf8mb3 | 198 |  | Yes | 8
+  utf8mb3_general_ci | utf8mb3 | 33 | Yes | Yes | 1
+  utf8mb3_general_mysql500_ci | utf8mb3 | 223 |  | Yes | 1
+  utf8mb3_german2_ci | utf8mb3 | 212 |  | Yes | 8
+  utf8mb3_hungarian_ci | utf8mb3 | 210 |  | Yes | 8
+  utf8mb3_icelandic_ci | utf8mb3 | 193 |  | Yes | 8
+  utf8mb3_latvian_ci | utf8mb3 | 194 |  | Yes | 8
+  utf8mb3_lithuanian_ci | utf8mb3 | 204 |  | Yes | 8
+  utf8mb3_persian_ci | utf8mb3 | 208 |  | Yes | 8
+  utf8mb3_polish_ci | utf8mb3 | 197 |  | Yes | 8
+  utf8mb3_roman_ci | utf8mb3 | 207 |  | Yes | 8
+  utf8mb3_romanian_ci | utf8mb3 | 195 |  | Yes | 8
+  utf8mb3_sinhala_ci | utf8mb3 | 211 |  | Yes | 8
+  utf8mb3_slovak_ci | utf8mb3 | 205 |  | Yes | 8
+  utf8mb3_slovenian_ci | utf8mb3 | 196 |  | Yes | 8
+  utf8mb3_spanish2_ci | utf8mb3 | 206 |  | Yes | 8
+  utf8mb3_spanish_ci | utf8mb3 | 199 |  | Yes | 8
+  utf8mb3_swedish_ci | utf8mb3 | 200 |  | Yes | 8
+  utf8mb3_tolower_ci | utf8mb3 | 76 |  | Yes | 1
+  utf8mb3_turkish_ci | utf8mb3 | 201 |  | Yes | 8
+  utf8mb3_unicode_520_ci | utf8mb3 | 214 |  | Yes | 8
+  utf8mb3_unicode_ci | utf8mb3 | 192 |  | Yes | 8
+  utf8mb3_vietnamese_ci | utf8mb3 | 215 |  | Yes | 8
+  utf8mb4_0900_ai_ci | utf8mb4 | 255 | Yes | Yes | 0
+  utf8mb4_0900_as_ci | utf8mb4 | 305 |  | Yes | 0
+  utf8mb4_0900_as_cs | utf8mb4 | 278 |  | Yes | 0
+  utf8mb4_0900_bin | utf8mb4 | 309 |  | Yes | 1
+  utf8mb4_bg_0900_ai_ci | utf8mb4 | 318 |  | Yes | 0
+  utf8mb4_bg_0900_as_cs | utf8mb4 | 319 |  | Yes | 0
+  utf8mb4_bin | utf8mb4 | 46 |  | Yes | 1
+  utf8mb4_bs_0900_ai_ci | utf8mb4 | 316 |  | Yes | 0
+  utf8mb4_bs_0900_as_cs | utf8mb4 | 317 |  | Yes | 0
+  utf8mb4_croatian_ci | utf8mb4 | 245 |  | Yes | 8
+  utf8mb4_cs_0900_ai_ci | utf8mb4 | 266 |  | Yes | 0
+  utf8mb4_cs_0900_as_cs | utf8mb4 | 289 |  | Yes | 0
+  utf8mb4_czech_ci | utf8mb4 | 234 |  | Yes | 8
+  utf8mb4_da_0900_ai_ci | utf8mb4 | 267 |  | Yes | 0
+  utf8mb4_da_0900_as_cs | utf8mb4 | 290 |  | Yes | 0
+  utf8mb4_danish_ci | utf8mb4 | 235 |  | Yes | 8
+  utf8mb4_de_pb_0900_ai_ci | utf8mb4 | 256 |  | Yes | 0
+  utf8mb4_de_pb_0900_as_cs | utf8mb4 | 279 |  | Yes | 0
+  utf8mb4_eo_0900_ai_ci | utf8mb4 | 273 |  | Yes | 0
+  utf8mb4_eo_0900_as_cs | utf8mb4 | 296 |  | Yes | 0
+  utf8mb4_es_0900_ai_ci | utf8mb4 | 263 |  | Yes | 0
+  utf8mb4_es_0900_as_cs | utf8mb4 | 286 |  | Yes | 0
+  utf8mb4_es_trad_0900_ai_ci | utf8mb4 | 270 |  | Yes | 0
+  utf8mb4_es_trad_0900_as_cs | utf8mb4 | 293 |  | Yes | 0
+  utf8mb4_esperanto_ci | utf8mb4 | 241 |  | Yes | 8
+  utf8mb4_estonian_ci | utf8mb4 | 230 |  | Yes | 8
+  utf8mb4_et_0900_ai_ci | utf8mb4 | 262 |  | Yes | 0
+  utf8mb4_et_0900_as_cs | utf8mb4 | 285 |  | Yes | 0
+  utf8mb4_general_ci | utf8mb4 | 45 |  | Yes | 1
+  utf8mb4_german2_ci | utf8mb4 | 244 |  | Yes | 8
+  utf8mb4_gl_0900_ai_ci | utf8mb4 | 320 |  | Yes | 0
+  utf8mb4_gl_0900_as_cs | utf8mb4 | 321 |  | Yes | 0
+  utf8mb4_hr_0900_ai_ci | utf8mb4 | 275 |  | Yes | 0
+  utf8mb4_hr_0900_as_cs | utf8mb4 | 298 |  | Yes | 0
+  utf8mb4_hu_0900_ai_ci | utf8mb4 | 274 |  | Yes | 0
+  utf8mb4_hu_0900_as_cs | utf8mb4 | 297 |  | Yes | 0
+  utf8mb4_hungarian_ci | utf8mb4 | 242 |  | Yes | 8
+  utf8mb4_icelandic_ci | utf8mb4 | 225 |  | Yes | 8
+  utf8mb4_is_0900_ai_ci | utf8mb4 | 257 |  | Yes | 0
+  utf8mb4_is_0900_as_cs | utf8mb4 | 280 |  | Yes | 0
+  utf8mb4_ja_0900_as_cs | utf8mb4 | 303 |  | Yes | 0
+  utf8mb4_ja_0900_as_cs_ks | utf8mb4 | 304 |  | Yes | 24
+  utf8mb4_la_0900_ai_ci | utf8mb4 | 271 |  | Yes | 0
+  utf8mb4_la_0900_as_cs | utf8mb4 | 294 |  | Yes | 0
+  utf8mb4_latvian_ci | utf8mb4 | 226 |  | Yes | 8
+  utf8mb4_lithuanian_ci | utf8mb4 | 236 |  | Yes | 8
+  utf8mb4_lt_0900_ai_ci | utf8mb4 | 268 |  | Yes | 0
+  utf8mb4_lt_0900_as_cs | utf8mb4 | 291 |  | Yes | 0
+  utf8mb4_lv_0900_ai_ci | utf8mb4 | 258 |  | Yes | 0
+  utf8mb4_lv_0900_as_cs | utf8mb4 | 281 |  | Yes | 0
+  utf8mb4_mn_cyrl_0900_ai_ci | utf8mb4 | 322 |  | Yes | 0
+  utf8mb4_mn_cyrl_0900_as_cs | utf8mb4 | 323 |  | Yes | 0
+  utf8mb4_nb_0900_ai_ci | utf8mb4 | 310 |  | Yes | 0
+  utf8mb4_nb_0900_as_cs | utf8mb4 | 311 |  | Yes | 0
+  utf8mb4_nn_0900_ai_ci | utf8mb4 | 312 |  | Yes | 0
+  utf8mb4_nn_0900_as_cs | utf8mb4 | 313 |  | Yes | 0
+  utf8mb4_persian_ci | utf8mb4 | 240 |  | Yes | 8
+  utf8mb4_pl_0900_ai_ci | utf8mb4 | 261 |  | Yes | 0
+  utf8mb4_pl_0900_as_cs | utf8mb4 | 284 |  | Yes | 0
+  utf8mb4_polish_ci | utf8mb4 | 229 |  | Yes | 8
+  utf8mb4_ro_0900_ai_ci | utf8mb4 | 259 |  | Yes | 0
+  utf8mb4_ro_0900_as_cs | utf8mb4 | 282 |  | Yes | 0
+  utf8mb4_roman_ci | utf8mb4 | 239 |  | Yes | 8
+  utf8mb4_romanian_ci | utf8mb4 | 227 |  | Yes | 8
+  utf8mb4_ru_0900_ai_ci | utf8mb4 | 306 |  | Yes | 0
+  utf8mb4_ru_0900_as_cs | utf8mb4 | 307 |  | Yes | 0
+  utf8mb4_sinhala_ci | utf8mb4 | 243 |  | Yes | 8
+  utf8mb4_sk_0900_ai_ci | utf8mb4 | 269 |  | Yes | 0
+  utf8mb4_sk_0900_as_cs | utf8mb4 | 292 |  | Yes | 0
+  utf8mb4_sl_0900_ai_ci | utf8mb4 | 260 |  | Yes | 0
+  utf8mb4_sl_0900_as_cs | utf8mb4 | 283 |  | Yes | 0
+  utf8mb4_slovak_ci | utf8mb4 | 237 |  | Yes | 8
+  utf8mb4_slovenian_ci | utf8mb4 | 228 |  | Yes | 8
+  utf8mb4_spanish2_ci | utf8mb4 | 238 |  | Yes | 8
+  utf8mb4_spanish_ci | utf8mb4 | 231 |  | Yes | 8
+  utf8mb4_sr_latn_0900_ai_ci | utf8mb4 | 314 |  | Yes | 0
+  utf8mb4_sr_latn_0900_as_cs | utf8mb4 | 315 |  | Yes | 0
+  utf8mb4_sv_0900_ai_ci | utf8mb4 | 264 |  | Yes | 0
+  utf8mb4_sv_0900_as_cs | utf8mb4 | 287 |  | Yes | 0
+  utf8mb4_swedish_ci | utf8mb4 | 232 |  | Yes | 8
+  utf8mb4_tr_0900_ai_ci | utf8mb4 | 265 |  | Yes | 0
+  utf8mb4_tr_0900_as_cs | utf8mb4 | 288 |  | Yes | 0
+  utf8mb4_turkish_ci | utf8mb4 | 233 |  | Yes | 8
+  utf8mb4_unicode_520_ci | utf8mb4 | 246 |  | Yes | 8
+  utf8mb4_unicode_ci | utf8mb4 | 224 |  | Yes | 8
+  utf8mb4_vi_0900_ai_ci | utf8mb4 | 277 |  | Yes | 0
+  utf8mb4_vi_0900_as_cs | utf8mb4 | 300 |  | Yes | 0
+  utf8mb4_vietnamese_ci | utf8mb4 | 247 |  | Yes | 8
+  utf8mb4_zh_0900_as_cs | utf8mb4 | 308 |  | Yes | 0
+  rows 286
+>>> e12db112 s2 SHOW SESSION VARIABLES LIKE 'character_set_server'
+# Variable_name var_string(256) charset 45 not_null no_default_value from performance_schema.session_variables
+# Value var_string(4096) charset 45 from performance_schema.session_variables
+  = Variable_name | Value
+  character_set_server | utf8mb4
+  rows 1
+>>> c23b0b35 s2 SELECT USER()
+# USER() var_string(1152,31) charset 45
+  = USER()
+  root@localhost
+  rows 1
+>>> 0a51570c s2 SELECT `SCHEMA_NAME` FROM `INFORMATION_SCHEMA`.`SCHEMATA`, (SELECT DB_first_level FROM ( SELECT DIST
+# SCHEMA_NAME var_string(256) charset 45 not_null binary no_default_value
+  = SCHEMA_NAME
+  information_schema
+  mysql
+  performance_schema
+  pma
+  sys
+  test
+  rows 6
+>>> 85d5b0f9 s2 SELECT COUNT(*) FROM ( SELECT DISTINCT SUBSTRING_INDEX(SCHEMA_NAME, '_', 1) DB_first_level FROM INFO
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  6
+  rows 1
+>>> 84d5af66 s2 SELECT COUNT(*) FROM ( SELECT DISTINCT SUBSTRING_INDEX(SCHEMA_NAME, '_', 1) DB_first_level FROM INFO
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  6
+  rows 1
+>>> 109ad82e s2 SELECT @@collation_server
+# @@collation_server var_string(87380,31) charset 45
+  = @@collation_server
+  utf8mb4_0900_ai_ci
+  rows 1
+>>> fdd6d934 s2 SELECT 1 FROM (SELECT `GRANTEE`, `IS_GRANTABLE` FROM `INFORMATION_SCHEMA`.`COLUMN_PRIVILEGES` UNION 
+# 1 longlong(2) charset 63 not_null
+  = 1
+  rows 0
+>>> c6bdc21e s2 SHOW BINARY LOGS
+  error 1381 HY000 You are not using binary logging
+>>> b8f5661f s3 
+  left
+>>> 66425cac s2 
+  left
+>>> 6e017845 s4 SELECT @@version, @@version_comment
+# @@version var_string(87380,31) charset 255
+# @@version_comment var_string(87380,31) charset 255
+  = @@version | @@version_comment
+  8.4.13 | MySQL Community Server - GPL
+  rows 1
+>>> 1ec526bd s4 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_general_ci'
+  ok 0
+>>> 6f2183fe s4 SET lc_messages = 'en_US'
+  ok 0
+>>> e0404e2b s4 SET collation_connection = 'utf8mb4_unicode_ci'
+  ok 0
+>>> 2bd75735 s4 SELECT CURRENT_USER()
+# CURRENT_USER() var_string(1152,31) charset 45
+  = CURRENT_USER()
+  root@localhost
+  rows 1
+>>> ef705711 s4 SELECT 1 FROM mysql.user LIMIT 1
+# 1 longlong(2) charset 63 not_null binary
+  = 1
+  1
+  rows 1
+>>> bd897cce s4 USE `mysql`
+  ok 0
+>>> 2ab14b0b s4 SHOW BINARY LOG STATUS
+# File var_string(2048,31) charset 45 not_null
+# Position longlong(21) charset 63 not_null unsigned binary
+# Binlog_Do_DB var_string(1020,31) charset 45 not_null
+# Binlog_Ignore_DB var_string(1020,31) charset 45 not_null
+# Executed_Gtid_Set var_string(0,31) charset 45 not_null
+  = File | Position | Binlog_Do_DB | Binlog_Ignore_DB | Executed_Gtid_Set
+  rows 0
+>>> 17dd0c52 s4 SHOW REPLICA STATUS
+# Replica_IO_State var_string(56,31) charset 45 not_null
+# Source_Host var_string(1024,31) charset 45 not_null
+# Source_User var_string(388,31) charset 45 not_null
+# Source_Port long(8) charset 63 not_null unsigned binary
+# Connect_Retry long(11) charset 63 not_null unsigned binary
+# Source_Log_File var_string(2048,31) charset 45 not_null
+# Read_Source_Log_Pos longlong(11) charset 63 not_null unsigned binary
+# Relay_Log_File var_string(2048,31) charset 45 not_null
+# Relay_Log_Pos longlong(11) charset 63 not_null unsigned binary
+# Relay_Source_Log_File var_string(2048,31) charset 45 not_null
+# Replica_IO_Running var_string(12,31) charset 45 not_null
+# Replica_SQL_Running var_string(12,31) charset 45 not_null
+# Replicate_Do_DB var_string(80,31) charset 45 not_null
+# Replicate_Ignore_DB var_string(80,31) charset 45 not_null
+# Replicate_Do_Table var_string(80,31) charset 45 not_null
+# Replicate_Ignore_Table var_string(92,31) charset 45 not_null
+# Replicate_Wild_Do_Table var_string(96,31) charset 45 not_null
+# Replicate_Wild_Ignore_Table var_string(112,31) charset 45 not_null
+# Last_Errno long(5) charset 63 not_null unsigned binary
+# Last_Error var_string(80,31) charset 45 not_null
+# Skip_Counter long(11) charset 63 not_null unsigned binary
+# Exec_Source_Log_Pos longlong(11) charset 63 not_null unsigned binary
+# Relay_Log_Space longlong(11) charset 63 not_null unsigned binary
+# Until_Condition var_string(24,31) charset 45 not_null
+# Until_Log_File var_string(2048,31) charset 45 not_null
+# Until_Log_Pos longlong(11) charset 63 not_null unsigned binary
+# Source_SSL_Allowed var_string(28,31) charset 45 not_null
+# Source_SSL_CA_File var_string(2048,31) charset 45 not_null
+# Source_SSL_CA_Path var_string(2048,31) charset 45 not_null
+# Source_SSL_Cert var_string(2048,31) charset 45 not_null
+# Source_SSL_Cipher var_string(2048,31) charset 45 not_null
+# Source_SSL_Key var_string(2048,31) charset 45 not_null
+# Seconds_Behind_Source longlong(11) charset 63 not_null unsigned binary
+# Source_SSL_Verify_Server_Cert var_string(12,31) charset 45 not_null
+# Last_IO_Errno long(5) charset 63 not_null unsigned binary
+# Last_IO_Error var_string(80,31) charset 45 not_null
+# Last_SQL_Errno long(5) charset 63 not_null unsigned binary
+# Last_SQL_Error var_string(80,31) charset 45 not_null
+# Replicate_Ignore_Server_Ids var_string(2048,31) charset 45 not_null
+# Source_Server_Id long(9) charset 63 not_null unsigned binary
+# Source_UUID var_string(144,31) charset 45 not_null
+# Source_Info_File var_string(4096,31) charset 45 not_null
+# SQL_Delay long(11) charset 63 not_null unsigned binary
+# SQL_Remaining_Delay long(9) charset 63 not_null unsigned binary
+# Replica_SQL_Running_State var_string(80,31) charset 45 not_null
+# Source_Retry_Count longlong(11) charset 63 not_null unsigned binary
+# Source_Bind var_string(1024,31) charset 45 not_null
+# Last_IO_Error_Timestamp var_string(80,31) charset 45 not_null
+# Last_SQL_Error_Timestamp var_string(80,31) charset 45 not_null
+# Source_SSL_Crl var_string(2048,31) charset 45 not_null
+# Source_SSL_Crlpath var_string(2048,31) charset 45 not_null
+# Retrieved_Gtid_Set var_string(0,31) charset 45 not_null
+# Executed_Gtid_Set var_string(0,31) charset 45 not_null
+# Auto_Position long(9) charset 63 not_null unsigned binary
+# Replicate_Rewrite_DB var_string(96,31) charset 45 not_null
+# Channel_Name var_string(768,31) charset 45 not_null
+# Source_TLS_Version var_string(2048,31) charset 45 not_null
+# Source_public_key_path var_string(2048,31) charset 45 not_null
+# Get_Source_public_key long(9) charset 63 not_null unsigned binary
+# Network_Namespace var_string(772,31) charset 45 not_null
+  = Replica_IO_State | Source_Host | Source_User | Source_Port | Connect_Retry | Source_Log_File | Read_Source_Log_Pos | Relay_Log_File | Relay_Log_Pos | Relay_Source_Log_File | Replica_IO_Running | Replica_SQL_Running | Replicate_Do_DB | Replicate_Ignore_DB | Replicate_Do_Table | Replicate_Ignore_Table | Replicate_Wild_Do_Table | Replicate_Wild_Ignore_Table | Last_Errno | Last_Error | Skip_Counter | Exec_Source_Log_Pos | Relay_Log_Space | Until_Condition | Until_Log_File | Until_Log_Pos | Source_SSL_Allowed | Source_SSL_CA_File | Source_SSL_CA_Path | Source_SSL_Cert | Source_SSL_Cipher | Source_SSL_Key | Seconds_Behind_Source | Source_SSL_Verify_Server_Cert | Last_IO_Errno | Last_IO_Error | Last_SQL_Errno | Last_SQL_Error | Replicate_Ignore_Server_Ids | Source_Server_Id | Source_UUID | Source_Info_File | SQL_Delay | SQL_Remaining_Delay | Replica_SQL_Running_State | Source_Retry_Count | Source_Bind | Last_IO_Error_Timestamp | Last_SQL_Error_Timestamp | Source_SSL_Crl | Source_SSL_Crlpath | Retrieved_Gtid_Set | Executed_Gtid_Set | Auto_Position | Replicate_Rewrite_DB | Channel_Name | Source_TLS_Version | Source_public_key_path | Get_Source_public_key | Network_Namespace
+  rows 0
+>>> efc6b8ef s4 SELECT *, CAST(BIN_NAME AS CHAR CHARACTER SET utf8) AS SCHEMA_NAME FROM (SELECT BINARY s.SCHEMA_NAME
+# BIN_NAME var_string(192) charset 63 binary
+# DEFAULT_COLLATION_NAME var_string(256) charset 45 not_null no_default_value from mysql.a (collations.DEFAULT_COLLATION_NAME)
+# SCHEMA_NAME var_string(768,31) charset 45
+  = BIN_NAME | DEFAULT_COLLATION_NAME | SCHEMA_NAME
+  information_schema | utf8mb3_general_ci | information_schema
+  mysql | utf8mb4_0900_ai_ci | mysql
+  performance_schema | utf8mb4_0900_ai_ci | performance_schema
+  pma | utf8mb4_0900_ai_ci | pma
+  sys | utf8mb4_0900_ai_ci | sys
+  test | utf8mb4_0900_ai_ci | test
+  rows 6
+  warning 3719 'utf8' is currently an alias for the character set UTF8MB3, but will be an alias for UTF8MB4 in a future release. Please consider using UTF8MB4 in order to be unambiguous.
+  warning 1287 'BINARY expr' is deprecated and will be removed in a future release. Please use CAST instead
+  warning 1287 'BINARY expr' is deprecated and will be removed in a future release. Please use CAST instead
+  warning 1287 'BINARY expr' is deprecated and will be removed in a future release. Please use CAST instead
+>>> cd638302 s4 SELECT `SCHEMA_NAME` FROM `INFORMATION_SCHEMA`.`SCHEMATA`
+# SCHEMA_NAME var_string(256) charset 45 not_null binary no_default_value
+  = SCHEMA_NAME
+  information_schema
+  mysql
+  performance_schema
+  pma
+  sys
+  test
+  rows 6
+>>> 5162483d s4 SELECT `COLLATION_NAME` AS `Collation`, `CHARACTER_SET_NAME` AS `Charset`, `ID` AS `Id`, `IS_DEFAULT
+# Collation var_string(256) charset 45 not_null no_default_value
+# Charset var_string(256) charset 45 not_null no_default_value
+# Id longlong(20) charset 63 not_null unsigned
+# Default var_string(12) charset 45 not_null
+# Compiled var_string(12) charset 45 not_null
+# Sortlen long(10) charset 63 not_null unsigned no_default_value
+  = Collation | Charset | Id | Default | Compiled | Sortlen
+  armscii8_bin | armscii8 | 64 |  | Yes | 1
+  armscii8_general_ci | armscii8 | 32 | Yes | Yes | 1
+  ascii_bin | ascii | 65 |  | Yes | 1
+  ascii_general_ci | ascii | 11 | Yes | Yes | 1
+  big5_bin | big5 | 84 |  | Yes | 1
+  big5_chinese_ci | big5 | 1 | Yes | Yes | 1
+  binary | binary | 63 | Yes | Yes | 1
+  cp1250_bin | cp1250 | 66 |  | Yes | 1
+  cp1250_croatian_ci | cp1250 | 44 |  | Yes | 1
+  cp1250_czech_cs | cp1250 | 34 |  | Yes | 2
+  cp1250_general_ci | cp1250 | 26 | Yes | Yes | 1
+  cp1250_polish_ci | cp1250 | 99 |  | Yes | 1
+  cp1251_bin | cp1251 | 50 |  | Yes | 1
+  cp1251_bulgarian_ci | cp1251 | 14 |  | Yes | 1
+  cp1251_general_ci | cp1251 | 51 | Yes | Yes | 1
+  cp1251_general_cs | cp1251 | 52 |  | Yes | 1
+  cp1251_ukrainian_ci | cp1251 | 23 |  | Yes | 1
+  cp1256_bin | cp1256 | 67 |  | Yes | 1
+  cp1256_general_ci | cp1256 | 57 | Yes | Yes | 1
+  cp1257_bin | cp1257 | 58 |  | Yes | 1
+  cp1257_general_ci | cp1257 | 59 | Yes | Yes | 1
+  cp1257_lithuanian_ci | cp1257 | 29 |  | Yes | 1
+  cp850_bin | cp850 | 80 |  | Yes | 1
+  cp850_general_ci | cp850 | 4 | Yes | Yes | 1
+  cp852_bin | cp852 | 81 |  | Yes | 1
+  cp852_general_ci | cp852 | 40 | Yes | Yes | 1
+  cp866_bin | cp866 | 68 |  | Yes | 1
+  cp866_general_ci | cp866 | 36 | Yes | Yes | 1
+  cp932_bin | cp932 | 96 |  | Yes | 1
+  cp932_japanese_ci | cp932 | 95 | Yes | Yes | 1
+  dec8_bin | dec8 | 69 |  | Yes | 1
+  dec8_swedish_ci | dec8 | 3 | Yes | Yes | 1
+  eucjpms_bin | eucjpms | 98 |  | Yes | 1
+  eucjpms_japanese_ci | eucjpms | 97 | Yes | Yes | 1
+  euckr_bin | euckr | 85 |  | Yes | 1
+  euckr_korean_ci | euckr | 19 | Yes | Yes | 1
+  gb18030_bin | gb18030 | 249 |  | Yes | 1
+  gb18030_chinese_ci | gb18030 | 248 | Yes | Yes | 2
+  gb18030_unicode_520_ci | gb18030 | 250 |  | Yes | 8
+  gb2312_bin | gb2312 | 86 |  | Yes | 1
+  gb2312_chinese_ci | gb2312 | 24 | Yes | Yes | 1
+  gbk_bin | gbk | 87 |  | Yes | 1
+  gbk_chinese_ci | gbk | 28 | Yes | Yes | 1
+  geostd8_bin | geostd8 | 93 |  | Yes | 1
+  geostd8_general_ci | geostd8 | 92 | Yes | Yes | 1
+  greek_bin | greek | 70 |  | Yes | 1
+  greek_general_ci | greek | 25 | Yes | Yes | 1
+  hebrew_bin | hebrew | 71 |  | Yes | 1
+  hebrew_general_ci | hebrew | 16 | Yes | Yes | 1
+  hp8_bin | hp8 | 72 |  | Yes | 1
+  hp8_english_ci | hp8 | 6 | Yes | Yes | 1
+  keybcs2_bin | keybcs2 | 73 |  | Yes | 1
+  keybcs2_general_ci | keybcs2 | 37 | Yes | Yes | 1
+  koi8r_bin | koi8r | 74 |  | Yes | 1
+  koi8r_general_ci | koi8r | 7 | Yes | Yes | 1
+  koi8u_bin | koi8u | 75 |  | Yes | 1
+  koi8u_general_ci | koi8u | 22 | Yes | Yes | 1
+  latin1_bin | latin1 | 47 |  | Yes | 1
+  latin1_danish_ci | latin1 | 15 |  | Yes | 1
+  latin1_general_ci | latin1 | 48 |  | Yes | 1
+  latin1_general_cs | latin1 | 49 |  | Yes | 1
+  latin1_german1_ci | latin1 | 5 |  | Yes | 1
+  latin1_german2_ci | latin1 | 31 |  | Yes | 2
+  latin1_spanish_ci | latin1 | 94 |  | Yes | 1
+  latin1_swedish_ci | latin1 | 8 | Yes | Yes | 1
+  latin2_bin | latin2 | 77 |  | Yes | 1
+  latin2_croatian_ci | latin2 | 27 |  | Yes | 1
+  latin2_czech_cs | latin2 | 2 |  | Yes | 4
+  latin2_general_ci | latin2 | 9 | Yes | Yes | 1
+  latin2_hungarian_ci | latin2 | 21 |  | Yes | 1
+  latin5_bin | latin5 | 78 |  | Yes | 1
+  latin5_turkish_ci | latin5 | 30 | Yes | Yes | 1
+  latin7_bin | latin7 | 79 |  | Yes | 1
+  latin7_estonian_cs | latin7 | 20 |  | Yes | 1
+  latin7_general_ci | latin7 | 41 | Yes | Yes | 1
+  latin7_general_cs | latin7 | 42 |  | Yes | 1
+  macce_bin | macce | 43 |  | Yes | 1
+  macce_general_ci | macce | 38 | Yes | Yes | 1
+  macroman_bin | macroman | 53 |  | Yes | 1
+  macroman_general_ci | macroman | 39 | Yes | Yes | 1
+  sjis_bin | sjis | 88 |  | Yes | 1
+  sjis_japanese_ci | sjis | 13 | Yes | Yes | 1
+  swe7_bin | swe7 | 82 |  | Yes | 1
+  swe7_swedish_ci | swe7 | 10 | Yes | Yes | 1
+  tis620_bin | tis620 | 89 |  | Yes | 1
+  tis620_thai_ci | tis620 | 18 | Yes | Yes | 4
+  ucs2_bin | ucs2 | 90 |  | Yes | 1
+  ucs2_croatian_ci | ucs2 | 149 |  | Yes | 8
+  ucs2_czech_ci | ucs2 | 138 |  | Yes | 8
+  ucs2_danish_ci | ucs2 | 139 |  | Yes | 8
+  ucs2_esperanto_ci | ucs2 | 145 |  | Yes | 8
+  ucs2_estonian_ci | ucs2 | 134 |  | Yes | 8
+  ucs2_general_ci | ucs2 | 35 | Yes | Yes | 1
+  ucs2_general_mysql500_ci | ucs2 | 159 |  | Yes | 1
+  ucs2_german2_ci | ucs2 | 148 |  | Yes | 8
+  ucs2_hungarian_ci | ucs2 | 146 |  | Yes | 8
+  ucs2_icelandic_ci | ucs2 | 129 |  | Yes | 8
+  ucs2_latvian_ci | ucs2 | 130 |  | Yes | 8
+  ucs2_lithuanian_ci | ucs2 | 140 |  | Yes | 8
+  ucs2_persian_ci | ucs2 | 144 |  | Yes | 8
+  ucs2_polish_ci | ucs2 | 133 |  | Yes | 8
+  ucs2_roman_ci | ucs2 | 143 |  | Yes | 8
+  ucs2_romanian_ci | ucs2 | 131 |  | Yes | 8
+  ucs2_sinhala_ci | ucs2 | 147 |  | Yes | 8
+  ucs2_slovak_ci | ucs2 | 141 |  | Yes | 8
+  ucs2_slovenian_ci | ucs2 | 132 |  | Yes | 8
+  ucs2_spanish2_ci | ucs2 | 142 |  | Yes | 8
+  ucs2_spanish_ci | ucs2 | 135 |  | Yes | 8
+  ucs2_swedish_ci | ucs2 | 136 |  | Yes | 8
+  ucs2_turkish_ci | ucs2 | 137 |  | Yes | 8
+  ucs2_unicode_520_ci | ucs2 | 150 |  | Yes | 8
+  ucs2_unicode_ci | ucs2 | 128 |  | Yes | 8
+  ucs2_vietnamese_ci | ucs2 | 151 |  | Yes | 8
+  ujis_bin | ujis | 91 |  | Yes | 1
+  ujis_japanese_ci | ujis | 12 | Yes | Yes | 1
+  utf16_bin | utf16 | 55 |  | Yes | 1
+  utf16_croatian_ci | utf16 | 122 |  | Yes | 8
+  utf16_czech_ci | utf16 | 111 |  | Yes | 8
+  utf16_danish_ci | utf16 | 112 |  | Yes | 8
+  utf16_esperanto_ci | utf16 | 118 |  | Yes | 8
+  utf16_estonian_ci | utf16 | 107 |  | Yes | 8
+  utf16_general_ci | utf16 | 54 | Yes | Yes | 1
+  utf16_german2_ci | utf16 | 121 |  | Yes | 8
+  utf16_hungarian_ci | utf16 | 119 |  | Yes | 8
+  utf16_icelandic_ci | utf16 | 102 |  | Yes | 8
+  utf16_latvian_ci | utf16 | 103 |  | Yes | 8
+  utf16_lithuanian_ci | utf16 | 113 |  | Yes | 8
+  utf16_persian_ci | utf16 | 117 |  | Yes | 8
+  utf16_polish_ci | utf16 | 106 |  | Yes | 8
+  utf16_roman_ci | utf16 | 116 |  | Yes | 8
+  utf16_romanian_ci | utf16 | 104 |  | Yes | 8
+  utf16_sinhala_ci | utf16 | 120 |  | Yes | 8
+  utf16_slovak_ci | utf16 | 114 |  | Yes | 8
+  utf16_slovenian_ci | utf16 | 105 |  | Yes | 8
+  utf16_spanish2_ci | utf16 | 115 |  | Yes | 8
+  utf16_spanish_ci | utf16 | 108 |  | Yes | 8
+  utf16_swedish_ci | utf16 | 109 |  | Yes | 8
+  utf16_turkish_ci | utf16 | 110 |  | Yes | 8
+  utf16_unicode_520_ci | utf16 | 123 |  | Yes | 8
+  utf16_unicode_ci | utf16 | 101 |  | Yes | 8
+  utf16_vietnamese_ci | utf16 | 124 |  | Yes | 8
+  utf16le_bin | utf16le | 62 |  | Yes | 1
+  utf16le_general_ci | utf16le | 56 | Yes | Yes | 1
+  utf32_bin | utf32 | 61 |  | Yes | 1
+  utf32_croatian_ci | utf32 | 181 |  | Yes | 8
+  utf32_czech_ci | utf32 | 170 |  | Yes | 8
+  utf32_danish_ci | utf32 | 171 |  | Yes | 8
+  utf32_esperanto_ci | utf32 | 177 |  | Yes | 8
+  utf32_estonian_ci | utf32 | 166 |  | Yes | 8
+  utf32_general_ci | utf32 | 60 | Yes | Yes | 1
+  utf32_german2_ci | utf32 | 180 |  | Yes | 8
+  utf32_hungarian_ci | utf32 | 178 |  | Yes | 8
+  utf32_icelandic_ci | utf32 | 161 |  | Yes | 8
+  utf32_latvian_ci | utf32 | 162 |  | Yes | 8
+  utf32_lithuanian_ci | utf32 | 172 |  | Yes | 8
+  utf32_persian_ci | utf32 | 176 |  | Yes | 8
+  utf32_polish_ci | utf32 | 165 |  | Yes | 8
+  utf32_roman_ci | utf32 | 175 |  | Yes | 8
+  utf32_romanian_ci | utf32 | 163 |  | Yes | 8
+  utf32_sinhala_ci | utf32 | 179 |  | Yes | 8
+  utf32_slovak_ci | utf32 | 173 |  | Yes | 8
+  utf32_slovenian_ci | utf32 | 164 |  | Yes | 8
+  utf32_spanish2_ci | utf32 | 174 |  | Yes | 8
+  utf32_spanish_ci | utf32 | 167 |  | Yes | 8
+  utf32_swedish_ci | utf32 | 168 |  | Yes | 8
+  utf32_turkish_ci | utf32 | 169 |  | Yes | 8
+  utf32_unicode_520_ci | utf32 | 182 |  | Yes | 8
+  utf32_unicode_ci | utf32 | 160 |  | Yes | 8
+  utf32_vietnamese_ci | utf32 | 183 |  | Yes | 8
+  utf8mb3_bin | utf8mb3 | 83 |  | Yes | 1
+  utf8mb3_croatian_ci | utf8mb3 | 213 |  | Yes | 8
+  utf8mb3_czech_ci | utf8mb3 | 202 |  | Yes | 8
+  utf8mb3_danish_ci | utf8mb3 | 203 |  | Yes | 8
+  utf8mb3_esperanto_ci | utf8mb3 | 209 |  | Yes | 8
+  utf8mb3_estonian_ci | utf8mb3 | 198 |  | Yes | 8
+  utf8mb3_general_ci | utf8mb3 | 33 | Yes | Yes | 1
+  utf8mb3_general_mysql500_ci | utf8mb3 | 223 |  | Yes | 1
+  utf8mb3_german2_ci | utf8mb3 | 212 |  | Yes | 8
+  utf8mb3_hungarian_ci | utf8mb3 | 210 |  | Yes | 8
+  utf8mb3_icelandic_ci | utf8mb3 | 193 |  | Yes | 8
+  utf8mb3_latvian_ci | utf8mb3 | 194 |  | Yes | 8
+  utf8mb3_lithuanian_ci | utf8mb3 | 204 |  | Yes | 8
+  utf8mb3_persian_ci | utf8mb3 | 208 |  | Yes | 8
+  utf8mb3_polish_ci | utf8mb3 | 197 |  | Yes | 8
+  utf8mb3_roman_ci | utf8mb3 | 207 |  | Yes | 8
+  utf8mb3_romanian_ci | utf8mb3 | 195 |  | Yes | 8
+  utf8mb3_sinhala_ci | utf8mb3 | 211 |  | Yes | 8
+  utf8mb3_slovak_ci | utf8mb3 | 205 |  | Yes | 8
+  utf8mb3_slovenian_ci | utf8mb3 | 196 |  | Yes | 8
+  utf8mb3_spanish2_ci | utf8mb3 | 206 |  | Yes | 8
+  utf8mb3_spanish_ci | utf8mb3 | 199 |  | Yes | 8
+  utf8mb3_swedish_ci | utf8mb3 | 200 |  | Yes | 8
+  utf8mb3_tolower_ci | utf8mb3 | 76 |  | Yes | 1
+  utf8mb3_turkish_ci | utf8mb3 | 201 |  | Yes | 8
+  utf8mb3_unicode_520_ci | utf8mb3 | 214 |  | Yes | 8
+  utf8mb3_unicode_ci | utf8mb3 | 192 |  | Yes | 8
+  utf8mb3_vietnamese_ci | utf8mb3 | 215 |  | Yes | 8
+  utf8mb4_0900_ai_ci | utf8mb4 | 255 | Yes | Yes | 0
+  utf8mb4_0900_as_ci | utf8mb4 | 305 |  | Yes | 0
+  utf8mb4_0900_as_cs | utf8mb4 | 278 |  | Yes | 0
+  utf8mb4_0900_bin | utf8mb4 | 309 |  | Yes | 1
+  utf8mb4_bg_0900_ai_ci | utf8mb4 | 318 |  | Yes | 0
+  utf8mb4_bg_0900_as_cs | utf8mb4 | 319 |  | Yes | 0
+  utf8mb4_bin | utf8mb4 | 46 |  | Yes | 1
+  utf8mb4_bs_0900_ai_ci | utf8mb4 | 316 |  | Yes | 0
+  utf8mb4_bs_0900_as_cs | utf8mb4 | 317 |  | Yes | 0
+  utf8mb4_croatian_ci | utf8mb4 | 245 |  | Yes | 8
+  utf8mb4_cs_0900_ai_ci | utf8mb4 | 266 |  | Yes | 0
+  utf8mb4_cs_0900_as_cs | utf8mb4 | 289 |  | Yes | 0
+  utf8mb4_czech_ci | utf8mb4 | 234 |  | Yes | 8
+  utf8mb4_da_0900_ai_ci | utf8mb4 | 267 |  | Yes | 0
+  utf8mb4_da_0900_as_cs | utf8mb4 | 290 |  | Yes | 0
+  utf8mb4_danish_ci | utf8mb4 | 235 |  | Yes | 8
+  utf8mb4_de_pb_0900_ai_ci | utf8mb4 | 256 |  | Yes | 0
+  utf8mb4_de_pb_0900_as_cs | utf8mb4 | 279 |  | Yes | 0
+  utf8mb4_eo_0900_ai_ci | utf8mb4 | 273 |  | Yes | 0
+  utf8mb4_eo_0900_as_cs | utf8mb4 | 296 |  | Yes | 0
+  utf8mb4_es_0900_ai_ci | utf8mb4 | 263 |  | Yes | 0
+  utf8mb4_es_0900_as_cs | utf8mb4 | 286 |  | Yes | 0
+  utf8mb4_es_trad_0900_ai_ci | utf8mb4 | 270 |  | Yes | 0
+  utf8mb4_es_trad_0900_as_cs | utf8mb4 | 293 |  | Yes | 0
+  utf8mb4_esperanto_ci | utf8mb4 | 241 |  | Yes | 8
+  utf8mb4_estonian_ci | utf8mb4 | 230 |  | Yes | 8
+  utf8mb4_et_0900_ai_ci | utf8mb4 | 262 |  | Yes | 0
+  utf8mb4_et_0900_as_cs | utf8mb4 | 285 |  | Yes | 0
+  utf8mb4_general_ci | utf8mb4 | 45 |  | Yes | 1
+  utf8mb4_german2_ci | utf8mb4 | 244 |  | Yes | 8
+  utf8mb4_gl_0900_ai_ci | utf8mb4 | 320 |  | Yes | 0
+  utf8mb4_gl_0900_as_cs | utf8mb4 | 321 |  | Yes | 0
+  utf8mb4_hr_0900_ai_ci | utf8mb4 | 275 |  | Yes | 0
+  utf8mb4_hr_0900_as_cs | utf8mb4 | 298 |  | Yes | 0
+  utf8mb4_hu_0900_ai_ci | utf8mb4 | 274 |  | Yes | 0
+  utf8mb4_hu_0900_as_cs | utf8mb4 | 297 |  | Yes | 0
+  utf8mb4_hungarian_ci | utf8mb4 | 242 |  | Yes | 8
+  utf8mb4_icelandic_ci | utf8mb4 | 225 |  | Yes | 8
+  utf8mb4_is_0900_ai_ci | utf8mb4 | 257 |  | Yes | 0
+  utf8mb4_is_0900_as_cs | utf8mb4 | 280 |  | Yes | 0
+  utf8mb4_ja_0900_as_cs | utf8mb4 | 303 |  | Yes | 0
+  utf8mb4_ja_0900_as_cs_ks | utf8mb4 | 304 |  | Yes | 24
+  utf8mb4_la_0900_ai_ci | utf8mb4 | 271 |  | Yes | 0
+  utf8mb4_la_0900_as_cs | utf8mb4 | 294 |  | Yes | 0
+  utf8mb4_latvian_ci | utf8mb4 | 226 |  | Yes | 8
+  utf8mb4_lithuanian_ci | utf8mb4 | 236 |  | Yes | 8
+  utf8mb4_lt_0900_ai_ci | utf8mb4 | 268 |  | Yes | 0
+  utf8mb4_lt_0900_as_cs | utf8mb4 | 291 |  | Yes | 0
+  utf8mb4_lv_0900_ai_ci | utf8mb4 | 258 |  | Yes | 0
+  utf8mb4_lv_0900_as_cs | utf8mb4 | 281 |  | Yes | 0
+  utf8mb4_mn_cyrl_0900_ai_ci | utf8mb4 | 322 |  | Yes | 0
+  utf8mb4_mn_cyrl_0900_as_cs | utf8mb4 | 323 |  | Yes | 0
+  utf8mb4_nb_0900_ai_ci | utf8mb4 | 310 |  | Yes | 0
+  utf8mb4_nb_0900_as_cs | utf8mb4 | 311 |  | Yes | 0
+  utf8mb4_nn_0900_ai_ci | utf8mb4 | 312 |  | Yes | 0
+  utf8mb4_nn_0900_as_cs | utf8mb4 | 313 |  | Yes | 0
+  utf8mb4_persian_ci | utf8mb4 | 240 |  | Yes | 8
+  utf8mb4_pl_0900_ai_ci | utf8mb4 | 261 |  | Yes | 0
+  utf8mb4_pl_0900_as_cs | utf8mb4 | 284 |  | Yes | 0
+  utf8mb4_polish_ci | utf8mb4 | 229 |  | Yes | 8
+  utf8mb4_ro_0900_ai_ci | utf8mb4 | 259 |  | Yes | 0
+  utf8mb4_ro_0900_as_cs | utf8mb4 | 282 |  | Yes | 0
+  utf8mb4_roman_ci | utf8mb4 | 239 |  | Yes | 8
+  utf8mb4_romanian_ci | utf8mb4 | 227 |  | Yes | 8
+  utf8mb4_ru_0900_ai_ci | utf8mb4 | 306 |  | Yes | 0
+  utf8mb4_ru_0900_as_cs | utf8mb4 | 307 |  | Yes | 0
+  utf8mb4_sinhala_ci | utf8mb4 | 243 |  | Yes | 8
+  utf8mb4_sk_0900_ai_ci | utf8mb4 | 269 |  | Yes | 0
+  utf8mb4_sk_0900_as_cs | utf8mb4 | 292 |  | Yes | 0
+  utf8mb4_sl_0900_ai_ci | utf8mb4 | 260 |  | Yes | 0
+  utf8mb4_sl_0900_as_cs | utf8mb4 | 283 |  | Yes | 0
+  utf8mb4_slovak_ci | utf8mb4 | 237 |  | Yes | 8
+  utf8mb4_slovenian_ci | utf8mb4 | 228 |  | Yes | 8
+  utf8mb4_spanish2_ci | utf8mb4 | 238 |  | Yes | 8
+  utf8mb4_spanish_ci | utf8mb4 | 231 |  | Yes | 8
+  utf8mb4_sr_latn_0900_ai_ci | utf8mb4 | 314 |  | Yes | 0
+  utf8mb4_sr_latn_0900_as_cs | utf8mb4 | 315 |  | Yes | 0
+  utf8mb4_sv_0900_ai_ci | utf8mb4 | 264 |  | Yes | 0
+  utf8mb4_sv_0900_as_cs | utf8mb4 | 287 |  | Yes | 0
+  utf8mb4_swedish_ci | utf8mb4 | 232 |  | Yes | 8
+  utf8mb4_tr_0900_ai_ci | utf8mb4 | 265 |  | Yes | 0
+  utf8mb4_tr_0900_as_cs | utf8mb4 | 288 |  | Yes | 0
+  utf8mb4_turkish_ci | utf8mb4 | 233 |  | Yes | 8
+  utf8mb4_unicode_520_ci | utf8mb4 | 246 |  | Yes | 8
+  utf8mb4_unicode_ci | utf8mb4 | 224 |  | Yes | 8
+  utf8mb4_vi_0900_ai_ci | utf8mb4 | 277 |  | Yes | 0
+  utf8mb4_vi_0900_as_cs | utf8mb4 | 300 |  | Yes | 0
+  utf8mb4_vietnamese_ci | utf8mb4 | 247 |  | Yes | 8
+  utf8mb4_zh_0900_as_cs | utf8mb4 | 308 |  | Yes | 0
+  rows 286
+>>> 58aae4c6 s4 SELECT `CHARACTER_SET_NAME` AS `Charset`, `DEFAULT_COLLATE_NAME` AS `Default collation`, `DESCRIPTIO
+# Charset var_string(256) charset 45 not_null unique_key no_default_value
+# Default collation var_string(256) charset 45 not_null unique_key no_default_value
+# Description var_string(8192) charset 45 not_null no_default_value
+# Maxlen long(10) charset 63 not_null unsigned no_default_value
+  = Charset | Default collation | Description | Maxlen
+  armscii8 | armscii8_general_ci | ARMSCII-8 Armenian | 1
+  ascii | ascii_general_ci | US ASCII | 1
+  big5 | big5_chinese_ci | Big5 Traditional Chinese | 2
+  binary | binary | Binary pseudo charset | 1
+  cp1250 | cp1250_general_ci | Windows Central European | 1
+  cp1251 | cp1251_general_ci | Windows Cyrillic | 1
+  cp1256 | cp1256_general_ci | Windows Arabic | 1
+  cp1257 | cp1257_general_ci | Windows Baltic | 1
+  cp850 | cp850_general_ci | DOS West European | 1
+  cp852 | cp852_general_ci | DOS Central European | 1
+  cp866 | cp866_general_ci | DOS Russian | 1
+  cp932 | cp932_japanese_ci | SJIS for Windows Japanese | 2
+  dec8 | dec8_swedish_ci | DEC West European | 1
+  eucjpms | eucjpms_japanese_ci | UJIS for Windows Japanese | 3
+  euckr | euckr_korean_ci | EUC-KR Korean | 2
+  gb18030 | gb18030_chinese_ci | China National Standard GB18030 | 4
+  gb2312 | gb2312_chinese_ci | GB2312 Simplified Chinese | 2
+  gbk | gbk_chinese_ci | GBK Simplified Chinese | 2
+  geostd8 | geostd8_general_ci | GEOSTD8 Georgian | 1
+  greek | greek_general_ci | ISO 8859-7 Greek | 1
+  hebrew | hebrew_general_ci | ISO 8859-8 Hebrew | 1
+  hp8 | hp8_english_ci | HP West European | 1
+  keybcs2 | keybcs2_general_ci | DOS Kamenicky Czech-Slovak | 1
+  koi8r | koi8r_general_ci | KOI8-R Relcom Russian | 1
+  koi8u | koi8u_general_ci | KOI8-U Ukrainian | 1
+  latin1 | latin1_swedish_ci | cp1252 West European | 1
+  latin2 | latin2_general_ci | ISO 8859-2 Central European | 1
+  latin5 | latin5_turkish_ci | ISO 8859-9 Turkish | 1
+  latin7 | latin7_general_ci | ISO 8859-13 Baltic | 1
+  macce | macce_general_ci | Mac Central European | 1
+  macroman | macroman_general_ci | Mac West European | 1
+  sjis | sjis_japanese_ci | Shift-JIS Japanese | 2
+  swe7 | swe7_swedish_ci | 7bit Swedish | 1
+  tis620 | tis620_thai_ci | TIS620 Thai | 1
+  ucs2 | ucs2_general_ci | UCS-2 Unicode | 2
+  ujis | ujis_japanese_ci | EUC-JP Japanese | 3
+  utf16 | utf16_general_ci | UTF-16 Unicode | 4
+  utf16le | utf16le_general_ci | UTF-16LE Unicode | 4
+  utf32 | utf32_general_ci | UTF-32 Unicode | 4
+  utf8mb3 | utf8mb3_general_ci | UTF-8 Unicode | 3
+  utf8mb4 | utf8mb4_0900_ai_ci | UTF-8 Unicode | 4
+  rows 41
+>>> 44fc7a3c s4 SELECT @@collation_server
+# @@collation_server var_string(87380,31) charset 45
+  = @@collation_server
+  utf8mb4_0900_ai_ci
+  rows 1
+>>> 06c070ce s4 SELECT 1 FROM (SELECT `GRANTEE`, `IS_GRANTABLE` FROM `INFORMATION_SCHEMA`.`COLUMN_PRIVILEGES` UNION 
+# 1 longlong(2) charset 63 not_null
+  = 1
+  rows 0
+>>> b4179ba9 s5 
+  has nothing to finish
+>>> bd9d2206 s4 
+  left
+>>> 2068e53f s6 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_general_ci'
+  ok 0
+>>> abf5d9b8 s6 SET lc_messages = 'en_US'
+  ok 0
+>>> 3d996dd9 s6 SET collation_connection = 'utf8mb4_unicode_ci'
+  ok 0
+>>> 6d8e5ef1 s6 SHOW BINARY LOG STATUS
+# File var_string(2048,31) charset 45 not_null
+# Position longlong(21) charset 63 not_null unsigned binary
+# Binlog_Do_DB var_string(1020,31) charset 45 not_null
+# Binlog_Ignore_DB var_string(1020,31) charset 45 not_null
+# Executed_Gtid_Set var_string(0,31) charset 45 not_null
+  = File | Position | Binlog_Do_DB | Binlog_Ignore_DB | Executed_Gtid_Set
+  rows 0
+>>> 2286ec18 s6 SHOW REPLICA STATUS
+# Replica_IO_State var_string(56,31) charset 45 not_null
+# Source_Host var_string(1024,31) charset 45 not_null
+# Source_User var_string(388,31) charset 45 not_null
+# Source_Port long(8) charset 63 not_null unsigned binary
+# Connect_Retry long(11) charset 63 not_null unsigned binary
+# Source_Log_File var_string(2048,31) charset 45 not_null
+# Read_Source_Log_Pos longlong(11) charset 63 not_null unsigned binary
+# Relay_Log_File var_string(2048,31) charset 45 not_null
+# Relay_Log_Pos longlong(11) charset 63 not_null unsigned binary
+# Relay_Source_Log_File var_string(2048,31) charset 45 not_null
+# Replica_IO_Running var_string(12,31) charset 45 not_null
+# Replica_SQL_Running var_string(12,31) charset 45 not_null
+# Replicate_Do_DB var_string(80,31) charset 45 not_null
+# Replicate_Ignore_DB var_string(80,31) charset 45 not_null
+# Replicate_Do_Table var_string(80,31) charset 45 not_null
+# Replicate_Ignore_Table var_string(92,31) charset 45 not_null
+# Replicate_Wild_Do_Table var_string(96,31) charset 45 not_null
+# Replicate_Wild_Ignore_Table var_string(112,31) charset 45 not_null
+# Last_Errno long(5) charset 63 not_null unsigned binary
+# Last_Error var_string(80,31) charset 45 not_null
+# Skip_Counter long(11) charset 63 not_null unsigned binary
+# Exec_Source_Log_Pos longlong(11) charset 63 not_null unsigned binary
+# Relay_Log_Space longlong(11) charset 63 not_null unsigned binary
+# Until_Condition var_string(24,31) charset 45 not_null
+# Until_Log_File var_string(2048,31) charset 45 not_null
+# Until_Log_Pos longlong(11) charset 63 not_null unsigned binary
+# Source_SSL_Allowed var_string(28,31) charset 45 not_null
+# Source_SSL_CA_File var_string(2048,31) charset 45 not_null
+# Source_SSL_CA_Path var_string(2048,31) charset 45 not_null
+# Source_SSL_Cert var_string(2048,31) charset 45 not_null
+# Source_SSL_Cipher var_string(2048,31) charset 45 not_null
+# Source_SSL_Key var_string(2048,31) charset 45 not_null
+# Seconds_Behind_Source longlong(11) charset 63 not_null unsigned binary
+# Source_SSL_Verify_Server_Cert var_string(12,31) charset 45 not_null
+# Last_IO_Errno long(5) charset 63 not_null unsigned binary
+# Last_IO_Error var_string(80,31) charset 45 not_null
+# Last_SQL_Errno long(5) charset 63 not_null unsigned binary
+# Last_SQL_Error var_string(80,31) charset 45 not_null
+# Replicate_Ignore_Server_Ids var_string(2048,31) charset 45 not_null
+# Source_Server_Id long(9) charset 63 not_null unsigned binary
+# Source_UUID var_string(144,31) charset 45 not_null
+# Source_Info_File var_string(4096,31) charset 45 not_null
+# SQL_Delay long(11) charset 63 not_null unsigned binary
+# SQL_Remaining_Delay long(9) charset 63 not_null unsigned binary
+# Replica_SQL_Running_State var_string(80,31) charset 45 not_null
+# Source_Retry_Count longlong(11) charset 63 not_null unsigned binary
+# Source_Bind var_string(1024,31) charset 45 not_null
+# Last_IO_Error_Timestamp var_string(80,31) charset 45 not_null
+# Last_SQL_Error_Timestamp var_string(80,31) charset 45 not_null
+# Source_SSL_Crl var_string(2048,31) charset 45 not_null
+# Source_SSL_Crlpath var_string(2048,31) charset 45 not_null
+# Retrieved_Gtid_Set var_string(0,31) charset 45 not_null
+# Executed_Gtid_Set var_string(0,31) charset 45 not_null
+# Auto_Position long(9) charset 63 not_null unsigned binary
+# Replicate_Rewrite_DB var_string(96,31) charset 45 not_null
+# Channel_Name var_string(768,31) charset 45 not_null
+# Source_TLS_Version var_string(2048,31) charset 45 not_null
+# Source_public_key_path var_string(2048,31) charset 45 not_null
+# Get_Source_public_key long(9) charset 63 not_null unsigned binary
+# Network_Namespace var_string(772,31) charset 45 not_null
+  = Replica_IO_State | Source_Host | Source_User | Source_Port | Connect_Retry | Source_Log_File | Read_Source_Log_Pos | Relay_Log_File | Relay_Log_Pos | Relay_Source_Log_File | Replica_IO_Running | Replica_SQL_Running | Replicate_Do_DB | Replicate_Ignore_DB | Replicate_Do_Table | Replicate_Ignore_Table | Replicate_Wild_Do_Table | Replicate_Wild_Ignore_Table | Last_Errno | Last_Error | Skip_Counter | Exec_Source_Log_Pos | Relay_Log_Space | Until_Condition | Until_Log_File | Until_Log_Pos | Source_SSL_Allowed | Source_SSL_CA_File | Source_SSL_CA_Path | Source_SSL_Cert | Source_SSL_Cipher | Source_SSL_Key | Seconds_Behind_Source | Source_SSL_Verify_Server_Cert | Last_IO_Errno | Last_IO_Error | Last_SQL_Errno | Last_SQL_Error | Replicate_Ignore_Server_Ids | Source_Server_Id | Source_UUID | Source_Info_File | SQL_Delay | SQL_Remaining_Delay | Replica_SQL_Running_State | Source_Retry_Count | Source_Bind | Last_IO_Error_Timestamp | Last_SQL_Error_Timestamp | Source_SSL_Crl | Source_SSL_Crlpath | Retrieved_Gtid_Set | Executed_Gtid_Set | Auto_Position | Replicate_Rewrite_DB | Channel_Name | Source_TLS_Version | Source_public_key_path | Get_Source_public_key | Network_Namespace
+  rows 0
+>>> 06359a08 s6 USE `mysql`
+  ok 0
+>>> 094d9b4b s7 
+  has nothing to finish
+>>> 886c2918 s6 
+  left
+>>> e72a7a09 s8 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_general_ci'
+  ok 0
+>>> b7e02a22 s8 SET lc_messages = 'en_US'
+  ok 0
+>>> 44f8b96f s8 SET collation_connection = 'utf8mb4_unicode_ci'
+  ok 0
+>>> d977732a s8 USE `mysql`
+  ok 0
+>>> 2d66f045 s9 
+  has nothing to finish
+>>> 71bdfa82 s8 
+  left
+>>> 388dacb2 s10 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_general_ci'
+  ok 0
+>>> 6332cdcf s10 SET lc_messages = 'en_US'
+  ok 0
+>>> 0617e4de s10 SET collation_connection = 'utf8mb4_unicode_ci'
+  ok 0
+>>> 3d7ee7ff s10 USE `mysql`
+  ok 0
+>>> da730ed4 s11 
+  has nothing to finish
+>>> 685824c7 s10 
+  left
+>>> 4f9e6810 s12 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_general_ci'
+  ok 0
+>>> 45ea73f5 s12 SET lc_messages = 'en_US'
+  ok 0
+>>> be8a57c0 s12 SET collation_connection = 'utf8mb4_unicode_ci'
+  ok 0
+>>> 142fe9bd s12 USE `mysql`
+  ok 0
+>>> 5a783c42 s13 
+  has nothing to finish
+>>> 67890905 s12 
+  left
+>>> 1287736e s14 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_general_ci'
+  ok 0
+>>> aade7e13 s14 SET lc_messages = 'en_US'
+  ok 0
+>>> 22286922 s14 SET collation_connection = 'utf8mb4_unicode_ci'
+  ok 0
+>>> ae9d613b s14 USE `mysql`
+  ok 0
+>>> 34de2b7d s14 SHOW STORAGE ENGINES
+# Engine var_string(256) charset 45 not_null
+# Support var_string(32) charset 45 not_null
+# Comment var_string(320) charset 45 not_null
+# Transactions var_string(12) charset 45
+# XA var_string(12) charset 45
+# Savepoints var_string(12) charset 45
+  = Engine | Support | Comment | Transactions | XA | Savepoints
+  ndbcluster | NO | Clustered, fault-tolerant tables | \N | \N | \N
+  MEMORY | YES | Hash based, stored in memory, useful for temporary tables | NO | NO | NO
+  InnoDB | DEFAULT | Supports transactions, row-level locking, and foreign keys | YES | YES | YES
+  PERFORMANCE_SCHEMA | YES | Performance Schema | NO | NO | NO
+  MyISAM | YES | MyISAM storage engine | NO | NO | NO
+  FEDERATED | NO | Federated MySQL storage engine | \N | \N | \N
+  ndbinfo | NO | MySQL Cluster system information storage engine | \N | \N | \N
+  MRG_MYISAM | YES | Collection of identical MyISAM tables | NO | NO | NO
+  BLACKHOLE | YES | /dev/null storage engine (anything you write to it disappears) | NO | NO | NO
+  CSV | YES | CSV storage engine | NO | NO | NO
+  ARCHIVE | YES | Archive storage engine | NO | NO | NO
+  rows 11
+>>> 2b1f1ec4 s14 SELECT @@disabled_storage_engines
+# @@disabled_storage_engines var_string(87380,31) charset 45
+  = @@disabled_storage_engines
+  
+  rows 1
+>>> e8a44ee0 s15 
+  has nothing to finish
+>>> 0d2e4893 s14 
+  left
+>>> e92511fc s16 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_general_ci'
+  ok 0
+>>> 6cacaaf9 s16 SET lc_messages = 'en_US'
+  ok 0
+>>> 32825ff4 s16 SET collation_connection = 'utf8mb4_unicode_ci'
+  ok 0
+>>> 821c8699 s16 USE `mysql`
+  ok 0
+>>> 821673c0 s16 SELECT 1 FROM `INFORMATION_SCHEMA`.`USER_PRIVILEGES` WHERE `PRIVILEGE_TYPE` = 'CREATE USER' AND '''p
+# 1 longlong(2) charset 63 not_null
+  = 1
+  rows 0
+>>> e5991552 s16 SELECT *, IF(`authentication_string` = _latin1 '', 'N', 'Y') AS 'Password' FROM `mysql`.`user` ORDER
+# Host string(1020) charset 45 not_null pri_key part_key from mysql.user
+# User string(128) charset 45 not_null pri_key binary part_key from mysql.user
+# Select_priv string(4) charset 45 not_null enum from mysql.user
+# Insert_priv string(4) charset 45 not_null enum from mysql.user
+# Update_priv string(4) charset 45 not_null enum from mysql.user
+# Delete_priv string(4) charset 45 not_null enum from mysql.user
+# Create_priv string(4) charset 45 not_null enum from mysql.user
+# Drop_priv string(4) charset 45 not_null enum from mysql.user
+# Reload_priv string(4) charset 45 not_null enum from mysql.user
+# Shutdown_priv string(4) charset 45 not_null enum from mysql.user
+# Process_priv string(4) charset 45 not_null enum from mysql.user
+# File_priv string(4) charset 45 not_null enum from mysql.user
+# Grant_priv string(4) charset 45 not_null enum from mysql.user
+# References_priv string(4) charset 45 not_null enum from mysql.user
+# Index_priv string(4) charset 45 not_null enum from mysql.user
+# Alter_priv string(4) charset 45 not_null enum from mysql.user
+# Show_db_priv string(4) charset 45 not_null enum from mysql.user
+# Super_priv string(4) charset 45 not_null enum from mysql.user
+# Create_tmp_table_priv string(4) charset 45 not_null enum from mysql.user
+# Lock_tables_priv string(4) charset 45 not_null enum from mysql.user
+# Execute_priv string(4) charset 45 not_null enum from mysql.user
+# Repl_slave_priv string(4) charset 45 not_null enum from mysql.user
+# Repl_client_priv string(4) charset 45 not_null enum from mysql.user
+# Create_view_priv string(4) charset 45 not_null enum from mysql.user
+# Show_view_priv string(4) charset 45 not_null enum from mysql.user
+# Create_routine_priv string(4) charset 45 not_null enum from mysql.user
+# Alter_routine_priv string(4) charset 45 not_null enum from mysql.user
+# Create_user_priv string(4) charset 45 not_null enum from mysql.user
+# Event_priv string(4) charset 45 not_null enum from mysql.user
+# Trigger_priv string(4) charset 45 not_null enum from mysql.user
+# Create_tablespace_priv string(4) charset 45 not_null enum from mysql.user
+# ssl_type string(36) charset 45 not_null enum from mysql.user
+# ssl_cipher blob(65535) charset 63 not_null blob binary no_default_value from mysql.user
+# x509_issuer blob(65535) charset 63 not_null blob binary no_default_value from mysql.user
+# x509_subject blob(65535) charset 63 not_null blob binary no_default_value from mysql.user
+# max_questions long(10) charset 63 not_null unsigned from mysql.user
+# max_updates long(10) charset 63 not_null unsigned from mysql.user
+# max_connections long(10) charset 63 not_null unsigned from mysql.user
+# max_user_connections long(10) charset 63 not_null unsigned from mysql.user
+# plugin string(256) charset 45 not_null binary from mysql.user
+# authentication_string blob(262140) charset 45 blob binary from mysql.user
+# password_expired string(4) charset 45 not_null enum from mysql.user
+# password_last_changed timestamp(19) charset 63 binary from mysql.user
+# password_lifetime short(5) charset 63 unsigned from mysql.user
+# account_locked string(4) charset 45 not_null enum from mysql.user
+# Create_role_priv string(4) charset 45 not_null enum from mysql.user
+# Drop_role_priv string(4) charset 45 not_null enum from mysql.user
+# Password_reuse_history short(5) charset 63 unsigned from mysql.user
+# Password_reuse_time short(5) charset 63 unsigned from mysql.user
+# Password_require_current string(4) charset 45 enum from mysql.user
+# User_attributes json(4294967295) charset 63 blob binary from mysql.user
+# Password var_string(4,31) charset 45 not_null
+  = Host | User | Select_priv | Insert_priv | Update_priv | Delete_priv | Create_priv | Drop_priv | Reload_priv | Shutdown_priv | Process_priv | File_priv | Grant_priv | References_priv | Index_priv | Alter_priv | Show_db_priv | Super_priv | Create_tmp_table_priv | Lock_tables_priv | Execute_priv | Repl_slave_priv | Repl_client_priv | Create_view_priv | Show_view_priv | Create_routine_priv | Alter_routine_priv | Create_user_priv | Event_priv | Trigger_priv | Create_tablespace_priv | ssl_type | ssl_cipher | x509_issuer | x509_subject | max_questions | max_updates | max_connections | max_user_connections | plugin | authentication_string | password_expired | password_last_changed | password_lifetime | account_locked | Create_role_priv | Drop_role_priv | Password_reuse_history | Password_reuse_time | Password_require_current | User_attributes | Password
+  localhost | mysql.infoschema | Y | N | N | N | N | N | N | N | N | N | N | N | N | N | N | N | N | N | N | N | N | N | N | N | N | N | N | N | N |  |  |  |  | 0 | 0 | 0 | 0 | caching_sha2_password | $A$005$THISISACOMBINATIONOFINVALIDSALTANDPASSWORDTHATMUSTNEVERBRBEUSED | N | 2026-12-26 09:04:27 | \N | Y | N | N | \N | \N | \N | \N | Y
+  localhost | mysql.session | N | N | N | N | N | N | N | Y | N | N | N | N | N | N | N | Y | N | N | N | N | N | N | N | N | N | N | N | N | N |  |  |  |  | 0 | 0 | 0 | 0 | caching_sha2_password | $A$005$THISISACOMBINATIONOFINVALIDSALTANDPASSWORDTHATMUSTNEVERBRBEUSED | N | 2026-12-26 09:04:27 | \N | Y | N | N | \N | \N | \N | \N | Y
+  localhost | mysql.sys | N | N | N | N | N | N | N | N | N | N | N | N | N | N | N | N | N | N | N | N | N | N | N | N | N | N | N | N | N |  |  |  |  | 0 | 0 | 0 | 0 | caching_sha2_password | $A$005$THISISACOMBINATIONOFINVALIDSALTANDPASSWORDTHATMUSTNEVERBRBEUSED | N | 2026-12-26 09:04:27 | \N | Y | N | N | \N | \N | \N | \N | Y
+  localhost | root | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y |  |  |  |  | 0 | 0 | 0 | 0 | caching_sha2_password |  | N | 2026-12-26 09:04:26 | \N | N | Y | Y | \N | \N | \N | \N | N
+  rows 4
+>>> 861ea4e6 s16 SELECT *, IF(`authentication_string` = _latin1 '', 'N', 'Y') AS 'Password' FROM `mysql`.`user`
+# Host string(1020) charset 45 not_null pri_key part_key from mysql.user
+# User string(128) charset 45 not_null pri_key binary part_key from mysql.user
+# Select_priv string(4) charset 45 not_null enum from mysql.user
+# Insert_priv string(4) charset 45 not_null enum from mysql.user
+# Update_priv string(4) charset 45 not_null enum from mysql.user
+# Delete_priv string(4) charset 45 not_null enum from mysql.user
+# Create_priv string(4) charset 45 not_null enum from mysql.user
+# Drop_priv string(4) charset 45 not_null enum from mysql.user
+# Reload_priv string(4) charset 45 not_null enum from mysql.user
+# Shutdown_priv string(4) charset 45 not_null enum from mysql.user
+# Process_priv string(4) charset 45 not_null enum from mysql.user
+# File_priv string(4) charset 45 not_null enum from mysql.user
+# Grant_priv string(4) charset 45 not_null enum from mysql.user
+# References_priv string(4) charset 45 not_null enum from mysql.user
+# Index_priv string(4) charset 45 not_null enum from mysql.user
+# Alter_priv string(4) charset 45 not_null enum from mysql.user
+# Show_db_priv string(4) charset 45 not_null enum from mysql.user
+# Super_priv string(4) charset 45 not_null enum from mysql.user
+# Create_tmp_table_priv string(4) charset 45 not_null enum from mysql.user
+# Lock_tables_priv string(4) charset 45 not_null enum from mysql.user
+# Execute_priv string(4) charset 45 not_null enum from mysql.user
+# Repl_slave_priv string(4) charset 45 not_null enum from mysql.user
+# Repl_client_priv string(4) charset 45 not_null enum from mysql.user
+# Create_view_priv string(4) charset 45 not_null enum from mysql.user
+# Show_view_priv string(4) charset 45 not_null enum from mysql.user
+# Create_routine_priv string(4) charset 45 not_null enum from mysql.user
+# Alter_routine_priv string(4) charset 45 not_null enum from mysql.user
+# Create_user_priv string(4) charset 45 not_null enum from mysql.user
+# Event_priv string(4) charset 45 not_null enum from mysql.user
+# Trigger_priv string(4) charset 45 not_null enum from mysql.user
+# Create_tablespace_priv string(4) charset 45 not_null enum from mysql.user
+# ssl_type string(36) charset 45 not_null enum from mysql.user
+# ssl_cipher blob(65535) charset 63 not_null blob binary no_default_value from mysql.user
+# x509_issuer blob(65535) charset 63 not_null blob binary no_default_value from mysql.user
+# x509_subject blob(65535) charset 63 not_null blob binary no_default_value from mysql.user
+# max_questions long(10) charset 63 not_null unsigned from mysql.user
+# max_updates long(10) charset 63 not_null unsigned from mysql.user
+# max_connections long(10) charset 63 not_null unsigned from mysql.user
+# max_user_connections long(10) charset 63 not_null unsigned from mysql.user
+# plugin string(256) charset 45 not_null binary from mysql.user
+# authentication_string blob(262140) charset 45 blob binary from mysql.user
+# password_expired string(4) charset 45 not_null enum from mysql.user
+# password_last_changed timestamp(19) charset 63 binary from mysql.user
+# password_lifetime short(5) charset 63 unsigned from mysql.user
+# account_locked string(4) charset 45 not_null enum from mysql.user
+# Create_role_priv string(4) charset 45 not_null enum from mysql.user
+# Drop_role_priv string(4) charset 45 not_null enum from mysql.user
+# Password_reuse_history short(5) charset 63 unsigned from mysql.user
+# Password_reuse_time short(5) charset 63 unsigned from mysql.user
+# Password_require_current string(4) charset 45 enum from mysql.user
+# User_attributes json(4294967295) charset 63 blob binary from mysql.user
+# Password var_string(4,31) charset 45 not_null
+  = Host | User | Select_priv | Insert_priv | Update_priv | Delete_priv | Create_priv | Drop_priv | Reload_priv | Shutdown_priv | Process_priv | File_priv | Grant_priv | References_priv | Index_priv | Alter_priv | Show_db_priv | Super_priv | Create_tmp_table_priv | Lock_tables_priv | Execute_priv | Repl_slave_priv | Repl_client_priv | Create_view_priv | Show_view_priv | Create_routine_priv | Alter_routine_priv | Create_user_priv | Event_priv | Trigger_priv | Create_tablespace_priv | ssl_type | ssl_cipher | x509_issuer | x509_subject | max_questions | max_updates | max_connections | max_user_connections | plugin | authentication_string | password_expired | password_last_changed | password_lifetime | account_locked | Create_role_priv | Drop_role_priv | Password_reuse_history | Password_reuse_time | Password_require_current | User_attributes | Password
+  localhost | mysql.infoschema | Y | N | N | N | N | N | N | N | N | N | N | N | N | N | N | N | N | N | N | N | N | N | N | N | N | N | N | N | N |  |  |  |  | 0 | 0 | 0 | 0 | caching_sha2_password | $A$005$THISISACOMBINATIONOFINVALIDSALTANDPASSWORDTHATMUSTNEVERBRBEUSED | N | 2026-12-26 09:04:27 | \N | Y | N | N | \N | \N | \N | \N | Y
+  localhost | mysql.session | N | N | N | N | N | N | N | Y | N | N | N | N | N | N | N | Y | N | N | N | N | N | N | N | N | N | N | N | N | N |  |  |  |  | 0 | 0 | 0 | 0 | caching_sha2_password | $A$005$THISISACOMBINATIONOFINVALIDSALTANDPASSWORDTHATMUSTNEVERBRBEUSED | N | 2026-12-26 09:04:27 | \N | Y | N | N | \N | \N | \N | \N | Y
+  localhost | mysql.sys | N | N | N | N | N | N | N | N | N | N | N | N | N | N | N | N | N | N | N | N | N | N | N | N | N | N | N | N | N |  |  |  |  | 0 | 0 | 0 | 0 | caching_sha2_password | $A$005$THISISACOMBINATIONOFINVALIDSALTANDPASSWORDTHATMUSTNEVERBRBEUSED | N | 2026-12-26 09:04:27 | \N | Y | N | N | \N | \N | \N | \N | Y
+  localhost | root | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y |  |  |  |  | 0 | 0 | 0 | 0 | caching_sha2_password |  | N | 2026-12-26 09:04:26 | \N | N | Y | Y | \N | \N | \N | \N | N
+  rows 4
+>>> ef0f9b30 s16 SHOW TABLES FROM `mysql`
+# Tables_in_mysql var_string(256) charset 45 not_null binary no_default_value
+  = Tables_in_mysql
+  columns_priv
+  component
+  db
+  default_roles
+  engine_cost
+  func
+  general_log
+  global_grants
+  gtid_executed
+  help_category
+  help_keyword
+  help_relation
+  help_topic
+  innodb_index_stats
+  innodb_table_stats
+  ndb_binlog_index
+  password_history
+  plugin
+  procs_priv
+  proxies_priv
+  replication_asynchronous_connection_failover
+  replication_asynchronous_connection_failover_managed
+  replication_group_configuration_version
+  replication_group_member_actions
+  role_edges
+  server_cost
+  servers
+  slave_master_info
+  slave_relay_log_info
+  slave_worker_info
+  slow_log
+  tables_priv
+  time_zone
+  time_zone_leap_second
+  time_zone_name
+  time_zone_transition
+  time_zone_transition_type
+  user
+  rows 38
+>>> 316f83a8 s16 (SELECT DISTINCT `User`, `Host` FROM `mysql`.`user` ) UNION (SELECT DISTINCT `User`, `Host` FROM `my
+# User string(128) charset 45 not_null binary
+# Host string(1020) charset 45 not_null
+  = User | Host
+  mysql.infoschema | localhost
+  mysql.session | localhost
+  mysql.sys | localhost
+  root | localhost
+  rows 4
+>>> 88e42ea4 s16 SELECT * FROM `mysql`.`user` WHERE `User` = 'django' AND `Host` = '%'
+# Host string(1020) charset 45 not_null pri_key part_key from mysql.user
+# User string(128) charset 45 not_null pri_key binary part_key from mysql.user
+# Select_priv string(4) charset 45 not_null enum from mysql.user
+# Insert_priv string(4) charset 45 not_null enum from mysql.user
+# Update_priv string(4) charset 45 not_null enum from mysql.user
+# Delete_priv string(4) charset 45 not_null enum from mysql.user
+# Create_priv string(4) charset 45 not_null enum from mysql.user
+# Drop_priv string(4) charset 45 not_null enum from mysql.user
+# Reload_priv string(4) charset 45 not_null enum from mysql.user
+# Shutdown_priv string(4) charset 45 not_null enum from mysql.user
+# Process_priv string(4) charset 45 not_null enum from mysql.user
+# File_priv string(4) charset 45 not_null enum from mysql.user
+# Grant_priv string(4) charset 45 not_null enum from mysql.user
+# References_priv string(4) charset 45 not_null enum from mysql.user
+# Index_priv string(4) charset 45 not_null enum from mysql.user
+# Alter_priv string(4) charset 45 not_null enum from mysql.user
+# Show_db_priv string(4) charset 45 not_null enum from mysql.user
+# Super_priv string(4) charset 45 not_null enum from mysql.user
+# Create_tmp_table_priv string(4) charset 45 not_null enum from mysql.user
+# Lock_tables_priv string(4) charset 45 not_null enum from mysql.user
+# Execute_priv string(4) charset 45 not_null enum from mysql.user
+# Repl_slave_priv string(4) charset 45 not_null enum from mysql.user
+# Repl_client_priv string(4) charset 45 not_null enum from mysql.user
+# Create_view_priv string(4) charset 45 not_null enum from mysql.user
+# Show_view_priv string(4) charset 45 not_null enum from mysql.user
+# Create_routine_priv string(4) charset 45 not_null enum from mysql.user
+# Alter_routine_priv string(4) charset 45 not_null enum from mysql.user
+# Create_user_priv string(4) charset 45 not_null enum from mysql.user
+# Event_priv string(4) charset 45 not_null enum from mysql.user
+# Trigger_priv string(4) charset 45 not_null enum from mysql.user
+# Create_tablespace_priv string(4) charset 45 not_null enum from mysql.user
+# ssl_type string(36) charset 45 not_null enum from mysql.user
+# ssl_cipher blob(65535) charset 63 not_null blob binary no_default_value from mysql.user
+# x509_issuer blob(65535) charset 63 not_null blob binary no_default_value from mysql.user
+# x509_subject blob(65535) charset 63 not_null blob binary no_default_value from mysql.user
+# max_questions long(10) charset 63 not_null unsigned from mysql.user
+# max_updates long(10) charset 63 not_null unsigned from mysql.user
+# max_connections long(10) charset 63 not_null unsigned from mysql.user
+# max_user_connections long(10) charset 63 not_null unsigned from mysql.user
+# plugin string(256) charset 45 not_null binary from mysql.user
+# authentication_string blob(262140) charset 45 blob binary from mysql.user
+# password_expired string(4) charset 45 not_null enum from mysql.user
+# password_last_changed timestamp(19) charset 63 binary from mysql.user
+# password_lifetime short(5) charset 63 unsigned from mysql.user
+# account_locked string(4) charset 45 not_null enum from mysql.user
+# Create_role_priv string(4) charset 45 not_null enum from mysql.user
+# Drop_role_priv string(4) charset 45 not_null enum from mysql.user
+# Password_reuse_history short(5) charset 63 unsigned from mysql.user
+# Password_reuse_time short(5) charset 63 unsigned from mysql.user
+# Password_require_current string(4) charset 45 enum from mysql.user
+# User_attributes json(4294967295) charset 63 blob binary from mysql.user
+  = Host | User | Select_priv | Insert_priv | Update_priv | Delete_priv | Create_priv | Drop_priv | Reload_priv | Shutdown_priv | Process_priv | File_priv | Grant_priv | References_priv | Index_priv | Alter_priv | Show_db_priv | Super_priv | Create_tmp_table_priv | Lock_tables_priv | Execute_priv | Repl_slave_priv | Repl_client_priv | Create_view_priv | Show_view_priv | Create_routine_priv | Alter_routine_priv | Create_user_priv | Event_priv | Trigger_priv | Create_tablespace_priv | ssl_type | ssl_cipher | x509_issuer | x509_subject | max_questions | max_updates | max_connections | max_user_connections | plugin | authentication_string | password_expired | password_last_changed | password_lifetime | account_locked | Create_role_priv | Drop_role_priv | Password_reuse_history | Password_reuse_time | Password_require_current | User_attributes
+  rows 0
+>>> 416d0343 s16 SELECT * FROM `mysql`.`user` WHERE `User` = 'drizzle' AND `Host` = '%'
+# Host string(1020) charset 45 not_null pri_key part_key from mysql.user
+# User string(128) charset 45 not_null pri_key binary part_key from mysql.user
+# Select_priv string(4) charset 45 not_null enum from mysql.user
+# Insert_priv string(4) charset 45 not_null enum from mysql.user
+# Update_priv string(4) charset 45 not_null enum from mysql.user
+# Delete_priv string(4) charset 45 not_null enum from mysql.user
+# Create_priv string(4) charset 45 not_null enum from mysql.user
+# Drop_priv string(4) charset 45 not_null enum from mysql.user
+# Reload_priv string(4) charset 45 not_null enum from mysql.user
+# Shutdown_priv string(4) charset 45 not_null enum from mysql.user
+# Process_priv string(4) charset 45 not_null enum from mysql.user
+# File_priv string(4) charset 45 not_null enum from mysql.user
+# Grant_priv string(4) charset 45 not_null enum from mysql.user
+# References_priv string(4) charset 45 not_null enum from mysql.user
+# Index_priv string(4) charset 45 not_null enum from mysql.user
+# Alter_priv string(4) charset 45 not_null enum from mysql.user
+# Show_db_priv string(4) charset 45 not_null enum from mysql.user
+# Super_priv string(4) charset 45 not_null enum from mysql.user
+# Create_tmp_table_priv string(4) charset 45 not_null enum from mysql.user
+# Lock_tables_priv string(4) charset 45 not_null enum from mysql.user
+# Execute_priv string(4) charset 45 not_null enum from mysql.user
+# Repl_slave_priv string(4) charset 45 not_null enum from mysql.user
+# Repl_client_priv string(4) charset 45 not_null enum from mysql.user
+# Create_view_priv string(4) charset 45 not_null enum from mysql.user
+# Show_view_priv string(4) charset 45 not_null enum from mysql.user
+# Create_routine_priv string(4) charset 45 not_null enum from mysql.user
+# Alter_routine_priv string(4) charset 45 not_null enum from mysql.user
+# Create_user_priv string(4) charset 45 not_null enum from mysql.user
+# Event_priv string(4) charset 45 not_null enum from mysql.user
+# Trigger_priv string(4) charset 45 not_null enum from mysql.user
+# Create_tablespace_priv string(4) charset 45 not_null enum from mysql.user
+# ssl_type string(36) charset 45 not_null enum from mysql.user
+# ssl_cipher blob(65535) charset 63 not_null blob binary no_default_value from mysql.user
+# x509_issuer blob(65535) charset 63 not_null blob binary no_default_value from mysql.user
+# x509_subject blob(65535) charset 63 not_null blob binary no_default_value from mysql.user
+# max_questions long(10) charset 63 not_null unsigned from mysql.user
+# max_updates long(10) charset 63 not_null unsigned from mysql.user
+# max_connections long(10) charset 63 not_null unsigned from mysql.user
+# max_user_connections long(10) charset 63 not_null unsigned from mysql.user
+# plugin string(256) charset 45 not_null binary from mysql.user
+# authentication_string blob(262140) charset 45 blob binary from mysql.user
+# password_expired string(4) charset 45 not_null enum from mysql.user
+# password_last_changed timestamp(19) charset 63 binary from mysql.user
+# password_lifetime short(5) charset 63 unsigned from mysql.user
+# account_locked string(4) charset 45 not_null enum from mysql.user
+# Create_role_priv string(4) charset 45 not_null enum from mysql.user
+# Drop_role_priv string(4) charset 45 not_null enum from mysql.user
+# Password_reuse_history short(5) charset 63 unsigned from mysql.user
+# Password_reuse_time short(5) charset 63 unsigned from mysql.user
+# Password_require_current string(4) charset 45 enum from mysql.user
+# User_attributes json(4294967295) charset 63 blob binary from mysql.user
+  = Host | User | Select_priv | Insert_priv | Update_priv | Delete_priv | Create_priv | Drop_priv | Reload_priv | Shutdown_priv | Process_priv | File_priv | Grant_priv | References_priv | Index_priv | Alter_priv | Show_db_priv | Super_priv | Create_tmp_table_priv | Lock_tables_priv | Execute_priv | Repl_slave_priv | Repl_client_priv | Create_view_priv | Show_view_priv | Create_routine_priv | Alter_routine_priv | Create_user_priv | Event_priv | Trigger_priv | Create_tablespace_priv | ssl_type | ssl_cipher | x509_issuer | x509_subject | max_questions | max_updates | max_connections | max_user_connections | plugin | authentication_string | password_expired | password_last_changed | password_lifetime | account_locked | Create_role_priv | Drop_role_priv | Password_reuse_history | Password_reuse_time | Password_require_current | User_attributes
+  rows 0
+>>> b5198d4e s17 
+  has nothing to finish
+>>> cef04191 s16 
+  left
+>>> b93ac91a s18 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_general_ci'
+  ok 0
+>>> e9827907 s18 SET lc_messages = 'en_US'
+  ok 0
+>>> 8c6894b6 s18 SET collation_connection = 'utf8mb4_unicode_ci'
+  ok 0
+>>> 5c16de53 s18 SELECT `SCHEMA_NAME` FROM `INFORMATION_SCHEMA`.`SCHEMATA`, (SELECT DB_first_level FROM ( SELECT DIST
+# SCHEMA_NAME var_string(256) charset 45 not_null binary no_default_value
+  = SCHEMA_NAME
+  information_schema
+  mysql
+  performance_schema
+  pma
+  sys
+  test
+  rows 6
+>>> 873dd56c s19 
+  has nothing to finish
+>>> 75367bdf s18 
+  left
+>>> 379ed8b3 s20 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_general_ci'
+  ok 0
+>>> 22a1b344 s20 SET lc_messages = 'en_US'
+  ok 0
+>>> c20d24b2 s21 SHOW TABLES FROM `pma`
+# Tables_in_pma var_string(256) charset 255 not_null binary no_default_value
+  = Tables_in_pma
+  c
+  t
+  v
+  rows 3
+>>> 3f4a8e85 s20 SET collation_connection = 'utf8mb4_unicode_ci'
+  ok 0
+>>> c30d2645 s21 SHOW TABLES FROM `pma`
+# Tables_in_pma var_string(256) charset 255 not_null binary no_default_value
+  = Tables_in_pma
+  c
+  t
+  v
+  rows 3
+>>> 402bd07c s20 USE `pma`
+  ok 0
+>>> 772f7037 s20 SELECT @@lower_case_table_names
+# @@lower_case_table_names longlong(21) charset 63 unsigned binary
+  = @@lower_case_table_names
+  0
+  rows 1
+>>> 242734f6 s20 SELECT *, `TABLE_SCHEMA` AS `Db`, `TABLE_NAME` AS `Name`, `TABLE_TYPE` AS `TABLE_TYPE`, `ENGINE` AS 
+# TABLE_CATALOG var_string(256) charset 45 not_null binary no_default_value
+# TABLE_SCHEMA var_string(256) charset 45 not_null binary no_default_value
+# TABLE_NAME var_string(256) charset 45 not_null binary no_default_value
+# TABLE_TYPE string(44) charset 45 not_null binary enum no_default_value
+# ENGINE var_string(256) charset 45
+# VERSION long(3) charset 63
+# ROW_FORMAT string(40) charset 45 binary enum
+# TABLE_ROWS longlong(21) charset 63 unsigned
+# AVG_ROW_LENGTH longlong(21) charset 63 unsigned
+# DATA_LENGTH longlong(21) charset 63 unsigned
+# MAX_DATA_LENGTH longlong(21) charset 63 unsigned
+# INDEX_LENGTH longlong(21) charset 63 unsigned
+# DATA_FREE longlong(21) charset 63 unsigned
+# AUTO_INCREMENT longlong(21) charset 63 unsigned
+# CREATE_TIME timestamp(19) charset 63 not_null binary no_default_value
+# UPDATE_TIME datetime(19) charset 63 binary
+# CHECK_TIME datetime(19) charset 63 binary
+# TABLE_COLLATION var_string(256) charset 45 no_default_value
+# CHECKSUM longlong(21) charset 63
+# CREATE_OPTIONS var_string(1024) charset 45
+# TABLE_COMMENT blob(24576) charset 45 blob
+# Db var_string(256) charset 45 not_null binary no_default_value
+# Name var_string(256) charset 45 not_null binary no_default_value
+# TABLE_TYPE string(44) charset 45 not_null binary enum no_default_value
+# Engine var_string(256) charset 45
+# Type var_string(256) charset 45
+# Version long(3) charset 63
+# Row_format string(40) charset 45 binary enum
+# Rows longlong(21) charset 63 unsigned
+# Avg_row_length longlong(21) charset 63 unsigned
+# Data_length longlong(21) charset 63 unsigned
+# Max_data_length longlong(21) charset 63 unsigned
+# Index_length longlong(21) charset 63 unsigned
+# Data_free longlong(21) charset 63 unsigned
+# Auto_increment longlong(21) charset 63 unsigned
+# Create_time timestamp(19) charset 63 not_null binary no_default_value
+# Update_time datetime(19) charset 63 binary
+# Check_time datetime(19) charset 63 binary
+# Collation var_string(256) charset 45 no_default_value
+# Checksum longlong(21) charset 63
+# Create_options var_string(1024) charset 45
+# Comment blob(24576) charset 45 blob
+  = TABLE_CATALOG | TABLE_SCHEMA | TABLE_NAME | TABLE_TYPE | ENGINE | VERSION | ROW_FORMAT | TABLE_ROWS | AVG_ROW_LENGTH | DATA_LENGTH | MAX_DATA_LENGTH | INDEX_LENGTH | DATA_FREE | AUTO_INCREMENT | CREATE_TIME | UPDATE_TIME | CHECK_TIME | TABLE_COLLATION | CHECKSUM | CREATE_OPTIONS | TABLE_COMMENT | Db | Name | TABLE_TYPE | Engine | Type | Version | Row_format | Rows | Avg_row_length | Data_length | Max_data_length | Index_length | Data_free | Auto_increment | Create_time | Update_time | Check_time | Collation | Checksum | Create_options | Comment
+  def | pma | c | BASE TABLE | InnoDB | 10 | Dynamic | * | 0 | 16384 | 0 | 16384 | * | \N | * | * | \N | utf8mb4_0900_ai_ci | \N |  |  | pma | c | BASE TABLE | InnoDB | InnoDB | 10 | Dynamic | 0 | 0 | 16384 | 0 | 16384 | * | \N | * | * | \N | utf8mb4_0900_ai_ci | \N |  | 
+  def | pma | t | BASE TABLE | InnoDB | 10 | Dynamic | * | 8192 | 16384 | 0 | 16384 | * | 3 | * | * | \N | utf8mb4_0900_ai_ci | \N |  |  | pma | t | BASE TABLE | InnoDB | InnoDB | 10 | Dynamic | 2 | 8192 | 16384 | 0 | 16384 | * | 3 | * | * | \N | utf8mb4_0900_ai_ci | \N |  | 
+  def | pma | v | VIEW | \N | \N | \N | * | \N | \N | \N | \N | * | \N | * | * | \N | \N | \N | \N | VIEW | pma | v | VIEW | \N | \N | \N | \N | \N | \N | \N | \N | \N | * | \N | * | * | \N | \N | \N | \N | VIEW
+  rows 3
+>>> 5206b564 s20 SELECT COUNT(*) FROM `pma`.`c`
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  0
+  rows 1
+>>> d270c1e3 s20 SELECT COUNT(*) FROM `pma`.`t`
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  2
+  rows 1
+>>> a708a79f s20 SELECT DEFAULT_COLLATION_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = 'pma' LIMIT 1
+# DEFAULT_COLLATION_NAME var_string(256) charset 45 not_null unique_key no_default_value
+  = DEFAULT_COLLATION_NAME
+  utf8mb4_0900_ai_ci
+  rows 1
+>>> c7f37ecb s20 SELECT @@default_storage_engine
+# @@default_storage_engine var_string(87380,31) charset 45
+  = @@default_storage_engine
+  InnoDB
+  rows 1
+>>> 02c9cb98 s20 SELECT `PRIVILEGE_TYPE` FROM `INFORMATION_SCHEMA`.`USER_PRIVILEGES` WHERE GRANTEE='''pma''@''%''' AN
+# PRIVILEGE_TYPE var_string(256) charset 45 not_null
+  = PRIVILEGE_TYPE
+  rows 0
+>>> 46a935dc s20 SELECT `PRIVILEGE_TYPE` FROM `INFORMATION_SCHEMA`.`USER_PRIVILEGES` WHERE GRANTEE='''pma''@''%''' AN
+# PRIVILEGE_TYPE var_string(256) charset 45 not_null
+  = PRIVILEGE_TYPE
+  rows 0
+>>> 0f8f00cf s21 
+  left
+>>> 2964041c s20 
+  left
+>>> 71871cc1 s22 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_general_ci'
+  ok 0
+>>> ec7191ca s22 SET lc_messages = 'en_US'
+  ok 0
+>>> 2c4c96b7 s22 SET collation_connection = 'utf8mb4_unicode_ci'
+  ok 0
+>>> c6c7d056 s22 USE `pma`
+  ok 0
+>>> 479eec89 s22 SELECT @@lower_case_table_names
+# @@lower_case_table_names longlong(21) charset 63 unsigned binary
+  = @@lower_case_table_names
+  0
+  rows 1
+>>> a53c2771 s22 SELECT `ROUTINE_SCHEMA` AS `Db`, `SPECIFIC_NAME` AS `Name`, `ROUTINE_TYPE` AS `Type`, `DEFINER` AS `
+# Db var_string(256) charset 45 not_null binary no_default_value
+# Name var_string(256) charset 45 not_null no_default_value
+# Type string(36) charset 45 not_null binary enum no_default_value
+# Definer var_string(1152) charset 45 not_null multiple_key binary no_default_value
+# Modified timestamp(76) charset 45 not_null binary no_default_value
+# Created timestamp(76) charset 45 not_null binary no_default_value
+# Security_type string(28) charset 45 not_null binary enum no_default_value
+# Comment blob(262140) charset 45 not_null blob binary no_default_value
+# character_set_client var_string(256) charset 45 not_null unique_key no_default_value
+# collation_connection var_string(256) charset 45 not_null unique_key no_default_value
+# Database Collation var_string(256) charset 45 not_null unique_key no_default_value
+# DTD_IDENTIFIER blob(201326580,31) charset 45 binary
+  = Db | Name | Type | Definer | Modified | Created | Security_type | Comment | character_set_client | collation_connection | Database Collation | DTD_IDENTIFIER
+  rows 0
+>>> 65754b4d s23 
+  has nothing to finish
+>>> 648988aa s22 
+  left
+>>> 87225b2f s24 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_general_ci'
+  ok 0
+>>> 363e2468 s24 SET lc_messages = 'en_US'
+  ok 0
+>>> 3e8461e9 s24 SET collation_connection = 'utf8mb4_unicode_ci'
+  ok 0
+>>> 10bd6000 s24 USE `pma`
+  ok 0
+>>> 3c276202 s24 SELECT TRIGGER_SCHEMA, TRIGGER_NAME, EVENT_MANIPULATION, EVENT_OBJECT_TABLE, ACTION_TIMING, ACTION_S
+# TRIGGER_SCHEMA var_string(256) charset 45 not_null binary no_default_value
+# TRIGGER_NAME var_string(256) charset 45 not_null no_default_value
+# EVENT_MANIPULATION string(24) charset 45 not_null binary enum no_default_value
+# EVENT_OBJECT_TABLE var_string(256) charset 45 not_null binary no_default_value
+# ACTION_TIMING string(24) charset 45 not_null binary enum no_default_value
+# ACTION_STATEMENT blob(4294967295) charset 45 not_null blob binary no_default_value
+# EVENT_OBJECT_SCHEMA var_string(256) charset 45 not_null binary no_default_value
+# EVENT_OBJECT_TABLE var_string(256) charset 45 not_null binary no_default_value
+# DEFINER var_string(1152) charset 45 not_null multiple_key binary no_default_value
+  = TRIGGER_SCHEMA | TRIGGER_NAME | EVENT_MANIPULATION | EVENT_OBJECT_TABLE | ACTION_TIMING | ACTION_STATEMENT | EVENT_OBJECT_SCHEMA | EVENT_OBJECT_TABLE | DEFINER
+  rows 0
+>>> b339fafb s25 
+  has nothing to finish
+>>> 389e3d48 s24 
+  left
+>>> 1abbf42d s26 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_general_ci'
+  ok 0
+>>> fdb60fae s26 SET lc_messages = 'en_US'
+  ok 0
+>>> 52891cfb s26 SET collation_connection = 'utf8mb4_unicode_ci'
+  ok 0
+>>> e4efdd5a s26 USE `pma`
+  ok 0
+>>> aeacf921 s26 SELECT `EVENT_SCHEMA` AS `Db`, `EVENT_NAME` AS `Name`, `DEFINER` AS `Definer`, `TIME_ZONE` AS `Time 
+# Db var_string(256) charset 45 not_null binary no_default_value
+# Name var_string(256) charset 45 not_null no_default_value
+# Definer var_string(1152) charset 45 not_null multiple_key binary no_default_value
+# Time zone var_string(256) charset 45 not_null binary no_default_value
+# Type var_string(36,31) charset 45 not_null
+# Execute at datetime(76) charset 45 binary
+# Interval value var_string(1024,31) charset 45
+# Interval field string(72) charset 45 binary enum
+# Starts datetime(76) charset 45 binary
+# Ends datetime(76) charset 45 binary
+# Status var_string(84,31) charset 45 not_null binary
+# Originator long(10) charset 63 not_null unsigned no_default_value
+# character_set_client var_string(256) charset 45 not_null unique_key no_default_value
+# collation_connection var_string(256) charset 45 not_null unique_key no_default_value
+# Database Collation var_string(256) charset 45 not_null unique_key no_default_value
+  = Db | Name | Definer | Time zone | Type | Execute at | Interval value | Interval field | Starts | Ends | Status | Originator | character_set_client | collation_connection | Database Collation
+  rows 0
+>>> 1823f443 s26 SHOW GLOBAL VARIABLES LIKE 'event_scheduler'
+# Variable_name var_string(256) charset 45 not_null no_default_value from performance_schema.global_variables
+# Value var_string(4096) charset 45 from performance_schema.global_variables
+  = Variable_name | Value
+  event_scheduler | ON
+  rows 1
+>>> 508a3919 s27 
+  has nothing to finish
+>>> 19962476 s26 
+  left
+>>> 16b12acb s28 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_general_ci'
+  ok 0
+>>> 31a387ec s28 SET lc_messages = 'en_US'
+  ok 0
+>>> 8db616ad s28 SET collation_connection = 'utf8mb4_unicode_ci'
+  ok 0
+>>> 5c264494 s28 USE `pma`
+  ok 0
+>>> 5d264627 s28 USE `pma`
+  ok 0
+>>> 1c0cfa7e s28 SELECT *, `TABLE_SCHEMA` AS `Db`, `TABLE_NAME` AS `Name`, `TABLE_TYPE` AS `TABLE_TYPE`, `ENGINE` AS 
+# TABLE_CATALOG var_string(256) charset 45 not_null binary no_default_value
+# TABLE_SCHEMA var_string(256) charset 45 not_null binary no_default_value
+# TABLE_NAME var_string(256) charset 45 not_null binary no_default_value
+# TABLE_TYPE string(44) charset 45 not_null binary enum no_default_value
+# ENGINE var_string(256) charset 45
+# VERSION long(3) charset 63
+# ROW_FORMAT string(40) charset 45 binary enum
+# TABLE_ROWS longlong(21) charset 63 unsigned
+# AVG_ROW_LENGTH longlong(21) charset 63 unsigned
+# DATA_LENGTH longlong(21) charset 63 unsigned
+# MAX_DATA_LENGTH longlong(21) charset 63 unsigned
+# INDEX_LENGTH longlong(21) charset 63 unsigned
+# DATA_FREE longlong(21) charset 63 unsigned
+# AUTO_INCREMENT longlong(21) charset 63 unsigned
+# CREATE_TIME timestamp(19) charset 63 not_null binary no_default_value
+# UPDATE_TIME datetime(19) charset 63 binary
+# CHECK_TIME datetime(19) charset 63 binary
+# TABLE_COLLATION var_string(256) charset 45 no_default_value
+# CHECKSUM longlong(21) charset 63
+# CREATE_OPTIONS var_string(1024) charset 45
+# TABLE_COMMENT blob(24576) charset 45 blob
+# Db var_string(256) charset 45 not_null binary no_default_value
+# Name var_string(256) charset 45 not_null binary no_default_value
+# TABLE_TYPE string(44) charset 45 not_null binary enum no_default_value
+# Engine var_string(256) charset 45
+# Type var_string(256) charset 45
+# Version long(3) charset 63
+# Row_format string(40) charset 45 binary enum
+# Rows longlong(21) charset 63 unsigned
+# Avg_row_length longlong(21) charset 63 unsigned
+# Data_length longlong(21) charset 63 unsigned
+# Max_data_length longlong(21) charset 63 unsigned
+# Index_length longlong(21) charset 63 unsigned
+# Data_free longlong(21) charset 63 unsigned
+# Auto_increment longlong(21) charset 63 unsigned
+# Create_time timestamp(19) charset 63 not_null binary no_default_value
+# Update_time datetime(19) charset 63 binary
+# Check_time datetime(19) charset 63 binary
+# Collation var_string(256) charset 45 no_default_value
+# Checksum longlong(21) charset 63
+# Create_options var_string(1024) charset 45
+# Comment blob(24576) charset 45 blob
+  = TABLE_CATALOG | TABLE_SCHEMA | TABLE_NAME | TABLE_TYPE | ENGINE | VERSION | ROW_FORMAT | TABLE_ROWS | AVG_ROW_LENGTH | DATA_LENGTH | MAX_DATA_LENGTH | INDEX_LENGTH | DATA_FREE | AUTO_INCREMENT | CREATE_TIME | UPDATE_TIME | CHECK_TIME | TABLE_COLLATION | CHECKSUM | CREATE_OPTIONS | TABLE_COMMENT | Db | Name | TABLE_TYPE | Engine | Type | Version | Row_format | Rows | Avg_row_length | Data_length | Max_data_length | Index_length | Data_free | Auto_increment | Create_time | Update_time | Check_time | Collation | Checksum | Create_options | Comment
+  def | pma | c | BASE TABLE | InnoDB | 10 | Dynamic | * | 0 | 16384 | 0 | 16384 | * | \N | * | * | \N | utf8mb4_0900_ai_ci | \N |  |  | pma | c | BASE TABLE | InnoDB | InnoDB | 10 | Dynamic | 0 | 0 | 16384 | 0 | 16384 | * | \N | * | * | \N | utf8mb4_0900_ai_ci | \N |  | 
+  def | pma | t | BASE TABLE | InnoDB | 10 | Dynamic | * | 8192 | 16384 | 0 | 16384 | * | 3 | * | * | \N | utf8mb4_0900_ai_ci | \N |  |  | pma | t | BASE TABLE | InnoDB | InnoDB | 10 | Dynamic | 2 | 8192 | 16384 | 0 | 16384 | * | 3 | * | * | \N | utf8mb4_0900_ai_ci | \N |  | 
+  def | pma | v | VIEW | \N | \N | \N | * | \N | \N | \N | \N | * | \N | * | * | \N | \N | \N | \N | VIEW | pma | v | VIEW | \N | \N | \N | \N | \N | \N | \N | \N | \N | * | \N | * | * | \N | \N | \N | \N | VIEW
+  rows 3
+>>> 44b995b6 s28 SELECT *, `COLUMN_NAME` AS `Field`, `COLUMN_TYPE` AS `Type`, `COLLATION_NAME` AS `Collation`, `IS_NU
+# TABLE_CATALOG var_string(256) charset 45 not_null unique_key binary no_default_value
+# TABLE_SCHEMA var_string(256) charset 45 not_null binary no_default_value
+# TABLE_NAME var_string(256) charset 45 not_null binary no_default_value
+# COLUMN_NAME var_string(256,31) charset 45
+# ORDINAL_POSITION long(10) charset 63 not_null unsigned no_default_value
+# COLUMN_DEFAULT blob(262140) charset 45 blob binary
+# IS_NULLABLE var_string(12,31) charset 45 not_null
+# DATA_TYPE long_blob(201326580,31) charset 45 binary
+# CHARACTER_MAXIMUM_LENGTH longlong(21) charset 63 binary
+# CHARACTER_OCTET_LENGTH longlong(21) charset 63 binary
+# NUMERIC_PRECISION long(10) charset 63 unsigned binary
+# NUMERIC_SCALE long(10) charset 63 unsigned binary
+# DATETIME_PRECISION long(10) charset 63 unsigned
+# CHARACTER_SET_NAME var_string(256,31) charset 45
+# COLLATION_NAME var_string(256,31) charset 45
+# COLUMN_TYPE blob(67108860) charset 45 not_null blob binary no_default_value
+# COLUMN_KEY string(12) charset 45 not_null binary enum no_default_value
+# EXTRA var_string(1024,31) charset 45
+# PRIVILEGES var_string(616,31) charset 45
+# COLUMN_COMMENT var_string(8192,31) charset 45 not_null binary
+# GENERATION_EXPRESSION blob(4294967295,31) charset 45 not_null binary
+# SRS_ID long(10) charset 63 multiple_key unsigned
+# Field var_string(256,31) charset 45
+# Type blob(67108860) charset 45 not_null blob binary no_default_value
+# Collation var_string(256,31) charset 45
+# Null var_string(12,31) charset 45 not_null
+# Key string(12) charset 45 not_null binary enum no_default_value
+# Default blob(262140) charset 45 blob binary
+# Extra var_string(1024,31) charset 45
+# Privileges var_string(616,31) charset 45
+# Comment var_string(8192,31) charset 45 not_null binary
+  = TABLE_CATALOG | TABLE_SCHEMA | TABLE_NAME | COLUMN_NAME | ORDINAL_POSITION | COLUMN_DEFAULT | IS_NULLABLE | DATA_TYPE | CHARACTER_MAXIMUM_LENGTH | CHARACTER_OCTET_LENGTH | NUMERIC_PRECISION | NUMERIC_SCALE | DATETIME_PRECISION | CHARACTER_SET_NAME | COLLATION_NAME | COLUMN_TYPE | COLUMN_KEY | EXTRA | PRIVILEGES | COLUMN_COMMENT | GENERATION_EXPRESSION | SRS_ID | Field | Type | Collation | Null | Key | Default | Extra | Privileges | Comment
+  def | pma | c | id | 1 | \N | NO | int | \N | \N | 10 | 0 | \N | \N | \N | int | PRI |  | select,insert,update,references |  |  | \N | id | int | \N | NO | PRI | \N |  | select,insert,update,references | 
+  def | pma | c | t_id | 2 | \N | YES | int | \N | \N | 10 | 0 | \N | \N | \N | int | MUL |  | select,insert,update,references |  |  | \N | t_id | int | \N | YES | MUL | \N |  | select,insert,update,references | 
+  rows 2
+>>> 9ed0f23d s28 SELECT *, `COLUMN_NAME` AS `Field`, `COLUMN_TYPE` AS `Type`, `COLLATION_NAME` AS `Collation`, `IS_NU
+# TABLE_CATALOG var_string(256) charset 45 not_null unique_key binary no_default_value
+# TABLE_SCHEMA var_string(256) charset 45 not_null binary no_default_value
+# TABLE_NAME var_string(256) charset 45 not_null binary no_default_value
+# COLUMN_NAME var_string(256,31) charset 45
+# ORDINAL_POSITION long(10) charset 63 not_null unsigned no_default_value
+# COLUMN_DEFAULT blob(262140) charset 45 blob binary
+# IS_NULLABLE var_string(12,31) charset 45 not_null
+# DATA_TYPE long_blob(201326580,31) charset 45 binary
+# CHARACTER_MAXIMUM_LENGTH longlong(21) charset 63 binary
+# CHARACTER_OCTET_LENGTH longlong(21) charset 63 binary
+# NUMERIC_PRECISION long(10) charset 63 unsigned binary
+# NUMERIC_SCALE long(10) charset 63 unsigned binary
+# DATETIME_PRECISION long(10) charset 63 unsigned
+# CHARACTER_SET_NAME var_string(256,31) charset 45
+# COLLATION_NAME var_string(256,31) charset 45
+# COLUMN_TYPE blob(67108860) charset 45 not_null blob binary no_default_value
+# COLUMN_KEY string(12) charset 45 not_null binary enum no_default_value
+# EXTRA var_string(1024,31) charset 45
+# PRIVILEGES var_string(616,31) charset 45
+# COLUMN_COMMENT var_string(8192,31) charset 45 not_null binary
+# GENERATION_EXPRESSION blob(4294967295,31) charset 45 not_null binary
+# SRS_ID long(10) charset 63 multiple_key unsigned
+# Field var_string(256,31) charset 45
+# Type blob(67108860) charset 45 not_null blob binary no_default_value
+# Collation var_string(256,31) charset 45
+# Null var_string(12,31) charset 45 not_null
+# Key string(12) charset 45 not_null binary enum no_default_value
+# Default blob(262140) charset 45 blob binary
+# Extra var_string(1024,31) charset 45
+# Privileges var_string(616,31) charset 45
+# Comment var_string(8192,31) charset 45 not_null binary
+  = TABLE_CATALOG | TABLE_SCHEMA | TABLE_NAME | COLUMN_NAME | ORDINAL_POSITION | COLUMN_DEFAULT | IS_NULLABLE | DATA_TYPE | CHARACTER_MAXIMUM_LENGTH | CHARACTER_OCTET_LENGTH | NUMERIC_PRECISION | NUMERIC_SCALE | DATETIME_PRECISION | CHARACTER_SET_NAME | COLLATION_NAME | COLUMN_TYPE | COLUMN_KEY | EXTRA | PRIVILEGES | COLUMN_COMMENT | GENERATION_EXPRESSION | SRS_ID | Field | Type | Collation | Null | Key | Default | Extra | Privileges | Comment
+  def | pma | t | a | 2 | \N | YES | varchar | 20 | 80 | \N | \N | \N | utf8mb4 | utf8mb4_0900_ai_ci | varchar(20) | MUL |  | select,insert,update,references |  |  | \N | a | varchar(20) | utf8mb4_0900_ai_ci | YES | MUL | \N |  | select,insert,update,references | 
+  def | pma | t | b | 3 | \N | YES | decimal | \N | \N | 5 | 2 | \N | \N | \N | decimal(5,2) |  |  | select,insert,update,references |  |  | \N | b | decimal(5,2) | \N | YES |  | \N |  | select,insert,update,references | 
+  def | pma | t | id | 1 | \N | NO | int | \N | \N | 10 | 0 | \N | \N | \N | int | PRI | auto_increment | select,insert,update,references |  |  | \N | id | int | \N | NO | PRI | \N | auto_increment | select,insert,update,references | 
+  rows 3
+>>> 94a4f374 s28 SHOW COLUMNS FROM `pma`.`c`
+# Field var_string(256) charset 45
+# Type blob(67108860) charset 45 not_null blob binary no_default_value
+# Null var_string(12) charset 45 not_null
+# Key string(12) charset 45 not_null binary enum no_default_value
+# Default blob(262140) charset 45 blob binary
+# Extra var_string(1024) charset 45
+  = Field | Type | Null | Key | Default | Extra
+  id | int | NO | PRI | \N | 
+  t_id | int | YES | MUL | \N | 
+  rows 2
+>>> 94e120d3 s28 SHOW COLUMNS FROM `pma`.`t`
+# Field var_string(256) charset 45
+# Type blob(67108860) charset 45 not_null blob binary no_default_value
+# Null var_string(12) charset 45 not_null
+# Key string(12) charset 45 not_null binary enum no_default_value
+# Default blob(262140) charset 45 blob binary
+# Extra var_string(1024) charset 45
+  = Field | Type | Null | Key | Default | Extra
+  id | int | NO | PRI | \N | auto_increment
+  a | varchar(20) | YES | MUL | \N | 
+  b | decimal(5,2) | YES |  | \N | 
+  rows 3
+>>> 86e3f4f1 s28 SHOW COLUMNS FROM `pma`.`v`
+# Field var_string(256) charset 45
+# Type blob(67108860) charset 45 not_null blob binary no_default_value
+# Null var_string(12) charset 45 not_null
+# Key string(12) charset 45 not_null binary enum no_default_value
+# Default blob(262140) charset 45 blob binary
+# Extra var_string(1024) charset 45
+  = Field | Type | Null | Key | Default | Extra
+  a | varchar(20) | YES |  | \N | 
+  rows 1
+>>> bbac6dbd s28 SHOW INDEXES FROM `pma`.`c`
+# Table var_string(256) charset 45 not_null binary no_default_value
+# Non_unique long(2) charset 63 not_null
+# Key_name var_string(256) charset 45
+# Seq_in_index long(10) charset 63 not_null unsigned no_default_value
+# Column_name var_string(256) charset 45
+# Collation var_string(4) charset 45
+# Cardinality longlong(21) charset 63
+# Sub_part longlong(21) charset 63
+# Packed null(0) binary
+# Null var_string(12) charset 45 not_null
+# Index_type var_string(44) charset 45 not_null binary
+# Comment var_string(32) charset 45 not_null
+# Index_comment var_string(8192) charset 45 not_null binary no_default_value
+# Visible var_string(12) charset 45 not_null
+# Expression blob(4294967295) charset 45 blob binary
+  = Table | Non_unique | Key_name | Seq_in_index | Column_name | Collation | Cardinality | Sub_part | Packed | Null | Index_type | Comment | Index_comment | Visible | Expression
+  c | 0 | PRIMARY | 1 | id | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  c | 1 | t_id | 1 | t_id | A | 0 | \N | \N | YES | BTREE |  |  | YES | \N
+  rows 2
+>>> 69028c1a s28 SHOW INDEXES FROM `pma`.`t`
+# Table var_string(256) charset 45 not_null binary no_default_value
+# Non_unique long(2) charset 63 not_null
+# Key_name var_string(256) charset 45
+# Seq_in_index long(10) charset 63 not_null unsigned no_default_value
+# Column_name var_string(256) charset 45
+# Collation var_string(4) charset 45
+# Cardinality longlong(21) charset 63
+# Sub_part longlong(21) charset 63
+# Packed null(0) binary
+# Null var_string(12) charset 45 not_null
+# Index_type var_string(44) charset 45 not_null binary
+# Comment var_string(32) charset 45 not_null
+# Index_comment var_string(8192) charset 45 not_null binary no_default_value
+# Visible var_string(12) charset 45 not_null
+# Expression blob(4294967295) charset 45 blob binary
+  = Table | Non_unique | Key_name | Seq_in_index | Column_name | Collation | Cardinality | Sub_part | Packed | Null | Index_type | Comment | Index_comment | Visible | Expression
+  t | 0 | PRIMARY | 1 | id | A | 2 | \N | \N |  | BTREE |  |  | YES | \N
+  t | 1 | a | 1 | a | A | 2 | \N | \N | YES | BTREE |  |  | YES | \N
+  rows 2
+>>> 3ba2fe98 s28 SHOW INDEXES FROM `pma`.`v`
+# Table var_string(256) charset 45 not_null binary no_default_value
+# Non_unique long(2) charset 63 not_null
+# Key_name var_string(256) charset 45
+# Seq_in_index long(10) charset 63 not_null unsigned no_default_value
+# Column_name var_string(256) charset 45
+# Collation var_string(4) charset 45
+# Cardinality longlong(21) charset 63
+# Sub_part longlong(21) charset 63
+# Packed null(0) binary
+# Null var_string(12) charset 45 not_null
+# Index_type var_string(44) charset 45 not_null binary
+# Comment var_string(32) charset 45 not_null
+# Index_comment var_string(8192) charset 45 not_null binary no_default_value
+# Visible var_string(12) charset 45 not_null
+# Expression blob(4294967295) charset 45 blob binary
+  = Table | Non_unique | Key_name | Seq_in_index | Column_name | Collation | Cardinality | Sub_part | Packed | Null | Index_type | Comment | Index_comment | Visible | Expression
+  rows 0
+>>> 3ca3002b s28 SHOW INDEXES FROM `pma`.`v`
+# Table var_string(256) charset 45 not_null binary no_default_value
+# Non_unique long(2) charset 63 not_null
+# Key_name var_string(256) charset 45
+# Seq_in_index long(10) charset 63 not_null unsigned no_default_value
+# Column_name var_string(256) charset 45
+# Collation var_string(4) charset 45
+# Cardinality longlong(21) charset 63
+# Sub_part longlong(21) charset 63
+# Packed null(0) binary
+# Null var_string(12) charset 45 not_null
+# Index_type var_string(44) charset 45 not_null binary
+# Comment var_string(32) charset 45 not_null
+# Index_comment var_string(8192) charset 45 not_null binary no_default_value
+# Visible var_string(12) charset 45 not_null
+# Expression blob(4294967295) charset 45 blob binary
+  = Table | Non_unique | Key_name | Seq_in_index | Column_name | Collation | Cardinality | Sub_part | Packed | Null | Index_type | Comment | Index_comment | Visible | Expression
+  rows 0
+>>> 5e2647ba s28 USE `pma`
+  ok 0
+>>> 77c03a3d s28 SHOW CREATE TABLE `pma`.`c`
+# Table var_string(256,31) charset 45 not_null
+# Create Table var_string(4096,31) charset 45 not_null
+  = Table | Create Table
+  c | CREATE TABLE `c` (\n  `id` int NOT NULL,\n  `t_id` int DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  KEY `t_id` (`t_id`),\n  CONSTRAINT `c_ibfk_1` FOREIGN KEY (`t_id`) REFERENCES `t` (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 2516589a s28 SHOW CREATE TABLE `pma`.`t`
+# Table var_string(256,31) charset 45 not_null
+# Create Table var_string(4096,31) charset 45 not_null
+  = Table | Create Table
+  t | CREATE TABLE `t` (\n  `id` int NOT NULL AUTO_INCREMENT,\n  `a` varchar(20) DEFAULT NULL,\n  `b` decimal(5,2) DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  KEY `a` (`a`)\n) ENGINE=InnoDB AUTO_INCREMENT=3 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> f7b6cb18 s28 SHOW CREATE TABLE `pma`.`v`
+# View var_string(256,31) charset 45 not_null
+# Create View var_string(4096,31) charset 45 not_null
+# character_set_client var_string(128,31) charset 45 not_null
+# collation_connection var_string(128,31) charset 45 not_null
+  = View | Create View | character_set_client | collation_connection
+  v | CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `v` AS select `t`.`a` AS `a` from `t` | utf8mb4 | utf8mb4_0900_ai_ci
+  rows 1
+>>> 37bc206e s28 SELECT *, `TABLE_SCHEMA` AS `Db`, `TABLE_NAME` AS `Name`, `TABLE_TYPE` AS `TABLE_TYPE`, `ENGINE` AS 
+# TABLE_CATALOG var_string(256) charset 45 not_null binary no_default_value
+# TABLE_SCHEMA var_string(256) charset 45 not_null binary no_default_value
+# TABLE_NAME var_string(256) charset 45 not_null binary no_default_value
+# TABLE_TYPE string(44) charset 45 not_null binary enum no_default_value
+# ENGINE var_string(256) charset 45
+# VERSION long(3) charset 63
+# ROW_FORMAT string(40) charset 45 binary enum
+# TABLE_ROWS longlong(21) charset 63 unsigned
+# AVG_ROW_LENGTH longlong(21) charset 63 unsigned
+# DATA_LENGTH longlong(21) charset 63 unsigned
+# MAX_DATA_LENGTH longlong(21) charset 63 unsigned
+# INDEX_LENGTH longlong(21) charset 63 unsigned
+# DATA_FREE longlong(21) charset 63 unsigned
+# AUTO_INCREMENT longlong(21) charset 63 unsigned
+# CREATE_TIME timestamp(19) charset 63 not_null binary no_default_value
+# UPDATE_TIME datetime(19) charset 63 binary
+# CHECK_TIME datetime(19) charset 63 binary
+# TABLE_COLLATION var_string(256) charset 45 no_default_value
+# CHECKSUM longlong(21) charset 63
+# CREATE_OPTIONS var_string(1024) charset 45
+# TABLE_COMMENT blob(24576) charset 45 blob
+# Db var_string(256) charset 45 not_null binary no_default_value
+# Name var_string(256) charset 45 not_null binary no_default_value
+# TABLE_TYPE string(44) charset 45 not_null binary enum no_default_value
+# Engine var_string(256) charset 45
+# Type var_string(256) charset 45
+# Version long(3) charset 63
+# Row_format string(40) charset 45 binary enum
+# Rows longlong(21) charset 63 unsigned
+# Avg_row_length longlong(21) charset 63 unsigned
+# Data_length longlong(21) charset 63 unsigned
+# Max_data_length longlong(21) charset 63 unsigned
+# Index_length longlong(21) charset 63 unsigned
+# Data_free longlong(21) charset 63 unsigned
+# Auto_increment longlong(21) charset 63 unsigned
+# Create_time timestamp(19) charset 63 not_null binary no_default_value
+# Update_time datetime(19) charset 63 binary
+# Check_time datetime(19) charset 63 binary
+# Collation var_string(256) charset 45 no_default_value
+# Checksum longlong(21) charset 63
+# Create_options var_string(1024) charset 45
+# Comment blob(24576) charset 45 blob
+  = TABLE_CATALOG | TABLE_SCHEMA | TABLE_NAME | TABLE_TYPE | ENGINE | VERSION | ROW_FORMAT | TABLE_ROWS | AVG_ROW_LENGTH | DATA_LENGTH | MAX_DATA_LENGTH | INDEX_LENGTH | DATA_FREE | AUTO_INCREMENT | CREATE_TIME | UPDATE_TIME | CHECK_TIME | TABLE_COLLATION | CHECKSUM | CREATE_OPTIONS | TABLE_COMMENT | Db | Name | TABLE_TYPE | Engine | Type | Version | Row_format | Rows | Avg_row_length | Data_length | Max_data_length | Index_length | Data_free | Auto_increment | Create_time | Update_time | Check_time | Collation | Checksum | Create_options | Comment
+  def | pma | c | BASE TABLE | InnoDB | 10 | Dynamic | * | 0 | 16384 | 0 | 16384 | * | \N | * | * | \N | utf8mb4_0900_ai_ci | \N |  |  | pma | c | BASE TABLE | InnoDB | InnoDB | 10 | Dynamic | 0 | 0 | 16384 | 0 | 16384 | * | \N | * | * | \N | utf8mb4_0900_ai_ci | \N |  | 
+  def | pma | t | BASE TABLE | InnoDB | 10 | Dynamic | * | 8192 | 16384 | 0 | 16384 | * | 3 | * | * | \N | utf8mb4_0900_ai_ci | \N |  |  | pma | t | BASE TABLE | InnoDB | InnoDB | 10 | Dynamic | 2 | 8192 | 16384 | 0 | 16384 | * | 3 | * | * | \N | utf8mb4_0900_ai_ci | \N |  | 
+  def | pma | v | VIEW | \N | \N | \N | * | \N | \N | \N | \N | * | \N | * | * | \N | \N | \N | \N | VIEW | pma | v | VIEW | \N | \N | \N | \N | \N | \N | \N | \N | \N | * | \N | * | * | \N | \N | \N | \N | VIEW
+  rows 3
+>>> 1ecf0bf7 s29 
+  has nothing to finish
+>>> 494890c4 s28 
+  left
+>>> 80712978 s30 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_general_ci'
+  ok 0
+>>> 2766bf0d s30 SET lc_messages = 'en_US'
+  ok 0
+>>> 1ca33758 s30 SET collation_connection = 'utf8mb4_unicode_ci'
+  ok 0
+>>> 240755c9 s30 USE `pma`
+  ok 0
+>>> f37a116c s30 SELECT DEFAULT_COLLATION_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = 'pma' LIMIT 1
+# DEFAULT_COLLATION_NAME var_string(256) charset 45 not_null unique_key no_default_value
+  = DEFAULT_COLLATION_NAME
+  utf8mb4_0900_ai_ci
+  rows 1
+>>> 17d535da s31 
+  has nothing to finish
+>>> eb6ecd3d s30 
+  left
+>>> fda595fa s32 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_general_ci'
+  ok 0
+>>> 5c8d82e7 s32 SET lc_messages = 'en_US'
+  ok 0
+>>> b45661d6 s32 SET collation_connection = 'utf8mb4_unicode_ci'
+  ok 0
+>>> c0b1829f s32 USE `pma`
+  ok 0
+>>> b13ecd08 s32 SELECT *, `TABLE_SCHEMA` AS `Db`, `TABLE_NAME` AS `Name`, `TABLE_TYPE` AS `TABLE_TYPE`, `ENGINE` AS 
+# TABLE_CATALOG var_string(256) charset 45 not_null unique_key binary no_default_value
+# TABLE_SCHEMA var_string(256) charset 45 not_null binary no_default_value
+# TABLE_NAME var_string(256) charset 45 not_null binary no_default_value
+# TABLE_TYPE string(44) charset 45 not_null multiple_key binary enum no_default_value
+# ENGINE var_string(256,31) charset 45
+# VERSION longlong(3) charset 63 binary
+# ROW_FORMAT string(40) charset 45 binary enum
+# TABLE_ROWS longlong(21) charset 63 unsigned binary
+# AVG_ROW_LENGTH longlong(21) charset 63 unsigned binary
+# DATA_LENGTH longlong(21) charset 63 unsigned binary
+# MAX_DATA_LENGTH longlong(21) charset 63 unsigned binary
+# INDEX_LENGTH longlong(21) charset 63 unsigned binary
+# DATA_FREE longlong(21) charset 63 unsigned binary
+# AUTO_INCREMENT longlong(21) charset 63 unsigned binary
+# CREATE_TIME timestamp(76) charset 45 not_null binary no_default_value
+# UPDATE_TIME datetime(76) charset 45
+# CHECK_TIME datetime(76) charset 45
+# TABLE_COLLATION var_string(256) charset 45 unique_key no_default_value
+# CHECKSUM longlong(21) charset 63 binary
+# CREATE_OPTIONS var_string(1024,31) charset 45
+# TABLE_COMMENT var_string(8192,31) charset 45
+# Db var_string(256) charset 45 not_null binary no_default_value
+# Name var_string(256) charset 45 not_null binary no_default_value
+# TABLE_TYPE string(44) charset 45 not_null multiple_key binary enum no_default_value
+# Engine var_string(256,31) charset 45
+# Type var_string(256,31) charset 45
+# Version longlong(3) charset 63 binary
+# Row_format string(40) charset 45 binary enum
+# Rows longlong(21) charset 63 unsigned binary
+# Avg_row_length longlong(21) charset 63 unsigned binary
+# Data_length longlong(21) charset 63 unsigned binary
+# Max_data_length longlong(21) charset 63 unsigned binary
+# Index_length longlong(21) charset 63 unsigned binary
+# Data_free longlong(21) charset 63 unsigned binary
+# Auto_increment longlong(21) charset 63 unsigned binary
+# Create_time timestamp(76) charset 45 not_null binary no_default_value
+# Update_time datetime(76) charset 45
+# Check_time datetime(76) charset 45
+# Collation var_string(256) charset 45 unique_key no_default_value
+# Checksum longlong(21) charset 63 binary
+# Create_options var_string(1024,31) charset 45
+# Comment var_string(8192,31) charset 45
+  = TABLE_CATALOG | TABLE_SCHEMA | TABLE_NAME | TABLE_TYPE | ENGINE | VERSION | ROW_FORMAT | TABLE_ROWS | AVG_ROW_LENGTH | DATA_LENGTH | MAX_DATA_LENGTH | INDEX_LENGTH | DATA_FREE | AUTO_INCREMENT | CREATE_TIME | UPDATE_TIME | CHECK_TIME | TABLE_COLLATION | CHECKSUM | CREATE_OPTIONS | TABLE_COMMENT | Db | Name | TABLE_TYPE | Engine | Type | Version | Row_format | Rows | Avg_row_length | Data_length | Max_data_length | Index_length | Data_free | Auto_increment | Create_time | Update_time | Check_time | Collation | Checksum | Create_options | Comment
+  def | pma | c | BASE TABLE | InnoDB | 10 | Dynamic | * | 0 | 16384 | 0 | 16384 | * | \N | * | * | \N | utf8mb4_0900_ai_ci | \N |  |  | pma | c | BASE TABLE | InnoDB | InnoDB | 10 | Dynamic | 0 | 0 | 16384 | 0 | 16384 | * | \N | * | * | \N | utf8mb4_0900_ai_ci | \N |  | 
+  rows 1
+>>> f4042de6 s32 SHOW INDEXES FROM `pma`.`c`
+# Table var_string(256) charset 45 not_null binary no_default_value
+# Non_unique long(2) charset 63 not_null
+# Key_name var_string(256) charset 45
+# Seq_in_index long(10) charset 63 not_null unsigned no_default_value
+# Column_name var_string(256) charset 45
+# Collation var_string(4) charset 45
+# Cardinality longlong(21) charset 63
+# Sub_part longlong(21) charset 63
+# Packed null(0) binary
+# Null var_string(12) charset 45 not_null
+# Index_type var_string(44) charset 45 not_null binary
+# Comment var_string(32) charset 45 not_null
+# Index_comment var_string(8192) charset 45 not_null binary no_default_value
+# Visible var_string(12) charset 45 not_null
+# Expression blob(4294967295) charset 45 blob binary
+  = Table | Non_unique | Key_name | Seq_in_index | Column_name | Collation | Cardinality | Sub_part | Packed | Null | Index_type | Comment | Index_comment | Visible | Expression
+  c | 0 | PRIMARY | 1 | id | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  c | 1 | t_id | 1 | t_id | A | 0 | \N | \N | YES | BTREE |  |  | YES | \N
+  rows 2
+>>> 1c9531ba s32 SHOW FULL COLUMNS FROM `pma`.`c`
+# Field var_string(256) charset 45
+# Type blob(67108860) charset 45 not_null blob binary no_default_value
+# Collation var_string(256) charset 45
+# Null var_string(12) charset 45 not_null
+# Key string(12) charset 45 not_null binary enum no_default_value
+# Default blob(262140) charset 45 blob binary
+# Extra var_string(1024) charset 45
+# Privileges var_string(616) charset 45
+# Comment blob(24576) charset 45 not_null blob binary
+  = Field | Type | Collation | Null | Key | Default | Extra | Privileges | Comment
+  id | int | \N | NO | PRI | \N |  | select,insert,update,references | 
+  t_id | int | \N | YES | MUL | \N |  | select,insert,update,references | 
+  rows 2
+>>> 9573a8f5 s32 SHOW COLUMNS FROM `pma`.`c`
+# Field var_string(256) charset 45
+# Type blob(67108860) charset 45 not_null blob binary no_default_value
+# Null var_string(12) charset 45 not_null
+# Key string(12) charset 45 not_null binary enum no_default_value
+# Default blob(262140) charset 45 blob binary
+# Extra var_string(1024) charset 45
+  = Field | Type | Null | Key | Default | Extra
+  id | int | NO | PRI | \N | 
+  t_id | int | YES | MUL | \N | 
+  rows 2
+>>> e525472b s32 SELECT *, `TABLE_SCHEMA` AS `Db`, `TABLE_NAME` AS `Name`, `TABLE_TYPE` AS `TABLE_TYPE`, `ENGINE` AS 
+# TABLE_CATALOG var_string(256) charset 45 not_null unique_key binary no_default_value
+# TABLE_SCHEMA var_string(256) charset 45 not_null binary no_default_value
+# TABLE_NAME var_string(256) charset 45 not_null binary no_default_value
+# TABLE_TYPE string(44) charset 45 not_null multiple_key binary enum no_default_value
+# ENGINE var_string(256,31) charset 45
+# VERSION longlong(3) charset 63 binary
+# ROW_FORMAT string(40) charset 45 binary enum
+# TABLE_ROWS longlong(21) charset 63 unsigned binary
+# AVG_ROW_LENGTH longlong(21) charset 63 unsigned binary
+# DATA_LENGTH longlong(21) charset 63 unsigned binary
+# MAX_DATA_LENGTH longlong(21) charset 63 unsigned binary
+# INDEX_LENGTH longlong(21) charset 63 unsigned binary
+# DATA_FREE longlong(21) charset 63 unsigned binary
+# AUTO_INCREMENT longlong(21) charset 63 unsigned binary
+# CREATE_TIME timestamp(76) charset 45 not_null binary no_default_value
+# UPDATE_TIME datetime(76) charset 45
+# CHECK_TIME datetime(76) charset 45
+# TABLE_COLLATION var_string(256) charset 45 unique_key no_default_value
+# CHECKSUM longlong(21) charset 63 binary
+# CREATE_OPTIONS var_string(1024,31) charset 45
+# TABLE_COMMENT var_string(8192,31) charset 45
+# Db var_string(256) charset 45 not_null binary no_default_value
+# Name var_string(256) charset 45 not_null binary no_default_value
+# TABLE_TYPE string(44) charset 45 not_null multiple_key binary enum no_default_value
+# Engine var_string(256,31) charset 45
+# Type var_string(256,31) charset 45
+# Version longlong(3) charset 63 binary
+# Row_format string(40) charset 45 binary enum
+# Rows longlong(21) charset 63 unsigned binary
+# Avg_row_length longlong(21) charset 63 unsigned binary
+# Data_length longlong(21) charset 63 unsigned binary
+# Max_data_length longlong(21) charset 63 unsigned binary
+# Index_length longlong(21) charset 63 unsigned binary
+# Data_free longlong(21) charset 63 unsigned binary
+# Auto_increment longlong(21) charset 63 unsigned binary
+# Create_time timestamp(76) charset 45 not_null binary no_default_value
+# Update_time datetime(76) charset 45
+# Check_time datetime(76) charset 45
+# Collation var_string(256) charset 45 unique_key no_default_value
+# Checksum longlong(21) charset 63 binary
+# Create_options var_string(1024,31) charset 45
+# Comment var_string(8192,31) charset 45
+  = TABLE_CATALOG | TABLE_SCHEMA | TABLE_NAME | TABLE_TYPE | ENGINE | VERSION | ROW_FORMAT | TABLE_ROWS | AVG_ROW_LENGTH | DATA_LENGTH | MAX_DATA_LENGTH | INDEX_LENGTH | DATA_FREE | AUTO_INCREMENT | CREATE_TIME | UPDATE_TIME | CHECK_TIME | TABLE_COLLATION | CHECKSUM | CREATE_OPTIONS | TABLE_COMMENT | Db | Name | TABLE_TYPE | Engine | Type | Version | Row_format | Rows | Avg_row_length | Data_length | Max_data_length | Index_length | Data_free | Auto_increment | Create_time | Update_time | Check_time | Collation | Checksum | Create_options | Comment
+  def | pma | t | BASE TABLE | InnoDB | 10 | Dynamic | * | 8192 | 16384 | 0 | 16384 | * | 3 | * | * | \N | utf8mb4_0900_ai_ci | \N |  |  | pma | t | BASE TABLE | InnoDB | InnoDB | 10 | Dynamic | 2 | 8192 | 16384 | 0 | 16384 | * | 3 | * | * | \N | utf8mb4_0900_ai_ci | \N |  | 
+  rows 1
+>>> faaf05a1 s32 SHOW INDEXES FROM `pma`.`t`
+# Table var_string(256) charset 45 not_null binary no_default_value
+# Non_unique long(2) charset 63 not_null
+# Key_name var_string(256) charset 45
+# Seq_in_index long(10) charset 63 not_null unsigned no_default_value
+# Column_name var_string(256) charset 45
+# Collation var_string(4) charset 45
+# Cardinality longlong(21) charset 63
+# Sub_part longlong(21) charset 63
+# Packed null(0) binary
+# Null var_string(12) charset 45 not_null
+# Index_type var_string(44) charset 45 not_null binary
+# Comment var_string(32) charset 45 not_null
+# Index_comment var_string(8192) charset 45 not_null binary no_default_value
+# Visible var_string(12) charset 45 not_null
+# Expression blob(4294967295) charset 45 blob binary
+  = Table | Non_unique | Key_name | Seq_in_index | Column_name | Collation | Cardinality | Sub_part | Packed | Null | Index_type | Comment | Index_comment | Visible | Expression
+  t | 0 | PRIMARY | 1 | id | A | 2 | \N | \N |  | BTREE |  |  | YES | \N
+  t | 1 | a | 1 | a | A | 2 | \N | \N | YES | BTREE |  |  | YES | \N
+  rows 2
+>>> 707c47dd s32 SHOW FULL COLUMNS FROM `pma`.`t`
+# Field var_string(256) charset 45
+# Type blob(67108860) charset 45 not_null blob binary no_default_value
+# Collation var_string(256) charset 45
+# Null var_string(12) charset 45 not_null
+# Key string(12) charset 45 not_null binary enum no_default_value
+# Default blob(262140) charset 45 blob binary
+# Extra var_string(1024) charset 45
+# Privileges var_string(616) charset 45
+# Comment blob(24576) charset 45 not_null blob binary
+  = Field | Type | Collation | Null | Key | Default | Extra | Privileges | Comment
+  id | int | \N | NO | PRI | \N | auto_increment | select,insert,update,references | 
+  a | varchar(20) | utf8mb4_0900_ai_ci | YES | MUL | \N |  | select,insert,update,references | 
+  b | decimal(5,2) | \N | YES |  | \N |  | select,insert,update,references | 
+  rows 3
+>>> 087e5a52 s32 SHOW COLUMNS FROM `pma`.`t`
+# Field var_string(256) charset 45
+# Type blob(67108860) charset 45 not_null blob binary no_default_value
+# Null var_string(12) charset 45 not_null
+# Key string(12) charset 45 not_null binary enum no_default_value
+# Default blob(262140) charset 45 blob binary
+# Extra var_string(1024) charset 45
+  = Field | Type | Null | Key | Default | Extra
+  id | int | NO | PRI | \N | auto_increment
+  a | varchar(20) | YES | MUL | \N | 
+  b | decimal(5,2) | YES |  | \N | 
+  rows 3
+>>> 972857ff s32 SHOW FULL COLUMNS FROM `pma`.`v`
+# Field var_string(256) charset 45
+# Type blob(67108860) charset 45 not_null blob binary no_default_value
+# Collation var_string(256) charset 45
+# Null var_string(12) charset 45 not_null
+# Key string(12) charset 45 not_null binary enum no_default_value
+# Default blob(262140) charset 45 blob binary
+# Extra var_string(1024) charset 45
+# Privileges var_string(616) charset 45
+# Comment blob(24576) charset 45 not_null blob binary
+  = Field | Type | Collation | Null | Key | Default | Extra | Privileges | Comment
+  a | varchar(20) | utf8mb4_0900_ai_ci | YES |  | \N |  | select,insert,update,references | 
+  rows 1
+>>> 41d2e150 s32 SHOW COLUMNS FROM `pma`.`v`
+# Field var_string(256) charset 45
+# Type blob(67108860) charset 45 not_null blob binary no_default_value
+# Null var_string(12) charset 45 not_null
+# Key string(12) charset 45 not_null binary enum no_default_value
+# Default blob(262140) charset 45 blob binary
+# Extra var_string(1024) charset 45
+  = Field | Type | Null | Key | Default | Extra
+  a | varchar(20) | YES |  | \N | 
+  rows 1
+>>> dd60178c s33 
+  has nothing to finish
+>>> 4f92b57f s32 
+  left
+>>> 02672384 s34 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_general_ci'
+  ok 0
+>>> 3b3a0291 s34 SET lc_messages = 'en_US'
+  ok 0
+>>> 76573acc s34 SET collation_connection = 'utf8mb4_unicode_ci'
+  ok 0
+>>> d02e1137 s34 SHOW SESSION VARIABLES LIKE 'FOREIGN_KEY_CHECKS'
+# Variable_name var_string(256) charset 45 not_null no_default_value from performance_schema.session_variables
+# Value var_string(4096) charset 45 from performance_schema.session_variables
+  = Variable_name | Value
+  foreign_key_checks | ON
+  rows 1
+>>> 429e3152 s34 SELECT DATABASE()
+# DATABASE() var_string(256,31) charset 45
+  = DATABASE()
+  test
+  rows 1
+>>> 5d8d0bad s34 USE `pma`
+  ok 0
+>>> 432a7664 s34 SELECT * FROM `t` LIMIT 0, 25
+# id long(11) charset 63 not_null pri_key auto_increment part_key from pma.t
+# a var_string(80) charset 45 multiple_key part_key from pma.t
+# b newdecimal(7,2) charset 63 from pma.t
+  = id | a | b
+  1 | x | 1.50
+  2 | y | 2.00
+  rows 2
+>>> d43d7702 s34 SHOW WARNINGS
+# Level var_string(28,31) charset 45 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 45 not_null
+  = Level | Code | Message
+  rows 0
+>>> ac974a82 s34 SELECT TABLE_NAME FROM information_schema.VIEWS WHERE TABLE_SCHEMA = 'pma' AND TABLE_NAME = 't' AND 
+# TABLE_NAME var_string(256) charset 45 not_null binary no_default_value
+  = TABLE_NAME
+  rows 0
+>>> 078fd3ba s34 SELECT TABLE_NAME FROM information_schema.VIEWS WHERE TABLE_SCHEMA = 'pma' AND TABLE_NAME = 't'
+# TABLE_NAME var_string(256) charset 45 not_null binary no_default_value
+  = TABLE_NAME
+  rows 0
+>>> e11b9ebf s34 SELECT @@have_profiling
+# @@have_profiling var_string(87380,31) charset 45
+  = @@have_profiling
+  YES
+  rows 1
+  warning 1287 '@@have_profiling' is deprecated and will be removed in a future release.
+>>> ab3a785f s34 SHOW CREATE TABLE `pma`.`t`
+# Table var_string(256,31) charset 45 not_null
+# Create Table var_string(4096,31) charset 45 not_null
+  = Table | Create Table
+  t | CREATE TABLE `t` (\n  `id` int NOT NULL AUTO_INCREMENT,\n  `a` varchar(20) DEFAULT NULL,\n  `b` decimal(5,2) DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  KEY `a` (`a`)\n) ENGINE=InnoDB AUTO_INCREMENT=3 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 088fd54d s34 SELECT TABLE_NAME FROM information_schema.VIEWS WHERE TABLE_SCHEMA = 'pma' AND TABLE_NAME = 't'
+# TABLE_NAME var_string(256) charset 45 not_null binary no_default_value
+  = TABLE_NAME
+  rows 0
+>>> 55714cb3 s34 SHOW FULL COLUMNS FROM `pma`.`t`
+# Field var_string(256) charset 45
+# Type blob(67108860) charset 45 not_null blob binary no_default_value
+# Collation var_string(256) charset 45
+# Null var_string(12) charset 45 not_null
+# Key string(12) charset 45 not_null binary enum no_default_value
+# Default blob(262140) charset 45 blob binary
+# Extra var_string(1024) charset 45
+# Privileges var_string(616) charset 45
+# Comment blob(24576) charset 45 not_null blob binary
+  = Field | Type | Collation | Null | Key | Default | Extra | Privileges | Comment
+  id | int | \N | NO | PRI | \N | auto_increment | select,insert,update,references | 
+  a | varchar(20) | utf8mb4_0900_ai_ci | YES | MUL | \N |  | select,insert,update,references | 
+  b | decimal(5,2) | \N | YES |  | \N |  | select,insert,update,references | 
+  rows 3
+>>> 3e87f6e6 s35 
+  has nothing to finish
+>>> ecfa4409 s34 
+  left
+>>> 763bc2b6 s36 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_general_ci'
+  ok 0
+>>> 5f240ccb s36 SET lc_messages = 'en_US'
+  ok 0
+>>> c10bbbba s36 SET collation_connection = 'utf8mb4_unicode_ci'
+  ok 0
+>>> 64316fb3 s36 USE `pma`
+  ok 0
+>>> 63316e20 s36 USE `pma`
+  ok 0
+>>> 2fe0e445 s36 SHOW STORAGE ENGINES
+# Engine var_string(256) charset 45 not_null
+# Support var_string(32) charset 45 not_null
+# Comment var_string(320) charset 45 not_null
+# Transactions var_string(12) charset 45
+# XA var_string(12) charset 45
+# Savepoints var_string(12) charset 45
+  = Engine | Support | Comment | Transactions | XA | Savepoints
+  ndbcluster | NO | Clustered, fault-tolerant tables | \N | \N | \N
+  MEMORY | YES | Hash based, stored in memory, useful for temporary tables | NO | NO | NO
+  InnoDB | DEFAULT | Supports transactions, row-level locking, and foreign keys | YES | YES | YES
+  PERFORMANCE_SCHEMA | YES | Performance Schema | NO | NO | NO
+  MyISAM | YES | MyISAM storage engine | NO | NO | NO
+  FEDERATED | NO | Federated MySQL storage engine | \N | \N | \N
+  ndbinfo | NO | MySQL Cluster system information storage engine | \N | \N | \N
+  MRG_MYISAM | YES | Collection of identical MyISAM tables | NO | NO | NO
+  BLACKHOLE | YES | /dev/null storage engine (anything you write to it disappears) | NO | NO | NO
+  CSV | YES | CSV storage engine | NO | NO | NO
+  ARCHIVE | YES | Archive storage engine | NO | NO | NO
+  rows 11
+>>> 19c46c20 s36 SHOW GLOBAL VARIABLES LIKE 'innodb_file_per_table'
+# Variable_name var_string(256) charset 45 not_null no_default_value from performance_schema.global_variables
+# Value var_string(4096) charset 45 from performance_schema.global_variables
+  = Variable_name | Value
+  innodb_file_per_table | ON
+  rows 1
+>>> 30eb4443 s36 SELECT * FROM `information_schema`.`PARTITIONS` WHERE `TABLE_SCHEMA` = 'pma' AND `TABLE_NAME` = 't'
+# TABLE_CATALOG var_string(256) charset 45 not_null unique_key binary no_default_value
+# TABLE_SCHEMA var_string(256) charset 45 not_null binary no_default_value
+# TABLE_NAME var_string(256) charset 45 not_null binary no_default_value
+# PARTITION_NAME var_string(256) charset 45 no_default_value
+# SUBPARTITION_NAME var_string(256) charset 45 no_default_value
+# PARTITION_ORDINAL_POSITION longlong(6) charset 63 unsigned binary
+# SUBPARTITION_ORDINAL_POSITION longlong(6) charset 63 unsigned binary
+# PARTITION_METHOD var_string(52,31) charset 45
+# SUBPARTITION_METHOD var_string(52,31) charset 45
+# PARTITION_EXPRESSION var_string(8192) charset 45 binary
+# SUBPARTITION_EXPRESSION var_string(8192) charset 45 binary
+# PARTITION_DESCRIPTION blob(262140) charset 45 blob binary
+# TABLE_ROWS longlong(21) charset 63 unsigned binary
+# AVG_ROW_LENGTH longlong(21) charset 63 unsigned binary
+# DATA_LENGTH longlong(21) charset 63 unsigned binary
+# MAX_DATA_LENGTH longlong(21) charset 63 unsigned binary
+# INDEX_LENGTH longlong(21) charset 63 unsigned binary
+# DATA_FREE longlong(21) charset 63 unsigned binary
+# CREATE_TIME timestamp(76) charset 45 not_null binary no_default_value
+# UPDATE_TIME datetime(76) charset 45 binary
+# CHECK_TIME datetime(76) charset 45 binary
+# CHECKSUM longlong(21) charset 63 binary
+# PARTITION_COMMENT var_string(8192,31) charset 45 not_null binary
+# NODEGROUP var_string(1024,31) charset 45
+# TABLESPACE_NAME var_string(1072,31) charset 45 binary
+  = TABLE_CATALOG | TABLE_SCHEMA | TABLE_NAME | PARTITION_NAME | SUBPARTITION_NAME | PARTITION_ORDINAL_POSITION | SUBPARTITION_ORDINAL_POSITION | PARTITION_METHOD | SUBPARTITION_METHOD | PARTITION_EXPRESSION | SUBPARTITION_EXPRESSION | PARTITION_DESCRIPTION | TABLE_ROWS | AVG_ROW_LENGTH | DATA_LENGTH | MAX_DATA_LENGTH | INDEX_LENGTH | DATA_FREE | CREATE_TIME | UPDATE_TIME | CHECK_TIME | CHECKSUM | PARTITION_COMMENT | NODEGROUP | TABLESPACE_NAME
+  def | pma | t | \N | \N | \N | \N | \N | \N | \N | \N | \N | * | 8192 | 16384 | 0 | 16384 | * | * | * | \N | \N |  |  | \N
+  rows 1
+>>> 25e41059 s36 SELECT DISTINCT `PARTITION_NAME` FROM `information_schema`.`PARTITIONS` WHERE `TABLE_SCHEMA` = 'pma'
+# PARTITION_NAME var_string(256) charset 45 no_default_value
+  = PARTITION_NAME
+  \N
+  rows 1
+>>> adadee78 s37 
+  has nothing to finish
+>>> c30d662b s36 
+  left
+>>> dec78670 s38 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_general_ci'
+  ok 0
+>>> de2fc255 s38 SET lc_messages = 'en_US'
+  ok 0
+>>> c8eb63e0 s38 SET collation_connection = 'utf8mb4_unicode_ci'
+  ok 0
+>>> deeea304 s38 SHOW CREATE TABLE `pma`.`c`
+# Table var_string(256,31) charset 45 not_null
+# Create Table var_string(4096,31) charset 45 not_null
+  = Table | Create Table
+  c | CREATE TABLE `c` (\n  `id` int NOT NULL,\n  `t_id` int DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  KEY `t_id` (`t_id`),\n  CONSTRAINT `c_ibfk_1` FOREIGN KEY (`t_id`) REFERENCES `t` (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> ee6cfde1 s38 USE `pma`
+  ok 0
+>>> 35d974d9 s38 SELECT `SCHEMA_NAME` FROM `INFORMATION_SCHEMA`.`SCHEMATA`
+# SCHEMA_NAME var_string(256) charset 45 not_null binary no_default_value
+  = SCHEMA_NAME
+  information_schema
+  mysql
+  performance_schema
+  pma
+  sys
+  test
+  rows 6
+>>> 9bf78d73 s38 SHOW INDEXES FROM `pma`.`t` WHERE (Non_unique = 0)
+# Table var_string(256) charset 45 not_null binary no_default_value
+# Non_unique long(2) charset 63 not_null
+# Key_name var_string(256) charset 45
+# Seq_in_index long(10) charset 63 not_null unsigned no_default_value
+# Column_name var_string(256) charset 45
+# Collation var_string(4) charset 45
+# Cardinality longlong(21) charset 63
+# Sub_part longlong(21) charset 63
+# Packed null(0) binary
+# Null var_string(12) charset 45 not_null
+# Index_type var_string(44) charset 45 not_null binary
+# Comment var_string(32) charset 45 not_null
+# Index_comment var_string(8192) charset 45 not_null binary no_default_value
+# Visible var_string(12) charset 45 not_null
+# Expression blob(4294967295) charset 45 blob binary
+  = Table | Non_unique | Key_name | Seq_in_index | Column_name | Collation | Cardinality | Sub_part | Packed | Null | Index_type | Comment | Index_comment | Visible | Expression
+  t | 0 | PRIMARY | 1 | id | A | 2 | \N | \N |  | BTREE |  |  | YES | \N
+  rows 1
+>>> b6b79745 s38 SHOW TABLE STATUS FROM `pma`
+# Name var_string(256) charset 45 not_null binary no_default_value
+# Engine var_string(256) charset 45
+# Version long(3) charset 63
+# Row_format string(40) charset 45 binary enum
+# Rows longlong(21) charset 63 unsigned
+# Avg_row_length longlong(21) charset 63 unsigned
+# Data_length longlong(21) charset 63 unsigned
+# Max_data_length longlong(21) charset 63 unsigned
+# Index_length longlong(21) charset 63 unsigned
+# Data_free longlong(21) charset 63 unsigned
+# Auto_increment longlong(21) charset 63 unsigned
+# Create_time timestamp(19) charset 63 not_null binary no_default_value
+# Update_time datetime(19) charset 63 binary
+# Check_time datetime(19) charset 63 binary
+# Collation var_string(256) charset 45 no_default_value
+# Checksum longlong(21) charset 63
+# Create_options var_string(1024) charset 45
+# Comment blob(24576) charset 45 blob
+  = Name | Engine | Version | Row_format | Rows | Avg_row_length | Data_length | Max_data_length | Index_length | Data_free | Auto_increment | Create_time | Update_time | Check_time | Collation | Checksum | Create_options | Comment
+  c | InnoDB | 10 | Dynamic | 0 | 0 | 16384 | 0 | 16384 | * | \N | * | * | \N | utf8mb4_0900_ai_ci | \N |  | 
+  t | InnoDB | 10 | Dynamic | 2 | 8192 | 16384 | 0 | 16384 | * | 3 | * | * | \N | utf8mb4_0900_ai_ci | \N |  | 
+  v | \N | \N | \N | \N | \N | \N | \N | \N | * | \N | * | * | \N | \N | \N | \N | VIEW
+  rows 3
+>>> b5b795b2 s38 SHOW TABLE STATUS FROM `pma`
+# Name var_string(256) charset 45 not_null binary no_default_value
+# Engine var_string(256) charset 45
+# Version long(3) charset 63
+# Row_format string(40) charset 45 binary enum
+# Rows longlong(21) charset 63 unsigned
+# Avg_row_length longlong(21) charset 63 unsigned
+# Data_length longlong(21) charset 63 unsigned
+# Max_data_length longlong(21) charset 63 unsigned
+# Index_length longlong(21) charset 63 unsigned
+# Data_free longlong(21) charset 63 unsigned
+# Auto_increment longlong(21) charset 63 unsigned
+# Create_time timestamp(19) charset 63 not_null binary no_default_value
+# Update_time datetime(19) charset 63 binary
+# Check_time datetime(19) charset 63 binary
+# Collation var_string(256) charset 45 no_default_value
+# Checksum longlong(21) charset 63
+# Create_options var_string(1024) charset 45
+# Comment blob(24576) charset 45 blob
+  = Name | Engine | Version | Row_format | Rows | Avg_row_length | Data_length | Max_data_length | Index_length | Data_free | Auto_increment | Create_time | Update_time | Check_time | Collation | Checksum | Create_options | Comment
+  c | InnoDB | 10 | Dynamic | 0 | 0 | 16384 | 0 | 16384 | * | \N | * | * | \N | utf8mb4_0900_ai_ci | \N |  | 
+  t | InnoDB | 10 | Dynamic | 2 | 8192 | 16384 | 0 | 16384 | * | 3 | * | * | \N | utf8mb4_0900_ai_ci | \N |  | 
+  v | \N | \N | \N | \N | \N | \N | \N | \N | * | \N | * | * | \N | \N | \N | \N | VIEW
+  rows 3
+>>> c73d7de2 s39 
+  has nothing to finish
+>>> f50b13a5 s38 
+  left
+>>> 240e8e91 s40 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_general_ci'
+  ok 0
+>>> 19da169a s40 SET lc_messages = 'en_US'
+  ok 0
+>>> d0c53c27 s40 SET collation_connection = 'utf8mb4_unicode_ci'
+  ok 0
+>>> ead91946 s40 USE `pma`
+  ok 0
+>>> 953f7ee0 s40 SHOW TABLES LIKE 't'
+# Tables_in_pma (t) var_string(256) charset 45 not_null binary no_default_value
+  = Tables_in_pma (t)
+  t
+  rows 1
+>>> ebd91ad9 s40 USE `pma`
+  ok 0
+>>> 724bc65d s41 
+  has nothing to finish
+>>> 9c970e7a s40 
+  left
+>>> bbeeb083 s42 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_general_ci'
+  ok 0
+>>> 2d27d014 s42 SET lc_messages = 'en_US'
+  ok 0
+>>> 55f9d635 s42 SET collation_connection = 'utf8mb4_unicode_ci'
+  ok 0
+>>> 0b147eec s42 USE `pma`
+  ok 0
+>>> 1e9393b6 s42 SHOW TABLES LIKE 't'
+# Tables_in_pma (t) var_string(256) charset 45 not_null binary no_default_value
+  = Tables_in_pma (t)
+  t
+  rows 1
+>>> 0c14807f s42 USE `pma`
+  ok 0
+>>> 3b1b8b60 s42 SELECT @@innodb_version
+# @@innodb_version var_string(87380,31) charset 45
+  = @@innodb_version
+  8.4.13
+  rows 1
+>>> 033be726 s42 SELECT DISTINCT `PARTITION_NAME` FROM `information_schema`.`PARTITIONS` WHERE `TABLE_SCHEMA` = 'pma'
+# PARTITION_NAME var_string(256) charset 45 no_default_value
+  = PARTITION_NAME
+  \N
+  rows 1
+>>> d4548e1f s43 
+  has nothing to finish
+>>> 81a184ac s42 
+  left
+>>> 0eeb9ebd s44 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_general_ci'
+  ok 0
+>>> a7916bfe s44 SET lc_messages = 'en_US'
+  ok 0
+>>> 9f6af62b s44 SET collation_connection = 'utf8mb4_unicode_ci'
+  ok 0
+>>> d3308d0a s44 USE `pma`
+  ok 0
+>>> cf76c3a9 s45 
+  has nothing to finish
+>>> d8fc4a06 s44 
+  left
+>>> 108f5d3f s46 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_general_ci'
+  ok 0
+>>> e465c1b8 s46 SET lc_messages = 'en_US'
+  ok 0
+>>> fcc415d9 s46 SET collation_connection = 'utf8mb4_unicode_ci'
+  ok 0
+>>> 8b12ed70 s46 USE `pma`
+  ok 0
+>>> 7958f0f3 s46 SELECT * FROM `pma`.`t` LIMIT 1
+# id long(11) charset 63 not_null pri_key auto_increment part_key from pma.t
+# a var_string(80) charset 45 multiple_key part_key from pma.t
+# b newdecimal(7,2) charset 63 from pma.t
+  = id | a | b
+  1 | x | 1.50
+  rows 1
+>>> 8c12ef03 s46 USE `pma`
+  ok 0
+>>> 24acc34b s47 
+  has nothing to finish
+>>> a3cb5118 s46 
+  left
+>>> d750f209 s48 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_general_ci'
+  ok 0
+>>> f0501222 s48 SET lc_messages = 'en_US'
+  ok 0
+>>> 0423616f s48 SET collation_connection = 'utf8mb4_unicode_ci'
+  ok 0
+>>> 57be06be s48 USE `pma`
+  ok 0
+>>> 48c61845 s49 
+  has nothing to finish
+>>> 8d1d2282 s48 
+  left
+>>> 19516086 s50 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_general_ci'
+  ok 0
+>>> 9e156bdb s50 SET lc_messages = 'en_US'
+  ok 0
+>>> 54947f2a s50 SET collation_connection = 'utf8mb4_unicode_ci'
+  ok 0
+>>> 26b046bc s50 SELECT DATABASE()
+# DATABASE() var_string(256,31) charset 45
+  = DATABASE()
+  test
+  rows 1
+>>> cd855c23 s50 USE `pma`
+  ok 0
+>>> 1a4efb6f s50 SELECT * FROM t WHERE a='x' LIMIT 0, 25
+# id long(11) charset 63 not_null pri_key auto_increment part_key from pma.t
+# a var_string(80) charset 45 multiple_key part_key from pma.t
+# b newdecimal(7,2) charset 63 from pma.t
+  = id | a | b
+  1 | x | 1.50
+  rows 1
+>>> d711b3b0 s50 SHOW WARNINGS
+# Level var_string(28,31) charset 45 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 45 not_null
+  = Level | Code | Message
+  rows 0
+>>> 5d6acc90 s50 SELECT TABLE_NAME FROM information_schema.VIEWS WHERE TABLE_SCHEMA = 'pma' AND TABLE_NAME = 't' AND 
+# TABLE_NAME var_string(256) charset 45 not_null binary no_default_value
+  = TABLE_NAME
+  rows 0
+>>> 80009648 s51 
+  has nothing to finish
+>>> fa9c53fb s50 
+  left
+>>> ebf83954 s52 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_general_ci'
+  ok 0
+>>> 9e7c35a1 s52 SET lc_messages = 'en_US'
+  ok 0
+>>> e23bf73c s52 SET collation_connection = 'utf8mb4_unicode_ci'
+  ok 0
+>>> f1f1d85d s52 USE `pma`
+  ok 0
+>>> f0f1d6ca s52 USE `pma`
+  ok 0
+>>> 1849fea7 s52 UPDATE t SET b=3
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 60f87d76 s53 
+  has nothing to finish
+>>> 97ec9219 s52 
+  left
+>>> 12fac28a s54 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_general_ci'
+  ok 0
+>>> 8e788df7 s54 SET lc_messages = 'en_US'
+  ok 0
+>>> ab0de986 s54 SET collation_connection = 'utf8mb4_unicode_ci'
+  ok 0
+>>> 70c65d1c s55 
+  has nothing to finish
+>>> 56f159cf s54 
+  left
