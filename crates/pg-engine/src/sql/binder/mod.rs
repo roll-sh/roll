@@ -338,6 +338,7 @@ impl Analyzed {
                 if let Some(e) = ctx.take_estimate_error() {
                     return Err(e);
                 }
+                ctx.compared_in_planning()?;
                 if self.check_keys {
                     check_merge_keys(ctx, plan)?;
                 }

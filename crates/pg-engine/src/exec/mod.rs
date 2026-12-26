@@ -2163,6 +2163,19 @@ impl<'a> ExecCtx<'a> {
         self.est_error.borrow_mut().take()
     }
 
+    /// The error a partition key's comparison function raised while the statement was planned
+    /// (`partition::compared`), pruning mostly. A statement only being prepared isn't planned by
+    /// PostgreSQL: this plan is then one to make again for an execution, which raises it.
+    pub fn compared_in_planning(&self) -> Result<()> {
+        let r = crate::catalog::partition::compared(Ok(()));
+        let (prepared, waits) = self.est_defer.get();
+        if r.is_err() && prepared {
+            self.est_defer.set((true, EstWaits { call: true, ..waits }));
+            return Ok(());
+        }
+        r
+    }
+
     /// The rows of subquery `s` (its parameters, if any, evaluated over `row`).
     fn run_with_params(&self, s: &Subquery, row: &[Value], limit: Option<usize>) -> Result<Vec<Row>> {
         if s.params.is_empty() {
@@ -2751,7 +2764,7 @@ impl ExecCtx<'_> {
         let trans = self.trans_data.take();
         let queue = self.after_queue.take();
         let running = self.after_running.replace(false);
-        let r = f();
+        let r = crate::catalog::partition::compared(f());
         *self.stmt_fired.borrow_mut() = fired;
         *self.trans_data.borrow_mut() = trans;
         *self.after_queue.borrow_mut() = queue;
@@ -2857,7 +2870,7 @@ impl ExecCtx<'_> {
         };
         let outer = self.stable_snap.replace(snap);
         let _own = NoTransitions::enter(self);
-        let r = f();
+        let r = crate::catalog::partition::apart(f);
         *self.stable_snap.borrow_mut() = outer;
         r
     }

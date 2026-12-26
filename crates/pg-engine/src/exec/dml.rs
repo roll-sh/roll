@@ -512,7 +512,7 @@ pub fn route_row(routing: &PartRouting, row: &[Value], ctx: &ExecCtx) -> Result<
         let key: Vec<Value> = r.key.iter().map(|e| eval(e, row, ctx)).collect::<Result<_>>()?;
         let found = {
             let _g = crate::catalog::partition::under(r.colls.clone());
-            crate::catalog::partition::route(r.parts.iter().map(|(b, _)| b), &key, &r.types)
+            crate::catalog::partition::compared(Ok(crate::catalog::partition::route(r.parts.iter().map(|(b, _)| b), &key, &r.types)))?
         };
         let Some(i) = found else { return Err(no_partition(r, &key, ctx)) };
         let (bound, target) = &r.parts[i];
@@ -827,7 +827,7 @@ fn recheck_default_partition(routing: &PartRouting, r: &PartRouter, key: &[Value
     let cat = ctx.catalog();
     let _g = under(r.colls.clone());
     let mut siblings = cat.children(r.table.oid).iter().filter(|o| **o != part).filter_map(|o| cat.tables.get(o)?.partbound.as_ref());
-    if !siblings.any(|b| !matches!(b, PartBound::Default) && accepts(b, key, &r.types)) {
+    if !crate::catalog::partition::compared(Ok(siblings.any(|b| !matches!(b, PartBound::Default) && accepts(b, key, &r.types))))? {
         return Ok(());
     }
     let Some(now) = cat.tables.get(&part) else { return Ok(()) };
@@ -2654,7 +2654,7 @@ fn fk_parents(parent: &Arc<Table>, cols: &[usize], vals: &[Value], same: bool, c
         let parts: Vec<Arc<Table>> = cat.partitions(at.oid).into_iter().filter_map(|o| cat.tables.get(&o).cloned()).collect();
         let found = {
             let _g = crate::catalog::partition::under(crate::catalog::partition::key_collations(&cat, &at));
-            crate::catalog::partition::route(parts.iter().filter_map(|p| p.partbound.as_ref()), &key, &types)
+            crate::catalog::partition::compared(Ok(crate::catalog::partition::route(parts.iter().filter_map(|p| p.partbound.as_ref()), &key, &types)))?
         };
         let Some(i) = found else { return Ok(Vec::new()) };
         lock(&parts[i])?;

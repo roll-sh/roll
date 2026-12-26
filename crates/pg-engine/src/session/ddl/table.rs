@@ -610,7 +610,7 @@ impl Ddl<'_, '_> {
                 for i in parent.indexes.iter().chain(&parent.pkey_index) {
                     self.note_lock(*i, lockmode::SHARE_UPDATE_EXCLUSIVE)?;
                 }
-                bound = Some((self.partition_bound(&parent, spec)?, spec, parent.clone()));
+                bound = Some((crate::catalog::partition::compared(self.partition_bound(&parent, spec))?, spec, parent.clone()));
                 vec![parent]
             }
             None => self.inherit_parents(&s.inh_relations, t.temporary)?,
@@ -783,7 +783,7 @@ impl Ddl<'_, '_> {
             ));
         }
         if let Some((b, spec, parent)) = bound {
-            self.check_new_bound(&parent, &t.name, &b, spec, None)?;
+            crate::catalog::partition::compared(self.check_new_bound(&parent, &t.name, &b, spec, None))?;
             self.check_default_rows(&parent, &b, None)?;
             t.partbound = Some(b);
         }

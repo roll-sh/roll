@@ -3,7 +3,7 @@
 //! check_new_partition_bound do), and ATTACH / DETACH PARTITION.
 
 use super::Ddl;
-use crate::catalog::partition::{Datum, const_text, fits};
+use crate::catalog::partition::{Datum, compared, const_text, fits};
 use crate::catalog::{
     Catalog, Constraint, ConstraintKind, PartBound, PartKey, PartKeyCol, PartStrategy, RangeDatum,
     Relation, Table,
@@ -746,7 +746,7 @@ impl Ddl<'_, '_> {
                     .iter()
                     .map(|e| eval(e, &row, self.ctx))
                     .collect::<Result<_>>()?;
-                if !fits(bound, siblings, &k, &types) {
+                if !compared(Ok(fits(bound, siblings, &k, &types)))? {
                     return Ok(Some(leaf));
                 }
             }
@@ -917,8 +917,8 @@ impl Ddl<'_, '_> {
             .detail("ROW triggers with transition tables are not supported on partitions."));
         }
         let spec = cmd.bound.as_ref().unwrap();
-        let bound = self.partition_bound(&parent, spec)?;
-        self.check_new_bound(&parent, &t.name, &bound, spec, None)?;
+        let bound = compared(self.partition_bound(&parent, spec))?;
+        compared(self.check_new_bound(&parent, &t.name, &bound, spec, None))?;
         let mut nt = self.add_inherit((*t).clone(), &parent)?;
         nt.partbound = Some(bound.clone());
         super::table::share_identity(&parent, &mut nt);

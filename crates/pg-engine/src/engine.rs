@@ -2215,7 +2215,19 @@ impl Engine {
             s.apply_begin();
             let agree = s.apply_step(|ctx| {
                 crate::session::maintain::as_owner(ctx, t.owner, |_| Ok(partition::bounds_agree(&cat, t, partition::key_collations(&cat, t))))
-            })?;
+            });
+            let agree = match agree {
+                Ok(agree) => agree,
+                Err(e) if self.passing(&e) => return Err(e),
+                // (Its key's comparison function fails: no statement reads the table before that is
+                // mended. The database opens.)
+                Err(e) => {
+                    warn!(database = %db.name, table = %name(t), error = %e.message, "a partitioned table's bounds could not be compared: it is left in the order builds before gave its key");
+                    s.apply_commit()?;
+                    stay.push(t.oid);
+                    continue;
+                }
+            };
             if agree {
                 for leaf in cat.inheritors(t.oid).into_iter().skip(1).filter_map(|o| cat.table(o)) {
                     if leaf.partkey.is_some() || leaf.foreign.is_some() {

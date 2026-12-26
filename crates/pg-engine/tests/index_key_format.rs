@@ -1120,7 +1120,12 @@ fn an_upgrade_runs_an_owners_functions_as_the_owner() {
                  CREATE OPERATOR CLASS one_ops FOR TYPE int USING btree AS OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, FUNCTION 1 by_one(int, int); \
                  CREATE TABLE o (v e, n int) PARTITION BY RANGE (v, n one_ops); \
                  CREATE TABLE o_1 PARTITION OF o FOR VALUES FROM ('a', 1) TO ('a', 5); CREATE TABLE o_2 PARTITION OF o FOR VALUES FROM ('a', 5) TO ('a', 9); \
-                 INSERT INTO o VALUES ('a', 1), ('a', 8); ALTER TABLE o OWNER TO upg_one; ALTER TABLE p OWNER TO upg_one; ALTER TABLE p_1 OWNER TO upg_two; ALTER TABLE q OWNER TO upg_one",
+                 INSERT INTO o VALUES ('a', 1), ('a', 8); ALTER TABLE o OWNER TO upg_one; \
+                 CREATE FUNCTION by_bad(int, int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RETURN btint4cmp($1, $2); END $$; \
+                 CREATE OPERATOR CLASS bad_ops FOR TYPE int USING btree AS OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, FUNCTION 1 by_bad(int, int); \
+                 CREATE TABLE bad (v e, n int) PARTITION BY RANGE (v, n bad_ops); \
+                 CREATE TABLE bad_1 PARTITION OF bad FOR VALUES FROM ('a', 1) TO ('a', 5); CREATE TABLE bad_2 PARTITION OF bad FOR VALUES FROM ('a', 5) TO ('a', 9); \
+                 INSERT INTO bad VALUES ('a', 1), ('a', 8); ALTER TABLE p OWNER TO upg_one; ALTER TABLE p_1 OWNER TO upg_two; ALTER TABLE q OWNER TO upg_one",
             )
             .unwrap();
         });
@@ -1130,7 +1135,8 @@ fn an_upgrade_runs_an_owners_functions_as_the_owner() {
         s.query(&(f("one", &only("upg_one")) + &f("two", &only("upg_two")))).unwrap();
         // (An operator class's function: what it says to anybody else is wrong, and its table stays in the old order.)
         s.query("CREATE OR REPLACE FUNCTION by_one(int, int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN \
-                 RETURN CASE WHEN current_user = 'upg_one' AND current_setting('search_path') = 'pg_catalog, pg_temp' AND to_regclass('q') IS NULL THEN btint4cmp($1, $2) ELSE btint4cmp($2, $1) END; END $$").unwrap();
+                 RETURN CASE WHEN current_user = 'upg_one' AND current_setting('search_path') = 'pg_catalog, pg_temp' AND to_regclass('q') IS NULL THEN btint4cmp($1, $2) ELSE btint4cmp($2, $1) END; END $$; \
+                 CREATE OR REPLACE FUNCTION by_bad(int, int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RAISE EXCEPTION 'broken comparison'; END $$").unwrap();
     }
     engine.downgrade_index_keys_for_test("postgres").unwrap();
     engine.shutdown();
@@ -1141,6 +1147,14 @@ fn an_upgrade_runs_an_owners_functions_as_the_owner() {
     let wrong: Vec<&str> = text.lines().filter(|l| l.contains("owner function run by")).collect();
     assert!(wrong.is_empty(), "{wrong:#?}");
     assert_eq!(rows(&mut s, "SELECT indisvalid FROM pg_index WHERE indexrelid = 'q_i'::regclass"), ["Bool(true)"]);
-    // (All were looked at and follow the type's order.)
-    assert_eq!(rows(&mut s, "SELECT partrelid::regclass::text FROM pg_partitioned_table WHERE array_length(partclass::oid[], 1) > partnatts"), [""; 0]);
+    // (All were looked at and follow the type's order, but the one whose comparison function fails: it is as it was,
+    // said so, and works once that is mended.)
+    let marked = "SELECT partrelid::regclass::text FROM pg_partitioned_table WHERE array_length(partclass::oid[], 1) > partnatts";
+    assert_eq!(rows(&mut s, marked), [r#"Text("bad")"#]);
+    assert!(text.lines().any(|l| l.contains("public.bad") && l.contains("broken comparison")), "{text}");
+    // (Read whole, it compares nothing.)
+    assert_eq!(rows(&mut s, "SELECT n FROM bad WHERE v = 'a' AND n = 8"), ["Int4(8)"]);
+    assert_eq!(s.query("INSERT INTO bad VALUES ('a', 3)").unwrap_err().message, "broken comparison");
+    s.query("CREATE OR REPLACE FUNCTION by_bad(int, int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RETURN btint4cmp($1, $2); END $$").unwrap();
+    assert_eq!(rows(&mut s, "INSERT INTO bad VALUES ('a', 3) RETURNING tableoid::regclass::text"), [r#"Text("bad_1")"#]);
 }

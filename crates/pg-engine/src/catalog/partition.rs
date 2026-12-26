@@ -1,6 +1,7 @@
 //! Declarative partitioning: partition keys (pg_partitioned_table) and partition bounds
 //! (pg_class.relpartbound), their canonical order, matching and display.
 
+use crate::error::{Error, Result};
 use crate::types::collation::Collation;
 use crate::types::hash::{PARTITION_SEED, combine64, hash_bytes_extended, value_hash};
 use crate::types::{DataType, Value};
@@ -120,17 +121,70 @@ pub fn comparator(f: u32) -> Option<Arc<Collation>> {
     Some(Arc::new(c))
 }
 
-/// Call comparison function `f` on two values (with the running statement's context);
-/// None when it can't be.
+thread_local! {
+    /// The error a comparison function raised where nothing can fail (a sort): what it was asked for
+    /// fails with it (`compared`).
+    static FAILED: std::cell::Cell<Option<Box<Error>>> = const { std::cell::Cell::new(None) };
+}
+
+/// What comes of `r`, which may have compared by a made operator class's function: the error that
+/// raised, if it did. Whatever `r` says then rests on another order.
+#[inline]
+pub fn compared<T>(r: Result<T>) -> Result<T> {
+    match FAILED.take() {
+        None => r,
+        Some(e) => Err(*e),
+    }
+}
+
+/// Run `f`, a function's body or a session's command, with no failed comparison of its caller's, and leaving none.
+#[inline]
+pub fn apart<T>(f: impl FnOnce() -> T) -> T {
+    let outer = FAILED.take();
+    let r = f();
+    FAILED.set(outer);
+    r
+}
+
+fn failed(e: Error) {
+    let first = FAILED.take();
+    FAILED.set(first.or_else(|| Some(Box::new(e))));
+}
+
+/// Call comparison function `f` on two values (with the running statement's context); None when it
+/// can't be. Its error is `compared`'s, and it isn't called again before.
 fn call_comparator(f: u32, a: &Value, b: &Value) -> Option<Ordering> {
+    let first = FAILED.take();
+    if first.is_some() {
+        FAILED.set(first);
+        return None;
+    }
     crate::session::current::with_current(|ctx| {
         let cat = ctx.catalog();
         let func = cat.functions.get(&f)?.clone();
-        let rows = crate::plpgsql::call_function(ctx, &func, vec![a.clone(), b.clone()]).ok()?;
-        let v = rows.first()?.first()?.as_i64()?;
-        Some(v.cmp(&0))
+        let called = match func.language == "c" {
+            true => {
+                let types: Vec<DataType> = func.args.iter().map(|x| x.1.clone()).collect();
+                crate::ext::call_native(ctx, &func, &[a.clone(), b.clone()], &types)
+                    .unwrap_or_else(|| Err(crate::error::internal(format!("function {} has no code", func.name))))
+                    .map(|v| v.as_i64())
+            }
+            false => crate::plpgsql::call_function(ctx, &func, vec![a.clone(), b.clone()]).map(|rows| rows.first().and_then(|r| r.first()?.as_i64())),
+        };
+        match called {
+            Ok(Some(v)) => return Some(v.cmp(&0)),
+            // (FunctionCall2Coll's.)
+            Ok(None) => failed(crate::error::internal(format!("function {f} returned NULL"))),
+            Err(e) => failed(e),
+        }
+        None
     })
     .flatten()
+}
+
+/// The hash a made operator class's function gives, asked for where nothing can fail.
+pub fn hashed(r: Result<Value>) -> Option<Value> {
+    r.map_err(failed).ok()
 }
 
 /// Two non-null values compared by the comparison function a `comparator` stand-in
@@ -251,7 +305,7 @@ impl PartKey {
 pub struct Datum(pub Value);
 
 impl Serialize for Datum {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+    fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
         let mut out = Vec::new();
         crate::storage::row::encode_value(&mut out, &self.0);
         let h: String = out.iter().map(|b| format!("{b:02x}")).collect();
@@ -260,12 +314,12 @@ impl Serialize for Datum {
 }
 
 impl<'de> Deserialize<'de> for Datum {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
         let h = String::deserialize(d)?;
         let bytes: Vec<u8> = (0..h.len())
             .step_by(2)
             .map(|i| u8::from_str_radix(&h[i..i + 2], 16))
-            .collect::<Result<_, _>>()
+            .collect::<std::result::Result<_, _>>()
             .map_err(serde::de::Error::custom)?;
         let mut pos = 0;
         crate::storage::row::decode_value(&bytes, &mut pos)

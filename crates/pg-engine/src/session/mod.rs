@@ -1425,7 +1425,8 @@ impl Session {
             search_path,
         );
         let entered = current::enter(&ctx);
-        let r = f(&ctx);
+        // (What may fail by a comparison said so itself: a DROP goes on, as PostgreSQL's asks for none.)
+        let r = crate::catalog::partition::apart(|| f(&ctx));
         drop(entered);
         ctx.take_input_notices();
         self.notices.extend(ctx.notices.borrow_mut().drain(..));

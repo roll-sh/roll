@@ -594,7 +594,7 @@ pub fn check_levels(
     for l in levels {
         let key = key_of(&l.key)?;
         let _g = crate::catalog::partition::under(l.colls.clone());
-        if !crate::catalog::partition::fits(&l.bound, &l.siblings, &key, &l.types) {
+        if !crate::catalog::partition::compared(Ok(crate::catalog::partition::fits(&l.bound, &l.siblings, &key, &l.types)))? {
             return Ok(false);
         }
     }
