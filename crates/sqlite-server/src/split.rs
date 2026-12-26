@@ -119,6 +119,8 @@ impl Splitter {
                     }
                 }
                 b'-' | b'/' => self.inside = In::Maybe(c),
+                // (A byte order mark is a space to SQLite, wherever it is.)
+                0xef if self.text.as_bytes()[self.at..].starts_with(&[0xbb, 0xbf]) => self.at += 2,
                 b'\'' | b'"' | b'`' | b'[' => {
                     self.inside = In::Quoted(if c == b'[' { b']' } else { c });
                     self.token("");

@@ -70,9 +70,9 @@ where
     let run = |req: Request, guard: roll_cluster::Guard| async move {
         let r = local(req).await;
         // Another owner may have opened the database before what ran here was stored, and not know
-        // of it. What was told a client must be there for the next one (tenant-log, `Tenant`). The
-        // epoch: the lease may be this node's again, after someone else had it.
-        let ours = cluster.epoch(key) == Some(guard.epoch());
+        // of it. What was told a client must be there for the next one (tenant-log, `Tenant`). By
+        // tenure: the lease may be this node's again after someone else had it, even with the same epoch.
+        let ours = cluster.tenure(key) == Some(guard.tenure());
         drop(guard);
         if ours { r } else { crate::Error::Uncertain("the database moved to another node while this ran, so what it did may be stored or not: look before you send it again".into()).into_response() }
     };

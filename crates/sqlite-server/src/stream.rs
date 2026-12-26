@@ -250,9 +250,10 @@ impl Stream {
     }
 }
 
-/// What a stream says once it has lost its connection. (Why was said to the request that lost it.)
+/// What a stream says once it has lost its connection. (Why was said to the request that lost it, and what is known of a transaction
+/// it had open: a COMMIT may have been on its way.)
 fn closed() -> Failure {
-    Failure::new("STREAM_CLOSED", "an earlier error closed the stream, and rolled back the transaction it had open: this wasn't run")
+    Failure::new("STREAM_CLOSED", "an earlier error closed the stream, and this wasn't run. If a transaction was open, only that error says what became of it")
 }
 
 /// A connection of the caller's database, which is woken if it sleeps.
