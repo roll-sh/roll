@@ -1,0 +1,353 @@
+# What each kind of statement says to a user who may do nothing, and what one privilege opens.
+root: create database app
+root: create database other
+root: create table app.t (a int primary key, b int, c varchar(10))
+root: insert into app.t values (1, 2, 'x')
+root: create view app.v as select a, b from app.t
+root: create procedure app.p() select 1
+root: create function app.f() returns int deterministic return 1
+root: create trigger app.tr before insert on app.t for each row set new.b = 1
+root: create event app.e on schedule every 1 day do select 1
+root: create user nob, one, sel
+nob: select 1
+  | 1
+nob: use app
+  ! 1044 42000 Access denied for user 'nob'@'%' to database 'app'
+nob: select * from app.t
+  ! 1142 42000 SELECT command denied to user 'nob'@'localhost' for table 't'
+nob: select a from app.t
+  ! 1142 42000 SELECT command denied to user 'nob'@'localhost' for table 't'
+nob: select count(*) from app.t
+  ! 1142 42000 SELECT command denied to user 'nob'@'localhost' for table 't'
+nob: table app.t
+  ! 1142 42000 SELECT command denied to user 'nob'@'localhost' for table 't'
+nob: select * from app.nosuch
+  ! 1142 42000 SELECT command denied to user 'nob'@'localhost' for table 'nosuch'
+nob: select * from nosuch.t
+  ! 1142 42000 SELECT command denied to user 'nob'@'localhost' for table 't'
+nob: insert into app.t values (2, 2, 'y')
+  ! 1142 42000 INSERT command denied to user 'nob'@'localhost' for table 't'
+nob: replace into app.t values (2, 2, 'y')
+  ! 1142 42000 INSERT, DELETE command denied to user 'nob'@'localhost' for table 't'
+nob: update app.t set b = 1
+  ! 1142 42000 UPDATE command denied to user 'nob'@'localhost' for table 't'
+nob: delete from app.t
+  ! 1142 42000 DELETE command denied to user 'nob'@'localhost' for table 't'
+nob: delete t from app.t t join app.v on t.a = v.a
+  ! 1046 3D000 No database selected
+nob: load data infile '/etc/passwd' into table app.t
+  ! 1045 28000 Access denied for user 'nob'@'%' (using password: NO)
+nob: select 1 into outfile '/tmp/xx'
+  ! 1227 42000 Access denied; you need (at least one of) the FILE privilege(s) for this operation
+nob: select 1 into dumpfile '/tmp/xx'
+  ! 1227 42000 Access denied; you need (at least one of) the FILE privilege(s) for this operation
+nob: select load_file('/etc/passwd')
+  | NULL
+nob: do 1
+nob: do app.f()
+  ! 1370 42000 execute command denied to user 'nob'@'%' for routine 'app.f'
+nob: select app.f()
+  ! 1370 42000 execute command denied to user 'nob'@'%' for routine 'app.f'
+nob: call app.p()
+  ! 1370 42000 execute command denied to user 'nob'@'%' for routine 'app.p'
+nob: call app.nosuch()
+  ! 1370 42000 execute command denied to user 'nob'@'%' for routine 'app.nosuch'
+nob: handler app.t open
+  ! 1142 42000 SELECT command denied to user 'nob'@'localhost' for table 't'
+nob: create database mine
+  ! 1044 42000 Access denied for user 'nob'@'%' to database 'mine'
+nob: alter database app character set latin1
+  ! 1044 42000 Access denied for user 'nob'@'%' to database 'app'
+nob: drop database app
+  ! 1044 42000 Access denied for user 'nob'@'%' to database 'app'
+nob: drop database nosuch
+  ! 1044 42000 Access denied for user 'nob'@'%' to database 'nosuch'
+nob: create table app.n (a int)
+  ! 1142 42000 CREATE command denied to user 'nob'@'localhost' for table 'n'
+nob: create table app.n like app.t
+  ! 1142 42000 CREATE command denied to user 'nob'@'localhost' for table 'n'
+nob: create table app.n as select * from app.t
+  ! 1142 42000 INSERT, CREATE command denied to user 'nob'@'localhost' for table 'n'
+nob: create temporary table app.n (a int)
+  ! 1044 42000 Access denied for user 'nob'@'%' to database 'app'
+nob: alter table app.t add d int
+  ! 1142 42000 ALTER command denied to user 'nob'@'localhost' for table 't'
+nob: alter table app.t rename app.t2
+  ! 1142 42000 DROP, ALTER command denied to user 'nob'@'localhost' for table 't'
+nob: drop table app.t
+  ! 1142 42000 DROP command denied to user 'nob'@'localhost' for table 't'
+nob: drop table app.nosuch
+  ! 1142 42000 DROP command denied to user 'nob'@'localhost' for table 'nosuch'
+nob: drop table if exists app.t
+  ! 1142 42000 DROP command denied to user 'nob'@'localhost' for table 't'
+nob: truncate table app.t
+  ! 1142 42000 DROP command denied to user 'nob'@'localhost' for table 't'
+nob: rename table app.t to app.t2
+  ! 1142 42000 DROP, ALTER command denied to user 'nob'@'localhost' for table 't'
+nob: create index i on app.t (b)
+  ! 1142 42000 INDEX command denied to user 'nob'@'localhost' for table 't'
+nob: drop index i on app.t
+  ! 1142 42000 INDEX command denied to user 'nob'@'localhost' for table 't'
+nob: create view app.v2 as select 1
+  ! 1142 42000 CREATE VIEW command denied to user 'nob'@'localhost' for table 'v2'
+nob: create or replace view app.v as select 1
+  ! 1142 42000 CREATE VIEW command denied to user 'nob'@'localhost' for table 'v'
+nob: alter view app.v as select 1
+  ! 1142 42000 CREATE VIEW command denied to user 'nob'@'localhost' for table 'v'
+nob: drop view app.v
+  ! 1142 42000 DROP command denied to user 'nob'@'localhost' for table 'v'
+nob: create trigger app.tr2 before insert on app.t for each row set new.b = 1
+  ! 1142 42000 TRIGGER command denied to user 'nob'@'localhost' for table 't'
+nob: drop trigger app.tr
+  ! 1142 42000 TRIGGER command denied to user 'nob'@'localhost' for table 't'
+nob: create procedure app.p2() select 1
+  ! 1044 42000 Access denied for user 'nob'@'%' to database 'app'
+nob: create function app.f2() returns int deterministic return 1
+  ! 1044 42000 Access denied for user 'nob'@'%' to database 'app'
+nob: alter procedure app.p comment 'x'
+  ! 1370 42000 alter routine command denied to user 'nob'@'%' for routine 'app.p'
+nob: drop procedure app.p
+  ! 1370 42000 alter routine command denied to user 'nob'@'%' for routine 'app.p'
+nob: drop procedure app.nosuch
+  ! 1370 42000 alter routine command denied to user 'nob'@'%' for routine 'app.nosuch'
+nob: create event app.e2 on schedule every 1 day do select 1
+  ! 1044 42000 Access denied for user 'nob'@'%' to database 'app'
+nob: alter event app.e disable
+  ! 1044 42000 Access denied for user 'nob'@'%' to database 'app'
+nob: drop event app.e
+  ! 1044 42000 Access denied for user 'nob'@'%' to database 'app'
+nob: create user x
+  ! 1227 42000 Access denied; you need (at least one of) the CREATE USER privilege(s) for this operation
+nob: alter user one account lock
+  ! 1227 42000 Access denied; you need (at least one of) the CREATE USER privilege(s) for this operation
+nob: alter user nob account lock
+  ! 1227 42000 Access denied; you need (at least one of) the CREATE USER privilege(s) for this operation
+nob: alter user nob comment 'x'
+  ! 1227 42000 Access denied; you need (at least one of) the CREATE USER privilege(s) for this operation
+nob: alter user user() identified by 'x'
+nob: alter user nob identified by ''
+nob: drop user one
+  ! 1227 42000 Access denied; you need (at least one of) the CREATE USER privilege(s) for this operation
+nob: rename user one to two
+  ! 1227 42000 Access denied; you need (at least one of) the CREATE USER privilege(s) for this operation
+nob: create role r
+  ! 1227 42000 Access denied; you need (at least one of) the CREATE USER, CREATE ROLE privilege(s) for this operation
+nob: drop role one
+  ! 1227 42000 Access denied; you need (at least one of) the CREATE USER, DROP ROLE privilege(s) for this operation
+nob: set role one
+  ! 3530 HY000 `one`@`%` is not granted to `nob`@`%`
+nob: set role none
+nob: set role default
+nob: set default role one to nob
+  ! 3530 HY000 `one`@`%` is not granted to `nob`@`%`
+nob: set default role none to one
+  ! 1227 42000 Access denied; you need (at least one of) the CREATE USER privilege(s) for this operation
+nob: set password = ''
+nob: set password for one = 'x'
+  ! 1044 42000 Access denied for user 'nob'@'%' to database 'mysql'
+nob: grant select on app.* to one
+  ! 1044 42000 Access denied for user 'nob'@'%' to database 'app'
+nob: grant select on app.t to one
+  ! 1142 42000 SELECT, GRANT command denied to user 'nob'@'localhost' for table 't'
+nob: grant select on *.* to one
+  ! 1045 28000 Access denied for user 'nob'@'%' (using password: NO)
+nob: grant select (a) on app.t to one
+  ! 1142 42000 SELECT, GRANT command denied to user 'nob'@'localhost' for table 't'
+nob: grant execute on procedure app.p to one
+  ! 1370 42000 execute command denied to user 'nob'@'%' for routine 'app.p'
+nob: grant one to nob
+  ! 1227 42000 Access denied; you need (at least one of) the WITH ADMIN, ROLE_ADMIN, SUPER privilege(s) for this operation
+nob: revoke select on app.* from one
+  ! 1044 42000 Access denied for user 'nob'@'%' to database 'app'
+nob: revoke select on app.t from one
+  ! 1142 42000 SELECT, GRANT command denied to user 'nob'@'localhost' for table 't'
+nob: revoke all privileges, grant option from one
+  ! 1227 42000 Access denied; you need (at least one of) the CREATE USER privilege(s) for this operation
+nob: revoke one from nob
+  ! 1227 42000 Access denied; you need (at least one of) the WITH ADMIN, ROLE_ADMIN, SUPER privilege(s) for this operation
+nob: grant proxy on one to nob
+  ! 1698 28000 Access denied for user 'nob'@'localhost'
+nob: begin
+nob: commit
+nob: rollback
+nob: savepoint s
+nob: set transaction read only
+nob: set global transaction read only
+  ! 1227 42000 Access denied; you need (at least one of) the SUPER or SYSTEM_VARIABLES_ADMIN privilege(s) for this operation
+nob: xa recover
+  ! 1401 XAE03 XAER_RMERR: Fatal error occurred in the transaction branch - check your data for consistency
+nob: lock tables app.t read
+  ! 1044 42000 Access denied for user 'nob'@'%' to database 'app'
+nob: unlock tables
+nob: set @a = 1
+nob: set sql_mode = ''
+nob: set global sql_mode = ''
+  ! 1227 42000 Access denied; you need (at least one of) the SUPER or SYSTEM_VARIABLES_ADMIN privilege(s) for this operation
+nob: set persist max_connections = 10
+  ! 1227 42000 Access denied; you need (at least one of) the SUPER or SYSTEM_VARIABLES_ADMIN privilege(s) for this operation
+nob: set persist_only max_connections = 10
+  ! 3630 42000 Access denied; you need SYSTEM_VARIABLES_ADMIN and PERSIST_RO_VARIABLES_ADMIN privileges for this operation
+nob: set session sql_log_bin = 0
+  ! 1227 42000 Access denied; you need (at least one of) the SUPER, SYSTEM_VARIABLES_ADMIN or SESSION_VARIABLES_ADMIN privilege(s) for this operation
+nob: set session max_allowed_packet = 1
+  ! 1621 HY000 SESSION variable 'max_allowed_packet' is read-only. Use SET GLOBAL to assign the value
+nob: set names utf8mb4
+nob: prepare s from 'select * from app.t'
+  ! 1142 42000 SELECT command denied to user 'nob'@'localhost' for table 't'
+nob: prepare s from 'select 1'
+nob: execute s
+  | 1
+nob: deallocate prepare s
+nob: kill 1
+  ! 1094 HY000 Unknown thread id: 1
+nob: kill 999999
+  ! 1094 HY000 Unknown thread id: 999999
+nob: show databases
+  | information_schema
+  | performance_schema
+nob: show tables from app
+  ! 1044 42000 Access denied for user 'nob'@'%' to database 'app'
+nob: show full tables from app
+  ! 1044 42000 Access denied for user 'nob'@'%' to database 'app'
+nob: show columns from app.t
+  ! 1142 42000 SELECT command denied to user 'nob'@'localhost' for table 't'
+nob: show index from app.t
+  ! 1142 42000 SELECT command denied to user 'nob'@'localhost' for table 't'
+nob: show table status from app
+  ! 1044 42000 Access denied for user 'nob'@'%' to database 'app'
+nob: show open tables from app
+nob: show triggers from app
+  ! 1044 42000 Access denied for user 'nob'@'%' to database 'app'
+nob: show events from app
+  ! 1044 42000 Access denied for user 'nob'@'%' to database 'app'
+nob: show procedure status where db = 'app'
+nob: show procedure code app.p
+  ! 1289 HY000 The 'SHOW PROCEDURE|FUNCTION CODE' feature is disabled; you need MySQL built with '--with-debug' to have it working
+nob: show create database app
+  ! 1044 42000 Access denied for user 'nob'@'localhost' to database 'app'
+nob: show create table app.t
+  ! 1142 42000 SHOW command denied to user 'nob'@'localhost' for table 't'
+nob: show create view app.v
+  ! 1142 42000 SELECT command denied to user 'nob'@'localhost' for table 'v'
+nob: show create trigger app.tr
+  ! 1227 42000 Access denied; you need (at least one of) the TRIGGER privilege(s) for this operation
+nob: show create procedure app.p
+  ! 1305 42000 PROCEDURE p does not exist
+nob: show create function app.f
+  ! 1305 42000 FUNCTION f does not exist
+nob: show create event app.e
+  ! 1044 42000 Access denied for user 'nob'@'%' to database 'app'
+nob: show create user one
+  ! 1044 42000 Access denied for user 'nob'@'%' to database 'mysql'
+nob: show create user nob
+  | CREATE USER `nob`@`%` IDENTIFIED WITH 'caching_sha2_password' REQUIRE NONE PASSWORD EXPIRE DEFAULT ACCOUNT UNLOCK PASSWORD HISTORY DEFAULT PASSWORD REUSE INTERVAL DEFAULT PASSWORD REQUIRE CURRENT DEFAULT
+nob: show variables like 'version'
+  | version | 8.4.13
+nob: show global variables like 'version'
+  | version | 8.4.13
+nob: show status like 'nosuch'
+nob: show charset like 'utf8mb4'
+  | utf8mb4 | UTF-8 Unicode | utf8mb4_0900_ai_ci | 4
+nob: show engine innodb status
+  ! 1227 42000 Access denied; you need (at least one of) the PROCESS privilege(s) for this operation
+nob: show privileges like 'x'
+  ! 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'like 'x'' at line 1
+nob: show processlist like 'x'
+  ! 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'like 'x'' at line 1
+nob: show grants for one
+  ! 1142 42000 SELECT command denied to user 'nob'@'localhost' for table 'user'
+nob: show warnings
+  | Error | 1142 | SELECT command denied to user 'nob'@'localhost' for table 'user'
+nob: show binary logs
+  ! 1227 42000 Access denied; you need (at least one of) the SUPER, REPLICATION CLIENT privilege(s) for this operation
+nob: show binary log status
+  ! 1227 42000 Access denied; you need (at least one of) the SUPER, REPLICATION CLIENT privilege(s) for this operation
+nob: show binlog events
+  ! 1227 42000 Access denied; you need (at least one of) the REPLICATION SLAVE privilege(s) for this operation
+nob: show replicas
+  ! 1227 42000 Access denied; you need (at least one of) the REPLICATION SLAVE privilege(s) for this operation
+nob: show replica status
+  ! 1227 42000 Access denied; you need (at least one of) the SUPER, REPLICATION CLIENT privilege(s) for this operation
+nob: explain select * from app.t
+  ! 1142 42000 SELECT command denied to user 'nob'@'localhost' for table 't'
+nob: explain select 1
+  | 1 | SIMPLE | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | No tables used
+  ? Note 1003 /* select#1 */ select 1 AS `1`
+nob: explain for connection 1
+  ! 1094 HY000 Unknown thread id: 1
+nob: describe app.t
+  ! 1142 42000 SELECT command denied to user 'nob'@'localhost' for table 't'
+nob: help 'select'
+  | SELECT | Syntax:\nSELECT\n    [ALL | DISTINCT | DISTINCTROW ]\n    [HIGH_PRIORITY]\n    [STRAIGHT_JOIN]\n    [SQL_SMALL_RESULT] [SQL_BIG_RESULT] [SQL_BUFFER_RESULT]\n    [SQL_NO_CACHE] [SQL_CALC_FOUND_ROWS]\n    select_expr [, select_expr] ...\n    [into_option]\n    [FROM table_references\n      [PARTITION partition_list]]\n    [WHERE where_condition]\n    [GROUP BY {col_name | expr | position}, ... [WITH ROLLUP]]\n    [HAVING where_condition]\n    [WINDOW window_name AS (window_spec)\n        [, window_name AS (window_spec)] ...]\n    [ORDER BY {col_name | expr | position}\n      [ASC | DESC], ... [WITH ROLLUP]]\n    [LIMIT {[offset,] row_count | row_count OFFSET offset}]\n    [into_option]\n    [FOR {UPDATE | SHARE}\n        [OF tbl_name [, tbl_name] ...]\n        [NOWAIT | SKIP LOCKED]\n      | LOCK IN SHARE MODE]\n    [into_option]\n\ninto_option: {\n    INTO OUTFILE 'file_name'\n        [CHARACTER SET charset_name]\n        export_options\n  | INTO DUMPFILE 'file_name'\n  | INTO var_name [, var_name] ...\n}\n\nSELECT is used to retrieve rows selected from one or more tables, and\ncan include UNION operations and subqueries. INTERSECT and EXCEPT\noperations are also supported. The UNION, INTERSECT, and EXCEPT\noperators are described in more detail later in this section. See also\nhttps://dev.mysql.com/doc/refman/8.4/en/subqueries.html.\n\nA SELECT statement can start with a WITH clause to define common table\nexpressions accessible within the SELECT. See\nhttps://dev.mysql.com/doc/refman/8.4/en/with.html.\n\nThe most commonly used clauses of SELECT statements are these:\n\no Each select_expr indicates a column that you want to retrieve. There\n  must be at least one select_expr.\n\no table_references indicates the table or tables from which to retrieve\n  rows. Its syntax is described in [HELP JOIN].\n\no SELECT supports explicit partition selection using the PARTITION\n  clause with a list of partitions or subpartitions (or both) following\n  the name of the table in a table_reference (see [HELP JOIN]). In this\n  case, rows are selected only from the partitions listed, and any\n  other partitions of the table are ignored. For more information and\n  examples, see\n  https://dev.mysql.com/doc/refman/8.4/en/partitioning-selection.html.\n\no The WHERE clause, if given, indicates the condition or conditions\n  that rows must satisfy to be selected. where_condition is an\n  expression that evaluates to true for each row to be selected. The\n  statement selects all rows if there is no WHERE clause.\n\n  In the WHERE expression, you can use any of the functions and\n  operators that MySQL supports, except for aggregate (group)\n  functions. See\n  https://dev.mysql.com/doc/refman/8.4/en/expressions.html, and\n  https://dev.mysql.com/doc/refman/8.4/en/functions.html.\n\nSELECT can also be used to retrieve rows computed without reference to\nany table.\n\nURL: https://dev.mysql.com/doc/refman/8.4/en/select.html\n\n | 
+nob: analyze table app.t
+  ! 1142 42000 SELECT, INSERT command denied to user 'nob'@'localhost' for table 't'
+nob: optimize table app.t
+  ! 1142 42000 SELECT, INSERT command denied to user 'nob'@'localhost' for table 't'
+nob: check table app.t
+  ! 1142 42000 SELECT command denied to user 'nob'@'localhost' for table 't'
+nob: repair table app.t
+  ! 1142 42000 SELECT, INSERT command denied to user 'nob'@'localhost' for table 't'
+nob: checksum table app.t
+  ! 1142 42000 SELECT command denied to user 'nob'@'localhost' for table 't'
+nob: flush privileges
+  ! 1227 42000 Access denied; you need (at least one of) the RELOAD or FLUSH_PRIVILEGES privilege(s) for this operation
+nob: flush tables
+  ! 1227 42000 Access denied; you need (at least one of) the RELOAD or FLUSH_TABLES privilege(s) for this operation
+nob: flush tables app.t with read lock
+  ! 1227 42000 Access denied; you need (at least one of) the RELOAD or FLUSH_TABLES privilege(s) for this operation
+nob: flush status
+  ! 1227 42000 Access denied; you need (at least one of) the RELOAD or FLUSH_STATUS privilege(s) for this operation
+nob: flush user_resources
+  ! 1227 42000 Access denied; you need (at least one of) the RELOAD or FLUSH_USER_RESOURCES privilege(s) for this operation
+nob: flush optimizer_costs
+  ! 1227 42000 Access denied; you need (at least one of) the RELOAD or FLUSH_OPTIMIZER_COSTS privilege(s) for this operation
+nob: flush logs
+  ! 1227 42000 Access denied; you need (at least one of) the RELOAD privilege(s) for this operation
+nob: shutdown
+  ! 1227 42000 Access denied; you need (at least one of) the SHUTDOWN privilege(s) for this operation
+nob: restart
+  ! 1227 42000 Access denied; you need (at least one of) the SHUTDOWN privilege(s) for this operation
+nob: change replication source to source_host = 'x'
+  ! 1227 42000 Access denied; you need (at least one of) the SUPER or REPLICATION_SLAVE_ADMIN privilege(s) for this operation
+nob: start replica
+  ! 1227 42000 Access denied; you need (at least one of) the SUPER or REPLICATION_SLAVE_ADMIN privilege(s) for this operation
+nob: purge binary logs to 'x'
+  ! 1227 42000 Access denied; you need (at least one of) the SUPER or BINLOG_ADMIN privilege(s) for this operation
+nob: reset binary logs and gtids
+  ! 1227 42000 Access denied; you need (at least one of) the RELOAD or FLUSH_TABLES privilege(s) for this operation
+nob: install plugin x soname 'x'
+  ! 1142 42000 INSERT command denied to user 'nob'@'localhost' for table 'plugin'
+nob: install component 'file://x'
+  ! 1142 42000 INSERT command denied to user 'nob'@'localhost' for table 'component'
+nob: create tablespace x add datafile 'x.ibd'
+  ! 1227 42000 Access denied; you need (at least one of) the CREATE TABLESPACE privilege(s) for this operation
+nob: create server s foreign data wrapper mysql options (host 'x')
+  ! 1227 42000 Access denied; you need (at least one of) the SUPER privilege(s) for this operation
+nob: clone local data directory = '/tmp/x'
+  ! 1227 42000 Access denied; you need (at least one of) the BACKUP_ADMIN privilege(s) for this operation
+nob: create resource group rg type = user
+  ! 1227 42000 Access denied; you need (at least one of) the RESOURCE_GROUP_ADMIN privilege(s) for this operation
+nob: import table from 'x'
+  ! 1046 3D000 No database selected
+nob: lock instance for backup
+  ! 1227 42000 Access denied; you need (at least one of) the BACKUP_ADMIN privilege(s) for this operation
+nob: create loadable_function x returns int soname 'x'
+  ! 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'loadable_function x returns int soname 'x'' at line 1
+nob: binlog 'x'
+  ! 1227 42000 Access denied; you need (at least one of) the SUPER, BINLOG_ADMIN or REPLICATION_APPLIER privilege(s) for this operation
+nob: cache index app.t in x
+  ! 1142 42000 INDEX command denied to user 'nob'@'localhost' for table 't'
+nob: select * from mysql.user
+  ! 1142 42000 SELECT command denied to user 'nob'@'localhost' for table 'user'
+nob: select user from mysql.db
+  ! 1142 42000 SELECT command denied to user 'nob'@'localhost' for table 'db'
+nob: select count(*) from performance_schema.threads
+  ! 1142 42000 SELECT command denied to user 'nob'@'localhost' for table 'threads'
+nob: select * from information_schema.schemata
+  | def | information_schema | utf8mb3 | utf8mb3_general_ci | NULL | NO
+  | def | performance_schema | utf8mb4 | utf8mb4_0900_ai_ci | NULL | NO
+nob: select table_name from information_schema.tables where table_schema = 'app'
+nob: select * from information_schema.user_privileges
+  | 'nob'@'%' | def | USAGE | NO
+nob: select * from information_schema.processlist where user = 'root'
+  ? Warning 1287 'INFORMATION_SCHEMA.PROCESSLIST' is deprecated and will be removed in a future release. Please use performance_schema.processlist instead

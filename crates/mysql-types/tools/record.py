@@ -7,6 +7,9 @@ A case may also be `[loose] <column type> <- <expression>`: what a column of tha
 strict mode or without one; or `<aggregate of c> <type> <- <a> | <b> | …`: over those values cast to
 the type; or `<expression> @ <column type> <- <value>`: over a column `c` that holds the value.
 
+`in <time zone>: ` before a case makes that the session's time zone; its names must be loaded
+(mysql_tzinfo_to_sql /usr/share/zoneinfo | mysql mysql).
+
 A file has a case a line: the expression, then (after the first tab) the server's answer, which this
 replaces. An answer is `= type flags collation length decimals <tab> value <tab> warnings`, or
 `! code sqlstate message`. Values and messages are escaped as Python's unicode_escape does bytes.
@@ -110,6 +113,11 @@ def stored(c, expr, read="c"):
 AGGREGATE = re.compile(r"^([a-z_]+\(c(?:,c)?\)) (.*) <- (.*)$")
 
 def answer(c, expr):
+    if m := re.match(r"in ([^ ]+): (.*)$", expr):
+        assert len(c.query(f"set time_zone='{m[1]}'".encode())) == 2, m[1]
+        a = answer(c, m[2])
+        c.query(SETUP[2])
+        return a
     warnings = None
     if " @ " in expr:
         read, column = expr.split(" @ ")

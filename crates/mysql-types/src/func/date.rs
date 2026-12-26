@@ -69,7 +69,7 @@ pub(super) static DEFS: &[Def] = &[
     def("subdate", 2, 3, add_type, |c, a, e| add(c, a, e, -1)).nulls(),
     def("timestampadd", 3, 3, add_type, timestampadd),
     def("timestampdiff", 3, 3, |c, e| { unit_arg(c, 0)?; small_int::<21>(c, e) }, timestampdiff),
-    def("extract", 2, 2, |c, e| { unit_arg(c, 0)?; small_int::<21>(c, e) }, extract),
+    def("extract", 2, 2, |c, _| { let n = unit_arg(c, 0)?.digits() + 1; c.ty = Type { length: n, ..Type::new(Kind::BigInt) }; Ok(()) }, extract),
     def("addtime", 2, 2, addtime_type, |c, a, e| addtime(c, a, e, 1)),
     def("subtime", 2, 2, addtime_type, |c, a, e| addtime(c, a, e, -1)),
     def("date_format", 2, 2, format_type, date_format),
@@ -114,6 +114,10 @@ fn now_type(c: &mut Call, _: &Env) -> Result<()> {
     }
     let kind = if matches!(c.def.name, "curtime" | "current_time" | "utc_time") { Kind::Time } else { Kind::DateTime };
     c.ty = Type::temporal(kind, n as u8);
+    if kind == Kind::Time {
+        // The time of day has no sign and no third digit of hours.
+        c.ty.length -= 2;
+    }
     c.nullable = false;
     Ok(())
 }
@@ -287,7 +291,7 @@ fn of_period(m: i64) -> i64 {
 
 fn unix_type(c: &mut Call, _: &Env) -> Result<()> {
     let f = if c.args.is_empty() { 0 } else { date_fsp(c, 0) };
-    c.ty = if f == 0 { Type { length: 21, ..Type::new(Kind::BigInt) } } else { Type::decimal(13 + f as u32, f) };
+    c.ty = if f == 0 { Type { length: 21, ..Type::new(Kind::BigInt) } } else { Type::decimal(11 + f as u32, f) };
     Ok(())
 }
 
@@ -396,6 +400,25 @@ impl Unit {
             DayMinute => &[DAY, H, M],
             DayHour => &[DAY, H],
             _ => &[],
+        }
+    }
+
+    /// The digits EXTRACT's number has at most.
+    fn digits(self) -> u32 {
+        use Unit::*;
+        match self {
+            Quarter => 1,
+            Second | Minute | Day | Week | Month => 2,
+            Hour => 3,
+            Year | MinuteSecond => 4,
+            Microsecond | YearMonth => 6,
+            HourMinute => 5,
+            HourSecond => 7,
+            SecondMicrosecond | DayHour => 8,
+            MinuteMicrosecond | DayMinute => 10,
+            DaySecond => 12,
+            HourMicrosecond => 13,
+            DayMicrosecond => 19,
         }
     }
 
@@ -686,9 +709,29 @@ fn addtime(c: &Call, a: &[Value], env: &mut Env, sign: i64) -> Result<Value> {
 }
 
 fn format_type(c: &mut Call, env: &Env) -> Result<()> {
-    // Each pair of the format's characters makes ten at most (%W, %M: nine).
     let n = match &c.args[1].value {
-        Some(Value::Bytes(b)) => b.len() as u32 * 10,
+        Some(Value::Bytes(b)) => {
+            let format = cast::text_collation(c.arg(1), env).charset().decode_lossy(b).into_owned();
+            let mut chars = format.chars();
+            let mut n = 0;
+            while let Some(ch) = chars.next() {
+                n += if ch != '%' { 1 } else {
+                    match chars.next() {
+                        Some('M' | 'W') => 64,
+                        Some('a' | 'b') => 32,
+                        Some('D' | 'Y' | 'x' | 'X') => 4,
+                        Some('c' | 'd' | 'e' | 'h' | 'i' | 'I' | 'l' | 'm' | 'p' | 's' | 'S' | 'u' | 'U' | 'v' | 'V' | 'y') => 2,
+                        Some('H' | 'k') => 7,
+                        Some('j') => 3,
+                        Some('f') => 6,
+                        Some('r') => 11,
+                        Some('T') => 8,
+                        _ => 1,
+                    }
+                };
+            }
+            n
+        }
         _ => cast::text_width(c.arg(1)).saturating_mul(10),
     };
     c.collation = env.collation;

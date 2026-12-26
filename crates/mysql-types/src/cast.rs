@@ -533,7 +533,8 @@ pub fn text_width(t: &Type) -> u32 {
     match t.kind {
         Kind::Null => 0,
         Kind::Decimal => t.length + (t.scale > 0) as u32 + (!t.unsigned) as u32 + (t.length == t.scale as u32) as u32,
-        Kind::Bit => t.length.div_ceil(8),
+        // A computed one that is unlikely wider: -1.7976931348623157e308 has 23.
+        Kind::Double => 22,
         // A computed one counts bytes of the widest characters; a column's bytes may each be one.
         Kind::LongText if t.length != u32::MAX => t.length / t.charset().max_len(),
         _ => t.length,

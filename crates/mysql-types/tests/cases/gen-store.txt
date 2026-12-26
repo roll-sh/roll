@@ -1,1800 +1,1800 @@
-bigint unsigned <- ' 7 '	= 8 32 63 20 0	'7'	
-bigint unsigned <- '0000-00-00'	! 1265 01000 Data truncated for column 'c' at row 1
-bigint unsigned <- '1.6'	= 8 32 63 20 0	'2'	
-bigint unsigned <- '10:11:12.55'	! 1265 01000 Data truncated for column 'c' at row 1
-bigint unsigned <- '12'	= 8 32 63 20 0	'12'	
-bigint unsigned <- '12x'	! 1265 01000 Data truncated for column 'c' at row 1
-bigint unsigned <- '1969-12-31'	! 1265 01000 Data truncated for column 'c' at row 1
-bigint unsigned <- '2023-02-30'	! 1265 01000 Data truncated for column 'c' at row 1
-bigint unsigned <- '2024-00-10'	! 1265 01000 Data truncated for column 'c' at row 1
-bigint unsigned <- '5'	= 8 32 63 20 0	'5'	
-bigint unsigned <- '900:00:00'	! 1265 01000 Data truncated for column 'c' at row 1
-bigint unsigned <- '99'	= 8 32 63 20 0	'99'	
-bigint unsigned <- 'B'	! 1366 HY000 Incorrect integer value: 'B' for column 'c' at row 1
-bigint unsigned <- 'a,x'	! 1366 HY000 Incorrect integer value: 'a,x' for column 'c' at row 1
-bigint unsigned <- 'abc'	! 1366 HY000 Incorrect integer value: 'abc' for column 'c' at row 1
-bigint unsigned <- 'garbage'	! 1366 HY000 Incorrect integer value: 'garbage' for column 'c' at row 1
-bigint unsigned <- '{a}'	! 1366 HY000 Incorrect integer value: '{a}' for column 'c' at row 1
-bigint unsigned <- -1	! 1264 22003 Out of range value for column 'c' at row 1
-bigint unsigned <- -1234.5678	! 1264 22003 Out of range value for column 'c' at row 1
-bigint unsigned <- 0	= 8 32 63 20 0	'0'	
-bigint unsigned <- 1.005	= 8 32 63 20 0	'1'	
-bigint unsigned <- 1.5e0	= 8 32 63 20 0	'2'	
-bigint unsigned <- 101112	= 8 32 63 20 0	'101112'	
-bigint unsigned <- 1e40	! 1264 22003 Out of range value for column 'c' at row 1
-bigint unsigned <- 2.5e0	= 8 32 63 20 0	'2'	
-bigint unsigned <- 20240229	= 8 32 63 20 0	'20240229'	
-bigint unsigned <- cast('[1]' as json)	! 3156 22018 Invalid JSON value for CAST to INTEGER from column cast_as_json at row 1
-bigint unsigned <- timestamp'2024-02-29 13:14:15.5'	= 8 32 63 20 0	'20240229131416'	
-bigint unsigned <- true	= 8 32 63 20 0	'1'	
-bigint unsigned <- x'41'	= 8 32 63 20 0	'65'	
-bigint unsigned <- x'FF41'	= 8 32 63 20 0	'65345'	
-binary(3) <- ''	= 254 128 63 3 0	'\x00\x00\x00'	
-binary(3) <- '0000-00-00'	! 1406 22001 Data too long for column 'c' at row 1
-binary(3) <- '1.6'	= 254 128 63 3 0	'1.6'	
-binary(3) <- '12'	= 254 128 63 3 0	'12\x00'	
-binary(3) <- '1969-12-31'	! 1406 22001 Data too long for column 'c' at row 1
-binary(3) <- '2023-02-30'	! 1406 22001 Data too long for column 'c' at row 1
-binary(3) <- '2024-00-10'	! 1406 22001 Data too long for column 'c' at row 1
-binary(3) <- '2024-02-29 23:59:59.9999'	! 1406 22001 Data too long for column 'c' at row 1
-binary(3) <- '2024-02-29'	! 1406 22001 Data too long for column 'c' at row 1
-binary(3) <- '900:00:00'	! 1406 22001 Data too long for column 'c' at row 1
-binary(3) <- 'a,x'	= 254 128 63 3 0	'a,x'	
-binary(3) <- 'abc'	= 254 128 63 3 0	'abc'	
-binary(3) <- 'garbage'	! 1406 22001 Data too long for column 'c' at row 1
-binary(3) <- '{"a": 1}'	! 1406 22001 Data too long for column 'c' at row 1
-binary(3) <- '{a}'	= 254 128 63 3 0	'{a}'	
-binary(3) <- '日本'	! 1406 22001 Data too long for column 'c' at row 1
-binary(3) <- -1	= 254 128 63 3 0	'-1\x00'	
-binary(3) <- -1234.5678	! 1406 22001 Data too long for column 'c' at row 1
-binary(3) <- 0	= 254 128 63 3 0	'0\x00\x00'	
-binary(3) <- 1	= 254 128 63 3 0	'1\x00\x00'	
-binary(3) <- 1.005	! 1406 22001 Data too long for column 'c' at row 1
-binary(3) <- 1.5e0	= 254 128 63 3 0	'1.5'	
-binary(3) <- 101112	! 1406 22001 Data too long for column 'c' at row 1
-binary(3) <- 18446744073709551615	! 1406 22001 Data too long for column 'c' at row 1
-binary(3) <- 1e40	! 1406 22001 Data too long for column 'c' at row 1
-binary(3) <- 2.5e0	= 254 128 63 3 0	'2.5'	
-binary(3) <- 20240229	! 1406 22001 Data too long for column 'c' at row 1
-binary(3) <- 2155	! 1406 22001 Data too long for column 'c' at row 1
-binary(3) <- 70	= 254 128 63 3 0	'70\x00'	
-binary(3) <- 999.995	! 1406 22001 Data too long for column 'c' at row 1
-binary(3) <- cast('5' as json)	= 254 128 63 3 0	'5\x00\x00'	
-binary(3) <- cast('[1]' as json)	= 254 128 63 3 0	'[1]'	
-binary(3) <- time'10:11:12'	! 1406 22001 Data too long for column 'c' at row 1
-binary(3) <- timestamp'2024-02-29 13:14:15.5'	! 1406 22001 Data too long for column 'c' at row 1
-bit(4) <- '0000-00-00'	! 1406 22001 Data too long for column 'c' at row 1
-bit(4) <- '1.6'	! 1406 22001 Data too long for column 'c' at row 1
-bit(4) <- '10:11:12.55'	! 1406 22001 Data too long for column 'c' at row 1
-bit(4) <- '12x'	! 1406 22001 Data too long for column 'c' at row 1
-bit(4) <- '2023-02-30'	! 1406 22001 Data too long for column 'c' at row 1
-bit(4) <- '2024-00-10'	! 1406 22001 Data too long for column 'c' at row 1
-bit(4) <- '3'	! 1406 22001 Data too long for column 'c' at row 1
-bit(4) <- '5'	! 1406 22001 Data too long for column 'c' at row 1
-bit(4) <- '900:00:00'	! 1406 22001 Data too long for column 'c' at row 1
-bit(4) <- '99'	! 1406 22001 Data too long for column 'c' at row 1
-bit(4) <- 'B'	! 1406 22001 Data too long for column 'c' at row 1
-bit(4) <- 'a,x'	! 1406 22001 Data too long for column 'c' at row 1
-bit(4) <- 'abc  '	! 1406 22001 Data too long for column 'c' at row 1
-bit(4) <- 'garbage'	! 1406 22001 Data too long for column 'c' at row 1
-bit(4) <- '{"a": 1}'	! 1406 22001 Data too long for column 'c' at row 1
-bit(4) <- '{a}'	! 1406 22001 Data too long for column 'c' at row 1
-bit(4) <- 0	= 16 32 63 4 0	'\x00'	
-bit(4) <- 1	= 16 32 63 4 0	'\x01'	
-bit(4) <- 1.005	= 16 32 63 4 0	'\x01'	
-bit(4) <- 1.5e0	= 16 32 63 4 0	'\x01'	
-bit(4) <- 18446744073709551615	! 1406 22001 Data too long for column 'c' at row 1
-bit(4) <- 1e40	! 1406 22001 Data too long for column 'c' at row 1
-bit(4) <- 2.5e0	= 16 32 63 4 0	'\x02'	
-bit(4) <- 20240229	! 1406 22001 Data too long for column 'c' at row 1
-bit(4) <- 2155	! 1406 22001 Data too long for column 'c' at row 1
-bit(4) <- 300	! 1406 22001 Data too long for column 'c' at row 1
-bit(4) <- 70	! 1406 22001 Data too long for column 'c' at row 1
-bit(4) <- cast('5' as json)	! 1406 22001 Data too long for column 'c' at row 1
-bit(4) <- cast('[1]' as json)	! 1406 22001 Data too long for column 'c' at row 1
-bit(4) <- time'10:11:12'	! 1406 22001 Data too long for column 'c' at row 1
-bit(4) <- true	= 16 32 63 4 0	'\x01'	
-bit(4) <- x'FF41'	! 1406 22001 Data too long for column 'c' at row 1
-char(3) <- ''	= 254 0 255 12 0	''	
-char(3) <- '1.6'	= 254 0 255 12 0	'1.6'	
-char(3) <- '10:11:12.55'	! 1406 22001 Data too long for column 'c' at row 1
-char(3) <- '12x'	= 254 0 255 12 0	'12x'	
-char(3) <- '1969-12-31'	! 1406 22001 Data too long for column 'c' at row 1
-char(3) <- '2023-02-30'	! 1406 22001 Data too long for column 'c' at row 1
-char(3) <- '2024-00-10'	! 1406 22001 Data too long for column 'c' at row 1
-char(3) <- '2024-02-29 23:59:59.9999'	! 1406 22001 Data too long for column 'c' at row 1
-char(3) <- '2024-02-29'	! 1406 22001 Data too long for column 'c' at row 1
-char(3) <- '5'	= 254 0 255 12 0	'5'	
-char(3) <- '99'	= 254 0 255 12 0	'99'	
-char(3) <- 'B'	= 254 0 255 12 0	'B'	
-char(3) <- 'a,c'	= 254 0 255 12 0	'a,c'	
-char(3) <- 'a,x'	= 254 0 255 12 0	'a,x'	
-char(3) <- 'abc  '	= 254 0 255 12 0	'abc'	
-char(3) <- 'abc'	= 254 0 255 12 0	'abc'	
-char(3) <- 'abcd'	! 1406 22001 Data too long for column 'c' at row 1
-char(3) <- 'garbage'	! 1406 22001 Data too long for column 'c' at row 1
-char(3) <- '{"a": 1}'	! 1406 22001 Data too long for column 'c' at row 1
-char(3) <- '{a}'	= 254 0 255 12 0	'{a}'	
-char(3) <- 1	= 254 0 255 12 0	'1'	
-char(3) <- 1.005	! 1406 22001 Data too long for column 'c' at row 1
-char(3) <- 1.5e0	= 254 0 255 12 0	'1.5'	
-char(3) <- 101112	! 1406 22001 Data too long for column 'c' at row 1
-char(3) <- 18446744073709551615	! 1406 22001 Data too long for column 'c' at row 1
-char(3) <- 1e40	! 1406 22001 Data too long for column 'c' at row 1
-char(3) <- 20240229	! 1406 22001 Data too long for column 'c' at row 1
-char(3) <- 2155	! 1406 22001 Data too long for column 'c' at row 1
-char(3) <- 300	= 254 0 255 12 0	'300'	
-char(3) <- 70	= 254 0 255 12 0	'70'	
-char(3) <- 999.995	! 1406 22001 Data too long for column 'c' at row 1
-char(3) <- cast('5' as json)	= 254 0 255 12 0	'5'	
-char(3) <- cast('[1]' as json)	= 254 0 255 12 0	'[1]'	
-char(3) <- time'10:11:12'	! 1406 22001 Data too long for column 'c' at row 1
-char(3) <- timestamp'2024-02-29 13:14:15.5'	! 1406 22001 Data too long for column 'c' at row 1
-char(3) <- x'FF41'	! 1366 HY000 Incorrect string value: '\\xFFA' for column 'c' at row 1
-date <- ' 7 '	! 1292 22007 Incorrect date value: ' 7 ' for column 'c' at row 1
-date <- ''	! 1292 22007 Incorrect date value: '' for column 'c' at row 1
-date <- '10:11:12.55'	! 1292 22007 Incorrect date value: '10:11:12.55' for column 'c' at row 1
-date <- '12'	! 1292 22007 Incorrect date value: '12' for column 'c' at row 1
-date <- '12x'	! 1292 22007 Incorrect date value: '12x' for column 'c' at row 1
-date <- '2023-02-30'	! 1292 22007 Incorrect date value: '2023-02-30' for column 'c' at row 1
-date <- '2024-00-10'	! 1292 22007 Incorrect date value: '2024-00-10' for column 'c' at row 1
-date <- '2024-02-29 23:59:59.9999'	= 10 128 63 10 0	'2024-03-01'	
-date <- '2024-02-29'	= 10 128 63 10 0	'2024-02-29'	
-date <- '3'	! 1292 22007 Incorrect date value: '3' for column 'c' at row 1
-date <- '5'	! 1292 22007 Incorrect date value: '5' for column 'c' at row 1
-date <- '900:00:00'	! 1292 22007 Incorrect date value: '900:00:00' for column 'c' at row 1
-date <- 'B'	! 1292 22007 Incorrect date value: 'B' for column 'c' at row 1
-date <- 'a,c'	! 1292 22007 Incorrect date value: 'a,c' for column 'c' at row 1
-date <- 'a,x'	! 1292 22007 Incorrect date value: 'a,x' for column 'c' at row 1
-date <- 'abc  '	! 1292 22007 Incorrect date value: 'abc  ' for column 'c' at row 1
-date <- 'abc'	! 1292 22007 Incorrect date value: 'abc' for column 'c' at row 1
-date <- 'abcd'	! 1292 22007 Incorrect date value: 'abcd' for column 'c' at row 1
-date <- 'garbage'	! 1292 22007 Incorrect date value: 'garbage' for column 'c' at row 1
-date <- '日本'	! 1292 22007 Incorrect date value: '\xe6\x97\xa5\xe6\x9c\xac' for column 'c' at row 1
-date <- -1234.5678	! 1292 22007 Incorrect date value: '-1234.5678' for column 'c' at row 1
-date <- 0	! 1292 22007 Incorrect date value: '0' for column 'c' at row 1
-date <- 1	! 1292 22007 Incorrect date value: '1' for column 'c' at row 1
-date <- 1.005	! 1292 22007 Incorrect date value: '1.005' for column 'c' at row 1
-date <- 1.5e0	! 1292 22007 Incorrect date value: '1.5' for column 'c' at row 1
-date <- 101112	= 10 128 63 10 0	'2010-11-12'	
-date <- 18446744073709551615	! 1292 22007 Incorrect date value: '18446744073709551615' for column 'c' at row 1
-date <- 1e40	! 1292 22007 Incorrect date value: '1e40' for column 'c' at row 1
-date <- 20240229	= 10 128 63 10 0	'2024-02-29'	
-date <- 2155	! 1292 22007 Incorrect date value: '2155' for column 'c' at row 1
-date <- 300	! 1292 22007 Incorrect date value: '300' for column 'c' at row 1
-date <- 999.995	! 1292 22007 Incorrect date value: '999.995' for column 'c' at row 1
-date <- cast('[1]' as json)	! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column cast_as_json at row 1
-date <- timestamp'2024-02-29 13:14:15.5'	= 10 128 63 10 0	'2024-02-29'	Note 1292 Incorrect date value: '2024-02-29 13:14:16' for column 'c' at row 1
-date <- x'41'	! 1292 22007 Incorrect date value: 'A' for column 'c' at row 1
-date <- x'FF41'	! 1292 22007 Incorrect date value: '\\xFFA' for column 'c' at row 1
-datetime <- ' 7 '	! 1292 22007 Incorrect datetime value: ' 7 ' for column 'c' at row 1
-datetime <- ''	! 1292 22007 Incorrect datetime value: '' for column 'c' at row 1
-datetime <- '0000-00-00'	! 1292 22007 Incorrect datetime value: '0000-00-00' for column 'c' at row 1
-datetime <- '1.6'	! 1292 22007 Incorrect datetime value: '1.6' for column 'c' at row 1
-datetime <- '12'	! 1292 22007 Incorrect datetime value: '12' for column 'c' at row 1
-datetime <- '1969-12-31'	= 12 128 63 19 0	'1969-12-31 00:00:00'	
-datetime <- '2024-00-10'	! 1292 22007 Incorrect datetime value: '2024-00-10' for column 'c' at row 1
-datetime <- '2024-02-29 23:59:59.9999'	= 12 128 63 19 0	'2024-03-01 00:00:00'	
-datetime <- '2024-02-29'	= 12 128 63 19 0	'2024-02-29 00:00:00'	
-datetime <- '5'	! 1292 22007 Incorrect datetime value: '5' for column 'c' at row 1
-datetime <- '99'	! 1292 22007 Incorrect datetime value: '99' for column 'c' at row 1
-datetime <- 'a,c'	! 1292 22007 Incorrect datetime value: 'a,c' for column 'c' at row 1
-datetime <- 'a,x'	! 1292 22007 Incorrect datetime value: 'a,x' for column 'c' at row 1
-datetime <- 'abc  '	! 1292 22007 Incorrect datetime value: 'abc  ' for column 'c' at row 1
-datetime <- '{"a": 1}'	! 1292 22007 Incorrect datetime value: '{"a": 1}' for column 'c' at row 1
-datetime <- '{a}'	! 1292 22007 Incorrect datetime value: '{a}' for column 'c' at row 1
-datetime <- '日本'	! 1292 22007 Incorrect datetime value: '\xe6\x97\xa5\xe6\x9c\xac' for column 'c' at row 1
-datetime <- -1	! 1292 22007 Incorrect datetime value: '-1' for column 'c' at row 1
-datetime <- 1	! 1292 22007 Incorrect datetime value: '1' for column 'c' at row 1
-datetime <- 1.005	! 1292 22007 Incorrect datetime value: '1.005' for column 'c' at row 1
-datetime <- 1.5e0	! 1292 22007 Incorrect datetime value: '1.5' for column 'c' at row 1
-datetime <- 101112	= 12 128 63 19 0	'2010-11-12 00:00:00'	
-datetime <- 18446744073709551615	! 1292 22007 Incorrect datetime value: '18446744073709551615' for column 'c' at row 1
-datetime <- 1e40	! 1292 22007 Incorrect datetime value: '1e40' for column 'c' at row 1
-datetime <- 2.5e0	! 1292 22007 Incorrect datetime value: '2.5' for column 'c' at row 1
-datetime <- 20240229	= 12 128 63 19 0	'2024-02-29 00:00:00'	
-datetime <- 2155	! 1292 22007 Incorrect datetime value: '2155' for column 'c' at row 1
-datetime <- 300	! 1292 22007 Incorrect datetime value: '300' for column 'c' at row 1
-datetime <- 70	! 1292 22007 Incorrect datetime value: '70' for column 'c' at row 1
-datetime <- cast('[1]' as json)	! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column cast_as_json at row 1
-datetime <- time'10:11:12'	= 12 128 63 19 0	'2024-02-29 10:11:12'	
-datetime <- x'41'	! 1292 22007 Incorrect datetime value: 'A' for column 'c' at row 1
-datetime <- x'FF41'	! 1292 22007 Incorrect datetime value: '\\xFFA' for column 'c' at row 1
-datetime(3) <- ' 7 '	! 1292 22007 Incorrect datetime value: ' 7 ' for column 'c' at row 1
-datetime(3) <- ''	! 1292 22007 Incorrect datetime value: '' for column 'c' at row 1
-datetime(3) <- '0000-00-00'	! 1292 22007 Incorrect datetime value: '0000-00-00' for column 'c' at row 1
-datetime(3) <- '1.6'	! 1292 22007 Incorrect datetime value: '1.6' for column 'c' at row 1
-datetime(3) <- '12'	! 1292 22007 Incorrect datetime value: '12' for column 'c' at row 1
-datetime(3) <- '1969-12-31'	= 12 128 63 23 3	'1969-12-31 00:00:00.000'	
-datetime(3) <- '2023-02-30'	! 1292 22007 Incorrect datetime value: '2023-02-30' for column 'c' at row 1
-datetime(3) <- '2024-02-29 23:59:59.9999'	= 12 128 63 23 3	'2024-03-01 00:00:00.000'	
-datetime(3) <- '2024-02-29'	= 12 128 63 23 3	'2024-02-29 00:00:00.000'	
-datetime(3) <- '3'	! 1292 22007 Incorrect datetime value: '3' for column 'c' at row 1
-datetime(3) <- '5'	! 1292 22007 Incorrect datetime value: '5' for column 'c' at row 1
-datetime(3) <- '900:00:00'	! 1292 22007 Incorrect datetime value: '900:00:00' for column 'c' at row 1
-datetime(3) <- '99'	! 1292 22007 Incorrect datetime value: '99' for column 'c' at row 1
-datetime(3) <- 'B'	! 1292 22007 Incorrect datetime value: 'B' for column 'c' at row 1
-datetime(3) <- 'a,c'	! 1292 22007 Incorrect datetime value: 'a,c' for column 'c' at row 1
-datetime(3) <- 'a,x'	! 1292 22007 Incorrect datetime value: 'a,x' for column 'c' at row 1
-datetime(3) <- 'abc  '	! 1292 22007 Incorrect datetime value: 'abc  ' for column 'c' at row 1
-datetime(3) <- 'abcd'	! 1292 22007 Incorrect datetime value: 'abcd' for column 'c' at row 1
-datetime(3) <- 'garbage'	! 1292 22007 Incorrect datetime value: 'garbage' for column 'c' at row 1
-datetime(3) <- '{"a": 1}'	! 1292 22007 Incorrect datetime value: '{"a": 1}' for column 'c' at row 1
-datetime(3) <- '{a}'	! 1292 22007 Incorrect datetime value: '{a}' for column 'c' at row 1
-datetime(3) <- '日本'	! 1292 22007 Incorrect datetime value: '\xe6\x97\xa5\xe6\x9c\xac' for column 'c' at row 1
-datetime(3) <- -1	! 1292 22007 Incorrect datetime value: '-1' for column 'c' at row 1
-datetime(3) <- -1234.5678	! 1292 22007 Incorrect datetime value: '-1234.5678' for column 'c' at row 1
-datetime(3) <- 0	! 1292 22007 Incorrect datetime value: '0' for column 'c' at row 1
-datetime(3) <- 1	! 1292 22007 Incorrect datetime value: '1' for column 'c' at row 1
-datetime(3) <- 101112	= 12 128 63 23 3	'2010-11-12 00:00:00.000'	
-datetime(3) <- 18446744073709551615	! 1292 22007 Incorrect datetime value: '18446744073709551615' for column 'c' at row 1
-datetime(3) <- 1e40	! 1292 22007 Incorrect datetime value: '1e40' for column 'c' at row 1
-datetime(3) <- 2.5e0	! 1292 22007 Incorrect datetime value: '2.5' for column 'c' at row 1
-datetime(3) <- 2155	! 1292 22007 Incorrect datetime value: '2155' for column 'c' at row 1
-datetime(3) <- 999.995	! 1292 22007 Incorrect datetime value: '999.995' for column 'c' at row 1
-datetime(3) <- cast('[1]' as json)	! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column cast_as_json at row 1
-datetime(3) <- time'10:11:12'	= 12 128 63 23 3	'2024-02-29 10:11:12.000'	
-datetime(3) <- x'41'	! 1292 22007 Incorrect datetime value: 'A' for column 'c' at row 1
-decimal(5,2) <- ' 7 '	= 246 0 63 7 2	'7.00'	
-decimal(5,2) <- ''	! 1366 HY000 Incorrect decimal value: '' for column 'c' at row 1
-decimal(5,2) <- '1.6'	= 246 0 63 7 2	'1.60'	
-decimal(5,2) <- '10:11:12.55'	! 1366 HY000 Incorrect decimal value: '10:11:12.55' for column 'c' at row 1
-decimal(5,2) <- '12'	= 246 0 63 7 2	'12.00'	
-decimal(5,2) <- '1969-12-31'	! 1366 HY000 Incorrect decimal value: '1969-12-31' for column 'c' at row 1
-decimal(5,2) <- '2023-02-30'	! 1366 HY000 Incorrect decimal value: '2023-02-30' for column 'c' at row 1
-decimal(5,2) <- '2024-00-10'	! 1366 HY000 Incorrect decimal value: '2024-00-10' for column 'c' at row 1
-decimal(5,2) <- '2024-02-29 23:59:59.9999'	! 1366 HY000 Incorrect decimal value: '2024-02-29 23:59:59.9999' for column 'c' at row 1
-decimal(5,2) <- '2024-02-29'	! 1366 HY000 Incorrect decimal value: '2024-02-29' for column 'c' at row 1
-decimal(5,2) <- '3'	= 246 0 63 7 2	'3.00'	
-decimal(5,2) <- '5'	= 246 0 63 7 2	'5.00'	
-decimal(5,2) <- '900:00:00'	! 1366 HY000 Incorrect decimal value: '900:00:00' for column 'c' at row 1
-decimal(5,2) <- '99'	= 246 0 63 7 2	'99.00'	
-decimal(5,2) <- 'B'	! 1366 HY000 Incorrect decimal value: 'B' for column 'c' at row 1
-decimal(5,2) <- 'a,x'	! 1366 HY000 Incorrect decimal value: 'a,x' for column 'c' at row 1
-decimal(5,2) <- 'abc'	! 1366 HY000 Incorrect decimal value: 'abc' for column 'c' at row 1
-decimal(5,2) <- 'abcd'	! 1366 HY000 Incorrect decimal value: 'abcd' for column 'c' at row 1
-decimal(5,2) <- '{"a": 1}'	! 1366 HY000 Incorrect decimal value: '{"a": 1}' for column 'c' at row 1
-decimal(5,2) <- '{a}'	! 1366 HY000 Incorrect decimal value: '{a}' for column 'c' at row 1
-decimal(5,2) <- '日本'	! 1366 HY000 Incorrect decimal value: '\xe6\x97\xa5\xe6\x9c\xac' for column 'c' at row 1
-decimal(5,2) <- -1	= 246 0 63 7 2	'-1.00'	
-decimal(5,2) <- -1234.5678	! 1264 22003 Out of range value for column 'c' at row 1
-decimal(5,2) <- 0	= 246 0 63 7 2	'0.00'	
-decimal(5,2) <- 1	= 246 0 63 7 2	'1.00'	
-decimal(5,2) <- 1.005	= 246 0 63 7 2	'1.01'	Note 1265 Data truncated for column 'c' at row 1
-decimal(5,2) <- 1.5e0	= 246 0 63 7 2	'1.50'	
-decimal(5,2) <- 1e40	! 1264 22003 Out of range value for column 'c' at row 1
-decimal(5,2) <- 2.5e0	= 246 0 63 7 2	'2.50'	
-decimal(5,2) <- 2155	! 1264 22003 Out of range value for column 'c' at row 1
-decimal(5,2) <- 300	= 246 0 63 7 2	'300.00'	
-decimal(5,2) <- 70	= 246 0 63 7 2	'70.00'	
-decimal(5,2) <- 999.995	! 1264 22003 Out of range value for column 'c' at row 1
-decimal(5,2) <- cast('5' as json)	= 246 0 63 7 2	'5.00'	
-decimal(5,2) <- cast('[1]' as json)	! 3156 22018 Invalid JSON value for CAST to DECIMAL from column cast_as_json at row 1
-decimal(5,2) <- time'10:11:12'	! 1264 22003 Out of range value for column 'c' at row 1
-decimal(5,2) <- true	= 246 0 63 7 2	'1.00'	
-decimal(5,2) <- x'FF41'	! 1264 22003 Out of range value for column 'c' at row 1
-decimal(5,2) unsigned <- '0000-00-00'	! 1366 HY000 Incorrect decimal value: '0000-00-00' for column 'c' at row 1
-decimal(5,2) unsigned <- '1.6'	= 246 32 63 6 2	'1.60'	
-decimal(5,2) unsigned <- '10:11:12.55'	! 1366 HY000 Incorrect decimal value: '10:11:12.55' for column 'c' at row 1
-decimal(5,2) unsigned <- '12'	= 246 32 63 6 2	'12.00'	
-decimal(5,2) unsigned <- '12x'	! 1366 HY000 Incorrect decimal value: '12x' for column 'c' at row 1
-decimal(5,2) unsigned <- '1969-12-31'	! 1366 HY000 Incorrect decimal value: '1969-12-31' for column 'c' at row 1
-decimal(5,2) unsigned <- '2023-02-30'	! 1366 HY000 Incorrect decimal value: '2023-02-30' for column 'c' at row 1
-decimal(5,2) unsigned <- '2024-00-10'	! 1366 HY000 Incorrect decimal value: '2024-00-10' for column 'c' at row 1
-decimal(5,2) unsigned <- '2024-02-29 23:59:59.9999'	! 1366 HY000 Incorrect decimal value: '2024-02-29 23:59:59.9999' for column 'c' at row 1
-decimal(5,2) unsigned <- '2024-02-29'	! 1366 HY000 Incorrect decimal value: '2024-02-29' for column 'c' at row 1
-decimal(5,2) unsigned <- '3'	= 246 32 63 6 2	'3.00'	
-decimal(5,2) unsigned <- '900:00:00'	! 1366 HY000 Incorrect decimal value: '900:00:00' for column 'c' at row 1
-decimal(5,2) unsigned <- '99'	= 246 32 63 6 2	'99.00'	
-decimal(5,2) unsigned <- 'a,c'	! 1366 HY000 Incorrect decimal value: 'a,c' for column 'c' at row 1
-decimal(5,2) unsigned <- 'abc  '	! 1366 HY000 Incorrect decimal value: 'abc  ' for column 'c' at row 1
-decimal(5,2) unsigned <- 'abc'	! 1366 HY000 Incorrect decimal value: 'abc' for column 'c' at row 1
-decimal(5,2) unsigned <- 'abcd'	! 1366 HY000 Incorrect decimal value: 'abcd' for column 'c' at row 1
-decimal(5,2) unsigned <- 'garbage'	! 1366 HY000 Incorrect decimal value: 'garbage' for column 'c' at row 1
-decimal(5,2) unsigned <- '{"a": 1}'	! 1366 HY000 Incorrect decimal value: '{"a": 1}' for column 'c' at row 1
-decimal(5,2) unsigned <- '{a}'	! 1366 HY000 Incorrect decimal value: '{a}' for column 'c' at row 1
-decimal(5,2) unsigned <- '日本'	! 1366 HY000 Incorrect decimal value: '\xe6\x97\xa5\xe6\x9c\xac' for column 'c' at row 1
-decimal(5,2) unsigned <- -1	! 1264 22003 Out of range value for column 'c' at row 1
-decimal(5,2) unsigned <- 0	= 246 32 63 6 2	'0.00'	
-decimal(5,2) unsigned <- 1	= 246 32 63 6 2	'1.00'	
-decimal(5,2) unsigned <- 1.005	= 246 32 63 6 2	'1.01'	Note 1265 Data truncated for column 'c' at row 1
-decimal(5,2) unsigned <- 101112	! 1264 22003 Out of range value for column 'c' at row 1
-decimal(5,2) unsigned <- 18446744073709551615	! 1264 22003 Out of range value for column 'c' at row 1
-decimal(5,2) unsigned <- 2.5e0	= 246 32 63 6 2	'2.50'	
-decimal(5,2) unsigned <- cast('5' as json)	= 246 32 63 6 2	'5.00'	
-decimal(5,2) unsigned <- cast('[1]' as json)	! 3156 22018 Invalid JSON value for CAST to DECIMAL from column cast_as_json at row 1
-decimal(5,2) unsigned <- time'10:11:12'	! 1264 22003 Out of range value for column 'c' at row 1
-decimal(5,2) unsigned <- timestamp'2024-02-29 13:14:15.5'	! 1264 22003 Out of range value for column 'c' at row 1
-decimal(5,2) unsigned <- x'41'	= 246 32 63 6 2	'65.00'	
-decimal(5,2) unsigned <- x'FF41'	! 1264 22003 Out of range value for column 'c' at row 1
-double <- ' 7 '	= 5 0 63 22 31	'7'	
-double <- ''	! 1265 01000 Data truncated for column 'c' at row 1
-double <- '0000-00-00'	! 1265 01000 Data truncated for column 'c' at row 1
-double <- '1.6'	= 5 0 63 22 31	'1.6'	
-double <- '12x'	! 1265 01000 Data truncated for column 'c' at row 1
-double <- '1969-12-31'	! 1265 01000 Data truncated for column 'c' at row 1
-double <- '2023-02-30'	! 1265 01000 Data truncated for column 'c' at row 1
-double <- '2024-00-10'	! 1265 01000 Data truncated for column 'c' at row 1
-double <- '2024-02-29 23:59:59.9999'	! 1265 01000 Data truncated for column 'c' at row 1
-double <- '2024-02-29'	! 1265 01000 Data truncated for column 'c' at row 1
-double <- '3'	= 5 0 63 22 31	'3'	
-double <- '5'	= 5 0 63 22 31	'5'	
-double <- '900:00:00'	! 1265 01000 Data truncated for column 'c' at row 1
-double <- '99'	= 5 0 63 22 31	'99'	
-double <- 'B'	! 1265 01000 Data truncated for column 'c' at row 1
-double <- 'a,c'	! 1265 01000 Data truncated for column 'c' at row 1
-double <- 'a,x'	! 1265 01000 Data truncated for column 'c' at row 1
-double <- 'abc  '	! 1265 01000 Data truncated for column 'c' at row 1
-double <- 'abc'	! 1265 01000 Data truncated for column 'c' at row 1
-double <- 'abcd'	! 1265 01000 Data truncated for column 'c' at row 1
-double <- 'garbage'	! 1265 01000 Data truncated for column 'c' at row 1
-double <- '{"a": 1}'	! 1265 01000 Data truncated for column 'c' at row 1
-double <- '{a}'	! 1265 01000 Data truncated for column 'c' at row 1
-double <- '日本'	! 1265 01000 Data truncated for column 'c' at row 1
-double <- -1	= 5 0 63 22 31	'-1'	
-double <- 0	= 5 0 63 22 31	'0'	
-double <- 1	= 5 0 63 22 31	'1'	
-double <- 1.005	= 5 0 63 22 31	'1.005'	
-double <- 1.5e0	= 5 0 63 22 31	'1.5'	
-double <- 101112	= 5 0 63 22 31	'101112'	
-double <- 1e40	= 5 0 63 22 31	'1e40'	
-double <- 2.5e0	= 5 0 63 22 31	'2.5'	
-double <- 20240229	= 5 0 63 22 31	'20240229'	
-double <- 2155	= 5 0 63 22 31	'2155'	
-double <- 300	= 5 0 63 22 31	'300'	
-double <- 999.995	= 5 0 63 22 31	'999.995'	
-double <- cast('5' as json)	= 5 0 63 22 31	'5'	
-double <- cast('[1]' as json)	! 3156 22018 Invalid JSON value for CAST to DOUBLE from column cast_as_json at row 1
-double <- time'10:11:12'	= 5 0 63 22 31	'101112'	
-double <- true	= 5 0 63 22 31	'1'	
-double <- x'41'	= 5 0 63 22 31	'65'	
-double <- x'FF41'	= 5 0 63 22 31	'65345'	
-double(5,2) <- ' 7 '	= 5 0 63 5 2	'7.00'	
-double(5,2) <- '0000-00-00'	! 1265 01000 Data truncated for column 'c' at row 1
-double(5,2) <- '1.6'	= 5 0 63 5 2	'1.60'	
-double(5,2) <- '10:11:12.55'	! 1265 01000 Data truncated for column 'c' at row 1
-double(5,2) <- '12'	= 5 0 63 5 2	'12.00'	
-double(5,2) <- '12x'	! 1265 01000 Data truncated for column 'c' at row 1
-double(5,2) <- '2024-02-29 23:59:59.9999'	! 1265 01000 Data truncated for column 'c' at row 1
-double(5,2) <- '2024-02-29'	! 1265 01000 Data truncated for column 'c' at row 1
-double(5,2) <- '5'	= 5 0 63 5 2	'5.00'	
-double(5,2) <- '99'	= 5 0 63 5 2	'99.00'	
-double(5,2) <- 'B'	! 1265 01000 Data truncated for column 'c' at row 1
-double(5,2) <- 'a,c'	! 1265 01000 Data truncated for column 'c' at row 1
-double(5,2) <- 'a,x'	! 1265 01000 Data truncated for column 'c' at row 1
-double(5,2) <- 'abc  '	! 1265 01000 Data truncated for column 'c' at row 1
-double(5,2) <- 'abcd'	! 1265 01000 Data truncated for column 'c' at row 1
-double(5,2) <- 'garbage'	! 1265 01000 Data truncated for column 'c' at row 1
-double(5,2) <- '{"a": 1}'	! 1265 01000 Data truncated for column 'c' at row 1
-double(5,2) <- '{a}'	! 1265 01000 Data truncated for column 'c' at row 1
-double(5,2) <- '日本'	! 1265 01000 Data truncated for column 'c' at row 1
-double(5,2) <- -1234.5678	! 1264 22003 Out of range value for column 'c' at row 1
-double(5,2) <- 0	= 5 0 63 5 2	'0.00'	
-double(5,2) <- 1	= 5 0 63 5 2	'1.00'	
-double(5,2) <- 1.5e0	= 5 0 63 5 2	'1.50'	
-double(5,2) <- 101112	! 1264 22003 Out of range value for column 'c' at row 1
-double(5,2) <- 1e40	! 1264 22003 Out of range value for column 'c' at row 1
-double(5,2) <- 2.5e0	= 5 0 63 5 2	'2.50'	
-double(5,2) <- 20240229	! 1264 22003 Out of range value for column 'c' at row 1
-double(5,2) <- 2155	! 1264 22003 Out of range value for column 'c' at row 1
-double(5,2) <- 300	= 5 0 63 5 2	'300.00'	
-double(5,2) <- 70	= 5 0 63 5 2	'70.00'	
-double(5,2) <- 999.995	! 1264 22003 Out of range value for column 'c' at row 1
-double(5,2) <- time'10:11:12'	! 1264 22003 Out of range value for column 'c' at row 1
-double(5,2) <- true	= 5 0 63 5 2	'1.00'	
-enum('a','b','3') <- ' 7 '	! 1265 01000 Data truncated for column 'c' at row 1
-enum('a','b','3') <- ''	! 1265 01000 Data truncated for column 'c' at row 1
-enum('a','b','3') <- '0000-00-00'	! 1265 01000 Data truncated for column 'c' at row 1
-enum('a','b','3') <- '10:11:12.55'	! 1265 01000 Data truncated for column 'c' at row 1
-enum('a','b','3') <- '12'	! 1265 01000 Data truncated for column 'c' at row 1
-enum('a','b','3') <- '12x'	! 1265 01000 Data truncated for column 'c' at row 1
-enum('a','b','3') <- '1969-12-31'	! 1265 01000 Data truncated for column 'c' at row 1
-enum('a','b','3') <- '2023-02-30'	! 1265 01000 Data truncated for column 'c' at row 1
-enum('a','b','3') <- '2024-00-10'	! 1265 01000 Data truncated for column 'c' at row 1
-enum('a','b','3') <- '2024-02-29 23:59:59.9999'	! 1265 01000 Data truncated for column 'c' at row 1
-enum('a','b','3') <- '2024-02-29'	! 1265 01000 Data truncated for column 'c' at row 1
-enum('a','b','3') <- '3'	= 254 256 255 4 0	'3'	
-enum('a','b','3') <- '5'	! 1265 01000 Data truncated for column 'c' at row 1
-enum('a','b','3') <- '900:00:00'	! 1265 01000 Data truncated for column 'c' at row 1
-enum('a','b','3') <- '99'	! 1265 01000 Data truncated for column 'c' at row 1
-enum('a','b','3') <- 'a,c'	! 1265 01000 Data truncated for column 'c' at row 1
-enum('a','b','3') <- 'a,x'	! 1265 01000 Data truncated for column 'c' at row 1
-enum('a','b','3') <- 'abc  '	! 1265 01000 Data truncated for column 'c' at row 1
-enum('a','b','3') <- 'abc'	! 1265 01000 Data truncated for column 'c' at row 1
-enum('a','b','3') <- '{"a": 1}'	! 1265 01000 Data truncated for column 'c' at row 1
-enum('a','b','3') <- '{a}'	! 1265 01000 Data truncated for column 'c' at row 1
-enum('a','b','3') <- '日本'	! 1265 01000 Data truncated for column 'c' at row 1
-enum('a','b','3') <- -1	! 1265 01000 Data truncated for column 'c' at row 1
-enum('a','b','3') <- -1234.5678	! 1265 01000 Data truncated for column 'c' at row 1
-enum('a','b','3') <- 0	! 1265 01000 Data truncated for column 'c' at row 1
-enum('a','b','3') <- 1.5e0	= 254 256 255 4 0	'a'	
-enum('a','b','3') <- 101112	! 1265 01000 Data truncated for column 'c' at row 1
-enum('a','b','3') <- 18446744073709551615	! 1265 01000 Data truncated for column 'c' at row 1
-enum('a','b','3') <- 1e40	! 1265 01000 Data truncated for column 'c' at row 1
-enum('a','b','3') <- 20240229	! 1265 01000 Data truncated for column 'c' at row 1
-enum('a','b','3') <- 2155	! 1265 01000 Data truncated for column 'c' at row 1
-enum('a','b','3') <- 300	! 1265 01000 Data truncated for column 'c' at row 1
-enum('a','b','3') <- 70	! 1265 01000 Data truncated for column 'c' at row 1
-enum('a','b','3') <- 999.995	! 1265 01000 Data truncated for column 'c' at row 1
-enum('a','b','3') <- timestamp'2024-02-29 13:14:15.5'	! 1265 01000 Data truncated for column 'c' at row 1
-enum('a','b','3') <- true	= 254 256 255 4 0	'a'	
-enum('a','b','3') <- x'41'	= 254 256 255 4 0	'a'	
-float <- ' 7 '	= 4 0 63 12 31	'7'	
-float <- ''	! 1265 01000 Data truncated for column 'c' at row 1
-float <- '1.6'	= 4 0 63 12 31	'1.6'	
-float <- '10:11:12.55'	! 1265 01000 Data truncated for column 'c' at row 1
-float <- '12'	= 4 0 63 12 31	'12'	
-float <- '12x'	! 1265 01000 Data truncated for column 'c' at row 1
-float <- '1969-12-31'	! 1265 01000 Data truncated for column 'c' at row 1
-float <- '2024-00-10'	! 1265 01000 Data truncated for column 'c' at row 1
-float <- '2024-02-29 23:59:59.9999'	! 1265 01000 Data truncated for column 'c' at row 1
-float <- '2024-02-29'	! 1265 01000 Data truncated for column 'c' at row 1
-float <- '5'	= 4 0 63 12 31	'5'	
-float <- '900:00:00'	! 1265 01000 Data truncated for column 'c' at row 1
-float <- '99'	= 4 0 63 12 31	'99'	
-float <- 'B'	! 1265 01000 Data truncated for column 'c' at row 1
-float <- 'a,x'	! 1265 01000 Data truncated for column 'c' at row 1
-float <- 'abc  '	! 1265 01000 Data truncated for column 'c' at row 1
-float <- 'abc'	! 1265 01000 Data truncated for column 'c' at row 1
-float <- '{"a": 1}'	! 1265 01000 Data truncated for column 'c' at row 1
-float <- '{a}'	! 1265 01000 Data truncated for column 'c' at row 1
-float <- '日本'	! 1265 01000 Data truncated for column 'c' at row 1
-float <- -1234.5678	= 4 0 63 12 31	'-1234.57'	
-float <- 1.005	= 4 0 63 12 31	'1.005'	
-float <- 18446744073709551615	= 4 0 63 12 31	'1.84467e19'	
-float <- 2.5e0	= 4 0 63 12 31	'2.5'	
-float <- 20240229	= 4 0 63 12 31	'20240200'	
-float <- 2155	= 4 0 63 12 31	'2155'	
-float <- 300	= 4 0 63 12 31	'300'	
-float <- true	= 4 0 63 12 31	'1'	
-float <- x'41'	= 4 0 63 12 31	'65'	
-float <- x'FF41'	= 4 0 63 12 31	'65345'	
-int <- ' 7 '	= 3 0 63 11 0	'7'	
-int <- '0000-00-00'	! 1265 01000 Data truncated for column 'c' at row 1
-int <- '1.6'	= 3 0 63 11 0	'2'	
-int <- '10:11:12.55'	! 1265 01000 Data truncated for column 'c' at row 1
-int <- '12'	= 3 0 63 11 0	'12'	
-int <- '1969-12-31'	! 1265 01000 Data truncated for column 'c' at row 1
-int <- '2023-02-30'	! 1265 01000 Data truncated for column 'c' at row 1
-int <- '2024-00-10'	! 1265 01000 Data truncated for column 'c' at row 1
-int <- '2024-02-29'	! 1265 01000 Data truncated for column 'c' at row 1
-int <- '3'	= 3 0 63 11 0	'3'	
-int <- '5'	= 3 0 63 11 0	'5'	
-int <- '900:00:00'	! 1265 01000 Data truncated for column 'c' at row 1
-int <- '99'	= 3 0 63 11 0	'99'	
-int <- 'B'	! 1366 HY000 Incorrect integer value: 'B' for column 'c' at row 1
-int <- 'a,c'	! 1366 HY000 Incorrect integer value: 'a,c' for column 'c' at row 1
-int <- 'a,x'	! 1366 HY000 Incorrect integer value: 'a,x' for column 'c' at row 1
-int <- 'abc  '	! 1366 HY000 Incorrect integer value: 'abc  ' for column 'c' at row 1
-int <- 'abc'	! 1366 HY000 Incorrect integer value: 'abc' for column 'c' at row 1
-int <- '日本'	! 1366 HY000 Incorrect integer value: '\xe6\x97\xa5\xe6\x9c\xac' for column 'c' at row 1
-int <- -1234.5678	= 3 0 63 11 0	'-1235'	
-int <- 0	= 3 0 63 11 0	'0'	
-int <- 1	= 3 0 63 11 0	'1'	
-int <- 1.005	= 3 0 63 11 0	'1'	
-int <- 101112	= 3 0 63 11 0	'101112'	
-int <- 2.5e0	= 3 0 63 11 0	'2'	
-int <- 20240229	= 3 0 63 11 0	'20240229'	
-int <- 300	= 3 0 63 11 0	'300'	
-int <- cast('5' as json)	= 3 0 63 11 0	'5'	
-int <- cast('[1]' as json)	! 3156 22018 Invalid JSON value for CAST to INTEGER from column cast_as_json at row 1
-int <- time'10:11:12'	= 3 0 63 11 0	'101112'	
-int <- timestamp'2024-02-29 13:14:15.5'	! 1264 22003 Out of range value for column 'c' at row 1
-int <- true	= 3 0 63 11 0	'1'	
-int <- x'41'	= 3 0 63 11 0	'65'	
-int <- x'FF41'	= 3 0 63 11 0	'65345'	
-json <- '1.6'	= 245 144 63 4294967295 0	'1.6'	
-json <- '10:11:12.55'	! 3140 22032 Invalid JSON text: "The document root must not be followed by other values." at position 2 in value for column 't.c'.
-json <- '12'	= 245 144 63 4294967295 0	'12'	
-json <- '1969-12-31'	! 3140 22032 Invalid JSON text: "The document root must not be followed by other values." at position 4 in value for column 't.c'.
-json <- '2023-02-30'	! 3140 22032 Invalid JSON text: "The document root must not be followed by other values." at position 4 in value for column 't.c'.
-json <- '2024-00-10'	! 3140 22032 Invalid JSON text: "The document root must not be followed by other values." at position 4 in value for column 't.c'.
-json <- '2024-02-29'	! 3140 22032 Invalid JSON text: "The document root must not be followed by other values." at position 4 in value for column 't.c'.
-json <- '3'	= 245 144 63 4294967295 0	'3'	
-json <- '5'	= 245 144 63 4294967295 0	'5'	
-json <- '900:00:00'	! 3140 22032 Invalid JSON text: "The document root must not be followed by other values." at position 3 in value for column 't.c'.
-json <- '99'	= 245 144 63 4294967295 0	'99'	
-json <- 'B'	! 3140 22032 Invalid JSON text: "Invalid value." at position 0 in value for column 't.c'.
-json <- 'a,c'	! 3140 22032 Invalid JSON text: "Invalid value." at position 0 in value for column 't.c'.
-json <- 'a,x'	! 3140 22032 Invalid JSON text: "Invalid value." at position 0 in value for column 't.c'.
-json <- 'abc'	! 3140 22032 Invalid JSON text: "Invalid value." at position 0 in value for column 't.c'.
-json <- 'abcd'	! 3140 22032 Invalid JSON text: "Invalid value." at position 0 in value for column 't.c'.
-json <- 'garbage'	! 3140 22032 Invalid JSON text: "Invalid value." at position 0 in value for column 't.c'.
-json <- '{"a": 1}'	= 245 144 63 4294967295 0	'{"a": 1}'	
-json <- '{a}'	! 3140 22032 Invalid JSON text: "Missing a name for object member." at position 1 in value for column 't.c'.
-json <- '日本'	! 3140 22032 Invalid JSON text: "Invalid value." at position 0 in value for column 't.c'.
-json <- -1	! 3140 22032 Invalid JSON text: "not a JSON text, may need CAST" at position 0 in value for column 't.c'.
-json <- 1	! 3140 22032 Invalid JSON text: "not a JSON text, may need CAST" at position 0 in value for column 't.c'.
-json <- 1.005	! 3140 22032 Invalid JSON text: "not a JSON text, may need CAST" at position 0 in value for column 't.c'.
-json <- 1.5e0	! 3140 22032 Invalid JSON text: "not a JSON text, may need CAST" at position 0 in value for column 't.c'.
-json <- 101112	! 3140 22032 Invalid JSON text: "not a JSON text, may need CAST" at position 0 in value for column 't.c'.
-json <- 2.5e0	! 3140 22032 Invalid JSON text: "not a JSON text, may need CAST" at position 0 in value for column 't.c'.
-json <- 300	! 3140 22032 Invalid JSON text: "not a JSON text, may need CAST" at position 0 in value for column 't.c'.
-json <- 70	! 3140 22032 Invalid JSON text: "not a JSON text, may need CAST" at position 0 in value for column 't.c'.
-json <- cast('5' as json)	= 245 144 63 4294967295 0	'5'	
-json <- cast('[1]' as json)	= 245 144 63 4294967295 0	'[1]'	
-json <- time'10:11:12'	! 3140 22032 Invalid JSON text: "not a JSON text, may need CAST" at position 0 in value for column 't.c'.
-json <- true	! 3140 22032 Invalid JSON text: "not a JSON text, may need CAST" at position 0 in value for column 't.c'.
-json <- x'41'	! 3144 22032 Cannot create a JSON value from a string with CHARACTER SET 'binary'.
-loose bigint unsigned <- ''	= 8 32 63 20 0	'0'	Warning 1366 Incorrect integer value: '' for column 'c' at row 1
-loose bigint unsigned <- '0000-00-00'	= 8 32 63 20 0	'0'	Warning 1265 Data truncated for column 'c' at row 1
-loose bigint unsigned <- '10:11:12.55'	= 8 32 63 20 0	'10'	Warning 1265 Data truncated for column 'c' at row 1
-loose bigint unsigned <- '12'	= 8 32 63 20 0	'12'	
-loose bigint unsigned <- '1969-12-31'	= 8 32 63 20 0	'1969'	Warning 1265 Data truncated for column 'c' at row 1
-loose bigint unsigned <- '2023-02-30'	= 8 32 63 20 0	'2023'	Warning 1265 Data truncated for column 'c' at row 1
-loose bigint unsigned <- '2024-02-29 23:59:59.9999'	= 8 32 63 20 0	'2024'	Warning 1265 Data truncated for column 'c' at row 1
-loose bigint unsigned <- '3'	= 8 32 63 20 0	'3'	
-loose bigint unsigned <- '5'	= 8 32 63 20 0	'5'	
-loose bigint unsigned <- '900:00:00'	= 8 32 63 20 0	'900'	Warning 1265 Data truncated for column 'c' at row 1
-loose bigint unsigned <- '99'	= 8 32 63 20 0	'99'	
-loose bigint unsigned <- 'a,c'	= 8 32 63 20 0	'0'	Warning 1366 Incorrect integer value: 'a,c' for column 'c' at row 1
-loose bigint unsigned <- 'a,x'	= 8 32 63 20 0	'0'	Warning 1366 Incorrect integer value: 'a,x' for column 'c' at row 1
-loose bigint unsigned <- 'abc  '	= 8 32 63 20 0	'0'	Warning 1366 Incorrect integer value: 'abc  ' for column 'c' at row 1
-loose bigint unsigned <- 'abc'	= 8 32 63 20 0	'0'	Warning 1366 Incorrect integer value: 'abc' for column 'c' at row 1
-loose bigint unsigned <- 'garbage'	= 8 32 63 20 0	'0'	Warning 1366 Incorrect integer value: 'garbage' for column 'c' at row 1
-loose bigint unsigned <- '{"a": 1}'	= 8 32 63 20 0	'0'	Warning 1366 Incorrect integer value: '{"a": 1}' for column 'c' at row 1
-loose bigint unsigned <- '{a}'	= 8 32 63 20 0	'0'	Warning 1366 Incorrect integer value: '{a}' for column 'c' at row 1
-loose bigint unsigned <- '日本'	= 8 32 63 20 0	'0'	Warning 1366 Incorrect integer value: '\xe6\x97\xa5\xe6\x9c\xac' for column 'c' at row 1
-loose bigint unsigned <- -1	= 8 32 63 20 0	'0'	Warning 1264 Out of range value for column 'c' at row 1
-loose bigint unsigned <- 1	= 8 32 63 20 0	'1'	
-loose bigint unsigned <- 1.005	= 8 32 63 20 0	'1'	
-loose bigint unsigned <- 1.5e0	= 8 32 63 20 0	'2'	
-loose bigint unsigned <- 101112	= 8 32 63 20 0	'101112'	
-loose bigint unsigned <- 18446744073709551615	= 8 32 63 20 0	'18446744073709551615'	
-loose bigint unsigned <- 1e40	= 8 32 63 20 0	'18446744073709551615'	Warning 1264 Out of range value for column 'c' at row 1
-loose bigint unsigned <- 2.5e0	= 8 32 63 20 0	'2'	
-loose bigint unsigned <- 20240229	= 8 32 63 20 0	'20240229'	
-loose bigint unsigned <- 300	= 8 32 63 20 0	'300'	
-loose bigint unsigned <- 70	= 8 32 63 20 0	'70'	
-loose bigint unsigned <- 999.995	= 8 32 63 20 0	'1000'	
-loose bigint unsigned <- cast('5' as json)	= 8 32 63 20 0	'5'	
-loose bigint unsigned <- cast('[1]' as json)	= 8 32 63 20 0	'0'	Warning 3156 Invalid JSON value for CAST to INTEGER from column cast_as_json at row 1
-loose bigint unsigned <- time'10:11:12'	= 8 32 63 20 0	'101112'	
-loose bigint unsigned <- timestamp'2024-02-29 13:14:15.5'	= 8 32 63 20 0	'20240229131416'	
-loose bigint unsigned <- x'41'	= 8 32 63 20 0	'65'	
-loose bigint unsigned <- x'FF41'	= 8 32 63 20 0	'65345'	
-loose binary(3) <- ' 7 '	= 254 128 63 3 0	' 7 '	
-loose binary(3) <- ''	= 254 128 63 3 0	'\x00\x00\x00'	
-loose binary(3) <- '0000-00-00'	= 254 128 63 3 0	'000'	Warning 1265 Data truncated for column 'c' at row 1
-loose binary(3) <- '1.6'	= 254 128 63 3 0	'1.6'	
-loose binary(3) <- '10:11:12.55'	= 254 128 63 3 0	'10:'	Warning 1265 Data truncated for column 'c' at row 1
-loose binary(3) <- '12x'	= 254 128 63 3 0	'12x'	
-loose binary(3) <- '2024-00-10'	= 254 128 63 3 0	'202'	Warning 1265 Data truncated for column 'c' at row 1
-loose binary(3) <- '2024-02-29'	= 254 128 63 3 0	'202'	Warning 1265 Data truncated for column 'c' at row 1
-loose binary(3) <- '3'	= 254 128 63 3 0	'3\x00\x00'	
-loose binary(3) <- '5'	= 254 128 63 3 0	'5\x00\x00'	
-loose binary(3) <- '900:00:00'	= 254 128 63 3 0	'900'	Warning 1265 Data truncated for column 'c' at row 1
-loose binary(3) <- '99'	= 254 128 63 3 0	'99\x00'	
-loose binary(3) <- 'a,c'	= 254 128 63 3 0	'a,c'	
-loose binary(3) <- 'a,x'	= 254 128 63 3 0	'a,x'	
-loose binary(3) <- 'abc  '	= 254 128 63 3 0	'abc'	Warning 1265 Data truncated for column 'c' at row 1
-loose binary(3) <- 'abc'	= 254 128 63 3 0	'abc'	
-loose binary(3) <- 'garbage'	= 254 128 63 3 0	'gar'	Warning 1265 Data truncated for column 'c' at row 1
-loose binary(3) <- '{"a": 1}'	= 254 128 63 3 0	'{"a'	Warning 1265 Data truncated for column 'c' at row 1
-loose binary(3) <- '{a}'	= 254 128 63 3 0	'{a}'	
-loose binary(3) <- -1	= 254 128 63 3 0	'-1\x00'	
-loose binary(3) <- -1234.5678	= 254 128 63 3 0	'-12'	Warning 1265 Data truncated for column 'c' at row 1
-loose binary(3) <- 0	= 254 128 63 3 0	'0\x00\x00'	
-loose binary(3) <- 1	= 254 128 63 3 0	'1\x00\x00'	
-loose binary(3) <- 1.005	= 254 128 63 3 0	'1.0'	Warning 1265 Data truncated for column 'c' at row 1
-loose binary(3) <- 1.5e0	= 254 128 63 3 0	'1.5'	
-loose binary(3) <- 101112	= 254 128 63 3 0	'101'	Warning 1265 Data truncated for column 'c' at row 1
-loose binary(3) <- 18446744073709551615	= 254 128 63 3 0	'184'	Warning 1265 Data truncated for column 'c' at row 1
-loose binary(3) <- 1e40	= 254 128 63 3 0	'1e4'	Warning 1265 Data truncated for column 'c' at row 1
-loose binary(3) <- 2.5e0	= 254 128 63 3 0	'2.5'	
-loose binary(3) <- 300	= 254 128 63 3 0	'300'	
-loose binary(3) <- 70	= 254 128 63 3 0	'70\x00'	
-loose binary(3) <- 999.995	= 254 128 63 3 0	'999'	Warning 1265 Data truncated for column 'c' at row 1
-loose binary(3) <- cast('5' as json)	= 254 128 63 3 0	'5\x00\x00'	
-loose binary(3) <- cast('[1]' as json)	= 254 128 63 3 0	'[1]'	
-loose binary(3) <- timestamp'2024-02-29 13:14:15.5'	= 254 128 63 3 0	'202'	Warning 1265 Data truncated for column 'c' at row 1
-loose binary(3) <- true	= 254 128 63 3 0	'1\x00\x00'	
-loose binary(3) <- x'41'	= 254 128 63 3 0	'A\x00\x00'	
-loose binary(3) <- x'FF41'	= 254 128 63 3 0	'\xffA\x00'	
-loose bit(4) <- ''	= 16 32 63 4 0	'\x00'	
-loose bit(4) <- '0000-00-00'	= 16 32 63 4 0	'\x0f'	Warning 1264 Out of range value for column 'c' at row 1
-loose bit(4) <- '1.6'	= 16 32 63 4 0	'\x0f'	Warning 1264 Out of range value for column 'c' at row 1
-loose bit(4) <- '10:11:12.55'	= 16 32 63 4 0	'\x0f'	Warning 1264 Out of range value for column 'c' at row 1
-loose bit(4) <- '12'	= 16 32 63 4 0	'\x0f'	Warning 1264 Out of range value for column 'c' at row 1
-loose bit(4) <- '2024-00-10'	= 16 32 63 4 0	'\x0f'	Warning 1264 Out of range value for column 'c' at row 1
-loose bit(4) <- '2024-02-29 23:59:59.9999'	= 16 32 63 4 0	'\x0f'	Warning 1264 Out of range value for column 'c' at row 1
-loose bit(4) <- '5'	= 16 32 63 4 0	'\x0f'	Warning 1264 Out of range value for column 'c' at row 1
-loose bit(4) <- '99'	= 16 32 63 4 0	'\x0f'	Warning 1264 Out of range value for column 'c' at row 1
-loose bit(4) <- 'B'	= 16 32 63 4 0	'\x0f'	Warning 1264 Out of range value for column 'c' at row 1
-loose bit(4) <- 'abc  '	= 16 32 63 4 0	'\x0f'	Warning 1264 Out of range value for column 'c' at row 1
-loose bit(4) <- 'abc'	= 16 32 63 4 0	'\x0f'	Warning 1264 Out of range value for column 'c' at row 1
-loose bit(4) <- 'abcd'	= 16 32 63 4 0	'\x0f'	Warning 1264 Out of range value for column 'c' at row 1
-loose bit(4) <- 'garbage'	= 16 32 63 4 0	'\x0f'	Warning 1264 Out of range value for column 'c' at row 1
-loose bit(4) <- '{"a": 1}'	= 16 32 63 4 0	'\x0f'	Warning 1264 Out of range value for column 'c' at row 1
-loose bit(4) <- '{a}'	= 16 32 63 4 0	'\x0f'	Warning 1264 Out of range value for column 'c' at row 1
-loose bit(4) <- '日本'	= 16 32 63 4 0	'\x0f'	Warning 1264 Out of range value for column 'c' at row 1
-loose bit(4) <- -1	= 16 32 63 4 0	'\x0f'	Warning 1264 Out of range value for column 'c' at row 1
-loose bit(4) <- -1234.5678	= 16 32 63 4 0	'\x00'	Warning 1264 Out of range value for column 'c' at row 1
-loose bit(4) <- 0	= 16 32 63 4 0	'\x00'	
-loose bit(4) <- 1	= 16 32 63 4 0	'\x01'	
-loose bit(4) <- 1.005	= 16 32 63 4 0	'\x01'	
-loose bit(4) <- 1.5e0	= 16 32 63 4 0	'\x01'	
-loose bit(4) <- 101112	= 16 32 63 4 0	'\x0f'	Warning 1264 Out of range value for column 'c' at row 1
-loose bit(4) <- 1e40	= 16 32 63 4 0	'\x0f'	Warning 1264 Out of range value for column 'c' at row 1
-loose bit(4) <- 2.5e0	= 16 32 63 4 0	'\x02'	
-loose bit(4) <- 20240229	= 16 32 63 4 0	'\x0f'	Warning 1264 Out of range value for column 'c' at row 1
-loose bit(4) <- 300	= 16 32 63 4 0	'\x0f'	Warning 1264 Out of range value for column 'c' at row 1
-loose bit(4) <- cast('5' as json)	= 16 32 63 4 0	'\x0f'	Warning 1264 Out of range value for column 'c' at row 1
-loose bit(4) <- timestamp'2024-02-29 13:14:15.5'	= 16 32 63 4 0	'\x0f'	Warning 1264 Out of range value for column 'c' at row 1
-loose bit(4) <- true	= 16 32 63 4 0	'\x01'	
-loose bit(4) <- x'41'	= 16 32 63 4 0	'\x0f'	Warning 1264 Out of range value for column 'c' at row 1
-loose char(3) <- ' 7 '	= 254 0 255 12 0	' 7'	
-loose char(3) <- ''	= 254 0 255 12 0	''	
-loose char(3) <- '0000-00-00'	= 254 0 255 12 0	'000'	Warning 1265 Data truncated for column 'c' at row 1
-loose char(3) <- '10:11:12.55'	= 254 0 255 12 0	'10:'	Warning 1265 Data truncated for column 'c' at row 1
-loose char(3) <- '12x'	= 254 0 255 12 0	'12x'	
-loose char(3) <- '2023-02-30'	= 254 0 255 12 0	'202'	Warning 1265 Data truncated for column 'c' at row 1
-loose char(3) <- '2024-00-10'	= 254 0 255 12 0	'202'	Warning 1265 Data truncated for column 'c' at row 1
-loose char(3) <- '2024-02-29'	= 254 0 255 12 0	'202'	Warning 1265 Data truncated for column 'c' at row 1
-loose char(3) <- '3'	= 254 0 255 12 0	'3'	
-loose char(3) <- '5'	= 254 0 255 12 0	'5'	
-loose char(3) <- '900:00:00'	= 254 0 255 12 0	'900'	Warning 1265 Data truncated for column 'c' at row 1
-loose char(3) <- '99'	= 254 0 255 12 0	'99'	
-loose char(3) <- 'a,x'	= 254 0 255 12 0	'a,x'	
-loose char(3) <- 'abc  '	= 254 0 255 12 0	'abc'	
-loose char(3) <- 'abc'	= 254 0 255 12 0	'abc'	
-loose char(3) <- 'garbage'	= 254 0 255 12 0	'gar'	Warning 1265 Data truncated for column 'c' at row 1
-loose char(3) <- '{a}'	= 254 0 255 12 0	'{a}'	
-loose char(3) <- '日本'	= 254 0 255 12 0	'\xe6\x97\xa5\xe6\x9c\xac'	
-loose char(3) <- -1	= 254 0 255 12 0	'-1'	
-loose char(3) <- 0	= 254 0 255 12 0	'0'	
-loose char(3) <- 1	= 254 0 255 12 0	'1'	
-loose char(3) <- 1.005	= 254 0 255 12 0	'1.0'	Warning 1265 Data truncated for column 'c' at row 1
-loose char(3) <- 1.5e0	= 254 0 255 12 0	'1.5'	
-loose char(3) <- 20240229	= 254 0 255 12 0	'202'	Warning 1265 Data truncated for column 'c' at row 1
-loose char(3) <- 300	= 254 0 255 12 0	'300'	
-loose char(3) <- 70	= 254 0 255 12 0	'70'	
-loose char(3) <- 999.995	= 254 0 255 12 0	'999'	Warning 1265 Data truncated for column 'c' at row 1
-loose char(3) <- cast('[1]' as json)	= 254 0 255 12 0	'[1]'	
-loose char(3) <- time'10:11:12'	= 254 0 255 12 0	'10:'	Warning 1265 Data truncated for column 'c' at row 1
-loose char(3) <- timestamp'2024-02-29 13:14:15.5'	= 254 0 255 12 0	'202'	Warning 1265 Data truncated for column 'c' at row 1
-loose char(3) <- true	= 254 0 255 12 0	'1'	
-loose char(3) <- x'41'	= 254 0 255 12 0	'A'	
-loose date <- ' 7 '	= 10 128 63 10 0	'0000-00-00'	Warning 1265 Data truncated for column 'c' at row 1
-loose date <- ''	= 10 128 63 10 0	'0000-00-00'	Warning 1265 Data truncated for column 'c' at row 1
-loose date <- '0000-00-00'	= 10 128 63 10 0	'0000-00-00'	
-loose date <- '1.6'	= 10 128 63 10 0	'0000-00-00'	Warning 1265 Data truncated for column 'c' at row 1
-loose date <- '10:11:12.55'	= 10 128 63 10 0	'0000-00-00'	Warning 1265 Data truncated for column 'c' at row 1
-loose date <- '12'	= 10 128 63 10 0	'0000-00-00'	Warning 1265 Data truncated for column 'c' at row 1
-loose date <- '2024-00-10'	= 10 128 63 10 0	'2024-00-10'	
-loose date <- '2024-02-29'	= 10 128 63 10 0	'2024-02-29'	
-loose date <- '3'	= 10 128 63 10 0	'0000-00-00'	Warning 1265 Data truncated for column 'c' at row 1
-loose date <- '5'	= 10 128 63 10 0	'0000-00-00'	Warning 1265 Data truncated for column 'c' at row 1
-loose date <- '99'	= 10 128 63 10 0	'0000-00-00'	Warning 1265 Data truncated for column 'c' at row 1
-loose date <- 'B'	= 10 128 63 10 0	'0000-00-00'	Warning 1265 Data truncated for column 'c' at row 1
-loose date <- 'a,c'	= 10 128 63 10 0	'0000-00-00'	Warning 1265 Data truncated for column 'c' at row 1
-loose date <- 'a,x'	= 10 128 63 10 0	'0000-00-00'	Warning 1265 Data truncated for column 'c' at row 1
-loose date <- 'abc'	= 10 128 63 10 0	'0000-00-00'	Warning 1265 Data truncated for column 'c' at row 1
-loose date <- 'abcd'	= 10 128 63 10 0	'0000-00-00'	Warning 1265 Data truncated for column 'c' at row 1
-loose date <- 'garbage'	= 10 128 63 10 0	'0000-00-00'	Warning 1265 Data truncated for column 'c' at row 1
-loose date <- '{"a": 1}'	= 10 128 63 10 0	'0000-00-00'	Warning 1265 Data truncated for column 'c' at row 1
-loose date <- '{a}'	= 10 128 63 10 0	'0000-00-00'	Warning 1265 Data truncated for column 'c' at row 1
-loose date <- '日本'	= 10 128 63 10 0	'0000-00-00'	Warning 1265 Data truncated for column 'c' at row 1
-loose date <- -1234.5678	= 10 128 63 10 0	'0000-00-00'	Warning 1264 Out of range value for column 'c' at row 1
-loose date <- 0	= 10 128 63 10 0	'0000-00-00'	
-loose date <- 1	= 10 128 63 10 0	'0000-00-00'	Warning 1265 Data truncated for column 'c' at row 1
-loose date <- 1.005	= 10 128 63 10 0	'0000-00-00'	Warning 1265 Data truncated for column 'c' at row 1
-loose date <- 1.5e0	= 10 128 63 10 0	'0000-00-00'	Warning 1265 Data truncated for column 'c' at row 1
-loose date <- 101112	= 10 128 63 10 0	'2010-11-12'	
-loose date <- 1e40	= 10 128 63 10 0	'0000-00-00'	Warning 1264 Out of range value for column 'c' at row 1
-loose date <- 2.5e0	= 10 128 63 10 0	'0000-00-00'	Warning 1265 Data truncated for column 'c' at row 1
-loose date <- 20240229	= 10 128 63 10 0	'2024-02-29'	
-loose date <- 70	= 10 128 63 10 0	'0000-00-00'	Warning 1265 Data truncated for column 'c' at row 1
-loose date <- cast('5' as json)	= 10 128 63 10 0	NULL	Warning 3156 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column cast_as_json at row 1
-loose date <- time'10:11:12'	= 10 128 63 10 0	'2024-02-29'	Note 1265 Data truncated for column 'c' at row 1
-loose date <- timestamp'2024-02-29 13:14:15.5'	= 10 128 63 10 0	'2024-02-29'	Note 1265 Data truncated for column 'c' at row 1
-loose date <- x'FF41'	= 10 128 63 10 0	'0000-00-00'	Warning 1265 Data truncated for column 'c' at row 1
-loose datetime <- ' 7 '	= 12 128 63 19 0	'0000-00-00 00:00:00'	Warning 1265 Data truncated for column 'c' at row 1
-loose datetime <- ''	= 12 128 63 19 0	'0000-00-00 00:00:00'	Warning 1265 Data truncated for column 'c' at row 1
-loose datetime <- '0000-00-00'	= 12 128 63 19 0	'0000-00-00 00:00:00'	
-loose datetime <- '1.6'	= 12 128 63 19 0	'0000-00-00 00:00:00'	Warning 1265 Data truncated for column 'c' at row 1
-loose datetime <- '10:11:12.55'	= 12 128 63 19 0	'0000-00-00 00:00:00'	Warning 1265 Data truncated for column 'c' at row 1
-loose datetime <- '12'	= 12 128 63 19 0	'0000-00-00 00:00:00'	Warning 1265 Data truncated for column 'c' at row 1
-loose datetime <- '2023-02-30'	= 12 128 63 19 0	'0000-00-00 00:00:00'	Warning 1264 Out of range value for column 'c' at row 1
-loose datetime <- '3'	= 12 128 63 19 0	'0000-00-00 00:00:00'	Warning 1265 Data truncated for column 'c' at row 1
-loose datetime <- '900:00:00'	= 12 128 63 19 0	'0900-00-00 00:00:00'	Warning 4095 Delimiter ':' in position 3 in datetime value '900:00:00' at row 1 is deprecated. Prefer the standard '-'.
-loose datetime <- '99'	= 12 128 63 19 0	'0000-00-00 00:00:00'	Warning 1265 Data truncated for column 'c' at row 1
-loose datetime <- 'abc'	= 12 128 63 19 0	'0000-00-00 00:00:00'	Warning 1265 Data truncated for column 'c' at row 1
-loose datetime <- 'abcd'	= 12 128 63 19 0	'0000-00-00 00:00:00'	Warning 1265 Data truncated for column 'c' at row 1
-loose datetime <- 'garbage'	= 12 128 63 19 0	'0000-00-00 00:00:00'	Warning 1265 Data truncated for column 'c' at row 1
-loose datetime <- '{"a": 1}'	= 12 128 63 19 0	'0000-00-00 00:00:00'	Warning 1265 Data truncated for column 'c' at row 1
-loose datetime <- -1	= 12 128 63 19 0	'0000-00-00 00:00:00'	Warning 1264 Out of range value for column 'c' at row 1
-loose datetime <- 0	= 12 128 63 19 0	'0000-00-00 00:00:00'	
-loose datetime <- 1	= 12 128 63 19 0	'0000-00-00 00:00:00'	Warning 1265 Data truncated for column 'c' at row 1
-loose datetime <- 1.005	= 12 128 63 19 0	'0000-00-00 00:00:00'	Warning 1265 Data truncated for column 'c' at row 1
-loose datetime <- 101112	= 12 128 63 19 0	'2010-11-12 00:00:00'	
-loose datetime <- 1e40	= 12 128 63 19 0	'0000-00-00 00:00:00'	Warning 1264 Out of range value for column 'c' at row 1
-loose datetime <- 2.5e0	= 12 128 63 19 0	'0000-00-00 00:00:00'	Warning 1265 Data truncated for column 'c' at row 1
-loose datetime <- 20240229	= 12 128 63 19 0	'2024-02-29 00:00:00'	
-loose datetime <- 2155	= 12 128 63 19 0	'0000-00-00 00:00:00'	Warning 1265 Data truncated for column 'c' at row 1
-loose datetime <- 300	= 12 128 63 19 0	'2000-03-00 00:00:00'	
-loose datetime <- 70	= 12 128 63 19 0	'0000-00-00 00:00:00'	Warning 1265 Data truncated for column 'c' at row 1
-loose datetime <- 999.995	= 12 128 63 19 0	'0000-00-00 00:00:00'	Warning 1265 Data truncated for column 'c' at row 1
-loose datetime <- cast('5' as json)	= 12 128 63 19 0	NULL	Warning 3156 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column cast_as_json at row 1
-loose datetime <- cast('[1]' as json)	= 12 128 63 19 0	NULL	Warning 3156 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column cast_as_json at row 1
-loose datetime <- time'10:11:12'	= 12 128 63 19 0	'2024-02-29 10:11:12'	
-loose datetime <- timestamp'2024-02-29 13:14:15.5'	= 12 128 63 19 0	'2024-02-29 13:14:16'	
-loose datetime <- true	= 12 128 63 19 0	'0000-00-00 00:00:00'	Warning 1265 Data truncated for column 'c' at row 1
-loose datetime <- x'41'	= 12 128 63 19 0	'0000-00-00 00:00:00'	Warning 1265 Data truncated for column 'c' at row 1
-loose datetime(3) <- '0000-00-00'	= 12 128 63 23 3	'0000-00-00 00:00:00.000'	
-loose datetime(3) <- '2023-02-30'	= 12 128 63 23 3	'0000-00-00 00:00:00.000'	Warning 1264 Out of range value for column 'c' at row 1
-loose datetime(3) <- '2024-02-29'	= 12 128 63 23 3	'2024-02-29 00:00:00.000'	
-loose datetime(3) <- '5'	= 12 128 63 23 3	'0000-00-00 00:00:00.000'	Warning 1265 Data truncated for column 'c' at row 1
-loose datetime(3) <- '900:00:00'	= 12 128 63 23 3	'0900-00-00 00:00:00.000'	Warning 4095 Delimiter ':' in position 3 in datetime value '900:00:00' at row 1 is deprecated. Prefer the standard '-'.
-loose datetime(3) <- '99'	= 12 128 63 23 3	'0000-00-00 00:00:00.000'	Warning 1265 Data truncated for column 'c' at row 1
-loose datetime(3) <- 'B'	= 12 128 63 23 3	'0000-00-00 00:00:00.000'	Warning 1265 Data truncated for column 'c' at row 1
-loose datetime(3) <- 'a,x'	= 12 128 63 23 3	'0000-00-00 00:00:00.000'	Warning 1265 Data truncated for column 'c' at row 1
-loose datetime(3) <- 'abc'	= 12 128 63 23 3	'0000-00-00 00:00:00.000'	Warning 1265 Data truncated for column 'c' at row 1
-loose datetime(3) <- 'garbage'	= 12 128 63 23 3	'0000-00-00 00:00:00.000'	Warning 1265 Data truncated for column 'c' at row 1
-loose datetime(3) <- '{"a": 1}'	= 12 128 63 23 3	'0000-00-00 00:00:00.000'	Warning 1265 Data truncated for column 'c' at row 1
-loose datetime(3) <- '{a}'	= 12 128 63 23 3	'0000-00-00 00:00:00.000'	Warning 1265 Data truncated for column 'c' at row 1
-loose datetime(3) <- '日本'	= 12 128 63 23 3	'0000-00-00 00:00:00.000'	Warning 1265 Data truncated for column 'c' at row 1
-loose datetime(3) <- -1	= 12 128 63 23 3	'0000-00-00 00:00:00.000'	Warning 1264 Out of range value for column 'c' at row 1
-loose datetime(3) <- 0	= 12 128 63 23 3	'0000-00-00 00:00:00.000'	
-loose datetime(3) <- 1	= 12 128 63 23 3	'0000-00-00 00:00:00.000'	Warning 1265 Data truncated for column 'c' at row 1
-loose datetime(3) <- 1.5e0	= 12 128 63 23 3	'0000-00-00 00:00:00.000'	Warning 1265 Data truncated for column 'c' at row 1
-loose datetime(3) <- 101112	= 12 128 63 23 3	'2010-11-12 00:00:00.000'	
-loose datetime(3) <- 1e40	= 12 128 63 23 3	'0000-00-00 00:00:00.000'	Warning 1264 Out of range value for column 'c' at row 1
-loose datetime(3) <- 2155	= 12 128 63 23 3	'0000-00-00 00:00:00.000'	Warning 1265 Data truncated for column 'c' at row 1
-loose datetime(3) <- 70	= 12 128 63 23 3	'0000-00-00 00:00:00.000'	Warning 1265 Data truncated for column 'c' at row 1
-loose datetime(3) <- cast('5' as json)	= 12 128 63 23 3	NULL	Warning 3156 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column cast_as_json at row 1
-loose datetime(3) <- cast('[1]' as json)	= 12 128 63 23 3	NULL	Warning 3156 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column cast_as_json at row 1
-loose datetime(3) <- timestamp'2024-02-29 13:14:15.5'	= 12 128 63 23 3	'2024-02-29 13:14:15.500'	
-loose datetime(3) <- true	= 12 128 63 23 3	'0000-00-00 00:00:00.000'	Warning 1265 Data truncated for column 'c' at row 1
-loose datetime(3) <- x'41'	= 12 128 63 23 3	'0000-00-00 00:00:00.000'	Warning 1265 Data truncated for column 'c' at row 1
-loose decimal(5,2) <- ' 7 '	= 246 0 63 7 2	'7.00'	
-loose decimal(5,2) <- ''	= 246 0 63 7 2	'0.00'	Warning 1366 Incorrect decimal value: '' for column 'c' at row 1
-loose decimal(5,2) <- '1.6'	= 246 0 63 7 2	'1.60'	
-loose decimal(5,2) <- '10:11:12.55'	= 246 0 63 7 2	'10.00'	Note 1265 Data truncated for column 'c' at row 1
-loose decimal(5,2) <- '12'	= 246 0 63 7 2	'12.00'	
-loose decimal(5,2) <- '12x'	= 246 0 63 7 2	'12.00'	Note 1265 Data truncated for column 'c' at row 1
-loose decimal(5,2) <- '1969-12-31'	= 246 0 63 7 2	'999.99'	Note 1265 Data truncated for column 'c' at row 1; Warning 1264 Out of range value for column 'c' at row 1
-loose decimal(5,2) <- '2024-00-10'	= 246 0 63 7 2	'999.99'	Note 1265 Data truncated for column 'c' at row 1; Warning 1264 Out of range value for column 'c' at row 1
-loose decimal(5,2) <- '5'	= 246 0 63 7 2	'5.00'	
-loose decimal(5,2) <- '900:00:00'	= 246 0 63 7 2	'900.00'	Note 1265 Data truncated for column 'c' at row 1
-loose decimal(5,2) <- 'a,c'	= 246 0 63 7 2	'0.00'	Warning 1366 Incorrect decimal value: 'a,c' for column 'c' at row 1
-loose decimal(5,2) <- 'abc  '	= 246 0 63 7 2	'0.00'	Warning 1366 Incorrect decimal value: 'abc  ' for column 'c' at row 1
-loose decimal(5,2) <- 'abc'	= 246 0 63 7 2	'0.00'	Warning 1366 Incorrect decimal value: 'abc' for column 'c' at row 1
-loose decimal(5,2) <- 'abcd'	= 246 0 63 7 2	'0.00'	Warning 1366 Incorrect decimal value: 'abcd' for column 'c' at row 1
-loose decimal(5,2) <- 'garbage'	= 246 0 63 7 2	'0.00'	Warning 1366 Incorrect decimal value: 'garbage' for column 'c' at row 1
-loose decimal(5,2) <- '{a}'	= 246 0 63 7 2	'0.00'	Warning 1366 Incorrect decimal value: '{a}' for column 'c' at row 1
-loose decimal(5,2) <- -1	= 246 0 63 7 2	'-1.00'	
-loose decimal(5,2) <- -1234.5678	= 246 0 63 7 2	'-999.99'	Warning 1264 Out of range value for column 'c' at row 1
-loose decimal(5,2) <- 0	= 246 0 63 7 2	'0.00'	
-loose decimal(5,2) <- 1	= 246 0 63 7 2	'1.00'	
-loose decimal(5,2) <- 1.005	= 246 0 63 7 2	'1.01'	Note 1265 Data truncated for column 'c' at row 1
-loose decimal(5,2) <- 101112	= 246 0 63 7 2	'999.99'	Warning 1264 Out of range value for column 'c' at row 1
-loose decimal(5,2) <- 18446744073709551615	= 246 0 63 7 2	'999.99'	Warning 1264 Out of range value for column 'c' at row 1
-loose decimal(5,2) <- 2.5e0	= 246 0 63 7 2	'2.50'	
-loose decimal(5,2) <- 2155	= 246 0 63 7 2	'999.99'	Warning 1264 Out of range value for column 'c' at row 1
-loose decimal(5,2) <- 70	= 246 0 63 7 2	'70.00'	
-loose decimal(5,2) <- 999.995	= 246 0 63 7 2	'999.99'	Warning 1264 Out of range value for column 'c' at row 1
-loose decimal(5,2) <- cast('5' as json)	= 246 0 63 7 2	'5.00'	
-loose decimal(5,2) <- cast('[1]' as json)	= 246 0 63 7 2	'0.00'	Warning 3156 Invalid JSON value for CAST to DECIMAL from column cast_as_json at row 1
-loose decimal(5,2) <- time'10:11:12'	= 246 0 63 7 2	'999.99'	Warning 1264 Out of range value for column 'c' at row 1
-loose decimal(5,2) <- timestamp'2024-02-29 13:14:15.5'	= 246 0 63 7 2	'999.99'	Warning 1264 Out of range value for column 'c' at row 1
-loose decimal(5,2) <- true	= 246 0 63 7 2	'1.00'	
-loose decimal(5,2) <- x'41'	= 246 0 63 7 2	'65.00'	
-loose decimal(5,2) <- x'FF41'	= 246 0 63 7 2	'999.99'	Warning 1264 Out of range value for column 'c' at row 1
-loose decimal(5,2) unsigned <- ' 7 '	= 246 32 63 6 2	'7.00'	
-loose decimal(5,2) unsigned <- ''	= 246 32 63 6 2	'0.00'	Warning 1366 Incorrect decimal value: '' for column 'c' at row 1
-loose decimal(5,2) unsigned <- '10:11:12.55'	= 246 32 63 6 2	'10.00'	Note 1265 Data truncated for column 'c' at row 1
-loose decimal(5,2) unsigned <- '12x'	= 246 32 63 6 2	'12.00'	Note 1265 Data truncated for column 'c' at row 1
-loose decimal(5,2) unsigned <- '1969-12-31'	= 246 32 63 6 2	'999.99'	Note 1265 Data truncated for column 'c' at row 1; Warning 1264 Out of range value for column 'c' at row 1
-loose decimal(5,2) unsigned <- '2023-02-30'	= 246 32 63 6 2	'999.99'	Note 1265 Data truncated for column 'c' at row 1; Warning 1264 Out of range value for column 'c' at row 1
-loose decimal(5,2) unsigned <- '2024-00-10'	= 246 32 63 6 2	'999.99'	Note 1265 Data truncated for column 'c' at row 1; Warning 1264 Out of range value for column 'c' at row 1
-loose decimal(5,2) unsigned <- '2024-02-29 23:59:59.9999'	= 246 32 63 6 2	'999.99'	Note 1265 Data truncated for column 'c' at row 1; Warning 1264 Out of range value for column 'c' at row 1
-loose decimal(5,2) unsigned <- '2024-02-29'	= 246 32 63 6 2	'999.99'	Note 1265 Data truncated for column 'c' at row 1; Warning 1264 Out of range value for column 'c' at row 1
-loose decimal(5,2) unsigned <- '5'	= 246 32 63 6 2	'5.00'	
-loose decimal(5,2) unsigned <- '900:00:00'	= 246 32 63 6 2	'900.00'	Note 1265 Data truncated for column 'c' at row 1
-loose decimal(5,2) unsigned <- '99'	= 246 32 63 6 2	'99.00'	
-loose decimal(5,2) unsigned <- 'a,c'	= 246 32 63 6 2	'0.00'	Warning 1366 Incorrect decimal value: 'a,c' for column 'c' at row 1
-loose decimal(5,2) unsigned <- 'abc  '	= 246 32 63 6 2	'0.00'	Warning 1366 Incorrect decimal value: 'abc  ' for column 'c' at row 1
-loose decimal(5,2) unsigned <- 'abc'	= 246 32 63 6 2	'0.00'	Warning 1366 Incorrect decimal value: 'abc' for column 'c' at row 1
-loose decimal(5,2) unsigned <- 'abcd'	= 246 32 63 6 2	'0.00'	Warning 1366 Incorrect decimal value: 'abcd' for column 'c' at row 1
-loose decimal(5,2) unsigned <- 'garbage'	= 246 32 63 6 2	'0.00'	Warning 1366 Incorrect decimal value: 'garbage' for column 'c' at row 1
-loose decimal(5,2) unsigned <- '{"a": 1}'	= 246 32 63 6 2	'0.00'	Warning 1366 Incorrect decimal value: '{"a": 1}' for column 'c' at row 1
-loose decimal(5,2) unsigned <- -1	= 246 32 63 6 2	'0.00'	Warning 1264 Out of range value for column 'c' at row 1
-loose decimal(5,2) unsigned <- -1234.5678	= 246 32 63 6 2	'0.00'	Warning 1264 Out of range value for column 'c' at row 1
-loose decimal(5,2) unsigned <- 0	= 246 32 63 6 2	'0.00'	
-loose decimal(5,2) unsigned <- 1	= 246 32 63 6 2	'1.00'	
-loose decimal(5,2) unsigned <- 1.005	= 246 32 63 6 2	'1.01'	Note 1265 Data truncated for column 'c' at row 1
-loose decimal(5,2) unsigned <- 1.5e0	= 246 32 63 6 2	'1.50'	
-loose decimal(5,2) unsigned <- 101112	= 246 32 63 6 2	'999.99'	Warning 1264 Out of range value for column 'c' at row 1
-loose decimal(5,2) unsigned <- 18446744073709551615	= 246 32 63 6 2	'999.99'	Warning 1264 Out of range value for column 'c' at row 1
-loose decimal(5,2) unsigned <- 1e40	= 246 32 63 6 2	'999.99'	Warning 1264 Out of range value for column 'c' at row 1
-loose decimal(5,2) unsigned <- 2.5e0	= 246 32 63 6 2	'2.50'	
-loose decimal(5,2) unsigned <- 2155	= 246 32 63 6 2	'999.99'	Warning 1264 Out of range value for column 'c' at row 1
-loose decimal(5,2) unsigned <- 300	= 246 32 63 6 2	'300.00'	
-loose decimal(5,2) unsigned <- 70	= 246 32 63 6 2	'70.00'	
-loose decimal(5,2) unsigned <- 999.995	= 246 32 63 6 2	'999.99'	Warning 1264 Out of range value for column 'c' at row 1
-loose decimal(5,2) unsigned <- cast('5' as json)	= 246 32 63 6 2	'5.00'	
-loose decimal(5,2) unsigned <- cast('[1]' as json)	= 246 32 63 6 2	'0.00'	Warning 3156 Invalid JSON value for CAST to DECIMAL from column cast_as_json at row 1
-loose decimal(5,2) unsigned <- time'10:11:12'	= 246 32 63 6 2	'999.99'	Warning 1264 Out of range value for column 'c' at row 1
-loose decimal(5,2) unsigned <- timestamp'2024-02-29 13:14:15.5'	= 246 32 63 6 2	'999.99'	Warning 1264 Out of range value for column 'c' at row 1
-loose decimal(5,2) unsigned <- true	= 246 32 63 6 2	'1.00'	
-loose decimal(5,2) unsigned <- x'41'	= 246 32 63 6 2	'65.00'	
-loose double <- ' 7 '	= 5 0 63 22 31	'7'	
-loose double <- ''	= 5 0 63 22 31	'0'	Warning 1265 Data truncated for column 'c' at row 1
-loose double <- '1.6'	= 5 0 63 22 31	'1.6'	
-loose double <- '10:11:12.55'	= 5 0 63 22 31	'10'	Warning 1265 Data truncated for column 'c' at row 1
-loose double <- '12x'	= 5 0 63 22 31	'12'	Warning 1265 Data truncated for column 'c' at row 1
-loose double <- '1969-12-31'	= 5 0 63 22 31	'1969'	Warning 1265 Data truncated for column 'c' at row 1
-loose double <- '2023-02-30'	= 5 0 63 22 31	'2023'	Warning 1265 Data truncated for column 'c' at row 1
-loose double <- '2024-00-10'	= 5 0 63 22 31	'2024'	Warning 1265 Data truncated for column 'c' at row 1
-loose double <- '2024-02-29 23:59:59.9999'	= 5 0 63 22 31	'2024'	Warning 1265 Data truncated for column 'c' at row 1
-loose double <- '5'	= 5 0 63 22 31	'5'	
-loose double <- '900:00:00'	= 5 0 63 22 31	'900'	Warning 1265 Data truncated for column 'c' at row 1
-loose double <- 'B'	= 5 0 63 22 31	'0'	Warning 1265 Data truncated for column 'c' at row 1
-loose double <- 'a,c'	= 5 0 63 22 31	'0'	Warning 1265 Data truncated for column 'c' at row 1
-loose double <- 'a,x'	= 5 0 63 22 31	'0'	Warning 1265 Data truncated for column 'c' at row 1
-loose double <- 'abc'	= 5 0 63 22 31	'0'	Warning 1265 Data truncated for column 'c' at row 1
-loose double <- 'abcd'	= 5 0 63 22 31	'0'	Warning 1265 Data truncated for column 'c' at row 1
-loose double <- 'garbage'	= 5 0 63 22 31	'0'	Warning 1265 Data truncated for column 'c' at row 1
-loose double <- '{"a": 1}'	= 5 0 63 22 31	'0'	Warning 1265 Data truncated for column 'c' at row 1
-loose double <- '{a}'	= 5 0 63 22 31	'0'	Warning 1265 Data truncated for column 'c' at row 1
-loose double <- '日本'	= 5 0 63 22 31	'0'	Warning 1265 Data truncated for column 'c' at row 1
-loose double <- -1234.5678	= 5 0 63 22 31	'-1234.5678'	
-loose double <- 1	= 5 0 63 22 31	'1'	
-loose double <- 1.5e0	= 5 0 63 22 31	'1.5'	
-loose double <- 101112	= 5 0 63 22 31	'101112'	
-loose double <- 18446744073709551615	= 5 0 63 22 31	'1.8446744073709552e19'	
-loose double <- 1e40	= 5 0 63 22 31	'1e40'	
-loose double <- 2.5e0	= 5 0 63 22 31	'2.5'	
-loose double <- 20240229	= 5 0 63 22 31	'20240229'	
-loose double <- 2155	= 5 0 63 22 31	'2155'	
-loose double <- 300	= 5 0 63 22 31	'300'	
-loose double <- 70	= 5 0 63 22 31	'70'	
-loose double <- cast('5' as json)	= 5 0 63 22 31	'5'	
-loose double <- cast('[1]' as json)	= 5 0 63 22 31	'0'	Warning 3156 Invalid JSON value for CAST to DOUBLE from column cast_as_json at row 1
-loose double <- time'10:11:12'	= 5 0 63 22 31	'101112'	
-loose double <- timestamp'2024-02-29 13:14:15.5'	= 5 0 63 22 31	'20240229131415.5'	
-loose double <- true	= 5 0 63 22 31	'1'	
-loose double <- x'FF41'	= 5 0 63 22 31	'65345'	
-loose double(5,2) <- ' 7 '	= 5 0 63 5 2	'7.00'	
-loose double(5,2) <- ''	= 5 0 63 5 2	'0.00'	Warning 1265 Data truncated for column 'c' at row 1
-loose double(5,2) <- '0000-00-00'	= 5 0 63 5 2	'0.00'	Warning 1265 Data truncated for column 'c' at row 1
-loose double(5,2) <- '1.6'	= 5 0 63 5 2	'1.60'	
-loose double(5,2) <- '12'	= 5 0 63 5 2	'12.00'	
-loose double(5,2) <- '12x'	= 5 0 63 5 2	'12.00'	Warning 1265 Data truncated for column 'c' at row 1
-loose double(5,2) <- '1969-12-31'	= 5 0 63 5 2	'999.99'	Warning 1265 Data truncated for column 'c' at row 1; Warning 1264 Out of range value for column 'c' at row 1
-loose double(5,2) <- '2023-02-30'	= 5 0 63 5 2	'999.99'	Warning 1265 Data truncated for column 'c' at row 1; Warning 1264 Out of range value for column 'c' at row 1
-loose double(5,2) <- '2024-02-29'	= 5 0 63 5 2	'999.99'	Warning 1265 Data truncated for column 'c' at row 1; Warning 1264 Out of range value for column 'c' at row 1
-loose double(5,2) <- '3'	= 5 0 63 5 2	'3.00'	
-loose double(5,2) <- '5'	= 5 0 63 5 2	'5.00'	
-loose double(5,2) <- '900:00:00'	= 5 0 63 5 2	'900.00'	Warning 1265 Data truncated for column 'c' at row 1
-loose double(5,2) <- '99'	= 5 0 63 5 2	'99.00'	
-loose double(5,2) <- 'B'	= 5 0 63 5 2	'0.00'	Warning 1265 Data truncated for column 'c' at row 1
-loose double(5,2) <- 'a,c'	= 5 0 63 5 2	'0.00'	Warning 1265 Data truncated for column 'c' at row 1
-loose double(5,2) <- 'abc  '	= 5 0 63 5 2	'0.00'	Warning 1265 Data truncated for column 'c' at row 1
-loose double(5,2) <- 'abc'	= 5 0 63 5 2	'0.00'	Warning 1265 Data truncated for column 'c' at row 1
-loose double(5,2) <- 'abcd'	= 5 0 63 5 2	'0.00'	Warning 1265 Data truncated for column 'c' at row 1
-loose double(5,2) <- 'garbage'	= 5 0 63 5 2	'0.00'	Warning 1265 Data truncated for column 'c' at row 1
-loose double(5,2) <- '{"a": 1}'	= 5 0 63 5 2	'0.00'	Warning 1265 Data truncated for column 'c' at row 1
-loose double(5,2) <- '{a}'	= 5 0 63 5 2	'0.00'	Warning 1265 Data truncated for column 'c' at row 1
-loose double(5,2) <- '日本'	= 5 0 63 5 2	'0.00'	Warning 1265 Data truncated for column 'c' at row 1
-loose double(5,2) <- -1	= 5 0 63 5 2	'-1.00'	
-loose double(5,2) <- 0	= 5 0 63 5 2	'0.00'	
-loose double(5,2) <- 1.5e0	= 5 0 63 5 2	'1.50'	
-loose double(5,2) <- 101112	= 5 0 63 5 2	'999.99'	Warning 1264 Out of range value for column 'c' at row 1
-loose double(5,2) <- 18446744073709551615	= 5 0 63 5 2	'999.99'	Warning 1264 Out of range value for column 'c' at row 1
-loose double(5,2) <- 1e40	= 5 0 63 5 2	'999.99'	Warning 1264 Out of range value for column 'c' at row 1
-loose double(5,2) <- 2.5e0	= 5 0 63 5 2	'2.50'	
-loose double(5,2) <- 20240229	= 5 0 63 5 2	'999.99'	Warning 1264 Out of range value for column 'c' at row 1
-loose double(5,2) <- 2155	= 5 0 63 5 2	'999.99'	Warning 1264 Out of range value for column 'c' at row 1
-loose double(5,2) <- 300	= 5 0 63 5 2	'300.00'	
-loose double(5,2) <- 999.995	= 5 0 63 5 2	'999.99'	Warning 1264 Out of range value for column 'c' at row 1
-loose double(5,2) <- timestamp'2024-02-29 13:14:15.5'	= 5 0 63 5 2	'999.99'	Warning 1264 Out of range value for column 'c' at row 1
-loose double(5,2) <- true	= 5 0 63 5 2	'1.00'	
-loose double(5,2) <- x'41'	= 5 0 63 5 2	'65.00'	
-loose double(5,2) <- x'FF41'	= 5 0 63 5 2	'999.99'	Warning 1264 Out of range value for column 'c' at row 1
-loose enum('a','b','3') <- ' 7 '	= 254 256 255 4 0	''	Warning 1265 Data truncated for column 'c' at row 1
-loose enum('a','b','3') <- ''	= 254 256 255 4 0	''	Warning 1265 Data truncated for column 'c' at row 1
-loose enum('a','b','3') <- '0000-00-00'	= 254 256 255 4 0	''	Warning 1265 Data truncated for column 'c' at row 1
-loose enum('a','b','3') <- '1.6'	= 254 256 255 4 0	''	Warning 1265 Data truncated for column 'c' at row 1
-loose enum('a','b','3') <- '12'	= 254 256 255 4 0	''	Warning 1265 Data truncated for column 'c' at row 1
-loose enum('a','b','3') <- '12x'	= 254 256 255 4 0	''	Warning 1265 Data truncated for column 'c' at row 1
-loose enum('a','b','3') <- '1969-12-31'	= 254 256 255 4 0	''	Warning 1265 Data truncated for column 'c' at row 1
-loose enum('a','b','3') <- '2023-02-30'	= 254 256 255 4 0	''	Warning 1265 Data truncated for column 'c' at row 1
-loose enum('a','b','3') <- '2024-00-10'	= 254 256 255 4 0	''	Warning 1265 Data truncated for column 'c' at row 1
-loose enum('a','b','3') <- '2024-02-29 23:59:59.9999'	= 254 256 255 4 0	''	Warning 1265 Data truncated for column 'c' at row 1
-loose enum('a','b','3') <- '3'	= 254 256 255 4 0	'3'	
-loose enum('a','b','3') <- '5'	= 254 256 255 4 0	''	Warning 1265 Data truncated for column 'c' at row 1
-loose enum('a','b','3') <- '900:00:00'	= 254 256 255 4 0	''	Warning 1265 Data truncated for column 'c' at row 1
-loose enum('a','b','3') <- '99'	= 254 256 255 4 0	''	Warning 1265 Data truncated for column 'c' at row 1
-loose enum('a','b','3') <- 'abc  '	= 254 256 255 4 0	''	Warning 1265 Data truncated for column 'c' at row 1
-loose enum('a','b','3') <- 'abcd'	= 254 256 255 4 0	''	Warning 1265 Data truncated for column 'c' at row 1
-loose enum('a','b','3') <- 'garbage'	= 254 256 255 4 0	''	Warning 1265 Data truncated for column 'c' at row 1
-loose enum('a','b','3') <- '{"a": 1}'	= 254 256 255 4 0	''	Warning 1265 Data truncated for column 'c' at row 1
-loose enum('a','b','3') <- '日本'	= 254 256 255 4 0	''	Warning 1265 Data truncated for column 'c' at row 1
-loose enum('a','b','3') <- -1234.5678	= 254 256 255 4 0	''	Warning 1265 Data truncated for column 'c' at row 1
-loose enum('a','b','3') <- 1	= 254 256 255 4 0	'a'	
-loose enum('a','b','3') <- 1.005	= 254 256 255 4 0	'a'	
-loose enum('a','b','3') <- 1.5e0	= 254 256 255 4 0	'a'	
-loose enum('a','b','3') <- 18446744073709551615	= 254 256 255 4 0	''	Warning 1265 Data truncated for column 'c' at row 1
-loose enum('a','b','3') <- 1e40	= 254 256 255 4 0	''	Warning 1265 Data truncated for column 'c' at row 1
-loose enum('a','b','3') <- 2.5e0	= 254 256 255 4 0	'b'	
-loose enum('a','b','3') <- 20240229	= 254 256 255 4 0	''	Warning 1265 Data truncated for column 'c' at row 1
-loose enum('a','b','3') <- 300	= 254 256 255 4 0	''	Warning 1265 Data truncated for column 'c' at row 1
-loose enum('a','b','3') <- 70	= 254 256 255 4 0	''	Warning 1265 Data truncated for column 'c' at row 1
-loose enum('a','b','3') <- 999.995	= 254 256 255 4 0	''	Warning 1265 Data truncated for column 'c' at row 1
-loose enum('a','b','3') <- cast('5' as json)	= 254 256 255 4 0	''	Warning 1265 Data truncated for column 'c' at row 1
-loose enum('a','b','3') <- timestamp'2024-02-29 13:14:15.5'	= 254 256 255 4 0	''	Warning 1265 Data truncated for column 'c' at row 1
-loose enum('a','b','3') <- true	= 254 256 255 4 0	'a'	
-loose enum('a','b','3') <- x'41'	= 254 256 255 4 0	'a'	
-loose enum('a','b','3') <- x'FF41'	= 254 256 255 4 0	''	Warning 1265 Data truncated for column 'c' at row 1
-loose float <- ' 7 '	= 4 0 63 12 31	'7'	
-loose float <- '0000-00-00'	= 4 0 63 12 31	'0'	Warning 1265 Data truncated for column 'c' at row 1
-loose float <- '1.6'	= 4 0 63 12 31	'1.6'	
-loose float <- '10:11:12.55'	= 4 0 63 12 31	'10'	Warning 1265 Data truncated for column 'c' at row 1
-loose float <- '12'	= 4 0 63 12 31	'12'	
-loose float <- '12x'	= 4 0 63 12 31	'12'	Warning 1265 Data truncated for column 'c' at row 1
-loose float <- '2023-02-30'	= 4 0 63 12 31	'2023'	Warning 1265 Data truncated for column 'c' at row 1
-loose float <- '2024-00-10'	= 4 0 63 12 31	'2024'	Warning 1265 Data truncated for column 'c' at row 1
-loose float <- '2024-02-29'	= 4 0 63 12 31	'2024'	Warning 1265 Data truncated for column 'c' at row 1
-loose float <- '3'	= 4 0 63 12 31	'3'	
-loose float <- '5'	= 4 0 63 12 31	'5'	
-loose float <- 'B'	= 4 0 63 12 31	'0'	Warning 1265 Data truncated for column 'c' at row 1
-loose float <- 'a,c'	= 4 0 63 12 31	'0'	Warning 1265 Data truncated for column 'c' at row 1
-loose float <- 'a,x'	= 4 0 63 12 31	'0'	Warning 1265 Data truncated for column 'c' at row 1
-loose float <- 'abc  '	= 4 0 63 12 31	'0'	Warning 1265 Data truncated for column 'c' at row 1
-loose float <- 'abcd'	= 4 0 63 12 31	'0'	Warning 1265 Data truncated for column 'c' at row 1
-loose float <- 'garbage'	= 4 0 63 12 31	'0'	Warning 1265 Data truncated for column 'c' at row 1
-loose float <- -1	= 4 0 63 12 31	'-1'	
-loose float <- 0	= 4 0 63 12 31	'0'	
-loose float <- 1	= 4 0 63 12 31	'1'	
-loose float <- 1.5e0	= 4 0 63 12 31	'1.5'	
-loose float <- 101112	= 4 0 63 12 31	'101112'	
-loose float <- 18446744073709551615	= 4 0 63 12 31	'1.84467e19'	
-loose float <- 2.5e0	= 4 0 63 12 31	'2.5'	
-loose float <- 2155	= 4 0 63 12 31	'2155'	
-loose float <- 70	= 4 0 63 12 31	'70'	
-loose float <- cast('5' as json)	= 4 0 63 12 31	'5'	
-loose float <- cast('[1]' as json)	= 4 0 63 12 31	'0'	Warning 3156 Invalid JSON value for CAST to DOUBLE from column cast_as_json at row 1
-loose float <- time'10:11:12'	= 4 0 63 12 31	'101112'	
-loose float <- true	= 4 0 63 12 31	'1'	
-loose float <- x'41'	= 4 0 63 12 31	'65'	
-loose int <- ' 7 '	= 3 0 63 11 0	'7'	
-loose int <- ''	= 3 0 63 11 0	'0'	Warning 1366 Incorrect integer value: '' for column 'c' at row 1
-loose int <- '0000-00-00'	= 3 0 63 11 0	'0'	Warning 1265 Data truncated for column 'c' at row 1
-loose int <- '1.6'	= 3 0 63 11 0	'2'	
-loose int <- '12'	= 3 0 63 11 0	'12'	
-loose int <- '12x'	= 3 0 63 11 0	'12'	Warning 1265 Data truncated for column 'c' at row 1
-loose int <- '2024-00-10'	= 3 0 63 11 0	'2024'	Warning 1265 Data truncated for column 'c' at row 1
-loose int <- '2024-02-29'	= 3 0 63 11 0	'2024'	Warning 1265 Data truncated for column 'c' at row 1
-loose int <- '3'	= 3 0 63 11 0	'3'	
-loose int <- '900:00:00'	= 3 0 63 11 0	'900'	Warning 1265 Data truncated for column 'c' at row 1
-loose int <- 'B'	= 3 0 63 11 0	'0'	Warning 1366 Incorrect integer value: 'B' for column 'c' at row 1
-loose int <- 'a,c'	= 3 0 63 11 0	'0'	Warning 1366 Incorrect integer value: 'a,c' for column 'c' at row 1
-loose int <- 'a,x'	= 3 0 63 11 0	'0'	Warning 1366 Incorrect integer value: 'a,x' for column 'c' at row 1
-loose int <- 'abc  '	= 3 0 63 11 0	'0'	Warning 1366 Incorrect integer value: 'abc  ' for column 'c' at row 1
-loose int <- 'abcd'	= 3 0 63 11 0	'0'	Warning 1366 Incorrect integer value: 'abcd' for column 'c' at row 1
-loose int <- '{"a": 1}'	= 3 0 63 11 0	'0'	Warning 1366 Incorrect integer value: '{"a": 1}' for column 'c' at row 1
-loose int <- '{a}'	= 3 0 63 11 0	'0'	Warning 1366 Incorrect integer value: '{a}' for column 'c' at row 1
-loose int <- -1234.5678	= 3 0 63 11 0	'-1235'	
-loose int <- 0	= 3 0 63 11 0	'0'	
-loose int <- 1	= 3 0 63 11 0	'1'	
-loose int <- 1.005	= 3 0 63 11 0	'1'	
-loose int <- 1.5e0	= 3 0 63 11 0	'2'	
-loose int <- 1e40	= 3 0 63 11 0	'2147483647'	Warning 1264 Out of range value for column 'c' at row 1
-loose int <- 2.5e0	= 3 0 63 11 0	'2'	
-loose int <- 20240229	= 3 0 63 11 0	'20240229'	
-loose int <- 300	= 3 0 63 11 0	'300'	
-loose int <- 70	= 3 0 63 11 0	'70'	
-loose int <- 999.995	= 3 0 63 11 0	'1000'	
-loose int <- cast('5' as json)	= 3 0 63 11 0	'5'	
-loose int <- cast('[1]' as json)	= 3 0 63 11 0	'0'	Warning 3156 Invalid JSON value for CAST to INTEGER from column cast_as_json at row 1
-loose int <- time'10:11:12'	= 3 0 63 11 0	'101112'	
-loose int <- timestamp'2024-02-29 13:14:15.5'	= 3 0 63 11 0	'2147483647'	Warning 1264 Out of range value for column 'c' at row 1
-loose int <- true	= 3 0 63 11 0	'1'	
-loose int <- x'41'	= 3 0 63 11 0	'65'	
-loose int <- x'FF41'	= 3 0 63 11 0	'65345'	
-loose json <- ''	! 3140 22032 Invalid JSON text: "The document is empty." at position 0 in value for column 't.c'.
-loose json <- '1.6'	= 245 144 63 4294967295 0	'1.6'	
-loose json <- '10:11:12.55'	! 3140 22032 Invalid JSON text: "The document root must not be followed by other values." at position 2 in value for column 't.c'.
-loose json <- '12'	= 245 144 63 4294967295 0	'12'	
-loose json <- '12x'	! 3140 22032 Invalid JSON text: "The document root must not be followed by other values." at position 2 in value for column 't.c'.
-loose json <- '1969-12-31'	! 3140 22032 Invalid JSON text: "The document root must not be followed by other values." at position 4 in value for column 't.c'.
-loose json <- '2023-02-30'	! 3140 22032 Invalid JSON text: "The document root must not be followed by other values." at position 4 in value for column 't.c'.
-loose json <- '2024-00-10'	! 3140 22032 Invalid JSON text: "The document root must not be followed by other values." at position 4 in value for column 't.c'.
-loose json <- '2024-02-29 23:59:59.9999'	! 3140 22032 Invalid JSON text: "The document root must not be followed by other values." at position 4 in value for column 't.c'.
-loose json <- '3'	= 245 144 63 4294967295 0	'3'	
-loose json <- '5'	= 245 144 63 4294967295 0	'5'	
-loose json <- '900:00:00'	! 3140 22032 Invalid JSON text: "The document root must not be followed by other values." at position 3 in value for column 't.c'.
-loose json <- '99'	= 245 144 63 4294967295 0	'99'	
-loose json <- 'B'	! 3140 22032 Invalid JSON text: "Invalid value." at position 0 in value for column 't.c'.
-loose json <- 'a,x'	! 3140 22032 Invalid JSON text: "Invalid value." at position 0 in value for column 't.c'.
-loose json <- 'abc'	! 3140 22032 Invalid JSON text: "Invalid value." at position 0 in value for column 't.c'.
-loose json <- 'garbage'	! 3140 22032 Invalid JSON text: "Invalid value." at position 0 in value for column 't.c'.
-loose json <- '{"a": 1}'	= 245 144 63 4294967295 0	'{"a": 1}'	
-loose json <- '{a}'	! 3140 22032 Invalid JSON text: "Missing a name for object member." at position 1 in value for column 't.c'.
-loose json <- -1	! 3140 22032 Invalid JSON text: "not a JSON text, may need CAST" at position 0 in value for column 't.c'.
-loose json <- 0	! 3140 22032 Invalid JSON text: "not a JSON text, may need CAST" at position 0 in value for column 't.c'.
-loose json <- 1.005	! 3140 22032 Invalid JSON text: "not a JSON text, may need CAST" at position 0 in value for column 't.c'.
-loose json <- 1.5e0	! 3140 22032 Invalid JSON text: "not a JSON text, may need CAST" at position 0 in value for column 't.c'.
-loose json <- 18446744073709551615	! 3140 22032 Invalid JSON text: "not a JSON text, may need CAST" at position 0 in value for column 't.c'.
-loose json <- 20240229	! 3140 22032 Invalid JSON text: "not a JSON text, may need CAST" at position 0 in value for column 't.c'.
-loose json <- 2155	! 3140 22032 Invalid JSON text: "not a JSON text, may need CAST" at position 0 in value for column 't.c'.
-loose json <- 300	! 3140 22032 Invalid JSON text: "not a JSON text, may need CAST" at position 0 in value for column 't.c'.
-loose json <- 999.995	! 3140 22032 Invalid JSON text: "not a JSON text, may need CAST" at position 0 in value for column 't.c'.
-loose json <- cast('5' as json)	= 245 144 63 4294967295 0	'5'	
-loose json <- cast('[1]' as json)	= 245 144 63 4294967295 0	'[1]'	
-loose json <- time'10:11:12'	! 3140 22032 Invalid JSON text: "not a JSON text, may need CAST" at position 0 in value for column 't.c'.
-loose json <- timestamp'2024-02-29 13:14:15.5'	! 3140 22032 Invalid JSON text: "not a JSON text, may need CAST" at position 0 in value for column 't.c'.
-loose json <- true	! 3140 22032 Invalid JSON text: "not a JSON text, may need CAST" at position 0 in value for column 't.c'.
-loose json <- x'41'	! 3144 22032 Cannot create a JSON value from a string with CHARACTER SET 'binary'.
-loose set('a','b','c') <- ' 7 '	= 254 2048 255 20 0	''	Warning 1265 Data truncated for column 'c' at row 1
-loose set('a','b','c') <- ''	= 254 2048 255 20 0	''	
-loose set('a','b','c') <- '0000-00-00'	= 254 2048 255 20 0	''	Warning 1265 Data truncated for column 'c' at row 1
-loose set('a','b','c') <- '1.6'	= 254 2048 255 20 0	''	Warning 1265 Data truncated for column 'c' at row 1
-loose set('a','b','c') <- '10:11:12.55'	= 254 2048 255 20 0	''	Warning 1265 Data truncated for column 'c' at row 1
-loose set('a','b','c') <- '12'	= 254 2048 255 20 0	''	Warning 1265 Data truncated for column 'c' at row 1
-loose set('a','b','c') <- '12x'	= 254 2048 255 20 0	''	Warning 1265 Data truncated for column 'c' at row 1
-loose set('a','b','c') <- '1969-12-31'	= 254 2048 255 20 0	''	Warning 1265 Data truncated for column 'c' at row 1
-loose set('a','b','c') <- '2023-02-30'	= 254 2048 255 20 0	''	Warning 1265 Data truncated for column 'c' at row 1
-loose set('a','b','c') <- '2024-00-10'	= 254 2048 255 20 0	''	Warning 1265 Data truncated for column 'c' at row 1
-loose set('a','b','c') <- 'B'	= 254 2048 255 20 0	'b'	
-loose set('a','b','c') <- 'a,c'	= 254 2048 255 20 0	'a,c'	
-loose set('a','b','c') <- 'a,x'	= 254 2048 255 20 0	'a'	Warning 1265 Data truncated for column 'c' at row 1
-loose set('a','b','c') <- 'abc  '	= 254 2048 255 20 0	''	Warning 1265 Data truncated for column 'c' at row 1
-loose set('a','b','c') <- 'abc'	= 254 2048 255 20 0	''	Warning 1265 Data truncated for column 'c' at row 1
-loose set('a','b','c') <- 'abcd'	= 254 2048 255 20 0	''	Warning 1265 Data truncated for column 'c' at row 1
-loose set('a','b','c') <- 'garbage'	= 254 2048 255 20 0	''	Warning 1265 Data truncated for column 'c' at row 1
-loose set('a','b','c') <- '{"a": 1}'	= 254 2048 255 20 0	''	Warning 1265 Data truncated for column 'c' at row 1
-loose set('a','b','c') <- '{a}'	= 254 2048 255 20 0	''	Warning 1265 Data truncated for column 'c' at row 1
-loose set('a','b','c') <- -1234.5678	= 254 2048 255 20 0	'b,c'	Warning 1265 Data truncated for column 'c' at row 1
-loose set('a','b','c') <- 0	= 254 2048 255 20 0	''	
-loose set('a','b','c') <- 1.005	= 254 2048 255 20 0	'a'	
-loose set('a','b','c') <- 1.5e0	= 254 2048 255 20 0	'a'	
-loose set('a','b','c') <- 101112	= 254 2048 255 20 0	''	Warning 1265 Data truncated for column 'c' at row 1
-loose set('a','b','c') <- 2.5e0	= 254 2048 255 20 0	'b'	
-loose set('a','b','c') <- 20240229	= 254 2048 255 20 0	'a,c'	Warning 1265 Data truncated for column 'c' at row 1
-loose set('a','b','c') <- 2155	= 254 2048 255 20 0	'a,b'	Warning 1265 Data truncated for column 'c' at row 1
-loose set('a','b','c') <- 300	= 254 2048 255 20 0	'c'	Warning 1265 Data truncated for column 'c' at row 1
-loose set('a','b','c') <- 999.995	= 254 2048 255 20 0	'a,b,c'	Warning 1265 Data truncated for column 'c' at row 1
-loose set('a','b','c') <- cast('5' as json)	= 254 2048 255 20 0	'a,c'	
-loose set('a','b','c') <- time'10:11:12'	= 254 2048 255 20 0	''	Warning 1265 Data truncated for column 'c' at row 1
-loose set('a','b','c') <- timestamp'2024-02-29 13:14:15.5'	= 254 2048 255 20 0	''	Warning 1265 Data truncated for column 'c' at row 1
-loose set('a','b','c') <- x'41'	= 254 2048 255 20 0	'a'	
-loose set('a','b','c') <- x'FF41'	= 254 2048 255 20 0	''	Warning 1265 Data truncated for column 'c' at row 1
-loose time <- ' 7 '	= 11 128 63 10 0	'00:00:07'	Warning 4096 Delimiter ' ' in position 0 in datetime value ' 7 ' at row 1 is superfluous and is deprecated. Please remove.
-loose time <- '1.6'	= 11 128 63 10 0	'00:00:02'	
-loose time <- '12'	= 11 128 63 10 0	'00:00:12'	
-loose time <- '12x'	= 11 128 63 10 0	'00:00:12'	Warning 1265 Data truncated for column 'c' at row 1
-loose time <- '2023-02-30'	= 11 128 63 10 0	'00:20:23'	Warning 1265 Data truncated for column 'c' at row 1
-loose time <- '2024-00-10'	= 11 128 63 10 0	'00:20:24'	Warning 1265 Data truncated for column 'c' at row 1
-loose time <- '2024-02-29 23:59:59.9999'	= 11 128 63 10 0	'24:00:00'	Note 1265 Data truncated for column 'c' at row 1
-loose time <- '2024-02-29'	= 11 128 63 10 0	'00:20:24'	Warning 1265 Data truncated for column 'c' at row 1
-loose time <- '3'	= 11 128 63 10 0	'00:00:03'	
-loose time <- '900:00:00'	= 11 128 63 10 0	'838:59:59'	Warning 1264 Out of range value for column 'c' at row 1
-loose time <- 'a,c'	= 11 128 63 10 0	'00:00:00'	Warning 1265 Data truncated for column 'c' at row 1
-loose time <- 'abc  '	= 11 128 63 10 0	'00:00:00'	Warning 1265 Data truncated for column 'c' at row 1
-loose time <- 'abc'	= 11 128 63 10 0	'00:00:00'	Warning 1265 Data truncated for column 'c' at row 1
-loose time <- 'garbage'	= 11 128 63 10 0	'00:00:00'	Warning 1265 Data truncated for column 'c' at row 1
-loose time <- '日本'	= 11 128 63 10 0	'00:00:00'	Warning 1265 Data truncated for column 'c' at row 1
-loose time <- -1	= 11 128 63 10 0	'-00:00:01'	
-loose time <- -1234.5678	= 11 128 63 10 0	'-00:12:35'	
-loose time <- 0	= 11 128 63 10 0	'00:00:00'	
-loose time <- 1	= 11 128 63 10 0	'00:00:01'	
-loose time <- 1.005	= 11 128 63 10 0	'00:00:01'	
-loose time <- 101112	= 11 128 63 10 0	'10:11:12'	
-loose time <- 18446744073709551615	= 11 128 63 10 0	'838:59:59'	Warning 1264 Out of range value for column 'c' at row 1
-loose time <- 1e40	= 11 128 63 10 0	'838:59:59'	Warning 1264 Out of range value for column 'c' at row 1
-loose time <- 2.5e0	= 11 128 63 10 0	'00:00:03'	
-loose time <- 2155	= 11 128 63 10 0	'00:21:55'	
-loose time <- 70	= 11 128 63 10 0	'00:00:00'	Warning 1264 Out of range value for column 'c' at row 1
-loose time <- cast('5' as json)	= 11 128 63 10 0	NULL	Warning 3156 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column cast_as_json at row 1
-loose time <- cast('[1]' as json)	= 11 128 63 10 0	NULL	Warning 3156 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column cast_as_json at row 1
-loose time <- time'10:11:12'	= 11 128 63 10 0	'10:11:12'	
-loose time <- true	= 11 128 63 10 0	'00:00:01'	
-loose time <- x'41'	= 11 128 63 10 0	'00:00:00'	Warning 1265 Data truncated for column 'c' at row 1
-loose time(1) <- ' 7 '	= 11 128 63 12 1	'00:00:07.0'	Warning 4096 Delimiter ' ' in position 0 in datetime value ' 7 ' at row 1 is superfluous and is deprecated. Please remove.
-loose time(1) <- ''	= 11 128 63 12 1	'00:00:00.0'	
-loose time(1) <- '0000-00-00'	= 11 128 63 12 1	'00:00:00.0'	Warning 1265 Data truncated for column 'c' at row 1
-loose time(1) <- '1.6'	= 11 128 63 12 1	'00:00:01.6'	
-loose time(1) <- '10:11:12.55'	= 11 128 63 12 1	'10:11:12.6'	
-loose time(1) <- '12'	= 11 128 63 12 1	'00:00:12.0'	
-loose time(1) <- '1969-12-31'	= 11 128 63 12 1	'00:00:00.0'	Warning 1264 Out of range value for column 'c' at row 1
-loose time(1) <- '2023-02-30'	= 11 128 63 12 1	'00:20:23.0'	Warning 1265 Data truncated for column 'c' at row 1
-loose time(1) <- '2024-00-10'	= 11 128 63 12 1	'00:20:24.0'	Warning 1265 Data truncated for column 'c' at row 1
-loose time(1) <- '2024-02-29 23:59:59.9999'	= 11 128 63 12 1	'24:00:00.0'	Note 1265 Data truncated for column 'c' at row 1
-loose time(1) <- '5'	= 11 128 63 12 1	'00:00:05.0'	
-loose time(1) <- '900:00:00'	= 11 128 63 12 1	'838:59:59.0'	Warning 1264 Out of range value for column 'c' at row 1
-loose time(1) <- '99'	= 11 128 63 12 1	'00:00:00.0'	Warning 1264 Out of range value for column 'c' at row 1
-loose time(1) <- 'a,c'	= 11 128 63 12 1	'00:00:00.0'	Warning 1265 Data truncated for column 'c' at row 1
-loose time(1) <- 'a,x'	= 11 128 63 12 1	'00:00:00.0'	Warning 1265 Data truncated for column 'c' at row 1
-loose time(1) <- 'abc  '	= 11 128 63 12 1	'00:00:00.0'	Warning 1265 Data truncated for column 'c' at row 1
-loose time(1) <- 'abc'	= 11 128 63 12 1	'00:00:00.0'	Warning 1265 Data truncated for column 'c' at row 1
-loose time(1) <- '{a}'	= 11 128 63 12 1	'00:00:00.0'	Warning 1265 Data truncated for column 'c' at row 1
-loose time(1) <- '日本'	= 11 128 63 12 1	'00:00:00.0'	Warning 1265 Data truncated for column 'c' at row 1
-loose time(1) <- 0	= 11 128 63 12 1	'00:00:00.0'	
-loose time(1) <- 1	= 11 128 63 12 1	'00:00:01.0'	
-loose time(1) <- 1.005	= 11 128 63 12 1	'00:00:01.0'	
-loose time(1) <- 1.5e0	= 11 128 63 12 1	'00:00:01.5'	
-loose time(1) <- 101112	= 11 128 63 12 1	'10:11:12.0'	
-loose time(1) <- 18446744073709551615	= 11 128 63 12 1	'838:59:59.0'	Warning 1264 Out of range value for column 'c' at row 1
-loose time(1) <- 1e40	= 11 128 63 12 1	'838:59:59.0'	Warning 1264 Out of range value for column 'c' at row 1
-loose time(1) <- 2.5e0	= 11 128 63 12 1	'00:00:02.5'	
-loose time(1) <- 20240229	= 11 128 63 12 1	'838:59:59.0'	Warning 1264 Out of range value for column 'c' at row 1
-loose time(1) <- 2155	= 11 128 63 12 1	'00:21:55.0'	
-loose time(1) <- 300	= 11 128 63 12 1	'00:03:00.0'	
-loose time(1) <- 999.995	= 11 128 63 12 1	'00:00:00.0'	Warning 1264 Out of range value for column 'c' at row 1
-loose time(1) <- cast('5' as json)	= 11 128 63 12 1	NULL	Warning 3156 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column cast_as_json at row 1
-loose time(1) <- true	= 11 128 63 12 1	'00:00:01.0'	
-loose time(1) <- x'41'	= 11 128 63 12 1	'00:00:00.0'	Warning 1265 Data truncated for column 'c' at row 1
-loose time(1) <- x'FF41'	= 11 128 63 12 1	'00:00:00.0'	Warning 1265 Data truncated for column 'c' at row 1
-loose timestamp <- ' 7 '	= 7 128 63 19 0	'0000-00-00 00:00:00'	Warning 1265 Data truncated for column 'c' at row 1
-loose timestamp <- ''	= 7 128 63 19 0	'0000-00-00 00:00:00'	Warning 1265 Data truncated for column 'c' at row 1
-loose timestamp <- '0000-00-00'	= 7 128 63 19 0	'0000-00-00 00:00:00'	
-loose timestamp <- '1.6'	= 7 128 63 19 0	'0000-00-00 00:00:00'	Warning 1265 Data truncated for column 'c' at row 1
-loose timestamp <- '10:11:12.55'	= 7 128 63 19 0	'0000-00-00 00:00:00'	Warning 1265 Data truncated for column 'c' at row 1
-loose timestamp <- '12'	= 7 128 63 19 0	'0000-00-00 00:00:00'	Warning 1265 Data truncated for column 'c' at row 1
-loose timestamp <- '12x'	= 7 128 63 19 0	'0000-00-00 00:00:00'	Warning 1265 Data truncated for column 'c' at row 1
-loose timestamp <- '1969-12-31'	= 7 128 63 19 0	'0000-00-00 00:00:00'	Warning 1264 Out of range value for column 'c' at row 1
-loose timestamp <- '2023-02-30'	= 7 128 63 19 0	'0000-00-00 00:00:00'	Warning 1264 Out of range value for column 'c' at row 1
-loose timestamp <- '2024-00-10'	= 7 128 63 19 0	'0000-00-00 00:00:00'	Warning 1264 Out of range value for column 'c' at row 1
-loose timestamp <- '2024-02-29 23:59:59.9999'	= 7 128 63 19 0	'2024-03-01 00:00:00'	
-loose timestamp <- '3'	= 7 128 63 19 0	'0000-00-00 00:00:00'	Warning 1265 Data truncated for column 'c' at row 1
-loose timestamp <- '900:00:00'	= 7 128 63 19 0	'0000-00-00 00:00:00'	Warning 1264 Out of range value for column 'c' at row 1
-loose timestamp <- 'B'	= 7 128 63 19 0	'0000-00-00 00:00:00'	Warning 1265 Data truncated for column 'c' at row 1
-loose timestamp <- 'a,c'	= 7 128 63 19 0	'0000-00-00 00:00:00'	Warning 1265 Data truncated for column 'c' at row 1
-loose timestamp <- 'abc'	= 7 128 63 19 0	'0000-00-00 00:00:00'	Warning 1265 Data truncated for column 'c' at row 1
-loose timestamp <- 'garbage'	= 7 128 63 19 0	'0000-00-00 00:00:00'	Warning 1265 Data truncated for column 'c' at row 1
-loose timestamp <- '{a}'	= 7 128 63 19 0	'0000-00-00 00:00:00'	Warning 1265 Data truncated for column 'c' at row 1
-loose timestamp <- '日本'	= 7 128 63 19 0	'0000-00-00 00:00:00'	Warning 1265 Data truncated for column 'c' at row 1
-loose timestamp <- -1234.5678	= 7 128 63 19 0	'0000-00-00 00:00:00'	Warning 1264 Out of range value for column 'c' at row 1
-loose timestamp <- 0	= 7 128 63 19 0	'0000-00-00 00:00:00'	
-loose timestamp <- 1	= 7 128 63 19 0	'0000-00-00 00:00:00'	Warning 1265 Data truncated for column 'c' at row 1
-loose timestamp <- 101112	= 7 128 63 19 0	'2010-11-12 00:00:00'	
-loose timestamp <- 18446744073709551615	= 7 128 63 19 0	'0000-00-00 00:00:00'	Warning 1264 Out of range value for column 'c' at row 1
-loose timestamp <- 2.5e0	= 7 128 63 19 0	'0000-00-00 00:00:00'	Warning 1265 Data truncated for column 'c' at row 1
-loose timestamp <- 20240229	= 7 128 63 19 0	'2024-02-29 00:00:00'	
-loose timestamp <- 2155	= 7 128 63 19 0	'0000-00-00 00:00:00'	Warning 1265 Data truncated for column 'c' at row 1
-loose timestamp <- 300	= 7 128 63 19 0	'0000-00-00 00:00:00'	Warning 1265 Data truncated for column 'c' at row 1
-loose timestamp <- 999.995	= 7 128 63 19 0	'0000-00-00 00:00:00'	Warning 1265 Data truncated for column 'c' at row 1
-loose timestamp <- time'10:11:12'	= 7 128 63 19 0	'2024-02-29 10:11:12'	
-loose timestamp <- timestamp'2024-02-29 13:14:15.5'	= 7 128 63 19 0	'2024-02-29 13:14:16'	
-loose timestamp <- true	= 7 128 63 19 0	'0000-00-00 00:00:00'	Warning 1265 Data truncated for column 'c' at row 1
-loose timestamp <- x'41'	= 7 128 63 19 0	'0000-00-00 00:00:00'	Warning 1265 Data truncated for column 'c' at row 1
-loose tinyint <- ' 7 '	= 1 0 63 4 0	'7'	
-loose tinyint <- '1.6'	= 1 0 63 4 0	'2'	
-loose tinyint <- '10:11:12.55'	= 1 0 63 4 0	'10'	Warning 1265 Data truncated for column 'c' at row 1
-loose tinyint <- '12'	= 1 0 63 4 0	'12'	
-loose tinyint <- '12x'	= 1 0 63 4 0	'12'	Warning 1265 Data truncated for column 'c' at row 1
-loose tinyint <- '1969-12-31'	= 1 0 63 4 0	'127'	Warning 1264 Out of range value for column 'c' at row 1
-loose tinyint <- '2023-02-30'	= 1 0 63 4 0	'127'	Warning 1264 Out of range value for column 'c' at row 1
-loose tinyint <- '2024-00-10'	= 1 0 63 4 0	'127'	Warning 1264 Out of range value for column 'c' at row 1
-loose tinyint <- '2024-02-29 23:59:59.9999'	= 1 0 63 4 0	'127'	Warning 1264 Out of range value for column 'c' at row 1
-loose tinyint <- '2024-02-29'	= 1 0 63 4 0	'127'	Warning 1264 Out of range value for column 'c' at row 1
-loose tinyint <- '3'	= 1 0 63 4 0	'3'	
-loose tinyint <- '5'	= 1 0 63 4 0	'5'	
-loose tinyint <- '900:00:00'	= 1 0 63 4 0	'127'	Warning 1264 Out of range value for column 'c' at row 1
-loose tinyint <- '99'	= 1 0 63 4 0	'99'	
-loose tinyint <- 'B'	= 1 0 63 4 0	'0'	Warning 1366 Incorrect integer value: 'B' for column 'c' at row 1
-loose tinyint <- 'a,c'	= 1 0 63 4 0	'0'	Warning 1366 Incorrect integer value: 'a,c' for column 'c' at row 1
-loose tinyint <- 'a,x'	= 1 0 63 4 0	'0'	Warning 1366 Incorrect integer value: 'a,x' for column 'c' at row 1
-loose tinyint <- 'abc'	= 1 0 63 4 0	'0'	Warning 1366 Incorrect integer value: 'abc' for column 'c' at row 1
-loose tinyint <- 'abcd'	= 1 0 63 4 0	'0'	Warning 1366 Incorrect integer value: 'abcd' for column 'c' at row 1
-loose tinyint <- 'garbage'	= 1 0 63 4 0	'0'	Warning 1366 Incorrect integer value: 'garbage' for column 'c' at row 1
-loose tinyint <- '{"a": 1}'	= 1 0 63 4 0	'0'	Warning 1366 Incorrect integer value: '{"a": 1}' for column 'c' at row 1
-loose tinyint <- '{a}'	= 1 0 63 4 0	'0'	Warning 1366 Incorrect integer value: '{a}' for column 'c' at row 1
-loose tinyint <- -1234.5678	= 1 0 63 4 0	'-128'	Warning 1264 Out of range value for column 'c' at row 1
-loose tinyint <- 0	= 1 0 63 4 0	'0'	
-loose tinyint <- 1	= 1 0 63 4 0	'1'	
-loose tinyint <- 1.005	= 1 0 63 4 0	'1'	
-loose tinyint <- 1.5e0	= 1 0 63 4 0	'2'	
-loose tinyint <- 101112	= 1 0 63 4 0	'127'	Warning 1264 Out of range value for column 'c' at row 1
-loose tinyint <- 1e40	= 1 0 63 4 0	'127'	Warning 1264 Out of range value for column 'c' at row 1
-loose tinyint <- 2.5e0	= 1 0 63 4 0	'2'	
-loose tinyint <- 20240229	= 1 0 63 4 0	'127'	Warning 1264 Out of range value for column 'c' at row 1
-loose tinyint <- 2155	= 1 0 63 4 0	'127'	Warning 1264 Out of range value for column 'c' at row 1
-loose tinyint <- 999.995	= 1 0 63 4 0	'127'	Warning 1264 Out of range value for column 'c' at row 1
-loose tinyint <- cast('5' as json)	= 1 0 63 4 0	'5'	
-loose tinyint <- cast('[1]' as json)	= 1 0 63 4 0	'0'	Warning 3156 Invalid JSON value for CAST to INTEGER from column cast_as_json at row 1
-loose tinyint <- time'10:11:12'	= 1 0 63 4 0	'127'	Warning 1264 Out of range value for column 'c' at row 1
-loose tinyint <- timestamp'2024-02-29 13:14:15.5'	= 1 0 63 4 0	'127'	Warning 1264 Out of range value for column 'c' at row 1
-loose tinyint <- true	= 1 0 63 4 0	'1'	
-loose tinyint <- x'FF41'	= 1 0 63 4 0	'127'	Warning 1264 Out of range value for column 'c' at row 1
-loose tinyint unsigned <- '0000-00-00'	= 1 32 63 3 0	'0'	Warning 1265 Data truncated for column 'c' at row 1
-loose tinyint unsigned <- '1.6'	= 1 32 63 3 0	'2'	
-loose tinyint unsigned <- '10:11:12.55'	= 1 32 63 3 0	'10'	Warning 1265 Data truncated for column 'c' at row 1
-loose tinyint unsigned <- '12'	= 1 32 63 3 0	'12'	
-loose tinyint unsigned <- '12x'	= 1 32 63 3 0	'12'	Warning 1265 Data truncated for column 'c' at row 1
-loose tinyint unsigned <- '1969-12-31'	= 1 32 63 3 0	'255'	Warning 1264 Out of range value for column 'c' at row 1
-loose tinyint unsigned <- '2023-02-30'	= 1 32 63 3 0	'255'	Warning 1264 Out of range value for column 'c' at row 1
-loose tinyint unsigned <- '2024-00-10'	= 1 32 63 3 0	'255'	Warning 1264 Out of range value for column 'c' at row 1
-loose tinyint unsigned <- '2024-02-29 23:59:59.9999'	= 1 32 63 3 0	'255'	Warning 1264 Out of range value for column 'c' at row 1
-loose tinyint unsigned <- '2024-02-29'	= 1 32 63 3 0	'255'	Warning 1264 Out of range value for column 'c' at row 1
-loose tinyint unsigned <- '3'	= 1 32 63 3 0	'3'	
-loose tinyint unsigned <- '5'	= 1 32 63 3 0	'5'	
-loose tinyint unsigned <- '900:00:00'	= 1 32 63 3 0	'255'	Warning 1264 Out of range value for column 'c' at row 1
-loose tinyint unsigned <- 'B'	= 1 32 63 3 0	'0'	Warning 1366 Incorrect integer value: 'B' for column 'c' at row 1
-loose tinyint unsigned <- 'a,c'	= 1 32 63 3 0	'0'	Warning 1366 Incorrect integer value: 'a,c' for column 'c' at row 1
-loose tinyint unsigned <- 'a,x'	= 1 32 63 3 0	'0'	Warning 1366 Incorrect integer value: 'a,x' for column 'c' at row 1
-loose tinyint unsigned <- 'abc'	= 1 32 63 3 0	'0'	Warning 1366 Incorrect integer value: 'abc' for column 'c' at row 1
-loose tinyint unsigned <- 'garbage'	= 1 32 63 3 0	'0'	Warning 1366 Incorrect integer value: 'garbage' for column 'c' at row 1
-loose tinyint unsigned <- '{"a": 1}'	= 1 32 63 3 0	'0'	Warning 1366 Incorrect integer value: '{"a": 1}' for column 'c' at row 1
-loose tinyint unsigned <- '{a}'	= 1 32 63 3 0	'0'	Warning 1366 Incorrect integer value: '{a}' for column 'c' at row 1
-loose tinyint unsigned <- '日本'	= 1 32 63 3 0	'0'	Warning 1366 Incorrect integer value: '\xe6\x97\xa5\xe6\x9c\xac' for column 'c' at row 1
-loose tinyint unsigned <- -1	= 1 32 63 3 0	'0'	Warning 1264 Out of range value for column 'c' at row 1
-loose tinyint unsigned <- -1234.5678	= 1 32 63 3 0	'0'	Warning 1264 Out of range value for column 'c' at row 1
-loose tinyint unsigned <- 0	= 1 32 63 3 0	'0'	
-loose tinyint unsigned <- 1.005	= 1 32 63 3 0	'1'	
-loose tinyint unsigned <- 101112	= 1 32 63 3 0	'255'	Warning 1264 Out of range value for column 'c' at row 1
-loose tinyint unsigned <- 18446744073709551615	= 1 32 63 3 0	'255'	Warning 1264 Out of range value for column 'c' at row 1
-loose tinyint unsigned <- 1e40	= 1 32 63 3 0	'255'	Warning 1264 Out of range value for column 'c' at row 1
-loose tinyint unsigned <- 2.5e0	= 1 32 63 3 0	'2'	
-loose tinyint unsigned <- 20240229	= 1 32 63 3 0	'255'	Warning 1264 Out of range value for column 'c' at row 1
-loose tinyint unsigned <- 2155	= 1 32 63 3 0	'255'	Warning 1264 Out of range value for column 'c' at row 1
-loose tinyint unsigned <- 300	= 1 32 63 3 0	'255'	Warning 1264 Out of range value for column 'c' at row 1
-loose tinyint unsigned <- 70	= 1 32 63 3 0	'70'	
-loose tinyint unsigned <- 999.995	= 1 32 63 3 0	'255'	Warning 1264 Out of range value for column 'c' at row 1
-loose tinyint unsigned <- cast('5' as json)	= 1 32 63 3 0	'5'	
-loose tinyint unsigned <- cast('[1]' as json)	= 1 32 63 3 0	'0'	Warning 3156 Invalid JSON value for CAST to INTEGER from column cast_as_json at row 1
-loose tinyint unsigned <- time'10:11:12'	= 1 32 63 3 0	'255'	Warning 1264 Out of range value for column 'c' at row 1
-loose tinyint unsigned <- timestamp'2024-02-29 13:14:15.5'	= 1 32 63 3 0	'255'	Warning 1264 Out of range value for column 'c' at row 1
-loose tinyint unsigned <- true	= 1 32 63 3 0	'1'	
-loose tinyint unsigned <- x'41'	= 1 32 63 3 0	'65'	
-loose tinyint unsigned <- x'FF41'	= 1 32 63 3 0	'255'	Warning 1264 Out of range value for column 'c' at row 1
-loose tinytext <- ''	= 252 16 255 255 0	''	
-loose tinytext <- '1.6'	= 252 16 255 255 0	'1.6'	
-loose tinytext <- '12x'	= 252 16 255 255 0	'12x'	
-loose tinytext <- '1969-12-31'	= 252 16 255 255 0	'1969-12-31'	
-loose tinytext <- '2024-00-10'	= 252 16 255 255 0	'2024-00-10'	
-loose tinytext <- '2024-02-29 23:59:59.9999'	= 252 16 255 255 0	'2024-02-29 23:59:59.9999'	
-loose tinytext <- '2024-02-29'	= 252 16 255 255 0	'2024-02-29'	
-loose tinytext <- '5'	= 252 16 255 255 0	'5'	
-loose tinytext <- '99'	= 252 16 255 255 0	'99'	
-loose tinytext <- 'a,x'	= 252 16 255 255 0	'a,x'	
-loose tinytext <- 'abc'	= 252 16 255 255 0	'abc'	
-loose tinytext <- 'abcd'	= 252 16 255 255 0	'abcd'	
-loose tinytext <- '{"a": 1}'	= 252 16 255 255 0	'{"a": 1}'	
-loose tinytext <- '{a}'	= 252 16 255 255 0	'{a}'	
-loose tinytext <- -1	= 252 16 255 255 0	'-1'	
-loose tinytext <- -1234.5678	= 252 16 255 255 0	'-1234.5678'	
-loose tinytext <- 1.005	= 252 16 255 255 0	'1.005'	
-loose tinytext <- 101112	= 252 16 255 255 0	'101112'	
-loose tinytext <- 18446744073709551615	= 252 16 255 255 0	'18446744073709551615'	
-loose tinytext <- 1e40	= 252 16 255 255 0	'1e40'	
-loose tinytext <- 2.5e0	= 252 16 255 255 0	'2.5'	
-loose tinytext <- 20240229	= 252 16 255 255 0	'20240229'	
-loose tinytext <- 2155	= 252 16 255 255 0	'2155'	
-loose tinytext <- 300	= 252 16 255 255 0	'300'	
-loose tinytext <- 70	= 252 16 255 255 0	'70'	
-loose tinytext <- 999.995	= 252 16 255 255 0	'999.995'	
-loose tinytext <- cast('5' as json)	= 252 16 255 255 0	'5'	
-loose tinytext <- cast('[1]' as json)	= 252 16 255 255 0	'[1]'	
-loose tinytext <- time'10:11:12'	= 252 16 255 255 0	'10:11:12'	
-loose tinytext <- timestamp'2024-02-29 13:14:15.5'	= 252 16 255 255 0	'2024-02-29 13:14:15.5'	
-loose tinytext <- x'41'	= 252 16 255 255 0	'A'	
-loose tinytext <- x'FF41'	= 252 16 255 255 0	''	Warning 1366 Incorrect string value: '\\xFFA' for column 'c' at row 1
-loose varbinary(3) <- ' 7 '	= 253 128 63 3 0	' 7 '	
-loose varbinary(3) <- ''	= 253 128 63 3 0	''	
-loose varbinary(3) <- '0000-00-00'	= 253 128 63 3 0	'000'	Warning 1265 Data truncated for column 'c' at row 1
-loose varbinary(3) <- '1.6'	= 253 128 63 3 0	'1.6'	
-loose varbinary(3) <- '12'	= 253 128 63 3 0	'12'	
-loose varbinary(3) <- '12x'	= 253 128 63 3 0	'12x'	
-loose varbinary(3) <- '1969-12-31'	= 253 128 63 3 0	'196'	Warning 1265 Data truncated for column 'c' at row 1
-loose varbinary(3) <- '2023-02-30'	= 253 128 63 3 0	'202'	Warning 1265 Data truncated for column 'c' at row 1
-loose varbinary(3) <- '2024-02-29 23:59:59.9999'	= 253 128 63 3 0	'202'	Warning 1265 Data truncated for column 'c' at row 1
-loose varbinary(3) <- '3'	= 253 128 63 3 0	'3'	
-loose varbinary(3) <- '5'	= 253 128 63 3 0	'5'	
-loose varbinary(3) <- '900:00:00'	= 253 128 63 3 0	'900'	Warning 1265 Data truncated for column 'c' at row 1
-loose varbinary(3) <- '99'	= 253 128 63 3 0	'99'	
-loose varbinary(3) <- 'B'	= 253 128 63 3 0	'B'	
-loose varbinary(3) <- 'a,c'	= 253 128 63 3 0	'a,c'	
-loose varbinary(3) <- 'abc  '	= 253 128 63 3 0	'abc'	Warning 1265 Data truncated for column 'c' at row 1
-loose varbinary(3) <- 'abc'	= 253 128 63 3 0	'abc'	
-loose varbinary(3) <- 'garbage'	= 253 128 63 3 0	'gar'	Warning 1265 Data truncated for column 'c' at row 1
-loose varbinary(3) <- '{"a": 1}'	= 253 128 63 3 0	'{"a'	Warning 1265 Data truncated for column 'c' at row 1
-loose varbinary(3) <- '{a}'	= 253 128 63 3 0	'{a}'	
-loose varbinary(3) <- '日本'	= 253 128 63 3 0	'\xe6\x97\xa5'	Warning 1265 Data truncated for column 'c' at row 1
-loose varbinary(3) <- -1	= 253 128 63 3 0	'-1'	
-loose varbinary(3) <- -1234.5678	= 253 128 63 3 0	'-12'	Warning 1265 Data truncated for column 'c' at row 1
-loose varbinary(3) <- 0	= 253 128 63 3 0	'0'	
-loose varbinary(3) <- 1.005	= 253 128 63 3 0	'1.0'	Warning 1265 Data truncated for column 'c' at row 1
-loose varbinary(3) <- 101112	= 253 128 63 3 0	'101'	Warning 1265 Data truncated for column 'c' at row 1
-loose varbinary(3) <- 1e40	= 253 128 63 3 0	'1e4'	Warning 1265 Data truncated for column 'c' at row 1
-loose varbinary(3) <- 2155	= 253 128 63 3 0	'215'	Warning 1265 Data truncated for column 'c' at row 1
-loose varbinary(3) <- 999.995	= 253 128 63 3 0	'999'	Warning 1265 Data truncated for column 'c' at row 1
-loose varbinary(3) <- cast('5' as json)	= 253 128 63 3 0	'5'	
-loose varbinary(3) <- cast('[1]' as json)	= 253 128 63 3 0	'[1]'	
-loose varbinary(3) <- true	= 253 128 63 3 0	'1'	
-loose varbinary(3) <- x'41'	= 253 128 63 3 0	'A'	
-loose varchar(3) <- ' 7 '	= 253 0 255 12 0	' 7 '	
-loose varchar(3) <- ''	= 253 0 255 12 0	''	
-loose varchar(3) <- '12'	= 253 0 255 12 0	'12'	
-loose varchar(3) <- '1969-12-31'	= 253 0 255 12 0	'196'	Warning 1265 Data truncated for column 'c' at row 1
-loose varchar(3) <- '2024-00-10'	= 253 0 255 12 0	'202'	Warning 1265 Data truncated for column 'c' at row 1
-loose varchar(3) <- '2024-02-29 23:59:59.9999'	= 253 0 255 12 0	'202'	Warning 1265 Data truncated for column 'c' at row 1
-loose varchar(3) <- '2024-02-29'	= 253 0 255 12 0	'202'	Warning 1265 Data truncated for column 'c' at row 1
-loose varchar(3) <- '3'	= 253 0 255 12 0	'3'	
-loose varchar(3) <- '900:00:00'	= 253 0 255 12 0	'900'	Warning 1265 Data truncated for column 'c' at row 1
-loose varchar(3) <- 'B'	= 253 0 255 12 0	'B'	
-loose varchar(3) <- 'a,c'	= 253 0 255 12 0	'a,c'	
-loose varchar(3) <- 'a,x'	= 253 0 255 12 0	'a,x'	
-loose varchar(3) <- 'abc  '	= 253 0 255 12 0	'abc'	Note 1265 Data truncated for column 'c' at row 1
-loose varchar(3) <- 'abc'	= 253 0 255 12 0	'abc'	
-loose varchar(3) <- 'abcd'	= 253 0 255 12 0	'abc'	Warning 1265 Data truncated for column 'c' at row 1
-loose varchar(3) <- 'garbage'	= 253 0 255 12 0	'gar'	Warning 1265 Data truncated for column 'c' at row 1
-loose varchar(3) <- '{a}'	= 253 0 255 12 0	'{a}'	
-loose varchar(3) <- '日本'	= 253 0 255 12 0	'\xe6\x97\xa5\xe6\x9c\xac'	
-loose varchar(3) <- -1234.5678	= 253 0 255 12 0	'-12'	Warning 1265 Data truncated for column 'c' at row 1
-loose varchar(3) <- 0	= 253 0 255 12 0	'0'	
-loose varchar(3) <- 1	= 253 0 255 12 0	'1'	
-loose varchar(3) <- 1.005	= 253 0 255 12 0	'1.0'	Warning 1265 Data truncated for column 'c' at row 1
-loose varchar(3) <- 1.5e0	= 253 0 255 12 0	'1.5'	
-loose varchar(3) <- 18446744073709551615	= 253 0 255 12 0	'184'	Warning 1265 Data truncated for column 'c' at row 1
-loose varchar(3) <- 1e40	= 253 0 255 12 0	'1e4'	Warning 1265 Data truncated for column 'c' at row 1
-loose varchar(3) <- 2.5e0	= 253 0 255 12 0	'2.5'	
-loose varchar(3) <- 20240229	= 253 0 255 12 0	'202'	Warning 1265 Data truncated for column 'c' at row 1
-loose varchar(3) <- 2155	= 253 0 255 12 0	'215'	Warning 1265 Data truncated for column 'c' at row 1
-loose varchar(3) <- cast('5' as json)	= 253 0 255 12 0	'5'	
-loose varchar(3) <- cast('[1]' as json)	= 253 0 255 12 0	'[1]'	
-loose varchar(3) <- time'10:11:12'	= 253 0 255 12 0	'10:'	Warning 1265 Data truncated for column 'c' at row 1
-loose varchar(3) <- timestamp'2024-02-29 13:14:15.5'	= 253 0 255 12 0	'202'	Warning 1265 Data truncated for column 'c' at row 1
-loose varchar(3) <- true	= 253 0 255 12 0	'1'	
-loose varchar(3) <- x'41'	= 253 0 255 12 0	'A'	
-loose varchar(3) <- x'FF41'	= 253 0 255 12 0	''	Warning 1366 Incorrect string value: '\\xFFA' for column 'c' at row 1
-loose varchar(3) character set latin1 <- ' 7 '	= 253 0 8 3 0	' 7 '	
-loose varchar(3) character set latin1 <- '1.6'	= 253 0 8 3 0	'1.6'	
-loose varchar(3) character set latin1 <- '12'	= 253 0 8 3 0	'12'	
-loose varchar(3) character set latin1 <- '12x'	= 253 0 8 3 0	'12x'	
-loose varchar(3) character set latin1 <- '1969-12-31'	= 253 0 8 3 0	'196'	Warning 1265 Data truncated for column 'c' at row 1
-loose varchar(3) character set latin1 <- '2023-02-30'	= 253 0 8 3 0	'202'	Warning 1265 Data truncated for column 'c' at row 1
-loose varchar(3) character set latin1 <- '2024-00-10'	= 253 0 8 3 0	'202'	Warning 1265 Data truncated for column 'c' at row 1
-loose varchar(3) character set latin1 <- '2024-02-29'	= 253 0 8 3 0	'202'	Warning 1265 Data truncated for column 'c' at row 1
-loose varchar(3) character set latin1 <- '5'	= 253 0 8 3 0	'5'	
-loose varchar(3) character set latin1 <- '99'	= 253 0 8 3 0	'99'	
-loose varchar(3) character set latin1 <- 'a,c'	= 253 0 8 3 0	'a,c'	
-loose varchar(3) character set latin1 <- 'a,x'	= 253 0 8 3 0	'a,x'	
-loose varchar(3) character set latin1 <- 'abc  '	= 253 0 8 3 0	'abc'	Note 1265 Data truncated for column 'c' at row 1
-loose varchar(3) character set latin1 <- 'abc'	= 253 0 8 3 0	'abc'	
-loose varchar(3) character set latin1 <- 'abcd'	= 253 0 8 3 0	'abc'	Warning 1265 Data truncated for column 'c' at row 1
-loose varchar(3) character set latin1 <- 'garbage'	= 253 0 8 3 0	'gar'	Warning 1265 Data truncated for column 'c' at row 1
-loose varchar(3) character set latin1 <- '{"a": 1}'	= 253 0 8 3 0	'{"a'	Warning 1265 Data truncated for column 'c' at row 1
-loose varchar(3) character set latin1 <- '{a}'	= 253 0 8 3 0	'{a}'	
-loose varchar(3) character set latin1 <- '日本'	= 253 0 8 3 0	'??'	Warning 1366 Incorrect string value: '\\xE6\\x97\\xA5\\xE6\\x9C\\xAC' for column 'c' at row 1
-loose varchar(3) character set latin1 <- -1234.5678	= 253 0 8 3 0	'-12'	Warning 1265 Data truncated for column 'c' at row 1
-loose varchar(3) character set latin1 <- 0	= 253 0 8 3 0	'0'	
-loose varchar(3) character set latin1 <- 1	= 253 0 8 3 0	'1'	
-loose varchar(3) character set latin1 <- 1.005	= 253 0 8 3 0	'1.0'	Warning 1265 Data truncated for column 'c' at row 1
-loose varchar(3) character set latin1 <- 1.5e0	= 253 0 8 3 0	'1.5'	
-loose varchar(3) character set latin1 <- 101112	= 253 0 8 3 0	'101'	Warning 1265 Data truncated for column 'c' at row 1
-loose varchar(3) character set latin1 <- 18446744073709551615	= 253 0 8 3 0	'184'	Warning 1265 Data truncated for column 'c' at row 1
-loose varchar(3) character set latin1 <- 2.5e0	= 253 0 8 3 0	'2.5'	
-loose varchar(3) character set latin1 <- 20240229	= 253 0 8 3 0	'202'	Warning 1265 Data truncated for column 'c' at row 1
-loose varchar(3) character set latin1 <- 70	= 253 0 8 3 0	'70'	
-loose varchar(3) character set latin1 <- 999.995	= 253 0 8 3 0	'999'	Warning 1265 Data truncated for column 'c' at row 1
-loose varchar(3) character set latin1 <- cast('5' as json)	= 253 0 8 3 0	'5'	
-loose varchar(3) character set latin1 <- time'10:11:12'	= 253 0 8 3 0	'10:'	Warning 1265 Data truncated for column 'c' at row 1
-loose varchar(3) character set latin1 <- timestamp'2024-02-29 13:14:15.5'	= 253 0 8 3 0	'202'	Warning 1265 Data truncated for column 'c' at row 1
-loose varchar(3) character set latin1 <- true	= 253 0 8 3 0	'1'	
-loose varchar(3) character set latin1 <- x'41'	= 253 0 8 3 0	'A'	
-loose varchar(3) character set latin1 <- x'FF41'	= 253 0 8 3 0	'\xffA'	
-loose year <- ' 7 '	= 13 96 63 4 0	'2007'	
-loose year <- ''	= 13 96 63 4 0	'0000'	Warning 1366 Incorrect integer value: '' for column 'c' at row 1
-loose year <- '1.6'	= 13 96 63 4 0	'2002'	
-loose year <- '10:11:12.55'	= 13 96 63 4 0	'2010'	Warning 1265 Data truncated for column 'c' at row 1
-loose year <- '12x'	= 13 96 63 4 0	'2012'	Warning 1265 Data truncated for column 'c' at row 1
-loose year <- '1969-12-31'	= 13 96 63 4 0	'1969'	Warning 1265 Data truncated for column 'c' at row 1
-loose year <- '2024-00-10'	= 13 96 63 4 0	'2024'	Warning 1265 Data truncated for column 'c' at row 1
-loose year <- '3'	= 13 96 63 4 0	'2003'	
-loose year <- '900:00:00'	= 13 96 63 4 0	'0000'	Warning 1264 Out of range value for column 'c' at row 1
-loose year <- 'B'	= 13 96 63 4 0	'0000'	Warning 1366 Incorrect integer value: 'B' for column 'c' at row 1
-loose year <- 'a,x'	= 13 96 63 4 0	'0000'	Warning 1366 Incorrect integer value: 'a,x' for column 'c' at row 1
-loose year <- 'abc  '	= 13 96 63 4 0	'0000'	Warning 1366 Incorrect integer value: 'abc  ' for column 'c' at row 1
-loose year <- 'abcd'	= 13 96 63 4 0	'0000'	Warning 1366 Incorrect integer value: 'abcd' for column 'c' at row 1
-loose year <- 'garbage'	= 13 96 63 4 0	'0000'	Warning 1366 Incorrect integer value: 'garbage' for column 'c' at row 1
-loose year <- '日本'	= 13 96 63 4 0	'0000'	Warning 1366 Incorrect integer value: '\xe6\x97\xa5\xe6\x9c\xac' for column 'c' at row 1
-loose year <- -1	= 13 96 63 4 0	'0000'	Warning 1264 Out of range value for column 'c' at row 1
-loose year <- -1234.5678	= 13 96 63 4 0	'0000'	Warning 1264 Out of range value for column 'c' at row 1
-loose year <- 1.5e0	= 13 96 63 4 0	'2001'	
-loose year <- 18446744073709551615	= 13 96 63 4 0	'0000'	Warning 1264 Out of range value for column 'c' at row 1
-loose year <- 1e40	= 13 96 63 4 0	'0000'	Warning 1264 Out of range value for column 'c' at row 1
-loose year <- 2.5e0	= 13 96 63 4 0	'2002'	
-loose year <- 20240229	= 13 96 63 4 0	'0000'	Warning 1264 Out of range value for column 'c' at row 1
-loose year <- 2155	= 13 96 63 4 0	'2155'	
-loose year <- cast('5' as json)	= 13 96 63 4 0	'2005'	
-loose year <- cast('[1]' as json)	= 13 96 63 4 0	'0000'	Warning 1366 Incorrect integer value: '[1]' for column 'c' at row 1
-loose year <- time'10:11:12'	= 13 96 63 4 0	'2024'	
-loose year <- timestamp'2024-02-29 13:14:15.5'	= 13 96 63 4 0	'2024'	
-loose year <- true	= 13 96 63 4 0	'2001'	
-loose year <- x'41'	= 13 96 63 4 0	'2065'	
-loose year <- x'FF41'	= 13 96 63 4 0	'0000'	Warning 1264 Out of range value for column 'c' at row 1
-set('a','b','c') <- ' 7 '	! 1265 01000 Data truncated for column 'c' at row 1
-set('a','b','c') <- ''	= 254 2048 255 20 0	''	
-set('a','b','c') <- '1.6'	! 1265 01000 Data truncated for column 'c' at row 1
-set('a','b','c') <- '10:11:12.55'	! 1265 01000 Data truncated for column 'c' at row 1
-set('a','b','c') <- '12'	! 1265 01000 Data truncated for column 'c' at row 1
-set('a','b','c') <- '12x'	! 1265 01000 Data truncated for column 'c' at row 1
-set('a','b','c') <- '1969-12-31'	! 1265 01000 Data truncated for column 'c' at row 1
-set('a','b','c') <- '2023-02-30'	! 1265 01000 Data truncated for column 'c' at row 1
-set('a','b','c') <- '2024-00-10'	! 1265 01000 Data truncated for column 'c' at row 1
-set('a','b','c') <- '2024-02-29'	! 1265 01000 Data truncated for column 'c' at row 1
-set('a','b','c') <- '5'	= 254 2048 255 20 0	'a,c'	
-set('a','b','c') <- '900:00:00'	! 1265 01000 Data truncated for column 'c' at row 1
-set('a','b','c') <- '99'	! 1265 01000 Data truncated for column 'c' at row 1
-set('a','b','c') <- 'B'	= 254 2048 255 20 0	'b'	
-set('a','b','c') <- 'a,x'	! 1265 01000 Data truncated for column 'c' at row 1
-set('a','b','c') <- 'abc  '	! 1265 01000 Data truncated for column 'c' at row 1
-set('a','b','c') <- 'garbage'	! 1265 01000 Data truncated for column 'c' at row 1
-set('a','b','c') <- '{"a": 1}'	! 1265 01000 Data truncated for column 'c' at row 1
-set('a','b','c') <- '{a}'	! 1265 01000 Data truncated for column 'c' at row 1
-set('a','b','c') <- '日本'	! 1265 01000 Data truncated for column 'c' at row 1
-set('a','b','c') <- -1	! 1265 01000 Data truncated for column 'c' at row 1
-set('a','b','c') <- -1234.5678	! 1265 01000 Data truncated for column 'c' at row 1
-set('a','b','c') <- 0	= 254 2048 255 20 0	''	
-set('a','b','c') <- 1	= 254 2048 255 20 0	'a'	
-set('a','b','c') <- 1.005	= 254 2048 255 20 0	'a'	
-set('a','b','c') <- 1.5e0	= 254 2048 255 20 0	'a'	
-set('a','b','c') <- 101112	! 1265 01000 Data truncated for column 'c' at row 1
-set('a','b','c') <- 18446744073709551615	! 1265 01000 Data truncated for column 'c' at row 1
-set('a','b','c') <- 1e40	! 1265 01000 Data truncated for column 'c' at row 1
-set('a','b','c') <- 20240229	! 1265 01000 Data truncated for column 'c' at row 1
-set('a','b','c') <- 300	! 1265 01000 Data truncated for column 'c' at row 1
-set('a','b','c') <- 70	! 1265 01000 Data truncated for column 'c' at row 1
-set('a','b','c') <- 999.995	! 1265 01000 Data truncated for column 'c' at row 1
-set('a','b','c') <- cast('5' as json)	= 254 2048 255 20 0	'a,c'	
-set('a','b','c') <- cast('[1]' as json)	! 1265 01000 Data truncated for column 'c' at row 1
-set('a','b','c') <- timestamp'2024-02-29 13:14:15.5'	! 1265 01000 Data truncated for column 'c' at row 1
-set('a','b','c') <- true	= 254 2048 255 20 0	'a'	
-set('a','b','c') <- x'41'	= 254 2048 255 20 0	'a'	
-set('a','b','c') <- x'FF41'	! 1265 01000 Data truncated for column 'c' at row 1
-time <- ''	= 11 128 63 10 0	'00:00:00'	
-time <- '0000-00-00'	! 1292 22007 Incorrect time value: '0000-00-00' for column 'c' at row 1
-time <- '1.6'	= 11 128 63 10 0	'00:00:02'	
-time <- '10:11:12.55'	= 11 128 63 10 0	'10:11:13'	
-time <- '12x'	! 1292 22007 Incorrect time value: '12x' for column 'c' at row 1
-time <- '1969-12-31'	! 1292 22007 Incorrect time value: '1969-12-31' for column 'c' at row 1
-time <- '2023-02-30'	! 1292 22007 Incorrect time value: '2023-02-30' for column 'c' at row 1
-time <- '2024-02-29 23:59:59.9999'	= 11 128 63 10 0	'24:00:00'	Note 1292 Incorrect time value: '2024-02-29 23:59:59.9999' for column 'c' at row 1
-time <- '2024-02-29'	! 1292 22007 Incorrect time value: '2024-02-29' for column 'c' at row 1
-time <- '3'	= 11 128 63 10 0	'00:00:03'	
-time <- '5'	= 11 128 63 10 0	'00:00:05'	
-time <- '900:00:00'	! 1292 22007 Incorrect time value: '900:00:00' for column 'c' at row 1
-time <- '99'	! 1292 22007 Incorrect time value: '99' for column 'c' at row 1
-time <- 'B'	! 1292 22007 Incorrect time value: 'B' for column 'c' at row 1
-time <- 'a,c'	! 1292 22007 Incorrect time value: 'a,c' for column 'c' at row 1
-time <- 'a,x'	! 1292 22007 Incorrect time value: 'a,x' for column 'c' at row 1
-time <- 'abcd'	! 1292 22007 Incorrect time value: 'abcd' for column 'c' at row 1
-time <- 'garbage'	! 1292 22007 Incorrect time value: 'garbage' for column 'c' at row 1
-time <- '{"a": 1}'	! 1292 22007 Incorrect time value: '{"a": 1}' for column 'c' at row 1
-time <- '{a}'	! 1292 22007 Incorrect time value: '{a}' for column 'c' at row 1
-time <- '日本'	! 1292 22007 Incorrect time value: '\xe6\x97\xa5\xe6\x9c\xac' for column 'c' at row 1
-time <- 101112	= 11 128 63 10 0	'10:11:12'	
-time <- 18446744073709551615	! 1292 22007 Incorrect time value: '18446744073709551615' for column 'c' at row 1
-time <- 2.5e0	= 11 128 63 10 0	'00:00:03'	
-time <- 20240229	! 1292 22007 Incorrect time value: '20240229' for column 'c' at row 1
-time <- 2155	= 11 128 63 10 0	'00:21:55'	
-time <- 300	= 11 128 63 10 0	'00:03:00'	
-time <- cast('5' as json)	! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column cast_as_json at row 1
-time <- cast('[1]' as json)	! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column cast_as_json at row 1
-time <- time'10:11:12'	= 11 128 63 10 0	'10:11:12'	
-time <- timestamp'2024-02-29 13:14:15.5'	= 11 128 63 10 0	'13:14:16'	
-time <- true	= 11 128 63 10 0	'00:00:01'	
-time <- x'41'	! 1292 22007 Incorrect time value: 'A' for column 'c' at row 1
-time(1) <- ' 7 '	= 11 128 63 12 1	'00:00:07.0'	Warning 4096 Delimiter ' ' in position 0 in datetime value ' 7 ' at row 1 is superfluous and is deprecated. Please remove.
-time(1) <- ''	= 11 128 63 12 1	'00:00:00.0'	
-time(1) <- '0000-00-00'	! 1292 22007 Incorrect time value: '0000-00-00' for column 'c' at row 1
-time(1) <- '12'	= 11 128 63 12 1	'00:00:12.0'	
-time(1) <- '12x'	! 1292 22007 Incorrect time value: '12x' for column 'c' at row 1
-time(1) <- '2024-00-10'	! 1292 22007 Incorrect time value: '2024-00-10' for column 'c' at row 1
-time(1) <- '99'	! 1292 22007 Incorrect time value: '99' for column 'c' at row 1
-time(1) <- 'B'	! 1292 22007 Incorrect time value: 'B' for column 'c' at row 1
-time(1) <- 'a,c'	! 1292 22007 Incorrect time value: 'a,c' for column 'c' at row 1
-time(1) <- 'a,x'	! 1292 22007 Incorrect time value: 'a,x' for column 'c' at row 1
-time(1) <- 'abc  '	! 1292 22007 Incorrect time value: 'abc  ' for column 'c' at row 1
-time(1) <- 'abc'	! 1292 22007 Incorrect time value: 'abc' for column 'c' at row 1
-time(1) <- 'abcd'	! 1292 22007 Incorrect time value: 'abcd' for column 'c' at row 1
-time(1) <- 'garbage'	! 1292 22007 Incorrect time value: 'garbage' for column 'c' at row 1
-time(1) <- '{"a": 1}'	! 1292 22007 Incorrect time value: '{"a": 1}' for column 'c' at row 1
-time(1) <- '{a}'	! 1292 22007 Incorrect time value: '{a}' for column 'c' at row 1
-time(1) <- '日本'	! 1292 22007 Incorrect time value: '\xe6\x97\xa5\xe6\x9c\xac' for column 'c' at row 1
-time(1) <- -1	= 11 128 63 12 1	'-00:00:01.0'	
-time(1) <- 0	= 11 128 63 12 1	'00:00:00.0'	
-time(1) <- 1	= 11 128 63 12 1	'00:00:01.0'	
-time(1) <- 1.005	= 11 128 63 12 1	'00:00:01.0'	
-time(1) <- 101112	= 11 128 63 12 1	'10:11:12.0'	
-time(1) <- 18446744073709551615	! 1292 22007 Incorrect time value: '18446744073709551615' for column 'c' at row 1
-time(1) <- 20240229	! 1292 22007 Incorrect time value: '20240229' for column 'c' at row 1
-time(1) <- 2155	= 11 128 63 12 1	'00:21:55.0'	
-time(1) <- 70	! 1292 22007 Incorrect time value: '70' for column 'c' at row 1
-time(1) <- cast('5' as json)	! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column cast_as_json at row 1
-time(1) <- cast('[1]' as json)	! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column cast_as_json at row 1
-time(1) <- timestamp'2024-02-29 13:14:15.5'	= 11 128 63 12 1	'13:14:15.5'	
-time(1) <- true	= 11 128 63 12 1	'00:00:01.0'	
-time(1) <- x'41'	! 1292 22007 Incorrect time value: 'A' for column 'c' at row 1
-timestamp <- ' 7 '	! 1292 22007 Incorrect datetime value: ' 7 ' for column 'c' at row 1
-timestamp <- ''	! 1292 22007 Incorrect datetime value: '' for column 'c' at row 1
-timestamp <- '0000-00-00'	! 1292 22007 Incorrect datetime value: '0000-00-00' for column 'c' at row 1
-timestamp <- '1.6'	! 1292 22007 Incorrect datetime value: '1.6' for column 'c' at row 1
-timestamp <- '12x'	! 1292 22007 Incorrect datetime value: '12x' for column 'c' at row 1
-timestamp <- '1969-12-31'	! 1292 22007 Incorrect datetime value: '1969-12-31' for column 'c' at row 1
-timestamp <- '2024-00-10'	! 1292 22007 Incorrect datetime value: '2024-00-10' for column 'c' at row 1
-timestamp <- '2024-02-29'	= 7 128 63 19 0	'2024-02-29 00:00:00'	
-timestamp <- '5'	! 1292 22007 Incorrect datetime value: '5' for column 'c' at row 1
-timestamp <- '900:00:00'	! 1292 22007 Incorrect datetime value: '900:00:00' for column 'c' at row 1
-timestamp <- '99'	! 1292 22007 Incorrect datetime value: '99' for column 'c' at row 1
-timestamp <- 'a,c'	! 1292 22007 Incorrect datetime value: 'a,c' for column 'c' at row 1
-timestamp <- 'a,x'	! 1292 22007 Incorrect datetime value: 'a,x' for column 'c' at row 1
-timestamp <- 'abc  '	! 1292 22007 Incorrect datetime value: 'abc  ' for column 'c' at row 1
-timestamp <- 'abc'	! 1292 22007 Incorrect datetime value: 'abc' for column 'c' at row 1
-timestamp <- 'garbage'	! 1292 22007 Incorrect datetime value: 'garbage' for column 'c' at row 1
-timestamp <- '{"a": 1}'	! 1292 22007 Incorrect datetime value: '{"a": 1}' for column 'c' at row 1
-timestamp <- '日本'	! 1292 22007 Incorrect datetime value: '\xe6\x97\xa5\xe6\x9c\xac' for column 'c' at row 1
-timestamp <- -1	! 1292 22007 Incorrect datetime value: '-1' for column 'c' at row 1
-timestamp <- -1234.5678	! 1292 22007 Incorrect datetime value: '-1234.5678' for column 'c' at row 1
-timestamp <- 0	! 1292 22007 Incorrect datetime value: '0' for column 'c' at row 1
-timestamp <- 1	! 1292 22007 Incorrect datetime value: '1' for column 'c' at row 1
-timestamp <- 1.005	! 1292 22007 Incorrect datetime value: '1.005' for column 'c' at row 1
-timestamp <- 1.5e0	! 1292 22007 Incorrect datetime value: '1.5' for column 'c' at row 1
-timestamp <- 101112	= 7 128 63 19 0	'2010-11-12 00:00:00'	
-timestamp <- 18446744073709551615	! 1292 22007 Incorrect datetime value: '18446744073709551615' for column 'c' at row 1
-timestamp <- 1e40	! 1292 22007 Incorrect datetime value: '1e40' for column 'c' at row 1
-timestamp <- 2.5e0	! 1292 22007 Incorrect datetime value: '2.5' for column 'c' at row 1
-timestamp <- 20240229	= 7 128 63 19 0	'2024-02-29 00:00:00'	
-timestamp <- 2155	! 1292 22007 Incorrect datetime value: '2155' for column 'c' at row 1
-timestamp <- 300	! 1292 22007 Incorrect datetime value: '300' for column 'c' at row 1
-timestamp <- 70	! 1292 22007 Incorrect datetime value: '70' for column 'c' at row 1
-timestamp <- cast('[1]' as json)	! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column cast_as_json at row 1
-timestamp <- time'10:11:12'	= 7 128 63 19 0	'2024-02-29 10:11:12'	
-timestamp <- timestamp'2024-02-29 13:14:15.5'	= 7 128 63 19 0	'2024-02-29 13:14:16'	
-timestamp <- true	! 1292 22007 Incorrect datetime value: '1' for column 'c' at row 1
-timestamp <- x'FF41'	! 1292 22007 Incorrect datetime value: '\\xFFA' for column 'c' at row 1
-tinyint <- ''	! 1366 HY000 Incorrect integer value: '' for column 'c' at row 1
-tinyint <- '1.6'	= 1 0 63 4 0	'2'	
-tinyint <- '10:11:12.55'	! 1265 01000 Data truncated for column 'c' at row 1
-tinyint <- '12x'	! 1265 01000 Data truncated for column 'c' at row 1
-tinyint <- '1969-12-31'	! 1264 22003 Out of range value for column 'c' at row 1
-tinyint <- '2023-02-30'	! 1264 22003 Out of range value for column 'c' at row 1
-tinyint <- 'B'	! 1366 HY000 Incorrect integer value: 'B' for column 'c' at row 1
-tinyint <- 'a,c'	! 1366 HY000 Incorrect integer value: 'a,c' for column 'c' at row 1
-tinyint <- 'a,x'	! 1366 HY000 Incorrect integer value: 'a,x' for column 'c' at row 1
-tinyint <- 'abc  '	! 1366 HY000 Incorrect integer value: 'abc  ' for column 'c' at row 1
-tinyint <- 'abc'	! 1366 HY000 Incorrect integer value: 'abc' for column 'c' at row 1
-tinyint <- 'abcd'	! 1366 HY000 Incorrect integer value: 'abcd' for column 'c' at row 1
-tinyint <- 'garbage'	! 1366 HY000 Incorrect integer value: 'garbage' for column 'c' at row 1
-tinyint <- '{a}'	! 1366 HY000 Incorrect integer value: '{a}' for column 'c' at row 1
-tinyint <- -1	= 1 0 63 4 0	'-1'	
-tinyint <- -1234.5678	! 1264 22003 Out of range value for column 'c' at row 1
-tinyint <- 0	= 1 0 63 4 0	'0'	
-tinyint <- 1	= 1 0 63 4 0	'1'	
-tinyint <- 1.005	= 1 0 63 4 0	'1'	
-tinyint <- 1.5e0	= 1 0 63 4 0	'2'	
-tinyint <- 101112	! 1264 22003 Out of range value for column 'c' at row 1
-tinyint <- 18446744073709551615	! 1264 22003 Out of range value for column 'c' at row 1
-tinyint <- 1e40	! 1264 22003 Out of range value for column 'c' at row 1
-tinyint <- 2.5e0	= 1 0 63 4 0	'2'	
-tinyint <- 20240229	! 1264 22003 Out of range value for column 'c' at row 1
-tinyint <- 2155	! 1264 22003 Out of range value for column 'c' at row 1
-tinyint <- 300	! 1264 22003 Out of range value for column 'c' at row 1
-tinyint <- 70	= 1 0 63 4 0	'70'	
-tinyint <- 999.995	! 1264 22003 Out of range value for column 'c' at row 1
-tinyint <- cast('5' as json)	= 1 0 63 4 0	'5'	
-tinyint <- time'10:11:12'	! 1264 22003 Out of range value for column 'c' at row 1
-tinyint <- timestamp'2024-02-29 13:14:15.5'	! 1264 22003 Out of range value for column 'c' at row 1
-tinyint <- x'41'	= 1 0 63 4 0	'65'	
-tinyint unsigned <- ''	! 1366 HY000 Incorrect integer value: '' for column 'c' at row 1
-tinyint unsigned <- '1.6'	= 1 32 63 3 0	'2'	
-tinyint unsigned <- '10:11:12.55'	! 1265 01000 Data truncated for column 'c' at row 1
-tinyint unsigned <- '12x'	! 1265 01000 Data truncated for column 'c' at row 1
-tinyint unsigned <- '2023-02-30'	! 1264 22003 Out of range value for column 'c' at row 1
-tinyint unsigned <- '2024-00-10'	! 1264 22003 Out of range value for column 'c' at row 1
-tinyint unsigned <- '2024-02-29 23:59:59.9999'	! 1264 22003 Out of range value for column 'c' at row 1
-tinyint unsigned <- '2024-02-29'	! 1264 22003 Out of range value for column 'c' at row 1
-tinyint unsigned <- '3'	= 1 32 63 3 0	'3'	
-tinyint unsigned <- '5'	= 1 32 63 3 0	'5'	
-tinyint unsigned <- '900:00:00'	! 1264 22003 Out of range value for column 'c' at row 1
-tinyint unsigned <- '99'	= 1 32 63 3 0	'99'	
-tinyint unsigned <- 'B'	! 1366 HY000 Incorrect integer value: 'B' for column 'c' at row 1
-tinyint unsigned <- 'a,x'	! 1366 HY000 Incorrect integer value: 'a,x' for column 'c' at row 1
-tinyint unsigned <- 'abc  '	! 1366 HY000 Incorrect integer value: 'abc  ' for column 'c' at row 1
-tinyint unsigned <- 'abc'	! 1366 HY000 Incorrect integer value: 'abc' for column 'c' at row 1
-tinyint unsigned <- 'abcd'	! 1366 HY000 Incorrect integer value: 'abcd' for column 'c' at row 1
-tinyint unsigned <- 'garbage'	! 1366 HY000 Incorrect integer value: 'garbage' for column 'c' at row 1
-tinyint unsigned <- '{"a": 1}'	! 1366 HY000 Incorrect integer value: '{"a": 1}' for column 'c' at row 1
-tinyint unsigned <- '{a}'	! 1366 HY000 Incorrect integer value: '{a}' for column 'c' at row 1
-tinyint unsigned <- '日本'	! 1366 HY000 Incorrect integer value: '\xe6\x97\xa5\xe6\x9c\xac' for column 'c' at row 1
-tinyint unsigned <- -1	! 1264 22003 Out of range value for column 'c' at row 1
-tinyint unsigned <- 1	= 1 32 63 3 0	'1'	
-tinyint unsigned <- 1.005	= 1 32 63 3 0	'1'	
-tinyint unsigned <- 1.5e0	= 1 32 63 3 0	'2'	
-tinyint unsigned <- 18446744073709551615	! 1264 22003 Out of range value for column 'c' at row 1
-tinyint unsigned <- 2.5e0	= 1 32 63 3 0	'2'	
-tinyint unsigned <- 20240229	! 1264 22003 Out of range value for column 'c' at row 1
-tinyint unsigned <- 2155	! 1264 22003 Out of range value for column 'c' at row 1
-tinyint unsigned <- 300	! 1264 22003 Out of range value for column 'c' at row 1
-tinyint unsigned <- 70	= 1 32 63 3 0	'70'	
-tinyint unsigned <- 999.995	! 1264 22003 Out of range value for column 'c' at row 1
-tinyint unsigned <- cast('[1]' as json)	! 3156 22018 Invalid JSON value for CAST to INTEGER from column cast_as_json at row 1
-tinyint unsigned <- time'10:11:12'	! 1264 22003 Out of range value for column 'c' at row 1
-tinyint unsigned <- timestamp'2024-02-29 13:14:15.5'	! 1264 22003 Out of range value for column 'c' at row 1
-tinyint unsigned <- true	= 1 32 63 3 0	'1'	
-tinyint unsigned <- x'41'	= 1 32 63 3 0	'65'	
-tinyint unsigned <- x'FF41'	! 1264 22003 Out of range value for column 'c' at row 1
-tinytext <- '0000-00-00'	= 252 16 255 255 0	'0000-00-00'	
-tinytext <- '12x'	= 252 16 255 255 0	'12x'	
-tinytext <- '2023-02-30'	= 252 16 255 255 0	'2023-02-30'	
-tinytext <- '2024-00-10'	= 252 16 255 255 0	'2024-00-10'	
-tinytext <- '2024-02-29 23:59:59.9999'	= 252 16 255 255 0	'2024-02-29 23:59:59.9999'	
-tinytext <- '2024-02-29'	= 252 16 255 255 0	'2024-02-29'	
-tinytext <- '3'	= 252 16 255 255 0	'3'	
-tinytext <- '900:00:00'	= 252 16 255 255 0	'900:00:00'	
-tinytext <- '99'	= 252 16 255 255 0	'99'	
-tinytext <- 'B'	= 252 16 255 255 0	'B'	
-tinytext <- 'a,c'	= 252 16 255 255 0	'a,c'	
-tinytext <- 'a,x'	= 252 16 255 255 0	'a,x'	
-tinytext <- 'abc  '	= 252 16 255 255 0	'abc  '	
-tinytext <- 'abc'	= 252 16 255 255 0	'abc'	
-tinytext <- 'abcd'	= 252 16 255 255 0	'abcd'	
-tinytext <- 'garbage'	= 252 16 255 255 0	'garbage'	
-tinytext <- '{"a": 1}'	= 252 16 255 255 0	'{"a": 1}'	
-tinytext <- '日本'	= 252 16 255 255 0	'\xe6\x97\xa5\xe6\x9c\xac'	
-tinytext <- -1	= 252 16 255 255 0	'-1'	
-tinytext <- 1	= 252 16 255 255 0	'1'	
-tinytext <- 1.005	= 252 16 255 255 0	'1.005'	
-tinytext <- 1.5e0	= 252 16 255 255 0	'1.5'	
-tinytext <- 101112	= 252 16 255 255 0	'101112'	
-tinytext <- 18446744073709551615	= 252 16 255 255 0	'18446744073709551615'	
-tinytext <- 20240229	= 252 16 255 255 0	'20240229'	
-tinytext <- 300	= 252 16 255 255 0	'300'	
-tinytext <- 70	= 252 16 255 255 0	'70'	
-tinytext <- 999.995	= 252 16 255 255 0	'999.995'	
-tinytext <- cast('5' as json)	= 252 16 255 255 0	'5'	
-tinytext <- cast('[1]' as json)	= 252 16 255 255 0	'[1]'	
-tinytext <- time'10:11:12'	= 252 16 255 255 0	'10:11:12'	
-tinytext <- timestamp'2024-02-29 13:14:15.5'	= 252 16 255 255 0	'2024-02-29 13:14:15.5'	
-tinytext <- true	= 252 16 255 255 0	'1'	
-tinytext <- x'41'	= 252 16 255 255 0	'A'	
-varbinary(3) <- ' 7 '	= 253 128 63 3 0	' 7 '	
-varbinary(3) <- ''	= 253 128 63 3 0	''	
-varbinary(3) <- '1.6'	= 253 128 63 3 0	'1.6'	
-varbinary(3) <- '10:11:12.55'	! 1406 22001 Data too long for column 'c' at row 1
-varbinary(3) <- '12'	= 253 128 63 3 0	'12'	
-varbinary(3) <- '1969-12-31'	! 1406 22001 Data too long for column 'c' at row 1
-varbinary(3) <- '2023-02-30'	! 1406 22001 Data too long for column 'c' at row 1
-varbinary(3) <- '2024-00-10'	! 1406 22001 Data too long for column 'c' at row 1
-varbinary(3) <- '3'	= 253 128 63 3 0	'3'	
-varbinary(3) <- '5'	= 253 128 63 3 0	'5'	
-varbinary(3) <- '99'	= 253 128 63 3 0	'99'	
-varbinary(3) <- 'B'	= 253 128 63 3 0	'B'	
-varbinary(3) <- 'a,c'	= 253 128 63 3 0	'a,c'	
-varbinary(3) <- 'a,x'	= 253 128 63 3 0	'a,x'	
-varbinary(3) <- 'abc  '	! 1406 22001 Data too long for column 'c' at row 1
-varbinary(3) <- 'abc'	= 253 128 63 3 0	'abc'	
-varbinary(3) <- 'garbage'	! 1406 22001 Data too long for column 'c' at row 1
-varbinary(3) <- '{"a": 1}'	! 1406 22001 Data too long for column 'c' at row 1
-varbinary(3) <- '{a}'	= 253 128 63 3 0	'{a}'	
-varbinary(3) <- -1	= 253 128 63 3 0	'-1'	
-varbinary(3) <- -1234.5678	! 1406 22001 Data too long for column 'c' at row 1
-varbinary(3) <- 0	= 253 128 63 3 0	'0'	
-varbinary(3) <- 1	= 253 128 63 3 0	'1'	
-varbinary(3) <- 1.005	! 1406 22001 Data too long for column 'c' at row 1
-varbinary(3) <- 1.5e0	= 253 128 63 3 0	'1.5'	
-varbinary(3) <- 101112	! 1406 22001 Data too long for column 'c' at row 1
-varbinary(3) <- 18446744073709551615	! 1406 22001 Data too long for column 'c' at row 1
-varbinary(3) <- 2.5e0	= 253 128 63 3 0	'2.5'	
-varbinary(3) <- 20240229	! 1406 22001 Data too long for column 'c' at row 1
-varbinary(3) <- 2155	! 1406 22001 Data too long for column 'c' at row 1
-varbinary(3) <- 300	= 253 128 63 3 0	'300'	
-varbinary(3) <- 70	= 253 128 63 3 0	'70'	
-varbinary(3) <- 999.995	! 1406 22001 Data too long for column 'c' at row 1
-varbinary(3) <- cast('5' as json)	= 253 128 63 3 0	'5'	
-varbinary(3) <- cast('[1]' as json)	= 253 128 63 3 0	'[1]'	
-varbinary(3) <- x'41'	= 253 128 63 3 0	'A'	
-varchar(3) <- ' 7 '	= 253 0 255 12 0	' 7 '	
-varchar(3) <- ''	= 253 0 255 12 0	''	
-varchar(3) <- '0000-00-00'	! 1406 22001 Data too long for column 'c' at row 1
-varchar(3) <- '1.6'	= 253 0 255 12 0	'1.6'	
-varchar(3) <- '10:11:12.55'	! 1406 22001 Data too long for column 'c' at row 1
-varchar(3) <- '12x'	= 253 0 255 12 0	'12x'	
-varchar(3) <- '1969-12-31'	! 1406 22001 Data too long for column 'c' at row 1
-varchar(3) <- '2024-00-10'	! 1406 22001 Data too long for column 'c' at row 1
-varchar(3) <- '2024-02-29 23:59:59.9999'	! 1406 22001 Data too long for column 'c' at row 1
-varchar(3) <- '2024-02-29'	! 1406 22001 Data too long for column 'c' at row 1
-varchar(3) <- '5'	= 253 0 255 12 0	'5'	
-varchar(3) <- '900:00:00'	! 1406 22001 Data too long for column 'c' at row 1
-varchar(3) <- 'B'	= 253 0 255 12 0	'B'	
-varchar(3) <- 'a,c'	= 253 0 255 12 0	'a,c'	
-varchar(3) <- 'a,x'	= 253 0 255 12 0	'a,x'	
-varchar(3) <- 'abc  '	= 253 0 255 12 0	'abc'	Note 1265 Data truncated for column 'c' at row 1
-varchar(3) <- 'abc'	= 253 0 255 12 0	'abc'	
-varchar(3) <- 'abcd'	! 1406 22001 Data too long for column 'c' at row 1
-varchar(3) <- 'garbage'	! 1406 22001 Data too long for column 'c' at row 1
-varchar(3) <- '{"a": 1}'	! 1406 22001 Data too long for column 'c' at row 1
-varchar(3) <- '{a}'	= 253 0 255 12 0	'{a}'	
-varchar(3) <- '日本'	= 253 0 255 12 0	'\xe6\x97\xa5\xe6\x9c\xac'	
-varchar(3) <- -1	= 253 0 255 12 0	'-1'	
-varchar(3) <- -1234.5678	! 1406 22001 Data too long for column 'c' at row 1
-varchar(3) <- 1	= 253 0 255 12 0	'1'	
-varchar(3) <- 1.005	! 1406 22001 Data too long for column 'c' at row 1
-varchar(3) <- 1.5e0	= 253 0 255 12 0	'1.5'	
-varchar(3) <- 18446744073709551615	! 1406 22001 Data too long for column 'c' at row 1
-varchar(3) <- 1e40	! 1406 22001 Data too long for column 'c' at row 1
-varchar(3) <- 2.5e0	= 253 0 255 12 0	'2.5'	
-varchar(3) <- 20240229	! 1406 22001 Data too long for column 'c' at row 1
-varchar(3) <- 2155	! 1406 22001 Data too long for column 'c' at row 1
-varchar(3) <- 70	= 253 0 255 12 0	'70'	
-varchar(3) <- 999.995	! 1406 22001 Data too long for column 'c' at row 1
-varchar(3) <- cast('5' as json)	= 253 0 255 12 0	'5'	
-varchar(3) <- cast('[1]' as json)	= 253 0 255 12 0	'[1]'	
-varchar(3) <- time'10:11:12'	! 1406 22001 Data too long for column 'c' at row 1
-varchar(3) <- true	= 253 0 255 12 0	'1'	
-varchar(3) character set latin1 <- '0000-00-00'	! 1406 22001 Data too long for column 'c' at row 1
-varchar(3) character set latin1 <- '10:11:12.55'	! 1406 22001 Data too long for column 'c' at row 1
-varchar(3) character set latin1 <- '12'	= 253 0 8 3 0	'12'	
-varchar(3) character set latin1 <- '12x'	= 253 0 8 3 0	'12x'	
-varchar(3) character set latin1 <- '1969-12-31'	! 1406 22001 Data too long for column 'c' at row 1
-varchar(3) character set latin1 <- '2023-02-30'	! 1406 22001 Data too long for column 'c' at row 1
-varchar(3) character set latin1 <- '2024-00-10'	! 1406 22001 Data too long for column 'c' at row 1
-varchar(3) character set latin1 <- '2024-02-29 23:59:59.9999'	! 1406 22001 Data too long for column 'c' at row 1
-varchar(3) character set latin1 <- '2024-02-29'	! 1406 22001 Data too long for column 'c' at row 1
-varchar(3) character set latin1 <- '3'	= 253 0 8 3 0	'3'	
-varchar(3) character set latin1 <- 'B'	= 253 0 8 3 0	'B'	
-varchar(3) character set latin1 <- 'a,c'	= 253 0 8 3 0	'a,c'	
-varchar(3) character set latin1 <- 'abc  '	= 253 0 8 3 0	'abc'	Note 1265 Data truncated for column 'c' at row 1
-varchar(3) character set latin1 <- 'garbage'	! 1406 22001 Data too long for column 'c' at row 1
-varchar(3) character set latin1 <- '{"a": 1}'	! 1406 22001 Data too long for column 'c' at row 1
-varchar(3) character set latin1 <- '{a}'	= 253 0 8 3 0	'{a}'	
-varchar(3) character set latin1 <- -1	= 253 0 8 3 0	'-1'	
-varchar(3) character set latin1 <- -1234.5678	! 1406 22001 Data too long for column 'c' at row 1
-varchar(3) character set latin1 <- 0	= 253 0 8 3 0	'0'	
-varchar(3) character set latin1 <- 1	= 253 0 8 3 0	'1'	
-varchar(3) character set latin1 <- 1.005	! 1406 22001 Data too long for column 'c' at row 1
-varchar(3) character set latin1 <- 1.5e0	= 253 0 8 3 0	'1.5'	
-varchar(3) character set latin1 <- 18446744073709551615	! 1406 22001 Data too long for column 'c' at row 1
-varchar(3) character set latin1 <- 2.5e0	= 253 0 8 3 0	'2.5'	
-varchar(3) character set latin1 <- 20240229	! 1406 22001 Data too long for column 'c' at row 1
-varchar(3) character set latin1 <- 2155	! 1406 22001 Data too long for column 'c' at row 1
-varchar(3) character set latin1 <- 300	= 253 0 8 3 0	'300'	
-varchar(3) character set latin1 <- 70	= 253 0 8 3 0	'70'	
-varchar(3) character set latin1 <- 999.995	! 1406 22001 Data too long for column 'c' at row 1
-varchar(3) character set latin1 <- cast('[1]' as json)	= 253 0 8 3 0	'[1]'	
-varchar(3) character set latin1 <- time'10:11:12'	! 1406 22001 Data too long for column 'c' at row 1
-varchar(3) character set latin1 <- timestamp'2024-02-29 13:14:15.5'	! 1406 22001 Data too long for column 'c' at row 1
-varchar(3) character set latin1 <- true	= 253 0 8 3 0	'1'	
-varchar(3) character set latin1 <- x'41'	= 253 0 8 3 0	'A'	
-varchar(3) character set latin1 <- x'FF41'	= 253 0 8 3 0	'\xffA'	
-year <- ' 7 '	= 13 96 63 4 0	'2007'	
-year <- ''	! 1366 HY000 Incorrect integer value: '' for column 'c' at row 1
-year <- '0000-00-00'	! 1265 01000 Data truncated for column 'c' at row 1
-year <- '1.6'	= 13 96 63 4 0	'2002'	
-year <- '10:11:12.55'	! 1265 01000 Data truncated for column 'c' at row 1
-year <- '12'	= 13 96 63 4 0	'2012'	
-year <- '1969-12-31'	! 1265 01000 Data truncated for column 'c' at row 1
-year <- '2023-02-30'	! 1265 01000 Data truncated for column 'c' at row 1
-year <- '2024-00-10'	! 1265 01000 Data truncated for column 'c' at row 1
-year <- '2024-02-29 23:59:59.9999'	! 1265 01000 Data truncated for column 'c' at row 1
-year <- '2024-02-29'	! 1265 01000 Data truncated for column 'c' at row 1
-year <- '5'	= 13 96 63 4 0	'2005'	
-year <- '99'	= 13 96 63 4 0	'1999'	
-year <- 'a,c'	! 1366 HY000 Incorrect integer value: 'a,c' for column 'c' at row 1
-year <- 'a,x'	! 1366 HY000 Incorrect integer value: 'a,x' for column 'c' at row 1
-year <- 'abc  '	! 1366 HY000 Incorrect integer value: 'abc  ' for column 'c' at row 1
-year <- 'abc'	! 1366 HY000 Incorrect integer value: 'abc' for column 'c' at row 1
-year <- 'abcd'	! 1366 HY000 Incorrect integer value: 'abcd' for column 'c' at row 1
-year <- '{"a": 1}'	! 1366 HY000 Incorrect integer value: '{"a": 1}' for column 'c' at row 1
-year <- -1	! 1264 22003 Out of range value for column 'c' at row 1
-year <- -1234.5678	! 1264 22003 Out of range value for column 'c' at row 1
-year <- 0	= 13 96 63 4 0	'0000'	
-year <- 1	= 13 96 63 4 0	'2001'	
-year <- 1.005	= 13 96 63 4 0	'2001'	
-year <- 1.5e0	= 13 96 63 4 0	'2001'	
-year <- 101112	! 1264 22003 Out of range value for column 'c' at row 1
-year <- 18446744073709551615	! 1264 22003 Out of range value for column 'c' at row 1
-year <- 2.5e0	= 13 96 63 4 0	'2002'	
-year <- 20240229	! 1264 22003 Out of range value for column 'c' at row 1
-year <- 300	! 1264 22003 Out of range value for column 'c' at row 1
-year <- 999.995	! 1264 22003 Out of range value for column 'c' at row 1
-year <- cast('[1]' as json)	! 1366 HY000 Incorrect integer value: '[1]' for column 'c' at row 1
-year <- time'10:11:12'	= 13 96 63 4 0	'2024'	
-year <- timestamp'2024-02-29 13:14:15.5'	= 13 96 63 4 0	'2024'	
-year <- true	= 13 96 63 4 0	'2001'	
-year <- x'41'	= 13 96 63 4 0	'2065'	
-year <- x'FF41'	! 1264 22003 Out of range value for column 'c' at row 1
+bigint unsigned <- ' 7 '
+bigint unsigned <- '0000-00-00'
+bigint unsigned <- '1.6'
+bigint unsigned <- '10:11:12.55'
+bigint unsigned <- '12'
+bigint unsigned <- '12x'
+bigint unsigned <- '1969-12-31'
+bigint unsigned <- '2023-02-30'
+bigint unsigned <- '2024-00-10'
+bigint unsigned <- '5'
+bigint unsigned <- '900:00:00'
+bigint unsigned <- '99'
+bigint unsigned <- 'B'
+bigint unsigned <- 'a,x'
+bigint unsigned <- 'abc'
+bigint unsigned <- 'garbage'
+bigint unsigned <- '{a}'
+bigint unsigned <- -1
+bigint unsigned <- -1234.5678
+bigint unsigned <- 0
+bigint unsigned <- 1.005
+bigint unsigned <- 1.5e0
+bigint unsigned <- 101112
+bigint unsigned <- 1e40
+bigint unsigned <- 2.5e0
+bigint unsigned <- 20240229
+bigint unsigned <- cast('[1]' as json)
+bigint unsigned <- timestamp'2024-02-29 13:14:15.5'
+bigint unsigned <- true
+bigint unsigned <- x'41'
+bigint unsigned <- x'FF41'
+binary(3) <- ''
+binary(3) <- '0000-00-00'
+binary(3) <- '1.6'
+binary(3) <- '12'
+binary(3) <- '1969-12-31'
+binary(3) <- '2023-02-30'
+binary(3) <- '2024-00-10'
+binary(3) <- '2024-02-29 23:59:59.9999'
+binary(3) <- '2024-02-29'
+binary(3) <- '900:00:00'
+binary(3) <- 'a,x'
+binary(3) <- 'abc'
+binary(3) <- 'garbage'
+binary(3) <- '{"a": 1}'
+binary(3) <- '{a}'
+binary(3) <- '日本'
+binary(3) <- -1
+binary(3) <- -1234.5678
+binary(3) <- 0
+binary(3) <- 1
+binary(3) <- 1.005
+binary(3) <- 1.5e0
+binary(3) <- 101112
+binary(3) <- 18446744073709551615
+binary(3) <- 1e40
+binary(3) <- 2.5e0
+binary(3) <- 20240229
+binary(3) <- 2155
+binary(3) <- 70
+binary(3) <- 999.995
+binary(3) <- cast('5' as json)
+binary(3) <- cast('[1]' as json)
+binary(3) <- time'10:11:12'
+binary(3) <- timestamp'2024-02-29 13:14:15.5'
+bit(4) <- '0000-00-00'
+bit(4) <- '1.6'
+bit(4) <- '10:11:12.55'
+bit(4) <- '12x'
+bit(4) <- '2023-02-30'
+bit(4) <- '2024-00-10'
+bit(4) <- '3'
+bit(4) <- '5'
+bit(4) <- '900:00:00'
+bit(4) <- '99'
+bit(4) <- 'B'
+bit(4) <- 'a,x'
+bit(4) <- 'abc  '
+bit(4) <- 'garbage'
+bit(4) <- '{"a": 1}'
+bit(4) <- '{a}'
+bit(4) <- 0
+bit(4) <- 1
+bit(4) <- 1.005
+bit(4) <- 1.5e0
+bit(4) <- 18446744073709551615
+bit(4) <- 1e40
+bit(4) <- 2.5e0
+bit(4) <- 20240229
+bit(4) <- 2155
+bit(4) <- 300
+bit(4) <- 70
+bit(4) <- cast('5' as json)
+bit(4) <- cast('[1]' as json)
+bit(4) <- time'10:11:12'
+bit(4) <- true
+bit(4) <- x'FF41'
+char(3) <- ''
+char(3) <- '1.6'
+char(3) <- '10:11:12.55'
+char(3) <- '12x'
+char(3) <- '1969-12-31'
+char(3) <- '2023-02-30'
+char(3) <- '2024-00-10'
+char(3) <- '2024-02-29 23:59:59.9999'
+char(3) <- '2024-02-29'
+char(3) <- '5'
+char(3) <- '99'
+char(3) <- 'B'
+char(3) <- 'a,c'
+char(3) <- 'a,x'
+char(3) <- 'abc  '
+char(3) <- 'abc'
+char(3) <- 'abcd'
+char(3) <- 'garbage'
+char(3) <- '{"a": 1}'
+char(3) <- '{a}'
+char(3) <- 1
+char(3) <- 1.005
+char(3) <- 1.5e0
+char(3) <- 101112
+char(3) <- 18446744073709551615
+char(3) <- 1e40
+char(3) <- 20240229
+char(3) <- 2155
+char(3) <- 300
+char(3) <- 70
+char(3) <- 999.995
+char(3) <- cast('5' as json)
+char(3) <- cast('[1]' as json)
+char(3) <- time'10:11:12'
+char(3) <- timestamp'2024-02-29 13:14:15.5'
+char(3) <- x'FF41'
+date <- ' 7 '
+date <- ''
+date <- '10:11:12.55'
+date <- '12'
+date <- '12x'
+date <- '2023-02-30'
+date <- '2024-00-10'
+date <- '2024-02-29 23:59:59.9999'
+date <- '2024-02-29'
+date <- '3'
+date <- '5'
+date <- '900:00:00'
+date <- 'B'
+date <- 'a,c'
+date <- 'a,x'
+date <- 'abc  '
+date <- 'abc'
+date <- 'abcd'
+date <- 'garbage'
+date <- '日本'
+date <- -1234.5678
+date <- 0
+date <- 1
+date <- 1.005
+date <- 1.5e0
+date <- 101112
+date <- 18446744073709551615
+date <- 1e40
+date <- 20240229
+date <- 2155
+date <- 300
+date <- 999.995
+date <- cast('[1]' as json)
+date <- timestamp'2024-02-29 13:14:15.5'
+date <- x'41'
+date <- x'FF41'
+datetime <- ' 7 '
+datetime <- ''
+datetime <- '0000-00-00'
+datetime <- '1.6'
+datetime <- '12'
+datetime <- '1969-12-31'
+datetime <- '2024-00-10'
+datetime <- '2024-02-29 23:59:59.9999'
+datetime <- '2024-02-29'
+datetime <- '5'
+datetime <- '99'
+datetime <- 'a,c'
+datetime <- 'a,x'
+datetime <- 'abc  '
+datetime <- '{"a": 1}'
+datetime <- '{a}'
+datetime <- '日本'
+datetime <- -1
+datetime <- 1
+datetime <- 1.005
+datetime <- 1.5e0
+datetime <- 101112
+datetime <- 18446744073709551615
+datetime <- 1e40
+datetime <- 2.5e0
+datetime <- 20240229
+datetime <- 2155
+datetime <- 300
+datetime <- 70
+datetime <- cast('[1]' as json)
+datetime <- time'10:11:12'
+datetime <- x'41'
+datetime <- x'FF41'
+datetime(3) <- ' 7 '
+datetime(3) <- ''
+datetime(3) <- '0000-00-00'
+datetime(3) <- '1.6'
+datetime(3) <- '12'
+datetime(3) <- '1969-12-31'
+datetime(3) <- '2023-02-30'
+datetime(3) <- '2024-02-29 23:59:59.9999'
+datetime(3) <- '2024-02-29'
+datetime(3) <- '3'
+datetime(3) <- '5'
+datetime(3) <- '900:00:00'
+datetime(3) <- '99'
+datetime(3) <- 'B'
+datetime(3) <- 'a,c'
+datetime(3) <- 'a,x'
+datetime(3) <- 'abc  '
+datetime(3) <- 'abcd'
+datetime(3) <- 'garbage'
+datetime(3) <- '{"a": 1}'
+datetime(3) <- '{a}'
+datetime(3) <- '日本'
+datetime(3) <- -1
+datetime(3) <- -1234.5678
+datetime(3) <- 0
+datetime(3) <- 1
+datetime(3) <- 101112
+datetime(3) <- 18446744073709551615
+datetime(3) <- 1e40
+datetime(3) <- 2.5e0
+datetime(3) <- 2155
+datetime(3) <- 999.995
+datetime(3) <- cast('[1]' as json)
+datetime(3) <- time'10:11:12'
+datetime(3) <- x'41'
+decimal(5,2) <- ' 7 '
+decimal(5,2) <- ''
+decimal(5,2) <- '1.6'
+decimal(5,2) <- '10:11:12.55'
+decimal(5,2) <- '12'
+decimal(5,2) <- '1969-12-31'
+decimal(5,2) <- '2023-02-30'
+decimal(5,2) <- '2024-00-10'
+decimal(5,2) <- '2024-02-29 23:59:59.9999'
+decimal(5,2) <- '2024-02-29'
+decimal(5,2) <- '3'
+decimal(5,2) <- '5'
+decimal(5,2) <- '900:00:00'
+decimal(5,2) <- '99'
+decimal(5,2) <- 'B'
+decimal(5,2) <- 'a,x'
+decimal(5,2) <- 'abc'
+decimal(5,2) <- 'abcd'
+decimal(5,2) <- '{"a": 1}'
+decimal(5,2) <- '{a}'
+decimal(5,2) <- '日本'
+decimal(5,2) <- -1
+decimal(5,2) <- -1234.5678
+decimal(5,2) <- 0
+decimal(5,2) <- 1
+decimal(5,2) <- 1.005
+decimal(5,2) <- 1.5e0
+decimal(5,2) <- 1e40
+decimal(5,2) <- 2.5e0
+decimal(5,2) <- 2155
+decimal(5,2) <- 300
+decimal(5,2) <- 70
+decimal(5,2) <- 999.995
+decimal(5,2) <- cast('5' as json)
+decimal(5,2) <- cast('[1]' as json)
+decimal(5,2) <- time'10:11:12'
+decimal(5,2) <- true
+decimal(5,2) <- x'FF41'
+decimal(5,2) unsigned <- '0000-00-00'
+decimal(5,2) unsigned <- '1.6'
+decimal(5,2) unsigned <- '10:11:12.55'
+decimal(5,2) unsigned <- '12'
+decimal(5,2) unsigned <- '12x'
+decimal(5,2) unsigned <- '1969-12-31'
+decimal(5,2) unsigned <- '2023-02-30'
+decimal(5,2) unsigned <- '2024-00-10'
+decimal(5,2) unsigned <- '2024-02-29 23:59:59.9999'
+decimal(5,2) unsigned <- '2024-02-29'
+decimal(5,2) unsigned <- '3'
+decimal(5,2) unsigned <- '900:00:00'
+decimal(5,2) unsigned <- '99'
+decimal(5,2) unsigned <- 'a,c'
+decimal(5,2) unsigned <- 'abc  '
+decimal(5,2) unsigned <- 'abc'
+decimal(5,2) unsigned <- 'abcd'
+decimal(5,2) unsigned <- 'garbage'
+decimal(5,2) unsigned <- '{"a": 1}'
+decimal(5,2) unsigned <- '{a}'
+decimal(5,2) unsigned <- '日本'
+decimal(5,2) unsigned <- -1
+decimal(5,2) unsigned <- 0
+decimal(5,2) unsigned <- 1
+decimal(5,2) unsigned <- 1.005
+decimal(5,2) unsigned <- 101112
+decimal(5,2) unsigned <- 18446744073709551615
+decimal(5,2) unsigned <- 2.5e0
+decimal(5,2) unsigned <- cast('5' as json)
+decimal(5,2) unsigned <- cast('[1]' as json)
+decimal(5,2) unsigned <- time'10:11:12'
+decimal(5,2) unsigned <- timestamp'2024-02-29 13:14:15.5'
+decimal(5,2) unsigned <- x'41'
+decimal(5,2) unsigned <- x'FF41'
+double <- ' 7 '
+double <- ''
+double <- '0000-00-00'
+double <- '1.6'
+double <- '12x'
+double <- '1969-12-31'
+double <- '2023-02-30'
+double <- '2024-00-10'
+double <- '2024-02-29 23:59:59.9999'
+double <- '2024-02-29'
+double <- '3'
+double <- '5'
+double <- '900:00:00'
+double <- '99'
+double <- 'B'
+double <- 'a,c'
+double <- 'a,x'
+double <- 'abc  '
+double <- 'abc'
+double <- 'abcd'
+double <- 'garbage'
+double <- '{"a": 1}'
+double <- '{a}'
+double <- '日本'
+double <- -1
+double <- 0
+double <- 1
+double <- 1.005
+double <- 1.5e0
+double <- 101112
+double <- 1e40
+double <- 2.5e0
+double <- 20240229
+double <- 2155
+double <- 300
+double <- 999.995
+double <- cast('5' as json)
+double <- cast('[1]' as json)
+double <- time'10:11:12'
+double <- true
+double <- x'41'
+double <- x'FF41'
+double(5,2) <- ' 7 '
+double(5,2) <- '0000-00-00'
+double(5,2) <- '1.6'
+double(5,2) <- '10:11:12.55'
+double(5,2) <- '12'
+double(5,2) <- '12x'
+double(5,2) <- '2024-02-29 23:59:59.9999'
+double(5,2) <- '2024-02-29'
+double(5,2) <- '5'
+double(5,2) <- '99'
+double(5,2) <- 'B'
+double(5,2) <- 'a,c'
+double(5,2) <- 'a,x'
+double(5,2) <- 'abc  '
+double(5,2) <- 'abcd'
+double(5,2) <- 'garbage'
+double(5,2) <- '{"a": 1}'
+double(5,2) <- '{a}'
+double(5,2) <- '日本'
+double(5,2) <- -1234.5678
+double(5,2) <- 0
+double(5,2) <- 1
+double(5,2) <- 1.5e0
+double(5,2) <- 101112
+double(5,2) <- 1e40
+double(5,2) <- 2.5e0
+double(5,2) <- 20240229
+double(5,2) <- 2155
+double(5,2) <- 300
+double(5,2) <- 70
+double(5,2) <- 999.995
+double(5,2) <- time'10:11:12'
+double(5,2) <- true
+enum('a','b','3') <- ' 7 '
+enum('a','b','3') <- ''
+enum('a','b','3') <- '0000-00-00'
+enum('a','b','3') <- '10:11:12.55'
+enum('a','b','3') <- '12'
+enum('a','b','3') <- '12x'
+enum('a','b','3') <- '1969-12-31'
+enum('a','b','3') <- '2023-02-30'
+enum('a','b','3') <- '2024-00-10'
+enum('a','b','3') <- '2024-02-29 23:59:59.9999'
+enum('a','b','3') <- '2024-02-29'
+enum('a','b','3') <- '3'
+enum('a','b','3') <- '5'
+enum('a','b','3') <- '900:00:00'
+enum('a','b','3') <- '99'
+enum('a','b','3') <- 'a,c'
+enum('a','b','3') <- 'a,x'
+enum('a','b','3') <- 'abc  '
+enum('a','b','3') <- 'abc'
+enum('a','b','3') <- '{"a": 1}'
+enum('a','b','3') <- '{a}'
+enum('a','b','3') <- '日本'
+enum('a','b','3') <- -1
+enum('a','b','3') <- -1234.5678
+enum('a','b','3') <- 0
+enum('a','b','3') <- 1.5e0
+enum('a','b','3') <- 101112
+enum('a','b','3') <- 18446744073709551615
+enum('a','b','3') <- 1e40
+enum('a','b','3') <- 20240229
+enum('a','b','3') <- 2155
+enum('a','b','3') <- 300
+enum('a','b','3') <- 70
+enum('a','b','3') <- 999.995
+enum('a','b','3') <- timestamp'2024-02-29 13:14:15.5'
+enum('a','b','3') <- true
+enum('a','b','3') <- x'41'
+float <- ' 7 '
+float <- ''
+float <- '1.6'
+float <- '10:11:12.55'
+float <- '12'
+float <- '12x'
+float <- '1969-12-31'
+float <- '2024-00-10'
+float <- '2024-02-29 23:59:59.9999'
+float <- '2024-02-29'
+float <- '5'
+float <- '900:00:00'
+float <- '99'
+float <- 'B'
+float <- 'a,x'
+float <- 'abc  '
+float <- 'abc'
+float <- '{"a": 1}'
+float <- '{a}'
+float <- '日本'
+float <- -1234.5678
+float <- 1.005
+float <- 18446744073709551615
+float <- 2.5e0
+float <- 20240229
+float <- 2155
+float <- 300
+float <- true
+float <- x'41'
+float <- x'FF41'
+int <- ' 7 '
+int <- '0000-00-00'
+int <- '1.6'
+int <- '10:11:12.55'
+int <- '12'
+int <- '1969-12-31'
+int <- '2023-02-30'
+int <- '2024-00-10'
+int <- '2024-02-29'
+int <- '3'
+int <- '5'
+int <- '900:00:00'
+int <- '99'
+int <- 'B'
+int <- 'a,c'
+int <- 'a,x'
+int <- 'abc  '
+int <- 'abc'
+int <- '日本'
+int <- -1234.5678
+int <- 0
+int <- 1
+int <- 1.005
+int <- 101112
+int <- 2.5e0
+int <- 20240229
+int <- 300
+int <- cast('5' as json)
+int <- cast('[1]' as json)
+int <- time'10:11:12'
+int <- timestamp'2024-02-29 13:14:15.5'
+int <- true
+int <- x'41'
+int <- x'FF41'
+json <- '1.6'
+json <- '10:11:12.55'
+json <- '12'
+json <- '1969-12-31'
+json <- '2023-02-30'
+json <- '2024-00-10'
+json <- '2024-02-29'
+json <- '3'
+json <- '5'
+json <- '900:00:00'
+json <- '99'
+json <- 'B'
+json <- 'a,c'
+json <- 'a,x'
+json <- 'abc'
+json <- 'abcd'
+json <- 'garbage'
+json <- '{"a": 1}'
+json <- '{a}'
+json <- '日本'
+json <- -1
+json <- 1
+json <- 1.005
+json <- 1.5e0
+json <- 101112
+json <- 2.5e0
+json <- 300
+json <- 70
+json <- cast('5' as json)
+json <- cast('[1]' as json)
+json <- time'10:11:12'
+json <- true
+json <- x'41'
+loose bigint unsigned <- ''
+loose bigint unsigned <- '0000-00-00'
+loose bigint unsigned <- '10:11:12.55'
+loose bigint unsigned <- '12'
+loose bigint unsigned <- '1969-12-31'
+loose bigint unsigned <- '2023-02-30'
+loose bigint unsigned <- '2024-02-29 23:59:59.9999'
+loose bigint unsigned <- '3'
+loose bigint unsigned <- '5'
+loose bigint unsigned <- '900:00:00'
+loose bigint unsigned <- '99'
+loose bigint unsigned <- 'a,c'
+loose bigint unsigned <- 'a,x'
+loose bigint unsigned <- 'abc  '
+loose bigint unsigned <- 'abc'
+loose bigint unsigned <- 'garbage'
+loose bigint unsigned <- '{"a": 1}'
+loose bigint unsigned <- '{a}'
+loose bigint unsigned <- '日本'
+loose bigint unsigned <- -1
+loose bigint unsigned <- 1
+loose bigint unsigned <- 1.005
+loose bigint unsigned <- 1.5e0
+loose bigint unsigned <- 101112
+loose bigint unsigned <- 18446744073709551615
+loose bigint unsigned <- 1e40
+loose bigint unsigned <- 2.5e0
+loose bigint unsigned <- 20240229
+loose bigint unsigned <- 300
+loose bigint unsigned <- 70
+loose bigint unsigned <- 999.995
+loose bigint unsigned <- cast('5' as json)
+loose bigint unsigned <- cast('[1]' as json)
+loose bigint unsigned <- time'10:11:12'
+loose bigint unsigned <- timestamp'2024-02-29 13:14:15.5'
+loose bigint unsigned <- x'41'
+loose bigint unsigned <- x'FF41'
+loose binary(3) <- ' 7 '
+loose binary(3) <- ''
+loose binary(3) <- '0000-00-00'
+loose binary(3) <- '1.6'
+loose binary(3) <- '10:11:12.55'
+loose binary(3) <- '12x'
+loose binary(3) <- '2024-00-10'
+loose binary(3) <- '2024-02-29'
+loose binary(3) <- '3'
+loose binary(3) <- '5'
+loose binary(3) <- '900:00:00'
+loose binary(3) <- '99'
+loose binary(3) <- 'a,c'
+loose binary(3) <- 'a,x'
+loose binary(3) <- 'abc  '
+loose binary(3) <- 'abc'
+loose binary(3) <- 'garbage'
+loose binary(3) <- '{"a": 1}'
+loose binary(3) <- '{a}'
+loose binary(3) <- -1
+loose binary(3) <- -1234.5678
+loose binary(3) <- 0
+loose binary(3) <- 1
+loose binary(3) <- 1.005
+loose binary(3) <- 1.5e0
+loose binary(3) <- 101112
+loose binary(3) <- 18446744073709551615
+loose binary(3) <- 1e40
+loose binary(3) <- 2.5e0
+loose binary(3) <- 300
+loose binary(3) <- 70
+loose binary(3) <- 999.995
+loose binary(3) <- cast('5' as json)
+loose binary(3) <- cast('[1]' as json)
+loose binary(3) <- timestamp'2024-02-29 13:14:15.5'
+loose binary(3) <- true
+loose binary(3) <- x'41'
+loose binary(3) <- x'FF41'
+loose bit(4) <- ''
+loose bit(4) <- '0000-00-00'
+loose bit(4) <- '1.6'
+loose bit(4) <- '10:11:12.55'
+loose bit(4) <- '12'
+loose bit(4) <- '2024-00-10'
+loose bit(4) <- '2024-02-29 23:59:59.9999'
+loose bit(4) <- '5'
+loose bit(4) <- '99'
+loose bit(4) <- 'B'
+loose bit(4) <- 'abc  '
+loose bit(4) <- 'abc'
+loose bit(4) <- 'abcd'
+loose bit(4) <- 'garbage'
+loose bit(4) <- '{"a": 1}'
+loose bit(4) <- '{a}'
+loose bit(4) <- '日本'
+loose bit(4) <- -1
+loose bit(4) <- -1234.5678
+loose bit(4) <- 0
+loose bit(4) <- 1
+loose bit(4) <- 1.005
+loose bit(4) <- 1.5e0
+loose bit(4) <- 101112
+loose bit(4) <- 1e40
+loose bit(4) <- 2.5e0
+loose bit(4) <- 20240229
+loose bit(4) <- 300
+loose bit(4) <- cast('5' as json)
+loose bit(4) <- timestamp'2024-02-29 13:14:15.5'
+loose bit(4) <- true
+loose bit(4) <- x'41'
+loose char(3) <- ' 7 '
+loose char(3) <- ''
+loose char(3) <- '0000-00-00'
+loose char(3) <- '10:11:12.55'
+loose char(3) <- '12x'
+loose char(3) <- '2023-02-30'
+loose char(3) <- '2024-00-10'
+loose char(3) <- '2024-02-29'
+loose char(3) <- '3'
+loose char(3) <- '5'
+loose char(3) <- '900:00:00'
+loose char(3) <- '99'
+loose char(3) <- 'a,x'
+loose char(3) <- 'abc  '
+loose char(3) <- 'abc'
+loose char(3) <- 'garbage'
+loose char(3) <- '{a}'
+loose char(3) <- '日本'
+loose char(3) <- -1
+loose char(3) <- 0
+loose char(3) <- 1
+loose char(3) <- 1.005
+loose char(3) <- 1.5e0
+loose char(3) <- 20240229
+loose char(3) <- 300
+loose char(3) <- 70
+loose char(3) <- 999.995
+loose char(3) <- cast('[1]' as json)
+loose char(3) <- time'10:11:12'
+loose char(3) <- timestamp'2024-02-29 13:14:15.5'
+loose char(3) <- true
+loose char(3) <- x'41'
+loose date <- ' 7 '
+loose date <- ''
+loose date <- '0000-00-00'
+loose date <- '1.6'
+loose date <- '10:11:12.55'
+loose date <- '12'
+loose date <- '2024-00-10'
+loose date <- '2024-02-29'
+loose date <- '3'
+loose date <- '5'
+loose date <- '99'
+loose date <- 'B'
+loose date <- 'a,c'
+loose date <- 'a,x'
+loose date <- 'abc'
+loose date <- 'abcd'
+loose date <- 'garbage'
+loose date <- '{"a": 1}'
+loose date <- '{a}'
+loose date <- '日本'
+loose date <- -1234.5678
+loose date <- 0
+loose date <- 1
+loose date <- 1.005
+loose date <- 1.5e0
+loose date <- 101112
+loose date <- 1e40
+loose date <- 2.5e0
+loose date <- 20240229
+loose date <- 70
+loose date <- cast('5' as json)
+loose date <- time'10:11:12'
+loose date <- timestamp'2024-02-29 13:14:15.5'
+loose date <- x'FF41'
+loose datetime <- ' 7 '
+loose datetime <- ''
+loose datetime <- '0000-00-00'
+loose datetime <- '1.6'
+loose datetime <- '10:11:12.55'
+loose datetime <- '12'
+loose datetime <- '2023-02-30'
+loose datetime <- '3'
+loose datetime <- '900:00:00'
+loose datetime <- '99'
+loose datetime <- 'abc'
+loose datetime <- 'abcd'
+loose datetime <- 'garbage'
+loose datetime <- '{"a": 1}'
+loose datetime <- -1
+loose datetime <- 0
+loose datetime <- 1
+loose datetime <- 1.005
+loose datetime <- 101112
+loose datetime <- 1e40
+loose datetime <- 2.5e0
+loose datetime <- 20240229
+loose datetime <- 2155
+loose datetime <- 300
+loose datetime <- 70
+loose datetime <- 999.995
+loose datetime <- cast('5' as json)
+loose datetime <- cast('[1]' as json)
+loose datetime <- time'10:11:12'
+loose datetime <- timestamp'2024-02-29 13:14:15.5'
+loose datetime <- true
+loose datetime <- x'41'
+loose datetime(3) <- '0000-00-00'
+loose datetime(3) <- '2023-02-30'
+loose datetime(3) <- '2024-02-29'
+loose datetime(3) <- '5'
+loose datetime(3) <- '900:00:00'
+loose datetime(3) <- '99'
+loose datetime(3) <- 'B'
+loose datetime(3) <- 'a,x'
+loose datetime(3) <- 'abc'
+loose datetime(3) <- 'garbage'
+loose datetime(3) <- '{"a": 1}'
+loose datetime(3) <- '{a}'
+loose datetime(3) <- '日本'
+loose datetime(3) <- -1
+loose datetime(3) <- 0
+loose datetime(3) <- 1
+loose datetime(3) <- 1.5e0
+loose datetime(3) <- 101112
+loose datetime(3) <- 1e40
+loose datetime(3) <- 2155
+loose datetime(3) <- 70
+loose datetime(3) <- cast('5' as json)
+loose datetime(3) <- cast('[1]' as json)
+loose datetime(3) <- timestamp'2024-02-29 13:14:15.5'
+loose datetime(3) <- true
+loose datetime(3) <- x'41'
+loose decimal(5,2) <- ' 7 '
+loose decimal(5,2) <- ''
+loose decimal(5,2) <- '1.6'
+loose decimal(5,2) <- '10:11:12.55'
+loose decimal(5,2) <- '12'
+loose decimal(5,2) <- '12x'
+loose decimal(5,2) <- '1969-12-31'
+loose decimal(5,2) <- '2024-00-10'
+loose decimal(5,2) <- '5'
+loose decimal(5,2) <- '900:00:00'
+loose decimal(5,2) <- 'a,c'
+loose decimal(5,2) <- 'abc  '
+loose decimal(5,2) <- 'abc'
+loose decimal(5,2) <- 'abcd'
+loose decimal(5,2) <- 'garbage'
+loose decimal(5,2) <- '{a}'
+loose decimal(5,2) <- -1
+loose decimal(5,2) <- -1234.5678
+loose decimal(5,2) <- 0
+loose decimal(5,2) <- 1
+loose decimal(5,2) <- 1.005
+loose decimal(5,2) <- 101112
+loose decimal(5,2) <- 18446744073709551615
+loose decimal(5,2) <- 2.5e0
+loose decimal(5,2) <- 2155
+loose decimal(5,2) <- 70
+loose decimal(5,2) <- 999.995
+loose decimal(5,2) <- cast('5' as json)
+loose decimal(5,2) <- cast('[1]' as json)
+loose decimal(5,2) <- time'10:11:12'
+loose decimal(5,2) <- timestamp'2024-02-29 13:14:15.5'
+loose decimal(5,2) <- true
+loose decimal(5,2) <- x'41'
+loose decimal(5,2) <- x'FF41'
+loose decimal(5,2) unsigned <- ' 7 '
+loose decimal(5,2) unsigned <- ''
+loose decimal(5,2) unsigned <- '10:11:12.55'
+loose decimal(5,2) unsigned <- '12x'
+loose decimal(5,2) unsigned <- '1969-12-31'
+loose decimal(5,2) unsigned <- '2023-02-30'
+loose decimal(5,2) unsigned <- '2024-00-10'
+loose decimal(5,2) unsigned <- '2024-02-29 23:59:59.9999'
+loose decimal(5,2) unsigned <- '2024-02-29'
+loose decimal(5,2) unsigned <- '5'
+loose decimal(5,2) unsigned <- '900:00:00'
+loose decimal(5,2) unsigned <- '99'
+loose decimal(5,2) unsigned <- 'a,c'
+loose decimal(5,2) unsigned <- 'abc  '
+loose decimal(5,2) unsigned <- 'abc'
+loose decimal(5,2) unsigned <- 'abcd'
+loose decimal(5,2) unsigned <- 'garbage'
+loose decimal(5,2) unsigned <- '{"a": 1}'
+loose decimal(5,2) unsigned <- -1
+loose decimal(5,2) unsigned <- -1234.5678
+loose decimal(5,2) unsigned <- 0
+loose decimal(5,2) unsigned <- 1
+loose decimal(5,2) unsigned <- 1.005
+loose decimal(5,2) unsigned <- 1.5e0
+loose decimal(5,2) unsigned <- 101112
+loose decimal(5,2) unsigned <- 18446744073709551615
+loose decimal(5,2) unsigned <- 1e40
+loose decimal(5,2) unsigned <- 2.5e0
+loose decimal(5,2) unsigned <- 2155
+loose decimal(5,2) unsigned <- 300
+loose decimal(5,2) unsigned <- 70
+loose decimal(5,2) unsigned <- 999.995
+loose decimal(5,2) unsigned <- cast('5' as json)
+loose decimal(5,2) unsigned <- cast('[1]' as json)
+loose decimal(5,2) unsigned <- time'10:11:12'
+loose decimal(5,2) unsigned <- timestamp'2024-02-29 13:14:15.5'
+loose decimal(5,2) unsigned <- true
+loose decimal(5,2) unsigned <- x'41'
+loose double <- ' 7 '
+loose double <- ''
+loose double <- '1.6'
+loose double <- '10:11:12.55'
+loose double <- '12x'
+loose double <- '1969-12-31'
+loose double <- '2023-02-30'
+loose double <- '2024-00-10'
+loose double <- '2024-02-29 23:59:59.9999'
+loose double <- '5'
+loose double <- '900:00:00'
+loose double <- 'B'
+loose double <- 'a,c'
+loose double <- 'a,x'
+loose double <- 'abc'
+loose double <- 'abcd'
+loose double <- 'garbage'
+loose double <- '{"a": 1}'
+loose double <- '{a}'
+loose double <- '日本'
+loose double <- -1234.5678
+loose double <- 1
+loose double <- 1.5e0
+loose double <- 101112
+loose double <- 18446744073709551615
+loose double <- 1e40
+loose double <- 2.5e0
+loose double <- 20240229
+loose double <- 2155
+loose double <- 300
+loose double <- 70
+loose double <- cast('5' as json)
+loose double <- cast('[1]' as json)
+loose double <- time'10:11:12'
+loose double <- timestamp'2024-02-29 13:14:15.5'
+loose double <- true
+loose double <- x'FF41'
+loose double(5,2) <- ' 7 '
+loose double(5,2) <- ''
+loose double(5,2) <- '0000-00-00'
+loose double(5,2) <- '1.6'
+loose double(5,2) <- '12'
+loose double(5,2) <- '12x'
+loose double(5,2) <- '1969-12-31'
+loose double(5,2) <- '2023-02-30'
+loose double(5,2) <- '2024-02-29'
+loose double(5,2) <- '3'
+loose double(5,2) <- '5'
+loose double(5,2) <- '900:00:00'
+loose double(5,2) <- '99'
+loose double(5,2) <- 'B'
+loose double(5,2) <- 'a,c'
+loose double(5,2) <- 'abc  '
+loose double(5,2) <- 'abc'
+loose double(5,2) <- 'abcd'
+loose double(5,2) <- 'garbage'
+loose double(5,2) <- '{"a": 1}'
+loose double(5,2) <- '{a}'
+loose double(5,2) <- '日本'
+loose double(5,2) <- -1
+loose double(5,2) <- 0
+loose double(5,2) <- 1.5e0
+loose double(5,2) <- 101112
+loose double(5,2) <- 18446744073709551615
+loose double(5,2) <- 1e40
+loose double(5,2) <- 2.5e0
+loose double(5,2) <- 20240229
+loose double(5,2) <- 2155
+loose double(5,2) <- 300
+loose double(5,2) <- 999.995
+loose double(5,2) <- timestamp'2024-02-29 13:14:15.5'
+loose double(5,2) <- true
+loose double(5,2) <- x'41'
+loose double(5,2) <- x'FF41'
+loose enum('a','b','3') <- ' 7 '
+loose enum('a','b','3') <- ''
+loose enum('a','b','3') <- '0000-00-00'
+loose enum('a','b','3') <- '1.6'
+loose enum('a','b','3') <- '12'
+loose enum('a','b','3') <- '12x'
+loose enum('a','b','3') <- '1969-12-31'
+loose enum('a','b','3') <- '2023-02-30'
+loose enum('a','b','3') <- '2024-00-10'
+loose enum('a','b','3') <- '2024-02-29 23:59:59.9999'
+loose enum('a','b','3') <- '3'
+loose enum('a','b','3') <- '5'
+loose enum('a','b','3') <- '900:00:00'
+loose enum('a','b','3') <- '99'
+loose enum('a','b','3') <- 'abc  '
+loose enum('a','b','3') <- 'abcd'
+loose enum('a','b','3') <- 'garbage'
+loose enum('a','b','3') <- '{"a": 1}'
+loose enum('a','b','3') <- '日本'
+loose enum('a','b','3') <- -1234.5678
+loose enum('a','b','3') <- 1
+loose enum('a','b','3') <- 1.005
+loose enum('a','b','3') <- 1.5e0
+loose enum('a','b','3') <- 18446744073709551615
+loose enum('a','b','3') <- 1e40
+loose enum('a','b','3') <- 2.5e0
+loose enum('a','b','3') <- 20240229
+loose enum('a','b','3') <- 300
+loose enum('a','b','3') <- 70
+loose enum('a','b','3') <- 999.995
+loose enum('a','b','3') <- cast('5' as json)
+loose enum('a','b','3') <- timestamp'2024-02-29 13:14:15.5'
+loose enum('a','b','3') <- true
+loose enum('a','b','3') <- x'41'
+loose enum('a','b','3') <- x'FF41'
+loose float <- ' 7 '
+loose float <- '0000-00-00'
+loose float <- '1.6'
+loose float <- '10:11:12.55'
+loose float <- '12'
+loose float <- '12x'
+loose float <- '2023-02-30'
+loose float <- '2024-00-10'
+loose float <- '2024-02-29'
+loose float <- '3'
+loose float <- '5'
+loose float <- 'B'
+loose float <- 'a,c'
+loose float <- 'a,x'
+loose float <- 'abc  '
+loose float <- 'abcd'
+loose float <- 'garbage'
+loose float <- -1
+loose float <- 0
+loose float <- 1
+loose float <- 1.5e0
+loose float <- 101112
+loose float <- 18446744073709551615
+loose float <- 2.5e0
+loose float <- 2155
+loose float <- 70
+loose float <- cast('5' as json)
+loose float <- cast('[1]' as json)
+loose float <- time'10:11:12'
+loose float <- true
+loose float <- x'41'
+loose int <- ' 7 '
+loose int <- ''
+loose int <- '0000-00-00'
+loose int <- '1.6'
+loose int <- '12'
+loose int <- '12x'
+loose int <- '2024-00-10'
+loose int <- '2024-02-29'
+loose int <- '3'
+loose int <- '900:00:00'
+loose int <- 'B'
+loose int <- 'a,c'
+loose int <- 'a,x'
+loose int <- 'abc  '
+loose int <- 'abcd'
+loose int <- '{"a": 1}'
+loose int <- '{a}'
+loose int <- -1234.5678
+loose int <- 0
+loose int <- 1
+loose int <- 1.005
+loose int <- 1.5e0
+loose int <- 1e40
+loose int <- 2.5e0
+loose int <- 20240229
+loose int <- 300
+loose int <- 70
+loose int <- 999.995
+loose int <- cast('5' as json)
+loose int <- cast('[1]' as json)
+loose int <- time'10:11:12'
+loose int <- timestamp'2024-02-29 13:14:15.5'
+loose int <- true
+loose int <- x'41'
+loose int <- x'FF41'
+loose json <- ''
+loose json <- '1.6'
+loose json <- '10:11:12.55'
+loose json <- '12'
+loose json <- '12x'
+loose json <- '1969-12-31'
+loose json <- '2023-02-30'
+loose json <- '2024-00-10'
+loose json <- '2024-02-29 23:59:59.9999'
+loose json <- '3'
+loose json <- '5'
+loose json <- '900:00:00'
+loose json <- '99'
+loose json <- 'B'
+loose json <- 'a,x'
+loose json <- 'abc'
+loose json <- 'garbage'
+loose json <- '{"a": 1}'
+loose json <- '{a}'
+loose json <- -1
+loose json <- 0
+loose json <- 1.005
+loose json <- 1.5e0
+loose json <- 18446744073709551615
+loose json <- 20240229
+loose json <- 2155
+loose json <- 300
+loose json <- 999.995
+loose json <- cast('5' as json)
+loose json <- cast('[1]' as json)
+loose json <- time'10:11:12'
+loose json <- timestamp'2024-02-29 13:14:15.5'
+loose json <- true
+loose json <- x'41'
+loose set('a','b','c') <- ' 7 '
+loose set('a','b','c') <- ''
+loose set('a','b','c') <- '0000-00-00'
+loose set('a','b','c') <- '1.6'
+loose set('a','b','c') <- '10:11:12.55'
+loose set('a','b','c') <- '12'
+loose set('a','b','c') <- '12x'
+loose set('a','b','c') <- '1969-12-31'
+loose set('a','b','c') <- '2023-02-30'
+loose set('a','b','c') <- '2024-00-10'
+loose set('a','b','c') <- 'B'
+loose set('a','b','c') <- 'a,c'
+loose set('a','b','c') <- 'a,x'
+loose set('a','b','c') <- 'abc  '
+loose set('a','b','c') <- 'abc'
+loose set('a','b','c') <- 'abcd'
+loose set('a','b','c') <- 'garbage'
+loose set('a','b','c') <- '{"a": 1}'
+loose set('a','b','c') <- '{a}'
+loose set('a','b','c') <- -1234.5678
+loose set('a','b','c') <- 0
+loose set('a','b','c') <- 1.005
+loose set('a','b','c') <- 1.5e0
+loose set('a','b','c') <- 101112
+loose set('a','b','c') <- 2.5e0
+loose set('a','b','c') <- 20240229
+loose set('a','b','c') <- 2155
+loose set('a','b','c') <- 300
+loose set('a','b','c') <- 999.995
+loose set('a','b','c') <- cast('5' as json)
+loose set('a','b','c') <- time'10:11:12'
+loose set('a','b','c') <- timestamp'2024-02-29 13:14:15.5'
+loose set('a','b','c') <- x'41'
+loose set('a','b','c') <- x'FF41'
+loose time <- ' 7 '
+loose time <- '1.6'
+loose time <- '12'
+loose time <- '12x'
+loose time <- '2023-02-30'
+loose time <- '2024-00-10'
+loose time <- '2024-02-29 23:59:59.9999'
+loose time <- '2024-02-29'
+loose time <- '3'
+loose time <- '900:00:00'
+loose time <- 'a,c'
+loose time <- 'abc  '
+loose time <- 'abc'
+loose time <- 'garbage'
+loose time <- '日本'
+loose time <- -1
+loose time <- -1234.5678
+loose time <- 0
+loose time <- 1
+loose time <- 1.005
+loose time <- 101112
+loose time <- 18446744073709551615
+loose time <- 1e40
+loose time <- 2.5e0
+loose time <- 2155
+loose time <- 70
+loose time <- cast('5' as json)
+loose time <- cast('[1]' as json)
+loose time <- time'10:11:12'
+loose time <- true
+loose time <- x'41'
+loose time(1) <- ' 7 '
+loose time(1) <- ''
+loose time(1) <- '0000-00-00'
+loose time(1) <- '1.6'
+loose time(1) <- '10:11:12.55'
+loose time(1) <- '12'
+loose time(1) <- '1969-12-31'
+loose time(1) <- '2023-02-30'
+loose time(1) <- '2024-00-10'
+loose time(1) <- '2024-02-29 23:59:59.9999'
+loose time(1) <- '5'
+loose time(1) <- '900:00:00'
+loose time(1) <- '99'
+loose time(1) <- 'a,c'
+loose time(1) <- 'a,x'
+loose time(1) <- 'abc  '
+loose time(1) <- 'abc'
+loose time(1) <- '{a}'
+loose time(1) <- '日本'
+loose time(1) <- 0
+loose time(1) <- 1
+loose time(1) <- 1.005
+loose time(1) <- 1.5e0
+loose time(1) <- 101112
+loose time(1) <- 18446744073709551615
+loose time(1) <- 1e40
+loose time(1) <- 2.5e0
+loose time(1) <- 20240229
+loose time(1) <- 2155
+loose time(1) <- 300
+loose time(1) <- 999.995
+loose time(1) <- cast('5' as json)
+loose time(1) <- true
+loose time(1) <- x'41'
+loose time(1) <- x'FF41'
+loose timestamp <- ' 7 '
+loose timestamp <- ''
+loose timestamp <- '0000-00-00'
+loose timestamp <- '1.6'
+loose timestamp <- '10:11:12.55'
+loose timestamp <- '12'
+loose timestamp <- '12x'
+loose timestamp <- '1969-12-31'
+loose timestamp <- '2023-02-30'
+loose timestamp <- '2024-00-10'
+loose timestamp <- '2024-02-29 23:59:59.9999'
+loose timestamp <- '3'
+loose timestamp <- '900:00:00'
+loose timestamp <- 'B'
+loose timestamp <- 'a,c'
+loose timestamp <- 'abc'
+loose timestamp <- 'garbage'
+loose timestamp <- '{a}'
+loose timestamp <- '日本'
+loose timestamp <- -1234.5678
+loose timestamp <- 0
+loose timestamp <- 1
+loose timestamp <- 101112
+loose timestamp <- 18446744073709551615
+loose timestamp <- 2.5e0
+loose timestamp <- 20240229
+loose timestamp <- 2155
+loose timestamp <- 300
+loose timestamp <- 999.995
+loose timestamp <- time'10:11:12'
+loose timestamp <- timestamp'2024-02-29 13:14:15.5'
+loose timestamp <- true
+loose timestamp <- x'41'
+loose tinyint <- ' 7 '
+loose tinyint <- '1.6'
+loose tinyint <- '10:11:12.55'
+loose tinyint <- '12'
+loose tinyint <- '12x'
+loose tinyint <- '1969-12-31'
+loose tinyint <- '2023-02-30'
+loose tinyint <- '2024-00-10'
+loose tinyint <- '2024-02-29 23:59:59.9999'
+loose tinyint <- '2024-02-29'
+loose tinyint <- '3'
+loose tinyint <- '5'
+loose tinyint <- '900:00:00'
+loose tinyint <- '99'
+loose tinyint <- 'B'
+loose tinyint <- 'a,c'
+loose tinyint <- 'a,x'
+loose tinyint <- 'abc'
+loose tinyint <- 'abcd'
+loose tinyint <- 'garbage'
+loose tinyint <- '{"a": 1}'
+loose tinyint <- '{a}'
+loose tinyint <- -1234.5678
+loose tinyint <- 0
+loose tinyint <- 1
+loose tinyint <- 1.005
+loose tinyint <- 1.5e0
+loose tinyint <- 101112
+loose tinyint <- 1e40
+loose tinyint <- 2.5e0
+loose tinyint <- 20240229
+loose tinyint <- 2155
+loose tinyint <- 999.995
+loose tinyint <- cast('5' as json)
+loose tinyint <- cast('[1]' as json)
+loose tinyint <- time'10:11:12'
+loose tinyint <- timestamp'2024-02-29 13:14:15.5'
+loose tinyint <- true
+loose tinyint <- x'FF41'
+loose tinyint unsigned <- '0000-00-00'
+loose tinyint unsigned <- '1.6'
+loose tinyint unsigned <- '10:11:12.55'
+loose tinyint unsigned <- '12'
+loose tinyint unsigned <- '12x'
+loose tinyint unsigned <- '1969-12-31'
+loose tinyint unsigned <- '2023-02-30'
+loose tinyint unsigned <- '2024-00-10'
+loose tinyint unsigned <- '2024-02-29 23:59:59.9999'
+loose tinyint unsigned <- '2024-02-29'
+loose tinyint unsigned <- '3'
+loose tinyint unsigned <- '5'
+loose tinyint unsigned <- '900:00:00'
+loose tinyint unsigned <- 'B'
+loose tinyint unsigned <- 'a,c'
+loose tinyint unsigned <- 'a,x'
+loose tinyint unsigned <- 'abc'
+loose tinyint unsigned <- 'garbage'
+loose tinyint unsigned <- '{"a": 1}'
+loose tinyint unsigned <- '{a}'
+loose tinyint unsigned <- '日本'
+loose tinyint unsigned <- -1
+loose tinyint unsigned <- -1234.5678
+loose tinyint unsigned <- 0
+loose tinyint unsigned <- 1.005
+loose tinyint unsigned <- 101112
+loose tinyint unsigned <- 18446744073709551615
+loose tinyint unsigned <- 1e40
+loose tinyint unsigned <- 2.5e0
+loose tinyint unsigned <- 20240229
+loose tinyint unsigned <- 2155
+loose tinyint unsigned <- 300
+loose tinyint unsigned <- 70
+loose tinyint unsigned <- 999.995
+loose tinyint unsigned <- cast('5' as json)
+loose tinyint unsigned <- cast('[1]' as json)
+loose tinyint unsigned <- time'10:11:12'
+loose tinyint unsigned <- timestamp'2024-02-29 13:14:15.5'
+loose tinyint unsigned <- true
+loose tinyint unsigned <- x'41'
+loose tinyint unsigned <- x'FF41'
+loose tinytext <- ''
+loose tinytext <- '1.6'
+loose tinytext <- '12x'
+loose tinytext <- '1969-12-31'
+loose tinytext <- '2024-00-10'
+loose tinytext <- '2024-02-29 23:59:59.9999'
+loose tinytext <- '2024-02-29'
+loose tinytext <- '5'
+loose tinytext <- '99'
+loose tinytext <- 'a,x'
+loose tinytext <- 'abc'
+loose tinytext <- 'abcd'
+loose tinytext <- '{"a": 1}'
+loose tinytext <- '{a}'
+loose tinytext <- -1
+loose tinytext <- -1234.5678
+loose tinytext <- 1.005
+loose tinytext <- 101112
+loose tinytext <- 18446744073709551615
+loose tinytext <- 1e40
+loose tinytext <- 2.5e0
+loose tinytext <- 20240229
+loose tinytext <- 2155
+loose tinytext <- 300
+loose tinytext <- 70
+loose tinytext <- 999.995
+loose tinytext <- cast('5' as json)
+loose tinytext <- cast('[1]' as json)
+loose tinytext <- time'10:11:12'
+loose tinytext <- timestamp'2024-02-29 13:14:15.5'
+loose tinytext <- x'41'
+loose tinytext <- x'FF41'
+loose varbinary(3) <- ' 7 '
+loose varbinary(3) <- ''
+loose varbinary(3) <- '0000-00-00'
+loose varbinary(3) <- '1.6'
+loose varbinary(3) <- '12'
+loose varbinary(3) <- '12x'
+loose varbinary(3) <- '1969-12-31'
+loose varbinary(3) <- '2023-02-30'
+loose varbinary(3) <- '2024-02-29 23:59:59.9999'
+loose varbinary(3) <- '3'
+loose varbinary(3) <- '5'
+loose varbinary(3) <- '900:00:00'
+loose varbinary(3) <- '99'
+loose varbinary(3) <- 'B'
+loose varbinary(3) <- 'a,c'
+loose varbinary(3) <- 'abc  '
+loose varbinary(3) <- 'abc'
+loose varbinary(3) <- 'garbage'
+loose varbinary(3) <- '{"a": 1}'
+loose varbinary(3) <- '{a}'
+loose varbinary(3) <- '日本'
+loose varbinary(3) <- -1
+loose varbinary(3) <- -1234.5678
+loose varbinary(3) <- 0
+loose varbinary(3) <- 1.005
+loose varbinary(3) <- 101112
+loose varbinary(3) <- 1e40
+loose varbinary(3) <- 2155
+loose varbinary(3) <- 999.995
+loose varbinary(3) <- cast('5' as json)
+loose varbinary(3) <- cast('[1]' as json)
+loose varbinary(3) <- true
+loose varbinary(3) <- x'41'
+loose varchar(3) <- ' 7 '
+loose varchar(3) <- ''
+loose varchar(3) <- '12'
+loose varchar(3) <- '1969-12-31'
+loose varchar(3) <- '2024-00-10'
+loose varchar(3) <- '2024-02-29 23:59:59.9999'
+loose varchar(3) <- '2024-02-29'
+loose varchar(3) <- '3'
+loose varchar(3) <- '900:00:00'
+loose varchar(3) <- 'B'
+loose varchar(3) <- 'a,c'
+loose varchar(3) <- 'a,x'
+loose varchar(3) <- 'abc  '
+loose varchar(3) <- 'abc'
+loose varchar(3) <- 'abcd'
+loose varchar(3) <- 'garbage'
+loose varchar(3) <- '{a}'
+loose varchar(3) <- '日本'
+loose varchar(3) <- -1234.5678
+loose varchar(3) <- 0
+loose varchar(3) <- 1
+loose varchar(3) <- 1.005
+loose varchar(3) <- 1.5e0
+loose varchar(3) <- 18446744073709551615
+loose varchar(3) <- 1e40
+loose varchar(3) <- 2.5e0
+loose varchar(3) <- 20240229
+loose varchar(3) <- 2155
+loose varchar(3) <- cast('5' as json)
+loose varchar(3) <- cast('[1]' as json)
+loose varchar(3) <- time'10:11:12'
+loose varchar(3) <- timestamp'2024-02-29 13:14:15.5'
+loose varchar(3) <- true
+loose varchar(3) <- x'41'
+loose varchar(3) <- x'FF41'
+loose varchar(3) character set latin1 <- ' 7 '
+loose varchar(3) character set latin1 <- '1.6'
+loose varchar(3) character set latin1 <- '12'
+loose varchar(3) character set latin1 <- '12x'
+loose varchar(3) character set latin1 <- '1969-12-31'
+loose varchar(3) character set latin1 <- '2023-02-30'
+loose varchar(3) character set latin1 <- '2024-00-10'
+loose varchar(3) character set latin1 <- '2024-02-29'
+loose varchar(3) character set latin1 <- '5'
+loose varchar(3) character set latin1 <- '99'
+loose varchar(3) character set latin1 <- 'a,c'
+loose varchar(3) character set latin1 <- 'a,x'
+loose varchar(3) character set latin1 <- 'abc  '
+loose varchar(3) character set latin1 <- 'abc'
+loose varchar(3) character set latin1 <- 'abcd'
+loose varchar(3) character set latin1 <- 'garbage'
+loose varchar(3) character set latin1 <- '{"a": 1}'
+loose varchar(3) character set latin1 <- '{a}'
+loose varchar(3) character set latin1 <- '日本'
+loose varchar(3) character set latin1 <- -1234.5678
+loose varchar(3) character set latin1 <- 0
+loose varchar(3) character set latin1 <- 1
+loose varchar(3) character set latin1 <- 1.005
+loose varchar(3) character set latin1 <- 1.5e0
+loose varchar(3) character set latin1 <- 101112
+loose varchar(3) character set latin1 <- 18446744073709551615
+loose varchar(3) character set latin1 <- 2.5e0
+loose varchar(3) character set latin1 <- 20240229
+loose varchar(3) character set latin1 <- 70
+loose varchar(3) character set latin1 <- 999.995
+loose varchar(3) character set latin1 <- cast('5' as json)
+loose varchar(3) character set latin1 <- time'10:11:12'
+loose varchar(3) character set latin1 <- timestamp'2024-02-29 13:14:15.5'
+loose varchar(3) character set latin1 <- true
+loose varchar(3) character set latin1 <- x'41'
+loose varchar(3) character set latin1 <- x'FF41'
+loose year <- ' 7 '
+loose year <- ''
+loose year <- '1.6'
+loose year <- '10:11:12.55'
+loose year <- '12x'
+loose year <- '1969-12-31'
+loose year <- '2024-00-10'
+loose year <- '3'
+loose year <- '900:00:00'
+loose year <- 'B'
+loose year <- 'a,x'
+loose year <- 'abc  '
+loose year <- 'abcd'
+loose year <- 'garbage'
+loose year <- '日本'
+loose year <- -1
+loose year <- -1234.5678
+loose year <- 1.5e0
+loose year <- 18446744073709551615
+loose year <- 1e40
+loose year <- 2.5e0
+loose year <- 20240229
+loose year <- 2155
+loose year <- cast('5' as json)
+loose year <- cast('[1]' as json)
+loose year <- time'10:11:12'
+loose year <- timestamp'2024-02-29 13:14:15.5'
+loose year <- true
+loose year <- x'41'
+loose year <- x'FF41'
+set('a','b','c') <- ' 7 '
+set('a','b','c') <- ''
+set('a','b','c') <- '1.6'
+set('a','b','c') <- '10:11:12.55'
+set('a','b','c') <- '12'
+set('a','b','c') <- '12x'
+set('a','b','c') <- '1969-12-31'
+set('a','b','c') <- '2023-02-30'
+set('a','b','c') <- '2024-00-10'
+set('a','b','c') <- '2024-02-29'
+set('a','b','c') <- '5'
+set('a','b','c') <- '900:00:00'
+set('a','b','c') <- '99'
+set('a','b','c') <- 'B'
+set('a','b','c') <- 'a,x'
+set('a','b','c') <- 'abc  '
+set('a','b','c') <- 'garbage'
+set('a','b','c') <- '{"a": 1}'
+set('a','b','c') <- '{a}'
+set('a','b','c') <- '日本'
+set('a','b','c') <- -1
+set('a','b','c') <- -1234.5678
+set('a','b','c') <- 0
+set('a','b','c') <- 1
+set('a','b','c') <- 1.005
+set('a','b','c') <- 1.5e0
+set('a','b','c') <- 101112
+set('a','b','c') <- 18446744073709551615
+set('a','b','c') <- 1e40
+set('a','b','c') <- 20240229
+set('a','b','c') <- 300
+set('a','b','c') <- 70
+set('a','b','c') <- 999.995
+set('a','b','c') <- cast('5' as json)
+set('a','b','c') <- cast('[1]' as json)
+set('a','b','c') <- timestamp'2024-02-29 13:14:15.5'
+set('a','b','c') <- true
+set('a','b','c') <- x'41'
+set('a','b','c') <- x'FF41'
+time <- ''
+time <- '0000-00-00'
+time <- '1.6'
+time <- '10:11:12.55'
+time <- '12x'
+time <- '1969-12-31'
+time <- '2023-02-30'
+time <- '2024-02-29 23:59:59.9999'
+time <- '2024-02-29'
+time <- '3'
+time <- '5'
+time <- '900:00:00'
+time <- '99'
+time <- 'B'
+time <- 'a,c'
+time <- 'a,x'
+time <- 'abcd'
+time <- 'garbage'
+time <- '{"a": 1}'
+time <- '{a}'
+time <- '日本'
+time <- 101112
+time <- 18446744073709551615
+time <- 2.5e0
+time <- 20240229
+time <- 2155
+time <- 300
+time <- cast('5' as json)
+time <- cast('[1]' as json)
+time <- time'10:11:12'
+time <- timestamp'2024-02-29 13:14:15.5'
+time <- true
+time <- x'41'
+time(1) <- ' 7 '
+time(1) <- ''
+time(1) <- '0000-00-00'
+time(1) <- '12'
+time(1) <- '12x'
+time(1) <- '2024-00-10'
+time(1) <- '99'
+time(1) <- 'B'
+time(1) <- 'a,c'
+time(1) <- 'a,x'
+time(1) <- 'abc  '
+time(1) <- 'abc'
+time(1) <- 'abcd'
+time(1) <- 'garbage'
+time(1) <- '{"a": 1}'
+time(1) <- '{a}'
+time(1) <- '日本'
+time(1) <- -1
+time(1) <- 0
+time(1) <- 1
+time(1) <- 1.005
+time(1) <- 101112
+time(1) <- 18446744073709551615
+time(1) <- 20240229
+time(1) <- 2155
+time(1) <- 70
+time(1) <- cast('5' as json)
+time(1) <- cast('[1]' as json)
+time(1) <- timestamp'2024-02-29 13:14:15.5'
+time(1) <- true
+time(1) <- x'41'
+timestamp <- ' 7 '
+timestamp <- ''
+timestamp <- '0000-00-00'
+timestamp <- '1.6'
+timestamp <- '12x'
+timestamp <- '1969-12-31'
+timestamp <- '2024-00-10'
+timestamp <- '2024-02-29'
+timestamp <- '5'
+timestamp <- '900:00:00'
+timestamp <- '99'
+timestamp <- 'a,c'
+timestamp <- 'a,x'
+timestamp <- 'abc  '
+timestamp <- 'abc'
+timestamp <- 'garbage'
+timestamp <- '{"a": 1}'
+timestamp <- '日本'
+timestamp <- -1
+timestamp <- -1234.5678
+timestamp <- 0
+timestamp <- 1
+timestamp <- 1.005
+timestamp <- 1.5e0
+timestamp <- 101112
+timestamp <- 18446744073709551615
+timestamp <- 1e40
+timestamp <- 2.5e0
+timestamp <- 20240229
+timestamp <- 2155
+timestamp <- 300
+timestamp <- 70
+timestamp <- cast('[1]' as json)
+timestamp <- time'10:11:12'
+timestamp <- timestamp'2024-02-29 13:14:15.5'
+timestamp <- true
+timestamp <- x'FF41'
+tinyint <- ''
+tinyint <- '1.6'
+tinyint <- '10:11:12.55'
+tinyint <- '12x'
+tinyint <- '1969-12-31'
+tinyint <- '2023-02-30'
+tinyint <- 'B'
+tinyint <- 'a,c'
+tinyint <- 'a,x'
+tinyint <- 'abc  '
+tinyint <- 'abc'
+tinyint <- 'abcd'
+tinyint <- 'garbage'
+tinyint <- '{a}'
+tinyint <- -1
+tinyint <- -1234.5678
+tinyint <- 0
+tinyint <- 1
+tinyint <- 1.005
+tinyint <- 1.5e0
+tinyint <- 101112
+tinyint <- 18446744073709551615
+tinyint <- 1e40
+tinyint <- 2.5e0
+tinyint <- 20240229
+tinyint <- 2155
+tinyint <- 300
+tinyint <- 70
+tinyint <- 999.995
+tinyint <- cast('5' as json)
+tinyint <- time'10:11:12'
+tinyint <- timestamp'2024-02-29 13:14:15.5'
+tinyint <- x'41'
+tinyint unsigned <- ''
+tinyint unsigned <- '1.6'
+tinyint unsigned <- '10:11:12.55'
+tinyint unsigned <- '12x'
+tinyint unsigned <- '2023-02-30'
+tinyint unsigned <- '2024-00-10'
+tinyint unsigned <- '2024-02-29 23:59:59.9999'
+tinyint unsigned <- '2024-02-29'
+tinyint unsigned <- '3'
+tinyint unsigned <- '5'
+tinyint unsigned <- '900:00:00'
+tinyint unsigned <- '99'
+tinyint unsigned <- 'B'
+tinyint unsigned <- 'a,x'
+tinyint unsigned <- 'abc  '
+tinyint unsigned <- 'abc'
+tinyint unsigned <- 'abcd'
+tinyint unsigned <- 'garbage'
+tinyint unsigned <- '{"a": 1}'
+tinyint unsigned <- '{a}'
+tinyint unsigned <- '日本'
+tinyint unsigned <- -1
+tinyint unsigned <- 1
+tinyint unsigned <- 1.005
+tinyint unsigned <- 1.5e0
+tinyint unsigned <- 18446744073709551615
+tinyint unsigned <- 2.5e0
+tinyint unsigned <- 20240229
+tinyint unsigned <- 2155
+tinyint unsigned <- 300
+tinyint unsigned <- 70
+tinyint unsigned <- 999.995
+tinyint unsigned <- cast('[1]' as json)
+tinyint unsigned <- time'10:11:12'
+tinyint unsigned <- timestamp'2024-02-29 13:14:15.5'
+tinyint unsigned <- true
+tinyint unsigned <- x'41'
+tinyint unsigned <- x'FF41'
+tinytext <- '0000-00-00'
+tinytext <- '12x'
+tinytext <- '2023-02-30'
+tinytext <- '2024-00-10'
+tinytext <- '2024-02-29 23:59:59.9999'
+tinytext <- '2024-02-29'
+tinytext <- '3'
+tinytext <- '900:00:00'
+tinytext <- '99'
+tinytext <- 'B'
+tinytext <- 'a,c'
+tinytext <- 'a,x'
+tinytext <- 'abc  '
+tinytext <- 'abc'
+tinytext <- 'abcd'
+tinytext <- 'garbage'
+tinytext <- '{"a": 1}'
+tinytext <- '日本'
+tinytext <- -1
+tinytext <- 1
+tinytext <- 1.005
+tinytext <- 1.5e0
+tinytext <- 101112
+tinytext <- 18446744073709551615
+tinytext <- 20240229
+tinytext <- 300
+tinytext <- 70
+tinytext <- 999.995
+tinytext <- cast('5' as json)
+tinytext <- cast('[1]' as json)
+tinytext <- time'10:11:12'
+tinytext <- timestamp'2024-02-29 13:14:15.5'
+tinytext <- true
+tinytext <- x'41'
+varbinary(3) <- ' 7 '
+varbinary(3) <- ''
+varbinary(3) <- '1.6'
+varbinary(3) <- '10:11:12.55'
+varbinary(3) <- '12'
+varbinary(3) <- '1969-12-31'
+varbinary(3) <- '2023-02-30'
+varbinary(3) <- '2024-00-10'
+varbinary(3) <- '3'
+varbinary(3) <- '5'
+varbinary(3) <- '99'
+varbinary(3) <- 'B'
+varbinary(3) <- 'a,c'
+varbinary(3) <- 'a,x'
+varbinary(3) <- 'abc  '
+varbinary(3) <- 'abc'
+varbinary(3) <- 'garbage'
+varbinary(3) <- '{"a": 1}'
+varbinary(3) <- '{a}'
+varbinary(3) <- -1
+varbinary(3) <- -1234.5678
+varbinary(3) <- 0
+varbinary(3) <- 1
+varbinary(3) <- 1.005
+varbinary(3) <- 1.5e0
+varbinary(3) <- 101112
+varbinary(3) <- 18446744073709551615
+varbinary(3) <- 2.5e0
+varbinary(3) <- 20240229
+varbinary(3) <- 2155
+varbinary(3) <- 300
+varbinary(3) <- 70
+varbinary(3) <- 999.995
+varbinary(3) <- cast('5' as json)
+varbinary(3) <- cast('[1]' as json)
+varbinary(3) <- x'41'
+varchar(3) <- ' 7 '
+varchar(3) <- ''
+varchar(3) <- '0000-00-00'
+varchar(3) <- '1.6'
+varchar(3) <- '10:11:12.55'
+varchar(3) <- '12x'
+varchar(3) <- '1969-12-31'
+varchar(3) <- '2024-00-10'
+varchar(3) <- '2024-02-29 23:59:59.9999'
+varchar(3) <- '2024-02-29'
+varchar(3) <- '5'
+varchar(3) <- '900:00:00'
+varchar(3) <- 'B'
+varchar(3) <- 'a,c'
+varchar(3) <- 'a,x'
+varchar(3) <- 'abc  '
+varchar(3) <- 'abc'
+varchar(3) <- 'abcd'
+varchar(3) <- 'garbage'
+varchar(3) <- '{"a": 1}'
+varchar(3) <- '{a}'
+varchar(3) <- '日本'
+varchar(3) <- -1
+varchar(3) <- -1234.5678
+varchar(3) <- 1
+varchar(3) <- 1.005
+varchar(3) <- 1.5e0
+varchar(3) <- 18446744073709551615
+varchar(3) <- 1e40
+varchar(3) <- 2.5e0
+varchar(3) <- 20240229
+varchar(3) <- 2155
+varchar(3) <- 70
+varchar(3) <- 999.995
+varchar(3) <- cast('5' as json)
+varchar(3) <- cast('[1]' as json)
+varchar(3) <- time'10:11:12'
+varchar(3) <- true
+varchar(3) character set latin1 <- '0000-00-00'
+varchar(3) character set latin1 <- '10:11:12.55'
+varchar(3) character set latin1 <- '12'
+varchar(3) character set latin1 <- '12x'
+varchar(3) character set latin1 <- '1969-12-31'
+varchar(3) character set latin1 <- '2023-02-30'
+varchar(3) character set latin1 <- '2024-00-10'
+varchar(3) character set latin1 <- '2024-02-29 23:59:59.9999'
+varchar(3) character set latin1 <- '2024-02-29'
+varchar(3) character set latin1 <- '3'
+varchar(3) character set latin1 <- 'B'
+varchar(3) character set latin1 <- 'a,c'
+varchar(3) character set latin1 <- 'abc  '
+varchar(3) character set latin1 <- 'garbage'
+varchar(3) character set latin1 <- '{"a": 1}'
+varchar(3) character set latin1 <- '{a}'
+varchar(3) character set latin1 <- -1
+varchar(3) character set latin1 <- -1234.5678
+varchar(3) character set latin1 <- 0
+varchar(3) character set latin1 <- 1
+varchar(3) character set latin1 <- 1.005
+varchar(3) character set latin1 <- 1.5e0
+varchar(3) character set latin1 <- 18446744073709551615
+varchar(3) character set latin1 <- 2.5e0
+varchar(3) character set latin1 <- 20240229
+varchar(3) character set latin1 <- 2155
+varchar(3) character set latin1 <- 300
+varchar(3) character set latin1 <- 70
+varchar(3) character set latin1 <- 999.995
+varchar(3) character set latin1 <- cast('[1]' as json)
+varchar(3) character set latin1 <- time'10:11:12'
+varchar(3) character set latin1 <- timestamp'2024-02-29 13:14:15.5'
+varchar(3) character set latin1 <- true
+varchar(3) character set latin1 <- x'41'
+varchar(3) character set latin1 <- x'FF41'
+year <- ' 7 '
+year <- ''
+year <- '0000-00-00'
+year <- '1.6'
+year <- '10:11:12.55'
+year <- '12'
+year <- '1969-12-31'
+year <- '2023-02-30'
+year <- '2024-00-10'
+year <- '2024-02-29 23:59:59.9999'
+year <- '2024-02-29'
+year <- '5'
+year <- '99'
+year <- 'a,c'
+year <- 'a,x'
+year <- 'abc  '
+year <- 'abc'
+year <- 'abcd'
+year <- '{"a": 1}'
+year <- -1
+year <- -1234.5678
+year <- 0
+year <- 1
+year <- 1.005
+year <- 1.5e0
+year <- 101112
+year <- 18446744073709551615
+year <- 2.5e0
+year <- 20240229
+year <- 300
+year <- 999.995
+year <- cast('[1]' as json)
+year <- time'10:11:12'
+year <- timestamp'2024-02-29 13:14:15.5'
+year <- true
+year <- x'41'
+year <- x'FF41'

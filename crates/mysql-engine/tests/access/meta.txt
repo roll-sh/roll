@@ -1,0 +1,367 @@
+# What a user sees of what is there.
+root: create database app
+root: create database other
+root: create database secret
+root: create table app.t (a int primary key, b int, key (b))
+root: create table app.hidden (x int)
+root: create table other.o (a int)
+root: create view app.v as select a from app.t
+root: create procedure app.p() select 1
+root: create function app.f() returns int deterministic return 1
+root: create trigger app.tr before insert on app.t for each row set new.b = 1
+root: create event app.e on schedule every 1 day do select 1
+root: create user tab, sch, col, exe, all_, none_, shw, trg
+root: grant select on app.t to tab
+root: grant select on app.* to sch
+root: grant update (b) on app.t to col
+root: grant execute on procedure app.p to exe
+root: grant select on *.* to all_
+root: grant show databases on *.* to shw
+root: grant trigger, event on app.* to trg
+none_: show databases
+  | information_schema
+  | performance_schema
+tab: show databases
+  | app
+  | information_schema
+  | performance_schema
+sch: show databases
+  | app
+  | information_schema
+  | performance_schema
+col: show databases
+  | app
+  | information_schema
+  | performance_schema
+exe: show databases
+  | app
+  | information_schema
+  | performance_schema
+all_: show databases
+  | app
+  | information_schema
+  | mysql
+  | other
+  | performance_schema
+  | secret
+  | sys
+shw: show databases
+  | app
+  | information_schema
+  | mysql
+  | other
+  | performance_schema
+  | secret
+  | sys
+none_: use app
+  ! 1044 42000 Access denied for user 'none_'@'%' to database 'app'
+none_/app: select 1
+  ! 1044 42000 Access denied for user 'none_'@'%' to database 'app'
+tab: use app
+exe: use app
+shw: use app
+  ! 1044 42000 Access denied for user 'shw'@'%' to database 'app'
+shw: use nosuch
+  ! 1044 42000 Access denied for user 'shw'@'%' to database 'nosuch'
+none_: use nosuch
+  ! 1044 42000 Access denied for user 'none_'@'%' to database 'nosuch'
+tab: show tables from app
+  | t
+col: show tables from app
+  | t
+exe: show tables from app
+sch: show tables from app
+  | hidden
+  | t
+  | v
+all_: show tables from other
+  | o
+shw: show tables from app
+  ! 1044 42000 Access denied for user 'shw'@'%' to database 'app'
+tab: select table_name, table_type from information_schema.tables where table_schema = 'app' order by 1
+  | t | BASE TABLE
+sch: select table_name, table_type from information_schema.tables where table_schema = 'app' order by 1
+  | hidden | BASE TABLE
+  | t | BASE TABLE
+  | v | VIEW
+col: select table_name, column_name, privileges from information_schema.columns where table_schema = 'app' order by 1, 2
+  | t | b | update
+tab: select table_name, column_name, privileges from information_schema.columns where table_schema = 'app' order by 1, 2
+  | t | a | select
+  | t | b | select
+all_: select table_name, column_name, privileges from information_schema.columns where table_schema = 'app' order by 1, 2
+  | hidden | x | select
+  | t | a | select
+  | t | b | select
+  | v | a | select
+tab: select schema_name from information_schema.schemata order by 1
+  | app
+  | information_schema
+  | performance_schema
+tab: select index_name, column_name from information_schema.statistics where table_schema = 'app' order by 1, 2
+  | b | b
+  | PRIMARY | a
+col: select index_name, column_name from information_schema.statistics where table_schema = 'app' order by 1, 2
+  | b | b
+  | PRIMARY | a
+tab: select constraint_name from information_schema.table_constraints where table_schema = 'app'
+  | PRIMARY
+col: select constraint_name from information_schema.table_constraints where table_schema = 'app'
+  | PRIMARY
+sch: select trigger_name from information_schema.triggers where trigger_schema = 'app'
+trg: select trigger_name from information_schema.triggers where trigger_schema = 'app'
+  | tr
+sch: select event_name from information_schema.events where event_schema = 'app'
+trg: select event_name from information_schema.events where event_schema = 'app'
+  | e
+sch: select routine_name, routine_definition from information_schema.routines where routine_schema = 'app' order by 1
+exe: select routine_name, routine_definition from information_schema.routines where routine_schema = 'app' order by 1
+  | p | NULL
+all_: select routine_name, routine_definition from information_schema.routines where routine_schema = 'app' order by 1
+  | f | return 1
+  | p | select 1
+sch: select table_name, view_definition from information_schema.views where table_schema = 'app'
+  | v | 
+root: grant show view on app.* to sch
+sch: select table_name, view_definition from information_schema.views where table_schema = 'app'
+  | v | select `app`.`t`.`a` AS `a` from `app`.`t`
+tab: select * from information_schema.user_privileges
+  | 'tab'@'%' | def | USAGE | NO
+root: select * from information_schema.user_privileges where grantee like "'all%" or grantee like "'shw%"
+  | 'shw'@'%' | def | SHOW DATABASES | NO
+  | 'all_'@'%' | def | SELECT | NO
+root: select * from information_schema.schema_privileges where table_schema = 'app' order by 1, 4
+  | 'sch'@'%' | def | app | SELECT | NO
+  | 'sch'@'%' | def | app | SHOW VIEW | NO
+  | 'trg'@'%' | def | app | EVENT | NO
+  | 'trg'@'%' | def | app | TRIGGER | NO
+root: select * from information_schema.table_privileges where table_schema = 'app' order by 1, 5
+  | 'tab'@'%' | def | app | t | SELECT | NO
+root: select * from information_schema.column_privileges where table_schema = 'app' order by 1, 6
+  | 'col'@'%' | def | app | t | b | UPDATE | NO
+tab: select * from information_schema.table_privileges
+  | 'tab'@'%' | def | app | t | SELECT | NO
+tab: select user, host from information_schema.processlist where user = 'root'
+  ? Warning 1287 'INFORMATION_SCHEMA.PROCESSLIST' is deprecated and will be removed in a future release. Please use performance_schema.processlist instead
+root: grant process on *.* to tab
+tab: select count(*) > 0 from information_schema.processlist where user = 'root'
+  | 0
+  ? Warning 1287 'INFORMATION_SCHEMA.PROCESSLIST' is deprecated and will be removed in a future release. Please use performance_schema.processlist instead
+root: describe mysql.user
+  | Host | char(255) | NO | PRI |  | 
+  | User | char(32) | NO | PRI |  | 
+  | Select_priv | enum('N','Y') | NO |  | N | 
+  | Insert_priv | enum('N','Y') | NO |  | N | 
+  | Update_priv | enum('N','Y') | NO |  | N | 
+  | Delete_priv | enum('N','Y') | NO |  | N | 
+  | Create_priv | enum('N','Y') | NO |  | N | 
+  | Drop_priv | enum('N','Y') | NO |  | N | 
+  | Reload_priv | enum('N','Y') | NO |  | N | 
+  | Shutdown_priv | enum('N','Y') | NO |  | N | 
+  | Process_priv | enum('N','Y') | NO |  | N | 
+  | File_priv | enum('N','Y') | NO |  | N | 
+  | Grant_priv | enum('N','Y') | NO |  | N | 
+  | References_priv | enum('N','Y') | NO |  | N | 
+  | Index_priv | enum('N','Y') | NO |  | N | 
+  | Alter_priv | enum('N','Y') | NO |  | N | 
+  | Show_db_priv | enum('N','Y') | NO |  | N | 
+  | Super_priv | enum('N','Y') | NO |  | N | 
+  | Create_tmp_table_priv | enum('N','Y') | NO |  | N | 
+  | Lock_tables_priv | enum('N','Y') | NO |  | N | 
+  | Execute_priv | enum('N','Y') | NO |  | N | 
+  | Repl_slave_priv | enum('N','Y') | NO |  | N | 
+  | Repl_client_priv | enum('N','Y') | NO |  | N | 
+  | Create_view_priv | enum('N','Y') | NO |  | N | 
+  | Show_view_priv | enum('N','Y') | NO |  | N | 
+  | Create_routine_priv | enum('N','Y') | NO |  | N | 
+  | Alter_routine_priv | enum('N','Y') | NO |  | N | 
+  | Create_user_priv | enum('N','Y') | NO |  | N | 
+  | Event_priv | enum('N','Y') | NO |  | N | 
+  | Trigger_priv | enum('N','Y') | NO |  | N | 
+  | Create_tablespace_priv | enum('N','Y') | NO |  | N | 
+  | ssl_type | enum('','ANY','X509','SPECIFIED') | NO |  |  | 
+  | ssl_cipher | blob | NO |  | NULL | 
+  | x509_issuer | blob | NO |  | NULL | 
+  | x509_subject | blob | NO |  | NULL | 
+  | max_questions | int unsigned | NO |  | 0 | 
+  | max_updates | int unsigned | NO |  | 0 | 
+  | max_connections | int unsigned | NO |  | 0 | 
+  | max_user_connections | int unsigned | NO |  | 0 | 
+  | plugin | char(64) | NO |  | caching_sha2_password | 
+  | authentication_string | text | YES |  | NULL | 
+  | password_expired | enum('N','Y') | NO |  | N | 
+  | password_last_changed | timestamp | YES |  | NULL | 
+  | password_lifetime | smallint unsigned | YES |  | NULL | 
+  | account_locked | enum('N','Y') | NO |  | N | 
+  | Create_role_priv | enum('N','Y') | NO |  | N | 
+  | Drop_role_priv | enum('N','Y') | NO |  | N | 
+  | Password_reuse_history | smallint unsigned | YES |  | NULL | 
+  | Password_reuse_time | smallint unsigned | YES |  | NULL | 
+  | Password_require_current | enum('N','Y') | YES |  | NULL | 
+  | User_attributes | json | YES |  | NULL | 
+root: describe mysql.db
+  | Host | char(255) | NO | PRI |  | 
+  | Db | char(64) | NO | PRI |  | 
+  | User | char(32) | NO | PRI |  | 
+  | Select_priv | enum('N','Y') | NO |  | N | 
+  | Insert_priv | enum('N','Y') | NO |  | N | 
+  | Update_priv | enum('N','Y') | NO |  | N | 
+  | Delete_priv | enum('N','Y') | NO |  | N | 
+  | Create_priv | enum('N','Y') | NO |  | N | 
+  | Drop_priv | enum('N','Y') | NO |  | N | 
+  | Grant_priv | enum('N','Y') | NO |  | N | 
+  | References_priv | enum('N','Y') | NO |  | N | 
+  | Index_priv | enum('N','Y') | NO |  | N | 
+  | Alter_priv | enum('N','Y') | NO |  | N | 
+  | Create_tmp_table_priv | enum('N','Y') | NO |  | N | 
+  | Lock_tables_priv | enum('N','Y') | NO |  | N | 
+  | Create_view_priv | enum('N','Y') | NO |  | N | 
+  | Show_view_priv | enum('N','Y') | NO |  | N | 
+  | Create_routine_priv | enum('N','Y') | NO |  | N | 
+  | Alter_routine_priv | enum('N','Y') | NO |  | N | 
+  | Execute_priv | enum('N','Y') | NO |  | N | 
+  | Event_priv | enum('N','Y') | NO |  | N | 
+  | Trigger_priv | enum('N','Y') | NO |  | N | 
+root: describe mysql.tables_priv
+  | Host | char(255) | NO | PRI |  | 
+  | Db | char(64) | NO | PRI |  | 
+  | User | char(32) | NO | PRI |  | 
+  | Table_name | char(64) | NO | PRI |  | 
+  | Grantor | varchar(288) | NO | MUL |  | 
+  | Timestamp | timestamp | NO |  | CURRENT_TIMESTAMP | DEFAULT_GENERATED on update CURRENT_TIMESTAMP
+  | Table_priv | set('Select','Insert','Update','Delete','Create','Drop','Grant','References','Index','Alter','Create View','Show view','Trigger') | NO |  |  | 
+  | Column_priv | set('Select','Insert','Update','References') | NO |  |  | 
+root: describe mysql.columns_priv
+  | Host | char(255) | NO | PRI |  | 
+  | Db | char(64) | NO | PRI |  | 
+  | User | char(32) | NO | PRI |  | 
+  | Table_name | char(64) | NO | PRI |  | 
+  | Column_name | char(64) | NO | PRI |  | 
+  | Timestamp | timestamp | NO |  | CURRENT_TIMESTAMP | DEFAULT_GENERATED on update CURRENT_TIMESTAMP
+  | Column_priv | set('Select','Insert','Update','References') | NO |  |  | 
+root: describe mysql.procs_priv
+  | Host | char(255) | NO | PRI |  | 
+  | Db | char(64) | NO | PRI |  | 
+  | User | char(32) | NO | PRI |  | 
+  | Routine_name | char(64) | NO | PRI |  | 
+  | Routine_type | enum('FUNCTION','PROCEDURE') | NO | PRI | NULL | 
+  | Grantor | varchar(288) | NO | MUL |  | 
+  | Proc_priv | set('Execute','Alter Routine','Grant') | NO |  |  | 
+  | Timestamp | timestamp | NO |  | CURRENT_TIMESTAMP | DEFAULT_GENERATED on update CURRENT_TIMESTAMP
+root: describe mysql.global_grants
+  | USER | char(32) | NO | PRI |  | 
+  | HOST | char(255) | NO | PRI |  | 
+  | PRIV | char(32) | NO | PRI |  | 
+  | WITH_GRANT_OPTION | enum('N','Y') | NO |  | N | 
+root: describe mysql.role_edges
+  | FROM_HOST | char(255) | NO | PRI |  | 
+  | FROM_USER | char(32) | NO | PRI |  | 
+  | TO_HOST | char(255) | NO | PRI |  | 
+  | TO_USER | char(32) | NO | PRI |  | 
+  | WITH_ADMIN_OPTION | enum('N','Y') | NO |  | N | 
+root: describe mysql.default_roles
+  | HOST | char(255) | NO | PRI |  | 
+  | USER | char(32) | NO | PRI |  | 
+  | DEFAULT_ROLE_HOST | char(255) | NO | PRI | % | 
+  | DEFAULT_ROLE_USER | char(32) | NO | PRI |  | 
+root: describe mysql.proxies_priv
+  | Host | char(255) | NO | PRI |  | 
+  | User | char(32) | NO | PRI |  | 
+  | Proxied_host | char(255) | NO | PRI |  | 
+  | Proxied_user | char(32) | NO | PRI |  | 
+  | With_grant | tinyint(1) | NO |  | 0 | 
+  | Grantor | varchar(288) | NO | MUL |  | 
+  | Timestamp | timestamp | NO |  | CURRENT_TIMESTAMP | DEFAULT_GENERATED on update CURRENT_TIMESTAMP
+root: describe mysql.password_history
+  | Host | char(255) | NO | PRI |  | 
+  | User | char(32) | NO | PRI |  | 
+  | Password_timestamp | timestamp(6) | NO | PRI | CURRENT_TIMESTAMP(6) | DEFAULT_GENERATED
+  | Password | text | YES |  | NULL | 
+root: select * from mysql.db where user = 'sch'
+  | % | app | sch | Y | N | N | N | N | N | N | N | N | N | N | N | N | Y | N | N | N | N | N
+root: select host, db, user, table_name, grantor, table_priv, column_priv from mysql.tables_priv where db = 'app' order by user
+  | % | app | col | t | root@localhost |  | Update
+  | % | app | tab | t | root@localhost | Select | 
+root: select host, db, user, table_name, column_name, column_priv from mysql.columns_priv
+  | % | app | col | t | b | Update
+root: select host, db, user, routine_name, routine_type, grantor, proc_priv from mysql.procs_priv where db = 'app'
+  | % | app | exe | p | PROCEDURE | root@localhost | Execute
+root: select * from mysql.global_grants where user = 'all_'
+root: show privileges
+  | Alter | Tables | To alter the table
+  | Alter routine | Functions,Procedures | To alter or drop stored functions/procedures
+  | Create | Databases,Tables,Indexes | To create new databases and tables
+  | Create routine | Databases | To use CREATE FUNCTION/PROCEDURE
+  | Create role | Server Admin | To create new roles
+  | Create temporary tables | Databases | To use CREATE TEMPORARY TABLE
+  | Create view | Tables | To create new views
+  | Create user | Server Admin | To create new users
+  | Delete | Tables | To delete existing rows
+  | Drop | Databases,Tables | To drop databases, tables, and views
+  | Drop role | Server Admin | To drop roles
+  | Event | Server Admin | To create, alter, drop and execute events
+  | Execute | Functions,Procedures | To execute stored routines
+  | File | File access on server | To read and write files on the server
+  | Grant option | Databases,Tables,Functions,Procedures | To give to other users those privileges you possess
+  | Index | Tables | To create or drop indexes
+  | Insert | Tables | To insert data into tables
+  | Lock tables | Databases | To use LOCK TABLES (together with SELECT privilege)
+  | Process | Server Admin | To view the plain text of currently executing queries
+  | Proxy | Server Admin | To make proxy user possible
+  | References | Databases,Tables | To have references on tables
+  | Reload | Server Admin | To reload or refresh tables, logs and privileges
+  | Replication client | Server Admin | To ask where the slave or master servers are
+  | Replication slave | Server Admin | To read binary log events from the master
+  | Select | Tables | To retrieve rows from table
+  | Show databases | Server Admin | To see all databases with SHOW DATABASES
+  | Show view | Tables | To see views with SHOW CREATE VIEW
+  | Shutdown | Server Admin | To shut down the server
+  | Super | Server Admin | To use KILL thread, SET GLOBAL, CHANGE REPLICATION SOURCE, etc.
+  | Trigger | Tables | To use triggers
+  | Create tablespace | Server Admin | To create/alter/drop tablespaces
+  | Update | Tables | To update existing rows
+  | Usage | Server Admin | No privileges - allow connect only
+  | AUDIT_ABORT_EXEMPT | Server Admin | 
+  | FIREWALL_EXEMPT | Server Admin | 
+  | OPTIMIZE_LOCAL_TABLE | Server Admin | 
+  | ALLOW_NONEXISTENT_DEFINER | Server Admin | 
+  | SET_ANY_DEFINER | Server Admin | 
+  | SENSITIVE_VARIABLES_OBSERVER | Server Admin | 
+  | AUTHENTICATION_POLICY_ADMIN | Server Admin | 
+  | GROUP_REPLICATION_STREAM | Server Admin | 
+  | FLUSH_PRIVILEGES | Server Admin | 
+  | XA_RECOVER_ADMIN | Server Admin | 
+  | CONNECTION_ADMIN | Server Admin | 
+  | CLONE_ADMIN | Server Admin | 
+  | ENCRYPTION_KEY_ADMIN | Server Admin | 
+  | INNODB_REDO_LOG_ARCHIVE | Server Admin | 
+  | SESSION_VARIABLES_ADMIN | Server Admin | 
+  | APPLICATION_PASSWORD_ADMIN | Server Admin | 
+  | REPLICATION_SLAVE_ADMIN | Server Admin | 
+  | BACKUP_ADMIN | Server Admin | 
+  | GROUP_REPLICATION_ADMIN | Server Admin | 
+  | SYSTEM_VARIABLES_ADMIN | Server Admin | 
+  | BINLOG_ADMIN | Server Admin | 
+  | PERSIST_RO_VARIABLES_ADMIN | Server Admin | 
+  | TRANSACTION_GTID_TAG | Server Admin | 
+  | PASSWORDLESS_USER_ADMIN | Server Admin | 
+  | ROLE_ADMIN | Server Admin | 
+  | INNODB_REDO_LOG_ENABLE | Server Admin | 
+  | RESOURCE_GROUP_USER | Server Admin | 
+  | BINLOG_ENCRYPTION_ADMIN | Server Admin | 
+  | SERVICE_CONNECTION_ADMIN | Server Admin | 
+  | SHOW_ROUTINE | Server Admin | 
+  | RESOURCE_GROUP_ADMIN | Server Admin | 
+  | SYSTEM_USER | Server Admin | 
+  | TABLE_ENCRYPTION_ADMIN | Server Admin | 
+  | TELEMETRY_LOG_ADMIN | Server Admin | 
+  | FLUSH_STATUS | Server Admin | 
+  | REPLICATION_APPLIER | Server Admin | 
+  | FLUSH_OPTIMIZER_COSTS | Server Admin | 
+  | AUDIT_ADMIN | Server Admin | 
+  | FLUSH_USER_RESOURCES | Server Admin | 
+  | FLUSH_TABLES | Server Admin | 
+root: select routine_name, grantee, privilege_type from information_schema.role_routine_grants
+root: select * from information_schema.applicable_roles
+root: select * from information_schema.enabled_roles
+root: select * from information_schema.administrable_role_authorizations

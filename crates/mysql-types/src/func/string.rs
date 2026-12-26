@@ -17,23 +17,23 @@ pub(super) static DEFS: &[Def] = &[
     def("ord", 1, 1, small_int::<21>, ord),
     def("bin", 1, 1, |c, e| ascii(c, 65, e), |c, a, e| { let s = number_text(c, a, e); Ok(convert_base(c, &s, 10, 2)) }),
     def("oct", 1, 1, |c, e| ascii(c, 65, e), |c, a, e| { let s = number_text(c, a, e); Ok(convert_base(c, &s, 10, 8)) }),
-    def("hex", 1, 1, |c, e| { let n = width(c, 0); ascii(c, n.saturating_mul(2 * c.arg(0).charset().max_len()), e) }, hex),
-    def("unhex", 1, 1, |c, _| { let n = width(c, 0).div_ceil(2); string(c, n, Collation::BINARY) }, unhex),
+    def("hex", 1, 1, hex_type, hex),
+    def("unhex", 1, 1, |c, e| { let n = byte_width(c, 0, e) / 2; string(c, n, Collation::BINARY) }, unhex),
     def("bit_length", 1, 1, small_int::<11>, |c, a, e| Ok(Value::Int(bytes(c, a, 0, e).len() as i64 * 8))),
     def("char_length", 1, 1, small_int::<10>, char_length),
     def("character_length", 1, 1, small_int::<10>, char_length),
     def("length", 1, 1, small_int::<10>, |c, a, e| Ok(Value::Int(bytes(c, a, 0, e).len() as i64))),
     def("octet_length", 1, 1, small_int::<10>, |c, a, e| Ok(Value::Int(bytes(c, a, 0, e).len() as i64))),
-    def("char", 1, usize::MAX, |c, _| { let n = c.args.len() as u32 * 4; string(c, n, Collation::BINARY) }, char).nulls(),
+    def("char", 1, usize::MAX, |c, _| { let n = c.args.len() as u32 * 4; c.nullable = true; string(c, n, Collation::BINARY) }, char).nulls(),
     def("concat", 1, usize::MAX, concat_type, concat),
     def("concat_ws", 2, usize::MAX, concat_type, concat_ws).nulls(),
     def("elt", 2, usize::MAX, |c, e| { c.nullable = true; widest(c, 1, e) }, elt).nulls(),
     def("field", 2, usize::MAX, field_type, field).nulls(),
     def("find_in_set", 2, 2, |c, e| { small_int::<3>(c, e)?; c.mix_args(&[0, 1], e) }, find_in_set),
-    def("format", 2, 3, |c, e| { let n = width(c, 0); ascii(c, n.saturating_add(n / 3 + 32), e) }, format).nulls(),
-    def("from_base64", 1, 1, |c, _| { let n = width(c, 0) / 4 * 3; string(c, n, Collation::BINARY) }, from_base64),
-    def("to_base64", 1, 1, |c, e| { let n = width(c, 0).saturating_mul(c.arg(0).charset().max_len()); let n = n.div_ceil(3).saturating_mul(4); ascii(c, n.saturating_add(n / 76), e) }, to_base64),
-    def("insert", 4, 4, |c, e| { c.take_collation(0, e); let n = width(c, 0).saturating_add(width(c, 3)); let k = c.collation; string(c, n, k) }, insert),
+    def("format", 2, 3, |c, e| { c.nullable = true; let n = width(c, 0); ascii(c, n.saturating_add(n / 3 + 32), e) }, format).nulls(),
+    def("from_base64", 1, 1, |c, e| { let n = byte_width(c, 0, e) / 4 * 3; string(c, n, Collation::BINARY) }, from_base64),
+    def("to_base64", 1, 1, |c, e| { let n = byte_width(c, 0, e).div_ceil(3).saturating_mul(4); capped(c, n.saturating_add(n / 76), e.collation) }, to_base64),
+    def("insert", 4, 4, |c, e| { c.take_collation(0, e); let n = width_in(c, 0, e).saturating_add(width_in(c, 3, e)); let k = c.collation; capped(c, n, k) }, insert),
     def("instr", 2, 2, |c, e| { small_int::<11>(c, e)?; c.take_collation(0, e); Ok(()) }, |c, a, e| locate_at(c, a, (1, 0), None, e)),
     def("locate", 2, 3, |c, e| { small_int::<11>(c, e)?; c.take_collation(1, e); Ok(()) }, |c, a, e| locate_at(c, a, (0, 1), a.get(2), e)),
     def("position", 2, 2, |c, e| { small_int::<11>(c, e)?; c.take_collation(1, e); Ok(()) }, |c, a, e| locate_at(c, a, (0, 1), None, e)),
@@ -50,7 +50,7 @@ pub(super) static DEFS: &[Def] = &[
     def("trim", 1, 2, trim_type, |c, a, e| trim(c, a, e, true, true)),
     def("make_set", 2, usize::MAX, |c, e| joined(c, 1, 1, e), make_set).nulls(),
     def("export_set", 3, 5, |c, e| { c.mix_args(&[1, 2, 3], e)?; let n = width(c, 1).max(width(c, 2)).saturating_mul(64).saturating_add(c.args.get(3).map_or(1, |a| cast::text_width(&a.ty)).saturating_mul(63)); let k = c.collation; string(c, n, k) }, export_set),
-    def("quote", 1, 1, |c, e| { c.mix_args(&[0], e)?; let (n, k) = (width(c, 0).saturating_mul(2).saturating_add(2), c.collation); string(c, n, k)?; c.nullable = c.args[0].nullable; Ok(()) }, quote).nulls(),
+    def("quote", 1, 1, |c, e| { c.mix_args(&[0], e)?; let (n, k) = (width(c, 0).saturating_mul(2).saturating_add(2), c.collation); c.nullable = true; capped(c, n, k) }, quote).nulls(),
     def("repeat", 2, 2, repeat_type, repeat),
     def("space", 1, 1, |c, e| { let n = known(c, 0).unwrap_or(u32::MAX); ascii(c, n, e) }, space),
     def("replace", 3, 3, replace_type, replace),
@@ -61,10 +61,10 @@ pub(super) static DEFS: &[Def] = &[
     def("substr", 2, 3, first_chars, substring),
     def("mid", 2, 3, first_chars, substring),
     def("substring_index", 3, 3, |c, e| { c.take_collation(0, e); let (n, k) = (width(c, 0), c.collation); string(c, n, k) }, substring_index),
-    def("weight_string", 1, 1, |c, e| { c.mix_args(&[0], e)?; let n = width(c, 0).saturating_mul(16); string_only(c, n, Collation::BINARY) }, weight_string),
+    def("weight_string", 1, 1, |c, e| { c.mix_args(&[0], e)?; let n = c.collation.weight_width(width(c, 0)); string(c, n, Collation::BINARY) }, weight_string),
     def("conv", 3, 3, |c, e| ascii(c, 65, e), conv),
-    def("charset", 1, 1, |c, _| system(c, 64), |c, _, e| Ok(Value::str(own_collation(c, e).charset().name()))).nulls(),
-    def("collation", 1, 1, |c, _| system(c, 64), |c, _, e| Ok(Value::str(own_collation(c, e).name()))).nulls(),
+    def("charset", 1, 1, |c, _| { system(c, 64)?; c.nullable = true; Ok(()) }, |c, _, e| Ok(Value::str(own_collation(c, e).charset().name()))).nulls(),
+    def("collation", 1, 1, |c, _| { system(c, 64)?; c.nullable = true; Ok(()) }, |c, _, e| Ok(Value::str(own_collation(c, e).name()))).nulls(),
     def("coercibility", 1, 1, |c, e| { c.nullable = false; small_int::<10>(c, e) }, |c, _, _| Ok(Value::Int(c.args[0].coercibility as i64))).nulls(),
     def("load_file", 1, 1, |c, _| string(c, u32::MAX, Collation::BINARY), |_, _, _| Ok(Value::Null)).vol(Volatility::Statement),
 ];
@@ -82,7 +82,7 @@ pub(super) fn width(c: &Call, i: usize) -> u32 {
 }
 
 /// A constant count's value; `None` too for a negative one.
-fn known(c: &Call, i: usize) -> Option<u32> {
+pub(super) fn known(c: &Call, i: usize) -> Option<u32> {
     let a = &c.args[i];
     let v = a.value.as_ref().filter(|v| !v.is_null())?;
     let n = cast::to_i64(v, &a.ty, &mut Env::default()).ok()?;
@@ -90,7 +90,7 @@ fn known(c: &Call, i: usize) -> Option<u32> {
 }
 
 /// The bytes a string of unknown length is said to have at most.
-const LONGEST: u32 = 1 << 24;
+pub(super) const LONGEST: u32 = 1 << 24;
 
 /// The result is a string of at most `chars` characters: VARCHAR while it fits a row, TEXT after.
 pub(super) fn string(c: &mut Call, chars: u32, collation: Collation) -> Result<()> {
@@ -103,9 +103,27 @@ pub(super) fn string(c: &mut Call, chars: u32, collation: Collation) -> Result<(
     Ok(())
 }
 
-/// [`string`], leaving [`Call::collation`]'s say over the arguments alone.
-fn string_only(c: &mut Call, chars: u32, collation: Collation) -> Result<()> {
-    string(c, chars, collation)
+/// [`string`], but never said to be longer than [`LONGEST`].
+pub(super) fn capped(c: &mut Call, chars: u32, collation: Collation) -> Result<()> {
+    string(c, chars.min(LONGEST / collation.charset().max_len()), collation)
+}
+
+/// The bytes argument `i`'s text takes at most; a number's or a date's are ASCII.
+fn byte_width(c: &Call, i: usize, env: &Env) -> u32 {
+    let t = c.arg(i);
+    let wide = if t.is_numeric() || t.is_temporal() { 1 } else { cast::text_collation(t, env).charset().max_len() };
+    width(c, i).saturating_mul(wide)
+}
+
+/// The width of argument `i` in a result in the call's collation: characters, or a text's bytes
+/// among bytes.
+pub(super) fn width_in(c: &Call, i: usize, env: &Env) -> u32 {
+    if c.collation == Collation::BINARY && c.arg(i).is_string() { byte_width(c, i, env) } else { width(c, i) }
+}
+
+fn hex_type(c: &mut Call, env: &Env) -> Result<()> {
+    let n = if c.arg(0).is_numeric() && c.arg(0).kind != Kind::Bit { 16 } else { byte_width(c, 0, env).saturating_mul(2) };
+    ascii(c, n.min((u32::MAX - 3) / env.collation.charset().max_len() & !1), env)
 }
 
 /// ASCII text the server makes: in the connection's collation.
@@ -130,17 +148,18 @@ pub(super) fn same_string(c: &mut Call, env: &Env) -> Result<()> {
 fn joined(c: &mut Call, from: usize, separators: u32, env: &Env) -> Result<()> {
     let which: Vec<usize> = (from..c.args.len()).collect();
     c.mix_args(&which, env)?;
-    let n = which.iter().map(|&i| width(c, i)).fold(0u32, u32::saturating_add);
+    let n = which.iter().map(|&i| width_in(c, i, env)).fold(0u32, u32::saturating_add);
     let k = c.collation;
-    string(c, n.saturating_add(separators * which.len().saturating_sub(1) as u32), k)
+    capped(c, n.saturating_add(separators * which.len().saturating_sub(1) as u32), k)
 }
 
 fn concat_type(c: &mut Call, env: &Env) -> Result<()> {
     let extra = if c.def.name == "concat_ws" { width(c, 0).saturating_mul(c.args.len().saturating_sub(3) as u32) } else { 0 };
     joined(c, 0, 0, env)?;
     let (n, k) = (cast::text_width(&c.ty).saturating_add(extra), c.collation);
-    string(c, n, k)?;
-    c.nullable = c.args.iter().take(if c.def.null_in { usize::MAX } else { 1 }).any(|a| a.nullable);
+    capped(c, n, k)?;
+    // One past max_allowed_packet is NULL.
+    c.nullable = true;
     Ok(())
 }
 
@@ -154,19 +173,35 @@ fn widest(c: &mut Call, from: usize, env: &Env) -> Result<()> {
 
 fn first_chars(c: &mut Call, env: &Env) -> Result<()> {
     c.mix_args(&[0], env)?;
-    let count = if c.args.len() == 3 { 2 } else { 1 };
     let mut n = width(c, 0);
-    if !matches!(c.def.name, "substring" | "substr" | "mid") || c.args.len() == 3 {
-        n = known(c, count).unwrap_or(n).min(n);
+    let signed = |c: &Call, i: usize| c.args.get(i).and_then(|a| Some((a.value.as_ref().filter(|v| !v.is_null())?, &a.ty))).and_then(|(v, t)| cast::to_i64(v, t, &mut Env::default()).ok());
+    let mut count = signed(c, 1);
+    if !matches!(c.def.name, "left" | "right") {
+        // What is left from a constant position on.
+        n = match count {
+            Some(0) => 0,
+            Some(p) if p > 0 => n.saturating_sub((p - 1).min(u32::MAX as i64) as u32),
+            Some(p) => n.min(p.unsigned_abs().min(u32::MAX as u64) as u32),
+            None => n,
+        };
+        count = signed(c, 2);
+    }
+    if let Some(count) = count {
+        n = n.min(count.clamp(0, u32::MAX as i64) as u32);
     }
     let k = c.collation;
     string(c, n, k)
 }
 
+/// The width of a result whose length nobody knows yet: a NULL's count is characters, oddly.
+fn unknown_count(c: &Call, k: Collation) -> u32 {
+    if c.args[1].value.as_ref().is_some_and(Value::is_null) { LONGEST } else { LONGEST / k.charset().max_len() }
+}
+
 fn pad_type(c: &mut Call, env: &Env) -> Result<()> {
     c.take_collation(0, env);
     let k = c.collation;
-    let n = known(c, 1).unwrap_or(LONGEST / k.charset().max_len());
+    let n = known(c, 1).unwrap_or(unknown_count(c, k));
     string(c, n, k)
 }
 
@@ -179,7 +214,7 @@ fn trim_type(c: &mut Call, env: &Env) -> Result<()> {
 fn repeat_type(c: &mut Call, env: &Env) -> Result<()> {
     c.mix_args(&[0], env)?;
     let k = c.collation;
-    let most = LONGEST / k.charset().max_len();
+    let most = unknown_count(c, k);
     let n = known(c, 1).map_or(most, |n| n.saturating_mul(width(c, 0)).min(most));
     string(c, n, k)
 }
@@ -187,7 +222,7 @@ fn repeat_type(c: &mut Call, env: &Env) -> Result<()> {
 fn replace_type(c: &mut Call, env: &Env) -> Result<()> {
     c.take_collation(0, env);
     let (n, by, k) = (width(c, 0), width(c, 2), c.collation);
-    string(c, if by > 1 { n.saturating_mul(by) } else { n }, k)
+    capped(c, if by > 1 { n.saturating_mul(by) } else { n }, k)
 }
 
 fn field_type(c: &mut Call, env: &Env) -> Result<()> {
@@ -861,6 +896,7 @@ pub(super) fn collate(mut arg: super::Arg, collation: Collation, env: &Env) -> R
         arg.value = None;
     }
     arg.ty.collation = collation;
+    arg.nullable = true;
     arg.coercibility = Coercibility::Explicit;
     Ok(arg)
 }

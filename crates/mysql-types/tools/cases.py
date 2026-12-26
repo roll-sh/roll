@@ -100,3 +100,11 @@ alone = ["c + 0", "c * 1.5", "-c", "not c", "concat(c, '!')", "hex(c)", "length(
          "c & 3", "c | 8", "~c", "bin(c)", "md5(c)", "quote(c)", "c regexp 'a'", "coalesce(c, 'z')", "coalesce(c, 1)", "ifnull(c, 1.25)", "nullif(c, 5)", "greatest(c, 3)", "least(c, 'm')", "left(c, 3)", "reverse(c)", "lpad(c, 12, '*')", "replace(c, 'a', 'b')", "convert(c using latin1)", "weight_string(c)", "sec_to_time(c)", "timestampdiff(day, c, '2024-03-01')", "concat(c, c)"]
 write("column", [f"{e} @ {t} <- {v}" for e, (t, v) in pairs(alone, held)] + [f"c {o} {b} @ {t} <- {v}" for o, b, (t, v) in itertools.product(["=", "<", ">=", "<=>"], beside, held)] +
       [f"{e} @ {t} <- {v}" for e, (t, v) in pairs([f"c in ({a}, {b})" for a, b in zip(beside, beside[3:])] + [f"c between {a} and {b}" for a, b in zip(beside, beside[5:])], held)], 3000)
+
+# Named time zones: moments that don't exist or exist twice, before the zones and long after.
+zones = ["Europe/Budapest", "Europe/London", "America/New_York", "America/Sao_Paulo", "Asia/Kolkata", "Asia/Tokyo", "Australia/Lord_Howe", "Africa/Casablanca", "Pacific/Apia", "America/St_Johns", "Asia/Tehran", "UTC"]
+moments = ["2024-03-31 02:30:00", "2024-03-31 01:59:59", "2024-03-31 03:00:00", "2024-10-27 02:30:00", "2024-10-27 03:00:00", "2024-03-10 02:30:00", "2024-11-03 01:30:00", "2024-11-03 01:59:59.5", "2024-07-01 12:00:00", "2024-01-01 00:00:00",
+           "2011-12-30 12:00:00", "2024-04-07 01:45:00", "2024-10-06 02:15:00", "1970-01-01 00:00:00", "1969-12-31 23:59:59", "1985-06-15 08:00:00", "2037-12-31 23:59:59", "2038-07-01 00:00:00", "2100-07-01 12:00:00", "2999-07-01 12:00:00", "3001-06-01 00:00:00", "2021-02-21 00:30:00"]
+write("zones", [f"convert_tz('{m}', '{z}', '{o}')" for m, z, o in itertools.product(moments, zones, ["UTC", "+05:30", "America/New_York"])] +
+      [f"in {z}: {e}" for z in zones for m in moments for e in (f"unix_timestamp('{m}')", f"c @ timestamp(1) <- '{m}'")] +
+      [f"in {z}: from_unixtime({n})" for z in zones for n in (0, 1711846800, 1711850400, 1730001600, 1730005200, 1709999999, 1710054000, 1710057600, 1730611800, 1730615400, 1325203200, 2147483647, 4118040000, 1712416500, 1712418300)], 1200)

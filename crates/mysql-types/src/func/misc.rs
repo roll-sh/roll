@@ -7,7 +7,7 @@ use crate::collation::Collation;
 use crate::compare::{Comparator, unify};
 use crate::env::Env;
 use crate::error::{Error, Result};
-use crate::types::{Kind, Type};
+use crate::types::{Kind, NOT_FIXED, Type};
 use crate::value::Value;
 use bytes::Bytes;
 use roll_crypto::legacy::{Use, md5, sha1};
@@ -31,18 +31,18 @@ pub(super) static DEFS: &[Def] = &[
     def("interval", 2, usize::MAX, |c, e| { c.nullable = false; small_int::<2>(c, e) }, interval).nulls(),
     def("isnull", 1, 1, |c, _| { c.ty = super::op::boolean(); c.nullable = false; Ok(()) }, |_, a, _| Ok(Value::bool(a[0].is_null()))).nulls(),
     def("any_value", 1, 1, |c, e| unified(c, &[0], e), |_, a, _| Ok(a[0].clone())).nulls(),
-    def("name_const", 2, 2, |c, e| unified(c, &[1], e), |_, a, _| Ok(a[1].clone())).nulls(),
+    def("name_const", 2, 2, |c, e| { unified(c, &[1], e)?; c.nullable = true; Ok(()) }, |_, a, _| Ok(a[1].clone())).nulls(),
     def("cast", 1, 1, |_, _| Ok(()), |c, a, e| cast::cast_as(&a[0], c.arg(0), c.data::<Type>().expect("cast_to binds it"), &c.text, e)).nulls(),
     def("convert using", 1, 1, |_, _| Ok(()), using),
     def("md5", 1, 1, |c, e| ascii(c, 32, e), |c, a, e| Ok(made(c, &hex_text(&md5(Use::Mysql, bytes(c, a, 0, e)), false)))),
     def("sha1", 1, 1, |c, e| ascii(c, 40, e), |c, a, e| Ok(made(c, &hex_text(&sha1(Use::Mysql, bytes(c, a, 0, e)), false)))),
     def("sha", 1, 1, |c, e| ascii(c, 40, e), |c, a, e| Ok(made(c, &hex_text(&sha1(Use::Mysql, bytes(c, a, 0, e)), false)))),
-    def("sha2", 2, 2, |c, e| ascii(c, 128, e), sha2),
+    def("sha2", 2, 2, |c, e| { let n = match super::string::known(c, 1) { Some(384) => 96, Some(512) | None => 128, Some(224) => 56, _ => 64 }; ascii(c, n, e) }, sha2),
     def("random_bytes", 1, 1, |c, _| string(c, 1024, Collation::BINARY), random_bytes).vol(Volatility::Volatile),
     def("aes_encrypt", 2, 6, no_aes, |_, _, _| Ok(Value::Null)),
     def("aes_decrypt", 2, 6, no_aes, |_, _, _| Ok(Value::Null)),
     def("compress", 1, 1, |c, _| { let n = cast::text_width(c.arg(0)).saturating_mul(4).saturating_add(120); string(c, n, Collation::BINARY) }, compress),
-    def("uncompress", 1, 1, |c, _| string(c, u32::MAX, Collation::BINARY), uncompress),
+    def("uncompress", 1, 1, |c, _| string(c, super::string::LONGEST, Collation::BINARY), uncompress),
     def("uncompressed_length", 1, 1, small_int::<10>, |c, a, e| { let b = bytes(c, a, 0, e); Ok(Value::Int(b.first_chunk::<4>().filter(|_| b.len() > 4).map_or(0, |n| (u32::from_le_bytes(*n) & 0x3fff_ffff) as i64))) }),
     def("uuid", 0, 0, |c, _| system(c, 36), |_, _, _| Ok(Value::str(&uuid_text(&uuid_v1())))).vol(Volatility::Volatile),
     def("uuid_short", 0, 0, |c, _| { c.ty = Type::int(Kind::BigInt, true); c.nullable = false; Ok(()) }, |_, _, _| Ok(Value::UInt(uuid_short()))).vol(Volatility::Volatile),
@@ -84,6 +84,9 @@ fn unified(c: &mut Call, which: &[usize], env: &Env) -> Result<()> {
         c.mix_args(which, env)?;
     }
     c.ty = unify(which.iter().map(|&i| c.arg(i)), c.collation).unwrap_or_else(|| Type::new(Kind::Null));
+    if c.ty.is_real() && c.ty.scale == NOT_FIXED {
+        c.ty.length = 23;
+    }
     if c.ty.is_numeric() || c.ty.is_temporal() {
         c.coercibility = crate::compare::Coercibility::Numeric;
     }
@@ -97,8 +100,14 @@ fn give(c: &Call, a: &[Value], i: usize, env: &mut Env) -> Result<Value> {
     if c.ty.kind == Kind::Decimal && matches!(c.def.name, "if" | "case") {
         return if a[i].is_null() { Ok(Value::Null) } else { cast::to_decimal(&a[i], c.arg(i), env).map(Value::Decimal) };
     }
-    // Bytes among text stay bytes.
-    if c.arg(i) == &c.ty || c.arg(i).is_binary() && c.ty.is_string() { Ok(a[i].clone()) } else { cast::cast(&a[i], c.arg(i), &c.ty, env) }
+    // Bytes among text stay bytes, and a text is never cut to the width it was said to have.
+    if a[i].is_null() || c.arg(i) == &c.ty || c.arg(i).is_binary() && c.ty.is_string() {
+        Ok(a[i].clone())
+    } else if c.ty.is_string() {
+        cast::convert_lossy(&a[i], c.arg(i), c.ty.collation, env).map(Value::Bytes)
+    } else {
+        cast::cast(&a[i], c.arg(i), &c.ty, env)
+    }
 }
 
 fn first_of(c: &mut Call, env: &Env) -> Result<()> {

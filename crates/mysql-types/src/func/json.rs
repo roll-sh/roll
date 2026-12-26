@@ -47,8 +47,8 @@ pub(super) static DEFS: &[Def] = &[
     def("json_merge", 2, usize::MAX, json_type, |c, a, e| { e.warn(1287, "'JSON_MERGE' is deprecated and will be removed in a future release. Please use JSON_MERGE_PRESERVE/JSON_MERGE_PATCH instead"); merged(c, a, e, preserve) }),
     def("json_merge_patch", 2, usize::MAX, json_type, merge_patch).nulls(),
     def("json_pretty", 1, 1, |c, _| text_type(c, 1 << 24), |c, a, e| { let mut s = String::new(); pretty(&*doc(c, a, 0, e)?, 0, &mut s); Ok(made(c, &s)) }),
-    def("json_overlaps", 2, 2, yes_or_no, |c, a, e| Ok(Value::bool(overlaps(&*doc(c, a, 0, e)?, &*doc(c, a, 1, e)?)))),
-    def("member of", 2, 2, yes_or_no, member_of),
+    def("json_overlaps", 2, 2, small_int::<1>, |c, a, e| Ok(Value::bool(overlaps(&*doc(c, a, 0, e)?, &*doc(c, a, 1, e)?)))),
+    def("member of", 2, 2, small_int::<1>, member_of),
     def("json_storage_free", 1, 1, small_int::<10>, |c, a, e| { doc(c, a, 0, e)?; Ok(Value::Int(0)) }),
 ];
 
@@ -59,6 +59,7 @@ fn json(j: Json) -> Value {
 pub(super) fn json_type(c: &mut Call, _: &Env) -> Result<()> {
     c.ty = Type { collation: Collation::UTF8MB4_BIN, ..Type::new(Kind::Json) };
     c.coercibility = crate::compare::Coercibility::Implicit;
+    c.nullable = true;
     // Constant paths are read once.
     let first = match c.def.name {
         "json_extract" | "->" | "->>" | "json_keys" | "json_length" | "json_remove" => 1,
@@ -68,7 +69,6 @@ pub(super) fn json_type(c: &mut Call, _: &Env) -> Result<()> {
 }
 
 fn made_json(c: &mut Call, env: &Env) -> Result<()> {
-    c.nullable = false;
     json_type(c, env)
 }
 

@@ -20,7 +20,7 @@ pub(super) static DEFS: &[Def] = &[
     def("regexp_like", 2, 3, like_type, matches),
     def("regexp_instr", 2, 6, |c, e| { small_int::<21>(c, e)?; bind(c, 5, e) }, instr),
     def("regexp_substr", 2, 5, |c, e| { bind(c, 4, e)?; let (n, k) = (cast::text_width(c.arg(0)), c.collation); string(c, n, k) }, substr),
-    def("regexp_replace", 3, 6, |c, e| { bind(c, 5, e)?; let k = c.collation; string(c, u32::MAX, k) }, replace),
+    def("regexp_replace", 3, 6, |c, e| { bind(c, 5, e)?; let k = c.collation; super::string::capped(c, u32::MAX, k) }, replace),
 ];
 
 /// A compiled pattern takes this much memory at most.

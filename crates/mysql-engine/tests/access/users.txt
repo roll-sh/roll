@@ -1,0 +1,98 @@
+# Accounts.
+root: create user alice
+root: create user alice
+  ! 1396 HY000 Operation CREATE USER failed for 'alice'@'%'
+root: create user if not exists alice
+  ? Note 3163 Authorization ID 'alice'@'%' already exists.
+root: create user alice, bob
+  ! 1396 HY000 Operation CREATE USER failed for 'alice'@'%'
+root: select user, host from mysql.user where user in ('alice', 'bob')
+  | alice | %
+root: create user 'bob'@'LOCALHOST', 'dave'@'192.168.1.0/255.255.255.0', ''@'localhost'
+root: select user, host from mysql.user where host <> '%' and user not like 'mysql.%'
+  | dave | 192.168.1.0/255.255.255.0
+  |  | localhost
+  | bob | localhost
+  | root | localhost
+root: drop user alice@localhost
+  ! 1396 HY000 Operation DROP USER failed for 'alice'@'localhost'
+root: drop user if exists alice@localhost
+  ? Note 3162 Authorization ID 'alice'@'localhost' does not exist.
+root: drop user alice, nobody
+  ! 1396 HY000 Operation DROP USER failed for 'nobody'@'%'
+root: select user, host from mysql.user where user = 'alice'
+  | alice | %
+root: create user carol identified by 'secret1' password expire
+root: create user erin identified by 'secret2' account lock comment 'the third'
+root: create user frank attribute '{"team": "blue"}' require ssl with max_user_connections 5 max_queries_per_hour 10 password expire interval 30 day password history 3 password reuse interval 7 day password require current failed_login_attempts 3 password_lock_time 2
+  ! 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'require ssl with max_user_connections 5 max_queries_per_hour 10 password expire ' at line 1
+root: show create user frank
+  ! 1396 HY000 Operation SHOW CREATE USER failed for 'frank'@'%'
+root: show create user bob@localhost
+  | CREATE USER `bob`@`localhost` IDENTIFIED WITH 'caching_sha2_password' REQUIRE NONE PASSWORD EXPIRE DEFAULT ACCOUNT UNLOCK PASSWORD HISTORY DEFAULT PASSWORD REUSE INTERVAL DEFAULT PASSWORD REQUIRE CURRENT DEFAULT
+root: alter user frank require none with max_user_connections 0 max_queries_per_hour 0 password expire never account lock
+  ! 1396 HY000 Operation ALTER USER failed for 'frank'@'%'
+root: show create user frank
+  ! 1396 HY000 Operation SHOW CREATE USER failed for 'frank'@'%'
+root: alter user frank comment 'hi'
+  ! 1396 HY000 Operation ALTER USER failed for 'frank'@'%'
+root: select * from information_schema.user_attributes where user in ('erin', 'frank')
+  | erin | % | {"comment": "the third"}
+root: select user, host, account_locked, password_expired, password_lifetime, max_user_connections, ssl_type, user_attributes from mysql.user where user in ('carol', 'erin', 'frank')
+  | carol | % | N | Y | NULL | 0 |  | NULL
+  | erin | % | Y | N | NULL | 0 |  | {"metadata": {"comment": "the third"}}
+root: alter user nobody account lock
+  ! 1396 HY000 Operation ALTER USER failed for 'nobody'@'%'
+root: alter user if exists nobody account lock
+  ? Note 3162 Authorization ID 'nobody'@'%' does not exist.
+root: rename user carol to caroline
+root: rename user carol to c2
+  ! 1396 HY000 Operation RENAME USER failed for 'carol'@'%'
+root: rename user caroline to erin
+  ! 1396 HY000 Operation RENAME USER failed for 'caroline'@'%'
+root: rename user bob@localhost to robert@localhost
+root: show create user nobody
+  ! 1396 HY000 Operation SHOW CREATE USER failed for 'nobody'@'%'
+root: create user root@localhost
+  ! 1396 HY000 Operation CREATE USER failed for 'root'@'localhost'
+root: create user aaaaaaaaaabbbbbbbbbbccccccccccddd
+  ! 1470 HY000 String 'aaaaaaaaaabbbbbbbbbbccccccccccddd' is too long for user name (should be no longer than 32)
+root: create user u1 identified with mysql_native_password by 'x'
+  ! 1524 HY000 Plugin 'mysql_native_password' is not loaded
+root: create user u1 identified with nosuch_plugin by 'x'
+  ! 1524 HY000 Plugin 'nosuch_plugin' is not loaded
+root: set password for erin = 'other'
+root: set password for nobody = 'other'
+  ! 1133 42000 Can't find any matching row in the user table
+root: set password = 'x'
+root: set password = ''
+root: create role reader, writer
+root: create role reader
+  ! 1396 HY000 Operation CREATE ROLE failed for 'reader'@'%'
+root: create role if not exists reader
+  ? Note 3163 Authorization ID 'reader'@'%' already exists.
+root: select user, host, account_locked, password_expired, authentication_string from mysql.user where user in ('reader', 'writer')
+  | reader | % | Y | Y | 
+  | writer | % | Y | Y | 
+root: drop role nobody
+  ! 1396 HY000 Operation DROP ROLE failed for 'nobody'@'%'
+root: drop role if exists nobody
+  ? Note 3162 Authorization ID 'nobody'@'%' does not exist.
+root: create user current_user
+  ! 1396 HY000 Operation CREATE USER failed for 'root'@'localhost'
+root: alter user user() comment 'me'
+  ! 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'comment 'me'' at line 1
+root: alter user root@localhost comment null
+  ! 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'null' at line 1
+root: drop user erin, frank, caroline, robert@localhost, dave@'192.168.1.0/255.255.255.0', ''@localhost
+  ! 1396 HY000 Operation DROP USER failed for 'frank'@'%'
+root: drop role reader, writer
+root: create user a1 identified by 'x' default role nosuch
+  ! 3162 HY000 Authorization ID `nosuch`@`%` does not exist.
+root: create user a1 with max_user_connections 1 with max_user_connections 2
+  ! 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'with max_user_connections 2' at line 1
+root: create user 'a b'@'%', `we'ird`@'h-1.example.com'
+root: show grants for `we'ird`@`h-1.example.com`
+  | GRANT USAGE ON *.* TO `we'ird`@`h-1.example.com`
+root: show create user `we'ird`@`h-1.example.com`
+  | CREATE USER `we'ird`@`h-1.example.com` IDENTIFIED WITH 'caching_sha2_password' REQUIRE NONE PASSWORD EXPIRE DEFAULT ACCOUNT UNLOCK PASSWORD HISTORY DEFAULT PASSWORD REUSE INTERVAL DEFAULT PASSWORD REQUIRE CURRENT DEFAULT

@@ -115,7 +115,11 @@ impl Aggregate {
                 let (c, s) = crate::func::mix_all(parts, "group_concat")?.unwrap_or((env.collation, Coercibility::Literal));
                 coercibility = s;
                 sep = c.charset().encode(separator.unwrap_or(","));
-                Type::string(Kind::LongText, env.group_concat_max_len.saturating_mul(16).min(u32::MAX as usize - 3) as u32, c)
+                {
+                    // As many characters as it may have bytes in the widest ones, each as wide again.
+                    let wide = c.charset().max_len() as usize;
+                    Type::string(Kind::LongText, env.group_concat_max_len.saturating_mul(wide * wide).min(u32::MAX as usize - 3) as u32, c)
+                }
             }
             Kinds::JsonArray | Kinds::JsonObject => Type { collation: Collation::UTF8MB4_BIN, ..Type::new(Kind::Json) },
         };

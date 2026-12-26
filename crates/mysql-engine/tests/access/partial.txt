@@ -1,0 +1,105 @@
+# Partial revokes, and what one may grant to others.
+root: create database app
+root: create database hr
+root: create table app.t (a int)
+root: create table hr.pay (a int)
+root: create user u1, u2, boss
+root: grant select, insert on *.* to u1
+root: revoke select on hr.* from u1
+  ! 1141 42000 There is no such grant defined for user 'u1' on host '%'
+root: set global partial_revokes = on
+root: revoke select on hr.* from u1
+root: show grants for u1
+  | GRANT SELECT, INSERT ON *.* TO `u1`@`%`
+  | REVOKE SELECT ON `hr`.* FROM `u1`@`%`
+root: revoke insert, update on hr.* from u1
+  ! 1141 42000 There is no such grant defined for user 'u1' on host '%'
+root: show grants for u1
+  | GRANT SELECT, INSERT ON *.* TO `u1`@`%`
+  | REVOKE SELECT ON `hr`.* FROM `u1`@`%`
+u1: select * from app.t
+u1: select * from hr.pay
+  ! 1142 42000 SELECT command denied to user 'u1'@'localhost' for table 'pay'
+u1: insert into hr.pay values (1)
+root: grant select on hr.pay to u1
+u1: select * from hr.pay
+  | 1
+root: show grants for u1
+  | GRANT SELECT, INSERT ON *.* TO `u1`@`%`
+  | REVOKE SELECT ON `hr`.* FROM `u1`@`%`
+  | GRANT SELECT ON `hr`.`pay` TO `u1`@`%`
+root: grant select on hr.* to u1
+root: show grants for u1
+  | GRANT SELECT, INSERT ON *.* TO `u1`@`%`
+  | GRANT SELECT ON `hr`.`pay` TO `u1`@`%`
+root: revoke select on hr.pay from u1
+root: grant select on `h%`.* to u2
+root: show grants for u2
+  | GRANT USAGE ON *.* TO `u2`@`%`
+  | GRANT SELECT ON `h%`.* TO `u2`@`%`
+root: create database `h%`
+u2: use hr
+  ! 1044 42000 Access denied for user 'u2'@'%' to database 'hr'
+root: select user, user_attributes from mysql.user where user = 'u1'
+  | u1 | NULL
+root: set global partial_revokes = off
+root: revoke all privileges, grant option from u1
+root: set global partial_revokes = default
+root: grant select, insert, create user on *.* to boss with grant option
+root: grant update on app.* to boss
+boss: grant select on app.* to u2
+boss: grant update on app.* to u2
+boss: grant update on app.t to u2
+boss: grant delete on app.* to u2
+  ! 1044 42000 Access denied for user 'boss'@'%' to database 'app'
+boss: grant all on app.* to u2
+  ! 1044 42000 Access denied for user 'boss'@'%' to database 'app'
+boss: grant all on *.* to u2
+  ! 1045 28000 Access denied for user 'boss'@'%' (using password: NO)
+boss: grant create user on *.* to u2
+boss: grant file on *.* to u2
+  ! 1045 28000 Access denied for user 'boss'@'%' (using password: NO)
+boss: grant select on *.* to newbie
+  ! 1410 42000 You are not allowed to create a user with GRANT
+boss: create user newbie
+boss: drop user newbie
+boss: alter user u2 identified by 'x'
+boss: alter user root@localhost account lock
+  ! 1227 42000 Access denied; you need (at least one of) the SYSTEM_USER privilege(s) for this operation
+boss: drop user root@localhost
+  ! 1227 42000 Access denied; you need (at least one of) the SYSTEM_USER privilege(s) for this operation
+boss: rename user root@localhost to toor@localhost
+  ! 1227 42000 Access denied; you need (at least one of) the SYSTEM_USER privilege(s) for this operation
+boss: grant backup_admin on *.* to u2
+  ! 1227 42000 Access denied; you need (at least one of) the GRANT OPTION privilege(s) for this operation
+boss: revoke select on app.* from u2
+boss: revoke update on app.* from u2
+boss: show grants for u2
+  | GRANT CREATE USER ON *.* TO `u2`@`%`
+  | GRANT SELECT ON `h%`.* TO `u2`@`%`
+  | GRANT UPDATE ON `app`.`t` TO `u2`@`%`
+boss: show grants for boss
+  | GRANT SELECT, INSERT, CREATE USER ON *.* TO `boss`@`%` WITH GRANT OPTION
+  | GRANT UPDATE ON `app`.* TO `boss`@`%`
+boss: set password for u2 = ''
+  ! 1044 42000 Access denied for user 'boss'@'%' to database 'mysql'
+boss: create role r1
+boss: grant r1 to u2
+  ! 1227 42000 Access denied; you need (at least one of) the WITH ADMIN, ROLE_ADMIN, SUPER privilege(s) for this operation
+boss: drop role r1
+root: grant select on app.t to u2 with grant option
+u2: grant select on app.t to u1
+u2: grant select (a) on app.t to u1
+u2: grant insert on app.t to u1
+  ! 1142 42000 INSERT command denied to user 'u2'@'localhost' for table 't'
+u2: grant select on app.* to u1
+  ! 1044 42000 Access denied for user 'u2'@'%' to database 'app'
+u2: revoke select on app.t from u1
+u2: show grants for u1
+  ! 1142 42000 SELECT command denied to user 'u2'@'localhost' for table 'user'
+u2: revoke select on app.t from u2
+root: grant system_user on *.* to u1
+boss: alter user u1 account lock
+  ! 1227 42000 Access denied; you need (at least one of) the SYSTEM_USER privilege(s) for this operation
+boss: drop user u1
+  ! 1227 42000 Access denied; you need (at least one of) the SYSTEM_USER privilege(s) for this operation

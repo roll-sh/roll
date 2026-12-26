@@ -148,6 +148,11 @@ const ELSEWHERE: &str = "benchmark extractvalue get_lock grouping gtid_subset gt
     json_schema_valid json_schema_validation_report json_storage_size json_value ps_current_thread_id ps_thread_id \
     release_all_locks release_lock roles_graphml sleep statement_digest statement_digest_text updatexml validate_password_strength";
 
+/// Those whose result is NULL for a NULL argument alone: a client learns NOT NULL from them.
+const NEVER_NULL: &str = "+ - * & | ^ << >> ~ = <> < <= > >= xor not neg like regexp rlike regexp_like regexp_instr abs ceil ceiling floor round truncate \
+    sign crc32 bit_count length octet_length char_length character_length bit_length ascii ord find_in_set strcmp locate position instr \
+    from_days unix_timestamp degrees radians period_add period_diff is_ipv4 is_ipv6 is_ipv4_compat is_ipv4_mapped json_overlaps";
+
 /// Whether a name is a function (or operator) of the server's.
 pub fn exists(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
@@ -178,7 +183,7 @@ pub fn resolve(name: &str, args: Vec<Arg>, env: &Env) -> Result<Call> {
     if document && args[0].value.is_none() && (args[0].ty.is_numeric() || args[0].ty.is_temporal()) {
         return Err(json::no_document(def.name, 1));
     }
-    let nullable = args.iter().any(|a| a.nullable) || def.null_in;
+    let nullable = args.iter().any(|a| a.nullable) || def.null_in && def.name != "member of" && !NEVER_NULL.split_whitespace().any(|n| n == def.name);
     let mut call = Call {
         def, args, ty: Type::new(Kind::Null), coercibility: Coercibility::Numeric, nullable,
         collation: env.collation, text: name.to_string(), data: None,
@@ -189,14 +194,15 @@ pub fn resolve(name: &str, args: Vec<Arg>, env: &Env) -> Result<Call> {
 
 /// `CAST(x AS ty)`. A CHAR or BINARY without a length has `u32::MAX`.
 pub fn cast_to(arg: Arg, ty: Type, env: &Env) -> Result<Call> {
-    let nullable = arg.nullable || !(ty.is_integer() && ty.kind != Kind::Year || ty.kind == Kind::Decimal);
+    let nullable = arg.nullable || !(ty.is_numeric() && ty.kind != Kind::Year);
     let mut call = resolve("cast", vec![arg], env)?;
     call.coercibility = if ty.is_string() || ty.kind == Kind::Json { Coercibility::Implicit } else { Coercibility::Numeric };
     call.data = Some(Arc::new(ty.clone()));
     call.ty = match ty.kind {
         // CHAR(n) and BINARY(n) are as long as they turn out; without a length as long as the argument.
         Kind::Char | Kind::VarChar => {
-            let have = crate::cast::text_width(call.arg(0));
+            call.collation = ty.collation;
+            let have = string::width_in(&call, 0, env);
             let n = if ty.length == u32::MAX { have } else { ty.length };
             string::string(&mut call, n, ty.collation)?;
             call.ty.clone()

@@ -140,12 +140,13 @@ impl Uca {
         }
         match self.single.get(c) {
             // MySQL's collations know no contractions: a character's elements are its own.
-            NONE if self.version == Version::V900 && (0xac00..=0xd7a3).contains(&c) => self.hangul(c),
+            NONE if self.version == Version::V900 && (0xac00..=0xd7af).contains(&c) => self.hangul(c),
             NONE => self.implicit(c),
             place => Elements::Table(self.at(place)),
         }
     }
 
+    /// A syllable's jamos. The server goes on twelve code points past the last syllable.
     fn hangul(&self, c: u32) -> Elements<'_> {
         let s = c - 0xac00;
         let jamo = [0x1100 + s / 588, 0x1161 + s % 588 / 28, 0x11a7 + s % 28];

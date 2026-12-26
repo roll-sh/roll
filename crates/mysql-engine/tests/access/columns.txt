@@ -1,0 +1,182 @@
+# Column privileges, and what may be read through views and routines of others.
+root: create database app
+root: create table app.t (a int primary key, b int, c varchar(10))
+root: create table app.u (a int primary key, z int)
+root: insert into app.t values (1, 2, 'x')
+root: insert into app.u values (1, 9)
+root: create user col, up, viewer, maker, own
+root: grant select (a), insert (a, b), update (b) on app.t to col
+root: grant update (b) on app.t to up
+root: grant select, create view, show view on app.* to maker
+root: grant select on app.u to maker
+col: select a from app.t
+  | 1
+col: select b from app.t
+  ! 1143 42000 SELECT command denied to user 'col'@'localhost' for column 'b' in table 't'
+col: select a, b from app.t
+  ! 1143 42000 SELECT command denied to user 'col'@'localhost' for column 'b' in table 't'
+col: select * from app.t
+  ! 1142 42000 SELECT command denied to user 'col'@'localhost' for table 't'
+col: select a from app.t where b = 1
+  ! 1143 42000 SELECT command denied to user 'col'@'localhost' for column 'b' in table 't'
+col: select a from app.t order by c
+  ! 1143 42000 SELECT command denied to user 'col'@'localhost' for column 'c' in table 't'
+col: select count(*) from app.t
+  | 1
+col: select 1 from app.t
+  | 1
+col: select t.a from app.t join app.u on t.a = u.a
+  ! 1142 42000 SELECT command denied to user 'col'@'localhost' for table 'u'
+col: select x.a from app.t x
+  | 1
+col: select x.b from app.t x
+  ! 1143 42000 SELECT command denied to user 'col'@'localhost' for column 'b' in table 't'
+col: select nosuch from app.t
+  ! 1143 42000 SELECT command denied to user 'col'@'localhost' for column 'nosuch' in table 't'
+col: select a from (select a from app.t) d
+  | 1
+col: with q as (select b from app.t) select * from q
+  ! 1143 42000 SELECT command denied to user 'col'@'localhost' for column 'b' in table 't'
+col: insert into app.t (a, b) values (2, 3)
+col: insert into app.t (a, c) values (3, 'y')
+  ! 1143 42000 INSERT command denied to user 'col'@'localhost' for column 'c' in table 't'
+col: insert into app.t values (3, 4, 'z')
+  ! 1142 42000 INSERT command denied to user 'col'@'localhost' for table 't'
+col: insert into app.t (a) values (2) on duplicate key update b = 5
+col: insert into app.t (a) values (2) on duplicate key update b = b + 1
+  ! 1143 42000 SELECT command denied to user 'col'@'localhost' for column 'b' in table 't'
+col: insert into app.t (a) values (2) on duplicate key update c = 'q'
+  ! 1143 42000 UPDATE command denied to user 'col'@'localhost' for column 'c' in table 't'
+col: replace into app.t (a) values (2)
+  ! 1142 42000 DELETE command denied to user 'col'@'localhost' for table 't'
+col: update app.t set b = 7 where a = 2
+col: update app.t set b = 7 where c = 'x'
+  ! 1143 42000 SELECT command denied to user 'col'@'localhost' for column 'c' in table 't'
+col: update app.t set b = b + 1
+  ! 1143 42000 SELECT command denied to user 'col'@'localhost' for column 'b' in table 't'
+col: update app.t set c = 'x'
+  ! 1143 42000 UPDATE command denied to user 'col'@'localhost' for column 'c' in table 't'
+col: delete from app.t where a = 2
+  ! 1142 42000 DELETE command denied to user 'col'@'localhost' for table 't'
+col: select a from app.t for update
+  | 1
+  | 2
+col: select a from app.t for share
+  | 1
+  | 2
+col: show columns from app.t
+  | a | int | NO | PRI | NULL | 
+  | b | int | YES |  | NULL | 
+col: show create table app.t
+  ! 1142 42000 SHOW command denied to user 'col'@'localhost' for table 't'
+col: show index from app.t
+  | t | 0 | PRIMARY | 1 | a | A | 2 | NULL | NULL |  | BTREE |  |  | YES | NULL
+col: describe app.t c
+col: show tables from app
+  | t
+col: explain select a from app.t
+  | 1 | SIMPLE | t | NULL | index | NULL | PRIMARY | 4 | NULL | 2 | 100.00 | Using index
+  ? Note 1003 /* select#1 */ select `app`.`t`.`a` AS `a` from `app`.`t`
+col: explain select b from app.t
+  ! 1143 42000 SELECT command denied to user 'col'@'localhost' for column 'b' in table 't'
+col: checksum table app.t
+  | app.t | 1114566062
+col: analyze table app.t
+  | app.t | analyze | status | OK
+col: lock tables app.t read
+  ! 1044 42000 Access denied for user 'col'@'%' to database 'app'
+col: select column_name, privileges from information_schema.columns where table_schema = 'app' order by 1
+  | a | select,insert
+  | b | insert,update
+col: select * from information_schema.column_privileges
+  | 'col'@'%' | def | app | t | a | SELECT | NO
+  | 'col'@'%' | def | app | t | b | INSERT | NO
+  | 'col'@'%' | def | app | t | a | INSERT | NO
+  | 'col'@'%' | def | app | t | b | UPDATE | NO
+col: select * from information_schema.table_privileges
+up: update app.t set b = 1
+up: update app.t set b = 1 where a = 1
+  ! 1143 42000 SELECT command denied to user 'up'@'localhost' for column 'a' in table 't'
+up: update app.t set b = a
+  ! 1143 42000 SELECT command denied to user 'up'@'localhost' for column 'a' in table 't'
+up: select 1 from app.t
+  ! 1142 42000 SELECT command denied to user 'up'@'localhost' for table 't'
+up: show columns from app.t
+  | b | int | YES |  | NULL | 
+root: create definer = root@localhost view app.v as select a, b from app.t
+root: create sql security invoker view app.vi as select a, b from app.t
+root: create view app.vw as select a, b from app.t with check option
+root: grant select on app.v to viewer
+root: grant select, update, insert on app.vi to viewer
+root: grant select, update on app.vw to viewer
+viewer: select * from app.v
+  | 1 | 1
+  | 2 | 1
+viewer: select * from app.vi
+  ! 1356 HY000 View 'app.vi' references invalid table(s) or column(s) or function(s) or definer/invoker of view lack rights to use them
+viewer: update app.v set b = 3
+  ! 1142 42000 UPDATE command denied to user 'viewer'@'localhost' for table 'v'
+viewer: update app.vw set b = 3 where a = 1
+viewer: show create view app.v
+  ! 1142 42000 SHOW VIEW command denied to user 'viewer'@'localhost' for table 'v'
+viewer: describe app.v
+  | a | int | NO |  | NULL | 
+  | b | int | YES |  | NULL | 
+viewer: explain select * from app.v
+  ! 1345 HY000 EXPLAIN/SHOW can not be issued; lacking privileges for underlying table
+viewer: select a from app.t
+  ! 1142 42000 SELECT command denied to user 'viewer'@'localhost' for table 't'
+maker: create view app.mv as select a from app.t
+maker: create view app.mv2 as select a from app.u
+maker: select * from app.mv
+  | 1
+  | 2
+maker: show create view app.mv
+  | mv | CREATE ALGORITHM=UNDEFINED DEFINER=`maker`@`%` SQL SECURITY DEFINER VIEW `app`.`mv` AS select `app`.`t`.`a` AS `a` from `app`.`t` | utf8mb4 | utf8mb4_0900_ai_ci
+maker: create definer = root@localhost view app.mv3 as select 1
+  ! 1227 42000 Access denied; you need (at least one of) the SUPER or SET_ANY_DEFINER privilege(s) for this operation
+maker: create or replace view app.mv as select b from app.t
+  ! 1142 42000 DROP command denied to user 'maker'@'localhost' for table 'mv'
+maker: alter view app.mv as select b from app.t
+  ! 1142 42000 DROP command denied to user 'maker'@'localhost' for table 'mv'
+root: grant drop on app.mv to maker
+maker: create or replace view app.mv as select b from app.t
+root: grant select on app.mv to viewer
+viewer: select * from app.mv
+  | 3
+  | 1
+root: revoke select on app.* from maker
+viewer: select * from app.mv
+  ! 1356 HY000 View 'app.mv' references invalid table(s) or column(s) or function(s) or definer/invoker of view lack rights to use them
+maker: select * from app.mv
+  ! 1142 42000 SELECT command denied to user 'maker'@'localhost' for table 'mv'
+root: create view app.gone as select a from app.t
+root: drop user maker
+  ? Warning 4005 User 'maker'@'%' is referenced as a definer account in a view.
+viewer: select * from app.mv
+  ! 1045 28000 Access denied for user 'viewer'@'%' (using password: NO)
+root: grant create routine, alter routine, execute on app.* to own
+root: create definer = root@localhost procedure app.pd() select a from app.t
+root: create procedure app.pinv() sql security invoker select a from app.t
+root: grant execute on procedure app.pd to viewer
+root: grant execute on procedure app.pinv to viewer
+viewer: call app.pd()
+  ! 1312 0A000 PROCEDURE app.pd can't return a result set in the given context
+viewer: call app.pinv()
+  ! 1312 0A000 PROCEDURE app.pinv can't return a result set in the given context
+viewer: show create procedure app.pd
+  | pd | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION | NULL | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci
+own: create procedure app.mine() select a from app.t
+own: call app.mine()
+  ! 1312 0A000 PROCEDURE app.mine can't return a result set in the given context
+own: show create procedure app.mine
+  | mine | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION | CREATE DEFINER=`own`@`%` PROCEDURE `mine`()\nselect a from app.t | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci
+own: create definer = root@localhost procedure app.mine2() select 1
+  ! 1227 42000 Access denied; you need (at least one of) the SUPER or SET_ANY_DEFINER privilege(s) for this operation
+own: drop procedure app.mine
+root: create function app.fd() returns int reads sql data return (select max(b) from app.t)
+viewer: select app.fd()
+  ! 1370 42000 execute command denied to user 'viewer'@'%' for routine 'app.fd'
+root: grant execute on function app.fd to viewer
+viewer: select app.fd()
+  | 3
