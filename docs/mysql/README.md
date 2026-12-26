@@ -123,7 +123,9 @@ one budget holds everything that clients make the node keep in memory:
 | What it sorts, groups, joins and keeps | in steps of 256 KB; with 32 MB, or when a quarter of the database's part is left, it goes to disk |
 | Rows on their way to a client that reads slowly, cursors' buffers | until they are sent |
 | Variables, prepared statements, names of locks, savepoints | before they are kept |
-| A transaction's changes in memory (8 MB at most, then disk), temporary tables' definitions, warnings | after each statement |
+| A transaction's changes in memory | with each row, in steps of 64 KB, until they are committed and stored; with 8 MB they go to disk, and with 1 MB when a quarter of the database's part is left |
+| Row locks | before each is given, for the whole database, 64 MB at most (1206) |
+| Temporary tables' definitions, warnings | after each statement |
 
 | Budget | Node | Owner | Database | Where |
 | --- | ---: | ---: | ---: | --- |
@@ -133,8 +135,9 @@ one budget holds everything that clients make the node keep in memory:
 | Disk for cursors | 8 GiB | 1 GiB | 1 GiB | `cursors` |
 | Disk for statements | 64 GiB | 24 GiB | 24 GiB | `mysql_engine::WorkOptions::disk` |
 
-rolld sizes them by the node (`Room` in `rolld/src/databases.rs`): with 4 GB the memory is 237 MB for the node and 96 MB for
-an owner or a database.
+rolld sizes them by the node (`Room` in `rolld/src/databases.rs`): with 8 GB, the least it starts on, the memory is 500 MB
+for the node, 125 MB for an account and 96 MB for one of its databases. A plan's part (`free` a quarter, `pro` half)
+counts for both, down to 32 MB, which any database has.
 
 - Over a bound the statement gets error 1041 (1114 for disk) and the connection goes on. A command that finds no room
   while it is still coming in ends its connection after the same error.

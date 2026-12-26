@@ -588,7 +588,13 @@ async fn open_transactions_share_their_databases_memory() {
             tx.rollback().await.unwrap();
         }
         assert_eq!(all.held(), 0);
-        // Locks alone.
+        // Locks alone, of rows that are there. (Of others only the gap is locked, once.)
+        let tx = begin(&db);
+        for i in 0..2000 {
+            tx.load(key(10_000 + i), Some(noise(i, 10))).await.unwrap();
+        }
+        tx.commit().await.unwrap();
+        assert_eq!(all.held(), 0);
         let tx = begin(&db);
         for i in 0..2000 {
             tx.get_locked(&index(), &key(10_000 + i), LockMode::Exclusive, OnLocked::Wait).await.unwrap();

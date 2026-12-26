@@ -507,12 +507,14 @@ fn a_long_transaction_doesnt_use_up_the_database() {
         c.query("CREATE TABLE d.t (a INT PRIMARY KEY)").await.unwrap();
         let before = LIVE.load(SeqCst);
         c.query("BEGIN").await.unwrap();
+        // Few changes, which count until they are committed; the table is used again and again.
         for i in 0..5000 {
-            c.query(&format!("INSERT INTO d.t VALUES ({i})")).await.unwrap();
+            let sql = if i % 50 == 0 { format!("INSERT INTO d.t VALUES ({i})") } else { "SELECT COUNT(*) FROM d.t WHERE a = 1".into() };
+            c.query(&sql).await.unwrap();
         }
         let kept = LIVE.load(SeqCst) - before;
         let got = other.query("SET @a = 'x'").await;
-        println!("a transaction of 5,000 inserts holds {kept} bytes; another connection's SET: {got:?}");
+        println!("a transaction of 5,000 statements holds {kept} bytes; another connection's SET: {got:?}");
         c.query("COMMIT").await.unwrap();
         assert!(got.is_ok(), "{got:?}");
     });
@@ -705,7 +707,7 @@ mod given_back {
                         }
                     }
                 }
-                code = c.query("INSERT INTO d.t VALUES (2, 'not')").await.map_or_else(|e| e.0, |_| 0);
+                code = c.query("INSERT INTO d.t VALUES (2, REPEAT('n', 200000))").await.map_or_else(|e| e.0, |_| 0);
                 let ended = c.query(end).await;
                 println!("full: an INSERT answers {code}, {end} {ended:?}");
                 ended.unwrap();

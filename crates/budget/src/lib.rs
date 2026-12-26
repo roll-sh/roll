@@ -431,7 +431,7 @@ mod tests {
     }
 
     /// One owner can't have the whole queue.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_owner_waits_in_a_part_of_the_queue() {
         let b = Budget::of_parts(Share { node: 100, owner: 10, database: 10 }, 1);
         let (one, other) = (Who::new("one", "1"), Who::new("other", "2"));
