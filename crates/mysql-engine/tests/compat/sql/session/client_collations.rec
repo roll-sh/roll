@@ -1,0 +1,226 @@
+>>> a74544ea s1 CREATE TABLE t (id INT PRIMARY KEY, d VARCHAR(20), u VARCHAR(20) COLLATE utf8mb4_unicode_ci, g VARCH
+  ok 0
+>>> e4554af8 s1 INSERT INTO t VALUES (1, 'abc', 'abc', 'abc', 'abc', 'a', '2024-02-29 10:00:00'), (2, 'É', 'É', 'É',
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 39e5b7c7 s1 SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci
+  ok 0
+>>> 56920f3a s1 SET autocommit = 1, sql_mode = CONCAT(@@sql_mode, ',STRICT_TRANS_TABLES')
+  ok 0
+>>> a93f3a2a s1 SELECT @@sql_mode
+# @@sql_mode var_string(87380,31) charset 224
+  = @@sql_mode
+  ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION
+  rows 1
+>>> e5293cc5 s1 SELECT COLLATION(@@sql_mode), COERCIBILITY(@@sql_mode), COLLATION(@@version), COLLATION(@@global.tim
+# COLLATION(@@sql_mode) var_string(256,31) charset 224
+# COERCIBILITY(@@sql_mode) longlong(10) charset 63 not_null binary
+# COLLATION(@@version) var_string(256,31) charset 224
+# COLLATION(@@global.time_zone) var_string(256,31) charset 224
+# COLLATION('x') var_string(256,31) charset 224
+# COERCIBILITY('x') longlong(10) charset 63 not_null binary
+  = COLLATION(@@sql_mode) | COERCIBILITY(@@sql_mode) | COLLATION(@@version) | COLLATION(@@global.time_zone) | COLLATION('x') | COERCIBILITY('x')
+  utf8mb3_general_ci | 3 | utf8mb3_general_ci | utf8mb3_general_ci | utf8mb4_unicode_ci | 4
+  rows 1
+>>> 04052c09 s1 SELECT COLLATION(VERSION()), COERCIBILITY(VERSION()), COLLATION(USER()), COERCIBILITY(USER()), COLLA
+# COLLATION(VERSION()) var_string(256,31) charset 224
+# COERCIBILITY(VERSION()) longlong(10) charset 63 not_null binary
+# COLLATION(USER()) var_string(256,31) charset 224
+# COERCIBILITY(USER()) longlong(10) charset 63 not_null binary
+# COLLATION(DATABASE()) var_string(256,31) charset 224
+# COERCIBILITY(DATABASE()) longlong(10) charset 63 not_null binary
+  = COLLATION(VERSION()) | COERCIBILITY(VERSION()) | COLLATION(USER()) | COERCIBILITY(USER()) | COLLATION(DATABASE()) | COERCIBILITY(DATABASE())
+  utf8mb3_general_ci | 3 | utf8mb3_general_ci | 3 | utf8mb3_general_ci | 3
+  rows 1
+>>> ce3e8d54 s1 SELECT COLLATION(CAST(1 AS CHAR)), COLLATION(CONCAT(1, 2)), COLLATION(HEX(1)), COLLATION(DATE_FORMAT
+# COLLATION(CAST(1 AS CHAR)) var_string(256,31) charset 224
+# COLLATION(CONCAT(1, 2)) var_string(256,31) charset 224
+# COLLATION(HEX(1)) var_string(256,31) charset 224
+# COLLATION(DATE_FORMAT(NOW(), '%Y')) var_string(256,31) charset 224
+# COLLATION(DAYNAME(NOW())) var_string(256,31) charset 224
+# COLLATION(MD5('a')) var_string(256,31) charset 224
+# COLLATION(UUID()) var_string(256,31) charset 224
+# COLLATION(FORMAT(1, 2)) var_string(256,31) charset 224
+  = COLLATION(CAST(1 AS CHAR)) | COLLATION(CONCAT(1, 2)) | COLLATION(HEX(1)) | COLLATION(DATE_FORMAT(NOW(), '%Y')) | COLLATION(DAYNAME(NOW())) | COLLATION(MD5('a')) | COLLATION(UUID()) | COLLATION(FORMAT(1, 2))
+  utf8mb4_unicode_ci | utf8mb4_unicode_ci | utf8mb4_unicode_ci | utf8mb4_unicode_ci | utf8mb4_unicode_ci | utf8mb4_unicode_ci | utf8mb3_general_ci | utf8mb4_unicode_ci
+  rows 1
+>>> fbb3565b s1 SELECT COERCIBILITY(CAST(1 AS CHAR)), COERCIBILITY(CONCAT(1, 2)), COERCIBILITY(HEX(1)), COERCIBILITY
+# COERCIBILITY(CAST(1 AS CHAR)) longlong(10) charset 63 not_null binary
+# COERCIBILITY(CONCAT(1, 2)) longlong(10) charset 63 not_null binary
+# COERCIBILITY(HEX(1)) longlong(10) charset 63 not_null binary
+# COERCIBILITY(DATE_FORMAT(NOW(), '%Y')) longlong(10) charset 63 not_null binary
+# COERCIBILITY(UUID()) longlong(10) charset 63 not_null binary
+# COERCIBILITY(NULL) longlong(10) charset 63 not_null binary
+# COERCIBILITY(1) longlong(10) charset 63 not_null binary
+# COERCIBILITY(NOW()) longlong(10) charset 63 not_null binary
+  = COERCIBILITY(CAST(1 AS CHAR)) | COERCIBILITY(CONCAT(1, 2)) | COERCIBILITY(HEX(1)) | COERCIBILITY(DATE_FORMAT(NOW(), '%Y')) | COERCIBILITY(UUID()) | COERCIBILITY(NULL) | COERCIBILITY(1) | COERCIBILITY(NOW())
+  2 | 4 | 4 | 4 | 4 | 6 | 5 | 5
+  rows 1
+>>> 94ef2947 s1 SELECT COLLATION(JSON_UNQUOTE('"a"')), COLLATION(CONVERT('a' USING latin1)), COLLATION(_latin1'a'), 
+# COLLATION(JSON_UNQUOTE('"a"')) var_string(256,31) charset 224
+# COLLATION(CONVERT('a' USING latin1)) var_string(256,31) charset 224
+# COLLATION(_latin1'a') var_string(256,31) charset 224
+# COLLATION(x'41') var_string(256,31) charset 224
+# COLLATION(GROUP_CONCAT('a')) var_string(256,31) charset 224
+# COLLATION(IF(1, 'a', 1)) var_string(256,31) charset 224
+# COLLATION(COALESCE(NULL, 'a')) var_string(256,31) charset 224
+  = COLLATION(JSON_UNQUOTE('"a"')) | COLLATION(CONVERT('a' USING latin1)) | COLLATION(_latin1'a') | COLLATION(x'41') | COLLATION(GROUP_CONCAT('a')) | COLLATION(IF(1, 'a', 1)) | COLLATION(COALESCE(NULL, 'a'))
+  utf8mb4_bin | latin1_swedish_ci | latin1_swedish_ci | binary | utf8mb4_unicode_ci | utf8mb4_unicode_ci | utf8mb4_unicode_ci
+  rows 1
+>>> fc28dbc1 s1 SELECT id FROM t WHERE d = 'ABC' OR d = 'é' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  rows 2
+>>> 16ff1294 s1 SELECT id FROM t WHERE u = 'ABC' OR g = 'e' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  rows 2
+>>> b40fd419 s1 SELECT id FROM t WHERE l = 'É' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> d2186e37 s1 SELECT CONCAT(d, 'x'), CONCAT(u, @@version_comment IS NULL), CONCAT(DATABASE(), '.', d), CONCAT_WS('
+# CONCAT(d, 'x') var_string(84,31) charset 224
+# CONCAT(u, @@version_comment IS NULL) var_string(84,31) charset 224
+# CONCAT(DATABASE(), '.', d) var_string(100,31) charset 224
+# CONCAT_WS(',', d, 1, DATE_FORMAT(dt, '%Y')) var_string(112,31) charset 224
+  = CONCAT(d, 'x') | CONCAT(u, @@version_comment IS NULL) | CONCAT(DATABASE(), '.', d) | CONCAT_WS(',', d, 1, DATE_FORMAT(dt, '%Y'))
+  abcx | abc0 | test.abc | abc,1,2024
+  rows 1
+>>> 3902936c s1 SELECT id FROM t WHERE CONCAT(e, '-', id) = 'A-1'
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  rows 1
+>>> 25945d6a s1 SELECT id FROM t WHERE DATE_FORMAT(dt, '%Y-%m') = '2024-02'
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  rows 1
+>>> 1739deee s1 SELECT id FROM t WHERE d IN ('abc', 'x') AND u LIKE 'AB%' AND d BETWEEN 'a' AND 'b'
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  rows 1
+>>> 00f09cc0 s1 SELECT id FROM t WHERE d = u
+  error 1267 HY000 Illegal mix of collations (utf8mb4_0900_ai_ci,IMPLICIT) and (utf8mb4_unicode_ci,IMPLICIT) for operation '='
+>>> dc6cea05 s1 SELECT d FROM t UNION SELECT 'x' ORDER BY 1
+# d var_string(80) charset 224
+  = d
+  abc
+  É
+  x
+  rows 3
+>>> e6dd35a3 s1 SELECT IF(id = 1, d, 'other'), COALESCE(NULL, d, 'x'), CASE WHEN id = 1 THEN 'lit' ELSE d END FROM t
+# IF(id = 1, d, 'other') var_string(80,31) charset 224
+# COALESCE(NULL, d, 'x') var_string(80,31) charset 224 not_null
+# CASE WHEN id = 1 THEN 'lit' ELSE d END var_string(80,31) charset 224
+  = IF(id = 1, d, 'other') | COALESCE(NULL, d, 'x') | CASE WHEN id = 1 THEN 'lit' ELSE d END
+  abc | abc | lit
+  other | É | É
+  rows 2
+>>> 4cc507bb s1 SELECT table_name FROM information_schema.tables WHERE table_schema = 'test' AND table_name LIKE 'T'
+# TABLE_NAME var_string(256) charset 224 not_null binary no_default_value
+  = TABLE_NAME
+  rows 0
+>>> daae145f s1 SELECT table_schema, column_name FROM information_schema.columns WHERE table_schema = DATABASE() AND
+# TABLE_SCHEMA var_string(256) charset 224 not_null binary no_default_value
+# COLUMN_NAME var_string(256) charset 224
+  = TABLE_SCHEMA | COLUMN_NAME
+  test | id
+  test | d
+  rows 2
+>>> a350c5f5 s1 SHOW TABLES LIKE 't'
+# Tables_in_test (t) var_string(256) charset 224 not_null binary no_default_value
+  = Tables_in_test (t)
+  t
+  rows 1
+>>> 5d3c3a91 s1 SHOW VARIABLES LIKE 'collation%'
+# Variable_name var_string(256) charset 224 not_null no_default_value from performance_schema.session_variables
+# Value var_string(4096) charset 224 from performance_schema.session_variables
+  = Variable_name | Value
+  collation_connection | utf8mb4_unicode_ci
+  collation_database | utf8mb4_0900_ai_ci
+  collation_server | utf8mb4_0900_ai_ci
+  rows 3
+>>> 7aa71e75 s1 SET @v = 'abc'
+  ok 0
+>>> 545fcbb5 s1 SELECT COLLATION(@v), COERCIBILITY(@v), id FROM t WHERE u = @v
+# COLLATION(@v) var_string(256,31) charset 224
+# COERCIBILITY(@v) longlong(10) charset 63 not_null binary
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = COLLATION(@v) | COERCIBILITY(@v) | id
+  utf8mb4_unicode_ci | 2 | 1
+  rows 1
+>>> f603f257 s1 PREPARE p FROM 'SELECT id FROM t WHERE d = ? OR u = ?'
+  ok 0 Statement prepared
+>>> 434b3955 s1 EXECUTE p USING @v, @v
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  rows 1
+>>> 89b9b05d s1 CREATE TABLE made AS SELECT 'x' AS a, CONCAT('a', 1) AS b, @@sql_mode AS c, d FROM t LIMIT 0
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> d5193c18 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 224 not_null
+# Create Table var_string(4096,31) charset 224 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `a` varchar(1) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT '',\n  `b` varchar(3) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL,\n  `c` text CHARACTER SET utf8mb3,\n  `d` varchar(20) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 8161e287 s1 CREATE TABLE plain (a VARCHAR(5))
+  ok 0
+>>> 63a2ce3f s1 SHOW CREATE TABLE plain
+# Table var_string(256,31) charset 224 not_null
+# Create Table var_string(4096,31) charset 224 not_null
+  = Table | Create Table
+  plain | CREATE TABLE `plain` (\n  `a` varchar(5) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> f1da00ee s1 CREATE VIEW v AS SELECT 'x' AS a, d FROM t WHERE d = 'abc'
+  ok 0
+>>> c205999c s2 SELECT a, d, COLLATION(a) FROM v WHERE a = 'X'
+  error 1267 HY000 Illegal mix of collations (utf8mb4_unicode_ci,COERCIBLE) and (utf8mb4_0900_ai_ci,COERCIBLE) for operation '='
+>>> cd80182a s1 SET NAMES utf8mb4 COLLATE utf8mb4_general_ci
+  ok 0
+>>> c18b4e43 s1 SELECT CONCAT(@@sql_mode, 'x') = 'y', COLLATION(CONCAT(USER(), 'x')), 'a' = 'a '
+# CONCAT(@@sql_mode, 'x') = 'y' longlong(1) charset 63 binary
+# COLLATION(CONCAT(USER(), 'x')) var_string(256,31) charset 45
+# 'a' = 'a ' longlong(1) charset 63 not_null binary
+  = CONCAT(@@sql_mode, 'x') = 'y' | COLLATION(CONCAT(USER(), 'x')) | 'a' = 'a '
+  0 | utf8mb3_general_ci | 1
+  rows 1
+>>> 59e13db5 s1 SET NAMES latin1
+  ok 0
+>>> f8b9d2cc s1 SELECT CONCAT(@@sql_mode, 'x') = 'y', COLLATION(@@sql_mode), COLLATION(DATABASE()), COLLATION(CONCAT
+# CONCAT(@@sql_mode, 'x') = 'y' longlong(1) charset 63 binary
+# COLLATION(@@sql_mode) var_string(64,31) charset 8
+# COLLATION(DATABASE()) var_string(64,31) charset 8
+# COLLATION(CONCAT(1, 'a')) var_string(64,31) charset 8
+  = CONCAT(@@sql_mode, 'x') = 'y' | COLLATION(@@sql_mode) | COLLATION(DATABASE()) | COLLATION(CONCAT(1, 'a'))
+  0 | utf8mb3_general_ci | utf8mb3_general_ci | latin1_swedish_ci
+  rows 1
+>>> 733fadf9 s1 SELECT id, d FROM t WHERE d = 'abc'
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# d var_string(20) charset 8 from test.t
+  = id | d
+  1 | abc
+  rows 1
+>>> 7e33c841 s1 SET NAMES binary
+  ok 0
+>>> 838d0a6f s1 SELECT CONCAT(@@sql_mode, 'x') = 'y', COLLATION(@@sql_mode), COLLATION('a'), COLLATION(CONCAT(1, 'a'
+# CONCAT(@@sql_mode, 'x') = 'y' longlong(1) charset 63 binary
+# COLLATION(@@sql_mode) var_string(64,31) charset 63
+# COLLATION('a') var_string(64,31) charset 63
+# COLLATION(CONCAT(1, 'a')) var_string(64,31) charset 63
+  = CONCAT(@@sql_mode, 'x') = 'y' | COLLATION(@@sql_mode) | COLLATION('a') | COLLATION(CONCAT(1, 'a'))
+  0 | utf8mb3_general_ci | binary | binary
+  rows 1
+>>> 723fac66 s1 SELECT id, d FROM t WHERE d = 'abc'
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# d var_string(20) charset 63 from test.t
+  = id | d
+  1 | abc
+  rows 1

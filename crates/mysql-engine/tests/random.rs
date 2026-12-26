@@ -2,6 +2,8 @@
 //! be the same. A difference is made as small as it gets and printed as a script for
 //! `tests/compat/sql/random/`.
 //!
+//! Ours is also asked on a copy of the data without secondary indexes: both must agree.
+//!
 //! MySQL has wrong answers of its own, so every difference is asked again with most of its
 //! optimizer off: where its two answers differ, either is right.
 //!
@@ -11,6 +13,8 @@
 //!                           Without OTHER the real server's two optimizers are compared: what the
 //!                           generator leaves undetermined, and MySQL's own bugs. Nothing fails.
 //! ROLL_RANDOM_SEED=1        the first schema       ROLL_RANDOM_SECS=30    how long
+//! ROLL_RANDOM_USUAL=1       a shop's tables and customers' queries (random/usual.rs) instead of anything
+//!                           the grammar allows (random/generate.rs)
 //! ROLL_RANDOM_WORKERS=4     at once; ROLL_RANDOM_URL=a,b,c shares them among real servers
 //! ```
 
@@ -19,6 +23,8 @@ mod generate;
 #[path = "compat/target.rs"]
 #[allow(dead_code)]
 mod target;
+#[path = "random/usual.rs"]
+mod usual;
 
 use generate::{Query, Rng};
 use std::collections::BTreeMap;
@@ -172,6 +178,10 @@ struct Sides {
     real: Side,
     plain: Side,
     other: Side,
+    /// Ours, without secondary indexes.
+    bare: Side,
+    /// Ours is compared with itself: `bare` in the real server's place.
+    own: bool,
 }
 
 const PLAIN: &str = "SET optimizer_switch = 'hash_join=off,block_nested_loop=off,semijoin=off,materialization=off,derived_merge=off,index_merge=off,mrr=off,index_condition_pushdown=off,derived_condition_pushdown=off,use_index_extensions=off'";
@@ -179,19 +189,24 @@ const PLAIN: &str = "SET optimizer_switch = 'hash_join=off,block_nested_loop=off
 impl Sides {
     /// Answers how the two differ in it.
     async fn set_up(&mut self, statements: &[String]) -> Option<String> {
-        let (a, b) = tokio::join!(self.real.setup(statements), self.other.setup(statements));
+        let bare: Vec<String> = statements.iter().map(|s| if s.starts_with("CREATE") { usual::bare(s) } else { s.clone() }).collect();
+        let (a, b, _) = tokio::join!(self.real.setup(statements), self.other.setup(statements), self.bare.setup(&bare));
         self.plain.session.quiet(&format!("USE {}", self.plain.database), true).await;
         let code = |f: &Option<(String, String)>| f.as_ref().map(|(sql, e)| (sql.clone(), e.split(' ').nth(1).map(str::to_string)));
         (code(&a) != code(&b)).then(|| format!("-- real: {a:?}\n-- other: {b:?}"))
     }
 
+    /// The two that are compared now.
     async fn ask(&mut self, q: &Query) -> (Answer, Answer) {
+        if self.own {
+            return tokio::join!(self.bare.ask(q), self.other.ask(q));
+        }
         tokio::join!(self.real.ask(q), self.other.ask(q))
     }
 
     /// Whether the real server answers it in both ways the same.
     async fn sure(&mut self, q: &Query, a: &Answer) -> bool {
-        q.write || !differ(&self.plain.ask(q).await, a)
+        self.own || q.write || !differ(&self.plain.ask(q).await, a)
     }
 }
 
@@ -252,6 +267,8 @@ struct Seen {
     asked: usize,
     found: usize,
     unsure: usize,
+    /// Ours with indexes against ours without.
+    own: usize,
     unread: usize,
     /// Classes that were reported.
     known: std::collections::HashMap<String, usize>,
@@ -260,11 +277,12 @@ struct Seen {
 }
 
 /// Schemas from `seed` on, each `step` further, until the time is over.
-async fn work(mut sides: Sides, mut seed: u64, step: u64, until: Instant, itself: bool, seen: Arc<Mutex<Seen>>) {
+async fn work(mut sides: Sides, mut seed: u64, step: u64, until: Instant, itself: bool, usual: bool, seen: Arc<Mutex<Seen>>) {
     while Instant::now() < until {
         let mut r = Rng::new(seed);
-        let schema = generate::schema(&mut r);
-        let mut done = schema.setup.clone();
+        let shop = usual.then(|| usual::World::new(&mut r));
+        let schema = (!usual).then(|| generate::schema(&mut r));
+        let mut done = shop.as_ref().map(|w| &w.setup).or(schema.as_ref().map(|s| &s.setup)).unwrap().clone();
         let differs = sides.set_up(&done).await;
         if let Some(how) = differs {
             seen.lock().unwrap().found += 1;
@@ -276,8 +294,26 @@ async fn work(mut sides: Sides, mut seed: u64, step: u64, until: Instant, itself
             if Instant::now() > until {
                 break;
             }
-            let q = generate::query(&mut r, &schema);
+            let q = match (&shop, &schema) {
+                (Some(w), _) => w.query(&mut r),
+                (_, schema) => generate::query(&mut r, schema.as_ref().unwrap()),
+            };
             let (a, b) = sides.ask(&q).await;
+            let c = sides.bare.ask(&q).await;
+            if !itself && differ(&c, &b) {
+                let mut now = seen.lock().unwrap();
+                now.own += 1;
+                let many = now.own > 6;
+                drop(now);
+                if !many {
+                    sides.own = true;
+                    let (setup, q) = minimise(&mut sides, &done, q.clone(), false).await;
+                    let (c, b) = sides.ask(&q).await;
+                    sides.own = false;
+                    println!("-- seed {seed}: OURS DIFFERS WITH ITSELF\n{};\n{};\n-- without indexes: {c:?}\n-- with: {b:?}\n", setup.join(";\n"), q.sql);
+                    sides.set_up(&done).await;
+                }
+            }
             if let Answer::Error(code, text) = &a {
                 let mut seen = seen.lock().unwrap();
                 seen.refused.entry(*code).or_insert_with(|| (0, format!("{text}\n    {}", q.sql))).0 += 1;
@@ -317,7 +353,7 @@ async fn work(mut sides: Sides, mut seed: u64, step: u64, until: Instant, itself
                 }
             }
             if q.write {
-                if a != b {
+                if a != b || c != b {
                     break; // Their data isn't the same any more.
                 }
                 if matches!(a, Answer::Rows(_)) {
@@ -329,12 +365,19 @@ async fn work(mut sides: Sides, mut seed: u64, step: u64, until: Instant, itself
     }
 }
 
+#[test]
+fn only_secondary_indexes_are_left_out() {
+    let sql = "CREATE TABLE t (id INT, a TEXT, PRIMARY KEY (id), UNIQUE KEY (id, a(3)), KEY (a(8) DESC, id), KEY (id)) COLLATE x";
+    assert_eq!(usual::bare(sql), "CREATE TABLE t (id INT, a TEXT, PRIMARY KEY (id), UNIQUE KEY (id, a(3))) COLLATE x");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn random_queries_have_the_real_servers_answers() {
     let Ok(urls) = std::env::var("ROLL_RANDOM_URL") else { return };
     let number = |name: &str, or: u64| std::env::var(name).map_or(or, |v| v.parse().expect("a number"));
     let other = std::env::var("ROLL_RANDOM_OTHER").ok();
     let itself = other.is_none();
+    let usual = std::env::var("ROLL_RANDOM_USUAL").is_ok();
     let (seed, workers) = (number("ROLL_RANDOM_SEED", 1), number("ROLL_RANDOM_WORKERS", 4));
     let until = Instant::now() + Duration::from_secs(number("ROLL_RANDOM_SECS", 30));
     let seen: Arc<Mutex<Seen>> = Arc::default();
@@ -345,16 +388,18 @@ async fn random_queries_have_the_real_servers_answers() {
             real: Side::open(url, format!("roll_random_a{n}")).await,
             plain: Side::open(url, format!("roll_random_a{n}")).await,
             other: Side::open(other.as_deref().unwrap_or(url), format!("roll_random_b{n}")).await,
+            bare: Side::open(other.as_deref().unwrap_or(url), format!("roll_random_c{n}")).await,
+            own: false,
         };
         let same = if itself { &mut sides.other } else { &mut sides.plain };
         let said = same.session.quiet(PLAIN, true).await;
         assert!(said.starts_with("  ok"), "{said}");
-        all.push(work(sides, seed + n, workers, until, itself, seen.clone()));
+        all.push(work(sides, seed + n, workers, until, itself, usual, seen.clone()));
     }
     // (What they wait for are the servers.)
     futures::future::join_all(all).await;
     let seen = seen.lock().unwrap();
-    println!("{} statements, {} differences, {} where MySQL differs with itself", seen.asked, seen.found, seen.unsure);
+    println!("{} statements, {} differences, {} where MySQL differs with itself, {} where ours does without its indexes", seen.asked, seen.found, seen.unsure, seen.own);
     let mut known: Vec<_> = seen.known.iter().collect();
     known.sort_by_key(|(_, n)| std::cmp::Reverse(**n));
     for (class, n) in known {
@@ -365,5 +410,5 @@ async fn random_queries_have_the_real_servers_answers() {
         println!("  {n} x {code}: {text}");
     }
     assert_eq!(seen.unread, 0, "statements the parser refuses");
-    assert!(itself || seen.found == 0, "{} differences", seen.found);
+    assert!(itself || seen.found + seen.own == 0, "{} differences", seen.found);
 }

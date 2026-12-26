@@ -30,7 +30,8 @@ try:
          {"source-table": pe, "filter": ["and", ["contains", f("people", "name"), "a", {"case-sensitive": False}], ["not-null", f("people", "born")]], "order-by": [["desc", f("people", "score")]], "limit": 5}, {"source-table": o, "filter": ["time-interval", f("orders", "at"), -30, "day"]}, {"source-table": o, "aggregation": [["count"]], "breakout": [f("orders", "total", binning={"strategy": "num-bins", "num-bins": 10})]}]
     Q += [{"source-table": o, "aggregation": [["count"]], "breakout": [f("orders", "at", **{"temporal-unit": n})]} for n in ("day", "week", "quarter", "year", "hour-of-day", "day-of-week", "month-of-year", "minute")]
     for q in Q:
-        r = api("POST", "/dataset", {"database": db, "type": "query", "query": q}); print(r.get("status"), r.get("row_count"), (r.get("error") or "")[:200])
-    r = api("POST", "/dataset", {"database": db, "type": "native", "native": {"query": "SELECT city, COUNT(*) FROM people GROUP BY city"}}); print(r.get("status"))
+        r = api("POST", "/dataset", {"database": db, "type": "query", "query": q}); print(r.get("status"), r.get("row_count"), (r.get("error") or "")[:200], json.dumps(r.get("data", {}).get("rows"))[:600])
+    r = api("POST", "/dataset", {"database": db, "type": "native", "native": {"query": "SELECT city, COUNT(*) FROM people GROUP BY city"}}); print(r.get("status"), json.dumps(r.get("data", {}).get("rows")))
+    print(sorted((x["name"], f["name"], f["base_type"], f["semantic_type"], f["database_type"]) for x in m["tables"] for f in x["fields"]))
     api("GET", f"/field/{F[('people', 'city')]}/values"); print("OK")
 finally: p.terminate(); p.wait(90)
