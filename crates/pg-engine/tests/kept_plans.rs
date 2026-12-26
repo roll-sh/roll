@@ -964,8 +964,10 @@ fn kept_bindings_and_templates_stay_beside_ddl_that_is_not_theirs() {
     let mut a = engine_session(open_store(dir.path()), "kept");
     let mut b = Session::new(SessionState::new(a.state.db.clone(), a.state.cluster.clone(), "postgres", 4246));
     b.query("CREATE TABLE t (id int PRIMARY KEY, v int NOT NULL); INSERT INTO t SELECT g, g FROM generate_series(1, 50) g; CREATE TABLE other (i int)").unwrap();
+    // (A session's first one makes its schema, which any plan may rest on.)
+    b.query("CREATE TEMP TABLE tmp (i int); DROP TABLE tmp").unwrap();
     let (sel, upd) = ("SELECT v FROM t WHERE id = $1", "UPDATE t SET v = v + 1 WHERE id = $1");
-    let mut round = |a: &mut Session, i: i32| {
+    let round = |a: &mut Session, i: i32| {
         let id = i.to_string();
         let v = ext(a, "", sel, &[Some(&id)]).unwrap();
         ext(a, "", upd, &[Some(&id)]).unwrap();
