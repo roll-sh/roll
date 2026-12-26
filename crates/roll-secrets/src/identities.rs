@@ -499,8 +499,11 @@ impl Secrets {
                 return Err(bad(format!("a project has at most {IDENTITIES_MAX} identities")));
             }
             if let Some(envs) = &i.environments {
-                for e in envs {
-                    crate::envs::by_slug(c, project, e)?;
+                // `preview` stands for every preview's own environment, there now or not.
+                for e in envs.iter().filter(|e| *e != crate::access::PREVIEW) {
+                    if crate::envs::by_slug(c, project, e)?.kind == crate::envs::Kind::Ephemeral {
+                        return Err(bad(format!("{e} is a preview's environment, and a rule naming it matches nothing: name \"preview\", which stands for all of them")));
+                    }
                 }
             }
             let kind = i.kind.stored();

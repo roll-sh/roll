@@ -105,7 +105,7 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
         // A person's own clusters stay theirs beside their projects (docs/members.md): their
         // session reaches each, and their tokens within it.
         let s3 = search.clone();
-        r.owned_fn("search", move |user: &str| s3.store.owned_ids(user).unwrap_or_default());
+        r.owned_fn("search", move |user: &str| s3.store.owned_ids(user).map_err(|e| e.to_string()));
         // And who owns one, for "who can" (roll_access::reach).
         let s4 = search.clone();
         r.owner_fn("search", move |id: &str| s4.store.owner_of(id).ok().flatten().flatten());

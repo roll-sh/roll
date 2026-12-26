@@ -2424,6 +2424,10 @@ environment is a first-class kind, built to be cheap:
   one). An unchanged value is no change, so ensuring what's there records nothing (`change: null`).
   Its kind, base and trust aren't changed in place: 409 `mismatch`, delete it and ensure it again.
   previews' reconcile loop and apps' environments are each one call.
+- To a rule (a token's, a member's, a machine identity's `environments`) it's `preview`, whatever its
+  slug: `["preview"]` reaches every ephemeral environment's own keys, and `pv-12` or `pv-*` none. What
+  shows through from the base needs a rule on the base too. An identity naming one by its slug is
+  refused (400).
 - It is **untrusted** unless made with `"trusted": true` (which needs `admin` on its base): it
   runs a change's code, so reading it never reaches a protected environment (its base, an import, a
   reference), whoever reads it. A preview of a same-repo change in a project that allows it is made

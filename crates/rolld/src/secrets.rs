@@ -2403,6 +2403,11 @@ impl People {
         let id = ws.org(roll_workspace::Scope::All, org).ok()?.code_owner?;
         self.code.as_ref()?.db.owner_by_id(&id).ok()??.name.into()
     }
+
+    /// The person behind `user`, for what's theirs.
+    fn holder(&self, user: &str) -> roll_workspace::Result<Option<roll_secrets::Person>> {
+        roll_secrets::People::person(self, user).map_err(|e| roll_workspace::Error::Internal(format!("who {user} is: {e}")))
+    }
 }
 
 impl roll_secrets::People for People {
@@ -2503,30 +2508,46 @@ impl roll_workspace::People for People {
     }
 }
 
+/// Whose a search cluster is couldn't be read.
+fn whose_unread(r#ref: &str, e: impl std::fmt::Display) -> roll_workspace::Error {
+    roll_workspace::Error::Internal(format!("whose {ref} is: {e}"))
+}
+
 /// What of a person's canvas is theirs: everything for an admin; a repo under their roll code
 /// owner; a search cluster they own; nothing else until each product says who owns its resources.
 /// A failed lookup is a no.
 impl roll_workspace::Owners for People {
     fn trusts(&self, user: &str, kind: roll_workspace::Kind, r#ref: &str) -> bool {
-        // An org's projects stand for its own repos (docs/orgs.md).
-        if user.starts_with(roll_auth::roles::ORG_PREFIX) {
-            return kind == roll_workspace::Kind::Repo && roll_secrets::access::owns_repo(self.org_code_owner(user).as_deref(), r#ref);
-        }
-        let Ok(Some(p)) = roll_secrets::People::person(self, user) else { return false };
-        p.admin || self.owns(user, kind, r#ref)
+        self.trusts_read(user, kind, r#ref).unwrap_or(false)
     }
 
     /// Theirs whatever their account is: an admin account added as an owner of someone else's
     /// project adds only what's its own (docs/members.md, "The canvas rule").
     fn owns(&self, user: &str, kind: roll_workspace::Kind, r#ref: &str) -> bool {
-        let Ok(Some(p)) = roll_secrets::People::person(self, user) else { return false };
-        match kind {
+        self.owns_read(user, kind, r#ref).unwrap_or(false)
+    }
+
+    fn trusts_read(&self, user: &str, kind: roll_workspace::Kind, r#ref: &str) -> roll_workspace::Result<bool> {
+        // An org's projects stand for its own repos (docs/orgs.md).
+        if user.starts_with(roll_auth::roles::ORG_PREFIX) {
+            return Ok(kind == roll_workspace::Kind::Repo && roll_secrets::access::owns_repo(self.org_code_owner(user).as_deref(), r#ref));
+        }
+        let Some(p) = self.holder(user)? else { return Ok(false) };
+        Ok(p.admin || self.owns_read(user, kind, r#ref)?)
+    }
+
+    fn owns_read(&self, user: &str, kind: roll_workspace::Kind, r#ref: &str) -> roll_workspace::Result<bool> {
+        let Some(p) = self.holder(user)? else { return Ok(false) };
+        Ok(match kind {
             roll_workspace::Kind::Repo => roll_secrets::access::owns_repo(p.code_owner.as_deref(), r#ref),
             // By its id only (`Workspace::owned_by` resolves a name first): a name a canvas or a
             // consumer passes could be another cluster's by now.
-            roll_workspace::Kind::Search => self.search.as_ref().is_some_and(|s| matches!(s.store.id_of(r#ref), Ok(Some(id)) if id == r#ref) && matches!(s.store.owner_of(r#ref), Ok(Some(Some(o))) if o == user)),
+            roll_workspace::Kind::Search => {
+                let s = self.search.as_ref().ok_or_else(|| whose_unread(r#ref, "roll search isn't on this node"))?;
+                s.store.id_of(r#ref).map_err(|e| whose_unread(r#ref, e))?.as_deref() == Some(r#ref) && s.store.owner_of(r#ref).map_err(|e| whose_unread(r#ref, e))?.flatten().as_deref() == Some(user)
+            }
             _ => false,
-        }
+        })
     }
 
     /// A search cluster is kept by its id (a name is resolved; a later cluster could take it). A
@@ -2543,10 +2564,15 @@ impl roll_workspace::Owners for People {
     /// restoring (a deleted one's kept home trusts nothing either). A node that can't read it says
     /// so (a move then waits for one that can).
     fn has_person_owner(&self, kind: roll_workspace::Kind, r#ref: &str) -> bool {
-        match kind {
-            roll_workspace::Kind::Search => self.search.as_ref().is_none_or(|s| !matches!(s.store.owner_and_made(r#ref), Ok(None | Some((None, _, _))))),
-            _ => false,
+        self.has_person_owner_read(kind, r#ref).unwrap_or(true)
+    }
+
+    fn has_person_owner_read(&self, kind: roll_workspace::Kind, r#ref: &str) -> roll_workspace::Result<bool> {
+        if kind != roll_workspace::Kind::Search {
+            return Ok(false);
         }
+        let s = self.search.as_ref().ok_or_else(|| whose_unread(r#ref, "roll search isn't on this node"))?;
+        Ok(matches!(s.store.owner_and_made(r#ref).map_err(|e| whose_unread(r#ref, e))?, Some((Some(_), ..))))
     }
 }
 
@@ -3957,11 +3983,11 @@ impl roll_secrets::Workloads for Workloads {
         scope.outcome(&roll_auth::scope::Target::One(r), action) == roll_auth::scope::Outcome::Allow
     }
 
-    fn person_reaches(&self, user: &str, product: &str, kind: &str, id: &str, action: roll_auth::scope::Action) -> bool {
+    fn person_reaches(&self, user: &str, product: &str, kind: &str, id: &str, action: roll_auth::scope::Action) -> Result<bool, String> {
         self.0.person_reaches(user, product, kind, id, action)
     }
 
-    fn token_reaches(&self, grant: &str, product: &str, kind: &str, id: &str, action: roll_auth::scope::Action) -> bool {
+    fn token_reaches(&self, grant: &str, product: &str, kind: &str, id: &str, action: roll_auth::scope::Action) -> Result<bool, String> {
         self.0.grant_reaches(grant, product, kind, id, action)
     }
 

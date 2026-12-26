@@ -27,6 +27,7 @@ pub mod evaluate;
 pub mod flow;
 pub mod leaks;
 pub mod members;
+mod never_match;
 pub mod event_subs;
 pub mod events_key;
 pub mod oauth;
@@ -409,9 +410,10 @@ pub trait Resolver: Send + Sync + 'static {
         None
     }
     /// The workspace projects a resource of this workspace kind is in.
-    fn projects_of(&self, workspace_kind: &str, r#ref: &str) -> Vec<String> {
+    /// `Err`: the lookup failed, which is never "in none".
+    fn projects_of(&self, workspace_kind: &str, r#ref: &str) -> std::result::Result<Vec<String>, String> {
         let _ = (workspace_kind, r#ref);
-        Vec::new()
+        Ok(Vec::new())
     }
     /// Put a newly created resource in a workspace project.
     fn place(&self, project: &str, workspace_kind: &str, r#ref: &str) -> Result<()> {
@@ -435,9 +437,9 @@ pub struct Resolved {
 pub struct WorkspaceResolver(pub Arc<roll_workspace::Workspace>);
 
 impl Resolver for WorkspaceResolver {
-    fn projects_of(&self, workspace_kind: &str, r#ref: &str) -> Vec<String> {
+    fn projects_of(&self, workspace_kind: &str, r#ref: &str) -> std::result::Result<Vec<String>, String> {
         let on = if workspace_kind == roll_workspace::Kind::Repo.as_str() { self.0.projects_of_repo(r#ref) } else { self.0.projects_of(workspace_kind, r#ref) };
-        on.unwrap_or_default()
+        on.map_err(|e| e.to_string())
     }
 
     fn place(&self, project: &str, workspace_kind: &str, r#ref: &str) -> Result<()> {
@@ -533,12 +535,22 @@ pub type WholeProtectedFn = Arc<dyn Fn(&str) -> std::result::Result<Option<bool>
 /// The workspace project `product`'s resource `id` is in (`None`: not known, or gone).
 pub type ProjectFn = Arc<dyn Fn(&str) -> std::result::Result<Option<String>, String> + Send + Sync>;
 
+/// What a lookup about `product`'s resource `id` said. One that failed says nothing and sets
+/// `unread`: it's unknown, never a no.
+fn known<T: Default, E: std::fmt::Display>(looked: std::result::Result<T, E>, unread: &mut bool, what: &str, product: &str, id: &str) -> T {
+    looked.unwrap_or_else(|e| {
+        tracing::warn!(product, resource = %id, error = %e, "access: {what} couldn't be read");
+        *unread = true;
+        T::default()
+    })
+}
+
 /// Workspace projects' trust bases read for one request ([`Access::resource_with`]).
 #[derive(Default)]
-pub struct TrustMemo(HashMap<String, Option<roll_workspace::TrustBasis>>);
+pub struct TrustMemo(HashMap<String, std::result::Result<Option<roll_workspace::TrustBasis>, String>>);
 
-/// The ids of `product`'s resources the person `user` (`usr_…`) owns.
-pub type OwnedFn = Arc<dyn Fn(&str) -> Vec<String> + Send + Sync>;
+/// The ids of `product`'s resources the person `user` (`usr_…`) owns. `Err`: the lookup failed.
+pub type OwnedFn = Arc<dyn Fn(&str) -> std::result::Result<Vec<String>, String> + Send + Sync>;
 
 /// The person (`usr_…`) who owns `product`'s resource `id` (`None`: nobody, or not known).
 pub type OwnerFn = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
@@ -559,8 +571,8 @@ impl Resolvers {
         self.by_kind.get(kind)?.resolve(kind, id)
     }
 
-    pub fn projects_of(&self, workspace_kind: &str, r#ref: &str) -> Vec<String> {
-        self.workspace.as_ref().map(|w| w.projects_of(workspace_kind, r#ref)).unwrap_or_default()
+    pub fn projects_of(&self, workspace_kind: &str, r#ref: &str) -> std::result::Result<Vec<String>, String> {
+        self.workspace.as_ref().map_or_else(|| Ok(Vec::new()), |w| w.projects_of(workspace_kind, r#ref))
     }
 
     /// What storage says its default account's id is ([`Resolvers::default_account`]).
@@ -633,7 +645,7 @@ impl Resolvers {
     /// Register the resources of `product` a person owns themselves: `f(user)`. A person's grant
     /// (their session, and within it their tokens) reaches each of them with every action, as their
     /// own did before members (docs/members.md, "search").
-    pub fn owned_fn(&mut self, product: &'static str, f: impl Fn(&str) -> Vec<String> + Send + Sync + 'static) {
+    pub fn owned_fn(&mut self, product: &'static str, f: impl Fn(&str) -> std::result::Result<Vec<String>, String> + Send + Sync + 'static) {
         self.owned.insert(product, Arc::new(f));
     }
 
@@ -1148,25 +1160,28 @@ impl Access {
         if let Some(what) = kind.strip_prefix("tasks-") {
             return Resource { product: product.into(), id: Some(format!("{what}:{id}")), ..Default::default() };
         }
+        // A failed lookup is unknown, never "in no project" ([`roll_auth::scope::Resource::unread`]).
+        let mut unread = false;
         // An MCP upstream by its id or its name: the registry is this store's own (upstreams.rs),
         // so no product resolves it. One that isn't there keeps the name the path gave it. It's in
         // the project it's at home in, and only that one: a canvas it was dropped on proves nothing
-        // (docs/members.md, "The canvas rule"), and a home that can't be read is no project's.
+        // (docs/members.md, "The canvas rule").
         if kind == upstreams::KIND {
-            let id = self.upstream_id(id).ok().flatten().unwrap_or_else(|| id.to_string());
-            let project = self.upstream_home(&id).ok().flatten();
-            return Resource { product: product.into(), id: Some(id), project, ..Default::default() };
+            let named = known(self.upstream_id(id), &mut unread, "which upstream it is", product, id);
+            let id = named.unwrap_or_else(|| id.to_string());
+            let project = known(self.upstream_home(&id), &mut unread, "the project it's in", product, &id);
+            return Resource { product: product.into(), id: Some(id), project, unread, ..Default::default() };
         }
         // An org (docs/orgs.md) by its id, its name or a name it had: it's in itself, as a project
         // is, and its members' rules name it (`roll_auth::roles::ORG_PREFIX`). One that isn't
         // there keeps the name the path gave it.
         if kind == "org" {
-            let id = self.workspace.get().and_then(|w| w.org_id(id).ok().flatten()).unwrap_or_else(|| id.to_string());
-            return Resource { product: product.into(), id: Some(id.clone()), project: Some(id), ..Default::default() };
+            let named = known(self.workspace.get().map_or(Ok(None), |w| w.org_id(id)), &mut unread, "which org it is", product, id);
+            let id = named.unwrap_or_else(|| id.to_string());
+            return Resource { product: product.into(), id: Some(id.clone()), project: Some(id), unread, ..Default::default() };
         }
         let resolved = self.resolvers.resolve(kind, id);
         let id = resolved.as_ref().map_or_else(|| id.to_string(), |r| r.id.clone());
-        let mut unread = false;
         // A workspace project (kind `project`) is in itself, and so is what a product keeps per
         // workspace project (secrets' environments, previews' settings): their routes name it.
         let mut projects = if kind == "project" {
@@ -1182,16 +1197,16 @@ impl Access {
             }).into_iter().collect()
         } else {
             let wk = catalog::workspace_kind(product);
-            let mut on = wk.map(|wk| self.resolvers.projects_of(wk, &id)).unwrap_or_default();
+            let on = wk.map_or_else(|| Ok(Vec::new()), |wk| self.resolvers.projects_of(wk, &id));
+            let mut on = known(on, &mut unread, "the projects it's in", product, &id);
             if let (true, Some(wk)) = (person && roll_auth::roles::MEMBER_PRODUCTS.contains(&product), wk) {
                 // A database is a person's only through its home (docs/members.md), as an MCP
                 // upstream is, canvas or not: an operator's project trusts its whole canvas, and
                 // every database the operator ever dropped there would otherwise be its members'.
-                // A home that can't be read is none.
                 if DATABASES.contains(&product) {
-                    on = self.home_of(wk, &id).into_iter().collect();
+                    on = known(self.home_of(wk, &id), &mut unread, "the project it's at home in", product, &id).into_iter().collect();
                 }
-                on.retain(|p| self.trusts(p, wk, &id, memo));
+                on.retain(|p| known(self.trusts(p, wk, &id, memo), &mut unread, "whether its project stands for it", product, &id));
             }
             on
         };
@@ -1208,35 +1223,53 @@ impl Access {
         Resource { product: product.into(), id: Some(id), also_id, project, also_in: projects, environment: resolved.and_then(|r| r.environment), protected, unread, ..Default::default() }
     }
 
-    /// The workspace project `workspace_kind ref` is at home in, if it has one it can read.
-    fn home_of(&self, workspace_kind: &str, r#ref: &str) -> Option<String> {
-        let (ws, kind) = (self.workspace.get()?, roll_workspace::Kind::parse(workspace_kind).ok()?);
-        ws.home_of(kind, r#ref).ok().flatten()
+    /// The workspace project `workspace_kind ref` is at home in, if it has one. `Err`: the lookup
+    /// failed.
+    fn home_of(&self, workspace_kind: &str, r#ref: &str) -> std::result::Result<Option<String>, String> {
+        let (Some(ws), Ok(kind)) = (self.workspace.get(), roll_workspace::Kind::parse(workspace_kind)) else { return Ok(None) };
+        ws.home_of(kind, r#ref).map_err(|e| e.to_string())
     }
 
     /// Whether workspace project `project` stands for `kind ref` (`Workspace::trusts`), its basis
-    /// read once per `memo`. No workspace, or a failed lookup, is a no.
-    fn trusts(&self, project: &str, workspace_kind: &str, r#ref: &str, memo: &mut TrustMemo) -> bool {
-        let (Some(ws), Ok(kind)) = (self.workspace.get(), roll_workspace::Kind::parse(workspace_kind)) else { return false };
-        let basis = memo.0.entry(project.to_string()).or_insert_with(|| ws.trust_basis(project).ok().flatten());
-        basis.as_ref().is_some_and(|b| ws.trusts_on(project, b, kind, r#ref))
+    /// read once per `memo`. No workspace is a no; `Err`: the project, or whose the resource is,
+    /// couldn't be read.
+    fn trusts(&self, project: &str, workspace_kind: &str, r#ref: &str, memo: &mut TrustMemo) -> std::result::Result<bool, String> {
+        let (Some(ws), Ok(kind)) = (self.workspace.get(), roll_workspace::Kind::parse(workspace_kind)) else { return Ok(false) };
+        let basis = memo.0.entry(project.to_string()).or_insert_with(|| ws.trust_basis(project).map_err(|e| e.to_string()));
+        basis.as_ref().map_err(String::clone)?.as_ref().map_or(Ok(false), |b| ws.trusts_on_read(project, b, kind, r#ref).map_err(|e| e.to_string()))
     }
 
     /// Whether person `user`, as they are now, may `action` `product`'s resource `id`: they can still
     /// sign in, and their grant (their memberships' rules and what they own of the product, or
     /// everything for an admin account) allows it, resolved as a person's request is. What a
     /// person set up that acts later (a search cluster's remote link) acts only while this holds.
+    /// `Err`: a lookup failed and what could be read doesn't allow it, which is no answer: the
+    /// caller decides what it does without one, and never ends for good what it can't make again.
     /// Blocking; never cached.
-    pub fn person_reaches(&self, user: &str, product: &str, kind: &str, id: &str, action: Action) -> bool {
-        let Some(people) = self.people.get() else { return false };
-        let Ok(Some(p)) = people.person_now(user) else { return false };
+    pub fn person_reaches(&self, user: &str, product: &str, kind: &str, id: &str, action: Action) -> std::result::Result<bool, String> {
+        let Some(people) = self.people.get() else { return Ok(false) };
+        let Some(p) = people.person_now(user)? else { return Ok(false) };
         if p.admin {
-            return true;
+            return Ok(true);
         }
-        let Ok(g) = self.session_grant(user, None) else { return false };
-        let mut scope = (*g.scope).clone();
-        scope.0.extend(self.own_rule(product, user));
-        scope.outcome(&roll_auth::scope::Target::One(self.resource_as(true, product, kind, id)), action) == roll_auth::scope::Outcome::Allow
+        let mut scope = (*self.session_grant(user, None).map_err(|e| e.to_string())?.scope).clone();
+        let own = self.try_own_rule(product, user).map(|r| scope.0.extend(r));
+        let reaches = self.allowed(&scope, self.resource_as(true, product, kind, id), action)?;
+        if !reaches {
+            own?;
+        }
+        Ok(reaches)
+    }
+
+    /// Whether `scope` allows `action` on `resource`, an `ask` being a no. `Err`: it doesn't, and a
+    /// lookup behind the resource failed.
+    fn allowed(&self, scope: &roll_auth::scope::Scope, resource: Resource, action: Action) -> std::result::Result<bool, String> {
+        let unread = resource.unread;
+        match scope.outcome(&roll_auth::scope::Target::One(resource), action) {
+            roll_auth::scope::Outcome::Allow => Ok(true),
+            _ if unread => Err("where the resource belongs couldn't be read".into()),
+            _ => Ok(false),
+        }
     }
 
     /// Whether grant `g` is honoured now, as the gate decides it for every request: usable (not
@@ -1251,11 +1284,18 @@ impl Access {
     /// `action` `product`'s resource `id`: the gate would honour it ([`Access::standing`]) and its
     /// rules allow it, an `ask` being a no. What such a token set up that acts later (a search
     /// alert rule) acts only while this holds, so a token revoked, expired or idle stops it at
-    /// once. Blocking; never cached.
-    pub fn grant_reaches(&self, grant: &str, product: &str, kind: &str, id: &str, action: Action) -> bool {
-        let Ok(g) = self.store.get(grant) else { return false };
+    /// once. `Err`: as [`Access::person_reaches`]. Blocking; never cached.
+    pub fn grant_reaches(&self, grant: &str, product: &str, kind: &str, id: &str, action: Action) -> std::result::Result<bool, String> {
+        let g = match self.store.get(grant) {
+            Ok(g) => g,
+            Err(Error::NotFound(_)) => return Ok(false),
+            Err(e) => return Err(e.to_string()),
+        };
         let now = code_sql::now_ms();
-        g.user.is_none() && self.standing(&g, now) == Standing::Honoured && g.rules.at(now).outcome(&roll_auth::scope::Target::One(self.resource_as(false, product, kind, id)), action) == roll_auth::scope::Outcome::Allow
+        if g.user.is_some() || self.standing(&g, now) != Standing::Honoured {
+            return Ok(false);
+        }
+        self.allowed(&g.rules.at(now), self.resource_as(false, product, kind, id), action)
     }
 
     /// Whether who roll acts for in process may make `method path` now, as the gate would decide
@@ -1339,18 +1379,24 @@ impl Access {
     }
 
     /// The rule a person's grant gets for what they own of `product` (`Resolvers::owned_fn`):
-    /// every action on each, by id. `None`: the product registers none, or they own nothing.
+    /// every action on each, by id. `None`: the product registers none, they own nothing, or it
+    /// couldn't be read.
     pub fn own_rule(&self, product: &str, user: &str) -> Option<roll_auth::scope::Rule> {
+        self.try_own_rule(product, user).ok().flatten()
+    }
+
+    /// [`Access::own_rule`]. `Err`: what they own couldn't be read.
+    fn try_own_rule(&self, product: &str, user: &str) -> std::result::Result<Option<roll_auth::scope::Rule>, String> {
         use roll_auth::scope::{Action, Effect, Resources, Rule, Selector};
         if product == "mcp" {
-            return self.open_upstreams_rule(user);
+            return self.open_upstreams_rule(user).map_err(|e| e.to_string());
         }
-        let ids = self.resolvers.owned.get(product).map(|f| f(user)).unwrap_or_default();
+        let ids = self.resolvers.owned.get(product).map_or_else(|| Ok(Vec::new()), |f| f(user))?;
         if ids.is_empty() {
-            return None;
+            return Ok(None);
         }
         let resources = Resources::Some(ids.into_iter().map(|id| Selector::Id { id, index: None }).collect());
-        Some(Rule { product: product.into(), resources, environments: None, paths: None, unprotected: false, keys: None, hours: None, quota: None, within: None, actions: Action::ALL.iter().map(|a| (*a, Effect::Allow)).collect() })
+        Ok(Some(Rule { product: product.into(), resources, environments: None, paths: None, unprotected: false, keys: None, hours: None, quota: None, within: None, actions: Action::ALL.iter().map(|a| (*a, Effect::Allow)).collect() }))
     }
 }
 
@@ -1365,16 +1411,16 @@ impl Access {
     /// sign-in"), to read and to call its tools at whatever action they were pinned with. Never
     /// `admin` (the registry is the operator's) and never a `shared` one (its credential is the
     /// operator's). And `user`'s own upstreams (docs/mcp.md, "A person's own connections"), the
-    /// same way: theirs alone. `None`: there's none, or the registry can't be read.
-    fn open_upstreams_rule(&self, user: &str) -> Option<roll_auth::scope::Rule> {
+    /// same way: theirs alone. `None`: there's none.
+    fn open_upstreams_rule(&self, user: &str) -> Result<Option<roll_auth::scope::Rule>> {
         use roll_auth::scope::{Action, Effect, Resources, Rule, Selector};
-        let ids: Vec<String> = self.upstreams().ok()?.into_iter().filter(|u| u.auth == upstreams::Auth::Oauth && (u.deployment_wide() || (!user.is_empty() && u.personal_to(user)))).map(|u| u.id).collect();
+        let ids: Vec<String> = self.upstreams()?.into_iter().filter(|u| u.auth == upstreams::Auth::Oauth && (u.deployment_wide() || (!user.is_empty() && u.personal_to(user)))).map(|u| u.id).collect();
         if ids.is_empty() {
-            return None;
+            return Ok(None);
         }
         let resources = Resources::Some(ids.into_iter().map(|id| Selector::Id { id, index: None }).collect());
         let actions = [Action::Read, Action::Write, Action::Delete].into_iter().map(|a| (a, Effect::Allow)).collect();
-        Some(Rule { product: "mcp".into(), resources, environments: None, paths: None, unprotected: false, keys: None, hours: None, quota: None, within: None, actions })
+        Ok(Some(Rule { product: "mcp".into(), resources, environments: None, paths: None, unprotected: false, keys: None, hours: None, quota: None, within: None, actions }))
     }
 
     /// The live tokens and connections with a rule that names `product`'s resource `id` by its
@@ -2715,7 +2761,7 @@ pub struct ApprovalRule {
     /// The actions it's about (every action when left out).
     #[serde(default, skip_serializing_if = "no_actions")]
     pub actions: Actions,
-    /// The environments it's about (`pv-*` covers `pv-42`; all when left out). A request about no
+    /// The environments it's about (`eu-*` covers `eu-1`; all when left out). A request about no
     /// one environment is covered: the stricter reading.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub environments: Option<Vec<String>>,
@@ -2884,6 +2930,13 @@ impl Policy {
             .find_map(|(i, r)| r.problems(&format!("approval_rules[{i}]")))
             .or_else(|| self.agents_ask.iter().enumerate().find_map(|(i, r)| r.problems(&format!("agents_ask[{i}]"))))
             .or_else(|| self.never.iter().enumerate().find_map(|(i, n)| n.problems(&format!("never[{i}]"))))
+    }
+
+    /// Why a guardrail someone adds to `was` can't be: roll can't tell what it's limited to. One
+    /// that was there stays and holds whatever it might be about: only the operator's own token takes
+    /// a guardrail away, so an admin's other changes would be stuck behind it.
+    pub fn untold_guardrail(&self, was: &Policy) -> Option<String> {
+        self.never.iter().enumerate().filter(|(_, n)| !was.never.contains(n)).find_map(|(i, n)| n.untold_problem(&format!("never[{i}]")))
     }
 
     /// Whether `self` loosens `was`'s guardrails: an entry of `was` is gone or changed, or admins
@@ -3179,7 +3232,15 @@ impl roll_auth::Grants for Access {
     /// A person's session grant now (their memberships), for what they made that acts later:
     /// `None` once they can't sign in. Blocking; never cached.
     fn owner(&self, id: &str) -> Option<Option<String>> {
-        self.store.get(id).ok().map(|g| g.user)
+        self.try_owner(id).ok().flatten()
+    }
+
+    fn try_owner(&self, id: &str) -> std::result::Result<Option<Option<String>>, String> {
+        match self.store.get(id) {
+            Ok(g) => Ok(Some(g.user)),
+            Err(Error::NotFound(_)) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
     }
 
     fn try_grants_of(&self, user: &str) -> std::result::Result<Vec<String>, String> {

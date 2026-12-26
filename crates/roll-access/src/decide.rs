@@ -540,9 +540,13 @@ impl Access {
         let mut decided = if outcome == Outcome::Deny { None } else { decided_by(rule, &scope) };
         // The constraint sets the call's arguments missed that kept a stronger rule from deciding.
         let unmet = crate::decided::unmet(&scope, target, action, outcome);
+        if guard.unsure() && outcome != Outcome::Deny {
+            return Err(Error::Code(503, "unavailable", crate::guardrails::UNSURE.into()));
+        }
         if let Some((index, n)) = guard.hit() {
             let outside = crate::guardrails::outside(n, target);
             let missed = outside.as_ref().map(|u| format!(": {}", u.words())).unwrap_or_default();
+            let more = n.holds_more().map(|m| format!(". {m}")).unwrap_or_default();
             let mut guardrail = json!({ "index": index, "text": n.text(), "entry": n });
             if let Some(u) = &outside {
                 guardrail["unmet"] = json!(u);
@@ -554,7 +558,7 @@ impl Access {
                 action: Some(action),
                 route: Some(route),
                 rule: Some(crate::guardrails::decided(index, n, decided, outside)),
-                ..Decision::deny(format!("roll's policy refuses this for everyone (guardrail never[{index}], {}){missed}", n.text()))
+                ..Decision::deny(format!("roll's policy refuses this for everyone (guardrail never[{index}], {}){missed}{more}", n.text()))
             });
         }
         // Daily quotas, as the gate counts them for the day `at` is in (nothing is counted here): a

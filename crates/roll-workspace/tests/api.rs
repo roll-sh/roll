@@ -1071,6 +1071,53 @@ impl roll_workspace::Owners for OwnedByX {
     }
 }
 
+/// Nobody's account can be read just now, nor whether a search cluster is still a person's.
+struct Unread;
+
+impl roll_workspace::Owners for Unread {
+    fn trusts(&self, _: &str, _: roll_workspace::Kind, _: &str) -> bool {
+        false
+    }
+    fn owns(&self, _: &str, _: roll_workspace::Kind, _: &str) -> bool {
+        false
+    }
+    fn trusts_read(&self, user: &str, kind: roll_workspace::Kind, _: &str) -> roll_workspace::Result<bool> {
+        match kind {
+            roll_workspace::Kind::Search => Ok(false),
+            _ => Err(roll_workspace::Error::Internal(format!("who {user} is can't be read"))),
+        }
+    }
+    fn has_person_owner_read(&self, kind: roll_workspace::Kind, r#ref: &str) -> roll_workspace::Result<bool> {
+        match kind {
+            roll_workspace::Kind::Search => Err(roll_workspace::Error::Internal(format!("whose {ref} is can't be read"))),
+            _ => Ok(false),
+        }
+    }
+}
+
+/// Whether a project stands for a resource, for who acts on a no (roll apps' links): an owner's
+/// account that can't be read is an error, never a no, and a home answers without it, unless
+/// whether its resource is still a person's can't be read. A project that's gone is a no only once
+/// the resource is at home in another.
+#[tokio::test]
+async fn a_no_is_told_from_no_answer_to_what_a_project_stands_for() {
+    use roll_workspace::Kind;
+    let api = Api::new();
+    let [f, g] = ["f", "g"].map(|n| api.ws.create("usr_ada", n, "", None).unwrap().id);
+    let home = |p: &str| api.ws.set_home(&roll_workspace::Actor::operator(), p, Kind::Postgres, "prj_1", false).unwrap();
+    home(&f);
+    api.ws.set_home(&roll_workspace::Actor::operator(), &f, Kind::Search, "cl_1", false).unwrap();
+    assert!(matches!((api.ws.trusts_read(&f, Kind::Postgres, "prj_1"), api.ws.trusts_read(&g, Kind::Postgres, "prj_1")), (Ok(true), Ok(false))));
+    api.ws.set_owners(std::sync::Arc::new(Unread));
+    assert!(api.ws.trusts_read(&f, Kind::Postgres, "prj_1").unwrap());
+    api.ws.trusts_read(&g, Kind::Postgres, "prj_1").unwrap_err();
+    assert!(!api.ws.trusts(&api.ws.get(roll_workspace::Scope::All, &g).unwrap(), Kind::Postgres, "prj_1"), "everyone else takes it for a no");
+    api.ws.trusts_read(&f, Kind::Search, "cl_1").unwrap_err();
+    assert!(!api.ws.trusts_read(&g, Kind::Search, "cl_1").unwrap(), "at home in another");
+    api.ws.trusts_read("wp_gone", Kind::Postgres, "prj_none").unwrap_err();
+    assert!(!api.ws.trusts_read("wp_gone", Kind::Postgres, "prj_1").unwrap());
+}
+
 /// roll-access as far as an invite's inviter goes: the operator's token `tok_ci`, every rule, until
 /// it's revoked.
 #[derive(Default)]

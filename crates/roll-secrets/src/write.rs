@@ -1492,11 +1492,11 @@ impl Secrets {
         let Some(asks) = self.links.get(&link.kind)?.link_asks(link) else { return Ok(true) };
         let Some(w) = &self.workloads else { return Ok(matches!(self.maker(by)?, crate::caller::Origin::Operator)) };
         let all = |f: &dyn Fn(roll_auth::scope::Action) -> bool| asks.actions.iter().all(|a| f(*a));
-        let person = |user: &str| all(&|a| w.person_reaches(user, asks.product, asks.kind, &link.r#ref, a));
+        let person = |user: &str| all(&|a| w.person_reaches(user, asks.product, asks.kind, &link.r#ref, a).unwrap_or(false));
         if let (Some(id), Some(grants)) = (by.strip_prefix("token:"), &self.grants) {
             return Ok(match grants.owner(id) {
                 Some(Some(user)) => person(&user),
-                Some(None) => all(&|a| w.token_reaches(id, asks.product, asks.kind, &link.r#ref, a)),
+                Some(None) => all(&|a| w.token_reaches(id, asks.product, asks.kind, &link.r#ref, a).unwrap_or(false)),
                 None => false,
             });
         }

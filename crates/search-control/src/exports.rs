@@ -107,6 +107,8 @@ pub const AUDIT_SETTLE_MS: i64 = 10 * 60_000;
 const TEST_EVERY_MS: i64 = 30_000;
 /// Why a stream is paused: whoever set the export may no longer administer the cluster.
 const MAKER_LOST: &str = "paused: whoever set the export may no longer administer the cluster";
+/// What a test says when that couldn't be looked up.
+const MAKER_UNREAD: &str = "roll couldn't look up whether whoever set the export may still administer the cluster: send the test again";
 /// The most of a pass one target takes (a send times out after 10 s, so a pass runs at most this
 /// and one send over).
 pub const TARGET_BUDGET: Duration = Duration::from_secs(45);
@@ -674,8 +676,21 @@ impl Control {
         };
         let maker = self.export_maker_may(&e.made_by, &c).await;
         if e.test_asked.is_some() {
-            self.send_test(&c, &e, &headers, maker).await;
+            let refused = match &maker {
+                Ok(true) => None,
+                Ok(false) => Some(MAKER_LOST),
+                Err(_) => Some(MAKER_UNREAD),
+            };
+            self.send_test(&c, &e, &headers, refused).await;
         }
+        // Not known: nothing is sent or written on this pass, and the next one asks again.
+        let maker = match maker {
+            Ok(may) => may,
+            Err(why) => {
+                tracing::warn!(cluster = c.name, target = e.name, error = why, "whether a search export's maker may still administer the cluster couldn't be looked up; the next pass asks again");
+                return;
+            }
+        };
         // Paused while its maker may not administer the cluster, going again once they may: on the
         // export, written only when it changes, so each stream keeps what it holds.
         let change = match (maker, &e.paused) {
@@ -724,18 +739,19 @@ impl Control {
         let _ = self.exports.makers.set(f);
     }
 
-    /// Whether `made_by` may still administer cluster `c`: the operator always.
-    async fn export_maker_may(&self, made_by: &str, c: &SearchCluster) -> bool {
+    /// Whether `made_by` may still administer cluster `c`: the operator always. `Err`: it couldn't
+    /// be looked up.
+    async fn export_maker_may(&self, made_by: &str, c: &SearchCluster) -> std::result::Result<bool, String> {
         use crate::alerts::{Maker, OPERATOR_TOKEN};
         if made_by == crate::remotes::OPERATOR {
-            return true;
+            return Ok(true);
         }
         match self.exports.makers.get() {
             Some(f) => {
                 let (f, maker, id) = (f.clone(), made_by.to_string(), c.id.clone());
-                tokio::task::spawn_blocking(move || f(maker.strip_prefix(OPERATOR_TOKEN).map_or(Maker::Person(&maker), Maker::Token), &id)).await.unwrap_or(false)
+                tokio::task::spawn_blocking(move || f(maker.strip_prefix(OPERATOR_TOKEN).map_or(Maker::Person(&maker), Maker::Token), &id)).await.map_err(|e| e.to_string())?
             }
-            None => !made_by.starts_with(OPERATOR_TOKEN) && c.owner.as_deref() == Some(made_by),
+            None => Ok(!made_by.starts_with(OPERATOR_TOKEN) && c.owner.as_deref() == Some(made_by)),
         }
     }
 
@@ -785,8 +801,8 @@ impl Control {
     }
 
     /// The test: one log record (or, to a target with no log stream, one metric point), sent,
-    /// and how it went recorded on the target.
-    async fn send_test(&self, c: &SearchCluster, e: &Row, headers: &std::result::Result<Headers, String>, maker: bool) {
+    /// and how it went recorded on the target. `refused`: why its maker's isn't sent.
+    async fn send_test(&self, c: &SearchCluster, e: &Row, headers: &std::result::Result<Headers, String>, refused: Option<&str>) {
         let at = self.store.db().now_ms().unwrap_or_else(|_| crate::meter::now_ms());
         let signal = e.test_signal();
         let body = if signal == Signal::Logs {
@@ -804,8 +820,8 @@ impl Control {
                   "gauge": { "dataPoints": [{ "timeUnixNano": roll_otlp::nanos(at), "asInt": "1" }] } },
             ] }] }] })
         };
-        let result = if !maker {
-            json!({ "at": at, "ok": false, "error": MAKER_LOST })
+        let result = if let Some(why) = refused {
+            json!({ "at": at, "ok": false, "error": why })
         } else {
             match e.encoding.encode(signal, &body) {
                 Err(why) => json!({ "at": at, "ok": false, "error": why }),

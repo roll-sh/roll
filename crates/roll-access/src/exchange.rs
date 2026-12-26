@@ -130,6 +130,9 @@ pub async fn exchange(a: Arc<Access>, headers: &HeaderMap, f: &HashMap<String, S
     if !problems.is_empty() {
         return Err(invalid(problems.join("; ")));
     }
+    if get("rules").is_some() {
+        crate::never_match::check(&rules, &parent.rules).map_err(|e| invalid(e.to_string()))?;
+    }
     if !parent.rules.covers(&rules) {
         return Err(Error::OAuth("invalid_scope", "a child's rules are within the subject token's: every rule must be within one of its own".into()));
     }

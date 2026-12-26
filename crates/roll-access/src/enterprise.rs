@@ -220,6 +220,7 @@ impl Access {
             return Err(Error::BadRequest("name: 1 to 100 characters".into()));
         }
         crate::store::check_rules(&rules)?;
+        crate::never_match::check(&rules, &Scope::default())?;
         if !metadata.is_empty() && jwk.is_some() {
             return Err(Error::BadRequest("an app named by its client metadata documents signs with their keys: leave public_jwk out".into()));
         }
@@ -278,6 +279,9 @@ impl Access {
         self.store.db.write(|c| {
             let mut e = read_enterprise(c)?;
             let app = e.apps.iter_mut().find(|a| a.client_id == client_id).ok_or_else(|| Error::NotFound(format!("no app {client_id}")))?;
+            if let Some(r) = &rules {
+                crate::never_match::check(r, &app.rules)?;
+            }
             if let Some(n) = name {
                 app.name = n.to_string();
             }
@@ -985,6 +989,7 @@ impl Access {
             return Err(Error::BadRequest(format!("{d} is a mail service anyone can sign up at: name your company's own domains")));
         }
         crate::store::check_rules(&rules)?;
+        crate::never_match::check(&rules, &Scope::default())?;
         let code = new_secret("rle_");
         let setup = EmaSetup { code: hash(&code), token: None, client_id: client_id.into(), redirect_uri: redirect_uri.into(), challenge: challenge.into(), domains, rules, by: by.into(), expires_at: code_sql::now_ms() + EMA_CODE_MS };
         self.store.db.write(|c| {

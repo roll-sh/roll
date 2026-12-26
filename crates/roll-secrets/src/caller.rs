@@ -371,7 +371,7 @@ impl Secrets {
         })
     }
 
-    /// Which environments are protected (a protection policy), for rules that leave them out.
+    /// Which environments are protected (a protection policy) and which are previews', for rules.
     pub(crate) fn protected(&self) -> crate::access::Protected {
         self.stand.protected()
     }

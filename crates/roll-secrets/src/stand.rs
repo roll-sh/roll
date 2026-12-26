@@ -20,11 +20,14 @@ pub(crate) struct Stand {
 }
 
 impl Stand {
-    /// Which environments are protected (a protection policy), for rules that leave them out.
+    /// Which environments are protected (a protection policy) and which are previews', for rules.
     pub(crate) fn protected(&self) -> crate::access::Protected {
         let db = self.db.clone();
         crate::access::Protected::of(move |project| {
-            let envs = db.query("SELECT slug, protected FROM environments WHERE project_id = ?", [project], |r| Ok((r.get(0)?, Some(r.get::<_, i64>(1)? != 0)))).ok()?;
+            let envs = db.query("SELECT slug, protected, kind FROM environments WHERE project_id = ?", [project], |r| {
+                Ok((r.get(0)?, Some(crate::access::Mark { protected: r.get::<_, i64>(1)? != 0, preview: r.get::<_, String>(2)? == "ephemeral" })))
+            });
+            let envs = envs.ok()?;
             Some(envs.into_iter().collect())
         })
     }

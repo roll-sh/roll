@@ -345,7 +345,7 @@ impl Gateway {
             return Err(Error::NotFound(format!("no upstream {} that takes a sign-in", up.name)));
         }
         let (a, u, id) = (self.access.clone(), user.to_string(), up.id.clone());
-        let reaches = blocking(move || Ok(a.person_reaches(&u, "mcp", upstreams::KIND, &id, Action::Read))).await?;
+        let reaches = blocking(move || Ok(a.person_reaches(&u, "mcp", upstreams::KIND, &id, Action::Read).unwrap_or(false))).await?;
         if reaches { Ok(()) } else { Err(Error::NotFound(format!("no upstream {} that takes a sign-in", up.name))) }
     }
 

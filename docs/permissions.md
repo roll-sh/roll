@@ -1026,7 +1026,9 @@ and **environment** where the product says (a secrets environment, an app enviro
   An entry ending in `*` is a prefix (`staging-*` covers `staging-eu`); `*` alone isn't one (leave
   `environments` out for all of them). A product can say what an environment named in a path is
   (`Resolver::environment`, registered per product in `Resolvers::environments`): a preview's own
-  environment (`pv-12`) is `preview`, so "Previews only" reaches it.
+  environment (`pv-12`) is `preview`, so "Previews only" reaches it. A rule never names a preview
+  by its own name: `preview` stands for all of them.
+- A rule no request can meet is refused when it's written ("Rules that match nothing").
 - `paths` narrows a rule to resources with a path under one of these (`/api` covers `/api/db`, not
   `/apix`). Secrets' folders come from `?path=` (`/` without it).
 - Ids are canonical: a Redis database, NoSQL database or stream named by its name is checked under
@@ -1636,7 +1638,7 @@ was to audit every grant.
 ```json
 {
   "never": [
-    { "product": "postgres", "actions": ["delete"], "environments": ["production"], "reason": "production databases are deleted by hand" },
+    { "product": "postgres", "resources": [{ "project": "prj_live" }], "actions": ["delete"], "reason": "production databases are deleted by hand" },
     { "product": "secrets", "actions": ["reveal"], "environments": ["prod*"], "agents_only": true }
   ]
 }
@@ -1655,6 +1657,16 @@ was to audit every grant.
   ["write"], "outside": "cap"}`. A call whose argument is missing or of the wrong type isn't within
   the set, so it's refused; anything that isn't a call isn't about it. The refusal names the set's
   constraint the call missed (`guardrail.unmet`), never the value.
+- **`environments` only where a request says one: apps, previews and secrets;** `paths` only on
+  secrets. Everywhere else roll can't tell which environment a request is about (a Postgres
+  database is in a project, not in an environment), so an entry limited to one, or one for `"*"`,
+  is refused when it's added (400): name the project or the resources instead. One saved before
+  roll refused them holds everything it might be about, `never delete postgres in production`
+  every Postgres database, and its refusal and the checkup say so. A request about a preview
+  says `preview`, never `pv-12`: an entry that names one by its own name is refused when it's
+  added, and one saved before holds in every preview. `agents_ask` and `approval_rules`
+  count a request that says no environment as covered too, but not one about a preview for an
+  entry that names `pv-12`: write `preview` there.
 - **Checked last, by the one evaluator,** after the grant's outcome: an entry matching the
   request's resource and action (any of them, for a request that needs several: a push's ref
   updates), a copy's source or a link's lent credentials refuses it with 403 `policy_never`,
@@ -1675,6 +1687,11 @@ was to audit every grant.
   of them: roll can't take a guardrail's findings out one by one there. Where a product decides a
   second resource through `Grant::allows` inside its handler, that resource is decided by the
   grant alone (the guardrail holds the request's own resource).
+- **One that can't be judged holds the request:** when roll can't read which project a resource is
+  in, an entry that names projects might be about it. A request it would refuse then gets 503
+  `unavailable` ("roll couldn't check its policy for this just now; try again"), an admin's too,
+  never a refusal naming the entry; a list leaves the item out, and an answer comes without its
+  credentials. An entry about other actions, or one that names no project, is judged as ever.
 - **It binds everyone:** tokens, OAuth connections, machine clients, enterprise apps' connections,
   workloads' tokens, exchanged children, people's sessions, and admins: their sessions (which act
   as the operator, so no rule decides them; the gate hands them to the evaluator's guard on every
@@ -2923,6 +2940,39 @@ writes a policy from activity:
   while counts for a rule with the same product and action, which can keep an action that rule
   didn't need; it never widens one.
 
+### Rules that match nothing
+
+A rule can be well formed and still never match a request. In a token that gives nothing. In a
+guardrail it says something other than it does: one limited to an environment, a folder or a
+preview roll can't tell holds everything it might be about ("Guardrails"), and one for an action
+nobody can take holds nothing. So roll refuses one where it's written (400, with the entry and
+why), and names the ones saved before:
+
+- **A preview by its own name** (`pv-12`, `pv-*`) in `environments`: rules know every preview's
+  environment as `preview`, which stands for all of them. On product `previews`, a list that
+  doesn't cover `preview`. An environment a person made and named `pv-…` themselves does go by that
+  name: a rule saved for one goes on holding, and the refusal and the checkup say so, but no new one
+  can be written. Give it another name, or name its project or service instead.
+- **`environments` on a product without any.** Requests about secrets, apps and previews carry an
+  environment; one about a Postgres database, a stream or a bucket carries none, whatever project
+  it's in. Name the project or the resources instead. This is about rules and `never`: an
+  `agents_ask` or `approval_rules` entry also covers a request about no environment, so there it
+  holds all of the product.
+- **`paths` on a product without folders** (only secrets has them).
+- **Actions the product has none of** (`deploy` on Redis). A token's rule is refused when it has
+  none of its actions; a policy's entry when it lacks one it names.
+- **A product no route is about yet.**
+
+What a product has is read from the catalogue (`roll_access::never_match`), so a new route changes
+the answer by itself. `*` stands for every product, so in a token only a preview's own name is
+refused there.
+It's checked wherever rules come from outside: making and editing tokens, machine clients, OAuth
+consent and device sign-in, a company's apps, a token exchange that names rules, an agent's request
+for access, a person's for an elevated role (its environment), the simulator and the policy, over
+MCP and Terraform too. What was already in the token or the policy stays as it is: an edit isn't
+held up by it, and nothing that worked stops working. The checkup names it: `matches_nothing` on a
+token, and `policy` for the policy's entries.
+
 ### Checkup
 
 "Everything they did" (`/dashboard/access/audit`) opens with what needs attention (`GET /v1/access/checkup`, `roll_access::checkup`,
@@ -2934,6 +2984,7 @@ most serious first, and its fix.
 | --- | --- | --- |
 | `everything` | a rule allows delete, reveal or admin on every product's resources, without asking | tighten |
 | `refused_identity` | a machine client trusts a CI identity that roll's shared-issuer rule refuses at sign-in now (roll-oidc's, as sign-in checks it): its next sign-in fails | rotate it to an identity that names one project or repository (`rotate_identity`; `roll token client rotate <mcl_…> --issuer … --subject …`) |
+| `matches_nothing` | one of its rules can never match a request ("Rules that match nothing"): it gives less than it says | change its rules (`edit`) |
 | `never_expires` | no expiry | give it one |
 | `secret_client` | a machine client that signs in with a secret | rotate it to a key or CI's own identity (`rotate_client`) |
 | `unused` | no request in 30 days (or never, 30 days after it was made) | revoke |
@@ -2949,8 +3000,8 @@ most serious first, and its fix.
 A disabled or deleted person's tokens are left out: they're dead already, so there's nothing to
 fix on them. A person's checkup is their own tokens' and the ones they sponsor: it's their attention list. The
 hourly look for new findings (`checkup_finding` on `access.alert`) leaves out `suspended` and
-`review_due` (each is its own alert when it happens), and `no_sponsor` and `over_cap` (each would be
-news about every old token at once).
+`review_due` (each is its own alert when it happens), and `no_sponsor`, `matches_nothing` and
+`over_cap` (each would be news about every old token at once).
 
 #### Stored findings
 
@@ -3988,7 +4039,7 @@ Under `/v1/access`. Bodies are JSON; errors are `{"error": string, "code"?: stri
 | `DELETE /v1/access/tokens/{id}/temporary/{approval}` | operator | take back what an approval allowed it for a while, and the approval if its request hasn't used it |
 | `POST /v1/access/simulate` | access admin | `{token, rules}`, `{policy: {never?, agents_ask?, flow_guard?, unusual?}, replace?}` (lists added to the policy's unless `replace`) or `{upstream: {id, tool, action?, constraints?}}`, with `days?` (1-90, 7) and `max?` (1-20,000, 5,000) → `{days, since, rows: [{audit_id, at, grant, user?, route, product, resource, action, was, would_be, rule_was, rule_would_be}], totals: {replayed, changed, gained, lost, may, skipped}, capped, lists?}`: the last days' requests replayed against a proposed change; read-only, no values ("What would change") |
 | `POST /v1/access/tokens/{id}/tighten` | operator | `{from, days?}`: apply the proposal, made again now, if its rules are still `from` (else 409) → the grant |
-| `GET /v1/access/checkup` | access read | the live tokens that need attention: `{computed_at, tokens: [{grant, findings: [{kind, why, fix}]}], reseal?}`, `computed_at` the oldest check behind the stored `narrower` findings (`null` when none of the caller's tokens has been checked yet) ("Stored findings"); `reseal` (`{key, resealed: "all" \| n, unopened, finished_at}` or `null`) only to whoever sees every token ("Key rotation") |
+| `GET /v1/access/checkup` | access read | the live tokens that need attention: `{computed_at, tokens: [{grant, findings: [{kind, why, fix}]}], reseal?, policy?}`, `computed_at` the oldest check behind the stored `narrower` findings (`null` when none of the caller's tokens has been checked yet) ("Stored findings"); `reseal` (`{key, resealed: "all" \| n, unopened, finished_at}` or `null`) only to whoever sees every token ("Key rotation"), and so `policy` (`[{list: "never" \| "agents_ask" \| "approval_rules", index, why}]`: the policy's entries that match nothing, or a guardrail that holds more than it says) |
 | `GET /v1/access/reach` | access admin (a person: their own lines) | `?product=&resource=&action=&index=&environment=&limit=&after=&at=` → `{product, resource, action, lines: [{kind, id, name, user?, handle?, outcome, rule?, role?, ask_otherwise?, expires_at?, last_used_at?}], total, next, people?, never?, agents_never?}`: every principal that can ("Who can do X") |
 | `GET /v1/access/tokens/{id}/networks` | access read | the networks it's been used from: `[{network, first_at, last_at}]`, newest first ("New networks") |
 | `GET /v1/access/tokens/{id}/tools` | access read | what an agent connected with it is offered over MCP: `{tools: [{name, title, product, read_only, destructive}], prompts, context_tokens}` (served by roll-mcp, which reads the token as the caller first); the token page shows it |

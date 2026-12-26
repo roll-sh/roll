@@ -857,11 +857,13 @@ impl Row {
 
     /// The action with the request's headers: `admin` when [`Row::admin_if`]'s is `1`.
     pub fn action_with(&self, method: &str, params: &[(String, String)], body: Option<&Value>, headers: &axum::http::HeaderMap) -> Action {
-        match (self.admin_if, self.admin_if_field) {
+        let action = match (self.admin_if, self.admin_if_field) {
             (Some(h), _) if headers.get(h).is_some_and(|v| v == "1") => Action::Admin,
             (_, Some(fs)) if fs.iter().any(|f| body.and_then(|b| b.get(f)).is_some()) => Action::Admin,
             _ => self.action(method, params, body),
-        }
+        };
+        debug_assert!(crate::never_match::can_be(self.product, action), "a {} of {} (never_match::DEPLOYS)", action, self.product);
+        action
     }
     /// What the request does besides, when a header, a field or its body raised it to `admin` or
     /// `delete`: a deploy past a freeze is a deploy still, so it needs both, and what the policy
