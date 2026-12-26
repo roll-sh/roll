@@ -2,6 +2,7 @@ import { useRef, useState } from "react";
 import { Check, Copy, Ellipsis, Eraser, Eye, EyeOff, KeyRound, Pencil, Plus, RotateCw, Share2, ShieldCheck, Siren, Trash2, Undo2, User as Me } from "lucide-react";
 import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuSub, MenuSubPopup, MenuSubTrigger, MenuTrigger } from "@/components/agents/ui/menu";
 import { confirmAction } from "@/components/confirm-dialog";
+import { useLeaveGuard } from "@/lib/drafts";
 import { useKnown } from "@/lib/known";
 import { copyOrSay, noticeFailed, showNotice } from "@/lib/notice";
 import { toDo } from "@/lib/reauth";
@@ -61,6 +62,7 @@ function Value({ room, run, takes, one, editing, edit, services }: { room: Room;
   const again = useRef<HTMLButtonElement>(null);
   const called = of.reads ? where : upper(where);
   const bad = draft ? misfit(rule, draft) : null;
+  useLeaveGuard(!!draft);
   const totp = rule?.type === "totp" && !!cell;
   const dynamic = cell?.link?.mode === "dynamic";
   const never = slugs.some((e) => room.never.includes(e));
@@ -411,6 +413,7 @@ function Mine({ room, close }: { room: Room; close: () => void }) {
   const [into, setInto] = useState<string[]>(from.slice(0, 1).map((e) => e.slug));
   const [draft, setDraft] = useState("");
   const bad = draft ? misfit(rule, draft) : null;
+  useLeaveGuard(!!draft);
   const save = async () => {
     if (!draft || bad || !into.length || busy) return;
     if (await write(into.map((env) => ({ env, path: s.path, ops: [{ op: "set", key: s.key, value: draft, type: "personal", if_version: 0 }] })), { done: `Only you have this ${s.key}`, failed: `Couldn't save your own ${s.key}`, message: `own value of ${s.key}` })) close();

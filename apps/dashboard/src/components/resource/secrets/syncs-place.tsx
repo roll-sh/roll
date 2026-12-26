@@ -1,6 +1,7 @@
 import { useDeferredValue, useState, type ReactNode } from "react";
 import { Plus, Search, X } from "lucide-react";
 import { confirmAction } from "@/components/confirm-dialog";
+import { useLeaveGuard } from "@/lib/drafts";
 import { useKnown } from "@/lib/known";
 import { noticeFailed, showNotice } from "@/lib/notice";
 import { toDo } from "@/lib/reauth";
@@ -407,6 +408,7 @@ function Token({ room: { of, project }, s, name, done }: { room: Room; s: Sync; 
   const api = useApi(project.id);
   const { write, busy } = useWrite(project.id, of);
   const [v, set] = useState("");
+  useLeaveGuard(!!v);
   const save = async () => {
     if (!v || busy) return;
     const cell = of.secrets.find((x) => x.id === idOf(s.path, name))?.cells[s.environment];

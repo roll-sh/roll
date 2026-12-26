@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { X } from "lucide-react";
+import { useLeaveGuard } from "@/lib/drafts";
 import { noticeFailed, showNotice } from "@/lib/notice";
 import { copySecret } from "@/lib/clipboard";
 import { toDo } from "@/lib/reauth";
@@ -28,6 +29,7 @@ export function Share({ room: { of, project, s }, close }: { room: Pick<Room, "o
   const api = useApi(project.id);
   const from = of.envs.filter((e) => s?.cells[e.slug] && of.opens(e.slug));
   const [typed, type] = useState("");
+  useLeaveGuard(!!typed);
   const what = s?.key ?? "a value";
   const [env, setEnv] = useState(from[0]?.slug ?? "");
   const [lasts, setLasts] = useState<number>(1440);

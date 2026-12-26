@@ -1,6 +1,7 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
 import { forgetKnown } from "@/lib/known";
+import { unfinished } from "@/lib/whose-tab";
 import type { WorkspaceProject } from "@/lib/workspace-api";
 import type { Project } from "./data";
 import { Everywhere } from "./everywhere";
@@ -51,9 +52,11 @@ beforeEach(async () => {
 it("says to end the old key only once no place waits for its new one", async () => {
   const { unmount } = show();
   fireEvent.change(await screen.findByLabelText("New value"), { target: { value: "example-new" } });
+  expect(unfinished()).toBe(true);
   fireEvent.click(screen.getByText("Replace in 2 places"));
   await screen.findByText("Don't end the old one yet.");
   await screen.findByText("iris can approve it");
+  expect(unfinished()).toBe(false);
   expect(document.body.textContent).not.toContain("end the old one where it came from");
   unmount();
 

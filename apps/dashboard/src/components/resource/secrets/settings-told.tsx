@@ -6,6 +6,7 @@ import { confirmAction } from "@/components/confirm-dialog";
 import { usePeople } from "@/components/secrets/people";
 import { codeApi, type LeakScan } from "@/lib/code-api";
 import { blobHref, changesetHref } from "@/components/repo/paths";
+import { useLeaveGuard } from "@/lib/drafts";
 import { createIntegrationsApi, type ChatInstall, type ChatPlatform } from "@/lib/integrations-api";
 import { useKnown } from "@/lib/known";
 import { call } from "@/lib/roll-api";
@@ -148,6 +149,7 @@ export function SentOn({ desk }: { desk: Desk }) {
   const [wrong, setWrong] = useState("");
   const [made, setMade] = useShownOnce<{ host: string; secret: string }>("its signing secret");
   const [, , example, key] = formats.find(([f]) => f === format)!;
+  useLeaveGuard(!!key && !!token);
   const close = () => (setAdding(false), setUrl(""), setToken(""), setStart(false), setWrong(""));
   const add = async () => {
     const to = url.trim();

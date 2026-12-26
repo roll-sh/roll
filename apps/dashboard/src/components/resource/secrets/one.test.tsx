@@ -1,9 +1,10 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
+import { unfinished } from "@/lib/whose-tab";
 import type { Project, Secret } from "./data";
 import { One } from "./one";
 
-const api = vi.hoisted(() => ({ value: vi.fn(async () => ({ value: "example-old", problems: [] })), versionValue: vi.fn(), totp: vi.fn() }));
+const api = vi.hoisted(() => ({ value: vi.fn(async () => ({ value: "example-old", problems: [] })), versionValue: vi.fn(), totp: vi.fn(), batch: vi.fn(async () => ({ change: { seq: 3 } })) }));
 vi.mock("./data", async (all) => ({
   ...(await all<typeof import("./data")>()),
   useApi: () => api,
@@ -23,12 +24,12 @@ const s = { id: "/API_KEY", key: "API_KEY", path: "/", required: false, cells: {
 const staging = { slug: "staging", name: "Staging", position: 0 };
 
 /** What somebody who may do this much can press: the buttons about its values, and what's behind "…". */
-async function pressable(can: { opens?: boolean; may?: boolean }) {
+async function pressable(can: { opens?: boolean; may?: boolean }, editing?: string) {
   cleanup();
   const of = { envs: [staging], mine: can.may ? [staging] : [], secrets: [s], folders: [], found: [], bad: [], rest: [], asks: { value: [] }, opens: () => !!can.opens, may: () => !!can.may, look: () => "open", changed: () => {} } as unknown as Project;
   const rights = { change: !!can.may, contents: !!can.opens, manage: false };
   const all = { ...rights, anywhere: rights, ask: {}, in: () => ({ ...rights, ask: {} }) };
-  render(<One {...({ of, project: { id: "prj_1", name: "shop", resources: [] }, can: all, s, edit: () => {}, close: () => {} } as unknown as Parameters<typeof One>[0])} />);
+  render(<One {...({ of, project: { id: "prj_1", name: "shop", resources: [] }, can: all, s, editing, edit: () => {}, close: () => {} } as unknown as Parameters<typeof One>[0])} />);
   const buttons = screen.getAllByRole("button").map((b) => b.getAttribute("aria-label") ?? b.textContent ?? "").filter((n) => /value|older|back/i.test(n));
   fireEvent.click(screen.getByRole("button", { name: "More for this secret" }));
   return { buttons, menu: (await screen.findAllByRole("menuitem")).map((m) => m.textContent) };
@@ -55,4 +56,16 @@ it("shows, copies, shares and changes a value only for whoever may, and asks for
 it("says which others a value follows", async () => {
   await pressable({});
   expect(screen.getByText("Follows HOST and production.USER")).toBeTruthy();
+});
+
+it("leaving asks first while a value is typed and not saved, and not before or after", async () => {
+  await pressable({ may: true }, "staging");
+  const field = screen.getByLabelText<HTMLTextAreaElement>("New value in Staging");
+  expect(unfinished()).toBe(false);
+  fireEvent.change(field, { target: { value: "example-new" } });
+  expect(unfinished()).toBe(true);
+  fireEvent.click(screen.getByText("Save"));
+  await waitFor(() => expect(field.value).toBe(""));
+  expect(api.batch).toHaveBeenCalledOnce();
+  expect(unfinished()).toBe(false);
 });

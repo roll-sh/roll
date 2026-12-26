@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { ComponentProps } from "react";
 import { beforeEach, expect, it, vi } from "vitest";
 import type { PublicCert } from "@/lib/secrets-api";
+import { unfinished } from "@/lib/whose-tab";
 import { OpenCard } from "../open";
 import { PublicForm, PublicOpened } from "./cert-public";
 import type { Project } from "./data";
@@ -34,11 +35,13 @@ it("a source's new key is sent once and gone from the page after it; one that's 
     </OpenCard>,
   );
   fireEvent.click(await screen.findByText("Replace its private key"));
+  expect(unfinished()).toBe(false);
   type("Its private key", TYPED);
   send.mockRejectedValueOnce(new Error("GitHub refused it"));
   fireEvent.click(screen.getByText("Try it and save"));
   expect((await screen.findByRole("alert")).textContent).toBe("It wasn't taken, the old one stays: GitHub refused it");
   expect(send).toHaveBeenCalledTimes(1);
+  expect(unfinished()).toBe(true);
 
   send.mockResolvedValueOnce(app);
   fireEvent.click(screen.getByText("Try it and save"));
@@ -46,6 +49,7 @@ it("a source's new key is sent once and gone from the page after it; one that's 
   expect(send).toHaveBeenCalledTimes(2);
   expect(send).toHaveBeenLastCalledWith("PATCH", "/v1/secrets/projects/prj_1/github-apps/gha_1", { private_key: TYPED });
   nowhere("example-new");
+  expect(unfinished()).toBe(false);
 });
 
 const cert = { id: "pct_1", name: "web", directory_url: "https://acme-v02.api.letsencrypt.org/directory", domains: ["example.com"], dns_provider: "cloudflare", status: "issued", serial: "01", not_after: 1, renewals_asked: 0, created_at: 1, created_by: "usr_1" } as PublicCert;
@@ -67,10 +71,12 @@ it("another DNS login takes the old one's place once and is gone from the page; 
   fireEvent.click(screen.getByText("Change it"));
   // What it has now is never shown.
   expect(screen.getByLabelText<HTMLTextAreaElement>("API token").value).toBe("");
+  expect(unfinished()).toBe(false);
   type("API token", "example-dns");
   send.mockRejectedValueOnce(new Error("Cloudflare refused it"));
   fireEvent.click(screen.getByText("Save"));
   expect((await screen.findByRole("alert")).textContent).toBe("Couldn't change web: Cloudflare refused it");
+  expect(unfinished()).toBe(true);
 
   send.mockResolvedValueOnce(cert);
   fireEvent.click(screen.getByText("Save"));
@@ -78,4 +84,5 @@ it("another DNS login takes the old one's place once and is gone from the page; 
   expect(send).toHaveBeenCalledTimes(2);
   expect(send).toHaveBeenLastCalledWith("PATCH", "/v1/secrets/projects/prj_1/public-certs/pct_1", { dns_credential: "example-dns" });
   nowhere("example-dns");
+  expect(unfinished()).toBe(false);
 });

@@ -53,6 +53,7 @@ function fakeRolld() {
       await gate;
       return json([{ id: "prj_a", name: "shop", created_at: 1, resources: now }]);
     }
+    if (path === "/v1/workspace/projects/prj_a" && method === "GET") return json({ id: "prj_a", name: "shop", created_at: 1, resources: placed.map((r) => ({ ...r, added_at: 1 })) });
     const put = path.match(/^\/v1\/workspace\/projects\/prj_a\/resources\/(\w+)\/(.+)$/);
     if (put && method === "PUT") {
       const at = placed.findIndex((r) => r.kind === put[1] && r.ref === decodeURIComponent(put[2]));
@@ -218,6 +219,46 @@ describe("moving cards", () => {
     await expect(workspace.arrange("prj_a", { "redis:rdb_1": { x: 90, y: 10 }, "redis:rdb_2": { x: 900, y: 10 }, secrets: { x: 5, y: 5 } })).rejects.toThrow("only look");
     expect(at()).toEqual([["rdb_1", 40], ["rdb_2", 600]]);
     expect(workspaceState().projects[0].secrets_at ?? null).toBeNull();
+  });
+
+  it("has a card where it was put from the first moment the page is read again, though the server hasn't heard of it; not a move that was refused, or a card somebody else moved since", async () => {
+    const rolld = fakeRolld();
+    const tab = new Map<string, string>();
+    vi.stubGlobal("sessionStorage", { getItem: (k: string) => tab.get(k) ?? null, setItem: (k: string, v: string) => void tab.set(k, v) });
+    const card = { kind: "redis", ref: "rdb_1", x: 10, y: 10 };
+    rolld.placed.push(card);
+    const unheard = vi.fn((..._: unknown[]) => new Promise(() => {}));
+    const page = async (hears = true) => {
+      vi.resetModules();
+      vi.stubGlobal("fetch", (url: string, init?: RequestInit) => (hears || init?.method !== "PATCH" ? rolld.fetch(url, init) : unheard(url)));
+      const { loadWorkspace, readEarly, workspace, workspaceState } = await import("./workspace-store");
+      readEarly("prj_a");
+      await vi.waitFor(() => expect(workspaceState().early).toBeDefined());
+      const early = workspaceState().early!.resources[0].x;
+      await loadWorkspace();
+      return { move: (x: number) => workspace.arrange("prj_a", { "redis:rdb_1": { x, y: 10 } }), at: () => [early, workspaceState().projects[0].resources[0].x] };
+    };
+    // Twice, and the server has heard of the first by the time the page is read again.
+    const left = await page(false);
+    void left.move(30);
+    void left.move(40);
+    await vi.waitFor(() => expect(unheard).toHaveBeenCalledTimes(2));
+    card.x = 30;
+    const next = await page();
+    expect(next.at()).toEqual([40, 40]);
+    await vi.waitFor(() => expect(card.x).toBe(40));
+    rolld.refuse(true);
+    await expect(next.move(90)).rejects.toThrow("only look");
+    await new Promise((go) => setTimeout(go, 5));
+    rolld.refuse(false);
+    expect((await page()).at()).toEqual([40, 40]);
+    // Somebody else's is where it stays.
+    void (await page(false)).move(60);
+    await vi.waitFor(() => expect(unheard).toHaveBeenCalledTimes(3));
+    card.x = 500;
+    expect((await page()).at()).toEqual([500, 500]);
+    await new Promise((go) => setTimeout(go, 5));
+    expect(card.x).toBe(500);
   });
 
   it("sends a move though the page is left right after it, and a picture too large for that as always", async () => {

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { confirmAction } from "@/components/confirm-dialog";
+import { useLeaveGuard } from "@/lib/drafts";
 import { useKnown } from "@/lib/known";
 import type { AwsRole, NewPublicCert, PublicCert, PublicCertChange, RevokePublicCert } from "@/lib/secrets-api";
 import { showNotice } from "@/lib/notice";
@@ -57,6 +58,7 @@ export function PublicForm({ project, editing, back, done }: { project: string; 
   const needs = (x: string) => (x.trim() ? undefined : "It's needed");
   /** One that's there keeps what it has, unless it signs in another way from now on. */
   const keyWrong = byRole ? undefined : v.key.trim() || (editing && (v.dns !== "route53" || !editing.aws_role)) ? (v.dns === "route53" && v.key.trim() && !/^[A-Z0-9]{16,}:\S+$/.test(v.key.trim()) ? "The key's id, a colon and the key" : undefined) : "It's needed";
+  useLeaveGuard((!byRole && !!v.key) || (eab && !!v.hmac));
   const own = v.dns === "rfc2136";
   const wrong = { domains: list(v.domains).length ? webWrong(v.domains) : "Say which", key: keyWrong, role: byRole && !role ? "Add a role first" : undefined, server: own ? needs(v.server) : undefined, zone: own ? needs(v.zone) : undefined, key_name: own ? needs(v.key_name) : undefined, kid: eab ? needs(v.kid) : undefined, hmac: eab ? needs(v.hmac) : undefined };
   const days = numberWrong(v.days, 1, 365);

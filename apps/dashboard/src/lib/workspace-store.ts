@@ -133,6 +133,55 @@ const touching = new Map<string, number>();
 type Spot = { x: number; y: number };
 /** Where what's being moved is kept, as the server last had it. */
 const kept = new Map<string, Spot | null>();
+// The page may be read again before the server has heard of a card just put down: until it has, this tab keeps where it was going.
+const MOVING_KEY = "roll.workspace.moving";
+const MOVING_MS = 60_000;
+/** `from`: where the server can still have it. Anywhere else, somebody moved it since. */
+type Move = { at: number; from: (Spot | null)[]; to: Spot };
+function moving(): Record<string, Record<string, Move>> {
+  try {
+    return (JSON.parse(sessionStorage.getItem(MOVING_KEY) ?? "{}") as Record<string, Record<string, Move>> | null) ?? {};
+  } catch {
+    return {};
+  }
+}
+function keepMoving(project: string, change: (moves: Record<string, Move>) => Record<string, Move>) {
+  const { [project]: was, ...rest } = moving();
+  const now = change(was ?? {});
+  try {
+    sessionStorage.setItem(MOVING_KEY, JSON.stringify(Object.keys(now).length ? { ...rest, [project]: now } : rest));
+  } catch {
+    // No storage: a page read again that soon shows it where the server has it.
+  }
+}
+const sameSpot = (a: Spot | null, b: Spot | null) => a?.x === b?.x && a?.y === b?.y;
+/** Null where Secrets was never moved, undefined where there's no such card. */
+const spotOf = (p: WorkspaceProject, key: string): Spot | null | undefined => (key === "secrets" ? (p.secrets_at ?? null) : p.resources.find((r) => resourceKey(r) === key));
+const putAt = (p: WorkspaceProject, spots: Readonly<Record<string, Spot | null>>): WorkspaceProject => ({
+  ...p,
+  ...("secrets" in spots && { secrets_at: spots.secrets }),
+  resources: p.resources.map((r) => {
+    const at = spots[resourceKey(r)];
+    return at ? { ...r, x: at.x, y: at.y } : r;
+  }),
+});
+/** Where the page before this one put cards of `p` that the server still has where they came from. */
+function unheard(p: WorkspaceProject): Record<string, Spot> {
+  const left = Object.entries(moving()[p.id] ?? {}).filter(([key, { at, from, to }]) => {
+    const now = spotOf(p, key);
+    return now !== undefined && Date.now() - at < MOVING_MS && !sameSpot(now, to) && from.some((was) => sameSpot(was, now));
+  });
+  return Object.fromEntries(left.map(([key, { to }]) => [key, to]));
+}
+/** Puts them there again, and forgets the rest. */
+function moveOn() {
+  for (const id of Object.keys(moving())) {
+    const p = state.projects.find((p) => p.id === id);
+    const left = p ? unheard(p) : {};
+    keepMoving(id, (all) => Object.fromEntries(Object.entries(all).filter(([key]) => key in left)));
+    if (Object.keys(left).length) void workspace.arrange(id, left).catch(() => {});
+  }
+}
 async function writing<T>(f: () => Promise<T>, ...keys: string[]): Promise<T> {
   pending++;
   writes++;
@@ -285,7 +334,7 @@ export function readEarly(id: string) {
   if (state.status !== "loading" || askedEarly === id) return;
   askedEarly = id;
   workspaceApi.project(id).then(
-    (early) => state.status === "loading" && set({ early }),
+    (early) => state.status === "loading" && set({ early: putAt(early, unheard(early)) }),
     // The whole read says what's wrong.
     () => {},
   );
@@ -294,7 +343,7 @@ export function readEarly(id: string) {
 export function knowEarly(early: WorkspaceProject) {
   if (state.status !== "loading") return;
   askedEarly = early.id;
-  set({ early });
+  set({ early: putAt(early, unheard(early)) });
 }
 
 /** How long everything waits for the products' lists once the projects are here (ms), so most come in one go. After that it goes on without the ones that aren't. */
@@ -346,6 +395,7 @@ export function loadWorkspace(): Promise<void> {
       const ids = new Set(projects.map((p) => p.id));
       const staged = Object.fromEntries(Object.entries(state.staged).filter(([id]) => ids.has(id)));
       set({ status: "ready", error: undefined, projects, early: undefined, ended: undefined, ...lists(inv), staged });
+      if (!again) moveOn();
       void inventory.then((all) => {
         arrived(all);
         // And what came late cost.
@@ -652,27 +702,24 @@ export const workspace = {
   async arrange(projectId: string, to: Readonly<Record<string, Spot>>): Promise<string[]> {
     const own = (key: string) => (key === "secrets" ? `${projectId}:secrets` : key);
     const keys = Object.keys(to);
-    const put = (spots: Readonly<Record<string, Spot | null>>) =>
-      withProject(projectId, (p) => ({
-        ...p,
-        ...("secrets" in spots && { secrets_at: spots.secrets }),
-        resources: p.resources.map((r) => {
-          const at = spots[resourceKey(r)];
-          return at ? { ...r, x: at.x, y: at.y } : r;
-        }),
-      }));
+    const put = (spots: Readonly<Record<string, Spot | null>>) => withProject(projectId, (p) => putAt(p, spots));
     const here = state.projects.find((p) => p.id === projectId);
     for (const key of keys) {
       if (touching.has(own(key))) continue;
-      const at = key === "secrets" ? here?.secrets_at : here?.resources.find((r) => resourceKey(r) === key);
+      const at = here && spotOf(here, key);
       kept.set(own(key), at ? { x: at.x, y: at.y } : null);
     }
     put(to);
+    keepMoving(projectId, (all) => ({ ...all, ...Object.fromEntries(keys.map((key) => [key, { at: Date.now(), from: all[key] ? [...all[key].from, all[key].to] : [kept.get(own(key)) ?? null], to: to[key] }])) }));
+    const heard = () => keepMoving(projectId, (all) => Object.fromEntries(Object.entries(all).filter(([key, move]) => !(key in to) || !sameSpot(move.to, to[key]))));
     try {
       const { missing } = await writing(() => workspaceApi.arrange(projectId, to), ...keys.map(own));
       for (const key of keys) kept.set(own(key), to[key]);
+      heard();
       return missing;
     } catch (e) {
+      // A page that's going away hears a failure too, and isn't there any more by then.
+      setTimeout(heard);
       // Moved again meanwhile: that one's answer says where it stays.
       put(Object.fromEntries(keys.filter((key) => !touching.has(own(key))).map((key) => [key, kept.get(own(key)) ?? null])));
       throw e;

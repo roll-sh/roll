@@ -1,6 +1,7 @@
 import { useDeferredValue, useState, type ReactNode } from "react";
 import { Plus } from "lucide-react";
 import { confirmAction } from "@/components/confirm-dialog";
+import { useLeaveGuard } from "@/lib/drafts";
 import { useKnown } from "@/lib/known";
 import { noticeFailed, showNotice } from "@/lib/notice";
 import { toDo } from "@/lib/reauth";
@@ -50,6 +51,8 @@ export function Sources({ of, project, can }: Room) {
   const [stood] = useState(() => new Map<string, number>());
   const all = heard.value ? connections(heard.value) : [];
   const adding = can.manage && asked.item?.startsWith("new") ? asked.item.slice(4) : undefined;
+  // The one that's open says it itself.
+  useLeaveGuard(!!waits && waits.kind !== adding && !!kindOf(waits.kind)?.asks.some((a) => a.secret && waits.so[a.id]));
   const again = async () => (of.changed(), await heard.again());
   if (!heard.value) return heard.error ? <div className="sk-log sk-let"><Unread what="where values come from" error={heard.error} again={heard.again} /></div> : <Outline />;
   const kind = adding && kindOf(adding);
@@ -398,6 +401,7 @@ function Renewing({ c, path, done, close }: { c: Connection; path: string; done:
   const [busy, setBusy] = useState(false);
   const [wrong, setWrong] = useState("");
   const dated = c.kind.at === "saas";
+  useLeaveGuard(!!v);
   const save = async () => {
     if (!v.trim() || busy) return;
     setBusy(true);
@@ -405,6 +409,7 @@ function Renewing({ c, path, done, close }: { c: Connection; path: string; done:
     try {
       await toDo(`Sign in to ${c.name} with another key`, () => send("PATCH", path, { [id]: v.trim(), ...(dated && { credential_expires_at: ends ? Date.parse(`${ends}T00:00:00Z`) : null }) }));
       showNotice({ text: `roll signs in to ${c.name} with the new one` });
+      set("");
       await done();
     } catch (e) {
       setWrong(`It wasn't taken, the old one stays: ${e instanceof Error ? e.message : String(e)}`);

@@ -9,7 +9,7 @@ import type { ResourceView } from "@/lib/workspace-resources";
 import type { WorkspaceState } from "@/lib/workspace-store";
 import { FleetPanel, LoosePanel, MonthPanel } from "./home-panels";
 import { NumbersPanel } from "./home-numbers";
-import { Later } from "./home-parts";
+import { Later, StepsLine } from "./home-parts";
 
 const asked = vi.hoisted(() => new Map<string, { answer: (days: BotsDays) => void; fail: () => void }>());
 vi.mock("@/lib/bots-api", async (real) => ({ ...(await real<object>()), viewerBots: { days: (owner: string) => new Promise((answer, no) => asked.set(owner, { answer, fail: () => no(new Error("it broke")) })) } }));
@@ -69,6 +69,30 @@ test("when the projects can't be read nobody waits for what they cost: it's said
   act(() => screen.getByRole("button", { name: "Try again" }).click());
   await waitFor(() => expect(fetch.mock.calls.some(([url]) => String(url).includes("/v1/workspace/projects"))).toBe(true));
   vi.unstubAllGlobals();
+});
+
+test("the first steps have their place before it's known which are done, where one is open in any case or the last visit had them; only what's known can be pressed", () => {
+  vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(32);
+  const act = { label: "Go", href: "/x" };
+  const line = (waits: boolean, more: { sure?: boolean; lost?: boolean } = {}) => (
+    <StepsLine part="personal/steps" waits={waits} sure={false} lost={false} steps={(["project", "repo", "agent"] as const).map((key) => ({ key, title: key, detail: "", done: key === "project" }))} act={{ project: act, repo: act, agent: act }} {...more} />
+  );
+  const there = () => (screen.queryByRole("list") ? screen.queryAllByRole("link").length : null);
+  // The first visit can't know whether the last step is open, nor say so once that can't be read.
+  const { rerender, unmount } = render(line(true));
+  expect(there()).toBeNull();
+  rerender(line(true, { lost: true }));
+  expect(there()).toBeNull();
+  rerender(line(true, { sure: true }));
+  expect(there()).toBe(0);
+  rerender(line(false));
+  expect(there()).toBe(2);
+  unmount();
+  const next = render(line(true));
+  expect(there()).toBe(0);
+  next.rerender(line(true, { lost: true }));
+  expect(there()).toBe(2);
+  vi.restoreAllMocks();
 });
 
 const view = (kind: ResourceKind, ref: string): ResourceView => ({ kind, ref, name: ref, sub: "", state: "online", stateLabel: "Running", meta: "", stats: [], facts: [] });
