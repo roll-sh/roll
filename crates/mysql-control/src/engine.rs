@@ -12,6 +12,7 @@ use mysql_server::engine::Interrupt;
 use mysql_server::{Account, Config, Connections, Field, Node, OpenError, Prepared, Results, Served, Settings, SqlError, Start};
 use serde_json::{Value, json};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
 use tenant_control::{Catalog, Database, Error, Fut, Result, Usage, Used, count};
 use tenant_log::{At, Log};
@@ -62,9 +63,14 @@ impl mysql_server::Engine for Stored {
         let tenant = self.catalog.live(id)?.tenant;
         let served = Served::open(self.store.clone(), self.work.clone(), tenant.clone(), connections).await?;
         let (usage, of) = (self.usage.clone(), id.to_string());
-        served.0.meter(move |u| usage.add(&of, Used { rows_read: count(u.rows_read), rows_written: count(u.rows_written), commits: count(u.commits), ..Default::default() }));
+        let changed: Arc<AtomicBool> = Arc::default();
+        let told = changed.clone();
+        served.0.meter(move |u| {
+            told.fetch_or(u.commits > 0, Relaxed);
+            usage.add(&of, Used { rows_read: count(u.rows_read), rows_written: count(u.rows_written), commits: count(u.commits), ..Default::default() });
+        });
         self.usage.add(id, Used { wakes: 1, ..Default::default() });
-        Ok(Open { served, id: id.to_string(), tenant, log: self.log.clone(), usage: self.usage.clone() })
+        Ok(Open { served, id: id.to_string(), tenant, log: self.log.clone(), usage: self.usage.clone(), changed })
     }
 }
 
@@ -75,6 +81,8 @@ pub struct Open {
     tenant: String,
     log: Arc<Log>,
     usage: Arc<Usage>,
+    /// Something was committed since it was opened: what it stores is worth asking about.
+    changed: Arc<AtomicBool>,
 }
 
 impl mysql_server::Database for Open {
@@ -90,8 +98,10 @@ impl mysql_server::Database for Open {
 
     async fn close(&self) -> anyhow::Result<()> {
         self.served.close().await?;
-        // What it needs, its history too, and what of that no branch shares.
-        if let Ok((own, all)) = self.log.stored_bytes(&self.tenant).await {
+        // What it needs, its history too, and what of that no branch shares. (It costs requests, which a
+        // wake that only read isn't worth.)
+        if self.changed.load(Relaxed)
+            && let Ok((own, all)) = self.log.stored_bytes(&self.tenant).await {
             self.usage.add(&self.id, Used { size_bytes: Some(all as i64), stored_bytes: Some(own as i64), ..Default::default() });
         }
         Ok(())

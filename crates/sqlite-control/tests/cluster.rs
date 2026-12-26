@@ -83,6 +83,26 @@ async fn a_request_through_any_node_runs_on_the_databases_owner() {
     }
 }
 
+/// What an open stream read here isn't told once another node has the database, and the database that is
+/// open here from before isn't used again when it comes back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_counts_only_under_the_lease_it_was_made_under() {
+    let (shared, store) = (Shared::new("sqlite_lease"), MemoryStore::new());
+    let (a, cluster) = join(&shared, &store, "node-a").await;
+    let d = a.ok("POST", "/v1/sqlite/databases", json!({ "name": "a" })).await;
+    let (id, token) = (d["id"].as_str().unwrap(), d["auth"]["token"].as_str().unwrap());
+    let key = tenant_control::lease_key(sqlite_control::PRODUCT, id);
+    a.ok("POST", &format!("/v1/sqlite/databases/{id}/query"), json!({ "sql": "CREATE TABLE t (a)" })).await;
+    let begun = a.stream(token, &Value::Null, "BEGIN IMMEDIATE").await;
+    let epoch = cluster.epoch(&key).unwrap();
+    assert!(cluster.handoff(&key));
+    // It comes back to the only node there is, under another epoch.
+    let r = a.stream(token, &begun["baton"], "INSERT INTO t VALUES (1)").await;
+    assert_ne!(r["results"][0]["type"], "ok", "{r}");
+    assert_eq!(a.data(token, "SELECT COUNT(*) FROM t").await.1["results"][0]["rows"][0][0], 0);
+    assert!(cluster.epoch(&key).unwrap() > epoch);
+}
+
 /// The databases a node had open when it died are opened and let go by the nodes that get their
 /// leases, without anyone asking for them: until then the dead node's log can't be collected.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
