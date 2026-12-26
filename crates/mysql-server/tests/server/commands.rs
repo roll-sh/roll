@@ -100,7 +100,7 @@ async fn prepared_statements_take_parameters() {
 /// Rows of a cursor come as they are fetched, from memory or, when they are many, from a file.
 #[tokio::test]
 async fn cursors_are_fetched_from() {
-    let s = server(Config { cursor_bytes: 3 << 20, ..quick() }, None).await;
+    let s = server(Config { cursors: bytes(3 << 20), ..quick() }, None).await;
     let mut c = Client::connect(s.addr, "app.my-1").await;
     for (id, rows, length) in [(1u8, 5usize, 10usize), (2, 2000, 1000)] {
         c.command(format!("\x16rows {rows} {length}").as_bytes()).await;

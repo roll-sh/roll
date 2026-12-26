@@ -2,6 +2,7 @@
 
 mod common;
 
+use budget::{Budget, Share};
 use common::*;
 use mysql_proto::{Writer, cap};
 use mysql_server::{Config, Mysql, Node};
@@ -74,7 +75,7 @@ fn a_few_kilobytes_dont_become_hundreds_of_megabytes() {
 #[test]
 fn attributes_dont_stay_in_a_sleeping_connection() {
     alone(async {
-    let s = server(Config { asleep_bytes: 200_000, ..quick() }, None).await;
+    let s = server(Config { asleep: bytes(200_000), ..quick() }, None).await;
     let mut c = Client::with(TcpStream::connect(s.addr).await.unwrap(), CAPS | cap::QUERY_ATTRIBUTES, "app.my-1", None).await.unwrap();
     c.command(b"\x16echo ?").await;
     for _ in 0..3 {
@@ -141,7 +142,7 @@ fn cursors_dont_take_a_file_and_a_buffer_each() {
     }
     let (each, more) = ((LIVE.load(SeqCst) - before) / 100, files() - open);
     println!("100 cursors of 270 KB: {more} more open files, {each} bytes of memory each");
-    assert!(more < 20 && each < 64 << 10, "{more} more open files, {each} bytes each; cursor_bytes (1 GB) allows about 3,900 such cursors to a database");
+    assert!(more < 20 && each < 64 << 10, "{more} more open files, {each} bytes each; a database may have about 3,900 such cursors (1 GB)");
     });
 }
 
@@ -160,7 +161,7 @@ async fn real(cfg: Config) -> std::net::SocketAddr {
 
 /// Connections, each running one 20 MB statement, under a limit of 128 MB: how many run.
 async fn running(byte: bool) -> usize {
-    let s = server(Config { memory_bytes: 128 << 20, ..quick() }, None).await;
+    let s = server(Config { memory: Budget::new(bytes(128 << 20)), ..quick() }, None).await;
     let mut all = Vec::new();
     for _ in 0..12 {
         let mut c = Client::connect(s.addr, "app.my-1").await;
@@ -187,7 +188,7 @@ async fn running(byte: bool) -> usize {
 fn a_running_statements_text_stays_counted() {
     alone(async {
         let (plain, byte) = (running(false).await, running(true).await);
-        println!("20 MB statements that run at once under memory_bytes = 128 MB: {plain}; with one more byte sent each: {byte}");
+        println!("20 MB statements that run at once under 128 MB: {plain}; with one more byte sent each: {byte}");
         assert!(byte <= 6, "{byte} of them, {} MB", byte * 20);
     });
 }
@@ -196,7 +197,7 @@ fn a_running_statements_text_stays_counted() {
 #[test]
 fn types_of_a_refused_execute_are_counted() {
     alone(async {
-        let s = server(Config { memory_bytes: 1 << 20, ..quick() }, None).await;
+        let s = server(Config { memory: Budget::new(bytes(1 << 20)), ..quick() }, None).await;
         let mut c = Client::with(TcpStream::connect(s.addr).await.unwrap(), CAPS | cap::QUERY_ATTRIBUTES, "app.my-1", None).await.unwrap();
         let before = LIVE.load(SeqCst);
         for id in 1..=64u8 {
@@ -223,7 +224,7 @@ fn types_of_a_refused_execute_are_counted() {
 #[test]
 fn long_data_counts_what_it_takes() {
     alone(async {
-        let s = server(Config { memory_bytes: 1 << 20, ..quick() }, None).await;
+        let s = server(Config { memory: Budget::new(bytes(1 << 20)), ..quick() }, None).await;
         let mut c = Client::connect(s.addr, "app.my-1").await;
         let params = 60_000u32;
         c.command(&[b"\x16echo ".as_slice(), &vec![b'?'; params as usize]].concat()).await;
@@ -253,7 +254,7 @@ fn long_data_counts_what_it_takes() {
 #[test]
 fn prepared_statements_texts_are_bounded() {
     alone(async {
-        let addr = real(Config { memory_bytes: 8 << 20, sleep_after: Duration::from_secs(60), ..quick() }).await;
+        let addr = real(Config { memory: Budget::new(bytes(8 << 20)), sleep_after: Duration::from_secs(60), ..quick() }).await;
         let mut c = Client::connect(addr, "app.my-1").await;
         c.query("SELECT 1 + 1").await.unwrap();
         let text = [b"\x16SELECT 1 /* ".as_slice(), &vec![b'x'; 1 << 20], b" */"].concat();
@@ -282,7 +283,7 @@ fn prepared_statements_texts_are_bounded() {
 #[test]
 fn user_variables_are_bounded() {
     alone(async {
-        let addr = real(Config { memory_bytes: 8 << 20, sleep_after: Duration::from_secs(60), ..quick() }).await;
+        let addr = real(Config { memory: Budget::new(bytes(8 << 20)), sleep_after: Duration::from_secs(60), ..quick() }).await;
         let mut c = Client::connect(addr, "app.my-1").await;
         let before = LIVE.load(SeqCst);
         for i in 0..16 {
@@ -325,7 +326,7 @@ fn a_look_at_the_connections_doesnt_read_every_sleeping_session() {
 #[test]
 fn one_statement_cant_keep_more_than_there_is_room_for() {
     alone(async {
-        let addr = real(Config { memory_bytes: 4 << 20, sleep_after: Duration::from_secs(60), ..quick() }).await;
+        let addr = real(Config { memory: Budget::new(bytes(4 << 20)), sleep_after: Duration::from_secs(60), ..quick() }).await;
         let mut c = Client::connect(addr, "app.my-1").await;
         c.query("SELECT 1 + 1").await.unwrap();
         let before = LIVE.load(SeqCst);
@@ -343,5 +344,62 @@ fn one_statement_cant_keep_more_than_there_is_room_for() {
         assert!(went_on[0] == "1000000" && went_on[1].parse::<u32>().unwrap() > 100, "{went_on:?}");
         assert_eq!(c.ask(b"\x1f").await[0], 0);
         c.query("SET @v = REPEAT('x', 3000000)").await.unwrap();
+    });
+}
+
+/// Who has many databases gets no more of the node with them than with one, and others go on.
+#[test]
+fn an_owners_databases_share_a_part_of_the_node() {
+    alone(async {
+        let share = Share { node: 256 << 20, owner: 32 << 20, database: 24 << 20 };
+        let s = server(Config { memory: Budget::new(share), ..quick() }, None).await;
+        *s.users.owner.lock() = Some("one".into());
+        let mut all = Vec::new();
+        for i in 0..20 {
+            let mut c = Client::connect(s.addr, &format!("app.my-{i}")).await;
+            let mut sent = Writer::default();
+            sent.packet(|o| {
+                o.extend_from_slice(b"\x03sleep 15000 ");
+                o.resize(6 << 20, b'x');
+            });
+            let _ = c.io.write_all(&sent.out).await;
+            all.push(c);
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let held = s.node.cfg.memory.held() / MB as usize;
+        let running = (0..20).filter(|i| s.node.connections(&format!("my-{i}")) == 1).count();
+        println!("20 databases of one owner run {running} statements of 6 MB and hold {held} MB of the node's 256");
+        assert!((3..=5).contains(&running) && held <= 32);
+        *s.users.owner.lock() = Some("another".into());
+        let mut c = Client::connect(s.addr, "app.my-99").await;
+        assert_eq!(c.query(&format!("set {}", "x".repeat(6 << 20))).await.unwrap(), Vec::<String>::new());
+        drop(all);
+        until("all is given back", || s.node.cfg.memory.held() < 100_000).await;
+    });
+}
+
+/// Rows that a client doesn't read count, and the statement of one row too many ends.
+#[test]
+fn rows_nobody_reads_are_counted() {
+    alone(async {
+        let s = server(Config { memory: Budget::new(bytes(64 << 20)), ..quick() }, None).await;
+        let before = LIVE.load(SeqCst);
+        let mut all = Vec::new();
+        for _ in 0..12 {
+            let mut c = Client::connect(s.addr, "app.my-1").await;
+            // More than the sockets between them hold.
+            c.command(b"\x03rows 1 15000000").await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            all.push(c);
+        }
+        let kept = (LIVE.load(SeqCst) - before) / MB;
+        println!("12 rows of 15 MB that nobody reads: {kept} MB, of 64");
+        assert!(kept < 80, "{kept} MB");
+        let mut refused = 0;
+        for c in &mut all {
+            let rows = c.result().await;
+            refused += (rows.last().unwrap()[0] == 0xff && error(rows.last().unwrap()).0 == 1041) as usize;
+        }
+        assert!((6..12).contains(&refused), "{refused} refused");
     });
 }

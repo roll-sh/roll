@@ -13,7 +13,7 @@ struct Users(HashMap<String, Secret>);
 
 impl Catalog for Users {
     fn lookup<'a>(&'a self, _: &'a str, user: &'a str) -> BoxFuture<'a, anyhow::Result<Option<Account>>> {
-        let account = self.0.get(user).map(|s| Account { secret: s.clone(), read_only: user == "reader", max_connections: 500 });
+        let account = self.0.get(user).map(|s| Account { secret: s.clone(), read_only: user == "reader", who: None, max_connections: 500 });
         Box::pin(async move { Ok(account) })
     }
 }

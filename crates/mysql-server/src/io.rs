@@ -3,7 +3,8 @@
 use bytes::{Bytes, BytesMut};
 use mysql_proto::compress::{self, Algorithm};
 use mysql_proto::{Error, Packets, Writer};
-use crate::peers::Share;
+use crate::peers::Counted;
+use budget::Full;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::sync::Mutex;
@@ -20,6 +21,8 @@ pub type Io = Box<dyn Stream>;
 const READ: usize = 16 << 10;
 /// Buffers larger than this aren't kept from one command to the next.
 const KEEP: usize = 64 << 10;
+/// What is about to be sent counts from here on.
+const LARGE: usize = 128 << 10;
 
 /// Why no payload came.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,8 +30,8 @@ pub(crate) enum Broken {
     /// The client left, or went quiet in the middle of a packet.
     Gone,
     Protocol(Error),
-    /// The connections of its database hold too much already.
-    Full,
+    /// There is no room for what it sends.
+    Full(Full),
 }
 
 pub(crate) struct Input {
@@ -40,9 +43,12 @@ pub(crate) struct Input {
     pub frames: u8,
     pub compression: Option<Algorithm>,
     /// What all of it takes of the database's memory; nothing before a login.
-    pub share: Option<Share>,
+    pub share: Option<Counted>,
     /// The length of the command that runs: counted until [`Input::restart`], or until the next is read.
     pub taken: usize,
+    /// The size of the buffer that `raw` is a part of, and of that `plain` is: what was taken from
+    /// their fronts is there until all of it goes.
+    whole: [usize; 2],
 }
 
 impl Input {
@@ -61,15 +67,27 @@ impl Input {
             into.reserve(READ);
             self.r.read_buf(into).await
         };
+        self.tidy();
         self.count(0)?;
         Ok(n.map_err(|_| Broken::Gone)? > 0)
+    }
+
+    /// Whatever is left of a buffer that is gone for the most part gets one of its own.
+    fn tidy(&mut self) {
+        for (b, whole) in [&mut self.raw, &mut self.plain].into_iter().zip(&mut self.whole) {
+            *whole = (*whole).max(b.capacity());
+            if *whole > READ + 4096 && b.capacity() < *whole / 2 {
+                *b = BytesMut::from(&b[..]);
+                *whole = b.capacity();
+            }
+        }
     }
 
     /// Count the buffers and `more`, unless they are small: every connection may have small ones.
     fn count(&mut self, more: usize) -> Result<(), Broken> {
         let n = self.raw.capacity() + self.plain.capacity() + self.packets.held() + self.taken + more;
-        let counted = self.share.as_mut().is_none_or(|s| s.set(if n <= 3 * READ { 0 } else { n }));
-        if counted { Ok(()) } else { Err(Broken::Full) }
+        // Every awake connection has room for one read.
+        self.share.as_mut().map_or(Ok(()), |s| s.set(if n <= READ + 4096 { 0 } else { n })).map_err(Broken::Full)
     }
 
     /// Whether something was read that nobody has taken.
@@ -86,7 +104,14 @@ impl Input {
                 // Frames have numbers of their own; clients count the packets in them as they like.
                 self.packets.seq = *seq;
             }
-            if let Some(payload) = self.packets.next(&mut self.plain, max).map_err(Broken::Protocol)? {
+            self.tidy();
+            let whole = self.whole[1];
+            if let Some(mut payload) = self.packets.next(&mut self.plain, max).map_err(Broken::Protocol)? {
+                if payload.len() < whole / 2 {
+                    // Else a few bytes would hold all that came with them.
+                    payload = Bytes::copy_from_slice(&payload);
+                }
+                self.tidy();
                 self.taken = payload.len();
                 // It is here already, and what held it was counted.
                 let _ = self.count(0);
@@ -128,6 +153,8 @@ pub(crate) struct Output {
     /// Nobody waits for a client that is being closed.
     pub close: CancellationToken,
     pub gone: bool,
+    /// What waits to be sent, if it is much.
+    pub share: Option<Counted>,
 }
 
 impl Output {
@@ -159,7 +186,21 @@ impl Output {
             return Err(crate::Gone);
         }
         self.packets.out.clear();
+        for b in [&mut self.packets.out, &mut self.framed] {
+            if b.capacity() > LARGE {
+                *b = Vec::new();
+            }
+        }
+        let _ = self.count();
         Ok(())
+    }
+
+    /// Count what waits to be sent.
+    pub fn count(&mut self) -> Result<(), Full> {
+        let n = self.packets.out.capacity().max(self.packets.out.len());
+        // Compressed, it is there twice.
+        let n = if self.compression.is_some() { 2 * n } else { n };
+        self.share.as_mut().map_or(Ok(()), |s| s.set(if n <= LARGE { 0 } else { n }))
     }
 
     /// Answer the command whose last packet had the number before `seq`, its last frame that before
@@ -181,8 +222,8 @@ impl Wire {
     pub fn new(io: Io, close: CancellationToken) -> Wire {
         let (r, w) = tokio::io::split(io);
         Wire {
-            input: Mutex::new(Input { r, raw: BytesMut::new(), plain: BytesMut::new(), packets: Packets::default(), frames: 0, compression: None, share: None, taken: 0 }),
-            output: Output { w, packets: Writer::default(), frames: 0, compression: None, framed: Vec::new(), patience: Duration::from_secs(60), close, gone: false },
+            input: Mutex::new(Input { r, raw: BytesMut::new(), plain: BytesMut::new(), packets: Packets::default(), frames: 0, compression: None, share: None, taken: 0, whole: [0; 2] }),
+            output: Output { w, packets: Writer::default(), frames: 0, compression: None, framed: Vec::new(), patience: Duration::from_secs(60), close, gone: false, share: None },
         }
     }
 

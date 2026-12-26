@@ -10,7 +10,7 @@ struct Root(Secret);
 
 impl Catalog for Root {
     fn lookup<'a>(&'a self, _: &'a str, user: &'a str) -> BoxFuture<'a, anyhow::Result<Option<Account>>> {
-        let account = (user == "root").then(|| Account { secret: self.0.clone(), read_only: false, max_connections: 500 });
+        let account = (user == "root").then(|| Account { secret: self.0.clone(), read_only: false, who: None, max_connections: 500 });
         Box::pin(async move { Ok(account) })
     }
 }

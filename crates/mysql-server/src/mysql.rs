@@ -68,12 +68,8 @@ impl Sleepers for Others {
 }
 
 impl Room for Others {
-    fn take(&self, n: usize, must: bool) -> bool {
-        self.0.take(n as u64, must)
-    }
-
-    fn give(&self, n: usize) {
-        self.0.give(n as u64)
+    fn hold(&self) -> budget::Hold {
+        self.0.hold()
     }
 }
 

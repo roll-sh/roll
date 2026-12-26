@@ -8,7 +8,7 @@ use crate::compare::{Coercibility, mix};
 use crate::env::Env;
 use crate::error::{Error, Result};
 use crate::types::{Kind, Type};
-use crate::value::Value;
+use crate::value::{Value, part};
 use base64::Engine;
 use bytes::Bytes;
 
@@ -529,14 +529,14 @@ fn locate_at(c: &Call, a: &[Value], which: (usize, usize), from: Option<&Value>,
 fn left(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
     let (s, n) = (text(c, a, 0, env)?, int(c, a, 1, env)?.max(0) as usize);
     let to = c.collation.charset().offset(&s, n);
-    Ok(Value::Bytes(s.slice(..to)))
+    Ok(Value::Bytes(part(&s, ..to)))
 }
 
 fn right(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
     let (s, n) = (text(c, a, 0, env)?, int(c, a, 1, env)?.max(0) as usize);
     let cs = c.collation.charset();
     let from = cs.offset(&s, cs.chars(&s).saturating_sub(n));
-    Ok(Value::Bytes(s.slice(from..)))
+    Ok(Value::Bytes(part(&s, from..)))
 }
 
 fn substring(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
@@ -550,7 +550,7 @@ fn substring(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
     }
     let from = cs.offset(&s, start as usize);
     let to = from + cs.offset(&s[from..], usize::try_from(len).unwrap_or(usize::MAX));
-    Ok(Value::Bytes(s.slice(from..to)))
+    Ok(Value::Bytes(part(&s, from..to)))
 }
 
 fn pad(c: &Call, a: &[Value], env: &mut Env, front: bool) -> Result<Value> {
@@ -560,7 +560,7 @@ fn pad(c: &Call, a: &[Value], env: &mut Env, front: bool) -> Result<Value> {
     let have = cs.chars(&s);
     if n <= have {
         let to = cs.offset(&s, n);
-        return Ok(Value::Bytes(s.slice(..to)));
+        return Ok(Value::Bytes(part(&s, ..to)));
     }
     let each = cs.chars(&with);
     if each == 0 {
@@ -593,7 +593,7 @@ fn trim(c: &Call, a: &[Value], env: &mut Env, front: bool, back: bool) -> Result
         }
         to -= what.len();
     }
-    Ok(Value::Bytes(s.slice(from..to)))
+    Ok(Value::Bytes(part(&s, from..to)))
 }
 
 fn make_set(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
@@ -780,7 +780,7 @@ fn substring_index(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
             }
             left -= 1;
             if left == 0 {
-                return Ok(Value::Bytes(s.slice(..i)));
+                return Ok(Value::Bytes(part(&s, ..i)));
             }
             at = i + d.len();
         }
@@ -793,7 +793,7 @@ fn substring_index(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
             }
             left += 1;
             if left == 0 {
-                return Ok(Value::Bytes(s.slice(i + d.len()..)));
+                return Ok(Value::Bytes(part(&s, i + d.len()..)));
             }
             end = i;
         }

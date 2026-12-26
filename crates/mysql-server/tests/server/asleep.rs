@@ -52,7 +52,7 @@ async fn a_database_unloads_under_its_idle_connections_and_wakes_with_a_query() 
 /// Sleeping costs a database nothing, so what it may leave in memory has an end.
 #[tokio::test]
 async fn sessions_that_hold_too_much_arent_kept_asleep() {
-    let s = server(Config { asleep_bytes: 100_000, ..quick() }, None).await;
+    let s = server(Config { asleep: bytes(100_000), ..quick() }, None).await;
     let (mut a, mut b) = (Client::connect(s.addr, "app.my-1").await, Client::connect(s.addr, "app.my-1").await);
     a.query(&format!("set {}", "x".repeat(60_000))).await.unwrap();
     asleep(&s).await;
@@ -108,13 +108,19 @@ async fn wait_timeout_ends_a_sleeping_connection_and_a_deleted_user_doesnt_wake(
     assert_eq!((p.recv().await, s.node.is_loaded("my-2")), (None, false));
 }
 
+/// A year is a year for who sleeps, and a day for who holds something.
 #[tokio::test]
-async fn a_wait_timeout_of_a_year_still_ends() {
+async fn a_long_wait_timeout_is_for_those_asleep() {
     let s = server(Config { max_wait: Duration::from_millis(200), ..quick() }, None).await;
-    let mut c = Client::connect(s.addr, "app.my-1").await;
-    c.query("set wait=31536000000").await.unwrap();
-    c.seq = 0;
-    assert_eq!(error(&c.recv().await.unwrap()).0, 4031);
+    let (mut a, mut b) = (Client::connect(s.addr, "app.my-1").await, Client::connect(s.addr, "app.my-2").await);
+    for c in [&mut a, &mut b] {
+        c.query("set wait=31536000000").await.unwrap();
+    }
+    a.query("begin").await.unwrap();
+    a.seq = 0;
+    assert_eq!(error(&a.recv().await.unwrap()).0, 4031);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(b.query("select 1").await.unwrap(), ["1"]);
 }
 
 #[tokio::test]
