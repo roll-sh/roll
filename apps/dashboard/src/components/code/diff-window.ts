@@ -5,13 +5,13 @@
  * idle slot, with shiki loaded on first use.
  */
 
-import { useCallback, useEffect, useReducer, useRef, useState } from "react";
+import { startTransition, useCallback, useEffect, useReducer, useRef, useState } from "react";
 import type { Line } from "@/lib/diff";
 import type { Token } from "@/lib/highlight";
 
 export const BLOCK = 64;
 /** A row's height in a unified diff (`leading-5`); split rows that wrap get measured. */
-const ROW_PX = 20;
+export const ROW_PX = 20;
 /** Blocks this far outside the viewport are already rendered, so scrolling never shows a gap. */
 const MARGIN = "1500px 0px";
 /** Blocks shown before the first intersection report (and where there's no IntersectionObserver). */
@@ -24,6 +24,27 @@ export function scroller(from: HTMLElement | null): Element | null {
     if (y === "auto" || y === "scroll" || y === "overlay") return el;
   }
   return null;
+}
+
+/** Calls `then` once `el` is as near the screen as rows are drawn (at once where nothing can say). */
+export function whenNear(el: HTMLElement, then: () => void): () => void {
+  if (typeof IntersectionObserver === "undefined") {
+    then();
+    return () => {};
+  }
+  const obs = new IntersectionObserver((entries) => entries.some((e) => e.isIntersecting) && then(), { root: scroller(el.parentElement), rootMargin: MARGIN });
+  obs.observe(el);
+  return () => obs.disconnect();
+}
+
+/** Keeps what's being read where it is when `el`, all of it above the screen, just grew by `by` px. */
+export function keepPlace(el: HTMLElement, by: number) {
+  if (!by) return;
+  const box = scroller(el.parentElement);
+  const top = box ? box.getBoundingClientRect().top : 0;
+  if (el.getBoundingClientRect().bottom - by > top) return;
+  if (box) box.scrollTop += by;
+  else window.scrollBy(0, by);
 }
 
 export interface RowWindow {
@@ -39,8 +60,12 @@ export interface RowWindow {
   height: (b: number, rows: number) => number;
 }
 
-export function useRowWindow(forced: ReadonlySet<number>, rowPx = ROW_PX, layout = ""): RowWindow {
+/** `whole`: every block's rows stay (a small diff), so the browser's own find and selecting see them. */
+export function useRowWindow(forced: ReadonlySet<number>, rowPx = ROW_PX, layout = "", whole = false): RowWindow {
   const [near, setNear] = useState<ReadonlySet<number> | null>(null);
+  // The rest of them come after the first ones, without holding up the page.
+  const [all, setAll] = useState(false);
+  useEffect(() => startTransition(() => setAll(whole)), [whole]);
   const [frameEl, setFrame] = useState<HTMLDivElement | null>(null);
   const heights = useRef(new Map<number, number>()).current;
   // Heights measured under another layout (wrapped lines, a gutter) are wrong now: estimate again.
@@ -137,7 +162,7 @@ export function useRowWindow(forced: ReadonlySet<number>, rowPx = ROW_PX, layout
   return {
     frame: setFrame,
     block,
-    live: (b) => forced.has(b) || (near ? near.has(b) : b < FIRST),
+    live: (b) => all || forced.has(b) || (near ? near.has(b) : b < FIRST),
     seen: (b) => near?.has(b) ?? false,
     height: (b, rows) => heights.get(b) ?? rows * rowPx,
   };

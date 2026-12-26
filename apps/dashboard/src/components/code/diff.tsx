@@ -1,9 +1,9 @@
 import { Check, ChevronDown, Link2, ChevronRight, ChevronsUpDown, ChevronUp, Copy, FileText, FoldVertical, MessageSquare, MessageSquarePlus, Search, UnfoldVertical } from "lucide-react";
-import { Fragment, memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Fragment, memo, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { DiffTree } from "./diff-tree";
 import { diffPrint, markViewed, mergeViewed, overPending, readPending, readViewed, sendMark, viewedState, writeViewed, type Viewed, type ViewedMap } from "@/lib/diff-viewed";
 import { codeApi, type FileDiff, type Thread, type ThreadSide } from "@/lib/code-api";
-import { diffLines, fileLines, splitRows, toPatch, type Expansion, type Gap, type Line, type Side } from "@/lib/diff";
+import { diffLines, fileLines, FOLD_ROWS, splitRows, toPatch, type Expansion, type Gap, type Line, type Side } from "@/lib/diff";
 import {
   draftsOnRow,
   endsSelection,
@@ -21,11 +21,13 @@ import {
   type PendingReview,
   type Placement,
 } from "@/lib/review";
+import { drawing, fileRowCount, startsFolded, type DiffFile } from "@/lib/diff-later";
 import { diffHash, parseDiffHash } from "@/lib/diff-link";
 import { isMac } from "@/lib/agents-selection";
 import { findInDiff, matchFrom, type DiffMatch, type DiffQuery } from "@/lib/diff-search";
 import { FindBar, firstVisibleLine, revealMatch, usePaintMatches } from "./diff-find";
-import { BLOCK, codeOf, useHighlight, useRowWindow } from "./diff-window";
+import { useRest, type Rest } from "./diff-rest";
+import { BLOCK, codeOf, keepPlace, ROW_PX, useHighlight, useRowWindow, whenNear } from "./diff-window";
 import { ThreadCard, type ThreadActions } from "./thread";
 import { isLetter } from "@/lib/letter-key";
 import { Link } from "@/components/link";
@@ -46,9 +48,6 @@ export type DiffAt = {
    *  diff by default is diffed in the browser from it ("Load diff"). */
   base?: string;
 };
-
-/** Files over this many diff lines start collapsed (unless they have threads). */
-const COLLAPSE_LINES = 400;
 
 export type DiffMode = "unified" | "split";
 
@@ -115,6 +114,8 @@ interface FileCtx {
   /** The lines a link names (`#diff-<path>:R12`), highlighted, and picking them by their numbers. */
   mark: LineSelection | null;
   onMark?: (at: { side: ThreadSide; line: number }, extend: boolean) => void;
+  /** Its rows all stay drawn (a small diff's), unless it's a long file opened. */
+  whole: boolean;
 }
 
 /** Whether a row shows a line of the selection: a context row is on both sides. */
@@ -344,8 +345,8 @@ function Unified({ ctx, placement, findLine }: { ctx: FileCtx; placement: Placem
     (i) => !!compose && (draftsOnRow(compose.pending, ctx.file.path, ctx.lines[i], undefined, ctx.file.old_path).length > 0 || endsSelection(compose.selection, ctx.file.path, ctx.lines[i])),
     findLine,
   );
-  const win = useRowWindow(forced);
   const n = ctx.lines.length;
+  const win = useRowWindow(forced, ROW_PX, "", ctx.whole && n <= FOLD_ROWS);
   const wide = useMemo(() => unifiedWidth(ctx.lines), [ctx.lines]);
   return (
     <div ref={win.frame} className="overflow-x-auto focus-visible:outline-1 focus-visible:outline-accent/60" data-diff-frame tabIndex={0} role="region" aria-label={`Changes to ${ctx.file.path}`}>
@@ -488,8 +489,8 @@ function Split({ ctx, threads, findLine }: { ctx: FileCtx; threads: Thread[]; fi
       endsSelection(compose.selection, p, b, "new")
     );
   }, findRow);
-  const win = useRowWindow(forced);
   const n = rows.length;
+  const win = useRowWindow(forced, ROW_PX, "", ctx.whole && n <= FOLD_ROWS);
   return (
     <div ref={win.frame} className="overflow-x-auto focus-visible:outline-1 focus-visible:outline-accent/60" data-diff-frame tabIndex={0} role="region" aria-label={`Changes to ${ctx.file.path}`}>
       <table className="w-full table-fixed border-collapse font-mono text-[12px] leading-5">
@@ -583,11 +584,22 @@ function LoadDiff({ file, at, onLoaded }: { file: FileDiff; at?: DiffAt; onLoade
   );
 }
 
-/** A patch's row count without parsing it (a collapsed file never parses). */
-function patchRows(patch: string) {
-  let n = 1;
-  for (let i = patch.indexOf("\n"); i !== -1; i = patch.indexOf("\n", i + 1)) n++;
-  return n;
+/** In the place of rows that aren't here yet: that they're being read, or that they couldn't be. */
+function Waiting({ rest }: { rest?: Rest }) {
+  return (
+    <p className="sticky top-24 px-4 py-3 text-[12px] text-subtle" role="status">
+      {rest?.state === "failed" ? (
+        <>
+          <span className="text-danger">This file&apos;s changes couldn&apos;t be read.</span>{" "}
+          <button type="button" onClick={() => rest.ask(true)} className="text-accent hover:underline">
+            Try again
+          </button>
+        </>
+      ) : (
+        <span className="shimmer">Reading…</span>
+      )}
+    </p>
+  );
 }
 
 export function FileDiffView({
@@ -606,8 +618,17 @@ export function FileDiffView({
   mark = null,
   onMark,
   reveal = 0,
+  first = true,
+  whole = false,
+  rest,
 }: {
-  file: FileDiff;
+  file: DiffFile;
+  /** Drawn from the start; else its rows are once it's near the screen (a large diff's later files). */
+  first?: boolean;
+  /** Every row stays drawn wherever it scrolls (a small diff). */
+  whole?: boolean;
+  /** Reading the files the page left for later: one that's wanted asks for them. */
+  rest?: Rest;
   /** This file's lines a link names, and picking them (the viewer holds them; see `diffHash`). */
   mark?: LineSelection | null;
   onMark?: (path: string, at: { side: ThreadSide; line: number }, extend: boolean) => void;
@@ -643,7 +664,16 @@ export function FileDiffView({
   // On the whole file (line 0): under its header, not at a line.
   const fileThreads = useMemo(() => threads.filter((t) => t.line === 0 && !t.outdated), [threads]);
   const lineThreads = useMemo(() => threads.filter((t) => t.line !== 0 || t.outdated), [threads]);
-  const [open, setOpen] = useState(() => !file.patch || patchRows(file.patch) <= COLLAPSE_LINES || threads.length > 0);
+  const [open, setOpen] = useState(() => !startsFolded(file) || threads.length > 0);
+  const focusedHere = focused != null && threads.some((t) => t.id === focused);
+  // Drawn once it's near the screen, or something in it is gone to, and then it stays drawn. Until
+  // then it's its name, its counts and a box as tall as its rows.
+  const count = useMemo(() => fileRowCount(file), [file]);
+  const [near, setNear] = useState(first || !count.unified);
+  const drawn = near || first || focusedHere || findLine != null || reveal > 0;
+  if (drawn && !near) setNear(true);
+  // Not here to be read yet: not drawn, or its patch comes after the page.
+  const waiting = !drawn || !!file.later;
   // Unchanged lines shown (all, or a gap's twenty at a time): the new file's text, read when first
   // asked for. Not an added or deleted file's (it shows every line already), nor a submodule's.
   const [expanding, setExpanding] = useState(false);
@@ -681,10 +711,9 @@ export function FileDiffView({
   const stepRef = useRef(step);
   stepRef.current = step;
   const onGap = useCallback((gap: Gap, s: GapStep) => stepRef.current(gap, s), []);
-  const lines = useMemo(() => (open && file.patch ? fileLines(file.patch, expansion, quiet, expandable) : []), [open, file.patch, expansion, quiet, expandable]);
-  const placement = useMemo(() => (review ? placeUnified(lines, lineThreads) : null), [lines, lineThreads, review]);
+  const lines = useMemo(() => (open && !waiting && file.patch ? fileLines(file.patch, expansion, quiet, expandable) : []), [open, waiting, file.patch, expansion, quiet, expandable]);
+  const placement = useMemo(() => (review && !waiting ? placeUnified(lines, lineThreads) : null), [lines, lineThreads, review, waiting]);
   const [showOutdated, setShowOutdated] = useState(false);
-  const focusedHere = focused != null && threads.some((t) => t.id === focused);
   const focusedOutdated = focused != null && (placement?.outdated.some((t) => t.id === focused) ?? false);
 
   useEffect(() => {
@@ -701,10 +730,34 @@ export function FileDiffView({
   // The first row the range shows (its first line can be outside the diff).
   const markLine = useMemo(() => (mark ? lines.findIndex((l) => rowSpots(l).some((s) => s.side === mark.side && s.line >= mark.start && s.line <= mark.end)) : -1), [mark, lines]);
   const box = useRef<HTMLDivElement>(null);
+  const head = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!drawn && box.current) return whenNear(box.current, () => setNear(true));
+  }, [drawn]);
+  const missing = open && drawn && !!file.later;
+  useEffect(() => {
+    if (missing && rest?.state === "later") rest.ask();
+  }, [missing, rest]);
+  // The box in place of its rows, by the rows it'll have. When they come and it was wrong (lines
+  // that wrap, a comment), what's being read below stays where it is.
+  const held = open && waiting && count.unified ? ((mode === "split" ? count.split : count.unified) + (count.more && at && onExpansion ? 1 : 0)) * ROW_PX : null;
+  const wasHeld = useRef<number | null>(null);
+  useLayoutEffect(() => {
+    const was = wasHeld.current;
+    wasHeld.current = held;
+    if (was != null && was !== held && box.current && head.current) keepPlace(box.current, box.current.clientHeight - head.current.offsetHeight - was);
+  }, [held]);
   useEffect(() => {
     if (reveal) setOpen(true);
   }, [reveal]);
   const revealed = useRef(0);
+  // A thread or a linked line in a file that isn't read yet: the page goes to the file at once, and
+  // to the line when it's here (unless the reader went on meanwhile).
+  const placed = useRef(0);
+  const goTo = focusedHere && !!file.later;
+  useEffect(() => {
+    if (goTo) box.current?.scrollIntoView({ block: "start" });
+  }, [goTo]);
   // A linked line the diff folds away (an unchanged one): every line is shown first, once per link
   // (the file couldn't be read, or the line isn't in it: the page opens at the file).
   const expandedFor = useRef(0);
@@ -717,6 +770,18 @@ export function FileDiffView({
   };
   useEffect(() => {
     if (!reveal || revealed.current === reveal || (file.patch && !lines.length) || expanding) return;
+    if (file.later) {
+      if (placed.current !== reveal) requestAnimationFrame(() => box.current?.scrollIntoView({ block: "start" }));
+      placed.current = reveal;
+      return;
+    }
+    if (placed.current === reveal && box.current) {
+      const { top, bottom } = box.current.getBoundingClientRect();
+      if (bottom < 0 || top > window.innerHeight) {
+        revealed.current = reveal;
+        return;
+      }
+    }
     if (markLine < 0 && expandable && expansion?.reveal !== "all" && expandedFor.current !== reveal) {
       expandedFor.current = reveal;
       expandAll.current();
@@ -724,16 +789,17 @@ export function FileDiffView({
     }
     revealed.current = reveal;
     requestAnimationFrame(() => {
-      const row = markLine >= 0 ? box.current?.querySelector(`[data-l="${index}:${markLine}"]`) : null;
+      // The line's whole row: with a long line's own cell, its numbers would scroll out of view.
+      const row = markLine >= 0 ? box.current?.querySelector(`[data-l="${index}:${markLine}"]`)?.closest("tr") : null;
       (row ?? box.current)?.scrollIntoView({ block: row ? "center" : "start" });
     });
-  }, [reveal, lines, markLine, index, file.path, file.patch, expanding, expandable, expansion]);
+  }, [reveal, lines, markLine, index, file.path, file.patch, file.later, expanding, expandable, expansion]);
   const pin = findLine ?? (markLine >= 0 ? markLine : null);
 
   const onMarkHere = useMemo(() => onMark && ((at: { side: ThreadSide; line: number }, extend: boolean) => onMark(file.path, at, extend)), [onMark, file.path]);
   const ctx: FileCtx = useMemo(
-    () => ({ file, index, lines, review, focused, onGap: expandable ? onGap : undefined, mark, onMark: onMarkHere }),
-    [file, index, lines, review, focused, expandable, onGap, mark, onMarkHere],
+    () => ({ file, index, lines, review, focused, onGap: expandable ? onGap : undefined, mark, onMark: onMarkHere, whole }),
+    [file, index, lines, review, focused, expandable, onGap, mark, onMarkHere, whole],
   );
   const kind = file.change === "added" ? "A" : file.change === "deleted" ? "D" : file.change === "renamed" ? "R" : "M";
   const unresolved = threads.filter((t) => !t.resolved).length;
@@ -752,7 +818,7 @@ export function FileDiffView({
       {/* The file's name stays in view while its lines scroll (GitHub's), under the page's header
           (`--diff-top` where the diff has a scroller of its own). Square: stuck mid-file, rounded
           corners would show the lines through them; the file's box rounds it at rest. */}
-      <div className="sticky top-[var(--diff-top,var(--public-top,2.75rem))] z-10 flex items-center border-b border-line bg-panel-2">
+      <div ref={head} className="sticky top-[var(--diff-top,var(--public-top,2.75rem))] z-10 flex items-center border-b border-line bg-panel-2">
         <button
           type="button"
           onClick={() => setOpen((o) => !o)}
@@ -784,7 +850,7 @@ export function FileDiffView({
             <span className="text-ok">+{file.additions}</span> <span className="text-danger">−{file.deletions}</span>
           </span>
         </button>
-        {compose && (
+        {drawn && compose && (
           <button
             type="button"
             onClick={() => {
@@ -798,8 +864,8 @@ export function FileDiffView({
             <MessageSquarePlus className="size-3.5" strokeWidth={1.5} />
           </button>
         )}
-        <FileActions file={file} at={at} whole={expandable ? { shown: expansion?.reveal === "all", busy: expanding, unread, toggle: toggleAll } : undefined} />
-        {onViewed && (
+        {drawn && <FileActions file={file} at={at} whole={expandable ? { shown: expansion?.reveal === "all", busy: expanding, unread, toggle: toggleAll } : undefined} />}
+        {drawn && onViewed && (
           <label className="mr-3 flex shrink-0 cursor-pointer items-center gap-1.5 text-[11.5px] text-muted hover:text-fg">
             {viewed === "changed" && <span className="text-accent">changed since you viewed</span>}
             <input type="checkbox" checked={viewed === "viewed"} onChange={(e) => onViewed(e.target.checked)} className="accent-[var(--accent)]" aria-label={`Viewed ${file.path}`} />
@@ -807,7 +873,7 @@ export function FileDiffView({
           </label>
         )}
       </div>
-      {open && (fileThreads.length > 0 || fileDrafts.length > 0 || composingFile) && (
+      {open && drawn && (fileThreads.length > 0 || fileDrafts.length > 0 || composingFile) && (
         <div className="space-y-2 border-b border-line bg-bg px-3 py-3">
           {fileThreads.map((t) => (
             <ThreadCard key={t.id} thread={t} actions={review?.actions} focused={focused === t.id} />
@@ -816,7 +882,9 @@ export function FileDiffView({
           {compose && composingFile && compose.renderComposer({ ...compose.selection!, path: fileSide === "old" ? (file.old_path ?? file.path) : file.path }, null)}
         </div>
       )}
+      {held != null && <div style={{ height: held }}>{drawn && <Waiting rest={rest} />}</div>}
       {open &&
+        !waiting &&
         (file.binary ? (
           <p className="px-4 py-3 text-[12px] text-subtle">Binary file</p>
         ) : file.change === "renamed" && file.patch === "" ? (
@@ -923,8 +991,15 @@ export function DiffList({
   mark = null,
   onMark,
   reveal,
+  first = Infinity,
+  whole = false,
+  rest,
 }: {
-  files: FileDiff[];
+  files: DiffFile[];
+  /** How many of the files are drawn from the start (see `FileDiffView`). */
+  first?: number;
+  whole?: boolean;
+  rest?: Rest;
   at?: DiffAt;
   quiet?: boolean;
   /** The lines a link names, picking them, and each link followed (see `FileDiffView`). */
@@ -963,6 +1038,9 @@ export function DiffList({
           mark={mark?.path === f.path ? mark : null}
           onMark={onMark}
           reveal={reveal?.path === f.path ? reveal.n : 0}
+          first={i < first}
+          whole={whole}
+          rest={rest}
         />
       ))}
     </div>
@@ -984,7 +1062,8 @@ const TREE_KEY = "roll.diff.tree";
 export type ViewedSync = { read: () => Promise<ViewedMap>; mark: (path: string, print: string | null) => Promise<unknown> };
 
 export function DiffViewer({
-  files,
+  files: given,
+  rest: read,
   review,
   viewedScope,
   viewedSync,
@@ -994,7 +1073,9 @@ export function DiffViewer({
 }: {
   /** The marks follow the person across browsers: read from roll and merged, each mark written there too. */
   viewedSync?: ViewedSync;
-  files: FileDiff[];
+  files: DiffFile[];
+  /** The whole diff again, for the files a large one's page left for later. */
+  rest?: () => Promise<FileDiff[]>;
   review?: DiffReview;
   viewedScope?: string;
   at?: DiffAt;
@@ -1004,6 +1085,10 @@ export function DiffViewer({
    *  the link is that view's. Changes no markup (it can differ from the server's render). */
   followLinks?: boolean;
 }) {
+  const { files, rest } = useRest(given, read);
+  // A large diff's files are drawn as they come near the screen; a small one is drawn whole.
+  const { first, whole } = useMemo(() => drawing(files), [files]);
+  const large = first < files.length;
   const [viewed, setViewed] = useState<ViewedMap>({});
   const sync = useRef(viewedSync);
   sync.current = viewedSync;
@@ -1070,7 +1155,7 @@ export function DiffViewer({
     if (review) for (const f of files) out[f.path] = threadsForFile(f, review.threads).filter((t) => !t.resolved).length;
     return out;
   }, [files, review]);
-  const jump = (path: string) => document.getElementById(`diff-${path}`)?.scrollIntoView({ block: "start", behavior: "smooth" });
+  const jump = (path: string) => document.getElementById(`diff-${path}`)?.scrollIntoView({ block: "start", behavior: large ? "auto" : "smooth" });
   const [mode, setMode] = useState<DiffMode>("unified");
   const [innerFocus, setInnerFocus] = useState<string | null>(null);
   const focused = review?.focused !== undefined ? review.focused : innerFocus;
@@ -1271,6 +1356,7 @@ export function DiffViewer({
   }, [found]);
   usePaintMatches(root, matches, found);
   const openFind = () => {
+    rest.ask();
     const picked = document.getSelection()?.toString() ?? "";
     setQuery((q) => (picked && !picked.includes("\n") ? { text: picked, caseSensitive: q?.caseSensitive ?? false } : (q ?? { text: "", caseSensitive: false })));
     requestAnimationFrame(() => input.current?.select());
@@ -1285,6 +1371,7 @@ export function DiffViewer({
   const onKeyDown = (e: React.KeyboardEvent) => {
     const mod = e.metaKey || e.ctrlKey;
     if (mod && !e.altKey && !e.shiftKey && isLetter(e, "f")) {
+      if (large && e.target === input.current) return;
       e.preventDefault();
       openFind();
     } else if (finding && mod && !e.altKey && isLetter(e, "g")) {
@@ -1295,6 +1382,23 @@ export function DiffViewer({
       closeFind();
     }
   };
+
+  // Of a large diff the browser's find sees only what's drawn: ⌘F anywhere on its page finds in the
+  // diff (as a long file's page does, `code-lines.tsx`). Pressed again in the bar, it's the browser's.
+  const finder = useRef(openFind);
+  finder.current = openFind;
+  useEffect(() => {
+    if (!large || !lineLinks) return;
+    const onFind = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || !(isMac() ? e.metaKey : e.ctrlKey) || e.shiftKey || e.altKey || !isLetter(e, "f")) return;
+      const el = e.target as HTMLElement | null;
+      if (el && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName))) return;
+      e.preventDefault();
+      finder.current();
+    };
+    window.addEventListener("keydown", onFind);
+    return () => window.removeEventListener("keydown", onFind);
+  }, [large, lineLinks]);
 
   const adds = files.reduce((s, f) => s + f.additions, 0);
   const dels = files.reduce((s, f) => s + f.deletions, 0);
@@ -1401,8 +1505,8 @@ export function DiffViewer({
           </div>
         )}
         <div className="min-w-0">
-          {query && <FindBar query={query} onQuery={setQuery} count={matches.length} current={Math.min(current, matches.length - 1)} onStep={step} onClose={closeFind} input={input} />}
-          <DiffList files={files} mode={mode} review={review} focused={focused} found={found} viewed={viewedScope ? viewed : undefined} onViewed={viewedScope ? markFile : undefined} at={at} quiet={quiet} expansions={expansionOf} onExpansion={setExpansion} mark={mark} onMark={lineLinks ? onMark : undefined} reveal={reveal} />
+          {query && <FindBar query={query} onQuery={setQuery} count={matches.length} current={Math.min(current, matches.length - 1)} onStep={step} onClose={closeFind} input={input} pending={rest.state === "in" ? undefined : { failed: rest.state === "failed", again: () => rest.ask(true) }} />}
+          <DiffList files={files} mode={mode} review={review} focused={focused} found={found} viewed={viewedScope ? viewed : undefined} onViewed={viewedScope ? markFile : undefined} at={at} quiet={quiet} expansions={expansionOf} onExpansion={setExpansion} mark={mark} onMark={lineLinks ? onMark : undefined} reveal={reveal} first={first} whole={whole && lineLinks} rest={rest} />
         </div>
       </div>
       {elsewhere.length > 0 && (
