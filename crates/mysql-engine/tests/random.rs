@@ -188,12 +188,13 @@ const PLAIN: &str = "SET optimizer_switch = 'hash_join=off,block_nested_loop=off
 
 impl Sides {
     /// Answers how the two differ in it.
-    async fn set_up(&mut self, statements: &[String]) -> Option<String> {
+    async fn set_up(&mut self, statements: &[String], strict: bool) -> Option<String> {
         let bare: Vec<String> = statements.iter().map(|s| if s.starts_with("CREATE") { usual::bare(s) } else { s.clone() }).collect();
         let (a, b, _) = tokio::join!(self.real.setup(statements), self.other.setup(statements), self.bare.setup(&bare));
         self.plain.session.quiet(&format!("USE {}", self.plain.database), true).await;
         let code = |f: &Option<(String, String)>| f.as_ref().map(|(sql, e)| (sql.clone(), e.split(' ').nth(1).map(str::to_string)));
-        (code(&a) != code(&b)).then(|| format!("-- real: {a:?}\n-- other: {b:?}"))
+        // (Data that both refuse would leave nothing to compare.)
+        (code(&a) != code(&b) || strict && a.is_some()).then(|| format!("-- real: {a:?}\n-- other: {b:?}"))
     }
 
     /// The two that are compared now.
@@ -241,11 +242,11 @@ async fn minimise(sides: &mut Sides, setup: &[String], q: Query, itself: bool) -
     let less = async |statements: Vec<String>, q: Query| {
         let until = Instant::now() + Duration::from_secs(8);
         let set = shrink(statements, until, async |s| {
-            sides.lock().await.set_up(s).await;
+            sides.lock().await.set_up(s, false).await;
             bad(&q).await
         });
         let set = set.await;
-        sides.lock().await.set_up(&set).await;
+        sides.lock().await.set_up(&set, false).await;
         set
     };
     let mut setup = less(setup.to_vec(), with(sql.clone())).await;
@@ -267,6 +268,9 @@ struct Seen {
     asked: usize,
     found: usize,
     unsure: usize,
+    /// How many answered rows, and how many rows that were.
+    full: usize,
+    rows: usize,
     /// Ours with indexes against ours without.
     own: usize,
     unread: usize,
@@ -283,7 +287,7 @@ async fn work(mut sides: Sides, mut seed: u64, step: u64, until: Instant, itself
         let shop = usual.then(|| usual::World::new(&mut r));
         let schema = (!usual).then(|| generate::schema(&mut r));
         let mut done = shop.as_ref().map(|w| &w.setup).or(schema.as_ref().map(|s| &s.setup)).unwrap().clone();
-        let differs = sides.set_up(&done).await;
+        let differs = sides.set_up(&done, true).await;
         if let Some(how) = differs {
             seen.lock().unwrap().found += 1;
             println!("-- seed {seed}: the schema\n{how}\n");
@@ -300,6 +304,12 @@ async fn work(mut sides: Sides, mut seed: u64, step: u64, until: Instant, itself
             };
             let (a, b) = sides.ask(&q).await;
             let c = sides.bare.ask(&q).await;
+            if let (Answer::Rows(text), false) = (&a, q.write) {
+                let rows = text.rsplit("rows ").next().and_then(|n| n.trim().parse().ok()).unwrap_or(0);
+                let mut seen = seen.lock().unwrap();
+                seen.full += (rows > 0) as usize;
+                seen.rows += rows;
+            }
             if !itself && differ(&c, &b) {
                 let mut now = seen.lock().unwrap();
                 now.own += 1;
@@ -311,7 +321,7 @@ async fn work(mut sides: Sides, mut seed: u64, step: u64, until: Instant, itself
                     let (c, b) = sides.ask(&q).await;
                     sides.own = false;
                     println!("-- seed {seed}: OURS DIFFERS WITH ITSELF\n{};\n{};\n-- without indexes: {c:?}\n-- with: {b:?}\n", setup.join(";\n"), q.sql);
-                    sides.set_up(&done).await;
+                    sides.set_up(&done, false).await;
                 }
             }
             if let Answer::Error(code, text) = &a {
@@ -345,11 +355,11 @@ async fn work(mut sides: Sides, mut seed: u64, step: u64, until: Instant, itself
                     if !differ(&a, &b) {
                         let (a, b, sql) = first;
                         println!("-- seed {seed}: ONLY ONCE, after {} statements: what is stored matters. Asked again at once the same: {again}\n{sql};\n-- real: {a:?}\n-- other: {b:?}\n-- its plan: {plan:?}\n", done.len());
-                        sides.set_up(&done).await;
+                        sides.set_up(&done, false).await;
                         continue;
                     }
                     println!("-- seed {seed}\n{};\n{};\n-- real: {a:?}\n-- other: {b:?}\n", setup.join(";\n"), q.sql);
-                    sides.set_up(&done).await;
+                    sides.set_up(&done, false).await;
                 }
             }
             if q.write {
@@ -400,6 +410,7 @@ async fn random_queries_have_the_real_servers_answers() {
     futures::future::join_all(all).await;
     let seen = seen.lock().unwrap();
     println!("{} statements, {} differences, {} where MySQL differs with itself, {} where ours does without its indexes", seen.asked, seen.found, seen.unsure, seen.own);
+    println!("{} queries answered rows, {} in all", seen.full, seen.rows);
     let mut known: Vec<_> = seen.known.iter().collect();
     known.sort_by_key(|(_, n)| std::cmp::Reverse(**n));
     for (class, n) in known {
