@@ -3,14 +3,15 @@ import { formatCount } from "@/lib/format-count";
 import { ApiError, formatBytes } from "@/lib/roll-api";
 import { useOpenCard } from "../open";
 import { AskAdmins } from "../people";
-import { useCompute, useDetail, type Definitions } from "./read";
-import { calledOf, HELD, shortType, type Table } from "./tables";
+import { useSql } from "./host";
+import { useDetail, type Definitions } from "./read";
+import { calledOf, HELD, type Table } from "./tables";
 
 /** What a table is made of: its columns, its indexes and what points at it. None of its rows. */
 export function TableColumns({ table, definitions, open }: { table: Table; definitions: Definitions; open: (called: string) => void }) {
   const { can } = useOpenCard();
   const { value: known, error, again } = useDetail(table);
-  const { asleep } = useCompute();
+  const { asleep, dialect } = useSql();
   const detail = definitions.value ?? known;
   const about = new Map(detail?.columns.map((c) => [c.name, c]));
   return (
@@ -48,7 +49,7 @@ export function TableColumns({ table, definitions, open }: { table: Table; defin
                         <ArrowUpRight />
                       </button>
                     )}
-                    {c?.made ? <span>Made by the database</span> : c?.default ? <span title={c.default}>{plainDefault(c.default)}</span> : c?.has_default ? <span>Has a default</span> : null}
+                    {c?.made ? <span>Made by the database</span> : c?.default ? <span title={c.default}>{dialect.gets(c.default)}</span> : c?.has_default ? <span>Has a default</span> : null}
                     {c?.nullable && <span>Can be null</span>}
                     {c?.labels && <span title={c.labels.join(", ") + others(c.label_count, c.labels)}>{c.labels.join(", ") + others(c.label_count, c.labels)}</span>}
                     {c?.comment && <span title={c.comment}>{c.comment}</span>}
@@ -89,7 +90,7 @@ export function TableColumns({ table, definitions, open }: { table: Table; defin
                 <code>{i.definition?.replace(/^.*? USING (btree )?/, "") ?? `(${i.columns.map((c) => c ?? "an expression").join(", ")})`}</code>
                 {i.partial && !i.definition && <small>Some rows</small>}
                 {i.unique && <small>{i.primary ? "Key" : "Unique"}</small>}
-                {i.bytes === null ? <small title={HELD}>Locked</small> : <small>{formatBytes(i.bytes)}</small>}
+                {i.bytes === null ? <small title={HELD}>Locked</small> : i.bytes !== undefined && <small>{formatBytes(i.bytes)}</small>}
               </p>
             ))}
             {detail.index_count > detail.indexes.length && <p className="pg-rest">{`${formatCount(detail.index_count - detail.indexes.length)} more`}</p>}
@@ -116,5 +117,3 @@ export function TableColumns({ table, definitions, open }: { table: Table; defin
 }
 /** How many there are besides these. */
 const others = (count: number | null | undefined, of: readonly unknown[]) => (count && count > of.length ? ` and ${formatCount(count - of.length)} more` : "");
-/** `'new'::public.order_status` is `'new'`. */
-const plainDefault = (sql: string) => (/^nextval\(/.test(sql) ? "Counts up" : `Default ${shortType(sql.replace(/^('(?:[^']|'')*')::[\w ."]+$/, "$1"))}`);

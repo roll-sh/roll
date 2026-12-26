@@ -2,7 +2,8 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState, type KeyboardE
 import { Check, ChevronRight, Eye, Search, Table2 } from "lucide-react";
 import { formatCount } from "@/lib/format-count";
 import { formatBytes } from "@/lib/roll-api";
-import { useCompute, useNamed, type Tables } from "./read";
+import { useSql, type Tables } from "./host";
+import { useNamed } from "./read";
 import { calledOf, HELD, type Table } from "./tables";
 
 type Props = { of: Tables; /** The open one. */ value?: Table; pick: (t: Table) => void; /** In a menu: names and rows only. */ small?: boolean };
@@ -18,7 +19,7 @@ function usePaused(typed: string) {
 }
 
 /** A thousand of them can be there, so only the two the cursor leaves and enters are drawn again. */
-const Row = memo(function Row({ t, i, at, open, asked, share, small, move, pick }: { t: Table; i: number; at: boolean; open: boolean; asked: string; share: number; small?: boolean; move: (i: number) => void; pick: (t: Table) => void }) {
+const Row = memo(function Row({ t, i, counter, at, open, asked, share, small, move, pick }: { t: Table; i: number; /** Whose count its rows are. */ counter: string; at: boolean; open: boolean; asked: string; share: number; small?: boolean; move: (i: number) => void; pick: (t: Table) => void }) {
   const holds = (c: string) => Number(c.toLowerCase().includes(asked));
   const columns = small ? [] : asked ? [...t.columns].sort((a, b) => holds(b[0]) - holds(a[0])) : t.columns;
   const Icon = t.kind === "view" ? Eye : Table2;
@@ -26,16 +27,14 @@ const Row = memo(function Row({ t, i, at, open, asked, share, small, move, pick 
     <button role="option" aria-selected={open} data-cursor={at} onPointerMove={at ? undefined : () => move(i)} onClick={() => pick(t)}>
       <Icon />
       <span>
-        {t.schema !== "public" && <i>{t.schema}.</i>}
+        {t.schema && t.schema !== "public" && <i>{t.schema}.</i>}
         {t.name}
       </span>
       {!small && <small className="pg-columns">{columns.slice(0, 30).map(([c]) => c).join(", ")}</small>}
-      <small title={t.rows === null ? undefined : "About, as Postgres last counted"}>{t.kind === "view" ? "View" : t.rows === null ? "" : `${formatCount(t.rows)}${small ? "" : t.rows === 1 ? " row" : " rows"}`}</small>
+      <small title={t.rows === null ? undefined : `About, as ${counter} last counted`}>{t.kind === "view" ? "View" : t.rows === null ? "" : `${formatCount(t.rows)}${small ? "" : t.rows === 1 ? " row" : " rows"}`}</small>
       {!small && (
         <>
-          <em>
-            <i style={{ transform: `scaleX(${share})` }} />
-          </em>
+          <em>{t.bytes !== undefined && <i style={{ transform: `scaleX(${share})` }} />}</em>
           {t.bytes === null ? <small title={HELD}>Locked</small> : <small>{t.bytes ? formatBytes(t.bytes) : ""}</small>}
           <ChevronRight />
         </>
@@ -53,7 +52,7 @@ export function TableList({ of: { tables, total }, value, pick, small }: Props) 
   const asked = term.trim().toLowerCase();
   // It has more than the list does, so the database is asked for those too.
   const more = total > tables.length;
-  const { asleep } = useCompute();
+  const { asleep, dialect } = useSql();
   const paused = usePaused(asked);
   const others = useNamed(more && paused ? paused : null);
   const looks = more && !!asked && !asleep && (paused !== asked || (!others.value && !others.error));
@@ -102,7 +101,7 @@ export function TableList({ of: { tables, total }, value, pick, small }: Props) 
       {field}
       <div ref={list} role="listbox" aria-label="Tables" tabIndex={field ? undefined : 0}>
         {found.map((t, i) => (
-          <Row key={t.id} t={t} i={i} at={i === cursor} open={t.id === value?.id} asked={asked} share={Math.min(1, (t.bytes ?? 0) / most)} small={small} move={move} pick={picked} />
+          <Row key={t.id} t={t} i={i} counter={dialect.name} at={i === cursor} open={t.id === value?.id} asked={asked} share={Math.min(1, (t.bytes ?? 0) / most)} small={small} move={move} pick={picked} />
         ))}
       </div>
       {!found.length && !looks && !others.error && !(more && asleep) && <p>No table{more ? "" : " or column"} has that name</p>}
