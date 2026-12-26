@@ -168,7 +168,10 @@ async fn databases_used_once_leave_nothing_in_memory() {
             let id = format!("kv/{i:036}");
             log.create(&id, state(0, &[]), Duration::from_secs(86_400)).await.unwrap();
             let t = log.open(&id).await.unwrap().tenant;
-            t.durable(t.append(&[b"hello"]).unwrap()).await.unwrap();
+            // Some of them name the node's log, and most of those never write there.
+            for _ in 0..1 + i % 4 {
+                t.durable(t.append(&[b"hello"]).unwrap()).await.unwrap();
+            }
             t.close().await.unwrap();
         }
     };

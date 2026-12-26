@@ -49,8 +49,9 @@ struct Inner {
     /// The tenants of `pending`, whose turn is first first.
     turns: VecDeque<Arc<str>>,
     pending_bytes: usize,
-    /// Entries without frames for the next segment there is ([`Log::naming`]).
-    naming: Vec<Batch>,
+    /// Entries without frames for the next segment there is ([`Log::naming`]), by tenant. Gone with
+    /// a manifest that names no log: that segment may be long in coming.
+    naming: HashMap<Arc<str>, Vec<Batch>>,
     notes: Vec<Note>,
     /// Who waits for `notes`.
     noting: Vec<oneshot::Sender<()>>,
@@ -249,7 +250,8 @@ impl Log {
     pub(crate) fn naming(&self, id: &str, handle: u64, epoch: u64) -> Result<u64> {
         let mut i = self.inner.lock();
         i.local(id, handle)?;
-        i.naming.push(Batch { id: id.into(), handle, epoch, first: 1, last: 0, ms: 0, raw: Bytes::new() });
+        let of: Arc<str> = id.into();
+        i.naming.entry(of.clone()).or_default().push(Batch { id: of, handle, epoch, first: 1, last: 0, ms: 0, raw: Bytes::new() });
         Ok(i.seq)
     }
 
@@ -288,9 +290,9 @@ impl Log {
         if l.clean {
             // The log needn't lead anyone to its frames any more.
             i.block.remove(id);
-            if i.block.is_empty() {
-                i.block.shrink_to_fit();
-            }
+            i.naming.remove(id);
+            shrink(&mut i.block);
+            shrink(&mut i.naming);
         }
     }
 
@@ -574,6 +576,13 @@ impl Batch<Vec<u8>> {
     }
 }
 
+/// Many that were there at a time leave no room behind that nobody needs.
+fn shrink<V>(map: &mut HashMap<Arc<str>, V>) {
+    if map.capacity() > 32 && map.len() < map.capacity() / 8 {
+        map.shrink_to(map.len() * 2);
+    }
+}
+
 impl Inner {
     fn local(&mut self, id: &str, handle: u64) -> Result<&mut Local> {
         self.tenants.get_mut(id).filter(|l| l.handle == handle).ok_or_else(|| Error::Fenced(id.into()))
@@ -602,9 +611,7 @@ impl Inner {
             self.pending_bytes -= b.raw.len();
             self.unstored -= b.raw.len();
         }
-        if self.tenants.capacity() > 1024 && self.tenants.len() < self.tenants.capacity() / 8 {
-            self.tenants.shrink_to_fit();
-        }
+        shrink(&mut self.tenants);
     }
 
     /// What goes into the next segment: `limit` bytes of frames, or a batch more.
@@ -629,7 +636,7 @@ impl Inner {
         }
         let notes = std::mem::take(&mut self.notes);
         if !batches.is_empty() || !notes.is_empty() {
-            batches.append(&mut self.naming);
+            batches.extend(std::mem::take(&mut self.naming).into_values().flatten());
         }
         Load { batches, notes }
     }
@@ -675,7 +682,7 @@ impl Inner {
                     let (mut rest, lost): (Vec<Batch>, Vec<Batch>) = load.batches.iter().cloned().partition(|b| b.last < b.first || self.tenants.get(&b.id).is_some_and(|l| l.handle == b.handle));
                     self.unstored -= lost.iter().map(|b| b.raw.len()).sum::<usize>();
                     if !rest.is_empty() || !load.notes.is_empty() {
-                        rest.append(&mut self.naming);
+                        rest.extend(std::mem::take(&mut self.naming).into_values().flatten());
                         again.push(self.launch(Load { batches: rest, notes: load.notes.clone() }, noting, permit));
                     }
                 }
