@@ -1,6 +1,6 @@
 //! The worker processes of a node.
 
-use crate::budget::{Budget, Hold, Share, Who};
+use budget::{Budget, Hold, Share, Who};
 use crate::control::{self, Order};
 use crate::db::Error;
 use crate::wire::{FRAME, MAX_ROW};
@@ -254,6 +254,8 @@ impl Nursery {
         command.args(&cfg.program.args).env_clear().env(MARK, cfg.limits.format()).env("MIMALLOC_ARENA_EAGER_COMMIT", "0").stdin(Stdio::from(OwnedFd::from(theirs))).stdout(Stdio::null()).stderr(Stdio::null());
         std::os::unix::process::CommandExt::arg0(&mut command, "roll-sqlite-workers");
         let child = command.spawn()?;
+        // (It has the other end of the socket: rolld wouldn't see the nursery end.)
+        drop(command);
         running.fetch_add(1, Ordering::Relaxed);
         let mut nursery = Nursery { orders, pid: child.id(), child: Some(child), running };
         nursery.orders.set_read_timeout(Some(READY_IN))?;

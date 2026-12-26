@@ -357,7 +357,7 @@ impl Session {
         let auto = t.columns.iter().position(|c| c.auto_increment);
         let counter = self.engine.db.counter(t.id as u64).await.map_err(from_store)?;
         let hidden = self.engine.db.counter(t.id as u64 | crate::statement::HIDDEN).await.map_err(from_store)?;
-        let mut cx = Cx::new(tx, &mut env, &mut self.user_vars, &self.killer, &self.engine.work);
+        let mut cx = Cx::new(tx, &mut env, &mut self.user_vars, &self.killer, &self.engine);
         let w = Writer { rows: &to, tx: tx };
         let mut run = crate::exec::Run::new(plan);
         let mut count = 0;
@@ -731,7 +731,7 @@ impl Session {
         env.writing = true;
         env.row = 0;
         let mut none = crate::kept::UserVars::default();
-        let mut cx = Cx::new(&change.tx, &mut env, &mut none, &self.killer, &self.engine.work);
+        let mut cx = Cx::new(&change.tx, &mut env, &mut none, &self.killer, &self.engine);
         let w = Writer { rows: &to, tx: &change.tx };
         let mut scan = change.tx.scan(from.indexes[0].span.clone().into(), ScanOptions::default()).map_err(from_store)?;
         let mut before = vec![Value::Null; old.columns.len()];

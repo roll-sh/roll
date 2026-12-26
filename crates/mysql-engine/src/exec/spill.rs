@@ -115,7 +115,7 @@ pub struct Writer {
 
 impl Writer {
     pub async fn new(budget: &Arc<Budget>) -> Result<Writer> {
-        let dir = budget.work.options.dir.clone().ok_or_else(|| failed("there is no directory for them"))?;
+        let dir = budget.work.options.dir.clone();
         let file = blocking(move || tempfile::tempfile_in(dir)).await?;
         Ok(Writer { file: Arc::new(file), disk: DiskCharge::new(budget), buffer: Vec::new(), written: 0 })
     }
@@ -343,7 +343,7 @@ mod tests {
     #[tokio::test]
     async fn rows_come_back_from_disk_as_they_went_and_leave_nothing() {
         let dir = tempfile::tempdir().unwrap();
-        let work = Work::new(WorkOptions { statement_memory: 4 << 10, dir: Some(dir.path().into()), ..WorkOptions::default() });
+        let work = Work::new(WorkOptions { statement_memory: 4 << 10, ..WorkOptions::new(dir.path()) }).unwrap();
         let row = |n: i64| -> Row {
             vec![
                 Value::Null, Value::Int(-n), Value::UInt(u64::MAX), Value::Real(-0.5), Value::Decimal(Decimal::parse(b"-12.340").unwrap().0),
@@ -353,7 +353,7 @@ mod tests {
             ]
         };
         {
-            let mut list = List::new(&Budget::new(work.clone()));
+            let mut list = List::new(&Budget::new(work.clone(), None));
             for n in 0..120 {
                 list.push(row(n)).await.unwrap();
             }

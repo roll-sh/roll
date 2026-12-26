@@ -1,6 +1,6 @@
 //! A database in use, and its connections.
 
-use crate::budget::{Budget, Full, Hold, Who};
+use budget::{Budget, Full, Hold, Who};
 use crate::control::Order;
 use crate::process::{Pool, Worker};
 use crate::store::{self, Snapshot, Writer};
