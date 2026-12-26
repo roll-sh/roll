@@ -139,6 +139,18 @@ impl ArrayValue {
     }
 }
 
+impl ArrayValue {
+    /// array_cmp's last word on two arrays of the same elements: the number of dimensions,
+    /// their lengths, then their lower bounds.
+    pub fn cmp_shape(&self, other: &Self) -> Ordering {
+        self.dims
+            .len()
+            .cmp(&other.dims.len())
+            .then_with(|| self.dims.iter().map(|d| d.0).cmp(other.dims.iter().map(|d| d.0)))
+            .then_with(|| self.dims.iter().map(|d| d.1).cmp(other.dims.iter().map(|d| d.1)))
+    }
+}
+
 impl PartialEq for ArrayValue {
     fn eq(&self, other: &Self) -> bool {
         self.cmp(other) == Ordering::Equal
@@ -165,16 +177,7 @@ impl Ord for ArrayValue {
         self.items
             .len()
             .cmp(&other.items.len())
-            .then_with(|| self.dims.len().cmp(&other.dims.len()))
-            .then_with(|| {
-                for (a, b) in self.dims.iter().zip(other.dims.iter()) {
-                    let c = a.0.cmp(&b.0).then(a.1.cmp(&b.1));
-                    if c != Ordering::Equal {
-                        return c;
-                    }
-                }
-                Ordering::Equal
-            })
+            .then_with(|| self.cmp_shape(other))
     }
 }
 

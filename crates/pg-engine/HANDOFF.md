@@ -42207,6 +42207,27 @@ ask for an output with a sub-select that a SELECT doesn't read; we refuse the st
 - **DELETE .. USING a grouped sub-select (or any computed relation) .. RETURNING its columns gave NULLs**: `paths::returned`; the source wasn't told what RETURNING reads (an UPDATE's was, but
   not by a sub-select in it). Golden a365_delete_returning: 280 writes, 148 of them wrong before.
 
+## What may run, or be told, before a policy (agent 365, cand/a365-37, 2026-12-26)
+
+- **A leak past row security: an index condition ran ahead of the policy** although its function isn't leakproof: `tell(a) @> array['x2']` over an index on `tell(a)`, `l @> '{2}'`, `n = 5`
+  (numeric), `ctid`. 18.6's restriction_is_securely_promotable is `optimize::promotable`, asked in `match_quals` (every index path: plain, bitmap, OR arms, index only, a nested loop's
+  parameters), the TID and TID range clauses, and the binder's own `choose_index`. Conditions on integers, text, uuid, timestamps keep their indexes: their functions are leakproof.
+- **The scan knows that it is under a policy** (`ScanPlan::secured`: the quals of the lowest security level, as they stand in it), so a pass that rewrites a qual can cost an index, never
+  let a condition ahead. The statement's list of policy quals (`LEVEL0_QUALS`) can't say it: a user's own table may have a policy that reads like the condition.
+- **Several policies are asked in their order**: the restrictive ones, a level each, then the permissive ones together (`rls_using` gives the levels). They were sorted by cost. A policy for
+  two commands is asked once (an UPDATE's sub-select ran twice).
+- **An estimate told of hidden values**: EXPLAIN of `n = 7` gave its frequency in the whole table. Where the user may not see all rows a function that isn't leakproof gets no most common
+  values, histogram or list of an extended statistics object (`costs::readable`, `VALUES_HIDDEN` in `slot`; statistic_proc_security_check); equality, order and joins are asked by the
+  type (`compares_leakproof`). An index expression's statistics are there for leakproof functions, whoever asks.
+- **A sub-select as the compared value** (`id = (SELECT max(k) ..)`, `owner = (SELECT uid())`, `= ANY (ARRAY(SELECT ..))`; a policy's own behind a restrictive one) keeps its index: one that takes
+  nothing of the row is a Param where 18.6 asks. One that reads the row still waits. (cand/a365-37b)
+- A partition whose columns stand in other places has the policies' levels by its own columns (`add_member_filter`); a policy's condition with a function that isn't leakproof lost its index there.
+- FOR UPDATE / SHARE ask UPDATE's policies first, then SELECT's. Statistics on several columns go by SELECT on the columns the clause reads, not on the table (`costs::all_readable`).
+- What it costs: a point query under a policy plans with about 7 % more instructions than before it was closed; the profile is flat (the levels, the condition asked of each index).
+Golden a365_policy_params (four kinds of policy, 19 statements each). Golden a365_policy_indexes: 62 statements under nine policies, 100 estimates. `leaks` has indexes on a function that tells: 60 of 5,090 statements leaked before, none since.
+Left, plans only: a clause equal to a policy's qual shows once here, twice in 18.6; under a policy with a volatile function EXISTS stays a SubPlan. The engine builds a GIN index's structure in
+the first statement that reads it, and the index's function runs there (cand/a369-0g2).
+
 ## Which row-security policies a write is under (agent 365, cand/a365-31, 2026-12-25)
 
 `tests/sql/a365_row_security.sql` is the table of get_row_security_policies: every policy has a bit of a column for USING and one for
@@ -49310,11 +49331,11 @@ before it waits for the lock.
 **An index's order is a path's only where its entries are in the type's order** (a370-4, 2026-12-25; F170, F358). An enum is keyed
 by its label's text and jsonb by its text, but an index on one was taken for sorted: INTERSECT and EXCEPT [ALL] merged it with
 a sorted input and lost or kept rows (133,333 of 400,000 under default settings), an ORDER BY or DISTINCT of jsonb came in the text's
-order, an incremental sort kept an enum's first key as it came. The question is on the type now (`DataType::keyed_in_order`: enum and
+order, an incremental sort kept an enum's first key as it came. The question was put to the type first (`keyed_in_order`: enum and
 jsonb, bare or inside another type), asked in the places that give an order from an index: `paths::index_pathkeys`,
-`paths::index_order_collated`, `ScanNode::key_order`. No node asks it. Index key format 5 (a370-1b) keys both in the type's order: then
-the question goes, or answers yes.
-Checked builds have `widths::in_order` over every input a sorted INTERSECT / EXCEPT or an incremental sort takes as sorted already:
+`paths::index_order_collated`, `ScanNode::key_order`. No node asks it. Index key format 5 (a370-1b) keys both in the type's order, an
+enum's under a collation the path's key has to have too (`PathKey::coll`): the question went with it.
+Checked builds have `nodes::in_order` over every input a sorted INTERSECT / EXCEPT or an incremental sort takes as sorted already:
 only a merged UNION's arms were checked before, so F170 passed there.
 Until format 5 such an index gives no merge join or grouping its order either (they were right, equal values being together): a hash
 or a sort instead. 1,239 queries over plain, partitioned and inherited tables in seven settings equal 18.6 (63 differed), but for ORDER BY of an
@@ -49325,15 +49346,13 @@ table's index reads the whole partition (258 probes 2.9 s, with int 8 ms).
 asks an index scan for the columns it reads (`project_columns`); `ScanNode::key_order` went on naming the key by its place in the table, so
 `SELECT created, qty FROM i ORDER BY id` claimed the order by qty. The mapping of a projection was right and got a wrong number. Old
 (2026-11); a plain build asks before it narrows, so no wrong row was found, and the checked build's claims stopped at it. Golden a370_projected_order.
-array of enums (14; format 5's). Golden a370_index_order.
 
 **An index is probed by a value of any type** (a370-5, 2026-12-26). `probe_ok` listed the types a lookup reads a key range for. All
 others read the WHOLE index for `=`: enum, float4/8, inet, cidr, macaddr, interval, money, "char", timetz, bit, varbit, xid8, pg_lsn,
 arrays, ranges, composites, tsvector, hstore, ltree (30,000 rows: 20 to 50 ms, 18.6 0.2). It is the other way round now: equal values
-have equal keys (`DataType::equal_keys`), but jsonb's (keyed by its text: 1 and 1.0), a made base type's (its `=` is its own function), strings deeper in a
-nested type than its key's collation reaches, a bpchar without `KeyColl` (`paths::bpchar_range_ok`). Ranges (`DataType::range_keys`) also
-need the keys in order: not enum, jsonb, arrays (dimensions share a key). Index key format 5 lifts most of these. The scan still
-checks its condition on each row, so a key shared by different values is harmless.
+have equal keys (`DataType::equal_keys`), but a made base type's (its `=` is its own function) and a bpchar without `KeyColl`
+(`paths::bpchar_range_ok`). Ranges (`DataType::range_keys`) also need the keys in order: not oidvector's, not looked into for tsvector and
+extension types. The scan still checks its condition on each row, so a key shared by different values would be harmless.
 Planning a range asked for the column's real end (`column_end`) and read every ROW for a type not in another such list, uuid too
 (16 ms at 30,000 rows): it asks the type now (`end_type`).
 Foreign keys (`dml::scan_matching`, `find_parent`, `validate_fk`): the child's index was probed with the raw value, not as its entries are keyed, so ON DELETE /
@@ -49494,3 +49513,74 @@ maintenance search_path: where an index's function finds another only by its wri
 failed, for good. Now btree and hash models read the stored entries (a369-0g3), and one whose values can't be computed isn't made
 (`derive::computing_failed`). A cancel, a timeout, no memory or disk still end the statement. ANALYZE and REINDEX fail as 18.6's do.
 Test `tests/index_functions.rs`.
+
+## The check for a lost Sort follows the inner side's own equalities (agent 368, cand/a368-12, 2026-12-26)
+
+Checked builds only (everyday-1798260427 query 129): `g LEFT JOIN u ON g.id = u.org JOIN h .. WHERE g.id = u.age ORDER BY u.org LIMIT 1` ended in "column 9 of a nested loop's inner side taken for its order". The plan is right: g comes in
+g.id's order, the join checks g.id = u.age, u's scan u.age = u.org. `may_order` (exec/widths.rs) looked for an equality of u.org itself with the outer side; it takes the columns the inner side's own clauses equate with it now.
+Golden `a368_order_through_two`.
+array of enums (14; format 5's). Golden a370_index_order. Found beside it, open: a probe with an enum first through a partitioned
+table's index reads the whole partition (258 probes 2.9 s, with int 8 ms).
+reads another session's temporary table; foreign keys' queries run as the caller, not the table's owner (a369-0d).
+
+**Values inside a composite, an array, a range or a partition bound compare as bare ones; index key format 5** (a370-1,
+2026-12-25). One description of a type's comparison, `collation::for_type` (`DataType::own_order`), goes with every `<`, sort
+key, index key column, partition key and statistic: an enum's labels by their places (`Collation::enumeration`), a composite's
+fields each under its own, bpchar inside another type without trailing blanks (`blank_trimmed`), a range's bounds under its
+subtype's. Wrong before, by a generator over 38 types x 15 shapes against 18.6 (98,941 answers, 7,818 differed, now 2,410):
+enums in anything (ranges refused, partitions refused or misrouted, orders, joins with `<`, histograms), bpchar in anything (even
+`=`), ICU text in a range, domain or array inside a composite, bpchar range partitions, jsonb through a btree index (its keys were
+the text: ORDER BY and merge joins wrong, `1` beside `1.0` in a unique index), RENAME VALUE of labels inside other values.
+Format 5: an enum's label is keyed by its order key (`collation/labels.rs`), a byte string with room between any two, so ADD VALUE
+BEFORE / AFTER rewrites no index; bare enum indexes are in the type's order too and serve ORDER BY, ranges and min / max. The keys
+of a new type's labels are computed (`initial_keys`, never change it); ADD VALUE stores them (`EnumType::keys`). jsonb is keyed in
+jsonb_cmp's order, an array with its dimensions and lower bounds after its elements (`{1,2}` and `[2:3]={1,2}` shared a key).
+The upgrade (`Engine::upgrade_index_keys`, at a database's first login; a370-1b after the review): every index of the catalog is
+asked, whatever its relation (tables, partitions, materialized views), but only those with entries in storage (`stores_entries`):
+rebuilt are those whose column types `collation::rekeyed` names and every partial index and index with an expression, which can
+build a nested value of anything. The first commit marks them all INVALID and raises CATALOG_FORMAT to 6, so an older build refuses
+the database; each rebuild is a commit, the format the last. A rebuild that fails leaves that index INVALID with a WARNING, the
+login goes on (but no room on disk, an I/O error or a shutdown stop it, to go on at the next login). A lock per database
+(`Database::upgrading`), a lock_timeout of 10 s, no role's or database's settings, no event triggers; autovacuum leaves a database
+alone until then. A database with ANY prepared transaction is refused (55000, naming them) with nothing written: the build before
+must finish them, and it opens each such database as it starts, so none of those may be upgraded, and an upgraded one leaves
+`Registry::prepared_dbs` first. What the upgrade asks of the default collation it asks of the catalog: no statement runs.
+Partitioned tables: rows could be in another partition than the type's order says (an enum key whose labels don't sort as text).
+`check_partition_order` evaluates each leaf's partition constraint; a table with misplaced rows or crossed bounds stays on the order
+before (`Catalog::partition_old_order`, a warning names it), unpruned and never read as ordered; the others follow the new one.
+Open: composites with a made default btree operator class compare by record_cmp, bare and nested (generator's `sub`); enum hash
+partitions and stored expression texts (views, defaults, predicates) don't follow a RENAME VALUE; hash_record and friends hash under no
+collation; CHECKs and stored generated columns over nested values keep what they computed; REINDEX doesn't check an
+exclusion constraint's rows again (18.6 does); generator: ~/.cache/a370/gen.py, shards.sh.
+
+**A unique index an upgrade can't make valid lets no duplicate in unseen** (a370-1c, 2026-12-26). The upgrade of the index keys left such
+an index INVALID and not kept up, so duplicates went in. Two states now, each with a warning in the server's log that says what to do:
+rows equal under the new keys (jsonb 1 and 1.0): built with them (`ddl::building_unchecked`), INVALID but ready, so writers check against it,
+18.6's state before the validation of a concurrent build; its expression fails or no longer binds: no entries, so its error is kept in
+`Catalog::unbuilt_indexes` and rows it would have to check (an insert, an update of a column it reads) are refused with 55000 by
+`dml::refuse_unbuilt`, which every write path passes. REINDEX or DROP INDEX ends it. An index a failed concurrent build left is not
+concerned. pg_dump leaves INVALID indexes out, with the constraint, as 18.6's does. `tools/damaged-tables.sql` lists them.
+
+**What stands around the upgrade of the index keys** (a370-1d, 2026-12-26; the review of a370-1b, ~/.cache/rv-a370-1b). There is no way back:
+`--downgrade-catalog` refuses, changing nothing, while a database is in index key format 5 (every new one is) or on its way there (catalog format 6); an older build took its
+keys for its own and let duplicates in. A partitioned table left in the order before (`Catalog::partition_old_order`) shows hash enum_ops
+in `pg_partitioned_table.partclass`: that is what pg_dump asks before it loads rows through the root, by their own partitions' bounds
+they were refused and lost. The upgrade runs as the bootstrap superuser by oid (`Engine::internal_session`), and its session is made
+before anything is written. An error an index's function raises is that index's, whatever its code (`Engine::passing`: it has a
+CONTEXT; the engine's own have none). A killed upgrade goes on where it was, and the log says how far it is every 5 s.
+An index whose rebuild fails for a reason of its own (mostly a function that finds another by its writers' path: the build has pg_catalog,
+pg_temp) is kept as it was, valid, with a warning, where no key's type changed its form and nothing its expressions or predicate compare
+inside changed its order (`Engine::keeps_its_entries`; a370-1e: `WHERE ARRAY[s] > ARRAY['small'::size] AND live(st)` was kept, and
+lacked rows that belong in now). An entry is the encoded key values and the row's key, nothing else. The mark and the refusal of a370-1c are for the others and for duplicates.
+What a marked index reads comes from its bound expressions (`Binder::index_as_written`, calls not inlined), all columns where they
+aren't known. CLUSTER rebuilds an INVALID index without its check, a foreign key can't refer to one (as 18.6, both).
+
+## An expression that leaves a join's row, and goldens for the placement rules (agent 368, cand/a368-13, 2026-12-26)
+
+`o JOIN LATERAL (SELECT s.h x FROM (SELECT a.id k, o.id h FROM o a) s JOIN t b ON s.k = b.x WHERE s.k > 0) l ON l.x = o.y` ended in "outer reference without an outer row" (2 rows for 9 before a368-11, whose values were numbered wrongly to
+begin with). A planned item is lifted again into the group above it, and what its inner side computes is read by the join itself then: `subst_outer` put in what that side is passed, but left the values of the queries around at their level,
+with the join's row counted that isn't between any more. `deepen::leaving` does both. Golden `a368_leaving_a_row`.
+- `inner_unique` took a PlaceHolderVar evaluated at the item for one of its columns (a subtraction below zero: a panic in checked builds, no effect in plain ones).
+- Golden `a368_placeholder_rules`: statements that need `nulled`, the "stays its column" rule of `inline_phvs`, and `place_lateral_placeholders` or `own`. Those two cover for each other: with one off no rows change in 721 statements under two
+  settings, with both off 16 do; the EXPLAIN there holds the first (the join's condition reads `o.id`, as in 18.6).
+- OPEN, old, silent, default settings: an Index Only Scan on an index without a column a handed-on expression reads (found.md of agent 368, `ios.py`); next.

@@ -80,6 +80,7 @@ url.workspace = true
 agent-host.workspace = true
 hyper = { workspace = true, features = ["server", "http1"] }
 hyper-util = { workspace = true, features = ["service", "tokio"] }
+object_store.workspace = true
 rand = "0.8"
 rsa = { version = "0.9", features = ["pem"] }
 tempfile.workspace = true

@@ -8,8 +8,9 @@ signs up unless an admin added their address, or their address's domain is open 
 - Code: `crates/roll-accounts` (store, flows, mail, OAuth, the `/v1/accounts` router), mounted by
   `crates/rolld/src/accounts.rs`. The session check is part of rolld's one gate,
   `crates/roll-auth` (`SignedIn`, CSRF), so every product sees a signed-in user the same way.
-- Tests: `crates/roll-accounts/tests/flows.rs` (the router behind the real gate, on SQLite, with
-  fake GitHub and Google servers and the file outbox) and `crates/rolld/tests/auth.rs` (every
+- Tests: `crates/roll-accounts/tests/flows.rs` (the router behind the real gate, on SQLite and,
+  in `pnpm test:code --docker`, again on Postgres, with fake GitHub and Google servers and the file
+  outbox) and `crates/rolld/tests/auth.rs` (every
   operator route refuses a non-admin session with 403).
 - Phase 1 is the backend and this contract. The dashboard's sign-in screen and account settings
   are built against it.

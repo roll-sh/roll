@@ -566,6 +566,9 @@ fn level_order(members: &[(&ScanPlan, Vec<Expr>)], parent: u32, idx: &[usize], d
         }
     }
     let level = groups.first()?.1;
+    if level.old_order {
+        return None;
+    }
     // partitions_are_ordered over the live partitions.
     match level.strategy {
         PartStrategy::Range => {

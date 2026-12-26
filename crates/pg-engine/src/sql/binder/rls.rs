@@ -131,8 +131,10 @@ impl Binder<'_, '_> {
         r
     }
 
-    /// add_security_quals: what rows of `t` a `cmd` may see (None when RLS doesn't apply).
-    pub(crate) fn rls_using(&mut self, t: &Arc<Table>, cmd: char) -> Result<Option<Expr>> {
+    /// add_security_quals: what rows of `t` a `cmd` may see, a security level each: the restrictive
+    /// policies' quals, then the permissive ones' together (None when RLS doesn't apply). `also`: those of
+    /// another command too, the same ones once (list_append_unique).
+    pub(crate) fn rls_using(&mut self, t: &Arc<Table>, cmd: char, also: Option<char>) -> Result<Option<Vec<Expr>>> {
         // Policies aren't part of a query's dependencies, nor of a query only analyzed (a
         // view's: the rewriter adds them when it runs).
         if self.deps.is_some() || self.unplanned || !self.rls_enabled(t)? {
@@ -140,32 +142,30 @@ impl Binder<'_, '_> {
         }
         // (The statement's own quals now sit above a security level.)
         super::optimize::mark_statement_rls();
-        let (perm, restr) = self.rls_policies(t, cmd);
-        let mut ors = Vec::new();
-        for p in &perm {
-            if let Some(q) = &p.qual {
-                ors.push(self.bind_policy(t, q, self.rls_sys)?);
+        let (mut levels, mut texts) = (Vec::new(), Vec::new());
+        for cmd in std::iter::once(cmd).chain(also) {
+            let (perm, restr) = self.rls_policies(t, cmd);
+            let restrictive = restr.iter().map(|p| std::slice::from_ref(p));
+            for level in restrictive.chain([&perm[..]]) {
+                let quals: Vec<&String> = level.iter().filter_map(|p| p.qual.as_ref()).collect();
+                if quals.is_empty() && level.iter().any(|p| !p.permissive) {
+                    continue;
+                }
+                let text: Vec<String> = quals.iter().map(|q| q.to_string()).collect();
+                if texts.contains(&text) {
+                    continue;
+                }
+                let mut ors = quals.into_iter().map(|q| self.bind_policy(t, q, self.rls_sys)).collect::<Result<Vec<_>>>()?;
+                levels.push(match ors.len() {
+                    // (No permissive policy: nothing is allowed, whatever the others say.)
+                    0 => return Ok(Some(vec![Expr::bool(false)])),
+                    1 => ors.pop().unwrap(),
+                    _ => Expr::Or(ors),
+                });
+                texts.push(text);
             }
         }
-        if ors.is_empty() {
-            return Ok(Some(Expr::bool(false)));
-        }
-        let mut ands = Vec::new();
-        for p in &restr {
-            if let Some(q) = &p.qual {
-                ands.push(self.bind_policy(t, q, self.rls_sys)?);
-            }
-        }
-        ands.push(if ors.len() == 1 {
-            ors.pop().unwrap()
-        } else {
-            Expr::Or(ors)
-        });
-        Ok(Some(if ands.len() == 1 {
-            ands.pop().unwrap()
-        } else {
-            Expr::And(ands)
-        }))
+        Ok(Some(levels))
     }
 
     /// add_with_check_options: checks a written row of `t` must pass. `force_using` uses the

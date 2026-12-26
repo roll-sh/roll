@@ -75,6 +75,19 @@ fn comments(s: &mut Session) -> Vec<Vec<String>> {
     ]
 }
 
+/// `Engine::downgrade_catalogs`: refused, with nothing written, while an index is in key format 5, which
+/// no older build reads; here put back in the format before first.
+fn downgraded(engine: &Engine) -> Vec<String> {
+    let before = engine.catalog_format_for_test("postgres").unwrap();
+    let e = engine.downgrade_catalogs().unwrap_err();
+    assert!(e.code == "55000" && e.message.contains("\"postgres\"") && e.message.contains("pg_dumpall"), "{e:?}");
+    assert_eq!(engine.catalog_format_for_test("postgres").unwrap(), before);
+    for db in ["postgres", "template1", "template0"] {
+        engine.downgrade_index_keys_for_test(db).unwrap();
+    }
+    engine.downgrade_catalogs().unwrap()
+}
+
 #[test]
 fn comments_upgrade_from_header_and_downgrade() {
     let dir = tempfile::tempdir().unwrap();
@@ -88,7 +101,7 @@ fn comments_upgrade_from_header_and_downgrade() {
     assert_eq!(expected[4], ["[Int8(0)]"]);
     let records = engine.catalog_records_for_test("postgres").unwrap();
     // Stored as format 1 had it: the comments in the header, none as records.
-    assert!(engine.downgrade_catalogs().unwrap().iter().any(|d| d == "postgres"));
+    assert!(downgraded(&engine).iter().any(|d| d == "postgres"));
     let downgraded = engine.catalog_records_for_test("postgres").unwrap();
     assert!(downgraded < records, "{downgraded} records after the downgrade, {records} before");
     engine.shutdown();
@@ -172,7 +185,7 @@ fn records_leave_defaults_out_and_downgrade_whole() {
     let (rec, compact) = table_record(&engine, "wide");
     assert!(!rec.contains("\"dropped\"") && !rec.contains("\"identity\""), "{rec}");
     assert!(rec.contains("\"collation\":\"C\""), "{rec}");
-    assert!(engine.downgrade_catalogs().unwrap().iter().any(|d| d == "postgres"));
+    assert!(downgraded(&engine).iter().any(|d| d == "postgres"));
     let (rec, whole) = table_record(&engine, "wide");
     assert!(rec.contains("\"dropped\":false") && rec.contains("\"islocal\":true"), "{rec}");
     assert!(whole > compact * 3 / 2, "{whole} bytes whole, {compact} compact");
@@ -184,7 +197,8 @@ fn records_leave_defaults_out_and_downgrade_whole() {
     assert_eq!((rows(&mut s, what), rows(&mut s, cons), comments(&mut s)), expected);
     let (rec, again) = table_record(&engine, "wide");
     assert!(!rec.contains("\"dropped\""), "{rec}");
-    assert_eq!(again, compact);
+    // (But for the sizes the indexes' rebuild wrote anew.)
+    assert!(again.abs_diff(compact) < 64, "{again} bytes again, {compact} before");
     engine.shutdown();
 }
 
@@ -331,7 +345,17 @@ fn a_format_4_data_directory_opens_and_upgrades() {
     let class = "SELECT string_agg(c::text, E'\\n' ORDER BY c.oid) FROM pg_class c WHERE c.oid >= 16384";
     let stats = "SELECT string_agg(format('%s %s %s', relid, schemaname, relname), E'\\n' ORDER BY relid) FROM pg_stat_user_tables";
     let dt = "SELECT string_agg(c.relname || ' ' || c.relkind::text, ',' ORDER BY c.relname) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r', 'p', 'v', 'm', 'S', 'i', 'I', 't') AND n.nspname = 's1'";
-    let want = include_str!("data/catalog_format4.pgclass");
+    // (`ref_lower`, a partial index on an expression, is rebuilt at the first login for index key
+    // format 5: its file is another.)
+    let same_file = |rows: &str| -> String {
+        rows.lines()
+            .map(|l| match l.contains(",ref_lower,") {
+                true => l.split(',').enumerate().map(|(i, f)| if i == 7 { "-" } else { f }).collect::<Vec<_>>().join(",") + "\n",
+                false => format!("{l}\n"),
+            })
+            .collect()
+    };
+    let want = same_file(include_str!("data/catalog_format4.pgclass"));
     let reads = |s: &mut Session| [text(s, class), text(s, stats), text(s, dt)];
     let engine = open(dir.path());
     let first = {
@@ -340,7 +364,7 @@ fn a_format_4_data_directory_opens_and_upgrades() {
         let st = text(&mut s, stats);
         let mut r = reads(&mut s);
         assert_eq!(r[1], st);
-        assert_eq!(format!("{}\n", r[0]), want);
+        assert_eq!(same_file(&r[0]), want);
         r[0].clear();
         r
     };
@@ -351,7 +375,7 @@ fn a_format_4_data_directory_opens_and_upgrades() {
     let engine = open(dir.path());
     let mut s = engine.connect(2, "postgres", "postgres", "t").unwrap();
     let mut again = reads(&mut s);
-    assert_eq!(format!("{}\n", again[0]), want);
+    assert_eq!(same_file(&again[0]), want);
     again[0].clear();
     assert_eq!(again, first);
     run(

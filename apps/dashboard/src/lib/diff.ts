@@ -27,6 +27,45 @@ export type Reveal = Record<number, { top: number; bottom: number }>;
 /** A file's text read to expand its diff, and how far: `all`, or gap by gap. */
 export type Expansion = { text: string; reveal: Reveal | "all" };
 
+/** Files with more rows than this start folded (unless they have threads). */
+export const FOLD_ROWS = 400;
+
+/** A patch's rows in the one column and in the two (`splitRows`), and whether the file may go on
+ *  after the last hunk (`mayGoOn`: one more row, its gap, where the file can be read). */
+export type PatchRows = { unified: number; split: number; more: boolean };
+
+/** How many rows a patch makes, counted without parsing it (`parsePatch`: what's before the first
+ *  hunk isn't a row). */
+export function patchRows(patch: string): PatchRows {
+  const first = patch.startsWith("@@") ? 0 : patch.indexOf("\n@@") + 1;
+  if (!first && !patch.startsWith("@@")) return { unified: 0, split: 0, more: false };
+  let [unified, split, dels, adds] = [0, 0, 0, 0];
+  const pair = () => {
+    split += Math.max(dels, adds);
+    dels = adds = 0;
+  };
+  // `parsePatch` drops the empty lines at the end.
+  let stop = patch.length;
+  while (stop > first && (patch[stop - 1] === "\n" || (patch[stop - 1] === " " && patch[stop - 2] === "\n"))) stop--;
+  for (let at = first, end; at < stop; at = end + 1) {
+    end = patch.indexOf("\n", at);
+    if (end < 0) end = stop;
+    unified++;
+    const c = patch[at];
+    if (c === "-") {
+      if (adds) pair();
+      dels++;
+    } else if (c === "+") adds++;
+    else {
+      pair();
+      split++;
+    }
+  }
+  pair();
+  const last = patch.lastIndexOf("\n@@") + 1;
+  return { unified, split, more: goesOn(patch.slice(last, last + 200)) && !patch.includes("\n\\", last) };
+}
+
 /** The new side's first line of a hunk (a hunk with no new lines names the line before it). */
 function hunkNewStart(header: string): number | null {
   const m = /@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/.exec(header);
@@ -192,9 +231,13 @@ export function expandSome(lines: Line[], newText: string | null, reveal: Reveal
 function mayGoOn(lines: Line[]): boolean {
   const last = lines.findLastIndex((l) => l.kind === "hunk");
   if (last < 0) return false;
-  const m = /@@ -(\d+)(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(lines[last].text);
-  if (!m || m[1] === "0" || m[3] === "0") return false;
-  return !lines.slice(last).some((l) => l.kind === "note");
+  return goesOn(lines[last].text) && !lines.slice(last).some((l) => l.kind === "note");
+}
+
+/** Whether a last hunk's header leaves room for lines after it: not an added or deleted file's. */
+function goesOn(header: string): boolean {
+  const m = /@@ -(\d+)(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(header);
+  return !!m && m[1] !== "0" && m[3] !== "0";
 }
 
 /** A file's rows as the diff shows them: expanded from its new text when read, whitespace hidden when asked. */

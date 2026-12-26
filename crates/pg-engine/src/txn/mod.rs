@@ -242,6 +242,9 @@ pub struct Database {
     /// outside the database is keyed by.
     pub instance: u64,
     pub store: Arc<Store>,
+    /// Held while the database is brought up to this build's formats, before its first session
+    /// (`Engine::upgrade_index_keys`): logins of this database wait for it, no other's.
+    pub upgrading: Mutex<()>,
     catalog: crate::published::Published<Catalog>,
     pub locks: LockManager,
     /// Its serializable transactions' predicate locks and rw-conflicts.
@@ -298,7 +301,7 @@ pub struct Database {
     pub pgstat_pruned_at: AtomicU64,
     /// System catalogs' rows generated for its sessions' statements, for the next ones that
     /// read them under the same catalog, roles, path and settings (`catalog::system::rows`).
-    pub sys_rows: Mutex<crate::catalog::system::SysRowsCache>,
+    pub sys_rows: crate::catalog::system::SharedRows,
     /// When DETACH PARTITION ... CONCURRENTLY's first transaction committed, by partition
     /// (a marked partition missing here was marked before this process opened the
     /// database: every snapshot sees it). `u64::MAX` while that commit is under way.
@@ -370,7 +373,7 @@ impl Database {
                     // format 4 without its indexes): every record rewritten, in one commit,
                     // after the upgrades of objects stored before their oids.
                     c.reindex();
-                    c.catalog_format = persist::CATALOG_FORMAT;
+                    c.catalog_format = persist::RECORDS_FORMAT;
                     store.commit(persist::writes_new(&c)?, |_| Ok(()))?;
                 } else {
                     // Format 4 had no relation directory records: made from every relation
@@ -378,7 +381,7 @@ impl Database {
                     // record: a crash leaves format 4 whole or format 5 whole).
                     if c.catalog_format == 4 {
                         crate::catalog::reldir::fill(&mut c);
-                        c.catalog_format = persist::CATALOG_FORMAT;
+                        c.catalog_format = persist::RECORDS_FORMAT;
                     }
                     // What `open_upgrades` brought up to date is stored now: later commits
                     // write only what they change.
@@ -461,6 +464,7 @@ impl Database {
             oid,
             instance: INSTANCES.fetch_add(1, Ordering::Relaxed),
             store,
+            upgrading: Mutex::new(()),
             catalog: crate::published::Published::new(Arc::new(catalog)),
             locks: LockManager::default(),
             ssi: Default::default(),
@@ -484,7 +488,7 @@ impl Database {
             relfiles: Default::default(),
             pgstat: Mutex::new(Default::default()),
             pgstat_pruned_at: AtomicU64::new(0),
-            sys_rows: Mutex::new(Default::default()),
+            sys_rows: Default::default(),
             detach_marks: Mutex::new(HashMap::new()),
             spgist_roots: Mutex::new(HashMap::new()),
             detach_views: Mutex::new(Vec::new()),

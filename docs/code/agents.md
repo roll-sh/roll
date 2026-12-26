@@ -2344,8 +2344,9 @@ The surface has three views:
   time), waiting up to 3 minutes for a new sandbox's hello before cloning with `project.add` and
   `clone`; then "Start an agent" there. A failure stops on its step and says why (a clone onto a
   machine that exists offers Try again or Pick another); closing the dialog stops waiting, and a
-  rented sandbox stays. A workspace project (`components/workspace/agents.tsx`) whose repo no
-  agents project holds yet opens the same dialog from its New agent. T3's "Add to another
+  rented sandbox stays. "Start an agent" on a repository's page (`components/resource/repo/agents.tsx`,
+  `launch.tsx`) opens the same dialog while the repo is on none of the owner's machines, and the
+  launcher once it's on one, or when there's no machine yet. T3's "Add to another
   machine" (`AddProjectToMachineDialog.tsx`) is the clone half.
 
   **A machine's actions** (`machineActions` in `machine-actions.tsx`) are one list wherever the

@@ -407,7 +407,7 @@ roll code keeps an owner's old names in `owner_redirects(name_lower, owner_id)`.
   doesn't switch the context (docs/code/agents-design.md, "Projects").
 - **Owner pickers**: New project always asks whose it is: you, an org you own or administer, or
   a new organisation made with it (named and checked in the dialog, made before the project, so
-  the project, its new repositories and its bill are the org's from the start), starting from the
+  the project and its bill are the org's from the start), starting from the
   context it was opened in; it then opens in its owner's context. New repository offers you and
   the orgs you own or administer. A repo's settings (Transfer) and a project's settings (Move to
   an organisation) move one in, and an org's project's settings move it out to the owner or admin

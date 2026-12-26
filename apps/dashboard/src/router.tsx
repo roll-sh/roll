@@ -1,9 +1,11 @@
+import { onStoppedDrawing } from "@roll/brand";
 import { createRouter } from "@tanstack/react-router";
 import { getGlobalStartContext } from "@tanstack/react-start";
 import { RouteError } from "./components/error-page";
 import { NotFound } from "./components/not-found";
 import { markBooted } from "./lib/boot-guard";
 import { browserHistory } from "./lib/browser-history";
+import { reportFor, sendReport } from "./lib/client-errors";
 import { wantedIn } from "./lib/html-asks";
 import { parseSearch, stringifySearch } from "./lib/search";
 import { installStaleBuildReload, isStaleChunkError, reloadForNewBuild } from "./lib/stale-build";
@@ -51,7 +53,10 @@ export function getRouter() {
   const destination = () => router.state.location.href;
   installStaleBuildReload(destination);
   // The app runs: from here a chunk that fails is Vite's to report, not the boot guard's.
-  if (typeof window !== "undefined") markBooted();
+  if (typeof window !== "undefined") {
+    markBooted();
+    onStoppedDrawing((error) => sendReport(reportFor("drawing", error, window.location.pathname, false)));
+  }
   return router;
 }
 

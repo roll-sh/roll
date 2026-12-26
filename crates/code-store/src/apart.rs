@@ -1,6 +1,7 @@
 //! Whether two texts are close enough to compare line by line. A line diff is for edits: it says
 //! little about two texts that share hardly a line. Everything that compares two versions of a
-//! file asks [`comparable`] first.
+//! file asks [`comparable`] first, but for the diffs shown of many files at once (`far.rs` has this
+//! limit too, and is faster for texts close to it).
 
 use std::collections::HashMap;
 

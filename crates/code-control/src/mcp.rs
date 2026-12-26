@@ -832,8 +832,8 @@ fn every_tool() -> Vec<Value> {
         tool(
             "search_code",
             "Search code",
-            "Search a repository's code (literal or regex). With rev, files that differ from the default branch are searched at that revision.",
-            json!({ "repo": repo, "query": s("Text or regex"), "regex": boolean("Treat query as a regex"), "case_sensitive": boolean("Match case"), "path": s("Glob to narrow files, e.g. src/**/*.rs"), "rev": rev, "limit": int("Most matches (default 100)"), "context": int("Lines kept around each match (0-3), as before and after") }),
+            "Search a repository's code (literal or regex). With rev, files that differ from the default branch are searched at that revision. An answer with next hasn't looked at every file: the same call with after goes on.",
+            json!({ "repo": repo, "query": s("Text or regex"), "regex": boolean("Treat query as a regex"), "case_sensitive": boolean("Match case"), "path": s("Glob to narrow files, e.g. src/**/*.rs"), "rev": rev, "limit": int("Most matches (default 100)"), "context": int("Lines kept around each match (0-3), as before and after"), "after": s("Go on from an earlier answer: its next") }),
             &["repo", "query"],
             true,
         ),
@@ -2515,6 +2515,7 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
                 ("rev", opt(args, "rev")),
                 ("limit", opt(args, "limit")),
                 ("context", opt(args, "context")),
+                ("after", opt(args, "after")),
             ]);
             pass(c.get(&format!("{base}/search{qs}")).await)
         }

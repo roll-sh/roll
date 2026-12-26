@@ -1,0 +1,652 @@
+> create type e as enum ('z', 'm', 'q', 'a')
+-- CREATE TYPE
+
+> create type ec as (x e, y int)
+-- CREATE TYPE
+
+> create type er as range (subtype = e)
+-- CREATE TYPE
+
+> select '[z,a]'::er, '[z,z)'::er, er('m', 'a', '()') @> 'q'::e, '[a,z]'::text as txt
+er:user | er:user | ?column?:bool | txt:text
+[z,a] | empty | t | [a,z]
+-- SELECT 1
+
+> select '[a,z]'::er
+ERROR 22000: range lower bound must be less than or equal to range upper bound (at 8)
+
+> select row('z', 1)::ec < row('a', 1)::ec, array['z', 'a']::e[] < array['m']::e[], '[z,m]'::er < '[m,m]'::er,
+>   row('z'::e) < row('m'::e), greatest(array['z']::e[], array['a']::e[]), least(row('z', 1)::ec, row('m', 1)::ec)
+?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | greatest:user | least:user
+t | t | t | t | {a} | (z,1)
+-- SELECT 1
+
+> create domain ed as e check (value <> 'q')
+-- CREATE DOMAIN
+
+> create type en as (d ed, a e[], c ec, r er)
+-- CREATE TYPE
+
+> create table t (id int, e e, c ec, a e[], r er, n en, m er_multirange)
+-- CREATE TABLE
+
+> insert into t select i, v.e, row(v.e, i % 2)::ec, array[v.e, 'm']::e[], er(v.e, 'a', '[]'), row(nullif(v.e, 'q'), array[v.e], row(v.e, 1), er(v.e, null))::en,
+>   er_multirange(er(v.e, 'a', '[]')) from (values (1, 'a'::e), (2, 'z'), (3, 'q'), (4, 'm'), (5, 'z'), (6, 'q')) v(i, e)
+-- INSERT 0 6
+
+> insert into t (id) values (7)
+-- INSERT 0 1
+
+> select string_agg(id::text, ' ' order by e, id) as e, string_agg(id::text, ' ' order by c, id) as c, string_agg(id::text, ' ' order by a desc, id) as a,
+>   string_agg(id::text, ' ' order by r, id) as r, string_agg(id::text, ' ' order by n, id) as n, string_agg(id::text, ' ' order by m, id) as m from t
+e:text | c:text | a:text | r:text | n:text | m:text
+2 5 4 3 6 1 7 | 2 5 4 6 3 1 7 | 7 1 3 6 4 2 5 | 2 5 4 3 6 1 7 | 2 5 4 1 3 6 7 | 2 5 4 3 6 1 7
+-- SELECT 1
+
+> select min(c), max(c), min(a), max(a), min(e), max(e) from t
+min:record | max:record | min:user | max:user | min:user | max:user
+(z,0) | (a,1) | {z,m} | {a,m} | z | a
+-- SELECT 1
+
+> select id, rank() over (order by c), dense_rank() over (order by a), count(*) over (order by r) from t order by id
+id:int4 | rank:int8 | dense_rank:int8 | count:int8
+1 | 6 | 4 | 6
+2 | 1 | 1 | 2
+3 | 5 | 3 | 5
+4 | 3 | 2 | 3
+5 | 2 | 1 | 2
+6 | 4 | 3 | 5
+7 | 7 | 5 | 7
+-- SELECT 7
+
+> select array_sort(array_agg(c)) from t where id < 5
+array_sort:user
+{"(z,0)","(m,0)","(q,1)","(a,1)"}
+-- SELECT 1
+
+> select range_agg(r), range_intersect_agg(r) from t
+range_agg:user | range_intersect_agg:user
+{[z,a]} | [a,a]
+-- SELECT 1
+
+> select distinct on (c) c, id from t order by c, id
+c:user | id:int4
+(z,0) | 2
+(z,1) | 5
+(m,0) | 4
+(q,0) | 6
+(q,1) | 3
+(a,1) | 1
+NULL | 7
+-- SELECT 7
+
+> select a from t union select array['q', 'z']::e[] order by 1
+a:user
+{z,m}
+{m,m}
+{q,z}
+{q,m}
+{a,m}
+NULL
+-- SELECT 6
+
+> select t.id, u.id from t join t u on t.c = u.c and t.id < u.id order by 1, 2
+id:int4 | id:int4
+-- SELECT 0
+
+> analyze t
+-- ANALYZE
+
+> select attname, most_common_vals, histogram_bounds from pg_stats where tablename = 't' and attname in ('e', 'c', 'a', 'r') order by 1
+attname:name | most_common_vals:2277 | histogram_bounds:2277
+a | {"{z,m}","{q,m}"} | {"{m,m}","{a,m}"}
+c | NULL | {"(z,0)","(z,1)","(m,0)","(q,0)","(q,1)","(a,1)"}
+e | {z,q} | {m,a}
+r | NULL | NULL
+-- SELECT 4
+
+> create index te on t (e)
+-- CREATE INDEX
+
+> create index tc on t (c)
+-- CREATE INDEX
+
+> create index ta on t (a)
+-- CREATE INDEX
+
+> create index tr on t (r)
+-- CREATE INDEX
+
+> create index tn on t (n)
+-- CREATE INDEX
+
+> set enable_seqscan = off
+-- SET
+
+> set enable_sort = off
+-- SET
+
+> set enable_bitmapscan = off
+-- SET
+
+> explain (costs off) select id from t order by e
+QUERY PLAN:text
+Index Scan using te on t
+-- EXPLAIN
+
+> explain (costs off) select min(e) from t
+QUERY PLAN:text
+Result
+  InitPlan 1
+    ->  Limit
+          ->  Index Only Scan using te on t
+                Index Cond: (e IS NOT NULL)
+-- EXPLAIN
+
+> explain (costs off) select id from t where c < row('q', 0)::ec order by c desc
+QUERY PLAN:text
+Index Scan Backward using tc on t
+  Index Cond: (c < '(q,0)'::ec)
+-- EXPLAIN
+
+> select id from t where e > 'm' order by e, id
+id:int4
+3
+6
+1
+-- SELECT 3
+
+> select id, c from t where c < row('q', 0)::ec order by c desc, id
+id:int4 | c:user
+4 | (m,0)
+5 | (z,1)
+2 | (z,0)
+-- SELECT 3
+
+> select id, a from t where a between array['z']::e[] and array['q', 'z']::e[] order by a, id
+id:int4 | a:user
+2 | {z,m}
+5 | {z,m}
+4 | {m,m}
+-- SELECT 3
+
+> select id, r from t where r >= '[m,a]'::er order by r, id
+id:int4 | r:user
+4 | [m,a]
+3 | [q,a]
+6 | [q,a]
+1 | [a,a]
+-- SELECT 4
+
+> select id, n from t where n < row('a', null, null, null)::en order by n, id
+id:int4 | n:user
+2 | (z,{z},"(z,1)","[z,)")
+5 | (z,{z},"(z,1)","[z,)")
+4 | (m,{m},"(m,1)","[m,)")
+1 | (a,{a},"(a,1)","[a,)")
+-- SELECT 4
+
+> select min(e), max(e) from t
+min:user | max:user
+z | a
+-- SELECT 1
+
+> alter type e add value 'b' before 'm'
+-- ALTER TYPE
+
+> alter type e add value 'zz' after 'a'
+-- ALTER TYPE
+
+> alter type e add value '0' before 'z'
+-- ALTER TYPE
+
+> insert into t (id, e, c, a, r) values (8, 'b', row('b', 0), '{b}', '[b,m)'), (9, 'zz', row('zz', 0), '{zz}', '[a,zz)'), (10, '0', row('0', 0), '{0}', '[0,b]')
+-- INSERT 0 3
+
+> select id, e from t order by e, id
+id:int4 | e:user
+10 | 0
+2 | z
+5 | z
+8 | b
+4 | m
+3 | q
+6 | q
+1 | a
+9 | zz
+7 | NULL
+-- SELECT 10
+
+> select id, c from t where c >= row('b', 0)::ec order by c, id
+id:int4 | c:user
+8 | (b,0)
+4 | (m,0)
+6 | (q,0)
+3 | (q,1)
+1 | (a,1)
+9 | (zz,0)
+-- SELECT 6
+
+> select id, r from t where r < '[m,a]'::er order by r, id
+id:int4 | r:user
+10 | [0,b]
+2 | [z,a]
+5 | [z,a]
+8 | [b,m)
+-- SELECT 4
+
+> begin
+-- BEGIN
+
+> alter type e add value 'new' after 'z'
+-- ALTER TYPE
+
+> select row('new', 1)::ec < row('z', 1)::ec
+ERROR 55P04: unsafe use of new value "new" of enum type e (at 12)
+HINT: New enum values must be committed before they can be used.
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> alter type e add value 'new' after 'z'
+-- ALTER TYPE
+
+> select '[z,new]'::er
+ERROR 55P04: unsafe use of new value "new" of enum type e (at 8)
+HINT: New enum values must be committed before they can be used.
+
+> rollback
+-- ROLLBACK
+
+> create table p (v e) partition by range (v)
+-- CREATE TABLE
+
+> create table p1 partition of p for values from ('0') to ('b')
+-- CREATE TABLE
+
+> create table p2 partition of p for values from ('b') to ('q')
+-- CREATE TABLE
+
+> create table p0 partition of p for values from ('q') to ('m')
+ERROR 42P17: empty range bound specified for partition "p0" (at 49)
+DETAIL: Specified lower bound ('q') is greater than or equal to upper bound ('m').
+
+> create table p3 partition of p default
+-- CREATE TABLE
+
+> insert into p values ('zz'), ('z'), ('0'), ('b'), ('m'), ('q')
+-- INSERT 0 6
+
+> select tableoid::regclass, v from p order by v
+tableoid:regclass | v:user
+p1 | 0
+p1 | z
+p2 | b
+p2 | m
+p3 | q
+p3 | zz
+-- SELECT 6
+
+> explain (costs off) select * from p where v < 'm'
+QUERY PLAN:text
+Append
+  ->  Seq Scan on p1 p_1
+        Disabled: true
+        Filter: (v < 'm'::e)
+  ->  Seq Scan on p2 p_2
+        Disabled: true
+        Filter: (v < 'm'::e)
+  ->  Seq Scan on p3 p_3
+        Disabled: true
+        Filter: (v < 'm'::e)
+-- EXPLAIN
+
+> alter type e rename value 'b' to 'yy'
+-- ALTER TYPE
+
+> select id, c, a, r from t where c = row('yy', 0)::ec
+id:int4 | c:user | a:user | r:user
+8 | (yy,0) | {yy} | [yy,m)
+-- SELECT 1
+
+> select tableoid::regclass, v from p where v = 'yy'
+tableoid:regclass | v:user
+p2 | yy
+-- SELECT 1
+
+> select pg_get_expr(relpartbound, oid) from pg_class where relname in ('p1', 'p2') order by 1
+pg_get_expr:text
+FOR VALUES FROM ('0') TO ('yy')
+FOR VALUES FROM ('yy') TO ('q')
+-- SELECT 2
+
+> create table pc (c ec) partition by range (c)
+-- CREATE TABLE
+
+> create table pc1 partition of pc for values from (row('z', 0)) to (row('m', 5))
+-- CREATE TABLE
+
+> create table pc2 partition of pc for values from (row('m', 5)) to (row('a', 0))
+-- CREATE TABLE
+
+> insert into pc values (row('m', 4)), (row('q', 0)), (row('yy', 9))
+-- INSERT 0 3
+
+> select tableoid::regclass, c from pc order by c
+tableoid:regclass | c:user
+pc1 | (yy,9)
+pc1 | (m,4)
+pc2 | (q,0)
+-- SELECT 3
+
+> reset all
+-- RESET
+
+> create type bc as (b bpchar, n int)
+-- CREATE TYPE
+
+> create type br as range (subtype = bpchar)
+-- CREATE TYPE
+
+> select row('a', 1)::bc = row('a  ', 1)::bc, array['a']::bpchar[] = array['a ']::bpchar[], br('a', 'b') = br('a ', 'b  '), row('a '::bpchar) < row(E'a\t'::bpchar)
+?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
+t | t | t | t
+-- SELECT 1
+
+> create table b (id int, c bc unique, a bpchar[])
+-- CREATE TABLE
+
+> insert into b values (1, row('a', 1), '{a}'), (2, row(E'a\t', 1), array[E'a\t']), (3, row('b', 1), '{b}')
+-- INSERT 0 3
+
+> insert into b values (4, row('a   ', 1), '{x}')
+ERROR 23505: duplicate key value violates unique constraint "b_c_key"
+DETAIL: Key (c)=(("a   ",1)) already exists.
+OBJECTS: schema=public table=b constraint=b_c_key
+
+> insert into b values (4, row('a   ', 2), '{"a  "}')
+-- INSERT 0 1
+
+> select a, count(*) from b group by a order by a
+a:bpchar[] | count:int8
+{a} | 2
+{"a	"} | 1
+{b} | 1
+-- SELECT 3
+
+> select id from b where a = '{"a "}' order by id
+id:int4
+1
+4
+-- SELECT 2
+
+> set enable_seqscan = off
+-- SET
+
+> set enable_sort = off
+-- SET
+
+> select id from b order by c
+id:int4
+1
+4
+2
+3
+-- SELECT 4
+
+> select id from b where c = row('b  ', 1)::bc
+id:int4
+3
+-- SELECT 1
+
+> reset all
+-- RESET
+
+> create table bp (id int, v char(3)) partition by range (v)
+-- CREATE TABLE
+
+> create table bp1 partition of bp for values from ('a') to ('b')
+-- CREATE TABLE
+
+> create table bpd partition of bp default
+-- CREATE TABLE
+
+> insert into bp values (1, 'a'), (2, E'a\t'), (3, 'b'), (4, E'\t')
+-- INSERT 0 4
+
+> select tableoid::regclass, id from bp order by v
+tableoid:regclass | id:int4
+bpd | 4
+bp1 | 1
+bp1 | 2
+bpd | 3
+-- SELECT 4
+
+> select id from bp where v >= 'a' order by id
+id:int4
+1
+2
+3
+-- SELECT 3
+
+> explain (costs off) select id from bp where v = 'a'
+QUERY PLAN:text
+Seq Scan on bp1 bp
+  Filter: (v = 'a'::bpchar)
+-- EXPLAIN
+
+> create table j (id int, v jsonb)
+-- CREATE TABLE
+
+> insert into j values (1, '1'), (2, '"B"'), (3, '"a"'), (4, '[]'), (5, '{}'), (6, 'null'), (7, 'true'), (8, '10'), (9, '9'), (10, '[1, 2]'), (11, '[3]'), (12, '{"b": 1}'), (13, '{"aa": 1}'), (14, '{"a": 1, "c": 2}'), (15, 'false'), (16, '-3'), (17, '"ab"')
+-- INSERT 0 17
+
+> create unique index ji on j (v)
+-- CREATE INDEX
+
+> insert into j values (18, '1.0')
+ERROR 23505: duplicate key value violates unique constraint "ji"
+DETAIL: Key (v)=(1.0) already exists.
+OBJECTS: schema=public table=j constraint=ji
+
+> set enable_seqscan = off
+-- SET
+
+> set enable_sort = off
+-- SET
+
+> set enable_bitmapscan = off
+-- SET
+
+> explain (costs off) select id from j order by v
+QUERY PLAN:text
+Index Scan using ji on j
+-- EXPLAIN
+
+> select id, v from j order by v
+id:int4 | v:jsonb
+4 | []
+6 | null
+2 | "B"
+3 | "a"
+17 | "ab"
+16 | -3
+1 | 1
+9 | 9
+8 | 10
+15 | false
+7 | true
+11 | [3]
+10 | [1, 2]
+5 | {}
+13 | {"aa": 1}
+12 | {"b": 1}
+14 | {"a": 1, "c": 2}
+-- SELECT 17
+
+> select id from j where v > '9' and v < '[1, 2]' order by v desc
+id:int4
+11
+7
+15
+8
+-- SELECT 4
+
+> select id from j where v = '1.00'
+id:int4
+1
+-- SELECT 1
+
+> reset all
+-- RESET
+
+> create collation ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)
+-- CREATE COLLATION
+
+> create type tr as range (subtype = text, collation = "en-x-icu")
+-- CREATE TYPE
+
+> create domain td as text collate "en-x-icu"
+-- CREATE DOMAIN
+
+> create type sc as (r tr, d td)
+-- CREATE TYPE
+
+> select row('[a,b]', 'x')::sc < row('[B,C]', 'x')::sc, row(null, 'a')::sc < row(null, 'B')::sc, '[a,B]'::tr
+?column?:bool | ?column?:bool | tr:user
+t | t | [a,B]
+-- SELECT 1
+
+> create type sn as (x text collate ci)
+-- CREATE TYPE
+
+> select row('A')::sn = row('a')::sn, count(*) from (select row('A')::sn union select row('a')::sn) x
+?column?:bool | count:int8
+t | 1
+-- SELECT 1
+
+> create table ad (id int, v int[], e e[])
+-- CREATE TABLE
+
+> insert into ad values (1, '{1,2}', '{z,m}'), (2, '[2:3]={1,2}', '[2:3]={z,m}'), (3, '{{1,2}}', '{{z,m}}'), (4, '{{1},{2}}', '{{z},{m}}'), (5, '[-1:0]={1,2}', '[0:1]={z,m}'), (6, '{1,2,0}', '{z,m,z}'), (7, '{}', '{}')
+-- INSERT 0 7
+
+> select id from ad order by v
+id:int4
+7
+5
+1
+2
+3
+4
+6
+-- SELECT 7
+
+> select id from ad order by e
+id:int4
+7
+5
+1
+2
+3
+4
+6
+-- SELECT 7
+
+> create unique index on ad (v)
+-- CREATE INDEX
+
+> create unique index on ad (e)
+-- CREATE INDEX
+
+> insert into ad values (8, '[2:3]={1,2}', null)
+ERROR 23505: duplicate key value violates unique constraint "ad_v_idx"
+DETAIL: Key (v)=([2:3]={1,2}) already exists.
+OBJECTS: schema=public table=ad constraint=ad_v_idx
+
+> set enable_seqscan = off
+-- SET
+
+> set enable_sort = off
+-- SET
+
+> set enable_bitmapscan = off
+-- SET
+
+> select id from ad order by v
+id:int4
+7
+5
+1
+2
+3
+4
+6
+-- SELECT 7
+
+> select id from ad order by e desc
+id:int4
+6
+4
+3
+2
+1
+5
+7
+-- SELECT 7
+
+> select id from ad where v = '[2:3]={1,2}'
+id:int4
+2
+-- SELECT 1
+
+> select id from ad where v > '{1,2}' and v < '{{1},{2}}' order by v
+id:int4
+2
+3
+-- SELECT 2
+
+> reset all
+-- RESET
+
+> create type mood as enum ('low', 'ok', 'high')
+-- CREATE TYPE
+
+> create table md (rid int primary key, m mood)
+-- CREATE TABLE
+
+> insert into md values (16, 'high'), (19, 'low')
+-- INSERT 0 2
+
+> create index on md (m)
+-- CREATE INDEX
+
+> analyze md
+-- ANALYZE
+
+> set enable_seqscan = off
+-- SET
+
+> select distinct m from md except select m from md
+m:user
+-- SELECT 0
+
+> select m from md intersect select distinct m from md order by m
+m:user
+low
+high
+-- SELECT 2
+
+> select m from md union select 'ok' order by m
+m:user
+low
+ok
+high
+-- SELECT 3
+
+> reset all
+-- RESET
+

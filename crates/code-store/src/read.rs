@@ -1,5 +1,6 @@
 //! Reads: refs, trees, files, history, diffs, git objects for serving fetches, stats.
 
+use crate::far::{self, Far};
 use crate::git::{self, Kind, TreeEntry};
 use crate::ids::{ChangesetId, Oid};
 use crate::model::{FileChange, Mode, Signature};
@@ -171,38 +172,32 @@ const DIFF_READS: usize = 16;
 /// How long [`Store::unified_diffs`] compares for: files after that are left out, like large ones.
 const DIFF_TIME: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// One file's unified diff. Two sides too different to compare ([`crate::apart`]) have none, or
-/// with `whole` all of the old side removed and all of the new one added.
+/// One file's unified diff. Two sides too different to compare have none, or with `whole` all of the
+/// old side removed and all of the new one added. Without `whole` it's in bounded time ([`far`]).
 fn patch(d: &FileDiff, old: &[u8], new: &[u8], whole: bool) -> Option<String> {
     if git::is_binary(old) || git::is_binary(new) {
         return Some(format!("Binary files a/{0} and b/{0} differ\n", d.path));
     }
-    let compared = crate::apart::comparable(old, new);
-    if !compared && !whole {
-        return None;
-    }
-    let (old, new) = (String::from_utf8_lossy(old), String::from_utf8_lossy(new));
-    let a = if d.old_oid.is_some() { format!("a/{}", d.path) } else { "/dev/null".into() };
-    let b = if d.new_oid.is_some() { format!("b/{}", d.path) } else { "/dev/null".into() };
-    if !compared {
-        // The names as diffy writes them: quoted where they'd break a line.
-        let names = diffy::DiffOptions::new().set_original_filename(a).set_modified_filename(b).create_patch("", "\n").to_string();
-        let names = names.split_once("\n@@ ").map_or("", |(n, _)| n);
-        let mut out = format!("{names}\n@@ -1,{} +1,{} @@\n", old.split_inclusive('\n').count(), new.split_inclusive('\n').count());
-        for (sign, side) in [('-', &old), ('+', &new)] {
-            for l in side.split_inclusive('\n') {
-                out.push(sign);
-                out.push_str(l);
-            }
-            if !side.ends_with('\n') {
-                out.push_str("\n\\ No newline at end of file\n");
-            }
-        }
-        return Some(out);
-    }
+    let (was, now) = (String::from_utf8_lossy(old), String::from_utf8_lossy(new));
+    let (was_lines, now_lines): (Vec<&str>, Vec<&str>) = (was.split_inclusive('\n').collect(), now.split_inclusive('\n').collect());
+    let far = match whole {
+        false => far::compare(&was_lines, &now_lines),
+        true if crate::apart::comparable(old, new) => Far::Near,
+        true => Far::Over,
+    };
     let mut opts = diffy::DiffOptions::new();
-    opts.set_original_filename(a).set_modified_filename(b);
-    Some(opts.create_patch(&old, &new).to_string())
+    opts.set_original_filename(if d.old_oid.is_some() { format!("a/{}", d.path) } else { "/dev/null".into() });
+    opts.set_modified_filename(if d.new_oid.is_some() { format!("b/{}", d.path) } else { "/dev/null".into() });
+    let changes = match far {
+        Far::Near => return Some(opts.create_patch(&was, &now).to_string()),
+        Far::Changes(changes) => changes,
+        Far::Over if whole => vec![(0..was_lines.len(), 0..now_lines.len())],
+        Far::Over => return None,
+    };
+    // The names as diffy writes them: quoted where they'd break a line.
+    let names = opts.create_patch("", "\n").to_string();
+    let names = names.split_once("\n@@ ").map_or("", |(n, _)| n);
+    Some(format!("{names}\n{}", far::hunks(&was_lines, &now_lines, &changes)))
 }
 
 /// How often each line is in `a`.
@@ -649,7 +644,7 @@ impl Store {
     }
 
     /// The unified diff of each of `files`, in their order; `None` for one with a side over `max`
-    /// bytes, or too different to compare ([`crate::apart`], [`DIFF_TIME`] for all). The files are
+    /// bytes, or too different to compare ([`far`], [`DIFF_TIME`] for all). The files are
     /// read [`DIFF_READS`] at a time (each read is a round trip to object storage) and diffed one by
     /// one off the async threads. Each diff holds a clone of `keep` to its end: it goes on when the
     /// caller doesn't.

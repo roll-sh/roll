@@ -106,7 +106,7 @@ function ChangesetView() {
           </div>
         </div>
       </header>
-      <DiffViewer lineLinks files={cs.files} at={{ repo, rev: cs.id, base: cs.parents?.[0] }} />
+      <DiffViewer lineLinks files={cs.files} rest={() => import("@/lib/repo-data").then((d) => d.changesetFiles(repo, cs.id))} at={{ repo, rev: cs.id, base: cs.parents?.[0] }} />
     </div>
   );
 }

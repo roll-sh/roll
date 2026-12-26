@@ -54,6 +54,16 @@ impl Drop for AsOwner<'_> {
     }
 }
 
+/// `f` as an operation of `owner`'s, in a context made inside it.
+pub fn as_owner<T>(caller: &ExecCtx, owner: u32, f: impl FnOnce(&ExecCtx) -> Result<T>) -> Result<T> {
+    let _owner = AsOwner::new(caller.sess, owner);
+    let ctx = caller.resynced();
+    let r = f(&ctx);
+    ctx.take_input_notices();
+    caller.notices.borrow_mut().append(&mut ctx.notices.borrow_mut());
+    r
+}
+
 /// The owner's index values in a command that does something else as its caller (a table's rewrite: the new rows are
 /// the caller's to compute): each is bound and computed in the operation, entered for it.
 pub struct Operation<'a> {

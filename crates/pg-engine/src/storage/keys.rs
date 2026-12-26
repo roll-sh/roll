@@ -3,6 +3,7 @@
 //! column inverts every byte of its encoding, which also puts NULLs first, matching `DESC`.
 
 use crate::types::Value;
+use crate::types::json::Jsonb;
 use crate::types::numeric::Numeric;
 
 const NULL: u8 = 0xFF;
@@ -112,7 +113,13 @@ thread_local! {
     static LEGACY_INDEX_KEYS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Run `f` encoding index keys the legacy way (format 0), on this thread.
+/// Whether this thread runs in `with_legacy_index_keys`.
+pub fn legacy_index_keys() -> bool {
+    LEGACY_INDEX_KEYS.with(|l| l.get())
+}
+
+/// Run `f` encoding index keys the legacy way (format 0), on this thread; partition keys and
+/// bounds compare as before format 5 too.
 #[doc(hidden)]
 pub fn with_legacy_index_keys<R>(f: impl FnOnce() -> R) -> R {
     let _g = crate::scoped::set(&LEGACY_INDEX_KEYS, true, "keys::LEGACY_INDEX_KEYS");
@@ -124,8 +131,12 @@ pub fn with_legacy_index_keys<R>(f: impl FnOnce() -> R) -> R {
 /// sort by bytes by its sort keys (`KeyColl`); 3 keys composite values' fields so too, each
 /// under its own collation (`Collation::record`); 4 keys bpchar strings without their
 /// trailing spaces under a collation that sorts by bytes too (`KeyColl::trims_only`), as
-/// bpcharcmp compares them.
-pub const INDEX_KEY_FORMAT: u32 = 4;
+/// bpcharcmp compares them; 5 keys an enum's labels by their order keys, bare and inside a
+/// composite, an array or a range (`Collation::enumeration`), bpchar values inside one without
+/// their trailing spaces (`Collation::blank_trimmed`), the strings of a range inside one under
+/// its subtype's collation, jsonb in jsonb_cmp's order (`put_jsonb`), and an array's dimensions
+/// and lower bounds after its elements (`put_shape`: `{1,2}` and `[2:3]={1,2}` shared a key).
+pub const INDEX_KEY_FORMAT: u32 = 5;
 
 thread_local! {
     /// Store tables with a primary key the way builds before storage format 1
@@ -155,7 +166,7 @@ pub fn primary_key_keys_rows() -> bool {
 /// the column's NULLS FIRST / LAST says (the plain encoding puts it last ascending, first
 /// descending); strings under `kc`, the column's collation when it doesn't sort by bytes.
 pub fn encode_index_value(out: &mut Vec<u8>, v: &Value, desc: bool, nulls_first: bool, kc: Option<&KeyColl>) {
-    let legacy = || LEGACY_INDEX_KEYS.with(|l| l.get());
+    let legacy = legacy_index_keys;
     if v.is_null() && nulls_first != desc && !legacy() {
         out.push(if desc { NULL } else { !NULL });
         return;
@@ -208,20 +219,34 @@ impl KeyColl {
         self.bpchar && self.coll.bytewise() && self.coll.deterministic && self.coll.fields.is_none()
     }
 
-    /// The key of a string: its sort key (without ICU's terminating 0), then its bytes.
+    /// The key of a string: its sort key where the collation has one (without ICU's
+    /// terminating 0), then its bytes; an enum's label, its order key (`Collation::index_key`).
     pub fn put(&self, out: &mut Vec<u8>, s: &str) {
         let s = if self.bpchar { s.trim_end_matches(' ') } else { s };
-        if self.trims_only() {
-            put_bytes(out, s.as_bytes());
-            return;
+        self.coll.index_key(s, &mut |part| put_bytes(out, part));
+    }
+}
+
+/// An array's dimensions after its elements (index key format 5), as `ArrayValue::cmp_shape`
+/// orders them. One dimension from 1, nearly every array, takes two bytes.
+fn put_shape(out: &mut Vec<u8>, a: &crate::types::array::ArrayValue) {
+    out.push(a.dims.len() as u8);
+    let bound = |out: &mut Vec<u8>, lb: i32| put_u32(out, (lb as u32) ^ (1 << 31));
+    match a.dims.as_slice() {
+        // (Its length is its number of elements.)
+        &[(_, lb)] => {
+            out.push(match lb.cmp(&1) {
+                std::cmp::Ordering::Less => 1,
+                std::cmp::Ordering::Equal => 2,
+                std::cmp::Ordering::Greater => 3,
+            });
+            if lb != 1 {
+                bound(out, lb);
+            }
         }
-        let mut k = self.coll.sort_key(s);
-        if k.last() == Some(&0) {
-            k.pop();
-        }
-        put_bytes(out, &k);
-        if self.coll.deterministic {
-            put_bytes(out, s.as_bytes());
+        dims => {
+            dims.iter().for_each(|d| put_u32(out, d.0 as u32));
+            dims.iter().for_each(|d| bound(out, d.1));
         }
     }
 }
@@ -246,6 +271,7 @@ fn encode_collated(out: &mut Vec<u8>, v: &Value, kc: &KeyColl) {
                 encode_collated(out, item, kc);
             }
             out.push(ARRAY_END);
+            put_shape(out, a);
         }
         // A composite's fields under their collations, as `encode_value` lays a record out.
         Value::Record(items) if let Some(f) = &kc.coll.fields => {
@@ -328,7 +354,11 @@ pub fn encode_value(out: &mut Vec<u8>, v: &Value, desc: bool) {
         }
         Value::Jsonb(j) => {
             out.push(OTHER);
-            put_bytes(out, j.to_string().as_bytes());
+            if legacy_index_keys() {
+                put_bytes(out, j.to_string().as_bytes());
+            } else {
+                put_jsonb(out, j);
+            }
         }
         Value::Array(a) => {
             out.push(ARRAY);
@@ -336,6 +366,9 @@ pub fn encode_value(out: &mut Vec<u8>, v: &Value, desc: bool) {
                 encode_value(out, item, false);
             }
             out.push(ARRAY_END);
+            if !legacy_index_keys() {
+                put_shape(out, a);
+            }
         }
         Value::Record(items) => {
             out.push(ARRAY);
@@ -422,6 +455,59 @@ pub fn encode_value(out: &mut Vec<u8>, v: &Value, desc: bool) {
 /// Ranges order as `range_cmp`: empty first, then by lower bound (unbounded, then inclusive
 /// before exclusive at the same value), then by upper bound (exclusive before inclusive,
 /// unbounded last).
+/// A jsonb value in jsonb_cmp's order (index key format 5, `json::compare`), the same for equal
+/// ones (1 and 1.0).
+fn put_jsonb(out: &mut Vec<u8>, j: &Jsonb) {
+    match j {
+        // (A scalar at the top is stored as an array of one, which an empty array is below and
+        // any other array above.)
+        Jsonb::Array(a) if a.is_empty() => out.push(JSONB_EMPTY),
+        j => put_jsonb_inner(out, j),
+    }
+}
+
+fn put_jsonb_inner(out: &mut Vec<u8>, j: &Jsonb) {
+    crate::stack::grow(|| put_jsonb_here(out, j))
+}
+
+const JSONB_EMPTY: u8 = 0x01;
+
+fn put_jsonb_here(out: &mut Vec<u8>, j: &Jsonb) {
+    // (varstr_cmp under the database's default collation.)
+    let string = |out: &mut Vec<u8>, s: &str| match crate::types::collation::default_unless_bytewise() {
+        Some(c) => c.index_key(s, &mut |part| put_bytes(out, part)),
+        None => put_bytes(out, s.as_bytes()),
+    };
+    match j {
+        Jsonb::Null => out.push(0x02),
+        Jsonb::String(s) => {
+            out.push(0x03);
+            string(out, s);
+        }
+        Jsonb::Number(n) => {
+            out.push(0x04);
+            put_numeric(out, n);
+        }
+        Jsonb::Bool(b) => out.extend_from_slice(&[0x05, *b as u8]),
+        // (By length first.)
+        Jsonb::Array(a) => {
+            out.push(0x10);
+            put_u32(out, a.len() as u32);
+            for x in a {
+                put_jsonb_inner(out, x);
+            }
+        }
+        Jsonb::Object(o) => {
+            out.push(0x11);
+            put_u32(out, o.len() as u32);
+            for (k, v) in o {
+                string(out, k);
+                put_jsonb_inner(out, v);
+            }
+        }
+    }
+}
+
 fn encode_range(out: &mut Vec<u8>, r: &crate::types::range::Range, kc: Option<&KeyColl>) {
     let bound = |out: &mut Vec<u8>, v: &Value| match kc {
         Some(kc) => encode_collated(out, v, kc),

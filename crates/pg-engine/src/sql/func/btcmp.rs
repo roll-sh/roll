@@ -280,6 +280,15 @@ fn hash_any(v: &Value, ty: &DataType, seed: u64, c: &FnCtx, extended: bool) -> R
             }
             Ok(h)
         }
+        // (hash_array over an element type whose own hash is one of these.)
+        (Value::Array(a), DataType::Array(e)) if e.own_order() || matches!(**e, DataType::Range(_) | DataType::Multirange(_)) => {
+            let mut h: u64 = 1;
+            for x in &a.items {
+                let eh = if x.is_null() { 0 } else { hash_any(x, e, seed, c, extended)? };
+                h = (h << 5).wrapping_sub(h).wrapping_add(eh);
+            }
+            Ok(h)
+        }
         (Value::Text(label), DataType::Enum(oid, ..)) => {
             let cat = c.exec.catalog();
             let e = cat.enums.get(oid);

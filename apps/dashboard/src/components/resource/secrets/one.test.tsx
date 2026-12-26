@@ -67,5 +67,5 @@ it("leaving asks first while a value is typed and not saved, and not before or a
   fireEvent.click(screen.getByText("Save"));
   await waitFor(() => expect(field.value).toBe(""));
   expect(api.batch).toHaveBeenCalledOnce();
-  expect(unfinished()).toBe(false);
+  await waitFor(() => expect(unfinished()).toBe(false));
 });

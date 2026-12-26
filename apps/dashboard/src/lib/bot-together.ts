@@ -142,7 +142,7 @@ export function issueRefs(text: string): (string | { number: number })[] {
 // ── a routine in words ──
 
 const day = 86_400_000;
-/** "today 14:00", "tomorrow 9:00", "Mon 9 Dec 14:00": a moment from here, in the viewer's time. */
+/** "today 14:00", "tomorrow 9:00", "Mon, Dec 9, 14:00": a moment from here, in the viewer's time. */
 export function momentText(at: number, now: number): string {
   const d = new Date(at * 1000);
   const n = new Date(now * 1000);
@@ -151,7 +151,7 @@ export function momentText(at: number, now: number): string {
   const days = Math.round((midnight(d) - midnight(n)) / day);
   if (days === 0) return `today ${time}`;
   if (days === 1) return `tomorrow ${time}`;
-  return `${d.toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short" })} ${time}`;
+  return `${d.toLocaleDateString("en-US", { weekday: "short", day: "numeric", month: "short" })}, ${time}`;
 }
 
 /**

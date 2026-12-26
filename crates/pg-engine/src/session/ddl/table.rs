@@ -3134,7 +3134,7 @@ impl Ddl<'_, '_> {
             .iter()
             .filter(|c| matches!(c.kind, ConstraintKind::Exclusion { .. }))
             .filter_map(|c| {
-                let ix = self.cat.indexes.get(&c.kind.index()?)?;
+                let ix = self.cat.indexes.get(&c.kind.index()?).filter(|ix| ix.valid)?;
                 let cols: Option<Vec<usize>> = ix
                     .columns
                     .iter()
@@ -3147,6 +3147,8 @@ impl Ddl<'_, '_> {
             })
             .collect();
         let temporal_pk = exclusions.iter().find(|(_, _, c)| c.period == Some('p'));
+        // (An INVALID index answers for nothing: transformFkeyCheckAttrs.)
+        let valid = |ix: Option<u32>| ix.and_then(|o| self.cat.index(o)).is_none_or(|ix| ix.valid);
         let ref_cols: Vec<usize> = if f.ref_cols.is_empty() {
             if let Some((_, cols, c)) = temporal_pk {
                 if c.deferrable {
@@ -3165,7 +3167,7 @@ impl Ddl<'_, '_> {
                 }
                 cols.clone().unwrap_or_default()
             } else {
-                parent.pkey.clone().ok_or_else(|| {
+                parent.pkey.clone().filter(|_| valid(parent.pkey_index)).ok_or_else(|| {
                     Error::new(
                         code::INVALID_FOREIGN_KEY,
                         format!(
@@ -3238,6 +3240,7 @@ impl Ddl<'_, '_> {
         } else {
             if let (Some(p), Some(pix)) = (&parent.pkey, parent.pkey_index)
                 && same_set(p)
+                && valid(Some(pix))
             {
                 matches.push((pix, deferrable_index(pix), false));
             }
@@ -3254,6 +3257,7 @@ impl Ddl<'_, '_> {
                     })
                     .collect();
                 if ix.unique
+                    && ix.valid
                     && ix.predicate.is_none()
                     && cols.len() == ix.columns.len()
                     && same_set(&cols)
@@ -3681,10 +3685,7 @@ impl Ddl<'_, '_> {
         // its sort keys.
         let colls: Vec<_> = ref_cols
             .iter()
-            .map(|c| {
-                let name = parent.columns.get(*c)?.collation.clone()?;
-                crate::types::collation::by_name(&self.cat, &name).filter(|k| !k.deterministic)
-            })
+            .map(|c| crate::types::collation::equality(&self.cat, parent.columns.get(*c)?))
             .collect();
         let key_of = |vals: &[Value]| -> Vec<u8> {
             let vals: Vec<Value> = vals
@@ -7012,6 +7013,7 @@ impl Ddl<'_, '_> {
             }
             t.indexes.retain(|i| i != oid);
             if let Some(ix) = self.cat.indexes.remove(oid) {
+                self.cat.unbuilt_indexes.remove(oid);
                 self.cat.remove_name(t.schema, &ix.name);
                 self.delete_index_entries(&old, &ix)?;
             }
@@ -7605,6 +7607,7 @@ impl Ddl<'_, '_> {
             | ConstraintKind::Unique { index }
             | ConstraintKind::Exclusion { index, .. } => {
                 if let Some(ix) = self.cat.indexes.remove(&index) {
+                    self.cat.unbuilt_indexes.remove(&index);
                     let old = t.clone();
                     self.cat.remove_name(t.schema, &ix.name);
                     t.indexes.retain(|i| *i != ix.oid);
@@ -10001,6 +10004,9 @@ impl Ddl<'_, '_> {
     pub(super) fn renumber_index(&mut self, tb: &mut Table, ix: u32) -> Option<u32> {
         let old = self.cat.indexes.remove(&ix)?;
         let new = self.cat.alloc_oid();
+        if let Some(why) = self.cat.unbuilt_indexes.remove(&ix) {
+            self.cat.unbuilt_indexes.insert(new, why);
+        }
         for i in tb.indexes.iter_mut().chain(tb.pkey_index.iter_mut()) {
             if *i == ix {
                 *i = new;
@@ -10639,6 +10645,14 @@ impl Ddl<'_, '_> {
                         // binds the index from the transaction's catalog. A failed build rolls it back.)
                         if d.cat.bpchar_legacy_keys.remove(&ix.oid) {
                             d.save()?;
+                        }
+                        d.cat.unbuilt_indexes.remove(&ix.oid);
+                        // (The upgrade's, of a unique index over duplicates: `building_unchecked`.)
+                        if super::BUILD_UNCHECKED.with(std::cell::Cell::get) {
+                            d.delete_index_storage(&t, &ix)?;
+                            d.build_index(&t, &Index { unique: false, ..ix.clone() })?;
+                            d.cat.put_index(Index { valid: false, not_ready: false, ..ix });
+                            continue;
                         }
                         // (`build_index` lays its size model out afresh and takes its statistics,
                         // as index_build's index_update_stats.)
