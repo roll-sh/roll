@@ -344,6 +344,7 @@ GET /compare/{base}...{head} → {base, head, merge_base: id | null, merge_base_
       head's own changesets and 200,000 in all: with no common history (`merge_base_missing:
       "unrelated"`) or none found within that (`"too_far"`), `merge_base` is null and `files` are
       against base's tree. `behind` counts base's changesets head lacks (null past the walk).
+      503 with `Retry-After` while the server is busy with other large diffs (`/changesets/{id}` too).
 GET /compare/{base}..{head} → the same, with `files` base's tree against head's (two dots: an interdiff)
 GET /compare/{spec}?format=diff → text/plain: each file's unified diff after a `diff --git a/… b/…` line (a rename's
       `similarity index 100%`, `rename from`/`rename to`, and `old mode`/`new mode` when it changed); `X-Roll-Files-Total`

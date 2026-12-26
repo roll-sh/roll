@@ -495,14 +495,9 @@ impl Store {
     /// 1 MB, empty or binary ones and ones under half the other's size aren't compared, and neither
     /// is anything past 400 pairs (`adds × dels`; git's `diff.renameLimit` in the same spirit).
     pub async fn similar_pairs(&self, repo: &str, adds: &[Oid], dels: &[Oid]) -> anyhow::Result<Vec<(usize, usize)>> {
-        if adds.is_empty() || dels.is_empty() || adds.len() * dels.len() > SIMILAR_PAIRS_MAX {
-            return Ok(Vec::new());
-        }
-        let ids: Vec<Oid> = adds.iter().chain(dels).copied().collect();
         let reads: Vec<_> = self
-            .blob_sizes(repo, &ids)?
+            .similar_reads(repo, adds, dels)?
             .into_iter()
-            .filter(|&(_, size)| size > 0 && size <= SIMILAR_MAX_BYTES)
             .map(|(oid, size)| async move { anyhow::Ok((oid, self.read_blob(repo, &oid, size).await?)) })
             .collect();
         let read: HashMap<Oid, Bytes> = futures::stream::iter(reads).buffer_unordered(DIFF_READS * 2).try_collect().await?;
@@ -532,6 +527,30 @@ impl Store {
         })
         .await
         .map_err(Into::into)
+    }
+
+    /// The files [`Self::similar_pairs`] reads, with their sizes: none when it compares nothing.
+    fn similar_reads(&self, repo: &str, adds: &[Oid], dels: &[Oid]) -> anyhow::Result<HashMap<Oid, u64>> {
+        if adds.is_empty() || dels.is_empty() || adds.len() * dels.len() > SIMILAR_PAIRS_MAX {
+            return Ok(HashMap::new());
+        }
+        let ids: Vec<Oid> = adds.iter().chain(dels).copied().collect();
+        let mut sizes = self.blob_sizes(repo, &ids)?;
+        sizes.retain(|_, size| *size > 0 && *size <= SIMILAR_MAX_BYTES);
+        Ok(sizes)
+    }
+
+    /// How many bytes [`Self::similar_pairs`] holds while it compares.
+    pub fn similar_bytes(&self, repo: &str, adds: &[Oid], dels: &[Oid]) -> anyhow::Result<u64> {
+        Ok(self.similar_reads(repo, adds, dels)?.values().sum())
+    }
+
+    /// The bytes of both sides of `files`, those over `max` left out: about the most
+    /// [`Self::unified_diffs`]' patches can be.
+    pub fn diff_bytes(&self, repo: &str, files: &[FileDiff], max: u64) -> anyhow::Result<u64> {
+        let ids: Vec<Oid> = files.iter().flat_map(|d| [d.old_oid, d.new_oid]).flatten().collect();
+        let sizes = self.blob_sizes(repo, &ids)?;
+        Ok(ids.iter().filter_map(|o| sizes.get(o)).filter(|n| **n <= max).sum())
     }
 
     /// What a changeset changes, relative to its first parent.

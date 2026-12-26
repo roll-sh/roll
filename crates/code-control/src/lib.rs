@@ -16,6 +16,7 @@ pub mod cluster;
 mod clone_packs;
 pub mod prepared;
 pub mod db;
+mod diff_room;
 mod documents;
 pub mod ext;
 pub mod pricing;
