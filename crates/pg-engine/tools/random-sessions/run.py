@@ -7,6 +7,8 @@
 18.6 answers on port RANDOM_QUERIES_PG; both take postgres without a password. Areas:
   ddl      two or three sessions, each with statements of any kind (statements.py's ANY) in transactions and savepoints
   beside   one or two sessions of DDL beside sessions that only change and read rows, some by statements prepared before
+  rights   the same, but the DDL is about rights: grants, policies, owners, views' and functions' rights, beside sessions that
+           read and write under a role, by kept plans, cursors, views and functions with their owner's rights
   unique   eight sessions take and give up a few unique values on the engine alone (unique.py)
   writers  writers of every kind at full speed beside a session of DDL that checks what it made, on the engine alone (writers.py)
 
@@ -25,7 +27,7 @@ from conn import Conn
 from statements import BY, PREPARED, parts
 
 PG = int(os.environ.get("RANDOM_QUERIES_PG", 0))
-GROUPS = {"ddl": "tttppix", "beside": "mu"}
+GROUPS = {"ddl": "tttppix", "beside": "mu", "rights": "w"}
 KEPT = {x for l in PREPARED.values() for x in l}
 
 
@@ -258,7 +260,7 @@ def main():
         pg, en = both(port, tag, P, o)
         print(verdict(pg, en), "18.6", show(pg[0]), "engine", show(en[0]), sep="\n")
         return
-    if len(a) < 5 or a[1] not in ("ddl", "beside", "unique", "writers") or not PG:
+    if len(a) < 5 or a[1] not in ("ddl", "beside", "rights", "unique", "writers") or not PG:
         sys.exit(__doc__)
     port, area, seed, secs, path = int(a[0]), a[1], int(a[2]), float(a[3]), a[4]
     if area == "unique":

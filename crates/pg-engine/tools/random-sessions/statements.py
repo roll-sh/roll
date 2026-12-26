@@ -1,7 +1,7 @@
 """The statements run.py's sessions pick from: "<group>|<statement>[; <statement>]..", sessions of one schedule stay in a group.
 $ is a number of the session's own ($1 and $x$ stay as they are); "COPY ..;;data" sends the data.
 ANY: DDL and changes of every kind (area `ddl`). CHANGES beside DDL: sessions that only change and read rows beside one
-that changes the tables (area `beside`); they get ANY's of their kind too. Tables: setup.sql."""
+that changes the tables (area `beside`; group w: one that changes rights, policies and owners, area `rights`); they get ANY's of their kind too. Tables: setup.sql."""
 import collections, re
 
 
@@ -374,7 +374,54 @@ x|GRANT SELECT ON ALL TABLES IN SCHEMA public TO rvo
 x|ALTER TABLE ut OWNER TO rvo
 x|COMMENT ON TYPE en IS '$'
 x|DROP SCHEMA sc CASCADE''')
-CHANGES = split(r'''m|INSERT INTO m VALUES (4$,$,'n') RETURNING tableoid::regclass,*
+CHANGES = split(r'''w|SET ROLE rvu; SELECT * FROM rx
+w|SET ROLE rvu; SELECT id FROM rx
+w|SET ROLE rvu; SELECT * FROM rw
+w|SET ROLE rvp; SELECT * FROM rw
+w|SET ROLE rvu; SELECT * FROM rwv
+w|SET ROLE rvu; SELECT * FROM rxi
+w|SET ROLE rvp; SELECT * FROM rxi
+w|SET ROLE rvu; SELECT * FROM rw FOR UPDATE
+w|SET ROLE rvu; SELECT rw.id, rx.a FROM rw JOIN rx USING (id)
+w|SET ROLE rvu; UPDATE rx SET a=a+1 WHERE id=1 RETURNING *
+w|SET ROLE rvu; UPDATE rx SET a=a+1
+w|SET ROLE rvu; UPDATE rw SET a=a+1 RETURNING *
+w|SET ROLE rvu; UPDATE rw SET a=a+1 WHERE id=1
+w|SET ROLE rvp; UPDATE rw SET own='rvu'
+w|SET ROLE rvu; UPDATE rwv SET a=a+1 WHERE id=2 RETURNING *
+w|SET ROLE rvu; UPDATE rxi SET a=a+1 WHERE id=2 RETURNING *
+w|SET ROLE rvu; DELETE FROM rx WHERE id=2 RETURNING *
+w|SET ROLE rvu; UPDATE rx SET id=id+20 WHERE id=3
+w|SET ROLE rvu; DELETE FROM rw WHERE a>1 RETURNING *
+w|SET ROLE rvu; DELETE FROM rwv WHERE id=1
+w|SET ROLE rvu; INSERT INTO rx VALUES (5$,$,'n') RETURNING *
+w|SET ROLE rvu; INSERT INTO rw VALUES (5$,$,'rvu')
+w|SET ROLE rvu; INSERT INTO rw VALUES (6$,$,'rvp')
+w|SET ROLE rvu; INSERT INTO rw VALUES (1,9,'rvu') ON CONFLICT (id) DO UPDATE SET a=excluded.a RETURNING *
+w|SET ROLE rvu; INSERT INTO ry VALUES (5$,1,'n')
+w|SET ROLE rvu; MERGE INTO rw USING (VALUES (1),(5$)) s(i) ON id=i WHEN MATCHED THEN UPDATE SET a=a+1 WHEN NOT MATCHED THEN INSERT VALUES (i,1,'rvu') RETURNING rw.*
+w|SET ROLE rvu; SELECT rdf(1)
+w|SET ROLE rvu; SELECT rdf(2); SELECT rdf(2)
+w|SET ROLE rvu; SELECT rpl(1); SELECT rpl(1)
+w|SET ROLE rvu; SELECT rex(id) FROM rx WHERE id=rex(1)
+w|SET ROLE rvu; EXECUTE kws
+w|EXECUTE kws
+w|EXECUTE kxs
+w|EXECUTE kxu(1)
+w|EXECUTE kxu(2); EXECUTE kws
+w|EXECUTE kwu(1)
+w|SET ROLE rvp; EXECUTE kws
+w|RESET ROLE; EXECUTE kws
+w|SET ROLE rvu; COPY rx TO STDOUT
+w|SET ROLE rvu; COPY rw TO STDOUT
+w|COPY rw(id,a,own) FROM STDIN;;cp\t2\trvu\n
+w|SET ROLE rvu; DECLARE cw CURSOR FOR SELECT * FROM rw ORDER BY id; FETCH 1 FROM cw; FETCH ALL FROM cw; CLOSE cw
+w|SET ROLE rvu; DECLARE cx CURSOR FOR SELECT * FROM rx ORDER BY id FOR UPDATE; FETCH 1 FROM cx; UPDATE rx SET b='cx' WHERE CURRENT OF cx; CLOSE cx
+w|SET ROLE rvu; LOCK TABLE rx IN ROW EXCLUSIVE MODE
+w|SET ROLE rvu; TRUNCATE ry
+w|SET ROLE rvo; SELECT * FROM rw
+w|SET ROLE rvo; UPDATE rx SET a=0
+m|INSERT INTO m VALUES (4$,$,'n') RETURNING tableoid::regclass,*
 m|INSERT INTO m VALUES (5$,1$,'n'),(6$,4$,'n'),(15$,1,'n') RETURNING *
 m|INSERT INTO m(id,a) SELECT k+30, k*9 FROM mr
 m|INSERT INTO m0 VALUES (7$,5,'m0')
@@ -452,7 +499,49 @@ u|SET ROLE rvu; UPDATE u SET a=a+3; RESET ROLE
 u|SET ROLE rvu; INSERT INTO uk VALUES (4$,1,1); RESET ROLE
 u|SELECT pg_sleep(0.01), a FROM u
 u|SELECT count(*) FROM u''')
-DDL = split(r'''m|ALTER TABLE m0 DETACH PARTITION m00
+DDL = split(r'''w|REVOKE SELECT ON rx FROM rvu
+w|REVOKE ALL ON rx FROM rvu
+w|REVOKE UPDATE, DELETE ON rx FROM rvu
+w|REVOKE ALL ON rx FROM rvu; GRANT SELECT (id) ON rx TO rvu
+w|GRANT ALL ON rx TO rvp
+w|REVOKE ALL ON rx FROM rvu; GRANT ALL ON rx TO rvu
+w|ALTER TABLE rx OWNER TO rvp
+w|ALTER TABLE rx OWNER TO rvu
+w|ALTER TABLE rx ENABLE ROW LEVEL SECURITY
+w|ALTER TABLE rx ENABLE ROW LEVEL SECURITY; CREATE POLICY rq$ ON rx USING (id > 1)
+w|CREATE POLICY rq$ ON rw FOR SELECT USING (true)
+w|CREATE POLICY rq$ ON rw AS RESTRICTIVE USING (a < 3)
+w|CREATE POLICY rq$ ON rw FOR UPDATE TO rvu USING (a > 1) WITH CHECK (a < 50)
+w|DROP POLICY rp ON rw
+w|DROP POLICY rp ON rw; CREATE POLICY rp ON rw USING (a > 1)
+w|ALTER POLICY rp ON rw USING (a > 1)
+w|ALTER POLICY rp ON rw USING (own = current_user) WITH CHECK (a < 3)
+w|ALTER POLICY rp ON rw TO rvp
+w|ALTER TABLE rw DISABLE ROW LEVEL SECURITY
+w|ALTER TABLE rw DISABLE ROW LEVEL SECURITY; ALTER TABLE rw ENABLE ROW LEVEL SECURITY
+w|ALTER TABLE rw FORCE ROW LEVEL SECURITY
+w|ALTER TABLE rw OWNER TO rvu
+w|REVOKE ALL ON rw FROM rvu
+w|ALTER VIEW rwv OWNER TO rvp
+w|ALTER VIEW rwv SET (security_invoker = true)
+w|REVOKE ALL ON rwv FROM rvu
+w|CREATE OR REPLACE VIEW rwv AS SELECT id, a, 'v'::text AS own FROM rw
+w|ALTER VIEW rxi SET (security_invoker = false)
+w|ALTER VIEW rxi OWNER TO rvp
+w|ALTER FUNCTION rdf(int) OWNER TO rvp
+w|ALTER FUNCTION rdf(int) SECURITY INVOKER
+w|ALTER FUNCTION rdf(int) SET search_path = pg_catalog
+w|REVOKE EXECUTE ON FUNCTION rex(int) FROM rvu
+w|REVOKE EXECUTE ON FUNCTION rdf(int) FROM PUBLIC
+w|ALTER TABLE ry OWNER TO rvo
+w|ALTER TABLE ry DISABLE TRIGGER ALL
+w|REVOKE USAGE ON SCHEMA public FROM PUBLIC
+w|REVOKE USAGE ON SCHEMA public FROM PUBLIC; GRANT USAGE ON SCHEMA public TO rvu
+w|REASSIGN OWNED BY rvo TO rvp
+w|DROP OWNED BY rvu
+w|UPDATE rw SET own = 'rvu'
+w|UPDATE rx SET id = id + 10 WHERE id = 1
+m|ALTER TABLE m0 DETACH PARTITION m00
 m|ALTER TABLE m0 DETACH PARTITION m01
 m|ALTER TABLE m0 DETACH PARTITION m0d
 m|ALTER TABLE m DETACH PARTITION m0
@@ -553,6 +642,7 @@ u|ANALYZE u''')
 PREPARED = {
     "m": ["PREPARE kmi AS INSERT INTO m VALUES ($1,$2,$$k$$)", "PREPARE kmu AS UPDATE m SET a=a+1 WHERE id=$1 RETURNING *", "PREPARE kms AS SELECT * FROM m", "EXECUTE kmu(999)"],
     "u": ["PREPARE kui AS INSERT INTO u(id,a) VALUES ($1,$2)", "PREPARE kuu AS UPDATE u SET a=a+1 WHERE id=$1 RETURNING *", "PREPARE kus AS SELECT * FROM u WHERE a=$1", "EXECUTE kuu(999)"],
+    "w": ["SET ROLE rvu", "PREPARE kws AS SELECT * FROM rw", "PREPARE kwu AS UPDATE rw SET a=a+1 WHERE id=$1 RETURNING *", "PREPARE kxs AS SELECT * FROM rx", "PREPARE kxu AS UPDATE rx SET a=a+1 WHERE id=$1 RETURNING *", "EXECUTE kws", "EXECUTE kxu(999)"],
 }
 for group, s in ANY:
     if re.match("ALTER|CREATE|DROP|GRANT|REVOKE|COMMENT|TRUNCATE|CLUSTER|REINDEX", s):

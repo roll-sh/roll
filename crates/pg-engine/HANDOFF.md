@@ -8372,6 +8372,8 @@ tools/farm/collect.py <dir> take r.jsonl v.jsonl  # <dir>/found.md, worst first
 - `owners` (random-queries/owners.py): parent, child and grandchild by foreign keys with different owners, random grants, policies, views,
   owner's-rights functions, functions with EXECUTE revoked in defaults, checks, indexes, trigger conditions and policies, maintenance,
   a reader's own temporary tables and schema in front; the answer, an error's text and every row are compared after each step.
+- `rights` (random-sessions): one session changes grants, policies, owners and views' and functions' rights beside others that read and
+  write under a role with kept plans, cursors, views and functions with their owner's rights.
 - `collect.py <dir> again` / `gone`: the judge runs every open find on a new build, and found.md says what is gone.
 - `random-joins.py` and `random-queries.py` take `--ports <18.6's>,<the engine's>`. 18.6 itself crashes on some queries: they say so and go on.
   A seed or shard that compared less than half of its queries fails (exit status 1, `FAILS: only ..`): two servers that give nothing
