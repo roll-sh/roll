@@ -2909,7 +2909,8 @@ linking to the environment, as Railway's and Vercel's GitHub deployments do. An 
 `report: false` (Settings' "Show each deploy on its commit") posts none of it, nor a GitHub
 Deployment, on any host: roll previews sets it on every `pv-` environment it makes, so a pull
 request hears one voice (its `roll/preview` status and comment), as Vercel's does. An environment with
-`wait_for_ci` (Settings' "Wait for its checks", `roll apps env --wait-for-ci true`) deploys a push only
+`wait_for_ci` (on by default for production, off for the others; Settings' "Wait for its checks",
+`roll apps env --wait-for-ci true`) deploys a push only
 once its commit's checks pass (Railway's "Wait for CI", Render's "after CI checks pass"). On a
 roll code repository those are roll CI's own checks on the landed head, its post-merge run
 (`Code::landed_ci`: pending until the run decides each check the default branch's `roll.toml`
@@ -3307,6 +3308,13 @@ instances stop first, draining for `drain_s` (as a volume's single writer does),
 environment stays locked until the new ones are healthy, so two never run at once. A web
 service's requests wait for the new instance meanwhile, and there are no gradual steps without
 overlap (400). `api.rs::a_worker_without_overlap_never_runs_twice`.
+
+**A push nothing tested.** With no `steps` set, a push to production from a roll code repo that
+declares no checks and has no commit statuses goes to 10% of requests for 30 seconds first
+(less with a shorter `step_s`), and is undone if it errors, by the rules below. Checks in `roll.toml`
+end it, and `run.rollout.untested: false` (`roll apps set --rollout-untested false`) turns it off. A
+rollback, a redeploy, a preview, and a service that can't run two deployments at once are never
+tried this way. `api.rs::a_push_nothing_tested_is_tried_on_a_few_requests_first`.
 
 `run.rollout` (Vercel's rolling releases, Cloud Run's traffic splits): `steps` are increasing
 percents (`[10, 50]`, at most five), each lasting `step_s` (default 120). After the new

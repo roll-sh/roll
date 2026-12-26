@@ -380,6 +380,14 @@ pub struct Decision {
     /// runner that pass ran on (its id); none: roll's own (docs/code/ci-runners.md).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_runner: Option<String>,
+    /// `reused`: how many files the pass used, all of them the same here (docs/code/proofs.md);
+    /// none: it stands by its `paths` instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used: Option<u64>,
+    /// `run`: a pass would have stood for it, and roll ran it anyway to check that it's right.
+    /// roll pays for it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub audit: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -616,6 +624,9 @@ pub struct PreviewEnvironment {
     /// Its error groups (from its services' output) that main's preview doesn't have.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_errors: Option<PreviewNewErrors>,
+    /// The requests its preview and main's served lately, asked of both again at this head.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay: Option<PreviewReplay>,
     /// Its secret values its pages serve, by name and path (never the value).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub served_secrets: Vec<PreviewServedSecret>,
@@ -1077,6 +1088,33 @@ pub struct PreviewNewError {
     pub title: String,
 }
 
+/// The same requests asked of a change's preview and of main's: how many both ran, and the ones
+/// the change's answers differently (at most [`PreviewReplay::MAX`] of `differs`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PreviewReplay {
+    pub asked: usize,
+    pub differs: usize,
+    pub differ: Vec<PreviewReplayed>,
+}
+
+impl PreviewReplay {
+    pub const MAX: usize = 10;
+}
+
+/// One request that answers differently: its status on each (0: no answer), and the top-level
+/// fields of main's JSON answer this one hasn't. The path and fields are the preview's code's
+/// words (untrusted, masked).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PreviewReplayed {
+    pub service: String,
+    pub method: String,
+    pub path: String,
+    pub status: u16,
+    pub main_status: u16,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<String>,
+}
+
 /// Routes slower than on the branch's preview, the slowest against it first. A route's name is
 /// the preview's code's words (untrusted).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1272,7 +1310,7 @@ pub struct Blocker {
     /// `changes_requested`, `unresolved_threads`, `review_pending`, `review_required` or
     /// `secret_leak` (the change adds a roll secrets value; docs/secrets.md) or `secret_unstored`
     /// (a credential roll secrets doesn't hold, when the repo's `roll.toml` blocks them; a notice
-    /// otherwise) (more kinds may be added; show unknown ones by their message).
+    /// otherwise) or `strict` (a protected path its checks haven't passed on yet) (more kinds may be added; show unknown ones by their message).
     pub kind: String,
     pub message: String,
     /// The roll secrets key a `secret_leak` blocker or `secret_missing` notice is about, and the
@@ -1590,6 +1628,12 @@ impl Change {
         let into = self.base_branch.as_deref().filter(|b| *b != r.default_branch)?;
         let host = self.origin.as_ref().map_or("its host", |o| o.host.display());
         Some(Blocker::new("base_branch", format!("into {into}, not {}: roll lands on {} only, so it's merged on {host}", r.default_branch, r.default_branch)))
+    }
+
+    /// The revert roll opened for what broke the default branch. An account on a host can be named
+    /// roll too: a merge request it opened is its own.
+    pub fn is_rolls_revert(&self) -> bool {
+        self.author == "roll" && self.github_author.is_none() && self.title.starts_with("Revert: ")
     }
 
     /// Its check named `name`: roll's runner's when there is one (an external report of the

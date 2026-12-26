@@ -30,6 +30,7 @@ const plan = (id: string, name: string, price: string, included: string, checkou
   cap: id === "free" ? "included" : id === "enterprise" ? "none" : "twice_price",
   checkout,
   quotas: { awake: 2, machines: 10 },
+  ci: { free_minutes: 2000, vcpus: 16 },
 });
 const plans: PlansAndPrices = {
   plans: [
@@ -47,6 +48,7 @@ const plans: PlansAndPrices = {
     minimum_per_start_minutes: 1,
     minimum_from_memory_gb: 1,
   },
+  ci: { per: "minute", vcpu_usd: "0.000600000", memory_gb_per_vcpu: 4 },
 };
 const summary = (p: "free" | "team", over: Partial<BillingSummary> = {}): BillingSummary => ({
   account: "org_1",
@@ -70,6 +72,7 @@ const summary = (p: "free" | "team", over: Partial<BillingSummary> = {}): Billin
   custom: false,
   internal: null,
   internal_mark: null,
+  ci: { free_minutes: 2000, vcpus: 16, used_minutes: 1240.4 },
   ...over,
 });
 const org = (role: OrgRole): Org => ({
@@ -184,6 +187,8 @@ describe("an org's billing page", () => {
     expect(await screen.findByText(/Free's included usage is used up/)).toBeInTheDocument();
     expect(screen.getAllByRole("link", { name: "Upgrade" }).some((l) => l.getAttribute("href") === "#plans")).toBe(true);
     expect(screen.queryByText("Raise the cap")).toBeNull();
+    // What its free CI minutes have left, beside the plan's other limits.
+    expect(screen.getByText("1,240 of 2,000")).toBeInTheDocument();
   });
 
   // roll's own (plan `internal`): free, its usage shown with $0 due; nothing to buy, pay or cap.

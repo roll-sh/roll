@@ -60,6 +60,14 @@ export type CapDefault =
   /** None unless set (enterprise). */
   | "none";
 
+/** What a plan's CI has: roll's checks and GitHub Actions jobs together. */
+export interface CiLimits {
+  /** A month, of a 2 vCPU check. */
+  free_minutes: number;
+  /** Working at once; none: no limit. */
+  vcpus?: number | null;
+}
+
 export interface Plan {
   id: PlanId;
   name: string;
@@ -71,6 +79,7 @@ export interface Plan {
   /** Bought through Checkout; the rest are the operator's to set. */
   checkout: boolean;
   quotas: Quotas;
+  ci: CiLimits;
 }
 
 /** An hour's list prices. */
@@ -92,6 +101,7 @@ export interface PlansAndPrices {
     minimum_per_start_minutes: number;
     minimum_from_memory_gb: number;
   };
+  ci: { per: string; vcpu_usd: Usd; memory_gb_per_vcpu: number };
 }
 
 /**
@@ -135,6 +145,8 @@ export interface BillingSummary {
   internal: InternalWhy | null;
   /** The operator's mark: on, off (billed like a customer's), `null`: who the account is decides. */
   internal_mark: boolean | null;
+  /** The plan's CI, and the minutes used this month (of a 2 vCPU check, the free ones first). */
+  ci: CiLimits & { used_minutes: number };
 }
 
 /** What was used a day at list price, before the plan's included usage: 30 days (UTC), today the last. */
@@ -200,6 +212,8 @@ export interface AccountTerms {
   quotas?: Quotas | null;
   cap_usd?: Usd | number | null;
   big_vms?: boolean;
+  /** vCPUs its CI may use at once. */
+  ci_vcpus?: number | null;
   /** roll's own: on, off, or `null` back to who the account is. */
   internal?: boolean | null;
 }

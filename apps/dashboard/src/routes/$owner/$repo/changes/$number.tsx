@@ -211,13 +211,10 @@ function Aside({ repo, change: c, status, checks }: { repo: string; change: Chan
         <h2 className="flex items-center justify-between text-[13px] font-semibold">
           Checks <ChecksSummary checks={c.checks} />
         </h2>
-        {checks.length === 0 ? (
-          <p className="mt-2 text-[12px] text-subtle">No checks reported.</p>
-        ) : (
-          <div className="mt-2">
-            <ChangeChecks change={c} rows={checks} writer={false} />
-          </div>
-        )}
+        {checks.length === 0 && <p className="mt-2 text-[12px] text-subtle">No checks reported.</p>}
+        <div className="mt-2">
+          <ChangeChecks change={c} rows={checks} writer={false} />
+        </div>
       </section>
       {c.state !== "landed" && c.state !== "closed" && (
         <section>

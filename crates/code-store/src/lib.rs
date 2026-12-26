@@ -15,6 +15,7 @@
 pub mod apart;
 mod blame;
 mod checkout;
+pub use checkout::TreeDelta;
 mod db;
 mod fetch;
 pub use fetch::ClonePlan;

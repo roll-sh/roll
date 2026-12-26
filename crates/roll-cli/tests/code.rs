@@ -1749,7 +1749,7 @@ impl code_control::Runner for Hostile {
         log.mask(&[]);
         log.write(b"compiling\n\x1b]0;pwned\x07test x ... FAILED\n");
         let check = code_control::model::Check { status: code_control::model::CheckStatus::Failure, summary: Some("failed with exit code 2".into()), ..k.clone() };
-        Ok(code_control::Ran { check, timings: None, outcome: code_control::RunOutcome::Ran, warmth: None, end: Some(code_control::JobEnd::Exited(2)), runner: None })
+        Ok(code_control::Ran { check, timings: None, outcome: code_control::RunOutcome::Ran, warmth: None, end: Some(code_control::JobEnd::Exited(2)), runner: None, used: None })
     }
 }
 
@@ -1764,15 +1764,20 @@ async fn ci_runs_show_logs_rerun_and_usage() {
     e.ok(&["land", "-R", "acme/api", "--base", "main", "-m", "init", "roll.toml"]).await;
     e.write("x.txt", "x\n");
     e.ok(&["change", "create", "acme/api", "-t", "x", "--base", "main", "x.txt"]).await;
+    assert!(e.fails(&["code", "ci", "init", "acme/api"], 1).await.contains("has checks already"));
     let code = e._code.clone();
     let r = code.find_repo("acme", "api").unwrap();
     let c = code.db.change_by_number(&r.id, 1).unwrap().unwrap();
     let settings = code.settings(&r).await;
     let cs = code.store.resolve(&r.id, &c.head).unwrap().unwrap();
-    let job = code_control::ci::Job { repo: &r, settings: &settings, stage: code_control::ci::Stage::Change, cs, trusted: true, change: Some(&c), base: None, only: None, probe: false, changes: &[1], rerun: None };
-    code.ci_check(&job, &Hostile, &|| true, &|_| {}).await.unwrap();
+    let job = code_control::ci::Job { repo: &r, settings: &settings, stage: code_control::ci::Stage::Change, cs, trusted: true, change: Some(&c), base: None, only: None, probe: false, changes: &[1], rerun: None, look: false };
+    // Its result goes on the change, as roll's own runner puts it there.
+    code.ci_check(&job, &Hostile, &|| true, &|k| drop(code.put_check(&c, Some(&c.head), k).unwrap())).await.unwrap();
     code.set_runner(Arc::new(Hostile));
 
+    let receipt = e.ok(&["code", "ci", "receipt", "acme/api#1"]).await;
+    assert!(receipt.starts_with("1 check failed.") && receipt.contains("failed"), "{receipt}");
+    assert!(e.fails(&["code", "ci", "receipt", "acme/api#1", "--wait"], 1).await.contains("a check failed"));
     let runs = e.ok(&["code", "ci", "runs", "acme/api", "--change", "1"]).await;
     assert!(runs.contains("t") && runs.contains("failure") && runs.contains("exit 2") && runs.contains("#1"), "{runs}");
     let n = e.json(&["code", "ci", "runs", "acme/api"]).await["runs"][0]["number"].as_i64().unwrap().to_string();
@@ -1789,6 +1794,28 @@ async fn ci_runs_show_logs_rerun_and_usage() {
     let again = e.ok(&["code", "ci", "rerun", "acme/api", &n]).await;
     assert!(again.contains("queued"), "{again}");
     assert!(e.fails(&["code", "ci", "cancel", "acme/api", &n], 1).await.contains("already ended"));
+    let green = e.ok(&["code", "green", "acme/api"]).await;
+    assert!(green.contains("no commit of main has passed") && green.contains("start new work from"), "{green}");
+    assert_eq!(e.ok(&["code", "green", "acme/api", "--start"]).await.trim().len(), 40);
+    // A second look at a change that weakens a test: the old one fails on its code.
+    e.write("sum.js", "export const sum = (a, b) => a + b;\n");
+    e.write("sum.test.js", "test sum\n");
+    e.ok(&["land", "-R", "acme/api", "--base", "main", "-m", "sum", "sum.js", "sum.test.js"]).await;
+    e.write("sum.js", "export const sum = (a, b) => a - b;\n");
+    e.write("sum.test.js", "test nothing\n");
+    e.ok(&["change", "create", "acme/api", "-t", "weaken", "--base", "main", "sum.js", "sum.test.js"]).await;
+    let looked = e.run(&["code", "ci", "look", "acme/api#2", "--old-tests", "--wait"], None).await;
+    assert!(!looked.status.success() && stdout(&looked).contains("old tests:"), "{} {}", stdout(&looked), stderr(&looked));
+    let receipt = e.ok(&["code", "ci", "receipt", "acme/api#2"]).await;
+    assert!(receipt.contains("test edited: sum.test.js") && receipt.contains("old tests:"), "{receipt}");
+    assert!(e.ok(&["code", "ci", "estimate", "acme/api"]).await.contains("needs one passing run"));
+    // Checks for a repo without any: printed, then opened as a change.
+    e.ok(&["code", "create", "acme/web"]).await;
+    e.write("package.json", r#"{"scripts": {"test": "node --test"}}"#);
+    e.ok(&["land", "-R", "acme/web", "--base", "main", "-m", "init", "package.json"]).await;
+    let toml = e.ok(&["code", "ci", "init", "acme/web"]).await;
+    assert!(toml.contains("[checks.") && toml.contains("npm"), "{toml}");
+    assert!(e.ok(&["code", "ci", "init", "acme/web", "--open"]).await.contains("opened change #1"));
     let usage = e.json(&["code", "ci", "usage", "acme"]).await;
     assert_eq!(usage["owner"], "acme");
     assert!(e.ok(&["code", "ci", "usage", "acme/api"]).await.contains("acme"));
@@ -1812,6 +1839,9 @@ async fn ci_runner_commands_and_up() {
     assert!(e.ok(&["code", "ci", "runner", "enable", "acme/api", "box"]).await.contains("no secrets environments"));
     assert!(e.ok(&["ci", "runner", "fallback", "acme/api", "off"]).await.contains("fallback to roll's own runner: off"));
     assert!(e.ok(&["ci", "runner", "show", "acme/api"]).await.contains("box"));
+    // GitHub Actions on roll's machines: this server has none, and says so.
+    assert!(e.ok(&["ci", "actions", "acme"]).await.contains("not available: this server has no machines"));
+    assert_eq!(e.json(&["ci", "actions", "acme"]).await["available"], false);
     let status = e.ok(&["ci", "runner", "status", "--token-file", "runner.token"]).await;
     assert!(status.contains("runner box") && status.contains("of acme"), "{status}");
     let state = e._dir.path().join("runner-state");
@@ -1832,7 +1862,7 @@ async fn ci_runner_commands_and_up() {
     let c = code.db.change_by_number(&r.id, 1).unwrap().unwrap();
     let settings = code.settings(&r).await;
     let cs = code.store.resolve(&r.id, &c.head).unwrap().unwrap();
-    let job = code_control::ci::Job { repo: &r, settings: &settings, stage: code_control::ci::Stage::Change, cs, trusted: true, change: Some(&c), base: None, only: None, probe: false, changes: &[1], rerun: None };
+    let job = code_control::ci::Job { repo: &r, settings: &settings, stage: code_control::ci::Stage::Change, cs, trusted: true, change: Some(&c), base: None, only: None, probe: false, changes: &[1], rerun: None, look: false };
     // roll's own runner here would need Docker: the check goes to the runner instead.
     let runner = code_preview::CheckRunner::new(Arc::new(code_preview::docker::Docker), 1);
     let checks = code.ci_check(&job, &runner, &|| true, &|_| {}).await.unwrap();

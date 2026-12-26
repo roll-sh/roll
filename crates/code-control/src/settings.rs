@@ -11,6 +11,8 @@
 //!
 //! [main]
 //! auto_revert = true           # revert the change that broke the default branch
+//! every = 600                  # at least this many seconds between two runs of its checks while
+//!                              # it's green (default 0): landings meanwhile share the next one
 //!
 //! [secrets]
 //! unstored_credentials = "block" # a credential roll secrets doesn't hold blocks (default: "warn")
@@ -24,6 +26,8 @@
 //! [ci]
 //! select = "auto"              # leave checks history says won't fail to a later stage
 //! reuse_hours = 24             # how long a pass may stand for another run (1-168)
+//! second_look = "auto"         # look again at risky changes unasked (default: "ask")
+//! strict = ["auth/**"]         # a change touching these lands only once every check passed on it
 //! ```
 //!
 //! code-preview validates the whole file (strictly) and calls [`parse`] for these tables. The
@@ -57,6 +61,8 @@ impl Default for QueueSettings {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MainSettings {
     pub auto_revert: bool,
+    /// Seconds from one post-merge run's start to the next one's, while main is green.
+    pub every_s: u64,
 }
 
 /// What a credential a change adds that roll secrets doesn't hold does (docs/secrets.md,
@@ -102,6 +108,24 @@ pub enum Select {
     Auto,
 }
 
+/// `[ci] second_look`: whether roll looks again at a risky change by itself ([`crate::ci::look`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SecondLook {
+    /// Only when someone asks: it costs run time.
+    #[default]
+    Ask,
+    Auto,
+}
+
+impl SecondLook {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SecondLook::Ask => "ask",
+            SecondLook::Auto => "auto",
+        }
+    }
+}
+
 /// How roll CI treats one check, from the default branch's `[checks.<name>]`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CheckRule {
@@ -123,6 +147,9 @@ impl Default for CheckRule {
 pub struct CiSettings {
     pub select: Select,
     pub reuse_hours: u32,
+    /// Protected paths ([`crate::ci::strict`]).
+    pub strict: Vec<String>,
+    pub second_look: SecondLook,
     /// Every declared check's rule (the defaults for one with no CI keys).
     pub checks: std::collections::BTreeMap<String, CheckRule>,
 }
@@ -136,7 +163,7 @@ pub const MAX_PATHS: usize = 50;
 
 impl Default for CiSettings {
     fn default() -> Self {
-        CiSettings { select: Select::All, reuse_hours: DEFAULT_REUSE_HOURS, checks: Default::default() }
+        CiSettings { select: Select::All, reuse_hours: DEFAULT_REUSE_HOURS, strict: Vec::new(), second_look: SecondLook::Ask, checks: Default::default() }
     }
 }
 
@@ -155,6 +182,8 @@ struct RawFile {
 pub struct RawCi {
     select: Option<String>,
     reuse_hours: Option<i64>,
+    strict: Option<Vec<String>>,
+    second_look: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -170,6 +199,7 @@ pub struct RawQueue {
 #[serde(deny_unknown_fields)]
 pub struct RawMain {
     auto_revert: Option<bool>,
+    every: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -200,7 +230,7 @@ pub fn parse(text: &str) -> Result<Settings, String> {
         None => QueueSettings::default(),
         Some(q) => queue(q)?,
     };
-    let main = raw.main.map(main).unwrap_or_default();
+    let main = raw.main.map(main).transpose()?.unwrap_or_default();
     let secrets = raw.secrets.map(secrets).transpose()?.unwrap_or_default();
     let secrets_environment = raw.checks.values().find_map(|c| c.get("secrets")?.as_str().map(str::to_string));
     let ci = ci(&raw.checks, raw.ci)?;
@@ -257,7 +287,7 @@ pub fn ci(checks: &toml::Table, raw: Option<RawCi>) -> Result<CiSettings, String
         }
         done.extend(ready);
     }
-    let raw = raw.unwrap_or(RawCi { select: None, reuse_hours: None });
+    let raw = raw.unwrap_or(RawCi { select: None, reuse_hours: None, strict: None, second_look: None });
     let select = match raw.select.as_deref() {
         None | Some("all") => Select::All,
         Some("auto") => Select::Auto,
@@ -267,7 +297,16 @@ pub fn ci(checks: &toml::Table, raw: Option<RawCi>) -> Result<CiSettings, String
     if !(1..=MAX_REUSE_HOURS as i64).contains(&reuse_hours) {
         return Err(format!("{FILE} [ci]: reuse_hours must be 1-{MAX_REUSE_HOURS}"));
     }
-    Ok(CiSettings { select, reuse_hours: reuse_hours as u32, checks: rules })
+    let strict = raw.strict.unwrap_or_default();
+    if strict.len() > MAX_PATHS || !strict.iter().all(|p| path_pattern_ok(p)) {
+        return Err(format!("{FILE} [ci]: strict is at most {MAX_PATHS} path patterns (gitignore-style, no !negation, no . or .. segments)"));
+    }
+    let second_look = match raw.second_look.as_deref() {
+        None | Some("ask") => SecondLook::Ask,
+        Some("auto") => SecondLook::Auto,
+        Some(_) => return Err(format!("{FILE} [ci]: second_look is \"ask\" or \"auto\"")),
+    };
+    Ok(CiSettings { select, reuse_hours: reuse_hours as u32, strict, second_look, checks: rules })
 }
 
 /// Validate `[queue]` (code-preview's strict parser hands it here).
@@ -297,8 +336,12 @@ pub fn queue(q: RawQueue) -> Result<QueueSettings, String> {
 }
 
 /// Validate `[main]`.
-pub fn main(m: RawMain) -> MainSettings {
-    MainSettings { auto_revert: m.auto_revert.unwrap_or(false) }
+pub fn main(m: RawMain) -> Result<MainSettings, String> {
+    let every = m.every.unwrap_or(0);
+    if !(0..=86_400).contains(&every) {
+        return Err(format!("{FILE} [main]: every must be 0-86400 seconds"));
+    }
+    Ok(MainSettings { auto_revert: m.auto_revert.unwrap_or(false), every_s: every as u64 })
 }
 
 /// Validate `[secrets]`.
@@ -347,11 +390,11 @@ mod tests {
         assert!(d.change_checks(&[]).is_empty(), "a change's own checks aren't required by default");
         assert_eq!(d.change_checks(&["ci/external".into()]), vec!["ci/external".to_string()]);
         let s = parse(
-            "[queue]\nchecks = [\"a\"]\nbatch_size = 3\ntimeout = 60\nrequire_change_checks = true\n[main]\nauto_revert = true\n",
+            "[queue]\nchecks = [\"a\"]\nbatch_size = 3\ntimeout = 60\nrequire_change_checks = true\n[main]\nauto_revert = true\nevery = 600\n",
         )
         .unwrap();
         assert_eq!(s.queue, QueueSettings { checks: Some(vec!["a".into()]), batch_size: 3, timeout_s: 60, require_change_checks: true });
-        assert!(s.main.auto_revert);
+        assert_eq!(s.main, MainSettings { auto_revert: true, every_s: 600 });
         assert_eq!(s.batch_checks(), vec!["a".to_string()]);
         assert_eq!(s.change_checks(&["ext".into(), "a".into()]), vec!["ext".to_string(), "a".to_string()]);
     }
@@ -375,6 +418,8 @@ mod tests {
             ("[checks.a]\nreuse = 1\n", "reuse"),
             ("[ci]\nselect = \"some\"\n", "select"),
             ("[ci]\nreuse_hours = 0\n", "reuse_hours"),
+            ("[ci]\nstrict = [\"!auth/**\"]\n", "strict"),
+            ("[ci]\nsecond_look = \"always\"\n", "second_look"),
             ("[ci]\nbogus = 1\n", "bogus"),
             ("not toml", "roll.toml"),
         ] {

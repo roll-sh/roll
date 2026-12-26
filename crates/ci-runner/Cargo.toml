@@ -10,16 +10,22 @@ publish.workspace = true
 # The TLS provider (ring here; the FIPS one in a FIPS build).
 roll-tls.workspace = true
 agent-proto.workspace = true
+ci-watch.workspace = true
 anyhow.workspace = true
+# What a GitHub job reaches on its machine (`actions`): the cache, and GitHub behind it.
+axum.workspace = true
 bytes.workspace = true
+flate2.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
 # The tree a job gets: the bundle roll packs, unpacked by its rules for hostile trees.
 roll-fetch.workspace = true
+quick-xml.workspace = true
 reqwest = { workspace = true, features = ["rustls", "stream"] }
 rustls-native-certs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tar.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

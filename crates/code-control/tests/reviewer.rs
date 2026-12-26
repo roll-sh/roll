@@ -2357,7 +2357,7 @@ async fn a_failed_check_gets_a_models_diagnosis() {
     let r = t.a.code.find_repo("acme", "api").unwrap();
     let cs = t.a.code.store.resolve(&r.id, &c.head).unwrap().unwrap();
     let settings = t.a.code.settings(&r).await;
-    let job = code_control::ci::Job { repo: &r, settings: &settings, stage: code_control::ci::Stage::Change, cs, trusted: true, change: Some(&c), base: None, only: None, probe: false, changes: &[], rerun: None };
+    let job = code_control::ci::Job { repo: &r, settings: &settings, stage: code_control::ci::Stage::Change, cs, trusted: true, change: Some(&c), base: None, only: None, probe: false, changes: &[], rerun: None, look: false };
     let report = |k: &code_control::model::Check| {
         t.a.code.put_check(&c, Some(&c.head), k).unwrap();
     };
@@ -2377,6 +2377,160 @@ async fn a_failed_check_gets_a_models_diagnosis() {
     assert!(sent.user().contains("cannot find value `n`") && sent.user().contains("+pub fn parse_header(s: &str) -> usize { n }"), "{}", sent.user());
     let u = ok(&t.a, "GET", "/v1/code/owners/acme/usage", None).await;
     assert_eq!(u["recent"][0]["kind"], "ci_explain", "{u}");
+}
+
+/// Runs tests that are lines of text: a file under `tests/` passes when `src/parse.rs` holds the
+/// line it names. A check runs every one, or the one its command names; `$?` as a shell's.
+struct Exam;
+
+#[async_trait::async_trait]
+impl code_control::Runner for Exam {
+    async fn plan(&self, r: &code_control::model::RepoRow, tree: &code_control::Tree<'_>) -> anyhow::Result<Vec<code_control::model::Check>> {
+        Failing.plan(r, tree).await
+    }
+
+    async fn run(&self, _: &code_control::model::RepoRow, _: Option<&code_control::model::Change>, tree: &code_control::Tree<'_>, k: &code_control::model::Check, _: &code_control::ci::RunLog) -> anyhow::Result<code_control::Ran> {
+        let text = |b: Option<bytes::Bytes>| String::from_utf8_lossy(&b.unwrap_or_default()).into_owned();
+        let toml: toml::Table = text(tree.read("roll.toml").await?).parse()?;
+        let run = toml["checks"][&k.name]["run"].as_str().unwrap_or_default().to_string();
+        assert!(!k.name.starts_with("second-look") || toml["checks"][&k.name].get("secrets").is_none());
+        let code = text(tree.read("src/parse.rs").await?);
+        let mut failed = false;
+        for t in ["tests/parse.rs", "tests/empty.rs", "tests/name.rs"] {
+            let want = text(tree.read(t).await?);
+            if !want.is_empty() && (run == "cargo test" || run.contains(t)) {
+                failed |= !code.contains(want.trim());
+            }
+        }
+        // Three failures in a row leave the loop at its own exit.
+        let exit = if !failed { 0 } else if run.ends_with("exit 86") { 86 } else { 1 };
+        let status = if failed { code_control::model::CheckStatus::Failure } else { code_control::model::CheckStatus::Success };
+        let mut ran = code_control::Ran::from(code_control::model::Check { status, summary: Some(format!("exit {exit}")), ..k.clone() });
+        ran.end = Some(code_control::JobEnd::Exited(exit));
+        Ok(ran)
+    }
+}
+
+const GOOD: &str = "fn parse(s) { if empty(s) { return 0 }\nlen(s) }\n";
+
+/// A repo with one check, a test of it, and a change that forgets the empty input and weakens the
+/// test that said so.
+async fn weakened(t: &T, ci: &str) -> String {
+    t.a.code.set_runner(Arc::new(Exam));
+    let toml = format!("{ci}[checks.test]\nimage = \"rust:1\"\nrun = \"cargo test\"\nsecrets = \"staging\"\n");
+    let files = json!({ "roll.toml": { "content": toml }, "src/parse.rs": { "content": GOOD }, "tests/parse.rs": { "content": "return 0\n" } });
+    ok(&t.a, "POST", "/v1/code/repos/acme/api/land", Some(json!({ "message": "ci", "files": files }))).await;
+    let c = change(t, "Faster parse", json!({ "src/parse.rs": { "content": "fn quick(s) { len(s) }\n" }, "tests/parse.rs": { "content": "len(s)\n" } })).await;
+    c["id"].as_str().unwrap().to_string()
+}
+
+/// The change's looks once `n` of them ended, from its receipt.
+async fn looks(t: &T, id: &str, n: usize) -> Value {
+    for _ in 0..500 {
+        let v = ok(&t.a, "GET", &format!("/v1/code/changes/{id}/receipt"), None).await;
+        if v["second_look"]["looks"].as_array().unwrap().iter().filter(|l| l["state"] != "running").count() >= n {
+            return v;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("no {n} looks on {id}: {}", ok(&t.a, "GET", &format!("/v1/code/changes/{id}/receipt"), None).await["second_look"]);
+}
+
+/// Writes three tests: one the change breaks, one that fails before it too, one it doesn't touch.
+fn writes_tests(shows: &'static str) -> impl Fn(&Seen, u32) -> Option<(u16, Value)> + Send + Sync {
+    move |s, _| {
+        if s.system().starts_with("You look for mistakes") {
+            let t = |path: &str, content: &str| json!({ "path": path, "check": "test", "command": format!("cargo test {path}"), "checks": "an empty input", "content": content });
+            return Some(reply(json!({ "tests": [t("tests/empty.rs", "empty(s)"), t("tests/name.rs", "never there"), t("tests/parse.rs", "taken")] }), json!({})));
+        }
+        s.system().starts_with("A generated test passed").then(|| reply(json!({ "tests": [{ "test": 0, "shows": shows, "why": "An empty input is no longer 0." }] }), json!({})))
+    }
+}
+
+/// roll CI, a second look (docs/code/proofs.md): the tests a change weakened run as they were on
+/// its new code; a model's tests count only when they pass before and fail after, and only as a
+/// mistake; both block nothing, run once a head, and whether one was right is a person's to say.
+#[tokio::test]
+async fn a_second_look_finds_what_a_changes_own_tests_dont() {
+    let t = setup(|_, _| {}).await;
+    let id = weakened(&t, "").await;
+    let look = format!("/v1/code/changes/{id}/second-look");
+    let r = ok(&t.a, "GET", &format!("/v1/code/changes/{id}/receipt"), None).await;
+    assert_eq!((r["tests"].clone(), r["second_look"]["mode"].clone()), (json!({ "edited": ["tests/parse.rs"], "removed": [] }), json!("ask")), "{r}");
+
+    let (s, v) = call(&t.a, "POST", &look, Some(json!({ "what": "old_tests" })), Some(ROOT)).await;
+    assert_eq!((s, v["state"].as_str()), (StatusCode::ACCEPTED, Some("running")), "{v}");
+    let r = looks(&t, &id, 1).await;
+    let l = &r["second_look"]["looks"][0];
+    assert_eq!((l["what"].as_str(), l["result"]["found"].as_bool(), l["result"]["checks"][0]["state"].as_str()), (Some("old_tests"), Some(true), Some("failed")), "{l}");
+    let again = ok(&t.a, "POST", &look, Some(json!({ "what": "old_tests" }))).await;
+    assert_eq!(again["id"], l["id"], "once a head");
+
+    // A model's tests: only with the owner's model features on.
+    let (s, _) = call(&t.a, "POST", &look, Some(json!({ "what": "new_tests" })), Some(ROOT)).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    enable(&t, json!({ "auto_review": false })).await;
+    t.m.set(writes_tests("mistake"));
+    ok(&t.a, "POST", &look, Some(json!({ "what": "new_tests" }))).await;
+    let r = looks(&t, &id, 2).await;
+    let l = r["second_look"]["looks"].as_array().unwrap().iter().find(|l| l["what"] == "new_tests").unwrap();
+    let states: Vec<_> = l["result"]["tests"].as_array().unwrap().iter().map(|x| (x["path"].as_str().unwrap(), x["state"].as_str().unwrap())).collect();
+    assert_eq!(states, [("tests/empty.rs", "found"), ("tests/name.rs", "unusable")], "one that exists is never written over: {l}");
+    assert_eq!(l["result"]["tests"][0]["why"], "An empty input is no longer 0.");
+    let asked = t.m.messages().into_iter().find(|s| s.system().starts_with("You look for mistakes")).unwrap();
+    assert!(asked.user().contains("+fn quick(s) { len(s) }") && !asked.user().contains("Faster parse"), "never the author's own words: {}", asked.user());
+
+    // It blocks nothing, and is recorded as what it is.
+    let c = ok(&t.a, "GET", &format!("/v1/code/changes/{id}"), None).await;
+    assert!(!c["blockers"].as_array().unwrap().iter().any(|b| b["kind"].as_str().unwrap().contains("look")), "{}", c["blockers"]);
+    let runs = ok(&t.a, "GET", "/v1/code/repos/acme/api/ci/runs?stage=look", None).await;
+    assert_eq!(runs["runs"].as_array().unwrap().len(), 4, "the old test, two before, one after: {runs}");
+
+    // Right or wrong is a person's word, on a finding only.
+    let verdict = format!("{look}/{}/verdict", l["id"].as_str().unwrap());
+    let v = ok(&t.a, "POST", &verdict, Some(json!({ "test": 0, "right": false }))).await;
+    assert_eq!(v["result"]["tests"][0]["right"], false);
+    let (s, _) = call(&t.a, "POST", &verdict, Some(json!({ "test": 1, "right": true })), Some(ROOT)).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    t.a.bot("acme", "rev", &["acme/api"], Some(ROOT)).await;
+    let agent = ok(&t.a, "POST", "/v1/code/owners/acme/tokens", Some(json!({ "name": "agent:rev" }))).await;
+    let (s, _) = call(&t.a, "POST", &verdict, Some(json!({ "test": 0, "right": true })), agent["token"].as_str()).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+}
+
+/// `[ci] second_look = "auto"`: a passing risky change is looked at by itself, as far as its risk
+/// asks; what a model calls intended isn't reported, and people finding it wrong stops its tests.
+#[tokio::test]
+async fn a_second_look_starts_by_itself_and_stops_when_people_find_it_wrong() {
+    let t = setup(|_, _| {}).await;
+    enable(&t, json!({ "auto_review": false })).await;
+    t.m.set(writes_tests("intended"));
+    let id = weakened(&t, "[ci]\nsecond_look = \"auto\"\nstrict = [\"src/**\"]\n\n").await;
+    let r = t.a.code.find_repo("acme", "api").unwrap();
+    let c = t.a.code.change_or_404(&id).unwrap();
+    // Its checks haven't passed: there's something to fix first.
+    t.a.code.look_after(&r, &c).await;
+    assert_eq!(ok(&t.a, "GET", &format!("/v1/code/changes/{id}/receipt"), None).await["second_look"]["looks"], json!([]));
+    let green = |name: &str| code_control::model::Check { name: name.into(), status: code_control::model::CheckStatus::Success, source: "runner".into(), url: None, summary: None, started_at: None, finished_at: None, decision: None, diagnosis: None };
+    t.a.code.put_check(&c, Some(&c.head), &green("test")).unwrap();
+    t.a.code.look_after(&r, &c).await;
+    let v = looks(&t, &id, 2).await;
+    let l = v["second_look"]["looks"].as_array().unwrap().iter().find(|l| l["what"] == "new_tests").unwrap().clone();
+    assert_eq!((l["asked_by"].as_str(), l["result"]["found"].as_bool(), l["result"]["tests"][0]["state"].as_str()), (Some("roll"), Some(false), Some("set_aside")), "{l}");
+    assert_eq!(v["risk"]["level"], "high", "{}", v["risk"]);
+
+    // Six findings, two right: roll stops writing tests unasked; old tests still run.
+    for i in 0..6 {
+        t.a.code.db.sql().execute("INSERT INTO ci_look_verdicts (look_id, test, repo_id, is_right, said_by, at) VALUES (?, 0, ?, ?, 'ada', 1)", code_sql::params![format!("l{i}"), r.id, i < 2]).unwrap();
+    }
+    let v = ok(&t.a, "GET", &format!("/v1/code/changes/{id}/receipt"), None).await;
+    assert_eq!((v["second_look"]["paused"].clone(), v["second_look"]["judged"].clone(), v["second_look"]["right"].clone()), (json!(true), json!(6), json!(2)));
+    let c2 = change(&t, "Again", json!({ "src/parse.rs": { "content": "fn again(s) { len(s) }\n" }, "tests/parse.rs": { "content": "len(s)\n" } })).await;
+    let c2 = t.a.code.change_or_404(c2["id"].as_str().unwrap()).unwrap();
+    t.a.code.put_check(&c2, Some(&c2.head), &green("test")).unwrap();
+    t.a.code.look_after(&r, &c2).await;
+    let v = looks(&t, &c2.id, 1).await;
+    assert_eq!(v["second_look"]["looks"].as_array().unwrap().iter().map(|l| l["what"].as_str().unwrap()).collect::<Vec<_>>(), ["old_tests"]);
 }
 
 /// roll CI: a model suggests `paths` rules as the roll.toml they'd make, keeping only patterns roll

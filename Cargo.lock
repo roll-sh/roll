@@ -2011,20 +2011,50 @@ dependencies = [
 ]
 
 [[package]]
+name = "ci-cache"
+version = "0.1.0"
+dependencies = [
+ "agent-proto",
+ "anyhow",
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "ci-runner",
+ "code-sql",
+ "futures",
+ "hex",
+ "parking_lot",
+ "prost 0.14.6",
+ "reqwest",
+ "roll-crypto",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "ci-runner"
 version = "0.1.0"
 dependencies = [
  "agent-proto",
  "anyhow",
+ "axum",
  "bytes",
+ "ci-watch",
+ "flate2",
  "futures-util",
  "getrandom 0.4.3",
+ "quick-xml",
  "reqwest",
  "roll-fetch",
  "roll-tls",
  "rustls-native-certs",
  "serde",
  "serde_json",
+ "tar",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -2033,6 +2063,10 @@ dependencies = [
  "tracing",
  "zeroize",
 ]
+
+[[package]]
+name = "ci-watch"
+version = "0.1.0"
 
 [[package]]
 name = "cipher"
@@ -2192,6 +2226,8 @@ dependencies = [
  "bytes",
  "chrono",
  "chrono-tz",
+ "ci-cache",
+ "ci-watch",
  "code-chat",
  "code-forge",
  "code-git",
@@ -2205,6 +2241,7 @@ dependencies = [
  "diffy",
  "flate2",
  "futures",
+ "gh-scaleset",
  "hex",
  "http-body 1.1.0",
  "http-body-util",
@@ -2334,6 +2371,7 @@ dependencies = [
 name = "code-preview"
 version = "0.1.0"
 dependencies = [
+ "agent-proto",
  "anyhow",
  "async-trait",
  "aws-config",
@@ -2342,6 +2380,7 @@ dependencies = [
  "axum",
  "bytes",
  "ci-runner",
+ "ci-watch",
  "code-control",
  "code-review",
  "code-sql",
@@ -2361,6 +2400,7 @@ dependencies = [
  "redis-control",
  "redis-server",
  "reqwest",
+ "roll-billing",
  "roll-crypto",
  "roll-fetch",
  "roll-keyring",
@@ -4117,6 +4157,27 @@ dependencies = [
  "r-efi 6.0.0",
  "rand_core 0.10.1",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "gh-scaleset"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "chrono",
+ "rand 0.8.8",
+ "reqwest",
+ "roll-debug-scan",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
+ "uuid",
 ]
 
 [[package]]
@@ -9063,6 +9124,7 @@ name = "roll-fetch"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "ci-watch",
  "flate2",
  "reqwest",
  "roll-crypto",
@@ -11912,6 +11974,7 @@ dependencies = [
  "futures-core",
  "futures-io",
  "futures-sink",
+ "futures-util",
  "libc",
  "pin-project-lite",
  "tokio",

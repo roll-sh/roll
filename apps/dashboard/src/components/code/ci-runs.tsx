@@ -3,7 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { shown } from "@/lib/shown";
 import { Link } from "@/components/link";
 import { changeHref, changesetHref, runHref } from "@/components/repo/paths";
-import { codeApi, type Change, type Run } from "@/lib/code-api";
+import { codeApi, type Change, type Receipt, type Run } from "@/lib/code-api";
 import { type CheckRow } from "@/lib/ci";
 import { followLog, type FollowState } from "@/lib/ci-follow";
 import { LogText, safeHref } from "@/lib/ci-log";
@@ -11,8 +11,8 @@ import {
   actionRefusal,
   decisionWords,
   formatMs,
+  formatNanos,
   isLive,
-  moneyLine,
   noRates,
   outcomeWords,
   runActions,
@@ -28,6 +28,8 @@ import { ago, formatDateTime } from "@/lib/time";
 import { useMarkActions } from "../mark-state";
 import { btn } from "../ui";
 import { LogExcerpt, LogView } from "./ci-log-view";
+import { SecondLookNotes } from "./ci-look";
+import { PreviewNotes, ReceiptNotes, RunFilesCard } from "./ci-receipt";
 import { CheckIcon } from "./shared";
 
 const TONE: Record<Tone, string> = { ok: "text-ok", danger: "text-danger", busy: "text-accent", muted: "text-subtle" };
@@ -121,28 +123,39 @@ function RunButtons({ run, writer, change, onDone, compact }: { run: Run; writer
 // ── a change's checks ──
 
 /** The change's runs at its head, by check, refreshed when a check moves and while any is going. */
+/** Moves when what its preview showed does, which the receipt says too. */
+function previewKey(change: Change): string {
+  const e = change.preview?.environment;
+  return e ? `${e.head ?? ""}:${e.new_errors?.total ?? 0}:${e.slower_routes?.routes.length ?? 0}:${e.replay ? e.replay.differs : ""}` : "";
+}
+
 function useChangeRuns(change: Change) {
   const [runs, setRuns] = useState<Run[] | null>(null);
+  const [receipt, setReceipt] = useState<Receipt | null>(null);
   const [tick, setTick] = useState(0);
-  const key = change.checks.map((c) => `${c.name}:${c.status}:${c.decision?.run ?? ""}`).join(",") + change.head;
+  const key = change.checks.map((c) => `${c.name}:${c.status}:${c.decision?.run ?? ""}`).join(",") + change.head + previewKey(change);
   useEffect(() => {
     let alive = true;
     codeApi.changeRuns(change.id).then(
       (r) => alive && setRuns(r.runs),
       () => alive && setRuns((r) => r ?? []),
     );
+    codeApi.changeReceipt(change.id).then(
+      (r) => alive && setReceipt(r),
+      () => alive && setReceipt(null),
+    );
     return () => {
       alive = false;
     };
   }, [change.id, key, tick]);
-  const live = runs?.some(isLive) ?? false;
+  const live = (runs?.some(isLive) ?? false) || !!receipt?.second_look.looks.some((l) => l.state === "running");
   useEffect(() => {
     if (!live) return;
     const t = setInterval(() => shown() && setTick((n) => n + 1), 4000);
     return () => clearInterval(t);
   }, [live]);
   const reload = useCallback(() => setTick((n) => n + 1), []);
-  return { runs, reload };
+  return { runs, receipt, reload };
 }
 
 /** The end of a failed run's log: the part people come for, through the same renderer as the whole log. */
@@ -191,7 +204,7 @@ const failedKinds = new Set(["failed", "timed_out", "out_of_memory", "couldnt_ru
  * checks as before. Cancel and Rerun for writers.
  */
 export function ChangeChecks({ change, rows, required = [], gated = true, writer, onChanged }: { change: Change; rows: CheckRow[]; required?: string[]; gated?: boolean; writer: boolean; onChanged?: () => void }) {
-  const { runs, reload } = useChangeRuns(change);
+  const { runs, receipt, reload } = useChangeRuns(change);
   const byName = useMemo(() => {
     const m = new Map<string, Run>();
     for (const r of runs ?? []) if (!m.has(r.check)) m.set(r.check, r);
@@ -204,76 +217,93 @@ export function ChangeChecks({ change, rows, required = [], gated = true, writer
   };
   let tails = 0;
   return (
-    <ul className="-my-1 divide-y divide-line">
-      {rows.map((row) => {
-        const check = row.source === "roll" ? change.checks.find((c) => c.name === row.name && c.source === "runner") : undefined;
-        const run = check ? ((check.decision?.run !== undefined ? byNumber.get(check.decision.run) : undefined) ?? byName.get(row.name)) : undefined;
-        const decision = run ? decisionWords(run.decision) : check?.decision ? decisionWords(check.decision) : null;
-        const outcome = run ? outcomeWords(run) : null;
-        const ms = run ? runDuration(run) : null;
-        const failed = !!run?.outcome && failedKinds.has(run.outcome.kind);
-        const showTail = failed && run!.log.bytes > 0 && tails++ < 3;
-        // An outside reporter's link: only ever an http(s) one.
-        const link = row.url ? safeHref(row.url) : null;
-        return (
-          <li key={row.name} className="py-2.5">
-            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
-              <CheckIcon status={row.status} />
-              <p className="min-w-0 flex-1 truncate font-mono text-[12px]" title={row.name}>
-                {row.name}
-                {required.includes(row.name) && gated && <span className="ml-1.5 font-sans text-[10px] text-subtle">required</span>}
-              </p>
-              {run?.outside && <OutsideChip />}
-              {run && <WarmChip warm={run.warm} />}
-              {ms !== null && <span className="shrink-0 font-mono text-[11px] text-subtle tabular-nums">{formatMs(ms)}</span>}
-              {run ? (
-                <Link href={runHref(run.repo, run.number)} className="shrink-0 font-mono text-[11px] text-muted hover:text-fg" aria-label={`Open run ${run.number} of ${row.name}`}>
-                  #{run.number}
-                </Link>
-              ) : (
-                !check && (
-                  <span className="shrink-0 text-right text-[11px] text-subtle">
-                    {row.source}
-                    {row.creator && <span className="block font-mono text-[10px]">{row.creator}</span>}
-                  </span>
-                )
-              )}
-              {link && !run && (
-                <a href={link} target="_blank" rel="noopener noreferrer" className="text-subtle hover:text-fg" aria-label={`Open ${row.name}`}>
-                  <ExternalLink className="size-3.5" />
-                </a>
-              )}
-              {run && <RunButtons run={run} writer={writer} change={change} onDone={done} compact />}
-            </div>
-            <div className="mt-0.5 pl-6">
-              {decision ? (
-                <p className="text-[11.5px] text-muted">
-                  <span className="text-fg/80">{decision.label}</span>
-                  {outcome && decision.label !== outcome.label && outcome.label !== "not run" && <span className={TONE[outcome.tone]}> · {outcome.label}</span>}
-                  {decision.detail && (
-                    <span className="block truncate text-subtle" title={decision.detail}>
-                      {decision.detail}
-                    </span>
-                  )}
-                </p>
-              ) : (
-                row.summary && (
-                  <p className={`truncate text-[11px] ${row.errored ? "text-danger" : "text-subtle"}`} title={row.summary}>
-                    {row.summary}
+    <>
+      {rows.length > 0 && (
+        <ul className="-my-1 divide-y divide-line">
+          {rows.map((row) => {
+            const check = row.source === "roll" ? change.checks.find((c) => c.name === row.name && c.source === "runner") : undefined;
+            const run = check ? ((check.decision?.run !== undefined ? byNumber.get(check.decision.run) : undefined) ?? byName.get(row.name)) : undefined;
+            const decision = run ? decisionWords(run.decision) : check?.decision ? decisionWords(check.decision) : null;
+            const outcome = run ? outcomeWords(run) : null;
+            const ms = run ? runDuration(run) : null;
+            const kept = check && receipt?.checks.find((c) => c.name === row.name && c.source === "runner");
+            const from = decision?.fromRun ?? run?.number;
+            const failed = !!run?.outcome && failedKinds.has(run.outcome.kind);
+            const showTail = failed && run!.log.bytes > 0 && tails++ < 3;
+            // An outside reporter's link: only ever an http(s) one.
+            const link = row.url ? safeHref(row.url) : null;
+            return (
+              <li key={row.name} className="py-2.5">
+                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                  <CheckIcon status={row.status} />
+                  <p className="min-w-0 flex-1 truncate font-mono text-[12px]" title={row.name}>
+                    {row.name}
+                    {required.includes(row.name) && gated && <span className="ml-1.5 font-sans text-[10px] text-subtle">required</span>}
                   </p>
-                )
-              )}
-              {showTail && <FailedTail run={run!} />}
-              {failed && !showTail && run!.summary && <LogExcerpt text={run!.summary} className="mt-2 max-h-48 rounded-lg border border-line bg-bg px-3 py-2 text-muted" />}
-              {run && runActions(run, writer, { open: change.state !== "landed" && change.state !== "closed", approved: change.trusted === false ? !!change.run_approved : undefined }).needsApproval && (
-                <p className="mt-1 text-[11.5px] text-subtle">From a fork: a writer approves its head before its checks run again.</p>
-              )}
-            </div>
-          </li>
-        );
-      })}
-      {runs === null && rows.some((r) => r.source === "roll") && <li className="sr-only">Reading the runs…</li>}
-    </ul>
+                  {run?.outside && <OutsideChip />}
+                  {run && <WarmChip warm={run.warm} />}
+                  {ms !== null && <span className="shrink-0 font-mono text-[11px] text-subtle tabular-nums">{formatMs(ms)}</span>}
+                  {run ? (
+                    <Link href={runHref(run.repo, run.number)} className="shrink-0 font-mono text-[11px] text-muted hover:text-fg" aria-label={`Open run ${run.number} of ${row.name}`}>
+                      #{run.number}
+                    </Link>
+                  ) : (
+                    !check && (
+                      <span className="shrink-0 text-right text-[11px] text-subtle">
+                        {row.source}
+                        {row.creator && <span className="block font-mono text-[10px]">{row.creator}</span>}
+                      </span>
+                    )
+                  )}
+                  {link && !run && (
+                    <a href={link} target="_blank" rel="noopener noreferrer" className="text-subtle hover:text-fg" aria-label={`Open ${row.name}`}>
+                      <ExternalLink className="size-3.5" />
+                    </a>
+                  )}
+                  {run && <RunButtons run={run} writer={writer} change={change} onDone={done} compact />}
+                </div>
+                <div className="mt-0.5 pl-6">
+                  {decision ? (
+                    <p className="text-[11.5px] text-muted">
+                      <span className="text-fg/80">{decision.label}</span>
+                      {outcome && decision.label !== outcome.label && outcome.label !== "not run" && <span className={TONE[outcome.tone]}> · {outcome.label}</span>}
+                      {decision.detail && (
+                        <span className="block truncate text-subtle" title={decision.detail}>
+                          {decision.detail}
+                        </span>
+                      )}
+                    </p>
+                  ) : (
+                    row.summary && (
+                      <p className={`truncate text-[11px] ${row.errored ? "text-danger" : "text-subtle"}`} title={row.summary}>
+                        {row.summary}
+                      </p>
+                    )
+                  )}
+                  {kept?.files != null && from !== undefined && (
+                    <p className="mt-0.5 text-[11.5px] text-subtle">
+                      <Link href={runHref(change.repo, from)} className="hover:text-fg">
+                        {kept.how === "still_valid" ? "See the files" : `Used ${kept.files.toLocaleString("en-US")} ${kept.files === 1 ? "file" : "files"}`}
+                      </Link>
+                      {kept.always_runs && `. Runs on every change: ${kept.always_runs}`}
+                    </p>
+                  )}
+                  {showTail && <FailedTail run={run!} />}
+                  {failed && !showTail && run!.summary && <LogExcerpt text={run!.summary} className="mt-2 max-h-48 rounded-lg border border-line bg-bg px-3 py-2 text-muted" />}
+                  {run && runActions(run, writer, { open: change.state !== "landed" && change.state !== "closed", approved: change.trusted === false ? !!change.run_approved : undefined }).needsApproval && (
+                    <p className="mt-1 text-[11.5px] text-subtle">From a fork: a writer approves its head before its checks run again.</p>
+                  )}
+                </div>
+              </li>
+            );
+          })}
+          {runs === null && rows.some((r) => r.source === "roll") && <li className="sr-only">Reading the runs…</li>}
+        </ul>
+      )}
+      {receipt && <ReceiptNotes receipt={receipt} />}
+      {receipt && <PreviewNotes receipt={receipt} />}
+      {receipt && <SecondLookNotes receipt={receipt} writer={writer && change.trusted !== false && (change.state === "open" || change.state === "queued")} onChanged={reload} />}
+    </>
   );
 }
 
@@ -454,7 +484,6 @@ export function RunPage({ initial, writer, now, onRerun }: { initial: Run; write
   const d = decisionWords(run.decision);
   const o = outcomeWords(run);
   const c = run.cost;
-  const money = c && moneyLine(c);
   const t = run.timings;
   return (
     <div className="space-y-6">
@@ -516,6 +545,7 @@ export function RunPage({ initial, writer, now, onRerun }: { initial: Run; write
               </Link>
             )}
           </section>
+          <RunFilesCard run={run} />
           <dl className="divide-y divide-line rounded-xl border border-line bg-panel px-4 py-1.5">
             <Fact label="Stage">{STAGE_LABEL[run.stage]}</Fact>
             <Fact label="Changeset">
@@ -554,7 +584,7 @@ export function RunPage({ initial, writer, now, onRerun }: { initial: Run; write
                 <span className="font-mono">{run.node}</span>
               </Fact>
             )}
-            <Fact label="Queued">{t ? ms(t.queued_ms) : live ? <span className="text-muted">waiting for room</span> : "—"}</Fact>
+            <Fact label="Queued">{t ? ms(t.queued_ms) : live ? <span className="text-muted">{run.waits_for ?? "waiting to start"}</span> : "—"}</Fact>
             <Fact label="Preparing">{ms(t?.preparing_ms)}</Fact>
             <Fact label="Running">{t?.running_ms != null || !live || !run.started_at ? ms(t?.running_ms) : <Elapsed since={run.started_at} from={now} />}</Fact>
             <Fact label="First output">{ms(t?.first_output_ms)}</Fact>
@@ -568,33 +598,19 @@ export function RunPage({ initial, writer, now, onRerun }: { initial: Run; write
             <h2 className="mb-2 text-[13px] font-medium">Cost</h2>
             {!c ? (
               <p className="text-muted">Counted when it ends.</p>
-            ) : c.charged_to === "owner" && money && !writer ? (
-              <p>
-                <span className="font-mono font-medium tabular-nums">{money.price}</span> <span className="text-muted">to the owner</span>
-              </p>
-            ) : c.charged_to === "owner" && money ? (
-              <dl className="space-y-1">
-                <div className="flex justify-between gap-3">
-                  <dt className="text-subtle">Provider&apos;s cost</dt>
-                  <dd className="font-mono tabular-nums">{money.cost}</dd>
-                </div>
-                <div className="flex justify-between gap-3">
-                  <dt className="text-subtle">roll&apos;s markup{money.pct && ` (${money.pct})`}</dt>
-                  <dd className="font-mono tabular-nums">{money.markup}</dd>
-                </div>
-                <div className="flex justify-between gap-3 border-t border-line pt-1">
-                  <dt>Total</dt>
-                  <dd className="font-mono font-medium tabular-nums">{money.price}</dd>
-                </div>
-                <p className="pt-1 text-[11.5px] text-subtle">{formatMs(c.billed_ms)} billed (preparing and running; never the wait for room).</p>
-              </dl>
+            ) : c.charged_to === "owner" ? (
+              <div className="space-y-1">
+                <p>
+                  <span className="font-mono font-medium tabular-nums">{formatNanos(c.price_nanos)}</span> <span className="text-muted">for {formatMs(c.billed_ms)}</span>
+                </p>
+                {writer && <p className="text-[11.5px] text-subtle">Its preparing and running time at its size, never the wait for room. The plan&apos;s free minutes come first.</p>}
+              </div>
             ) : (
               <div className="space-y-1">
                 <p>
                   <span className="font-mono">$0</span> to the owner
                 </p>
                 {c.free && writer && <p className="text-muted">{noRates(run) ? "This server's runner has no rates set (ROLL_CODE_RUNNER_RATES), so its runs cost nothing: roll doesn't guess what the operator's hardware costs." : c.free}</p>}
-                {writer && c.charged_to === "roll" && c.cost_nanos > 0 && <p className="text-[11.5px] text-subtle">roll&apos;s own cost: {moneyLine(c).cost}</p>}
               </div>
             )}
           </section>

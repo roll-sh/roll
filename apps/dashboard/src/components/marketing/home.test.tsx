@@ -3,6 +3,7 @@ import { afterEach, expect, test, vi } from "vitest";
 import { MarkStateProvider } from "@/components/mark-state";
 import { PRODUCTS, productHref } from "@/lib/marketing";
 import { Bento } from "./bento";
+import { CiPrice } from "./ci-price";
 import { PreviewChat } from "./preview-chat";
 import { SandboxPrice } from "./sandbox-price";
 
@@ -34,6 +35,19 @@ test("asking the bot changes the preview once it has pushed, and it lands when y
   expect(screen.getByText("web-pr1271-shop.preview.roll.site")).toBeVisible();
   fireEvent.click(land());
   expect(screen.getByText("shop.acme.com")).toBeVisible();
+});
+
+test("a month of CI is priced for the changes picked", () => {
+  render(<CiPrice />);
+  const github = () => screen.getByText("GitHub").closest("div");
+  expect(screen.getByRole("heading", { level: 2 })).toHaveTextContent("Run CI on 100,000 changes for $2,052.");
+  expect(github()).toHaveTextContent("$57,780");
+  expect(screen.getByText(/start fees/)).toHaveTextContent("$417,604 with its start fees, and over its daily limit");
+  fireEvent.click(screen.getByRole("button", { name: "10K a month" }));
+  expect(screen.getByRole("heading", { level: 2 })).toHaveTextContent("Run CI on 10,000 changes for $205.");
+  expect(github()).toHaveTextContent("$5,778");
+  // 670,000 starts past the plan's at 5¢, and the machines' time.
+  expect(screen.getByText(/start fees/)).toHaveTextContent(/^\$33,660 with its start fees$/);
 });
 
 test("sandbox estimates charge the selected running hours, and nothing asleep", () => {

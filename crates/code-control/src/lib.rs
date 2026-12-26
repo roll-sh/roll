@@ -162,6 +162,11 @@ pub struct Config {
     pub ci_runs: ci::RunsConfig,
     /// CI runners' leases and waits (docs/code/ci-runners.md).
     pub ci_runners: ci_runners::RunnerConfig,
+    /// roll's own machines for checks (docs/code/ci-hosted.md); `None`: checks run on this server's
+    /// own runner.
+    pub ci_hosted: Option<ci_runners::hosted::HostedConfig>,
+    /// GitHub Actions jobs on roll's own machines (docs/code/ci-actions.md); `None`: none run here.
+    pub ci_actions: Option<ci_runners::actions::ActionsConfig>,
     /// The most of a branch's own commits a merge base walk reads ([`review::MergeBase::TooFar`]
     /// past it).
     pub merge_base_walk: usize,
@@ -214,6 +219,8 @@ impl std::fmt::Debug for Config {
             ci_retry,
             ci_runs,
             ci_runners,
+            ci_hosted,
+            ci_actions,
             merge_base_walk,
             mail_window_ms,
             bots_full_access,
@@ -250,6 +257,8 @@ impl std::fmt::Debug for Config {
             .field("sandboxes", sandboxes)
             .field("ci_retry", ci_retry)
             .field("ci_runners", ci_runners)
+            .field("ci_hosted", ci_hosted)
+            .field("ci_actions", ci_actions)
             .field("ci_runs", ci_runs)
             .field("merge_base_walk", merge_base_walk)
             .field("mail_window_ms", mail_window_ms)
@@ -357,6 +366,8 @@ impl Config {
             ci_retry: ci::Retry::default(),
             ci_runs: ci::RunsConfig::default(),
             ci_runners: ci_runners::RunnerConfig::default(),
+            ci_hosted: None,
+            ci_actions: None,
             merge_base_walk: review::MAX_MERGE_BASE_WALK,
             mail_window_ms: 60_000,
             // Off until providers run as a user of their own (docs/code/bots.md, "Its own sandbox").
@@ -668,8 +679,13 @@ pub struct Code {
     pub(crate) ci_troubles: Mutex<HashMap<(String, &'static str), ci::Trouble>>,
     /// roll CI's runs going on this node: their logs and how to stop them (`ci::runs`).
     pub(crate) ci_live: ci::Live,
+    pub(crate) ci_answers: ci::bill::Answers,
     /// Runs waiting on owners' own runners here, and runners' links open here.
     pub(crate) ci_runners: ci_runners::Runners,
+    /// The checks on roll's own machines, of the repos this node owns.
+    pub(crate) ci_hosted: ci_runners::hosted::Hosted,
+    /// The GitHub jobs on roll's own machines.
+    pub(crate) ci_actions: Option<ci_runners::actions::Actions>,
     /// Where run logs go (code-store's object store: `code/<repo>/ci/…`).
     pub(crate) objects: pg_storage::Objects,
     /// `.roll/review.yaml` and CODEOWNERS per repo, at the default head they were read at.
@@ -831,6 +847,8 @@ impl Code {
         }
         .budget();
         let sandboxes = agents::sandbox::Sandboxes::new(&config.sandboxes)?;
+        let ci_hosted = ci_runners::hosted::Hosted::new(config.ci_hosted.as_ref())?;
+        let ci_actions = ci_runners::actions::Actions::new(config.ci_actions.as_ref())?;
         let mcp_audit = mcp::audit_writer(db.sql().clone())?;
         let code = Arc::new_cyclic(|me| Code {
             config,
@@ -872,7 +890,10 @@ impl Code {
             settings_cache: Mutex::new(HashMap::new()),
             ci_troubles: Mutex::new(HashMap::new()),
             ci_live: Default::default(),
+            ci_answers: Default::default(),
             ci_runners: Default::default(),
+            ci_hosted,
+            ci_actions,
             objects: objects.clone(),
             review_configs: Mutex::new(HashMap::new()),
             review_facts: Cache::new(16_384),
@@ -910,6 +931,8 @@ impl Code {
         hosts::start(&code);
         mail::start(&code);
         attachments::start(&code);
+        code.start_ci_machines();
+        code.start_actions();
         inbox::start_fanout(&code);
         Ok(code)
     }

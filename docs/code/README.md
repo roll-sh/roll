@@ -150,6 +150,7 @@ Put `roll.toml` at the root of the repository to declare checks and a preview.
 ```toml
 [checks.test]
 image = "rust:1"
+setup = "cargo fetch"  # before run (optional): may use the network without costing its pass (proofs.md)
 run = "cargo test"
 timeout = 900          # seconds
 secrets = "development"  # roll secrets: this environment's values (or "staging:/api"); never a protected one
@@ -180,7 +181,8 @@ redis = "rdb_…"        # roll Redis database to branch, the same
 
 - **Checks** run on every revision of a change, and on main after landings, coalesced so only
   the latest head runs. A red main opens one P0 `broken-main` work item, which closes itself when
-  main is green again.
+  main is green again. A check that breaks while another break is open gets its own item, and so
+  does one that still fails after its revert landed.
 - **Where checks run.** Each check gets a container of its own, over the repo's blessed state:
   the default branch's tree with the build outputs (`node_modules`, `target/`) and cache of its
   passing landed runs. A run sees only its changeset's changes on top, and whatever it writes is
@@ -188,8 +190,13 @@ redis = "rdb_…"        # roll Redis database to branch, the same
 - **Your own machines** can run a repo's checks: `roll ci runner up` on a machine with Docker,
   enabled for the repo by its managers. A run there is free, and its passes stand only for its
   own runs. See [ci-runners.md](ci-runners.md).
-- **roll CI decides first.** A check is skipped when nothing under its `paths` changed. A pass on
-  the same inputs is reused, and a tree the merge queue already passed isn't tested again after
+- **GitHub Actions** can stay as they are and run on roll's machines: `runs-on: roll`, one switch per
+  GitHub organisation. See [ci-actions.md](ci-actions.md), and [ci-hosted.md](ci-hosted.md) for the
+  machines roll's own checks run on.
+- **roll CI decides first.** roll sees which files a check's run used, and its pass holds until one
+  of them changes: you declare nothing, and each change's receipt says what was checked and what
+  wasn't ([proofs.md](proofs.md)). A check is skipped when nothing under its `paths` changed. A pass
+  on the same inputs is reused, and a tree the merge queue already passed isn't tested again after
   it lands. A flaky check is retried once. With `select = "auto"`, a check that history says won't
   fail is left to the merge queue or the post-merge run. Each check's `decision` says what was
   decided and why, and `GET …/ci` counts the runs avoided. The rules are always read from the

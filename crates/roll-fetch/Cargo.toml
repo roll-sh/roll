@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 roll-crypto.workspace = true
+ci-watch.workspace = true
 anyhow.workspace = true
 flate2.workspace = true
 reqwest = { workspace = true, features = ["rustls", "stream"] }

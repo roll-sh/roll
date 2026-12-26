@@ -3407,6 +3407,8 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/code/repos/{owner}/{repo}/ci/runs", "code", R, one(REPO, "repo")),
     row("GET", "/v1/code/repos/{owner}/{repo}/ci/runs/{number}", "code", R, one(REPO, "repo")),
     row("GET", "/v1/code/repos/{owner}/{repo}/ci/runs/{number}/log", "code", R, one(REPO, "repo")),
+    // Which of the repo's files a run used: their names, no contents.
+    row("GET", "/v1/code/repos/{owner}/{repo}/ci/runs/{number}/files", "code", R, one(REPO, "repo")),
     row("GET", "/v1/code/repos/{owner}/{repo}/ci/runs/{number}/log/stream", "code", R, one(REPO, "repo")),
     // Stopping a change's run and running a check again: a writer's (a fork's change still needs
     // approve-run, the owner's).
@@ -3415,6 +3417,9 @@ static ROWS: &[Row] = &[
     // What the repo's runs cost: spend, read like the owner's usage (roll code asks for the repo's
     // managers too).
     row("GET", "/v1/code/repos/{owner}/{repo}/ci/usage", "code", R, one(REPO, "repo")),
+    row("GET", "/v1/code/repos/{owner}/{repo}/green", "code", R, one(REPO, "repo")),
+    row("GET", "/v1/code/repos/{owner}/{repo}/ci/starter", "code", R, one(REPO, "repo")),
+    row("GET", "/v1/code/repos/{owner}/{repo}/ci/estimate", "code", R, one(REPO, "repo")),
     row("POST", "/v1/code/repos/{owner}/{repo}/queue/resume", "code", ADMIN, one(REPO, "repo")),
     // A webhook's signing secret (`rlw_…`), when roll made it, is answered once.
     row("*", "/v1/code/repos/{owner}/{repo}/webhooks", "code", ADMIN, one(REPO, "repo")).reveals(&["secret"]),
@@ -3436,6 +3441,10 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/code/changes/{id}/approve-run", "code", ADMIN, one(PG, "change")),
     // A change's CI runs (as the repo's `…/ci/runs`): read.
     row("GET", "/v1/code/changes/{id}/runs", "code", R, one(PG, "change")),
+    row("GET", "/v1/code/changes/{id}/receipt", "code", R, one(PG, "change")),
+    // Running roll's own look at a change, and a person's word on what it found: a writer's.
+    row("POST", "/v1/code/changes/{id}/second-look", "code", W, one(PG, "change")),
+    row("POST", "/v1/code/changes/{id}/second-look/{look}/verdict", "code", W, one(PG, "change")),
     // "Store in roll": a change's credential into roll secrets. A writer's (roll secrets then asks
     // the same grant for `write` in the folder); the target lists the project's environments, so
     // it's a writer's too.
@@ -3505,6 +3514,8 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/code/owners/{owner}/ci/runners", "code", ADMIN, Tgt::Product),
     row("POST", "/v1/code/owners/{owner}/ci/runners", "code", REVEAL, Tgt::Product),
     row("DELETE", "/v1/code/owners/{owner}/ci/runners/{runner}", "code", ADMIN, Tgt::Product),
+    // Whether its GitHub organisations' jobs run on roll's machines, which it pays for.
+    row("*", "/v1/code/owners/{owner}/ci/actions", "code", ADMIN, Tgt::Product),
     row("*", "/v1/code/review-apps/{id}", "code", ADMIN, Tgt::Product),
     row("*", "/v1/code/review-apps/{id}/", "code", ADMIN, Tgt::Product),
     row("POST", "/v1/code/review-apps/{id}/rotate", "code", ADMIN, Tgt::Product).reveals(&["token", "secret"]).needs_too(mints_credential),

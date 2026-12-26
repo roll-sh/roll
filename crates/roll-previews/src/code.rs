@@ -422,6 +422,17 @@ impl CodeSource {
                     total: n.total,
                     errors: n.errors.iter().map(|x| code_control::model::PreviewNewError { service: x.service.clone(), title: x.title.clone() }).collect(),
                 }),
+                replay: p.replay.as_ref().filter(|x| x.ok.is_some() && x.requests.iter().any(|q| q.exercised)).map(|x| code_control::model::PreviewReplay {
+                    asked: x.requests.iter().filter(|q| q.exercised).count(),
+                    differ: x
+                        .requests
+                        .iter()
+                        .filter(|q| q.differs())
+                        .take(code_control::model::PreviewReplay::MAX)
+                        .map(|q| code_control::model::PreviewReplayed { service: q.service.clone(), method: q.method.clone(), path: q.path.clone(), status: q.status, main_status: q.main_status, removed: q.removed.clone() })
+                        .collect(),
+                    differs: x.requests.iter().filter(|q| q.differs()).count(),
+                }),
                 served_secrets: p.served_secrets.iter().map(|x| code_control::model::PreviewServedSecret { key: x.key.clone(), path: x.path.clone() }).collect(),
                 skipped: p.skipped.as_ref().map(|s| code_control::model::PreviewSkipped { pages: s.pages.clone(), stories: s.stories, first_stories: s.first_stories.clone() }),
                 page_links: p.page_links.as_ref().map(|l| code_control::model::PreviewPageLinks {
@@ -575,6 +586,12 @@ impl Source for CodeSource {
         let Some(c) = self.code.db.change(id)? else { return Ok(None) };
         let Some(r) = self.code.db.repo_by_id(&c.repo_id)? else { return Ok(None) };
         Ok(Some(self.info(&r, &c)))
+    }
+
+    async fn risky(&self, id: &str) -> bool {
+        // Reads the change's diff and what its checks used: off the async threads.
+        let (code, id) = (self.code.clone(), id.to_string());
+        tokio::task::spawn_blocking(move || code.risky(&id)).await.unwrap_or(false)
     }
 
     async fn change_called(&self, repo: &str, number: i64) -> anyhow::Result<Option<ChangeInfo>> {

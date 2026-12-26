@@ -10,7 +10,7 @@
 
 use crate::model::*;
 use anyhow::Result;
-use code_sql::{Backend, Conn, OptionalExtension, Row, params};
+use code_sql::{Backend, Conn, OptionalExtension, Row, ToValue, params};
 use serde_json::{Value, json};
 
 /// A recorded check's promises, the bot owners to wake, and the bots' comments to post.
@@ -218,6 +218,8 @@ CREATE INDEX IF NOT EXISTS audit_repo ON audit (repo_id, id);
 
 pub struct Db {
     sql: code_sql::Db,
+    /// roll CI's run records, written together.
+    pub(crate) ci: crate::ci::writes::Writer,
 }
 
 pub fn now() -> i64 {
@@ -675,6 +677,12 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("ci_usage", "free_unrunnable", "INTEGER NOT NULL DEFAULT 0"),
     ("ci_usage", "free_stopped", "INTEGER NOT NULL DEFAULT 0"),
     ("ci_usage", "free_own_runner", "INTEGER NOT NULL DEFAULT 0"),
+    // CI records from before a pass could stand by the files it used.
+    ("ci_usage", "free_audit", "INTEGER NOT NULL DEFAULT 0"),
+    // Items opened before a second break was told from the first.
+    ("broken_main_at", "checks", "TEXT NOT NULL DEFAULT ''"),
+    ("ci_counters", "audited", "INTEGER NOT NULL DEFAULT 0"),
+    ("ci_counters", "audit_wrong", "INTEGER NOT NULL DEFAULT 0"),
     // Databases from before roll's reviewer recorded how a review was made.
     ("reviews", "ai", "TEXT"),
     // Databases from before `changes.trusted`.
@@ -900,8 +908,13 @@ impl Db {
             crate::hosts::SCHEMA,
             crate::broken::SCHEMA,
             crate::ci::SCHEMA,
+            crate::ci::look::SCHEMA,
             crate::ci::runs::SCHEMA,
+            crate::ci::proof::SCHEMA,
             crate::ci_runners::SCHEMA,
+            crate::ci_runners::hosted::store::SCHEMA,
+            crate::ci_runners::actions::store::SCHEMA,
+            crate::ci_runners::share::SCHEMA,
             crate::mcp::SCHEMA,
             crate::mcp_flow::SCHEMA,
             crate::agents::SCHEMA,
@@ -1074,7 +1087,7 @@ impl Db {
         })?;
         // `required_checks` was the queue's old name.
         sql.execute("UPDATE repos SET land_policy = 'queue' WHERE land_policy = 'required_checks'", ())?;
-        Ok(Db { sql })
+        Ok(Db { sql, ci: crate::ci::writes::writer() })
     }
 
     /// The database itself (tests, and statements of their own).
@@ -1185,6 +1198,7 @@ impl Db {
             c.execute("UPDATE repos SET owner_id = ?, updated_at = ? WHERE id = ?", params![to, now(), r.id])?;
             // The old owner's CI runners: nothing of theirs counts, is offered or shows here now.
             crate::ci_runners::store::forget_repo(c, &r.id)?;
+            crate::ci_runners::hosted::store::forget_repo(c, &r.id)?;
             c.execute("DELETE FROM repo_redirects WHERE owner_id = ? AND name_lower = ?", params![to, name_lower])?;
             c.execute(
                 "INSERT INTO repo_redirects (owner_id, name_lower, repo_id) VALUES (?, ?, ?) ON CONFLICT (owner_id, name_lower) DO UPDATE SET repo_id = excluded.repo_id",
@@ -1496,6 +1510,7 @@ impl Db {
             c.execute("DELETE FROM ci_counters WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM repo_summaries WHERE repo_id = ?", [id])?;
             crate::ci_runners::store::forget_repo(c, id)?;
+            crate::ci_runners::hosted::store::forget_repo(c, id)?;
             Db::delete_repo_ci_runs(c, id)?;
             c.execute("DELETE FROM reviews WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM review_threads WHERE repo_id = ?", [id])?;
@@ -1680,6 +1695,19 @@ impl Db {
             change_row,
         )?;
         rows.into_iter().map(|c| self.with_checks(c)).collect()
+    }
+
+    /// The newest waiting changes whose head none of roll's checks has said anything about yet
+    /// (their checks aren't read).
+    pub fn unchecked_changes(&self, limit: usize) -> Result<Vec<Change>> {
+        Ok(self.sql.query(
+            &format!(
+                "SELECT {CHANGE_COLS} FROM changes WHERE state IN ('open', 'queued') \
+                 AND NOT EXISTS (SELECT 1 FROM checks WHERE checks.change_id = changes.id AND checks.source = 'runner') ORDER BY updated_at DESC LIMIT ?1"
+            ),
+            [crate::db::limit(limit)],
+            change_row,
+        )?)
     }
 
     /// Changes that have a preview, in every repo.
@@ -2089,13 +2117,15 @@ impl Db {
         all
     }
 
-    /// Record a check. With `head`, only while the change is still at that head (`None`
-    /// otherwise): a result for an older revision must not count for the new one. Promises the
-    /// `check` event (with the check as recorded) and the change's `change` event to the repo's
-    /// webhooks in the same transaction.
-    /// Record a check, promising its events; a finished one on a bot's own head may queue the
-    /// bot's turn in the same write (`bots::ways::on_check`). The promises, and the bot owners to wake.
-    pub(crate) fn upsert_check(&self, change_id: &str, head: Option<&str>, ch: &Check) -> Result<Option<Checked>> {
+    /// Record checks of one source on a change, together. With `head`, only while the change is
+    /// still at that head (`None` otherwise): a result for an older revision must not count for the
+    /// new one. In the same transaction: the `check` events (each with its check as recorded) and
+    /// the change's `change` event promised to the repo's webhooks, its host told, and a finished
+    /// one on a bot's own head may queue the bot's turn (`bots::ways::on_checks`). The promises,
+    /// and the bot owners to wake.
+    pub(crate) fn upsert_checks(&self, change_id: &str, head: Option<&str>, checks: &[Check]) -> Result<Option<Checked>> {
+        let Some(source) = checks.first().map(|k| k.source.as_str()) else { return Ok(None) };
+        debug_assert!(checks.iter().all(|k| k.source == source));
         self.write(|c| {
             let current: Option<(String, String, i64)> = c.query_row("SELECT head, repo_id, revision FROM changes WHERE id = ?", [change_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
             if let Some(head) = head
@@ -2106,56 +2136,73 @@ impl Db {
             // roll's runner's checks are `checks` rows, one per name; an outside report is a
             // `check_reports` row of its own source, which never touches the runner's. A new result
             // replaces its row's decision and drops its diagnosis.
-            let decision = ch.decision.as_ref().map(|d| serde_json::to_string(d).unwrap_or_default());
-            let table = if ch.source == "runner" { "checks" } else { "check_reports" };
+            let table = if source == "runner" { "checks" } else { "check_reports" };
             // A check that turns to failure tells whoever opened the change, once per failure.
-            let was: Option<String> =
-                c.query_row(&format!("SELECT status FROM {table} WHERE change_id = ? AND source = ? AND name = ?"), params![change_id, ch.source, ch.name], |r| r.get(0)).optional()?;
-            if ch.source == "runner" {
-                c.execute(
+            let was: std::collections::HashMap<String, String> =
+                c.query(&format!("SELECT name, status FROM {table} WHERE change_id = ? AND source = ?"), params![change_id, source], |r| Ok((r.get(0)?, r.get(1)?)))?.into_iter().collect();
+            // A row of an earlier revision (one a node of the previous release didn't delete) is
+            // replaced whole: nothing of it carries over.
+            let revision = current.as_ref().map_or(0, |c| c.2);
+            let mut rows = Vec::with_capacity(checks.len());
+            for ch in checks {
+                let decision = ch.decision.as_ref().map(|d| serde_json::to_string(d).unwrap_or_default());
+                let mut row: Vec<code_sql::Value> = Vec::with_capacity(10);
+                for v in params![change_id, ch.name, ch.status.as_str(), ch.source, ch.url, ch.summary, ch.started_at, ch.finished_at, decision] {
+                    row.push(v.to_value()?.to_owned());
+                }
+                if source != "runner" {
+                    row.push(code_sql::Value::Int(revision));
+                }
+                rows.push(row);
+            }
+            c.execute_many(
+                if source == "runner" {
                     "INSERT INTO checks (change_id, name, status, source, url, summary, started_at, finished_at, decision) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
                      ON CONFLICT (change_id, name) DO UPDATE SET status = excluded.status, source = excluded.source, \
                      url = COALESCE(excluded.url, checks.url), summary = COALESCE(excluded.summary, checks.summary), \
                      started_at = COALESCE(checks.started_at, excluded.started_at), finished_at = excluded.finished_at, decision = excluded.decision, \
-                     diagnosis = NULL",
-                    params![change_id, ch.name, ch.status.as_str(), ch.source, ch.url, ch.summary, ch.started_at, ch.finished_at, decision],
-                )?;
-            } else {
-                // A row of an earlier revision (one a node of the previous release didn't delete)
-                // is replaced whole: nothing of it carries over.
-                let revision = current.as_ref().map_or(0, |c| c.2);
-                c.execute(
-                    "INSERT INTO check_reports (change_id, revision, name, status, source, url, summary, started_at, finished_at, decision) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                     diagnosis = NULL"
+                } else {
+                    "INSERT INTO check_reports (change_id, name, status, source, url, summary, started_at, finished_at, decision, revision) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
                      ON CONFLICT (change_id, source, name) DO UPDATE SET status = excluded.status, \
                      url = CASE WHEN check_reports.revision = excluded.revision THEN COALESCE(excluded.url, check_reports.url) ELSE excluded.url END, \
                      summary = CASE WHEN check_reports.revision = excluded.revision THEN COALESCE(excluded.summary, check_reports.summary) ELSE excluded.summary END, \
                      started_at = CASE WHEN check_reports.revision = excluded.revision THEN COALESCE(check_reports.started_at, excluded.started_at) ELSE excluded.started_at END, \
-                     finished_at = excluded.finished_at, decision = excluded.decision, diagnosis = NULL, revision = excluded.revision",
-                    params![change_id, revision, ch.name, ch.status.as_str(), ch.source, ch.url, ch.summary, ch.started_at, ch.finished_at, decision],
-                )?;
-            }
+                     finished_at = excluded.finished_at, decision = excluded.decision, diagnosis = NULL, revision = excluded.revision"
+                },
+                rows.iter(),
+            )?;
             let mut p = crate::webhooks::Promises::default();
-            if ch.status == CheckStatus::Failure
-                && was.as_deref() != Some(CheckStatus::Failure.as_str())
-                && let Some((_, repo, _)) = &current
-            {
+            let Some((at, repo, _)) = &current else { return Ok(Some((p, vec![], vec![]))) };
+            let failed = checks.iter().any(|k| k.status == CheckStatus::Failure);
+            if checks.iter().any(|k| k.status == CheckStatus::Failure && was.get(&k.name).map(String::as_str) != Some(CheckStatus::Failure.as_str())) {
                 crate::inbox::outcome(c, change_id, repo, "failed", None)?;
             }
-            if let Some((_, repo, _)) = &current {
-                let row = c.query_row(
-                    &format!("SELECT name, status, source, url, summary, started_at, finished_at, decision, diagnosis FROM {table} WHERE change_id = ? AND source = ? AND name = ?"),
-                    params![change_id, ch.source, ch.name],
-                    check_row,
-                )?;
+            let recorded = c.query(
+                &format!("SELECT name, status, source, url, summary, started_at, finished_at, decision, diagnosis FROM {table} WHERE change_id = ? AND source = ?"),
+                params![change_id, source],
+                check_row,
+            )?;
+            for ch in checks {
+                let Some(row) = recorded.iter().find(|r| r.name == ch.name) else { continue };
                 p.promise(c, repo, "check", change_id, Some(&json!({ "change": change_id, "check": row })))?;
-                p.promise(c, repo, "change", change_id, None)?;
             }
-            let (wake, kept) = match &current {
-                Some((head, _, _)) => crate::bots::ways::on_check(c, &mut p, change_id, head, &ch.name, ch.status, ch.summary.as_deref())?,
-                None => (vec![], vec![]),
-            };
+            p.promise(c, repo, "change", change_id, None)?;
+            // GitHub's own is no news to it.
+            if source != "github" {
+                let ended = source != "runner" || recorded.iter().all(|r| r.status.finished());
+                crate::github::outbox::queue_checks(c, repo, change_id, failed || ended)?;
+            }
+            crate::hosts::outbox::queue_checks(c, repo, change_id, checks.iter().map(|k| (k.source.as_str(), k.name.as_str())))?;
+            let (wake, kept) = crate::bots::ways::on_checks(c, &mut p, change_id, at, checks)?;
             Ok(Some((p, wake, kept)))
         })
+    }
+
+    /// Where a change is, without its checks: its repo, its head, its state.
+    pub fn change_at(&self, id: &str) -> Result<Option<(String, String, ChangeState)>> {
+        let at: Option<(String, String, String)> = self.sql.query_row("SELECT repo_id, head, state FROM changes WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+        Ok(at.and_then(|(repo, head, state)| Some((repo, head, ChangeState::parse(&state)?))))
     }
 
     /// Keep a model's read of a failed check, while the change is still at `head` and the check
@@ -2176,6 +2223,7 @@ impl Db {
             )?;
             let mut p = crate::webhooks::Promises::default();
             p.promise(c, &repo, "check", change_id, Some(&json!({ "change": change_id, "check": row })))?;
+            crate::github::outbox::queue_checks(c, &repo, change_id, false)?;
             Ok(Some(p))
         })
     }

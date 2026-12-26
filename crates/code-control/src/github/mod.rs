@@ -15,6 +15,7 @@
 
 pub mod bindings;
 mod catchup;
+mod checks;
 pub(crate) mod commands;
 pub(crate) mod inbox;
 pub(crate) mod mirror;

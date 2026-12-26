@@ -1829,6 +1829,47 @@ async fn an_error_mains_preview_doesnt_have_reaches_the_record_and_the_report() 
     assert!(e.engine.store.preview(&p.id).unwrap().new_errors.is_none());
 }
 
+/// A change roll code calls risky is replayed against main's preview by itself, once at a head,
+/// and the change hears what differed; a low-risk one never is, nor any with `replay_auto` off.
+#[tokio::test]
+async fn a_risky_changes_preview_is_replayed_against_mains_unasked() {
+    let e = env(json!({ "enabled": true, "checks": { "screenshot": true } }));
+    e.code.open(change("chg_ra", 31));
+    e.engine.pass().await.unwrap();
+    e.engine.pass().await.unwrap();
+    let p = e.engine.store.row_by_change("chg_ra").unwrap().unwrap();
+    let line = |path: &str| roll_previews::RequestLine { at: 1, service: "web".into(), method: "GET".into(), path: path.into(), status: 200, ms: 3, trace: None, id: None };
+    e.apps.request_log.lock().insert(p.id.clone(), vec![line("/api/cart"), line("/api/items")]);
+    let url = e.engine.store.services(&p.id).unwrap().into_iter().find(|s| s.name == "web").unwrap().url;
+    e.apps.fetched.lock().insert(format!("web {url}/api/cart"), 500);
+    let replay = || e.engine.store.preview(&p.id).unwrap().replay;
+    let set = |on: bool| {
+        let mut s = e.engine.store.settings(&e.project).unwrap();
+        s.replay_auto = on;
+        e.engine.store.put_settings(&e.project, &s).unwrap();
+    };
+    e.engine.read_new_errors().await;
+    assert!(replay().is_none(), "low risk");
+    e.code.risky.lock().insert("chg_ra".into());
+    set(false);
+    e.engine.read_new_errors().await;
+    assert!(replay().is_none(), "turned off");
+    set(true);
+    e.engine.read_new_errors().await;
+    let mut done = None;
+    for _ in 0..500 {
+        done = e.code.last_report("chg_ra").replay.filter(|x| x.ok.is_some());
+        if done.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let done = done.expect("the change heard it");
+    assert_eq!((done.by.as_str(), done.requests.iter().filter(|q| q.differs()).map(|q| q.path.as_str()).collect::<Vec<_>>()), ("roll", vec!["/api/cart"]));
+    e.engine.read_new_errors().await;
+    assert_eq!(replay(), Some(done), "once at a head");
+}
+
 /// Files in and out of a preview's service (`roll preview cp`): what's written comes back, nothing
 /// at a path is a 404 before any of the answer, a relative path is refused, and the activity says
 /// who copied what.

@@ -2,6 +2,7 @@
 //! every bundle here is refused, and nothing is written outside the tree.
 
 use roll_fetch::{Limits, VERSION, unpack};
+use std::fs;
 use std::io::Write;
 use std::path::Path;
 
@@ -91,4 +92,53 @@ fn hostile_bundles_are_refused_and_nothing_lands_outside_the_tree() {
     assert!(try_unpack(&[E::File("tree/a", b"123456"), E::File("tree/b", b"123456")], small).0.is_err(), "a tree over the limit");
     assert!(try_unpack(&[E::Dir("tree/a"), E::Dir("tree/b"), E::Dir("tree/c"), E::Dir("tree/d")], small).0.is_err(), "too many entries");
     assert!(try_unpack(&[E::File("tree/a", b"123456")], small).0.is_ok());
+}
+
+/// A difference brings a copy made of hard links to the new tree and leaves the copy it was
+/// linked from as it was; one that reaches outside, or isn't a difference, is refused.
+#[test]
+fn a_difference_changes_one_copy_and_not_the_tree_it_was_linked_from() {
+    use roll_fetch::{Put, apply_delta, link_tree, pack_delta};
+    let home = tempfile::tempdir().unwrap();
+    let base = home.path().join("base");
+    fs::create_dir_all(base.join("src/deep")).unwrap();
+    fs::write(base.join("same"), "same").unwrap();
+    fs::write(base.join("edited"), "before").unwrap();
+    fs::write(base.join("src/deep/gone"), "gone").unwrap();
+    std::os::unix::fs::symlink("edited", base.join("link")).unwrap();
+    let packed = |removed: &[&str], put: Vec<(&'static str, Put<'static>)>| {
+        let mut b = Vec::new();
+        pack_delta(&mut b, removed.iter().copied(), put).map(|()| b)
+    };
+    let next = home.path().join("next");
+    link_tree(&base, &next).unwrap();
+    let d = packed(
+        &["src/deep/gone"],
+        vec![("edited", Put::File { data: b"after", executable: true }), ("link", Put::Link("same")), ("new/file", Put::File { data: b"new", executable: false }), ("module", Put::Dir)],
+    )
+    .unwrap();
+    assert_eq!(apply_delta(&d[..], &next, Limits::default()).unwrap().files, 2);
+    let read = |p: &str| fs::read_to_string(next.join(p)).unwrap();
+    assert_eq!((read("same"), read("edited"), read("link"), read("new/file")), ("same".into(), "after".into(), "same".into(), "new".into()));
+    assert!(!next.join("src").exists(), "a directory left empty goes, as a checkout has none");
+    assert!(next.join("module").is_dir());
+    assert_eq!(fs::read_to_string(base.join("edited")).unwrap(), "before");
+    assert_eq!(fs::read_to_string(base.join("src/deep/gone")).unwrap(), "gone");
+    assert_eq!(fs::read_link(base.join("link")).unwrap().to_str(), Some("edited"));
+
+    // Through a symlink, out of the tree, a path that isn't there, a whole tree in its place.
+    std::os::unix::fs::symlink(&base, next.join("out")).unwrap();
+    let file = || Put::File { data: b"x", executable: false };
+    assert!(apply_delta(&packed(&[], vec![("out/same", file())]).unwrap()[..], &next, Limits::default()).is_err());
+    assert!(apply_delta(&packed(&["out/same"], vec![]).unwrap()[..], &next, Limits::default()).is_err());
+    assert!(apply_delta(&packed(&["nothing"], vec![]).unwrap()[..], &next, Limits::default()).is_err());
+    assert!(packed(&["../base/same"], vec![]).is_err());
+    let mut whole = Vec::new();
+    roll_fetch::pack(&mut whole, &Default::default(), Some(&base), Limits::default()).unwrap();
+    assert!(apply_delta(&whole[..], &next, Limits::default()).is_err());
+    assert_eq!(fs::read_to_string(base.join("same")).unwrap(), "same");
+    // A reader of whole trees never takes a difference for one.
+    let empty = home.path().join("empty");
+    fs::create_dir(&empty).unwrap();
+    assert!(roll_fetch::unpack(&d[..], &empty, &home.path().join("env"), Limits::default()).is_err());
 }

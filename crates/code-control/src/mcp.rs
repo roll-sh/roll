@@ -727,7 +727,13 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("get_agent_sandbox_usage", "GET", "/v1/code/agents/{owner}/sandboxes/usage"),
     ("list_ci_runs", "GET", "/v1/code/repos/{owner}/{repo}/ci/runs"),
     ("get_change_runs", "GET", "/v1/code/changes/{id}/runs"),
+    ("get_change_receipt", "GET", "/v1/code/changes/{id}/receipt"),
+    ("second_look", "POST", "/v1/code/changes/{id}/second-look"),
+    ("get_green", "GET", "/v1/code/repos/{owner}/{repo}/green"),
+    ("suggest_ci_checks", "GET", "/v1/code/repos/{owner}/{repo}/ci/starter"),
+    ("estimate_ci_savings", "GET", "/v1/code/repos/{owner}/{repo}/ci/estimate"),
     ("get_ci_run", "GET", "/v1/code/repos/{owner}/{repo}/ci/runs/{number}"),
+    ("get_ci_run_files", "GET", "/v1/code/repos/{owner}/{repo}/ci/runs/{number}/files"),
     ("read_ci_log", "GET", "/v1/code/repos/{owner}/{repo}/ci/runs/{number}/log"),
     ("cancel_ci_run", "POST", "/v1/code/repos/{owner}/{repo}/ci/runs/{number}/cancel"),
     ("rerun_ci_check", "POST", "/v1/code/repos/{owner}/{repo}/ci/runs/{number}/rerun"),
@@ -1778,6 +1784,22 @@ fn every_tool() -> Vec<Value> {
             true,
         ),
         tool(
+            "get_change_receipt",
+            "See what was checked on a change",
+            "What roll checked on a change's head and what it didn't: `said` in one line; each check with how it stands (ran, still_valid: an earlier pass that holds because no file it uses changed, not_affected, failed, running, later) and why; and every changed file with the checks that used it; its risk and why, the tests it edits, and its second looks. `unchecked` files are ones no check used: say so, or add a test, before calling the change tested.",
+            json!({ "change": change.clone() }),
+            &["change"],
+            true,
+        ),
+        tool(
+            "second_look",
+            "Take a second look at a change",
+            "Look for what a change's own checks can't say, because its author wrote both. what=old_tests runs the tests it edits or removes, as they were, on its new code. what=new_tests has a model write tests for what the diff may break: one is reported only if it passes three times before the change and fails three times after. Costs run time (new_tests a model call too) and blocks nothing. Answers at once: read the end under second_look in get_change_receipt. Once per head.",
+            json!({ "change": change.clone(), "what": s("old_tests or new_tests") }),
+            &["change", "what"],
+            false,
+        ),
+        tool(
             "list_ci_runs",
             "List CI runs",
             "A repo's CI runs and decisions, newest first, 50 a page (next_before pages on): filter by change, check, status (queued, running, success, failure, skipped, cancelled) or stage (change, queue, main, probe).",
@@ -1798,6 +1820,38 @@ fn every_tool() -> Vec<Value> {
             "get_ci_run",
             "Read a CI run",
             "One CI run: what it was for, the decision and why, how it ended (exit code; or why it couldn't run and whether that was roll's or its roll.toml's), warm or cold, timings, the node, its log's size and its cost.",
+            json!({ "repo": repo.clone(), "run": int("The run's number in the repo") }),
+            &["repo", "run"],
+            true,
+        ),
+        tool(
+            "suggest_ci_checks",
+            "Suggest a repo's first checks",
+            "Checks for a repository whose roll.toml declares none, read from its GitHub Actions workflows or its own manifests: `files` holds the roll.toml they'd make, `left_out` what roll can't run as it is and why. Nothing is applied: open `files` as a change with create_change, once a person agrees that checks may run.",
+            json!({ "repo": repo.clone() }),
+            &["repo"],
+            true,
+        ),
+        tool(
+            "estimate_ci_savings",
+            "Estimate what CI saves",
+            "Of the default branch's last landings (up to 200), how many needed each check: `needed` counts those that changed something the check's last pass used. `every` is running every check on every landing, `needed` what roll would run, `saved_nanos` the difference at what this repo has paid for run time. An estimate: `known` is false for a check roll hasn't watched pass yet, and it's left out of the totals.",
+            json!({ "repo": repo.clone() }),
+            &["repo"],
+            true,
+        ),
+        tool(
+            "get_green",
+            "Where new work starts",
+            "The default branch's newest commit where everything passed (`green`), how many landings are after it (`behind`), what's broken now, and `start`: the commit to branch from. That's the head, or the green commit while the branch is broken, so you don't start on code that fails for a reason that isn't yours. git can fetch green as refs/green/<branch>.",
+            json!({ "repo": repo.clone() }),
+            &["repo"],
+            true,
+        ),
+        tool(
+            "get_ci_run_files",
+            "See which files a CI run used",
+            "What a passing run used of its tree: the files it read, the ones it only looked at, the directories it listed and the names it looked for and didn't find. Its pass holds for every tree where these are the same. `always_runs` says why it can't (it used the network, or roll couldn't follow it); `known` is false when roll didn't follow the run.",
             json!({ "repo": repo.clone(), "run": int("The run's number in the repo") }),
             &["repo", "run"],
             true,
@@ -1828,7 +1882,7 @@ fn every_tool() -> Vec<Value> {
         tool(
             "get_ci_usage",
             "Read CI usage",
-            "What CI runs cost in a month (default this UTC month), per repo and check, with totals: runs charged, decided without running (not_run, free) and roll's own (free_runs), preparing, running and billed time, what the runner's provider charged (cost), roll's markup and the price. Only runs that ran are charged. With repo, that repo only. Those who manage the owner.",
+            "What CI runs cost in a month (default this UTC month), per repo and check, with totals: runs charged, decided without running (not_run, free) and roll's own (free_runs), preparing, running and billed time, the price, and the plan's free minutes with how many this month has used. Only runs that ran are charged. With repo, that repo only. Those who manage the owner.",
             json!({ "owner": s("The owner"), "repo": s("Only this one of the owner's repositories: its name, or \"owner/repo\""), "month": s("YYYY-MM") }),
             &["owner"],
             true,
@@ -3131,6 +3185,14 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
             let id = c.change_id(args).await?;
             pass(c.get(&format!("/v1/code/changes/{}/runs{}", seg(&id), query(&[("all", opt(args, "all"))]))).await)
         }
+        "get_change_receipt" => {
+            let id = c.change_id(args).await?;
+            pass(c.get(&format!("/v1/code/changes/{}/receipt", seg(&id))).await)
+        }
+        "second_look" => {
+            let id = c.change_id(args).await?;
+            pass(c.post(&format!("/v1/code/changes/{}/second-look", seg(&id)), json!({ "what": opt(args, "what") })).await)
+        }
         "list_ci_runs" => {
             let base = c.repo(args)?;
             // A change as "owner/repo#N" or chg_…: the route takes its number or id.
@@ -3149,17 +3211,21 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
             ]);
             pass(c.get(&format!("{base}/ci/runs{qs}")).await)
         }
-        "get_ci_run" | "read_ci_log" | "cancel_ci_run" | "rerun_ci_check" => {
+        "get_ci_run" | "get_ci_run_files" | "read_ci_log" | "cancel_ci_run" | "rerun_ci_check" => {
             let base = c.repo(args)?;
             let run = opt(args, "run").ok_or_else(|| fail("run is required (its number)"))?;
             let path = format!("{base}/ci/runs/{}", seg(&run));
             match name {
                 "get_ci_run" => pass(c.get(&path).await),
+                "get_ci_run_files" => pass(c.get(&format!("{path}/files")).await),
                 "read_ci_log" => pass(c.get(&format!("{path}/log{}", query(&[("offset", opt(args, "offset")), ("limit", opt(args, "limit")), ("tail", opt(args, "tail"))]))).await),
                 "cancel_ci_run" => pass(c.post(&format!("{path}/cancel"), json!({})).await),
                 _ => pass(c.post(&format!("{path}/rerun"), json!({})).await),
             }
         }
+        "estimate_ci_savings" => pass(c.get(&format!("{}/ci/estimate", c.repo(args)?)).await),
+        "suggest_ci_checks" => pass(c.get(&format!("{}/ci/starter", c.repo(args)?)).await),
+        "get_green" => pass(c.get(&format!("{}/green", c.repo(args)?)).await),
         "get_ci_usage" => {
             let month = query(&[("month", opt(args, "month"))]);
             let owner = str_arg(args, "owner").ok_or_else(|| fail("owner is required"))?;

@@ -15,7 +15,7 @@ use super::{Event, START_WAIT};
 use crate::api::Body;
 use crate::model::RepoRow;
 use crate::{Caller, Code, Error, Result, hash_token};
-use agent_proto::ci::{Ended, Renewed, RunnerLogin};
+use agent_proto::ci::{Ended, MAX_USED, Renewed, RunnerLogin};
 use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
@@ -40,6 +40,7 @@ pub fn routes() -> Router<Arc<Code>> {
         .route("/v1/code/ci/jobs/{job}/{attempt}/claim", post(claim))
         .route("/v1/code/ci/jobs/{job}/{attempt}/renew", post(renew))
         .route("/v1/code/ci/jobs/{job}/{attempt}/output", post(output))
+        .route("/v1/code/ci/jobs/{job}/{attempt}/used", post(used))
         .route("/v1/code/ci/jobs/{job}/{attempt}/ended", post(ended))
         .route("/v1/code/ci/jobs/{job}/{attempt}/tree", get(tree))
         .route("/v1/code/owners/{owner}/ci/runners", get(list).post(register))
@@ -48,7 +49,7 @@ pub fn routes() -> Router<Arc<Code>> {
         .route("/v1/code/repos/{owner}/{repo}/ci/runners/{runner}", put(enable).delete(disable))
 }
 
-fn bearer(headers: &HeaderMap) -> Option<&str> {
+pub(crate) fn bearer(headers: &HeaderMap) -> Option<&str> {
     headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -380,6 +381,39 @@ async fn output(State(code): S, Path((job, attempt)): Path<(String, String)>, cr
     Ok(renewed(&code, stopping))
 }
 
+/// The watcher's report a runner sent, gzip: read whole, within bounds, or not at all.
+pub(crate) fn report_of(gz: &[u8]) -> Option<ci_watch::Report> {
+    use std::io::Read as _;
+    let mut raw = Vec::new();
+    flate2::read::GzDecoder::new(gz).take(ci_watch::MAX_REPORT as u64 + 1).read_to_end(&mut raw).ok()?;
+    if raw.len() > ci_watch::MAX_REPORT { None } else { ci_watch::Report::parse(&raw) }
+}
+
+/// What a watched job used, before its end: the watcher's own report, gzip. It's as untrusted as
+/// the rest of what a runner says: bounded unpacked too, read whole or not at all, and a pass it
+/// comes with stands only for runs that would go to this same runner.
+async fn used(State(code): S, Path((job, attempt)): Path<(String, String)>, headers: HeaderMap, req: Request) -> Result<Response> {
+    let runner = runner_of(&code, &headers)?;
+    if let Err(r) = budget(&code, &runner.id, 1.0, 0.0) {
+        return Ok(*r);
+    }
+    let (j, attempt) = job_of(&code, &runner, &job, &attempt)?;
+    if j.attempt != attempt || j.runner_id.as_deref() != Some(runner.id.as_str()) || j.state != "running" {
+        return Err(Error::Conflict("this attempt isn't live".into()));
+    }
+    let data = axum::body::to_bytes(req.into_body(), MAX_USED).await.map_err(|_| Error::Invalid(format!("a report is at most {} MiB, compressed", MAX_USED >> 20)))?;
+    if let Err(r) = budget(&code, &runner.id, 0.0, data.len() as f64) {
+        return Ok(*r);
+    }
+    let report = tokio::task::spawn_blocking(move || report_of(&data)).await
+    .ok()
+    .flatten()
+    .ok_or_else(|| Error::Invalid("that isn't a whole report".into()))?;
+    let waiter = code.ci_runners.waiter(&j.id).ok_or_else(|| Error::Conflict("this job isn't waiting any more".into()))?;
+    waiter.send(Event::Used { attempt, used: Box::new(report) }).await.map_err(|_| Error::Conflict("this job isn't waiting any more".into()))?;
+    Ok(Json(json!({ "taken": true })).into_response())
+}
+
 /// An attempt's end: taken once (fenced on the live attempt and its holder); the same end again
 /// is answered, a late or foreign one refused. The runner's words about why a job couldn't run
 /// go only to the run, where they're masked with the attempt's values: the job's row keeps how
@@ -409,74 +443,64 @@ async fn ended(State(code): S, Path((job, attempt)): Path<(String, String)>, hea
     }
 }
 
+#[derive(serde::Deserialize)]
+pub(crate) struct Have {
+    /// A tree of the repo the runner already holds.
+    pub have: Option<String>,
+}
+
 /// The attempt's tree, as `roll_fetch` packs it, in this order (nothing is spent before the
 /// grant is known good):
 ///
 /// 1. the attempt's grant, read only: running, before its deadline, fetches left (401 otherwise);
 /// 2. its runner's budget (429);
 /// 3. a place for the answer, on the node and among its owner's (503: a slow or stalled reader
-///    of one owner never holds up another's beyond the owner's few places);
-/// 4. its owner's turn to pack and a permit to pack (503 each: one owner never holds every
-///    permit), held with the answer's place by the pack itself for as long as it runs, whatever
-///    the caller does: the work tree is leased only while it's packed, into a file of its own;
+///    of one owner never holds up another's beyond the owner's places);
+/// 4. the pack, shared with everyone who wants the same tree ([`super::packs`]); when it has to
+///    be made, its owner's turn and a permit to pack (503: one owner never holds every permit);
 /// 5. the fetch itself ([`store::MAX_TREE_FETCHES`] per attempt, taken in the write that checks
 ///    the grant again).
 ///
-/// The answer streams from the file with bounded memory, and ends (its file and place given back)
-/// when it's read, abandoned, or past [`super::RunnerConfig::tree_answer_deadline`].
-async fn tree(State(code): S, Path((job, attempt)): Path<(String, String)>, headers: HeaderMap) -> Result<Response> {
+/// The answer streams from the file with bounded memory, and ends (its place given back) when
+/// it's read, abandoned, or past [`super::RunnerConfig::tree_answer_deadline`].
+async fn tree(State(code): S, Path((job, attempt)): Path<(String, String)>, crate::api::Q(q): crate::api::Q<Have>, headers: HeaderMap) -> Result<Response> {
     let grant = bearer(&headers).filter(|t| t.starts_with("rlg_")).ok_or(Error::Unauthorized)?;
     let attempt: i64 = attempt.parse().map_err(|_| Error::Unauthorized)?;
     let grant_hash = hash_token(grant);
-    let cfg = code.config.ci_runners;
     let j = store::tree_grant(code.db.sql(), &job, attempt, &grant_hash)?.ok_or(Error::Unauthorized)?;
     if let Some(r) = j.runner_id.as_deref()
         && let Err(resp) = budget(&code, r, 1.0, 0.0)
     {
         return Ok(*resp);
     }
-    let Some(slot) = code.ci_runners.answer(&cfg, &j.owner_id) else {
+    send_tree(&code, &j.owner_id, &j.repo_id, &j.changeset, q.have, || store::take_tree(code.db.sql(), &job, attempt, &grant_hash)?.map(|_| ()).ok_or(Error::Unauthorized)).await
+}
+
+/// `changeset`'s tree (or its difference from `have`) to someone who was found to may have it;
+/// `take` spends the fetch once there's something to send.
+pub(crate) async fn send_tree(code: &Code, owner_id: &str, repo_id: &str, changeset: &str, have: Option<String>, take: impl FnOnce() -> Result<()>) -> Result<Response> {
+    let cfg = code.config.ci_runners;
+    let Some(slot) = code.ci_runners.answer(&cfg, owner_id) else {
         return Ok(slow_down_503());
     };
-    let Some(turn) = code.ci_runners.pack(&cfg, &j.owner_id) else {
-        return Ok(slow_down_503());
-    };
-    let Ok(permit) = code.ci_runners.trees(&cfg).try_acquire_owned() else {
-        return Ok(slow_down_503());
-    };
-    let j = store::take_tree(code.db.sql(), &job, attempt, &grant_hash)?.ok_or(Error::Unauthorized)?;
     let deadline = tokio::time::Instant::now() + cfg.tree_answer_deadline;
-    let cs = code.store.resolve_or_404(&j.repo_id, &j.changeset)?;
-    let dir = code.config.home.join("code").join("ci-trees");
-    // What a previous process left mid-answer goes, once per process, before anything is made.
-    static CLEARED: std::sync::Once = std::sync::Once::new();
-    CLEARED.call_once(|| {
-        let _ = std::fs::remove_dir_all(&dir);
-    });
-    tokio::fs::create_dir_all(&dir).await.map_err(|e| Error::Internal(e.into()))?;
-    let checkout = code.checkout(&j.repo_id, &cs).await.map_err(Error::Internal)?;
-    // The pack owns its permit, its owner's turn, the answer's place and the lease: a caller that
-    // goes away mid-pack frees none of them until the pack is done. So packs on the node never
-    // pass `tree_builds`, an owner's never pass its turns, and a file being written for nobody
-    // still counts among the answers held (the disk bound).
-    let packing = tokio::task::spawn_blocking(move || -> anyhow::Result<(tempfile::NamedTempFile, super::AnswerSlot)> {
-        let (_permit, _turn) = (permit, turn);
-        let mut f = tempfile::Builder::new().prefix("tree-").tempfile_in(&dir)?;
-        roll_fetch::pack(std::io::BufWriter::new(f.as_file_mut()), &Default::default(), Some(checkout.path()), roll_fetch::Limits::default())?;
-        drop(checkout);
-        Ok((f, slot))
-    });
-    let (file, slot) = match tokio::time::timeout_at(deadline, packing).await {
-        Ok(Ok(Ok(packed))) => packed,
-        Ok(Ok(Err(e))) => return Err(Error::Internal(e)),
-        Ok(Err(e)) => return Err(Error::Internal(e.into())),
+    let cs = code.store.resolve_or_404(repo_id, changeset)?;
+    // What the runner says it holds: one this repo doesn't have (or that went) is no tree to
+    // start from, never an error.
+    let have = have.and_then(|h| code.store.resolve_or_404(repo_id, &h).ok()).filter(|h| *h != cs);
+    let packed = match tokio::time::timeout_at(deadline, code.packed_tree(&cfg, owner_id, repo_id, cs, have)).await {
+        Ok(Ok(p)) => p,
+        Ok(Err(super::packs::Unpacked::Busy)) => return Ok(slow_down_503()),
+        Ok(Err(super::packs::Unpacked::Failed(e))) => return Err(Error::Internal(e)),
         Err(_) => return Err(Error::Unavailable("packing the tree took past its deadline".into())),
     };
-    let reader = tokio::fs::File::open(file.path()).await.map_err(|e| Error::Internal(e.into()))?;
+    take()?;
+    let reader = tokio::fs::File::open(packed.file.path()).await.map_err(|e| Error::Internal(e.into()))?;
+    let delta = packed.delta;
     // The answer's file, open reader and place, held only by the stream; at its deadline a watch
     // takes them, however slowly (or not at all) the body is read.
     // (the answer, whether its deadline took it)
-    let answer = Arc::new(tokio::sync::Mutex::new((Some(Answer { reader, _file: file, _slot: slot }), false)));
+    let answer = Arc::new(tokio::sync::Mutex::new((Some(Answer { reader, _packed: packed, _slot: slot }), false)));
     let watch = Arc::downgrade(&answer);
     tokio::spawn(async move {
         tokio::time::sleep_until(deadline).await;
@@ -515,13 +539,17 @@ async fn tree(State(code): S, Path((job, attempt)): Path<(String, String)>, head
             }
         }
     });
-    Ok(([(header::CONTENT_TYPE, "application/gzip")], axum::body::Body::from_stream(body)).into_response())
+    let mut r = ([(header::CONTENT_TYPE, "application/gzip")], axum::body::Body::from_stream(body)).into_response();
+    if delta {
+        r.headers_mut().insert(agent_proto::ci::DELTA, axum::http::HeaderValue::from_static("1"));
+    }
+    Ok(r)
 }
 
 /// A tree answer while it's streamed: dropped, its file goes and its place is given back.
 struct Answer {
     reader: tokio::fs::File,
-    _file: tempfile::NamedTempFile,
+    _packed: Arc<super::packs::Packed>,
     _slot: super::AnswerSlot,
 }
 

@@ -401,6 +401,8 @@ pub struct LogProgress {
     pub done: bool,
     pub cut: bool,
     pub incomplete: bool,
+    /// What its run waits for before it starts, when that's worth saying.
+    pub waits: Option<&'static str>,
 }
 
 /// A run's log while it's written. Cheap to clone; the runner writes to it from anywhere
@@ -544,6 +546,11 @@ impl RunLog {
             Some(m) => String::from_utf8_lossy(&m.mask_all(text.as_bytes())).into_owned(),
             None => text.to_string(),
         }
+    }
+
+    /// What the run waits for before its job starts; `None`: nothing any more.
+    pub fn waits(&self, why: Option<&'static str>) {
+        self.0.progress.send_if_modified(|p| std::mem::replace(&mut p.waits, why) != why);
     }
 
     /// The job starts preparing now, and an hour of its size costs `billing`: what a run stopped

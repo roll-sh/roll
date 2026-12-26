@@ -714,6 +714,7 @@ export interface Blocker {
     | "secret_leak"
     | "secret_missing"
     | "secret_unstored"
+    | "strict"
     | "host_verdict"
     | (string & {});
   message: string;
@@ -849,23 +850,24 @@ export interface CheckDecision {
   /** `reused` / `tested_tree` / a skip since main's last pass: the owner's own runner (`run_…`) that
    *  pass ran on; absent: roll's own. */
   from_runner?: string;
+  /** `reused`: how many files the pass used, all the same here; absent: it stands by its `paths`. */
+  used?: number;
+  /** `run`: a pass would have stood, and roll ran it anyway, at its own cost, to test that answer. */
+  audit?: boolean;
 }
 
 // ── CI runs (docs/code/ci-runs.md; docs/code/http-api.md "CI runs") ──
 
 export type RunStatus = "queued" | "running" | "success" | "failure" | "skipped" | "cancelled";
 /** `change`: a change's head; `queue`: a batch's tip, a bisecting step or a change's deferred check;
- * `main`: the default branch after a landing; `probe`: roll asking whether a check runs on the base. */
-export type RunStage = "change" | "queue" | "main" | "probe";
+ * `main`: the default branch after a landing; `probe`: roll asking whether a check runs on the base;
+ * `look`: a second look at a change. */
+export type RunStage = "change" | "queue" | "main" | "probe" | "look";
 export type RunOutcomeKind = "passed" | "failed" | "timed_out" | "out_of_memory" | "couldnt_run" | "cancelled" | "lost" | "not_run";
 
-/** Nano-dollars (exact) and dollars to the micro-dollar: what the runner's provider charged, roll's markup, the price. */
+/** A price: nano-dollars (exact), and dollars to the micro-dollar. */
 export interface Money {
-  cost_nanos: number;
-  markup_nanos: number;
   price_nanos: number;
-  cost_usd: number;
-  markup_usd: number;
   price_usd: number;
 }
 
@@ -879,7 +881,7 @@ export interface RunCost extends Money {
 }
 
 /** Why a run cost its owner nothing. */
-export type FreeKind = "no_rates" | "roll" | "probe" | "unrunnable" | "stopped" | "not_run" | "lost" | "own_runner";
+export type FreeKind = "no_rates" | "roll" | "probe" | "audit" | "unrunnable" | "stopped" | "not_run" | "lost" | "own_runner";
 
 /** One CI decision or run of a check on a head. A fork's (`outside`) summary and log are its author's
  * text: render them as text, never markup. */
@@ -905,6 +907,8 @@ export interface Run {
     rerun_by: string | null;
   };
   status: RunStatus;
+  /** What it waits for before it starts, in words. */
+  waits_for: string | null;
   /** Null until it ended. */
   outcome: {
     kind: RunOutcomeKind;
@@ -947,6 +951,195 @@ export interface ChangeRuns {
   head: string;
   runs: Run[];
   failed: { run: number; check: string; outside: boolean; summary: string | null; log_bytes: number }[];
+}
+
+interface NamedCommit {
+  changeset: string;
+  git: string | null;
+  summary: string | null;
+}
+
+/** `GET …/green`: the default branch's newest commit where everything passed, and where new work starts. */
+export interface Green {
+  repo: string;
+  branch: string;
+  green: NamedCommit | null;
+  head: NamedCommit | null;
+  /** Landings after green; null when it was never green. */
+  behind: number | null;
+  /** Open `broken-main` issues. */
+  broken: { number: number; title: string; since: number }[];
+  /** The head, or green while the branch is broken. */
+  start: NamedCommit | null;
+}
+
+/** `GET …/changes/{id}/receipt`: what was checked on a change's head, and what wasn't (docs/code/proofs.md). */
+export interface Receipt {
+  repo: string;
+  change: number;
+  id: string;
+  head: string;
+  /** All of it in a line or two. */
+  said: string;
+  /** No check is still to end, and none failed. */
+  settled: boolean;
+  checks: {
+    name: string;
+    source: string;
+    status: CheckStatus;
+    /** `still_valid`: an earlier pass that holds here; `later`: a later stage runs it. */
+    how: "ran" | "still_valid" | "not_affected" | "failed" | "running" | "later" | "not_run";
+    why: string | null;
+    run: number | null;
+    /** `still_valid`: the run whose pass holds. */
+    passed: { run: number; changeset: string; stage: string; at: number | null; ms: number | null } | null;
+    ms: number | null;
+    /** How many of the tree's files it used; null: roll didn't follow it. */
+    files: number | null;
+    /** Why its pass can never stand for a later change. */
+    always_runs: string | null;
+    audit: boolean;
+  }[];
+  /** Passes whose files roll doesn't know: while there's one, no file is called unchecked. */
+  unknown: { check: string; why: string }[];
+  unchecked: number;
+  /** The files it changes, unchecked first, 1,000 at most; null: they can't be listed in full. */
+  files: { path: string; state: "checked" | "unchecked" | "no_code" | "removed" | "unknown"; checked_by: string[] }[] | null;
+  files_total: number | null;
+  /** How often one of roll's still-valid answers, run anyway, was wrong. */
+  audits: { checked: number; wrong: number; one_in: number; since: number | null };
+  /** How likely it is to break something its checks won't see, and why, most telling first. */
+  risk: { level: "low" | "medium" | "high"; reasons: string[] };
+  /** Existing tests it edits or removes: the exam its author also changed. */
+  tests: { edited: string[]; removed: string[] };
+  second_look: {
+    /** `[ci] second_look`: only when asked, or by itself on risky changes. */
+    mode: "ask" | "auto";
+    /** At this head. */
+    looks: SecondLook[];
+    /** Findings people judged lately in the repo, and how many were right. */
+    judged: number;
+    right: number;
+    /** Too few were right: roll writes no tests here by itself. */
+    paused: boolean;
+  };
+  /** Its preview at this head against `against`'s preview; null while it wasn't compared. */
+  preview: {
+    url: string | null;
+    against: string;
+    /** How many errors that preview doesn't have, and the most frequent. */
+    new_errors: number;
+    errors: { service: string; title: string }[];
+    slower_routes: { name: string; p50_ms: number; main_p50_ms: number }[];
+    /** The same requests asked of both; null when none were. */
+    replay: PreviewReplay | null;
+  } | null;
+}
+
+/** Requests a change's preview and main's served lately, asked of both again: how many both ran, and the ones answered differently (10 at most of `differs`; `status` 0: no answer; `removed`: fields main's JSON answer has and this one hasn't). */
+export interface PreviewReplay {
+  asked: number;
+  differs: number;
+  differ: { service: string; method: string; path: string; status: number; main_status: number; removed?: string[] }[];
+}
+
+export type LookKind = "old_tests" | "new_tests";
+
+/** A second look at a change (docs/code/proofs.md): it blocks nothing. */
+export interface SecondLook {
+  id: string;
+  what: LookKind;
+  state: "running" | "done" | "failed";
+  changeset: string;
+  asked_by: string;
+  created_at: number;
+  finished_at: number | null;
+  error: string | null;
+  /** Null until it's done. */
+  result: {
+    /** In one line. */
+    said: string;
+    /** It found something for a person to look at. */
+    found: boolean;
+    /** `old_tests`: the tests put back as they were, and the checks run with them. */
+    files?: string[];
+    checks?: { check: string; state: "passed" | "failed" | "couldnt_run"; run: number | null; output: string | null }[];
+    /** `new_tests`: what a model wrote. */
+    tests?: LookTest[];
+    model?: string;
+  } | null;
+}
+
+export interface LookTest {
+  path: string;
+  check: string;
+  command: string;
+  /** What it checks, in a sentence. */
+  checks: string;
+  content: string;
+  /** `found`: passed three times before the change, failed three times after, and read as a mistake;
+   * `set_aside`: the same, but meant or the test's own fault; `passed`: passes after too; `unusable`:
+   * it didn't pass before. */
+  state: "found" | "set_aside" | "passed" | "unusable";
+  why: string | null;
+  output: string | null;
+  /** The runs before and after the change. */
+  before: number | null;
+  after: number | null;
+  /** What a person said of it. */
+  right: boolean | null;
+}
+
+/** `GET …/ci/starter`: checks for a repo that declares none, as the roll.toml they'd make. Nothing is applied. */
+export interface CiStarter {
+  repo: string;
+  /** The head it was read at: a change's `base`. */
+  base: string;
+  /** Its roll.toml has checks already: nothing to suggest. */
+  declares: boolean;
+  checks: { name: string; image: string; setup: string | null; run: string; from: string }[];
+  /** What roll found and can't run as it is, and why. */
+  left_out: { what: string; why: string }[];
+  /** A change's `files` input; null when there's nothing to add. */
+  files: Record<string, { content: string }> | null;
+}
+
+/** `GET …/ci/estimate`: of the default branch's last landings, how many needed each check. */
+export interface CiEstimate {
+  repo: string;
+  /** Null when nothing has landed. */
+  head: string | null;
+  /** The landings looked at, 200 at most. */
+  landings: number;
+  /** Looking took too long: there are more to look at. */
+  cut_short: boolean;
+  /** When the oldest of them was made (unix seconds). */
+  since: number | null;
+  /** The default branch declares checks; otherwise these are the ones changes have run. */
+  declares: boolean;
+  /** `known` is false for a check roll hasn't watched pass: it's left out of the totals. */
+  checks: { name: string; known: boolean; needed: number | null; mean_ms: number | null; always_runs: string | null; from_run: number | null }[];
+  /** Every known check on every landing, and the runs that were needed. */
+  every: { runs: number; ms: number };
+  needed: { runs: number; ms: number };
+  /** The difference at what this repo has paid for run time; null where it paid nothing. */
+  saved_nanos: number | null;
+}
+
+/** `GET …/ci/runs/{n}/files`: what a run used of its tree. The lists are null when `known` is false. */
+export interface RunFiles {
+  repo: string;
+  run: number;
+  /** The run that used them: this one, or the one whose pass stands for it. */
+  of: number;
+  known: boolean;
+  read: string[] | null;
+  looked: string[] | null;
+  listed: string[] | null;
+  /** Names it looked for that the tree doesn't have. */
+  absent: string[] | null;
+  network: string[] | null;
+  always_runs: string | null;
 }
 
 /** Bytes `[offset, next)` of a run's masked log, never splitting a character. */
@@ -993,21 +1186,21 @@ export interface UsageAmounts extends Money {
   /** Ran or tried at no charge to the owner: roll's failures, probes. */
   free_runs: number;
   /** `free_runs` by why; `unrecorded`: counted before roll kept why. */
-  free: { no_rates: number; roll: number; probe: number; unrunnable: number; stopped: number; own_runner: number; unrecorded: number };
+  free: { no_rates: number; roll: number; probe: number; audit: number; unrunnable: number; stopped: number; own_runner: number; unrecorded: number };
   preparing_ms: number;
   running_ms: number;
   billed_ms: number;
-  /** What roll's own failures and probes cost roll. */
-  roll_cost_nanos: number;
 }
 
 export interface CiUsage {
   owner: string;
   repo: string | null;
   month: string;
-  markup_percent: number;
   repos: (UsageAmounts & { repo: string; checks: (UsageAmounts & { check: string })[] })[];
   totals: UsageAmounts;
+  /** What the owner's plan gives its checks and what this month has used of it; null on a server
+   * that bills nobody. Minutes are a 2 vCPU / 8 GB check's. */
+  plan: { free_minutes: number; vcpus: number | null; used_minutes: number; stops: boolean } | null;
 }
 
 /** What a runner's last hello said about its machine. */
@@ -1039,6 +1232,24 @@ export interface CiRunner {
   repos: string[];
 }
 
+/** An owner's GitHub Actions jobs on roll's machines (`GET /v1/code/owners/{owner}/ci/actions`). */
+export interface ActionsOnRoll {
+  available: boolean;
+  unavailable_because: string | null;
+  /** The GitHub accounts connected to the owner; only an organisation can be on. */
+  organisations: { installation_id: number; account: string; organisation: boolean; on: boolean; problem: string | null }[];
+  /** `label` is what `runs-on` says; `nanos_per_minute` is USD / 1e9. */
+  sizes: { label: string; vcpus: number; memory_gb: number; nanos_per_minute: number; running: number; starting: number }[];
+  /** At once, by the plan; null: no limit. */
+  vcpu_limit: number | null;
+  /** Why its jobs wait at GitHub for now. */
+  refused_because: string | null;
+  /** Some wait because roll's machines are full: accounts take turns. */
+  waits_for_room: boolean;
+  cache_bytes: number;
+  cache_limit_bytes: number;
+}
+
 /** The runners a repo's checks go to (`GET …/ci/runners`). */
 export interface RepoRunners {
   repo: string;
@@ -1067,6 +1278,11 @@ export interface CiView {
     retried: number;
     /** The runs avoided, at each check's average run time. */
     saved_ms: number;
+    /** The same at what this repo's runs cost; null when it has paid for none. */
+    saved_nanos: number | null;
+    /** "Still valid" answers roll ran anyway, at its own cost, and how many were wrong. */
+    audited: number;
+    audit_wrong: number;
     since: number | null;
   };
   checks: {
@@ -1083,6 +1299,9 @@ export interface CiView {
   rules: {
     select: "all" | "auto";
     reuse_hours: number;
+    /** Protected paths: a change touching one lands only once every check passed on it. */
+    strict: string[];
+    second_look: "ask" | "auto";
     checks: Record<string, { paths: string[]; needs: string[]; reuse: boolean }>;
   };
   /** roll.toml on the default branch couldn't be read; defaults apply. */
@@ -1200,6 +1419,7 @@ export interface PreviewEnvironment {
   /** Its routes (from its traces) clearly slower than the same routes on main's preview; a name is the preview's code's words. */
   /** Its error groups main's preview doesn't have; a title is the preview's code's words. */
   new_errors?: { branch: string; total: number; errors: { service: string; title: string }[] };
+  replay?: PreviewReplay;
   slower_routes?: { branch: string; routes: { name: string; p50_ms: number; main_p50_ms: number; /** The span whose time grew most: [name, ms, main's ms]. */ grew?: [string, number, number]; budget_ms?: number }[] };
   page_a11y?: { issues: { kind: string; count: number; first: string | null; impact?: "minor" | "moderate" | "serious" | "critical" | null; help?: string | null }[]; lang: boolean; title: boolean; seo?: string[] };
 }
@@ -1913,7 +2133,7 @@ export interface LeakScan {
 
 // ── webhooks and commit statuses ──
 
-export const WEBHOOK_EVENTS = ["landed", "change", "review", "thread", "check", "queue", "work", "preview", "push", "budget", "masking", "comment", "bot", "bot_request", "release"] as const;
+export const WEBHOOK_EVENTS = ["landed", "change", "review", "thread", "check", "queue", "work", "preview", "push", "budget", "masking", "comment", "bot", "bot_request", "release", "green"] as const;
 export type WebhookEvent = (typeof WEBHOOK_EVENTS)[number];
 /** `*` is every event there is on the day it's set: the server keeps their names and answers those. */
 export const hearsAll = (events: readonly string[]) => events.includes("*") || WEBHOOK_EVENTS.every((e) => events.includes(e));
@@ -2310,6 +2530,8 @@ export interface CodeEvents {
   bot_request: { action: "opened" | "answered" | "expired" | "withdrawn"; bot: { id: string; owner: string; handle: string; via?: string }; session: { id: string; subject: { kind: string; id: string } }; request: { id: string } };
   /** A release published, a draft saved, edited or deleted (Releases). */
   release: { action: "published" | "created" | "edited" | "deleted"; release: Release };
+  /** Everything passed on a newer commit of the default branch. */
+  green: { branch: string; changeset: string; git: string | null; was: string | null };
 }
 
 // ── client ──
@@ -2505,6 +2727,15 @@ export function createCodeApi(
       call<RunList>("GET", `${rp(repo)}/ci/runs${qs({ change: f.change, check: f.check, status: f.status, stage: f.stage, changeset: f.changeset, before: f.before, limit: f.limit })}`),
     /** A change's runs at its head (`all`: every head's), with the failed ones' summaries. */
     changeRuns: (id: string, all?: boolean) => call<ChangeRuns>("GET", `${ch(id)}/runs${qs({ all: all ? "true" : undefined })}`),
+    green: (repo: string) => call<Green>("GET", `${rp(repo)}/green`),
+    changeReceipt: (id: string) => call<Receipt>("GET", `${ch(id)}/receipt`),
+    /** Writers: look at a change's head again (202; read the end in its receipt). */
+    secondLook: (id: string, what: LookKind) => call<SecondLook>("POST", `${ch(id)}/second-look`, { what }),
+    /** A person who can write: whether a finding (its place in the look's `tests`) was right. */
+    judgeLook: (id: string, look: string, test: number, right: boolean) => call<SecondLook>("POST", `${ch(id)}/second-look/${enc(look)}/verdict`, { test, right }),
+    ciEstimate: (repo: string) => call<CiEstimate>("GET", `${rp(repo)}/ci/estimate`),
+    ciStarter: (repo: string) => call<CiStarter>("GET", `${rp(repo)}/ci/starter`),
+    runFiles: (repo: string, run: number) => call<RunFiles>("GET", `${rp(repo)}/ci/runs/${run}/files`),
     ciRun: (repo: string, run: number) => call<Run>("GET", `${rp(repo)}/ci/runs/${run}`),
     /** A piece of a run's log: from `offset` (`limit` bytes, at most 1 MiB), or its last `tail` bytes. */
     ciLog: (repo: string, run: number, q: { offset?: number; limit?: number; tail?: number } = {}) =>
@@ -2517,6 +2748,10 @@ export function createCodeApi(
     repoCiUsage: (repo: string, month?: string) => call<CiUsage>("GET", `${rp(repo)}/ci/usage${qs({ month })}`),
     /** Those who manage the owner: what its CI runs cost in a month. */
     ownerCiUsage: (owner: string, month?: string) => call<CiUsage>("GET", `/v1/code/owners/${enc(owner)}/ci/usage${qs({ month })}`),
+    /** Those who manage the owner: its GitHub Actions jobs on roll's machines. */
+    ciActions: (owner: string) => call<ActionsOnRoll>("GET", `/v1/code/owners/${enc(owner)}/ci/actions`),
+    /** Jobs that say `runs-on: roll` run on roll's machines, or stop doing so (managers of the owner). */
+    setCiActions: (owner: string, on: boolean, installation_id: number) => call<ActionsOnRoll>("PUT", `/v1/code/owners/${enc(owner)}/ci/actions`, { on, installation_id }),
     /** Those who manage the owner: its CI runners (its own machines). */
     ciRunners: (owner: string) => call<{ runners: CiRunner[] }>("GET", `/v1/code/owners/${enc(owner)}/ci/runners`),
     /** Those who manage the owner: register a runner; its token is answered once. */
@@ -2804,7 +3039,7 @@ export const isNotFound = (e: unknown) => e instanceof ApiError && e.status === 
 
 export type EventHandlers = { [K in keyof CodeEvents]?: (data: CodeEvents[K]) => void } & { open?: (open: boolean) => void };
 
-const EVENT_KINDS: (keyof CodeEvents)[] = ["landed", "change", "work", "check", "preview", "queue", "review", "thread", "push", "budget", "masking", "comment", "bot", "bot_request", "release"];
+const EVENT_KINDS: (keyof CodeEvents)[] = ["landed", "change", "work", "check", "preview", "queue", "review", "thread", "push", "budget", "masking", "comment", "bot", "bot_request", "release", "green"];
 
 /** Route one raw event to its handler; unknown kinds and bad JSON are dropped. */
 export function dispatchEvent(handlers: EventHandlers, kind: string, data: string) {

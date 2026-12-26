@@ -71,6 +71,8 @@ pub struct FakeCode {
     /// What every roll apps service's `[app.previews.screenshots]` says, and the roots it was read at.
     pub app_screenshots: Mutex<Option<code_preview::config::Screenshots>>,
     pub app_roots: Mutex<Vec<String>>,
+    /// Changes roll code doesn't call low risk.
+    pub risky: Mutex<HashSet<String>>,
     pub reports: Mutex<Vec<Preview>>,
     pub forgotten: Mutex<Vec<String>>,
     /// Previews that went with their teardown failing: (preview, what it said).
@@ -108,6 +110,9 @@ impl Source for FakeCode {
     }
     async fn change(&self, id: &str) -> anyhow::Result<Option<ChangeInfo>> {
         Ok(self.changes.lock().get(id).cloned())
+    }
+    async fn risky(&self, id: &str) -> bool {
+        self.risky.lock().contains(id)
     }
     async fn change_called(&self, repo: &str, number: i64) -> anyhow::Result<Option<ChangeInfo>> {
         let all = self.changes.lock();

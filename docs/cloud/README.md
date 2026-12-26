@@ -359,6 +359,17 @@ the host (`ROLL_CODE_RUNNER=docker`, the default), exactly as before.
   when it grew and fits, one PUT with `If-None-Match: *`). A build of code from outside the repo
   has no cache: its bundle names none, its `fetch` and its guard get no `--cache` flags, and no
   URL is signed for it.
+- **What a check used** (docs/code/proofs.md) is recorded for the repo's own code when this node
+  (`ROLL_CODE_FARGATE_WATCH=1`) and the check template's `fetch` container (the Docker label
+  `sh.roll.fetch.watch = "1"`) both say they can; the stack's `ChecksWatched` parameter sets
+  both, and is `false` by default. Its task is a copy of the check template of its own (family
+  hash with `"watch-1"`) in which `run` isn't essential and one volume more, `roll-used` at
+  `/roll-used`, holds the report. `fetch --watch` writes roll's watcher beside the env, `run`
+  starts under it, and `guard` is `roll-fetch pack` on that one folder. Once `run` has exited 0
+  the node asks for the report as it does for a browser's results: a presigned PUT for
+  `code/runs/<run>.used.tgz` with the task's token, read back within `ci_watch::MAX_REPORT`, then
+  deleted. A report that can't be read never changes the check's result: its pass just stands for
+  nothing.
 - **A preview's browser** (docs/previews.md, "Checks on the fleet") is a task of its own when
   this node (`ROLL_CODE_FARGATE_BROWSER=1`) and the preview template's `fetch` container (the
   Docker label `sh.roll.fetch.browser = "1"`) both say it can; the stack's `PreviewsBrowser`
@@ -671,6 +682,7 @@ The contract between the stack, the image and rolld. Each setting is a flag with
 | `ROLL_CODE_FARGATE_SPOT` | `1` (`ChecksOnSpot`) | checks on Fargate Spot |
 | `ROLL_CODE_FARGATE_PREVIEW_PORT` | `9970` | where nodes reach a preview task |
 | `ROLL_CODE_FARGATE_BUCKET`, `_PREFIX` | `ROLL_S3_BUCKET`, `code/runs/` | where bundles go |
+| `ROLL_CODE_FARGATE_WATCH` | unset (`1` with `ChecksWatched=true`) | which files a trusted check used is recorded, so its pass stands until one changes (docs/code/proofs.md); the check template's `fetch` container has to say so too (`sh.roll.fetch.watch`) |
 | `ROLL_CODE_FARGATE_BUILDS`, `_BUILDS_PREFIX` | `1`, `code/builds/` | a preview's `build` kept once per revision for a service with `build_keeps = "tree"`, and where (docs/previews.md, "On the fleet"); the preview template's `fetch` container has to say so too (`sh.roll.fetch.builds`) |
 | `ROLL_CODE_FARGATE_BROWSER` | unset (`1` with `PreviewsBrowser=true`) | a preview's browser as a task of its own, for screenshots and the visual review (docs/previews.md, "Checks on the fleet"); the preview template's `fetch` container has to say so too (`sh.roll.fetch.browser`) |
 | `ROLL_CODE_FARGATE_CLOSED_SUBNETS`, `_CLOSED_SECURITY_GROUP` | unset (with `PreviewsClosedEgress=true`: the closed VPC's subnets and `ClosedSecurityGroup`) | where a preview held to roll's products runs, with no public IP (docs/previews.md, "Roll-only egress on the fleet"); unset, such a preview doesn't start |

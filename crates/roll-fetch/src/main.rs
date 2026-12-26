@@ -10,6 +10,8 @@
 //!   the repo's last one when the bundle names it, and its size noted in `--cache-mark`
 //!   (`roll_fetch::cache::restore`; a cache that can't be restored is an empty one). The
 //!   customer's container starts only once this exits 0; rolld deletes the run's object.
+//!   With `--watch <file> --used <dir>` (a watched check, docs/code/proofs.md), roll's watcher is
+//!   written to `file` and `dir` is opened to whoever the check runs as, for its report.
 //! - `pack --listen <port> --token <token> --tree <dir> --stage <file> --max-bytes <n> --deadline
 //!   <seconds> [--cache <dir> --cache-stage <file> --cache-mark <file> --cache-max-bytes <n>]`: a
 //!   build's guard. It waits on the port nodes reach a task on for rolld to say
@@ -68,7 +70,7 @@ async fn main() {
 }
 
 async fn fetch(args: &[String]) -> anyhow::Result<()> {
-    let f = flags(args, &["url", "tree", "env", "chown", "cache", "cache-mark"])?;
+    let f = flags(args, &["url", "tree", "env", "chown", "cache", "cache-mark", "watch", "used"])?;
     let (url, tree, env) = (need(&f, "url")?, PathBuf::from(need(&f, "tree")?), PathBuf::from(need(&f, "env")?));
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
@@ -97,6 +99,19 @@ async fn fetch(args: &[String]) -> anyhow::Result<()> {
         }
         (None, Some(_)) => bail!("the bundle names a cache and no --cache says where it goes"),
         (None, None) => {}
+    }
+    if let Some(file) = f.get("watch") {
+        use std::os::unix::fs::PermissionsExt;
+        let used = need(&f, "used")?;
+        std::fs::set_permissions(used, std::fs::Permissions::from_mode(0o1777)).with_context(|| format!("opening {used} to the check"))?;
+        match ci_watch::watcher() {
+            Some(w) => {
+                std::fs::write(file, w).with_context(|| format!("writing {file}"))?;
+                std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755))?;
+            }
+            // The check runs without it, and its pass stands for nothing.
+            None => eprintln!("roll-fetch: this build has no watcher"),
+        }
     }
     if let Some(uid) = f.get("chown") {
         let uid: u32 = uid.parse().context("--chown is a uid")?;

@@ -1485,7 +1485,8 @@ impl Code {
             // `roll.toml` blocking credentials roll doesn't hold) and over the project's previews
             // rules (a change with no preview a rule can't pass); each is audited.
             const SECRET: [&str; 2] = ["secret_leak", "secret_unstored"];
-            let admin_only = |k: &str| SECRET.contains(&k) || crate::model::PREVIEW_RULES.contains(&k);
+            const STRICT: &str = crate::ci::strict::STRICT;
+            let admin_only = |k: &str| k == STRICT || SECRET.contains(&k) || crate::model::PREVIEW_RULES.contains(&k);
             let bypassable = |k: &str| crate::review::REVIEW_BLOCKERS.contains(&k) || admin_only(k);
             let (review, other): (Vec<Blocker>, Vec<Blocker>) = blockers.into_iter().partition(|b| bypassable(&b.kind));
             if !other.is_empty() || (!review.is_empty() && !bypass) {
@@ -1493,6 +1494,9 @@ impl Code {
             }
             if review.iter().any(|b| SECRET.contains(&b.kind.as_str())) && *caller != Caller::Admin {
                 return Err(Error::Forbidden("landing a change that adds a secret's value or a credential needs the admin token".into()));
+            }
+            if review.iter().any(|b| b.kind == STRICT) && *caller != Caller::Admin {
+                return Err(Error::Forbidden("landing a protected path before its checks pass needs the admin token".into()));
             }
             if review.iter().any(|b| admin_only(&b.kind)) && *caller != Caller::Admin {
                 return Err(Error::Forbidden("landing a change over its project's previews rules needs the admin token".into()));
@@ -1502,11 +1506,11 @@ impl Code {
                 self.db.audit(&r.id, "admin", "preview_bypass", &json!({ "change": c.id, "changeset": cs_id(&head), "blockers": held }))?;
                 tracing::warn!(repo = %r.full_name(), change = %c.id, "landed over its project's previews rules (admin bypass)");
             }
-            for kind in SECRET {
+            for kind in [SECRET[0], SECRET[1], STRICT] {
                 let found: Vec<&str> = review.iter().filter(|b| b.kind == kind).map(|b| b.message.as_str()).collect();
                 if !found.is_empty() {
                     self.db.audit(&r.id, "admin", &format!("{kind}_bypass"), &json!({ "change": c.id, "changeset": cs_id(&head), "blockers": found }))?;
-                    tracing::warn!(repo = %r.full_name(), change = %c.id, blocker = kind, "landed over a secrets blocker (admin bypass)");
+                    tracing::warn!(repo = %r.full_name(), change = %c.id, blocker = kind, "landed over a blocker (admin bypass)");
                 }
             }
             if review.iter().any(|b| !admin_only(&b.kind)) {
@@ -1613,31 +1617,41 @@ impl Code {
     /// Record a check as roll's runner decided and ran it (its decision kept), while the change
     /// is still at `head`: a conflict otherwise.
     pub fn put_check(&self, c: &Change, head: Option<&str>, check: &Check) -> Result<Change> {
-        let mut check = check.clone();
+        self.put_checks(&c.id, head, std::slice::from_ref(check))?
+            .ok_or_else(|| Error::Conflict(format!("change {} moved past {}; report the check for its current head", c.number, head.unwrap_or_default())))
+    }
+
+    /// [`Code::put_check`] for several at once, of one source: one write, a `check` event each and
+    /// one `change` event. `None` when the change moved on.
+    pub fn put_checks(&self, change_id: &str, head: Option<&str>, checks: &[Check]) -> Result<Option<Change>> {
         let t = now();
-        if check.status != CheckStatus::Queued && check.started_at.is_none() {
-            check.started_at = Some(t);
+        let mut checks = checks.to_vec();
+        for check in &mut checks {
+            if check.status != CheckStatus::Queued && check.started_at.is_none() {
+                check.started_at = Some(t);
+            }
+            if check.status.finished() && check.finished_at.is_none() {
+                check.finished_at = Some(t);
+            }
+            if let Some(s) = &check.summary
+                && s.chars().count() > 4000
+            {
+                check.summary = Some(s.chars().take(4000).collect());
+            }
         }
-        if check.status.finished() && check.finished_at.is_none() {
-            check.finished_at = Some(t);
+        let Some((mut promised, wake, kept)) = self.db.upsert_checks(change_id, head, &checks)? else { return Ok(None) };
+        let c = self.change_or_404(change_id)?;
+        for check in checks {
+            let check = c.checks.iter().find(|k| k.name == check.name && k.source == check.source).cloned().unwrap_or(check);
+            self.emit_kept(&mut promised, &c.repo_id, "check", json!({ "change": c.id, "check": check }));
         }
-        if let Some(s) = &check.summary
-            && s.chars().count() > 4000
-        {
-            check.summary = Some(s.chars().take(4000).collect());
-        }
-        let Some((mut promised, wake, kept)) = self.db.upsert_check(&c.id, head, &check)? else {
-            return Err(Error::Conflict(format!("change {} moved past {}; report the check for its current head", c.number, head.unwrap_or_default())));
-        };
-        let check = self.db.checks(&c.id)?.into_iter().find(|k| k.name == check.name && k.source == check.source).unwrap_or(check);
-        self.emit_kept(&mut promised, &c.repo_id, "check", json!({ "change": c.id, "check": check }));
-        let c = self.change_or_404(&c.id)?;
         self.emit_change_kept(&mut promised, &c);
         crate::bots::comments::emit_comments(self, &mut promised, kept);
         for o in wake {
             self.wake_automations(&o);
         }
-        Ok(c)
+        self.kick_deliveries();
+        Ok(Some(c))
     }
 
     pub async fn create_preview(&self, r: &RepoRow, c: &Change) -> Result<Change> {

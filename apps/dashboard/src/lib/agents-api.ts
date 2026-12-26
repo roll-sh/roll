@@ -2244,6 +2244,8 @@ export interface CodeGrant {
   expires_at: Millis;
   /** A connected repo's GitHub side: where a publish goes as a pull request while roll is down. */
   github?: GrantGithub;
+  /** While the default branch is broken: its last commit where everything passed, where a new worktree starts. */
+  start?: string;
 }
 
 export interface GrantGithub {
@@ -3411,6 +3413,7 @@ export const relayFrameD: Decoder<RelayFrame> = tagged("type", {
         branch: optional(str),
         expires_at: int,
         github: optional(obj<GrantGithub>({ owner: str, repo: str, url: str, default_branch: str })),
+        start: optional(str),
       }),
     ),
     ceiling: optional(runtimeModeD),

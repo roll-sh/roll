@@ -31,6 +31,7 @@ export const WEBHOOK_EVENT_HINT: Record<WebhookEvent, string> = {
   push: "a branch is pushed over git (accepted or not)",
   budget: "the project's previews pass 80% or 100% of their monthly budget",
   masking: "the project's previews mask a column that looks like people's data and no rule names",
+  green: "the default branch's newest commit where everything passed moves forward",
   comment: "a comment is written, edited or deleted",
   bot: "a bot's session in the repository starts, works or ends",
   bot_request: "a bot asks somebody something, or gets its answer",

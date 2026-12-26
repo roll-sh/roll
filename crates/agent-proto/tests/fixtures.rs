@@ -1564,6 +1564,7 @@ fn relay_frames() -> Vec<RelayFrame> {
                 branch: Some("roll/fix-the-flaky-queue-test".into()),
                 expires_at: T + 600_000,
                 github: Some(GrantGithub { owner: "acme".into(), repo: "roll".into(), url: "https://github.com/acme/roll".into(), default_branch: "main".into() }),
+                start: Some("9fceb02d0ae598e95dc970b74767f19372d61af8".into()),
             })),
             ceiling: None,
         },

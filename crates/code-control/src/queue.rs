@@ -241,6 +241,7 @@ impl Code {
         {
             out.push(Blocker::new("ci", format!("the merge queue is {}", t.said())));
         }
+        out.extend(self.strict_blocker(r, c, settings));
         out.extend(self.review_blockers(r, c, reads));
         out.extend(self.bot_blocker(r, c, reads));
         out.extend(self.leak_blockers(r, c, reads));
@@ -1208,7 +1209,7 @@ impl Code {
     async fn runs_on(&self, r: &RepoRow, settings: &Settings, cs: &ChangesetId, check: &str, stage: Stage, trusted: bool) -> anyhow::Result<RunsNow> {
         let Some(runner) = self.runner.read().clone() else { return Ok(RunsNow::Unknown) };
         let only: BTreeSet<String> = [check.to_string()].into();
-        let job = Job { repo: r, settings, stage, cs: *cs, trusted, change: None, base: None, only: Some(&only), probe: true, changes: &[], rerun: None };
+        let job = Job { repo: r, settings, stage, cs: *cs, trusted, change: None, base: None, only: Some(&only), probe: true, changes: &[], rerun: None, look: false };
         let timeout = Duration::from_secs(settings.queue.timeout_s);
         let Ok(Ok(checks)) = tokio::time::timeout(timeout, self.ci_check(&job, &*runner, &|| true, &|_| {})).await else { return Ok(RunsNow::Unknown) };
         Ok(if checks.iter().any(|k| k.name == check && k.ran() && !k.decision.as_ref().is_some_and(|d| d.unrunnable)) { RunsNow::Runs } else { RunsNow::Not })
@@ -1287,7 +1288,7 @@ impl Code {
         }
         // The tip is green only when its result was whole and nothing in it was excused.
         if green {
-            self.db.set_last_green(&r.id, &cs_id(&tip))?;
+            self.set_green(r, &tip)?;
         }
         self.db.touch_repo(&r.id)?;
         Ok(true)
@@ -1390,7 +1391,7 @@ impl Code {
             for name in required.iter().filter(|n| !declared.contains(*n)) {
                 let k = match under.removed.and_then(|m| m.get(name)) {
                     Some(Removal { credited: true, why, .. }) => {
-                        let d = crate::model::Decision { kind: crate::model::DecisionKind::Removed, reason: why.clone(), from: None, stage: None, retried: false, errored: false, unrunnable: false, run: None, from_run: None, from_runner: None };
+                        let d = crate::model::Decision { kind: crate::model::DecisionKind::Removed, reason: why.clone(), from: None, stage: None, retried: false, errored: false, unrunnable: false, run: None, from_run: None, from_runner: None, used: None, audit: false };
                         Check { name: name.clone(), status: CheckStatus::Skipped, source: "runner".into(), url: None, summary: Some(why.clone()), started_at: None, finished_at: Some(now()), decision: Some(d), diagnosis: None }
                     }
                     Some(Removal { credited: false, why, .. }) => failure(name.clone(), format!("required by the merge queue (the default branch declares it): {why}")),
@@ -1400,7 +1401,7 @@ impl Code {
                 absent.push(k);
             }
         }
-        let job = Job { repo: r, settings, stage: under.stage, cs: *cs, trusted: under.trusted, change: None, base: under.base, only: run_only.as_ref(), probe: under.probe, changes: under.changes, rerun: None };
+        let job = Job { repo: r, settings, stage: under.stage, cs: *cs, trusted: under.trusted, change: None, base: under.base, only: run_only.as_ref(), probe: under.probe, changes: under.changes, rerun: None, look: false };
         let timeout = Duration::from_secs(settings.queue.timeout_s);
         let mut incomplete = false;
         let mut checks = match tokio::time::timeout(timeout, self.ci_check(&job, &*runner, &|| true, &report)).await {
@@ -1638,7 +1639,7 @@ impl Code {
 
 /// A check roll couldn't run (its side, never the tree's): it excuses, accuses and passes nothing.
 fn errored(name: &str, summary: String) -> Check {
-    let decision = crate::model::Decision { kind: crate::model::DecisionKind::Run, reason: summary.clone(), from: None, stage: None, retried: false, errored: true, unrunnable: false, run: None, from_run: None, from_runner: None };
+    let decision = crate::model::Decision { kind: crate::model::DecisionKind::Run, reason: summary.clone(), from: None, stage: None, retried: false, errored: true, unrunnable: false, run: None, from_run: None, from_runner: None, used: None, audit: false };
     Check { name: name.into(), status: CheckStatus::Failure, source: "runner".into(), url: None, summary: Some(summary), started_at: None, finished_at: Some(now()), decision: Some(decision), diagnosis: None }
 }
 

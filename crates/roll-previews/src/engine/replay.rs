@@ -118,20 +118,36 @@ impl Engine {
                 let _ = me.store.log(&pid, &format!("not on copies of the data (GETs asked as they serve, kept writes not replayed): {e}"));
             }
             let _ = me.store.set_runtime_fact(&pid, "replay", Some(&done));
+            // The change says it (its receipt).
+            if let Ok(row) = me.store.row(&pid) {
+                me.report(row).await;
+            }
         });
         Ok(asked)
     }
 
-    /// The GETs, then the writes; `Some` error when it couldn't run on copies of both previews'
-    /// data (the GETs then asked of the previews as they serve, kept writes not replayed).
-    async fn replayed(&self, id: &str, on_copies: &Mutex<OnCopies>) -> anyhow::Result<Replayed> {
-        let r = self.store.row(id)?;
-        let main = self.main_preview(&r).await?.ok_or_else(|| anyhow::anyhow!("the project has no preview of main"))?;
-        let ours = self.store.services(id)?;
-        let theirs = self.store.services(&main.id)?;
-        // The GETs both have served lately (newest first, each once), of a service both run.
+    /// A replay asked by roll itself (`replay_auto`), once at a head of a trusted change's preview
+    /// that has something to replay and isn't low risk. What it can't tell, it leaves alone.
+    pub(super) async fn replay_unasked(self: &Arc<Self>, r: &Row) {
+        let Some(change) = r.change_id.as_deref().filter(|_| r.trusted) else { return };
+        if !self.store.settings(&r.project_id).is_ok_and(|s| s.replay_auto) || !self.store.preview(&r.id).is_ok_and(|p| p.replay.is_none()) {
+            return;
+        }
+        let Ok(Some(main)) = self.main_preview(r).await else { return };
+        let (Ok(ours), Ok(theirs)) = (self.store.services(&r.id), self.store.services(&main.id)) else { return };
+        let writes = self.writes_to_replay(r, &main, &ours, &theirs).is_ok_and(|w| !w.is_empty());
+        if (writes || !self.gets_to_replay(&r.id, &main.id, &ours, &theirs).is_empty())
+            && self.source.risky(change).await
+            && let Err(e) = self.replay(&r.id, "roll").await
+        {
+            tracing::debug!(preview = %r.id, error = %e, "previews: not replayed against main's");
+        }
+    }
+
+    /// The GETs both previews have served lately (newest first, each once), of a service both run.
+    fn gets_to_replay(&self, id: &str, main: &str, ours: &[crate::Service], theirs: &[crate::Service]) -> Vec<(String, String)> {
         let mut asked: Vec<(String, String)> = Vec::new();
-        for l in self.apps.requests(id).into_iter().chain(self.apps.requests(&main.id)) {
+        for l in self.apps.requests(id).into_iter().chain(self.apps.requests(main)) {
             let key = (l.service.clone(), l.path.clone());
             let acts = ACTS.iter().any(|w| l.path.to_ascii_lowercase().contains(w));
             if l.method != "GET" || l.path.starts_with("/__roll") || acts || !crate::settings::page_path_ok(&l.path) || asked.contains(&key) {
@@ -144,6 +160,17 @@ impl Engine {
                 break;
             }
         }
+        asked
+    }
+
+    /// The GETs, then the writes; `Some` error when it couldn't run on copies of both previews'
+    /// data (the GETs then asked of the previews as they serve, kept writes not replayed).
+    async fn replayed(&self, id: &str, on_copies: &Mutex<OnCopies>) -> anyhow::Result<Replayed> {
+        let r = self.store.row(id)?;
+        let main = self.main_preview(&r).await?.ok_or_else(|| anyhow::anyhow!("the project has no preview of main"))?;
+        let ours = self.store.services(id)?;
+        let theirs = self.store.services(&main.id)?;
+        let asked = self.gets_to_replay(id, &main.id, &ours, &theirs);
         let writes = self.writes_to_replay(&r, &main, &ours, &theirs)?;
         anyhow::ensure!(!asked.is_empty() || !writes.is_empty(), "neither preview has served a GET lately to replay");
         // Both previews' services on copies of their own data, where both run on roll's runtime:

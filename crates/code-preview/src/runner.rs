@@ -7,16 +7,18 @@
 
 use crate::config::{CheckSpec, FILE, RollToml};
 use crate::docker::{self, Tail};
-use crate::isolation::{Couldnt, Isolation, Job, Kind};
+use crate::isolation::{Couldnt, Isolation, Job, Kind, Watched};
 use crate::pool::{self, Cold, End, Key, Pool, Size, Warmth};
 use async_trait::async_trait;
 use code_control::agents::sandbox::ResourceRates;
 use code_control::ci::{RunLog, mask, mask_tail};
+use code_control::ci_runners::hosted::{Asked, GB_PER_VCPU, HostedJob, Place};
 use code_control::ci_runners::{Dispatched, RunnerEnd, RunnerRun};
 use code_control::db::now;
 use code_control::model::{Change, ChangeState, Check, CheckStatus, Preview, RepoRow};
 use code_control::{About, Billing, Cause, JobEnd, PreviewKeys, Ran, Refused, RunOutcome, Runner, SecretEnv, Timings, Tree, Warmth as RanWarmth};
 use parking_lot::Mutex;
+use std::collections::HashSet;
 use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
@@ -159,12 +161,13 @@ impl RunnerRates {
     pub fn billing(&self, cpus: f64, memory_mb: u32) -> Billing {
         let round = |n: i128, d: i128| ((n + d / 2) / d) as i64;
         let (vcpu, gb) = (self.rates.vcpu as i128, self.rates.memory_gb as i128);
+        let billed = roll_billing::ci::billed_millicpus(cpus, memory_mb.into());
         if self.fargate {
             let (cpu, mem) = crate::fargate::fargate_size(cpus, memory_mb);
-            Billing { hourly_cost: round(vcpu * cpu as i128, 1024) + round(gb * mem as i128, 1024), step: Duration::from_secs(1), minimum: Duration::from_secs(60) }
+            Billing { hourly_cost: round(vcpu * cpu as i128, 1024) + round(gb * mem as i128, 1024), step: Duration::from_secs(1), minimum: Duration::from_secs(60), millicpus: billed }
         } else {
             let millis = (cpus.max(0.0) * 1000.0).round() as i128;
-            Billing { hourly_cost: round(vcpu * millis, 1000) + round(gb * memory_mb as i128, 1024), step: Duration::from_millis(1), minimum: Duration::ZERO }
+            Billing { hourly_cost: round(vcpu * millis, 1000) + round(gb * memory_mb as i128, 1024), step: Duration::from_millis(1), minimum: Duration::ZERO, millicpus: billed }
         }
     }
 }
@@ -221,8 +224,10 @@ fn finished(name: &str, status: CheckStatus, summary: String, started: i64) -> C
     }
 }
 
-/// Room for a run, held until it ends: on the pool, or one of this node's slots.
+/// Room for a run, held until it ends: on a machine of roll's, on the pool, or one of this node's
+/// slots.
 enum Room<'a> {
+    Hosted(Box<Place>),
     Pool(#[allow(dead_code)] pool::Reservation),
     Slot(#[allow(dead_code)] tokio::sync::SemaphorePermit<'a>),
 }
@@ -232,6 +237,7 @@ fn couldnt_run(name: &str, cause: Cause, about: Option<About>, why: String, star
     let line = match cause {
         Cause::Roll => format!("roll couldn't run this check: {why}"),
         Cause::Spec => format!("this check can't run: {why}"),
+        Cause::Plan => why,
     };
     Ran::couldnt_run(finished(name, CheckStatus::Failure, line, started), cause, about)
 }
@@ -319,7 +325,7 @@ impl Runner for CheckRunner {
                 // Charged for the time its job had, as a run a person stops is.
                 let timings = log.metered().map(|(billing, had)| Timings { queued: Duration::ZERO, sync: Duration::ZERO, run: had, first_output: None, cpus: size.0, memory_mb: size.1, billing: Some(billing) });
                 let check = finished(&check.name, CheckStatus::Cancelled, "stopped: the change moved on while it ran on its preview".into(), started);
-                Ok(Ran { check, timings, outcome: RunOutcome::Ran, warmth: None, end: None, runner: None })
+                Ok(Ran { check, timings, outcome: RunOutcome::Ran, warmth: None, end: None, runner: None, used: None })
             }
         }
     }
@@ -361,6 +367,7 @@ impl CheckRunner {
             let env: Vec<(String, String)> = spec.env.iter().map(|(k, v)| (k.clone(), v.clone())).chain(roll_env(repo, check, change)).collect();
             let tail = Arc::new(Mutex::new(Tail::new(SUMMARY_BYTES).logging(log.clone())));
             let push = |b: &[u8]| tail.lock().push(b);
+            let command = crate::config::build_then_run(spec.setup.as_deref(), &spec.run);
             let job = code_control::ci_runners::RunnerJob {
                 repo,
                 cs: tree.cs,
@@ -368,7 +375,8 @@ impl CheckRunner {
                 trusted: tree.trusted,
                 environment: spec.secrets.as_deref(),
                 image: &spec.image,
-                command: &spec.run,
+                command: &command,
+                watch: Some(code_control::ci_runners::Watch { setup: spec.setup.clone(), run: spec.run.clone() }),
                 env,
                 cpus: spec.cpus,
                 memory_mb: spec.memory_mb,
@@ -381,14 +389,31 @@ impl CheckRunner {
                     r.runner = runner;
                     return Ok(r);
                 }
-                Dispatched::Ran(rr) => return Ok(on_runner(&check.name, &spec, rr, &tail, begun)),
+                Dispatched::Ran(rr) => return Ok(on_runner(&check.name, &spec, *rr, &tail, begun)),
             }
+        }
+        // From here it's a machine of roll's: the owner's plan has to allow it.
+        if (self.rates.is_some() || tree.code.config.ci_hosted.is_some())
+            && let Some(no) = tree.code.ci_refused(&repo.owner_id)
+        {
+            return Ok(couldnt_run(&check.name, Cause::Plan, None, no.says().into(), now()));
         }
         // Room first, and on the pool the image: every refusal that needs no secret is decided
         // before one is read, and values are read only for a run about to start (a run waiting
         // for room holds none: a protected or unlinked environment, a rotated value, isn't missed).
-        let room = match &self.pool {
-            Some(pool) => match pool.admit(Size::new(spec.cpus, spec.memory_mb), &spec.image).await {
+        // The repo's own code goes to a machine of roll's kept for this repo, when this server has
+        // them (docs/code/ci-hosted.md); without one to be had, here.
+        let place = match tree.trusted && on_preview.is_none() {
+            true => tree.code.ci_place(repo, spec.secrets.as_deref(), spec.cpus, spec.memory_mb, &tree.cs, &|why| log.waits(why)).await,
+            false => Asked::Elsewhere,
+        };
+        let room = match (place, &self.pool) {
+            (Asked::Placed(p), _) => Room::Hosted(p),
+            (Asked::OverPlan(vcpus), _) => {
+                let why = format!("it asks for more than the {vcpus} vCPUs ({} GB) your plan runs at once: ask for less in {FILE}, or move to a paid plan", vcpus * GB_PER_VCPU);
+                return Ok(couldnt_run(&check.name, Cause::Plan, None, why, now()));
+            }
+            (Asked::Elsewhere, Some(pool)) => match pool.admit(Size::new(spec.cpus, spec.memory_mb), &spec.image).await {
                 Ok(r) => Room::Pool(r),
                 Err(c) => {
                     let mut r = couldnt_run(&check.name, c.cause, c.about, c.why, now());
@@ -396,12 +421,14 @@ impl CheckRunner {
                     return Ok(r);
                 }
             },
-            None => Room::Slot(self.slots.acquire().await?),
+            (Asked::Elsewhere, None) => Room::Slot(self.slots.acquire().await?),
         };
         let queued = begun.elapsed();
         // An environment's secrets go under roll.toml's own env, which wins.
         let mut spec = spec;
         let mut masks: Vec<String> = vec![];
+        // Which of its env are secrets: sealed on their way to a machine.
+        let mut secret = HashSet::new();
         if let Some(environment) = &spec.secrets {
             let consumer = format!("check:{}#{}", repo.full_name(), check.name);
             let got = match &self.secrets {
@@ -415,7 +442,10 @@ impl CheckRunner {
                         if v.len() >= 6 {
                             masks.push(v.clone());
                         }
-                        spec.env.entry(k).or_insert(v);
+                        if let std::collections::btree_map::Entry::Vacant(e) = spec.env.entry(k) {
+                            secret.insert(e.key().clone());
+                            e.insert(v);
+                        }
                     }
                 }
                 Err(e) => {
@@ -456,19 +486,50 @@ impl CheckRunner {
         }
         // The whole output goes to the run's log, masked there as the summary is here.
         log.mask(&masks);
-        let billing = self.rates.map(|r| r.billing(spec.cpus, spec.memory_mb));
+        let billing = match &room {
+            // roll's own machines: by the time and the size alone.
+            Room::Hosted(_) => Some(Billing { hourly_cost: 0, step: Duration::from_millis(1), minimum: Duration::ZERO, millicpus: roll_billing::ci::billed_millicpus(spec.cpus, spec.memory_mb.into()) }),
+            _ => self.rates.map(|r| r.billing(spec.cpus, spec.memory_mb)),
+        };
         let started = now();
         let tail = Arc::new(Mutex::new(Tail::new(SUMMARY_BYTES).logging(log.clone())));
         // From here the job's time is its own: a run stopped part-way is charged for it.
         if let Some(b) = billing {
             log.meter(b);
         }
-        let (end, how, mut timings) = match (&self.pool, room) {
+        let hosted = matches!(room, Room::Hosted(_));
+        let (end, how, mut timings, used) = match (&self.pool, room) {
+            (_, Room::Hosted(place)) => {
+                let (secrets, plain): (Vec<_>, Vec<_>) = spec.env.iter().map(|(k, v)| (k.clone(), v.clone())).partition(|(k, _)| secret.contains(k));
+                let job = HostedJob {
+                    check: &check.name,
+                    image: &spec.image,
+                    command: &crate::config::build_then_run(spec.setup.as_deref(), &spec.run),
+                    watch: Some(code_control::ci_runners::Watch { setup: spec.setup.clone(), run: spec.run.clone() }),
+                    env: plain.into_iter().chain(env.iter().cloned()).collect(),
+                    secrets,
+                    timeout: spec.timeout,
+                };
+                let push = |b: &[u8]| tail.lock().push(b);
+                let r = place.run(job, log, &push).await;
+                let end = match r.end {
+                    RunnerEnd::Exited(c) => End::Exited(c.into()),
+                    RunnerEnd::TimedOut => End::TimedOut,
+                    RunnerEnd::OutOfMemory => End::OutOfMemory,
+                    RunnerEnd::Stopped => End::Stopped,
+                    RunnerEnd::Couldnt { cause, about, why } => End::Couldnt(Couldnt { cause, about, why }),
+                };
+                (end, None, Timings { queued, sync: r.prepare, run: r.run, first_output: None, cpus: spec.cpus, memory_mb: spec.memory_mb, billing }, r.used)
+            }
             (Some(pool), Room::Pool(room)) => {
                 let key = Key { repo: repo.id.clone(), check: check.name.clone(), image: spec.image.clone(), secrets: spec.secrets.clone() };
                 let job = pool::Job {
                     image: spec.image.clone(),
+                    setup: spec.setup.clone(),
                     run: spec.run.clone(),
+                    // A pass on a preview stands for nothing (its data is an input no file names),
+                    // nor does one of code from outside the repo.
+                    watch: pool.config().watch && tree.trusted && on_preview.is_none(),
                     env: spec.env.iter().map(|(k, v)| (k.clone(), v.clone())).chain(env.iter().cloned()).collect(),
                     size: Size::new(spec.cpus, spec.memory_mb),
                     timeout: spec.timeout,
@@ -479,12 +540,13 @@ impl CheckRunner {
                     Some(n) => (warm, format!("{h}; {n}")),
                     None => (warm, h),
                 });
-                (r.end, how, t)
+                (r.end, how, t, r.used)
             }
             (_, room) => {
                 let _room = room;
                 // The work tree is leased only while it's copied in.
-                let out = run_job(&self.isolation, &spec, tree.checkout(), &env, None, true, &tail).await;
+                let watch = tree.trusted && on_preview.is_none();
+                let out = run_job(&self.isolation, &spec, tree.checkout(), &env, None, true, watch, &tail).await;
                 let end = match out.result {
                     Outcome::Exited(c) => End::Exited(c.into()),
                     Outcome::TimedOut => End::TimedOut,
@@ -492,7 +554,7 @@ impl CheckRunner {
                     Outcome::OutOfMemory => End::OutOfMemory,
                     Outcome::CouldntRun(c) => End::Couldnt(c),
                 };
-                (end, None, Timings { queued, sync: out.prepare, run: out.run, first_output: None, cpus: spec.cpus, memory_mb: spec.memory_mb, billing })
+                (end, None, Timings { queued, sync: out.prepare, run: out.run, first_output: None, cpus: spec.cpus, memory_mb: spec.memory_mb, billing }, out.used)
             }
         };
         timings.first_output = tail.lock().first().map(|t| t.saturating_duration_since(begun));
@@ -505,7 +567,7 @@ impl CheckRunner {
         let with_log = |line: String| if log.is_empty() { line } else { format!("{line}\n\n{log}") };
         // What the check took: preparing its container and running it.
         let took = secs(timings.sync + timings.run);
-        let warmth = how.as_ref().map(|(warm, why)| RanWarmth { warm: *warm, why: why.clone() }).or_else(|| (self.pool.is_none()).then(|| RanWarmth { warm: false, why: "cold: every run on this node copies its tree".into() }));
+        let warmth = hosted.then(|| RanWarmth { warm: true, why: "warm: on a machine kept for this repo".into() }).or_else(|| how.as_ref().map(|(warm, why)| RanWarmth { warm: *warm, why: why.clone() })).or_else(|| (self.pool.is_none()).then(|| RanWarmth { warm: false, why: "cold: every run on this node copies its tree".into() }));
         let (status, line, job_end) = match end {
             End::Exited(0) => (CheckStatus::Success, format!("passed in {took}"), JobEnd::Exited(0)),
             End::Exited(code) => (CheckStatus::Failure, format!("failed with exit code {code} after {took}"), JobEnd::Exited(code.clamp(i32::MIN as i64, i32::MAX as i64) as i32)),
@@ -514,7 +576,7 @@ impl CheckRunner {
             // A person stopped it: roll CI records the run as cancelled by them, not this.
             End::Stopped => {
                 let check = finished(&check.name, CheckStatus::Cancelled, with_log(format!("stopped after {took}")), started);
-                return Ok(Ran { check, timings: Some(timings), outcome: RunOutcome::Ran, warmth, end: None, runner: None });
+                return Ok(Ran { check, timings: Some(timings), outcome: RunOutcome::Ran, warmth, end: None, runner: None, used: None });
             }
             End::Couldnt(c) => {
                 let mut r = couldnt_run(&check.name, c.cause, c.about, mask(&c.why, &masks), started);
@@ -533,7 +595,7 @@ impl CheckRunner {
             Some(_) => format!("{line}, on its preview without a key (code from outside the repo gets none)"),
             None => line,
         };
-        Ok(Ran { check: finished(&check.name, status, with_log(line), started), timings: Some(timings), outcome: RunOutcome::Ran, warmth, end: Some(job_end), runner: None })
+        Ok(Ran { check: finished(&check.name, status, with_log(line), started), timings: Some(timings), outcome: RunOutcome::Ran, warmth, end: Some(job_end), runner: None, used })
     }
 }
 
@@ -569,7 +631,7 @@ fn on_runner(name: &str, spec: &CheckSpec, rr: RunnerRun, tail: &Arc<Mutex<Tail>
         // A person stopped it: roll CI records the run as cancelled by them, not this.
         RunnerEnd::Stopped => {
             let check = finished(name, CheckStatus::Cancelled, with_log(format!("stopped after {took}, {on}")), started);
-            return Ran { check, timings: Some(timings), outcome: RunOutcome::Ran, warmth, end: None, runner: Some(rr.runner) };
+            return Ran { check, timings: Some(timings), outcome: RunOutcome::Ran, warmth, end: None, runner: Some(rr.runner), used: None };
         }
         RunnerEnd::Couldnt { cause, about, why } => {
             let mut r = couldnt_run(name, cause, about, mask(&why, &rr.masks), started);
@@ -580,7 +642,7 @@ fn on_runner(name: &str, spec: &CheckSpec, rr: RunnerRun, tail: &Arc<Mutex<Tail>
             return r;
         }
     };
-    Ran { check: finished(name, status, with_log(line), started), timings: Some(timings), outcome: RunOutcome::Ran, warmth, end: Some(end), runner: Some(rr.runner) }
+    Ran { check: finished(name, status, with_log(line), started), timings: Some(timings), outcome: RunOutcome::Ran, warmth, end: Some(end), runner: Some(rr.runner), used: rr.used }
 }
 
 fn secs(d: Duration) -> String {
@@ -609,6 +671,8 @@ pub struct RunOutput {
     pub run: Duration,
     /// From the start to the job's first output, when it printed any.
     pub first_output: Option<Duration>,
+    /// What it used, when it was watched and exited 0.
+    pub used: Option<ci_watch::Report>,
 }
 
 /// How long a stopped job's attach is read on for what it printed up to the stop.
@@ -629,13 +693,15 @@ pub async fn run_check_on<T: AsRef<Path>>(
     watch: Option<crate::docker::Watch>,
 ) -> RunOutput {
     let tail = Arc::new(Mutex::new(Tail::new(SUMMARY_BYTES).watching(watch)));
-    run_job(isolation, spec, tree, env, network, false, &tail).await
+    run_job(isolation, spec, tree, env, network, false, false, &tail).await
 }
 
 /// Prepare the container from `tree` (a lease on a work tree, or a directory, held only while it's
 /// copied in), run it attached, and always remove it. The check's timeout covers the run, not
 /// preparing: a timeout that cut `docker create` (or `RunTask`) short could let the container
-/// appear after it was removed, so it's removed again once it could have.
+/// appear after it was removed, so it's removed again once it could have. `watch`: record what it
+/// uses, where the isolation can.
+#[allow(clippy::too_many_arguments)]
 async fn run_job<T: AsRef<Path>>(
     isolation: &Arc<dyn Isolation>,
     spec: &CheckSpec,
@@ -643,13 +709,14 @@ async fn run_job<T: AsRef<Path>>(
     env: &[(String, String)],
     network: Option<crate::isolation::Network>,
     hardened: bool,
+    watch: bool,
     tail: &Arc<Mutex<Tail>>,
 ) -> RunOutput {
     let job = Job {
         kind: Kind::Check,
         name: format!("roll-check-{}", docker::random_suffix()),
         image: spec.image.clone(),
-        run: spec.run.clone(),
+        run: crate::config::build_then_run(spec.setup.as_deref(), &spec.run),
         env: spec.env.iter().map(|(k, v)| (k.clone(), v.clone())).chain(env.iter().cloned()).collect(),
         memory_mb: spec.memory_mb,
         cpus: spec.cpus,
@@ -662,6 +729,7 @@ async fn run_job<T: AsRef<Path>>(
         disk_bytes: None,
         keep: false,
         own_image: false,
+        watch: watch.then(|| Watched { setup: spec.setup.clone(), run: spec.run.clone() }),
     };
     let name = job.name.clone();
     // A run whose caller gives up (a person cancels it, the queue's timeout) still has its
@@ -710,6 +778,7 @@ async fn run_job<T: AsRef<Path>>(
         Err(_) => (Outcome::CouldntRun(Couldnt::roll(format!("preparing its container took over {}", secs(PREPARE_TIMEOUT)))), start.elapsed()),
     };
     let ended = start.elapsed();
+    let used = if watch && matches!(result, Outcome::Exited(0)) { isolation.used(&name).await } else { None };
     isolation.remove(&name).await;
     gone.armed = false;
     if matches!(result, Outcome::TimedOut | Outcome::CouldntRun(_)) {
@@ -717,7 +786,7 @@ async fn run_job<T: AsRef<Path>>(
     }
     let tail = tail.lock();
     let first_output = tail.first().map(|t| t.saturating_duration_since(start));
-    RunOutput { result, log: tail.text(), prepare: prepared, run: ended.saturating_sub(prepared), first_output }
+    RunOutput { result, log: tail.text(), prepare: prepared, run: ended.saturating_sub(prepared), first_output, used }
 }
 
 struct RemoveOnDrop {

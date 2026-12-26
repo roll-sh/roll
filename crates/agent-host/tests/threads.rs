@@ -59,7 +59,7 @@ async fn publishing_in_a_repository_with_no_commits_makes_its_first_commit() {
     let bare = src.path().join("app.git");
     let repo = RepoRef { owner: "acme".into(), repo: "app".into() };
     let grant = |write: bool, branch: Option<&str>| {
-        Some(CodeGrant { repo: repo.clone(), url: bare.to_string_lossy().into(), token: "rlg_t".into(), write, branch: branch.map(Into::into), expires_at: u64::MAX, github: None })
+        Some(CodeGrant { repo: repo.clone(), url: bare.to_string_lossy().into(), token: "rlg_t".into(), write, branch: branch.map(Into::into), expires_at: u64::MAX, github: None, start: None })
     };
     let dest = tempfile::tempdir().unwrap();
     let folder = dest.path().join("app");
@@ -926,7 +926,7 @@ async fn a_failed_clone_runs_again_with_the_same_id_and_a_refusal_does_not() {
     let dest = tempfile::tempdir().unwrap();
     let target = dest.path().join("app");
     let repo = RepoRef { owner: "acme".into(), repo: "app".into() };
-    let grant = || CodeGrant { repo: repo.clone(), url: url.to_string_lossy().into(), token: "rlg_t".into(), write: false, branch: None, expires_at: u64::MAX, github: None };
+    let grant = || CodeGrant { repo: repo.clone(), url: url.to_string_lossy().into(), token: "rlg_t".into(), write: false, branch: None, expires_at: u64::MAX, github: None, start: None };
     let add = Command::ProjectAdd { background: false, path: target.to_string_lossy().into(), name: None, clone: Some(repo.clone()) };
 
     let first = w.host.run_granted("clone-1".into(), "owner".into(), add.clone(), Some(grant())).await;
@@ -1467,7 +1467,7 @@ async fn keep_changes_holds_a_published_thread_until_its_change_ends() {
     sh(src.path(), &["clone", "-q", "--bare", ".", "app.git"]);
     let url = src.path().join("app.git").to_string_lossy().into_owned();
     let repo = RepoRef { owner: "acme".into(), repo: "app".into() };
-    let grant = |write| Some(CodeGrant { repo: repo.clone(), url: url.clone(), token: "rlg_t".into(), write, branch: None, expires_at: u64::MAX, github: None });
+    let grant = |write| Some(CodeGrant { repo: repo.clone(), url: url.clone(), token: "rlg_t".into(), write, branch: None, expires_at: u64::MAX, github: None, start: None });
     let dest = tempfile::tempdir().unwrap();
     let add = Command::ProjectAdd { background: false, path: dest.path().join("app").to_string_lossy().into(), name: None, clone: Some(repo.clone()) };
     let Reply::Created { id: project } = w.host.run_granted("add".into(), "owner".into(), add, grant(false)).await else { panic!() };
@@ -1507,6 +1507,52 @@ async fn keep_changes_holds_a_published_thread_until_its_change_ends() {
     assert!(matches!(w.state().await.thread(&published).unwrap().inbox.settle, Some(Settle::Settled { by: SettledBy::Landed, .. })));
 }
 
+#[tokio::test]
+async fn a_new_worktree_starts_at_the_last_green_commit_while_main_is_broken() {
+    use agent_host::Daemon;
+    let w = World::new(vec![FakeProvider::new("codex")]).await;
+    let src = tempfile::tempdir().unwrap();
+    git_repo(src.path());
+    let head = |dir: &Path| sh(dir, &["rev-parse", "HEAD"]).trim().to_string();
+    let green = head(src.path());
+    sh(src.path(), &["commit", "-q", "--allow-empty", "-m", "breaks main"]);
+    let broken = head(src.path());
+    sh(src.path(), &["clone", "-q", "--bare", ".", "app.git"]);
+    let url = src.path().join("app.git").to_string_lossy().into_owned();
+    let repo = RepoRef { owner: "acme".into(), repo: "app".into() };
+    let grant = |start: Option<&str>| Some(CodeGrant { repo: repo.clone(), url: url.clone(), token: "rlg_t".into(), write: false, branch: None, expires_at: u64::MAX, github: None, start: start.map(Into::into) });
+    let dest = tempfile::tempdir().unwrap();
+    let checkout = dest.path().join("app");
+    let add = Command::ProjectAdd { background: false, path: checkout.to_string_lossy().into(), name: None, clone: Some(repo.clone()) };
+    let Reply::Created { id: project } = w.host.run_granted("add".into(), "owner".into(), add, grant(None)).await else { panic!() };
+    let starts_at = async |id: &str, start: Option<&str>| {
+        let create = Command::ThreadCreate {
+            project: ProjectId(project.clone()),
+            provider: ProviderId::codex(),
+            model: None,
+            effort: None,
+            options: Default::default(),
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            worktree: true,
+            title: Some(id.into()),
+            prompt: None,
+            attachments: Vec::new(),
+            orchestrator: false,
+            bot_turn: None,
+        };
+        let reply = w.host.run_granted(id.into(), "owner".into(), create, grant(start)).await;
+        let Reply::Created { id } = reply else { panic!("{reply:?}") };
+        head(Path::new(&w.state().await.thread(&ThreadId(id)).unwrap().worktree.as_ref().unwrap().path))
+    };
+    assert_eq!(starts_at("main is fine", None).await, broken);
+    assert_eq!(starts_at("main is broken", Some(&green)).await, green);
+    assert_eq!(starts_at("a commit it doesn't have", Some(&"0".repeat(40))).await, broken);
+    // The checkout has a commit of its own: that's where the person's work is.
+    sh(&checkout, &["-c", "user.name=T", "-c", "user.email=t@e", "commit", "-q", "--allow-empty", "-m", "mine"]);
+    assert_eq!(starts_at("own work", Some(&green)).await, head(&checkout));
+}
+
 /// The child half of [`publish_falls_back_to_github_while_roll_is_down`]: runs only in the
 /// process that test starts (with the user's `GH_TOKEN` and the fake GitHub API in its env).
 #[tokio::test]
@@ -1517,7 +1563,7 @@ async fn publish_to_github_child() {
     let src = std::env::var("ROLL_TEST_GH_SRC").unwrap();
     let repo = RepoRef { owner: "acme".into(), repo: "app".into() };
     let dest = tempfile::tempdir().unwrap();
-    let clone = CodeGrant { repo: repo.clone(), url: src, token: "rlg_t".into(), write: false, branch: None, expires_at: u64::MAX, github: None };
+    let clone = CodeGrant { repo: repo.clone(), url: src, token: "rlg_t".into(), write: false, branch: None, expires_at: u64::MAX, github: None, start: None };
     let add = Command::ProjectAdd { background: false, path: dest.path().join("app").to_string_lossy().into(), name: None, clone: Some(repo.clone()) };
     let Reply::Created { id: project } = w.host.run_granted("add".into(), "owner".into(), add, Some(clone)).await else { panic!() };
     let create = Command::ThreadCreate {
@@ -1549,6 +1595,7 @@ async fn publish_to_github_child() {
         branch: Some(wt.branch.clone()),
         expires_at: u64::MAX,
         github: Some(GrantGithub { owner: "acme".into(), repo: "app".into(), url: gh_git.clone(), default_branch: "main".into() }),
+        start: None,
     };
     let publish = Command::ThreadPublish { thread: thread.clone(), message: "Fix it".into(), land: true };
     let reply = w.host.run_granted("pub".into(), "owner".into(), publish, Some(grant)).await;

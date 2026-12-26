@@ -172,6 +172,7 @@ export function spendBy(lines: StatementLine[]): { products: SpendRow[]; resourc
 /** A product's name as people read it. */
 export const PRODUCT_LABEL: Record<string, string> = {
   machines: "Machines",
+  ci: "CI",
   storage: "Storage",
   postgres: "Postgres",
   search: "Search",
@@ -239,6 +240,12 @@ export function capWords(p: Pick<Plan, "cap" | "price_usd">): string {
 /** What asleep or stopped machines keep for free: `40 GB of disk`. */
 const asleepFree = (p: Pick<Plan, "asleep_free_gb">) => (p.asleep_free_gb > 0 ? `${count(p.asleep_free_gb)} GB of disk` : "—");
 
+/** This month's CI against the plan's free minutes: `1,240 of 4,000`; what's past them is charged. */
+export const ciMinutes = ({ ci }: Pick<BillingSummary, "ci">) => {
+  const used = count(Math.round(ci.used_minutes));
+  return ci.free_minutes > 0 ? `${used} of ${count(ci.free_minutes)}` : used;
+};
+
 /** Enterprise's terms are the operator's, per contract: shown as words, not its placeholder numbers. */
 export const contract = (p: Pick<Plan, "id" | "checkout">) => p.id === "enterprise";
 
@@ -249,6 +256,8 @@ export function planRows(plans: Plan[]): PlanRow[] {
     { label: "Price", values: plans.map((p) => (contract(p) ? "Talk to us" : `${formatUsd(p.price_usd)} / month`)) },
     { label: "Included usage", values: plans.map((p) => (contract(p) ? "Per contract" : formatUsd(p.included_usd))) },
     { label: "Free while asleep", values: plans.map((p) => (contract(p) ? "Per contract" : asleepFree(p))) },
+    { label: "Free CI minutes", values: plans.map((p) => (contract(p) ? "Per contract" : `${count(p.ci.free_minutes)} / month`)) },
+    { label: "CI at once", values: plans.map((p) => (contract(p) ? "Per contract" : p.ci.vcpus == null ? "Unlimited" : `${count(p.ci.vcpus)} vCPU`)) },
     { label: "Spend cap by default", values: plans.map((p) => (contract(p) ? "None unless set" : capWords(p))) },
     { label: "Machines awake", values: q((x) => count(x.awake)) },
     { label: "Machines", values: q((x) => count(x.machines)) },

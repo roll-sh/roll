@@ -116,6 +116,7 @@ export function OwnerPeople({ org }: { org: Org }) {
 export function OwnerSettings({ owner, repos, info, org }: { owner: Owner; repos: Repo[]; info: CodeInfo; org: Org | null }) {
   const router = useRouter();
   const session = useSession();
+  const [actions, setActions] = useState(false);
   // The account's plan, usage and statements live in the app (docs/billing.md): an org's, or the
   // person's own when this page is theirs.
   const billing = org ? billingPage({ org: org.name }) : session.status === "signed_in" && session.user.handle === owner.name ? billingPage("me") : null;
@@ -129,6 +130,7 @@ export function OwnerSettings({ owner, repos, info, org }: { owner: Owner; repos
           {[
             ["profile", "Profile"],
             ...(org ? ORG_SECTIONS.filter(([id]) => (id !== "danger" || org.role == null || org.role === "owner") && (id !== "tokens" || managesOrg(org.role))) : []),
+            ...(actions ? [["github-actions", "GitHub Actions"]] : []),
             ["ci-runners", "CI runners"],
             ["review-apps", "Review apps"],
             ["billing", "Review spend"],
@@ -153,7 +155,7 @@ export function OwnerSettings({ owner, repos, info, org }: { owner: Owner; repos
       <div className="min-w-0 space-y-10">
         <Profile owner={owner} org={org} />
         {org && <OrgSettings org={org} onChanged={() => void router.invalidate()} />}
-        <OwnerPanels owner={owner.name} repos={repos} info={info} manages={!!org && managesOrg(org.role)} onChanged={() => router.invalidate()} />
+        <OwnerPanels owner={owner.name} repos={repos} info={info} manages={!!org && managesOrg(org.role)} onChanged={() => router.invalidate()} onActions={setActions} />
       </div>
     </div>
   );

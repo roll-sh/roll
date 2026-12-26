@@ -1,17 +1,17 @@
 //! roll → GitHub, beyond the mirror: a change from a PR lands → comment and close the PR; a
-//! work item from an issue is done → comment and close the issue; checks → check runs. Each is
-//! sent from the durable delivery queue ([`super::outbox`]) on the repo's owner, reading the
+//! work item from an issue is done → comment and close the issue; its preview → a comment, a
+//! status and a deployment (checks: `checks.rs`). Each is sent from the durable delivery queue ([`super::outbox`]) on the repo's owner, reading the
 //! state as it is then. Marks make the closes happen once, and nothing is echoed back for updates
 //! that came from GitHub.
 
 use super::{Hub, Link, link_of, mark, set_mark};
-use crate::model::{Change, ChangeState, Check, CheckStatus, DecisionKind, Preview, PreviewState, RepoRow, WorkItem, WorkState};
+use crate::model::{Change, ChangeState, Preview, PreviewState, RepoRow, WorkItem, WorkState};
 use crate::{Code, Result};
 use code_github::model::{CheckAction, CheckConclusion, CheckOutput, CheckRunRequest, CheckStatus as GhStatus};
 use code_sql::Value as SqlValue;
 use std::collections::{BTreeSet, HashMap};
 
-fn connected(code: &Code, repo_id: &str) -> Option<(RepoRow, Link)> {
+pub(super) fn connected(code: &Code, repo_id: &str) -> Option<(RepoRow, Link)> {
     let r = code.db.repo_by_id(repo_id).ok()??;
     let l = link_of(&r).filter(|l| l.connected)?;
     Some((r, l))
@@ -176,94 +176,6 @@ pub(super) async fn work_finished(code: &Code, hub: &Hub, w: &WorkItem) -> Resul
 /// is what older versions wrote while sending, and doesn't count.
 pub(super) fn done(code: &Code, key: &str) -> Result<bool> {
     Ok(mark(code, key)?.is_some_and(|v| v != "pending"))
-}
-
-pub(super) async fn check_run(code: &Code, hub: &Hub, c: &Change, check: &Check) -> Result<()> {
-    let (Some(_), Some((r, l))) = (c.github_pr, connected(code, &c.repo_id)) else { return Ok(()) };
-    if check.source == "github" {
-        return Ok(());
-    }
-    let Some(cs) = code.store.resolve(&r.id, &c.head)? else { return Ok(()) };
-    let (commit, _) = code.store.derive_git(&r.id, &cs)?;
-    let sha = commit.hex();
-    let (status, conclusion) = match check.status {
-        CheckStatus::Queued => (GhStatus::Queued, None),
-        CheckStatus::Running => (GhStatus::InProgress, None),
-        CheckStatus::Success => (GhStatus::Completed, Some(CheckConclusion::Success)),
-        CheckStatus::Failure => (GhStatus::Completed, Some(CheckConclusion::Failure)),
-        CheckStatus::Cancelled => (GhStatus::Completed, Some(CheckConclusion::Cancelled)),
-        // GitHub counts `skipped` as passing: a check blocked by a failed need didn't pass.
-        CheckStatus::Skipped if check.decision.as_ref().is_some_and(|d| d.kind == DecisionKind::Blocked) => (GhStatus::Completed, Some(CheckConclusion::Cancelled)),
-        // A deferred check hasn't passed yet: `action_required`, which branch protection doesn't
-        // count as passing (`skipped` and `neutral` it does).
-        CheckStatus::Skipped if check.decision.as_ref().is_some_and(|d| d.kind == DecisionKind::Deferred) => (GhStatus::Completed, Some(CheckConclusion::ActionRequired)),
-        // GitHub counts `skipped` as passing: of roll's own checks, only a skip roll CI's rules
-        // prove safe is one (the runner's "no longer declares it" isn't). An outside report's
-        // `skipped` is mirrored as its reporter said it.
-        CheckStatus::Skipped if check.source == "runner" && !check.satisfied() => (GhStatus::Completed, Some(CheckConclusion::Cancelled)),
-        CheckStatus::Skipped => (GhStatus::Completed, Some(CheckConclusion::Skipped)),
-    };
-    let ts = |t: Option<i64>| t.and_then(|t| chrono::DateTime::from_timestamp(t, 0)).map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
-    let details = check.url.clone().unwrap_or_else(|| format!("{}/changes/{}", code.web_url(&r), c.number));
-    // roll CI's decision: in the title, and its reason under the output of a check that ran.
-    let title = match &check.decision {
-        Some(d) => match d.kind {
-            DecisionKind::Run if d.retried => format!("{}: retried once (flaky)", check.name),
-            DecisionKind::Run => check.name.clone(),
-            DecisionKind::Skipped => format!("{}: skipped", check.name),
-            DecisionKind::Blocked => format!("{}: not run (a check it needs didn't pass)", check.name),
-            DecisionKind::Reused => format!("{}: reused a pass on the same inputs", check.name),
-            DecisionKind::TestedTree => format!("{}: this tree already passed", check.name),
-            DecisionKind::Deferred => format!("{}: deferred to {}", check.name, if d.stage.as_deref() == Some("queue") { "the merge queue" } else { "the post-merge run" }),
-            DecisionKind::Removed => format!("{}: removed from roll.toml", check.name),
-        },
-        None => check.name.clone(),
-    };
-    let mut text: Vec<String> = check.decision.iter().filter(|d| d.kind == DecisionKind::Run).map(|d| d.reason.clone()).collect();
-    if let Some(d) = &check.diagnosis {
-        // Model output: in a fenced block, where nothing in it can make a link or an image.
-        let mut body = format!("{}\n{}", d.what, d.cause);
-        for l in &d.look_at {
-            body.push_str(&format!("\n- {}: {}", l.path, l.why));
-        }
-        let body = body.replace('`', "'");
-        text.push(format!("A model's read, not a verdict:\n\n```text\n{body}\n```"));
-    }
-    let text = (!text.is_empty()).then(|| text.join("\n\n"));
-    let output = check.summary.as_ref().map(|s| CheckOutput { title, summary: s.clone(), text });
-    let key = format!("check-run:{}:{}:{sha}", c.id, check.name);
-    let gh = |e: code_github::Error| crate::Error::Internal(e.into());
-    match mark(code, &key)?.and_then(|v| v.parse::<u64>().ok()) {
-        Some(id) => {
-            let req = CheckRunRequest {
-                status: Some(status),
-                conclusion,
-                details_url: Some(details),
-                started_at: ts(check.started_at),
-                completed_at: ts(check.finished_at),
-                output,
-                ..Default::default()
-            };
-            hub.client.update_check_run(l.installation_id, &l.owner, &l.repo, id, &req).await.map_err(gh)?;
-        }
-        None => {
-            let req = CheckRunRequest {
-                name: Some(check.name.clone()),
-                head_sha: Some(sha),
-                status: Some(status),
-                conclusion,
-                details_url: Some(details),
-                external_id: Some(c.id.clone()),
-                started_at: ts(check.started_at),
-                completed_at: ts(check.finished_at),
-                output,
-                actions: None,
-            };
-            let run = hub.client.create_check_run(l.installation_id, &l.owner, &l.repo, &req).await.map_err(gh)?;
-            set_mark(code, &key, &run.id.to_string())?;
-        }
-    }
-    Ok(())
 }
 
 /// A pull request's preview, brought up to date: one comment edited in place, a commit status
@@ -1687,6 +1599,7 @@ mod preview_tests {
             page_links: None,
             slower_routes: None,
             new_errors: None,
+            replay: None,
             served_secrets: Vec::new(),
             skipped: None,
             base_change: None,

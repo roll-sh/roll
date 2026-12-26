@@ -60,10 +60,14 @@ impl Host {
         // there's a commit). A folder that isn't a repository still says it can't have worktrees.
         let repo = Path::new(&project.path);
         let unborn = git::root(repo).await.is_some() && git::head(repo).await?.is_none();
+        let mut base = None;
         if spec.worktree && !unborn && let Some(grant) = grant {
             git::refresh_for_worktree(&project, &grant, None).await.map_err(Fail::git)?;
+            if let Some(start) = &grant.start {
+                base = git::green_base(repo, start).await?;
+            }
         }
-        let worktree = if spec.worktree && !unborn { Some(self.make_worktree(&project, &id, &title, None).await?) } else { None };
+        let worktree = if spec.worktree && !unborn { Some(self.make_worktree(&project, &id, &title, base).await?) } else { None };
         let at = now();
         let thread = Thread {
             id: id.clone(),
@@ -183,11 +187,16 @@ impl Host {
             }
             let path = self.worktree_path(project.id.as_str(), id.as_str());
             let existing = git::branch_exists(repo, &branch).await?;
+            let start = grant.as_ref().and_then(|g| g.start.clone());
             let remote = match grant {
                 Some(g) => git::refresh_for_worktree(&project, &g, (!existing).then_some(branch.as_str())).await.map_err(Fail::git)?,
                 None => None,
             };
-            let base = match remote {
+            let green = match &start {
+                Some(s) if remote.is_none() => git::green_base(repo, s).await?,
+                _ => None,
+            };
+            let base = match remote.or(green) {
                 Some(commit) => commit,
                 None => git::worktree_base(repo).await?.ok_or_else(|| Fail::Invalid("the repository has no commits yet".into()))?,
             };

@@ -80,6 +80,12 @@
 //! of every rule a browser keeps (a required visual review) until something read the template.
 //! The read is tried again, with backoff, until it's in ([`Fargate::read_template`]).
 //!
+//! A watched check (docs/code/proofs.md; [`Isolation::used`]) is a task from a copy of the check
+//! template of its own ([`Variant::Watched`]): `fetch` writes roll's watcher beside the env,
+//! `run` starts under it, and its report comes back as a browser's results do, from a folder of
+//! its own. This node (`ROLL_CODE_FARGATE_WATCH=1`) and the check template ([`FETCH_WATCH_LABEL`])
+//! both have to say they can; without both, or a report, the check runs as any other.
+//!
 //! A closed network (docs/previews.md, "Roll-only egress on the fleet"; [`Can::closed_egress`])
 //! is the stack's, when it has one ([`ClosedEgress`]): a job on a network with no route out
 //! runs in subnets of a VPC of their own, with no public IP, in a security group that reaches
@@ -91,7 +97,7 @@
 //! write its own tags, nor send from an address that isn't its own.
 
 use crate::docker::Tail;
-use crate::isolation::{BROWSE_OUT, Browse, Browsed, Browser, BuildRef, CACHE_DIR, CACHE_ENV, Cache, Can, Couldnt, Isolation, Job, Keeps, KeptBuild, KeptCache, Kind, Unkeepable};
+use crate::isolation::{BROWSE_OUT, Browse, Browsed, Browser, BuildRef, CACHE_DIR, CACHE_ENV, Cache, Can, Couldnt, Isolation, Job, Keeps, KeptBuild, KeptCache, Kind, Unkeepable, Watched};
 use code_control::About;
 use anyhow::{Context, anyhow, bail};
 use async_trait::async_trait;
@@ -136,6 +142,21 @@ pub const FETCH_CACHES_LABEL: &str = "sh.roll.fetch.caches";
 /// hands a run's files back (`roll-fetch pack`), and its tasks can pull the browser's image.
 /// rolld sees neither from a node, so the stack says so, beside the image.
 pub const FETCH_BROWSER_LABEL: &str = "sh.roll.fetch.browser";
+/// The label on the check template's `fetch` that says its image carries roll's watcher
+/// (`fetch --watch`) and hands its report back (`"1"`).
+pub const FETCH_WATCH_LABEL: &str = "sh.roll.fetch.watch";
+/// Where `fetch` writes the watcher, on the `roll` volume (which `run` only reads), and the folder
+/// the watcher writes its report in, a volume of the task's own.
+pub const WATCH_PATH: &str = "/roll/watch";
+pub const USED_DIR: &str = "/roll-used";
+/// The report's name in [`USED_DIR`].
+pub const USED_FILE: &str = "used";
+const USED_VOLUME: &str = "roll-used";
+/// How a watched check starts (its setup as `$0`, its run as `$1`, both in one as `$2`): under
+/// the watcher when it's there and can run, as any check does when not.
+pub const WATCH_SCRIPT: &str = ". /roll/env && if [ -x /roll/watch ]; then exec /roll/watch /roll-used/used /workspace \"$0\" \"$1\"; else exec sh -c \"$2\"; fi";
+/// How long a finished check's report may take to come back. Its pass doesn't wait longer.
+const USED_WITHIN: Duration = Duration::from_secs(60);
 /// The group a browser's task runs in (a preview's is `roll-preview`).
 pub const BROWSER_GROUP: &str = "roll-browser";
 /// How long a browser's task may take to start (its image pulled, its bundle in) before its
@@ -334,6 +355,10 @@ pub struct FargateConfig {
     /// `ROLL_CODE_FARGATE_BROWSER=1`). The preview template has to say its tasks can too
     /// ([`FETCH_BROWSER_LABEL`]): a browser runs only when both do.
     pub browser: bool,
+    /// Whether this node records what trusted checks use ([`Isolation::used`];
+    /// `ROLL_CODE_FARGATE_WATCH=1`). The check template has to say its `fetch` image can too
+    /// ([`FETCH_WATCH_LABEL`]).
+    pub watch: bool,
     /// Where a job on a closed network runs, when the stack has one (`PreviewsClosedEgress`):
     /// [`Can::closed_egress`] says yes only then.
     pub closed: Option<ClosedEgress>,
@@ -356,7 +381,7 @@ impl FargateConfig {
     /// (default `ROLL_S3_BUCKET`), `_PREFIX` (`code/runs/`), `_BUILDS` (`1`: keep previews' builds),
     /// `_BUILDS_PREFIX` (`code/builds/`), `ROLL_PREVIEWS_BUILD_MAX_GB` (4, at most 6),
     /// `ROLL_PREVIEWS_CACHE_MAX_GB` (2, at most 4; 0: no package cache), `_BROWSER` (`1`: a
-    /// preview's browser as a task of its own), `AWS_REGION`, and a closed network's
+    /// preview's browser as a task of its own), `_WATCH` (`1`: record what trusted checks use), `AWS_REGION`, and a closed network's
     /// (docs/previews.md, "Roll-only egress on the fleet"): `_CLOSED_SUBNETS`,
     /// `_CLOSED_SECURITY_GROUP`, `_CLOSED_MIRROR` and `_CLOSED_REGISTRIES`
     /// (`<prefix>=<registry>,…`), all or none, and `_CLOSED_PROXY`, else this node's own
@@ -421,6 +446,7 @@ impl FargateConfig {
             build_max_bytes: build_max_gb << 30,
             cache_max_bytes: cache_max_gb << 30,
             browser: flag("ROLL_CODE_FARGATE_BROWSER"),
+            watch: flag("ROLL_CODE_FARGATE_WATCH"),
             closed,
         }))
     }
@@ -506,6 +532,12 @@ impl Template {
         let id = task_arn.rsplit('/').next()?;
         Some((group, format!("{prefix}/{container}/{id}")))
     }
+
+    /// Whether its `fetch` container carries `label` (`"1"`): what its image can do.
+    fn says(&self, label: &str) -> bool {
+        let fetch = self.def.container_definitions().iter().find(|c| c.name() == Some(FETCH));
+        fetch.and_then(|c| c.docker_labels()).and_then(|l| l.get(label)).is_some_and(|v| v == "1")
+    }
 }
 
 /// A job made ready by `prepare`: its bundle is uploaded.
@@ -522,6 +554,8 @@ struct Prepared {
     deadline: Duration,
     /// A build whose files may be kept: its task waits for [`Isolation::keep_build`].
     keep: bool,
+    /// A check whose use is recorded: its task waits for [`Isolation::used`].
+    watch: Option<Watched>,
     /// The kept build its tree comes from (its object's key), instead of the bundle.
     files: Option<ObjPath>,
     /// The repo whose package cache a build's task has: restored into it, and saved from it.
@@ -544,7 +578,10 @@ struct Started {
     build: Option<(String, Option<i32>)>,
     /// The repo whose package cache its guard saves once the build is kept ([`Prepared::cache`]).
     cache: Option<String>,
-    /// A browser's task: where its results are put, which goes with its bundle.
+    /// A watched check's task: the token its guard obeys, and where a node reaches it.
+    watched: Option<(String, Option<SocketAddr>)>,
+    /// A browser's or a watched check's task: where its results are put, which goes with its
+    /// bundle.
     out: Option<ObjPath>,
     /// A closed job's task ([`Prepared::closed`]): its network's name, and its address and when
     /// it was last read RUNNING at it ([`Fargate::closed_at`]).
@@ -562,6 +599,9 @@ enum Variant {
     /// A preview's browser runs from the same copy (with roll's browser image): its guard packs
     /// what the driver left, and it's told of no cache.
     Build,
+    /// A watched check: `run` isn't essential, and one volume more holds the watcher's report,
+    /// there for `fetch` to open, `run` to write and `guard` to hand back.
+    Watched,
 }
 
 impl Variant {
@@ -571,6 +611,7 @@ impl Variant {
         match self {
             Variant::Run => "",
             Variant::Build => "\nbuild-2",
+            Variant::Watched => "\nwatch-1",
         }
     }
 }
@@ -786,15 +827,13 @@ impl Fargate {
         let out = self.ecs.describe_task_definition().task_definition(family).send().await.with_context(|| format!("reading task definition {family}"))?;
         let def = out.task_definition.with_context(|| format!("task definition {family} not found"))?;
         let arn = def.task_definition_arn().unwrap_or(family).to_string();
+        let t = Arc::new(Template { def, arn, fetched: Instant::now() });
         if family == self.cfg.preview_task {
-            let labels = def.container_definitions().iter().find(|c| c.name() == Some(FETCH)).and_then(|c| c.docker_labels());
-            let says = |label: &str| labels.and_then(|l| l.get(label)).is_some_and(|v| v == "1");
-            self.template_builds.store(says(FETCH_BUILDS_LABEL), std::sync::atomic::Ordering::Relaxed);
-            self.template_caches.store(says(FETCH_CACHES_LABEL), std::sync::atomic::Ordering::Relaxed);
-            self.template_browser.store(says(FETCH_BROWSER_LABEL), std::sync::atomic::Ordering::Relaxed);
+            self.template_builds.store(t.says(FETCH_BUILDS_LABEL), std::sync::atomic::Ordering::Relaxed);
+            self.template_caches.store(t.says(FETCH_CACHES_LABEL), std::sync::atomic::Ordering::Relaxed);
+            self.template_browser.store(t.says(FETCH_BROWSER_LABEL), std::sync::atomic::Ordering::Relaxed);
             self.template_read.store(true, std::sync::atomic::Ordering::Relaxed);
         }
-        let t = Arc::new(Template { def, arn, fetched: Instant::now() });
         cache.insert(family.to_string(), t.clone());
         Ok(t)
     }
@@ -824,19 +863,24 @@ impl Fargate {
                 let run = containers.iter_mut().find(|c| c.name() == Some(RUN)).with_context(|| format!("the template has no {RUN:?} container"))?;
                 run.image = Some(image.to_string());
                 let mut volumes = t.def.volumes().to_vec();
-                if variant == Variant::Build {
+                // The volume more a copy has: the repo's package cache, which `fetch` fills and
+                // the build's package managers are pointed into; or where the watcher reports.
+                let more = match variant {
+                    Variant::Run => None,
+                    Variant::Build => Some((CACHE_VOLUME, CACHE_DIR)),
+                    Variant::Watched => Some((USED_VOLUME, USED_DIR)),
+                };
+                if let Some((volume, dir)) = more {
                     run.essential = Some(false);
-                    // The repo's package cache: a volume of the task's own, which `fetch` fills
-                    // and the build's package managers are pointed into.
-                    let cache = MountPoint::builder().source_volume(CACHE_VOLUME).container_path(CACHE_DIR).read_only(false).build();
-                    run.mount_points.get_or_insert_default().push(cache.clone());
-                    if !volumes.iter().any(|v| v.name() == Some(CACHE_VOLUME)) {
-                        volumes.push(Volume::builder().name(CACHE_VOLUME).build());
+                    let more = MountPoint::builder().source_volume(volume).container_path(dir).read_only(false).build();
+                    run.mount_points.get_or_insert_default().push(more.clone());
+                    if !volumes.iter().any(|v| v.name() == Some(volume)) {
+                        volumes.push(Volume::builder().name(volume).build());
                     }
                     let fetch = containers.iter_mut().find(|c| c.name() == Some(FETCH)).with_context(|| format!("the template has no {FETCH:?} container"))?;
-                    fetch.mount_points.get_or_insert_default().push(cache);
+                    fetch.mount_points.get_or_insert_default().push(more);
                     // What `fetch` wrote, for the guard to pack: the working directory and the
-                    // cache as they are (read only), and the `roll` volume to stage a bundle on.
+                    // volume more as they are (read only), and the `roll` volume to stage a bundle on.
                     let mounts: Vec<_> = containers.iter().find(|c| c.name() == Some(FETCH)).map(|c| c.mount_points().to_vec()).unwrap_or_default();
                     let mounts = mounts.into_iter().map(|mut m| {
                         m.read_only = Some(m.container_path() != Some(ROLL_DIR));
@@ -1139,7 +1183,7 @@ impl Fargate {
         let url = self.bundle_url(&p.bundle).await?;
         let deadline = p.deadline.as_secs().max(60).to_string();
         // Made for this one task, and worth nothing outside it.
-        let token = p.keep.then(|| {
+        let token = (p.keep || p.watch.is_some()).then(|| {
             let mut t = [0u8; 32];
             roll_crypto::random(&mut t);
             hex::encode(t)
@@ -1147,7 +1191,7 @@ impl Fargate {
         let mut guard = match (p.kind, port) {
             // A build: the guard hands its files over, on the port a node reaches a task on, to
             // whoever says this task's token.
-            _ if p.keep => vec![
+            _ if p.keep || p.watch.is_some() => vec![
                 "roll-fetch".into(),
                 "pack".into(),
                 "--listen".into(),
@@ -1155,11 +1199,11 @@ impl Fargate {
                 "--token".into(),
                 token.clone().unwrap_or_default(),
                 "--tree".into(),
-                p.kind.workdir().into(),
+                if p.watch.is_some() { USED_DIR } else { p.kind.workdir() }.into(),
                 "--stage".into(),
                 STAGE_PATH.into(),
                 "--max-bytes".into(),
-                self.cfg.build_max_bytes.to_string(),
+                if p.watch.is_some() { ci_watch::MAX_REPORT as u64 } else { self.cfg.build_max_bytes }.to_string(),
                 "--deadline".into(),
                 deadline,
             ],
@@ -1183,15 +1227,19 @@ impl Fargate {
             guard.extend(["--cache", CACHE_DIR, "--cache-stage", CACHE_STAGE_PATH, "--cache-mark", CACHE_MARK_PATH, "--cache-max-bytes"].map(String::from));
             guard.push(self.cfg.cache_max_bytes.to_string());
         }
-        let containers = vec![
-            container_override(FETCH, fetch),
-            container_override(GUARD, guard),
-            container_override(RUN, vec![RUN_SCRIPT.to_string(), p.run.clone()]),
-        ];
+        let run = match &p.watch {
+            Some(w) => {
+                fetch.extend(["--watch", WATCH_PATH, "--used", USED_DIR].map(String::from));
+                vec![WATCH_SCRIPT.to_string(), w.setup.clone().unwrap_or_default(), w.run.clone(), p.run.clone()]
+            }
+            None => vec![RUN_SCRIPT.to_string(), p.run.clone()],
+        };
+        let containers = vec![container_override(FETCH, fetch), container_override(GUARD, guard), container_override(RUN, run)];
         let group = format!("roll-{}", p.kind.as_str());
         let arn = self.launch(Launch { name, group: &group, task_def: &p.task_def, spot, cpu: p.cpu, memory: p.memory, disk_gib: None, containers, closed: p.closed.as_deref() }).await?;
         let closed = p.closed.clone().map(|n| (n, None));
-        self.started.lock().insert(name.to_string(), Started { arn: arn.clone(), bundle: p.bundle.clone(), template: p.template.clone(), seen: None, build: token.map(|t| (t, None)), cache: p.cache.clone(), out: None, closed });
+        let (build, watched) = if p.watch.is_some() { (None, token.map(|t| (t, None))) } else { (token.map(|t| (t, None)), None) };
+        self.started.lock().insert(name.to_string(), Started { arn: arn.clone(), bundle: p.bundle.clone(), template: p.template.clone(), seen: None, build, cache: p.cache.clone(), watched, out: None, closed });
         Ok(arn)
     }
 
@@ -1522,17 +1570,22 @@ impl Fargate {
         let addr = SocketAddr::new(ip.parse::<IpAddr>().context("the browser's task address")?, self.cfg.preview_port);
         let mut guard = self.reach_guard(addr).await?;
         self.hand_over(&mut guard, &token, out).await.context("the browser's results")?;
-        // A page's code wrote them: no more than the run may hold is read (a gzip of that much,
-        // with its headers), and nothing is followed.
+        Ok((code, self.handed_back(out, bundle, b.max_bytes).await.context("the browser's results")?))
+    }
+
+    /// The regular files a task's guard put at `out`, by name. Its job's code may have written
+    /// them: no more than `max` is read (a gzip of that much, with its headers), and nothing is
+    /// followed.
+    async fn handed_back(&self, out: &ObjPath, bundle: &str, max: u64) -> anyhow::Result<Vec<(String, Vec<u8>)>> {
         // The size is the answer's own, of the object whose bytes are read: not an earlier look's.
-        let most = b.max_bytes + b.max_bytes / 8 + (1 << 20);
-        let got = self.s3.get(out).await.context("the browser's results aren't in the bucket")?;
+        let most = max + max / 8 + (1 << 20);
+        let got = self.s3.get(out).await.context("they aren't in the bucket")?;
         let size = got.meta.size;
         if size > most {
-            bail!("the browser's results are {size} bytes, more than a run may hand back");
+            bail!("{size} bytes, more than a run may hand back");
         }
-        let packed = got.bytes().await.context("reading the browser's results")?;
-        let (dir, max) = (self.cfg.scratch.join(format!("{bundle}.out")), b.max_bytes);
+        let packed = got.bytes().await.context("reading them")?;
+        let dir = self.cfg.scratch.join(format!("{bundle}.out"));
         let d = dir.clone();
         let read = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<(String, Vec<u8>)>> {
             std::fs::create_dir(&d)?;
@@ -1553,7 +1606,25 @@ impl Fargate {
         })
         .await;
         let _ = tokio::fs::remove_dir_all(&dir).await;
-        Ok((code, read??))
+        read?
+    }
+
+    /// A finished watched check's report, from its task's guard.
+    async fn report(&self, name: &str) -> anyhow::Result<ci_watch::Report> {
+        let (bundle, token, addr, out) = {
+            let mut started = self.started.lock();
+            let s = started.get_mut(name).context("it isn't running")?;
+            let (token, addr) = s.watched.clone().context("it wasn't watched")?;
+            // Known before it's there: `release` removes it, whoever calls it.
+            let out = ObjPath::from(format!("{}{}.used.tgz", self.cfg.prefix, s.bundle));
+            s.out = Some(out.clone());
+            (s.bundle.clone(), token, addr.context("its task has no private address")?, out)
+        };
+        let mut guard = self.reach_guard(addr).await?;
+        self.hand_over(&mut guard, &token, &out).await?;
+        let files = self.handed_back(&out, &bundle, ci_watch::MAX_REPORT as u64).await?;
+        let (_, report) = files.iter().find(|(n, _)| n == USED_FILE).context("the watcher left none")?;
+        ci_watch::Report::parse(report).context("it isn't whole")
     }
 }
 
@@ -1691,7 +1762,17 @@ impl Isolation for Fargate {
         let (closed, image, way_out) = self.closed_for(job)?;
         // A build is kept only from a preview's own task, and only where builds are kept.
         let keep = job.keep && job.kind == Kind::Preview && self.can().builds == Keeps::Tree;
-        let (template, task_def, cpu, memory) = self.sized(job, &image, if keep { Variant::Build } else { Variant::Run }).await?;
+        // Only where the template's image has the watcher too.
+        let watch = match &job.watch {
+            Some(w) if self.cfg.watch && job.kind == Kind::Check && self.template(&self.cfg.check_task).await?.says(FETCH_WATCH_LABEL) => Some(w.clone()),
+            _ => None,
+        };
+        let variant = match (&watch, keep) {
+            (Some(_), _) => Variant::Watched,
+            (None, true) => Variant::Build,
+            (None, false) => Variant::Run,
+        };
+        let (template, task_def, cpu, memory) = self.sized(job, &image, variant).await?;
         // The repo's package cache is a build's task's, and only a job that has the repo's
         // (`Cache::repo`: the repo's own code) gets one here: restored before `build`, saved
         // after a green one. Code from outside the repo builds with none.
@@ -1706,7 +1787,7 @@ impl Isolation for Fargate {
         };
         let bundle = format!("{}-{}", job.name, crate::docker::random_suffix());
         self.upload(&bundle, env, Some(tree), from).await?;
-        let p = Prepared { kind: job.kind, bundle, template, task_def, run: job.run.clone(), cpu, memory, deadline: job.deadline, keep, files: None, cache, closed };
+        let p = Prepared { kind: job.kind, bundle, template, task_def, run: job.run.clone(), cpu, memory, deadline: job.deadline, keep, watch, files: None, cache, closed };
         self.set_prepared(&job.name, p).await;
         Ok(())
     }
@@ -1777,7 +1858,7 @@ impl Isolation for Fargate {
         uploaded?;
         let out = ObjPath::from(format!("{}{bundle}.out.tgz", self.cfg.prefix));
         // From here on what's made for it goes with `release`, whoever calls it.
-        self.started.lock().insert(b.name.clone(), Started { arn: String::new(), bundle: bundle.clone(), template: template.clone(), seen: None, build: None, cache: None, out: Some(out.clone()), closed: None });
+        self.started.lock().insert(b.name.clone(), Started { arn: String::new(), bundle: bundle.clone(), template: template.clone(), seen: None, build: None, cache: None, watched: None, out: Some(out.clone()), closed: None });
         let began = Instant::now();
         let ran = self.browsed(b, &template, &task_def, &bundle, &out, (cpu, memory)).await;
         self.release(&b.name).await;
@@ -1799,7 +1880,7 @@ impl Isolation for Fargate {
         let bundle = format!("{}-{}", job.name, crate::docker::random_suffix());
         let url = self.s3.signed_url(Method::GET, &files, self.cfg.url_expiry).await.context("signing the build's URL")?.to_string();
         self.upload_from_build(&bundle, env, roll_fetch::BuildFiles { url, max_bytes: self.cfg.build_max_bytes }).await?;
-        let p = Prepared { kind: job.kind, bundle, template, task_def, run: job.run.clone(), cpu, memory, deadline: job.deadline, keep: false, files: Some(files), cache: None, closed };
+        let p = Prepared { kind: job.kind, bundle, template, task_def, run: job.run.clone(), cpu, memory, deadline: job.deadline, keep: false, watch: None, files: Some(files), cache: None, closed };
         self.set_prepared(&job.name, p).await;
         Ok(())
     }
@@ -1895,9 +1976,11 @@ impl Isolation for Fargate {
         let mut spot = self.cfg.spot;
         loop {
             let arn = self.launch_job(name, &p, spot, None).await?;
-            // A build's task outlives its process (its guard waits to hand the files over): it's
-            // done when `run` has an exit code, or when `fetch` failed and `run` never will.
-            let ended = |t: &Task| p.keep && (container(t, RUN).is_some_and(|c| c.exit_code().is_some()) || container(t, FETCH).is_some_and(|c| c.exit_code().is_some_and(|code| code != 0)));
+            // A build's task outlives its process (its guard waits to hand the files over), and so
+            // does a watched check's: it's done when `run` has an exit code, or when `fetch` failed
+            // and `run` never will. Not while the task is being stopped: whether Spot took it is
+            // known once it has.
+            let ended = |t: &Task| (p.keep || p.watch.is_some()) && t.desired_status() != Some("STOPPED") && (container(t, RUN).is_some_and(|c| c.exit_code().is_some()) || container(t, FETCH).is_some_and(|c| c.exit_code().is_some_and(|code| code != 0)));
             let t = self.wait(&arn, ended).await?;
             if spot && t.stop_code() == Some(&TaskStopCode::SpotInterruption) {
                 spot = false;
@@ -1909,11 +1992,31 @@ impl Isolation for Fargate {
                 if let Some((_, built)) = self.started.lock().get_mut(name).filter(|s| s.arn == arn).and_then(|s| s.build.as_mut()) {
                     *built = Some(code);
                 }
+                if let Some((_, addr)) = self.started.lock().get_mut(name).filter(|s| s.arn == arn).and_then(|s| s.watched.as_mut()) {
+                    *addr = t.containers().iter().flat_map(|c| c.network_interfaces()).find_map(|n| n.private_ipv4_address()?.parse().ok()).map(|ip| SocketAddr::new(ip, self.cfg.preview_port));
+                }
                 return Ok(code);
             }
             // It never ran: the fetch's log says why, or the task's reason.
             self.log_into(&p.template, FETCH, &arn, &tail).await;
             return Err(never_ran(&t).into());
+        }
+    }
+
+    async fn used(&self, name: &str) -> Option<ci_watch::Report> {
+        if self.started.lock().get(name).is_none_or(|s| s.watched.is_none()) {
+            return None;
+        }
+        match tokio::time::timeout(USED_WITHIN, self.report(name)).await {
+            Ok(Ok(r)) => Some(r),
+            Ok(Err(e)) => {
+                warn!(run = name, error = %format!("{e:#}"), "what a check used wasn't read back: its pass stands for nothing");
+                None
+            }
+            Err(_) => {
+                warn!(run = name, "what a check used didn't come back in time: its pass stands for nothing");
+                None
+            }
         }
     }
 

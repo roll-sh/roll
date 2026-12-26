@@ -1153,6 +1153,19 @@ async fn every_event_is_the_same_on_the_stream_and_in_webhooks() {
         a.code.report_environment(&id, Some(&regressed(head, total))).unwrap();
         assert_eq!(ev.next("preview").await.get("became").cloned(), became, "{total} at {head}");
     }
+    // Compared at its own head, that's on its receipt too. At another head it says nothing.
+    let receipt = format!("/v1/code/changes/{id}/receipt");
+    let v = a.ok("GET", &receipt, None).await;
+    assert_eq!(v["preview"], Value::Null, "{v}");
+    let mut p = regressed(v["head"].as_str().unwrap(), 2);
+    let e = p.environment.as_mut().unwrap();
+    e.regressions_compared = true;
+    e.replay = serde_json::from_value(json!({ "asked": 3, "differs": 1, "differ": [{ "service": "web", "method": "GET", "path": "/a", "status": 500, "main_status": 200 }] })).unwrap();
+    a.code.report_environment(&id, Some(&p)).unwrap();
+    let _ = ev.next("preview").await;
+    let v = a.ok("GET", &receipt, None).await;
+    assert_eq!((v["preview"]["against"].as_str(), v["preview"]["new_errors"].as_u64()), (Some("main"), Some(2)), "{v}");
+    assert_eq!(v["preview"]["replay"]["differ"][0]["main_status"], 200, "{v}");
     a.ok("DELETE", &format!("/v1/code/changes/{id}/preview"), None).await;
     assert_eq!(ev.next("preview").await, json!({ "change": id, "preview": null }));
     // A preview environment torn down (roll previews' teardown), on a daemon without roll's
@@ -1321,6 +1334,13 @@ async fn every_event_is_the_same_on_the_stream_and_in_webhooks() {
         (got["ref"].as_str(), got["before"].as_str(), &got["after"], got["accepted"].as_bool()),
         (Some("refs/heads/feature"), Some(sha.as_str()), &Value::Null, Some(true))
     );
+
+    // Everything passed at main's head.
+    let r = a.code.find_repo("acme", "api").unwrap();
+    let head = a.code.store.resolve(&r.id, &r.default_branch).unwrap().unwrap();
+    a.code.set_green(&r, &head).unwrap();
+    let got = ev.next("green").await;
+    assert_eq!(keys(&got), sorted(vec!["branch", "changeset", "git", "was"]));
 
     // Another repo's events don't leak into this feed.
     a.repo("acme", "other").await;

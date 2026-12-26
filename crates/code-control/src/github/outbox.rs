@@ -28,7 +28,7 @@ use serde_json::Value;
 /// Delivery targets for GitHub: `gh_<repo id>`.
 pub(crate) const PREFIX: &str = "gh_";
 /// Event kinds GitHub may need to hear about.
-const KINDS: [&str; 6] = ["change", "work", "check", "review", "thread", "preview"];
+const KINDS: [&str; 5] = ["change", "work", "review", "thread", "preview"];
 /// The longest wait between attempts while GitHub is down: a GitHub that comes back hears
 /// everything within it.
 pub(crate) const MAX_BACKOFF_MS: u64 = 5 * 60 * 1000;
@@ -45,8 +45,9 @@ pub(crate) enum Job {
     PrLanded { change: String },
     /// A work item from an issue is done or closed: comment and close the issue.
     IssueClosed { work: String },
-    /// A check on a pull request's change: its check run.
-    CheckRun { change: String, name: String },
+    /// A pull request's checks: their check runs ([`queue_checks`]).
+    #[serde(alias = "check_run")]
+    Checks { change: String },
     /// A review made in roll on a pull request's change.
     Review { review: String },
     /// Comments (and the resolution) of a thread on a pull request's change.
@@ -68,7 +69,7 @@ impl Job {
         match self {
             Job::PrLanded { .. } => "pr_landed",
             Job::IssueClosed { .. } => "issue_closed",
-            Job::CheckRun { .. } => "check_run",
+            Job::Checks { .. } => "checks",
             Job::Review { .. } => "review",
             Job::Thread { .. } => "thread",
             Job::Preview { .. } => "preview",
@@ -82,6 +83,10 @@ pub(crate) fn listens(c: &Conn<'_>, repo_id: &str, kind: &str) -> code_sql::Resu
     if !KINDS.contains(&kind) {
         return Ok(false);
     }
+    connected(c, repo_id)
+}
+
+fn connected(c: &Conn<'_>, repo_id: &str) -> code_sql::Result<bool> {
     let raw: Option<Option<String>> = c.query_row("SELECT github FROM repos WHERE id = ? AND source = 'github'", [repo_id], |r| r.get(0)).optional()?;
     Ok(raw.flatten().and_then(|s| serde_json::from_str::<Link>(&s).ok()).is_some_and(|l| l.connected))
 }
@@ -115,10 +120,6 @@ fn job_for(c: &Conn<'_>, kind: &str, data: &Value) -> code_sql::Result<Option<Jo
             }
             _ => None,
         },
-        "check" => match (s(&data["change"]), s(&data["check"]["name"])) {
-            (Some(change), Some(name)) if data["check"]["source"] != "github" && has_pr(c, &change)? => Some(Job::CheckRun { change, name }),
-            _ => None,
-        },
         "review" => match (s(&data["id"]), s(&data["change"])) {
             (Some(id), Some(change)) if data["source"] == "roll" && data["dismissed"] != true && has_pr(c, &change)? && !done(c, &format!("gh-review:{id}"))? => {
                 Some(Job::Review { review: id })
@@ -148,21 +149,44 @@ pub(crate) fn queue(c: &Conn<'_>, r: &RepoRow, kind: &str, data: &Value) -> code
     queue_job(c, &r.id, &job)
 }
 
+/// How long what can wait does, so that what comes meanwhile goes with it. Less than what's always
+/// left of a claim a send has ended by (`send_window`): a delivery someone took is never mistaken
+/// for one that waits.
+const SOON_MS: i64 = 3000;
+
+/// Inside the write that records checks of `change`: GitHub hears of them, at once when `now` (one
+/// failed, or they've all ended), otherwise within [`SOON_MS`] with whatever else happens.
+pub(crate) fn queue_checks(c: &Conn<'_>, repo_id: &str, change: &str, now: bool) -> code_sql::Result<()> {
+    if connected(c, repo_id)? && has_pr(c, change)? {
+        queue_job_at(c, repo_id, &Job::Checks { change: change.into() }, crate::db::now_ms() + if now { 0 } else { SOON_MS })?;
+    }
+    Ok(())
+}
+
 /// Inside a write: `job` for repo `repo_id`'s GitHub, unless the same one is waiting untaken.
 pub(crate) fn queue_job(c: &Conn<'_>, repo_id: &str, job: &Job) -> code_sql::Result<usize> {
+    queue_job_at(c, repo_id, job, crate::db::now_ms())
+}
+
+fn queue_job_at(c: &Conn<'_>, repo_id: &str, job: &Job, at: i64) -> code_sql::Result<usize> {
     let payload = serde_json::to_string(job).unwrap_or_default();
     let target = target(repo_id);
-    let now = crate::db::now_ms();
-    let waiting = c.query_row(
-        "SELECT EXISTS (SELECT 1 FROM review_deliveries WHERE app_id = ? AND payload = ? AND state = 'pending' AND attempts = 0 AND next_at <= ?)",
-        params![target, payload, now],
-        |r| r.get::<_, bool>(0),
-    )?;
-    if waiting {
+    let waiting: Option<(String, i64)> = c
+        .query_row(
+            "SELECT id, next_at FROM review_deliveries WHERE app_id = ? AND payload = ? AND state = 'pending' AND attempts = 0 AND next_at <= ? ORDER BY next_at LIMIT 1",
+            params![target, payload, crate::db::now_ms() + SOON_MS],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if waiting.as_ref().is_some_and(|w| w.1 <= at) {
         return Ok(0);
     }
     c.wake("roll_deliveries");
-    c.execute(crate::review::store::INSERT_DELIVERY, params![new_id("dl"), target, format!("github.{}", job.name()), payload, now, crate::db::now()])?;
+    if let Some((id, was)) = waiting {
+        c.execute("UPDATE review_deliveries SET next_at = ? WHERE id = ? AND next_at = ?", params![at, id, was])?;
+        return Ok(0);
+    }
+    c.execute(crate::review::store::INSERT_DELIVERY, params![new_id("dl"), target, format!("github.{}", job.name()), payload, at, crate::db::now()])?;
     Ok(1)
 }
 
@@ -224,6 +248,26 @@ pub(crate) async fn send(code: &Code, d: &DeliveryRow) -> Result<(), Failure> {
     code_github::impatiently(run(code, &hub, repo_id, job)).await.map_err(Failure::from)
 }
 
+/// Whether a delivery is a change's checks: those of one repo go out together ([`send_checks`]).
+pub(crate) fn is_checks(d: &DeliveryRow) -> bool {
+    d.app_id.starts_with(PREFIX) && d.event == "github.checks"
+}
+
+/// Send several changes' checks of one repo in as few requests as they fit: how each delivery went.
+pub(crate) async fn send_checks(code: &Code, repo_id: &str, all: &[DeliveryRow]) -> Vec<Result<(), Failure>> {
+    let Some(hub) = code.github_hub().cloned() else { return all.iter().map(|_| Err(Failure::refused("the GitHub App isn't configured"))).collect() };
+    let changes: Vec<String> = all
+        .iter()
+        .map(|d| match serde_json::from_str(&d.payload) {
+            Ok(Job::Checks { change }) => change,
+            _ => String::new(),
+        })
+        .collect();
+    let lock = hub.outbox_locks.lock().entry(repo_id.to_string()).or_default().clone();
+    let _one = lock.lock().await;
+    code_github::impatiently(super::checks::send(code, &hub, repo_id, &changes)).await.into_iter().map(|r| r.map_err(Failure::from)).collect()
+}
+
 async fn run(code: &Code, hub: &Hub, repo_id: &str, job: Job) -> crate::Result<()> {
     match job {
         Job::PrLanded { change } => match code.db.change(&change)? {
@@ -234,16 +278,7 @@ async fn run(code: &Code, hub: &Hub, repo_id: &str, job: Job) -> crate::Result<(
             Some(_) => super::notify::work_finished(code, hub, &code.work_or_404(&work)?).await,
             None => Ok(()),
         },
-        Job::CheckRun { change, name } => {
-            if code.db.change(&change)?.is_none() {
-                return Ok(());
-            }
-            let c = code.change_or_404(&change)?;
-            match c.check(&name).cloned() {
-                Some(check) => super::notify::check_run(code, hub, &c, &check).await,
-                None => Ok(()),
-            }
-        }
+        Job::Checks { change } => super::checks::send(code, hub, repo_id, &[change]).await.pop().unwrap_or(Ok(())),
         Job::Review { review } => super::reviews::post_review(code, hub, &review).await,
         Job::Thread { thread } => super::reviews::post_thread(code, hub, &thread).await,
         Job::Preview { change } => match code.db.change(&change)? {

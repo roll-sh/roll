@@ -247,6 +247,8 @@ pub fn router(code: Arc<Code>) -> Router {
         .merge(crate::review::api::routes())
         .merge(crate::ci::api::routes())
         .merge(crate::ci_runners::api::routes())
+        .merge(crate::ci_runners::hosted::link::routes())
+        .merge(crate::ci_runners::actions::api::routes(&code))
         .merge(crate::ai::api::routes())
         .merge(crate::agents::api::routes())
         .merge(crate::bots::api::routes())

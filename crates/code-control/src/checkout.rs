@@ -145,13 +145,13 @@ impl Code {
         }
     }
 
-    /// Remove the work trees, throwaway checkouts and per-change preview trees a previous
-    /// process left. The directories are renamed out of the way at once (so new checkouts start
+    /// Remove the work trees, throwaway checkouts, per-change preview trees and trees packed for
+    /// runners a previous process left. The directories are renamed out of the way at once (so new checkouts start
     /// clean) and deleted on a background thread. Returns how many were set aside.
     pub(crate) fn clean_worktrees(&self) -> usize {
         let code_dir = self.config.home.join("code");
         let mut stale = Vec::new();
-        for name in ["worktrees", "previews"] {
+        for name in ["worktrees", "previews", "ci-trees"] {
             let dir = code_dir.join(name);
             if dir.exists() {
                 let aside = code_dir.join(format!("{name}.old-{}", &crate::new_id("t")[2..]));
@@ -165,7 +165,7 @@ impl Code {
         if let Ok(rd) = std::fs::read_dir(&code_dir) {
             for e in rd.flatten() {
                 let n = e.file_name().to_string_lossy().to_string();
-                if (n.starts_with("worktrees.old-") || n.starts_with("previews.old-")) && !stale.contains(&e.path()) {
+                if ["worktrees.old-", "previews.old-", "ci-trees.old-"].iter().any(|p| n.starts_with(p)) && !stale.contains(&e.path()) {
                     stale.push(e.path());
                 }
             }

@@ -1564,3 +1564,73 @@ async fn rolls_own_accounts_are_free_and_never_limited() {
     );
     assert_ne!(st["usage_usd"], "0.000000000");
 }
+
+/// A repo's block of CI time: `minutes` of a 2 vCPU check.
+fn ci(account: &str, repo: &str, block: i64, minutes: i64) -> roll_billing::Usage {
+    roll_billing::ci::Block {
+        account: account.into(),
+        owner_id: account.into(),
+        repo_id: repo.into(),
+        repo_name: format!("acme/{repo}"),
+        at_ms: at("2026-12", block * roll_billing::ci::BLOCK_MS),
+        millicpu_ms: minutes * 60_000 * 2_000,
+    }
+    .usage()
+}
+
+#[tokio::test]
+async fn ci_uses_the_free_minutes_then_the_plan() {
+    let w = world().await;
+    w.b.set_now(Some(at("2026-12", 20 * 86_400_000)));
+    w.set_plan("org_acme", "pro").await;
+    // Pro's 4,000 free minutes, then $0.0012 each. A block sent twice counts once.
+    w.b.record(&[ci("org_acme", "api", 0, 3_000)]).await.unwrap();
+    w.b.record(&[ci("org_acme", "api", 0, 3_000)]).await.unwrap();
+    assert_eq!(w.statement("org_acme", "2026-12")["usage_usd"], "0.000000000");
+    w.b.record(&[ci("org_acme", "web", 1, 2_000)]).await.unwrap();
+    let st = w.statement("org_acme", "2026-12");
+    assert_eq!(st["usage_usd"], "1.200000000", "1,000 past the free ones: {st}");
+    let free = st["lines"].as_array().unwrap().last().unwrap();
+    assert_eq!(
+        (free["amount_usd"].as_str(), free["quantity"].as_f64()),
+        (Some("-4.800000000"), Some(-4_000.0)),
+        "{st}"
+    );
+    // What still runs, or isn't reported yet, counts too: $1.20 is used of the $20 and the $40 cap.
+    w.b.check_ci("org_acme", 58_799_999_999).unwrap();
+    assert!(matches!(w.b.check_ci("org_acme", 58_800_000_000), Err(roll_billing::Error::SpendCap(_))));
+    w.b.check_spend("org_acme").unwrap();
+    // Past the free minutes and the $20, it's overage up to the cap, which stops CI.
+    w.b.record(&[ci("org_acme", "web", 2, 60_000)]).await.unwrap();
+    assert!(matches!(
+        w.b.check_ci("org_acme", 0),
+        Err(roll_billing::Error::SpendCap(_))
+    ));
+    assert_eq!(w.b.ci_vcpus("org_acme").unwrap(), None);
+    // The operator holds one account to a number, and lets it go.
+    assert!(matches!(w.b.set_terms("org_acme", &json!({ "ci_vcpus": 2 })).await, Err(roll_billing::Error::BadRequest(_))));
+    assert_eq!(w.b.set_terms("org_acme", &json!({ "ci_vcpus": 512 })).await.unwrap()["ci"]["vcpus"], 512);
+    assert_eq!(w.b.ci_vcpus("org_acme").unwrap(), Some(512));
+    w.b.set_terms("org_acme", &json!({ "ci_vcpus": null })).await.unwrap();
+    assert_eq!(w.b.ci_vcpus("org_acme").unwrap(), None);
+
+    // Free stops at its minutes, and CI never uses up what its sandboxes have.
+    w.b.record(&[ci("usr_bob", "toy", 0, 1_999)]).await.unwrap();
+    w.b.check_ci("usr_bob", 0).unwrap();
+    w.b.record(&[ci("usr_bob", "toy", 1, 500)]).await.unwrap();
+    assert!(matches!(
+        w.b.check_ci("usr_bob", 0),
+        Err(roll_billing::Error::CiMinutes(_))
+    ));
+    w.b.check_spend("usr_bob").unwrap();
+    assert_eq!(w.b.ci_vcpus("usr_bob").unwrap(), Some(16));
+    assert_eq!(w.statement("usr_bob", "2026-12")["usage_usd"], "0.000000000");
+
+    // A settled month keeps the free minutes it had, whatever the plan is later.
+    w.b.set_now(Some(at("2027-01", 7_200_000)));
+    w.b.tick().await.unwrap();
+    let before = w.statement("org_acme", "2026-12");
+    assert_eq!(before["state"], "settled");
+    w.set_plan("org_acme", "scale").await;
+    assert_eq!(w.statement("org_acme", "2026-12")["usage_usd"], before["usage_usd"]);
+}

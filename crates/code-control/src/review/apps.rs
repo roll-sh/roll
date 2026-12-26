@@ -469,6 +469,8 @@ impl Code {
         let gh_deadline = started + send_window(GITHUB_TIMEOUT, GITHUB_CLAIM);
         let Some(me) = self.me.upgrade() else { return Ok(Duration::from_secs(60)) };
         let mut sends = Vec::new();
+        // What a repo's pull requests' checks came to goes to GitHub in one request.
+        let mut checks: std::collections::BTreeMap<String, Vec<DeliveryRow>> = Default::default();
         let repo_of = |d: &DeliveryRow| d.app_id.get(3..).unwrap_or_default().to_string();
         let ours = github.into_iter().filter(|d| self.owns_repo(&repo_of(d)));
         for (d, until, deadline) in due.into_iter().map(|d| (d, until, deadline)).chain(ours.map(|d| (d, gh_until, gh_deadline))) {
@@ -477,10 +479,18 @@ impl Code {
             if !self.db.claim_delivery(&d.id, d.next_at, until)? {
                 continue;
             }
+            if crate::github::outbox::is_checks(&d) {
+                checks.entry(repo_of(&d)).or_default().push(d);
+                continue;
+            }
             // Each on a task of its own: one stuck on the database can't hold up another's
             // request past its claim.
             let (me, client) = (me.clone(), client.clone());
             sends.push(tokio::spawn(async move { me.send_delivery(&client, d, until, deadline).await }));
+        }
+        for (repo, all) in checks {
+            let me = me.clone();
+            sends.push(tokio::spawn(async move { me.send_github_checks(&repo, all, gh_until, gh_deadline).await }));
         }
         let sent = !sends.is_empty();
         for s in sends {
@@ -498,17 +508,11 @@ impl Code {
         })
     }
 
-    /// Send a delivery to GitHub (`gh_…`, see `github::outbox`) and record the attempt. A
-    /// failure GitHub didn't decide (it was down, slow or rate limited) is retried for as long
-    /// as it takes; only its refusals count towards giving up.
+    /// Send a delivery to GitHub (`gh_…`, see `github::outbox`) and record the attempt.
     async fn send_github(&self, d: DeliveryRow, claimed_until: i64, deadline: std::time::Instant) {
         use crate::github::outbox::{self, Failure};
-        let attempts = d.attempts + 1;
         if std::time::Instant::now() >= deadline {
-            if let Err(e) = self.db.unclaim_delivery(&d.id, claimed_until, d.next_at) {
-                tracing::warn!(delivery = %d.id, error = %e, "putting a GitHub delivery back");
-            }
-            return;
+            return self.put_back(&d, claimed_until);
         }
         // Other hosts' (`hs_…`, `hosts::outbox`) go the same way.
         let host = d.app_id.starts_with(crate::hosts::outbox::PREFIX);
@@ -519,6 +523,36 @@ impl Code {
             Ok(r) => r,
             Err(_) => Err(Failure::transient(format!("{} didn't answer within {} s", if host { "the host" } else { "GitHub" }, GITHUB_TIMEOUT.as_secs()))),
         };
+        self.sent_github(&d, claimed_until, result);
+    }
+
+    /// [`Code::send_github`] for the checks of several pull requests of `repo`, together.
+    async fn send_github_checks(&self, repo: &str, all: Vec<DeliveryRow>, claimed_until: i64, deadline: std::time::Instant) {
+        use crate::github::outbox::{self, Failure};
+        if std::time::Instant::now() >= deadline {
+            return all.iter().for_each(|d| self.put_back(d, claimed_until));
+        }
+        let results = match tokio::time::timeout(GITHUB_TIMEOUT, outbox::send_checks(self, repo, &all)).await {
+            Ok(r) => r,
+            Err(_) => all.iter().map(|_| Err(Failure::transient(format!("GitHub didn't answer within {} s", GITHUB_TIMEOUT.as_secs())))).collect(),
+        };
+        for (d, r) in all.iter().zip(results) {
+            self.sent_github(d, claimed_until, r);
+        }
+    }
+
+    /// Too little of its claim is left to send it: due again, as it was.
+    fn put_back(&self, d: &DeliveryRow, claimed_until: i64) {
+        if let Err(e) = self.db.unclaim_delivery(&d.id, claimed_until, d.next_at) {
+            tracing::warn!(delivery = %d.id, error = %e, "putting a GitHub delivery back");
+        }
+    }
+
+    /// Record an attempt. A failure GitHub didn't decide (it was down, slow or rate limited) is
+    /// retried for as long as it takes; only its refusals count towards giving up.
+    fn sent_github(&self, d: &DeliveryRow, claimed_until: i64, result: std::result::Result<(), crate::github::outbox::Failure>) {
+        use crate::github::outbox;
+        let attempts = d.attempts + 1;
         let r = match result {
             Ok(()) => self.db.finish_delivery(&d.id, claimed_until, "delivered", attempts, d.next_at, Some(200), None, None),
             Err(f) => {

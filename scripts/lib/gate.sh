@@ -8,7 +8,7 @@
 
 TARGET=${CARGO_TARGET_DIR:-target}
 PKGS=(-p agent-proto -p agent-host -p model-gateway
-      -p code-sql -p roll-cluster -p code-store -p code-git -p code-github -p code-forge -p code-index -p code-review -p code-chat -p code-control -p code-preview -p roll-fetch -p roll-workspace -p roll-previews -p roll-intercept
+      -p code-sql -p roll-cluster -p code-store -p code-git -p code-github -p code-forge -p code-index -p code-review -p code-chat -p code-control -p code-preview -p ci-watch -p roll-fetch -p roll-workspace -p roll-previews -p roll-intercept
       -p roll-auth -p roll-access -p roll-mcp -p roll-net -p roll-accounts -p roll-secrets -p roll-secrets-ref -p roll-secrets-wrap -p roll-tls -p roll-seal -p roll-crypto -p roll-debug-scan -p roll-region
       -p oci-proto -p packages-control
       -p roll-cli -p rolld)
