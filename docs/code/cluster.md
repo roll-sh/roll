@@ -286,11 +286,15 @@ work through any node, and the cursor order the streams rely on is kept by one w
   the owner's links with close code 1012 and its event streams end like a repo's; daemons
   reconnect (jittered backoff) and land on the new holder, which resumes them from the mirror's
   newest `seq`, and browsers reconnect with `Last-Event-ID`. A command in flight holds the lease's
-  guard like any request, so the handoff waits for its reply (30 s at most).
+  guard for 2 s more at most (`handoff_timeout` / 15), so a machine that answers slowly never turns
+  the owner's other requests away: past that the node the client reached sends it to the new holder
+  with the same id (a daemon runs an id once), where a command waits up to 10 s after the move for
+  its machine to reconnect.
 - The lease isn't released as idle while any of the owner's machines is connected to its holder,
   or while the owner has sandboxes: their reconciler (docs/code/agents.md, "Sandboxes") runs on
   the holder, starts when it takes the lease, and stops when the lease is gone.
-- Tested by `cluster.rs::an_owners_agents_follow_their_lease`.
+- Tested by `cluster.rs::an_owners_agents_follow_their_lease` and
+  `cluster.rs::a_command_waiting_for_its_machine_moves_with_the_lease`.
 - What a bot's turn or a person's own route pushes to a person's stream (their chats, their profile;
   docs/code/bots.md §7.9) goes to the hub of the node that made the change: it's live only while
   that person's `agents:<id>` lease is there, and otherwise read again when their stream reconnects.

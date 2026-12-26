@@ -47,6 +47,8 @@ pub use store::SCHEMA;
 
 /// How long a command waits for the daemon's reply.
 pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long after this node took an owner over a command waits for a machine to reconnect to it.
+const MOVED_WAIT: Duration = Duration::from_secs(10);
 /// Commands waiting to go out on one link.
 const LINK_QUEUE: usize = 1024;
 /// Stream frames waiting to go out on one link. Credit keeps what waits within the streams'
@@ -63,6 +65,8 @@ const OWNER_EVENTS: usize = 4096;
 pub struct Agents {
     links: Mutex<HashMap<String, LinkHandle>>,
     owners: Mutex<HashMap<String, Arc<OwnerHub>>>,
+    /// When this node took each owner's lease: its machines are reconnecting just after.
+    taken: Mutex<HashMap<String, tokio::time::Instant>>,
     /// Commands sent and waiting for their reply, by (machine, command id).
     pending: Mutex<HashMap<(String, String), Pending>>,
     next_conn: AtomicU64,
@@ -392,16 +396,37 @@ impl Agents {
         }
     }
 
+    /// This node holds the owner's lease now.
+    pub(crate) fn took(&self, owner_id: &str) {
+        self.taken.lock().insert(owner_id.to_string(), tokio::time::Instant::now());
+    }
+
+    /// Give a machine that isn't connected until [`MOVED_WAIT`] after its owner moved here: it's
+    /// likely on its way from the node that held it.
+    pub(crate) async fn reconnected(&self, machine_id: &str, owner_id: &str) {
+        let taken = self.taken.lock().get(owner_id).copied();
+        if let Some(until) = taken.map(|t| t + MOVED_WAIT).filter(|t| *t > tokio::time::Instant::now())
+            && !self.online(machine_id)
+        {
+            self.linked(machine_id, None, until).await;
+        }
+    }
+
     /// Close every link of an owner (its lease moved to another node; daemons reconnect there).
+    /// Commands nobody waits for here any more are the next holder's to send.
     pub fn kick_owner(&self, owner_id: &str) {
-        self.links.lock().retain(|_, l| {
+        self.taken.lock().remove(owner_id);
+        let mut moved = std::collections::HashSet::new();
+        self.links.lock().retain(|m, l| {
             if l.owner_id == owner_id {
                 l.close.kick(Kick::Moved);
+                moved.insert(m.clone());
                 false
             } else {
                 true
             }
         });
+        self.pending.lock().retain(|(m, _), p| !moved.contains(m) || p.waiters.iter().any(|w| !w.is_closed()));
     }
 
     /// A daemon's reply: to everyone waiting for that command.

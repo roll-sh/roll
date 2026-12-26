@@ -153,6 +153,7 @@ async fn follow_ownership(code: Weak<Code>, mut rx: mpsc::UnboundedReceiver<Owne
             }
             // Its sandboxes are reconciled here now.
             Ownership::Acquired { key, .. } if key.starts_with(AGENTS_KEY) => {
+                code.agents.took(&key[AGENTS_KEY.len()..]);
                 code.kick_sandboxes(&key[AGENTS_KEY.len()..]);
                 code.wake_automations(&key[AGENTS_KEY.len()..]);
             }
@@ -697,10 +698,20 @@ pub(crate) async fn route(State(code): State<Arc<Code>>, req: Request, next: Nex
     }
     let first_node = roll_cluster::hops(&req) == 0;
     let small = http_body::Body::size_hint(req.body()).exact().is_some_and(|n| n <= RETRY_BODY);
+    // A machine may take 30 s to answer a command. Holding the handoff that long turns away all the
+    // owner's other requests, so past a short grace the command goes to the next holder instead,
+    // with its id: a daemon runs an id once.
+    let grace = is_machine_command(req.uri().path()).then(|| cluster.config().handoff_timeout / 15);
     let local = move |code: Arc<Code>, next: Next| {
         move |req: Request, guard: Guard| async move {
             code.duties.served.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            hold(next.run(req).await, guard)
+            let Some(grace) = grace else { return hold(next.run(req).await, guard) };
+            let ending = guard.ending();
+            tokio::select! {
+                biased;
+                resp = next.run(req) => hold(resp, guard),
+                () = async { ending.await; tokio::time::sleep(grace).await } => roll_cluster::unavailable(Duration::from_millis(50)),
+            }
         }
     };
     if !first_node || !small {
@@ -729,6 +740,11 @@ pub(crate) async fn route(State(code): State<Arc<Code>>, req: Request, next: Nex
         }
         tokio::time::sleep(wait.min(cfg.max_retry_wait).max(Duration::from_millis(20))).await;
     }
+}
+
+/// `POST …/agents/{owner}/machines/{machine}/commands`: its answer is the machine's to give.
+fn is_machine_command(path: &str) -> bool {
+    matches!(path.trim_start_matches('/').split('/').collect::<Vec<_>>()[..], ["v1", "code", "agents", _, "machines", _, "commands"])
 }
 
 /// Request bodies up to this size are kept so the request can be routed again.
