@@ -664,6 +664,8 @@ async fn a_scan_notices_commits_that_are_in_tables_already() {
         tx.load(key(n * 2), Some(noise(n, 100))).await.unwrap();
     }
     tx.commit().await.unwrap();
+    // (Closing alone leaves so little in the log.)
+    db.flush().await.unwrap();
     db.close().await.unwrap();
     drop((db, store));
     let mut waited = 0;
@@ -681,7 +683,6 @@ async fn a_scan_notices_commits_that_are_in_tables_already() {
         tokio::time::sleep(Duration::from_millis(10)).await;
         bucket.faults.lock().latency = Duration::ZERO;
         if reads.is_finished() {
-            eprintln!("DBG {n}: {:?}", store.stats());
             continue;
         }
         waited += 1;
