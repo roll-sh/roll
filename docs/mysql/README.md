@@ -44,6 +44,22 @@ What `mysql-control` decides:
   today's users.
 - Ids, the trash, restoring and usage are as [roll sqlite's](../sqlite/README.md#how-its-put-together).
 
+- **In a cluster** any node greets a client and checks its password; the connection then goes on at the
+  database's owner, the holder of the lease `mysql:db:<id>`. When a database moves, its connections
+  follow at their next command, and the client sees one connection.
+- Behind the edge MySQL's port is 3306 (`ROLL_EDGE_MYSQL`), and only TLS is let in. rolld's own port
+  (`ROLL_MYSQL`, 53306) has none. `ROLL_MYSQL_CACHE_MB` is how much of a node's disk it may use.
+
+- **`KILL` and the process list** (`SHOW PROCESSLIST`) cover the database's connections at the node that
+  serves it, which is all that are in use. One that fell asleep on another node before the database moved
+  isn't listed until its next command brings it over.
+- A client that vanished is noticed within two minutes (TCP keepalive after 60 quiet seconds), and its
+  locks are let go.
+- **Going to sleep**: a session with nothing open is put away 10 seconds after its last command, and a
+  database is let go 5 seconds after its last session was (`mysql_server::Config`, `sleep_after` and
+  `unload_after`). There is no process of its own. Usage is written once a minute: a node that crashes
+  takes up to a minute of it along, which nobody is billed for.
+
 ## Views and stored programs
 
 Views, triggers, procedures and functions are made and run as MySQL does it, and are kept as text beside the
@@ -70,28 +86,107 @@ What differs from MySQL:
 In a release build on the machine below, a trigger that sets a column adds about 10 µs to a row, a function call
 takes 17 µs, and a turn of a `WHILE` loop with one `SET` 17 µs.
 
+## Better on purpose
+
+Where MySQL's answer is a limit of how it is built, and nobody can rely on it:
+
+- `MATCH … AGAINST` finds the rows a transaction itself wrote. MySQL finds them after `COMMIT`.
+- A temporary table can be named twice in a query. MySQL answers 1137, "Can't reopen table".
+
+## Transactions nobody uses
+
+An open transaction keeps its database loaded, and keeps others from changing its tables' definitions. MySQL lets
+it stay until the connection ends (`wait_timeout`, 8 hours). Here the store ends one that no statement has used for
+10 minutes; a statement that runs for longer, sleeps or waits for a lock uses it all the while.
+
+- The next statement gets error 4031 and the connection closes, so that no program goes on in autocommit
+  believing that it is still in its transaction. `ROLLBACK` is what it says, and no error.
+- **A deliberate difference**: with `autocommit = 0`, a transaction that nobody began by name and that only read
+  goes without a word, and the next statement begins another, with a snapshot of its own. Many drivers and pools
+  leave such a transaction open all day after a single `SELECT`: they would get an error for nothing they did,
+  or keep a database awake that nobody uses. It isn't so for `BEGIN` and `START TRANSACTION`, for `SERIALIZABLE`,
+  and where rows, tables or names are locked (`FOR UPDATE`, `FOR SHARE`, `LOCK TABLES`, `GET_LOCK`): whoever asks
+  for those counts on what they saw, and gets the error.
+- `BEGIN` alone holds nothing: the session sleeps and is still in it when it wakes.
+
+## What a node gives away
+
+The rule and the budgets' three bounds are [the shared design's](../databases/README.md#what-a-node-gives-away). Here
+one budget holds everything that clients make the node keep in memory:
+
+| What | Counted |
+| --- | --- |
+| A command | from its first byte until its statement is over |
+| The statement's tree and plan | while it is parsed, by what each token becomes: it is refused before it is there |
+| What it sorts, groups, joins and keeps | in steps of 256 KB; with 32 MB, or when a quarter of the database's part is left, it goes to disk |
+| Rows on their way to a client that reads slowly, cursors' buffers | until they are sent |
+| Variables, prepared statements, names of locks, savepoints | before they are kept |
+| A transaction's changes in memory (8 MB at most, then disk), temporary tables' definitions, warnings | after each statement |
+
+| Budget | Node | Owner | Database | Where |
+| --- | ---: | ---: | ---: | --- |
+| Memory | 2 GiB | 256 MiB | 192 MiB | `mysql_server::Config::memory` |
+| Sleeping sessions, about 1 KB each | 512 MiB | 64 MiB | 32 MiB | `asleep` |
+| Connections, awake or asleep | 50,000 | 5,000 | 5,000 | `connections` |
+| Disk for cursors | 8 GiB | 1 GiB | 1 GiB | `cursors` |
+| Disk for statements | 64 GiB | 24 GiB | 24 GiB | `mysql_engine::WorkOptions::disk` |
+
+rolld sizes them by the node (`Room` in `rolld/src/databases.rs`): with 4 GB the memory is 237 MB for the node and 96 MB for
+an owner or a database.
+
+- Over a bound the statement gets error 1041 (1114 for disk) and the connection goes on. A command that finds no room
+  while it is still coming in ends its connection after the same error.
+- A part of a long text is copied before it is kept, and a small command that came with a large one too: what is counted
+  is what is held.
+- Without a directory for its files an engine doesn't start (`WorkOptions::dir`).
+
 ## What a statement costs
 
 `cargo run --release -p mysql-server --example bench`, on a shared 4 vCPU cloud machine with the client in the same
-process and object storage in memory (26 December 2026). The machine is noisy: a ping alone was 70 µs in one run and
-240 µs in another, so compare within a run, not between them.
+process and object storage in memory (26 December 2026). The machine is noisy: the same point read had a median of 207 µs
+in one run and 450 µs in the next, so compare within a run, not between them.
 
 | Medians of one run | Through the socket | In the engine alone |
 | --- | --- | --- |
-| `COM_PING` | 70 µs | |
-| `SELECT 1 + 1` | 113 µs | 15 µs |
-| a row by its primary key, of 100,000 | 188 µs (3,400/s) | 38 µs, 3 of them the parser |
-| the same prepared | 193 µs | 39 µs: it is parsed and planned again each time |
-| an insert, one connection | 52 ms (20/s) | |
-| inserts, 64 connections | 52 ms (1,100/s) | |
-| an insert, the log without its gap | 0.5 ms | 0.2 ms |
+| `COM_PING` | 73 µs | |
+| `SELECT 1 + 1` | 162 µs | 13 µs |
+| a row by its primary key, of 100,000 | 207 µs (3,200/s) | 33 µs, 3 of them the parser |
+| the same prepared | 267 µs | 40 µs: it is parsed and planned again each time |
+| the same, 16 connections or sessions at once | 1.3 to 2.2 ms (5,600 to 8,900/s) | 46 µs (51,000/s) |
+| an insert, one connection, the first 60 | 0.5 ms | 0.2 ms |
+| inserts, 64 connections, 60 each | 5 ms (10,400/s) | |
 
 A point read's time goes mostly to the network: the server makes one read and one write per statement. Timed inside the
 server in a slower run (430 to 590 µs a read), the statement took 65 to 70 µs, more than alone because the task has just
-been woken, and the write of its answer 80 to 90 µs; the rest was the kernel and the client. An insert's time is the
-log's: at most one upload every 50 ms, which all connections of the node share. Real object storage adds its own time to
-write an object, which isn't in these numbers.
+been woken, and the write of its answer 80 to 90 µs; the rest was the kernel and the client. With 16 connections the
+clients take part of the same four processors.
+
+An insert's time is the log's: a node that was quiet has uploads to spare, which these few used. Afterwards there is
+one upload every 50 ms on average, which all connections of the node share: 52 ms for an insert, measured before the
+log could save uploads up. Real object storage adds its own time to write an object, which isn't in these numbers.
+
+Counting memory, the lease and the account's part of the node costs a point read nothing that shows here: 38 µs in the
+engine before, 33 to 38 after.
+
+### Why a prepared statement is planned each time
+
+It is parsed, bound and planned again with every run's values, which are constants to the planner. Of a prepared
+read by primary key about 36% of the engine's 38 µs is running it, 26% binding and planning, 12% parsing (a sampling
+profile of a release build, 465 samples, so roughly). Keeping the plan would save a third of the engine's time at most,
+and about 7% of what a client waited in the same run (190 µs).
+
+A kept plan has to be right for other values too, and a constant means something in many places here: a date in a
+string, `LIKE`, a list of `IN`, `LIMIT`, a JSON path. Each would be a way to a wrong answer. It would also be memory
+that a sleeping session keeps, or loses. So it isn't done.
+
+Wide statements don't change that. `EXPLAIN` of the 665 SELECTs that fourteen applications' recordings have (Django,
+Laravel, Metabase, WordPress, phpMyAdmin, Connector/J and others, on small tables, the best of five runs each) takes
+0.04 to 0.11 ms in the median of each application, and 1.4 ms at most: 5,900 characters of Connector/J's about
+`information_schema.COLUMNS`. (It was 9.3 ms before the rows of tables nobody asked about were left out.) What would
+reopen it: real statements whose planning alone takes over about 5 ms.
 
 ## Tests
 
-`pnpm test:mysql`. The control plane's are in `mysql-control/tests/api.rs`.
+`pnpm test:mysql`. The control plane's are in `mysql-control/tests/`: `api.rs` (`/v1/mysql`),
+`sql.rs` (clients and the console on the real engine), `cluster.rs` (two nodes) and `idle.rs` (what an
+unused database costs).

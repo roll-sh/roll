@@ -37,7 +37,10 @@ pub struct Insert {
     /// The columns given, by place.
     pub columns: Vec<usize>,
     pub source: Source,
-    /// ON DUPLICATE KEY UPDATE. Slots: the row there is, then the row that would have been.
+    /// Some of VALUES read the row they are of, whose slots are the table's columns.
+    pub reads_row: bool,
+    /// ON DUPLICATE KEY UPDATE. Slots: the row there is, then the row that would have been, then what
+    /// the query answers after `columns`: its tables' columns that are read here.
     pub on_duplicate: Vec<(usize, Given)>,
     pub subqueries: Arc<[Subquery]>,
     /// Of the row, when it goes in through a view.
@@ -53,6 +56,8 @@ struct Destination {
     /// The columns of an INSERT that lists none.
     all: Vec<usize>,
     check: Option<ViewCheck>,
+    /// It is a view, and what the statement does through it is allowed.
+    view: bool,
 }
 
 pub enum Source {
@@ -62,7 +67,10 @@ pub enum Source {
 
 impl Binder<'_> {
     pub fn insert(&mut self, i: &ast::Insert) -> Bound<Insert> {
-        let Destination { table, alias, names, all, check } = self.insert_target(i)?;
+        let more = if i.replace { Privileges::DELETE } else if !i.on_duplicate.is_empty() { Privileges::UPDATE } else { Privileges::NONE };
+        let name = self.name(&i.table)?;
+        self.settings.reader.rights.some_of(&name, Privileges::INSERT | more)?;
+        let Destination { table, alias, names, all, check, view } = self.insert_target(i)?;
         if !i.partitions.is_empty() {
             return Err(Error::new(1747, "PARTITION () clause on non partitioned table").into());
         }
@@ -80,20 +88,45 @@ impl Binder<'_> {
                 out
             }
         };
+        // Through a view more is asked, and was.
+        if !view {
+            let its = columns.iter().map(|c| table.columns[*c].name.as_str());
+            match i.columns.as_ref().is_some_and(|c| !c.is_empty()) {
+                true => its.into_iter().try_for_each(|c| self.settings.reader.rights.column(&name, c, Privileges::INSERT))?,
+                false => self.settings.reader.rights.every_column(&name, its, Privileges::INSERT)?,
+            }
+        }
         let width = table.columns.len();
+        let beside = beside(i, &alias, &names);
         let mut query = match &i.source {
             ast::InsertSource::Query(q) => {
-                let q = self.query(q)?;
-                if q.columns.len() != columns.len() {
+                let mut q = q.clone();
+                if let ast::QueryBody::Select(s) = &mut q.body {
+                    s.items.extend(beside.iter().map(|n| ast::SelectItem::Expr {
+                        expr: ast::Expr { kind: ast::ExprKind::Column(n.clone()), span: n.name.span },
+                        alias: None,
+                        name: n.name.name.clone(),
+                    }));
+                }
+                let q = self.query(&q)?;
+                if q.columns.len() != columns.len() + beside.len() {
                     return Err(wrong_count(1).into());
                 }
                 Some(q)
             }
             ast::InsertSource::Values(_) => None,
         };
-        // VALUES may name the row's own columns (they have their defaults then), which we don't do.
+        self.rereads = true;
         self.blocks.push(Block { clause: "field list", ..Block::default() });
         let bound = (|| -> Bound<_> {
+            let beside: Vec<_> = beside.iter().zip(query.iter().flat_map(|q| &q.columns[columns.len()..]).cloned()).collect();
+            // VALUES may name the row's own columns: those given before are what they were given, the
+            // others have their defaults.
+            self.add_table(&table, alias, Some(table.schema.clone()))?;
+            let asks = self.asks(&name).then_some(name.clone());
+            let row = &mut self.block().tables[0];
+            row.named_as(&names);
+            (row.optional, row.asks) = (true, asks);
             let source = match &i.source {
                 ast::InsertSource::Query(_) => Source::Query(query.take().unwrap()),
                 ast::InsertSource::Values(rows) => {
@@ -109,17 +142,13 @@ impl Binder<'_> {
                 }
             };
             let mut on_duplicate = Vec::new();
+            self.block().tables[0].optional = false;
             if !i.on_duplicate.is_empty() {
-                self.add_table(&table, alias, Some(table.schema.clone()))?;
                 // `VALUES (…) AS new`: the second row by a name of its own.
                 let alias = i.row_alias.as_ref().map_or_else(|| NEW_ROW.to_string(), |a| a.name.name.clone());
                 self.add_table(&table, alias, None)?;
-                for t in &mut self.block().tables {
-                    for (c, n) in t.columns.iter_mut().zip(&names) {
-                        c.name = n.clone().unwrap_or_else(|| "\0".into());
-                    }
-                }
                 let new = self.block().tables.last_mut().unwrap();
+                new.named_as(&names);
                 match &i.row_alias {
                     None => new.columns.iter_mut().for_each(|c| c.joined = true),
                     Some(a) if a.columns.is_empty() => {}
@@ -133,28 +162,50 @@ impl Binder<'_> {
                         }
                     }
                 }
+                for of in beside.chunk_by(|a, b| from(a.0) == from(b.0)) {
+                    let n = of[0].0;
+                    let columns = of.iter().map(|(n, o)| Column {
+                        name: n.name.name.clone(), ty: o.ty.clone(), strength: o.strength, nullable: o.nullable, source: o.source.clone(), hidden: true, joined: n.table.is_some(),
+                    }).collect();
+                    let alias = n.table.as_ref().map_or(BESIDE, |t| &t.name).to_string();
+                    self.add(n.schema.as_ref().map(|s| s.name.clone()), alias, columns)?;
+                }
                 for a in &i.on_duplicate {
-                    on_duplicate.push((place(&names, &a.column)?, self.given(&a.value)?));
+                    let at = place(&names, &a.column)?;
+                    if !view {
+                        self.settings.reader.rights.column(&name, &table.columns[at].name, Privileges::UPDATE)?;
+                    }
+                    on_duplicate.push((at, self.given(&a.value)?));
                 }
             }
             Ok((source, on_duplicate))
         })();
         let b = self.blocks.pop().unwrap();
         let (source, on_duplicate) = bound?;
-        debug_assert!(b.width == 0 || b.width == 2 * width);
+        debug_assert!(b.width == width || b.width >= 2 * width);
         self.all_found()?;
-        Ok(Insert { table, columns, source, on_duplicate, subqueries: b.subqueries.into(), check })
+        // (By another name it may be read: `(SELECT MAX(id) FROM t AS x)`.)
+        if self.reread.iter().any(|(id, alias)| *id == table.id && *alias == table.name) {
+            return Err(reads_target(&table).into());
+        }
+        let reads_row = match &source {
+            Source::Values(rows) => !b.lent.is_empty() || rows.iter().flatten().any(|g| matches!(g, Given::Value(e) if !e.slots().is_empty())),
+            Source::Query(_) => false,
+        };
+        Ok(Insert { table, columns, source, reads_row, on_duplicate, subqueries: b.subqueries.into(), check })
     }
 
     pub fn update(&mut self, u: &ast::Update) -> Bound<Target> {
-        if u.with.is_some() {
-            return Err(Error::unsupported("WITH before UPDATE").into());
+        self.rereads = true;
+        if let Some(w) = &u.with {
+            self.common(w)?;
         }
         let mut set = Vec::with_capacity(u.set.len());
-        let (query, tables) = self.target("UPDATE", &u.tables, &u.filter, &u.order_by, &u.limit, |b| {
+        let (query, tables) = self.target(Privileges::UPDATE, &u.tables, &u.filter, &u.order_by, &u.limit, |b| {
             let mut changed: Vec<Changed> = Vec::new();
             for a in &u.set {
                 let Some((t, c)) = find(b.blocks.last().unwrap(), &a.column, "field list")? else { return Err(unknown_column(&a.column, "field list").into()) };
+                b.may_change(b.blocks.last().unwrap(), t, Some(c), Privileges::UPDATE, &b.settings.reader.rights)?;
                 let given = b.during("field list", Phase::Input, |b| b.given(&a.value))?;
                 let block = b.blocks.last().unwrap();
                 let view = block.tables[t].merged.as_ref().map(|_| t);
@@ -179,10 +230,11 @@ impl Binder<'_> {
     }
 
     pub fn delete(&mut self, d: &ast::Delete) -> Bound<Target> {
-        if d.with.is_some() {
-            return Err(Error::unsupported("WITH before DELETE").into());
+        self.rereads = true;
+        if let Some(w) = &d.with {
+            self.common(w)?;
         }
-        let (query, tables) = self.target("DELETE", &d.from, &d.filter, &d.order_by, &d.limit, |b| {
+        let (query, tables) = self.target(Privileges::DELETE, &d.from, &d.filter, &d.order_by, &d.limit, |b| {
             let block = b.blocks.last().unwrap();
             let mut named = Vec::new();
             if d.targets.is_empty() {
@@ -198,6 +250,7 @@ impl Binder<'_> {
             }
             let mut out = Vec::with_capacity(named.len());
             for t in named {
+                b.may_change(block, t, None, Privileges::DELETE, &b.settings.reader.rights)?;
                 out.push(match &block.tables[t].merged {
                     None => Changed { table: t, view: None },
                     Some(m) if !m.updatable => return Err(not_updatable(&m.name.name, "DELETE").into()),
@@ -213,16 +266,22 @@ impl Binder<'_> {
     }
 
     /// The rows of a join, for the tables of it that `which` names once its FROM is bound.
+    ///
+    /// `wanted` is asked of a table that is alone; of several each is read, and those to change are
+    /// asked about once it is known which they are.
     fn target(
-        &mut self, verb: &str, from: &[ast::TableRef], filter: &Option<ast::Expr>, order: &[ast::OrderItem], limit: &Option<ast::Expr>,
+        &mut self, wanted: Privileges, from: &[ast::TableRef], filter: &Option<ast::Expr>, order: &[ast::OrderItem], limit: &Option<ast::Expr>,
         which: impl FnOnce(&mut Self) -> Bound<Vec<Changed>>,
     ) -> Bound<(Query, Vec<Changing>)> {
         self.blocks.push(Block { clause: "where clause", ..Block::default() });
         let bound = (|| -> Bound<_> {
             let mut f = From::default();
+            if let [ast::TableRef { kind: ast::TableRefKind::Table(_), .. }] = from {
+                self.naming = Naming::Change(wanted);
+            }
             self.changing = true;
             let bound = self.from_clause(from, &mut f);
-            self.changing = false;
+            (self.changing, self.naming) = (false, Naming::Read);
             bound?;
             f.filter.append(&mut self.block().filter);
             let single = f.items.len() == 1;
@@ -244,6 +303,7 @@ impl Binder<'_> {
                 None => None,
             };
 
+            self.place_keys(&mut f.items)?;
             let b = self.block();
             let width = b.width;
             let mut tables = Vec::with_capacity(changed.len());
@@ -255,14 +315,14 @@ impl Binder<'_> {
                 let place = t.first_slot;
                 let of = |i: &&mut Item| matches!(i, Item::Table { first_slot, .. } if *first_slot == place);
                 let Some(Item::Table { table, key_slot, lock, .. }) = f.items.iter_mut().find(of) else {
-                    return Err(not_updatable(&t.alias, verb).into());
+                    return Err(not_updatable(&t.alias, &wanted.text()).into());
                 };
                 // A view's tables were locked with it, by their own names.
                 let alias = if c.view.is_some() { &table.name } else { &t.alias };
                 written.push((Name { schema: table.schema.clone(), name: table.name.clone() }, alias.clone()));
-                (*key_slot, *lock) = (Some(width + n), Some(Lock { exclusive: true, wait: Wait::Yes }));
-                tables.push(Changing { table: table.clone(), first_slot: place, key_slot: width + n, check });
-                b.used.extend(place..place + table.columns.len());
+                let key = *key_slot.get_or_insert(width + n);
+                *lock = Some(Lock { exclusive: true, wait: Wait::Yes });
+                tables.push(Changing { table: table.clone(), first_slot: place, key_slot: key, check });
             }
             for (name, alias) in &written {
                 self.may_use(name, alias, true)?;
@@ -276,12 +336,14 @@ impl Binder<'_> {
             }
             b.width += tables.len();
             f.width = b.width;
-            f.used = std::mem::take(&mut b.used);
-            f.limited = limit.is_some();
+            // Whole rows are changed, and SET may read any of the others.
+            f.used = (0..width).collect();
+            f.limit = limit.as_ref().map(query::wanted);
             f.order = by.iter().map(|o| match o.expr.kind {
                 ExprKind::Slot(n) => Some((n, o.desc)),
                 _ => None,
             }).collect::<Option<_>>().unwrap_or_default();
+            planner::unnest(&mut f, &b.subqueries);
             let planned = planner::join(f);
             if planned.ordered {
                 by.clear();
@@ -292,10 +354,30 @@ impl Binder<'_> {
         let (root, mut tables) = bound?;
         self.all_found()?;
         // Only how many there are counts here: each slot is a column.
-        let column = Output { name: String::new(), ty: Type::new(mysql_types::Kind::Null), nullable: true, source: None };
-        let query = Query { root, width: b.width, columns: vec![column; b.width], subqueries: b.subqueries.into() };
+        let column = Output { name: String::new(), ty: Type::new(mysql_types::Kind::Null), strength: mysql_types::Coercibility::Ignorable, nullable: true, source: None };
+        let query = Query::new(root, b.width, vec![column; b.width], b.subqueries.into());
+        if let Some(t) = tables.iter().find(|t| self.reread.iter().any(|(id, _)| *id == t.table.id)) {
+            return Err(reads_target(&t.table).into());
+        }
         tables.iter_mut().filter_map(|t| t.check.as_mut()).for_each(|c| c.subqueries = query.subqueries.clone());
         Ok((query, tables))
+    }
+
+    /// Whether a relation of a block may be changed, or one of its columns: by `rights`, and what is
+    /// behind a view by the view's definer.
+    fn may_change(&self, b: &Block, t: usize, column: Option<usize>, wanted: Privileges, rights: &Rights) -> Bound<()> {
+        let t = &b.tables[t];
+        // What isn't of the catalog can't be changed, which is said later.
+        let Some(n) = &t.of else { return Ok(()) };
+        match column {
+            Some(c) => rights.column(n, &t.columns[c].name, wanted)?,
+            None => rights.on_table(n, wanted)?,
+        }
+        let Some(m) = &t.merged else { return Ok(()) };
+        for (at, c) in b.made_of(m, column) {
+            self.may_change(b, at, c, wanted, &m.rights).map_err(|_| view::invalid(n))?;
+        }
+        Ok(())
     }
 
     fn given(&mut self, e: &ast::Expr) -> Bound<Given> {
@@ -325,14 +407,14 @@ impl Binder<'_> {
             None => return Err(Fail::Missing(vec![n])),
             Some(None) => return Err(Error::new(1146, format!("Table '{}.{}' doesn't exist", n.schema, n.name)).into()),
             Some(Some(r)) => match &**r {
-                Relation::Table(t) => Arc::new(t.clone()),
+                Relation::Table(t) => t.clone(),
                 Relation::View(v) => return self.insert_through(i, v, n),
                 Relation::Made(..) => return Err(Error::new(1044, format!("Access denied to database '{}'", n.schema)).into()),
             },
         };
         let all = (0..table.columns.len()).filter(|c| !table.columns[*c].invisible).collect();
         let names = table.columns.iter().map(|c| Some(c.name.clone())).collect();
-        Ok(Destination { alias: table.name.clone(), table, names, all, check: None })
+        Ok(Destination { alias: table.name.clone(), table, names, all, check: None, view: false })
     }
 
     fn insert_through(&mut self, i: &ast::Insert, v: &catalog::View, name: Name) -> Bound<Destination> {
@@ -343,6 +425,9 @@ impl Binder<'_> {
         self.changing = false;
         bound?;
         self.all_found()?;
+        if let Some(t) = b.tables.last_mut() {
+            t.of = Some(name.clone());
+        }
         let closed = || Error::new(1471, format!("The target table {} of the INSERT is not insertable-into", name.name));
         let at = b.tables.len().checked_sub(1).ok_or_else(closed)?;
         let bases: Vec<Option<(usize, usize)>> = (0..b.tables[at].columns.len()).map(|c| b.base(at, c)).collect();
@@ -351,6 +436,18 @@ impl Binder<'_> {
         let its = |n: &ast::ColumnName| b.tables[at].columns.iter().position(|c| same_name(&c.name, &n.name.name)).ok_or_else(|| unknown_column(n, "field list"));
         let full = format!("{}.{}", name.schema, name.name);
 
+        let rights = &self.settings.reader.rights;
+        let given = match i.columns.as_ref().filter(|c| !c.is_empty()) {
+            Some(list) => list.iter().map(its).collect::<Result<Vec<_>, _>>()?,
+            None => (0..bases.len()).collect(),
+        };
+        given.into_iter().try_for_each(|c| self.may_change(&b, at, Some(c), Privileges::INSERT, rights))?;
+        if i.replace {
+            self.may_change(&b, at, None, Privileges::DELETE, rights)?;
+        }
+        for a in &i.on_duplicate {
+            self.may_change(&b, at, Some(its(&a.column)?), Privileges::UPDATE, rights)?;
+        }
         // The one table that every column given is of.
         let mut target = None;
         for n in i.columns.iter().flatten() {
@@ -389,7 +486,7 @@ impl Binder<'_> {
         if check.is_some() && (all.len() > 1 || base.first_slot != 0) {
             return Err(Error::unsupported("INSERT through a join view WITH CHECK OPTION").into());
         }
-        Ok(Destination { table, alias: name.name, names, all: listed, check })
+        Ok(Destination { table, alias: name.name, names, all: listed, check, view: true })
     }
 
     fn all_found(&mut self) -> Bound<()> {
@@ -406,6 +503,15 @@ struct Changed {
     view: Option<usize>,
 }
 
+impl Table {
+    /// Its columns as the statement calls them: through a view that has others for some, or none.
+    fn named_as(&mut self, names: &[Option<String>]) {
+        for (c, n) in self.columns.iter_mut().zip(names) {
+            c.name = n.clone().unwrap_or_else(|| "\0".into());
+        }
+    }
+}
+
 fn not_updatable(name: &str, verb: &str) -> Error {
     Error::new(1288, format!("The target table {name} of the {verb} is not updatable"))
 }
@@ -417,6 +523,43 @@ fn place(names: &[Option<String>], name: &ast::ColumnName) -> Bound<usize> {
 
 /// The alias of the new row when it has none: no name can be written so.
 const NEW_ROW: &str = "\0new";
+/// And of the columns of `INSERT … SELECT`'s tables that are named alone.
+const BESIDE: &str = "\0beside";
+
+/// The columns of the SELECT's own tables that ON DUPLICATE KEY UPDATE names, those of a table
+/// together. Groups and distinct rows have none to give.
+fn beside(i: &ast::Insert, alias: &str, names: &[Option<String>]) -> Vec<ast::ColumnName> {
+    let mut out: Vec<ast::ColumnName> = Vec::new();
+    let ast::InsertSource::Query(q) = &i.source else { return out };
+    match &q.body {
+        ast::QueryBody::Select(s) if s.group_by.is_empty() && !s.options.distinct && !s.from.is_empty() => {}
+        _ => return out,
+    }
+    for a in &i.on_duplicate {
+        crate::walk::any(&a.value, &mut |e| {
+            if let ast::ExprKind::Column(n) = &e.kind {
+                let its_own = match &n.table {
+                    Some(t) => t.name == alias,
+                    None => names.iter().flatten().any(|c| same_name(c, &n.name.name)),
+                };
+                if !its_own && !out.iter().any(|o| from(o) == from(n) && same_name(&o.name.name, &n.name.name)) {
+                    out.push(n.clone());
+                }
+            }
+            false
+        });
+    }
+    out.sort_by(|a, b| from(a).cmp(&from(b)));
+    out
+}
+
+fn from(n: &ast::ColumnName) -> (Option<&str>, Option<&str>) {
+    (n.schema.as_ref().map(|s| &*s.name), n.table.as_ref().map(|t| &*t.name))
+}
+
+fn reads_target(t: &catalog::Table) -> Error {
+    Error::new(1093, format!("You can't specify target table '{}' for update in FROM clause", t.name))
+}
 
 fn wrong_count(row: usize) -> Error {
     Error::new(1136, format!("Column count doesn't match value count at row {row}"))

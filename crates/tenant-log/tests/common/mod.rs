@@ -126,6 +126,15 @@ impl Bucket {
     }
 }
 
+/// Also when it fails, or nobody waits for it any more.
+struct OnItsWay<'a>(&'a Bucket, &'a str);
+
+impl Drop for OnItsWay<'_> {
+    fn drop(&mut self) {
+        self.0.creating.lock().remove(self.1);
+    }
+}
+
 fn lost() -> object_store::Error {
     object_store::Error::Generic { store: "test", source: "the network".into() }
 }
@@ -142,6 +151,7 @@ impl ObjectStore for Bucket {
             // What object_store makes of a 409 (client/retry.rs, `RetryError::error`).
             return Err(object_store::Error::AlreadyExists { path: location.to_string(), source: "409 ConditionalRequestConflict".into() });
         }
+        let on_its_way = create.then(|| OnItsWay(self, location.as_ref()));
         if f.speed > 0 {
             tokio::time::sleep(Duration::from_secs_f64(payload.content_length() as f64 / f.speed as f64)).await;
         }
@@ -155,9 +165,7 @@ impl ObjectStore for Bucket {
             self.alive().await;
         }
         let r = self.inner.put_opts(location, payload, opts).await;
-        if create {
-            self.creating.lock().remove(location.as_ref());
-        }
+        drop(on_its_way);
         self.travel().await;
         if self.fails(f.unanswered) {
             return Err(lost());

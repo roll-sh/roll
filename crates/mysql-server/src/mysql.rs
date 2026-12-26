@@ -16,6 +16,8 @@ use std::time::Duration;
 /// roll mysql's databases, all from one store.
 pub struct Mysql {
     pub store: Arc<kv_store::Store>,
+    /// What the statements of all databases work in, in memory and on disk.
+    pub work: Arc<mysql_engine::Work>,
 }
 
 /// A loaded database; the control plane's own queries go straight to the engine in it.
@@ -31,8 +33,15 @@ impl engine::Engine for Mysql {
     type Database = Served;
 
     async fn open(&self, id: &str, connections: Arc<Connections>) -> anyhow::Result<Served> {
+        Served::open(self.store.clone(), self.work.clone(), format!("mysql/{id}"), connections).await
+    }
+}
+
+impl Served {
+    /// Load a tenant of `store`, whose clients' connections here are `connections`.
+    pub async fn open(store: Arc<kv_store::Store>, work: Arc<mysql_engine::Work>, tenant: String, connections: Arc<Connections>) -> anyhow::Result<Served> {
         let server = Arc::new(Others(connections));
-        let options = Options { store: self.store.clone(), tenant: format!("mysql/{id}"), sleepers: Some(server.clone()), room: Some(server) };
+        let options = Options { store, tenant, work, directory: None, sleepers: Some(server.clone()), room: Some(server) };
         Ok(Served(mysql_engine::Engine::open(options).await?))
     }
 }
@@ -68,12 +77,12 @@ impl Sleepers for Others {
 }
 
 impl Room for Others {
-    fn take(&self, n: usize, must: bool) -> bool {
-        self.0.take(n as u64, must)
+    fn hold(&self) -> budget::Hold {
+        self.0.hold()
     }
 
-    fn give(&self, n: usize) {
-        self.0.give(n as u64)
+    fn who(&self) -> budget::Who {
+        self.0.who()
     }
 }
 
@@ -397,6 +406,7 @@ impl Sink for ToClient<'_, '_> {
     }
 
     async fn rows(&mut self, rows: &[Vec<Value>]) -> mysql_types::Result<()> {
+        self.out.given(rows.iter().flatten().map(Value::heap_size).sum());
         for row in rows {
             // A TIMESTAMP comes as a date and time in the session's zone.
             let (columns, zone, as_binary) = (&self.columns, &Zone::utc(), self.out.binary());
@@ -412,6 +422,7 @@ impl Sink for ToClient<'_, '_> {
             })?;
             self.out.room().await.map_err(gone)?;
         }
+        self.out.given(0);
         Ok(())
     }
 

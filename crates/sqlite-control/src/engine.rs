@@ -2,20 +2,28 @@
 //! run by sqlite-worker, let go a few seconds after their last. Nothing is kept for one that isn't
 //! open.
 
+use crate::Address;
 use crate::tokens::{self, Access, Tokens};
+use futures::FutureExt;
 use parking_lot::Mutex;
 use sqlite_server::{Caller, Databases, Refused, Server};
 use sqlite_store::Store;
-use sqlite_worker::{Db, PAGE, Pool, Who};
+use sqlite_worker::{Awake, Db, PAGE, Pool, Who};
 use std::collections::HashMap;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
-use tenant_control::{Catalog, Database, Error, Fut, Result, Usage, Used};
+use tenant_control::{Catalog, Control, Database, Error, Fut, Payer, Result, Usage, Used, count};
 use tenant_log::At;
+use tokio::sync::Notify;
 
 /// How long a database stays open after its last request, unless told otherwise. Waking one takes a
-/// few requests to object storage; keeping one takes a process.
+/// few requests to object storage; keeping one takes little memory once its process ended.
 pub const IDLE: Duration = Duration::from_secs(10);
+/// How long its process stays after its last request, at most: it holds SQLite's memory, and another
+/// is forked in milliseconds.
+const PROCESS_IDLE: Duration = Duration::from_secs(3);
+/// How long a request waits for its database to open.
+const OPENING: Duration = Duration::from_secs(30);
 
 /// One database's place: whoever holds its lock opens or closes it, and others wait.
 type Slot = Arc<tokio::sync::Mutex<Option<Open>>>;
@@ -23,7 +31,20 @@ type Slot = Arc<tokio::sync::Mutex<Option<Open>>>;
 struct Open {
     /// Where its data is. A restore puts the database elsewhere.
     tenant: String,
+    /// Changed for another over the same store when its process ends.
     db: Arc<Db>,
+    /// Told of each request.
+    asked: Arc<Notify>,
+    /// As found when it was opened.
+    payer: Arc<Payer>,
+}
+
+impl Open {
+    /// The database for a request. Until that connected, neither its process nor its store goes.
+    fn ask(&self) -> Result<Awake> {
+        self.asked.notify_one();
+        awake(&self.db)
+    }
 }
 
 pub struct Engine {
@@ -35,17 +56,40 @@ pub struct Engine {
     open: Mutex<HashMap<String, Slot>>,
     idle: Duration,
     pub(crate) cfg: sqlite_server::Config,
+    /// Knows who pays for a database.
+    control: OnceLock<Weak<Control>>,
 }
 
 impl Engine {
     pub fn start(store: Arc<Store>, worker: sqlite_worker::Config, usage: Arc<Usage>, catalog: Catalog, idle: Duration) -> Result<Arc<Self>> {
         let tokens = Tokens::open(catalog)?;
-        Ok(Arc::new_cyclic(|me| Self { me: me.clone(), store, pool: Pool::new(worker), usage, tokens, open: Mutex::default(), idle, cfg: Default::default() }))
+        Ok(Arc::new_cyclic(|me| Self { me: me.clone(), store, pool: Pool::new(worker), usage, tokens, open: Mutex::default(), idle, cfg: Default::default(), control: OnceLock::new() }))
+    }
+
+    pub(crate) fn counts_for(&self, control: &Arc<Control>) {
+        let _ = self.control.set(Arc::downgrade(control));
+    }
+
+    /// Who pays for database `id`. Looked up when it's opened, and by the requests that come before it is.
+    fn payer(&self, id: &str) -> Arc<Payer> {
+        let open = self.open.lock().get(id).cloned();
+        if let Some(p) = open.and_then(|slot| Some(slot.try_lock().ok()?.as_ref()?.payer.clone())) {
+            return p;
+        }
+        match self.control.get().and_then(Weak::upgrade) {
+            Some(c) => Arc::new(c.payer(id)),
+            None => Arc::new(Payer { account: id.to_string(), percent: 100 }),
+        }
     }
 
     /// The data API of every database.
-    pub(crate) fn router(self: &Arc<Self>) -> axum::Router {
-        Server::new(Arc::new(Here(self.clone())), &self.pool, self.cfg.clone()).router()
+    pub(crate) fn router(self: &Arc<Self>, address: &Address) -> axum::Router {
+        Server::new(Arc::new(Here(self.clone(), address.clone())), &self.pool, self.cfg.clone()).router()
+    }
+
+    /// SQLite's processes here, and the one they are forked from.
+    pub fn processes(&self) -> usize {
+        self.pool.running()
     }
 
     /// How many databases are open here.
@@ -63,63 +107,127 @@ impl Engine {
         // The map's and this one.
         if Arc::strong_count(&slot) == 2 && slot.try_lock().is_ok_and(|o| o.is_none()) {
             open.remove(id);
+            // As many as were ever open at once would keep their room.
+            if open.is_empty() {
+                *open = HashMap::new();
+            }
+        }
+        // Before the map is let go: the next to tidy counts whoever still has the place.
+        drop(slot);
+    }
+
+    /// Database `id` if it is open and nobody is opening or closing it. (Whatever puts its data elsewhere
+    /// or deletes it closes it before it's done.)
+    fn ready(&self, id: &str) -> Option<Awake> {
+        let slot = self.open.lock().get(id)?.clone();
+        let place = slot.try_lock().ok()?;
+        place.as_ref()?.ask().ok()
+    }
+
+    /// Database `id`, opened if it isn't. A request that leaves meanwhile, or waited long enough,
+    /// leaves the opening to go on.
+    ///
+    /// It takes an id, not a row of the catalog: whatever a request read there before it waited (for its
+    /// body, for a place) may be over. Where the data is, and whether there is any, is read once the
+    /// database's place is held.
+    pub(crate) async fn db(&self, id: &str) -> Result<Awake> {
+        if let Some(db) = self.ready(id) {
+            return Ok(db);
+        }
+        let Some(me) = self.me.upgrade() else { return Err(Error::Busy("this node is stopping; try again".into())) };
+        let id = id.to_string();
+        match tokio::time::timeout(OPENING, tokio::spawn(async move { me.opened(&id).await })).await {
+            Ok(Ok(opened)) => opened,
+            Ok(Err(e)) => Err(Error::Internal(e.into())),
+            Err(_) => Err(Error::Busy("opening the database takes longer than usual; try again".into())),
         }
     }
 
-    /// Database `d`, opened if it isn't.
-    pub(crate) async fn db(&self, d: &Database) -> Result<Arc<Db>> {
-        let slot = self.slot(&d.id);
+    async fn opened(&self, id: &str) -> Result<Awake> {
+        let slot = self.slot(id);
         let mut place = slot.lock().await;
-        if let Some(o) = place.as_ref().filter(|o| o.tenant == d.tenant) {
-            return Ok(o.db.clone());
+        if let Some(o) = place.as_ref() {
+            return o.ask();
         }
-        // It was restored since.
-        if let Some(old) = place.take() {
-            self.let_go(&d.id, old, true).await;
-        }
-        let opened = match self.store.open(&d.tenant).await {
-            Ok(store) => {
-                let (usage, id) = (self.usage.clone(), d.id.clone());
-                let meter = move |u: sqlite_worker::Used| usage.add(&id, Used { queries: u.queries as i64, rows_read: u.rows_read as i64, rows_written: u.rows_written as i64, ..Default::default() });
-                Db::open_of(&self.pool, Who::new(&d.id, &d.id), store, meter).map_err(|e| Error::Busy(e.to_string()))
-            }
-            Err(e) => Err(stored(e)),
+        let opening = async {
+            let d = self.tokens.catalog().live(id)?;
+            let payer = self.payer(id);
+            let store = self.store.open(&d.tenant).await.map_err(stored)?;
+            let db = self.over(id, &payer, store)?;
+            Ok(Open { tenant: d.tenant, db, asked: Arc::default(), payer })
         };
-        let db = match opened {
-            Ok(db) => db,
+        let opened: Result<Open> = opening.await;
+        let o = match opened {
+            Ok(o) => o,
             Err(e) => {
                 drop(place);
-                self.tidy(&d.id, slot);
+                self.tidy(id, slot);
                 return Err(e);
             }
         };
-        *place = Some(Open { tenant: d.tenant.clone(), db: db.clone() });
+        let (db, asked) = (o.db.clone(), o.ask());
+        *place = Some(o);
+        self.usage.add(id, Used { wakes: 1, ..Default::default() });
         if let Some(me) = self.me.upgrade() {
-            tokio::spawn(me.watch(d.id.clone(), db.clone()));
+            tokio::spawn(me.watch(id.to_string(), db));
         }
-        Ok(db)
+        asked
     }
 
-    /// Close a database once nobody used it for a while, or when it can't go on here.
-    async fn watch(self: Arc<Self>, id: String, db: Arc<Db>) {
+    /// SQL for database `id` over its open `store`. Its process starts with the first request.
+    fn over(&self, id: &str, payer: &Payer, store: sqlite_store::Db) -> Result<Arc<Db>> {
+        let who = Who::new(&payer.account, id).with_percent(payer.percent);
+        let (usage, id) = (self.usage.clone(), id.to_string());
+        let meter = move |u: sqlite_worker::Used| usage.add(&id, Used { queries: count(u.queries), rows_read: count(u.rows_read), rows_written: count(u.rows_written), commits: count(u.commits), ..Default::default() });
+        Db::open_of(&self.pool, who, store, meter).map_err(|e| Error::Busy(e.to_string()))
+    }
+
+    /// Let a database go once nobody uses it, or when it can't go on here: its process first, and
+    /// after [`Engine::idle`] and its merges, which may wait for other databases', its store. A
+    /// request that comes meanwhile is served, and the waiting begins again.
+    async fn watch(self: Arc<Self>, id: String, mut db: Arc<Db>) {
+        let process = PROCESS_IDLE.min(self.idle);
         loop {
-            // Unused for a while, and its layers merged: it goes on answering meanwhile.
-            let unused = async {
-                db.idle(self.idle).await;
-                db.store().settled().await;
-            };
             let lost = tokio::select! {
-                () = unused => false,
+                () = db.idle(process) => false,
                 () = db.store().lost() => true,
             };
             let slot = self.slot(&id);
             let mut place = slot.lock().await;
-            let ours = place.as_ref().is_some_and(|o| Arc::ptr_eq(&o.db, &db));
-            if ours && !lost && !db.try_close() {
+            let Some(o) = place.as_mut().filter(|o| Arc::ptr_eq(&o.db, &db)) else {
+                drop(place);
+                return self.tidy(&id, slot);
+            };
+            if !lost && !db.try_close() {
                 // It is used again.
                 continue;
             }
-            if ours && let Some(o) = place.take() {
+            let next = if lost { None } else { self.over(&id, &o.payer, db.store().clone()).ok() };
+            if let Some(next) = next {
+                (o.db, o.asked) = (next.clone(), Arc::default());
+                let asked = o.asked.clone();
+                drop(place);
+                db = next;
+                let unused = async {
+                    tokio::time::sleep(self.idle - process).await;
+                    db.store().settled().await;
+                };
+                tokio::select! {
+                    () = unused => {}
+                    () = db.store().lost() => {}
+                    () = asked.notified() => continue,
+                }
+                place = slot.lock().await;
+                let ours = place.as_ref().is_some_and(|o| Arc::ptr_eq(&o.db, &db));
+                // (Asked for since: whoever was given it isn't sent away.)
+                if ours && asked.notified().now_or_never().is_none() {
+                    if let Some(o) = place.take() {
+                        self.let_go(&id, o, false).await;
+                    }
+                } else if ours {
+                    continue;
+                }
+            } else if let Some(o) = place.take() {
                 self.let_go(&id, o, lost).await;
             }
             drop(place);
@@ -142,10 +250,15 @@ impl Engine {
     }
 }
 
+fn awake(db: &Arc<Db>) -> Result<Awake> {
+    db.awake().map_err(|e| Error::Busy(e.to_string()))
+}
+
 fn stored(e: sqlite_store::Error) -> Error {
     use sqlite_store::Error as E;
     match e {
         E::OutOfHistory(why) => Error::OutOfHistory(why),
+        E::Unknown => Error::Uncertain(e.to_string()),
         E::Fenced | E::Closed | E::Busy => Error::Busy("the database is moving to another node; try again".into()),
         e => Error::Internal(e.into()),
     }
@@ -162,14 +275,18 @@ impl tenant_control::Engine for Engine {
 
     fn close<'a>(&'a self, id: &'a str) -> Fut<'a, anyhow::Result<()>> {
         Box::pin(async move {
-            if self.is_open(id) {
-                let slot = self.slot(id);
-                let mut place = slot.lock().await;
-                if let Some(o) = place.take() {
-                    self.let_go(id, o, true).await;
-                }
-                drop(place);
-                self.tidy(id, slot);
+            if let Some(me) = self.me.upgrade().filter(|me| me.is_open(id)) {
+                let id = id.to_string();
+                let closed = tokio::spawn(async move {
+                    let slot = me.slot(&id);
+                    let mut place = slot.lock().await;
+                    if let Some(o) = place.take() {
+                        me.let_go(&id, o, true).await;
+                    }
+                    drop(place);
+                    me.tidy(&id, slot);
+                });
+                closed.await?;
             }
             Ok(())
         })
@@ -179,38 +296,62 @@ impl tenant_control::Engine for Engine {
         self.open.lock().contains_key(id)
     }
 
+    fn wake<'a>(&'a self, d: &'a Database) -> Fut<'a, Result<()>> {
+        Box::pin(async move { self.db(&d.id).await.map(drop) })
+    }
+
     fn forget(&self, c: &code_sql::Conn<'_>, id: &str) -> code_sql::Result<()> {
         tokens::forget(c, id)
     }
 }
 
 /// This node's databases as the data API asks for them.
-struct Here(Arc<Engine>);
+struct Here(Arc<Engine>, Address);
 
 #[async_trait::async_trait]
 impl Databases for Here {
-    /// The host is `data`'s to check, on the way here.
-    async fn find(&self, _: Option<&str>, token: Option<&str>) -> Result<Caller, Refused> {
-        let found = self.0.tokens.check(token.ok_or_else(Refused::unauthorized)?).map_err(refused)?;
-        let (d, access) = found.ok_or_else(Refused::unauthorized)?;
-        Ok(Caller { database: Arc::new(One { engine: self.0.clone(), d }), read_only: access != Access::Full })
+    async fn find(&self, host: Option<&str>, token: Option<&str>) -> Result<Caller, Refused> {
+        let token = token.ok_or_else(Refused::unauthorized)?;
+        let (d, access) = self.0.tokens.check(token).map_err(refused)?.ok_or_else(Refused::unauthorized)?;
+        // The host's database is the one that brought the request to this node. Another's token, which
+        // a WebSocket says only here, opens nothing there.
+        if self.1.names(host).is_some_and(|named| named != d.id) {
+            return Err(Refused::unauthorized());
+        }
+        let payer = self.0.payer(&d.id);
+        Ok(Caller { database: Arc::new(One { engine: self.0.clone(), id: d.id, token: token.to_string(), payer }), read_only: access != Access::Full })
     }
 }
 
-/// A database as a request found it in the catalog.
+/// The database a request's token opened when the request began.
 struct One {
     engine: Arc<Engine>,
-    d: Database,
+    id: String,
+    token: String,
+    payer: Arc<Payer>,
 }
 
 #[async_trait::async_trait]
 impl sqlite_server::Database for One {
     fn id(&self) -> &str {
-        &self.d.id
+        &self.id
     }
 
-    async fn open(&self) -> Result<Arc<Db>, Refused> {
-        self.engine.db(&self.d).await.map_err(refused)
+    fn owner(&self) -> &str {
+        &self.payer.account
+    }
+
+    fn percent(&self) -> u8 {
+        self.payer.percent
+    }
+
+    /// Asked right before something runs, which may be long after the request began (its body took a
+    /// while, its stream waited): the token has to be good still.
+    async fn open(&self) -> Result<Awake, Refused> {
+        if !self.engine.tokens.opens(&self.token, &self.id).map_err(refused)? {
+            return Err(Refused::unauthorized());
+        }
+        self.engine.db(&self.id).await.map_err(refused)
     }
 }
 
@@ -218,9 +359,42 @@ fn refused(e: Error) -> Refused {
     use axum::http::StatusCode;
     match e {
         Error::Busy(why) => Refused::new(StatusCode::SERVICE_UNAVAILABLE, "busy", why),
+        // It was deleted just now: a client isn't told that from a token that opens nothing.
+        Error::NotFound(_) | Error::Conflict { .. } => Refused::unauthorized(),
         e => {
             tracing::error!(error = %e, "a database's request failed");
             Refused::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", "something went wrong inside roll; try again")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tokens::NewTokenBody;
+    use tenant_control::Settings;
+
+    /// A WebSocket says its token only once it is at the node its host's database is served by: another
+    /// database's opens nothing there, neither its own nor the host's.
+    #[tokio::test]
+    async fn a_token_opens_only_the_database_that_the_host_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("sqlite.db")), "sqlite_host").unwrap();
+        let catalog = Catalog::open(db, crate::PRODUCT).unwrap();
+        let objects = pg_storage::Objects::new(&pg_storage::StorageConfig::Local(dir.path().join("objects"))).unwrap();
+        let store = Store::start(tenant_log::Log::start("test", objects, Default::default()).await.unwrap(), Default::default()).unwrap();
+        let worker = sqlite_worker::Config::new(sqlite_worker::Program::this().unwrap());
+        let s = crate::Sqlite::new(catalog, store, worker, IDLE, "eu", Address::Domain("sqlite.eu.example".into())).unwrap();
+        let mut made = Vec::new();
+        for name in ["a", "b"] {
+            let d = s.control.create(Settings { name: Some(name.into()), ..Default::default() }).await.unwrap();
+            let token = s.tokens().create(&d.id, NewTokenBody::default()).unwrap().token;
+            made.push((d.id, token));
+        }
+        let here = Here(s.engine.clone(), Address::Domain("sqlite.eu.example".into()));
+        let host = |i: usize| format!("{}.sqlite.eu.example:443", made[i].0.to_uppercase());
+        assert_eq!(here.find(Some(&host(0)), Some(&made[0].1)).await.ok().unwrap().database.id(), made[0].0);
+        assert_eq!(here.find(Some(&host(0)), Some(&made[1].1)).await.err().unwrap().code, "unauthorized");
+        assert_eq!(s.engine.open_now(), 0);
     }
 }

@@ -377,6 +377,8 @@ pub struct Users {
     /// Everybody's password; [`PASSWORD`] if there is none.
     pub password: Mutex<Option<String>>,
     pub max_connections: Mutex<Option<u32>>,
+    /// Who pays for whatever database is asked for.
+    pub owner: Mutex<Option<String>>,
 }
 
 impl Catalog for Users {
@@ -385,7 +387,8 @@ impl Catalog for Users {
         let known = db.starts_with("my-") && ["app", "reader"].contains(&user) && !self.gone.lock().iter().any(|g| g == user);
         let secret = Secret::digests(self.password.lock().as_deref().unwrap_or(PASSWORD));
         let max_connections = self.max_connections.lock().unwrap_or(20_000);
-        Box::pin(async move { Ok(known.then_some(Account { secret, read_only: user == "reader", max_connections })) })
+        let who = self.owner.lock().as_ref().map(|o| budget::Who::new(o, db));
+        Box::pin(async move { Ok(known.then_some(Account { secret, read_only: user == "reader", who, max_connections })) })
     }
 }
 
@@ -394,6 +397,11 @@ pub struct Server {
     pub counts: Arc<Counts>,
     pub users: Arc<Users>,
     pub addr: SocketAddr,
+}
+
+/// So many bytes, for whoever comes first.
+pub fn bytes(n: usize) -> budget::Share {
+    budget::Share { node: n, owner: n, database: n }
 }
 
 /// Sleep soon, so that tests needn't wait.

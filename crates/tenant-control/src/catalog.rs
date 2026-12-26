@@ -54,7 +54,8 @@ CREATE INDEX IF NOT EXISTS databases_parent ON databases (parent_id, created_ms)
 CREATE INDEX IF NOT EXISTS databases_purge ON databases (purge_ms);
 CREATE TABLE IF NOT EXISTS usage_days (
   id TEXT NOT NULL, day INTEGER NOT NULL, queries INTEGER NOT NULL, rows_read INTEGER NOT NULL,
-  rows_written INTEGER NOT NULL, stored_bytes INTEGER NOT NULL, PRIMARY KEY (id, day)
+  rows_written INTEGER NOT NULL, commits INTEGER NOT NULL, wakes INTEGER NOT NULL, stored_bytes INTEGER NOT NULL,
+  PRIMARY KEY (id, day)
 );
 CREATE TABLE IF NOT EXISTS jobs (name TEXT PRIMARY KEY, at_ms INTEGER NOT NULL);
 ";
@@ -162,6 +163,23 @@ impl Catalog {
         Ok((out, after.map(|(ms, id)| format!("{ms}.{id}"))))
     }
 
+    /// [`Catalog::list`] of these databases only (a project's).
+    pub fn list_of(&self, ids: &[String], p: &Page, limit: usize, keep: impl Fn(&Database) -> bool) -> Result<(Vec<Database>, Option<String>)> {
+        let after = p.after.as_deref().map(parse_cursor).transpose()?;
+        let q = p.q.as_deref().unwrap_or_default().to_lowercase();
+        let mut found = Vec::new();
+        for part in ids.chunks(200) {
+            let marks: Vec<String> = (1..=part.len()).map(|i| format!("?{i}")).collect();
+            found.extend(self.db.query(&format!("SELECT {COLS} FROM databases WHERE id IN ({})", marks.join(", ")), part, database)?);
+        }
+        found.retain(|d| d.deleted_ms.is_some() == p.deleted && (d.name.to_lowercase().contains(&q) || d.id == q) && after.as_ref().is_none_or(|a| (d.created_ms, &d.id) < (a.0, &a.1)) && keep(d));
+        found.sort_by(|a, b| (b.created_ms, &b.id).cmp(&(a.created_ms, &a.id)));
+        found.dedup_by(|a, b| a.id == b.id);
+        let next = (found.len() > limit).then(|| cursor(&found[limit - 1]));
+        found.truncate(limit);
+        Ok((found, next))
+    }
+
     fn batch(&self, p: &Page, after: Option<&(i64, String)>, n: usize) -> Result<Vec<Database>> {
         let mut sql = format!("SELECT {COLS} FROM databases WHERE deleted_ms IS {}NULL", if p.deleted { "NOT " } else { "" });
         let mut args: Vec<code_sql::Value> = Vec::new();
@@ -257,12 +275,13 @@ impl Catalog {
                 }
                 // A day without a size of its own starts from the last one known.
                 c.execute(
-                    "INSERT INTO usage_days (id, day, queries, rows_read, rows_written, stored_bytes)
-                     VALUES (?1, ?2, ?3, ?4, ?5, COALESCE(?6, (SELECT u.stored_bytes FROM usage_days u WHERE u.id = ?1 AND u.day < ?2 ORDER BY u.day DESC LIMIT 1), 0))
+                    "INSERT INTO usage_days (id, day, queries, rows_read, rows_written, commits, wakes, stored_bytes)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?7, ?8, COALESCE(?6, (SELECT u.stored_bytes FROM usage_days u WHERE u.id = ?1 AND u.day < ?2 ORDER BY u.day DESC LIMIT 1), 0))
                      ON CONFLICT (id, day) DO UPDATE SET queries = usage_days.queries + excluded.queries,
                        rows_read = usage_days.rows_read + excluded.rows_read, rows_written = usage_days.rows_written + excluded.rows_written,
+                       commits = usage_days.commits + excluded.commits, wakes = usage_days.wakes + excluded.wakes,
                        stored_bytes = COALESCE(?6, usage_days.stored_bytes)",
-                    params![id, day, u.queries, u.rows_read, u.rows_written, u.stored_bytes],
+                    params![id, day, u.queries, u.rows_read, u.rows_written, u.stored_bytes, u.commits, u.wakes],
                 )?;
             }
             Ok::<_, code_sql::Error>(())
@@ -274,32 +293,53 @@ impl Catalog {
     /// it was, which says what it stored when the first began.
     pub(crate) fn days(&self, id: &str, from: i64) -> Result<Vec<Day>> {
         Ok(self.db.query(
-            "SELECT day, queries, rows_read, rows_written, stored_bytes FROM usage_days
+            "SELECT day, queries, rows_read, rows_written, commits, wakes, stored_bytes FROM usage_days
              WHERE id = ?1 AND day >= COALESCE((SELECT MAX(b.day) FROM usage_days b WHERE b.id = ?1 AND b.day < ?2), ?2) ORDER BY day",
             params![id, from],
-            |r| Ok(Day { day: r.get(0)?, queries: r.get(1)?, rows_read: r.get(2)?, rows_written: r.get(3)?, stored_bytes: r.get(4)? }),
+            |r| Ok(Day { day: r.get(0)?, queries: r.get(1)?, rows_read: r.get(2)?, rows_written: r.get(3)?, commits: r.get(4)?, wakes: r.get(5)?, stored_bytes: r.get(6)? }),
         )?)
     }
 
     /// Whether garbage may be left to collect: something was written or purged since the last
-    /// collection, or shortly before it (its objects were in quarantine then). Never true again
-    /// once nothing has been for two days.
+    /// collection, once a day at most; or the last one said that it's time.
     pub(crate) fn garbage_due(&self) -> Result<bool> {
-        const EVERY_MS: i64 = 6 * 3_600_000;
+        const EVERY_MS: i64 = DAY_MS;
         let at = |name: &str| Ok::<i64, code_sql::Error>(self.db.query_row("SELECT at_ms FROM jobs WHERE name = ?1", [name], |r| r.get(0)).optional()?.unwrap_or(0));
-        let (written, collected) = (at("written")?, at("garbage")?);
-        Ok(written > 0 && written + 2 * DAY_MS > collected && collected + EVERY_MS < now_ms())
+        let (written, collected, next) = (at("written")?, at("garbage")?, at("garbage_next")?);
+        Ok(written > collected && collected + EVERY_MS < now_ms() || next > 0 && next < now_ms())
     }
 
-    pub(crate) fn mark(&self, job: &str) -> Result<()> {
-        self.db.write(|c| mark(c, job))?;
+    /// A collection that began at `began` ended, and has more to do at `next_ms`.
+    pub(crate) fn collected(&self, began: i64, next_ms: Option<i64>) -> Result<()> {
+        self.db.write(|c| {
+            c.execute("DELETE FROM jobs WHERE name IN ('garbage_next', 'garbage_stopped')", params![])?;
+            mark_at(c, "garbage", began)?;
+            next_ms.map_or(Ok(()), |at| mark_at(c, "garbage_next", at.max(began + DAY_MS / 4)))
+        })?;
         Ok(())
     }
+
+    /// It stopped, and will until somebody has looked (docs/databases/garbage.md).
+    pub(crate) fn garbage_stopped(&self) -> Result<()> {
+        self.db.execute("INSERT INTO jobs (name, at_ms) VALUES ('garbage_stopped', ?1) ON CONFLICT (name) DO NOTHING", params![now_ms()])?;
+        Ok(())
+    }
+
+    /// Since when garbage collection has been stopped (Unix ms): for whoever runs roll, until it's
+    /// put right.
+    pub fn garbage_stopped_ms(&self) -> Result<Option<i64>> {
+        Ok(self.db.query_row("SELECT at_ms FROM jobs WHERE name = 'garbage_stopped'", params![], |r| r.get(0)).optional()?)
+    }
+
 }
 
 /// `written`: a database was; `garbage`: it was collected.
 fn mark(c: &code_sql::Conn<'_>, job: &str) -> code_sql::Result<()> {
-    c.execute("INSERT INTO jobs (name, at_ms) VALUES (?1, ?2) ON CONFLICT (name) DO UPDATE SET at_ms = excluded.at_ms", params![job, now_ms()])?;
+    mark_at(c, job, now_ms())
+}
+
+fn mark_at(c: &code_sql::Conn<'_>, job: &str, at_ms: i64) -> code_sql::Result<()> {
+    c.execute("INSERT INTO jobs (name, at_ms) VALUES (?1, ?2) ON CONFLICT (name) DO UPDATE SET at_ms = excluded.at_ms", params![job, at_ms])?;
     Ok(())
 }
 

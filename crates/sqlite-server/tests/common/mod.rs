@@ -2,12 +2,12 @@
 #![allow(dead_code)]
 
 #[path = "../../../sqlite-worker/tests/common/mod.rs"]
-mod storage;
+pub mod storage;
 
 use sqlite_server::*;
 use sqlite_worker::store::Db as Store;
 use storage::bucket::Bucket;
-use sqlite_worker::{Db, Pool, Program, Who};
+use sqlite_worker::{Awake, Db, Pool, Program, Who};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -21,6 +21,7 @@ pub struct Node {
     /// Requests asked about, and a token that was revoked.
     pub asked: AtomicUsize,
     pub revoked: parking_lot::Mutex<Option<String>>,
+    pub intake: std::sync::OnceLock<Arc<Intake>>,
 }
 
 /// A database, which goes to sleep as sqlite-control makes it.
@@ -31,6 +32,8 @@ pub struct One {
     open: Arc<tokio::sync::Mutex<Option<Arc<Db>>>>,
     pub read: Arc<AtomicU64>,
     pub written: Arc<AtomicU64>,
+    /// The number of the lease that this node has.
+    pub lease: std::sync::atomic::AtomicI64,
 }
 
 impl One {
@@ -45,10 +48,14 @@ impl Database for One {
         self.id
     }
 
-    async fn open(&self) -> Result<Arc<Db>, Refused> {
+    fn lease(&self) -> Option<i64> {
+        Some(self.lease.load(Relaxed)).filter(|n| *n > 0)
+    }
+
+    async fn open(&self) -> Result<Awake, Refused> {
         let mut open = self.open.lock().await;
         if let Some(db) = &*open {
-            return Ok(db.clone());
+            return Ok(db.awake()?);
         }
         let (read, written) = (self.read.clone(), self.written.clone());
         let meter = move |u: sqlite_worker::Used| {
@@ -57,17 +64,19 @@ impl Database for One {
         };
         let db = Db::open_of(&self.pool, Who::new(self.id, self.id), self.store.clone(), meter)?;
         *open = Some(db.clone());
+        let awake = db.awake()?;
         let (slot, it) = (self.open.clone(), db.clone());
         tokio::spawn(async move {
             loop {
                 it.idle(Duration::from_millis(300)).await;
+                let mut open = slot.lock().await;
                 if it.try_close() {
-                    *slot.lock().await = None;
+                    *open = None;
                     return;
                 }
             }
         });
-        Ok(db)
+        Ok(awake)
     }
 }
 
@@ -95,11 +104,13 @@ pub async fn start(change: impl FnOnce(&mut Config)) -> (Arc<Node>, SocketAddr) 
     let bucket = storage::new_bucket(Duration::from_millis(3));
     let store = storage::node(&bucket).await;
     let (first, second) = (storage::create(&store, "sqlite/a").await, storage::create(&store, "sqlite/b").await);
-    let one = |id, store| Arc::new(One { id, store, pool: pool.clone(), open: Arc::default(), read: Arc::default(), written: Arc::default() });
-    let node = Arc::new(Node { a: one("a", first), b: one("b", second), bucket, pool: pool.clone(), asked: AtomicUsize::new(0), revoked: Default::default() });
+    let one = |id, store| Arc::new(One { id, store, pool: pool.clone(), open: Arc::default(), read: Arc::default(), written: Arc::default(), lease: 1.into() });
+    let node = Arc::new(Node { a: one("a", first), b: one("b", second), bucket, pool: pool.clone(), asked: AtomicUsize::new(0), revoked: Default::default(), intake: Default::default() });
     let mut cfg = Config::default();
     change(&mut cfg);
-    let router = Server::new(node.clone(), &pool, cfg).router();
+    let server = Server::new(node.clone(), &pool, cfg);
+    let _ = node.intake.set(server.intake().clone());
+    let router = server.router();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let at = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, router).await });

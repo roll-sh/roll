@@ -16,17 +16,35 @@ pub struct Used {
     pub queries: i64,
     pub rows_read: i64,
     pub rows_written: i64,
+    pub commits: i64,
+    /// Times it was opened from object storage.
+    pub wakes: i64,
     /// Its data now, when it's known.
     pub size_bytes: Option<i64>,
     /// What it stores that no other database shares (its history too), when it's known.
     pub stored_bytes: Option<i64>,
 }
 
+/// The most of anything that is counted at a time: far more than a node does in a minute, and a day
+/// of such minutes fits the catalog's 64 bits.
+const MOST: i64 = 1 << 50;
+
+/// A count of somebody else's as it is kept: SQLite's processes aren't believed.
+pub fn count(n: u64) -> i64 {
+    n.min(MOST as u64) as i64
+}
+
 impl Used {
     fn add(&mut self, o: Used) {
-        self.queries += o.queries;
-        self.rows_read += o.rows_read;
-        self.rows_written += o.rows_written;
+        for (mine, more) in [
+            (&mut self.queries, o.queries),
+            (&mut self.rows_read, o.rows_read),
+            (&mut self.rows_written, o.rows_written),
+            (&mut self.commits, o.commits),
+            (&mut self.wakes, o.wakes),
+        ] {
+            *mine = mine.saturating_add(more).clamp(0, MOST);
+        }
         self.size_bytes = o.size_bytes.or(self.size_bytes);
         self.stored_bytes = o.stored_bytes.or(self.stored_bytes);
     }
@@ -54,7 +72,11 @@ impl Usage {
         let mut p = self.pending.lock();
         match p.used.get_mut(id) {
             Some(u) => u.add(used),
-            None => drop(p.used.insert(id.to_string(), used)),
+            None => {
+                let mut u = Used::default();
+                u.add(used);
+                p.used.insert(id.to_string(), u);
+            }
         }
         if !std::mem::replace(&mut p.timer, true) {
             let me = self.clone();
@@ -74,17 +96,21 @@ impl Usage {
 
     /// Write what was counted. What can't be written is kept for the next time.
     pub async fn flush(self: &Arc<Self>) {
-        let used: Vec<(String, Used)> = self.pending.lock().used.drain().collect();
+        // (Taken, not drained: that would keep room for as many as there ever were.)
+        let used: Vec<(String, Used)> = std::mem::take(&mut self.pending.lock().used).into_iter().collect();
         if used.is_empty() {
             return;
         }
         let me = self.clone();
         let written = tokio::task::spawn_blocking(move || {
             for part in used.chunks(500) {
-                if let Err(e) = me.catalog.record(part) {
-                    tracing::warn!(error = %e, databases = part.len(), "counting what databases did failed; trying again in a minute");
+                if me.catalog.record(part).is_err() {
+                    // Each by itself: what is wrong with one is no reason to lose count of the others.
+                    let left: Vec<_> = part.iter().filter_map(|one| Some((one, me.catalog.record(std::slice::from_ref(one)).err()?))).collect();
+                    let Some((_, e)) = left.first() else { continue };
+                    tracing::warn!(error = %e, databases = left.len(), "counting what databases did failed; trying again in a minute");
                     let mut p = me.pending.lock();
-                    for (id, u) in part {
+                    for ((id, u), _) in left {
                         // Counted since: the sizes there are newer.
                         let mut u = *u;
                         if let Some(newer) = p.used.get(id) {
@@ -114,6 +140,8 @@ pub struct Day {
     pub queries: i64,
     pub rows_read: i64,
     pub rows_written: i64,
+    pub commits: i64,
+    pub wakes: i64,
     /// At its end, and until the next day it was used.
     pub stored_bytes: i64,
 }
@@ -125,6 +153,8 @@ pub struct Totals {
     pub queries: i64,
     pub rows_read: i64,
     pub rows_written: i64,
+    pub commits: i64,
+    pub wakes: i64,
     pub storage_bytes: i64,
     pub by_day: Vec<DayView>,
     pub cost: Cost,
@@ -136,6 +166,8 @@ pub struct DayView {
     pub queries: i64,
     pub rows_read: i64,
     pub rows_written: i64,
+    pub commits: i64,
+    pub wakes: i64,
 }
 
 #[derive(Debug, Serialize)]
@@ -158,7 +190,7 @@ impl Usage {
 fn totals(id: &str, days: i64, used: &[Day], now_ms: i64) -> Totals {
     let from = now_ms.div_euclid(DAY_MS) - days + 1;
     let within: Vec<&Day> = used.iter().filter(|d| d.day >= from).collect();
-    let sum = |f: fn(&Day) -> i64| within.iter().map(|d| f(d)).sum::<i64>();
+    let sum = |f: fn(&Day) -> i64| within.iter().map(|d| f(d)).fold(0, i64::saturating_add);
     let (rows_read, rows_written) = (sum(|d| d.rows_read), sum(|d| d.rows_written));
     // What it stored after a day of use stays stored until the next one.
     let mut byte_ms = 0f64;
@@ -176,8 +208,10 @@ fn totals(id: &str, days: i64, used: &[Day], now_ms: i64) -> Totals {
         queries: sum(|d| d.queries),
         rows_read,
         rows_written,
+        commits: sum(|d| d.commits),
+        wakes: sum(|d| d.wakes),
         storage_bytes: used.last().map_or(0, |d| d.stored_bytes),
-        by_day: within.iter().map(|d| DayView { day: date(d.day), queries: d.queries, rows_read: d.rows_read, rows_written: d.rows_written }).collect(),
+        by_day: within.iter().map(|d| DayView { day: date(d.day), queries: d.queries, rows_read: d.rows_read, rows_written: d.rows_written, commits: d.commits, wakes: d.wakes }).collect(),
         cost: Cost { storage_usd, rows_read_usd, rows_written_usd, total_usd: storage_usd + rows_read_usd + rows_written_usd },
     }
 }
@@ -201,7 +235,7 @@ mod tests {
     #[test]
     fn storage_is_paid_between_days_of_use_and_only_within_the_window() {
         assert_eq!((date(0), date(11_016), date(20_813)), ("1970-01-01".into(), "2000-02-29".into(), "2026-12-26".into()));
-        let day = |day, stored_bytes| Day { day, queries: 1, rows_read: 2_000_000, rows_written: 1_000_000, stored_bytes };
+        let day = |day, stored_bytes| Day { day, queries: 1, rows_read: 2_000_000, rows_written: 1_000_000, commits: 3, wakes: 1, stored_bytes };
         // Now is the end of day 99, the window its last 10 days. Used before it with 3 GB, on day 95 with 1 GB.
         let t = totals("sq-a", 10, &[day(50, 3_000_000_000), day(95, 1_000_000_000)], 100 * DAY_MS - 1);
         assert_eq!((t.queries, t.rows_written, t.by_day.len(), t.storage_bytes), (1, 1_000_000, 1, 1_000_000_000));

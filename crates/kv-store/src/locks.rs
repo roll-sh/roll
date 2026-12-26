@@ -154,7 +154,7 @@ pub struct Locks {
     next_wait: u64,
     /// The waits to look at again when a transaction lets go.
     blocked_on: HashMap<TxId, Vec<u64>>,
-    /// Row locks and stretches held by all, and how many there may be.
+    /// Bytes of the row locks and stretches held by all, and how many there may be.
     held: usize,
     max_held: usize,
     gone: bool,
@@ -162,6 +162,18 @@ pub struct Locks {
     spilled: Vec<TxId>,
     /// Counts what `spilled` didn't say before.
     spills: u64,
+}
+
+/// What a lock takes in memory beside its key.
+const ROW: usize = 150;
+const STRETCH: usize = 200;
+
+fn row_bytes(key: &Bytes) -> usize {
+    key.len() + ROW
+}
+
+fn stretch_bytes(from: &Cut, to: &Cut) -> usize {
+    from.0.len() + to.0.len() + STRETCH
 }
 
 fn row_conflict(a: LockMode, b: LockMode) -> bool {
@@ -415,7 +427,7 @@ impl Locks {
         let Some(h) = row.holders.iter_mut().find(|h| h.0 == tx) else {
             row.holders.push((tx, mode));
             o.rows.push(key.clone());
-            self.held += 1;
+            self.held += row_bytes(key);
             return true;
         };
         h.1 = h.1.max(mode);
@@ -431,12 +443,10 @@ impl Locks {
             self.rangers.push(tx);
         }
         let ranges = &mut o.ranges[usize::from(mode == LockMode::Exclusive)];
-        self.held -= ranges.len();
         if let Some((f, t)) = ranges.range(..=&from).next_back()
             && *t >= from
         {
             if *t >= to {
-                self.held += ranges.len();
                 return;
             }
             from = f.clone();
@@ -444,10 +454,11 @@ impl Locks {
         while let Some((f, t)) = ranges.range((Bound::Included(&from), Bound::Included(&to))).next() {
             let (f, t) = (f.clone(), t.clone());
             ranges.remove(&f);
+            self.held -= stretch_bytes(&f, &t);
             to = to.max(t);
         }
+        self.held += stretch_bytes(&from, &to);
         ranges.insert(from, to);
-        self.held += ranges.len();
     }
 
     /// The first (`last`: the last) key in `from..to` that another transaction has written.
@@ -493,7 +504,7 @@ impl Locks {
         let Some(row) = self.rows.get_mut(key) else { return };
         let Some(i) = row.holders.iter().position(|h| h.0 == tx) else { return };
         row.holders.remove(i);
-        self.held -= 1;
+        self.held -= row_bytes(key);
         if let Some(o) = self.owners.get_mut(&tx)
             && let Some(i) = o.rows.iter().rposition(|k| k == key)
         {
@@ -513,7 +524,7 @@ impl Locks {
             self.spilled.push(tx);
         }
         let Some(o) = self.owners.get_mut(&tx) else { return };
-        let (rows, before) = (&mut self.rows, o.rows.len());
+        let (rows, held) = (&mut self.rows, &mut self.held);
         o.rows.retain(|k| {
             let Some(r) = rows.get_mut(k) else { return false };
             if !keys.contains(k) || r.writer != Some(tx) || !r.queue.is_empty() {
@@ -521,12 +532,12 @@ impl Locks {
             }
             r.holders.retain(|h| h.0 != tx);
             r.writer = None;
+            *held -= row_bytes(k);
             if r.holders.is_empty() {
                 rows.remove(k);
             }
             false
         });
-        self.held -= before - o.rows.len();
     }
 
     /// `tx` wrote `key`, as was found on disk: its lock, for others to wait for.
@@ -542,7 +553,8 @@ impl Locks {
         self.unwait(tx);
         self.spilled.retain(|t| *t != tx);
         let Some(o) = self.owners.remove(&tx) else { return };
-        self.held -= o.rows.len() + o.ranges.iter().map(BTreeMap::len).sum::<usize>();
+        self.held -= o.rows.iter().map(row_bytes).sum::<usize>();
+        self.held -= o.ranges.iter().flatten().map(|(f, t)| stretch_bytes(f, t)).sum::<usize>();
         for k in &o.rows {
             if let Some(r) = self.rows.get_mut(k) {
                 r.holders.retain(|h| h.0 != tx);

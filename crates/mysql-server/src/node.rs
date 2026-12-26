@@ -3,8 +3,9 @@
 use crate::engine::{Database, Engine};
 use crate::io::Io;
 use crate::logins::Logins;
-use crate::peers::{ByDatabase, Limits, Why};
-use crate::scratch::Scratch;
+use crate::peers::{Budgets, ByDatabase, Why};
+use crate::scratch::{BLOCK, Scratch};
+use budget::{Budget, Share, Who};
 use futures::StreamExt;
 use futures::future::BoxFuture;
 use mysql_proto::auth::Secret;
@@ -13,7 +14,7 @@ use std::collections::HashMap;
 use std::ops::Deref;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
@@ -30,8 +31,8 @@ pub struct Config {
     pub sleep_after: Duration,
     /// A database unloads this long after its last session went to sleep.
     pub unload_after: Duration,
-    /// The longest a connection may stay without a command, whatever its `wait_timeout` says (Rails
-    /// asks for 25 days): one that holds a lock keeps its database loaded.
+    /// The longest a connection whose session can't sleep may stay without a command, whatever its
+    /// `wait_timeout` says (Rails asks for 25 days): it holds a lock, and with it the database loaded.
     pub max_wait: Duration,
     /// For everything up to the password.
     pub handshake_timeout: Duration,
@@ -44,21 +45,22 @@ pub struct Config {
     pub grace: Duration,
     /// Idle connections of a stopping node close over this long, so that not all come back at once.
     pub spread: Duration,
-    /// The rows one database's open cursors may hold on this node's disk.
-    pub cursor_bytes: u64,
-    /// What the sleeping sessions of one database may hold in this node's memory (variables, prepared
-    /// statements); the connection of one that goes over it closes.
-    pub asleep_bytes: u64,
-    /// What the connections of one database may hold in this node's memory: commands until their
-    /// statement is over, parameters sent ahead, cursors' buffers, and what sessions keep (variables,
-    /// prepared statements, locks' names), awake or asleep.
-    pub memory_bytes: u64,
-    /// The rows all cursors of the node may hold on its disk. One database takes no more of it than
-    /// it leaves free.
-    pub scratch_bytes: u64,
+    /// Bytes of the node's memory for whatever clients can make it hold: commands until their statement
+    /// is over and what the engine works with for them, parameters sent ahead, rows on their way, and
+    /// what awake sessions keep (variables, prepared statements, locks' names). It may be one that
+    /// others count in too: roll sqlite, say.
+    pub memory: Arc<Budget>,
+    /// Bytes of the node's memory for sleeping sessions; the connection of one that finds no room closes.
+    pub asleep: Share,
+    /// Bytes of the node's disk for open cursors' rows.
+    pub cursors: Share,
+    /// Connections, awake or asleep. (Besides, a user has a limit of its own: `Account::max_connections`.)
+    pub connections: Share,
     /// Where the file they are in goes (it has no name, and ends with the process).
     pub scratch: PathBuf,
 }
+
+const MB: usize = 1 << 20;
 
 impl Default for Config {
     fn default() -> Self {
@@ -75,10 +77,10 @@ impl Default for Config {
             max_handshakes_each: 64,
             grace: Duration::from_secs(10),
             spread: Duration::from_secs(2),
-            cursor_bytes: 1 << 30,
-            asleep_bytes: 64 << 20,
-            memory_bytes: 256 << 20,
-            scratch_bytes: 8 << 30,
+            memory: Budget::new(Share { node: 2048 * MB, owner: 256 * MB, database: 192 * MB }),
+            asleep: Share { node: 512 * MB, owner: 64 * MB, database: 32 * MB },
+            cursors: Share { node: 8192 * MB, owner: 1024 * MB, database: 1024 * MB },
+            connections: Share { node: 50_000, owner: 5000, database: 5000 },
             scratch: std::env::temp_dir(),
         }
     }
@@ -89,6 +91,9 @@ impl Default for Config {
 pub struct Account {
     pub secret: Secret,
     pub read_only: bool,
+    /// The database and whoever pays for it: all of theirs share an owner's part of the node. `None`:
+    /// it is its own.
+    pub who: Option<Who>,
     /// Connections its database may have on one node.
     pub max_connections: u32,
 }
@@ -120,6 +125,11 @@ pub enum Refused {
 pub trait Tenure: Send + Sync + 'static {
     /// Resolves when the database must leave this node.
     fn ending(&self) -> BoxFuture<'static, ()>;
+
+    /// Whether it is this node's still, without a break since it was claimed; also while it is being
+    /// handed over. Asked before anything is sent to a client: another node may have newer commits
+    /// otherwise. So it looks only at what is in memory.
+    fn holds(&self) -> bool;
 }
 
 /// Why a database couldn't be opened.
@@ -148,6 +158,7 @@ pub struct Lease<E: Engine> {
     slot: Arc<Slot<E>>,
     db: Arc<E::Database>,
     leaving: CancellationToken,
+    tenure: Option<Weak<dyn Tenure>>,
 }
 
 impl<E: Engine> Deref for Lease<E> {
@@ -161,6 +172,11 @@ impl<E: Engine> Lease<E> {
     /// Resolves when the database is about to leave this node.
     pub async fn leaving(&self) {
         self.leaving.cancelled().await
+    }
+
+    /// The database's stay here, which is over once this can't be upgraded. `None`: nobody else serves it.
+    pub(crate) fn tenure(&self) -> Option<Weak<dyn Tenure>> {
+        self.tenure.clone()
     }
 }
 
@@ -195,7 +211,7 @@ enum State<E: Engine> {
     New,
     Open {
         db: Arc<E::Database>,
-        tenure: Option<Box<dyn Tenure>>,
+        tenure: Option<Arc<dyn Tenure>>,
         /// It is on its way to another node: nobody new uses it here.
         leaving: CancellationToken,
         /// Ends whoever watches over it.
@@ -232,8 +248,13 @@ impl<E: Engine> Node<E> {
     pub fn new(cfg: Config, catalog: Arc<dyn Catalog>, engine: E) -> Arc<Node<E>> {
         Arc::new(Node {
             logins: Logins::new(cfg.max_handshakes, cfg.max_handshakes_each),
-            disk: Arc::new(Scratch::new(cfg.scratch.clone(), cfg.scratch_bytes)),
-            peers: Arc::new(ByDatabase::new(Limits { memory: cfg.memory_bytes, asleep: cfg.asleep_bytes, cursors: cfg.cursor_bytes })),
+            disk: Arc::new(Scratch::new(cfg.scratch.clone())),
+            peers: Arc::new(ByDatabase::new(Budgets {
+                memory: cfg.memory.clone(),
+                asleep: Budget::new(cfg.asleep),
+                cursors: Budget::new(Share { node: cfg.cursors.node / BLOCK, owner: cfg.cursors.owner / BLOCK, database: cfg.cursors.database / BLOCK }),
+                connections: Budget::new(cfg.connections),
+            })),
             cfg,
             engine,
             catalog,
@@ -259,7 +280,7 @@ impl<E: Engine> Node<E> {
             let slot = self.loaded.lock().entry(id.to_string()).or_insert_with(|| Arc::new(Slot { id: id.to_string(), state: tokio::sync::Mutex::new(State::New), uses: AtomicUsize::new(0), released: Mutex::new(Instant::now()) })).clone();
             let state = slot.state.lock().await;
             match &*state {
-                State::Open { db, leaving, .. } if !leaving.is_cancelled() => return Ok(self.lease(&slot, db, leaving)),
+                State::Open { db, leaving, tenure, .. } if !leaving.is_cancelled() => return Ok(self.lease(&slot, db, leaving, tenure.as_ref())),
                 State::Open { .. } => {
                     // Moving away. Once it is gone, ask where it is now.
                     drop(state);
@@ -282,9 +303,9 @@ impl<E: Engine> Node<E> {
         }
     }
 
-    fn lease(self: &Arc<Self>, slot: &Arc<Slot<E>>, db: &Arc<E::Database>, leaving: &CancellationToken) -> Lease<E> {
+    fn lease(self: &Arc<Self>, slot: &Arc<Slot<E>>, db: &Arc<E::Database>, leaving: &CancellationToken, tenure: Option<&Arc<dyn Tenure>>) -> Lease<E> {
         slot.uses.fetch_add(1, Ordering::SeqCst);
-        Lease { node: self.clone(), slot: slot.clone(), db: db.clone(), leaving: leaving.clone() }
+        Lease { node: self.clone(), slot: slot.clone(), db: db.clone(), leaving: leaving.clone(), tenure: tenure.map(Arc::downgrade) }
     }
 
     /// Load the database of a new slot. `None`: somebody else did, or the slot is over.
@@ -295,14 +316,14 @@ impl<E: Engine> Node<E> {
         }
         let began = Instant::now();
         let opened = async {
-            let tenure = match self.owner.get() {
-                Some(o) => Some(o.claim(&slot.id).await.map_err(|e| match e {
+            let tenure: Option<Arc<dyn Tenure>> = match self.owner.get() {
+                Some(o) => Some(Arc::from(o.claim(&slot.id).await.map_err(|e| match e {
                     Refused::Elsewhere(node) => OpenError::Elsewhere(node),
                     Refused::Moving => OpenError::Moving,
-                })?),
+                })?)),
                 None => None,
             };
-            let db = self.engine.open(&slot.id, self.peers.of(&slot.id)).await.map_err(OpenError::Failed)?;
+            let db = self.engine.open(&slot.id, self.peers.of(&slot.id, None)).await.map_err(OpenError::Failed)?;
             Ok((Arc::new(db), tenure))
         }
         .await;
@@ -317,9 +338,11 @@ impl<E: Engine> Node<E> {
         tracing::info!(db = slot.id, ms = began.elapsed().as_millis() as u64, "mysql: database loaded");
         let (leaving, closed) = (CancellationToken::new(), CancellationToken::new());
         let ending = tenure.as_ref().map(|t| t.ending());
-        let lease = self.lease(slot, &db, &leaving);
+        let lease = self.lease(slot, &db, &leaving, tenure.as_ref());
         let (node, watched, watching, done) = (self.clone(), slot.clone(), Arc::downgrade(&db), closed.clone());
+        let weak = tenure.as_ref().map(Arc::downgrade);
         *state = State::Open { db, tenure, leaving: leaving.clone(), closed };
+        let tenure = weak;
         tokio::spawn(async move {
             let Some(db) = watching.upgrade() else { return };
             let ending = async {
@@ -329,10 +352,12 @@ impl<E: Engine> Node<E> {
                 }
             };
             tokio::select! {
+                // In this order: an unload looks to `lost` like a takeover, from when it begins.
+                biased;
                 _ = done.cancelled() => {}
                 _ = ending => {
                     drop(db);
-                    node.move_away(&watched, leaving).await
+                    node.move_away(&watched, leaving, tenure).await
                 }
                 _ = db.lost() => {
                     tracing::warn!(db = watched.id, "mysql: another node took the database over");
@@ -363,7 +388,9 @@ impl<E: Engine> Node<E> {
         }
         let State::Open { db, tenure, closed, .. } = std::mem::replace(&mut *state, State::Over) else { return false };
         closed.cancel();
-        if how != Close::Lost
+        // Another node may have opened it already: what this one wrote now would throw that one out.
+        let ours = how != Close::Lost && tenure.as_ref().is_none_or(|t| t.holds());
+        if ours
             && let Err(e) = db.close().await
         {
             // What it acknowledged is in the log: the next to open it reads it there.
@@ -377,10 +404,15 @@ impl<E: Engine> Node<E> {
     }
 
     /// The database goes to another node: its sessions sleep (they wake there), what is open may
-    /// end within `grace`, and the rest is closed.
-    async fn move_away(&self, slot: &Arc<Slot<E>>, leaving: CancellationToken) {
+    /// end within `grace`, and the rest is closed. Without waiting, if it is another node's already.
+    async fn move_away(&self, slot: &Arc<Slot<E>>, leaving: CancellationToken, tenure: Option<Weak<dyn Tenure>>) {
         leaving.cancel();
-        if !unused(slot, self.cfg.grace).await {
+        let ours = || tenure.as_ref().is_none_or(|t| t.upgrade().is_some_and(|t| t.holds()));
+        let until = Instant::now() + self.cfg.grace;
+        while slot.uses.load(Ordering::SeqCst) > 0 && ours() && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        if slot.uses.load(Ordering::SeqCst) > 0 {
             self.disconnect_awake(&slot.id, Why::Shutdown);
             unused(slot, Duration::from_secs(5)).await;
         }

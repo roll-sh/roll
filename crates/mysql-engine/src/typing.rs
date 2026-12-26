@@ -29,6 +29,11 @@ pub fn column(slot: usize, ty: Type, nullable: bool) -> Expr {
     Expr { kind: ExprKind::Slot(slot), ty, nullable, strength }
 }
 
+/// How much the collation of a column of this type weighs.
+pub fn strength(ty: &Type) -> Coercibility {
+    Arg::of(ty.clone()).coercibility
+}
+
 /// An expression of this type and no more known about it.
 pub fn of(kind: ExprKind, ty: Type, nullable: bool) -> Expr {
     Expr { kind, ..column(0, ty, nullable) }
@@ -40,6 +45,26 @@ pub fn truth(kind: ExprKind, nullable: bool) -> Expr {
 
 pub fn charset(name: &str) -> Result<Charset> {
     Charset::by_name(name)
+}
+
+/// Texts can be joined so (the result has no collation of its own), and not compared: 1267 of two, 1270
+/// of three, 1271 of more.
+fn clash(texts: &[(Collation, Coercibility)], what: &str) -> Error {
+    let name = |c: Coercibility| match c {
+        Coercibility::Explicit => "EXPLICIT",
+        Coercibility::None => "NONE",
+        Coercibility::Implicit => "IMPLICIT",
+        Coercibility::System => "SYSCONST",
+        Coercibility::Literal => "COERCIBLE",
+        Coercibility::Numeric => "NUMERIC",
+        Coercibility::Ignorable => "IGNORABLE",
+    };
+    let shown: Vec<String> = texts.iter().map(|t| format!("({},{})", t.0.name(), name(t.1))).collect();
+    match &shown[..] {
+        [a, b] => Error::new(1267, format!("Illegal mix of collations {a} and {b} for operation '{what}'")),
+        [_, _, _] => Error::new(1270, format!("Illegal mix of collations {} for operation '{what}'", shown.join(", "))),
+        _ => Error::new(1271, format!("Illegal mix of collations for operation '{what}'")),
+    }
 }
 
 fn arg(e: &Expr) -> Arg {
@@ -91,12 +116,15 @@ impl Typing<'_> {
 
     /// The collation texts are compared in. Numbers and dates never clash: only two texts need one.
     fn common(self, all: &[&Expr], what: &str) -> Result<Collation> {
+        let texts: Vec<_> = all.iter().filter(|e| e.strength < Coercibility::Numeric).map(|e| (cast::text_collation(&e.ty, self.env), e.strength)).collect();
         let mut found: Option<(Collation, Coercibility)> = None;
-        for e in all.iter().filter(|e| e.strength < Coercibility::Numeric) {
-            let its = (cast::text_collation(&e.ty, self.env), e.strength);
+        for its in &texts {
             found = Some(match found {
-                None => its,
-                Some(c) => mix(c, its, what)?,
+                None => *its,
+                Some(c) => match mix(c, *its, what) {
+                    Ok(both) if both.1 != Coercibility::None => both,
+                    _ => return Err(clash(&texts, what)),
+                },
             });
         }
         Ok(found.map_or(self.env.collation, |c| c.0))
@@ -156,6 +184,7 @@ impl Typing<'_> {
 
     pub fn in_list(self, a: Expr, list: Vec<Expr>) -> Result<Expr> {
         let nullable = a.nullable || list.iter().any(|e| e.nullable);
+        self.common(&std::iter::once(&a).chain(&list).collect::<Vec<_>>(), " IN ")?;
         let list = list.into_iter().map(|b| self.by(&a, &b, " IN ").map(|by| (b, by))).collect::<Result<_>>()?;
         Ok(truth(ExprKind::In(Box::new(a), list), nullable))
     }
@@ -177,6 +206,7 @@ impl Typing<'_> {
         let kind = match operand {
             None => ExprKind::Case { whens, otherwise },
             Some(o) => {
+                self.common(&std::iter::once(&o).chain(whens.iter().map(|(w, _)| w)).collect::<Vec<_>>(), "case")?;
                 let whens = whens.into_iter().map(|(w, r)| self.by(&o, &w, "case").map(|by| (w, by, r))).collect::<Result<_>>()?;
                 ExprKind::Switch { operand: Box::new(o), whens, otherwise }
             }
@@ -329,6 +359,11 @@ impl Typing<'_> {
             AggregateFunc::JsonArrayAgg => K::JsonArray,
             AggregateFunc::JsonObjectAgg => K::JsonObject,
         };
+        if let ([a], K::Min | K::Max) = (args, kind) {
+            if a.ty.is_string() && a.strength == Coercibility::None {
+                return Err(clash(&[(a.ty.collation, a.strength); 2], if matches!(func, AggregateFunc::Min) { "min" } else { "max" }));
+            }
+        }
         let args: Vec<Arg> = args.iter().map(arg).collect();
         let separator = separator.map(String::from_utf8_lossy);
         mysql_types::agg::Aggregate::new(kind, &args, separator.as_deref(), self.env)
