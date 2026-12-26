@@ -127,9 +127,9 @@ async fn wake(s3: &Arc<S3>, pages: &[u32]) -> (Db, Duration) {
     (db, start.elapsed())
 }
 
-/// Reading the manifest and taking the database over are two round trips. A small database has
-/// all its pages by then, and a larger one what was read first the last time; any other page of it
-/// is one more.
+/// Reading the manifest is a round trip. A small database has all its pages by then; for a larger
+/// one what was read first in the last session that wrote comes with the next, and any other page of
+/// it is one more.
 #[tokio::test(start_paused = true)]
 async fn a_wake_up_reads_what_it_needs() {
     let s3 = S3::new(TRIP);
@@ -150,11 +150,32 @@ async fn a_wake_up_reads_what_it_needs() {
     db.snapshot().unwrap().read(&[77]).await.unwrap();
     s3.take();
     db.close().await.unwrap();
-    assert_eq!(s3.take()[2], 1, "a session that only read writes the manifest once");
+    assert_eq!(s3.take()[2], 0, "a session that only read writes nothing");
 
     let (db, took) = wake(&s3, &[1, 4321, 77]).await;
-    assert!(took < TRIP * 5 / 2, "{took:?}");
+    assert!(took < TRIP * 9 / 2, "{took:?}");
     db.close().await.unwrap();
+}
+
+/// What most databases do most of the time.
+#[tokio::test(start_paused = true)]
+async fn a_wake_writes_once_for_a_commit_and_never_for_reads() {
+    let s3 = S3::new(TRIP);
+    let (store, db) = fresh(&s3, "rest", StoreConfig::default()).await;
+    db.close().await.unwrap();
+    for i in 1..=5u32 {
+        s3.take();
+        let db = store.open("sqlite/a").await.unwrap();
+        commit(&db, [(i, image(i as u8))], i).await;
+        db.close().await.unwrap();
+        let [gets, _, puts, _] = s3.take();
+        assert_eq!((gets, puts), (1, 1), "wake {i}");
+    }
+    let db = store.open("sqlite/a").await.unwrap();
+    assert_eq!(db.snapshot().unwrap().read(&[3]).await.unwrap()[0], image(3));
+    db.close().await.unwrap();
+    let [gets, _, puts, _] = s3.take();
+    assert_eq!((gets, puts), (1, 0));
 }
 
 /// A scan doesn't pay a round trip for each block.

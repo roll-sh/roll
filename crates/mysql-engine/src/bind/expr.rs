@@ -1,7 +1,7 @@
 //! Expressions.
 
 use super::*;
-use crate::catalog::ProgramKind;
+use crate::catalog::{DefaultValue, ProgramKind};
 use crate::plan::{self, Compare, Order, StoredCall};
 use crate::userlocks::LockCall;
 use crate::{typing, walk};
@@ -11,6 +11,17 @@ use mysql_types::func::Volatility;
 use mysql_types::{Charset, Collation, Decimal, Kind, Value};
 
 impl Binder<'_> {
+    /// An expression of no table and no subquery; `None` when it has one.
+    pub fn alone(&mut self, e: &ast::Expr) -> Bound<Option<Expr>> {
+        self.blocks.push(Block { clause: "field list", ..Block::default() });
+        let bound = self.expr(e);
+        let b = self.blocks.pop().unwrap();
+        match std::mem::take(&mut self.missing) {
+            names if names.is_empty() => Ok(Some(bound?).filter(|_| b.subqueries.is_empty())),
+            names => Err(Fail::Missing(names)),
+        }
+    }
+
     pub(super) fn exprs(&mut self, list: &[ast::Expr]) -> Bound<Vec<Expr>> {
         list.iter().map(|e| self.expr(e)).collect()
     }
@@ -45,6 +56,7 @@ impl Binder<'_> {
                 typing::of(ExprKind::UserVar(name), ty, true)
             }
             A::AssignUserVar { name, value } => {
+                self.note(e.span, 1287, "Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.");
                 let v = self.expr(value)?;
                 self.varying += 1;
                 Expr { ty: v.ty.clone(), nullable: v.nullable, strength: v.strength, kind: ExprKind::AssignUserVar(name.name.to_lowercase(), Box::new(v)) }
@@ -145,6 +157,10 @@ impl Binder<'_> {
             A::Cast { array: true, .. } => return Err(Error::unsupported("CAST-ing data to array of values").into()),
             A::Cast { at_zone: Some(_), .. } => return Err(Error::unsupported("AT TIME ZONE").into()),
             A::Cast { expr, ty, .. } => {
+                let (text, from) = self.settings.text;
+                if text.get(e.span.start.saturating_sub(from) as usize..).is_some_and(|t| t.len() > 6 && t[..6].eq_ignore_ascii_case(b"binary")) {
+                    self.note(e.span, 1287, "'BINARY expr' is deprecated and will be removed in a future release. Please use CAST instead");
+                }
                 let a = self.expr(expr)?;
                 self.types.cast(a, self.types.cast_type(ty)?)?
             }
@@ -202,15 +218,115 @@ impl Binder<'_> {
                 self.types.call("weight_string", vec![a])?
             }
             A::WeightString { .. } => return Err(Error::unsupported("WEIGHT_STRING with AS").into()),
-            A::Match { .. } => return Err(Error::unsupported("MATCH ... AGAINST").into()),
-            A::JsonValue(_) => return Err(Error::unsupported("JSON_VALUE").into()),
-            A::Values(name) => self.new_row(name)?,
-            A::Default(_) => return Err(Error::unsupported("DEFAULT() here").into()),
+            A::Match { columns, against, mode } => self.matching(columns, against, *mode)?,
+            A::JsonValue(j) => self.json_value(j)?,
+            A::Values(name) => {
+                self.note(e.span, 1287, "'VALUES function' is deprecated and will be removed in a future release. Please use an alias (INSERT INTO ... VALUES (...) AS alias) and replace VALUES(col) in the ON DUPLICATE KEY UPDATE clause with alias.col instead");
+                self.new_row(name)?
+            }
+            A::Default(Some(name)) => self.default_of(name)?,
+            A::Default(None) => return Err(Error::unsupported("DEFAULT here").into()),
 
-            A::Func { name, args } => self.function(name, args)?,
+            A::Func { name, args } => {
+                if name.schema.is_none() && name.name.name.eq_ignore_ascii_case("found_rows") {
+                    self.note(e.span, 1287, "FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.");
+                }
+                if name.schema.is_none() && name.name.name.eq_ignore_ascii_case("grouping") {
+                    return self.grouping(args);
+                }
+                self.function(name, args)?
+            }
             A::Aggregate(a) => self.aggregate(a)?,
             A::Window(w) => self.window_call(w)?,
         })
+    }
+
+    /// `GROUPING(a, b)`: which of WITH ROLLUP's keys a row sums over.
+    fn grouping(&mut self, args: &[ast::Expr]) -> Bound<Expr> {
+        let b = self.block();
+        if b.phase != Phase::Group || !b.rollup {
+            return Err(Error::new(1111, "Invalid use of group function").into());
+        }
+        let mut keys = Vec::with_capacity(args.len());
+        for (n, a) in args.iter().enumerate() {
+            let key = self.during("field list", Phase::Input, |s| s.expr(a))?;
+            let Some(at) = self.block().keys.iter().position(|k| *k == key) else {
+                return Err(Error::new(3602, format!("Argument #{} of GROUPING function is not in GROUP BY", n + 1)).into());
+            };
+            keys.push(at);
+        }
+        if keys.is_empty() || keys.len() > 64 {
+            return Err(Error::new(1582, "Incorrect parameter count in the call to native function 'grouping'").into());
+        }
+        let ty = Type::new(Kind::BigInt);
+        let b = self.block();
+        let made = plan::Aggregate { func: None, grouping: keys, distinct: false, args: vec![], order: vec![], separator: vec![], ty: ty.clone() };
+        let n = b.keys.len() + b.aggregate(made);
+        Ok(typing::column(n, ty, false))
+    }
+
+    /// `MATCH (columns) AGAINST (text)`
+    fn matching(&mut self, columns: &[ast::ColumnName], against: &ast::Expr, mode: ast::MatchMode) -> Bound<Expr> {
+        let clause = self.block().clause;
+        let text = self.during(clause, Phase::Input, |s| s.expr(against))?;
+        if text.any(&mut |e| matches!(e.kind, ExprKind::Slot(_) | ExprKind::Outer(..) | ExprKind::Scalar(_))) {
+            return Err(Error::new(1210, "Incorrect arguments to AGAINST").into());
+        }
+        let none = || Error::new(1191, "Can't find FULLTEXT index matching the column list");
+        let b = self.blocks.last().unwrap();
+        let mut at = None;
+        let mut asked = Vec::with_capacity(columns.len());
+        for c in columns {
+            let (t, n) = find(b, c, clause)?.ok_or_else(|| unknown_column(c, clause))?;
+            let source = b.tables[t].columns[n].source.as_ref().filter(|_| at.is_none_or(|a| a == t)).ok_or_else(none)?;
+            at = Some(t);
+            asked.push(source.table.columns[source.column].id);
+        }
+        let t = &b.tables[at.ok_or_else(none)?];
+        let table = t.columns[0].source.as_ref().ok_or_else(none)?.table.clone();
+        let its = |i: &crate::catalog::Index| {
+            i.kind == crate::catalog::IndexKind::FullText && i.parts.len() == asked.len() && i.parts.iter().all(|p| asked.contains(&p.column))
+        };
+        let index = table.indexes.iter().position(its).ok_or_else(none)?;
+        let search = Arc::new(crate::fulltext::Search { table, first_slot: t.first_slot, index, against: text, mode });
+        let b = self.block();
+        let search = match b.searches.iter().find(|s| **s == search) {
+            Some(s) => s.clone(),
+            None => {
+                b.searches.push(search.clone());
+                search
+            }
+        };
+        let key = *b.row_keys.entry(search.first_slot).or_insert_with(|| {
+            b.width += 1;
+            b.width - 1
+        });
+        let key = typing::column(key, Type::varchar(3072, Collation::BINARY), true);
+        let ty = Type::double();
+        let rank = typing::of(ExprKind::Match(Box::new(key), search), ty.clone(), false);
+        if b.phase != Phase::Group {
+            return Ok(rank);
+        }
+        let first = plan::Aggregate { func: None, grouping: vec![], distinct: false, args: vec![rank], order: vec![], separator: vec![], ty: ty.clone() };
+        let n = b.keys.len() + b.aggregate(first);
+        Ok(typing::column(n, ty, true))
+    }
+
+    /// `DEFAULT(column)`
+    fn default_of(&mut self, name: &ast::ColumnName) -> Bound<Expr> {
+        self.column(name)?;
+        let Some(s) = self.source(name) else { return Err(Error::unsupported("DEFAULT() of this column").into()) };
+        let c = &s.table.columns[s.column];
+        let ty = c.ty.to_type()?;
+        let mut env = self.types.env.clone();
+        let value = match &c.default {
+            Some(DefaultValue::Text { .. }) => crate::dml::text_default(c, &ty, &mut env)?,
+            Some(DefaultValue::Expr(_)) => return Err(Error::new(3773, "DEFAULT function cannot be used with default value expressions").into()),
+            Some(DefaultValue::Null | DefaultValue::Now(_)) => Value::Null,
+            None if c.nullable => Value::Null,
+            None => return Err(Error::new(1364, format!("Field '{}' doesn't have a default value", c.name)).into()),
+        };
+        Ok(typing::of(ExprKind::Const(value), ty, true))
     }
 
     /// NOT, and what the server makes of it: the comparison turned round has the same NULLs.
@@ -236,7 +352,8 @@ impl Binder<'_> {
             Err(missing) => return Err(missing),
         };
         let at = self.block().keys.iter().position(|k| *k == input);
-        Ok(at.map(|n| Expr { kind: ExprKind::Slot(n), ..input }))
+        let nullable = input.nullable || self.block().rollup;
+        Ok(at.map(|n| Expr { kind: ExprKind::Slot(n), nullable, ..input }))
     }
 
     pub(super) fn literal(&self, l: &Literal) -> Bound<Expr> {
@@ -338,9 +455,10 @@ impl Binder<'_> {
         let columns = query.columns.clone();
         let me = self.blocks.len() - 1;
         let once = !reads.contains(&me) && self.varying == before;
+        let free = reads.is_empty();
         let b = self.block();
         b.reads.extend(reads.into_iter().filter(|r| *r < me));
-        b.subqueries.push(Subquery { query: Arc::new(query), once });
+        b.subqueries.push(Subquery { query: Arc::new(query), once, free });
         Ok((b.subqueries.len() - 1, columns))
     }
 
@@ -399,7 +517,8 @@ impl Binder<'_> {
             return Err(Error::new(1111, "Invalid use of group function").into());
         }
         let clause = self.block().clause;
-        let (args, order) = self.during(clause, Phase::Input, |s| {
+        self.block().collecting = true;
+        let bound = self.during(clause, Phase::Input, |s| {
             let mut args = s.exprs(&a.args)?;
             // The least and the greatest ENUM or SET are those of their texts.
             if matches!(a.func, AggregateFunc::Min | AggregateFunc::Max) {
@@ -407,7 +526,9 @@ impl Binder<'_> {
             }
             let order = a.order_by.iter().map(|o| Ok(Order { expr: s.expr(&o.expr)?, desc: o.desc })).collect::<Bound<Vec<_>>>()?;
             Ok((args, order))
-        })?;
+        });
+        self.block().collecting = false;
+        let (args, order) = bound?;
         // `(SELECT SUM(outer.a))` sums the outer query's rows, not this one's.
         let reads = |f: fn(&ExprKind) -> bool| args.iter().any(|a| a.any(&mut |e| f(&e.kind)));
         if reads(|k| matches!(k, ExprKind::Outer(..))) && !reads(|k| matches!(k, ExprKind::Slot(_))) {
@@ -418,7 +539,7 @@ impl Binder<'_> {
         let separator = a.separator.clone().unwrap_or_else(|| b",".to_vec());
         // Twice the same value changes nothing in these.
         let distinct = a.distinct && !matches!(a.func, AggregateFunc::Min | AggregateFunc::Max);
-        let made = plan::Aggregate { func: Some(plan::Collect(std::sync::Arc::new(func))), distinct, args, order, separator, ty: ty.clone() };
+        let made = plan::Aggregate { func: Some(plan::Collect(std::sync::Arc::new(func))), grouping: vec![], distinct, args, order, separator, ty: ty.clone() };
         let b = self.block();
         let n = b.keys.len() + b.aggregate(made);
         Ok(typing::column(n, ty, nullable))

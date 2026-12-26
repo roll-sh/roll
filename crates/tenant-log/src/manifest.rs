@@ -8,6 +8,7 @@ use base64::Engine;
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use futures::{StreamExt, TryStreamExt};
+use parking_lot::Mutex;
 use pg_storage::{ObjectVersion, Objects};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -39,6 +40,15 @@ pub fn manifest_key(id: &str) -> String {
 /// A key of the log's own for `id`. The extension says what it holds, garbage collection goes by it.
 pub fn own_key(id: &str, ext: &str) -> String {
     format!("{TENANTS}{id}/h/{:x}-{:016x}.{ext}", now_ms(), rand::random::<u64>())
+}
+
+/// When the object of this key was about to be written, by its name.
+pub fn made_ms(key: &str) -> Option<i64> {
+    let (_, dir, name) = parse_key(key)?;
+    let mut parts = name.rsplitn(4, '-');
+    // `<kind>-<ms>-<random>-<n>`, or the log's own `<ms>-<random>.<extension>`.
+    let ms = if dir == "h" { name.split('-').next()? } else { parts.nth(2)? };
+    i64::from_str_radix(ms, 16).ok()
 }
 
 /// `child` was made from `parent`: who may share the parent's objects.
@@ -73,8 +83,22 @@ pub enum Place {
     Object { key: String, raw: u64 },
     /// A segment, shared with other tenants. Only while the tenant is open, or crashed.
     Segment { log: String, seq: u64, at: Span },
+    /// Nowhere yet: what a commit adds, until it's settled.
+    #[serde(skip)]
+    Memory,
     /// An object that lists pieces of the level below (0: objects of frames).
     Index { key: String, level: u32 },
+}
+
+impl std::fmt::Display for Place {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Place::Inline { raw, .. } => write!(f, "the manifest ({raw} bytes)"),
+            Place::Object { key, .. } | Place::Index { key, .. } => write!(f, "{key}"),
+            Place::Segment { log, seq, .. } => write!(f, "{}", segment::segment_key(log, *seq)),
+            Place::Memory => write!(f, "memory"),
+        }
+    }
 }
 
 /// Consecutive frames.
@@ -121,8 +145,14 @@ impl std::fmt::Debug for Kept {
 }
 
 impl Piece {
-    fn segment(&self) -> bool {
-        matches!(self.place, Place::Segment { .. })
+    fn loose(&self) -> bool {
+        matches!(self.place, Place::Segment { .. } | Place::Memory)
+    }
+
+    /// Frames about to be stored.
+    pub fn waiting(b: &segment::Batch) -> Self {
+        let kept = Kept::new(&b.raw, &Default::default(), usize::MAX);
+        Self { first: b.first, last: b.last, ms: b.ms, bytes: b.raw.len() as u64, place: Place::Memory, kept }
     }
 
     fn key(&self) -> Option<&String> {
@@ -143,13 +173,13 @@ impl Piece {
                 let packed = objects.get_range(&key, at.offset..at.offset + at.packed).await?.with_context(|| format!("{key} is missing"))?;
                 at.cut(&packed)?
             }
-            Place::Index { key, .. } => anyhow::bail!("{key} holds no frames"),
+            Place::Index { .. } | Place::Memory => anyhow::bail!("a piece of the log holds no frames"),
         };
         Ok(raw)
     }
 
     pub async fn frames(&self, objects: &Objects) -> anyhow::Result<Vec<crate::Frame>> {
-        segment::frames(self.read(objects).await?, self.first, self.last)
+        segment::frames(self.read(objects).await?, self.first, self.last).with_context(|| format!("frames {} to {} in {}", self.first, self.last, self.place))
     }
 }
 
@@ -188,28 +218,30 @@ pub enum Stored {
     Key(String),
 }
 
-/// Keys the tenant needed until `ms`. Garbage collection keeps them for the quarantine from then
-/// on: a branch being made, or a reader of an older state, may still want them.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Dropped {
-    pub ms: i64,
-    pub keys: Vec<String>,
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Manifest {
     /// Makes two manifests different whatever they hold: a conditional write that finds its own
     /// bytes stored takes them for its own.
     pub made: u64,
+    /// Chosen by the owner for each of its writes, and left alone by whoever else changes something
+    /// here. An owner whose write fails finds out by it what happened (`Shared::write`).
+    pub wrote: u64,
     pub created_ms: i64,
-    /// Goes up with every owner.
+    /// Goes up with every owner that writes.
     pub epoch: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deleted_ms: Option<i64>,
     pub retention_ms: i64,
-    /// The owner now, last, and those before it whose frames `pieces` doesn't have yet. None: closed.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub runs: Vec<Run>,
+    /// What it was branched from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    /// Something was branched from it: see its notes of that ([`child_key`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub branched: bool,
+    /// Where there may be frames that `pieces` doesn't have. None: nowhere, and no piece is in a
+    /// segment. So it is with a tenant that sleeps, and one whose owner commits by writing this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<Run>,
     pub state: State,
     /// No frame in `state` is newer.
     pub state_ms: i64,
@@ -222,8 +254,12 @@ pub struct Manifest {
     pub pieces: Vec<Piece>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bases: Vec<Base>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub dropped: Vec<Dropped>,
+    /// Keys the changes since it was read let go of.
+    #[serde(skip)]
+    pub dropped: Vec<String>,
+    /// Where the keys of objects go that these changes store, before they are.
+    #[serde(skip)]
+    pub stored: Arc<Mutex<HashSet<String>>>,
 }
 
 pub async fn put_json(objects: &Objects, key: &str, v: &impl Serialize) -> anyhow::Result<()> {
@@ -255,18 +291,22 @@ impl Manifest {
         let now = now_ms();
         Self {
             made: rand::random(),
+            wrote: rand::random(),
             created_ms: now,
             // Also above every epoch of a tenant of this name before it.
             epoch: now as u64,
             deleted_ms: None,
             retention_ms,
-            runs: Vec::new(),
+            parent: None,
+            branched: false,
+            run: None,
             state,
             state_ms,
             keep: false,
             pieces: Vec::new(),
             bases: Vec::new(),
             dropped: Vec::new(),
+            stored: Default::default(),
         }
     }
 
@@ -287,10 +327,21 @@ impl Manifest {
         self.bases.first().map_or(self.state_ms, |b| b.ms)
     }
 
-    fn drop_keys(&mut self, keys: Vec<String>) {
-        if !keys.is_empty() {
-            self.dropped.push(Dropped { ms: now_ms(), keys });
-        }
+    /// Bytes of frames that aren't in storage of the tenant's own.
+    pub fn loose(&self) -> u64 {
+        self.pieces.iter().filter(|p| p.loose()).map(|p| p.bytes).sum()
+    }
+
+    /// Add what was stored since, as far as it isn't here yet.
+    pub fn extend(&mut self, new: Vec<Piece>) {
+        let end = self.end();
+        self.pieces.extend(new.into_iter().filter(|p| p.last > end));
+    }
+
+    /// When its oldest history isn't needed any more.
+    pub fn expires_ms(&self) -> Option<i64> {
+        self.bases.first()?;
+        Some(self.bases.get(1).map_or(self.state_ms, |b| b.ms).saturating_add(self.retention_ms))
     }
 
     /// The product has a new state: the one before becomes history, or goes.
@@ -313,6 +364,7 @@ impl Manifest {
             let state = match pack_json(&old)? {
                 z if z.len() > tuning().inline_state => {
                     let key = own_key(id, "base");
+                    self.stored.lock().insert(key.clone());
                     objects.put(&key, z).await?;
                     Stored::Key(key)
                 }
@@ -321,11 +373,10 @@ impl Manifest {
             self.bases.push(Base { covered, ms: old_ms, state });
         } else {
             let still: HashSet<&String> = self.state.refs.iter().collect();
-            let gone = old.refs.into_iter().filter(|k| !still.contains(k)).collect();
-            self.drop_keys(gone);
+            self.dropped.extend(old.refs.into_iter().filter(|k| !still.contains(k)));
         }
         self.trim(now_ms());
-        self.settle(objects, id, self.state.covered).await
+        Ok(())
     }
 
     /// Let go of the history no moment of the retention needs. Whether there was any.
@@ -351,14 +402,14 @@ impl Manifest {
         });
         let still: HashSet<&String> = self.state.refs.iter().collect();
         keys.retain(|k| !still.contains(k));
-        self.drop_keys(keys);
+        self.dropped.extend(keys);
         gone > 0 || self.pieces.len() < before
     }
 
-    /// Move the frames that are in segments, up to frame `upto`, to storage of the tenant's own:
-    /// nobody else's segment lives on for them.
+    /// Move the frames that are in segments or only in memory, up to frame `upto`, to storage of the
+    /// tenant's own: nobody else's segment lives on for them.
     pub async fn settle(&mut self, objects: &Objects, id: &str, upto: Lsn) -> anyhow::Result<()> {
-        let Some(first) = self.pieces.iter().position(Piece::segment) else { return self.fold(objects, id).await };
+        let Some(first) = self.pieces.iter().position(Piece::loose) else { return self.fold(objects, id).await };
         let end = first + self.pieces[first..].iter().take_while(|p| p.last <= upto).count();
         if end == first {
             return self.fold(objects, id).await;
@@ -377,12 +428,12 @@ impl Manifest {
             (o.last, o.ms, o.bytes) = (p.last, p.ms, o.bytes + whole as u64);
             if buf.len() >= tuning().object {
                 let (o, buf) = open.take().unwrap();
-                out.push(store(objects, id, o, buf).await?);
+                out.push(store(objects, id, o, buf, &self.stored).await?);
             }
         }
         drop(read);
         if let Some((o, buf)) = open {
-            out.push(store(objects, id, o, buf).await?);
+            out.push(store(objects, id, o, buf, &self.stored).await?);
         }
         self.pieces.splice(start..end, out);
         self.fold(objects, id).await
@@ -394,7 +445,7 @@ impl Manifest {
             let of_level = |p: &Piece| match p.place {
                 Place::Inline { .. } | Place::Object { .. } => level == 0,
                 Place::Index { level: l, .. } => l == level,
-                Place::Segment { .. } => false,
+                Place::Segment { .. } | Place::Memory => false,
             };
             let Some(first) = self.pieces.iter().position(of_level) else {
                 if self.pieces.iter().any(|p| matches!(p.place, Place::Index { level: l, .. } if l > level)) {
@@ -407,19 +458,11 @@ impl Manifest {
             }
             let of = &self.pieces[first..first + tuning().fold / 2];
             let key = own_key(id, "index");
+            self.stored.lock().insert(key.clone());
             put_json(objects, &key, &of).await?;
             let last = of.last().unwrap();
             let folded = Piece { first: of[0].first, last: last.last, ms: last.ms, bytes: of.iter().map(|p| p.bytes).sum(), place: Place::Index { key, level: level + 1 }, kept: None };
             self.pieces.splice(first..first + tuning().fold / 2, [folded]);
-        }
-        if self.dropped.iter().map(|d| d.keys.len()).sum::<usize>() > tuning().dropped {
-            let ms = self.dropped.iter().map(|d| d.ms).max().unwrap_or(0);
-            // Lists of them written before stay beside the new one.
-            let (lists, keys): (Vec<_>, Vec<_>) = self.dropped.drain(..).partition(|d| d.keys.len() == 1 && d.keys[0].ends_with(".keys"));
-            let key = own_key(id, "keys");
-            put_json(objects, &key, &keys.into_iter().flat_map(|d| d.keys).collect::<Vec<_>>()).await?;
-            self.dropped = lists;
-            self.dropped.push(Dropped { ms, keys: vec![key] });
         }
         Ok(())
     }
@@ -493,7 +536,6 @@ pub async fn keys_in(objects: &Objects, key: &str) -> anyhow::Result<Vec<String>
     Ok(match name.rsplit_once('.').map(|k| k.1) {
         Some("base") => get_json::<State>(objects, key).await?.refs,
         Some("index") => get_json::<Vec<Piece>>(objects, key).await?.iter().filter_map(Piece::key).cloned().collect(),
-        Some("keys") => get_json(objects, key).await?,
         _ => Vec::new(),
     })
 }
@@ -503,13 +545,14 @@ fn whole_len(raw: &Bytes, p: &Piece) -> anyhow::Result<usize> {
     Ok(segment::frames(raw.clone(), p.first, p.last)?.iter().map(|f| 12 + f.payload.len()).sum())
 }
 
-async fn store(objects: &Objects, id: &str, mut p: Piece, raw: Vec<u8>) -> anyhow::Result<Piece> {
+async fn store(objects: &Objects, id: &str, mut p: Piece, raw: Vec<u8>, stored: &Mutex<HashSet<String>>) -> anyhow::Result<Piece> {
     let len = raw.len() as u64;
     let packed = if raw.len() > 256 << 10 { tokio::task::spawn_blocking(move || pack(&raw)).await?? } else { pack(&raw)? };
     p.place = if packed.len() <= tuning().inline {
         Place::Inline { data: base64::engine::general_purpose::STANDARD.encode(&packed), raw: len }
     } else {
         let key = own_key(id, "frames");
+        stored.lock().insert(key.clone());
         objects.put(&key, packed.into()).await?;
         Place::Object { key, raw: len }
     };

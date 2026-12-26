@@ -22,7 +22,10 @@ mod error;
 mod exec;
 mod explain;
 mod family;
+mod fulltext;
 mod info;
+mod json;
+mod kept;
 mod names;
 mod processes;
 mod plan;
@@ -34,6 +37,7 @@ mod show;
 mod statement;
 mod status;
 mod table_locks;
+mod temporary;
 mod typing;
 mod upkeep;
 mod userlocks;
@@ -45,6 +49,8 @@ pub use api::{
     Access, Asleep, Awake, Change, ClientOptions, Column, ColumnFlags, Done, Killer, Login, Param, Prepared, Sink, Status,
 };
 pub use engine::{Engine, Options};
+pub use exec::work::{Work, WorkOptions};
+pub use kept::Room;
 pub use processes::{Process, Sleepers};
 pub use session::Session;
 

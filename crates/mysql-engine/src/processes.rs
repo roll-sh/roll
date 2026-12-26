@@ -4,10 +4,10 @@
 //! Those whose session is awake enter themselves here. The others are the server's
 //! ([`Sleepers`]): this engine may not have been loaded when they fell asleep.
 
-use crate::api::{Access, Asleep, Killer, Login};
+use crate::api::{Access, Killer, Login};
 use mysql_types::{Error, Result};
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -34,8 +34,8 @@ pub struct Process {
 
 impl Process {
     /// A connection whose session has been asleep for `seconds`.
-    pub fn asleep(s: &Asleep, seconds: u64) -> Process {
-        Process { seconds, ..Process::of(&s.login, s.database.clone()) }
+    pub fn asleep(login: &Login, database: Option<String>, seconds: u64) -> Process {
+        Process { seconds, ..Process::of(login, database) }
     }
 
     fn of(l: &Login, database: Option<String>) -> Process {
@@ -44,11 +44,19 @@ impl Process {
     }
 }
 
-/// The connections of the database whose sessions are asleep.
+/// The connections of the database as the server knows them, whose sessions may be asleep.
 pub trait Sleepers: Send + Sync {
+    /// Those asleep.
     fn list(&self) -> Vec<Process>;
-    /// Close one of them.
+    /// How many those are.
+    fn count(&self) -> usize;
+    /// Whose connection this is, whatever it does just now.
+    fn user(&self, id: u32) -> Option<String>;
+    /// Close a connection, whatever it does just now: asleep, on its way there or back, or sending
+    /// to a client that doesn't read.
     fn kill(&self, id: u32);
+    /// The database may have connections on other nodes too, asleep since it was there.
+    fn elsewhere(&self) -> bool;
 }
 
 /// Whether a user sees and ends the connections of others (PROCESS and CONNECTION_ADMIN).
@@ -99,6 +107,16 @@ impl Processes {
         all.into_values().collect()
     }
 
+    /// How many there are. (One that wakes this moment may count twice: it is asleep until it has.)
+    pub fn count(&self) -> usize {
+        self.awake() + self.sleepers.as_ref().map_or(0, |s| s.count())
+    }
+
+    /// Those with a command at work.
+    pub fn running(&self) -> usize {
+        self.awake.lock().unwrap().values().filter(|r| r.now.lock().unwrap().process.command != "Sleep").count()
+    }
+
     /// Those `login` may see.
     pub fn seen_by(&self, login: &Login) -> Vec<Process> {
         let mut all = self.all();
@@ -108,18 +126,30 @@ impl Processes {
 
     /// KILL and KILL QUERY. 1094 for a connection that isn't there, 1095 for another user's.
     pub fn kill(&self, id: u32, query: bool, by: &Login) -> Result<()> {
-        let Some(p) = self.all().into_iter().find(|p| p.id == id) else {
-            return Err(Error::new(1094, format!("Unknown thread id: {id}")));
+        let awake = self.awake.lock().unwrap().get(&id).cloned();
+        let user = match &awake {
+            Some(r) => Some(r.now.lock().unwrap().process.user.clone()),
+            None => self.sleepers.as_ref().and_then(|s| s.user(id)),
         };
-        if !over_others(by) && p.user != by.user {
+        let Some(user) = user else {
+            let hint = if self.sleepers.as_ref().is_some_and(|s| s.elsewhere()) { " (one that was idle when the database last moved to another server isn't known here until it sends something)" } else { "" };
+            return Err(Error::new(1094, format!("Unknown thread id: {id}{hint}")));
+        };
+        if !over_others(by) && user != by.user {
             return Err(Error::new(1095, format!("You are not owner of thread {id}")));
         }
-        match (self.killer(id), &self.sleepers) {
-            (Some(k), _) if query => k.kill_query(),
-            (Some(k), _) => k.kill_connection(),
-            // Nothing runs in its sleep.
-            (None, Some(s)) if !query => s.kill(id),
-            _ => {}
+        match &awake {
+            Some(r) if query => r.killer.kill_query(),
+            Some(r) => r.killer.kill_connection(),
+            None => {}
+        }
+        // It may fall asleep or wake this moment, or have nothing left to do but send. (Its own the
+        // server closes after telling it.)
+        if let Some(s) = &self.sleepers
+            && !query
+            && id != by.connection_id
+        {
+            s.kill(id);
         }
         Ok(())
     }
@@ -198,6 +228,15 @@ mod tests {
         fn list(&self) -> Vec<Process> {
             self.0.clone()
         }
+        fn count(&self) -> usize {
+            self.0.len()
+        }
+        fn user(&self, id: u32) -> Option<String> {
+            self.0.iter().find(|p| p.id == id).map(|p| p.user.clone())
+        }
+        fn elsewhere(&self) -> bool {
+            true
+        }
         fn kill(&self, id: u32) {
             self.1.lock().unwrap().push(id);
         }
@@ -224,12 +263,15 @@ mod tests {
         assert_eq!(all.all()[0].command, "Sleep");
         assert_eq!(all.seen_by(&reader).iter().map(|p| p.id).collect::<Vec<_>>(), [2]);
         assert_eq!(all.kill(1, false, &reader).unwrap_err().code, 1095);
-        assert_eq!(all.kill(9, true, &app).unwrap_err().code, 1094);
+        let e = all.kill(9, true, &app).unwrap_err();
+        assert!(e.code == 1094 && e.message.contains("moved to another server"), "{e:?}");
+        assert_eq!((all.count(), all.running()), (4, 0));
         all.kill(3, true, &app).unwrap();
         assert!(others.1.lock().unwrap().is_empty());
         all.kill(3, false, &app).unwrap();
         assert_eq!(*others.1.lock().unwrap(), [3]);
         all.kill(2, false, &reader).unwrap();
+        assert_eq!(others.1.lock().unwrap().len(), 1);
         assert!(r.killer.connection_killed() && !a.killer.connection_killed());
         // Another session with the same id took its place: the old one's end doesn't end it.
         let again = all.enter(&reader, Killer::default());

@@ -261,6 +261,10 @@ impl World {
         }
         self.open.clear();
         if crash {
+            // Of what it had on its way some arrives, and nothing later.
+            self.bucket.die();
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            self.bucket = self.bucket.another();
             let (log, store) = node(&self.bucket, self.options.clone()).await;
             self.log = log;
             self.store = store;

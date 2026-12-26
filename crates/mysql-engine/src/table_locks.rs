@@ -39,6 +39,10 @@ impl TableLocks {
         self.tables.is_empty() && self.all.is_none()
     }
 
+    pub fn len(&self) -> usize {
+        self.tables.len() + self.held.len()
+    }
+
     /// Nothing may be written: FLUSH TABLES WITH READ LOCK.
     pub fn frozen(&self) -> bool {
         self.all.is_some()

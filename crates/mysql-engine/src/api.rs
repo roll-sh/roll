@@ -101,6 +101,7 @@ impl ColumnFlags {
     pub const SET: u16 = 2048;
     pub const NO_DEFAULT_VALUE: u16 = 4096;
     pub const ON_UPDATE_NOW: u16 = 8192;
+    pub const PART_KEY: u16 = 16384;
     pub const NUM: u16 = 32768;
 
     pub fn has(self, bit: u16) -> bool {
@@ -328,6 +329,15 @@ pub struct Asleep {
     /// By id: the text, and the name `PREPARE` gave.
     pub(crate) prepared: Vec<(u32, Option<String>, String)>,
     pub(crate) next_statement: u32,
+    /// BEGIN was said, and nothing since; and what SET TRANSACTION said of the next one.
+    #[serde(default)]
+    pub(crate) begun: bool,
+    #[serde(default)]
+    pub(crate) read_only: bool,
+    #[serde(default)]
+    pub(crate) next: (Option<String>, Option<bool>),
+    #[serde(default)]
+    pub(crate) lost: bool,
     #[serde(default)]
     pub(crate) counts: crate::status::Counts,
     pub(crate) last_insert_id: u64,
@@ -343,10 +353,56 @@ pub(crate) enum StoredVariable {
     Unsigned(u64),
     Double(f64),
     Decimal(String),
-    Text { bytes: Vec<u8>, collation: u16 },
+    Text {
+        #[serde(with = "compact")]
+        bytes: Vec<u8>,
+        collation: u16,
+    },
+}
+
+/// Bytes in JSON, at most twice as long there: text as it is behind a `t`, anything else as base64
+/// behind a `b`.
+mod compact {
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+    use std::borrow::Cow;
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        // JSON writes six characters for most control characters.
+        let plain = |b: &u8| *b >= b' ' || matches!(b, b'\n' | b'\r' | b'\t');
+        match std::str::from_utf8(bytes) {
+            Ok(text) if bytes.iter().all(plain) => s.serialize_str(&format!("t{text}")),
+            _ => s.serialize_str(&format!("b{}", STANDARD.encode(bytes))),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        let s = Cow::<str>::deserialize(d)?;
+        match s.split_at_checked(1) {
+            Some(("t", text)) => Ok(text.as_bytes().to_vec()),
+            Some(("b", rest)) => STANDARD.decode(rest).map_err(D::Error::custom),
+            _ => Err(D::Error::custom("a variable's bytes")),
+        }
+    }
+
+    #[test]
+    fn any_bytes_come_back() {
+        for bytes in [&b""[..], b"text \"quoted\"\n", "é😀".as_bytes(), &[0, 1, 255], &[0; 1000]] {
+            let v = super::StoredVariable::Text { bytes: bytes.to_vec(), collation: 255 };
+            let json = serde_json::to_string(&v).unwrap();
+            assert!(json.len() < 2 * bytes.len() + 60, "{json}");
+            assert_eq!(serde_json::from_str::<super::StoredVariable>(&json).unwrap(), v);
+        }
+    }
 }
 
 impl Asleep {
+    /// The database it was in, for [`Process::asleep`](crate::Process::asleep).
+    pub fn database(&self) -> Option<&str> {
+        self.database.as_deref()
+    }
+
     /// About how much memory it takes: a server with a limit for sleepers reads it.
     pub fn size(&self) -> usize {
         let text = |s: &Option<String>| s.as_ref().map_or(0, |s| s.len());

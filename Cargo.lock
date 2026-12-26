@@ -6182,6 +6182,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64 0.22.1",
  "bytes",
  "futures",
  "kv-store",
@@ -6244,6 +6245,7 @@ dependencies = [
  "roll-crypto",
  "roll-tls",
  "serde_json",
+ "socket2 0.6.5",
  "tempfile",
  "tenant-log",
  "tokio",

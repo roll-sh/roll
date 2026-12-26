@@ -44,6 +44,32 @@ What `mysql-control` decides:
   today's users.
 - Ids, the trash, restoring and usage are as [roll sqlite's](../sqlite/README.md#how-its-put-together).
 
+## Views and stored programs
+
+Views, triggers, procedures and functions are made and run as MySQL does it, and are kept as text beside the
+settings they were made with (`sql_mode`, character sets, their own database). They run with those, whoever
+uses them.
+
+- **A view** whose rows are its tables' rows becomes part of the query: an index serves a condition on it, and
+  rows are changed through it, `WITH CHECK OPTION` checked on each. Any other view is a query of its own.
+- **Triggers and functions** are part of the statement that runs them, and can't end its transaction. A
+  procedure's statements are the session's own.
+- `KILL QUERY` ends a program between any two steps, and no handler catches that. At most 300 programs run
+  inside each other.
+- **What a user may do doesn't change inside a program**: `SQL SECURITY DEFINER` only decides `CURRENT_USER()`.
+  A user who only reads writes nothing through one, and can't `CALL`.
+
+What differs from MySQL:
+
+- **Events are kept and shown, and never run.** `CREATE EVENT` needs `DISABLE`: a schedule would have to wake a
+  sleeping database, so an enabled one is an error that says so.
+- `:=` and a stored function in one expression are an error, as is `?` for an OUT parameter in a prepared
+  `CALL`; use `@variables` for both.
+- An INSERT through a join view `WITH CHECK OPTION` is an error.
+
+In a release build on the machine below, a trigger that sets a column adds about 10 µs to a row, a function call
+takes 17 µs, and a turn of a `WHILE` loop with one `SET` 17 µs.
+
 ## What a statement costs
 
 `cargo run --release -p mysql-server --example bench`, on a shared 4 vCPU cloud machine with the client in the same
