@@ -93,8 +93,15 @@ One ordered map with versions for each mysql database: a memtable fed by the log
 levels (`level 0` a run a flush, then one run a level, ten times as large each).
 
 - **A version is a log position.** A commit is one frame; it takes effect in memory when it's in the
-  log's queue, so that others can go on with the rows it had locked, and it's acknowledged, and seen by
-  plain reads, when it's stored. A branch or restore at a position has exactly the commits up to it.
+  log's queue, and its locks go then, so that a contended row isn't held for an upload. A branch or
+  restore at a position has exactly the commits up to it.
+- **What a transaction may know of before it's stored**: a plain read sees what is stored, and what the
+  transaction was let to by a lock. Whatever ends a transaction (COMMIT, ROLLBACK, the error of a
+  deadlock) is answered when all it saw is stored; its own commit comes after that in the log
+  anyway. So a client is never told of a row, or of its absence, that a crash could take back,
+  except in the middle of a transaction that the crash ends too.
+- **Tables a job works on are its alone** (`Tree::claimed`), chosen and claimed in one step. A dropped
+  range is forgotten when no table, claimed ones included, may still have its rows.
 - **Small things live in the manifest**: tables up to 16 KiB, and the indexes of others while they fit in
   128 KiB. A small database is one object. Indexes that aren't there are fetched while the tenant is
   being taken over, so the first row takes three round trips (up to 64 tables, about 2 GB stored; one
@@ -103,8 +110,10 @@ levels (`level 0` a run a flush, then one run a level, ten times as large each).
   tables and uploaded, the manifest refers to them (`Tenant::advance_kept`), and then a small frame
   names them.
 - **Locks are InnoDB's**, in memory: `tests/locks/recorded.txt` is what a real 8.4.13 answered to
-  66 scenarios, and the test compares. Known to differ: less is locked where InnoDB's locks come
+  81 scenarios, and the test compares. Known to differ: less is locked where InnoDB's locks come
   from deleted index entries (REPLACE, and gaps inherited from a rolled back insert).
+  A scan reads, and then locks: the step that gives a lock checks again that nobody has written or
+  committed anything where the scan found nothing (`Ask::relies_on`).
 - A transaction nobody uses for ten minutes is rolled back (`StoreOptions::tx_idle`): it would keep the
   database awake, and old versions of its rows.
 
