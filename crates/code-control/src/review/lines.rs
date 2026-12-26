@@ -1,7 +1,8 @@
 //! Line-level helpers for review threads: which lines a diff touches, carrying a thread's lines
 //! from one revision of a file to the next, and suggestions (```` ```suggestion ```` blocks).
 
-/// Lines (1-based) a diff removed from the old text and added to the new.
+/// Lines (1-based) a diff removed from the old text and added to the new: all of them when the two
+/// are too different to compare.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Changed {
     pub removed: Vec<usize>,
@@ -10,6 +11,9 @@ pub struct Changed {
 
 pub fn changed_lines(old: &str, new: &str) -> Changed {
     let mut out = Changed::default();
+    if !code_store::apart::comparable(old.as_bytes(), new.as_bytes()) {
+        return Changed { removed: (1..=count_lines(old)).collect(), added: (1..=count_lines(new)).collect() };
+    }
     let patch = diffy::create_patch(old, new);
     for h in patch.hunks() {
         let (or, nr) = (h.old_range(), h.new_range());

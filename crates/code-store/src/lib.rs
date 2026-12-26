@@ -12,6 +12,7 @@
 //! Metadata lives in a [`code_sql::Db`]: SQLite on one node, Postgres for many. No network I/O
 //! except object storage (`pg_storage::Objects`) and, on Postgres, the database.
 
+pub mod apart;
 mod blame;
 mod checkout;
 mod db;

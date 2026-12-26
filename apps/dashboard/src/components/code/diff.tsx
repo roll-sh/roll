@@ -819,7 +819,7 @@ export function FileDiffView({
       {open &&
         (file.binary ? (
           <p className="px-4 py-3 text-[12px] text-subtle">Binary file</p>
-        ) : file.change === "renamed" && !file.patch ? (
+        ) : file.change === "renamed" && file.patch === "" ? (
           <p className="px-4 py-3 text-[12px] text-subtle">Moved without changes</p>
         ) : !file.patch ? (
           <LoadDiff file={file} at={at} onLoaded={(l) => setLoaded({ ...l, at: at_ })} />

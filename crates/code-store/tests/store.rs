@@ -318,10 +318,12 @@ async fn a_diff_of_many_files_reads_them_together() {
     store.create_repo(REPO).unwrap();
     let body = |i: usize, last: &str| lines(40, |l| format!("file {i} line {l}")) + last;
     let mut edits: Vec<_> = (0..100).map(|i| write(&format!("src/f{i:03}.txt"), &body(i, "old\n"))).collect();
-    edits.push(write("src/large.txt", &"x".repeat(5_000)));
+    edits.push(write("src/large.txt", &"x".repeat(2 << 20)));
+    edits.push(write("src/other.txt", "old\n"));
     let was = commit(&store, REPO, None, "was", edits).await;
     let mut edits: Vec<_> = (0..100).map(|i| write(&format!("src/f{i:03}.txt"), &body(i, "new\n"))).collect();
-    edits.push(write("src/large.txt", &"y".repeat(5_000)));
+    edits.push(write("src/large.txt", &"y".repeat(2 << 20)));
+    edits.push(write("src/other.txt", &lines(30_000, |l| format!("now {l}"))));
     let now = commit(&store, REPO, Some(was), "now", edits).await;
     // 15 files moved with an edit: what pairs them reads both sides of each.
     let moves = (0..15).flat_map(|i| [delete(&format!("src/f{i:03}.txt")), write(&format!("moved/f{i:03}.txt"), &body(i, "moved\n"))]).collect();
@@ -336,7 +338,7 @@ async fn a_diff_of_many_files_reads_them_together() {
     let node = slow();
     let files = node.compare(REPO, &was, &now).unwrap();
     let started = std::time::Instant::now();
-    let patches = node.unified_diffs(REPO, &files, 4_096, ()).await.unwrap();
+    let patches = node.unified_diffs(REPO, &files, 1 << 20, ()).await.unwrap();
     let took = started.elapsed();
     println!("100 changed files at {READ:?} a read: {took:?}");
     assert!(took < READ * 60, "200 reads took {took:?}");
@@ -344,6 +346,11 @@ async fn a_diff_of_many_files_reads_them_together() {
     for (d, p) in files.iter().zip(&patches) {
         match d.path.as_str() {
             "src/large.txt" => assert!(p.is_none(), "over the limit"),
+            "src/other.txt" => {
+                assert!(p.is_none(), "too different to compare");
+                let whole = store.unified_diff(REPO, d).await.unwrap();
+                assert!(whole.contains("\n@@ -1,1 +1,30000 @@\n-old\n+now 0\n") && whole.ends_with("+now 29999\n"), "asked for alone, whole");
+            }
             path => {
                 let p = p.as_deref().unwrap();
                 assert!(p.contains(&format!("+++ b/{path}\n")) && p.contains("-old") && p.contains("+new"), "{path}: {p}");

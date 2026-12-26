@@ -168,16 +168,41 @@ const SIMILAR_PAIRS_MAX: usize = 400;
 /// Files a diff reads at a time (a changed file is two reads).
 const DIFF_READS: usize = 16;
 
-fn patch(d: &FileDiff, old: &[u8], new: &[u8]) -> String {
+/// How long [`Store::unified_diffs`] compares for: files after that are left out, like large ones.
+const DIFF_TIME: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// One file's unified diff. Two sides too different to compare ([`crate::apart`]) have none, or
+/// with `whole` all of the old side removed and all of the new one added.
+fn patch(d: &FileDiff, old: &[u8], new: &[u8], whole: bool) -> Option<String> {
     if git::is_binary(old) || git::is_binary(new) {
-        return format!("Binary files a/{0} and b/{0} differ\n", d.path);
+        return Some(format!("Binary files a/{0} and b/{0} differ\n", d.path));
+    }
+    let compared = crate::apart::comparable(old, new);
+    if !compared && !whole {
+        return None;
     }
     let (old, new) = (String::from_utf8_lossy(old), String::from_utf8_lossy(new));
     let a = if d.old_oid.is_some() { format!("a/{}", d.path) } else { "/dev/null".into() };
     let b = if d.new_oid.is_some() { format!("b/{}", d.path) } else { "/dev/null".into() };
+    if !compared {
+        // The names as diffy writes them: quoted where they'd break a line.
+        let names = diffy::DiffOptions::new().set_original_filename(a).set_modified_filename(b).create_patch("", "\n").to_string();
+        let names = names.split_once("\n@@ ").map_or("", |(n, _)| n);
+        let mut out = format!("{names}\n@@ -1,{} +1,{} @@\n", old.split_inclusive('\n').count(), new.split_inclusive('\n').count());
+        for (sign, side) in [('-', &old), ('+', &new)] {
+            for l in side.split_inclusive('\n') {
+                out.push(sign);
+                out.push_str(l);
+            }
+            if !side.ends_with('\n') {
+                out.push_str("\n\\ No newline at end of file\n");
+            }
+        }
+        return Some(out);
+    }
     let mut opts = diffy::DiffOptions::new();
     opts.set_original_filename(a).set_modified_filename(b);
-    opts.create_patch(&old, &new).to_string()
+    Some(opts.create_patch(&old, &new).to_string())
 }
 
 /// How often each line is in `a`.
@@ -599,17 +624,23 @@ impl Store {
             .collect())
     }
 
-    /// A unified diff of one file (`Binary files differ` for binary content).
+    /// A unified diff of one file (`Binary files differ` for binary content), whole when its sides
+    /// are too different to compare.
     pub async fn unified_diff(&self, repo: &str, d: &FileDiff) -> anyhow::Result<String> {
-        let one = self.unified_diffs(repo, std::slice::from_ref(d), u64::MAX, ()).await?;
+        let one = self.diffs(repo, std::slice::from_ref(d), u64::MAX, true, ()).await?;
         one.into_iter().next().flatten().ok_or_else(|| anyhow::anyhow!("no diff of {}", d.path))
     }
 
-    /// [`Self::unified_diff`] of each of `files`, in their order; `None` for one with a side over
-    /// `max` bytes. The files are read [`DIFF_READS`] at a time (each read is a round trip to object
-    /// storage) and diffed one by one off the async threads. Each diff holds a clone of `keep` to its
-    /// end: it goes on when the caller doesn't.
+    /// The unified diff of each of `files`, in their order; `None` for one with a side over `max`
+    /// bytes, or too different to compare ([`crate::apart`], [`DIFF_TIME`] for all). The files are
+    /// read [`DIFF_READS`] at a time (each read is a round trip to object storage) and diffed one by
+    /// one off the async threads. Each diff holds a clone of `keep` to its end: it goes on when the
+    /// caller doesn't.
     pub async fn unified_diffs(&self, repo: &str, files: &[FileDiff], max: u64, keep: impl Clone + Send + 'static) -> anyhow::Result<Vec<Option<String>>> {
+        self.diffs(repo, files, max, false, keep).await
+    }
+
+    async fn diffs(&self, repo: &str, files: &[FileDiff], max: u64, whole: bool, keep: impl Clone + Send + 'static) -> anyhow::Result<Vec<Option<String>>> {
         let ids: Vec<Oid> = files.iter().flat_map(|d| [d.old_oid, d.new_oid]).flatten().collect();
         let sizes = self.blob_sizes(repo, &ids)?;
         let reads: Vec<_> = files
@@ -628,7 +659,11 @@ impl Store {
             .collect();
         let mut reads = futures::stream::iter(reads).buffered(DIFF_READS);
         let mut out = Vec::with_capacity(files.len());
+        let mut spent = std::time::Duration::ZERO;
         for d in files {
+            if spent > DIFF_TIME {
+                break;
+            }
             let Some(sides) = reads.next().await else { break };
             out.push(match sides? {
                 Some((old, new)) => {
@@ -636,13 +671,17 @@ impl Store {
                     let made = tokio::task::spawn_blocking(move || {
                         let _keep = keep;
                         let (old, new) = (old, new);
-                        patch(&d, &old, &new)
+                        let started = std::time::Instant::now();
+                        (patch(&d, &old, &new, whole), started.elapsed())
                     });
-                    Some(made.await?)
+                    let (made, took) = made.await?;
+                    spent += took;
+                    made
                 }
                 None => None,
             });
         }
+        out.resize(files.len(), None);
         Ok(out)
     }
 

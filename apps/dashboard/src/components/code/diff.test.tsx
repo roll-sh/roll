@@ -57,6 +57,15 @@ describe("DiffViewer: threads in a unified diff", () => {
     expect(card).toHaveTextContent("was wrong");
   });
 
+  it("a moved file says it's unchanged only when it is, never when its changes were left out", () => {
+    const moved = { change: "renamed" as const, old_path: "was.txt" };
+    const { rerender } = render(<DiffViewer files={[fileDiff({ ...moved, path: "now.txt", patch: "" })]} review={{ threads: [] }} />);
+    expect(screen.getByText("Moved without changes")).toBeInTheDocument();
+    rerender(<DiffViewer files={[fileDiff({ ...moved, path: "now.txt", patch: null })]} review={{ threads: [] }} />);
+    expect(screen.queryByText("Moved without changes")).toBeNull();
+    expect(screen.getByText("Diff too large to show")).toBeInTheDocument();
+  });
+
   it("a collapsed large file opens when it has threads; binary and huge files say so", () => {
     const big = { path: "big.txt", patch: `@@ -1,500 +1,500 @@\n${Array.from({ length: 500 }, (_, i) => ` line ${i}`).join("\n")}` };
     render(
