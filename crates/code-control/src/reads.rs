@@ -1,6 +1,7 @@
 //! Reading code: refs, trees (with the last change per entry), files, READMEs, history, diffs,
 //! languages and contributors.
 
+use crate::diff_room::{self, Full, ROOM};
 use crate::model::RepoRow;
 use crate::render::{self, LinkBase};
 use crate::service::short_ref;
@@ -797,7 +798,8 @@ impl Code {
 
     /// Renames with edits among what [`renames`] left apart: added and deleted regular files paired
     /// by their bytes (`Store::similar_pairs`, git's 50% similarity), each added one keeping its place.
-    pub(crate) async fn similar_renames(&self, r: &RepoRow, diffs: Vec<Renamed>) -> Result<Vec<Renamed>> {
+    /// `full`: when there's no room ([`diff_room`]).
+    async fn similar_renames(&self, r: &RepoRow, diffs: Vec<Renamed>, full: Full) -> Result<Vec<Renamed>> {
         let regular = |m: Option<code_store::Mode>| matches!(m, Some(code_store::Mode::Regular | code_store::Mode::Executable));
         let (mut adds, mut dels) = (Vec::new(), Vec::new());
         for (i, (d, from)) in diffs.iter().enumerate() {
@@ -809,7 +811,11 @@ impl Code {
         }
         let a: Vec<_> = adds.iter().map(|&(_, o)| o).collect();
         let d: Vec<_> = dels.iter().map(|&(_, o)| o).collect();
-        let pairs = self.store.similar_pairs(&r.id, &a, &d).await?;
+        // The room goes along: the comparing holds it to its end, also when the reader went away.
+        let pairs = match ROOM.take(self.store.similar_bytes(&r.id, &a, &d)?, full).await? {
+            Some(room) => self.store.similar_pairs(&r.id, &a, &d, room).await?,
+            None => Vec::new(),
+        };
         if pairs.is_empty() {
             return Ok(diffs);
         }
@@ -828,18 +834,36 @@ impl Code {
         Ok(out)
     }
 
-    async fn file_diffs(&self, r: &RepoRow, diffs: Vec<Renamed>) -> Result<Vec<Value>> {
+    /// Each file with its patch. `full`: when there's no room ([`diff_room`]), held until they're all made.
+    async fn file_diffs(&self, r: &RepoRow, diffs: Vec<Renamed>, full: Full) -> Result<Vec<Value>> {
+        // The same bytes under a new name: nothing to show but the move (and a mode change).
+        let same = |d: &FileDiff, from: &Option<FileDiff>| from.as_ref().is_some_and(|f| f.old_oid == d.new_oid);
+        let shown: Vec<FileDiff> = diffs
+            .iter()
+            .take(MAX_PATCH_FILES)
+            .filter(|(d, from)| !same(d, from))
+            .map(|(d, from)| match from {
+                // A rename with edits: the old file's bytes against the new one's, under the new name.
+                Some(f) => FileDiff { path: d.path.clone(), status: FileStatus::Modified, old_mode: f.old_mode, old_oid: f.old_oid, new_mode: d.new_mode, new_oid: d.new_oid },
+                None => d.clone(),
+            })
+            .collect();
+        let mut patches = match ROOM.take(self.store.diff_bytes(&r.id, &shown, MAX_PATCH_BLOB)?, full).await? {
+            Some(room) => self.store.unified_diffs(&r.id, &shown, MAX_PATCH_BLOB, Arc::new(room)).await?,
+            None => Vec::new(),
+        }
+        .into_iter();
         let mut out = Vec::with_capacity(diffs.len());
         for (i, (d, from)) in diffs.iter().enumerate() {
             let m = |m: Option<code_store::Mode>| m.map(|m| String::from_utf8_lossy(m.git()).into_owned());
-            if let Some(from) = from.as_ref().filter(|f| f.old_oid == d.new_oid) {
-                // The same bytes under a new name: nothing to show but the move (and a mode change).
+            if same(d, from) {
+                let old = from.as_ref();
                 out.push(json!({
                     "path": d.path.as_str(),
-                    "old_path": from.path.as_str(),
+                    "old_path": old.map(|f| f.path.as_str()),
                     "change": "renamed",
                     "mode": m(d.new_mode),
-                    "old_mode": m(from.old_mode),
+                    "old_mode": m(old.and_then(|f| f.old_mode)),
                     "binary": false,
                     "additions": 0,
                     "deletions": 0,
@@ -847,17 +871,8 @@ impl Code {
                 }));
                 continue;
             }
-            // A rename with edits: the old file's bytes against the new one's, under the new name.
-            let moved = from.as_ref().map(|f| FileDiff { path: d.path.clone(), status: FileStatus::Modified, old_mode: f.old_mode, old_oid: f.old_oid, new_mode: d.new_mode, new_oid: d.new_oid });
-            let d = moved.as_ref().unwrap_or(d);
-            let size = |o: Option<code_store::Oid>| -> Result<u64> {
-                Ok(match o {
-                    Some(o) => self.store.blob_size(&r.id, &o)?.unwrap_or(0),
-                    None => 0,
-                })
-            };
-            let big = size(d.old_oid)?.max(size(d.new_oid)?) > MAX_PATCH_BLOB || i >= MAX_PATCH_FILES;
-            let patch = if big { None } else { Some(self.store.unified_diff(&r.id, d).await?) };
+            let old_mode = from.as_ref().map_or(d.old_mode, |f| f.old_mode);
+            let patch = if i < MAX_PATCH_FILES { patches.next().flatten() } else { None };
             let binary = patch.as_deref().is_some_and(|p| p.starts_with("Binary files"));
             let (mut additions, mut deletions) = (0u64, 0u64);
             if let Some(p) = patch.as_deref().filter(|_| !binary) {
@@ -876,7 +891,7 @@ impl Code {
                 "old_path": from.as_ref().map(|f| f.path.as_str()),
                 "change": if from.is_some() { "renamed" } else { match d.status { FileStatus::Added => "added", FileStatus::Modified => "modified", FileStatus::Deleted => "deleted" } },
                 "mode": m(d.new_mode),
-                "old_mode": m(d.old_mode),
+                "old_mode": m(old_mode),
                 "binary": binary,
                 "additions": additions,
                 "deletions": deletions,
@@ -888,7 +903,7 @@ impl Code {
 
     pub async fn changeset_view(&self, r: &RepoRow, id: &str) -> Result<Value> {
         let cs = self.resolve_rev(r, id)?;
-        let mut v = self.changeset_json(r, &cs).await?;
+        let mut v = self.changeset_json(r, &cs, diff_room::READ).await?;
         // The change it landed as, where one did (GitHub's "This commit was merged in #12"); a
         // pull request a host merged has no `landed_as`, so its head names it.
         let landed = |sql: &str| -> Result<Option<(i64, String, bool)>> {
@@ -903,11 +918,19 @@ impl Code {
         Ok(v)
     }
 
-    pub(crate) async fn changeset_json(&self, r: &RepoRow, cs: &ChangesetId) -> Result<Value> {
-        // Make sure the git commit exists, so `git_commit` is never null for API reads.
-        self.store.derive_git(&r.id, cs)?;
-        let info = self.store.info(&r.id, cs)?.ok_or_else(|| Error::NotFound(format!("changeset {cs:?}")))?;
-        let files = self.file_diffs(r, self.similar_renames(r, renames(self.store.diff(&r.id, cs)?)).await?).await?;
+    /// `full`: when the node is busy with other diffs.
+    pub(crate) async fn changeset_json(&self, r: &RepoRow, cs: &ChangesetId, full: Full) -> Result<Value> {
+        // Several reads of the database a file, in turn: off the async threads.
+        let (store, repo, id) = (self.store.clone(), r.id.clone(), *cs);
+        let (info, diffs) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            // Make sure the git commit exists, so `git_commit` is never null for API reads.
+            store.derive_git(&repo, &id)?;
+            Ok((store.info(&repo, &id)?, store.diff(&repo, &id)?))
+        })
+        .await
+        .map_err(|e| Error::Internal(e.into()))??;
+        let info = info.ok_or_else(|| Error::NotFound(format!("changeset {cs:?}")))?;
+        let files = self.file_diffs(r, self.similar_renames(r, renames(diffs), full).await?, full).await?;
         let mut v = summary(&info);
         v["committer"] = serde_json::to_value(&info.committer).unwrap_or_default();
         v["files"] = Value::Array(files);
@@ -981,18 +1004,25 @@ impl Code {
     pub async fn compare_view(&self, r: &RepoRow, base: &str, head: &str, three: bool) -> Result<Value> {
         let (b, h) = (self.resolve_rev(r, base)?, self.resolve_rev(r, head)?);
         let line = self.compare_line(r, b, h).await?;
-        let mut changesets = Vec::with_capacity(line.ids.len());
-        for id in &line.ids {
-            if let Some(info) = self.store.info(&r.id, id)? {
-                changesets.push(summary(&info));
-            }
-        }
         let (mb, missing, behind, truncated) = (line.merge_base, line.missing, line.behind, line.truncated);
         let from = if three { mb.unwrap_or(b) } else { b };
-        let mut diffs = self.similar_renames(r, renames(self.store.compare(&r.id, &from, &h)?)).await?;
+        // Up to 250 changesets and every folder that differs, a database read each: off the async threads.
+        let (store, repo) = (self.store.clone(), r.id.clone());
+        let (changesets, diffs) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            let mut changesets = Vec::with_capacity(line.ids.len());
+            for id in &line.ids {
+                if let Some(info) = store.info(&repo, id)? {
+                    changesets.push(summary(&info));
+                }
+            }
+            Ok((changesets, store.compare(&repo, &from, &h)?))
+        })
+        .await
+        .map_err(|e| Error::Internal(e.into()))??;
+        let mut diffs = self.similar_renames(r, renames(diffs), diff_room::READ).await?;
         let total = diffs.len();
         diffs.truncate(MAX_COMPARE_FILES);
-        let files = self.file_diffs(r, diffs).await?;
+        let files = self.file_diffs(r, diffs, diff_room::READ).await?;
         Ok(json!({
             "base": cs_id(&b),
             "head": cs_id(&h),

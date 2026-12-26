@@ -2383,6 +2383,7 @@ dependencies = [
  "diffy",
  "futures",
  "hex",
+ "object_store",
  "parking_lot",
  "pg-storage",
  "roll-crypto",
