@@ -210,9 +210,9 @@ impl ObjectStore for Bucket {
     }
 }
 
-/// Uploads as fast as they can go.
+/// Uploads as fast as they can go. Storage may be as slow as a test likes: who commits waits for it.
 pub fn quick() -> LogConfig {
-    LogConfig { min_gap: Duration::ZERO, ..Default::default() }
+    LogConfig { min_gap: Duration::ZERO, answer: Duration::from_secs(3600), ..Default::default() }
 }
 
 pub fn state(covered: Lsn, refs: &[&str]) -> State {
