@@ -10,6 +10,7 @@ pub fn from_store(e: kv_store::Error) -> Error {
         E::NoWait => Error::new(3572, e.to_string()),
         E::TooManyLocks => Error::new(1206, e.to_string()),
         E::TooLarge(_) => Error::new(1197, e.to_string()),
+        E::NoRoom => Error::new(1021, e.to_string()),
         // The transaction was idle for too long.
         E::Ended(_) => Error::new(4031, "The client was disconnected by the server because of inactivity. See wait_timeout and interactive_timeout for configuring this behavior."),
         E::Finished => Error::new(1105, e.to_string()),

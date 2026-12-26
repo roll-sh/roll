@@ -329,6 +329,8 @@ impl<E: Engine> Node<E> {
                 }
             };
             tokio::select! {
+                // In this order: an unload looks to `lost` like a takeover, from when it begins.
+                biased;
                 _ = done.cancelled() => {}
                 _ = ending => {
                     drop(db);

@@ -203,7 +203,7 @@ impl Catalog {
         // A transaction of its own: the user's must not get its snapshot from a look at a name.
         let tx = self.db.begin(TxOptions::default()).map_err(from_store)?;
         let found = tx.get(key).await.map_err(from_store)?;
-        tx.rollback().await;
+        tx.rollback().await.map_err(from_store)?;
         found.map(|b| parse(&b)).transpose()
     }
 
@@ -220,7 +220,7 @@ impl Catalog {
                 out.push(parse(v)?);
             }
         }
-        tx.rollback().await;
+        tx.rollback().await.map_err(from_store)?;
         Ok(out)
     }
 
