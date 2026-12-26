@@ -76,8 +76,8 @@ where
         let r = local(req).await;
         // The next owner may have opened the database before what ran here was stored, and not know
         // of it. What was told a client must be there for the next one (tenant-log, `Tenant`).
-        // (A lease that was lost and won again is another one.)
-        let ours = cluster.epoch(key) == Some(guard.epoch());
+        // (One that was lost and won again is another one, whatever its epoch.)
+        let ours = cluster.tenure(key) == Some(guard.tenure());
         drop(guard);
         if ours { r } else { crate::Error::Internal(anyhow::anyhow!("the database moved to another node while this ran: it may have been done or not")).into_response() }
     };
