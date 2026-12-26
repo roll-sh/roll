@@ -66,7 +66,10 @@ impl Input {
             }
             n
         } else {
-            into.reserve(READ);
+            // (Growing doubles it: a small command that comes in pieces shouldn't.)
+            if into.capacity() - into.len() < READ / 4 {
+                into.reserve(READ);
+            }
             self.r.read_buf(into).await
         };
         self.tidy();

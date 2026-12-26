@@ -340,7 +340,9 @@ impl<E: Engine> Node<E> {
         let ending = tenure.as_ref().map(|t| t.ending());
         let lease = self.lease(slot, &db, &leaving, tenure.as_ref());
         let (node, watched, watching, done) = (self.clone(), slot.clone(), Arc::downgrade(&db), closed.clone());
+        let weak = tenure.as_ref().map(Arc::downgrade);
         *state = State::Open { db, tenure, leaving: leaving.clone(), closed };
+        let tenure = weak;
         tokio::spawn(async move {
             let Some(db) = watching.upgrade() else { return };
             let ending = async {
@@ -355,7 +357,7 @@ impl<E: Engine> Node<E> {
                 _ = done.cancelled() => {}
                 _ = ending => {
                     drop(db);
-                    node.move_away(&watched, leaving).await
+                    node.move_away(&watched, leaving, tenure).await
                 }
                 _ = db.lost() => {
                     tracing::warn!(db = watched.id, "mysql: another node took the database over");
@@ -386,7 +388,9 @@ impl<E: Engine> Node<E> {
         }
         let State::Open { db, tenure, closed, .. } = std::mem::replace(&mut *state, State::Over) else { return false };
         closed.cancel();
-        if how != Close::Lost
+        // Another node may have opened it already: what this one wrote now would throw that one out.
+        let ours = how != Close::Lost && tenure.as_ref().is_none_or(|t| t.holds());
+        if ours
             && let Err(e) = db.close().await
         {
             // What it acknowledged is in the log: the next to open it reads it there.
@@ -400,10 +404,15 @@ impl<E: Engine> Node<E> {
     }
 
     /// The database goes to another node: its sessions sleep (they wake there), what is open may
-    /// end within `grace`, and the rest is closed.
-    async fn move_away(&self, slot: &Arc<Slot<E>>, leaving: CancellationToken) {
+    /// end within `grace`, and the rest is closed. Without waiting, if it is another node's already.
+    async fn move_away(&self, slot: &Arc<Slot<E>>, leaving: CancellationToken, tenure: Option<Weak<dyn Tenure>>) {
         leaving.cancel();
-        if !unused(slot, self.cfg.grace).await {
+        let ours = || tenure.as_ref().is_none_or(|t| t.upgrade().is_some_and(|t| t.holds()));
+        let until = Instant::now() + self.cfg.grace;
+        while slot.uses.load(Ordering::SeqCst) > 0 && ours() && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        if slot.uses.load(Ordering::SeqCst) > 0 {
             self.disconnect_awake(&slot.id, Why::Shutdown);
             unused(slot, Duration::from_secs(5)).await;
         }
