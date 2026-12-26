@@ -158,10 +158,12 @@ apps/nodeorms f583eeb5 columns
 apps/nodeorms fb1265c4 answer
 apps/nodeorms fc126757 columns
 apps/pma 033be726 columns
+apps/pma 06359a08 answer
 apps/pma 06c070ce columns
 apps/pma 087e5a52 columns
 apps/pma 0a51570c answer
 apps/pma 109ad82e columns
+apps/pma 142fe9bd answer
 apps/pma 17dd0c52 answer
 apps/pma 1823f443 columns
 apps/pma 19c46c20 columns
@@ -184,6 +186,7 @@ apps/pma 37bc206e answer
 apps/pma 3b1b8b60 columns
 apps/pma 3ba2fe98 columns
 apps/pma 3ca3002b columns
+apps/pma 3d7ee7ff answer
 apps/pma 416d0343 columns
 apps/pma 41d2e150 columns
 apps/pma 44b995b6 columns
@@ -200,6 +203,7 @@ apps/pma 6e017845 columns
 apps/pma 707c47dd columns
 apps/pma 772f7037 columns
 apps/pma 821673c0 columns
+apps/pma 821c8699 answer
 apps/pma 84d5af66 answer
 apps/pma 85d5b0f9 answer
 apps/pma 861ea4e6 answer
@@ -215,11 +219,13 @@ apps/pma 9bf78d73 columns
 apps/pma 9ed0f23d columns
 apps/pma a53c2771 columns
 apps/pma ae393bde columns
+apps/pma ae9d613b answer
 apps/pma aeacf921 columns
 apps/pma b13ecd08 columns
 apps/pma b5b795b2 answer
 apps/pma b6b79745 answer
 apps/pma bbac6dbd columns
+apps/pma bd897cce answer
 apps/pma c20d24b2 columns
 apps/pma c23b0b35 columns
 apps/pma c30d2645 columns
@@ -229,6 +235,7 @@ apps/pma cd638302 answer
 apps/pma d02e1137 columns
 apps/pma d43d7702 columns
 apps/pma d711b3b0 columns
+apps/pma d977732a answer
 apps/pma df0f79b3 answer
 apps/pma e11b9ebf answer
 apps/pma e12db112 columns
@@ -236,6 +243,7 @@ apps/pma e525472b answer
 apps/pma e5991552 answer
 apps/pma ef0f9b30 answer
 apps/pma efc6b8ef answer
+apps/pma f058f35c answer
 apps/pma f4042de6 columns
 apps/pma f51e250b columns
 apps/pma faaf05a1 columns

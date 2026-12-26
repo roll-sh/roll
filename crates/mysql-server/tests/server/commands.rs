@@ -100,7 +100,7 @@ async fn prepared_statements_take_parameters() {
 /// Rows of a cursor come as they are fetched, from memory or, when they are many, from a file.
 #[tokio::test]
 async fn cursors_are_fetched_from() {
-    let s = server(Config { cursor_bytes: 3 << 20, ..quick() }, None).await;
+    let s = server(Config { cursors: bytes(3 << 20), ..quick() }, None).await;
     let mut c = Client::connect(s.addr, "app.my-1").await;
     for (id, rows, length) in [(1u8, 5usize, 10usize), (2, 2000, 1000)] {
         c.command(format!("\x16rows {rows} {length}").as_bytes()).await;
@@ -137,7 +137,7 @@ async fn cursors_are_fetched_from() {
         c.recv().await.unwrap();
     }
     let (code, message) = error(&c.ask(&execute(3, 1, b"")).await);
-    assert!(code == 1114 && message.contains("over 3 MB"), "{message}");
+    assert!(code == 1114 && message.contains("no room for more of a cursor's rows"), "{message}");
     // A statement without rows opens none.
     c.ask(b"\x16begin").await;
     assert_eq!(c.ask(&execute(4, 1, b"")).await[0], 0);

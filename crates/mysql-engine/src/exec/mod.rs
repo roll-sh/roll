@@ -15,6 +15,7 @@ mod window;
 pub mod work;
 
 use crate::api::Killer;
+use crate::engine::Engine;
 use crate::fulltext::{Found, Search};
 use crate::kept::UserVars;
 use crate::plan::{self, By, Limit, Node, Op, Query, SetOp};
@@ -27,7 +28,7 @@ use join::{Hash, Loop};
 use sort::{Sorted, Sorter};
 use spill::{Kept, List};
 pub use spill::Reader;
-use work::{Budget, Charge, Work};
+use work::{Budget, Charge};
 use crate::walk::{Deep, nested};
 use kv_store::Tx;
 use mysql_types::codec::{KeyPart, encode_key};
@@ -70,9 +71,9 @@ pub struct Cx<'a> {
 }
 
 impl<'a> Cx<'a> {
-    pub fn new(tx: &'a Tx, env: &'a mut Env, user_vars: &'a mut UserVars, killer: &'a Killer, work: &Arc<Work>) -> Cx<'a> {
+    pub fn new(tx: &'a Tx, env: &'a mut Env, user_vars: &'a mut UserVars, killer: &'a Killer, engine: &Engine) -> Cx<'a> {
         Cx {
-            tx, env, user_vars, killer, locks: None, inner: None, naps: false, lock_reads: false, budget: Budget::new(work.clone()), max_recursion: 1000,
+            tx, env, user_vars, killer, locks: None, inner: None, naps: false, lock_reads: false, budget: Budget::new(engine.work.clone(), engine.room.clone()), max_recursion: 1000,
             outer: Vec::new(), results: HashMap::new(), searches: HashMap::new(), working: HashMap::new(),
         }
     }

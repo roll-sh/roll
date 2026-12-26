@@ -10,7 +10,7 @@ use crate::error::{Error, Level, Result};
 use crate::json::Json;
 use crate::temporal::{self, DateTime, MAX_TIME, MICROS, Time, days_in_month};
 use crate::types::{Kind, NOT_FIXED, Type};
-use crate::value::{Value, text, timestamp_local};
+use crate::value::{Value, part, text, timestamp_local};
 use bytes::Bytes;
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -671,7 +671,7 @@ pub fn cast_as(v: &Value, from: &Type, to: &Type, what: &str, env: &mut Env) -> 
             if limit < out.len() {
                 let what = if to.is_binary() { format!("BINARY({})", to.length) } else { format!("CHAR({})", to.length) };
                 incorrect(env, &what, &out, to)?;
-                out = out.slice(..limit);
+                out = part(&out, ..limit);
             }
             // CAST(x AS BINARY(n)) fills up with zero bytes; CHAR(n) doesn't fill up.
             if to.is_binary() && to.kind == Kind::Char && out.len() < to.length as usize {
@@ -1244,7 +1244,7 @@ fn store_string(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) ->
         if ok < out.len() {
             let m = format!("Incorrect string value: '{}' for column '{name}' at row {}", hex_shown(&out[ok..]), env.row);
             env.strict(1366, m)?;
-            out = out.slice(..ok);
+            out = part(&out, ..ok);
         }
     }
     let limit = if to.is_blob() {
@@ -1268,7 +1268,7 @@ fn store_string(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) ->
             };
             env.strict(code, m)?;
         }
-        out = out.slice(..limit);
+        out = part(&out, ..limit);
     }
     if to.kind == Kind::Char {
         if to.is_binary() {
@@ -1280,7 +1280,7 @@ fn store_string(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) ->
         } else if !env.mode.pad_char_to_full_length {
             // CHAR comes back without the spaces it was filled up with.
             let end = trimmed(&out, target);
-            return Ok(out.slice(..end));
+            return Ok(part(&out, ..end));
         }
     }
     Ok(out)

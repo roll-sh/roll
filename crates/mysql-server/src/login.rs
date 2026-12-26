@@ -47,7 +47,7 @@ fn broken(e: Broken) -> Option<SqlError> {
         Broken::Gone => None,
         Broken::Protocol(e) => Some(protocol(e)),
         // Not before a login, and its own connection's fault after one.
-        Broken::Full => None,
+        Broken::Full(_) => None,
     }
 }
 
@@ -163,6 +163,7 @@ impl<E: Engine> Node<E> {
             Resume {
                 id,
                 db,
+                who: account.who,
                 user,
                 peer,
                 tls: secured,

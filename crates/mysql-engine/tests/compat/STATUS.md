@@ -17,7 +17,7 @@ In capitals: rows that are wrong.
 | 5 | 8 | 13 | column definitions: extra no_default_value | apps/django: `SELECT kc.`constraint_name`, kc.`column_name`, kc.`referenced_table_name`, kc.`referenced_column_name`, c.`con` |
 | 5 | 7 | 32 | column definitions: length of var_string, type blob is var_string, type string is var_string | apps/nodeorms: `show columns from `k`` |
 | 5 | 5 | 9 | column definitions: extra not_null, length of longlong | apps/jdbc: `SELECT @@session.transaction_read_only` |
-| 4 | 8 | 25 | answer: HOW MANY ROWS | apps/pma: `SELECT `CHARACTER_SET_NAME` AS `Charset`, `DEFAULT_COLLATE_NAME` AS `Default collation`, `DESCRIPTION` AS `Des` |
+| 4 | 8 | 24 | answer: HOW MANY ROWS | apps/pma: `SELECT `CHARACTER_SET_NAME` AS `Charset`, `DEFAULT_COLLATE_NAME` AS `Default collation`, `DESCRIPTION` AS `Des` |
 | 4 | 7 | 39 | column definitions: extra binary, extra not_null, extra unsigned, … | apps/django: `SHOW INDEX FROM `shopapp_item`` |
 | 4 | 7 | 16 | column definitions: extra binary | apps/django: `(SELECT `shopapp_item`.`id` AS `id` FROM `shopapp_item`) UNION (SELECT `shopapp_tag`.`id` AS `id` FROM `shopap` |
 | 4 | 7 | 14 | column definitions: length of var_string, no binary, no no_default_value | apps/metabase: `SHOW TABLES` |
@@ -54,6 +54,7 @@ In capitals: rows that are wrong.
 | 1 | 2 | 3 | column definitions: extra not_null, type medium_blob is var_string | apps/tools: `CHECK TABLE `a`` |
 | 1 | 2 | 3 | column definitions: no timestamp | apps/nodeorms: `select * from `k` where `label` like 'a%' or `n` is null order by `id` asc limit 1` |
 | 1 | 2 | 2 | column definitions: charset, extra no_default_value, length of datetime, … | apps/pma: `SELECT `EVENT_SCHEMA` AS `Db`, `EVENT_NAME` AS `Name`, `DEFINER` AS `Definer`, `TIME_ZONE` AS `Time zone`, `EV` |
+| 1 | 1 | 9 | 1049 42000 Unknown database '…' | apps/pma: `USE `mysql`` |
 | 1 | 1 | 9 | column definitions: extra on_update_now, extra timestamp | apps/typeorm: `SELECT `User`.`id` AS `User_id`, `User`.`age` AS `User_age`, `User`.`balance` AS `User_balance`, `User`.`kind`` |
 | 1 | 1 | 5 | 1227 42000 Access denied; you need (at least one of) the SUPER, REPLICATION CLIENT privilege(s) for this operation | apps/pma: `SHOW BINARY LOGS` |
 | 1 | 1 | 3 | answer: extra warning 1305 | apps/tools: `/*!50106 DROP EVENT IF EXISTS `ev` */` |
@@ -152,8 +153,9 @@ In capitals: rows that are wrong.
 | 0 | 1 | 1 | column definitions: extra part_key, extra pri_key | ddl/routines: `SELECT id, f(id) AS d FROM t WHERE f(id) > 2 ORDER BY f(id) DESC` |
 | 0 | 1 | 1 | column definitions: length of double | types/compare: `SELECT 1 + '1', '1' + '1', '1a' + 1, 1.5 + '1.5', 1 + NULL, -'5'` |
 | 0 | 1 | 1 | column definitions: length of double, length of newdecimal | types/compare: `SELECT 1.0, 1.10, .5, 1e3, 1.5e-3, 1e100, 123456789012345678901234567890, -0, -0.0, 0x10 + 0` |
-| 0 | 1 | 1 | column definitions: length of double, type long_blob is blob | ddl/programs_more: `SELECT @a, @s, @d, @f, @unset` |
+| 0 | 1 | 1 | column definitions: length of double, length of newdecimal, type long_blob is blob | ddl/programs_more: `SELECT @a, @s, @d, @f, @unset` |
 | 0 | 1 | 1 | column definitions: length of longlong, no binary | types/json_table: `SELECT JSON_VALUE('{"a": "7"}', '$.a'), JSON_VALUE('{"a": "7"}', '$.a' RETURNING UNSIGNED), JSON_VALUE('{"a": ` |
+| 0 | 1 | 1 | column definitions: length of newdecimal, type long_blob is null | basic/prepared: `SELECT @a, @b, @c, @nope, @n := @n + 1` |
 | 0 | 1 | 1 | column definitions: length of var_string, no binary, table | query/rollup: `SELECT y, c, SUM(n), COUNT(*), SUM(d) FROM s GROUP BY y, c WITH ROLLUP` |
 | 0 | 1 | 1 | column definitions: length of var_string, no no_default_value, type long is longlong | meta/show: `SHOW CHARACTER SET LIKE 'utf8%'` |
 | 0 | 1 | 1 | column definitions: length of var_string, table | query/joins: `SELECT * FROM a, LATERAL (SELECT y FROM b WHERE b.a_id = a.id ORDER BY y DESC LIMIT 1) l` |
@@ -161,7 +163,6 @@ In capitals: rows that are wrong.
 | 0 | 1 | 1 | column definitions: no not_null | query/subqueries: `SELECT (SELECT 1), (SELECT n FROM u WHERE id = 9)` |
 | 0 | 1 | 1 | column definitions: table | ddl/programs_more: `SELECT * FROM vf ORDER BY id` |
 | 0 | 1 | 1 | column definitions: type long is longlong, type long_blob is blob | ddl/handlers: `CALL diag()` |
-| 0 | 1 | 1 | column definitions: type long_blob is null | basic/prepared: `SELECT @a, @b, @c, @nope, @n := @n + 1` |
 | 0 | 1 | 1 | column definitions: type longlong is long | basic/prepared: `SELECT @a := id FROM t ORDER BY id` |
 | 0 | 1 | 1 | column definitions: type medium_blob is blob | ddl/programs_more: `SELECT txt(), HEX(txt()), en(), en() + 0` |
 | 0 | 1 | 1 | column definitions: type null is var_string | meta/show: `SELECT * FROM information_schema.schemata WHERE schema_name = 'test'` |
@@ -175,7 +176,7 @@ In capitals: rows that are wrong.
 
 ## Scripts
 
-Applications: 2774 of 2870 answers right (367 of them with other column definitions). Areas: 1780 of 1878 answers right (156 of them with other column definitions).
+Applications: 2766 of 2870 answers right (367 of them with other column definitions). Areas: 1780 of 1878 answers right (156 of them with other column definitions).
 
 ### The programs themselves, on roll mysql
 
@@ -227,7 +228,7 @@ MySQL Connector/J       runs through, 20 lines differ
 | apps/laravel | 204 | 209 | 11 |
 | apps/metabase | 80 | 82 | 25 |
 | apps/nodeorms | 71 | 76 | 17 |
-| apps/pma | 252 | 283 | 52 |
+| apps/pma | 244 | 283 | 52 |
 | apps/prisma | 188 | 188 | 23 |
 | apps/rails | 118 | 124 | 18 |
 | apps/sqlalchemy | 109 | 112 | 14 |

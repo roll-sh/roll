@@ -50,6 +50,15 @@ impl Value {
         Value::Bytes(Bytes::copy_from_slice(s.as_bytes()))
     }
 
+    /// The same, in a buffer of its own size: what is a part of a buffer keeps all of it. For whatever
+    /// is kept for longer than its statement.
+    pub fn own(self) -> Value {
+        match self {
+            Value::Bytes(b) => Value::Bytes(Bytes::copy_from_slice(&b)),
+            v => v,
+        }
+    }
+
     pub fn bool(b: bool) -> Value {
         Value::Int(b as i64)
     }
@@ -85,6 +94,13 @@ impl Value {
             _ => 0,
         }
     }
+}
+
+/// A part of `b`, copied if it is the smaller half: a part keeps all of the buffer, which
+/// [`Value::heap_size`] doesn't see.
+pub fn part(b: &Bytes, range: impl std::ops::RangeBounds<usize>) -> Bytes {
+    let p = b.slice(range);
+    if p.len() < b.len() / 2 { Bytes::copy_from_slice(&p) } else { p }
 }
 
 /// A DOUBLE as MySQL writes it: the shortest digits that read back, with an exponent below 1e-15

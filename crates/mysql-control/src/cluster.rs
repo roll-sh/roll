@@ -35,11 +35,16 @@ fn ride_out(c: &Cluster) -> Duration {
 
 struct Leases(Arc<Cluster>);
 
-struct Held(Guard);
+struct Held(Guard, Arc<Cluster>);
 
 impl Tenure for Held {
     fn ending(&self) -> BoxFuture<'static, ()> {
         Box::pin(self.0.ending())
+    }
+
+    /// The epoch: the lease may be this node's again after somebody else had it.
+    fn holds(&self) -> bool {
+        self.1.epoch(self.0.key()) == Some(self.0.epoch())
     }
 }
 
@@ -49,7 +54,7 @@ impl Owner for Leases {
             let until = Instant::now() + ride_out(&self.0);
             loop {
                 match self.0.route_async(&key(db)).await {
-                    Ok(Route::Local(guard)) => return Ok(Box::new(Held(guard)) as Box<dyn Tenure>),
+                    Ok(Route::Local(guard)) => return Ok(Box::new(Held(guard, self.0.clone())) as Box<dyn Tenure>),
                     Ok(Route::Forward(node)) => return Err(Refused::Elsewhere(node.url)),
                     Ok(Route::Unavailable { retry_after }) if Instant::now() < until => tokio::time::sleep(retry_after.min(Duration::from_millis(200))).await,
                     Ok(Route::Unavailable { .. }) => return Err(Refused::Moving),
@@ -296,7 +301,7 @@ mod tests {
     /// A login for `app` of `my-1`, as [`Resume`] writes it.
     fn login() -> Vec<u8> {
         let text = |s: &str| [&[s.len() as u8][..], s.as_bytes()].concat();
-        let body = [&[2, 7, 0, 0, 0][..], &text("my-1"), &text("app"), &text("127.0.0.1:5"), &[0; 17], &[100, 0, 0, 0], &[0; 4], &[0, 3, 1], &[0, 255, 0], &text(SCHEMA), &[0; 4]].concat();
+        let body = [&[3, 7, 0, 0, 0][..], &text("my-1"), &text("app"), &text("127.0.0.1:5"), &[0; 17], &[100, 0, 0, 0], &[0; 4], &[0, 3, 1], &[0, 255, 0], &text(SCHEMA), &[0; 4]].concat();
         [&(body.len() as u32).to_le_bytes()[..], &body].concat()
     }
 
