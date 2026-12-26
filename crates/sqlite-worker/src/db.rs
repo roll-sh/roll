@@ -32,6 +32,9 @@ pub enum Error {
     /// The connection is gone, and with it the transaction it had open.
     #[error("{0}")]
     Lost(&'static str),
+    /// Object storage is slow, or away.
+    #[error("object storage didn't answer in time: whether the last changes are kept isn't known")]
+    Unsure,
     #[error("SQLite's process couldn't be started: {0}")]
     Start(#[source] io::Error),
     #[error(transparent)]
@@ -73,7 +76,8 @@ struct Link {
 }
 
 impl Db {
-    /// `store` is this database's alone: nothing else writes to it.
+    /// `store` is this database's alone: nothing else writes to it. Whoever opened it closes it, after this, and gives both up
+    /// once [`store::Db::lost`] says so: from then on every answer is an error.
     pub fn open(pool: &Arc<Pool>, store: store::Db) -> Result<Arc<Self>, Error> {
         let newest = store.snapshot()?;
         let state = In { worker: None, idle: vec![], snapshots: BTreeMap::from([(newest.version(), newest)]), next: 1, users: 0, last_used: Instant::now(), closed: false };
@@ -205,9 +209,37 @@ impl Db {
         Ok(Rewrite { writer, user, _one: one })
     }
 
-    /// The snapshot of the newest commit, durable or not.
+    /// The inner error: nothing was committed. The outer one: that isn't known, or what is there can't be read.
+    async fn commit(&self, writer: Result<Writer, String>, base: Version, count: u32, pages: &[u32], in_use: Vec<Version>, raw: Bytes) -> Result<Result<Version, String>, Error> {
+        let _one = self.commits.lock().await;
+        let max = self.pool.cfg.limits.max_pages;
+        if count == 0 || count > max {
+            return Ok(Err(format!("the database would be larger than {} MB", (max as u64 * PAGE as u64) >> 20)));
+        }
+        let (writer, pages) = match (writer, images(pages, raw, count)) {
+            (Ok(w), Ok(p)) => (w, p),
+            (Err(e), _) | (_, Err(e)) => return Ok(Err(e)),
+        };
+        let version = match writer.commit(pages, count).await {
+            Ok(c) => c.version,
+            Err(e) => return Ok(Err(e.to_string())),
+        };
+        let newest = self.newest().await?;
+        let in_use: HashSet<Version> = in_use.into_iter().collect();
+        let mut s = self.state.lock();
+        // (A connection may begin to read `base` until the worker hears of the new version.)
+        s.snapshots.retain(|v, _| *v == base || in_use.contains(v));
+        s.snapshots.insert(version, newest);
+        Ok(Ok(version))
+    }
+
+    async fn stored(&self, version: Version) -> Result<(), Error> {
+        Ok(tokio::time::timeout(self.pool.cfg.settle, self.store.durable(version)).await.map_err(|_| Error::Unsure)??)
+    }
+
+    /// The snapshot of the newest commit, durable or not. (It may have to wait for merges to catch up.)
     async fn newest(&self) -> Result<Snapshot, store::Error> {
-        Ok(self.store.write(None, self.pool.cfg.wait).await?.snapshot().clone())
+        Ok(self.store.write(None, Duration::from_secs(60)).await?.snapshot().clone())
     }
 }
 
@@ -254,13 +286,16 @@ impl Rewrite {
         Ok(self.writer.put(pages).await?)
     }
 
-    /// Returns once it's stored.
+    /// Returns once it's stored. It goes on to its end whether that is waited for or not.
     pub async fn finish(self, count: u32) -> Result<(), Error> {
-        let db = &self.user.0;
-        let version = self.writer.commit(vec![], count).await?.version;
-        let newest = db.newest().await?;
-        db.state.lock().snapshots = BTreeMap::from([(newest.version(), newest)]);
-        Ok(db.store.durable(version).await?)
+        let whole = async move {
+            let db = &self.user.0;
+            let version = self.writer.commit(vec![], count).await?.version;
+            let newest = db.newest().await?;
+            db.state.lock().snapshots = BTreeMap::from([(newest.version(), newest)]);
+            db.stored(version).await
+        };
+        tokio::spawn(whole).await.map_err(|_| CRASHED)?
     }
 }
 
@@ -357,7 +392,7 @@ impl Conn {
     pub async fn settle(&self) -> Result<(), Error> {
         let db = &self.user.0;
         let newest = db.state.lock().snapshots.last_key_value().map_or(0, |(v, _)| *v);
-        Ok(db.store.durable(self.state.version.min(newest)).await?)
+        db.stored(self.state.version.min(newest)).await
     }
 
     async fn request(&mut self, message: ToWorker, read_only: bool, time_ms: u64) -> Result<(), Error> {
@@ -405,6 +440,11 @@ impl Conn {
                 Err(e)
             }
             Ok(Err(_)) => Err(self.lose()),
+            // (A commit was on its way, and still is.)
+            Err(_) if self.link.is_none() => {
+                self.lose();
+                Err(Error::Unsure)
+            }
             Err(_) => {
                 self.lose();
                 Err(Error::Lost("the statement didn't stop when its time was over: SQLite's process was ended"))
@@ -424,10 +464,22 @@ impl Conn {
                     self.writer = None;
                     continue;
                 }
-                FromWorker::Commit { base, count, pages, in_use } => match self.commit(base, count, &pages, in_use, raw).await? {
-                    Ok(version) => Ok((ToWorker::Committed { version }, vec![])),
-                    Err(e) => Err(e),
-                },
+                FromWorker::Commit { base, count, pages, in_use } => {
+                    let writer = self.writer(base).await;
+                    let (user, mut link) = (User::new(&self.user.0)?, self.link.take().ok_or(CRASHED)?);
+                    // To its end, even if nobody waits for this connection any more: the worker must hear what became of it.
+                    let whole = tokio::spawn(async move {
+                        let answer = match user.0.commit(writer, base, count, &pages, in_use, raw).await? {
+                            Ok(version) => ToWorker::Committed { version },
+                            Err(message) => ToWorker::Refused { message },
+                        };
+                        let frame = wire::header(&answer, 0).map_err(|_| CRASHED)?;
+                        link.socket.get_mut().write_all(&frame).await.map_err(|_| CRASHED)?;
+                        Ok::<_, Error>(link)
+                    });
+                    self.link = Some(whole.await.map_err(|_| CRASHED)??);
+                    continue;
+                }
                 FromWorker::Rows { version, .. } => {
                     self.state.version = version;
                     return Ok(message);
@@ -485,35 +537,6 @@ impl Conn {
         writer.put(pages).await.map_err(|e| e.to_string())?;
         self.writer = Some(writer);
         Ok(())
-    }
-
-    /// The inner error: nothing was committed. The outer one: that isn't known, or what is there can't be read.
-    async fn commit(&mut self, base: Version, count: u32, pages: &[u32], in_use: Vec<Version>, raw: Bytes) -> Result<Result<Version, String>, Error> {
-        let db = self.user.0.clone();
-        let _one = db.commits.lock().await;
-        let max = db.pool.cfg.limits.max_pages;
-        if count == 0 || count > max {
-            return Ok(Err(format!("the database would be larger than {} MB", (max as u64 * PAGE as u64) >> 20)));
-        }
-        let (pages, writer) = match images(pages, raw, count) {
-            Ok(pages) => (pages, self.writer(base).await),
-            Err(e) => return Ok(Err(e)),
-        };
-        let writer = match writer {
-            Ok(w) => w,
-            Err(e) => return Ok(Err(e)),
-        };
-        let version = match writer.commit(pages, count).await {
-            Ok(c) => c.version,
-            Err(e) => return Ok(Err(e.to_string())),
-        };
-        let newest = db.newest().await?;
-        let in_use: HashSet<Version> = in_use.into_iter().collect();
-        let mut s = db.state.lock();
-        // (A connection may begin to read `base` until the worker hears of the new version.)
-        s.snapshots.retain(|v, _| *v == base || in_use.contains(v));
-        s.snapshots.insert(version, newest);
-        Ok(Ok(version))
     }
 }
 

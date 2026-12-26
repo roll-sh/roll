@@ -1,0 +1,11 @@
+CREATE TABLE d (id INT PRIMARY KEY, v INT);
+INSERT INTO d VALUES (1, 1), (2, 2), (3, 3), (4, 4);
+s1: BEGIN;
+s2: BEGIN;
+s1: UPDATE d SET v = 10 WHERE id IN (1, 3, 4);
+s2: UPDATE d SET v = 20 WHERE id = 2;
+s1 waits: UPDATE d SET v = 11 WHERE id = 2;
+s2: UPDATE d SET v = 21 WHERE id = 1;
+s1 finishes;
+s1: COMMIT;
+s2: SELECT * FROM d ORDER BY id;

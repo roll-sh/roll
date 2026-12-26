@@ -1,0 +1,140 @@
+>>> 9c13e3cf s1 CREATE TABLE t (id INT PRIMARY KEY, a VARCHAR(10), d DECIMAL(5,2))
+  ok 0
+>>> 0c717107 s1 PREPARE i FROM 'INSERT INTO t VALUES (?, ?, ?)'
+  ok 0 Statement prepared
+>>> 51dbc2f6 s1 SET @a = 1, @b = 'x', @c = 1.5
+  ok 0
+>>> d270fefc s1 EXECUTE i USING @a, @b, @c
+  ok 1
+>>> d371008f s1 EXECUTE i USING @a, @b, @c
+  error 1062 23000 Duplicate entry '1' for key 't.PRIMARY'
+>>> 84fa34f7 s1 EXECUTE i USING @a
+  error 1210 HY000 Incorrect arguments to EXECUTE
+>>> 51601f70 s1 SET @a = 2, @b = NULL
+  ok 0
+>>> d4710222 s1 EXECUTE i USING @a, @b, @c
+  ok 1
+>>> aa83f2af s1 PREPARE s FROM 'SELECT *, ? AS p FROM t WHERE id >= ? ORDER BY id LIMIT ?'
+  ok 0 Statement prepared
+>>> f1b7ada2 s1 SET @n = 1
+  ok 0
+>>> 5bab1194 s1 EXECUTE s USING @b, @n, @n
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a var_string(40) charset 255 from test.t
+# d newdecimal(7,2) charset 63 from test.t
+# p var_string(65532,31) charset 255
+  = id | a | d | p
+  1 | x | 1.50 | \N
+  rows 1
+>>> 34785e04 s1 PREPARE bad FROM 'SELEC'
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'SELEC' at line 1
+>>> a18fb9c1 s1 PREPARE two FROM 'SELECT 1; SELECT 2'
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'SELECT 2' at line 1
+>>> 5e4e2fa5 s1 EXECUTE nope
+  error 1243 HY000 Unknown prepared statement handler (nope) given to EXECUTE
+>>> 6e8f96aa s1 DEALLOCATE PREPARE s
+  ok 0
+>>> 5cab1327 s1 EXECUTE s USING @b, @n, @n
+  error 1243 HY000 Unknown prepared statement handler (s) given to EXECUTE
+>>> 31f57c01 s1 SELECT @a, @b, @c, @nope, @n := @n + 1
+# @a longlong(21) charset 63 binary
+# @b long_blob(268435440,31) charset 255
+# @c newdecimal(67,30) charset 63 binary
+# @nope var_string(65532,31) charset 63 binary
+# @n := @n + 1 longlong(22) charset 63 binary
+  = @a | @b | @c | @nope | @n := @n + 1
+  2 | \N | 1.5 | \N | 2
+  rows 1
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+>>> 50968361 s1 SELECT @a := id FROM t ORDER BY id
+# @a := id longlong(11) charset 63 not_null binary
+  = @a := id
+  1
+  2
+  rows 2
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+>>> 0c74caad s1 SELECT id, a INTO @x, @y FROM t WHERE id = 1
+  ok 1
+>>> ee737be3 s1 SELECT @x, @y
+# @x longlong(21) charset 63 binary
+# @y long_blob(268435440,31) charset 255
+  = @x | @y
+  1 | x
+  rows 1
+>>> cfd7480d s1 SELECT id INTO @x FROM t
+  error 1172 42000 Result consisted of more than one row
+>>> 092088c6 s1 SELECT id INTO @x FROM t WHERE id = 99
+  ok 0
+  warning 1329 No data - zero rows fetched, selected, or processed
+>>> b7aa6d8a s1 SELECT FOUND_ROWS(), ROW_COUNT()
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+# ROW_COUNT() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS() | ROW_COUNT()
+  0 | -1
+  rows 1
+  warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+>>> 8c197df9 s1 UPDATE t SET d = 9
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> a2923057 s1 SELECT ROW_COUNT()
+# ROW_COUNT() longlong(21) charset 63 not_null binary
+  = ROW_COUNT()
+  2
+  rows 1
+>>> 314016cc s1 SELECT SQL_CALC_FOUND_ROWS id FROM t ORDER BY id LIMIT 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  rows 1
+  warning 1287 SQL_CALC_FOUND_ROWS is deprecated and will be removed in a future release. Consider using two separate queries instead.
+>>> dfb944e3 s1 SELECT FOUND_ROWS()
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS()
+  2
+  rows 1
+  warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+>>> ebb7d089 s1 SET @@session.sql_mode = 'ANSI_QUOTES,PIPES_AS_CONCAT'
+  ok 0
+>>> 4a71b169 s1 SELECT "id" FROM t ORDER BY "id"
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  rows 2
+>>> af2b3019 s1 SELECT 'a' || 'b'
+# 'a' \|\| 'b' var_string(8,31) charset 255 not_null
+  = 'a' \|\| 'b'
+  ab
+  rows 1
+>>> 0da6a820 s1 SET SESSION sql_mode = DEFAULT
+  ok 0
+>>> 46cc81b8 s1 SELECT 1 || 0, 'a' || 'b'
+# 1 \|\| 0 longlong(1) charset 63 not_null binary
+# 'a' \|\| 'b' longlong(1) charset 63 not_null binary
+  = 1 \|\| 0 | 'a' \|\| 'b'
+  1 | 0
+  rows 1
+  warning 1287 '\|\| as a synonym for OR' is deprecated and will be removed in a future release. Please use OR instead
+  warning 1287 '\|\| as a synonym for OR' is deprecated and will be removed in a future release. Please use OR instead
+  warning 1292 Truncated incorrect DOUBLE value: 'a'
+  warning 1292 Truncated incorrect DOUBLE value: 'b'
+>>> 299936c8 s1 SET nope = 1
+  error 1193 HY000 Unknown system variable 'nope'
+>>> 00617991 s1 SET sql_mode = 'NOPE'
+  error 1231 42000 Variable 'sql_mode' can't be set to the value of 'NOPE'
+>>> 39cb03b1 s1 SET GLOBAL nope = 1
+  error 1193 HY000 Unknown system variable 'nope'
+>>> 7386de1e s1 SELECT /*+ MAX_EXECUTION_TIME(1000) */ 1 /*! + 1 */ /*!99999 + 1 */
+# 1  + 1 longlong(3) charset 63 not_null binary
+  = 1  + 1
+  2
+  rows 1
+>>> d5bb8b8f s1 DO SLEEP(0), RELEASE_LOCK('x')
+  ok 0
+>>> a69857a3 s1 SELECT GET_LOCK('a', 0), IS_FREE_LOCK('a'), RELEASE_LOCK('a'), RELEASE_LOCK('a')
+# GET_LOCK('a', 0) longlong(1) charset 63 binary
+# IS_FREE_LOCK('a') longlong(1) charset 63 binary
+# RELEASE_LOCK('a') longlong(1) charset 63 binary
+# RELEASE_LOCK('a') longlong(1) charset 63 binary
+  = GET_LOCK('a', 0) | IS_FREE_LOCK('a') | RELEASE_LOCK('a') | RELEASE_LOCK('a')
+  1 | 0 | 1 | \N
+  rows 1
