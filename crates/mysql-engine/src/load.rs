@@ -397,7 +397,7 @@ impl Session {
             file.rows = bytes;
             file.kept.set(file.text.len() + bytes)?;
             self.rows_before = count - rows.len() as u64;
-            self.lend(the_file(), Arc::new(Relation::Made(made.clone(), Arc::new(rows))));
+            self.lend(the_file(), Arc::new(Relation::Made(made.clone(), Arc::new(rows.into()))));
             let mut env = self.env();
             let c = self.change_with(insert, &[], &mut env).await;
             self.keep_env(env);

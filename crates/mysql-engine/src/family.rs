@@ -175,7 +175,7 @@ pub fn tell_children<'s>(family: &'s Family, m: &'s Member, old: &'s [Value], ne
                 if depth >= MAX_DEPTH {
                     return Err(Error::new(3008, format!("Foreign key cascade delete/update exceeds max depth of {MAX_DEPTH}.")));
                 }
-                let w = Writer { rows: &child.rows, tx: cx.tx };
+                let w = Writer::new(&child.rows, cx);
                 for (row, key) in rows {
                     cx.killer.check()?;
                     if action == Action::Cascade && new.is_none() {

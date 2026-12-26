@@ -46,8 +46,11 @@ impl Session {
                 }
                 let mut found: Vec<(String, &str)> = crate::info::tables_of(&schema);
                 if !crate::info::is_system(&schema) {
-                    let its = self.engine.catalog.relations(&schema).await?;
-                    found.extend(its.iter().map(|r| (r.name().to_string(), if matches!(r, Relation::Table(_)) { "BASE TABLE" } else { "VIEW" })));
+                    let mut its = self.engine.catalog.each::<Relation>(crate::catalog::keys::relations(&schema))?;
+                    while let Some(r) = its.next(&|_| true).await? {
+                        self.killer.check()?;
+                        found.push((r.name().to_string(), if matches!(r, Relation::Table(_)) { "BASE TABLE" } else { "VIEW" }));
+                    }
                 }
                 found.retain(|(name, _)| self.rights.sees_table(&Name { schema: schema.clone(), name: name.clone() }));
                 let rows = found.iter().map(|(name, kind)| if *full { vec![text(name), text(kind)] } else { vec![text(name)] }).collect();
@@ -175,10 +178,9 @@ impl Session {
             Show::TableStatus { schema, filter } => {
                 let schema = self.schema_of(schema.as_ref()).await?;
                 let mut rows = Vec::new();
-                for r in self.engine.catalog.relations(&schema).await? {
-                    if !self.rights.sees_table(&Name { schema: schema.clone(), name: r.name().into() }) {
-                        continue;
-                    }
+                let mut its = self.engine.catalog.each::<Relation>(crate::catalog::keys::relations(&schema))?;
+                while let Some(r) = its.next(&|n| self.rights.sees_table(&Name { schema: schema.clone(), name: n.into() })).await? {
+                    self.killer.check()?;
                     let Relation::Table(t) = &r else {
                         let mut row = vec![Value::Null; 18];
                         (row[0], row[17]) = (text(r.name()), text("VIEW"));
@@ -286,7 +288,7 @@ impl Session {
         let name = Name { schema: String::new(), name: "show".into() };
         let mut table = Table::NONE;
         (table.name, table.next_column, table.columns) = (name.name.clone(), made.len() as u32, made);
-        let relations = [(crate::bind::Called { name, shared: false }, Some(Arc::new(Relation::Made(Arc::new(table), Arc::new(rows)))))].into();
+        let relations = [(crate::bind::Called { name, shared: false }, Some(Arc::new(Relation::Made(Arc::new(table), Arc::new(rows.into())))))].into();
         let from = ast::NamedTable { name: ast::ObjectName { schema: Some(ident("")), name: ident("show") }, partitions: vec![], alias: None, index_hints: vec![] };
         let select = ast::Select {
             hints: vec![], options: Default::default(), items: vec![ast::SelectItem::Wildcard { schema: None, table: None, span }],

@@ -384,7 +384,7 @@ impl Session {
         let counter = self.engine.db.counter(t.id as u64).await.map_err(from_store)?;
         let hidden = self.engine.db.counter(t.id as u64 | crate::statement::HIDDEN).await.map_err(from_store)?;
         let mut cx = Cx::new(tx, &mut env, &mut self.user_vars, &self.killer, &self.engine);
-        let w = Writer { rows: &to, tx: tx };
+        let w = Writer::new(&to, &cx);
         let mut run = crate::exec::Run::new(plan);
         let mut count = 0;
         while let Some(rows) = run.next(&mut cx).await? {
@@ -602,6 +602,7 @@ impl Session {
         let mut scan = change.tx.scan(rows.indexes[0].span.clone().into(), ScanOptions::default()).map_err(from_store)?;
         let mut row = vec![Value::Null; t.columns.len()];
         let wanted = rows.wanted(&columns);
+        let mut care = crate::fulltext::Care::new(crate::exec::work::Budget::new(self.engine.work.clone(), self.engine.room.clone()), &self.killer);
         loop {
             let batch = self.killer.guard(std::pin::pin!(scan.next_batch())).await?.map_err(from_store)?;
             if batch.is_empty() {
@@ -610,9 +611,7 @@ impl Session {
             for (key, stored) in batch.iter() {
                 rows.fill(stored, &wanted, &mut row)?;
                 if t.indexes[index].kind == crate::catalog::IndexKind::FullText {
-                    for (k, v) in crate::fulltext::entries(&rows, index, &row, key)? {
-                        change.tx.load(k.into(), Some(v.into())).await.map_err(from_store)?;
-                    }
+                    crate::fulltext::change(&change.tx, &rows, index, None, Some(&row), key, &mut care).await?;
                     continue;
                 }
                 let (k, v) = rows.entry(index, &row, key)?;
@@ -775,7 +774,7 @@ impl Session {
         env.row = 0;
         let mut none = crate::kept::UserVars::default();
         let mut cx = Cx::new(&change.tx, &mut env, &mut none, &self.killer, &self.engine);
-        let w = Writer { rows: &to, tx: &change.tx };
+        let w = Writer::new(&to, &cx);
         let mut scan = change.tx.scan(from.indexes[0].span.clone().into(), ScanOptions::default()).map_err(from_store)?;
         let mut before = vec![Value::Null; old.columns.len()];
         loop {

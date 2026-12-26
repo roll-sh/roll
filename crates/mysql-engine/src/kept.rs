@@ -111,7 +111,7 @@ const LONG: usize = 64 << 10;
 /// runs.
 pub fn parse(sql: &[u8], mode: &mysql_parser::Mode, tree: &mut Kept) -> std::result::Result<mysql_parser::Parsed, mysql_parser::ParseError> {
     tree.is(0);
-    let parsed = mysql_parser::parse_within(sql, mode, &mut |n| tree.set(tree.bytes() + n * WITH_PLAN).is_ok())?;
+    let parsed = crate::walk::roomy(sql.len(), || mysql_parser::parse_within(sql, mode, &mut |n| tree.set(tree.bytes() + n * WITH_PLAN).is_ok()))?;
     let text = parsed.statement.span.of(sql).len();
     if text > LONG {
         tree.set(tree.bytes() + text).map_err(|e| mysql_parser::ParseError { code: e.code, sqlstate: "HY000", message: e.message })?;
