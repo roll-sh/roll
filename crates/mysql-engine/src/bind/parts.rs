@@ -93,20 +93,3 @@ fn same(a: &Expr, b: &Expr) -> bool {
 fn all(a: &[Expr], b: &[Expr]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b))
 }
-
-/// The first function in a definition's expression whose value isn't its arguments' alone.
-pub fn disallowed(e: &Expr) -> Option<String> {
-    let mut found = None;
-    e.any(&mut |e| {
-        found = match &e.kind {
-            // Of a time it is only a number; of none, it is now.
-            ExprKind::Call { function, args } if function.0.volatility() != mysql_types::func::Volatility::Immutable && (args.is_empty() || function.0.name() != "unix_timestamp") => {
-                Some(function.0.name().to_string())
-            }
-            ExprKind::Stored(call, _) => Some(format!("`{}`", call.routine.name)),
-            _ => None,
-        };
-        found.is_some()
-    });
-    found
-}

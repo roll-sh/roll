@@ -7,7 +7,6 @@ use crate::access::rights::new_name;
 use crate::walk::deep;
 use crate::api::Done;
 use crate::catalog::{Event, IndexKind, ProgramKind, Relation, Routine, Schema, StoredType, Table, View};
-use crate::plan::ExprKind;
 use crate::alter::{self, Altered};
 use crate::bind::rules::Rules;
 use crate::catalog::store::Change;
@@ -829,40 +828,24 @@ impl Session {
         })
     }
 
-    /// A new definition's expressions, bound and allowed, and the types of its functional indexes' parts,
+    /// A new definition's expressions, bound, and the types of its functional indexes' parts,
     /// which follow from them.
     pub(crate) async fn define_rules(&mut self, t: &mut Table) -> Result<Rules> {
         let parts = t.columns.iter().any(|c| c.is_part());
-        let rules = match self.rules_of(t).await {
-            Err(e) if parts && e.code == 1054 => return Err(Error::new(1054, e.message.replace("'generated column function'", "'functional index'"))),
-            r => r?,
-        };
+        let rules = self.rules_of(t).await?;
         for (at, e) in &rules.generated {
             let c = &t.columns[*at];
-            let function = crate::bind::parts::disallowed(e);
             if !c.is_part() {
-                if let Some(f) = function {
-                    return Err(Error::new(3763, format!("Expression of generated column '{}' contains a disallowed function: {f}.", c.name)));
-                }
                 continue;
-            }
-            let index = t.indexes.iter().find(|i| i.parts.iter().any(|p| p.column == c.id)).map_or("", |i| &*i.name);
-            if function.is_some() || e.any(&mut |e| matches!(e.kind, ExprKind::UserVar(_) | ExprKind::AssignUserVar(..))) {
-                return Err(Error::new(3758, format!("Expression of functional index '{index}' contains a disallowed function.")));
             }
             let mut ty = e.ty.clone();
             match ty.kind {
                 Kind::Json | Kind::Geometry => return Err(Error::new(3753, "Cannot create a functional index on a function that returns a JSON or GEOMETRY value.")),
                 _ if ty.is_blob() => return Err(Error::new(3757, "Cannot create a functional index on an expression that returns a BLOB or TEXT. Please consider using CAST.")),
                 Kind::Null => return Err(Error::new(3761, format!("The used storage engine cannot index the expression '{}'.", c.part().unwrap_or_default()))),
-                _ => ty.literal_bits = false,
+                _ => (ty.literal_bits, ty.dated) = (false, false),
             }
             t.columns[*at].ty = StoredType::of(&ty, false);
-        }
-        for (name, e) in &rules.checks {
-            if let Some(f) = crate::bind::parts::disallowed(e) {
-                return Err(Error::new(3814, format!("An expression of a check constraint '{name}' contains disallowed function: {f}.")));
-            }
         }
         if !parts {
             return Ok(rules);
