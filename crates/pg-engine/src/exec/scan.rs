@@ -1974,25 +1974,10 @@ fn column_end_by_index(t: &Table, col: usize, min: bool, count: bool, ctx: &Exec
     end_of_index(t, &ix, EndOf::Column(col), min, count, ctx)
 }
 
-/// A type whose end an index's first entries give (`column_end_by_index`, `index_end`).
+/// A type whose end an index's first entries give (`column_end_by_index`, `index_end`): its keys
+/// are in its order.
 fn end_type(ty: &crate::types::DataType) -> bool {
-    use crate::types::DataType as T;
-    matches!(
-        ty,
-        T::Int2
-            | T::Int4
-            | T::Int8
-            | T::Oid
-            | T::Float4
-            | T::Float8
-            | T::Numeric(_)
-            | T::Date
-            | T::Timestamp(_)
-            | T::Timestamptz(_)
-            | T::Text
-            | T::Varchar(_)
-            | T::Bpchar(_)
-    )
+    matches!(ty, crate::types::DataType::Bpchar(_)) || (ty.keyed_in_order() && ty.equal_keys())
 }
 
 /// The end of an index expression (`VarRef::expr`): the first key column of index `ix`, read
@@ -8982,17 +8967,25 @@ impl Node for ScanNode {
             || self.sample.is_some()
             || self.only.is_some()
             || self.one_run
+            || self.par.is_some()
             || self.emitted > 0
         {
             return None;
         }
+        // (A column by its place in the rows the scan makes: once a projection above has asked for
+        // some columns only (`project_columns`), those, in their order. A key that isn't among them
+        // ends the order: what comes after it is sorted only within it.)
+        let place = |c: usize| match self.proj.as_deref() {
+            Some(p) => p.iter().position(|&x| x as usize == c),
+            None => Some(c),
+        };
         let cols: Vec<(usize, bool, bool)> = ix
             .columns
             .iter()
             .map_while(|c| match c.key {
                 // (A backward scan: each key the other way.)
                 IndexKey::Column(i) if c.opclass == 0 && c.collation.is_none() && p.table.columns.get(i).is_some_and(|c| c.ty.keyed_in_order()) => {
-                    Some((i, c.desc != p.reverse, c.nulls_first != p.reverse))
+                    Some((place(i)?, c.desc != p.reverse, c.nulls_first != p.reverse))
                 }
                 _ => None,
             })

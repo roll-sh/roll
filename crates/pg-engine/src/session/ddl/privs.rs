@@ -790,7 +790,7 @@ impl Ddl<'_, '_> {
                 .members
                 .retain(|m| m.role != role.oid && m.member != role.oid);
             // Memberships it granted now show the bootstrap superuser as grantor.
-            for m in &mut self.cat.members {
+            for m in self.cat.members.iter_mut() {
                 if m.grantor == role.oid {
                     m.grantor = BOOTSTRAP_SUPERUSER_OID;
                 }
@@ -980,35 +980,22 @@ impl Ddl<'_, '_> {
                 format!("role \"{rname}\" is a member of role \"{mname}\""),
             ));
         }
-        if let Some(m) = self
-            .cat
-            .members
-            .iter_mut()
-            .find(|m| m.role == role && m.member == member && m.grantor == grantor)
-        {
-            let changed = admin.is_some_and(|v| v != m.admin)
-                || inherit.is_some_and(|v| v != m.inherit)
-                || set.is_some_and(|v| v != m.set);
+        // (All of them: two sessions could once record one grant twice, `SharedCatalog::merged`.)
+        let there = |m: &AuthMember| m.role == role && m.member == member && m.grantor == grantor;
+        if self.cat.members.iter().any(there) {
+            let changed = self.cat.members.iter().filter(|m| there(m)).any(|m| {
+                admin.is_some_and(|v| v != m.admin) || inherit.is_some_and(|v| v != m.inherit) || set.is_some_and(|v| v != m.set)
+            });
             if !changed {
                 let g = grantor;
                 let gname = self.role_name(g);
                 self.notice(format!("role \"{mname}\" has already been granted membership in role \"{rname}\" by role \"{gname}\""));
                 return Ok(());
             }
-            let m = self
-                .cat
-                .members
-                .iter_mut()
-                .find(|m| m.role == role && m.member == member && m.grantor == grantor)
-                .unwrap();
-            if let Some(v) = admin {
-                m.admin = v;
-            }
-            if let Some(v) = inherit {
-                m.inherit = v;
-            }
-            if let Some(v) = set {
-                m.set = v;
+            for m in self.cat.members.iter_mut().filter(|m| there(m)) {
+                m.admin = admin.unwrap_or(m.admin);
+                m.inherit = inherit.unwrap_or(m.inherit);
+                m.set = set.unwrap_or(m.set);
             }
             return Ok(());
         }
@@ -1179,21 +1166,21 @@ impl Ddl<'_, '_> {
         let list = self.memlist(role);
         let mut actions = vec![Rrg::Noop; list.len()];
         for &member in members {
-            let Some(i) = list
-                .iter()
-                .position(|m| m.member == member && m.grantor == grantor)
-            else {
+            // (More than one: `add_member`.)
+            let at: Vec<usize> = (0..list.len()).filter(|i| list[*i].member == member && list[*i].grantor == grantor).collect();
+            if at.is_empty() {
                 let (rname, mname, gname) = (
                     self.role_name(role),
                     self.role_name(member),
                     self.role_name(grantor),
                 );
                 self.ctx.notice(warning(code::WARNING, format!("role \"{mname}\" has not been granted membership in role \"{rname}\" by role \"{gname}\"")));
-                continue;
-            };
-            match which {
-                Rrg::RemoveInherit | Rrg::RemoveSet => actions[i] = which,
-                _ => plan_recursive_revoke(&list, &mut actions, i, which == Rrg::RemoveAdmin, cascade)?,
+            }
+            for i in at {
+                match which {
+                    Rrg::RemoveInherit | Rrg::RemoveSet => actions[i] = which,
+                    _ => plan_recursive_revoke(&list, &mut actions, i, which == Rrg::RemoveAdmin, cascade)?,
+                }
             }
         }
         for (m, a) in list.iter().zip(&actions) {
@@ -1880,19 +1867,20 @@ impl Ddl<'_, '_> {
                         ));
                     }
                     let name = name.to_ascii_lowercase();
-                    out.push(Target {
+                    // (More than one row of a name: two sessions could once make one each,
+                    // `SharedCatalog::merged`.)
+                    let mut oids: Vec<u32> = self.cat.parameters.iter().filter(|p| p.1 == name).map(|p| p.0).collect();
+                    if oids.is_empty() {
+                        oids.push(0);
+                    }
+                    out.extend(oids.into_iter().map(|oid| Target {
                         kind: ObjKind::Parameter,
-                        oid: self
-                            .cat
-                            .parameters
-                            .iter()
-                            .find(|p| p.1 == name)
-                            .map_or(0, |p| p.0),
-                        name,
+                        oid,
+                        name: name.clone(),
                         owner: BOOTSTRAP_SUPERUSER_OID,
                         relkind: ' ',
                         what: "parameter",
-                    });
+                    }));
                 }
                 (O::ObjectLargeobject, _) => {
                     let oid = node_oid(Some(n), self.ctx.fmt())?;

@@ -209,7 +209,7 @@ impl Catalog {
                 deptype: ACL,
             }));
         };
-        for a in &self.acls {
+        for a in self.acls.iter() {
             let shared = matches!(a.class, DATABASE | 1213 | 6243);
             let own = if a.class == DATABASE {
                 let Some(d) = dbs.iter().find(|d| d.0 == a.oid) else {
@@ -253,7 +253,7 @@ impl Catalog {
             );
         }
         // A role membership depends on its grantor (an ACL-type dependency).
-        for m in &self.members {
+        for m in self.members.iter() {
             if !pinned(m.grantor) {
                 out.push(ShDep {
                     local: false,

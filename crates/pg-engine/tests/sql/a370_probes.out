@@ -1,0 +1,1254 @@
+> create extension citext
+-- CREATE EXTENSION
+
+> create extension hstore
+-- CREATE EXTENSION
+
+> create collation nd (provider = icu, locale = 'und-u-ks-level1', deterministic = false)
+-- CREATE COLLATION
+
+> create type e as enum ('c', 'b')
+-- CREATE TYPE
+
+> alter type e add value 'a' before 'c'
+-- ALTER TYPE
+
+> create type ndrange as range (subtype = text, collation = nd)
+-- CREATE TYPE
+
+> create type ct as (a int, b numeric)
+-- CREATE TYPE
+
+> create type cx as (a text collate nd, b e, c numeric[])
+-- CREATE TYPE
+
+> create type cj as (j jsonb)
+-- CREATE TYPE
+
+> create function ids(t text, cond text) returns text language plpgsql as $$ declare r text; begin
+>   execute format('select coalesce(string_agg(id::text, '' '' order by id), ''-'') from %s t where %s', t, cond) into r; return r; end $$
+-- CREATE FUNCTION
+
+> create function probes(t text, vals text[], ordered bool) returns table (v text, eq text, among text, pre text, joined text, gt text, le text) language plpgsql as $$
+> begin foreach v in array vals loop
+>   eq := ids(t, 'v = ' || v); among := ids(t, 'v in (' || v || ', null)'); pre := ids(t, 'n = 1 and v = ' || v || ' and id > 100');
+>   execute format('select string_agg(t.id::text, '' '' order by t.id) from (select %s as x offset 0) o join %s t on t.v = o.x', v, t) into joined;
+>   if ordered then gt := ids(t, 'v > ' || v); le := ids(t, 'v <= ' || v || ' and n = 0'); end if;
+>   return next; end loop; end $$
+-- CREATE FUNCTION
+
+> create table t0 (id int, v numeric, n int)
+-- CREATE TABLE
+
+> insert into t0 select i + 100 * g, v, g from (values (0, (1)::numeric), (1, (1.0)::numeric), (2, (1.00)::numeric), (3, (0)::numeric), (4, (-0.0)::numeric), (5, (0.10)::numeric), (6, (0.1)::numeric), (7, ('NaN')::numeric), (8, ('Infinity')::numeric), (9, ('-Infinity')::numeric), (10, (1e10)::numeric), (11, (10000000000.0)::numeric)) x (i, v), generate_series(0, 1) g
+-- INSERT 0 24
+
+> insert into t0 values (900, null, 0)
+-- INSERT 0 1
+
+> create index on t0 (v, n)
+-- CREATE INDEX
+
+> create index on t0 (n, v desc)
+-- CREATE INDEX
+
+> analyze t0
+-- ANALYZE
+
+> set enable_seqscan = off
+-- SET
+
+> set enable_hashjoin = off
+-- SET
+
+> set enable_mergejoin = off
+-- SET
+
+> select * from probes('t0', array[$v$(1)::numeric$v$, $v$(1.0)::numeric$v$, $v$(1.00)::numeric$v$, $v$(0)::numeric$v$, $v$(-0.0)::numeric$v$, $v$(0.10)::numeric$v$, $v$(0.1)::numeric$v$, $v$('NaN')::numeric$v$, $v$('Infinity')::numeric$v$, $v$('-Infinity')::numeric$v$, $v$(1e10)::numeric$v$, $v$(10000000000.0)::numeric$v$], true)
+v:text | eq:text | among:text | pre:text | joined:text | gt:text | le:text
+('-Infinity')::numeric | 9 109 | 9 109 | 109 | 9 109 | 0 1 2 3 4 5 6 7 8 10 11 100 101 102 103 104 105 106 107 108 110 111 | 9
+('Infinity')::numeric | 8 108 | 8 108 | 108 | 8 108 | 7 107 | 0 1 2 3 4 5 6 8 9 10 11
+('NaN')::numeric | 7 107 | 7 107 | 107 | 7 107 | - | 0 1 2 3 4 5 6 7 8 9 10 11
+(-0.0)::numeric | 3 4 103 104 | 3 4 103 104 | 103 104 | 3 4 103 104 | 0 1 2 5 6 7 8 10 11 100 101 102 105 106 107 108 110 111 | 3 4 9
+(0)::numeric | 3 4 103 104 | 3 4 103 104 | 103 104 | 3 4 103 104 | 0 1 2 5 6 7 8 10 11 100 101 102 105 106 107 108 110 111 | 3 4 9
+(0.1)::numeric | 5 6 105 106 | 5 6 105 106 | 105 106 | 5 6 105 106 | 0 1 2 7 8 10 11 100 101 102 107 108 110 111 | 3 4 5 6 9
+(0.10)::numeric | 5 6 105 106 | 5 6 105 106 | 105 106 | 5 6 105 106 | 0 1 2 7 8 10 11 100 101 102 107 108 110 111 | 3 4 5 6 9
+(1)::numeric | 0 1 2 100 101 102 | 0 1 2 100 101 102 | 101 102 | 0 1 2 100 101 102 | 7 8 10 11 107 108 110 111 | 0 1 2 3 4 5 6 9
+(1.0)::numeric | 0 1 2 100 101 102 | 0 1 2 100 101 102 | 101 102 | 0 1 2 100 101 102 | 7 8 10 11 107 108 110 111 | 0 1 2 3 4 5 6 9
+(1.00)::numeric | 0 1 2 100 101 102 | 0 1 2 100 101 102 | 101 102 | 0 1 2 100 101 102 | 7 8 10 11 107 108 110 111 | 0 1 2 3 4 5 6 9
+(10000000000.0)::numeric | 10 11 110 111 | 10 11 110 111 | 110 111 | 10 11 110 111 | 7 8 107 108 | 0 1 2 3 4 5 6 9 10 11
+(1e10)::numeric | 10 11 110 111 | 10 11 110 111 | 110 111 | 10 11 110 111 | 7 8 107 108 | 0 1 2 3 4 5 6 9 10 11
+-- SELECT 12
+
+> reset all
+-- RESET
+
+> create table t1 (id int, v float8, n int)
+-- CREATE TABLE
+
+> insert into t1 select i + 100 * g, v, g from (values (0, (0)::float8), (1, ('-0')::float8), (2, ('NaN')::float8), (3, ('-NaN')::float8), (4, (1.5)::float8), (5, (1.50)::float8), (6, ('Infinity')::float8), (7, ('-Infinity')::float8), (8, (0.1)::float8), (9, ('0.1'::float4)::float8)) x (i, v), generate_series(0, 1) g
+-- INSERT 0 20
+
+> insert into t1 values (900, null, 0)
+-- INSERT 0 1
+
+> create index on t1 (v, n)
+-- CREATE INDEX
+
+> create index on t1 (n, v desc)
+-- CREATE INDEX
+
+> analyze t1
+-- ANALYZE
+
+> set enable_seqscan = off
+-- SET
+
+> set enable_hashjoin = off
+-- SET
+
+> set enable_mergejoin = off
+-- SET
+
+> select * from probes('t1', array[$v$(0)::float8$v$, $v$('-0')::float8$v$, $v$('NaN')::float8$v$, $v$('-NaN')::float8$v$, $v$(1.5)::float8$v$, $v$(1.50)::float8$v$, $v$('Infinity')::float8$v$, $v$('-Infinity')::float8$v$, $v$(0.1)::float8$v$, $v$('0.1'::float4)::float8$v$], true)
+v:text | eq:text | among:text | pre:text | joined:text | gt:text | le:text
+('-0')::float8 | 0 1 100 101 | 0 1 100 101 | 101 | 0 1 100 101 | 2 3 4 5 6 8 9 102 103 104 105 106 108 109 | 0 1 7
+('-Infinity')::float8 | 7 107 | 7 107 | 107 | 7 107 | 0 1 2 3 4 5 6 8 9 100 101 102 103 104 105 106 108 109 | 7
+('-NaN')::float8 | 2 3 102 103 | 2 3 102 103 | 102 103 | 2 3 102 103 | - | 0 1 2 3 4 5 6 7 8 9
+('0.1'::float4)::float8 | 9 109 | 9 109 | 109 | 9 109 | 2 3 4 5 6 102 103 104 105 106 | 0 1 7 8 9
+('Infinity')::float8 | 6 106 | 6 106 | 106 | 6 106 | 2 3 102 103 | 0 1 4 5 6 7 8 9
+('NaN')::float8 | 2 3 102 103 | 2 3 102 103 | 102 103 | 2 3 102 103 | - | 0 1 2 3 4 5 6 7 8 9
+(0)::float8 | 0 1 100 101 | 0 1 100 101 | 101 | 0 1 100 101 | 2 3 4 5 6 8 9 102 103 104 105 106 108 109 | 0 1 7
+(0.1)::float8 | 8 108 | 8 108 | 108 | 8 108 | 2 3 4 5 6 9 102 103 104 105 106 109 | 0 1 7 8
+(1.5)::float8 | 4 5 104 105 | 4 5 104 105 | 104 105 | 4 5 104 105 | 2 3 6 102 103 106 | 0 1 4 5 7 8 9
+(1.50)::float8 | 4 5 104 105 | 4 5 104 105 | 104 105 | 4 5 104 105 | 2 3 6 102 103 106 | 0 1 4 5 7 8 9
+-- SELECT 10
+
+> reset all
+-- RESET
+
+> create table t2 (id int, v char(4), n int)
+-- CREATE TABLE
+
+> insert into t2 select i + 100 * g, v, g from (values (0, ('a')::char(4)), (1, ('a  ')::char(4)), (2, ('A')::char(4)), (3, ('')::char(4)), (4, ('ab')::char(4))) x (i, v), generate_series(0, 1) g
+-- INSERT 0 10
+
+> insert into t2 values (900, null, 0)
+-- INSERT 0 1
+
+> create index on t2 (v, n)
+-- CREATE INDEX
+
+> create index on t2 (n, v desc)
+-- CREATE INDEX
+
+> analyze t2
+-- ANALYZE
+
+> set enable_seqscan = off
+-- SET
+
+> set enable_hashjoin = off
+-- SET
+
+> set enable_mergejoin = off
+-- SET
+
+> select * from probes('t2', array[$v$('a')::char(4)$v$, $v$('a  ')::char(4)$v$, $v$('A')::char(4)$v$, $v$('')::char(4)$v$, $v$('ab')::char(4)$v$], true)
+v:text | eq:text | among:text | pre:text | joined:text | gt:text | le:text
+('')::char(4) | 3 103 | 3 103 | 103 | 3 103 | 0 1 2 4 100 101 102 104 | 3
+('A')::char(4) | 2 102 | 2 102 | 102 | 2 102 | 0 1 4 100 101 104 | 2 3
+('a  ')::char(4) | 0 1 100 101 | 0 1 100 101 | 101 | 0 1 100 101 | 4 104 | 0 1 2 3
+('a')::char(4) | 0 1 100 101 | 0 1 100 101 | 101 | 0 1 100 101 | 4 104 | 0 1 2 3
+('ab')::char(4) | 4 104 | 4 104 | 104 | 4 104 | - | 0 1 2 3 4
+-- SELECT 5
+
+> reset all
+-- RESET
+
+> create table t3 (id int, v bpchar, n int)
+-- CREATE TABLE
+
+> insert into t3 select i + 100 * g, v, g from (values (0, ('a')::bpchar), (1, ('a  ')::bpchar), (2, ('A')::bpchar), (3, ('')::bpchar), (4, (' ')::bpchar), (5, ('b')::bpchar)) x (i, v), generate_series(0, 1) g
+-- INSERT 0 12
+
+> insert into t3 values (900, null, 0)
+-- INSERT 0 1
+
+> create index on t3 (v, n)
+-- CREATE INDEX
+
+> create index on t3 (n, v desc)
+-- CREATE INDEX
+
+> analyze t3
+-- ANALYZE
+
+> set enable_seqscan = off
+-- SET
+
+> set enable_hashjoin = off
+-- SET
+
+> set enable_mergejoin = off
+-- SET
+
+> select * from probes('t3', array[$v$('a')::bpchar$v$, $v$('a  ')::bpchar$v$, $v$('A')::bpchar$v$, $v$('')::bpchar$v$, $v$(' ')::bpchar$v$, $v$('b')::bpchar$v$], true)
+v:text | eq:text | among:text | pre:text | joined:text | gt:text | le:text
+(' ')::bpchar | 3 4 103 104 | 3 4 103 104 | 103 104 | 3 4 103 104 | 0 1 2 5 100 101 102 105 | 3 4
+('')::bpchar | 3 4 103 104 | 3 4 103 104 | 103 104 | 3 4 103 104 | 0 1 2 5 100 101 102 105 | 3 4
+('A')::bpchar | 2 102 | 2 102 | 102 | 2 102 | 0 1 5 100 101 105 | 2 3 4
+('a  ')::bpchar | 0 1 100 101 | 0 1 100 101 | 101 | 0 1 100 101 | 5 105 | 0 1 2 3 4
+('a')::bpchar | 0 1 100 101 | 0 1 100 101 | 101 | 0 1 100 101 | 5 105 | 0 1 2 3 4
+('b')::bpchar | 5 105 | 5 105 | 105 | 5 105 | - | 0 1 2 3 4 5
+-- SELECT 6
+
+> reset all
+-- RESET
+
+> create table t4 (id int, v text collate nd, n int)
+-- CREATE TABLE
+
+> insert into t4 select i + 100 * g, v, g from (values (0, ('a')::text), (1, ('A')::text), (2, ('á')::text), (3, ('b')::text), (4, ('B')::text), (5, ('ab')::text)) x (i, v), generate_series(0, 1) g
+-- INSERT 0 12
+
+> insert into t4 values (900, null, 0)
+-- INSERT 0 1
+
+> create index on t4 (v, n)
+-- CREATE INDEX
+
+> create index on t4 (n, v desc)
+-- CREATE INDEX
+
+> analyze t4
+-- ANALYZE
+
+> set enable_seqscan = off
+-- SET
+
+> set enable_hashjoin = off
+-- SET
+
+> set enable_mergejoin = off
+-- SET
+
+> select * from probes('t4', array[$v$('a')::text$v$, $v$('A')::text$v$, $v$('á')::text$v$, $v$('b')::text$v$, $v$('B')::text$v$, $v$('ab')::text$v$], true)
+v:text | eq:text | among:text | pre:text | joined:text | gt:text | le:text
+('A')::text | 0 1 2 100 101 102 | 0 1 2 100 101 102 | 101 102 | 0 1 2 100 101 102 | 3 4 5 103 104 105 | 0 1 2
+('B')::text | 3 4 103 104 | 3 4 103 104 | 103 104 | 3 4 103 104 | - | 0 1 2 3 4 5
+('a')::text | 0 1 2 100 101 102 | 0 1 2 100 101 102 | 101 102 | 0 1 2 100 101 102 | 3 4 5 103 104 105 | 0 1 2
+('ab')::text | 5 105 | 5 105 | 105 | 5 105 | 3 4 103 104 | 0 1 2 5
+('b')::text | 3 4 103 104 | 3 4 103 104 | 103 104 | 3 4 103 104 | - | 0 1 2 3 4 5
+('á')::text | 0 1 2 100 101 102 | 0 1 2 100 101 102 | 101 102 | 0 1 2 100 101 102 | 3 4 5 103 104 105 | 0 1 2
+-- SELECT 6
+
+> reset all
+-- RESET
+
+> create table t5 (id int, v citext, n int)
+-- CREATE TABLE
+
+> insert into t5 select i + 100 * g, v, g from (values (0, ('a')::citext), (1, ('A')::citext), (2, ('b')::citext), (3, ('B')::citext), (4, ('Ab')::citext), (5, ('aB')::citext)) x (i, v), generate_series(0, 1) g
+-- INSERT 0 12
+
+> insert into t5 values (900, null, 0)
+-- INSERT 0 1
+
+> create index on t5 (v, n)
+-- CREATE INDEX
+
+> create index on t5 (n, v desc)
+-- CREATE INDEX
+
+> analyze t5
+-- ANALYZE
+
+> set enable_seqscan = off
+-- SET
+
+> set enable_hashjoin = off
+-- SET
+
+> set enable_mergejoin = off
+-- SET
+
+> select * from probes('t5', array[$v$('a')::citext$v$, $v$('A')::citext$v$, $v$('b')::citext$v$, $v$('B')::citext$v$, $v$('Ab')::citext$v$, $v$('aB')::citext$v$], true)
+v:text | eq:text | among:text | pre:text | joined:text | gt:text | le:text
+('A')::citext | 0 1 100 101 | 0 1 100 101 | 101 | 0 1 100 101 | 2 3 4 5 102 103 104 105 | 0 1
+('Ab')::citext | 4 5 104 105 | 4 5 104 105 | 104 105 | 4 5 104 105 | 2 3 102 103 | 0 1 4 5
+('B')::citext | 2 3 102 103 | 2 3 102 103 | 102 103 | 2 3 102 103 | - | 0 1 2 3 4 5
+('a')::citext | 0 1 100 101 | 0 1 100 101 | 101 | 0 1 100 101 | 2 3 4 5 102 103 104 105 | 0 1
+('aB')::citext | 4 5 104 105 | 4 5 104 105 | 104 105 | 4 5 104 105 | 2 3 102 103 | 0 1 4 5
+('b')::citext | 2 3 102 103 | 2 3 102 103 | 102 103 | 2 3 102 103 | - | 0 1 2 3 4 5
+-- SELECT 6
+
+> reset all
+-- RESET
+
+> create table t6 (id int, v "char", n int)
+-- CREATE TABLE
+
+> insert into t6 select i + 100 * g, v, g from (values (0, ('a')::"char"), (1, ('A')::"char"), (2, ('\\377')::"char"), (3, ('')::"char")) x (i, v), generate_series(0, 1) g
+-- INSERT 0 8
+
+> insert into t6 values (900, null, 0)
+-- INSERT 0 1
+
+> create index on t6 (v, n)
+-- CREATE INDEX
+
+> create index on t6 (n, v desc)
+-- CREATE INDEX
+
+> analyze t6
+-- ANALYZE
+
+> set enable_seqscan = off
+-- SET
+
+> set enable_hashjoin = off
+-- SET
+
+> set enable_mergejoin = off
+-- SET
+
+> select * from probes('t6', array[$v$('a')::"char"$v$, $v$('A')::"char"$v$, $v$('\\377')::"char"$v$, $v$('')::"char"$v$], true)
+v:text | eq:text | among:text | pre:text | joined:text | gt:text | le:text
+('')::"char" | 3 103 | 3 103 | 103 | 3 103 | 0 1 2 100 101 102 | 3
+('A')::"char" | 1 101 | 1 101 | 101 | 1 101 | 0 2 100 102 | 1 3
+('\\377')::"char" | 2 102 | 2 102 | 102 | 2 102 | 0 100 | 1 2 3
+('a')::"char" | 0 100 | 0 100 | - | 0 100 | - | 0 1 2 3
+-- SELECT 4
+
+> reset all
+-- RESET
+
+> create table t7 (id int, v bytea, n int)
+-- CREATE TABLE
+
+> insert into t7 select i + 100 * g, v, g from (values (0, ('\\x00')::bytea), (1, ('\\x0000')::bytea), (2, ('')::bytea), (3, ('\\xff')::bytea)) x (i, v), generate_series(0, 1) g
+-- INSERT 0 8
+
+> insert into t7 values (900, null, 0)
+-- INSERT 0 1
+
+> create index on t7 (v, n)
+-- CREATE INDEX
+
+> create index on t7 (n, v desc)
+-- CREATE INDEX
+
+> analyze t7
+-- ANALYZE
+
+> set enable_seqscan = off
+-- SET
+
+> set enable_hashjoin = off
+-- SET
+
+> set enable_mergejoin = off
+-- SET
+
+> select * from probes('t7', array[$v$('\\x00')::bytea$v$, $v$('\\x0000')::bytea$v$, $v$('')::bytea$v$, $v$('\\xff')::bytea$v$], true)
+v:text | eq:text | among:text | pre:text | joined:text | gt:text | le:text
+('')::bytea | 2 102 | 2 102 | 102 | 2 102 | 0 1 3 100 101 103 | 2
+('\\x00')::bytea | 0 100 | 0 100 | - | 0 100 | 1 3 101 103 | 0 2
+('\\x0000')::bytea | 1 101 | 1 101 | 101 | 1 101 | 3 103 | 0 1 2
+('\\xff')::bytea | 3 103 | 3 103 | 103 | 3 103 | - | 0 1 2 3
+-- SELECT 4
+
+> reset all
+-- RESET
+
+> create table t8 (id int, v timetz, n int)
+-- CREATE TABLE
+
+> insert into t8 select i + 100 * g, v, g from (values (0, ('10:00+00')::timetz), (1, ('11:00+01')::timetz), (2, ('10:00+01')::timetz), (3, ('09:00-01')::timetz)) x (i, v), generate_series(0, 1) g
+-- INSERT 0 8
+
+> insert into t8 values (900, null, 0)
+-- INSERT 0 1
+
+> create index on t8 (v, n)
+-- CREATE INDEX
+
+> create index on t8 (n, v desc)
+-- CREATE INDEX
+
+> analyze t8
+-- ANALYZE
+
+> set enable_seqscan = off
+-- SET
+
+> set enable_hashjoin = off
+-- SET
+
+> set enable_mergejoin = off
+-- SET
+
+> select * from probes('t8', array[$v$('10:00+00')::timetz$v$, $v$('11:00+01')::timetz$v$, $v$('10:00+01')::timetz$v$, $v$('09:00-01')::timetz$v$], true)
+v:text | eq:text | among:text | pre:text | joined:text | gt:text | le:text
+('09:00-01')::timetz | 3 103 | 3 103 | 103 | 3 103 | - | 0 1 2 3
+('10:00+00')::timetz | 0 100 | 0 100 | - | 0 100 | 3 103 | 0 1 2
+('10:00+01')::timetz | 2 102 | 2 102 | 102 | 2 102 | 0 1 3 100 101 103 | 2
+('11:00+01')::timetz | 1 101 | 1 101 | 101 | 1 101 | 0 3 100 103 | 1 2
+-- SELECT 4
+
+> reset all
+-- RESET
+
+> create table t9 (id int, v interval, n int)
+-- CREATE TABLE
+
+> insert into t9 select i + 100 * g, v, g from (values (0, ('1 mon')::interval), (1, ('30 days')::interval), (2, ('720:00')::interval), (3, ('1 day')::interval), (4, ('24:00')::interval), (5, ('-1 day')::interval), (6, ('0')::interval), (7, ('infinity')::interval)) x (i, v), generate_series(0, 1) g
+-- INSERT 0 16
+
+> insert into t9 values (900, null, 0)
+-- INSERT 0 1
+
+> create index on t9 (v, n)
+-- CREATE INDEX
+
+> create index on t9 (n, v desc)
+-- CREATE INDEX
+
+> analyze t9
+-- ANALYZE
+
+> set enable_seqscan = off
+-- SET
+
+> set enable_hashjoin = off
+-- SET
+
+> set enable_mergejoin = off
+-- SET
+
+> select * from probes('t9', array[$v$('1 mon')::interval$v$, $v$('30 days')::interval$v$, $v$('720:00')::interval$v$, $v$('1 day')::interval$v$, $v$('24:00')::interval$v$, $v$('-1 day')::interval$v$, $v$('0')::interval$v$, $v$('infinity')::interval$v$], true)
+v:text | eq:text | among:text | pre:text | joined:text | gt:text | le:text
+('-1 day')::interval | 5 105 | 5 105 | 105 | 5 105 | 0 1 2 3 4 6 7 100 101 102 103 104 106 107 | 5
+('0')::interval | 6 106 | 6 106 | 106 | 6 106 | 0 1 2 3 4 7 100 101 102 103 104 107 | 5 6
+('1 day')::interval | 3 4 103 104 | 3 4 103 104 | 103 104 | 3 4 103 104 | 0 1 2 7 100 101 102 107 | 3 4 5 6
+('1 mon')::interval | 0 1 2 100 101 102 | 0 1 2 100 101 102 | 101 102 | 0 1 2 100 101 102 | 7 107 | 0 1 2 3 4 5 6
+('24:00')::interval | 3 4 103 104 | 3 4 103 104 | 103 104 | 3 4 103 104 | 0 1 2 7 100 101 102 107 | 3 4 5 6
+('30 days')::interval | 0 1 2 100 101 102 | 0 1 2 100 101 102 | 101 102 | 0 1 2 100 101 102 | 7 107 | 0 1 2 3 4 5 6
+('720:00')::interval | 0 1 2 100 101 102 | 0 1 2 100 101 102 | 101 102 | 0 1 2 100 101 102 | 7 107 | 0 1 2 3 4 5 6
+('infinity')::interval | 7 107 | 7 107 | 107 | 7 107 | - | 0 1 2 3 4 5 6 7
+-- SELECT 8
+
+> reset all
+-- RESET
+
+> create table t10 (id int, v uuid, n int)
+-- CREATE TABLE
+
+> insert into t10 select i + 100 * g, v, g from (values (0, ('00000000-0000-0000-0000-000000000001')::uuid), (1, ('ffffffff-ffff-ffff-ffff-ffffffffffff')::uuid), (2, ('00000000000000000000000000000001')::uuid)) x (i, v), generate_series(0, 1) g
+-- INSERT 0 6
+
+> insert into t10 values (900, null, 0)
+-- INSERT 0 1
+
+> create index on t10 (v, n)
+-- CREATE INDEX
+
+> create index on t10 (n, v desc)
+-- CREATE INDEX
+
+> analyze t10
+-- ANALYZE
+
+> set enable_seqscan = off
+-- SET
+
+> set enable_hashjoin = off
+-- SET
+
+> set enable_mergejoin = off
+-- SET
+
+> select * from probes('t10', array[$v$('00000000-0000-0000-0000-000000000001')::uuid$v$, $v$('ffffffff-ffff-ffff-ffff-ffffffffffff')::uuid$v$, $v$('00000000000000000000000000000001')::uuid$v$], true)
+v:text | eq:text | among:text | pre:text | joined:text | gt:text | le:text
+('00000000-0000-0000-0000-000000000001')::uuid | 0 2 100 102 | 0 2 100 102 | 102 | 0 2 100 102 | 1 101 | 0 2
+('00000000000000000000000000000001')::uuid | 0 2 100 102 | 0 2 100 102 | 102 | 0 2 100 102 | 1 101 | 0 2
+('ffffffff-ffff-ffff-ffff-ffffffffffff')::uuid | 1 101 | 1 101 | 101 | 1 101 | - | 0 1 2
+-- SELECT 3
+
+> reset all
+-- RESET
+
+> create table t11 (id int, v inet, n int)
+-- CREATE TABLE
+
+> insert into t11 select i + 100 * g, v, g from (values (0, ('10.0.0.1')::inet), (1, ('10.0.0.1/32')::inet), (2, ('10.0.0.1/8')::inet), (3, ('10.0.0.0/8')::inet), (4, ('::1')::inet), (5, ('::ffff:10.0.0.1')::inet)) x (i, v), generate_series(0, 1) g
+-- INSERT 0 12
+
+> insert into t11 values (900, null, 0)
+-- INSERT 0 1
+
+> create index on t11 (v, n)
+-- CREATE INDEX
+
+> create index on t11 (n, v desc)
+-- CREATE INDEX
+
+> analyze t11
+-- ANALYZE
+
+> set enable_seqscan = off
+-- SET
+
+> set enable_hashjoin = off
+-- SET
+
+> set enable_mergejoin = off
+-- SET
+
+> select * from probes('t11', array[$v$('10.0.0.1')::inet$v$, $v$('10.0.0.1/32')::inet$v$, $v$('10.0.0.1/8')::inet$v$, $v$('10.0.0.0/8')::inet$v$, $v$('::1')::inet$v$, $v$('::ffff:10.0.0.1')::inet$v$], true)
+v:text | eq:text | among:text | pre:text | joined:text | gt:text | le:text
+('10.0.0.0/8')::inet | 3 103 | 3 103 | 103 | 3 103 | 0 1 2 4 5 100 101 102 104 105 | 3
+('10.0.0.1')::inet | 0 1 100 101 | 0 1 100 101 | 101 | 0 1 100 101 | 4 5 104 105 | 0 1 2 3
+('10.0.0.1/32')::inet | 0 1 100 101 | 0 1 100 101 | 101 | 0 1 100 101 | 4 5 104 105 | 0 1 2 3
+('10.0.0.1/8')::inet | 2 102 | 2 102 | 102 | 2 102 | 0 1 4 5 100 101 104 105 | 2 3
+('::1')::inet | 4 104 | 4 104 | 104 | 4 104 | 5 105 | 0 1 2 3 4
+('::ffff:10.0.0.1')::inet | 5 105 | 5 105 | 105 | 5 105 | - | 0 1 2 3 4 5
+-- SELECT 6
+
+> reset all
+-- RESET
+
+> create table t12 (id int, v macaddr, n int)
+-- CREATE TABLE
+
+> insert into t12 select i + 100 * g, v, g from (values (0, ('08:00:2b:01:02:03')::macaddr), (1, ('08002b010203')::macaddr), (2, ('ff:ff:ff:ff:ff:ff')::macaddr)) x (i, v), generate_series(0, 1) g
+-- INSERT 0 6
+
+> insert into t12 values (900, null, 0)
+-- INSERT 0 1
+
+> create index on t12 (v, n)
+-- CREATE INDEX
+
+> create index on t12 (n, v desc)
+-- CREATE INDEX
+
+> analyze t12
+-- ANALYZE
+
+> set enable_seqscan = off
+-- SET
+
+> set enable_hashjoin = off
+-- SET
+
+> set enable_mergejoin = off
+-- SET
+
+> select * from probes('t12', array[$v$('08:00:2b:01:02:03')::macaddr$v$, $v$('08002b010203')::macaddr$v$, $v$('ff:ff:ff:ff:ff:ff')::macaddr$v$], true)
+v:text | eq:text | among:text | pre:text | joined:text | gt:text | le:text
+('08002b010203')::macaddr | 0 1 100 101 | 0 1 100 101 | 101 | 0 1 100 101 | 2 102 | 0 1
+('08:00:2b:01:02:03')::macaddr | 0 1 100 101 | 0 1 100 101 | 101 | 0 1 100 101 | 2 102 | 0 1
+('ff:ff:ff:ff:ff:ff')::macaddr | 2 102 | 2 102 | 102 | 2 102 | - | 0 1 2
+-- SELECT 3
+
+> reset all
+-- RESET
+
+> create table t13 (id int, v money, n int)
+-- CREATE TABLE
+
+> insert into t13 select i + 100 * g, v, g from (values (0, (1)::money), (1, (1.00)::money), (2, (-1)::money), (3, (0)::money)) x (i, v), generate_series(0, 1) g
+-- INSERT 0 8
+
+> insert into t13 values (900, null, 0)
+-- INSERT 0 1
+
+> create index on t13 (v, n)
+-- CREATE INDEX
+
+> create index on t13 (n, v desc)
+-- CREATE INDEX
+
+> analyze t13
+-- ANALYZE
+
+> set enable_seqscan = off
+-- SET
+
+> set enable_hashjoin = off
+-- SET
+
+> set enable_mergejoin = off
+-- SET
+
+> select * from probes('t13', array[$v$(1)::money$v$, $v$(1.00)::money$v$, $v$(-1)::money$v$, $v$(0)::money$v$], true)
+v:text | eq:text | among:text | pre:text | joined:text | gt:text | le:text
+(-1)::money | 2 102 | 2 102 | 102 | 2 102 | 0 1 3 100 101 103 | 2
+(0)::money | 3 103 | 3 103 | 103 | 3 103 | 0 1 100 101 | 2 3
+(1)::money | 0 1 100 101 | 0 1 100 101 | 101 | 0 1 100 101 | - | 0 1 2 3
+(1.00)::money | 0 1 100 101 | 0 1 100 101 | 101 | 0 1 100 101 | - | 0 1 2 3
+-- SELECT 4
+
+> reset all
+-- RESET
+
+> create table t14 (id int, v bit(4), n int)
+-- CREATE TABLE
+
+> insert into t14 select i + 100 * g, v, g from (values (0, (B'0101')::bit(4)), (1, (B'0000')::bit(4)), (2, (B'1111')::bit(4))) x (i, v), generate_series(0, 1) g
+-- INSERT 0 6
+
+> insert into t14 values (900, null, 0)
+-- INSERT 0 1
+
+> create index on t14 (v, n)
+-- CREATE INDEX
+
+> create index on t14 (n, v desc)
+-- CREATE INDEX
+
+> analyze t14
+-- ANALYZE
+
+> set enable_seqscan = off
+-- SET
+
+> set enable_hashjoin = off
+-- SET
+
+> set enable_mergejoin = off
+-- SET
+
+> select * from probes('t14', array[$v$(B'0101')::bit(4)$v$, $v$(B'0000')::bit(4)$v$, $v$(B'1111')::bit(4)$v$], true)
+v:text | eq:text | among:text | pre:text | joined:text | gt:text | le:text
+(B'0000')::bit(4) | 1 101 | 1 101 | 101 | 1 101 | 0 2 100 102 | 1
+(B'0101')::bit(4) | 0 100 | 0 100 | - | 0 100 | 2 102 | 0 1
+(B'1111')::bit(4) | 2 102 | 2 102 | 102 | 2 102 | - | 0 1 2
+-- SELECT 3
+
+> reset all
+-- RESET
+
+> create table t15 (id int, v varbit, n int)
+-- CREATE TABLE
+
+> insert into t15 select i + 100 * g, v, g from (values (0, (B'0101')::varbit), (1, (B'01010')::varbit), (2, (B'0')::varbit), (3, (B'00')::varbit), (4, (B'')::varbit)) x (i, v), generate_series(0, 1) g
+-- INSERT 0 10
+
+> insert into t15 values (900, null, 0)
+-- INSERT 0 1
+
+> create index on t15 (v, n)
+-- CREATE INDEX
+
+> create index on t15 (n, v desc)
+-- CREATE INDEX
+
+> analyze t15
+-- ANALYZE
+
+> set enable_seqscan = off
+-- SET
+
+> set enable_hashjoin = off
+-- SET
+
+> set enable_mergejoin = off
+-- SET
+
+> select * from probes('t15', array[$v$(B'0101')::varbit$v$, $v$(B'01010')::varbit$v$, $v$(B'0')::varbit$v$, $v$(B'00')::varbit$v$, $v$(B'')::varbit$v$], true)
+v:text | eq:text | among:text | pre:text | joined:text | gt:text | le:text
+(B'')::varbit | 4 104 | 4 104 | 104 | 4 104 | 0 1 2 3 100 101 102 103 | 4
+(B'0')::varbit | 2 102 | 2 102 | 102 | 2 102 | 0 1 3 100 101 103 | 2 4
+(B'00')::varbit | 3 103 | 3 103 | 103 | 3 103 | 0 1 100 101 | 2 3 4
+(B'0101')::varbit | 0 100 | 0 100 | - | 0 100 | 1 101 | 0 2 3 4
+(B'01010')::varbit | 1 101 | 1 101 | 101 | 1 101 | - | 0 1 2 3 4
+-- SELECT 5
+
+> reset all
+-- RESET
+
+> create table t16 (id int, v oid, n int)
+-- CREATE TABLE
+
+> insert into t16 select i + 100 * g, v, g from (values (0, (0)::oid), (1, (4294967295)::oid), (2, (5)::oid)) x (i, v), generate_series(0, 1) g
+-- INSERT 0 6
+
+> insert into t16 values (900, null, 0)
+-- INSERT 0 1
+
+> create index on t16 (v, n)
+-- CREATE INDEX
+
+> create index on t16 (n, v desc)
+-- CREATE INDEX
+
+> analyze t16
+-- ANALYZE
+
+> set enable_seqscan = off
+-- SET
+
+> set enable_hashjoin = off
+-- SET
+
+> set enable_mergejoin = off
+-- SET
+
+> select * from probes('t16', array[$v$(0)::oid$v$, $v$(4294967295)::oid$v$, $v$(5)::oid$v$], true)
+v:text | eq:text | among:text | pre:text | joined:text | gt:text | le:text
+(0)::oid | 0 100 | 0 100 | - | 0 100 | 1 2 101 102 | 0
+(4294967295)::oid | 1 101 | 1 101 | 101 | 1 101 | - | 0 1 2
+(5)::oid | 2 102 | 2 102 | 102 | 2 102 | 1 101 | 0 2
+-- SELECT 3
+
+> reset all
+-- RESET
+
+> create table t17 (id int, v xid8, n int)
+-- CREATE TABLE
+
+> insert into t17 select i + 100 * g, v, g from (values (0, ('0')::xid8), (1, ('18446744073709551615')::xid8), (2, ('5')::xid8)) x (i, v), generate_series(0, 1) g
+-- INSERT 0 6
+
+> insert into t17 values (900, null, 0)
+-- INSERT 0 1
+
+> create index on t17 (v, n)
+-- CREATE INDEX
+
+> create index on t17 (n, v desc)
+-- CREATE INDEX
+
+> analyze t17
+-- ANALYZE
+
+> set enable_seqscan = off
+-- SET
+
+> set enable_hashjoin = off
+-- SET
+
+> set enable_mergejoin = off
+-- SET
+
+> select * from probes('t17', array[$v$('0')::xid8$v$, $v$('18446744073709551615')::xid8$v$, $v$('5')::xid8$v$], true)
+v:text | eq:text | among:text | pre:text | joined:text | gt:text | le:text
+('0')::xid8 | 0 100 | 0 100 | - | 0 100 | 1 2 101 102 | 0
+('18446744073709551615')::xid8 | 1 101 | 1 101 | 101 | 1 101 | - | 0 1 2
+('5')::xid8 | 2 102 | 2 102 | 102 | 2 102 | 1 101 | 0 2
+-- SELECT 3
+
+> reset all
+-- RESET
+
+> create table t18 (id int, v pg_lsn, n int)
+-- CREATE TABLE
+
+> insert into t18 select i + 100 * g, v, g from (values (0, ('0/0')::pg_lsn), (1, ('0/A')::pg_lsn), (2, ('FFFFFFFF/FFFFFFFF')::pg_lsn)) x (i, v), generate_series(0, 1) g
+-- INSERT 0 6
+
+> insert into t18 values (900, null, 0)
+-- INSERT 0 1
+
+> create index on t18 (v, n)
+-- CREATE INDEX
+
+> create index on t18 (n, v desc)
+-- CREATE INDEX
+
+> analyze t18
+-- ANALYZE
+
+> set enable_seqscan = off
+-- SET
+
+> set enable_hashjoin = off
+-- SET
+
+> set enable_mergejoin = off
+-- SET
+
+> select * from probes('t18', array[$v$('0/0')::pg_lsn$v$, $v$('0/A')::pg_lsn$v$, $v$('FFFFFFFF/FFFFFFFF')::pg_lsn$v$], true)
+v:text | eq:text | among:text | pre:text | joined:text | gt:text | le:text
+('0/0')::pg_lsn | 0 100 | 0 100 | - | 0 100 | 1 2 101 102 | 0
+('0/A')::pg_lsn | 1 101 | 1 101 | 101 | 1 101 | 2 102 | 0 1
+('FFFFFFFF/FFFFFFFF')::pg_lsn | 2 102 | 2 102 | 102 | 2 102 | - | 0 1 2
+-- SELECT 3
+
+> reset all
+-- RESET
+
+> create table t19 (id int, v e, n int)
+-- CREATE TABLE
+
+> insert into t19 select i + 100 * g, v, g from (values (0, ('c')::e), (1, ('a')::e), (2, ('b')::e)) x (i, v), generate_series(0, 1) g
+-- INSERT 0 6
+
+> insert into t19 values (900, null, 0)
+-- INSERT 0 1
+
+> create index on t19 (v, n)
+-- CREATE INDEX
+
+> create index on t19 (n, v desc)
+-- CREATE INDEX
+
+> analyze t19
+-- ANALYZE
+
+> set enable_seqscan = off
+-- SET
+
+> set enable_hashjoin = off
+-- SET
+
+> set enable_mergejoin = off
+-- SET
+
+> select * from probes('t19', array[$v$('c')::e$v$, $v$('a')::e$v$, $v$('b')::e$v$], true)
+v:text | eq:text | among:text | pre:text | joined:text | gt:text | le:text
+('a')::e | 1 101 | 1 101 | 101 | 1 101 | 0 2 100 102 | 1
+('b')::e | 2 102 | 2 102 | 102 | 2 102 | - | 0 1 2
+('c')::e | 0 100 | 0 100 | - | 0 100 | 2 102 | 0 1
+-- SELECT 3
+
+> reset all
+-- RESET
+
+> create table t20 (id int, v jsonb, n int)
+-- CREATE TABLE
+
+> insert into t20 select i + 100 * g, v, g from (values (0, ('1')::jsonb), (1, ('1.0')::jsonb), (2, ('1.00')::jsonb), (3, ('"a"')::jsonb), (4, ('{"a":1}')::jsonb), (5, ('{"a":1.0}')::jsonb), (6, ('[1,2]')::jsonb), (7, ('[]')::jsonb), (8, ('null')::jsonb), (9, ('true')::jsonb)) x (i, v), generate_series(0, 1) g
+-- INSERT 0 20
+
+> insert into t20 values (900, null, 0)
+-- INSERT 0 1
+
+> create index on t20 (v, n)
+-- CREATE INDEX
+
+> create index on t20 (n, v desc)
+-- CREATE INDEX
+
+> analyze t20
+-- ANALYZE
+
+> set enable_seqscan = off
+-- SET
+
+> set enable_hashjoin = off
+-- SET
+
+> set enable_mergejoin = off
+-- SET
+
+> select * from probes('t20', array[$v$('1')::jsonb$v$, $v$('1.0')::jsonb$v$, $v$('1.00')::jsonb$v$, $v$('"a"')::jsonb$v$, $v$('{"a":1}')::jsonb$v$, $v$('{"a":1.0}')::jsonb$v$, $v$('[1,2]')::jsonb$v$, $v$('[]')::jsonb$v$, $v$('null')::jsonb$v$, $v$('true')::jsonb$v$], true)
+v:text | eq:text | among:text | pre:text | joined:text | gt:text | le:text
+('"a"')::jsonb | 3 103 | 3 103 | 103 | 3 103 | 0 1 2 4 5 6 9 100 101 102 104 105 106 109 | 3 7 8
+('1')::jsonb | 0 1 2 100 101 102 | 0 1 2 100 101 102 | 101 102 | 0 1 2 100 101 102 | 4 5 6 9 104 105 106 109 | 0 1 2 3 7 8
+('1.0')::jsonb | 0 1 2 100 101 102 | 0 1 2 100 101 102 | 101 102 | 0 1 2 100 101 102 | 4 5 6 9 104 105 106 109 | 0 1 2 3 7 8
+('1.00')::jsonb | 0 1 2 100 101 102 | 0 1 2 100 101 102 | 101 102 | 0 1 2 100 101 102 | 4 5 6 9 104 105 106 109 | 0 1 2 3 7 8
+('[1,2]')::jsonb | 6 106 | 6 106 | 106 | 6 106 | 4 5 104 105 | 0 1 2 3 6 7 8 9
+('[]')::jsonb | 7 107 | 7 107 | 107 | 7 107 | 0 1 2 3 4 5 6 8 9 100 101 102 103 104 105 106 108 109 | 7
+('null')::jsonb | 8 108 | 8 108 | 108 | 8 108 | 0 1 2 3 4 5 6 9 100 101 102 103 104 105 106 109 | 7 8
+('true')::jsonb | 9 109 | 9 109 | 109 | 9 109 | 4 5 6 104 105 106 | 0 1 2 3 7 8 9
+('{"a":1.0}')::jsonb | 4 5 104 105 | 4 5 104 105 | 104 105 | 4 5 104 105 | - | 0 1 2 3 4 5 6 7 8 9
+('{"a":1}')::jsonb | 4 5 104 105 | 4 5 104 105 | 104 105 | 4 5 104 105 | - | 0 1 2 3 4 5 6 7 8 9
+-- SELECT 10
+
+> reset all
+-- RESET
+
+> create table t21 (id int, v int4[], n int)
+-- CREATE TABLE
+
+> insert into t21 select i + 100 * g, v, g from (values (0, ('{1,2}')::int4[]), (1, ('[2:3]={1,2}')::int4[]), (2, ('{{1,2}}')::int4[]), (3, ('{}')::int4[]), (4, ('{1,NULL}')::int4[]), (5, ('{1}')::int4[])) x (i, v), generate_series(0, 1) g
+-- INSERT 0 12
+
+> insert into t21 values (900, null, 0)
+-- INSERT 0 1
+
+> create index on t21 (v, n)
+-- CREATE INDEX
+
+> create index on t21 (n, v desc)
+-- CREATE INDEX
+
+> analyze t21
+-- ANALYZE
+
+> set enable_seqscan = off
+-- SET
+
+> set enable_hashjoin = off
+-- SET
+
+> set enable_mergejoin = off
+-- SET
+
+> select * from probes('t21', array[$v$('{1,2}')::int4[]$v$, $v$('[2:3]={1,2}')::int4[]$v$, $v$('{{1,2}}')::int4[]$v$, $v$('{}')::int4[]$v$, $v$('{1,NULL}')::int4[]$v$, $v$('{1}')::int4[]$v$], true)
+v:text | eq:text | among:text | pre:text | joined:text | gt:text | le:text
+('[2:3]={1,2}')::int4[] | 1 101 | 1 101 | 101 | 1 101 | 2 4 102 104 | 0 1 3 5
+('{1,2}')::int4[] | 0 100 | 0 100 | - | 0 100 | 1 2 4 101 102 104 | 0 3 5
+('{1,NULL}')::int4[] | 4 104 | 4 104 | 104 | 4 104 | - | 0 1 2 3 4 5
+('{1}')::int4[] | 5 105 | 5 105 | 105 | 5 105 | 0 1 2 4 100 101 102 104 | 3 5
+('{{1,2}}')::int4[] | 2 102 | 2 102 | 102 | 2 102 | 4 104 | 0 1 2 3 5
+('{}')::int4[] | 3 103 | 3 103 | 103 | 3 103 | 0 1 2 4 5 100 101 102 104 105 | 3
+-- SELECT 6
+
+> reset all
+-- RESET
+
+> create table t22 (id int, v numeric[], n int)
+-- CREATE TABLE
+
+> insert into t22 select i + 100 * g, v, g from (values (0, ('{1}')::numeric[]), (1, ('{1.0}')::numeric[]), (2, ('{NaN}')::numeric[])) x (i, v), generate_series(0, 1) g
+-- INSERT 0 6
+
+> insert into t22 values (900, null, 0)
+-- INSERT 0 1
+
+> create index on t22 (v, n)
+-- CREATE INDEX
+
+> create index on t22 (n, v desc)
+-- CREATE INDEX
+
+> analyze t22
+-- ANALYZE
+
+> set enable_seqscan = off
+-- SET
+
+> set enable_hashjoin = off
+-- SET
+
+> set enable_mergejoin = off
+-- SET
+
+> select * from probes('t22', array[$v$('{1}')::numeric[]$v$, $v$('{1.0}')::numeric[]$v$, $v$('{NaN}')::numeric[]$v$], true)
+v:text | eq:text | among:text | pre:text | joined:text | gt:text | le:text
+('{1.0}')::numeric[] | 0 1 100 101 | 0 1 100 101 | 101 | 0 1 100 101 | 2 102 | 0 1
+('{1}')::numeric[] | 0 1 100 101 | 0 1 100 101 | 101 | 0 1 100 101 | 2 102 | 0 1
+('{NaN}')::numeric[] | 2 102 | 2 102 | 102 | 2 102 | - | 0 1 2
+-- SELECT 3
+
+> reset all
+-- RESET
+
+> create table t23 (id int, v int4range, n int)
+-- CREATE TABLE
+
+> insert into t23 select i + 100 * g, v, g from (values (0, ('[1,3)')::int4range), (1, ('(0,2]')::int4range), (2, ('empty')::int4range), (3, ('(,)')::int4range), (4, ('[1,)')::int4range)) x (i, v), generate_series(0, 1) g
+-- INSERT 0 10
+
+> insert into t23 values (900, null, 0)
+-- INSERT 0 1
+
+> create index on t23 (v, n)
+-- CREATE INDEX
+
+> create index on t23 (n, v desc)
+-- CREATE INDEX
+
+> analyze t23
+-- ANALYZE
+
+> set enable_seqscan = off
+-- SET
+
+> set enable_hashjoin = off
+-- SET
+
+> set enable_mergejoin = off
+-- SET
+
+> select * from probes('t23', array[$v$('[1,3)')::int4range$v$, $v$('(0,2]')::int4range$v$, $v$('empty')::int4range$v$, $v$('(,)')::int4range$v$, $v$('[1,)')::int4range$v$], true)
+v:text | eq:text | among:text | pre:text | joined:text | gt:text | le:text
+('(,)')::int4range | 3 103 | 3 103 | 103 | 3 103 | 0 1 4 100 101 104 | 2 3
+('(0,2]')::int4range | 0 1 100 101 | 0 1 100 101 | 101 | 0 1 100 101 | 4 104 | 0 1 2 3
+('[1,)')::int4range | 4 104 | 4 104 | 104 | 4 104 | - | 0 1 2 3 4
+('[1,3)')::int4range | 0 1 100 101 | 0 1 100 101 | 101 | 0 1 100 101 | 4 104 | 0 1 2 3
+('empty')::int4range | 2 102 | 2 102 | 102 | 2 102 | 0 1 3 4 100 101 103 104 | 2
+-- SELECT 5
+
+> reset all
+-- RESET
+
+> create table t24 (id int, v numrange, n int)
+-- CREATE TABLE
+
+> insert into t24 select i + 100 * g, v, g from (values (0, ('[1,2]')::numrange), (1, ('[1.0,2.00]')::numrange), (2, ('[1,2)')::numrange), (3, ('empty')::numrange), (4, ('(5,5)')::numrange)) x (i, v), generate_series(0, 1) g
+-- INSERT 0 10
+
+> insert into t24 values (900, null, 0)
+-- INSERT 0 1
+
+> create index on t24 (v, n)
+-- CREATE INDEX
+
+> create index on t24 (n, v desc)
+-- CREATE INDEX
+
+> analyze t24
+-- ANALYZE
+
+> set enable_seqscan = off
+-- SET
+
+> set enable_hashjoin = off
+-- SET
+
+> set enable_mergejoin = off
+-- SET
+
+> select * from probes('t24', array[$v$('[1,2]')::numrange$v$, $v$('[1.0,2.00]')::numrange$v$, $v$('[1,2)')::numrange$v$, $v$('empty')::numrange$v$, $v$('(5,5)')::numrange$v$], true)
+v:text | eq:text | among:text | pre:text | joined:text | gt:text | le:text
+('(5,5)')::numrange | 3 4 103 104 | 3 4 103 104 | 103 104 | 3 4 103 104 | 0 1 2 100 101 102 | 3 4
+('[1,2)')::numrange | 2 102 | 2 102 | 102 | 2 102 | 0 1 100 101 | 2 3 4
+('[1,2]')::numrange | 0 1 100 101 | 0 1 100 101 | 101 | 0 1 100 101 | - | 0 1 2 3 4
+('[1.0,2.00]')::numrange | 0 1 100 101 | 0 1 100 101 | 101 | 0 1 100 101 | - | 0 1 2 3 4
+('empty')::numrange | 3 4 103 104 | 3 4 103 104 | 103 104 | 3 4 103 104 | 0 1 2 100 101 102 | 3 4
+-- SELECT 5
+
+> reset all
+-- RESET
+
+> create table t25 (id int, v ct, n int)
+-- CREATE TABLE
+
+> insert into t25 select i + 100 * g, v, g from (values (0, (row(1,1.0)::ct)::ct), (1, (row(1,1)::ct)::ct), (2, (row(1,null)::ct)::ct), (3, (row(null,null)::ct)::ct)) x (i, v), generate_series(0, 1) g
+-- INSERT 0 8
+
+> insert into t25 values (900, null, 0)
+-- INSERT 0 1
+
+> create index on t25 (v, n)
+-- CREATE INDEX
+
+> create index on t25 (n, v desc)
+-- CREATE INDEX
+
+> analyze t25
+-- ANALYZE
+
+> set enable_seqscan = off
+-- SET
+
+> set enable_hashjoin = off
+-- SET
+
+> set enable_mergejoin = off
+-- SET
+
+> select * from probes('t25', array[$v$(row(1,1.0)::ct)::ct$v$, $v$(row(1,1)::ct)::ct$v$, $v$(row(1,null)::ct)::ct$v$, $v$(row(null,null)::ct)::ct$v$], true)
+v:text | eq:text | among:text | pre:text | joined:text | gt:text | le:text
+(row(1,1)::ct)::ct | 0 1 100 101 | 0 1 100 101 | 101 | 0 1 100 101 | 2 3 102 103 | 0 1
+(row(1,1.0)::ct)::ct | 0 1 100 101 | 0 1 100 101 | 101 | 0 1 100 101 | 2 3 102 103 | 0 1
+(row(1,null)::ct)::ct | 2 102 | 2 102 | 102 | 2 102 | 3 103 | 0 1 2
+(row(null,null)::ct)::ct | 3 103 | 3 103 | 103 | 3 103 | - | 0 1 2 3
+-- SELECT 4
+
+> reset all
+-- RESET
+
+> create table t26 (id int, v cx, n int)
+-- CREATE TABLE
+
+> insert into t26 select i + 100 * g, v, g from (values (0, (row('a','c','{1}')::cx)::cx), (1, (row('A','c','{1.0}')::cx)::cx), (2, (row('a','a','{1}')::cx)::cx)) x (i, v), generate_series(0, 1) g
+-- INSERT 0 6
+
+> insert into t26 values (900, null, 0)
+-- INSERT 0 1
+
+> create index on t26 (v, n)
+-- CREATE INDEX
+
+> create index on t26 (n, v desc)
+-- CREATE INDEX
+
+> analyze t26
+-- ANALYZE
+
+> set enable_seqscan = off
+-- SET
+
+> set enable_hashjoin = off
+-- SET
+
+> set enable_mergejoin = off
+-- SET
+
+> select * from probes('t26', array[$v$(row('a','c','{1}')::cx)::cx$v$, $v$(row('A','c','{1.0}')::cx)::cx$v$, $v$(row('a','a','{1}')::cx)::cx$v$], true)
+v:text | eq:text | among:text | pre:text | joined:text | gt:text | le:text
+(row('A','c','{1.0}')::cx)::cx | 0 1 100 101 | 0 1 100 101 | 101 | 0 1 100 101 | - | 0 1 2
+(row('a','a','{1}')::cx)::cx | 2 102 | 2 102 | 102 | 2 102 | 0 1 100 101 | 2
+(row('a','c','{1}')::cx)::cx | 0 1 100 101 | 0 1 100 101 | 101 | 0 1 100 101 | - | 0 1 2
+-- SELECT 3
+
+> reset all
+-- RESET
+
+> create table t27 (id int, v cj, n int)
+-- CREATE TABLE
+
+> insert into t27 select i + 100 * g, v, g from (values (0, (row('1')::cj)::cj), (1, (row('1.0')::cj)::cj)) x (i, v), generate_series(0, 1) g
+-- INSERT 0 4
+
+> insert into t27 values (900, null, 0)
+-- INSERT 0 1
+
+> create index on t27 (v, n)
+-- CREATE INDEX
+
+> create index on t27 (n, v desc)
+-- CREATE INDEX
+
+> analyze t27
+-- ANALYZE
+
+> set enable_seqscan = off
+-- SET
+
+> set enable_hashjoin = off
+-- SET
+
+> set enable_mergejoin = off
+-- SET
+
+> select * from probes('t27', array[$v$(row('1')::cj)::cj$v$, $v$(row('1.0')::cj)::cj$v$], true)
+v:text | eq:text | among:text | pre:text | joined:text | gt:text | le:text
+(row('1')::cj)::cj | 0 1 100 101 | 0 1 100 101 | 101 | 0 1 100 101 | - | 0 1
+(row('1.0')::cj)::cj | 0 1 100 101 | 0 1 100 101 | 101 | 0 1 100 101 | - | 0 1
+-- SELECT 2
+
+> reset all
+-- RESET
+
+> create table t28 (id int, v tsvector, n int)
+-- CREATE TABLE
+
+> insert into t28 select i + 100 * g, v, g from (values (0, ('a:1 b:2')::tsvector), (1, ('b:2 a:1')::tsvector), (2, ('a b')::tsvector), (3, ('')::tsvector)) x (i, v), generate_series(0, 1) g
+-- INSERT 0 8
+
+> insert into t28 values (900, null, 0)
+-- INSERT 0 1
+
+> create index on t28 (v, n)
+-- CREATE INDEX
+
+> create index on t28 (n, v desc)
+-- CREATE INDEX
+
+> analyze t28
+-- ANALYZE
+
+> set enable_seqscan = off
+-- SET
+
+> set enable_hashjoin = off
+-- SET
+
+> set enable_mergejoin = off
+-- SET
+
+> select * from probes('t28', array[$v$('a:1 b:2')::tsvector$v$, $v$('b:2 a:1')::tsvector$v$, $v$('a b')::tsvector$v$, $v$('')::tsvector$v$], true)
+v:text | eq:text | among:text | pre:text | joined:text | gt:text | le:text
+('')::tsvector | 3 103 | 3 103 | 103 | 3 103 | 0 1 2 100 101 102 | 3
+('a b')::tsvector | 2 102 | 2 102 | 102 | 2 102 | 0 1 100 101 | 2 3
+('a:1 b:2')::tsvector | 0 1 100 101 | 0 1 100 101 | 101 | 0 1 100 101 | - | 0 1 2 3
+('b:2 a:1')::tsvector | 0 1 100 101 | 0 1 100 101 | 101 | 0 1 100 101 | - | 0 1 2 3
+-- SELECT 4
+
+> reset all
+-- RESET
+
+> create table t29 (id int, v hstore, n int)
+-- CREATE TABLE
+
+> insert into t29 select i + 100 * g, v, g from (values (0, ('a=>1,b=>2')::hstore), (1, ('b=>2,a=>1')::hstore), (2, ('a=>NULL')::hstore)) x (i, v), generate_series(0, 1) g
+-- INSERT 0 6
+
+> insert into t29 values (900, null, 0)
+-- INSERT 0 1
+
+> create index on t29 (v, n)
+-- CREATE INDEX
+
+> create index on t29 (n, v desc)
+-- CREATE INDEX
+
+> analyze t29
+-- ANALYZE
+
+> set enable_seqscan = off
+-- SET
+
+> set enable_hashjoin = off
+-- SET
+
+> set enable_mergejoin = off
+-- SET
+
+> select * from probes('t29', array[$v$('a=>1,b=>2')::hstore$v$, $v$('b=>2,a=>1')::hstore$v$, $v$('a=>NULL')::hstore$v$], false)
+v:text | eq:text | among:text | pre:text | joined:text | gt:text | le:text
+('a=>1,b=>2')::hstore | 0 1 100 101 | 0 1 100 101 | 101 | 0 1 100 101 | NULL | NULL
+('a=>NULL')::hstore | 2 102 | 2 102 | 102 | 2 102 | NULL | NULL
+('b=>2,a=>1')::hstore | 0 1 100 101 | 0 1 100 101 | 101 | 0 1 100 101 | NULL | NULL
+-- SELECT 3
+
+> reset all
+-- RESET
+
+> create table fk (k int, typ text, a text, b text, c text)
+-- CREATE TABLE
+
+> insert into fk values (1, 'char(4)', $$'de'$$, $$'at'$$, $$'hung'$$), (2, 'bpchar', $$'a'$$, $$'b '$$, $$'c'$$), (3, 'text collate "en-x-icu"', $$'a'$$, $$'B'$$, $$'c'$$),
+>   (4, 'char(3) collate nd', $$'a'$$, $$'B'$$, $$'c'$$), (5, 'text collate nd', $$'a'$$, $$'B'$$, $$'c'$$), (6, 'e', $$'c'$$, $$'a'$$, $$'b'$$),
+>   (7, 'interval', $$'1 mon'$$, $$'2 days'$$, $$'3 h'$$), (8, 'citext', $$'A'$$, $$'b'$$, $$'C'$$), (9, 'jsonb', $$'1'$$, $$'2'$$, $$'[]'$$)
+-- INSERT 0 9
+
+> create function children(f fk, i int, idx text) returns text language plpgsql as $$ declare r text; q text; pa text := format('pa_%s_%s', f.k, i); ch text := format('ch_%s_%s', f.k, i); begin
+>   execute format('create table %1$s (v %3$s primary key); create table %2$s (v %3$s references %1$s on delete cascade on update cascade, w %3$s references %1$s, id int)', pa, ch, f.typ);
+>   execute format('create index on %s %s; create index on %s %s', ch, idx, ch, replace(idx, '(v', '(w'));
+>   execute format('insert into %s values (%s), (%s), (%s)', pa, f.a, f.b, f.c);
+>   execute format('insert into %s values (%s, null, 1), (%s, null, 2), (null, %s, 3)', ch, f.a, f.b, f.c);
+>   execute format('delete from %s where v = %s', pa, f.a); execute format('update %s set v = %s where v = %s', pa, f.a, f.b);
+>   begin execute format('delete from %s where v = %s', pa, f.c); q := 'deleted'; exception when foreign_key_violation then q := 'kept'; end;
+>   execute format('select string_agg(concat_ws(''='', id, v, w), '' '' order by id) from %s', ch) into r; return r || ', the parent of 3 ' || q; end $$
+-- CREATE FUNCTION
+
+> select typ, idx, children(f, i, idx) from fk f, (values (1, '(v)'), (2, '(v desc nulls last, id)'), (3, 'using hash (v)')) x (i, idx) order by k, i
+typ:text | idx:text | children:text
+char(4) | (v) | 2=de   3=hung, the parent of 3 kept
+char(4) | (v desc nulls last, id) | 2=de   3=hung, the parent of 3 kept
+char(4) | using hash (v) | 2=de   3=hung, the parent of 3 kept
+bpchar | (v) | 2=a 3=c, the parent of 3 kept
+bpchar | (v desc nulls last, id) | 2=a 3=c, the parent of 3 kept
+bpchar | using hash (v) | 2=a 3=c, the parent of 3 kept
+text collate "en-x-icu" | (v) | 2=a 3=c, the parent of 3 kept
+text collate "en-x-icu" | (v desc nulls last, id) | 2=a 3=c, the parent of 3 kept
+text collate "en-x-icu" | using hash (v) | 2=a 3=c, the parent of 3 kept
+char(3) collate nd | (v) | 2=a   3=c  , the parent of 3 kept
+char(3) collate nd | (v desc nulls last, id) | 2=a   3=c  , the parent of 3 kept
+char(3) collate nd | using hash (v) | 2=a   3=c  , the parent of 3 kept
+text collate nd | (v) | 2=a 3=c, the parent of 3 kept
+text collate nd | (v desc nulls last, id) | 2=a 3=c, the parent of 3 kept
+text collate nd | using hash (v) | 2=a 3=c, the parent of 3 kept
+e | (v) | 2=c 3=b, the parent of 3 kept
+e | (v desc nulls last, id) | 2=c 3=b, the parent of 3 kept
+e | using hash (v) | 2=c 3=b, the parent of 3 kept
+interval | (v) | 2=1 mon 3=03:00:00, the parent of 3 kept
+interval | (v desc nulls last, id) | 2=1 mon 3=03:00:00, the parent of 3 kept
+interval | using hash (v) | 2=1 mon 3=03:00:00, the parent of 3 kept
+citext | (v) | 2=A 3=C, the parent of 3 kept
+citext | (v desc nulls last, id) | 2=A 3=C, the parent of 3 kept
+citext | using hash (v) | 2=A 3=C, the parent of 3 kept
+jsonb | (v) | 2=1 3=[], the parent of 3 kept
+jsonb | (v desc nulls last, id) | 2=1 3=[], the parent of 3 kept
+jsonb | using hash (v) | 2=1 3=[], the parent of 3 kept
+-- SELECT 27
+

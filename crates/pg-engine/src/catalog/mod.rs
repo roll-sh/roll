@@ -23,6 +23,7 @@ pub mod reldir;
 pub mod pglz;
 pub mod identify;
 pub mod names;
+pub mod onwrite;
 pub mod partition;
 pub mod pubsub;
 pub mod relsize;
@@ -2093,7 +2094,7 @@ pub struct Catalog {
     #[serde(default)]
     pub functions: pmap::IndexedMap<Arc<Function>, relindex::FuncIx>,
     #[serde(default)]
-    pub roles: BTreeMap<u32, Role>,
+    pub roles: onwrite::OnWrite<BTreeMap<u32, Role>>,
     /// `COMMENT ON`, by object (`comments`: a record per object since catalog format 2).
     #[serde(default, deserialize_with = "comments::serde_any::deserialize")]
     pub comments: comments::Comments,
@@ -2119,13 +2120,13 @@ pub struct Catalog {
     pub policies: BTreeMap<u32, Arc<Policy>>,
     /// Granted privileges of objects whose ACL isn't the default.
     #[serde(default)]
-    pub acls: Vec<acl::ObjAcl>,
+    pub acls: onwrite::OnWrite<Vec<acl::ObjAcl>>,
     /// ALTER DEFAULT PRIVILEGES entries.
     #[serde(default)]
     pub default_acls: Vec<acl::DefaultAcl>,
     /// Role memberships (GRANT role TO role).
     #[serde(default)]
-    pub members: Vec<acl::AuthMember>,
+    pub members: onwrite::OnWrite<Vec<acl::AuthMember>>,
     /// ALTER ROLE / DATABASE … SET (pg_db_role_setting).
     #[serde(default)]
     pub role_settings: Vec<RoleSetting>,

@@ -123,7 +123,9 @@ pub fn merge(base: &Catalog, mine: &Catalog, cur: &Catalog) -> Result<Catalog> {
             }
         }
     }
-    same_names(base, mine, cur, &changed)?;
+    if changed.iter().any(|(t, _)| NAMED.contains(t)) {
+        same_names(base, mine, cur, &changed, &persist::changed_record_keys_of(base, cur, NAMED))?;
+    }
     class_order(mine, moved, &mut out);
     merge_comments(base, mine, &commented, &mut out);
     out.oids = mine.oids.clone();
@@ -192,11 +194,27 @@ fn merge_record(base: &Catalog, mine: &Catalog, cur: &Catalog, out: &mut Catalog
 pub fn advance(base: &Catalog, own: &Catalog, cur: &Catalog) -> Result<Catalog> {
     shared_apart(base, own, cur)?;
     let mut out = own.clone();
+    // (What this transaction didn't write to is theirs, whole: it stays one with the current catalog's,
+    // which the next step then doesn't compare entry by entry.)
+    let mut whole = vec!["version", "catalog_format"];
+    if own.members.is(&base.members) {
+        out.members = cur.members.clone();
+        whole.push("members");
+    }
+    if own.acls.is(&base.acls) {
+        out.acls = cur.acls.clone();
+        whole.push("acls");
+    }
+    if own.roles.is(&base.roles) {
+        out.roles = cur.roles.clone();
+    }
     let mut head = Map::new();
     for k in persist::header_changed(base, cur) {
+        if whole.contains(&k) {
+            continue;
+        }
         let field = |c: &Catalog| persist::header_field(c, k);
         let v = match k {
-            "version" | "catalog_format" => continue,
             "next_oid" | "class_tick" | "comment_tick" => Some(max_num(field(own)?.as_ref(), field(cur)?.as_ref())),
             "shared_stamp" => newer_stamp(field(own)?.as_ref(), field(cur)?.as_ref()),
             _ => merge_opt(field(base)?.as_ref(), field(own)?.as_ref(), field(cur)?.as_ref(), At { tag: 0, path: k })?,
@@ -209,12 +227,15 @@ pub fn advance(base: &Catalog, own: &Catalog, cur: &Catalog) -> Result<Catalog> 
     let mut commented = Vec::new();
     let mut rels = BTreeSet::new();
     let theirs = persist::changed_record_keys(base, cur);
-    if theirs.iter().any(|(tag, _)| named(*tag)) {
-        same_names(base, own, cur, &persist::changed_record_keys(base, own))?;
+    if theirs.iter().any(|(tag, _)| NAMED.contains(tag)) {
+        same_names(base, own, cur, &persist::changed_record_keys_of(base, own, NAMED), &theirs)?;
     }
     for &(tag, oid) in &theirs {
         if matches!(tag, 2..=5) {
             rels.insert(oid);
+        }
+        if tag == persist::ROLES_TAG && out.roles.is(&cur.roles) {
+            continue;
         }
         if persist::same_record(base, own, tag, oid) || persist::STATS_TAGS.contains(&tag) {
             persist::copy_record(cur, &mut out, tag, oid);
@@ -229,9 +250,10 @@ pub fn advance(base: &Catalog, own: &Catalog, cur: &Catalog) -> Result<Catalog> 
         }
     }
     merge_comments(base, own, &commented, &mut out);
-    // (Tables both changed something of, under no lock that kept the other off. What this transaction
-    // changed is gone through only when others changed a table that was there before.)
-    if touched(base, cur, &theirs).keys().any(|oid| base.index_table(*oid).is_some()) {
+    // (Tables both changed something of, under no lock that kept the other off. All this transaction
+    // changed is gone through only then.)
+    let tables: Vec<u32> = touched(base, cur, &theirs).into_keys().filter(|o| base.index_table(*o).is_some()).collect();
+    if !tables.is_empty() && touches(base, own, &tables) {
         check_tables(base, (own, &persist::changed_record_keys(base, own)), cur, &out)?;
     }
     out.reindex_rels(own, &rels)?;
@@ -243,7 +265,7 @@ pub fn advance(base: &Catalog, own: &Catalog, cur: &Catalog) -> Result<Catalog> 
 /// changed in them. (A commit has merged those of a newer version into its own already.)
 fn shared_apart(base: &Catalog, mine: &Catalog, cur: &Catalog) -> Result<()> {
     use crate::catalog::shared::SharedCatalog;
-    if base.shared_stamp == cur.shared_stamp || mine.shared_stamp != base.shared_stamp {
+    if base.shared_stamp == cur.shared_stamp || mine.shared_stamp != base.shared_stamp || SharedCatalog::alike(base, mine) {
         return Ok(());
     }
     // (Comments on databases, which need their oids, go the way of the others.)
@@ -252,19 +274,34 @@ fn shared_apart(base: &Catalog, mine: &Catalog, cur: &Catalog) -> Result<()> {
     SharedCatalog::merged(&b, &m, &c).map(|_| ())
 }
 
-/// The records `same_names` compares: 6, 7, 11, 12, 27 types, 13 functions, 16 triggers, 17 policies,
-/// 19 extended statistics, 20 operators, 37 publications, 47 rules.
-fn named(tag: u8) -> bool {
-    matches!(tag, 6 | 7 | 11..=13 | 16 | 17 | 19 | 20 | 37 | 47)
+/// Whether `side` changed anything since `base` of one of the tables `oids`, there in `base`: what
+/// `touched` would have of them, without going through all `side` changed.
+fn touches(base: &Catalog, side: &Catalog, oids: &[u32]) -> bool {
+    let own = |oid: u32| {
+        let (Some(b), Some(s)) = (base.index_table(oid), side.index_table(oid)) else { return true };
+        !std::sync::Arc::ptr_eq(&b, &s)
+            || (b.indexes.iter().chain(&b.pkey_index)).any(|i| !persist::same_record(base, side, 3, *i))
+            || !persist::same_record(base, side, persist::FILENODE_TAG, oid)
+            || base.children(oid) != side.children(oid)
+            || referrers(base, oid) != referrers(side, oid)
+    };
+    // (What is a table's by its own record alone: views, triggers, policies, statistics, rules.)
+    let beside = persist::changed_record_keys_of(base, side, &[4, 16, 17, 19, 47]);
+    oids.iter().any(|o| own(*o)) || {
+        let beside = touched(base, side, &beside);
+        oids.iter().any(|o| beside.contains_key(o))
+    }
 }
+
+/// The records `same_names` compares: types, functions, triggers, policies, extended statistics,
+/// operators, publications, rules.
+const NAMED: &[u8] = &[6, 7, 11, 12, 13, 16, 17, 19, 20, 37, 47];
 
 /// Objects other than relations (whose names `reindex_rels` checks) that both sides made under one
 /// name, and one that both dropped where a side made it again (ALTER COLUMN TYPE makes extended
 /// statistics anew): the other's DROP would be lost.
-fn same_names(base: &Catalog, mine: &Catalog, cur: &Catalog, changed: &[(u8, u32)]) -> Result<()> {
-    if !changed.iter().any(|(t, _)| named(*t)) {
-        return Ok(());
-    }
+/// (`changed`, `theirs`: the records each changed.)
+fn same_names(base: &Catalog, mine: &Catalog, cur: &Catalog, changed: &[(u8, u32)], theirs: &[(u8, u32)]) -> Result<()> {
     let name = |c: &Catalog, tag: u8, oid: u32| -> Result<Option<String>> {
         let Some(v) = persist::record_json(c, tag, oid)? else { return Ok(None) };
         let at = |k: &str| v.get(k).map(Value::to_string).unwrap_or_default();
@@ -272,10 +309,9 @@ fn same_names(base: &Catalog, mine: &Catalog, cur: &Catalog, changed: &[(u8, u32
         let kind = if matches!(tag, 6 | 7 | 11 | 12) { 6 } else { tag };
         Ok(Some(format!("{kind} {} {} {} {} {args:?}", at("schema"), at("table"), at("name"), if tag == 20 { at("left") + &at("right") } else { String::new() })))
     };
-    let theirs = persist::changed_record_keys(base, cur);
     let of = |side: &Catalog, keys: &[(u8, u32)], new: bool| -> Result<std::collections::HashSet<String>> {
         let mut out = std::collections::HashSet::new();
-        for &(tag, oid) in keys.iter().filter(|(t, _)| named(*t)) {
+        for &(tag, oid) in keys.iter().filter(|(t, _)| NAMED.contains(t)) {
             let (was, is) = (name(base, tag, oid)?, name(side, tag, oid)?);
             match (new, was, is) {
                 (true, None, Some(n)) => _ = out.insert(n),
@@ -286,7 +322,7 @@ fn same_names(base: &Catalog, mine: &Catalog, cur: &Catalog, changed: &[(u8, u32
         Ok(out)
     };
     let (made, gone) = (of(mine, changed, true)?, of(mine, changed, false)?);
-    let (made2, gone2) = (of(cur, &theirs, true)?, of(cur, &theirs, false)?);
+    let (made2, gone2) = (of(cur, theirs, true)?, of(cur, theirs, false)?);
     let remade = gone.intersection(&gone2).any(|n| made.contains(n) || made2.contains(n));
     if remade || made.intersection(&made2).next().is_some() { Err(conflict()) } else { Ok(()) }
 }
@@ -1012,6 +1048,41 @@ mod tests {
         cases.push((with(&|t| t.constraints.push(not_null("n", 1))), &named, false));
         for (i, (own, cur, fits)) in cases.iter().enumerate() {
             assert_eq!([advance(&base, own, cur).is_ok(), merge(&base, own, cur).is_ok()], [*fits; 2], "case {i}");
+        }
+        drop(s);
+        eng.shutdown();
+    }
+
+    /// What belongs to a table, made by the transaction, against a change of the table by others: found as
+    /// it comes in, though the transaction didn't change the table's own record (`touches`).
+    #[test]
+    fn what_was_made_on_a_table_others_change_is_a_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = crate::engine::Engine::open(crate::engine::EngineOptions { data_dir: dir.path().into(), sync: false, ..Default::default() }).unwrap();
+        let mut s = eng.connect(1, "postgres", "postgres", "merge-test").unwrap();
+        s.query("CREATE TABLE t(a int PRIMARY KEY, b text)").unwrap();
+        let rename = ("ALTER TABLE t RENAME b TO c", "ALTER TABLE t RENAME c TO b");
+        let add = ("ALTER TABLE t ADD c int", "ALTER TABLE t DROP c");
+        for (own, theirs, fits) in [
+            (("CREATE TRIGGER g BEFORE UPDATE ON t FOR EACH ROW WHEN (NEW.b IS NULL) EXECUTE FUNCTION suppress_redundant_updates_trigger()", "DROP TRIGGER g ON t"), rename, false),
+            (("CREATE VIEW v AS SELECT b FROM t", "DROP VIEW v"), rename, false),
+            (("CREATE POLICY p ON t USING (b = 'x')", "DROP POLICY p ON t"), rename, false),
+            (("CREATE STATISTICS st ON (a + 1), b FROM t", "DROP STATISTICS st"), rename, false),
+            (("CREATE RULE r AS ON DELETE TO t DO ALSO SELECT 1", "DROP RULE r ON t"), rename, false),
+            (("CREATE TABLE kid() INHERITS (t)", "DROP TABLE kid"), add, false),
+            (("CREATE TABLE f(x int REFERENCES t)", "DROP TABLE f"), ("ALTER TABLE t ALTER a TYPE bigint", "ALTER TABLE t ALTER a TYPE int"), false),
+            (("CREATE TABLE u(i int)", "DROP TABLE u"), add, true),
+            (("CREATE VIEW v AS SELECT b FROM t", "DROP VIEW v"), ("ANALYZE t", "ANALYZE t"), true),
+        ] {
+            let base = s.state.db.catalog();
+            let mut side = |(make, undo): (&str, &str)| {
+                s.query(make).unwrap();
+                let c = s.state.db.catalog();
+                s.query(undo).unwrap();
+                c
+            };
+            let (mine, cur) = (side(own), side(theirs));
+            assert_eq!([advance(&base, &mine, &cur).is_ok(), merge(&base, &mine, &cur).is_ok()], [fits; 2], "{} beside {}", own.0, theirs.0);
         }
         drop(s);
         eng.shutdown();

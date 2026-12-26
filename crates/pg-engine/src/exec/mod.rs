@@ -426,6 +426,8 @@ pub trait Node {
     /// The columns this node's rows come ordered by, each with its direction and NULLs
     /// placement (an index scan's key columns, in the index's order), before its first row:
     /// rows with equal values of the first k of them come one after another, for every k.
+    /// By their places in the rows `next` gives now: a node that makes its rows of some columns
+    /// only (`project_columns`) says where each is among those, and ends at one that isn't.
     fn key_order(&self) -> Option<Vec<(usize, bool, bool)>> {
         None
     }

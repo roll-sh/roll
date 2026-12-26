@@ -1405,3 +1405,71 @@ F82= g p0 p1 pk pk_pkey q t u w z
 F3
 F6
 F83= 11 12
+== an array of a type, and what else is made of one, while the type is being dropped
+s1: CREATE TYPE ty AS ENUM ('a'); CREATE DOMAIN dm AS int; CREATE TYPE ct AS (x int); CREATE TABLE has(i int); CREATE TYPE cz AS (x int)
+  s1 <- ok
+s2: BEGIN; CREATE TABLE z(i int)
+  s2 <- ok
+s1: BEGIN; DROP TYPE ty; DROP DOMAIN dm; DROP TYPE ct
+  s1 <- ok
+s2: ALTER TABLE has ADD a ty[]
+  s2 waits
+s3: CREATE DOMAIN d1 AS ty[]
+  s3 waits
+s4: CREATE TYPE c1 AS (a ty)
+  s4 waits
+s5: CREATE TYPE c2 AS (a dm[])
+  s5 waits
+s6: CREATE TYPE r1 AS RANGE (subtype = dm)
+  s6 waits
+s7: CREATE TYPE r2 AS RANGE (subtype = ct)
+  s7 waits
+s8: ALTER TYPE cz ADD ATTRIBUTE a ty[]
+  s8 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42704 referenced type was concurrently dropped
+  s3 <- ERR 42704 referenced type was concurrently dropped
+  s4 <- ERR 42704 referenced type was concurrently dropped
+  s5 <- ERR 42704 referenced type was concurrently dropped
+  s6 <- ERR 42704 referenced type was concurrently dropped
+  s7 <- ERR 42704 referenced type was concurrently dropped
+  s8 <- ERR 42704 referenced type was concurrently dropped
+s2: COMMIT
+  s2 <- ok
+F80
+F3
+F6
+F84= NULL
+F84
+== a multirange while its range type is being dropped
+s1: CREATE TYPE rg AS RANGE (subtype = float8); CREATE TABLE has(i int)
+  s1 <- ok
+s1: BEGIN; DROP TYPE rg
+  s1 <- ok
+s2: ALTER TABLE has ADD a rg_multirange
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42704 referenced type was concurrently dropped
+F80
+F3
+F6
+F34
+== a type is dropped while something made of it isn't committed
+s1: CREATE TYPE ty AS ENUM ('a'); CREATE DOMAIN dm AS int; CREATE TABLE has(i int)
+  s1 <- ok
+s1: BEGIN; ALTER TABLE has ADD a ty[]; CREATE TYPE c1 AS (x dm)
+  s1 <- ok
+s2: DROP TYPE ty
+  s2 waits
+s3: DROP DOMAIN dm
+  s3 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 2BP01 cannot drop type ty because other objects depend on it
+  s3 <- ERR 2BP01 cannot drop type dm because other objects depend on it
+F80
+F3
+F6
+F85= a ty[], i integer, x dm

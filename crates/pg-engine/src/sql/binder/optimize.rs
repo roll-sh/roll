@@ -4480,8 +4480,20 @@ pub(crate) fn alias_family(t: &DataType) -> Option<DataType> {
     ALIAS_FAMILIES.with(|a| a.borrow().iter().find(|(o, _)| *o == b.oid).map(|(_, f)| f.clone()))
 }
 
-/// Whether a value of type `v` can probe an index on a column of type `c` (same key
-/// encoding and the same ordering).
+/// Whether the types' values compare across as their keys do: two types of one btree family whose
+/// values are keyed alike.
+fn keyed_alike(c: &DataType, v: &DataType) -> bool {
+    use DataType as T;
+    let int = |t: &DataType| matches!(t, T::Int2 | T::Int4 | T::Int8);
+    let float = |t: &DataType| matches!(t, T::Float4 | T::Float8);
+    let text = |t: &DataType| matches!(t, T::Text | T::Varchar(_) | T::Name);
+    let oid = |t: &DataType| matches!(t, T::Oid | T::Regclass | T::Regtype);
+    let inet = |t: &DataType| matches!(t, T::Inet | T::Cidr);
+    [int, float, text, oid, inet].iter().any(|f| f(c) && f(v))
+}
+
+/// Whether a value of type `v` can bound a range of an index on a column of type `c`: keyed
+/// alike, and the keys in the type's order (`DataType::range_keys`).
 pub(crate) fn probe_ok(c: &DataType, v: &DataType) -> bool {
     use DataType as T;
     // (A made type in the column's integer / float family probes as that family's.)
@@ -4494,39 +4506,16 @@ pub(crate) fn probe_ok(c: &DataType, v: &DataType) -> bool {
             _ => false,
         };
     }
-    let int = |t: &DataType| matches!(t, T::Int2 | T::Int4 | T::Int8);
-    let text = |t: &DataType| matches!(t, T::Text | T::Varchar(_) | T::Name);
-    (int(c) && int(v))
-        || (text(c) && text(v))
-        || matches!(
-            (c, v),
-            (
-                T::Oid | T::Regclass | T::Regtype,
-                T::Oid | T::Regclass | T::Regtype
-            )
-        )
-        || matches!(
-            (c, v),
-            (T::Date, T::Date) | (T::Bool, T::Bool) | (T::Uuid, T::Uuid) | (T::Bytea, T::Bytea)
-        )
-        || matches!(
-            (c, v),
-            (T::Timestamp(_), T::Timestamp(_))
-                | (T::Timestamptz(_), T::Timestamptz(_))
-                | (T::Time(_), T::Time(_))
-        )
-        || matches!((c, v), (T::Numeric(_), T::Numeric(_)))
+    keyed_alike(c, v) || (c.same_base(v) && c.range_keys())
 }
 
-/// `probe_ok` for an equality (`=`, `= ANY`), which also probes a char(n) key with a bpchar
-/// value: trimmed and padded to n (`IndexBounds::pads`), it finds the entries bpchareq
-/// does. Not a range here: padded keys aren't in bpcharcmp's order below the space character,
-/// and an unconstrained bpchar key's equal values differ in their trailing spaces. (Keys without
-/// their trailing spaces are, index key format 4: `paths::bpchar_range_ok` takes their ranges.)
+/// Whether a value of type `v` can probe an index on a column of type `c` for equality (`=`,
+/// `= ANY`): every type can by a value of its own, equal values having equal keys, but those
+/// `DataType::equal_keys` names. A char(n) key also by a bpchar value: trimmed and padded to n
+/// (`IndexBounds::pads`), it finds the entries bpchareq does. (Any bpchar key without its trailing
+/// spaces, index key format 4: `paths::bpchar_range_ok`.)
 pub(crate) fn eq_probe_ok(c: &DataType, v: &DataType) -> bool {
-    // (citext is keyed by its lowercased text, which equal values share: citext_eq.)
-    let citext = |t: &DataType| matches!(t, DataType::Base(b) if b.ext == crate::ext::types::CITEXT);
-    probe_ok(c, v) || bpchar_pad(c, v).is_some() || (citext(c) && citext(v))
+    probe_ok(c, v) || bpchar_pad(c, v).is_some() || (c.same_base(v) && c.equal_keys())
 }
 
 /// The width a bpchar probe of a char(n) key is padded to: n (the typmod less VARHDRSZ).
@@ -4661,6 +4650,10 @@ fn choose_index(cat: &Catalog, s: &mut ScanPlan) {
         let mut score = 0;
         for (k, c) in ix.columns.iter().enumerate() {
             let IndexKey::Column(col) = c.key else { break };
+            // (A made operator class's equality is its own.)
+            if c.opclass != 0 && cat.opclasses.get(&c.opclass).is_some_and(|o| !o.default) {
+                break;
+            }
             let cty = &s.table.columns[col].ty;
             let cc = col_conds(&parts, col, cty);
             let probe = cc.eq.as_ref().map(Expr::ty).or_else(|| cc.any.as_ref().and_then(|a| a.ty().elem().cloned()));
@@ -4697,7 +4690,9 @@ fn choose_index(cat: &Catalog, s: &mut ScanPlan) {
             best = Some((score, ix, b));
         }
     }
-    if let Some((_, ix, b)) = best {
+    if let Some((_, ix, mut b)) = best {
+        // (Its probes are keyed as its entries are.)
+        b.colls = crate::sql::binder::column_key_colls(cat, &s.table, &ix);
         s.index = Some((ix, b));
     }
 }
@@ -4862,5 +4857,31 @@ pub fn push_limit(plan: &mut Plan, n: usize) {
         }
         Plan::Scan(s) => s.limit = Some(s.limit.map_or(n, |l| l.min(n))),
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::{eq_probe_ok, probe_ok};
+    use crate::types::DataType as T;
+
+    /// Every type with a btree operator class finds its values through an index by a range of its
+    /// keys; one that doesn't reads the whole index for `=`, so it is named here with its reason.
+    #[test]
+    fn every_btree_type_probes_an_index() {
+        let mut types: Vec<T> = crate::catalog::type_procs::TYPE_PROCS.iter().filter_map(|(o, _)| T::from_oid(*o)).collect();
+        types.retain(|t| !t.is_polymorphic() && !matches!(t.elem().unwrap_or(t), T::Record) && crate::catalog::system::default_opclass(403, t) != 0);
+        types.push(T::Enum(70001, "e".into(), 70000));
+        types.push(T::array_of(T::Enum(70001, "e".into(), 70000)));
+        types.push(T::array_of(T::Bpchar(-1)));
+        assert!(types.len() > 40, "{}", types.len());
+        let by = |f: fn(&T, &T) -> bool| types.iter().filter(|t| !f(t, t)).map(|t| t.display()).collect::<std::collections::BTreeSet<_>>();
+        // (jsonb is keyed by its text; bpchar by an index that says how, `paths::bpchar_range_ok`.)
+        let eq = by(eq_probe_ok);
+        assert_eq!(eq, ["character", "jsonb", "jsonb[]"].map(String::from).into(), "types read whole for =");
+        // (Keyed out of their order, or with values of other dimensions under one key.)
+        let mut range = by(probe_ok);
+        range.retain(|t| !t.ends_with("[]"));
+        assert_eq!(range, ["character", "e", "jsonb", "oidvector", "tsquery", "tsvector"].map(String::from).into(), "types read whole for <");
     }
 }

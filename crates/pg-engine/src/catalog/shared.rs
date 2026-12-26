@@ -132,8 +132,8 @@ impl SharedCatalog {
             .flat_map(|o| c.comments_of(*o).iter().map(move |(s, _, t)| (*o, *s, t.clone())))
             .collect();
         SharedCatalog {
-            roles: c.roles.clone(),
-            members: c.members.clone(),
+            roles: (*c.roles).clone(),
+            members: (*c.members).clone(),
             role_settings: c.role_settings.clone(),
             acls: c
                 .acls
@@ -175,8 +175,13 @@ impl SharedCatalog {
         }
         c.acls.retain(|a| !SHARED_CLASSES.contains(&a.class));
         c.acls.extend(self.acls.iter().cloned());
-        c.roles = self.roles.clone();
-        c.members = self.members.clone();
+        // (What is as it was stays one with the other copies'.)
+        if *c.roles != self.roles {
+            c.roles = self.roles.clone().into();
+        }
+        if *c.members != self.members {
+            c.members = self.members.clone().into();
+        }
         c.role_settings = self.role_settings.clone();
         c.parameters = self.parameters.clone();
         c.tablespaces = self.tablespaces.clone();
@@ -185,43 +190,88 @@ impl SharedCatalog {
         c.shared_stamp = (version, self.hash());
     }
 
+    /// Whether `b` holds of the cluster-wide catalogs what `a`, which it was made from, does: what a
+    /// transaction that changed no role has to ask at each of its statements that others' DDL comes before.
+    pub fn alike(a: &Catalog, b: &Catalog) -> bool {
+        fn acls(c: &Catalog) -> impl Iterator<Item = &ObjAcl> {
+            c.acls.iter().filter(|a| SHARED_CLASSES.contains(&a.class))
+        }
+        a.members == b.members
+            && a.role_settings == b.role_settings
+            && a.parameters == b.parameters
+            && a.tablespaces == b.tablespaces
+            && a.subscriptions == b.subscriptions
+            && a.databases == b.databases
+            && a.roles == b.roles
+            && (a.acls.is(&b.acls) || acls(a).eq(acls(b)))
+            && !super::persist::changed_record_keys_of(a, b, &[super::persist::COMMENTS_TAG]).iter().any(|(_, o)| {
+                TABLESPACES.contains(o) || [a, b].iter().any(|c| c.roles.contains_key(o) || c.tablespaces.contains_key(o))
+            })
+    }
+
     /// What `mine` changed since `base`, applied to `theirs`, a newer version that others committed:
     /// every check of two transactions' changes of the cluster-wide catalogs. A commit makes them, and a
     /// transaction whose catalog moves on (`catmerge`): its commit then finds nothing new and asks nobody.
+    /// (What is wrong in `theirs` already, from before a check was made, is nobody's error now.)
     pub fn merged(base: &SharedCatalog, mine: &SharedCatalog, theirs: &SharedCatalog) -> Result<SharedCatalog> {
         let m = Self::merge(base, mine, theirs)
-            .filter(|m| !m.dangling(mine, theirs))
+            .filter(|m| !m.dangling(theirs))
             .ok_or_else(|| Error::new(code::SERIALIZATION_FAILURE, "could not serialize access due to concurrent update"))?;
-        let twice = |index: &str, key: String| {
+        /// A key of `m` that more of its entries have than one, and than of `was`.
+        fn twice<K: Ord>(m: impl Iterator<Item = K>, was: impl Iterator<Item = K>) -> Option<K> {
+            let mut count: BTreeMap<K, (usize, usize)> = BTreeMap::new();
+            m.for_each(|k| count.entry(k).or_default().0 += 1);
+            was.for_each(|k| count.entry(k).or_default().1 += 1);
+            count.into_iter().find(|(_, (m, was))| *m > 1 && m > was).map(|x| x.0)
+        }
+        let taken = |index: &str, key: String| {
             Err(Error::new(code::UNIQUE_VIOLATION, format!("duplicate key value violates unique constraint \"{index}\""))
                 .detail(format!("Key {key} already exists.")))
         };
-        let mut seen = BTreeSet::new();
-        if let Some(r) = m.roles.values().find(|r| !seen.insert(&r.name)) {
-            return twice("pg_authid_rolname_index", format!("(rolname)=({})", r.name));
+        let names = |s: &'_ SharedCatalog| s.roles.values().map(|r| r.name.clone()).collect::<Vec<_>>();
+        if let Some(n) = twice(names(&m).into_iter(), names(theirs).into_iter()) {
+            return taken("pg_authid_rolname_index", format!("(rolname)=({n})"));
         }
-        let mut seen = BTreeSet::new();
-        if let Some(t) = m.tablespaces.values().find(|t| !seen.insert(&t.name)) {
-            return twice("pg_tablespace_spcname_index", format!("(spcname)=({})", t.name));
+        let of = |s: &SharedCatalog| s.members.iter().map(|m| (m.role, m.member, m.grantor)).collect::<Vec<_>>();
+        if let Some((r, x, g)) = twice(of(&m).into_iter(), of(theirs).into_iter()) {
+            return taken("pg_auth_members_role_member_index", format!("(roleid, member, grantor)=({r}, {x}, {g})"));
         }
-        let mut seen = BTreeSet::new();
-        if let Some(s) = m.subscriptions.values().find(|s| !seen.insert((s.dbid, &s.name))) {
-            return twice("pg_subscription_subname_index", format!("(subdbid, subname)=({}, {})", s.dbid, s.name));
+        let of = |s: &SharedCatalog| s.parameters.iter().map(|p| p.1.clone()).collect::<Vec<_>>();
+        if let Some(n) = twice(of(&m).into_iter(), of(theirs).into_iter()) {
+            return taken("pg_parameter_acl_parname_index", format!("(parname)=({n})"));
+        }
+        let of = |s: &SharedCatalog| s.tablespaces.values().map(|t| t.name.clone()).collect::<Vec<_>>();
+        if let Some(n) = twice(of(&m).into_iter(), of(theirs).into_iter()) {
+            return taken("pg_tablespace_spcname_index", format!("(spcname)=({n})"));
+        }
+        let of = |s: &SharedCatalog| s.subscriptions.values().map(|x| (x.dbid, x.name.clone())).collect::<Vec<_>>();
+        if let Some((d, n)) = twice(of(&m).into_iter(), of(theirs).into_iter()) {
+            return taken("pg_subscription_subname_index", format!("(subdbid, subname)=({d}, {n})"));
         }
         Ok(m)
     }
 
-    /// Whether something is left to a role, an owner's or a grantee's, that one side dropped while the
-    /// other began to refer to it.
-    fn dangling(&self, mine: &SharedCatalog, theirs: &SharedCatalog) -> bool {
-        let gone = |r: u32| !self.roles.contains_key(&r) && (mine.roles.contains_key(&r) || theirs.roles.contains_key(&r));
-        (self.databases.values().filter_map(|d| d.owner))
-            .chain(self.tablespaces.values().map(|t| t.owner))
-            .chain(self.subscriptions.values().map(|s| s.owner))
-            .chain(self.members.iter().flat_map(|m| [m.role, m.member, m.grantor]))
+    /// Whether something is left to a role that isn't there, an owner's or a grantee's: the other side
+    /// dropped it, or it was dropped while this one was prepared and the server started again (then
+    /// neither has it). Not what is so in `theirs` already.
+    fn dangling(&self, theirs: &SharedCatalog) -> bool {
+        let lost = |s: &SharedCatalog| {
+            let mut n: BTreeMap<u32, usize> = BTreeMap::new();
+            s.roles_named().filter(|r| *r != 0 && !s.roles.contains_key(r)).for_each(|r| *n.entry(r).or_default() += 1);
+            n
+        };
+        let was = lost(theirs);
+        lost(self).iter().any(|(r, n)| was.get(r).is_none_or(|w| n > w))
+    }
+
+    /// The roles its entries refer to.
+    fn roles_named(&self) -> impl Iterator<Item = u32> {
+        (self.members.iter().flat_map(|m| [m.role, m.member, m.grantor]))
             .chain(self.role_settings.iter().map(|s| s.role))
             .chain(self.acls.iter().flat_map(|a| a.acl.iter().flat_map(|i| [i.grantee, i.grantor])))
-            .any(gone)
+            .chain(self.tablespaces.values().map(|t| t.owner))
+            .chain(self.subscriptions.values().map(|x| x.owner))
+            .chain(self.databases.values().filter_map(|d| d.owner))
     }
 
     /// Three-way merge: what `mine` changed since `base`, applied to `theirs` (a newer version
@@ -231,15 +281,13 @@ impl SharedCatalog {
         mine: &SharedCatalog,
         theirs: &SharedCatalog,
     ) -> Option<SharedCatalog> {
-        let pairs =
-            |m: &BTreeMap<u32, Role>| m.iter().map(|(k, v)| (*k, v.clone())).collect::<Vec<_>>();
-        let roles: BTreeMap<u32, Role> = merge_keyed(
-            &pairs(&base.roles),
-            &pairs(&mine.roles),
-            &pairs(&theirs.roles),
-        )?
-        .into_iter()
-        .collect();
+        fn entries<V>(m: &BTreeMap<u32, V>) -> Vec<(u32, &V)> {
+            m.iter().map(|(k, v)| (*k, v)).collect()
+        }
+        fn merge_map<V: Clone + PartialEq>(base: &BTreeMap<u32, V>, mine: &BTreeMap<u32, V>, theirs: &BTreeMap<u32, V>) -> Option<BTreeMap<u32, V>> {
+            Some(merge_keyed(entries(base), entries(mine), entries(theirs))?.into_iter().map(|(k, v)| (k, v.clone())).collect())
+        }
+        let roles = merge_map(&base.roles, &mine.roles, &theirs.roles)?;
         let members = merge_list(&base.members, &mine.members, &theirs.members, |m| m.oid)?;
         let role_settings = merge_list(
             &base.role_settings,
@@ -260,26 +308,8 @@ impl SharedCatalog {
             &theirs.parameters,
             |p| p.0,
         )?;
-        let keyed = |m: &BTreeMap<u32, Tablespace>| {
-            m.iter().map(|(k, v)| (*k, v.clone())).collect::<Vec<_>>()
-        };
-        let tablespaces = merge_keyed(
-            &keyed(&base.tablespaces),
-            &keyed(&mine.tablespaces),
-            &keyed(&theirs.tablespaces),
-        )?
-        .into_iter()
-        .collect();
-        let subs = |m: &BTreeMap<u32, Subscription>| {
-            m.iter().map(|(k, v)| (*k, v.clone())).collect::<Vec<_>>()
-        };
-        let subscriptions = merge_keyed(
-            &subs(&base.subscriptions),
-            &subs(&mine.subscriptions),
-            &subs(&theirs.subscriptions),
-        )?
-        .into_iter()
-        .collect();
+        let tablespaces = merge_map(&base.tablespaces, &mine.tablespaces, &theirs.tablespaces)?;
+        let subscriptions = merge_map(&base.subscriptions, &mine.subscriptions, &theirs.subscriptions)?;
         let mut databases = BTreeMap::new();
         let all: BTreeSet<u32> = base.databases.keys().chain(mine.databases.keys()).chain(theirs.databases.keys()).copied().collect();
         for oid in all {
@@ -312,63 +342,29 @@ impl SharedCatalog {
     }
 }
 
-fn same<V: Serialize>(a: Option<&V>, b: Option<&V>) -> bool {
-    match (a, b) {
-        (None, None) => true,
-        (Some(x), Some(y)) => serde_json::to_vec(x).ok() == serde_json::to_vec(y).ok(),
-        _ => false,
-    }
-}
-
 /// `merge` of keyed entries, in `theirs`'s order with what only `mine` added after it.
-fn merge_keyed<K: Ord + Clone, V: Clone + Serialize>(
-    base: &[(K, V)],
-    mine: &[(K, V)],
-    theirs: &[(K, V)],
-) -> Option<Vec<(K, V)>> {
-    let find = |l: &[(K, V)], k: &K| l.iter().find(|x| &x.0 == k).map(|x| x.1.clone());
-    let mut keys: Vec<K> = theirs.iter().map(|x| x.0.clone()).collect();
-    keys.extend(
-        mine.iter()
-            .map(|x| x.0.clone())
-            .filter(|k| !theirs.iter().any(|x| &x.0 == k)),
-    );
-    let gone: Vec<K> = base
-        .iter()
-        .map(|x| x.0.clone())
-        .filter(|k| !keys.contains(k))
-        .collect();
-    keys.extend(gone);
+fn merge_keyed<'a, K: Ord + Clone, V: PartialEq>(base: Vec<(K, &'a V)>, mine: Vec<(K, &'a V)>, theirs: Vec<(K, &'a V)>) -> Option<Vec<(K, &'a V)>> {
+    let of = |l: &[(K, &'a V)]| l.iter().map(|(k, v)| (k.clone(), *v)).collect::<BTreeMap<K, &'a V>>();
+    let (b, m, t) = (of(&base), of(&mine), of(&theirs));
+    let added = mine.iter().filter(|x| !t.contains_key(&x.0));
     let mut out = Vec::new();
-    for k in keys {
-        let (b, m, t) = (find(base, &k), find(mine, &k), find(theirs, &k));
-        let v = if same(m.as_ref(), b.as_ref()) {
+    for (k, _) in theirs.iter().chain(added) {
+        let (b, m, t) = (b.get(k), m.get(k), t.get(k));
+        let v = if m == b {
             t
-        } else if same(t.as_ref(), b.as_ref()) || same(t.as_ref(), m.as_ref()) {
+        } else if t == b || t == m {
             m
         } else {
             return None;
         };
-        if let Some(v) = v {
-            out.push((k, v));
-        }
+        out.extend(v.map(|v| (k.clone(), *v)));
     }
     Some(out)
 }
 
-fn merge_list<K: Ord + Clone, V: Clone + Serialize>(
-    base: &[V],
-    mine: &[V],
-    theirs: &[V],
-    key: impl Fn(&V) -> K,
-) -> Option<Vec<V>> {
-    let pairs = |l: &[V]| l.iter().map(|v| (key(v), v.clone())).collect::<Vec<_>>();
-    Some(
-        merge_keyed(&pairs(base), &pairs(mine), &pairs(theirs))?
-            .into_iter()
-            .map(|x| x.1)
-            .collect(),
-    )
+fn merge_list<K: Ord + Clone, V: Clone + PartialEq>(base: &[V], mine: &[V], theirs: &[V], key: impl Fn(&V) -> K) -> Option<Vec<V>> {
+    let pairs = |l| -> Vec<(K, &V)> { <[V]>::iter(l).map(|v| (key(v), v)).collect() };
+    Some(merge_keyed(pairs(base), pairs(mine), pairs(theirs))?.into_iter().map(|x| x.1.clone()).collect())
 }
 
 /// The cluster's oid counter (Postgres's is cluster-wide too, so databases, roles and every

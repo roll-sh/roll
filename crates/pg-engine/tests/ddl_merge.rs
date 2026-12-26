@@ -532,8 +532,12 @@ fn two_changes_of_the_clusters_catalogs_that_dont_go_together_leave_one() {
         ("GRANT z TO y", "DROP ROLE y"),
         ("ALTER ROLE y SET work_mem = '1MB'", "DROP ROLE y"),
         ("GRANT CREATE ON DATABASE one TO y", "DROP ROLE y"),
+        // (Recorded twice, a REVOKE left one.)
+        ("GRANT y TO z", "GRANT y TO z"),
+        ("GRANT SET ON PARAMETER log_statement TO y", "GRANT SET ON PARAMETER log_statement TO z"),
     ];
     const BROKEN: &str = "SELECT (SELECT count(*) - count(DISTINCT rolname) FROM pg_authid) + (SELECT count(*) - count(DISTINCT spcname) FROM pg_tablespace)
+        + (SELECT count(*) - count(DISTINCT (roleid, member, grantor)) FROM pg_auth_members) + (SELECT count(*) - count(DISTINCT parname) FROM pg_parameter_acl)
         + (SELECT count(*) FROM (SELECT datdba FROM pg_database UNION ALL SELECT spcowner FROM pg_tablespace UNION ALL SELECT roleid FROM pg_auth_members
            UNION ALL SELECT member FROM pg_auth_members UNION ALL SELECT setrole FROM pg_db_role_setting WHERE setrole <> 0
            UNION ALL SELECT grantee FROM pg_database, aclexplode(datacl) WHERE grantee <> 0) r(r) WHERE r NOT IN (SELECT oid FROM pg_authid))";
@@ -556,7 +560,12 @@ fn two_changes_of_the_clusters_catalogs_that_dont_go_together_leave_one() {
             let theirs = ask(&mut b, theirs);
             let mut said = String::new();
             for sql in std::iter::once(between).chain(last.split("; ")).filter(|s| !s.is_empty()) {
-                said += &format!("{} ; ", ask(&mut a, sql));
+                let r = ask(&mut a, sql);
+                // (PREPARE TRANSACTION refuses it, or it is committed.)
+                if sql.starts_with("COMMIT PREPARED") && r.contains("ERR") && !r.contains("does not exist") {
+                    failed.push(format!("{case}: prepared, then {r}"));
+                }
+                said += &format!("{r} ; ");
             }
             let broken = ask(&mut ctl, BROKEN);
             if broken != "0" {
@@ -567,12 +576,52 @@ fn two_changes_of_the_clusters_catalogs_that_dont_go_together_leave_one() {
             }
             drop((a, b));
             for sql in ["ALTER DATABASE one OWNER TO postgres", "ALTER DATABASE two OWNER TO postgres", "ALTER TABLESPACE sx RENAME TO s1", "ALTER TABLESPACE sx RENAME TO s2",
-                "ALTER TABLESPACE s1 OWNER TO postgres", "REVOKE ALL ON DATABASE one FROM y", "DROP ROLE IF EXISTS x", "DROP ROLE IF EXISTS x", "DROP ROLE IF EXISTS y", "DROP ROLE IF EXISTS z"] {
+                "ALTER TABLESPACE s1 OWNER TO postgres", "REVOKE ALL ON DATABASE one FROM y", "REVOKE ALL ON PARAMETER log_statement FROM y", "REVOKE ALL ON PARAMETER log_statement FROM z", "DROP ROLE IF EXISTS x", "DROP ROLE IF EXISTS x", "DROP ROLE IF EXISTS y", "DROP ROLE IF EXISTS z"] {
                 let _ = ask(&mut ctl, sql);
             }
         }
     }
     assert!(failed.is_empty(), "{} left broken:\n{}", failed.len(), failed.join("\n"));
     drop(ctl);
+    engine.shutdown();
+}
+
+/// A prepared transaction that refers to a role, dropped before the server starts again: neither its
+/// catalog nor the cluster's has the role any more, and COMMIT PREPARED is refused all the same.
+#[test]
+fn a_prepared_reference_to_a_role_dropped_before_a_restart_is_refused() {
+    const REFS: &[&str] = &[
+        "ALTER DATABASE one OWNER TO y",
+        "ALTER TABLESPACE s1 OWNER TO y",
+        "GRANT y TO z",
+        "GRANT z TO y",
+        "ALTER ROLE y SET work_mem = '1MB'",
+        "GRANT CREATE ON DATABASE one TO y",
+        "GRANT SET ON PARAMETER log_statement TO y",
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, srv) = open(dir.path());
+    let mut c = srv.connect("postgres");
+    for sql in ["SET allow_in_place_tablespaces = on", "CREATE TABLESPACE s1 LOCATION ''", "CREATE DATABASE one", "CREATE ROLE y", "CREATE ROLE z"] {
+        run(&mut c, sql);
+    }
+    for (i, sql) in REFS.iter().enumerate() {
+        run(&mut c, "BEGIN");
+        run(&mut c, sql);
+        run(&mut c, &format!("PREPARE TRANSACTION 'p{i}'"));
+    }
+    run(&mut c, "DROP ROLE y");
+    drop(c);
+    engine.shutdown();
+    drop((engine, srv));
+    let (engine, srv) = open(dir.path());
+    let mut c = srv.connect("postgres");
+    for (i, sql) in REFS.iter().enumerate() {
+        let r = ask(&mut c, &format!("COMMIT PREPARED 'p{i}'"));
+        assert!(r.contains("could not serialize"), "{sql}: {r}");
+        run(&mut c, &format!("ROLLBACK PREPARED 'p{i}'"));
+    }
+    run(&mut c, "CREATE ROLE y; GRANT y TO z; DROP ROLE y");
+    drop(c);
     engine.shutdown();
 }

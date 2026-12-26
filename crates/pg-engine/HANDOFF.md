@@ -49254,7 +49254,10 @@ has only the locks there, so a statement that locks nothing may see a function's
 theirs, not its own), then `cur` is its base: the commit's merge is unchanged. **So every check that merge makes of
 others' changes has to be made in `advance` too: the commit doesn't see them again** (two roles of one name both
 committed, and a database was left to a dropped role). Those of the cluster-wide catalogs are one function,
-`SharedCatalog::merged`; tests/ddl_merge.rs `two_changes_of_the_clusters_catalogs_..`. What can't go together
+`SharedCatalog::merged`; tests/ddl_merge.rs `two_changes_of_the_clusters_catalogs_..`. (a364-51j: a GRANT of a role or
+on a parameter recorded twice too, which a REVOKE left one of; REVOKE takes all of an older directory's. And a role that
+neither side has, dropped before a restart, refuses COMMIT PREPARED.) It must cost what the others changed, whatever
+this transaction or the cluster holds: `SharedCatalog::alike` first, `touches` before `check_tables`. What can't go together
 is 40001 (a name twice 23505) at once, and both catalogs stay (objects without locks yet: a364-51b). A savepoint keeps the
 catalog and its base; ROLLBACK TO restores both and moves on. `Ddl::synced` is what the command's
 edits are against; it moves at a lock (`refresh_catalog`). A context's names (reg* input, constants) are those
@@ -49272,7 +49275,8 @@ more instructions; each of 1,000 CREATE TABLEs in one transaction beside another
 100 us more (830, not 720), and the COMMIT less (52, not 108 ms).
 ALTER TYPE .. ATTRIBUTE locks the composite type, then its typed tables, and asks for each table's owner then
 (`composite_to_alter`): it changed the table of whoever had been given it meanwhile. CREATE and ALTER TABLE .. OF lock
-the type too. ADD COLUMN and ALTER COLUMN TYPE lock the column's type as CREATE TABLE does (`lock_references`).
+the type too. ADD COLUMN, ALTER COLUMN TYPE, domains, composite types and ranges lock the types they are made of, an
+array's element, a multirange's range type (`lock_references`, `type_behind`).
 OPEN: a snapshot older than another's TRUNCATE or rewrite still reads the rows (18.6: none); pg_attribute
 is read as of the catalog, not the snapshot; an INSERT with too many values for the old table fails
 before it waits for the lock.
@@ -49290,3 +49294,23 @@ Until format 5 such an index gives no merge join or grouping its order either (t
 or a sort instead. 1,239 queries over plain, partitioned and inherited tables in seven settings equal 18.6 (63 differed), but for ORDER BY of an
 array of enums (14; format 5's). Golden a370_index_order. Found beside it, open: a probe with an enum first through a partitioned
 table's index reads the whole partition (258 probes 2.9 s, with int 8 ms).
+
+**A scan asked for some columns only claimed its order in the table's numbers** (a370-6, 2026-12-26; found by 371's farm). A projection
+asks an index scan for the columns it reads (`project_columns`); `ScanNode::key_order` went on naming the key by its place in the table, so
+`SELECT created, qty FROM i ORDER BY id` claimed the order by qty. The mapping of a projection was right and got a wrong number. Old
+(2026-11); a plain build asks before it narrows, so no wrong row was found, and the checked build's claims stopped at it. Golden a370_projected_order.
+array of enums (14; format 5's). Golden a370_index_order.
+
+**An index is probed by a value of any type** (a370-5, 2026-12-26). `probe_ok` listed the types a lookup reads a key range for. All
+others read the WHOLE index for `=`: enum, float4/8, inet, cidr, macaddr, interval, money, "char", timetz, bit, varbit, xid8, pg_lsn,
+arrays, ranges, composites, tsvector, hstore, ltree (30,000 rows: 20 to 50 ms, 18.6 0.2). It is the other way round now: equal values
+have equal keys (`DataType::equal_keys`), but jsonb's (keyed by its text: 1 and 1.0), a made base type's (its `=` is its own function), strings deeper in a
+nested type than its key's collation reaches, a bpchar without `KeyColl` (`paths::bpchar_range_ok`). Ranges (`DataType::range_keys`) also
+need the keys in order: not enum, jsonb, arrays (dimensions share a key). Index key format 5 lifts most of these. The scan still
+checks its condition on each row, so a key shared by different values is harmless.
+Planning a range asked for the column's real end (`column_end`) and read every ROW for a type not in another such list, uuid too
+(16 ms at 30,000 rows): it asks the type now (`end_type`).
+Foreign keys (`dml::scan_matching`, `find_parent`, `validate_fk`): the child's index was probed with the raw value, not as its entries are keyed, so ON DELETE /
+UPDATE CASCADE and SET NULL left orphans and NO ACTION let the parent go, where the child's column is an indexed char(n) with a shorter value or text under an ICU
+collation; a bare bpchar's trailing spaces counted. An INVALID index was read as well. 396 keys over 22 types and 6 index shapes equal 18.6 (54 differed).
+Tests: goldens a370_probes, `optimize::probe_tests` (a btree type that isn't probed has to be named), index_key_format. Generators ~/.cache/a370/{probe,fkgen,pr}.py.

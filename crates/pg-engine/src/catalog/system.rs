@@ -5263,7 +5263,7 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                     out.push(r.clone());
                 }
             }
-            for m in &cat.members {
+            for m in cat.members.iter() {
                 out.push(vec![
                     o(m.oid),
                     o(m.role),
