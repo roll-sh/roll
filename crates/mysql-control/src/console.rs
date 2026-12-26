@@ -17,7 +17,7 @@ pub(crate) async fn run(engine: &Arc<Engine>, q: Query) -> Result<Answer> {
     let began = Instant::now();
     let login = Login {
         connection_id: u32::from_le_bytes(roll_crypto::random_array()) >> 1 | 1,
-        user: "roll".into(),
+        user: mysql_engine::ROLL.into(),
         host: "localhost".into(),
         access: if q.read_only { Access::ReadOnly } else { Access::Full },
         database: q.schema.clone(),

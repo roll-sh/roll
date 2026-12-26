@@ -15,10 +15,16 @@ export interface MysqlDb extends ServerlessDb {
   connection: MysqlConnection;
 }
 export interface MysqlUser {
+  /** `name@host` for one made in SQL. */
   name: string;
   /** What a client gives as the user, which isn't the name where the host doesn't say which database it is. */
   login: string;
-  access: LoginAccess;
+  /** Null for one made in SQL: it may do what it was granted. */
+  access: LoginAccess | null;
+  /** Where it may connect from: "%" is anywhere. */
+  host: string;
+  /** Not one made in SQL without a password, or locked. */
+  can_log_in: boolean;
   created_ms: number;
   password_ms: number;
 }
@@ -56,7 +62,7 @@ export const mysqlApi = {
   ...controlApi<MysqlDb, MysqlDetail, MysqlMade, MysqlResult, MysqlSchema>("mysql"),
   users: (id: string) => call<MysqlUser[]>("GET", at(id)),
   createUser: (id: string, user: { name: string; access?: LoginAccess }) => call<NewMysqlUser>("POST", at(id), user),
-  /** The one before is refused from the next connection on. */
+  /** The one before is refused, and what is connected with it is cut off. */
   newPassword: (id: string, user: string) => call<NewMysqlUser>("POST", `${at(id)}/${encodeURIComponent(user)}/password`),
   /** Its connections close. */
   removeUser: (id: string, user: string) => call<{ deleted: string }>("DELETE", `${at(id)}/${encodeURIComponent(user)}`),

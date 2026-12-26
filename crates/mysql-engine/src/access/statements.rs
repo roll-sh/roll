@@ -320,9 +320,9 @@ impl Session {
             S::Revoke(r) => self.revoke(&mut d, r, &me)?,
             _ => unreachable!("a statement about accounts"),
         }
-        // Whose connections must go with them.
+        // Whose connections must go with them: a password that is changed may have been in other hands.
         let end: Vec<Who> = d.old.accounts.iter().filter(|(who, a)| {
-            d.new.accounts.get(*who).is_none_or(|n| n.id != a.id || n.locked && !a.locked)
+            d.new.accounts.get(*who).is_none_or(|n| n.id != a.id || n.locked && !a.locked || n.password_ms != a.password_ms)
         }).map(|(who, _)| who.clone()).collect();
         d.commit().await?;
         engine.processes.end(&end, self.login().connection_id);

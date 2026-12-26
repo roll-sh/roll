@@ -7,7 +7,8 @@ use crate::sql::{Answer, Query};
 use budget::Who;
 use futures::future::BoxFuture;
 use kv_store::Store;
-use mysql_engine::{Options, Work};
+use mysql_engine::{Options, Verifier, Work};
+use mysql_proto::auth::Secret;
 use mysql_proto::response::Change;
 use mysql_server::engine::Interrupt;
 use mysql_server::{Account, Config, Connections, Field, Node, OpenError, Prepared, Results, Served, Settings, SqlError, Start};
@@ -26,6 +27,7 @@ pub struct Engine {
     store: Arc<Store>,
     work: Arc<Work>,
     pub node: Arc<Node<Stored>>,
+    users: Users,
     pays: Pays,
 }
 
@@ -37,7 +39,7 @@ impl Engine {
     pub fn start(log: Arc<Log>, store: Arc<Store>, work: Arc<Work>, cfg: Config, catalog: Catalog, usage: Arc<Usage>, users: Users) -> Arc<Self> {
         let stored = Stored { log: log.clone(), store: store.clone(), work: work.clone(), catalog, usage };
         let pays = Pays::default();
-        Arc::new(Self { log, store, work, node: Node::new(cfg, Arc::new(Logins { users, pays: pays.clone() }), stored), pays })
+        Arc::new(Self { log, store, work, node: Node::new(cfg, Arc::new(Logins { users: users.clone(), pays: pays.clone() }), stored), users, pays })
     }
 
     /// Whose part of the node's memory a database's connections and statements take. Set once.
@@ -55,9 +57,11 @@ struct Logins {
 impl mysql_server::Catalog for Logins {
     fn lookup<'a>(&'a self, db: &'a str, user: &'a str) -> BoxFuture<'a, anyhow::Result<Option<Account>>> {
         Box::pin(async move {
-            let Some(l) = self.users.login(db, user)? else { return Ok(None) };
+            // (Those made in SQL need mysql-server to choose by the client's address, and to say who it is.)
+            let (Some((_, records)), Some(access)) = (self.users.records(db, user)?, self.users.access_of(db, user)?) else { return Ok(None) };
+            let Some(Verifier::Is(sha2)) = records.iter().find(|r| r.host == "%" && !r.locked).map(|r| r.verifier) else { return Ok(None) };
             let who = self.pays.get().map(|f| f(db)).map(|p| Who::new(&p.account, db).with_percent(p.percent));
-            Ok(Some(Account { secret: l.secret(), read_only: l.access != Access::Full, who, max_connections: MAX_CONNECTIONS }))
+            Ok(Some(Account { secret: Secret { sha2, sha1: None }, read_only: access != Access::Full, who, max_connections: MAX_CONNECTIONS }))
         })
     }
 }
@@ -251,6 +255,10 @@ impl tenant_control::Engine for Engine {
     fn forget(&self, c: &code_sql::Conn<'_>, id: &str) -> code_sql::Result<()> {
         users::forget(c, id)
     }
+
+    fn inherit(&self, from: &str, to: &str) -> Result<()> {
+        self.users.inherit(from, to)
+    }
 }
 
 impl crate::Engine for Engine {
@@ -273,6 +281,17 @@ impl crate::Engine for Engine {
 
     fn end_user<'a>(&'a self, id: &'a str, user: &'a str) -> Fut<'a, ()> {
         Box::pin(async move { self.node.disconnect(id, Some(user)) })
+    }
+
+    fn users_changed<'a>(&'a self, id: &'a str) -> Fut<'a, ()> {
+        Box::pin(async move {
+            // (One that isn't loaded reads them when it is.)
+            if self.node.is_loaded(id)
+                && let Ok(db) = self.node.open(id).await
+            {
+                db.served.0.users_changed();
+            }
+        })
     }
 
     fn info(&self) -> Value {

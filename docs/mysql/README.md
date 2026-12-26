@@ -37,7 +37,9 @@ crates:
 What `mysql-control` decides:
 
 - **Users live in roll's catalog, not in the database**, so that a wrong password is refused without
-  waking it. `CREATE USER` and `GRANT` in SQL are errors that say so.
+  waking it. Those made with `CREATE USER` are in the
+  same table, with what checks their password and nothing else; what they may do is in the database
+  ([mysql-users.md](../databases/mysql-users.md)).
 - **Passwords are roll's own**, 170 random bits. Only `SHA256(SHA256(password))` is kept, what
   `caching_sha2_password` checks a login with, so a lost one is replaced, never read.
 - A branch starts with a user and password of its own and none of its parent's; a restore keeps
