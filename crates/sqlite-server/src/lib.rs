@@ -53,6 +53,10 @@ pub trait Database: Send + Sync + 'static {
     fn owner(&self) -> &str {
         self.id()
     }
+    /// How much of what one owner may have is theirs, in percent ([`Who::percent`]).
+    fn percent(&self) -> u8 {
+        100
+    }
     /// The database, woken if it's asleep. What is done with it is counted there ([`Db::open`]'s `meter`). It stays open while a connection of it is held, not while this is.
     async fn open(&self) -> Result<Arc<Db>, Refused>;
 }
@@ -202,7 +206,7 @@ type S = axum::extract::State<Arc<Server>>;
 
 impl Caller {
     fn who(&self) -> Who {
-        Who::new(self.database.owner(), self.database.id())
+        Who::new(self.database.owner(), self.database.id()).with_percent(self.database.percent())
     }
 }
 

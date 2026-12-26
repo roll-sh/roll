@@ -34,12 +34,13 @@ both databases share is [docs/databases/README.md](../databases/README.md).
 | `not_deleted` | 409 | undeleting a database that isn't deleted |
 | `not_empty` | 409 | importing a SQLite file into a database that has tables |
 | `too_large` | 413 | a body or an answer over its limit |
+| `timeout` | 408 | the request's body took over 30 seconds to arrive: nothing ran |
 | `busy` | 503 | the database is moving to another node or too many requests wait for it: `Retry-After` |
 
 | Route | Body | Answer |
 | --- | --- | --- |
 | `GET /v1/sqlite` | | `Info` |
-| `GET /v1/sqlite/databases?q=&deleted=&limit=&after=` | | `Database[]`, newest first. `q`: in the name, or an id. `deleted=true`: the deleted ones instead |
+| `GET /v1/sqlite/databases?q=&project=&deleted=&limit=&after=` | | `Database[]`, newest first. `q`: in the name, or an id. `project`: only that workspace project's. `deleted=true`: the deleted ones instead |
 | `POST /v1/sqlite/databases` | `{ name: string, history_days?: number, protected?: boolean, token?: boolean /* default true */ }` | 201 `Database & { auth?: NewToken }`: with a full token unless `token` is false |
 | `GET /v1/sqlite/databases/{id}` | | `DatabaseDetail` |
 | `PATCH /v1/sqlite/databases/{id}` | `{ name?, history_days?, protected? }` | `Database` |
@@ -143,8 +144,10 @@ interface Usage {
   queries: number;
   rows_read: number;                 // rows SQLite looked at, not only those returned
   rows_written: number;              // rows inserted, updated or deleted, and their index entries
+  commits: number;                   // transactions that wrote
+  wakes: number;                     // times it was opened from object storage
   storage_bytes: number;             // now: data and kept history, not what it shares with its parent
-  by_day: { day: string /* "2026-12-26", UTC */; queries: number; rows_read: number; rows_written: number }[]; // days without use are left out
+  by_day: { day: string /* "2026-12-26", UTC */; queries: number; rows_read: number; rows_written: number; commits: number; wakes: number }[]; // days without use are left out
   cost: { storage_usd: number; rows_read_usd: number; rows_written_usd: number; total_usd: number };
 }
 

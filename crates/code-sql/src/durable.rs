@@ -21,11 +21,12 @@
 use parking_lot::Mutex;
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::Weak;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
 use std::time::Duration;
 
-/// How often the checkpointer looks for WAL frames to copy into the database.
+/// How long after a commit the checkpointer copies the WAL's frames into the database, with those of
+/// the commits that came meanwhile; and how soon it tries again when a reader was in its way.
 const CHECKPOINT_EVERY: Duration = Duration::from_millis(50);
 
 pub(crate) struct WalSync {
@@ -69,26 +70,40 @@ impl WalSync {
     }
 }
 
-/// Copy WAL frames into the database on a thread of its own until the database is dropped.
-pub(crate) fn spawn_checkpointer(db: &Path, owner: Weak<crate::sqlite::Sqlite>) -> crate::Result<()> {
+/// Copy WAL frames into the database on a thread of its own, after each commit it is told of on what
+/// this returns, and until that is dropped. A database nobody writes to costs no processor time.
+pub(crate) fn spawn_checkpointer(db: &Path) -> crate::Result<SyncSender<()>> {
+    // One is enough: a round copies all there is.
+    let (written, commits): (_, Receiver<()>) = sync_channel(1);
     let conn = crate::sqlite::Sqlite::checkpoint_conn(db)?;
     let name = db.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     std::thread::Builder::new()
         .name("code-sql-checkpoint".into())
         .spawn(move || {
+            // The first round is for what a process before this one left.
+            let mut all = false;
             loop {
-                std::thread::sleep(CHECKPOINT_EVERY);
-                let Some(alive) = owner.upgrade() else { return };
-                drop(alive);
-                // PASSIVE never waits for readers or the writer; whatever it can't copy now it
-                // copies next time. It does nothing when there are no new frames.
-                if let Err(e) = conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(())) {
-                    tracing::warn!(error = %e, db = %name, "checkpointing");
+                if all && commits.recv().is_err() {
+                    return;
                 }
+                std::thread::sleep(CHECKPOINT_EVERY);
+                if commits.try_recv() == Err(TryRecvError::Disconnected) {
+                    return;
+                }
+                // PASSIVE never waits for readers or the writer; whatever it can't copy now it
+                // copies next time.
+                let frames = |r: &rusqlite::Row<'_>| Ok((r.get::<_, i64>(1)?, r.get::<_, i64>(2)?));
+                all = match conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], frames) {
+                    Ok((there, copied)) => copied >= there,
+                    Err(e) => {
+                        tracing::warn!(error = %e, db = %name, "checkpointing");
+                        false
+                    }
+                };
             }
         })
         .map_err(|e| crate::Error::Other(format!("starting the checkpointer: {e}")))?;
-    Ok(())
+    Ok(written)
 }
 
 #[cfg(test)]
