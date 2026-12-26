@@ -477,3 +477,101 @@ async fn a_log_that_was_quiet_for_long_goes_on_with_all_its_tenants() {
         assert_eq!(texts(&mut next.open(&format!("sqlite/{i}")).await.unwrap()).await.len(), 8);
     }
 }
+
+/// Its upload hung for so long that the fence it should have met has come and gone.
+#[tokio::test]
+async fn a_segment_that_arrives_after_its_fence_is_gone_is_not_acknowledged() {
+    let b = Bucket::new(15, Faults::default());
+    let first = b.another();
+    let cfg = LogConfig { quarantine: Duration::from_secs(1), ..quick() };
+    let one = Log::start("n1", first.objects(), cfg.clone()).await.unwrap();
+    let two = Log::start("n2", b.objects(), cfg).await.unwrap();
+    one.create(T, state(0, &[]), HOUR).await.unwrap();
+    let old = one.open(T).await.unwrap().tenant;
+    say_abc(&old).await;
+    say(&old, "d").await;
+    first.hold(Some("dblog/seg"));
+    let lsn = old.append(&[b"lost"]).unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let new = two.open(T).await.unwrap().tenant;
+    say(&new, "e").await;
+    new.close().await.unwrap();
+    for _ in 0..6 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        two.collect_garbage().await.unwrap();
+    }
+    assert_eq!(b.objects().list("dblog/seg/").await.unwrap(), []);
+    first.hold(None);
+    assert!(old.durable(lsn).await.is_err());
+    assert_eq!(texts(&mut two.open(T).await.unwrap()).await, ["a", "b", "c", "d", "e"]);
+}
+
+/// The tenant commits into its manifest, no answer comes, and before it asks again another tenant's
+/// upload meets the fence that names it. Of the log the fence says all; of the manifest it doesn't.
+#[tokio::test]
+async fn a_fence_does_not_say_that_a_commit_into_the_manifest_is_not_stored() {
+    let b = Bucket::new(16, Faults::default());
+    let cfg = LogConfig { quarantine: Duration::from_secs(4), ..quick() };
+    let one = Log::start("n1", b.objects(), cfg.clone()).await.unwrap();
+    let two = Log::start("n2", b.objects(), cfg).await.unwrap();
+    for id in [T, "sqlite/other"] {
+        one.create(id, state(0, &[]), HOUR).await.unwrap();
+    }
+    let (t, other) = (one.open(T).await.unwrap().tenant, one.open("sqlite/other").await.unwrap().tenant);
+    for t in [&t, &other] {
+        say_abc(t).await;
+        say(t, "d").await;
+    }
+    // Quiet for so long that the next commit goes into the manifest again; the other's is past that.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    for s in ["e", "f"] {
+        say(&other, s).await;
+    }
+    b.faults.lock().unanswered = 1.0;
+    let lsn = t.append(&[b"stored"]).unwrap();
+    // Until the next try is far enough away.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    b.faults.lock().unanswered = 0.0;
+    let has = texts(&mut two.open(T).await.unwrap()).await;
+    assert_eq!(has, ["a", "b", "c", "d", "stored"]);
+    say(&other, "g").await;
+    let told = t.durable(lsn).await;
+    assert!(matches!(told, Ok(()) | Err(Error::Unknown(_))), "it is stored, and told as {told:?}");
+}
+
+/// Two tenants of a dead node are taken over at a time, the second asked for once the first has read
+/// the log's indexes, of which it kept only what is its own.
+#[tokio::test]
+async fn a_takeover_beside_another_misses_nothing() {
+    let b = Bucket::new(17, Faults::default());
+    let slow = b.another();
+    let one = node("n1", &b).await;
+    let ids = ["sqlite/x", "sqlite/y"];
+    let mut open = Vec::new();
+    for id in ids {
+        one.create(id, state(0, &[]), HOUR).await.unwrap();
+        open.push(one.open(id).await.unwrap().tenant);
+        say_abc(open.last().unwrap()).await;
+    }
+    for i in 0..300 {
+        say(&open[i % 2], &i.to_string()).await;
+    }
+    while b.objects().list("dblog/idx/").await.unwrap().is_empty() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let last = b.objects().list("dblog/seg/").await.unwrap().len();
+    drop((open, one));
+    let two = Log::start("n2", slow.objects(), quick()).await.unwrap();
+    // The first is about to put its fence.
+    slow.hold(Some(&format!("{:016}.zst", last + 1)));
+    let take = |id: &'static str| {
+        let two = two.clone();
+        tokio::spawn(async move { texts(&mut two.open(id).await.unwrap()).await.len() })
+    };
+    let x = take(ids[0]);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let y = take(ids[1]);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    slow.hold(None);
+    assert_eq!((x.await.unwrap(), y.await.unwrap()), (153, 153));
+}

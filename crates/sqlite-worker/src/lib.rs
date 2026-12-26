@@ -28,7 +28,7 @@ pub use sqlite_store as store;
 pub use budget::{Budget, Full, Hold, Share, Who};
 pub use codes::{code_name, primary_code_name};
 #[cfg(unix)]
-pub use db::{Answer, Conn, Db, Error, Event, Rewrite, Told, Used};
+pub use db::{Answer, Awake, Conn, Db, Error, Event, Rewrite, Told, Used};
 #[cfg(unix)]
 pub use process::{Config, Pool, Program};
 pub use wire::{Bounds, Column, Description, Done, PAGE, Ran, SqlError, State, Statement, Value, Version, columns_size, row_size};
@@ -89,6 +89,16 @@ impl Default for Limits {
 }
 
 impl Limits {
+    /// The threads that serve connections: a few more than those, for the ones whose last connection is just closing.
+    fn servers(&self) -> usize {
+        self.connections as usize + 4
+    }
+
+    /// What a worker counts as wherever tasks are counted: those, and the one that takes rolld's orders.
+    fn tasks(&self) -> usize {
+        self.servers() + 1
+    }
+
     fn format(&self) -> String {
         let l = self;
         [l.connections as u64, l.heap_bytes, l.cache_bytes, l.connection_cache_bytes, l.stage_bytes, l.transaction_bytes, l.value_bytes, l.sql_bytes, l.max_pages as u64, l.lock_wait_ms].map(|n| n.to_string()).join(",")
