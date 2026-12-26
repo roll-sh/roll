@@ -7,7 +7,7 @@ import { ApiError, call } from "@/lib/roll-api";
 import { usePageAddress } from "../address";
 import { ResourcePage } from "../head";
 import type { KindPage, PageProps } from "../page";
-import { noRole } from "../people";
+import { OnlyRoll } from "../people";
 import { Button, Gone, Heard, Lost, Say } from "../states";
 import { Opened, useKeepsOpened } from "../stream/opened";
 import { Connect } from "./connect";
@@ -22,7 +22,7 @@ import { whyOf } from "./words";
 import "../stream/flow.css";
 import "./queue.css";
 
-function Page({ card, project }: PageProps) {
+function Page({ card }: PageProps) {
   const { asked, go } = usePageAddress();
   const heard = useHost(card.ref);
   const keeps = useKeepsOpened(at(card.ref));
@@ -46,7 +46,7 @@ function Page({ card, project }: PageProps) {
   const first = (asked.place === "queues" && asked.item) || queues.value?.list.find((q) => !q.is_dlq)?.name;
   // For now only whoever runs this roll gets an answer.
   if (heard.error instanceof ApiError && (heard.error.status === 401 || heard.error.status === 403))
-    return <ResourcePage state="Not open to you" tone="quiet" places={{ overview: <Say title="You can't open this queue host">For now only the people who run this roll can open queues.{noRole(project)}</Say> }} />;
+    return <ResourcePage state="Not open to you" tone="quiet" places={{ overview: <Say title="You can't open this queue host"><OnlyRoll /></Say> }} />;
   // What's on the card has a login in it: only where the host answers is the same all the time.
   const where = host ? new URL(host.amqp_url).host : (/^\w+:\/\/(?:[^@/]*@)?([^/]+)/.exec(card.sub ?? "")?.[1] ?? undefined);
   if (heard.error instanceof ApiError && heard.error.status === 404) return <ResourcePage where={where} state="Deleted" tone="quiet" places={{}}><Gone /></ResourcePage>;

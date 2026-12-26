@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { createRef } from "react";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
@@ -65,4 +66,13 @@ it("offers no values to who may not read them", async () => {
   await more();
   await screen.findByRole("menuitem", { name: "Paste a .env" });
   expect(screen.queryByRole("menuitem", { name: /^(Show all|Copy Production)/ })).toBeNull();
+});
+
+it("keeps Add on a phone, also with the styles of Secrets on the page", async () => {
+  const phone = document.createElement("style");
+  phone.textContent = readFileSync("src/components/resource/secrets/secrets.css", "utf8").replaceAll("@container rb (max-width: 820px)", "@media screen");
+  document.head.append(phone);
+  show(true);
+  await screen.findByRole("button", { name: "Add" });
+  phone.remove();
 });

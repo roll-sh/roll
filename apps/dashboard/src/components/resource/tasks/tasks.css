@@ -332,7 +332,8 @@
     padding-block: 10px;
   }
   .tk-top > .tk-filters:first-child {
-    flex: 1 0 100%;
+    flex: none;
+    width: calc(100% + 2 * var(--pad));
     flex-wrap: nowrap;
     margin-inline: calc(-1 * var(--pad));
     padding-inline: calc(var(--pad) - 9px);

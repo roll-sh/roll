@@ -74,10 +74,12 @@ const own: Partial<Record<CardKind, ReactNode>> = {
 export function Face({ kind, logo, size = 32 }: { kind: CardKind; logo?: Logo; size?: number }) {
   const known = logo ?? (kind === "postgres" || kind === "redis" ? kind : undefined);
   if (known) {
-    const { d, color, title } = logos[known];
+    const of = logos[known];
+    const { d, color, title } = of;
     return (
       <svg className="block shrink-0" viewBox="0 0 24 24" width={size} height={size} fill={color ?? "var(--fg)"} role="img" aria-label={title}>
-        <path d={d} />
+        {"lines" in of && <path d={d.slice(0, d.indexOf("z") + 1)} />}
+        <path d={d} fill={"lines" in of ? of.lines : undefined} />
       </svg>
     );
   }

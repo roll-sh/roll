@@ -49,7 +49,9 @@ A file that is copied or ported says so at its top. When you add one, keep its n
 | Elasticsearch's client tests | `crates/search-yaml/suites/clients-tests` | Apache-2.0, text beside them |
 | Geist | `apps/dashboard/src/assets/Geist-Regular.ttf` | OFL-1.1, [text](licenses/geist-font.txt) |
 | Lobe Icons | `apps/dashboard/src/components/agents/account-logos.tsx` | MIT, [text](licenses/lobe-icons.txt) |
+| [selfh.st/icons](https://github.com/selfhst/icons) by selfh.st: Microsoft Entra, unchanged | `apps/dashboard/src/components/resource/secrets/marks.tsx` | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
 | Simple Icons | `apps/dashboard/src/components/agents` | CC0-1.0 |
+| [theSVG](https://github.com/glincker/thesvg): Confluent's sign | `apps/dashboard/src/components/resource/secrets/marks.tsx` | MIT, [text](licenses/thesvg.txt) |
 
 Names and logos of other products belong to their owners. The Apache License gives no right to use
 roll's name or marks either (section 6).

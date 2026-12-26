@@ -212,6 +212,8 @@ function set(next: Partial<WorkspaceState>) {
 }
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+/** What a card says of its failure. A mistake in this page's own code has no words for a person: the card says only that it failed. */
+const cardText = (e: unknown) => (e instanceof TypeError && !(e instanceof Unreachable) ? "" : errorText(e));
 
 /** A resource its product made that couldn't be put in the project: `ref` exists. */
 export class PlaceError extends Error {
@@ -221,7 +223,7 @@ export class PlaceError extends Error {
     /** What it's called, when that isn't what was asked for. */
     readonly called?: string,
   ) {
-    super(errorText(cause));
+    super(cardText(cause));
   }
 }
 
@@ -863,9 +865,7 @@ export const workspace = {
           workspace.unstage(projectId, s.id);
           if (link) await servicesApi.link(link.service, link.kind, ref, undefined, undefined, link.access).catch((e: unknown) => unlinked.push(`${name} was made, but not linked: ${inWords(errorText(e))}`));
         } catch (e) {
-          // A mistake in this page's own code has no words for a person: the card says only that it failed.
-          const own = e instanceof TypeError && !(e instanceof Unreachable);
-          workspace.updateStaged(projectId, s.id, { phase: "failed", error: own ? "" : errorText(e), ...(e instanceof PlaceError ? { ref: e.ref } : {}) });
+          workspace.updateStaged(projectId, s.id, { phase: "failed", error: cardText(e), ...(e instanceof PlaceError ? { ref: e.ref } : {}) });
         }
       }),
     );

@@ -1,5 +1,6 @@
 import { useState, type CSSProperties, type ReactNode } from "react";
 import { useMarkBusy } from "./mark-state";
+import { inWords } from "@/lib/error-text";
 
 export { NavProgress } from "./nav-progress";
 
@@ -210,10 +211,11 @@ export function SkeletonPage({ shape }: { shape: "list" | "detail" }) {
  * skeleton held. The one way pages fail (docs/dashboard-polish.md, "Failing").
  */
 export function LoadFailed({ what, error, onRetry, className = "" }: { what: string; error: string; onRetry?: () => void; className?: string }) {
+  const says = inWords(error).replace(/^(?!roll )[a-z]+('[a-z]+)?[ ,]/, (w) => w[0].toUpperCase() + w.slice(1)).replace(/([^.!?])$/, "$1.");
   return (
     <div role="alert" className={`arrive rounded-xl border border-line-2 bg-sheet px-4 py-3.5 text-[13px] inset-shadow-highlight ${className}`}>
       <p className="font-medium text-fg">{what} didn&apos;t load</p>
-      <p className="mt-0.5 text-muted">{error}</p>
+      <p className="mt-0.5 text-muted">{says}</p>
       {onRetry && (
         <button type="button" onClick={onRetry} className="mt-3 inline-flex h-7 items-center rounded-md border border-line-2 px-2.5 text-[12px] font-medium text-fg transition-colors hover:bg-fg/[0.05]">
           Try again

@@ -82,7 +82,7 @@ export function BillingPage({ owner }: { owner: BillingOwner }) {
   }
   if (state.status === "loading") return <Frame title="Billing">{<Connecting shape="detail" label="Loading billing…" />}</Frame>;
   if (state.status === "off") return <Frame title="Billing">{<NotSetUp />}</Frame>;
-  if (state.status === "missing") return <Frame title="Billing">{<EmptyPanel>This account isn&apos;t yours to see, or it&apos;s gone.</EmptyPanel>}</Frame>;
+  if (state.status === "missing") return <Frame title="Billing">{<LoadFailed what="Billing" error={owner === "me" ? "roll couldn't find your account's billing." : "roll couldn't find this org. It may be gone, or you're not in it any more."} onRetry={() => void load()} />}</Frame>;
   if (state.status === "error")
     return (
       <Frame title="Billing">

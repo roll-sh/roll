@@ -122,7 +122,7 @@ const dn = /^[^\s=,][^\n\r]*=[^\n\r]+$/;
 
 function directory(id: "openldap" | "active_directory", name: string, also: string): Kind {
   return {
-    id, name, mark: "people", group: "Your network", also, at: "directories", link: "directory",
+    id, name, mark: id === "active_directory" ? "windows" : "people", group: "Your network", also, at: "directories", link: "directory",
     does: "roll replaces two accounts' passwords in turn, or makes a user for each run.",
     with: { flavor: id },
     asks: [
@@ -155,7 +155,7 @@ const arn = (v: string) => /^arn:aws[a-z-]*:iam::(\d{12}):role\/(?:.*\/)?([^/]+)
 export const kinds: readonly Kind[] = [
   database("postgres", "Postgres", "postgres", "postgres://roll:…@db.example.com:5432/shop", role(), { also: "postgresql rds supabase neon" }),
   database("mysql", "MySQL", "mysql", "mysql://roll:…@db.example.com:3306/shop", role(), { also: "mariadb planetscale rds" }),
-  database("sqlserver", "SQL Server", "database", "sqlserver://roll:…@db.example.com:1433/shop", role("Database role for each run"), { also: "mssql microsoft azure sql" }),
+  database("sqlserver", "SQL Server", "sqlserver", "sqlserver://roll:…@db.example.com:1433/shop", role("Database role for each run"), { also: "mssql microsoft azure sql" }),
   database("clickhouse", "ClickHouse", "clickhouse", "clickhouse://roll:…@db.example.com:8443/shop", role()),
   database("redis", "Redis", "redis", "rediss://roll:…@cache.example.com:6379", role("User to copy for each run", "A run gets a user of its own with this one's rules, gone when it ends"), { also: "valkey elasticache upstash" }),
   database("mongodb", "MongoDB", "mongodb", "mongodb+srv://roll:…@db.example.com", { ...role(), placeholder: "readWrite@shop" }, { also: "mongo" }),
@@ -196,7 +196,7 @@ export const kinds: readonly Kind[] = [
   database("rabbitmq", "RabbitMQ", "rabbitmq", "rabbitmq://roll:…@mq.example.com:15671/shop", role("User to copy for each run", "A run gets a user of its own with this one's rights, gone when it ends"), { also: "queue amqp" }),
 
   {
-    id: "aws", name: "AWS", mark: "cloud", group: "Clouds and clusters", also: "amazon role sts", at: "aws-roles", link: "aws",
+    id: "aws", name: "AWS", mark: "aws", group: "Clouds and clusters", also: "amazon role sts", at: "aws-roles", link: "aws",
     does: "Keys that end by themselves, made for each run. No AWS key is kept here.",
     asks: [
       named("deploy"),
@@ -213,7 +213,7 @@ export const kinds: readonly Kind[] = [
     },
   },
   {
-    id: "aws-user", name: "AWS IAM user", mark: "cloud", group: "Clouds and clusters", also: "amazon access key", at: "aws-users", link: "aws_iam_user",
+    id: "aws-user", name: "AWS IAM user", mark: "aws", group: "Clouds and clusters", also: "amazon access key", at: "aws-users", link: "aws_iam_user",
     does: "roll replaces the user's access key on time, for what can't use a role.",
     asks: [
       named("legacy-ci"),
@@ -238,7 +238,7 @@ export const kinds: readonly Kind[] = [
     },
   },
   {
-    id: "azure", name: "Azure", mark: "cloud", group: "Clouds and clusters", also: "microsoft", at: "cloud-accounts", link: "azure",
+    id: "azure", name: "Azure", mark: "azure", group: "Clouds and clusters", also: "microsoft", at: "cloud-accounts", link: "azure",
     does: "Tokens that end by themselves, made for each run. No key is kept here.",
     with: { cloud: "azure" },
     asks: [
@@ -280,21 +280,21 @@ export const kinds: readonly Kind[] = [
   },
   vendor("auth0", "Auth0", "auth0", { label: "Its secret", placeholder: "Paste it", hint: "It has to be allowed update:client_keys" }, [text("domain", "Domain", "acme.us.auth0.com", { wrong: hostname }), text("client_id", "Signs in as the app", "Its client id"), KEY, text("app_client_id", "App to replace the secret of", "Its client id", { hint: "The old secret stops at once: Auth0 keeps only one" })]),
   vendor("cloudflare", "Cloudflare", "cloudflare", { label: "API token", placeholder: "Paste it", hint: "One that may manage API tokens" }, [text("template", "Token to copy", "Its id", { hint: "New ones get the same rights as this one" }), text("account_id", "Account id", "023e105f4ecef8ad9ca31a8372d0c353", { free: true, more: true, hint: "Empty for your own user's tokens" })]),
-  vendor("cognito", "Amazon Cognito", "cloud", null, [text("region", "Region", "eu-west-1"), text("user_pool_id", "User pool", "eu-west-1_…"), text("client_id", "App client", "Its id", { hint: "roll replaces its secret" }), text("aws_role", "roll works as", "", { of: "role" }), { id: "retire_original", label: "The secret from before roll", placeholder: "", options: [["", "Stays"], ["yes", "Is deleted when it's in the way"]], as: "yes", free: true, more: true, hint: "Cognito keeps two. If it stays, replacing fails until somebody deletes one" }], { also: "aws", edits: ["name", "retire_original"] }),
-  vendor("confluent", "Confluent Cloud", "service", { label: "Cloud API key", placeholder: "KEY:SECRET", wrong: must(/^\S+:\S+$/, "The key, a colon and its secret") }, [text("owner", "Keys of", "sa-…", { hint: "A service account or a user", wrong: must(/^(sa|u)-\w+$/, "Starts with sa- or u-") }), text("resource", "For the cluster", "lkc-…", { free: true, hint: "Empty for Cloud API keys" }), text("environment", "Its environment", "env-…", { free: true, more: true })], { also: "kafka" }),
+  vendor("cognito", "Amazon Cognito", "aws", null, [text("region", "Region", "eu-west-1"), text("user_pool_id", "User pool", "eu-west-1_…"), text("client_id", "App client", "Its id", { hint: "roll replaces its secret" }), text("aws_role", "roll works as", "", { of: "role" }), { id: "retire_original", label: "The secret from before roll", placeholder: "", options: [["", "Stays"], ["yes", "Is deleted when it's in the way"]], as: "yes", free: true, more: true, hint: "Cognito keeps two. If it stays, replacing fails until somebody deletes one" }], { also: "aws", edits: ["name", "retire_original"] }),
+  vendor("confluent", "Confluent Cloud", "confluent", { label: "Cloud API key", placeholder: "KEY:SECRET", wrong: must(/^\S+:\S+$/, "The key, a colon and its secret") }, [text("owner", "Keys of", "sa-…", { hint: "A service account or a user", wrong: must(/^(sa|u)-\w+$/, "Starts with sa- or u-") }), text("resource", "For the cluster", "lkc-…", { free: true, hint: "Empty for Cloud API keys" }), text("environment", "Its environment", "env-…", { free: true, more: true })], { also: "kafka" }),
   vendor("databricks", "Databricks", "databricks", { label: "Access token", placeholder: "Paste it", hint: "Of whoever the new ones are for" }, [text("host", "Workspace", "dbc-a1b2c3d4-e5f6.cloud.databricks.com", { wrong: hostname }), days("lifetime_days", "90")]),
   vendor("datadog", "Datadog", "datadog", { label: "API and application key", placeholder: "API key:application key", wrong: must(/^\S+:\S+$/, "Both, with a colon between") }, [text("key", "Keys to replace", "", { options: [["api", "API keys"], ["application", "Application keys"]], start: "api", free: true }), text("site", "Site", "datadoghq.com", { free: true, more: true }), text("scopes", "Scopes", "dashboards_read", { as: "list", free: true, more: true, hint: "Only for application keys. Empty for all the user may" })]),
   vendor("gitlab", "GitLab", "gitlab", { label: "Access token", placeholder: "Paste it", hint: "With the api scope, of a Maintainer or Owner" }, [text("project", "Project", "acme/web"), text("scopes", "Scopes of new ones", "read_api", { as: "list" }), text("access_level", "Role of new ones", "", { options: [["10", "Guest"], ["20", "Reporter"], ["30", "Developer"], ["40", "Maintainer"]], start: "40", as: "number", free: true, more: true }), text("host", "Your own GitLab", "gitlab.example.com", { free: true, more: true, wrong: hostname }), days("expires_days", "365")]),
   vendor("jenkins", "Jenkins", "jenkins", { label: "API token", placeholder: "Paste it", hint: "Of that same user" }, [text("host", "Controller", "ci.example.com", { wrong: hostname }), text("user", "User", "deploy-bot")]),
-  vendor("entra", "Microsoft Entra", "service", { label: "Its secret", placeholder: "Paste it", hint: "This app has to own the other one, or manage all" }, [text("tenant", "Tenant", "contoso.onmicrosoft.com"), text("client_id", "Signs in as the app", "Its client id"), KEY, text("object_id", "App to replace the secret of", "Its object id")], { also: "azure ad" }),
+  vendor("entra", "Microsoft Entra", "entra", { label: "Its secret", placeholder: "Paste it", hint: "This app has to own the other one, or manage all" }, [text("tenant", "Tenant", "contoso.onmicrosoft.com"), text("client_id", "Signs in as the app", "Its client id"), KEY, text("object_id", "App to replace the secret of", "Its object id")], { also: "azure ad" }),
   vendor("okta", "Okta", "okta", { label: "API token", placeholder: "Paste it", hint: "One that may manage the app" }, [text("domain", "Domain", "acme.okta.com", { wrong: hostname }), text("app_id", "App", "0oa…", { hint: "roll replaces its client secret" })]),
-  vendor("openai", "OpenAI", "service", { label: "Admin key", placeholder: "Paste it" }, [text("project_id", "Project", "proj_…", { wrong: must(/^proj_\w+$/, "Starts with proj_") })]),
+  vendor("openai", "OpenAI", "openai", { label: "Admin key", placeholder: "Paste it" }, [text("project_id", "Project", "proj_…", { wrong: must(/^proj_\w+$/, "Starts with proj_") })]),
   vendor("paddle", "Paddle", "paddle", { label: "API key", placeholder: "Paste it", hint: "roll makes the next one with it" }, [text("api_key_id", "Id of the key", "apikey_…", { wrong: must(/^apikey_\w+$/, "Starts with apikey_") }), days("expires_days", "90")]),
   vendor("prismacloud", "Prisma Cloud", "prismacloud", { label: "Access key", placeholder: "ACCESS_KEY_ID:SECRET", hint: "Of a System Admin", wrong: must(/^\S+:\S+$/, "The id, a colon and its secret") }, [text("api", "API", "api.prismacloud.io", { wrong: hostname }), text("service_account", "Service account", "deploy-bot"), text("prisma_id", "Prisma id", "123456789", { free: true, more: true }), days("expires_days", "90")], { also: "palo alto" }),
-  vendor("salesforce", "Salesforce", "service", { label: "Consumer key and secret", placeholder: "KEY:SECRET", hint: "roll signs in with these. Of another external client app", wrong: must(/^\S+:\S+$/, "The key, a colon and the secret") }, [text("domain", "My Domain", "acme.my.salesforce.com", { wrong: hostname }), text("app_id", "External client app", "0xI…", { hint: "roll replaces its secret" }), text("consumer_id", "Its OAuth consumer", "888…")]),
-  vendor("sendgrid", "SendGrid", "service", { label: "API key", placeholder: "Paste it", hint: "One that may manage API keys" }, [text("scopes", "Scopes of new ones", "mail.send", { as: "list", free: true, hint: "Empty for everything" })], { also: "mail" }),
+  vendor("salesforce", "Salesforce", "salesforce", { label: "Consumer key and secret", placeholder: "KEY:SECRET", hint: "roll signs in with these. Of another external client app", wrong: must(/^\S+:\S+$/, "The key, a colon and the secret") }, [text("domain", "My Domain", "acme.my.salesforce.com", { wrong: hostname }), text("app_id", "External client app", "0xI…", { hint: "roll replaces its secret" }), text("consumer_id", "Its OAuth consumer", "888…")]),
+  vendor("sendgrid", "SendGrid", "sendgrid", { label: "API key", placeholder: "Paste it", hint: "One that may manage API keys" }, [text("scopes", "Scopes of new ones", "mail.send", { as: "list", free: true, hint: "Empty for everything" })], { also: "mail" }),
   vendor("sonarqube", "SonarQube", "sonarqube", { label: "User token", placeholder: "Paste it", hint: "Of whoever the new ones are for" }, [text("kind", "Tokens to replace", "", { options: [["user", "A user's"], ["global_analysis", "Analysis, all projects"], ["project_analysis", "Analysis, one project"]], start: "user", free: true }), text("project", "Project key", "my-project", { free: true, hint: "Only for the analysis of one project" }), text("host", "Your own server", "sonar.example.com", { free: true, hint: "Empty for SonarQube Cloud, which only has a user's tokens", wrong: hostname }), days("expires_days", "90")]),
-  vendor("twilio", "Twilio", "service", { label: "Auth token", placeholder: "Paste it", hint: "Or a main API key as SK…:secret" }, [text("account_sid", "Account", "AC…", { wrong: must(/^AC\w+$/, "Starts with AC") })], { also: "sms" }),
+  vendor("twilio", "Twilio", "twilio", { label: "Auth token", placeholder: "Paste it", hint: "Or a main API key as SK…:secret" }, [text("account_sid", "Account", "AC…", { wrong: must(/^AC\w+$/, "Starts with AC") })], { also: "sms" }),
   {
     id: "endpoint", name: "Your own endpoint", mark: "webhook", group: "Services", also: "webhook rotator url", at: "rotators", link: "rotator",
     does: "roll asks it for a new value on time, and says when the old one can go.",
@@ -393,7 +393,7 @@ export function connections(all: Partial<Known>): Connection[] {
     ...of("kubernetes", () => kindOf("kubernetes"), (x) => x.api_url.replace(/^https:\/\//, "")),
     ...of("github-apps", () => kindOf("github-app"), (x) => listed(x.repositories)),
     ...of("saas", (x) => kindOf(x.vendor), target),
-    ...of("rotators", () => kindOf("endpoint"), (x) => x.host),
+    ...of("rotators", (x) => ({ ...kindOf("endpoint")!, ...(/^stripe(?![a-z])/i.test(x.name) && { mark: "stripe" as const }) }), (x) => x.host),
   ];
 }
 

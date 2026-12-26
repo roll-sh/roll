@@ -1,8 +1,7 @@
-import { KeyRound } from "lucide-react";
 import { Suspense, useEffect, useState } from "react";
 import { Link } from "@/components/link";
 import { showAgents } from "@/lib/agents-surface";
-import { type Attention, changePills, headline, KIND_ORDER, nextSteps } from "@/lib/home-overview";
+import { type Attention, changePills, firstOf, headline, KIND_ORDER, nextSteps, urgentFirst } from "@/lib/home-overview";
 import { approvalPills, invitePills, NOTHING, pills, reviewPills, useInviteAsks, useNeedsSaid, useNeedsYou, useReviews } from "@/lib/home-waiting";
 import { type Answer, answerOf } from "@/lib/known";
 import type { ProjectFindings } from "@roll/secrets/types";
@@ -24,7 +23,7 @@ import { threadsOf, useAgentsSaid } from "./agents";
 import { HomeActions, HomeCrumb } from "./home-bar";
 import { Later, NextSteps, NOTES, NotesPlace, NumbersComing, StepsLine } from "./home-parts";
 import { openNewProject } from "./new-project-open";
-import { ISSUE_TITLE, resetAt } from "@/lib/secrets-issues";
+import { resetAt } from "@/lib/secrets-issues";
 import { MODELS, useBotDays, useNumbers } from "@/lib/home-numbers";
 import { billable, useMoney } from "@/lib/home-money";
 import { useRoster } from "@/lib/bots-roster";
@@ -40,6 +39,7 @@ const FleetPanel = onDemand(() => import("./home-panels").then((m) => m.FleetPan
 const LoosePanel = onDemand(() => import("./home-panels").then((m) => m.LoosePanel));
 const MonthPanel = onDemand(() => import("./home-panels").then((m) => m.MonthPanel));
 const BotsPanel = onDemand(() => import("./home-numbers").then((m) => m.BotsPanel));
+const SecretsToFix = onDemand(() => import("./secrets-to-fix").then((m) => m.SecretsToFix));
 const RecentlyDeleted = onDemand(() => import("./recently-deleted").then((m) => m.RecentlyDeleted));
 
 /** A request in one line. Its words come once something waits, not with every Home. */
@@ -104,22 +104,25 @@ export function Home() {
   const secrets = secretsToFix(found.value ?? [], (project) => personal || context.shows(project));
   // The same ones a project's header and its row in the sidebar count.
   const fixes = useToFix();
-  // What's broken, then what waits for a yes, then the rest: a stable sort keeps each project's order.
+  const threads = agents ? threadsOf(agents) : [];
+  const waiting = threads.filter((t) => t.status === "waiting").length;
+  // What's broken, then what waits for a yes, then the rest, and what's broken where they only look after all of it: a stable sort keeps each project's order.
   const wants = useInPlace(
     !known
       ? []
       : [
-          ...projects.flatMap((p) => fixPills(p, fixes(p.id))),
+          ...(waiting ? [{ key: AGENTS, tone: "accent" as const, text: `${waiting} ${waiting === 1 ? "agent is" : "agents are"} waiting for you`, href: "/dashboard/agents", n: waiting }] : []),
+          ...projects.flatMap((p) => fixPills(p, fixes(p.id)).map((w) => ({ ...w, watched: p.role === "viewer" }))),
           ...leakedPills(secrets),
           ...changePills(projects, inventory),
           ...approvalPills(asks.map((a) => ({ id: a.id, text: line?.(a, ws) ?? `${a.grant_name} needs your approval`, href: askHref(a) }))),
           ...projects.flatMap((p) => pills(p, needs.get(p.id) ?? NOTHING)),
           ...reviewPills(reviews.value ?? []),
           ...invitePills(invites),
-        ].sort((a, b) => ORDER[a.tone] - ORDER[b.tone]),
+        ].sort(urgentFirst),
   );
-  const threads = agents ? threadsOf(agents) : [];
-  const waiting = threads.filter((t) => t.status === "waiting").length;
+  const [first, rest] = firstOf(wants);
+  const [open, setOpen] = useState(false);
   const worked = !!agents && (agents.machines.size > 0 || agents.threads.size > 0);
   // Nothing was made yet: no numbers either, so no place is kept for them.
   const fresh = known && !projects.some((p) => p.resources.length > 0);
@@ -135,10 +138,9 @@ export function Home() {
   const checking = sure !== orgs.scope && reads.some(([, said]) => said === "coming");
   // Only looking at somebody's project is no start of their own, and what's broken there is nothing they can mend.
   const theirs = projects.filter((p) => p.role !== "viewer");
-  const watched = new Set(projects.flatMap((p) => (p.role === "viewer" ? [`fix:${p.id}`] : [])));
-  const theirWants = wants.filter((w) => !watched.has(w.key));
-  const needed = waiting > 0 || theirWants.length > 0;
-  const lines = useLinesPlace<HTMLUListElement>(`${orgs.scope}/wants`, [...(waiting ? [waiting] : []), ...wants.map((w) => w.text)].join("\n"), known && !ws.coming && (all || sure === orgs.scope), fresh ? 0 : NOTES);
+  const theirWants = wants.filter((w) => !w.watched);
+  const needed = theirWants.length > 0;
+  const lines = useLinesPlace<HTMLUListElement>(`${orgs.scope}/wants`, wants.map((w) => w.text).join("\n"), known && !ws.coming && (all || sure === orgs.scope), fresh ? 0 : NOTES);
   const counted = needed ? theirWants : wants;
   const steps = nextSteps(projects, inventory, worked || !!bots?.length || !!numbers.value?.days.some((d) => d.runs > 0), ws.kinds.has("service"));
   // Only once it's known what's there, so no step that's done stands there open for a moment.
@@ -163,30 +165,28 @@ export function Home() {
             ) : (
               // Most of it answers before anybody could read that it hasn't.
               <span key={String(checking || !!late.length)} className={checking || late.length ? "arrive" : ""} style={{ animationDelay: "0.6s" }}>
-                {headline(counted.reduce((n, w) => n + (w.n ?? 1), waiting), { more: counted.some((w) => w.more) || unread.length > 0, fresh: whole, needed, checking, late, lost: [...lost, ...unread] })}
+                {headline(counted.reduce((n, w) => n + (w.n ?? 1), 0), { more: counted.some((w) => w.more) || unread.length > 0, fresh: whole, needed, checking, late, lost: [...lost, ...unread] })}
               </span>
             )}
           </h1>
           {/* As high as the last time until everything has answered, so nothing under it moves when it has. */}
           <ul ref={lines} suppressHydrationWarning className="flex flex-wrap content-start gap-2 not-empty:pt-7 not-empty:pb-1">
-            {waiting > 0 && (
+            <Wants all={first} />
+            {rest.length > 0 && (
               <li className="arrive">
-                <button onClick={() => showAgents({ kind: "canvas" })} className={`${PILL} border-accent/35 text-accent`}>
-                  <i aria-hidden className="size-1.5 rounded-full shadow-[inset_0_0_0_1.5px_var(--accent)]" />
-                  {waiting} {waiting === 1 ? "agent is" : "agents are"} waiting for you
+                <button type="button" aria-expanded={open} aria-controls="home-rest" onClick={() => setOpen(!open)} className={`${PILL} border-line-2 text-muted hover:text-fg`}>
+                  {open ? "Show fewer" : `${rest.length} more`}
                 </button>
               </li>
             )}
-            {wants.map((w) => (
-              <li key={w.key} className="arrive min-w-0">
-                <Link href={w.href} className={`${PILL} ${TONE[w.tone][0]}`}>
-                  <i aria-hidden className={`size-1.5 shrink-0 rounded-full ${TONE[w.tone][1]}`} />
-                  {w.text}
-                </Link>
-              </li>
-            ))}
           </ul>
           <NotesPlace />
+          {/* A list of its own: how high it is says nothing of the next visit, which starts without it. */}
+          {open && rest.length > 0 && (
+            <ul id="home-rest" className="flex flex-wrap gap-2 py-1">
+              <Wants all={rest} />
+            </ul>
+          )}
         </div>
 
         {/* An open daemon has nobody whose numbers these would be. */}
@@ -229,7 +229,7 @@ export function Home() {
       </div>
 
       {/* Found after the page shows (nothing when none), so below everything that's already there. */}
-      <SecretsToFix projects={secrets} />
+      <Suspense>{secrets.length > 0 && <SecretsToFix projects={secrets} to={putRight} />}</Suspense>
       <Suspense>
         <RecentlyDeleted scope={orgs.scope} />
       </Suspense>
@@ -262,9 +262,27 @@ function useSetUp(scope: string, done: boolean | undefined): boolean {
   return !!done || over.includes(scope);
 }
 
-const ORDER = { danger: 0, accent: 1, plain: 2 };
+const AGENTS = "agents";
 const TONE = { danger: ["border-danger/35 text-danger", "bg-danger"], accent: ["border-accent/35 text-accent", "bg-accent"], plain: ["border-line-2 text-soft", "bg-subtle"] };
 const PILL = "flex min-h-8 items-center gap-2 rounded-[16px] border px-3.5 py-1 text-[13px] leading-[18px] wrap-anywhere transition-colors duration-150 hover:bg-fg/[0.04]";
+
+/** What needs somebody, a line each, straight to where it's done. */
+const Wants = ({ all }: { all: readonly Attention[] }) =>
+  all.map((w) => (
+    <li key={w.key} className="arrive min-w-0">
+      {w.key === AGENTS ? (
+        <button type="button" onClick={() => showAgents({ kind: "canvas" })} className={`${PILL} ${TONE.accent[0]}`}>
+          <i aria-hidden className="size-1.5 rounded-full shadow-[inset_0_0_0_1.5px_var(--accent)]" />
+          {w.text}
+        </button>
+      ) : (
+        <Link href={w.href} className={`${PILL} ${TONE[w.tone][0]}`}>
+          <i aria-hidden className={`size-1.5 shrink-0 rounded-full ${TONE[w.tone][1]}`} />
+          {w.text}
+        </Link>
+      )}
+    </li>
+  ));
 
 /** A database's leaked password is reset on its own page. One that's in no project comes with no project, to roll's admins only. */
 const putRight = (project: string, { resource }: ProjectFindings["findings"][number]) => (resource ? cardHref(project, `${resource.kind}:${resource.ref}`, { ...resetAt(resource), branch: resource.branch }) : cardHref(project, "secrets"));
@@ -275,35 +293,3 @@ const leakedPills = (found: ProjectFindings[]): Attention[] => found.filter((p) 
 function secretsToFix(all: ProjectFindings[], shows: (project: string) => boolean): ProjectFindings[] {
   return all.map((p) => ({ ...p, findings: toFix(p.findings) })).filter((p) => p.findings.length && (!p.project || shows(p.project)));
 }
-
-/** Each of them by name: nothing when there are none. */
-function SecretsToFix({ projects: mine }: { projects: ProjectFindings[] }) {
-  if (!mine.length) return null;
-  return (
-    <section className="arrive mt-10">
-      <h2 className="text-[17px] font-semibold tracking-[-0.03em]">Secrets to fix</h2>
-      <div className="mt-3 divide-y divide-line rounded-xl border border-line-2 bg-sheet">
-        {mine.map((p) =>
-          p.findings.slice(0, 5).map((f) => (
-            <Link
-              key={`${p.project}/${f.environment}/${f.path}/${f.key}/${f.issue}`}
-              href={putRight(p.project, f)}
-              className="flex flex-wrap items-center gap-x-3 gap-y-1 px-5 py-3 text-[13px] transition-colors hover:bg-fg/[0.03]"
-            >
-              <KeyRound className="size-3.5 text-muted" />
-              <span className="min-w-0 wrap-anywhere text-fg">{p.project_name || "In no project"}</span>
-              <span className="min-w-0 font-mono wrap-anywhere text-muted">{f.resource?.name ?? f.key}</span>
-              <span className="text-subtle">{f.environment}</span>
-              {/* What it is, as Health calls it, then roll's detail: never the issue's id. */}
-              <span className="flex min-w-0 max-w-full items-baseline gap-2 text-[12.5px] sm:ml-auto">
-                <span className="shrink-0 text-danger">{ISSUE_TITLE[f.issue] ?? f.issue}</span>
-                {f.detail && <span title={f.detail} className="min-w-0 wrap-anywhere text-muted sm:truncate">{f.detail}</span>}
-              </span>
-            </Link>
-          )),
-        )}
-      </div>
-    </section>
-  );
-}
-

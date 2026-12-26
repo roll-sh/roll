@@ -53,13 +53,11 @@ import { canvasOf, cardOf } from "../resource/calm";
 import { confirmAction } from "../confirm-dialog";
 import { forgetKnown } from "@/lib/known";
 import { keyTaken, offer, useOpened, type Offer } from "@/lib/opened";
-import { MissingProject } from "./missing-project";
 import { pathOf, read, type Sent } from "../resource/secrets/read";
 import { envName } from "../resource/service/words";
 import { secretsSay, type SecretsSummary } from "./secrets-say";
 import { tellSecrets, useToFix } from "./to-fix";
 import { stagedChanges } from "./staged-changes";
-import { PreviewsOverlay } from "./previews-overlay";
 import { rememberEnvs } from "@/lib/known-envs";
 import { useOrgs } from "@/lib/org-scope";
 import { isViewerAdmin, useViewer } from "@/lib/viewer";
@@ -72,11 +70,14 @@ const Add = onDemand(() => import("./add").then((m) => m.Add));
 const DeployChanges = onDemand(() => import("./deploy-changes").then((m) => m.DeployChanges));
 const NewEnvironment = onDemand(() => import("./new-environment").then((m) => m.NewEnvironment));
 const Promote = onDemand(() => import("./promote").then((m) => m.Promote));
+const PreviewsOverlay = onDemand(() => import("./previews-overlay").then((m) => m.PreviewsOverlay));
+/** What stands where no project is: whoever opens one doesn't load it. */
+const MissingProject = onDemand(() => import("./missing-project").then((m) => m.MissingProject));
 /** What an app may do with a bucket's files, on their line. */
 const AccessOf = onDemand(() => import("../resource/link-access").then((m) => m.AccessOf));
 /** The page a card opens, over the canvas: drawn ahead once it's here. */
 const ResourcePages = onDemand(() => import("../resource/pages").then((m) => m.ResourcePages));
-const ON_DEMAND = [Add, AccessOf, ResourcePages, MakePopup, NewServiceSheet, NewRepoSheet, NewMcpServerSheet, DeployChanges, NewEnvironment, Promote, Settings, ResourceMenu, ProjectMenu, CardMenuAt];
+const ON_DEMAND = [Add, AccessOf, ResourcePages, MakePopup, NewServiceSheet, NewRepoSheet, NewMcpServerSheet, DeployChanges, NewEnvironment, Promote, Settings, ResourceMenu, ProjectMenu, CardMenuAt, PreviewsOverlay];
 
 export type ProjectTab = "canvas" | "previews" | "logs" | "metrics" | "members";
 
@@ -164,7 +165,12 @@ export function ProjectPage({ id, tab = "canvas", children }: { id: string; tab?
     if (tab === "canvas") readEarly(id);
   }, [tab, id]);
   if (!project && ws.status === "loading") return <ProjectLoading id={id} address={address} canvas={tab === "canvas"} />;
-  if (!project) return <MissingProject id={id} crumb="Project" to={(id) => `/dashboard/projects/${id}`} />;
+  if (!project)
+    return (
+      <Suspense fallback={<AppShell crumb="Project" bleed>{null}</AppShell>}>
+        <MissingProject id={id} crumb="Project" to={(id) => `/dashboard/projects/${id}`} />
+      </Suspense>
+    );
   return (
     <Project key={project.id} ws={ws} project={project} address={address} tab={tab}>
       {children}
@@ -947,7 +953,13 @@ function Project({ ws, project, address, tab, children }: { ws: WorkspaceState; 
               asked={seen}
               hands={hands}
             >
-              {(box) => overlay && <PreviewsOverlay projectId={project.id} placed={project.resources} box={box} />}
+              {(box) =>
+                overlay && (
+                  <Suspense fallback={null}>
+                    <PreviewsOverlay projectId={project.id} placed={project.resources} box={box} />
+                  </Suspense>
+                )
+              }
             </Canvas>
           )}
           {canvas && stands && <Behind address={address} cards={pageCards} />}

@@ -20,7 +20,7 @@ export function shared(of: "key" | "role", others: number, every = 0) {
   const some = others - every;
   return [
     some > 0 && `${some === 1 ? `A ${of}` : `${some} ${of}s`} for several buckets ${some === 1 ? "opens" : "open"} it too`,
-    every > 0 && `${every === 1 ? `A ${of} opens` : `${every} ${of}s open`} every bucket. Whoever runs this roll holds ${every === 1 ? "it" : "them"}`,
+    every > 0 && `${every === 1 ? `A ${of} opens` : `${every} ${of}s open`} every bucket. roll's own team holds ${every === 1 ? "it" : "them"}`,
   ].filter((s) => s !== false);
 }
 

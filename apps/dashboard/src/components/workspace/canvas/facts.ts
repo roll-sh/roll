@@ -19,6 +19,8 @@ export type Says = {
   /** Beside the name; the secrets' card is only called that. */
   what?: string;
   sub: string;
+  /** All of an address `sub` says in short. */
+  at?: string;
   /** The one number that matters, and what it is. */
   figure?: [value: string, unit: string];
   /** A line of what else is known, where nothing is drawn. */
@@ -81,7 +83,7 @@ function about(v: ResourceView): Pick<Says, "figure" | "line" | "branches" | "fi
     case "queue":
       return { figure: count(stat("messages"), "message"), line: join(many(stat("queues"), "queue"), on && many(stat("connections"), "connection")) };
     case "search":
-      return { figure: count(stat("documents"), "document"), line: join(many(stat("indices"), "index", "indices"), stat("stored")) };
+      return { figure: count(stat("documents"), "document"), line: join(many(stat("indexes"), "index", "indexes"), stat("stored")) };
     case "nosql":
       return { figure: [stat("storage"), "stored"], line: on ? many(stat("connections"), "connection") : "" };
     case "repo":
@@ -103,6 +105,19 @@ function ran(v: ResourceView, unasked: boolean) {
 
 /** An address without the name and the password in it: a card's line, and what its menu copies for whoever may not see them. */
 export const address = (sub: string) => sub.replace(/^\w+:\/\/([^@/]*@)?/, "");
+
+/** How many letters of an address there's room for beside a card's number. */
+const ROOM = 21;
+/** An address as short as it's still told by: an engine's name without it, the others' without the port, and a long one without its middle. */
+export function short({ kind, sub }: Pick<ResourceView, "kind" | "sub">) {
+  if (kind === "search" || kind === "nosql") return sub.split(" · ")[0];
+  if (kind !== "redis" && kind !== "stream" && kind !== "queue" && kind !== "bucket") return address(sub);
+  const host = address(sub).replace(/[:/?].*$/, "");
+  if (host.length <= ROOM || !/^[\w-]+(\.[\w-]+){2,}$/.test(host)) return host;
+  const end = host.split(".").slice(-2).join(".");
+  const start = host.slice(0, Math.max(8, ROOM - end.length));
+  return `${start.includes(".") ? start.slice(0, start.lastIndexOf(".")) : start}…${end}`;
+}
 
 export function saysOf(card: Card, secrets: SecretsSummary | null): Says | null {
   if (card.type === "secrets") {
@@ -150,7 +165,8 @@ export function saysOf(card: Card, secrets: SecretsSummary | null): Says | null 
     name: v.name,
     // A card whose resource is gone, and whose name nobody remembers, is called by its kind.
     what: v.name === KIND_LABEL[v.kind] ? undefined : KIND_LABEL[v.kind],
-    sub: v.moved ? v.sub : v.state === "missing" ? (v.over ? "Not found any more" : "") : v.kind === "tasks" && v.state !== "off" && v.state !== "closed" && v.state !== "idle" ? ran(v, unasked) : address(v.sub),
+    sub: v.moved ? v.sub : v.state === "missing" ? (v.over ? "Not found any more" : "") : v.kind === "tasks" && v.state !== "off" && v.state !== "closed" && v.state !== "idle" ? ran(v, unasked) : short(v),
+    at: address(v.sub),
     ...said,
     // What's in flight, or what went wrong, says more than its numbers do.
     ...(v.attached && (tone === "busy" || tone === "bad") ? { line: sentence(v.attached), branches: undefined, filled: undefined } : {}),

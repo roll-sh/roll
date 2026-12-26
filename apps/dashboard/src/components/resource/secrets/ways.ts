@@ -21,9 +21,10 @@ export type At = {
 };
 /** A line of what to do. `code` in several versions is a choice between them. */
 export type Step = { say: string; code?: string | readonly (readonly [name: string, code: string])[]; /** Let something in here: with its own sign-in, with a key roll makes, or one that only looks for leaks. */ sign?: SignId | "token" | "scan"; /** What it needs isn't published, and is in this folder of roll's repository. */ source?: string; /** What isn't seen from the code. */ note?: string };
-export type Mark = "github" | "gitlab" | "kubernetes" | "docker" | "node" | "python" | "go" | "java" | "dotnet" | "ruby" | "terminal" | "file" | "server" | "cloud" | "globe" | "key" | "shield" | "code" | "webhook"
+export type Mark = "github" | "gitlab" | "kubernetes" | "docker" | "node" | "python" | "go" | "java" | "dotnet" | "ruby" | "terminal" | "file" | "server" | "globe" | "key" | "shield" | "code" | "webhook"
   | "vercel" | "netlify" | "render" | "fly" | "railway" | "digitalocean" | "cloudflare" | "supabase" | "vault" | "terraform" | "circleci" | "bitbucket" | "google"
-  | "database" | "people" | "service" | "postgres" | "mysql" | "redis" | "mongodb" | "rabbitmq" | "clickhouse" | "elasticsearch" | "opensearch" | "cassandra" | "snowflake" | "auth0" | "databricks" | "datadog" | "jenkins" | "okta" | "paddle" | "sonarqube" | "prismacloud";
+  | "database" | "people" | "postgres" | "mysql" | "redis" | "mongodb" | "rabbitmq" | "clickhouse" | "elasticsearch" | "opensearch" | "cassandra" | "snowflake" | "auth0" | "databricks" | "datadog" | "jenkins" | "okta" | "paddle" | "sonarqube" | "prismacloud" | "stripe" | "ansible" | "aws" | "lambda" | "openai" | "heroku" | "azure" | "pipelines"
+  | "git" | "openid" | "windows" | "sqlserver" | "salesforce" | "sendgrid" | "twilio" | "confluent" | "entra";
 export type Way = { id: string; name: string; mark: Mark; group: Group; /** What else somebody would type to find it. */ also?: string; steps: (at: At) => readonly Step[] };
 export const groups = ["Your computer", "CI", "Servers", "From code"] as const;
 export type Group = (typeof groups)[number];
@@ -138,7 +139,7 @@ export const ways: readonly Way[] = [
   {
     id: "azure",
     name: "Azure Pipelines",
-    mark: "cloud",
+    mark: "pipelines",
     group: "CI",
     also: "devops microsoft",
     steps: (at) => [
@@ -161,7 +162,7 @@ export const ways: readonly Way[] = [
   {
     id: "oidc",
     name: "Anything with OIDC",
-    mark: "shield",
+    mark: "openid",
     group: "CI",
     also: "openid circleci bitbucket terraform cloud buildkite keycloak entra token issuer",
     steps: (at) => [
@@ -172,7 +173,7 @@ export const ways: readonly Way[] = [
   {
     id: "hook",
     name: "Git server",
-    mark: "shield",
+    mark: "git",
     group: "CI",
     also: "pre-receive hook scan leak github enterprise gitlab push",
     steps: (at) => [
@@ -227,7 +228,7 @@ export const ways: readonly Way[] = [
   {
     id: "aws",
     name: "AWS",
-    mark: "cloud",
+    mark: "aws",
     group: "Servers",
     also: "ec2 ecs fargate eks irsa role amazon",
     steps: (at) => [
@@ -238,7 +239,7 @@ export const ways: readonly Way[] = [
   {
     id: "lambda",
     name: "AWS Lambda",
-    mark: "cloud",
+    mark: "lambda",
     group: "Servers",
     also: "function serverless extension layer amazon",
     steps: (at) => [
@@ -265,7 +266,7 @@ export const ways: readonly Way[] = [
   {
     id: "azure-vm",
     name: "Azure",
-    mark: "cloud",
+    mark: "azure",
     group: "Servers",
     also: "vm microsoft entra managed identity",
     steps: (at) => [
@@ -289,7 +290,7 @@ export const ways: readonly Way[] = [
   {
     id: "windows",
     name: "Windows server",
-    mark: "server",
+    mark: "windows",
     group: "Servers",
     also: "iis powershell service",
     steps: (at) => [
@@ -314,7 +315,7 @@ export const ways: readonly Way[] = [
   {
     id: "ansible",
     name: "Ansible",
-    mark: "code",
+    mark: "ansible",
     group: "Servers",
     also: "playbook lookup",
     steps: (at) => [

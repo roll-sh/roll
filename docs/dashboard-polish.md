@@ -170,9 +170,9 @@ go side by side now:
   Is it running?" That's `Unreachable`, a `TypeError` as fetch's own is, so existing checks still
   hold. Pages no longer show the browser's "Failed to fetch".
 - A page's first read that fails shows `LoadFailed` (`components/loading.tsx`) in the place the
-  skeleton held: what didn't load, why, and Try again. Home, a missing project and the account
-  page use it. The product pages keep their "rolld isn't running" panel, which says how to start
-  it.
+  skeleton held: what didn't load, why, and Try again. Why is always a sentence
+  (`inWords`), never a code such as `not_found`. Home, a missing project and the account page
+  use it. The product pages keep their "rolld isn't running" panel, which says how to start it.
 - Nothing pretends to have loaded:
   - Home shows "—" for the month's figures, not `$0.00`, when the projects didn't load;
   - MCP and access and Approvals no longer draw "No tokens…" or "Nothing waits for you" under a

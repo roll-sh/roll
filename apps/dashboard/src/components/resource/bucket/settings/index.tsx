@@ -130,7 +130,7 @@ function Keys({ kept }: { kept: Kept }) {
         {can.contents && (making ? <NewKey close={() => make(false)} /> : <AddButton onClick={() => make(true)}>New key</AddButton>)}
       </Setting>}
       {(roles.length > 0 || other_roles > 0 || policies > 0) && (
-        <Setting name="Roles and policies" hint="They name this bucket. Whoever runs this roll makes and ends them.">
+        <Setting name="Roles and policies" hint="They name this bucket. roll's own team makes and ends them.">
           <Lines>
             {roles.map((r) => (
               <Line key={r.name}>

@@ -4,8 +4,8 @@ import { Unreachable } from "@/lib/roll-api";
 /** What a person is told of something that failed: a sentence, and the exact answer where that wasn't one itself. */
 export type Trouble = { says: string; exact?: string };
 
-/** Nothing for a person: a code (`not_found`), a bare status, a page or an object, git's and GitHub's own words, or roll's fault by its number. */
-const machine = /^(\S*|\d{3}( [A-Z].*)?|[<{[].*|(HTTP|github) \d.*|github \w+: .*|internal error\b.*)$/s;
+/** Nothing for a person: a code (`not_found`), a bare status, a page or an object, git's and GitHub's own words, a call of the API, or roll's fault by its number. */
+const machine = /^(\S*|(no route for )?[A-Z]+ \/v\d\/.*|\d{3}( [A-Z].*)?|[<{[].*|(HTTP|github) \d.*|github \w+: .*|internal error\b.*)$/s;
 /** Without the name of the field, with a capital unless it starts with a name or an address, and to its full stop. */
 const sentence = (s: string) => {
   const bare = s.replace(/^((source|access|run|build)(\.\w+)+|allow_ips|firewall): /, "");
@@ -27,3 +27,6 @@ export function trouble(e: unknown, or: string): Trouble {
   if (e instanceof TypeError && !(e instanceof Unreachable)) return { says };
   return { says, exact: (status && !raw.startsWith(`${status}`) ? `${status} ${raw}` : raw).slice(0, 600) || undefined };
 }
+
+/** The same of something that couldn't be read, whose name stands over it. */
+export const unread = (e: unknown) => trouble(e, (e as { status?: number } | null)?.status === 404 || /^(404\b|not_found$)/.test(errorText(e).trim()) ? "roll couldn't find it." : "Something went wrong on roll's side.");
