@@ -20,6 +20,18 @@ pub struct Name {
     pub name: String,
 }
 
+impl Name {
+    /// What DDL has alone beside the name, from its beginning to its end: another one waits for it here,
+    /// where it is in nobody's way. No name has a NUL.
+    pub fn definer(&self) -> Name {
+        Name { schema: self.schema.clone(), name: format!("\0{}", self.name) }
+    }
+
+    fn is_definer(&self) -> bool {
+        self.name.starts_with('\0')
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Mode {
     /// A query, or a change of rows.
@@ -205,7 +217,7 @@ impl Names {
     /// Every lock held and waited for: whose, in which mode, and whether it is granted.
     pub fn all(&self) -> Vec<(Name, u32, Mode, bool)> {
         let all = self.0.lock().unwrap();
-        let mut out: Vec<_> = all.names.iter().flat_map(|(n, e)| {
+        let mut out: Vec<_> = all.names.iter().filter(|(n, _)| !n.is_definer()).flat_map(|(n, e)| {
             let held = e.held.iter().map(|(o, m)| (n.clone(), *o, *m, true));
             held.chain(e.queue.iter().map(|w| (n.clone(), w.owner, w.mode, false)))
         }).collect();
