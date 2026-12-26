@@ -710,12 +710,12 @@ impl Inner {
     }
 
     /// The tenant isn't this process's any more. What of it isn't on its way yet stays out of storage.
-    /// `sure`: nothing that isn't known to be stored is.
-    fn gone(&mut self, id: &str, sure: bool) {
+    /// `fenced`: nothing of it that is on its way to the log counts. (On its way into the manifest it may.)
+    fn gone(&mut self, id: &str, fenced: bool) {
         let Some(mut l) = self.tenants.remove(id) else { return };
         self.away -= l.back(self.round);
         let sent = self.slots.iter().flat_map(|s| &s.load.batches).filter(|b| b.handle == l.handle && b.last >= b.first).map(|b| b.last).max();
-        let maybe = if sure { 0 } else { l.trying.max(sent.unwrap_or(0)) };
+        let maybe = l.trying.max(sent.filter(|_| !fenced).unwrap_or(0));
         l.status.send_modify(|s| (s.gone, s.maybe) = (true, maybe));
         self.unstored -= l.waiting.iter().map(|b| b.raw.len()).sum::<usize>();
         for b in self.pending.remove(id).into_iter().flatten() {
