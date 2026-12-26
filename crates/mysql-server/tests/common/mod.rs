@@ -54,6 +54,8 @@ pub struct FakeSession {
     schema: String,
     variable: String,
     transaction: bool,
+    /// `begin <ms>`: rolled back by then, as the store does with one nobody uses.
+    over: Option<std::time::Instant>,
     statements: BTreeMap<u32, String>,
     last: u32,
     stop: Arc<(AtomicBool, Notify)>,
@@ -78,6 +80,7 @@ impl FakeDb {
             schema: String::new(),
             variable: String::new(),
             transaction: false,
+            over: None,
             statements: BTreeMap::new(),
             last: 0,
             stop: Arc::default(),
@@ -193,7 +196,7 @@ impl FakeSession {
                 let _ = tokio::time::timeout(Duration::from_millis(n(1) as u64), stopped).await;
                 self.check()?;
             }
-            Some("begin") => self.transaction = true,
+            Some("begin") => (self.transaction, self.over) = (true, (n(1) > 0).then(|| std::time::Instant::now() + Duration::from_millis(n(1) as u64))),
             Some("commit") => self.transaction = false,
             Some("set") => self.variable = words[1].into(),
             Some("get") => {
@@ -321,7 +324,7 @@ impl Session for FakeSession {
     }
 
     async fn sleep(self) -> Result<Vec<u8>, Self> {
-        if self.transaction {
+        if self.transaction && self.over.is_none_or(|t| std::time::Instant::now() < t) {
             return Err(self);
         }
         let mut state = Vec::new();

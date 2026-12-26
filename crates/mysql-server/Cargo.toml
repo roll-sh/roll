@@ -35,3 +35,4 @@ hex.workspace = true
 libc.workspace = true
 mysql_async.workspace = true
 rcgen.workspace = true
+zstd.workspace = true
