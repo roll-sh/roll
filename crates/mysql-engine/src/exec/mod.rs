@@ -33,6 +33,7 @@ use mysql_types::codec::{KeyPart, encode_key};
 use mysql_types::compare::As;
 use mysql_types::{Env, Error, Result, Row, Type, Value, cast};
 use scan::ScanCursor;
+pub use scan::{Place, place};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 

@@ -260,7 +260,7 @@ fn ord(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
 
 fn hex(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
     let t = c.arg(0);
-    if t.is_numeric() && t.kind != Kind::Bit {
+    if t.is_numeric() {
         let n = cast::to_i128(&a[0], t, env)?;
         return Ok(made(c, &format!("{:X}", n as u64)));
     }

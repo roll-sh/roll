@@ -26,6 +26,7 @@ mod fulltext;
 mod info;
 mod json;
 mod names;
+mod partitions;
 mod processes;
 mod plan;
 mod planner;

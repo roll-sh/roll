@@ -58,6 +58,8 @@ pub struct Table {
     /// Types of the columns that were dropped, by id: rows written before still have them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dropped: Vec<(u32, StoredType)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partitioning: Option<crate::partitions::Partitioning>,
     /// What was counted last, read beside the definition.
     #[serde(skip)]
     pub stats: Option<Arc<Stats>>,
@@ -328,7 +330,7 @@ impl Table {
     pub const NONE: Table = Table {
         id: 0, schema: String::new(), name: String::new(), columns: Vec::new(), indexes: Vec::new(), foreign_keys: Vec::new(), checks: Vec::new(),
         collation: 255, comment: String::new(), options: Vec::new(), next_column: 0, next_index: 0, version: 0, created_ms: 0,
-        triggers: Vec::new(), dropped: Vec::new(), stats: None,
+        triggers: Vec::new(), dropped: Vec::new(), stats: None, partitioning: None,
     };
 }
 

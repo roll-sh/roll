@@ -6,6 +6,7 @@
 
 use crate::catalog::{IndexKind, Table};
 use crate::plan::{Access, Aggregate, Compare, Expr, ExprKind, HashKey, Join, KeyRange, Limit, Lock, Node, Op, Order, Query, Scan, Window};
+use crate::partitions::{Chosen, Function, Known, Wanted, few, follows};
 use mysql_parser::ast::{IndexHint, IndexHintKind};
 use mysql_types::compare::As;
 use mysql_types::{Kind, Value};
@@ -34,7 +35,7 @@ pub struct From {
 /// What a name in FROM is.
 #[derive(Clone)]
 pub enum Item {
-    Table { table: Arc<Table>, alias: String, first_slot: usize, lock: Option<Lock>, hints: Vec<IndexHint>, key_slot: Option<usize> },
+    Table { table: Arc<Table>, alias: String, first_slot: usize, lock: Option<Lock>, hints: Vec<IndexHint>, key_slot: Option<usize>, partitions: Option<Chosen> },
     Derived { slots: Range<usize>, query: Arc<Query>, lateral: bool },
     Working { slots: Range<usize>, id: usize },
     /// Rows made already.
@@ -608,10 +609,18 @@ fn item_node(f: &From, i: usize, conditions: Vec<Expr>, known: &BTreeSet<usize>,
             filter(Node { op: Op::Rows { first_slot: slots.start, rows: rows.clone() }, rows: n, cost: n }, conditions)
         }
         Item::Working { slots, id } => filter(Node { op: Op::Working { slots: slots.clone(), id: *id }, rows: 100.0, cost: 100.0 }, conditions),
-        Item::Table { table, alias, first_slot, lock, hints, key_slot } => {
+        Item::Table { table, alias, first_slot, lock, hints, key_slot, partitions } => {
             let own = item_slots(&f.items[i]);
             let columns: Vec<usize> = own.clone().filter(|s| f.used.contains(s)).map(|s| s - first_slot).collect();
-            let ask = Ask { table, first: *first_slot, own: &own, conditions: &conditions, known, columns: &columns, order, limited: f.limited };
+            let mut ask = Ask { table, first: *first_slot, own: &own, conditions: &conditions, known, columns: &columns, order, limited: f.limited, read: (1.0, 1.0), one: true };
+            let wanted = partitions.as_ref().map(|chosen| Wanted {
+                main: ask.known(&chosen.placed.main),
+                sub: chosen.placed.sub.as_ref().map_or(Known::Nothing, |s| ask.known(s)),
+                chosen: chosen.clone(),
+            });
+            if let Some(w) = &wanted {
+                (ask.read, ask.one) = (w.about(), w.is_one());
+            }
             let allowed = |n: usize| usable(table, n, hints);
             let forced = hints.iter().any(|h| h.kind == IndexHintKind::Force);
             let mut best: Option<Choice> = None;
@@ -644,6 +653,7 @@ fn item_node(f: &From, i: usize, conditions: Vec<Expr>, known: &BTreeSet<usize>,
                 columns: columns.clone(),
                 index: c.index,
                 access: c.access,
+                partitions: wanted,
                 covering: c.covering,
                 key_slot: *key_slot,
                 reverse: c.reverse,
@@ -678,6 +688,9 @@ struct Ask<'a> {
     columns: &'a [usize],
     order: &'a [(usize, bool)],
     limited: bool,
+    /// About how many partitions are read, and of how many; and that it is one.
+    read: (f64, f64),
+    one: bool,
 }
 
 /// A way to read a table.
@@ -694,13 +707,51 @@ struct Choice {
 
 impl Ask<'_> {
     fn whole(&self) -> Choice {
-        let rows = self.table_rows();
+        let rows = self.read_rows();
         let (_, reverse) = self.order_of(0, 0).unwrap_or((false, false));
         Choice { index: 0, access: Access::Full, covering: true, reverse, answered: vec![], rows: rows * self.passes(&[]), cost: rows + WHOLE }
     }
 
     fn table_rows(&self) -> f64 {
         self.table.stats.as_ref().map_or(UNKNOWN_ROWS, |s| s.rows.max(1) as f64)
+    }
+
+    /// Of the partitions that are read.
+    fn read_rows(&self) -> f64 {
+        (self.table_rows() * self.read.0 / self.read.1).max(1.0)
+    }
+
+    /// What the conditions say of the columns that a partitioning function reads.
+    fn known(&self, f: &Function) -> Known {
+        let mut columns: Vec<usize> = f.args.iter().flat_map(|a| a.slots()).collect();
+        columns.sort_unstable();
+        columns.dedup();
+        // One local time can be two moments, in two partitions.
+        let moment = |c: usize| self.table.columns[c].ty.kind == "timestamp";
+        let equal = |c: usize| {
+            let mut its = self.conditions.iter().filter_map(|x| self.operand(x, c));
+            let one = its.find(|(op, _)| matches!(op, Compare::Eq | Compare::NullSafeEq)).map(|(_, e)| vec![e.clone()]);
+            one.or_else(|| self.conditions.iter().find_map(|x| self.list(x, c)))
+        };
+        if !columns.iter().any(|c| moment(*c)) {
+            let each: Option<Vec<_>> = columns.iter().map(|c| equal(*c).map(|v| (*c, v))).collect();
+            if let Some(each) = each.filter(|e| few(e)) {
+                return Known::Equal(each);
+            }
+        }
+        let Some((column, _)) = follows(f) else { return Known::Nothing };
+        let (mut low, mut high) = (None, None);
+        for (op, e) in self.conditions.iter().filter_map(|x| self.operand(x, column)) {
+            let (is_low, is_high) = (matches!(op, Compare::Gt | Compare::Ge | Compare::Eq), matches!(op, Compare::Lt | Compare::Le | Compare::Eq));
+            let included = !matches!(op, Compare::Gt | Compare::Lt);
+            if is_low && low.is_none() {
+                low = Some((e.clone(), included));
+            }
+            if is_high && high.is_none() {
+                high = Some((e.clone(), included));
+            }
+        }
+        if low.is_none() && high.is_none() { Known::Nothing } else { Known::Between { column, low, high } }
     }
 
     /// The share of rows that conditions let through, but for those `answered`.
@@ -716,12 +767,13 @@ impl Ask<'_> {
     /// Does the index give the order asked for, once its first `fixed` parts have one value? The
     /// second says whether it's read from its end.
     fn order_of(&self, index: usize, fixed: usize) -> Option<(bool, bool)> {
-        if self.order.is_empty() {
+        // Each partition is in order, one after the other.
+        if self.order.is_empty() || !self.one {
             return None;
         }
         let i = &self.table.indexes[index];
         let suffix = if index == 0 { vec![] } else { self.table.key_suffix(i).collect() };
-        let parts: Vec<_> = i.parts.iter().chain(suffix).collect();
+        let parts: Vec<_> = self.table.parts(i).iter().chain(suffix).collect();
         let constant: Vec<u32> = parts[..fixed].iter().map(|p| p.column).collect();
         let mut at = fixed;
         let mut reverse = None;
@@ -777,7 +829,9 @@ impl Ask<'_> {
         let (mut low, mut high) = (Bound::Unbounded, Bound::Unbounded);
         let mut several: Option<Vec<Expr>> = None;
         let position = |id: u32| self.table.columns.iter().position(|c| c.id == id);
-        for p in &i.parts {
+        let parts = self.table.parts(i);
+        let within = self.table.within(i);
+        for p in parts {
             let Some(column) = position(p.column) else { break };
             // A key of the first characters finds more than the value, and one local time can be
             // two of UTC: the condition stays.
@@ -820,7 +874,7 @@ impl Ask<'_> {
         let ranged = !matches!((&low, &high), (Bound::Unbounded, Bound::Unbounded));
         let fixed = prefix.len();
         let (ordered, reverse) = if several.is_some() { (false, false) } else { self.order_of(index, fixed).unwrap_or((false, false)) };
-        let rows = self.table_rows();
+        let rows = self.read_rows();
         if prefix.is_empty() && several.is_none() && !ranged {
             // Read whole: for its order, or because it's narrower than the table.
             if index != 0 && !covering && !(ordered && self.limited) {
@@ -836,11 +890,11 @@ impl Ask<'_> {
             return Some(Choice { index, access: Access::Full, covering, reverse, answered: vec![], rows: rows * self.passes(&[]), cost });
         }
         // Conditions a unique key answers, `<=>` of a NULL apart, find one row.
-        let whole_key = |fixed: usize| i.is_unique() && fixed == i.parts.len() && i.parts.iter().all(|p| p.prefix.is_none()) && !null_safe.contains(&true);
+        let whole_key = |fixed: usize| i.is_unique() && fixed == parts.len() && parts.iter().all(|p| p.prefix.is_none()) && !null_safe.contains(&true);
         let mut found = match fixed {
             0 => rows,
             n if whole_key(n) => 1.0,
-            n => self.table.distinct(i.id, n).map_or((rows * 0.1f64.powi(n as i32)).max(1.0), |d| (rows / d).max(1.0)),
+            n => self.table.distinct(i.id, n + within).map(|d| d / self.read.1).map_or((rows * 0.1f64.powi(n as i32)).max(1.0), |d| (rows / d).max(1.0)),
         };
         let mut ranges = 1.0;
         let access = match several {
@@ -856,7 +910,7 @@ impl Ask<'_> {
                     found = ranges;
                     Access::Points(keys)
                 } else {
-                    let each = self.table.distinct(i.id, fixed + 1).map_or(found * 0.1, |d| rows / d);
+                    let each = self.table.distinct(i.id, fixed + 1 + within).map(|d| d / self.read.1).map_or(found * 0.1, |d| rows / d);
                     found = (each.max(1.0) * ranges).min(found);
                     let safe = |n: usize| null_safe.iter().copied().chain(std::iter::repeat(false)).take(n).collect();
                     Access::Ranges(keys.into_iter().map(|k| KeyRange { null_safe: safe(k.len()), prefix: k, low: Bound::Unbounded, high: Bound::Unbounded }).collect())
@@ -872,7 +926,7 @@ impl Ask<'_> {
             }
         };
         let per_row = if covering { 0.7 } else { 1.0 + SEEK };
-        let mut cost = SEEK * ranges + found * per_row;
+        let mut cost = SEEK * ranges * self.read.0 + found * per_row;
         if !ordered && !self.order.is_empty() {
             cost += found * found.log2().max(1.0) * 0.1;
         }
@@ -913,7 +967,7 @@ fn gives_order(n: &Node, order: &[(usize, bool)]) -> bool {
     let Op::Scan(s) = &n.op else { return false };
     let none = BTreeSet::new();
     let own = s.first_slot..s.first_slot + s.table.columns.len();
-    let ask = Ask { table: &s.table, first: s.first_slot, own: &own, conditions: &[], known: &none, columns: &[], order, limited: false };
+    let ask = Ask { table: &s.table, first: s.first_slot, own: &own, conditions: &[], known: &none, columns: &[], order, limited: false, read: (1.0, 1.0), one: s.partitions.as_ref().is_none_or(Wanted::is_one) };
     let fixed = match &s.access {
         Access::Full => 0,
         Access::Points(p) if p.len() == 1 => return true,

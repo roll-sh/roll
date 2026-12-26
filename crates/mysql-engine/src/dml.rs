@@ -126,8 +126,7 @@ impl Writer<'_> {
 
     /// `old` becomes `new`. `key` is the old row's.
     pub async fn update(&self, old: &[Value], new: &[Value], key: &[u8]) -> Result<Result<(), Duplicate>> {
-        let hidden = self.rows.table.clustered().kind == IndexKind::Hidden;
-        let new_key = if hidden { key.to_vec() } else { self.rows.key(new, None)? };
+        let new_key = self.rows.key_again(new, key)?;
         if new_key != key {
             self.delete(old, key).await?;
             return self.insert(new, new_key, LockMode::Shared).await;
@@ -158,10 +157,10 @@ impl Writer<'_> {
 
     /// 1062, with the key's values as the server writes them.
     pub fn duplicate(&self, d: &Duplicate, row: &[Value], env: &Env) -> Error {
-        let parts = &self.rows.indexes[d.index].parts;
+        let t = &self.rows.table;
+        let parts = &self.rows.indexes[d.index].parts[t.within(&t.indexes[d.index])..];
         let text = |v: &Value, ty: &Type| value::text(v, ty, &env.zone).map_or("NULL".into(), |b| ty.charset().decode_lossy(&b).to_string());
         let shown: Vec<String> = parts.iter().map(|(at, p)| text(&row[*at], &p.ty)).collect();
-        let t = &self.rows.table;
         Error::new(1062, format!("Duplicate entry '{}' for key '{}.{}'", shown.join("-"), t.name, t.indexes[d.index].name))
     }
 }
@@ -269,6 +268,12 @@ fn required(t: &Table, types: &[Type], row: &mut [Value], single: bool, env: &mu
 /// `WITH CHECK OPTION`: the row is one the view would show. NULL isn't true.
 async fn passes(cx: &mut Cx<'_>, check: Option<&ViewCheck>, row: &[Value]) -> Result<()> {
     let Some(c) = check else { return Ok(()) };
+    if let Some((at, only)) = &c.partitions {
+        return match row[*at] {
+            Value::UInt(p) if only.iter().any(|o| *o as u64 == p) => Ok(()),
+            _ => Err(Error::new(1748, "Found a row not matching the given partition set")),
+        };
+    }
     let mut expressions = Expressions::new(c.subqueries.clone());
     for e in &c.on {
         let v = expressions.value(cx, e, row).await?;
@@ -340,6 +345,7 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
                 }
             }
         }
+        let mut computed: Vec<(usize, Value)> = Vec::new();
         for (at, v, from) in values {
             given[at] = true;
             explicit_null[at] = v.is_null();
@@ -349,7 +355,7 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
             let c = &table.columns[at];
             if c.generated.is_some() {
                 if given[at] {
-                    return Err(not_yours(&table, c));
+                    computed.push((at, row[at].clone()));
                 }
                 continue;
             }
@@ -390,9 +396,13 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
         if derived.is_ok() {
             derived = passes(cx, i.check.as_ref(), &row).await;
         }
+        // MariaDB's dumps give generated columns their values. One that is what is computed says nothing new.
+        if let (Ok(()), Some((at, _))) = (&derived, computed.iter().find(|(at, v)| row[*at] != *v)) {
+            return Err(not_yours(&table, &table.columns[*at]));
+        }
         if let Err(e) = derived {
             // IGNORE leaves a row out that its CHECK refuses, or its view's.
-            if mode == OnDuplicate::Ignore && matches!(e.code, 1369 | 3819) {
+            if mode == OnDuplicate::Ignore && matches!(e.code, 1369 | 1526 | 1748 | 3819) {
                 cx.env.warn(e.code, e.message);
                 continue;
             }
@@ -578,6 +588,9 @@ pub async fn derive(cx: &mut Cx<'_>, rows: &Rows, rules: &Rules, row: &mut Row) 
             return Err(Error::new(3819, format!("Check constraint '{name}' is violated.")));
         }
     }
+    if let Some((at, e)) = &rules.partition {
+        row[*at] = expressions.value(cx, e, row).await?;
+    }
     Ok(())
 }
 
@@ -694,7 +707,7 @@ pub async fn update(cx: &mut Cx<'_>, t: &Target, family: &Family, ignore: bool) 
                     done = passes(cx, s.at.check.as_ref(), &joined).await;
                 }
                 if let Err(e) = done {
-                    if !ignore || !matches!(e.code, 1062 | 1369 | 1451 | 1452 | 3819) {
+                    if !ignore || !matches!(e.code, 1062 | 1369 | 1451 | 1452 | 1526 | 1748 | 3819) {
                         return Err(e);
                     }
                     tx.rollback_to(here).map_err(from_store)?;

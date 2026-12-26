@@ -33,11 +33,14 @@ pub(super) struct Merged {
 
 /// `WITH CHECK OPTION`, for a row that is written through a view.
 #[derive(Clone)]
+#[derive(Default)]
 pub struct ViewCheck {
     /// `schema.view`
     pub view: String,
     pub on: Vec<Expr>,
     pub subqueries: Arc<[Subquery]>,
+    /// `PARTITION (p0)` instead: where the row has its partition's number, and those it may have.
+    pub partitions: Option<(usize, Arc<[u32]>)>,
 }
 
 fn invalid(n: &Name) -> Error {

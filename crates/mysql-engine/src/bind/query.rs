@@ -640,14 +640,14 @@ impl Binder<'_> {
 
     fn named(&mut self, n: &ast::NamedTable, items: &mut Vec<Item>) -> Bound<(Tree, Vec<(usize, usize)>)> {
         let alias = n.alias.as_ref().map_or(&n.name.name.name, |a| &a.name).clone();
-        if !n.partitions.is_empty() {
-            return Err(Error::new(1747, "PARTITION () clause on non partitioned table").into());
-        }
         if n.name.schema.is_none() {
             if let Some(cte) = self.ctes.iter().rev().find(|c| same_name(&c.name, &n.name.name.name)) {
                 let what = cte.what.clone();
                 if let Some(r) = &mut self.resolved {
                     r.ctes.insert(Resolved::key(n.name.name.span));
+                }
+                if !n.partitions.is_empty() {
+                    return Err(super::partitions::not_partitioned());
                 }
                 return match what {
                     CteIs::Query(query) => {
@@ -674,8 +674,12 @@ impl Binder<'_> {
                 return Ok((Tree::Item(usize::MAX), vec![]));
             }
         };
+        if !n.partitions.is_empty() && !matches!(&*relation, Relation::Table(_)) {
+            return Err(super::partitions::not_partitioned());
+        }
         match &*relation {
             Relation::Table(t) => {
+                let partitions = self.chosen(t, &n.partitions)?;
                 for i in n.index_hints.iter().flat_map(|h| &h.indexes) {
                     if t.index(&i.name).is_none() {
                         return Err(Error::new(1176, format!("Key '{}' doesn't exist in table '{alias}'", i.name)).into());
@@ -684,7 +688,7 @@ impl Binder<'_> {
                 let table = t.clone();
                 let slots = self.add_table(&table, alias.clone(), Some(name.schema))?;
                 let hints = n.index_hints.clone();
-                Ok(self.item(items, Item::Table { table, alias, first_slot: slots.start, lock: None, hints, key_slot: None }))
+                Ok(self.item(items, Item::Table { table, alias, first_slot: slots.start, lock: None, hints, key_slot: None, partitions }))
             }
             Relation::Made(t, rows) => {
                 let slots = self.add_table(t, alias, Some(name.schema))?;

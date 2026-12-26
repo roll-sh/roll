@@ -198,6 +198,13 @@ impl Scope<'_> {
                 }
                 return Err(Stop::Call(call.clone(), given));
             }
+            ExprKind::Partition(placed, args) => {
+                let mut values = Vec::with_capacity(args.len());
+                for a in args {
+                    values.push(self.eval(a, row)?);
+                }
+                placed.partition(&values, self.env)?
+            }
             ExprKind::Scalar(n) => {
                 let rows = self.answer(*n, 2)?;
                 match rows.len() {

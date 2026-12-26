@@ -84,6 +84,8 @@ pub enum ExprKind {
     UserLock(LockCall, Vec<Expr>),
     /// A stored function. Its arguments become its parameters' types when it's called.
     Stored(Arc<StoredCall>, Vec<Expr>),
+    /// The number of the partition that the values are in, or 1526.
+    Partition(Arc<crate::partitions::Placed>, Vec<Expr>),
     /// The one value of [`Query::subqueries`]' nth: NULL without a row, 1242 with two.
     Scalar(usize),
     Exists(usize),
@@ -298,6 +300,8 @@ pub struct Scan {
     /// A place in [`Table::indexes`].
     pub index: usize,
     pub access: Access,
+    /// Of a partitioned table: which of its partitions. The access says nothing of them.
+    pub partitions: Option<crate::partitions::Wanted>,
     /// The index has every column asked for: no look at the row itself.
     pub covering: bool,
     /// Where the row's clustered key goes, for a statement that changes the row.
@@ -497,7 +501,7 @@ impl Expr {
         match &self.kind {
             Const(_) | Slot(_) | Outer(..) | UserVar(_) | Scalar(_) | Exists(_) => vec![],
             AssignUserVar(_, e) | Not(e) | IsNull(e) | IsTrue(e) | IsFalse(e) | Cast(e) | JsonValue(e, _) | Match(e, _) => vec![e],
-            And(l) | Or(l) | Call { args: l, .. } | UserLock(_, l) | Stored(_, l) => l.iter().collect(),
+            And(l) | Or(l) | Call { args: l, .. } | UserLock(_, l) | Stored(_, l) | Partition(_, l) => l.iter().collect(),
             Quantified { left, .. } => left.iter().map(|(e, _)| e).collect(),
             Compare(_, a, b, _) => vec![a, b],
             CompareRows(_, pairs) => pairs.iter().flat_map(|(a, b, _)| [a, b]).collect(),
@@ -517,7 +521,7 @@ impl Expr {
         match &mut self.kind {
             Const(_) | Slot(_) | Outer(..) | UserVar(_) | Scalar(_) | Exists(_) => {}
             AssignUserVar(_, e) | Not(e) | IsNull(e) | IsTrue(e) | IsFalse(e) | Cast(e) | JsonValue(e, _) | Match(e, _) => e.change(f),
-            And(l) | Or(l) | Call { args: l, .. } | UserLock(_, l) | Stored(_, l) => l.iter_mut().for_each(|e| e.change(f)),
+            And(l) | Or(l) | Call { args: l, .. } | UserLock(_, l) | Stored(_, l) | Partition(_, l) => l.iter_mut().for_each(|e| e.change(f)),
             Quantified { left, .. } => left.iter_mut().for_each(|(e, _)| e.change(f)),
             Compare(_, a, b, _) => [a, b].into_iter().for_each(|e| e.change(f)),
             CompareRows(_, pairs) => pairs.iter_mut().flat_map(|(a, b, _)| [a, b]).for_each(|e| e.change(f)),

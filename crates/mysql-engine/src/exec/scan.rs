@@ -3,7 +3,7 @@
 use super::{BATCH, Block, Cx};
 use crate::error::from_store;
 use crate::plan::{self, Access, Scan, Wait};
-use crate::rows::{Entries, Rows};
+use crate::rows::Rows;
 use bytes::Bytes;
 use kv_store::{Cursor, Direction, KeyRange, LockCursor, LockMode, LockScan, OnLocked, ScanOptions};
 use mysql_types::codec::{KeyPart, encode_key};
@@ -35,9 +35,27 @@ impl ScanCursor {
         let rows = Rows::new(scan.table.clone())?;
         let base = base.clone();
         let e = &rows.indexes[scan.index];
+        // What the entries begin with: the index, and of a partitioned table then the partition.
+        let mut heads = vec![e.span.start.to_vec()];
+        if let Some(w) = &scan.partitions {
+            let mut given = Vec::new();
+            for x in w.values() {
+                given.push(block.value(cx, x, &base).await?);
+            }
+            let ids = w.ids(Some(given), &rows.types, cx.env);
+            // All of them, one after the other, are the index.
+            let whole = ids.len() == w.chosen.placed.count() && matches!(scan.access, Access::Full);
+            if !whole {
+                heads = ids.iter().map(|id| crate::partitions::prefix(scan.table.id, scan.table.indexes[scan.index].id, *id)).collect();
+            }
+        }
+        let Some(head) = heads.first().cloned() else {
+            return Ok(ScanCursor { scan, rows, base, ranges: VecDeque::new(), open: None, lock: None });
+        };
+        let parts = &e.parts[scan.partitions.is_some() as usize..];
         let mut ranges = Vec::new();
         match &scan.access {
-            Access::Full => ranges.push(KeyRange::from(e.span.clone())),
+            Access::Full => ranges.push(KeyRange::from(kv_store::Span::prefix(head.clone()))),
             Access::Found(search) => {
                 let found = block.search(cx, search, &base).await?;
                 ranges.extend(found.order.iter().map(|k| KeyRange::point(k.to_vec())));
@@ -45,7 +63,7 @@ impl ScanCursor {
             Access::Points(points) => {
                 for p in points {
                     let values = block.values(cx, p, &base).await?;
-                    if let Some(k) = prefix(e, &values, p, &[], cx.env)? {
+                    if let Some(k) = prefix(&head, parts, &values, p, &[], cx.env)? {
                         // A whole unique key is one entry's key: what is behind it is another's.
                         ranges.push(KeyRange::point(k));
                     }
@@ -54,7 +72,7 @@ impl ScanCursor {
             Access::Ranges(list) => {
                 for r in list {
                     let values = block.values(cx, &r.prefix, &base).await?;
-                    let Some(k) = prefix(e, &values, &r.prefix, &r.null_safe, cx.env)? else { continue };
+                    let Some(k) = prefix(&head, parts, &values, &r.prefix, &r.null_safe, cx.env)? else { continue };
                     let mut bounds = [None, None];
                     for (out, b) in bounds.iter_mut().zip([&r.low, &r.high]) {
                         if let Bound::Included(x) | Bound::Excluded(x) = b {
@@ -62,7 +80,7 @@ impl ScanCursor {
                         }
                     }
                     let [low, high] = bounds;
-                    ranges.extend(range(k, e.parts.get(r.prefix.len()).map(|(_, p)| p), low, high, cx.env)?);
+                    ranges.extend(range(k, parts.get(r.prefix.len()).map(|(_, p)| p), low, high, cx.env)?);
                 }
             }
         }
@@ -70,6 +88,10 @@ impl ScanCursor {
         if !matches!(scan.access, Access::Found(_)) {
             ranges.sort_by(|a, b| a.from.cmp(&b.from));
             ranges.dedup();
+        }
+        if heads.len() > 1 {
+            let its = std::mem::take(&mut ranges);
+            ranges = heads.iter().flat_map(|h| its.iter().map(|r| under(r, &head, h))).collect();
         }
         if scan.reverse {
             ranges.reverse();
@@ -233,7 +255,7 @@ fn on_locked(l: plan::Lock) -> OnLocked {
 }
 
 /// Where a value lies among those a key part can have.
-enum Place {
+pub enum Place {
     At(Value),
     /// Under all of them, above all of them.
     Under,
@@ -242,7 +264,7 @@ enum Place {
 
 /// A value as the part's type has it. The planner only asks where that keeps the order; what is
 /// left is a value outside of the type's range.
-fn place(v: &Value, from: &Type, to: &Type, env: &mut Env) -> Result<Place> {
+pub fn place(v: &Value, from: &Type, to: &Type, env: &mut Env) -> Result<Place> {
     if to.is_integer() {
         let n = cast::to_i128(v, from, env)?;
         let (low, high) = to.int_range();
@@ -273,9 +295,9 @@ fn place(v: &Value, from: &Type, to: &Type, env: &mut Env) -> Result<Place> {
 }
 
 /// The key of a range's equal parts; `None` when no entry can have it.
-fn prefix(e: &Entries, values: &[Value], exprs: &[plan::Expr], null_safe: &[bool], env: &mut Env) -> Result<Option<Vec<u8>>> {
-    let mut key = e.span.start.to_vec();
-    for (n, ((v, x), (_, part))) in values.iter().zip(exprs).zip(&e.parts).enumerate() {
+fn prefix(head: &[u8], parts: &[(usize, KeyPart)], values: &[Value], exprs: &[plan::Expr], null_safe: &[bool], env: &mut Env) -> Result<Option<Vec<u8>>> {
+    let mut key = head.to_vec();
+    for (n, ((v, x), (_, part))) in values.iter().zip(exprs).zip(parts).enumerate() {
         let v = match v.is_null() {
             true if null_safe.get(n) == Some(&true) => Value::Null,
             true => return Ok(None),
@@ -287,6 +309,16 @@ fn prefix(e: &Entries, values: &[Value], exprs: &[plan::Expr], null_safe: &[bool
         encode_key(&v, part, &mut key)?;
     }
     Ok(Some(key))
+}
+
+/// The range of the entries that begin with `from`, for those that begin with `to`.
+fn under(r: &KeyRange, from: &[u8], to: &[u8]) -> KeyRange {
+    let side = |k: &Bytes| match k.strip_prefix(from) {
+        Some(rest) => [to, rest].concat().into(),
+        // The end of all of them.
+        None => kv_store::Span::prefix(to.to_vec()).end,
+    };
+    KeyRange { from: side(&r.from), to: side(&r.to) }
 }
 
 /// The entries under `prefix` whose next part is within the bounds: a value, its type, and whether

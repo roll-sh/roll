@@ -204,6 +204,11 @@ impl Session {
             S::Show(show) => apart(|| self.show(show, params, more, sink)).await,
             S::Describe { table, column } => apart(|| self.describe_table(table, column.as_ref(), more, sink)).await,
 
+            S::AlterTable(a) if crate::partitions::answers_rows(a) => {
+                self.may_write()?;
+                self.commit().await?;
+                apart(|| self.maintain_partitions(a, more, sink)).await
+            }
             S::CreateDatabase { .. } | S::AlterDatabase { .. } | S::DropDatabase { .. } | S::CreateTable(_) | S::AlterTable(_)
             | S::DropTable { .. } | S::TruncateTable(_) | S::RenameTable(_) | S::CreateIndex(_) | S::DropIndex { .. }
             | S::CreateView(_) | S::AlterView(_) | S::DropView { .. } | S::CreateTrigger(_) | S::DropTrigger { .. }
@@ -396,7 +401,7 @@ impl Session {
 
     /// The value of an expression that needs neither a transaction nor anything to wait for, as most in
     /// a program's steps are. `None`: it is to be asked as a query.
-    async fn alone(&mut self, e: &ast::Expr, params: &Params) -> Result<Option<(Value, Type)>> {
+    pub(crate) async fn alone(&mut self, e: &ast::Expr, params: &Params) -> Result<Option<(Value, Type)>> {
         let mut env = self.env();
         // The query says what is wrong with one that can't be bound.
         let Ok(Meant::Alone(Some(e))) = self.bind(&env, params, Mode::Use, What::Alone(e)).await else { return Ok(None) };
@@ -1115,13 +1120,13 @@ fn column(o: &Output, results: Option<Collation>) -> Column {
         if let Some(v) = &s.view {
             (schema, org_table, org_name) = v.clone();
         }
-        let first = |i: &crate::catalog::Index| i.parts.first().is_some_and(|p| p.column == c.id);
+        let first = |i: &crate::catalog::Index| t.parts(i).first().is_some_and(|p| p.column == c.id);
         let has = |i: &crate::catalog::Index| i.parts.iter().any(|p| p.column == c.id);
         let of = |kind| t.indexes.iter().filter(move |i| i.kind == kind);
         use crate::catalog::IndexKind as K;
         flags.set(ColumnFlags::PRI_KEY, of(K::Primary).any(has));
-        flags.set(ColumnFlags::UNIQUE_KEY, of(K::Unique).any(|i| first(i) && i.parts.len() == 1));
-        flags.set(ColumnFlags::MULTIPLE_KEY, of(K::Plain).any(first) || of(K::Unique).any(|i| first(i) && i.parts.len() > 1));
+        flags.set(ColumnFlags::UNIQUE_KEY, of(K::Unique).any(|i| first(i) && t.parts(i).len() == 1));
+        flags.set(ColumnFlags::MULTIPLE_KEY, of(K::Plain).any(first) || of(K::Unique).any(|i| first(i) && t.parts(i).len() > 1));
         flags.set(ColumnFlags::PART_KEY, t.indexes.iter().any(has));
         flags.set(ColumnFlags::AUTO_INCREMENT, c.auto_increment);
         flags.set(ColumnFlags::NO_DEFAULT_VALUE, c.default.is_none() && !c.nullable && !c.auto_increment);

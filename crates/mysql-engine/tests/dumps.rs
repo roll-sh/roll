@@ -72,25 +72,40 @@ fn statements(dump: &[u8]) -> Vec<(usize, Vec<u8>)> {
     out
 }
 
-/// myloader's rule: a statement ends with `;` at a line's end.
+/// A dump of mydumper's, whose files stand one after the other in it, as myloader loads them: tables (views
+/// are tables too at first), rows, what a table's triggers need to be there, and views in the end. A
+/// statement ends with `;` at a line's end.
 fn mydumpers(dump: &[u8]) -> Vec<(usize, Vec<u8>)> {
-    let (mut out, mut now, mut begun) = (Vec::new(), Vec::new(), 1);
-    for (n, l) in dump.split_inclusive(|b| *b == b'\n').enumerate() {
-        if now.is_empty() {
-            begun = n + 1;
-            if l.starts_with(b"-- file: ") {
-                // Each file is loaded by itself, into the database its name begins with.
-                if !l.starts_with(b"-- file: shop-schema-create") {
-                    out.push((begun, b"USE shop".to_vec()));
-                }
-                continue;
-            }
+    let lines: Vec<&[u8]> = dump.split_inclusive(|b| *b == b'\n').collect();
+    let begins: Vec<usize> = (0..lines.len()).filter(|n| lines[*n].starts_with(b"-- file: ")).collect();
+    let name = |n: usize| std::str::from_utf8(&lines[n][9..]).unwrap().trim_end().to_string();
+    let rank = |n: &usize| match name(*n) {
+        f if f.ends_with("-schema-create.sql") => 0,
+        f if f.ends_with("-schema.sql") => 1,
+        f if f.ends_with("-schema-view.sql") => 3,
+        f if f.ends_with("-schema-triggers.sql") => 4,
+        f if f.ends_with("-schema-post.sql") => 5,
+        _ => 2,
+    };
+    let mut files: Vec<(usize, usize)> = begins.iter().enumerate().map(|(i, n)| (*n, begins.get(i + 1).copied().unwrap_or(lines.len()))).collect();
+    files.sort_by_key(|(n, _)| rank(n));
+    let mut out = Vec::new();
+    for (first, end) in files {
+        // Each is loaded by itself, into the database its name begins with.
+        if rank(&first) > 0 {
+            out.push((first + 1, b"USE shop".to_vec()));
         }
-        now.extend_from_slice(l);
-        if l.trim_ascii_end().ends_with(b";") && !l.ends_with(b"; \n") {
-            let text = now.trim_ascii_end();
-            out.push((begun, text[..text.len() - 1].to_vec()));
-            now.clear();
+        let (mut now, mut begun) = (Vec::new(), first + 2);
+        for (n, l) in lines.iter().enumerate().take(end).skip(first + 1) {
+            if now.is_empty() {
+                begun = n + 1;
+            }
+            now.extend_from_slice(l);
+            if l.trim_ascii_end().ends_with(b";") && !l.ends_with(b"; \n") {
+                let text = now.trim_ascii_end();
+                out.push((begun, text[..text.len() - 1].to_vec()));
+                now.clear();
+            }
         }
     }
     out
@@ -161,7 +176,13 @@ async fn check(name: &str) {
     let mariadbs = name.starts_with("maria");
     if mode == "record" && !mariadbs {
         let url = std::env::var("ROLL_DUMPS_URL").expect("ROLL_DUMPS_URL");
-        std::fs::write(expected, load(&url, name).await).unwrap();
+        // The dumps' definer, whom an empty server may not know.
+        let mut c = Conn::new(Opts::from_url(&url).unwrap()).await.unwrap();
+        c.query_drop("CREATE USER IF NOT EXISTS 'root'@'%'").await.unwrap();
+        c.query_drop("GRANT ALL ON *.* TO 'root'@'%' WITH GRANT OPTION").await.unwrap();
+        c.disconnect().await.unwrap();
+        // Every engine is one here, and the reference's user is of another host.
+        std::fs::write(expected, load(&url, name).await.replace("ENGINE=MyISAM", "ENGINE=InnoDB").replace("root`@`localhost", "root`@`%")).unwrap();
         return;
     }
     let server = ours::Server::start().await;
@@ -171,10 +192,11 @@ async fn check(name: &str) {
         return;
     }
     let was = std::fs::read_to_string(expected).unwrap_or_default();
-    let mut wrong = String::new();
-    for (a, b) in was.lines().zip(is.lines()).filter(|(a, b)| a != b).take(12) {
-        let _ = writeln!(wrong, "- {a}\n+ {b}");
-    }
+    let without = |a: &str, b: &str, sign: &str| -> String {
+        let there: std::collections::HashSet<&str> = b.lines().collect();
+        a.lines().filter(|l| !there.contains(l)).take(12).map(|l| format!("{sign} {l}\n")).collect()
+    };
+    let wrong = without(&was, &is, "-") + &without(&is, &was, "+");
     assert!(was == is, "{name}: MySQL's lines (-) and ours (+)\n{wrong}({} and {} lines)", was.lines().count(), is.lines().count());
 }
 

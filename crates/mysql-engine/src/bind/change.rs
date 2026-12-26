@@ -47,6 +47,13 @@ pub struct Insert {
     pub check: Option<ViewCheck>,
 }
 
+/// A row written into the partitions a statement names is to be in one of them.
+fn partition_check(t: &catalog::Table, first_slot: usize, only: Arc<[u32]>) -> ViewCheck {
+    let column = t.partitioning.as_ref().map(|p| p.column);
+    let at = t.columns.iter().position(|c| Some(c.id) == column).expect("a partitioned table has the column");
+    ViewCheck { partitions: Some((first_slot + at, only)), ..ViewCheck::default() }
+}
+
 /// What an INSERT names.
 struct Destination {
     table: Arc<catalog::Table>,
@@ -66,9 +73,10 @@ pub enum Source {
 impl Binder<'_> {
     pub fn insert(&mut self, i: &ast::Insert) -> Bound<Insert> {
         let Destination { table, alias, names, all, check } = self.insert_target(i)?;
-        if !i.partitions.is_empty() {
-            return Err(Error::new(1747, "PARTITION () clause on non partitioned table").into());
-        }
+        let check = match self.chosen(&table, &i.partitions)?.and_then(|c| c.only) {
+            Some(only) => Some(partition_check(&table, 0, only)),
+            None => check,
+        };
         let columns = match &i.columns {
             None => all,
             Some(list) => {
@@ -284,12 +292,14 @@ impl Binder<'_> {
             for (n, c) in changed.iter().enumerate() {
                 let t = &b.tables[c.table];
                 let check = c.view.and_then(|v| b.tables[v].merged.as_ref()).filter(|m| !m.check.is_empty())
-                    .map(|m| ViewCheck { view: format!("{}.{}", m.name.schema, m.name.name), on: m.check.clone(), subqueries: Arc::from([]) });
+                    .map(|m| ViewCheck { view: format!("{}.{}", m.name.schema, m.name.name), on: m.check.clone(), subqueries: Arc::from([]), partitions: None });
                 let place = t.first_slot;
                 let of = |i: &&mut Item| matches!(i, Item::Table { first_slot, .. } if *first_slot == place);
-                let Some(Item::Table { table, key_slot, lock, .. }) = f.items.iter_mut().find(of) else {
+                let Some(Item::Table { table, key_slot, lock, partitions, .. }) = f.items.iter_mut().find(of) else {
                     return Err(not_updatable(&t.alias, verb).into());
                 };
+                let only = partitions.as_ref().and_then(|p| p.only.clone());
+                let check = only.map(|o| partition_check(table, place, o)).or(check);
                 // A view's tables were locked with it, by their own names.
                 let alias = if c.view.is_some() { &table.name } else { &t.alias };
                 written.push((Name { schema: table.schema.clone(), name: table.name.clone() }, alias.clone()));
@@ -422,7 +432,7 @@ impl Binder<'_> {
         if self.settings.env.mode.strict && !i.ignore && table.columns.iter().zip(&names).any(bare) {
             return Err(Error::new(1423, format!("Field of view '{full}' underlying table doesn't have a default value")).into());
         }
-        let check = (!m.check.is_empty()).then(|| ViewCheck { view: full, on: m.check.clone(), subqueries });
+        let check = (!m.check.is_empty()).then(|| ViewCheck { view: full, on: m.check.clone(), subqueries, partitions: None });
         // The conditions are over the view's row, and there's only this table's.
         if check.is_some() && (all.len() > 1 || base.first_slot != 0) {
             return Err(Error::unsupported("INSERT through a join view WITH CHECK OPTION").into());

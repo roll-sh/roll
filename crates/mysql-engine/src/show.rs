@@ -298,7 +298,7 @@ impl Session {
 
     async fn table_named(&mut self, name: &ast::ObjectName) -> Result<Table> {
         match &*self.relation_named(&self.full_name(name)?).await? {
-            Relation::Table(t) => Ok((**t).clone()),
+            Relation::Table(t) => Ok(t.as_written().into_owned()),
             Relation::Made(t, _) => Ok((**t).clone()),
             Relation::View(v) => {
                 let t = self.view_table(v).await;
@@ -365,13 +365,20 @@ fn default(d: &DefaultValue) -> String {
 
 /// `SHOW CREATE TABLE`, byte for byte. `next` is what AUTO_INCREMENT gives next.
 pub fn create_table(t: &Table, next: u64) -> Result<String> {
+    let t = &*t.as_written();
     let mut lines = Vec::new();
     for c in &t.columns {
         let ty = c.ty.to_type()?;
         let mut l = format!("  {} {}", quoted(&c.name), ty.sql());
         let textual = ty.is_string() && !ty.is_binary() || matches!(ty.kind, Kind::Enum | Kind::Set);
-        if textual && !c.ty.inherited_collation && ty.collation.id() != t.collation {
-            let _ = write!(l, " CHARACTER SET {} COLLATE {}", ty.charset().name(), ty.collation.name());
+        // What was written is said always; the table's own only where the character set's name alone, or
+        // nothing, would mean another collation.
+        let (written, other) = (!c.ty.inherited_collation, ty.collation.id() != t.collation);
+        if textual && (written || other) {
+            let _ = write!(l, " CHARACTER SET {}", ty.charset().name());
+        }
+        if textual && (written || !ty.collation.is_default() || other && ty.charset() == Charset::Utf8mb4) {
+            let _ = write!(l, " COLLATE {}", ty.collation.name());
         }
         if let Some(g) = &c.generated {
             let _ = write!(l, " GENERATED ALWAYS AS ({}) {}", g.expr, if g.stored { "STORED" } else { "VIRTUAL" });
@@ -452,6 +459,9 @@ pub fn create_table(t: &Table, next: u64) -> Result<String> {
     }
     if !t.comment.is_empty() {
         let _ = write!(s, " COMMENT={}", string(&t.comment));
+    }
+    if let Some(p) = &t.partitioning {
+        s += &p.sql();
     }
     Ok(s)
 }
