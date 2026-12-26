@@ -140,6 +140,32 @@ async fn a_transaction_nobody_uses_ends() {
     assert_eq!(all(&begin(&db)).await, [(key(1), "b".into())]);
 }
 
+/// A statement may take longer than the limit without asking the store anything (SLEEP, a client that
+/// reads slowly), or wait for a lock: the time starts when it's over.
+#[tokio::test(start_paused = true)]
+async fn a_transaction_in_use_is_not_idle() {
+    let (_b, _s, db) = database(StoreOptions::default()).await;
+    let pass = async |minutes: u64| tokio::time::sleep(Duration::from_secs(minutes * 60)).await;
+    let tx = begin(&db);
+    insert(&tx, 1, "a").await.unwrap();
+    let (statement, nested) = (tx.in_use().unwrap(), tx.in_use().unwrap());
+    pass(30).await;
+    drop(nested);
+    pass(30).await;
+    // A wait for a lock is use too.
+    let other = db.begin(TxOptions { lock_wait: Duration::from_secs(86_400), ..Default::default() }).unwrap();
+    let waits = tokio::spawn(async move { insert(&other, 1, "b").await.map(|_| other) });
+    pass(30).await;
+    assert!(!waits.is_finished());
+    drop(statement);
+    // It has only just ended.
+    pass(5).await;
+    assert_eq!(tx.get(&key(1)).await.unwrap(), Some("a".into()));
+    pass(30).await;
+    assert!(matches!(tx.in_use(), Err(Error::Ended(_))));
+    waits.await.unwrap().unwrap();
+}
+
 #[tokio::test]
 async fn a_database_taken_over_is_gone_here() {
     let (bucket, _store, db) = database(StoreOptions::default()).await;

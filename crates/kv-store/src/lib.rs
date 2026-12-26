@@ -36,7 +36,7 @@ mod writes;
 pub use api::*;
 pub use cache::CacheStats;
 pub use db::{Counter, Db, Store, StoreStats};
-pub use tx::{Cursor, LockCursor, Tx};
+pub use tx::{Cursor, InUse, LockCursor, Tx};
 
 use bytes::Bytes;
 use std::sync::Arc;

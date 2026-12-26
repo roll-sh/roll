@@ -25,7 +25,9 @@ pub enum Error {
     /// back.
     #[error("the transaction is too large: more than {0} bytes of changes")]
     TooLarge(u64),
-    /// The transaction was ended from outside (idle for too long): rolled back, its locks gone.
+    /// The transaction was forgotten: nothing used it for [`StoreOptions::tx_idle`], and it was rolled
+    /// back, its locks gone. Never a deadlock, and nothing to try again unasked: the client believes
+    /// that it's still in it.
     #[error("the transaction was rolled back: {0}")]
     Ended(&'static str),
     /// The transaction was committed or rolled back before.
@@ -73,7 +75,8 @@ pub struct StoreOptions {
     /// The most locks the transactions of one database may hold together: rows, and stretches of an
     /// index. (A scan's locks at REPEATABLE READ are one stretch.) About 150 bytes each.
     pub max_locks: usize,
-    /// A transaction that nothing asked for this long is rolled back.
+    /// A transaction that nothing used for this long is rolled back. The time starts when the last
+    /// call and the last [`crate::InUse`] are over.
     pub tx_idle: Duration,
     /// Roughly how large a table gets in object storage. A database's first level gets eight times
     /// as large, each other one ten times the one before.
