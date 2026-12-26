@@ -145,6 +145,9 @@ pub struct Config {
     /// `ROLL_PREVIEWS_BROWSER_TASKS`, else 4).
     pub screenshot_slots: Option<usize>,
     pub browser_tasks: Option<usize>,
+    /// How many flows' runs go at once, every preview's (`None`: `ROLL_PREVIEWS_FLOW_SLOTS`, else
+    /// by this node's cores).
+    pub flow_slots: Option<usize>,
 }
 
 impl Default for Config {
@@ -166,6 +169,7 @@ impl Default for Config {
             web_url: None,
             screenshot_slots: None,
             browser_tasks: None,
+            flow_slots: None,
         }
     }
 }
@@ -474,6 +478,7 @@ impl Engine {
         leader: Box<dyn Fn() -> bool + Send + Sync>,
     ) -> Arc<Engine> {
         let (shooting, browsing) = (cfg.screenshot_slots.unwrap_or_else(screenshot_slots), cfg.browser_tasks.unwrap_or_else(browser_task_slots));
+        let flowing = cfg.flow_slots.unwrap_or_else(flow_slots);
         let engine = Arc::new_cyclic(|me: &std::sync::Weak<Engine>| Engine {
             cfg,
             store,
@@ -515,7 +520,7 @@ impl Engine {
             shooting: Arc::new(tokio::sync::Semaphore::new(shooting.max(1))),
             browsing: Arc::new(tokio::sync::Semaphore::new(browsing.max(1))),
             browsing_projects: Mutex::new(HashMap::new()),
-            flowing: Arc::new(tokio::sync::Semaphore::new(flow_slots())),
+            flowing: Arc::new(tokio::sync::Semaphore::new(flowing.max(1))),
             egress_told: Mutex::new(HashMap::new()),
             git_reporting: Mutex::new(HashMap::new()),
             budget_turns: Mutex::new(HashMap::new()),

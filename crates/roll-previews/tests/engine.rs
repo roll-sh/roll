@@ -5741,7 +5741,8 @@ async fn a_flows_writes_never_reach_the_data_the_next_run_starts_from() {
 #[tokio::test]
 async fn a_flow_replays_in_each_engine_the_project_asks_for_and_fails_there_by_name() {
     use roll_previews::flows::{EngineRun, FlowFailure, FlowState};
-    let e = env(json!({ "enabled": true, "visual_review": "required", "checks": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    // Places for runs side by side, whatever this machine's cores.
+    let e = env_with_config(json!({ "enabled": true, "visual_review": "required", "checks": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }), |c| c.flow_slots = Some(4));
     let (id, live, found) = flow_on_runtime(&e, "chg_eng").await;
     let base = e.engine.store.rows(Some(&e.project)).unwrap().into_iter().find(|r| r.change_id.is_none()).unwrap();
     let has = |pv: &str, page: &str| e.engine.store.page_checks(pv).unwrap().iter().any(|p| p.path == page);
@@ -5756,10 +5757,10 @@ async fn a_flow_replays_in_each_engine_the_project_asks_for_and_fails_there_by_n
     found.lock().clear();
     e.apps.page_report.lock().insert("flow:checkout.1@firefox".into(), failed_at_1("click #add: nothing matched", false));
     e.apps.flows_peak.store(0, Ordering::SeqCst);
-    e.apps.flow_ms.store(50, Ordering::SeqCst);
+    e.apps.flows_together.store(2, Ordering::SeqCst);
     e.code.edit("chg_eng", |c| c.head = "cs_eng2".into());
     passes_until(&e, "the change's flows replayed", || shot_at(&e, &id, "cs_eng2")).await;
-    e.apps.flow_ms.store(0, Ordering::SeqCst);
+    e.apps.flows_together.store(0, Ordering::SeqCst);
     assert_eq!(e.apps.flows_peak.load(Ordering::SeqCst), 2, "Firefox's run beside Chromium's, not after it");
     let web = e.engine.store.services(&id).unwrap()[0].name.clone();
     let runs: Vec<(String, Option<String>)> = e.apps.flow_runs.lock().iter().filter(|(p, ..)| *p == id).map(|(_, svc, eng, _)| (svc.clone(), eng.clone())).collect();
@@ -6344,7 +6345,8 @@ async fn a_leftover_flows_copy_is_found_where_its_product_made_it() {
 #[tokio::test]
 async fn a_project_at_its_flow_limits_gets_every_checkpoint_taken() {
     use roll_previews::flows::{FlowState, FlowStep::*, MAX_CHECKPOINTS, MAX_FLOW_PAGES, MAX_FLOW_RUNS, RUN_PAGES};
-    let e = env(json!({ "enabled": true, "visual_review": "required", "checks": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    // Places for runs side by side, whatever this machine's cores.
+    let e = env_with_config(json!({ "enabled": true, "visual_review": "required", "checks": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }), |c| c.flow_slots = Some(4));
     *e.apps.shot.lock() = Some(grey(0));
     // A change to the repo of the service its flows are on (the first, api), on copies: replayed
     // at each push, side by side.
@@ -6381,13 +6383,13 @@ async fn a_project_at_its_flow_limits_gets_every_checkpoint_taken() {
     let every: Vec<String> = names.iter().flat_map(|n| (1..=MAX_CHECKPOINTS).map(move |k| format!("flow:{n}.{k}"))).collect();
     let taken = |id: &str| e.engine.store.page_checks(id).unwrap().into_iter().filter(|p| p.path.starts_with("flow:")).map(|p| p.path).collect::<Vec<_>>();
     passes_until(&e, "main's checkpoints", || taken(&base.id).len() == every.len()).await;
-    // Each run takes a moment, so the runs side by side are seen.
+    // A run goes on once another is going beside it, so the runs side by side are seen.
     let asked = e.apps.flow_runs.lock().len();
     e.apps.flows_peak.store(0, Ordering::SeqCst);
-    e.apps.flow_ms.store(50, Ordering::SeqCst);
+    e.apps.flows_together.store(2, Ordering::SeqCst);
     e.code.edit("chg_lim", |c| c.head = "cs_lim2".into());
     passes_until(&e, "the change's checkpoints", || shot_at(&e, &chg().id, "cs_lim2")).await;
-    e.apps.flow_ms.store(0, Ordering::SeqCst);
+    e.apps.flows_together.store(0, Ordering::SeqCst);
     let web = e.engine.store.services(&chg().id).unwrap()[0].name.clone();
     let mut runs: Vec<(String, Vec<String>)> = e.apps.flow_runs.lock()[asked..].iter().filter(|(p, ..)| *p == chg().id).map(|(_, svc, _, names)| (svc.clone(), names.clone())).collect();
     runs.sort();
