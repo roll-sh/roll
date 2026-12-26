@@ -76,6 +76,7 @@ impl Privileges {
     pub const CREATE_TEMPORARY: Privileges = Privileges(1 << 15);
     pub const LOCK_TABLES: Privileges = Privileges(1 << 16);
     pub const EXECUTE: Privileges = Privileges(1 << 17);
+    #[cfg(test)]
     pub const REPLICATION: Privileges = Privileges(1 << 18 | 1 << 19);
     pub const REPLICATION_SLAVE: Privileges = Privileges(1 << 18);
     pub const CREATE_VIEW: Privileges = Privileges(1 << 20);

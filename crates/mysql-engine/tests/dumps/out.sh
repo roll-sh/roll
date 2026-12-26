@@ -36,6 +36,8 @@ for tool in ${@:-mysqldump-8.4 mysqldump-8.4-tab mysqldump-8.0 mysqldump-5.7 mar
   answers "mysql://root:secret@127.0.0.1:$OURS" "$T/ours.txt"; answers "mysql://root@127.0.0.1:$REAL" "$T/real.txt"
   # A table's own collation is said of a column with its character set once it came out of a dump: MySQL's do that too.
   sed -i 's/ CHARACTER SET utf8mb4 COLLATE/ COLLATE/g' "$T/ours.txt" "$T/real.txt"
+  # mydumper writes its own sql_mode and time zone before every program, not the program's.
+  [ $tool = mydumper ] && sed -i -E 's/ [A-Z_,]*NO_ENGINE_SUBSTITUTION \|( (SYSTEM|\+00:00) \|)?/ its own |/' "$T/ours.txt" "$T/real.txt"
   if diff "$T/ours.txt" "$T/real.txt" > "$T/diff.txt"; then echo "== $tool: the same"; else echo "== $tool: DIFFERENT (<ours, >what the real one has)"; cut -c1-400 "$T/diff.txt" | head -40; fi
 done
 echo "$T"
