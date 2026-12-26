@@ -4,9 +4,10 @@ use crate::budget::{Budget, Hold, Share, Who};
 use crate::control::{self, Order};
 use crate::db::Error;
 use crate::wire::{FRAME, MAX_ROW};
+use crate::worker::READY;
 use crate::{Limits, MARK};
 use std::ffi::OsString;
-use std::io;
+use std::io::{self, Read};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -248,11 +249,23 @@ impl Nursery {
     fn start(cfg: &Config, running: Arc<AtomicUsize>) -> io::Result<Self> {
         let (orders, theirs) = pair(Duration::from_secs(2))?;
         let mut command = Command::new(&cfg.program.path);
-        command.args(&cfg.program.args).env_clear().env(MARK, cfg.limits.format()).stdin(Stdio::from(OwnedFd::from(theirs))).stdout(Stdio::null()).stderr(Stdio::null());
+        // (mimalloc, which rolld has, maps its first gigabyte at once, and the system counts it whether it's used or not. What the
+        // worker's own code takes out of that would be bounded by nothing.)
+        command.args(&cfg.program.args).env_clear().env(MARK, cfg.limits.format()).env("MIMALLOC_ARENA_EAGER_COMMIT", "0").stdin(Stdio::from(OwnedFd::from(theirs))).stdout(Stdio::null()).stderr(Stdio::null());
         std::os::unix::process::CommandExt::arg0(&mut command, "roll-sqlite-workers");
         let child = command.spawn()?;
         running.fetch_add(1, Ordering::Relaxed);
-        Ok(Nursery { orders, pid: child.id(), child: Some(child), running })
+        let mut nursery = Nursery { orders, pid: child.id(), child: Some(child), running };
+        nursery.orders.set_read_timeout(Some(READY_IN))?;
+        let said = line(&nursery.orders).map_err(|e| io::Error::other(format!("it wasn't ready within {} s ({e})", READY_IN.as_secs())))?;
+        match said.as_str() {
+            READY => Ok(nursery),
+            "" => {
+                let ended = nursery.child.as_mut().map(Child::wait).transpose()?;
+                Err(io::Error::other(format!("it ended before it was ready ({})", ended.map_or_else(String::new, |s| s.to_string()))))
+            }
+            why => Err(io::Error::other(why)),
+        }
     }
 
     fn fork(self: Arc<Self>, id: u64) -> io::Result<Worker> {
@@ -262,6 +275,18 @@ impl Nursery {
         self.running.fetch_add(1, Ordering::Relaxed);
         Ok(Worker { id, orders, nursery: self, dead: AtomicBool::new(false), slot: None })
     }
+}
+
+/// How long a nursery may take until it has tried out a worker.
+const READY_IN: Duration = Duration::from_secs(20);
+
+/// A line that the nursery or a worker says, or nothing if it ends.
+fn line(mut from: &UnixStream) -> io::Result<String> {
+    let (mut line, mut byte) = (vec![], [0]);
+    while line.len() < 500 && from.read(&mut byte)? == 1 && byte[0] != b'\n' {
+        line.push(byte[0]);
+    }
+    Ok(String::from_utf8_lossy(&line).into_owned())
 }
 
 /// Two ends of a socket; what's sent from the first waits for room for so long.
@@ -308,7 +333,17 @@ impl Worker {
 
     /// End it, now. Nothing it says counts any more.
     pub fn kill(&self) {
-        if !self.dead.swap(true, Ordering::Relaxed) && control::send(&self.nursery.orders, Order::End { id: self.id }, None).is_err() {
+        if self.dead.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        // (It says something only if it couldn't begin.)
+        if self.orders.set_nonblocking(true).is_ok()
+            && let Ok(why) = line(&self.orders)
+            && !why.is_empty()
+        {
+            tracing::error!(why, "a worker of SQLite's ended before it began");
+        }
+        if control::send(&self.nursery.orders, Order::End { id: self.id }, None).is_err() {
             // The nursery is gone, or as good as: its workers go with it, this one for certain. (It isn't reaped before it's dropped,
             // so the number is still its own.)
             unsafe { libc::kill(self.nursery.pid as libc::pid_t, libc::SIGKILL) };

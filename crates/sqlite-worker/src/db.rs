@@ -47,8 +47,8 @@ pub enum Error {
     /// database, maybe with it. Never a reason to do the same again without looking.
     #[error("the last changes weren't confirmed by object storage: whether they are kept isn't known, so look before you make them again")]
     Unsure,
-    /// (What went wrong is for roll's log, not for clients: see [`Error::source`](std::error::Error::source).)
-    #[error("the database can't be started right now: try again in a moment")]
+    /// No statement of any database runs here until that is put right.
+    #[error("the database can't be started on this node: SQLite's process doesn't run: {0}")]
     Start(#[source] io::Error),
     #[error("{}", say(.0))]
     Storage(#[source] store::Error),
