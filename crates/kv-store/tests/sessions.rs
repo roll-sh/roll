@@ -85,8 +85,10 @@ impl Session<'_> {
         self.done.seen.push((self.done.changes.clone(), seen));
     }
 
+    /// Every other time one of a few that everybody wants.
     fn key(&mut self) -> Bytes {
-        row(self.prefix, self.rng.gen_range(0..KEYS))
+        let n = if self.rng.gen_bool(0.5) { self.rng.gen_range(0..12) * 20 + 3 } else { self.rng.gen_range(0..KEYS) };
+        row(self.prefix, n)
     }
 
     fn range(&mut self) -> KeyRange {
@@ -221,18 +223,20 @@ async fn session(w: Arc<World>, seed: u64, transactions: u32) {
     }
 }
 
-/// TRUNCATE TABLE, now and then, with a few rows for the new one.
+/// TRUNCATE TABLE, now and then: at once, so that merges of its rows are still under way, or with
+/// rows for the new one.
 async fn truncate(w: Arc<World>, seed: u64) {
     let mut rng = StdRng::seed_from_u64(seed);
     while !w.over.load(SeqCst) {
-        sleep(Duration::from_millis(rng.gen_range(200..3000))).await;
+        sleep(Duration::from_millis(rng.gen_range(100..1500))).await;
         let tx = w.db.begin(TxOptions::default()).unwrap();
         let mut done = Committed::default();
         let work = async {
             tx.lock_table(TABLE, TableLock::Exclusive, OnLocked::Wait).await?;
             let old = *w.prefix.lock().unwrap();
             tx.drop_range(&Span::prefix(vec![old]))?;
-            for n in (0..KEYS).step_by(3) {
+            let rows = if rng.gen_bool(0.6) { 0 } else { KEYS };
+            for n in (0..rows).step_by(3) {
                 let v = Bytes::from(vec![n as u8; 200]);
                 tx.load(row(old + 1, n), Some(v.clone())).await?;
                 done.changes.insert(row(old + 1, n), Some(v));
@@ -337,10 +341,11 @@ async fn compare(db: &Db, want: &Map, dropped: &[Span], wrong: &mut Vec<&'static
 async fn run(seed: u64) -> Vec<&'static str> {
     let dir = tempfile::tempdir().unwrap();
     let ms = Duration::from_millis;
-    let bucket = Bucket::new(seed, Faults { latency: ms(4), jitter: ms(3), ..Default::default() });
+    let bucket = Bucket::new(seed, Faults { latency: ms(6), jitter: ms(5), ..Default::default() });
     let options = StoreOptions {
         // Everything as on a node, but a few hundred times smaller.
-        cache_bytes: 60 << 10,
+        // Every other seed reads each block from storage each time.
+        cache_bytes: if seed % 2 == 0 { 0 } else { 60 << 10 },
         memtable_bytes: 8 << 10,
         tx_memory: 5 << 10,
         spill_dir: Some(dir.path().into()),
@@ -353,7 +358,7 @@ async fn run(seed: u64) -> Vec<&'static str> {
     let (_, store) = node(&bucket, options.clone()).await;
     // Databases of one node share its turns to merge. Crowded ones, and some with one session, whose
     // large transactions come one after the other: (sessions, transactions of each, churn).
-    let kinds = [(5, 40, 5), (5, 40, 5), (1, 120, 60), (2, 60, 30)];
+    let kinds = [(5, 40, 5), (5, 40, 5), (1, 100, 60), (1, 100, 60), (1, 100, 40), (2, 50, 30)];
     let mut worlds = Vec::new();
     for (n, (_, _, churn)) in kinds.into_iter().enumerate() {
         let id = format!("mysql/{n}");
@@ -365,7 +370,7 @@ async fn run(seed: u64) -> Vec<&'static str> {
         let (bucket, mut rng) = (bucket.clone(), StdRng::seed_from_u64(seed));
         async move {
             loop {
-                bucket.faults.lock().speed = [0, 0, 30_000, 200_000][rng.gen_range(0..4)];
+                bucket.faults.lock().speed = [0, 8_000, 30_000, 200_000][rng.gen_range(0..4)];
                 sleep(ms(rng.gen_range(50..800))).await;
             }
         }
