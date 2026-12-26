@@ -896,7 +896,7 @@ impl Binder<'_, '_> {
         // Through an updatable view, the view's column defaults apply first.
         let with_defaults = view
             .as_ref()
-            .and_then(|v| super::views::with_view_defaults(s, &v.view));
+            .and_then(|v| super::views::with_view_defaults(s, &v.view, &self.view_defaults(v, true)));
         // (The columns that takes, after those given, are not the statement's to have a right on.)
         let defaulted = with_defaults.as_ref().map_or(0, |n| {
             let width = |s: &pb::InsertStmt| match s.select_stmt.as_deref().and_then(inner) {
@@ -2107,6 +2107,22 @@ impl Binder<'_, '_> {
                 }
                 _ => self.in_clause(Clause::UpdateSet, |b| b.bind_expr(val))?,
             };
+            // (DEFAULT is the relation's that is named: a view's column has its own default or
+            // none, whatever the column under it has. rewriteTargetListIU, before the view is
+            // written through.)
+            let e = match view {
+                Some(v) if matches!(e, Expr::Default(_)) && rt.indirection.is_empty() => {
+                    let k = v.view.columns.iter().position(|x| x.0 == rt.name);
+                    match k.and_then(|k| self.view_defaults(v, false).swap_remove(k)) {
+                        Some(d) => {
+                            let d = ast::parse_expr(&d)?;
+                            self.in_clause(Clause::UpdateSet, |b| b.bind_expr(&d))?
+                        }
+                        None => Expr::null(DataType::Unknown),
+                    }
+                }
+                _ => e,
+            };
             let is_default = matches!(e, Expr::Default(_));
             if c.generated.is_some() && !is_default {
                 return Err(Error::new(
@@ -2830,6 +2846,7 @@ impl Binder<'_, '_> {
                                 ..Default::default()
                             },
                             &v.view,
+                            &self.view_defaults(v, true),
                         )
                         && let Some(NodeEnum::SelectStmt(sel)) =
                             ns.select_stmt.as_deref().and_then(inner)

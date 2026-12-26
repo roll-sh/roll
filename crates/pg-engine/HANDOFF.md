@@ -49644,3 +49644,10 @@ name meant the type of whoever used it; and since a369-0g3 builds an index with 
 VIEW with such a cast failed. The binder looks every named type up through `Binder::named_type`, which notes it: use it, not
 `resolve_type_name`, for a type a statement names. A definition stored before stays as it is until it is made again:
 `tools/damaged-tables.sql` lists them ("names"). Not covered: an array type by its own name (`_xw`), a regoper literal. Golden `a369_type_names`.
+
+## DEFAULT through a view is the view's (agent 371, cand/a371-8, 2026-12-26)
+
+`UPDATE view SET v = DEFAULT` wrote the table's default (and ran its function); 18.6 writes the view column's own, or NULL (rewriteTargetListIU asks build_column_default of the relation that is named, before
+the view is written through). The same in INSERT .. ON CONFLICT DO UPDATE and MERGE .. UPDATE. Found by the farm's `owners` area (F393 and seven more). `Binder::view_defaults`: the view's default, else that of the
+column's domain (also for an INSERT, which took the table's there); for an INSERT each view under it is asked in turn, then the table. A generated or GENERATED ALWAYS column can't be set to DEFAULT
+through a view, as in 18.6. Golden `a371_view_set_default`.

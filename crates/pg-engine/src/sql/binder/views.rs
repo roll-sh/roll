@@ -541,8 +541,9 @@ impl Binder<'_, '_> {
 
 /// An INSERT ... VALUES on a view with column defaults, as `rewriteTargetListIU` makes it:
 /// DEFAULT items and the columns not given take the view's defaults. None: no change.
-pub(crate) fn with_view_defaults(s: &pb::InsertStmt, v: &ViewDef) -> Option<pb::InsertStmt> {
-    if v.defaults.iter().all(Option::is_none) {
+/// `defaults`: `Binder::view_defaults`.
+pub(crate) fn with_view_defaults(s: &pb::InsertStmt, v: &ViewDef, defaults: &[Option<String>]) -> Option<pb::InsertStmt> {
+    if defaults.iter().all(Option::is_none) {
         return None;
     }
     let sel = match s.select_stmt.as_deref().and_then(inner) {
@@ -572,7 +573,7 @@ pub(crate) fn with_view_defaults(s: &pb::InsertStmt, v: &ViewDef) -> Option<pb::
             .unzip()
     };
     let default = |k: usize| {
-        v.defaults
+        defaults
             .get(k)
             .cloned()
             .flatten()
@@ -637,6 +638,32 @@ impl Binder<'_, '_> {
                             && x.tgtype & e != 0
                     })
                 })
+    }
+
+    /// What view `vb`'s columns take by default (build_column_default at the view): the view's own,
+    /// else that of the column's domain. Not that of the column under it, but for an INSERT: a
+    /// column it leaves out is left out of the relation under the view, where, if that is a view,
+    /// the same is asked again.
+    pub(crate) fn view_defaults(&self, vb: &ViewBase, insert: bool) -> Vec<Option<String>> {
+        let default = |k: usize| {
+            let own = |view: &ViewDef, k: usize| view.defaults.get(k).cloned().flatten();
+            if let Some(d) = own(&vb.view, k) {
+                return Some(d);
+            }
+            let column = vb.cols.get(k).and_then(|c| vb.base.columns.get(c.base?));
+            if let Some(d) = column.and_then(|c| self.cat.domains.get(&c.domain?)?.default.clone()) {
+                return Some(d);
+            }
+            let mut k = k;
+            for (i, (_, under, _)) in vb.layers.iter().enumerate().take_while(|_| insert) {
+                k = under.get(k).copied().flatten()?;
+                if let Some(d) = own(&vb.layers.get(i + 1)?.0, k) {
+                    return Some(d);
+                }
+            }
+            None
+        };
+        (0..vb.view.columns.len()).map(default).collect()
     }
 
     /// Whose rights a view's query has: its owner's, or with security_invoker its invoker's.
