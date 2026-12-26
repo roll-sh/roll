@@ -642,6 +642,8 @@ its threshold, 5xx answers by product, the services' last events and the stopped
 It needs only the deploy role's rights, so it also runs from GitHub: Actions → deploy → Run
 workflow on `main` with `diagnose` checked. A failed deploy prints the same, from its own start,
 before it rolls back.
+It also lists the requests that took over the latency alarm's limit by route (patterns only: these
+logs are public), the most time spent first.
 
 `BAKE_SECONDS` changes the bake. To go back to an older build through the same canary, run the
 workflow by hand with that commit's tag.
