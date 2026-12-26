@@ -91,6 +91,9 @@ The product should feel alive: dots react to the cursor and the marks "think". E
   4. The mark plays `success`.
 - **Rules for every animation:**
   - Use canvas plus `requestAnimationFrame` for anything with more than a handful of moving parts, and CSS for simple fades (`.rise`).
+  - A canvas draws through `useDrawing` (an engine through `drawing`, a pattern through `tiled`) from
+    `@roll/brand`, never in a bare `useEffect`: a browser can refuse a canvas, and an effect that
+    throws takes the whole page with it.
   - Pause offscreen with IntersectionObserver.
   - Use `useReducedMotion()`. When it is on, render the static final frame, but still reflect state changes.
   - Resolve CSS colours through `resolveColor` (Tailwind v4 emits oklch). Engines cache colours, so call `setOptions` when the theme changes.

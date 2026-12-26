@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, type CSSProperties } from "react";
 import { resolveColor } from "./color";
+import { useDrawing } from "./drawing";
 import { colors } from "./tokens";
 import { useReducedMotion } from "./use-reduced-motion";
 
@@ -41,7 +42,7 @@ export function DotField({
     wakeRef.current();
   }, [mode]);
 
-  useEffect(() => {
+  useDrawing((guard) => {
     const canvas = canvasRef.current;
     const ctx = canvas?.getContext("2d");
     if (!canvas || !ctx) return;
@@ -68,7 +69,7 @@ export function DotField({
       if (reducedMotion) draw(0);
     };
 
-    const draw = (ms: number) => {
+    const draw = guard((ms: number) => {
       const t = ms / 1000;
       if (++frame % 60 === 0) ink = resolveColor(getComputedStyle(canvas).color);
       pointer.s += ((pointer.active ? 1 : 0) - pointer.s) * 0.08;
@@ -133,12 +134,12 @@ export function DotField({
         return;
       }
       raf = requestAnimationFrame(draw);
-    };
-    const wake = () => {
+    });
+    const wake = guard(() => {
       if (raf || !visible || reducedMotion) return;
       ink = resolveColor(getComputedStyle(canvas).color);
       raf = requestAnimationFrame(draw);
-    };
+    });
     wakeRef.current = wake;
 
     const onMove = (e: PointerEvent) => {
