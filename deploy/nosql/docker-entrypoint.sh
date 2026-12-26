@@ -3,7 +3,7 @@
 # environment and cassandra.yaml, scylladb/scylla's command line and scylla.yaml) and starts
 # rolld in single mode with the equivalent settings. docs/nosql/local-dev.md has the table.
 #
-# - Anything that is not a flag runs as a command: `docker run roll/nosql cqlsh <host>`.
+# - Anything that is not a flag runs as a command: `docker run ghcr.io/roll-sh/roll-nosql cqlsh <host>`.
 # - `cassandra [-f] [-R]` (the Cassandra image's command) selects the cassandra dialect.
 # - ROLL_NOSQL_DIALECT=scylla|cassandra picks the dialect. Otherwise it is scylla when a
 #   ScyllaDB flag (or SCYLLA_* variable, or /etc/scylla/scylla.yaml) is given, cassandra when a

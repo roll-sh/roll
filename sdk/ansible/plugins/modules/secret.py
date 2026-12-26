@@ -15,8 +15,9 @@ description:
   - Idempotent. Setting the value a key already has writes nothing, and deleting a key that isn't
     there is no change. A key that only shows through a base or an import isn't the folder's own.
   - Never returns the value. O(value) and the credentials are C(no_log).
-  - Built on the Python client C(roll_secrets) (C(pip install roll-secrets)), which must be
-    installed on the host the module runs on (usually C(localhost) with C(delegate_to)).
+  - Built on the Python client C(roll_secrets), which must be installed on the host the module runs
+    on (usually C(localhost) with C(delegate_to)), from a clone of roll's repository
+    (C(pip install ./sdk/python/roll_secrets)).
   - In a protected environment a write needs an approved change request; the module fails with
     roll's C(approval_required) instead.
 version_added: 0.1.0
@@ -176,7 +177,7 @@ def main():
         supports_check_mode=True,
     )
     if not HAS_ROLL_SECRETS:
-        module.fail_json(msg=missing_required_lib("roll-secrets"), exception=ROLL_SECRETS_IMPORT_ERROR)
+        module.fail_json(msg=missing_required_lib("roll_secrets", url="https://github.com/roll-sh/roll/tree/main/sdk/python/roll_secrets"), exception=ROLL_SECRETS_IMPORT_ERROR)
     p = module.params
     result, error = None, None
     try:

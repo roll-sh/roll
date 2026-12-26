@@ -8188,7 +8188,8 @@ Until 2026-12 the check rules were `github`'s keys (`github.screenshot`). Those 
     name alone proves nothing (`engine.rs::the_teams_snapshots_join_the_visual_review`,
     `scripts/preview-apps.sh`'s snapshot step):
 
-    `@roll/previews` (`packages/previews`, no dependencies) does both for a team's tests:
+    `@roll/previews` (`packages/previews`, no dependencies; not published yet, its README says how
+    to install it from this repository) does both for a team's tests:
     `bypass(page, baseURL)` sets the project's secret on the preview's own origin only (a header
     set for the whole browser a page could send anywhere), or with `{ oidc: true }` CI's own
     token ("By CI's own OIDC token instead", above), `snapshot(page, name)` sends the

@@ -91,7 +91,7 @@ roll nosql branch app-prod --name pr-482 --schema-only             # schema and 
 
 ## Local development and CI
 
-- **Docker image.** `roll/nosql` is a drop-in for `cassandra:5.0` and `scylladb/scylla`:
+- **Docker image.** `ghcr.io/roll-sh/roll-nosql` is a drop-in for `cassandra:5.0` and `scylladb/scylla`:
   - It starts in well under a second. Cassandra takes about 30 s and ScyllaDB about 10 s.
   - It listens on 9042, 19042, 8000 (Alternator) and 10000 (REST).
   - It honours the images' environment variables (`CASSANDRA_CLUSTER_NAME`, `CASSANDRA_DC`,

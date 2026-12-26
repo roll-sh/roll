@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Check, Copy } from "lucide-react";
 import { apiHost } from "@/lib/agents-load";
+import { sourceOf } from "@/lib/own-stars";
 import { ROLL_API } from "@/lib/roll-api";
 import { useOpenCard } from "../open";
 import { useCopied } from "../top-row";
@@ -43,7 +44,7 @@ export function Ways({ of = Object.keys(ways) as Way[] }: { of?: readonly Way[] 
   const [way, pick] = useState<Way>(of[0]);
   const [copied, copy] = useCopied();
   const note = way === "Any language" ? "#" : "//";
-  const code = `${note} ROLL_TASKS_URL=${addressOf(base)}\n${note} ROLL_TASKS_TOKEN=an API key ${can.manage && can.contents ? "from Settings" : "an admin makes in Settings"}\n${ways[way]}`;
+  const code = `${note} ROLL_TASKS_URL=${addressOf(base)}\n${note} ROLL_TASKS_TOKEN=an API key ${can.manage && can.contents ? "from Settings" : "an admin makes in Settings"}\n${way === "Any language" ? "" : `// Not published yet, install it from ${sourceOf("packages/tasks")}\n`}${ways[way]}`;
   return (
     <div className="tk-ways">
       {of.length > 1 && (

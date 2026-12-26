@@ -9,7 +9,29 @@ roll search's clusters, API keys and snapshot repositories
 code"): tokens, machine clients, roll's token policy, the MCP gateway's upstreams, and a data
 source that asks roll's evaluator for a decision so a plan can assert it.
 
+## Install
+
+The provider isn't published yet. Build it from this repository, with Go 1.25 or later, into the
+folder where Terraform looks for local providers (on macOS and Linux):
+
+```sh
+git clone --depth 1 https://github.com/roll-sh/roll
+cd roll/sdk/terraform-provider-roll
+go build -o ~/.terraform.d/plugins/registry.terraform.io/roll-sh/roll/0.1.0/$(go env GOOS)_$(go env GOARCH)/terraform-provider-roll_v0.1.0 .
+```
+
+## Use
+
 ```hcl
+terraform {
+  required_providers {
+    roll = {
+      source  = "roll-sh/roll"
+      version = "0.1.0"
+    }
+  }
+}
+
 provider "roll" {
   # Or ROLL_API_URL, ROLL_TOKEN and ROLL_PROJECT, as the CLI reads them.
   api_url = "https://api.roll.example"

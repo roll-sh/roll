@@ -5,7 +5,20 @@ A client for roll secrets (docs/secrets.md, "Consumption"), with the same surfac
 key only this process holds, if asked), the digest that moves when the values would, a watch
 that follows it and renews dynamic leases, one key's record, stored value and TOTP code, one
 key's writes, and the project's encryption keys (transit). Java 17 and the JDK only
-(`java.net.http`, `javax.crypto`); Maven coordinates `sh.roll:roll-secrets`.
+(`java.net.http`, `javax.crypto`).
+
+## Install
+
+The package isn't published yet. Install it from this repository:
+
+```sh
+git clone --depth 1 https://github.com/roll-sh/roll
+mvn -f roll/sdk/java/secrets/pom.xml install -DskipTests
+```
+
+It's in your local Maven repository then, as `sh.roll:roll-secrets:0.1.0`.
+
+## Use
 
 The token is one of: a roll token (`rlt_…`) with a rule on the project, a workload identity's
 login (`ROLL_IDENTITY`), the operator token, or a person's own sign-in (a connection they signed in
