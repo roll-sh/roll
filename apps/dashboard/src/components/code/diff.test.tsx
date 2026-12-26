@@ -13,9 +13,9 @@ import { selectionLabel, type LineSelection } from "@/lib/review";
 // PATCH (fixtures): ctx 1/1 "const a = 1;", del old 2 "const b = 2;", add new 2 "const b = 3;",
 // add new 3 "const c = 4;", ctx 3/4 "export { a };".
 
-/** The diff row whose code cell reads `text`. */
+/** The diff row whose code cell reads `text`, coloured by now or not. */
 function row(text: string) {
-  const cell = screen.getAllByText(text).find((el) => el.closest("tr"));
+  const cell = [...document.querySelectorAll("[data-l]")].find((el) => el.textContent === text);
   return cell!.closest("tr")!;
 }
 
