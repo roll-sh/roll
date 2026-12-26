@@ -422,6 +422,8 @@ impl Rights {
                         AlterAction::AddForeignKey(f) => a.parent(&f.references.table, &n)?,
                         // Rows go, or change places with another table's.
                         AlterAction::DropPartitions(_) | AlterAction::Partitions { what: PartitionTask::Truncate, .. } => self.on_shared(&n, P::DROP)?,
+                        AlterAction::Partitions { what: PartitionTask::Check, .. } => self.on_shared(&n, P::SELECT)?,
+                        AlterAction::Partitions { what: PartitionTask::Analyze | PartitionTask::Optimize | PartitionTask::Repair, .. } => self.on_shared(&n, P::SELECT | P::INSERT)?,
                         AlterAction::ExchangePartition { table, .. } => {
                             let both = P::ALTER | P::INSERT | P::CREATE | P::DROP;
                             self.on_shared(&n, both)?;
@@ -505,6 +507,7 @@ impl Rights {
                 }
                 _ => Ok(()),
             },
+            S::LockInstance | S::UnlockInstance => self.server("BACKUP_ADMIN"),
             S::LockTables(list) => list.iter().try_for_each(|l| {
                 a.in_schema(&l.table, P::LOCK_TABLES)?;
                 a.shared(&l.table, P::SELECT).map(|_| ())
@@ -617,6 +620,8 @@ impl Rights {
             Some(Scope::PersistOnly) if !(self.dynamic("SYSTEM_VARIABLES_ADMIN") && self.dynamic("PERSIST_RO_VARIABLES_ADMIN")) => {
                 Err(Error::new(3630, "Access denied; you need SYSTEM_VARIABLES_ADMIN and PERSIST_RO_VARIABLES_ADMIN privileges for this operation"))
             }
+            // A dump's `SET @@GLOBAL.gtid_purged`, which changes nothing here.
+            Some(Scope::Global) if crate::vars::is_taken(name) && self.dynamic("SESSION_VARIABLES_ADMIN") => Ok(()),
             Some(Scope::Global | Scope::Persist | Scope::PersistOnly) => self.server("SUPER or SYSTEM_VARIABLES_ADMIN"),
             _ => match GUARDED.iter().position(|g| g.eq_ignore_ascii_case(name)) {
                 Some(at) if at < 5 => self.server("SUPER, SYSTEM_VARIABLES_ADMIN or SESSION_VARIABLES_ADMIN"),

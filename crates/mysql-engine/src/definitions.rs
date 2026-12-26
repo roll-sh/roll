@@ -54,7 +54,10 @@ impl Session {
             S::AlterView(v) => self.create_view(v, true).await?,
             S::AlterTable(a) => {
                 let copied = deep(self.alter_table(a)).await?;
-                let info = format!("Records: {copied}  Duplicates: 0  Warnings: {}", self.warnings.count);
+                let info = match &a.actions[..] {
+                    [ast::AlterAction::ExchangePartition { .. } | ast::AlterAction::Partitions { what: ast::PartitionTask::Truncate, .. }] => String::new(),
+                    _ => format!("Records: {copied}  Duplicates: 0  Warnings: {}", self.warnings.count),
+                };
                 return Ok(Done { affected_rows: copied, info, ..self.done(more) });
             }
             _ => {
@@ -109,6 +112,10 @@ impl Session {
     /// 1831 for the index added last when another is just like it.
     fn warn_of_twins(&mut self, t: &Table) {
         let Some((new, others)) = t.indexes.split_last() else { return };
+        self.warn_of_twin(t, new, others);
+    }
+
+    fn warn_of_twin(&mut self, t: &Table, new: &crate::catalog::Index, others: &[crate::catalog::Index]) {
         if others.iter().any(|o| o.kind == new.kind && o.parts == new.parts) {
             self.warnings.warn(1831, format!("Duplicate index '{}' defined on the table '{}.{}'. This is deprecated and will be disallowed in a future release.", new.name, t.schema, t.name));
         }
@@ -235,6 +242,9 @@ impl Session {
         let like = c.like.as_ref().map(|n| self.full_name(n)).transpose()?;
         // A temporary table is nobody else's: its name needs no lock, and may be another table's too.
         let _held = if c.temporary { vec![] } else { self.lock_names(std::slice::from_ref(&name)).await? };
+        if c.temporary && c.partitioning.is_some() {
+            return Err(Error::new(1562, "Cannot create temporary table with partitions"));
+        }
         if c.temporary && c.elements.iter().any(|e| matches!(e, ast::TableElement::ForeignKey(_))) {
             return Err(Error::new(1215, "Cannot add foreign key constraint"));
         }
@@ -277,6 +287,9 @@ impl Session {
                     c.name = format!("{}_chk_{}", name.name, n + 1);
                 }
                 t.name = name.name.clone();
+                if c.temporary && t.partitioning.is_some() {
+                    return Err(Error::new(1562, "Cannot create temporary table with partitions"));
+                }
                 t
             }
             None => {
@@ -295,7 +308,14 @@ impl Session {
                 for w in env.warnings.kept {
                     self.warnings.push(w.level, w.code, w.message);
                 }
-                made?
+                let made = made?;
+                for (n, i) in made.indexes.iter().enumerate() {
+                    self.warn_of_twin(&made, i, &made.indexes[..n]);
+                }
+                match &c.partitioning {
+                    Some(p) => self.partitioned(made, p).await?,
+                    None => made,
+                }
             }
         };
         if self.vars.on("sql_require_primary_key") && table.clustered().kind != IndexKind::Primary {
@@ -551,14 +571,15 @@ impl Session {
     async fn create_index(&mut self, c: &ast::CreateIndex) -> Result<u64> {
         let name = self.full_name(&c.table)?;
         let _held = self.lock_names(std::slice::from_ref(&name)).await?;
-        let mut t = self.base_table(&name).await?;
-        let old = t.clone();
+        let old = self.base_table(&name).await?;
+        let mut t = old.as_written().into_owned();
         ddl::add_index(&mut t, &c.index)?;
         self.warn_of_twins(&t);
         let new = t.indexes.last().expect("just added").id;
         ddl::sort_indexes(&mut t);
         t.version += 1;
         t.stats = None;
+        let t = t.divided(Some((&old, false)))?;
         let mut change = self.engine.catalog.change()?;
         self.fill_index(&mut change, &t, new).await?;
         for i in old.indexes.iter().filter(|i| !t.indexes.iter().any(|n| n.id == i.id)) {
@@ -600,7 +621,7 @@ impl Session {
                     Inserted::Yes => {}
                     Inserted::Duplicate(_) => {
                         let env = self.env();
-                        let shown: Vec<String> = rows.indexes[index].parts.iter().map(|(at, p)| {
+                        let shown: Vec<String> = rows.indexes[index].parts[t.within(&t.indexes[index])..].iter().map(|(at, p)| {
                             value::text(&row[*at], &p.ty, &env.zone).map_or("NULL".into(), |b| p.ty.charset().decode_lossy(&b).to_string())
                         }).collect();
                         return Err(Error::new(1062, format!("Duplicate entry '{}' for key '{}.{}'", shown.join("-"), t.name, t.indexes[index].name)));
@@ -613,8 +634,8 @@ impl Session {
     async fn drop_index(&mut self, index: &str, table: &ast::ObjectName) -> Result<u64> {
         let name = self.full_name(table)?;
         let _held = self.lock_names(std::slice::from_ref(&name)).await?;
-        let mut t = self.base_table(&name).await?;
-        let old = t.clone();
+        let old = self.base_table(&name).await?;
+        let mut t = old.as_written().into_owned();
         alter::drop_index(&mut t, index)?;
         ddl::check_columns(&t)?;
         let Some(gone) = old.indexes.iter().find(|i| !t.indexes.iter().any(|j| j.id == i.id)) else { unreachable!("one was dropped") };
@@ -622,6 +643,8 @@ impl Session {
             return Err(Error::unsupported("DROP INDEX of the index that keeps a table's rows (ALTER TABLE does it)"));
         }
         t.version += 1;
+        t.stats = None;
+        let t = t.divided(Some((&old, false)))?;
         let mut c = self.engine.catalog.change()?;
         c.drop_index(t.id, gone.id)?;
         c.put_table(t, Some(&old)).await?;
@@ -635,9 +658,16 @@ impl Session {
     async fn alter_table(&mut self, a: &ast::AlterTable) -> Result<u64> {
         let name = self.full_name(&a.name)?;
         let to = new_name(a).map(|n| self.full_name(n)).transpose()?.filter(|to| *to != name);
-        let _held = match &to {
-            Some(to) => self.lock_families(vec![name.clone(), to.clone()]).await?.1,
-            None => self.lock_names(std::slice::from_ref(&name)).await?,
+        let mut names: Vec<Name> = std::iter::once(name.clone()).chain(to.clone()).collect();
+        for action in &a.actions {
+            if let ast::AlterAction::ExchangePartition { table, .. } = action {
+                names.push(self.full_name(table)?);
+            }
+        }
+        let _held = if names.len() > 1 {
+            self.lock_families(names).await?.1
+        } else {
+            self.lock_names(&names).await?
         };
         let parents = a.actions.iter().filter_map(|x| match x {
             ast::AlterAction::AddForeignKey(f) => Some(self.full_name(&f.references.table)),
@@ -645,6 +675,9 @@ impl Session {
         }).collect::<Result<_>>()?;
         let _parents = self.lock_others(parents, &name).await?;
         let old = self.base_table(&name).await?;
+        if self.alter_partitions(a, &old).await? {
+            return Ok(0);
+        }
         let schema = self.schema(&name.schema).await?;
         let mut env = self.env();
         env.writing = true;
@@ -655,6 +688,14 @@ impl Session {
 
         // Others name this table's columns.
         let children = self.engine.catalog.children(&name).await?;
+        for action in &a.actions {
+            if let ast::AlterAction::PartitionBy(p) = action {
+                if !children.is_empty() {
+                    return Err(crate::partitions::no_foreign_keys());
+                }
+                x.table = self.partitioned(x.table, p).await?;
+            }
+        }
         for child in children.iter() {
             let c = if *child == name { x.table.clone() } else { self.base_table(child).await? };
             for f in c.foreign_keys.iter().filter(|f| parent_of(f) == name) {
@@ -853,7 +894,7 @@ impl Session {
     }
 
     /// Its expressions, bound: a definition that can't be is refused.
-    async fn rules_of(&mut self, t: &Table) -> Result<Rules> {
+    pub(crate) async fn rules_of(&mut self, t: &Table) -> Result<Rules> {
         let env = self.env();
         self.bind_rules(&env, &Arc::new(t.clone())).await
     }

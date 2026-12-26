@@ -281,7 +281,6 @@ denied nob: explain select 1
 denied nob: explain for connection 1
   ! 1235 42000 This version of MySQL doesn't yet support 'EXPLAIN FOR CONNECTION'
 denied nob: help 'select'
-  ! 1235 42000 This version of MySQL doesn't yet support 'HELP'
 denied nob: shutdown
   ! 1235 42000 This version of MySQL doesn't yet support 'SHUTDOWN'
 denied nob: restart
@@ -308,8 +307,6 @@ denied nob: create resource group rg type = user
   ! 1235 42000 This version of MySQL doesn't yet support 'CREATE RESOURCE GROUP'
 denied nob: import table from 'x'
   ! 1235 42000 This version of MySQL doesn't yet support 'IMPORT TABLE'
-denied nob: lock instance for backup
-  ! 1235 42000 This version of MySQL doesn't yet support 'LOCK INSTANCE FOR BACKUP'
 denied nob: binlog 'x'
   ! 1235 42000 This version of MySQL doesn't yet support 'BINLOG'
 denied nob: cache index app.t in x

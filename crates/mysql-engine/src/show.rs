@@ -172,7 +172,6 @@ impl Session {
             }
             // Nothing of these is here, and a list of nothing says so.
             Show::Plugins => self.table(&["Name", "Status", "Type", "Library", "License"].map(|n| text_column(n, 64)), vec![], more, sink).await,
-            Show::OpenTables { .. } => self.table(&["Database", "Table", "In_use", "Name_locked"].map(|n| text_column(n, 64)), vec![], more, sink).await,
             Show::TableStatus { schema, filter } => {
                 let schema = self.schema_of(schema.as_ref()).await?;
                 let mut rows = Vec::new();
@@ -223,6 +222,14 @@ impl Session {
             Show::CreateTrigger(name) => apart(|| self.show_create_trigger(name, more, sink)).await,
             Show::CreateRoutine { kind, name } => apart(|| self.show_create_routine((*kind).into(), name, more, sink)).await,
             Show::CreateEvent(name) => apart(|| self.show_create_event(name, more, sink)).await,
+            // There is no binary log and no replica, and nothing is counted of single queries.
+            Show::BinaryLogs => Err(Error::new(1381, "You are not using binary logging")),
+            Show::BinaryLogStatus => self.table(&titles("File 512, Position, Binlog_Do_DB 255, Binlog_Ignore_DB 255, Executed_Gtid_Set 1"), vec![], more, sink).await,
+            Show::BinlogEvents { .. } => self.table(&titles("Log_name 20, Pos, Event_type 20, Server_id, End_log_pos, Info 20"), vec![], more, sink).await,
+            Show::Replicas => self.table(&titles("Server_Id, Host 255, Port, Source_Id, Replica_UUID 36"), vec![], more, sink).await,
+            Show::ReplicaStatus { .. } => self.table(&titles(REPLICA), vec![], more, sink).await,
+            Show::Profiles => self.table(&titles("Query_ID, Duration, Query 40"), vec![], more, sink).await,
+            Show::OpenTables { .. } => self.table(&titles("Database 64, Table 64, In_use, Name_locked"), vec![], more, sink).await,
             _ => Err(Error::unsupported("this SHOW")),
         }
     }
@@ -320,7 +327,7 @@ impl Session {
 
     async fn table_named(&mut self, name: &ast::ObjectName) -> Result<Table> {
         match &*self.relation_named(&self.full_name(name)?).await? {
-            Relation::Table(t) => Ok((**t).clone()),
+            Relation::Table(t) => Ok(t.as_written().into_owned()),
             Relation::Made(t, _) => Ok((**t).clone()),
             Relation::View(v) => {
                 let t = self.view_table(v).await;
@@ -329,6 +336,26 @@ impl Session {
             }
         }
     }
+}
+
+/// SHOW REPLICA STATUS'.
+const REPLICA: &str = "Replica_IO_State 14, Source_Host 256, Source_User 97, Source_Port, Connect_Retry, Source_Log_File 512, Read_Source_Log_Pos, Relay_Log_File 512, \
+    Relay_Log_Pos, Relay_Source_Log_File 512, Replica_IO_Running 3, Replica_SQL_Running 3, Replicate_Do_DB 20, Replicate_Ignore_DB 20, Replicate_Do_Table 20, \
+    Replicate_Ignore_Table 23, Replicate_Wild_Do_Table 24, Replicate_Wild_Ignore_Table 28, Last_Errno, Last_Error 20, Skip_Counter, Exec_Source_Log_Pos, \
+    Relay_Log_Space, Until_Condition 6, Until_Log_File 512, Until_Log_Pos, Source_SSL_Allowed 7, Source_SSL_CA_File 512, Source_SSL_CA_Path 512, \
+    Source_SSL_Cert 512, Source_SSL_Cipher 512, Source_SSL_Key 512, Seconds_Behind_Source, Source_SSL_Verify_Server_Cert 3, Last_IO_Errno, Last_IO_Error 20, \
+    Last_SQL_Errno, Last_SQL_Error 20, Replicate_Ignore_Server_Ids 512, Source_Server_Id, Source_UUID 36, Source_Info_File 1024, SQL_Delay, SQL_Remaining_Delay, \
+    Replica_SQL_Running_State 20, Source_Retry_Count, Source_Bind 256, Last_IO_Error_Timestamp 20, Last_SQL_Error_Timestamp 20, Source_SSL_Crl 512, \
+    Source_SSL_Crlpath 512, Retrieved_Gtid_Set 1, Executed_Gtid_Set 1, Auto_Position, Replicate_Rewrite_DB 24, Channel_Name 192, Source_TLS_Version 512, \
+    Source_public_key_path 512, Get_Source_public_key, Network_Namespace 193";
+
+/// The columns of an answer without rows: texts with their characters, and numbers.
+fn titles(list: &str) -> Vec<Column> {
+    list.split(',').map(|c| {
+        let mut words = c.split_whitespace();
+        let name = words.next().unwrap_or_default();
+        words.next().and_then(|n| n.parse().ok()).map_or_else(|| int_column(name), |n| text_column(name, n))
+    }).collect()
 }
 
 fn literal(e: &ast::Expr) -> Result<usize> {
@@ -387,13 +414,20 @@ fn default(d: &DefaultValue) -> String {
 
 /// `SHOW CREATE TABLE`, byte for byte. `next` is what AUTO_INCREMENT gives next.
 pub fn create_table(t: &Table, next: u64) -> Result<String> {
+    let t = &*t.as_written();
     let mut lines = Vec::new();
     for c in &t.columns {
         let ty = c.ty.to_type()?;
         let mut l = format!("  {} {}", quoted(&c.name), ty.sql());
         let textual = ty.is_string() && !ty.is_binary() || matches!(ty.kind, Kind::Enum | Kind::Set);
-        if textual && !c.ty.inherited_collation && ty.collation.id() != t.collation {
-            let _ = write!(l, " CHARACTER SET {} COLLATE {}", ty.charset().name(), ty.collation.name());
+        // What was written is said always; the table's own only where the character set's name alone, or
+        // nothing, would mean another collation.
+        let (written, other) = (!c.ty.inherited_collation, ty.collation.id() != t.collation);
+        if textual && (written || other) {
+            let _ = write!(l, " CHARACTER SET {}", ty.charset().name());
+        }
+        if textual && (written || !ty.collation.is_default() || other && ty.charset() == Charset::Utf8mb4) {
+            let _ = write!(l, " COLLATE {}", ty.collation.name());
         }
         if let Some(g) = &c.generated {
             let _ = write!(l, " GENERATED ALWAYS AS ({}) {}", g.expr, if g.stored { "STORED" } else { "VIRTUAL" });
@@ -474,6 +508,9 @@ pub fn create_table(t: &Table, next: u64) -> Result<String> {
     }
     if !t.comment.is_empty() {
         let _ = write!(s, " COMMENT={}", string(&t.comment));
+    }
+    if let Some(p) = &t.partitioning {
+        s += &p.sql();
     }
     Ok(s)
 }

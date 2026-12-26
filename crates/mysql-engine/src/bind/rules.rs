@@ -13,18 +13,25 @@ pub struct Rules {
     pub generated: Vec<(usize, Expr)>,
     /// Those enforced, by name.
     pub checks: Vec<(String, Expr)>,
+    /// Which partition the row is in.
+    pub partition: Option<(usize, Expr)>,
 }
 
 impl Rules {
     /// Nothing to do for a row: most tables.
     pub fn is_empty(&self) -> bool {
-        self.defaults.is_empty() && self.generated.is_empty() && self.checks.is_empty()
+        self.defaults.is_empty() && self.generated.is_empty() && self.checks.is_empty() && self.partition.is_none()
     }
 }
 
 impl Binder<'_> {
     pub fn rules(&mut self, table: &Arc<catalog::Table>) -> Bound<Rules> {
         let mut out = Rules::default();
+        if let (Some(p), Some(placed)) = (&table.partitioning, self.placed(table)?) {
+            let at = table.columns.iter().position(|c| c.id == p.column).expect("a partitioned table has the column");
+            let args = placed.args();
+            out.partition = Some((at, typing::of(ExprKind::Partition(placed, args), Type::int(mysql_types::Kind::Int, true), false)));
+        }
         self.blocks.push(Block::default());
         let bound = (|| -> Bound<()> {
             self.add_table(table, table.name.clone(), Some(table.schema.clone()))?;
@@ -63,7 +70,7 @@ impl Binder<'_> {
     }
 
     /// An expression kept as text.
-    fn kept(&mut self, text: &str, clause: &'static str) -> Bound<Expr> {
+    pub(super) fn kept(&mut self, text: &str, clause: &'static str) -> Bound<Expr> {
         let sql = format!("DO {text}");
         let parsed = mysql_parser::parse(sql.as_bytes(), &mysql_parser::Mode::default()).map_err(crate::error::from_parser)?;
         walk::check_kept(parsed.height)?;

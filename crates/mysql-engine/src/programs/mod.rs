@@ -22,6 +22,7 @@ pub mod fire;
 mod listed;
 mod run;
 pub mod steps;
+pub(crate) use define::names_of;
 
 use crate::access::privilege::Privileges;
 use crate::access::rights::Rights;
@@ -64,6 +65,8 @@ pub struct State {
     pub nested: Option<Nested>,
     /// PREPARE's and EXECUTE's text is at work: it sees no variables.
     pub dynamic: bool,
+    /// The variables of `EXECUTE … USING`, for the OUT parameters of the CALL it runs.
+    pub using: Option<Vec<Ident>>,
     /// Relations of the statement that was bound last, when it may run programs.
     used: Vec<Name>,
     /// It calls stored functions.

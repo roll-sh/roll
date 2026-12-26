@@ -129,8 +129,8 @@ MySQL says:
 | --- | --- | --- |
 | FILE | `SELECT … INTO OUTFILE`, `LOAD DATA INFILE`, `DATA DIRECTORY` | 1227, 1045 |
 | SHUTDOWN, SUPER, SYSTEM_VARIABLES_ADMIN | `SHUTDOWN`, `SET GLOBAL`, `SET PERSIST` | 1227 |
-| REPLICATION SLAVE, REPLICATION CLIENT, the binlog's | `SHOW BINARY LOGS`, `SHOW REPLICA STATUS` | 1227 |
-| CREATE TABLESPACE, BACKUP_ADMIN, CLONE_ADMIN and the like | their statements | 1227, 1235 |
+| REPLICATION SLAVE, the binlog's | `SHOW REPLICAS`, `SHOW BINLOG EVENTS` | 1227 |
+| CREATE TABLESPACE, CLONE_ADMIN and the like | their statements | 1227, 1235 |
 | SYSTEM_USER | changing an account that has it | 1227 |
 
 So `GRANT ALL ON *.* TO x` answers 1045, as it does on every managed MySQL: `` GRANT ALL ON `%`.* TO x ``
