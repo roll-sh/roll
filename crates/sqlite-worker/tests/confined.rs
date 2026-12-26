@@ -295,7 +295,7 @@ async fn a_client_that_leaves_during_its_commit() {
     run(&mut c, "CREATE TABLE t(b)").await.unwrap();
     let mut leaves = db.connect().await.unwrap();
     bucket.hold(Some("/o/"));
-    assert!(tokio::time::timeout(Duration::from_millis(500), run(&mut leaves, "INSERT INTO t VALUES (randomblob(400000))")).await.is_err());
+    assert!(tokio::time::timeout(Duration::from_secs(2), run(&mut leaves, "INSERT INTO t VALUES (randomblob(400000))")).await.is_err());
     // (Nobody may say that nothing was done.)
     assert!(leaves.committed().is_some());
     drop(leaves);
