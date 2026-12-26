@@ -82,9 +82,13 @@ impl Bucket {
         }
     }
 
-    /// One view of it, for one node.
+    /// One view of it, for one node. With `LATE=1` as in life: see [`Late`].
     pub fn objects(self: &Arc<Self>) -> Objects {
-        Objects::over(self.clone(), "test bucket")
+        if std::env::var_os("LATE").is_some() { self.late() } else { Objects::over(self.clone(), "test bucket") }
+    }
+
+    pub fn late(self: &Arc<Self>) -> Objects {
+        Objects::over(Arc::new(Late(self.clone())), "test bucket")
     }
 
     /// To the bucket: half the time of a request.
@@ -134,6 +138,46 @@ struct OnItsWay<'a>(&'a Bucket, &'a str);
 impl Drop for OnItsWay<'_> {
     fn drop(&mut self) {
         self.0.creating.lock().remove(self.1);
+    }
+}
+
+/// (Review rv-log.) A write whose sender has given up on it goes on: the bytes are on their way, and may
+/// land long after. Without this, dropping the future takes the request back, which nobody can.
+#[derive(Debug)]
+pub struct Late(Arc<Bucket>);
+
+impl std::fmt::Display for Late {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "test bucket")
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for Late {
+    async fn put_opts(&self, location: &Path, payload: PutPayload, opts: PutOptions) -> Result<PutResult> {
+        let (b, to) = (self.0.clone(), location.clone());
+        tokio::spawn(async move { b.put_opts(&to, payload, opts).await }).await.expect("a write")
+    }
+    async fn put_multipart_opts(&self, location: &Path, opts: PutMultipartOptions) -> Result<Box<dyn MultipartUpload>> {
+        self.0.put_multipart_opts(location, opts).await
+    }
+    async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
+        self.0.get_opts(location, options).await
+    }
+    fn delete_stream(&self, locations: BoxStream<'static, Result<Path>>) -> BoxStream<'static, Result<Path>> {
+        self.0.delete_stream(locations)
+    }
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+        self.0.list(prefix)
+    }
+    fn list_with_offset(&self, prefix: Option<&Path>, offset: &Path) -> BoxStream<'static, Result<ObjectMeta>> {
+        self.0.list_with_offset(prefix, offset)
+    }
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
+        self.0.list_with_delimiter(prefix).await
+    }
+    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
+        self.0.copy_opts(from, to, options).await
     }
 }
 
