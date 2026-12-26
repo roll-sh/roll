@@ -273,9 +273,9 @@ impl Connection {
         }
         out.copy_from_slice(&bytes[at..at + out.len()]);
         let mut s = self.shared.state.lock();
-        for (n, page) in want.iter().zip(bytes.chunks_exact(PAGE)) {
+        for (n, page) in want.iter().zip(bytes.as_chunks::<PAGE>().0) {
             if s.same(*n, version) {
-                s.cache.put(*n, page.into());
+                s.cache.put(*n, page[..].into());
             }
         }
         Ok(())
@@ -314,7 +314,7 @@ impl Connection {
     }
 
     fn write(&mut self, offset: usize, data: &[u8]) -> c_int {
-        if offset % PAGE != 0 || data.len() != PAGE || !self.writer {
+        if !offset.is_multiple_of(PAGE) || data.len() != PAGE || !self.writer {
             return ffi::SQLITE_IOERR_WRITE;
         }
         let n = (offset / PAGE + 1) as u32;

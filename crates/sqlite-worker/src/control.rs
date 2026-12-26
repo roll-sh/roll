@@ -33,7 +33,7 @@ pub fn send(to: &UnixStream, order: Order, socket: Option<BorrowedFd<'_>>) -> io
         Order::End { id } => (5, id, 0),
     };
     let mut bytes = [0; SIZE];
-    for (to, n) in bytes.chunks_exact_mut(8).zip([kind, a, b]) {
+    for (to, n) in bytes.as_chunks_mut::<8>().0.iter_mut().zip([kind, a, b]) {
         to.copy_from_slice(&n.to_le_bytes());
     }
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
@@ -68,7 +68,7 @@ pub fn receive(from: &UnixStream) -> io::Result<(Order, Option<OwnedFd>)> {
         }
         have += n;
     }
-    let mut numbers = bytes.chunks_exact(8).map(|b| u64::from_le_bytes(b.try_into().unwrap()));
+    let mut numbers = bytes.as_chunks::<8>().0.iter().map(|b| u64::from_le_bytes(*b));
     let mut next = || numbers.next().unwrap();
     let order = match (next(), next(), next()) {
         (1, version, pages) => Order::Start { version, pages: pages as u32 },

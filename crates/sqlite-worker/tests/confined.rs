@@ -27,13 +27,11 @@ fn probe(what: &str) -> String {
                 std::hint::spin_loop()
             },
             "memory" => {
-                // (Taken and used.)
                 for n in 0.. {
                     let at = libc::mmap(std::ptr::null_mut(), 16 << 20, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0);
                     if at == libc::MAP_FAILED {
                         return (n * 16).to_string();
                     }
-                    libc::memset(at, 1, 16 << 20);
                 }
                 0
             }
