@@ -1,0 +1,90 @@
+//! GET_LOCK and its like: names a session locks for the application's own purposes, until it lets go
+//! of them or ends.
+
+use crate::api::Killer;
+use crate::names::{Held, Mode, Name, Names};
+use mysql_types::{Error, Result, Value};
+use std::sync::Arc;
+use std::time::Duration;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LockCall {
+    Get,
+    Release,
+    ReleaseAll,
+    IsFree,
+    IsUsed,
+}
+
+impl LockCall {
+    /// By name, with how many arguments it takes.
+    pub fn by_name(name: &str) -> Option<(LockCall, usize)> {
+        Some(match name.to_ascii_lowercase().as_str() {
+            "get_lock" => (LockCall::Get, 2),
+            "release_lock" => (LockCall::Release, 1),
+            "release_all_locks" => (LockCall::ReleaseAll, 0),
+            "is_free_lock" => (LockCall::IsFree, 1),
+            "is_used_lock" => (LockCall::IsUsed, 1),
+            _ => return None,
+        })
+    }
+}
+
+/// A session's.
+pub struct UserLocks {
+    all: Arc<Names>,
+    owner: u32,
+    held: Vec<Held>,
+}
+
+impl UserLocks {
+    pub fn new(all: Arc<Names>, owner: u32) -> UserLocks {
+        UserLocks { all, owner, held: Vec::new() }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.held.is_empty()
+    }
+
+    /// `name` is absent for RELEASE_ALL_LOCKS; `seconds` is GET_LOCK's, and less than 0 is for ever.
+    pub async fn call(&mut self, call: LockCall, name: Option<String>, seconds: f64, killer: &Killer) -> Result<Value> {
+        if call == LockCall::ReleaseAll {
+            let n = self.held.len();
+            self.held.clear();
+            return Ok(Value::Int(n as i64));
+        }
+        // They compare without case, and are at most 64 characters.
+        let name = name.unwrap_or_default().to_lowercase();
+        if name.is_empty() || name.chars().count() > 64 {
+            return Err(Error::new(3057, format!("Incorrect user-level lock name '{name}'.")));
+        }
+        let name = Name { schema: String::new(), name };
+        let owner = self.all.holder(&name);
+        Ok(match call {
+            LockCall::Get => {
+                let wait = if seconds < 0.0 { Duration::from_secs(31_536_000) } else { Duration::from_secs_f64(seconds.min(31_536_000.0)) };
+                match self.all.lock(self.owner, name, Mode::Alone, wait, killer).await {
+                    Ok(held) => {
+                        self.held.push(held);
+                        Value::Int(1)
+                    }
+                    Err(e) if e.code == 1205 => Value::Int(0),
+                    Err(e) if e.code == 1213 => {
+                        return Err(Error::new(3058, "Deadlock found when trying to get user-level lock; try rolling back transaction/releasing locks and restarting lock acquisition."));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            LockCall::Release => match self.held.iter().rposition(|h| *h.name() == name) {
+                Some(at) => {
+                    self.held.remove(at);
+                    Value::Int(1)
+                }
+                None if owner.is_some() => Value::Int(0),
+                None => Value::Null,
+            },
+            LockCall::IsFree => Value::Int(owner.is_none() as i64),
+            LockCall::IsUsed | LockCall::ReleaseAll => owner.map_or(Value::Null, |o| Value::UInt(o as u64)),
+        })
+    }
+}

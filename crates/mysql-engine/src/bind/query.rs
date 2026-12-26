@@ -11,6 +11,9 @@ use std::ops::Range;
 /// The most tables a join has, as the manual says.
 const MAX_TABLES: usize = 61;
 
+/// Its names are the same in any case.
+const INFORMATION: &str = "information_schema";
+
 /// Views in views: more is one that names itself.
 const MAX_VIEWS: u32 = 64;
 
@@ -103,7 +106,7 @@ impl Binder<'_> {
                 }).collect::<Vec<_>>();
                 let rows = first.root.rows + rest.iter().map(|(_, _, q)| q.root.rows).sum::<f64>();
                 let root = Node { op: Op::Set { first, rest }, rows, cost: rows };
-                self.ordered(Query { root, width: 0, columns, subqueries: vec![] }, reads, order, limit)
+                self.ordered(Query { root, width: 0, columns, subqueries: Arc::from([]) }, reads, order, limit)
             }
         }
     }
@@ -138,9 +141,9 @@ impl Binder<'_> {
             // Its expressions number their own subqueries: it stays a query of its own.
             let rows = q.root.rows;
             let op = Op::Set { first: Arc::new(q), rest: vec![] };
-            q = Query { root: Node { op, rows, cost: rows }, width: 0, columns, subqueries: vec![] };
+            q = Query { root: Node { op, rows, cost: rows }, width: 0, columns, subqueries: Arc::from([]) };
         }
-        q.subqueries = b.subqueries;
+        q.subqueries = b.subqueries.into();
         q.root = planner::sort_and_limit(q.root, by, limit);
         let mut reads = reads;
         reads.extend(b.reads);
@@ -162,21 +165,21 @@ impl Binder<'_> {
             let columns = exprs.iter().enumerate().map(|(i, e)| Output::plain(format!("column_{i}"), e)).collect();
             reads.extend(b.reads);
             let one = Node { op: Op::One, rows: 1.0, cost: 0.0 };
-            arms.push(Query { root: planner::project(one, exprs), width: 0, columns, subqueries: b.subqueries });
+            arms.push(Query { root: planner::project(one, exprs), width: 0, columns, subqueries: b.subqueries.into() });
         }
         let columns = one_shape(&mut arms, self.types)?;
         let mut arms = arms.into_iter().map(Arc::new);
         let first = arms.next().unwrap();
         let rest: Vec<_> = arms.map(|q| (SetOp::Union, true, q)).collect();
         let n = (rest.len() + 1) as f64;
-        Ok((Query { root: Node { op: Op::Set { first, rest }, rows: n, cost: n }, width: 0, columns, subqueries: vec![] }, reads))
+        Ok((Query { root: Node { op: Op::Set { first, rest }, rows: n, cost: n }, width: 0, columns, subqueries: Arc::from([]) }, reads))
     }
 
     fn select(&mut self, s: &ast::Select, order: &[ast::OrderItem], limit: Option<&ast::Limit>, locking: &[ast::Locking]) -> Bound<(Query, BTreeSet<usize>)> {
         self.blocks.push(Block::default());
         let out = self.select_in(s, order, limit, locking);
         let b = self.blocks.pop().unwrap();
-        out.map(|(root, columns)| (Query { root, width: b.width, columns, subqueries: b.subqueries }, b.reads))
+        out.map(|(root, columns)| (Query { root, width: b.width, columns, subqueries: b.subqueries.into() }, b.reads))
     }
 
     fn select_in(&mut self, s: &ast::Select, order: &[ast::OrderItem], limit: Option<&ast::Limit>, locking: &[ast::Locking]) -> Bound<(Node, Vec<Output>)> {
@@ -187,19 +190,7 @@ impl Binder<'_> {
             return Err(Error::unsupported("WITH ROLLUP").into());
         }
         let mut from = From::default();
-        let mut star = Vec::new();
-        for t in &s.from {
-            let (tree, visible) = self.table_ref(t, &mut from.items)?;
-            star.extend(visible);
-            from.tree = Some(match from.tree.take() {
-                None => tree,
-                Some(left) => Tree::Join { left: Box::new(left), right: Box::new(tree), kind: Join::Inner, on: vec![] },
-            });
-        }
-        // Every table of the block is known now: ask for all that are missing together.
-        if !self.missing.is_empty() {
-            return Err(Fail::Missing(std::mem::take(&mut self.missing)));
-        }
+        let star = self.from_clause(&s.from, &mut from)?;
         self.lock_items(locking, &mut from.items)?;
 
         if let Some(f) = &s.filter {
@@ -227,7 +218,6 @@ impl Binder<'_> {
             }
         }
         let phase = if groups { Phase::Group } else { Phase::Input };
-        self.block().groups = groups;
 
         let mut exprs = Vec::with_capacity(items.len());
         for (n, i) in items.iter().enumerate() {
@@ -239,6 +229,10 @@ impl Binder<'_> {
             let mut o = Output::plain(i.name.clone(), e);
             if let ast::ExprKind::Column(name) = &i.ast.kind {
                 o.source = self.source(name);
+                // information_schema's columns are called what they are, however they're written.
+                if let Some(s) = o.source.as_ref().filter(|s| !i.aliased && s.table.schema == INFORMATION) {
+                    o.name = s.table.columns[s.column].name.clone();
+                }
             }
             columns.push(o);
         }
@@ -302,14 +296,47 @@ impl Binder<'_> {
         Ok((planner::sort_and_limit(node, by, limit), columns))
     }
 
+    /// The tables between commas, joined; and the columns `*` has of them, in order.
+    pub(super) fn from_clause(&mut self, tables: &[ast::TableRef], from: &mut From) -> Bound<Vec<(usize, usize)>> {
+        let mut star = Vec::new();
+        for t in tables {
+            let (tree, visible) = self.table_ref(t, &mut from.items)?;
+            star.extend(visible);
+            from.tree = Some(match from.tree.take() {
+                None => tree,
+                Some(left) => Tree::Join { left: Box::new(left), right: Box::new(tree), kind: Join::Inner, on: vec![] },
+            });
+        }
+        // Every table of the block is known now: ask for all that are missing together.
+        match std::mem::take(&mut self.missing) {
+            names if names.is_empty() => Ok(star),
+            names => Err(Fail::Missing(names)),
+        }
+    }
+
     /// The select list with `*` written out.
     fn items(&mut self, items: &[SelectItem], star: &[(usize, usize)]) -> Bound<Vec<ListItem>> {
         let mut out = Vec::with_capacity(items.len());
         for i in items {
+            let from = out.len();
+            self.item_of(i, star, &mut out)?;
+            if let (SelectItem::Wildcard { span, .. }, Some(r)) = (i, &mut self.resolved) {
+                let all = out[from..].iter().filter_map(|i: &ListItem| match &i.ast.kind {
+                    ast::ExprKind::Column(c) => Some((c.table.as_ref()?.name.clone(), c.name.name.clone())),
+                    _ => None,
+                });
+                r.stars.insert(Resolved::key(*span), all.collect());
+            }
+        }
+        Ok(out)
+    }
+
+    fn item_of(&mut self, i: &SelectItem, star: &[(usize, usize)], out: &mut Vec<ListItem>) -> Bound<()> {
+        {
             let (schema, table) = match i {
-                SelectItem::Expr { expr, name, .. } => {
-                    out.push(ListItem { name: name.clone(), ast: expr.clone() });
-                    continue;
+                SelectItem::Expr { expr, name, alias } => {
+                    out.push(ListItem { name: name.clone(), ast: expr.clone(), aliased: alias.is_some() });
+                    return Ok(());
                 }
                 SelectItem::Wildcard { schema, table, .. } => (schema, table),
             };
@@ -319,7 +346,7 @@ impl Binder<'_> {
                     return Err(Error::new(1096, "No tables used").into());
                 }
                 out.extend(star.iter().map(|&(t, c)| b.tables[t].item(c)));
-                continue;
+                return Ok(());
             };
             let its = |x: &&Table| x.alias == t.name && schema.as_ref().is_none_or(|s| x.schema.as_ref() == Some(&s.name));
             let Some(found) = b.tables.iter().find(its) else {
@@ -328,7 +355,7 @@ impl Binder<'_> {
             };
             out.extend((0..found.columns.len()).filter(|c| !found.columns[*c].hidden).map(|c| found.item(c)));
         }
-        Ok(out)
+        Ok(())
     }
 
     /// GROUP BY's names are the tables' columns, and then the select list's.
@@ -447,6 +474,12 @@ impl Binder<'_> {
                     }
                     None => vec![],
                 };
+                if j.natural || matches!(j.on, Some(JoinOn::Using(_))) {
+                    let pairs = shared.iter().map(|name| Ok((self.named_in(&left_star, name)?, self.named_in(&right_star, name)?))).collect::<Bound<Vec<_>>>()?;
+                    if let Some(r) = &mut self.resolved {
+                        r.joins.insert(Resolved::key(j.right.span), pairs);
+                    }
+                }
                 let keep_right = j.kind == JoinKind::Right;
                 let mut star = Vec::new();
                 let (mut l, mut r) = (left_star, right_star);
@@ -476,6 +509,13 @@ impl Binder<'_> {
                 Ok((Tree::Join { left: Box::new(left), right: Box::new(right), kind, on }, star))
             }
         }
+    }
+
+    /// The table and the name of a side's column.
+    fn named_in(&mut self, side: &[(usize, usize)], name: &str) -> Bound<(String, String)> {
+        let (t, c) = self.shared(&mut side.to_vec(), name)?;
+        let t = &self.block().tables[t];
+        Ok((t.alias.clone(), t.columns[c].name.clone()))
     }
 
     /// The one column of a side that USING names; it leaves the side's list.
@@ -508,6 +548,9 @@ impl Binder<'_> {
         if n.name.schema.is_none() {
             if let Some(cte) = self.ctes.iter().rev().find(|c| same_name(&c.name, &n.name.name.name)) {
                 let what = cte.what.clone();
+                if let Some(r) = &mut self.resolved {
+                    r.ctes.insert(Resolved::key(n.name.name.span));
+                }
                 return match what {
                     CteIs::Query(query) => {
                         let columns = query.columns.iter().map(Column::of).collect();
@@ -538,6 +581,10 @@ impl Binder<'_> {
                 let slots = self.add_table(&table, alias.clone(), Some(name.schema))?;
                 let hints = n.index_hints.clone();
                 Ok(self.item(items, Item::Table { table, alias, first_slot: slots.start, lock: None, hints, key_slot: None }))
+            }
+            Relation::Made(t, rows) => {
+                let slots = self.add_table(&Arc::new(t.clone()), alias, Some(name.schema))?;
+                Ok(self.item(items, Item::Rows { slots, rows: rows.clone() }))
             }
             Relation::View(v) => {
                 let parsed = mysql_parser::parse(v.query.as_bytes(), &mysql_parser::Mode::default()).map_err(crate::error::from_parser)?;
@@ -606,7 +653,7 @@ impl Binder<'_> {
         let columns = base.columns.clone();
         let rows = base.root.rows * 10.0;
         let op = Op::Recursive { base: Arc::new(base), step: Arc::new(step), distinct: !s.rest[split].all, id };
-        Ok(Some((Query { root: Node { op, rows, cost: rows }, width: 0, columns, subqueries: vec![] }, reads)))
+        Ok(Some((Query { root: Node { op, rows, cost: rows }, width: 0, columns, subqueries: Arc::from([]) }, reads)))
     }
 
     /// Bind a derived table: it sees the block's tables only when it is LATERAL.
@@ -673,6 +720,7 @@ impl Binder<'_> {
 struct ListItem {
     name: String,
     ast: ast::Expr,
+    aliased: bool,
 }
 
 impl Table {
@@ -681,7 +729,7 @@ impl Table {
         let ident = |n: &str| Ident { name: n.into(), span: Default::default() };
         let name = self.columns[c].name.clone();
         let column = ast::ColumnName { schema: self.schema.as_deref().map(ident), table: Some(ident(&self.alias)), name: ident(&name) };
-        ListItem { name, ast: ast::Expr { kind: ast::ExprKind::Column(column), span: Default::default() } }
+        ListItem { name, ast: ast::Expr { kind: ast::ExprKind::Column(column), span: Default::default() }, aliased: false }
     }
 }
 
@@ -769,7 +817,7 @@ fn position(e: &ast::Expr, width: usize, clause: &str) -> Result<Option<usize>, 
     }
 }
 
-fn conjuncts(e: Expr, out: &mut Vec<Expr>) {
+pub(super) fn conjuncts(e: Expr, out: &mut Vec<Expr>) {
     match e.kind {
         ExprKind::And(list) => list.into_iter().for_each(|e| conjuncts(e, out)),
         ExprKind::Const(Value::Int(1)) => {}

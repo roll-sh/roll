@@ -4,10 +4,11 @@ use crate::engine::{Database, Engine, Interrupt, Session, Settings, SqlError, St
 use crate::io::{Broken, Input, Io, Wire};
 use crate::login::{CHARSET, denied, protocol};
 use crate::node::{Lease, Node, OpenError};
-use crate::peers::{Connections, Entry, Why};
+use crate::peers::{Asleep, Connections, Entry, Why};
 use crate::results::{Results, Stash};
 use crate::resume::{Resume, Rest};
 use bytes::Bytes;
+use futures::future::BoxFuture;
 use mysql_proto::command::{BadExecute, Command, Execute};
 use mysql_proto::compress::Algorithm;
 use mysql_proto::handshake::ChangeUser;
@@ -63,7 +64,9 @@ enum Life<E: Engine> {
     /// Logged in, without a session yet.
     New { charset: u16, schema: Option<String> },
     Awake { session: Box<<E::Database as Database>::Session>, lease: Lease<E> },
-    Asleep(Box<[u8]>),
+    Asleep(Asleep),
+    /// Over, or between two of these.
+    None,
 }
 
 /// What the protocol, not the engine, knows of a prepared statement.
@@ -158,7 +161,7 @@ impl<E: Engine> Node<E> {
                         known.insert(id, Statement { params, types, long: None, cursor: None, _place: place });
                     }
                 }
-                Life::Asleep(state.into())
+                Life::Asleep(Asleep::new(state, &entry.of))
             }
         };
         let mut conn = Box::new(Conn { life, node: self.clone(), entry, db, user, peer, secure, read_only, max_connections, capabilities, zstd_level, wire, settings, statements: known, forgotten, first: command });
@@ -224,6 +227,7 @@ impl<E: Engine> Conn<E> {
         match next {
             Next::Go => End::Closed,
             Next::Close(e) => {
+                self.end_session(Life::None).await;
                 if let Some(e) = e {
                     self.error(&e);
                     self.wire.farewell().await;
@@ -237,13 +241,13 @@ impl<E: Engine> Conn<E> {
                 let me = *self;
                 let session = match me.life {
                     Life::New { charset, schema } => Rest::New { charset, schema },
-                    Life::Asleep(state) => Rest::Asleep {
-                        state: state.into_vec(),
+                    Life::Asleep(mut asleep) => Rest::Asleep {
+                        state: asleep.take(),
                         settings: me.settings,
                         statements: me.statements.into_iter().map(|(id, s)| (id, s.params, s.types)).collect(),
                         forgotten: me.forgotten,
                     },
-                    Life::Awake { .. } => return End::Closed,
+                    Life::Awake { .. } | Life::None => return End::Closed,
                 };
                 let (seq, frames) = (me.wire.output.packets.seq, me.wire.output.frames);
                 let (io, unread) = me.wire.into_io();
@@ -281,9 +285,13 @@ impl<E: Engine> Conn<E> {
             return Next::Go;
         }
         let (close, stopping) = (&self.entry.handle.close, &self.node.stopping);
+        // Allocated: a connection that sleeps needs no room for it.
+        let mut killed = self.killed();
+        let input = self.wire.input.get_mut();
         if let Life::Awake { lease, .. } = &self.life {
             tokio::select! {
                 biased;
+                _ = &mut killed => return Next::Close(None),
                 r = input.more(false) => return arrived(r),
                 _ = close.cancelled() => return Next::Close(None),
                 _ = stopping.cancelled() => {}
@@ -291,12 +299,18 @@ impl<E: Engine> Conn<E> {
                 _ = tokio::time::sleep(self.node.cfg.sleep_after.min(wait)) => {}
             }
             Box::pin(self.put_to_sleep()).await;
+            if matches!(&self.life, Life::Asleep(a) if a.too_much(self.node.cfg.asleep_bytes)) {
+                tracing::info!(db = self.db, "mysql: a connection closes: the database's sleeping sessions hold too much");
+                return Next::Close(None);
+            }
+            killed = self.killed();
         }
         let input = self.wire.input.get_mut();
         let (close, stopping) = (&self.entry.handle.close, &self.node.stopping);
         let awake = matches!(self.life, Life::Awake { .. });
         tokio::select! {
             biased;
+            _ = killed => Next::Close(None),
             r = input.more(!awake) => arrived(r),
             _ = close.cancelled() => Next::Close(None),
             _ = tokio::time::sleep_until(began + wait) => {
@@ -316,14 +330,31 @@ impl<E: Engine> Conn<E> {
         }
     }
 
+    /// Resolves when the session, being awake, learns that its connection was killed.
+    fn killed(&self) -> BoxFuture<'static, ()> {
+        match &self.life {
+            Life::Awake { session, .. } => session.killed(),
+            _ => Box::pin(std::future::pending()),
+        }
+    }
+
+    /// End the session, if it is awake; the next one starts as `then` says.
+    async fn end_session(&mut self, then: Life<E>) {
+        if let Life::Awake { session, lease } = std::mem::replace(&mut self.life, then) {
+            session.end().await;
+            self.entry.handle.awake.store(false, Ordering::SeqCst);
+            drop(lease);
+        }
+    }
+
     async fn put_to_sleep(&mut self) {
         if self.statements.values().any(|s| s.cursor.is_some() || s.long.is_some()) {
             return;
         }
-        match std::mem::replace(&mut self.life, Life::Asleep(Box::default())) {
+        match std::mem::replace(&mut self.life, Life::None) {
             Life::Awake { session, lease } => match session.sleep().await {
                 Ok(state) => {
-                    self.life = Life::Asleep(state.into());
+                    self.life = Life::Asleep(Asleep::new(state, &self.entry.of));
                     self.entry.handle.awake.store(false, Ordering::SeqCst);
                     drop(lease);
                     self.statements.shrink_to_fit();
@@ -361,12 +392,12 @@ impl<E: Engine> Conn<E> {
         })?;
         let mut start = Start { connection_id: self.entry.handle.id, user: &self.user, read_only: self.read_only, peer: self.peer, secure: self.secure, capabilities: self.capabilities, charset: 0, schema: None };
         let mut session = match &self.life {
-            Life::Asleep(state) => lease.wake(start, state).await?,
+            Life::Asleep(asleep) => lease.wake(start, &asleep.state).await?,
             Life::New { charset, schema } => {
                 (start.charset, start.schema) = (*charset, schema.as_deref());
                 lease.start(start).await?
             }
-            Life::Awake { .. } => return Ok(()),
+            Life::Awake { .. } | Life::None => return Ok(()),
         };
         self.forgotten.drain(..).for_each(|id| session.close(id));
         self.obey(session.settings());
@@ -666,7 +697,7 @@ impl<E: Engine> Conn<E> {
         let account = self.node.check(&mut self.wire, self.secure, self.peer, &self.db, &user, None).await.map_err(Stop::Close)?;
         self.statements.clear();
         self.forgotten.clear();
-        self.life = Life::New { charset: who.charset.unwrap_or(CHARSET.into()), schema: who.database };
+        self.end_session(Life::New { charset: who.charset.unwrap_or(CHARSET.into()), schema: who.database }).await;
         *self.entry.handle.user.lock() = user.clone();
         self.user = user;
         (self.read_only, self.max_connections) = (account.read_only, account.max_connections);

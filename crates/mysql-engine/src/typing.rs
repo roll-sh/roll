@@ -39,7 +39,7 @@ pub fn truth(kind: ExprKind, nullable: bool) -> Expr {
 }
 
 pub fn charset(name: &str) -> Result<Charset> {
-    Charset::by_name(name).ok_or_else(|| Error::new(1115, format!("Unknown character set: '{name}'")))
+    Charset::by_name(name)
 }
 
 fn arg(e: &Expr) -> Arg {
@@ -97,7 +97,8 @@ impl Typing<'_> {
     /// `a op b`. A constant is brought to the column's type once, when that loses nothing: then
     /// an index of the column can be asked for it.
     pub fn compare(self, op: Compare, a: Expr, b: Expr) -> Result<Expr> {
-        let (a, b) = (self.fit(a, &b), self.fit(b, &a));
+        let b = self.fit(b, &a);
+        let a = self.fit(a, &b);
         let by = self.by(&a, &b, op.sql())?;
         let nullable = op != Compare::NullSafeEq && (a.nullable || b.nullable);
         Ok(truth(ExprKind::Compare(op, Box::new(a), Box::new(b), by), nullable))
@@ -278,11 +279,12 @@ impl Typing<'_> {
         })
     }
 
-    /// A function whose first argument is a unit, as a word: `extract`, `timestampdiff`,
-    /// `date_add`, `date_sub`.
+    /// A function with a unit, as a word: `date_add` and `date_sub` have it last, `extract` and
+    /// `timestampdiff` first.
     pub fn with_unit(self, name: &str, unit: IntervalUnit, mut args: Vec<Expr>) -> Result<Expr> {
         let word = unit_name(unit);
-        args.insert(0, constant(Value::str(word), Type::varchar(word.len() as u32, Collation::DEFAULT)));
+        let at = if matches!(name, "date_add" | "date_sub") { args.len() } else { 0 };
+        args.insert(at, constant(Value::str(word), Type::varchar(word.len() as u32, Collation::DEFAULT)));
         self.call(name, args)
     }
 

@@ -2,6 +2,7 @@
 
 use crate::peers::Connections;
 use crate::results::Results;
+use futures::future::BoxFuture;
 use mysql_proto::Value;
 use mysql_proto::response::{Change, Column};
 use std::borrow::Cow;
@@ -102,11 +103,14 @@ pub struct Prepared {
 /// A table's column, and its default as text.
 pub type Field = (Column, Option<Vec<u8>>);
 
-/// One client's session. Dropping it rolls back what is open.
+/// One client's session, over with [`Session::end`] or [`Session::sleep`].
 pub trait Session: Send + Sized + 'static {
     fn settings(&self) -> Settings;
 
     fn interrupt(&self) -> Interrupt;
+
+    /// Resolves once a KILL of the engine's own ended this connection.
+    fn killed(&self) -> BoxFuture<'static, ()>;
 
     /// Run `sql` (in the client's character set): with `multi`, every statement of it until one
     /// fails. Each result says in its status whether another follows
@@ -134,4 +138,7 @@ pub trait Session: Send + Sized + 'static {
     /// statements (their ids stay). The session itself comes back when something is open that
     /// can't be put away: a transaction, a temporary table, a lock.
     fn sleep(self) -> impl Future<Output = Result<Vec<u8>, Self>> + Send;
+
+    /// The client is gone, or somebody else now: roll back, let locks and temporary tables go.
+    fn end(self) -> impl Future<Output = ()> + Send;
 }

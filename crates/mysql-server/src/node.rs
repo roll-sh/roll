@@ -9,12 +9,13 @@ use mysql_proto::auth::Secret;
 use parking_lot::Mutex;
 use roll_crypto::legacy::{OaepSha1Key, Protects};
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::ops::Deref;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::sync::{OnceCell, Semaphore};
+use tokio::sync::{OnceCell, Semaphore, SemaphorePermit};
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 
@@ -23,6 +24,8 @@ pub struct Config {
     pub version: String,
     /// What follows a database's id in its host name (`mysql.eu.example.com`).
     pub domain: Option<String>,
+    /// The database of clients that name none: a server for just one.
+    pub default_database: Option<String>,
     pub require_tls: bool,
     /// A session with nothing open sleeps after this long without a command.
     pub sleep_after: Duration,
@@ -32,6 +35,8 @@ pub struct Config {
     pub handshake_timeout: Duration,
     /// Clients logging in at once; more are turned away.
     pub max_handshakes: usize,
+    /// Of those, from one address: nobody alone can keep everybody else out.
+    pub max_handshakes_each: usize,
     /// How long statements and transactions may go on when their database moves to another node or
     /// this one stops.
     pub grace: Duration,
@@ -39,6 +44,9 @@ pub struct Config {
     pub spread: Duration,
     /// The rows one database's open cursors may hold on this node's disk.
     pub cursor_bytes: u64,
+    /// What the sleeping sessions of one database may hold in this node's memory (variables, prepared
+    /// statements); the connection of one that goes over it closes.
+    pub asleep_bytes: u64,
     /// Where cursors' files go (they have no name, and end with the process).
     pub scratch: PathBuf,
 }
@@ -48,14 +56,17 @@ impl Default for Config {
         Config {
             version: "8.4.13".into(),
             domain: None,
+            default_database: None,
             require_tls: false,
             sleep_after: Duration::from_secs(10),
             unload_after: Duration::from_secs(5),
             handshake_timeout: Duration::from_secs(10),
             max_handshakes: 1024,
+            max_handshakes_each: 256,
             grace: Duration::from_secs(10),
             spread: Duration::from_secs(2),
             cursor_bytes: 1 << 30,
+            asleep_bytes: 64 << 20,
             scratch: std::env::temp_dir(),
         }
     }
@@ -198,7 +209,9 @@ pub struct Node<E: Engine> {
     owner: OnceLock<Arc<dyn Owner>>,
     loaded: Mutex<HashMap<String, Arc<Slot<E>>>>,
     pub(crate) peers: Arc<ByDatabase>,
-    pub(crate) handshakes: Semaphore,
+    handshakes: Semaphore,
+    /// How many of them each address has.
+    handshakes_from: Mutex<HashMap<IpAddr, usize>>,
     pub(crate) hashing: Semaphore,
     rsa: OnceCell<OaepSha1Key>,
     /// The node is stopping.
@@ -211,6 +224,7 @@ impl<E: Engine> Node<E> {
     pub fn new(cfg: Config, catalog: Arc<dyn Catalog>, engine: E) -> Arc<Node<E>> {
         Arc::new(Node {
             handshakes: Semaphore::new(cfg.max_handshakes),
+            handshakes_from: Mutex::default(),
             hashing: Semaphore::new(4),
             cfg,
             engine,
@@ -424,6 +438,18 @@ impl<E: Engine> Node<E> {
         self.peers.get(id).map_or(0, |c| c.count())
     }
 
+    /// A place among the clients logging in, until it is dropped; `None` if there is none left.
+    pub(crate) fn handshake(&self, from: IpAddr) -> Option<Handshake<'_>> {
+        let _place = self.handshakes.try_acquire().ok()?;
+        let mut each = self.handshakes_from.lock();
+        let n = each.entry(from).or_default();
+        if *n >= self.cfg.max_handshakes_each {
+            return None;
+        }
+        *n += 1;
+        Some(Handshake { _place, from, each: &self.handshakes_from })
+    }
+
     /// The key clients without TLS send their password under; made when the first one asks.
     pub(crate) async fn rsa_key(&self) -> anyhow::Result<&OaepSha1Key> {
         self.rsa
@@ -455,6 +481,24 @@ impl<E: Engine> Node<E> {
                     node.serve(io, resume).await;
                 }
             });
+        }
+    }
+}
+
+pub(crate) struct Handshake<'n> {
+    _place: SemaphorePermit<'n>,
+    from: IpAddr,
+    each: &'n Mutex<HashMap<IpAddr, usize>>,
+}
+
+impl Drop for Handshake<'_> {
+    fn drop(&mut self) {
+        let mut each = self.each.lock();
+        if let Some(n) = each.get_mut(&self.from) {
+            *n -= 1;
+            if *n == 0 {
+                each.remove(&self.from);
+            }
         }
     }
 }
