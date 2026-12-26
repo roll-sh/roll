@@ -17,6 +17,9 @@ use std::collections::{HashMap, HashSet};
 /// from its rows.
 pub const MAX_ENTRIES: usize = 1 << 20;
 
+/// No tuple's place (`GistLog::entries`).
+pub const GONE: Tid = (u32::MAX, 0);
+
 #[derive(Clone, Default)]
 pub struct GistLog {
     /// Its own among the histories there were (`number`).
@@ -54,12 +57,31 @@ impl GistLog {
         self.number
     }
 
-    /// The tuple each entry names, by entry.
-    pub fn entries(&self) -> impl Iterator<Item = Tid> + '_ {
-        self.build.iter().map(|b| b.0).chain(self.ops.iter().filter_map(|o| match o {
-            Op::Insert(t, _) => Some(*t),
-            Op::Vacuum(_) | Op::Kill(_) => None,
-        }))
+    /// The tuple each entry names, by entry; `GONE` for one a VACUUM removed (its tuple's place may be
+    /// another row's since, which has no entry where a partial index leaves it out).
+    pub fn entries(&self) -> Vec<Tid> {
+        let mut out: Vec<Tid> = self.build.iter().map(|b| b.0).collect();
+        let mut at: HashMap<Tid, Vec<usize>> = HashMap::new();
+        if self.vacuums > 0 {
+            out.iter().enumerate().for_each(|(e, t)| at.entry(*t).or_default().push(e));
+        }
+        for op in &self.ops {
+            match op {
+                Op::Insert(t, _) => {
+                    if self.vacuums > 0 {
+                        at.entry(*t).or_default().push(out.len());
+                    }
+                    out.push(*t);
+                }
+                Op::Vacuum(tids) => {
+                    for e in tids.iter().filter_map(|t| at.remove(t)).flatten() {
+                        out[e] = GONE;
+                    }
+                }
+                Op::Kill(_) => {}
+            }
+        }
+        out
     }
 
     /// Each entry's key, by entry.

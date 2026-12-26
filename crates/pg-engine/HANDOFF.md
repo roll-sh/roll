@@ -49877,6 +49877,8 @@ the heap has pruned already keeps its entry in the model a reader makes for its 
 write and compare index searches with a sequential scan under one snapshot (the farm's `indexes` area does the same for every method).
 Since cand/a371-16 the model keeps a checksum of each entry's key, and a written row must have the key of the entry it is given (`entries_of`, `sum`): otherwise the model is made again. Both faults found so far (an aborted
 version taken for the newest) would have been this, not wrong rows.
+Not a fault of ours: a point with a NaN inserted into a GiST index makes a page unfindable (its parent's box has a NaN bound). 18.6 picks the page at random: `<@ box` found 0 of 99 rows in 11 of 20 tries.
+Test stored_filters::gist_model_entries_have_their_rows_keys counts the keys compared and those that differ (`GIST_KEYS`).
 A GiST index that has no model (a box, a tsvector, two columns, some range types) says so by what it indexes, before anything is read (`gist_can_be_modelled`): every plan asks, and read the whole table for a "none".
 Open: rolled back insertions leave pages in 18.6's pending list, not in the model; after a VACUUM 18.6 keeps the freed pages (23 where the model has 15);
 a serializable search of a GIN index makes the whole model each time (`gin_ssi_pages`); SP-GiST on text has no search structure (5 to 10 ms

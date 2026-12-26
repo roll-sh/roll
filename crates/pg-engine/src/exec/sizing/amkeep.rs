@@ -82,6 +82,20 @@ fn entries_of(t: &Table, bix: &BoundIndex, rows: Vec<(&Vec<u8>, &bytes::Bytes)>,
     Some(rows.into_iter().zip(made).map(|((k, v), m)| ((k.clone(), v.clone()), m)).collect())
 }
 
+/// Entries given to written rows whose keys were compared, and those of them whose keys differed (the
+/// model is made again then: never in normal use), for tests.
+#[doc(hidden)]
+pub static GIST_KEYS: [crate::counter::Counter; 2] = [const { crate::counter::Counter::new() }; 2];
+
+/// Whether a written row's key (its `sum`; None: the index leaves it out) is that of the entry it is given.
+fn same_key(row: Option<u64>, entry: Option<u64>) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if entry.is_some() {
+        GIST_KEYS[(row != entry) as usize].fetch_add(1, Relaxed);
+    }
+    row == entry
+}
+
 /// A checksum of an entry's key. An entry's row must have its key: whatever else goes wrong in
 /// telling which entry a written row has (`entry_of`), a scan by the wrong one would give rows its
 /// condition doesn't hold for, and miss some.
@@ -385,7 +399,7 @@ fn with_gist<R>(t: &Arc<Table>, bix: &BoundIndex, indexes: &[BoundIndex], ctx: &
             let model = gist_model(model);
             let fresh = match model.as_ref() {
                 // (The last of a tuple's: an earlier one went with a VACUUM.)
-                Some((_, rows)) => tids.iter().enumerate().filter(|(e, _)| rows.get(*e as u32).is_empty()).map(|(e, t)| (*t, e as u32)).collect(),
+                Some((_, rows)) => tids.iter().enumerate().filter(|(e, t)| rows.get(*e as u32).is_empty() && **t != gistlog::GONE).map(|(e, t)| (*t, e as u32)).collect(),
                 None => HashMap::new(),
             };
             let mut k = GistKept {
@@ -487,7 +501,7 @@ impl GistKept {
                         let e = entry_of(heap.hot_root(tid), old, &self.tids, &self.fresh);
                         // (An entry the history doesn't have, one of another key, or one for a row the
                         // index leaves out.)
-                        if has.get(&(k.clone(), val.clone())).copied().flatten() != e.map(|e| self.sums[e as usize]) {
+                        if !same_key(has.get(&(k.clone(), val.clone())).copied().flatten(), e.map(|e| self.sums[e as usize])) {
                             return false;
                         }
                         e
@@ -552,7 +566,7 @@ impl GistKept {
                 None => None,
                 Some(val) => {
                     let e = entry_of(heap.hot_root(written_at(heap, &k, val, &v)?), old, &self.tids, &self.fresh);
-                    if has.get(&(k.clone(), val.clone())).copied().flatten() != e.map(|e| self.sums[e as usize]) {
+                    if !same_key(has.get(&(k.clone(), val.clone())).copied().flatten(), e.map(|e| self.sums[e as usize])) {
                         return None;
                     }
                     e

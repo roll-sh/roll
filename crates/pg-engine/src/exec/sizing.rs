@@ -5846,7 +5846,7 @@ fn gist_index_pages(
 /// A GiST index's model and its entries' rows' data keys (`gist_model`; empty for an
 /// entry of a dead tuple).
 pub type GistModel = Arc<Option<(crate::catalog::gistsim::Gist, amkeep::EntryRows)>>;
-pub use amkeep::GistView;
+pub use amkeep::{GIST_KEYS, GistView};
 
 /// `gist_model`, kept for every session (`amkeep`); for this transaction alone when it can't be
 /// shared, or when the table is big enough for the model to hold more memory than rebuilding it
@@ -6155,7 +6155,7 @@ fn gist_model_from(
         && let Some(log) = log
         && let Some(m) = log.replay(&roots)
     {
-        return Ok((Some(m), Follows { history: log.number(), ops: log.since(0).len(), tids: log.entries().collect(), sums: log.keys().map(|k| amkeep::sum(&k)).collect(), exact }));
+        return Ok((Some(m), Follows { history: log.number(), ops: log.since(0).len(), tids: log.entries(), sums: log.keys().map(|k| amkeep::sum(&k)).collect(), exact }));
     }
     // The rows the build read (all of them when it wasn't seen), then the rest.
     let built = ctx.sess.db.relfiles.of(t.oid).read().gin_built.get(&bix.index.oid).and_then(|h| h.first().cloned());
