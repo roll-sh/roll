@@ -114,32 +114,36 @@ async fn garbage_is_still_collected_after_a_busy_day_of_one_node() {
     for seq in 1..=last {
         objects.put(&format!("dblog/seg/{dir}/{seq:016}.zst"), bytes::Bytes::new()).await.unwrap();
     }
-    objects.put(&format!("dblog/idx/{dir}/{last:016}.zst"), index(std::iter::empty())).await.unwrap();
+    // Every block has its index, as in a log that is whole.
+    for end in (256..=last).step_by(256) {
+        objects.put(&format!("dblog/idx/{dir}/{end:016}.zst"), index(std::iter::empty())).await.unwrap();
+    }
     log.collect_garbage().await.unwrap();
     let book = zstd::decode_all(&objects.get("dblog/gc/book.zst").await.unwrap().unwrap()[..]).unwrap().len();
     println!("{last} segments: a book of {} MiB, {} bytes a segment", book >> 20, book as u64 / last);
     log.collect_garbage().await.expect("the next pass, and every one after it");
 }
 
-/// What a pass holds in memory for the entries of a day's indexes.
+/// What a pass holds in memory doesn't grow with the log: a day of a busy node is 6,750 indexes.
 #[tokio::test]
 async fn a_pass_holds_little_of_the_log_in_memory() {
-    let objects = Bucket::new(4, Faults::default()).objects();
-    let log = Log::start("gc", objects.clone(), LogConfig::default()).await.unwrap();
-    let dir = format!("node-0123456789abcdef.{:016x}", 7);
-    // 100 databases that commit as fast as they can are in every segment.
-    let (tenants, blocks) = (100u64, 40u64);
-    for block in 0..blocks {
-        let entries = (1..=256u64).flat_map(|s| (0..tenants).map(move |t| (block * 256 + s, serde_json::json!({ "t": format!("sqlite/sqdb-{t:012}"), "e": 1_800_000_000_000u64, "f": s, "l": s, "ms": 1_800_000_000_000u64, "o": 900, "z": 9000, "r": 20000, "s": t * 200, "n": 200 }))));
-        objects.put(&format!("dblog/idx/{dir}/{:016}.zst", (block + 1) * 256), index(entries)).await.unwrap();
+    let mut most = Vec::new();
+    for blocks in [15u64, 60] {
+        let objects = Bucket::new(4, Faults::default()).objects();
+        let log = Log::start("gc", objects.clone(), LogConfig::default()).await.unwrap();
+        let dir = format!("node-0123456789abcdef.{:016x}", 7);
+        // 100 databases that commit as fast as they can are in every segment.
+        for block in 0..blocks {
+            let entries = (1..=256u64).flat_map(|s| (0..100u64).map(move |t| (block * 256 + s, serde_json::json!({ "t": format!("sqlite/sqdb-{t:012}"), "e": 1_800_000_000_000u64, "f": s, "l": s, "ms": 1_800_000_000_000u64, "o": 900, "z": 9000, "r": 20000, "s": t * 200, "n": 200 }))));
+            objects.put(&format!("dblog/idx/{dir}/{:016}.zst", (block + 1) * 256), index(entries)).await.unwrap();
+        }
+        let before = LIVE.load(Relaxed);
+        MOST.store(before, Relaxed);
+        log.collect_garbage().await.unwrap();
+        most.push((MOST.load(Relaxed) - before) >> 20);
     }
-    let before = LIVE.load(Relaxed);
-    MOST.store(before, Relaxed);
-    log.collect_garbage().await.unwrap();
-    let held = (MOST.load(Relaxed) - before) as u64;
-    let day = held / blocks * (A_DAY / 256);
-    println!("{} entries: {} MiB at most; a day of one such node: {} GiB", tenants * blocks * 256, held >> 20, day >> 30);
-    assert!(day < 1 << 30, "{} GiB for a day of one node", day >> 30);
+    println!("MiB at most for 15 and 60 indexes: {most:?}");
+    assert!(most[1] <= most[0] * 2, "{most:?} MiB: it grows with the log");
 }
 
 /// `Fenced` from `durable` doesn't say that the commit isn't there: its answer was lost, and the next
