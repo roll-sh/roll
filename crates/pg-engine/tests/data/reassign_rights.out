@@ -1,0 +1,473 @@
+reassign owned by o_table to r_n1
+    r_su r_mem r_lim r_nos: REASSIGN OWNED
+    r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_table to r_n2
+    r_su r_mem r_nos: REASSIGN OWNED
+    r_lim r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_table to r_n3
+    r_su r_mem r_lim r_nos: REASSIGN OWNED
+    r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_table to r_n4
+    r_su r_mem r_nos: REASSIGN OWNED
+    r_lim r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_serial to r_n1
+    r_su r_mem r_lim r_nos: REASSIGN OWNED
+    r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_serial to r_n2
+    r_su r_mem r_nos: REASSIGN OWNED
+    r_lim r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_serial to r_n3
+    r_su r_mem r_lim r_nos: REASSIGN OWNED
+    r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_serial to r_n4
+    r_su r_mem r_nos: REASSIGN OWNED
+    r_lim r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_type to r_n1
+    r_su r_mem r_lim r_nos: REASSIGN OWNED
+    r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_type to r_n2
+    r_su r_mem r_nos: REASSIGN OWNED
+    r_lim r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_type to r_n3
+    r_su r_mem r_lim r_nos: REASSIGN OWNED
+    r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_type to r_n4
+    r_su r_mem r_nos: REASSIGN OWNED
+    r_lim r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_range to r_n1
+    r_su r_mem r_lim r_nos: REASSIGN OWNED
+    r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_range to r_n2
+    r_su r_mem r_nos: REASSIGN OWNED
+    r_lim r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_range to r_n3
+    r_su r_mem r_lim r_nos: REASSIGN OWNED
+    r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_range to r_n4
+    r_su r_mem r_nos: REASSIGN OWNED
+    r_lim r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_function to r_n1
+    r_su: REASSIGN OWNED
+    r_mem r_lim: 42501 permission denied for schema sc
+    r_nos: 42501 must be able to SET ROLE "r_n1"
+    r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_function to r_n2
+    r_su r_mem: REASSIGN OWNED
+    r_lim r_noi r_out: 42501 permission denied to reassign objects
+    r_nos: 42501 must be able to SET ROLE "r_n2"
+reassign owned by o_function to r_n3
+    r_su r_mem r_lim: REASSIGN OWNED
+    r_nos: 42501 must be able to SET ROLE "r_n3"
+    r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_function to r_n4
+    r_su: REASSIGN OWNED
+    r_mem: 42501 permission denied for schema sc
+    r_lim r_noi r_out: 42501 permission denied to reassign objects
+    r_nos: 42501 must be able to SET ROLE "r_n4"
+reassign owned by o_operator to r_n1
+    r_su: REASSIGN OWNED
+    r_mem r_lim: 42501 permission denied for schema sc
+    r_nos: 42501 must be able to SET ROLE "r_n1"
+    r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_operator to r_n2
+    r_su r_mem: REASSIGN OWNED
+    r_lim r_noi r_out: 42501 permission denied to reassign objects
+    r_nos: 42501 must be able to SET ROLE "r_n2"
+reassign owned by o_operator to r_n3
+    r_su r_mem r_lim: REASSIGN OWNED
+    r_nos: 42501 must be able to SET ROLE "r_n3"
+    r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_operator to r_n4
+    r_su: REASSIGN OWNED
+    r_mem: 42501 permission denied for schema sc
+    r_lim r_noi r_out: 42501 permission denied to reassign objects
+    r_nos: 42501 must be able to SET ROLE "r_n4"
+reassign owned by o_collation to r_n1
+    r_su: REASSIGN OWNED
+    r_mem r_lim: 42501 permission denied for schema sc
+    r_nos: 42501 must be able to SET ROLE "r_n1"
+    r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_collation to r_n2
+    r_su r_mem: REASSIGN OWNED
+    r_lim r_noi r_out: 42501 permission denied to reassign objects
+    r_nos: 42501 must be able to SET ROLE "r_n2"
+reassign owned by o_collation to r_n3
+    r_su r_mem r_lim: REASSIGN OWNED
+    r_nos: 42501 must be able to SET ROLE "r_n3"
+    r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_collation to r_n4
+    r_su: REASSIGN OWNED
+    r_mem: 42501 permission denied for schema sc
+    r_lim r_noi r_out: 42501 permission denied to reassign objects
+    r_nos: 42501 must be able to SET ROLE "r_n4"
+reassign owned by o_conversion to r_n1
+    r_su: REASSIGN OWNED
+    r_mem r_lim: 42501 permission denied for schema sc
+    r_nos: 42501 must be able to SET ROLE "r_n1"
+    r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_conversion to r_n2
+    r_su r_mem: REASSIGN OWNED
+    r_lim r_noi r_out: 42501 permission denied to reassign objects
+    r_nos: 42501 must be able to SET ROLE "r_n2"
+reassign owned by o_conversion to r_n3
+    r_su r_mem r_lim: REASSIGN OWNED
+    r_nos: 42501 must be able to SET ROLE "r_n3"
+    r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_conversion to r_n4
+    r_su: REASSIGN OWNED
+    r_mem: 42501 permission denied for schema sc
+    r_lim r_noi r_out: 42501 permission denied to reassign objects
+    r_nos: 42501 must be able to SET ROLE "r_n4"
+reassign owned by o_dictionary to r_n1
+    r_su: REASSIGN OWNED
+    r_mem r_lim: 42501 permission denied for schema sc
+    r_nos: 42501 must be able to SET ROLE "r_n1"
+    r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_dictionary to r_n2
+    r_su r_mem: REASSIGN OWNED
+    r_lim r_noi r_out: 42501 permission denied to reassign objects
+    r_nos: 42501 must be able to SET ROLE "r_n2"
+reassign owned by o_dictionary to r_n3
+    r_su r_mem r_lim: REASSIGN OWNED
+    r_nos: 42501 must be able to SET ROLE "r_n3"
+    r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_dictionary to r_n4
+    r_su: REASSIGN OWNED
+    r_mem: 42501 permission denied for schema sc
+    r_lim r_noi r_out: 42501 permission denied to reassign objects
+    r_nos: 42501 must be able to SET ROLE "r_n4"
+reassign owned by o_configuration to r_n1
+    r_su: REASSIGN OWNED
+    r_mem r_lim: 42501 permission denied for schema sc
+    r_nos: 42501 must be able to SET ROLE "r_n1"
+    r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_configuration to r_n2
+    r_su r_mem: REASSIGN OWNED
+    r_lim r_noi r_out: 42501 permission denied to reassign objects
+    r_nos: 42501 must be able to SET ROLE "r_n2"
+reassign owned by o_configuration to r_n3
+    r_su r_mem r_lim: REASSIGN OWNED
+    r_nos: 42501 must be able to SET ROLE "r_n3"
+    r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_configuration to r_n4
+    r_su: REASSIGN OWNED
+    r_mem: 42501 permission denied for schema sc
+    r_lim r_noi r_out: 42501 permission denied to reassign objects
+    r_nos: 42501 must be able to SET ROLE "r_n4"
+reassign owned by o_opfamily to r_n1
+    r_su: REASSIGN OWNED
+    r_mem r_lim: 42501 permission denied for schema sc
+    r_nos: 42501 must be able to SET ROLE "r_n1"
+    r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_opfamily to r_n2
+    r_su r_mem: REASSIGN OWNED
+    r_lim r_noi r_out: 42501 permission denied to reassign objects
+    r_nos: 42501 must be able to SET ROLE "r_n2"
+reassign owned by o_opfamily to r_n3
+    r_su r_mem r_lim: REASSIGN OWNED
+    r_nos: 42501 must be able to SET ROLE "r_n3"
+    r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_opfamily to r_n4
+    r_su: REASSIGN OWNED
+    r_mem: 42501 permission denied for schema sc
+    r_lim r_noi r_out: 42501 permission denied to reassign objects
+    r_nos: 42501 must be able to SET ROLE "r_n4"
+reassign owned by o_opclass to r_n1
+    r_su: REASSIGN OWNED
+    r_mem r_lim: 42501 permission denied for schema sc
+    r_nos: 42501 must be able to SET ROLE "r_n1"
+    r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_opclass to r_n2
+    r_su r_mem: REASSIGN OWNED
+    r_lim r_noi r_out: 42501 permission denied to reassign objects
+    r_nos: 42501 must be able to SET ROLE "r_n2"
+reassign owned by o_opclass to r_n3
+    r_su r_mem r_lim: REASSIGN OWNED
+    r_nos: 42501 must be able to SET ROLE "r_n3"
+    r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_opclass to r_n4
+    r_su: REASSIGN OWNED
+    r_mem: 42501 permission denied for schema sc
+    r_lim r_noi r_out: 42501 permission denied to reassign objects
+    r_nos: 42501 must be able to SET ROLE "r_n4"
+reassign owned by o_statistics to r_n1
+    r_su: REASSIGN OWNED
+    r_mem r_lim: 42501 permission denied for schema sc
+    r_nos: 42501 must be able to SET ROLE "r_n1"
+    r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_statistics to r_n2
+    r_su r_mem: REASSIGN OWNED
+    r_lim r_noi r_out: 42501 permission denied to reassign objects
+    r_nos: 42501 must be able to SET ROLE "r_n2"
+reassign owned by o_statistics to r_n3
+    r_su r_mem r_lim: REASSIGN OWNED
+    r_nos: 42501 must be able to SET ROLE "r_n3"
+    r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_statistics to r_n4
+    r_su: REASSIGN OWNED
+    r_mem: 42501 permission denied for schema sc
+    r_lim r_noi r_out: 42501 permission denied to reassign objects
+    r_nos: 42501 must be able to SET ROLE "r_n4"
+reassign owned by o_schema to r_n1
+    r_su r_mem: REASSIGN OWNED
+    r_lim: 42501 permission denied for database reassign_rights
+    r_nos: 42501 must be able to SET ROLE "r_n1"
+    r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_schema to r_n2
+    r_su r_mem: REASSIGN OWNED
+    r_lim r_noi r_out: 42501 permission denied to reassign objects
+    r_nos: 42501 must be able to SET ROLE "r_n2"
+reassign owned by o_schema to r_n3
+    r_su r_mem: REASSIGN OWNED
+    r_lim: 42501 permission denied for database reassign_rights
+    r_nos: 42501 must be able to SET ROLE "r_n3"
+    r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_schema to r_n4
+    r_su r_mem: REASSIGN OWNED
+    r_lim r_noi r_out: 42501 permission denied to reassign objects
+    r_nos: 42501 must be able to SET ROLE "r_n4"
+reassign owned by o_server to r_n1
+    r_su: REASSIGN OWNED
+    r_mem r_lim: 42501 permission denied for foreign-data wrapper fd
+    r_nos: 42501 must be able to SET ROLE "r_n1"
+    r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_server to r_n2
+    r_su r_mem: REASSIGN OWNED
+    r_lim r_noi r_out: 42501 permission denied to reassign objects
+    r_nos: 42501 must be able to SET ROLE "r_n2"
+reassign owned by o_server to r_n3
+    r_su: REASSIGN OWNED
+    r_mem r_lim: 42501 permission denied for foreign-data wrapper fd
+    r_nos: 42501 must be able to SET ROLE "r_n3"
+    r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_server to r_n4
+    r_su: REASSIGN OWNED
+    r_mem: 42501 permission denied for foreign-data wrapper fd
+    r_lim r_noi r_out: 42501 permission denied to reassign objects
+    r_nos: 42501 must be able to SET ROLE "r_n4"
+reassign owned by o_fdw to r_n1
+    r_su r_mem r_lim r_nos: 42501 permission denied to change owner of foreign-data wrapper "fd"
+    r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_fdw to r_n2
+    r_su r_mem r_nos: 42501 permission denied to change owner of foreign-data wrapper "fd"
+    r_lim r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_fdw to r_n3
+    r_su r_mem r_lim r_nos: 42501 permission denied to change owner of foreign-data wrapper "fd"
+    r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_fdw to r_n4
+    r_su r_mem r_nos: 42501 permission denied to change owner of foreign-data wrapper "fd"
+    r_lim r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_language to r_n1
+    r_su r_mem r_lim: REASSIGN OWNED
+    r_nos: 42501 must be able to SET ROLE "r_n1"
+    r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_language to r_n2
+    r_su r_mem: REASSIGN OWNED
+    r_lim r_noi r_out: 42501 permission denied to reassign objects
+    r_nos: 42501 must be able to SET ROLE "r_n2"
+reassign owned by o_language to r_n3
+    r_su r_mem r_lim: REASSIGN OWNED
+    r_nos: 42501 must be able to SET ROLE "r_n3"
+    r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_language to r_n4
+    r_su r_mem: REASSIGN OWNED
+    r_lim r_noi r_out: 42501 permission denied to reassign objects
+    r_nos: 42501 must be able to SET ROLE "r_n4"
+reassign owned by o_publication to r_n1
+    r_su: REASSIGN OWNED
+    r_mem r_lim: 42501 permission denied for database reassign_rights
+    r_nos: 42501 must be able to SET ROLE "r_n1"
+    r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_publication to r_n2
+    r_su r_mem: REASSIGN OWNED
+    r_lim r_noi r_out: 42501 permission denied to reassign objects
+    r_nos: 42501 must be able to SET ROLE "r_n2"
+reassign owned by o_publication to r_n3
+    r_su: REASSIGN OWNED
+    r_mem r_lim: 42501 permission denied for database reassign_rights
+    r_nos: 42501 must be able to SET ROLE "r_n3"
+    r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_publication to r_n4
+    r_su r_mem: REASSIGN OWNED
+    r_lim r_noi r_out: 42501 permission denied to reassign objects
+    r_nos: 42501 must be able to SET ROLE "r_n4"
+reassign owned by o_puball to r_n1
+    r_su: REASSIGN OWNED
+    r_mem r_lim: 42501 permission denied for database reassign_rights
+    r_nos: 42501 must be able to SET ROLE "r_n1"
+    r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_puball to r_n2
+    r_su: REASSIGN OWNED
+    r_mem: 42501 permission denied to change owner of publication "pa"
+    r_lim r_noi r_out: 42501 permission denied to reassign objects
+    r_nos: 42501 must be able to SET ROLE "r_n2"
+reassign owned by o_puball to r_n3
+    r_su: REASSIGN OWNED
+    r_mem r_lim: 42501 permission denied for database reassign_rights
+    r_nos: 42501 must be able to SET ROLE "r_n3"
+    r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_puball to r_n4
+    r_su: REASSIGN OWNED
+    r_mem: 42501 permission denied to change owner of publication "pa"
+    r_lim r_noi r_out: 42501 permission denied to reassign objects
+    r_nos: 42501 must be able to SET ROLE "r_n4"
+reassign owned by o_trigger to r_n1
+    r_su r_mem r_lim r_nos: 42501 permission denied to change owner of event trigger "et"
+    r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_trigger to r_n2
+    r_su r_mem r_nos: 42501 permission denied to change owner of event trigger "et"
+    r_lim r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_trigger to r_n3
+    r_su r_mem r_lim r_nos: 42501 permission denied to change owner of event trigger "et"
+    r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_trigger to r_n4
+    r_su r_mem r_nos: 42501 permission denied to change owner of event trigger "et"
+    r_lim r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_database to r_n1
+    r_su r_mem r_lim: REASSIGN OWNED
+    r_nos: 42501 must be able to SET ROLE "r_n1"
+    r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_database to r_n2
+    r_su r_mem: REASSIGN OWNED
+    r_lim r_noi r_out: 42501 permission denied to reassign objects
+    r_nos: 42501 must be able to SET ROLE "r_n2"
+reassign owned by o_database to r_n3
+    r_su r_mem r_lim: REASSIGN OWNED
+    r_nos: 42501 must be able to SET ROLE "r_n3"
+    r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_database to r_n4
+    r_su r_mem: REASSIGN OWNED
+    r_lim r_noi r_out: 42501 permission denied to reassign objects
+    r_nos: 42501 must be able to SET ROLE "r_n4"
+reassign owned by o_lo to r_n1
+    r_su r_mem r_lim: REASSIGN OWNED
+    r_nos: 42501 must be able to SET ROLE "r_n1"
+    r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_lo to r_n2
+    r_su r_mem: REASSIGN OWNED
+    r_lim r_noi r_out: 42501 permission denied to reassign objects
+    r_nos: 42501 must be able to SET ROLE "r_n2"
+reassign owned by o_lo to r_n3
+    r_su r_mem r_lim: REASSIGN OWNED
+    r_nos: 42501 must be able to SET ROLE "r_n3"
+    r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_lo to r_n4
+    r_su r_mem: REASSIGN OWNED
+    r_lim r_noi r_out: 42501 permission denied to reassign objects
+    r_nos: 42501 must be able to SET ROLE "r_n4"
+reassign owned by o_nothing to r_n1
+    r_su r_mem r_lim r_nos: REASSIGN OWNED
+    r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_nothing to r_n2
+    r_su r_mem r_nos: REASSIGN OWNED
+    r_lim r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_nothing to r_n3
+    r_su r_mem r_lim r_nos: REASSIGN OWNED
+    r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_nothing to r_n4
+    r_su r_mem r_nos: REASSIGN OWNED
+    r_lim r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_function, o_table to r_n1
+    r_su: REASSIGN OWNED
+    r_mem r_lim: 42501 permission denied for schema sc
+    r_nos: 42501 must be able to SET ROLE "r_n1"
+    r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by r_n1 to o_function
+    r_su r_mem r_lim r_nos: REASSIGN OWNED
+    r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by postgres to r_n1
+    r_su: 2BP01 cannot reassign ownership of objects owned by role postgres because they are required by the database system
+    r_mem r_lim r_nos r_noi r_out: 42501 permission denied to reassign objects
+reassign owned by o_nono to r_n1
+    r_su r_mem r_lim r_nos r_noi r_out: 42704 role "o_nono" does not exist
+drop owned by o_table; drop role o_table
+    r_su: DROP ROLE
+    r_mem r_lim r_nos r_noi: 42501 permission denied to drop role
+    r_out: 42501 permission denied to drop objects
+drop owned by o_serial; drop role o_serial
+    r_su: DROP ROLE
+    r_mem r_lim r_nos r_noi: 42501 permission denied to drop role
+    r_out: 42501 permission denied to drop objects
+drop owned by o_type; drop role o_type
+    r_su: DROP ROLE
+    r_mem r_lim r_nos r_noi: 42501 permission denied to drop role
+    r_out: 42501 permission denied to drop objects
+drop owned by o_range; drop role o_range
+    r_su: DROP ROLE
+    r_mem r_lim r_nos r_noi: 42501 permission denied to drop role
+    r_out: 42501 permission denied to drop objects
+drop owned by o_function; drop role o_function
+    r_su: DROP ROLE
+    r_mem r_lim r_nos r_noi: 42501 permission denied to drop role
+    r_out: 42501 permission denied to drop objects
+drop owned by o_operator; drop role o_operator
+    r_su: DROP ROLE
+    r_mem r_lim r_nos r_noi: 42501 permission denied to drop role
+    r_out: 42501 permission denied to drop objects
+drop owned by o_collation; drop role o_collation
+    r_su: DROP ROLE
+    r_mem r_lim r_nos r_noi: 42501 permission denied to drop role
+    r_out: 42501 permission denied to drop objects
+drop owned by o_conversion; drop role o_conversion
+    r_su: DROP ROLE
+    r_mem r_lim r_nos r_noi: 42501 permission denied to drop role
+    r_out: 42501 permission denied to drop objects
+drop owned by o_dictionary; drop role o_dictionary
+    r_su: DROP ROLE
+    r_mem r_lim r_nos r_noi: 42501 permission denied to drop role
+    r_out: 42501 permission denied to drop objects
+drop owned by o_configuration; drop role o_configuration
+    r_su: DROP ROLE
+    r_mem r_lim r_nos r_noi: 42501 permission denied to drop role
+    r_out: 42501 permission denied to drop objects
+drop owned by o_opfamily; drop role o_opfamily
+    r_su: DROP ROLE
+    r_mem r_lim r_nos r_noi: 42501 permission denied to drop role
+    r_out: 42501 permission denied to drop objects
+drop owned by o_opclass; drop role o_opclass
+    r_su: DROP ROLE
+    r_mem r_lim r_nos r_noi: 42501 permission denied to drop role
+    r_out: 42501 permission denied to drop objects
+drop owned by o_statistics; drop role o_statistics
+    r_su: DROP ROLE
+    r_mem r_lim r_nos r_noi: 42501 permission denied to drop role
+    r_out: 42501 permission denied to drop objects
+drop owned by o_schema; drop role o_schema
+    r_su: DROP ROLE
+    r_mem r_lim r_nos r_noi: 42501 permission denied to drop role
+    r_out: 42501 permission denied to drop objects
+drop owned by o_server; drop role o_server
+    r_su: DROP ROLE
+    r_mem r_lim r_nos r_noi: 42501 permission denied to drop role
+    r_out: 42501 permission denied to drop objects
+drop owned by o_fdw; drop role o_fdw
+    r_su r_mem r_lim r_nos r_noi: 2BP01 cannot drop foreign-data wrapper fd because other objects depend on it
+    r_out: 42501 permission denied to drop objects
+drop owned by o_language; drop role o_language
+    r_su: DROP ROLE
+    r_mem r_lim r_nos r_noi: 42501 permission denied to drop role
+    r_out: 42501 permission denied to drop objects
+drop owned by o_publication; drop role o_publication
+    r_su: DROP ROLE
+    r_mem r_lim r_nos r_noi: 42501 permission denied to drop role
+    r_out: 42501 permission denied to drop objects
+drop owned by o_puball; drop role o_puball
+    r_su: DROP ROLE
+    r_mem r_lim r_nos r_noi: 42501 permission denied to drop role
+    r_out: 42501 permission denied to drop objects
+drop owned by o_trigger; drop role o_trigger
+    r_su: DROP ROLE
+    r_mem r_lim r_nos r_noi: 42501 permission denied to drop role
+    r_out: 42501 permission denied to drop objects
+drop owned by o_database; drop role o_database
+    r_su: 2BP01 role "o_database" cannot be dropped because some objects depend on it
+    r_mem r_lim r_nos r_noi: 42501 permission denied to drop role
+    r_out: 42501 permission denied to drop objects
+drop owned by o_lo; drop role o_lo
+    r_su: DROP ROLE
+    r_mem r_lim r_nos r_noi: 42501 permission denied to drop role
+    r_out: 42501 permission denied to drop objects
+drop owned by o_nothing; drop role o_nothing
+    r_su: DROP ROLE
+    r_mem r_lim r_nos r_noi: 42501 permission denied to drop role
+    r_out: 42501 permission denied to drop objects

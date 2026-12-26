@@ -1,0 +1,213 @@
+> CREATE TABLE a362_dh (id int, u numeric, t text) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a362_dh SELECT i, i, 'v' || i FROM generate_series(1, 20000) i
+-- INSERT 0 20000
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> SET work_mem = '64kB'
+-- SET
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT u FROM a362_dh ORDER BY 1
+QUERY PLAN:text
+Sort (actual rows=20000.00 loops=1)
+  Sort Key: u
+  Sort Method: external merge  Disk: 224kB
+  ->  Seq Scan on a362_dh (actual rows=20000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT u + 0 FROM a362_dh ORDER BY 1
+QUERY PLAN:text
+Sort (actual rows=20000.00 loops=1)
+  Sort Key: ((u + '0'::numeric))
+  Sort Method: external merge  Disk: 280kB
+  ->  Seq Scan on a362_dh (actual rows=20000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT id::numeric FROM a362_dh ORDER BY 1
+QUERY PLAN:text
+Sort (actual rows=20000.00 loops=1)
+  Sort Key: ((id)::numeric)
+  Sort Method: external merge  Disk: 280kB
+  ->  Seq Scan on a362_dh (actual rows=20000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT t FROM a362_dh ORDER BY 1
+QUERY PLAN:text
+Sort (actual rows=20000.00 loops=1)
+  Sort Key: t
+  Sort Method: external merge  Disk: 224kB
+  ->  Seq Scan on a362_dh (actual rows=20000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT 'v' || id FROM a362_dh ORDER BY 1
+QUERY PLAN:text
+Sort (actual rows=20000.00 loops=1)
+  Sort Key: (('v'::text || (id)::text))
+  Sort Method: external merge  Disk: 280kB
+  ->  Seq Scan on a362_dh (actual rows=20000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT u FROM (SELECT u FROM a362_dh OFFSET 0) x ORDER BY 1
+QUERY PLAN:text
+Sort (actual rows=20000.00 loops=1)
+  Sort Key: a362_dh.u
+  Sort Method: external merge  Disk: 224kB
+  ->  Seq Scan on a362_dh (actual rows=20000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT x FROM (SELECT u + 0 AS x FROM a362_dh OFFSET 0) y ORDER BY 1
+QUERY PLAN:text
+Sort (actual rows=20000.00 loops=1)
+  Sort Key: ((a362_dh.u + '0'::numeric))
+  Sort Method: external merge  Disk: 280kB
+  ->  Seq Scan on a362_dh (actual rows=20000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT u, id FROM a362_dh ORDER BY 1
+QUERY PLAN:text
+Sort (actual rows=20000.00 loops=1)
+  Sort Key: u
+  Sort Method: external merge  Disk: 456kB
+  ->  Seq Scan on a362_dh (actual rows=20000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT u + 0, id FROM a362_dh ORDER BY 1
+QUERY PLAN:text
+Sort (actual rows=20000.00 loops=1)
+  Sort Key: ((u + '0'::numeric))
+  Sort Method: external merge  Disk: 456kB
+  ->  Seq Scan on a362_dh (actual rows=20000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT u + 0 FROM a362_dh ORDER BY id
+QUERY PLAN:text
+Sort (actual rows=20000.00 loops=1)
+  Sort Key: id
+  Sort Method: external merge  Disk: 456kB
+  ->  Seq Scan on a362_dh (actual rows=20000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT u FROM a362_dh ORDER BY id
+QUERY PLAN:text
+Sort (actual rows=20000.00 loops=1)
+  Sort Key: id
+  Sort Method: external merge  Disk: 456kB
+  ->  Seq Scan on a362_dh (actual rows=20000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) WITH c AS MATERIALIZED (SELECT u + 0 AS x FROM a362_dh) SELECT x FROM c ORDER BY 1
+QUERY PLAN:text
+Sort (actual rows=20000.00 loops=1)
+  Sort Key: c.x
+  Sort Method: external merge  Disk: 224kB
+  CTE c
+    ->  Seq Scan on a362_dh (actual rows=20000.00 loops=1)
+  ->  CTE Scan on c (actual rows=20000.00 loops=1)
+        Storage: Disk  Maximum Storage: 312kB
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT 1.5 + 0 FROM a362_dh ORDER BY 1
+QUERY PLAN:text
+Seq Scan on a362_dh (actual rows=20000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT repeat('x', 200) || id FROM a362_dh ORDER BY 1
+QUERY PLAN:text
+Sort (actual rows=20000.00 loops=1)
+  Sort Key: (('xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'::text || (id)::text))
+  Sort Method: external merge  Disk: 4176kB
+  ->  Seq Scan on a362_dh (actual rows=20000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT u + 0 FROM a362_dh UNION ALL SELECT u + 1 FROM a362_dh ORDER BY 1
+QUERY PLAN:text
+Sort (actual rows=40000.00 loops=1)
+  Sort Key: ((a362_dh.u + '0'::numeric))
+  Sort Method: external merge  Disk: 536kB
+  ->  Append (actual rows=40000.00 loops=1)
+        ->  Seq Scan on a362_dh (actual rows=20000.00 loops=1)
+        ->  Seq Scan on a362_dh a362_dh_1 (actual rows=20000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT u FROM a362_dh GROUP BY u ORDER BY 1
+QUERY PLAN:text
+Sort (actual rows=20000.00 loops=1)
+  Sort Key: u
+  Sort Method: external merge  Disk: 224kB
+  ->  HashAggregate (actual rows=20000.00 loops=1)
+        Group Key: u
+        Batches: 138  Memory Usage: 185kB  Disk Usage: 696kB
+        ->  Seq Scan on a362_dh (actual rows=20000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT x FROM (SELECT sum(u) OVER (ORDER BY id) AS x FROM a362_dh) w ORDER BY 1
+QUERY PLAN:text
+Sort (actual rows=20000.00 loops=1)
+  Sort Key: w.x
+  Sort Method: external merge  Disk: 304kB
+  ->  Subquery Scan on w (actual rows=20000.00 loops=1)
+        ->  WindowAgg (actual rows=20000.00 loops=1)
+              Window: w1 AS (ORDER BY a362_dh.id)
+              Storage: Memory  Maximum Storage: 17kB
+              ->  Sort (actual rows=20000.00 loops=1)
+                    Sort Key: a362_dh.id
+                    Sort Method: external merge  Disk: 416kB
+                    ->  Seq Scan on a362_dh (actual rows=20000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT x FROM (VALUES ('a'), ('b'), ('c')) v(x), generate_series(1, 5000) ORDER BY 1
+QUERY PLAN:text
+Sort (actual rows=15000.00 loops=1)
+  Sort Key: "*VALUES*".column1
+  Sort Method: external merge  Disk: 128kB
+  ->  Nested Loop (actual rows=15000.00 loops=1)
+        ->  Function Scan on generate_series (actual rows=5000.00 loops=1)
+        ->  Materialize (actual rows=3.00 loops=5000)
+              Storage: Memory  Maximum Storage: 17kB
+              ->  Values Scan on "*VALUES*" (actual rows=3.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT * FROM (VALUES (1.5), (2.5), (0.5)) v(x) ORDER BY 1
+QUERY PLAN:text
+Sort (actual rows=3.00 loops=1)
+  Sort Key: "*VALUES*".column1
+  Sort Method: quicksort  Memory: 25kB
+  ->  Values Scan on "*VALUES*" (actual rows=3.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT generate_series(1, 20000)::numeric ORDER BY 1
+QUERY PLAN:text
+Sort (actual rows=20000.00 loops=1)
+  Sort Key: (((generate_series(1, 20000)))::numeric)
+  Sort Method: external merge  Disk: 280kB
+  ->  Result (actual rows=20000.00 loops=1)
+        ->  ProjectSet (actual rows=20000.00 loops=1)
+              ->  Result (actual rows=1.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT id * interval '1 second' FROM a362_dh ORDER BY 1
+QUERY PLAN:text
+Sort (actual rows=20000.00 loops=1)
+  Sort Key: (((id)::double precision * '00:00:01'::interval))
+  Sort Method: external merge  Disk: 408kB
+  ->  Seq Scan on a362_dh (actual rows=20000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT md5(id::text)::uuid FROM a362_dh ORDER BY 1
+QUERY PLAN:text
+Sort (actual rows=20000.00 loops=1)
+  Sort Key: ((md5((id)::text))::uuid)
+  Sort Method: external merge  Disk: 408kB
+  ->  Seq Scan on a362_dh (actual rows=20000.00 loops=1)
+-- EXPLAIN
+
+> SELECT u + 0 FROM a362_dh ORDER BY 1 OFFSET 19997
+?column?:numeric
+19998
+19999
+20000
+-- SELECT 3
+

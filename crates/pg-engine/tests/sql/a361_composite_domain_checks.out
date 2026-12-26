@@ -1,0 +1,251 @@
+> CREATE DOMAIN a361c_d AS int CHECK (VALUE > 0)
+-- CREATE DOMAIN
+
+> CREATE DOMAIN a361c_n AS text NOT NULL
+-- CREATE DOMAIN
+
+> CREATE TYPE a361c_ct AS (f a361c_d, g varchar(3), h a361c_d[], n a361c_n)
+-- CREATE TYPE
+
+> CREATE TYPE a361c_out AS (id int, c a361c_ct)
+-- CREATE TYPE
+
+> CREATE TABLE a361c_t (id int, r a361c_ct, ra a361c_ct[])
+-- CREATE TABLE
+
+> SELECT ROW(1, 'a', '{1}', 'x')::a361c_ct
+row:user
+(1,a,{1},x)
+-- SELECT 1
+
+> SELECT ROW(0, 'a', '{1}', 'x')::a361c_ct
+ERROR 23514: value for domain a361c_d violates check constraint "a361c_d_check"
+OBJECTS: schema=public datatype=a361c_d constraint=a361c_d_check
+
+> SELECT ROW(1, 'a', '{0}', 'x')::a361c_ct
+ERROR 23514: value for domain a361c_d violates check constraint "a361c_d_check" (at 20)
+OBJECTS: schema=public datatype=a361c_d constraint=a361c_d_check
+
+> SELECT ROW(1, 'a', '{1}', NULL)::a361c_ct
+ERROR 23502: domain a361c_n does not allow null values
+OBJECTS: schema=public datatype=a361c_n
+
+> SELECT '(0,a,{1},x)'::a361c_ct
+ERROR 23514: value for domain a361c_d violates check constraint "a361c_d_check" (at 8)
+OBJECTS: schema=public datatype=a361c_d constraint=a361c_d_check
+
+> SELECT '(1,a,{1},)'::a361c_ct
+ERROR 23502: domain a361c_n does not allow null values (at 8)
+OBJECTS: schema=public datatype=a361c_n
+
+> SELECT ROW(7, ROW(0, 'a', '{1}', 'x'))::a361c_out
+ERROR 23514: value for domain a361c_d violates check constraint "a361c_d_check"
+OBJECTS: schema=public datatype=a361c_d constraint=a361c_d_check
+
+> SELECT '(7,"(1,a,{-2},x)")'::a361c_out
+ERROR 23514: value for domain a361c_d violates check constraint "a361c_d_check" (at 8)
+OBJECTS: schema=public datatype=a361c_d constraint=a361c_d_check
+
+> SELECT ARRAY[ROW(1, 'a', '{1}', 'x'), ROW(0, 'a', '{1}', 'x')]::a361c_ct[]
+ERROR 23514: value for domain a361c_d violates check constraint "a361c_d_check"
+OBJECTS: schema=public datatype=a361c_d constraint=a361c_d_check
+
+> SELECT NULL::a361c_ct, ROW(NULL, 'a', NULL, 'x')::a361c_ct
+a361c_ct:user | row:user
+NULL | (,a,,x)
+-- SELECT 1
+
+> INSERT INTO a361c_t VALUES (1, ROW(0, 'a', '{1}', 'x'), NULL)
+ERROR 23514: value for domain a361c_d violates check constraint "a361c_d_check"
+OBJECTS: schema=public datatype=a361c_d constraint=a361c_d_check
+
+> INSERT INTO a361c_t VALUES (2, '(1,a,{-1},x)', NULL)
+ERROR 23514: value for domain a361c_d violates check constraint "a361c_d_check" (at 32)
+OBJECTS: schema=public datatype=a361c_d constraint=a361c_d_check
+
+> INSERT INTO a361c_t VALUES (3, ROW(1, 'a', '{1}', 'x'), ARRAY[ROW(0, 'a', '{1}', 'x')::a361c_ct])
+ERROR 23514: value for domain a361c_d violates check constraint "a361c_d_check"
+OBJECTS: schema=public datatype=a361c_d constraint=a361c_d_check
+
+> INSERT INTO a361c_t VALUES (4, ROW(1, 'a', '{1}', 'x'), '{"(0,a,{1},x)"}')
+ERROR 23514: value for domain a361c_d violates check constraint "a361c_d_check" (at 57)
+OBJECTS: schema=public datatype=a361c_d constraint=a361c_d_check
+
+> INSERT INTO a361c_t VALUES (5, ROW(1, 'a', '{1}', 'x'), NULL)
+-- INSERT 0 1
+
+> UPDATE a361c_t SET r.f = 0 WHERE id = 5
+ERROR 23514: value for domain a361c_d violates check constraint "a361c_d_check"
+OBJECTS: schema=public datatype=a361c_d constraint=a361c_d_check
+
+> UPDATE a361c_t SET r.n = NULL WHERE id = 5
+ERROR 23502: domain a361c_n does not allow null values
+OBJECTS: schema=public datatype=a361c_n
+
+> UPDATE a361c_t SET r.h = '{0}' WHERE id = 5
+ERROR 23514: value for domain a361c_d violates check constraint "a361c_d_check" (at 26)
+OBJECTS: schema=public datatype=a361c_d constraint=a361c_d_check
+
+> UPDATE a361c_t SET r = ROW(-1, 'a', '{1}', 'x') WHERE id = 5
+ERROR 23514: value for domain a361c_d violates check constraint "a361c_d_check"
+OBJECTS: schema=public datatype=a361c_d constraint=a361c_d_check
+
+> UPDATE a361c_t SET r.f = 9, ra = ARRAY[r] WHERE id = 5
+-- UPDATE 1
+
+> INSERT INTO a361c_t (id, r.f, r.n) VALUES (6, 0, 'x')
+ERROR 23514: value for domain a361c_d violates check constraint "a361c_d_check"
+OBJECTS: schema=public datatype=a361c_d constraint=a361c_d_check
+
+> INSERT INTO a361c_t (id, r.f, r.n) VALUES (7, 1, 'x')
+-- INSERT 0 1
+
+> INSERT INTO a361c_t SELECT 8, ROW(g - 1, 'a', '{1}', 'x')::a361c_ct, NULL FROM generate_series(1, 2) g
+ERROR 23514: value for domain a361c_d violates check constraint "a361c_d_check"
+OBJECTS: schema=public datatype=a361c_d constraint=a361c_d_check
+
+> PREPARE a361c_p(a361c_ct) AS INSERT INTO a361c_t VALUES (9, $1, NULL)
+-- PREPARE
+
+> EXECUTE a361c_p('(0,a,{1},x)')
+ERROR 23514: value for domain a361c_d violates check constraint "a361c_d_check" (at 17)
+OBJECTS: schema=public datatype=a361c_d constraint=a361c_d_check
+
+> EXECUTE a361c_p('(3,a,{1},x)')
+-- INSERT 0 1
+
+> SELECT id, r, ra FROM a361c_t ORDER BY id
+id:int4 | r:user | ra:user
+5 | (9,a,{1},x) | {"(1,a,{1},x)"}
+7 | (1,,,x) | NULL
+9 | (3,a,{1},x) | NULL
+-- SELECT 3
+
+> CREATE FUNCTION a361c_arg(c a361c_ct) RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN (c).f; END $$
+-- CREATE FUNCTION
+
+> SELECT a361c_arg(ROW(1, 'a', '{1}', 'x'))
+a361c_arg:int4
+1
+-- SELECT 1
+
+> SELECT a361c_arg(ROW(0, 'a', '{1}', 'x'))
+ERROR 23514: value for domain a361c_d violates check constraint "a361c_d_check"
+OBJECTS: schema=public datatype=a361c_d constraint=a361c_d_check
+
+> SELECT a361c_arg('(0,a,{1},x)')
+ERROR 23514: value for domain a361c_d violates check constraint "a361c_d_check" (at 18)
+OBJECTS: schema=public datatype=a361c_d constraint=a361c_d_check
+
+> CREATE FUNCTION a361c_var(i int) RETURNS a361c_ct LANGUAGE plpgsql AS $$ DECLARE v a361c_ct; BEGIN v := ROW(1, 'a', '{1}', 'x'); v.f := i; RETURN v; END $$
+-- CREATE FUNCTION
+
+> SELECT a361c_var(2)
+a361c_var:user
+(2,a,{1},x)
+-- SELECT 1
+
+> SELECT a361c_var(0)
+ERROR 23514: value for domain a361c_d violates check constraint "a361c_d_check"
+CONTEXT: PL/pgSQL function a361c_var(integer) line 1 at assignment
+OBJECTS: schema=public datatype=a361c_d constraint=a361c_d_check
+
+> CREATE FUNCTION a361c_var2(i int) RETURNS a361c_ct LANGUAGE plpgsql AS $$ DECLARE v a361c_ct; BEGIN v := ROW(i, 'a', '{1}', 'x'); RETURN v; END $$
+-- CREATE FUNCTION
+
+> SELECT a361c_var2(0)
+ERROR 23514: value for domain a361c_d violates check constraint "a361c_d_check"
+CONTEXT: PL/pgSQL function a361c_var2(integer) line 1 at assignment
+OBJECTS: schema=public datatype=a361c_d constraint=a361c_d_check
+
+> CREATE FUNCTION a361c_into(i int) RETURNS a361c_ct LANGUAGE plpgsql AS $$ DECLARE v a361c_ct; BEGIN SELECT i, 'a', '{1}', 'x' INTO v; RETURN v; END $$
+-- CREATE FUNCTION
+
+> SELECT a361c_into(0)
+ERROR 23514: value for domain a361c_d violates check constraint "a361c_d_check"
+CONTEXT: PL/pgSQL function a361c_into(integer) line 1 at SQL statement
+OBJECTS: schema=public datatype=a361c_d constraint=a361c_d_check
+
+> CREATE FUNCTION a361c_sql(i int) RETURNS a361c_ct LANGUAGE sql AS $$ SELECT i, 'a'::varchar(3), '{1}'::int[], 'x'::text $$
+-- CREATE FUNCTION
+
+> SELECT a361c_sql(1)
+a361c_sql:user
+(1,a,{1},x)
+-- SELECT 1
+
+> SELECT a361c_sql(0)
+ERROR 23514: value for domain a361c_d violates check constraint "a361c_d_check"
+CONTEXT: SQL function "a361c_sql" statement 1
+OBJECTS: schema=public datatype=a361c_d constraint=a361c_d_check
+
+> CREATE FUNCTION a361c_sql2(i int) RETURNS a361c_ct LANGUAGE sql AS $$ SELECT ROW(i, 'a', '{1}', 'x')::a361c_ct $$
+-- CREATE FUNCTION
+
+> SELECT a361c_sql2(0)
+ERROR 23514: value for domain a361c_d violates check constraint "a361c_d_check"
+OBJECTS: schema=public datatype=a361c_d constraint=a361c_d_check
+
+> CREATE FUNCTION a361c_out(i int, OUT o a361c_ct) LANGUAGE plpgsql AS $$ BEGIN o.f := i; o.n := 'x'; END $$
+-- CREATE FUNCTION
+
+> SELECT a361c_out(0)
+ERROR 23514: value for domain a361c_d violates check constraint "a361c_d_check"
+CONTEXT: PL/pgSQL function a361c_out(integer) line 1 at assignment
+OBJECTS: schema=public datatype=a361c_d constraint=a361c_d_check
+
+> INSERT INTO a361c_t SELECT 10, a361c_var(4), NULL
+-- INSERT 0 1
+
+> UPDATE a361c_t SET r = (SELECT ROW(0, 'a', '{1}', 'x')::a361c_ct) WHERE id = 10
+ERROR 23514: value for domain a361c_d violates check constraint "a361c_d_check"
+OBJECTS: schema=public datatype=a361c_d constraint=a361c_d_check
+
+> SELECT id, r FROM a361c_t WHERE id = 10
+id:int4 | r:user
+10 | (4,a,{1},x)
+-- SELECT 1
+
+> DROP FUNCTION a361c_arg(a361c_ct), a361c_var(int), a361c_var2(int), a361c_into(int), a361c_sql(int), a361c_sql2(int), a361c_out(int)
+-- DROP FUNCTION
+
+> CREATE VIEW a361c_v AS SELECT ROW(0, 'a', '{1}', 'x')::a361c_ct AS c, ROW(id, 'b', NULL, 'y')::a361c_ct AS d FROM a361c_t
+-- CREATE VIEW
+
+> SELECT pg_get_viewdef('a361c_v'::regclass)
+pg_get_viewdef:text
+ SELECT ROW((0)::a361c_d, 'a'::character varying(3), '{1}'::a361c_d[], ('x'::text)::a361c_n)::a361c_ct AS c,
+    ROW((id)::a361c_d, 'b'::character varying(3), NULL::a361c_d[], ('y'::text)::a361c_n)::a361c_ct AS d
+   FROM a361c_t;
+-- SELECT 1
+
+> SELECT d FROM a361c_v ORDER BY 1
+d:user
+(5,b,,y)
+(7,b,,y)
+(9,b,,y)
+(10,b,,y)
+-- SELECT 4
+
+> SELECT c FROM a361c_v
+ERROR 23514: value for domain a361c_d violates check constraint "a361c_d_check"
+OBJECTS: schema=public datatype=a361c_d constraint=a361c_d_check
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT ROW(id, 'b', NULL, 'y')::a361c_ct, pg_typeof(ROW(id, 'b', NULL, 'y')::a361c_ct) FROM a361c_t
+QUERY PLAN:text
+Seq Scan on public.a361c_t
+  Output: ROW((id)::a361c_d, 'b'::character varying(3), NULL::a361c_d[], ('y'::text)::a361c_n)::a361c_ct, pg_typeof(ROW((id)::a361c_d, 'b'::character varying(3), NULL::a361c_d[], ('y'::text)::a361c_n)::a361c_ct)
+-- EXPLAIN
+
+> DROP VIEW a361c_v
+-- DROP VIEW
+
+> DROP TABLE a361c_t
+-- DROP TABLE
+
+> DROP TYPE a361c_out, a361c_ct
+-- DROP TYPE
+
+> DROP DOMAIN a361c_d, a361c_n
+-- DROP DOMAIN
+

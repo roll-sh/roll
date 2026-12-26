@@ -1,0 +1,196 @@
+> CREATE TABLE o (id int PRIMARY KEY, x int, y int)
+-- CREATE TABLE
+
+> INSERT INTO o SELECT i, i % 7, i % 5 FROM generate_series(1, 300) i
+-- INSERT 0 300
+
+> CREATE TABLE u (id int PRIMARY KEY, x int, y int)
+-- CREATE TABLE
+
+> INSERT INTO u SELECT i, nullif(i % 9, 8), i % 4 FROM generate_series(1, 90) i
+-- INSERT 0 90
+
+> VACUUM ANALYZE o
+-- VACUUM
+
+> VACUUM ANALYZE u
+-- VACUUM
+
+> SELECT count(*), sum(o.id * l.v) FROM o LEFT JOIN LATERAL (SELECT o.y v, a.id FROM u a JOIN u b ON a.id = b.id WHERE a.y = o.x - 1) l ON true WHERE o.id < 40
+count:int8 | sum:int8
+555 | 22593
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT count(*), sum(o.id * l.v) FROM o LEFT JOIN LATERAL (SELECT o.y v, a.id FROM u a JOIN u b ON a.id = b.id WHERE a.y = o.x - 1) l ON true WHERE o.id < 40
+QUERY PLAN:text
+Aggregate
+  ->  Nested Loop Left Join
+        ->  Seq Scan on o
+              Filter: (id < 40)
+        ->  Memoize
+              Cache Key: (o.x - 1), o.y
+              Cache Mode: binary
+              ->  Seq Scan on u b
+                    Filter: (y = (o.x - 1))
+-- EXPLAIN
+
+> CREATE TABLE n (id int PRIMARY KEY, x int, y numeric)
+-- CREATE TABLE
+
+> INSERT INTO n SELECT i, i % 7, CASE WHEN i % 2 = 0 THEN 1 ELSE 1.0 END FROM generate_series(1, 300) i
+-- INSERT 0 300
+
+> VACUUM ANALYZE n
+-- VACUUM
+
+> SELECT l.v::text, count(*) FROM n LEFT JOIN LATERAL (SELECT n.y v, a.id FROM u a JOIN u b ON a.id = b.id WHERE a.y = n.x - 1) l ON true WHERE n.id < 40 GROUP BY 1 ORDER BY 1
+v:text | count:int8
+1 | 270
+1.0 | 270
+NULL | 15
+-- SELECT 3
+
+> CREATE TABLE nu (id int PRIMARY KEY, y numeric)
+-- CREATE TABLE
+
+> INSERT INTO nu SELECT i, i % 4 FROM generate_series(1, 90) i
+-- INSERT 0 90
+
+> CREATE INDEX ON nu (y)
+-- CREATE INDEX
+
+> VACUUM ANALYZE nu
+-- VACUUM
+
+> SELECT l.v::text, count(*) FROM n LEFT JOIN LATERAL (SELECT n.y v, a.id FROM nu a WHERE a.y = n.y) l ON true WHERE n.id < 40 GROUP BY 1 ORDER BY 1
+v:text | count:int8
+1 | 437
+1.0 | 460
+-- SELECT 2
+
+> SELECT l.v::text, count(*) FROM n LEFT JOIN LATERAL (SELECT n.y v, a.id FROM nu a JOIN nu b ON a.id = b.id WHERE a.y = n.y) l ON true WHERE n.id < 40 GROUP BY 1 ORDER BY 1
+v:text | count:int8
+1 | 437
+1.0 | 460
+-- SELECT 2
+
+> CREATE TABLE mo (id int PRIMARY KEY, x int, y int)
+-- CREATE TABLE
+
+> INSERT INTO mo SELECT i, i % 7, i % 5 FROM generate_series(1, 300) i
+-- INSERT 0 300
+
+> CREATE TABLE mu (id int PRIMARY KEY, y int)
+-- CREATE TABLE
+
+> INSERT INTO mu SELECT i, i % 4 FROM generate_series(1, 90) i
+-- INSERT 0 90
+
+> CREATE INDEX ON mu (y)
+-- CREATE INDEX
+
+> CREATE TABLE mg (id int, x int, y int)
+-- CREATE TABLE
+
+> INSERT INTO mg SELECT i, i % 3, i % 4 FROM generate_series(1, 6) i
+-- INSERT 0 6
+
+> ANALYZE
+-- ANALYZE
+
+> SELECT count(*), sum(q.id * 7 + coalesce(q.v, 0) * coalesce(q.lid, 1)) FROM (SELECT mo.id, l.v, l.id lid FROM mo LEFT JOIN LATERAL (SELECT mo.x v, mu.id FROM mu WHERE mu.y = mo.x / 3) l ON true WHERE mo.id < 60) q
+count:int8 | sum:int8
+1331 | 460062
+-- SELECT 1
+
+> SELECT count(*), sum(q.id * 7 + coalesce(q.v, 0) * coalesce(q.lid, 1)) FROM (SELECT mo.id, l.v, l.id lid FROM mo LEFT JOIN LATERAL (SELECT mo.x + mu.id v, mu.id FROM mu WHERE mu.id = mo.x / 3) l ON true) q
+count:int8 | sum:int8
+300 | 317383
+-- SELECT 1
+
+> SELECT count(*), sum(q.id * 7 + coalesce(q.v, 0) * coalesce(q.lid, 1)) FROM (SELECT mo.id, l.v, l.id lid FROM mo LEFT JOIN LATERAL (SELECT mo.y v, a.id FROM mu a JOIN mu b ON a.id = b.id WHERE a.y = mo.x / 3) l ON true WHERE mo.id < 60) q
+count:int8 | sum:int8
+1331 | 402792
+-- SELECT 1
+
+> SELECT count(*), sum(q.id * 7 + coalesce(q.v, 0) * coalesce(q.lid, 1)) FROM (SELECT mo.id, l.v, l.id lid FROM mo LEFT JOIN LATERAL (SELECT mo.x v, a.id FROM mu a JOIN mu b ON a.id = b.id WHERE a.y = mo.x / 3) l ON true WHERE mo.id < 60) q
+count:int8 | sum:int8
+1331 | 460062
+-- SELECT 1
+
+> SELECT count(*), sum(q.id * 7 + coalesce(q.v, 0) * coalesce(q.lid, 1)) FROM (SELECT mo.id, l.v, l.id lid FROM mo LEFT JOIN LATERAL (SELECT mo.x % 2 v, mo.x w, mu.id FROM mu WHERE mu.y = abs(mo.x - 3)) l ON true WHERE mo.id < 60) q
+count:int8 | sum:int8
+1332 | 306639
+-- SELECT 1
+
+> SELECT g.id, (SELECT sum(b.k * 100 + coalesce(c.id, 0)) FROM mo LEFT JOIN (SELECT coalesce(mu.y, g.y) + g.x k, mu.id FROM mu) b ON b.id = mo.x LEFT JOIN mu c ON c.id = b.k WHERE mo.id < 50) FROM mg g ORDER BY 1
+id:int4 | sum:int8
+1 | 10605
+2 | 14847
+3 | 6363
+4 | 10605
+5 | 14847
+6 | 6363
+-- SELECT 6
+
+> SELECT g.id, l.s FROM mg g, LATERAL (SELECT sum(b.k * 100 + coalesce(c.id, 0)) s FROM mo LEFT JOIN LATERAL (SELECT coalesce(mu.y, g.y) + g.x + mo.y k, mu.id FROM mu WHERE mu.id = mo.x) b ON true LEFT JOIN LATERAL (SELECT mu.id FROM mu WHERE mu.id = b.k) c ON true WHERE mo.id < 50) l ORDER BY 1
+id:int4 | s:int8
+1 | 19089
+2 | 23331
+3 | 14847
+4 | 19089
+5 | 23331
+6 | 14847
+-- SELECT 6
+
+> SET enable_hashjoin = off
+-- SET
+
+> SET enable_mergejoin = off
+-- SET
+
+> SELECT count(*), sum(q.id * 7 + coalesce(q.v, 0) * coalesce(q.lid, 1)) FROM (SELECT mo.id, l.v, l.id lid FROM mo LEFT JOIN LATERAL (SELECT mo.x v, mu.id FROM mu WHERE mu.y = mo.x / 3) l ON true WHERE mo.id < 60) q
+count:int8 | sum:int8
+1331 | 460062
+-- SELECT 1
+
+> SELECT count(*), sum(q.id * 7 + coalesce(q.v, 0) * coalesce(q.lid, 1)) FROM (SELECT mo.id, l.v, l.id lid FROM mo LEFT JOIN LATERAL (SELECT mo.x + mu.id v, mu.id FROM mu WHERE mu.id = mo.x / 3) l ON true) q
+count:int8 | sum:int8
+300 | 317383
+-- SELECT 1
+
+> SELECT count(*), sum(q.id * 7 + coalesce(q.v, 0) * coalesce(q.lid, 1)) FROM (SELECT mo.id, l.v, l.id lid FROM mo LEFT JOIN LATERAL (SELECT mo.y v, a.id FROM mu a JOIN mu b ON a.id = b.id WHERE a.y = mo.x / 3) l ON true WHERE mo.id < 60) q
+count:int8 | sum:int8
+1331 | 402792
+-- SELECT 1
+
+> SELECT count(*), sum(q.id * 7 + coalesce(q.v, 0) * coalesce(q.lid, 1)) FROM (SELECT mo.id, l.v, l.id lid FROM mo LEFT JOIN LATERAL (SELECT mo.x v, a.id FROM mu a JOIN mu b ON a.id = b.id WHERE a.y = mo.x / 3) l ON true WHERE mo.id < 60) q
+count:int8 | sum:int8
+1331 | 460062
+-- SELECT 1
+
+> SELECT count(*), sum(q.id * 7 + coalesce(q.v, 0) * coalesce(q.lid, 1)) FROM (SELECT mo.id, l.v, l.id lid FROM mo LEFT JOIN LATERAL (SELECT mo.x % 2 v, mo.x w, mu.id FROM mu WHERE mu.y = abs(mo.x - 3)) l ON true WHERE mo.id < 60) q
+count:int8 | sum:int8
+1332 | 306639
+-- SELECT 1
+
+> SELECT g.id, (SELECT sum(b.k * 100 + coalesce(c.id, 0)) FROM mo LEFT JOIN (SELECT coalesce(mu.y, g.y) + g.x k, mu.id FROM mu) b ON b.id = mo.x LEFT JOIN mu c ON c.id = b.k WHERE mo.id < 50) FROM mg g ORDER BY 1
+id:int4 | sum:int8
+1 | 10605
+2 | 14847
+3 | 6363
+4 | 10605
+5 | 14847
+6 | 6363
+-- SELECT 6
+
+> SELECT g.id, l.s FROM mg g, LATERAL (SELECT sum(b.k * 100 + coalesce(c.id, 0)) s FROM mo LEFT JOIN LATERAL (SELECT coalesce(mu.y, g.y) + g.x + mo.y k, mu.id FROM mu WHERE mu.id = mo.x) b ON true LEFT JOIN LATERAL (SELECT mu.id FROM mu WHERE mu.id = b.k) c ON true WHERE mo.id < 50) l ORDER BY 1
+id:int4 | s:int8
+1 | 19089
+2 | 23331
+3 | 14847
+4 | 19089
+5 | 23331
+6 | 14847
+-- SELECT 6
+

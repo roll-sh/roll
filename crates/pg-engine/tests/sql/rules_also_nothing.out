@@ -1,0 +1,118 @@
+> CREATE TABLE ran_t (i int, v text)
+-- CREATE TABLE
+
+> INSERT INTO ran_t VALUES (1, 'a'), (2, 'b'), (3, 'c')
+-- INSERT 0 3
+
+> CREATE RULE ran_1 AS ON DELETE TO ran_t DO ALSO NOTHING
+-- CREATE RULE
+
+> CREATE RULE ran_2 AS ON UPDATE TO ran_t WHERE old.i > 1 DO ALSO NOTHING
+-- CREATE RULE
+
+> CREATE RULE ran_3 AS ON INSERT TO ran_t DO NOTHING
+-- CREATE RULE
+
+> SELECT rulename, ev_type, is_instead, ev_enabled, pg_get_ruledef(oid) FROM pg_rewrite WHERE ev_class = 'ran_t'::regclass ORDER BY 1
+rulename:name | ev_type:char | is_instead:bool | ev_enabled:char | pg_get_ruledef:text
+ran_1 | 4 | f | O | CREATE RULE ran_1 AS
+    ON DELETE TO public.ran_t DO NOTHING;
+ran_2 | 2 | f | O | CREATE RULE ran_2 AS
+    ON UPDATE TO public.ran_t
+   WHERE (old.i > 1) DO NOTHING;
+ran_3 | 3 | f | O | CREATE RULE ran_3 AS
+    ON INSERT TO public.ran_t DO NOTHING;
+-- SELECT 3
+
+> SELECT rulename, definition FROM pg_rules WHERE tablename = 'ran_t' ORDER BY 1
+rulename:name | definition:text
+ran_1 | CREATE RULE ran_1 AS
+    ON DELETE TO public.ran_t DO NOTHING;
+ran_2 | CREATE RULE ran_2 AS
+    ON UPDATE TO public.ran_t
+   WHERE (old.i > 1) DO NOTHING;
+ran_3 | CREATE RULE ran_3 AS
+    ON INSERT TO public.ran_t DO NOTHING;
+-- SELECT 3
+
+> SELECT relhasrules FROM pg_class WHERE oid = 'ran_t'::regclass
+relhasrules:bool
+t
+-- SELECT 1
+
+> CREATE RULE ran_1 AS ON DELETE TO ran_t DO ALSO NOTHING
+ERROR 42710: rule "ran_1" for relation "ran_t" already exists
+
+> CREATE OR REPLACE RULE ran_1 AS ON DELETE TO ran_t WHERE old.v = 'z' DO ALSO NOTHING
+-- CREATE RULE
+
+> DELETE FROM ran_t WHERE i = 1 RETURNING *
+i:int4 | v:text
+1 | a
+-- DELETE 1
+
+> UPDATE ran_t SET v = v || '!' RETURNING i, v
+i:int4 | v:text
+2 | b!
+3 | c!
+-- UPDATE 2
+
+> INSERT INTO ran_t VALUES (4, 'd') RETURNING *
+i:int4 | v:text
+4 | d
+-- INSERT 0 1
+
+> SELECT * FROM ran_t ORDER BY i
+i:int4 | v:text
+2 | b!
+3 | c!
+4 | d
+-- SELECT 3
+
+> MERGE INTO ran_t USING (VALUES (2)) s(i) ON ran_t.i = s.i WHEN MATCHED THEN DELETE
+ERROR 0A000: cannot execute MERGE on relation "ran_t"
+DETAIL: MERGE is not supported for relations with rules.
+
+> ALTER RULE ran_1 ON ran_t RENAME TO ran_9
+-- ALTER RULE
+
+> ALTER TABLE ran_t DISABLE RULE ran_9
+-- ALTER TABLE
+
+> SELECT rulename, ev_enabled FROM pg_rewrite WHERE ev_class = 'ran_t'::regclass ORDER BY 1
+rulename:name | ev_enabled:char
+ran_2 | O
+ran_3 | O
+ran_9 | D
+-- SELECT 3
+
+> CREATE VIEW ran_v AS SELECT i, v FROM ran_t
+-- CREATE VIEW
+
+> CREATE RULE ran_v1 AS ON UPDATE TO ran_v DO ALSO NOTHING
+-- CREATE RULE
+
+> UPDATE ran_v SET v = 'x' WHERE i = 3
+-- UPDATE 1
+
+> SELECT * FROM ran_v ORDER BY i
+i:int4 | v:text
+2 | b!
+3 | x
+4 | d
+-- SELECT 3
+
+> DROP RULE ran_9 ON ran_t
+-- DROP RULE
+
+> DROP RULE ran_9 ON ran_t
+ERROR 42704: rule "ran_9" for relation "ran_t" does not exist
+
+> DROP RULE IF EXISTS ran_9 ON ran_t
+NOTICE 00000: rule "ran_9" for relation "ran_t" does not exist, skipping
+-- DROP RULE
+
+> DROP TABLE ran_t CASCADE
+NOTICE 00000: drop cascades to view ran_v
+-- DROP TABLE
+

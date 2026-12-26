@@ -1,0 +1,114 @@
+> CREATE ROLE dpo_r
+-- CREATE ROLE
+
+> CREATE TABLE dpo_p (id int PRIMARY KEY)
+-- CREATE TABLE
+
+> CREATE UNLOGGED TABLE dpo_u (id int PRIMARY KEY)
+-- CREATE TABLE
+
+> CREATE TEMP TABLE dpo_t (id int PRIMARY KEY)
+-- CREATE TABLE
+
+> CREATE TABLE dpo_c (a int)
+-- CREATE TABLE
+
+> CREATE UNLOGGED TABLE dpo_uc (a int)
+-- CREATE TABLE
+
+> CREATE TEMP TABLE dpo_tc (a int)
+-- CREATE TABLE
+
+> ALTER TABLE dpo_c ADD FOREIGN KEY (a) REFERENCES dpo_u
+ERROR 42P16: constraints on permanent tables may reference only permanent tables
+
+> ALTER TABLE dpo_c ADD FOREIGN KEY (a) REFERENCES dpo_t
+ERROR 42P16: constraints on permanent tables may reference only permanent tables
+
+> ALTER TABLE dpo_uc ADD FOREIGN KEY (a) REFERENCES dpo_t
+ERROR 42P16: constraints on unlogged tables may reference only permanent or unlogged tables
+
+> ALTER TABLE dpo_uc ADD FOREIGN KEY (a) REFERENCES dpo_u
+-- ALTER TABLE
+
+> ALTER TABLE dpo_uc ADD FOREIGN KEY (a) REFERENCES dpo_p
+-- ALTER TABLE
+
+> ALTER TABLE dpo_tc ADD FOREIGN KEY (a) REFERENCES dpo_p
+ERROR 42P16: constraints on temporary tables may reference only temporary tables
+
+> ALTER TABLE dpo_tc ADD FOREIGN KEY (a) REFERENCES dpo_t
+-- ALTER TABLE
+
+> CREATE TABLE dpo_c2 (a int REFERENCES dpo_u)
+ERROR 42P16: constraints on permanent tables may reference only permanent tables
+
+> CREATE PUBLICATION dpo_pub FOR TABLE dpo_c
+WARNING 55000: "wal_level" is insufficient to publish logical changes
+HINT: Set "wal_level" to "logical" before creating subscriptions.
+-- CREATE PUBLICATION
+
+> ALTER TABLE dpo_c SET UNLOGGED
+ERROR 55000: cannot change table "dpo_c" to unlogged because it is part of a publication
+DETAIL: Unlogged relations cannot be replicated.
+
+> DROP PUBLICATION dpo_pub
+-- DROP PUBLICATION
+
+> ALTER TABLE dpo_c SET UNLOGGED
+-- ALTER TABLE
+
+> CREATE SEQUENCE dpo_s
+-- CREATE SEQUENCE
+
+> ALTER SEQUENCE dpo_s OWNER TO dpo_r
+-- ALTER SEQUENCE
+
+> ALTER SEQUENCE dpo_s OWNED BY dpo_p.id
+ERROR 55000: sequence must have same owner as table it is linked to
+
+> CREATE SEQUENCE dpo_s2 OWNED BY dpo_p.id
+-- CREATE SEQUENCE
+
+> CREATE MATERIALIZED VIEW dpo_mv AS SELECT id FROM dpo_p
+-- SELECT 0
+
+> CREATE UNIQUE INDEX dpo_mvi ON dpo_mv (id)
+-- CREATE INDEX
+
+> GRANT CREATE ON SCHEMA public TO dpo_r
+-- GRANT
+
+> ALTER MATERIALIZED VIEW dpo_mv OWNER TO dpo_r
+-- ALTER MATERIALIZED VIEW
+
+> REFRESH MATERIALIZED VIEW dpo_mv
+ERROR 42501: permission denied for table dpo_p
+
+> REFRESH MATERIALIZED VIEW CONCURRENTLY dpo_mv
+ERROR 42501: permission denied for table dpo_p
+
+> REFRESH MATERIALIZED VIEW dpo_mv WITH NO DATA
+-- REFRESH MATERIALIZED VIEW
+
+> GRANT SELECT ON dpo_p TO dpo_r
+-- GRANT
+
+> REFRESH MATERIALIZED VIEW dpo_mv
+-- REFRESH MATERIALIZED VIEW
+
+> DROP MATERIALIZED VIEW dpo_mv
+-- DROP MATERIALIZED VIEW
+
+> DROP TABLE dpo_p, dpo_u, dpo_t, dpo_c, dpo_uc, dpo_tc CASCADE
+-- DROP TABLE
+
+> DROP SEQUENCE dpo_s
+-- DROP SEQUENCE
+
+> REVOKE CREATE ON SCHEMA public FROM dpo_r
+-- REVOKE
+
+> DROP ROLE dpo_r
+-- DROP ROLE
+

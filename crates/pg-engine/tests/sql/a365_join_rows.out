@@ -1,0 +1,343 @@
+> CREATE TABLE ja(id int PRIMARY KEY, y int)
+-- CREATE TABLE
+
+> CREATE TABLE jb(id int PRIMARY KEY, x int)
+-- CREATE TABLE
+
+> CREATE TABLE jc(id int PRIMARY KEY, w int)
+-- CREATE TABLE
+
+> CREATE TABLE jd(id int PRIMARY KEY, k int, u bigint, w int)
+-- CREATE TABLE
+
+> CREATE INDEX jd_k ON jd(k)
+-- CREATE INDEX
+
+> CREATE TABLE je(id int, w int)
+-- CREATE TABLE
+
+> INSERT INTO ja SELECT g, g FROM generate_series(1, 100) g
+-- INSERT 0 100
+
+> INSERT INTO jb SELECT g, g FROM generate_series(1, 100) g
+-- INSERT 0 100
+
+> INSERT INTO jc SELECT g, g * 10 FROM generate_series(1, 100) g
+-- INSERT 0 100
+
+> INSERT INTO jd SELECT g, CASE WHEN g % 7 <> 0 THEN g * 3 % 20 END, g * 37 % 100 + 1, g * 10 FROM generate_series(1, 100) g
+-- INSERT 0 100
+
+> INSERT INTO je SELECT g, g * 10 FROM generate_series(1, 80) g
+-- INSERT 0 80
+
+> VACUUM ANALYZE ja
+-- VACUUM
+
+> VACUUM ANALYZE jb
+-- VACUUM
+
+> VACUUM ANALYZE jc
+-- VACUUM
+
+> VACUUM ANALYZE jd
+-- VACUUM
+
+> SELECT c.w FROM ja a JOIN jb b ON a.y = b.x LEFT JOIN jc c ON c.id = b.id WHERE b.id = 14
+w:int4
+140
+-- SELECT 1
+
+> SELECT count(c.w) FROM ja a JOIN jb b ON a.y = b.x LEFT JOIN jc c ON c.id = b.id WHERE b.id = 14
+count:int8
+1
+-- SELECT 1
+
+> SELECT c.w FROM ja a JOIN jb b ON a.y = b.x FULL JOIN jc c ON c.id = b.id WHERE b.id = 14
+w:int4
+140
+-- SELECT 1
+
+> SELECT c.w FROM ja a, jb b, jc c WHERE b.x = a.y AND c.id = b.id AND b.id = 14
+w:int4
+140
+-- SELECT 1
+
+> SELECT count(*) FROM ja a JOIN jb b ON a.y = b.x LEFT JOIN jc c ON c.id = b.id WHERE b.id = 14
+count:int8
+1
+-- SELECT 1
+
+> SET enable_seqscan = off
+-- SET
+
+> SELECT 1 FROM je r0 LEFT JOIN jd r1 ON r1.id = r0.id JOIN jb r2 ON r2.id = r0.id WHERE r0.id = 5 AND r1.w IS NULL
+?column?:int4
+-- SELECT 0
+
+> SELECT 1 FROM je r0 LEFT JOIN jd r1 ON r1.id = r0.id JOIN jb r2 ON r2.id = r0.id WHERE r0.id = 5 AND r1.w IS NOT NULL
+?column?:int4
+1
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT 1 FROM je r0 LEFT JOIN jd r1 ON r1.id = r0.id JOIN jb r2 ON r2.id = r0.id WHERE r0.id = 5 AND r1.w IS NULL
+QUERY PLAN:text
+Nested Loop
+  ->  Nested Loop Left Join
+        Filter: (r1.w IS NULL)
+        ->  Seq Scan on je r0
+              Disabled: true
+              Filter: (id = 5)
+        ->  Materialize
+              ->  Index Scan using jd_pkey on jd r1
+                    Index Cond: (id = 5)
+  ->  Index Only Scan using jb_pkey on jb r2
+        Index Cond: (id = 5)
+-- EXPLAIN
+
+> RESET enable_seqscan
+-- RESET
+
+> SELECT r2.w FROM ja r0 JOIN jd r1 ON r1.u = r0.y RIGHT JOIN je r2 ON r2.id = r1.k WHERE r0.id = 2 AND EXISTS (SELECT 1 FROM jb x JOIN jc y ON x.x = y.id WHERE x.id = r1.k)
+w:int4
+190
+-- SELECT 1
+
+> SET enable_hashjoin = off
+-- SET
+
+> SET enable_nestloop = off
+-- SET
+
+> SELECT a.id FROM ja a JOIN jd d ON d.k = a.id AND d.id = a.id LEFT JOIN jc c ON c.w = a.id
+id:int4
+10
+-- SELECT 1
+
+> RESET enable_hashjoin
+-- RESET
+
+> RESET enable_nestloop
+-- RESET
+
+> SELECT count(*), max(d.w) FROM je r0 JOIN ja r1 ON r1.id = r0.id JOIN jd d ON d.id = r0.id JOIN jb r3 ON r3.x = r1.id AND r3.x = d.u
+count:int8 | max:int4
+0 | NULL
+-- SELECT 1
+
+> SELECT count(*) FROM ja a, jb b, jd d WHERE a.id = b.id AND b.id = d.u AND a.id = d.id
+count:int8
+0
+-- SELECT 1
+
+> SET enable_hashjoin = off
+-- SET
+
+> SET enable_nestloop = off
+-- SET
+
+> SELECT count(*), count(r0.w), count(r1.y) FROM jd r0 FULL JOIN (SELECT id, CASE WHEN id % 7 <> 0 THEN id * 3 % 20 END AS k, y FROM ja WHERE id > 10) r1 USING (id, k)
+count:int8 | count:int8 | count:int8
+113 | 100 | 90
+-- SELECT 1
+
+> SELECT count(*), count(r0.w), count(r1.y) FROM jd r0 RIGHT JOIN (SELECT id, CASE WHEN id % 7 <> 0 THEN id * 3 % 20 END AS k, y FROM ja WHERE id > 10) r1 USING (id, k)
+count:int8 | count:int8 | count:int8
+90 | 77 | 90
+-- SELECT 1
+
+> SELECT a.*, b.* FROM (VALUES (13, 1), (14, NULL), (20, 0)) a (i, j) FULL JOIN (VALUES (13, 2), (14, NULL), (20, 0)) b (i, j) ON a.i = b.i AND a.j = b.j ORDER BY 1, 3
+i:int4 | j:int4 | i:int4 | j:int4
+13 | 1 | NULL | NULL
+14 | NULL | NULL | NULL
+20 | 0 | 20 | 0
+NULL | NULL | 13 | 2
+NULL | NULL | 14 | NULL
+-- SELECT 5
+
+> RESET enable_hashjoin
+-- RESET
+
+> RESET enable_nestloop
+-- RESET
+
+> SET enable_seqscan = off
+-- SET
+
+> SELECT count(s.a) FROM (SELECT r0.w AS a, r1.id AS b FROM jd r0 JOIN jd r1 ON r1.k = r0.k AND r1.w > r0.id WHERE r0.id = 11 AND r0.id IN (SELECT x.k FROM jd x)) s LEFT JOIN jc z ON z.id = s.b
+count:int8
+4
+-- SELECT 1
+
+> SELECT count(s.a) FROM (SELECT r1.w AS a, r2.id AS b FROM jd r1 LEFT JOIN jd r2 ON r2.k = r1.k WHERE r1.id = 11 AND EXISTS (SELECT 1 FROM jb x WHERE x.id = r1.k)) s LEFT JOIN jc z ON z.id = s.b
+count:int8
+4
+-- SELECT 1
+
+> SET join_collapse_limit = 1
+-- SET
+
+> SELECT count(a) FROM (SELECT r1.w AS a, r2.id AS b FROM jd r1 LEFT JOIN jd r2 ON r2.k = r1.k WHERE r1.id = 11 AND EXISTS (SELECT 1 FROM jb x WHERE x.id = r1.k)) s
+count:int8
+4
+-- SELECT 1
+
+> SELECT count(r3.w) FROM ja r0 JOIN ja r1 ON r1.id = r0.id JOIN jd r2 ON r2.k = r1.id JOIN ja r4 ON r4.id = r1.id JOIN jd r3 ON r3.id = r1.id WHERE NOT EXISTS (SELECT 1 FROM jb x WHERE x.id = r1.id + 90)
+count:int8
+41
+-- SELECT 1
+
+> RESET join_collapse_limit
+-- RESET
+
+> RESET enable_seqscan
+-- RESET
+
+> SELECT count(*) FROM ja a LEFT JOIN (jd x JOIN jd y ON x.id = y.id) ON a.y = x.u WHERE y.k IS NULL
+count:int8
+14
+-- SELECT 1
+
+> SELECT count(*) FROM jd x JOIN jd y ON y.id = x.id FULL JOIN jb b ON b.id = x.id RIGHT JOIN ja a ON a.id = x.u WHERE y.w IS NULL
+count:int8
+0
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM ja a LEFT JOIN (jd x JOIN jd y ON x.id = y.id) ON a.y = x.u WHERE y.k IS NULL
+QUERY PLAN:text
+Aggregate
+  ->  Hash Left Join
+        Hash Cond: (a.y = y.u)
+        Filter: (y.k IS NULL)
+        ->  Seq Scan on ja a
+        ->  Hash
+              ->  Seq Scan on jd y
+-- EXPLAIN
+
+> CREATE TABLE jm(id int PRIMARY KEY, k bigint, u int, v text, w int)
+-- CREATE TABLE
+
+> CREATE TABLE js(id int PRIMARY KEY, k int, u bigint, v text, w int)
+-- CREATE TABLE
+
+> CREATE INDEX js_k ON js(k)
+-- CREATE INDEX
+
+> CREATE TABLE jt(id int PRIMARY KEY, k int, w int)
+-- CREATE TABLE
+
+> INSERT INTO jm SELECT g, g * 7 % 500, g * 37 % 2500 + 1, 'v' || g % 9 || '_t4', g * 10 + 4 FROM generate_series(1, 2500) g
+-- INSERT 0 2500
+
+> INSERT INTO js SELECT g, CASE WHEN g % 7 <> 0 THEN g * 4 % 20 END, g * 37 % 100 + 1, 'v' || g % 9 || '_t1', g * 10 + 1 FROM generate_series(1, 100) g
+-- INSERT 0 100
+
+> INSERT INTO jt SELECT g, g * 6 % 4, g * 10 + 3 FROM generate_series(1, 12) g
+-- INSERT 0 12
+
+> VACUUM ANALYZE jm
+-- VACUUM
+
+> VACUUM ANALYZE js
+-- VACUUM
+
+> VACUUM ANALYZE jt
+-- VACUUM
+
+> SET enable_material = off
+-- SET
+
+> SELECT r2.w, r1.w FROM jm r0 CROSS JOIN js r1 RIGHT JOIN jt r2 ON r2.k = r1.k WHERE r2.id = 11
+w:int4 | w:int4
+113 | NULL
+-- SELECT 1
+
+> SELECT count(*), max(r1.w) FROM jt r2 JOIN jm r3 ON r3.id = r2.id LEFT JOIN (jm r0 CROSS JOIN js r1) ON r2.k = r1.k WHERE r2.id = 5
+count:int8 | max:int4
+1 | NULL
+-- SELECT 1
+
+> RESET enable_material
+-- RESET
+
+> SELECT count(*), max(r2.w) FROM jd r0 JOIN ja r1 USING (id) LEFT JOIN LATERAL (SELECT id, w + r0.w AS w FROM jc x WHERE x.id = r0.u) r2 ON true WHERE r0.id = 81 AND r2.w IS NOT NULL
+count:int8 | max:int4
+1 | 1790
+-- SELECT 1
+
+> SET enable_hashjoin = off
+-- SET
+
+> SET enable_mergejoin = off
+-- SET
+
+> SELECT count(*), sum(r1.w) FROM je r0 LEFT JOIN LATERAL (SELECT * FROM jd x WHERE x.id = r0.id) r1 ON true LEFT JOIN je r2 ON r2.id = r1.u WHERE r2.id IS NULL
+count:int8 | sum:int8
+16 | 6170
+-- SELECT 1
+
+> SELECT count(*), sum(r1.w) FROM je r0 JOIN jb r2 ON r2.id = r0.id JOIN LATERAL (SELECT * FROM jd x WHERE x.id + 0 = r0.id) r1 ON true
+count:int8 | sum:int8
+80 | 32400
+-- SELECT 1
+
+> RESET enable_hashjoin
+-- RESET
+
+> RESET enable_mergejoin
+-- RESET
+
+> CREATE TABLE jp(a int PRIMARY KEY DEFERRABLE INITIALLY DEFERRED, w int)
+-- CREATE TABLE
+
+> INSERT INTO jp SELECT g, g FROM generate_series(1, 50) g
+-- INSERT 0 50
+
+> ANALYZE jp
+-- ANALYZE
+
+> BEGIN
+-- BEGIN
+
+> INSERT INTO jp VALUES (1, 100), (2, 200)
+-- INSERT 0 2
+
+> SELECT count(*) FROM ja WHERE y IN (SELECT a FROM jp)
+count:int8
+50
+-- SELECT 1
+
+> SELECT count(*) FROM ja WHERE EXISTS (SELECT 1 FROM jp WHERE jp.a = ja.y)
+count:int8
+50
+-- SELECT 1
+
+> SELECT count(*), sum(jp.w) FROM ja JOIN jp ON jp.a = ja.y
+count:int8 | sum:int8
+52 | 1575
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT ja.id FROM ja LEFT JOIN jp ON jp.a = ja.y) s
+count:int8
+102
+-- SELECT 1
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT ja.id, jp.w FROM ja JOIN jp ON jp.a = ja.y
+QUERY PLAN:text
+Hash Join
+  Output: ja.id, jp.w
+  Hash Cond: (ja.y = jp.a)
+  ->  Seq Scan on public.ja
+        Output: ja.id, ja.y
+  ->  Hash
+        Output: jp.w, jp.a
+        ->  Seq Scan on public.jp
+              Output: jp.w, jp.a
+-- EXPLAIN
+
+> ROLLBACK
+-- ROLLBACK
+
+> DROP TABLE ja, jb, jc, jd, je, jm, jp, js, jt
+-- DROP TABLE
+

@@ -1,0 +1,90 @@
+> CREATE TABLE a351h_n (id int, n numeric) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> CREATE INDEX a351h_n_n ON a351h_n (n)
+-- CREATE INDEX
+
+> INSERT INTO a351h_n VALUES (1, 1.0), (2, 1.00), (3, 1.000)
+-- INSERT 0 3
+
+> UPDATE a351h_n SET n = 1.0000 WHERE n::text = '1.0'
+-- UPDATE 1
+
+> SET enable_seqscan = off
+-- SET
+
+> SET enable_bitmapscan = off
+-- SET
+
+> SELECT string_agg(id || '=' || n::text, ' ') FROM (SELECT id, n FROM a351h_n WHERE n = 1) s
+string_agg:text
+2=1.00 3=1.000 1=1.0000
+-- SELECT 1
+
+> UPDATE a351h_n SET n = 1.00 WHERE id = 2
+-- UPDATE 1
+
+> SELECT string_agg(id || '=' || n::text, ' ') FROM (SELECT id, n FROM a351h_n WHERE n = 1) s
+string_agg:text
+2=1.00 3=1.000 1=1.0000
+-- SELECT 1
+
+> RESET enable_seqscan
+-- RESET
+
+> RESET enable_bitmapscan
+-- RESET
+
+> SELECT ctid, id, n::text FROM a351h_n ORDER BY id
+ctid:27 | id:int4 | n:text
+(0,4) | 1 | 1.0000
+(0,5) | 2 | 1.00
+(0,3) | 3 | 1.000
+-- SELECT 3
+
+> CREATE TABLE a351h_f (id int, f float8) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> CREATE INDEX a351h_f_f ON a351h_f (f)
+-- CREATE INDEX
+
+> INSERT INTO a351h_f VALUES (1, 0), (2, 0), (3, 0)
+-- INSERT 0 3
+
+> UPDATE a351h_f SET f = '-0' WHERE id = 1
+-- UPDATE 1
+
+> UPDATE a351h_f SET f = 0 WHERE id = 2
+-- UPDATE 1
+
+> SET enable_seqscan = off
+-- SET
+
+> SET enable_bitmapscan = off
+-- SET
+
+> SELECT string_agg(id || '=' || f::text, ' ') FROM (SELECT id, f FROM a351h_f WHERE f = 0) s
+string_agg:text
+2=0 3=0 1=-0
+-- SELECT 1
+
+> RESET enable_seqscan
+-- RESET
+
+> RESET enable_bitmapscan
+-- RESET
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT relname, n_tup_upd, n_tup_hot_upd FROM pg_stat_user_tables WHERE relname IN ('a351h_n', 'a351h_f') ORDER BY 1
+relname:name | n_tup_upd:int8 | n_tup_hot_upd:int8
+a351h_f | 2 | 1
+a351h_n | 2 | 1
+-- SELECT 2
+
+> DROP TABLE a351h_n, a351h_f
+-- DROP TABLE
+

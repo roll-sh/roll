@@ -1,0 +1,113 @@
+> CREATE DOMAIN required_int AS int NOT NULL
+-- CREATE DOMAIN
+
+> CREATE DOMAIN positive_int AS int DEFAULT 7 CHECK (VALUE > 0)
+-- CREATE DOMAIN
+
+> CREATE TABLE dc (id int, a required_int, b positive_int)
+-- CREATE TABLE
+
+> COPY dc(id) FROM STDIN
+>> 1
+-- COPY 1
+
+> COPY dc(id) FROM STDIN WHERE a IS NULL AND b = 7
+>> 2
+-- COPY 1
+
+> COPY dc(id, a) FROM STDIN
+>> 3	\N
+ERROR 23502: domain required_int does not allow null values
+CONTEXT: COPY dc, line 1, column a: null input
+OBJECTS: schema=public datatype=required_int
+
+> COPY dc(id, a) FROM STDIN (DEFAULT 'def')
+>> 4	def
+ERROR 22P04: unexpected default marker in COPY data
+DETAIL: Column "a" has no default value.
+CONTEXT: COPY dc, line 1: "4	def"
+
+> INSERT INTO dc(id) VALUES (5)
+ERROR 23502: domain required_int does not allow null values
+OBJECTS: schema=public datatype=required_int
+
+> SELECT * FROM dc ORDER BY id
+id:int4 | a:int4 | b:int4
+1 | NULL | 7
+2 | NULL | 7
+-- SELECT 2
+
+> ALTER TABLE dc ALTER COLUMN b SET DEFAULT -1
+-- ALTER TABLE
+
+> COPY dc(id) FROM STDIN WHERE false
+>> 6
+ERROR 23514: value for domain positive_int violates check constraint "positive_int_check"
+CONTEXT: COPY dc, line 1: "6"
+OBJECTS: schema=public datatype=positive_int constraint=positive_int_check
+
+> COPY dc(id, b) FROM STDIN (DEFAULT 'def')
+>> 7	def
+ERROR 23514: value for domain positive_int violates check constraint "positive_int_check"
+CONTEXT: COPY dc, line 1, column b: "def"
+OBJECTS: schema=public datatype=positive_int constraint=positive_int_check
+
+> CREATE TABLE dcpart (id int, a required_int) PARTITION BY LIST(id)
+-- CREATE TABLE
+
+> CREATE TABLE dcleaf (a required_int DEFAULT 9, id int)
+-- CREATE TABLE
+
+> ALTER TABLE dcpart ATTACH PARTITION dcleaf FOR VALUES IN (1)
+-- ALTER TABLE
+
+> COPY dcpart(id) FROM STDIN
+>> 1
+-- COPY 1
+
+> SELECT * FROM dcpart
+id:int4 | a:int4
+1 | NULL
+-- SELECT 1
+
+> CREATE DOMAIN price AS numeric(5,2) CHECK (VALUE < 5)
+-- CREATE DOMAIN
+
+> CREATE TABLE dcprice (v price)
+-- CREATE TABLE
+
+> COPY dcprice FROM STDIN (FORMAT csv, ON_ERROR ignore, LOG_VERBOSITY verbose)
+>> "4.999"
+>> 4.994
+NOTICE 00000: skipping row due to data type incompatibility at line 1 for column "v": "4.999"
+CONTEXT: COPY dcprice
+NOTICE 00000: 1 row was skipped due to data type incompatibility
+-- COPY 1
+
+> SELECT * FROM dcprice
+v:numeric
+4.99
+-- SELECT 1
+
+> CREATE SEQUENCE dcseq
+-- CREATE SEQUENCE
+
+> CREATE DOMAIN counted AS int CHECK (nextval('dcseq') > 0)
+-- CREATE DOMAIN
+
+> CREATE TABLE counted_root (v counted) PARTITION BY RANGE(v)
+-- CREATE TABLE
+
+> CREATE TABLE counted_leaf PARTITION OF counted_root DEFAULT
+-- CREATE TABLE
+
+> COPY counted_root FROM STDIN
+>> 1
+>> 2
+-- COPY 2
+
+> SELECT last_value FROM dcseq
+last_value:int8
+2
+-- SELECT 1
+

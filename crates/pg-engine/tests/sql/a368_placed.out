@@ -1,0 +1,347 @@
+> CREATE TABLE po (id int, x int)
+-- CREATE TABLE
+
+> INSERT INTO po VALUES (1, 1)
+-- INSERT 0 1
+
+> CREATE TABLE pu (id int PRIMARY KEY, a int)
+-- CREATE TABLE
+
+> INSERT INTO pu SELECT i, i % 4 FROM generate_series(1, 7) i
+-- INSERT 0 7
+
+> CREATE TABLE pe (id int)
+-- CREATE TABLE
+
+> CREATE TABLE pt (a int)
+-- CREATE TABLE
+
+> CREATE TABLE pw (id int, a int)
+-- CREATE TABLE
+
+> INSERT INTO pw VALUES (1, 1), (2, NULL), (3, 5)
+-- INSERT 0 3
+
+> SELECT po.id FROM po JOIN LATERAL (SELECT FROM (SELECT n3.a y FROM pu n3 JOIN pu n4 ON n4.a <= n3.id) s WHERE (SELECT y) < x) l ON true
+id:int4
+1
+1
+1
+1
+1
+1
+1
+-- SELECT 7
+
+> SELECT po.id FROM po JOIN LATERAL (SELECT FROM (SELECT n3.a y FROM pu n3 JOIN pu n4 ON n4.a <= n3.id) s WHERE y IN (SELECT x - 1)) l ON true
+id:int4
+1
+1
+1
+1
+1
+1
+1
+-- SELECT 7
+
+> SELECT po.id FROM po JOIN LATERAL (SELECT FROM (SELECT n3.a y FROM pu n3 JOIN pu n4 ON n4.a <= n3.id) s WHERE x > ANY (SELECT y)) l ON true
+id:int4
+1
+1
+1
+1
+1
+1
+1
+-- SELECT 7
+
+> SELECT po.id FROM po JOIN LATERAL (SELECT FROM (SELECT n3.a y FROM pu n3 JOIN pu n4 ON n4.a <= n3.id) s WHERE x > ALL (SELECT y)) l ON true
+id:int4
+1
+1
+1
+1
+1
+1
+1
+-- SELECT 7
+
+> SELECT po.id FROM po JOIN LATERAL (SELECT FROM (SELECT n3.a y FROM pu n3 JOIN pu n4 ON n4.a <= n3.id) s WHERE CASE WHEN (SELECT y) < x THEN true END) l ON true
+id:int4
+1
+1
+1
+1
+1
+1
+1
+-- SELECT 7
+
+> SELECT po.id FROM po JOIN LATERAL (SELECT FROM (SELECT n3.a y FROM pu n3 JOIN pu n4 ON n4.a <= n3.id) s WHERE coalesce((SELECT y), 9) < x) l ON true
+id:int4
+1
+1
+1
+1
+1
+1
+1
+-- SELECT 7
+
+> SELECT po.id FROM po JOIN LATERAL (SELECT FROM (SELECT n3.a y FROM pu n3 JOIN pu n4 ON n4.a <= n3.id) s WHERE (SELECT (SELECT y)) < x) l ON true
+id:int4
+1
+1
+1
+1
+1
+1
+1
+-- SELECT 7
+
+> SELECT po.id FROM po JOIN LATERAL (SELECT FROM (SELECT n3.a y FROM pu n3 JOIN pu n4 ON n4.a <= n3.id) s WHERE (ARRAY(SELECT y))[1] < x) l ON true
+id:int4
+1
+1
+1
+1
+1
+1
+1
+-- SELECT 7
+
+> SELECT po.id FROM po JOIN LATERAL (SELECT FROM (SELECT n3.a y FROM pu n3 JOIN pu n4 ON n4.a <= n3.id) s WHERE (SELECT count(*) FROM pu q WHERE q.a = y) > x) l ON true
+id:int4
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+-- SELECT 36
+
+> SELECT po.id FROM po JOIN LATERAL (SELECT FROM (SELECT n3.a y FROM pu n3 JOIN pu n4 ON n4.a <= n3.id) s WHERE NOT EXISTS (SELECT 1 WHERE y >= x)) l ON true
+id:int4
+1
+1
+1
+1
+1
+1
+1
+-- SELECT 7
+
+> SELECT count(*) FROM po LEFT JOIN LATERAL (SELECT FROM (SELECT n3.a y FROM pu n3 JOIN pu n4 ON n4.a <= n3.id) s WHERE (SELECT y) < x) l ON true
+count:int8
+7
+-- SELECT 1
+
+> WITH s AS (SELECT n3.a y FROM pu n3 JOIN pu n4 ON n4.a <= n3.id) SELECT count(*) FROM po JOIN LATERAL (SELECT FROM s WHERE (SELECT y) < x) l ON true
+count:int8
+7
+-- SELECT 1
+
+> SELECT po.id, n4.y FROM po LEFT JOIN (SELECT n4.y FROM (SELECT 2 y FROM pe) n1 JOIN (SELECT a y FROM pt) n4 ON n4.y >= (SELECT n1.y)) n4 ON true ORDER BY 2
+id:int4 | y:int4
+1 | NULL
+-- SELECT 1
+
+> SELECT po.id, n4.y FROM po LEFT JOIN (SELECT n4.y FROM (SELECT 2 y FROM po) n1 JOIN (SELECT a y FROM pw) n4 ON n4.y >= (SELECT n1.y)) n4 ON true ORDER BY 2
+id:int4 | y:int4
+1 | 5
+-- SELECT 1
+
+> SELECT po.id, n4.y FROM po LEFT JOIN (SELECT n4.y FROM (SELECT 2 y FROM pe) n1 JOIN (SELECT a y FROM pt) n4 ON n4.y = (SELECT n1.y)) n4 ON true ORDER BY 2
+id:int4 | y:int4
+1 | NULL
+-- SELECT 1
+
+> SELECT po.id, n4.y FROM po LEFT JOIN (SELECT n4.y FROM (SELECT 2 y FROM po) n1 JOIN (SELECT a y FROM pw) n4 ON n4.y = (SELECT n1.y)) n4 ON true ORDER BY 2
+id:int4 | y:int4
+1 | NULL
+-- SELECT 1
+
+> SELECT po.id, n4.y FROM po LEFT JOIN (SELECT n4.y FROM (SELECT 2 y FROM pe) n1 JOIN (SELECT a y FROM pt) n4 ON n4.y IN (SELECT n1.y)) n4 ON true ORDER BY 2
+id:int4 | y:int4
+1 | NULL
+-- SELECT 1
+
+> SELECT po.id, n4.y FROM po LEFT JOIN (SELECT n4.y FROM (SELECT 2 y FROM po) n1 JOIN (SELECT a y FROM pw) n4 ON n4.y IN (SELECT n1.y)) n4 ON true ORDER BY 2
+id:int4 | y:int4
+1 | NULL
+-- SELECT 1
+
+> SELECT po.id, n4.y FROM po LEFT JOIN (SELECT n4.y FROM (SELECT 2 y FROM pe) n1 JOIN (SELECT a y FROM pt) n4 ON n4.y >= ALL (SELECT n1.y)) n4 ON true ORDER BY 2
+id:int4 | y:int4
+1 | NULL
+-- SELECT 1
+
+> SELECT po.id, n4.y FROM po LEFT JOIN (SELECT n4.y FROM (SELECT 2 y FROM po) n1 JOIN (SELECT a y FROM pw) n4 ON n4.y >= ALL (SELECT n1.y)) n4 ON true ORDER BY 2
+id:int4 | y:int4
+1 | 5
+-- SELECT 1
+
+> SELECT po.id, n4.y FROM po LEFT JOIN (SELECT n4.y FROM (SELECT 2 y FROM pe) n1 JOIN (SELECT a y FROM pt) n4 ON n4.y >= (SELECT (SELECT n1.y))) n4 ON true ORDER BY 2
+id:int4 | y:int4
+1 | NULL
+-- SELECT 1
+
+> SELECT po.id, n4.y FROM po LEFT JOIN (SELECT n4.y FROM (SELECT 2 y FROM po) n1 JOIN (SELECT a y FROM pw) n4 ON n4.y >= (SELECT (SELECT n1.y))) n4 ON true ORDER BY 2
+id:int4 | y:int4
+1 | 5
+-- SELECT 1
+
+> SELECT po.id, n4.y FROM po LEFT JOIN (SELECT n4.y FROM (SELECT 2 y FROM pe) n1 JOIN (SELECT a y FROM pt) n4 ON CASE WHEN n4.y >= (SELECT n1.y) THEN true END) n4 ON true ORDER BY 2
+id:int4 | y:int4
+1 | NULL
+-- SELECT 1
+
+> SELECT po.id, n4.y FROM po LEFT JOIN (SELECT n4.y FROM (SELECT 2 y FROM po) n1 JOIN (SELECT a y FROM pw) n4 ON CASE WHEN n4.y >= (SELECT n1.y) THEN true END) n4 ON true ORDER BY 2
+id:int4 | y:int4
+1 | 5
+-- SELECT 1
+
+> SELECT po.id, n4.y FROM po LEFT JOIN (SELECT n4.y FROM (SELECT 2 y FROM pe) n1 JOIN (SELECT a y FROM pt) n4 ON n4.y >= (SELECT count(*) FROM pw WHERE pw.id < n1.y)) n4 ON true ORDER BY 2
+id:int4 | y:int4
+1 | NULL
+-- SELECT 1
+
+> SELECT po.id, n4.y FROM po LEFT JOIN (SELECT n4.y FROM (SELECT 2 y FROM po) n1 JOIN (SELECT a y FROM pw) n4 ON n4.y >= (SELECT count(*) FROM pw WHERE pw.id < n1.y)) n4 ON true ORDER BY 2
+id:int4 | y:int4
+1 | 1
+1 | 5
+-- SELECT 2
+
+> SELECT po.id, n4.y FROM po LEFT JOIN (SELECT n4.y FROM (SELECT 2 y FROM pe) n1 JOIN (SELECT a y FROM pt) n4 ON n4.y > 2 + (random() * 0)::int) n4 ON true ORDER BY 2
+id:int4 | y:int4
+1 | NULL
+-- SELECT 1
+
+> SELECT po.id, n4.y FROM po LEFT JOIN (SELECT n4.y FROM (SELECT 2 y FROM po) n1 JOIN (SELECT a y FROM pw) n4 ON n4.y > 2 + (random() * 0)::int) n4 ON true ORDER BY 2
+id:int4 | y:int4
+1 | 5
+-- SELECT 1
+
+> SELECT po.id, n4.y FROM po LEFT JOIN (SELECT n4.y FROM (SELECT 2 y FROM pe) n1 JOIN (SELECT a y FROM pt) n4 ON (SELECT n4.y) > 7) n4 ON true ORDER BY 2
+id:int4 | y:int4
+1 | NULL
+-- SELECT 1
+
+> SELECT po.id, n4.y FROM po LEFT JOIN (SELECT n4.y FROM (SELECT 2 y FROM po) n1 JOIN (SELECT a y FROM pw) n4 ON (SELECT n4.y) > 7) n4 ON true ORDER BY 2
+id:int4 | y:int4
+1 | NULL
+-- SELECT 1
+
+> SELECT FROM po LEFT JOIN (SELECT 2 y FROM pe) n1 JOIN (SELECT a y FROM pt) n4 ON n4.y >= (SELECT n1.y) ON true
+
+
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT n4.y FROM (SELECT 2 y FROM pe) n1 JOIN (SELECT a y FROM pt) n4 ON n4.y >= (SELECT n1.y)) n4 RIGHT JOIN po ON true
+count:int8
+1
+-- SELECT 1
+
+> SELECT po.id, n4.y FROM po FULL JOIN (SELECT n4.y FROM (SELECT 2 y FROM po) n1 JOIN (SELECT a y FROM pw) n4 ON n4.y >= (SELECT n1.y)) n4 ON n4.y = po.id ORDER BY 1, 2
+id:int4 | y:int4
+1 | NULL
+NULL | 5
+-- SELECT 2
+
+> SELECT po.id, w.id, n4.y FROM po LEFT JOIN pw w ON w.id = po.id LEFT JOIN (SELECT n4.y FROM (SELECT 2 y FROM pe) n1 JOIN (SELECT a y FROM pt) n4 ON n4.y >= (SELECT n1.y)) n4 ON true
+id:int4 | id:int4 | y:int4
+1 | 1 | NULL
+-- SELECT 1
+
+> SELECT po.id, n4.y FROM po LEFT JOIN (SELECT z.y FROM po q LEFT JOIN (SELECT n4.y FROM (SELECT 2 y FROM pe) n1 JOIN (SELECT a y FROM pt) n4 ON n4.y >= (SELECT n1.y)) z ON true) n4 ON true
+id:int4 | y:int4
+1 | NULL
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT po.id, n4.y FROM po LEFT JOIN (SELECT n4.y FROM (SELECT 2 y FROM pe) n1 JOIN (SELECT a y FROM pt) n4 ON n4.y >= (SELECT n1.y)) n4 ON true
+QUERY PLAN:text
+Nested Loop Left Join
+  InitPlan 1
+    ->  Result
+  ->  Seq Scan on po
+  ->  Materialize
+        ->  Nested Loop
+              ->  Seq Scan on pe
+              ->  Materialize
+                    ->  Seq Scan on pt
+                          Filter: (a >= (InitPlan 1).col1)
+-- EXPLAIN
+
+> CREATE TABLE lo (id int, x int, z int)
+-- CREATE TABLE
+
+> INSERT INTO lo SELECT i, i % 5, i * 3 % 7 FROM generate_series(1, 6) i
+-- INSERT 0 6
+
+> CREATE TABLE lt (id int PRIMARY KEY, a int, b int)
+-- CREATE TABLE
+
+> INSERT INTO lt SELECT i, i % 4, i % 3 FROM generate_series(1, 24) i
+-- INSERT 0 24
+
+> CREATE TABLE lu (id int PRIMARY KEY, a int)
+-- CREATE TABLE
+
+> INSERT INTO lu SELECT i, i % 4 FROM generate_series(1, 7) i
+-- INSERT 0 7
+
+> SELECT count(*) FROM lo, LATERAL (SELECT FROM lt JOIN LATERAL (SELECT id y) k ON y = 1 JOIN LATERAL (SELECT y OFFSET 0) n ON (SELECT z) = n.y) l
+count:int8
+1
+-- SELECT 1
+
+> SELECT count(*) FROM lo, LATERAL (SELECT FROM (SELECT FROM (SELECT) s JOIN lu ON a = z JOIN LATERAL (SELECT a y OFFSET 0) n ON (SELECT sum(a + y) FROM lt) >= lo.id) q) l
+count:int8
+6
+-- SELECT 1
+
+> SELECT lo.id FROM lo JOIN LATERAL (WITH n1 AS (SELECT FROM lt JOIN LATERAL (SELECT id y) k ON y = 1 JOIN LATERAL (WITH n10 AS (SELECT id ORDER BY 1) SELECT y) n9 ON (SELECT z) = n9.y) SELECT FROM n1) l ON true ORDER BY id
+id:int4
+5
+-- SELECT 1
+
+> SELECT lo.id FROM lo JOIN LATERAL (WITH n1 AS MATERIALIZED (WITH n2 AS (SELECT count(4) y FROM lu n8 WHERE id >= lo.id) SELECT max(n10.y) y FROM lu n9 JOIN n2 n10 ON y <= id JOIN n2 n11 ON n11.y <= 4) SELECT count(n26.a) y FROM LATERAL (SELECT FROM LATERAL (SELECT sum(n15.a) y FROM lu n14 JOIN lt n15 ON lo.x >= lo.z) n13 JOIN LATERAL (WITH n17 AS MATERIALIZED (SELECT) SELECT n23.a y FROM lt n22 LEFT JOIN lu n23 ON n22.id <> lo.z) n16 ON n16.y = 3 LEFT JOIN n1 n24 ON n24.y <= n13.y WHERE (SELECT min(n25.y) FROM n1 n25 WHERE n25.y <= n16.y) <> lo.z) s JOIN lt n26 ON a = x) l ON y <> x ORDER BY id
+id:int4
+1
+2
+3
+4
+5
+6
+-- SELECT 6
+

@@ -93,7 +93,10 @@ fn md5_and_sha1_only_through_legacy() {
     for entry in std::fs::read_dir(crates).unwrap().flatten() {
         let dir = entry.path();
         let name = dir.file_name().unwrap().to_string_lossy().to_string();
-        if name == "roll-crypto" || !dir.join("Cargo.toml").exists() {
+        // pg-engine is a PostgreSQL-compatible server: SQL's `md5()`, `md5` password hashes and
+        // pgcrypto's digests are MD5 and SHA-1 by definition. No service of roll's is linked with it
+        // (neither rolld nor roll), so no FIPS build holds it.
+        if name == "roll-crypto" || name == "pg-engine" || !dir.join("Cargo.toml").exists() {
             continue;
         }
         let manifest = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap();

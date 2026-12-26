@@ -1,0 +1,100 @@
+> CREATE TYPE a361v_pt AS (x int, y int)
+-- CREATE TYPE
+
+> CREATE FUNCTION a361v_same_x(a361v_pt, a361v_pt) RETURNS bool LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RETURN ($1).x = ($2).x; END $$
+-- CREATE FUNCTION
+
+> CREATE OPERATOR = (LEFTARG = a361v_pt, RIGHTARG = a361v_pt, FUNCTION = a361v_same_x)
+-- CREATE OPERATOR
+
+> CREATE FUNCTION a361v_mod10(int8, int8) RETURNS bool LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RETURN $1 % 10 = $2 % 10; END $$
+-- CREATE FUNCTION
+
+> CREATE OPERATOR === (LEFTARG = int8, RIGHTARG = int8, FUNCTION = a361v_mod10)
+-- CREATE OPERATOR
+
+> CREATE TABLE a361v_t (id int8, p a361v_pt)
+-- CREATE TABLE
+
+> INSERT INTO a361v_t SELECT i, ROW(i % 4, i)::a361v_pt FROM generate_series(1, 200) i
+-- INSERT 0 200
+
+> INSERT INTO a361v_t VALUES (0, NULL)
+-- INSERT 0 1
+
+> ANALYZE a361v_t
+-- ANALYZE
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT id FROM a361v_t WHERE p = ROW(2, 0)::a361v_pt
+QUERY PLAN:text
+Seq Scan on public.a361v_t
+  Output: id
+  Filter: (a361v_t.p = '(2,0)'::a361v_pt)
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT id FROM a361v_t WHERE id === 13
+QUERY PLAN:text
+Seq Scan on public.a361v_t
+  Output: id
+  Filter: (a361v_t.id === '13'::bigint)
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT id FROM a361v_t WHERE p IS DISTINCT FROM ROW(2, 0)::a361v_pt
+QUERY PLAN:text
+Seq Scan on public.a361v_t
+  Output: id
+  Filter: (a361v_t.p IS DISTINCT FROM '(2,0)'::a361v_pt)
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT id FROM a361v_t WHERE p IS NOT DISTINCT FROM ROW(2, 0)::a361v_pt
+QUERY PLAN:text
+Seq Scan on public.a361v_t
+  Output: id
+  Filter: (NOT (a361v_t.p IS DISTINCT FROM '(2,0)'::a361v_pt))
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT id FROM a361v_t WHERE NULLIF(p, ROW(2, 0)::a361v_pt) IS NULL
+QUERY PLAN:text
+Seq Scan on public.a361v_t
+  Output: id
+  Filter: (NULLIF(a361v_t.p, '(2,0)'::a361v_pt) IS NULL)
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a361v_t a JOIN a361v_t b ON a.p IS NOT DISTINCT FROM b.p WHERE a.id < 5
+QUERY PLAN:text
+Aggregate
+  ->  Nested Loop
+        Join Filter: (NOT (a.p IS DISTINCT FROM b.p))
+        ->  Seq Scan on a361v_t b
+        ->  Materialize
+              ->  Seq Scan on a361v_t a
+                    Filter: (id < 5)
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT NULLIF(p, ROW(1, 0)::a361v_pt) FROM a361v_t
+QUERY PLAN:text
+Seq Scan on public.a361v_t
+  Output: NULLIF(p, '(1,0)'::a361v_pt)
+-- EXPLAIN
+
+> SELECT '(1,2)'::a361v_pt IS DISTINCT FROM '(1,3)'::a361v_pt, ROW(1, 2)::a361v_pt IS DISTINCT FROM ROW(1, 3)::a361v_pt
+?column?:bool | ?column?:bool
+f | t
+-- SELECT 1
+
+> SELECT '(1,2)'::a361v_pt IS NOT DISTINCT FROM '(1,3)'::a361v_pt, ROW(1, 2)::a361v_pt IS NOT DISTINCT FROM '(1,3)'::a361v_pt
+?column?:bool | ?column?:bool
+t | t
+-- SELECT 1
+
+> SELECT count(*) FROM a361v_t WHERE p IS DISTINCT FROM '(2,0)'::a361v_pt
+count:int8
+151
+-- SELECT 1
+
+> DROP OPERATOR === (int8, int8)
+-- DROP OPERATOR
+
+> DROP FUNCTION a361v_mod10(int8, int8)
+-- DROP FUNCTION
+

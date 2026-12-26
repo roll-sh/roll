@@ -1,0 +1,199 @@
+> CREATE TABLE a361s_x (id int, a int, c float8) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a361s_x SELECT i, i % 1000, (i * 13) % 1000 FROM generate_series(1, 20000) i
+-- INSERT 0 20000
+
+> CREATE TABLE a361s_i (n bigint)
+-- CREATE TABLE
+
+> CREATE FUNCTION a361s_f(x int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN x; END $$
+-- CREATE FUNCTION
+
+> VACUUM ANALYZE a361s_x
+-- VACUUM
+
+> SET parallel_setup_cost = 0
+-- SET
+
+> SET min_parallel_table_scan_size = 0
+-- SET
+
+> SET max_parallel_workers_per_gather = 2
+-- SET
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> CREATE TEMP TABLE a361s_b AS SELECT seq_scan, seq_tup_read FROM pg_stat_user_tables WHERE relname = 'a361s_x'
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a361s_x WHERE c < 8
+QUERY PLAN:text
+Finalize Aggregate
+  ->  Gather
+        Workers Planned: 2
+        ->  Partial Aggregate
+              ->  Parallel Seq Scan on a361s_x
+                    Filter: (c < '8'::double precision)
+-- EXPLAIN
+
+> SELECT count(*) FROM a361s_x WHERE c < 8
+count:int8
+160
+-- SELECT 1
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT s.seq_scan - b.seq_scan AS seq, s.seq_tup_read - b.seq_tup_read AS seq_rows FROM pg_stat_user_tables s, a361s_b b WHERE s.relname = 'a361s_x'
+seq:int8 | seq_rows:int8
+3 | 20000
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) INSERT INTO a361s_i SELECT count(*) FROM a361s_x WHERE c < 8
+QUERY PLAN:text
+Insert on a361s_i
+  ->  Aggregate
+        ->  Seq Scan on a361s_x
+              Filter: (c < '8'::double precision)
+-- EXPLAIN
+
+> INSERT INTO a361s_i SELECT count(*) FROM a361s_x WHERE c < 8
+-- INSERT 0 1
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT s.seq_scan - b.seq_scan AS seq, s.seq_tup_read - b.seq_tup_read AS seq_rows FROM pg_stat_user_tables s, a361s_b b WHERE s.relname = 'a361s_x'
+seq:int8 | seq_rows:int8
+4 | 40000
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) DELETE FROM a361s_i WHERE n > (SELECT count(*) FROM a361s_x WHERE c < 8)
+QUERY PLAN:text
+Delete on a361s_i
+  InitPlan 1
+    ->  Aggregate
+          ->  Seq Scan on a361s_x
+                Filter: (c < '8'::double precision)
+  ->  Seq Scan on a361s_i
+        Filter: (n > (InitPlan 1).col1)
+-- EXPLAIN
+
+> DELETE FROM a361s_i WHERE n > (SELECT count(*) FROM a361s_x WHERE c < 8)
+-- DELETE 0
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT s.seq_scan - b.seq_scan AS seq, s.seq_tup_read - b.seq_tup_read AS seq_rows FROM pg_stat_user_tables s, a361s_b b WHERE s.relname = 'a361s_x'
+seq:int8 | seq_rows:int8
+5 | 60000
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT id FROM a361s_x WHERE c < 1 AND id < 3500 FOR UPDATE
+QUERY PLAN:text
+LockRows
+  ->  Seq Scan on a361s_x
+        Filter: ((c < '1'::double precision) AND (id < 3500))
+-- EXPLAIN
+
+> SELECT id FROM a361s_x WHERE c < 1 AND id < 3500 FOR UPDATE
+id:int4
+1000
+2000
+3000
+-- SELECT 3
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT s.seq_scan - b.seq_scan AS seq, s.seq_tup_read - b.seq_tup_read AS seq_rows FROM pg_stat_user_tables s, a361s_b b WHERE s.relname = 'a361s_x'
+seq:int8 | seq_rows:int8
+6 | 80000
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a361s_x WHERE a361s_f(a) < 8
+QUERY PLAN:text
+Aggregate
+  ->  Seq Scan on a361s_x
+        Filter: (a361s_f(a) < 8)
+-- EXPLAIN
+
+> SELECT count(*) FROM a361s_x WHERE a361s_f(a) < 8
+count:int8
+160
+-- SELECT 1
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT s.seq_scan - b.seq_scan AS seq, s.seq_tup_read - b.seq_tup_read AS seq_rows FROM pg_stat_user_tables s, a361s_b b WHERE s.relname = 'a361s_x'
+seq:int8 | seq_rows:int8
+7 | 100000
+-- SELECT 1
+
+> ALTER FUNCTION a361s_f(int) PARALLEL SAFE
+-- ALTER FUNCTION
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a361s_x WHERE a361s_f(a) < 8
+QUERY PLAN:text
+Finalize Aggregate
+  ->  Gather
+        Workers Planned: 2
+        ->  Partial Aggregate
+              ->  Parallel Seq Scan on a361s_x
+                    Filter: (a361s_f(a) < 8)
+-- EXPLAIN
+
+> SELECT count(*) FROM a361s_x WHERE a361s_f(a) < 8
+count:int8
+160
+-- SELECT 1
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT s.seq_scan - b.seq_scan AS seq, s.seq_tup_read - b.seq_tup_read AS seq_rows FROM pg_stat_user_tables s, a361s_b b WHERE s.relname = 'a361s_x'
+seq:int8 | seq_rows:int8
+10 | 120000
+-- SELECT 1
+
+> SELECT * FROM a361s_i
+n:int8
+160
+-- SELECT 1
+
+> RESET parallel_setup_cost
+-- RESET
+
+> RESET min_parallel_table_scan_size
+-- RESET
+
+> RESET max_parallel_workers_per_gather
+-- RESET
+
+> DROP TABLE a361s_b
+-- DROP TABLE
+
+> DROP TABLE a361s_x, a361s_i
+-- DROP TABLE
+
+> DROP FUNCTION a361s_f(int)
+-- DROP FUNCTION
+

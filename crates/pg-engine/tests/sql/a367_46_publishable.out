@@ -1,0 +1,22 @@
+> create table pub46 (i int primary key)
+-- CREATE TABLE
+
+> create view pub46_v as select 1 a
+-- CREATE VIEW
+
+> select pg_relation_is_publishable(0::regclass), pg_relation_is_publishable(4294967295::oid::regclass), pg_relation_is_publishable(null)
+pg_relation_is_publishable:bool | pg_relation_is_publishable:bool | pg_relation_is_publishable:bool
+NULL | NULL | NULL
+-- SELECT 1
+
+> select pg_relation_is_publishable('pg_class'), pg_relation_is_publishable('pub46'), pg_relation_is_publishable('pub46_pkey'), pg_relation_is_publishable('pub46_v')
+pg_relation_is_publishable:bool | pg_relation_is_publishable:bool | pg_relation_is_publishable:bool | pg_relation_is_publishable:bool
+f | t | f | f
+-- SELECT 1
+
+> drop table pub46
+-- DROP TABLE
+
+> drop view pub46_v
+-- DROP VIEW
+

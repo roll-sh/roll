@@ -1,0 +1,203 @@
+> CREATE DOMAIN a352pd_d AS int CHECK (VALUE > 0)
+-- CREATE DOMAIN
+
+> CREATE DOMAIN a352pd_t AS text
+-- CREATE DOMAIN
+
+> CREATE TABLE a352pd_t1 (x int, dd a352pd_d, tt a352pd_t, da a352pd_d[])
+-- CREATE TABLE
+
+> PREPARE a352pd_1(a352pd_d) AS SELECT $1 AS v
+-- PREPARE
+
+> PREPARE a352pd_2 AS INSERT INTO a352pd_t1 (x, dd, tt) VALUES ($1, $2, $3)
+-- PREPARE
+
+> PREPARE a352pd_3 AS UPDATE a352pd_t1 SET dd = $1 WHERE x = $2
+-- PREPARE
+
+> PREPARE a352pd_4 AS SELECT x FROM a352pd_t1 WHERE dd = $1
+-- PREPARE
+
+> PREPARE a352pd_5(a352pd_d[]) AS SELECT $1 AS a, $1[1] AS b
+-- PREPARE
+
+> PREPARE a352pd_6(a352pd_d, int) AS SELECT $1 + $2 AS a, $1::text AS b
+-- PREPARE
+
+> PREPARE a352pd_7 AS INSERT INTO a352pd_t1 (da) VALUES ($1)
+-- PREPARE
+
+> PREPARE a352pd_8(a352pd_t) AS SELECT $1 || 'x' AS a, $1 AS b
+-- PREPARE
+
+> PREPARE a352pd_9(int) AS SELECT $1::a352pd_d AS v
+-- PREPARE
+
+> PREPARE a352pd_10(int) AS SELECT COALESCE(dd, $1) AS v FROM a352pd_t1
+-- PREPARE
+
+> SELECT name, parameter_types, result_types FROM pg_prepared_statements WHERE name LIKE 'a352pd%' ORDER BY name
+name:text | parameter_types:2211 | result_types:2211
+a352pd_1 | {a352pd_d} | {a352pd_d}
+a352pd_10 | {integer} | {integer}
+a352pd_2 | {integer,a352pd_d,a352pd_t} | NULL
+a352pd_3 | {a352pd_d,integer} | NULL
+a352pd_4 | {integer} | {integer}
+a352pd_5 | {a352pd_d[]} | {a352pd_d[],a352pd_d}
+a352pd_6 | {a352pd_d,integer} | {integer,text}
+a352pd_7 | {a352pd_d[]} | NULL
+a352pd_8 | {a352pd_t} | {text,a352pd_t}
+a352pd_9 | {integer} | {a352pd_d}
+-- SELECT 10
+
+> EXECUTE a352pd_1(1)
+v:int4
+1
+-- SELECT 1
+
+> EXECUTE a352pd_1(0)
+ERROR 23514: value for domain a352pd_d violates check constraint "a352pd_d_check"
+OBJECTS: schema=public datatype=a352pd_d constraint=a352pd_d_check
+
+> EXECUTE a352pd_1(2)
+v:int4
+2
+-- SELECT 1
+
+> EXECUTE a352pd_2(1, 2, 'a')
+-- INSERT 0 1
+
+> EXECUTE a352pd_2(1, 0, 'a')
+ERROR 23514: value for domain a352pd_d violates check constraint "a352pd_d_check"
+OBJECTS: schema=public datatype=a352pd_d constraint=a352pd_d_check
+
+> EXECUTE a352pd_3(5, 1)
+-- UPDATE 1
+
+> EXECUTE a352pd_3(-5, 1)
+ERROR 23514: value for domain a352pd_d violates check constraint "a352pd_d_check"
+OBJECTS: schema=public datatype=a352pd_d constraint=a352pd_d_check
+
+> EXECUTE a352pd_4(5)
+x:int4
+1
+-- SELECT 1
+
+> EXECUTE a352pd_5('{1,2}')
+a:user | b:int4
+{1,2} | 1
+-- SELECT 1
+
+> EXECUTE a352pd_5('{1,-2}')
+ERROR 23514: value for domain a352pd_d violates check constraint "a352pd_d_check" (at 18)
+OBJECTS: schema=public datatype=a352pd_d constraint=a352pd_d_check
+
+> EXECUTE a352pd_5('{3,4}')
+a:user | b:int4
+{3,4} | 3
+-- SELECT 1
+
+> EXECUTE a352pd_6(3, 4)
+a:int4 | b:text
+7 | 3
+-- SELECT 1
+
+> EXECUTE a352pd_6(-3, 4)
+ERROR 23514: value for domain a352pd_d violates check constraint "a352pd_d_check"
+OBJECTS: schema=public datatype=a352pd_d constraint=a352pd_d_check
+
+> EXECUTE a352pd_7('{3}')
+-- INSERT 0 1
+
+> EXECUTE a352pd_7('{0}')
+ERROR 23514: value for domain a352pd_d violates check constraint "a352pd_d_check" (at 18)
+OBJECTS: schema=public datatype=a352pd_d constraint=a352pd_d_check
+
+> EXECUTE a352pd_8('q')
+a:text | b:text
+qx | q
+-- SELECT 1
+
+> EXECUTE a352pd_8('r')
+a:text | b:text
+rx | r
+-- SELECT 1
+
+> EXECUTE a352pd_9(0)
+ERROR 23514: value for domain a352pd_d violates check constraint "a352pd_d_check"
+OBJECTS: schema=public datatype=a352pd_d constraint=a352pd_d_check
+
+> EXECUTE a352pd_10(7)
+v:int4
+5
+7
+-- SELECT 2
+
+> SET plan_cache_mode = force_custom_plan
+-- SET
+
+> CREATE TABLE a352pd_c1 AS EXECUTE a352pd_1(1)
+-- SELECT 1
+
+> CREATE TABLE a352pd_c5 AS EXECUTE a352pd_5('{1,2}')
+-- SELECT 1
+
+> CREATE TABLE a352pd_c8 AS EXECUTE a352pd_8('q')
+-- SELECT 1
+
+> SET plan_cache_mode = force_generic_plan
+-- SET
+
+> CREATE TABLE a352pd_g1 AS EXECUTE a352pd_1(1)
+-- SELECT 1
+
+> CREATE TABLE a352pd_g9 AS EXECUTE a352pd_9(1)
+-- SELECT 1
+
+> RESET plan_cache_mode
+-- RESET
+
+> SELECT c.relname, a.attname, a.atttypid::regtype FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE c.relname LIKE 'a352pd\__%' AND c.relname <> 'a352pd_t1' AND a.attnum > 0 ORDER BY 1, a.attnum
+relname:name | attname:name | atttypid:regtype
+a352pd_c1 | v | a352pd_d
+a352pd_c5 | a | a352pd_d[]
+a352pd_c5 | b | a352pd_d
+a352pd_c8 | a | text
+a352pd_c8 | b | a352pd_t
+a352pd_g1 | v | a352pd_d
+a352pd_g9 | v | a352pd_d
+-- SELECT 7
+
+> SELECT name, parameter_types, result_types FROM pg_prepared_statements WHERE name LIKE 'a352pd%' ORDER BY name
+name:text | parameter_types:2211 | result_types:2211
+a352pd_1 | {a352pd_d} | {a352pd_d}
+a352pd_10 | {integer} | {integer}
+a352pd_2 | {integer,a352pd_d,a352pd_t} | NULL
+a352pd_3 | {a352pd_d,integer} | NULL
+a352pd_4 | {integer} | {integer}
+a352pd_5 | {a352pd_d[]} | {a352pd_d[],a352pd_d}
+a352pd_6 | {a352pd_d,integer} | {integer,text}
+a352pd_7 | {a352pd_d[]} | NULL
+a352pd_8 | {a352pd_t} | {text,a352pd_t}
+a352pd_9 | {integer} | {a352pd_d}
+-- SELECT 10
+
+> SELECT x, dd, tt, da FROM a352pd_t1 ORDER BY x, dd
+x:int4 | dd:int4 | tt:text | da:user
+1 | 5 | a | NULL
+NULL | NULL | NULL | {3}
+-- SELECT 2
+
+> DEALLOCATE ALL
+-- DEALLOCATE ALL
+
+> DROP TABLE a352pd_t1, a352pd_c1, a352pd_c5, a352pd_c8, a352pd_g1, a352pd_g9
+-- DROP TABLE
+
+> DROP DOMAIN a352pd_t
+-- DROP DOMAIN
+
+> DROP DOMAIN a352pd_d
+-- DROP DOMAIN
+

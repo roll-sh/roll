@@ -1,0 +1,158 @@
+> CREATE TABLE a360_jr_a (id int PRIMARY KEY, b int, v int, t text) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a360_jr_a SELECT i, i % 700, i % 13, 'a' || (i % 50) FROM generate_series(1, 30000) i
+-- INSERT 0 30000
+
+> CREATE TABLE a360_jr_b (id int PRIMARY KEY, c int, v int) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a360_jr_b SELECT i, i % 90, i % 11 FROM generate_series(0, 899) i
+-- INSERT 0 900
+
+> CREATE TABLE a360_jr_c (id int PRIMARY KEY, w text) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a360_jr_c SELECT i, 'c' || i FROM generate_series(0, 59) i
+-- INSERT 0 60
+
+> VACUUM ANALYZE a360_jr_a
+-- VACUUM
+
+> VACUUM ANALYZE a360_jr_b
+-- VACUUM
+
+> VACUUM ANALYZE a360_jr_c
+-- VACUUM
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> SELECT count(*) FROM a360_jr_a a JOIN a360_jr_b b ON b.id = a.b JOIN a360_jr_c c ON c.id = b.c
+count:int8
+20579
+-- SELECT 1
+
+> SELECT count(*) FROM a360_jr_a a JOIN a360_jr_b b ON b.id = a.b AND a.v > b.v JOIN a360_jr_c c ON c.id = b.c
+count:int8
+11142
+-- SELECT 1
+
+> SELECT count(*) FROM a360_jr_b b LEFT JOIN a360_jr_c c ON c.id = b.c
+count:int8
+900
+-- SELECT 1
+
+> SELECT count(*) FROM a360_jr_a a LEFT JOIN a360_jr_b b ON b.id = a.b + 250 LEFT JOIN a360_jr_c c ON c.id = b.c
+count:int8
+30000
+-- SELECT 1
+
+> SELECT count(*) FROM a360_jr_b b FULL JOIN a360_jr_c c ON c.id = b.c - 40
+count:int8
+910
+-- SELECT 1
+
+> SELECT count(*) FROM a360_jr_a a RIGHT JOIN a360_jr_b b ON b.id = a.b JOIN a360_jr_c c ON c.id = b.c
+count:int8
+20699
+-- SELECT 1
+
+> SELECT count(*) FROM a360_jr_b b WHERE EXISTS (SELECT 1 FROM a360_jr_a a WHERE a.b = b.id AND a.v = 3)
+count:int8
+700
+-- SELECT 1
+
+> SELECT count(*) FROM a360_jr_b b WHERE NOT EXISTS (SELECT 1 FROM a360_jr_c c WHERE c.id = b.c)
+count:int8
+300
+-- SELECT 1
+
+> SET enable_hashjoin = off
+-- SET
+
+> SET enable_mergejoin = off
+-- SET
+
+> SELECT count(*) FROM a360_jr_b b JOIN a360_jr_c c ON c.id = b.c JOIN a360_jr_a a ON a.id = b.id * 7
+count:int8
+599
+-- SELECT 1
+
+> RESET enable_hashjoin
+-- RESET
+
+> RESET enable_mergejoin
+-- RESET
+
+> SELECT count(*) FILTER (WHERE true), 1 AS k FROM a360_jr_a a LEFT JOIN a360_jr_b b ON b.id = a.b + 300 GROUP BY 2
+count:int8 | k:int4
+30000 | 1
+-- SELECT 1
+
+> SET max_parallel_workers_per_gather = 2
+-- SET
+
+> SET parallel_setup_cost = 0
+-- SET
+
+> SET parallel_tuple_cost = 0
+-- SET
+
+> SET min_parallel_table_scan_size = 0
+-- SET
+
+> SET parallel_leader_participation = off
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a360_jr_a a JOIN a360_jr_b b ON b.id = a.b
+QUERY PLAN:text
+Finalize Aggregate
+  ->  Gather
+        Workers Planned: 2
+        ->  Partial Aggregate
+              ->  Parallel Hash Join
+                    Hash Cond: (a.b = b.id)
+                    ->  Parallel Seq Scan on a360_jr_a a
+                    ->  Parallel Hash
+                          ->  Parallel Seq Scan on a360_jr_b b
+-- EXPLAIN
+
+> SELECT count(*) FROM a360_jr_a a JOIN a360_jr_b b ON b.id = a.b
+count:int8
+30000
+-- SELECT 1
+
+> SELECT count(*) FROM a360_jr_a a JOIN a360_jr_b b ON b.id = a.b JOIN a360_jr_c c ON c.id = b.c
+count:int8
+20579
+-- SELECT 1
+
+> SELECT count(*) FROM a360_jr_a a LEFT JOIN a360_jr_b b ON b.id = a.b + 250
+count:int8
+30000
+-- SELECT 1
+
+> SELECT count(*) FROM a360_jr_a a JOIN a360_jr_b b ON b.id = a.b AND a.v > b.v
+count:int8
+16207
+-- SELECT 1
+
+> RESET parallel_leader_participation
+-- RESET
+
+> RESET min_parallel_table_scan_size
+-- RESET
+
+> RESET parallel_tuple_cost
+-- RESET
+
+> RESET parallel_setup_cost
+-- RESET
+
+> RESET max_parallel_workers_per_gather
+-- RESET
+
+> DROP TABLE a360_jr_a, a360_jr_b, a360_jr_c
+-- DROP TABLE
+

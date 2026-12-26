@@ -1,0 +1,380 @@
+> CREATE TABLE a360_sb_a (id int PRIMARY KEY, k int, v int) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a360_sb_a SELECT i, i % 500, i % 23 FROM generate_series(1, 20000) i
+-- INSERT 0 20000
+
+> CREATE TABLE a360_sb_b (id int PRIMARY KEY, k int) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a360_sb_b SELECT i * 37, i FROM generate_series(1, 40) i
+-- INSERT 0 40
+
+> CREATE TABLE a360_sb_e (id int PRIMARY KEY, k int) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> VACUUM ANALYZE a360_sb_a
+-- VACUUM
+
+> VACUUM ANALYZE a360_sb_b
+-- VACUUM
+
+> VACUUM ANALYZE a360_sb_e
+-- VACUUM
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> CREATE TEMP TABLE a360_sb_s (relname name, seq bigint, idx bigint)
+-- CREATE TABLE
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a360_sb_a a JOIN a360_sb_e e ON e.k = a.k
+QUERY PLAN:text
+Aggregate
+  ->  Hash Join
+        Hash Cond: (a.k = e.k)
+        ->  Seq Scan on a360_sb_a a
+        ->  Hash
+              ->  Seq Scan on a360_sb_e e
+-- EXPLAIN
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> DELETE FROM a360_sb_s
+-- DELETE 0
+
+> INSERT INTO a360_sb_s SELECT relname, seq_scan, coalesce(idx_scan, 0) FROM pg_stat_user_tables WHERE relname LIKE 'a360_sb_%'
+-- INSERT 0 4
+
+> SELECT count(*) FROM a360_sb_a a JOIN a360_sb_e e ON e.k = a.k
+count:int8
+0
+-- SELECT 1
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT t.relname, t.seq_scan - s.seq AS seq_scans, coalesce(t.idx_scan, 0) - s.idx AS idx_scans
+> FROM pg_stat_user_tables t JOIN a360_sb_s s USING (relname) ORDER BY t.relname
+relname:name | seq_scans:int8 | idx_scans:int8
+a360_sb_a | 0 | 0
+a360_sb_b | 0 | 0
+a360_sb_e | 1 | 0
+a360_sb_s | 1 | 0
+-- SELECT 4
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> DELETE FROM a360_sb_s
+-- DELETE 4
+
+> INSERT INTO a360_sb_s SELECT relname, seq_scan, coalesce(idx_scan, 0) FROM pg_stat_user_tables WHERE relname LIKE 'a360_sb_%'
+-- INSERT 0 4
+
+> SELECT count(*) FROM a360_sb_a a WHERE EXISTS (SELECT 1 FROM a360_sb_e e WHERE e.k = a.k)
+count:int8
+0
+-- SELECT 1
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT t.relname, t.seq_scan - s.seq AS seq_scans, coalesce(t.idx_scan, 0) - s.idx AS idx_scans
+> FROM pg_stat_user_tables t JOIN a360_sb_s s USING (relname) ORDER BY t.relname
+relname:name | seq_scans:int8 | idx_scans:int8
+a360_sb_a | 0 | 0
+a360_sb_b | 0 | 0
+a360_sb_e | 1 | 0
+a360_sb_s | 1 | 0
+-- SELECT 4
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> DELETE FROM a360_sb_s
+-- DELETE 4
+
+> INSERT INTO a360_sb_s SELECT relname, seq_scan, coalesce(idx_scan, 0) FROM pg_stat_user_tables WHERE relname LIKE 'a360_sb_%'
+-- INSERT 0 4
+
+> SELECT count(*) FROM a360_sb_e e LEFT JOIN a360_sb_a a ON a.k = e.k
+count:int8
+0
+-- SELECT 1
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT t.relname, t.seq_scan - s.seq AS seq_scans, coalesce(t.idx_scan, 0) - s.idx AS idx_scans
+> FROM pg_stat_user_tables t JOIN a360_sb_s s USING (relname) ORDER BY t.relname
+relname:name | seq_scans:int8 | idx_scans:int8
+a360_sb_a | 0 | 0
+a360_sb_b | 0 | 0
+a360_sb_e | 1 | 0
+a360_sb_s | 1 | 0
+-- SELECT 4
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> DELETE FROM a360_sb_s
+-- DELETE 4
+
+> INSERT INTO a360_sb_s SELECT relname, seq_scan, coalesce(idx_scan, 0) FROM pg_stat_user_tables WHERE relname LIKE 'a360_sb_%'
+-- INSERT 0 4
+
+> SELECT count(*) FROM a360_sb_a a LEFT JOIN a360_sb_e e ON e.k = a.k
+count:int8
+20000
+-- SELECT 1
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT t.relname, t.seq_scan - s.seq AS seq_scans, coalesce(t.idx_scan, 0) - s.idx AS idx_scans
+> FROM pg_stat_user_tables t JOIN a360_sb_s s USING (relname) ORDER BY t.relname
+relname:name | seq_scans:int8 | idx_scans:int8
+a360_sb_a | 1 | 0
+a360_sb_b | 0 | 0
+a360_sb_e | 1 | 0
+a360_sb_s | 1 | 0
+-- SELECT 4
+
+> SET enable_hashjoin = off
+-- SET
+
+> SET enable_mergejoin = off
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a360_sb_e e JOIN a360_sb_a a ON a.id = e.k
+QUERY PLAN:text
+Aggregate
+  ->  Nested Loop
+        ->  Seq Scan on a360_sb_e e
+        ->  Index Only Scan using a360_sb_a_pkey on a360_sb_a a
+              Index Cond: (id = e.k)
+-- EXPLAIN
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> DELETE FROM a360_sb_s
+-- DELETE 4
+
+> INSERT INTO a360_sb_s SELECT relname, seq_scan, coalesce(idx_scan, 0) FROM pg_stat_user_tables WHERE relname LIKE 'a360_sb_%'
+-- INSERT 0 4
+
+> SELECT count(*) FROM a360_sb_e e JOIN a360_sb_a a ON a.id = e.k
+count:int8
+0
+-- SELECT 1
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT t.relname, t.seq_scan - s.seq AS seq_scans, coalesce(t.idx_scan, 0) - s.idx AS idx_scans
+> FROM pg_stat_user_tables t JOIN a360_sb_s s USING (relname) ORDER BY t.relname
+relname:name | seq_scans:int8 | idx_scans:int8
+a360_sb_a | 0 | 0
+a360_sb_b | 0 | 0
+a360_sb_e | 1 | 0
+a360_sb_s | 1 | 0
+-- SELECT 4
+
+> RESET enable_mergejoin
+-- RESET
+
+> RESET enable_hashjoin
+-- RESET
+
+> SET enable_hashjoin = off
+-- SET
+
+> SET enable_nestloop = off
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a360_sb_e e JOIN a360_sb_a a ON a.id = e.id
+QUERY PLAN:text
+Aggregate
+  ->  Merge Join
+        Merge Cond: (a.id = e.id)
+        ->  Index Only Scan using a360_sb_a_pkey on a360_sb_a a
+        ->  Sort
+              Sort Key: e.id
+              ->  Seq Scan on a360_sb_e e
+-- EXPLAIN
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> DELETE FROM a360_sb_s
+-- DELETE 4
+
+> INSERT INTO a360_sb_s SELECT relname, seq_scan, coalesce(idx_scan, 0) FROM pg_stat_user_tables WHERE relname LIKE 'a360_sb_%'
+-- INSERT 0 4
+
+> SELECT count(*) FROM a360_sb_e e JOIN a360_sb_a a ON a.id = e.id
+count:int8
+0
+-- SELECT 1
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT t.relname, t.seq_scan - s.seq AS seq_scans, coalesce(t.idx_scan, 0) - s.idx AS idx_scans
+> FROM pg_stat_user_tables t JOIN a360_sb_s s USING (relname) ORDER BY t.relname
+relname:name | seq_scans:int8 | idx_scans:int8
+a360_sb_a | 0 | 1
+a360_sb_b | 0 | 0
+a360_sb_e | 1 | 0
+a360_sb_s | 1 | 0
+-- SELECT 4
+
+> RESET enable_nestloop
+-- RESET
+
+> RESET enable_hashjoin
+-- RESET
+
+> EXPLAIN (COSTS OFF) SELECT b.id, (SELECT a.v FROM a360_sb_a a WHERE a.id = b.id) FROM a360_sb_b b
+QUERY PLAN:text
+Seq Scan on a360_sb_b b
+  SubPlan 1
+    ->  Index Scan using a360_sb_a_pkey on a360_sb_a a
+          Index Cond: (id = b.id)
+-- EXPLAIN
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> DELETE FROM a360_sb_s
+-- DELETE 4
+
+> INSERT INTO a360_sb_s SELECT relname, seq_scan, coalesce(idx_scan, 0) FROM pg_stat_user_tables WHERE relname LIKE 'a360_sb_%'
+-- INSERT 0 4
+
+> SELECT sum((SELECT a.v FROM a360_sb_a a WHERE a.id = b.id)) FROM a360_sb_b b
+sum:int8
+440
+-- SELECT 1
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT t.relname, t.seq_scan - s.seq AS seq_scans, coalesce(t.idx_scan, 0) - s.idx AS idx_scans
+> FROM pg_stat_user_tables t JOIN a360_sb_s s USING (relname) ORDER BY t.relname
+relname:name | seq_scans:int8 | idx_scans:int8
+a360_sb_a | 0 | 40
+a360_sb_b | 1 | 0
+a360_sb_e | 0 | 0
+a360_sb_s | 1 | 0
+-- SELECT 4
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> DELETE FROM a360_sb_s
+-- DELETE 4
+
+> INSERT INTO a360_sb_s SELECT relname, seq_scan, coalesce(idx_scan, 0) FROM pg_stat_user_tables WHERE relname LIKE 'a360_sb_%'
+-- INSERT 0 4
+
+> EXPLAIN (COSTS OFF) SELECT v FROM a360_sb_a WHERE id = 10000
+QUERY PLAN:text
+Index Scan using a360_sb_a_pkey on a360_sb_a
+  Index Cond: (id = 10000)
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a360_sb_a
+QUERY PLAN:text
+Aggregate
+  ->  Seq Scan on a360_sb_a
+-- EXPLAIN
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT t.relname, t.seq_scan - s.seq AS seq_scans, coalesce(t.idx_scan, 0) - s.idx AS idx_scans
+> FROM pg_stat_user_tables t JOIN a360_sb_s s USING (relname) ORDER BY t.relname
+relname:name | seq_scans:int8 | idx_scans:int8
+a360_sb_a | 0 | 0
+a360_sb_b | 0 | 0
+a360_sb_e | 0 | 0
+a360_sb_s | 1 | 0
+-- SELECT 4
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> DELETE FROM a360_sb_s
+-- DELETE 4
+
+> INSERT INTO a360_sb_s SELECT relname, seq_scan, coalesce(idx_scan, 0) FROM pg_stat_user_tables WHERE relname LIKE 'a360_sb_%'
+-- INSERT 0 4
+
+> SELECT v FROM a360_sb_a WHERE id = 10000
+v:int4
+18
+-- SELECT 1
+
+> SELECT count(*) FROM a360_sb_a
+count:int8
+20000
+-- SELECT 1
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT t.relname, t.seq_scan - s.seq AS seq_scans, coalesce(t.idx_scan, 0) - s.idx AS idx_scans
+> FROM pg_stat_user_tables t JOIN a360_sb_s s USING (relname) ORDER BY t.relname
+relname:name | seq_scans:int8 | idx_scans:int8
+a360_sb_a | 1 | 1
+a360_sb_b | 0 | 0
+a360_sb_e | 0 | 0
+a360_sb_s | 1 | 0
+-- SELECT 4
+
+> RESET max_parallel_workers_per_gather
+-- RESET
+
+> DROP TABLE a360_sb_a, a360_sb_b, a360_sb_e
+-- DROP TABLE
+

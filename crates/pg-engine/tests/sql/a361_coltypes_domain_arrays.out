@@ -1,0 +1,153 @@
+> CREATE DOMAIN a361q_d AS varchar(7)
+-- CREATE DOMAIN
+
+> CREATE DOMAIN a361q_i AS int
+-- CREATE DOMAIN
+
+> CREATE TABLE a361q_t (x int, da a361q_d[], ia a361q_i[], d a361q_d, di a361q_i)
+-- CREATE TABLE
+
+> INSERT INTO a361q_t VALUES (1, '{a,b}', '{1,2}', 'q', 5), (2, '{c}', '{3}', 'r', 6)
+-- INSERT 0 2
+
+> SELECT count(*) FROM a361q_t t1 JOIN a361q_t t2 ON t1.da = t2.da
+count:int8
+2
+-- SELECT 1
+
+> SELECT count(*) FROM a361q_t t1 JOIN a361q_t t2 USING (da)
+count:int8
+2
+-- SELECT 1
+
+> SELECT count(*) FROM a361q_t t1 JOIN a361q_t t2 USING (ia)
+count:int8
+2
+-- SELECT 1
+
+> SELECT count(*) FROM a361q_t t1 NATURAL JOIN a361q_t t2
+count:int8
+2
+-- SELECT 1
+
+> SELECT count(*) FROM a361q_t t1 LEFT JOIN a361q_t t2 USING (da, ia)
+count:int8
+2
+-- SELECT 1
+
+> SELECT da, pg_typeof(da) FROM a361q_t t1 FULL JOIN a361q_t t2 USING (da) ORDER BY 1
+da:user | pg_typeof:regtype
+{a,b} | a361q_d[]
+{c} | a361q_d[]
+-- SELECT 2
+
+> SELECT ia, pg_typeof(ia) FROM a361q_t t1 RIGHT JOIN a361q_t t2 USING (ia) ORDER BY 1
+ia:user | pg_typeof:regtype
+{1,2} | a361q_i[]
+{3} | a361q_i[]
+-- SELECT 2
+
+> SELECT count(*) FROM a361q_t t1 JOIN a361q_t t2 USING (d)
+count:int8
+2
+-- SELECT 1
+
+> SELECT count(*) FROM a361q_t t1 WHERE EXISTS (SELECT 1 FROM a361q_t t2 WHERE t2.da = t1.da)
+count:int8
+2
+-- SELECT 1
+
+> SELECT count(*) FROM a361q_t t1 WHERE t1.ia = (SELECT t2.ia FROM a361q_t t2 WHERE t2.x = t1.x AND t2.ia = t1.ia)
+count:int8
+2
+-- SELECT 1
+
+> SELECT x, (SELECT count(*) FROM a361q_t t2 WHERE t2.da = t1.da AND EXISTS (SELECT 1 FROM a361q_t t3 WHERE t3.ia = t1.ia)) FROM a361q_t t1 ORDER BY x
+x:int4 | count:int8
+1 | 1
+2 | 1
+-- SELECT 2
+
+> SELECT count(*) FROM a361q_t WHERE da IN (SELECT da FROM a361q_t)
+count:int8
+2
+-- SELECT 1
+
+> SELECT pg_typeof(l.a), pg_typeof(l.b), pg_typeof(l.c) FROM a361q_t t, LATERAL (SELECT t.di AS a, t.da AS b, t.x AS c) l ORDER BY t.x LIMIT 1
+pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype
+a361q_i | a361q_d[] | integer
+-- SELECT 1
+
+> SELECT pg_typeof(l.a), pg_typeof(l.b) FROM a361q_t t, LATERAL (SELECT t.di AS a, t.d AS b OFFSET 0) l ORDER BY t.x LIMIT 1
+pg_typeof:regtype | pg_typeof:regtype
+a361q_i | a361q_d
+-- SELECT 1
+
+> SELECT x, (SELECT pg_typeof(t1.di)), (SELECT pg_typeof(s.v) FROM (SELECT t1.d AS v) s) FROM a361q_t t1 ORDER BY x
+x:int4 | pg_typeof:regtype | pg_typeof:regtype
+1 | a361q_i | a361q_d
+2 | a361q_i | a361q_d
+-- SELECT 2
+
+> CREATE TABLE a361q_c AS SELECT l.* FROM a361q_t t, LATERAL (SELECT t.di AS a, t.da AS b, t.d AS c) l
+-- SELECT 2
+
+> SELECT attname, format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'a361q_c'::regclass AND attnum > 0 ORDER BY attnum
+attname:name | format_type:text
+a | a361q_i
+b | a361q_d[]
+c | a361q_d
+-- SELECT 3
+
+> SELECT pg_typeof(first_value(di) OVER ()), pg_typeof(lag(di) OVER (ORDER BY x)), pg_typeof(lag(di, 1, 0) OVER (ORDER BY x)), pg_typeof(nth_value(d, 1) OVER ()), pg_typeof(max(di) OVER ()), pg_typeof(last_value(da) OVER ()), pg_typeof(lead(d, 1) OVER ()) FROM a361q_t ORDER BY x LIMIT 1
+pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype
+a361q_i | a361q_i | integer | a361q_d | integer | a361q_d[] | a361q_d
+-- SELECT 1
+
+> CREATE FUNCTION a361q_f() RETURNS TABLE (a a361q_i, b int, c a361q_d[]) LANGUAGE sql AS $$ SELECT di, x, da FROM a361q_t $$
+-- CREATE FUNCTION
+
+> SELECT pg_typeof(a), pg_typeof(f.b), pg_typeof(c) FROM a361q_f() f LIMIT 1
+pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype
+a361q_i | integer | a361q_d[]
+-- SELECT 1
+
+> CREATE FUNCTION a361q_o(OUT a a361q_i, OUT b text) LANGUAGE sql AS $$ SELECT 1, 'x' $$
+-- CREATE FUNCTION
+
+> SELECT pg_typeof(a), pg_typeof(b) FROM a361q_o()
+pg_typeof:regtype | pg_typeof:regtype
+a361q_i | text
+-- SELECT 1
+
+> CREATE FUNCTION a361q_p(OUT a a361q_i, OUT b text) RETURNS SETOF record LANGUAGE plpgsql AS $$ BEGIN a := 1; b := 'x'; RETURN NEXT; END $$
+-- CREATE FUNCTION
+
+> SELECT pg_typeof(a), pg_typeof(b) FROM a361q_p()
+pg_typeof:regtype | pg_typeof:regtype
+a361q_i | text
+-- SELECT 1
+
+> CREATE TABLE a361q_c2 AS SELECT f.a, f.c, lag(di) OVER (ORDER BY x) AS lg FROM a361q_f() f JOIN a361q_t ON f.b = x
+-- SELECT 2
+
+> SELECT attname, format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'a361q_c2'::regclass AND attnum > 0 ORDER BY attnum
+attname:name | format_type:text
+a | a361q_i
+c | a361q_d[]
+lg | a361q_i
+-- SELECT 3
+
+> SELECT count(*) FROM a361q_t t1 WHERE EXISTS (SELECT 1 FROM a361q_t t2 WHERE t2.da = ARRAY[t1.d]::varchar[])
+ERROR 42883: operator does not exist: a361q_d[] = character varying[] (at 84)
+HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
+
+> DROP FUNCTION a361q_f(), a361q_o(), a361q_p()
+-- DROP FUNCTION
+
+> DROP TABLE a361q_t, a361q_c, a361q_c2
+-- DROP TABLE
+
+> DROP DOMAIN a361q_d, a361q_i
+-- DROP DOMAIN
+

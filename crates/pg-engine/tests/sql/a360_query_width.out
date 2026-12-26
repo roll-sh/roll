@@ -1,0 +1,47 @@
+> CREATE EXTENSION IF NOT EXISTS ltree
+-- CREATE EXTENSION
+
+> CREATE EXTENSION IF NOT EXISTS intarray
+-- CREATE EXTENSION
+
+> CREATE TABLE a360_qw (id int, lq lquery, lt ltxtquery, qi query_int) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a360_qw SELECT g, ('top.n' || g || '|x*.*{1,2}.leaf')::lquery, ('top & !n' || g || ' | leaf@')::ltxtquery, (g || ' & (2 | !3)')::query_int FROM generate_series(1, 1000) g
+-- INSERT 0 1000
+
+> ANALYZE a360_qw
+-- ANALYZE
+
+> SELECT attname, avg_width FROM pg_stats WHERE tablename = 'a360_qw' ORDER BY attname
+attname:name | avg_width:int4
+id | 4
+lq | 144
+lt | 90
+qi | 56
+-- SELECT 4
+
+> SELECT relpages FROM pg_class WHERE relname = 'a360_qw'
+relpages:int4
+40
+-- SELECT 1
+
+> SELECT pg_column_size(lq) AS lq, pg_column_size(lt) AS lt, pg_column_size(qi) AS qi FROM a360_qw WHERE id = 7
+lq:int4 | lt:int4 | qi:int4
+144 | 89 | 56
+-- SELECT 1
+
+> EXPLAIN SELECT * FROM a360_qw
+QUERY PLAN:text
+Seq Scan on a360_qw  (cost=0.00..50.00 rows=1000 width=294)
+-- EXPLAIN
+
+> DROP TABLE a360_qw
+-- DROP TABLE
+
+> DROP EXTENSION intarray
+-- DROP EXTENSION
+
+> DROP EXTENSION ltree
+-- DROP EXTENSION
+

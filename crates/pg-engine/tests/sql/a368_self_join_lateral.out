@@ -1,0 +1,175 @@
+> CREATE TABLE xt (id int PRIMARY KEY, s int UNIQUE, d int)
+-- CREATE TABLE
+
+> INSERT INTO xt SELECT i, i + 20, i % 4 FROM generate_series(1, 12) i
+-- INSERT 0 12
+
+> CREATE TABLE xq (id int, s int)
+-- CREATE TABLE
+
+> INSERT INTO xq SELECT i, i + 20 FROM generate_series(1, 8) i
+-- INSERT 0 8
+
+> CREATE TABLE xw (n int, d int)
+-- CREATE TABLE
+
+> INSERT INTO xw SELECT i, i % 4 FROM generate_series(1, 10) i
+-- INSERT 0 10
+
+> SELECT r2.id, l.id l FROM xt r1 JOIN xq r2 ON r2.s = r1.s AND r1.id = r2.id JOIN LATERAL (SELECT r4.id FROM xt r4 WHERE r2.s = r4.s AND r4.id >= (SELECT w.n FROM xw w WHERE w.d = r1.d ORDER BY 1 LIMIT 1)) l ON true ORDER BY 1
+id:int4 | l:int4
+1 | 1
+2 | 2
+3 | 3
+4 | 4
+5 | 5
+6 | 6
+7 | 7
+8 | 8
+-- SELECT 8
+
+> SELECT r2.id, l.id l FROM xt r1 JOIN xq r2 ON r2.s = r1.s AND r1.id = r2.id JOIN LATERAL (SELECT r4.id FROM xt r4 WHERE r2.s = r4.s AND r4.id >= (SELECT w.n FROM xw w WHERE w.d = r1.d AND w.n <= r4.s ORDER BY 1 LIMIT 1)) l ON true ORDER BY 1
+id:int4 | l:int4
+1 | 1
+2 | 2
+3 | 3
+4 | 4
+5 | 5
+6 | 6
+7 | 7
+8 | 8
+-- SELECT 8
+
+> SELECT r2.id, l.id l FROM xt r1 JOIN xq r2 ON r2.s = r1.s AND r1.id = r2.id JOIN LATERAL (SELECT r4.id FROM xt r4 WHERE r2.s = r4.s AND (SELECT count(*) FROM xw w WHERE w.d = r1.d AND w.n <= r4.s) > 2) l ON true ORDER BY 1
+id:int4 | l:int4
+1 | 1
+2 | 2
+5 | 5
+6 | 6
+-- SELECT 4
+
+> SELECT r2.id, l.id l FROM xt r1 JOIN xq r2 ON r2.s = r1.s AND r1.id = r2.id JOIN LATERAL (SELECT r4.id FROM xt r4 WHERE r2.s = r4.s AND r4.id >= ANY (SELECT w.n FROM xw w WHERE w.d = r1.d AND w.n > r4.s ORDER BY 1 LIMIT 1)) l ON true ORDER BY 1
+id:int4 | l:int4
+-- SELECT 0
+
+> SELECT r2.id, l.id l FROM xt r1 JOIN xq r2 ON r2.s = r1.s AND r1.id = r2.id JOIN LATERAL (SELECT r4.id FROM xt r4 WHERE r2.s = r4.s AND r4.id > (SELECT (SELECT r1.d + 1) + r4.s * 0)) l ON true ORDER BY 1
+id:int4 | l:int4
+4 | 4
+5 | 5
+6 | 6
+7 | 7
+8 | 8
+-- SELECT 5
+
+> SELECT r2.id, l.id l FROM xt r1 JOIN xq r2 ON r2.s = r1.s AND r1.id = r2.id JOIN LATERAL (SELECT r4.id FROM xt r4 WHERE r2.s = r4.s AND CASE WHEN r4.id > 2 THEN (SELECT r1.d + r4.s) > 25 END) l ON true ORDER BY 1
+id:int4 | l:int4
+3 | 3
+5 | 5
+6 | 6
+7 | 7
+8 | 8
+-- SELECT 5
+
+> SELECT r2.id, l.id l FROM xt r1 JOIN xq r2 ON r2.s = r1.s AND r1.id = r2.id JOIN LATERAL (SELECT r4.id FROM xt r4 WHERE r2.s = r4.s AND r4.id > r1.d + 1) l ON true ORDER BY 1
+id:int4 | l:int4
+4 | 4
+5 | 5
+6 | 6
+7 | 7
+8 | 8
+-- SELECT 5
+
+> SELECT r1.id, l.id l FROM xt r1 JOIN LATERAL (SELECT r4.id, r4.s FROM xt r4 WHERE r4.id = r1.id AND r4.id >= (SELECT w.n FROM xw w WHERE w.d = r1.d ORDER BY 1 LIMIT 1)) l ON true ORDER BY 1
+id:int4 | l:int4
+1 | 1
+2 | 2
+3 | 3
+4 | 4
+5 | 5
+6 | 6
+7 | 7
+8 | 8
+9 | 9
+10 | 10
+11 | 11
+12 | 12
+-- SELECT 12
+
+> SELECT r2.id, l.id l, r3.d FROM xq r2 JOIN LATERAL (SELECT r4.* FROM xt r4 WHERE r2.s = r4.s AND r4.id >= (SELECT w.n FROM xw w WHERE w.d = r2.id ORDER BY 1 LIMIT 1)) l ON true JOIN xt r3 ON r3.id = l.id ORDER BY 1
+id:int4 | l:int4 | d:int4
+1 | 1 | 1
+2 | 2 | 2
+3 | 3 | 3
+-- SELECT 3
+
+> SELECT r2.id, r3.id l FROM xt r1 JOIN xq r2 ON r2.s = r1.s JOIN xt r3 ON r3.id = r1.id JOIN LATERAL (SELECT r4.id FROM xt r4 WHERE r4.id = r3.id AND r4.id >= (SELECT w.n FROM xw w WHERE w.d = r1.d ORDER BY 1 LIMIT 1)) l ON true ORDER BY 1
+id:int4 | l:int4
+1 | 1
+2 | 2
+3 | 3
+4 | 4
+5 | 5
+6 | 6
+7 | 7
+8 | 8
+-- SELECT 8
+
+> SELECT r1.id, l.id l FROM xt r1 JOIN LATERAL (SELECT r4.id, r4.s FROM xt r4 WHERE r4.id = r1.id AND r4.id >= (SELECT w.n FROM xw w WHERE w.d = r1.d AND w.n <= r4.s ORDER BY 1 LIMIT 1)) l ON true ORDER BY 1
+id:int4 | l:int4
+1 | 1
+2 | 2
+3 | 3
+4 | 4
+5 | 5
+6 | 6
+7 | 7
+8 | 8
+9 | 9
+10 | 10
+11 | 11
+12 | 12
+-- SELECT 12
+
+> SELECT r2.id, l.id l, r3.d FROM xq r2 JOIN LATERAL (SELECT r4.* FROM xt r4 WHERE r2.s = r4.s AND r4.id >= (SELECT w.n FROM xw w WHERE w.d = r2.id AND w.n <= r4.s ORDER BY 1 LIMIT 1)) l ON true JOIN xt r3 ON r3.id = l.id ORDER BY 1
+id:int4 | l:int4 | d:int4
+1 | 1 | 1
+2 | 2 | 2
+3 | 3 | 3
+-- SELECT 3
+
+> SELECT r2.id, r3.id l FROM xt r1 JOIN xq r2 ON r2.s = r1.s JOIN xt r3 ON r3.id = r1.id JOIN LATERAL (SELECT r4.id FROM xt r4 WHERE r4.id = r3.id AND r4.id >= (SELECT w.n FROM xw w WHERE w.d = r1.d AND w.n <= r4.s ORDER BY 1 LIMIT 1)) l ON true ORDER BY 1
+id:int4 | l:int4
+1 | 1
+2 | 2
+3 | 3
+4 | 4
+5 | 5
+6 | 6
+7 | 7
+8 | 8
+-- SELECT 8
+
+> SELECT r1.id, l.id l FROM xt r1 JOIN LATERAL (SELECT r4.id, r4.s FROM xt r4 WHERE r4.id = r1.id AND (SELECT count(*) FROM xw w WHERE w.d = r1.d AND w.n <= r4.s) > 2) l ON true ORDER BY 1
+id:int4 | l:int4
+1 | 1
+2 | 2
+5 | 5
+6 | 6
+9 | 9
+10 | 10
+-- SELECT 6
+
+> SELECT r2.id, l.id l, r3.d FROM xq r2 JOIN LATERAL (SELECT r4.* FROM xt r4 WHERE r2.s = r4.s AND (SELECT count(*) FROM xw w WHERE w.d = r2.id AND w.n <= r4.s) > 2) l ON true JOIN xt r3 ON r3.id = l.id ORDER BY 1
+id:int4 | l:int4 | d:int4
+1 | 1 | 1
+2 | 2 | 2
+-- SELECT 2
+
+> SELECT r2.id, r3.id l FROM xt r1 JOIN xq r2 ON r2.s = r1.s JOIN xt r3 ON r3.id = r1.id JOIN LATERAL (SELECT r4.id FROM xt r4 WHERE r4.id = r3.id AND (SELECT count(*) FROM xw w WHERE w.d = r1.d AND w.n <= r4.s) > 2) l ON true ORDER BY 1
+id:int4 | l:int4
+1 | 1
+2 | 2
+5 | 5
+6 | 6
+-- SELECT 4
+

@@ -1,0 +1,791 @@
+> CREATE TABLE a360_l (id int NOT NULL, k int, d date, q numeric(8,2), v text) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a360_l SELECT i, i % 140000, date '1994-01-01' + (i % 900), (i % 50) + 0.25, md5(i::text) FROM generate_series(1, 420000) i
+-- INSERT 0 420000
+
+> INSERT INTO a360_l SELECT 500000 + i, 77, date '1995-01-01', 1, 'hot ' || i FROM generate_series(1, 5000) i
+-- INSERT 0 5000
+
+> CREATE INDEX a360_l_k ON a360_l (k)
+-- CREATE INDEX
+
+> CREATE TABLE a360_s (id int PRIMARY KEY, n int, name text)
+-- CREATE TABLE
+
+> INSERT INTO a360_s SELECT i, i % 25, 'supplier ' || i FROM generate_series(0, 999) i
+-- INSERT 0 1000
+
+> CREATE TABLE a360_n (id int PRIMARY KEY, r int)
+-- CREATE TABLE
+
+> INSERT INTO a360_n SELECT i, i % 5 FROM generate_series(0, 24) i
+-- INSERT 0 25
+
+> CREATE TABLE a360_p (k int, w int)
+-- CREATE TABLE
+
+> INSERT INTO a360_p SELECT i * 3, i FROM generate_series(1, 300) i
+-- INSERT 0 300
+
+> INSERT INTO a360_p VALUES (NULL, 1), (77, 2), (139999, 3), (900000, 4)
+-- INSERT 0 4
+
+> VACUUM ANALYZE a360_l
+-- VACUUM
+
+> ANALYZE a360_s
+-- ANALYZE
+
+> ANALYZE a360_n
+-- ANALYZE
+
+> ANALYZE a360_p
+-- ANALYZE
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> CREATE TEMP TABLE a360_b AS SELECT indexrelname, idx_scan, idx_tup_read, idx_tup_fetch FROM pg_stat_user_indexes WHERE relname IN ('a360_l', 'a360_s', 'a360_n')
+-- SELECT 3
+
+> EXPLAIN (COSTS OFF)
+> SELECT p.k, (SELECT sum(l.q) FROM a360_l l WHERE l.k = p.k AND l.d >= date '1994-06-01' AND l.d < timestamp '1995-01-01') FROM a360_p p
+QUERY PLAN:text
+Seq Scan on a360_p p
+  SubPlan 1
+    ->  Aggregate
+          ->  Index Scan using a360_l_k on a360_l l
+                Index Cond: (k = p.k)
+                Filter: ((d >= '1994-06-01'::date) AND (d < '1995-01-01 00:00:00'::timestamp without time zone))
+-- EXPLAIN
+
+> SELECT p.k, (SELECT sum(l.q) FROM a360_l l WHERE l.k = p.k AND l.d >= date '1994-06-01' AND l.d < timestamp '1995-01-01') FROM a360_p p
+k:int4 | sum:numeric
+3 | NULL
+6 | NULL
+9 | NULL
+12 | NULL
+15 | NULL
+18 | NULL
+21 | NULL
+24 | NULL
+27 | NULL
+30 | NULL
+33 | NULL
+36 | NULL
+39 | NULL
+42 | NULL
+45 | NULL
+48 | NULL
+51 | 1.25
+54 | 4.25
+57 | 7.25
+60 | 10.25
+63 | 13.25
+66 | 16.25
+69 | 19.25
+72 | 22.25
+75 | 25.25
+78 | 28.25
+81 | 31.25
+84 | 34.25
+87 | 37.25
+90 | 40.25
+93 | 43.25
+96 | 46.25
+99 | 49.25
+102 | 2.25
+105 | 5.25
+108 | 8.25
+111 | 11.25
+114 | 14.25
+117 | 17.25
+120 | 20.25
+123 | 23.25
+126 | 26.25
+129 | 29.25
+132 | 32.25
+135 | 35.25
+138 | 38.25
+141 | 41.25
+144 | 44.25
+147 | 47.25
+150 | 0.25
+153 | 6.50
+156 | 12.50
+159 | 18.50
+162 | 24.50
+165 | 30.50
+168 | 36.50
+171 | 42.50
+174 | 48.50
+177 | 54.50
+180 | 60.50
+183 | 66.50
+186 | 72.50
+189 | 78.50
+192 | 84.50
+195 | 90.50
+198 | 96.50
+201 | 2.50
+204 | 8.50
+207 | 14.50
+210 | 20.50
+213 | 26.50
+216 | 32.50
+219 | 38.50
+222 | 44.50
+225 | 50.50
+228 | 56.50
+231 | 62.50
+234 | 68.50
+237 | 74.50
+240 | 80.50
+243 | 86.50
+246 | 92.50
+249 | 98.50
+252 | 4.50
+255 | 10.50
+258 | 16.50
+261 | 22.50
+264 | 28.50
+267 | 17.25
+270 | 20.25
+273 | 23.25
+276 | 26.25
+279 | 29.25
+282 | 32.25
+285 | 35.25
+288 | 38.25
+291 | 41.25
+294 | 44.25
+297 | 47.25
+300 | 0.25
+303 | 3.25
+306 | 6.25
+309 | 9.25
+312 | 12.25
+315 | 15.25
+318 | 18.25
+321 | 21.25
+324 | 24.25
+327 | 27.25
+330 | 30.25
+333 | 33.25
+336 | 36.25
+339 | 39.25
+342 | 42.25
+345 | 45.25
+348 | 48.25
+351 | 1.25
+354 | 4.25
+357 | 7.25
+360 | 10.25
+363 | 13.25
+366 | NULL
+369 | NULL
+372 | NULL
+375 | NULL
+378 | NULL
+381 | NULL
+384 | NULL
+387 | NULL
+390 | NULL
+393 | NULL
+396 | NULL
+399 | NULL
+402 | NULL
+405 | NULL
+408 | NULL
+411 | NULL
+414 | NULL
+417 | NULL
+420 | NULL
+423 | NULL
+426 | NULL
+429 | NULL
+432 | NULL
+435 | NULL
+438 | NULL
+441 | NULL
+444 | NULL
+447 | NULL
+450 | NULL
+453 | NULL
+456 | NULL
+459 | NULL
+462 | NULL
+465 | NULL
+468 | NULL
+471 | NULL
+474 | NULL
+477 | NULL
+480 | NULL
+483 | NULL
+486 | NULL
+489 | NULL
+492 | NULL
+495 | NULL
+498 | NULL
+501 | NULL
+504 | NULL
+507 | NULL
+510 | NULL
+513 | NULL
+516 | NULL
+519 | NULL
+522 | NULL
+525 | NULL
+528 | NULL
+531 | NULL
+534 | NULL
+537 | NULL
+540 | NULL
+543 | NULL
+546 | NULL
+549 | NULL
+552 | 2.25
+555 | 5.25
+558 | 8.25
+561 | 11.25
+564 | 14.25
+567 | 17.25
+570 | 20.25
+573 | 23.25
+576 | 26.25
+579 | 29.25
+582 | 32.25
+585 | 35.25
+588 | 38.25
+591 | 41.25
+594 | 44.25
+597 | 47.25
+600 | 0.25
+603 | 3.25
+606 | 6.25
+609 | 9.25
+612 | 12.25
+615 | 15.25
+618 | 18.25
+621 | 21.25
+624 | 24.25
+627 | 27.25
+630 | 30.25
+633 | 33.25
+636 | 36.25
+639 | 39.25
+642 | 42.25
+645 | 45.25
+648 | 48.25
+651 | 1.25
+654 | 4.25
+657 | 7.25
+660 | 10.25
+663 | 13.25
+666 | 16.25
+669 | 19.25
+672 | 22.25
+675 | 25.25
+678 | 28.25
+681 | 31.25
+684 | 34.25
+687 | 37.25
+690 | 40.25
+693 | 43.25
+696 | 46.25
+699 | 49.25
+702 | 2.25
+705 | 5.25
+708 | 8.25
+711 | 11.25
+714 | 14.25
+717 | 17.25
+720 | 20.25
+723 | 23.25
+726 | 26.25
+729 | 29.25
+732 | 32.25
+735 | 35.25
+738 | 38.25
+741 | 41.25
+744 | 44.25
+747 | 47.25
+750 | 0.25
+753 | 3.25
+756 | 6.25
+759 | 9.25
+762 | 12.25
+765 | NULL
+768 | NULL
+771 | NULL
+774 | NULL
+777 | NULL
+780 | NULL
+783 | NULL
+786 | NULL
+789 | NULL
+792 | NULL
+795 | NULL
+798 | NULL
+801 | NULL
+804 | NULL
+807 | NULL
+810 | NULL
+813 | NULL
+816 | NULL
+819 | NULL
+822 | NULL
+825 | NULL
+828 | NULL
+831 | NULL
+834 | NULL
+837 | NULL
+840 | NULL
+843 | NULL
+846 | NULL
+849 | NULL
+852 | NULL
+855 | NULL
+858 | NULL
+861 | NULL
+864 | NULL
+867 | NULL
+870 | NULL
+873 | NULL
+876 | NULL
+879 | NULL
+882 | NULL
+885 | NULL
+888 | NULL
+891 | NULL
+894 | NULL
+897 | NULL
+900 | NULL
+NULL | NULL
+77 | 27.25
+139999 | NULL
+900000 | NULL
+-- SELECT 304
+
+> SELECT count(*), sum(p.w) FROM a360_p p WHERE p.w > (SELECT count(*) * 100 FROM a360_l l WHERE l.k = p.k AND l.id > p.w)
+count:int8 | sum:int8
+2 | 5
+-- SELECT 1
+
+> SELECT p.w, (SELECT min(l.v) || '/' || max(l.v) FROM a360_l l WHERE l.k = p.k) FROM a360_p p WHERE p.w % 37 = 1 OR p.k IS NULL OR p.w > 300
+w:int4 | ?column?:text
+1 | bb6cbc06b476762ba9616018dcf33b84/eccbc87e4b5ce2fe28308fd9f2a7baf3
+38 | 5fd0b37cd7dbbb00f97ba6ce92bf5add/76dcaa023162fdb1acca24b28bc54882
+75 | 7a93f62a4f18f7d9ec126899f4ee79a8/d1c38a09acc34845c6be3a127a5aacaf
+112 | 24f706179d2b7c178a1ee4a478aa3574/7d2accf5404f4cf9079fbc3a007e106e
+149 | 9a96876e2f8f3dc4f3cf45f02c61c0c1/f9136fc6289ef711c07f853bafb1d8da
+186 | 1b3408d7d6201fe66d0245cf3815f914/a12af4c2efdcb8e6df4d016fa9937d2f
+223 | 518ab44ad2e083dc714440872b04ca59/c1b42b9b7a98a22e54606a91c7bb6eb3
+260 | 7f70720ecc063dc1bbb6feed7aa5e05a/ea8e24ead0c2f565ced45c0d1a8f1eae
+297 | 179976f8dca63c65eb17aa6faab224d3/cfbce4c1d7c425baf21d6b6f2babe6be
+1 | NULL
+-- SELECT 10
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT i.indexrelname, i.idx_scan - b.idx_scan AS scans, i.idx_tup_read - b.idx_tup_read AS read, i.idx_tup_fetch - b.idx_tup_fetch AS fetched
+> FROM pg_stat_user_indexes i JOIN a360_b b USING (indexrelname) ORDER BY 1
+indexrelname:name | scans:int8 | read:int8 | fetched:int8
+a360_l_k | 615 | 11839 | 11839
+a360_n_pkey | 0 | 0 | 0
+a360_s_pkey | 0 | 0 | 0
+-- SELECT 3
+
+> SELECT p.k, (SELECT sum((l.id + p.w * 1000) * 7000) FROM a360_l l WHERE l.k = p.k) FROM a360_p p WHERE p.w < 200
+ERROR 22003: integer out of range
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT i.indexrelname, i.idx_scan - b.idx_scan AS scans, i.idx_tup_read - b.idx_tup_read AS read, i.idx_tup_fetch - b.idx_tup_fetch AS fetched
+> FROM pg_stat_user_indexes i JOIN a360_b b USING (indexrelname) ORDER BY 1
+indexrelname:name | scans:int8 | read:int8 | fetched:int8
+a360_l_k | 642 | 11920 | 11920
+a360_n_pkey | 0 | 0 | 0
+a360_s_pkey | 0 | 0 | 0
+-- SELECT 3
+
+> SET enable_hashjoin = off
+-- SET
+
+> SET enable_mergejoin = off
+-- SET
+
+> SET enable_material = off
+-- SET
+
+> SET enable_memoize = off
+-- SET
+
+> EXPLAIN (COSTS OFF)
+> SELECT p.k, (SELECT min(l.q) FROM a360_l l, a360_s s, a360_n n WHERE l.k = p.k AND s.id = l.id % 1000 AND n.id = s.n AND n.r = 2) FROM a360_p p
+QUERY PLAN:text
+Seq Scan on a360_p p
+  SubPlan 1
+    ->  Aggregate
+          ->  Nested Loop
+                ->  Nested Loop
+                      ->  Index Scan using a360_l_k on a360_l l
+                            Index Cond: (k = p.k)
+                      ->  Index Scan using a360_s_pkey on a360_s s
+                            Index Cond: (id = (l.id % 1000))
+                ->  Index Scan using a360_n_pkey on a360_n n
+                      Index Cond: (id = s.n)
+                      Filter: (r = 2)
+-- EXPLAIN
+
+> SELECT p.k, (SELECT min(l.q) FROM a360_l l, a360_s s, a360_n n WHERE l.k = p.k AND s.id = l.id % 1000 AND n.id = s.n AND n.r = 2) FROM a360_p p
+k:int4 | min:numeric
+3 | NULL
+6 | NULL
+9 | NULL
+12 | 12.25
+15 | NULL
+18 | NULL
+21 | NULL
+24 | NULL
+27 | 27.25
+30 | NULL
+33 | NULL
+36 | NULL
+39 | NULL
+42 | 42.25
+45 | NULL
+48 | NULL
+51 | NULL
+54 | NULL
+57 | 7.25
+60 | NULL
+63 | NULL
+66 | NULL
+69 | NULL
+72 | 22.25
+75 | NULL
+78 | NULL
+81 | NULL
+84 | NULL
+87 | 37.25
+90 | NULL
+93 | NULL
+96 | NULL
+99 | NULL
+102 | 2.25
+105 | NULL
+108 | NULL
+111 | NULL
+114 | NULL
+117 | 17.25
+120 | NULL
+123 | NULL
+126 | NULL
+129 | NULL
+132 | 32.25
+135 | NULL
+138 | NULL
+141 | NULL
+144 | NULL
+147 | 47.25
+150 | NULL
+153 | NULL
+156 | NULL
+159 | NULL
+162 | 12.25
+165 | NULL
+168 | NULL
+171 | NULL
+174 | NULL
+177 | 27.25
+180 | NULL
+183 | NULL
+186 | NULL
+189 | NULL
+192 | 42.25
+195 | NULL
+198 | NULL
+201 | NULL
+204 | NULL
+207 | 7.25
+210 | NULL
+213 | NULL
+216 | NULL
+219 | NULL
+222 | 22.25
+225 | NULL
+228 | NULL
+231 | NULL
+234 | NULL
+237 | 37.25
+240 | NULL
+243 | NULL
+246 | NULL
+249 | NULL
+252 | 2.25
+255 | NULL
+258 | NULL
+261 | NULL
+264 | NULL
+267 | 17.25
+270 | NULL
+273 | NULL
+276 | NULL
+279 | NULL
+282 | 32.25
+285 | NULL
+288 | NULL
+291 | NULL
+294 | NULL
+297 | 47.25
+300 | NULL
+303 | NULL
+306 | NULL
+309 | NULL
+312 | 12.25
+315 | NULL
+318 | NULL
+321 | NULL
+324 | NULL
+327 | 27.25
+330 | NULL
+333 | NULL
+336 | NULL
+339 | NULL
+342 | 42.25
+345 | NULL
+348 | NULL
+351 | NULL
+354 | NULL
+357 | 7.25
+360 | NULL
+363 | NULL
+366 | NULL
+369 | NULL
+372 | 22.25
+375 | NULL
+378 | NULL
+381 | NULL
+384 | NULL
+387 | 37.25
+390 | NULL
+393 | NULL
+396 | NULL
+399 | NULL
+402 | 2.25
+405 | NULL
+408 | NULL
+411 | NULL
+414 | NULL
+417 | 17.25
+420 | NULL
+423 | NULL
+426 | NULL
+429 | NULL
+432 | 32.25
+435 | NULL
+438 | NULL
+441 | NULL
+444 | NULL
+447 | 47.25
+450 | NULL
+453 | NULL
+456 | NULL
+459 | NULL
+462 | 12.25
+465 | NULL
+468 | NULL
+471 | NULL
+474 | NULL
+477 | 27.25
+480 | NULL
+483 | NULL
+486 | NULL
+489 | NULL
+492 | 42.25
+495 | NULL
+498 | NULL
+501 | NULL
+504 | NULL
+507 | 7.25
+510 | NULL
+513 | NULL
+516 | NULL
+519 | NULL
+522 | 22.25
+525 | NULL
+528 | NULL
+531 | NULL
+534 | NULL
+537 | 37.25
+540 | NULL
+543 | NULL
+546 | NULL
+549 | NULL
+552 | 2.25
+555 | NULL
+558 | NULL
+561 | NULL
+564 | NULL
+567 | 17.25
+570 | NULL
+573 | NULL
+576 | NULL
+579 | NULL
+582 | 32.25
+585 | NULL
+588 | NULL
+591 | NULL
+594 | NULL
+597 | 47.25
+600 | NULL
+603 | NULL
+606 | NULL
+609 | NULL
+612 | 12.25
+615 | NULL
+618 | NULL
+621 | NULL
+624 | NULL
+627 | 27.25
+630 | NULL
+633 | NULL
+636 | NULL
+639 | NULL
+642 | 42.25
+645 | NULL
+648 | NULL
+651 | NULL
+654 | NULL
+657 | 7.25
+660 | NULL
+663 | NULL
+666 | NULL
+669 | NULL
+672 | 22.25
+675 | NULL
+678 | NULL
+681 | NULL
+684 | NULL
+687 | 37.25
+690 | NULL
+693 | NULL
+696 | NULL
+699 | NULL
+702 | 2.25
+705 | NULL
+708 | NULL
+711 | NULL
+714 | NULL
+717 | 17.25
+720 | NULL
+723 | NULL
+726 | NULL
+729 | NULL
+732 | 32.25
+735 | NULL
+738 | NULL
+741 | NULL
+744 | NULL
+747 | 47.25
+750 | NULL
+753 | NULL
+756 | NULL
+759 | NULL
+762 | 12.25
+765 | NULL
+768 | NULL
+771 | NULL
+774 | NULL
+777 | 27.25
+780 | NULL
+783 | NULL
+786 | NULL
+789 | NULL
+792 | 42.25
+795 | NULL
+798 | NULL
+801 | NULL
+804 | NULL
+807 | 7.25
+810 | NULL
+813 | NULL
+816 | NULL
+819 | NULL
+822 | 22.25
+825 | NULL
+828 | NULL
+831 | NULL
+834 | NULL
+837 | 37.25
+840 | NULL
+843 | NULL
+846 | NULL
+849 | NULL
+852 | 2.25
+855 | NULL
+858 | NULL
+861 | NULL
+864 | NULL
+867 | 17.25
+870 | NULL
+873 | NULL
+876 | NULL
+879 | NULL
+882 | 32.25
+885 | NULL
+888 | NULL
+891 | NULL
+894 | NULL
+897 | 47.25
+900 | NULL
+NULL | NULL
+77 | 1.00
+139999 | NULL
+900000 | NULL
+-- SELECT 304
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT i.indexrelname, i.idx_scan - b.idx_scan AS scans, i.idx_tup_read - b.idx_tup_read AS read, i.idx_tup_fetch - b.idx_tup_fetch AS fetched
+> FROM pg_stat_user_indexes i JOIN a360_b b USING (indexrelname) ORDER BY 1
+indexrelname:name | scans:int8 | read:int8 | fetched:int8
+a360_l_k | 945 | 17826 | 17826
+a360_n_pkey | 5906 | 5906 | 5906
+a360_s_pkey | 5906 | 5906 | 5906
+-- SELECT 3
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+> SELECT p.k, (SELECT sum(l.q) FROM a360_l l WHERE l.k = p.k AND l.d >= date '1994-06-01' AND l.d < timestamp '1995-01-01') FROM a360_p p WHERE p.w < 50
+QUERY PLAN:text
+Seq Scan on a360_p p (actual rows=53.00 loops=1)
+  Filter: (w < 50)
+  Rows Removed by Filter: 251
+  SubPlan 1
+    ->  Aggregate (actual rows=1.00 loops=53)
+          ->  Index Scan using a360_l_k on a360_l l (actual rows=0.64 loops=53)
+                Index Cond: (k = p.k)
+                Filter: ((d >= '1994-06-01'::date) AND (d < '1995-01-01 00:00:00'::timestamp without time zone))
+                Rows Removed by Filter: 97
+                Index Searches: 52
+-- EXPLAIN
+
+> DROP TABLE a360_l, a360_s, a360_n, a360_p
+-- DROP TABLE
+

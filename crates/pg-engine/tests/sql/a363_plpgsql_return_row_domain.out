@@ -1,0 +1,110 @@
+> CREATE DOMAIN a363p_d AS int CHECK (VALUE > 0)
+-- CREATE DOMAIN
+
+> CREATE DOMAIN a363p_n AS text NOT NULL
+-- CREATE DOMAIN
+
+> CREATE TYPE a363p_ct AS (f a363p_d, g varchar(3), h a363p_d[], n a363p_n)
+-- CREATE TYPE
+
+> CREATE TABLE a363p_t (id int, r a363p_ct)
+-- CREATE TABLE
+
+> CREATE FUNCTION a363p_ret(i int) RETURNS a363p_ct LANGUAGE plpgsql AS $$ BEGIN RETURN ROW(i, 'a', '{1}', 'x'); END $$
+-- CREATE FUNCTION
+
+> SELECT a363p_ret(1)
+ERROR 42804: returned record type does not match expected record type
+DETAIL: Returned type integer does not match expected type a363p_d in column "f" (position 1).
+CONTEXT: PL/pgSQL function a363p_ret(integer) while casting return value to function's return type
+
+> SELECT a363p_ret(0)
+ERROR 42804: returned record type does not match expected record type
+DETAIL: Returned type integer does not match expected type a363p_d in column "f" (position 1).
+CONTEXT: PL/pgSQL function a363p_ret(integer) while casting return value to function's return type
+
+> INSERT INTO a363p_t SELECT 5, a363p_ret(1)
+ERROR 42804: returned record type does not match expected record type
+DETAIL: Returned type integer does not match expected type a363p_d in column "f" (position 1).
+CONTEXT: PL/pgSQL function a363p_ret(integer) while casting return value to function's return type
+
+> CREATE FUNCTION a363p_ret2(i int) RETURNS a363p_ct LANGUAGE plpgsql AS $$ BEGIN RETURN ROW(i::a363p_d, 'a', '{1}', 'x'); END $$
+-- CREATE FUNCTION
+
+> SELECT a363p_ret2(1)
+ERROR 42804: returned record type does not match expected record type
+DETAIL: Returned type unknown does not match expected type character varying(3) in column "g" (position 2).
+CONTEXT: PL/pgSQL function a363p_ret2(integer) while casting return value to function's return type
+
+> CREATE FUNCTION a363p_ret3(i int) RETURNS a363p_ct LANGUAGE plpgsql AS $$ BEGIN RETURN ROW(i::a363p_d, 'a'::varchar(3), '{1}', 'x'); END $$
+-- CREATE FUNCTION
+
+> SELECT a363p_ret3(1)
+ERROR 42804: returned record type does not match expected record type
+DETAIL: Returned type unknown does not match expected type a363p_d[] in column "h" (position 3).
+CONTEXT: PL/pgSQL function a363p_ret3(integer) while casting return value to function's return type
+
+> CREATE FUNCTION a363p_ret4(i int) RETURNS a363p_ct LANGUAGE plpgsql AS $$ BEGIN RETURN ROW(i::a363p_d, 'a'::varchar(3), ARRAY[1]::a363p_d[], 'x'); END $$
+-- CREATE FUNCTION
+
+> SELECT a363p_ret4(1)
+ERROR 42804: returned record type does not match expected record type
+DETAIL: Returned type unknown does not match expected type a363p_n in column "n" (position 4).
+CONTEXT: PL/pgSQL function a363p_ret4(integer) while casting return value to function's return type
+
+> CREATE FUNCTION a363p_ret5(i int) RETURNS a363p_ct LANGUAGE plpgsql AS $$ BEGIN RETURN ROW(i::a363p_d, 'a'::varchar(3), ARRAY[1]::a363p_d[], 'x'::a363p_n); END $$
+-- CREATE FUNCTION
+
+> SELECT a363p_ret5(1)
+a363p_ret5:user
+(1,a,{1},x)
+-- SELECT 1
+
+> SELECT a363p_ret5(0)
+ERROR 23514: value for domain a363p_d violates check constraint "a363p_d_check"
+CONTEXT: PL/pgSQL function a363p_ret5(integer) line 1 at RETURN
+OBJECTS: schema=public datatype=a363p_d constraint=a363p_d_check
+
+> CREATE FUNCTION a363p_ret6(i int) RETURNS a363p_ct LANGUAGE plpgsql AS $$ BEGIN RETURN ROW(i::text, 'a', '{1}', 'x'); END $$
+-- CREATE FUNCTION
+
+> SELECT a363p_ret6(1)
+ERROR 42804: returned record type does not match expected record type
+DETAIL: Returned type text does not match expected type a363p_d in column "f" (position 1).
+CONTEXT: PL/pgSQL function a363p_ret6(integer) while casting return value to function's return type
+
+> CREATE TYPE a363p_c2 AS (a text, f a363p_d, g int)
+-- CREATE TYPE
+
+> CREATE FUNCTION a363p_ret7(i int) RETURNS a363p_c2 LANGUAGE plpgsql AS $$ BEGIN RETURN ROW('t'::text, i, 'x'); END $$
+-- CREATE FUNCTION
+
+> SELECT a363p_ret7(1)
+ERROR 42804: returned record type does not match expected record type
+DETAIL: Returned type integer does not match expected type a363p_d in column "f" (position 2).
+CONTEXT: PL/pgSQL function a363p_ret7(integer) while casting return value to function's return type
+
+> CREATE FUNCTION a363p_ret8(i int) RETURNS a363p_c2 LANGUAGE plpgsql AS $$ BEGIN RETURN ROW(1, i, 2); END $$
+-- CREATE FUNCTION
+
+> SELECT a363p_ret8(1)
+ERROR 42804: returned record type does not match expected record type
+DETAIL: Returned type integer does not match expected type text in column "a" (position 1).
+CONTEXT: PL/pgSQL function a363p_ret8(integer) while casting return value to function's return type
+
+> SELECT * FROM a363p_t
+id:int4 | r:user
+-- SELECT 0
+
+> DROP FUNCTION a363p_ret(int), a363p_ret2(int), a363p_ret3(int), a363p_ret4(int), a363p_ret5(int), a363p_ret6(int), a363p_ret7(int), a363p_ret8(int)
+-- DROP FUNCTION
+
+> DROP TABLE a363p_t
+-- DROP TABLE
+
+> DROP TYPE a363p_ct, a363p_c2
+-- DROP TYPE
+
+> DROP DOMAIN a363p_d, a363p_n
+-- DROP DOMAIN
+

@@ -1,0 +1,309 @@
+> CREATE TABLE a360_f (id int NOT NULL, k int, v text) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a360_f SELECT i, i % 140000, md5((i * 3)::text) FROM generate_series(1, 420000) i
+-- INSERT 0 420000
+
+> INSERT INTO a360_f SELECT 500000 + i, 77, 'hot ' || i FROM generate_series(1, 5000) i
+-- INSERT 0 5000
+
+> CREATE INDEX a360_f_k ON a360_f (k)
+-- CREATE INDEX
+
+> CREATE TABLE a360_o (k int, g int)
+-- CREATE TABLE
+
+> INSERT INTO a360_o SELECT i, i % 7 FROM generate_series(1, 400) i
+-- INSERT 0 400
+
+> INSERT INTO a360_o VALUES (NULL, 1), (139999, 2), (140000, 3), (900000, 4)
+-- INSERT 0 4
+
+> CREATE TABLE a360_x (id int, w int)
+-- CREATE TABLE
+
+> INSERT INTO a360_x SELECT i * 3, i FROM generate_series(1, 30000) i
+-- INSERT 0 30000
+
+> VACUUM ANALYZE a360_f
+-- VACUUM
+
+> ANALYZE a360_o
+-- ANALYZE
+
+> ANALYZE a360_x
+-- ANALYZE
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> SET enable_mergejoin = off
+-- SET
+
+> SET enable_material = off
+-- SET
+
+> SET enable_memoize = off
+-- SET
+
+> SET enable_bitmapscan = off
+-- SET
+
+> SET enable_seqscan = off
+-- SET
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> CREATE TEMP TABLE a360_s AS SELECT idx_scan, idx_tup_read, idx_tup_fetch FROM pg_stat_user_indexes WHERE indexrelname = 'a360_f_k'
+-- SELECT 1
+
+> SET enable_hashjoin = off
+-- SET
+
+> EXPLAIN (COSTS OFF)
+> SELECT count(*), sum(f.id), min(f.v), max(f.v) FROM a360_o o JOIN a360_f f ON f.k = o.k
+QUERY PLAN:text
+Aggregate
+  ->  Nested Loop
+        ->  Seq Scan on a360_o o
+              Disabled: true
+        ->  Index Scan using a360_f_k on a360_f f
+              Index Cond: (k = o.k)
+-- EXPLAIN
+
+> SELECT count(*), sum(f.id), min(f.v), max(f.v) FROM a360_o o JOIN a360_f f ON f.k = o.k
+count:int8 | sum:int8 | min:text | max:text
+6203 | 2681583097 | 00411460f7c92d2124a67ea0f4cb5f85 | hot 999
+-- SELECT 1
+
+> SELECT o.g, count(*), count(f.id), sum(f.id) FROM a360_o o LEFT JOIN a360_f f ON f.k = o.k AND f.v LIKE 'a%' GROUP BY o.g ORDER BY o.g
+g:int4 | count:int8 | count:int8 | sum:int8
+0 | 58 | 14 | 2242800
+1 | 59 | 10 | 842278
+2 | 60 | 16 | 2243214
+3 | 58 | 6 | 1120935
+4 | 58 | 8 | 1541138
+5 | 58 | 8 | 841692
+6 | 57 | 5 | 281395
+-- SELECT 7
+
+> SELECT count(*), sum(f.id) FROM a360_o o JOIN a360_f f ON f.k = o.k AND f.id > o.g * 60000
+count:int8 | sum:int8
+5518 | 2617605783
+-- SELECT 1
+
+> SELECT count(*), string_agg(f.id::text, ',') FROM a360_o o JOIN a360_f f ON f.k = o.k WHERE o.k < 40 OR o.k > 139000
+count:int8 | string_agg:text
+120 | 1,140001,280001,2,140002,280002,3,140003,280003,4,140004,280004,5,140005,280005,6,140006,280006,7,140007,280007,8,140008,280008,9,140009,280009,10,140010,280010,11,140011,280011,12,140012,280012,13,140013,280013,14,140014,280014,15,140015,280015,16,140016,280016,17,140017,280017,18,140018,280018,19,140019,280019,20,140020,280020,21,140021,280021,22,140022,280022,23,140023,280023,24,140024,280024,25,140025,280025,26,140026,280026,27,140027,280027,28,140028,280028,29,140029,280029,30,140030,280030,31,140031,280031,32,140032,280032,33,140033,280033,34,140034,280034,35,140035,280035,36,140036,280036,37,140037,280037,38,140038,280038,39,140039,280039,139999,279999,419999
+-- SELECT 1
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT i.idx_scan - s.idx_scan AS scans, i.idx_tup_read - s.idx_tup_read AS read, i.idx_tup_fetch - s.idx_tup_fetch AS fetched
+> FROM pg_stat_user_indexes i, a360_s s WHERE i.indexrelname = 'a360_f_k'
+scans:int8 | read:int8 | fetched:int8
+1251 | 18729 | 18729
+-- SELECT 1
+
+> SET enable_hashjoin = on
+-- SET
+
+> EXPLAIN (COSTS OFF)
+> SELECT x.w, f.id, o.g FROM a360_x x JOIN (a360_o o JOIN a360_f f ON f.k = o.k) ON f.id = x.id
+QUERY PLAN:text
+Hash Join
+  Hash Cond: (x.id = f.id)
+  ->  Seq Scan on a360_x x
+        Disabled: true
+  ->  Hash
+        ->  Nested Loop
+              ->  Seq Scan on a360_o o
+                    Disabled: true
+              ->  Index Scan using a360_f_k on a360_f f
+                    Index Cond: (k = o.k)
+-- EXPLAIN
+
+> SELECT x.w, f.id, o.g FROM a360_x x JOIN (a360_o o JOIN a360_f f ON f.k = o.k) ON f.id = x.id
+w:int4 | id:int4 | g:int4
+1 | 3 | 3
+2 | 6 | 6
+3 | 9 | 2
+4 | 12 | 5
+5 | 15 | 1
+6 | 18 | 4
+7 | 21 | 0
+8 | 24 | 3
+9 | 27 | 6
+10 | 30 | 2
+11 | 33 | 5
+12 | 36 | 1
+13 | 39 | 4
+14 | 42 | 0
+15 | 45 | 3
+16 | 48 | 6
+17 | 51 | 2
+18 | 54 | 5
+19 | 57 | 1
+20 | 60 | 4
+21 | 63 | 0
+22 | 66 | 3
+23 | 69 | 6
+24 | 72 | 2
+25 | 75 | 5
+26 | 78 | 1
+27 | 81 | 4
+28 | 84 | 0
+29 | 87 | 3
+30 | 90 | 6
+31 | 93 | 2
+32 | 96 | 5
+33 | 99 | 1
+34 | 102 | 4
+35 | 105 | 0
+36 | 108 | 3
+37 | 111 | 6
+38 | 114 | 2
+39 | 117 | 5
+40 | 120 | 1
+41 | 123 | 4
+42 | 126 | 0
+43 | 129 | 3
+44 | 132 | 6
+45 | 135 | 2
+46 | 138 | 5
+47 | 141 | 1
+48 | 144 | 4
+49 | 147 | 0
+50 | 150 | 3
+51 | 153 | 6
+52 | 156 | 2
+53 | 159 | 5
+54 | 162 | 1
+55 | 165 | 4
+56 | 168 | 0
+57 | 171 | 3
+58 | 174 | 6
+59 | 177 | 2
+60 | 180 | 5
+61 | 183 | 1
+62 | 186 | 4
+63 | 189 | 0
+64 | 192 | 3
+65 | 195 | 6
+66 | 198 | 2
+67 | 201 | 5
+68 | 204 | 1
+69 | 207 | 4
+70 | 210 | 0
+71 | 213 | 3
+72 | 216 | 6
+73 | 219 | 2
+74 | 222 | 5
+75 | 225 | 1
+76 | 228 | 4
+77 | 231 | 0
+78 | 234 | 3
+79 | 237 | 6
+80 | 240 | 2
+81 | 243 | 5
+82 | 246 | 1
+83 | 249 | 4
+84 | 252 | 0
+85 | 255 | 3
+86 | 258 | 6
+87 | 261 | 2
+88 | 264 | 5
+89 | 267 | 1
+90 | 270 | 4
+91 | 273 | 0
+92 | 276 | 3
+93 | 279 | 6
+94 | 282 | 2
+95 | 285 | 5
+96 | 288 | 1
+97 | 291 | 4
+98 | 294 | 0
+99 | 297 | 3
+100 | 300 | 6
+101 | 303 | 2
+102 | 306 | 5
+103 | 309 | 1
+104 | 312 | 4
+105 | 315 | 0
+106 | 318 | 3
+107 | 321 | 6
+108 | 324 | 2
+109 | 327 | 5
+110 | 330 | 1
+111 | 333 | 4
+112 | 336 | 0
+113 | 339 | 3
+114 | 342 | 6
+115 | 345 | 2
+116 | 348 | 5
+117 | 351 | 1
+118 | 354 | 4
+119 | 357 | 0
+120 | 360 | 3
+121 | 363 | 6
+122 | 366 | 2
+123 | 369 | 5
+124 | 372 | 1
+125 | 375 | 4
+126 | 378 | 0
+127 | 381 | 3
+128 | 384 | 6
+129 | 387 | 2
+130 | 390 | 5
+131 | 393 | 1
+132 | 396 | 4
+133 | 399 | 0
+-- SELECT 133
+
+> SELECT count(*), sum(x.w), sum(f.id) FROM a360_x x JOIN (a360_o o JOIN a360_f f ON f.k = o.k) ON f.id = x.id % 400
+count:int8 | sum:int8 | sum:int8
+29925 | 448875000 | 5985000
+-- SELECT 1
+
+> SELECT count(*), sum(x.w), sum(f.id) FROM a360_x x JOIN (a360_o o JOIN a360_f f ON f.k = o.k) ON f.id % 20000 = x.w
+count:int8 | sum:int8 | sum:int8
+6203 | 12803097 | 2681583097
+-- SELECT 1
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT i.idx_scan - s.idx_scan AS scans, i.idx_tup_read - s.idx_tup_read AS read, i.idx_tup_fetch - s.idx_tup_fetch AS fetched
+> FROM pg_stat_user_indexes i, a360_s s WHERE i.indexrelname = 'a360_f_k'
+scans:int8 | read:int8 | fetched:int8
+2460 | 37338 | 37338
+-- SELECT 1
+
+> SET enable_hashjoin = off
+-- SET
+
+> SELECT count(*) FROM a360_o o JOIN a360_f f ON f.k = o.k * 6000000 WHERE o.k < 800
+ERROR 22003: integer out of range
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT i.idx_scan - s.idx_scan AS scans, i.idx_tup_read - s.idx_tup_read AS read, i.idx_tup_fetch - s.idx_tup_fetch AS fetched
+> FROM pg_stat_user_indexes i, a360_s s WHERE i.indexrelname = 'a360_f_k'
+scans:int8 | read:int8 | fetched:int8
+2817 | 37338 | 37338
+-- SELECT 1
+
+> DROP TABLE a360_o, a360_f, a360_x
+-- DROP TABLE
+

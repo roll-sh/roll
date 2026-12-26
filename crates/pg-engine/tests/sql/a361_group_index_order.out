@@ -1,0 +1,141 @@
+> CREATE COLLATION a361x_ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)
+-- CREATE COLLATION
+
+> CREATE TABLE a361x_t (id int, c text COLLATE a361x_ci, d text, k int) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a361x_t SELECT g, CASE WHEN g % 2 = 0 THEN 'v' ELSE 'V' END || (g % 500), 'd' || g % 300, g % 300 FROM generate_series(1, 20000) g
+-- INSERT 0 20000
+
+> CREATE INDEX a361x_cc ON a361x_t ((c COLLATE "C"))
+-- CREATE INDEX
+
+> CREATE INDEX a361x_dc ON a361x_t (d COLLATE "C")
+-- CREATE INDEX
+
+> CREATE INDEX a361x_k1 ON a361x_t ((k + 1))
+-- CREATE INDEX
+
+> VACUUM (ANALYZE) a361x_t
+-- VACUUM
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> SET enable_hashagg = off
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT DISTINCT c COLLATE "C" FROM a361x_t
+QUERY PLAN:text
+Unique
+  ->  Index Only Scan using a361x_cc on a361x_t
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT c COLLATE "C", count(*) FROM a361x_t GROUP BY c COLLATE "C"
+QUERY PLAN:text
+GroupAggregate
+  Group Key: (c)::text
+  ->  Index Only Scan using a361x_cc on a361x_t
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT DISTINCT d COLLATE "C" FROM a361x_t
+QUERY PLAN:text
+Unique
+  ->  Index Only Scan using a361x_dc on a361x_t
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT d COLLATE "C", count(*) FROM a361x_t GROUP BY 1
+QUERY PLAN:text
+GroupAggregate
+  Group Key: (d)::text
+  ->  Index Only Scan using a361x_dc on a361x_t
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT DISTINCT k + 1 FROM a361x_t
+QUERY PLAN:text
+Unique
+  ->  Index Scan using a361x_k1 on a361x_t
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT k + 1, count(*) FROM a361x_t GROUP BY 1
+QUERY PLAN:text
+GroupAggregate
+  Group Key: (k + 1)
+  ->  Index Scan using a361x_k1 on a361x_t
+-- EXPLAIN
+
+> EXPLAIN SELECT DISTINCT d COLLATE "C" FROM a361x_t
+QUERY PLAN:text
+Unique  (cost=0.29..426.29 rows=300 width=32)
+  ->  Index Only Scan using a361x_dc on a361x_t  (cost=0.29..376.29 rows=20000 width=32)
+-- EXPLAIN
+
+> EXPLAIN SELECT d COLLATE "C", count(*) FROM a361x_t GROUP BY 1
+QUERY PLAN:text
+GroupAggregate  (cost=0.29..479.29 rows=300 width=40)
+  Group Key: (d)::text
+  ->  Index Only Scan using a361x_dc on a361x_t  (cost=0.29..376.29 rows=20000 width=32)
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT DISTINCT d COLLATE "POSIX" FROM a361x_t
+QUERY PLAN:text
+Unique
+  ->  Sort
+        Sort Key: ((d)::text) COLLATE "POSIX"
+        ->  Seq Scan on a361x_t
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT DISTINCT c FROM a361x_t
+QUERY PLAN:text
+Unique
+  ->  Sort
+        Sort Key: c COLLATE a361x_ci
+        ->  Seq Scan on a361x_t
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT k + 2, count(*) FROM a361x_t GROUP BY 1
+QUERY PLAN:text
+GroupAggregate
+  Group Key: ((k + 2))
+  ->  Sort
+        Sort Key: ((k + 2))
+        ->  Seq Scan on a361x_t
+-- EXPLAIN
+
+> SELECT count(*) FROM (SELECT DISTINCT c COLLATE "C" FROM a361x_t) s
+count:int8
+500
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT DISTINCT c FROM a361x_t) s
+count:int8
+500
+-- SELECT 1
+
+> SELECT md5(string_agg(x || ':' || n, ',')) FROM (SELECT c COLLATE "C" AS x, count(*) AS n FROM a361x_t GROUP BY c COLLATE "C") s
+md5:text
+a217e6fe7c6c0af4919ae77ba33dabc0
+-- SELECT 1
+
+> SELECT sum(x), count(*) FROM (SELECT DISTINCT k + 1 AS x FROM a361x_t) s
+sum:int8 | count:int8
+45150 | 300
+-- SELECT 1
+
+> SELECT * FROM (SELECT k + 1 AS x, count(*) AS n FROM a361x_t GROUP BY 1) s ORDER BY x LIMIT 3
+x:int4 | n:int8
+1 | 66
+2 | 67
+3 | 67
+-- SELECT 3
+
+> RESET enable_hashagg
+-- RESET
+
+> EXPLAIN (COSTS OFF) SELECT DISTINCT c COLLATE "C" FROM a361x_t
+QUERY PLAN:text
+HashAggregate
+  Group Key: (c)::text
+  ->  Seq Scan on a361x_t
+-- EXPLAIN
+

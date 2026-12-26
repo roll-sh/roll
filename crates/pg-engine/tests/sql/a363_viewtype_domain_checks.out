@@ -1,0 +1,172 @@
+> CREATE DOMAIN a363v_d AS int CHECK (VALUE > 0)
+-- CREATE DOMAIN
+
+> CREATE TABLE a363v_t (f a363v_d, g text, h a363v_d[])
+-- CREATE TABLE
+
+> CREATE VIEW a363v_v AS SELECT f, g, h, f + 1 AS k FROM a363v_t
+-- CREATE VIEW
+
+> CREATE MATERIALIZED VIEW a363v_m AS SELECT g, f FROM a363v_t
+-- SELECT 0
+
+> CREATE TABLE a363v_u (id int, r a363v_v, ra a363v_v[], m a363v_m)
+-- CREATE TABLE
+
+> SELECT ROW(1, 'a', '{1}', 0)::a363v_v
+row:user
+(1,a,{1},0)
+-- SELECT 1
+
+> SELECT ROW(0, 'a', '{1}', 0)::a363v_v
+ERROR 23514: value for domain a363v_d violates check constraint "a363v_d_check"
+OBJECTS: schema=public datatype=a363v_d constraint=a363v_d_check
+
+> SELECT ROW(1, 'a', '{0}', 0)::a363v_v
+ERROR 23514: value for domain a363v_d violates check constraint "a363v_d_check" (at 20)
+OBJECTS: schema=public datatype=a363v_d constraint=a363v_d_check
+
+> SELECT '(0,a,{1},5)'::a363v_v
+ERROR 23514: value for domain a363v_d violates check constraint "a363v_d_check" (at 8)
+OBJECTS: schema=public datatype=a363v_d constraint=a363v_d_check
+
+> SELECT '(1,a,{-1},5)'::a363v_v
+ERROR 23514: value for domain a363v_d violates check constraint "a363v_d_check" (at 8)
+OBJECTS: schema=public datatype=a363v_d constraint=a363v_d_check
+
+> SELECT ROW('a', 1)::a363v_m
+row:user
+(a,1)
+-- SELECT 1
+
+> SELECT ROW('a', 0)::a363v_m
+ERROR 23514: value for domain a363v_d violates check constraint "a363v_d_check"
+OBJECTS: schema=public datatype=a363v_d constraint=a363v_d_check
+
+> SELECT '(a,0)'::a363v_m
+ERROR 23514: value for domain a363v_d violates check constraint "a363v_d_check" (at 8)
+OBJECTS: schema=public datatype=a363v_d constraint=a363v_d_check
+
+> INSERT INTO a363v_u VALUES (1, ROW(0, 'a', NULL, 0), NULL, NULL)
+ERROR 23514: value for domain a363v_d violates check constraint "a363v_d_check"
+OBJECTS: schema=public datatype=a363v_d constraint=a363v_d_check
+
+> INSERT INTO a363v_u VALUES (2, '(0,a,,0)', NULL, NULL)
+ERROR 23514: value for domain a363v_d violates check constraint "a363v_d_check" (at 32)
+OBJECTS: schema=public datatype=a363v_d constraint=a363v_d_check
+
+> INSERT INTO a363v_u VALUES (3, ROW(1, 'a', NULL, 0), '{"(0,a,,0)"}', NULL)
+ERROR 23514: value for domain a363v_d violates check constraint "a363v_d_check" (at 54)
+OBJECTS: schema=public datatype=a363v_d constraint=a363v_d_check
+
+> INSERT INTO a363v_u VALUES (4, ROW(1, 'a', NULL, 0), ARRAY[ROW(0, 'a', NULL, 0)::a363v_v], NULL)
+ERROR 23514: value for domain a363v_d violates check constraint "a363v_d_check"
+OBJECTS: schema=public datatype=a363v_d constraint=a363v_d_check
+
+> INSERT INTO a363v_u VALUES (5, ROW(1, 'a', NULL, 0), NULL, ROW('m', -1))
+ERROR 23514: value for domain a363v_d violates check constraint "a363v_d_check"
+OBJECTS: schema=public datatype=a363v_d constraint=a363v_d_check
+
+> INSERT INTO a363v_u VALUES (6, ROW(1, 'a', NULL, 0), NULL, ROW('m', 1))
+-- INSERT 0 1
+
+> UPDATE a363v_u SET r.f = 0 WHERE id = 6
+ERROR 23514: value for domain a363v_d violates check constraint "a363v_d_check"
+OBJECTS: schema=public datatype=a363v_d constraint=a363v_d_check
+
+> UPDATE a363v_u SET r.h = '{0}' WHERE id = 6
+ERROR 23514: value for domain a363v_d violates check constraint "a363v_d_check" (at 26)
+OBJECTS: schema=public datatype=a363v_d constraint=a363v_d_check
+
+> UPDATE a363v_u SET r.k = 0 WHERE id = 6
+-- UPDATE 1
+
+> UPDATE a363v_u SET m.f = 0 WHERE id = 6
+ERROR 23514: value for domain a363v_d violates check constraint "a363v_d_check"
+OBJECTS: schema=public datatype=a363v_d constraint=a363v_d_check
+
+> UPDATE a363v_u SET r = ROW(-1, 'a', NULL, 0) WHERE id = 6
+ERROR 23514: value for domain a363v_d violates check constraint "a363v_d_check"
+OBJECTS: schema=public datatype=a363v_d constraint=a363v_d_check
+
+> SELECT pg_typeof((r).f), pg_typeof((r).h), pg_typeof((r).k), pg_typeof((m).f) FROM a363v_u
+pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype
+a363v_d | a363v_d[] | integer | a363v_d
+-- SELECT 1
+
+> CREATE FUNCTION a363v_f(i int) RETURNS a363v_v LANGUAGE plpgsql AS $$ DECLARE v a363v_v; BEGIN v.f := i; v.g := 'x'; RETURN v; END $$
+-- CREATE FUNCTION
+
+> SELECT a363v_f(1)
+a363v_f:user
+(1,x,,)
+-- SELECT 1
+
+> SELECT a363v_f(0)
+ERROR 23514: value for domain a363v_d violates check constraint "a363v_d_check"
+CONTEXT: PL/pgSQL function a363v_f(integer) line 1 at assignment
+OBJECTS: schema=public datatype=a363v_d constraint=a363v_d_check
+
+> CREATE FUNCTION a363v_s(i int) RETURNS a363v_v LANGUAGE sql AS $$ SELECT i, 'a'::text, NULL::int[], 0 $$
+-- CREATE FUNCTION
+
+> SELECT a363v_s(1)
+a363v_s:user
+(1,a,,0)
+-- SELECT 1
+
+> SELECT a363v_s(0)
+ERROR 23514: value for domain a363v_d violates check constraint "a363v_d_check"
+CONTEXT: SQL function "a363v_s" statement 1
+OBJECTS: schema=public datatype=a363v_d constraint=a363v_d_check
+
+> CREATE VIEW a363v_c AS SELECT id::a363v_d AS d, id FROM a363v_u
+-- CREATE VIEW
+
+> SELECT ROW(1, 0)::a363v_c
+row:user
+(1,0)
+-- SELECT 1
+
+> SELECT ROW(0, 1)::a363v_c
+ERROR 23514: value for domain a363v_d violates check constraint "a363v_d_check"
+OBJECTS: schema=public datatype=a363v_d constraint=a363v_d_check
+
+> CREATE OR REPLACE VIEW a363v_c AS SELECT id::a363v_d AS d, id, (id + 1)::a363v_d AS e FROM a363v_u
+-- CREATE VIEW
+
+> SELECT ROW(1, 0, 1)::a363v_c
+row:user
+(1,0,1)
+-- SELECT 1
+
+> SELECT ROW(1, 0, 0)::a363v_c
+ERROR 23514: value for domain a363v_d violates check constraint "a363v_d_check"
+OBJECTS: schema=public datatype=a363v_d constraint=a363v_d_check
+
+> SELECT * FROM a363v_u ORDER BY id
+id:int4 | r:user | ra:user | m:user
+6 | (1,a,,0) | NULL | (m,1)
+-- SELECT 1
+
+> DROP FUNCTION a363v_f(int), a363v_s(int)
+-- DROP FUNCTION
+
+> DROP VIEW a363v_c
+-- DROP VIEW
+
+> DROP TABLE a363v_u
+-- DROP TABLE
+
+> DROP MATERIALIZED VIEW a363v_m
+-- DROP MATERIALIZED VIEW
+
+> DROP VIEW a363v_v
+-- DROP VIEW
+
+> DROP TABLE a363v_t
+-- DROP TABLE
+
+> DROP DOMAIN a363v_d
+-- DROP DOMAIN
+

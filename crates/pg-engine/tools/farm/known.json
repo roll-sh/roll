@@ -1,0 +1,14 @@
+[
+ {"bucket": "error", "area": "types", "got": "\"42883\"", "why": "a built-in function the engine doesn't have (farm/functions.py lists them)"},
+ {"area": "wide|joins", "bucket": "hang", "want": "null", "why": "a turn of 500 queries was longer than its limit (fixed in node.py)"},
+ {"area": "wide|joins", "bucket": "error", "want": "42P05", "why": "a prepared statement 18.6 kept from a query before, which ran into its time limit"},
+ {"area": "dml|constructs|classes", "bucket": "error", "want": "FULL JOIN is only supported", "why": "MERGE and a FULL JOIN across date and timestamp run where 18.6 says 0A000 (HANDOFF, a365-26, Open)"},
+ {"area": "types", "sql": "\"overlaps\"\\(|json_strip_nulls|interval_(smaller|larger)", "why": "F25, F29, F34: take out with random-queries/known-functions.txt"},
+ {"area": "types", "bucket": "error", "want": "OID out of range|bigint out of range", "got": "null|multiply with overflow|money", "why": "int8 to oid and to money past their range: take out when fixed"},
+ {"area": "ddl|beside", "bucket": "diverge", "got": "concurrent schema change", "why": "F13: take out when fixed"},
+ {"area": "owners", "bucket": "error", "want": "^\\[\"42501\"", "got": "^\\[\"(42501|0LP01)\"", "why": "two rights are missing: which is asked for first (view before table, table's right before the grant option's), or a view called one"},
+ {"area": "owners", "bucket": "error", "want": "permission denied for function ex", "why": "EXECUTE isn't asked for in defaults, checks, indexes, trigger conditions and policies: take out when a365-35 is in"},
+ {"area": "owners", "bucket": "error", "sql": "^REVOKE", "want": "^\\[\"42501", "got": "^\\[null", "why": "REVOKE by a role without the right: 18.6 says so, ours does nothing"},
+ {"area": "everyday", "bucket": "error", "got": "a merge join's (inner|outer) side", "why": "F383, a lost equality, seen by the checked build's test of orders: take out when a368-6 is in"},
+ {"area": "owners", "bucket": "error", "got": "55000.*cannot (insert into|update|delete from) view", "why": "a temporary view in front of the table: 18.6 finds the wrong columns first, or keeps a function's plan for the table behind it"}
+]

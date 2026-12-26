@@ -1,0 +1,177 @@
+> CREATE TABLE a352p_t (id int, a int, b int, c text)
+-- CREATE TABLE
+
+> INSERT INTO a352p_t SELECT g, g % 100, g % 300, 'c' || (g % 1000) FROM generate_series(1, 20000) g
+-- INSERT 0 20000
+
+> CREATE INDEX a352p_a ON a352p_t (a) WHERE b < 10
+-- CREATE INDEX
+
+> CREATE INDEX a352p_or ON a352p_t (a) WHERE b < 0 OR b > 280
+-- CREATE INDEX
+
+> CREATE INDEX a352p_c ON a352p_t (c) WHERE a < 50
+-- CREATE INDEX
+
+> CREATE INDEX a352p_h ON a352p_t USING hash (id) WHERE b < 10
+-- CREATE INDEX
+
+> VACUUM (ANALYZE) a352p_t
+-- VACUUM
+
+> SET enable_seqscan = off
+-- SET
+
+> SET enable_bitmapscan = off
+-- SET
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT a FROM a352p_t WHERE a = 5 AND b < 10
+QUERY PLAN:text
+Index Only Scan using a352p_a on a352p_t
+  Index Cond: (a = 5)
+-- EXPLAIN
+
+> SELECT count(*), sum(a) FROM a352p_t WHERE a = 5 AND b < 10
+count:int8 | sum:int8
+67 | 335
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT a, b FROM a352p_t WHERE a = 5 AND b < 10 AND b > 3
+QUERY PLAN:text
+Index Scan using a352p_a on a352p_t
+  Index Cond: (a = 5)
+  Filter: (b > 3)
+-- EXPLAIN
+
+> SELECT count(*), sum(b) FROM a352p_t WHERE a = 5 AND b < 10 AND b > 3
+count:int8 | sum:int8
+67 | 335
+-- SELECT 1
+
+> SELECT count(*), sum(b) FROM a352p_t WHERE a = 5 AND b < 5
+count:int8 | sum:int8
+0 | NULL
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT a FROM a352p_t WHERE a = 7 AND b > 290
+QUERY PLAN:text
+Index Scan using a352p_or on a352p_t
+  Index Cond: (a = 7)
+  Filter: (b > 290)
+-- EXPLAIN
+
+> SELECT count(*), sum(a) FROM a352p_t WHERE a = 7 AND b > 290
+count:int8 | sum:int8
+0 | NULL
+-- SELECT 1
+
+> SELECT count(*), sum(a) FROM a352p_t WHERE a = 5 AND b < 5 + 5
+count:int8 | sum:int8
+67 | 335
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT c FROM a352p_t WHERE c = 'c7' AND a < 50
+QUERY PLAN:text
+Index Only Scan using a352p_c on a352p_t
+  Index Cond: (c = 'c7'::text)
+-- EXPLAIN
+
+> SELECT count(*), min(c), max(c) FROM a352p_t WHERE c = 'c7' AND a < 50
+count:int8 | min:text | max:text
+20 | c7 | c7
+-- SELECT 1
+
+> SELECT count(*) FROM a352p_t WHERE c >= 'c1' AND c < 'c2' AND a < 50
+count:int8
+1220
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT id, b FROM a352p_t WHERE id = 3 AND b < 10
+QUERY PLAN:text
+Index Scan using a352p_h on a352p_t
+  Index Cond: (id = 3)
+  Filter: (b < 10)
+-- EXPLAIN
+
+> SELECT id, b FROM a352p_t WHERE id = 3 AND b < 10
+id:int4 | b:int4
+3 | 3
+-- SELECT 1
+
+> EXPLAIN SELECT id, b FROM a352p_t WHERE id = 3 AND b < 10
+QUERY PLAN:text
+Index Scan using a352p_h on a352p_t  (cost=0.00..8.02 rows=1 width=8)
+  Index Cond: (id = 3)
+  Filter: (b < 10)
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT id, b FROM a352p_t WHERE id = 3 AND b < 5
+QUERY PLAN:text
+Index Scan using a352p_h on a352p_t
+  Index Cond: (id = 3)
+  Filter: (b < 5)
+-- EXPLAIN
+
+> SET enable_indexscan = off
+-- SET
+
+> SET enable_bitmapscan = on
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT id, b FROM a352p_t WHERE id = 3 AND b < 10
+QUERY PLAN:text
+Bitmap Heap Scan on a352p_t
+  Recheck Cond: ((id = 3) AND (b < 10))
+  ->  Bitmap Index Scan on a352p_h
+        Index Cond: (id = 3)
+-- EXPLAIN
+
+> SELECT id, b FROM a352p_t WHERE id = 3 AND b < 10
+id:int4 | b:int4
+3 | 3
+-- SELECT 1
+
+> RESET enable_indexscan
+-- RESET
+
+> SET enable_bitmapscan = off
+-- SET
+
+> BEGIN
+-- BEGIN
+
+> UPDATE a352p_t SET id = -id WHERE a = 5 AND b < 10
+-- UPDATE 67
+
+> SELECT count(*) FROM a352p_t WHERE a = 5 AND b < 10 AND id < 0
+count:int8
+67
+-- SELECT 1
+
+> DELETE FROM a352p_t WHERE a = 5 AND b < 10 AND id < -10000
+-- DELETE 33
+
+> SELECT count(*), sum(a) FROM a352p_t WHERE a = 5 AND b < 10
+count:int8 | sum:int8
+34 | 170
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT id FROM a352p_t WHERE a = 5 AND b < 10 FOR UPDATE) s
+count:int8
+34
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT count(*), sum(a) FROM a352p_t WHERE a = 5 AND b < 10
+count:int8 | sum:int8
+67 | 335
+-- SELECT 1
+
+> DROP TABLE a352p_t
+-- DROP TABLE
+

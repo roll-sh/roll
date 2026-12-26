@@ -1,0 +1,32 @@
+#!/bin/bash
+# eperf: perf on ONE process of ours on this host, for a fixed time; it ends by itself, and nothing is signalled.
+#   eperf stat <pid> <seconds> [events]              counts (default instructions:u,cycles:u), CSV on stdout
+#   eperf record <pid> <seconds> <file> [period]     samples cycles:u with call graphs, one per <period> (at least 4000003)
+#   eperf report <file> [perf report options]
+# <pid>: the engine's own (an engine in a container: docker inspect -f '{{.State.Pid}}' <container>, or its child). It has
+# to be one of this user's, not a system service's. No system-wide mode, no other perf command. Seconds: 1 to 120.
+# stat and record print "# counting" once they do. perf and its libraries are not in the repository: ~/.cache/eperf.
+#
+# This and no container with the host's processes (--pid=host) or --privileged: from one of those a script signalled
+# the children of process 1 to stop its perf, the host's systemd, and every service of the server went down (2026-12-25).
+# tools/test-containers.py refuses both in tools/.
+set -eu
+D=$HOME/.cache/eperf; P=(env "LD_LIBRARY_PATH=$D/lib" PERF_EXEC_PATH=/nonexistent "$D/perf")
+die() { echo "eperf: $*" >&2; exit 2; }
+c=${1:-}
+[ -x "$D/perf" ] || die "no perf in $D"
+if [ "$c" = report ]; then f=${2:?file}; shift 2; exec "${P[@]}" report --stdio -i "$f" "$@"; fi
+[ "$c" = stat ] || [ "$c" = record ] || { sed -n 2,8p "$0"; exit 2; }
+pid=${2:-} s=${3:-}
+[[ $pid =~ ^[1-9][0-9]*$ ]] && [ "$pid" -gt 100 ] && [ -d "/proc/$pid" ] || die "'$pid' is no process"
+[[ $s =~ ^[1-9][0-9]*$ ]] && [ "$s" -le 120 ] || die "seconds: 1 to 120"
+[ "$(stat -c %u "/proc/$pid")" = "$(id -u)" ] || die "process $pid isn't this user's"
+case "$(cat "/proc/$pid/comm")" in systemd*|dockerd|containerd*|tailscaled|sshd*|t3|node|claude) die "not that process";; esac
+W=(sh -c 'echo "# counting"; exec sleep "$1"' sh "$s")
+if [ "$c" = stat ]; then
+  ev=${4:-instructions:u,cycles:u}; [[ $ev =~ ^[A-Za-z0-9_:,.-]+$ ]] || die "events: names only"
+  exec sudo -n "${P[@]}" stat -x, -e "$ev" -p "$pid" -- "${W[@]}" 2>&1
+fi
+f=${4:?file} n=${5:-4000003}; [[ $n =~ ^[0-9]+$ ]] && [ "$n" -ge 4000003 ] || die "period: at least 4000003"
+case "$f" in *..*) die "file: no ..";; "$HOME"/.cache/*) ;; *) die "file: under ~/.cache";; esac
+sudo -n "${P[@]}" record -q -e cycles:u -c "$n" --call-graph fp -o "$f" -p "$pid" -- "${W[@]}"; sudo -n chown "$(id -u):$(id -g)" "$f"

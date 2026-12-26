@@ -1,0 +1,121 @@
+> CREATE TABLE a361z_t (x int, v varchar(3), n numeric(4,1), c char(2))
+-- CREATE TABLE
+
+> INSERT INTO a361z_t VALUES (1, 'abc', 1.5, 'ab'), (0, 'abc', 1.5, 'ab')
+-- INSERT 0 2
+
+> CREATE TABLE a361z_c AS SELECT CASE WHEN x > 0 THEN v END AS v, CASE WHEN x > 0 THEN n END AS n, CASE x WHEN 1 THEN c END AS c, CASE WHEN x > 0 THEN v ELSE v END AS ve FROM a361z_t
+-- SELECT 2
+
+> SELECT attname, format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'a361z_c'::regclass AND attnum > 0 ORDER BY attnum
+attname:name | format_type:text
+v | character varying
+n | numeric
+c | bpchar
+ve | character varying(3)
+-- SELECT 4
+
+> INSERT INTO a361z_c VALUES ('abcdef', 12345.678, 'abcd', 'abc')
+-- INSERT 0 1
+
+> INSERT INTO a361z_c VALUES ('abcdef', 12345.678, 'abcd', 'abcd')
+ERROR 22001: value too long for type character varying(3)
+
+> SELECT v, n, c, length(c), ve FROM a361z_c ORDER BY 1 NULLS LAST, 2
+v:varchar | n:numeric | c:bpchar | length:int4 | ve:varchar
+abc | 1.5 | ab | 2 | abc
+abcdef | 12345.678 | abcd | 4 | abc
+NULL | NULL | NULL | NULL | abc
+-- SELECT 3
+
+> SELECT v, CASE WHEN x > 0 THEN v END || 'z', CASE WHEN x > 0 THEN n END * 100, pg_typeof(CASE WHEN x > 0 THEN c END), length(CASE WHEN x > 0 THEN c END) FROM a361z_t ORDER BY x
+v:varchar | ?column?:text | ?column?:numeric | pg_typeof:regtype | length:int4
+abc | NULL | NULL | character | NULL
+abc | abcz | 150.0 | character | 2
+-- SELECT 2
+
+> SELECT CASE WHEN x > 0 THEN c END = 'ab ', CASE WHEN x > 0 THEN c END || '|', octet_length(CASE WHEN x > 0 THEN 'a'::char(4) END) FROM a361z_t ORDER BY x
+?column?:bool | ?column?:text | octet_length:int4
+NULL | NULL | NULL
+t | ab| | 4
+-- SELECT 2
+
+> CREATE VIEW a361z_v AS SELECT CASE WHEN x > 0 THEN v END AS v, CASE WHEN x > 0 THEN ARRAY[v] END AS va, CASE WHEN x > 0 THEN v ELSE NULL END AS vn, CASE WHEN x > 0 THEN n WHEN x < 0 THEN n END AS n FROM a361z_t
+-- CREATE VIEW
+
+> SELECT attname, format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'a361z_v'::regclass AND attnum > 0 ORDER BY attnum
+attname:name | format_type:text
+v | character varying
+va | character varying[]
+vn | character varying
+n | numeric
+-- SELECT 4
+
+> SELECT pg_get_viewdef('a361z_v'::regclass)
+pg_get_viewdef:text
+ SELECT
+        CASE
+            WHEN (x > 0) THEN v
+            ELSE NULL::character varying
+        END AS v,
+        CASE
+            WHEN (x > 0) THEN ARRAY[v]
+            ELSE NULL::character varying[]
+        END AS va,
+        CASE
+            WHEN (x > 0) THEN v
+            ELSE NULL::character varying
+        END AS vn,
+        CASE
+            WHEN (x > 0) THEN n
+            WHEN (x < 0) THEN n
+            ELSE NULL::numeric
+        END AS n
+   FROM a361z_t;
+-- SELECT 1
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT CASE WHEN x > 0 THEN v END, CASE x WHEN 1 THEN n END FROM a361z_t WHERE CASE WHEN x > 0 THEN v END IS NOT NULL ORDER BY CASE WHEN x > 0 THEN c END
+QUERY PLAN:text
+Sort
+  Output: (CASE WHEN (x > 0) THEN v ELSE NULL::character varying END), (CASE x WHEN 1 THEN n ELSE NULL::numeric END), (CASE WHEN (x > 0) THEN c ELSE NULL::bpchar END)
+  Sort Key: (CASE WHEN (a361z_t.x > 0) THEN a361z_t.c ELSE NULL::bpchar END)
+  ->  Seq Scan on public.a361z_t
+        Output: CASE WHEN (x > 0) THEN v ELSE NULL::character varying END, CASE x WHEN 1 THEN n ELSE NULL::numeric END, CASE WHEN (x > 0) THEN c ELSE NULL::bpchar END
+        Filter: (CASE WHEN (a361z_t.x > 0) THEN a361z_t.v ELSE NULL::character varying END IS NOT NULL)
+-- EXPLAIN
+
+> CREATE TABLE a361z_w AS SELECT lag(v) OVER (ORDER BY x) AS lg, lead(n) OVER (ORDER BY x) AS ld, first_value(c) OVER (ORDER BY x) AS fv, last_value(v) OVER () AS lv, nth_value(n, 1) OVER () AS nv, max(v) OVER () AS mx, v FROM a361z_t
+-- SELECT 2
+
+> SELECT attname, format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'a361z_w'::regclass AND attnum > 0 ORDER BY attnum
+attname:name | format_type:text
+lg | character varying
+ld | numeric
+fv | bpchar
+lv | character varying
+nv | numeric
+mx | text
+v | character varying(3)
+-- SELECT 7
+
+> SELECT lg, ld, fv, lv, nv, mx, v FROM a361z_w ORDER BY lg NULLS FIRST
+lg:varchar | ld:numeric | fv:bpchar | lv:varchar | nv:numeric | mx:text | v:varchar
+NULL | 1.5 | ab | abc | 1.5 | abc | abc
+abc | NULL | ab | abc | 1.5 | abc | abc
+-- SELECT 2
+
+> DROP TABLE a361z_t CASCADE
+NOTICE 00000: drop cascades to view a361z_v
+-- DROP TABLE
+
+> DROP TABLE a361z_c, a361z_w
+-- DROP TABLE
+
+> PREPARE a361z_p AS SELECT sum($1)
+ERROR 42725: function sum(unknown) is not unique (at 27)
+HINT: Could not choose a best candidate function. You might need to add explicit type casts.
+
+> PREPARE a361z_p AS SELECT - $1
+ERROR 42725: operator is not unique: - unknown (at 27)
+HINT: Could not choose a best candidate operator. You might need to add explicit type casts.
+

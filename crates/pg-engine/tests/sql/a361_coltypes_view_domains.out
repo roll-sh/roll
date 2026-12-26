@@ -1,0 +1,119 @@
+> CREATE DOMAIN a361w_d AS int
+-- CREATE DOMAIN
+
+> CREATE TABLE a361w_t (x int, n name, dd a361w_d)
+-- CREATE TABLE
+
+> INSERT INTO a361w_t VALUES (1, 'a', 2)
+-- INSERT 0 1
+
+> CREATE VIEW a361w_v AS SELECT 1::a361w_d AS a, x::a361w_d AS b, (n)::information_schema.sql_identifier AS c, dd, ARRAY[x::a361w_d] AS e FROM a361w_t
+-- CREATE VIEW
+
+> CREATE MATERIALIZED VIEW a361w_m AS SELECT 1::a361w_d AS a, x::a361w_d AS b, dd FROM a361w_t
+-- SELECT 1
+
+> SELECT pg_typeof(a), pg_typeof(b), pg_typeof(c), pg_typeof(dd), pg_typeof(e) FROM a361w_v
+pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype
+a361w_d | a361w_d | information_schema.sql_identifier | a361w_d | a361w_d[]
+-- SELECT 1
+
+> SELECT pg_typeof(a), pg_typeof(b), pg_typeof(dd) FROM a361w_m
+pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype
+a361w_d | a361w_d | a361w_d
+-- SELECT 1
+
+> SELECT pg_typeof(a + 1), pg_typeof(coalesce(a, 2)), pg_typeof(ARRAY[a]), pg_typeof(CASE WHEN true THEN a END) FROM a361w_v
+pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype
+integer | integer | a361w_d[] | integer
+-- SELECT 1
+
+> SELECT pg_typeof(v.a), pg_typeof((v).a) FROM a361w_v v
+pg_typeof:regtype | pg_typeof:regtype
+a361w_d | a361w_d
+-- SELECT 1
+
+> SELECT pg_typeof(a) FROM (SELECT * FROM a361w_v) s
+pg_typeof:regtype
+a361w_d
+-- SELECT 1
+
+> SELECT pg_typeof(a) FROM a361w_v UNION ALL SELECT pg_typeof(a) FROM a361w_m
+pg_typeof:regtype
+a361w_d
+a361w_d
+-- SELECT 2
+
+> CREATE TABLE a361w_c AS SELECT a, b, c, dd, e FROM a361w_v
+-- SELECT 1
+
+> CREATE TABLE a361w_c2 AS SELECT * FROM a361w_m
+-- SELECT 1
+
+> SELECT attrelid::regclass, attname, atttypid::regtype FROM pg_attribute WHERE attrelid IN ('a361w_c'::regclass, 'a361w_c2'::regclass) AND attnum > 0 ORDER BY 1, attnum
+attrelid:regclass | attname:name | atttypid:regtype
+a361w_c | a | a361w_d
+a361w_c | b | a361w_d
+a361w_c | c | information_schema.sql_identifier
+a361w_c | dd | a361w_d
+a361w_c | e | a361w_d[]
+a361w_c2 | a | a361w_d
+a361w_c2 | b | a361w_d
+a361w_c2 | dd | a361w_d
+-- SELECT 8
+
+> CREATE VIEW a361w_vv AS SELECT a, c, e FROM a361w_v
+-- CREATE VIEW
+
+> SELECT attname, atttypid::regtype FROM pg_attribute WHERE attrelid = 'a361w_vv'::regclass AND attnum > 0 ORDER BY attnum
+attname:name | atttypid:regtype
+a | a361w_d
+c | information_schema.sql_identifier
+e | a361w_d[]
+-- SELECT 3
+
+> SELECT pg_typeof(a), pg_typeof(e) FROM a361w_vv
+pg_typeof:regtype | pg_typeof:regtype
+a361w_d | a361w_d[]
+-- SELECT 1
+
+> SELECT pg_typeof(catalog_name), pg_typeof(schema_name) FROM information_schema.schemata LIMIT 1
+pg_typeof:regtype | pg_typeof:regtype
+information_schema.sql_identifier | information_schema.sql_identifier
+-- SELECT 1
+
+> SELECT pg_typeof(role_name) FROM information_schema.enabled_roles LIMIT 1
+pg_typeof:regtype
+information_schema.sql_identifier
+-- SELECT 1
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT table_catalog, table_name FROM a361w_t t1 INNER JOIN (a361w_t t2 LEFT JOIN information_schema.column_udt_usage ON NULL) ON NULL
+QUERY PLAN:text
+Result
+  Output: (current_database())::information_schema.sql_identifier, (c.relname)::information_schema.sql_identifier
+  One-Time Filter: false
+-- EXPLAIN
+
+> SELECT t.x, u.table_name FROM a361w_t t LEFT JOIN information_schema.column_udt_usage u ON false
+x:int4 | table_name:name
+1 | NULL
+-- SELECT 1
+
+> SELECT pg_typeof(u.table_name), count(*) FROM a361w_t t RIGHT JOIN information_schema.column_udt_usage u ON NULL WHERE u.table_name = 'a361w_t' GROUP BY 1
+pg_typeof:regtype | count:int8
+information_schema.sql_identifier | 3
+-- SELECT 1
+
+> DROP TABLE a361w_t CASCADE
+NOTICE 00000: drop cascades to 3 other objects
+DETAIL: drop cascades to view a361w_v
+DETAIL: drop cascades to view a361w_vv
+DETAIL: drop cascades to materialized view a361w_m
+-- DROP TABLE
+
+> DROP TABLE a361w_c, a361w_c2
+-- DROP TABLE
+
+> DROP DOMAIN a361w_d
+-- DROP DOMAIN
+

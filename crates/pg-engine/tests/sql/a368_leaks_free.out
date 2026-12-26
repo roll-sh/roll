@@ -1,0 +1,162 @@
+> CREATE TABLE t(id int, d int, t text, a text)
+-- CREATE TABLE
+
+> INSERT INTO t SELECT i, i%50, 'x', 's' FROM generate_series(1,200) i
+-- INSERT 0 200
+
+> CREATE INDEX ON t(d)
+-- CREATE INDEX
+
+> CREATE FUNCTION chk() RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN false; END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION chks() RETURNS bool LANGUAGE plpgsql STABLE AS 'BEGIN RETURN false; END'
+-- CREATE FUNCTION
+
+> ALTER TABLE t ENABLE ROW LEVEL SECURITY
+-- ALTER TABLE
+
+> CREATE POLICY p ON t USING (chk())
+-- CREATE POLICY
+
+> CREATE TABLE u AS SELECT * FROM t
+-- SELECT 200
+
+> CREATE INDEX ON u(d)
+-- CREATE INDEX
+
+> ALTER TABLE u ENABLE ROW LEVEL SECURITY
+-- ALTER TABLE
+
+> CREATE POLICY p ON u USING (chks())
+-- CREATE POLICY
+
+> CREATE TABLE f(id int, d int)
+-- CREATE TABLE
+
+> INSERT INTO f SELECT i,i FROM generate_series(1,40) i
+-- INSERT 0 40
+
+> VACUUM ANALYZE
+-- VACUUM
+
+> CREATE ROLE a368_lk4
+-- CREATE ROLE
+
+> GRANT ALL ON ALL TABLES IN SCHEMA public TO a368_lk4
+-- GRANT
+
+> SET ROLE a368_lk4
+-- SET
+
+> SELECT count(*) FROM f WHERE NOT EXISTS (SELECT 1 FROM t r WHERE r.d=f.d AND r.t::int+f.id>0)
+count:int8
+40
+-- SELECT 1
+
+> SELECT count(*) FROM f WHERE EXISTS (SELECT 1 FROM t r WHERE r.d=f.d AND r.t::int+f.id>0)
+count:int8
+0
+-- SELECT 1
+
+> SELECT count(*) FROM f WHERE NOT EXISTS (SELECT 1 FROM u r WHERE r.d=f.d AND r.t::int+f.id>0)
+count:int8
+40
+-- SELECT 1
+
+> SELECT count(*) FROM f WHERE NOT EXISTS (SELECT 1 FROM t r WHERE r.d=f.d AND r.t::int>0)
+count:int8
+40
+-- SELECT 1
+
+> SELECT count(*) FROM f WHERE NOT EXISTS (SELECT 1 FROM u r WHERE r.d=f.d AND r.t::int>0)
+count:int8
+40
+-- SELECT 1
+
+> SELECT count(*) FROM f LEFT JOIN t r ON r.d=f.d AND r.t::int+f.id>0
+count:int8
+40
+-- SELECT 1
+
+> SELECT count(*) FROM f LEFT JOIN t r ON r.d=f.d WHERE r.t::int+f.id>0
+count:int8
+0
+-- SELECT 1
+
+> SELECT count(*) FROM f JOIN t r ON r.d=f.d WHERE r.t::int+f.id>0
+count:int8
+0
+-- SELECT 1
+
+> SELECT count(*) FROM f WHERE f.d IN (SELECT r.d FROM t r WHERE r.t::int+f.id>0)
+count:int8
+0
+-- SELECT 1
+
+> SELECT count(*) FROM f, LATERAL (SELECT * FROM t r WHERE r.d=f.d) r WHERE r.t::int+f.id>0
+count:int8
+0
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) UPDATE t r SET a='x' FROM f WHERE r.d=f.d AND r.t::int+f.id>0
+QUERY PLAN:text
+Update on t r
+  ->  Hash Join
+        Hash Cond: (r.d = f.d)
+        Join Filter: (((r.t)::integer + f.id) > 0)
+        ->  Seq Scan on t r
+              Filter: chk()
+        ->  Hash
+              ->  Seq Scan on f
+-- EXPLAIN
+
+> UPDATE t r SET a='x' FROM f WHERE r.d=f.d AND r.t::int+f.id>0
+-- UPDATE 0
+
+> UPDATE t r SET a='x' FROM f WHERE r.d=f.d AND r.t::int>0
+-- UPDATE 0
+
+> DELETE FROM t r USING f WHERE r.d=f.d AND r.t::int+f.id>0
+-- DELETE 0
+
+> MERGE INTO t r USING f ON r.d=f.d AND r.t::int+f.id>0 WHEN MATCHED THEN DELETE
+-- MERGE 0
+
+> UPDATE t r SET a='x' WHERE r.t::int>0
+-- UPDATE 0
+
+> EXPLAIN (COSTS OFF) UPDATE t r SET a='x' FROM f LEFT JOIN f g ON g.id=f.d+1 WHERE r.d=f.d AND r.t::int+f.id>0
+QUERY PLAN:text
+Update on t r
+  ->  Hash Left Join
+        Hash Cond: ((f.d + 1) = g.id)
+        ->  Hash Join
+              Hash Cond: (r.d = f.d)
+              Join Filter: (((r.t)::integer + f.id) > 0)
+              ->  Seq Scan on t r
+                    Filter: chk()
+              ->  Hash
+                    ->  Seq Scan on f
+        ->  Hash
+              ->  Seq Scan on f g
+-- EXPLAIN
+
+> UPDATE u r SET a='x' FROM f WHERE r.d=f.d AND r.t::int+f.id>0
+-- UPDATE 0
+
+> DELETE FROM t r WHERE NOT EXISTS (SELECT 1 FROM f WHERE r.d=f.d AND r.t::int+f.id>0)
+-- DELETE 0
+
+> DELETE FROM t r WHERE EXISTS (SELECT 1 FROM f WHERE r.d=f.d AND r.t::int+f.id>0)
+-- DELETE 0
+
+> RESET ROLE
+-- RESET
+
+> DROP OWNED BY a368_lk4
+-- DROP OWNED
+
+> DROP ROLE a368_lk4
+-- DROP ROLE
+

@@ -1,0 +1,750 @@
+> create role a369_own
+-- CREATE ROLE
+
+> create role a369_def
+-- CREATE ROLE
+
+> create schema m
+-- CREATE SCHEMA
+
+> grant all on schema m to a369_own, a369_def
+-- GRANT
+
+> create sequence m.owner
+-- CREATE SEQUENCE
+
+> create sequence m.caller
+-- CREATE SEQUENCE
+
+> create sequence m.definer
+-- CREATE SEQUENCE
+
+> create sequence m.safe
+-- CREATE SEQUENCE
+
+> create sequence m.unsafe
+-- CREATE SEQUENCE
+
+> create sequence m.role_kept
+-- CREATE SEQUENCE
+
+> create sequence m.role_set
+-- CREATE SEQUENCE
+
+> grant all on all sequences in schema m to a369_own, a369_def
+-- GRANT
+
+> create function m.note() returns void language plpgsql as $$ begin
+>   perform nextval(case current_user when 'a369_own' then 'm.owner' when 'a369_def' then 'm.definer' else 'm.caller' end::regclass);
+>   perform nextval(case when current_setting('search_path') = 'pg_catalog, pg_temp' then 'm.safe' else 'm.unsafe' end::regclass);
+>   begin perform set_config('role', 'none', false); perform nextval('m.role_set'); exception when others then perform nextval('m.role_kept'); end;
+> end $$
+-- CREATE FUNCTION
+
+> create function m.w(int) returns int language plpgsql immutable as $$ begin perform m.note(); return $1; end $$
+-- CREATE FUNCTION
+
+> create function m.told() returns text language plpgsql as $$ declare s text; o text := ''; b bool; begin
+>   foreach s in array array['owner', 'definer', 'caller', 'safe', 'unsafe', 'role_kept', 'role_set'] loop
+>     execute 'select is_called from m.' || s into b; if b then o := o || ' ' || s; perform setval(('m.' || s)::regclass, 1, false); end if;
+>   end loop; return ltrim(o); end $$
+-- CREATE FUNCTION
+
+> create table m.t(a int, b int)
+-- CREATE TABLE
+
+> insert into m.t select g, g from generate_series(1, 20) g
+-- INSERT 0 20
+
+> create table m.x(a int, b int)
+-- CREATE TABLE
+
+> insert into m.x select g, g from generate_series(1, 20) g
+-- INSERT 0 20
+
+> create table m.s(a int, b int)
+-- CREATE TABLE
+
+> insert into m.s select g, g from generate_series(1, 20) g
+-- INSERT 0 20
+
+> alter table m.t owner to a369_own
+-- ALTER TABLE
+
+> alter table m.x owner to a369_own
+-- ALTER TABLE
+
+> alter table m.s owner to a369_own
+-- ALTER TABLE
+
+> create index ti on m.t(m.w(a))
+-- CREATE INDEX
+
+> select m.told()
+told:text
+owner safe role_kept
+-- SELECT 1
+
+> create index tp on m.t(b) where m.w(a) > 0
+-- CREATE INDEX
+
+> select m.told()
+told:text
+owner safe role_kept
+-- SELECT 1
+
+> reindex index m.ti
+-- REINDEX
+
+> select m.told()
+told:text
+owner safe role_kept
+-- SELECT 1
+
+> reindex table m.t
+-- REINDEX
+
+> select m.told()
+told:text
+owner safe role_kept
+-- SELECT 1
+
+> analyze m.t
+-- ANALYZE
+
+> select m.told()
+told:text
+owner safe role_kept
+-- SELECT 1
+
+> vacuum full m.t
+-- VACUUM
+
+> select m.told()
+told:text
+owner safe role_kept
+-- SELECT 1
+
+> cluster m.t using ti
+-- CLUSTER
+
+> select m.told()
+told:text
+owner safe role_kept
+-- SELECT 1
+
+> alter table m.t alter b type bigint
+-- ALTER TABLE
+
+> select m.told()
+told:text
+owner safe role_kept
+-- SELECT 1
+
+> truncate m.t
+-- TRUNCATE TABLE
+
+> select m.told()
+told:text
+
+-- SELECT 1
+
+> insert into m.t values (1, 1)
+-- INSERT 0 1
+
+> select m.told()
+told:text
+caller unsafe role_set
+-- SELECT 1
+
+> alter table m.x add constraint xe exclude (m.w(a) with =)
+-- ALTER TABLE
+
+> select m.told()
+told:text
+owner safe role_kept
+-- SELECT 1
+
+> insert into m.x values (30, 30)
+-- INSERT 0 1
+
+> select m.told()
+told:text
+caller unsafe role_set
+-- SELECT 1
+
+> reindex table m.x
+-- REINDEX
+
+> select m.told()
+told:text
+owner safe role_kept
+-- SELECT 1
+
+> analyze m.x
+-- ANALYZE
+
+> select m.told()
+told:text
+owner safe role_kept
+-- SELECT 1
+
+> vacuum full m.x
+-- VACUUM
+
+> select m.told()
+told:text
+owner safe role_kept
+-- SELECT 1
+
+> alter table m.x cluster on xe
+-- ALTER TABLE
+
+> alter table m.x alter b type bigint
+-- ALTER TABLE
+
+> select m.told()
+told:text
+owner safe role_kept
+-- SELECT 1
+
+> alter table m.x alter a type int using a + 1
+-- ALTER TABLE
+
+> select m.told()
+told:text
+owner safe role_kept
+-- SELECT 1
+
+> create statistics m.st on (m.w(a)), b from m.s
+-- CREATE STATISTICS
+
+> select m.told()
+told:text
+
+-- SELECT 1
+
+> analyze m.s
+-- ANALYZE
+
+> select m.told()
+told:text
+owner safe role_kept
+-- SELECT 1
+
+> vacuum analyze m.s
+-- VACUUM
+
+> select m.told()
+told:text
+owner safe role_kept
+-- SELECT 1
+
+> create table m.s1() inherits (m.s)
+-- CREATE TABLE
+
+> insert into m.s1 values (101, 1)
+-- INSERT 0 1
+
+> alter table m.s1 owner to a369_own
+-- ALTER TABLE
+
+> analyze m.s
+-- ANALYZE
+
+> select m.told()
+told:text
+owner safe role_kept
+-- SELECT 1
+
+> create materialized view m.v as select m.w(a) as a from m.s with no data
+-- CREATE MATERIALIZED VIEW
+
+> alter materialized view m.v owner to a369_own
+-- ALTER MATERIALIZED VIEW
+
+> select m.told()
+told:text
+
+-- SELECT 1
+
+> refresh materialized view m.v
+-- REFRESH MATERIALIZED VIEW
+
+> select m.told()
+told:text
+owner safe role_kept
+-- SELECT 1
+
+> create unique index on m.v(a)
+-- CREATE INDEX
+
+> refresh materialized view concurrently m.v
+-- REFRESH MATERIALIZED VIEW
+
+> select m.told()
+told:text
+owner safe role_kept
+-- SELECT 1
+
+> create function m.d(int) returns int language plpgsql security definer set search_path = m as $$ begin perform note(); return $1; end $$
+-- CREATE FUNCTION
+
+> alter function m.d(int) owner to a369_def
+-- ALTER FUNCTION
+
+> create function m.dq(int) returns int language sql security definer immutable as 'select m.w($1)'
+-- CREATE FUNCTION
+
+> alter function m.dq(int) owner to a369_def
+-- ALTER FUNCTION
+
+> create function m.w2(int) returns int language plpgsql immutable as $$ begin perform m.d($1); return $1; end $$
+-- CREATE FUNCTION
+
+> create function m.w3(int) returns int language plpgsql immutable as $$ begin begin perform m.d(1 / 0); exception when division_by_zero then null; end; perform m.note(); return $1; end $$
+-- CREATE FUNCTION
+
+> create table m.f(a int, b int)
+-- CREATE TABLE
+
+> insert into m.f select g, g from generate_series(1, 20) g
+-- INSERT 0 20
+
+> alter table m.f owner to a369_own
+-- ALTER TABLE
+
+> create statistics m.f1 on (m.w2(a)) from m.f
+-- CREATE STATISTICS
+
+> analyze m.f
+-- ANALYZE
+
+> select m.told()
+told:text
+definer unsafe role_kept
+-- SELECT 1
+
+> drop statistics m.f1
+-- DROP STATISTICS
+
+> create statistics m.f2 on (m.dq(a)) from m.f
+-- CREATE STATISTICS
+
+> analyze m.f
+-- ANALYZE
+
+> select m.told()
+told:text
+definer safe role_kept
+-- SELECT 1
+
+> drop statistics m.f2
+-- DROP STATISTICS
+
+> create statistics m.f3 on (m.w3(a)) from m.f
+-- CREATE STATISTICS
+
+> analyze m.f
+-- ANALYZE
+
+> select m.told()
+told:text
+owner safe role_kept
+-- SELECT 1
+
+> drop statistics m.f3
+-- DROP STATISTICS
+
+> create index f4 on m.f(m.w2(a))
+-- CREATE INDEX
+
+> select m.told()
+told:text
+definer unsafe role_kept
+-- SELECT 1
+
+> vacuum full m.f
+-- VACUUM
+
+> select m.told()
+told:text
+definer unsafe role_kept
+-- SELECT 1
+
+> reindex table m.f
+-- REINDEX
+
+> select m.told()
+told:text
+definer unsafe role_kept
+-- SELECT 1
+
+> drop index m.f4
+-- DROP INDEX
+
+> create index f5 on m.f(m.dq(a))
+-- CREATE INDEX
+
+> select m.told()
+told:text
+definer safe role_kept
+-- SELECT 1
+
+> analyze m.f
+-- ANALYZE
+
+> select m.told()
+told:text
+definer safe role_kept
+-- SELECT 1
+
+> create view m.fv as select m.dq(a) as a, m.w(b) as b from m.f
+-- CREATE VIEW
+
+> select count(a), count(b) from m.fv
+count:int8 | count:int8
+20 | 20
+-- SELECT 1
+
+> select m.told()
+told:text
+definer caller unsafe role_kept role_set
+-- SELECT 1
+
+> create materialized view m.fm as select m.dq(a) as a, m.w2(b) as b from m.f with no data
+-- CREATE MATERIALIZED VIEW
+
+> alter materialized view m.fm owner to a369_own
+-- ALTER MATERIALIZED VIEW
+
+> refresh materialized view m.fm
+-- REFRESH MATERIALIZED VIEW
+
+> select m.told()
+told:text
+definer safe unsafe role_kept
+-- SELECT 1
+
+> create function m.wrong() returns text language plpgsql as $$ declare s text := m.told(); begin return coalesce((select string_agg(x, ' ') from unnest(string_to_array(s, ' ')) x where x in ('caller', 'unsafe', 'role_set')), 'nothing'); end $$
+-- CREATE FUNCTION
+
+> create table m.k(a int, b int)
+-- CREATE TABLE
+
+> insert into m.k select g, g from generate_series(1, 20) g
+-- INSERT 0 20
+
+> alter table m.k owner to a369_own
+-- ALTER TABLE
+
+> create index k1 on m.k((a + m.w(1)))
+-- CREATE INDEX
+
+> select m.wrong()
+wrong:text
+nothing
+-- SELECT 1
+
+> analyze m.k
+-- ANALYZE
+
+> select m.wrong()
+wrong:text
+nothing
+-- SELECT 1
+
+> vacuum m.k
+-- VACUUM
+
+> select m.wrong()
+wrong:text
+nothing
+-- SELECT 1
+
+> vacuum full m.k
+-- VACUUM
+
+> select m.wrong()
+wrong:text
+nothing
+-- SELECT 1
+
+> reindex index m.k1
+-- REINDEX
+
+> select m.wrong()
+wrong:text
+nothing
+-- SELECT 1
+
+> cluster m.k using k1
+-- CLUSTER
+
+> select m.wrong()
+wrong:text
+nothing
+-- SELECT 1
+
+> create statistics m.k2 on (b + m.w(1)) from m.k
+-- CREATE STATISTICS
+
+> select m.told() is not null
+?column?:bool
+t
+-- SELECT 1
+
+> drop index m.k1
+-- DROP INDEX
+
+> analyze m.k
+-- ANALYZE
+
+> select m.wrong()
+wrong:text
+nothing
+-- SELECT 1
+
+> create materialized view m.km as select a from m.k
+-- SELECT 20
+
+> alter materialized view m.km owner to a369_own
+-- ALTER MATERIALIZED VIEW
+
+> create index k3 on m.km((a + m.w(1)))
+-- CREATE INDEX
+
+> select m.told() is not null
+?column?:bool
+t
+-- SELECT 1
+
+> refresh materialized view m.km
+-- REFRESH MATERIALIZED VIEW
+
+> select m.wrong()
+wrong:text
+nothing
+-- SELECT 1
+
+> create function m.wa(int) returns int[] language plpgsql immutable as $$ begin perform m.note(); return array[$1]; end $$
+-- CREATE FUNCTION
+
+> create table m.g(a int, l int[], p point)
+-- CREATE TABLE
+
+> insert into m.g select g, array[g, g + 1], point(g, g) from generate_series(1, 50) g
+-- INSERT 0 50
+
+> alter table m.g owner to a369_own
+-- ALTER TABLE
+
+> create index g1 on m.g using gin (l, m.wa(a))
+-- CREATE INDEX
+
+> create index g2 on m.g using gist (p) where m.w(a) > 0
+-- CREATE INDEX
+
+> create index g3 on m.g using hash (m.w(a))
+-- CREATE INDEX
+
+> select m.wrong()
+wrong:text
+nothing
+-- SELECT 1
+
+> set enable_seqscan = off
+-- SET
+
+> select count(*) from m.g where l @> array[3]
+count:int8
+2
+-- SELECT 1
+
+> select m.wrong()
+wrong:text
+nothing
+-- SELECT 1
+
+> select count(*) from m.g where p <@ box '((0,0),(9,9))'
+count:int8
+9
+-- SELECT 1
+
+> select m.wrong()
+wrong:text
+nothing
+-- SELECT 1
+
+> reset enable_seqscan
+-- RESET
+
+> select pg_relation_size('m.g1') > 0, pg_relation_size('m.g2') > 0, pg_relation_size('m.g3') > 0
+?column?:bool | ?column?:bool | ?column?:bool
+t | t | t
+-- SELECT 1
+
+> select m.wrong()
+wrong:text
+nothing
+-- SELECT 1
+
+> vacuum m.g
+-- VACUUM
+
+> select m.wrong()
+wrong:text
+nothing
+-- SELECT 1
+
+> vacuum full m.g
+-- VACUUM
+
+> select m.wrong()
+wrong:text
+nothing
+-- SELECT 1
+
+> analyze m.g
+-- ANALYZE
+
+> select m.wrong()
+wrong:text
+nothing
+-- SELECT 1
+
+> create function m.no(int) returns int language plpgsql immutable as $$ begin if $1 > 10 then raise exception 'no % as %', $1, current_user; end if; return $1; end $$
+-- CREATE FUNCTION
+
+> create index on m.s(m.no(a))
+ERROR P0001: no 11 as a369_own
+CONTEXT: PL/pgSQL function m.no(integer) line 1 at RAISE
+
+> select current_user, current_setting('search_path')
+current_user:name | current_setting:text
+postgres | "$user", public
+-- SELECT 1
+
+> drop statistics m.st
+-- DROP STATISTICS
+
+> create statistics m.sn on (m.no(a)) from m.s
+-- CREATE STATISTICS
+
+> analyze m.s
+ERROR P0001: no 11 as a369_own
+CONTEXT: PL/pgSQL function m.no(integer) line 1 at RAISE
+
+> select current_user, current_setting('search_path')
+current_user:name | current_setting:text
+postgres | "$user", public
+-- SELECT 1
+
+> begin
+-- BEGIN
+
+> savepoint p
+-- SAVEPOINT
+
+> analyze m.s
+ERROR P0001: no 11 as a369_own
+CONTEXT: PL/pgSQL function m.no(integer) line 1 at RAISE
+
+> rollback to p
+-- ROLLBACK
+
+> select current_user, current_setting('search_path'), current_setting('role')
+current_user:name | current_setting:text | current_setting:text
+postgres | "$user", public | none
+-- SELECT 1
+
+> insert into m.t values (2, 2)
+-- INSERT 0 1
+
+> commit
+-- COMMIT
+
+> select m.told()
+told:text
+caller unsafe role_set
+-- SELECT 1
+
+> begin
+-- BEGIN
+
+> savepoint p
+-- SAVEPOINT
+
+> reindex table m.s
+NOTICE 00000: table "s" has no indexes to reindex
+-- REINDEX
+
+> savepoint q
+-- SAVEPOINT
+
+> set local search_path = m
+-- SET
+
+> analyze s
+ERROR P0001: no 11 as a369_own
+CONTEXT: PL/pgSQL function m.no(integer) line 1 at RAISE
+
+> rollback to q
+-- ROLLBACK
+
+> select current_user, current_setting('search_path')
+current_user:name | current_setting:text
+postgres | "$user", public
+-- SELECT 1
+
+> commit
+-- COMMIT
+
+> do $$ begin analyze m.s; exception when others then raise notice '% / %', sqlerrm, current_user; end $$
+NOTICE 00000: no 11 as a369_own / postgres
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> select current_user, current_setting('search_path')
+current_user:name | current_setting:text
+postgres | "$user", public
+-- SELECT 1
+
+> drop schema m cascade
+NOTICE 00000: drop cascades to 28 other objects
+DETAIL: drop cascades to sequence m.owner
+DETAIL: drop cascades to sequence m.caller
+DETAIL: drop cascades to sequence m.definer
+DETAIL: drop cascades to sequence m.safe
+DETAIL: drop cascades to sequence m.unsafe
+DETAIL: drop cascades to sequence m.role_kept
+DETAIL: drop cascades to sequence m.role_set
+DETAIL: drop cascades to function m.note()
+DETAIL: drop cascades to function m.w(integer)
+DETAIL: drop cascades to function m.told()
+DETAIL: drop cascades to table m.t
+DETAIL: drop cascades to table m.x
+DETAIL: drop cascades to table m.s
+DETAIL: drop cascades to table m.s1
+DETAIL: drop cascades to materialized view m.v
+DETAIL: drop cascades to function m.d(integer)
+DETAIL: drop cascades to function m.dq(integer)
+DETAIL: drop cascades to function m.w2(integer)
+DETAIL: drop cascades to function m.w3(integer)
+DETAIL: drop cascades to table m.f
+DETAIL: drop cascades to view m.fv
+DETAIL: drop cascades to materialized view m.fm
+DETAIL: drop cascades to function m.wrong()
+DETAIL: drop cascades to table m.k
+DETAIL: drop cascades to materialized view m.km
+DETAIL: drop cascades to function m.wa(integer)
+DETAIL: drop cascades to table m.g
+DETAIL: drop cascades to function m.no(integer)
+-- DROP SCHEMA
+
+> drop role a369_own
+-- DROP ROLE
+
+> drop role a369_def
+-- DROP ROLE
+

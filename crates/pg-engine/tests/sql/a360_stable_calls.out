@@ -1,0 +1,345 @@
+> CREATE TABLE a360_sc (id int, v int) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a360_sc SELECT g, g * 10 FROM generate_series(1, 5) g
+-- INSERT 0 5
+
+> CREATE INDEX a360_sc_id ON a360_sc (id)
+-- CREATE INDEX
+
+> ANALYZE a360_sc
+-- ANALYZE
+
+> CREATE FUNCTION a360_s0() RETURNS int STABLE LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE 's0'; RETURN 2; END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION a360_s1(int) RETURNS int STABLE LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE 's1(%)', $1; RETURN $1; END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION a360_v0() RETURNS int VOLATILE LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE 'v0'; RETURN 2; END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION a360_i0() RETURNS int IMMUTABLE LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE 'i0'; RETURN 2; END $$
+-- CREATE FUNCTION
+
+> SET enable_indexscan = off
+-- SET
+
+> SET enable_bitmapscan = off
+-- SET
+
+> SELECT count(*) FROM a360_sc WHERE id > a360_s0()
+NOTICE 00000: s0
+CONTEXT: PL/pgSQL function a360_s0() line 1 at RAISE
+NOTICE 00000: s0
+CONTEXT: PL/pgSQL function a360_s0() line 1 at RAISE
+NOTICE 00000: s0
+CONTEXT: PL/pgSQL function a360_s0() line 1 at RAISE
+NOTICE 00000: s0
+CONTEXT: PL/pgSQL function a360_s0() line 1 at RAISE
+NOTICE 00000: s0
+CONTEXT: PL/pgSQL function a360_s0() line 1 at RAISE
+NOTICE 00000: s0
+CONTEXT: PL/pgSQL function a360_s0() line 1 at RAISE
+count:int8
+3
+-- SELECT 1
+
+> SELECT count(*) FROM a360_sc WHERE id > a360_s1(3)
+NOTICE 00000: s1(3)
+CONTEXT: PL/pgSQL function a360_s1(integer) line 1 at RAISE
+NOTICE 00000: s1(3)
+CONTEXT: PL/pgSQL function a360_s1(integer) line 1 at RAISE
+NOTICE 00000: s1(3)
+CONTEXT: PL/pgSQL function a360_s1(integer) line 1 at RAISE
+NOTICE 00000: s1(3)
+CONTEXT: PL/pgSQL function a360_s1(integer) line 1 at RAISE
+NOTICE 00000: s1(3)
+CONTEXT: PL/pgSQL function a360_s1(integer) line 1 at RAISE
+NOTICE 00000: s1(3)
+CONTEXT: PL/pgSQL function a360_s1(integer) line 1 at RAISE
+count:int8
+2
+-- SELECT 1
+
+> SELECT count(*) FROM a360_sc WHERE id > a360_s0() OR v > 100
+NOTICE 00000: s0
+CONTEXT: PL/pgSQL function a360_s0() line 1 at RAISE
+NOTICE 00000: s0
+CONTEXT: PL/pgSQL function a360_s0() line 1 at RAISE
+NOTICE 00000: s0
+CONTEXT: PL/pgSQL function a360_s0() line 1 at RAISE
+NOTICE 00000: s0
+CONTEXT: PL/pgSQL function a360_s0() line 1 at RAISE
+NOTICE 00000: s0
+CONTEXT: PL/pgSQL function a360_s0() line 1 at RAISE
+NOTICE 00000: s0
+CONTEXT: PL/pgSQL function a360_s0() line 1 at RAISE
+count:int8
+3
+-- SELECT 1
+
+> SELECT id + a360_s0() FROM a360_sc ORDER BY id
+NOTICE 00000: s0
+CONTEXT: PL/pgSQL function a360_s0() line 1 at RAISE
+NOTICE 00000: s0
+CONTEXT: PL/pgSQL function a360_s0() line 1 at RAISE
+NOTICE 00000: s0
+CONTEXT: PL/pgSQL function a360_s0() line 1 at RAISE
+NOTICE 00000: s0
+CONTEXT: PL/pgSQL function a360_s0() line 1 at RAISE
+NOTICE 00000: s0
+CONTEXT: PL/pgSQL function a360_s0() line 1 at RAISE
+?column?:int4
+3
+4
+5
+6
+7
+-- SELECT 5
+
+> SELECT a360_s0() AS s FROM a360_sc WHERE v > 20 ORDER BY id
+NOTICE 00000: s0
+CONTEXT: PL/pgSQL function a360_s0() line 1 at RAISE
+NOTICE 00000: s0
+CONTEXT: PL/pgSQL function a360_s0() line 1 at RAISE
+NOTICE 00000: s0
+CONTEXT: PL/pgSQL function a360_s0() line 1 at RAISE
+s:int4
+2
+2
+2
+-- SELECT 3
+
+> SELECT count(*) FROM a360_sc WHERE CASE WHEN id > 3 THEN a360_s0() ELSE 0 END > 1
+NOTICE 00000: s0
+CONTEXT: PL/pgSQL function a360_s0() line 1 at RAISE
+NOTICE 00000: s0
+CONTEXT: PL/pgSQL function a360_s0() line 1 at RAISE
+count:int8
+2
+-- SELECT 1
+
+> SELECT id, a360_s0() AS s FROM a360_sc ORDER BY id DESC LIMIT 2
+NOTICE 00000: s0
+CONTEXT: PL/pgSQL function a360_s0() line 1 at RAISE
+NOTICE 00000: s0
+CONTEXT: PL/pgSQL function a360_s0() line 1 at RAISE
+id:int4 | s:int4
+5 | 2
+4 | 2
+-- SELECT 2
+
+> SELECT count(*) FROM a360_sc WHERE a360_s1(id) > 3
+NOTICE 00000: s1(1)
+CONTEXT: PL/pgSQL function a360_s1(integer) line 1 at RAISE
+NOTICE 00000: s1(2)
+CONTEXT: PL/pgSQL function a360_s1(integer) line 1 at RAISE
+NOTICE 00000: s1(3)
+CONTEXT: PL/pgSQL function a360_s1(integer) line 1 at RAISE
+NOTICE 00000: s1(4)
+CONTEXT: PL/pgSQL function a360_s1(integer) line 1 at RAISE
+NOTICE 00000: s1(5)
+CONTEXT: PL/pgSQL function a360_s1(integer) line 1 at RAISE
+count:int8
+2
+-- SELECT 1
+
+> SELECT id + a360_v0() FROM a360_sc ORDER BY id
+NOTICE 00000: v0
+CONTEXT: PL/pgSQL function a360_v0() line 1 at RAISE
+NOTICE 00000: v0
+CONTEXT: PL/pgSQL function a360_v0() line 1 at RAISE
+NOTICE 00000: v0
+CONTEXT: PL/pgSQL function a360_v0() line 1 at RAISE
+NOTICE 00000: v0
+CONTEXT: PL/pgSQL function a360_v0() line 1 at RAISE
+NOTICE 00000: v0
+CONTEXT: PL/pgSQL function a360_v0() line 1 at RAISE
+?column?:int4
+3
+4
+5
+6
+7
+-- SELECT 5
+
+> SELECT id + a360_i0() FROM a360_sc ORDER BY id
+NOTICE 00000: i0
+CONTEXT: PL/pgSQL function a360_i0() line 1 at RAISE
+?column?:int4
+3
+4
+5
+6
+7
+-- SELECT 5
+
+> PREPARE a360_sc_p AS SELECT id + a360_s0() FROM a360_sc ORDER BY id
+-- PREPARE
+
+> EXECUTE a360_sc_p
+NOTICE 00000: s0
+CONTEXT: PL/pgSQL function a360_s0() line 1 at RAISE
+NOTICE 00000: s0
+CONTEXT: PL/pgSQL function a360_s0() line 1 at RAISE
+NOTICE 00000: s0
+CONTEXT: PL/pgSQL function a360_s0() line 1 at RAISE
+NOTICE 00000: s0
+CONTEXT: PL/pgSQL function a360_s0() line 1 at RAISE
+NOTICE 00000: s0
+CONTEXT: PL/pgSQL function a360_s0() line 1 at RAISE
+?column?:int4
+3
+4
+5
+6
+7
+-- SELECT 5
+
+> EXECUTE a360_sc_p
+NOTICE 00000: s0
+CONTEXT: PL/pgSQL function a360_s0() line 1 at RAISE
+NOTICE 00000: s0
+CONTEXT: PL/pgSQL function a360_s0() line 1 at RAISE
+NOTICE 00000: s0
+CONTEXT: PL/pgSQL function a360_s0() line 1 at RAISE
+NOTICE 00000: s0
+CONTEXT: PL/pgSQL function a360_s0() line 1 at RAISE
+NOTICE 00000: s0
+CONTEXT: PL/pgSQL function a360_s0() line 1 at RAISE
+?column?:int4
+3
+4
+5
+6
+7
+-- SELECT 5
+
+> DEALLOCATE a360_sc_p
+-- DEALLOCATE
+
+> PREPARE a360_sc_q AS SELECT count(*) FROM a360_sc WHERE id > a360_s0()
+-- PREPARE
+
+> EXECUTE a360_sc_q
+NOTICE 00000: s0
+CONTEXT: PL/pgSQL function a360_s0() line 1 at RAISE
+NOTICE 00000: s0
+CONTEXT: PL/pgSQL function a360_s0() line 1 at RAISE
+NOTICE 00000: s0
+CONTEXT: PL/pgSQL function a360_s0() line 1 at RAISE
+NOTICE 00000: s0
+CONTEXT: PL/pgSQL function a360_s0() line 1 at RAISE
+NOTICE 00000: s0
+CONTEXT: PL/pgSQL function a360_s0() line 1 at RAISE
+NOTICE 00000: s0
+CONTEXT: PL/pgSQL function a360_s0() line 1 at RAISE
+count:int8
+3
+-- SELECT 1
+
+> EXECUTE a360_sc_q
+NOTICE 00000: s0
+CONTEXT: PL/pgSQL function a360_s0() line 1 at RAISE
+NOTICE 00000: s0
+CONTEXT: PL/pgSQL function a360_s0() line 1 at RAISE
+NOTICE 00000: s0
+CONTEXT: PL/pgSQL function a360_s0() line 1 at RAISE
+NOTICE 00000: s0
+CONTEXT: PL/pgSQL function a360_s0() line 1 at RAISE
+NOTICE 00000: s0
+CONTEXT: PL/pgSQL function a360_s0() line 1 at RAISE
+count:int8
+3
+-- SELECT 1
+
+> DEALLOCATE a360_sc_q
+-- DEALLOCATE
+
+> RESET enable_bitmapscan
+-- RESET
+
+> RESET enable_indexscan
+-- RESET
+
+> SET enable_seqscan = off
+-- SET
+
+> SET enable_indexonlyscan = off
+-- SET
+
+> SET enable_bitmapscan = off
+-- SET
+
+> SELECT v FROM a360_sc WHERE id = a360_s0()
+NOTICE 00000: s0
+CONTEXT: PL/pgSQL function a360_s0() line 1 at RAISE
+NOTICE 00000: s0
+CONTEXT: PL/pgSQL function a360_s0() line 1 at RAISE
+v:int4
+20
+-- SELECT 1
+
+> RESET enable_bitmapscan
+-- RESET
+
+> RESET enable_indexonlyscan
+-- RESET
+
+> CREATE TABLE a360_sd (id int, k int) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a360_sd SELECT g, g % 4 FROM generate_series(1, 12) g
+-- INSERT 0 12
+
+> CREATE INDEX a360_sd_k ON a360_sd (k)
+-- CREATE INDEX
+
+> ANALYZE a360_sd
+-- ANALYZE
+
+> SELECT count(*) FROM a360_sd WHERE k = a360_s0()
+NOTICE 00000: s0
+CONTEXT: PL/pgSQL function a360_s0() line 1 at RAISE
+NOTICE 00000: s0
+CONTEXT: PL/pgSQL function a360_s0() line 1 at RAISE
+count:int8
+3
+-- SELECT 1
+
+> SET enable_indexonlyscan = off
+-- SET
+
+> SET enable_indexscan = off
+-- SET
+
+> SELECT id FROM a360_sd WHERE k = a360_s0() ORDER BY id
+NOTICE 00000: s0
+CONTEXT: PL/pgSQL function a360_s0() line 1 at RAISE
+NOTICE 00000: s0
+CONTEXT: PL/pgSQL function a360_s0() line 1 at RAISE
+id:int4
+2
+6
+10
+-- SELECT 3
+
+> RESET enable_indexscan
+-- RESET
+
+> RESET enable_indexonlyscan
+-- RESET
+
+> RESET enable_seqscan
+-- RESET
+
+> DROP TABLE a360_sd
+-- DROP TABLE
+
+> DROP TABLE a360_sc
+-- DROP TABLE
+
+> DROP FUNCTION a360_s0(), a360_s1(int), a360_v0(), a360_i0()
+-- DROP FUNCTION
+

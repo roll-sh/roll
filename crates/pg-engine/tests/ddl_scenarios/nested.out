@@ -1,0 +1,689 @@
+== ALTER TYPE USING | locks
+s1: SELECT pg_advisory_lock(1)
+  s1 <- 
+s2: ALTER TABLE t ALTER a TYPE bigint USING locks(a)
+  s2 waits
+s1: CREATE TABLE other(a int); DROP TABLE goner
+  s1 <- ok
+s1: SELECT pg_advisory_unlock(1)
+  s1 <- t
+  s2 <- ok
+F1= lk:r mt:r nest:r other:r rblock:m rlocks:m rplain:m t:r t_pkey:i
+F2= 1
+F3= t_a_not_null ; t_pkey
+F4= a|bigint
+== ALTER TYPE USING | locks | own
+s1: SELECT pg_advisory_lock(1)
+  s1 <- 
+s2: BEGIN
+  s2 <- ok
+s2: CREATE TABLE own(a int)
+  s2 <- ok
+s2: ALTER TABLE t ALTER a TYPE bigint USING locks(a)
+  s2 waits
+s1: CREATE TABLE other(a int); DROP TABLE goner
+  s1 <- ok
+s1: SELECT pg_advisory_unlock(1)
+  s1 <- t
+  s2 <- ok
+s2: COMMIT
+  s2 <- ok
+F5= lk:r mt:r nest:r other:r own:r rblock:m rlocks:m rplain:m t:r t_pkey:i
+F2
+F3
+F4
+== ALTER TYPE USING | block
+s1: SELECT pg_advisory_lock(1)
+  s1 <- 
+s2: ALTER TABLE t ALTER a TYPE bigint USING block(a)
+  s2 waits
+s1: CREATE TABLE other(a int); DROP TABLE goner
+  s1 <- ok
+s1: SELECT pg_advisory_unlock(1)
+  s1 <- t
+  s2 <- ok
+F1
+F2
+F3
+F4
+== ALTER TYPE USING | plain
+s1: SELECT pg_advisory_lock(1)
+  s1 <- 
+s2: ALTER TABLE t ALTER a TYPE bigint USING plain(a)
+  s2 waits
+s1: CREATE TABLE other(a int); DROP TABLE goner
+  s1 <- ok
+s1: SELECT pg_advisory_unlock(1)
+  s1 <- t
+  s2 <- ok
+F1
+F2
+F3
+F4
+== ADD COLUMN DEFAULT | locks
+s1: SELECT pg_advisory_lock(1)
+  s1 <- 
+s2: ALTER TABLE t ADD z int DEFAULT locks(1)
+  s2 waits
+s1: CREATE TABLE other(a int); DROP TABLE goner
+  s1 <- ok
+s1: SELECT pg_advisory_unlock(1)
+  s1 <- t
+  s2 <- ok
+F1
+F2
+F3
+F6= a|integer ; z|integer
+== ADD COLUMN DEFAULT | locks | own
+s1: SELECT pg_advisory_lock(1)
+  s1 <- 
+s2: BEGIN
+  s2 <- ok
+s2: CREATE TABLE own(a int)
+  s2 <- ok
+s2: ALTER TABLE t ADD z int DEFAULT locks(1)
+  s2 waits
+s1: CREATE TABLE other(a int); DROP TABLE goner
+  s1 <- ok
+s1: SELECT pg_advisory_unlock(1)
+  s1 <- t
+  s2 <- ok
+s2: COMMIT
+  s2 <- ok
+F5
+F2
+F3
+F6
+== ADD COLUMN DEFAULT | block
+s1: SELECT pg_advisory_lock(1)
+  s1 <- 
+s2: ALTER TABLE t ADD z int DEFAULT block(1)
+  s2 waits
+s1: CREATE TABLE other(a int); DROP TABLE goner
+  s1 <- ok
+s1: SELECT pg_advisory_unlock(1)
+  s1 <- t
+  s2 <- ok
+F1
+F2
+F3
+F6
+== ADD CHECK | locks
+s1: SELECT pg_advisory_lock(1)
+  s1 <- 
+s2: ALTER TABLE t ADD CONSTRAINT ck CHECK (locks(a) > 0)
+  s2 waits
+s1: CREATE TABLE other(a int); DROP TABLE goner
+  s1 <- ok
+s1: SELECT pg_advisory_unlock(1)
+  s1 <- t
+  s2 <- ok
+F1
+F2
+F7= ck ; t_a_not_null ; t_pkey
+F8= a|integer
+== ADD CHECK | locks | own
+s1: SELECT pg_advisory_lock(1)
+  s1 <- 
+s2: BEGIN
+  s2 <- ok
+s2: CREATE TABLE own(a int)
+  s2 <- ok
+s2: ALTER TABLE t ADD CONSTRAINT ck CHECK (locks(a) > 0)
+  s2 waits
+s1: CREATE TABLE other(a int); DROP TABLE goner
+  s1 <- ok
+s1: SELECT pg_advisory_unlock(1)
+  s1 <- t
+  s2 <- ok
+s2: COMMIT
+  s2 <- ok
+F5
+F2
+F7
+F8
+== ADD CHECK | block
+s1: SELECT pg_advisory_lock(1)
+  s1 <- 
+s2: ALTER TABLE t ADD CONSTRAINT ck CHECK (block(a) > 0)
+  s2 waits
+s1: CREATE TABLE other(a int); DROP TABLE goner
+  s1 <- ok
+s1: SELECT pg_advisory_unlock(1)
+  s1 <- t
+  s2 <- ok
+F1
+F2
+F7
+F8
+== CREATE INDEX | locks
+s1: SELECT pg_advisory_lock(1)
+  s1 <- 
+s2: CREATE INDEX ti ON t ((locks(a)))
+  s2 waits
+s1: CREATE TABLE other(a int); DROP TABLE goner
+  s1 <- ok
+s1: SELECT pg_advisory_unlock(1)
+  s1 <- t
+  s2 <- ok
+F9= lk:r mt:r nest:r other:r rblock:m rlocks:m rplain:m t:r t_pkey:i ti:i
+F2
+F3
+F8
+== CREATE INDEX | locks | own
+s1: SELECT pg_advisory_lock(1)
+  s1 <- 
+s2: BEGIN
+  s2 <- ok
+s2: CREATE TABLE own(a int)
+  s2 <- ok
+s2: CREATE INDEX ti ON t ((locks(a)))
+  s2 waits
+s1: CREATE TABLE other(a int); DROP TABLE goner
+  s1 <- ok
+s1: SELECT pg_advisory_unlock(1)
+  s1 <- t
+  s2 <- ok
+s2: COMMIT
+  s2 <- ok
+F10= lk:r mt:r nest:r other:r own:r rblock:m rlocks:m rplain:m t:r t_pkey:i ti:i
+F2
+F3
+F8
+== CREATE INDEX | block
+s1: SELECT pg_advisory_lock(1)
+  s1 <- 
+s2: CREATE INDEX ti ON t ((block(a)))
+  s2 waits
+s1: CREATE TABLE other(a int); DROP TABLE goner
+  s1 <- ok
+s1: SELECT pg_advisory_unlock(1)
+  s1 <- t
+  s2 <- ok
+F9
+F2
+F3
+F8
+== CREATE INDEX | plain
+s1: SELECT pg_advisory_lock(1)
+  s1 <- 
+s2: CREATE INDEX ti ON t ((plain(a)))
+  s2 waits
+s1: CREATE TABLE other(a int); DROP TABLE goner
+  s1 <- ok
+s1: SELECT pg_advisory_unlock(1)
+  s1 <- t
+  s2 <- ok
+F9
+F2
+F3
+F8
+== CREATE INDEX CONCURRENTLY | locks
+s1: SELECT pg_advisory_lock(1)
+  s1 <- 
+s2: CREATE INDEX CONCURRENTLY ti ON t ((locks(a)))
+  s2 waits
+s1: CREATE TABLE other(a int); DROP TABLE goner
+  s1 <- ok
+s1: SELECT pg_advisory_unlock(1)
+  s1 <- t
+  s2 <- ok
+F9
+F2
+F3
+F8
+== CREATE INDEX CONCURRENTLY | block
+s1: SELECT pg_advisory_lock(1)
+  s1 <- 
+s2: CREATE INDEX CONCURRENTLY ti ON t ((block(a)))
+  s2 waits
+s1: CREATE TABLE other(a int); DROP TABLE goner
+  s1 <- ok
+s1: SELECT pg_advisory_unlock(1)
+  s1 <- t
+  s2 <- ok
+F9
+F2
+F3
+F8
+== CREATE TABLE AS | locks
+s1: SELECT pg_advisory_lock(1)
+  s1 <- 
+s2: CREATE TABLE made AS SELECT locks(a) FROM t
+  s2 waits
+s1: CREATE TABLE other(a int); DROP TABLE goner
+  s1 <- ok
+s1: SELECT pg_advisory_unlock(1)
+  s1 <- t
+  s2 <- ok
+F11= lk:r made:r mt:r nest:r other:r rblock:m rlocks:m rplain:m t:r t_pkey:i
+F2
+F3
+F8
+== CREATE TABLE AS | locks | own
+s1: SELECT pg_advisory_lock(1)
+  s1 <- 
+s2: BEGIN
+  s2 <- ok
+s2: CREATE TABLE own(a int)
+  s2 <- ok
+s2: CREATE TABLE made AS SELECT locks(a) FROM t
+  s2 waits
+s1: CREATE TABLE other(a int); DROP TABLE goner
+  s1 <- ok
+s1: SELECT pg_advisory_unlock(1)
+  s1 <- t
+  s2 <- ok
+s2: COMMIT
+  s2 <- ok
+F12= lk:r made:r mt:r nest:r other:r own:r rblock:m rlocks:m rplain:m t:r t_pkey:i
+F2
+F3
+F8
+== CREATE TABLE AS | block
+s1: SELECT pg_advisory_lock(1)
+  s1 <- 
+s2: CREATE TABLE made AS SELECT block(a) FROM t
+  s2 waits
+s1: CREATE TABLE other(a int); DROP TABLE goner
+  s1 <- ok
+s1: SELECT pg_advisory_unlock(1)
+  s1 <- t
+  s2 <- ok
+F11
+F2
+F3
+F8
+== CREATE TABLE AS | plain
+s1: SELECT pg_advisory_lock(1)
+  s1 <- 
+s2: CREATE TABLE made AS SELECT plain(a) FROM t
+  s2 waits
+s1: CREATE TABLE other(a int); DROP TABLE goner
+  s1 <- ok
+s1: SELECT pg_advisory_unlock(1)
+  s1 <- t
+  s2 <- ok
+F11
+F2
+F3
+F8
+== CREATE MATERIALIZED VIEW | locks
+s1: SELECT pg_advisory_lock(1)
+  s1 <- 
+s2: CREATE MATERIALIZED VIEW made AS SELECT locks(a) FROM t
+  s2 waits
+s1: CREATE TABLE other(a int); DROP TABLE goner
+  s1 <- ok
+s1: SELECT pg_advisory_unlock(1)
+  s1 <- t
+  s2 <- ok
+F13= lk:r made:m mt:r nest:r other:r rblock:m rlocks:m rplain:m t:r t_pkey:i
+F2
+F3
+F8
+== CREATE MATERIALIZED VIEW | locks | own
+s1: SELECT pg_advisory_lock(1)
+  s1 <- 
+s2: BEGIN
+  s2 <- ok
+s2: CREATE TABLE own(a int)
+  s2 <- ok
+s2: CREATE MATERIALIZED VIEW made AS SELECT locks(a) FROM t
+  s2 waits
+s1: CREATE TABLE other(a int); DROP TABLE goner
+  s1 <- ok
+s1: SELECT pg_advisory_unlock(1)
+  s1 <- t
+  s2 <- ok
+s2: COMMIT
+  s2 <- ok
+F14= lk:r made:m mt:r nest:r other:r own:r rblock:m rlocks:m rplain:m t:r t_pkey:i
+F2
+F3
+F8
+== CREATE MATERIALIZED VIEW | block
+s1: SELECT pg_advisory_lock(1)
+  s1 <- 
+s2: CREATE MATERIALIZED VIEW made AS SELECT block(a) FROM t
+  s2 waits
+s1: CREATE TABLE other(a int); DROP TABLE goner
+  s1 <- ok
+s1: SELECT pg_advisory_unlock(1)
+  s1 <- t
+  s2 <- ok
+F13
+F2
+F3
+F8
+== REFRESH | locks
+s1: SELECT pg_advisory_lock(1)
+  s1 <- 
+s2: REFRESH MATERIALIZED VIEW rlocks
+  s2 waits
+s1: CREATE TABLE other(a int); DROP TABLE goner
+  s1 <- ok
+s1: SELECT pg_advisory_unlock(1)
+  s1 <- t
+  s2 <- ok
+F1
+F2
+F3
+F8
+== REFRESH | locks | own
+s1: SELECT pg_advisory_lock(1)
+  s1 <- 
+s2: BEGIN
+  s2 <- ok
+s2: CREATE TABLE own(a int)
+  s2 <- ok
+s2: REFRESH MATERIALIZED VIEW rlocks
+  s2 waits
+s1: CREATE TABLE other(a int); DROP TABLE goner
+  s1 <- ok
+s1: SELECT pg_advisory_unlock(1)
+  s1 <- t
+  s2 <- ok
+s2: COMMIT
+  s2 <- ok
+F5
+F2
+F3
+F8
+== REFRESH | block
+s1: SELECT pg_advisory_lock(1)
+  s1 <- 
+s2: REFRESH MATERIALIZED VIEW rblock
+  s2 waits
+s1: CREATE TABLE other(a int); DROP TABLE goner
+  s1 <- ok
+s1: SELECT pg_advisory_unlock(1)
+  s1 <- t
+  s2 <- ok
+F1
+F2
+F3
+F8
+== partition bound | locks
+s1: SELECT pg_advisory_lock(1)
+  s1 <- 
+s2: CREATE TABLE made PARTITION OF p FOR VALUES IN (locks(1))
+  s2 waits
+s1: CREATE TABLE other(a int); DROP TABLE goner
+  s1 <- ok
+s1: SELECT pg_advisory_unlock(1)
+  s1 <- t
+  s2 <- ok
+F11
+F2
+F3
+F8
+== partition bound | locks | own
+s1: SELECT pg_advisory_lock(1)
+  s1 <- 
+s2: BEGIN
+  s2 <- ok
+s2: CREATE TABLE own(a int)
+  s2 <- ok
+s2: CREATE TABLE made PARTITION OF p FOR VALUES IN (locks(1))
+  s2 waits
+s1: CREATE TABLE other(a int); DROP TABLE goner
+  s1 <- ok
+s1: SELECT pg_advisory_unlock(1)
+  s1 <- t
+  s2 <- ok
+s2: COMMIT
+  s2 <- ok
+F12
+F2
+F3
+F8
+== partition bound | block
+s1: SELECT pg_advisory_lock(1)
+  s1 <- 
+s2: CREATE TABLE made PARTITION OF p FOR VALUES IN (block(1))
+  s2 waits
+s1: CREATE TABLE other(a int); DROP TABLE goner
+  s1 <- ok
+s1: SELECT pg_advisory_unlock(1)
+  s1 <- t
+  s2 <- ok
+F11
+F2
+F3
+F8
+== DO | locks
+s1: SELECT pg_advisory_lock(1)
+  s1 <- 
+s2: DO $$BEGIN PERFORM locks(1); CREATE TABLE made(a int); END$$
+  s2 waits
+s1: CREATE TABLE other(a int); DROP TABLE goner
+  s1 <- ok
+s1: SELECT pg_advisory_unlock(1)
+  s1 <- t
+  s2 <- ok
+F11
+F2
+F3
+F8
+== DO | locks | own
+s1: SELECT pg_advisory_lock(1)
+  s1 <- 
+s2: BEGIN
+  s2 <- ok
+s2: CREATE TABLE own(a int)
+  s2 <- ok
+s2: DO $$BEGIN PERFORM locks(1); CREATE TABLE made(a int); END$$
+  s2 waits
+s1: CREATE TABLE other(a int); DROP TABLE goner
+  s1 <- ok
+s1: SELECT pg_advisory_unlock(1)
+  s1 <- t
+  s2 <- ok
+s2: COMMIT
+  s2 <- ok
+F12
+F2
+F3
+F8
+== DO | block
+s1: SELECT pg_advisory_lock(1)
+  s1 <- 
+s2: DO $$BEGIN PERFORM block(1); CREATE TABLE made(a int); END$$
+  s2 waits
+s1: CREATE TABLE other(a int); DROP TABLE goner
+  s1 <- ok
+s1: SELECT pg_advisory_unlock(1)
+  s1 <- t
+  s2 <- ok
+F11
+F2
+F3
+F8
+== EXPLAIN ANALYZE | locks
+s1: SELECT pg_advisory_lock(1)
+  s1 <- 
+s2: EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) CREATE TABLE made AS SELECT locks(a) FROM t
+  s2 waits
+s1: CREATE TABLE other(a int); DROP TABLE goner
+  s1 <- ok
+s1: SELECT pg_advisory_unlock(1)
+  s1 <- t
+  s2 <- Seq Scan on t (actual rows=3.00 loops=1)
+F11
+F2
+F3
+F8
+== EXPLAIN ANALYZE | locks | own
+s1: SELECT pg_advisory_lock(1)
+  s1 <- 
+s2: BEGIN
+  s2 <- ok
+s2: CREATE TABLE own(a int)
+  s2 <- ok
+s2: EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) CREATE TABLE made AS SELECT locks(a) FROM t
+  s2 waits
+s1: CREATE TABLE other(a int); DROP TABLE goner
+  s1 <- ok
+s1: SELECT pg_advisory_unlock(1)
+  s1 <- t
+  s2 <- Seq Scan on t (actual rows=3.00 loops=1)
+s2: COMMIT
+  s2 <- ok
+F12
+F2
+F3
+F8
+== EXPLAIN ANALYZE | block
+s1: SELECT pg_advisory_lock(1)
+  s1 <- 
+s2: EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) CREATE TABLE made AS SELECT block(a) FROM t
+  s2 waits
+s1: CREATE TABLE other(a int); DROP TABLE goner
+  s1 <- ok
+s1: SELECT pg_advisory_unlock(1)
+  s1 <- t
+  s2 <- Seq Scan on t (actual rows=3.00 loops=1)
+F11
+F2
+F3
+F8
+== event trigger | locks
+s0: CREATE FUNCTION ev() RETURNS event_trigger LANGUAGE plpgsql AS 'BEGIN PERFORM locks(1); END'
+  s0 <- ok
+s0: CREATE EVENT TRIGGER e ON ddl_command_end WHEN TAG IN ('CREATE VIEW') EXECUTE FUNCTION ev()
+  s0 <- ok
+s1: SELECT pg_advisory_lock(1)
+  s1 <- 
+s2: CREATE VIEW made AS SELECT 1 AS a
+  s2 waits
+s1: CREATE TABLE other(a int); DROP TABLE goner
+  s1 <- ok
+s1: SELECT pg_advisory_unlock(1)
+  s1 <- t
+  s2 <- ok
+F15= lk:r made:v mt:r nest:r other:r rblock:m rlocks:m rplain:m t:r t_pkey:i
+F2
+F3
+F8
+== event trigger | locks | own
+s0: CREATE FUNCTION ev() RETURNS event_trigger LANGUAGE plpgsql AS 'BEGIN PERFORM locks(1); END'
+  s0 <- ok
+s0: CREATE EVENT TRIGGER e ON ddl_command_end WHEN TAG IN ('CREATE VIEW') EXECUTE FUNCTION ev()
+  s0 <- ok
+s1: SELECT pg_advisory_lock(1)
+  s1 <- 
+s2: BEGIN
+  s2 <- ok
+s2: CREATE TABLE own(a int)
+  s2 <- ok
+s2: CREATE VIEW made AS SELECT 1 AS a
+  s2 waits
+s1: CREATE TABLE other(a int); DROP TABLE goner
+  s1 <- ok
+s1: SELECT pg_advisory_unlock(1)
+  s1 <- t
+  s2 <- ok
+s2: COMMIT
+  s2 <- ok
+F16= lk:r made:v mt:r nest:r other:r own:r rblock:m rlocks:m rplain:m t:r t_pkey:i
+F2
+F3
+F8
+== event trigger | block
+s0: CREATE FUNCTION ev() RETURNS event_trigger LANGUAGE plpgsql AS 'BEGIN PERFORM block(1); END'
+  s0 <- ok
+s0: CREATE EVENT TRIGGER e ON ddl_command_end WHEN TAG IN ('CREATE VIEW') EXECUTE FUNCTION ev()
+  s0 <- ok
+s1: SELECT pg_advisory_lock(1)
+  s1 <- 
+s2: CREATE VIEW made AS SELECT 1 AS a
+  s2 waits
+s1: CREATE TABLE other(a int); DROP TABLE goner
+  s1 <- ok
+s1: SELECT pg_advisory_unlock(1)
+  s1 <- t
+  s2 <- ok
+F15
+F2
+F3
+F8
+== two actions | locks
+s1: SELECT pg_advisory_lock(1)
+  s1 <- 
+s2: ALTER TABLE t ADD y int DEFAULT locks(1), ADD CONSTRAINT ck CHECK (a > 0), ALTER a TYPE bigint
+  s2 waits
+s1: CREATE TABLE other(a int); DROP TABLE goner
+  s1 <- ok
+s1: SELECT pg_advisory_unlock(1)
+  s1 <- t
+  s2 <- ok
+F1
+F2
+F7
+F17= a|bigint ; y|integer
+== two actions | locks | own
+s1: SELECT pg_advisory_lock(1)
+  s1 <- 
+s2: BEGIN
+  s2 <- ok
+s2: CREATE TABLE own(a int)
+  s2 <- ok
+s2: ALTER TABLE t ADD y int DEFAULT locks(1), ADD CONSTRAINT ck CHECK (a > 0), ALTER a TYPE bigint
+  s2 waits
+s1: CREATE TABLE other(a int); DROP TABLE goner
+  s1 <- ok
+s1: SELECT pg_advisory_unlock(1)
+  s1 <- t
+  s2 <- ok
+s2: COMMIT
+  s2 <- ok
+F5
+F2
+F7
+F17
+== two actions | block
+s1: SELECT pg_advisory_lock(1)
+  s1 <- 
+s2: ALTER TABLE t ADD y int DEFAULT block(1), ADD CONSTRAINT ck CHECK (a > 0), ALTER a TYPE bigint
+  s2 waits
+s1: CREATE TABLE other(a int); DROP TABLE goner
+  s1 <- ok
+s1: SELECT pg_advisory_unlock(1)
+  s1 <- t
+  s2 <- ok
+F1
+F2
+F7
+F17
+== two actions | plain
+s1: SELECT pg_advisory_lock(1)
+  s1 <- 
+s2: ALTER TABLE t ADD y int DEFAULT plain(1), ADD CONSTRAINT ck CHECK (a > 0), ALTER a TYPE bigint
+  s2 waits
+s1: CREATE TABLE other(a int); DROP TABLE goner
+  s1 <- ok
+s1: SELECT pg_advisory_unlock(1)
+  s1 <- t
+  s2 <- ok
+F1
+F2
+F7
+F17
+== the function changes the command's table
+s0: CREATE FUNCTION g(x int) RETURNS int LANGUAGE plpgsql AS 'BEGIN PERFORM pg_advisory_xact_lock(1); PERFORM count(*) FROM lk; COMMENT ON TABLE t IS ''mine''; CREATE SEQUENCE nseq; RETURN x; END'
+  s0 <- ok
+s1: SELECT pg_advisory_lock(1)
+  s1 <- 
+s2: CREATE TABLE made AS SELECT g(1) AS a
+  s2 waits
+s1: CREATE TABLE other(a int); DROP TABLE goner
+  s1 <- ok
+s1: SELECT pg_advisory_unlock(1)
+  s1 <- t
+  s2 <- ok
+F18= lk:r made:r mt:r other:r rblock:m rlocks:m rplain:m t:r t_pkey:i
+F19= ERR 42P01 relation "nest" does not exist
+F3
+F8
+F20= mine|nseq

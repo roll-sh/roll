@@ -1,0 +1,923 @@
+> CREATE TABLE a360_ha (k int, x int) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> CREATE TABLE a360_hb (k int, v int) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> CREATE TABLE a360_hc (k int, v int) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a360_ha SELECT g, g FROM generate_series(1, 8) g
+-- INSERT 0 8
+
+> INSERT INTO a360_ha VALUES (99, 99)
+-- INSERT 0 1
+
+> INSERT INTO a360_hb SELECT g % 8 + 1, g FROM generate_series(1, 4000) g
+-- INSERT 0 4000
+
+> INSERT INTO a360_hc SELECT g % 8 + 1, g FROM generate_series(1, 40) g
+-- INSERT 0 40
+
+> ANALYZE a360_ha, a360_hb, a360_hc
+-- ANALYZE
+
+> CREATE FUNCTION a360_hn(int) RETURNS int STABLE LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE 'hn(%)', $1; RETURN $1; END $$
+-- CREATE FUNCTION
+
+> SET enable_nestloop = off
+-- SET
+
+> SET enable_mergejoin = off
+-- SET
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a360_ha a JOIN a360_hb b ON b.k = a.k AND b.v = (SELECT min(a360_hn(c.v)) FROM a360_hc c WHERE c.k = a.k)
+QUERY PLAN:text
+Aggregate
+  ->  Hash Join
+        Hash Cond: ((a.k = b.k) AND ((SubPlan 1) = b.v))
+        ->  Seq Scan on a360_ha a
+        ->  Hash
+              ->  Seq Scan on a360_hb b
+        SubPlan 1
+          ->  Aggregate
+                ->  Seq Scan on a360_hc c
+                      Filter: (k = a.k)
+-- EXPLAIN
+
+> SELECT count(*) FROM a360_ha a JOIN a360_hb b ON b.k = a.k AND b.v = (SELECT min(a360_hn(c.v)) FROM a360_hc c WHERE c.k = a.k)
+NOTICE 00000: hn(8)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(16)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(24)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(32)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(40)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(8)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(16)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(24)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(32)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(40)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(1)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(9)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(17)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(25)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(33)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(1)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(9)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(17)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(25)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(33)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(2)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(10)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(18)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(26)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(34)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(2)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(10)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(18)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(26)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(34)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(3)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(11)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(19)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(27)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(35)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(3)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(11)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(19)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(27)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(35)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(4)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(12)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(20)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(28)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(36)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(4)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(12)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(20)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(28)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(36)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(5)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(13)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(21)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(29)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(37)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(5)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(13)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(21)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(29)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(37)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(6)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(14)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(22)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(30)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(38)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(6)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(14)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(22)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(30)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(38)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(7)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(15)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(23)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(31)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(39)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(7)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(15)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(23)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(31)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(39)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+count:int8
+8
+-- SELECT 1
+
+> SELECT a.k, b.v FROM a360_ha a LEFT JOIN a360_hb b ON b.k = a.k AND b.v = (SELECT min(a360_hn(c.v)) FROM a360_hc c WHERE c.k = a.k) ORDER BY a.k
+NOTICE 00000: hn(8)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(16)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(24)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(32)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(40)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(8)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(16)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(24)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(32)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(40)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(1)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(9)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(17)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(25)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(33)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(1)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(9)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(17)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(25)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(33)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(2)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(10)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(18)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(26)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(34)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(2)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(10)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(18)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(26)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(34)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(3)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(11)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(19)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(27)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(35)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(3)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(11)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(19)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(27)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(35)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(4)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(12)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(20)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(28)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(36)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(4)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(12)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(20)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(28)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(36)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(5)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(13)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(21)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(29)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(37)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(5)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(13)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(21)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(29)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(37)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(6)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(14)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(22)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(30)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(38)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(6)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(14)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(22)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(30)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(38)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(7)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(15)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(23)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(31)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(39)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(7)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(15)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(23)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(31)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(39)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+k:int4 | v:int4
+1 | 8
+2 | 1
+3 | 2
+4 | 3
+5 | 4
+6 | 5
+7 | 6
+8 | 7
+99 | NULL
+-- SELECT 9
+
+> SET work_mem = '64kB'
+-- SET
+
+> EXPLAIN (ANALYZE, BUFFERS OFF, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT count(*) FROM a360_ha a JOIN a360_hb b ON b.k = a.k AND b.v = (SELECT min(a360_hn(c.v)) FROM a360_hc c WHERE c.k = a.k)
+NOTICE 00000: hn(8)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(16)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(24)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(32)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(40)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(1)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(9)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(17)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(25)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(33)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(1)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(9)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(17)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(25)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(33)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(2)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(10)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(18)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(26)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(34)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(2)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(10)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(18)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(26)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(34)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(3)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(11)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(19)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(27)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(35)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(4)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(12)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(20)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(28)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(36)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(4)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(12)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(20)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(28)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(36)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(5)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(13)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(21)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(29)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(37)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(5)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(13)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(21)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(29)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(37)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(6)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(14)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(22)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(30)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(38)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(6)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(14)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(22)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(30)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(38)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(7)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(15)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(23)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(31)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(39)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(8)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(16)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(24)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(32)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(40)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(3)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(11)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(19)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(27)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(35)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(7)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(15)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(23)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(31)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(39)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+QUERY PLAN:text
+Aggregate (actual rows=1.00 loops=1)
+  ->  Hash Join (actual rows=8.00 loops=1)
+        Hash Cond: ((a.k = b.k) AND ((SubPlan 1) = b.v))
+        ->  Seq Scan on a360_ha a (actual rows=9.00 loops=1)
+        ->  Hash (actual rows=4000.00 loops=1)
+              Buckets: 4096  Batches: 2  Memory Usage: 111kB
+              ->  Seq Scan on a360_hb b (actual rows=4000.00 loops=1)
+        SubPlan 1
+          ->  Aggregate (actual rows=1.00 loops=17)
+                ->  Seq Scan on a360_hc c (actual rows=4.71 loops=17)
+                      Filter: (k = a.k)
+                      Rows Removed by Filter: 35
+-- EXPLAIN
+
+> SELECT count(*) FROM a360_ha a JOIN a360_hb b ON b.k = a.k AND b.v = (SELECT min(a360_hn(c.v)) FROM a360_hc c WHERE c.k = a.k)
+NOTICE 00000: hn(8)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(16)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(24)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(32)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(40)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(1)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(9)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(17)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(25)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(33)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(1)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(9)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(17)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(25)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(33)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(2)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(10)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(18)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(26)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(34)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(2)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(10)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(18)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(26)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(34)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(3)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(11)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(19)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(27)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(35)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(4)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(12)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(20)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(28)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(36)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(4)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(12)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(20)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(28)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(36)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(5)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(13)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(21)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(29)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(37)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(5)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(13)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(21)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(29)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(37)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(6)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(14)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(22)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(30)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(38)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(6)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(14)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(22)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(30)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(38)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(7)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(15)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(23)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(31)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(39)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(8)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(16)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(24)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(32)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(40)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(3)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(11)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(19)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(27)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(35)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(7)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(15)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(23)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(31)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(39)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+count:int8
+8
+-- SELECT 1
+
+> SELECT a.k, b.v FROM a360_ha a LEFT JOIN a360_hb b ON b.k = a.k AND b.v = (SELECT min(a360_hn(c.v)) FROM a360_hc c WHERE c.k = a.k) ORDER BY a.k
+NOTICE 00000: hn(8)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(16)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(24)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(32)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(40)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(1)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(9)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(17)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(25)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(33)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(1)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(9)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(17)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(25)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(33)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(2)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(10)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(18)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(26)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(34)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(2)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(10)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(18)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(26)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(34)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(3)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(11)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(19)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(27)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(35)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(4)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(12)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(20)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(28)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(36)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(4)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(12)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(20)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(28)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(36)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(5)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(13)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(21)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(29)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(37)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(5)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(13)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(21)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(29)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(37)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(6)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(14)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(22)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(30)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(38)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(6)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(14)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(22)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(30)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(38)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(7)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(15)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(23)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(31)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(39)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(8)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(16)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(24)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(32)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(40)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(3)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(11)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(19)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(27)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(35)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(7)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(15)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(23)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(31)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+NOTICE 00000: hn(39)
+CONTEXT: PL/pgSQL function a360_hn(integer) line 1 at RAISE
+k:int4 | v:int4
+1 | 8
+2 | 1
+3 | 2
+4 | 3
+5 | 4
+6 | 5
+7 | 6
+8 | 7
+99 | NULL
+-- SELECT 9
+
+> RESET work_mem
+-- RESET
+
+> RESET max_parallel_workers_per_gather
+-- RESET
+
+> RESET enable_mergejoin
+-- RESET
+
+> RESET enable_nestloop
+-- RESET
+
+> DROP TABLE a360_ha, a360_hb, a360_hc
+-- DROP TABLE
+
+> DROP FUNCTION a360_hn(int)
+-- DROP FUNCTION
+

@@ -1,0 +1,38 @@
+-- LATERAL items beside one planned apart, as a review of cand/a368-4 generated them: what a pull-up counted is taken back when it is given up.
+SET max_parallel_workers_per_gather = 0;
+CREATE SCHEMA g1;
+SET search_path = g1;
+CREATE TABLE ta (id int, x int, y int, s text);
+CREATE UNIQUE INDEX ON ta (id);
+INSERT INTO ta SELECT i, CASE WHEN i % 4 > 0 THEN i % 3 END, i * 5 % 7, 'ta' || i % 3 FROM generate_series(1, 8) i;
+CREATE INDEX ON ta (s);
+CREATE INDEX ON ta (id, x);
+CREATE TABLE tb (id int, x int, y int NOT NULL, s text);
+CREATE UNIQUE INDEX ON tb (abs(id));
+INSERT INTO tb SELECT i, CASE WHEN i % 4 > 0 THEN i % 7 END, i * 3 % 7, 'tb' || i % 3 FROM generate_series(1, 8) i;
+CREATE INDEX ON tb (x) WHERE (y > 1);
+CREATE TABLE tc (id int PRIMARY KEY, x int, y int, s text);
+INSERT INTO tc SELECT i, CASE WHEN i % 4 > 0 THEN i % 5 END, i * 2 % 7, 'tc' || i % 3 FROM generate_series(1, 0) i;
+CREATE INDEX ON tc (y, x);
+CREATE INDEX ON tc (id, x);
+CREATE TABLE td (id int, x int, y int NOT NULL, s text);
+CREATE UNIQUE INDEX ON td (id);
+INSERT INTO td SELECT i, CASE WHEN i % 4 > 0 THEN i % 3 END, i * 3 % 7, 'td' || i % 3 FROM generate_series(1, 1) i;
+ANALYZE td;
+SELECT count(*), sum(l7.y), count(l7.x) FROM td o1 JOIN LATERAL (SELECT s5.id id, n4.id x, s5.y y FROM ta n3 FULL JOIN td n4 ON n3.id = n4.y JOIN LATERAL (SELECT n6.y id, n6.x x, n6.id y FROM td n6 WHERE o1.x > 1) s5 ON o1.x = n4.id) l2 ON l2.x <> o1.y AND l2.y <= l2.y JOIN LATERAL (SELECT s9.y id, (s9.x IS NULL)::int x, s14.id y FROM LATERAL (SELECT l2.x id, l2.x x, n10.y y FROM tb n10 WHERE n10.id = l2.y) s9 LEFT JOIN ta n11 ON l2.id = n11.y JOIN LATERAL (SELECT l2.id id, NULL::int x, l2.id y) s12 ON s12.y IN (s9.id, 2) JOIN LATERAL (SELECT n15.id id, n15.x x, n15.x y FROM tc n15) s14 ON true) l7 ON true AND coalesce(l2.x, 2) = l7.y AND l7.x IS NOT NULL;
+-- ON conditions over one placeholder of the nullable side.
+CREATE SCHEMA g3;
+SET search_path = g3;
+CREATE TABLE o (id int, x int);
+INSERT INTO o VALUES (1, 1), (2, 2), (3, 3), (4, NULL);
+CREATE TABLE t (id int PRIMARY KEY, y int);
+INSERT INTO t VALUES (1, 2), (2, 4), (3, 6);
+CREATE TABLE u (id int, x int);
+INSERT INTO u VALUES (1, 1), (2, 5);
+SELECT o.id, (SELECT count(*) FROM (SELECT o.id i) b LEFT JOIN ((SELECT o.id i, y FROM t) a JOIN u ON a.y = o.x) ON a.i = b.i) FROM o ORDER BY 1;
+SELECT o.id FROM o JOIN LATERAL (SELECT FROM (SELECT o.x) a LEFT JOIN ((SELECT o.id x FROM t) b JOIN u ON true) ON b.x = a.x) l ON true ORDER BY 1;
+SELECT count(*) FROM o LEFT JOIN (u LEFT JOIN (SELECT 2 x, t.y FROM t) b ON true JOIN (SELECT length(current_user) i, 2 x FROM t) c ON true) ON c.x = b.x AND c.i = 3;
+SELECT count(*) FROM o LEFT JOIN (u JOIN (SELECT length(current_user) i FROM t) c ON true) ON c.i = 3;
+SELECT count(*) FROM o LEFT JOIN (u LEFT JOIN (SELECT 2 x FROM t) b ON true) ON b.x = 3;
+SELECT count(*) FROM o LEFT JOIN (u LEFT JOIN (SELECT 2 x FROM t) b ON true JOIN (SELECT length(current_user) i FROM t) c ON true) ON c.i = 3;
+SELECT count(*) FROM o LEFT JOIN (u LEFT JOIN (SELECT 2 x FROM t) b ON true JOIN (SELECT 2 x FROM t) c ON true) ON c.x = b.x;

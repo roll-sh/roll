@@ -1,0 +1,609 @@
+alter table one.p add n int
+    d_p: 42501 must be owner of table pk
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table p
+alter table one.p add n int not null default 3
+    d_p: 42501 must be owner of table pk
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table p
+alter table one.p add n int constraint nk check (n > 0)
+    d_p: 42501 must be owner of table pk
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table p
+alter table one.p drop b
+    d_p: 42501 must be owner of table pk
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table p
+alter table only one.p add constraint c2 check (a < 1000) no inherit
+    d_p d_all d_su: 42P16 cannot add NO INHERIT constraint to partitioned table "p"
+    d_x d_adm: 42501 must be owner of table p
+alter table one.p alter b type varchar
+    d_p: 42501 must be owner of table pk
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table p
+alter table one.p alter b set default 'y'
+    d_p: 42501 must be owner of table pk
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table p
+alter table one.p alter b set not null
+    d_p: 42501 must be owner of table pk
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table p
+alter table one.p alter b set statistics 5
+    d_p: 42501 must be owner of table pk
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table p
+alter table one.p alter b set (n_distinct = 5)
+    d_p d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table p
+alter table one.p alter b set storage external
+    d_p: 42501 must be owner of table pk
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table p
+alter table one.p alter c drop expression
+    d_p: 42501 must be owner of table pk
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table p
+alter table one.p add constraint c2 check (a < 1000)
+    d_p: 42501 must be owner of table pk
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table p
+alter table one.p add constraint c2 not null b
+    d_p: 42501 must be owner of table pk
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table p
+alter table one.p drop constraint ck
+    d_p: 42501 must be owner of table pk
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table p
+alter table one.p add primary key (a)
+    d_p: 42501 must be owner of table pk
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table p
+alter table one.p add unique (a)
+    d_p d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table p
+alter table one.p add foreign key (a) references sc.ref
+    d_p d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table p
+alter table one.p rename b to z
+    d_p: 42501 must be owner of table pk
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table p
+alter table one.p rename constraint ck to z
+    d_p: 42501 must be owner of table pk
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table p
+alter table one.p rename to z
+    d_p d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table p
+create index on one.p(a)
+    d_p d_all d_su: CREATE INDEX
+    d_x d_adm: 42501 must be owner of table p
+create trigger t2 before insert on one.p for each row execute function sc.tf()
+    d_p: 42501 permission denied for table pk
+    d_all d_su: CREATE TRIGGER
+    d_x d_adm: 42501 permission denied for table p
+create trigger t3 before insert on one.p for each statement execute function sc.tf()
+    d_p d_all d_su: CREATE TRIGGER
+    d_x d_adm: 42501 permission denied for table p
+alter table one.i add n int
+    d_p: 42501 must be owner of table ik
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table i
+alter table one.i add n int not null default 3
+    d_p: 42501 must be owner of table ik
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table i
+alter table one.i add n int constraint nk check (n > 0)
+    d_p: 42501 must be owner of table ik
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table i
+alter table one.i drop b
+    d_p: 42501 must be owner of table ik
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table i
+alter table only one.i add constraint c2 check (a < 1000) no inherit
+    d_p d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table i
+alter table one.i alter b type varchar
+    d_p: 42501 must be owner of table ik
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table i
+alter table one.i alter b set default 'y'
+    d_p: 42501 must be owner of table ik
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table i
+alter table one.i alter b set not null
+    d_p: 42501 must be owner of table ik
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table i
+alter table one.i alter b set statistics 5
+    d_p: 42501 must be owner of table ik
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table i
+alter table one.i alter b set (n_distinct = 5)
+    d_p d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table i
+alter table one.i alter b set storage external
+    d_p: 42501 must be owner of table ik
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table i
+alter table one.i alter c drop expression
+    d_p: 42501 must be owner of table ik
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table i
+alter table one.i add constraint c2 check (a < 1000)
+    d_p: 42501 must be owner of table ik
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table i
+alter table one.i add constraint c2 not null b
+    d_p: 42501 must be owner of table ik
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table i
+alter table one.i drop constraint ck
+    d_p: 42501 must be owner of table ik
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table i
+alter table one.i add primary key (a)
+    d_p d_all d_su: 55000 cannot create primary key on column "a"
+    d_x d_adm: 42501 must be owner of table i
+alter table one.i add unique (a)
+    d_p d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table i
+alter table one.i add foreign key (a) references sc.ref
+    d_p d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table i
+alter table one.i rename b to z
+    d_p: 42501 must be owner of table ik
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table i
+alter table one.i rename constraint ck to z
+    d_p: 42501 must be owner of table ik
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table i
+alter table one.i rename to z
+    d_p d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table i
+create index on one.i(a)
+    d_p d_all d_su: CREATE INDEX
+    d_x d_adm: 42501 must be owner of table i
+create trigger t2 before insert on one.i for each row execute function sc.tf()
+    d_p d_all d_su: CREATE TRIGGER
+    d_x d_adm: 42501 permission denied for table i
+create trigger t3 before insert on one.i for each statement execute function sc.tf()
+    d_p d_all d_su: CREATE TRIGGER
+    d_x d_adm: 42501 permission denied for table i
+alter table deep.p add n int
+    d_p: 42501 must be owner of table pg
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table p
+alter table deep.p add n int not null default 3
+    d_p: 42501 must be owner of table pg
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table p
+alter table deep.p add n int constraint nk check (n > 0)
+    d_p: 42501 must be owner of table pg
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table p
+alter table deep.p drop b
+    d_p: 42501 must be owner of table pg
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table p
+alter table only deep.p add constraint c2 check (a < 1000) no inherit
+    d_p d_all d_su: 42P16 cannot add NO INHERIT constraint to partitioned table "p"
+    d_x d_adm: 42501 must be owner of table p
+alter table deep.p alter b type varchar
+    d_p: 42501 must be owner of table pg
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table p
+alter table deep.p alter b set default 'y'
+    d_p: 42501 must be owner of table pg
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table p
+alter table deep.p alter b set not null
+    d_p: 42501 must be owner of table pg
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table p
+alter table deep.p alter b set statistics 5
+    d_p: 42501 must be owner of table pg
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table p
+alter table deep.p alter b set (n_distinct = 5)
+    d_p d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table p
+alter table deep.p alter b set storage external
+    d_p: 42501 must be owner of table pg
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table p
+alter table deep.p alter c drop expression
+    d_p: 42501 must be owner of table pg
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table p
+alter table deep.p add constraint c2 check (a < 1000)
+    d_p: 42501 must be owner of table pg
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table p
+alter table deep.p add constraint c2 not null b
+    d_p: 42501 must be owner of table pg
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table p
+alter table deep.p drop constraint ck
+    d_p: 42501 must be owner of table pg
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table p
+alter table deep.p add primary key (a)
+    d_p: 42501 must be owner of table pg
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table p
+alter table deep.p add unique (a)
+    d_p d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table p
+alter table deep.p add foreign key (a) references sc.ref
+    d_p d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table p
+alter table deep.p rename b to z
+    d_p: 42501 must be owner of table pg
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table p
+alter table deep.p rename constraint ck to z
+    d_p: 42501 must be owner of table pg
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table p
+alter table deep.p rename to z
+    d_p d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table p
+create index on deep.p(a)
+    d_p d_all d_su: CREATE INDEX
+    d_x d_adm: 42501 must be owner of table p
+create trigger t2 before insert on deep.p for each row execute function sc.tf()
+    d_p: 42501 permission denied for table pg
+    d_all d_su: CREATE TRIGGER
+    d_x d_adm: 42501 permission denied for table p
+create trigger t3 before insert on deep.p for each statement execute function sc.tf()
+    d_p d_all d_su: CREATE TRIGGER
+    d_x d_adm: 42501 permission denied for table p
+alter table deep.i add n int
+    d_p: 42501 must be owner of table ig
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table i
+alter table deep.i add n int not null default 3
+    d_p: 42501 must be owner of table ig
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table i
+alter table deep.i add n int constraint nk check (n > 0)
+    d_p: 42501 must be owner of table ig
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table i
+alter table deep.i drop b
+    d_p: 42501 must be owner of table ig
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table i
+alter table only deep.i add constraint c2 check (a < 1000) no inherit
+    d_p d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table i
+alter table deep.i alter b type varchar
+    d_p: 42501 must be owner of table ig
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table i
+alter table deep.i alter b set default 'y'
+    d_p: 42501 must be owner of table ig
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table i
+alter table deep.i alter b set not null
+    d_p: 42501 must be owner of table ig
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table i
+alter table deep.i alter b set statistics 5
+    d_p: 42501 must be owner of table ig
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table i
+alter table deep.i alter b set (n_distinct = 5)
+    d_p d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table i
+alter table deep.i alter b set storage external
+    d_p: 42501 must be owner of table ig
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table i
+alter table deep.i alter c drop expression
+    d_p: 42501 must be owner of table ig
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table i
+alter table deep.i add constraint c2 check (a < 1000)
+    d_p: 42501 must be owner of table ig
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table i
+alter table deep.i add constraint c2 not null b
+    d_p: 42501 must be owner of table ig
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table i
+alter table deep.i drop constraint ck
+    d_p: 42501 must be owner of table ig
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table i
+alter table deep.i add primary key (a)
+    d_p: 42501 must be owner of table ig
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table i
+alter table deep.i add unique (a)
+    d_p d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table i
+alter table deep.i add foreign key (a) references sc.ref
+    d_p d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table i
+alter table deep.i rename b to z
+    d_p: 42501 must be owner of table ig
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table i
+alter table deep.i rename constraint ck to z
+    d_p: 42501 must be owner of table ig
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table i
+alter table deep.i rename to z
+    d_p d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table i
+create index on deep.i(a)
+    d_p d_all d_su: CREATE INDEX
+    d_x d_adm: 42501 must be owner of table i
+create trigger t2 before insert on deep.i for each row execute function sc.tf()
+    d_p d_all d_su: CREATE TRIGGER
+    d_x d_adm: 42501 permission denied for table i
+create trigger t3 before insert on deep.i for each statement execute function sc.tf()
+    d_p d_all d_su: CREATE TRIGGER
+    d_x d_adm: 42501 permission denied for table i
+alter table one.p alter a add generated always as identity
+    d_p d_all d_su: 55000 column "a" of relation "p" must be declared NOT NULL before identity can be added
+    d_x d_adm: 42501 must be owner of table p
+alter table one.i alter a set not null
+    d_p d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table i
+alter table one.i validate constraint nn
+    d_p d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table i
+alter table one.i rename constraint nn to z
+    d_p: 42501 must be owner of table ik
+    d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table i
+alter table one.i alter constraint nn no inherit
+    d_p d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table i
+create or replace trigger tr after insert on one.p for each row execute function sc.tf()
+    d_p: 42501 permission denied for table pk
+    d_all d_su: CREATE TRIGGER
+    d_x d_adm: 42501 permission denied for table p
+alter table one.p attach partition one.x for values from (200) to (300)
+    d_p d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table p
+alter type one.ty add attribute n int cascade
+    d_p: 42501 must be owner of table t
+    d_all d_su: ALTER TYPE
+    d_x d_adm: 42501 must be owner of table ty
+alter type one.ty drop attribute b cascade
+    d_p: 42501 must be owner of table t
+    d_all d_su: ALTER TYPE
+    d_x d_adm: 42501 must be owner of table ty
+alter type one.ty alter attribute b type varchar cascade
+    d_p: 42501 must be owner of table t
+    d_all d_su: ALTER TYPE
+    d_x d_adm: 42501 must be owner of table ty
+alter type one.ty rename attribute b to z cascade
+    d_p: 42501 must be owner of table t
+    d_all d_su: ALTER TYPE
+    d_x d_adm: 42501 must be owner of table ty
+select sc.there('alter table sc.plain set schema %I')
+    d_p d_all: 42501 permission denied for schema pg_temp_N
+    d_x d_adm: 42501 must be owner of table plain
+    d_su: 42P16 cannot create relations in temporary schemas of other sessions
+select sc.there('alter view sc.v set schema %I')
+    d_p d_all: 42501 permission denied for schema pg_temp_N
+    d_x d_adm: 42501 must be owner of view v
+    d_su: 42P16 cannot create relations in temporary schemas of other sessions
+select sc.there('alter sequence sc.sq set schema %I')
+    d_p d_all: 42501 permission denied for schema pg_temp_N
+    d_x d_adm: 42501 must be owner of sequence sq
+    d_su: 42P16 cannot create relations in temporary schemas of other sessions
+select sc.there('alter materialized view sc.mv set schema %I')
+    d_p d_all: 42501 permission denied for schema pg_temp_N
+    d_x d_adm: 42501 must be owner of materialized view mv
+    d_su: 42P16 cannot create relations in temporary schemas of other sessions
+select sc.there('alter type sc.en set schema %I')
+    d_p d_all d_x d_adm: 42501 permission denied for schema pg_temp_N
+    d_su: 0A000 cannot move objects into or out of temporary schemas
+select sc.there('alter domain sc.dm set schema %I')
+    d_p d_all d_x d_adm: 42501 permission denied for schema pg_temp_N
+    d_su: 0A000 cannot move objects into or out of temporary schemas
+select sc.there('alter function sc.f(int) set schema %I')
+    d_p d_all d_x d_adm: 42501 permission denied for schema pg_temp_N
+    d_su: 0A000 cannot move objects into or out of temporary schemas
+select sc.there('create table %I.z(a int)')
+    d_p d_all d_x d_adm: 42501 permission denied for schema pg_temp_N
+    d_su: 42P16 cannot create relations in temporary schemas of other sessions
+select sc.there('create temp table %I.z(a int)')
+    d_p d_all d_x d_adm: 42501 permission denied for schema pg_temp_N
+    d_su: 42P16 cannot create relations in temporary schemas of other sessions
+select sc.there('create view %I.z as select 1')
+    d_p d_all d_x d_adm: 42501 permission denied for schema pg_temp_N
+    d_su: 42P16 cannot create relations in temporary schemas of other sessions
+select sc.there('create function %I.z() returns int language sql return 1')
+    d_p d_all d_x d_adm: 42501 permission denied for schema pg_temp_N
+    d_su: SELECT 1
+select sc.there('create type %I.z as enum ()')
+    d_p d_all d_x d_adm: 42501 permission denied for schema pg_temp_N
+    d_su: SELECT 1
+select sc.there('comment on table %I.kept is ''x''')
+    d_p d_all d_x d_adm: 42501 permission denied for schema pg_temp_N
+    d_su: SELECT 1
+select sc.there('grant select on %I.kept to public')
+    d_p d_all d_x d_adm: 42501 permission denied for schema pg_temp_N
+    d_su: SELECT 1
+alter table sc.plain set schema pg_temp
+    d_p d_all d_su: 0A000 cannot move objects into or out of temporary schemas
+    d_x d_adm: 42501 must be owner of table plain
+alter type sc.en set schema pg_temp
+    d_p d_all d_su: 0A000 cannot move objects into or out of temporary schemas
+    d_x d_adm: 42501 must be owner of type sc.en
+create table pg_temp.z(a int)
+    d_p d_all d_x d_adm d_su: CREATE TABLE
+alter table sc.plain set schema pg_toast
+    d_p d_all: 42501 permission denied for schema pg_toast
+    d_x d_adm: 42501 must be owner of table plain
+    d_su: 0A000 cannot move objects into or out of TOAST schema
+alter type sc.en set schema pg_toast
+    d_p d_all d_x d_adm: 42501 permission denied for schema pg_toast
+    d_su: 0A000 cannot move objects into or out of TOAST schema
+alter type sc.bt set (receive = none)
+    d_p d_all d_x d_adm: 42501 must be superuser to alter a type
+    d_su: ALTER TYPE
+alter type sc.bt set (typmod_in = none, storage = external)
+    d_p d_all d_x d_adm: 42501 must be superuser to alter a type
+    d_su: ALTER TYPE
+alter type sc.bt set (storage = external)
+    d_p d_all d_su: ALTER TYPE
+    d_x d_adm: 42501 must be owner of type sc.bt
+alter type sc.bt set (nono = 1)
+    d_p d_all d_x d_adm d_su: 42601 type attribute "nono" not recognized
+alter type sc.bt set (alignment = int4)
+    d_p d_all d_x d_adm d_su: 42601 type attribute "alignment" cannot be changed
+alter type sc.en set (receive = none)
+    d_p d_all d_x d_adm: 42501 must be superuser to alter a type
+    d_su: 42809 sc.en is not a base type
+alter function sc.f(int) support pg_catalog.text_starts_with_support
+    d_p d_all: 42501 must be superuser to specify a support function
+    d_x d_adm: 42501 must be owner of function sc.f
+    d_su: ALTER FUNCTION
+create function sc.g(int) returns int language sql support pg_catalog.text_starts_with_support return 1
+    d_p d_all d_x d_adm: 42501 must be superuser to specify a support function
+    d_su: CREATE FUNCTION
+create function sc.g(int) returns int language sql support pg_catalog.nono return 1
+    d_p d_all d_x d_adm d_su: 42883 function pg_catalog.nono(internal) does not exist
+create index on nc.t(a)
+    d_p d_all: 42501 permission denied for schema nc
+    d_x d_adm: 42501 must be owner of table t
+    d_su: CREATE INDEX
+alter table nc.t add unique (a)
+    d_p d_all: 42501 permission denied for schema nc
+    d_x d_adm: 42501 must be owner of table t
+    d_su: ALTER TABLE
+alter table nc.t add primary key (a)
+    d_p d_all: 42501 permission denied for schema nc
+    d_x d_adm: 42501 must be owner of table t
+    d_su: ALTER TABLE
+alter table nc.t add exclude (a with =)
+    d_p d_all: 42501 permission denied for schema nc
+    d_x d_adm: 42501 must be owner of table t
+    d_su: ALTER TABLE
+create index on nc.pp(a)
+    d_p d_all: 42501 permission denied for schema nc
+    d_x d_adm: 42501 must be owner of table pp
+    d_su: CREATE INDEX
+alter table nc.t alter b type bigint
+    d_p d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of table t
+reindex table nc.t
+    d_p d_all d_su: REINDEX
+    d_x d_adm: 42501 permission denied for table t
+create transform for sc.en language plpgsql (from sql with function sc.fr(internal))
+    d_p d_all: 42501 must be owner of function sc.fr
+    d_x d_adm: 42501 must be owner of type sc.en
+    d_su: CREATE TRANSFORM
+create transform for sc.en language plpgsql (from sql with function sc.fr2(internal))
+    d_p d_all d_su: CREATE TRANSFORM
+    d_x d_adm: 42501 must be owner of type sc.en
+create transform for sc.en language plpgsql (from sql with function sc.fr3(internal))
+    d_p d_all: 42501 permission denied for function sc.fr3
+    d_x d_adm: 42501 must be owner of type sc.en
+    d_su: CREATE TRANSFORM
+create transform for int language plpgsql (from sql with function sc.fr2(internal))
+    d_p d_all d_x d_adm: 42501 must be owner of type integer
+    d_su: CREATE TRANSFORM
+create constraint trigger ct after insert on sc.plain from sc.other for each row execute function sc.tf()
+    d_p d_all: 42501 permission denied for table other
+    d_x d_adm: 42501 permission denied for table plain
+    d_su: CREATE TRIGGER
+checkpoint
+    d_p d_all d_x: 42501 permission denied to execute CHECKPOINT command
+    d_adm d_su: CHECKPOINT
+! alter database db1 set tablespace pg_default
+    d_p d_all d_x d_adm: 42501 must be owner of database db1
+    d_su: ALTER DATABASE
+! alter database db2 set tablespace pg_default
+    d_p d_all: 42501 permission denied for tablespace pg_default
+    d_x d_adm: 42501 must be owner of database db2
+    d_su: ALTER DATABASE
+! alter database db2 set tablespace nono
+    d_p d_all d_su: 42704 tablespace "nono" does not exist
+    d_x d_adm: 42501 must be owner of database db2
+! alter database db2 set tablespace pg_global
+    d_p d_all: 42501 permission denied for tablespace pg_global
+    d_x d_adm: 42501 must be owner of database db2
+    d_su: 22023 pg_global cannot be used as default tablespace
+! alter database nono set tablespace pg_default
+    d_p d_all d_x d_adm d_su: 3D000 database "nono" does not exist
+! alter database ddl_rights set tablespace pg_default
+    d_p d_all d_x d_adm: 42501 must be owner of database ddl_rights
+    d_su: 55006 cannot change the tablespace of the currently open database
+! drop database db1
+    d_p d_all d_x d_adm: 42501 must be owner of database db1
+    d_su: DROP DATABASE
+! drop database nono
+    d_p d_all d_x d_adm d_su: 3D000 database "nono" does not exist
+drop policy if exists nono on sc.ref
+    d_p d_all d_x d_adm d_su: DROP POLICY
+drop policy nono on sc.ref
+    d_p d_all d_x d_adm d_su: 42704 policy "nono" for table "ref" does not exist
+drop policy po on sc.ref
+    d_p d_all d_su: DROP POLICY
+    d_x d_adm: 42501 must be owner of relation ref
+alter view sc.plain rename to z
+    d_p d_all d_su: 42809 "plain" is not a view
+    d_x d_adm: 42501 must be owner of table plain
+alter sequence sc.plain rename to z
+    d_p d_all d_su: 42809 "plain" is not a sequence
+    d_x d_adm: 42501 must be owner of table plain
+alter materialized view sc.plain rename to z
+    d_p d_all d_su: 42809 "plain" is not a materialized view
+    d_x d_adm: 42501 must be owner of table plain
+alter foreign table sc.plain rename to z
+    d_p d_all d_su: 42809 "plain" is not a foreign table
+    d_x d_adm: 42501 must be owner of table plain
+alter view sc.sq rename to z
+    d_p d_all d_su: 42809 "sq" is not a view
+    d_x d_adm: 42501 must be owner of sequence sq
+alter sequence sc.v rename to z
+    d_p d_all d_su: 42809 "v" is not a sequence
+    d_x d_adm: 42501 must be owner of view v
+alter view sc.mv rename to z
+    d_p d_all d_su: 42809 "mv" is not a view
+    d_x d_adm: 42501 must be owner of materialized view mv
+alter materialized view sc.v rename to z
+    d_p d_all d_su: 42809 "v" is not a materialized view
+    d_x d_adm: 42501 must be owner of view v
+alter table sc.v rename to z
+    d_p d_all d_su: ALTER TABLE
+    d_x d_adm: 42501 must be owner of view v
+alter view sc.plain rename a to z
+    d_p d_all d_su: ALTER VIEW
+    d_x d_adm: 42501 must be owner of table plain
+alter view sc.plain set schema one
+    d_p d_all d_su: 42809 "plain" is not a view
+    d_x d_adm: 42501 must be owner of table plain
+alter sequence sc.plain set schema one
+    d_p d_all d_su: 42809 "plain" is not a sequence
+    d_x d_adm: 42501 must be owner of table plain
+alter domain sc.en rename to z
+    d_p d_all d_su: 42809 sc.en is not a domain
+    d_x d_adm: 42501 must be owner of type sc.en
+alter domain sc.en owner to d_q
+    d_p d_all d_x d_adm d_su: 42809 sc.en is not a domain
+alter domain sc.en set schema one
+    d_p d_all d_x d_adm d_su: 42809 sc.en is not a domain
+drop domain sc.en
+    d_p d_all d_x d_adm d_su: 42809 "sc.en" is not a domain
+comment on domain sc.en is 'x'
+    d_p d_all d_x d_adm d_su: 42809 "sc.en" is not a domain
+comment on domain sc.dm is 'x'
+    d_p d_all d_su: COMMENT
+    d_x d_adm: 42501 must be owner of type sc.dm
+comment on type sc.dm is 'x'
+    d_p d_all d_su: COMMENT
+    d_x d_adm: 42501 must be owner of type sc.dm

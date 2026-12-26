@@ -1,0 +1,256 @@
+> CREATE TABLE a361k_n (id int PRIMARY KEY, g int NOT NULL, v numeric(12,2), f float8, t text, d date) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a361k_n SELECT i, i % 97, (i * 7 % 1000) / 4.0, ((i * 13) % 1000) / 1000.0, 'r' || (i % 31), date '2020-01-01' + (i % 400) FROM generate_series(1, 20000) i
+-- INSERT 0 20000
+
+> CREATE INDEX a361k_n_g ON a361k_n (g)
+-- CREATE INDEX
+
+> VACUUM ANALYZE a361k_n
+-- VACUUM
+
+> CREATE TABLE a361k_m (g int PRIMARY KEY, name text, region int) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a361k_m SELECT i, 'name' || i, i % 5 FROM generate_series(0, 96) i
+-- INSERT 0 97
+
+> VACUUM ANALYZE a361k_m
+-- VACUUM
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> EXPLAIN SELECT n.g, m.name FROM a361k_n n JOIN a361k_m m ON m.g = n.g WHERE m.region < 3 ORDER BY n.g, m.name
+QUERY PLAN:text
+Incremental Sort  (cost=15.89..1065.89 rows=12165 width=10)
+  Sort Key: n.g, m.name
+  Presorted Key: n.g
+  ->  Nested Loop  (cost=0.43..445.04 rows=12165 width=10)
+        ->  Index Scan using a361k_m_pkey on a361k_m m  (cost=0.14..13.84 rows=59 width=10)
+              Filter: (region < 3)
+        ->  Index Only Scan using a361k_n_g on a361k_n n  (cost=0.29..5.25 rows=206 width=4)
+              Index Cond: (g = m.g)
+-- EXPLAIN
+
+> EXPLAIN SELECT n.g, m.name FROM a361k_n n JOIN a361k_m m ON n.g = m.g WHERE m.region < 3 ORDER BY n.g, m.name
+QUERY PLAN:text
+Incremental Sort  (cost=9.38..1023.02 rows=12165 width=10)
+  Sort Key: n.g, m.name
+  Presorted Key: n.g
+  ->  Nested Loop  (cost=0.43..445.04 rows=12165 width=10)
+        ->  Index Scan using a361k_m_pkey on a361k_m m  (cost=0.14..13.84 rows=59 width=10)
+              Filter: (region < 3)
+        ->  Index Only Scan using a361k_n_g on a361k_n n  (cost=0.29..5.25 rows=206 width=4)
+              Index Cond: (g = m.g)
+-- EXPLAIN
+
+> EXPLAIN SELECT n.g, m.name FROM a361k_n n JOIN a361k_m m ON m.g = n.g WHERE m.region < 3 ORDER BY m.g, m.name
+QUERY PLAN:text
+Incremental Sort  (cost=15.89..1065.89 rows=12165 width=14)
+  Sort Key: n.g, m.name
+  Presorted Key: n.g
+  ->  Nested Loop  (cost=0.43..445.04 rows=12165 width=14)
+        ->  Index Scan using a361k_m_pkey on a361k_m m  (cost=0.14..13.84 rows=59 width=10)
+              Filter: (region < 3)
+        ->  Index Only Scan using a361k_n_g on a361k_n n  (cost=0.29..5.25 rows=206 width=4)
+              Index Cond: (g = m.g)
+-- EXPLAIN
+
+> EXPLAIN SELECT n.g, m.name FROM a361k_n n JOIN a361k_m m ON n.g = m.g WHERE m.region < 3 ORDER BY m.g, m.name
+QUERY PLAN:text
+Incremental Sort  (cost=9.38..1023.02 rows=12165 width=14)
+  Sort Key: n.g, m.name
+  Presorted Key: n.g
+  ->  Nested Loop  (cost=0.43..445.04 rows=12165 width=14)
+        ->  Index Scan using a361k_m_pkey on a361k_m m  (cost=0.14..13.84 rows=59 width=10)
+              Filter: (region < 3)
+        ->  Index Only Scan using a361k_n_g on a361k_n n  (cost=0.29..5.25 rows=206 width=4)
+              Index Cond: (g = m.g)
+-- EXPLAIN
+
+> EXPLAIN SELECT n.g, m.name FROM a361k_n n, a361k_m m WHERE m.region < 3 AND m.g = n.g ORDER BY n.g, m.name
+QUERY PLAN:text
+Incremental Sort  (cost=15.89..1065.89 rows=12165 width=10)
+  Sort Key: n.g, m.name
+  Presorted Key: n.g
+  ->  Nested Loop  (cost=0.43..445.04 rows=12165 width=10)
+        ->  Index Scan using a361k_m_pkey on a361k_m m  (cost=0.14..13.84 rows=59 width=10)
+              Filter: (region < 3)
+        ->  Index Only Scan using a361k_n_g on a361k_n n  (cost=0.29..5.25 rows=206 width=4)
+              Index Cond: (g = m.g)
+-- EXPLAIN
+
+> EXPLAIN SELECT n.g, m.name FROM a361k_n n, a361k_m m WHERE n.g = m.g AND m.region < 3 ORDER BY n.g, m.name
+QUERY PLAN:text
+Incremental Sort  (cost=9.38..1023.02 rows=12165 width=10)
+  Sort Key: n.g, m.name
+  Presorted Key: n.g
+  ->  Nested Loop  (cost=0.43..445.04 rows=12165 width=10)
+        ->  Index Scan using a361k_m_pkey on a361k_m m  (cost=0.14..13.84 rows=59 width=10)
+              Filter: (region < 3)
+        ->  Index Only Scan using a361k_n_g on a361k_n n  (cost=0.29..5.25 rows=206 width=4)
+              Index Cond: (g = m.g)
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT n.g, m.name FROM a361k_n n JOIN a361k_m m ON m.g = n.g ORDER BY m.g, n.id
+QUERY PLAN:text
+Sort
+  Sort Key: n.g, n.id
+  ->  Hash Join
+        Hash Cond: (n.g = m.g)
+        ->  Seq Scan on a361k_n n
+        ->  Hash
+              ->  Seq Scan on a361k_m m
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT m.name, n.g FROM a361k_n n JOIN a361k_m m ON m.g = n.g ORDER BY m.g DESC, n.id
+QUERY PLAN:text
+Sort
+  Sort Key: n.g DESC, n.id
+  ->  Hash Join
+        Hash Cond: (n.g = m.g)
+        ->  Seq Scan on a361k_n n
+        ->  Hash
+              ->  Seq Scan on a361k_m m
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT m.g, n.g FROM a361k_n n JOIN a361k_m m ON m.g = n.g ORDER BY n.g, n.id
+QUERY PLAN:text
+Sort
+  Sort Key: m.g, n.id
+  ->  Hash Join
+        Hash Cond: (n.g = m.g)
+        ->  Seq Scan on a361k_n n
+        ->  Hash
+              ->  Seq Scan on a361k_m m
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT n.g, m.g FROM a361k_n n JOIN a361k_m m ON m.g = n.g ORDER BY m.g NULLS FIRST, n.id
+QUERY PLAN:text
+Sort
+  Sort Key: n.g NULLS FIRST, n.id
+  ->  Hash Join
+        Hash Cond: (n.g = m.g)
+        ->  Seq Scan on a361k_n n
+        ->  Hash
+              ->  Seq Scan on a361k_m m
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT m.name FROM a361k_n n JOIN a361k_m m ON m.g = n.g WHERE m.region < 3 ORDER BY n.g, m.name
+QUERY PLAN:text
+Incremental Sort
+  Sort Key: n.g, m.name
+  Presorted Key: n.g
+  ->  Nested Loop
+        ->  Index Scan using a361k_m_pkey on a361k_m m
+              Filter: (region < 3)
+        ->  Index Only Scan using a361k_n_g on a361k_n n
+              Index Cond: (g = m.g)
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT m.name FROM a361k_n n JOIN a361k_m m ON m.g = n.g WHERE m.region < 3 ORDER BY m.g, m.name
+QUERY PLAN:text
+Incremental Sort
+  Sort Key: m.g, m.name
+  Presorted Key: m.g
+  ->  Nested Loop
+        ->  Index Scan using a361k_m_pkey on a361k_m m
+              Filter: (region < 3)
+        ->  Index Only Scan using a361k_n_g on a361k_n n
+              Index Cond: (g = m.g)
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT n.id, m.name FROM a361k_n n LEFT JOIN a361k_m m ON m.g = n.g ORDER BY m.g, n.id
+QUERY PLAN:text
+Sort
+  Sort Key: m.g, n.id
+  ->  Hash Left Join
+        Hash Cond: (n.g = m.g)
+        ->  Seq Scan on a361k_n n
+        ->  Hash
+              ->  Seq Scan on a361k_m m
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT n.g, m.name FROM a361k_n n JOIN a361k_m m ON m.g = n.g + 1 ORDER BY m.g, n.id
+QUERY PLAN:text
+Sort
+  Sort Key: m.g, n.id
+  ->  Hash Join
+        Hash Cond: ((n.g + 1) = m.g)
+        ->  Seq Scan on a361k_n n
+        ->  Hash
+              ->  Seq Scan on a361k_m m
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT n.g, m.name, k.g FROM a361k_n n JOIN a361k_m m ON m.g = n.g JOIN a361k_m k ON k.g = m.g ORDER BY k.g, n.id
+QUERY PLAN:text
+Sort
+  Sort Key: n.g, n.id
+  ->  Hash Join
+        Hash Cond: (n.g = k.g)
+        ->  Seq Scan on a361k_n n
+        ->  Hash
+              ->  Seq Scan on a361k_m k
+-- EXPLAIN
+
+> SELECT n.g, m.name FROM a361k_n n JOIN a361k_m m ON m.g = n.g WHERE n.id < 200 ORDER BY m.g DESC, n.id LIMIT 4
+g:int4 | name:text
+96 | name96
+96 | name96
+95 | name95
+95 | name95
+-- SELECT 4
+
+> SET enable_hashagg = off
+-- SET
+
+> EXPLAIN SELECT DISTINCT n.g, m.name FROM a361k_n n JOIN a361k_m m ON m.g = n.g WHERE m.region < 3
+QUERY PLAN:text
+Unique  (cost=15.89..1126.72 rows=5723 width=10)
+  ->  Incremental Sort  (cost=15.89..1065.89 rows=12165 width=10)
+        Sort Key: n.g, m.name
+        Presorted Key: n.g
+        ->  Nested Loop  (cost=0.43..445.04 rows=12165 width=10)
+              ->  Index Scan using a361k_m_pkey on a361k_m m  (cost=0.14..13.84 rows=59 width=10)
+                    Filter: (region < 3)
+              ->  Index Only Scan using a361k_n_g on a361k_n n  (cost=0.29..5.25 rows=206 width=4)
+                    Index Cond: (g = m.g)
+-- EXPLAIN
+
+> EXPLAIN SELECT DISTINCT n.g, m.name FROM a361k_n n JOIN a361k_m m ON n.g = m.g WHERE m.region < 3
+QUERY PLAN:text
+Unique  (cost=9.38..1083.85 rows=5723 width=10)
+  ->  Incremental Sort  (cost=9.38..1023.02 rows=12165 width=10)
+        Sort Key: n.g, m.name
+        Presorted Key: n.g
+        ->  Nested Loop  (cost=0.43..445.04 rows=12165 width=10)
+              ->  Index Scan using a361k_m_pkey on a361k_m m  (cost=0.14..13.84 rows=59 width=10)
+                    Filter: (region < 3)
+              ->  Index Only Scan using a361k_n_g on a361k_n n  (cost=0.29..5.25 rows=206 width=4)
+                    Index Cond: (g = m.g)
+-- EXPLAIN
+
+> EXPLAIN SELECT DISTINCT m.g, m.name FROM a361k_n n JOIN a361k_m m ON m.g = n.g WHERE m.region < 3
+QUERY PLAN:text
+Unique  (cost=15.89..1126.72 rows=59 width=10)
+  ->  Incremental Sort  (cost=15.89..1065.89 rows=12165 width=10)
+        Sort Key: m.g, m.name
+        Presorted Key: m.g
+        ->  Nested Loop  (cost=0.43..445.04 rows=12165 width=10)
+              ->  Index Scan using a361k_m_pkey on a361k_m m  (cost=0.14..13.84 rows=59 width=10)
+                    Filter: (region < 3)
+              ->  Index Only Scan using a361k_n_g on a361k_n n  (cost=0.29..5.25 rows=206 width=4)
+                    Index Cond: (g = m.g)
+-- EXPLAIN
+
+> RESET enable_hashagg
+-- RESET
+
+> RESET max_parallel_workers_per_gather
+-- RESET
+
+> DROP TABLE a361k_n, a361k_m
+-- DROP TABLE
+

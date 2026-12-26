@@ -1,0 +1,1202 @@
+== no rights | ALTER TABLE t RENAME TO tt
+s1: BEGIN
+  s1 <- ok
+s1: SELECT count(a) FROM t WHERE a = 5
+  s1 <- 0
+s2@rvp: SET lock_timeout='100ms'
+  s2 <- ok
+s2@rvp: +ALTER TABLE t RENAME TO tt
+  s2 <- ERR 42501 must be owner of table t
+LK s1 t: AccessShare
+s1: COMMIT
+  s1 <- ok
+F1= i|rvo|public ; mv|rvo|public ; q|rvo|public ; t|rvo|public ; v|rvo|public
+== no rights | ALTER TABLE t RENAME a TO aa
+s1: BEGIN
+  s1 <- ok
+s1: SELECT count(a) FROM t WHERE a = 5
+  s1 <- 0
+s2@rvp: SET lock_timeout='100ms'
+  s2 <- ok
+s2@rvp: +ALTER TABLE t RENAME a TO aa
+  s2 <- ERR 42501 must be owner of table t
+LK s1 t: AccessShare
+s1: COMMIT
+  s1 <- ok
+F1
+== no rights | ALTER TABLE t RENAME CONSTRAINT ck TO ck2
+s1: BEGIN
+  s1 <- ok
+s1: SELECT count(a) FROM t WHERE a = 5
+  s1 <- 0
+s2@rvp: SET lock_timeout='100ms'
+  s2 <- ok
+s2@rvp: +ALTER TABLE t RENAME CONSTRAINT ck TO ck2
+  s2 <- ERR 42501 must be owner of table t
+LK s1 t: AccessShare
+s1: COMMIT
+  s1 <- ok
+F1
+== no rights | ALTER TABLE t SET SCHEMA s1
+s1: BEGIN
+  s1 <- ok
+s1: SELECT count(a) FROM t WHERE a = 5
+  s1 <- 0
+s2@rvp: SET lock_timeout='100ms'
+  s2 <- ok
+s2@rvp: +ALTER TABLE t SET SCHEMA s1
+  s2 <- ERR 42501 must be owner of table t
+LK s1 t: AccessShare
+s1: COMMIT
+  s1 <- ok
+F1
+== no rights | ALTER TABLE t ADD c int
+s1: BEGIN
+  s1 <- ok
+s1: SELECT count(a) FROM t WHERE a = 5
+  s1 <- 0
+s2@rvp: SET lock_timeout='100ms'
+  s2 <- ok
+s2@rvp: +ALTER TABLE t ADD c int
+  s2 <- ERR 42501 must be owner of table t
+LK s1 t: AccessShare
+s1: COMMIT
+  s1 <- ok
+F1
+== no rights | ALTER TABLE t OWNER TO rvo
+s1: BEGIN
+  s1 <- ok
+s1: SELECT count(a) FROM t WHERE a = 5
+  s1 <- 0
+s2@rvp: SET lock_timeout='100ms'
+  s2 <- ok
+s2@rvp: +ALTER TABLE t OWNER TO rvo
+  s2 <- ERR 42501 must be owner of table t
+LK s1 t: AccessShare
+s1: COMMIT
+  s1 <- ok
+F1
+== no rights | DROP TABLE t
+s1: BEGIN
+  s1 <- ok
+s1: SELECT count(a) FROM t WHERE a = 5
+  s1 <- 0
+s2@rvp: SET lock_timeout='100ms'
+  s2 <- ok
+s2@rvp: +DROP TABLE t
+  s2 <- ERR 42501 must be owner of table t
+LK s1 t: AccessShare
+s1: COMMIT
+  s1 <- ok
+F1
+== no rights | TRUNCATE t
+s1: BEGIN
+  s1 <- ok
+s1: SELECT count(a) FROM t WHERE a = 5
+  s1 <- 0
+s2@rvp: SET lock_timeout='100ms'
+  s2 <- ok
+s2@rvp: +TRUNCATE t
+  s2 <- ERR 42501 permission denied for table t
+LK s1 t: AccessShare
+s1: COMMIT
+  s1 <- ok
+F1
+== no rights | CREATE INDEX ON t(d)
+s1: BEGIN
+  s1 <- ok
+s1: SELECT count(a) FROM t WHERE a = 5
+  s1 <- 0
+s2@rvp: SET lock_timeout='100ms'
+  s2 <- ok
+s2@rvp: +CREATE INDEX ON t(d)
+  s2 <- ERR 42501 must be owner of table t
+LK s1 t: AccessShare
+s1: COMMIT
+  s1 <- ok
+F1
+== no rights | DROP INDEX i
+s1: BEGIN
+  s1 <- ok
+s1: SELECT count(a) FROM t WHERE a = 5
+  s1 <- 0
+s2@rvp: SET lock_timeout='100ms'
+  s2 <- ok
+s2@rvp: +DROP INDEX i
+  s2 <- ERR 42501 must be owner of index i
+LK s1 t: AccessShare
+s1: COMMIT
+  s1 <- ok
+F1
+== no rights | ALTER INDEX i RENAME TO ii
+s1: BEGIN
+  s1 <- ok
+s1: SELECT count(a) FROM t WHERE a = 5
+  s1 <- 0
+s2@rvp: SET lock_timeout='100ms'
+  s2 <- ok
+s2@rvp: +ALTER INDEX i RENAME TO ii
+  s2 <- ERR 42501 must be owner of index i
+LK s1 t: AccessShare
+s1: COMMIT
+  s1 <- ok
+F1
+== no rights | ALTER INDEX i SET (fillfactor=50)
+s1: BEGIN
+  s1 <- ok
+s1: SELECT count(a) FROM t WHERE a = 5
+  s1 <- 0
+s2@rvp: SET lock_timeout='100ms'
+  s2 <- ok
+s2@rvp: +ALTER INDEX i SET (fillfactor=50)
+  s2 <- ERR 42501 must be owner of index i
+LK s1 t: AccessShare
+s1: COMMIT
+  s1 <- ok
+F1
+== no rights | REINDEX TABLE t
+s1: BEGIN
+  s1 <- ok
+s1: SELECT count(a) FROM t WHERE a = 5
+  s1 <- 0
+s2@rvp: SET lock_timeout='100ms'
+  s2 <- ok
+s2@rvp: +REINDEX TABLE t
+  s2 <- ERR 42501 permission denied for table t
+LK s1 t: AccessShare
+s1: COMMIT
+  s1 <- ok
+F1
+== no rights | REINDEX INDEX i
+s1: BEGIN
+  s1 <- ok
+s1: SELECT count(a) FROM t WHERE a = 5
+  s1 <- 0
+s2@rvp: SET lock_timeout='100ms'
+  s2 <- ok
+s2@rvp: +REINDEX INDEX i
+  s2 <- ERR 42501 permission denied for index i
+LK s1 t: AccessShare
+s1: COMMIT
+  s1 <- ok
+F1
+== no rights | CLUSTER t USING i
+s1: BEGIN
+  s1 <- ok
+s1: SELECT count(a) FROM t WHERE a = 5
+  s1 <- 0
+s2@rvp: SET lock_timeout='100ms'
+  s2 <- ok
+s2@rvp: +CLUSTER t USING i
+  s2 <- ERR 42501 permission denied for table t
+LK s1 t: AccessShare
+s1: COMMIT
+  s1 <- ok
+F1
+== no rights | CREATE POLICY p2 ON t
+s1: BEGIN
+  s1 <- ok
+s1: SELECT count(a) FROM t WHERE a = 5
+  s1 <- 0
+s2@rvp: SET lock_timeout='100ms'
+  s2 <- ok
+s2@rvp: +CREATE POLICY p2 ON t
+  s2 <- ERR 42501 must be owner of table t
+LK s1 t: AccessShare
+s1: COMMIT
+  s1 <- ok
+F1
+== no rights | ALTER POLICY po ON t USING (false)
+s1: BEGIN
+  s1 <- ok
+s1: SELECT count(a) FROM t WHERE a = 5
+  s1 <- 0
+s2@rvp: SET lock_timeout='100ms'
+  s2 <- ok
+s2@rvp: +ALTER POLICY po ON t USING (false)
+  s2 <- ERR 42501 must be owner of table t
+LK s1 t: AccessShare
+s1: COMMIT
+  s1 <- ok
+F1
+== no rights | ALTER POLICY po ON t RENAME TO pz
+s1: BEGIN
+  s1 <- ok
+s1: SELECT count(a) FROM t WHERE a = 5
+  s1 <- 0
+s2@rvp: SET lock_timeout='100ms'
+  s2 <- ok
+s2@rvp: +ALTER POLICY po ON t RENAME TO pz
+  s2 <- ERR 42501 must be owner of table t
+LK s1 t: AccessShare
+s1: COMMIT
+  s1 <- ok
+F1
+== no rights | DROP POLICY po ON t
+s1: BEGIN
+  s1 <- ok
+s1: SELECT count(a) FROM t WHERE a = 5
+  s1 <- 0
+s2@rvp: SET lock_timeout='100ms'
+  s2 <- ok
+s2@rvp: +DROP POLICY po ON t
+  s2 <- ERR 42501 must be owner of relation t
+LK s1 t: AccessShare
+s1: COMMIT
+  s1 <- ok
+F1
+== no rights | CREATE RULE r2 AS ON DELETE TO t DO ALSO NOTHING
+s1: BEGIN
+  s1 <- ok
+s1: SELECT count(a) FROM t WHERE a = 5
+  s1 <- 0
+s2@rvp: SET lock_timeout='100ms'
+  s2 <- ok
+s2@rvp: +CREATE RULE r2 AS ON DELETE TO t DO ALSO NOTHING
+  s2 <- ERR 55P03 canceling statement due to lock timeout
+LK s1 t: AccessShare
+s1: COMMIT
+  s1 <- ok
+F1
+== no rights | ALTER RULE ru ON t RENAME TO rz
+s1: BEGIN
+  s1 <- ok
+s1: SELECT count(a) FROM t WHERE a = 5
+  s1 <- 0
+s2@rvp: SET lock_timeout='100ms'
+  s2 <- ok
+s2@rvp: +ALTER RULE ru ON t RENAME TO rz
+  s2 <- ERR 42501 must be owner of table t
+LK s1 t: AccessShare
+s1: COMMIT
+  s1 <- ok
+F1
+== no rights | DROP RULE ru ON t
+s1: BEGIN
+  s1 <- ok
+s1: SELECT count(a) FROM t WHERE a = 5
+  s1 <- 0
+s2@rvp: SET lock_timeout='100ms'
+  s2 <- ok
+s2@rvp: +DROP RULE ru ON t
+  s2 <- ERR 42501 must be owner of relation t
+LK s1 t: AccessShare
+s1: COMMIT
+  s1 <- ok
+F1
+== no rights | ALTER TRIGGER tg ON t RENAME TO tz
+s1: BEGIN
+  s1 <- ok
+s1: SELECT count(a) FROM t WHERE a = 5
+  s1 <- 0
+s2@rvp: SET lock_timeout='100ms'
+  s2 <- ok
+s2@rvp: +ALTER TRIGGER tg ON t RENAME TO tz
+  s2 <- ERR 42501 must be owner of table t
+LK s1 t: AccessShare
+s1: COMMIT
+  s1 <- ok
+F1
+== no rights | DROP TRIGGER tg ON t
+s1: BEGIN
+  s1 <- ok
+s1: SELECT count(a) FROM t WHERE a = 5
+  s1 <- 0
+s2@rvp: SET lock_timeout='100ms'
+  s2 <- ok
+s2@rvp: +DROP TRIGGER tg ON t
+  s2 <- ERR 42501 must be owner of relation t
+LK s1 t: AccessShare
+s1: COMMIT
+  s1 <- ok
+F1
+== no rights | CREATE TRIGGER g2 AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION tf()
+s1: BEGIN
+  s1 <- ok
+s1: SELECT count(a) FROM t WHERE a = 5
+  s1 <- 0
+s2@rvp: SET lock_timeout='100ms'
+  s2 <- ok
+s2@rvp: +CREATE TRIGGER g2 AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION tf()
+  s2 <- ERR 42501 permission denied for table t
+LK s1 t: AccessShare
+s1: COMMIT
+  s1 <- ok
+F1
+== no rights | CREATE STATISTICS st ON a, b FROM t
+s1: BEGIN
+  s1 <- ok
+s1: SELECT count(a) FROM t WHERE a = 5
+  s1 <- 0
+s2@rvp: SET lock_timeout='100ms'
+  s2 <- ok
+s2@rvp: +CREATE STATISTICS st ON a, b FROM t
+  s2 <- ERR 42501 must be owner of table t
+LK s1 t: AccessShare
+s1: COMMIT
+  s1 <- ok
+F1
+== no rights | COMMENT ON TABLE t IS 'c'
+s1: BEGIN
+  s1 <- ok
+s1: SELECT count(a) FROM t WHERE a = 5
+  s1 <- 0
+s2@rvp: SET lock_timeout='100ms'
+  s2 <- ok
+s2@rvp: +COMMENT ON TABLE t IS 'c'
+  s2 <- ERR 42501 must be owner of table t
+LK s1 t: AccessShare
+s1: COMMIT
+  s1 <- ok
+F1
+== no rights | COMMENT ON COLUMN t.a IS 'c'
+s1: BEGIN
+  s1 <- ok
+s1: SELECT count(a) FROM t WHERE a = 5
+  s1 <- 0
+s2@rvp: SET lock_timeout='100ms'
+  s2 <- ok
+s2@rvp: +COMMENT ON COLUMN t.a IS 'c'
+  s2 <- ERR 42501 must be owner of relation t
+LK s1 t: AccessShare
+s1: COMMIT
+  s1 <- ok
+F1
+== no rights | COMMENT ON POLICY po ON t IS 'c'
+s1: BEGIN
+  s1 <- ok
+s1: SELECT count(a) FROM t WHERE a = 5
+  s1 <- 0
+s2@rvp: SET lock_timeout='100ms'
+  s2 <- ok
+s2@rvp: +COMMENT ON POLICY po ON t IS 'c'
+  s2 <- ERR 42501 must be owner of relation t
+LK s1 t: AccessShare
+s1: COMMIT
+  s1 <- ok
+F1
+== no rights | COMMENT ON CONSTRAINT ck ON t IS 'c'
+s1: BEGIN
+  s1 <- ok
+s1: SELECT count(a) FROM t WHERE a = 5
+  s1 <- 0
+s2@rvp: SET lock_timeout='100ms'
+  s2 <- ok
+s2@rvp: +COMMENT ON CONSTRAINT ck ON t IS 'c'
+  s2 <- ERR 42501 must be owner of relation t
+LK s1 t: AccessShare
+s1: COMMIT
+  s1 <- ok
+F1
+== no rights | LOCK TABLE t
+s1: BEGIN
+  s1 <- ok
+s1: SELECT count(a) FROM t WHERE a = 5
+  s1 <- 0
+s2@rvp: SET lock_timeout='100ms'
+  s2 <- ok
+s2@rvp: +LOCK TABLE t
+  s2 <- ERR 25P01 LOCK TABLE can only be used in transaction blocks
+LK s1 t: AccessShare
+s1: COMMIT
+  s1 <- ok
+F1
+== no rights | LOCK TABLE t IN ACCESS SHARE MODE
+s1: BEGIN
+  s1 <- ok
+s1: SELECT count(a) FROM t WHERE a = 5
+  s1 <- 0
+s2@rvp: SET lock_timeout='100ms'
+  s2 <- ok
+s2@rvp: +LOCK TABLE t IN ACCESS SHARE MODE
+  s2 <- ERR 25P01 LOCK TABLE can only be used in transaction blocks
+LK s1 t: AccessShare
+s1: COMMIT
+  s1 <- ok
+F1
+== no rights | CREATE TABLE tc() INHERITS (t)
+s1: BEGIN
+  s1 <- ok
+s1: SELECT count(a) FROM t WHERE a = 5
+  s1 <- 0
+s2@rvp: SET lock_timeout='100ms'
+  s2 <- ok
+s2@rvp: +CREATE TABLE tc() INHERITS (t)
+  s2 <- ERR 42501 must be owner of table t
+LK s1 t: AccessShare
+s1: COMMIT
+  s1 <- ok
+F1
+== no rights | CREATE TABLE lk(LIKE t)
+s1: BEGIN
+  s1 <- ok
+s1: SELECT count(a) FROM t WHERE a = 5
+  s1 <- 0
+s2@rvp: SET lock_timeout='100ms'
+  s2 <- ok
+s2@rvp: +CREATE TABLE lk(LIKE t)
+  s2 <- ERR 42501 permission denied for table t
+LK s1 t: AccessShare
+s1: COMMIT
+  s1 <- ok
+F1
+== no rights | CREATE VIEW nv AS SELECT a FROM t
+s1: BEGIN
+  s1 <- ok
+s1: SELECT count(a) FROM t WHERE a = 5
+  s1 <- 0
+s2@rvp: SET lock_timeout='100ms'
+  s2 <- ok
+s2@rvp: +CREATE VIEW nv AS SELECT a FROM t
+  s2 <- ok
+LK s1 t: AccessShare
+s1: COMMIT
+  s1 <- ok
+F1
+== no rights | CREATE TABLE fk(x int REFERENCES t)
+s1: BEGIN
+  s1 <- ok
+s1: SELECT count(a) FROM t WHERE a = 5
+  s1 <- 0
+s2@rvp: SET lock_timeout='100ms'
+  s2 <- ok
+s2@rvp: +CREATE TABLE fk(x int REFERENCES t)
+  s2 <- ERR 42501 permission denied for table t
+LK s1 t: AccessShare
+s1: COMMIT
+  s1 <- ok
+F1
+== no rights | ALTER SEQUENCE q INCREMENT 2
+s1: BEGIN
+  s1 <- ok
+s1: SELECT nextval('q')
+  s1 <- 1
+s2@rvp: SET lock_timeout='100ms'
+  s2 <- ok
+s2@rvp: +ALTER SEQUENCE q INCREMENT 2
+  s2 <- ERR 42501 must be owner of sequence q
+LK s1 q: RowExclusive
+s1: COMMIT
+  s1 <- ok
+F1
+== no rights | ALTER SEQUENCE q RENAME TO q2
+s1: BEGIN
+  s1 <- ok
+s1: SELECT nextval('q')
+  s1 <- 1
+s2@rvp: SET lock_timeout='100ms'
+  s2 <- ok
+s2@rvp: +ALTER SEQUENCE q RENAME TO q2
+  s2 <- ERR 42501 must be owner of sequence q
+LK s1 q: RowExclusive
+s1: COMMIT
+  s1 <- ok
+F1
+== no rights | ALTER SEQUENCE q OWNER TO rvo
+s1: BEGIN
+  s1 <- ok
+s1: SELECT nextval('q')
+  s1 <- 1
+s2@rvp: SET lock_timeout='100ms'
+  s2 <- ok
+s2@rvp: +ALTER SEQUENCE q OWNER TO rvo
+  s2 <- ERR 42501 must be owner of sequence q
+LK s1 q: RowExclusive
+s1: COMMIT
+  s1 <- ok
+F1
+== no rights | DROP SEQUENCE q
+s1: BEGIN
+  s1 <- ok
+s1: SELECT nextval('q')
+  s1 <- 1
+s2@rvp: SET lock_timeout='100ms'
+  s2 <- ok
+s2@rvp: +DROP SEQUENCE q
+  s2 <- ERR 42501 must be owner of sequence q
+LK s1 q: RowExclusive
+s1: COMMIT
+  s1 <- ok
+F1
+== no rights | CREATE OR REPLACE VIEW v AS SELECT 2 AS a
+s1: BEGIN
+  s1 <- ok
+s1: SELECT count(a) FROM v WHERE a = 5
+  s1 <- 0
+s2@rvp: SET lock_timeout='100ms'
+  s2 <- ok
+s2@rvp: +CREATE OR REPLACE VIEW v AS SELECT 2 AS a
+  s2 <- ERR 42501 must be owner of view v
+LK s1 v: AccessShare
+s1: COMMIT
+  s1 <- ok
+F1
+== no rights | ALTER VIEW v RENAME TO v2
+s1: BEGIN
+  s1 <- ok
+s1: SELECT count(a) FROM v WHERE a = 5
+  s1 <- 0
+s2@rvp: SET lock_timeout='100ms'
+  s2 <- ok
+s2@rvp: +ALTER VIEW v RENAME TO v2
+  s2 <- ERR 42501 must be owner of view v
+LK s1 v: AccessShare
+s1: COMMIT
+  s1 <- ok
+F1
+== no rights | ALTER VIEW v SET (security_barrier=true)
+s1: BEGIN
+  s1 <- ok
+s1: SELECT count(a) FROM v WHERE a = 5
+  s1 <- 0
+s2@rvp: SET lock_timeout='100ms'
+  s2 <- ok
+s2@rvp: +ALTER VIEW v SET (security_barrier=true)
+  s2 <- ERR 42501 must be owner of view v
+LK s1 v: AccessShare
+s1: COMMIT
+  s1 <- ok
+F1
+== no rights | DROP VIEW v
+s1: BEGIN
+  s1 <- ok
+s1: SELECT count(a) FROM v WHERE a = 5
+  s1 <- 0
+s2@rvp: SET lock_timeout='100ms'
+  s2 <- ok
+s2@rvp: +DROP VIEW v
+  s2 <- ERR 42501 must be owner of view v
+LK s1 v: AccessShare
+s1: COMMIT
+  s1 <- ok
+F1
+== no rights | REFRESH MATERIALIZED VIEW mv
+s1: BEGIN
+  s1 <- ok
+s1: SELECT count(a) FROM mv WHERE a = 5
+  s1 <- 0
+s2@rvp: SET lock_timeout='100ms'
+  s2 <- ok
+s2@rvp: +REFRESH MATERIALIZED VIEW mv
+  s2 <- ERR 42501 permission denied for materialized view mv
+LK s1 mv: AccessShare
+s1: COMMIT
+  s1 <- ok
+F1
+== no rights | DROP MATERIALIZED VIEW mv
+s1: BEGIN
+  s1 <- ok
+s1: SELECT count(a) FROM mv WHERE a = 5
+  s1 <- 0
+s2@rvp: SET lock_timeout='100ms'
+  s2 <- ok
+s2@rvp: +DROP MATERIALIZED VIEW mv
+  s2 <- ERR 42501 must be owner of materialized view mv
+LK s1 mv: AccessShare
+s1: COMMIT
+  s1 <- ok
+F1
+== no rights | ALTER MATERIALIZED VIEW mv SET (fillfactor=50)
+s1: BEGIN
+  s1 <- ok
+s1: SELECT count(a) FROM mv WHERE a = 5
+  s1 <- 0
+s2@rvp: SET lock_timeout='100ms'
+  s2 <- ok
+s2@rvp: +ALTER MATERIALIZED VIEW mv SET (fillfactor=50)
+  s2 <- ERR 42501 must be owner of materialized view mv
+LK s1 mv: AccessShare
+s1: COMMIT
+  s1 <- ok
+F1
+== owner lost | ALTER TABLE t RENAME TO tt
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t OWNER TO rvp
+  s1 <- ok
+s2@rvo: ALTER TABLE t RENAME TO tt
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42501 must be owner of table t
+F2= i|rvp|public ; mv|rvo|public ; q|rvo|public ; t|rvp|public ; v|rvo|public
+== owner lost | ALTER TABLE t RENAME a TO aa
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t OWNER TO rvp
+  s1 <- ok
+s2@rvo: ALTER TABLE t RENAME a TO aa
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42501 must be owner of table t
+F2
+== owner lost | ALTER TABLE t RENAME CONSTRAINT ck TO ck2
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t OWNER TO rvp
+  s1 <- ok
+s2@rvo: ALTER TABLE t RENAME CONSTRAINT ck TO ck2
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42501 must be owner of table t
+F2
+== owner lost | ALTER TABLE t SET SCHEMA s1
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t OWNER TO rvp
+  s1 <- ok
+s2@rvo: ALTER TABLE t SET SCHEMA s1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42501 must be owner of table t
+F2
+== owner lost | ALTER TABLE t ADD c int
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t OWNER TO rvp
+  s1 <- ok
+s2@rvo: ALTER TABLE t ADD c int
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42501 must be owner of table t
+F2
+== owner lost | ALTER TABLE t OWNER TO rvo
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t OWNER TO rvp
+  s1 <- ok
+s2@rvo: ALTER TABLE t OWNER TO rvo
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42501 must be owner of table t
+F2
+== owner lost | DROP TABLE t
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t OWNER TO rvp
+  s1 <- ok
+s2@rvo: DROP TABLE t
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42501 must be owner of table t
+F2
+== owner lost | TRUNCATE t
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t OWNER TO rvp
+  s1 <- ok
+s2@rvo: TRUNCATE t
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42501 permission denied for table t
+F2
+== owner lost | CREATE INDEX ON t(d)
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t OWNER TO rvp
+  s1 <- ok
+s2@rvo: CREATE INDEX ON t(d)
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42501 must be owner of table t
+F2
+== owner lost | DROP INDEX i
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t OWNER TO rvp
+  s1 <- ok
+s2@rvo: DROP INDEX i
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42501 must be owner of index i
+F2
+== owner lost | ALTER INDEX i RENAME TO ii
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t OWNER TO rvp
+  s1 <- ok
+s2@rvo: ALTER INDEX i RENAME TO ii
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42501 must be owner of index i
+F2
+== owner lost | ALTER INDEX i SET (fillfactor=50)
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t OWNER TO rvp
+  s1 <- ok
+s2@rvo: ALTER INDEX i SET (fillfactor=50)
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42501 must be owner of index i
+F2
+== owner lost | REINDEX TABLE t
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t OWNER TO rvp
+  s1 <- ok
+s2@rvo: REINDEX TABLE t
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42501 permission denied for table t
+F2
+== owner lost | REINDEX INDEX i
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t OWNER TO rvp
+  s1 <- ok
+s2@rvo: REINDEX INDEX i
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42501 permission denied for index i
+F2
+== owner lost | CLUSTER t USING i
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t OWNER TO rvp
+  s1 <- ok
+s2@rvo: CLUSTER t USING i
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42501 permission denied for table t
+F2
+== owner lost | CREATE POLICY p2 ON t
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t OWNER TO rvp
+  s1 <- ok
+s2@rvo: CREATE POLICY p2 ON t
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42501 must be owner of table t
+F2
+== owner lost | ALTER POLICY po ON t USING (false)
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t OWNER TO rvp
+  s1 <- ok
+s2@rvo: ALTER POLICY po ON t USING (false)
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42501 must be owner of table t
+F2
+== owner lost | ALTER POLICY po ON t RENAME TO pz
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t OWNER TO rvp
+  s1 <- ok
+s2@rvo: ALTER POLICY po ON t RENAME TO pz
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42501 must be owner of table t
+F2
+== owner lost | DROP POLICY po ON t
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t OWNER TO rvp
+  s1 <- ok
+s2@rvo: DROP POLICY po ON t
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42501 must be owner of relation t
+F2
+== owner lost | CREATE RULE r2 AS ON DELETE TO t DO ALSO NOTHING
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t OWNER TO rvp
+  s1 <- ok
+s2@rvo: CREATE RULE r2 AS ON DELETE TO t DO ALSO NOTHING
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42501 must be owner of table t
+F2
+== owner lost | ALTER RULE ru ON t RENAME TO rz
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t OWNER TO rvp
+  s1 <- ok
+s2@rvo: ALTER RULE ru ON t RENAME TO rz
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42501 must be owner of table t
+F2
+== owner lost | DROP RULE ru ON t
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t OWNER TO rvp
+  s1 <- ok
+s2@rvo: DROP RULE ru ON t
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42501 must be owner of relation t
+F2
+== owner lost | ALTER TRIGGER tg ON t RENAME TO tz
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t OWNER TO rvp
+  s1 <- ok
+s2@rvo: ALTER TRIGGER tg ON t RENAME TO tz
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42501 must be owner of table t
+F2
+== owner lost | DROP TRIGGER tg ON t
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t OWNER TO rvp
+  s1 <- ok
+s2@rvo: DROP TRIGGER tg ON t
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42501 must be owner of relation t
+F2
+== owner lost | CREATE TRIGGER g2 AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION tf()
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t OWNER TO rvp
+  s1 <- ok
+s2@rvo: CREATE TRIGGER g2 AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION tf()
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42501 permission denied for table t
+F2
+== owner lost | CREATE STATISTICS st ON a, b FROM t
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t OWNER TO rvp
+  s1 <- ok
+s2@rvo: CREATE STATISTICS st ON a, b FROM t
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42501 must be owner of table t
+F2
+== owner lost | COMMENT ON TABLE t IS 'c'
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t OWNER TO rvp
+  s1 <- ok
+s2@rvo: COMMENT ON TABLE t IS 'c'
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42501 must be owner of table t
+F2
+== owner lost | COMMENT ON COLUMN t.a IS 'c'
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t OWNER TO rvp
+  s1 <- ok
+s2@rvo: COMMENT ON COLUMN t.a IS 'c'
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42501 must be owner of relation t
+F2
+== owner lost | COMMENT ON POLICY po ON t IS 'c'
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t OWNER TO rvp
+  s1 <- ok
+s2@rvo: COMMENT ON POLICY po ON t IS 'c'
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42501 must be owner of relation t
+F2
+== owner lost | COMMENT ON CONSTRAINT ck ON t IS 'c'
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t OWNER TO rvp
+  s1 <- ok
+s2@rvo: COMMENT ON CONSTRAINT ck ON t IS 'c'
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42501 must be owner of relation t
+F2
+== owner lost | LOCK TABLE t
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t OWNER TO rvp
+  s1 <- ok
+s2@rvo: LOCK TABLE t
+  s2 <- ERR 25P01 LOCK TABLE can only be used in transaction blocks
+s1: COMMIT
+  s1 <- ok
+F2
+== owner lost | LOCK TABLE t IN ACCESS SHARE MODE
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t OWNER TO rvp
+  s1 <- ok
+s2@rvo: LOCK TABLE t IN ACCESS SHARE MODE
+  s2 <- ERR 25P01 LOCK TABLE can only be used in transaction blocks
+s1: COMMIT
+  s1 <- ok
+F2
+== owner lost | CREATE TABLE tc() INHERITS (t)
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t OWNER TO rvp
+  s1 <- ok
+s2@rvo: CREATE TABLE tc() INHERITS (t)
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42501 must be owner of table t
+F2
+== owner lost | CREATE TABLE lk(LIKE t)
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t OWNER TO rvp
+  s1 <- ok
+s2@rvo: CREATE TABLE lk(LIKE t)
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42501 permission denied for table t
+F2
+== owner lost | CREATE VIEW nv AS SELECT a FROM t
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t OWNER TO rvp
+  s1 <- ok
+s2@rvo: CREATE VIEW nv AS SELECT a FROM t
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F2
+== owner lost | CREATE TABLE fk(x int REFERENCES t)
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t OWNER TO rvp
+  s1 <- ok
+s2@rvo: CREATE TABLE fk(x int REFERENCES t)
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42501 permission denied for table t
+F2
+== owner lost | ALTER SEQUENCE q INCREMENT 2
+s1: BEGIN
+  s1 <- ok
+s1: ALTER SEQUENCE q OWNER TO rvp
+  s1 <- ok
+s2@rvo: ALTER SEQUENCE q INCREMENT 2
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42501 must be owner of sequence q
+F3= i|rvo|public ; mv|rvo|public ; q|rvp|public ; t|rvo|public ; v|rvo|public
+== owner lost | ALTER SEQUENCE q RENAME TO q2
+s1: BEGIN
+  s1 <- ok
+s1: ALTER SEQUENCE q OWNER TO rvp
+  s1 <- ok
+s2@rvo: ALTER SEQUENCE q RENAME TO q2
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42501 must be owner of sequence q
+F3
+== owner lost | ALTER SEQUENCE q OWNER TO rvo
+s1: BEGIN
+  s1 <- ok
+s1: ALTER SEQUENCE q OWNER TO rvp
+  s1 <- ok
+s2@rvo: ALTER SEQUENCE q OWNER TO rvo
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42501 must be owner of sequence q
+F3
+== owner lost | DROP SEQUENCE q
+s1: BEGIN
+  s1 <- ok
+s1: ALTER SEQUENCE q OWNER TO rvp
+  s1 <- ok
+s2@rvo: DROP SEQUENCE q
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42501 must be owner of sequence q
+F3
+== owner lost | CREATE OR REPLACE VIEW v AS SELECT 2 AS a
+s1: BEGIN
+  s1 <- ok
+s1: ALTER VIEW v OWNER TO rvp
+  s1 <- ok
+s2@rvo: CREATE OR REPLACE VIEW v AS SELECT 2 AS a
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42501 must be owner of view v
+F4= i|rvo|public ; mv|rvo|public ; q|rvo|public ; t|rvo|public ; v|rvp|public
+== owner lost | ALTER VIEW v RENAME TO v2
+s1: BEGIN
+  s1 <- ok
+s1: ALTER VIEW v OWNER TO rvp
+  s1 <- ok
+s2@rvo: ALTER VIEW v RENAME TO v2
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42501 must be owner of view v
+F4
+== owner lost | ALTER VIEW v SET (security_barrier=true)
+s1: BEGIN
+  s1 <- ok
+s1: ALTER VIEW v OWNER TO rvp
+  s1 <- ok
+s2@rvo: ALTER VIEW v SET (security_barrier=true)
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42501 must be owner of view v
+F4
+== owner lost | DROP VIEW v
+s1: BEGIN
+  s1 <- ok
+s1: ALTER VIEW v OWNER TO rvp
+  s1 <- ok
+s2@rvo: DROP VIEW v
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42501 must be owner of view v
+F4
+== owner lost | REFRESH MATERIALIZED VIEW mv
+s1: BEGIN
+  s1 <- ok
+s1: ALTER MATERIALIZED VIEW mv OWNER TO rvp
+  s1 <- ok
+s2@rvo: REFRESH MATERIALIZED VIEW mv
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42501 permission denied for materialized view mv
+F5= i|rvo|public ; mv|rvp|public ; q|rvo|public ; t|rvo|public ; v|rvo|public
+== owner lost | DROP MATERIALIZED VIEW mv
+s1: BEGIN
+  s1 <- ok
+s1: ALTER MATERIALIZED VIEW mv OWNER TO rvp
+  s1 <- ok
+s2@rvo: DROP MATERIALIZED VIEW mv
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42501 must be owner of materialized view mv
+F5
+== owner lost | ALTER MATERIALIZED VIEW mv SET (fillfactor=50)
+s1: BEGIN
+  s1 <- ok
+s1: ALTER MATERIALIZED VIEW mv OWNER TO rvp
+  s1 <- ok
+s2@rvo: ALTER MATERIALIZED VIEW mv SET (fillfactor=50)
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42501 must be owner of materialized view mv
+F5
+== right revoked | TRUNCATE t
+s1: GRANT ALL ON t, mv TO rvp
+  s1 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: LOCK TABLE t
+  s1 <- ok
+s1: REVOKE ALL ON t, mv FROM rvp
+  s1 <- ok
+s2@rvp: TRUNCATE t
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42501 permission denied for table t
+F1
+== right revoked | SELECT count(*) FROM t
+s1: GRANT ALL ON t, mv TO rvp
+  s1 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: LOCK TABLE t
+  s1 <- ok
+s1: REVOKE ALL ON t, mv FROM rvp
+  s1 <- ok
+s2@rvp: SELECT count(*) FROM t
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42501 permission denied for table t
+F1
+== right revoked | LOCK TABLE t
+s1: GRANT ALL ON t, mv TO rvp
+  s1 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: LOCK TABLE t
+  s1 <- ok
+s1: REVOKE ALL ON t, mv FROM rvp
+  s1 <- ok
+s2@rvp: LOCK TABLE t
+  s2 <- ERR 25P01 LOCK TABLE can only be used in transaction blocks
+s1: COMMIT
+  s1 <- ok
+F1
+== right revoked | REFRESH MATERIALIZED VIEW mv
+s1: GRANT ALL ON t, mv TO rvp
+  s1 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: LOCK TABLE t
+  s1 <- ok
+s1: REFRESH MATERIALIZED VIEW mv
+  s1 <- ok
+s1: REVOKE ALL ON t, mv FROM rvp
+  s1 <- ok
+s2@rvp: REFRESH MATERIALIZED VIEW mv
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42501 permission denied for materialized view mv
+F1
+== right revoked | CREATE VIEW nv AS SELECT a FROM t
+s1: GRANT ALL ON t, mv TO rvp
+  s1 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: LOCK TABLE t
+  s1 <- ok
+s1: REVOKE ALL ON t, mv FROM rvp
+  s1 <- ok
+s2@rvp: CREATE VIEW nv AS SELECT a FROM t
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F1

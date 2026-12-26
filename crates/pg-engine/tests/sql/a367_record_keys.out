@@ -1,0 +1,126 @@
+> CREATE TABLE ra (i int, t text)
+-- CREATE TABLE
+
+> CREATE TABLE rb (i bigint, t varchar(10))
+-- CREATE TABLE
+
+> INSERT INTO ra VALUES (1,'x'), (2,'y'), (null,null)
+-- INSERT 0 3
+
+> INSERT INTO rb VALUES (1,'x'), (3,'z'), (null,null)
+-- INSERT 0 3
+
+> SELECT ROW(i,t) FROM ra UNION SELECT ROW(i,t) FROM rb ORDER BY 1
+ERROR 42804: cannot compare dissimilar column types integer and bigint at record column 1
+
+> SELECT ROW(i,t) FROM ra INTERSECT SELECT ROW(i,t) FROM rb
+ERROR 42804: cannot compare dissimilar column types integer and bigint at record column 1
+
+> SELECT ROW(i,t) FROM ra INTERSECT SELECT ROW(i::int,t::text) FROM rb
+row:record
+(,)
+(1,x)
+-- SELECT 2
+
+> SELECT ROW(i,t) FROM ra EXCEPT SELECT ROW(i::int,t) FROM rb
+ERROR 42804: cannot compare dissimilar column types text and character varying at record column 2
+
+> SELECT ROW(null::int) UNION SELECT ROW(null::bigint)
+ERROR 42804: cannot compare dissimilar column types integer and bigint at record column 1
+
+> SELECT ROW(1) UNION SELECT ROW(2) UNION SELECT ROW(3::bigint)
+ERROR 42804: cannot compare dissimilar column types integer and bigint at record column 1
+
+> SELECT ROW(1) UNION SELECT ROW(1,2)
+ERROR 42804: cannot compare record types with different numbers of columns
+
+> SELECT ROW() UNION SELECT ROW(1)
+ERROR 42804: cannot compare record types with different numbers of columns
+
+> SELECT 1,ROW(1) UNION SELECT 2,ROW(1::bigint)
+ERROR 42804: cannot compare dissimilar column types bigint and integer at record column 1
+
+> SELECT ROW('a'::text COLLATE "C") UNION SELECT ROW('a'::text)
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> SELECT ROW(ROW(1)) UNION SELECT ROW(ROW(1::bigint))
+ERROR 42804: cannot compare dissimilar column types integer and bigint at record column 1
+
+> SELECT ROW(1,2) UNION SELECT ROW(1,3::bigint)
+ERROR 42804: cannot compare dissimilar column types integer and bigint at record column 2
+
+> SELECT ROW(1,2) INTERSECT ALL SELECT ROW(1,3::bigint)
+ERROR 42804: cannot compare dissimilar column types integer and bigint at record column 2
+
+> SELECT ROW('a'::varchar(3)) EXCEPT SELECT ROW('a'::varchar(8))
+row:record
+-- SELECT 0
+
+> SELECT ROW(CASE WHEN i=1 THEN ROW(1) ELSE ROW(2::bigint) END) FROM generate_series(1,1) i UNION SELECT ROW(ROW(1))
+row:record
+("(1)")
+-- SELECT 1
+
+> SELECT ROW(1,2) UNION SELECT ROW(2,3::bigint)
+row:record
+(1,2)
+(2,3)
+-- SELECT 2
+
+> SELECT ROW(1,2) EXCEPT ALL SELECT ROW(NULL::int,3::bigint)
+row:record
+(1,2)
+-- SELECT 1
+
+> SELECT ROW(1) UNION SELECT ROW(2::bigint) WHERE false
+row:record
+(1)
+-- SELECT 1
+
+> SELECT ROW(1) UNION ALL SELECT ROW(2::bigint)
+row:record
+(1)
+(2)
+-- SELECT 2
+
+> SELECT ROW(1) INTERSECT SELECT ROW(2::bigint) LIMIT 0
+row:record
+-- SELECT 0
+
+> SELECT ROW(i,i) FROM generate_series(1,3) i EXCEPT SELECT ROW(2,1::bigint) LIMIT 1
+row:record
+(1,1)
+-- SELECT 1
+
+> SELECT ROW(i,i) FROM generate_series(1,3) i EXCEPT SELECT ROW(2,1::bigint) LIMIT 2
+ERROR 42804: cannot compare dissimilar column types integer and bigint at record column 2
+
+> SELECT ROW(i,i) FROM generate_series(1,3) i INTERSECT SELECT ROW(2,1::bigint)
+ERROR 42804: cannot compare dissimilar column types bigint and integer at record column 2
+
+> SELECT ROW(i,i) FROM ra UNION SELECT ROW(i::int+1,i) FROM rb LIMIT 1
+row:record
+(1,1)
+-- SELECT 1
+
+> SELECT ROW(i,i) FROM ra UNION SELECT ROW(i::int+1,i) FROM rb LIMIT 2
+ERROR 42804: cannot compare dissimilar column types integer and bigint at record column 2
+
+> SELECT ROW(i,i) FROM generate_series(1,1000) i UNION SELECT ROW(2,1::bigint) LIMIT 1
+ERROR 42804: cannot compare dissimilar column types bigint and integer at record column 2
+
+> SET work_mem = '64kB'
+-- SET
+
+> SELECT count(*) FROM (SELECT ROW(i,i) FROM generate_series(1,20000) i UNION SELECT ROW(1,1::bigint)) s
+ERROR 42804: cannot compare dissimilar column types bigint and integer at record column 2
+
+> SELECT count(*) FROM (SELECT ROW(i,i) FROM generate_series(1,3000) i EXCEPT SELECT ROW(3000,1::bigint)) s
+ERROR 42804: cannot compare dissimilar column types integer and bigint at record column 2
+
+> SELECT count(*) FROM (SELECT ROW(i,i) FROM generate_series(1,3000) i UNION SELECT ROW(3001,1::bigint)) s
+count:int8
+3001
+-- SELECT 1
+

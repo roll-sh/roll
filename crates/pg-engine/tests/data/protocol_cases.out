@@ -1,0 +1,227 @@
+rf7_exec	1 2 E{S=ERROR|C=22023|M=unsupported format code: 7|F=printtup.c|L=290|R=printtup_prepare_info} ZI
+rf7_norows	1 2 C:SELECT 0 ZI
+rf7_describe	1 2 T:7 E{S=ERROR|C=22023|M=unsupported format code: 7|F=printtup.c|L=290|R=printtup_prepare_info} ZI
+rf7_dml	1 2 C:INSERT 0 1 ZI
+rf7_returning_txn	1 2 E{S=ERROR|C=22023|M=unsupported format code: 7|F=printtup.c|L=290|R=printtup_prepare_info} ZE / C:ROLLBACK T:0 D:["0"] C:SELECT 1 ZI
+rf_mixed	1 2 E{S=ERROR|C=22023|M=unsupported format code: 7|F=printtup.c|L=290|R=printtup_prepare_info} ZI
+rf_neg	1 2 E{S=ERROR|C=22023|M=unsupported format code: -1|F=printtup.c|L=290|R=printtup_prepare_info} ZI
+rf7_maxrows	1 2 E{S=ERROR|C=22023|M=unsupported format code: 7|F=printtup.c|L=290|R=printtup_prepare_info} ZI
+rf7_show	1 2 E{S=ERROR|C=22023|M=unsupported format code: 7|F=printtup.c|L=290|R=printtup_prepare_info} ZI
+rf7_named_again	1 2 T:7 ZT / E{S=ERROR|C=22023|M=unsupported format code: 7|F=printtup.c|L=290|R=printtup_prepare_info} ZE
+rf7_fetch_none	1 2 C:FETCH 0 ZT
+rf7_copyout	1 2 H d c C:COPY 1 ZI
+copy_bad_parse	G / E{S=ERROR|C=08P01|M=unexpected message type 0x50 during COPY from stdin|W=COPY cp, line 1|F=copyfromparse.c|L=292|R=CopyGetData} E{S=FATAL|C=08P01|M=terminating connection because protocol synchronization was lost|F=postgres.c|L=4502|R=PostgresMain} closed
+copy_bad_unknown	G / E{S=ERROR|C=08P01|M=unexpected message type 0x79 during COPY from stdin|W=COPY cp, line 1|F=copyfromparse.c|L=292|R=CopyGetData} E{S=FATAL|C=08P01|M=terminating connection because protocol synchronization was lost|F=postgres.c|L=4502|R=PostgresMain} closed
+copy_bad_terminate	G / E{S=ERROR|C=08P01|M=unexpected message type 0x58 during COPY from stdin|W=COPY cp, line 1|F=copyfromparse.c|L=292|R=CopyGetData} E{S=FATAL|C=08P01|M=terminating connection because protocol synchronization was lost|F=postgres.c|L=4502|R=PostgresMain} closed
+copy_badlen	G / E{S=ERROR|C=08006|M=unexpected EOF on client connection with an open transaction|W=COPY cp, line 1|F=copyfromparse.c|L=301|R=CopyGetData} E{S=FATAL|C=08P01|M=terminating connection because protocol synchronization was lost|F=postgres.c|L=4502|R=PostgresMain} closed
+copy_done_long	G / E{S=ERROR|C=08006|M=unexpected EOF on client connection with an open transaction|W=COPY cp, line 1|F=copyfromparse.c|L=301|R=CopyGetData} E{S=FATAL|C=08P01|M=terminating connection because protocol synchronization was lost|F=postgres.c|L=4502|R=PostgresMain} closed
+copy_done_trailing	G / C:COPY 0 ZI
+copy_fail_nostr	G / E{S=ERROR|C=08P01|M=invalid string in message|W=COPY cp, line 1|F=pqformat.c|L=593|R=pq_getmsgstring} ZI
+copy_flush_sync	G / C:COPY 1 ZI
+copy_ext_bad	1 2 G / E{S=ERROR|C=08P01|M=unexpected message type 0x50 during COPY from stdin|W=COPY cp, line 1|F=copyfromparse.c|L=292|R=CopyGetData} E{S=FATAL|C=08P01|M=terminating connection because protocol synchronization was lost|F=postgres.c|L=4502|R=PostgresMain} closed
+bind_dup_portal	1 2 E{S=ERROR|C=42P03|M=cursor "p" already exists|F=portalmem.c|L=185|R=CreatePortal} ZE
+bind_dup_implicit	1 2 E{S=ERROR|C=42P03|M=cursor "p" already exists|F=portalmem.c|L=185|R=CreatePortal} ZI
+bind_dup_cursor	1 E{S=ERROR|C=42P03|M=cursor "c" already exists|F=portalmem.c|L=185|R=CreatePortal} ZE
+bind_dup_badvalue	1 2 E{S=ERROR|C=42P03|M=cursor "p" already exists|F=portalmem.c|L=185|R=CreatePortal} ZE
+bind_dup_unnamed	1 2 2 D:["1"] C:SELECT 1 ZI
+bind_dup_after_close	1 2 3 2 D:["1"] C:SELECT 1 ZT
+declare_after_bind	1 2 ZT / E{S=ERROR|C=42P03|M=cursor "c" already exists|F=portalmem.c|L=185|R=CreatePortal} ZE
+bind_aborted_badcount	1 E{S=ERROR|C=08P01|M=bind message supplies 1 parameters, but prepared statement "" requires 0|F=postgres.c|L=1728|R=exec_bind_message} ZE
+sync_trailing	E{S=ERROR|C=08P01|M=invalid message format|F=pqformat.c|L=638|R=pq_getmsgend} ZI / ZI
+sync_trailing_txn	E{S=ERROR|C=08P01|M=invalid message format|F=pqformat.c|L=638|R=pq_getmsgend} ZE / ZE
+sync_trailing_implicit	1 2 C:INSERT 0 1 E{S=ERROR|C=08P01|M=invalid message format|F=pqformat.c|L=638|R=pq_getmsgend} ZI / ZI / T:0 D:["0"] C:SELECT 1 ZI
+flush_trailing	E{S=ERROR|C=08P01|M=invalid message format|F=pqformat.c|L=638|R=pq_getmsgend} ZI
+parse_trailing	E{S=ERROR|C=08P01|M=invalid message format|F=pqformat.c|L=638|R=pq_getmsgend} ZI
+bind_trailing	1 E{S=ERROR|C=08P01|M=invalid message format|F=pqformat.c|L=638|R=pq_getmsgend} ZI
+bind_trailing_badval	1 E{S=ERROR|C=22P02|M=invalid input syntax for type integer: "x"|W=unnamed portal parameter $1 = '...'|F=numutils.c|L=615|R=pg_strtoint32_safe} ZI
+execute_trailing	1 2 E{S=ERROR|C=08P01|M=invalid message format|F=pqformat.c|L=638|R=pq_getmsgend} ZI
+describe_trailing	1 E{S=ERROR|C=08P01|M=invalid message format|F=pqformat.c|L=638|R=pq_getmsgend} ZI
+describe_bad_kind_trailing	E{S=ERROR|C=08P01|M=invalid message format|F=pqformat.c|L=638|R=pq_getmsgend} ZI
+close_trailing	E{S=ERROR|C=08P01|M=invalid message format|F=pqformat.c|L=638|R=pq_getmsgend} ZI
+query_trailing_txn	E{S=ERROR|C=08P01|M=invalid message format|F=pqformat.c|L=638|R=pq_getmsgend} ZE / E{S=ERROR|C=25P02|M=current transaction is aborted, commands ignored until end of transaction block|F=postgres.c|L=1136|R=exec_simple_query} ZE
+terminate_trailing	closed
+startup_noterm	E{S=FATAL|C=08P01|M=invalid startup packet layout: expected terminator as last byte|F=backend_startup.c|L=835|R=ProcessStartupPacket} closed
+startup_novalue	E{S=FATAL|C=08P01|M=invalid startup packet layout: expected terminator as last byte|F=backend_startup.c|L=835|R=ProcessStartupPacket} closed
+startup_only_version	E{S=FATAL|C=08P01|M=invalid startup packet layout: expected terminator as last byte|F=backend_startup.c|L=835|R=ProcessStartupPacket} closed
+startup_extra_after_term	E{S=FATAL|C=08P01|M=invalid startup packet layout: expected terminator as last byte|F=backend_startup.c|L=835|R=ProcessStartupPacket} closed
+startup_two_terms	E{S=FATAL|C=08P01|M=invalid startup packet layout: expected terminator as last byte|F=backend_startup.c|L=835|R=ProcessStartupPacket} closed
+startup_len_10004	E{S=FATAL|C=08P01|M=invalid startup packet layout: expected terminator as last byte|F=backend_startup.c|L=835|R=ProcessStartupPacket} closed
+startup_len_10005	closed
+startup_short	closed
+parse_badtype	E{S=ERROR|C=XX000|M=cache lookup failed for type 999999|F=tupdesc.c|L=896|R=TupleDescInitEntry} ZI
+parse_badtype_unused	1 t:1 T:0 ZI
+parse_badtype_cast	E{S=ERROR|C=XX000|M=cache lookup failed for type 999999|F=lsyscache.c|L=2852|R=getBaseTypeAndTypmod} ZI
+parse_badtype_insert	E{S=ERROR|C=XX000|M=cache lookup failed for type 999999|F=lsyscache.c|L=2852|R=getBaseTypeAndTypmod} ZI
+parse_badtype_where	E{S=ERROR|C=XX000|M=cache lookup failed for type 999999|F=lsyscache.c|L=2852|R=getBaseTypeAndTypmod} ZI
+parse_badtype_second	E{S=ERROR|C=XX000|M=cache lookup failed for type 999999|F=tupdesc.c|L=896|R=TupleDescInitEntry} ZI
+parse_badtype_sub	E{S=ERROR|C=XX000|M=cache lookup failed for type 999999|F=tupdesc.c|L=896|R=TupleDescInitEntry} ZI
+parse_badtype_relation	E{S=ERROR|C=XX000|M=cache lookup failed for type 1259|F=tupdesc.c|L=896|R=TupleDescInitEntry} ZI
+parse_badtype_utility	1 ZI
+parse_badtype_bind_text	1 E{S=ERROR|C=XX000|M=cache lookup failed for type 999999|W=unnamed portal parameter $1|F=lsyscache.c|L=3183|R=getTypeInputInfo} ZI
+parse_badtype_bind_null	1 E{S=ERROR|C=XX000|M=cache lookup failed for type 999999|W=unnamed portal parameter $1|F=lsyscache.c|L=3183|R=getTypeInputInfo} ZI
+parse_badtype_bind_binary	1 E{S=ERROR|C=XX000|M=cache lookup failed for type 999999|W=unnamed portal parameter $1|F=lsyscache.c|L=3249|R=getTypeBinaryInputInfo} ZI
+proto_30	R0 S:in_hot_standby=off S:integer_datetimes=on S:TimeZone S:IntervalStyle=postgres S:search_path="$user", public S:is_superuser=on S:application_name= S:default_transaction_read_only=off S:scram_iterations=4096 S:DateStyle=ISO, MDY S:standard_conforming_strings=on S:session_authorization=postgres S:client_encoding=UTF8 S:server_version S:server_encoding=UTF8 K:4 ZI
+proto_31	R0 S:in_hot_standby=off S:integer_datetimes=on S:TimeZone S:IntervalStyle=postgres S:search_path="$user", public S:is_superuser=on S:application_name= S:default_transaction_read_only=off S:scram_iterations=4096 S:DateStyle=ISO, MDY S:standard_conforming_strings=on S:session_authorization=postgres S:client_encoding=UTF8 S:server_version S:server_encoding=UTF8 K:4 ZI
+proto_32	R0 S:in_hot_standby=off S:integer_datetimes=on S:TimeZone S:IntervalStyle=postgres S:search_path="$user", public S:is_superuser=on S:application_name= S:default_transaction_read_only=off S:scram_iterations=4096 S:DateStyle=ISO, MDY S:standard_conforming_strings=on S:session_authorization=postgres S:client_encoding=UTF8 S:server_version S:server_encoding=UTF8 K:32 ZI
+proto_33	v:3.2: R0 S:in_hot_standby=off S:integer_datetimes=on S:TimeZone S:IntervalStyle=postgres S:search_path="$user", public S:is_superuser=on S:application_name= S:default_transaction_read_only=off S:scram_iterations=4096 S:DateStyle=ISO, MDY S:standard_conforming_strings=on S:session_authorization=postgres S:client_encoding=UTF8 S:server_version S:server_encoding=UTF8 K:32 ZI
+proto_3ffff	v:3.2: R0 S:in_hot_standby=off S:integer_datetimes=on S:TimeZone S:IntervalStyle=postgres S:search_path="$user", public S:is_superuser=on S:application_name= S:default_transaction_read_only=off S:scram_iterations=4096 S:DateStyle=ISO, MDY S:standard_conforming_strings=on S:session_authorization=postgres S:client_encoding=UTF8 S:server_version S:server_encoding=UTF8 K:32 ZI
+proto_30_pq	v:3.0:_pq_.foo,_pq_.bar R0 S:in_hot_standby=off S:integer_datetimes=on S:TimeZone S:IntervalStyle=postgres S:search_path="$user", public S:is_superuser=on S:application_name= S:default_transaction_read_only=off S:scram_iterations=4096 S:DateStyle=ISO, MDY S:standard_conforming_strings=on S:session_authorization=postgres S:client_encoding=UTF8 S:server_version S:server_encoding=UTF8 K:4 ZI
+proto_32_pq	v:3.2:_pq_.foo R0 S:in_hot_standby=off S:integer_datetimes=on S:TimeZone S:IntervalStyle=postgres S:search_path="$user", public S:is_superuser=on S:application_name= S:default_transaction_read_only=off S:scram_iterations=4096 S:DateStyle=ISO, MDY S:standard_conforming_strings=on S:session_authorization=postgres S:client_encoding=UTF8 S:server_version S:server_encoding=UTF8 K:32 ZI
+proto_35_pq	v:3.2:_pq_.foo R0 S:in_hot_standby=off S:integer_datetimes=on S:TimeZone S:IntervalStyle=postgres S:search_path="$user", public S:is_superuser=on S:application_name= S:default_transaction_read_only=off S:scram_iterations=4096 S:DateStyle=ISO, MDY S:standard_conforming_strings=on S:session_authorization=postgres S:client_encoding=UTF8 S:server_version S:server_encoding=UTF8 K:32 ZI
+proto_20	EFATAL:  unsupported frontend protocol 2.0: server supports 3.0 to 3.2\n\u{0}
+proto_40	E{S=FATAL|C=0A000|M=unsupported frontend protocol 4.0: server supports 3.0 to 3.2|F=backend_startup.c|L=731|R=ProcessStartupPacket} closed
+proto_32_query	T:0 D:["1"] C:SELECT 1 ZI
+cancel_30	K:4 closed / T:0 E{S=ERROR|C=57014|M=canceling statement due to user request|F=postgres.c|L=3464|R=ProcessInterrupts} ZI
+cancel_32	K:32 closed / T:0 E{S=ERROR|C=57014|M=canceling statement due to user request|F=postgres.c|L=3464|R=ProcessInterrupts} ZI
+cancel_32_short_key	K:32 closed / T:0 D:[""] C:SELECT 1 ZI
+cancel_30_long_key	K:4 closed / T:0 D:[""] C:SELECT 1 ZI
+cancel_key_257	K:4 closed / T:0 D:[""] C:SELECT 1 ZI
+len_sync_10000	E{S=ERROR|C=08P01|M=invalid message format|F=pqformat.c|L=638|R=pq_getmsgend} ZI
+len_sync_10001	closed
+len_execute_10001	closed
+len_query_3	closed
+len_parse_huge	closed
+len_unknown_huge	E{S=FATAL|C=08P01|M=invalid frontend message type 121|F=postgres.c|L=454|R=SocketBackend} closed
+unknown_in_skip	E{S=ERROR|C=42601|M=syntax error at or near "selec"|P=1|F=scan.l|L=1236|R=scanner_yyerror} E{S=FATAL|C=08P01|M=invalid frontend message type 121|F=postgres.c|L=454|R=SocketBackend} closed
+unknown_in_failed	E{S=FATAL|C=08P01|M=invalid frontend message type 121|F=postgres.c|L=454|R=SocketBackend} closed
+copydata_outside	T:0 D:["1"] C:SELECT 1 ZI
+copydata_in_skip	E{S=ERROR|C=42601|M=syntax error at or near "selec"|P=1|F=scan.l|L=1236|R=scanner_yyerror} ZI
+failed_flush	E{S=ERROR|C=42601|M=syntax error at or near "selec"|P=1|F=scan.l|L=1236|R=scanner_yyerror} quiet / quiet / ZI
+close_missing	3 3 3 3 ZI
+close_in_failed	3 ZE / C:ROLLBACK ZI / E{S=ERROR|C=26000|M=prepared statement "q" does not exist|F=prepare.c|L=451|R=FetchPreparedStatement} ZI
+maxrows_suspend_sync	1 2 D:["1"] s ZI / E{S=ERROR|C=34000|M=portal "p" does not exist|F=postgres.c|L=2136|R=exec_execute_message} ZI
+maxrows_dml_txn	1 2 D:["1"] s D:["2"] s ZT / D:["3"] C:INSERT 0 1 ZT / T:0 D:["3"] C:SELECT 1 ZT
+maxrows_exact	1 2 D:["1"] D:["2"] D:["3"] s C:SELECT 0 ZI
+ssl_n	N R0 S:in_hot_standby=off S:integer_datetimes=on S:TimeZone S:IntervalStyle=postgres S:search_path="$user", public S:is_superuser=on S:application_name= S:default_transaction_read_only=off S:scram_iterations=4096 S:DateStyle=ISO, MDY S:standard_conforming_strings=on S:session_authorization=postgres S:client_encoding=UTF8 S:server_version S:server_encoding=UTF8 K:4 ZI
+ssl_ssl	N E{S=FATAL|C=0A000|M=unsupported frontend protocol 1234.5679: server supports 3.0 to 3.2|F=backend_startup.c|L=731|R=ProcessStartupPacket} closed
+ssl_extra	N R0 S:in_hot_standby=off S:integer_datetimes=on S:TimeZone S:IntervalStyle=postgres S:search_path="$user", public S:is_superuser=on S:application_name= S:default_transaction_read_only=off S:scram_iterations=4096 S:DateStyle=ISO, MDY S:standard_conforming_strings=on S:session_authorization=postgres S:client_encoding=UTF8 S:server_version S:server_encoding=UTF8 K:4 ZI
+ssl_pipelined	N E{S=FATAL|C=08P01|M=received unencrypted data after SSL request|D=This could be either a client-software bug or evidence of an attempted man-in-the-middle attack.|F=backend_startup.c|L=626|R=ProcessStartupPacket} closed
+startup_unknown_guc	R0 E{S=FATAL|C=42704|M=unrecognized configuration parameter "nosuch"|F=guc.c|L=1166|R=assignable_custom_variable_name} closed
+startup_ext_guc	R0 S:in_hot_standby=off S:integer_datetimes=on S:TimeZone S:IntervalStyle=postgres S:search_path="$user", public S:is_superuser=on S:application_name= S:default_transaction_read_only=off S:scram_iterations=4096 S:DateStyle=ISO, MDY S:standard_conforming_strings=on S:session_authorization=postgres S:client_encoding=UTF8 S:server_version S:server_encoding=UTF8 K:4 ZI
+startup_pgc_postmaster	R0 E{S=FATAL|C=55P02|M=parameter "shared_buffers" cannot be changed without restarting the server|F=guc.c|L=3499|R=set_config_with_handle} closed
+startup_internal	R0 E{S=FATAL|C=55P02|M=parameter "server_version" cannot be changed|F=guc.c|L=3476|R=set_config_with_handle} closed
+startup_options_and_param	R0 S:in_hot_standby=off S:integer_datetimes=on S:TimeZone S:IntervalStyle=postgres S:search_path="$user", public S:is_superuser=on S:application_name=fromparam S:default_transaction_read_only=off S:scram_iterations=4096 S:DateStyle=ISO, MDY S:standard_conforming_strings=on S:session_authorization=postgres S:client_encoding=UTF8 S:server_version S:server_encoding=UTF8 K:4 ZI
+startup_datestyle	R0 S:in_hot_standby=off S:integer_datetimes=on S:TimeZone S:IntervalStyle=iso_8601 S:search_path="$user", public S:is_superuser=on S:application_name= S:default_transaction_read_only=off S:scram_iterations=4096 S:DateStyle=German, DMY S:standard_conforming_strings=on S:session_authorization=postgres S:client_encoding=LATIN1 S:server_version S:server_encoding=UTF8 K:4 ZI
+startup_search_path	R0 S:in_hot_standby=off S:integer_datetimes=on S:TimeZone S:IntervalStyle=postgres S:search_path=foo S:is_superuser=on S:application_name= S:default_transaction_read_only=off S:scram_iterations=4096 S:DateStyle=ISO, MDY S:standard_conforming_strings=on S:session_authorization=postgres S:client_encoding=UTF8 S:server_version S:server_encoding=UTF8 K:4 ZI
+ps_set_same	C:SET ZI
+ps_set_local	C:SET S:application_name=loc ZT / C:COMMIT S:application_name= ZI
+ps_set_rollback	C:SET S:application_name=rb ZT / C:ROLLBACK S:application_name= ZI
+ps_set_and_back	C:BEGIN C:SET C:SET C:COMMIT ZI
+ps_reset_all	C:RESET S:application_name= S:DateStyle=ISO, MDY ZI
+ps_ext_set_flush	1 2 C:SET quiet / S:application_name=ext ZI
+ps_set_config	T:0 D:["cfg"] C:SELECT 1 S:application_name=cfg ZI
+ps_set_role	C:SET S:is_superuser=off ZI / C:RESET S:is_superuser=on ZI / C:DROP ROLE ZI
+ps_discard_all	C:DISCARD ALL S:application_name= ZI
+ib_set_fail	C:SET E{S=ERROR|C=42P01|M=relation "nope_t" does not exist|P=43|F=parse_relation.c|L=1498|R=parserOpenTable} ZI / T:0 D:[""] C:SHOW ZI
+ib_set_set_fail	C:SET C:SET E{S=ERROR|C=22012|M=division by zero|F=int.c|L=870|R=int4div} ZI / T:0 D:[""] C:SHOW T:0 D:["4MB"] C:SHOW ZI
+ib_set_begin_deferrable	C:SET C:BEGIN T:0 D:["serializable"] C:SHOW T:0 D:["on"] C:SHOW T:0 D:["on"] C:SHOW C:COMMIT ZI
+ib_select_begin_iso	T:0 D:["1"] C:SELECT 1 E{S=ERROR|C=25001|M=SET TRANSACTION ISOLATION LEVEL must be called before any query|F=guc.c|L=6977|R=call_enum_check_hook} ZI / T:0 D:["read committed"] C:SHOW ZI
+ib_select_begin_ro	T:0 D:["1"] C:SELECT 1 C:BEGIN T:0 D:["on"] C:SHOW C:COMMIT ZI
+ib_select_begin_not_deferrable	T:0 D:["1"] C:SELECT 1 E{S=ERROR|C=25001|M=SET TRANSACTION [NOT] DEFERRABLE must be called before any query|F=guc.c|L=6825|R=call_bool_check_hook} ZI
+ib_settxn_begin	C:SET C:BEGIN T:0 D:["on"] C:SHOW T:0 D:["repeatable read"] C:SHOW C:COMMIT ZI
+ib_set_begin_rollback	C:SET C:BEGIN C:ROLLBACK ZI / T:0 D:[""] C:SHOW ZI
+ib_set_begin_open	C:SET C:BEGIN S:application_name=a ZT / C:ROLLBACK S:application_name= ZI / T:0 D:[""] C:SHOW ZI
+ib_set_local	C:SET C:BEGIN T:0 D:["serializable"] C:SHOW T:0 D:["5MB"] C:SHOW C:COMMIT ZI / T:0 D:["4MB"] C:SHOW ZI
+ib_set_commit_fail	C:SET N{S=WARNING|C=25P01|M=there is no transaction in progress|F=xact.c|L=4073|R=EndTransactionBlock} C:COMMIT E{S=ERROR|C=22012|M=division by zero|F=int.c|L=870|R=int4div} S:application_name=a ZI / T:0 D:["a"] C:SHOW ZI
+ib_set_savepoint	C:SET E{S=ERROR|C=25P01|M=SAVEPOINT can only be used in transaction blocks|F=xact.c|L=4420|R=DefineSavepoint} ZI / T:0 D:[""] C:SHOW ZI
+ib_set_txn	C:SET T:0 D:["serializable"] C:SHOW ZI / T:0 D:["read committed"] C:SHOW ZI
+ib_set_vacuum	C:SET E{S=ERROR|C=25001|M=VACUUM cannot run inside a transaction block|F=xact.c|L=3654|R=PreventInTransactionBlock} ZI / T:0 D:[""] C:SHOW ZI
+ib_others_fail	C:SET C:SET C:RESET C:LISTEN C:PREPARE C:DEALLOCATE E{S=ERROR|C=22012|M=division by zero|F=int.c|L=870|R=int4div} ZI / T:0 D:["UTF8"] C:SHOW T:0 D:["read committed"] C:SHOW T:0 C:SELECT 0 T:0 D:["1"] C:SELECT 1 ZI / E{S=ERROR|C=26000|M=prepared statement "q2" does not exist|F=prepare.c|L=451|R=FetchPreparedStatement} ZI
+ib_lock	C:LOCK TABLE C:BEGIN T:0 D:["serializable"] C:SHOW C:COMMIT ZI
+ib_ps_reported	C:SET S:application_name=r ZI / C:SET E{S=ERROR|C=22012|M=division by zero|F=int.c|L=870|R=int4div} ZI / T:0 D:["r"] C:SHOW ZI
+ib_ext_set_fail	1 2 C:SET E{S=ERROR|C=42P01|M=relation "nope_t" does not exist|P=15|F=parse_relation.c|L=1498|R=parserOpenTable} ZI / T:0 D:[""] C:SHOW ZI
+ib_ext_select_begin_iso	1 2 D:["1"] C:SELECT 1 1 2 E{S=ERROR|C=25001|M=SET TRANSACTION ISOLATION LEVEL must be called before any query|F=guc.c|L=6977|R=call_enum_check_hook} ZI / N{S=WARNING|C=25P01|M=there is no transaction in progress|F=xact.c|L=4275|R=UserAbortTransactionBlock} C:ROLLBACK ZI
+ib_settxn_after_query	C:BEGIN T:0 D:["1"] C:SELECT 1 E{S=ERROR|C=25001|M=SET TRANSACTION [NOT] DEFERRABLE must be called before any query|F=guc.c|L=6825|R=call_bool_check_hook} ZE / C:ROLLBACK ZI / C:BEGIN C:SAVEPOINT E{S=ERROR|C=25001|M=SET TRANSACTION ISOLATION LEVEL must not be called in a subtransaction|F=guc.c|L=6977|R=call_enum_check_hook} ZE / C:ROLLBACK ZI
+ib_block_fail	C:BEGIN C:SET C:SAVEPOINT C:SET S:application_name=inner ZT / E{S=ERROR|C=22012|M=division by zero|F=int.c|L=870|R=int4div} S:application_name=outer ZE / C:ROLLBACK T:0 D:["outer"] C:SHOW ZT / E{S=ERROR|C=22012|M=division by zero|F=int.c|L=870|R=int4div} ZE / C:ROLLBACK S:application_name= ZI
+ib_chain_after_error	C:BEGIN E{S=ERROR|C=22012|M=division by zero|F=int.c|L=870|R=int4div} ZE / C:ROLLBACK ZT / T:0 D:["read committed"] C:SHOW T:0 D:["off"] C:SHOW T:0 D:["off"] C:SHOW ZT / C:ROLLBACK ZI
+ib_chain_chained_error	C:START TRANSACTION ZT / C:COMMIT ZT / E{S=ERROR|C=22012|M=division by zero|F=int.c|L=870|R=int4div} ZE / C:ROLLBACK ZT / T:0 D:["repeatable read"] C:SHOW T:0 D:["off"] C:SHOW T:0 D:["on"] C:SHOW ZT / C:ROLLBACK ZI
+ib_chain_savepoint_error	C:START TRANSACTION C:SAVEPOINT ZT / E{S=ERROR|C=22012|M=division by zero|F=int.c|L=870|R=int4div} ZE / C:ROLLBACK ZT / T:0 D:["repeatable read"] C:SHOW T:0 D:["off"] C:SHOW T:0 D:["on"] C:SHOW ZT / C:ROLLBACK ZI
+ib_chain_unstarted	C:BEGIN ZT / C:COMMIT ZT / T:0 D:["serializable"] C:SHOW ZT / C:ROLLBACK ZI
+plan_div0	1 E{S=ERROR|C=22012|M=division by zero|F=int.c|L=870|R=int4div} ZI
+plan_div0_described	1 t:0 T:0 E{S=ERROR|C=22012|M=division by zero|F=int.c|L=870|R=int4div} ZI
+plan_div0_twice	1 E{S=ERROR|C=22012|M=division by zero|F=int.c|L=870|R=int4div} ZI / E{S=ERROR|C=22012|M=division by zero|F=int.c|L=870|R=int4div} ZI
+plan_div0_param	1 E{S=ERROR|C=22012|M=division by zero|F=int.c|L=870|R=int4div} ZI
+plan_div0_param_generic	1 2 E{S=ERROR|C=22012|M=division by zero|F=int.c|L=870|R=int4div} ZI
+plan_div0_generic	1 E{S=ERROR|C=22012|M=division by zero|F=int.c|L=870|R=int4div} ZI
+plan_case_value	1 2 D:["0"] C:SELECT 1 ZI
+plan_case_generic	1 E{S=ERROR|C=22012|M=division by zero|F=int.c|L=870|R=int4div} ZI
+plan_div0_dml	1 E{S=ERROR|C=22012|M=division by zero|F=int.c|L=870|R=int4div} ZI
+plan_div0_function	1 E{S=ERROR|C=22012|M=division by zero|W=SQL function "f0" statement 1|F=int.c|L=870|R=int4div} ZI
+plan_div0_utility	1 2 E{S=ERROR|C=22012|M=division by zero|F=int.c|L=870|R=int4div} ZI
+plan_div0_volatile	1 2 E{S=ERROR|C=22012|M=division by zero|F=int.c|L=870|R=int4div} ZI
+plan_div0_in_block	1 E{S=ERROR|C=22012|M=division by zero|F=int.c|L=870|R=int4div} ZE / C:ROLLBACK ZI
+plan_generic_after_custom	1 2 D:["1"] C:SELECT 1 ZI / E{S=ERROR|C=22012|M=division by zero|F=int.c|L=870|R=int4div} ZI
+plan_literal	E{S=ERROR|C=22P02|M=invalid input syntax for type integer: "a"|P=8|F=numutils.c|L=615|R=pg_strtoint32_safe} ZI
+badtype_func	E{S=ERROR|C=XX000|M=cache lookup failed for type 999999|F=parse_type.c|L=699|R=typeOrDomainTypeRelid} ZI
+badtype_func_nested	E{S=ERROR|C=XX000|M=cache lookup failed for type 999999|F=parse_type.c|L=699|R=typeOrDomainTypeRelid} ZI
+badtype_func_two	E{S=ERROR|C=XX000|M=cache lookup failed for type 999999|P=8|F=lsyscache.c|L=2852|R=getBaseTypeAndTypmod} ZI
+badtype_func_variadic	1 ZI
+badtype_orderby	E{S=ERROR|C=42704|M=type with OID 999999 does not exist|P=19|F=typcache.c|L=471|R=lookup_type_cache} ZI
+badtype_orderby_col	E{S=ERROR|C=42704|M=type with OID 999999 does not exist|P=25|F=typcache.c|L=471|R=lookup_type_cache} ZI
+badtype_groupby	E{S=ERROR|C=42704|M=type with OID 999999 does not exist|P=19|F=typcache.c|L=471|R=lookup_type_cache} ZI
+badtype_isnull	1 t:1 T:0 E{S=ERROR|C=XX000|M=cache lookup failed for type 999999|W=unnamed portal parameter $1|F=lsyscache.c|L=3183|R=getTypeInputInfo} ZI
+badtype_twice	E{S=ERROR|C=XX000|M=cache lookup failed for type 999999|F=lsyscache.c|L=2852|R=getBaseTypeAndTypmod} ZI
+badtype_coalesce	E{S=ERROR|C=XX000|M=cache lookup failed for type 999999|F=tupdesc.c|L=896|R=TupleDescInitEntry} ZI
+badtype_array	E{S=ERROR|C=XX000|M=cache lookup failed for type 999999|F=format_type.c|L=137|R=format_type_extended} ZI
+badtype_row	1 ZI
+badtype_named	E{S=ERROR|C=XX000|M=cache lookup failed for type 999999|F=format_type.c|L=137|R=format_type_extended} ZI
+role_setup	
+startup_role	R0 S:in_hot_standby=off S:integer_datetimes=on S:TimeZone S:IntervalStyle=postgres S:search_path="$user", public S:is_superuser=off S:application_name= S:default_transaction_read_only=off S:scram_iterations=4096 S:DateStyle=ISO, MDY S:standard_conforming_strings=on S:session_authorization=postgres S:client_encoding=UTF8 S:server_version S:server_encoding=UTF8 K:4 ZI
+startup_role_missing	R0 E{S=FATAL|C=22023|M=role "pc_nosuch" does not exist|F=guc.c|L=6936|R=call_string_check_hook} closed
+startup_role_reset	T:0,0,0 D:["pc_r1","postgres","off"] C:SELECT 1 ZI / C:SET S:is_superuser=on ZI / C:RESET S:is_superuser=off ZI / T:0 D:["pc_r1"] C:SELECT 1 ZI
+sessauth_ps	C:SET S:session_authorization=pc_r1 S:is_superuser=off ZI / C:RESET S:session_authorization=postgres S:is_superuser=on ZI / C:SET S:session_authorization=pc_su ZI
+sessauth_rollback	C:BEGIN C:SET C:ROLLBACK ZI / C:BEGIN C:SET S:session_authorization=pc_r1 S:is_superuser=off ZT / C:COMMIT S:session_authorization=postgres S:is_superuser=on ZI
+sessauth_fail	C:SET E{S=ERROR|C=22012|M=division by zero|F=int.c|L=870|R=int4div} ZI / C:SET E{S=ERROR|C=22012|M=division by zero|F=int.c|L=870|R=int4div} ZI / T:0,0 D:["postgres","on"] C:SELECT 1 ZI
+plf_setup	
+plf_simple	N{S=NOTICE|C=00000|M=fi 1|W=PL/pgSQL function pc_fi(integer) line 1 at RAISE|F=pl_exec.c|L=3909|R=exec_stmt_raise} T:0 D:["10"] D:["10"] D:["10"] C:SELECT 3 ZI
+plf_simple_empty	N{S=NOTICE|C=00000|M=fi 0|W=PL/pgSQL function pc_fi(integer) line 1 at RAISE|F=pl_exec.c|L=3909|R=exec_stmt_raise} E{S=ERROR|C=22012|M=division by zero|W=PL/pgSQL function pc_fi(integer) line 1 at RETURN|F=int.c|L=870|R=int4div} ZI / N{S=NOTICE|C=00000|M=fi 0|W=PL/pgSQL function pc_fi(integer) line 1 at RAISE|F=pl_exec.c|L=3909|R=exec_stmt_raise} E{S=ERROR|C=22012|M=division by zero|W=PL/pgSQL function pc_fi(integer) line 1 at RETURN|F=int.c|L=870|R=int4div} ZI
+plf_stable	T:0 N{S=NOTICE|C=00000|M=fs 1|W=PL/pgSQL function pc_fs(integer) line 1 at RAISE|F=pl_exec.c|L=3909|R=exec_stmt_raise} D:["10"] N{S=NOTICE|C=00000|M=fs 1|W=PL/pgSQL function pc_fs(integer) line 1 at RAISE|F=pl_exec.c|L=3909|R=exec_stmt_raise} D:["10"] C:SELECT 2 ZI
+plf_case	N{S=NOTICE|C=00000|M=fi 0|W=PL/pgSQL function pc_fi(integer) line 1 at RAISE|F=pl_exec.c|L=3909|R=exec_stmt_raise} E{S=ERROR|C=22012|M=division by zero|W=PL/pgSQL function pc_fi(integer) line 1 at RETURN|F=int.c|L=870|R=int4div} ZI
+plf_bind	1 t:0 T:0 N{S=NOTICE|C=00000|M=fi 0|W=PL/pgSQL function pc_fi(integer) line 1 at RAISE|F=pl_exec.c|L=3909|R=exec_stmt_raise} E{S=ERROR|C=22012|M=division by zero|W=PL/pgSQL function pc_fi(integer) line 1 at RETURN|F=int.c|L=870|R=int4div} ZI
+plf_named_once	1 ZI / N{S=NOTICE|C=00000|M=fi 6|W=PL/pgSQL function pc_fi(integer) line 1 at RAISE|F=pl_exec.c|L=3909|R=exec_stmt_raise} 2 D:["1"] C:SELECT 1 ZI / 2 D:["1"] C:SELECT 1 ZI
+plf_custom_then_generic	1 ZI / N{S=NOTICE|C=00000|M=fi 5|W=PL/pgSQL function pc_fi(integer) line 1 at RAISE|F=pl_exec.c|L=3909|R=exec_stmt_raise} 2 D:["2"] C:SELECT 1 ZI / N{S=NOTICE|C=00000|M=fi 5|W=PL/pgSQL function pc_fi(integer) line 1 at RAISE|F=pl_exec.c|L=3909|R=exec_stmt_raise} 2 D:["2"] C:SELECT 1 ZI / N{S=NOTICE|C=00000|M=fi 5|W=PL/pgSQL function pc_fi(integer) line 1 at RAISE|F=pl_exec.c|L=3909|R=exec_stmt_raise} 2 D:["2"] C:SELECT 1 ZI / N{S=NOTICE|C=00000|M=fi 5|W=PL/pgSQL function pc_fi(integer) line 1 at RAISE|F=pl_exec.c|L=3909|R=exec_stmt_raise} 2 D:["2"] C:SELECT 1 ZI / N{S=NOTICE|C=00000|M=fi 5|W=PL/pgSQL function pc_fi(integer) line 1 at RAISE|F=pl_exec.c|L=3909|R=exec_stmt_raise} 2 D:["2"] C:SELECT 1 ZI / 2 N{S=NOTICE|C=00000|M=fi 5|W=PL/pgSQL function pc_fi(integer) line 1 at RAISE|F=pl_exec.c|L=3909|R=exec_stmt_raise} D:["2"] C:SELECT 1 ZI
+plf_prepare	N{S=NOTICE|C=00000|M=fi 4|W=PL/pgSQL function pc_fi(integer) line 1 at RAISE|F=pl_exec.c|L=3909|R=exec_stmt_raise} T:0 D:["2"] C:SELECT 1 ZI / T:0 D:["2"] C:SELECT 1 ZI
+plf_sql_body	N{S=NOTICE|C=00000|M=fi 1|W=PL/pgSQL function pc_fi(integer) line 1 at RAISE\nSQL function "pc_fsql" statement 1|F=pl_exec.c|L=3909|R=exec_stmt_raise} T:0 D:["11"] C:SELECT 1 ZI
+plf_from_error	N{S=NOTICE|C=00000|M=fi 0|W=PL/pgSQL function pc_fi(integer) line 1 at RAISE|F=pl_exec.c|L=3909|R=exec_stmt_raise} E{S=ERROR|C=22012|M=division by zero|W=PL/pgSQL function pc_fi(integer) line 1 at RETURN|F=int.c|L=870|R=int4div} ZI
+plf_check	C:CREATE TABLE ZI / N{S=NOTICE|C=00000|M=fi 2|W=PL/pgSQL function pc_fi(integer) line 1 at RAISE|F=pl_exec.c|L=3909|R=exec_stmt_raise} C:INSERT 0 2 ZI
+plf_explain	N{S=NOTICE|C=00000|M=fi 2|W=PL/pgSQL function pc_fi(integer) line 1 at RAISE|F=pl_exec.c|L=3909|R=exec_stmt_raise} T:0 D:["Result"] D:["  Output: 5"] C:EXPLAIN ZI
+badtype_union	E{S=ERROR|C=42704|M=type with OID 999999 does not exist|P=8|F=typcache.c|L=471|R=lookup_type_cache} ZI
+badtype_union_all	E{S=ERROR|C=XX000|M=cache lookup failed for type 999999|F=tupdesc.c|L=896|R=TupleDescInitEntry} ZI
+badtype_union_mixed	E{S=ERROR|C=XX000|M=cache lookup failed for type 999999|F=lsyscache.c|L=2852|R=getBaseTypeAndTypmod} ZI
+badtype_union_order	E{S=ERROR|C=42704|M=type with OID 999999 does not exist|P=45|F=typcache.c|L=471|R=lookup_type_cache} ZI
+badtype_window_order	E{S=ERROR|C=42704|M=type with OID 999999 does not exist|P=40|F=typcache.c|L=471|R=lookup_type_cache} ZI
+badtype_window_lag	E{S=ERROR|C=XX000|M=cache lookup failed for type 999999|F=tupdesc.c|L=896|R=TupleDescInitEntry} ZI
+badtype_window_ntile	E{S=ERROR|C=XX000|M=cache lookup failed for type 999999|P=8|F=lsyscache.c|L=2852|R=getBaseTypeAndTypmod} ZI
+badtype_subcol	E{S=ERROR|C=XX000|M=cache lookup failed for type 999999|F=tupdesc.c|L=896|R=TupleDescInitEntry} ZI
+badtype_subcol_func	E{S=ERROR|C=XX000|M=cache lookup failed for type 999999|F=parse_type.c|L=699|R=typeOrDomainTypeRelid} ZI
+badtype_subcol_isnull	1 t:1 T:0 E{S=ERROR|C=XX000|M=cache lookup failed for type 999999|W=unnamed portal parameter $1|F=lsyscache.c|L=3183|R=getTypeInputInfo} ZI
+badtype_insert	E{S=ERROR|C=XX000|M=cache lookup failed for type 999999|F=lsyscache.c|L=2852|R=getBaseTypeAndTypmod} ZI
+badtype_insert_returning	E{S=ERROR|C=XX000|M=cache lookup failed for type 999999|F=tupdesc.c|L=896|R=TupleDescInitEntry} ZI
+badtype_update_isnull	1 t:1 n E{S=ERROR|C=XX000|M=cache lookup failed for type 999999|W=unnamed portal parameter $1|F=lsyscache.c|L=3183|R=getTypeInputInfo} ZI
+badtype_merge_unused	1 t:1 n E{S=ERROR|C=XX000|M=cache lookup failed for type 999999|W=unnamed portal parameter $1|F=lsyscache.c|L=3183|R=getTypeInputInfo} ZI
+loc_int	E{S=ERROR|C=22003|M=integer out of range|F=int.c|L=827|R=int4pl} ZI / T:0 E{S=ERROR|C=22003|M=integer out of range|F=int.c|L=855|R=int4mul} ZI / T:0 E{S=ERROR|C=22003|M=smallint out of range|F=int.c|L=956|R=int2mi} ZI / T:0 E{S=ERROR|C=22003|M=bigint out of range|F=int8.c|L=927|R=int84pl} ZI / T:0 E{S=ERROR|C=22003|M=smallint out of range|F=int.c|L=382|R=i4toi2} ZI / T:0 E{S=ERROR|C=22003|M=bigint out of range|F=int8.c|L=446|R=int8um} ZI / E{S=ERROR|C=22012|M=division by zero|F=int8.c|L=1112|R=int82div} ZI / E{S=ERROR|C=22012|M=division by zero|F=int.c|L=1166|R=int4mod} ZI
+loc_float_numeric	E{S=ERROR|C=2201F|M=cannot take square root of a negative number|F=float.c|L=1452|R=dsqrt} ZI / E{S=ERROR|C=2201E|M=cannot take logarithm of zero|F=float.c|L=1700|R=dlog1} ZI / E{S=ERROR|C=22012|M=division by zero|F=float.c|L=104|R=float_zero_divide_error} ZI / E{S=ERROR|C=22003|M=value out of range: overflow|F=float.c|L=88|R=float_overflow_error} ZI / E{S=ERROR|C=22003|M=integer out of range|F=float.c|L=1227|R=dtoi4} ZI / E{S=ERROR|C=22003|M=input is out of range|F=float.c|L=1770|R=dacos} ZI / E{S=ERROR|C=22012|M=division by zero|F=numeric.c|L=9436|R=div_var} ZI / E{S=ERROR|C=2201F|M=cannot take square root of a negative number|F=numeric.c|L=10491|R=sqrt_var} ZI / E{S=ERROR|C=0A000|M=cannot convert NaN to bigint|F=numeric.c|L=4628|R=numeric_int8_opt_error} ZI
+loc_bind	1 E{S=ERROR|C=22003|M=smallint out of range|F=int.c|L=942|R=int2pl} ZI
+loc_misc	E{S=ERROR|C=22P02|M=invalid input value for enum lms.e: "b"|P=8|F=enum.c|L=129|R=enum_in} ZI / E{S=ERROR|C=22023|M=character number must be positive|F=oracle_compat.c|L=1058|R=chr} ZI / E{S=ERROR|C=22023|M=cannot cast jsonb numeric to type boolean|F=jsonb.c|L=2029|R=cannotCastJsonbValue} ZI / T:0 E{S=ERROR|C=23514|M=value for domain lms.pos violates check constraint "pos_check"|F=execExprInterp.c|L=4497|R=ExecEvalConstraintCheck} ZI / E{S=ERROR|C=42883|M=operator does not exist: integer + text|H=No operator matches the given name and argument types. You might need to add explicit type casts.|P=10|F=parse_oper.c|L=635|R=op_error} ZI / N{S=NOTICE|C=00000|M=table "lms_nope" does not exist, skipping|F=tablecmds.c|L=1506|R=DropErrorMsgNonExistent} C:DROP TABLE ZI
+copy_freeze_refused	G / E{S=ERROR|C=55000|M=cannot perform COPY FREEZE because the table was not created or truncated in the current subtransaction|F=copyfrom.c|L=904|R=CopyFrom} ZI
+copy_fail_line	G / E{S=ERROR|C=57014|M=COPY from stdin failed: bye|W=COPY cpf, line 3|F=copyfromparse.c|L=315|R=CopyGetData} ZI
+copy_csv_quote_lines	G / E{S=ERROR|C=22P04|M=unterminated CSV quoted field|W=COPY cpq, line 1: "1,"un\nterminated\n"|F=copyfromparse.c|L=1919|R=CopyReadAttributesCSV} ZI / G
+loc_routines	C:BEGIN ZT / E{S=ERROR|C=3B001|M=savepoint "nope" does not exist|F=xact.c|L=4593|R=RollbackToSavepoint} ZE / C:ROLLBACK ZI / C:BEGIN ZT / E{S=ERROR|C=3B001|M=savepoint "nope" does not exist|F=xact.c|L=4482|R=ReleaseSavepoint} ZE / C:ROLLBACK ZI / E{S=ERROR|C=34000|M=cursor "nope" does not exist|F=portalcmds.c|L=250|R=PerformPortalClose} ZI / E{S=ERROR|C=42704|M=unrecognized configuration parameter "nope"|F=guc.c|L=1276|R=find_option} ZI / E{S=ERROR|C=22023|M=1 kB is outside the valid range for parameter "work_mem" (64 kB .. 2147483647 kB)|F=guc.c|L=3180|R=parse_and_validate_value} ZI / E{S=ERROR|C=42703|M=column "x" of relation "t" does not exist|P=22|F=parse_target.c|L=1068|R=checkInsertTargets} ZI / E{S=ERROR|C=42703|M=column "nope" of relation "t" does not exist|P=17|F=analyze.c|L=2589|R=transformUpdateTargetList} ZI / E{S=ERROR|C=42703|M=column "nope" of relation "t" does not exist|F=tablecmds.c|L=9326|R=ATExecDropColumn} ZI / E{S=ERROR|C=42703|M=column "nope" does not exist|F=indexcmds.c|L=1975|R=ComputeIndexAttrs} ZI / E{S=ERROR|C=42883|M=function lr.nope() does not exist|F=parse_func.c|L=2496|R=LookupFuncWithArgs} ZI / E{S=ERROR|C=42P01|M=relation "lr.nope" does not exist|F=namespace.c|L=631|R=RangeVarGetRelidExtended} ZI / E{S=ERROR|C=2BP01|M=cannot drop index lr.t_pkey because constraint t_pkey on table lr.t requires it|H=You can drop constraint t_pkey on table lr.t instead.|F=dependency.c|L=787|R=findDependentObjects} ZI / E{S=ERROR|C=22P02|M=malformed array literal: "{1,{2}}"|D=Multidimensional arrays must have sub-arrays with matching dimensions.|P=8|F=arrayfuncs.c|L=780|R=ReadArrayStr} ZI / E{S=ERROR|C=42846|M=cannot cast type boolean to smallint|P=12|F=parse_expr.c|L=2782|R=transformTypeCast} ZI / E{S=ERROR|C=22008|M=date out of range|F=date.c|L=583|R=date_pli} ZI / E{S=ERROR|C=22008|M=interval out of range|F=timestamp.c|L=3519|R=finite_interval_pl} ZI / E{S=ERROR|C=22008|M=timestamp out of range|F=timestamp.c|L=3177|R=timestamp_pl_interval} ZI
+plf_cte_unread	T:0 D:["1"] C:SELECT 1 ZI / T:0 D:["1"] C:SELECT 1 ZI
+explain_widths	T:0 D:["CTE Scan on c  (cost=19.33..23.33 rows=200 width=40)"] D:["  CTE c"] D:["    ->  Bitmap Heap Scan on xw_a  (cost=5.83..19.33 rows=200 width=13)"] D:["          Recheck Cond: (g = 2)"] D:["          ->  Bitmap Index Scan on xw_a_g  (cost=0.00..5.78 rows=200 width=0)"] D:["                Index Cond: (g = 2)"] C:EXPLAIN ZI / T:0 D:["WindowAgg  (cost=140.68..180.66 rows=2000 width=16)"] D:["  Window: w1 AS (PARTITION BY g ORDER BY id ROWS UNBOUNDED PRECEDING)"] D:["  ->  Sort  (cost=140.66..145.66 rows=2000 width=8)"] D:["        Sort Key: g, id"] D:["        ->  Seq Scan on xw_a  (cost=0.00..31.00 rows=2000 width=8)"] C:EXPLAIN ZI / T:0 D:["Insert on public.xw_b  (cost=5.83..19.83 rows=0 width=0)"] D:["  ->  Bitmap Heap Scan on public.xw_a  (cost=5.83..19.83 rows=200 width=40)"] D:["        Output: (xw_a.id + 10000), xw_a.id, '0'::numeric"] D:["        Recheck Cond: (xw_a.g = 9)"] D:["        ->  Bitmap Index Scan on xw_a_g  (cost=0.00..5.78 rows=200 width=0)"] D:["              Index Cond: (xw_a.g = 9)"] C:EXPLAIN ZI / T:0 D:["Function Scan on generate_series  (cost=0.00..0.03 rows=3 width=12)"] C:EXPLAIN ZI / T:0 D:["Aggregate"] D:["  Output: count(*)"] D:["  ->  Bitmap Heap Scan on public.xw_b"] D:["        Recheck Cond: (xw_b.aid = 5)"] D:["        ->  Bitmap Index Scan on xw_b_aid"] D:["              Index Cond: (xw_b.aid = 5)"] C:EXPLAIN ZI / T:0 D:["Append  (cost=0.00..52.50 rows=2500 width=9)"] D:["  ->  Seq Scan on xw_p1 xw_p_1  (cost=0.00..15.99 rows=999 width=8)"] D:["  ->  Seq Scan on xw_p2 xw_p_2  (cost=0.00..24.01 rows=1501 width=10)"] C:EXPLAIN ZI / T:0 D:["Merge on xw_a t"] D:["  ->  Hash Join"] D:["        Hash Cond: (s.id = t.id)"] D:["        ->  Seq Scan on xw_b s"] D:["        ->  Hash"] D:["              ->  Seq Scan on xw_a t"] C:EXPLAIN ZI / T:0 D:["Delete on public.xw_b"] D:["  ->  Hash Join"] D:["        Output: xw_b.ctid, xw_a.ctid"] D:["        Inner Unique: true"] D:["        Hash Cond: (xw_b.aid = xw_a.id)"] D:["        ->  Seq Scan on public.xw_b"] D:["              Output: xw_b.ctid, xw_b.aid"] D:["        ->  Hash"] D:["              Output: xw_a.ctid, xw_a.id"] D:["              ->  Bitmap Heap Scan on public.xw_a"] D:["                    Output: xw_a.ctid, xw_a.id"] D:["                    Recheck Cond: (xw_a.g = 3)"] D:["                    ->  Bitmap Index Scan on xw_a_g"] D:["                          Index Cond: (xw_a.g = 3)"] C:EXPLAIN ZI / C:DROP TABLE ZI
+info_schema_rows	T:0,0 D:["t","id"] D:["t","u"] C:SELECT 2 ZI / T:0,0 D:["t_id_not_null",null] D:["t_pkey",null] D:["t_u_key","YES"] C:SELECT 3 ZI / T:0,0 D:["xmloption","default"] D:["zero_damaged_pages","default"] C:SELECT 2 ZI / N{S=NOTICE|C=00000|M=drop cascades to 2 other objects|D=drop cascades to table isr.t\ndrop cascades to materialized view isr.mv|F=dependency.c|L=1165|R=reportDependentObjects} C:DROP SCHEMA ZI
+stat_counts	C:BEGIN ZT / C:CREATE TABLE ZT / C:CREATE INDEX ZT / C:INSERT 0 1 ZT / C:INSERT 0 1 ZT / C:INSERT 0 1 ZT / T:0,0,0 D:["2","2","1"] C:SELECT 1 ZT / T:0,0,0,0 D:["stc_pkey","2","1","1"] D:["stc_v","0","0","0"] C:SELECT 2 ZT / C:TRUNCATE TABLE ZT / T:0 D:["4"] C:SELECT 1 ZT / T:0,0 D:["stc","AccessExclusiveLock"] D:["stc","RowExclusiveLock"] D:["stc","ShareLock"] D:["stc_pkey","AccessExclusiveLock"] D:["stc_pkey","RowExclusiveLock"] D:["stc_v","AccessExclusiveLock"] D:["stc_v","RowExclusiveLock"] C:SELECT 7 ZT / C:ROLLBACK ZI
+plf_unread_outputs	T:0 D:["1"] D:["2"] D:["3"] C:SELECT 3 ZI / T:0 D:["3"] C:SELECT 1 ZI / N{S=NOTICE|C=00000|M=fi 1|W=PL/pgSQL function pc_fi(integer) line 1 at RAISE|F=pl_exec.c|L=3909|R=exec_stmt_raise} T:0 D:["10"] C:SELECT 1 ZI / C:DROP VIEW ZI
+plf_invalidation	C:PREPARE ZI / N{S=NOTICE|C=00000|M=fi 4|W=PL/pgSQL function pc_fi(integer) line 1 at RAISE|F=pl_exec.c|L=3909|R=exec_stmt_raise} T:0,0 D:["2","1"] C:SELECT 1 ZI / C:CREATE TABLE ZI / T:0,0 D:["2","1"] C:SELECT 1 ZI / C:DROP TABLE ZI / C:ALTER TABLE ZI / N{S=NOTICE|C=00000|M=fi 4|W=PL/pgSQL function pc_fi(integer) line 1 at RAISE|F=pl_exec.c|L=3909|R=exec_stmt_raise} T:0,0 D:["2","1"] C:SELECT 1 ZI / C:ALTER TABLE ZI / C:PREPARE ZI / N{S=NOTICE|C=00000|M=fi 4|W=PL/pgSQL function pc_fi(integer) line 1 at RAISE|F=pl_exec.c|L=3909|R=exec_stmt_raise} T:0,0 D:["2","1"] C:SELECT 1 ZI / C:DEALLOCATE ALL ZI
+guc_reset_all_order	C:SET S:standard_conforming_strings=off ZI / C:SET S:search_path=a ZI / C:SET S:IntervalStyle=iso_8601 ZI / C:SET S:TimeZone ZI / C:SET S:application_name=q ZI / C:RESET S:application_name= S:IntervalStyle=postgres S:search_path="$user", public S:standard_conforming_strings=on S:TimeZone ZI / C:SET S:DateStyle=German, DMY ZI / C:SET S:application_name=q ZI / C:SET S:search_path=a ZI / C:BEGIN ZT / C:RESET S:search_path="$user", public S:application_name= S:DateStyle=ISO, MDY ZT / C:ROLLBACK S:DateStyle=German, DMY S:application_name=q S:search_path=a ZI / C:DISCARD ALL S:application_name= S:search_path="$user", public S:DateStyle=ISO, MDY ZI
+explain_estimates	T:0 D:["WindowAgg  (cost=0.35..151.71 rows=2000 width=12)"] D:["  Window: w1 AS (ORDER BY g ROWS UNBOUNDED PRECEDING)"] D:["  ->  Index Only Scan using xe_a_g on xe_a  (cost=0.28..121.71 rows=2000 width=4)"] C:EXPLAIN ZI / T:0 D:["Aggregate  (cost=126.71..126.72 rows=1 width=8)"] D:["  ->  Index Only Scan using xe_a_g on xe_a  (cost=0.28..121.71 rows=2000 width=4)"] C:EXPLAIN ZI / T:0 D:["MixedAggregate  (cost=0.00..54.11 rows=11 width=12)"] D:["  Hash Key: g"] D:["  Group Key: ()"] D:["  ->  Seq Scan on xe_a  (cost=0.00..39.00 rows=2000 width=4)"] C:EXPLAIN ZI / T:0 D:["Result  (cost=0.00..0.00 rows=0 width=0)"] D:["  One-Time Filter: false"] C:EXPLAIN ZI / T:0 D:["Aggregate  (cost=44.00..44.01 rows=1 width=32)"] D:["  ->  Seq Scan on xe_a  (cost=0.00..39.00 rows=2000 width=4)"] C:EXPLAIN ZI / T:0 D:["Seq Scan on xe_a  (cost=0.00..49.00 rows=667 width=4)"] D:["  Filter: booleq(false, (g > 5))"] C:EXPLAIN ZI / T:0 D:["Seq Scan on xe_b  (cost=0.00..30.90 rows=2090 width=11)"] C:EXPLAIN ZI / T:0 D:["Seq Scan on xe_a  (cost=0.00..44.00 rows=457 width=4)"] D:["  Filter: (arr @> '{3}'::integer[])"] C:EXPLAIN ZI / T:0 D:["Seq Scan on xe_a  (cost=0.00..44.00 rows=810 width=4)"] D:["  Filter: (arr && '{3,4}'::integer[])"] C:EXPLAIN ZI / C:DROP TABLE ZI
+loc_lo_adv	T:0 N{S=WARNING|C=01000|M=you don't own a lock of type ExclusiveLock|F=lock.c|L=2110|R=LockRelease} D:["f"] C:SELECT 1 ZI / C:BEGIN ZT / T:0 D:[""] C:SELECT 1 ZT / T:0 N{S=WARNING|C=01000|M=you don't own a lock of type ExclusiveLock|F=lock.c|L=2149|R=LockRelease} D:["f"] C:SELECT 1 ZT / C:ROLLBACK ZI / T:0 E{S=ERROR|C=42704|M=invalid large-object descriptor: 5|F=be-fsstubs.c|L=131|R=be_lo_close} ZI / T:0 E{S=ERROR|C=42704|M=invalid large-object descriptor: 5|F=be-fsstubs.c|L=160|R=lo_read} ZI / T:0 E{S=ERROR|C=42704|M=large object 5 does not exist|F=be-fsstubs.c|L=321|R=be_lo_unlink} ZI / T:0 E{S=ERROR|C=22023|M=channel name cannot be empty|F=async.c|L=609|R=Async_Notify} ZI / N{S=WARNING|C=25P01|M=there is no transaction in progress|F=xact.c|L=4152|R=EndTransactionBlock} C:ROLLBACK ZI
+copy_bin_ext_neg	G / E{S=ERROR|C=22P04|M=invalid COPY file header (missing length)|F=copyfromparse.c|L=218|R=ReceiveCopyBinaryHeader} ZI
+copy_bin_cut	G / E{S=ERROR|C=22P04|M=unexpected EOF in COPY data|W=COPY cb, line 1, column b|F=copyfromparse.c|L=2040|R=CopyReadBinaryAttribute} ZI
+copy_bin_negsize	G / E{S=ERROR|C=22P04|M=invalid field size|W=COPY cb, line 1, column a|F=copyfromparse.c|L=2030|R=CopyReadBinaryAttribute} ZI
+a263_block_only	T:0 D:["1"] C:SELECT 1 E{S=ERROR|C=25001|M=DISCARD ALL cannot run inside a transaction block|F=xact.c|L=3654|R=PreventInTransactionBlock} ZI / T:0 D:["1"] C:SELECT 1 E{S=ERROR|C=25001|M=CREATE DATABASE cannot run inside a transaction block|F=xact.c|L=3654|R=PreventInTransactionBlock} ZI / T:0 D:["1"] C:SELECT 1 E{S=ERROR|C=25001|M=DROP DATABASE cannot run inside a transaction block|F=xact.c|L=3654|R=PreventInTransactionBlock} ZI
+a263_stale_param_type	1 ZI / C:DROP TABLE C:DROP TYPE C:CREATE TYPE C:CREATE TABLE ZI / E{S=ERROR|C=XX000|M=cache lookup failed for type N|W=unnamed portal parameter $1|F=lsyscache.c|L=3183|R=getTypeInputInfo} ZI
+a265_stale_describe	N N ZI / C:DROP TABLE C:DROP TYPE C:CREATE TYPE C:CREATE TABLE ZI / t:N n ZI / t:N E{S=ERROR|C=XXN|M=cache lookup failed for type N|F=lsyscache.c|L=N|R=getBaseTypeAndTypmod} ZI
+a312_kept_import	1: C:BEGIN ZT / 1: T:0 D:[snapshot] C:SELECT 1 ZT / 0: C:CREATE INDEX ZI / 2: C:SET C:SET ZI / 2: 1 ZI / 2: 2 D:["499"] C:SELECT 1 ZI / 2: 1 ZI / 2: 2 D:["499"] C:SELECT 1 ZI 2 D:["499"] C:SELECT 1 ZI 2 D:["499"] C:SELECT 1 ZI 2 D:["499"] C:SELECT 1 ZI 2 D:["499"] C:SELECT 1 ZI 2 D:["499"] C:SELECT 1 ZI / 2: C:PREPARE T:0 D:["499"] C:SELECT 1 T:0 D:["499"] C:SELECT 1 T:0 D:["499"] C:SELECT 1 ZI / 2: C:BEGIN ZT / 2: C:SET ZT / 2: 2 D:["499"] C:SELECT 1 ZT / 2: 2 D:["499"] C:SELECT 1 ZT / 2: 1 2 D:["499"] C:SELECT 1 ZT / 2: T:0 D:["499"] C:SELECT 1 T:0 D:["499"] C:SELECT 1 T:0 D:["499"] C:SELECT 1 ZT / 2: C:COMMIT ZI / 2: 2 D:["499"] C:SELECT 1 ZI 2 D:["499"] C:SELECT 1 ZI / 1: C:COMMIT ZI / 0: C:DROP TABLE C:DROP FUNCTION ZI
+a312_copy_lock_wait	1: C:BEGIN C:LOCK TABLE C:INSERT 0 1 ZT / 1: C:COMMIT ZI / 2: H d d d d d d d d d d c C:COPY 10 ZI / 0: C:DELETE 1 ZI / 1: C:BEGIN C:LOCK TABLE C:INSERT 0 1 ZT / 1: C:COMMIT ZI / 2: H d d d d d d d d d d c C:COPY 10 ZI / 0: C:DELETE 1 ZI / 1: C:BEGIN C:LOCK TABLE C:INSERT 0 1 ZT / 1: C:COMMIT ZI / 2: T:0 D:["11"] C:SELECT 1 ZI / 0: C:DELETE 1 ZI / 0: C:DROP TABLE ZI
+a312_kept_sticks	1: C:SET C:SET C:BEGIN T:0 D:["1"] C:SELECT 1 ZT / 0: C:CREATE INDEX ZI / 1: 1 2 D:["499"] C:SELECT 1 ZT / 1: C:PREPARE T:0 D:["499"] C:SELECT 1 C:COMMIT ZI / 1: T:0 D:["Aggregate"] D:["  ->  Index Only Scan using a312s_b on a312s"] D:["        Index Cond: (b < 500)"] C:EXPLAIN T:0 D:["Aggregate"] D:["  ->  Index Only Scan using a312s_b on a312s"] D:["        Index Cond: (b < 500)"] C:EXPLAIN ZI / 1: 2 D:["499"] C:SELECT 1 ZI / 0: C:DROP TABLE ZI

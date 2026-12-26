@@ -1,0 +1,262 @@
+> CREATE DOMAIN positive_i AS int CHECK (VALUE > 0)
+-- CREATE DOMAIN
+
+> CREATE TYPE pair_i AS (a positive_i, b text)
+-- CREATE TYPE
+
+> CREATE TABLE src(a positive_i, b text)
+-- CREATE TABLE
+
+> INSERT INTO src VALUES (3, 'ok')
+-- INSERT 0 1
+
+> CREATE FUNCTION sub(i int) RETURNS pair_i LANGUAGE plpgsql AS $$
+> BEGIN
+>   RETURN (SELECT ROW(i, 'x'::text));
+> END $$
+-- CREATE FUNCTION
+
+> SELECT sub(4)
+ERROR 42804: returned record type does not match expected record type
+DETAIL: Returned type integer does not match expected type positive_i in column "a" (position 1).
+CONTEXT: PL/pgSQL function sub(integer) while casting return value to function's return type
+
+> SELECT sub(0)
+ERROR 42804: returned record type does not match expected record type
+DETAIL: Returned type integer does not match expected type positive_i in column "a" (position 1).
+CONTEXT: PL/pgSQL function sub(integer) while casting return value to function's return type
+
+> CREATE FUNCTION sub_next(i int) RETURNS SETOF pair_i LANGUAGE plpgsql AS $$
+> BEGIN
+>   RETURN NEXT (SELECT ROW(i, 'x'::text));
+> END $$
+-- CREATE FUNCTION
+
+> SELECT * FROM sub_next(4)
+ERROR 42804: returned record type does not match expected record type
+DETAIL: Returned type integer does not match expected type positive_i in column "a" (position 1).
+CONTEXT: PL/pgSQL function sub_next(integer) line 3 at RETURN NEXT
+
+> SELECT * FROM sub_next(0)
+ERROR 42804: returned record type does not match expected record type
+DETAIL: Returned type integer does not match expected type positive_i in column "a" (position 1).
+CONTEXT: PL/pgSQL function sub_next(integer) line 3 at RETURN NEXT
+
+> CREATE FUNCTION from_src() RETURNS SETOF pair_i LANGUAGE plpgsql AS $$
+> BEGIN
+>   RETURN NEXT (SELECT ROW(a, b) FROM src);
+>   RETURN NEXT (SELECT ROW(4::positive_i, 'cast'::text));
+>   RETURN NEXT (SELECT ROW(5, 'absent'::text) WHERE false);
+> END $$
+-- CREATE FUNCTION
+
+> SELECT * FROM from_src()
+a:int4 | b:text
+3 | ok
+4 | cast
+NULL | NULL
+-- SELECT 3
+
+> CREATE FUNCTION pairs(i int) RETURNS SETOF record LANGUAGE plpgsql AS $$
+> BEGIN
+>   RETURN NEXT ROW(i, 'x'::text);
+> END $$
+-- CREATE FUNCTION
+
+> SELECT * FROM pairs(4) AS r(a int, b text)
+a:int4 | b:text
+4 | x
+-- SELECT 1
+
+> SELECT * FROM pairs(4) AS r(a positive_i, b text)
+ERROR 42804: returned record type does not match expected record type
+DETAIL: Returned type integer does not match expected type positive_i in column "a" (position 1).
+CONTEXT: PL/pgSQL function pairs(integer) line 3 at RETURN NEXT
+
+> SELECT * FROM pairs(4) AS r(a int, b int)
+ERROR 42804: returned record type does not match expected record type
+DETAIL: Returned type text does not match expected type integer in column "b" (position 2).
+CONTEXT: PL/pgSQL function pairs(integer) line 3 at RETURN NEXT
+
+> SELECT * FROM pairs(4) AS r(a int)
+ERROR 42804: returned record type does not match expected record type
+DETAIL: Number of returned columns (2) does not match expected column count (1).
+CONTEXT: PL/pgSQL function pairs(integer) line 3 at RETURN NEXT
+
+> SELECT * FROM pairs(4) AS r(a int, b text)
+a:int4 | b:text
+4 | x
+-- SELECT 1
+
+> CREATE FUNCTION dom_pairs() RETURNS SETOF record LANGUAGE plpgsql AS $$
+> BEGIN
+>   RETURN NEXT (SELECT ROW(a, b) FROM src);
+> END $$
+-- CREATE FUNCTION
+
+> SELECT pg_typeof(a), a, b FROM dom_pairs() AS r(a positive_i, b text)
+pg_typeof:regtype | a:int4 | b:text
+positive_i | 3 | ok
+-- SELECT 1
+
+> SELECT * FROM dom_pairs() AS r(a int, b text)
+ERROR 42804: returned record type does not match expected record type
+DETAIL: Returned type positive_i does not match expected type integer in column "a" (position 1).
+CONTEXT: PL/pgSQL function dom_pairs() line 3 at RETURN NEXT
+
+> CREATE FUNCTION q_pairs() RETURNS SETOF record LANGUAGE plpgsql AS $$
+> BEGIN
+>   RETURN QUERY SELECT a, b FROM src;
+> END $$
+-- CREATE FUNCTION
+
+> SELECT * FROM q_pairs() AS r(a positive_i, b text)
+a:int4 | b:text
+3 | ok
+-- SELECT 1
+
+> SELECT * FROM q_pairs() AS r(a int, b text)
+ERROR 42804: structure of query does not match function result type
+DETAIL: Returned type positive_i does not match expected type integer in column "a" (position 1).
+CONTEXT: SQL statement "SELECT a, b FROM src"
+CONTEXT: PL/pgSQL function q_pairs() line 3 at RETURN QUERY
+
+> SELECT * FROM pairs(4) AS r(f1 positive_i, f2 text)
+ERROR 42804: returned record type does not match expected record type
+DETAIL: Returned type integer does not match expected type positive_i in column "f1" (position 1).
+CONTEXT: PL/pgSQL function pairs(integer) line 3 at RETURN NEXT
+
+> CREATE FUNCTION forwarded(i positive_i) RETURNS pair_i LANGUAGE plpgsql AS $$
+> BEGIN
+>   RETURN (SELECT ROW(i, 'forwarded'::text));
+> END $$
+-- CREATE FUNCTION
+
+> SELECT forwarded(7)
+forwarded:user
+(7,forwarded)
+-- SELECT 1
+
+> CREATE FUNCTION assigned(i int) RETURNS SETOF record LANGUAGE plpgsql AS $$
+> DECLARE r record;
+> BEGIN
+>   r := (SELECT ROW(i, 'x'::text));
+>   RETURN NEXT r;
+> END $$
+-- CREATE FUNCTION
+
+> SELECT * FROM assigned(3) AS x(a positive_i, b text)
+ERROR 42804: wrong record type supplied in RETURN NEXT
+DETAIL: Returned type integer does not match expected type positive_i in column "a" (position 1).
+CONTEXT: PL/pgSQL function assigned(integer) line 5 at RETURN NEXT
+
+> SELECT * FROM assigned(3) AS x(a int, b text)
+a:int4 | b:text
+3 | x
+-- SELECT 1
+
+> CREATE FUNCTION var_query(i positive_i) RETURNS SETOF record LANGUAGE plpgsql AS $$
+> BEGIN
+>   RETURN QUERY SELECT i, 'v'::text;
+> END $$
+-- CREATE FUNCTION
+
+> SELECT * FROM var_query(3) AS x(a positive_i, b text)
+a:int4 | b:text
+3 | v
+-- SELECT 1
+
+> SELECT * FROM var_query(3) AS x(a int, b text)
+ERROR 42804: structure of query does not match function result type
+DETAIL: Returned type positive_i does not match expected type integer in column "a" (position 1).
+CONTEXT: SQL statement "SELECT i, 'v'::text"
+CONTEXT: PL/pgSQL function var_query(positive_i) line 3 at RETURN QUERY
+
+> CREATE FUNCTION quoted_pair() RETURNS SETOF record LANGUAGE plpgsql AS $$
+> DECLARE "Mixed Case" record;
+> BEGIN
+>   SELECT a, b INTO "Mixed Case" FROM src;
+>   RETURN NEXT "Mixed Case";
+> END $$
+-- CREATE FUNCTION
+
+> SELECT * FROM quoted_pair() AS x(a int, b text)
+ERROR 42804: wrong record type supplied in RETURN NEXT
+DETAIL: Returned type positive_i does not match expected type integer in column "a" (position 1).
+CONTEXT: PL/pgSQL function quoted_pair() line 5 at RETURN NEXT
+
+> SELECT * FROM quoted_pair() AS x(a positive_i, b text)
+a:int4 | b:text
+3 | ok
+-- SELECT 1
+
+> CREATE FUNCTION field_pair(x int) RETURNS SETOF record LANGUAGE plpgsql AS $$
+> DECLARE r record;
+> BEGIN
+>   SELECT 1::positive_i AS a, 'field'::text AS b INTO r;
+>   r.a := x;
+>   RETURN NEXT (SELECT ROW(r.a, r.b));
+> END $$
+-- CREATE FUNCTION
+
+> SELECT * FROM field_pair(2) AS x(a positive_i, b text)
+a:int4 | b:text
+2 | field
+-- SELECT 1
+
+> SELECT * FROM field_pair(2) AS x(a int, b text)
+ERROR 42804: returned record type does not match expected record type
+DETAIL: Returned type positive_i does not match expected type integer in column "a" (position 1).
+CONTEXT: PL/pgSQL function field_pair(integer) line 6 at RETURN NEXT
+
+> SELECT * FROM field_pair(0) AS x(a positive_i, b text)
+ERROR 23514: value for domain positive_i violates check constraint "positive_i_check"
+CONTEXT: PL/pgSQL function field_pair(integer) line 5 at assignment
+OBJECTS: schema=public datatype=positive_i constraint=positive_i_check
+
+> CREATE FUNCTION each_pair() RETURNS SETOF record LANGUAGE plpgsql AS $$
+> DECLARE r record;
+> BEGIN
+>   FOREACH r IN ARRAY ARRAY[ROW(0, 'each'::text)] LOOP
+>     RETURN NEXT r;
+>   END LOOP;
+> END $$
+-- CREATE FUNCTION
+
+> SELECT * FROM each_pair() AS x(a positive_i, b text)
+ERROR 42804: wrong record type supplied in RETURN NEXT
+DETAIL: Returned type integer does not match expected type positive_i in column "a" (position 1).
+CONTEXT: PL/pgSQL function each_pair() line 5 at RETURN NEXT
+
+> CREATE FUNCTION choose_pair(d boolean) RETURNS SETOF record LANGUAGE plpgsql AS $$
+> DECLARE r record;
+> BEGIN
+>   IF d THEN
+>     SELECT 4::positive_i AS a INTO r;
+>   ELSE
+>     SELECT 5 AS a INTO r;
+>   END IF;
+>   RETURN NEXT r;
+> END $$
+-- CREATE FUNCTION
+
+> SELECT * FROM choose_pair(true) AS x(a positive_i)
+a:int4
+4
+-- SELECT 1
+
+> SELECT * FROM choose_pair(false) AS x(a positive_i)
+ERROR 42804: wrong record type supplied in RETURN NEXT
+DETAIL: Returned type integer does not match expected type positive_i in column "a" (position 1).
+CONTEXT: PL/pgSQL function choose_pair(boolean) line 9 at RETURN NEXT
+
+> SELECT * FROM choose_pair(false) AS x(a int)
+a:int4
+5
+-- SELECT 1
+
+> SELECT * FROM choose_pair(true) AS x(a int)
+ERROR 42804: wrong record type supplied in RETURN NEXT
+DETAIL: Returned type positive_i does not match expected type integer in column "a" (position 1).
+CONTEXT: PL/pgSQL function choose_pair(boolean) line 9 at RETURN NEXT
+

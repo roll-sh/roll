@@ -1,0 +1,280 @@
+> CREATE TABLE a362_sp (id int, k int, t text, f float8, n numeric) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a362_sp SELECT i, CASE WHEN i % 11 = 0 THEN NULL ELSE i % 40 END, 'v' || i, i / 4.0, (i % 7) + 0.25 FROM generate_series(1, 3000) i
+-- INSERT 0 3000
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> SELECT k FROM a362_sp OFFSET 2990
+k:int4
+31
+NULL
+33
+34
+35
+36
+37
+38
+39
+0
+-- SELECT 10
+
+> SELECT id, k FROM a362_sp LIMIT 5 OFFSET 100
+id:int4 | k:int4
+101 | 21
+102 | 22
+103 | 23
+104 | 24
+105 | 25
+-- SELECT 5
+
+> SELECT t, n FROM a362_sp LIMIT 4
+t:text | n:numeric
+v1 | 1.25
+v2 | 2.25
+v3 | 3.25
+v4 | 4.25
+-- SELECT 4
+
+> SELECT f, n FROM a362_sp OFFSET 2996
+f:float8 | n:numeric
+749.25 | 1.25
+749.5 | 2.25
+749.75 | 3.25
+750 | 4.25
+-- SELECT 4
+
+> SELECT k + 1, id FROM a362_sp OFFSET 2995
+?column?:int4 | id:int4
+37 | 2996
+38 | 2997
+39 | 2998
+40 | 2999
+1 | 3000
+-- SELECT 5
+
+> SELECT n * 2 FROM a362_sp LIMIT 3 OFFSET 7
+?column?:numeric
+2.50
+4.50
+6.50
+-- SELECT 3
+
+> SELECT k, id FROM a362_sp LIMIT 3 OFFSET 20
+k:int4 | id:int4
+21 | 21
+NULL | 22
+23 | 23
+-- SELECT 3
+
+> SELECT md5(string_agg(k::text, ',')), md5(string_agg(t, ',')) FROM (SELECT k, t FROM a362_sp OFFSET 0) x
+md5:text | md5:text
+20d1da2e3181fa926e9a7c798cc35330 | 2acc486f09b55d28f8c3a94d37df22cd
+-- SELECT 1
+
+> SELECT ctid, k FROM a362_sp LIMIT 3 OFFSET 500
+ctid:27 | k:int4
+(3,92) | 21
+(3,93) | 22
+(3,94) | 23
+-- SELECT 3
+
+> SELECT k FROM a362_sp WHERE id > 2996
+k:int4
+37
+38
+39
+0
+-- SELECT 4
+
+> SELECT x.y, i.k FROM (VALUES (1), (2), (3)) x(y), LATERAL (SELECT k FROM a362_sp OFFSET 2997 + x.y) i
+y:int4 | k:int4
+1 | 39
+1 | 0
+2 | 0
+-- SELECT 3
+
+> ALTER TABLE a362_sp ADD COLUMN z int DEFAULT 7
+-- ALTER TABLE
+
+> INSERT INTO a362_sp SELECT i, i % 40, 'w' || i, i / 4.0, 1.5, i FROM generate_series(3001, 3010) i
+-- INSERT 0 10
+
+> SELECT k, z FROM a362_sp OFFSET 2996
+k:int4 | z:int4
+37 | 7
+38 | 7
+39 | 7
+0 | 7
+1 | 3001
+2 | 3002
+3 | 3003
+4 | 3004
+5 | 3005
+6 | 3006
+7 | 3007
+8 | 3008
+9 | 3009
+10 | 3010
+-- SELECT 14
+
+> SELECT z FROM a362_sp LIMIT 3
+z:int4
+7
+7
+7
+-- SELECT 3
+
+> SELECT id, n, z FROM a362_sp OFFSET 3007
+id:int4 | n:numeric | z:int4
+3008 | 1.5 | 3008
+3009 | 1.5 | 3009
+3010 | 1.5 | 3010
+-- SELECT 3
+
+> ALTER TABLE a362_sp DROP COLUMN f
+-- ALTER TABLE
+
+> SELECT k, n FROM a362_sp OFFSET 3006
+k:int4 | n:numeric
+7 | 1.5
+8 | 1.5
+9 | 1.5
+10 | 1.5
+-- SELECT 4
+
+> SELECT id, z FROM a362_sp OFFSET 3006
+id:int4 | z:int4
+3007 | 3007
+3008 | 3008
+3009 | 3009
+3010 | 3010
+-- SELECT 4
+
+> SELECT t FROM a362_sp LIMIT 4 OFFSET 2998
+t:text
+v2999
+v3000
+w3001
+w3002
+-- SELECT 4
+
+> CREATE TABLE a362_spx (id int, big text, k int) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> ALTER TABLE a362_spx ALTER COLUMN big SET STORAGE EXTERNAL
+-- ALTER TABLE
+
+> INSERT INTO a362_spx SELECT i, CASE WHEN i % 5 = 0 THEN repeat(md5(i::text), 200) ELSE 'small' END, i % 9 FROM generate_series(1, 300) i
+-- INSERT 0 300
+
+> SELECT k FROM a362_spx OFFSET 294
+k:int4
+7
+8
+0
+1
+2
+3
+-- SELECT 6
+
+> SELECT id, length(big) FROM a362_spx OFFSET 294
+id:int4 | length:int4
+295 | 6400
+296 | 5
+297 | 5
+298 | 5
+299 | 5
+300 | 6400
+-- SELECT 6
+
+> SELECT id, k FROM a362_spx LIMIT 3 OFFSET 100
+id:int4 | k:int4
+101 | 2
+102 | 3
+103 | 4
+-- SELECT 3
+
+> SELECT md5(big) FROM a362_spx LIMIT 1 OFFSET 4
+md5:text
+6d357f1fc080a7f2d8d6559a7b60ae17
+-- SELECT 1
+
+> BEGIN
+-- BEGIN
+
+> DECLARE a362_c NO SCROLL CURSOR FOR SELECT id, k FROM a362_sp
+-- DECLARE CURSOR
+
+> FETCH 3 FROM a362_c
+id:int4 | k:int4
+1 | 1
+2 | 2
+3 | 3
+-- FETCH 3
+
+> FETCH 2 FROM a362_c
+id:int4 | k:int4
+4 | 4
+5 | 5
+-- FETCH 2
+
+> MOVE 3000 FROM a362_c
+-- MOVE 3000
+
+> FETCH 2 FROM a362_c
+id:int4 | k:int4
+3006 | 6
+3007 | 7
+-- FETCH 2
+
+> CLOSE a362_c
+-- CLOSE CURSOR
+
+> COMMIT
+-- COMMIT
+
+> BEGIN
+-- BEGIN
+
+> SELECT k FROM a362_sp LIMIT 2 FOR UPDATE
+k:int4
+1
+2
+-- SELECT 2
+
+> DECLARE a362_u CURSOR FOR SELECT id, k FROM a362_sp
+-- DECLARE CURSOR
+
+> FETCH 4 FROM a362_u
+id:int4 | k:int4
+1 | 1
+2 | 2
+3 | 3
+4 | 4
+-- FETCH 4
+
+> UPDATE a362_sp SET k = -5 WHERE CURRENT OF a362_u
+-- UPDATE 1
+
+> FETCH 2 FROM a362_u
+id:int4 | k:int4
+5 | 5
+6 | 6
+-- FETCH 2
+
+> COMMIT
+-- COMMIT
+
+> SELECT id, k FROM a362_sp WHERE k = -5
+id:int4 | k:int4
+4 | -5
+-- SELECT 1
+
+> SELECT count(*), sum(k) FROM a362_sp
+count:int8 | sum:int8
+3010 | 53218
+-- SELECT 1
+
