@@ -200,6 +200,26 @@ async fn read_only_is_refused_by_sqlite() {
     c.execute(Statement::new("SELECT * FROM t", vec![]), only).await.unwrap();
 }
 
+/// Clients that leave at any moment, also while their commit is stored, leave a database that goes on.
+#[tokio::test]
+async fn clients_that_leave() {
+    let db = open(&pool(|c| c.limits.stage_bytes = 64 << 10)).await;
+    let mut c = db.connect().await.unwrap();
+    c.sequence("CREATE TABLE t(n, b)".into(), BOUNDS).await.unwrap();
+    for i in 0..300u64 {
+        let mut leaves = db.connect().await.unwrap();
+        // (Every fourth changes more than the worker keeps.)
+        let sql = format!("INSERT INTO t VALUES ({i}, zeroblob({}))", if i % 4 == 0 { 200_000 } else { 10 });
+        let _ = tokio::time::timeout(Duration::from_micros(i * 37 % 3000), run(&mut leaves, &sql)).await;
+        drop(leaves);
+        if i % 10 == 0 {
+            run(&mut c, "INSERT INTO t VALUES (-1, 0)").await.unwrap_or_else(|e| panic!("after {i}: {e}"));
+        }
+    }
+    assert_eq!(one(&mut c, "SELECT count(*) FROM t WHERE n = -1").await, "30");
+    assert_eq!(one(&mut c, "PRAGMA integrity_check").await, "ok");
+}
+
 /// What object storage hasn't taken is never said to be stored, and is gone when the node is.
 #[tokio::test]
 async fn storage_that_fails() {
