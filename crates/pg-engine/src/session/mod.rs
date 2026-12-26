@@ -4289,100 +4289,7 @@ impl Session {
                 "SET CONSTRAINTS can only be used in transaction blocks",
             ));
         }
-        let names: Vec<(Option<String>, String)> = s
-            .constraints
-            .iter()
-            .filter_map(|n| match &n.node {
-                Some(NodeEnum::RangeVar(rv)) => Some((
-                    (!rv.schemaname.is_empty()).then(|| rv.schemaname.clone()),
-                    rv.relname.clone(),
-                )),
-                _ => None,
-            })
-            .collect();
-        let deferred = s.deferred;
-        self.with_ctx(&[], |ctx| {
-            let cat = ctx.catalog();
-            let mut oids = std::collections::HashSet::new();
-            for (schema, name) in &names {
-                let schemas = match schema {
-                    Some(s) => vec![ctx.search_path.namespace_oid(&cat, s)?],
-                    None => cat.effective_path(&ctx.search_path),
-                };
-                let mut found = false;
-                for sch in schemas {
-                    for con in cat
-                        .tables
-                        .values()
-                        .filter(|t| t.schema == sch)
-                        .flat_map(|t| t.constraints.iter())
-                        .filter(|c| &c.name == name)
-                    {
-                        if !con.deferral().0 {
-                            return Err(Error::new(
-                                code::WRONG_OBJECT_TYPE,
-                                format!("constraint \"{name}\" is not deferrable"),
-                            ));
-                        }
-                        oids.insert(con.oid);
-                        found = true;
-                    }
-                    // Constraint triggers are constraints too.
-                    for x in cat.triggers.values().filter(|x| {
-                        x.constraint
-                            && &x.name == name
-                            && cat.tables.get(&x.table).is_some_and(|t| t.schema == sch)
-                    }) {
-                        if !x.deferrable {
-                            return Err(Error::new(
-                                code::WRONG_OBJECT_TYPE,
-                                format!("constraint \"{name}\" is not deferrable"),
-                            ));
-                        }
-                        oids.insert(x.oid);
-                        found = true;
-                    }
-                    if found {
-                        break;
-                    }
-                }
-                if !found {
-                    return Err(Error::new(
-                        code::UNDEFINED_OBJECT,
-                        format!("constraint \"{name}\" does not exist"),
-                    ));
-                }
-            }
-            // A partitioned table's constraint takes its partitions' along (conparentid).
-            loop {
-                let more: Vec<u32> = cat
-                    .tables
-                    .values()
-                    .flat_map(|t| t.constraints.iter())
-                    .filter(|c| c.parent != 0 && oids.contains(&c.parent) && !oids.contains(&c.oid))
-                    .map(|c| c.oid)
-                    .collect();
-                if more.is_empty() {
-                    break;
-                }
-                oids.extend(more);
-            }
-            {
-                let mut txn = ctx.txn.borrow_mut();
-                if names.is_empty() {
-                    txn.all_deferred = Some(deferred);
-                    txn.constraint_modes.clear();
-                } else {
-                    txn.constraint_modes
-                        .extend(oids.iter().map(|o| (*o, deferred)));
-                }
-            }
-            if !deferred {
-                crate::exec::trigger::fire_deferred(ctx, (!names.is_empty()).then_some(&oids), true)?;
-                crate::exec::dml::check_deferred(ctx, (!names.is_empty()).then_some(&oids), true)?;
-            }
-            Ok(())
-        })?;
+        self.with_ctx(&[], |ctx| set_constraints(ctx, s))?;
         Ok(QueryResult::command("SET CONSTRAINTS"))
     }
 
@@ -5169,4 +5076,100 @@ fn plan_total_cost(
     } else {
         total
     }
+}
+
+/// SET CONSTRAINTS (AfterTriggerSetState), a client's or a function's.
+pub(crate) fn set_constraints(ctx: &ExecCtx, s: &pb::ConstraintsSetStmt) -> Result<()> {
+    let names: Vec<(Option<String>, String)> = s
+        .constraints
+        .iter()
+        .filter_map(|n| match &n.node {
+            Some(NodeEnum::RangeVar(rv)) => Some((
+                (!rv.schemaname.is_empty()).then(|| rv.schemaname.clone()),
+                rv.relname.clone(),
+            )),
+            _ => None,
+        })
+        .collect();
+    let deferred = s.deferred;
+    let cat = ctx.catalog();
+    let mut oids = std::collections::HashSet::new();
+    for (schema, name) in &names {
+        let schemas = match schema {
+            Some(s) => vec![ctx.search_path.namespace_oid(&cat, s)?],
+            None => cat.effective_path(&ctx.search_path),
+        };
+        let mut found = false;
+        for sch in schemas {
+            for con in cat
+                .tables
+                .values()
+                .filter(|t| t.schema == sch)
+                .flat_map(|t| t.constraints.iter())
+                .filter(|c| &c.name == name)
+            {
+                if !con.deferral().0 {
+                    return Err(Error::new(
+                        code::WRONG_OBJECT_TYPE,
+                        format!("constraint \"{name}\" is not deferrable"),
+                    ));
+                }
+                oids.insert(con.oid);
+                found = true;
+            }
+            // Constraint triggers are constraints too.
+            for x in cat.triggers.values().filter(|x| {
+                x.constraint
+                    && &x.name == name
+                    && cat.tables.get(&x.table).is_some_and(|t| t.schema == sch)
+            }) {
+                if !x.deferrable {
+                    return Err(Error::new(
+                        code::WRONG_OBJECT_TYPE,
+                        format!("constraint \"{name}\" is not deferrable"),
+                    ));
+                }
+                oids.insert(x.oid);
+                found = true;
+            }
+            if found {
+                break;
+            }
+        }
+        if !found {
+            return Err(Error::new(
+                code::UNDEFINED_OBJECT,
+                format!("constraint \"{name}\" does not exist"),
+            ));
+        }
+    }
+    // A partitioned table's constraint takes its partitions' along (conparentid).
+    loop {
+        let more: Vec<u32> = cat
+            .tables
+            .values()
+            .flat_map(|t| t.constraints.iter())
+            .filter(|c| c.parent != 0 && oids.contains(&c.parent) && !oids.contains(&c.oid))
+            .map(|c| c.oid)
+            .collect();
+        if more.is_empty() {
+            break;
+        }
+        oids.extend(more);
+    }
+    {
+        let mut txn = ctx.txn.borrow_mut();
+        if names.is_empty() {
+            txn.all_deferred = Some(deferred);
+            txn.constraint_modes.clear();
+        } else {
+            txn.constraint_modes
+                .extend(oids.iter().map(|o| (*o, deferred)));
+        }
+    }
+    if !deferred {
+        crate::exec::trigger::fire_deferred(ctx, (!names.is_empty()).then_some(&oids), true)?;
+        crate::exec::dml::check_deferred(ctx, (!names.is_empty()).then_some(&oids), true)?;
+    }
+    Ok(())
 }

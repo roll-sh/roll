@@ -3319,7 +3319,7 @@ impl Ddl<'_, '_> {
             }
             matches.sort_by_key(|m| m.0);
         }
-        let Some(&(_, _, pk_without_overlaps)) = matches.iter().find(|m| !m.1) else {
+        let Some(&(pk_index, _, pk_without_overlaps)) = matches.iter().find(|m| !m.1) else {
             if !matches.is_empty() {
                 return Err(Error::new(
                     code::OBJECT_NOT_IN_PREREQUISITE_STATE,
@@ -3383,8 +3383,9 @@ impl Ddl<'_, '_> {
             Some(n) => n,
             None => self.constraint_name(t, &colnames, "fkey"),
         };
-        for (c, r) in f.cols.iter().zip(&ref_cols) {
-            self.fk_columns_fit(&name, t, *c, &parent, *r)?;
+        let pk_index = self.cat.index(pk_index).cloned();
+        for (i, (c, r)) in f.cols.iter().zip(&ref_cols).enumerate() {
+            self.fk_columns_fit(&name, t, *c, &parent, *r, pk_index.as_deref(), f.period && i + 1 == f.cols.len())?;
         }
         if matches!(f.on_delete, FkAction::SetNull) || matches!(f.on_update, FkAction::SetNull) {
             for c in &f.cols {
@@ -7571,40 +7572,47 @@ impl Ddl<'_, '_> {
                 }
                 let there = if own { None } else { self.cat.tables.get(ref_table).cloned() };
                 let Some(parent) = (if own { Some(t) } else { there.as_deref() }) else { continue };
-                for (a, r) in columns.iter().zip(ref_columns) {
-                    self.fk_columns_fit(&c.name, t, *a, parent, *r)?;
+                let ix = crate::catalog::depend::fk_index(&self.cat, *ref_table, ref_columns).and_then(|i| self.cat.index(i));
+                for (i, (a, r)) in columns.iter().zip(ref_columns).enumerate() {
+                    self.fk_columns_fit(&c.name, t, *a, parent, *r, ix.map(|x| &**x), c.is_period() && i + 1 == columns.len())?;
                 }
             }
         }
         for (child, con) in self.cat.referencing_fks(t.oid) {
             if child.oid != t.oid
-                && let ConstraintKind::ForeignKey { columns, ref_columns, .. } = &con.kind
+                && let ConstraintKind::ForeignKey { columns, ref_table, ref_columns, .. } = &con.kind
                 && ref_columns.iter().any(|i| changed.contains(i))
             {
-                for (a, r) in columns.iter().zip(ref_columns) {
-                    self.fk_columns_fit(&con.name, &child, *a, t, *r)?;
+                let ix = crate::catalog::depend::fk_index(&self.cat, *ref_table, ref_columns).and_then(|i| self.cat.index(i));
+                for (i, (a, r)) in columns.iter().zip(ref_columns).enumerate() {
+                    self.fk_columns_fit(&con.name, &child, *a, t, *r, ix.map(|x| &**x), con.is_period() && i + 1 == columns.len())?;
                 }
             }
         }
         Ok(())
     }
 
-    /// Whether column `c` of `t` can reference column `r` of `parent` in foreign key `name` (ATAddForeignKeyConstraint): an equality
-    /// of their types, and one notion of what is equal.
-    fn fk_columns_fit(&self, name: &str, t: &Table, c: usize, parent: &Table, r: usize) -> Result<()> {
+    /// Whether column `c` of `t` can reference column `r` of `parent`, which index `ix` keys, in foreign key `name`
+    /// (ATAddForeignKeyConstraint): an equality of their types, and one notion of what is equal.
+    #[allow(clippy::too_many_arguments)]
+    fn fk_columns_fit(&self, name: &str, t: &Table, c: usize, parent: &Table, r: usize, ix: Option<&Index>, overlaps: bool) -> Result<()> {
         let (from, to) = (&t.columns[c], &parent.columns[r]);
         let refused = |code, detail: String| {
             let columns = format!("Key columns \"{}\" of the referencing table and \"{}\" of the referenced table", from.name, to.name);
             Err(Error::new(code, format!("foreign key constraint \"{name}\" cannot be implemented")).detail(format!("{columns} {detail}")))
         };
-        if !fk_types_compatible(&from.ty, &to.ty) {
+        if !fk_types_compatible(&self.cat, ix, r, &from.ty, &to.ty, overlaps) {
             // (format_type_be: no typmod.)
             let (a, b) = (from.ty.without_typmod().display(), to.ty.without_typmod().display());
             return refused(code::DATATYPE_MISMATCH, format!("are of incompatible types: {a} and {b}."));
         }
+        // (elog(ERROR): text <- "char", whose implicit cast has let it come this far.)
+        if from.ty.collatable() != to.ty.collatable() {
+            return Err(crate::error::internal("key columns are not both collatable"));
+        }
         // Different collations only when both are deterministic: the keys need one
         // notion of equality.
-        if from.ty.collatable() && to.ty.collatable() {
+        if from.ty.collatable() {
             let coll = |col: &crate::catalog::Column| col.collation.clone().unwrap_or_else(|| col.ty.default_collation().unwrap_or("default").to_string());
             let (a, b) = (coll(from), coll(to));
             let det = |n: &str| crate::types::collation::by_name(&self.cat, n).is_none_or(|k| k.deterministic);
@@ -12263,43 +12271,15 @@ fn uses_user_type(e: &Expr) -> bool {
     found
 }
 
-/// Whether a foreign key's referencing column type `a` works with its referenced key's type
-/// `b` (ATAddForeignKeyConstraint: an equality operator of the key's opfamily, or an
-/// implicit cast to the key's type).
-fn fk_types_compatible(a: &DataType, b: &DataType) -> bool {
-    a.same_base(b)
-        || matches!(
-            (a, b),
-            (
-                DataType::Int2 | DataType::Int4 | DataType::Int8,
-                DataType::Int2 | DataType::Int4 | DataType::Int8
-            )
-        )
-        || matches!(
-            (a, b),
-            (
-                DataType::Text
-                    | DataType::Varchar(_)
-                    | DataType::Name
-                    | DataType::Bpchar(_),
-                DataType::Text
-                    | DataType::Varchar(_)
-                    | DataType::Name
-                    | DataType::Bpchar(_)
-            )
-        )
-        // (Cross-type equality in the opfamily: float_ops, datetime_ops.)
-        || matches!(
-            (a, b),
-            (DataType::Float4 | DataType::Float8, DataType::Float4 | DataType::Float8)
-                | (
-                    DataType::Date | DataType::Timestamp(_) | DataType::Timestamptz(_),
-                    DataType::Date | DataType::Timestamp(_) | DataType::Timestamptz(_)
-                )
-        )
-        // Else an implicit cast from the referencing type to the key's type does
-        // (with the key's own equality).
-        || crate::sql::func::can_coerce(a, b)
+/// Whether a foreign key's referencing column type `a` works with column `pc` of type `b` that index
+/// `ix` keys (ATAddForeignKeyConstraint: an equality operator of the key's operator family, or an
+/// implicit cast to its class's type).
+fn fk_types_compatible(cat: &Catalog, ix: Option<&Index>, pc: usize, a: &DataType, b: &DataType, overlaps: bool) -> bool {
+    // (A key on a type without a class, of a build that took it, goes with its own type.)
+    match ix.and_then(|ix| crate::catalog::system::fk_key_ops(cat, ix, pc, b, a, overlaps)) {
+        Some(k) => k.across.is_some() || k.cast,
+        None => a.same_base(b),
+    }
 }
 
 /// A name a DEFAULT doesn't find is taken for a column reference, which it can't have.

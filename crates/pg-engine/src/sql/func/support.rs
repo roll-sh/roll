@@ -59,6 +59,151 @@ fn no_longer(name: &'static str) -> Error {
     Error::new(code::FEATURE_NOT_SUPPORTED, format!("{name} is no longer supported"))
 }
 
+/// ArrayGetIntegerTypmods: a type modifier's numbers as a typmodin function gets them.
+fn modifiers(v: &Value) -> Result<Vec<i32>> {
+    let Value::Array(a) = v else { return Err(crate::error::internal("a type modifier's array")) };
+    if a.dims.len() != 1 {
+        return Err(Error::new(code::ARRAY_SUBSCRIPT_ERROR, "typmod array must be one-dimensional"));
+    }
+    if a.items.iter().any(Value::is_null) {
+        return Err(Error::new(code::NULL_VALUE_NOT_ALLOWED, "typmod array must not contain nulls"));
+    }
+    let number = |v: &Value| match v {
+        Value::Text(s) => crate::types::text::parse_int(s, "integer", i32::MIN as i64, i32::MAX as i64).map(|n| n as i32),
+        _ => Err(crate::error::internal("a type modifier's array")),
+    };
+    a.items.iter().map(number).collect()
+}
+
+fn bad_modifier(msg: impl Into<String>) -> Error {
+    Error::new(code::INVALID_PARAMETER_VALUE, msg)
+}
+
+/// The one number a type's modifier is.
+fn one_modifier(v: &Value) -> Result<i32> {
+    match modifiers(v)?[..] {
+        [n] => Ok(n),
+        _ => Err(bad_modifier("invalid type modifier")),
+    }
+}
+
+/// bpchartypmodin, varchartypmodin, bittypmodin, varbittypmodin: a length up to `most`, `header` added.
+fn length_typmodin(v: &Value, name: &str, most: i32, header: i32) -> Result<Value> {
+    match one_modifier(v)? {
+        n if n < 1 => Err(bad_modifier(format!("length for type {name} must be at least 1"))),
+        n if n > most => Err(bad_modifier(format!("length for type {name} cannot exceed {most}"))),
+        n => Ok(Value::Int4(n + header)),
+    }
+}
+
+/// anytime_typmodin, anytimestamp_typmodin.
+fn time_typmodin(v: &Value, name: &str, zone: &str, c: &FnCtx) -> Result<Value> {
+    Ok(Value::Int4(precision(one_modifier(v)?, name, zone, c)?))
+}
+
+/// Seconds' digits, at most 6.
+fn precision(n: i32, name: &str, zone: &str, c: &FnCtx) -> Result<i32> {
+    if n < 0 {
+        return Err(bad_modifier(format!("{name}({n}){zone} precision must not be negative")));
+    }
+    if n > 6 {
+        c.exec.notice(crate::session::warning(code::INVALID_PARAMETER_VALUE, format!("{name}({n}){zone} precision reduced to maximum allowed, 6")));
+    }
+    Ok(n.min(6))
+}
+
+fn numeric_typmodin(a: &[Value], _: &FnCtx) -> Result<Value> {
+    let (p, s) = match modifiers(&a[0])?[..] {
+        [p] => (p, 0),
+        [p, s] => (p, s),
+        _ => return Err(bad_modifier("invalid NUMERIC type modifier")),
+    };
+    if !(1..=1000).contains(&p) {
+        return Err(bad_modifier(format!("NUMERIC precision {p} must be between 1 and 1000")));
+    }
+    if !(-1000..=1000).contains(&s) {
+        return Err(bad_modifier(format!("NUMERIC scale {s} must be between -1000 and 1000")));
+    }
+    Ok(Value::Int4(((p << 16) | (s & 0x7ff)) + 4))
+}
+
+fn interval_typmodin(a: &[Value], c: &FnCtx) -> Result<Value> {
+    const FULL: i32 = 0x7fff;
+    let m = modifiers(&a[0])?;
+    let invalid = || bad_modifier("invalid INTERVAL type modifier");
+    // (The fields' bits: MONTH 1, YEAR 2, DAY 3, HOUR 10, MINUTE 11, SECOND 12.)
+    let (year, month, day, hour, minute, second) = (1 << 2, 1 << 1, 1 << 3, 1 << 10, 1 << 11, 1 << 12);
+    let ranges = [
+        year, month, day, hour, minute, second, year | month, day | hour, day | hour | minute, day | hour | minute | second,
+        hour | minute, hour | minute | second, minute | second, FULL,
+    ];
+    if m.first().is_some_and(|r| !ranges.contains(r)) {
+        return Err(invalid());
+    }
+    let typmod = |p: i32, r: i32| ((r & FULL) << 16) | (p & 0xffff);
+    Ok(Value::Int4(match m[..] {
+        [FULL] => -1,
+        [r] => typmod(0xffff, r),
+        [r, p] => typmod(precision(p, "INTERVAL", "", c)?, r),
+        _ => return Err(invalid()),
+    }))
+}
+
+/// A language's validator (`validator`, its oid) called by name on function `a[0]`:
+/// CheckFunctionValidatorAccess, then the body's checks unless check_function_bodies is off.
+fn validate(a: &[Value], validator: u32, c: &FnCtx) -> Result<Value> {
+    let oid = a[0].as_i64().unwrap_or(0) as u32;
+    let cat = c.exec.catalog();
+    let made = cat.functions.get(&oid).cloned();
+    let (language, source) = match &made {
+        // (An aggregate is an internal function.)
+        Some(f) if f.agg.is_some() => (12, "aggregate_dummy".to_string()),
+        Some(f) => (
+            match f.language.as_str() {
+                "internal" => 12,
+                "c" => 13,
+                "sql" => 14,
+                "plpgsql" => crate::catalog::depend::PLPGSQL_LANG,
+                _ => 0,
+            },
+            f.body.clone(),
+        ),
+        None => match crate::catalog::system::builtin_language(oid) {
+            Some((l, s)) => (l, s),
+            None => return Err(Error::new(code::UNDEFINED_FUNCTION, format!("function with OID {oid} does not exist"))),
+        },
+    };
+    let own = match language {
+        12 => 2246,
+        13 => 2247,
+        14 => 2248,
+        _ => 13680,
+    };
+    if own != validator {
+        return Err(Error::new(
+            code::INSUFFICIENT_PRIVILEGE,
+            format!("language validation function {validator} called for language {language} instead of {own}"),
+        ));
+    }
+    match &made {
+        // (fmgrtab has no aggregate_dummy.)
+        _ if language == 12 && (source == "aggregate_dummy" || crate::catalog::system::builtin_by_prosrc(source.trim()).is_none()) => {
+            return Err(Error::new(code::UNDEFINED_FUNCTION, format!("there is no built-in function named \"{source}\"")));
+        }
+        Some(f) => {
+            // (Of the language too: it is trusted, PUBLIC's.)
+            let me = c.exec.current_user();
+            let held = cat.obj_mask(crate::catalog::acl::ObjKind::Function, oid, me, 0).0;
+            if held & crate::catalog::acl::EXECUTE == 0 {
+                return Err(Error::new(code::INSUFFICIENT_PRIVILEGE, format!("permission denied for function {}", f.name)));
+            }
+            crate::session::ddl::validate_body(c.exec, f)?;
+        }
+        None => {}
+    }
+    Ok(Value::Null)
+}
+
 /// Function `oid` as pg_proc has it, unless there is one with its name and arguments already.
 fn add(r: &mut Registry, oid: u32, imp: FnImpl) {
     let there = super::builtin_signature(oid)
@@ -135,6 +280,27 @@ pub fn register(r: &mut Registry) {
             ))
         }),
     ];
+    let typmodins: [(u32, FnImpl); 10] = [
+        (2913, |a, _| length_typmodin(&a[0], "char", 10_485_760, 4)),
+        (2915, |a, _| length_typmodin(&a[0], "varchar", 10_485_760, 4)),
+        (2919, |a, _| length_typmodin(&a[0], "bit", 83_886_080, 0)),
+        (2902, |a, _| length_typmodin(&a[0], "varbit", 83_886_080, 0)),
+        (2909, |a, c| time_typmodin(&a[0], "TIME", "", c)),
+        (2911, |a, c| time_typmodin(&a[0], "TIME", " WITH TIME ZONE", c)),
+        (2905, |a, c| time_typmodin(&a[0], "TIMESTAMP", "", c)),
+        (2907, |a, c| time_typmodin(&a[0], "TIMESTAMP", " WITH TIME ZONE", c)),
+        (2917, numeric_typmodin),
+        (2903, interval_typmodin),
+    ];
+    let validators: [(u32, FnImpl); 4] = [
+        (2246, |a, c| validate(a, 2246, c)),
+        (2247, |a, c| validate(a, 2247, c)),
+        (2248, |a, c| validate(a, 2248, c)),
+        (13680, |a, c| validate(a, 13680, c)),
+    ];
+    for (oid, f) in typmodins.into_iter().chain(validators) {
+        add(r, oid, f);
+    }
     for (oid, f) in finals.into_iter().chain(others) {
         add(r, oid, f);
     }
