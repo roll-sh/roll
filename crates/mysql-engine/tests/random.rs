@@ -476,7 +476,8 @@ async fn work(mut sides: Sides, mut seed: u64, step: u64, until: Instant, itself
                     }
                 }
             } else if differ(&q, &a, &b) {
-                let known = class(&a, &b).is_some_and(|c| {
+                let beside = || q.sql.contains(SECOND).then(|| "what a transaction sees of another connection's change".to_string());
+                let known = class(&a, &b).or_else(beside).is_some_and(|c| {
                     let mut seen = seen.lock().unwrap();
                     let n = seen.known.entry(c).or_default();
                     *n += 1;
@@ -549,6 +550,23 @@ async fn work(mut sides: Sides, mut seed: u64, step: u64, until: Instant, itself
 fn only_secondary_indexes_are_left_out() {
     let sql = "CREATE TABLE t (id INT, a TEXT, PRIMARY KEY (id), UNIQUE KEY (id, a(3)), KEY (a(8) DESC, id), KEY (id)) COLLATE x";
     assert_eq!(usual::bare(sql), "CREATE TABLE t (id INT, a TEXT, PRIMARY KEY (id), UNIQUE KEY (id, a(3))) COLLATE x");
+}
+
+/// What reviews found and random queries hadn't is among them.
+#[test]
+fn customers_queries_have_what_they_are_for() {
+    let mut all = Vec::new();
+    for seed in 0..60 {
+        let mut r = Rng::new(seed);
+        let world = usual::World::new(&mut r);
+        all.extend(world.setup.iter().filter(|s| s.starts_with("CREATE")).cloned());
+        all.extend((0..150).map(|_| world.query(&mut r).sql));
+    }
+    for what in ["REFERENCES cust (id) ON DELETE SET NULL", "CREATE TRIGGER", "'garbage'", "'2024-02-30'", "9.994", "23:59:59.6", " a JOIN ", "p.id = p.id + 1000", "REPLACE", "ON DUPLICATE", "SAVEPOINT", "SET @n = (SELECT", SECOND] {
+        let n = all.iter().filter(|s| s.contains(what)).count();
+        println!("{n} of {} have {what}", all.len());
+        assert!(n >= 5, "{what}: {n}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
