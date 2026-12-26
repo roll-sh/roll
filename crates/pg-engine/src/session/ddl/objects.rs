@@ -1879,6 +1879,8 @@ impl Ddl<'_, '_> {
                     .detail(format!("Row: {shown}")));
             }
         }
+        // (The diff's query joins the view as its owner, who may have given SELECT away.)
+        self.require_rel_priv(v.oid, crate::catalog::acl::SELECT, false)?;
         // refresh_by_match_merge's diff table (CREATE TEMP TABLE ... AS: the old row's tid
         // and the new row as a composite, so with a TOAST table).
         self.cat.alloc_oids(5);

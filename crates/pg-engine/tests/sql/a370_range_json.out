@@ -1,0 +1,179 @@
+> create extension hstore
+-- CREATE EXTENSION
+
+> create type rcls as range (subtype = regclass)
+-- CREATE TYPE
+
+> create type rcid as range (subtype = cidr)
+-- CREATE TYPE
+
+> create type inn as (r rcls, a rcls[], c cidr[], o rcid[])
+-- CREATE TYPE
+
+> create domain drc as rcls
+-- CREATE DOMAIN
+
+> create table rt(id int, arr rcls[], r rcls, m rcls_multirange, x inn, xs inn[], c rcid[], d drc, reg regclass[], ms rcls_multirange[])
+-- CREATE TABLE
+
+> insert into rt values (1, array[rcls('pg_type','pg_class')], rcls('pg_type','pg_class'), rcls_multirange(rcls('pg_type','pg_class')), row(rcls('pg_type','pg_class'), array[rcls('pg_type','pg_class')], array['1.2.3.4'::cidr], array[rcid('1.2.3.4', null)]), null, array[rcid('1.2.3.4', null)], rcls('pg_type','pg_class'), array['pg_type'::regclass], array[rcls_multirange(rcls('pg_type','pg_class'))])
+-- INSERT 0 1
+
+> update rt set xs = array[x, null]
+-- UPDATE 1
+
+> select to_jsonb(rt) from rt
+to_jsonb:jsonb
+{"c": ["[1.2.3.4/32,)"], "d": "[pg_type,pg_class)", "m": "{[pg_type,pg_class)}", "r": "[pg_type,pg_class)", "x": {"a": ["[pg_type,pg_class)"], "c": ["1.2.3.4/32"], "o": ["[1.2.3.4/32,)"], "r": "[pg_type,pg_class)"}, "id": 1, "ms": ["{[pg_type,pg_class)}"], "xs": [{"a": ["[pg_type,pg_class)"], "c": ["1.2.3.4/32"], "o": ["[1.2.3.4/32,)"], "r": "[pg_type,pg_class)"}, null], "arr": ["[pg_type,pg_class)"], "reg": ["pg_type"]}
+-- SELECT 1
+
+> select to_json(rt) from rt
+to_json:json
+{"id":1,"arr":["[pg_type,pg_class)"],"r":"[pg_type,pg_class)","m":"{[pg_type,pg_class)}","x":{"r":"[pg_type,pg_class)","a":["[pg_type,pg_class)"],"c":["1.2.3.4/32"],"o":["[1.2.3.4/32,)"]},"xs":[{"r":"[pg_type,pg_class)","a":["[pg_type,pg_class)"],"c":["1.2.3.4/32"],"o":["[1.2.3.4/32,)"]},null],"c":["[1.2.3.4/32,)"],"d":"[pg_type,pg_class)","reg":["pg_type"],"ms":["{[pg_type,pg_class)}"]}
+-- SELECT 1
+
+> select row_to_json(rt) from rt
+row_to_json:json
+{"id":1,"arr":["[pg_type,pg_class)"],"r":"[pg_type,pg_class)","m":"{[pg_type,pg_class)}","x":{"r":"[pg_type,pg_class)","a":["[pg_type,pg_class)"],"c":["1.2.3.4/32"],"o":["[1.2.3.4/32,)"]},"xs":[{"r":"[pg_type,pg_class)","a":["[pg_type,pg_class)"],"c":["1.2.3.4/32"],"o":["[1.2.3.4/32,)"]},null],"c":["[1.2.3.4/32,)"],"d":"[pg_type,pg_class)","reg":["pg_type"],"ms":["{[pg_type,pg_class)}"]}
+-- SELECT 1
+
+> select row_to_json(rt, true) from rt
+row_to_json:json
+{"id":1,
+ "arr":["[pg_type,pg_class)"],
+ "r":"[pg_type,pg_class)",
+ "m":"{[pg_type,pg_class)}",
+ "x":{"r":"[pg_type,pg_class)","a":["[pg_type,pg_class)"],"c":["1.2.3.4/32"],"o":["[1.2.3.4/32,)"]},
+ "xs":[{"r":"[pg_type,pg_class)","a":["[pg_type,pg_class)"],"c":["1.2.3.4/32"],"o":["[1.2.3.4/32,)"]},null],
+ "c":["[1.2.3.4/32,)"],
+ "d":"[pg_type,pg_class)",
+ "reg":["pg_type"],
+ "ms":["{[pg_type,pg_class)}"]}
+-- SELECT 1
+
+> select jsonb_build_object('a', arr, 'x', x, 'xs', xs, 'c', c, 'ms', ms), json_build_object('a', arr, 'x', x, 'xs', xs, 'c', c, 'ms', ms) from rt
+jsonb_build_object:jsonb | json_build_object:json
+{"a": ["[pg_type,pg_class)"], "c": ["[1.2.3.4/32,)"], "x": {"a": ["[pg_type,pg_class)"], "c": ["1.2.3.4/32"], "o": ["[1.2.3.4/32,)"], "r": "[pg_type,pg_class)"}, "ms": ["{[pg_type,pg_class)}"], "xs": [{"a": ["[pg_type,pg_class)"], "c": ["1.2.3.4/32"], "o": ["[1.2.3.4/32,)"], "r": "[pg_type,pg_class)"}, null]} | {"a" : ["[pg_type,pg_class)"], "x" : {"r":"[pg_type,pg_class)","a":["[pg_type,pg_class)"],"c":["1.2.3.4/32"],"o":["[1.2.3.4/32,)"]}, "xs" : [{"r":"[pg_type,pg_class)","a":["[pg_type,pg_class)"],"c":["1.2.3.4/32"],"o":["[1.2.3.4/32,)"]},null], "c" : ["[1.2.3.4/32,)"], "ms" : ["{[pg_type,pg_class)}"]}
+-- SELECT 1
+
+> select jsonb_build_array(arr, x, c), json_build_array(arr, x, c) from rt
+jsonb_build_array:jsonb | json_build_array:json
+[["[pg_type,pg_class)"], {"a": ["[pg_type,pg_class)"], "c": ["1.2.3.4/32"], "o": ["[1.2.3.4/32,)"], "r": "[pg_type,pg_class)"}, ["[1.2.3.4/32,)"]] | [["[pg_type,pg_class)"], {"r":"[pg_type,pg_class)","a":["[pg_type,pg_class)"],"c":["1.2.3.4/32"],"o":["[1.2.3.4/32,)"]}, ["[1.2.3.4/32,)"]]
+-- SELECT 1
+
+> select json_agg(rt), jsonb_agg(rt), json_agg(arr), jsonb_agg(arr), json_object_agg(id, xs), jsonb_object_agg(id, xs) from rt
+json_agg:json | jsonb_agg:jsonb | json_agg:json | jsonb_agg:jsonb | json_object_agg:json | jsonb_object_agg:jsonb
+[{"id":1,"arr":["[pg_type,pg_class)"],"r":"[pg_type,pg_class)","m":"{[pg_type,pg_class)}","x":{"r":"[pg_type,pg_class)","a":["[pg_type,pg_class)"],"c":["1.2.3.4/32"],"o":["[1.2.3.4/32,)"]},"xs":[{"r":"[pg_type,pg_class)","a":["[pg_type,pg_class)"],"c":["1.2.3.4/32"],"o":["[1.2.3.4/32,)"]},null],"c":["[1.2.3.4/32,)"],"d":"[pg_type,pg_class)","reg":["pg_type"],"ms":["{[pg_type,pg_class)}"]}] | [{"c": ["[1.2.3.4/32,)"], "d": "[pg_type,pg_class)", "m": "{[pg_type,pg_class)}", "r": "[pg_type,pg_class)", "x": {"a": ["[pg_type,pg_class)"], "c": ["1.2.3.4/32"], "o": ["[1.2.3.4/32,)"], "r": "[pg_type,pg_class)"}, "id": 1, "ms": ["{[pg_type,pg_class)}"], "xs": [{"a": ["[pg_type,pg_class)"], "c": ["1.2.3.4/32"], "o": ["[1.2.3.4/32,)"], "r": "[pg_type,pg_class)"}, null], "arr": ["[pg_type,pg_class)"], "reg": ["pg_type"]}] | [["[pg_type,pg_class)"]] | [["[pg_type,pg_class)"]] | { "1" : [{"r":"[pg_type,pg_class)","a":["[pg_type,pg_class)"],"c":["1.2.3.4/32"],"o":["[1.2.3.4/32,)"]},null] } | {"1": [{"a": ["[pg_type,pg_class)"], "c": ["1.2.3.4/32"], "o": ["[1.2.3.4/32,)"], "r": "[pg_type,pg_class)"}, null]}
+-- SELECT 1
+
+> select to_jsonb(xs), to_jsonb(x), to_jsonb(arr), to_jsonb(ms), to_jsonb(d) from rt
+to_jsonb:jsonb | to_jsonb:jsonb | to_jsonb:jsonb | to_jsonb:jsonb | to_jsonb:jsonb
+[{"a": ["[pg_type,pg_class)"], "c": ["1.2.3.4/32"], "o": ["[1.2.3.4/32,)"], "r": "[pg_type,pg_class)"}, null] | {"a": ["[pg_type,pg_class)"], "c": ["1.2.3.4/32"], "o": ["[1.2.3.4/32,)"], "r": "[pg_type,pg_class)"} | ["[pg_type,pg_class)"] | ["{[pg_type,pg_class)}"] | "[pg_type,pg_class)"
+-- SELECT 1
+
+> select to_jsonb(row(arr, x, c)), to_json(row(arr, x, c)), to_jsonb(q) from (select arr z, x y from rt) q, rt
+to_jsonb:jsonb | to_json:json | to_jsonb:jsonb
+{"f1": ["[pg_type,pg_class)"], "f2": {"a": ["[pg_type,pg_class)"], "c": ["1.2.3.4/32"], "o": ["[1.2.3.4/32,)"], "r": "[pg_type,pg_class)"}, "f3": ["[1.2.3.4/32,)"]} | {"f1":["[pg_type,pg_class)"],"f2":{"r":"[pg_type,pg_class)","a":["[pg_type,pg_class)"],"c":["1.2.3.4/32"],"o":["[1.2.3.4/32,)"]},"f3":["[1.2.3.4/32,)"]} | {"y": {"a": ["[pg_type,pg_class)"], "c": ["1.2.3.4/32"], "o": ["[1.2.3.4/32,)"], "r": "[pg_type,pg_class)"}, "z": ["[pg_type,pg_class)"]}
+-- SELECT 1
+
+> select json_array(arr, x returning jsonb), json_object('a': arr, 'x': xs returning jsonb), json_arrayagg(arr returning jsonb), json_objectagg(id: x returning jsonb) from rt group by arr, x, xs
+json_array:jsonb | json_object:jsonb | json_arrayagg:jsonb | json_objectagg:jsonb
+[["[pg_type,pg_class)"], {"a": ["[pg_type,pg_class)"], "c": ["1.2.3.4/32"], "o": ["[1.2.3.4/32,)"], "r": "[pg_type,pg_class)"}] | {"a": ["[pg_type,pg_class)"], "x": [{"a": ["[pg_type,pg_class)"], "c": ["1.2.3.4/32"], "o": ["[1.2.3.4/32,)"], "r": "[pg_type,pg_class)"}, null]} | [["[pg_type,pg_class)"]] | {"1": {"a": ["[pg_type,pg_class)"], "c": ["1.2.3.4/32"], "o": ["[1.2.3.4/32,)"], "r": "[pg_type,pg_class)"}}
+-- SELECT 1
+
+> select hstore(rt) from rt
+hstore:user
+"c"=>"{\"[1.2.3.4/32,)\"}", "d"=>"[pg_type,pg_class)", "m"=>"{[pg_type,pg_class)}", "r"=>"[pg_type,pg_class)", "x"=>"(\"[pg_type,pg_class)\",\"{\"\"[pg_type,pg_class)\"\"}\",{1.2.3.4/32},\"{\"\"[1.2.3.4/32,)\"\"}\")", "id"=>"1", "ms"=>"{\"{[pg_type,pg_class)}\"}", "xs"=>"{\"(\\\"[pg_type,pg_class)\\\",\\\"{\\\"\\\"[pg_type,pg_class)\\\"\\\"}\\\",{1.2.3.4/32},\\\"{\\\"\\\"[1.2.3.4/32,)\\\"\\\"}\\\")\",NULL}", "arr"=>"{\"[pg_type,pg_class)\"}", "reg"=>"{pg_type}"
+-- SELECT 1
+
+> select hstore(x) from rt
+hstore:user
+"a"=>"{\"[pg_type,pg_class)\"}", "c"=>"{1.2.3.4/32}", "o"=>"{\"[1.2.3.4/32,)\"}", "r"=>"[pg_type,pg_class)"
+-- SELECT 1
+
+> select hstore(null::rt) is null, populate_record(null::rt, hstore(rt)) = rt from rt
+?column?:bool | ?column?:bool
+f | t
+-- SELECT 1
+
+> select hstore_to_jsonb(hstore(rt)) from rt
+hstore_to_jsonb:jsonb
+{"c": "{\"[1.2.3.4/32,)\"}", "d": "[pg_type,pg_class)", "m": "{[pg_type,pg_class)}", "r": "[pg_type,pg_class)", "x": "(\"[pg_type,pg_class)\",\"{\"\"[pg_type,pg_class)\"\"}\",{1.2.3.4/32},\"{\"\"[1.2.3.4/32,)\"\"}\")", "id": "1", "ms": "{\"{[pg_type,pg_class)}\"}", "xs": "{\"(\\\"[pg_type,pg_class)\\\",\\\"{\\\"\\\"[pg_type,pg_class)\\\"\\\"}\\\",{1.2.3.4/32},\\\"{\\\"\\\"[1.2.3.4/32,)\\\"\\\"}\\\")\",NULL}", "arr": "{\"[pg_type,pg_class)\"}", "reg": "{pg_type}"}
+-- SELECT 1
+
+> select jsonb_populate_record(null::rt, to_jsonb(rt)) = rt, json_populate_record(null::rt, to_json(rt)) = rt from rt
+?column?:bool | ?column?:bool
+t | t
+-- SELECT 1
+
+> select jsonb_populate_record(null::rt, to_jsonb(rt)) from rt
+jsonb_populate_record:user
+(1,"{""[pg_type,pg_class)""}","[pg_type,pg_class)","{[pg_type,pg_class)}","(""[pg_type,pg_class)"",""{""""[pg_type,pg_class)""""}"",{1.2.3.4/32},""{""""[1.2.3.4/32,)""""}"")","{""(\\""[pg_type,pg_class)\\"",\\""{\\""\\""[pg_type,pg_class)\\""\\""}\\"",{1.2.3.4/32},\\""{\\""\\""[1.2.3.4/32,)\\""\\""}\\"")"",NULL}","{""[1.2.3.4/32,)""}","[pg_type,pg_class)",{pg_type},"{""{[pg_type,pg_class)}""}")
+-- SELECT 1
+
+> select * from jsonb_populate_recordset(null::rt, (select jsonb_agg(rt) from rt))
+id:int4 | arr:user | r:user | m:user | x:user | xs:user | c:user | d:user | reg:2210 | ms:user
+1 | {"[pg_type,pg_class)"} | [pg_type,pg_class) | {[pg_type,pg_class)} | ("[pg_type,pg_class)","{""[pg_type,pg_class)""}",{1.2.3.4/32},"{""[1.2.3.4/32,)""}") | {"(\"[pg_type,pg_class)\",\"{\"\"[pg_type,pg_class)\"\"}\",{1.2.3.4/32},\"{\"\"[1.2.3.4/32,)\"\"}\")",NULL} | {"[1.2.3.4/32,)"} | [pg_type,pg_class) | {pg_type} | {"{[pg_type,pg_class)}"}
+-- SELECT 1
+
+> select * from jsonb_to_record((select to_jsonb(x) from rt)) as q(r rcls, a rcls[], c cidr[], o rcid[])
+r:user | a:user | c:651 | o:user
+[pg_type,pg_class) | {"[pg_type,pg_class)"} | {1.2.3.4/32} | {"[1.2.3.4/32,)"}
+-- SELECT 1
+
+> select jsonb_populate_record(null::inn, '{"a": ["[pg_type,pg_class)"], "r": "[1247,1259)"}')
+jsonb_populate_record:user
+("[pg_type,pg_class)","{""[pg_type,pg_class)""}",,)
+-- SELECT 1
+
+> select rt::text, row(arr, c)::text, x::text, xs::text, concat(arr, x), format('%s %s', arr, xs), array_to_string(arr, ' '), array_to_string(xs, ' '), string_agg(arr::text, ','), quote_literal(arr), quote_nullable(x) from rt group by rt, arr, c, x, xs
+rt:text | row:text | x:text | xs:text | concat:text | format:text | array_to_string:text | array_to_string:text | string_agg:text | quote_literal:text | quote_nullable:text
+(1,"{""[pg_type,pg_class)""}","[pg_type,pg_class)","{[pg_type,pg_class)}","(""[pg_type,pg_class)"",""{""""[pg_type,pg_class)""""}"",{1.2.3.4/32},""{""""[1.2.3.4/32,)""""}"")","{""(\\""[pg_type,pg_class)\\"",\\""{\\""\\""[pg_type,pg_class)\\""\\""}\\"",{1.2.3.4/32},\\""{\\""\\""[1.2.3.4/32,)\\""\\""}\\"")"",NULL}","{""[1.2.3.4/32,)""}","[pg_type,pg_class)",{pg_type},"{""{[pg_type,pg_class)}""}") | ("{""[pg_type,pg_class)""}","{""[1.2.3.4/32,)""}") | ("[pg_type,pg_class)","{""[pg_type,pg_class)""}",{1.2.3.4/32},"{""[1.2.3.4/32,)""}") | {"(\"[pg_type,pg_class)\",\"{\"\"[pg_type,pg_class)\"\"}\",{1.2.3.4/32},\"{\"\"[1.2.3.4/32,)\"\"}\")",NULL} | {"[pg_type,pg_class)"}("[pg_type,pg_class)","{""[pg_type,pg_class)""}",{1.2.3.4/32},"{""[1.2.3.4/32,)""}") | {"[pg_type,pg_class)"} {"(\"[pg_type,pg_class)\",\"{\"\"[pg_type,pg_class)\"\"}\",{1.2.3.4/32},\"{\"\"[1.2.3.4/32,)\"\"}\")",NULL} | [pg_type,pg_class) | ("[pg_type,pg_class)","{""[pg_type,pg_class)""}",{1.2.3.4/32},"{""[1.2.3.4/32,)""}") | {"[pg_type,pg_class)"} | '{"[pg_type,pg_class)"}' | '("[pg_type,pg_class)","{""[pg_type,pg_class)""}",{1.2.3.4/32},"{""[1.2.3.4/32,)""}")'
+-- SELECT 1
+
+> select xmlforest(arr, x, c) from rt
+xmlforest:xml
+<arr><element>[pg_type,pg_class)</element></arr><x>("[pg_type,pg_class)","{""[pg_type,pg_class)""}",{1.2.3.4/32},"{""[1.2.3.4/32,)""}")</x><c><element>[1.2.3.4/32,)</element></c>
+-- SELECT 1
+
+> select unnest(arr), unnest(xs), unnest(c) from rt
+unnest:user | unnest:user | unnest:user
+NULL | NULL | NULL
+[pg_type,pg_class) | ("[pg_type,pg_class)","{""[pg_type,pg_class)""}",{1.2.3.4/32},"{""[1.2.3.4/32,)""}") | [1.2.3.4/32,)
+-- SELECT 2
+
+> copy rt to stdout
+copy:text
+1	{"[pg_type,pg_class)"}	[pg_type,pg_class)	{[pg_type,pg_class)}	("[pg_type,pg_class)","{""[pg_type,pg_class)""}",{1.2.3.4/32},"{""[1.2.3.4/32,)""}")	{"(\\"[pg_type,pg_class)\\",\\"{\\"\\"[pg_type,pg_class)\\"\\"}\\",{1.2.3.4/32},\\"{\\"\\"[1.2.3.4/32,)\\"\\"}\\")",NULL}	{"[1.2.3.4/32,)"}	[pg_type,pg_class)	{pg_type}	{"{[pg_type,pg_class)}"}
+-- COPY 1
+
+> copy rt to stdout (format csv)
+copy:text
+1,"{""[pg_type,pg_class)""}","[pg_type,pg_class)","{[pg_type,pg_class)}","(""[pg_type,pg_class)"",""{""""[pg_type,pg_class)""""}"",{1.2.3.4/32},""{""""[1.2.3.4/32,)""""}"")","{""(\""[pg_type,pg_class)\"",\""{\""\""[pg_type,pg_class)\""\""}\"",{1.2.3.4/32},\""{\""\""[1.2.3.4/32,)\""\""}\"")"",NULL}","{""[1.2.3.4/32,)""}","[pg_type,pg_class)",{pg_type},"{""{[pg_type,pg_class)}""}"
+-- COPY 1
+
+> select array_agg(arr), array_agg(x) from rt
+array_agg:user | array_agg:user
+{{"[pg_type,pg_class)"}} | {"(\"[pg_type,pg_class)\",\"{\"\"[pg_type,pg_class)\"\"}\",{1.2.3.4/32},\"{\"\"[1.2.3.4/32,)\"\"}\")"}
+-- SELECT 1
+
+> select json_agg(json_build_object('k', u)) from rt, unnest(xs) u
+json_agg:json
+[{"k" : {"r":"[pg_type,pg_class)","a":["[pg_type,pg_class)"],"c":["1.2.3.4/32"],"o":["[1.2.3.4/32,)"]}}, {"k" : {"r":null,"a":null,"c":null,"o":null}}]
+-- SELECT 1
+
+> select jsonb_path_query(to_jsonb(rt), '$.arr') from rt
+jsonb_path_query:jsonb
+["[pg_type,pg_class)"]
+-- SELECT 1
+
+> select to_jsonb(array[rt]) from rt
+to_jsonb:jsonb
+[{"c": ["[1.2.3.4/32,)"], "d": "[pg_type,pg_class)", "m": "{[pg_type,pg_class)}", "r": "[pg_type,pg_class)", "x": {"a": ["[pg_type,pg_class)"], "c": ["1.2.3.4/32"], "o": ["[1.2.3.4/32,)"], "r": "[pg_type,pg_class)"}, "id": 1, "ms": ["{[pg_type,pg_class)}"], "xs": [{"a": ["[pg_type,pg_class)"], "c": ["1.2.3.4/32"], "o": ["[1.2.3.4/32,)"], "r": "[pg_type,pg_class)"}, null], "arr": ["[pg_type,pg_class)"], "reg": ["pg_type"]}]
+-- SELECT 1
+
+> select jsonb_agg(q) from (select array_agg(arr) a from rt) q
+jsonb_agg:jsonb
+[{"a": [["[pg_type,pg_class)"]]}]
+-- SELECT 1
+
