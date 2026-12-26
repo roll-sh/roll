@@ -7,4 +7,9 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-thiserror.workspace = true
+base64.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+chrono-tz.workspace = true
+memchr.workspace = true
+miniz_oxide.workspace = true
