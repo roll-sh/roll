@@ -91,8 +91,10 @@ class Sync:
         # (What main's commits changed in its own versions stays there: those of either side's list.)
         s.own = sorted({STATE, LIST, *s.never, *s.differs, *(p for l in lists(s.main) for p in l)})
         own = text("log", "--reverse", "--format=%H", f"{s.since}..{s.main}", "--", *DIRS, f":!{STATE}").split()
-        landed = set(re.findall(r"^Main-Commit: ([0-9a-f]{40})$", text("log", "--format=%B", f"{s.base}..{s.head}"), re.M))
-        s.missing = s.not_there([c for c in own if c not in landed])
+        # main's commit -> the branch's that brought it.
+        s.brought = {m: c for c, body in re.findall(r"^(\S{40})\0(.*?)\0\0", text("log", "--format=%H%x00%B%x00%x00", f"{s.base}..{s.head}"), re.M | re.S) for m in re.findall(r"^Main-Commit: ([0-9a-f]{40})$", body, re.M)}
+        s.mains = own
+        s.missing = s.not_there([c for c in own if c not in s.brought], s.head)
         s.push = a.push
 
     def bring(s, c, d):
@@ -100,12 +102,12 @@ class Sync:
         patch = git("diff", "--binary", "--full-index", f"{c}^", c, "--", *DIRS, *[f":!{p}" for p in s.own])
         return git("apply", "--3way", "--index", cwd=d, data=patch, ok="rc") if patch else None
 
-    def not_there(s, commits):
-        """Those of main's commits whose change the branch doesn't have (it may have come there on its own)."""
+    def not_there(s, commits, at):
+        """Those of main's commits whose change the commit `at` doesn't have (it may have come there on its own)."""
         if not commits:
             return []
         d, out = tempfile.mkdtemp(prefix="sync-main-look-"), []
-        git("worktree", "add", "-q", "--detach", d, s.head)
+        git("worktree", "add", "-q", "--detach", d, at)
         try:
             for c in commits:
                 r = s.bring(c, d)
@@ -115,6 +117,20 @@ class Sync:
         finally:
             git("worktree", "remove", "--force", d)
         return out
+
+    def taken(s, new):
+        """What became of each of main's commits in the commit `new`, a line each: none is overwritten without a word."""
+        lost, out = set(s.not_there(s.mains, new)), []
+        for c in s.mains:
+            kept = [p for p in s.own if p not in (STATE, LIST, *s.never) and text("diff", "--name-only", f"{c}^", c, "--", p)]
+            how = f"taken over by {s.brought[c][:10]}" if c in s.brought else "the branch has the same change" if s.bring_text(c) else "in main's own version only"
+            how += f"; main's own version stays in {', '.join(kept)}" * bool(kept)
+            how += "; CHANGED on the branch since, look at it" * (c in lost)
+            out.append(f"- {text('log', '-1', '--format=%h %s', c)}: {how}")
+        return out
+
+    def bring_text(s, c):
+        return text("diff", "--name-only", f"{c}^", c, "--", *DIRS, *[f":!{p}" for p in s.own])
 
     def status(s):
         print(f"main {s.main[:10]} has the engine of {s.base[:10]}; the branch is at {s.head[:10]}")
@@ -182,8 +198,14 @@ class Sync:
         git("add", "-A", cwd=d)
         subjects = text("log", "--reverse", "--format=- %s", f"{s.base}..{s.head}", "--", *DIRS).split("\n")
         more = [f"- and {len(subjects) - 80} more"] if len(subjects) > 80 else []
-        msg = [f"pg-engine: what landed on its branch up to {s.head[:10]}", "", *subjects[:80], *more, "", f"Engine-Commit: {s.head}"]
-        git("commit", "-q", "-F", "-", cwd=d, data="\n".join(msg).encode())
+        def commit(mains, *how):
+            msg = [f"pg-engine: what landed on its branch up to {s.head[:10]}", "", *subjects[:80], *more, *(["", "Of main's own changes to the engine since the last time:", *mains] if mains else []), "", f"Engine-Commit: {s.head}"]
+            git("commit", "-q", *how, "-F", "-", cwd=d, data="\n".join(msg).encode())
+
+        commit([])
+        mains = s.taken(text("rev-parse", "HEAD", cwd=d))
+        commit(mains, "--amend")
+        print("main's own commits to the engine since the last time:", *(mains or ["none"]), sep="\n  ")
         s.publish(d, branch)
 
     def merge(s, p):

@@ -115,6 +115,9 @@ class Repo(unittest.TestCase):
         body = s.git("log", "-1", "--format=%B", new)
         s.assertIn("- engine: new b, a.rs goes", body)
         s.assertIn(f"Engine-Commit: {head}", body)
+        brought = s.git("rev-parse", "--short=10", ENGINE)
+        for where in (out, body):
+            s.assertRegex(where, rf"Fix the engine on main: taken over by {brought}(\n|$)")
         # Landed as a squash commit: nothing more to do either way.
         s.git("checkout", "-q", "main")
         s.git("cherry-pick", new)
@@ -155,7 +158,9 @@ class Repo(unittest.TestCase):
         s.on("main", "main: b, and svc", {f"{E}/src/b.rs": "fixed\n", "crates/svc/src/lib.rs": "// svc\n"})
         s.on(ENGINE, "engine: b, and more", {f"{E}/src/b.rs": "fixed\n", f"{E}/src/more.rs": "m\n"})
         s.assertIn("nothing on main", s.sync("back", "--push"))
-        new = "origin/" + s.made(s.sync("forward", "--push"))
+        out = s.sync("forward", "--push")
+        s.assertIn("main: b, and svc: the branch has the same change", out)
+        new = "origin/" + s.made(out)
         s.git("fetch", "-q", "origin")
         s.assertEqual((s.show(new, f"{E}/src/b.rs"), s.show(new, f"{E}/src/more.rs")), ("fixed\n", "m\n"))
         s.assertEqual(s.git("worktree", "list").count("sync-main-look"), 0)
@@ -163,9 +168,17 @@ class Repo(unittest.TestCase):
     def test_a_file_made_on_both_sides_stays_mains(s):
         s.on(ENGINE, "engine: a README", {f"{E}/README.md": "the branch's\n", f"{E}/tools/main-differs.txt": LISTED + f"differs {E}/README.md\n"})
         s.on("main", "main: a README", {f"{E}/README.md": "main's\n"})
-        new = "origin/" + s.made(s.sync("forward", "--push"))
+        out = s.sync("forward", "--push")
+        s.assertIn(f"main: a README: in main's own version only; main's own version stays in {E}/README.md", out)
+        new = "origin/" + s.made(out)
         s.git("fetch", "-q", "origin")
         s.assertEqual(s.show(new, f"{E}/README.md"), "main's\n")
+
+    def test_a_fix_the_branch_changed_again_is_named(s):
+        s.on("main", "main: b", {f"{E}/src/b.rs": "main's\n"})
+        s.land(s.made(s.sync("back", "--push")), ENGINE)
+        s.on(ENGINE, "engine: b otherwise", {f"{E}/src/b.rs": "otherwise\n"})
+        s.assertRegex(s.sync("forward", "--push"), r"main: b: taken over by \w+; CHANGED on the branch since")
 
     def test_a_dependency_main_lacks(s):
         s.on(ENGINE, "engine: needs extra", {"Cargo.toml": ROOT.format('extra = { path = "vendor/extra" }\n'), "vendor/crossbeam-skiplist/extra/Cargo.toml": CRATE.format("extra", ""), "vendor/crossbeam-skiplist/extra/src/lib.rs": "",
