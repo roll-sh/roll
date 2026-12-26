@@ -1,0 +1,533 @@
+> create schema a369_s
+-- CREATE SCHEMA
+
+> create schema a369_t
+-- CREATE SCHEMA
+
+> set search_path = a369_s, public
+-- SET
+
+> create table xw(a int, b int)
+-- CREATE TABLE
+
+> create view vw as select 1 a, 2 b
+-- CREATE VIEW
+
+> create materialized view mw as select 1 a, 2 b
+-- SELECT 1
+
+> create table pw(a int, b int) partition by range (a)
+-- CREATE TABLE
+
+> create type en as enum('a', 'b')
+-- CREATE TYPE
+
+> create type cw as (x xw, y en)
+-- CREATE TYPE
+
+> create domain dw as xw check ((value).a > 0)
+-- CREATE DOMAIN
+
+> create temp table tw(a int, b int)
+-- CREATE TABLE
+
+> create function fw(r xw) returns int language plpgsql immutable as $$ begin return r.a; end $$
+-- CREATE FUNCTION
+
+> create function fa(r xw[]) returns int language plpgsql immutable as $$ begin return r[1].a; end $$
+-- CREATE FUNCTION
+
+> create function fr(int) returns record language plpgsql immutable as $$ declare r record; begin select row($1, 2)::a369_s.xw x, 'a'::a369_s.en y into r; return r; end $$
+-- CREATE FUNCTION
+
+> create function g(regprocedure, regtype) returns text language sql immutable as 'select $1::oid::regproc::text || $2::oid::regtype::text'
+-- CREATE FUNCTION
+
+> create function trg() returns trigger language plpgsql as $$ begin raise notice 'fired'; return new; end $$
+-- CREATE FUNCTION
+
+> create table w(a int, b int, e en, x xw, j jsonb, t text)
+-- CREATE TABLE
+
+> create index i1 on w (fw(row(a, b)::xw))
+-- CREATE INDEX
+
+> create index i2 on w ((row(a, b)::vw is null))
+-- CREATE INDEX
+
+> create index i3 on w (((row(a, b)::mw).a))
+-- CREATE INDEX
+
+> create index i4 on w (((row(a, b)::pw).b))
+-- CREATE INDEX
+
+> create index i5 on w (fa(array[row(a, b)]::xw[]))
+-- CREATE INDEX
+
+> create index i6 on w (((row(row(a, b), e)::cw).x))
+-- CREATE INDEX
+
+> create index i7 on w ((row(a, b)::dw))
+-- CREATE INDEX
+
+> create index i8 on w (a) where fw(row(a, b)::xw) > 0
+-- CREATE INDEX
+
+> create index i12 on w ((null::xw[] is null))
+-- CREATE INDEX
+
+> create index i13 on w ((cast(row(a, b) as xw)))
+-- CREATE INDEX
+
+> create table c1(a int, b int, check (fw(row(a, b)::xw) > 0), constraint c2 check ((row(a, b)::vw) is not null), d int default fw(row(1, 2)::xw), g int generated always as (fw(row(a, b)::xw)) stored, y xw default row(1, 2)::xw, z text default g('fw(xw)', 'xw[]'), zz text default g('fa(xw[])', 'en'), z3 text default 'xw'::regclass::text)
+-- CREATE TABLE
+
+> create policy p on w using (fw(row(a, b)::xw) > 0) with check ((row(a, b)::xw).a > 0)
+-- CREATE POLICY
+
+> create trigger tr before insert on w for each row when (fw(row(new.a, new.b)::xw) > 5) execute function trg()
+-- CREATE TRIGGER
+
+> create rule r as on update to w where fw(row(new.a, new.b)::xw) > 100 do also insert into c1 values ((row(new.a, new.b)::xw).a, 1)
+-- CREATE RULE
+
+> create statistics st on (fw(row(a, b)::xw)), a from w
+-- CREATE STATISTICS
+
+> create domain dd as int check (fw(row(value, 1)::xw) > 0)
+-- CREATE DOMAIN
+
+> create view v1 as select (row(a, b)::xw).a, q.x, q.y from w, fr(1) as q(x xw, y en)
+-- CREATE VIEW
+
+> create view v2 as select z.* from w, xmltable('/r' passing ('<r><a>b</a></r>'::xml) columns a en path 'a') z
+-- CREATE VIEW
+
+> create view v3 as select z.* from w, json_table(jsonb '[{"a":"b","x":{"a":1,"b":2}}]', '$[*]' columns (a en path '$.a', x xw path '$.x')) z
+-- CREATE VIEW
+
+> create view v4 as select json_value(j, '$.a' returning en) a, json_query(j, '$.x' returning xw) x, jsonb_populate_record(null::xw, j->'x') p from w
+-- CREATE VIEW
+
+> create view v5 as select r.* from w, jsonb_to_record(j) as r(a en, x xw, xs xw[])
+-- CREATE VIEW
+
+> create view v6 as select r.* from rows from (jsonb_to_record('{"a":"b"}') as (a en, x xw), generate_series(1, 2)) as r
+-- CREATE VIEW
+
+> create materialized view mv as select fw(row(a, b)::xw) f, (row(a, b)::xw).b from w
+-- SELECT 0
+
+> create view v7 as select row(a, b)::tw x from w
+-- CREATE VIEW
+
+> create function b1(int, int) returns int immutable return fw(row($1, $2)::xw)
+-- CREATE FUNCTION
+
+> create function b2(int) returns setof int begin atomic select fw(row(a, b)::xw) + (null::en is null)::int from w where a > $1; end
+-- CREATE FUNCTION
+
+> create procedure b3(int) begin atomic insert into w(a, b, e) values ($1, 2, 'a'::en); end
+-- CREATE PROCEDURE
+
+> create function b4() returns int language sql immutable begin atomic select (x.r).a from (select row(1, 2)::xw r) x; end
+-- CREATE FUNCTION
+
+> create table pt(a int, b int) partition by range (fw(row(a, b)::xw))
+-- CREATE TABLE
+
+> create table pt1 partition of pt for values from (0) to (100)
+-- CREATE TABLE
+
+> create type a369_t.xw as (z text)
+-- CREATE TYPE
+
+> create type a369_t.en as enum ('q')
+-- CREATE TYPE
+
+> create type a369_t.vw as (z text)
+-- CREATE TYPE
+
+> create type a369_t.mw as (z text)
+-- CREATE TYPE
+
+> create type a369_t.pw as (z text)
+-- CREATE TYPE
+
+> create type a369_t.cw as (z text)
+-- CREATE TYPE
+
+> create type a369_t.dw as (z text)
+-- CREATE TYPE
+
+> create function a369_t.fw(a369_t.xw) returns int language sql immutable as 'select -7'
+-- CREATE FUNCTION
+
+> set search_path = a369_t, pg_catalog
+-- SET
+
+> insert into a369_s.w values (1, 2, 'a', row(1, 2), '{"a":"b","x":{"a":1,"b":2},"xs":[{"a":3,"b":4}]}', 'x')
+-- INSERT 0 1
+
+> insert into a369_s.w values (7, 2, 'a', row(1, 2), '{}', 'x')
+NOTICE 00000: fired
+CONTEXT: PL/pgSQL function a369_s.trg() line 1 at RAISE
+-- INSERT 0 1
+
+> insert into a369_s.c1 values (1, 2)
+-- INSERT 0 1
+
+> update a369_s.w set b = 3 where a = 1
+-- UPDATE 1
+
+> insert into a369_s.pt values (1, 2)
+-- INSERT 0 1
+
+> select count(*) from a369_s.pt
+count:int8
+1
+-- SELECT 1
+
+> select * from a369_s.c1
+a:int4 | b:int4 | d:int4 | g:int4 | y:user | z:text | zz:text | z3:text
+1 | 2 | 1 | 1 | (1,2) | a369_s.fwa369_s.xw[] | a369_s.faa369_s.en | a369_s.xw
+-- SELECT 1
+
+> insert into a369_s.c1 values (-1, 1)
+ERROR 23514: new row for relation "c1" violates check constraint "c1_check"
+DETAIL: Failing row contains (-1, 1, 1, -1, (1,2), a369_s.fwa369_s.xw[], a369_s.faa369_s.en, a369_s.xw).
+OBJECTS: schema=a369_s table=c1 constraint=c1_check
+
+> select * from a369_s.v1
+a:int4 | x:user | y:user
+1 | (1,2) | a
+7 | (1,2) | a
+-- SELECT 2
+
+> select * from a369_s.v2
+a:user
+b
+b
+-- SELECT 2
+
+> select * from a369_s.v3
+a:user | x:user
+b | (1,2)
+b | (1,2)
+-- SELECT 2
+
+> select * from a369_s.v4
+a:user | x:user | p:user
+NULL | NULL | NULL
+b | (1,2) | (1,2)
+-- SELECT 2
+
+> select * from a369_s.v5
+a:user | x:user | xs:user
+NULL | NULL | NULL
+b | (1,2) | {"(3,4)"}
+-- SELECT 2
+
+> select * from a369_s.v6
+a:user | x:user | generate_series:int4
+NULL | NULL | 2
+b | NULL | 1
+-- SELECT 2
+
+> refresh materialized view a369_s.mv
+-- REFRESH MATERIALIZED VIEW
+
+> select * from a369_s.mv
+f:int4 | b:int4
+1 | 3
+7 | 2
+-- SELECT 2
+
+> select a369_s.b1(4, 5), a369_s.b2(0), a369_s.b4()
+b1:int4 | b2:int4 | b4:int4
+4 | 2 | 1
+4 | 8 | 1
+-- SELECT 2
+
+> call a369_s.b3(2)
+-- CALL
+
+> select (-1)::a369_s.dd
+ERROR 23514: value for domain a369_s.dd violates check constraint "dd_check"
+OBJECTS: schema=a369_s datatype=dd constraint=dd_check
+
+> select 1::a369_s.dd
+dd:int4
+1
+-- SELECT 1
+
+> analyze a369_s.w
+-- ANALYZE
+
+> reindex table a369_s.w
+-- REINDEX
+
+> vacuum full a369_s.w
+-- VACUUM
+
+> cluster a369_s.w using i1
+-- CLUSTER
+
+> select indexdef from pg_indexes where schemaname = 'a369_s' and tablename = 'w' and indexname not in ('i6', 'i7') order by indexname collate "C"
+indexdef:text
+CREATE INDEX i1 ON a369_s.w USING btree (a369_s.fw(ROW(a, b)::a369_s.xw))
+CREATE INDEX i12 ON a369_s.w USING btree (((NULL::a369_s.xw[] IS NULL)))
+CREATE INDEX i13 ON a369_s.w USING btree ((ROW(a, b)::a369_s.xw))
+CREATE INDEX i2 ON a369_s.w USING btree (((ROW(a, b)::a369_s.vw IS NULL)))
+CREATE INDEX i3 ON a369_s.w USING btree (((ROW(a, b)::a369_s.mw).a))
+CREATE INDEX i4 ON a369_s.w USING btree (((ROW(a, b)::a369_s.pw).b))
+CREATE INDEX i5 ON a369_s.w USING btree (a369_s.fa(ARRAY[ROW(a, b)::a369_s.xw]))
+CREATE INDEX i8 ON a369_s.w USING btree (a) WHERE (a369_s.fw(ROW(a, b)::a369_s.xw) > 0)
+-- SELECT 8
+
+> select pg_get_constraintdef(oid) from pg_constraint where conrelid = 'a369_s.c1'::regclass order by conname collate "C"
+pg_get_constraintdef:text
+CHECK ((a369_s.fw(ROW(a, b)::a369_s.xw) > 0))
+CHECK ((ROW(a, b)::a369_s.vw IS NOT NULL))
+-- SELECT 2
+
+> select pg_get_viewdef(('a369_s.v' || i)::regclass) from generate_series(1, 6) i
+pg_get_viewdef:text
+ SELECT (ROW(w.a, w.b)::a369_s.xw).a AS a,
+    q.x,
+    q.y
+   FROM a369_s.w,
+    a369_s.fr(1) q(x a369_s.xw, y a369_s.en);
+ SELECT JSON_VALUE(j, '$."a"' RETURNING a369_s.en) AS a,
+    JSON_QUERY(j, '$."x"' RETURNING a369_s.xw WITHOUT WRAPPER KEEP QUOTES) AS x,
+    jsonb_populate_record(NULL::a369_s.xw, (j -> 'x'::text)) AS p
+   FROM a369_s.w;
+ SELECT a,
+    x,
+    generate_series
+   FROM ROWS FROM(jsonb_to_record('{"a": "b"}'::jsonb) AS (a a369_s.en, x a369_s.xw), generate_series(1, 2)) r(a, x, generate_series);
+ SELECT r.a,
+    r.x,
+    r.xs
+   FROM a369_s.w,
+    LATERAL jsonb_to_record(w.j) r(a a369_s.en, x a369_s.xw, xs a369_s.xw[]);
+ SELECT z.a
+   FROM a369_s.w,
+    XMLTABLE(('/r'::text) PASSING ('<r><a>b</a></r>'::xml) COLUMNS a a369_s.en PATH ('a'::text)) z;
+ SELECT z.a,
+    z.x
+   FROM a369_s.w,
+    JSON_TABLE(
+            '[{"a": "b", "x": {"a": 1, "b": 2}}]'::jsonb, '$[*]' AS json_table_path_0
+            COLUMNS (
+                a a369_s.en PATH '$."a"',
+                x a369_s.xw PATH '$."x"' WITHOUT WRAPPER KEEP QUOTES
+            )
+        ) z;
+-- SELECT 6
+
+> select pg_get_functiondef(oid) from pg_proc where pronamespace = 'a369_s'::regnamespace and proname in ('b1', 'b2', 'b3', 'b4') order by proname
+pg_get_functiondef:text
+CREATE OR REPLACE FUNCTION a369_s.b1(integer, integer)
+ RETURNS integer
+ LANGUAGE sql
+ IMMUTABLE
+RETURN a369_s.fw(ROW($1, $2)::a369_s.xw)
+
+CREATE OR REPLACE FUNCTION a369_s.b2(integer)
+ RETURNS SETOF integer
+ LANGUAGE sql
+BEGIN ATOMIC
+ SELECT (a369_s.fw(ROW(w.a, w.b)::a369_s.xw) + ((NULL::a369_s.en IS NULL))::integer)
+    FROM a369_s.w
+   WHERE (w.a > $1);
+END
+
+CREATE OR REPLACE PROCEDURE a369_s.b3(IN integer)
+ LANGUAGE sql
+BEGIN ATOMIC
+ INSERT INTO a369_s.w (a, b, e)
+   VALUES ($1, 2, 'a'::a369_s.en);
+END
+
+CREATE OR REPLACE FUNCTION a369_s.b4()
+ RETURNS integer
+ LANGUAGE sql
+ IMMUTABLE
+BEGIN ATOMIC
+ SELECT (x.r).a AS a
+    FROM ( SELECT ROW(1, 2)::a369_s.xw AS r) x;
+END
+
+-- SELECT 4
+
+> select column_name, column_default, generation_expression from information_schema.columns where table_schema = 'a369_s' and table_name = 'c1' order by 1
+column_name:name | column_default:varchar | generation_expression:varchar
+a | NULL | NULL
+b | NULL | NULL
+d | a369_s.fw(ROW(1, 2)::a369_s.xw) | NULL
+g | NULL | a369_s.fw(ROW(a, b)::a369_s.xw)
+y | ROW(1, 2)::a369_s.xw | NULL
+z | a369_s.g('a369_s.fw(a369_s.xw)'::regprocedure, 'a369_s.xw[]'::regtype) | NULL
+z3 | ('a369_s.xw'::regclass)::text | NULL
+zz | a369_s.g('a369_s.fa(a369_s.xw[])'::regprocedure, 'a369_s.en'::regtype) | NULL
+-- SELECT 8
+
+> set search_path = a369_s, public
+-- SET
+
+> select pg_get_viewdef('v5'::regclass)
+pg_get_viewdef:text
+ SELECT r.a,
+    r.x,
+    r.xs
+   FROM w,
+    LATERAL jsonb_to_record(w.j) r(a en, x xw, xs xw[]);
+-- SELECT 1
+
+> alter table xw rename to xw2
+-- ALTER TABLE
+
+> alter type en rename to en2
+-- ALTER TYPE
+
+> alter type cw rename to cw2
+-- ALTER TYPE
+
+> create or replace function fr(int) returns record language plpgsql immutable as $$ declare r record; begin select row($1, 2)::a369_s.xw2 x, 'a'::a369_s.en2 y into r; return r; end $$
+-- CREATE FUNCTION
+
+> alter view vw rename to vw2
+-- ALTER VIEW
+
+> set search_path = pg_catalog
+-- SET
+
+> select pg_get_viewdef('a369_s.v' || i) from generate_series(1, 6) i
+pg_get_viewdef:text
+ SELECT (ROW(w.a, w.b)::a369_s.xw2).a AS a,
+    q.x,
+    q.y
+   FROM a369_s.w,
+    a369_s.fr(1) q(x a369_s.xw2, y a369_s.en2);
+ SELECT JSON_VALUE(j, '$."a"' RETURNING a369_s.en2) AS a,
+    JSON_QUERY(j, '$."x"' RETURNING a369_s.xw2 WITHOUT WRAPPER KEEP QUOTES) AS x,
+    jsonb_populate_record(NULL::a369_s.xw2, (j -> 'x'::text)) AS p
+   FROM a369_s.w;
+ SELECT a,
+    x,
+    generate_series
+   FROM ROWS FROM(jsonb_to_record('{"a": "b"}'::jsonb) AS (a a369_s.en2, x a369_s.xw2), generate_series(1, 2)) r(a, x, generate_series);
+ SELECT r.a,
+    r.x,
+    r.xs
+   FROM a369_s.w,
+    LATERAL jsonb_to_record(w.j) r(a a369_s.en2, x a369_s.xw2, xs a369_s.xw2[]);
+ SELECT z.a
+   FROM a369_s.w,
+    XMLTABLE(('/r'::text) PASSING ('<r><a>b</a></r>'::xml) COLUMNS a a369_s.en2 PATH ('a'::text)) z;
+ SELECT z.a,
+    z.x
+   FROM a369_s.w,
+    JSON_TABLE(
+            '[{"a": "b", "x": {"a": 1, "b": 2}}]'::jsonb, '$[*]' AS json_table_path_0
+            COLUMNS (
+                a a369_s.en2 PATH '$."a"',
+                x a369_s.xw2 PATH '$."x"' WITHOUT WRAPPER KEEP QUOTES
+            )
+        ) z;
+-- SELECT 6
+
+> select * from a369_s.v1
+a:int4 | x:user | y:user
+1 | (1,2) | a
+2 | (1,2) | a
+7 | (1,2) | a
+-- SELECT 3
+
+> select * from a369_s.v5
+a:user | x:user | xs:user
+NULL | NULL | NULL
+NULL | NULL | NULL
+b | (1,2) | {"(3,4)"}
+-- SELECT 3
+
+> insert into a369_s.w values (3, 3, 'a', row(1, 2), '{}', 'x')
+-- INSERT 0 1
+
+> insert into a369_s.c1 values (2, 2)
+-- INSERT 0 1
+
+> select * from a369_s.c1
+a:int4 | b:int4 | d:int4 | g:int4 | y:user | z:text | zz:text | z3:text
+1 | 2 | 1 | 1 | (1,2) | a369_s.fwa369_s.xw[] | a369_s.faa369_s.en | a369_s.xw
+2 | 2 | 1 | 2 | (1,2) | a369_s.fwa369_s.xw2[] | a369_s.faa369_s.en2 | a369_s.xw2
+-- SELECT 2
+
+> reindex table a369_s.w
+-- REINDEX
+
+> alter table a369_s.c1 alter column z3 set default 'a369_s.trg'::regproc::text
+-- ALTER TABLE
+
+> alter schema a369_s rename to a369_u
+-- ALTER SCHEMA
+
+> insert into a369_u.c1 values (3, 3)
+-- INSERT 0 1
+
+> select * from a369_u.c1 where a = 3
+a:int4 | b:int4 | d:int4 | g:int4 | y:user | z:text | zz:text | z3:text
+3 | 3 | 1 | 3 | (1,2) | a369_u.fwa369_u.xw2[] | a369_u.faa369_u.en2 | a369_u.trg
+-- SELECT 1
+
+> insert into a369_u.w values (4, 3, 'a', row(1, 2), '{}', 'x')
+-- INSERT 0 1
+
+> select pg_get_viewdef('a369_u.v' || i) from generate_series(1, 6) i
+pg_get_viewdef:text
+ SELECT (ROW(w.a, w.b)::a369_u.xw2).a AS a,
+    q.x,
+    q.y
+   FROM a369_u.w,
+    a369_u.fr(1) q(x a369_u.xw2, y a369_u.en2);
+ SELECT JSON_VALUE(j, '$."a"' RETURNING a369_u.en2) AS a,
+    JSON_QUERY(j, '$."x"' RETURNING a369_u.xw2 WITHOUT WRAPPER KEEP QUOTES) AS x,
+    jsonb_populate_record(NULL::a369_u.xw2, (j -> 'x'::text)) AS p
+   FROM a369_u.w;
+ SELECT a,
+    x,
+    generate_series
+   FROM ROWS FROM(jsonb_to_record('{"a": "b"}'::jsonb) AS (a a369_u.en2, x a369_u.xw2), generate_series(1, 2)) r(a, x, generate_series);
+ SELECT r.a,
+    r.x,
+    r.xs
+   FROM a369_u.w,
+    LATERAL jsonb_to_record(w.j) r(a a369_u.en2, x a369_u.xw2, xs a369_u.xw2[]);
+ SELECT z.a
+   FROM a369_u.w,
+    XMLTABLE(('/r'::text) PASSING ('<r><a>b</a></r>'::xml) COLUMNS a a369_u.en2 PATH ('a'::text)) z;
+ SELECT z.a,
+    z.x
+   FROM a369_u.w,
+    JSON_TABLE(
+            '[{"a": "b", "x": {"a": 1, "b": 2}}]'::jsonb, '$[*]' AS json_table_path_0
+            COLUMNS (
+                a a369_u.en2 PATH '$."a"',
+                x a369_u.xw2 PATH '$."x"' WITHOUT WRAPPER KEEP QUOTES
+            )
+        ) z;
+-- SELECT 6
+
+> reset search_path
+-- RESET
+
+> set client_min_messages = warning
+-- SET
+
+> drop schema a369_u, a369_t cascade
+-- DROP SCHEMA
+
+> reset client_min_messages
+-- RESET
+

@@ -4,6 +4,7 @@
 pub mod data;
 pub mod lquery;
 mod ops;
+pub use ops::hash_extended;
 pub mod txt;
 
 use super::native::Native;

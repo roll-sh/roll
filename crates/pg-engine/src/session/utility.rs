@@ -697,7 +697,7 @@ impl Session {
         let domains = p.plans.lock().param_oids.clone();
         let values = self.with_ctx(&[], |ctx| {
             let mut b = Binder::new(ctx, Vec::new());
-            let mut out = Vec::new();
+            let mut given_exprs = Vec::new();
             for (i, (n, t)) in s.params.iter().zip(&types).enumerate() {
                 let e = b.bind_scalar(n, Clause::ExecuteParam)?;
                 let domain = domains.iter().find(|(j, _)| *j == i).map(|(_, d)| *d);
@@ -737,9 +737,11 @@ impl Session {
                     },
                     _ => e,
                 };
-                out.push(eval(&e, &[], ctx)?);
+                given_exprs.push(e);
             }
-            Ok(out)
+            // (EvaluateParams: all of them are set up before any runs.)
+            b.check_perms()?;
+            given_exprs.iter().map(|e| eval(e, &[], ctx)).collect::<Result<Vec<_>>>()
         })?;
         Ok((p, values))
     }

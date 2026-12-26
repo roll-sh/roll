@@ -72,12 +72,12 @@ const OP_FUNCS: &[(&str, &str, &str, &str)] = &[
     ("cash_mul_int8", "*", "money", "int8"),
     ("cash_ne", "<>", "money", "money"),
     ("cash_pl", "+", "money", "money"),
-    ("chareq", "=", "char", "char"),
-    ("charge", ">=", "char", "char"),
-    ("chargt", ">", "char", "char"),
-    ("charle", "<=", "char", "char"),
-    ("charlt", "<", "char", "char"),
-    ("charne", "<>", "char", "char"),
+    ("chareq", "=", "\"char\"", "\"char\""),
+    ("charge", ">=", "\"char\"", "\"char\""),
+    ("chargt", ">", "\"char\"", "\"char\""),
+    ("charle", "<=", "\"char\"", "\"char\""),
+    ("charlt", "<", "\"char\"", "\"char\""),
+    ("charne", "<>", "\"char\"", "\"char\""),
     ("date_eq", "=", "date", "date"),
     ("date_eq_timestamp", "=", "date", "timestamp"),
     ("date_eq_timestamptz", "=", "date", "timestamptz"),
@@ -476,9 +476,18 @@ const OP_FUNCS: &[(&str, &str, &str, &str)] = &[
     ("varbitne", "<>", "varbit", "varbit"),
 ];
 
+/// More of them, whose name has other signatures too.
+const OVERLOADS: &[(&str, &str, &str, &str)] = &[
+    ("like", "~~", "bytea", "bytea"),
+    ("notlike", "!~~", "bytea", "bytea"),
+    ("notlike", "!~~", "name", "text"),
+    ("notlike", "!~~", "text", "text"),
+];
+
 pub fn register(r: &mut Registry) {
-    for &(name, op, left, right) in OP_FUNCS {
-        if r.funcs.contains_key(name) {
+    let all = OP_FUNCS.iter().map(|f| (f, false)).chain(OVERLOADS.iter().map(|f| (f, true)));
+    for (&(name, op, left, right), overload) in all {
+        if !overload && r.funcs.contains_key(name) {
             continue;
         }
         let Some(rt) = DataType::from_name(right) else {
@@ -506,6 +515,7 @@ pub fn register(r: &mut Registry) {
             spread: false,
             ret: Ret::Fixed(res.ret.clone()),
             strict: d.strict,
+            closed: false,
             volatility: d.volatility,
             imp: d.imp,
             min_args: res.arg_types.len(),

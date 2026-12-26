@@ -424,6 +424,9 @@ impl Binder<'_, '_> {
         let triggers = self.bound_triggers(t)?;
         let view = self.cat.views.contains_key(&t.oid);
         let part_check = self.partition_levels(t, None)?;
+        for l in part_check.iter().flat_map(|l| l.iter()) {
+            self.note_calls(&l.key);
+        }
         Ok(TableRules {
             table: t.clone(),
             defaults,
@@ -495,16 +498,16 @@ impl Binder<'_, '_> {
             )
             .detail("This operation is not supported for foreign tables.")),
             Some(Relation::Table(t)) => {
-                self.require_rel(t.oid, privs);
+                self.require_target(t.oid, privs);
                 self.check_foreign_scan(&t)?;
                 Ok((t, None))
             }
             // The rows of a statement on a view with rules (and CREATE RULE's check of its
             // actions): the view is written as itself.
             Some(Relation::View(v))
-                if !v.materialized && (self.rule_target == Some(v.oid) || self.rule_validate) =>
+                if !v.materialized && (self.rule_target == Some(v.oid) || self.rule_validate || self.defines() && super::rules::in_ring(self, v.oid)) =>
             {
-                self.require_rel(v.oid, privs);
+                self.require_target(v.oid, privs);
                 Ok((v.as_table(), None))
             }
             Some(Relation::View(v)) => {
@@ -519,7 +522,7 @@ impl Binder<'_, '_> {
                     && (verbs.is_empty() && merge
                         || !verbs.is_empty() && verbs.iter().all(|vb| has_instead(self, event(vb))))
                 {
-                    self.require_rel(v.oid, privs);
+                    self.require_target(v.oid, privs);
                     return Ok((v.as_table(), None));
                 }
                 if v.materialized && merge {
@@ -541,7 +544,7 @@ impl Binder<'_, '_> {
                     &mut self.view_events,
                     verbs.iter().map(|vb| event(vb)).fold(0, |a, b| a | b),
                 );
-                let found = self.auto_update_view(&v, writes, false);
+                let found = self.auto_update_view(&v, writes, self.written_through.cascaded);
                 self.view_events = saved_events;
                 let (name, why) = {
                     match found? {
@@ -556,7 +559,7 @@ impl Binder<'_, '_> {
                             .hint("To enable merging into the view, either provide a full set of INSTEAD OF triggers or drop the existing INSTEAD OF triggers."));
                         }
                         Ok(vb) => {
-                            self.require_rel(v.oid, privs);
+                            self.require_target(v.oid, privs);
                             // Each view's owner needs the privilege on the relation under it.
                             self.require_view_layers(&vb, privs, None);
                             return Ok((vb.base.clone(), Some(vb)));
@@ -844,10 +847,47 @@ impl Binder<'_, '_> {
         if s.with_clause.is_some() {
             self.count_cte_refs(pg_query::NodeEnum::InsertStmt(Box::new(s.clone())));
         }
-        match &s.with_clause {
-            Some(w) => self.with_ctes(w, |b| b.for_own_target(|b| b.bind_insert_body(s))),
-            None => self.for_own_target(|b| b.bind_insert_body(s)),
+        self.writing(s.with_clause.as_ref(), |b| b.bind_insert_body(s))
+    }
+
+    /// Bind a writing statement's `body` under its WITH, whose items write on their own account: the views the
+    /// statement was rewritten through (`written_through`) aren't theirs.
+    fn writing(
+        &mut self,
+        with: Option<&pb::WithClause>,
+        body: impl FnOnce(&mut Self) -> Result<(Plan, Vec<OutCol>)>,
+    ) -> Result<(Plan, Vec<OutCol>)> {
+        let through = std::mem::take(&mut self.written_through);
+        let own = through.clone();
+        let noted = std::mem::take(&mut self.target_noted);
+        let body = |b: &mut Self| {
+            (b.written_through, b.target_noted) = (own, noted);
+            let r = b.for_own_target(body);
+            (b.written_through, b.target_noted) = Default::default();
+            r
+        };
+        let r = match with {
+            Some(w) => self.with_ctes(w, body),
+            None => body(self),
+        };
+        (self.written_through, self.target_noted) = (through, noted);
+        r
+    }
+
+    /// The check options a row written to `t` through `view` meets, the innermost view's first: its own, then
+    /// those of the views above that the statement was rewritten through (`written_through`), over `view`'s
+    /// columns, or the table's.
+    fn view_checks(&mut self, view: Option<&super::views::ViewBase>, t: &Arc<Table>) -> Result<Vec<(String, Expr)>> {
+        let mut checks = view.map_or_else(Vec::new, |v| v.checks());
+        let above = self.written_through.checks();
+        for (name, cond) in above.iter().rev() {
+            let rel = match view {
+                Some(v) => v.scope_rel(super::rules::TARGET_NAME),
+                None => table_rel(t, super::rules::TARGET_NAME, None),
+            };
+            checks.push((name.clone(), self.view_condition(rel, cond)?));
         }
+        Ok(checks)
     }
 
     fn bind_insert_body(&mut self, s: &pb::InsertStmt) -> Result<(Plan, Vec<OutCol>)> {
@@ -856,20 +896,29 @@ impl Binder<'_, '_> {
         // Through an updatable view, the view's column defaults apply first.
         let with_defaults = view
             .as_ref()
-            .and_then(|v| super::views::with_view_defaults(s, &v.view));
+            .and_then(|v| super::views::with_view_defaults(s, &v.view, &self.view_defaults(v, true)));
+        // (The columns that takes, after those given, are not the statement's to have a right on.)
+        let defaulted = with_defaults.as_ref().map_or(0, |n| {
+            let width = |s: &pb::InsertStmt| match s.select_stmt.as_deref().and_then(inner) {
+                Some(NodeEnum::SelectStmt(q)) => q.values_lists.first().and_then(inner).map_or(0, |r| match r {
+                    NodeEnum::List(l) => l.items.len(),
+                    _ => 0,
+                }),
+                _ => 0,
+            };
+            width(n) - width(s)
+        });
         let s = with_defaults.as_ref().unwrap_or(s);
         let alias = rv
             .alias
             .as_ref()
-            .map(|a| a.aliasname.clone())
+            .map(|a| ast::alias_name(a).name.to_string())
             .unwrap_or_else(|| {
                 view.as_ref()
                     .map_or_else(|| t.name.clone(), |v| v.view.name.clone())
             });
         let mut rules = self.table_rules(&t)?;
-        if let Some(v) = &view {
-            rules.view_checks = v.checks();
-        }
+        rules.view_checks = self.view_checks(view.as_ref(), &t)?;
         let rules = rules;
         let overriding = pb::OverridingKind::try_from(s.r#override)
             .unwrap_or(pb::OverridingKind::OverridingNotSet);
@@ -878,6 +927,8 @@ impl Binder<'_, '_> {
 
         // Target columns. An updatable view without a column list takes as many columns
         // as values are given (with one, fewer values fail first: `insert_targets`).
+        // (A `*` there: as many as its query has columns, analyzed for it.)
+        let mut analyzed = None;
         let given = match &view {
             Some(_) => {
                 let sel = s.select_stmt.as_deref().and_then(|n| match inner(n) {
@@ -891,7 +942,14 @@ impl Binder<'_, '_> {
                             _ => None,
                         })
                     }
-                    Some(sel) => Some(sel.target_list.len()),
+                    Some(sel) if s.cols.is_empty() && super::rules::has_star(sel) => {
+                        let bound = self.in_sibling(|b| {
+                            b.keep_unknown = true;
+                            b.bind_select_stmt(sel)
+                        })?;
+                        Some(analyzed.insert(bound).1.len())
+                    }
+                    Some(sel) => Some(super::rules::first_arm(sel).target_list.len()),
                     None => Some(0),
                 }
                 .unwrap_or(0)
@@ -1021,14 +1079,19 @@ impl Binder<'_, '_> {
             }
             Some(sel) => {
                 // Untyped literals in the select list take the target columns' types.
-                let (plan, cols) = self.in_sibling(|b| {
-                    b.keep_unknown = true;
-                    b.bind_select_stmt(sel)
-                })?;
+                let (plan, cols) = match analyzed.take() {
+                    Some(bound) => bound,
+                    None => self.in_sibling(|b| {
+                        b.keep_unknown = true;
+                        b.bind_select_stmt(sel)
+                    })?,
+                };
                 if cols.len() > target.len() {
                     let loc = sel
                         .target_list
                         .get(target.len())
+                        // (Past a `*`, which stands for several.)
+                        .or(sel.target_list.last())
                         .map(ast::location)
                         .unwrap_or(-1);
                     return Err(with_pos(
@@ -1103,7 +1166,20 @@ impl Binder<'_, '_> {
                     .collect();
                 let r = self.insert_row(vals, &target, &paths, &t, &rules, over_system, over_user);
                 self.insert_locs.clear();
-                let (exprs, merged) = r?;
+                // (A value of a domain is named by it: the row's columns are bare here.)
+                let (exprs, merged) = r.map_err(|mut e| {
+                    let of = cols.iter().zip(&target).find_map(|(c, &k)| {
+                        let named = format!("column \"{}\" is of type ", t.columns[k].name);
+                        c.domain.filter(|_| e.code == code::DATATYPE_MISMATCH && e.message.starts_with(&named)).map(|d| (c, d))
+                    });
+                    if let Some((c, d)) = of
+                        && let Some(at) = e.message.rfind(" but expression is of type ")
+                    {
+                        e.message.truncate(at);
+                        e.message += &format!(" but expression is of type {}", self.cat.format_type(&c.ty.without_typmod(), Some(d), &self.ctx.search_path));
+                    }
+                    e
+                })?;
                 target = merged;
                 super::optimize::project(plan, exprs)
             }
@@ -1111,12 +1187,15 @@ impl Binder<'_, '_> {
 
         match &view {
             Some(v) => {
-                let idx = self.require_rel(v.view.oid, crate::catalog::acl::INSERT);
-                self.note_target_cols(idx, &view_cols, true);
-                self.require_view_layers(v, crate::catalog::acl::INSERT, Some((&view_cols, true)));
+                let idx = self.require_target(v.view.oid, crate::catalog::acl::INSERT);
+                // (Rewritten through views above, whose defaults are in it too: as noted there.)
+                let noted: Option<Vec<usize>> = self.written_through.needs.as_ref().map(|p| p.insert_cols.iter().map(|c| *c as usize - 1).collect());
+                let given = noted.as_deref().unwrap_or(&view_cols[..view_cols.len() - defaulted]);
+                self.note_target_cols(idx, given, true);
+                self.require_view_layers(v, crate::catalog::acl::INSERT, Some((given, true)));
             }
             None => {
-                let idx = self.require_rel(t.oid, crate::catalog::acl::INSERT);
+                let idx = self.require_target(t.oid, crate::catalog::acl::INSERT);
                 self.note_target_cols(idx, &target, true);
             }
         }
@@ -1170,7 +1249,7 @@ impl Binder<'_, '_> {
         self.level().scope = saved;
         // (SELECT is needed on the target, so its SELECT policies apply, to read it in RETURNING and for
         // what ON CONFLICT names: transformOnConflictArbiter.)
-        let reads_target = self.target_read || s.on_conflict_clause.as_ref().is_some_and(|c| c.infer.is_some());
+        let reads_target = self.reads_target() || s.on_conflict_clause.as_ref().is_some_and(|c| c.infer.is_some());
         let (on_conflict, returning, cols, old_new) = r?;
         let mut rules = rules;
         self.as_target_role(view.as_ref(), |b| {
@@ -1202,7 +1281,7 @@ impl Binder<'_, '_> {
             // (Through an updatable view: its relation's alias in the view.)
             alias: match &view {
                 Some(v) => v.base_alias(),
-                None => rv.alias.as_ref().map(|a| a.aliasname.clone()),
+                None => ast::shown_alias(rv),
             },
         };
         Ok((Plan::Insert(Box::new(plan)), cols))
@@ -1457,7 +1536,7 @@ impl Binder<'_, '_> {
                     && let Some(b) = v.cols[k].base
                 {
                     // (It is the view's column that is read: transformOnConflictArbiter.)
-                    self.note_col(v.view.oid, k as i16 + 1);
+                    self.note_col_of(true, v.view.oid, k as i16 + 1);
                     ie.name = t.columns[b].name.clone();
                 }
             }
@@ -1523,7 +1602,7 @@ impl Binder<'_, '_> {
                                 .iter()
                                 .filter_map(|b| v.cols.iter().position(|c| c.base == Some(*b)))
                                 .collect();
-                            let idx = self.require_rel(v.view.oid, crate::catalog::acl::UPDATE);
+                            let idx = self.require_target(v.view.oid, crate::catalog::acl::UPDATE);
                             self.note_target_cols(idx, &vcols, false);
                             self.require_view_layers(
                                 v,
@@ -1533,7 +1612,7 @@ impl Binder<'_, '_> {
                             self.require_view_reads(v);
                         }
                         None => {
-                            let idx = self.require_rel(t.oid, crate::catalog::acl::UPDATE);
+                            let idx = self.require_target(t.oid, crate::catalog::acl::UPDATE);
                             self.note_target_cols(idx, &set_cols, false);
                         }
                     }
@@ -1616,7 +1695,7 @@ impl Binder<'_, '_> {
                 }
                 for c in &ix.columns {
                     if let IndexKey::Column(i) = c.key {
-                        self.note_col(t.oid, i as i16 + 1);
+                        self.note_col_of(true, t.oid, i as i16 + 1);
                     }
                 }
             }
@@ -1650,7 +1729,7 @@ impl Binder<'_, '_> {
                     let Some(i) = t.column_index(&ie.name) else {
                         return Err(self.missing_column(None, &ie.name, inf.location));
                     };
-                    self.note_col(t.oid, i as i16 + 1);
+                    self.note_col_of(true, t.oid, i as i16 + 1);
                     Expr::Col(i, t.columns[i].ty.clone())
                 } else {
                     self.in_clause(Clause::IndexExpr, |b| {
@@ -2041,6 +2120,22 @@ impl Binder<'_, '_> {
                 }
                 _ => self.in_clause(Clause::UpdateSet, |b| b.bind_expr(val))?,
             };
+            // (DEFAULT is the relation's that is named: a view's column has its own default or
+            // none, whatever the column under it has. rewriteTargetListIU, before the view is
+            // written through.)
+            let e = match view {
+                Some(v) if matches!(e, Expr::Default(_)) && rt.indirection.is_empty() => {
+                    let k = v.view.columns.iter().position(|x| x.0 == rt.name);
+                    match k.and_then(|k| self.view_defaults(v, false).swap_remove(k)) {
+                        Some(d) => {
+                            let d = ast::parse_expr(&d)?;
+                            self.in_clause(Clause::UpdateSet, |b| b.bind_expr(&d))?
+                        }
+                        None => Expr::null(DataType::Unknown),
+                    }
+                }
+                _ => e,
+            };
             let is_default = matches!(e, Expr::Default(_));
             if c.generated.is_some() && !is_default {
                 return Err(Error::new(
@@ -2311,7 +2406,7 @@ impl Binder<'_, '_> {
                             format!(
                                 "subfield \"{field}\" is of type {} but expression is of type {}",
                                 fty.without_typmod().display(),
-                                from.display()
+                                from
                             ),
                         )
                         .hint("You will need to rewrite or cast the expression."),
@@ -2380,7 +2475,7 @@ impl Binder<'_, '_> {
                         code::DATATYPE_MISMATCH,
                         format!(
                             "subscripted assignment to \"{col}\" requires type text but expression is of type {}",
-                            from.display()
+                            from
                         ),
                     )
                     .hint("You will need to rewrite or cast the expression."),
@@ -2453,7 +2548,7 @@ impl Binder<'_, '_> {
                         format!(
                             "subscripted assignment to \"{col}\" requires type {} but expression is of type {}",
                             tt.without_typmod().display(),
-                            from.display()
+                            from
                         ),
                     )
                     .hint("You will need to rewrite or cast the expression."),
@@ -2517,7 +2612,12 @@ impl Binder<'_, '_> {
         let mut plan = match &view {
             // A view (with INSTEAD OF triggers): its rows, and an empty key.
             Some(v) => {
+                // (Only analyzed, to be rewritten: the view's query isn't run.)
+                let noted = (self.unplanned && self.rule_target == Some(v.oid)).then(|| self.perms.clone());
                 let (p, cols) = self.bind_view_query(v)?;
+                if let Some(p) = noted {
+                    self.perms = p;
+                }
                 let p = self.view_source_level(v, p, &cols, &v.name);
                 let mut exprs: Vec<Expr> = cols
                     .iter()
@@ -2584,13 +2684,18 @@ impl Binder<'_, '_> {
             }
         };
         // An updatable view's WHERE conditions limit the rows touched.
-        let view_filter = updatable.and_then(|v| v.filter());
-        if let Some(v) = updatable {
-            let (secure, plain) = v.filters_by_security();
-            plan = super::optimize::add_view_security(&self.cat, plan, secure);
-            if let Some(f) = plain {
-                plan = self.dml_where(plan, f);
-            }
+        let mut view_filter = updatable.and_then(|v| v.filter());
+        let (mut secure, plain) = updatable.map(|v| v.filters_by_security()).unwrap_or_default();
+        // (So those of the security barrier views it was rewritten through.)
+        if !self.written_through.barriers.is_empty() {
+            let rel = self.scope().rels[0].clone();
+            let above = self.view_barriers(&rel)?;
+            view_filter = Some(Expr::And(view_filter.into_iter().chain(above.iter().cloned()).collect()));
+            secure.extend(above);
+        }
+        plan = super::optimize::add_view_security(&self.cat, plan, secure);
+        if let Some(f) = plain {
+            plan = self.dml_where(plan, f);
         }
         for item in from {
             // (FROM items can't reference the target.)
@@ -2700,27 +2805,7 @@ impl Binder<'_, '_> {
     }
 
     fn bind_merge_body(&mut self, s: &pb::MergeStmt) -> Result<(Plan, Vec<OutCol>)> {
-        let whens: Vec<&pb::MergeWhenClause> = s
-            .merge_when_clauses
-            .iter()
-            .filter_map(|n| match inner(n) {
-                Some(NodeEnum::MergeWhenClause(w)) => Some(&**w),
-                _ => None,
-            })
-            .collect();
-        let mut terminal: Vec<MergeWhen> = Vec::new();
-        for w in &whens {
-            let k = merge_when(w);
-            if terminal.contains(&k) {
-                return Err(Error::new(
-                    code::SYNTAX_ERROR,
-                    "unreachable WHEN clause specified after unconditional WHEN clause",
-                ));
-            }
-            if w.condition.is_none() {
-                terminal.push(k);
-            }
-        }
+        let whens = merge_whens(s)?;
         // The actions' commands, in WHEN order (what errors about the target name first).
         let mut verbs: Vec<&str> = Vec::new();
         for w in &whens {
@@ -2747,7 +2832,7 @@ impl Binder<'_, '_> {
         let alias = rv
             .alias
             .as_ref()
-            .map(|a| a.aliasname.clone())
+            .map(|a| ast::alias_name(a).name.to_string())
             .unwrap_or_else(|| {
                 view.as_ref()
                     .map_or_else(|| t.name.clone(), |v| v.view.name.clone())
@@ -2774,6 +2859,7 @@ impl Binder<'_, '_> {
                                 ..Default::default()
                             },
                             &v.view,
+                            &self.view_defaults(v, true),
                         )
                         && let Some(NodeEnum::SelectStmt(sel)) =
                             ns.select_stmt.as_deref().and_then(inner)
@@ -3036,7 +3122,8 @@ impl Binder<'_, '_> {
             rules.view_checks = v.checks();
         }
         let mut actions = Vec::new();
-        for w in whens {
+        let as_written = merge_whens(s)?;
+        for (at, w) in whens.iter().enumerate() {
             let when = merge_when(w);
             let (visible, hidden) = match when {
                 MergeWhen::Matched => (full.rels.clone(), Vec::new()),
@@ -3156,7 +3243,8 @@ impl Binder<'_, '_> {
                     let (values, target) =
                         self.insert_row(vals, &target, &paths, t, &rules, over_system, over_user)?;
                     match view {
-                        Some(_) => self.note_merge_cols(t, view, &view_cols, true),
+                        // (Not a view's defaults, put in after the values given.)
+                        Some(_) => self.note_merge_cols(t, view, &view_cols[..view_cols.len().min(as_written[at].values.len())], true),
                         None => self.note_merge_cols(t, None, &target, true),
                     }
                     let mut rls_new = Vec::new();
@@ -3233,7 +3321,7 @@ impl Binder<'_, '_> {
             sys: self.want_sys && tview.is_none() && (view.is_none() || inh),
             members,
             route,
-            alias: rv.alias.as_ref().map(|a| a.aliasname.clone()),
+            alias: ast::shown_alias(rv),
         };
         Ok((Plan::Merge(Box::new(plan)), cols))
     }
@@ -3334,13 +3422,13 @@ impl Binder<'_, '_> {
                         .filter_map(|b| v.cols.iter().position(|c| c.base == Some(*b)))
                         .collect()
                 };
-                let idx = self.require_rel(v.view.oid, p);
+                let idx = self.require_target(v.view.oid, p);
                 self.note_target_cols(idx, &vcols, insert);
                 let _ = t;
                 self.require_view_layers(v, p, Some((&vcols, insert)));
             }
             None => {
-                let idx = self.require_rel(t.oid, p);
+                let idx = self.require_target(t.oid, p);
                 self.note_target_cols(idx, cols, insert);
             }
         }
@@ -3352,10 +3440,7 @@ impl Binder<'_, '_> {
         if s.with_clause.is_some() {
             self.count_cte_refs(pg_query::NodeEnum::UpdateStmt(Box::new(s.clone())));
         }
-        match &s.with_clause {
-            Some(w) => self.with_ctes(w, |b| b.for_own_target(|b| b.bind_update_body(s))),
-            None => self.for_own_target(|b| b.bind_update_body(s)),
-        }
+        self.writing(s.with_clause.as_ref(), |b| b.bind_update_body(s))
     }
 
     fn bind_update_body(&mut self, s: &pb::UpdateStmt) -> Result<(Plan, Vec<OutCol>)> {
@@ -3364,7 +3449,7 @@ impl Binder<'_, '_> {
         let alias = rv
             .alias
             .as_ref()
-            .map(|a| a.aliasname.clone())
+            .map(|a| ast::alias_name(a).name.to_string())
             .unwrap_or_else(|| {
                 view.as_ref()
                     .map_or_else(|| t.name.clone(), |v| v.view.name.clone())
@@ -3446,12 +3531,12 @@ impl Binder<'_, '_> {
                         .iter()
                         .filter_map(|b| v.cols.iter().position(|c| c.base == Some(*b)))
                         .collect();
-                    let idx = self.require_rel(v.view.oid, crate::catalog::acl::UPDATE);
+                    let idx = self.require_target(v.view.oid, crate::catalog::acl::UPDATE);
                     self.note_target_cols(idx, &vcols, false);
                     self.require_view_layers(v, crate::catalog::acl::UPDATE, Some((&vcols, false)));
                 }
                 None => {
-                    let idx = self.require_rel(t.oid, crate::catalog::acl::UPDATE);
+                    let idx = self.require_target(t.oid, crate::catalog::acl::UPDATE);
                     self.note_target_cols(idx, &set_cols, false);
                 }
             }
@@ -3462,13 +3547,11 @@ impl Binder<'_, '_> {
                 self.require_view_bodies(v, false);
             }
             let mut rules = self.table_rules(&t)?;
-            if let Some(v) = &view {
-                rules.view_checks = v.checks();
-            }
+            rules.view_checks = self.view_checks(view.as_ref(), &t)?;
             // The members' rows are checked against the named table's policies.
             let mut source = source;
             self.rls_sys = self.want_sys.then_some(t.columns.len() + 1);
-            let reads = self.target_read;
+            let reads = self.reads_target();
             source = self.as_target_role(view.as_ref(), |b| {
                 use super::rls::{SELECT, UPDATE};
                 let Some(levels) = b.rls_using(&t, UPDATE, reads.then_some(SELECT))? else { return Ok(source) };
@@ -3548,10 +3631,7 @@ impl Binder<'_, '_> {
         if s.with_clause.is_some() {
             self.count_cte_refs(pg_query::NodeEnum::DeleteStmt(Box::new(s.clone())));
         }
-        match &s.with_clause {
-            Some(w) => self.with_ctes(w, |b| b.for_own_target(|b| b.bind_delete_body(s))),
-            None => self.for_own_target(|b| b.bind_delete_body(s)),
-        }
+        self.writing(s.with_clause.as_ref(), |b| b.bind_delete_body(s))
     }
 
     fn bind_delete_body(&mut self, s: &pb::DeleteStmt) -> Result<(Plan, Vec<OutCol>)> {
@@ -3560,7 +3640,7 @@ impl Binder<'_, '_> {
         let alias = rv
             .alias
             .as_ref()
-            .map(|a| a.aliasname.clone())
+            .map(|a| ast::alias_name(a).name.to_string())
             .unwrap_or_else(|| {
                 view.as_ref()
                     .map_or_else(|| t.name.clone(), |v| v.view.name.clone())
@@ -3598,7 +3678,7 @@ impl Binder<'_, '_> {
             }
             let mut source = source;
             self.rls_sys = self.want_sys.then_some(t.columns.len() + 1);
-            let reads = self.target_read;
+            let reads = self.reads_target();
             source = self.as_target_role(view.as_ref(), |b| {
                 let Some(levels) = b.rls_using(&t, super::rls::DELETE, reads.then_some(super::rls::SELECT))? else { return Ok(source) };
                 Ok(super::optimize::add_security_filter(&b.cat, source, levels))
@@ -3670,6 +3750,32 @@ fn column_map(parent: &Table, child: &Table) -> Vec<Option<usize>> {
             }
         })
         .collect()
+}
+
+/// A MERGE's WHEN clauses: none may follow an unconditional one of its kind (transformMergeStmt).
+pub(super) fn merge_whens(s: &pb::MergeStmt) -> Result<Vec<&pb::MergeWhenClause>> {
+    let whens: Vec<&pb::MergeWhenClause> = s
+        .merge_when_clauses
+        .iter()
+        .filter_map(|n| match inner(n) {
+            Some(NodeEnum::MergeWhenClause(w)) => Some(&**w),
+            _ => None,
+        })
+        .collect();
+    let mut terminal: Vec<MergeWhen> = Vec::new();
+    for w in &whens {
+        let k = merge_when(w);
+        if terminal.contains(&k) {
+            return Err(Error::new(
+                code::SYNTAX_ERROR,
+                "unreachable WHEN clause specified after unconditional WHEN clause",
+            ));
+        }
+        if w.condition.is_none() {
+            terminal.push(k);
+        }
+    }
+    Ok(whens)
 }
 
 fn merge_when(w: &pb::MergeWhenClause) -> MergeWhen {

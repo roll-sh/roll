@@ -1262,7 +1262,7 @@ fn invalid_size() -> Error {
 
 /// The btree in_range support functions: whether `val` is <= (`less`) or >= `base` ∓ `off`
 /// (`sub`: minus), with their treatment of NaN and infinities.
-fn in_range(
+pub(crate) fn in_range(
     val: &Value,
     base: &Value,
     off: &Value,

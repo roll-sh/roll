@@ -808,6 +808,9 @@ pub struct ExecCtx<'a> {
     /// (their permission checks note them): a view column Postgres computes with a function
     /// that can fail (pg_relation_is_updatable) fails only when read.
     pub sys_cols: RefCell<HashMap<u32, std::collections::BTreeSet<i16>>>,
+    /// The built-ins not everybody may run (`FuncDef::closed`) that the statement's start allowed: they aren't
+    /// asked for again as they run, whoever is the current user by then (a cursor's: until it is closed).
+    pub closed_asked: RefCell<Vec<u32>>,
     /// Inheritance children the statement planned that were dropped while it waited for
     /// their locks (find_inheritance_children leaves them out): scanned as empty.
     pub gone_rels: RefCell<std::collections::HashSet<u32>>,
@@ -1118,6 +1121,7 @@ pub struct Kept {
     ctes: HashMap<usize, Rc<RefCell<nodes::CteState>>>,
     work: HashMap<usize, Rc<Vec<Row>>>,
     enrs: Vec<Rc<Enr>>,
+    pub closed_asked: Vec<u32>,
 }
 
 /// What correlated SubPlans keep between their runs in a statement (`ExecCtx::subplans`).
@@ -1415,6 +1419,7 @@ impl<'a> ExecCtx<'a> {
             any_hash: RefCell::default(),
             scalar_hash: RefCell::default(),
             sys_cols: RefCell::default(),
+            closed_asked: RefCell::default(),
             gone_rels: RefCell::default(),
             routes_now: RefCell::default(),
             leaves_held: Cell::default(),
@@ -1505,6 +1510,7 @@ impl<'a> ExecCtx<'a> {
             ctes: std::mem::take(&mut *self.ctes.borrow_mut()),
             work: std::mem::take(&mut *self.work.borrow_mut()),
             enrs: self.enrs.borrow().clone(),
+            closed_asked: self.closed_asked.borrow().clone(),
         }
     }
 
@@ -1514,6 +1520,7 @@ impl<'a> ExecCtx<'a> {
         *self.ctes.borrow_mut() = k.ctes;
         *self.work.borrow_mut() = k.work;
         *self.enrs.borrow_mut() = k.enrs;
+        *self.closed_asked.borrow_mut() = k.closed_asked;
     }
 
     /// A context for running a nested statement (PL/pgSQL): same transaction, clock and
@@ -1580,6 +1587,7 @@ impl<'a> ExecCtx<'a> {
             any_hash: RefCell::default(),
             scalar_hash: RefCell::default(),
             sys_cols: RefCell::default(),
+            closed_asked: RefCell::default(),
             gone_rels: RefCell::default(),
             routes_now: RefCell::default(),
             leaves_held: Cell::default(),
@@ -2153,6 +2161,19 @@ impl<'a> ExecCtx<'a> {
     /// (`estimate_call`), taken: the statement's planning fails with it.
     pub fn take_estimate_error(&self) -> Option<Error> {
         self.est_error.borrow_mut().take()
+    }
+
+    /// The error a partition key's comparison function raised while the statement was planned
+    /// (`partition::compared`), pruning mostly. A statement only being prepared isn't planned by
+    /// PostgreSQL: this plan is then one to make again for an execution, which raises it.
+    pub fn compared_in_planning(&self) -> Result<()> {
+        let r = crate::catalog::partition::compared(Ok(()));
+        let (prepared, waits) = self.est_defer.get();
+        if r.is_err() && prepared {
+            self.est_defer.set((true, EstWaits { call: true, ..waits }));
+            return Ok(());
+        }
+        r
     }
 
     /// The rows of subquery `s` (its parameters, if any, evaluated over `row`).
@@ -2743,7 +2764,7 @@ impl ExecCtx<'_> {
         let trans = self.trans_data.take();
         let queue = self.after_queue.take();
         let running = self.after_running.replace(false);
-        let r = f();
+        let r = crate::catalog::partition::compared(f());
         *self.stmt_fired.borrow_mut() = fired;
         *self.trans_data.borrow_mut() = trans;
         *self.after_queue.borrow_mut() = queue;
@@ -2751,6 +2772,26 @@ impl ExecCtx<'_> {
         if let Ok(mut t) = self.txn.try_borrow_mut() {
             t.set_write_cid(outer_cid);
         }
+        *self.snap.borrow_mut() = outer;
+        r
+    }
+
+    /// Run `f` as a command after the running statement (CommandCounterIncrement), as the query of a foreign key's
+    /// action is: what it writes is that command's, and a row the statement itself wrote is one like any other to it.
+    /// Its AFTER trigger events are still the statement's (SPI_execute_snapshot without `fire_triggers`).
+    pub fn as_command<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        let (snap, cid, outer_cid, had) = {
+            let mut t = self.txn.borrow_mut();
+            let cid = t.next_cid();
+            (Rc::new(t.snap_for(cid)), cid, t.set_write_cid(cid), t.deferred.len())
+        };
+        let outer = self.snap.replace(Some(snap));
+        let r = f();
+        let mut t = self.txn.borrow_mut();
+        t.set_write_cid(outer_cid);
+        // (So are the checks of its deferrable unique keys. One missed would wait for COMMIT.)
+        t.deferred.iter_mut().skip(had).filter(|d| d.stmt_cid == Some(cid)).for_each(|d| d.stmt_cid = Some(outer_cid));
+        drop(t);
         *self.snap.borrow_mut() = outer;
         r
     }
@@ -2829,7 +2870,7 @@ impl ExecCtx<'_> {
         };
         let outer = self.stable_snap.replace(snap);
         let _own = NoTransitions::enter(self);
-        let r = f();
+        let r = crate::catalog::partition::apart(f);
         *self.stable_snap.borrow_mut() = outer;
         r
     }

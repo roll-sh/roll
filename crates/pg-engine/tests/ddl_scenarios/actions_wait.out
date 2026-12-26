@@ -1,0 +1,3145 @@
+== DELETE CASCADE beside another column
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET amount = 777, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F1= 2|2 ; 3|3
+F2= c|3|2|30|was|60
+F3= 30
+F4= 2|1
+F5= c BEFORE UPDATE: (1,1,10,was,20) -> (1,1,777,is,) ; c AFTER UPDATE: (1,1,10,was,20) -> (1,1,777,is,1554) ; c BEFORE DELETE: (1,1,777,is,1554) ->  ; c BEFORE DELETE: (2,1,20,was,40) ->  ; c AFTER DELETE: (1,1,777,is,1554) ->  ; c AFTER DELETE: (2,1,20,was,40) -> 
+== DELETE CASCADE beside another column, undone
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET amount = 777, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: ROLLBACK
+  s1 <- ok
+  s2 <- ok
+F1
+F2
+F3
+F4
+F6= c BEFORE DELETE: (1,1,10,was,20) ->  ; c BEFORE DELETE: (2,1,20,was,40) ->  ; c AFTER DELETE: (1,1,10,was,20) ->  ; c AFTER DELETE: (2,1,20,was,40) -> 
+== DELETE CASCADE beside the reference, to another row
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET r = 2 WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F1
+F7= c|1|2|10|was|20 ; c|3|2|30|was|60
+F8= 10 ; 30
+F9= 2|2
+F10= c BEFORE UPDATE: (1,1,10,was,20) -> (1,2,10,was,) ; c AFTER UPDATE: (1,1,10,was,20) -> (1,2,10,was,20) ; c BEFORE DELETE: (2,1,20,was,40) ->  ; c AFTER DELETE: (2,1,20,was,40) -> 
+== DELETE CASCADE beside the reference, to NULL
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET r = NULL WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F1
+F11= c|1|NULL|10|was|20 ; c|3|2|30|was|60
+F8
+F4
+F12= c BEFORE UPDATE: (1,1,10,was,20) -> (1,,10,was,) ; c AFTER UPDATE: (1,1,10,was,20) -> (1,,10,was,20) ; c BEFORE DELETE: (2,1,20,was,40) ->  ; c AFTER DELETE: (2,1,20,was,40) -> 
+== DELETE CASCADE beside a DELETE
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: DELETE FROM c WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F1
+F2
+F3
+F4
+F13= c BEFORE DELETE: (1,1,10,was,20) ->  ; c AFTER DELETE: (1,1,10,was,20) ->  ; c BEFORE DELETE: (2,1,20,was,40) ->  ; c AFTER DELETE: (2,1,20,was,40) -> 
+== DELETE CASCADE beside a DELETE, undone
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: DELETE FROM c WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: ROLLBACK
+  s1 <- ok
+  s2 <- ok
+F1
+F2
+F3
+F4
+F6
+== DELETE CASCADE beside its key
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET id = 11 WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F1
+F2
+F3
+F4
+F14= c BEFORE UPDATE: (1,1,10,was,20) -> (11,1,10,was,) ; c AFTER UPDATE: (1,1,10,was,20) -> (11,1,10,was,20) ; c BEFORE DELETE: (11,1,10,was,20) ->  ; c BEFORE DELETE: (2,1,20,was,40) ->  ; c AFTER DELETE: (11,1,10,was,20) ->  ; c AFTER DELETE: (2,1,20,was,40) -> 
+== DELETE CASCADE beside another column, twice
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET amount = 700 WHERE id = 1; UPDATE c SET amount = 777 WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F1
+F2
+F3
+F4
+F15= ok
+== DELETE CASCADE beside the reference, there and back
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET r = 2 WHERE id = 1; UPDATE c SET r = 1, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F1
+F2
+F3
+F4
+F15
+== DELETE CASCADE beside FOR KEY SHARE
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: SELECT id FROM c WHERE id = 1 FOR KEY SHARE
+  s1 <- 1
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F1
+F2
+F3
+F4
+F6
+== DELETE CASCADE beside FOR UPDATE
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: SELECT id FROM c WHERE id = 1 FOR UPDATE
+  s1 <- 1
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F1
+F2
+F3
+F4
+F6
+== DELETE CASCADE beside another column, REPEATABLE READ
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET amount = 777, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: BEGIN ISOLATION LEVEL REPEATABLE READ
+  s2 <- ok
+s2: SELECT count(*) FROM c
+  s2 <- 3
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 40001 could not serialize access due to concurrent update
+s2: COMMIT
+  s2 <- ok
+F16= 1|1 ; 2|2 ; 3|3
+F17= c|1|1|777|is|1554 ; c|2|1|20|was|40 ; c|3|2|30|was|60
+F18= 20 ; 30 ; 777
+F19= 1|2 ; 2|1
+F15
+== DELETE CASCADE beside a DELETE, REPEATABLE READ
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: DELETE FROM c WHERE id = 1
+  s1 <- ok
+s2: BEGIN ISOLATION LEVEL REPEATABLE READ
+  s2 <- ok
+s2: SELECT count(*) FROM c
+  s2 <- 3
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 40001 could not serialize access due to concurrent delete
+s2: COMMIT
+  s2 <- ok
+F16
+F20= c|2|1|20|was|40 ; c|3|2|30|was|60
+F21= 20 ; 30
+F22= 1|1 ; 2|1
+F15
+== DELETE SET NULL beside another column
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE SET NULL ON UPDATE SET NULL, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET amount = 777, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F1
+F23= c|1|NULL|777|is|1554 ; c|2|NULL|20|was|40 ; c|3|2|30|was|60
+F18
+F4
+F24= c BEFORE UPDATE: (1,1,10,was,20) -> (1,1,777,is,) ; c AFTER UPDATE: (1,1,10,was,20) -> (1,1,777,is,1554) ; c BEFORE UPDATE: (1,1,777,is,1554) -> (1,,777,is,) ; c BEFORE UPDATE: (2,1,20,was,40) -> (2,,20,was,) ; c AFTER UPDATE: (1,1,777,is,1554) -> (1,,777,is,1554) ; c AFTER UPDATE: (2,1,20,was,40) -> (2,,20,was,40)
+== DELETE SET NULL beside another column, undone
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE SET NULL ON UPDATE SET NULL, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET amount = 777, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: ROLLBACK
+  s1 <- ok
+  s2 <- ok
+F1
+F25= c|1|NULL|10|was|20 ; c|2|NULL|20|was|40 ; c|3|2|30|was|60
+F26= 10 ; 20 ; 30
+F4
+F27= c BEFORE UPDATE: (1,1,10,was,20) -> (1,,10,was,) ; c BEFORE UPDATE: (2,1,20,was,40) -> (2,,20,was,) ; c AFTER UPDATE: (1,1,10,was,20) -> (1,,10,was,20) ; c AFTER UPDATE: (2,1,20,was,40) -> (2,,20,was,40)
+== DELETE SET NULL beside the reference, to another row
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE SET NULL ON UPDATE SET NULL, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET r = 2 WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F1
+F28= c|1|2|10|was|20 ; c|2|NULL|20|was|40 ; c|3|2|30|was|60
+F26
+F9
+F29= c BEFORE UPDATE: (1,1,10,was,20) -> (1,2,10,was,) ; c AFTER UPDATE: (1,1,10,was,20) -> (1,2,10,was,20) ; c BEFORE UPDATE: (2,1,20,was,40) -> (2,,20,was,) ; c AFTER UPDATE: (2,1,20,was,40) -> (2,,20,was,40)
+== DELETE SET NULL beside the reference, to NULL
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE SET NULL ON UPDATE SET NULL, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET r = NULL WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F1
+F25
+F26
+F4
+F30= c BEFORE UPDATE: (1,1,10,was,20) -> (1,,10,was,) ; c AFTER UPDATE: (1,1,10,was,20) -> (1,,10,was,20) ; c BEFORE UPDATE: (2,1,20,was,40) -> (2,,20,was,) ; c AFTER UPDATE: (2,1,20,was,40) -> (2,,20,was,40)
+== DELETE SET NULL beside a DELETE
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE SET NULL ON UPDATE SET NULL, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: DELETE FROM c WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F1
+F31= c|2|NULL|20|was|40 ; c|3|2|30|was|60
+F21
+F4
+F32= c BEFORE DELETE: (1,1,10,was,20) ->  ; c AFTER DELETE: (1,1,10,was,20) ->  ; c BEFORE UPDATE: (2,1,20,was,40) -> (2,,20,was,) ; c AFTER UPDATE: (2,1,20,was,40) -> (2,,20,was,40)
+== DELETE SET NULL beside a DELETE, undone
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE SET NULL ON UPDATE SET NULL, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: DELETE FROM c WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: ROLLBACK
+  s1 <- ok
+  s2 <- ok
+F1
+F25
+F26
+F4
+F27
+== DELETE SET NULL beside its key
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE SET NULL ON UPDATE SET NULL, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET id = 11 WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F1
+F33= c|2|NULL|20|was|40 ; c|3|2|30|was|60 ; c|11|NULL|10|was|20
+F26
+F4
+F34= c BEFORE UPDATE: (1,1,10,was,20) -> (11,1,10,was,) ; c AFTER UPDATE: (1,1,10,was,20) -> (11,1,10,was,20) ; c BEFORE UPDATE: (11,1,10,was,20) -> (11,,10,was,) ; c BEFORE UPDATE: (2,1,20,was,40) -> (2,,20,was,) ; c AFTER UPDATE: (11,1,10,was,20) -> (11,,10,was,20) ; c AFTER UPDATE: (2,1,20,was,40) -> (2,,20,was,40)
+== DELETE SET NULL beside another column, twice
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE SET NULL ON UPDATE SET NULL, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET amount = 700 WHERE id = 1; UPDATE c SET amount = 777 WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F1
+F35= c|1|NULL|777|was|1554 ; c|2|NULL|20|was|40 ; c|3|2|30|was|60
+F18
+F4
+F15
+== DELETE SET NULL beside the reference, there and back
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE SET NULL ON UPDATE SET NULL, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET r = 2 WHERE id = 1; UPDATE c SET r = 1, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F1
+F36= c|1|NULL|10|is|20 ; c|2|NULL|20|was|40 ; c|3|2|30|was|60
+F26
+F4
+F15
+== DELETE SET NULL beside FOR KEY SHARE
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE SET NULL ON UPDATE SET NULL, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: SELECT id FROM c WHERE id = 1 FOR KEY SHARE
+  s1 <- 1
+s2: DELETE FROM p WHERE id = 1
+  s2 <- ok
+s1: COMMIT
+  s1 <- ok
+F1
+F25
+F26
+F4
+F27
+== DELETE SET NULL beside FOR UPDATE
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE SET NULL ON UPDATE SET NULL, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: SELECT id FROM c WHERE id = 1 FOR UPDATE
+  s1 <- 1
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F1
+F25
+F26
+F4
+F27
+== DELETE SET DEFAULT beside another column
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE SET DEFAULT ON UPDATE SET DEFAULT, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET amount = 777, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F1
+F37= c|1|3|777|is|1554 ; c|2|3|20|was|40 ; c|3|2|30|was|60
+F18
+F38= 2|1 ; 3|2
+F39= c BEFORE UPDATE: (1,1,10,was,20) -> (1,1,777,is,) ; c AFTER UPDATE: (1,1,10,was,20) -> (1,1,777,is,1554) ; c BEFORE UPDATE: (1,1,777,is,1554) -> (1,3,777,is,) ; c BEFORE UPDATE: (2,1,20,was,40) -> (2,3,20,was,) ; c AFTER UPDATE: (1,1,777,is,1554) -> (1,3,777,is,1554) ; c AFTER UPDATE: (2,1,20,was,40) -> (2,3,20,was,40)
+== DELETE SET DEFAULT beside the reference, to another row
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE SET DEFAULT ON UPDATE SET DEFAULT, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET r = 2 WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F1
+F40= c|1|2|10|was|20 ; c|2|3|20|was|40 ; c|3|2|30|was|60
+F26
+F41= 2|2 ; 3|1
+F42= c BEFORE UPDATE: (1,1,10,was,20) -> (1,2,10,was,) ; c AFTER UPDATE: (1,1,10,was,20) -> (1,2,10,was,20) ; c BEFORE UPDATE: (2,1,20,was,40) -> (2,3,20,was,) ; c AFTER UPDATE: (2,1,20,was,40) -> (2,3,20,was,40)
+== DELETE SET DEFAULT beside FOR KEY SHARE
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE SET DEFAULT ON UPDATE SET DEFAULT, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: SELECT id FROM c WHERE id = 1 FOR KEY SHARE
+  s1 <- 1
+s2: DELETE FROM p WHERE id = 1
+  s2 <- ok
+s1: COMMIT
+  s1 <- ok
+F1
+F43= c|1|3|10|was|20 ; c|2|3|20|was|40 ; c|3|2|30|was|60
+F26
+F38
+F44= c BEFORE UPDATE: (1,1,10,was,20) -> (1,3,10,was,) ; c BEFORE UPDATE: (2,1,20,was,40) -> (2,3,20,was,) ; c AFTER UPDATE: (1,1,10,was,20) -> (1,3,10,was,20) ; c AFTER UPDATE: (2,1,20,was,40) -> (2,3,20,was,40)
+== DELETE RESTRICT beside another column
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE RESTRICT ON UPDATE RESTRICT, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET amount = 777, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 23001 update or delete on table "p" violates RESTRICT setting of foreign key constraint "c_r_fkey" on table "c"
+F16
+F17
+F18
+F19
+F45= c BEFORE UPDATE: (1,1,10,was,20) -> (1,1,777,is,) ; c AFTER UPDATE: (1,1,10,was,20) -> (1,1,777,is,1554)
+== DELETE RESTRICT beside the reference, to another row
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE RESTRICT ON UPDATE RESTRICT, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET r = 2 WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 <- ERR 23001 update or delete on table "p" violates RESTRICT setting of foreign key constraint "c_r_fkey" on table "c"
+s1: COMMIT
+  s1 <- ok
+F16
+F46= c|1|2|10|was|20 ; c|2|1|20|was|40 ; c|3|2|30|was|60
+F26
+F47= 1|1 ; 2|2
+F48= c BEFORE UPDATE: (1,1,10,was,20) -> (1,2,10,was,) ; c AFTER UPDATE: (1,1,10,was,20) -> (1,2,10,was,20)
+== DELETE RESTRICT beside FOR KEY SHARE
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE RESTRICT ON UPDATE RESTRICT, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: SELECT id FROM c WHERE id = 1 FOR KEY SHARE
+  s1 <- 1
+s2: DELETE FROM p WHERE id = 1
+  s2 <- ERR 23001 update or delete on table "p" violates RESTRICT setting of foreign key constraint "c_r_fkey" on table "c"
+s1: COMMIT
+  s1 <- ok
+F16
+F49= c|1|1|10|was|20 ; c|2|1|20|was|40 ; c|3|2|30|was|60
+F26
+F19
+F15
+== DELETE NO ACTION beside another column
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE NO ACTION ON UPDATE NO ACTION, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET amount = 777, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 23503 update or delete on table "p" violates foreign key constraint "c_r_fkey" on table "c"
+F16
+F17
+F18
+F19
+F45
+== DELETE NO ACTION beside another column, undone
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE NO ACTION ON UPDATE NO ACTION, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET amount = 777, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: ROLLBACK
+  s1 <- ok
+  s2 <- ERR 23503 update or delete on table "p" violates foreign key constraint "c_r_fkey" on table "c"
+F16
+F49
+F26
+F19
+F15
+== DELETE NO ACTION beside the reference, to another row
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE NO ACTION ON UPDATE NO ACTION, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET r = 2 WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 <- ERR 23503 update or delete on table "p" violates foreign key constraint "c_r_fkey" on table "c"
+s1: COMMIT
+  s1 <- ok
+F16
+F46
+F26
+F47
+F48
+== DELETE NO ACTION beside the reference, to NULL
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE NO ACTION ON UPDATE NO ACTION, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET r = NULL WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 <- ERR 23503 update or delete on table "p" violates foreign key constraint "c_r_fkey" on table "c"
+s1: COMMIT
+  s1 <- ok
+F16
+F50= c|1|NULL|10|was|20 ; c|2|1|20|was|40 ; c|3|2|30|was|60
+F26
+F22
+F51= c BEFORE UPDATE: (1,1,10,was,20) -> (1,,10,was,) ; c AFTER UPDATE: (1,1,10,was,20) -> (1,,10,was,20)
+== DELETE NO ACTION beside a DELETE
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE NO ACTION ON UPDATE NO ACTION, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: DELETE FROM c WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 23503 update or delete on table "p" violates foreign key constraint "c_r_fkey" on table "c"
+F16
+F20
+F21
+F22
+F52= c BEFORE DELETE: (1,1,10,was,20) ->  ; c AFTER DELETE: (1,1,10,was,20) -> 
+== DELETE NO ACTION beside a DELETE, undone
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE NO ACTION ON UPDATE NO ACTION, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: DELETE FROM c WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: ROLLBACK
+  s1 <- ok
+  s2 <- ERR 23503 update or delete on table "p" violates foreign key constraint "c_r_fkey" on table "c"
+F16
+F49
+F26
+F19
+F15
+== DELETE NO ACTION beside its key
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE NO ACTION ON UPDATE NO ACTION, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET id = 11 WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 23503 update or delete on table "p" violates foreign key constraint "c_r_fkey" on table "c"
+F16
+F53= c|2|1|20|was|40 ; c|3|2|30|was|60 ; c|11|1|10|was|20
+F26
+F19
+F54= c BEFORE UPDATE: (1,1,10,was,20) -> (11,1,10,was,) ; c AFTER UPDATE: (1,1,10,was,20) -> (11,1,10,was,20)
+== DELETE NO ACTION beside another column, twice
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE NO ACTION ON UPDATE NO ACTION, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET amount = 700 WHERE id = 1; UPDATE c SET amount = 777 WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 23503 update or delete on table "p" violates foreign key constraint "c_r_fkey" on table "c"
+F16
+F55= c|1|1|777|was|1554 ; c|2|1|20|was|40 ; c|3|2|30|was|60
+F18
+F19
+F15
+== DELETE NO ACTION beside the reference, there and back
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE NO ACTION ON UPDATE NO ACTION, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET r = 2 WHERE id = 1; UPDATE c SET r = 1, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 23503 update or delete on table "p" violates foreign key constraint "c_r_fkey" on table "c"
+F16
+F56= c|1|1|10|is|20 ; c|2|1|20|was|40 ; c|3|2|30|was|60
+F26
+F19
+F15
+== DELETE NO ACTION beside FOR KEY SHARE
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE NO ACTION ON UPDATE NO ACTION, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: SELECT id FROM c WHERE id = 1 FOR KEY SHARE
+  s1 <- 1
+s2: DELETE FROM p WHERE id = 1
+  s2 <- ERR 23503 update or delete on table "p" violates foreign key constraint "c_r_fkey" on table "c"
+s1: COMMIT
+  s1 <- ok
+F16
+F49
+F26
+F19
+F15
+== DELETE NO ACTION beside FOR UPDATE
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE NO ACTION ON UPDATE NO ACTION, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: SELECT id FROM c WHERE id = 1 FOR UPDATE
+  s1 <- 1
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 23503 update or delete on table "p" violates foreign key constraint "c_r_fkey" on table "c"
+F16
+F49
+F26
+F19
+F15
+== DELETE NO ACTION beside another column, REPEATABLE READ
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE NO ACTION ON UPDATE NO ACTION, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET amount = 777, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: BEGIN ISOLATION LEVEL REPEATABLE READ
+  s2 <- ok
+s2: SELECT count(*) FROM c
+  s2 <- 3
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 40001 could not serialize access due to concurrent update
+s2: COMMIT
+  s2 <- ok
+F16
+F17
+F18
+F19
+F15
+== DELETE NO ACTION beside a DELETE, REPEATABLE READ
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE NO ACTION ON UPDATE NO ACTION, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: DELETE FROM c WHERE id = 1
+  s1 <- ok
+s2: BEGIN ISOLATION LEVEL REPEATABLE READ
+  s2 <- ok
+s2: SELECT count(*) FROM c
+  s2 <- 3
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 40001 could not serialize access due to concurrent update
+s2: COMMIT
+  s2 <- ok
+F16
+F20
+F21
+F22
+F15
+== UPDATE CASCADE beside another column
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET amount = 777, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: UPDATE p SET id = 9 WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F57= 2|2 ; 3|3 ; 9|1
+F58= c|1|9|777|is|1554 ; c|2|9|20|was|40 ; c|3|2|30|was|60
+F18
+F59= 2|1 ; 9|2
+F60= c BEFORE UPDATE: (1,1,10,was,20) -> (1,1,777,is,) ; c AFTER UPDATE: (1,1,10,was,20) -> (1,1,777,is,1554) ; c BEFORE UPDATE: (1,1,777,is,1554) -> (1,9,777,is,) ; c BEFORE UPDATE: (2,1,20,was,40) -> (2,9,20,was,) ; c AFTER UPDATE: (1,1,777,is,1554) -> (1,9,777,is,1554) ; c AFTER UPDATE: (2,1,20,was,40) -> (2,9,20,was,40)
+== UPDATE CASCADE beside another column, undone
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET amount = 777, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: UPDATE p SET id = 9 WHERE id = 1
+  s2 waits
+s1: ROLLBACK
+  s1 <- ok
+  s2 <- ok
+F57
+F61= c|1|9|10|was|20 ; c|2|9|20|was|40 ; c|3|2|30|was|60
+F26
+F59
+F62= c BEFORE UPDATE: (1,1,10,was,20) -> (1,9,10,was,) ; c BEFORE UPDATE: (2,1,20,was,40) -> (2,9,20,was,) ; c AFTER UPDATE: (1,1,10,was,20) -> (1,9,10,was,20) ; c AFTER UPDATE: (2,1,20,was,40) -> (2,9,20,was,40)
+== UPDATE CASCADE beside the reference, to another row
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET r = 2 WHERE id = 1
+  s1 <- ok
+s2: UPDATE p SET id = 9 WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F57
+F63= c|1|2|10|was|20 ; c|2|9|20|was|40 ; c|3|2|30|was|60
+F26
+F64= 2|2 ; 9|1
+F65= c BEFORE UPDATE: (1,1,10,was,20) -> (1,2,10,was,) ; c AFTER UPDATE: (1,1,10,was,20) -> (1,2,10,was,20) ; c BEFORE UPDATE: (2,1,20,was,40) -> (2,9,20,was,) ; c AFTER UPDATE: (2,1,20,was,40) -> (2,9,20,was,40)
+== UPDATE CASCADE beside the reference, to NULL
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET r = NULL WHERE id = 1
+  s1 <- ok
+s2: UPDATE p SET id = 9 WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F57
+F66= c|1|NULL|10|was|20 ; c|2|9|20|was|40 ; c|3|2|30|was|60
+F26
+F67= 2|1 ; 9|1
+F68= c BEFORE UPDATE: (1,1,10,was,20) -> (1,,10,was,) ; c AFTER UPDATE: (1,1,10,was,20) -> (1,,10,was,20) ; c BEFORE UPDATE: (2,1,20,was,40) -> (2,9,20,was,) ; c AFTER UPDATE: (2,1,20,was,40) -> (2,9,20,was,40)
+== UPDATE CASCADE beside a DELETE
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: DELETE FROM c WHERE id = 1
+  s1 <- ok
+s2: UPDATE p SET id = 9 WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F57
+F69= c|2|9|20|was|40 ; c|3|2|30|was|60
+F21
+F67
+F70= c BEFORE DELETE: (1,1,10,was,20) ->  ; c AFTER DELETE: (1,1,10,was,20) ->  ; c BEFORE UPDATE: (2,1,20,was,40) -> (2,9,20,was,) ; c AFTER UPDATE: (2,1,20,was,40) -> (2,9,20,was,40)
+== UPDATE CASCADE beside a DELETE, undone
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: DELETE FROM c WHERE id = 1
+  s1 <- ok
+s2: UPDATE p SET id = 9 WHERE id = 1
+  s2 waits
+s1: ROLLBACK
+  s1 <- ok
+  s2 <- ok
+F57
+F61
+F26
+F59
+F62
+== UPDATE CASCADE beside its key
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET id = 11 WHERE id = 1
+  s1 <- ok
+s2: UPDATE p SET id = 9 WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F57
+F71= c|2|9|20|was|40 ; c|3|2|30|was|60 ; c|11|9|10|was|20
+F26
+F59
+F72= c BEFORE UPDATE: (1,1,10,was,20) -> (11,1,10,was,) ; c AFTER UPDATE: (1,1,10,was,20) -> (11,1,10,was,20) ; c BEFORE UPDATE: (11,1,10,was,20) -> (11,9,10,was,) ; c BEFORE UPDATE: (2,1,20,was,40) -> (2,9,20,was,) ; c AFTER UPDATE: (11,1,10,was,20) -> (11,9,10,was,20) ; c AFTER UPDATE: (2,1,20,was,40) -> (2,9,20,was,40)
+== UPDATE CASCADE beside another column, twice
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET amount = 700 WHERE id = 1; UPDATE c SET amount = 777 WHERE id = 1
+  s1 <- ok
+s2: UPDATE p SET id = 9 WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F57
+F73= c|1|9|777|was|1554 ; c|2|9|20|was|40 ; c|3|2|30|was|60
+F18
+F59
+F15
+== UPDATE CASCADE beside the reference, there and back
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET r = 2 WHERE id = 1; UPDATE c SET r = 1, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: UPDATE p SET id = 9 WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F57
+F74= c|1|9|10|is|20 ; c|2|9|20|was|40 ; c|3|2|30|was|60
+F26
+F59
+F15
+== UPDATE CASCADE beside FOR KEY SHARE
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: SELECT id FROM c WHERE id = 1 FOR KEY SHARE
+  s1 <- 1
+s2: UPDATE p SET id = 9 WHERE id = 1
+  s2 <- ok
+s1: COMMIT
+  s1 <- ok
+F57
+F61
+F26
+F59
+F62
+== UPDATE CASCADE beside FOR UPDATE
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: SELECT id FROM c WHERE id = 1 FOR UPDATE
+  s1 <- 1
+s2: UPDATE p SET id = 9 WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F57
+F61
+F26
+F59
+F62
+== UPDATE SET NULL beside another column
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE SET NULL ON UPDATE SET NULL, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET amount = 777, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: UPDATE p SET id = 9 WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F57
+F23
+F18
+F4
+F24
+== UPDATE SET NULL beside the reference, to another row
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE SET NULL ON UPDATE SET NULL, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET r = 2 WHERE id = 1
+  s1 <- ok
+s2: UPDATE p SET id = 9 WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F57
+F28
+F26
+F9
+F29
+== UPDATE SET NULL beside FOR KEY SHARE
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE SET NULL ON UPDATE SET NULL, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: SELECT id FROM c WHERE id = 1 FOR KEY SHARE
+  s1 <- 1
+s2: UPDATE p SET id = 9 WHERE id = 1
+  s2 <- ok
+s1: COMMIT
+  s1 <- ok
+F57
+F25
+F26
+F4
+F27
+== DELETE CASCADE: two waits
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET amount = 777 WHERE id = 1
+  s1 <- ok
+s3: BEGIN
+  s3 <- ok
+s3: UPDATE c SET amount = 888 WHERE id = 2
+  s3 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+s3: COMMIT
+  s2 <- ok
+  s3 <- ok
+F1
+F2
+F3
+F4
+F75= c BEFORE UPDATE: (1,1,10,was,20) -> (1,1,777,was,) ; c AFTER UPDATE: (1,1,10,was,20) -> (1,1,777,was,1554) ; c BEFORE UPDATE: (2,1,20,was,40) -> (2,1,888,was,) ; c AFTER UPDATE: (2,1,20,was,40) -> (2,1,888,was,1776) ; c BEFORE DELETE: (1,1,777,was,1554) ->  ; c BEFORE DELETE: (2,1,888,was,1776) ->  ; c AFTER DELETE: (1,1,777,was,1554) ->  ; c AFTER DELETE: (2,1,888,was,1776) -> 
+== DELETE CASCADE: the row changed while the other is waited for
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET amount = 777 WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s3: UPDATE c SET amount = 888, note = 'late' WHERE id = 2
+  s3 <- ok
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F1
+F2
+F3
+F4
+F76= c BEFORE UPDATE: (1,1,10,was,20) -> (1,1,777,was,) ; c AFTER UPDATE: (1,1,10,was,20) -> (1,1,777,was,1554) ; c BEFORE UPDATE: (2,1,20,was,40) -> (2,1,888,late,) ; c AFTER UPDATE: (2,1,20,was,40) -> (2,1,888,late,1776) ; c BEFORE DELETE: (1,1,777,was,1554) ->  ; c BEFORE DELETE: (2,1,888,late,1776) ->  ; c AFTER DELETE: (1,1,777,was,1554) ->  ; c AFTER DELETE: (2,1,888,late,1776) -> 
+== DELETE CASCADE: the other row leaves meanwhile
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET amount = 777 WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s3: DELETE FROM c WHERE id = 2
+  s3 <- ok
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F1
+F2
+F3
+F4
+F77= c BEFORE UPDATE: (1,1,10,was,20) -> (1,1,777,was,) ; c AFTER UPDATE: (1,1,10,was,20) -> (1,1,777,was,1554) ; c BEFORE DELETE: (2,1,20,was,40) ->  ; c AFTER DELETE: (2,1,20,was,40) ->  ; c BEFORE DELETE: (1,1,777,was,1554) ->  ; c AFTER DELETE: (1,1,777,was,1554) -> 
+== DELETE SET NULL: two waits
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE SET NULL ON UPDATE SET NULL, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET amount = 777 WHERE id = 1
+  s1 <- ok
+s3: BEGIN
+  s3 <- ok
+s3: UPDATE c SET amount = 888 WHERE id = 2
+  s3 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+s3: COMMIT
+  s2 <- ok
+  s3 <- ok
+F1
+F78= c|1|NULL|777|was|1554 ; c|2|NULL|888|was|1776 ; c|3|2|30|was|60
+F79= 30 ; 777 ; 888
+F4
+F80= c BEFORE UPDATE: (1,1,10,was,20) -> (1,1,777,was,) ; c AFTER UPDATE: (1,1,10,was,20) -> (1,1,777,was,1554) ; c BEFORE UPDATE: (2,1,20,was,40) -> (2,1,888,was,) ; c AFTER UPDATE: (2,1,20,was,40) -> (2,1,888,was,1776) ; c BEFORE UPDATE: (1,1,777,was,1554) -> (1,,777,was,) ; c BEFORE UPDATE: (2,1,888,was,1776) -> (2,,888,was,) ; c AFTER UPDATE: (1,1,777,was,1554) -> (1,,777,was,1554) ; c AFTER UPDATE: (2,1,888,was,1776) -> (2,,888,was,1776)
+== DELETE SET NULL: the row changed while the other is waited for
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE SET NULL ON UPDATE SET NULL, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET amount = 777 WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s3: UPDATE c SET amount = 888, note = 'late' WHERE id = 2
+  s3 <- ok
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F1
+F81= c|1|NULL|777|was|1554 ; c|2|NULL|888|late|1776 ; c|3|2|30|was|60
+F79
+F4
+F82= c BEFORE UPDATE: (1,1,10,was,20) -> (1,1,777,was,) ; c AFTER UPDATE: (1,1,10,was,20) -> (1,1,777,was,1554) ; c BEFORE UPDATE: (2,1,20,was,40) -> (2,1,888,late,) ; c AFTER UPDATE: (2,1,20,was,40) -> (2,1,888,late,1776) ; c BEFORE UPDATE: (1,1,777,was,1554) -> (1,,777,was,) ; c BEFORE UPDATE: (2,1,888,late,1776) -> (2,,888,late,) ; c AFTER UPDATE: (1,1,777,was,1554) -> (1,,777,was,1554) ; c AFTER UPDATE: (2,1,888,late,1776) -> (2,,888,late,1776)
+== DELETE SET NULL: the other row leaves meanwhile
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE SET NULL ON UPDATE SET NULL, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET amount = 777 WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s3: DELETE FROM c WHERE id = 2
+  s3 <- ok
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F1
+F83= c|1|NULL|777|was|1554 ; c|3|2|30|was|60
+F84= 30 ; 777
+F4
+F85= c BEFORE UPDATE: (1,1,10,was,20) -> (1,1,777,was,) ; c AFTER UPDATE: (1,1,10,was,20) -> (1,1,777,was,1554) ; c BEFORE DELETE: (2,1,20,was,40) ->  ; c AFTER DELETE: (2,1,20,was,40) ->  ; c BEFORE UPDATE: (1,1,777,was,1554) -> (1,,777,was,) ; c AFTER UPDATE: (1,1,777,was,1554) -> (1,,777,was,1554)
+== UPDATE CASCADE: two waits
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET amount = 777 WHERE id = 1
+  s1 <- ok
+s3: BEGIN
+  s3 <- ok
+s3: UPDATE c SET amount = 888 WHERE id = 2
+  s3 <- ok
+s2: UPDATE p SET id = 9 WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+s3: COMMIT
+  s2 <- ok
+  s3 <- ok
+F57
+F86= c|1|9|777|was|1554 ; c|2|9|888|was|1776 ; c|3|2|30|was|60
+F79
+F59
+F87= c BEFORE UPDATE: (1,1,10,was,20) -> (1,1,777,was,) ; c AFTER UPDATE: (1,1,10,was,20) -> (1,1,777,was,1554) ; c BEFORE UPDATE: (2,1,20,was,40) -> (2,1,888,was,) ; c AFTER UPDATE: (2,1,20,was,40) -> (2,1,888,was,1776) ; c BEFORE UPDATE: (1,1,777,was,1554) -> (1,9,777,was,) ; c BEFORE UPDATE: (2,1,888,was,1776) -> (2,9,888,was,) ; c AFTER UPDATE: (1,1,777,was,1554) -> (1,9,777,was,1554) ; c AFTER UPDATE: (2,1,888,was,1776) -> (2,9,888,was,1776)
+== UPDATE CASCADE: the row changed while the other is waited for
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET amount = 777 WHERE id = 1
+  s1 <- ok
+s2: UPDATE p SET id = 9 WHERE id = 1
+  s2 waits
+s3: UPDATE c SET amount = 888, note = 'late' WHERE id = 2
+  s3 <- ok
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F57
+F88= c|1|9|777|was|1554 ; c|2|9|888|late|1776 ; c|3|2|30|was|60
+F79
+F59
+F89= c BEFORE UPDATE: (1,1,10,was,20) -> (1,1,777,was,) ; c AFTER UPDATE: (1,1,10,was,20) -> (1,1,777,was,1554) ; c BEFORE UPDATE: (2,1,20,was,40) -> (2,1,888,late,) ; c AFTER UPDATE: (2,1,20,was,40) -> (2,1,888,late,1776) ; c BEFORE UPDATE: (1,1,777,was,1554) -> (1,9,777,was,) ; c BEFORE UPDATE: (2,1,888,late,1776) -> (2,9,888,late,) ; c AFTER UPDATE: (1,1,777,was,1554) -> (1,9,777,was,1554) ; c AFTER UPDATE: (2,1,888,late,1776) -> (2,9,888,late,1776)
+== UPDATE CASCADE: the other row leaves meanwhile
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET amount = 777 WHERE id = 1
+  s1 <- ok
+s2: UPDATE p SET id = 9 WHERE id = 1
+  s2 waits
+s3: DELETE FROM c WHERE id = 2
+  s3 <- ok
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F57
+F90= c|1|9|777|was|1554 ; c|3|2|30|was|60
+F84
+F67
+F91= c BEFORE UPDATE: (1,1,10,was,20) -> (1,1,777,was,) ; c AFTER UPDATE: (1,1,10,was,20) -> (1,1,777,was,1554) ; c BEFORE DELETE: (2,1,20,was,40) ->  ; c AFTER DELETE: (2,1,20,was,40) ->  ; c BEFORE UPDATE: (1,1,777,was,1554) -> (1,9,777,was,) ; c AFTER UPDATE: (1,1,777,was,1554) -> (1,9,777,was,1554)
+== partitions by the reference: DELETE CASCADE beside another column
+s0: CREATE TABLE c(id int, r int DEFAULT 3 REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, amount int, note text, PRIMARY KEY (id, r)) PARTITION BY LIST (r); CREATE TABLE c1 PARTITION OF c FOR VALUES IN (1); CREATE TABLE c2 PARTITION OF c FOR VALUES IN (2,3); CREATE TABLE c9 PARTITION OF c DEFAULT; CREATE INDEX ca ON c(amount); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET amount = 777, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F1
+F92= c2|3|2|30|was
+F3
+F4
+F93= c1 BEFORE UPDATE: (1,1,10,was) -> (1,1,777,is) ; c1 AFTER UPDATE: (1,1,10,was) -> (1,1,777,is) ; c1 BEFORE DELETE: (1,1,777,is) ->  ; c1 BEFORE DELETE: (2,1,20,was) ->  ; c1 AFTER DELETE: (1,1,777,is) ->  ; c1 AFTER DELETE: (2,1,20,was) -> 
+== partitions by the reference: DELETE CASCADE beside the reference, to another row
+s0: CREATE TABLE c(id int, r int DEFAULT 3 REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, amount int, note text, PRIMARY KEY (id, r)) PARTITION BY LIST (r); CREATE TABLE c1 PARTITION OF c FOR VALUES IN (1); CREATE TABLE c2 PARTITION OF c FOR VALUES IN (2,3); CREATE TABLE c9 PARTITION OF c DEFAULT; CREATE INDEX ca ON c(amount); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET r = 2 WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 40001 tuple to be locked was already moved to another partition due to concurrent update
+F16
+F94= c2|1|2|10|was ; c1|2|1|20|was ; c2|3|2|30|was
+F26
+F47
+F95= c1 BEFORE UPDATE: (1,1,10,was) -> (1,2,10,was) ; c1 BEFORE DELETE: (1,1,10,was) ->  ; c1 AFTER DELETE: (1,1,10,was) -> 
+== partitions by the reference: DELETE CASCADE beside its key
+s0: CREATE TABLE c(id int, r int DEFAULT 3 REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, amount int, note text, PRIMARY KEY (id, r)) PARTITION BY LIST (r); CREATE TABLE c1 PARTITION OF c FOR VALUES IN (1); CREATE TABLE c2 PARTITION OF c FOR VALUES IN (2,3); CREATE TABLE c9 PARTITION OF c DEFAULT; CREATE INDEX ca ON c(amount); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET id = 11 WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F1
+F92
+F3
+F4
+F96= c1 BEFORE UPDATE: (1,1,10,was) -> (11,1,10,was) ; c1 AFTER UPDATE: (1,1,10,was) -> (11,1,10,was) ; c1 BEFORE DELETE: (11,1,10,was) ->  ; c1 BEFORE DELETE: (2,1,20,was) ->  ; c1 AFTER DELETE: (11,1,10,was) ->  ; c1 AFTER DELETE: (2,1,20,was) -> 
+== partitions by the reference: DELETE CASCADE beside a DELETE
+s0: CREATE TABLE c(id int, r int DEFAULT 3 REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, amount int, note text, PRIMARY KEY (id, r)) PARTITION BY LIST (r); CREATE TABLE c1 PARTITION OF c FOR VALUES IN (1); CREATE TABLE c2 PARTITION OF c FOR VALUES IN (2,3); CREATE TABLE c9 PARTITION OF c DEFAULT; CREATE INDEX ca ON c(amount); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: DELETE FROM c WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F1
+F92
+F3
+F4
+F97= c1 BEFORE DELETE: (1,1,10,was) ->  ; c1 AFTER DELETE: (1,1,10,was) ->  ; c1 BEFORE DELETE: (2,1,20,was) ->  ; c1 AFTER DELETE: (2,1,20,was) -> 
+== partitions by the reference: DELETE SET DEFAULT beside another column
+s0: CREATE TABLE c(id int, r int DEFAULT 3 REFERENCES p ON DELETE SET DEFAULT ON UPDATE SET DEFAULT, amount int, note text, PRIMARY KEY (id, r)) PARTITION BY LIST (r); CREATE TABLE c1 PARTITION OF c FOR VALUES IN (1); CREATE TABLE c2 PARTITION OF c FOR VALUES IN (2,3); CREATE TABLE c9 PARTITION OF c DEFAULT; CREATE INDEX ca ON c(amount); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET amount = 777, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F1
+F98= c2|1|3|777|is ; c2|2|3|20|was ; c2|3|2|30|was
+F18
+F38
+F99= c1 BEFORE UPDATE: (1,1,10,was) -> (1,1,777,is) ; c1 AFTER UPDATE: (1,1,10,was) -> (1,1,777,is) ; c1 BEFORE UPDATE: (1,1,777,is) -> (1,3,777,is) ; c1 BEFORE DELETE: (1,1,777,is) ->  ; c1 BEFORE UPDATE: (2,1,20,was) -> (2,3,20,was) ; c1 BEFORE DELETE: (2,1,20,was) ->  ; c1 AFTER DELETE: (1,1,777,is) ->  ; c1 AFTER DELETE: (2,1,20,was) -> 
+== partitions by the reference: DELETE SET DEFAULT beside the reference, to another row
+s0: CREATE TABLE c(id int, r int DEFAULT 3 REFERENCES p ON DELETE SET DEFAULT ON UPDATE SET DEFAULT, amount int, note text, PRIMARY KEY (id, r)) PARTITION BY LIST (r); CREATE TABLE c1 PARTITION OF c FOR VALUES IN (1); CREATE TABLE c2 PARTITION OF c FOR VALUES IN (2,3); CREATE TABLE c9 PARTITION OF c DEFAULT; CREATE INDEX ca ON c(amount); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET r = 2 WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 40001 tuple to be locked was already moved to another partition due to concurrent update
+F16
+F94
+F26
+F47
+F95
+== partitions by the reference: DELETE SET DEFAULT beside its key
+s0: CREATE TABLE c(id int, r int DEFAULT 3 REFERENCES p ON DELETE SET DEFAULT ON UPDATE SET DEFAULT, amount int, note text, PRIMARY KEY (id, r)) PARTITION BY LIST (r); CREATE TABLE c1 PARTITION OF c FOR VALUES IN (1); CREATE TABLE c2 PARTITION OF c FOR VALUES IN (2,3); CREATE TABLE c9 PARTITION OF c DEFAULT; CREATE INDEX ca ON c(amount); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET id = 11 WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F1
+F100= c2|2|3|20|was ; c2|3|2|30|was ; c2|11|3|10|was
+F26
+F38
+F101= c1 BEFORE UPDATE: (1,1,10,was) -> (11,1,10,was) ; c1 AFTER UPDATE: (1,1,10,was) -> (11,1,10,was) ; c1 BEFORE UPDATE: (11,1,10,was) -> (11,3,10,was) ; c1 BEFORE DELETE: (11,1,10,was) ->  ; c1 BEFORE UPDATE: (2,1,20,was) -> (2,3,20,was) ; c1 BEFORE DELETE: (2,1,20,was) ->  ; c1 AFTER DELETE: (11,1,10,was) ->  ; c1 AFTER DELETE: (2,1,20,was) -> 
+== partitions by the reference: DELETE SET DEFAULT beside a DELETE
+s0: CREATE TABLE c(id int, r int DEFAULT 3 REFERENCES p ON DELETE SET DEFAULT ON UPDATE SET DEFAULT, amount int, note text, PRIMARY KEY (id, r)) PARTITION BY LIST (r); CREATE TABLE c1 PARTITION OF c FOR VALUES IN (1); CREATE TABLE c2 PARTITION OF c FOR VALUES IN (2,3); CREATE TABLE c9 PARTITION OF c DEFAULT; CREATE INDEX ca ON c(amount); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: DELETE FROM c WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F1
+F102= c2|2|3|20|was ; c2|3|2|30|was
+F21
+F103= 2|1 ; 3|1
+F104= c1 BEFORE DELETE: (1,1,10,was) ->  ; c1 AFTER DELETE: (1,1,10,was) ->  ; c1 BEFORE UPDATE: (2,1,20,was) -> (2,3,20,was) ; c1 BEFORE DELETE: (2,1,20,was) ->  ; c1 AFTER DELETE: (2,1,20,was) -> 
+== partitions by the reference: DELETE NO ACTION beside another column
+s0: CREATE TABLE c(id int, r int DEFAULT 3 REFERENCES p ON DELETE NO ACTION ON UPDATE NO ACTION, amount int, note text, PRIMARY KEY (id, r)) PARTITION BY LIST (r); CREATE TABLE c1 PARTITION OF c FOR VALUES IN (1); CREATE TABLE c2 PARTITION OF c FOR VALUES IN (2,3); CREATE TABLE c9 PARTITION OF c DEFAULT; CREATE INDEX ca ON c(amount); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET amount = 777, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 <- ERR 23503 update or delete on table "p" violates foreign key constraint "c_r_fkey" on table "c"
+s1: COMMIT
+  s1 <- ok
+F16
+F105= c1|1|1|777|is ; c1|2|1|20|was ; c2|3|2|30|was
+F18
+F19
+F106= c1 BEFORE UPDATE: (1,1,10,was) -> (1,1,777,is) ; c1 AFTER UPDATE: (1,1,10,was) -> (1,1,777,is)
+== partitions by the reference: DELETE NO ACTION beside the reference, to another row
+s0: CREATE TABLE c(id int, r int DEFAULT 3 REFERENCES p ON DELETE NO ACTION ON UPDATE NO ACTION, amount int, note text, PRIMARY KEY (id, r)) PARTITION BY LIST (r); CREATE TABLE c1 PARTITION OF c FOR VALUES IN (1); CREATE TABLE c2 PARTITION OF c FOR VALUES IN (2,3); CREATE TABLE c9 PARTITION OF c DEFAULT; CREATE INDEX ca ON c(amount); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET r = 2 WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 40001 tuple to be locked was already moved to another partition due to concurrent update
+F16
+F94
+F26
+F47
+F95
+== partitions by the reference: DELETE NO ACTION beside its key
+s0: CREATE TABLE c(id int, r int DEFAULT 3 REFERENCES p ON DELETE NO ACTION ON UPDATE NO ACTION, amount int, note text, PRIMARY KEY (id, r)) PARTITION BY LIST (r); CREATE TABLE c1 PARTITION OF c FOR VALUES IN (1); CREATE TABLE c2 PARTITION OF c FOR VALUES IN (2,3); CREATE TABLE c9 PARTITION OF c DEFAULT; CREATE INDEX ca ON c(amount); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET id = 11 WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 23503 update or delete on table "p" violates foreign key constraint "c_r_fkey" on table "c"
+F16
+F107= c1|2|1|20|was ; c2|3|2|30|was ; c1|11|1|10|was
+F26
+F19
+F108= c1 BEFORE UPDATE: (1,1,10,was) -> (11,1,10,was) ; c1 AFTER UPDATE: (1,1,10,was) -> (11,1,10,was)
+== partitions by the reference: DELETE NO ACTION beside a DELETE
+s0: CREATE TABLE c(id int, r int DEFAULT 3 REFERENCES p ON DELETE NO ACTION ON UPDATE NO ACTION, amount int, note text, PRIMARY KEY (id, r)) PARTITION BY LIST (r); CREATE TABLE c1 PARTITION OF c FOR VALUES IN (1); CREATE TABLE c2 PARTITION OF c FOR VALUES IN (2,3); CREATE TABLE c9 PARTITION OF c DEFAULT; CREATE INDEX ca ON c(amount); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: DELETE FROM c WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 23503 update or delete on table "p" violates foreign key constraint "c_r_fkey" on table "c"
+F16
+F109= c1|2|1|20|was ; c2|3|2|30|was
+F21
+F22
+F110= c1 BEFORE DELETE: (1,1,10,was) ->  ; c1 AFTER DELETE: (1,1,10,was) -> 
+== partitions by the reference: UPDATE CASCADE beside another column
+s0: CREATE TABLE c(id int, r int DEFAULT 3 REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, amount int, note text, PRIMARY KEY (id, r)) PARTITION BY LIST (r); CREATE TABLE c1 PARTITION OF c FOR VALUES IN (1); CREATE TABLE c2 PARTITION OF c FOR VALUES IN (2,3); CREATE TABLE c9 PARTITION OF c DEFAULT; CREATE INDEX ca ON c(amount); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET amount = 777, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: UPDATE p SET id = 9 WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F57
+F111= c9|1|9|777|is ; c9|2|9|20|was ; c2|3|2|30|was
+F18
+F59
+F112= c1 BEFORE UPDATE: (1,1,10,was) -> (1,1,777,is) ; c1 AFTER UPDATE: (1,1,10,was) -> (1,1,777,is) ; c1 BEFORE UPDATE: (1,1,777,is) -> (1,9,777,is) ; c1 BEFORE DELETE: (1,1,777,is) ->  ; c1 BEFORE UPDATE: (2,1,20,was) -> (2,9,20,was) ; c1 BEFORE DELETE: (2,1,20,was) ->  ; c1 AFTER DELETE: (1,1,777,is) ->  ; c1 AFTER DELETE: (2,1,20,was) -> 
+== partitions by the reference: UPDATE CASCADE beside the reference, to another row
+s0: CREATE TABLE c(id int, r int DEFAULT 3 REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, amount int, note text, PRIMARY KEY (id, r)) PARTITION BY LIST (r); CREATE TABLE c1 PARTITION OF c FOR VALUES IN (1); CREATE TABLE c2 PARTITION OF c FOR VALUES IN (2,3); CREATE TABLE c9 PARTITION OF c DEFAULT; CREATE INDEX ca ON c(amount); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET r = 2 WHERE id = 1
+  s1 <- ok
+s2: UPDATE p SET id = 9 WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 40001 tuple to be locked was already moved to another partition due to concurrent update
+F16
+F94
+F26
+F47
+F95
+== partitions by the reference: UPDATE CASCADE beside its key
+s0: CREATE TABLE c(id int, r int DEFAULT 3 REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, amount int, note text, PRIMARY KEY (id, r)) PARTITION BY LIST (r); CREATE TABLE c1 PARTITION OF c FOR VALUES IN (1); CREATE TABLE c2 PARTITION OF c FOR VALUES IN (2,3); CREATE TABLE c9 PARTITION OF c DEFAULT; CREATE INDEX ca ON c(amount); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET id = 11 WHERE id = 1
+  s1 <- ok
+s2: UPDATE p SET id = 9 WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F57
+F113= c9|2|9|20|was ; c2|3|2|30|was ; c9|11|9|10|was
+F26
+F59
+F114= c1 BEFORE UPDATE: (1,1,10,was) -> (11,1,10,was) ; c1 AFTER UPDATE: (1,1,10,was) -> (11,1,10,was) ; c1 BEFORE UPDATE: (11,1,10,was) -> (11,9,10,was) ; c1 BEFORE DELETE: (11,1,10,was) ->  ; c1 BEFORE UPDATE: (2,1,20,was) -> (2,9,20,was) ; c1 BEFORE DELETE: (2,1,20,was) ->  ; c1 AFTER DELETE: (11,1,10,was) ->  ; c1 AFTER DELETE: (2,1,20,was) -> 
+== partitions by the reference: UPDATE CASCADE beside a DELETE
+s0: CREATE TABLE c(id int, r int DEFAULT 3 REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, amount int, note text, PRIMARY KEY (id, r)) PARTITION BY LIST (r); CREATE TABLE c1 PARTITION OF c FOR VALUES IN (1); CREATE TABLE c2 PARTITION OF c FOR VALUES IN (2,3); CREATE TABLE c9 PARTITION OF c DEFAULT; CREATE INDEX ca ON c(amount); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: DELETE FROM c WHERE id = 1
+  s1 <- ok
+s2: UPDATE p SET id = 9 WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F57
+F115= c9|2|9|20|was ; c2|3|2|30|was
+F21
+F67
+F116= c1 BEFORE DELETE: (1,1,10,was) ->  ; c1 AFTER DELETE: (1,1,10,was) ->  ; c1 BEFORE UPDATE: (2,1,20,was) -> (2,9,20,was) ; c1 BEFORE DELETE: (2,1,20,was) ->  ; c1 AFTER DELETE: (2,1,20,was) -> 
+== partitions by the reference: UPDATE SET DEFAULT beside another column
+s0: CREATE TABLE c(id int, r int DEFAULT 3 REFERENCES p ON DELETE SET DEFAULT ON UPDATE SET DEFAULT, amount int, note text, PRIMARY KEY (id, r)) PARTITION BY LIST (r); CREATE TABLE c1 PARTITION OF c FOR VALUES IN (1); CREATE TABLE c2 PARTITION OF c FOR VALUES IN (2,3); CREATE TABLE c9 PARTITION OF c DEFAULT; CREATE INDEX ca ON c(amount); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET amount = 777, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: UPDATE p SET id = 9 WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F57
+F98
+F18
+F38
+F99
+== partitions by the reference: UPDATE SET DEFAULT beside the reference, to another row
+s0: CREATE TABLE c(id int, r int DEFAULT 3 REFERENCES p ON DELETE SET DEFAULT ON UPDATE SET DEFAULT, amount int, note text, PRIMARY KEY (id, r)) PARTITION BY LIST (r); CREATE TABLE c1 PARTITION OF c FOR VALUES IN (1); CREATE TABLE c2 PARTITION OF c FOR VALUES IN (2,3); CREATE TABLE c9 PARTITION OF c DEFAULT; CREATE INDEX ca ON c(amount); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET r = 2 WHERE id = 1
+  s1 <- ok
+s2: UPDATE p SET id = 9 WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 40001 tuple to be locked was already moved to another partition due to concurrent update
+F16
+F94
+F26
+F47
+F95
+== partitions by the reference: UPDATE SET DEFAULT beside its key
+s0: CREATE TABLE c(id int, r int DEFAULT 3 REFERENCES p ON DELETE SET DEFAULT ON UPDATE SET DEFAULT, amount int, note text, PRIMARY KEY (id, r)) PARTITION BY LIST (r); CREATE TABLE c1 PARTITION OF c FOR VALUES IN (1); CREATE TABLE c2 PARTITION OF c FOR VALUES IN (2,3); CREATE TABLE c9 PARTITION OF c DEFAULT; CREATE INDEX ca ON c(amount); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET id = 11 WHERE id = 1
+  s1 <- ok
+s2: UPDATE p SET id = 9 WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F57
+F100
+F26
+F38
+F101
+== partitions by the reference: UPDATE SET DEFAULT beside a DELETE
+s0: CREATE TABLE c(id int, r int DEFAULT 3 REFERENCES p ON DELETE SET DEFAULT ON UPDATE SET DEFAULT, amount int, note text, PRIMARY KEY (id, r)) PARTITION BY LIST (r); CREATE TABLE c1 PARTITION OF c FOR VALUES IN (1); CREATE TABLE c2 PARTITION OF c FOR VALUES IN (2,3); CREATE TABLE c9 PARTITION OF c DEFAULT; CREATE INDEX ca ON c(amount); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: DELETE FROM c WHERE id = 1
+  s1 <- ok
+s2: UPDATE p SET id = 9 WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F57
+F102
+F21
+F103
+F104
+== partitions by the reference: UPDATE NO ACTION beside another column
+s0: CREATE TABLE c(id int, r int DEFAULT 3 REFERENCES p ON DELETE NO ACTION ON UPDATE NO ACTION, amount int, note text, PRIMARY KEY (id, r)) PARTITION BY LIST (r); CREATE TABLE c1 PARTITION OF c FOR VALUES IN (1); CREATE TABLE c2 PARTITION OF c FOR VALUES IN (2,3); CREATE TABLE c9 PARTITION OF c DEFAULT; CREATE INDEX ca ON c(amount); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET amount = 777, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: UPDATE p SET id = 9 WHERE id = 1
+  s2 <- ERR 23503 update or delete on table "p" violates foreign key constraint "c_r_fkey" on table "c"
+s1: COMMIT
+  s1 <- ok
+F16
+F105
+F18
+F19
+F106
+== partitions by the reference: UPDATE NO ACTION beside the reference, to another row
+s0: CREATE TABLE c(id int, r int DEFAULT 3 REFERENCES p ON DELETE NO ACTION ON UPDATE NO ACTION, amount int, note text, PRIMARY KEY (id, r)) PARTITION BY LIST (r); CREATE TABLE c1 PARTITION OF c FOR VALUES IN (1); CREATE TABLE c2 PARTITION OF c FOR VALUES IN (2,3); CREATE TABLE c9 PARTITION OF c DEFAULT; CREATE INDEX ca ON c(amount); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET r = 2 WHERE id = 1
+  s1 <- ok
+s2: UPDATE p SET id = 9 WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 40001 tuple to be locked was already moved to another partition due to concurrent update
+F16
+F94
+F26
+F47
+F95
+== partitions by the reference: UPDATE NO ACTION beside its key
+s0: CREATE TABLE c(id int, r int DEFAULT 3 REFERENCES p ON DELETE NO ACTION ON UPDATE NO ACTION, amount int, note text, PRIMARY KEY (id, r)) PARTITION BY LIST (r); CREATE TABLE c1 PARTITION OF c FOR VALUES IN (1); CREATE TABLE c2 PARTITION OF c FOR VALUES IN (2,3); CREATE TABLE c9 PARTITION OF c DEFAULT; CREATE INDEX ca ON c(amount); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET id = 11 WHERE id = 1
+  s1 <- ok
+s2: UPDATE p SET id = 9 WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 23503 update or delete on table "p" violates foreign key constraint "c_r_fkey" on table "c"
+F16
+F107
+F26
+F19
+F108
+== partitions by the reference: UPDATE NO ACTION beside a DELETE
+s0: CREATE TABLE c(id int, r int DEFAULT 3 REFERENCES p ON DELETE NO ACTION ON UPDATE NO ACTION, amount int, note text, PRIMARY KEY (id, r)) PARTITION BY LIST (r); CREATE TABLE c1 PARTITION OF c FOR VALUES IN (1); CREATE TABLE c2 PARTITION OF c FOR VALUES IN (2,3); CREATE TABLE c9 PARTITION OF c DEFAULT; CREATE INDEX ca ON c(amount); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: DELETE FROM c WHERE id = 1
+  s1 <- ok
+s2: UPDATE p SET id = 9 WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 23503 update or delete on table "p" violates foreign key constraint "c_r_fkey" on table "c"
+F16
+F109
+F21
+F22
+F110
+== partitions by the key: DELETE CASCADE beside another column
+s0: CREATE TABLE c(id int, r int DEFAULT 3 REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, amount int, note text, PRIMARY KEY (id)) PARTITION BY RANGE (id); CREATE TABLE c1 PARTITION OF c FOR VALUES FROM (0) TO (2); CREATE TABLE c2 PARTITION OF c FOR VALUES FROM (2) TO (100); CREATE INDEX ca ON c(amount); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET amount = 777, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F1
+F92
+F3
+F4
+F117= c1 BEFORE UPDATE: (1,1,10,was) -> (1,1,777,is) ; c1 AFTER UPDATE: (1,1,10,was) -> (1,1,777,is) ; c1 BEFORE DELETE: (1,1,777,is) ->  ; c2 BEFORE DELETE: (2,1,20,was) ->  ; c1 AFTER DELETE: (1,1,777,is) ->  ; c2 AFTER DELETE: (2,1,20,was) -> 
+== partitions by the key: DELETE CASCADE beside the reference, to another row
+s0: CREATE TABLE c(id int, r int DEFAULT 3 REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, amount int, note text, PRIMARY KEY (id)) PARTITION BY RANGE (id); CREATE TABLE c1 PARTITION OF c FOR VALUES FROM (0) TO (2); CREATE TABLE c2 PARTITION OF c FOR VALUES FROM (2) TO (100); CREATE INDEX ca ON c(amount); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET r = 2 WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F1
+F118= c1|1|2|10|was ; c2|3|2|30|was
+F8
+F9
+F119= c1 BEFORE UPDATE: (1,1,10,was) -> (1,2,10,was) ; c1 AFTER UPDATE: (1,1,10,was) -> (1,2,10,was) ; c2 BEFORE DELETE: (2,1,20,was) ->  ; c2 AFTER DELETE: (2,1,20,was) -> 
+== partitions by the key: DELETE CASCADE beside its key
+s0: CREATE TABLE c(id int, r int DEFAULT 3 REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, amount int, note text, PRIMARY KEY (id)) PARTITION BY RANGE (id); CREATE TABLE c1 PARTITION OF c FOR VALUES FROM (0) TO (2); CREATE TABLE c2 PARTITION OF c FOR VALUES FROM (2) TO (100); CREATE INDEX ca ON c(amount); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET id = 11 WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F1
+F92
+F3
+F4
+F120= c1 BEFORE UPDATE: (1,1,10,was) -> (11,1,10,was) ; c1 BEFORE DELETE: (1,1,10,was) ->  ; c1 AFTER DELETE: (1,1,10,was) ->  ; c2 BEFORE DELETE: (2,1,20,was) ->  ; c2 BEFORE DELETE: (11,1,10,was) ->  ; c2 AFTER DELETE: (2,1,20,was) ->  ; c2 AFTER DELETE: (11,1,10,was) -> 
+== partitions by the key: DELETE CASCADE beside a DELETE
+s0: CREATE TABLE c(id int, r int DEFAULT 3 REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, amount int, note text, PRIMARY KEY (id)) PARTITION BY RANGE (id); CREATE TABLE c1 PARTITION OF c FOR VALUES FROM (0) TO (2); CREATE TABLE c2 PARTITION OF c FOR VALUES FROM (2) TO (100); CREATE INDEX ca ON c(amount); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: DELETE FROM c WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F1
+F92
+F3
+F4
+F121= c1 BEFORE DELETE: (1,1,10,was) ->  ; c1 AFTER DELETE: (1,1,10,was) ->  ; c2 BEFORE DELETE: (2,1,20,was) ->  ; c2 AFTER DELETE: (2,1,20,was) -> 
+== partitions by the key: DELETE SET DEFAULT beside another column
+s0: CREATE TABLE c(id int, r int DEFAULT 3 REFERENCES p ON DELETE SET DEFAULT ON UPDATE SET DEFAULT, amount int, note text, PRIMARY KEY (id)) PARTITION BY RANGE (id); CREATE TABLE c1 PARTITION OF c FOR VALUES FROM (0) TO (2); CREATE TABLE c2 PARTITION OF c FOR VALUES FROM (2) TO (100); CREATE INDEX ca ON c(amount); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET amount = 777, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F1
+F122= c1|1|3|777|is ; c2|2|3|20|was ; c2|3|2|30|was
+F18
+F38
+F123= c1 BEFORE UPDATE: (1,1,10,was) -> (1,1,777,is) ; c1 AFTER UPDATE: (1,1,10,was) -> (1,1,777,is) ; c1 BEFORE UPDATE: (1,1,777,is) -> (1,3,777,is) ; c2 BEFORE UPDATE: (2,1,20,was) -> (2,3,20,was) ; c1 AFTER UPDATE: (1,1,777,is) -> (1,3,777,is) ; c2 AFTER UPDATE: (2,1,20,was) -> (2,3,20,was)
+== partitions by the key: DELETE SET DEFAULT beside the reference, to another row
+s0: CREATE TABLE c(id int, r int DEFAULT 3 REFERENCES p ON DELETE SET DEFAULT ON UPDATE SET DEFAULT, amount int, note text, PRIMARY KEY (id)) PARTITION BY RANGE (id); CREATE TABLE c1 PARTITION OF c FOR VALUES FROM (0) TO (2); CREATE TABLE c2 PARTITION OF c FOR VALUES FROM (2) TO (100); CREATE INDEX ca ON c(amount); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET r = 2 WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F1
+F124= c1|1|2|10|was ; c2|2|3|20|was ; c2|3|2|30|was
+F26
+F41
+F125= c1 BEFORE UPDATE: (1,1,10,was) -> (1,2,10,was) ; c1 AFTER UPDATE: (1,1,10,was) -> (1,2,10,was) ; c2 BEFORE UPDATE: (2,1,20,was) -> (2,3,20,was) ; c2 AFTER UPDATE: (2,1,20,was) -> (2,3,20,was)
+== partitions by the key: DELETE SET DEFAULT beside its key
+s0: CREATE TABLE c(id int, r int DEFAULT 3 REFERENCES p ON DELETE SET DEFAULT ON UPDATE SET DEFAULT, amount int, note text, PRIMARY KEY (id)) PARTITION BY RANGE (id); CREATE TABLE c1 PARTITION OF c FOR VALUES FROM (0) TO (2); CREATE TABLE c2 PARTITION OF c FOR VALUES FROM (2) TO (100); CREATE INDEX ca ON c(amount); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET id = 11 WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F1
+F100
+F26
+F38
+F126= c1 BEFORE UPDATE: (1,1,10,was) -> (11,1,10,was) ; c1 BEFORE DELETE: (1,1,10,was) ->  ; c1 AFTER DELETE: (1,1,10,was) ->  ; c2 BEFORE UPDATE: (2,1,20,was) -> (2,3,20,was) ; c2 BEFORE UPDATE: (11,1,10,was) -> (11,3,10,was) ; c2 AFTER UPDATE: (2,1,20,was) -> (2,3,20,was) ; c2 AFTER UPDATE: (11,1,10,was) -> (11,3,10,was)
+== partitions by the key: DELETE SET DEFAULT beside a DELETE
+s0: CREATE TABLE c(id int, r int DEFAULT 3 REFERENCES p ON DELETE SET DEFAULT ON UPDATE SET DEFAULT, amount int, note text, PRIMARY KEY (id)) PARTITION BY RANGE (id); CREATE TABLE c1 PARTITION OF c FOR VALUES FROM (0) TO (2); CREATE TABLE c2 PARTITION OF c FOR VALUES FROM (2) TO (100); CREATE INDEX ca ON c(amount); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: DELETE FROM c WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F1
+F102
+F21
+F103
+F127= c1 BEFORE DELETE: (1,1,10,was) ->  ; c1 AFTER DELETE: (1,1,10,was) ->  ; c2 BEFORE UPDATE: (2,1,20,was) -> (2,3,20,was) ; c2 AFTER UPDATE: (2,1,20,was) -> (2,3,20,was)
+== partitions by the key: DELETE NO ACTION beside another column
+s0: CREATE TABLE c(id int, r int DEFAULT 3 REFERENCES p ON DELETE NO ACTION ON UPDATE NO ACTION, amount int, note text, PRIMARY KEY (id)) PARTITION BY RANGE (id); CREATE TABLE c1 PARTITION OF c FOR VALUES FROM (0) TO (2); CREATE TABLE c2 PARTITION OF c FOR VALUES FROM (2) TO (100); CREATE INDEX ca ON c(amount); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET amount = 777, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 <- ERR 23503 update or delete on table "p" violates foreign key constraint "c_r_fkey" on table "c"
+s1: COMMIT
+  s1 <- ok
+F16
+F128= c1|1|1|777|is ; c2|2|1|20|was ; c2|3|2|30|was
+F18
+F19
+F106
+== partitions by the key: DELETE NO ACTION beside the reference, to another row
+s0: CREATE TABLE c(id int, r int DEFAULT 3 REFERENCES p ON DELETE NO ACTION ON UPDATE NO ACTION, amount int, note text, PRIMARY KEY (id)) PARTITION BY RANGE (id); CREATE TABLE c1 PARTITION OF c FOR VALUES FROM (0) TO (2); CREATE TABLE c2 PARTITION OF c FOR VALUES FROM (2) TO (100); CREATE INDEX ca ON c(amount); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET r = 2 WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 <- ERR 23503 update or delete on table "p" violates foreign key constraint "c_r_fkey" on table "c"
+s1: COMMIT
+  s1 <- ok
+F16
+F129= c1|1|2|10|was ; c2|2|1|20|was ; c2|3|2|30|was
+F26
+F47
+F130= c1 BEFORE UPDATE: (1,1,10,was) -> (1,2,10,was) ; c1 AFTER UPDATE: (1,1,10,was) -> (1,2,10,was)
+== partitions by the key: DELETE NO ACTION beside its key
+s0: CREATE TABLE c(id int, r int DEFAULT 3 REFERENCES p ON DELETE NO ACTION ON UPDATE NO ACTION, amount int, note text, PRIMARY KEY (id)) PARTITION BY RANGE (id); CREATE TABLE c1 PARTITION OF c FOR VALUES FROM (0) TO (2); CREATE TABLE c2 PARTITION OF c FOR VALUES FROM (2) TO (100); CREATE INDEX ca ON c(amount); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET id = 11 WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 23503 update or delete on table "p" violates foreign key constraint "c_r_fkey" on table "c"
+F16
+F131= c2|2|1|20|was ; c2|3|2|30|was ; c2|11|1|10|was
+F26
+F19
+F132= c1 BEFORE UPDATE: (1,1,10,was) -> (11,1,10,was) ; c1 BEFORE DELETE: (1,1,10,was) ->  ; c1 AFTER DELETE: (1,1,10,was) -> 
+== partitions by the key: DELETE NO ACTION beside a DELETE
+s0: CREATE TABLE c(id int, r int DEFAULT 3 REFERENCES p ON DELETE NO ACTION ON UPDATE NO ACTION, amount int, note text, PRIMARY KEY (id)) PARTITION BY RANGE (id); CREATE TABLE c1 PARTITION OF c FOR VALUES FROM (0) TO (2); CREATE TABLE c2 PARTITION OF c FOR VALUES FROM (2) TO (100); CREATE INDEX ca ON c(amount); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: DELETE FROM c WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 23503 update or delete on table "p" violates foreign key constraint "c_r_fkey" on table "c"
+F16
+F133= c2|2|1|20|was ; c2|3|2|30|was
+F21
+F22
+F110
+== itself: DELETE CASCADE beside another column
+s0: CREATE TABLE c(id int PRIMARY KEY, r int REFERENCES c ON DELETE CASCADE ON UPDATE CASCADE, amount int, note text); INSERT INTO c VALUES (1,NULL,1,'top'),(2,1,20,'was'),(3,2,30,'was'); CREATE INDEX ca ON c(amount)
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET amount = 777 WHERE id = 2
+  s1 <- ok
+s2: DELETE FROM c WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F16
+F15
+F15
+F15
+F134= c BEFORE UPDATE: (2,1,20,was) -> (2,1,777,was) ; c AFTER UPDATE: (2,1,20,was) -> (2,1,777,was) ; c BEFORE DELETE: (1,,1,top) ->  ; c BEFORE DELETE: (2,1,777,was) ->  ; c AFTER DELETE: (1,,1,top) ->  ; c BEFORE DELETE: (3,2,30,was) ->  ; c AFTER DELETE: (2,1,777,was) ->  ; c AFTER DELETE: (3,2,30,was) -> 
+== itself: UPDATE CASCADE beside another column
+s0: CREATE TABLE c(id int PRIMARY KEY, r int REFERENCES c ON DELETE CASCADE ON UPDATE CASCADE, amount int, note text); INSERT INTO c VALUES (1,NULL,1,'top'),(2,1,20,'was'),(3,2,30,'was'); CREATE INDEX ca ON c(amount)
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET amount = 777 WHERE id = 2
+  s1 <- ok
+s2: UPDATE c SET id = 9 WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F16
+F135= c|2|9|777|was ; c|3|2|30|was ; c|9|NULL|1|top
+F136= 1 ; 30 ; 777
+F67
+F137= c BEFORE UPDATE: (2,1,20,was) -> (2,1,777,was) ; c AFTER UPDATE: (2,1,20,was) -> (2,1,777,was) ; c BEFORE UPDATE: (1,,1,top) -> (9,,1,top) ; c BEFORE UPDATE: (2,1,777,was) -> (2,9,777,was) ; c AFTER UPDATE: (1,,1,top) -> (9,,1,top) ; c AFTER UPDATE: (2,1,777,was) -> (2,9,777,was)
+== itself: DELETE CASCADE beside another column of the second level
+s0: CREATE TABLE c(id int PRIMARY KEY, r int REFERENCES c ON DELETE CASCADE ON UPDATE CASCADE, amount int, note text); INSERT INTO c VALUES (1,NULL,1,'top'),(2,1,20,'was'),(3,2,30,'was'); CREATE INDEX ca ON c(amount)
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET amount = 777 WHERE id = 3
+  s1 <- ok
+s2: DELETE FROM c WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F16
+F15
+F15
+F15
+F138= c BEFORE UPDATE: (3,2,30,was) -> (3,2,777,was) ; c AFTER UPDATE: (3,2,30,was) -> (3,2,777,was) ; c BEFORE DELETE: (1,,1,top) ->  ; c BEFORE DELETE: (2,1,20,was) ->  ; c AFTER DELETE: (1,,1,top) ->  ; c BEFORE DELETE: (3,2,777,was) ->  ; c AFTER DELETE: (2,1,20,was) ->  ; c AFTER DELETE: (3,2,777,was) -> 
+== itself: UPDATE CASCADE beside another column of the second level
+s0: CREATE TABLE c(id int PRIMARY KEY, r int REFERENCES c ON DELETE CASCADE ON UPDATE CASCADE, amount int, note text); INSERT INTO c VALUES (1,NULL,1,'top'),(2,1,20,'was'),(3,2,30,'was'); CREATE INDEX ca ON c(amount)
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET amount = 777 WHERE id = 3
+  s1 <- ok
+s2: UPDATE c SET id = 9 WHERE id = 1
+  s2 <- ok
+s1: COMMIT
+  s1 <- ok
+F16
+F139= c|2|9|20|was ; c|3|2|777|was ; c|9|NULL|1|top
+F140= 1 ; 20 ; 777
+F67
+F141= c BEFORE UPDATE: (3,2,30,was) -> (3,2,777,was) ; c AFTER UPDATE: (3,2,30,was) -> (3,2,777,was) ; c BEFORE UPDATE: (1,,1,top) -> (9,,1,top) ; c BEFORE UPDATE: (2,1,20,was) -> (2,9,20,was) ; c AFTER UPDATE: (1,,1,top) -> (9,,1,top) ; c AFTER UPDATE: (2,1,20,was) -> (2,9,20,was)
+== itself: DELETE CASCADE beside the reference
+s0: CREATE TABLE c(id int PRIMARY KEY, r int REFERENCES c ON DELETE CASCADE ON UPDATE CASCADE, amount int, note text); INSERT INTO c VALUES (1,NULL,1,'top'),(2,1,20,'was'),(3,2,30,'was'); CREATE INDEX ca ON c(amount)
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET r = NULL WHERE id = 2
+  s1 <- ok
+s2: DELETE FROM c WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F16
+F142= c|2|NULL|20|was ; c|3|2|30|was
+F21
+F4
+F143= c BEFORE UPDATE: (2,1,20,was) -> (2,,20,was) ; c AFTER UPDATE: (2,1,20,was) -> (2,,20,was) ; c BEFORE DELETE: (1,,1,top) ->  ; c AFTER DELETE: (1,,1,top) -> 
+== itself: UPDATE CASCADE beside the reference
+s0: CREATE TABLE c(id int PRIMARY KEY, r int REFERENCES c ON DELETE CASCADE ON UPDATE CASCADE, amount int, note text); INSERT INTO c VALUES (1,NULL,1,'top'),(2,1,20,'was'),(3,2,30,'was'); CREATE INDEX ca ON c(amount)
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET r = NULL WHERE id = 2
+  s1 <- ok
+s2: UPDATE c SET id = 9 WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F16
+F144= c|2|NULL|20|was ; c|3|2|30|was ; c|9|NULL|1|top
+F145= 1 ; 20 ; 30
+F4
+F146= c BEFORE UPDATE: (2,1,20,was) -> (2,,20,was) ; c AFTER UPDATE: (2,1,20,was) -> (2,,20,was) ; c BEFORE UPDATE: (1,,1,top) -> (9,,1,top) ; c AFTER UPDATE: (1,,1,top) -> (9,,1,top)
+== itself: DELETE CASCADE beside a DELETE
+s0: CREATE TABLE c(id int PRIMARY KEY, r int REFERENCES c ON DELETE CASCADE ON UPDATE CASCADE, amount int, note text); INSERT INTO c VALUES (1,NULL,1,'top'),(2,1,20,'was'),(3,2,30,'was'); CREATE INDEX ca ON c(amount)
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: DELETE FROM c WHERE id = 3
+  s1 <- ok
+s2: DELETE FROM c WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F16
+F15
+F15
+F15
+F147= c BEFORE DELETE: (3,2,30,was) ->  ; c AFTER DELETE: (3,2,30,was) ->  ; c BEFORE DELETE: (1,,1,top) ->  ; c BEFORE DELETE: (2,1,20,was) ->  ; c AFTER DELETE: (1,,1,top) ->  ; c AFTER DELETE: (2,1,20,was) -> 
+== itself: UPDATE CASCADE beside a DELETE
+s0: CREATE TABLE c(id int PRIMARY KEY, r int REFERENCES c ON DELETE CASCADE ON UPDATE CASCADE, amount int, note text); INSERT INTO c VALUES (1,NULL,1,'top'),(2,1,20,'was'),(3,2,30,'was'); CREATE INDEX ca ON c(amount)
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: DELETE FROM c WHERE id = 3
+  s1 <- ok
+s2: UPDATE c SET id = 9 WHERE id = 1
+  s2 <- ok
+s1: COMMIT
+  s1 <- ok
+F16
+F148= c|2|9|20|was ; c|9|NULL|1|top
+F149= 1 ; 20
+F150= 9|1
+F151= c BEFORE DELETE: (3,2,30,was) ->  ; c AFTER DELETE: (3,2,30,was) ->  ; c BEFORE UPDATE: (1,,1,top) -> (9,,1,top) ; c BEFORE UPDATE: (2,1,20,was) -> (2,9,20,was) ; c AFTER UPDATE: (1,,1,top) -> (9,,1,top) ; c AFTER UPDATE: (2,1,20,was) -> (2,9,20,was)
+== itself: DELETE SET NULL beside another column
+s0: CREATE TABLE c(id int PRIMARY KEY, r int REFERENCES c ON DELETE SET NULL ON UPDATE SET NULL, amount int, note text); INSERT INTO c VALUES (1,NULL,1,'top'),(2,1,20,'was'),(3,2,30,'was'); CREATE INDEX ca ON c(amount)
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET amount = 777 WHERE id = 2
+  s1 <- ok
+s2: DELETE FROM c WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F16
+F152= c|2|NULL|777|was ; c|3|2|30|was
+F84
+F4
+F153= c BEFORE UPDATE: (2,1,20,was) -> (2,1,777,was) ; c AFTER UPDATE: (2,1,20,was) -> (2,1,777,was) ; c BEFORE DELETE: (1,,1,top) ->  ; c BEFORE UPDATE: (2,1,777,was) -> (2,,777,was) ; c AFTER DELETE: (1,,1,top) ->  ; c AFTER UPDATE: (2,1,777,was) -> (2,,777,was)
+== itself: UPDATE SET NULL beside another column
+s0: CREATE TABLE c(id int PRIMARY KEY, r int REFERENCES c ON DELETE SET NULL ON UPDATE SET NULL, amount int, note text); INSERT INTO c VALUES (1,NULL,1,'top'),(2,1,20,'was'),(3,2,30,'was'); CREATE INDEX ca ON c(amount)
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET amount = 777 WHERE id = 2
+  s1 <- ok
+s2: UPDATE c SET id = 9 WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F16
+F154= c|2|NULL|777|was ; c|3|2|30|was ; c|9|NULL|1|top
+F136
+F4
+F155= c BEFORE UPDATE: (2,1,20,was) -> (2,1,777,was) ; c AFTER UPDATE: (2,1,20,was) -> (2,1,777,was) ; c BEFORE UPDATE: (1,,1,top) -> (9,,1,top) ; c BEFORE UPDATE: (2,1,777,was) -> (2,,777,was) ; c AFTER UPDATE: (1,,1,top) -> (9,,1,top) ; c AFTER UPDATE: (2,1,777,was) -> (2,,777,was)
+== itself: DELETE SET NULL beside another column of the second level
+s0: CREATE TABLE c(id int PRIMARY KEY, r int REFERENCES c ON DELETE SET NULL ON UPDATE SET NULL, amount int, note text); INSERT INTO c VALUES (1,NULL,1,'top'),(2,1,20,'was'),(3,2,30,'was'); CREATE INDEX ca ON c(amount)
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET amount = 777 WHERE id = 3
+  s1 <- ok
+s2: DELETE FROM c WHERE id = 1
+  s2 <- ok
+s1: COMMIT
+  s1 <- ok
+F16
+F156= c|2|NULL|20|was ; c|3|2|777|was
+F157= 20 ; 777
+F4
+F158= c BEFORE UPDATE: (3,2,30,was) -> (3,2,777,was) ; c AFTER UPDATE: (3,2,30,was) -> (3,2,777,was) ; c BEFORE DELETE: (1,,1,top) ->  ; c BEFORE UPDATE: (2,1,20,was) -> (2,,20,was) ; c AFTER DELETE: (1,,1,top) ->  ; c AFTER UPDATE: (2,1,20,was) -> (2,,20,was)
+== itself: UPDATE SET NULL beside another column of the second level
+s0: CREATE TABLE c(id int PRIMARY KEY, r int REFERENCES c ON DELETE SET NULL ON UPDATE SET NULL, amount int, note text); INSERT INTO c VALUES (1,NULL,1,'top'),(2,1,20,'was'),(3,2,30,'was'); CREATE INDEX ca ON c(amount)
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET amount = 777 WHERE id = 3
+  s1 <- ok
+s2: UPDATE c SET id = 9 WHERE id = 1
+  s2 <- ok
+s1: COMMIT
+  s1 <- ok
+F16
+F159= c|2|NULL|20|was ; c|3|2|777|was ; c|9|NULL|1|top
+F140
+F4
+F160= c BEFORE UPDATE: (3,2,30,was) -> (3,2,777,was) ; c AFTER UPDATE: (3,2,30,was) -> (3,2,777,was) ; c BEFORE UPDATE: (1,,1,top) -> (9,,1,top) ; c BEFORE UPDATE: (2,1,20,was) -> (2,,20,was) ; c AFTER UPDATE: (1,,1,top) -> (9,,1,top) ; c AFTER UPDATE: (2,1,20,was) -> (2,,20,was)
+== itself: DELETE SET NULL beside the reference
+s0: CREATE TABLE c(id int PRIMARY KEY, r int REFERENCES c ON DELETE SET NULL ON UPDATE SET NULL, amount int, note text); INSERT INTO c VALUES (1,NULL,1,'top'),(2,1,20,'was'),(3,2,30,'was'); CREATE INDEX ca ON c(amount)
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET r = NULL WHERE id = 2
+  s1 <- ok
+s2: DELETE FROM c WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F16
+F142
+F21
+F4
+F143
+== itself: UPDATE SET NULL beside the reference
+s0: CREATE TABLE c(id int PRIMARY KEY, r int REFERENCES c ON DELETE SET NULL ON UPDATE SET NULL, amount int, note text); INSERT INTO c VALUES (1,NULL,1,'top'),(2,1,20,'was'),(3,2,30,'was'); CREATE INDEX ca ON c(amount)
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET r = NULL WHERE id = 2
+  s1 <- ok
+s2: UPDATE c SET id = 9 WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F16
+F144
+F145
+F4
+F146
+== itself: DELETE SET NULL beside a DELETE
+s0: CREATE TABLE c(id int PRIMARY KEY, r int REFERENCES c ON DELETE SET NULL ON UPDATE SET NULL, amount int, note text); INSERT INTO c VALUES (1,NULL,1,'top'),(2,1,20,'was'),(3,2,30,'was'); CREATE INDEX ca ON c(amount)
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: DELETE FROM c WHERE id = 3
+  s1 <- ok
+s2: DELETE FROM c WHERE id = 1
+  s2 <- ok
+s1: COMMIT
+  s1 <- ok
+F16
+F161= c|2|NULL|20|was
+F162= 20
+F15
+F163= c BEFORE DELETE: (3,2,30,was) ->  ; c AFTER DELETE: (3,2,30,was) ->  ; c BEFORE DELETE: (1,,1,top) ->  ; c BEFORE UPDATE: (2,1,20,was) -> (2,,20,was) ; c AFTER DELETE: (1,,1,top) ->  ; c AFTER UPDATE: (2,1,20,was) -> (2,,20,was)
+== itself: UPDATE SET NULL beside a DELETE
+s0: CREATE TABLE c(id int PRIMARY KEY, r int REFERENCES c ON DELETE SET NULL ON UPDATE SET NULL, amount int, note text); INSERT INTO c VALUES (1,NULL,1,'top'),(2,1,20,'was'),(3,2,30,'was'); CREATE INDEX ca ON c(amount)
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: DELETE FROM c WHERE id = 3
+  s1 <- ok
+s2: UPDATE c SET id = 9 WHERE id = 1
+  s2 <- ok
+s1: COMMIT
+  s1 <- ok
+F16
+F164= c|2|NULL|20|was ; c|9|NULL|1|top
+F149
+F15
+F165= c BEFORE DELETE: (3,2,30,was) ->  ; c AFTER DELETE: (3,2,30,was) ->  ; c BEFORE UPDATE: (1,,1,top) -> (9,,1,top) ; c BEFORE UPDATE: (2,1,20,was) -> (2,,20,was) ; c AFTER UPDATE: (1,,1,top) -> (9,,1,top) ; c AFTER UPDATE: (2,1,20,was) -> (2,,20,was)
+== itself: a statement that changes every key, CASCADE
+s0: CREATE TABLE c(id int PRIMARY KEY, r int REFERENCES c ON UPDATE CASCADE, amount int, note text); INSERT INTO c VALUES (1,1,1,'a'),(2,1,2,'b'),(3,2,3,'c')
+  s0 <- ok
+s1: UPDATE c SET id = id + 10, amount = amount + 1
+  s1 <- ok
+F16
+F166= c|11|11|2|a ; c|12|11|3|b ; c|13|12|4|c
+F167= 2 ; 3 ; 4
+F168= 11|2 ; 12|1
+F15
+== itself: a statement that changes every key, SET NULL
+s0: CREATE TABLE c(id int PRIMARY KEY, r int REFERENCES c ON UPDATE SET NULL, amount int, note text); INSERT INTO c VALUES (1,1,1,'a'),(2,1,2,'b'),(3,2,3,'c')
+  s0 <- ok
+s1: UPDATE c SET id = id + 10, amount = amount + 1
+  s1 <- ok
+F16
+F169= c|11|NULL|2|a ; c|12|NULL|3|b ; c|13|NULL|4|c
+F167
+F15
+F15
+== a key column of the row changes: DELETE beside FOR KEY SHARE
+s0: CREATE TABLE c(id int, r int DEFAULT 3 REFERENCES p ON DELETE SET DEFAULT ON UPDATE CASCADE, amount int, note text, PRIMARY KEY (id, r)); INSERT INTO c VALUES (1,1,10,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: SELECT id FROM c WHERE id = 1 FOR KEY SHARE
+  s1 <- 1
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F1
+F170= c|1|3|10|was
+F171= 10
+F172= 3|1
+F15
+== a key column of the row changes: UPDATE beside FOR KEY SHARE
+s0: CREATE TABLE c(id int, r int DEFAULT 3 REFERENCES p ON DELETE SET DEFAULT ON UPDATE CASCADE, amount int, note text, PRIMARY KEY (id, r)); INSERT INTO c VALUES (1,1,10,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: SELECT id FROM c WHERE id = 1 FOR KEY SHARE
+  s1 <- 1
+s2: UPDATE p SET id = 9 WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F57
+F173= c|1|9|10|was
+F171
+F150
+F15
+== NO ACTION: two rows leave one after the other, a third stays
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE NO ACTION ON UPDATE NO ACTION, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); INSERT INTO c VALUES (4,1,40,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: DELETE FROM c WHERE id = 1
+  s1 <- ok
+s3: BEGIN
+  s3 <- ok
+s3: DELETE FROM c WHERE id = 2
+  s3 <- ok
+s4: BEGIN
+  s4 <- ok
+s4: UPDATE c SET note = 'is' WHERE id = 4
+  s4 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+s3: COMMIT
+  s2 <- ERR 23503 update or delete on table "p" violates foreign key constraint "c_r_fkey" on table "c"
+  s3 <- ok
+s4: COMMIT
+  s4 <- ok
+F16
+F174= c|3|2|30|was|60 ; c|4|1|40|is|80
+F175= 30 ; 40
+F22
+F15
+== NO ACTION: two rows leave one after the other, a third goes too
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE NO ACTION ON UPDATE NO ACTION, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); INSERT INTO c VALUES (4,1,40,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: DELETE FROM c WHERE id = 1
+  s1 <- ok
+s3: BEGIN
+  s3 <- ok
+s3: DELETE FROM c WHERE id = 2
+  s3 <- ok
+s4: BEGIN
+  s4 <- ok
+s4: DELETE FROM c WHERE id = 4
+  s4 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+s3: COMMIT
+  s3 <- ok
+s4: COMMIT
+  s2 <- ok
+  s4 <- ok
+F1
+F2
+F3
+F4
+F15
+== RESTRICT: two rows leave one after the other, a third stays
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE RESTRICT ON UPDATE RESTRICT, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); INSERT INTO c VALUES (4,1,40,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: DELETE FROM c WHERE id = 1
+  s1 <- ok
+s3: BEGIN
+  s3 <- ok
+s3: DELETE FROM c WHERE id = 2
+  s3 <- ok
+s4: BEGIN
+  s4 <- ok
+s4: UPDATE c SET note = 'is' WHERE id = 4
+  s4 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+s3: COMMIT
+  s2 <- ERR 23001 update or delete on table "p" violates RESTRICT setting of foreign key constraint "c_r_fkey" on table "c"
+  s3 <- ok
+s4: COMMIT
+  s4 <- ok
+F16
+F174
+F175
+F22
+F15
+== RESTRICT: two rows leave one after the other, a third goes too
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE RESTRICT ON UPDATE RESTRICT, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'); INSERT INTO c VALUES (4,1,40,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: DELETE FROM c WHERE id = 1
+  s1 <- ok
+s3: BEGIN
+  s3 <- ok
+s3: DELETE FROM c WHERE id = 2
+  s3 <- ok
+s4: BEGIN
+  s4 <- ok
+s4: DELETE FROM c WHERE id = 4
+  s4 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+s3: COMMIT
+  s3 <- ok
+s4: COMMIT
+  s2 <- ok
+  s4 <- ok
+F1
+F2
+F3
+F4
+F15
+== two levels, CASCADE, beside the second level
+s0: CREATE TABLE m(id int PRIMARY KEY, r int REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, k int UNIQUE, note text); INSERT INTO m VALUES (1,1,1,'was'),(2,2,2,'was'); CREATE TABLE c(id int PRIMARY KEY, r int REFERENCES m ON DELETE CASCADE ON UPDATE CASCADE, amount int, note text); CREATE INDEX ca ON c(amount); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET amount = 777 WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F1
+F15
+F15
+F15
+F176= c BEFORE UPDATE: (1,1,10,was) -> (1,1,777,was) ; c AFTER UPDATE: (1,1,10,was) -> (1,1,777,was) ; c BEFORE DELETE: (1,1,777,was) ->  ; c BEFORE DELETE: (2,1,20,was) ->  ; c AFTER DELETE: (1,1,777,was) ->  ; c AFTER DELETE: (2,1,20,was) -> 
+F177= 2|2|2|was
+== two levels, CASCADE, beside the first level
+s0: CREATE TABLE m(id int PRIMARY KEY, r int REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, k int UNIQUE, note text); INSERT INTO m VALUES (1,1,1,'was'),(2,2,2,'was'); CREATE TABLE c(id int PRIMARY KEY, r int REFERENCES m ON DELETE CASCADE ON UPDATE CASCADE, amount int, note text); CREATE INDEX ca ON c(amount); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE m SET note = 'is' WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F1
+F15
+F15
+F15
+F178= c BEFORE DELETE: (1,1,10,was) ->  ; c BEFORE DELETE: (2,1,20,was) ->  ; c AFTER DELETE: (1,1,10,was) ->  ; c AFTER DELETE: (2,1,20,was) -> 
+F177
+== two levels, CASCADE, beside the first level, away
+s0: CREATE TABLE m(id int PRIMARY KEY, r int REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, k int UNIQUE, note text); INSERT INTO m VALUES (1,1,1,'was'),(2,2,2,'was'); CREATE TABLE c(id int PRIMARY KEY, r int REFERENCES m ON DELETE CASCADE ON UPDATE CASCADE, amount int, note text); CREATE INDEX ca ON c(amount); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE m SET r = 2 WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F1
+F179= c|1|1|10|was ; c|2|1|20|was
+F180= 10 ; 20
+F181= 1|2
+F15
+F182= 1|2|1|was ; 2|2|2|was
+== two levels, CASCADE, beside the second level, away
+s0: CREATE TABLE m(id int PRIMARY KEY, r int REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, k int UNIQUE, note text); INSERT INTO m VALUES (1,1,1,'was'),(2,2,2,'was'); CREATE TABLE c(id int PRIMARY KEY, r int REFERENCES m ON DELETE CASCADE ON UPDATE CASCADE, amount int, note text); CREATE INDEX ca ON c(amount); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET r = 2 WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F1
+F183= c|1|2|10|was
+F171
+F4
+F184= c BEFORE UPDATE: (1,1,10,was) -> (1,2,10,was) ; c AFTER UPDATE: (1,1,10,was) -> (1,2,10,was) ; c BEFORE DELETE: (2,1,20,was) ->  ; c AFTER DELETE: (2,1,20,was) -> 
+F177
+== two levels, SET NULL, beside the second level
+s0: CREATE TABLE m(id int PRIMARY KEY, r int REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, k int UNIQUE, note text); INSERT INTO m VALUES (1,1,1,'was'),(2,2,2,'was'); CREATE TABLE c(id int PRIMARY KEY, r int REFERENCES m ON DELETE SET NULL ON UPDATE CASCADE, amount int, note text); CREATE INDEX ca ON c(amount); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET amount = 777 WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F1
+F185= c|1|NULL|777|was ; c|2|NULL|20|was
+F157
+F15
+F186= c BEFORE UPDATE: (1,1,10,was) -> (1,1,777,was) ; c AFTER UPDATE: (1,1,10,was) -> (1,1,777,was) ; c BEFORE UPDATE: (1,1,777,was) -> (1,,777,was) ; c BEFORE UPDATE: (2,1,20,was) -> (2,,20,was) ; c AFTER UPDATE: (1,1,777,was) -> (1,,777,was) ; c AFTER UPDATE: (2,1,20,was) -> (2,,20,was)
+F177
+== two levels, SET NULL, beside the first level
+s0: CREATE TABLE m(id int PRIMARY KEY, r int REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, k int UNIQUE, note text); INSERT INTO m VALUES (1,1,1,'was'),(2,2,2,'was'); CREATE TABLE c(id int PRIMARY KEY, r int REFERENCES m ON DELETE SET NULL ON UPDATE CASCADE, amount int, note text); CREATE INDEX ca ON c(amount); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE m SET note = 'is' WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F1
+F187= c|1|NULL|10|was ; c|2|NULL|20|was
+F180
+F15
+F188= c BEFORE UPDATE: (1,1,10,was) -> (1,,10,was) ; c BEFORE UPDATE: (2,1,20,was) -> (2,,20,was) ; c AFTER UPDATE: (1,1,10,was) -> (1,,10,was) ; c AFTER UPDATE: (2,1,20,was) -> (2,,20,was)
+F177
+== two levels, SET NULL, beside the first level, away
+s0: CREATE TABLE m(id int PRIMARY KEY, r int REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, k int UNIQUE, note text); INSERT INTO m VALUES (1,1,1,'was'),(2,2,2,'was'); CREATE TABLE c(id int PRIMARY KEY, r int REFERENCES m ON DELETE SET NULL ON UPDATE CASCADE, amount int, note text); CREATE INDEX ca ON c(amount); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE m SET r = 2 WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F1
+F179
+F180
+F181
+F15
+F182
+== two levels, SET NULL, beside the second level, away
+s0: CREATE TABLE m(id int PRIMARY KEY, r int REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, k int UNIQUE, note text); INSERT INTO m VALUES (1,1,1,'was'),(2,2,2,'was'); CREATE TABLE c(id int PRIMARY KEY, r int REFERENCES m ON DELETE SET NULL ON UPDATE CASCADE, amount int, note text); CREATE INDEX ca ON c(amount); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET r = 2 WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F1
+F189= c|1|2|10|was ; c|2|NULL|20|was
+F180
+F4
+F190= c BEFORE UPDATE: (1,1,10,was) -> (1,2,10,was) ; c AFTER UPDATE: (1,1,10,was) -> (1,2,10,was) ; c BEFORE UPDATE: (2,1,20,was) -> (2,,20,was) ; c AFTER UPDATE: (2,1,20,was) -> (2,,20,was)
+F177
+== two levels, NO ACTION, beside the second level
+s0: CREATE TABLE m(id int PRIMARY KEY, r int REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, k int UNIQUE, note text); INSERT INTO m VALUES (1,1,1,'was'),(2,2,2,'was'); CREATE TABLE c(id int PRIMARY KEY, r int REFERENCES m ON DELETE NO ACTION ON UPDATE CASCADE, amount int, note text); CREATE INDEX ca ON c(amount); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET amount = 777 WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 <- ERR 23503 update or delete on table "m" violates foreign key constraint "c_r_fkey" on table "c"
+s1: COMMIT
+  s1 <- ok
+F16
+F191= c|1|1|777|was ; c|2|1|20|was
+F157
+F181
+F192= c BEFORE UPDATE: (1,1,10,was) -> (1,1,777,was) ; c AFTER UPDATE: (1,1,10,was) -> (1,1,777,was)
+F193= 1|1|1|was ; 2|2|2|was
+== two levels, NO ACTION, beside the first level
+s0: CREATE TABLE m(id int PRIMARY KEY, r int REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, k int UNIQUE, note text); INSERT INTO m VALUES (1,1,1,'was'),(2,2,2,'was'); CREATE TABLE c(id int PRIMARY KEY, r int REFERENCES m ON DELETE NO ACTION ON UPDATE CASCADE, amount int, note text); CREATE INDEX ca ON c(amount); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE m SET note = 'is' WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 23503 update or delete on table "m" violates foreign key constraint "c_r_fkey" on table "c"
+F16
+F179
+F180
+F181
+F15
+F194= 1|1|1|is ; 2|2|2|was
+== two levels, NO ACTION, beside the first level, away
+s0: CREATE TABLE m(id int PRIMARY KEY, r int REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, k int UNIQUE, note text); INSERT INTO m VALUES (1,1,1,'was'),(2,2,2,'was'); CREATE TABLE c(id int PRIMARY KEY, r int REFERENCES m ON DELETE NO ACTION ON UPDATE CASCADE, amount int, note text); CREATE INDEX ca ON c(amount); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE m SET r = 2 WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F1
+F179
+F180
+F181
+F15
+F182
+== two levels, NO ACTION, beside the second level, away
+s0: CREATE TABLE m(id int PRIMARY KEY, r int REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, k int UNIQUE, note text); INSERT INTO m VALUES (1,1,1,'was'),(2,2,2,'was'); CREATE TABLE c(id int PRIMARY KEY, r int REFERENCES m ON DELETE NO ACTION ON UPDATE CASCADE, amount int, note text); CREATE INDEX ca ON c(amount); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was')
+  s0 <- ok
+s0: CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg(); CREATE TRIGGER t2 AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION tg()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET r = 2 WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 <- ERR 23503 update or delete on table "m" violates foreign key constraint "c_r_fkey" on table "c"
+s1: COMMIT
+  s1 <- ok
+F16
+F195= c|1|2|10|was ; c|2|1|20|was
+F180
+F22
+F196= c BEFORE UPDATE: (1,1,10,was) -> (1,2,10,was) ; c AFTER UPDATE: (1,1,10,was) -> (1,2,10,was)
+F193
+== SET NULL of one column beside another column
+s0: CREATE TABLE q(a int, b int, PRIMARY KEY (a,b)); INSERT INTO q VALUES (1,1),(1,2); CREATE TABLE c(id int PRIMARY KEY, a int, r int, amount int, FOREIGN KEY (a,r) REFERENCES q ON DELETE SET NULL (r)); INSERT INTO c VALUES (1,1,1,10)
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET amount = 777 WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM q WHERE b = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F16
+F197= c|1|1|NULL|777
+F198= 777
+F15
+F15
+== a composite reference, one column of it changed
+s0: CREATE TABLE q(a int, b int, PRIMARY KEY (a,b)); INSERT INTO q VALUES (1,1),(1,2); CREATE TABLE c(id int PRIMARY KEY, a int, r int, amount int, FOREIGN KEY (a,r) REFERENCES q ON DELETE CASCADE); INSERT INTO c VALUES (1,1,1,10)
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET r = 2 WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM q WHERE b = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F16
+F199= c|1|1|2|10
+F171
+F4
+F15
+== a BEFORE trigger changes its own row: DELETE CASCADE
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE FUNCTION bt() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN IF pg_trigger_depth() < 3 THEN UPDATE c SET amount = amount + 1 WHERE id = OLD.id; END IF; RETURN CASE WHEN TG_OP = ''DELETE'' THEN OLD ELSE NEW END; END'; CREATE TRIGGER t0 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION bt()
+  s0 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 <- ERR 27000 tuple to be deleted was already modified by an operation triggered by the current command
+F16
+F49
+F26
+F19
+F15
+== a BEFORE trigger changes the other row: DELETE CASCADE
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE FUNCTION bt() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN IF pg_trigger_depth() < 3 THEN UPDATE c SET amount = amount + 1 WHERE id = 3 - OLD.id; END IF; RETURN CASE WHEN TG_OP = ''DELETE'' THEN OLD ELSE NEW END; END'; CREATE TRIGGER t0 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION bt()
+  s0 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 <- ERR 27000 tuple to be updated was already modified by an operation triggered by the current command
+F16
+F49
+F26
+F19
+F15
+== a BEFORE trigger changes the other row, away: DELETE CASCADE
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE FUNCTION bt() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN IF pg_trigger_depth() < 3 THEN UPDATE c SET r = 2 WHERE id = 3 - OLD.id; END IF; RETURN CASE WHEN TG_OP = ''DELETE'' THEN OLD ELSE NEW END; END'; CREATE TRIGGER t0 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION bt()
+  s0 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 <- ERR 27000 tuple to be updated was already modified by an operation triggered by the current command
+F16
+F49
+F26
+F19
+F15
+== a BEFORE trigger changes the other row, deleted: DELETE CASCADE
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE FUNCTION bt() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN IF pg_trigger_depth() < 3 THEN DELETE FROM c WHERE id = 3 - OLD.id; END IF; RETURN CASE WHEN TG_OP = ''DELETE'' THEN OLD ELSE NEW END; END'; CREATE TRIGGER t0 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION bt()
+  s0 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 <- ERR 27000 tuple to be updated was already modified by an operation triggered by the current command
+F16
+F49
+F26
+F19
+F15
+== a BEFORE trigger changes its own row: DELETE SET NULL
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE SET NULL ON UPDATE SET NULL, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE FUNCTION bt() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN IF pg_trigger_depth() < 3 THEN UPDATE c SET amount = amount + 1 WHERE id = OLD.id; END IF; RETURN CASE WHEN TG_OP = ''DELETE'' THEN OLD ELSE NEW END; END'; CREATE TRIGGER t0 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION bt()
+  s0 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 <- ERR 27000 tuple to be updated was already modified by an operation triggered by the current command
+F16
+F49
+F26
+F19
+F15
+== a BEFORE trigger changes the other row: DELETE SET NULL
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE SET NULL ON UPDATE SET NULL, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE FUNCTION bt() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN IF pg_trigger_depth() < 3 THEN UPDATE c SET amount = amount + 1 WHERE id = 3 - OLD.id; END IF; RETURN CASE WHEN TG_OP = ''DELETE'' THEN OLD ELSE NEW END; END'; CREATE TRIGGER t0 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION bt()
+  s0 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 <- ERR 27000 tuple to be updated was already modified by an operation triggered by the current command
+F16
+F49
+F26
+F19
+F15
+== a BEFORE trigger changes the other row, away: DELETE SET NULL
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE SET NULL ON UPDATE SET NULL, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE FUNCTION bt() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN IF pg_trigger_depth() < 3 THEN UPDATE c SET r = 2 WHERE id = 3 - OLD.id; END IF; RETURN CASE WHEN TG_OP = ''DELETE'' THEN OLD ELSE NEW END; END'; CREATE TRIGGER t0 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION bt()
+  s0 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 <- ERR 27000 tuple to be updated was already modified by an operation triggered by the current command
+F16
+F49
+F26
+F19
+F15
+== a BEFORE trigger changes the other row, deleted: DELETE SET NULL
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE SET NULL ON UPDATE SET NULL, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE FUNCTION bt() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN IF pg_trigger_depth() < 3 THEN DELETE FROM c WHERE id = 3 - OLD.id; END IF; RETURN CASE WHEN TG_OP = ''DELETE'' THEN OLD ELSE NEW END; END'; CREATE TRIGGER t0 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION bt()
+  s0 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 <- ERR 27000 tuple to be updated was already modified by an operation triggered by the current command
+F16
+F49
+F26
+F19
+F15
+== a BEFORE trigger changes its own row: UPDATE CASCADE
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE FUNCTION bt() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN IF pg_trigger_depth() < 3 THEN UPDATE c SET amount = amount + 1 WHERE id = OLD.id; END IF; RETURN CASE WHEN TG_OP = ''DELETE'' THEN OLD ELSE NEW END; END'; CREATE TRIGGER t0 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION bt()
+  s0 <- ok
+s2: UPDATE p SET id = 9 WHERE id = 1
+  s2 <- ERR 27000 tuple to be updated was already modified by an operation triggered by the current command
+F16
+F49
+F26
+F19
+F15
+== a BEFORE trigger changes the other row: UPDATE CASCADE
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE FUNCTION bt() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN IF pg_trigger_depth() < 3 THEN UPDATE c SET amount = amount + 1 WHERE id = 3 - OLD.id; END IF; RETURN CASE WHEN TG_OP = ''DELETE'' THEN OLD ELSE NEW END; END'; CREATE TRIGGER t0 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION bt()
+  s0 <- ok
+s2: UPDATE p SET id = 9 WHERE id = 1
+  s2 <- ERR 27000 tuple to be updated was already modified by an operation triggered by the current command
+F16
+F49
+F26
+F19
+F15
+== a BEFORE trigger changes the other row, away: UPDATE CASCADE
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE FUNCTION bt() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN IF pg_trigger_depth() < 3 THEN UPDATE c SET r = 2 WHERE id = 3 - OLD.id; END IF; RETURN CASE WHEN TG_OP = ''DELETE'' THEN OLD ELSE NEW END; END'; CREATE TRIGGER t0 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION bt()
+  s0 <- ok
+s2: UPDATE p SET id = 9 WHERE id = 1
+  s2 <- ERR 27000 tuple to be updated was already modified by an operation triggered by the current command
+F16
+F49
+F26
+F19
+F15
+== a BEFORE trigger changes the other row, deleted: UPDATE CASCADE
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE FUNCTION bt() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN IF pg_trigger_depth() < 3 THEN DELETE FROM c WHERE id = 3 - OLD.id; END IF; RETURN CASE WHEN TG_OP = ''DELETE'' THEN OLD ELSE NEW END; END'; CREATE TRIGGER t0 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION bt()
+  s0 <- ok
+s2: UPDATE p SET id = 9 WHERE id = 1
+  s2 <- ERR 27000 tuple to be updated was already modified by an operation triggered by the current command
+F16
+F49
+F26
+F19
+F15
+== a BEFORE trigger changes its own row: UPDATE SET NULL
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE SET NULL ON UPDATE SET NULL, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE FUNCTION bt() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN IF pg_trigger_depth() < 3 THEN UPDATE c SET amount = amount + 1 WHERE id = OLD.id; END IF; RETURN CASE WHEN TG_OP = ''DELETE'' THEN OLD ELSE NEW END; END'; CREATE TRIGGER t0 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION bt()
+  s0 <- ok
+s2: UPDATE p SET id = 9 WHERE id = 1
+  s2 <- ERR 27000 tuple to be updated was already modified by an operation triggered by the current command
+F16
+F49
+F26
+F19
+F15
+== a BEFORE trigger changes the other row: UPDATE SET NULL
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE SET NULL ON UPDATE SET NULL, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE FUNCTION bt() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN IF pg_trigger_depth() < 3 THEN UPDATE c SET amount = amount + 1 WHERE id = 3 - OLD.id; END IF; RETURN CASE WHEN TG_OP = ''DELETE'' THEN OLD ELSE NEW END; END'; CREATE TRIGGER t0 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION bt()
+  s0 <- ok
+s2: UPDATE p SET id = 9 WHERE id = 1
+  s2 <- ERR 27000 tuple to be updated was already modified by an operation triggered by the current command
+F16
+F49
+F26
+F19
+F15
+== a BEFORE trigger changes the other row, away: UPDATE SET NULL
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE SET NULL ON UPDATE SET NULL, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE FUNCTION bt() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN IF pg_trigger_depth() < 3 THEN UPDATE c SET r = 2 WHERE id = 3 - OLD.id; END IF; RETURN CASE WHEN TG_OP = ''DELETE'' THEN OLD ELSE NEW END; END'; CREATE TRIGGER t0 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION bt()
+  s0 <- ok
+s2: UPDATE p SET id = 9 WHERE id = 1
+  s2 <- ERR 27000 tuple to be updated was already modified by an operation triggered by the current command
+F16
+F49
+F26
+F19
+F15
+== a BEFORE trigger changes the other row, deleted: UPDATE SET NULL
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE SET NULL ON UPDATE SET NULL, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE FUNCTION bt() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN IF pg_trigger_depth() < 3 THEN DELETE FROM c WHERE id = 3 - OLD.id; END IF; RETURN CASE WHEN TG_OP = ''DELETE'' THEN OLD ELSE NEW END; END'; CREATE TRIGGER t0 BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION bt()
+  s0 <- ok
+s2: UPDATE p SET id = 9 WHERE id = 1
+  s2 <- ERR 27000 tuple to be updated was already modified by an operation triggered by the current command
+F16
+F49
+F26
+F19
+F15
+== a BEFORE trigger sees the new row: DELETE
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE SET NULL ON UPDATE CASCADE, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE FUNCTION nt() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN NEW.note := OLD.note || ''+'' || OLD.amount; RETURN NEW; END'; CREATE TRIGGER t0 BEFORE UPDATE ON c FOR EACH ROW EXECUTE FUNCTION nt()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET amount = 777, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F1
+F200= c|1|NULL|777|was+10+777|1554 ; c|2|NULL|20|was+20|40 ; c|3|2|30|was|60
+F18
+F4
+F15
+== a BEFORE trigger sees the new row: UPDATE
+s0: CREATE TABLE c(id int PRIMARY KEY, r int DEFAULT 3 REFERENCES p ON DELETE SET NULL ON UPDATE CASCADE, amount int UNIQUE, note text, g int GENERATED ALWAYS AS (amount * 2) STORED); CREATE INDEX cr ON c(r); INSERT INTO c VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE FUNCTION nt() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN NEW.note := OLD.note || ''+'' || OLD.amount; RETURN NEW; END'; CREATE TRIGGER t0 BEFORE UPDATE ON c FOR EACH ROW EXECUTE FUNCTION nt()
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET amount = 777, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: UPDATE p SET id = 9 WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F57
+F201= c|1|9|777|was+10+777|1554 ; c|2|9|20|was+20|40 ; c|3|2|30|was|60
+F18
+F59
+F15
+== temporal: its row deleted meanwhile
+s0: CREATE EXTENSION IF NOT EXISTS btree_gist; CREATE TABLE tp(id int, v daterange, PRIMARY KEY (id, v WITHOUT OVERLAPS)); INSERT INTO tp VALUES (1,'[2020-01-01,2021-01-01)'),(2,'[2020-01-01,2021-01-01)'); CREATE TABLE c(id int PRIMARY KEY, r int, v daterange, amount int, FOREIGN KEY (r, PERIOD v) REFERENCES tp (id, PERIOD v)); INSERT INTO c VALUES (1,1,'[2020-02-01,2020-03-01)',10)
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: DELETE FROM c WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM tp WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F16
+F15
+F15
+F15
+F15
+F202= 2|[2020-01-01,2021-01-01)
+== temporal: its row moved to another
+s0: CREATE EXTENSION IF NOT EXISTS btree_gist; CREATE TABLE tp(id int, v daterange, PRIMARY KEY (id, v WITHOUT OVERLAPS)); INSERT INTO tp VALUES (1,'[2020-01-01,2021-01-01)'),(2,'[2020-01-01,2021-01-01)'); CREATE TABLE c(id int PRIMARY KEY, r int, v daterange, amount int, FOREIGN KEY (r, PERIOD v) REFERENCES tp (id, PERIOD v)); INSERT INTO c VALUES (1,1,'[2020-02-01,2020-03-01)',10)
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE c SET r = 2 WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM tp WHERE id = 1
+  s2 <- ERR 23503 update or delete on table "tp" violates foreign key constraint "c_r_v_fkey" on table "c"
+s1: COMMIT
+  s1 <- ok
+F16
+F203= c|1|2|[2020-02-01,2020-03-01)|10
+F171
+F4
+F15
+F204= 1|[2020-01-01,2021-01-01) ; 2|[2020-01-01,2021-01-01)
+== temporal: the referenced row deleted
+s0: CREATE EXTENSION IF NOT EXISTS btree_gist; CREATE TABLE tp(id int, v daterange, PRIMARY KEY (id, v WITHOUT OVERLAPS)); INSERT INTO tp VALUES (1,'[2020-01-01,2021-01-01)'),(2,'[2020-01-01,2021-01-01)'); CREATE TABLE c(id int PRIMARY KEY, r int, v daterange, amount int, FOREIGN KEY (r, PERIOD v) REFERENCES tp (id, PERIOD v)); INSERT INTO c VALUES (1,1,'[2020-02-01,2020-03-01)',10)
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: DELETE FROM tp WHERE id = 2
+  s1 <- ok
+s2: INSERT INTO c VALUES (2,2,'[2020-02-01,2020-03-01)',20)
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 23503 insert or update on table "c" violates foreign key constraint "c_r_v_fkey"
+F16
+F205= c|1|1|[2020-02-01,2020-03-01)|10
+F171
+F206= 1|1
+F15
+F207= 1|[2020-01-01,2021-01-01)
+== temporal: the referenced row given another key
+s0: CREATE EXTENSION IF NOT EXISTS btree_gist; CREATE TABLE tp(id int, v daterange, PRIMARY KEY (id, v WITHOUT OVERLAPS)); INSERT INTO tp VALUES (1,'[2020-01-01,2021-01-01)'),(2,'[2020-01-01,2021-01-01)'); CREATE TABLE c(id int PRIMARY KEY, r int, v daterange, amount int, FOREIGN KEY (r, PERIOD v) REFERENCES tp (id, PERIOD v)); INSERT INTO c VALUES (1,1,'[2020-02-01,2020-03-01)',10)
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE tp SET id = 7 WHERE id = 2
+  s1 <- ok
+s2: INSERT INTO c VALUES (2,2,'[2020-02-01,2020-03-01)',20)
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 23503 insert or update on table "c" violates foreign key constraint "c_r_v_fkey"
+F16
+F205
+F171
+F206
+F15
+F208= 1|[2020-01-01,2021-01-01) ; 7|[2020-01-01,2021-01-01)
+== temporal: the referenced row given another period
+s0: CREATE EXTENSION IF NOT EXISTS btree_gist; CREATE TABLE tp(id int, v daterange, PRIMARY KEY (id, v WITHOUT OVERLAPS)); INSERT INTO tp VALUES (1,'[2020-01-01,2021-01-01)'),(2,'[2020-01-01,2021-01-01)'); CREATE TABLE c(id int PRIMARY KEY, r int, v daterange, amount int, FOREIGN KEY (r, PERIOD v) REFERENCES tp (id, PERIOD v)); INSERT INTO c VALUES (1,1,'[2020-02-01,2020-03-01)',10)
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE tp SET v = '[2022-01-01,2023-01-01)' WHERE id = 2
+  s1 <- ok
+s2: INSERT INTO c VALUES (2,2,'[2020-02-01,2020-03-01)',20)
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 23503 insert or update on table "c" violates foreign key constraint "c_r_v_fkey"
+F16
+F205
+F171
+F206
+F15
+F209= 1|[2020-01-01,2021-01-01) ; 2|[2022-01-01,2023-01-01)
+== an action moves a row to another partition beside FOR KEY SHARE
+s0: CREATE TABLE c(id int, r int DEFAULT 3 REFERENCES p ON DELETE SET NULL ON UPDATE CASCADE, amount int) PARTITION BY LIST (r); CREATE TABLE c1 PARTITION OF c FOR VALUES IN (1); CREATE TABLE c2 PARTITION OF c DEFAULT; INSERT INTO c VALUES (1,1,10),(2,1,20),(3,2,30)
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: SELECT id FROM c WHERE id = 1 FOR KEY SHARE
+  s1 <- 1
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F1
+F210= c2|1|NULL|10 ; c2|2|NULL|20 ; c2|3|2|30
+F26
+F4
+F15
+== an UPDATE moves a row to another partition beside FOR KEY SHARE
+s0: CREATE TABLE c(id int, r int DEFAULT 3 REFERENCES p ON DELETE SET NULL ON UPDATE CASCADE, amount int) PARTITION BY LIST (r); CREATE TABLE c1 PARTITION OF c FOR VALUES IN (1); CREATE TABLE c2 PARTITION OF c DEFAULT; INSERT INTO c VALUES (1,1,10),(2,1,20),(3,2,30)
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: SELECT id FROM c WHERE id = 1 FOR KEY SHARE
+  s1 <- 1
+s2: UPDATE c SET r = 3 WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F16
+F211= c2|1|3|10 ; c1|2|1|20 ; c2|3|2|30
+F26
+F212= 1|1 ; 2|1 ; 3|1
+F15
+== a MERGE moves a row to another partition beside FOR KEY SHARE
+s0: CREATE TABLE c(id int, r int DEFAULT 3 REFERENCES p ON DELETE SET NULL ON UPDATE CASCADE, amount int) PARTITION BY LIST (r); CREATE TABLE c1 PARTITION OF c FOR VALUES IN (1); CREATE TABLE c2 PARTITION OF c DEFAULT; INSERT INTO c VALUES (1,1,10),(2,1,20),(3,2,30)
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: SELECT id FROM c WHERE id = 1 FOR KEY SHARE
+  s1 <- 1
+s2: MERGE INTO c USING (VALUES (1)) v(i) ON id = i WHEN MATCHED THEN UPDATE SET r = 3
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F16
+F211
+F26
+F212
+F15
+== an UPDATE that stays moves a row to another partition beside FOR KEY SHARE
+s0: CREATE TABLE c(id int, r int DEFAULT 3 REFERENCES p ON DELETE SET NULL ON UPDATE CASCADE, amount int) PARTITION BY LIST (r); CREATE TABLE c1 PARTITION OF c FOR VALUES IN (1); CREATE TABLE c2 PARTITION OF c DEFAULT; INSERT INTO c VALUES (1,1,10),(2,1,20),(3,2,30)
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: SELECT id FROM c WHERE id = 1 FOR KEY SHARE
+  s1 <- 1
+s2: UPDATE c SET amount = 11 WHERE id = 1
+  s2 <- ok
+s1: COMMIT
+  s1 <- ok
+F16
+F213= c1|1|1|11 ; c1|2|1|20 ; c2|3|2|30
+F214= 11 ; 20 ; 30
+F19
+F15
+== temporal: an INSERT beside a change of another period
+s0: CREATE EXTENSION IF NOT EXISTS btree_gist; CREATE TABLE tp(id int, v int4range, PRIMARY KEY (id, v WITHOUT OVERLAPS)); INSERT INTO tp VALUES (1,'[0,10)'),(1,'[10,20)'),(1,'[30,40)'); CREATE TABLE c(id int PRIMARY KEY, r int, v int4range, amount int, FOREIGN KEY (r, PERIOD v) REFERENCES tp (id, PERIOD v)); INSERT INTO c VALUES (1,1,'[1,9)',10),(2,1,'[2,10)',20)
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE tp SET v = '[31,40)' WHERE id = 1 AND v @> 35
+  s1 <- ok
+s2: INSERT INTO c VALUES (4,1,'[3,8)',40)
+  s2 <- ok
+s1: COMMIT
+  s1 <- ok
+F16
+F215= c|1|1|[1,9)|10 ; c|2|1|[2,10)|20 ; c|4|1|[3,8)|40
+F216= 10 ; 20 ; 40
+F217= 1|3
+F15
+== temporal: a DELETE of the row before beside a change of another period
+s0: CREATE EXTENSION IF NOT EXISTS btree_gist; CREATE TABLE tp(id int, v int4range, PRIMARY KEY (id, v WITHOUT OVERLAPS)); INSERT INTO tp VALUES (1,'[0,10)'),(1,'[10,20)'),(1,'[30,40)'); CREATE TABLE c(id int PRIMARY KEY, r int, v int4range, amount int, FOREIGN KEY (r, PERIOD v) REFERENCES tp (id, PERIOD v)); INSERT INTO c VALUES (1,1,'[1,9)',10),(2,1,'[2,10)',20)
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE tp SET v = '[31,40)' WHERE id = 1 AND v @> 35
+  s1 <- ok
+s2: DELETE FROM tp WHERE id = 1 AND v @> 15
+  s2 <- ok
+s1: COMMIT
+  s1 <- ok
+F16
+F218= c|1|1|[1,9)|10 ; c|2|1|[2,10)|20
+F180
+F181
+F15
+== temporal: an INSERT beside a change of its period
+s0: CREATE EXTENSION IF NOT EXISTS btree_gist; CREATE TABLE tp(id int, v int4range, PRIMARY KEY (id, v WITHOUT OVERLAPS)); INSERT INTO tp VALUES (1,'[0,10)'),(1,'[10,20)'),(1,'[30,40)'); CREATE TABLE c(id int PRIMARY KEY, r int, v int4range, amount int, FOREIGN KEY (r, PERIOD v) REFERENCES tp (id, PERIOD v)); INSERT INTO c VALUES (1,1,'[1,9)',10),(2,1,'[2,10)',20)
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE tp SET v = '[0,9)' WHERE id = 1 AND v @> 5
+  s1 <- ERR 23503 update or delete on table "tp" violates foreign key constraint "c_r_v_fkey" on table "c"
+s2: INSERT INTO c VALUES (4,1,'[3,8)',40)
+  s2 <- ok
+s1: COMMIT
+  s1 <- ok
+F16
+F215
+F216
+F217
+F15
+== temporal: a DELETE of the row before beside a change of its period
+s0: CREATE EXTENSION IF NOT EXISTS btree_gist; CREATE TABLE tp(id int, v int4range, PRIMARY KEY (id, v WITHOUT OVERLAPS)); INSERT INTO tp VALUES (1,'[0,10)'),(1,'[10,20)'),(1,'[30,40)'); CREATE TABLE c(id int PRIMARY KEY, r int, v int4range, amount int, FOREIGN KEY (r, PERIOD v) REFERENCES tp (id, PERIOD v)); INSERT INTO c VALUES (1,1,'[1,9)',10),(2,1,'[2,10)',20)
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE tp SET v = '[0,9)' WHERE id = 1 AND v @> 5
+  s1 <- ERR 23503 update or delete on table "tp" violates foreign key constraint "c_r_v_fkey" on table "c"
+s2: DELETE FROM tp WHERE id = 1 AND v @> 15
+  s2 <- ok
+s1: COMMIT
+  s1 <- ok
+F16
+F218
+F180
+F181
+F15

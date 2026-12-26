@@ -2828,7 +2828,7 @@ fn relation_updatability(c: &FnCtx, oid: u32, triggers: bool) -> Result<(i32, Ve
         return Ok((28, vec![true; t.columns.len()]));
     }
     Ok(match cat.views.get(&oid) {
-        Some(v) => crate::sql::binder::views::view_updatability(c.exec, v, triggers),
+        Some(v) => crate::sql::binder::views::view_updatability(c.exec, v, triggers)?,
         None => match crate::catalog::system::SysTable::by_oid(oid) {
             Some(st) if oid < crate::catalog::FIRST_USER_OID => sys_updatability(st),
             _ => (0, Vec::new()),
@@ -5029,14 +5029,14 @@ pub fn register(r: &mut Registry) {
         .stable();
     r.func(
         "pg_relation_is_updatable",
-        vec![Oid, Bool],
+        vec![Regclass, Bool],
         Int4,
         pg_relation_is_updatable,
     )
     .stable();
     r.func(
         "pg_column_is_updatable",
-        vec![Oid, Int2, Bool],
+        vec![Regclass, Int2, Bool],
         Bool,
         pg_column_is_updatable,
     )

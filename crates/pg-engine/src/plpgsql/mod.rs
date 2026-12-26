@@ -1887,10 +1887,11 @@ pub fn trigger_depth() -> i32 {
     TRIGGER_DEPTH.with(|d| d.get())
 }
 
-struct TriggerDepth;
+/// A trigger function runs until this drops.
+pub(crate) struct TriggerDepth;
 
 impl TriggerDepth {
-    fn enter() -> TriggerDepth {
+    pub(crate) fn enter() -> TriggerDepth {
         TRIGGER_DEPTH.with(|d| d.set(d.get() + 1));
         TriggerDepth
     }
@@ -5276,6 +5277,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                 self.cx().child(&[]).keep(),
             )
             .in_routine(&self.cx())?
+            .allowed(&perms)
             .with_params(vals.clone());
             Ok((Ok(lazy), cols, table, sql.clone(), backward))
         })();
@@ -5352,7 +5354,8 @@ impl<'c, 'a> Interp<'c, 'a> {
             coerce.clone(),
             self.cx().child(&[]).keep(),
         )
-        .in_routine(&self.cx())?;
+        .in_routine(&self.cx())?
+        .allowed(perms);
         Ok((Ok(lazy), cols, table, q.text.clone(), backward))
     }
 
